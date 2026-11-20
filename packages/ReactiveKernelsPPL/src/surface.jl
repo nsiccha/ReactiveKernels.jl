@@ -10305,21 +10305,29 @@ end
 function _lower_argument_use(lhs, slot, value, ctx, predictors, pred_idx,
         coefuse)
     value === nothing && return nothing
+    argument = value isa Symbol ? get(ctx.detmap, _alias_target(value, ctx), nothing) : value
+    call = _inverse_link_call(argument, ctx.mod)
+    if call !== nothing && (call.dotted || _canon_shape(call.arg, ctx) === :scalar)
+        inner = call.arg
+        link = _AUXILIARY_LINKS[call.head]
+        if inner isa Symbol && _is_scale_predictor_def(inner, ctx, true)
+            pname = _lower_scale_predictor(lhs, inner, link, ctx,
+                predictors, pred_idx, coefuse)
+            return ScalePredictorRef(pname, link)
+        end
+        if _canon_shape(inner, ctx) in (:scalar, :vector, :array) &&
+                !_data_only(inner, ctx.data, ctx.detmap)
+            pname = _lower_argument_predictor!(lhs, inner, ctx, predictors,
+                pred_idx, coefuse, Symbol(lhs, :_, slot, :_eta))
+            # Scan states are direct values rather than PredictorSpec entries.
+            haskey(pred_idx, pname) && return ScalePredictorRef(pname, link)
+        end
+    end
     if value isa Symbol &&
             _is_scale_predictor_def(value, ctx, false)
         pname = _lower_scale_predictor(lhs, value, IdentityLink, ctx,
             predictors, pred_idx, coefuse)
         return ScalePredictorRef(pname, IdentityLink)
-    end
-    if _is_dotted_call(value) && haskey(_AUXILIARY_LINKS, value.args[1]) &&
-            length(value.args[2].args) == 1
-        inner = only(value.args[2].args)
-        if inner isa Symbol && _is_scale_predictor_def(inner, ctx, true)
-            link = _AUXILIARY_LINKS[value.args[1]]
-            pname = _lower_scale_predictor(lhs, inner, link, ctx,
-                predictors, pred_idx, coefuse)
-            return ScalePredictorRef(pname, link)
-        end
     end
     return _lower_argument_value(lhs, slot, value, ctx)
 end
