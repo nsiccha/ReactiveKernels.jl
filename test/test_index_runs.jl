@@ -123,20 +123,24 @@ end
         @test_throws BoundsError k(q)
     end
 
-    idx = repeat([1, 2, 3, 2], 20)
-    other = repeat([4, 2, 1, 3, 4], 16)
-    x = cos.(eachindex(idx))
-    k = prepare(multiple; bound = (; idx, other, x))
-    gathers = [r for r in k.lowered_recipes if r isa RK.Recipe && r.op === RK._readonly_gather_runs]
-    @test length(gathers) == 2
-    @test first(gathers).inputs[3] == last(gathers).inputs[3]
-    d = x .- q[idx] .- q[other]
-    g = zero(q)
-    for i in eachindex(d)
-        g[idx[i]] += d[i]
-        g[other[i]] += d[i]
+    # Twelve distinct index pairs: at 80 rows their extra groups cost more
+    # than the second saved gather. At 160 rows the two share one run map.
+    for (n, runs) in ((80, 1), (160, 2))
+        idx = repeat([1, 2, 3, 2], n ÷ 4)
+        other = repeat([4, 2, 1, 3, 4], n ÷ 5)
+        x = cos.(eachindex(idx))
+        k = prepare(multiple; bound = (; idx, other, x))
+        gathers = [r for r in k.lowered_recipes if r isa RK.Recipe && r.op === RK._readonly_gather_runs]
+        @test length(gathers) == runs
+        runs == 2 && @test first(gathers).inputs[3] == last(gathers).inputs[3]
+        d = x .- q[idx] .- q[other]
+        g = zero(q)
+        for i in eachindex(d)
+            g[idx[i]] += d[i]
+            g[other[i]] += d[i]
+        end
+        verify(k, q, (-0.5 * sum(abs2, d), g))
     end
-    verify(k, q, (-0.5 * sum(abs2, d), g))
 
     # An integer used as data can be identity-sensitive. A gather through
     # the same integers depends only on their numerical coordinates.
