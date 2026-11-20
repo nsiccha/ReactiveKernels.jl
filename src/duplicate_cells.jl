@@ -538,7 +538,6 @@ Base.@nospecializeinfer function _cell_group_recipe(
         push!(expansion, Recipe(fresh(), (), (v,), _BoundConstant(data), 0.0, nothing, false))
         known[canon_id(g, v.id)] = data
     end
-    add_constant!(multiplicity, counts)
     if runs !== nothing
         starts = schedule.starts
         add_constant!(runs, _index_run_data(starts, [(@view starts[2:end]) .- 1; length(lanes)], length(lanes)))
@@ -587,6 +586,10 @@ Base.@nospecializeinfer function _cell_group_recipe(
     for i in sources.roots
         arguments[i] = compact[canon_id(g, recipe.inputs[i].id)]
     end
+    # The multiplicity is the last constant, where the plate reads it last: a
+    # plate this pass already weighted keeps its bound slots, and with them
+    # its prepared program.
+    add_constant!(multiplicity, counts)
     push!(arguments, multiplicity)
     push!(expansion, Recipe(recipe.id, Tuple(arguments), recipe.outputs,
         replacement, recipe.cost, nothing, false, recipe.source))
