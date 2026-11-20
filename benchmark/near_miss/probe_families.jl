@@ -5,13 +5,14 @@ include(joinpath(@__DIR__, "harness.jl"))
 import LogExpFunctions
 include(joinpath(@__DIR__, "factor_variants.jl"))
 
-# usage: julia probe_families.jl [families, e.g. ABCDR] [rows]
+# usage: julia probe_families.jl [families] [rows] [variant regex] [matrix columns]
 const N = length(ARGS) >= 2 ? parse(Int, ARGS[2]) : 2000
+const K = length(ARGS) >= 4 ? parse(Int, ARGS[4]) : 5
 rng = MersenneTwister(42)
 x = randn(rng, N)
 w = 0.5 .+ rand(rng, N)
 z = randn(rng, N)
-X = randn(rng, N, 5)
+X = randn(rng, N, K)
 xd = Float64.(rand(rng, 1:5, N))             # discrete covariate, 5 values
 g_sorted = repeat(1:50; inner = N ÷ 50)       # 50 groups, contiguous runs
 g_shuf = g_sorted[randperm(rng, N)]           # same groups, no runs
@@ -44,7 +45,28 @@ if occursin('A', fam)
         a ~ Normal(0, 5); beta[axes(X, 2)] .~ Normal.(0, 2); sigma ~ Exponential(1.0)
         y .~ Normal.(a .+ X * beta, sigma)
     end
-    record(probe("A-gauss", "A2 a + X*beta (K=5)", A2, (; X), (; y)))
+    record(probe("A-gauss", "A2 a + X*beta (K=$K)", A2, (; X), (; y)))
+    A2x = @rkppl begin
+        beta[axes(X, 2)] .~ Normal.(0, 2); sigma ~ Exponential(1.0)
+        y .~ Normal.(X * beta, sigma)
+    end
+    record(probe("A-gauss", "A2x X*beta", A2x, (; X), (; y)))
+    if K > 0
+        X_intercept = copy(X)
+        X_intercept[:, 1] .= 1.0
+        record(probe("A-gauss", "A2c intercept column in X", A2x, (; X = X_intercept), (; y)))
+    end
+    A2n = @rkppl begin
+        beta[axes(X, 2)] .~ Normal.(0, 2); sigma ~ Exponential(1.0)
+        mu = X * beta
+        y .~ Normal.(mu, sigma)
+    end
+    record(probe("A-gauss", "A2n named X*beta", A2n, (; X), (; y)))
+    A2w = @rkppl begin
+        a ~ Normal(0, 5); beta[axes(X, 2)] .~ Normal.(0, 2); sigma ~ Exponential(1.0)
+        y .~ Normal.(a .+ X * beta, sigma .* w)
+    end
+    record(probe("A-gauss", "A2w a + X*beta, row scales", A2w, (; X, w), (; y)))
     A3 = @rkppl begin
         a ~ Normal(0, 5); b ~ Normal(0, 2); sigma ~ Exponential(1.0)
         y .~ Normal.(a .+ b .* x, sigma .* w)
@@ -367,12 +389,12 @@ if occursin('G', fam)
         a ~ Normal(0, 1); beta[axes(X, 2)] .~ Normal.(0, 1)
         y .~ Poisson.(exp.(a .+ X * beta))
     end
-    record(probe("G-count", "G3 Poisson a + X*beta (K=5)", G3, (; X), (; y = ycnt)))
+    record(probe("G-count", "G3 Poisson a + X*beta (K=$K)", G3, (; X), (; y = ycnt)))
     G4 = @rkppl begin
         a ~ Normal(0, 1); beta[axes(X, 2)] .~ Normal.(0, 1)
         y .~ Binomial.(n, logistic.(a .+ X * beta))
     end
-    record(probe("G-count", "G4 Binomial a + X*beta (K=5)", G4, (; X, n = ntr), (; y = ycnt)))
+    record(probe("G-count", "G4 Binomial a + X*beta (K=$K)", G4, (; X, n = ntr), (; y = ycnt)))
     G5 = @rkppl begin
         a ~ Normal(0, 1); beta[axes(X, 2)] .~ Normal.(0, 1)
         y .~ BernoulliLogit.(a .+ X * beta)

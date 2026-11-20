@@ -1532,17 +1532,15 @@ function _factor_gather!(pre, plan, pred, term, block, value, i)
     return gathered
 end
 
-# Keep the authored broadcast axes of each affine block. Beside a factor,
-# declared parameters are read directly. A legacy PopulationPrior owns a
-# packed block, so each of its terms reads the next coordinates of that block.
+# A broadcast predictor reads declared coefficients at their own nodes. Only
+# legacy PopulationPrior terms consume coordinates of the packed block.
 function _affine_block_terms!(pre, plan, pred, shape)
-    has_factors = _has_factor_terms(pred)
-    coef = has_factors ? block_name(pred.name) : _affine_block_name(pred)
+    coef = block_name(pred.name)
     terms = Any[]
     offset = 0
     for (i, (t, b)) in enumerate(zip(pred.terms, shape.blocks))
         t.kind in (InterceptTerm, ContinuousTerm, FactorTerm, MatrixTerm) || continue
-        declared = has_factors && _parameter_term(t)
+        declared = _parameter_term(t)
         value = if declared
             t.options.parameter
         elseif t.kind === FactorTerm && b.width == 0
