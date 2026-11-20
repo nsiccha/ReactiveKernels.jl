@@ -27,6 +27,17 @@
 # unit per retained cell and credit each eliminated cell's planned recipe cost.
 _cell_weight_pays(n, groups, cell::Plan) =
     groups > 0 && (n - groups) * max(1.0, cell.cost) >= groups
+# A plate whose gathers already have runs in the authored order is weighted
+# only when its rows repeat twice on average. Forced both ways on the same
+# 12,000 sorted rows through RKPPL samplers, weighted time over unweighted
+# for the density and for the value with ordinary Reverse: a Normal cell with
+# intercept and slope through one map, 15 rows per group, 1.24 and 1.08 at
+# 1.5 rows per distinct row, 1.07 and 0.95 at 1.75, 0.93 and 0.86 at 2; with
+# a shared intercept, 150 rows per group, 1.24 and 0.98 at 1.25 and 1.02 and
+# 0.79 at 1.75. Nothing measured loses from 2 up. A cell that takes a
+# logarithm or an exponential per row gains at every ratio (Bernoulli-logit
+# 0.81 at 1.25, 0.68 at 1.5), which the planned cell cost does not show.
+_cell_weight_over_runs_pays(n, groups) = n >= 2 * groups
 
 # The exemplar types `prepare` received for the plan's remaining HAVE ports,
 # while it applies the bound pre-pass (`_prepare_plan_body`). The lowering
@@ -468,13 +479,13 @@ Base.@nospecializeinfer function _cell_group_recipe(
     weighted = _cell_weight_pays(n, length(lanes), inner)
     # Weighting removes duplicate rows; gather runs can still share loads
     # and reverse accumulations among the representatives of different rows.
-    # On 12,573 Radon rows the original runs won with 8,579 distinct rows,
-    # while weighting plus runs won at 8,311. With existing runs, require
-    # about one extra copy per two retained rows to pay for weighting.
+    # A plate whose gathers already have runs needs more copies to pay
+    # (`_cell_weight_over_runs_pays`): on 12,573 Radon rows with 8,311
+    # distinct ones, weighting plus runs cost 9 to 14% in the density.
     original_runs = any(gathers) do (_, q)
         q.op === _readonly_gather_runs && known[canon_id(g, q.inputs[3].id)][4]
     end
-    if weighted && original_runs && 2 * (n - length(lanes)) < length(lanes)
+    if weighted && original_runs && !_cell_weight_over_runs_pays(n, length(lanes))
         weighted = false
     end
     # Rows that differ keep the plate as it is, with the runs its gathers

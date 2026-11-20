@@ -118,6 +118,20 @@ end
         @test occursin("run_partial", string(k.ast)) == runs
         verify(k, q, oracle(q, idx, x))
     end
+    # Keys that already have runs keep the authored rows until the rows
+    # repeat twice on average: below that the runs alone are at least as fast.
+    @test !RK._cell_weight_over_runs_pays(84, 48)
+    @test RK._cell_weight_over_runs_pays(96, 48)
+    distinct = [(g, z) for g in Int32[1, 3, 4] for z in 1:16]
+    for (copies, weighted) in (((2, 2, 2, 1), false), ((2,), true))
+        rows = reduce(vcat, (fill(row, copies[1 + mod(i - 1, length(copies))])
+                             for (i, row) in enumerate(distinct)))
+        idx, x = first.(rows), Float64.(last.(rows))
+        k = prepare!(cache, typed_keys; bound = (; idx, x))
+        @test occursin("_multiplicity", string(k.ast)) == weighted
+        @test occursin("run_partial", string(k.ast))
+        verify(k, q, oracle(q, idx, x))
+    end
 
     invalid = repeat(Int32[1, 5], 10)
     k = prepare!(cache, typed_keys; bound = (idx = invalid, x = cos.(eachindex(invalid))))
