@@ -1,0 +1,90 @@
+module GammaIncrementTests
+using Test, ReactiveKernels, ReactiveKernelsDistributionKernels
+using ReactiveKernelsDistributionKernels.DistributionKernelSources: loggamma
+import Enzyme, SpecialFunctions
+import DifferentiationInterface as DI
+
+@kernel increment(a, m) = begin
+    value = loggamma(m + a) - loggamma(a)
+    return value
+end
+
+@kernel reverse_increment(a, m) = begin
+    value = SpecialFunctions.loggamma(a) - SpecialFunctions.loggamma(a + m)
+    return value
+end
+
+@kernel supported(a::Float64, m::Int) = begin
+    value = a > 0 ? loggamma(a + m) - loggamma(a) : -Inf
+    return value
+end
+
+@kernel mixed_literals(m) = begin
+    value = loggamma(1.5f0 + m) - loggamma(1.5)
+    return value
+end
+
+module Other
+loggamma(x) = 3x
+end
+
+@kernel unrelated(a, m) = Other.loggamma(a + m) - Other.loggamma(a)
+
+@kernel scalar_call(a, m) =
+    SpecialFunctions.loggamma(a + m) .- SpecialFunctions.loggamma.(a)
+
+@kernel shared_call(a, m) =
+    SpecialFunctions.loggamma.(a .+ m) .- SpecialFunctions.loggamma(a)
+
+@kernel gamma_pairs(a::Vector{Float64}, counts::Vector{Int}) = begin
+    terms = plate(a, counts) do shape, n
+        loggamma(shape + n) - loggamma(shape)
+    end
+    total::Float64 = sum(terms)
+    return total
+end
+
+@testset "log-gamma differences in an authored scalar kernel" begin
+    ad = DI.AutoEnzyme(; mode=Enzyme.Reverse)
+    for (spec, sign) in ((increment, 1), (reverse_increment, -1))
+        k = prepare(spec)
+        @test occursin("_rk_gamma_increment", string(code_expr(k)))
+        @test !occursin("_rk_gamma_increment", string(code_expr(prepare(spec; simplify=false))))
+        for a in (1e-5, 2.5, 5e8), m in (0, 1, 4, 32)
+            reference = sign * (SpecialFunctions.loggamma(big(a) + m) - SpecialFunctions.loggamma(big(a)))
+            slope = sign * (SpecialFunctions.digamma(big(a) + m) - SpecialFunctions.digamma(big(a)))
+            @test k(a, m) ≈ reference rtol=2e-14 atol=1e-13
+            @test DI.derivative(x -> k(x, m), ad, a) ≈ slope rtol=2e-14 atol=1e-13
+            @test DI.derivative(n -> k(a, n), ad, float(m)) ≈ sign * SpecialFunctions.digamma(a + m)
+        end
+        @test isequal(k(3.1, 0), 0.0)
+        for (a, m) in ((2.0, 40), (2.0, 0.3), (2.0, -1), (big"2.5", big"1.3"), (1.3 + im, 0.5))
+            @test k(a, m) == sign * (SpecialFunctions.loggamma(a + m) - SpecialFunctions.loggamma(a))
+        end
+        @test k(2.5f0, 4f0) isa Float32
+        @test k(2.5f0, 4f0) ≈ sign * sum(log, 2.5f0:5.5f0)
+        @test_throws DomainError k(-0.5, 0.2)
+    end
+    guarded = prepare(supported)
+    @test guarded(-0.5, 1) == -Inf
+    @test iszero(DI.derivative(x -> guarded(x, 1), ad, -0.5))
+    mixed = prepare(mixed_literals)
+    @test mixed(2f0) === loggamma(1.5f0 + 2f0) - loggamma(1.5)
+    @test !occursin("_rk_gamma_increment", string(code_expr(mixed)))
+    @test prepare(unrelated)(2.0, 3) == 9.0
+    @test_throws MethodError prepare(scalar_call)([2.0, 3.0], [2, 4])
+    shared = prepare(shared_call)
+    @test !occursin("_rk_gamma_increment", string(code_expr(shared)))
+    @test shared(2.0, [2, 64]) ≈ SpecialFunctions.loggamma.([4.0, 66.0])
+    k32 = prepare(increment)
+    @test k32(1f6, 16f0) === loggamma(1f6 + 16f0) - loggamma(1f6)
+    for counts in (Int[], [0, 2, 5], [1, 32, 33, 70])
+        shapes = [1.5 + i for i in eachindex(counts)]
+        rows = prepare(gamma_pairs; bound = (; counts))
+        @test rows(shapes) ≈ sum((sum(j -> log(a + j), 0:n-1; init=0.0)
+                                  for (a, n) in zip(shapes, counts)); init=0.0)
+        @test DI.gradient(rows, ad, shapes) ≈
+            [sum(j -> inv(a + j), 0:n-1; init=0.0) for (a, n) in zip(shapes, counts)]
+    end
+end
+end

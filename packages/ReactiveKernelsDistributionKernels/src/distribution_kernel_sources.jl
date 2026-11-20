@@ -22,6 +22,8 @@ import SpecialFunctions
 end
 const loggamma = scalar_derivative_rule(
     loggamma_graph; primal = :y, partials = (x = :dy_dx,), name = :loggamma)
+ReactiveKernels._rw_loggamma(f::typeof(loggamma)) =
+    f === loggamma ? GlobalRef(@__MODULE__, :loggamma) : nothing
 
 @kernel logbeta_graph(a::Float64, b::Float64) = begin
     y::Float64 = SpecialFunctions.logbeta(a, b)

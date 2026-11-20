@@ -106,3 +106,31 @@ end
 const _rk_logrising = scalar_derivative_rule(
     _rk_logrising_graph; primal = :y, partials = (a = :dy_da, m = :dy_dm),
     name = :logrising)
+
+# The fallback preserves the authored additions and subtractions for types
+# with their own arithmetic, and the evaluation order of any domain errors.
+@_record_source @inline function _gamma_increment_literal(f::F, a, m, count_first, reverse) where {F}
+    if reverse
+        low = f(a)
+        return low - f(count_first ? m + a : a + m)
+    end
+    return f(count_first ? m + a : a + m) - f(a)
+end
+
+@_record_source @inline _rk_gamma_increment(f::F, a, m, count_first, reverse) where {F} =
+    _gamma_increment_literal(f, a, m, count_first, reverse)
+
+# The cutoffs include the cost of chunking the product. Float32 needs
+# shorter chunks at large shapes to keep each product representable.
+@_record_source @inline _gamma_increment_affordable(a::Float64, m) = m <= 32
+@_record_source @inline _gamma_increment_affordable(a::Float32, m) =
+    m <= 8 || (m <= 16 && a + m <= 256)
+
+@_record_source @inline function _rk_gamma_increment(f::F, a::T, m::Union{T,Base.BitInteger},
+        count_first, reverse) where {F,T<:Union{Float32,Float64}}
+    # Off support the reverse spelling evaluates the unshifted gamma first.
+    _gamma_increment_affordable(a, m) && (!reverse || a > 0) ||
+        return _gamma_increment_literal(f, a, m, count_first, reverse)
+    step = _rk_logrising(a, m)
+    return reverse ? zero(step) - step : step
+end
