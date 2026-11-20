@@ -75,6 +75,29 @@ end
         u -> sum(logpdf.(Binomial.(5, logistic.(_cn_eta(u))), y5)) + _cn_normal_prior(u), u)
 end
 
+@testset "Binomial predictor links at both tails" begin
+    # Counts both at and between the support boundaries, with repeated and
+    # distinct covariates. Compare every parameter derivative at each tail.
+    for (link, probability, points) in ((:normcdf, x -> cdf(Normal(), x), (-4.5, 4.5)),
+            (:cexpexp, x -> -expm1(-exp(x)), (-8., 2.))),
+            x in (repeat([-0.4, 0.1, 0.5], 20), collect(range(-0.5, 0.5; length = 60)))
+        n = repeat([3, 5, 7], 20)
+        y = repeat([0, 2, 7], 20)
+        ast = quote
+            a ~ Normal(0, 1)
+            b ~ Normal(0, 1)
+            eta = a .+ b .* x
+            y .~ Binomial.(n, $link.(eta))
+        end
+        f = _distributional_model(ast, (; x, y, n))
+        oracle = u -> sum(logpdf.(Binomial.(n, probability.(u[1] .+ u[2] .* x)), y)) +
+            sum(logpdf.(Normal(), u))
+        for a in points
+            _distributional_check(f, oracle, [a, -0.25])
+        end
+    end
+end
+
 @testset "count observation plates fold their normalizer" begin
     u = [0.3, -0.2]
     eta = _cn_eta(u)

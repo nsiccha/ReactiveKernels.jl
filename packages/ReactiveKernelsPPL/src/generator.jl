@@ -4124,8 +4124,8 @@ _inverse_link_expr(link::LinkFunction, value) =
 _inverse_link_expr(::Val{IdentityLink}, value) = value
 _inverse_link_expr(::Val{LogLink}, value) = :(exp.($value))
 _inverse_link_expr(::Val{LogitLink}, value) = :(_ppl_logistic.($value))
-_inverse_link_expr(::Val{ProbitLink}, value) = :(0.5 .* erfc.(-$value ./ sqrt(2)))
-_inverse_link_expr(::Val{CloglogLink}, value) = :(-expm1.(-exp.($value)))
+_inverse_link_expr(::Val{ProbitLink}, value) = :(0.5 .* erfc.(.-$value ./ sqrt(2)))
+_inverse_link_expr(::Val{CloglogLink}, value) = :(_ppl_cexpexp.($value))
 
 _prob_name(label::Symbol) = Symbol(:_ppl_p_, label)
 _logitp_name(label::Symbol) = Symbol(:_ppl_logitp_, label)
@@ -4141,7 +4141,7 @@ function _bernoulli_probit_plate_stmts(r::LikelihoodSpec, plan::StructuralPlan, 
     y = r.response
     lp = _location_node(r, plan)
     p = _prob_name(r.label)
-    pre = Expr[:($p = 0.5 .* erfc.(-$lp ./ sqrt(2)))]
+    pre = Expr[:($p = 0.5 .* erfc.(.-$lp ./ sqrt(2)))]
     yv, pv = _dovar(1), _dovar(2)
     yin, yref = _bernoulli_yplate!(pre, plan, y, r.label, yv)
     inputs = Any[yin, p]
@@ -4189,8 +4189,8 @@ function _binomial_probit_plate_stmts(r::LikelihoodSpec, plan::StructuralPlan, n
     law = m -> :(binomial(; n = $nref, logit = $lpv).$m($yv))
     ninputs, normalizer = _binomial_normalizer(yin, r, :binomial)
     stmts = _count_plate_stmts!(pre, r, plan, node, pw, inputs, law, ninputs, normalizer)
-    return Expr[pre..., :($p = 0.5 .* erfc.(-$lp ./ sqrt(2))),
-        :($logitp = log.($p) .- log1p.(-$p)),
+    return Expr[pre..., :($p = 0.5 .* erfc.(.-$lp ./ sqrt(2))),
+        :($logitp = log.($p) .- log1p.(.-$p)),
         stmts...]
 end
 
@@ -4208,8 +4208,8 @@ function _binomial_cloglog_plate_stmts(r::LikelihoodSpec, plan::StructuralPlan, 
     law = m -> :(binomial(; n = $nref, logit = $lpv).$m($yv))
     ninputs, normalizer = _binomial_normalizer(yin, r, :binomial)
     stmts = _count_plate_stmts!(pre, r, plan, node, pw, inputs, law, ninputs, normalizer)
-    return Expr[pre..., :($p = 1 .- exp.(-exp.($lp))),
-        :($logitp = log.($p) .- log1p.(-$p)),
+    return Expr[pre..., :($p = _ppl_cexpexp.($lp)),
+        :($logitp = log.($p) .- log1p.(.-$p)),
         stmts...]
 end
 
