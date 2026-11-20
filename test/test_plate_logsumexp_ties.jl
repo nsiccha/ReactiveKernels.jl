@@ -72,4 +72,45 @@ end
             Enzyme.Const(s), Enzyme.Const(counts), zero(T))) ≈ derivative atol=4eps(T) rtol=4eps(T)
     end
 end
+
+materialized_scores(o, s, a) = logsumexp(o .+ s .* a)
+
+@testset "log-sum-exp error across score magnitudes and cell counts" begin
+    for (T, spec) in ((Float32, shifted_scores32), (Float64, shifted_scores))
+        streamed = prepare(spec)
+        for n in (2, 3, 5, 318), exponent in (0, 20, 40, 50), sign in (-1, 1)
+            shift = ldexp(T(sign), exponent)
+            a = zero(T)
+            # The first stream has distinct slopes even where the type rounds
+            # the offsets onto a tie. The bound stream has at least two copies
+            # per group on average, so it exercises the counted reducer.
+            for grouped in (false, true)
+                classes = grouped ? min(3, n ÷ 2) : 3
+                ids = mod1.(1:n, classes)
+                offsets = shift .+ getindex.(Ref(T[-2, 0, 0]), ids)
+                slopes = getindex.(Ref(T[1, -1, 2]), ids)
+                reference = materialized_scores(offsets, slopes, a)
+                dref = last(Enzyme.gradient(Enzyme.Reverse, materialized_scores,
+                    Enzyme.Const(offsets), Enzyme.Const(slopes), a))
+                if grouped
+                    k = prepare(spec; bound=(; offsets, slopes), exemplars=(a,))
+                    reducer = ReactiveKernels._plate_repeated_logsumexp
+                    @test any(r -> r.op === reducer, k.plan.recipes) ||
+                          any(==(reducer), ReactiveKernels._kernel_ops(k))
+                    value = k(a)
+                    gradient = only(Enzyme.gradient(Enzyme.Reverse, k, a))
+                else
+                    value = streamed(offsets, slopes, a)
+                    gradient = last(Enzyme.gradient(Enzyme.Reverse, streamed,
+                        Enzyme.Const(offsets), Enzyme.Const(slopes), a))
+                end
+                # Absolute bounds depend on precision and addition count, never
+                # on the common shift. At large shifts the values must coincide.
+                tol = max(8, n) * eps(T)
+                @test abs(value - reference) <= tol
+                @test abs(gradient - dref) <= tol * maximum(abs, slopes)
+            end
+        end
+    end
+end
 end

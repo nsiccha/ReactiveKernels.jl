@@ -399,6 +399,17 @@ either size. A representative occurring `c` times supplies `c` copies of
 its exponential mass. The matrix and nested sums allocated zero bytes
 before and after.
 
+For finite Float32 and Float64 scores the streamed log-sum-exp carries the
+maximum and the remaining exponential mass. Its ordinary reverse derivative
+uses the relative scores, preserving the weights of tied cells even when
+adding their log multiplicity to the maximum would round back to the maximum.
+The accuracy test compares against ordinary reverse of the materialized
+`LogExpFunctions.logsumexp` at both signs of 1, 2²⁰, 2⁴⁰ and 2⁵⁰, for
+2, 3, 5 and 318 cells, streamed and grouped. The absolute tolerance is
+`max(8, n) * eps(T)` for the value and that tolerance times the largest
+absolute cell slope for the derivative. Both tolerances are independent
+of the common score offset.
+
 | Authored call or requested output | How the plate is evaluated |
 | --- | --- |
 | `sum(p; init=0)` with Float64 cells | Julia applies the authored seed. On an empty plate its result is the integer seed. |
