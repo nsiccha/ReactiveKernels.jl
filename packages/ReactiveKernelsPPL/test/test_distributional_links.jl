@@ -151,6 +151,25 @@ end
 
     x = [-0.4, 0.1, 0.6]
     y = [0.7, 1.2, 2.3]
+    @testset "named and inline scale predictors retain the same link" begin
+        for named in (true, false)
+            ast = quote
+                a ~ Normal(0, 1)
+                b ~ Normal(0, 1)
+            end
+            inner = :(a .+ b .* x)
+            named && push!(ast.args, :(scale_eta = $inner))
+            arg = named ? :scale_eta : inner
+            push!(ast.args, :(y .~ Normal.(0, Base.exp.($arg))))
+            model = _distributional_model(ast, (; x, y))
+            ref = only(model.plan.responses).scale
+            @test ref isa ScalePredictorRef
+            @test ref.link === LogLink
+            oracle = u -> sum(logpdf.(Normal.(0, exp.(u[1] .+ u[2] .* x)), y)) +
+                sum(logpdf.(Normal(), u))
+            _distributional_check(model, oracle, [0.2, -0.3])
+        end
+    end
     @testset "one value in location, scale and nu" begin
         fixture = _distributional_shared_fixture(3)
         model = _distributional_model(fixture.ast, fixture.data)
