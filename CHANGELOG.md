@@ -16,6 +16,70 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.345
+
+- A bound Normal regression keeps its least-squares statistics in more shapes.
+  Binding factors the shared design once with a pivoted QR. When a gathered
+  coefficient stands beside shared columns, binding first projects those
+  columns and the response off the gathered direction in each group. Each call
+  then evaluates the residual sum from the retained statistics instead of from
+  the rows. This now applies when the location is affine in the tracked
+  coefficients and the scale or precision varies by row through data (`sigma
+  .* w`, `sigma ./ sqrt.(p)`), when the coefficients are tuple projections or
+  enter through `muladd`, and when one gathered coefficient (`alpha[g]`)
+  stands beside scalar slopes or a bound matrix design. The plain shared-scale
+  regression `Normal.(a .+ b .* x, sigma)` took its scale out of the row sum
+  but still summed every residual on each call; it uses the statistics too.
+  Crossed indices, multiple gathered coefficients alongside shared columns,
+  and a coefficient that enters nonlinearly or twice keep the authored row
+  calculation, and a rebinding whose statistics are not valid falls back to
+  it. Priors, Jacobians and input checks are unchanged. `js_source` emits the
+  authored rows for such a regression.
+- A prepared `vcat` can refill its vector buffer from numbers and dense
+  vectors of the buffer's element type, as in `vcat(0.0, alpha)`, when the
+  length matches and the inputs do not alias the buffer.
+- When an embedded prepared kernel has discarded its source plan, `js_source`
+  raises `JSEmissionError` and names the endpoint it could not translate.
+## 0.1.344
+
+- JAX exports retry an adaptive ODE trial that overflows from a finite state.
+  A recovered solve returns its values and differentiates through its accepted
+  steps. The caller's tolerances and per-output step budget still apply.
+
+## 0.1.343
+
+- Concurrent kernel preparations can read their project preferences safely on
+  first use. A preparation's keywords still override the project settings for
+  its nested preparations.
+
+## 0.1.342
+
+- The generated reverse of a summed plate preserves finite quotients and
+  seeded derivatives when a shared divisor is subnormal or an intermediate
+  product would overflow. It checks the input range before reusing a shared
+  reciprocal and otherwise evaluates the original division.
+
+## 0.1.341
+
+- A kernel prepared with `prepare_nonallocating` can reuse the factor matrix for
+  `cholesky(Symmetric(A))` on strided Float32 or Float64 matrices and for
+  `rk_cholesky_lower(A)` on strided real matrices. A change in size or an
+  input that aliases the previous factor gets fresh storage. Both operations
+  preserve the caller's covariance and use their ordinary triangle conventions.
+
+## 0.1.340
+
+- `jax_source` can flatten plate cells that prepend scalars to a prepared
+  ragged row with `vcat`. Each scalar contributes one entry per cell,
+  including cells whose ragged row is empty.
+
+## 0.1.339
+
+- For real vectors, `jax_source` now emits `x * transpose(y)` as a matrix
+  with one row per entry of `x` and one column per entry of `y`.
+  In a ragged plate cell, the scalar inner product `transpose(x) * x`
+  sums only the valid entries.
+
 ## 0.1.338
 
 - The log rising factorial and its shape derivative keep intermediate products

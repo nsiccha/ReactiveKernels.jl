@@ -128,6 +128,7 @@ export prepare_filter, initialize_filter, filter_step, filter_stream,
 export prepare_filter_smc, tune_filter_smc, initialize_filter_smc
 export sampling_logdensity, sampling_geometry, sampling_fragment, LogDensity, ParameterGeometry
 export sampling_distribution_graph
+export observation_logdensity_split
 export RKPPLModel, RKPPLBoundModel, RKPPLSubmodel, lower_rkppl, condition, @rkppl, SurfaceLoweringError
 export marginalize, prepare_marginalized_latents, MarginalizedLatentQuery,
     marginalized_latent_draws, markov_chains
@@ -137,11 +138,11 @@ export rk_expm
 export rk_symmetric_eigvals, rk_symmetric_eigvecs
 
 include("documentation.jl")
+import ReactiveKernelsDistributionKernels: DistributionKernelSources
 include("contract.jl")
 include("structural_cache.jl")
 include("frozen.jl")
 include("sampling.jl")
-import ReactiveKernelsDistributionKernels: DistributionKernelSources
 # The general numerical callables and rule graphs are owned by RK proper;
 # existing PPL-qualified names import those same bindings for compatibility.
 include("design.jl")
