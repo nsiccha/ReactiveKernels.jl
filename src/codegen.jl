@@ -248,20 +248,7 @@ _plate_empty_total(::Type{F}) where {F} = throw(ArgumentError(
 @inline _tie_exact_logaddexp(x, y, correction=log1pexp) = x >= y ?
     (isinf(x) & (x == y) ? x : x + correction(y - x)) : y + correction(x - y)
 
-# A plate whose only consumer is `LogExpFunctions.logsumexp` streams too: the
-# accumulator folds each cell into the running log-sum-exp with
-# `_tie_exact_logaddexp`, starting from `-Inf`, the log-sum-exp of no cells.
-# That left fold can differ from `logsumexp` over the materialized vector by
-# rounding only, as a streamed sum does from Base's pairwise `sum`; at tied
-# cells its derivatives are those of `logsumexp` (the softmax), which
-# LogExpFunctions returns from 1.0.2. The accumulator is the plain
-# running value; only the cell loop adds to it, through the fold-aware
-# `_plate_total_add`. The SIMD and tiled reduction loops sum, so a plate with
-# another fold keeps the plain cell loop. The fold step stays out of line:
-# inlined into the cell loop, native Enzyme Reverse records every step's
-# branch and intermediate values, which made a streamed 318-event whole-event
-# mixture gradient slower than reducing a materialized vector (177 versus
-# 158 us); out of line it is 137 us.
+# A cell without a concrete machine-float result keeps its scalar fold.
 struct _PlateLogSumExpSeed{F} end
 
 @inline _plate_total_seed(::typeof(LogExpFunctions.logsumexp), ::Type{T},
@@ -294,6 +281,41 @@ _plate_empty_logsumexp(::Type{F}) where {F} = throw(ArgumentError(
     "inferred to a concrete type, and the fallback element type $F is not " *
     "real. Declare the cell's result type, for example " *
     "`cell::Float64 = ...`, so that the empty total is `-Inf`."))
+
+# Real floating-point cells retain the peak and the rest of the exponential
+# mass separately until the result is requested. Rounding to a single log
+# total inside the loop loses the multiplicity of tied, large-magnitude
+# cells, which changes their ordinary reverse derivatives. The tail excludes
+# one maximal cell so that log1p also preserves small contributions.
+struct _PlateLogSum{T}
+    peak::T
+    tail::T
+end
+
+@inline _plate_total_seed(::typeof(LogExpFunctions.logsumexp), ::Type{T}, fallback
+        ) where {T<:Union{Float32,Float64}} = _PlateLogSum(T(-Inf), zero(T))
+@inline _plate_total_value(s::_PlateLogSum) = s.peak + log1p(s.tail)
+
+@inline function _plate_logsum_step(s::_PlateLogSum{T}, x::T, copies) where T
+    m, tail = s.peak, s.tail
+    # LogExpFunctions returns a constant NaN for a NaN cell.
+    (isnan(x) || isnan(m)) && return _PlateLogSum(T(NaN), zero(T))
+    if x > m
+        rest = T(copies - 1)
+        m == -Inf && iszero(tail) && return _PlateLogSum(x, rest)
+        return _PlateLogSum(x, rest + (one(T) + tail) * exp(m - x))
+    end
+    # Infinite ties have no finite difference to exponentiate. Preserve the
+    # derivative of the same first infinite cell as the original fold.
+    x == m && isinf(m) && return s
+    _PlateLogSum(m, tail + T(copies) * exp(x - m))
+end
+
+@inline _plate_total_add(::typeof(LogExpFunctions.logsumexp), s::_PlateLogSum{T},
+                         x::Real) where {T} = _plate_logsum_step(s, convert(T, x), 1)
+@inline _plate_total_add(f::typeof(LogExpFunctions.logsumexp), ::_PlateLogSumExpSeed,
+                         x::T) where {T<:Union{Float32,Float64}} =
+    _plate_total_add(f, _plate_total_seed(f, T, T), x)
 
 # The raw scalar fold that the cell loop can accumulate. A finalizer or an
 # explicit seed is lowered separately, before the sum passes see the plan.
