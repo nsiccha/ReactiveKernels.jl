@@ -75,6 +75,9 @@ end
         u -> sum(logpdf.(Binomial.(5, logistic.(_cn_eta(u))), y5)) + _cn_normal_prior(u), u)
 end
 
+_cn_gradient_bytes(sampler, u) = (g = similar(u);
+    minimum(@allocated(sampler_value_and_gradient!(sampler, g, u)) for _ in 1:3))
+
 @testset "Binomial predictor links at both tails" begin
     # Counts both at and between the support boundaries, with repeated and
     # distinct covariates. Compare every parameter derivative at each tail.
@@ -95,6 +98,12 @@ end
         for a in points
             _distributional_check(f, oracle, [a, -0.25])
         end
+        # The probability and its logit are each one pass over the predictor:
+        # a gradient call allocates no row-sized temporary.
+        u = [0.3, -0.25]
+        sampler = prepare_sampler(f.built, f.plan, u;
+            backend = AutoEnzyme(; mode = Enzyme.Reverse))
+        @test _cn_gradient_bytes(sampler, u) == 0
     end
 end
 

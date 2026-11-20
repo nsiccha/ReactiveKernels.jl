@@ -782,6 +782,8 @@ ReactiveKernels._jax_function_call(ctx::ReactiveKernels._JaxContext,
 
 ReactiveKernels._jax_elementwise(::typeof(PPLGeneratedModels._ppl_logistic)) = "jax.nn.sigmoid"
 ReactiveKernels._jax_elementwise(::typeof(PPLGeneratedModels._ppl_normcdf)) = "jsp.ndtr"
+ReactiveKernels._jax_elementwise(::typeof(PPLGeneratedModels._ppl_cloglog_probability)) =
+    ReactiveKernels._jax_elementwise(PPLGeneratedModels._ppl_cexpexp)
 
 # The packed-coordinate transforms, as vector expressions (`layout.jl`). `lo`
 # and `hi` are 1-based literal bounds of the block.
