@@ -125,7 +125,12 @@ end
 
 # The plate's cell with one more operand, the row count, returning the count
 # times the cell's value. Its other operands and their positions are unchanged.
-Base.@nospecializeinfer function _cell_group_kernel(@nospecialize(op::_AuthoredPlateOp))
+_cell_group_kernel(op::_AuthoredPlateOp) =
+    _weighted_cell_kernel(op, :cell_multiplicity, Int, _cell_multiplicity_weighted,
+                          valtype(only(op.kernel.plan.want)))
+
+Base.@nospecializeinfer function _weighted_cell_kernel(@nospecialize(op::_AuthoredPlateOp),
+        name, @nospecialize(weight_type), @nospecialize(weight_cell), @nospecialize(result_type))
     cell = _plate_cell_kernel(op)
     inner = cell.plan::Plan
     readable = _dict_from(Dict{Int,Any}, (r.id => source for (r, source) in
@@ -134,16 +139,16 @@ Base.@nospecializeinfer function _cell_group_kernel(@nospecialize(op::_AuthoredP
     ig = Graph(copy(ig.values), copy(ig.recipes), copy(ig.producers),
                copy(ig.aliases), ig.version, nothing, copy(ig.checks))
     value = only(inner.want)
-    count = value!(ig, :cell_multiplicity, Int)
-    weighted = value!(ig, Symbol(value.name, :_weighted), valtype(value))
+    weight = value!(ig, name, weight_type)
+    weighted = value!(ig, Symbol(value.name, :_weighted), result_type)
     id = minimum((r.id for r in inner.recipes); init = 0) - 1
-    step = Recipe(id, (count, value), (weighted,), _cell_multiplicity_weighted,
-                  0.0, nothing, false, Expr(:call, :*, count.name, value.name))
+    step = Recipe(id, (weight, value), (weighted,), weight_cell,
+                  0.0, nothing, false, Expr(:call, :*, weight.name, value.name))
     readable[id] = step
     recipes = Recipe[inner.recipes..., step]
     template = Plan(ig, inner.have, inner.want, inner.recipes, inner.producer,
                     inner.cost, inner.candidates)
-    cell_plan = _partial_subplan(template, Value[inner.have..., count],
+    cell_plan = _partial_subplan(template, Value[inner.have..., weight],
                                  Value[weighted], recipes)
     kernel = _prepare(cell_plan, _lower_with_ops(cell_plan; inline_embedded = false)...)
     kernel = _prepared_kernel(kernel.f, kernel.constants, kernel.callables,

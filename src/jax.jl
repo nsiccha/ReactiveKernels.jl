@@ -5318,8 +5318,13 @@ function _jax_function_call(ctx::_JaxContext, ::typeof(convert), args::Vector{_P
     _jax_traceable_or_lowered(ctx, convert, args)
 end
 function _jax_function_call(ctx::_JaxContext, ::typeof(LinearAlgebra.dot), args::Vector{_PyVal})
-    _jax_result(LinearAlgebra.dot, args,
-                "jnp.vdot(" * join((_jax_masked(a, "0") for a in args), ", ") * ")")
+    # Julia pairs linear indices when the shapes differ. NumPy's default
+    # flattening order pairs different entries of a matrix and a vector.
+    function linear(a)
+        code = _jax_masked(a, "0")
+        _jax_is_array(a.T) && ndims(a.T) > 1 ? "jnp.ravel($code, order=\"F\")" : code
+    end
+    _jax_result(LinearAlgebra.dot, args, "jnp.vdot(" * join(linear.(args), ", ") * ")")
 end
 # `sizehint!(x, n)` only reserves room: Julia returns `x` itself.
 function _jax_function_call(ctx::_JaxContext, ::typeof(sizehint!), args::Vector{_PyVal})
@@ -7759,6 +7764,16 @@ function _jax_recipe(ctx::_JaxContext, p::Plan, recipe::Recipe, op::_KernelSourc
     f isa _KernelBranch && return _jax_split_outputs(ctx, recipe,
         _jax_branch(ctx, p, recipe, f, inputs))
     _has_source(recipe) || _jax_error("a source operation without its source", _jax_where(ctx))
+    # The JAX plate is already a batched array. Use its native reduction
+    # when the resolved mapper, operator and seed have the same sum type.
+    if length(inputs) == 1 && _jax_is_array(only(inputs).T)
+        plate = get(p.producer, canon_id(p.graph, only(recipe.inputs).id), nothing)
+        if plate !== nothing && plate.op isa _AuthoredPlateOp
+            fold = _plate_fold_description(recipe)
+            fold !== nothing && _plate_fold_matches_sum(fold, eltype(only(inputs).T)) &&
+                return _jax_split_outputs(ctx, recipe, _jax_call(ctx, sum, inputs))
+        end
+    end
     # A partitioned plate's decided branches take their arm before rewriting.
     recipe = _jax_lane_pruned(recipe)
     stable = _jax_stable_rewrite(ctx, p, recipe, inputs)

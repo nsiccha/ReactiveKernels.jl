@@ -75,7 +75,8 @@ Base.@nospecializeinfer _index_run_gather(@nospecialize(op)) = op === _readonly_
 function _partial_index_runs(p::Plan,bound_values::Vector{Value})
     isempty(bound_values) && return p
     g=p.graph
-    # Limit metadata construction to ancestors of a visible total-only plate.
+    # Each run accumulates a partial by addition. A retained output needs
+    # the individual gather reads, and a log total cannot add these partials.
     wanted=Set(canon_id(g,w.id) for w in p.want)
     needed=Set{ValueId}()
     for r in p.recipes

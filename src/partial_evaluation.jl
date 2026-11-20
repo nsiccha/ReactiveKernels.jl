@@ -2023,6 +2023,8 @@ function _partition_arm_hoists(variant::Plan, cell_ids, lane_roots, shared_roots
     end
 end
 
+# These consumers merge arm partials by + or multiply a repeated cell by
+# its count. A log-sum-exp needs a different operation for both steps.
 function _partition_sum_consumer(consumers)
     length(consumers) == 1 || return nothing
     r = only(consumers)
@@ -2230,7 +2232,7 @@ function partial_evaluation(p::Plan, bound, values; _data_cache = nothing)
     length(bound_values) == length(value_tuple) || throw(ArgumentError(
         "partial evaluation received $(length(bound_values)) bound ports " *
         "but $(length(value_tuple)) bound values"))
-    p = _partial_split_bound(p, bound_values)
+    p = _partial_split_bound(_normalize_plate_folds(p), bound_values)
     p = _partial_bound_statistics(p, bound_values)
     p = _partial_index_runs(p, bound_values)
     boundary = _partial_boundary(p, bound_values)
@@ -2685,7 +2687,7 @@ function _bound_entry(p::Plan, @nospecialize(ports))
     # specialization can split a guarded producer into materialized arms.
     p = _fuse_authored_plate_chains(p; cells_only = true)
     bound_values = _value_vector(ports)
-    p = _partial_split_bound(p, bound_values)
+    p = _partial_split_bound(_normalize_plate_folds(p), bound_values)
     p = _partial_bound_statistics(p, bound_values)
     p = _partial_index_runs(p, bound_values)
     boundary = _partial_boundary(p, bound_values)

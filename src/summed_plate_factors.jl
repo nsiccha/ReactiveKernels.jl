@@ -308,6 +308,8 @@ function _spf_factor(cellbody::Expr, index::Symbol, ops)
     last_statement = statements[end]
     Meta.isexpr(last_statement, :(=), 2) || return nothing
     accumulator, update = last_statement.args
+    # Factoring a shared coefficient distributes over the additive update.
+    # The three-operand log fold has no such distributive identity.
     accumulator isa Symbol &&
         _index_run_call(update, GlobalRef(@__MODULE__, :_plate_total_add), 2) &&
         update.args[2] === accumulator && update.args[3] isa Symbol || return nothing

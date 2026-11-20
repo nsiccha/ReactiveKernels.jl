@@ -23,9 +23,14 @@ ybinc = Int.(rand(rng, N) .< 1 ./ (1 .+ exp.(-(0.2 .+ 0.5 .* x))))
 ycnt = [rand(rng, 0:6) for _ in 1:N]
 ntr = fill(8, N)
 
-fam = isempty(ARGS) ? "ABCDGR" : ARGS[1]
+fam = isempty(ARGS) ? "ABCDFGR" : ARGS[1]
 report_header()
 record(r) = report(r, N)
+if occursin('F', fam)
+    include(joinpath(@__DIR__, "plate_folds.jl"))
+    probe_folds(xd, w)
+    probe_model_folds(x, y, w)
+end
 
 # ---------------------------------------------------------------- A: Gaussian
 if occursin('A', fam)
