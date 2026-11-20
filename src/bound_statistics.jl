@@ -197,43 +197,35 @@ function _ls_statistics_grouped(index::AbstractVector{<:Integer},
     k = length(columns)
     length(index) == n && all(c -> length(c) == n, columns) || throw(DimensionMismatch(
         "least-squares statistics: index, coefficient columns and responses differ in length"))
-    groups = sort!(unique(index))
+    partition = _bound_row_groups((index,))
+    labels = index[partition.lanes]
+    all(g -> typemin(Int) <= g <= typemax(Int), labels) || return _ls_unusable(k, 0, Int[], n)
+    # The statistic exposes blocks in ascending index order. Only the groups
+    # need ordering; their rows already have a stable bind-time partition.
+    block_order = issorted(labels) ? eachindex(labels) : sortperm(labels)
+    groups = Int[labels[g] for g in block_order]
     blocks = length(groups)
     usable = k >= 1 && n >= _LS_MINIMUM_ROWS_PER_PARAMETER * k * blocks &&
         all(_ls_finite, columns) && _ls_finite(b)
-    usable || return _ls_unusable(k, blocks, Vector{Int}(groups), n)
-    # Rows of each group, by a counting pass over the sorted group values.
-    position = Dict{Int,Int}(g => j for (j, g) in enumerate(groups))
-    counts = zeros(Int, blocks)
-    for g in index
-        counts[position[g]] += 1
-    end
-    starts = cumsum(vcat(1, counts))
-    order = Vector{Int}(undef, n)
-    filled = copy(starts)
-    for (i, g) in enumerate(index)
-        j = position[g]
-        order[filled[j]] = i
-        filled[j] += 1
-    end
+    usable || return _ls_unusable(k, blocks, groups, n)
     factor = zeros(k, k, blocks)
     perm = Matrix{Int}(undef, k, blocks)
     hi = zeros(k, blocks)
     lo = zeros(k, blocks)
     sh, sl = 0.0, 0.0
     for j in 1:blocks
-        rows = view(order, starts[j]:starts[j+1]-1)
+        rows = _group_rows(partition, block_order[j])
         A = Matrix{Float64}(undef, length(rows), k)
         for (c, column) in enumerate(columns), (r, i) in enumerate(rows)
             A[r, c] = column[i]
         end
         bj = Float64[b[i] for i in rows]
         result = _ls_block!(factor, perm, hi, lo, j, A, bj, scales === nothing ? nothing : view(scales, rows))
-        result === nothing && return _ls_unusable(k, blocks, Vector{Int}(groups), n)
+        result === nothing && return _ls_unusable(k, blocks, groups, n)
         bh, bl = result
         sh, sl = _ls_dd_add(sh, sl, bh, bl)
     end
-    _LSStatistics(k, blocks, factor, perm, hi, lo, Vector{Int}(groups), sh + sl, n, true)
+    _LSStatistics(k, blocks, factor, perm, hi, lo, groups, sh + sl, n, true)
 end
 
 include("mixed_least_squares.jl")

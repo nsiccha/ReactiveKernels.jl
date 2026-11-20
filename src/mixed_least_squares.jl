@@ -37,31 +37,34 @@ end
 
 function _ls_statistics_mixed(index, local_column, shared_design, response, scales)
     n, k = size(shared_design)
-    groups = Int[]
-    position = Dict{Int,Int}()
-    rowgroup = Vector{Int}(undef, n)
-    for (i, g) in enumerate(index)
-        rowgroup[i] = get!(position, g) do
-            push!(groups, g)
-            length(groups)
-        end
-    end
-    ng = length(groups)
+    length(index) == n || throw(DimensionMismatch("group index and shared design differ in length"))
+    partition = _bound_row_groups((index,))
+    ng = length(partition.lanes)
     n >= _LS_MINIMUM_ROWS_PER_PARAMETER*(ng + k) && k > 0 || return _ls_mixed_unusable(n)
+    labels = index[partition.lanes]
+    all(g -> typemin(Int) <= g <= typemax(Int), labels) || return _ls_mixed_unusable(n)
+    groups = Vector{Int}(labels)
     first_group, last_group = extrema(groups)
     consecutive = widen(last_group) - first_group == ng - 1
-    if consecutive
-        groups .= first_group:last_group
-        for i in eachindex(index)
-            rowgroup[i] = index[i] - first_group + 1
+    # Stream the design and residual in their physical order. A consecutive
+    # coordinate already names its block; for sparse labels invert the stable
+    # partition once for both passes over the data.
+    rowgroup = if consecutive
+        index
+    else
+        slots = Vector{Int}(undef, n)
+        for j in eachindex(groups), i in _group_rows(partition, j)
+            slots[i] = j
         end
+        slots
     end
+    first_block = consecutive ? first_group : 1
     # Last two columns contain the response and the local column itself.
     columns = hcat(shared_design, response, local_column)
     hi = zeros(k + 2, ng)
     lo = zero(hi)
     for i in 1:n
-        g = rowgroup[i]
+        g = Int(rowgroup[i]) - first_block + 1
         w = scales === nothing ? 1.0 : scales[i]
         t = local_column[i] / w
         for c in axes(columns, 2)
@@ -77,7 +80,7 @@ function _ls_statistics_mixed(index, local_column, shared_design, response, scal
     residual = Matrix{Float64}(undef, n, k + 1)
     max_column = 0.0
     for i in 1:n
-        g = rowgroup[i]
+        g = Int(rowgroup[i]) - first_block + 1
         w = scales === nothing ? 1.0 : scales[i]
         for c in 1:k+1
             v = columns[i, c]
@@ -104,6 +107,7 @@ function _ls_statistics_mixed(index, local_column, shared_design, response, scal
     norms = sqrt.(norm2)
     cross = [norms[g] * hi[c, g] for g in 1:ng, c in 1:k]
     all(isfinite, cross) || return _ls_mixed_unusable(n)
+    consecutive && (groups .= first_group:last_group)
     _LSMixedStatistics(shared, groups, first_group, last_group, consecutive,
         norms, cross, local_hi, local_lo, n, true)
 end

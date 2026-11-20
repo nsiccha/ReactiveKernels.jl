@@ -17,6 +17,22 @@ rss_ref(A, y, t) = setprecision(BigFloat, 256) do
 end
 rowwise(A, y, t) = sum(abs2, y .- A * t)
 
+@testset "stable partitions of bound coordinates" begin
+    for keys in (([typemax(UInt128), 0, typemax(UInt128)],),
+                 (big(2)^150 .+ [3, 0, 3],),
+                 (Int32[2, 1, 2, 1, 2], Int8[1, 2, 1, 1, 2]))
+        RK._with_row_groups() do
+            p = RK._bound_row_groups(keys)
+            @test p === RK._bound_row_groups(keys)
+            tuples = collect(zip(keys...))
+            @test tuples[p.lanes] == unique(tuples)
+            for (j, row) in enumerate(p.lanes)
+                @test RK._group_rows(p, j) == findall(isequal(tuples[row]), tuples)
+            end
+        end
+    end
+end
+
 @testset "bound-data least-squares statistics" begin
     rng = Xoshiro(20261112)
 

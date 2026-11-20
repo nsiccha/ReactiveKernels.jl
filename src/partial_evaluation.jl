@@ -2234,9 +2234,11 @@ function partial_evaluation(p::Plan, bound, values; _data_cache = nothing)
     p = _partial_bound_statistics(p, bound_values)
     p = _partial_index_runs(p, bound_values)
     boundary = _partial_boundary(p, bound_values)
-    hoisted = _data_cache === nothing ? _partial_hoisted(p, boundary, value_tuple) :
-        _data_prefix!(_data_cache, p, boundary, value_tuple)
-    last(_partial_residual(p, boundary, hoisted))
+    _with_row_groups() do
+        hoisted = _data_cache === nothing ? _partial_hoisted(p, boundary, value_tuple) :
+            _data_prefix!(_data_cache, p, boundary, value_tuple)
+        last(_partial_residual(p, boundary, hoisted))
+    end
 end
 
 """

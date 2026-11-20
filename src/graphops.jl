@@ -256,12 +256,12 @@ function _prepare_bound!(cache::PreparationCache, g::Graph, @nospecialize(have),
            _sig(g, ports), Tuple(_pass_key(p) for p in passes), on_error,
            _type_stability(), _type_stability_level(), _plan_mode(), _simplify(), _branch_arms(),
            _bound_statistics(), _plate_reverse_enabled(), _bound_exemplar_key(exemplars))
-    # The bound pre-pass reads the exemplars' types as the uncached
-    # preparation's does (`_cell_group_numbers`); without exemplars it reads
-    # none, not an enclosing preparation's.
+    # Isolate both exemplar inference and bound row partitions per preparation.
     _with_partial_exemplars(exemplars) do
-        _prepare_bound_entry!(cache, g, have, want, passes, ports, data, key, on_error,
-                              _data_cache, exemplars)
+        _with_row_groups() do
+            _prepare_bound_entry!(cache, g, have, want, passes, ports, data, key, on_error,
+                                  _data_cache, exemplars)
+        end
     end
 end
 
