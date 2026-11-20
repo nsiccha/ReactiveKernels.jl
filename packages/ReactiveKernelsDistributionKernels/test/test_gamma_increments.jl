@@ -1,6 +1,6 @@
 module GammaIncrementTests
 using Test, ReactiveKernels, ReactiveKernelsDistributionKernels
-using ReactiveKernelsDistributionKernels.DistributionKernelSources: loggamma
+using ReactiveKernelsDistributionKernels.DistributionKernelSources: loggamma, negative_binomial
 import Enzyme, SpecialFunctions
 import DifferentiationInterface as DI
 
@@ -42,6 +42,13 @@ end
     end
     total::Float64 = sum(terms)
     return total
+end
+
+@kernel guarded_counts(counts::Vector{Int}, shapes::Vector{Float64}, p::Float64) = begin
+    cells = plate(counts, shapes, Ref(p)) do n, a, prob
+        a > 0 && 0 <= prob <= 1 ? negative_binomial(a, prob).logpdf(n) : -Inf
+    end
+    return sum(cells)
 end
 
 @testset "log-gamma differences in an authored scalar kernel" begin
@@ -86,5 +93,23 @@ end
         @test DI.gradient(rows, ad, shapes) ≈
             [sum(j -> inv(a + j), 0:n-1; init=0.0) for (a, n) in zip(shapes, counts)]
     end
+end
+
+@testset "a bound branch retains the stable shape increment" begin
+    counts = [1, 0, 3, 2]
+    shapes = [1e9, 2.3, 4.7, 1e8]
+    p = 1 - 1e-10
+    k = prepare(guarded_counts; bound = (; counts, p))
+    reference = sum(zip(shapes, counts)) do (a, n)
+        sum(j -> log(big(a) + j), 0:n-1; init = big"0") -
+            SpecialFunctions.loggamma(big(n) + 1) + big(a) * log(big(p)) + n * log1p(-big(p))
+    end
+    @test k(shapes) ≈ Float64(reference) atol=3e-13 rtol=0
+    ad = DI.AutoEnzyme(; mode = Enzyme.Reverse)
+    slopes = [sum(j -> inv(a + j), 0:n-1; init=0.0) + log(p) for (a, n) in zip(shapes, counts)]
+    @test DI.gradient(k, ad, shapes) ≈ slopes atol=1e-13
+    invalid = prepare(guarded_counts; bound = (; counts = [-2], p))
+    @test invalid([-1.0]) == -Inf
+    @test DI.gradient(invalid, ad, [-1.0]) == [0.0]
 end
 end

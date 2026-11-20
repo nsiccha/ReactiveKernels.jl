@@ -169,3 +169,40 @@ least-squares preparation can hide the cost of building it at smaller sizes.
 | Bernoulli-logit | 50 | 0.163 / 0.199 | 62.8 / 76.5 | 170 / 239 | 222 / 346 |
 | Bernoulli-logit | 500 | 0.174 / 0.261 | 64.5 / 284 | 173 / 1,993 | 227 / 3,959 |
 | Bernoulli-logit | 5,000 | 2.41 / 1.51 | 248 / 2,369 | 179 / 48,226 | 216 / 91,627 |
+
+## Small integer differences of log-gammas
+
+`gamma_increments.jl` compares a log-product with two log-gamma calls independently of any distribution. Each row shifts one of four positive shapes by a whole count drawn uniformly from the top five counts up to the indicated maximum. The joint path computes the value and its shape partial from the same product. The script also times ordinary Enzyme reverse over the sum.
+
+```sh
+julia --startup-file=no --project=<env> benchmark/near_miss/gamma_increments.jl
+```
+
+In a single Julia 1.10.12-kb8 process on gordito, the first sampled Float64 maximum where the product lost was 48 for the value and 64 for the joint calculation. The ordinary Enzyme value-and-gradient call was close to a tie at 64. Float32 takes shorter product chunks at large shapes. Its value first lost at 24 for the smaller shapes and at 16 for the larger shapes. Each pair gives the product and gamma times in ns per row. The last column differentiates the sum of gamma differences with respect to a common shift of all shapes.
+
+| Shape type and range | Maximum count | Value | Value and shape partial | Ordinary value and gradient |
+| --- | ---: | ---: | ---: | ---: |
+| Float64, 0.13–39.03 | 32 | 10.54 / 12.23 | 13.51 / 25.88 | 15.59 / 38.91 |
+| Float64, 0.13–39.03 | 48 | 16.75 / 12.08 | 22.22 / 25.79 | 24.69 / 27.44 |
+| Float64, 0.13–39.03 | 64 | 18.76 / 12.05 | 26.59 / 25.85 | 27.90 / 28.24 |
+| Float32, 0.13–39.03 | 16 | 8.60 / 11.57 | 10.30 / 26.18 | 16.43 / 39.66 |
+| Float32, 0.13–39.03 | 24 | 12.74 / 11.53 | 16.85 / 26.14 | 19.27 / 27.16 |
+| Float32, 1–10 million | 8 | 10.01 / 11.56 | 12.39 / 22.86 | 14.78 / 24.53 |
+| Float32, 1–10 million | 16 | 17.90 / 11.49 | 34.69 / 35.11 | 25.08 / 24.20 |
+
+The compiler chooses a product for an authored gamma difference when both value-only and differentiated callers benefit. Float64 uses counts through 32. Float32 uses counts through 8, or through 16 when the shifted shape fits the longer product chunk. An explicit call to the rising factorial retains its product through 64 to avoid subtracting nearby log-gammas throughout its established range. The beta-binomial uses that same ceiling to choose between three rising factorials and a difference of log-betas, which is a different cost comparison.
+
+In a negative-binomial plate parameterized by shape and probability, binding the counts caches the factorials inside a guarded density. Partial evaluation then compiles the remaining arithmetic into a branch arm. Simplifying that arithmetic before compiling the arm exposes the two log-gamma calls to the same rewrite used by a scalar density. B4r and B4rc exercise small counts with repeated and continuous predictors. B4rt exercises the gamma fallback with counts 70–76. B4 and B4c exercise the mean/shape parameterization.
+
+Each pair below gives the parent and revised times in µs for one 2,000-row sampler call, interleaved in one Julia process.
+
+| Model | Density | Ordinary value and gradient |
+| --- | ---: | ---: |
+| B4r, five predictor values, counts 0–6 | 38.08 / 35.33 | 102.01 / 49.10 |
+| B4rc, continuous predictor, counts 0–6 | 38.68 / 34.29 | 102.52 / 48.77 |
+| B4rt, continuous predictor, counts 70–76 | 50.85 / 46.47 | 94.57 / 90.03 |
+| B4c, mean/shape, continuous predictor | 38.32 / 38.52 | 71.57 / 70.81 |
+
+```sh
+julia --startup-file=no --project=<env> benchmark/near_miss/probe_families.jl B 2000 '^B4'
+```
