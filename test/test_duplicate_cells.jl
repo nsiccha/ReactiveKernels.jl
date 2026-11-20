@@ -31,6 +31,17 @@ end
     total::Float64 = sum(terms)
     return total
 end
+# A direct total and its optional sum of equal cells are two producers of
+# the same port. The direct calculation also works without a binding.
+@kernel alternative_total(q::Float64, x::Vector{Float64}) = begin
+    total::Float64 = sum(abs2, x .+ q)
+    cells = plate(x) do xi
+        abs2(xi + q)
+    end
+    total::Float64 = ReactiveKernels._grouped_sum(cells)
+    return total
+end
+
 # Intercepts gathered through a bound group index.
 @kernel logit_groups(q::Vector{Float64}, idx::Vector{Int}, x::Vector{Float64},
                      y::Vector{Bool}) = begin
@@ -420,6 +431,27 @@ end
     @test !grouped(k)
     g = Float64[sum(y), sum(y .* reverse(x))]
     verify(k, coef, (sum(coef .* g), g))
+end
+
+@testset "a grouped sum competes with the direct producer on each binding" begin
+    cache = PreparationCache()
+    program = plan(alternative_total)
+    q = 0.5
+    for (x, weighted) in ((repeat([3., 1., 2.], 10), true), (collect(1.:30), false),
+                          (repeat([-1., 4.], 150), true), (Float64[], false))
+        want = abs2.(x .+ q)
+        @test prepare(program)(q, x) ≈ sum(want)
+        for k in (prepare!(cache, alternative_total; bound = (; x)),
+                  prepare(program; bound = program.have[2] => x))
+            @test grouped(k) == weighted
+            @test k(q) ≈ sum(want)
+            @test !any(RK._grouped_sum_choice, k.plan.recipes)
+        end
+        query = prepare!(cache, alternative_total; bound = (; x), want = (:cells, :total))
+        cells, total = query(q)
+        @test cells ≈ want
+        @test total ≈ sum(want)
+    end
 end
 
 @testset "duplicate cells: retained loops across data sizes" begin

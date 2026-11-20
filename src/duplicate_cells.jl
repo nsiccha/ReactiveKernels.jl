@@ -197,7 +197,7 @@ function _cell_private_layout!(g, recipe, columns, gathers, sources, known, reci
                             r.cse_key, r.effectful, r.source)
         known[cid(only(r.outputs))] = value
     end
-    (; expansion = (recipe,), key = (:private_gather_order, recipe.id, metadata))
+    (; expansion = (recipe,), key = (:private_gather_order, recipe.id, metadata), weighted = false)
 end
 
 # Compare the savings from hoisting each gather, including gathers that
@@ -629,5 +629,108 @@ Base.@nospecializeinfer function _cell_group_recipe(
         replacement, recipe.cost, nothing, false, recipe.source))
     # The replaced gathers and bound vectors, and what only they read.
     _cell_group_drop_unread!(g, recipes, vcat(expansion, pending), want, stale)
-    (; expansion, key)
+    (; expansion, key, weighted)
+end
+
+# An optional sum producer of a port that also has a direct formula. The
+# planner uses its ordinary preferences without bound data. Binding may use
+# this producer if the plate actually acquired multiplicity weights.
+_grouped_sum(xs) = sum(xs)
+_grouped_sum(xs, offset) = sum(xs) + offset
+
+# These dependencies keep both ordinary producers available during binding.
+# The third value is the sum before an optional offset.
+_grouped_sum_default(direct, grouped, subtotal) = direct
+_grouped_sum_choice(r) = r.op === _grouped_sum_default
+
+function _grouped_sum_candidates(p::Plan, bound::Vector{Value})
+    (_simplify() && !isempty(bound)) || return p
+    p.candidates === p.recipes && return p
+    # Dominance pruning can omit the alternative sum when the direct formula
+    # reads only HAVE. Its cell is still present among its reachable inputs.
+    g = p.graph
+    optional(r) = _kernel_operation_identity(r) === _grouped_sum && length(r.inputs) in (1, 2)
+    first_option = findfirst(optional, g.recipes)
+    first_option === nothing && return p
+    cid(v) = canon_id(g, v.id)
+    # A candidate must be a single authored plate over inputs already
+    # available to the direct formula. Never speculate another upstream cut.
+    have = Set(cid(v) for v in p.have)
+    by_result = Dict{ValueId,Tuple{Recipe,Recipe}}()
+    claimed = Set{ValueId}()
+    for i in first_option:length(g.recipes)
+        alt = g.recipes[i]
+        optional(alt) && length(alt.outputs) == 1 || continue
+        result, rows = cid(only(alt.outputs)), cid(first(alt.inputs))
+        selected = get(p.producer, result, nothing)
+        selected === nothing && continue
+        !selected.effectful && length(selected.outputs) == 1 && selected.id != alt.id || continue
+        (rows in have || rows in claimed || haskey(p.producer, rows) || haskey(by_result, result)) && continue
+        plates = filter(r -> r.op isa _AuthoredPlateOp && !r.effectful &&
+            length(r.outputs) == 1 && cid(only(r.outputs)) == rows, p.candidates)
+        length(plates) == 1 || continue
+        by_result[result] = (only(plates), alt)
+        push!(claimed, rows)
+    end
+    isempty(by_result) && return p
+    copied = Graph(copy(g.values), copy(g.recipes), copy(g.producers),
+                   copy(g.aliases), g.version, nothing, copy(g.checks))
+    available = copy(have)
+    dataonly = Set(cid(v) for v in bound)
+    recipes = Recipe[]
+    next_id = minimum((r.id for r in p.recipes); init = 0) - 1
+    for r in p.recipes
+        choice = length(r.outputs) == 1 ? get(by_result, cid(only(r.outputs)), nothing) : nothing
+        if choice !== nothing
+            plate, alt = choice
+            if all(v -> cid(v) in available, plate.inputs) &&
+                    all(v -> cid(v) in dataonly, Base.tail(alt.inputs)) &&
+                    any(v -> !(cid(v) in dataonly), plate.inputs)
+                result = only(r.outputs)
+                direct = value!(copied, Symbol(result.name, :_direct), valtype(result))
+                total = value!(copied, Symbol(result.name, :_grouped_sum), valtype(result))
+                rows = only(plate.outputs)
+                # Keep the direct producer first so its bound constants have the
+                # original slots if binding selects it.
+                push!(recipes, Recipe(r.id, r.inputs, (direct,), r.op, r.cost, r.cse_key,
+                                      r.effectful, r.source))
+                push!(recipes, plate, Recipe(alt.id, (rows,), (total,), sum, alt.cost,
+                    nothing, false, Expr(:call, :sum, rows.name)))
+                subtotal = total
+                if length(alt.inputs) == 2
+                    offset = last(alt.inputs)
+                    total = value!(copied, Symbol(result.name, :_offset_sum), valtype(result))
+                    push!(recipes, Recipe(next_id, (subtotal, offset), (total,), +, 0.0,
+                        nothing, false, Expr(:call, :+, subtotal.name, offset.name)))
+                    next_id -= 1
+                end
+                r = Recipe(next_id, (direct, total, subtotal), r.outputs, _grouped_sum_default, 0.0, nothing, false)
+                next_id -= 1
+            end
+        end
+        push!(recipes, r)
+        union!(available, cid(v) for v in r.outputs)
+        all(v -> cid(v) in dataonly, r.inputs) && union!(dataonly, cid(v) for v in r.outputs)
+    end
+    length(recipes) == length(p.recipes) && return p
+    template = Plan(copied, p.have, p.want, p.recipes, p.producer, p.cost, p.candidates)
+    _partial_subplan(template, p.have, p.want, recipes)
+end
+
+# Restore the chosen producer on the original port. A shared predictor or a
+# requested pointwise value remains reachable from its other readers.
+function _select_grouped_sum!(p, g, recipes, pending, r, weighted)
+    direct, alt, subtotal = r.inputs
+    sum_recipe = p.producer[canon_id(g, subtotal.id)]
+    chosen = _plain_sum_recipe(sum_recipe) && canon_id(g, only(sum_recipe.inputs).id) in weighted
+    use, discard = chosen ? (alt, direct) : (direct, alt)
+    at = findlast(q -> use in q.outputs, recipes)::Int
+    producer = recipes[at]
+    recipes[at] = Recipe(producer.id, producer.inputs, r.outputs, producer.op, producer.cost,
+                         producer.cse_key, producer.effectful, producer.source)
+    stale = Set((canon_id(g, discard.id),))
+    kept = Value[p.want...]
+    append!(kept, (a for c in p.checks for a in c.args if a isa Value))
+    _cell_group_drop_unread!(g, recipes, pending, kept, stale)
+    chosen
 end

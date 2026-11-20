@@ -2037,7 +2037,7 @@ _partial_inner_plates(p::Plan, known, one_object::Set{ValueId}) =
 # `rewrites` (every later binding with the same signature then has the same
 # plan up to its `_BoundConstant` values), and `nothing` otherwise.
 function _partial_inner_plates(p::Plan, known, rewrites, one_object::Set{ValueId})
-    any(r -> r.op isa _AuthoredPlateOp, p.recipes) || return p, ()
+    any(r -> r.op isa _AuthoredPlateOp || _grouped_sum_choice(r), p.recipes) || return p, ()
     # A shallow structural copy preserves public Value identities and recipe
     # operations. Only its value registry is extended; no shared graph changes.
     g = p.graph
@@ -2056,10 +2056,17 @@ function _partial_inner_plates(p::Plan, known, rewrites, one_object::Set{ValueId
     # A worklist: an arm plate emitted by the branch partition is examined
     # again (a nested arm or a further branch in its cell), and a rewritten
     # `sum` consumer replaces the original later in the queue.
+    weighted = any(_grouped_sum_choice, p.recipes) ? Set{ValueId}() : nothing
     pending = copy(p.recipes)
     next_rewrites = rewrites
     while !isempty(pending)
         r = popfirst!(pending)
+        if _grouped_sum_choice(r)
+            chosen = _select_grouped_sum!(p, copied, recipes, pending, r, weighted)
+            push!(signature, (:grouped_sum, r.id, chosen))
+            changed = true
+            continue
+        end
         # Both passes below leave every other recipe as it is. Testing here
         # spares a dynamic call per recipe of the residual and binding.
         r.op isa _AuthoredPlateOp || (push!(recipes, r); continue)
@@ -2105,6 +2112,9 @@ function _partial_inner_plates(p::Plan, known, rewrites, one_object::Set{ValueId
             else
                 changed = true
                 push!(signature, grouped.key)
+                if weighted !== nothing && grouped.weighted
+                    push!(weighted, canon_id(copied, only(r.outputs).id))
+                end
                 append!(recipes, grouped.expansion)
             end
             continue
@@ -2230,6 +2240,7 @@ function partial_evaluation(p::Plan, bound, values; _data_cache = nothing)
     length(bound_values) == length(value_tuple) || throw(ArgumentError(
         "partial evaluation received $(length(bound_values)) bound ports " *
         "but $(length(value_tuple)) bound values"))
+    p = _fuse_authored_plate_chains(_grouped_sum_candidates(p, bound_values); cells_only = true)
     p = _partial_split_bound(p, bound_values)
     p = _partial_bound_statistics(p, bound_values)
     p = _partial_index_runs(p, bound_values)
@@ -2685,15 +2696,15 @@ end
 function _bound_entry(p::Plan, @nospecialize(ports))
     # Keep a cell's single-use argument producer inside the cell before bound
     # specialization can split a guarded producer into materialized arms.
-    p = _fuse_authored_plate_chains(p; cells_only = true)
     bound_values = _value_vector(ports)
+    p = _fuse_authored_plate_chains(_grouped_sum_candidates(p, bound_values); cells_only = true)
     p = _partial_split_bound(p, bound_values)
     p = _partial_bound_statistics(p, bound_values)
     p = _partial_index_runs(p, bound_values)
     boundary = _partial_boundary(p, bound_values)
     prefix = isempty(boundary.constants) ? nothing :
              _prepare_plan(_partial_prefix_plan(p, boundary))
-    plates = any(r -> r.op isa _AuthoredPlateOp, boundary.residual)
+    plates = any(r -> r.op isa _AuthoredPlateOp || _grouped_sum_choice(r), boundary.residual)
     _BoundEntry(p, boundary, prefix, plates, _partial_index_run_slots(p.graph,boundary),
                 Dict{Any,Vector{Recipe}}(), Dict{Any,Any}(), Dict{Any,Any}())
 end

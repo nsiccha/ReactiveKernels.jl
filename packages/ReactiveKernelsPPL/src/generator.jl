@@ -3592,13 +3592,6 @@ end
 # The Float64 response of a GLM object, named so binding folds it.
 _yfloat_name(label::Symbol) = Symbol(:_ppl_yf_, label)
 
-# A fused form keeps its emitter's statements through the pointwise plate,
-# which `:pointwise` queries read, and replaces the summed node.
-function _through_pointwise(stmts::Vector{Expr}, r::LikelihoodSpec)
-    pw = _pw_name(r.label)
-    return stmts[1:findfirst(st -> st.head === :(=) && st.args[1] === pw, stmts)]
-end
-
 # Fused whole-vector Binomial-logit likelihood (base case). For counts the
 # contract keeps within `0..n`, `Σ binomial(; n = nᵢ, logit = ηᵢ).logpdf(yᵢ)`
 # is `Σ yᵢ·ηᵢ − Σ nᵢ·log1pexp(ηᵢ) + C`, with `C = Σ log C(nᵢ, yᵢ)` a NAMED
@@ -3619,14 +3612,25 @@ function _binomial_wholevec_stmts(r::LikelihoodSpec, plan::StructuralPlan, node:
         scalar ? :(Float64($(r.trials))) : :(Float64.($(r.trials)))
     tail = scalar ?
         :($nf * sum(log1pexp, $lp)) : :(dot($nf, log1pexp.($lp)))
-    return Expr[
-        _through_pointwise(_binomial_plate_stmts(r, plan, node, _pw_name(r.label)), r)...,
-        :($yf = Float64.($y)),
+    # The two producers share their data-only binomial coefficient. A grouped
+    # sum competes with the direct formula only when binding weighted its cells.
+    pw = _pw_name(r.label)
+    pwk = Symbol(:_ppl_pwk_, r.label)
+    plate = _binomial_plate_stmts(r, plan, node, pw)
+    point = findfirst(st -> _assigned_name(st) === pw, plate)
+    rows = findfirst(st -> _assigned_name(st) === pwk, plate)
+    yi = _is_bool_column(plan.columns[y]) ? Symbol(:_ppl_yi_, r.label) : y
+    out = Expr[plate[1:point]...,
+        :($yf = Float64.($yi)),
         :($nf = $trials),
         :($cterm = sum(loggamma.($nf .+ 1.0) .- loggamma.($yf .+ 1.0) .-
             loggamma.($nf .- $yf .+ 1.0))),
         :($node::Float64 = dot($yf, $lp) - $tail + $cterm),
     ]
+    if rows !== nothing
+        push!(out, plate[rows], :($node::Float64 = $(GlobalRef(ReactiveKernels, :_grouped_sum))($pwk, $cterm)))
+    end
+    return out
 end
 
 # Trials the fused Binomial form reads: a number (a literal or bound data),

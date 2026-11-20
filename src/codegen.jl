@@ -303,8 +303,9 @@ function _plate_total_consumer_fold(recipe::Recipe)
     callee = recipe.source.args[1]
     (callee === :sum || callee === GlobalRef(Base, :sum)) &&
         (recipe.op === sum || recipe.op isa _KernelSourceOp) && return sum
-    _kernel_operation_identity(recipe) === LogExpFunctions.logsumexp &&
-        return LogExpFunctions.logsumexp
+    op = _kernel_operation_identity(recipe)
+    op === _grouped_sum && length(recipe.inputs) == 1 && return sum
+    op === LogExpFunctions.logsumexp && return LogExpFunctions.logsumexp
     nothing
 end
 
@@ -9790,10 +9791,6 @@ end
 function _prepare_plan_body(p::Plan; passes = (), bound = (), on_error = nothing,
                             exemplars = nothing, _data_cache = nothing)
     p = _kernel_error_policy(p, on_error)
-    # Compose cell-only producers before the top-level bound split. Other
-    # eligible chains compose after that split but before guarded cells are
-    # partitioned, so data-only producers can still be cached.
-    bound === () || (p = _fuse_authored_plate_chains(p; cells_only = true))
     # The bound pre-pass uses the same exemplars to type the remaining HAVE ports.
     unbound = p
     p = _with_partial_exemplars(() -> _partial_apply(unbound, bound; _data_cache),

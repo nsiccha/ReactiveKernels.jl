@@ -117,3 +117,35 @@ end
         @test ordered ≈ -log1p.(exp.(ifelse.(y, -eta, eta)))
     end
 end
+
+const _DUP_BINOMIAL = @rkppl begin
+    a ~ Normal(0, 1)
+    b ~ Normal(0, 2)
+    y .~ Binomial.(n, logistic.(a .+ b .* x))
+end
+
+@testset "Binomial-logit selects its sum or direct formula on rebinding" begin
+    x = Float64.(mod.(1:210, 5))
+    y = mod.(1:210, 7)
+    n = 7 .+ mod.(1:210, 3)
+    model(x, n, y) = _DUP_BINOMIAL(; x, n) | (; y)
+    built = build_kernel(model(x, n, y))
+    u = [0.2, -0.3]
+    previous = nothing
+    for (rows, successes, trials, grouped) in ((x, y, n, true),
+            (collect(range(-1., 1.; length = length(x))), y, n, false),
+            (reverse(x), reverse(y), reverse(n), true))
+        p = model(rows, trials, successes)
+        sampler() = prepare_sampler(built, p, u;
+            backend = AutoEnzyme(; mode = Enzyme.Reverse), native_forward_batch = false)
+        selected = sampler()
+        @test _dup_grouped(selected) == grouped
+        direct = ReactiveKernels._with_simplify(sampler, false)
+        @test !_dup_grouped(direct)
+        _dup_agree(selected, direct, (u, -u))
+        if grouped
+            previous === nothing || @test previous.kernel.f === selected.kernel.f
+            previous = selected
+        end
+    end
+end
