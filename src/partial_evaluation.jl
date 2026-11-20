@@ -780,7 +780,7 @@ function _partial_stable_leaf(leaf, mapping, names, positions, op)
     record isa _KernelSource && _source_native(record) === nothing &&
         isempty(_source_captures(record)) || return nothing
     root = _kernel_branch_unwrap(_kernel_split_replace(leaf.source, mapping))
-    _partial_call_tree(root) || return nothing
+    _kernel_call_tree(root) || return nothing
     args = Symbol[names[i] for i in positions]
     allunique(args) || return nothing
     mod = _kernel_endpoint_source_module(op)
@@ -792,11 +792,6 @@ function _partial_stable_leaf(leaf, mapping, names, positions, op)
     rewritten = _stable_rewrites(ast, ())
     rewritten === ast ? nothing : compile(rewritten)
 end
-
-# A tree of calls and qualified names has no bindings of its own. A source
-# with lexical state or control flow keeps its original split callable.
-_partial_call_tree(x) = !(x isa Expr) ||
-    (x.head in (:call, :.) && all(_partial_call_tree, x.args))
 
 # Inline endpoints and sequential arm bindings already have an authored graph.
 # Its dependency edges distinguish bound expressions from live locals without

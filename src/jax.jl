@@ -4839,13 +4839,17 @@ function _jax_stable_rewrite(ctx::_JaxContext, p::Plan, view, operands, inputs; 
         append!(values, d[3])
     end
     alone || !isempty(definitions) || return nothing
+    body = _jax_stable_body(view, params, definitions)
+    body === nothing ? nothing : (expr = body, names = params, values = values, mod = view.mod)
+end
+
+function _jax_stable_body(view, params, definitions = Dict{Symbol,Any}())
     ast = Expr(:->, Expr(:tuple, params...), Expr(:block, view.expr))
     rewritten = _stable_rewrites(ast, (), definitions; parts = false)
     rewritten === ast && return nothing
     body = rewritten.args[2]
     body = length(body.args) == 1 ? only(body.args) : body
-    (expr = _jax_unqualify(body, view.mod, view.assigned, view.names), names = params,
-     values = values, mod = view.mod)
+    _jax_unqualify(body, view.mod, view.assigned, view.names)
 end
 
 # A recipe's computation as the stable rewrites read it: its expression, the
@@ -6069,6 +6073,13 @@ function _jax_source_call(ctx::_JaxContext,
     length(params) == length(args) ||
         _jax_error("an embedded operation takes ", length(params), " arguments, not ",
                    length(args), _jax_where(ctx))
+    # A spliced endpoint calls its scalar operations directly, including the
+    # arms of a nested branch. These calls bypass recipe-level simplification.
+    root = _kernel_branch_unwrap(body)
+    if _simplify() && captures isa NamedTuple && isempty(captures) && _kernel_call_tree(root)
+        stable = _jax_stable_body(_jax_stable_view(root, params, mod), params)
+        stable === nothing || (body = stable)
+    end
     ctx.host === nothing ||
         return _jax_bind!(ctx, :value, _jax_source_expr(ctx, body, params, args, mod, captures))
     # The spliced body is translated in place as authored code is: its value

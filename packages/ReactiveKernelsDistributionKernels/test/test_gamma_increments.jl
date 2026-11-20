@@ -3,6 +3,7 @@ using Test, ReactiveKernels, ReactiveKernelsDistributionKernels
 using ReactiveKernelsDistributionKernels.DistributionKernelSources: loggamma, negative_binomial
 import Enzyme, SpecialFunctions
 import DifferentiationInterface as DI
+include(joinpath(@__DIR__, "../../../test/jax_python.jl"))
 
 @kernel increment(a, m) = begin
     value = loggamma(m + a) - loggamma(a)
@@ -48,7 +49,8 @@ end
     cells = plate(counts, shapes, Ref(p)) do n, a, prob
         a > 0 && 0 <= prob <= 1 ? negative_binomial(a, prob).logpdf(n) : -Inf
     end
-    return sum(cells)
+    total::Float64 = sum(cells)
+    return total
 end
 
 @testset "log-gamma differences in an authored scalar kernel" begin
@@ -111,5 +113,17 @@ end
     invalid = prepare(guarded_counts; bound = (; counts = [-2], p))
     @test invalid([-1.0]) == -Inf
     @test DI.gradient(invalid, ad, [-1.0]) == [0.0]
+
+    source = jax_source(guarded_counts; have = (:counts, :shapes, :p), want = :total,
+                        data = (:counts, :p))
+    @test occursin("_logrising_product", string(source))
+    if rk_jax_available()
+        result = rk_jax_evaluate(source, :kernel, (shapes, counts, p); prepare = true, grad = true)
+        @test result.value ≈ Float64(reference) atol=3e-13 rtol=0
+        @test result.grad ≈ slopes atol=1e-13
+        inactive = rk_jax_evaluate(source, :kernel, ([-1.0], [-2], p); prepare = true, grad = true)
+        @test inactive.value == -Inf
+        @test inactive.grad == [0.0]
+    end
 end
 end

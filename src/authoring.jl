@@ -4149,6 +4149,10 @@ function _kernel_branch_unwrap(ex)
     length(statements) == 1 ? _kernel_branch_unwrap(only(statements)) : ex
 end
 
+# A tree of calls and qualified names has no local bindings or control flow.
+_kernel_call_tree(x) = !(x isa Expr) ||
+    (x.head in (:call, :.) && all(_kernel_call_tree, x.args))
+
 # One part of a branch recipe as a construction expression, plus the recipe
 # arguments it consumes: a leaf is a closure over its own free ports (in
 # recipe-argument order); a nested branch is a `_KernelBranch` consuming every
