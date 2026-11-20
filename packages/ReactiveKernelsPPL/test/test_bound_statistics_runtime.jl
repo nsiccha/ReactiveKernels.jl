@@ -96,9 +96,11 @@ end
         fit = model(; inputs...) | (; y)
         built = build_kernel(fit)
         k = prepare_query(built, fit, :sampler; exemplars = (u,))
-        stats = only(filter(s -> s isa ReactiveKernels._LSWeightedStatistics, k.constants))
-        @test stats.fit.usable == (n > 0)
-        if model === by_product && stats.fit.usable
+        # A binding without rows has no usable fit and binds none.
+        stats = filter(s -> s isa ReactiveKernels._LSWeightedStatistics, k.constants)
+        @test length(stats) == (n > 0)
+        @test all(s -> s.fit.usable, stats)
+        if model === by_product && !isempty(stats)
             # The product location and row scales both belong to the fallback.
             @test !any(r -> r.op isa ReactiveKernels._AuthoredPlateOp &&
                 any(v -> v.name in (:x, :z, :w), r.inputs), k.plan.recipes)
@@ -125,7 +127,8 @@ end
         m ~ Normal(0, 1); sigma ~ Exponential(1.0)
         y .~ Normal.(m, sigma)
     end
-    y = [sin(i) for i in 1:48]
+    # Enough rows that the statistics cost less than the vectorized loop.
+    y = [sin(i) for i in 1:480]
     fit = iid() | (; y)
     built = build_kernel(fit)
     point = [a, logscale]
@@ -159,11 +162,14 @@ end
         beta = [0.1*j for j in 1:width]
         u = [a; logsigma; beta]
         kernel = prepare_query(built, fit, :sampler; exemplars = (u,))
-        stats = only(c for c in kernel.constants if
-            c isa Union{ReactiveKernels._LSStatistics,ReactiveKernels._LSWeightedStatistics})
-        design = stats isa ReactiveKernels._LSWeightedStatistics ? stats.fit : stats
-        @test design.usable == (n > 0 && !deficient)
-        if design.usable
+        # The lazy location binds its fit with a `usable` flag. The
+        # scale-guarded one binds a fit only where the binding runs it.
+        stats = [c for c in kernel.constants if
+            c isa Union{ReactiveKernels._LSStatistics,ReactiveKernels._LSWeightedStatistics}]
+        usable = any(c -> (c isa ReactiveKernels._LSWeightedStatistics ? c.fit : c).usable, stats)
+        @test length(stats) == (model === common || usable)
+        @test usable == (n > 0 && !deficient)
+        if usable
             @test !any(r -> !(r.op isa ReactiveKernels._LSRegion) &&
                 any(v -> v.name === :X, r.inputs), kernel.plan.recipes)
         end
@@ -186,6 +192,75 @@ end
         got, _ = sampler_value_and_gradient!(q, actual, u)
         @test got ≈ value
         @test actual ≈ gradient
+    end
+end
+
+@testset "a binding runs its statistics only where they cost less" begin
+    # The bound fits among a program's constants, whichever form holds them.
+    fits(k) = filter(!isnothing, map(ReactiveKernels._ls_fit, collect(k.constants)))
+    shape(k) = replace(string(code_expr(k)), r"#\d+" => "#")
+    # Coefficients declared as numbers, and read from a declared vector.
+    numbers = @rkppl begin
+        a ~ Flat(); b ~ Flat(); sigma ~ restricted(Flat(), 0, Inf)
+        y .~ Normal.(a .+ b .* x, sigma)
+    end
+    vector = @rkppl begin
+        beta[1:2] .~ Flat()
+        sigma ~ restricted(Flat(), 0, Inf)
+        mu = beta[1] .+ beta[2] .* x
+        y .~ Normal.(mu, sigma)
+    end
+    # A scale that is no parameter: the fit is the lazy location's.
+    fixed = @rkppl begin
+        a ~ Flat(); b ~ Flat()
+        y .~ Normal.(a .+ b .* x, 1.2)
+    end
+    a, b, sigma = 0.3, -0.6, 1.2
+    # (rows, distinct rows, statistics). 240 rows of two binary columns are
+    # four distinct rows: the grouped loop costs less than any statistics.
+    cases = ((240, 4, false), (60, 60, false), (2000, 2000, true), (2000, 500, true))
+    for model in (numbers, vector, fixed), (n, distinct, statistics) in cases
+        base = distinct == 4 ? [(0.0, 0.0), (0.0, 1.0), (1.0, 0.0), (1.0, 1.0)] :
+            [(cos(i), sin(3i)) for i in 1:distinct]
+        rows = [base[mod1(7i, distinct)] for i in 1:n]
+        x, y = first.(rows), last.(rows)
+        fit = model(; x) | (; y)
+        built = build_kernel(fit)
+        named(a, b, sigma) = model === numbers ? (; a, b, sigma) :
+            model === vector ? (; beta = [a, b], sigma) : (; a, b)
+        u = collect(Float64, unconstrain(built.layout, named(a, b, sigma)))
+        # Where each coordinate sits in the packed point.
+        at(moved) = findfirst(!iszero, collect(Float64, unconstrain(built.layout, moved)) .- u)
+        ia, ib = at(named(a + 1, b, sigma)), at(named(a, b + 1, sigma))
+        is = model === fixed ? nothing : at(named(a, b, 2sigma))
+        k = prepare_query(built, fit, :sampler; exemplars = (u,))
+        literal = with_bound_statistics(false) do
+            prepare_query(build_kernel(fit), fit, :sampler; exemplars = (u,))
+        end
+        @test length(fits(k)) == statistics
+        @test all(fit -> fit.usable, fits(k))
+        # Rows that repeat are grouped in either program: in the plan without
+        # the rewrite, and in the authored arm beside the statistics.
+        grouped(q) = [length(c) for c in q.constants if c isa Vector{Int}]
+        @test grouped(literal) == (distinct < n ? [distinct] : Int[])
+        @test grouped(k) == grouped(literal)
+        # Where the rows cost less, the program is the one without the rewrite.
+        statistics || @test shape(k) == shape(literal)
+        residual = y .- a .- b .* x
+        # A scale parameter adds its transform's log-Jacobian and a coordinate.
+        reference = sum(-log(2pi) / 2 .- log(sigma) .- (residual ./ sigma) .^ 2 ./ 2) +
+            (is === nothing ? 0.0 : log(sigma))
+        expected = zeros(length(u))
+        expected[ia] = sum(residual) / sigma^2
+        expected[ib] = sum(residual .* x) / sigma^2
+        is === nothing || (expected[is] = sum((residual ./ sigma) .^ 2 .- 1) + 1)
+        q = prepare_sampler(built, fit, u; backend)
+        gradient = similar(u)
+        value, _ = sampler_value_and_gradient!(q, gradient, u)
+        @test value ≈ reference rtol = 1e-12
+        @test q(u) ≈ reference rtol = 1e-12
+        @test gradient ≈ expected rtol = 1e-10
+        @test gradient_bytes(q, u) == 0
     end
 end
 
