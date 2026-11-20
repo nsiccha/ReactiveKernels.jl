@@ -319,10 +319,11 @@ end
 
 # The raw scalar fold that the cell loop can accumulate. A finalizer or an
 # explicit seed is lowered separately, before the sum passes see the plan.
-function _plate_total_consumer_fold(recipe::Recipe)
-    fold = _plate_fold_description(recipe)
+_plate_total_consumer_fold(recipe::Recipe) = _plate_raw_reducer(_plate_fold_description(recipe))
+
+function _plate_raw_reducer(fold)
     fold === nothing && return nothing
-    fold.init === nothing && (fold.reducer === sum || fold.reducer === LogExpFunctions.logsumexp) ?
+    fold.init === nothing && (fold.reducer === sum || fold.reducer === LogExpFunctions.logsumexp || fold.reducer isa _PlateFolds) ?
         fold.reducer : nothing
 end
 

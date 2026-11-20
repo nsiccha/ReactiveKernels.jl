@@ -3,16 +3,38 @@
 # In particular, a user-defined binary function or a left fold keeps its call.
 _plate_counted_fold(f) = false
 
-# Membership is the permission to reassociate. An additive pass can multiply
-# a cell by its frequency and combine partial sums with +. A logarithmic
-# reduction combines partials in log space and scales mass, not log values.
-# Keep an authored seed separate from the algebra's empty value: it can
-# change the accumulator's element type even when its value is zero.
+# A fixed tuple of requested reductions, with one accumulator per distinct
+# fold. Selecting several outputs is structural; the number of cells remains
+# a runtime loop extent.
+struct _PlateFolds{F} end
+(f::_PlateFolds{F})(xs) where {F} = map(g -> g(xs), F)
+struct _PlateTotals{T}
+    parts::T
+end
+struct _PlateTotalPart{I} end
+(::_PlateTotalPart{I})(parts) where {I} = getfield(parts, I)
+_plate_fold_ref(f::_PlateFolds) = QuoteNode(f)
+@inline _fold_seed(f, ::Type{T}, marker) where {T} = _plate_total_seed(f, T, marker)
+@inline _fold_seed(::typeof(sum), ::Type{T}, marker) where {T} = _plate_total_seed(T, marker)
+@inline _fold_add(f, total, x) = _plate_total_add(f, total, x)
+@inline _fold_add(::typeof(sum), total, x) = _plate_total_add(total, x)
+@inline _plate_total_seed(::_PlateFolds{F}, ::Type{T}, marker) where {F,T} =
+    _PlateTotals(map(f -> _fold_seed(f, T, marker), F))
+@inline _plate_total_add(::_PlateFolds{F}, t::_PlateTotals, x) where {F} =
+    _PlateTotals(map((f, part) -> _fold_add(f, part, x), F, t.parts))
+@inline _plate_total_value(t::_PlateTotals) = map(_plate_total_value, t.parts)
+
+# Normalization may reassociate these folds. An additive pass can multiply a
+# cell by its frequency and add partial sums. A logarithmic reduction scales
+# the exponential mass. An authored seed can change the accumulator type
+# even when its value is zero.
 function _plate_fold_algebra(reducer, init = nothing)
+    reducer isa _PlateFolds && return (; reducer, combine = reducer, multiplicity = :separate, init)
     if reducer === LogExpFunctions.logsumexp
-        return (; reducer, combine = _tie_exact_logaddexp, empty = _plate_empty_logsumexp, init)
+        return (; reducer, combine = _tie_exact_logaddexp, empty = _plate_empty_logsumexp,
+                 multiplicity = :mass, init)
     end
-    (; reducer, combine = (+), empty = zero, init)
+    (; reducer, combine = (+), empty = zero, multiplicity = :cell, init)
 end
 
 # A compiler-owned source operation can close over a local with the same name
@@ -30,7 +52,7 @@ function _plate_fold_description(r::Recipe)
     r.effectful && return nothing
     length(r.inputs) == 1 && length(r.outputs) == 1 || return nothing
     op = _kernel_operation_identity(r)
-    if op === sum || op === LogExpFunctions.logsumexp || _plate_counted_fold(op)
+    if op === sum || op === LogExpFunctions.logsumexp || op isa _PlateFolds || _plate_counted_fold(op)
         return _plate_fold_algebra(op)
     end
     op isa _KernelSourceOp || return nothing
@@ -175,7 +197,7 @@ function _normalize_plate_folds(p::Plan)
     any(r -> r.op isa _AuthoredPlateOp, p.recipes) || return p
     rewrites = [(i, fold) for (i, r) in pairs(p.recipes)
                 for fold in (_additive_plate_fold(p, r),) if fold !== nothing]
-    isempty(rewrites) && return p
+    isempty(rewrites) && return _share_plate_totals(p)
     old = p.graph
     g = Graph(copy(old.values), copy(old.recipes), copy(old.producers),
               copy(old.aliases), old.version, nothing, copy(old.checks))
@@ -218,6 +240,48 @@ function _normalize_plate_folds(p::Plan)
                 Expr(:call, :/, total.name, count.name)))
             fresh -= 2
         end
+    end
+    template = Plan(g, p.have, p.want, p.recipes, p.producer, p.cost, p.candidates)
+    _share_plate_totals(_partial_subplan(template, p.have, p.want, recipes))
+end
+
+# Lower identical reductions once and return each distinct total from the
+# same traversal. The separate recipe for each named answer keeps the
+# caller's own declared type and position in the selected plan.
+function _share_plate_totals(p)
+    readers = Dict{ValueId,Vector{Tuple{Int,Any}}}()
+    for (i, r) in pairs(p.recipes)
+        length(r.inputs) == 1 || continue
+        id = canon_id(p.graph, only(r.inputs).id)
+        plate = get(p.producer, id, nothing)
+        plate !== nothing && plate.op isa _AuthoredPlateOp || continue
+        fold = _plate_total_consumer_fold(r)
+        fold === nothing || push!(get!(readers, id, Tuple{Int,Any}[]), (i, fold))
+    end
+    filter!(entry -> length(last(entry)) > 1, readers)
+    isempty(readers) && return p
+    g = p.graph
+    g = Graph(copy(g.values), copy(g.recipes), copy(g.producers), copy(g.aliases),
+              g.version, nothing, copy(g.checks))
+    replacements = Dict{Int,Vector{Recipe}}()
+    fresh = minimum(r.id for r in p.recipes) - 1
+    for group in sort!(collect(values(readers)); by = g -> first(first(g)))
+        folds = Tuple(unique(last.(group)))
+        input = only(p.recipes[first(first(group))].inputs)
+        shared = value!(g, Symbol(input.name, :_totals), Any)
+        op = length(folds) == 1 ? only(folds) : _PlateFolds{folds}()
+        for (i, f) in group
+            r = p.recipes[i]
+            select = length(folds) == 1 ? identity : _PlateTotalPart{findfirst(==(f), folds)}()
+            replacements[i] = [Recipe(r.id, (shared,), r.outputs, select, r.cost, nothing, false)]
+        end
+        pushfirst!(replacements[first(first(group))],
+            Recipe(fresh, (input,), (shared,), op, 0.0, nothing, false))
+        fresh -= 1
+    end
+    recipes = Recipe[]
+    for (i, r) in pairs(p.recipes)
+        haskey(replacements, i) ? append!(recipes, replacements[i]) : push!(recipes, r)
     end
     template = Plan(g, p.have, p.want, p.recipes, p.producer, p.cost, p.candidates)
     _partial_subplan(template, p.have, p.want, recipes)

@@ -2,6 +2,7 @@ module PlateFoldReductionTests
 using ReactiveKernels, Enzyme, Test
 using LinearAlgebra: dot
 using Statistics: mean
+using LogExpFunctions: logsumexp
 const RK = ReactiveKernels
 include("jax_python.jl")
 const summation = sum
@@ -50,6 +51,23 @@ end
     return mean(terms)
 end
 
+@kernel two_sums(x::Vector{Float64}) = begin
+    terms = plate(x) do xi
+        exp(-xi)
+    end
+    a = sum(terms)
+    b = sum(terms)
+    return a + 2b
+end
+@kernel two_kinds(x::Vector{Float64}) = begin
+    terms = plate(x) do xi
+        exp(-xi)
+    end
+    a = sum(terms)
+    b = logsumexp(terms)
+    return a + 2b
+end
+
 # The loop also gives the derivative with respect to a, including for infinite
 # cells. Empty mean returns NaN and has no cells contributing a derivative.
 function reference(x, w, a; counted = false)
@@ -93,6 +111,20 @@ streamed(k) = occursin("_plate_total_add", string(code_expr(k)))
     @test prepare(narrow_sum)(Int8[100,100], Int8(1)) === 200
     x, y = reshape([1.0, 2.0], :, 1), reshape([10.0, 20.0, 40.0], 1, :)
     @test prepare(mean2; type_stability = :error)(x, y) ≈ mean(x .+ y)
+end
+
+@testset "two selected folds of one plate" begin
+    x = collect(range(-1.0, 1.0; length=256))
+    cells = exp.(-x)
+    allocated(k, x) = @allocated k(x)
+    for spec in (two_sums, two_kinds)
+        k = prepare(spec)
+        other = spec === two_sums ? sum(cells) : logsumexp(cells)
+        weights = spec === two_sums ? ones(length(x)) : exp.(cells .- other)
+        @test k(x) ≈ sum(cells) + 2other
+        @test only(Enzyme.gradient(Enzyme.Reverse, k, x)) ≈ -cells .* (1 .+ 2 .* weights)
+        @test allocated(k, x) == 0
+    end
 end
 
 @testset "JAX reduces the resolved additive operator" begin
