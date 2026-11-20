@@ -790,7 +790,10 @@ function _affine_coefficient_statements(plan::StructuralPlan, layout::LayoutTabl
             b.width == 0 && continue
             if _parameter_term(t)
                 value = t.options.parameter
-                value = t.options.sign == 1 ? value : :(-$value)
+                # A coefficient vector is negated elementwise, into the
+                # conversion beside it, never as a whole array.
+                value = t.options.sign == 1 ? value :
+                    t.kind in (FactorTerm, MatrixTerm) ? :(.-$value) : :(-$value)
                 push!(scalar_chunks, value)
                 # All concatenation inputs are vectors, which keeps a scalar
                 # off Julia's scalar-fill cat path.
@@ -816,7 +819,7 @@ function _affine_coefficient_statements(plan::StructuralPlan, layout::LayoutTabl
                 t.kind in (FactorTerm, MatrixTerm), terms)
             t = only(t for t in terms if _parameter_term(t))
             value = t.options.parameter
-            rhs = t.options.sign == 1 ? value : :(-$value)
+            rhs = t.options.sign == 1 ? value : :(.-$value)
         else
             # A coefficient vector of Float64s, declared as the layout's own
             # coordinate views are (`_plate_transform_statements`): a cell
