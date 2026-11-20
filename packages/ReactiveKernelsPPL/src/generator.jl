@@ -2958,7 +2958,7 @@ _glm_design_args(design, alpha, beta, n) = alpha isa Real && iszero(alpha) ?
     (:(hcat(ones($n), $design)), :([$alpha; $beta]))
 
 # The Poisson-log object's density in its two endpoint parts, as a count plate
-# sums them (`_count_plate_stmts!`): `logkernel` reads eta, and
+# sums them (`_additive_plate_stmts!`): `logkernel` reads eta, and
 # `lognormalizer`, `-log(y!)`, reads the bound response only, so preparation
 # folds it and its sum and no `loggamma` runs per evaluation. The pointwise
 # vector adds the two, so a sweep that retains it evaluates the kernel once.
@@ -3238,7 +3238,7 @@ function _plate_sum_stmts(pointwise::Symbol, node::Symbol, inputs::Vector{Any},
     return Expr[:($pointwise = $doex), :($node::Float64 = sum($pointwise))]
 end
 
-# A count likelihood whose distribution object splits `logpdf` into the
+# A likelihood whose distribution object splits `logpdf` into the
 # parameter-dependent `logkernel` and the data-only `lognormalizer`.
 # `law(method)` is the cell's density call through that endpoint, over
 # `inputs`; `normalizer` is the `lognormalizer` call over `ninputs`, which hold
@@ -3251,11 +3251,12 @@ end
 # response that stretches over a longer location (a number or one entry
 # beside more rows): the normalizer plate iterates the response, so it covers
 # the kernel plate's cells only when the response spans the domain.
-function _count_plate_stmts!(pre::Vector{Expr}, r::LikelihoodSpec,
+function _additive_plate_stmts!(pre::Vector{Expr}, r::LikelihoodSpec,
         plan::StructuralPlan, node::Symbol, pw::Symbol, inputs::Vector{Any},
-        law, ninputs::Vector{Any}, normalizer::Expr; evidence_support = nothing)
+        law, ninputs::Vector{Any}, normalizer::Expr; evidence_support = nothing,
+        allow_split::Bool = true)
     y = get(plan.columns, r.response, nothing)
-    split = r.evidence.kind === :none && r.mi_jobs === nothing &&
+    split = allow_split && r.evidence.kind === :none && r.mi_jobs === nothing &&
         r.range === nothing &&
         !haskey(plan.columns, _observed_mask_name(r.response)) &&
         !_cell_broadcast_response(plan, r) &&
@@ -3464,14 +3465,17 @@ function _lognormal_plate_stmts(r::LikelihoodSpec, plan::StructuralPlan, node::S
     inputs = Any[y, lp]
     yv, lpv = _dovar(1), _dovar(2)
     sref = _thread_ref!(inputs, sarg)
-    cell = :(lognormal($lpv, $sref).logpdf($yv))
-    cell = _wrap_evidence!(r, plan, pre, inputs, cell)
-    cell = :($sref > 0 ? $cell : -Inf)
-    if r.weights !== nothing
-        wv = _thread_ref!(inputs, r.weights)
-        cell = _weighted_cell(wv, cell)
-    end
-    return Expr[pre..., _plate_sum_stmts(pw, node, inputs, cell)...]
+    law = m -> :($sref > 0 ? lognormal($lpv, $sref).$m($yv) : -Inf)
+    normalizer = :(lognormal(;).lognormalizer($(_dovar(1))))
+    # The validated positive observations have a nonthrowing logarithm for
+    # these built-in types, even on a row where the scale guard is false.
+    # Weighting separate terms may overflow when the weighted density is finite.
+    observations = get(plan.columns, y, nothing)
+    allow_split = r.weights === nothing &&
+        observations isa AbstractArray{<:Union{Base.IEEEFloat, Base.BitInteger, Bool, BigFloat, BigInt}}
+    stmts = _additive_plate_stmts!(pre, r, plan, node, pw, inputs, law, Any[y], normalizer;
+                                   allow_split)
+    return Expr[pre..., stmts...]
 end
 
 # Bernoulli Bool normalization (snag `bernoulli-int-la-78487520`): a
@@ -3612,7 +3616,7 @@ function _poisson_plate_stmts(r::LikelihoodSpec, plan::StructuralPlan, node::Sym
     end
     # The keyword form binds no owner port: the normalizer reads none.
     normalizer = :(poisson(; ).lognormalizer($(_dovar(1))))
-    stmts = _count_plate_stmts!(pre, r, plan, node, pw, inputs, law, Any[y], normalizer)
+    stmts = _additive_plate_stmts!(pre, r, plan, node, pw, inputs, law, Any[y], normalizer)
     return Expr[pre..., stmts...]
 end
 
@@ -3837,7 +3841,7 @@ function _binomial_plate_stmts(r::LikelihoodSpec, plan::StructuralPlan, node::Sy
         law = m -> :(binomial(; n = $nref, logit = $etav).$m($yv))
     end
     ninputs, normalizer = _binomial_normalizer(yin, r, :binomial)
-    stmts = _count_plate_stmts!(pre, r, plan, node, pw, inputs, law, ninputs, normalizer)
+    stmts = _additive_plate_stmts!(pre, r, plan, node, pw, inputs, law, ninputs, normalizer)
     return Expr[pre..., stmts...]
 end
 
@@ -3865,7 +3869,7 @@ function _binomial_prob_plate_stmts(r::LikelihoodSpec, plan::StructuralPlan, nod
     pref = _thread_ref!(inputs, r.predictor)
     law = m -> :(binomial($nref, $pref).$m($yv))
     ninputs, normalizer = _binomial_normalizer(yin, r, :binomial)
-    stmts = _count_plate_stmts!(pre, r, plan, node, pw, inputs, law, ninputs, normalizer)
+    stmts = _additive_plate_stmts!(pre, r, plan, node, pw, inputs, law, ninputs, normalizer)
     return Expr[pre..., stmts...]
 end
 
@@ -3910,7 +3914,7 @@ function _zib_plate_stmts(r::LikelihoodSpec, plan::StructuralPlan, node::Symbol,
     normalizer_family = zi_logit === nothing ? :zero_inflated_binomial :
         :zero_inflated_binomial_logit_zi
     ninputs, normalizer = _binomial_normalizer(yin, r, normalizer_family)
-    stmts = _count_plate_stmts!(pre, r, plan, node, pw, inputs, law, ninputs, normalizer)
+    stmts = _additive_plate_stmts!(pre, r, plan, node, pw, inputs, law, ninputs, normalizer)
     return Expr[pre..., stmts...]
 end
 
@@ -3932,7 +3936,7 @@ function _nb2_plate_stmts(r::LikelihoodSpec, plan::StructuralPlan, node::Symbol,
     phiref = _thread_ref!(inputs, sarg)
     law = m -> :(negative_binomial2($muv, $phiref).$m($yv))
     normalizer = :(negative_binomial2(;).lognormalizer($(_dovar(1))))
-    stmts = _count_plate_stmts!(pre, r, plan, node, pw, inputs, law, Any[y], normalizer;
+    stmts = _additive_plate_stmts!(pre, r, plan, node, pw, inputs, law, Any[y], normalizer;
         evidence_support = :($phiref > 0 && $muv >= 0))
     return Expr[pre..., stmts...]
 end
@@ -4142,7 +4146,7 @@ function _binomial_probit_plate_stmts(r::LikelihoodSpec, plan::StructuralPlan, n
     nref = _thread_ref!(inputs, r.trials, true)
     law = m -> :(binomial(; n = $nref, logit = $lpv).$m($yv))
     ninputs, normalizer = _binomial_normalizer(yin, r, :binomial)
-    stmts = _count_plate_stmts!(pre, r, plan, node, pw, inputs, law, ninputs, normalizer)
+    stmts = _additive_plate_stmts!(pre, r, plan, node, pw, inputs, law, ninputs, normalizer)
     return Expr[pre..., :($p = 0.5 .* erfc.(-$lp ./ sqrt(2))),
         :($logitp = log.($p) .- log1p.(-$p)),
         stmts...]
@@ -4161,7 +4165,7 @@ function _binomial_cloglog_plate_stmts(r::LikelihoodSpec, plan::StructuralPlan, 
     nref = _thread_ref!(inputs, r.trials, true)
     law = m -> :(binomial(; n = $nref, logit = $lpv).$m($yv))
     ninputs, normalizer = _binomial_normalizer(yin, r, :binomial)
-    stmts = _count_plate_stmts!(pre, r, plan, node, pw, inputs, law, ninputs, normalizer)
+    stmts = _additive_plate_stmts!(pre, r, plan, node, pw, inputs, law, ninputs, normalizer)
     return Expr[pre..., :($p = 1 .- exp.(-exp.($lp))),
         :($logitp = log.($p) .- log1p.(-$p)),
         stmts...]

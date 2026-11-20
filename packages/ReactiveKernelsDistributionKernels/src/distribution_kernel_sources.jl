@@ -621,7 +621,9 @@ end
 
 const LOGNORMAL_KERNEL_SOURCE = raw"""
 using ReactiveKernelsDistributionKernels.DistributionKernelSources: _normal_logccdf
-@kernel lognormal(location::Float64, scale::Float64) = begin
+using ReactiveKernels: @additive_endpoints
+
+@additive_endpoints logpdf (logkernel, lognormalizer) (x,) @kernel lognormal(location::Float64, scale::Float64) = begin
     log_scale::Float64 = log(scale)
 
     standardized_log(x::Float64)::Float64 = begin
@@ -857,28 +859,12 @@ const _poisson_tail = scalar_derivative_rule(_poisson_tail_graph;
 const POISSON_KERNEL_SOURCE = raw"""
 using ReactiveKernelsDistributionKernels.DistributionKernelSources: loggamma, _integer_observation, _poisson_tail
 
-@kernel poisson(rate::Float64) = begin
+using ReactiveKernels: @additive_endpoints
+
+@additive_endpoints logpdf (logkernel, lognormalizer) (observed,) @kernel poisson(rate::Float64) = begin
     log_rate::Float64 = log(rate)
     rate::Float64 = exp(log_rate)
 
-    # The data-only log factorial term, `-log(observed!)`: zero at zero and at
-    # invalid counts, which never form it.
-    lognormalizer(observed::Real)::Float64 =
-        _integer_observation(observed) && observed > 0 ? -loggamma(observed + 1.0) : 0.0
-    # `logpdf` without `lognormalizer`: the terms that read the rate.
-    logkernel(observed::Real)::Float64 = begin
-        lp::Float64 =
-            _integer_observation(observed) && observed >= 0 ?
-                (observed == 0 ? -rate : observed * log_rate - rate) : -Inf
-        lp::Float64 =
-            _integer_observation(observed) && observed >= 0 ?
-                (observed == 0 ? -rate : observed * log(rate) - rate) : -Inf
-        lp
-    end
-    # `logpdf` equals `logkernel(observed) + lognormalizer(observed)`, written
-    # out rather than summed: summing the two endpoints in one cell makes
-    # released Enzyme fail reverse compilation ("Illegal cached pointer").
-    # The DK test pins the identity.
     logpdf(observed::Real)::Float64 = begin
         lp::Float64 =
             _integer_observation(observed) && observed >= 0 ?
@@ -970,68 +956,25 @@ end
 const BINOMIAL_KERNEL_SOURCE = raw"""
 using ReactiveKernelsDistributionKernels.DistributionKernelSources: loggamma
 using LogExpFunctions: log1pexp
-using ReactiveKernels: rk_log1pexp
+using ReactiveKernels: @additive_endpoints, rk_log1pexp
 using SpecialFunctions: beta_inc
 
-@kernel binomial(n::Int, p::Float64) = begin
+@additive_endpoints logpdf (logkernel, lognormalizer) (observed, n) @kernel binomial(n::Int, p::Float64) = begin
     logit::Float64 = log(p) - log1p(-p)
     p::Float64 = 1 / (1 + exp(-logit))
     logp::Float64 = -log1pexp(-logit)
     log1mp::Float64 = -log1pexp(logit)
 
-    # The data-only log binomial coefficient. The zero, full and invalid
-    # counts never form it, so it is zero there and those lanes stay free of
-    # `loggamma`.
-    lognormalizer(observed::Int)::Float64 =
-        (observed > 0) & (observed < n) ?
-            loggamma(n + 1.0) - loggamma(observed + 1.0) -
-                loggamma(n - observed + 1.0) : 0.0
-    # `logpdf` without `lognormalizer`: the terms that read `p` or `logit`.
-    logkernel(observed::Int)::Float64 = begin
-        # Read the supplied logit directly so HAVE planning preserves tails.
-        # One softplus serves both tails. With `t = log1pexp(-|logit|)`,
-        # `log(p) = min(logit, 0) - t` and `log(1 - p) = min(-logit, 0) - t`,
-        # so the kernel is `w * logit - n * t`, with weight `w = observed` at
-        # a nonpositive logit and `w = observed - n` at a positive one: both
-        # terms are nonpositive, so neither tail cancels. The sign of the
-        # logit selects between two numbers the data fix, so a cell has no
-        # branch on the live logit, and its derivative is that of the
-        # selected side (at zero, the nonpositive side's
-        # `observed - n / 2`). A zero weight's term is selected away, not
-        # multiplied, so infinite logits keep their endpoint masses; NaN
-        # logits stay NaN. The weights stay inside this one recipe: as named
-        # values they would outnumber the probability route's recipes, and
-        # planning would then derive `p` from a supplied logit.
-        lp::Float64 =
-            (observed >= 0) & (observed <= n) ?
-                (positive = logit > 0;
-                 weight = ifelse(positive, float(observed - n), float(observed));
-                 ifelse(weight == 0, 0.0, weight * logit) -
-                 ifelse(n == 0, 0.0,
-                        float(n) * rk_log1pexp(ifelse(positive, -logit, logit)))) :
-                -Inf
-        lp::Float64 =
-            (observed >= 0) & (observed <= n) ?
-                ((observed == 0 ? 0.0 : observed * log(p)) +
-                 (observed == n ? 0.0 : (n - observed) * log1p(-p))) :
-                -Inf
-        lp
-    end
-    # `logpdf` equals `logkernel(observed) + lognormalizer(observed)`, written
-    # out rather than summed: summing the two endpoints in one cell makes
-    # released Enzyme fail reverse compilation ("Illegal cached pointer").
-    # The DK test pins the identity.
     logpdf(observed::Int)::Float64 = begin
         # Keep both routes' coefficient under its own data-only
         # support guard. A mixture may contain invalid trial counts beside
         # valid ones; binding can then cache this whole guarded expression
         # without speculating loggamma at an invalid count.
-        coefficient::Float64 = (observed >= 0) & (observed <= n) ?
+        coefficient::Float64 = (observed > 0) & (observed < n) ?
             loggamma(n + 1.0) - loggamma(observed + 1.0) -
                 loggamma(n - observed + 1.0) : 0.0
         # Read the supplied logit directly so HAVE planning preserves tails.
-        # The kernel as in `logkernel`; the coefficient is zero at a zero or
-        # full count and with no trials.
+        # The coefficient is zero at a zero or full count and with no trials.
         lp::Float64 =
             (observed >= 0) & (observed <= n) ?
                 (positive = logit > 0;
@@ -1083,9 +1026,9 @@ const NEGATIVE_BINOMIAL2_KERNEL_SOURCE = raw"""
 using ReactiveKernelsDistributionKernels.DistributionKernelSources: _count_lognormalizer, _nb2_logkernel
 using SpecialFunctions: beta_inc
 
-@kernel negative_binomial2(mu::Float64, phi::Float64) = begin
-    lognormalizer(observed::Int)::Float64 = _count_lognormalizer(observed)
-    logkernel(observed::Int)::Float64 = _nb2_logkernel(observed, mu, phi)
+using ReactiveKernels: @additive_endpoints
+
+@additive_endpoints logpdf (logkernel, lognormalizer) (observed,) @kernel negative_binomial2(mu::Float64, phi::Float64) = begin
     logpdf(observed::Int)::Float64 = _nb2_logkernel(observed, mu, phi) +
         _count_lognormalizer(observed)
     cdf(observed::Int)::Float64 = observed < 0 ? 0.0 :
@@ -1555,7 +1498,9 @@ Named bindings: `log_scale`, the logarithm of `scale`, in place of `scale`.
 
 Endpoints: `logpdf(x)`, `cdf(x)`, `ccdf(x)`, `logcdf(x)`, `logccdf(x)`,
 `quantile(p)`, and `standardized_log(x)`, which is
-`(log(x) - location) / scale`.
+`(log(x) - location) / scale`. The density also exposes `logkernel(x)`
+and `lognormalizer(x)` for separate reductions. The normalizer is
+`-log(x)` on the positive support and zero for nonpositive observations.
 """
 const lognormal = _OTHER_DISTRIBUTION_BINDINGS[2]
 
