@@ -174,9 +174,8 @@ end
     cache = PreparationCache()
     q = [0.1, -0.4, 0.3]
     shapes = Dict{Bool,Vector{Any}}(true => [], false => [])
-    # Mean runs of 8 and more group (`_INDEX_RUN_MINIMUM_MEAN_LENGTH`), with
-    # unequal runs and a group that reappears; shorter, empty and one-cell
-    # data keep the flat loop.
+    # Long and unequal groups, including a repeated key; the short, empty
+    # and one-cell cases exercise the flat loop.
     for idx in (repeat([1, 2, 3], inner = 8), repeat([1, 2, 3], inner = 64),
                 [fill(2, 17); fill(1, 8); fill(3, 9); fill(1, 13)],
                 repeat([3, 1], inner = 256), Int[], [2], repeat([1, 2, 3], inner = 2))

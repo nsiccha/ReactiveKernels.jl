@@ -79,3 +79,23 @@ end
     grouped, _ = _dup_samplers(nes, [0.2, -0.1])
     @test !_dup_grouped(grouped)
 end
+
+isdefined(@__MODULE__, :GuardedNormalizers) || include("fixtures/guarded_normalizers.jl")
+
+@testset "the count plate groups a live predictor by its bound source rows" begin
+    f = GuardedNormalizers.fixture(:NB2, 50)
+    data = Dict{Symbol,Any}(pairs(f.data))
+    plan = bind_data(lower_rkppl(f.ast, data; conditioned = (:y,)), data)
+    u = [0.3, -0.2, 0.7]
+    sampler = prepare_sampler(build_kernel(plan), plan, u;
+        backend = AutoEnzyme(; mode = Enzyme.Reverse), native_forward_batch = false)
+    multiplicities = [r.op.value for r in sampler.kernel.plan.recipes
+        if r.op isa ReactiveKernels._BoundConstant &&
+           endswith(String(only(r.outputs).name), "_multiplicity")]
+    @test fill(10, 5) in multiplicities
+    for position in (u, [-5.0, 1.0, -1.5])
+        value, gradient = sampler_value_and_gradient!(sampler, similar(position), position)
+        @test value ≈ f.oracle(position) rtol = 2e-12
+        @test gradient ≈ GuardedNormalizers.findiff(f.oracle, position) rtol = 2e-5 atol = 2e-7
+    end
+end

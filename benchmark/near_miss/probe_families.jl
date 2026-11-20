@@ -185,12 +185,33 @@ if occursin('B', fam)
     end
     record(probe("B-glm", "B3 Binomial(n, logistic), discr.", B3, (; x = xd, n = ntr), (; y = ycnt)))
     record(probe("B-glm", "B3c Binomial(n, logistic), cont.", B3, (; x, n = ntr), (; y = ycnt)))
+    # A one-entry trials vector broadcasts the same count over the observations
+    # and selects the count plate through the ordinary model binding.
+    record(probe("B-glm", "B3p Binomial-logit plate, discrete", B3, (; x = xd, n = [8]), (; y = ycnt)))
+    record(probe("B-glm", "B3pc Binomial-logit plate, continuous", B3, (; x, n = [8]), (; y = ycnt)))
     B4 = @rkppl begin
         a ~ Normal(0, 1); b ~ Normal(0, 2); phi ~ Exponential(1.0)
         y .~ NegativeBinomial2.(exp.(a .+ b .* x), phi)
     end
     record(probe("B-glm", "B4 NegBinomial2, discrete", B4, (; x = xd), (; y = ycnt)))
     record(probe("B-glm", "B4c NegBinomial2, continuous", B4, (; x), (; y = ycnt)))
+    for (name, prior, response, trials) in (
+            ("NB1", :(p ~ Beta(2, 2)), :(NegativeBinomial.(exp.(eta), p)), false),
+            ("ZIP", :(p ~ Beta(2, 2)), :(ZeroInflatedPoisson.(exp.(eta), p)), false),
+            ("hurdle", :(p ~ Beta(2, 2)), :(HurdlePoisson.(exp.(eta), p)), false),
+            ("ZIB", :(p ~ Beta(2, 2)), :(ZeroInflatedBinomial.(n, logistic.(eta), p)), true),
+            ("beta-binomial", :(phi ~ Exponential(1.0)), :(BetaBinomial2.(n, logistic.(eta), phi)), true),
+            ("binomial probit", nothing, :(Binomial.(n, normcdf.(eta))), true),
+            ("binomial cloglog", nothing, :(Binomial.(n, cexpexp.(eta))), true))
+        body = Expr(:block, :(a ~ Normal(0, 1)), :(b ~ Normal(0, 2)))
+        prior === nothing || push!(body.args, prior)
+        push!(body.args, :(eta = a .+ b .* x), :(y .~ $response))
+        model = ReactiveKernelsPPL.RKPPLModel(body, @__MODULE__)
+        for (layout, covariate) in (("discrete", xd), ("continuous", x))
+            inputs = trials ? (; x = covariate, n = ntr) : (; x = covariate)
+            record(probe("B-glm", "B4 $name, $layout", model, inputs, (; y = ycnt)))
+        end
+    end
     B5 = @rkppl begin
         a ~ Normal(0, 1); b ~ Normal(0, 2)
         @plate for i in eachindex(y)

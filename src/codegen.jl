@@ -9794,8 +9794,7 @@ function _prepare_plan_body(p::Plan; passes = (), bound = (), on_error = nothing
     # eligible chains compose after that split but before guarded cells are
     # partitioned, so data-only producers can still be cached.
     bound === () || (p = _fuse_authored_plate_chains(p; cells_only = true))
-    # The exemplars type the remaining HAVE ports for the bound pre-pass too
-    # (`_cell_group_numbers`).
+    # The bound pre-pass uses the same exemplars to type the remaining HAVE ports.
     unbound = p
     p = _with_partial_exemplars(() -> _partial_apply(unbound, bound; _data_cache),
                                 exemplars)

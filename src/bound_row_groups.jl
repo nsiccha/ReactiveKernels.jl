@@ -14,15 +14,14 @@ function _group_rows(groups::_BoundRowGroups, g)
 end
 
 # A pure cell can still distinguish two objects a user-defined isequal treats
-# alike. Use Julia identity for arbitrary bound values. Existing numerical
-# array operands compare elementwise, as in the row-valued plate protocol.
+# alike. Use Julia identity for arbitrary bound values. A consumer can
+# supply another projection when it proves a weaker equality suffices.
 struct _BoundRowKey{T}
     value::T
 end
 Base.isequal(a::_BoundRowKey, b::_BoundRowKey) = a.value === b.value
 Base.hash(a::_BoundRowKey, h::UInt) = hash(objectid(a.value), h)
 _bound_row_key(x) = _BoundRowKey(x)
-_bound_row_key(x::DenseArray{<:_PartialPlateScalar}) = (typeof(x), x)
 function _bound_value_projection(c)
     T = eltype(c)
     isconcretetype(T) && T <: Union{Bool,Base.BitInteger} ? identity : _bound_row_key
@@ -66,9 +65,14 @@ function _compute_row_groups(columns::Tuple, projections::Tuple)
     Base.require_one_based_indexing(columns...)
     n = length(first(columns))
     all(c -> length(c) == n, columns) || throw(DimensionMismatch("group key columns differ in length"))
-    lanes, counts, ids = Int[], Int[], Int[]
-    n == 0 && return _BoundRowGroups(lanes, counts, Int[], ids)
+    n == 0 && return _BoundRowGroups(Int[], Int[], Int[], Int[])
     slots = _bound_group_slots(columns, projections)
+    _partition_bound_rows!(slots, columns, projections, n)
+end
+
+# Specialize the row scan once for the selected dense table or dictionary.
+function _partition_bound_rows!(slots, columns, projections, n)
+    lanes, counts, ids = Int[], Int[], Int[]
     for i in 1:n
         next = length(lanes) + 1
         g = _bound_group_id!(slots, columns, projections, i, next)

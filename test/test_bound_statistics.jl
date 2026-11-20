@@ -169,6 +169,14 @@ end
     total::Float64 = sum(lp)
     return total
 end
+@kernel ls_keyed(idx, y::Vector{Float64}, a::Vector{Float64}) = begin
+    mu = ReactiveKernels._readonly_gather(a, idx)
+    terms = plate(y, mu) do yi, mi
+        normal(mi, 1.0).logpdf(yi)
+    end
+    total::Float64 = sum(terms)
+    return total
+end
 # The live vector is computed for the location alone: its producer stays.
 @kernel ls_derived(X::Matrix{Float64}, y::Vector{Float64}, theta::Vector{Float64}) = begin
     beta = theta[1:3]
@@ -364,6 +372,58 @@ end
         @test _collapsed(k)
         @test k(beta, 0.9) ≈ literal(beta, 0.9) rtol = 1e-12
     end
+end
+
+@testset "grouped statistics use the binding's current coordinates" begin
+    cache = PreparationCache()
+    a = [0.8, -0.5, 0.3]
+    index = Int32[1, 2]
+    cols = (ones(2), ones(2))
+    args = (index, cols, ones(2), ones(2))
+    @test isempty(findings(RK._ls_statistics_grouped, map(typeof, args); recurse = _ -> false))
+    partition = RK._bound_row_groups((index,))
+    for order in (Base.OneTo(2), [2, 1])
+        args = (partition, index, order, order, cols, ones(2), ones(2))
+        @test isempty(findings(RK._ls_grouped_blocks, map(typeof, args); recurse = _ -> false))
+    end
+    for idx in (repeat(Int32[1, 3], 8), fill(UInt8(2), 12), 1:3, 1:0,
+                -3:-1, fill(big(typemax(Int)) + 100, 12))
+        y = cos.(eachindex(idx))
+        k = prepare!(cache, ls_keyed; bound = (; idx, y))
+        s = only(filter(x -> x isa RK._LSStatistics, k.constants))
+        if all(i -> typemin(Int) <= i <= typemax(Int), idx)
+            # The established machine-Int binding is the statistics reference.
+            ref = RK._ls_statistics_grouped(Int.(idx), (ones(length(y)),), y)
+            @test all(name -> isequal(getfield(s, name), getfield(ref, name)),
+                      fieldnames(typeof(s)))
+        else
+            @test !s.usable # the statistic cannot represent this level
+        end
+        if all(i -> 1 <= i <= length(a), idx)
+            grad = zero(a)
+            for (i, z) in zip(idx, y)
+                grad[i] += z - a[i]
+            end
+            v, (g,) = _value_gradient(k, a)
+            @test v ≈ sum(z -> -0.5 * (log(2π) + z^2), y .- a[idx]; init = 0.0)
+            @test g ≈ grad
+        else
+            @test_throws BoundsError k(a)
+        end
+    end
+
+    idx = repeat(Int32[1, 3], inner = 8)
+    y = sin.(eachindex(idx))
+    before = prepare!(cache, ls_keyed; bound = (; idx, y))
+    v1, (g1,) = _value_gradient(before, a)
+    perm = vec(permutedims(reshape(1:length(idx), 8, 2)))
+    idx .= idx[perm]
+    y .= y[perm]
+    after = prepare!(cache, ls_keyed; bound = (; idx, y))
+    v2, (g2,) = _value_gradient(after, a)
+    @test after.f === before.f
+    @test v2 ≈ v1
+    @test g2 ≈ g1
 end
 
 @testset "an unusable binding selects authored arithmetic at runtime" begin

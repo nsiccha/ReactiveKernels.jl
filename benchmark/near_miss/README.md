@@ -158,9 +158,14 @@ spelling first runs with 100 rows and five levels to warm its Julia methods.
 The target data have 20,000 rows, sorted by group, with 50, 500 or 5,000
 levels. The last two command arguments select laws and spellings.
 
+`group_scaling.jl` pairs sorted observations with a shuffled copy of the
+same data. It varies group size, integer representation and response law,
+and includes native crossed gathers, ranges and repeated categorical keys.
+
 ```sh
 julia --startup-file=no --project=<env> benchmark/near_miss/probe_families.jl C 2000 '^(C1|C2)'
 julia --startup-file=no --project=<env> benchmark/near_miss/factor_scaling.jl 20000 50,500,5000 normal,bernoulli full,reference,missing,bound_matrix,hcat,scan
+julia --startup-file=no --project=<env> benchmark/near_miss/group_scaling.jl 2000,20000 normal,bernoulli,poisson,student
 ```
 
 Each cell gives the original and gathered results at 20,000 rows. Both

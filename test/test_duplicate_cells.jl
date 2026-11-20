@@ -53,6 +53,57 @@ end
     return total
 end
 
+@kernel label_rows(coef::Vector{Float64}, labels, target) = begin
+    terms = plate(labels, Ref(target)) do label, reference
+        ifelse(isequal(label, reference), coef[1], coef[2])
+    end
+    total::Float64 = sum(terms)
+    return total
+end
+
+pick_by_identity(label, reference, a, b) = ifelse(label === reference, a, b)
+@kernel identity_rows(coef::Vector{Float64}, labels, target) = begin
+    terms = plate(labels, Ref(target)) do label, reference
+        pick_by_identity(label, reference, coef[1], coef[2])
+    end
+    total::Float64 = sum(terms)
+    return total
+end
+
+struct FixedPair <: AbstractVector{Int}
+    entries::NTuple{2,Int}
+end
+Base.size(::FixedPair) = (2,)
+Base.getindex(v::FixedPair, i::Int) = v.entries[i]
+
+@kernel transformed_rows(coef::Vector{Float64}, x::Vector{Float64}, y::Vector{Int}) = begin
+    a::Float64 = coef[1]
+    b::Float64 = coef[2]
+    location = plate(x) do z
+        a + b*z
+    end
+    rate::Vector{Float64} = exp.(-(exp.(location)))
+    terms = plate(y, rate) do o, r
+        o*log1p(r)
+    end
+    total::Float64 = sum(terms)
+    return total
+end
+
+flipped(x) = x
+Base.Broadcast.broadcasted(::typeof(flipped), xs::Vector{Float64}) = reverse(xs)
+@kernel reversed_rows(coef::Vector{Float64}, x::Vector{Float64}, y::Vector{Int}) = begin
+    location = plate(x) do z
+        coef[1] + coef[2] * z
+    end
+    flipped_location = flipped.(location)
+    terms = plate(y, flipped_location) do o, z
+        o * z
+    end
+    total::Float64 = sum(terms)
+    return total
+end
+
 # A whole-event mixture: one component governs a whole (ragged) history, and
 # each position's lazy branch reads the history. The capture-recapture shape:
 # the varying operand is one bound `Vector{Bool}` per cell.
@@ -297,9 +348,78 @@ end
     k = prepare(logit_latent; bound = (; x, y))
     @test !grouped(k)
     @test k(z) ≈ sum(-log1pexp((y[i] ? -1 : 1) * (z[i] + x[i])) for i in eachindex(x))
-    # Signed zeros stay apart; NaNs compare equal.
+    # Repeated NaNs with identical bits share a row.
     @test RK._cell_group_lanes(([0.0, -0.0, 0.0, -0.0], trues(4))) == ([1, 2], [2, 2])
     @test RK._cell_group_lanes(([NaN, 1.0, NaN],)) == ([1, 2], [2, 1])
+end
+
+@testset "identity-sensitive floating-point row labels" begin
+    # A cell can distinguish signed zero and the payload of a NaN with ===.
+    # Each distinct bit pattern intentionally retains its own representative.
+    n1, n2 = reinterpret.(Float64, (0x7ff8000000000001, 0x7ff8000000000002))
+    labels = repeat([0.0, -0.0, n1, n2], 4)
+    q = [0.8, -0.5]
+    for target in (0.0, n2)
+        k = prepare(identity_rows; bound = (; labels, target))
+        @test only(multiplicities(k)) == fill(4, 4)
+        verify(k, q, (4q[1] + 12q[2], [4.0, 12.0]))
+    end
+end
+
+@testset "bound row labels keep their values and multiplicities" begin
+    coef = [0.8, -0.5]
+    cache = PreparationCache()
+    for (labels, target) in ((["a", "b", "a", "b", "a"], "a"),
+                             ([:b, :a, :b, :a, :b], :a),
+                             (Union{Missing,Int}[1, missing, 1, missing, 1], missing),
+                             (FixedPair.([(1, 2), (2, 1), (1, 2), (2, 1), (1, 2)]), FixedPair((2, 1))))
+        k = prepare!(cache, label_rows; bound = (; labels, target))
+        @test grouped(k)
+        n = count(isequal(target), labels)
+        g = Float64[n, length(labels) - n]
+        verify(k, coef, (sum(coef .* g), g))
+    end
+end
+
+@testset "a cell can observe the identity of an array-valued row" begin
+    a = [1, 2]
+    b = copy(a)
+    labels = [a, b, a, b, a]
+    q = [0.8, -0.5]
+    k = prepare(identity_rows; bound = (; labels, target = a))
+    @test grouped(k)
+    @test only(multiplicities(k)) == [3, 2]
+    verify(k, q, (3q[1] + 2q[2], [3.0, 2.0]))
+end
+
+@testset "a computed row inherits its bound inputs' grouping" begin
+    @test RK._cell_broadcast_wrapper(-, Vector{Float64})
+    @test !RK._cell_broadcast_wrapper(reverse, Vector{Float64})
+    cache = PreparationCache()
+    coef = [0.2, -0.8]
+    for n in (50, 500)
+        x, y = Float64.(mod.(1:n, 5)), mod.(1:n, 2)
+        intensity = exp.(coef[1] .+ coef[2] .* x)
+        rate = exp.(-intensity)
+        partials = -y .* intensity .* rate ./ (1 .+ rate)
+        value = sum(y .* log1p.(rate))
+        k = prepare!(cache, transformed_rows; bound = (; x, y))
+        @test grouped(k)
+        @test length(only(multiplicities(k))) == 10
+        verify(k, coef, (value, [sum(partials), sum(partials .* x)]))
+        both = prepare!(cache, transformed_rows; bound = (; x, y),
+                        want = (:rate, :total))
+        rr, v = both(coef)
+        @test rr ≈ rate
+        @test v ≈ value
+    end
+    # These dotted calls have an overload that reads other rows.
+    x = [1., 1., 3., 1., 3., 3., 3.]
+    y = [0, 0, 0, 1, 0, 1, 0]
+    k = prepare!(cache, reversed_rows; bound = (; x, y))
+    @test !grouped(k)
+    g = Float64[sum(y), sum(y .* reverse(x))]
+    verify(k, coef, (sum(coef .* g), g))
 end
 
 @testset "duplicate cells: retained loops across data sizes" begin

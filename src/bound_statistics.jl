@@ -203,6 +203,14 @@ function _ls_statistics_grouped(index::AbstractVector{<:Integer},
     # The statistic exposes blocks in ascending index order. Only the groups
     # need ordering; their rows already have a stable bind-time partition.
     block_order = issorted(labels) ? eachindex(labels) : sortperm(labels)
+    row_order = isempty(partition.order) ? Base.OneTo(n) : partition.order
+    _ls_grouped_blocks(partition, labels, block_order, row_order, columns, b, scales)
+end
+
+# The block loop specializes on both orderings. Contiguous groups use a
+# range of physical rows, and shuffled groups use a view of their permutation.
+function _ls_grouped_blocks(partition, labels, block_order, row_order, columns, b, scales)
+    n, k = length(b), length(columns)
     groups = Int[labels[g] for g in block_order]
     blocks = length(groups)
     usable = k >= 1 && n >= _LS_MINIMUM_ROWS_PER_PARAMETER * k * blocks &&
@@ -214,7 +222,9 @@ function _ls_statistics_grouped(index::AbstractVector{<:Integer},
     lo = zeros(k, blocks)
     sh, sl = 0.0, 0.0
     for j in 1:blocks
-        rows = _group_rows(partition, block_order[j])
+        g = block_order[j]
+        start = partition.starts[g]
+        rows = view(row_order, start:start + partition.counts[g] - 1)
         A = Matrix{Float64}(undef, length(rows), k)
         for (c, column) in enumerate(columns), (r, i) in enumerate(rows)
             A[r, c] = column[i]

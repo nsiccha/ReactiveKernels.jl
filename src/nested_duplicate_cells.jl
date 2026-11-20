@@ -39,8 +39,8 @@
 # number as the plate's sum and agrees with it to rounding; every cell the
 # grouped plate evaluates is a cell the plate evaluated, so no exception moves
 # (an index left out of the key is in bounds at every position); the pass runs
-# under `simplify` and needs at least two positions per group on average over
-# all lanes. The lanes, counts and compacted caches are bind-time data of the
+# under `simplify` when the saved cells pay for weighting the representatives
+# across all lanes. The lanes, counts and compacted caches are bind-time data of the
 # bound plate, recomputed when data is rebound; the rewrite follows from the
 # plate structure and which caches are keys, so bindings that decide alike
 # share one compiled template.
@@ -485,8 +485,7 @@ Base.@nospecializeinfer function _nested_cell_group_path(
     leaf(k, p) = _nested_group_descend(data[k], traced[k].atomic, keyed, p, depth + 1)
     leaves = [[leaf(k, p) for p in paths] for k in eachindex(traced)]
     for column in leaves, (p, values) in enumerate(column)
-        values isa AbstractVector && !Base.has_offset_axes(values) &&
-            _cell_group_element(eltype(values)) &&
+        _cell_group_column(values) &&
             length(values) == length(first(leaves)[p]) || return nothing
     end
     # The bound plate's lanes a leaf path covers.
@@ -530,14 +529,15 @@ Base.@nospecializeinfer function _nested_cell_group_path(
     for p in eachindex(paths)
         n = length(first(leaves)[p])
         columns = Tuple(leaves[k][p] for k in keys)
+        contents = [i for (i, k) in enumerate(keys) if _cell_content_key(columns[i], cell, traced[k].index)]
         groups[p] = n == 0 ? (Int[], Int[]) :
-            isempty(columns) ? ([1], [n]) : _cell_group_lanes(columns)
+            isempty(columns) ? ([1], [n]) : _cell_group_lanes(columns, 0, contents)
         total_rows += n
         total_groups += length(first(groups[p]))
     end
     # No cells, or rows that barely repeat: the plate keeps its own loop.
     total_rows > 0 || return nothing
-    total_groups * _CELL_GROUP_MINIMUM_MULTIPLICITY <= total_rows || return nothing
+    _cell_weight_pays(total_rows, total_groups, cell) || return nothing
 
     # The rewrite follows from the plate structure and the key, never from the
     # data, so later bindings that group alike share it.

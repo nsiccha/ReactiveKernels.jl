@@ -293,8 +293,9 @@ function _prepare_bound_entry!(cache::PreparationCache, g::Graph, @nospecialize(
     # Bindings with the same plate classes, finite loop schedules and plate
     # rewrites share a compiled residual. Extents, index patterns and cached
     # cell values stay runtime constants.
-    template_key = (classes, _bound_index_run_classes(entry.index_run_slots, hoisted),
-                    signature)
+    run_classes = _bound_index_run_classes(entry.index_run_slots, entry.boundary.constants,
+                                          specialized, hoisted)
+    template_key = (classes, run_classes, signature)
     fresh = nothing
     template = @lock cache.lock begin
         current = get(entry.templates, template_key, _UnbuiltTemplate())
