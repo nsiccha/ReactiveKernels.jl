@@ -248,7 +248,8 @@ _plate_empty_total(::Type{F}) where {F} = throw(ArgumentError(
 @inline _tie_exact_logaddexp(x, y, correction=log1pexp) = x >= y ?
     (isinf(x) & (x == y) ? x : x + correction(y - x)) : y + correction(x - y)
 
-# A cell without a concrete machine-float result keeps its scalar fold.
+# An abstract or different cell type keeps the scalar step or first cell
+# until its type is known. Scalar logaddexp is also used on partial values.
 struct _PlateLogSumExpSeed{F} end
 
 @inline _plate_total_seed(::typeof(LogExpFunctions.logsumexp), ::Type{T},
@@ -296,19 +297,25 @@ end
         ) where {T<:Union{Float32,Float64}} = _PlateLogSum(T(-Inf), zero(T))
 @inline _plate_total_value(s::_PlateLogSum) = s.peak + log1p(s.tail)
 
+# Leave the zero-mass shortcut in the cell loop. On the 318-event CaptureMb
+# density / ordinary reverse it took 1.32 / 2.46 µs, versus 1.45 / 2.32 µs
+# out of line and 1.38 / 2.51 µs with binary logaddexp. On 237-event CaptureMt
+# the three pairs were 0.26 / 0.72, 0.35 / 0.84 and 0.29 / 0.79 µs.
 @inline function _plate_logsum_step(s::_PlateLogSum{T}, x::T, copies) where T
     m, tail = s.peak, s.tail
-    # LogExpFunctions returns a constant NaN for a NaN cell.
-    (isnan(x) || isnan(m)) && return _PlateLogSum(T(NaN), zero(T))
-    if x > m
+    if x <= m
+        # An impossible cell adds no exponential mass. At +Inf retain the
+        # first infinite peak, including its ordinary reverse derivative.
+        (x == -Inf || m == Inf) && return s
+        return _PlateLogSum(m, tail + T(copies) * exp(x - m))
+    elseif x > m
         rest = T(copies - 1)
-        m == -Inf && iszero(tail) && return _PlateLogSum(x, rest)
+        (m == -Inf || x == Inf) && return _PlateLogSum(x, rest)
         return _PlateLogSum(x, rest + (one(T) + tail) * exp(m - x))
     end
-    # Infinite ties have no finite difference to exponentiate. Preserve the
-    # derivative of the same first infinite cell as the original fold.
-    x == m && isinf(m) && return s
-    _PlateLogSum(m, tail + T(copies) * exp(x - m))
+    # Only an unordered comparison reaches here. LogExpFunctions returns a
+    # constant NaN for a NaN cell.
+    _PlateLogSum(T(NaN), zero(T))
 end
 
 @inline _plate_total_add(::typeof(LogExpFunctions.logsumexp), s::_PlateLogSum{T},
