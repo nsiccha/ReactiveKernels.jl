@@ -99,3 +99,21 @@ isdefined(@__MODULE__, :GuardedNormalizers) || include("fixtures/guarded_normali
         @test gradient ≈ GuardedNormalizers.findiff(f.oracle, position) rtol = 2e-5 atol = 2e-7
     end
 end
+
+@testset "requested pointwise densities retain their bound row order" begin
+    income = Float64.(mod.(17 .* (1:90), 5))
+    vote = mod.(7 .* (1:90), 3) .== 0
+    nes(x, y) = _DUP_NES(; income = x) | (; vote = y)
+    built = build_kernel(nes(income, vote))
+    u = [0.2, -0.1]
+    for rows in (eachindex(vote), vcat(2:2:90, 1:2:90), 90:-1:1)
+        x, y = income[rows], vote[rows]
+        p = nes(x, y)
+        query() = prepare_query(built, p, :pointwise)
+        ordered = query()(u).vote
+        flat = ReactiveKernels._with_simplify(query, false)(u).vote
+        eta = u[1] .+ u[2] .* x
+        @test ordered ≈ flat
+        @test ordered ≈ -log1p.(exp.(ifelse.(y, -eta, eta)))
+    end
+end
