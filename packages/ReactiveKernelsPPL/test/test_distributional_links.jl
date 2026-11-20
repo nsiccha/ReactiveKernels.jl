@@ -170,6 +170,25 @@ end
             _distributional_check(model, oracle, [0.2, -0.3])
         end
     end
+    @testset "a named inverse link also supplies its natural value to another response" begin
+        ast = quote
+            a ~ Normal(0, 1)
+            b ~ Normal(0, 1)
+            eta_s = a .+ b .* x
+            s = exp.(eta_s)
+            y .~ Normal.(0, s)
+            z .~ Normal.(s, 1)
+        end
+        z = [0.3, 0.8, 1.7]
+        model = _distributional_model(ast, (; x, y, z); conditioned = (:y, :z))
+        @test first(model.plan.responses).scale == ScalePredictorRef(:eta_s, LogLink)
+        oracle = u -> begin
+            s = exp.(u[1] .+ u[2] .* x)
+            sum(logpdf.(Normal.(0, s), y)) + sum(logpdf.(Normal.(s, 1), z)) +
+                sum(logpdf.(Normal(), u))
+        end
+        _distributional_check(model, oracle, [0.2, -0.3])
+    end
     @testset "one value in location, scale and nu" begin
         fixture = _distributional_shared_fixture(3)
         model = _distributional_model(fixture.ast, fixture.data)
