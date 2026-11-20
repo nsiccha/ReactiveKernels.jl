@@ -10,11 +10,12 @@
 # gather still checks bounds. Unread bound columns only set the row count.
 #
 # A weighted plate uses the first row of each group and multiplies the cell
-# by its multiplicity. If the complete rows differ but gather keys repeat,
-# arrange the plate's private columns in stable group order and share each
-# selected gather read across that run. Already contiguous rows keep their
-# order. Both reductions preserve the original values up to summation
-# roundoff. Pointwise readers elsewhere retain their original binding.
+# by its multiplicity. Its representatives keep their order, and a gather
+# shares its read across each stretch of consecutive representatives with
+# one key. Rows are never moved to create runs (measurements at
+# `_cell_gather_schedule`).
+# The reduction preserves the original values up to summation roundoff.
+# Pointwise readers elsewhere retain their original binding.
 #
 # Row counts, representative rows and run boundaries are bound constants.
 # Bindings can share compiled code across lengths, multiplicities and row
@@ -153,57 +154,34 @@ _cell_group_gather(r::Recipe) = length(r.outputs) == 1 &&
     (r.op === _readonly_gather_runs ? length(r.inputs) == 3 :
      _index_run_gather(r.op) && length(r.inputs) == 2)
 
-# Reuse a private gather and its existing metadata slot if all its row
-# operands belong to this reduction. Changing only the binding keeps exactly
-# the original loop on already arranged data. Shared operands use the general
-# rewrite below, which arranges a separate copy for this reduction.
-function _cell_private_layout!(g, recipe, columns, gathers, sources, known, recipes, pending, want, schedule)
-    isempty(sources.steps) && length(schedule.positions) == length(gathers) || return nothing
-    first_gather = last(first(gathers))
-    first_gather.op === _readonly_gather_runs || return nothing
-    metadata = canon_id(g, first_gather.inputs[3].id)
-    all(q.op === _readonly_gather_runs && canon_id(g, q.inputs[3].id) == metadata
-        for (_, q) in gathers) || return nothing
-    cid(v) = canon_id(g, v.id)
-    bound = Set(cid(recipe.inputs[i]) for (i, _) in columns)
-    union!(bound, (cid(q.inputs[2]) for (_, q) in gathers))
-    push!(bound, metadata)
-    private = union(bound, (cid(only(q.outputs)) for (_, q) in gathers))
-    any(v -> cid(v) in private, want) && return nothing
-    any(cid(q.inputs[1]) in private for (_, q) in gathers) && return nothing
-    admissible = [first.(columns); first.(gathers)]
-    any(i -> !(i in admissible) && cid(recipe.inputs[i]) in private,
-        eachindex(recipe.inputs)) && return nothing
-    readers = Set(q.id for (_, q) in gathers)
-    for rs in (recipes, pending), r in rs
-        r.id in readers || !any(v -> cid(v) in private, r.inputs) || return nothing
+# Maximal stretches of consecutive rows that agree in every key.
+function _consecutive_run_starts(keys::Tuple, n)
+    starts = [1]
+    for i in 2:n
+        all(k -> @inbounds(k[i] == k[i-1]), keys) || push!(starts, i)
     end
-    slots = [j for (j, r) in enumerate(recipes) if r.op isa _BoundConstant &&
-             length(r.outputs) == 1 && cid(only(r.outputs)) in bound]
-    length(slots) == length(bound) || return nothing
-    groups = schedule.groups
-    values = map(slots) do j
-        r = recipes[j]
-        cid(only(r.outputs)) == metadata && return _index_run_data(
-            groups.starts, groups.starts .+ groups.counts .- 1, sum(groups.counts))
-        data = r.op.value
-        isempty(groups.order) ? data : data[groups.order]
-    end
-    all(typeof(value) === typeof(recipes[j].op.value) for (j,value) in zip(slots,values)) ||
-        return nothing
-    for (j, value) in zip(slots, values)
-        r = recipes[j]
-        recipes[j] = Recipe(r.id, r.inputs, r.outputs, _BoundConstant(value), r.cost,
-                            r.cse_key, r.effectful, r.source)
-        known[cid(only(r.outputs))] = value
-    end
-    (; expansion = (recipe,), key = (:private_gather_order, recipe.id, metadata), weighted = false)
+    starts
 end
 
-# Compare the savings from hoisting each gather, including gathers that
-# share a map. A refinement (crossed keys) earns another shared read but
-# also splits groups. All other gathers keep reading one index per row.
-function _cell_gather_schedule(gathers, index_data, n, shared = 0)
+# Which gathers of a weighted plate share a run over its representatives,
+# compared by the reads they save. A refinement (crossed keys) earns another
+# shared read but also splits runs. All other gathers keep reading one index
+# per row.
+#
+# Runs are the stretches of consecutive representatives with one key, as
+# `_index_run_metadata` takes them from the authored rows: a key that returns
+# later starts another run. Rows are never moved into runs. That was measured
+# through RKPPL samplers under ordinary Reverse (4,000 rows, value and
+# gradient of the forced run schedule divided by the flat loop over the same
+# shuffled rows): Bernoulli-logit 1.06 and Student-t 1.07 to 1.09 at 40 and
+# 400 rows per group; Normal and Laplace with an intercept and a slope
+# gathered through one map 1.26 to 1.63 at 8 to 32 rows; Laplace with one
+# gather 1.09 to 1.11 below 32 rows and 0.34 at 32. The flat loop over
+# scattered rows has no repeated scatter target for a run to remove, so only
+# that last form gains, where the run loop vectorizes. Neither the planned
+# cell cost (2.0 for Laplace, Bernoulli and Student-t) nor the operand counts
+# tell it apart at binding.
+function _cell_gather_schedule(gathers, index_data, n)
     isempty(gathers) && return nothing
     by_map = Dict{ValueId,Vector{Int}}()
     maps = unique(q.inputs[2].id for (_, q) in gathers)
@@ -221,10 +199,10 @@ function _cell_gather_schedule(gathers, index_data, n, shared = 0)
         for id in maps
             id in chosen && continue
             keys = (map(i -> columns[i], chosen)..., columns[id])
-            groups = _bound_row_groups(keys)
-            score = _index_run_gain(n, length(groups.lanes), length(positions) + length(by_map[id]), shared)
+            starts = _consecutive_run_starts(keys, n)
+            score = _index_run_gain(n, length(starts), length(positions) + length(by_map[id]))
             score > next_gain || continue
-            next_gain, candidate = score, (id, groups)
+            next_gain, candidate = score, (id, starts)
         end
         candidate === nothing && break
         id, best = candidate
@@ -232,7 +210,7 @@ function _cell_gather_schedule(gathers, index_data, n, shared = 0)
         append!(positions, by_map[id])
         gain = next_gain
     end
-    gain >= 0 ? (; groups = best, positions = Tuple(sort!(positions))) : nothing
+    gain >= 0 ? (; starts = best, positions = Tuple(sort!(positions))) : nothing
 end
 
 # Infer shared scalar operands from the preparation's exemplar types.
@@ -499,37 +477,24 @@ Base.@nospecializeinfer function _cell_group_recipe(
     if weighted && original_runs && 2 * (n - length(lanes)) < length(lanes)
         weighted = false
     end
-    retained = weighted ? length(lanes) : n
-    indices(q) = weighted ? view(index_data(q), lanes) : index_data(q)
-    gathered_inputs = Set(canon_id(g, recipe.inputs[i].id) for (i, _) in gathers)
-    # Extra live row-invariant operands each accumulate a partial in reverse.
-    # The paired four-law sweep penalized short runs with shared derivatives.
-    # Charge half a read per shared operand per row. Weighting has shortened
-    # those reductions, so compare gather runs on the representatives alone.
-    shared_live = Set(canon_id(g, v.id) for v in recipe.inputs if
-                      !haskey(known, canon_id(g, v.id)) && !(canon_id(g, v.id) in gathered_inputs))
-    schedule = _cell_gather_schedule(gathers, indices, retained, weighted ? 0 : length(shared_live))
-    weighted || schedule !== nothing || return nothing
-    if !weighted
-        private = _cell_private_layout!(g, recipe, columns, gathers, sources, known,
-                                        recipes, pending, want, schedule)
-        private === nothing || return private
-    end
+    # Rows that differ keep the plate as it is, with the runs its gathers
+    # already have in the authored order.
+    weighted || return nothing
+    indices(q) = view(index_data(q), lanes)
+    schedule = _cell_gather_schedule(gathers, indices, length(lanes))
     selected = schedule === nothing ? () : schedule.positions
-    order = schedule === nothing ? Int[] : schedule.groups.order
-    rows = weighted ? (isempty(order) ? lanes : lanes[order]) : order
 
     # The rewrite follows from the plate's operation and which operands are
     # vectors and gathers, never from the data, so later bindings that group
     # this plate alike share it (and their compiled template).
     key = (:cell_groups, recipe.id, objectid(op), Tuple(first.(columns)),
-           Tuple(first.(gathers)), weighted, selected,
+           Tuple(first.(gathers)), selected,
            Tuple(eltype(last(c)) for c in columns), Tuple(eltype(index_data(q)) for (_, q) in gathers),
            Tuple((v.id, eltype(bound_data(v))) for v in sources.leaves),
            Tuple((r.id, Tuple(used)) for (r, used) in sources.steps))
     rewrite = rewrites === nothing ? nothing : _plate_rewrite(rewrites, key)
     if rewrite === nothing
-        replacement = weighted ? _cell_group_kernel(op) : op
+        replacement = _cell_group_kernel(op)
         compact = Dict{ValueId,Value}()
         for (index, data) in columns
             outer = recipe.inputs[index]
@@ -557,7 +522,7 @@ Base.@nospecializeinfer function _cell_group_recipe(
             v = only(r.outputs)
             compact[canon_id(g, v.id)] = value!(g, Symbol(:grouped_, v.name), valtype(v))
         end
-        multiplicity = weighted ? value!(g, Symbol(pointwise.name, :_multiplicity), Vector{Int}) : nothing
+        multiplicity = value!(g, Symbol(pointwise.name, :_multiplicity), Vector{Int})
         runs = isempty(selected) ? nothing : value!(g, Symbol(pointwise.name, :_index_runs), _IndexRunData)
         rewrite = (; replacement, compact, gathered, multiplicity, runs)
         rewrites === nothing || (rewrite = _plate_rewrite!(rewrites, key, rewrite))
@@ -573,12 +538,10 @@ Base.@nospecializeinfer function _cell_group_recipe(
         push!(expansion, Recipe(fresh(), (), (v,), _BoundConstant(data), 0.0, nothing, false))
         known[canon_id(g, v.id)] = data
     end
-    if weighted
-        add_constant!(multiplicity, isempty(order) ? counts : counts[order])
-    end
+    add_constant!(multiplicity, counts)
     if runs !== nothing
-        groups = schedule.groups
-        add_constant!(runs, _index_run_data(groups.starts, groups.starts .+ groups.counts .- 1, retained))
+        starts = schedule.starts
+        add_constant!(runs, _index_run_data(starts, [(@view starts[2:end]) .- 1; length(lanes)], length(lanes)))
     end
     emitted = Set{ValueId}()
     stale = Set{ValueId}()
@@ -587,7 +550,7 @@ Base.@nospecializeinfer function _cell_group_recipe(
         push!(stale, canon_id(g, source.id))
         canon_id(g, v.id) in emitted && return v
         push!(emitted, canon_id(g, v.id))
-        lane_data = isempty(rows) ? convert(Vector{eltype(data)}, data) : eltype(data)[data[i] for i in rows]
+        lane_data = eltype(data)[data[i] for i in lanes]
         add_constant!(v, lane_data)
         v
     end
@@ -624,12 +587,12 @@ Base.@nospecializeinfer function _cell_group_recipe(
     for i in sources.roots
         arguments[i] = compact[canon_id(g, recipe.inputs[i].id)]
     end
-    weighted && push!(arguments, multiplicity)
+    push!(arguments, multiplicity)
     push!(expansion, Recipe(recipe.id, Tuple(arguments), recipe.outputs,
         replacement, recipe.cost, nothing, false, recipe.source))
     # The replaced gathers and bound vectors, and what only they read.
     _cell_group_drop_unread!(g, recipes, vcat(expansion, pending), want, stale)
-    (; expansion, key, weighted)
+    (; expansion, key)
 end
 
 # An optional sum producer of a port that also has a direct formula. The

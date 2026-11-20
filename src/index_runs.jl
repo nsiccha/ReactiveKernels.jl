@@ -5,14 +5,16 @@
 # Only the finite flat/grouped schedule class distinguishes compiled templates.
 
 const _IndexRunData = Tuple{Vector{Int},Vector{Int},Int,Bool}
-# One gather saves one read per extra row. With 2,000 sorted observations
-# and a gathered Normal intercept, ordinary Reverse crossed over between
-# 286 and 250 groups (seven and eight rows), with either live or bound x.
-# At 250 groups the bound-x value and gradient took 1.93 vs 2.15 µs flat,
-# and live x took 1.86 vs 2.05 µs. Density alone favored the flat loop.
-# Several gathers sharing a map amortize the same seven-read setup.
-_index_run_gain(n, ng, reads, shared = 0) =
-    (n - ng) * reads - 7 * ng - cld(n * shared, 2)
+# A run reads its gathered value once: one read saved per extra row and per
+# gather sharing the run, against a setup per run. With 2,000 sorted rows and
+# a squared residual around a gathered intercept, value and gradient under
+# ordinary Reverse crossed over between 286 and 250 groups (seven and eight
+# rows): at 250 groups 1.93 against 2.15 µs flat, the same with a live or a
+# bound covariate. Density alone favored the flat loop there. Through an
+# RKPPL sampler a cell with further live operands crosses over later (a
+# Laplace cell with a shared slope and scale between 12 and 16 rows), and a
+# Student-t cell stays 5 to 15% slower with runs at 8 to 400 rows per group.
+_index_run_gain(n, ng, reads) = (n - ng) * reads - 7 * ng
 _index_run_data(starts, stops, n) = (starts, stops, n, true)
 _flat_index_runs(n) = (Int[], Int[], n, false)
 

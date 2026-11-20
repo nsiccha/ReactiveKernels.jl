@@ -2112,9 +2112,7 @@ function _partial_inner_plates(p::Plan, known, rewrites, one_object::Set{ValueId
             else
                 changed = true
                 push!(signature, grouped.key)
-                if weighted !== nothing && grouped.weighted
-                    push!(weighted, canon_id(copied, only(r.outputs).id))
-                end
+                weighted === nothing || push!(weighted, canon_id(copied, only(r.outputs).id))
                 append!(recipes, grouped.expansion)
             end
             continue

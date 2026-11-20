@@ -77,19 +77,17 @@ end
     cache = PreparationCache()
     sorted = repeat(Int32[1, 3, 4], inner = 8) # level 2 is empty
     shuffled = repeat(Int32[3, 4, 1], 8)
-    previous = nothing
     for idx in (sorted, shuffled, fill(UInt8(2), 24), 1:4, Int16[])
         x = sin.(eachindex(idx))
         k = prepare!(cache, typed_keys; bound = (; idx, x))
         verify(k, q, oracle(q, idx, x))
         if idx === sorted
-            previous = k
             @test isempty(RK._bound_row_groups((idx,)).order)
         elseif idx === shuffled
-            @test occursin("run_partial", string(k.ast))
-            @test k.ast == previous.ast
-            @test k.f === previous.f
-            @test previous(q) ≈ first(oracle(q, sorted, x))
+            # Rows are not moved to make runs: the same keys out of order
+            # keep the flat loop over the authored rows.
+            @test !isempty(RK._bound_row_groups((idx,)).order)
+            @test !occursin("run_partial", string(k.ast))
         end
     end
     # Reuse the same key and data objects after changing their row order.
@@ -102,17 +100,24 @@ end
     idx .= idx[perm]
     x .= x[perm]
     after = prepare!(cache, typed_keys; bound = (; idx, x))
-    @test after.f === before.f
+    @test occursin("run_partial", string(before.ast))
+    @test !occursin("run_partial", string(after.ast))
     verify(after, q, ref)
-    # Weighted representatives still share their gathered parameter's reverse
-    # accumulation. Interleave them so both the rows and their weights move.
-    base = [(g, z) for z in 1:9 for g in Int32[1, 3, 4]]
-    rows = reduce(vcat, (fill(row, 2 + mod(i, 4)) for (i, row) in enumerate(base)))
-    idx, x = first.(rows), Float64.(last.(rows))
-    k = prepare!(cache, typed_keys; bound = (; idx, x))
-    @test occursin("_multiplicity", string(k.ast))
-    @test occursin("run_partial", string(k.ast))
-    verify(k, q, oracle(q, idx, x))
+    # Weighted representatives share their gathered parameter's reverse
+    # accumulation over consecutive equal keys, also when a key returns
+    # later, and keep one read per representative where the keys interleave.
+    returning = [(g, z + shift) for (g, shift) in ((Int32(1), 0), (Int32(3), 0),
+                                                    (Int32(1), 9), (Int32(4), 0)) for z in 1:9]
+    for (base, runs) in (([(g, z) for g in Int32[1, 3, 4] for z in 1:9], true),
+                         (returning, true),
+                         ([(g, z) for z in 1:9 for g in Int32[1, 3, 4]], false))
+        rows = reduce(vcat, (fill(row, 2 + mod(i, 4)) for (i, row) in enumerate(base)))
+        idx, x = first.(rows), Float64.(last.(rows))
+        k = prepare!(cache, typed_keys; bound = (; idx, x))
+        @test occursin("_multiplicity", string(k.ast))
+        @test occursin("run_partial", string(k.ast)) == runs
+        verify(k, q, oracle(q, idx, x))
+    end
 
     invalid = repeat(Int32[1, 5], 10)
     k = prepare!(cache, typed_keys; bound = (idx = invalid, x = cos.(eachindex(invalid))))
@@ -123,24 +128,39 @@ end
         @test_throws BoundsError k(q)
     end
 
-    # Twelve distinct index pairs: at 80 rows their extra groups cost more
-    # than the second saved gather. At 160 rows the two share one run map.
-    for (n, runs) in ((80, 1), (160, 2))
-        idx = repeat([1, 2, 3, 2], n ÷ 4)
-        other = repeat([4, 2, 1, 3, 4], n ÷ 5)
-        x = cos.(eachindex(idx))
-        k = prepare(multiple; bound = (; idx, other, x))
-        gathers = [r for r in k.lowered_recipes if r isa RK.Recipe && r.op === RK._readonly_gather_runs]
-        @test length(gathers) == runs
-        runs == 2 && @test first(gathers).inputs[3] == last(gathers).inputs[3]
+    # Two gathers through different maps. Weighted representatives that are
+    # consecutive in both keys share one run map, also when whole blocks of
+    # rows repeat later (representatives are first occurrences). Interleaved
+    # keys keep both reads per representative.
+    crossed(idx, other, x) = begin
         d = x .- q[idx] .- q[other]
         g = zero(q)
         for i in eachindex(d)
             g[idx[i]] += d[i]
             g[other[i]] += d[i]
         end
-        verify(k, q, (-0.5 * sum(abs2, d), g))
+        (-0.5 * sum(abs2, d), g)
     end
+    base = [(i, o, Float64(z)) for i in 1:2 for o in 3:4 for z in 1:10]
+    interleaved = [(i, o, Float64(z)) for z in 1:10 for i in 1:2 for o in 3:4]
+    for (rows, runs) in ((repeat(base; inner = 3), 2), (repeat(base, 3), 2),
+                         (repeat(interleaved; inner = 3), 0))
+        idx, other, x = getindex.(rows, 1), getindex.(rows, 2), getindex.(rows, 3)
+        k = prepare(multiple; bound = (; idx, other, x))
+        @test occursin("_multiplicity", string(k.ast))
+        gathers = [r for r in k.lowered_recipes if r isa RK.Recipe && r.op === RK._readonly_gather_runs]
+        @test length(gathers) == runs
+        runs == 2 && @test first(gathers).inputs[3] == last(gathers).inputs[3]
+        verify(k, q, crossed(idx, other, x))
+    end
+    # Distinct rows keep the plate as authored, whatever their key order.
+    idx = repeat([1, 2, 3, 2], 40)
+    other = repeat([4, 2, 1, 3, 4], 32)
+    x = cos.(eachindex(idx))
+    k = prepare(multiple; bound = (; idx, other, x))
+    @test !occursin("_multiplicity", string(k.ast))
+    @test !occursin("run_partial", string(k.ast))
+    verify(k, q, crossed(idx, other, x))
 
     # An integer used as data can be identity-sensitive. A gather through
     # the same integers depends only on their numerical coordinates.
@@ -184,7 +204,7 @@ end
         [fill(2,16);1;3;fill(1,7)],
         [fill(2,17);fill(1,8);fill(3,9);fill(1,13)],repeat([3,1],inner=64))
     kernels=Any[];references=Any[];sources=Dict{Bool,Any}();asts=Dict{Bool,Expr}()
-    for (idx,enabled) in zip(shapes,(false,false,false,false,true,true,true,true,true))
+    for (idx,enabled) in zip(shapes,(false,false,false,false,true,true,false,true,true))
         x=[sin(i/3)/2 for i in eachindex(idx)]
         oldidx=copy(idx);oldx=copy(x)
         k=prepare!(cache,subject;bound=(;idx,x))
@@ -210,10 +230,8 @@ end
             # Runs partition every observation exactly once, each with one
             # constant index, and boundaries separate different indices.
             @test reduce(vcat,(collect(a:b) for (a,b) in zip(starts,stops)))==collect(eachindex(idx))
-            order = RK._bound_row_groups((idx,)).order
-            arranged = isempty(order) ? idx : idx[order]
-            @test all(all(==(arranged[a]),arranged[a:b]) for (a,b) in zip(starts,stops))
-            @test all(arranged[stops[i]]!=arranged[starts[i+1]] for i in 1:length(starts)-1)
+            @test all(all(==(idx[a]),idx[a:b]) for (a,b) in zip(starts,stops))
+            @test all(idx[stops[i]]!=idx[starts[i+1]] for i in 1:length(starts)-1)
         else
             @test isempty(starts) && isempty(stops)
         end
