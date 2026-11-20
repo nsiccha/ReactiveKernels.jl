@@ -1,15 +1,41 @@
 # The log rising factorial log((a)_m) = loggamma(a + m) - loggamma(a): the
 # shape-plus-count difference of the overdispersed count laws (beta-binomial,
 # negative binomial, Dirichlet-multinomial). For a whole count
-# 0 <= m <= _LOGRISING_PRODUCT_MAX it is log Π_{j<m} (a + j), and its partial
-# in `a`, Σ_{j<m} 1/(a + j) = P'/P, comes from the same pass. Each chunk
-# carries four interleaved product/derivative recurrences and costs one
-# `log` and one division. Other counts and
-# shapes take the `loggamma`/`digamma` difference. The partial in `m` is
-# digamma(a + m); a count is data, so ordinary AD selects only the `a` cut.
+# 0 <= m <= _LOGRISING_PRODUCT_MAX it is log Π_{j<m} (a + j), with partial
+# Σ_{j<m} 1/(a + j). In the ordinary shape range each chunk carries four
+# interleaved product/derivative recurrences and costs one log and one
+# division. For large shapes, both values use the summed log1p correction
+# below. Other counts and unsupported shapes take the gamma difference.
+# The partial in `m` is digamma(a + m). A count is data, so ordinary AD
+# selects only the `a` cut.
 const _LOGRISING_PRODUCT_MAX = 64
 const _LOGRISING_SHAPE_MAX = 1073741824.0
 const _LOGRISING_FLOAT32_MAX = floatmax(Float32)
+# For all admitted counts, (m/a)^3 <= eps(T)/8 beyond these thresholds.
+const _LOGRISING_LARGE64 = 2 * _LOGRISING_PRODUCT_MAX / cbrt(eps(Float64))
+const _LOGRISING_LARGE32 = 2 * _LOGRISING_PRODUCT_MAX / cbrt(eps(Float32))
+
+@_record_source @inline _logrising_product_limit(a) = _LOGRISING_SHAPE_MAX
+@_record_source @inline _logrising_product_limit(a::Union{Float32, Float64}) =
+    floatmax(a) > _LOGRISING_FLOAT32_MAX ? _LOGRISING_LARGE64 : _LOGRISING_LARGE32
+@_record_source @inline _logrising_large_shape(a) = false
+@_record_source @inline _logrising_large_shape(a::Union{Float32, Float64}) =
+    a > _logrising_product_limit(a)
+
+# Write each log(a+j) as log(a) + log1p(j/a). Summing the first two
+# correction terms gives q*u*(1/2-v/12), with u=(q-1)/a and v=(2q-1)/a.
+# The omitted value is bounded by q*(q/a)^3/3. The reciprocal expansion
+# for the shape partial has relative remainder at most (1+q/a)*(q/a)^3.
+# Both are below floating-point rounding in the admitted large-shape range.
+@_record_source @inline function _logrising_large(a, m, partial::Bool)
+    m == 0 && return (zero(a), zero(a))
+    q = zero(a) + m
+    u = (q - 1) / a
+    v = (2 * q - 1) / a
+    correction = (q * u) * (one(a) / 2 - v / 12)
+    slope = partial ? (q / a) * (one(a) - u / 2 + (u * v) / 6) : zero(a)
+    return q * log(a) + correction, slope
+end
 
 @_record_source @inline function _logrising_product(a, m, partial::Bool)
     # Float64 can hold 32 factors below 2^30 + 64. For Float32, use at
@@ -74,10 +100,12 @@ function _logrising_gamma_value end
 function _logrising_gamma_difference end
 function _logrising_count_partial end
 
-@_record_source @inline function _logrising_product_domain(a, m)
-    return (m >= 0) & (m <= _LOGRISING_PRODUCT_MAX) & (m == floor(m)) &
-        (a > 0) & (a <= _LOGRISING_SHAPE_MAX)
-end
+@_record_source @inline _logrising_count_domain(m) =
+    (m >= 0) & (m <= _LOGRISING_PRODUCT_MAX) & (m == floor(m))
+@_record_source @inline _logrising_product_domain(a, m) =
+    _logrising_count_domain(m) & (a > 0) & (a <= _logrising_product_limit(a))
+@_record_source @inline _logrising_large_domain(a, m) =
+    _logrising_large_shape(a) & isfinite(a) & _logrising_count_domain(m)
 
 # The product runs over `count` factors, zero off its domain, so an
 # evaluation of both arms (a vectorized backend's select) stays bounded.
@@ -85,7 +113,8 @@ end
     product = _logrising_product_domain(a, m)
     count = product ? m : zero(m)
     rising = first(_logrising_product(a, count, false))
-    return product ? rising : _logrising_gamma_value(a, m)
+    return product ? rising : (_logrising_large_domain(a, m) ?
+        first(_logrising_large(a, m, false)) : _logrising_gamma_value(a, m))
 end
 
 # Keep the gamma partial outside the primal's reachable call graph. Backends
@@ -94,7 +123,8 @@ end
     product = _logrising_product_domain(a, m)
     count = product ? m : zero(m)
     rising = _logrising_product(a, count, true)
-    return product ? rising : _logrising_gamma_difference(a, m)
+    return product ? rising : (_logrising_large_domain(a, m) ?
+        _logrising_large(a, m, true) : _logrising_gamma_difference(a, m))
 end
 
 @kernel _rk_logrising_graph(a::Float64, m::Float64) = begin
@@ -126,11 +156,22 @@ end
 @_record_source @inline _gamma_increment_affordable(a::Float32, m) =
     m <= 8 || (m <= 16 && a + m <= 256)
 
+# Outside the ordinary product cutoff the large-shape formula still pays
+# through the full bounded count range. Keep this decision on the fallback
+# path so the ordinary reverse pass only differentiates the selected helper.
+@_record_source function _gamma_increment_fallback(f::F, a, m, count_first, reverse) where {F}
+    if m <= _LOGRISING_PRODUCT_MAX && _logrising_large_shape(a)
+        step = _rk_logrising(a, m)
+        return reverse ? zero(step) - step : step
+    end
+    return _gamma_increment_literal(f, a, m, count_first, reverse)
+end
+
 @_record_source @inline function _rk_gamma_increment(f::F, a::T, m::Union{T,Base.BitInteger},
         count_first, reverse) where {F,T<:Union{Float32,Float64}}
     # Off support the reverse spelling evaluates the unshifted gamma first.
     _gamma_increment_affordable(a, m) && (!reverse || a > 0) ||
-        return _gamma_increment_literal(f, a, m, count_first, reverse)
+        return _gamma_increment_fallback(f, a, m, count_first, reverse)
     step = _rk_logrising(a, m)
     return reverse ? zero(step) - step : step
 end

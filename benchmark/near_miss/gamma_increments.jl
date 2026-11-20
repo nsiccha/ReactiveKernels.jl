@@ -77,3 +77,15 @@ end
 compare_reverse([0.13, 0.94, 8.12, 39.03], (8, 16, 32, 48, 64))
 compare_reverse(Float32[0.13, 0.94, 8.12, 39.03], (8, 16, 24))
 compare_reverse(Float32[1e6, 3e6, 8e6, 1e7], (4, 8, 16))
+
+# Absolute error against log of the finite product in extended precision.
+# At sufficiently large shapes, adding a positive count rounds back to a.
+println("Float64 shape | count | absolute error, two gammas and bounded rising factorial")
+for e in (20, 24, 30, 32, 40, 48, 52, 54, 60), m in (1, 3, 32)
+    a = 2.0^e
+    reference = sum(j -> log(big(a) + j), 0:m-1)
+    literal = literal_increment(a, m)
+    stable = RK._rk_logrising(a, m)
+    @printf("2^%2d | %2d | %.3g  %.3g\n", e, m, Float64(abs(literal - reference)),
+            Float64(abs(stable - reference)))
+end

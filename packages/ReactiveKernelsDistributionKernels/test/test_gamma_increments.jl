@@ -86,7 +86,7 @@ end
     @test !occursin("_rk_gamma_increment", string(code_expr(shared)))
     @test shared(2.0, [2, 64]) ≈ SpecialFunctions.loggamma.([4.0, 66.0])
     k32 = prepare(increment)
-    @test k32(1f6, 16f0) === loggamma(1f6 + 16f0) - loggamma(1f6)
+    @test k32(1000f0, 16f0) === loggamma(1000f0 + 16f0) - loggamma(1000f0)
     for counts in (Int[], [0, 2, 5], [1, 32, 33, 70])
         shapes = [1.5 + i for i in eachindex(counts)]
         rows = prepare(gamma_pairs; bound = (; counts))
@@ -124,6 +124,51 @@ end
         inactive = rk_jax_evaluate(source, :kernel, ([-1.0], [-2], p); prepare = true, grad = true)
         @test inactive.value == -Inf
         @test inactive.grad == [0.0]
+
+        # The second count is above the ordinary product cutoff.
+        a, prob = exp(40.0), prevfloat(1.0)
+        ns = [1, 64]
+        wide = rk_jax_evaluate(source, :kernel, (fill(a, 2), ns, prob); prepare = true, grad = true)
+        expected = sum(ns) do n
+            sum(j -> log(big(a) + j), 0:n-1) - SpecialFunctions.loggamma(big(n) + 1) +
+                big(a) * log(big(prob)) + n * log1p(-big(prob))
+        end
+        @test wide.value ≈ Float64(expected) atol=4e-13 rtol=0
+        @test wide.grad ≈ [Float64(sum(j -> inv(big(a) + j), 0:n-1) + log(big(prob))) for n in ns] rtol=8eps()
     end
+end
+
+@testset "small increments at large finite shapes" begin
+    k = prepare(increment)
+    ad = DI.AutoEnzyme(; mode = Enzyme.Reverse)
+    for (T, threshold) in ((Float64, ReactiveKernels._LOGRISING_LARGE64),
+                           (Float32, ReactiveKernels._LOGRISING_LARGE32))
+        for a in [T(2)^e for e in 20:60], m in (1, 3, 32)
+            value = sum(j -> log(big(a) + j), 0:m-1)
+            slope = sum(j -> inv(big(a) + j), 0:m-1)
+            @test k(a, m) ≈ T(value) rtol=8eps(T) atol=0
+            @test DI.derivative(x -> k(x, m), ad, a) ≈ T(slope) rtol=8eps(T) atol=0
+        end
+        for a in (prevfloat(threshold), threshold, nextfloat(threshold), floatmax(T)), m in (1, 32, 64)
+            value = sum(j -> log(big(a) + j), 0:m-1)
+            slope = sum(j -> inv(big(a) + j), 0:m-1)
+            got, partial = ReactiveKernels._logrising_joint(a, m)
+            @test got ≈ T(value) rtol=8eps(T) atol=0
+            @test partial ≈ T(slope) rtol=8eps(T) atol=0
+            if m == 64 && a > threshold
+                @test k(a, m) ≈ T(value) rtol=8eps(T) atol=0
+                @test DI.derivative(x -> k(x, m), ad, a) ≈ T(slope) rtol=8eps(T) atol=0
+            end
+        end
+    end
+    @test k(exp(40.0), 0) === 0.0
+    @test isnan(k(Inf, 1))
+
+    # At this shape a + 1 == a, although the log of the rising factorial is 40.
+    a, p = exp(40.0), prevfloat(1.0)
+    law = prepare(guarded_counts; bound = (; counts = [1], p))
+    reference = Float64(log(big(a)) + big(a) * log(big(p)) + log1p(-big(p)))
+    @test law([a]) ≈ reference atol=1e-14 rtol=0
+    @test only(DI.gradient(law, ad, [a])) ≈ inv(a) + log(p) rtol=4eps() atol=0
 end
 end

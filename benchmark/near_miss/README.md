@@ -178,31 +178,47 @@ least-squares preparation can hide the cost of building it at smaller sizes.
 julia --startup-file=no --project=<env> benchmark/near_miss/gamma_increments.jl
 ```
 
-In a single Julia 1.10.12-kb8 process on gordito, the first sampled Float64 maximum where the product lost was 48 for the value and 64 for the joint calculation. The ordinary Enzyme value-and-gradient call was close to a tie at 64. Float32 takes shorter product chunks at large shapes. Its value first lost at 24 for the smaller shapes and at 16 for the larger shapes. Each pair gives the product and gamma times in ns per row. The last column differentiates the sum of gamma differences with respect to a common shift of all shapes.
+In a single Julia 1.10.12-kb8 process on gordito, the first sampled Float64 maximum where the product took longer was 48 for the value and 64 for the joint calculation. The ordinary Enzyme value-and-gradient call was close to a tie at 64. Float32 takes shorter product chunks at large shapes. Its product value first took longer at 24 for the smaller shapes and at 16 for the larger shapes. The first two columns of timings compare the raw product and gamma calculations. The last column compares the rising factorial and gamma methods under ordinary reverse differentiation of a common shape shift. Above the precision threshold the rising factorial uses the large-shape formula below. Times are ns per row.
 
 | Shape type and range | Maximum count | Value | Value and shape partial | Ordinary value and gradient |
 | --- | ---: | ---: | ---: | ---: |
-| Float64, 0.13–39.03 | 32 | 10.54 / 12.23 | 13.51 / 25.88 | 15.59 / 38.91 |
-| Float64, 0.13–39.03 | 48 | 16.75 / 12.08 | 22.22 / 25.79 | 24.69 / 27.44 |
-| Float64, 0.13–39.03 | 64 | 18.76 / 12.05 | 26.59 / 25.85 | 27.90 / 28.24 |
-| Float32, 0.13–39.03 | 16 | 8.60 / 11.57 | 10.30 / 26.18 | 16.43 / 39.66 |
-| Float32, 0.13–39.03 | 24 | 12.74 / 11.53 | 16.85 / 26.14 | 19.27 / 27.16 |
-| Float32, 1–10 million | 8 | 10.01 / 11.56 | 12.39 / 22.86 | 14.78 / 24.53 |
-| Float32, 1–10 million | 16 | 17.90 / 11.49 | 34.69 / 35.11 | 25.08 / 24.20 |
+| Float64, 0.13–39.03 | 32 | 10.43 / 12.06 | 13.42 / 25.95 | 15.27 / 27.16 |
+| Float64, 0.13–39.03 | 48 | 16.83 / 12.08 | 22.16 / 25.79 | 24.08 / 27.04 |
+| Float64, 0.13–39.03 | 64 | 19.59 / 12.02 | 26.52 / 25.84 | 27.48 / 27.08 |
+| Float32, 0.13–39.03 | 16 | 8.64 / 11.48 | 10.08 / 25.79 | 13.13 / 26.87 |
+| Float32, 0.13–39.03 | 24 | 12.72 / 11.56 | 16.75 / 25.84 | 19.51 / 28.00 |
+| Float32, 1–10 million | 8 | 9.97 / 11.63 | 12.14 / 23.57 | 7.31 / 25.06 |
+| Float32, 1–10 million | 16 | 17.93 / 11.44 | 24.25 / 22.71 | 7.26 / 25.12 |
 
-The compiler chooses a product for an authored gamma difference when both value-only and differentiated callers benefit. Float64 uses counts through 32. Float32 uses counts through 8, or through 16 when the shifted shape fits the longer product chunk. An explicit call to the rising factorial retains its product through 64 to avoid subtracting nearby log-gammas throughout its established range. The beta-binomial uses that same ceiling to choose between three rising factorials and a difference of log-betas, which is a different cost comparison.
+In the ordinary shape range, the compiler chooses a product for an authored gamma difference when both value-only and differentiated callers benefit. Float64 uses counts through 32. Float32 uses counts through 8, or through 16 when the shifted shape fits the longer product chunk. An explicit call to the rising factorial retains the bounded calculation through 64 to avoid subtracting nearby log-gammas throughout its established range. The beta-binomial uses that same ceiling to choose between three rising factorials and a difference of log-betas, which is a different cost comparison.
 
 In a negative-binomial plate parameterized by shape and probability, binding the counts caches the factorials inside a guarded density. Partial evaluation then compiles the remaining arithmetic into a branch arm. Simplifying that arithmetic before compiling the arm exposes the two log-gamma calls to the same rewrite used by a scalar density. B4r and B4rc exercise small counts with repeated and continuous predictors. B4rt exercises the gamma fallback with counts 70–76. B4 and B4c exercise the mean/shape parameterization.
 
-Each pair below gives the parent and revised times in µs for one 2,000-row sampler call, interleaved in one Julia process.
+Each pair below gives the parent and revised times in µs for one 2,000-row sampler call, interleaved in one Julia process. B4r, B4rc and B4rt include the large-shape correction. B4c is the mean/shape control for the initial rewrite. A separate comparison of the same mean/shape sampler before and after the large-shape correction gave 38.37 / 38.52 µs for density and 70.49 / 71.07 µs with reverse.
 
 | Model | Density | Ordinary value and gradient |
 | --- | ---: | ---: |
-| B4r, five predictor values, counts 0–6 | 38.08 / 35.33 | 102.01 / 49.10 |
-| B4rc, continuous predictor, counts 0–6 | 38.68 / 34.29 | 102.52 / 48.77 |
-| B4rt, continuous predictor, counts 70–76 | 50.85 / 46.47 | 94.57 / 90.03 |
+| B4r, five predictor values, counts 0–6 | 37.96 / 35.67 | 101.15 / 49.62 |
+| B4rc, continuous predictor, counts 0–6 | 39.67 / 35.27 | 102.60 / 49.57 |
+| B4rt, continuous predictor, counts 70–76 | 51.22 / 49.02 | 95.27 / 94.50 |
 | B4c, mean/shape, continuous predictor | 38.32 / 38.52 | 71.57 / 70.81 |
 
 ```sh
 julia --startup-file=no --project=<env> benchmark/near_miss/probe_families.jl B 2000 '^B4'
 ```
+
+### Large finite shapes
+
+At shape `exp(40)`, adding one rounds back to the shape. The two log-gammas then subtract to zero, although the log rising factorial for one observation is 40. For bounded counts, the large-shape calculation sums the first two terms of the correction in `m*log(a) + sum(log1p(j/a) for j in 0:m-1)`. It uses the partial of that same expression. Its threshold, `2*64/cbrt(eps(T))`, makes the omitted third-order relative contribution to the shape partial smaller than machine epsilon for every supported count. The benchmark prints the absolute value error of each method against an extended-precision reference from shapes 2²⁰ through 2⁶⁰.
+
+The table gives absolute errors for the direct gamma subtraction and the bounded rising factorial against a 256-bit reference. At shape 2²⁰ the direct result for a single count has already lost about six decimal digits of precision. At 2⁶⁰ the direct result is zero for all three counts.
+
+| Float64 shape | Count 1 | Count 3 | Count 32 |
+| --- | ---: | ---: | ---: |
+| 2²⁰ | 8.40e−10 / 1.97e−17 | 6.60e−10 / 1.84e−15 | 4.25e−11 / 1.49e−14 |
+| 2³⁰ | 8.97e−7 / 9.18e−16 | 2.69e−6 / 2.75e−15 | 2.45e−6 / 2.49e−14 |
+| 2⁴⁰ | 6.75e−4 / 3.94e−17 | 2.03e−3 / 3.67e−15 | 2.08e−3 / 1.26e−15 |
+| 2⁵⁴ | 37.4 / 1.19e−15 | 15.7 / 3.40e−15 | 45.8 / 1.06e−14 |
+| 2⁶⁰ | 41.6 / 1.84e−15 | 125 / 5.51e−15 | 1.33e3 / 5.92e−14 |
+
+On four Float64 shapes (`2^25`, `2^50`, `exp(40)` and `2^58`), an interleaved comparison against the previous rising factorial gave 9.66 / 4.44 ns per row for a single count and 23.79 / 7.47 ns with ordinary reverse. For counts 28–32 those pairs were 11.30 / 4.46 and 25.48 / 7.48 ns. On shapes 0.13–39.03 the same comparison gave 5.36 / 5.38 ns for counts 2–6 and 9.56 / 9.49 ns with reverse.
