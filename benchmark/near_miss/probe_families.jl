@@ -24,6 +24,10 @@ ycnt = [rand(rng, 0:6) for _ in 1:N]
 ntr = fill(8, N)
 
 fam = isempty(ARGS) ? "ABCDGR" : ARGS[1]
+if occursin('H', fam)
+    include(joinpath(@__DIR__, "structured_cholesky.jl"))
+    probe_structured_cholesky(PROBE_FILTER)
+end
 report_header()
 record(r) = report(r, N)
 

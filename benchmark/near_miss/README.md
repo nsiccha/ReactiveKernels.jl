@@ -31,6 +31,7 @@ measured; a variant that fails prints its error instead of a timing.
 | D | `y .~ Normal.(exp.(a .+ b .* x), sigma)` | Student-t, LogNormal, Gamma, Weibull, Cauchy, Laplace, Logistic with shared shape or scale, plus the equivalent standardized `TDist.(nu)` and `StudentT.(nu, 0, 1)` |
 | G | Poisson cubic trend over 40 rows | Binomial quadratic trend, one effect per row, Poisson, Binomial and Bernoulli-logit over a five-column design matrix |
 | R | hand-written loops | Normal, Student-t, Cauchy, Laplace, Logistic, Gamma, Weibull, Bernoulli-logit, Poisson, gathered Normal |
+| H | Cholesky of a real symmetric matrix | Real and complex Hermitian matrices at sizes 4, 32 and 128, with Julia's ordinary factorization as the control. Reports warm time, bytes and factor reuse. Requires MutatingFunctions. |
 
 ## First measurement
 
@@ -360,3 +361,36 @@ D8 `TDist.(nu)` previously failed during lowering. It now agrees exactly in
 value and gradient with D8s `StudentT.(nu, 0, 1)` at the checked parameter
 point. In the same run their densities took 11.68 and 11.65 µs respectively,
 and their value-and-gradient calls took 18.06 and 17.94 µs.
+
+## Cholesky factor storage
+
+Family H times a prepared call to `cholesky(A)`. For real matrices, wrapping
+the same storage in `Symmetric` or `Hermitian` selects the same LAPACK routine.
+Previously only `Symmetric` reused its output. Strided `Hermitian` inputs now
+also reuse the factor matrix for both real and complex BLAS element types.
+
+Each cell gives the old allocation in bytes and the median of six paired
+new/old runtime ratios. Every new call allocated zero bytes. Each column
+used its own model and preparation cache. Assertions checked the factor
+operation retained by each prepared kernel and whether repeated calls
+returned the same storage. Trials alternated order on gordito with Julia
+1.10.12-kb8 and one BLAS thread. The one-minute load was 50.69 at the start
+and 47.14 at the end on 32 logical CPUs.
+
+| Hermitian element type | 4 × 4 | 32 × 32 | 128 × 128 |
+| --- | ---: | ---: | ---: |
+| Float32 | 128 B, 0.788 | 4,224 B, 0.904 | 65,584 B, 0.983 |
+| Float64 | 192 B, 0.766 | 8,320 B, 0.959 | 131,120 B, 0.978 |
+| ComplexF32 | 192 B, 0.889 | 8,320 B, 0.975 | 131,120 B, 0.970 |
+| ComplexF64 | 336 B, 0.860 | 16,512 B, 0.944 | 262,192 B, 0.901 |
+
+Both real `Symmetric` controls retained zero allocations at all three sizes.
+Their timing ratios ranged from 0.985 to 1.032. On this Julia build,
+the original and generalized methods emitted the same instructions for these
+controls, with differences only in stack-slot offsets. Enzyme dogfood
+`1c0b0c8f` differentiated the real Hermitian pivot. For complex inputs,
+that revision failed at LAPACK `potrf!` with both allocating and buffered
+execution. The Enzyme candidate `2a6403f1` returned the analytic derivative
+of the complex pivot on both paths.
+The [backend-only reproducer](../repro_enzyme_hermitian_cholesky.jl) includes
+the analytic pivot derivative.
