@@ -143,11 +143,35 @@ end
     a, b = big(2), big(2)
     data = [a, b, a, b]
     @test RK._cell_group_lanes((data,)) == ([1, 2], [2, 2])
-    @test RK._cell_group_lanes((data,), 1) == ([1], [4])
+    @test RK._cell_group_lanes((), (data,)) == ([1], [4])
     mixed = Union{Int32,Int64}[Int32(1), Int64(1), Int32(1)]
     @test RK._cell_group_lanes((mixed,)) == ([1, 2], [2, 1])
 
 end
+@testset "gather run setup at its scheduling boundaries" begin
+    cache = PreparationCache()
+    q = [0.6, -0.2, 1.4, -0.1]
+    # A bound row column lets the plate score its actual gathers. A live row
+    # column keeps authored order and only the contiguous metadata is usable.
+    for bound_rows in (true, false), delta in (-1, 1)
+        idx = repeat(collect(eachindex(q)); inner = 8)
+        delta < 0 ? pop!(idx) : push!(idx, last(idx))
+        x = sin.(eachindex(idx))
+        bound = bound_rows ? (; idx, x) : (; idx)
+        args = bound_rows ? (q,) : (q, x)
+        k = prepare!(cache, subject; bound)
+        @test occursin("run_partial", string(k.ast)) == (delta > 0)
+        value, gradient = oracle(q, idx, x)
+        @test k(args...) ≈ value
+        ad = prepare_ad(k, AutoEnzyme(; mode = Enzyme.Reverse), args...;
+                        active = :q, native_forward_batch = false)
+        g = zero(q)
+        v, _ = ad_value_and_gradient!(ad, g, args...)
+        @test v ≈ value
+        @test g ≈ gradient
+    end
+end
+
 @testset "index runs: binding, native semantics and Reverse" begin
     cache=PreparationCache();q=[.1,-.4,.3]
     # Few or many rows per key, unequal groups, and a key that reappears.
@@ -156,7 +180,7 @@ end
         [fill(2,16);1;3;fill(1,7)],
         [fill(2,17);fill(1,8);fill(3,9);fill(1,13)],repeat([3,1],inner=64))
     kernels=Any[];references=Any[];sources=Dict{Bool,Any}();asts=Dict{Bool,Expr}()
-    for (idx,enabled) in zip(shapes,(false,false,false,true,true,true,true,true,true))
+    for (idx,enabled) in zip(shapes,(false,false,false,false,true,true,true,true,true))
         x=[sin(i/3)/2 for i in eachindex(idx)]
         oldidx=copy(idx);oldx=copy(x)
         k=prepare!(cache,subject;bound=(;idx,x))

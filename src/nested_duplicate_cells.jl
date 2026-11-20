@@ -528,10 +528,13 @@ Base.@nospecializeinfer function _nested_cell_group_path(
     total_groups = 0
     for p in eachindex(paths)
         n = length(first(leaves)[p])
-        columns = Tuple(leaves[k][p] for k in keys)
-        contents = [i for (i, k) in enumerate(keys) if _cell_content_key(columns[i], cell, traced[k].index)]
-        groups[p] = n == 0 ? (Int[], Int[]) :
-            isempty(columns) ? ([1], [n]) : _cell_group_lanes(columns, 0, contents)
+        columns, contents = AbstractVector[], AbstractVector[]
+        for k in keys
+            data = leaves[k][p]
+            push!(_cell_content_key(data, cell, traced[k].index) ? contents : columns, data)
+        end
+        groups[p] = n == 0 ? (Int[], Int[]) : isempty(keys) ? ([1], [n]) :
+                    _cell_group_lanes(Tuple(columns), (), Tuple(contents))
         total_rows += n
         total_groups += length(first(groups[p]))
     end

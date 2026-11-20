@@ -104,12 +104,13 @@ function _cell_content_key(column, p, port)
     isconcretetype(T) && T <: Array{<:_PartialPlateScalar} &&
         _cell_contents_only(p, port, Dict(canon_id(p.graph, p.have[port].id) => T))
 end
-function _cell_group_lanes(columns::Tuple{Vararg{AbstractVector}}, nindices = 0, contents = ())
-    # Numeric equality suffices for gather coordinates. Data operands can
-    # distinguish the type or identity of a key, including a mutable integer.
-    projections = ntuple(length(columns)) do i
-        i <= nindices ? identity : i in contents ? _BoundArrayContents : _bound_value_projection(columns[i])
-    end
+_bound_array_contents(x) = _BoundArrayContents(x)
+function _cell_group_lanes(values::Tuple, indices::Tuple = (), contents::Tuple = ())
+    # Gather coordinates compare numerically, and only proven content reads
+    # may compare arrays by their elements. Column roles are structural.
+    columns = (indices..., values..., contents...)
+    projections = (map(_ -> identity, indices)..., map(_bound_value_projection, values)...,
+                   map(_ -> _bound_array_contents, contents)...)
     groups = _bound_row_groups(columns, projections)
     groups.lanes, groups.counts
 end
@@ -477,15 +478,15 @@ Base.@nospecializeinfer function _cell_group_recipe(
             union!(read, (canon_id(inner.graph, v.id) for v in r.inputs))
     end
     reads(index) = canon_id(inner.graph, inner.have[index].id) in read
-    keys = Any[index_data(q) for (_, q) in gathers]
-    contents = Int[]
+    indices_key = Tuple(index_data(q) for (_, q) in gathers)
+    keys, contents = AbstractVector[], AbstractVector[]
     for (i, data) in columns
         reads(i) || continue
-        push!(keys, data)
-        _cell_content_key(data, inner, i) && push!(contents, length(keys))
+        push!(_cell_content_key(data, inner, i) ? contents : keys, data)
     end
     append!(keys, bound_data(v) for v in sources.leaves)
-    lanes, counts = isempty(keys) ? ([1], [n]) : _cell_group_lanes(Tuple(keys), length(gathers), contents)
+    lanes, counts = isempty(indices_key) && isempty(keys) && isempty(contents) ?
+        ([1], [n]) : _cell_group_lanes(Tuple(keys), indices_key, Tuple(contents))
     weighted = _cell_weight_pays(n, length(lanes), inner)
     # Weighting removes duplicate rows; gather runs can still share loads
     # and reverse accumulations among the representatives of different rows.

@@ -5,12 +5,14 @@
 # Only the finite flat/grouped schedule class distinguishes compiled templates.
 
 const _IndexRunData = Tuple{Vector{Int},Vector{Int},Int,Bool}
-# One shared gather read saves a load for each remaining row in the
-# group. On the gathered-intercept probe the loop and partial reduction
-# cost about four such reads per group (primal crossover near five rows;
-# reverse near two). Multiple shared gathers amortize the same setup.
-_index_run_gain(n, ng, reads, shared = 0, setup = 4) =
-    (n - ng) * reads - setup * ng - cld(n * shared, 2)
+# One gather saves one read per extra row. With 2,000 sorted observations
+# and a gathered Normal intercept, ordinary Reverse crossed over between
+# 286 and 250 groups (seven and eight rows), with either live or bound x.
+# At 250 groups the bound-x value and gradient took 1.93 vs 2.15 µs flat,
+# and live x took 1.86 vs 2.05 µs. Density alone favored the flat loop.
+# Several gathers sharing a map amortize the same seven-read setup.
+_index_run_gain(n, ng, reads, shared = 0) =
+    (n - ng) * reads - 7 * ng - cld(n * shared, 2)
 _index_run_data(starts, stops, n) = (starts, stops, n, true)
 _flat_index_runs(n) = (Int[], Int[], n, false)
 
@@ -19,11 +21,9 @@ function _index_run_metadata(indices::AbstractVector{<:Integer})
     n = length(indices)
     (n == 0 || eltype(indices) <: Bool || Base.has_offset_axes(indices) ||
         indices isa AbstractUnitRange) && return _flat_index_runs(n)
-    # The metadata alone has no information about the cell's work. The
-    # original contiguous loop pays at eight rows on the family-C controls.
-    # A bound summed cell can choose shorter runs using its actual operands.
+    # The metadata describes one gather. A summed cell can score all its gathers.
     groups = _bound_row_groups((indices,))
-    _index_run_gain(n, length(groups.lanes), 1, 0, 7) >= 0 || return _flat_index_runs(n)
+    _index_run_gain(n, length(groups.lanes), 1) >= 0 || return _flat_index_runs(n)
     if isempty(groups.order)
         return _index_run_data(groups.starts, groups.starts .+ groups.counts .- 1, n)
     end
@@ -33,7 +33,7 @@ function _index_run_metadata(indices::AbstractVector{<:Integer})
     @inbounds for i in 2:n
         indices[i] == indices[i-1] && continue
         push!(starts, i)
-        _index_run_gain(n, length(starts), 1, 0, 7) >= 0 || return _flat_index_runs(n)
+        _index_run_gain(n, length(starts), 1) >= 0 || return _flat_index_runs(n)
     end
     stops = [(@view starts[2:end]) .- 1; n]
     _index_run_data(starts, stops, n)
