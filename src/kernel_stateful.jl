@@ -964,6 +964,33 @@ kernel_spec(skel::_KernelObjectSkeleton) =
 # Immutable port metadata surface (the authored field/port names, a Tuple).
 kernel_port_names(skel::_KernelObjectSkeleton) =
     _kernel_snapshot_port_names(getfield(_kernel_pure_skeleton(skel), :spec_snapshot))
+
+"""
+    kernel_input_port(object, output, operation)
+
+Return an owner port from which a pure unary call to `operation` produces
+`output`, or `nothing` when the graph declares no such coordinate. The
+operation is compared by callable identity, including synthesized inverses.
+"""
+Base.@nospecializeinfer function kernel_input_port(@nospecialize(object::_KernelObjectSkeleton),
+        output::Symbol, @nospecialize(operation))
+    spec = kernel_spec(object)
+    haskey(spec.ports, output) || return nothing
+    target = canon_id(spec.graph, spec.ports[output].id)
+    for recipe in spec.graph.recipes
+        recipe.effectful && continue
+        length(recipe.inputs) == length(recipe.outputs) == 1 || continue
+        canon_id(spec.graph, only(recipe.outputs).id) == target || continue
+        _kernel_operation_identity(recipe) === operation || continue
+        input = only(recipe.inputs)
+        for name in spec.port_order
+            canon_id(spec.graph, spec.ports[name].id) ==
+                canon_id(spec.graph, input.id) && return name
+        end
+    end
+    return nothing
+end
+
 kernel_endpoint_names(skel::_KernelObjectSkeleton) =
     getfield(_kernel_endpoint_templates(skel), :method_names)
 _kernel_endpoint_templates(skel::_KernelObjectSkeleton) =
