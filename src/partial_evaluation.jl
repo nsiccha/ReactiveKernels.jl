@@ -2070,12 +2070,13 @@ function _partial_inner_plates(p::Plan, known, rewrites, one_object::Set{ValueId
         cell_rewrites = next_rewrites
         next_rewrites = keyed ? rewrites : nothing
         specialized = _partial_plate_recipe(copied, r, known, r.op, cell_rewrites, one_object)
+        specialized === nothing && (specialized = _nested_group_bound_only(copied, r, known, cell_rewrites))
         if specialized !== nothing
             changed = true
             push!(signature, specialized.key)
             # A summed plate nested in the cell runs once per distinct row of
             # its caches (`nested_duplicate_cells.jl`).
-            if specialized.recipe !== nothing
+            if specialized.recipe !== nothing && !haskey(specialized, :directly_grouped)
                 nested = _nested_cell_group_recipe(copied, specialized.recipe, known,
                     specialized.cache_values, specialized.cache_data,
                     cell_rewrites)

@@ -384,3 +384,25 @@ and 320,096 bytes at 20,000. The new calls allocated zero bytes. The
 additive folds group identical observations. The mean divides by the
 original observation count. With continuous weights the dot product
 streams each weighted observation.
+
+Three other Family F cases use the same five covariate values. A later
+paired run on gordito gave the following value-and-gradient times in µs.
+
+| Fold domain | 2,000 rows before | 2,000 after | 20,000 before | 20,000 after |
+| --- | ---: | ---: | ---: | ---: |
+| Log-sum-exp | 59.74 | 0.083 | 608.87 | 0.084 |
+| Two-column matrix sum | 6.05 | 0.0065 | 64.67 | 0.0067 |
+| Sum of nested row sums | 1.46 | 0.0193 | 14.95 | 0.0190 |
+
+The log-sum-exp gradient uses 192 bytes for the five representatives at
+either size. A representative occurring `c` times supplies `c` copies of
+its exponential mass. The matrix and nested sums allocated zero bytes
+before and after.
+
+| Authored call or requested output | How the plate is evaluated |
+| --- | --- |
+| `sum(p; init=0)` with Float64 cells | Julia applies the authored seed. On an empty plate its result is the integer seed. |
+| `foldl(f, p)`, `reduce(custom_f, p)` | The authored call consumes the cells in its own reduction. A left fold fixes the order, and a custom operator supplies no reassociation or identity contract to the planner. |
+| `sum(abs2, p)`, `prod(p)`, `maximum(p)` | Julia applies the mapper or reducer to the materialized cells. The additive passes assume an identity mapper, additive partials and a count multiplying each cell. |
+| `dot(w, p)` with complex or non-dense weights | Julia's `dot` method owns conjugation, indexing and traversal. The streamed weighted cell accepts Float32 or Float64 cells and a dense array of Float32 or Float64 weights. |
+| A pointwise output, including RKPPL `retain = (:pointwise,)` | The requested pointwise values retain their original shape and order. Grouping cells solely by multiplicity cannot supply that output. |

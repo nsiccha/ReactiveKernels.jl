@@ -5,6 +5,7 @@ using Statistics: mean
 using LogExpFunctions: logsumexp
 const RK = ReactiveKernels
 include("jax_python.jl")
+include("prepared_structure.jl")
 const summation = sum
 const plus = +
 
@@ -31,6 +32,8 @@ end
 @scalarfold matrix_dot(x::Matrix{Float64}, w::Vector{Float64}, a::Float64) dot(cells, w)
 @scalarfold self_dot(x::Vector{Float64}, a::Float64) dot(cells, cells)
 @scalarfold narrow_add(x::Vector{Int8}, a::Int8) reduce(+, cells)
+@scalarfold bool_sum(x::Vector{Bool}, a::Bool) sum(identity, cells)
+@scalarfold unsigned_sum(x::Vector{UInt8}, a::UInt8) sum(identity, cells)
 @scalarfold narrow_sum(x::Vector{Int8}, a::Int8) sum(identity, cells)
 @scalarfold nested_expr(x::Vector{Float64}, a::Float64) 2 * reduce(+, cells)
 const captured_sum = let identity = x -> x + 7
@@ -50,6 +53,17 @@ end
     end
     return mean(terms)
 end
+
+custom_add(x, y) = x + y
+@scalarfold leftfold(x::Vector{Float64}, a::Float64) foldl(+, cells; init = 0.0)
+@scalarfold customfold(x::Vector{Float64}, a::Float64) reduce(custom_add, cells)
+@scalarfold squared_sum(x::Vector{Float64}, a::Float64) sum(abs2, cells)
+@scalarfold product(x::Vector{Float64}, a::Float64) prod(cells)
+@scalarfold largest(x::Vector{Float64}, a::Float64) maximum(cells)
+@scalarfold integer_seed(x::Vector{Float64}, a::Float64) sum(cells; init = 0)
+@scalarfold other_weights(x::Vector{Float64}, w, a::Float64) dot(w, cells)
+@scalarfold float32_weights(x::Vector{Float64}, w::Vector{Float32}, a::Float64) dot(w, cells)
+@scalarfold plain_sum(x::Vector{Float64}, a::Float64) sum(cells)
 
 @kernel two_sums(x::Vector{Float64}) = begin
     terms = plate(x) do xi
@@ -109,8 +123,55 @@ streamed(k) = occursin("_plate_total_add", string(code_expr(k)))
     @test prepare(self_dot)([2.0, -3.0], 0.5) == 3.25
     @test prepare(narrow_add)(Int8[100,100], Int8(1)) === Int8(-56)
     @test prepare(narrow_sum)(Int8[100,100], Int8(1)) === 200
+    for (spec, x, a) in ((bool_sum, fill(true, 9), true),
+            (unsigned_sum, fill(UInt8(200), 9), UInt8(1)), (narrow_sum, fill(Int8(100), 9), Int8(1)))
+        folded = prepare(spec; bound = (; x), exemplars = (a,))
+        @test folded(a) === sum(x .* a)
+    end
     x, y = reshape([1.0, 2.0], :, 1), reshape([10.0, 20.0, 40.0], 1, :)
     @test prepare(mean2; type_stability = :error)(x, y) ≈ mean(x .+ y)
+end
+
+@testset "materialized folds and the weight boundary" begin
+    x, a = [-1.0, 2.0, 3.0], 0.5
+    cells = a .* x
+    for (spec, f) in ((leftfold, v -> foldl(+, v; init = 0.0)),
+            (customfold, v -> reduce(custom_add, v)), (squared_sum, v -> sum(abs2, v)),
+            (product, prod), (largest, maximum))
+        k = prepare(spec)
+        @test !streamed(k)
+        @test k(x,a) == f(cells)
+    end
+    for data in (Float64[], [0.5], [Inf])
+        @test isequal(prepare(plain_sum)(data, a), sum(a .* data))
+        @test prepare(integer_seed)(data, a) === sum(a .* data; init = 0)
+        @test isequal(prepare(average)(data, a), mean(a .* data))
+    end
+    for w in (Bool[true,false,true], Int[2,3,-1], ComplexF64[1+im,2-im,-1],
+              view([2., 4., 1., 3., -1.], 1:2:5))
+        k = prepare(other_weights; exemplars = (x, w, a))
+        @test k(x, w, a) == dot(w, cells)
+        @test !streamed(k)
+    end
+    wf = Float32[2,3,-1]
+    k = prepare(float32_weights)
+    @test streamed(k)
+    @test k(x,wf,a) == dot(wf,cells)
+    @test last(Enzyme.gradient(Enzyme.Reverse,k,Enzyme.Const(x),Enzyme.Const(wf),a)) == dot(wf,x)
+    @test prepare(weighted)(x, x, a) == dot(x, cells)
+    @test only(Enzyme.gradient(Enzyme.Reverse, prepare(weighted; bound = (; x, w=x)), a)) ≈ dot(x,x)
+    function err(f)
+        try
+            f()
+        catch e
+            return sprint(showerror, e)
+        end
+        nothing
+    end
+    bad = [1.0]
+    @test err(() -> prepare(weighted)(x, bad, a)) == err(() -> dot(bad,cells))
+    m = reshape(x, :, 1)
+    @test err(() -> prepare(matrix_dot)(m, bad, a)) == err(() -> dot(a .* m,bad))
 end
 
 @testset "two selected folds of one plate" begin
@@ -136,27 +197,46 @@ end
         @test actual.value == 2 * dot(vec(m), w)
         @test actual.grad == [[14.0, 2.0], [4.0, -6.0]]
     end
-    for spec in (mapped_plus, plus_reduce)
-        source = jax_source(spec; want = :folded)
-        @test occursin("jnp.sum(", source.text)
+    for spec in (plain_sum, identity_sum, seeded, plus_reduce, mapped_plus, average, weighted)
+        source = jax_source(spec)
+        if spec === mapped_plus || spec === plus_reduce
+            @test occursin("jnp.sum(", source.text)
+        end
         if rk_jax_available()
-            result = rk_jax_evaluate(source, :kernel, ([1.0, -3.0], 2.0); grad = true)
-            @test result.value == -4.0
-            @test result.grad == [2.0, 2.0]
+            x, a = [1.0, -3.0], 2.0
+            w = spec === weighted ? [3.0, 2.0] : ones(length(x))
+            args = spec === weighted ? (x, w, a) : (x, a)
+            result = rk_jax_evaluate(source, :kernel, args; grad = true)
+            factor = spec === average ? a / length(x) : a
+            @test result.value == factor * dot(x, w)
+            @test result.grad == factor .* w
         end
     end
 end
 
-tree_size(x) = 1
-tree_size(ex::Expr) = 1 + sum(tree_size, ex.args; init = 0)
+@testset "JavaScript executes the resolved folds" begin
+    node = Sys.which("node")
+    mktempdir() do dir
+        for (i, spec) in enumerate((plain_sum, identity_sum, seeded, plus_reduce, average, weighted))
+            src = RK.js_source(spec)
+            @test occursin("export function kernel", src)
+            node === nothing && continue
+            path = joinpath(dir, "fold.mjs")
+            args = spec === weighted ? "[1,-3], [3,2], 2" : "[1,-3], 2"
+            reference = spec === weighted ? -6.0 : spec === average ? -2.0 : -4.0
+            write(path, src, "\nconsole.log(kernel(", args, "));\n")
+            @test parse(Float64, strip(read(`$node $path`, String))) == reference
+        end
+    end
+end
+
 @testset "fold lowering retains iteration as the observation count grows" begin
     for spec in (identity_sum, seeded, plus_reduce, average, weighted)
         function structure(n)
             x = repeat([1.0, 2.0], n)
             data = spec === weighted ? (; x, w = reverse(x)) : (; x)
             k = prepare(spec; bound = data, exemplars = (0.5,))
-            ast = code_expr(k)
-            (tree_size(ast), length(collect(eachmatch(r"(?m)^\s*for ", string(ast)))))
+            prepared_structure(code_expr(k))
         end
         @test structure(16) == structure(160)
     end
@@ -176,5 +256,78 @@ end
             @test value ≈ want
         end
     end
+end
+
+@kernel log_scores(x::Vector{Float64}, slopes::Vector{Float64}, a::Float64) = begin
+    scores = plate(x, slopes, Ref(a)) do b, s, a
+        cell::Float64 = b + s*a
+        cell
+    end
+    return logsumexp(scores)
+end
+
+@kernel nested_scores(x::Vector{Vector{Float64}}, a::Float64) = begin
+    groups = plate(x, Ref(a)) do row, a
+        scores = plate(row, Ref(a)) do b, a
+            cell::Float64 = b*a
+            cell
+        end
+        reduce(+, scores)
+    end
+    return sum(groups)
+end
+
+@testset "log mass, repeated rows and retained scores" begin
+    k = prepare(log_scores; type_stability = :error)
+    # offsets, cell slopes, expected log mass, expected derivative at a=0.
+    cases = ((Float64[], Float64[], -Inf, 0.0), ([3.0], [-2.0], 3.0, -2.0),
+        (fill(1e20, 3), [1.0, -1.0, -1.0], 1e20, -1/3),
+        ([0.0, -40.0], [1.0, -1.0], log1p(exp(-40.0)), 1.0),
+        ([Inf, Inf], [2.0, -1.0], Inf, 2.0), ([-Inf, -Inf], [2.0, -1.0], -Inf, 0.0),
+        ([NaN, 1.0], [2.0, -1.0], NaN, 0.0))
+    for (offsets, slopes, v, g) in cases
+        @test agree(k(offsets, slopes, 0.0), v)
+        @test agree(last(Enzyme.gradient(Enzyme.Reverse, k, Enzyme.Const(offsets),
+            Enzyme.Const(slopes), 0.0)), g)
+    end
+    if rk_jax_available()
+        source = jax_source(log_scores)
+        for (offsets, expected) in ((fill(1e20, 3), fill(1/3, 3)),
+                                    ([Inf, Inf], [1.0, 0.0]), ([NaN, 1.0], zeros(2)))
+            args = (offsets, zeros(length(offsets)), 0.0)
+            got = rk_jax_evaluate(source, :kernel, args; grad = true)
+            @test got.grad ≈ expected
+        end
+    end
+    emitted = []
+    for n in (2, 20, 200)
+        x = fill(1e20, 3n)
+        slopes = repeat([1.0, -1.0, -1.0], n)
+        grouped = prepare(log_scores; bound = (; x, slopes), exemplars = (0.0,))
+        push!(emitted, prepared_structure(code_expr(grouped)))
+        @test grouped(0.0) == 1e20
+        @test only(Enzyme.gradient(Enzyme.Reverse, grouped, 0.0)) ≈ -1/3
+        @test any(r -> r.op === RK._plate_repeated_logsumexp, grouped.plan.recipes) ||
+              any(op -> op === RK._plate_repeated_logsumexp, RK._kernel_ops(grouped))
+        retained = prepare(log_scores; want = (:scores,), bound = (; x, slopes))
+        @test retained(0.0) == x
+    end
+    @test all(==(first(emitted)), emitted)
+end
+
+@testset "fold domains with multiple axes and nested rows" begin
+    emitted = []
+    for n in (16, 160)
+        x = reshape(repeat([1.0, 2.0], n), n, 2)
+        y = reverse(x)
+        k = prepare(mean2; bound = (; x), exemplars = (y,))
+        @test k(y) ≈ mean(x .+ y)
+        rows = [vec(x[:,1]), Float64[], vec(x[:,2])]
+        k = prepare(nested_scores; bound = (; x = rows), exemplars = (0.5,))
+        push!(emitted, prepared_structure(code_expr(k)))
+        @test k(0.5) == sum(sum, rows) / 2
+        @test only(Enzyme.gradient(Enzyme.Reverse, k, 0.5)) ≈ sum(sum, rows)
+    end
+    @test all(==(first(emitted)), emitted)
 end
 end

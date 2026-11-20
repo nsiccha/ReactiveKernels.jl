@@ -3943,24 +3943,27 @@ def _rk_logaddexp(x, y):
     low = jnp.where(tie, 0.0, jnp.where(first, y, x))
     return jnp.where(tie, x, high + jnp.log1p(jnp.exp(low - high)))
 """,
-    # The value of `LogExpFunctions.logsumexp`, shifted by the maximum as
-    # ReactiveKernels' `_rk_logsumexp` (src/stable_rewrites.jl) is, and the
-    # maximum itself when that is not finite (-inf for no entries). That
-    # maximum is rebuilt from comparisons, so it has no derivative: every
-    # entry -inf (a hand-written forward pass over a state no move reaches)
-    # gives the derivative 0, as native Enzyme's of `logsumexp` is, where
-    # `jsp.logsumexp`'s is NaN. The shift is differentiated, so at finite
-    # entries its two terms cancel to the softmax. The unselected sum sees
-    # no infinite exponent, so it never makes a NaN.
+    # Keep one maximum outside the log and remove that occurrence from the
+    # remaining mass. A finite tie shares the softmax derivative. The first
+    # +Inf supplies its derivative, while all -Inf and NaN return constants.
     "_rk_logsumexp" => """
-def _rk_logsumexp(x):
-    # log(sum(exp(x))), shifted by the maximum.
-    top = jnp.max(x, initial=-jnp.inf)
+def _rk_logsumexp(x, counts=None):
+    flat = jnp.ravel(x, order="F")
+    if flat.size == 0:
+        return jnp.asarray(-jnp.inf, dtype=flat.dtype)
+    first = jnp.argmax(flat)
+    top = flat[first]
     finite = jnp.isfinite(top)
     shift = jnp.where(finite, top, 0.0)
-    total = jnp.sum(jnp.exp(jnp.where(finite, x - shift, -jnp.inf)))
-    edge = jnp.where(top > 0, jnp.inf, jnp.where(top < 0, -jnp.inf, jnp.nan))
-    return jnp.where(finite, shift + jnp.log(jnp.where(finite, total, 1.0)), edge)
+    rest = finite & (jnp.arange(flat.size) != first)
+    mass = jnp.exp(jnp.where(rest, flat - shift, -jnp.inf))
+    if counts is None:
+        tail = jnp.sum(mass)
+    else:
+        copies = jnp.ravel(counts, order="F")
+        tail = (copies[first] - 1) + jnp.sum(copies * mass)
+    edge = jnp.where(top > 0, top, jnp.where(top < 0, -jnp.inf, jnp.nan))
+    return jnp.where(finite, shift + jnp.log1p(tail), edge)
 """,
     "_rk_log1mexp" => """
 def _rk_log1mexp(x):
@@ -5107,6 +5110,12 @@ function _jax_function_call(ctx::_JaxContext, ::typeof(LogExpFunctions.logsumexp
     # needs a float dtype.
     _jax_result(LogExpFunctions.logsumexp, args,
                 name * "(" * _jax_collection_code(x; float = true) * ")")
+end
+function _jax_function_call(ctx::_JaxContext, ::typeof(_plate_repeated_logsumexp), args::Vector{_PyVal})
+    x, counts = args
+    name = _jax_helper!(ctx, "_rk_logsumexp", _JAX_PRELUDE["_rk_logsumexp"])
+    _PyVal(name * "(" * _jax_masked(x, "-jnp.inf") * ", " * _jax_masked(counts, "0") * ")",
+           eltype(x.T))
 end
 function _jax_function_call(ctx::_JaxContext, ::typeof(length), args::Vector{_PyVal})
     x = only(args)
@@ -8717,8 +8726,8 @@ jax_source(spec::KernelSpec; have = _KERNEL_DEFAULT_BOUNDARY,
            source_regions = _JaxSourceRegion[], module_docstring = nothing,
            rejecting = ()) = _translate_in_latest_world(JAXSource) do
     docstring = _jax_module_docstring(doc, module_docstring)
-    functions === nothing && want === nothing && (want = _KERNEL_DEFAULT_BOUNDARY)
     if functions === nothing
+        want === nothing && (want = _kernel_default_want_shape(spec))
         functions = NamedTuple{(Symbol(name),)}((want,))
     else
         want === nothing || throw(ArgumentError("jax_source: pass `want` or `functions`, not both"))

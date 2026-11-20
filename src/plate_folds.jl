@@ -29,12 +29,17 @@ _plate_fold_ref(f::_PlateFolds) = QuoteNode(f)
 # the exponential mass. An authored seed can change the accumulator type
 # even when its value is zero.
 function _plate_fold_algebra(reducer, init = nothing)
-    reducer isa _PlateFolds && return (; reducer, combine = reducer, multiplicity = :separate, init)
     if reducer === LogExpFunctions.logsumexp
         return (; reducer, combine = _tie_exact_logaddexp, empty = _plate_empty_logsumexp,
                  multiplicity = :mass, init)
     end
     (; reducer, combine = (+), empty = zero, multiplicity = :cell, init)
+end
+
+function _plate_fold_algebra(reducer::_PlateFolds{F}, init = nothing) where {F}
+    parts = map(_plate_fold_algebra, F)
+    (; reducer, combine = map(p -> p.combine, parts), empty = map(p -> p.empty, parts),
+       multiplicity = :separate, init)
 end
 
 # A compiler-owned source operation can close over a local with the same name
@@ -101,12 +106,14 @@ function _fold_port_type(p, v)
         typeof(producer.op.value) : valtype(v)
 end
 
-function _fold_cell_type(p, plate)
+_fold_cell_type(p::Plan, plate) = _fold_cell_type(v -> _fold_port_type(p, v), plate)
+
+function _fold_cell_type(type_of, plate)
     op = plate.op
     declared = valtype(only(op.kernel.plan.want))
     isconcretetype(declared) && return declared
     atomic = _plate_atomic(op)
-    types = Any[_plate_cell_value_type(_fold_port_type(p, v), i in atomic) for (i, v) in pairs(plate.inputs)]
+    types = Any[_plate_cell_value_type(type_of(v), i in atomic) for (i, v) in pairs(plate.inputs)]
     all(_concrete_value_type, types) || return Any
     Base.promote_op(op.kernel, types...)
 end
@@ -120,10 +127,14 @@ _plate_fold_count(args::Vararg{Any,N}) where {N} =
 # dot traverses equal-length arrays in storage order, even when their ranks
 # differ. Validate the weight length before adjoining it as a plate operand:
 # ordinary broadcasting would accept an incorrect singleton.
-@inline function _plate_fold_weights(weights, domain::Vararg{Any,N}) where {N}
+struct _PlateFoldWeights{First} end
+@inline function (::_PlateFoldWeights{First})(weights, domain::Vararg{Any,N}) where {First,N}
     shape = _plate_broadcast_shape(map(axes, domain))
-    length(weights) == length(CartesianIndices(shape)) || throw(DimensionMismatch(
-        "dot product requires two arrays of equal length"))
+    n, m = length(weights), length(CartesianIndices(shape))
+    if n != m
+        a, b = First ? (n, m) : (m, n)
+        throw(DimensionMismatch("dot product arguments have lengths $a and $b"))
+    end
     axes(weights) == shape ? weights : reshape(weights, map(length, shape))
 end
 
@@ -155,7 +166,9 @@ function _weighted_plate_fold(p, r)
         # subtypes may provide a different dot product or index order.
         domain = _fold_domain(plate)
         all(v -> _fold_port_type(p, v) <: Union{Array, Number}, domain) || continue
-        return (; plate, T = promote_type(T, eltype(W)), weight, W, counted = false)
+        isempty(domain) && continue
+        return (; plate, T = promote_type(T, eltype(W)), weight, W,
+                 weights_first = first(r.inputs) === weight, counted = false)
     end
     nothing
 end
@@ -195,6 +208,22 @@ end
 # division stays outside their count-times-cell and sum-of-partials algebra.
 function _normalize_plate_folds(p::Plan)
     any(r -> r.op isa _AuthoredPlateOp, p.recipes) || return p
+    # Native cell and bind-time passes read the selected inner plans, too.
+    # Rebuild only a cell whose plan changed, leaving the authored plan
+    # available to backend translators and other public queries.
+    nested = nothing
+    for (i, r) in pairs(p.recipes)
+        op = r.op
+        op isa _AuthoredPlateOp || continue
+        inner = op.kernel.plan
+        normalized = _normalize_plate_folds(inner)
+        normalized === inner && continue
+        kernel = _prepare(normalized, _lower_with_ops(normalized; inline_embedded = false)...)
+        replacement = _AuthoredPlateOp{typeof(kernel),_plate_atomic(op)}(kernel, op.axis_checks)
+        nested === nothing && (nested = copy(p.recipes))
+        nested[i] = Recipe(r.id, r.inputs, r.outputs, replacement, r.cost, nothing, r.effectful, r.source)
+    end
+    nested === nothing || (p = _partial_subplan(p, p.have, p.want, nested))
     rewrites = [(i, fold) for (i, r) in pairs(p.recipes)
                 for fold in (_additive_plate_fold(p, r),) if fold !== nothing]
     isempty(rewrites) && return _share_plate_totals(p)
@@ -222,7 +251,7 @@ function _normalize_plate_folds(p::Plan)
         if haskey(fold, :weight)
             lanes = value!(g, Symbol(input.name, :_weights), Any)
             push!(recipes, Recipe(fresh, (fold.weight, domain...), (lanes,),
-                _plate_fold_weights, 0.0, nothing, false))
+                _PlateFoldWeights{fold.weights_first}(), 0.0, nothing, false))
             fresh -= 1
             op = _weighted_cell_kernel(plate.op, :cell_weight, eltype(fold.W), *, fold.T)
             input = value!(g, Symbol(input.name, :_weighted), Any)
@@ -243,6 +272,16 @@ function _normalize_plate_folds(p::Plan)
     end
     template = Plan(g, p.have, p.want, p.recipes, p.producer, p.cost, p.candidates)
     _share_plate_totals(_partial_subplan(template, p.have, p.want, recipes))
+end
+
+# Grouping keeps the numeric pointwise result for each representative. Its
+# positive frequency scales that cell's exponential mass in the same fold.
+function _plate_repeated_logsumexp(values::AbstractVector{T}, counts::AbstractVector{Int}) where {T}
+    s = _plate_total_seed(LogExpFunctions.logsumexp, T, values)
+    @inbounds for i in eachindex(values, counts)
+        s = _plate_logsum_step(s, values[i], counts[i])
+    end
+    _plate_total_value(s)
 end
 
 # Lower identical reductions once and return each distinct total from the

@@ -5767,6 +5767,11 @@ end
 # (`_ShapedKernel`), as an emitted module returns it (snag
 # `kernelspec-prepa-ca8878b6`).
 
+function _kernel_default_want_shape(spec::KernelSpec)
+    names = getfield(spec, :want_names)
+    length(names) == 1 ? only(names) : Tuple(names)
+end
+
 _kernel_want_leaves(w::Union{Symbol,Value}) = (w,)
 _kernel_want_leaves(w::Union{Tuple,NamedTuple}) =
     Tuple(leaf for x in values(w) for leaf in _kernel_want_leaves(x))
