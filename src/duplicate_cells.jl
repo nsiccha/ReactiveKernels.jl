@@ -121,9 +121,9 @@ end
 
 # The weighted cell's last step: the row count times the cell's value.
 @inline _cell_multiplicity_weighted(count, value) = count * value
-# Base.sum widens narrow unsigned entries to UInt; a signed count times a
-# UInt8 or UInt16 would otherwise return Int.
-@inline _cell_multiplicity_weighted(count, value::Base.SmallUnsigned) = UInt(count) * UInt(value)
+# sum widens unsigned entries narrower than a machine word to UInt.
+# UInt32 is already UInt on a 32-bit host; the same product covers both.
+@inline _cell_multiplicity_weighted(count, value::Union{UInt8,UInt16,UInt32}) = UInt(count) * value
 function _cell_multiplicity_type(T)
     isconcretetype(T) ? Base.promote_op(_cell_multiplicity_weighted, Int, T) : T
 end
