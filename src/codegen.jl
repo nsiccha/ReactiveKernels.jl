@@ -215,7 +215,7 @@ struct _PlateFirstCell{T} end
 @inline _plate_fallback_eltype(::Type{F}) where {F} = F
 @inline _plate_fallback_eltype(marker) = eltype(marker)
 
-@inline _plate_total_seed(::Type{T}, fallback) where {T<:Number} = zero(T)
+@inline _plate_total_seed(::Type{T}, fallback) where {T<:Number} = Base.reduce_empty(Base.add_sum, T)
 @inline _plate_total_seed(::Type{T}, fallback) where {T} = isconcretetype(T) ?
     _PlateFirstCell{T}() : _PlateTotalSeed{_plate_fallback_eltype(fallback)}()
 
@@ -248,20 +248,8 @@ _plate_empty_total(::Type{F}) where {F} = throw(ArgumentError(
 @inline _tie_exact_logaddexp(x, y, correction=log1pexp) = x >= y ?
     (isinf(x) & (x == y) ? x : x + correction(y - x)) : y + correction(x - y)
 
-# A plate whose only consumer is `LogExpFunctions.logsumexp` streams too: the
-# accumulator folds each cell into the running log-sum-exp with
-# `_tie_exact_logaddexp`, starting from `-Inf`, the log-sum-exp of no cells.
-# That left fold can differ from `logsumexp` over the materialized vector by
-# rounding only, as a streamed sum does from Base's pairwise `sum`; at tied
-# cells its derivatives are those of `logsumexp` (the softmax), which
-# LogExpFunctions returns from 1.0.2. The accumulator is the plain
-# running value; only the cell loop adds to it, through the fold-aware
-# `_plate_total_add`. The SIMD and tiled reduction loops sum, so a plate with
-# another fold keeps the plain cell loop. The fold step stays out of line:
-# inlined into the cell loop, native Enzyme Reverse records every step's
-# branch and intermediate values, which made a streamed 318-event whole-event
-# mixture gradient slower than reducing a materialized vector (177 versus
-# 158 us); out of line it is 137 us.
+# An abstract or different cell type keeps the scalar step or first cell
+# until its type is known. Scalar logaddexp is also used on partial values.
 struct _PlateLogSumExpSeed{F} end
 
 @inline _plate_total_seed(::typeof(LogExpFunctions.logsumexp), ::Type{T},
@@ -295,17 +283,55 @@ _plate_empty_logsumexp(::Type{F}) where {F} = throw(ArgumentError(
     "real. Declare the cell's result type, for example " *
     "`cell::Float64 = ...`, so that the empty total is `-Inf`."))
 
-# The fold a plate's selected total consumer streams, or `nothing`. A sum is
-# its bare operation or a captured source spelled `sum`. A log-sum-exp is an
-# exact call of `LogExpFunctions.logsumexp` itself, bare or qualified
-# (`_kernel_operation_identity`), never another function that shares its name.
-function _plate_total_consumer_fold(recipe::Recipe)
-    callee = recipe.source.args[1]
-    (callee === :sum || callee === GlobalRef(Base, :sum)) &&
-        (recipe.op === sum || recipe.op isa _KernelSourceOp) && return sum
-    _kernel_operation_identity(recipe) === LogExpFunctions.logsumexp &&
-        return LogExpFunctions.logsumexp
-    nothing
+# Real floating-point cells retain the peak and the rest of the exponential
+# mass separately until the result is requested. Rounding to a single log
+# total inside the loop loses the multiplicity of tied, large-magnitude
+# cells, which changes their ordinary reverse derivatives. The tail excludes
+# one maximal cell so that log1p also preserves small contributions.
+struct _PlateLogSum{T}
+    peak::T
+    tail::T
+end
+
+@inline _plate_total_seed(::typeof(LogExpFunctions.logsumexp), ::Type{T}, fallback
+        ) where {T<:Union{Float32,Float64}} = _PlateLogSum(T(-Inf), zero(T))
+@inline _plate_total_value(s::_PlateLogSum) = s.peak + log1p(s.tail)
+
+# Leave the zero-mass shortcut in the cell loop. On the 318-event CaptureMb
+# density / ordinary reverse it took 1.32 / 2.46 µs, versus 1.45 / 2.32 µs
+# out of line and 1.38 / 2.51 µs with binary logaddexp. On 237-event CaptureMt
+# the three pairs were 0.26 / 0.72, 0.35 / 0.84 and 0.29 / 0.79 µs.
+@inline function _plate_logsum_step(s::_PlateLogSum{T}, x::T, copies) where T
+    m, tail = s.peak, s.tail
+    if x <= m
+        # An impossible cell adds no exponential mass. At +Inf retain the
+        # first infinite peak, including its ordinary reverse derivative.
+        (x == -Inf || m == Inf) && return s
+        return _PlateLogSum(m, tail + T(copies) * exp(x - m))
+    elseif x > m
+        rest = T(copies - 1)
+        (m == -Inf || x == Inf) && return _PlateLogSum(x, rest)
+        return _PlateLogSum(x, rest + (one(T) + tail) * exp(m - x))
+    end
+    # Only an unordered comparison reaches here. LogExpFunctions returns a
+    # constant NaN for a NaN cell.
+    _PlateLogSum(T(NaN), zero(T))
+end
+
+@inline _plate_total_add(::typeof(LogExpFunctions.logsumexp), s::_PlateLogSum{T},
+                         x::Real) where {T} = _plate_logsum_step(s, convert(T, x), 1)
+@inline _plate_total_add(f::typeof(LogExpFunctions.logsumexp), ::_PlateLogSumExpSeed,
+                         x::T) where {T<:Union{Float32,Float64}} =
+    _plate_total_add(f, _plate_total_seed(f, T, T), x)
+
+# The raw scalar fold that the cell loop can accumulate. A finalizer or an
+# explicit seed is lowered separately, before the sum passes see the plan.
+_plate_total_consumer_fold(recipe::Recipe) = _plate_raw_reducer(_plate_fold_description(recipe))
+
+function _plate_raw_reducer(fold)
+    fold === nothing && return nothing
+    fold.init === nothing && (fold.reducer === sum || fold.reducer === LogExpFunctions.logsumexp || fold.reducer isa _PlateFolds) ?
+        fold.reducer : nothing
 end
 
 # The generated-code reference of a streamed fold other than `sum`.
@@ -819,39 +845,24 @@ function _embedded_statements(ast::Expr, callargs, lhs, op_offset::Int;
     statements
 end
 
-# Whether a recipe is the authored one-argument call `f(x)` of its one input.
-# Its source spells the input by the name the source reads it by
-# (`_recipe_source_names`), which is not the value's name in a composed child:
-# the child's `sum(squares)` reads the value `p.squares` scoped under the
-# caller's result `p`.
-function _unary_source_call(recipe::Recipe)
-    recipe.effectful && return false
-    length(recipe.inputs) == 1 || return false
-    source = recipe.source
-    source isa Expr && source.head === :call && length(source.args) == 2 || return false
-    source.args[2] === only(_recipe_source_names(recipe))
-end
-
-# Whether a recipe is the authored `sum(x)` of its one input.
-_plain_sum_recipe(recipe::Recipe) =
-    _unary_source_call(recipe) && _plate_total_consumer_fold(recipe) === sum
+_plain_sum_recipe(recipe::Recipe) = _plate_total_consumer_fold(recipe) === sum
 
 # The selected recipe that reduces an authored plate's pointwise port by a
 # streamed fold (`_plate_total_consumer_fold`), or `nothing`.
 function _authored_plate_total_recipe(p::Plan, plate_recipe::Recipe)
     pointwise = only(plate_recipe.outputs)
     pointwise_id = canon_id(p.graph, pointwise.id)
-    matches = Recipe[]
+    selected = nothing
     for recipe in p.recipes
-        recipe === plate_recipe && continue
-        _unary_source_call(recipe) || continue
+        length(recipe.inputs) == 1 || continue
         canon_id(p.graph, only(recipe.inputs).id) == pointwise_id || continue
         _plate_total_consumer_fold(recipe) === nothing && continue
-        push!(matches, recipe)
+        # Two outputs may reduce the same cells differently. Materializing
+        # that shared port lets each use its own reduction.
+        selected === nothing || return nothing
+        selected = recipe
     end
-    length(matches) <= 1 || throw(ArgumentError(
-        "an authored plate pointwise port has more than one selected total consumer"))
-    isempty(matches) ? nothing : only(matches)
+    selected
 end
 
 # The selected summing consumer of an authored plate, or `nothing`.
@@ -6369,6 +6380,7 @@ function _lower_with_ops_collecting(p::Plan;
     # The input checks of the plan as given: the cell rewrites below may
     # rebuild it over a copied graph, which carries no checks.
     input_checks = p.checks
+    inline_embedded && (p = _normalize_plate_folds(p))
     cells = nothing
     if inline_embedded && pushdowns && type_hints === nothing
         pushdowns_of(q) = _cell_compose_unpushed(q, _cell_pushdowns(q;

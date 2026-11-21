@@ -756,7 +756,11 @@ function _partial_speculate_recipe(r::Recipe, reads::Vector{Bool}, refused;
         plan(k) = k in chosen ? (:value, slot[k]) :
             holds[k] ? (:split, k, Tuple(plan(c) for c in split.nodes[k].kids)) :
             (:whole, k)
-        plans[leaf.path] = (; plan = Tuple(plan(k) for k in split.root.kids), slots)
+        positions = Tuple(vcat(leaf.positions, count .+ slots))
+        residual = _partial_stable_leaf(leaf, mapping, names, positions, r.op)
+        plans[leaf.path] = residual === nothing ?
+            (; plan = Tuple(plan(k) for k in split.root.kids), slots) :
+            (; native = residual, positions, spec = nothing)
     end
     isempty(nodes) && return nothing
     native2 = _partial_rebuild_branch(native, (), plans, count, length(nodes), Tuple(names))
@@ -764,6 +768,29 @@ function _partial_speculate_recipe(r::Recipe, reads::Vector{Bool}, refused;
                          Val(kernel_sourceop_form(r.op)), native2, nothing, nothing,
                          _kernel_endpoint_source_module(r.op))
     (; nodes, op, source = _kernel_split_replace(r.source, mapping))
+end
+
+# A split arm normally calls its remaining operators through the split
+# callable. Once that callable is installed in the branch, the native
+# simplifier cannot see compositions inside it. Simplify the actual residual
+# with cached values as independent inputs, before installing the arm.
+function _partial_stable_leaf(leaf, mapping, names, positions, op)
+    _simplify() && _inline_sources_enabled() || return nothing
+    record = _source_record(leaf.native)
+    record isa _KernelSource && _source_native(record) === nothing &&
+        isempty(_source_captures(record)) || return nothing
+    root = _kernel_branch_unwrap(_kernel_split_replace(leaf.source, mapping))
+    _kernel_call_tree(root) || return nothing
+    args = Symbol[names[i] for i in positions]
+    allunique(args) || return nothing
+    mod = _kernel_endpoint_source_module(op)
+    native = _kernel_native_body(root, mod, Set(args))
+    # Every name must be an argument or a constant from the authored module.
+    qualified = _inline_qualify(native, mod, Dict(n => n for n in args))
+    qualified === nothing && return nothing
+    ast = Expr(:->, Expr(:tuple, args...), Expr(:block, Expr(:return, qualified)))
+    rewritten = _stable_rewrites(ast, ())
+    rewritten === ast ? nothing : compile(rewritten)
 end
 
 # Inline endpoints and sequential arm bindings already have an authored graph.
@@ -2023,6 +2050,8 @@ function _partition_arm_hoists(variant::Plan, cell_ids, lane_roots, shared_roots
     end
 end
 
+# These consumers merge arm partials by + or multiply a repeated cell by
+# its count. A log-sum-exp needs a different operation for both steps.
 function _partition_sum_consumer(consumers)
     length(consumers) == 1 || return nothing
     r = only(consumers)
@@ -2091,12 +2120,13 @@ function _partial_inner_plates(p::Plan, known, rewrites, one_object::Set{ValueId
         cell_rewrites = next_rewrites
         next_rewrites = keyed ? rewrites : nothing
         specialized = _partial_plate_recipe(copied, r, known, r.op, cell_rewrites, one_object)
+        specialized === nothing && (specialized = _nested_group_bound_only(copied, r, known, cell_rewrites))
         if specialized !== nothing
             changed = true
             push!(signature, specialized.key)
             # A summed plate nested in the cell runs once per distinct row of
             # its caches (`nested_duplicate_cells.jl`).
-            if specialized.recipe !== nothing
+            if specialized.recipe !== nothing && !haskey(specialized, :directly_grouped)
                 nested = _nested_cell_group_recipe(copied, specialized.recipe, known,
                     specialized.cache_values, specialized.cache_data,
                     cell_rewrites)
@@ -2256,7 +2286,7 @@ function partial_evaluation(p::Plan, bound, values; _data_cache = nothing)
     length(bound_values) == length(value_tuple) || throw(ArgumentError(
         "partial evaluation received $(length(bound_values)) bound ports " *
         "but $(length(value_tuple)) bound values"))
-    p = _partial_split_bound(p, bound_values)
+    p = _partial_split_bound(_normalize_plate_folds(p), bound_values)
     p = _partial_bound_statistics(p, bound_values)
     p = _partial_index_runs(p, bound_values)
     boundary = _partial_boundary(p, bound_values)
@@ -2711,7 +2741,7 @@ function _bound_entry(p::Plan, @nospecialize(ports))
     # specialization can split a guarded producer into materialized arms.
     p = _fuse_authored_plate_chains(p; cells_only = true)
     bound_values = _value_vector(ports)
-    p = _partial_split_bound(p, bound_values)
+    p = _partial_split_bound(_normalize_plate_folds(p), bound_values)
     p = _partial_bound_statistics(p, bound_values)
     p = _partial_index_runs(p, bound_values)
     boundary = _partial_boundary(p, bound_values)

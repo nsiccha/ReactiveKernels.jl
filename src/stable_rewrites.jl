@@ -279,7 +279,7 @@ const _RK_STABLE_HELPERS = (_rk_log_of, _rk_log1p_of, _rk_log1p_neg_of, _rk_log_
     _rk_log_one_plus, _rk_log_one_plus_of, _rk_log_add_of, _rk_log_sum_of, _rk_logit_of,
     _rk_log_odds_of, _rk_exp_log_of, _rk_minus_one_of, _rk_inv_of, _rk_div_by_of, _rk_div_by_scale, _rk_pow_of,
     _rk_sqrt_of, _rk_log_sigmoid, _rk_log1m_sigmoid, _rk_at_exp1, _rk_at_exp_std1, _rk_at_exp,
-    _rk_at_exp_std)
+    _rk_at_exp_std, _rk_gamma_increment)
 
 # --- recognising calls --------------------------------------------------------
 
@@ -777,6 +777,25 @@ function _rw_rule_exp(outer::_RwView, ctx, env)
     _rw_emit(ctx, outer, :_rk_exp_log_of, _rw_ref(producer.f), p)
 end
 
+# Match the function by identity, including a distribution package's owned
+# loggamma derivative graph. A user function with the same name is unrelated.
+_rw_loggamma(f) = nothing
+
+function _rw_gamma_step(outer, high, low, fref, reverse, ctx, env)
+    base = only(low.args)
+    _rw_available(base, ctx, env) || return nothing
+    shift = _rw_view(only(high.args), ctx, env)
+    shift !== nothing && shift.f === (+) && length(shift.args) == 2 &&
+        high.broadcast == low.broadcast == shift.broadcast == outer.broadcast || return nothing
+    x, y = shift.args
+    same(z) = typeof(z) === typeof(base) && isequal(z, base)
+    count_first = !same(x)
+    count_first && !same(y) && return nothing
+    count = count_first ? x : y
+    _rw_available(count, ctx, env) || return nothing
+    _rw_emit(ctx, outer, :_rk_gamma_increment, fref, base, count, count_first, reverse)
+end
+
 # `a - b`: `exp(x) - 1`, and the log-odds `log(p) - log1p(-p)` of `p = logistic(x)`.
 function _rw_rule_minus(outer::_RwView, ctx, env)
     length(outer.args) == 2 || return nothing
@@ -787,6 +806,15 @@ function _rw_rule_minus(outer::_RwView, ctx, env)
     end
     la = _rw_view(a, ctx, env)
     lb = _rw_view(b, ctx, env)
+    if la !== nothing && lb !== nothing && la.f === lb.f &&
+            (fref = _rw_loggamma(la.f)) !== nothing &&
+            length(la.args) == length(lb.args) == 1 &&
+            _rw_fits(outer, la) && _rw_fits(outer, lb)
+        step = _rw_gamma_step(outer, la, lb, fref, false, ctx, env)
+        step === nothing || return step
+        step = _rw_gamma_step(outer, lb, la, fref, true, ctx, env)
+        step === nothing || return step
+    end
     la !== nothing && lb !== nothing && la.f === log && lb.f === log1p &&
         length(la.args) == 1 && length(lb.args) == 1 && _rw_fits(outer, la) &&
         _rw_fits(outer, lb) || return nothing

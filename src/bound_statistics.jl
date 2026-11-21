@@ -988,6 +988,8 @@ function _partial_bound_statistics(p::Plan, bound_values::Vector{Value})
     g = p.graph
     wanted = Set(canon_id(g, w.id) for w in p.want)
     bound = Set(canon_id(g, v.id) for v in bound_values)
+    # The QR residual replaces a sum of squared terms. A pointwise reader
+    # needs each original residual, and logarithmic addition has no such QR identity.
     candidates = Recipe[]
     for r in p.recipes
         r.op isa _AuthoredPlateOp || continue
