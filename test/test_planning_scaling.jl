@@ -69,6 +69,45 @@ end
     @test allocated[2] < 8 * allocated[1]
 end
 
+@testset "pruning competing producers scales with the graph" begin
+    function measure(n, direct)
+        g = Graph()
+        source = value!(g, :source, Int)
+        offsets = [value!(g, Symbol(:offset, i), Int) for i in 1:n]
+        have = [source; offsets]
+        if direct
+            # The same deep chain is an optional input to every result.
+            tail = source
+            for i in 1:n
+                mid = value!(g, Symbol(:mid, i), Int)
+                add!(g, tail => mid, ~)
+                tail = mid
+            end
+            want = [value!(g, Symbol(:z, i), Int) for i in 1:n]
+            for (x, z) in zip(offsets, want)
+                add!(g, x => z, identity)
+                add!(g, (x, tail) => z, (a, _) -> a)
+            end
+        else
+            # Each producer of the one result needs a different intermediate.
+            z = value!(g, :z, Int)
+            want = [z]
+            for (i, offset) in enumerate(offsets)
+                mid = value!(g, Symbol(:mid, i), Int)
+                add!(g, (source, offset) => mid, +)
+                add!(g, (mid, offset) => z, -)
+            end
+        end
+        p = plan(g; have, want)
+        @test p.cost == length(p.recipes) == (direct ? n : 2)
+        @allocated plan(g; have, want)
+    end
+    for direct in (false, true)
+        small = measure(64, direct)
+        @test measure(256, direct) < 8 * small
+    end
+end
+
 @testset "a plan runs its smallest ready recipe first" begin
     rng = MersenneTwister(20261108)
     for _ in 1:200

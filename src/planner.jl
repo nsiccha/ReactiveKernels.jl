@@ -105,44 +105,63 @@ function _candidate_recipes(g::Graph, have::Set{ValueId}, want::Vector{ValueId})
     cand
 end
 
-# HAVE-direct dominance pruning. A candidate producer `P` of a value `v`
-# (outside HAVE) that makes nothing but `v` is dominated when another
-# candidate `Q` produces `v` straight from HAVE at a strictly smaller
-# `(cost, id)`: any complete selection using `P` can swap `P` for `Q` (plus
-# dead-recipe pruning) without losing completeness or gaining cost, so `P`
-# appears in no optimal plan. The `(cost, id)` order is strict, hence the
-# minimum always survives and no value loses its last producer. This keeps
-# backward (inverse-route) producers from multiplying the exact search
-# whenever the direct HAVE route exists at no greater cost.
+# An input is available before a recipe if the recipe reads it, or reads
+# a derived value whose sole producer requires it. This local proof covers
+# coordinate conversions without traversing the inputs' upstream graphs.
+function _available_before(g, wanted::ValueId, recipe, have)
+    for input in recipe.inputs
+        cid = canon_id(g, input.id)
+        cid == wanted && return true
+        cid in have && continue
+        ids = get(g.producers, cid, nothing)
+        (ids === nothing || length(ids) != 1) && continue
+        for previous in g.recipes[only(ids)].inputs
+            canon_id(g, previous.id) == wanted && return true
+        end
+    end
+    false
+end
+
+# If P adds only v and a lower-ranked producer of v can run whenever P
+# can, replace P there in any executable selection. This preserves all
+# later obligations at no greater cost or recipe count. The strict
+# (cost, id) order keeps at least one producer even for equivalent routes.
 function _prune_dominated_candidates!(g::Graph, have::Set{ValueId}, cand::Vector{Int})
     by_value = Dict{ValueId,Vector{Int}}()
     for rid in cand, o in g.recipes[rid].outputs
         cid = canon_id(g, o.id)
         cid in have && continue
-        push!(get!(by_value, cid, Int[]), rid)
+        # Only contested values need a list of their eligible producers.
+        length(get(g.producers, cid, ())) > 1 || continue
+        ids = get!(Vector{Int}, by_value, cid)
+        (isempty(ids) || last(ids) != rid) && push!(ids, rid)
     end
     dominated = Set{Int}()
-    for vid in sort!(collect(keys(by_value)))
-        producers = by_value[vid]
+    rank(rid) = (g.recipes[rid].cost, rid)
+    for (vid, producers) in by_value
         length(producers) > 1 || continue
-        best_key = nothing
-        best_rid = 0
+        best = first(producers)
+        direct = 0
         for rid in producers
-            r = g.recipes[rid]
-            all(inp -> canon_id(g, inp.id) in have, r.inputs) || continue
-            key = (r.cost, rid)
-            if best_key === nothing || key < best_key
-                best_key = key
-                best_rid = rid
+            rank(rid) < rank(best) && (best = rid)
+            if (direct == 0 || rank(rid) < rank(direct)) &&
+                    all(v -> canon_id(g, v.id) in have, g.recipes[rid].inputs)
+                direct = rid
             end
         end
-        best_key === nothing && continue
+        # The best HAVE-direct producer can always run. For other dominance
+        # checks use the best overall producer as a single witness per value.
+        # Any unproved comparisons remain the exact search's responsibility.
+        missing = direct == best ? () :
+            filter!(!in(have), ValueId[canon_id(g, v.id) for v in g.recipes[best].inputs])
         for rid in producers
-            rid == best_rid && continue
+            rid == best && continue
             r = g.recipes[rid]
+            (direct != 0 && rank(direct) < rank(rid)) ||
+                all(id -> _available_before(g, id, r, have), missing) || continue
             all(o -> (cid = canon_id(g, o.id); cid == vid || cid in have),
                 r.outputs) || continue
-            (r.cost, rid) > best_key && push!(dominated, rid)
+            push!(dominated, rid)
         end
     end
     isempty(dominated) && return cand
