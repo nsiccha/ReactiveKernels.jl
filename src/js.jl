@@ -2648,6 +2648,26 @@ _js_returns(w::Tuple) = "[" * join(map(_js_returns, w), ", ") * "]"
 _js_returns(w::NamedTuple) =
     "{ " * join((_js_string_literal(k) * ": " * _js_returns(v) for (k, v) in pairs(w)), ", ") * " }"
 
+# A plate is already an array in emitted JavaScript. Lower an admitted
+# additive fold through the same whole-array sum and original element count.
+function _js_plate_fold!(ir, p, r, inputs)
+    length(inputs) == 1 || return nothing
+    x = only(inputs)
+    _js_isflatvector(x) || _js_matlike(x) || return nothing
+    plate = get(p.producer, canon_id(p.graph, only(r.inputs).id), nothing)
+    plate !== nothing && plate.op isa _AuthoredPlateOp || return nothing
+    fold = _plate_fold_description(r)
+    fold === nothing && return nothing
+    T = eltype(_js_type(x))
+    counted = _plate_counted_fold(fold.reducer) && T === Float64
+    counted || _plate_fold_matches_sum(fold, T) || return nothing
+    S = typeof(Base.reduce_empty(Base.add_sum, T))
+    total = _js_call!(ir, sum, inputs, S)
+    counted || return total, S
+    n = _js_call!(ir, length, inputs, Int)
+    _js_call!(ir, /, Any[total, n], Float64), Float64
+end
+
 # The recipes of a plan, in order, in the current function; `values` holds its
 # HAVE values. Returns its WANT values.
 function _js_plan_body!(fn::_JsFn, p::Plan, values::Dict{ValueId,Any}; checks = p.checks)
@@ -2680,7 +2700,11 @@ function _js_plan_body!(fn::_JsFn, p::Plan, values::Dict{ValueId,Any}; checks = 
         hint = length(recipe.outputs) == 1 ? string(only(recipe.outputs).name) : "outputs"
         start = length(fn.lines)
         before = copy(fn.taken)
-        result, RT = if op isa _LSRegion
+        fold = _js_plate_fold!(kir, p, recipe, inputs)
+        result, RT = if fold !== nothing
+            _js_flush!(kir)
+            fold
+        elseif op isa _LSRegion
             # Emit the authored rows. The containing plan runs their input checks.
             body = op.literal
             args = Dict{ValueId,Any}(canon_id(body.graph, v.id) => a for (v, a) in zip(body.have, inputs))
@@ -3054,7 +3078,7 @@ functions use JavaScript's `Math` and products sum in their own order, so
 results may differ from Julia's in the last bits.
 """
 function js_source(spec::KernelSpec; have = _KERNEL_DEFAULT_BOUNDARY,
-                   want = _KERNEL_DEFAULT_BOUNDARY, types = nothing, name = :kernel)
+                   want = _kernel_default_want_shape(spec), types = nothing, name = :kernel)
     p = plan(spec; have, want = _kernel_want_leaves(want))
     js_source(p; types, name, shape = want)
 end
