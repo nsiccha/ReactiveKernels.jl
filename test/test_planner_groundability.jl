@@ -49,6 +49,28 @@ function independent_planner_routes(n; inverse_first = false)
 end
 
 @testset "exact planner groundability pruning" begin
+    @testset "an alternative can reuse a required upstream input" begin
+        g = Graph()
+        x, y, scale, logscale, z = [value!(g, name, Float64)
+            for name in (:x, :y, :scale, :logscale, :z)]
+        make_scale = add!(g, x => scale, exp; cost = 3.0)
+        add!(g, scale => logscale, log)
+        direct = add!(g, (y, scale) => z, /)
+        linked = add!(g, (y, logscale) => z, (v, l) -> v * exp(-l))
+        p = plan(g; have = (x, y), want = (z,))
+        @test p.recipes == [make_scale, direct]
+        @test !(linked in p.candidates)
+
+        # A supplied log scale need not have passed through scale.
+        p = plan(g; have = (logscale, y), want = (z,))
+        @test only(p.recipes) === linked
+        # The same holds for an independently computed log scale.
+        other = add!(g, x => logscale, identity)
+        p = plan(g; have = (x, y), want = (z,))
+        @test p.recipes == [other, linked]
+        @test prepare(p)(0.5, 1.5) ≈ 1.5 / exp(0.5)
+    end
+
     @testset "independent cyclic alternatives stay bounded" begin
         for inverse_first in (false, true)
             g, x, want = independent_planner_routes(18; inverse_first)
