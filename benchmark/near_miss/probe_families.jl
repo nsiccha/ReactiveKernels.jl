@@ -218,6 +218,13 @@ if occursin('B', fam)
     end
     record(probe("B-glm", "B4 NegBinomial2, discrete", B4, (; x = xd), (; y = ycnt)))
     record(probe("B-glm", "B4c NegBinomial2, continuous", B4, (; x), (; y = ycnt)))
+    B4r = @rkppl begin
+        a ~ Normal(0, 1); b ~ Normal(0, 2)
+        y .~ NegativeBinomial.(exp.(a .+ b .* x), p)
+    end
+    record(probe("B-glm", "B4r NegBinomial shape, discrete", B4r, (; x = xd, p = 0.35), (; y = ycnt)))
+    record(probe("B-glm", "B4rc NegBinomial shape, continuous", B4r, (; x, p = 0.35), (; y = ycnt)))
+    record(probe("B-glm", "B4rt NegBinomial shape, larger counts", B4r, (; x, p = 0.35), (; y = 70 .+ ycnt)))
     B5 = @rkppl begin
         a ~ Normal(0, 1); b ~ Normal(0, 2)
         @plate for i in eachindex(y)
