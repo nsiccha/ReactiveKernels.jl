@@ -105,24 +105,21 @@ function _candidate_recipes(g::Graph, have::Set{ValueId}, want::Vector{ValueId})
     cand
 end
 
-# A recipe's inputs must be available when it runs. When an input has only
-# one producer, that producer's inputs must already be available too. Stop
-# at HAVE and at a choice of producers, where a prerequisite of one route
-# can be absent on another.
-function _required_before(g, recipe, have, by_value)
-    required = Set{ValueId}()
-    pending = ValueId[canon_id(g, input.id) for input in recipe.inputs]
-    while !isempty(pending)
-        cid = pop!(pending)
-        (cid in have || cid in required) && continue
-        push!(required, cid)
-        ids = get(by_value, cid, ())
-        length(ids) == 1 || continue
-        for input in g.recipes[only(ids)].inputs
-            push!(pending, canon_id(g, input.id))
+# An input is available before a recipe if the recipe reads it, or reads
+# a derived value whose sole producer requires it. This local proof covers
+# coordinate conversions without traversing the inputs' upstream graphs.
+function _available_before(g, wanted::ValueId, recipe, have)
+    for input in recipe.inputs
+        cid = canon_id(g, input.id)
+        cid == wanted && return true
+        cid in have && continue
+        ids = get(g.producers, cid, nothing)
+        (ids === nothing || length(ids) != 1) && continue
+        for previous in g.recipes[only(ids)].inputs
+            canon_id(g, previous.id) == wanted && return true
         end
     end
-    required
+    false
 end
 
 # If P adds only v and a lower-ranked producer of v can run whenever P
@@ -134,24 +131,37 @@ function _prune_dominated_candidates!(g::Graph, have::Set{ValueId}, cand::Vector
     for rid in cand, o in g.recipes[rid].outputs
         cid = canon_id(g, o.id)
         cid in have && continue
+        # Only contested values need a list of their eligible producers.
+        length(get(g.producers, cid, ())) > 1 || continue
         ids = get!(Vector{Int}, by_value, cid)
         (isempty(ids) || last(ids) != rid) && push!(ids, rid)
     end
     dominated = Set{Int}()
-    for vid in sort!(collect(keys(by_value)))
-        producers = by_value[vid]
+    rank(rid) = (g.recipes[rid].cost, rid)
+    for (vid, producers) in by_value
         length(producers) > 1 || continue
-        sort!(producers; by = rid -> (g.recipes[rid].cost, rid))
-        for i in 2:length(producers)
-            rid = producers[i]
+        best = first(producers)
+        direct = 0
+        for rid in producers
+            rank(rid) < rank(best) && (best = rid)
+            if (direct == 0 || rank(rid) < rank(direct)) &&
+                    all(v -> canon_id(g, v.id) in have, g.recipes[rid].inputs)
+                direct = rid
+            end
+        end
+        # The best HAVE-direct producer can always run. For other dominance
+        # checks use the best overall producer as a single witness per value.
+        # Any unproved comparisons remain the exact search's responsibility.
+        missing = direct == best ? () :
+            filter!(!in(have), ValueId[canon_id(g, v.id) for v in g.recipes[best].inputs])
+        for rid in producers
+            rid == best && continue
             r = g.recipes[rid]
+            (direct != 0 && rank(direct) < rank(rid)) ||
+                all(id -> _available_before(g, id, r, have), missing) || continue
             all(o -> (cid = canon_id(g, o.id); cid == vid || cid in have),
                 r.outputs) || continue
-            required = _required_before(g, r, have, by_value)
-            available(v) = (cid = canon_id(g, v.id); cid in have || cid in required)
-            if any(j -> all(available, g.recipes[producers[j]].inputs), 1:(i - 1))
-                push!(dominated, rid)
-            end
+            push!(dominated, rid)
         end
     end
     isempty(dominated) && return cand
