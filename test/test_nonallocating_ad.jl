@@ -38,12 +38,16 @@ end
         L = cholesky(Symmetric(A)).L
         score = L[1, 1] + L[2, 1] + L[2, 2]
     end
+    hermitian = @kernel hermitian_factor_entry(A) = begin
+        L = cholesky(Hermitian(A)).L
+        score = L[1, 1] + L[2, 1] + L[2, 2]
+    end
     lower = @kernel lower_factor_entry(A) = begin
         L = rk_cholesky_lower(A)
         score = L[1, 1] + L[2, 1] + L[2, 2]
     end
     A = [6.0 1.0; 2.0 8.0]
-    for spec in (standard, lower)
+    for spec in (standard, hermitian, lower)
         plain = prepare(spec; have=:A, want=:score)
         buffered = prepare_nonallocating(plain, A)
         expected = prepare_ad(plain, NA_AD_BACKEND, A; active=:A)

@@ -75,10 +75,13 @@ struct _MatMulStep end
 # destination method for LinearAlgebra's unpivoted factorization.
 struct _CholeskyStep end
 @inline (::_CholeskyStep)(A) = LinearAlgebra.cholesky(A)
+const _StridedSelfAdjoint = Union{
+    LinearAlgebra.Symmetric{<:Union{Float32,Float64},<:StridedMatrix},
+    LinearAlgebra.Hermitian{<:LinearAlgebra.BlasFloat,<:StridedMatrix}}
 _nonalloc_destination_op(f, types) = f
 function _nonalloc_destination_op(f::typeof(LinearAlgebra.cholesky), types)
     length(types) == 1 && only(types) isa Type &&
-        only(types) <: LinearAlgebra.Symmetric{<:Union{Float32,Float64},<:StridedMatrix} &&
+        only(types) <: _StridedSelfAdjoint &&
         return _CholeskyStep()
     f
 end
