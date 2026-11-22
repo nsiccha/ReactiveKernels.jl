@@ -10,6 +10,18 @@ using Test
 const NODE = ReactiveKernels._js_default_node() !== nothing
 const V = Vector{Float64}
 
+@kernel js_log_exp(x::Float64, shift::Float64) = begin
+    y = log(exp(x + shift))
+    return y
+end
+const LITERAL = prepare(plan(js_log_exp); simplify = false)
+const STABLE = prepare(plan(js_log_exp); simplify = true)
+@kernel js_calls_both(x::Float64) = begin
+    literal = LITERAL(x, 1.0)
+    stable = STABLE(x, 1.0)
+    return (literal, stable)
+end
+
 @kernel js_weighted_residual(x::Vector{Float64}, w::Vector{Float64}, y::Vector{Float64},
                              a::Float64, b::Float64, sigma::Float64) = begin
     mu = muladd.(b, x, a)
@@ -115,6 +127,27 @@ function check_against(native, source, entry, cases)
 end
 
 @testset "js_source of prepared kernels" begin
+    @testset "export uses the rewrite setting of each prepared kernel" begin
+        for (k, simplify) in ((LITERAL, false), (STABLE, true))
+            @test k(800.0, 1.0) == (simplify ? 801.0 : Inf)
+            flat = ReactiveKernels._with_simplify(!simplify) do
+                ReactiveKernels.js_source(k)
+            end
+            NODE && check_against(k, flat, :kernel, [(800.0, 1.0), (2.0, 0.0)])
+            for shift in (1.0, 2.0)
+                shaped = prepare(js_log_exp; want = (result = :y,), bound = (; shift), simplify)
+                source = ReactiveKernels._with_simplify(!simplify) do
+                    ReactiveKernels.js_source(shaped)
+                end
+                NODE && check_against(shaped, source, :kernel, [(800.0,), (2.0,)])
+            end
+        end
+        native = prepare(js_calls_both)
+        @test native(800.0) == (Inf, 801.0)
+        source = ReactiveKernels.js_source(js_calls_both)
+        NODE ? check_against(native, source, :kernel, [(800.0,), (2.0,)]) : @test_skip "no node on the PATH"
+    end
+
     @testset "a prepared kernel's module holds its bound data" begin
         source = ReactiveKernels.js_source(WEIGHTED; types = (; x = V), name = :weighted)
         @test occursin("export function weighted(x)", source)

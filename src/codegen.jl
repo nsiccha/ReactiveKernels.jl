@@ -8616,6 +8616,9 @@ struct PreparedKernel{F,C,O,IN,OUT,RR,S}
     # this kernel instantiates (`_BoundVectorizations`, partial_evaluation.jl),
     # or `nothing`. Never read on the call path.
     rebinding::Any
+    # Exporters that read the plan must use the scalar rewrite setting of
+    # this preparation, including an explicit opt-out.
+    simplify::Bool
 end
 
 # Assemble new prepared types without compiling a constructor for each one;
@@ -8625,9 +8628,9 @@ Base.@nospecializeinfer function _prepared_kernel(
         @nospecialize(f), @nospecialize(constants::Tuple), @nospecialize(callables::Tuple),
         @nospecialize(inputs::Tuple), @nospecialize(outputs::Tuple), plan::Plan, ast::Expr,
         @nospecialize(lowered_recipes::Tuple); exact_signature::Type = Nothing,
-        @nospecialize(rebinding = nothing))
+        @nospecialize(rebinding = nothing), simplify::Bool = _simplify())
     _executed_prepared_kernel(f, constants, callables, inputs, outputs,
-                              plan, ast, lowered_recipes, exact_signature, rebinding)
+                              plan, ast, lowered_recipes, exact_signature, rebinding, simplify)
 end
 
 # The same, as a rebinding builds it over the kept callables.
@@ -8635,11 +8638,11 @@ Base.@nospecializeinfer function _executed_prepared_kernel(
         @nospecialize(f), @nospecialize(constants::Tuple), @nospecialize(callables::Tuple),
         @nospecialize(inputs::Tuple), @nospecialize(outputs::Tuple), plan::Plan, ast::Expr,
         @nospecialize(lowered_recipes::Tuple), exact_signature::Type,
-        @nospecialize(rebinding))
+        @nospecialize(rebinding), simplify::Bool)
     T = PreparedKernel{typeof(f),typeof(constants),typeof(callables),typeof(inputs),
                        typeof(outputs),typeof(lowered_recipes),exact_signature}
     _kernel_new_instance(T, (f, constants, callables, inputs, outputs, plan, ast,
-                             lowered_recipes, rebinding))::PreparedKernel
+                             lowered_recipes, rebinding, simplify))::PreparedKernel
 end
 
 # The `exact_signature` a prepared kernel was built with.
@@ -8658,7 +8661,7 @@ Base.@nospecializeinfer function _execution_copy_object(c::_ExecutionCopier,
         _execution_copy(c, getfield(k, :f)), _execution_copy(c, getfield(k, :constants)),
         _execution_copy(c, getfield(k, :callables)), _execution_copy(c, getfield(k, :inputs)),
         _execution_copy(c, getfield(k, :outputs)), _EXECUTION_PLAN, _EXECUTION_AST,
-        ntuple(_ -> _EXECUTION_RECIPE, length(recipes)), _exact_signature(k), nothing)
+        ntuple(_ -> _EXECUTION_RECIPE, length(recipes)), _exact_signature(k), nothing, k.simplify)
 end
 
 # One operation per lowered recipe of a prepared kernel (`_table_ops`).
@@ -9575,12 +9578,12 @@ function _prepare_batched(p::Plan; batched, reduce = :+, simplify = nothing)
     recipes = Tuple(p.recipes)
     _with_simplify(simplify) do
         _simplify() && (native_ast = _stable_rewrites(native_ast, recipes; hoisted = true))
+        native = compile(native_ast)
+        constants, callables = _lowering_tables(Any[r.op for r in p.recipes])
+        callables = _native_table(native_ast, callables)
+        _prepared_kernel(_ArrayFunction(native), constants, callables, Tuple(p.have),
+                         Tuple(p.want), p, native_ast, recipes)
     end
-    native = compile(native_ast)
-    constants, callables = _lowering_tables(Any[r.op for r in p.recipes])
-    callables = _native_table(native_ast, callables)
-    _prepared_kernel(_ArrayFunction(native), constants, callables, Tuple(p.have),
-                     Tuple(p.want), p, native_ast, recipes)
 end
 
 # The optional MutatingFunctions extension uses one typed cache cell per

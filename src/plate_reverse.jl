@@ -3234,7 +3234,7 @@ Base.@nospecializeinfer function _ad_inline_plate_programs(
     f = kernel.f isa _ArrayFunction ? _ArrayFunction(native) : native
     _executed_prepared_kernel(f, kernel.constants, kernel.callables, kernel.inputs,
         kernel.outputs, kernel.plan, ast, kernel.lowered_recipes,
-        _exact_signature(kernel), kernel.rebinding)
+        _exact_signature(kernel), kernel.rebinding, kernel.simplify)
 end
 
 """

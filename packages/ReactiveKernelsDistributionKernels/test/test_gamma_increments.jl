@@ -233,6 +233,17 @@ end
         bound_value = only(run(ReactiveKernels.js_source(bound), [(a,)]))
         @test bound_value.error === nothing
         @test bound_value.value ≈ values[1].value atol=2e-12 rtol=0
+
+        # Here r + 71 rounds back to r, so the literal log-gamma difference
+        # is exactly zero and the two preparation settings are observable.
+        r = exp2(62.0)
+        for simplify in (false, true), data in ((;), (; p, observed=71))
+            k = prepare(law; have, want=:logpdf, bound=data, simplify)
+            args = isempty(data) ? (r, p, 71) : (r,)
+            got = only(run(ReactiveKernels.js_source(k), [args]))
+            @test got.error === nothing
+            @test got.value ≈ k(args...) atol=2e-12 rtol=0
+        end
     else
         @test_skip false
     end
