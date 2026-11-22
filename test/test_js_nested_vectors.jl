@@ -129,6 +129,21 @@ agree(x::Real, y::Real) = isequal(x, y) || isapprox(x, y; rtol = 1e-12, atol = 1
 agree(x::AbstractArray, y::AbstractArray) = size(x) == size(y) && all(agree.(x, y))
 agree(x::NamedTuple, y::NamedTuple) = keys(x) == keys(y) && all(agree.(values(x), values(y)))
 
+@kernel tuple_axis_values(xs, offsets) = begin
+    y = plate(xs, offsets) do x, offset
+        x + offset
+    end
+    return y
+end
+
+@kernel constructed_tuple_axis(a, b, offsets) = begin
+    xs = (a, b)
+    y = plate(xs, offsets) do x, offset
+        x + offset
+    end
+    return y
+end
+
 @kernel plate_view(xs, lo, hi, offsets) = begin
     window = view(xs, lo:hi)
     y = plate(window, offsets) do value, offset
@@ -258,6 +273,28 @@ end
             bodies = [replace(s, r"(?m)^const _rk_bound_.*\n\n" => "") for s in sources]
             @test all(==(first(bodies)), bodies)
             @test count("for (let ", first(bodies)) >= 3
+        end
+    end
+
+    @testset "a homogeneous tuple is a broadcast axis" begin
+        bodies = String[]
+        for xs in ((2.0,), (2.0, -3.0), Tuple(1.0:32.0))
+            bound = prepare(tuple_axis_values; have = (:xs, :offsets), want = :y, bound = (; xs))
+            source = ReactiveKernels.js_source(bound; types = (; offsets = V), name = :bound)
+            push!(bodies, replace(source, r"(?m)^const _rk_bound_.*\n+" => ""))
+            offsets = length(xs) == 1 ? (Float64[], [1.0, 2.0, 3.0]) : ([1.0], ones(length(xs)))
+            node && check(bound, source, :bound, [(v,) for v in offsets])
+        end
+        @test all(==(first(bodies)), bodies)
+        @test occursin("for (let ", first(bodies))
+        native = prepare(constructed_tuple_axis; have = (:a, :b, :offsets), want = :y)
+        source = ReactiveKernels.js_source(native; types = (; a = Float64, b = Float64, offsets = V), name = :axis)
+        node && check(native, source, :axis, [(2.0, -3.0, [1.0]), (-4.0, 6.0, [1.0, 2.0])])
+        bad = (2.0, -3.0, [1.0, 2.0, 3.0])
+        @test_throws DimensionMismatch native(bad...)
+        if node
+            err = only(ReactiveKernels.js_run(source, :axis, [bad]))
+            @test err.julia_error && err.error == "DimensionMismatch"
         end
     end
 
