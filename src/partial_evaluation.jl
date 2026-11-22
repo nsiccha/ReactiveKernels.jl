@@ -1198,6 +1198,14 @@ Base.@nospecializeinfer function _partial_plate_analysis(
         for r in selected
             cid = canon_id(inner.graph, only(r.outputs).id)
             T = cell_types[cid]
+            # A written literal can feed a cached computation and still be
+            # inlined in the live cell without reading a cache slot.
+            if cid in frontier_ids && cid != want_id && isempty(r.inputs) &&
+                    r.op isa _KernelSourceOp && r.source isa Number &&
+                    !haskey(speculative, r.id)
+                push!(uncached, r.id)
+                continue
+            end
             cid in frontier_ids && !_partial_plate_cacheable(T) &&
                 !(haskey(nested_speculative, r.id) && _partial_nested_cacheable(T)) &&
                 !(cid != want_id && cid in derived && _partial_plate_record(T)) &&
@@ -1679,7 +1687,11 @@ _lane_whole_part(n, parts::Vararg{Any,N}) where {N} =
 _readable_callee(::_LaneAssemble) = :lane_assemble
 _opname(::_LaneAssemble) = "lane_assemble"
 
-# Whether retaining this branch would hide work over bound inputs from the
+# A computation on written literals that arm preparation can cache. Apply the
+# same test when choosing a branch representation and when preparing its arms.
+_partition_literal_work(op, source) = _shared_call_op(op) && _kernel_split_worthwhile(source)
+
+# Whether retaining this branch would hide work on fixed values from the
 # existing arm preparation. Analyze the split only; evaluate neither arm.
 function _partition_branch_has_bound_work(r::Recipe, inner::Plan, bound)
     reads = Bool[haskey(bound, canon_id(inner.graph, v.id)) for v in r.inputs]
@@ -1692,11 +1704,14 @@ function _partition_branch_has_bound_work(r::Recipe, inner::Plan, bound)
         return true
     split = _partial_speculate_recipe(r, reads, Set{Any}(); bound_guards = true)
     split === nothing && return false
-    derived = copy(reads)
+    # Positions beyond the original inputs name earlier split nodes. Any
+    # node that reads a bound input settles the question immediately.
+    literals = falses(length(reads))
     for node in split.nodes
-        from_bound = any(i -> derived[i], node.inputs)
-        from_bound && return true
-        push!(derived, false)
+        any(i -> get(reads, i, false), node.inputs) && return true
+        literal = all(i -> literals[i], node.inputs)
+        literal && _partition_literal_work(node.native, node.source) && return true
+        push!(literals, literal)
     end
     false
 end
@@ -2045,7 +2060,7 @@ function _partition_arm_hoists(variant::Plan, cell_ids, lane_roots, shared_roots
     any(eachindex(variant.recipes)) do i
         q = variant.recipes[i]
         q.id in cell_ids && return false
-        isempty(roots[i]) ? _shared_call_op(q.op) && _kernel_split_worthwhile(q.source) :
+        isempty(roots[i]) ? _partition_literal_work(q.op, q.source) :
             isdisjoint(roots[i], lane_roots) || issubset(roots[i], bound_roots)
     end
 end

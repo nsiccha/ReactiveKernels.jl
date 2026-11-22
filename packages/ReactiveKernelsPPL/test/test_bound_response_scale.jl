@@ -112,6 +112,9 @@ end
         # Storing that value during preparation also avoids per-row work.
         student = :(begin a ~ Normal(0, 1); y .~ StudentT.(4.0, a, 0.2) end)
         q = B.query(student, (; y))
+        # The Student-t normalizer calls a special function on fixed degrees
+        # of freedom. A new sampler position can reuse the prepared value.
+        @test any(v -> v isa Real && v ≈ logpdf(TDist(4), 0.0), B.cached(q))
         outside, inside = B.scale_log_bindings(code_expr(q))
         @test outside > 0 || any(v -> v isa Real && v ≈ log(0.2), q.constants)
         @test inside == 0
