@@ -10184,25 +10184,95 @@ function _named_argument_value(rhs, ctx)
     end
 end
 
+# The argument of an inverse link as a predictor in link space, or `nothing`
+# when it is not one (a data-only value, a scan state).
+function _lower_linked_argument!(lhs, slot, call, ctx, predictors, pred_idx,
+        coefuse)
+    inner = call.arg
+    link = _AUXILIARY_LINKS[call.head]
+    if inner isa Symbol && _is_scale_predictor_def(inner, ctx, true)
+        pname = _lower_scale_predictor(lhs, inner, link, ctx,
+            predictors, pred_idx, coefuse)
+        return ScalePredictorRef(pname, link)
+    end
+    if _canon_shape(inner, ctx) in (:scalar, :vector, :array) &&
+            !_data_only(inner, ctx.data, ctx.detmap)
+        pname = _lower_argument_predictor!(lhs, inner, ctx, predictors,
+            pred_idx, coefuse, Symbol(lhs, :_, slot, :_eta))
+        # Scan states are direct values rather than PredictorSpec entries.
+        haskey(pred_idx, pname) && return ScalePredictorRef(pname, link)
+    end
+    return nothing
+end
+
+# A copy of the lowering's state: its containers, down to the names,
+# expressions and specifications they hold, which lowering never changes in
+# place. The state holds no data.
+_lowering_state_copy(x, seen::IdDict{Any,Any}) = x
+_lowering_state_copy(x::Union{Tuple,NamedTuple}, seen::IdDict{Any,Any}) =
+    map(v -> _lowering_state_copy(v, seen), x)
+function _lowering_state_copy(x::Union{AbstractDict,AbstractSet,Vector,Base.RefValue},
+        seen::IdDict{Any,Any})
+    return get!(seen, x) do
+        if x isa Base.RefValue
+            typeof(x)(_lowering_state_copy(x[], seen))
+        elseif x isa AbstractDict
+            fresh = empty(x)
+            for (k, v) in x
+                fresh[k] = _lowering_state_copy(v, seen)
+            end
+            fresh
+        elseif x isa AbstractSet
+            copy(x)
+        else
+            fresh = copy(x)
+            for i in eachindex(fresh)
+                isassigned(fresh, i) && (fresh[i] = _lowering_state_copy(fresh[i], seen))
+            end
+            fresh
+        end
+    end
+end
+
+# Whether a lowering step goes through. It runs on a copy of the state, so a
+# step that is refused leaves nothing behind: no interned name, definition or
+# predictor of the attempt reaches the plan.
+function _lowering_admits(step, ctx, predictors, pred_idx, coefuse)
+    trial = _lowering_state_copy((; ctx, predictors, pred_idx, coefuse),
+        IdDict{Any,Any}())
+    try
+        step(trial.ctx, trial.predictors, trial.pred_idx, trial.coefuse)
+        return true
+    catch err
+        err isa SurfaceLoweringError || rethrow()
+        return false
+    end
+end
+
 function _lower_argument_use(lhs, slot, value, ctx, predictors, pred_idx,
         coefuse)
     value === nothing && return nothing
     argument = value isa Symbol ? get(ctx.detmap, _alias_target(value, ctx), nothing) : value
     call = _inverse_link_call(argument, ctx.mod)
     if call !== nothing && (call.dotted || _canon_shape(call.arg, ctx) === :scalar)
-        inner = call.arg
-        link = _AUXILIARY_LINKS[call.head]
-        if inner isa Symbol && _is_scale_predictor_def(inner, ctx, true)
-            pname = _lower_scale_predictor(lhs, inner, link, ctx,
-                predictors, pred_idx, coefuse)
-            return ScalePredictorRef(pname, link)
-        end
-        if _canon_shape(inner, ctx) in (:scalar, :vector, :array) &&
-                !_data_only(inner, ctx.data, ctx.detmap)
-            pname = _lower_argument_predictor!(lhs, inner, ctx, predictors,
-                pred_idx, coefuse, Symbol(lhs, :_, slot, :_eta))
-            # Scan states are direct values rather than PredictorSpec entries.
-            haskey(pred_idx, pname) && return ScalePredictorRef(pname, link)
+        # `exp.(eta)` written in the slot over a named predictor has always
+        # been the link spelling: what the predictor refuses, it refuses.
+        established = value isa Expr && call.dotted && call.arg isa Symbol &&
+            _is_scale_predictor_def(call.arg, ctx, true)
+        # Every other spelling (a named `s = exp.(…)`, a scalar `exp(t)`, an
+        # inline argument) is an ordinary value that reaches the law in link
+        # space when its argument lowers as a predictor. The value route below
+        # takes any expression Julia evaluates; the predictor lowering takes
+        # fewer. An argument it refuses keeps the value route, so no spelling
+        # is refused for having an inverse link around it.
+        admitted = established ||
+            _lowering_admits(ctx, predictors, pred_idx, coefuse) do c, p, i, u
+                _lower_linked_argument!(lhs, slot, call, c, p, i, u)
+            end
+        if admitted
+            linked = _lower_linked_argument!(lhs, slot, call, ctx, predictors,
+                pred_idx, coefuse)
+            linked === nothing || return linked
         end
     end
     if value isa Symbol &&
@@ -11372,10 +11442,14 @@ function _extract_composed_tree(pname, node, ctx, subs::Vector{Symbol},
         lhs = length(args) == 2 ? args[1] :
             Expr(:call, :*, args[1:end-1]...)
         # Julia's product with a value that may be an array (`D * w`) is
-        # one per-observation value, read as a column like a gather.
+        # one per-observation value, read as a column like a gather. So is a
+        # product of two arrays (`B * v` contracts `v` with the columns of
+        # `B`): only a product with a scalar scales elementwise, and what is
+        # combined inside `v` has the column length, not the observations'.
         if any(x -> _canon_shape(x, ctx) === :scalar &&
                 _maybe_array_operand(x, ctx.detmap, ctx.shape_env),
-                (lhs, args[end]))
+                (lhs, args[end])) ||
+                all(x -> _canon_shape(x, ctx) !== :scalar, (lhs, args[end]))
             column = _extract_column(pname, Expr(:call, :*, lhs, args[end]), ctx)
             push!(datas, column)
             return column

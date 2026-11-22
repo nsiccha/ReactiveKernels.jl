@@ -219,6 +219,50 @@ end
         first(sampler_value_and_gradient!(literal, similar(u), u)) rtol = 1e-13
 end
 
+# An argument written through an inverse link is an ordinary value, and the
+# value route takes any expression Julia evaluates. The predictor lowering
+# takes fewer: a composition admits dotted operators only, so Julia's own
+# sum of two vectors is refused there. Such a spelling keeps the value route
+# it had before a link coordinate existed, with the same density as its
+# dotted twin, and nothing of the refused attempt reaches its plan.
+@testset "an argument the predictor lowering refuses keeps its value route" begin
+    x = [-0.4, 0.3, 1.1, -0.9, 0.2, 0.7, -1.3]
+    z = [0.5, -1.2, 0.3, 0.8, -0.1, 1.4, 0.0]
+    y = [-0.2, 0.7, 0.9, -1.5, 0.4, 0.1, -0.6]
+    data = (; x, z, y)
+    lowered(scale) = lower_rkppl(quote
+        a ~ Normal(0, 1)
+        c ~ Normal(0, 1)
+        d ~ Normal(0, 1)
+        y .~ Normal.(a .+ 0.5 .* x, $scale)
+    end, data; conditioned = (:y,))
+    undotted = lowered(:(exp.(c .* z + d .* x)))
+    dotted = lowered(:(exp.(c .* z .+ d .* x)))
+    linked = only(dotted.responses).scale
+    @test linked isa ScalePredictorRef && linked.link == ReactiveKernelsPPL.LogLink
+    @test only(undotted.responses).scale isa Symbol
+    @test Set(p.name for p in undotted.predictors) ==
+        setdiff(Set(p.name for p in dotted.predictors), [linked.predictor])
+    backend = AutoEnzyme(; mode = Enzyme.Reverse)
+    results = map((undotted, dotted)) do plan
+        bound = bind_data(plan, data)
+        built = build_kernel(bound)
+        names = coordinate_names(built.layout)
+        @test Set(names) == Set([:a, :c, :d])
+        u = [0.3, -0.2, 0.45][indexin(names, [:a, :c, :d])]
+        sampler = prepare_sampler(built, bound, u; backend)
+        value, g = sampler_value_and_gradient!(sampler, similar(u), u)
+        value, g[indexin([:a, :c, :d], names)]
+    end
+    a, c, d = 0.3, -0.2, 0.45
+    expected = sum(D.logpdf.(D.Normal(0, 1), (a, c, d))) +
+        sum(D.logpdf.(D.Normal.(a .+ 0.5 .* x, exp.(c .* z .+ d .* x)), y))
+    for (value, g) in results
+        @test value ≈ expected rtol = 1e-13
+        @test g ≈ results[2][2] rtol = 1e-11
+    end
+end
+
 @kernel authored_spread(scale::Float64, location::Float64) = begin
     width_coordinate::Float64 = log(scale)
     logpdf(y::Float64)::Float64 =
