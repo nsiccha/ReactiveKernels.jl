@@ -67,7 +67,8 @@ end
             @test DI.derivative(n -> k(a, n), ad, float(m)) ≈ sign * SpecialFunctions.digamma(a + m)
         end
         @test isequal(k(3.1, 0), 0.0)
-        for (a, m) in ((2.0, 40), (2.0, 0.3), (2.0, -1), (big"2.5", big"1.3"), (1.3 + im, 0.5))
+        for (a, m) in ((2.0, 40), (2.0, 0.3), (2.0, -1), (512.0, 71.5), (512.0, -70),
+                       (-1.5, 70), (big"2.5", big"1.3"), (1.3 + im, 0.5))
             @test k(a, m) == sign * (SpecialFunctions.loggamma(a + m) - SpecialFunctions.loggamma(a))
         end
         @test k(2.5f0, 4f0) isa Float32
@@ -86,7 +87,7 @@ end
     @test !occursin("_rk_gamma_increment", string(code_expr(shared)))
     @test shared(2.0, [2, 64]) ≈ SpecialFunctions.loggamma.([4.0, 66.0])
     k32 = prepare(increment)
-    @test k32(1000f0, 16f0) === loggamma(1000f0 + 16f0) - loggamma(1000f0)
+    @test k32(1000f0, 16f0) ≈ sum(j -> log(big(1000) + j), 0:15) rtol=4eps(Float32)
     for counts in (Int[], [0, 2, 5], [1, 32, 33, 70])
         shapes = [1.5 + i for i in eachindex(counts)]
         rows = prepare(gamma_pairs; bound = (; counts))
@@ -125,16 +126,18 @@ end
         @test inactive.value == -Inf
         @test inactive.grad == [0.0]
 
-        # The second count is above the ordinary product cutoff.
-        a, prob = exp(40.0), prevfloat(1.0)
-        ns = [1, 64]
-        wide = rk_jax_evaluate(source, :kernel, (fill(a, 2), ns, prob); prepare = true, grad = true)
-        expected = sum(ns) do n
+        prob = prevfloat(1.0)
+        ns = [1, 64, 65, 200]
+        wide_shapes = [exp(40.0), exp(40.0), exp(40.0), 2048.0]
+        wide = rk_jax_evaluate(source, :kernel, (wide_shapes, ns, prob); prepare = true, grad = true)
+        expected = sum(zip(wide_shapes, ns)) do (a, n)
             sum(j -> log(big(a) + j), 0:n-1) - SpecialFunctions.loggamma(big(n) + 1) +
                 big(a) * log(big(prob)) + n * log1p(-big(prob))
         end
-        @test wide.value ≈ Float64(expected) atol=4e-13 rtol=0
-        @test wide.grad ≈ [Float64(sum(j -> inv(big(a) + j), 0:n-1) + log(big(prob))) for n in ns] rtol=8eps()
+        @test wide.value ≈ Float64(expected) rtol=4eps()
+        for (got, a, n) in zip(wide.grad, wide_shapes, ns)
+            @test got ≈ Float64(sum(j -> inv(big(a) + j), 0:n-1) + log(big(prob))) rtol=8eps()
+        end
     end
 end
 
@@ -170,5 +173,35 @@ end
     reference = Float64(log(big(a)) + big(a) * log(big(p)) + log1p(-big(p)))
     @test law([a]) ≈ reference atol=1e-14 rtol=0
     @test only(DI.gradient(law, ad, [a])) ≈ inv(a) + log(p) rtol=4eps() atol=0
+end
+
+@testset "whole counts across the product boundary" begin
+    ad = DI.AutoEnzyme(; mode = Enzyme.Reverse)
+    rising = ReactiveKernels._rk_logrising
+    for T in (Float32, Float64), a in (prevfloat(T(256)), T(256), T(2048), T(1e7), floatmax(T)),
+            m in (63, 64, 65, 71, 400)
+        value = sum(j -> log(big(a) + j), 0:m-1)
+        slope = sum(j -> inv(big(a) + j), 0:m-1)
+        @test rising(a, m) ≈ T(value) rtol=16eps(T)
+        @test DI.derivative(x -> rising(x, m), ad, a) ≈ T(slope) rtol=20eps(T)
+    end
+    # Too many factors to multiply. At a = 2^62 the shifted argument is
+    # three times the shape and the leading digamma difference is log(3).
+    a, m = 2.0^62, typemax(Int64)
+    @test rising(a, m) ≈ Float64(loggamma(big(a) + m) - loggamma(big(a))) rtol=4eps()
+    @test DI.derivative(x -> rising(x, m), ad, a) ≈ log(3) rtol=4eps()
+    @test DI.derivative(n -> rising(1024.0, n), ad, 71.0) ≈ SpecialFunctions.digamma(1095.0)
+
+    law = prepare(extract(negative_binomial; have=(:r, :p, :observed), want=:logpdf))
+    p = prevfloat(1.0)
+    for t in (20.0, 30.0, 40.0), n in (63, 64, 65, 71, 200)
+        r = exp(big(t))
+        expected = sum(j -> log(r + j), 0:n-1) - sum(j -> log(big(j)), 1:n) +
+            r * log(big(p)) + n * log1p(-big(p))
+        expected_dt = sum(j -> r / (r + j), 0:n-1) + r * log(big(p))
+        f(z) = law(exp(z), p, n)
+        @test f(t) ≈ Float64(expected) atol=2e-12 rtol=0
+        @test DI.derivative(f, ad, t) ≈ Float64(expected_dt) rtol=8eps()
+    end
 end
 end

@@ -108,14 +108,8 @@ _logrising_dref(a, m) = sum(j -> inv(big(a) + j), 0:(m - 1); init = big"0.0")
             m in (0, 1, 2, 5, 31, 32, 33, 64, 65, 400)
         value, slope = derivative_cut(_DKS.logrising, (true, false), a, m)
         @test value == _DKS.logrising(a, m)
-        if m <= 64
-            @test value ≈ _logrising_ref(a, m) rtol = 1e-14 atol = 1e-14
-            @test slope ≈ _logrising_dref(a, m) rtol = 1e-13
-        else
-            # Longer counts use the literal gamma and digamma differences.
-            @test value == SpecialFunctions.loggamma(a + m) - SpecialFunctions.loggamma(a)
-            @test slope == digamma(a + m) - digamma(a)
-        end
+        @test value ≈ _logrising_ref(a, m) rtol = 1e-14 atol = 1e-14
+        @test slope ≈ _logrising_dref(a, m) rtol = 1e-13
     end
     # A Float64 count, a fractional count, and the count's own partial.
     @test _DKS.logrising(2.5, 3.0) ≈ _logrising_ref(2.5, 3) rtol = 1e-15

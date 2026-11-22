@@ -455,7 +455,7 @@ In a single Julia 1.10.12-kb8 process on gordito, the first sampled Float64 maxi
 | Float32, 1–10 million | 8 | 9.97 / 11.63 | 12.14 / 23.57 | 7.31 / 25.06 |
 | Float32, 1–10 million | 16 | 17.93 / 11.44 | 24.25 / 22.71 | 7.26 / 25.12 |
 
-In the ordinary shape range, the compiler chooses a product for an authored gamma difference when both value-only and differentiated callers benefit. Float64 uses counts through 32. Float32 uses counts through 8, or through 16 when the shifted shape fits the longer product chunk. An explicit call to the rising factorial retains the bounded calculation through 64 to avoid subtracting nearby log-gammas throughout its established range. The beta-binomial uses that same ceiling to choose between three rising factorials and a difference of log-betas, which is a different cost comparison.
+For shapes below 256, the compiler chooses a product for an authored gamma difference when both value-only and differentiated callers benefit. Float64 uses counts through 32. Float32 uses counts through 8, or through 16 when the shifted shape fits the longer product chunk. An explicit call to the rising factorial retains the bounded calculation through 64. The beta-binomial uses that same ceiling to choose between three rising factorials and a difference of log-betas, which is a different cost comparison.
 
 In a negative-binomial plate parameterized by shape and probability, binding the counts caches the factorials inside a guarded density. Partial evaluation then compiles the remaining arithmetic into a branch arm. Simplifying that arithmetic before compiling the arm exposes the two log-gamma calls to the same rewrite used by a scalar density. B4r and B4rc exercise small counts with repeated and continuous predictors. B4rt exercises the gamma fallback with counts 70–76. B4 and B4c exercise the mean/shape parameterization.
 
@@ -473,6 +473,8 @@ julia --startup-file=no --project=<env> benchmark/near_miss/probe_families.jl B 
 ```
 
 ### Large finite shapes
+
+For finite Float32 and Float64 shapes of at least 256, both the authored difference and the shared rising factorial retain the increment across the count-64 boundary. For longer whole counts they evaluate the difference of Stirling expansions using `log1p(m/a)`. This computes the value and its shape partial in constant time even when the count is comparable to the shape. The benchmark includes counts just above 64 and counts near 200 for both shape ranges.
 
 At shape `exp(40)`, adding one rounds back to the shape. The two log-gammas then subtract to zero, although the log rising factorial for one observation is 40. For bounded counts, the large-shape calculation sums the first two terms of the correction in `m*log(a) + sum(log1p(j/a) for j in 0:m-1)`. It uses the partial of that same expression. Its threshold, `2*64/cbrt(eps(T))`, makes the omitted third-order relative contribution to the shape partial smaller than machine epsilon for every supported count. The benchmark prints the absolute value error of each method against an extended-precision reference from shapes 2²⁰ through 2⁶⁰.
 
