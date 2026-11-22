@@ -4,9 +4,9 @@
 #
 # A scale predictor plans exactly like a location predictor (terms, priors,
 # one link); the surface spells the use-site link bare (identity),
-# `exp.` (log), or `logistic.` (logit), and the generator binds the
-# constrained vector once per response (`_ppl_sc_<label>`) and threads it
-# through the likelihood plate per cell. Value oracles are independent
+# `exp.` (log), or `logistic.` (logit). The likelihood plate receives the
+# predictor when the law accepts its coordinate, or the constrained vector
+# computed once per response. Value oracles are independent
 # per-row Distributions.jl loops (never the emitted plate form); gradients
 # are Enzyme reverse-mode vs central differences (`_check_gradient` from
 # test_generator.jl, included before this file in runtests.jl).
@@ -862,7 +862,7 @@ end
     _check_gradient(built.spec, plan, u)
 end
 
-@testset "vscale: emitted scale node is explicit dotted code" begin
+@testset "vscale: the Normal plate reads the log-scale predictor" begin
     plan = bind_data(lower_rkppl(quote
             a ~ Normal(0, 1)
             b ~ Normal(0, 1)
@@ -873,32 +873,9 @@ end
             y .~ Normal.(mu, exp.(sigma))
         end, (:y, :x, :z); conditioned = (:y, :x, :z)), _vs_cols())
     def = kernel_expr(plan, assign_layout(plan))
-    found = Dict{Symbol,Any}()
-    function _walk(ex)
-        ex isa Expr || return nothing
-        if ex.head === :(=) && length(ex.args) == 2
-            lhs = ex.args[1]
-            # The node carries an `::AbstractVector` annotation (load-bearing
-            # for Enzyme's static-activity analysis — see `_scale_plate_arg`).
-            if lhs isa Expr && lhs.head === :(::) && length(lhs.args) == 2 &&
-                    lhs.args[1] isa Symbol &&
-                    startswith(string(lhs.args[1]), "_ppl_sc_")
-                found[lhs.args[1]] = (lhs.args[2], ex.args[2])
-            end
-        end
-        for a in ex.args
-            _walk(a)
-        end
-        return nothing
-    end
-    _walk(def)
-    # One readable precompute per response: `_ppl_sc_y_resp::AbstractVector
-    # = exp.(sigma)` in dotted broadcast form.
-    @test haskey(found, :_ppl_sc_y_resp)
-    annot, rhs = found[:_ppl_sc_y_resp]
-    @test annot === :AbstractVector
-    @test rhs isa Expr && rhs.head === :. && rhs.args[1] === :exp
-    @test rhs.args[2] == Expr(:tuple, :sigma)
+    @test occursin("plate(y, mu, sigma)", string(def))
+    @test _has_sym(def, :log_scale)
+    @test !_has_sym(def, :_ppl_sc_y_resp)
 end
 
 # Predictor-fed StudentT degrees of freedom (modeled nu): the vscale

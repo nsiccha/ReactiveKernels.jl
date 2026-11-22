@@ -1,0 +1,257 @@
+module LinkCoordinateTests
+
+using Test, ReactiveKernels, ReactiveKernelsPPL, Enzyme
+using DifferentiationInterface: AutoEnzyme
+using SpecialFunctions: logbeta
+using ReactiveKernelsDistributionKernels: DistributionKernelSources as DK
+import Distributions as D
+include(joinpath(@__DIR__, "../../../test/jax_python.jl"))
+
+# Compute the tails in extended precision. The original real-scale formulas
+# remain an independent oracle when the Float64 inverse link would round away.
+function linked_check(rhs, obs, eta, reference)
+    source = quote
+        a ~ Normal(0.0, 100.0)
+        y .~ $rhs
+    end
+    data = (; y = obs, x = zeros(length(obs)))
+    bound = bind_data(lower_rkppl(source, data; conditioned = (:y,)), data)
+    built = build_kernel(bound)
+    u = [eta]
+    sampler = prepare_sampler(built, bound, u; backend = AutoEnzyme(; mode = Enzyme.Reverse))
+    value, g = sampler_value_and_gradient!(sampler, similar(u), u)
+    expected, slope = setprecision(BigFloat, 256) do
+        function target(a)
+            sum(y -> reference(a, y), obs; init = zero(a)) -
+                a^2 / 20000 - log(big(100)) - log(2 * big(pi)) / 2
+        end
+        t = BigFloat(eta)
+        h = big"1e-15"
+        Float64(target(t)), Float64((target(t + h) - target(t - h)) / (2h))
+    end
+    @test value ≈ expected rtol = 1e-11 atol = 1e-11
+    @test only(g) ≈ slope rtol = 2e-10 atol = 2e-10
+end
+
+@testset "linked positive scales and means keep their tails" begin
+    gamma_rhs = :(Gamma.(2.0, exp.(a .+ x) ./ 2.0))
+    gamma_ref(t, y) = 2 * (log(big(2)) - t) + log(BigFloat(y)) - 2 * BigFloat(y) * exp(-t)
+    linked_check(gamma_rhs, [0.7, 1.2], 800.0, gamma_ref)
+    # The rate overflows by itself, although rate * observation is finite.
+    linked_check(gamma_rhs, [1e-313], -720.0, gamma_ref)
+    linked_check(:(Weibull.(2.0, exp.(a .+ x))), [0.7, 1.2], 800.0,
+        (t, y) -> log(big(2)) - t + log(BigFloat(y)) - t - (y / exp(t))^2)
+    linked_check(:(Weibull.(exp.(a .+ x), 1.0)), [0.7], -800.0,
+        (t, y) -> t + (exp(t) - 1) * log(BigFloat(y)) - exp(exp(t) * log(BigFloat(y))))
+    linked_check(:(Weibull.(exp.(a .+ x), 1.0)), [1.0], 800.0, (t, y) -> t - 1)
+    linked_check(:(Exponential.(exp.(a .+ x))), [0.0], -800.0,
+        (t, y) -> -t - y / exp(t))
+    linked_check(:(InverseGaussian.(exp.(a .+ x), 2.0)), [0.7], 800.0,
+        (t, y) -> -(log(big(pi)) + 3 * log(BigFloat(y))) / 2 - (y / exp(t) - 1)^2 / y)
+    # A concentrated observation exposes cancellation when x/mean is near one.
+    linked_check(:(InverseGaussian.(exp.(a .+ x), 1e20)), [1.0], 1e-12,
+        (t, y) -> (log(big"1e20") - log(2 * big(pi))) / 2 - big"1e20" * expm1(-t)^2 / 2)
+    for eta in (-800.0, 0.0)
+        linked_check(:(NegativeBinomial2.(exp.(a .+ x), 1.0)), [0, 2], eta,
+            (t, y) -> y * t - (1 + y) * log1p(exp(t)))
+    end
+    linked_check(:(NegativeBinomial.(exp.(a .+ x), 0.5)), [0, 1], -800.0,
+        (t, y) -> (y == 0 ? 0 : t) - (exp(t) + y) * log(big(2)))
+    p = prevfloat(1.0)
+    for eta in (708.0, 720.0)
+        linked_check(:(NegativeBinomial.(exp.(a .+ x), $p)), [0, 1], eta,
+            (t, y) -> exp(t) * log(BigFloat(p)) + y * (t + log1p(-BigFloat(p))))
+    end
+    linked_check(gamma_rhs, Float64[], -800.0, gamma_ref)
+    # Both count endpoints sum a separate normalizer over the empty plate.
+    for rhs in (:(NegativeBinomial2.(exp.(a .+ x), 1.0)), :(Binomial.(5, cexpexp.(a .+ x))))
+        linked_check(rhs, Int[], 800.0, (t, y) -> error("unexpected count in an empty plate"))
+    end
+end
+
+@testset "location-scale laws use the scale supplied by the predictor" begin
+    for (head, ctor, reference) in (
+            (:Laplace, D.Laplace, (t, y) -> -log(big(2)) - t - abs(y) * exp(-t)),
+            (:Logistic, D.Logistic, (t, y) -> begin
+                z = y * exp(-t)
+                -t - log1p(exp(-z)) - log1p(exp(z))
+            end))
+        data = (; x = [-0.3, 0.7], y = [-0.2, 0.5])
+        for named in (false, true)
+            source = quote
+                a ~ Normal(0.0, 1.0)
+            end
+            scale = :(exp.(a .+ x))
+            if named
+                push!(source.args, :(eta_s = a .+ x), :(s = exp.(eta_s)))
+                scale = :s
+            end
+            push!(source.args, :(y .~ $head.(0.0, $scale)))
+            bound = bind_data(lower_rkppl(source, data; conditioned = (:y,)), data)
+            built = build_kernel(bound)
+            code = string(kernel_expr(bound, built.layout))
+            @test occursin(Regex(lowercase(String(head)) * "\\(;[^)]*log_scale"), code)
+            u = [0.2]
+            q = prepare_sampler(built, bound, u; backend = AutoEnzyme(; mode = Enzyme.Reverse))
+            v, g = sampler_value_and_gradient!(q, similar(u), u)
+            scales = exp.(only(u) .+ data.x)
+            @test v ≈ D.logpdf(D.Normal(), only(u)) + sum(D.logpdf.(ctor.(0.0, scales), data.y))
+            h = big"1e-15"
+            slope = -only(u) + sum(zip(data.x, data.y)) do (x, y)
+                eta = BigFloat(only(u)) + x
+                (reference(eta + h, y) - reference(eta - h, y)) / (2h)
+            end
+            @test only(g) ≈ slope
+            observations = Base.invokelatest(prepare_query(built, bound, :observations), u)
+            @test observations.y.scale ≈ scales
+            laws = predictive_laws(prepare_predictive(built, bound), u).y
+            @test D.scale.(laws) ≈ scales
+        end
+        linked_check(:($head.(0.0, exp.(a .+ x))), [0.0, 1.0], 800.0, reference)
+        linked_check(:($head.(0.0, exp.(a .+ x))), [0.0], -800.0, reference)
+    end
+    # A finite log scale defines a finite density at the location even
+    # when constructing the scale in Float64 would round it down to zero.
+    linked_check(:(StudentT.(3.0, 0.0, exp.(a .+ x))), [0.0], -800.0,
+        (t, y) -> log(big(2) / (sqrt(big(3)) * big(pi))) - t)
+    linked_check(:(LogNormal.(0.0, exp.(a .+ x))), [1.0], -800.0,
+        (t, y) -> -log(2 * big(pi)) / 2 - t)
+end
+
+@kernel authored_spread(scale::Float64, location::Float64) = begin
+    width_coordinate::Float64 = log(scale)
+    logpdf(y::Float64)::Float64 =
+        -log(2) - width_coordinate - abs(y - location) * exp(-width_coordinate)
+end
+
+@testset "an authored law names its own linked scale" begin
+    model = ReactiveKernelsPPL.RKPPLModel(quote
+        a ~ Normal(0, 1)
+        y .~ authored_spread.(exp.(a .+ x), 0.0)
+    end, @__MODULE__)
+    x, y = [-0.4, 0.3], [-0.2, 0.7]
+    fit = model(; x) | (; y)
+    built = build_kernel(fit)
+    @test occursin("width_coordinate =", string(kernel_expr(fit, built.layout)))
+    u = [0.1]
+    sampler = prepare_sampler(built, fit, u; backend = AutoEnzyme(; mode = Enzyme.Reverse))
+    value, grad = sampler_value_and_gradient!(sampler, similar(u), u)
+    scales = exp.(only(u) .+ x)
+    @test value ≈ D.logpdf(D.Normal(), only(u)) + sum(D.logpdf.(D.Laplace.(0.0, scales), y))
+    @test only(grad) ≈ -only(u) - length(y) + sum(abs.(y) ./ scales)
+    @test Base.invokelatest(prepare_query(built, fit, :observations), u).y.scale ≈ scales
+end
+
+@testset "NB1 retains one count at a large log shape" begin
+    lp = prepare(extract(DK.negative_binomial; have = (:log_r, :p, :observed), want = :logpdf))
+    log_r, p = 40.0, prevfloat(1.0)
+    # For one count the rising factorial is exactly r, even when r + 1 rounds to r.
+    expected = log_r + exp(log_r) * log(p) + log1p(-p)
+    @test lp(log_r, p, 1) ≈ expected
+end
+
+@testset "complementary log-log probabilities retain small event masses" begin
+    for t in (-800.0, 800.0)
+        linked_check(:(Bernoulli.(cexpexp.(a .+ x))), Bool[true], t,
+            (a, y) -> log(-expm1(-exp(a))))
+    end
+    linked_check(:(Bernoulli.(cexpexp.(a .+ x))), Bool[false], 4.0, (a, y) -> -exp(a))
+    eta = -45.0
+    linked_check(:(Bernoulli.(cexpexp.(a .+ x))), Bool[true], eta,
+        (t, y) -> log(-expm1(-exp(t))))
+    for t in (eta, -800.0, 4.0)
+        linked_check(:(Binomial.(5, cexpexp.(a .+ x))), [1], t,
+            (t, y) -> log(big(5)) + log(-expm1(-exp(t))) - 4exp(t))
+    end
+    linked_check(:(Binomial.(5, cexpexp.(a .+ x))), [5], 800.0,
+        (t, y) -> 5log(-expm1(-exp(t))))
+
+    # The log probability can round to zero before its slope does.
+    target = prepare(extract(DK.bernoulli; have = (:cloglog, :observed), want = :logpdf))
+    t = log(746.0)
+    slope = first(only(Enzyme.autodiff(Enzyme.Reverse, target, Enzyme.Active,
+        Enzyme.Active(t), Enzyme.Const(true))))
+    x = exp(BigFloat(t))
+    expected = Float64(x / expm1(x))
+    @test expected > 0
+    @test abs(slope - expected) <= nextfloat(0.0)
+end
+
+@testset "the observation derivative at zero uses the supplied scale" begin
+    for (graph, have, extra) in ((DK.exponential, (:x, :log_scale), ()),
+            (DK.gamma, (:x, :log_mu, :shape), (1.0,)))
+        density = prepare(extract(graph; have, want = :logpdf))
+        for t in (0.7, -800.0)
+            @test density(0.0, t, extra...) ≈ -t
+            dx, dt = only(Enzyme.autodiff(Enzyme.Reverse, density, Enzyme.Active,
+                Enzyme.Active(0.0), Enzyme.Active(t), map(Enzyme.Const, extra)...))[1:2]
+            @test dx ≈ -exp(-t)
+            @test dt ≈ -1.0
+        end
+    end
+end
+
+@testset "JAX retains the scale gradient at a zero observation" begin
+    if rk_jax_available()
+        for (graph, have, args) in ((DK.exponential, (:log_scale, :x), (-800.0, 0.0)),
+                (DK.gamma, (:log_mu, :x, :shape), (-800.0, 0.0, 1.0)))
+            src = jax_source(graph.logpdf; have, want = :logpdf)
+            result = rk_jax_evaluate(src, :kernel, args; grad = true)
+            @test result.value == 800.0
+            @test result.grad == -1.0
+        end
+    else
+        @test_skip rk_jax_available()
+    end
+end
+
+@testset "logit mean and its complement both reach the shape graph" begin
+    function shapes(t)
+        p, q = inv(1 + exp(-t)), inv(1 + exp(t))
+        3p, 3q
+    end
+    for eta in (-800.0, -45.0, 45.0, 800.0)
+        linked_check(:(BetaLogit.(a .+ x, 3.0)), [0.3], eta,
+            (t, y) -> D.logpdf(D.Beta(shapes(t)...), BigFloat(y)))
+        for (n, counts) in ((0, [0]), (5, [0, 2, 5]))
+            linked_check(:(BetaBinomial2.($n, logistic.(a .+ x), 3.0)), counts, eta,
+                (t, y) -> begin
+                    a, b = shapes(t)
+                    log(big(binomial(n, y))) + logbeta(a + y, b + (n - y)) - logbeta(a, b)
+                end)
+        end
+    end
+end
+
+@testset "a symmetric logit keeps its slope at subnormal concentration" begin
+    precision = 2e-308
+    beta_density = prepare(extract(DK.beta; have = (:logit_mu, :precision, :x), want = :logpdf))
+    dbeta = first(only(Enzyme.autodiff(Enzyme.Reverse, beta_density, Enzyme.Active,
+        Enzyme.Active(0.0), Enzyme.Const(precision), Enzyme.Const(0.5))))
+    @test dbeta ≈ 0.0 atol = eps()
+
+    count_mass = prepare(extract(DK.beta_binomial;
+        have = (:logit_mu, :precision, :n, :observed), want = :logpdf))
+    dlogit, dprecision = only(Enzyme.autodiff(Enzyme.Reverse, count_mass, Enzyme.Active,
+        Enzyme.Active(0.0), Enzyme.Active(precision), Enzyme.Const(5), Enzyme.Const(5)))[1:2]
+    @test count_mass(0.0, precision, 5, 5) ≈ -log(2.0)
+    @test dlogit ≈ 0.5
+    @test dprecision ≈ -sum(inv, 1:4) / 2
+end
+
+@testset "prediction reconstructs natural law parameters from a linked mean" begin
+    source = quote
+        a ~ Normal(0.0, 1.0)
+        y .~ Gamma.(2.0, exp.(a .+ x) ./ 2.0)
+    end
+    data = (; x = [-0.5, 0.5], y = [0.3, 0.9])
+    bound = bind_data(lower_rkppl(source, data; conditioned = (:y,)), data)
+    built = build_kernel(bound)
+    predicted = predictive_laws(prepare_predictive(built, bound), [0.25]).y
+    for (law, x) in zip(predicted, data.x)
+        @test D.shape(law) == 2.0
+        @test D.scale(law) ≈ exp(0.25 + x) / 2
+    end
+end
+
+end
