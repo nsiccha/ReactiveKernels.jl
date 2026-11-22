@@ -374,7 +374,9 @@ end
         end
         sum(q)
     end
-    @test prepare(_scan_plate_renewal)(rs, is, si, 10) ≈ reference
+    renewal = prepare(_scan_plate_renewal; type_stability = :error)
+    @test renewal(rs, is, si, 10) ≈ reference
+    @test_throws DimensionMismatch renewal(rs, is[1:1], si, 10)
 
     # A constant seed shares the trajectory vector with the steps, so native
     # Enzyme reverse needs no runtime activity.
