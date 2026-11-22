@@ -366,6 +366,44 @@ value and gradient with D8s `StudentT.(nu, 0, 1)` at the checked parameter
 point. In the same run their densities took 11.68 and 11.65 µs respectively,
 and their value-and-gradient calls took 18.06 and 17.94 µs.
 
+## Shared guards in authored cells
+
+Run `julia --project=<env> benchmark/near_miss/summed_terms.jl [rows]` for
+sibling spellings of one authored Normal cell,
+`-0.5 * ((x - mu) / s)^2 - log(s)` with a live scalar location and scale,
+beside hand-written loops. Three of them guard a zero scale: as a cell
+statement of its own (`scale = s == 0 && x == mu ? 1.0 : s`), with the shared
+condition nested outside (`s == 0 ? (x == mu ? 1.0 : s) : s`), and with an
+eager `ifelse`. The summed-plate factor pass decided such a guard once per
+call only where it was written inside an expression or nested. It now reads
+a guard statement through its recipe's source and decides `ifelse` on a
+shared condition the same way.
+
+Nanoseconds for 2,000 rows on gordito, Julia 1.10.12 with ordinary Enzyme
+reverse mode, one thread, the fastest sample of each call. Before is
+`f840c0d38`; each column is one process, on a host at a load of about 60 on
+32 logical CPUs.
+
+| Cell | Density before | Value and gradient before | Density | Value and gradient |
+| --- | ---: | ---: | ---: | ---: |
+| `((x - mu) / s)^2` | 208 | 707 | 198 | 649 |
+| `abs2((x - mu) / s)` | 199 | 669 | 207 | 684 |
+| `z * z` | 199 | 677 | 199 | 687 |
+| `normlogpdf` form | 208 | 689 | 198 | 656 |
+| Guard statement with `&&` | 8,310 | 12,890 | 198 | 667 |
+| Nested guard | 208 | 708 | 197 | 661 |
+| Eager `ifelse` guard | 9,345 | 13,475 | 199 | 652 |
+| Hand-written row loop | 7,985 | 9,650 | 8,190 | 9,770 |
+| Hand-written loop with the scale outside | 63 | 435 | 64 | 449 |
+
+The first four rows and the nested guard have the same emitted program before
+and after. The hand-written row loop takes the logarithm in every row. The
+last row is the remaining distance: with a live scalar location the pass keeps
+the division by the scale in the cell. Moving it out, as the pass does for a
+location that is per-cell data, brought the density to 80 ns and slowed the
+value-and-gradient call to about 1,010 ns in the same comparison, because that
+path decides on the loop's sum before using it; it is not done.
+
 ## Plate reductions
 
 Family F binds the same five-valued covariate for each RK reduction and
