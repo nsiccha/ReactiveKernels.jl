@@ -32,6 +32,16 @@
 # A shared condition is assumed only where every cell evaluates it: not in
 # the arm of a branch, nor behind the first operand of another `&&` or `||`.
 #
+# A call can hide such a condition and a shared factor together. A law given
+# its log scale standardizes through one function that multiplies the residual
+# by `exp(-log_scale)` while that reciprocal is representable and uses other
+# formulas outside that range; called as written, every cell evaluates the
+# exponential. A function that declares this form (`_rk_shared_part` with a
+# `product`, `stable_rewrites.jl`) is read as the product: its condition is
+# decided once per call like a guard, its shared part is computed once before
+# the factored loop, and the factored cell multiplies. The part is then a
+# shared factor as a divisor is, and the plate's own loop keeps the call.
+#
 # Admission. The factored total is the same real number as the plate's sum.
 # Wherever the plate's value is finite, the factored value and its ordinary
 # reverse derivatives agree with it to rounding:
@@ -116,6 +126,7 @@ mutable struct _SPFCtx
     recipes::Any                   # its recipes by table position, or `nothing`
     effects::Vector{Any}           # operands a decided `ifelse` does not use
     guarded::Int                   # depth inside conditionally evaluated code
+    parts::Vector{Pair{Any,Symbol}}  # a shared part's call => its local
 end
 
 _spf_ref(name::Symbol) = GlobalRef(Base, name)
@@ -298,8 +309,8 @@ end
 function _spf_branch_term(e::Expr, env, ctx::_SPFCtx)
     form = _spf_branch_form(e, ctx)
     form === nothing && return nothing
-    atoms, reads, effects, guarded =
-        length(ctx.atoms), length(ctx.reads), length(ctx.effects), ctx.guarded
+    atoms, reads, effects, guarded, parts =
+        length(ctx.atoms), length(ctx.reads), length(ctx.effects), ctx.guarded, length(ctx.parts)
     term = try
         _spf_term(form, env, ctx)
     catch err
@@ -310,6 +321,7 @@ function _spf_branch_term(e::Expr, env, ctx::_SPFCtx)
     resize!(ctx.atoms, atoms)
     resize!(ctx.reads, reads)
     resize!(ctx.effects, effects)
+    resize!(ctx.parts, parts)
     ctx.guarded = guarded
     nothing
 end
@@ -346,6 +358,35 @@ function _spf_read!(call::Expr, env, ctx::_SPFCtx)
     name
 end
 
+# A call that is one of its operands times a part its shared operands decide,
+# wherever a condition on those holds (`_rk_shared_part`, `product`): a law's
+# residual standardized by a log scale is the residual times the reciprocal
+# scale while that is representable. The condition is decided once per call,
+# as a lazy guard on a shared value is; the factored cell then multiplies by
+# the part, which is computed once before the loop, and the plate's own loop
+# keeps the call wherever the condition does not hold. `nothing` for any other
+# call, one whose shared operands read the cell, and one a cell evaluates only
+# under a condition.
+function _spf_product_term(f, terms::Vector{_SPFTerm}, ctx::_SPFCtx)
+    ctx.guarded == 0 || return nothing
+    form = _rk_shared_part(f)
+    form === nothing && return nothing
+    product = get(form, :product, nothing)
+    product === nothing && return nothing
+    length(terms) == form.arity || return nothing
+    x = terms[product.cell]
+    !_spf_isshared(x) && all(i -> _spf_isshared(terms[i]), form.positions) || return nothing
+    part, condition = _rw_callable_ref(form.part), _rw_callable_ref(product.condition)
+    (part === nothing || condition === nothing) && return nothing
+    shared = Any[terms[i].orig for i in form.positions]
+    push!(ctx.atoms, Expr(:call, condition, shared...) => true)
+    call = Expr(:call, part, shared...)
+    k = findfirst(p -> first(p) == call, ctx.parts)
+    name = k === nothing ? Symbol(ctx.prefix, "_part_", length(ctx.parts) + 1) : last(ctx.parts[k])
+    k === nothing && push!(ctx.parts, call => name)
+    _spf_times(name, x, _spf_call(:*, x.orig, name))
+end
+
 function _spf_callterm(e::Expr, env, ctx::_SPFCtx)
     callee = e.args[1]
     callee isa Symbol && (haskey(env, callee) || callee in ctx.percell) && throw(_SPFAbort())
@@ -365,6 +406,8 @@ function _spf_callterm(e::Expr, env, ctx::_SPFCtx)
         slot !== nothing && slot <= length(ctx.ops) && ctx.ops[slot] isa Function &&
             (f = ctx.ops[slot])
     end
+    product = f === nothing ? nothing : _spf_product_term(f, terms, ctx)
+    product === nothing || return product
     if f === ifelse && length(terms) == 3 && ctx.guarded == 0 &&
             _spf_isshared(terms[1]) && !(terms[1].orig isa Bool) &&
             _spf_isshared(terms[2]) != _spf_isshared(terms[3])
@@ -462,7 +505,7 @@ function _spf_factor(cellbody::Expr, index::Symbol, ops, recipes = nothing)
     percell = _spf_bound!(Set{Symbol}(), cellbody)
     push!(percell, index)
     ctx = _SPFCtx(index, percell, Pair{Any,Bool}[], Pair{Any,Symbol}[],
-                  Symbol(accumulator, _spf_mark()), ops, recipes, Any[], 0)
+                  Symbol(accumulator, _spf_mark()), ops, recipes, Any[], 0, Pair{Any,Symbol}[])
     env = Dict{Symbol,_SPFTerm}()
     kept = Pair{Symbol,Any}[]
     # Operands a decided `ifelse` does not use: every cell still computes them.
@@ -512,6 +555,7 @@ function _spf_factor(cellbody::Expr, index::Symbol, ops, recipes = nothing)
                      Expr(:inbounds, :pop), Symbol(name, :_value)))
                 for (call, name) in ctx.reads if name in needed]
     (; accumulator, a, c, t, atoms = unique(ctx.atoms), prefix = ctx.prefix,
+       parts = Any[Expr(:(=), name, call) for (call, name) in ctx.parts],
        statements = Any[reads; Any[Expr(:(=), name, rhs) for (name, rhs) in keep]])
 end
 
@@ -540,7 +584,7 @@ function _spf_plate(ex::Expr, ops, recipes = nothing)
     axes, index, cellbody = plate
     factored = _spf_factor(cellbody, index, ops, recipes)
     factored === nothing && return nothing
-    (; accumulator, a, c, t, atoms, prefix) = factored
+    (; accumulator, a, c, t, atoms, prefix, parts) = factored
     fast, partial, count, term, total, factor = (Symbol(prefix, s) for s in
         ("", "_partial", "_count", "_term", "_total", "_factor"))
     loop = _spf_with_cell(ex, index, Any[factored.statements;
@@ -597,9 +641,13 @@ function _spf_plate(ex::Expr, ops, recipes = nothing)
             $ex
         end
     end
+    # A shared part is computed where its condition holds, before the factor
+    # that may read it.
+    shared = isempty(parts) ? () : (Expr(:if, fast, Expr(:block, parts...)),)
     Expr(:block,
          :($count = $(_spf_ref(:length))($(_spf_ref(:CartesianIndices))($axes))),
          :($fast = $condition),
+         shared...,
          (usable === nothing ? () : (usable,))...,
          factored_loop.args...)
 end
