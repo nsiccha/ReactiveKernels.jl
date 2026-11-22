@@ -242,6 +242,12 @@ ReactiveKernels.@_record_source @inline function _standardized_logscale(delta, l
     return sign(delta) * exp(log(abs(delta)) - log_scale)
 end
 
+# A log scale whose reciprocal scale `exp(-log_scale)` is a finite, nonzero
+# float. There the standardized displacement is a product with it.
+ReactiveKernels.@_record_source @inline function _representable_log_scale(log_scale)
+    return abs(log_scale) <= _LOG_MAX_FLOAT
+end
+
 # Where the reciprocal is representable, share the displacement and rate with
 # their derivatives. Outside that range, multiplying a zero cotangent by an
 # infinite reciprocal loses the location derivative at the center of a density.
@@ -256,11 +262,33 @@ const _finite_scaled_residual = scalar_derivative_rule(_finite_scaled_residual_g
     name = :_finite_scaled_residual)
 
 ReactiveKernels.@_record_source @inline function _scaled_residual(delta, log_scale)
-    if abs(log_scale) <= _LOG_MAX_FLOAT
+    if _representable_log_scale(log_scale)
         return _finite_scaled_residual(delta, log_scale)
     end
     return _standardized_logscale(delta, log_scale)
 end
+
+# The part of `_scaled_residual` that reads only the scale: its reciprocal.
+# Observations that share one scale share this value, so a plate over them
+# evaluates one exponential per call (`ReactiveKernels._rk_shared_part`); with
+# a scale per row the method above runs as written. Outside the representable
+# range the residual does not read the value: there it is the finite bound of
+# that range, with a zero derivative.
+ReactiveKernels.@_record_source @inline function _reciprocal_scale(log_scale)
+    return exp(clamp(-log_scale, -_LOG_MAX_FLOAT, _LOG_MAX_FLOAT))
+end
+
+# `_scaled_residual(delta, log_scale)` given `_reciprocal_scale(log_scale)`.
+ReactiveKernels.@_record_source @inline function _scaled_residual(delta, log_scale, reciprocal_scale)
+    if _representable_log_scale(log_scale)
+        return delta * reciprocal_scale
+    end
+    return _standardized_logscale(delta, log_scale)
+end
+
+ReactiveKernels._rk_shared_part(::typeof(_scaled_residual)) =
+    (part = _reciprocal_scale, positions = (2,), arity = 2,
+     product = (condition = _representable_log_scale, cell = 1))
 
 const LOCATION_SCALE_SOURCE = raw"""
 using ReactiveKernelsDistributionKernels.DistributionKernelSources: _scaled_residual

@@ -1,0 +1,195 @@
+# A law given the logarithm of its scale standardizes an observation through
+# `_scaled_residual`, which multiplies by `exp(-log_scale)` wherever that
+# reciprocal is representable. Observations that share the scale share the
+# reciprocal: a plate over them evaluates one exponential per call, whichever
+# law they follow, and a plate whose scale differs by row keeps the per-row
+# call. The property is read from the prepared program and holds for every law
+# that standardizes this way.
+module SharedLogScaleTests
+
+using Test, ReactiveKernels, Enzyme
+import ReactiveKernels as RK
+import ReactiveKernelsDistributionKernels.DistributionKernelSources as Laws
+import Distributions as D
+
+# Whether `source` calls `f`, its names read in the laws' module.
+function _calls(source, f)
+    source isa Expr || return false
+    source.head in (:quote, :inert) && return false
+    source.head === :call && RK._rw_resolve(first(source.args), Laws) === f && return true
+    any(a -> _calls(a, f), source.args)
+end
+
+# The exported laws whose graph standardizes through `_scaled_residual`. A law
+# that still needs a kernel bound (`location_scale` itself) has no graph yet.
+_is_law(value) = value isa Union{RK._KernelObjectSkeleton,RK.KernelObjectSpec}
+function _standardizes(law)
+    spec = try
+        RK._kernel_object_full_spec(law)
+    catch err
+        err isa ArgumentError || rethrow()
+        return false
+    end
+    any(r -> _calls(r.source, Laws._scaled_residual), spec.graph.recipes)
+end
+const STANDARDIZED = sort([name for name in names(Laws)
+    if Base.isexported(Laws, name) && _is_law(getfield(Laws, name)) &&
+       _standardizes(getfield(Laws, name))])
+
+# Per law: its other parameters, the Distributions.jl law of an observation
+# with location `m` and scale `s`, and the observation a real number stands for.
+const CASES = Dict{Symbol,Any}(
+    :normal => (extra = (), reference = (m, s) -> D.Normal(m, s), observe = identity),
+    :cauchy => (extra = (), reference = (m, s) -> D.Cauchy(m, s), observe = identity),
+    :laplace => (extra = (), reference = (m, s) -> D.Laplace(m, s), observe = identity),
+    :logistic => (extra = (), reference = (m, s) -> D.Logistic(m, s), observe = identity),
+    :student_t => (extra = (:nu => 4.0,), reference = (m, s) -> m + s * D.TDist(4.0),
+        observe = identity),
+    :lognormal => (extra = (), reference = (m, s) -> D.LogNormal(m, s), observe = exp),
+)
+
+# One log scale for every cell, summed and kept; and a log scale per cell.
+for name in keys(CASES)
+    law = GlobalRef(Laws, name)
+    bound(scale) = Expr(:call, law, Expr(:parameters, Expr(:kw, :location, :mi),
+        Expr(:kw, :log_scale, scale), (Expr(:kw, k, v) for (k, v) in CASES[name].extra)...))
+    @eval begin
+        @kernel $(Symbol(:summed_, name))(y::Vector{Float64}, mu::Vector{Float64}, t::Float64) = begin
+            lp = plate(y, mu) do yi, mi
+                $(bound(:t)).logpdf(yi)
+            end
+            total::Float64 = sum(lp)
+            return total
+        end
+        @kernel $(Symbol(:kept_, name))(y::Vector{Float64}, mu::Vector{Float64}, t::Float64) = begin
+            lp = plate(y, mu) do yi, mi
+                $(bound(:t)).logpdf(yi)
+            end
+            return lp
+        end
+        @kernel $(Symbol(:rows_, name))(y::Vector{Float64}, mu::Vector{Float64}, t::Vector{Float64}) = begin
+            lp = plate(y, mu, t) do yi, mi, ti
+                $(bound(:ti)).logpdf(yi)
+            end
+            total::Float64 = sum(lp)
+            return total
+        end
+    end
+end
+_kernel(kind, name) = getfield(@__MODULE__, Symbol(kind, :_, name))
+
+# Calls of `f` in a program, as (loop depth, number of arguments).
+function _calls_of(f, ast)
+    found = Tuple{Int,Int}[]
+    function visit(ex, depth)
+        ex isa RK._PlateProgram && return visit(ex.ast, depth)
+        ex isa Expr || return
+        ex.head in (:quote, :inert, :meta, :line) && return
+        ex.head === :call && RK._rw_resolve(first(ex.args), RK) === f &&
+            push!(found, (depth, length(ex.args) - 1))
+        foreach(a -> visit(a, depth + (ex.head in (:for, :while))), ex.args)
+    end
+    visit(ast, 0)
+    found
+end
+
+# The ordinary reverse gradient in the locations and the shared log scale.
+function _gradient(k, y, mu, t)
+    dmu = zero(mu)
+    dt = Enzyme.autodiff(Enzyme.Reverse, Enzyme.Const(k), Enzyme.Active, Enzyme.Const(y),
+        Enzyme.Duplicated(copy(mu), dmu), Enzyme.Active(t))[1][3]
+    (dmu, dt)
+end
+_agrees(a, b; rtol) = isequal(a, b) || isapprox(a, b; rtol)
+
+const REALS = [0.3, -0.2, 1.1, 2.5, -1.0, 0.7, 0.0]
+const MU = [0.1, 0.0, 0.9, 2.0, -0.5, 0.7, -0.3]
+
+@testset "the residual given its reciprocal scale" begin
+    form = RK._rk_shared_part(Laws._scaled_residual)
+    @test form.part === Laws._reciprocal_scale
+    @test form.product.condition === Laws._representable_log_scale
+    for t in (-709.0, -3.2, 0.0, 5.0, 709.0), d in (-2.5, 0.0, 1e-300, 3.0)
+        @test Laws._representable_log_scale(t)
+        @test Laws._reciprocal_scale(t) === exp(-t)
+        # The method that takes the reciprocal computes no exponential: the
+        # value is the product with whatever it is given.
+        @test Laws._scaled_residual(d, t, 3.0) === d * 3.0
+        @test Laws._scaled_residual(d, t, Laws._reciprocal_scale(t)) === Laws._scaled_residual(d, t)
+    end
+    for t in (-710.0, 800.0, -800.0, 1500.0, -1500.0, Inf, -Inf), d in (-2.5, 0.0, 5e-324, 1e-300, 3.0)
+        @test !Laws._representable_log_scale(t)
+        @test isfinite(Laws._reciprocal_scale(t))
+        @test isequal(Laws._scaled_residual(d, t, Laws._reciprocal_scale(t)), Laws._scaled_residual(d, t))
+        # Outside the representable range the reciprocal is not read.
+        @test isequal(Laws._scaled_residual(d, t, NaN), Laws._scaled_residual(d, t))
+        @test Enzyme.autodiff(Enzyme.Reverse, Laws._reciprocal_scale, Enzyme.Active,
+            Enzyme.Active(t))[1][1] == 0.0
+    end
+end
+
+@testset "every law that standardizes by a log scale is covered" begin
+    @test STANDARDIZED == sort!(collect(keys(CASES)))
+end
+
+@testset "$name: one reciprocal for the cells that share a log scale" for name in sort!(collect(keys(CASES)))
+    reference = CASES[name].reference
+    Y = CASES[name].observe.(REALS)
+    for kind in (:summed, :kept)
+        code = code_expr(prepare(_kernel(kind, name)))
+        # The reciprocal is computed outside every loop, and no loop calls the
+        # method that would compute it again.
+        parts = _calls_of(Laws._reciprocal_scale, code)
+        @test !isempty(parts) && all(==((0, 1)), parts)
+        @test all(c -> first(c) > 0 && last(c) == 3, _calls_of(Laws._scaled_residual, code))
+    end
+    k = prepare(_kernel(:summed, name))
+    # The sum decides once whether the reciprocal is representable.
+    @test any(c -> first(c) == 0, _calls_of(Laws._representable_log_scale, code_expr(k)))
+    literal = prepare(_kernel(:summed, name); simplify = false)
+    @test isempty(_calls_of(Laws._reciprocal_scale, code_expr(literal)))
+    kept = prepare(_kernel(:kept, name))
+    kept_literal = prepare(_kernel(:kept, name); simplify = false)
+    for t in (-3.0, 0.2, 5.0)
+        expected = sum(D.logpdf.(reference.(MU, exp(t)), Y))
+        @test k(Y, MU, t) ≈ expected rtol = 1e-12
+        @test kept(Y, MU, t) ≈ D.logpdf.(reference.(MU, exp(t)), Y) rtol = 1e-12
+        @test k(Y, MU, t) ≈ literal(Y, MU, t) rtol = 1e-13
+        g, gl = _gradient(k, Y, MU, t), _gradient(literal, Y, MU, t)
+        @test g[1] ≈ gl[1] rtol = 1e-12
+        @test g[2] ≈ gl[2] rtol = 1e-12
+    end
+    # The ends of the representable range, and scales whose reciprocal is not
+    # representable, at and off the location: there the plate's own loop
+    # keeps the formulas of those tails.
+    for t in (700.0, -700.0, 709.0, -709.0, 800.0, -800.0, 1500.0, -1500.0),
+            (y, mu) in ((Y, MU), (CASES[name].observe.([1.0, 1.0]), [1.0, 1.0]),
+                        (CASES[name].observe.([1e-300, 0.0]), [0.0, 0.0]))
+        v, vl = k(y, mu, t), literal(y, mu, t)
+        @test _agrees(v, vl; rtol = 1e-13)
+        @test all(_agrees.(kept(y, mu, t), kept_literal(y, mu, t); rtol = 1e-13))
+        if isfinite(vl)
+            g, gl = _gradient(k, y, mu, t), _gradient(literal, y, mu, t)
+            @test all(_agrees.(g[1], gl[1]; rtol = 1e-12))
+            # The scale derivative sums one term of order one per cell, and
+            # these can cancel (a Cauchy cell far in its tail against one at
+            # its location: +1 - 2e-8 and -1), so the sum is compared to the
+            # rounding of its terms, not of their total.
+            @test isequal(g[2], gl[2]) ||
+                isapprox(g[2], gl[2]; rtol = 1e-12, atol = 8 * eps() * length(y))
+        end
+    end
+    @test k(Float64[], Float64[], -800.0) == 0.0
+    @test _gradient(k, Float64[], Float64[], -800.0)[2] == 0.0
+
+    # A log scale per row has no shared reciprocal: each row keeps its call.
+    rows = prepare(_kernel(:rows, name))
+    code = code_expr(rows)
+    @test isempty(_calls_of(Laws._reciprocal_scale, code))
+    @test !isempty(_calls_of(Laws._scaled_residual, code))
+    @test all(c -> first(c) > 0 && last(c) == 2, _calls_of(Laws._scaled_residual, code))
+    t = [-3.0, 0.2, 5.0, 0.0, 1.0, -1.0, 2.0]
+    @test rows(Y, MU, t) ≈ sum(D.logpdf.(reference.(MU, exp.(t)), Y)) rtol = 1e-12
+end
+
+end
