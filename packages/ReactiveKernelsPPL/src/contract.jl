@@ -1577,7 +1577,7 @@ const _VALUE_LINK_FAMILIES = (GaussianFam, BernoulliLogitFam, PoissonLogFam,
     BinomialLogitFam, NegativeBinomial2Fam, GammaLogFam, BetaLogitFam,
     StudentTFam, HurdlePoissonFam, ZeroInflatedPoissonFam, InverseGaussianFam,
     BetaBinomial2Fam, VonMisesFam, NegativeBinomialFam, ExponentialLogFam,
-    LogNormalFam, WeibullFam, ZeroInflatedBinomialFam)
+    LogNormalFam, WeibullFam, GammaValueFam, ZeroInflatedBinomialFam)
 const ADMITTED_TRIPLES = Tuple((family, link, predictor_link)
     for (family, canonical, _) in (_CANONICAL_TRIPLES...,
         (ZeroInflatedBinomialFam, IdentityLink, IdentityLink))

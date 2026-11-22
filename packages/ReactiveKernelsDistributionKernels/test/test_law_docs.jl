@@ -123,6 +123,7 @@ const CASES = Dict{Symbol,Any}(
     :gamma => (params = (2.5, 1.5), doc = "Distributions.Gamma(shape, 1 / rate)",
         xs = [0.3, 1.2, 4.0], ref = (a, r, x) -> D.logpdf(D.Gamma(a, 1 / r), x),
         alts = ((:scale, :rate, (a, r) -> 1 / r),
+            (:log_scale, :rate, (a, r) -> -log(r)),
             (:log_rate, :rate, (a, r) -> log(r)),
             (:mu, :rate, (a, r) -> a / r), (:log_mu, :rate, (a, r) -> log(a / r)))),
     :beta => (params = (2.0, 3.5), doc = "Distributions.Beta(a, b)",

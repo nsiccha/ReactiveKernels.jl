@@ -8457,7 +8457,7 @@ const _LINK_SLOTS = Dict{Symbol,Int}(:Bernoulli => 1, :Binomial => 2,
     :Poisson => 1, :NegativeBinomial2 => 1, :NegativeBinomial => 1,
     :HurdlePoisson => 1, :ZeroInflatedPoisson => 1,
     :ZeroInflatedBinomial => 2, :InverseGaussian => 1, :Exponential => 1,
-    :BetaBinomial2 => 2, :Weibull => 2)
+    :BetaBinomial2 => 2, :Weibull => 2, :Gamma => 2)
 
 # An undotted inverse link in a link slot is the function applied to its
 # argument whole, as in Julia: over a scalar it is the dotted link's value,
@@ -9429,8 +9429,6 @@ function _dot2call_spine_arg(lhs, f, i, a)
     elseif get(_LINK_SLOTS, f, 0) == i
         return _dot2call_nested_link(lhs, a, f)
     end
-    # Gamma position 2 (`exp.(eta) ./ alpha`) passes through; the
-    # response branch matches the `./` structure (link + alpha identity).
     return a
 end
 
@@ -9779,7 +9777,8 @@ function _lower_response_base(lhs, rhs::Expr, ctx)
             return GammaLogFam, link, link, loc, scale, nothing, nothing,
             nothing, nothing
         end
-        return GammaValueFam, IdentityLink, IdentityLink, div, a1,
+        link, loc = _lower_slot_link(lhs, div)
+        return GammaValueFam, link, IdentityLink, loc, a1,
         nothing, nothing, nothing, nothing
     elseif fam === :Beta
         bfam, blink, plink, loc, scale = _lower_beta_args(lhs, args, ctx)

@@ -1041,6 +1041,9 @@ using SpecialFunctions: gamma_inc, gamma_inc_inv
     rate::Float64 = exp(log_rate)
     scale::Float64 = 1 / rate
     rate::Float64 = 1 / scale
+    log_scale::Float64 = scale > 0 ? log(scale) : NaN
+    scale::Float64 = exp(log_scale)
+    log_rate::Float64 = -log_scale
     mu::Float64 = shape / rate
     log_mu::Float64 = mu > 0 ? log(mu) : NaN
     mu::Float64 = exp(log_mu)
@@ -1933,7 +1936,7 @@ scale.
 
 Named bindings: `scale`, which is `1 / rate`, or `log_rate`, the logarithm of
 `rate`, in place of `rate`, as in `gamma(; shape = α, scale = θ).logpdf(x)`.
-The mean `mu` or its logarithm `log_mu` can also replace the rate.
+The mean `mu`, its logarithm `log_mu`, or the log scale `log_scale` can also replace the rate.
 
 Endpoints: `logpdf(x)`, `cdf(x)`, `ccdf(x)`, `logcdf(x)`, `logccdf(x)`,
 `quantile(p)`.
