@@ -163,3 +163,112 @@ function _ls_mixed_group_sum(s, local_source, groups, shared::Tuple)
     end
     total
 end
+
+# For several gathered coefficients, each group's local factor is a pivoted
+# triangle. cross[:, :, g] maps changes of the shared coefficients into that
+# triangle's coordinates. All dimensions and group indices are bound data.
+struct _LSMixedBlockStatistics
+    grouped::_LSStatistics
+    shared::_LSStatistics
+    cross::Array{Float64,3}
+    rows::Int
+    usable::Bool
+end
+
+function _ls_unusable_fit(::Type{_LSMixedBlockStatistics}, n)
+    empty = _ls_unusable(0, 0, Int[], n)
+    _LSMixedBlockStatistics(empty, empty, zeros(0, 0, 0), n, false)
+end
+
+function _ls_statistics_mixed(index, columns::Tuple, X, b, scales)
+    n, k = size(X)
+    d = length(columns)
+    groups = sort!(unique(index))
+    blocks = length(groups)
+    unusable() = _ls_unusable_fit(_LSMixedBlockStatistics, n)
+    n >= _LS_MINIMUM_ROWS_PER_PARAMETER * (blocks*d + k) || return unusable()
+    all(_ls_finite, columns) && _ls_finite(X) && _ls_finite(b) || return unusable()
+    by_group = Dict(g => Int[] for g in groups)
+    for (i, g) in enumerate(index)
+        push!(by_group[g], i)
+    end
+    factor = zeros(d, d, blocks)
+    perm = Matrix{Int}(undef, d, blocks)
+    # First k right-hand sides project the shared design; the last projects b.
+    projected_hi = zeros(d, k + 1, blocks)
+    projected_lo = similar(projected_hi)
+    residual = Matrix{Float64}(undef, n, k + 1)
+    for (j, g) in enumerate(groups)
+        rows = by_group[g]
+        length(rows) >= d || return unusable()
+        A = Float64[column[i] for i in rows, column in columns]
+        weights = scales === nothing ? nothing : view(scales, rows)
+        design = weights === nothing ? A : A ./ weights
+        all(isfinite, design) || return unusable()
+        F = qr(design, ColumnNorm())
+        R = F.R
+        _ls_independent_factor(R, length(rows)) || return unusable()
+        factor[:, :, j] .= R
+        perm[:, j] .= F.p
+        for c in 1:k+1
+            target = c <= k ? view(X, rows, c) : view(b, rows)
+            rhs = weights === nothing ? target : target ./ weights
+            all(isfinite, rhs) || return unusable()
+            h, l = _ls_refined_solution(F, A, target, rhs, weights)
+            all(isfinite, h) && all(isfinite, l) || return unusable()
+            projected_hi[:, c, j] .= h
+            projected_lo[:, c, j] .= l
+            for (r, i) in enumerate(rows)
+                rh, rl = _ls_residual(A, target, h, l, r)
+                residual[i, c] = rh + rl
+            end
+        end
+    end
+    shared = _ls_statistics_dense(view(residual, :, 1:k), view(residual, :, k+1), scales)
+    shared.usable || return unusable()
+    # A shared column already spanned by the local columns can leave a
+    # full-rank residual at roundoff size. Use the original design's scale.
+    max_column = maximum(abs, scales === nothing ? X : X ./ scales)
+    minimum(svdvals(view(shared.factor, :, :, 1))) > n*eps(Float64)*max_column || return unusable()
+    hi = copy(view(projected_hi, :, k+1, :))
+    lo = copy(view(projected_lo, :, k+1, :))
+    cross = zeros(d, k, blocks)
+    for j in 1:blocks, c in 1:k, a in 1:d
+        ph, pl = _ls_two_prod(projected_hi[a, c, j], shared.hi[c, 1])
+        pl += projected_hi[a, c, j]*shared.lo[c, 1] + projected_lo[a, c, j]*shared.hi[c, 1]
+        hi[a, j], lo[a, j] = _ls_dd_add(hi[a, j], lo[a, j], -ph, -pl)
+        p = perm[a, j]
+        for r in 1:a
+            cross[r, c, j] += factor[r, a, j] * projected_hi[p, c, j]
+        end
+    end
+    all(isfinite, hi) && all(isfinite, lo) && all(isfinite, cross) || return unusable()
+    grouped = _LSStatistics(d, blocks, factor, perm, hi, lo, groups, 0.0, n, true)
+    _LSMixedBlockStatistics(grouped, shared, cross, n, true)
+end
+
+function _ls_rss_mixed(s::_LSMixedBlockStatistics, sources::Tuple, shared::Tuple)
+    total = _ls_rss_dense(s.shared, shared)
+    grouped = s.grouped
+    # The local count follows the authored coefficient tuple. A matrix can
+    # supply several shared columns, so its width still comes from the call.
+    shared_width = _ls_sources_length(shared)
+    for j in eachindex(grouped.groups)
+        values = _ls_group_entries(sources, grouped.groups[j])
+        delta = ntuple(Val(length(sources))) do c
+            p = @inbounds grouped.perm[c, j]
+            (_ls_tuple_entry(values, p) - @inbounds(grouped.hi[p, j])) - @inbounds(grouped.lo[p, j])
+        end
+        for r in eachindex(delta)
+            u = 0.0
+            for c in r:length(delta)
+                u += @inbounds(grouped.factor[r, c, j]) * delta[c]
+            end
+            for c in 1:shared_width
+                u += @inbounds(s.cross[r, c, j]) * _ls_mixed_delta(s, shared, c)
+            end
+            total += u*u
+        end
+    end
+    total
+end
