@@ -364,6 +364,11 @@ if occursin('D', fam)
         y .~ Gamma.(alpha, exp.(a .+ b .* x) ./ alpha)
     end
     record(probe("D-shared", "D3 Gamma, shared shape", D3, (; x), (; y = ypos)))
+    D3s = @rkppl begin
+        a ~ Normal(0, 1); b ~ Normal(0, 1); alpha ~ Exponential(1.0)
+        y .~ Gamma.(alpha, exp.(a .+ b .* x))
+    end
+    record(probe("D-shared", "D3s Gamma, shared shape and log scale", D3s, (; x), (; y = ypos)))
     D4 = @rkppl begin
         a ~ Normal(0, 1); b ~ Normal(0, 1); k ~ LogNormal(0.0, 0.3)
         y .~ Weibull.(k, exp.(a .+ b .* x))
