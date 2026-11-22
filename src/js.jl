@@ -691,7 +691,7 @@ _js_tuple_length(v::_JsVal) = v.static ? length(v.value) : fieldcount(v.T)
 _js_runtime_type(T) = T isa DataType && isconcretetype(T) &&
     (T <: Union{_JsNumber,Bool} || _js_isvector_type(T) || _js_ismatrix_type(T) ||
      (T <: Tuple && !(T <: NamedTuple) && all(_js_runtime_type, fieldtypes(T))))
-_js_uniform_tuple(S, T) = S <: Tuple && !(S <: NamedTuple) && isconcretetype(S) && fieldcount(S) > 0 &&
+_js_uniform_tuple(S, T = eltype(S)) = S <: Tuple && !(S <: NamedTuple) && isconcretetype(S) && fieldcount(S) > 0 &&
     _js_runtime_type(T) && all(==(T), fieldtypes(S))
 # A nonempty tuple whose elements all have the number type `T`.
 _js_number_tuple(S, T) = T <: _JsNumber && _js_uniform_tuple(S, T)
@@ -711,7 +711,8 @@ _js_isanyvector_type(T) = _js_isvector_type(T) || (T isa DataType && T <: Vector
 _js_isanyvector(v) = _js_isanyvector_type(_js_type(v))
 _js_vector_view(v) = v isa _JsStruct && v.T === view && length(v.fields) == 2
 _js_gather_view(v) = v isa _JsStruct && v.T === _readonly_gather
-_js_plate_vector(v) = _js_isanyvector(v) || _js_vector_view(v) || _js_gather_view(v)
+_js_plate_axis(v) = _js_isanyvector(v) || _js_vector_view(v) || _js_gather_view(v) || _js_isrange(v) ||
+    (_js_istuple(v) && _js_uniform_tuple(_js_type(v)))
 _js_plate_length(v) = _js_isrange(v) ? _js_range_length(v) :
     _js_vector_view(v) ? _js_range_length(v.fields[2]) :
     _js_gather_view(v) ? v.fields[2].code * ".length" : v.code * ".length"
@@ -2828,8 +2829,14 @@ function _js_bound(mod::_JsModule, x::Union{Float64,Int64,Bool,UnitRange{Int64},
     push!(mod.defs, "const " * name * " = " * code * ";")
     _js_rt(name, typeof(x); ref = true)
 end
-_js_bound(mod::_JsModule, x::Union{Tuple,NamedTuple}, hint) =
-    _JsTuple(Any[_js_bound(mod, v, string(hint, "_", k)) for (k, v) in pairs(x)], typeof(x))
+function _js_bound(mod::_JsModule, x::Union{Tuple,NamedTuple}, hint)
+    t = _JsTuple(Any[_js_bound(mod, v, string(hint, "_", k)) for (k, v) in pairs(x)], typeof(x))
+    # Store a bound tuple axis once, independently of the trip count of the loop that reads it.
+    x isa Tuple && _js_uniform_tuple(typeof(x)) || return t
+    name = _js_module_name!(mod, "_rk_bound_", hint)
+    push!(mod.defs, "const " * name * " = Object.freeze(" * _js_runtime(mod, t).code * ");")
+    _js_rt(name, typeof(x); ref = true)
+end
 _js_bound(mod::_JsModule, x::Union{Vector,BitVector,Matrix}, hint) =
     _js_isvector_type(typeof(x)) || (x isa Matrix && eltype(x) <: _JsMatrixElement) ?
     _js_constant(mod, x, "_rk_bound_", hint; frozen = true) : _js_static(x)
@@ -2883,15 +2890,20 @@ function _js_plate!(fn::_JsFn, op::_AuthoredPlateOp{K,A}, inputs, hint) where {K
     mod = fn.mod
     body = op.kernel.plan
     length(body.want) == 1 || _js_error(mod, "a plate whose cell computes several values has no JavaScript translation yet")
-    mapped = Bool[!(i in A) && (_js_plate_vector(v) || _js_isrange(v)) for (i, v) in enumerate(inputs)]
+    mapped = Bool[!(i in A) && _js_plate_axis(v) for (i, v) in enumerate(inputs)]
     for (i, v) in enumerate(inputs)
         !(i in A) && !mapped[i] && !(_js_type(v) <: Union{Number,Bool}) &&
-            _js_error(mod, "a plate over a `", _js_type(v), "` has no JavaScript translation (vectors and ranges are)")
+            _js_error(mod, "a plate over a `", _js_type(v), "` has no JavaScript translation (supported axes include vectors, ranges and homogeneous tuples)")
     end
-    any(mapped) || _js_error(mod, "a plate without a vector argument")
+    any(mapped) || _js_error(mod, "a plate without an iterable argument")
     kir = _js_ir(fn, only(Base.code_lowered(_js_noop, Tuple{})), 0)
-    args = Any[!mapped[i] ? inputs[i] : _js_isrange(inputs[i]) ? _js_range!(kir, inputs[i], "x") :
-               _js_simple!(kir, inputs[i], "x") for i in eachindex(inputs)]
+    args = map(eachindex(inputs)) do i
+        v = inputs[i]
+        mapped[i] || return v
+        _js_isrange(v) && return _js_range!(kir, v, "x")
+        # Materialize a constructed tuple once, before its length and elements are read.
+        _js_simple!(kir, _js_istuple(v) ? _js_runtime(mod, v) : v, "x")
+    end
     lengths = unique([_js_plate_length(a) for (i, a) in enumerate(args) if mapped[i]])
     single = length(lengths) == 1
     n = _js_local!(fn, "n")
