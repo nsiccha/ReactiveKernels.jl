@@ -2722,7 +2722,8 @@ function _js_plan_body!(fn::_JsFn, p::Plan, values::Dict{ValueId,Any}; checks = 
             # bound data: known while translating, emitted where read at run time
             _js_bound(mod, op.value, hint), typeof(op.value)
         elseif op isa _KernelSourceOp
-            _js_inline!(fn, getfield(op, :f), inputs, hint)
+            stable = _simplify() ? _stable_recipe_op(recipe) : op
+            _js_inline!(fn, stable === op ? getfield(op, :f) : stable, inputs, hint)
         elseif op isa _AuthoredPlateOp
             _js_plate!(fn, op, inputs, hint)
         elseif op isa _AuthoredScanOp
@@ -2870,7 +2871,9 @@ function _js_function_call(ir::_JsIR, k::PreparedKernel, args, T)
         name = _js_module_name!(mod, "_rk_prepared_", hint)
         shape = length(p.want) == 1 ? only(p.want).name : Tuple(v.name for v in p.want)
         push!(mod.stack, "prepared kernel `" * string(hint) * "`")
-        code, out_types = _js_plan_function!(mod, name, p, argtypes, shape; exported = false)
+        code, out_types = _with_simplify(k.simplify) do
+            _js_plan_function!(mod, name, p, argtypes, shape; exported = false)
+        end
         pop!(mod.stack)
         push!(mod.defs, code)
         RT = length(out_types) == 1 ? only(out_types) : Tuple{out_types...}
@@ -3146,10 +3149,15 @@ computes. `types` defaults to the exemplar types the kernel was prepared
 with, if any. A recipe of another kernel may call such a kernel too; its
 function is then translated from the kernel's plan the same way.
 """
-function js_source(k::PreparedKernel; types = nothing, name = :kernel)
+js_source(k::PreparedKernel; types = nothing, name = :kernel) =
+    _js_prepared_source(k; types, name)
+
+function _js_prepared_source(k::PreparedKernel; types, kwargs...)
     S = _exact_signature(k)
     types === nothing && S !== Nothing && (types = Tuple(fieldtypes(S)))
-    js_source(k.plan; types, name)
+    _with_simplify(k.simplify) do
+        js_source(k.plan; types, kwargs...)
+    end
 end
 
 function js_source(k::_ShapedKernel{S}; types = nothing, name = :kernel) where {S}
@@ -3157,11 +3165,7 @@ function js_source(k::_ShapedKernel{S}; types = nothing, name = :kernel) where {
     target isa PreparedKernel || throw(ArgumentError(
         "js_source: this kernel fills keyword arguments or defaults of its signature; " *
         "prepare it with an explicit `have` to emit it"))
-    p = target.plan
-    shape = _js_want_names(S, p)
-    T = _exact_signature(target)
-    types === nothing && T !== Nothing && (types = Tuple(fieldtypes(T)))
-    js_source(p; types, name, shape)
+    _js_prepared_source(target; types, name, shape = _js_want_names(S, target.plan))
 end
 
 # A shaped kernel's shape (positions in its flat WANT) as names of that WANT.

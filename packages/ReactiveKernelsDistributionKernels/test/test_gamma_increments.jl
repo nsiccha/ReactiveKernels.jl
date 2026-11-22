@@ -15,6 +15,19 @@ end
     return value
 end
 
+const stable_count = prepare(increment; have=(:a,:m), want=:value, bound=(; m=71), simplify=true)
+const literal_count = prepare(increment; have=(:a,:m), want=:value, bound=(; m=71), simplify=false)
+@kernel stable_first(a::Float64) = begin
+    left = stable_count(a)
+    right = literal_count(a)
+    return (left, right)
+end
+@kernel literal_first(a::Float64) = begin
+    left = literal_count(a)
+    right = stable_count(a)
+    return (left, right)
+end
+
 @kernel supported(a::Float64, m::Int) = begin
     value = a > 0 ? loggamma(a + m) - loggamma(a) : -Inf
     return value
@@ -141,6 +154,25 @@ end
     end
 end
 
+@testset "a native caller preserves its prepared children's arithmetic" begin
+    a = exp2(62.0)
+    ad = DI.AutoEnzyme(; mode=Enzyme.Reverse)
+    @test literal_count(a) == 0.0
+    @test stable_count(a) ≈ Float64(sum(i -> log(big(a) + i), 0:70))
+    for (spec, l, r) in ((stable_first, stable_count, literal_count),
+                         (literal_first, literal_count, stable_count)), simplify in (false, true)
+        k = prepare(spec; have=(:a,), want=(:left,:right), simplify)
+        @test @inferred(k(a)) == (l(a), r(a))
+        for (project, child) in ((first, l), (last, r))
+            @test DI.derivative(x -> project(k(x)), ad, a) == DI.derivative(child, ad, a)
+        end
+        # The reverse of a combined call can accumulate its terms in a
+        # different order from subtracting two separately computed slopes.
+        @test DI.derivative(x -> -(k(x)...), ad, a) ==
+            DI.derivative(x -> l(x) - r(x), ad, a)
+    end
+end
+
 @testset "small increments at large finite shapes" begin
     k = prepare(increment)
     ad = DI.AutoEnzyme(; mode = Enzyme.Reverse)
@@ -202,6 +234,50 @@ end
         f(z) = law(exp(z), p, n)
         @test f(t) ≈ Float64(expected) atol=2e-12 rtol=0
         @test DI.derivative(f, ad, t) ≈ Float64(expected_dt) rtol=8eps()
+    end
+end
+
+@testset "JavaScript evaluates the shared log-gamma increment inside a law" begin
+    a, p = exp(40.0), prevfloat(1.0)
+    law = negative_binomial.logpdf
+    have = (:r, :p, :observed)
+    source = ReactiveKernels.js_source(law; have, want=:logpdf)
+    if ReactiveKernels._js_default_node() !== nothing
+        run(src, cases) = ReactiveKernels.js_run(src, :kernel, cases)
+        for (spec, sign) in ((increment, 1), (reverse_increment, -1))
+            js = ReactiveKernels.js_source(spec; types=(Float64, Float64))
+            cases = [(a, 64.0), (a, 71.0), (2048.0, 200.0), (2.5, -1.0), (3.2, 0.5)]
+            for ((shape, m), result) in zip(cases, run(js, cases))
+                expected = isinteger(m) && m > 0 ?
+                    sum(j -> log(big(shape) + j), 0:Int(m)-1) :
+                    SpecialFunctions.loggamma(big(shape) + m) - SpecialFunctions.loggamma(big(shape))
+                @test result.error === nothing
+                @test result.value ≈ Float64(sign * expected) rtol=8eps()
+            end
+        end
+        cases = [(a, p, 71), (a, p, -1), (-1.5, p, 71)]
+        values = run(source, cases)
+        @test all(r -> r.error === nothing, values)
+        @test values[1].value ≈ -29.147578179892047 atol=2e-12 rtol=0
+        @test values[2].value == values[3].value == -Inf
+
+        bound = prepare(law; have, want=:logpdf, bound=(; p, observed=71))
+        bound_value = only(run(ReactiveKernels.js_source(bound), [(a,)]))
+        @test bound_value.error === nothing
+        @test bound_value.value ≈ values[1].value atol=2e-12 rtol=0
+
+        # Here r + 71 rounds back to r, so the literal log-gamma difference
+        # is exactly zero and the two preparation settings are observable.
+        r = exp2(62.0)
+        for simplify in (false, true), data in ((;), (; p, observed=71))
+            k = prepare(law; have, want=:logpdf, bound=data, simplify)
+            args = isempty(data) ? (r, p, 71) : (r,)
+            got = only(run(ReactiveKernels.js_source(k), [args]))
+            @test got.error === nothing
+            @test got.value ≈ k(args...) atol=2e-12 rtol=0
+        end
+    else
+        @test_skip false
     end
 end
 end

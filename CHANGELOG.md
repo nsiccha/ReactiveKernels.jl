@@ -16,6 +16,34 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.366
+
+- JAX kernels can gather matrix rows with a ragged integer index or a leading
+  Boolean mask. Reductions and matrix products use each group's selected rows,
+  including repeated indices and empty selections.
+
+## 0.1.365
+
+- Indexed JAX density events can read selected rows of a conditional when
+  one arm broadcasts a scalar and the other computes an array. Batched
+  values and gradients retain the requested row order and multiplicity.
+  Indexed bounded-parameter Jacobians also retain JAX's softplus derivatives.
+
+## 0.1.364
+
+- A JAX ODE module warns once when an active Float32 solve requests a positive
+  relative tolerance below Float32 epsilon. The message reports the tolerance
+  and how to select Float64 or relax the target. The solver uses the requested
+  relative and absolute tolerances.
+
+## 0.1.363
+
+- Scheduled reads use the same compiled worker for small and large batches.
+  A single job runs on the calling task, including with `workers=1`.
+  **Breaking:** `code_expr(reader)` for a scheduled reader returns a named
+  tuple. Use `.worker` to inspect the generated chunk expression and
+  `.prefix` for the shared expression (`nothing` when absent).
+
 ## 0.1.362
 
 - JAX export supports dense real symmetric eigenpairs and eigenvalues, including

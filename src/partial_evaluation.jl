@@ -2707,6 +2707,7 @@ struct _BoundTemplate
     read::Vector{Int}     # the positions, among the plan's constants, of those it reads
     count::Int            # the plan's number of constants
     exact_signature::Type # the exemplar call signature (`Nothing` without exemplars)
+    simplify::Bool
 end
 
 # A class's template before its first binding the inner-plate pass left alone.
@@ -2861,7 +2862,7 @@ function _bound_build(entry::_BoundEntry, @nospecialize(residual),
     callables = Any[kernel.callables...]
     _BoundTemplate(kernel.f, table, callables, kernel.inputs, kernel.outputs, kernel.ast,
                    lowered, vectorizations, read, length(constants),
-                   _exact_signature(kernel)), kernel
+                   _exact_signature(kernel), kernel.simplify), kernel
 end
 
 # `kernel`, linked to the vectorizations its template's bindings share.
@@ -2870,7 +2871,7 @@ function _rebinding_kernel(@nospecialize(kernel::PreparedKernel),
     _prepared_kernel(kernel.f, kernel.constants, kernel.callables, kernel.inputs,
                      kernel.outputs, kernel.plan, kernel.ast, kernel.lowered_recipes;
                      exact_signature = _exact_signature(kernel),
-                     rebinding = vectorizations)
+                     rebinding = vectorizations, simplify = kernel.simplify)
 end
 
 # A later binding of a residual whose constants do not fill their own slots:
@@ -2901,7 +2902,7 @@ function _bound_rebind(entry::_BoundEntry, template::_BoundTemplate,
     lowered = _rebound_table(template.lowered, constants)
     _executed_prepared_kernel(template.f, table, callables, template.inputs,
                               template.outputs, plan, template.ast, Tuple(lowered),
-                              template.exact_signature, template.vectorizations)
+                              template.exact_signature, template.vectorizations, template.simplify)
 end
 
 # `prepare_nonallocating` of a prepared kernel. A kernel a bound template

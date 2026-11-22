@@ -375,7 +375,7 @@ for (f, types) in ((_bound_entry, (Plan, Any)), (_bound_hoisted, (_BoundEntry, T
                    (_rebound_table, (Vector{Any}, Vector{Int}, Vector{Recipe})),
                    (_executable_callables, (Vector{Any},)),
                    (_executed_prepared_kernel,
-                    (Any, Tuple, Tuple, Tuple, Tuple, Plan, Expr, Tuple, Type, Any)))
+                    (Any, Tuple, Tuple, Tuple, Tuple, Plan, Expr, Tuple, Type, Any, Bool)))
     precompile(f, types) || error("no $f method for $types")
 end
 for value in (Any, Number, Tuple, AbstractArray)
