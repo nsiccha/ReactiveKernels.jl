@@ -739,6 +739,140 @@ end
     return total
 end
 
+@kernel ls_positions(idx::Vector{Int}, u::Vector{Float64}, f::Vector{Float64},
+                    y::Vector{Float64}, alpha::Vector{Float64}, beta::Vector{Float64},
+                    sigma::Float64) = begin
+    mu = alpha[idx] .+ beta[1] .* u .+ beta[2] .* f
+    lp = plate(y, mu) do yi, mi
+        normal(mi, sigma).logpdf(yi)
+    end
+    total::Float64 = sum(lp)
+    return total
+end
+
+@kernel ls_two_gathered(idx::Vector{Int}, u::Vector{Float64}, f::Vector{Float64},
+                       y::Vector{Float64}, alpha::Vector{Float64}, beta::Vector{Float64},
+                       gamma::Float64, sigma::Float64) = begin
+    mu = alpha[idx] .+ f .* beta[idx] .+ u .* gamma
+    lp = plate(y, mu) do yi, mi
+        normal(mi, sigma).logpdf(yi)
+    end
+    total::Float64 = sum(lp)
+    return total
+end
+
+@kernel ls_rkppl_tuple(idx::Vector{Int}, u::Vector{Float64}, f::Vector{Float64},
+                      y::Vector{Float64}, raw::Vector{Float64}, centre::Float64,
+                      spread::Float64, beta::Float64, gamma::Float64, sigma::Float64) = begin
+    alpha = plate(centre, spread, raw) do centre, spread, raw
+        centre + spread * raw
+    end
+    gathered = ReactiveKernels._readonly_gather(alpha, idx)
+    coefficients = (beta, -gamma)
+    mu = plate(gathered, coefficients[1], f, coefficients[2], u) do gathered, slope, f, other, u
+        gathered + slope * f + other * u
+    end
+    lp = plate(y, mu, sigma) do yi, mi, sigma
+        normal(mi, sigma).logpdf(yi)
+    end
+    total::Float64 = sum(lp)
+    return total
+end
+
+@kernel ls_rkppl_position(idx::Vector{Int}, f::Vector{Float64}, y::Vector{Float64},
+                         theta::Vector{Float64}, raw::Vector{Float64}, sigma::Float64) = begin
+    intercept::AbstractVector{Float64} = view(theta, 1:1)
+    slopes = plate(f, ReactiveKernels._readonly_gather(raw, idx)) do f, value
+        f * value
+    end
+    mu = plate(intercept[1], slopes) do intercept, slopes
+        intercept + slopes
+    end
+    lp = plate(y, mu, sigma) do yi, mi, sigma
+        normal(mi, sigma).logpdf(yi)
+    end
+    total::Float64 = sum(lp)
+    return total
+end
+
+@testset "gathered coefficients with shared scalar projections" begin
+    # Two intercept and slope columns in every observed group, in shuffled order.
+    idx = shuffle(RNG, repeat([2, 4, 7], 100))
+    n = length(idx)
+    subset_rows = idx .!= 4
+    u, f, y = randn(RNG, n), randn(RNG, n), randn(RNG, n)
+    alpha, beta = randn(RNG, 7), randn(RNG, 7)
+    sigma = 0.7
+    for (kernel, bound, live, fit_type) in (
+            (ls_positions, (; idx, u, f, y), (alpha, [0.1, -0.3], sigma), RK._LSMixedStatistics),
+            (ls_two_gathered, (; idx, u, f, y), (alpha, beta, 0.2, sigma), RK._LSMixedBlockStatistics),
+            (ls_rkppl_tuple, (; idx, u, f, y), (alpha, 1.3, 0.5, 0.2, 0.4, sigma), RK._LSMixedStatistics),
+            (ls_rkppl_position, (; idx, f, y), ([1.3], beta, sigma), RK._LSMixedStatistics))
+        cache = PreparationCache()
+        prepared = prepare!(cache, kernel; bound)
+        rows = prepare(kernel; bound, bound_statistics = false)
+        fit = only(v for v in prepared.constants if v isa fit_type)
+        @test fit.usable
+        @test _collapsed(prepared)
+        # Removing one group changes both the row count and the factor sizes.
+        # The same compiled callable accepts the new binding.
+        subset = map(column -> column[subset_rows], bound)
+        rebound = prepare!(cache, kernel; bound = subset)
+        @test rebound.f === prepared.f
+        @test rebound(live...) ≈ prepare(kernel; bound = subset, bound_statistics = false)(live...)
+        empty_kernel = prepare!(cache, kernel; bound = map(empty, bound))
+        empty_value, empty_gradient = _value_gradient(empty_kernel, live...)
+        @test iszero(empty_value)
+        @test all(iszero, empty_gradient)
+        value, grad = _value_gradient(prepared, live...)
+        reference, dref = _value_gradient(rows, live...)
+        @test value ≈ reference rtol = 1e-12
+        @test all(isapprox(a, b; rtol = 1e-10, atol = 1e-12) for (a, b) in zip(grad, dref))
+    end
+    for optimized in (false, true)
+        k = prepare(ls_positions; bound = (; idx, u, f, y), bound_statistics = optimized)
+        @test_throws BoundsError k(alpha, [0.1], sigma)
+    end
+
+    # Check the weighted multi-column projection near a large fitted centre.
+    # The 256-bit reference reads the original rows in their shuffled order.
+    w = 0.5 .+ rand(RNG, n)
+    alpha_shifted = alpha .+ 1e6
+    response = alpha_shifted[idx] .+ f .* beta[idx] .+ 0.2 .* u .+ y
+    fit = RK._ls_statistics_mixed(idx, (ones(n), f), reshape(u, :, 1), response, w)
+    @test fit.usable
+    residual = RK._ls_rss_mixed(fit, (alpha_shifted, beta), (0.2,))
+    reference = setprecision(256) do
+        sum(eachindex(response)) do i
+            mu = big(alpha_shifted[idx[i]]) + big(f[i])*beta[idx[i]] + big(u[i])*0.2
+            ((big(response[i]) - mu) / w[i])^2
+        end
+    end
+    @test residual ≈ reference rtol = 1e-13
+
+    # A finite design can overflow during QR. Binding must still succeed,
+    # including at zero live slopes where every native row is finite.
+    extreme = (; idx, f = fill(floatmax(), n), u, y)
+    k = prepare(ls_two_gathered; bound = extreme)
+    rows = prepare(ls_two_gathered; bound = extreme, bound_statistics = false)
+    @test !only(v for v in k.constants if v isa RK._LSMixedBlockStatistics).usable
+    @test k(alpha, zero(beta), 0.2, sigma) ≈ rows(alpha, zero(beta), 0.2, sigma)
+
+    # A missing within-group slope and a shared column in the span of the
+    # gathered intercepts both require the row evaluation at this binding.
+    for (x, z) in ((ifelse.(idx .== 4, 0.0, f), u), (f, Float64.(idx)))
+        bound = (; idx, f = x, u = z, y)
+        k = prepare(ls_two_gathered; bound)
+        @test !only(v for v in k.constants if v isa RK._LSMixedBlockStatistics).usable
+        rows = prepare(ls_two_gathered; bound, bound_statistics = false)
+        args = (alpha, beta, -2.0, sigma)
+        v, g = _value_gradient(k, args...)
+        vr, gr = _value_gradient(rows, args...)
+        @test v ≈ vr
+        @test all(isapprox.(g, gr))
+    end
+end
+
 @testset "one grouped coefficient and a shared design" begin
     for weighted in (false, true)
         model = weighted ? ls_mixed_weighted : ls_mixed

@@ -159,7 +159,7 @@ struct _LSWeightedStatistics{F}
 end
 struct _LSWeightedBind{S,W} end
 @generated function (::_LSWeightedBind{S,W})(response, args...) where {S,W}
-    missing = _ls_mixed(S) ? :(_ls_mixed_unusable(n)) : :(_ls_unusable(0, 0, Int[], n))
+    missing = _ls_missing_fit(S)
     quote
         data = args
         n = response isa AbstractVector ? length(response) : 0
@@ -173,15 +173,19 @@ struct _LSWeightedBind{S,W} end
 end
 _ls_positive_scale(x) = isfinite(x) && x > 0
 _ls_rss0(fit::_LSStatistics) = fit.rss0
-_ls_rss0(fit::_LSMixedStatistics) = fit.shared.rss0
+_ls_rss0(fit::Union{_LSMixedStatistics,_LSMixedBlockStatistics}) = fit.shared.rss0
 _ls_factor_bound(fit::_LSStatistics) = norm(fit.factor)*sqrt(fit.k)
-_ls_centre_bound(fit) = maximum(abs, fit.hi; init=0.0) + maximum(abs, fit.lo; init=0.0)
+_ls_centre_bound(hi, lo) = maximum(abs, hi; init=0.0) + maximum(abs, lo; init=0.0)
+_ls_centre_bound(fit::_LSStatistics) = _ls_centre_bound(fit.hi, fit.lo)
+_ls_centre_bound(fit::_LSMixedStatistics) = max(_ls_centre_bound(fit.hi, fit.lo), _ls_centre_bound(fit.shared))
+_ls_centre_bound(fit::_LSMixedBlockStatistics) = max(_ls_centre_bound(fit.grouped), _ls_centre_bound(fit.shared))
+_ls_factor_bound(fit::_LSMixedBlockStatistics) = _ls_factor_bound(fit.shared) +
+    _ls_factor_bound(fit.grouped) + sqrt(fit.shared.k) * norm(fit.cross)
 _ls_factor_bound(fit::_LSMixedStatistics) = _ls_factor_bound(fit.shared) +
     norm(fit.norms) + sqrt(fit.shared.k) * norm(fit.cross)
 function _ls_weighted_statistics(fit, scales)
     lo, hi = extrema(scales)
     centre = _ls_centre_bound(fit)
-    fit isa _LSMixedStatistics && (centre = max(centre, _ls_centre_bound(fit.shared)))
     _LSWeightedStatistics(fit, sum(log, scales), lo, hi, _ls_factor_bound(fit), centre)
 end
 
@@ -244,7 +248,7 @@ function _ls_weighted_rewrite(p, plate, total, dataonly, wanted, next_start)
         scale === nothing && continue
         length(scale.terms) == 1 && isempty(scale.offsets) || continue
         (c, shared, mat, group) = only(scale.terms)
-        mat === nothing && group === nothing || continue
+        mat === nothing && group === nothing && shared isa ValueId || continue
         sigma = p.graph.values[shared]
         valtype(sigma) === Float64 || continue
         m = only(setdiff(eachindex(ids), (s, y)))
@@ -279,9 +283,10 @@ function _ls_weighted_rewrite(p, plate, total, dataonly, wanted, next_start)
         any(q -> any(v -> canon_id(p.graph,v.id) in checked, q.outputs), selected) && continue
         any(q -> q.effectful || (q !== plate && q.op isa _AuthoredPlateOp &&
             _authored_plate_sum_recipe(p, q) !== nothing), selected) && continue
-        scalars = Tuple(i for (i, (_, l, matrix, index)) in enumerate(loc.terms) if
+        slot(l) = something(findfirst(==(_ls_read_owner(l)), live))
+        scalars = Tuple(slot(l) for (_, l, matrix, index) in loc.terms if l isa ValueId &&
                         matrix === nothing && index === nothing && valtype(p.graph.values[l]) === Any)
-        product_slots = Int[i + 1 for (i, t) in enumerate(loc.terms) if _ls_has_live_product(t[1].tree)]
+        product_slots = unique!(Int[slot(t[2]) + 1 for t in loc.terms if _ls_has_live_product(t[1].tree)])
         _ls_has_live_product(c.tree) && pushfirst!(product_slots, 1)
         products = Tuple(product_slots)
         factor = _ls_row_factor(isempty(_ls_data_ids(c)),
@@ -455,7 +460,7 @@ _ls_block_rows(k::Int) = k <= 2 ? 5 : k == 3 ? 6 : 64
 _ls_blocks_pay(n::Int, k::Int, blocks::Int) = n >= _ls_block_rows(k) * blocks
 
 _ls_fit(w::_LSWeightedStatistics) = w.fit
-_ls_fit(fit::Union{_LSStatistics,_LSMixedStatistics}) = fit
+_ls_fit(fit::Union{_LSStatistics,_LSMixedStatistics,_LSMixedBlockStatistics}) = fit
 _ls_fit(x) = nothing
 _ls_statistics_cost(fit::_LSStatistics) =
     _LS_ENTRY_COST * fit.blocks * (fit.k * (fit.k + 1) ÷ 2)
@@ -463,6 +468,9 @@ _ls_statistics_cost(fit::_LSMixedStatistics) = _ls_statistics_cost(fit.shared) +
     length(fit.norms) * (_LS_LEVEL_COST + _LS_LEVEL_COLUMN_COST * size(fit.cross, 2))
 _ls_row_terms(fit::_LSStatistics) = fit.k
 _ls_row_terms(fit::_LSMixedStatistics) = fit.shared.k + 1
+_ls_statistics_cost(fit::_LSMixedBlockStatistics) = _ls_statistics_cost(fit.shared) +
+    _ls_statistics_cost(fit.grouped) + _LS_LEVEL_COLUMN_COST * length(fit.cross)
+_ls_row_terms(fit::_LSMixedBlockStatistics) = fit.shared.k + fit.grouped.k
 
 # Whether a binding's statistics arm costs less than its `rows` authored
 # rows. A fit that can never be used (`usable = false`) never does.
