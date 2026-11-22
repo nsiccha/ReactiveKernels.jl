@@ -132,6 +132,46 @@ end
     total::Float64 = sum(lp)
     return total
 end
+# The square of a scaled residual in three more spellings.
+@kernel squared_abs2(y::Vector{Float64}, mu::Vector{Float64}, sigma::Float64) = begin
+    lp = plate(y, mu) do yi, mi
+        -0.5 * abs2((yi - mi) / sigma) - log(sigma)
+    end
+    total::Float64 = sum(lp)
+    return total
+end
+@kernel squared_product(y::Vector{Float64}, mu::Vector{Float64}, sigma::Float64) = begin
+    lp = plate(y, mu) do yi, mi
+        z = (yi - mi) / sigma
+        -0.5 * (z * z) - log(sigma)
+    end
+    total::Float64 = sum(lp)
+    return total
+end
+@kernel squared_inline(y::Vector{Float64}, mu::Vector{Float64}, sigma::Float64) = begin
+    lp = plate(y, mu) do yi, mi
+        -0.5 * (((yi - mi) / sigma) * ((yi - mi) / sigma)) - log(sigma)
+    end
+    total::Float64 = sum(lp)
+    return total
+end
+# Not a square: two different cell values multiplied.
+@kernel cross_product(y::Vector{Float64}, mu::Vector{Float64}, sigma::Float64) = begin
+    lp = plate(y, mu) do yi, mi
+        ((yi - mi) / sigma) * ((yi + mi) / sigma) - log(sigma)
+    end
+    total::Float64 = sum(lp)
+    return total
+end
+# A live scalar location: the residual has a shared part, and the division
+# stays in the cell for every spelling of the square.
+@kernel live_location_abs2(y::Vector{Float64}, mu::Float64, sigma::Float64) = begin
+    lp = plate(y) do yi
+        -0.5 * abs2((yi - mu) / sigma) - log(sigma)
+    end
+    total::Float64 = sum(lp)
+    return total
+end
 # Nothing to take out: a literal factor of the cell's own square, and a scale
 # that is the cell's own.
 @kernel literal_factor(y::Vector{Float64}, mu::Vector{Float64}, sigma::Float64) = begin
@@ -249,6 +289,53 @@ _scalar_gradient(k, y, mu, sigma) = Enzyme.autodiff(Enzyme.Reverse, Enzyme.Const
     end
     # The plate's own loop still calls the branch's parts.
     @test occursin(":condition", _code(prepare(statement_guard)))
+end
+
+@testset "the scale leaves a square however it is written" begin
+    moved(k) = occursin("#factored_factor", _code(k))
+    power = prepare(authored_normal)
+    @test moved(power)
+    for kernel in (squared_abs2, squared_product, squared_inline)
+        k = prepare(kernel)
+        literal = prepare(kernel; simplify = false)
+        @test _factored(k)
+        @test moved(k)
+        @test _loops(k.ast) == 2 * _loops(literal.ast)
+        for sigma in (0.7, 2.0, 1e-3, 3e5)
+            @test k(Y, MU, sigma) ≈ literal(Y, MU, sigma) rtol = 1e-14
+            # `abs2(z)` and `z * z` are `z^2`, to the last bit.
+            @test k(Y, MU, sigma) == power(Y, MU, sigma)
+            g, gl = _gradient(k, Y, MU, sigma), _gradient(literal, Y, MU, sigma)
+            @test g[1] ≈ gl[1] rtol = 1e-13
+            @test g[2] ≈ gl[2] rtol = 1e-13
+            @test g == _gradient(power, Y, MU, sigma)
+        end
+        # Extreme scales and data: the plate's own loop decides each of these.
+        for (y, mu, sigma) in ((Y, MU, 0.0), (Y, MU, Inf), (Y, MU, 1e-160), (Y, MU, 1e160),
+                               ([1.0, 1.0], [1.0, 1.0], 0.0), ([NaN, 1.0], [0.0, 0.0], 0.7),
+                               ([Inf, 1.0], [0.0, 0.0], 0.7), ([1e160, 1.0], [0.0, 0.0], 1e10))
+            v, vl = k(y, mu, sigma), literal(y, mu, sigma)
+            @test _agrees(v, vl; rtol = 1e-14)
+            if isfinite(vl)
+                g, gl = _gradient(k, y, mu, sigma), _gradient(literal, y, mu, sigma)
+                @test all(_agrees.(g[1], gl[1]; rtol = 1e-13))
+                @test _agrees(g[2], gl[2]; rtol = 1e-13)
+            end
+        end
+        @test k(Float64[], Float64[], 0.7) == literal(Float64[], Float64[], 0.7) == 0.0
+    end
+    # A product of two different cell values is not a square, and a residual
+    # with a live scalar location keeps its division: nothing moves.
+    k, literal = prepare(cross_product), prepare(cross_product; simplify = false)
+    @test !moved(k)
+    @test k(Y, MU, 0.7) ≈ literal(Y, MU, 0.7) rtol = 1e-14
+    k, literal = prepare(live_location_abs2), prepare(live_location_abs2; simplify = false)
+    @test _factored(k)
+    @test !moved(k)
+    @test k(Y, 0.2, 0.7) ≈ literal(Y, 0.2, 0.7) rtol = 1e-14
+    g, gl = _scalar_gradient(k, Y, 0.2, 0.7), _scalar_gradient(literal, Y, 0.2, 0.7)
+    @test g[1] ≈ gl[1] rtol = 1e-13
+    @test g[2] ≈ gl[2] rtol = 1e-13
 end
 
 @testset "what a guard leaves unevaluated stays unevaluated" begin

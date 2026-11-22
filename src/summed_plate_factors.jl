@@ -67,7 +67,8 @@
 # the plate's own. It recognises the `@simd` loop of a total-only plate
 # (`_index_run_simd_plate`) whose cell ends in its one running-total update,
 # and reads the cell's statements as terms `a + c * t` through `+`, `-`, `*`,
-# division by a shared value, integer powers and `abs`; any other call that
+# division by a shared value, integer powers, `abs`, `abs2` and a value times
+# itself; any other call that
 # reads the cell is opaque and stays as written. It replaces the loop with
 #
 #     fast = n > 0 && <shared conditions> && total isa Number
@@ -387,6 +388,12 @@ function _spf_callterm(e::Expr, env, ctx::_SPFCtx)
         return _spf_add(terms[1], _spf_neg(terms[2], _spf_call(:-, terms[2].orig)), orig)
     elseif f === Base.:* || f === _native_mul
         cells = findall(!_spf_isshared, terms)
+        if length(terms) == 2 && length(cells) == 2 && terms[1].orig == terms[2].orig &&
+                terms[1].a === nothing && terms[1].c !== nothing
+            # A cell value times itself is its square: `(c * t) * (c * t)`.
+            x = terms[1]
+            return _SPFTerm(nothing, Expr(:call, callee, x.c, x.c), Expr(:call, callee, x.t, x.t), orig)
+        end
         length(cells) == 1 || return _spf_cell(orig)
         k = only(cells)
         shared = Any[t.orig for (j, t) in enumerate(terms) if j != k]
@@ -394,6 +401,11 @@ function _spf_callterm(e::Expr, env, ctx::_SPFCtx)
         return _spf_times(s, terms[k], orig)
     elseif f === Base.:/ && length(terms) == 2 && _spf_isshared(terms[2]) && !_spf_isshared(terms[1])
         return _spf_times(_spf_call(:inv, terms[2].orig), terms[1], orig)
+    # A shared factor passes through an integer power, a magnitude, `abs2` and
+    # a self-product of `c * t`. A term with a shared part of its own (`(x -
+    # mu) / s` with a live scalar `mu`) keeps its division in the cell: moving
+    # the scale past it made the density 2.6 times faster and the ordinary
+    # reverse 38% slower at 2,000 rows (benchmark/near_miss/README.md).
     elseif f === Base.:^ && length(terms) == 2 && args[2] isa Int && !_spf_isshared(terms[1]) &&
             terms[1].a === nothing
         x = terms[1]
@@ -403,6 +415,11 @@ function _spf_callterm(e::Expr, env, ctx::_SPFCtx)
         x = terms[1]
         return _SPFTerm(nothing, x.c === nothing ? nothing : Expr(:call, callee, x.c),
                         Expr(:call, callee, x.t), orig)
+    elseif f === Base.abs2 && length(terms) == 1 && terms[1].a === nothing &&
+            terms[1].c !== nothing
+        # `abs2(c * t) == abs2(c) * abs2(t)`, as the square above.
+        x = terms[1]
+        return _SPFTerm(nothing, Expr(:call, callee, x.c), Expr(:call, callee, x.t), orig)
     end
     _spf_cell(orig)
 end
