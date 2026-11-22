@@ -6961,7 +6961,7 @@ function _lower_with_ops_collecting(p::Plan;
     inline_embedded && native_passes && (body = _lower_cell_arrays_native(body, runtime_recipes))
     # Shared factors and terms leave a summed plate's sum (summed_plate_factors.jl)
     # before index runs group the cells that remain.
-    inline_embedded && native_passes && (body = _lower_summed_plate_factors_native(body, runtime_ops))
+    inline_embedded && native_passes && (body = _lower_summed_plate_factors_native(body, runtime_ops, runtime_recipes))
     # A factored sum of squared residuals over bound data reads its frozen
     # least-squares statistics (bound_statistics.jl).
     inline_embedded && native_passes && (body = _lower_bound_statistics_native(body, runtime_ops))

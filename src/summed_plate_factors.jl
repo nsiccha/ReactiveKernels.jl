@@ -21,7 +21,16 @@
 # location ? 1.0 : scale`) reads a shared condition first. Such a condition is
 # decided once per call: the factored loop assumes the value under which the
 # guard no longer reads the cell, and the plate's own loop runs, unchanged,
-# whenever it does not hold.
+# whenever it does not hold. Where the guard is written does not matter. One
+# that is a cell statement of its own (`scale = s == 0 && x == m ? 1.0 : s`) is
+# lowered as a call of the branch's parts, and is read here through the
+# recipe's source (`_spf_branch_form`); the plate's own loop keeps the call.
+# An eager `ifelse` on a shared condition is decided the same way, for the
+# value that selects its shared operand; the cell still computes the operand
+# it does not use, because `ifelse` evaluates both.
+#
+# A shared condition is assumed only where every cell evaluates it: not in
+# the arm of a branch, nor behind the first operand of another `&&` or `||`.
 #
 # Admission. The factored total is the same real number as the plate's sum.
 # Wherever the plate's value is finite, the factored value and its ordinary
@@ -58,7 +67,8 @@
 # the plate's own. It recognises the `@simd` loop of a total-only plate
 # (`_index_run_simd_plate`) whose cell ends in its one running-total update,
 # and reads the cell's statements as terms `a + c * t` through `+`, `-`, `*`,
-# division by a shared value, integer powers and `abs`; any other call that
+# division by a shared value, integer powers, `abs`, `abs2` and a value times
+# itself; any other call that
 # reads the cell is opaque and stays as written. It replaces the loop with
 #
 #     fast = n > 0 && <shared conditions> && total isa Number
@@ -103,6 +113,9 @@ mutable struct _SPFCtx
     reads::Vector{Pair{Any,Symbol}}  # a cell's read call => its local
     prefix::Symbol
     ops::Any                       # the lowering's callables table
+    recipes::Any                   # its recipes by table position, or `nothing`
+    effects::Vector{Any}           # operands a decided `ifelse` does not use
+    guarded::Int                   # depth inside conditionally evaluated code
 end
 
 _spf_ref(name::Symbol) = GlobalRef(Base, name)
@@ -168,21 +181,27 @@ function _spf_term(e, env::Dict{Symbol,_SPFTerm}, ctx::_SPFCtx)
             # A literal decides the condition as written.
             first.orig isa Bool && return first.orig == (head === :&&) ?
                 _spf_term(e.args[2], env, ctx) : _spf_shared(first.orig)
-            # Decided once per call: the factored cell assumes the value under
-            # which the right side is not read (false for `&&`, true for `||`).
-            value = head === :||
-            push!(ctx.atoms, first.orig => value)
-            return _spf_shared(value)
+            if ctx.guarded == 0
+                # Decided once per call: the factored cell assumes the value
+                # under which the right side is not read (false for `&&`,
+                # true for `||`).
+                value = head === :||
+                push!(ctx.atoms, first.orig => value)
+                return _spf_shared(value)
+            end
         end
-        second = _spf_term(e.args[2], env, ctx)
-        return _spf_cell(Expr(head, first.orig, second.orig))
+        second = _spf_guarded(e.args[2], env, ctx)
+        orig = Expr(head, first.orig, second.orig)
+        return _spf_isshared(first) && _spf_isshared(second) ? _spf_shared(orig) : _spf_cell(orig)
     elseif head === :if
         length(e.args) == 3 || throw(_SPFAbort())
+        decided = _spf_branch_term(e, env, ctx)
+        decided === nothing || return decided
         condition = _spf_term(e.args[1], env, ctx)
         condition.orig === true && return _spf_term(e.args[2], env, ctx)
         condition.orig === false && return _spf_term(e.args[3], env, ctx)
-        yes = _spf_term(e.args[2], env, ctx)
-        no = _spf_term(e.args[3], env, ctx)
+        yes = _spf_guarded(e.args[2], env, ctx)
+        no = _spf_guarded(e.args[3], env, ctx)
         orig = Expr(:if, condition.orig, yes.orig, no.orig)
         return _spf_isshared(condition) && _spf_isshared(yes) && _spf_isshared(no) ?
             _spf_shared(orig) : _spf_cell(orig)
@@ -194,6 +213,105 @@ function _spf_term(e, env::Dict{Symbol,_SPFTerm}, ctx::_SPFCtx)
         return all(_spf_isshared, terms) ? _spf_shared(orig) : _spf_cell(orig)
     end
     throw(_SPFAbort())
+end
+
+# The term of code that a cell evaluates only under a condition (a branch
+# arm, the right side of `&&` or `||`): no shared condition in it is assumed.
+function _spf_guarded(e, env, ctx::_SPFCtx)
+    ctx.guarded += 1
+    try
+        _spf_term(e, env, ctx)
+    finally
+        ctx.guarded -= 1
+    end
+end
+
+# The inline source of a cell's lazy-branch statement, which the plate
+# lowering writes as a call of the branch's parts
+# (`_native_plate_branch_expr`): `if getfield(op, :condition)(…)
+# getfield(op, :then_arm)(…) else getfield(op, :else_arm)(…) end`, with `op`
+# the recipe's table entry and a nested branch arm written the same way over
+# `getfield(op, :then_arm)`. `nothing` for any other `if`, and for a branch
+# whose source does not inline (`_inline_source_form`) or captures a value
+# (the constants table holds captures only for a statement emitted inline).
+function _spf_branch_form(e::Expr, ctx::_SPFCtx)
+    ctx.recipes === nothing && return nothing
+    condition = e.args[1]
+    Meta.isexpr(condition, :call) || return nothing
+    part = condition.args[1]
+    Meta.isexpr(part, :call, 3) && part.args[1] === :getfield &&
+        part.args[3] == QuoteNode(:condition) || return nothing
+    reference = part.args[2]
+    slot = _callable_slot(reference)
+    slot === nothing && return nothing
+    1 <= slot <= min(length(ctx.recipes), length(ctx.ops)) || return nothing
+    recipe = ctx.recipes[slot]
+    recipe isa Recipe && recipe.op isa _KernelSourceOp || return nothing
+    branch = getfield(recipe.op, :f)
+    branch isa _KernelBranch || return nothing
+    # The table holds the branch itself for a spliced cell recipe
+    # (`_recipe_table_entry`), and the operation otherwise.
+    entry = ctx.ops[slot]
+    entry === branch || entry === recipe.op || return nothing
+    call = getfield(branch, :call)
+    call isa _KernelSource && isempty(_source_captures(call)) || return nothing
+    args = Vector{Any}(undef, length(recipe.inputs))
+    _spf_branch_args!(args, e, branch, reference, collect(eachindex(args))) || return nothing
+    all(i -> isassigned(args, i), eachindex(args)) || return nothing
+    form = _inline_source_form(recipe, args, slot)
+    form === nothing ? nothing : first(form)
+end
+
+# Fills `args` with the expressions the branch statement `e` passes at the
+# branch's argument positions; false when `e` is not that statement.
+Base.@nospecializeinfer function _spf_branch_args!(
+        args::Vector{Any}, e, @nospecialize(branch), reference, positions::Vector{Int})
+    Meta.isexpr(e, :if, 3) || return false
+    CI, TI, EI = (typeof(branch)::DataType).parameters
+    for (x, field, indices) in ((e.args[1], :condition, CI), (e.args[2], :then_arm, TI),
+                                (e.args[3], :else_arm, EI))
+        callee = Expr(:call, :getfield, reference, QuoteNode(field))
+        arm = getfield(branch, field)
+        if field !== :condition && arm isa _KernelBranch
+            _spf_branch_args!(args, x, arm, callee, Int[positions[i] for i in indices]) ||
+                return false
+            continue
+        end
+        Meta.isexpr(x, :call) && length(x.args) == length(indices) + 1 &&
+            x.args[1] == callee || return false
+        for (i, a) in zip(indices, @view x.args[2:end])
+            p = positions[i]
+            if isassigned(args, p)
+                args[p] == a || return false
+            else
+                args[p] = a
+            end
+        end
+    end
+    true
+end
+
+# The term of a cell's lazy-branch statement read through its source, or
+# `nothing` to read the statement as written. The source is taken only when
+# it decides a shared condition: otherwise the cell keeps the branch's call,
+# and so does the plate's own loop either way.
+function _spf_branch_term(e::Expr, env, ctx::_SPFCtx)
+    form = _spf_branch_form(e, ctx)
+    form === nothing && return nothing
+    atoms, reads, effects, guarded =
+        length(ctx.atoms), length(ctx.reads), length(ctx.effects), ctx.guarded
+    term = try
+        _spf_term(form, env, ctx)
+    catch err
+        err isa _SPFAbort || rethrow()
+        nothing
+    end
+    term !== nothing && length(ctx.atoms) > atoms && return term
+    resize!(ctx.atoms, atoms)
+    resize!(ctx.reads, reads)
+    resize!(ctx.effects, effects)
+    ctx.guarded = guarded
+    nothing
 end
 
 # `let x = v, …; body end`: the bindings read in order, then the body.
@@ -247,6 +365,17 @@ function _spf_callterm(e::Expr, env, ctx::_SPFCtx)
         slot !== nothing && slot <= length(ctx.ops) && ctx.ops[slot] isa Function &&
             (f = ctx.ops[slot])
     end
+    if f === ifelse && length(terms) == 3 && ctx.guarded == 0 &&
+            _spf_isshared(terms[1]) && !(terms[1].orig isa Bool) &&
+            _spf_isshared(terms[2]) != _spf_isshared(terms[3])
+        # Decided once per call, like a lazy guard: the factored cell assumes
+        # the condition that selects the shared operand. `ifelse` evaluates
+        # both operands, so the cell still computes the other one.
+        value = _spf_isshared(terms[2])
+        push!(ctx.atoms, terms[1].orig => value)
+        push!(ctx.effects, terms[value ? 3 : 2].orig)
+        return terms[value ? 2 : 3]
+    end
     if f === Base.:+
         result = terms[1]
         for k in 2:length(terms)
@@ -259,6 +388,12 @@ function _spf_callterm(e::Expr, env, ctx::_SPFCtx)
         return _spf_add(terms[1], _spf_neg(terms[2], _spf_call(:-, terms[2].orig)), orig)
     elseif f === Base.:* || f === _native_mul
         cells = findall(!_spf_isshared, terms)
+        if length(terms) == 2 && length(cells) == 2 && terms[1].orig == terms[2].orig &&
+                terms[1].a === nothing && terms[1].c !== nothing
+            # A cell value times itself is its square: `(c * t) * (c * t)`.
+            x = terms[1]
+            return _SPFTerm(nothing, Expr(:call, callee, x.c, x.c), Expr(:call, callee, x.t, x.t), orig)
+        end
         length(cells) == 1 || return _spf_cell(orig)
         k = only(cells)
         shared = Any[t.orig for (j, t) in enumerate(terms) if j != k]
@@ -266,6 +401,11 @@ function _spf_callterm(e::Expr, env, ctx::_SPFCtx)
         return _spf_times(s, terms[k], orig)
     elseif f === Base.:/ && length(terms) == 2 && _spf_isshared(terms[2]) && !_spf_isshared(terms[1])
         return _spf_times(_spf_call(:inv, terms[2].orig), terms[1], orig)
+    # A shared factor passes through an integer power, a magnitude, `abs2` and
+    # a self-product of `c * t`. A term with a shared part of its own (`(x -
+    # mu) / s` with a live scalar `mu`) keeps its division in the cell: moving
+    # the scale past it made the density 2.6 times faster and the ordinary
+    # reverse 38% slower at 2,000 rows (benchmark/near_miss/README.md).
     elseif f === Base.:^ && length(terms) == 2 && args[2] isa Int && !_spf_isshared(terms[1]) &&
             terms[1].a === nothing
         x = terms[1]
@@ -275,6 +415,11 @@ function _spf_callterm(e::Expr, env, ctx::_SPFCtx)
         x = terms[1]
         return _SPFTerm(nothing, x.c === nothing ? nothing : Expr(:call, callee, x.c),
                         Expr(:call, callee, x.t), orig)
+    elseif f === Base.abs2 && length(terms) == 1 && terms[1].a === nothing &&
+            terms[1].c !== nothing
+        # `abs2(c * t) == abs2(c) * abs2(t)`, as the square above.
+        x = terms[1]
+        return _SPFTerm(nothing, Expr(:call, callee, x.c), Expr(:call, callee, x.t), orig)
     end
     _spf_cell(orig)
 end
@@ -302,7 +447,7 @@ _spf_names!(out::Set{Symbol}, ex) = ex isa Symbol ? push!(out, ex) :
     ex isa Expr && !(ex.head in (:quote, :inert)) ? (foreach(a -> _spf_names!(out, a), ex.args); out) : out
 
 # The factored cell of a summed plate's cell statements, or `nothing`.
-function _spf_factor(cellbody::Expr, index::Symbol, ops)
+function _spf_factor(cellbody::Expr, index::Symbol, ops, recipes = nothing)
     statements = Any[s for s in cellbody.args if !(s isa LineNumberNode)]
     isempty(statements) && return nothing
     last_statement = statements[end]
@@ -317,15 +462,23 @@ function _spf_factor(cellbody::Expr, index::Symbol, ops)
     percell = _spf_bound!(Set{Symbol}(), cellbody)
     push!(percell, index)
     ctx = _SPFCtx(index, percell, Pair{Any,Bool}[], Pair{Any,Symbol}[],
-                  Symbol(accumulator, _spf_mark()), ops)
+                  Symbol(accumulator, _spf_mark()), ops, recipes, Any[], 0)
     env = Dict{Symbol,_SPFTerm}()
     kept = Pair{Symbol,Any}[]
+    # Operands a decided `ifelse` does not use: every cell still computes them.
+    unused = Set{Symbol}()
     try
         for s in statements[1:end-1]
             Meta.isexpr(s, :(=), 2) && s.args[1] isa Symbol || return nothing
             name = s.args[1]
             name === accumulator && return nothing
             term = _spf_term(s.args[2], env, ctx)
+            for operand in ctx.effects
+                local_name = Symbol(ctx.prefix, "_unused_", length(unused) + 1)
+                push!(unused, local_name)
+                push!(kept, local_name => operand)
+            end
+            empty!(ctx.effects)
             if _spf_isshared(term)
                 env[name] = term
             else
@@ -346,7 +499,7 @@ function _spf_factor(cellbody::Expr, index::Symbol, ops)
     a, c, t = result.a, result.c, result.t
     isempty(ctx.atoms) && !_spf_reads_value(a) && !_spf_reads_value(c) && return nothing
     # The statements the per-cell part reads, in their order.
-    needed = _spf_names!(Set{Symbol}(), t)
+    needed = union!(_spf_names!(Set{Symbol}(), t), unused)
     keep = Pair{Symbol,Any}[]
     for (name, rhs) in reverse(kept)
         name in needed || continue
@@ -381,11 +534,11 @@ function _spf_with_cell(ex::Expr, index::Symbol, statements::Vector{Any})
 end
 
 # The factored form of one plate loop, or `nothing`.
-function _spf_plate(ex::Expr, ops)
+function _spf_plate(ex::Expr, ops, recipes = nothing)
     plate = _index_run_simd_plate(ex)
     plate === nothing && return nothing
     axes, index, cellbody = plate
-    factored = _spf_factor(cellbody, index, ops)
+    factored = _spf_factor(cellbody, index, ops, recipes)
     factored === nothing && return nothing
     (; accumulator, a, c, t, atoms, prefix) = factored
     fast, partial, count, term, total, factor = (Symbol(prefix, s) for s in
@@ -459,14 +612,14 @@ _spf_produced(ex::Expr) = ex.head === :block && any(ex.args) do a
     Meta.isexpr(a, :(=), 2) && a.args[1] isa Symbol && endswith(String(a.args[1]), _spf_mark() * "_count")
 end
 
-function _lower_summed_plate_factors_native(body::Expr, ops)
+function _lower_summed_plate_factors_native(body::Expr, ops, recipes = nothing)
     _simplify() && !_footprint_recording() || return body
     _index_run_replace(body) do ex
         # A loop this pass already rewrote keeps its own loop in the fallback:
         # a fresh node stops the descent, so the pass is idempotent.
         _spf_produced(ex) && return Expr(ex.head, ex.args...)
         ex.head === :let || return ex
-        replacement = _spf_plate(ex, ops)
+        replacement = _spf_plate(ex, ops, recipes)
         replacement === nothing ? ex : replacement
     end
 end

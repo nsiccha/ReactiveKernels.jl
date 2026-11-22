@@ -379,6 +379,61 @@ sets the mean to `exp.(eta)`. In `D3s`, `exp.(eta)` supplies the scale directly.
 The Laplace probes `D14` and `D14n` and Logistic probes `D15` and `D15n`
 compare an inline log scale with the same scale in a named definition.
 
+## Sibling spellings of an authored Normal cell
+
+Run `julia --project=<env> benchmark/near_miss/summed_terms.jl [rows]` for
+sibling spellings of one authored Normal cell,
+`-0.5 * ((x - mu) / s)^2 - log(s)` with a live scalar location and scale,
+beside hand-written loops. Three of them guard a zero scale: as a cell
+statement of its own (`scale = s == 0 && x == mu ? 1.0 : s`), with the shared
+condition nested outside (`s == 0 ? (x == mu ? 1.0 : s) : s`), and with an
+eager `ifelse`. The summed-plate factor pass decided such a guard once per
+call only where it was written inside an expression or nested. It now reads
+a guard statement through its recipe's source and decides `ifelse` on a
+shared condition the same way.
+
+Nanoseconds for 2,000 rows on gordito, Julia 1.10.12 with ordinary Enzyme
+reverse mode, one thread, the fastest sample of each call, density / value and
+gradient. Before is `f840c0d38`; each column is one process, on a host at a
+load of about 60 on 32 logical CPUs.
+
+| Cell | Before | Guards read |
+| --- | ---: | ---: |
+| `((x - mu) / s)^2` | 208 / 707 | 198 / 649 |
+| `abs2((x - mu) / s)` | 199 / 669 | 207 / 684 |
+| `z * z` | 199 / 677 | 199 / 687 |
+| `normlogpdf` form | 208 / 689 | 198 / 656 |
+| Guard statement with `&&` | 8,310 / 12,890 | 198 / 667 |
+| Nested guard | 208 / 708 | 197 / 661 |
+| Eager `ifelse` guard | 9,345 / 13,475 | 199 / 652 |
+| Hand-written row loop | 7,985 / 9,650 | 8,190 / 9,770 |
+| Hand-written loop with the scale outside | 63 / 435 | 64 / 449 |
+
+The first four rows and the nested guard have the same emitted program before
+and after. The hand-written row loop takes the logarithm in every row.
+
+For a location that is per-cell data the pass moved the scale out of `z^2`
+already. Written as `abs2(z)` or `z * z` the same cell took 203 / 668 and
+201 / 661 ns; both now read as the square and take 64 / 266 and 64 / 259 ns.
+
+The last row of the table is the remaining distance: with a live scalar
+location the residual has a shared part, and the pass keeps the division by
+the scale in the cell. Three ways to take it out were measured and are not
+in the pass. Moving the scale out with that path's checks on the loop's sum
+brought the density to 80 ns and slowed the value-and-gradient call to about
+1,010 ns. Multiplying each row by a hoisted reciprocal gave 81 / 220 ns in a
+hand-written loop, but the reciprocal's adjoint in an ordinary reverse is the
+scale squared times the scale's derivative and overflows where the derivative
+is finite (a residual of 1e160 at a scale of 1e10). Scaling the cells by an
+exact power of two just above the scale and applying the remaining ratio once
+gave 74 / 313 ns in the pass and is exact at those extremes. With it one
+benchmark port's value-and-gradient call took 40 instead of 31 microseconds
+in every ordinary process: the port's large likelihood loop, which the
+change does not touch and whose instructions stay the same, runs slower once
+the code of the small prior plates after it changes. The cause lies in where
+the compiled code and its stack slots land and was not found, so this form
+is kept on a branch.
+
 ## Plate reductions
 
 Family F binds the same five-valued covariate for each RK reduction and

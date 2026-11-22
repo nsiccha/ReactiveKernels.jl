@@ -65,6 +65,113 @@ end
     total::Float64 = sum(lp)
     return total
 end
+# One guard on a shared scale, written four ways: as a statement of its own,
+# inside the density, with `||`, and as an eager selection.
+@kernel statement_guard(y::Vector{Float64}, mu::Float64, sigma::Float64) = begin
+    lp = plate(y) do yi
+        scale = sigma == 0 && yi == mu ? 1.0 : sigma
+        -0.5 * ((yi - mu) / scale)^2 - log(scale)
+    end
+    total::Float64 = sum(lp)
+    return total
+end
+@kernel inline_guard(y::Vector{Float64}, mu::Float64, sigma::Float64) = begin
+    lp = plate(y) do yi
+        -0.5 * ((yi - mu) / (sigma == 0 && yi == mu ? 1.0 : sigma))^2 -
+            log(sigma == 0 && yi == mu ? 1.0 : sigma)
+    end
+    total::Float64 = sum(lp)
+    return total
+end
+@kernel or_guard(y::Vector{Float64}, mu::Float64, sigma::Float64) = begin
+    lp = plate(y) do yi
+        scale = sigma == 0 || yi == mu ? 1.0 : sigma
+        -0.5 * ((yi - mu) / scale)^2 - log(scale)
+    end
+    total::Float64 = sum(lp)
+    return total
+end
+@kernel eager_guard(y::Vector{Float64}, mu::Float64, sigma::Float64) = begin
+    lp = plate(y) do yi
+        scale = ifelse(sigma == 0, ifelse(yi == mu, 1.0, sigma), sigma)
+        -0.5 * ((yi - mu) / scale)^2 - log(scale)
+    end
+    total::Float64 = sum(lp)
+    return total
+end
+# The operand `ifelse` does not use throws for a negative cell in every call.
+@kernel eager_unused(y::Vector{Float64}, mu::Float64, sigma::Float64) = begin
+    lp = plate(y) do yi
+        scale = ifelse(sigma == 0, sqrt(yi), sigma)
+        (yi - mu) / scale
+    end
+    total::Float64 = sum(lp)
+    return total
+end
+# The lazy right side throws for a negative cell, and only at a zero scale.
+@kernel lazy_unreached(y::Vector{Float64}, mu::Float64, sigma::Float64) = begin
+    lp = plate(y) do yi
+        scale = sigma == 0 && sqrt(yi) > mu ? mu : sigma
+        (yi - mu) / scale
+    end
+    total::Float64 = sum(lp)
+    return total
+end
+# A shared condition only some cells reach: it throws for a negative scale.
+@kernel reached_condition(y::Vector{Float64}, mu::Float64, sigma::Float64) = begin
+    lp = plate(y) do yi
+        0.0 + (yi > mu && (sqrt(sigma) > 1.0 && yi < 3.0) ? yi * sigma : yi)
+    end
+    total::Float64 = sum(lp)
+    return total
+end
+@kernel reached_arm(y::Vector{Float64}, mu::Float64, sigma::Float64) = begin
+    lp = plate(y) do yi
+        0.0 + (yi > mu ? ifelse(sqrt(sigma) > 1.0, yi * sigma, 2.0) : yi)
+    end
+    total::Float64 = sum(lp)
+    return total
+end
+# The square of a scaled residual in three more spellings.
+@kernel squared_abs2(y::Vector{Float64}, mu::Vector{Float64}, sigma::Float64) = begin
+    lp = plate(y, mu) do yi, mi
+        -0.5 * abs2((yi - mi) / sigma) - log(sigma)
+    end
+    total::Float64 = sum(lp)
+    return total
+end
+@kernel squared_product(y::Vector{Float64}, mu::Vector{Float64}, sigma::Float64) = begin
+    lp = plate(y, mu) do yi, mi
+        z = (yi - mi) / sigma
+        -0.5 * (z * z) - log(sigma)
+    end
+    total::Float64 = sum(lp)
+    return total
+end
+@kernel squared_inline(y::Vector{Float64}, mu::Vector{Float64}, sigma::Float64) = begin
+    lp = plate(y, mu) do yi, mi
+        -0.5 * (((yi - mi) / sigma) * ((yi - mi) / sigma)) - log(sigma)
+    end
+    total::Float64 = sum(lp)
+    return total
+end
+# Not a square: two different cell values multiplied.
+@kernel cross_product(y::Vector{Float64}, mu::Vector{Float64}, sigma::Float64) = begin
+    lp = plate(y, mu) do yi, mi
+        ((yi - mi) / sigma) * ((yi + mi) / sigma) - log(sigma)
+    end
+    total::Float64 = sum(lp)
+    return total
+end
+# A live scalar location: the residual has a shared part, and the division
+# stays in the cell for every spelling of the square.
+@kernel live_location_abs2(y::Vector{Float64}, mu::Float64, sigma::Float64) = begin
+    lp = plate(y) do yi
+        -0.5 * abs2((yi - mu) / sigma) - log(sigma)
+    end
+    total::Float64 = sum(lp)
+    return total
+end
 # Nothing to take out: a literal factor of the cell's own square, and a scale
 # that is the cell's own.
 @kernel literal_factor(y::Vector{Float64}, mu::Vector{Float64}, sigma::Float64) = begin
@@ -144,6 +251,128 @@ const MU = [0.1, 0.0, 0.9, 2.0, -0.5, 0.7, -0.3]
     @test occursin(r"factored_term\" = \(var\"[^\"]*factored_read_1\" - var\"[^\"]*factored_read_2\"\) \^ 2", code)
 end
 
+# The ordinary reverse gradient in a scalar `mu` and `sigma`.
+_scalar_gradient(k, y, mu, sigma) = Enzyme.autodiff(Enzyme.Reverse, Enzyme.Const(k),
+    Enzyme.Active, Enzyme.Const(y), Enzyme.Active(mu), Enzyme.Active(sigma))[1][2:3]
+
+@testset "a shared guard is decided once wherever it is written" begin
+    for kernel in (statement_guard, inline_guard, or_guard, eager_guard)
+        k = prepare(kernel)
+        literal = prepare(kernel; simplify = false)
+        @test _factored(k)
+        @test !_factored(literal)
+        @test _loops(k.ast) == 2 * _loops(literal.ast)
+        for (y, mu, sigma) in ((Y, 0.2, 0.7), (Y, 0.2, 2.0), (Y, 0.3, 0.0), (Y, 5.0, 0.0),
+                               ([0.3, 0.3], 0.3, 0.0), ([0.3], 0.3, 0.7), (Y, 0.2, Inf),
+                               (Y, 0.2, 1e-200), ([1e200, 0.0], 0.2, 0.7), (Y, 0.2, NaN))
+            v, vl = k(y, mu, sigma), literal(y, mu, sigma)
+            @test _agrees(v, vl; rtol = 1e-14)
+            if isfinite(vl)
+                g, gl = _scalar_gradient(k, y, mu, sigma), _scalar_gradient(literal, y, mu, sigma)
+                @test _agrees(g[1], gl[1]; rtol = 1e-13)
+                @test _agrees(g[2], gl[2]; rtol = 1e-13)
+            end
+        end
+        for sigma in (0.7, 0.0, -0.7)
+            @test k(Float64[], 0.2, sigma) == literal(Float64[], 0.2, sigma) == 0.0
+        end
+        # A negative scale reaches the logarithm in the first cell of both.
+        @test_throws DomainError k(Y, 0.2, -0.7)
+        @test_throws DomainError literal(Y, 0.2, -0.7)
+    end
+    # The statement and the inline spelling are one factored cell: the square
+    # of the scaled residual, with the logarithm taken once.
+    for kernel in (statement_guard, eager_guard, inline_guard)
+        code = _code(prepare(kernel))
+        @test occursin(r"factored_count\" \* -\(", code)
+        @test count("factored_term\" = ", code) == 1
+    end
+    # The plate's own loop still calls the branch's parts.
+    @test occursin(":condition", _code(prepare(statement_guard)))
+end
+
+@testset "the scale leaves a square however it is written" begin
+    moved(k) = occursin("#factored_factor", _code(k))
+    power = prepare(authored_normal)
+    @test moved(power)
+    for kernel in (squared_abs2, squared_product, squared_inline)
+        k = prepare(kernel)
+        literal = prepare(kernel; simplify = false)
+        @test _factored(k)
+        @test moved(k)
+        @test _loops(k.ast) == 2 * _loops(literal.ast)
+        for sigma in (0.7, 2.0, 1e-3, 3e5)
+            @test k(Y, MU, sigma) ≈ literal(Y, MU, sigma) rtol = 1e-14
+            # `abs2(z)` and `z * z` are `z^2`, to the last bit.
+            @test k(Y, MU, sigma) == power(Y, MU, sigma)
+            g, gl = _gradient(k, Y, MU, sigma), _gradient(literal, Y, MU, sigma)
+            @test g[1] ≈ gl[1] rtol = 1e-13
+            @test g[2] ≈ gl[2] rtol = 1e-13
+            @test g == _gradient(power, Y, MU, sigma)
+        end
+        # Extreme scales and data: the plate's own loop decides each of these.
+        for (y, mu, sigma) in ((Y, MU, 0.0), (Y, MU, Inf), (Y, MU, 1e-160), (Y, MU, 1e160),
+                               ([1.0, 1.0], [1.0, 1.0], 0.0), ([NaN, 1.0], [0.0, 0.0], 0.7),
+                               ([Inf, 1.0], [0.0, 0.0], 0.7), ([1e160, 1.0], [0.0, 0.0], 1e10))
+            v, vl = k(y, mu, sigma), literal(y, mu, sigma)
+            @test _agrees(v, vl; rtol = 1e-14)
+            if isfinite(vl)
+                g, gl = _gradient(k, y, mu, sigma), _gradient(literal, y, mu, sigma)
+                @test all(_agrees.(g[1], gl[1]; rtol = 1e-13))
+                @test _agrees(g[2], gl[2]; rtol = 1e-13)
+            end
+        end
+        @test k(Float64[], Float64[], 0.7) == literal(Float64[], Float64[], 0.7) == 0.0
+    end
+    # A product of two different cell values is not a square, and a residual
+    # with a live scalar location keeps its division: nothing moves.
+    k, literal = prepare(cross_product), prepare(cross_product; simplify = false)
+    @test !moved(k)
+    @test k(Y, MU, 0.7) ≈ literal(Y, MU, 0.7) rtol = 1e-14
+    k, literal = prepare(live_location_abs2), prepare(live_location_abs2; simplify = false)
+    @test _factored(k)
+    @test !moved(k)
+    @test k(Y, 0.2, 0.7) ≈ literal(Y, 0.2, 0.7) rtol = 1e-14
+    g, gl = _scalar_gradient(k, Y, 0.2, 0.7), _scalar_gradient(literal, Y, 0.2, 0.7)
+    @test g[1] ≈ gl[1] rtol = 1e-13
+    @test g[2] ≈ gl[2] rtol = 1e-13
+end
+
+@testset "what a guard leaves unevaluated stays unevaluated" begin
+    # `ifelse` evaluates the operand it does not select, so the factored cell
+    # does too: a negative cell throws at every scale.
+    k, literal = prepare(eager_unused), prepare(eager_unused; simplify = false)
+    @test _factored(k)
+    @test k([1.0, 4.0], 0.2, 0.7) ≈ literal([1.0, 4.0], 0.2, 0.7) rtol = 1e-14
+    @test k([1.0, 4.0], 0.2, 0.0) ≈ literal([1.0, 4.0], 0.2, 0.0) rtol = 1e-14
+    for sigma in (0.7, 0.0)
+        @test_throws DomainError k([-1.0, 4.0], 0.2, sigma)
+        @test_throws DomainError literal([-1.0, 4.0], 0.2, sigma)
+    end
+    @test k(Float64[], 0.2, 0.7) == 0.0
+    # A lazy right side is not: a negative cell throws at a zero scale only.
+    k, literal = prepare(lazy_unreached), prepare(lazy_unreached; simplify = false)
+    @test _factored(k)
+    @test k([-1.0, 4.0], 0.2, 0.7) ≈ literal([-1.0, 4.0], 0.2, 0.7) rtol = 1e-14
+    @test_throws DomainError k([-1.0, 4.0], 0.2, 0.0)
+    @test_throws DomainError literal([-1.0, 4.0], 0.2, 0.0)
+    # A shared condition behind a cell's own condition is evaluated by the
+    # cells that reach it, and by no call whose cells do not.
+    for kernel in (reached_condition, reached_arm)
+        k, literal = prepare(kernel), prepare(kernel; simplify = false)
+        @test k([0.1, 0.5], 2.0, -1.0) == literal([0.1, 0.5], 2.0, -1.0) ≈ 0.6
+        @test k(Float64[], 2.0, -1.0) == 0.0
+        @test_throws DomainError k([0.1, 2.5], 2.0, -1.0)
+        @test_throws DomainError literal([0.1, 2.5], 2.0, -1.0)
+        for sigma in (0.5, 4.0)
+            @test k([0.1, 2.5, 3.5], 2.0, sigma) ≈ literal([0.1, 2.5, 3.5], 2.0, sigma) rtol = 1e-14
+            g = _scalar_gradient(k, [0.1, 2.5, 3.5], 2.0, sigma)
+            gl = _scalar_gradient(literal, [0.1, 2.5, 3.5], 2.0, sigma)
+            @test _agrees(g[2], gl[2]; rtol = 1e-13)
+        end
+    end
+end
+
 @testset "direct reads and broadcast extrusion both factor" begin
     k = prepare(scalar_location_normal)
     literal = prepare(scalar_location_normal; simplify = false)
@@ -221,6 +450,28 @@ end
     ad = prepare_ad(k, AutoEnzyme(; mode = Enzyme.Reverse), Y, MU, 0.7;
         active = (:mu, :sigma), native_forward_batch = false)
     @test isempty(ad_call_findings(ad, Y, MU, 0.7))
+    # The cells whose guard or eager selection the pass reads: the factored
+    # program and its ordinary reverse stay concrete, on the factored path
+    # and on the plate's own (a zero scale), with the operand an `ifelse`
+    # does not use kept as a local.
+    positive = abs.(Y) .+ 0.1
+    for kernel in (statement_guard, or_guard, eager_guard, eager_unused, lazy_unreached)
+        k = prepare(kernel)
+        @test _factored(k)
+        @test isempty(findings(k, (Vector{Float64}, Float64, Float64)))
+        ad = prepare_ad(k, AutoEnzyme(; mode = Enzyme.Reverse), positive, 0.2, 0.7;
+            active = (:mu, :sigma), native_forward_batch = false)
+        @test isempty(ad_call_findings(ad, positive, 0.2, 0.7))
+        @test isempty(ad_call_findings(ad, positive, 0.2, 0.0))
+    end
+    @test occursin("_unused_1", _code(prepare(eager_guard)))
+    for kernel in (squared_abs2, squared_product)
+        k = prepare(kernel)
+        @test isempty(findings(k, (Vector{Float64}, Vector{Float64}, Float64)))
+        ad = prepare_ad(k, AutoEnzyme(; mode = Enzyme.Reverse), Y, MU, 0.7;
+            active = (:mu, :sigma), native_forward_batch = false)
+        @test isempty(ad_call_findings(ad, Y, MU, 0.7))
+    end
 end
 
 @testset "the opt-in plate reverse keeps the factored sum" begin
