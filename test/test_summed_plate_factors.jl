@@ -450,6 +450,28 @@ end
     ad = prepare_ad(k, AutoEnzyme(; mode = Enzyme.Reverse), Y, MU, 0.7;
         active = (:mu, :sigma), native_forward_batch = false)
     @test isempty(ad_call_findings(ad, Y, MU, 0.7))
+    # The cells whose guard or eager selection the pass reads: the factored
+    # program and its ordinary reverse stay concrete, on the factored path
+    # and on the plate's own (a zero scale), with the operand an `ifelse`
+    # does not use kept as a local.
+    positive = abs.(Y) .+ 0.1
+    for kernel in (statement_guard, or_guard, eager_guard, eager_unused, lazy_unreached)
+        k = prepare(kernel)
+        @test _factored(k)
+        @test isempty(findings(k, (Vector{Float64}, Float64, Float64)))
+        ad = prepare_ad(k, AutoEnzyme(; mode = Enzyme.Reverse), positive, 0.2, 0.7;
+            active = (:mu, :sigma), native_forward_batch = false)
+        @test isempty(ad_call_findings(ad, positive, 0.2, 0.7))
+        @test isempty(ad_call_findings(ad, positive, 0.2, 0.0))
+    end
+    @test occursin("_unused_1", _code(prepare(eager_guard)))
+    for kernel in (squared_abs2, squared_product)
+        k = prepare(kernel)
+        @test isempty(findings(k, (Vector{Float64}, Vector{Float64}, Float64)))
+        ad = prepare_ad(k, AutoEnzyme(; mode = Enzyme.Reverse), Y, MU, 0.7;
+            active = (:mu, :sigma), native_forward_batch = false)
+        @test isempty(ad_call_findings(ad, Y, MU, 0.7))
+    end
 end
 
 @testset "the opt-in plate reverse keeps the factored sum" begin
