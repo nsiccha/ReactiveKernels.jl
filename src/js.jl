@@ -2722,7 +2722,8 @@ function _js_plan_body!(fn::_JsFn, p::Plan, values::Dict{ValueId,Any}; checks = 
             # bound data: known while translating, emitted where read at run time
             _js_bound(mod, op.value, hint), typeof(op.value)
         elseif op isa _KernelSourceOp
-            _js_inline!(fn, getfield(op, :f), inputs, hint)
+            stable = _simplify() ? _stable_recipe_op(recipe) : op
+            _js_inline!(fn, stable === op ? getfield(op, :f) : stable, inputs, hint)
         elseif op isa _AuthoredPlateOp
             _js_plate!(fn, op, inputs, hint)
         elseif op isa _AuthoredScanOp
