@@ -149,12 +149,13 @@ v_logscale = logscale_kernel(x, location, log_scale)
 v_both     = both_kernel(x, location, scale, log_scale)
 @assert v_scale ≈ v_logscale ≈ v_both
 
-# The plan differs by route: supplying scale computes log_scale, supplying
-# log_scale computes scale, supplying both recomputes and validates neither.
+# The plan differs by route: supplying scale computes log_scale; supplying
+# log_scale standardizes with it directly, so no scale is computed; supplying
+# both recomputes and validates neither.
 recipe_outputs(k) = [only(r.outputs).name for r in k.plan.recipes]
 @assert :log_scale in recipe_outputs(scale_kernel)
 @assert !(:scale in recipe_outputs(scale_kernel))
-@assert :scale in recipe_outputs(logscale_kernel)
+@assert !(:scale in recipe_outputs(logscale_kernel))
 @assert !(:log_scale in recipe_outputs(logscale_kernel))
 @assert !(:scale in recipe_outputs(both_kernel))
 @assert !(:log_scale in recipe_outputs(both_kernel))
@@ -174,8 +175,9 @@ joint_kernel = prepare(joint)
 location = -0.2; scale = 1.3; x = 0.4
 lp, c = joint_kernel(x, location, scale)
 
-# Both endpoints reuse ONE standardized node (structural CSE), not two.
-@assert count(r -> only(r.outputs).name === :standardized, plan(joint).recipes) == 1
+# Both endpoints reuse ONE standardized node (structural CSE), not two. The
+# law states that value once per scale coordinate, as the endpoint's `z`.
+@assert count(r -> only(r.outputs).name === :standardized__z, plan(joint).recipes) == 1
 
 docs_example = (; name = :normal_extract_joint,
     origin = "extract logpdf and cdf together; the standardized residual is shared (build executed)",

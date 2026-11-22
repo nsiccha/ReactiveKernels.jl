@@ -124,7 +124,7 @@ function _law_statement(r::LikelihoodSpec, stmts::Vector{Expr})
     response isa Symbol || return nothing
     endpoint = _endpoint_density(final, response, r.evidence.kind)
     endpoint === nothing && return nothing
-    fields = _law_fields(endpoint)
+    fields = _predictive_fields(endpoint)
     fields === nothing && return nothing
     ev = r.evidence
     if ev.kind !== :none

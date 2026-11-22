@@ -20,6 +20,10 @@ end
         @test isapprox(density(x,shape,1.2),
             Distributions.logpdf(Distributions.Gamma(shape,1/1.2),x);nans=true)
     end
+    for parameter in (:mu, :scale)
+        from_value = prepare(extract(DKS.gamma; have = (:x, :shape, parameter), want = :logpdf))
+        @test from_value(0.7, 2.0, -1.0) == -Inf
+    end
     xs = [0.1,0.5,3.0]
     saved = copy(xs)
     f = prepare(gamma_events;bound=(;xs))

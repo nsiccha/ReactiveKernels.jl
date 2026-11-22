@@ -187,8 +187,9 @@ _names_identity_recipes(spec) =
         @test occursin(r"lp_s = let var\"#[^\"]+#op\d+\" = s, var\"#[^\"]+#op\d+\" = var\"lp_s\.log_scale\", var\"#[^\"]+#op\d+\" = var\"lp_s\.scale\"", text)
         @test occursin("var\"lp_t.x\" = ", text)
         # A bound child endpoint's scoped port reads its own value, not
-        # `var"standard.z"`.
-        @test occursin("var\"lp_m.standardized\" = ", text)
+        # `var"standard.z"`. The law states that value once per scale
+        # coordinate, so it is the endpoint's `z`.
+        @test occursin("var\"lp_m.standardized__z\" = ", text)
         @test occursin("var\"lp_m.standard.logpdf\" = ", text)
         @test !occursin("standard.z", text)
         parsed = Meta.parseall(text)
