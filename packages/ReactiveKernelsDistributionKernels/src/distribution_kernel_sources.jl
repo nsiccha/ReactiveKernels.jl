@@ -1278,24 +1278,26 @@ end
 # support guard is a LAZY branch, so nothing is evaluated on an invalid
 # side (CONTRIBUTING.md). No cdf/quantile (discrete inversion);
 # only `logpdf` is exposed (the NB2 precedent).
-# The factor depending on the log shape includes r*log(p). It can stay
-# finite after exp(log_r) overflows. The caller supplies a supported count
-# and leaves the ordinary count normalizer outside this calculation.
-ReactiveKernels.@_record_source @inline function _nb_tail_mass(log_r, log_p, y)
-    if log_r > _LOG_MAX_FLOAT - log(_LOG_MAX_FLOAT)
-        # The rising factorial tends to r^y. Even if r overflows, r*log(p)
-        # can still be recovered from its log magnitude.
-        return y * log_r - exp(log_r + log(-log_p))
+# At this shape every representable Int count has a negligible correction
+# to y*log(r). Recover r*log(p) from its log magnitude before r overflows.
+const _NB_LARGE_LOG_SHAPE = _LOG_MAX_FLOAT - log(_LOG_MAX_FLOAT)
+
+# Keeping the leading log factor permits a finite mass and derivative even
+# when a positive shape rounds to zero in natural coordinates.
+ReactiveKernels.@_record_source @inline function _nb1_log_shape_mass(log_r, log_p, observed)
+    if log_r <= _NB_LARGE_LOG_SHAPE
+        shape = exp(min(log_r, _NB_LARGE_LOG_SHAPE))
+        rising = observed == 0 ? 0.0 : log_r + logrising(1.0 + shape, observed - 1)
+        return rising + shape * log_p
     end
-    r = exp(min(log_r, _LOG_MAX_FLOAT))
-    y == 0 && return r * log_p
-    # logGamma(1 + r) - log_r retains the denominator at subnormal shapes.
-    return (loggamma(y + r) - loggamma(1 + r)) + log_r + r * log_p
+    log_penalty = log_r + log(-log_p)
+    return log_penalty > _LOG_MAX_FLOAT ? -Inf :
+        observed * log_r - exp(min(log_penalty, _LOG_MAX_FLOAT))
 end
 
 const NEGATIVE_BINOMIAL_KERNEL_SOURCE = raw"""
 using ReactiveKernelsDistributionKernels.DistributionKernelSources: loggamma, logrising,
-    _LOG_MAX_FLOAT, _MIN_NORMAL_SHAPE, _nb_tail_mass
+    _nb1_log_shape_mass
 using LogExpFunctions: log1p
 
 using SpecialFunctions: beta_inc
@@ -1304,21 +1306,16 @@ using SpecialFunctions: beta_inc
     log_r::Float64 = r > 0 ? log(r) : -Inf
     r::Float64 = exp(log_r)
     logpdf(observed::Int)::Float64 = begin
-        y::Float64 = float(observed)
-        lp::Float64 = (observed >= 0) & (r > 0) & (p > 0) & (p < 1) ?
-            loggamma(y + r) - loggamma(r) - loggamma(y + 1.0) +
-                r * log(p) + y * log1p(-p) : -Inf
-        lp::Float64 = if !((observed >= 0) & isfinite(log_r) & (p > 0) & (p < 1))
-            -Inf
-        elseif log(_MIN_NORMAL_SHAPE) <= log_r && log_r <= _LOG_MAX_FLOAT - log(_LOG_MAX_FLOAT)
-            shape = exp(min(log_r, _LOG_MAX_FLOAT))
-            logrising(shape, y) + shape * log(p) - loggamma(y + 1.0) + y * log1p(-p)
-        elseif observed == 0
-            _nb_tail_mass(log_r, log(p), 0.0)
-        else
-            _nb_tail_mass(log_r, log(p), y) - loggamma(y + 1.0) + y * log1p(-p)
-        end
-        lp
+        valid_p::Bool = (p > 0) & (p < 1)
+        supported::Bool = (observed >= 0) & valid_p
+        log_p::Float64 = valid_p ? log(p) : 0.0
+        offset::Float64 = supported ?
+            observed * log1p(-p) - loggamma(float(observed) + 1.0) : -Inf
+        mass::Float64 = supported & (r > 0) ?
+            logrising(r, observed) + r * log_p : -Inf
+        mass::Float64 = supported & isfinite(log_r) ?
+            _nb1_log_shape_mass(log_r, log_p, observed) : -Inf
+        mass + offset
     end
     cdf(observed::Int)::Float64 = observed < 0 ? 0.0 :
         first(beta_inc(r, observed + 1.0, p))
