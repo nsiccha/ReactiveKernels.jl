@@ -55,8 +55,11 @@ end
         linked_check(:(NegativeBinomial2.(exp.(a .+ x), 1.0)), [0, 2], eta,
             (t, y) -> y * t - (1 + y) * log1p(exp(t)))
     end
-    linked_check(:(NegativeBinomial.(exp.(a .+ x), 0.5)), [0, 1], -800.0,
-        (t, y) -> (y == 0 ? 0 : t) - (exp(t) + y) * log(big(2)))
+    for eta in (-800.0, 0.0)
+        linked_check(:(NegativeBinomial.(exp.(a .+ x), 0.5)), [0, 1, 6], eta,
+            (t, y) -> sum(j -> log(exp(t) + j), 0:(y - 1); init=zero(t)) -
+                log(factorial(big(y))) - (exp(t) + y) * log(big(2)))
+    end
     p = prevfloat(1.0)
     for eta in (708.0, 720.0)
         linked_check(:(NegativeBinomial.(exp.(a .+ x), $p)), [0, 1], eta,
@@ -142,12 +145,29 @@ end
     @test Base.invokelatest(prepare_query(built, fit, :observations), u).y.scale ≈ scales
 end
 
-@testset "NB1 retains one count at a large log shape" begin
+@testset "NB1 uses the supplied shape coordinate" begin
+    for (given, other) in ((:log_r, :r), (:r, :log_r))
+        spec = extract(DK.negative_binomial; have = (given, :p, :observed), want = :logpdf)
+        selected = plan(spec)
+        @test !haskey(selected.producer, canon_id(selected.graph, spec.ports[other].id))
+    end
     lp = prepare(extract(DK.negative_binomial; have = (:log_r, :p, :observed), want = :logpdf))
     log_r, p = 40.0, prevfloat(1.0)
     # For one count the rising factorial is exactly r, even when r + 1 rounds to r.
     expected = log_r + exp(log_r) * log(p) + log1p(-p)
     @test lp(log_r, p, 1) ≈ expected
+    # At this shape, subtracting log-gammas loses the entire count term.
+    n = 71
+    value, slope = setprecision(BigFloat, 256) do
+        shape, prob = exp(BigFloat(log_r)), BigFloat(p)
+        mass = sum(j -> log(shape + j) - log(j + 1 + zero(shape)), 0:n-1)
+        derivative = sum(j -> shape / (shape + j), 0:n-1)
+        Float64(mass + shape * log(prob) + n * log1p(-prob)), Float64(derivative + shape * log(prob))
+    end
+    @test lp(log_r, p, n) ≈ value
+    @test only(only(Enzyme.autodiff(Enzyme.Reverse, t -> lp(t, p, n),
+        Enzyme.Active, Enzyme.Active(log_r)))) ≈ slope
+    @test lp(1e308, 0.5, 2) == -Inf
 end
 
 @testset "complementary log-log probabilities retain small event masses" begin
