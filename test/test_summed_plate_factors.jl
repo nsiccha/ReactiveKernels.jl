@@ -9,7 +9,7 @@ module SummedPlateFactorsTest
 
 using ReactiveKernels, Enzyme, DifferentiationInterface, Test
 using ReactiveKernelsDistributionKernels.DistributionKernelSources:
-    normal, laplace, cauchy, logistic, student_t
+    normal, laplace, cauchy, logistic, student_t, lognormal
 include("type_stability_audit.jl")
 using .TypeStabilityAudit: findings, ad_call_findings
 
@@ -61,6 +61,23 @@ end
 @kernel authored_normal(y::Vector{Float64}, mu::Vector{Float64}, sigma::Float64) = begin
     lp = plate(y, mu) do yi, mi
         -0.5 * ((yi - mi) / sigma)^2 - log(sigma)
+    end
+    total::Float64 = sum(lp)
+    return total
+end
+# Cells whose value has two parts with different factors: the squared
+# residual's, which reads the scale, and a part the scale does not multiply
+# (a LogNormal cell's Jacobian, an authored linear part).
+@kernel shared_lognormal(y::Vector{Float64}, mu::Vector{Float64}, sigma::Float64) = begin
+    lp = plate(y, mu) do yi, mi
+        lognormal(location = mi, scale = sigma).logpdf(yi)
+    end
+    total::Float64 = sum(lp)
+    return total
+end
+@kernel authored_two_parts(y::Vector{Float64}, mu::Vector{Float64}, sigma::Float64) = begin
+    lp = plate(y, mu) do yi, mi
+        -0.5 * ((yi - mi) / sigma)^2 - log(sigma) - 0.25 * yi
     end
     total::Float64 = sum(lp)
     return total
@@ -249,6 +266,45 @@ const MU = [0.1, 0.0, 0.9, 2.0, -0.5, 0.7, -0.3]
     # cell adds, and the scale enters once.
     code = _code(prepare(shared_normal))
     @test occursin(r"factored_term\" = \(var\"[^\"]*factored_read_1\" - var\"[^\"]*factored_read_2\"\) \^ 2", code)
+end
+
+@testset "a factor folded into the cell is used only while it is a normal number" begin
+    for (kernel, y, located) in ((shared_lognormal, exp.(Y), exp.([1.0, 1.0])),
+                                 (authored_two_parts, Y, [1.0, 1.0]))
+        k = prepare(kernel)
+        literal = prepare(kernel; simplify = false)
+        @test _factored(k)
+        # Two parts with different factors: the scale's factor is computed
+        # once, by name, and the cell multiplies by it.
+        @test occursin("#factored_factor_1\" = ", _code(k))
+        for sigma in (0.7, 2.0, 1e-3, 3e5)
+            @test k(y, MU, sigma) ≈ literal(y, MU, sigma) rtol = 1e-14
+            g, gl = _gradient(k, y, MU, sigma), _gradient(literal, y, MU, sigma)
+            @test g[1] ≈ gl[1] rtol = 1e-13
+            @test g[2] ≈ gl[2] rtol = 1e-13
+        end
+        # A scale whose squared reciprocal overflows or underflows, off and on
+        # the location: an infinite factor times a zero residual was NaN where
+        # every cell's own value is finite. The plate's own loop decides these.
+        for sigma in (1e-160, 1e-200, 1e-304, 1e160, 1e200, 0.0, Inf),
+                (obs, mu) in ((y, MU), (located, [1.0, 1.0]))
+            v, vl = k(obs, mu, sigma), literal(obs, mu, sigma)
+            @test _agrees(v, vl; rtol = 1e-14)
+            if isfinite(vl)
+                g, gl = _gradient(k, obs, mu, sigma), _gradient(literal, obs, mu, sigma)
+                @test all(_agrees.(g[1], gl[1]; rtol = 1e-13))
+                @test _agrees(g[2], gl[2]; rtol = 1e-13)
+            end
+        end
+        @test k(Float64[], Float64[], 0.7) == literal(Float64[], Float64[], 0.7) == 0.0
+    end
+    # The limit of a folded factor: it is a normal number, and the part it
+    # multiplies overflows where the cell's own quotient does not. Nothing
+    # checks the sum of such a cell after the loop.
+    k, literal = prepare(authored_two_parts), prepare(authored_two_parts; simplify = false)
+    y, mu, sigma = [1e160, 1.0], [0.0, 0.0], 1e10
+    @test isfinite(literal(y, mu, sigma))
+    @test_broken _agrees(k(y, mu, sigma), literal(y, mu, sigma); rtol = 1e-14)
 end
 
 # The ordinary reverse gradient in a scalar `mu` and `sigma`.

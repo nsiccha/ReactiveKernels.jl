@@ -58,7 +58,15 @@
 #   values' derivatives stay those of the plate's own loop;
 # - a literal factor (`-1`, `-0.5`) multiplies the cell's own subexpressions,
 #   which overflow exactly where the cell does, and is decided before the
-#   loop alone.
+#   loop alone;
+# - two cell parts with different factors (`-0.5 * z^2 - jacobian` of a
+#   LogNormal cell) have no one factor to take out, so each factor goes back
+#   into the cell (`_spf_folded!`). One that reads a value is still computed
+#   once and used only while it is a normal number. Its products are formed
+#   in the cell, so nothing is checked after the loop. Limit: where such a
+#   factor multiplies a part that overflows while the cell's own value does
+#   not (a residual above about 1e154 at a scale above 1), the factored total
+#   is not finite where the plate's is.
 # Where the plate's value is not finite, derivatives can differ from the
 # plate's own: at a scale so small that a Cauchy cell's `z^2` overflows, the
 # density is -Inf in both and the scale's derivative NaN here, -n/scale (of
@@ -127,6 +135,7 @@ mutable struct _SPFCtx
     effects::Vector{Any}           # operands a decided `ifelse` does not use
     guarded::Int                   # depth inside conditionally evaluated code
     parts::Vector{Pair{Any,Symbol}}  # a shared part's call => its local
+    factors::Vector{Pair{Any,Symbol}}  # a factor an addition folds into the cell => its local
 end
 
 _spf_ref(name::Symbol) = GlobalRef(Base, name)
@@ -153,15 +162,33 @@ function _spf_neg(x::_SPFTerm, orig)
     _SPFTerm(x.a === nothing ? nothing : _spf_neg(x.a),
              x.c === nothing ? -1 : (x.c == -1 ? nothing : _spf_neg(x.c)), x.t, orig)
 end
-function _spf_add(x::_SPFTerm, y::_SPFTerm, orig)
+function _spf_add(x::_SPFTerm, y::_SPFTerm, orig, ctx)
     _spf_isshared(x) && _spf_isshared(y) && return _spf_shared(orig)
     _spf_isshared(x) && return _SPFTerm(_spf_add(x.a, y.a), y.c, y.t, orig)
     _spf_isshared(y) && return _SPFTerm(_spf_add(x.a, y.a), x.c, x.t, orig)
     x.c == y.c && return _SPFTerm(_spf_add(x.a, y.a), x.c, _spf_call(:+, x.t, y.t), orig)
     x.c === nothing && y.c == -1 &&
         return _SPFTerm(_spf_add(x.a, y.a), nothing, _spf_call(:-, x.t, y.t), orig)
+    # Two parts with different factors have no one factor to take out: each
+    # factor goes back into the cell.
     _SPFTerm(_spf_add(x.a, y.a), nothing,
-             _spf_call(:+, _spf_scale(x.c, x.t), _spf_scale(y.c, y.t)), orig)
+             _spf_call(:+, _spf_scale(_spf_folded!(ctx, x.c), x.t),
+                       _spf_scale(_spf_folded!(ctx, y.c), y.t)), orig)
+end
+
+# A factor that an addition puts back into the cell. One that reads a value is
+# computed once before the loop, as the plate's one factor is, and the
+# factored loop runs only while it is a normal number (`_spf_plate`): written
+# into the cell as an expression, an infinite `inv(scale)^2` met a zero
+# residual there and made the total NaN where every cell's own value is
+# finite. A literal factor stays as written.
+function _spf_folded!(ctx::_SPFCtx, c)
+    _spf_reads_value(c) || return c
+    k = findfirst(p -> first(p) == c, ctx.factors)
+    k === nothing || return last(ctx.factors[k])
+    name = Symbol(ctx.prefix, "_factor_", length(ctx.factors) + 1)
+    push!(ctx.factors, c => name)
+    name
 end
 # A shared value `s` times `x`.
 _spf_times(s, x::_SPFTerm, orig) = _spf_isshared(x) ? _spf_shared(orig) :
@@ -309,8 +336,8 @@ end
 function _spf_branch_term(e::Expr, env, ctx::_SPFCtx)
     form = _spf_branch_form(e, ctx)
     form === nothing && return nothing
-    atoms, reads, effects, guarded, parts =
-        length(ctx.atoms), length(ctx.reads), length(ctx.effects), ctx.guarded, length(ctx.parts)
+    atoms, reads, effects, guarded, parts, factors = length(ctx.atoms), length(ctx.reads),
+        length(ctx.effects), ctx.guarded, length(ctx.parts), length(ctx.factors)
     term = try
         _spf_term(form, env, ctx)
     catch err
@@ -322,6 +349,7 @@ function _spf_branch_term(e::Expr, env, ctx::_SPFCtx)
     resize!(ctx.reads, reads)
     resize!(ctx.effects, effects)
     resize!(ctx.parts, parts)
+    resize!(ctx.factors, factors)
     ctx.guarded = guarded
     nothing
 end
@@ -422,13 +450,13 @@ function _spf_callterm(e::Expr, env, ctx::_SPFCtx)
     if f === Base.:+
         result = terms[1]
         for k in 2:length(terms)
-            result = _spf_add(result, terms[k], k == length(terms) ? orig : nothing)
+            result = _spf_add(result, terms[k], k == length(terms) ? orig : nothing, ctx)
         end
         return length(terms) == 1 ? _SPFTerm(result.a, result.c, result.t, orig) : result
     elseif f === Base.:- && length(terms) == 1
         return _spf_neg(terms[1], orig)
     elseif f === Base.:- && length(terms) == 2
-        return _spf_add(terms[1], _spf_neg(terms[2], _spf_call(:-, terms[2].orig)), orig)
+        return _spf_add(terms[1], _spf_neg(terms[2], _spf_call(:-, terms[2].orig)), orig, ctx)
     elseif f === Base.:* || f === _native_mul
         cells = findall(!_spf_isshared, terms)
         if length(terms) == 2 && length(cells) == 2 && terms[1].orig == terms[2].orig &&
@@ -467,7 +495,8 @@ function _spf_callterm(e::Expr, env, ctx::_SPFCtx)
     _spf_cell(orig)
 end
 # `_spf_add` with an `orig` of `nothing` is an intermediate of an n-ary sum.
-_spf_add(x::_SPFTerm, y::_SPFTerm, ::Nothing) = _spf_add(x, y, _spf_call(:+, x.orig, y.orig))
+_spf_add(x::_SPFTerm, y::_SPFTerm, ::Nothing, ctx) =
+    _spf_add(x, y, _spf_call(:+, x.orig, y.orig), ctx)
 
 # --- the loop -----------------------------------------------------------------
 
@@ -505,7 +534,8 @@ function _spf_factor(cellbody::Expr, index::Symbol, ops, recipes = nothing)
     percell = _spf_bound!(Set{Symbol}(), cellbody)
     push!(percell, index)
     ctx = _SPFCtx(index, percell, Pair{Any,Bool}[], Pair{Any,Symbol}[],
-                  Symbol(accumulator, _spf_mark()), ops, recipes, Any[], 0, Pair{Any,Symbol}[])
+                  Symbol(accumulator, _spf_mark()), ops, recipes, Any[], 0, Pair{Any,Symbol}[],
+                  Pair{Any,Symbol}[])
     env = Dict{Symbol,_SPFTerm}()
     kept = Pair{Symbol,Any}[]
     # Operands a decided `ifelse` does not use: every cell still computes them.
@@ -556,6 +586,8 @@ function _spf_factor(cellbody::Expr, index::Symbol, ops, recipes = nothing)
                 for (call, name) in ctx.reads if name in needed]
     (; accumulator, a, c, t, atoms = unique(ctx.atoms), prefix = ctx.prefix,
        parts = Any[Expr(:(=), name, call) for (call, name) in ctx.parts],
+       # The folded factors the per-cell part still reads.
+       factors = Pair{Symbol,Any}[name => value for (value, name) in ctx.factors if name in needed],
        statements = Any[reads; Any[Expr(:(=), name, rhs) for (name, rhs) in keep]])
 end
 
@@ -584,7 +616,7 @@ function _spf_plate(ex::Expr, ops, recipes = nothing)
     axes, index, cellbody = plate
     factored = _spf_factor(cellbody, index, ops, recipes)
     factored === nothing && return nothing
-    (; accumulator, a, c, t, atoms, prefix, parts) = factored
+    (; accumulator, a, c, t, atoms, prefix, parts, factors) = factored
     fast, partial, count, term, total, factor = (Symbol(prefix, s) for s in
         ("", "_partial", "_count", "_term", "_total", "_factor"))
     loop = _spf_with_cell(ex, index, Any[factored.statements;
@@ -644,10 +676,16 @@ function _spf_plate(ex::Expr, ops, recipes = nothing)
     # A shared part is computed where its condition holds, before the factor
     # that may read it.
     shared = isempty(parts) ? () : (Expr(:if, fast, Expr(:block, parts...)),)
+    # A factor folded into the cell is admitted before the loop as the one
+    # factor is: each is computed only while every earlier check held.
+    folded = Any[Expr(:if, fast, Expr(:block, Expr(:(=), name, value),
+                     Expr(:(=), fast, Expr(:call, GlobalRef(@__MODULE__, :_plate_factor_usable), name))))
+                 for (name, value) in factors]
     Expr(:block,
          :($count = $(_spf_ref(:length))($(_spf_ref(:CartesianIndices))($axes))),
          :($fast = $condition),
          shared...,
+         folded...,
          (usable === nothing ? () : (usable,))...,
          factored_loop.args...)
 end
