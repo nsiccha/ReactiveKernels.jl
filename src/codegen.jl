@@ -6880,7 +6880,9 @@ function _lower_with_ops_collecting(p::Plan;
             continue
         end
         embedded = inline_embedded ? _embedded_kernel(r.op) : nothing
-        if embedded === nothing
+        # The outer stable pass would rewrite a literal child's body after
+        # splicing. Keep its compiled call when the parent enables rewrites.
+        if embedded === nothing || (!embedded.simplify && _simplify())
             push!(runtime_ops, r.op)
             push!(runtime_recipes, r)
             if haskey(pending_slices, r.id)

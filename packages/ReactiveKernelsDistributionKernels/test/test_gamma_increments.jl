@@ -15,6 +15,19 @@ end
     return value
 end
 
+const stable_count = prepare(increment; have=(:a,:m), want=:value, bound=(; m=71), simplify=true)
+const literal_count = prepare(increment; have=(:a,:m), want=:value, bound=(; m=71), simplify=false)
+@kernel stable_first(a::Float64) = begin
+    left = stable_count(a)
+    right = literal_count(a)
+    return (left, right)
+end
+@kernel literal_first(a::Float64) = begin
+    left = literal_count(a)
+    right = stable_count(a)
+    return (left, right)
+end
+
 @kernel supported(a::Float64, m::Int) = begin
     value = a > 0 ? loggamma(a + m) - loggamma(a) : -Inf
     return value
@@ -138,6 +151,25 @@ end
         for (got, a, n) in zip(wide.grad, wide_shapes, ns)
             @test got ≈ Float64(sum(j -> inv(big(a) + j), 0:n-1) + log(big(prob))) rtol=8eps()
         end
+    end
+end
+
+@testset "a native caller preserves its prepared children's arithmetic" begin
+    a = exp2(62.0)
+    ad = DI.AutoEnzyme(; mode=Enzyme.Reverse)
+    @test literal_count(a) == 0.0
+    @test stable_count(a) ≈ Float64(sum(i -> log(big(a) + i), 0:70))
+    for (spec, l, r) in ((stable_first, stable_count, literal_count),
+                         (literal_first, literal_count, stable_count)), simplify in (false, true)
+        k = prepare(spec; have=(:a,), want=(:left,:right), simplify)
+        @test @inferred(k(a)) == (l(a), r(a))
+        for (project, child) in ((first, l), (last, r))
+            @test DI.derivative(x -> project(k(x)), ad, a) == DI.derivative(child, ad, a)
+        end
+        # The reverse of a combined call can accumulate its terms in a
+        # different order from subtracting two separately computed slopes.
+        @test DI.derivative(x -> -(k(x)...), ad, a) ==
+            DI.derivative(x -> l(x) - r(x), ad, a)
     end
 end
 
