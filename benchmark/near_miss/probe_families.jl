@@ -24,7 +24,7 @@ ybinc = Int.(rand(rng, N) .< 1 ./ (1 .+ exp.(-(0.2 .+ 0.5 .* x))))
 ycnt = [rand(rng, 0:6) for _ in 1:N]
 ntr = fill(8, N)
 
-fam = isempty(ARGS) ? "ABCDFGR" : ARGS[1]
+fam = isempty(ARGS) ? "ABCDFGRS" : ARGS[1]
 if occursin('H', fam)
     include(joinpath(@__DIR__, "structured_cholesky.jl"))
     probe_structured_cholesky(PROBE_FILTER)
@@ -502,6 +502,95 @@ if occursin('G', fam)
         y .~ BernoulliLogit.(a .+ X * beta)
     end
     record(probe("G-count", "G5 BernoulliLogit a + X*beta", G5, (; X), (; y = ybinc)))
+end
+
+# ------------------------------------- S: one scale for every row, through a link
+# The scale of every row is one value. S0 samples it; the others compute it from
+# an unconstrained value with `exp`, by name, inline, or from a difference. Each
+# has one exponential to evaluate per call, so no sibling should cost more per
+# row than S0's law does. S5 is the control whose scale differs by row.
+if occursin('S', fam)
+    S0 = @rkppl begin
+        a ~ Normal(0, 5); b ~ Normal(0, 2); sigma ~ Exponential(1.0)
+        y .~ Normal.(a .+ b .* x, sigma)
+    end
+    record(probe("S-links", "S0 Normal, sampled sigma", S0, (; x), (; y)))
+    S1 = @rkppl begin
+        a ~ Normal(0, 5); b ~ Normal(0, 2); ls ~ Normal(0, 1)
+        s = exp(ls)
+        y .~ Normal.(a .+ b .* x, s)
+    end
+    record(probe("S-links", "S1 Normal, named s = exp(ls)", S1, (; x), (; y)))
+    S2 = @rkppl begin
+        a ~ Normal(0, 5); b ~ Normal(0, 2); ls ~ Normal(0, 1)
+        y .~ Normal.(a .+ b .* x, exp(ls))
+    end
+    record(probe("S-links", "S2 Normal, inline exp(ls)", S2, (; x), (; y)))
+    S3 = @rkppl begin
+        a ~ Normal(0, 1); k ~ Ordered(Normal(0, 2), 3)
+        s = exp(k[3] - k[1])
+        mu = a .+ k[2] .* x
+        y .~ Normal.(mu, s)
+    end
+    record(probe("S-links", "S3 Normal, s = exp(k[3] - k[1])", S3, (; x), (; y)))
+    S4 = @rkppl begin
+        a ~ Normal(0, 5); b ~ Normal(0, 2); ls ~ Normal(0, 1)
+        s = exp(ls)
+        y .~ StudentT.(4.0, a .+ b .* x, s)
+    end
+    record(probe("S-links", "S4 StudentT(4), s = exp(ls)", S4, (; x), (; y)))
+    S4c = @rkppl begin
+        a ~ Normal(0, 5); b ~ Normal(0, 2); sigma ~ Exponential(1.0)
+        y .~ StudentT.(4.0, a .+ b .* x, sigma)
+    end
+    record(probe("S-links", "S4c StudentT(4), sampled sigma", S4c, (; x), (; y)))
+    S5 = @rkppl begin
+        a ~ Normal(0, 5); b ~ Normal(0, 2); c ~ Normal(0, 1); d ~ Normal(0, 1)
+        y .~ Normal.(a .+ b .* x, exp.(c .+ d .* z))
+    end
+    record(probe("S-links", "S5 Normal, row scale exp.(c+d*z)", S5, (; x, z), (; y)))
+    S6 = @rkppl begin
+        a ~ Normal(0, 5); b ~ Normal(0, 2); ltau ~ Normal(0, 1)
+        y .~ Normal.(a .+ b .* x, exp(-0.5 * ltau))
+    end
+    record(probe("S-links", "S6 Normal, exp(-0.5 * ltau)", S6, (; x), (; y)))
+    for (label, law) in (("Laplace", :Laplace), ("Cauchy", :Cauchy), ("Logistic", :Logistic),
+                         ("LogNormal", :LogNormal))
+        response = law === :LogNormal ? ypos : y
+        linked = ReactiveKernelsPPL.RKPPLModel(quote
+            a ~ Normal(0, 5); b ~ Normal(0, 2); ls ~ Normal(0, 1)
+            s = exp(ls)
+            y .~ $law.(a .+ b .* x, s)
+        end, @__MODULE__)
+        record(probe("S-links", "S7 $label, s = exp(ls)", linked, (; x), (; y = response)))
+        sampled = ReactiveKernelsPPL.RKPPLModel(quote
+            a ~ Normal(0, 5); b ~ Normal(0, 2); sigma ~ Exponential(1.0)
+            y .~ $law.(a .+ b .* x, sigma)
+        end, @__MODULE__)
+        record(probe("S-links", "S7c $label, sampled sigma", sampled, (; x), (; y = response)))
+    end
+    # Other laws with one linked parameter for every row, beside the same law
+    # with that parameter sampled on its own scale.
+    for (label, linked_rhs, sampled_rhs, prior, response) in (
+            ("Exponential scale", :(Exponential.(exp(t))), :(Exponential.(theta)), :(Exponential(1.0)), ypos),
+            ("Gamma scale", :(Gamma.(2.0, exp(t))), :(Gamma.(2.0, theta)), :(Exponential(1.0)), ypos),
+            ("Weibull scale", :(Weibull.(1.5, exp(t))), :(Weibull.(1.5, theta)), :(Exponential(1.0)), ypos),
+            ("InverseGaussian mean", :(InverseGaussian.(exp(t), 2.0)), :(InverseGaussian.(theta, 2.0)),
+                :(Exponential(1.0)), ypos),
+            ("Poisson rate", :(Poisson.(exp(t))), :(Poisson.(theta)), :(Exponential(1.0)), ycnt),
+            ("NegativeBinomial2 mean", :(NegativeBinomial2.(exp(t), 3.0)), :(NegativeBinomial2.(theta, 3.0)),
+                :(Exponential(1.0)), ycnt))
+        linked = ReactiveKernelsPPL.RKPPLModel(quote
+            t ~ Normal(0, 1)
+            y .~ $linked_rhs
+        end, @__MODULE__)
+        record(probe("S-links", "S8 $label, exp(t)", linked, (;), (; y = response)))
+        sampled = ReactiveKernelsPPL.RKPPLModel(quote
+            theta ~ $prior
+            y .~ $sampled_rhs
+        end, @__MODULE__)
+        record(probe("S-links", "S8c $label, sampled", sampled, (;), (; y = response)))
+    end
 end
 
 # ------------------------------------------------------ R: hand-written loops

@@ -121,6 +121,104 @@ end
         (t, y) -> -log(2 * big(pi)) / 2 - t)
 end
 
+# Calls of `f` in a prepared program, as (loop depth, number of arguments).
+function calls_of(f, ast)
+    found = Tuple{Int,Int}[]
+    function visit(ex, depth)
+        ex isa ReactiveKernels._PlateProgram && return visit(ex.ast, depth)
+        ex isa Expr || return
+        ex.head in (:quote, :inert, :meta, :line) && return
+        ex.head === :call && ReactiveKernels._rw_resolve(first(ex.args), ReactiveKernels) === f &&
+            push!(found, (depth, length(ex.args) - 1))
+        foreach(a -> visit(a, depth + (ex.head in (:for, :while))), ex.args)
+    end
+    visit(ast, 0)
+    found
+end
+
+# One scale for every row, written through `exp`, reaches the law as its log
+# scale. Whatever the spelling and the law, the rows share one reciprocal
+# scale: the prepared program computes it outside every loop, and no loop calls
+# the standardization that would exponentiate again. The literal program
+# (`simplify = false`), which does, is the reference for values and gradients.
+@testset "rows that share a scale written through exp share one exponential" begin
+    x = [-0.4, 0.3, 1.1, -0.9, 0.2, 0.7, -1.3]
+    z = [0.5, -1.2, 0.3, 0.8, -0.1, 1.4, 0.0]
+    y = [-0.2, 0.7, 0.9, -1.5, 0.4, 0.1, -0.6]
+    backend = AutoEnzyme(; mode = Enzyme.Reverse)
+    function samplers(body, observed = y)
+        model = ReactiveKernelsPPL.RKPPLModel(body, @__MODULE__)
+        fit = model(; x, z) | (; y = observed)
+        built = build_kernel(fit)
+        u = [0.3 * sin(i) for i in 1:built.layout.total]
+        prep() = prepare_sampler(built, fit, u; backend)
+        prep(), ReactiveKernels._with_simplify(prep, false), u
+    end
+    regression(law, scale; before = ()) = Expr(:block,
+        :(a ~ Normal(0, 5)), :(b ~ Normal(0, 2)), :(ls ~ Normal(0, 1)), before...,
+        :(y .~ $law.(a .+ b .* x, $scale)))
+    spellings = Pair{String,Expr}[
+        "a named scale" => regression(:Normal, :s; before = (:(s = exp(ls)),)),
+        "an inline scale" => regression(:Normal, :(exp(ls))),
+        "a scaled exponent" => regression(:Normal, :(exp(-0.5 * ls))),
+        "the exponential of a difference" => quote
+            a ~ Normal(0, 1)
+            k ~ Ordered(Normal(0, 2), 3)
+            s = exp(k[3] - k[1])
+            mu = a .+ k[2] .* x
+            y .~ Normal.(mu, s)
+        end,
+        "a Student-t law" => quote
+            a ~ Normal(0, 5)
+            b ~ Normal(0, 2)
+            ls ~ Normal(0, 1)
+            s = exp(ls)
+            y .~ StudentT.(4.0, a .+ b .* x, s)
+        end]
+    for law in (:Laplace, :Cauchy, :Logistic)
+        push!(spellings, "a $law law" => regression(law, :s; before = (:(s = exp(ls)),)))
+    end
+    for (label, body) in spellings
+        @testset "$label" begin
+            sampler, literal, u = samplers(body)
+            code = code_expr(sampler.kernel)
+            parts = calls_of(DK._reciprocal_scale, code)
+            @test !isempty(parts) && all(==((0, 1)), parts)
+            @test all(c -> first(c) > 0 && last(c) == 3, calls_of(DK._scaled_residual, code))
+            written = calls_of(DK._scaled_residual, code_expr(literal.kernel))
+            @test !isempty(written) && all(c -> first(c) > 0 && last(c) == 2, written)
+            for point in (u, zero(u), -2 .* u)
+                g, gl = similar(point), similar(point)
+                v = first(sampler_value_and_gradient!(sampler, g, point))
+                vl = first(sampler_value_and_gradient!(literal, gl, point))
+                @test v ≈ vl rtol = 1e-13
+                @test g ≈ gl rtol = 1e-11 atol = 1e-11
+            end
+        end
+    end
+    # A positive response reads the same reciprocal through its logarithm.
+    sampler, literal, u = samplers(regression(:LogNormal, :(exp(ls))), exp.(y))
+    parts = calls_of(DK._reciprocal_scale, code_expr(sampler.kernel))
+    @test !isempty(parts) && all(==((0, 1)), parts)
+    @test first(sampler_value_and_gradient!(sampler, similar(u), u)) ≈
+        first(sampler_value_and_gradient!(literal, similar(u), u)) rtol = 1e-13
+    # A scale that differs by row has no shared reciprocal: nothing is computed
+    # before the rows, and each row's standardization is the law's own call
+    # (made through the plate's table of operations, or written in the cell).
+    sampler, literal, u = samplers(quote
+        a ~ Normal(0, 5)
+        b ~ Normal(0, 2)
+        c ~ Normal(0, 1)
+        d ~ Normal(0, 1)
+        y .~ Normal.(a .+ b .* x, exp.(c .+ d .* z))
+    end)
+    code = code_expr(sampler.kernel)
+    @test isempty(calls_of(DK._reciprocal_scale, code))
+    @test all(c -> first(c) > 0 && last(c) == 2, calls_of(DK._scaled_residual, code))
+    @test first(sampler_value_and_gradient!(sampler, similar(u), u)) ≈
+        first(sampler_value_and_gradient!(literal, similar(u), u)) rtol = 1e-13
+end
+
 @kernel authored_spread(scale::Float64, location::Float64) = begin
     width_coordinate::Float64 = log(scale)
     logpdf(y::Float64)::Float64 =
