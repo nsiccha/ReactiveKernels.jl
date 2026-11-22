@@ -3133,7 +3133,7 @@ function _law_plate_stmts(r, plan, node, pw, law, parameter, auxiliary=nothing;
     value = _thread_ref!(inputs, input)
     bindings = Pair[port => value]
     valid = if domain === :open_unit
-        port === parameter ? :(0 < $value && $value < 1) : :(isfinite($value))
+        port === parameter ? :((0 < $value) & ($value < 1)) : :(isfinite($value))
     else
         lower = port === parameter ? 0.0 : -Inf
         :($value > $lower)
@@ -3143,11 +3143,13 @@ function _law_plate_stmts(r, plan, node, pw, law, parameter, auxiliary=nothing;
         aux = _thread_ref!(inputs, aux_input)
         push!(bindings, aux_port => aux)
         aux_valid = if auxiliary_domain === :closed_unit
-            aux_port === auxiliary ? :(0 <= $aux && $aux <= 1) : :(!isnan($aux))
+            aux_port === auxiliary ? :((0 <= $aux) & ($aux <= 1)) : :(!isnan($aux))
         else
             aux_port === auxiliary ? :($aux > 0) : :($aux > -Inf)
         end
-        valid = :($aux_valid && $valid)
+        # These tests read only scalar inputs. Combine their booleans before
+        # the single lazy branch that guards the density or evidence.
+        valid = :($valid & $aux_valid)
     end
     if r.trials !== nothing
         push!(bindings, :n => _thread_ref!(inputs, r.trials, true))
