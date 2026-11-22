@@ -373,6 +373,8 @@ Its sibling `D13n` names `eta = a .+ b .* x` and `k = exp.(eta)` and uses
 `Weibull.(k, theta)`. Both measure the same density and gradient over the same rows.
 `D4` puts the dotted predictor in the scale slot and shares the shape across rows.
 
+The Gamma probes share the shape `alpha`. In `D3`, `exp.(eta) ./ alpha`
+sets the mean to `exp.(eta)`. In `D3s`, `exp.(eta)` supplies the scale directly.
 
 The Laplace probes `D14` and `D14n` and Logistic probes `D15` and `D15n`
 compare an inline log scale with the same scale in a named definition.
