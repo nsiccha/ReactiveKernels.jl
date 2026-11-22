@@ -187,10 +187,17 @@ function _kernel_expr_latest(plan::StructuralPlan, layout::LayoutTable;
     end
     coefs = _coef_reassembly_statements(plan, layout)
     conditioned = _conditioned_value_statements(plan)
-    values = Expr[assigns..., preprocessing_recipes(plan)...,
+    # A coefficient block that is a view of the packed point reads nothing an
+    # assignment computes, so it goes ahead of the assignments. A
+    # bound-statistics region starts after the producers of the live values it
+    # reads; an assignment that only the authored rows need, such as the
+    # `X * beta` beside an intercept, would otherwise stand in front of the
+    # region and run on every call.
+    affine = _affine_coefficient_statements(plan, layout)
+    packed = map(_packed_view_statement, affine)
+    values = Expr[affine[packed]..., assigns..., preprocessing_recipes(plan)...,
         _scan_reconstruction_statements(plan, layout)...,
-        _affine_coefficient_statements(plan, layout)...,
-        _predictor_statements(plan)...]
+        affine[.!packed]..., _predictor_statements(plan)...]
     likelihoods = _likelihood_statements(plan, layout; gathers,
         upstream = Expr[transforms..., coefs..., conditioned..., values...])
     append!(stmts, transforms)
@@ -840,6 +847,14 @@ end
 
 # A contiguous run of identity-transformed declarations needs no packing
 # allocation. This is an optimization of parameter reads, not their layout.
+# Whether an affine coefficient statement is `name = view(unconstrained, a:b)`
+# (`_parameter_coordinate_view`), with or without a declared type.
+function _packed_view_statement(st::Expr)
+    Meta.isexpr(st, :(=), 2) || return false
+    rhs = st.args[2]
+    Meta.isexpr(rhs, :call, 3) && rhs.args[1] === :view && rhs.args[2] === :unconstrained
+end
+
 function _affine_coordinate_view(pred, shape, layout)
     reads = Tuple{Symbol,Int}[]
     for (t, b) in zip(pred.terms, shape.blocks)
@@ -1529,15 +1544,27 @@ function _factor_gather!(pre, plan, pred, term, block, value, i)
     return gathered
 end
 
-# A broadcast predictor reads declared coefficients at their own nodes. Only
-# legacy PopulationPrior terms consume coordinates of the packed block.
+# Keep the authored broadcast axes of each affine block. Beside a factor,
+# declared parameters are read at their own nodes, and a legacy
+# PopulationPrior owns a packed block whose next coordinates each of its
+# terms reads. Without a factor the predictor reads its declared coefficients
+# as positions of its view of the packed point (`_affine_block_name`).
+#
+# The two reads are the same value but not the same program for a
+# partitioned cell query: a view of the packed point stays at rows, while a
+# scalar node becomes part of the cached shared prefix, whose coordinates
+# invalidate the cache and cannot move under a live cell pass
+# (test_cell_shared.jl, "A prefix reads only some shared coordinates"). The
+# bound least-squares statistics read either form: a position of a live
+# vector is a live coefficient like a live number.
 function _affine_block_terms!(pre, plan, pred, shape)
-    coef = block_name(pred.name)
+    has_factors = _has_factor_terms(pred)
+    coef = has_factors ? block_name(pred.name) : _affine_block_name(pred)
     terms = Any[]
     offset = 0
     for (i, (t, b)) in enumerate(zip(pred.terms, shape.blocks))
         t.kind in (InterceptTerm, ContinuousTerm, FactorTerm, MatrixTerm) || continue
-        declared = _parameter_term(t)
+        declared = has_factors && _parameter_term(t)
         value = if declared
             t.options.parameter
         elseif t.kind === FactorTerm && b.width == 0
