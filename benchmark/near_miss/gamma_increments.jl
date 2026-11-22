@@ -77,6 +77,8 @@ end
 compare_reverse([0.13, 0.94, 8.12, 39.03], (8, 16, 32, 48, 64))
 compare_reverse(Float32[0.13, 0.94, 8.12, 39.03], (8, 16, 24))
 compare_reverse(Float32[1e6, 3e6, 8e6, 1e7], (4, 8, 16))
+compare_reverse([0.13, 0.94, 8.12, 39.03], (69, 200))
+compare_reverse([256.0, 2048.0, 1e7, exp(40.0)], (64, 69, 200))
 
 # Absolute error against log of the finite product in extended precision.
 # At sufficiently large shapes, adding a positive count rounds back to a.
