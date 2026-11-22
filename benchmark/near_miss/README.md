@@ -29,9 +29,9 @@ prints its timing or error as soon as it finishes.
 | Family | Base model | Siblings |
 | --- | --- | --- |
 | A | `y .~ Normal.(a .+ b .* x, sigma)` | named location, matrix design, data-weighted scale, LogNormal, `@plate` loop, quadratic term, exp link, Student-t, modeled scale, scalar location, crossed and gathered intercepts, gathered intercept beside an authored `hcat` or a separate scan, whole-vector range |
-| B | `y .~ BernoulliLogit.(a .+ b .* x)` on a discrete covariate | continuous covariate, `Bernoulli.(logistic.(…))`, Poisson, Binomial, negative binomial, `@plate` loop, named and qualified links, whole-vector range, Poisson exposure |
+| B | `y .~ BernoulliLogit.(a .+ b .* x)` on a discrete covariate | continuous covariate, Bernoulli and Binomial with logit, probit or cloglog links, Poisson, negative binomial, `@plate` loop, named and qualified links, whole-vector range, Poisson exposure |
 | C | `y .~ Normal.(alpha[g] .+ b .* x, sigma)` with rows sorted by group | shuffled rows, Bernoulli-logit, Poisson, Student-t, reference coding, missing group labels |
-| D | `y .~ Normal.(exp.(a .+ b .* x), sigma)` | Student-t, LogNormal, Gamma, Weibull, Cauchy, Laplace, Logistic with shared shape or scale, plus the equivalent standardized `TDist.(nu)` and `StudentT.(nu, 0, 1)` |
+| D | `y .~ Normal.(exp.(a .+ b .* x), sigma)` | Student-t, LogNormal, Gamma, Weibull, Cauchy, Laplace, Logistic with shared shape or scale, plus the equivalent standardized `TDist.(nu)` and `StudentT.(nu, 0, 1)`, linked positive parameters, and Beta and beta-binomial with linked means |
 | F | A bound plate of squared residuals with five distinct observations, reduced by `sum` | Zero-seeded sum, identity map, additive reduction, mean, log-sum-exp, weighted dot, multiple axes, nested plates, hand loops, and RKPPL ordinary, retained, weighted, mixture and hand-written likelihoods |
 | G | Poisson cubic trend over 40 rows | Binomial quadratic trend, one effect per row, Poisson, Binomial and Bernoulli-logit over a five-column design matrix |
 | R | hand-written loops | Normal, Student-t, Cauchy, Laplace, Logistic, Gamma, Weibull, Bernoulli-logit, Poisson, gathered Normal |
@@ -365,6 +365,17 @@ D8 `TDist.(nu)` previously failed during lowering. It now agrees exactly in
 value and gradient with D8s `StudentT.(nu, 0, 1)` at the checked parameter
 point. In the same run their densities took 11.68 and 11.65 µs respectively,
 and their value-and-gradient calls took 18.06 and 17.94 µs.
+
+## Linked distribution parameters
+
+`D13` supplies the Weibull shape inline as `Weibull.(exp.(a .+ b .* x), theta)`.
+Its sibling `D13n` names `eta = a .+ b .* x` and `k = exp.(eta)` and uses
+`Weibull.(k, theta)`. Both measure the same density and gradient over the same rows.
+`D4` puts the dotted predictor in the scale slot and shares the shape across rows.
+
+
+The Laplace probes `D14` and `D14n` and Logistic probes `D15` and `D15n`
+compare an inline log scale with the same scale in a named definition.
 
 ## Plate reductions
 

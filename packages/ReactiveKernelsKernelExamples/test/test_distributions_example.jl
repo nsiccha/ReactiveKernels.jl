@@ -7,7 +7,7 @@ using LogExpFunctions: logistic
 using ReactiveKernelsDistributionKernels: DistributionKernelSources
 using ReactiveKernelsKernelExamples.DistributionExamples
 using ReactiveKernels: KernelObjectSpec, KernelSpec, PreparedKernel, @kernel,
-    code_expr, ad_gradient, extract, inputs, plan, plate, prepare, prepare_ad
+    canon_id, code_expr, ad_gradient, extract, inputs, plan, plate, prepare, prepare_ad
 
 const NORMAL_LOGSCALE_KERNEL = prepare(NORMAL_LOGDENSITY;
     have = (:x, :location, :log_scale), want = :logpdf)
@@ -81,14 +81,18 @@ const DISTRIBUTION_ENZYME_BACKEND = AutoEnzyme(; mode = Enzyme.Reverse)
             both_outputs = recipe_outputs(both_plan)
             @test :log_scale in scale_outputs
             @test !(:scale in scale_outputs)
-            @test :scale in logscale_outputs
+            # A supplied log scale standardizes directly: neither coordinate
+            # is converted into the other.
+            @test !(:scale in logscale_outputs)
             @test !(:log_scale in logscale_outputs)
             @test !(:scale in both_outputs)
             @test !(:log_scale in both_outputs)
-            @test all(outputs -> :standardized in outputs,
+            @test all(outputs -> :standardized__z in outputs,
                       (scale_outputs, logscale_outputs, both_outputs))
-            @test all(outputs -> last(outputs) === :logpdf,
-                      (scale_outputs, logscale_outputs, both_outputs))
+            for selected in (scale_plan, logscale_plan, both_plan)
+                logpdf_id = canon_id(selected.graph, only(selected.want).id)
+                @test last(selected.recipes) === selected.producer[logpdf_id]
+            end
             @test all(outputs -> length(outputs) == length(unique(outputs)),
                       (scale_outputs, logscale_outputs, both_outputs))
             @test Symbol("standard.logpdf") in scale_outputs
@@ -97,8 +101,12 @@ const DISTRIBUTION_ENZYME_BACKEND = AutoEnzyme(; mode = Enzyme.Reverse)
         joint = extract(normal;
             have = (:x, :location, :scale), want = (:logpdf, :cdf))
         joint_plan = plan(joint)
-        @test count(recipe -> only(recipe.outputs).name === :standardized,
-                    joint_plan.recipes) == 1
+        # Both endpoints read one standardized value, whichever recipe of the
+        # law states it for the supplied scale coordinate.
+        standardized = canon_id(joint_plan.graph, joint.ports[:standardized].id)
+        @test count(joint_plan.recipes) do recipe
+            any(v -> canon_id(joint_plan.graph, v.id) == standardized, recipe.outputs)
+        end == 1
         @test all(isapprox.(prepare(joint)(x, location, scale),
             (logpdf(Normal(location, scale), x),
              cdf(Normal(location, scale), x))))

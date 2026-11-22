@@ -1490,12 +1490,9 @@ end
     end
 end
 
-# A law's term on a value computed outside it: native reads `a` for
-# `Normal(0, s)`'s `log(s)` of `s = exp(a)`. In JAX the cell's arm calls the
-# law's endpoint, which is translated from its compiled lowered code, and the
-# stable rewrites do not read lowered code yet, so where `exp(a)` overflows the
-# module gives -Inf (docs/src/jax.md, "Stable rewrites").
-@testset "jax_source(built, plan): stable rewrites in a law's term" begin
+# The Normal law can read the log scale even when constructing the named
+# scale would overflow. Both backends should agree with the density in a.
+@testset "jax_source(built, plan): a named exponential scale in the Normal tail" begin
     plan = (@rkppl(begin
         a ~ Normal(0, 1)
         s = exp(a)
@@ -1511,7 +1508,11 @@ end
         @test r.grad ≈ rk_fd_gradient(query, [1.0]) rtol = 1e-6
         r = rk_jax_evaluate(src, "log_density", ([800.0], jax_raw_data(plan, src)...);
                             grad = true, prepare = true)
-        @test_broken r.value ≈ query([800.0]) rtol = 1e-12
+        # The sum of squared standardized observations rounds to zero.
+        expected = -1.5 * log(2pi) - 800.0^2 / 2 - 2 * 800.0
+        @test query([800.0]) ≈ expected rtol = 1e-12
+        @test r.value ≈ expected rtol = 1e-12
+        @test only(r.grad) ≈ -802.0 rtol = 1e-12
     end
 end
 

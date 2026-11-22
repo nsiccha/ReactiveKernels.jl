@@ -216,6 +216,26 @@ if occursin('B', fam)
     end
     record(probe("B-glm", "B3 Binomial(n, logistic), discr.", B3, (; x = xd, n = ntr), (; y = ycnt)))
     record(probe("B-glm", "B3c Binomial(n, logistic), cont.", B3, (; x, n = ntr), (; y = ycnt)))
+    B1p = @rkppl begin
+        a ~ Normal(0, 1); b ~ Normal(0, 2)
+        y .~ Bernoulli.(normcdf.(a .+ b .* x))
+    end
+    B1h = @rkppl begin
+        a ~ Normal(0, 1); b ~ Normal(0, 2)
+        y .~ Bernoulli.(cexpexp.(a .+ b .* x))
+    end
+    B3p = @rkppl begin
+        a ~ Normal(0, 1); b ~ Normal(0, 2)
+        y .~ Binomial.(n, normcdf.(a .+ b .* x))
+    end
+    B3h = @rkppl begin
+        a ~ Normal(0, 1); b ~ Normal(0, 2)
+        y .~ Binomial.(n, cexpexp.(a .+ b .* x))
+    end
+    record(probe("B-glm", "B1p Bernoulli, probit link", B1p, (; x), (; y = ybinc)))
+    record(probe("B-glm", "B1h Bernoulli, cloglog link", B1h, (; x), (; y = ybinc)))
+    record(probe("B-glm", "B3p Binomial, probit link", B3p, (; x, n = ntr), (; y = ycnt)))
+    record(probe("B-glm", "B3h Binomial, cloglog link", B3h, (; x, n = ntr), (; y = ycnt)))
     B4 = @rkppl begin
         a ~ Normal(0, 1); b ~ Normal(0, 2); phi ~ Exponential(1.0)
         y .~ NegativeBinomial2.(exp.(a .+ b .* x), phi)
@@ -374,6 +394,67 @@ if occursin('D', fam)
         y .~ StudentT.(nu, 0, 1)
     end
     record(probe("D-shared", "D8s StudentT, unit scale", D8s, (;), (; y)))
+    D8e = @rkppl begin
+        a ~ Normal(0, 1); b ~ Normal(0, 1)
+        y .~ Exponential.(exp.(a .+ b .* x))
+    end
+    record(probe("D-shared", "D8e Exponential, log scale", D8e, (; x), (; y = ypos)))
+    D9 = @rkppl begin
+        a ~ Normal(0, 1); b ~ Normal(0, 1); lambda ~ Exponential(1.0)
+        y .~ InverseGaussian.(exp.(a .+ b .* x), lambda)
+    end
+    record(probe("D-shared", "D9 InverseGaussian, shared shape", D9, (; x), (; y = ypos)))
+    D10 = @rkppl begin
+        a ~ Normal(0, 1); b ~ Normal(0, 1)
+        y .~ NegativeBinomial.(exp.(a .+ b .* x), 0.4)
+    end
+    record(probe("D-shared", "D10 NegativeBinomial, log shape", D10, (; x), (; y = ycnt)))
+    D11 = @rkppl begin
+        a ~ Normal(0, 1); b ~ Normal(0, 1); kappa ~ Exponential(1.0)
+        y .~ BetaLogit.(a .+ b .* x, kappa)
+    end
+    record(probe("D-shared", "D11 Beta, shared precision", D11, (; x), (; y = 1 ./ (1 .+ ypos))))
+    D12 = @rkppl begin
+        a ~ Normal(0, 1); b ~ Normal(0, 1); phi ~ Exponential(1.0)
+        y .~ BetaBinomial2.(n, logistic.(a .+ b .* x), phi)
+    end
+    record(probe("D-shared", "D12 Beta-binomial, shared precision", D12, (; x, n = ntr), (; y = ycnt)))
+    D13 = @rkppl begin
+        a ~ Normal(0, 1); b ~ Normal(0, 1); theta ~ Exponential(1.0)
+        y .~ Weibull.(exp.(a .+ b .* x), theta)
+    end
+    record(probe("D-shared", "D13 Weibull, log shape and shared scale", D13, (; x), (; y = ypos)))
+    D13n = @rkppl begin
+        a ~ Normal(0, 1); b ~ Normal(0, 1); theta ~ Exponential(1.0)
+        eta = a .+ b .* x
+        k = exp.(eta)
+        y .~ Weibull.(k, theta)
+    end
+    record(probe("D-shared", "D13n Weibull, named log shape and shared scale", D13n, (; x), (; y = ypos)))
+    D14 = @rkppl begin
+        a ~ Normal(0, 1); b ~ Normal(0, 1)
+        y .~ Laplace.(0, exp.(a .+ b .* x))
+    end
+    record(probe("D-shared", "D14 Laplace, inline log scale", D14, (; x), (; y)))
+    D14n = @rkppl begin
+        a ~ Normal(0, 1); b ~ Normal(0, 1)
+        eta_s = a .+ b .* x
+        s = exp.(eta_s)
+        y .~ Laplace.(0, s)
+    end
+    record(probe("D-shared", "D14n Laplace, named log scale", D14n, (; x), (; y)))
+    D15 = @rkppl begin
+        a ~ Normal(0, 1); b ~ Normal(0, 1)
+        y .~ Logistic.(0, exp.(a .+ b .* x))
+    end
+    record(probe("D-shared", "D15 Logistic, inline log scale", D15, (; x), (; y)))
+    D15n = @rkppl begin
+        a ~ Normal(0, 1); b ~ Normal(0, 1)
+        eta_s = a .+ b .* x
+        s = exp.(eta_s)
+        y .~ Logistic.(0, s)
+    end
+    record(probe("D-shared", "D15n Logistic, named log scale", D15n, (; x), (; y)))
 end
 
 

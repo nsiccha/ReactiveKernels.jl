@@ -3,6 +3,7 @@ module DistributionKernelSources
 using ReactiveKernels
 using LinearAlgebra
 import LogExpFunctions
+using ReactiveKernels: rk_log1pexp
 import SpecialFunctions
 
 # The two special functions whose derivatives this repository owns, each
@@ -226,7 +227,49 @@ end
 const _normal_central_logmass = scalar_derivative_rule(_normal_interval_graph;
     primal = :value, partials = (a = :left, b = :right), name = :normal_central_logmass)
 
+const _LOG_MAX_FLOAT = log(floatmax(Float64))
+
+# When the square root of the rate is representable, two multiplications
+# avoid overflow from constructing the entire rate. At x == 0 this also
+# preserves a zero value and its rate derivative for even larger rates.
+ReactiveKernels.@_record_source @inline function _split_scale_product(x, log_rate)
+    root_rate = exp(min(log_rate / 2, _LOG_MAX_FLOAT))
+    return root_rate * (x * root_rate)
+end
+
+# Only convert the reciprocal scale when it is representable. At an exact
+# location retain the derivative in the observation, even in a scale tail.
+ReactiveKernels.@_record_source @inline function _standardized_logscale(delta, log_scale)
+    if abs(log_scale) <= _LOG_MAX_FLOAT
+        return delta * exp(clamp(-log_scale, -_LOG_MAX_FLOAT, _LOG_MAX_FLOAT))
+    elseif abs(log_scale) <= 2 * _LOG_MAX_FLOAT || delta == 0
+        return _split_scale_product(delta, -log_scale)
+    end
+    return sign(delta) * exp(log(abs(delta)) - log_scale)
+end
+
+# Where the reciprocal is representable, share the displacement and rate with
+# their derivatives. Outside that range, multiplying a zero cotangent by an
+# infinite reciprocal loses the location derivative at the center of a density.
+@kernel _finite_scaled_residual_graph(delta::Float64, log_scale::Float64) = begin
+    d_delta::Float64 = exp(-log_scale)
+    value::Float64 = delta * d_delta
+    d_log_scale::Float64 = -value
+    return value, d_delta, d_log_scale
+end
+const _finite_scaled_residual = scalar_derivative_rule(_finite_scaled_residual_graph;
+    primal = :value, partials = (delta = :d_delta, log_scale = :d_log_scale),
+    name = :_finite_scaled_residual)
+
+ReactiveKernels.@_record_source @inline function _scaled_residual(delta, log_scale)
+    if abs(log_scale) <= _LOG_MAX_FLOAT
+        return _finite_scaled_residual(delta, log_scale)
+    end
+    return _standardized_logscale(delta, log_scale)
+end
+
 const LOCATION_SCALE_SOURCE = raw"""
+using ReactiveKernelsDistributionKernels.DistributionKernelSources: _scaled_residual
 using ReactiveKernelsDistributionKernels.DistributionKernelSources: loggamma, logbeta, rk_beta_inc, rk_student_tail, _standard_normal_logcdf, _student_log_tail, _student_log1p
 using SpecialFunctions: erfc, erfcinv, beta_inc_inv
 using LogExpFunctions: log1pexp
@@ -308,15 +351,23 @@ end
 @kernel location_scale(standard, location::Float64, scale::Float64) = begin
     log_scale::Float64 = log(scale)
 
-    standardized(x::Float64)::Float64 =
-        (x - location) / (scale == 0 && x == location ? 1.0 : scale)
+    standardized(x::Float64)::Float64 = begin
+        z::Float64 = (x - location) / (scale == 0 && x == location ? 1.0 : scale)
+        z::Float64 = _scaled_residual(x - location, log_scale)
+        z
+    end
     inv(standardized, z::Float64)::Float64 = location + scale * z
 
     logpdf(x::Float64)::Float64 = begin
         z::Float64 = standardized(x)
-        # Keep the standard density as a visible, independently selectable
-        # graph port. At zero scale only the point mass keeps log(scale).
-        standard.logpdf(z) - (scale == 0 && x != location ? 0.0 : log_scale)
+        # At zero scale only the point mass keeps the log Jacobian. Test the
+        # supplied coordinate directly so a finite log scale that underflows
+        # on exponentiation still represents a positive scale.
+        log_density::Float64 = standard.logpdf(z) -
+            (scale == 0 && x != location ? 0.0 : log_scale)
+        log_density::Float64 = standard.logpdf(z) -
+            (log_scale == -Inf && x != location ? 0.0 : log_scale)
+        log_density
     end
     cdf(x::Float64)::Float64 = begin
         z::Float64 = scale == 0 && x == location ? inv(scale) : standardized(x)
@@ -353,7 +404,11 @@ end
 @kernel student_t(nu::Float64, location::Float64, scale::Float64) = begin
     log_scale::Float64 = log(scale)
 
-    standardized(x::Float64)::Float64 = (x - location) / scale
+    standardized(x::Float64)::Float64 = begin
+        z::Float64 = (x - location) / scale
+        z::Float64 = _scaled_residual(x - location, log_scale)
+        z
+    end
     inv(standardized, z::Float64)::Float64 = location + scale * z
 
     logpdf(x::Float64)::Float64 = begin
@@ -600,18 +655,60 @@ const _HALF_CAUCHY_BASE = ReactiveKernels._kernel_latest_prepared(prepare(CAUCHY
 #     side is evaluated and differentiated, so the complement's singular log
 #     never runs (CONTRIBUTING.md). Exact impossible events (p = 1 &
 #     observed = false, p = 0 & observed = true) still return -Inf.
+const _LOG_HALF_EPS = log(eps(Float64) / 2)
+
+# log(1 - exp(-exp(t))) is also the log survival of a reflected Gumbel
+# variate. Below exp(t) = eps()/2, its value and slope round to t and 1.
+ReactiveKernels.@_record_source @inline function _log1mexp_negexp_value(t)
+    if t >= log(log(2.0))
+        return log1p(-exp(-exp(t)))
+    elseif t < _LOG_HALF_EPS
+        return t
+    end
+    return log(-expm1(-exp(t)))
+end
+
+@kernel _log1mexp_negexp_graph(t::Float64) = begin
+    value::Float64 = _log1mexp_negexp_value(t)
+    (value, partial::Float64) = if t < _LOG_HALF_EPS
+        (t, 1.0)
+    elseif t > _LOG_MAX_FLOAT
+        (-0.0, 0.0)
+    else
+        x = exp(t)
+        if x < log(2.0)
+            p = -expm1(-x)
+            (log(p), (x / p) * (1 - p))
+        else
+            q = exp(-x)
+            # x*q can still be representable after q becomes subnormal.
+            slope = q < floatmin(Float64) ? exp(t - x) : x * q
+            (log1p(-q), slope / (1 - q))
+        end
+    end
+    return value, partial
+end
+const _log1mexp_negexp = scalar_derivative_rule(_log1mexp_negexp_graph;
+    primal = :value, partials = (t = :partial,), name = :_log1mexp_negexp)
+
 const BERNOULLI_KERNEL_SOURCE = raw"""
 using ReactiveKernels: rk_log1pexp
+using ReactiveKernelsDistributionKernels.DistributionKernelSources: _log1mexp_negexp
+
+import LogExpFunctions
 
 @kernel bernoulli(p::Float64) = begin
     logit::Float64 = log(p) - log1p(-p)
-    p::Float64 = 1 / (1 + exp(-logit))
+    p::Float64 = LogExpFunctions.logistic(logit)
+    cloglog::Float64 = log(-log1p(-p))
+    p::Float64 = LogExpFunctions.cexpexp(cloglog)
     logp::Float64 = -rk_log1pexp(-logit)
     log1mp::Float64 = -rk_log1pexp(logit)
 
     logpdf(observed::Bool)::Float64 = begin
         lp::Float64 = -rk_log1pexp(ifelse(observed, -logit, logit))
         lp::Float64 = observed ? log(p) : log1p(-p)
+        lp::Float64 = observed ? _log1mexp_negexp(cloglog) : -exp(cloglog)
         lp
     end
     cdf(observed::Bool)::Float64 = ifelse(observed, 1.0, 1 - p)
@@ -659,12 +756,28 @@ using ReactiveKernels: @additive_endpoints
 end
 """
 
+# Give each coordinate its density directly. With an ordinary scale the
+# logarithm can bind once and the density needs only the original quotient.
+@kernel _exponential_scale_logpdf(scale::Float64, x::Float64) = begin
+    log_scale::Float64 = log(scale)
+    log_density::Float64 = x < 0 ? -Inf : -log_scale - x / scale
+end
+
+ReactiveKernels.@_record_source @inline function _exponential_linked_logpdf(log_scale, x)
+    return x < 0 || x == Inf ? -Inf : -log_scale - _standardized_logscale(x, log_scale)
+end
+
 const EXPONENTIAL_KERNEL_SOURCE = raw"""
+using ReactiveKernelsDistributionKernels.DistributionKernelSources: _exponential_scale_logpdf, _exponential_linked_logpdf
+
 @kernel exponential(scale::Float64) = begin
     log_scale::Float64 = log(scale)
 
-    logpdf(x::Float64)::Float64 =
-        x < 0 ? -Inf : -log_scale - x / scale
+    logpdf(x::Float64)::Float64 = begin
+        log_density::Float64 = _exponential_scale_logpdf(scale, x)
+        log_density::Float64 = _exponential_linked_logpdf(log_scale, x)
+        log_density
+    end
     cdf(x::Float64)::Float64 = x < 0 ? 0.0 : -expm1(-x / scale)
     ccdf(x::Float64)::Float64 = x < 0 ? 1.0 : exp(-x / scale)
     logcdf(x::Float64)::Float64 =
@@ -895,8 +1008,35 @@ end
 # authoritative via `rate`/`log_rate`/`scale`: supplying any one selects that
 # route while the others become derived views. `logpdf` uses `log_rate` directly
 # for the normalization so no `log(exp(log_rate))` round trip enters the plan.
+# Keep the rate and log-rate calculations as independent graph recipes. A
+# supplied coordinate can then select its density before graph expansion,
+# while both recipes share the observation logarithm and shape normalizer.
+@kernel _gamma_rate_logpdf(x::Float64, shape::Float64, rate::Float64,
+        log_shape_gamma::Float64, log_x::Float64) = begin
+    log_rate::Float64 = rate > 0 ? log(rate) : -Inf
+    value::Float64 = (x >= 0 || isnan(x)) & (shape > 0) & (log_rate > -Inf) ?
+        (x == Inf ? -Inf : shape * log_rate - log_shape_gamma +
+         (x == 0 && shape == 1 ? 0.0 : (shape - 1) * log_x) - rate * x) : -Inf
+end
+
+@kernel _gamma_linked_logpdf(x::Float64, shape::Float64, log_rate::Float64,
+        log_shape_gamma::Float64, log_x::Float64) = begin
+    scaled_x::Float64 = if x > 0 && isfinite(x)
+        exp(log_rate + log_x)
+    elseif x == 0
+        # Preserve the observation derivative at a finite density boundary.
+        _split_scale_product(x, log_rate)
+    else
+        0.0
+    end
+    value::Float64 = (x >= 0 || isnan(x)) & (shape > 0) & (log_rate > -Inf) ?
+        (x == Inf ? -Inf : x == 0 ?
+            shape * log_rate - log_shape_gamma + (shape == 1 ? 0.0 : (shape - 1) * log_x) - scaled_x :
+            shape * (log_rate + log_x) - log_x - log_shape_gamma - scaled_x) : -Inf
+end
+
 const GAMMA_KERNEL_SOURCE = raw"""
-using ReactiveKernelsDistributionKernels.DistributionKernelSources: loggamma, _gamma_log_tail
+using ReactiveKernelsDistributionKernels.DistributionKernelSources: loggamma, _gamma_log_tail, _gamma_linked_logpdf, _gamma_rate_logpdf
 using SpecialFunctions: gamma_inc, gamma_inc_inv
 
 @kernel gamma(shape::Float64, rate::Float64) = begin
@@ -907,16 +1047,21 @@ using SpecialFunctions: gamma_inc, gamma_inc_inv
     rate::Float64 = exp(log_rate)
     scale::Float64 = 1 / rate
     rate::Float64 = 1 / scale
+    mu::Float64 = shape / rate
+    log_mu::Float64 = mu > 0 ? log(mu) : NaN
+    mu::Float64 = exp(log_mu)
+    log_shape::Float64 = shape > 0 ? log(shape) : -Inf
+    log_rate::Float64 = log_shape - log_mu
+    rate::Float64 = shape / mu
 
     logpdf(x::Float64)::Float64 = begin
         # This input-only term can bind once even when shape selects the
         # zero-observation density branch. Guard zero as well: the finite
         # unit-shape density must not differentiate an unused singular log.
         log_x::Float64 = x <= 0 ? -Inf : log(x)
-        (x >= 0 || isnan(x)) & (shape > 0) & (log_rate > -Inf) ?
-            (x == Inf ? -Inf : shape * log_rate - log_shape_gamma +
-             (x == 0 && shape == 1 ? 0.0 : (shape - 1) * log_x) - rate * x) :
-            -Inf
+        lp::Float64 = _gamma_linked_logpdf(x, shape, log_rate, log_shape_gamma, log_x)
+        lp::Float64 = _gamma_rate_logpdf(x, shape, rate, log_shape_gamma, log_x)
+        lp
     end
     cdf(x::Float64)::Float64 =
         x <= 0 ? 0.0 : first(gamma_inc(shape, rate * x))
@@ -928,17 +1073,69 @@ using SpecialFunctions: gamma_inc, gamma_inc_inv
 end
 """
 
+# One exponential supplies both sides of a mean logit. Differentiating the
+# signed branch also gives the common slope at eta == 0.
+ReactiveKernels.@_record_source @inline function _beta_logit_shapes(eta, precision)
+    positive = eta > 0
+    odds = exp(ifelse(positive, -eta, eta))
+    denominator = 1 + odds
+    alpha = precision * (ifelse(positive, 1.0, odds) / denominator)
+    beta = precision * (ifelse(positive, odds, 1.0) / denominator)
+    return alpha, beta, odds
+end
+
+# Below the smallest normal shape, a reciprocal shape in the ordinary beta
+# derivative can overflow. The shifted recurrence uses its supplied log odds.
+const _MIN_NORMAL_SHAPE = floatmin(Float64)
+
 # Continuous unit-interval family with two positive shapes. `cdf` is the
 # regularized incomplete beta I_x(a, b); `quantile` its inverse.
+@kernel _beta_linked_logpdf(x::Float64, logit_mu::Float64, precision::Float64) = begin
+    inside::Bool = 0 < x && x < 1
+    log_x::Float64 = inside ? log(x) : 0.0
+    log1m_x::Float64 = inside ? log1p(-x) : 0.0
+    value::Float64 = if inside && precision > 0
+        linked_a, linked_b, odds = _beta_logit_shapes(logit_mu, precision)
+        # B(a+1,b+1) = B(a,b) a b / (precision (1+precision)).
+        normalization = if min(linked_a, linked_b) < _MIN_NORMAL_SHAPE
+            log_odds = ifelse(logit_mu > 0, -logit_mu, logit_mu)
+            log(precision) - log1p(precision) + log_odds - 2 * log1p(odds) -
+                logbeta(1 + linked_a, 1 + linked_b)
+        else
+            -logbeta(linked_a, linked_b)
+        end
+        (linked_a - 1) * log_x + (linked_b - 1) * log1m_x + normalization
+    else
+        -Inf
+    end
+end
+
 const BETA_KERNEL_SOURCE = raw"""
-using ReactiveKernelsDistributionKernels.DistributionKernelSources: logbeta
+using ReactiveKernelsDistributionKernels.DistributionKernelSources: _beta_linked_logpdf, logbeta
 using SpecialFunctions: beta_inc, beta_inc_inv
 
+import LogExpFunctions
+
 @kernel beta(a::Float64, b::Float64) = begin
-    logpdf(x::Float64)::Float64 =
-        (x > 0) & (x < 1) ?
-            (a - 1) * log(x) + (b - 1) * log1p(-x) - logbeta(a, b) :
-            -Inf
+    precision::Float64 = a + b
+    mu::Float64 = a / precision
+    logit_mu::Float64 = log(a) - log(b)
+    mu::Float64 = LogExpFunctions.logistic(logit_mu)
+    a::Float64 = precision * mu
+    b::Float64 = precision * (1 - mu)
+    a::Float64 = precision * LogExpFunctions.logistic(logit_mu)
+    b::Float64 = precision * LogExpFunctions.logistic(-logit_mu)
+
+    logpdf(x::Float64)::Float64 = begin
+        # With natural shapes these two coefficients can bind independently
+        # of a sampled observation, including in an ordinary Beta prior.
+        a_minus_one::Float64 = a - 1
+        b_minus_one::Float64 = b - 1
+        value::Float64 = _beta_linked_logpdf(x, logit_mu, precision)
+        value::Float64 = 0 < x && x < 1 ?
+            a_minus_one * log(x) + b_minus_one * log1p(-x) - logbeta(a, b) : -Inf
+        value
+    end
     cdf(x::Float64)::Float64 =
         x <= 0 ? 0.0 : (x >= 1 ? 1.0 : first(beta_inc(a, b, x)))
     ccdf(x::Float64)::Float64 =
@@ -954,14 +1151,18 @@ end
 # The lazy zero-count arms omit zero log-probability terms, including
 # the degenerate n=0 distribution and p=0/1 endpoint masses.
 const BINOMIAL_KERNEL_SOURCE = raw"""
-using ReactiveKernelsDistributionKernels.DistributionKernelSources: loggamma
+using ReactiveKernelsDistributionKernels.DistributionKernelSources: loggamma, _log1mexp_negexp
 using LogExpFunctions: log1pexp
 using ReactiveKernels: @additive_endpoints, rk_log1pexp
 using SpecialFunctions: beta_inc
 
+import LogExpFunctions
+
 @additive_endpoints logpdf (logkernel, lognormalizer) (observed, n) @kernel binomial(n::Int, p::Float64) = begin
     logit::Float64 = log(p) - log1p(-p)
-    p::Float64 = 1 / (1 + exp(-logit))
+    p::Float64 = LogExpFunctions.logistic(logit)
+    cloglog::Float64 = log(-log1p(-p))
+    p::Float64 = LogExpFunctions.cexpexp(cloglog)
     logp::Float64 = -log1pexp(-logit)
     log1mp::Float64 = -log1pexp(logit)
 
@@ -989,6 +1190,9 @@ using SpecialFunctions: beta_inc
                  (observed == 0 ? 0.0 : observed * log(p)) +
                  (observed == n ? 0.0 : (n - observed) * log1p(-p))) :
                 -Inf
+        lp::Float64 = (observed >= 0) & (observed <= n) ?
+            coefficient + (observed == 0 ? 0.0 : observed * _log1mexp_negexp(cloglog)) -
+            (observed == n ? 0.0 : (n - observed) * exp(cloglog)) : -Inf
         lp
     end
     cdf(observed::Int)::Float64 =
@@ -1013,24 +1217,45 @@ end
 # `observed == 0` tail are LAZY branches, so nothing is evaluated on an
 # invalid side (CONTRIBUTING.md).
 @kernel _nb2_logkernel(observed::Int, mu::Float64, phi::Float64) = begin
-    y = float(observed)
-    value::Float64 = observed >= 0 && mu >= 0 && phi > 0 ?
-        logrising(phi, observed) - phi * log1p(mu / phi) +
-            (observed == 0 ? 0.0 : -y * log1p(phi / mu)) : -Inf
+    log_mu::Float64 = mu >= 0 ? log(mu) : NaN
+    mu::Float64 = exp(log_mu)
+    # Guard the rising factorial and the probability terms in the supplied
+    # mean coordinate. Each arm returns the scalar log density.
+    value::Float64 = if observed >= 0 && phi > 0 && !isnan(log_mu)
+        t = log_mu - log(phi)
+        linear = t > 0 ? -phi * t : (observed == 0 ? 0.0 : observed * t)
+        logrising(phi, observed) + (linear - (phi + observed) * rk_log1pexp(ifelse(t > 0, -t, t)))
+    else
+        -Inf
+    end
+    value::Float64 = if observed >= 0 && phi > 0 && mu >= 0
+        logrising(phi, observed) + (-phi * log1p(mu / phi) -
+            (observed == 0 ? 0.0 : observed * log1p(phi / mu)))
+    else
+        -Inf
+    end
 end
+const _nb2_logkernel_log_mu = extract(_nb2_logkernel; have=(:observed, :log_mu, :phi), want=:value)
+
 @kernel _count_lognormalizer(observed::Int) = begin
     value::Float64 = observed > 0 ? -loggamma(observed + 1.0) : 0.0
 end
 
 const NEGATIVE_BINOMIAL2_KERNEL_SOURCE = raw"""
-using ReactiveKernelsDistributionKernels.DistributionKernelSources: _count_lognormalizer, _nb2_logkernel
+using ReactiveKernelsDistributionKernels.DistributionKernelSources: _count_lognormalizer, _nb2_logkernel,
+    _nb2_logkernel_log_mu
 using SpecialFunctions: beta_inc
 
 using ReactiveKernels: @additive_endpoints
 
 @additive_endpoints logpdf (logkernel, lognormalizer) (observed,) @kernel negative_binomial2(mu::Float64, phi::Float64) = begin
-    logpdf(observed::Int)::Float64 = _nb2_logkernel(observed, mu, phi) +
-        _count_lognormalizer(observed)
+    log_mu::Float64 = mu >= 0 ? log(mu) : NaN
+    mu::Float64 = exp(log_mu)
+    logpdf(observed::Int)::Float64 = begin
+        lp::Float64 = _nb2_logkernel_log_mu(observed, log_mu, phi)
+        lp::Float64 = _nb2_logkernel(observed, mu, phi)
+        lp + _count_lognormalizer(observed)
+    end
     cdf(observed::Int)::Float64 = observed < 0 ? 0.0 :
         first(beta_inc(phi, observed + 1.0, phi / (phi + mu)))
     ccdf(observed::Int)::Float64 = observed < 0 ? 1.0 :
@@ -1050,20 +1275,47 @@ end
 # support guard is a LAZY branch, so nothing is evaluated on an invalid
 # side (CONTRIBUTING.md). No cdf/quantile (discrete inversion);
 # only `logpdf` is exposed (the NB2 precedent).
+# The factor depending on the log shape includes r*log(p). It can stay
+# finite after exp(log_r) overflows. The caller supplies a supported count
+# and leaves the ordinary count normalizer outside this calculation.
+ReactiveKernels.@_record_source @inline function _nb_tail_mass(log_r, log_p, y)
+    if log_r > _LOG_MAX_FLOAT - log(_LOG_MAX_FLOAT)
+        # The rising factorial tends to r^y. Even if r overflows, r*log(p)
+        # can still be recovered from its log magnitude.
+        return y * log_r - exp(log_r + log(-log_p))
+    end
+    r = exp(min(log_r, _LOG_MAX_FLOAT))
+    y == 0 && return r * log_p
+    # logGamma(1 + r) - log_r retains the denominator at subnormal shapes.
+    return (loggamma(y + r) - loggamma(1 + r)) + log_r + r * log_p
+end
+
 const NEGATIVE_BINOMIAL_KERNEL_SOURCE = raw"""
-using ReactiveKernelsDistributionKernels.DistributionKernelSources: loggamma
+using ReactiveKernelsDistributionKernels.DistributionKernelSources: loggamma, logrising,
+    _LOG_MAX_FLOAT, _MIN_NORMAL_SHAPE, _nb_tail_mass
 using LogExpFunctions: log1p
 
 using SpecialFunctions: beta_inc
 
 @kernel negative_binomial(r::Float64, p::Float64) = begin
+    log_r::Float64 = r > 0 ? log(r) : -Inf
+    r::Float64 = exp(log_r)
     logpdf(observed::Int)::Float64 = begin
-        valid::Bool = (observed >= 0) & (r > 0) & (p > 0) & (p < 1)
         y::Float64 = float(observed)
-        valid ?
-            (loggamma(y + r) - loggamma(r) - loggamma(y + 1.0) +
-             r * log(p) + y * log1p(-p)) :
+        lp::Float64 = (observed >= 0) & (r > 0) & (p > 0) & (p < 1) ?
+            loggamma(y + r) - loggamma(r) - loggamma(y + 1.0) +
+                r * log(p) + y * log1p(-p) : -Inf
+        lp::Float64 = if !((observed >= 0) & isfinite(log_r) & (p > 0) & (p < 1))
             -Inf
+        elseif log(_MIN_NORMAL_SHAPE) <= log_r && log_r <= _LOG_MAX_FLOAT - log(_LOG_MAX_FLOAT)
+            shape = exp(min(log_r, _LOG_MAX_FLOAT))
+            logrising(shape, y) + shape * log(p) - loggamma(y + 1.0) + y * log1p(-p)
+        elseif observed == 0
+            _nb_tail_mass(log_r, log(p), 0.0)
+        else
+            _nb_tail_mass(log_r, log(p), y) - loggamma(y + 1.0) + y * log1p(-p)
+        end
+        lp
     end
     cdf(observed::Int)::Float64 = observed < 0 ? 0.0 :
         first(beta_inc(r, observed + 1.0, p))
@@ -1073,33 +1325,46 @@ using SpecialFunctions: beta_inc
 end
 """
 
-# Continuous positive family: Stan's `weibull(alpha, sigma)` over
-# Distributions.jl's `Weibull(α, θ)` (shape k = α, scale θ = σ —
-# Julia→Stan passthrough). BRM's Weibull response role
-# (`y ~ Weibull(k, exp(mu))` with a `log(θ)` predictor and a scalar
-# shape). `logpdf` is the FULL Stan lpdf (Stan `propto=false` keeps all
-# summands; cross-backend absolute-value comparison is load-bearing on
-# this), spelled operation-for-operation after Stan's `weibull_lpdf`
-# (`pow(y * inv(sigma), alpha)` reciprocal-multiply, BridgeStan 2.9.0
-# `stan/math/prim/prob/weibull_lpdf.hpp`): `log_theta` is the
-# authoritative log-scale HAVE route (the Poisson `log_rate` precedent),
-# so a log-link predictor supplies it directly with no `log(exp())`
-# round trip. The support guard is a LAZY branch, so nothing is
-# evaluated on an invalid side (CONTRIBUTING.md). `cdf` and
-# `quantile` are closed-form (the exponential precedent).
+# The log-scale route keeps both the Jacobian and the power in log space.
+# For a positive observation, (x/θ)^k = exp(k*(log(x)-log(θ))).
+# The separate x == 0 arm preserves the shape-dependent boundary density.
+# Each branch returns its value: a name assigned in one branch and read after
+# the conditional has no translation in the JAX emitter.
+ReactiveKernels.@_record_source @inline function _weibull_log_power(log_k, k, delta)
+    if log_k <= _LOG_MAX_FLOAT
+        return k * delta
+    elseif delta == 0
+        return 0.0
+    end
+    # k * delta can be finite even when k overflows.
+    magnitude = exp(log_k + log(abs(delta)))
+    return delta > 0 ? magnitude : -magnitude
+end
+
+ReactiveKernels.@_record_source @inline function _weibull_positive_density(log_k, k, log_x, log_theta)
+    log_power = _weibull_log_power(log_k, k, log_x - log_theta)
+    return log_power == Inf ? -Inf : log_k - log_x + log_power - exp(log_power)
+end
+
 const WEIBULL_KERNEL_SOURCE = raw"""
+using ReactiveKernelsDistributionKernels.DistributionKernelSources: _LOG_MAX_FLOAT, _weibull_positive_density
+
 @kernel weibull(k::Float64, theta::Float64) = begin
     log_theta::Float64 = log(theta)
     theta::Float64 = exp(log_theta)
     inv_theta::Float64 = 1 / theta
+    log_k::Float64 = k > 0 ? log(k) : -Inf
+    k::Float64 = exp(log_k)
 
     logpdf(x::Float64)::Float64 = begin
-        valid::Bool = (x >= 0) & (k > 0) & (theta > 0)
+        density_k::Float64 = k > 0 ? k : 0.0
+        density_k::Float64 = exp(min(log_k, _LOG_MAX_FLOAT))
+        valid::Bool = (x >= 0) & (log_k > -Inf) & (log_theta > -Inf)
+        log_x::Float64 = x > 0 && isfinite(x) ? log(x) : 0.0
         valid ?
             (x == Inf ? -Inf : (x == 0 ?
-                (k == 1 ? -log_theta : (k < 1 ? Inf : -Inf)) :
-                (log(k) - log_theta + (k - 1) * (log(x) - log_theta) -
-                 (x * inv_theta)^k))) :
+                (log_k == 0 ? -log_theta : (log_k < 0 ? Inf : -Inf)) :
+                _weibull_positive_density(log_k, density_k, log_x, log_theta))) :
             (isnan(x) ? NaN : -Inf)
     end
     cdf(x::Float64)::Float64 =
@@ -1118,10 +1383,8 @@ end
 # `beta_binomial(n, alpha, beta)` with the FULL lpmf including the binomial
 # coefficient and both lbeta terms (Stan `propto=false` keeps them;
 # cross-backend absolute-value comparison is load-bearing on this).
-# Shapes are Stan-native; mean-precision callers precompute
-# `alpha = mu*kappa`, `beta = (1-mu)*kappa` at the boundary (the Beta
-# precedent). No cdf/quantile (discrete inversion); only `logpdf` is
-# exposed (the NB2 precedent). Up to _LOGRISING_PRODUCT_MAX trials the two
+# The graph also derives both shapes from a mean logit and precision.
+# For small trial counts the two
 # lbeta terms are written as log rising factorials,
 # logbeta(k + α, n - k + β) - logbeta(α, β) =
 # log(α)_k + log(β)_(n-k) - log(α + β)_n, whose `logrising` products give
@@ -1130,22 +1393,67 @@ end
 # shape accuracy and avoiding three gamma differences for large counts.
 const BETA_BINOMIAL_KERNEL_SOURCE = raw"""
 using ReactiveKernelsDistributionKernels.DistributionKernelSources: loggamma, logbeta, logrising,
-    _LOGRISING_PRODUCT_MAX, _LOGRISING_SHAPE_MAX
+    _LOGRISING_PRODUCT_MAX, _LOGRISING_SHAPE_MAX, _beta_logit_shapes, _MIN_NORMAL_SHAPE
 
 using ReactiveKernelsDistributionKernels.DistributionKernelSources: rk_beta_binomial_cdf, rk_beta_binomial_ccdf
 
+import LogExpFunctions
+
 @kernel beta_binomial(n::Int, alpha::Float64, beta::Float64) = begin
-    logpdf(observed::Int)::Float64 =
-        (observed >= 0) & (observed <= n) ?
-            (loggamma(n + 1.0) - loggamma(observed + 1.0) -
-             loggamma(n - observed + 1.0) +
-             ((n <= _LOGRISING_PRODUCT_MAX) & (alpha > 0) & (beta > 0) &
-              (alpha + beta <= _LOGRISING_SHAPE_MAX) ?
-                (logrising(alpha, observed) + logrising(beta, n - observed) -
-                 logrising(alpha + beta, n)) :
-                (logbeta(observed + alpha, n - observed + beta) -
-                 logbeta(alpha, beta)))) :
+    precision::Float64 = alpha + beta
+    mu::Float64 = alpha / precision
+    logit_mu::Float64 = log(alpha) - log(beta)
+    mu::Float64 = LogExpFunctions.logistic(logit_mu)
+    alpha::Float64 = precision * mu
+    beta::Float64 = precision * (1 - mu)
+    alpha::Float64 = precision * LogExpFunctions.logistic(logit_mu)
+    beta::Float64 = precision * LogExpFunctions.logistic(-logit_mu)
+
+    logpdf(observed::Int)::Float64 = begin
+        coefficient::Float64 = 0 <= observed <= n ?
+            loggamma(n + 1.0) - loggamma(observed + 1.0) - loggamma(n - observed + 1.0) : 0.0
+        probability::Float64 = if 0 <= observed <= n
+            if (n <= _LOGRISING_PRODUCT_MAX) & (alpha > 0) & (beta > 0) &
+                    (alpha + beta <= _LOGRISING_SHAPE_MAX)
+                logrising(alpha, observed) + logrising(beta, n - observed) - logrising(alpha + beta, n)
+            else
+                logbeta(observed + alpha, n - observed + beta) - logbeta(alpha, beta)
+            end
+        else
             -Inf
+        end
+        probability::Float64 = if 0 <= observed <= n && precision > 0
+            linked_a, linked_b, odds = _beta_logit_shapes(logit_mu, precision)
+            if min(linked_a, linked_b) < _MIN_NORMAL_SHAPE
+                if n == 0
+                    0.0
+                else
+                    # Shift both shapes up by one in the prior and posterior
+                    # beta functions. Their recurrence cancels one factor of
+                    # precision. A count of zero cancels that shape's factor.
+                    log_den = log1p(odds)
+                    positive = logit_mu > 0
+                    remaining = n - observed
+                    successes = observed == 0 ? 0.0 : ifelse(positive, 0.0, logit_mu) -
+                        log_den - log(linked_a + observed)
+                    failures = remaining == 0 ? 0.0 : ifelse(positive, -logit_mu, 0.0) -
+                        log_den - log(linked_b + remaining)
+                    correction = log(precision + n) + log1p(precision + n) - log1p(precision) +
+                        (0 < observed && observed < n ? log(precision) : 0.0) + successes + failures
+                    logbeta(1 + linked_a + observed, 1 + linked_b + remaining) -
+                        logbeta(1 + linked_a, 1 + linked_b) + correction
+                end
+            elseif n <= _LOGRISING_PRODUCT_MAX && precision <= _LOGRISING_SHAPE_MAX
+                logrising(linked_a, observed) + logrising(linked_b, n - observed) -
+                    logrising(precision, n)
+            else
+                logbeta(observed + linked_a, n - observed + linked_b) - logbeta(linked_a, linked_b)
+            end
+        else
+            -Inf
+        end
+        coefficient + probability
+    end
     cdf(observed::Int)::Float64 = rk_beta_binomial_cdf(n, alpha, beta, observed)
     ccdf(observed::Int)::Float64 = rk_beta_binomial_ccdf(n, alpha, beta, observed)
 
@@ -1308,9 +1616,11 @@ using LogExpFunctions: logaddexp, log1pexp
 
 using SpecialFunctions: beta_inc
 
+import LogExpFunctions
+
 @kernel zero_inflated_binomial(n::Int, p::Float64, zi::Float64) = begin
     logit::Float64 = log(p) - log1p(-p)
-    p::Float64 = 1 / (1 + exp(-logit))
+    p::Float64 = LogExpFunctions.logistic(logit)
     logp::Float64 = -log1pexp(-logit)
     log1mp::Float64 = -log1pexp(logit)
 
@@ -1414,9 +1724,11 @@ end
 const ZERO_INFLATED_BINOMIAL_LOGIT_ZI_KERNEL_SOURCE = raw"""
 using LogExpFunctions: logaddexp, log1pexp
 
+import LogExpFunctions
+
 @kernel zero_inflated_binomial_logit_zi(n::Int, p::Float64, zi_logit::Float64) = begin
     logit::Float64 = ((p >= 0) & (p <= 1)) ? log(p) - log1p(-p) : NaN
-    p::Float64 = 1 / (1 + exp(-logit))
+    p::Float64 = LogExpFunctions.logistic(logit)
     logzi::Float64 = -log1pexp(-zi_logit)
     log1mzi::Float64 = -log1pexp(zi_logit)
 
@@ -1480,7 +1792,8 @@ as `Distributions.Bernoulli(p)`.
 
 Named bindings: `logit`, the log-odds `log(p / (1 - p))`, in place of `p`, as
 in `bernoulli(; logit = η).logpdf(y)`; it stays exact where `p` would round to
-0 or 1.
+0 or 1. `cloglog`, the complementary log-log value `log(-log1p(-p))`, also
+replaces `p` and evaluates either observed outcome directly.
 
 Endpoints: `logpdf(observed)`, `cdf(observed)`, `quantile(q)`.
 """
@@ -1626,6 +1939,7 @@ scale.
 
 Named bindings: `scale`, which is `1 / rate`, or `log_rate`, the logarithm of
 `rate`, in place of `rate`, as in `gamma(; shape = α, scale = θ).logpdf(x)`.
+The mean `mu` or its logarithm `log_mu` can also replace the rate.
 
 Endpoints: `logpdf(x)`, `cdf(x)`, `ccdf(x)`, `logcdf(x)`, `logccdf(x)`,
 `quantile(p)`.
@@ -1638,6 +1952,8 @@ const gamma = _OTHER_DISTRIBUTION_BINDINGS[11]
 Beta law of `x` in `[0, 1]` with shapes `a > 0` and `b > 0`: the same law as
 `Distributions.Beta(a, b)`.
 
+Named bindings: supply `precision`, the sum of the shapes, with the mean `mu` or its log odds `logit_mu`.
+
 Endpoints: `logpdf(x)`, `cdf(x)`, `ccdf(x)`, `quantile(p)`.
 """
 const beta = _OTHER_DISTRIBUTION_BINDINGS[12]
@@ -1648,7 +1964,7 @@ const beta = _OTHER_DISTRIBUTION_BINDINGS[12]
 Binomial law of the number of successes in `n` trials with success
 probability `p`: the same law as `Distributions.Binomial(n, p)`.
 
-Named bindings: `logit`, the log-odds `log(p / (1 - p))`, in place of `p`.
+Named bindings: `logit`, the log-odds `log(p / (1 - p))`, or `cloglog`, its complementary log-log coordinate, in place of `p`.
 
 Endpoints: `logpdf(observed)`, `cdf(observed)`, `ccdf(observed)`, and the two
 terms whose sum is `logpdf`: `logkernel(observed)`, which reads `p`, and
@@ -1663,6 +1979,8 @@ Negative binomial law of a count with mean `mu` and variance
 `mu + mu^2 / phi`, Stan's `neg_binomial_2(mu, phi)`: the same law as
 `Distributions.NegativeBinomial(phi, phi / (mu + phi))`.
 
+Named bindings: `log_mu`, the logarithm of the mean.
+
 Endpoints: `logpdf(observed)`, `logkernel(observed)`, `lognormalizer(observed)`,
 `cdf(observed)`, `ccdf(observed)`. The log density is the sum of the log
 kernel and the data-only log normalizer, `-log(observed!)` on the support.
@@ -1675,6 +1993,8 @@ const negative_binomial2 = _OTHER_DISTRIBUTION_BINDINGS[14]
 Beta-binomial law of a count in `0:n`: binomial over `n` trials with a success
 probability drawn from a beta law with shapes `alpha` and `beta`. The same law
 as `Distributions.BetaBinomial(n, alpha, beta)`.
+
+Named bindings: use `precision`, the sum of the shapes, with the mean `mu` or its log odds `logit_mu` for the given trial count.
 
 Endpoints: `logpdf(observed)`, `cdf(observed)`, `ccdf(observed)`.
 """
@@ -1737,6 +2057,8 @@ with success probability `p`: the same law as
 `Distributions.NegativeBinomial(r, p)`, and Stan's
 `neg_binomial(r, p / (1 - p))`.
 
+Named bindings: `log_r`, the logarithm of the shape.
+
 Endpoints: `logpdf(observed)`, `cdf(observed)`, `ccdf(observed)`.
 """
 const negative_binomial = _OTHER_DISTRIBUTION_BINDINGS[20]
@@ -1747,7 +2069,7 @@ const negative_binomial = _OTHER_DISTRIBUTION_BINDINGS[20]
 Weibull law of `x ≥ 0` with shape `k > 0` and scale `theta > 0`: the same law
 as `Distributions.Weibull(k, theta)`.
 
-Named bindings: `log_theta`, the logarithm of `theta`, in place of `theta`.
+Named bindings: `log_k` and `log_theta`, the logarithms of the shape and scale, respectively.
 
 Endpoints: `logpdf(x)`, `cdf(x)`, `ccdf(x)`, `logcdf(x)`, `logccdf(x)`,
 `quantile(p)`.
