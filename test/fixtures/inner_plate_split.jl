@@ -172,6 +172,19 @@ end
     total::Float64 = sum(pointwise)
 end
 
+# The arm binds an endpoint with a written number beside a live value. The
+# number feeds a data-only computation, and the live part reads it too.
+counted_shift(y, shape) = (calls[] += 1; log(y + shape))
+@kernel written_endpoint(shape::Float64, scale::Float64) = begin
+    value(d::Float64)::Float64 = scale * shape - counted_shift(d, shape)
+end
+@kernel written_number_arm(q, y) = begin
+    pointwise = plate(y, q) do d, parameter
+        parameter > -0.5 ? written_endpoint(; shape = 3.0, scale = parameter).value(d) : 0.0
+    end
+    total::Float64 = sum(pointwise)
+end
+
 # A range is no cache value, so the arm keeps its producer.
 @kernel uncacheable_arm(q, y) = begin
     pointwise = plate(y, q) do d, parameter

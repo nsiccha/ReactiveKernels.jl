@@ -793,6 +793,11 @@ function _partial_stable_leaf(leaf, mapping, names, positions, op)
     rewritten === ast ? nothing : compile(rewritten)
 end
 
+# A number written in the kernel's source: a recipe of no inputs whose source
+# is the number itself.
+_partial_written_literal(r::Recipe) =
+    isempty(r.inputs) && r.op isa _KernelSourceOp && r.source isa Number
+
 # Inline endpoints and sequential arm bindings already have an authored graph.
 # Its dependency edges distinguish bound expressions from live locals without
 # speculating across lexical scope. Lift its pure data-only prefix into the
@@ -838,6 +843,15 @@ Base.@nospecializeinfer function _partial_speculate_graph_arm!(nodes, plans, nam
     canon_id(arm.graph, only(arm.want).id) in owned && return
     frontier = filter(v -> !(canon_id(g, v.id) in bound),
                       _partial_constants(arm, owned, residual))
+    # A written literal the arm reads stays a literal in the arm, as it does
+    # in a cell: read from a slot it would be a run-time value, and the arm's
+    # code would no longer be specialized on it. Its producer stays in the
+    # prefix as well, where it can feed a prepared computation.
+    literals = Dict{ValueId,Recipe}(canon_id(arm.graph, only(q.outputs).id) => q
+        for q in prefix if _partial_written_literal(q) && !haskey(speculative, q.id))
+    written = Recipe[literals[canon_id(arm.graph, v.id)] for v in frontier
+                     if haskey(literals, canon_id(arm.graph, v.id))]
+    filter!(v -> !haskey(literals, canon_id(arm.graph, v.id)), frontier)
     isempty(frontier) && return
     selected = _partial_frontier_prefix(arm, prefix, frontier)
     available = Dict(canon_id(arm.graph, v.id) => positions[v.name] for v in arm.have)
@@ -859,6 +873,7 @@ Base.@nospecializeinfer function _partial_speculate_graph_arm!(nodes, plans, nam
     mapped(v) = get(renamed, canon_id(ag, v.id), v)
     recipes = Recipe[Recipe(q.id, Tuple(mapped(v) for v in q.inputs), q.outputs,
         q.op, q.cost, nothing, false, q.source) for q in residual]
+    prepend!(recipes, written)
     template = Plan(copied, arm.have, arm.want, arm.recipes, arm.producer,
                     arm.cost, arm.candidates)
     cut = _partial_subplan(template, Value[arm.have..., mapped.(frontier)...],
@@ -1200,8 +1215,7 @@ Base.@nospecializeinfer function _partial_plate_analysis(
             T = cell_types[cid]
             # A written literal can feed a cached computation and still be
             # inlined in the live cell without reading a cache slot.
-            if cid in frontier_ids && cid != want_id && isempty(r.inputs) &&
-                    r.op isa _KernelSourceOp && r.source isa Number &&
+            if cid in frontier_ids && cid != want_id && _partial_written_literal(r) &&
                     !haskey(speculative, r.id)
                 push!(uncached, r.id)
                 continue
