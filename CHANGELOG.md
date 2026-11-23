@@ -61,9 +61,8 @@ are recorded in the git history only.
   factorial stay accurate where the two log-gammas cancel: at shape 2^60 the
   subtraction returns zero for a count of one, and the new value agrees with
   a 256-bit reference to 2e-15. The shared rising factorial that the count
-  laws call multiplies through 64 factors for the value with its slope.
-  Where only the value is wanted and the shape is below 256, it multiplies
-  through 32 factors and takes the two log-gammas beyond.
+  laws call multiplies through 32 factors below a shape of 256 and takes the
+  two log-gammas beyond; from 256 on it multiplies through 64.
 - Rows that share bound keys are grouped once per binding by one stable
   partition, read by gather runs, duplicate-row weighting (flat and nested)
   and the grouped and the mixed least-squares statistics. A plate whose only

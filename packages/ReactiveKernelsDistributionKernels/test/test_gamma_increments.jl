@@ -237,28 +237,26 @@ end
     end
 end
 
-# The value alone multiplies through one chunk of factors, where the product
-# is no slower than two log-gammas, and the value with its slope through the
-# whole product range. Below a shape of 256 the two log-gammas give the same
-# value beyond that chunk; from 256 on the product keeps it.
-@testset "the value alone stops multiplying after one chunk of factors" begin
+# Below a shape of 256 the product runs through one chunk of factors, where it
+# is no slower than two log-gammas; a longer count takes the two log-gammas.
+# From 256 on the product keeps the whole range. The value and the value with
+# its slope take the same path, so both return the same value.
+@testset "the rising factorial multiplies through one chunk below a shape of 256" begin
     ad = DI.AutoEnzyme(; mode = Enzyme.Reverse)
-    value_product = ReactiveKernels._logrising_value_domain
-    joint_product = ReactiveKernels._logrising_product_domain
-    cut = ReactiveKernels._LOGRISING_VALUE_MAX
+    multiplies = ReactiveKernels._logrising_multiply_domain
+    cut = ReactiveKernels._LOGRISING_SHORT_MAX
     @test cut == 32
     for a in (0.3, 1.5, 37.5, prevfloat(256.0))
-        @test value_product(a, cut) && !value_product(a, cut + 1) && !value_product(a, 64)
-        @test joint_product(a, cut + 1) && joint_product(a, 64) && !joint_product(a, 65)
+        @test multiplies(a, cut) && !multiplies(a, cut + 1) && !multiplies(a, 64)
     end
-    @test value_product(256.0, 33) && value_product(2048.0, 64)
+    @test multiplies(256.0, 33) && multiplies(2048.0, 64) && !multiplies(2048.0, 65)
     rising = ReactiveKernels._rk_logrising
     for a in (1e-3, 0.3, 1.5, 37.5, prevfloat(256.0), 256.0, 300.0), m in (0, 1, 31, 32, 33, 40, 64, 65, 71)
         value = sum(j -> log(big(a) + j), 0:m-1; init = big(0.0))
         slope = sum(j -> inv(big(a) + j), 0:m-1; init = big(0.0))
         @test rising(a, m) ≈ Float64(value) rtol=32eps() atol=4eps()
         got, partial = ReactiveKernels._logrising_joint(a, m)
-        @test got ≈ Float64(value) rtol=32eps() atol=4eps()
+        @test got === rising(a, m)
         @test partial ≈ Float64(slope) rtol=32eps()
         @test DI.derivative(x -> rising(x, m), ad, a) ≈ Float64(slope) rtol=32eps()
     end
