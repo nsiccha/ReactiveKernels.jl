@@ -46,7 +46,11 @@ Requires ReactiveKernels 0.1.371 and ReactiveKernelsDistributionKernels
   row is converted once: beside a precision that is one too, to the law's two
   shapes; beside a precision per row, to the mean and its complement, from
   which each row forms its shapes. The law derives them from the log odds
-  without the loss of the complement that a converted mean has.
+  without the loss of the complement that a converted mean has. A Beta or
+  beta-binomial mean near one therefore keeps its density and its derivative:
+  with the mean converted by value, the log density of
+  `BetaLogit.(eta, kappa)` was 1e-3 off at a logit of 36 and its derivative
+  with respect to the logit 4.5 %.
 - A definition the model names and a law reads through its inverse link runs
   the program of the link written in the slot, in every slot. Beside a law's
   first slot the definition is split as its author could have written it:
