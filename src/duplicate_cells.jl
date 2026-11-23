@@ -29,9 +29,21 @@
 # Weighting adds a multiply and a count load per retained cell. In the
 # family-C row loops the weighted squared residual won at two rows per group;
 # log/exp cells already cost several times the weighting overhead. Charge one
-# unit per retained cell and credit each eliminated cell's planned recipe cost.
-_cell_weight_pays(n, groups, cell::Plan) =
-    groups > 0 && (n - groups) * max(1.0, cell.cost) >= groups
+# unit per retained cell and credit each eliminated cell's planned recipe cost
+# and what the total that reads it spends on a cell (`_fold_cell_cost`).
+_cell_weight_pays(n, groups, cell::Plan, fold_cost = 0.0) =
+    groups > 0 && (n - groups) * (max(1.0, cell.cost) + fold_cost) >= groups
+# What a total spends on each cell besides adding it, in planned-cell units. A
+# log-sum-exp takes an exponential per cell; its weighted form
+# (`_plate_repeated_logsumexp`) takes the same and one multiply. Forced on and
+# off for the same rows (a squared-residual cell and a `log1pexp` cell, 2,000
+# and 12,000 rows, copies adjacent or shuffled, ordinary Reverse), weighted
+# time over unweighted at 1.25 rows per distinct row: density 0.76 to 0.78 and
+# 0.63 to 0.69, value with gradient 0.67 to 0.74 and 0.67 to 0.71; at 2 rows,
+# 0.47 and 0.39 to 0.44, 0.43 to 0.45 and 0.42 to 0.46. A retained cell never
+# cost more than an unweighted one. Three units admit a one-recipe cell at
+# that lowest measured duplication.
+_fold_cell_cost(log_mass::Bool) = log_mass ? 3.0 : 0.0
 # A plate whose gathers already have runs in the authored order is weighted
 # only when its rows repeat twice on average. Forced both ways on the same
 # 12,000 sorted rows through RKPPL samplers, weighted time over unweighted
@@ -528,7 +540,7 @@ Base.@nospecializeinfer function _cell_group_recipe(
     append!(keys, bound_data(v) for v in sources.leaves)
     lanes, counts = isempty(indices_key) && isempty(keys) && isempty(contents) ?
         ([1], [n]) : _cell_group_lanes(Tuple(keys), indices_key, Tuple(contents))
-    weighted = _cell_weight_pays(n, length(lanes), inner)
+    weighted = _cell_weight_pays(n, length(lanes), inner, _fold_cell_cost(log_mass))
     # Weighting removes duplicate rows; gather runs can still share loads
     # and reverse accumulations among the representatives of different rows.
     # A plate whose gathers already have runs needs more copies to pay

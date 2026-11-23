@@ -454,6 +454,63 @@ end
     end
 end
 
+# One score per row under a log-sum-exp, and the same cell under a sum.
+@kernel logsum_rows(coef::Vector{Float64}, x::Vector{Float64}, s::Vector{Float64}) = begin
+    alpha::Float64 = coef[1]
+    beta::Float64 = coef[2]
+    scores = plate(alpha, beta, x, s) do a, b, z, o
+        cell::Float64 = o - log1pexp(a + b * z)
+        cell
+    end
+    total::Float64 = logsumexp(scores)
+    return total
+end
+@kernel sum_rows(coef::Vector{Float64}, x::Vector{Float64}, s::Vector{Float64}) = begin
+    alpha::Float64 = coef[1]
+    beta::Float64 = coef[2]
+    scores = plate(alpha, beta, x, s) do a, b, z, o
+        cell::Float64 = o - log1pexp(a + b * z)
+        cell
+    end
+    total::Float64 = sum(scores)
+    return total
+end
+
+@testset "a log-sum-exp total weights from a quarter more rows than distinct rows" begin
+    coef = [0.3, -0.7]
+    function oracle(x, s)
+        eta = coef[1] .+ coef[2] .* x
+        cells = s .- log1pexp.(eta)
+        total = logsumexp(cells)
+        share = exp.(cells .- total)
+        total, [-sum(share .* logistic.(eta)), -sum(share .* logistic.(eta) .* x)]
+    end
+    bx, bs = collect(range(-1.5, 2.0; length = 9)), sin.(1:9)
+    # Each removed cell removes an exponential of the total: ten rows over
+    # eight distinct ones are weighted, in any order; eleven over nine are not.
+    for (rows, distinct) in (([1:8; 1; 5], 8), ([5, 1, 8, 2, 7, 3, 1, 6, 4, 5], 8),
+                             ([1:8; 1:8; 3], 8), ([1:9; 1; 5], 0), (1:9, 0))
+        x, s = bx[rows], bs[rows]
+        k = prepare(logsum_rows; bound = (; x, s))
+        counts = multiplicities(k)
+        @test length(counts) == (distinct > 0)
+        if distinct > 0
+            @test length(only(counts)) == distinct && sum(only(counts)) == length(rows)
+            @test any(r -> r.op === RK._plate_repeated_logsumexp, k.plan.recipes) ||
+                  any(op -> op === RK._plate_repeated_logsumexp, RK._kernel_ops(k))
+        end
+        verify(k, coef, oracle(x, s))
+    end
+    # The same cell under a sum pays one count per retained row and saves no
+    # exponential of the total: ten rows over eight keep their loop.
+    x, s = bx[[1:8; 1; 5]], bs[[1:8; 1; 5]]
+    k = prepare(sum_rows; bound = (; x, s))
+    @test !grouped(k) && isempty(multiplicities(k))
+    @test k(coef) ≈ sum(s .- log1pexp.(coef[1] .+ coef[2] .* x)) rtol = 1e-12
+    k = prepare(sum_rows; bound = (; x = [x; x], s = [s; s]))
+    @test grouped(k) && sum(only(multiplicities(k))) == 2 * length(x)
+end
+
 @testset "duplicate cells: retained loops across data sizes" begin
     shapes = []
     for (distinct, copies) in ((4, 8), (40, 8), (400, 16))
