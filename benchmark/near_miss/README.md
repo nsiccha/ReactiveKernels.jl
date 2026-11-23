@@ -417,9 +417,11 @@ load of about 60 on 32 logical CPUs.
 The first four rows and the nested guard have the same emitted program before
 and after. The hand-written row loop takes the logarithm in every row.
 
-For a location that is per-cell data the pass moved the scale out of `z^2`
-already. Written as `abs2(z)` or `z * z` the same cell took 203 / 668 and
-201 / 661 ns; both now read as the square and take 64 / 266 and 64 / 259 ns.
+For a per-cell location, extracting the scale from `abs2(z)` or `z * z`
+reduced the two timings from 203 / 668 and 201 / 661 ns to 64 / 266 and
+64 / 259 ns. This experiment lost small rows. For `x = 1e-170` and
+`s = 1e-150`, squaring `x / s` gives `1e-40`, while squaring `x` first
+gives zero. Both spellings keep the scaled residual in the row.
 
 The last row of the table is the remaining distance: with a live scalar
 location the residual has a shared part, and the pass keeps the division by
@@ -431,13 +433,10 @@ hand-written loop, but the reciprocal's adjoint in an ordinary reverse is the
 scale squared times the scale's derivative and overflows where the derivative
 is finite (a residual of 1e160 at a scale of 1e10). Scaling the cells by an
 exact power of two just above the scale and applying the remaining ratio once
-gave 74 / 313 ns in the pass and is exact at those extremes. With it one
-benchmark port's value-and-gradient call took 40 instead of 31 microseconds
-in every ordinary process: the port's large likelihood loop, which the
-change does not touch and whose instructions stay the same, runs slower once
-the code of the small prior plates after it changes. The cause lies in where
-the compiled code and its stack slots land and was not found, so this form
-is kept on a branch.
+gave 74 / 313 ns in the pass. At location zero and scale one, a single row
+of `1.5e154` overflows when the authored cell squares the residual. This
+experiment returned a finite density. The live-location cell keeps its
+division and square together.
 
 ## Plate reductions
 

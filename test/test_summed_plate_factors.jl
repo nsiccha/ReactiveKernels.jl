@@ -172,7 +172,22 @@ end
     total::Float64 = sum(lp)
     return total
 end
-# Not a square: two different cell values multiplied.
+@kernel quotient_abs2(y::Vector{Float64}, scale::Float64) = begin
+    lp = plate(y) do yi
+        abs2(yi / scale)
+    end
+    total::Float64 = sum(lp)
+    return total
+end
+@kernel quotient_product(y::Vector{Float64}, scale::Float64) = begin
+    lp = plate(y) do yi
+        z = yi / scale
+        z * z
+    end
+    total::Float64 = sum(lp)
+    return total
+end
+# Two different cell values multiplied.
 @kernel cross_product(y::Vector{Float64}, mu::Vector{Float64}, sigma::Float64) = begin
     lp = plate(y, mu) do yi, mi
         ((yi - mi) / sigma) * ((yi + mi) / sigma) - log(sigma)
@@ -347,24 +362,32 @@ _scalar_gradient(k, y, mu, sigma) = Enzyme.autodiff(Enzyme.Reverse, Enzyme.Const
     @test occursin(":condition", _code(prepare(statement_guard)))
 end
 
-@testset "the scale leaves a square however it is written" begin
+@testset "squared quotients retain the scaled residual" begin
     moved(k) = occursin("#factored_factor", _code(k))
-    power = prepare(authored_normal)
-    @test moved(power)
+    for kernel in (quotient_abs2, quotient_product)
+        k = prepare(kernel)
+        for (x, scale) in ((1e-170, 1e-150), (1e-160, 1e-150), (1e-150, 1e-150),
+                           (1e160, 1e10), (2.0, 1.3))
+            y = [x]
+            z = x / scale
+            @test k(y, scale) ≈ z * z
+            dy = zero(y)
+            ds = Enzyme.autodiff(Enzyme.Reverse, Enzyme.Const(k), Enzyme.Active,
+                Enzyme.Duplicated(y, dy), Enzyme.Active(scale))[1][2]
+            @test only(dy) ≈ 2 * z / scale
+            @test ds ≈ -2 * z^2 / scale
+        end
+    end
     for kernel in (squared_abs2, squared_product, squared_inline)
         k = prepare(kernel)
         literal = prepare(kernel; simplify = false)
         @test _factored(k)
-        @test moved(k)
         @test _loops(k.ast) == 2 * _loops(literal.ast)
         for sigma in (0.7, 2.0, 1e-3, 3e5)
             @test k(Y, MU, sigma) ≈ literal(Y, MU, sigma) rtol = 1e-14
-            # `abs2(z)` and `z * z` are `z^2`, to the last bit.
-            @test k(Y, MU, sigma) == power(Y, MU, sigma)
             g, gl = _gradient(k, Y, MU, sigma), _gradient(literal, Y, MU, sigma)
             @test g[1] ≈ gl[1] rtol = 1e-13
             @test g[2] ≈ gl[2] rtol = 1e-13
-            @test g == _gradient(power, Y, MU, sigma)
         end
         # Extreme scales and data: the plate's own loop decides each of these.
         for (y, mu, sigma) in ((Y, MU, 0.0), (Y, MU, Inf), (Y, MU, 1e-160), (Y, MU, 1e160),

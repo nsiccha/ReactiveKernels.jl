@@ -43,8 +43,7 @@
 # shared factor as a divisor is, and the plate's own loop keeps the call.
 #
 # Admission. The factored total is the same real number as the plate's sum.
-# Wherever the plate's value is finite, the factored value and its ordinary
-# reverse derivatives agree with it to rounding:
+# The runtime checks cover these cases:
 # - a shared factor that reads a value (`-0.5 * inv(scale)^2`) is computed once
 #   and used only while it is a normal number, so a scale below about 1e-154
 #   or above about 1e154 runs the plate's own loop;
@@ -56,9 +55,8 @@
 #   with a zero adjoint: each check comes before anything multiplies the value
 #   it checks, so that zero never meets an infinite operand and the shared
 #   values' derivatives stay those of the plate's own loop;
-# - a literal factor (`-1`, `-0.5`) multiplies the cell's own subexpressions,
-#   which overflow exactly where the cell does, and is decided before the
-#   loop alone;
+# - a literal factor (`-1`, `-0.5`) is applied after the sum. The unweighted
+#   sum can overflow even when adding the weighted rows gives a finite total;
 # - two cell parts with different factors (`-0.5 * z^2 - jacobian` of a
 #   LogNormal cell) have no one factor to take out, so each factor goes back
 #   into the cell (`_spf_folded!`). One that reads a value is still computed
@@ -85,8 +83,7 @@
 # the plate's own. It recognises the `@simd` loop of a total-only plate
 # (`_index_run_simd_plate`) whose cell ends in its one running-total update,
 # and reads the cell's statements as terms `a + c * t` through `+`, `-`, `*`,
-# division by a shared value, integer powers, `abs`, `abs2` and a value times
-# itself; any other call that
+# division by a shared value, integer powers and `abs`; any other call that
 # reads the cell is opaque and stays as written. It replaces the loop with
 #
 #     fast = n > 0 && <shared conditions> && total isa Number
@@ -459,12 +456,6 @@ function _spf_callterm(e::Expr, env, ctx::_SPFCtx)
         return _spf_add(terms[1], _spf_neg(terms[2], _spf_call(:-, terms[2].orig)), orig, ctx)
     elseif f === Base.:* || f === _native_mul
         cells = findall(!_spf_isshared, terms)
-        if length(terms) == 2 && length(cells) == 2 && terms[1].orig == terms[2].orig &&
-                terms[1].a === nothing && terms[1].c !== nothing
-            # A cell value times itself is its square: `(c * t) * (c * t)`.
-            x = terms[1]
-            return _SPFTerm(nothing, Expr(:call, callee, x.c, x.c), Expr(:call, callee, x.t, x.t), orig)
-        end
         length(cells) == 1 || return _spf_cell(orig)
         k = only(cells)
         shared = Any[t.orig for (j, t) in enumerate(terms) if j != k]
@@ -472,11 +463,8 @@ function _spf_callterm(e::Expr, env, ctx::_SPFCtx)
         return _spf_times(s, terms[k], orig)
     elseif f === Base.:/ && length(terms) == 2 && _spf_isshared(terms[2]) && !_spf_isshared(terms[1])
         return _spf_times(_spf_call(:inv, terms[2].orig), terms[1], orig)
-    # A shared factor passes through an integer power, a magnitude, `abs2` and
-    # a self-product of `c * t`. A term with a shared part of its own (`(x -
-    # mu) / s` with a live scalar `mu`) keeps its division in the cell: moving
-    # the scale past it made the density 2.6 times faster and the ordinary
-    # reverse 38% slower at 2,000 rows (benchmark/near_miss/README.md).
+    # The existing power extraction can lose a small row when its unscaled
+    # power underflows. A finite partial sum cannot detect that loss.
     elseif f === Base.:^ && length(terms) == 2 && args[2] isa Int && !_spf_isshared(terms[1]) &&
             terms[1].a === nothing
         x = terms[1]
@@ -486,11 +474,6 @@ function _spf_callterm(e::Expr, env, ctx::_SPFCtx)
         x = terms[1]
         return _SPFTerm(nothing, x.c === nothing ? nothing : Expr(:call, callee, x.c),
                         Expr(:call, callee, x.t), orig)
-    elseif f === Base.abs2 && length(terms) == 1 && terms[1].a === nothing &&
-            terms[1].c !== nothing
-        # `abs2(c * t) == abs2(c) * abs2(t)`, as the square above.
-        x = terms[1]
-        return _SPFTerm(nothing, Expr(:call, callee, x.c), Expr(:call, callee, x.t), orig)
     end
     _spf_cell(orig)
 end
