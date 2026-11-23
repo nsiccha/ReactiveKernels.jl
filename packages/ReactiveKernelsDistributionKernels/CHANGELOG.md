@@ -8,8 +8,11 @@ Requires ReactiveKernels 0.1.371.
   port that `ReactiveKernels.kernel_input_port` finds: `gamma` gains `log_mu`
   and `log_scale`, with `mu` as a parameter of its own; `weibull` `log_k`;
   `negative_binomial2` and `inverse_gaussian` `log_mu`; `negative_binomial`
-  `log_r`; `beta` and `beta_binomial` `logit_mu`, with `mu` and `precision`;
-  `bernoulli` and `binomial` `cloglog`. No port or endpoint is removed.
+  `log_r`; `beta` and `beta_binomial` `logit_mu`, with `mu`, `precision` and
+  `mu_complement`, the complement of the mean as the log odds supply it;
+  `bernoulli` and `binomial` `cloglog`. `beta` and `beta_binomial` derive the
+  mean, its complement and both shapes from the log odds without subtracting
+  rounded values. No port or endpoint is removed.
 - A location-scale law given `log_scale` standardizes as `(x - location) *
   exp(-log_scale)` and no longer computes `scale`; values can differ from the
   division in the last places, and a log scale whose exponential overflows or

@@ -43,8 +43,10 @@ Requires ReactiveKernels 0.1.371 and ReactiveKernelsDistributionKernels
   the converted value lies between 2^-256 and 2^256, and is passed in link
   space outside that range, where the converted value would lose the density
   or its derivative. A Beta or beta-binomial mean that is one value for every
-  row is not converted, because a converted probability has lost its
-  complement; it is evaluated in link space in every row.
+  row is converted once: beside a precision that is one too, to the law's two
+  shapes; beside a precision per row, to the mean and its complement, from
+  which each row forms its shapes. The law derives them from the log odds
+  without the loss of the complement that a converted mean has.
 - A definition the model names and a law reads through its inverse link runs
   the program of the link written in the slot, in every slot. Beside a law's
   first slot the definition is split as its author could have written it:
