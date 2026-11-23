@@ -2001,12 +2001,51 @@ function _observation_arguments(r::LikelihoodSpec, plan::StructuralPlan,
         name = _observation_argument_node(r)
         return any(st -> _assigned_name(st) === name, rs) ? name : nothing
     end
-    inputs = _observation_argument_inputs(r, rs)
+    inputs = _observation_argument_inputs(r, plan, rs)
     inputs === nothing && return nothing
     return _observation_tuple(inputs)
 end
 
-function _observation_argument_inputs(r::LikelihoodSpec, rs::Vector{Expr})
+# The inverse link a definition's value is, by the head of its call.
+_definition_link_of(head::Symbol) = get(_AUXILIARY_LINKS, head, nothing)
+function _definition_link_of(head::GlobalRef)
+    head == GlobalRef(PPLGeneratedModels, :_ppl_logistic) && return LogitLink
+    name = _inverse_link_head(head)
+    return name === nothing ? nothing : _AUXILIARY_LINKS[name]
+end
+_definition_link_of(head) = nothing
+
+# The definition the model names for the natural value of a linked use: the
+# inverse link over the one value the use's predictor reads (`sd = exp.(log_sd)`
+# beside `y_scale_eta = log_sd`, `s = exp(ls)` beside `y_scale_eta = ls`).
+# `nothing` when the model names none.
+function _named_linked_value(plan::StructuralPlan, use::ScalePredictorRef)
+    any(p -> p.name === use.predictor, plan.predictors) || return nothing
+    term = _predictor(plan, use.predictor).terms
+    length(term) == 1 || return nothing
+    term = only(term)
+    term.kind === ComposedTerm && term.options.tree isa Symbol || return nothing
+    source = term.options.tree
+    for definition in Iterators.flatten((plan.assignments, plan.derived))
+        ex = definition.expr
+        (_is_dotted_call(ex) || Meta.isexpr(ex, :call, 2)) || continue
+        arguments = _is_dotted_call(ex) ? ex.args[2].args : ex.args[2:end]
+        length(arguments) == 1 && only(arguments) === source || continue
+        _definition_link_of(ex.args[1]) === use.link && return definition.name
+    end
+    return nothing
+end
+
+# The natural value of a link-space lane in the observation record: the
+# definition the model names for it, or the inverse link written out. A lane
+# that is not the whole predictor (a range, a mask) has no such definition.
+function _linked_natural_value(plan::StructuralPlan, use::ScalePredictorRef, lane)
+    name = lane === use.predictor ? _named_linked_value(plan, use) : nothing
+    return name === nothing ? _inverse_link_expr(use.link, lane) : name
+end
+
+function _observation_argument_inputs(r::LikelihoodSpec, plan::StructuralPlan,
+        rs::Vector{Expr})
     law = _location_scale_law(r.family)
     if law === nothing
         i = findlast(st -> _assigned_name(st) === _observation_argument_node(r), rs)
@@ -2024,7 +2063,7 @@ function _observation_argument_inputs(r::LikelihoodSpec, rs::Vector{Expr})
     if r.scale isa ScalePredictorRef
         graph = getglobal(law.binding.mod, law.binding.name)
         port = _law_coordinate(graph, :scale, r.scale.link)
-        port === :scale || (scale = _inverse_link_expr(r.scale.link, scale))
+        port === :scale || (scale = _linked_natural_value(plan, r.scale, scale))
     end
     arguments = Pair{Symbol,Any}[:location => deepcopy(inputs[2]), :scale => scale]
     n = 2 + !(r.scale isa Real) + (r.nu !== nothing && !(r.nu isa Real))
@@ -2066,7 +2105,7 @@ function _cell_broadcast_stmts(r::LikelihoodSpec, plan::StructuralPlan,
     # The response's predictor nodes lie on its observation axis, here the
     # indices.
     pointstmts, pointvalue = _ordinal_pointwise_stmts(r, plan; grouped = true)
-    arguments = _observation_argument_inputs(r, stmts)
+    arguments = _observation_argument_inputs(r, plan, stmts)
     # The flat tuple is rebuilt below from each parameter's group shape.
     stmts = filter(st -> _assigned_name(st) !== _observation_argument_node(r), stmts)
     return _cell_broadcast_group(plan, r.response, _lik_name(r.label), _pw_name(r.label),

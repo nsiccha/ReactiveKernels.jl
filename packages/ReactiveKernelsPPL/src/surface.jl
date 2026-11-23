@@ -1488,6 +1488,9 @@ function _lower_rkppl_once(ast, input_data::Set{Symbol}, mod::Module;
         leaf_exprs = Dict{Any,Symbol}(),
         # Definitions a reader folded into itself (`_inlined_computed_defs`).
         inlined = Set{Symbol}(),
+        # Definitions a law consumed through their inverse link while their
+        # argument was still an expression (`_split_linked_definitions`).
+        linked_defs = Set{Symbol}(),
         # Inline factor references inside compositions (`sg .* z[g]`)
         # intern as synthetic sub-predictors, one per `(base, index)`,
         # exactly like the named alias `zg = z[g]`.
@@ -1680,6 +1683,14 @@ function _lower_rkppl_once(ast, input_data::Set{Symbol}, mod::Module;
                 s isa ScalePredictorRef && push!(used_locs, s.predictor)
             end
         end
+    end
+    # A definition a law consumed through its inverse link is split into its
+    # argument and the link over it; lowering starts again on that program.
+    if !isempty(ctx.linked_defs)
+        split = _split_linked_definitions(ast, ctx.linked_defs, mod, data)
+        split == ast || return _lower_rkppl_once(split, input_data, mod;
+            submodel_scopes, conditioned, value_defs, shared_defs, array_entries,
+            observing)
     end
     # Kernel LP definitions absorb exactly like response locations.
     skip = _absorbed_skip(det, canonmap, responses, paramsyms, ctx.absorbed,
@@ -10262,22 +10273,71 @@ function _lowering_admits(step, ctx, predictors, pred_idx, coefuse)
     end
 end
 
+# A definition the model names and a law consumes through its inverse link
+# (`sd = exp.(0.1 .* a .* x)` read as a scale) keeps its name as a value of
+# the graph, as every intermediate quantity does, while the law reads the
+# argument in link space. The definition is split as its author could have
+# written it: the argument becomes a definition of its own, named after the
+# definition and the link (`log_sd = 0.1 .* a .* x`), and the definition its
+# inverse link (`sd = exp.(log_sd)`). The argument is then one value that the
+# law's predictor and the definition both read, computed once whoever else
+# reads either, and the observation record reads the definition by its name.
+const _LINK_ARGUMENT_PREFIXES = Dict(:exp => :log, :logistic => :logit,
+    :normcdf => :probit, :cexpexp => :cloglog)
+
+function _split_linked_definitions(ast::Expr, names::Set{Symbol}, mod::Module,
+        data::Set{Symbol})
+    taken = union(data, _expr_names(ast))
+    out = Any[]
+    for st in ast.args
+        call = Meta.isexpr(st, :(=), 2) && st.args[1] in names ?
+            _inverse_link_call(st.args[2], mod) : nothing
+        if call === nothing || call.arg isa Symbol
+            push!(out, st)
+            continue
+        end
+        name = st.args[1]
+        base = Symbol(_LINK_ARGUMENT_PREFIXES[call.head], :_, name)
+        argument, k = base, 1
+        while argument in taken
+            k += 1
+            argument = Symbol(base, :_, k)
+        end
+        push!(taken, argument)
+        rhs = st.args[2]
+        push!(out, Expr(:(=), argument, call.arg),
+            Expr(:(=), name, _is_dotted_call(rhs) ?
+                Expr(:., rhs.args[1], Expr(:tuple, argument)) :
+                Expr(:call, rhs.args[1], argument)))
+    end
+    return Expr(:block, out...)
+end
+
 function _lower_argument_use(lhs, slot, value, ctx, predictors, pred_idx,
         coefuse)
     value === nothing && return nothing
-    # A definition the model names is read by its name: it stays the value
-    # the density reads, in the built program too, and is computed once
-    # whoever else reads it. Only an inverse link written in the slot itself
-    # is peeled, and its argument reaches the law in link space.
-    call = value isa Symbol ? nothing : _inverse_link_call(value, ctx.mod)
-    if call !== nothing && (call.dotted || _canon_shape(call.arg, ctx) === :scalar)
+    # A definition the model names is read through what it is: an inverse link
+    # over an argument reaches the law in link space, as the same link written
+    # in the slot does, so naming a value does not change the density code.
+    argument = value isa Symbol ? get(ctx.detmap, _alias_target(value, ctx), nothing) : value
+    call = _inverse_link_call(argument, ctx.mod)
+    # A named definition whose argument is an expression is split, so the
+    # argument is computed once (`_split_linked_definitions`). Where it could
+    # not be split and another reader keeps the definition as a value, the law
+    # reads that value by its name: a predictor lowered from the argument
+    # would compute it a second time.
+    target = value isa Symbol ? _alias_target(value, ctx) : nothing
+    retained = call !== nothing && target !== nothing &&
+        target in ctx.value_defs && !(call.arg isa Symbol)
+    if call !== nothing && !retained &&
+            (call.dotted || _canon_shape(call.arg, ctx) === :scalar)
         # `exp.(eta)` written in the slot over a named predictor has always
         # been the link spelling: what the predictor refuses, it refuses.
-        established = call.dotted && call.arg isa Symbol &&
+        established = value isa Expr && call.dotted && call.arg isa Symbol &&
             _is_scale_predictor_def(call.arg, ctx, true)
-        # Every other inline spelling (a scalar `exp(t)`, an expression) is
-        # an ordinary value that reaches the law in link space when its
-        # argument lowers as a predictor. The value route below takes any
+        # Every other spelling (a named `s = exp.(…)`, a scalar `exp(t)`, an
+        # inline expression) is an ordinary value that reaches the law in
+        # link space when its argument lowers as a predictor. The value route below takes any
         # expression Julia evaluates; the predictor lowering takes fewer. An
         # argument it refuses keeps the value route, so no spelling is
         # refused for having an inverse link around it.
@@ -10288,7 +10348,11 @@ function _lower_argument_use(lhs, slot, value, ctx, predictors, pred_idx,
         if admitted
             linked = _lower_linked_argument!(lhs, slot, call, ctx, predictors,
                 pred_idx, coefuse)
-            linked === nothing || return linked
+            if linked !== nothing
+                target === nothing || call.arg isa Symbol ||
+                    push!(ctx.linked_defs, target)
+                return linked
+            end
         end
     end
     if value isa Symbol &&

@@ -159,10 +159,10 @@ end
 @testset "one index into a two-axis array reads one element" begin
     # Julia's linear index: `Z[end]` of a matrix is its last element and `Z[2]`
     # the second of its first column, one number wherever it is read. Under an
-    # inverse link written in the slot the argument reaches the law in link
-    # space as a predictor with one offset, and binding has to know that the
-    # read is a scalar: it refused such a model with "term references missing
-    # column". A named definition is read by its name and binds either way.
+    # inverse link, written in the slot or named, the argument reaches the law
+    # in link space as a predictor with one offset, and binding has to know
+    # that the read is a scalar: it refused these models with "term references
+    # missing column".
     g = [1, 2, 2, 3, 1]
     positive = abs.(y) .+ 0.2
     prior(p) = sum(logpdf.(Normal(0, 1), p.Z)) + logpdf(Normal(0, 1), p.b)
@@ -182,9 +182,8 @@ end
         data = (; g, x, y)
         for ast in (named, inline)
             plan = lowered(ast, data)
-            # The inline scale is linked, which is the route that was refused.
-            @test only(plan.responses).scale isa
-                (ast === inline ? ReactiveKernelsPPL.ScalePredictorRef : Symbol)
+            # The scale is linked, so this is the route that was refused.
+            @test only(plan.responses).scale isa ReactiveKernelsPPL.ScalePredictorRef
             check(plan, data, (p, d) -> prior(p) +
                 sum(logpdf.(Normal.(p.b .* d.x, exp(element(p))), d.y)))
         end

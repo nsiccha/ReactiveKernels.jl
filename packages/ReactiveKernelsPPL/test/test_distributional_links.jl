@@ -170,8 +170,9 @@ end
             _distributional_check(model, oracle, [0.2, -0.3])
         end
     end
-    # A definition the model names is one value: the law that takes it as a
-    # scale and the response that takes it as a location both read `s`.
+    # A definition the model names is one value. The law that takes it as a
+    # scale reads its argument in link space, and the response that takes it
+    # as a location reads `s`, the inverse link over that same argument.
     @testset "a named inverse link also supplies its natural value to another response" begin
         ast = quote
             a ~ Normal(0, 1)
@@ -183,7 +184,7 @@ end
         end
         z = [0.3, 0.8, 1.7]
         model = _distributional_model(ast, (; x, y, z); conditioned = (:y, :z))
-        @test first(model.plan.responses).scale === :s
+        @test first(model.plan.responses).scale == ScalePredictorRef(:eta_s, LogLink)
         oracle = u -> begin
             s = exp.(u[1] .+ u[2] .* x)
             sum(logpdf.(Normal.(0, s), y)) + sum(logpdf.(Normal.(s, 1), z)) +
