@@ -231,21 +231,21 @@ ReactiveKernels.@_record_source @inline function _split_scale_product(x, log_rat
     return root_rate * (x * root_rate)
 end
 
-# Only convert the reciprocal scale when it is representable. At an exact
-# location retain the derivative in the observation, even in a scale tail.
-ReactiveKernels.@_record_source @inline function _standardized_logscale(delta, log_scale)
-    if abs(log_scale) <= _LOG_MAX_FLOAT
-        return delta * exp(clamp(-log_scale, -_LOG_MAX_FLOAT, _LOG_MAX_FLOAT))
-    elseif abs(log_scale) <= 2 * _LOG_MAX_FLOAT || delta == 0
-        return _split_scale_product(delta, -log_scale)
-    end
-    return sign(delta) * exp(log(abs(delta)) - log_scale)
-end
-
 # A log scale whose reciprocal scale `exp(-log_scale)` is a finite, nonzero
 # float. There the standardized displacement is a product with it.
 ReactiveKernels.@_record_source @inline function _representable_log_scale(log_scale)
     return abs(log_scale) <= _LOG_MAX_FLOAT
+end
+
+# Only convert the reciprocal scale when it is representable. At an exact
+# location retain the derivative in the observation, even in a scale tail.
+ReactiveKernels.@_record_source @inline function _standardized_logscale(delta, log_scale)
+    if _representable_log_scale(log_scale)
+        return delta * exp(-log_scale)
+    elseif abs(log_scale) <= 2 * _LOG_MAX_FLOAT || delta == 0
+        return _split_scale_product(delta, -log_scale)
+    end
+    return sign(delta) * exp(log(abs(delta)) - log_scale)
 end
 
 # Where the reciprocal is representable, share the displacement and rate with
@@ -268,14 +268,19 @@ ReactiveKernels.@_record_source @inline function _scaled_residual(delta, log_sca
     return _standardized_logscale(delta, log_scale)
 end
 
-# The part of `_scaled_residual` that reads only the scale: its reciprocal.
-# Observations that share one scale share this value, so a plate over them
-# evaluates one exponential per call (`ReactiveKernels._rk_shared_part`); with
-# a scale per row the method above runs as written. Outside the representable
-# range the residual does not read the value: there it is the finite bound of
-# that range, with a zero derivative.
+# The part of `_scaled_residual` that reads only the scale: its reciprocal,
+# `exp(-log_scale)`. Observations that share one scale share this value, so a
+# plate over them evaluates one exponential per call
+# (`ReactiveKernels._rk_shared_part`); with a scale per row the method above
+# runs as written. The plate computes the value before its cells, whether or
+# not they read it, and they read it only where it is representable.
+# Elsewhere the exponential is therefore taken at zero: an exponential that
+# overflowed there would turn the zero derivative of the unread value into
+# NaN on the way back (a shared log scale of -800). No value or derivative
+# that enters a density is changed: where the cells read the reciprocal the
+# selected argument is `-log_scale` itself.
 ReactiveKernels.@_record_source @inline function _reciprocal_scale(log_scale)
-    return exp(clamp(-log_scale, -_LOG_MAX_FLOAT, _LOG_MAX_FLOAT))
+    return exp(ifelse(_representable_log_scale(log_scale), -log_scale, 0.0))
 end
 
 # `_scaled_residual(delta, log_scale)` given `_reciprocal_scale(log_scale)`.

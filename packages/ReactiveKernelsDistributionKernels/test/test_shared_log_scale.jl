@@ -105,19 +105,31 @@ _agrees(a, b; rtol) = isequal(a, b) || isapprox(a, b; rtol)
 const REALS = [0.3, -0.2, 1.1, 2.5, -1.0, 0.7, 0.0]
 const MU = [0.1, 0.0, 0.9, 2.0, -0.5, 0.7, -0.3]
 
+# The largest log scale whose reciprocal scale is representable, and its two
+# neighbours: the last value inside the range and the first outside it.
+const EDGE = Laws._LOG_MAX_FLOAT
+const INSIDE_EDGE = (prevfloat(EDGE), EDGE, -prevfloat(EDGE), -EDGE)
+const OUTSIDE_EDGE = (nextfloat(EDGE), -nextfloat(EDGE))
+
 @testset "the residual given its reciprocal scale" begin
     form = RK._rk_shared_part(Laws._scaled_residual)
     @test form.part === Laws._reciprocal_scale
     @test form.product.condition === Laws._representable_log_scale
-    for t in (-709.0, -3.2, 0.0, 5.0, 709.0), d in (-2.5, 0.0, 1e-300, 3.0)
+    @test EDGE == log(floatmax(Float64))
+    for t in (-709.0, -3.2, 0.0, 5.0, 709.0, INSIDE_EDGE...), d in (-2.5, 0.0, 1e-300, 3.0)
         @test Laws._representable_log_scale(t)
         @test Laws._reciprocal_scale(t) === exp(-t)
         # The method that takes the reciprocal computes no exponential: the
         # value is the product with whatever it is given.
         @test Laws._scaled_residual(d, t, 3.0) === d * 3.0
         @test Laws._scaled_residual(d, t, Laws._reciprocal_scale(t)) === Laws._scaled_residual(d, t)
+        # Where the reciprocal is read it is the exponential itself, with the
+        # exponential's own derivative: nothing is cut off at the range's end.
+        @test Enzyme.autodiff(Enzyme.Reverse, Laws._reciprocal_scale, Enzyme.Active,
+            Enzyme.Active(t))[1][1] === -exp(-t)
     end
-    for t in (-710.0, 800.0, -800.0, 1500.0, -1500.0, Inf, -Inf), d in (-2.5, 0.0, 5e-324, 1e-300, 3.0)
+    for t in (-710.0, 800.0, -800.0, 1500.0, -1500.0, Inf, -Inf, OUTSIDE_EDGE...),
+            d in (-2.5, 0.0, 5e-324, 1e-300, 3.0)
         @test !Laws._representable_log_scale(t)
         @test isfinite(Laws._reciprocal_scale(t))
         @test isequal(Laws._scaled_residual(d, t, Laws._reciprocal_scale(t)), Laws._scaled_residual(d, t))
@@ -159,10 +171,12 @@ end
         @test g[1] ≈ gl[1] rtol = 1e-12
         @test g[2] ≈ gl[2] rtol = 1e-12
     end
-    # The ends of the representable range, and scales whose reciprocal is not
-    # representable, at and off the location: there the plate's own loop
-    # keeps the formulas of those tails.
-    for t in (700.0, -700.0, 709.0, -709.0, 800.0, -800.0, 1500.0, -1500.0),
+    # The ends of the representable range with the last float inside and the
+    # first outside, and scales whose reciprocal is not representable, at and
+    # off the location: there the plate's own loop keeps the formulas of
+    # those tails. Value and derivative are the literal program's at each.
+    for t in (700.0, -700.0, 709.0, -709.0, INSIDE_EDGE..., OUTSIDE_EDGE..., 800.0, -800.0,
+                1500.0, -1500.0),
             (y, mu) in ((Y, MU), (CASES[name].observe.([1.0, 1.0]), [1.0, 1.0]),
                         (CASES[name].observe.([1e-300, 0.0]), [0.0, 0.0]))
         v, vl = k(y, mu, t), literal(y, mu, t)
