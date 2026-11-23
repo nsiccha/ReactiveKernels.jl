@@ -35,6 +35,7 @@ include("planner.jl")
 include("construction_iteration.jl")
 include("simplify_setting.jl")
 include("codegen.jl")
+include("plate_folds.jl")
 include("native_scheduling.jl")
 include("shared_cell_calls.jl")
 include("inverse_edges.jl")
@@ -56,6 +57,7 @@ include("graphops.jl")
 include("scan_history.jl")
 include("authored_loops.jl")
 include("authoring.jl")
+include("prepare_into.jl")
 include("value_metadata.jl")
 include("cells.jl")
 include("cell_windows.jl")
@@ -79,6 +81,7 @@ include("ad_cost.jl")
 include("plate_reverse.jl")
 include("derivative_rules.jl")
 include("kernel_stateful.jl")
+include("additive_endpoints.jl")
 include("reactive.jl")
 include("stateful.jl")
 include("stateful_cells.jl")
@@ -91,6 +94,7 @@ include("stable_rewrites.jl")
 include("symmetric_eigen_rules.jl")
 include("affine_logistic.jl")
 include("shared_softplus.jl")
+include("shared_expm1.jl")
 include("cholesky.jl")
 include("gaussian_projection.jl")
 include("native_ode.jl")
@@ -123,7 +127,7 @@ export PartitionLocalityError, PartitionSeparabilityError, partition_locality, p
     partition_footprint, partition_footprint_kernel, partition_separability,
     partition_plan, partition_plan_kernel
 export PreparedADOperator, PreparedADPushforward, PreparedADHVP, PreparedADThird
-export value, value!, add!, plan, prepare, prepare_nonallocating, plate, scan, @plate, @scan
+export value, value!, add!, plan, prepare, prepare_into, prepare_nonallocating, plate, scan, @plate, @scan
 export partial_evaluation
 export prepare_ad, ad_gradient, ad_value_and_gradient, ad_value_and_gradient!
 export ad_cost_profile, ADCostProfile, ADCostPart
@@ -137,7 +141,7 @@ export ScalarDerivativeRule, scalar_derivative_rule, derivative_cut
 export DerivativeRule, derivative_rule, forward_cut, reverse_cut, reverse_residuals
 export rk_expm, rk_symmetric_eigvals, rk_symmetric_eigvecs
 export rk_affine_logistic
-export rk_log1pexp
+export rk_log1pexp, rk_expm1
 export rk_cholesky_lower
 export rk_ode_bdf_tol, rk_ode_rk45_tol
 export has_forward_branch, has_reverse_branch, rule_inputs

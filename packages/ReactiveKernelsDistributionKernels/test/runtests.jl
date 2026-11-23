@@ -6,7 +6,7 @@ using Distributions: Bernoulli, BetaBinomial, Binomial, Cauchy, Dirichlet, Expon
 import Enzyme
 using LinearAlgebra: Cholesky, LowerTriangular, Symmetric, cholesky, norm
 using LogExpFunctions: log1pexp
-using ReactiveKernels: @kernel, KernelObjectSpec, KernelSpec, ad_gradient, code_expr,
+using ReactiveKernels: @kernel, KernelObjectSpec, KernelSpec, ad_gradient, canon_id, code_expr,
     explain, extract, plan, plate, prepare, prepare_ad
 using ReactiveKernelsDistributionKernels: DistributionKernelSources
 using ReactiveKernelsDistributionKernels.DistributionKernelSources:
@@ -177,6 +177,7 @@ end
 
     @testset "transparent cuts and shared work" begin
         outputs_of(p) = [only(recipe.outputs).name for recipe in p.recipes]
+        density_inputs(p) = [v.name for v in p.producer[canon_id(p.graph, only(p.want).id)].inputs]
         scale_plan = plan(normal.logpdf;
             have = (:x, :location, :scale), want = :logpdf)
         logscale_plan = plan(normal.logpdf;
@@ -186,9 +187,15 @@ end
 
         @test :log_scale in outputs_of(scale_plan)
         @test !(:scale in outputs_of(scale_plan))
-        @test outputs_of(scale_plan) ==
-              [:log_scale, :standardized, Symbol("standard.logpdf"), :logpdf]
-        @test :scale in outputs_of(logscale_plan)
+        @test outputs_of(scale_plan)[1:end-1] ==
+              [:log_scale, :standardized__z, Symbol("standard.logpdf")]
+        @test :scale in density_inputs(scale_plan)
+        # A supplied log scale standardizes directly and converts nothing.
+        @test outputs_of(logscale_plan)[1:end-1] ==
+              [:standardized__z, Symbol("standard.logpdf")]
+        @test :log_scale in density_inputs(logscale_plan)
+        @test !(:scale in density_inputs(logscale_plan))
+        @test !(:scale in outputs_of(logscale_plan))
         @test !(:log_scale in outputs_of(logscale_plan))
         @test !(:scale in outputs_of(both_plan))
         @test !(:log_scale in outputs_of(both_plan))
@@ -200,8 +207,12 @@ end
 
         joint = extract(normal;
             have = (:x, :location, :scale), want = (:logpdf, :cdf))
-        @test count(recipe -> only(recipe.outputs).name === :standardized,
-                    plan(joint).recipes) == 1
+        selected = plan(joint)
+        standardized = canon_id(selected.graph, joint.ports[:standardized].id)
+        producers = count(selected.recipes) do recipe
+            any(v -> canon_id(selected.graph, v.id) == standardized, recipe.outputs)
+        end
+        @test producers == 1
         @test all(isapprox.(prepare(joint)(x, location, scale),
             (logpdf(Normal(location, scale), x),
              cdf(Normal(location, scale), x))))
@@ -223,6 +234,21 @@ end
         quantile_plan = plan(normal.quantile)
         @test :x in outputs_of(quantile_plan)
         @test !(:standardized in outputs_of(quantile_plan))
+    end
+end
+
+@testset "joint scale and location derivatives at the center of a narrow law" begin
+    for (law, extra_ports, extra) in ((normal, (), ()), (logistic, (), ()),
+            (student_t, (:nu,), (3.0,)))
+        have = (:log_scale, :location, :x, extra_ports...)
+        density = prepare(extract(law; have, want = :logpdf))
+        for log_scale in (-800.0, -1500.0)
+            derivatives = only(Enzyme.autodiff(Enzyme.Reverse, density, Enzyme.Active,
+                Enzyme.Active(log_scale), Enzyme.Active(0.0), Enzyme.Const(0.0),
+                map(Enzyme.Const, extra)...))
+            @test derivatives[1] == -1.0
+            @test iszero(derivatives[2])
+        end
     end
 end
 
@@ -768,7 +794,6 @@ include("test_zero_inflated_binomial_logit_zi.jl")
     @test occursin("@kernel beta_binomial", BETA_BINOMIAL_KERNEL_SOURCE)
 end
 
-include("test_glm.jl")
 include("test_bernoulli_shared_softplus.jl")
 include("test_binomial_logit_kernel.jl")
 include("test_student_kernel.jl")
@@ -790,6 +815,8 @@ include("test_lognormal_docs_source.jl")
 include("test_dirichlet_multinomial.jl")
 include("test_js_source.jl")
 include("test_law_docs.jl")
+include("test_shared_log_scale.jl")
 
 include("test_beta_binomial_logrising.jl")
+include("test_gamma_increments.jl")
 include("test_beta_binomial_jax.jl")

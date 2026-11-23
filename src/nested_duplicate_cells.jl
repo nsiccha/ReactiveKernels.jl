@@ -314,7 +314,7 @@ Base.@nospecializeinfer function _nested_group_kernel(@nospecialize(op::_Authore
                copy(ig.aliases), ig.version, nothing, copy(ig.checks))
     value = only(inner.want)
     count = value!(ig, :cell_multiplicity, Int)
-    weighted = value!(ig, Symbol(value.name, :_weighted), valtype(value))
+    weighted = value!(ig, Symbol(value.name, :_weighted), _cell_multiplicity_type(valtype(value)))
     id = minimum((r.id for r in inner.recipes); init = 0) - 1
     step = Recipe(id, (count, value), (weighted,), _cell_multiplicity_weighted,
                   0.0, nothing, false, Expr(:call, :*, count.name, value.name))
@@ -371,6 +371,27 @@ Base.@nospecializeinfer function _nested_group_rebuild(@nospecialize(old::_Autho
         kernel.inputs, kernel.outputs, kernel.plan, kernel.ast,
         Tuple(get(readable, r.id, r) for r in plan.recipes))
     _AuthoredPlateOp{typeof(kernel),atomic}(kernel, old.axis_checks)
+end
+
+# A directly bound nested domain needs no per-cell cache. The path walker
+# below indexes the outer inputs by a common one-based row number.
+function _nested_group_bound_domain(g, recipe, known)
+    any(r -> r.op isa _AuthoredPlateOp, recipe.op.kernel.plan.recipes) || return false
+    domain = _fold_domain(recipe)
+    isempty(domain) && return false
+    bound(v) = get(known, canon_id(g, v.id), nothing)
+    first_data = bound(first(domain))
+    first_data isa AbstractVector && !Base.has_offset_axes(first_data) || return false
+    all(domain) do v
+        data = bound(v)
+        data isa AbstractVector && axes(data) == axes(first_data)
+    end
+end
+
+function _nested_group_bound_only(g, recipe, known, rewrites)
+    _nested_group_bound_domain(g, recipe, known) || return nothing
+    grouped = _nested_cell_group_recipe(g, recipe, known, Value[], Any[], rewrites)
+    grouped === nothing ? nothing : (; grouped..., directly_grouped = true)
 end
 
 _nested_cell_group_recipe(g, recipe, known, cache_values, cache_data, rewrites) = nothing

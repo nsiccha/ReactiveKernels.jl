@@ -88,8 +88,8 @@ using ReactiveKernels, Test
                                     stdout = stdout, stderr = stderr))
         @test setup_ok
         setup_ok || return
-        # A small stage takes the serial path after load. A larger one uses
-        # workers. A new input type is a positive control for the trace.
+        # Small and large stages call the same worker after load. A new
+        # input type is a positive control for the trace.
         if Base.JLOptions().use_pkgimages != 0 && Base.JLOptions().code_coverage == 0
             staged = """
                 using PrecompiledPreparedConsumer
@@ -137,11 +137,10 @@ using ReactiveKernels, Test
             const RK = ReactiveKernels
             const D = ImportedPreparedConsumer
             # In the one-thread image, two positions fill one ordinary chunk.
-            # Only a scheduled execution publishes into the scheduler's cache.
             raw(r) = r isa RK._KernelSignatureCallable ? r.target : r
             @test C.SCHEDULED_WARMUP == C.SERIAL_WARMUP == [32.0 48.0; 50.0 75.0]
             @test only(raw(C.SCHEDULED).caches)[] === C.SCHEDULED_WARMUP
-            @test only(raw(C.ONE_WORKER).caches)[] === nothing
+            @test only(raw(C.ONE_WORKER).caches)[] === C.SERIAL_WARMUP
             @test only(raw(C.TWO_WORKERS).caches)[] === C.SINGLE_WARMUP
             @test C.SINGLE_WARMUP == fill(32.0, 1, 1)
             @test length(raw(C.SCHEDULED).workers) == 1
@@ -155,12 +154,12 @@ using ReactiveKernels, Test
                 result = reader(draws, data)
                 @test result == abs2.(data) .* transpose(draws)
                 @test length(raw(reader).workers) == Threads.nthreads()
-                @test all(w -> any(slot -> slot[] !== nothing, w.caches) == (Threads.nthreads() > 1),
-                          raw(reader).workers)
+                @test all(w -> any(slot -> slot[] !== nothing, w.caches), raw(reader).workers)
                 @test reader(draws .+ 1, data) === result
             end
-            @test C.ONE_WORKER(draws, data) == abs2.(data) .* transpose(draws)
-            @test only(raw(C.ONE_WORKER).caches)[] === nothing
+            inline_result = C.ONE_WORKER(draws, data)
+            @test inline_result == abs2.(data) .* transpose(draws)
+            @test only(raw(C.ONE_WORKER).caches)[] === inline_result
             @test C.TWO_WORKERS(draws, data) == abs2.(data) .* transpose(draws)
             @test length(raw(C.TWO_WORKERS).workers) == min(2, Threads.nthreads())
             here = RK._VALUE_NAMESPACE[]
@@ -309,6 +308,47 @@ using ReactiveKernels, Test
                 `$julia --startup-file=no --threads=$threads --check-bounds=yes --project=$env -e $probe`;
                 stdout = stdout, stderr = stderr))
         end
+
+        # A system image restores every package it holds before any
+        # `__init__` runs and runs no package callback for them, so the image's
+        # tables are registered by ReactiveKernels' `__init__` from the modules
+        # already loaded (snag image-programs-u-6f8857e6). Load the consumer
+        # without the callback, as a system image does: a preparation then
+        # compiles the image's program again, until the loaded tables are
+        # registered as `__init__` registers them.
+        restored = """
+            using Test, ReactiveKernels
+            const RK = ReactiveKernels
+            filter!(f -> f !== RK._register_image_programs, Base.package_callbacks)
+            using PrecompiledPreparedConsumer
+            const C = PrecompiledPreparedConsumer
+            @test C.WAS_PRECOMPILED
+            table = getglobal(C, RK._IMAGE_PROGRAMS)
+            registered() = count(t -> t === table, @atomic RK._LOADED_IMAGE_PROGRAMS.tables)
+            owner(f) = parentmodule(typeof(
+                RK._native_generated_function(f)).parameters[2])
+            fresh() = prepare_batched(C.trajectory; have = C.HAVE,
+                                      batched = :position, want = C.WANT)
+            args = ([1.0 2.0; 0.0 0.0], 0.0, [0.5, 1.0], [3.0, 4.0])
+            @test registered() == 0
+            unregistered = fresh()
+            @test owner(unregistered.native) === RK
+            RK._register_loaded_image_programs()
+            @test registered() == 1
+            # Registering again, or from a package callback, adds no copy.
+            RK._register_loaded_image_programs()
+            RK._register_image_programs(Base.PkgId(C))
+            @test registered() == 1
+            reused = fresh()
+            @test owner(reused.native) === C
+            @test typeof(reused.native) ===
+                typeof(RK._native_generated_function(C.BATCH.native))
+            @test reused(args...) == unregistered(args...) == C.BATCH(args...)
+            println("RESTORED_IMAGE_PROGRAMS_PASS")
+            """
+        @test success(pipeline(
+            `$julia --startup-file=no --check-bounds=yes --project=$env -e $restored`;
+            stdout = stdout, stderr = stderr))
 
         # A loaded nested-plate law composed into the cells of a plate authored
         # after load. The loading process's count does not include the image's

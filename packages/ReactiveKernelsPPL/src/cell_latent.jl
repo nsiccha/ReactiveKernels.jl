@@ -571,7 +571,7 @@ function _expand_cell_joint_latents(st, taken, data::Set{Symbol}, mod::Module,
             call.args[1], Expr(:tuple, (_sampling_ast_literal(a) for a in call.args[2:end])...))))
         push!(prelude, Expr(:(=), shapecells, column(Expr(:tuple, deepcopy.(g.shape)...))))
         push!(prelude, Expr(:(=), shapes, Expr(:call, ref(:_ppl_cell_joint_shapes),
-            QuoteNode(name), shapecells)))
+            QuoteNode(name), shapecells, length(g.shape))))
         push!(prelude, Expr(:(=), sizecells, column(deepcopy(g.unconstrained))))
         push!(prelude, Expr(:(=), offsets, Expr(:call, ref(:_ppl_cell_joint_offsets),
             QuoteNode(name), sizecells)))
@@ -581,9 +581,8 @@ function _expand_cell_joint_latents(st, taken, data::Set{Symbol}, mod::Module,
             :(Flat.())))
         geometry_expr = Expr(:call, ref(:sampling_geometry), call.args[1],
             Expr(:tuple, (_sampling_ast_literal(a) for a in call.args[2:end])...), Expr(:tuple))
+        block = fresh(Symbol(prefix, :_block))
         function endpoint(f, edge)
-            # A view: constructing it reads no coordinates (`_ppl_cell_blocks`).
-            block = Expr(:call, GlobalRef(Base, :view), site, :($blocks[$pos]))
             graph = _sampling_graph_call(g, edge, geometry_expr,
                 Any[block, :($shapes[$pos]), positional...], keywords)
             graph === nothing && return _external_endpoint_call(ref(f),
@@ -592,6 +591,9 @@ function _expand_cell_joint_latents(st, taken, data::Set{Symbol}, mod::Module,
         end
         push!(cells, Expr(:(=), pos, Expr(:call, ref(:_ppl_cell_scan_position), domain, ivar)))
         push!(locals, pos => Expr(:call, ref(:_ppl_cell_scan_position), domain, ivar))
+        # Keep the view visible to footprint analysis when an endpoint is an
+        # ordinary Julia call. Both endpoints receive only this cell's block.
+        push!(cells, Expr(:(=), block, Expr(:call, GlobalRef(Base, :view), site, :($blocks[$pos]))))
         # The composed transform has the same shape check as the numerical
         # endpoint. Keep the checked value in the dependency chain.
         if g.constrain isa _SamplingGraphEndpoint
@@ -734,13 +736,13 @@ end
 _ppl_cell_joint_extent(n) = n isa Integer && !(n isa Bool) && n >= 0
 
 # Each index's constrained shape, from the joint geometry's extents there.
-function _ppl_cell_joint_shapes(name::Symbol, cells::AbstractVector)
+function _ppl_cell_joint_shapes(name::Symbol, cells::AbstractVector, rank::Int...)
     for (k, extents) in enumerate(cells)
         extents isa Tuple && all(_ppl_cell_joint_extent, extents) || throw(ArgumentError(
             "cell latent `$name`: its geometry's shape at index $k must be a tuple " *
             "of nonnegative integers, got $(repr(extents))"))
     end
-    return _ppl_cell_latent_shapes(name, [map(Int, extents) for extents in cells])
+    return _ppl_cell_latent_shapes(name, [map(Int, extents) for extents in cells], rank...)
 end
 
 # Each index's packed block is `(offsets[k] + 1):offsets[k + 1]`.
@@ -774,15 +776,19 @@ _ppl_cell_blocks(offsets) =
 
 # A cell's constrained value of its joint latent: the geometry's `constrain`
 # on its packed block, read in place, with the cell's argument values.
-function _ppl_cell_joint_constrain(endpoints::Tuple, block, shape,
-        pos::Int, args...; kwargs...)
-    value = first(endpoints)(block, shape, args...; kwargs...)
+# Specialized and inlined as the endpoint wrappers (`_sampling_constrain`).
+# With plain `args...` and no inlining, a law with two or more arguments, or
+# with a type among them, called the endpoint with boxed arguments in every
+# cell, and Enzyme differentiated that call at run time.
+@inline function _ppl_cell_joint_constrain(endpoints::Tuple, block, shape,
+        pos::Int, args::Vararg{Any,N}; kwargs...) where {N}
+    value = @inline first(endpoints)(block, shape, args...; kwargs...)
     _ppl_cell_joint_check(value, shape, pos)
     return value
 end
-_ppl_cell_joint_logjac(endpoints::Tuple, block, shape, pos::Int,
-        args...; kwargs...) =
-    last(endpoints)(block, shape, args...; kwargs...)
+@inline _ppl_cell_joint_logjac(endpoints::Tuple, block, shape, pos::Int,
+        args::Vararg{Any,N}; kwargs...) where {N} =
+    @inline last(endpoints)(block, shape, args...; kwargs...)
 
 function _ppl_cell_joint_check(value, shape::Tuple, pos::Int)
     (isempty(shape) ? value isa Number : value isa AbstractArray && size(value) == shape) ||

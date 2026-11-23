@@ -215,7 +215,7 @@ struct _PlateFirstCell{T} end
 @inline _plate_fallback_eltype(::Type{F}) where {F} = F
 @inline _plate_fallback_eltype(marker) = eltype(marker)
 
-@inline _plate_total_seed(::Type{T}, fallback) where {T<:Number} = zero(T)
+@inline _plate_total_seed(::Type{T}, fallback) where {T<:Number} = Base.reduce_empty(Base.add_sum, T)
 @inline _plate_total_seed(::Type{T}, fallback) where {T} = isconcretetype(T) ?
     _PlateFirstCell{T}() : _PlateTotalSeed{_plate_fallback_eltype(fallback)}()
 
@@ -248,20 +248,8 @@ _plate_empty_total(::Type{F}) where {F} = throw(ArgumentError(
 @inline _tie_exact_logaddexp(x, y, correction=log1pexp) = x >= y ?
     (isinf(x) & (x == y) ? x : x + correction(y - x)) : y + correction(x - y)
 
-# A plate whose only consumer is `LogExpFunctions.logsumexp` streams too: the
-# accumulator folds each cell into the running log-sum-exp with
-# `_tie_exact_logaddexp`, starting from `-Inf`, the log-sum-exp of no cells.
-# That left fold can differ from `logsumexp` over the materialized vector by
-# rounding only, as a streamed sum does from Base's pairwise `sum`; at tied
-# cells its derivatives are those of `logsumexp` (the softmax), which
-# LogExpFunctions returns from 1.0.2. The accumulator is the plain
-# running value; only the cell loop adds to it, through the fold-aware
-# `_plate_total_add`. The SIMD and tiled reduction loops sum, so a plate with
-# another fold keeps the plain cell loop. The fold step stays out of line:
-# inlined into the cell loop, native Enzyme Reverse records every step's
-# branch and intermediate values, which made a streamed 318-event whole-event
-# mixture gradient slower than reducing a materialized vector (177 versus
-# 158 us); out of line it is 137 us.
+# An abstract or different cell type keeps the scalar step or first cell
+# until its type is known. Scalar logaddexp is also used on partial values.
 struct _PlateLogSumExpSeed{F} end
 
 @inline _plate_total_seed(::typeof(LogExpFunctions.logsumexp), ::Type{T},
@@ -295,18 +283,55 @@ _plate_empty_logsumexp(::Type{F}) where {F} = throw(ArgumentError(
     "real. Declare the cell's result type, for example " *
     "`cell::Float64 = ...`, so that the empty total is `-Inf`."))
 
-# The fold a plate's selected total consumer streams, or `nothing`. A sum is
-# its bare operation or a captured source spelled `sum`. A log-sum-exp is an
-# exact call of `LogExpFunctions.logsumexp` itself, bare or qualified
-# (`_kernel_operation_identity`), never another function that shares its name.
-function _plate_total_consumer_fold(recipe::Recipe)
-    callee = recipe.source.args[1]
-    (callee === :sum || callee === GlobalRef(Base, :sum)) &&
-        (recipe.op === sum || recipe.op isa _KernelSourceOp) && return sum
-    op = _kernel_operation_identity(recipe)
-    op === _grouped_sum && length(recipe.inputs) == 1 && return sum
-    op === LogExpFunctions.logsumexp && return LogExpFunctions.logsumexp
-    nothing
+# Real floating-point cells retain the peak and the rest of the exponential
+# mass separately until the result is requested. Rounding to a single log
+# total inside the loop loses the multiplicity of tied, large-magnitude
+# cells, which changes their ordinary reverse derivatives. The tail excludes
+# one maximal cell so that log1p also preserves small contributions.
+struct _PlateLogSum{T}
+    peak::T
+    tail::T
+end
+
+@inline _plate_total_seed(::typeof(LogExpFunctions.logsumexp), ::Type{T}, fallback
+        ) where {T<:Union{Float32,Float64}} = _PlateLogSum(T(-Inf), zero(T))
+@inline _plate_total_value(s::_PlateLogSum) = s.peak + log1p(s.tail)
+
+# Leave the zero-mass shortcut in the cell loop. On the 318-event CaptureMb
+# density / ordinary reverse it took 1.32 / 2.46 µs, versus 1.45 / 2.32 µs
+# out of line and 1.38 / 2.51 µs with binary logaddexp. On 237-event CaptureMt
+# the three pairs were 0.26 / 0.72, 0.35 / 0.84 and 0.29 / 0.79 µs.
+@inline function _plate_logsum_step(s::_PlateLogSum{T}, x::T, copies) where T
+    m, tail = s.peak, s.tail
+    if x <= m
+        # An impossible cell adds no exponential mass. At +Inf retain the
+        # first infinite peak, including its ordinary reverse derivative.
+        (x == -Inf || m == Inf) && return s
+        return _PlateLogSum(m, tail + T(copies) * exp(x - m))
+    elseif x > m
+        rest = T(copies - 1)
+        (m == -Inf || x == Inf) && return _PlateLogSum(x, rest)
+        return _PlateLogSum(x, rest + (one(T) + tail) * exp(m - x))
+    end
+    # Only an unordered comparison reaches here. LogExpFunctions returns a
+    # constant NaN for a NaN cell.
+    _PlateLogSum(T(NaN), zero(T))
+end
+
+@inline _plate_total_add(::typeof(LogExpFunctions.logsumexp), s::_PlateLogSum{T},
+                         x::Real) where {T} = _plate_logsum_step(s, convert(T, x), 1)
+@inline _plate_total_add(f::typeof(LogExpFunctions.logsumexp), ::_PlateLogSumExpSeed,
+                         x::T) where {T<:Union{Float32,Float64}} =
+    _plate_total_add(f, _plate_total_seed(f, T, T), x)
+
+# The raw scalar fold that the cell loop can accumulate. A finalizer or an
+# explicit seed is lowered separately, before the sum passes see the plan.
+_plate_total_consumer_fold(recipe::Recipe) = _plate_raw_reducer(_plate_fold_description(recipe))
+
+function _plate_raw_reducer(fold)
+    fold === nothing && return nothing
+    fold.init === nothing && (fold.reducer === sum || fold.reducer === LogExpFunctions.logsumexp || fold.reducer isa _PlateFolds) ?
+        fold.reducer : nothing
 end
 
 # The generated-code reference of a streamed fold other than `sum`.
@@ -820,39 +845,24 @@ function _embedded_statements(ast::Expr, callargs, lhs, op_offset::Int;
     statements
 end
 
-# Whether a recipe is the authored one-argument call `f(x)` of its one input.
-# Its source spells the input by the name the source reads it by
-# (`_recipe_source_names`), which is not the value's name in a composed child:
-# the child's `sum(squares)` reads the value `p.squares` scoped under the
-# caller's result `p`.
-function _unary_source_call(recipe::Recipe)
-    recipe.effectful && return false
-    length(recipe.inputs) == 1 || return false
-    source = recipe.source
-    source isa Expr && source.head === :call && length(source.args) == 2 || return false
-    source.args[2] === only(_recipe_source_names(recipe))
-end
-
-# Whether a recipe is the authored `sum(x)` of its one input.
-_plain_sum_recipe(recipe::Recipe) =
-    _unary_source_call(recipe) && _plate_total_consumer_fold(recipe) === sum
+_plain_sum_recipe(recipe::Recipe) = _plate_total_consumer_fold(recipe) === sum
 
 # The selected recipe that reduces an authored plate's pointwise port by a
 # streamed fold (`_plate_total_consumer_fold`), or `nothing`.
 function _authored_plate_total_recipe(p::Plan, plate_recipe::Recipe)
     pointwise = only(plate_recipe.outputs)
     pointwise_id = canon_id(p.graph, pointwise.id)
-    matches = Recipe[]
+    selected = nothing
     for recipe in p.recipes
-        recipe === plate_recipe && continue
-        _unary_source_call(recipe) || continue
+        length(recipe.inputs) == 1 || continue
         canon_id(p.graph, only(recipe.inputs).id) == pointwise_id || continue
         _plate_total_consumer_fold(recipe) === nothing && continue
-        push!(matches, recipe)
+        # Two outputs may reduce the same cells differently. Materializing
+        # that shared port lets each use its own reduction.
+        selected === nothing || return nothing
+        selected = recipe
     end
-    length(matches) <= 1 || throw(ArgumentError(
-        "an authored plate pointwise port has more than one selected total consumer"))
-    isempty(matches) ? nothing : only(matches)
+    selected
 end
 
 # The selected summing consumer of an authored plate, or `nothing`.
@@ -3448,6 +3458,65 @@ _kernel_ops(variant::_PlateArmVariant) =
 _plate_arm_plan(spec) = plan(spec)
 _plate_arm_plan(p::Plan) = p
 
+# The cell kernel with every branch its cells' concrete operand types decide
+# replaced by the arm it takes, as a `_PlateArmVariant`, or `nothing` when no
+# branch is decided. Such a condition (`typeof(x) <: Number`, Stan's scalar
+# and array `+`) takes the same arm in every cell of every call, and Julia
+# folds it, but the cell would keep the branch: its arm then ran as a closure
+# that materialized the arm's broadcast into a fresh array in every cell,
+# where the arm written alone stays a lazy broadcast its reader consumes
+# (snag `type-decided-bra-2686ef6f`). A condition is decided only when Julia
+# reduces its whole body to a literal for these types (`_type_constant_bool`),
+# so dropping it drops no effect or error; no condition or arm is evaluated.
+# Within one preparation every lowering of the plate reads one variant
+# (`_SHARED_CELL_PLANS`), as its nested cell plan does.
+Base.@nospecializeinfer function _plate_type_selected_kernel(
+        @nospecialize(inner_kernel), @nospecialize(atomic), @nospecialize(callvalues))
+    inner = getfield(inner_kernel, :plan)::Plan
+    any(r -> _plate_branch_operation(r.op), inner.recipes) || return nothing
+    argument_types = Any[_plate_cell_value_type(valtype(callvalues[position]),
+                                                position in atomic)
+                         for position in eachindex(inner.have)]
+    any(isconcretetype, argument_types) || return nothing
+    build() = _plate_type_selected_variant(inner, argument_types)
+    shared = get(task_local_storage(), _SHARED_CELL_PLANS, nothing)
+    shared === nothing && return build()
+    get!(build, shared, (:type_selected, inner_kernel, Tuple(argument_types)))
+end
+
+Base.@nospecializeinfer function _plate_type_selected_variant(inner::Plan, argument_types)
+    types = _cell_value_types(inner; argument_types)
+    g = inner.graph
+    selections = map(inner.recipes) do r
+        _plate_branch_operation(r.op) || return nothing
+        _type_selected_branch(r,
+            Any[get(types, canon_id(g, v.id), Any) for v in r.inputs])
+    end
+    all(isnothing, selections) && return nothing
+    copied = Graph(copy(g.values), copy(g.recipes), copy(g.producers),
+                   copy(g.aliases), g.version, nothing, copy(g.checks))
+    next_id = Ref(minimum((q.id for q in inner.recipes); init = 0) - 1)
+    fresh() = (id = next_id[]; next_id[] -= 1; id)
+    recipes = Recipe[]
+    for (r, selected) in zip(inner.recipes, selections)
+        if selected === nothing
+            push!(recipes, r)
+            continue
+        end
+        # A composed arm already has a graph. Keep its operations visible to
+        # the plate passes (including factoring a summed squared residual).
+        if selected.spec !== nothing
+            arm = _plate_branch_arm_recipes!(copied, selected.spec, r, _recipe_source_names(r), fresh)
+            if arm !== nothing
+                append!(recipes, arm)
+                continue
+            end
+        end
+        push!(recipes, selected.recipe)
+    end
+    _plate_arm_variant(inner, copied, recipes)
+end
+
 # Shared scalar evidence can arrive after an arm graph was authored. Split
 # its retained mixed recipes at that boundary, using the same decomposition
 # as partial evaluation. No value is evaluated, and captured callables and
@@ -3654,6 +3723,10 @@ Base.@nospecializeinfer function _plate_branch_arm_kernel(
     for (i, q) in enumerate(inner.recipes)
         i == index ? append!(recipes, replacement) : push!(recipes, q)
     end
+    _plate_arm_variant(inner, copied, recipes)
+end
+
+function _plate_arm_variant(inner::Plan, copied::Graph, recipes::Vector{Recipe})
     template = Plan(copied, inner.have, inner.want, inner.recipes,
                     inner.producer, inner.cost, inner.candidates)
     variant = _partial_subplan(template, inner.have, inner.want, recipes)
@@ -3682,23 +3755,19 @@ Base.@nospecializeinfer function _plate_branch_arm_recipes!(
     value = canon_id(ag, only(arm.want).id)
     haskey(mapping, value) && return nothing
     mapping[value] = only(r.outputs)
-    for (id, v) in ag.values
-        existing = get(copied.values, id, nothing)
-        existing === nothing || existing === v || return nothing
-        _register!(copied, v)
-    end
-    for (id, target) in ag.aliases
-        get(copied.aliases, id, target) == target || return nothing
-        copied.aliases[id] = target
-    end
-    mapped(v) = get(mapping, canon_id(ag, v.id), v)
     recipes = Recipe[]
     for q in arm.recipes
         (q.effectful || length(q.outputs) != 1 ||
          q.op isa Union{_AuthoredPlateOp,_AuthoredScanOp} ||
          _embedded_kernel(q.op) !== nothing) && return nothing
-        push!(recipes, Recipe(fresh(), Tuple(mapped(v) for v in q.inputs),
-            (mapped(only(q.outputs)),), q.op, q.cost, nothing, false, q.source))
+        args = Tuple(mapping[canon_id(ag, v.id)] for v in q.inputs)
+        v = only(q.outputs)
+        # Two branches in one cell can use the same arm graph. Each occurrence
+        # needs its own intermediate values over its own inputs.
+        output = get!(mapping, canon_id(ag, v.id)) do
+            value!(copied, v.name, valtype(v))
+        end
+        push!(recipes, Recipe(fresh(), args, (output,), q.op, q.cost, nothing, false, q.source))
     end
     recipes
 end
@@ -4257,6 +4326,12 @@ Base.@nospecializeinfer function _lower_authored_plate_cells_native!(
     # shared branch is decided at that cell, where its body runs.
     one |= cell !== nothing
     unswitch &= !one
+    # A branch the cell's operand types decide is its taken arm. With `types`,
+    # the caller already tabled this kernel's operations.
+    if types === nothing
+        selected = _plate_type_selected_kernel(inner_kernel, atomic, callvalues)
+        selected === nothing || (inner_kernel = selected)
+    end
     inner = getfield(inner_kernel, :plan)::Plan
     if unswitch
         branch = _plate_shared_branch(inner_kernel, atomic, callargs, callvalues)
@@ -6087,6 +6162,10 @@ function _plate_inferred_input_types(p::Plan; exemplar_types = nothing,
            (infer_ranks ||
             any(q -> _plate_branch_operation(q.op), r.op.kernel.plan.recipes))
         for v in r.inputs if infer_ranks || valtype(v) === Any)
+    # A statistics region's arms are lowered from its inputs
+    # (`_ls_region_exemplar_types`), which are no plate's operands here.
+    exemplar_types === nothing || union!(target, (canon_id(g, v.id) for r in p.recipes
+        if r.op isa _LSRegion for v in r.inputs))
     producer = Dict(canon_id(g, v.id) => r for r in p.recipes for v in r.outputs)
     needed = Set{Int}()
     while !isempty(target)
@@ -6301,6 +6380,7 @@ function _lower_with_ops_collecting(p::Plan;
     # The input checks of the plan as given: the cell rewrites below may
     # rebuild it over a copied graph, which carries no checks.
     input_checks = p.checks
+    inline_embedded && (p = _normalize_plate_folds(p))
     cells = nothing
     if inline_embedded && pushdowns && type_hints === nothing
         pushdowns_of(q) = _cell_compose_unpushed(q, _cell_pushdowns(q;
@@ -6778,8 +6858,16 @@ function _lower_with_ops_collecting(p::Plan;
             # The containing body runs the native passes once after embedding;
             # factoring a lowered arm again would also factor its fallback.
             region_ids = value_ids === nothing ? nothing : Dict{Symbol,ValueId}()
+            # The arms' plates classify their operands as this lowering's own
+            # plates do: from the types the exemplars prove for the region's
+            # inputs. Without them an untyped shared scalar (RKPPL's
+            # `beta[2]`) is lowered as a possible array in both arms.
+            if exemplar_types !== nothing && inferred_exemplar_types === nothing
+                inferred_exemplar_types = _plate_inferred_input_types(p; exemplar_types)
+            end
             ast, constants, callables, recipes = _ls_region_program(
                 r.op.fast, r.op.literal, r.op.statistics;
+                exemplar_types = _ls_region_exemplar_types(g, r.op, inferred_exemplar_types),
                 native_passes = false,
                 declare, recycle, pushdowns, outline, plate_element_types,
                 inline_sources, plate_programs, value_ids = region_ids)
@@ -6792,7 +6880,9 @@ function _lower_with_ops_collecting(p::Plan;
             continue
         end
         embedded = inline_embedded ? _embedded_kernel(r.op) : nothing
-        if embedded === nothing
+        # The outer stable pass would rewrite a literal child's body after
+        # splicing. Keep its compiled call when the parent enables rewrites.
+        if embedded === nothing || (!embedded.simplify && _simplify())
             push!(runtime_ops, r.op)
             push!(runtime_recipes, r)
             if haskey(pending_slices, r.id)
@@ -6871,7 +6961,7 @@ function _lower_with_ops_collecting(p::Plan;
     inline_embedded && native_passes && (body = _lower_cell_arrays_native(body, runtime_recipes))
     # Shared factors and terms leave a summed plate's sum (summed_plate_factors.jl)
     # before index runs group the cells that remain.
-    inline_embedded && native_passes && (body = _lower_summed_plate_factors_native(body, runtime_ops))
+    inline_embedded && native_passes && (body = _lower_summed_plate_factors_native(body, runtime_ops, runtime_recipes))
     # A factored sum of squared residuals over bound data reads its frozen
     # least-squares statistics (bound_statistics.jl).
     inline_embedded && native_passes && (body = _lower_bound_statistics_native(body, runtime_ops))
@@ -7788,7 +7878,8 @@ Global names in the lowered body still resolve in `ReactiveKernels`. The
 callable does not hold the expression; the cache retains it for
 `RuntimeGeneratedFunctions.get_expression`. A program that a loaded package
 image compiled returns that image's generated function, with the code the
-image compiled for it.
+image compiled for it. This holds as well for a package image that a system
+image holds.
 """
 compile(ast::Expr) =
     _compile(ast, @__MODULE__, GlobalRef(@__MODULE__, Symbol("@_native_context")))
@@ -8481,18 +8572,36 @@ Base.@nospecializeinfer function _image_shared_closure(@nospecialize(key), home:
     nothing
 end
 
-# A `Base.package_callbacks` entry, installed by `__init__`: registers the
-# programs table of each package image loaded after ReactiveKernels.
-function _register_image_programs(package::Base.PkgId)
-    mod = Base.root_module(package)
+# Registers the programs table of the root module `mod`, if it holds one that
+# is not registered yet.
+function _register_image_programs(mod::Module)
     isdefined(mod, _IMAGE_PROGRAMS) || return nothing
-    # A module that later replaces one of the image's is not served its programs.
-    _first_module_generations!(mod)
     table = getglobal(mod, _IMAGE_PROGRAMS)::_ImagePrograms
     @lock _LOADED_IMAGE_PROGRAMS.lock begin
         tables = @atomic :acquire _LOADED_IMAGE_PROGRAMS.tables
+        any(t -> t === table, tables) && return nothing
+        # A module that later replaces one of the image's is not served its programs.
+        _first_module_generations!(mod)
         @atomic :release _LOADED_IMAGE_PROGRAMS.tables = push!(copy(tables), table)
     end
+    nothing
+end
+
+# A `Base.package_callbacks` entry, installed by `__init__`: registers the
+# programs table of each package loaded after ReactiveKernels.
+_register_image_programs(package::Base.PkgId) =
+    _register_image_programs(Base.root_module(package))
+
+# Called by `__init__`: registers, in load order, the tables of the modules
+# loaded before it ran. Julia restores every module a system image holds before
+# it runs any `__init__`, and never runs package callbacks for them, so this is
+# the only registration those modules get. The registry is rebuilt rather than
+# kept: `__init__` has just reset the module generations that registration seeds.
+function _register_loaded_image_programs()
+    @lock _LOADED_IMAGE_PROGRAMS.lock begin
+        @atomic :release _LOADED_IMAGE_PROGRAMS.tables = _ImagePrograms[]
+    end
+    foreach(_register_image_programs, Base.loaded_modules_array())
     nothing
 end
 
@@ -8528,6 +8637,9 @@ struct PreparedKernel{F,C,O,IN,OUT,RR,S}
     # this kernel instantiates (`_BoundVectorizations`, partial_evaluation.jl),
     # or `nothing`. Never read on the call path.
     rebinding::Any
+    # Exporters that read the plan must use the scalar rewrite setting of
+    # this preparation, including an explicit opt-out.
+    simplify::Bool
 end
 
 # Assemble new prepared types without compiling a constructor for each one;
@@ -8537,9 +8649,9 @@ Base.@nospecializeinfer function _prepared_kernel(
         @nospecialize(f), @nospecialize(constants::Tuple), @nospecialize(callables::Tuple),
         @nospecialize(inputs::Tuple), @nospecialize(outputs::Tuple), plan::Plan, ast::Expr,
         @nospecialize(lowered_recipes::Tuple); exact_signature::Type = Nothing,
-        @nospecialize(rebinding = nothing))
+        @nospecialize(rebinding = nothing), simplify::Bool = _simplify())
     _executed_prepared_kernel(f, constants, callables, inputs, outputs,
-                              plan, ast, lowered_recipes, exact_signature, rebinding)
+                              plan, ast, lowered_recipes, exact_signature, rebinding, simplify)
 end
 
 # The same, as a rebinding builds it over the kept callables.
@@ -8547,11 +8659,11 @@ Base.@nospecializeinfer function _executed_prepared_kernel(
         @nospecialize(f), @nospecialize(constants::Tuple), @nospecialize(callables::Tuple),
         @nospecialize(inputs::Tuple), @nospecialize(outputs::Tuple), plan::Plan, ast::Expr,
         @nospecialize(lowered_recipes::Tuple), exact_signature::Type,
-        @nospecialize(rebinding))
+        @nospecialize(rebinding), simplify::Bool)
     T = PreparedKernel{typeof(f),typeof(constants),typeof(callables),typeof(inputs),
                        typeof(outputs),typeof(lowered_recipes),exact_signature}
     _kernel_new_instance(T, (f, constants, callables, inputs, outputs, plan, ast,
-                             lowered_recipes, rebinding))::PreparedKernel
+                             lowered_recipes, rebinding, simplify))::PreparedKernel
 end
 
 # The `exact_signature` a prepared kernel was built with.
@@ -8570,7 +8682,7 @@ Base.@nospecializeinfer function _execution_copy_object(c::_ExecutionCopier,
         _execution_copy(c, getfield(k, :f)), _execution_copy(c, getfield(k, :constants)),
         _execution_copy(c, getfield(k, :callables)), _execution_copy(c, getfield(k, :inputs)),
         _execution_copy(c, getfield(k, :outputs)), _EXECUTION_PLAN, _EXECUTION_AST,
-        ntuple(_ -> _EXECUTION_RECIPE, length(recipes)), _exact_signature(k), nothing)
+        ntuple(_ -> _EXECUTION_RECIPE, length(recipes)), _exact_signature(k), nothing, k.simplify)
 end
 
 # One operation per lowered recipe of a prepared kernel (`_table_ops`).
@@ -9487,12 +9599,12 @@ function _prepare_batched(p::Plan; batched, reduce = :+, simplify = nothing)
     recipes = Tuple(p.recipes)
     _with_simplify(simplify) do
         _simplify() && (native_ast = _stable_rewrites(native_ast, recipes; hoisted = true))
+        native = compile(native_ast)
+        constants, callables = _lowering_tables(Any[r.op for r in p.recipes])
+        callables = _native_table(native_ast, callables)
+        _prepared_kernel(_ArrayFunction(native), constants, callables, Tuple(p.have),
+                         Tuple(p.want), p, native_ast, recipes)
     end
-    native = compile(native_ast)
-    constants, callables = _lowering_tables(Any[r.op for r in p.recipes])
-    callables = _native_table(native_ast, callables)
-    _prepared_kernel(_ArrayFunction(native), constants, callables, Tuple(p.have),
-                     Tuple(p.want), p, native_ast, recipes)
 end
 
 # The optional MutatingFunctions extension uses one typed cache cell per
@@ -9936,11 +10048,14 @@ outputs(p::Plan) = Tuple(p.want)
 
 """
     code_expr(spec_or_plan_or_kernel) -> Expr
+    code_expr(scheduled_reader) -> NamedTuple
 
 The generated Julia `Expr` before RGF compilation. A `KernelSpec` or `Graph`
 is planned at its default boundary unless `have`/`want` are given. A `Plan`
 is lowered to its generated expression; a prepared kernel returns its stored
 expression. Useful for asserting that unused operations are literally absent.
+A scheduled reader returns the expressions for its shared prefix and chunk
+worker as `(; prefix, worker)`, with `nothing` for an absent prefix.
 """
 code_expr(p::Plan) = lower(p)
 code_expr(k::PreparedKernel) = k.ast

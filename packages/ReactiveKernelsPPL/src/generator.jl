@@ -31,10 +31,12 @@ Repeated bindings of a retained `@rkppl` model can reuse the construction
 of its most recent eligible program. Each build has fresh public ports and
 an independently editable graph. Samplers on those builds can reuse the
 model's preparation until their graph is edited. A program with a quoted
-data array or a caller-owned function takes the ordinary construction path.
+data array or a caller-owned function constructs its graph from those
+inputs on every build.
 
-Concurrent tasks can call `build_kernel` independently. Each model
-synchronizes access to its own construction cache.
+Fresh models can share the lowered instructions for building a graph.
+Each call supplies its own recipe sources, helper bindings and data.
+Concurrent tasks can call `build_kernel` independently.
 
 The returned spec closes over build-time
 eval'd code. Construction resolves module bindings in a package-owned
@@ -157,10 +159,14 @@ function kernel_expr(plan::StructuralPlan, layout::LayoutTable; name::Symbol = :
     def = ReactiveKernels._within_kernel_names(name) do
         Base.invokelatest(_kernel_expr_latest, plan, layout; name)
     end
+    def = _finish_kernel_expr(plan, def)
+    return isempty(plan.marginalized_integers) ? def : _integer_marginal_program(plan, def)
+end
+
+function _finish_kernel_expr(plan, def)
     def = _elide_named_location_aliases(plan, def)
     def = _pointwise_arithmetic_plates(plan, def)
-    def = _name_plate_cells(def, _location_value_aliases(plan, def))
-    return isempty(plan.marginalized_integers) ? def : _integer_marginal_program(plan, def)
+    _name_plate_cells(def, _location_value_aliases(plan, def))
 end
 
 function _kernel_expr_latest(plan::StructuralPlan, layout::LayoutTable;
@@ -181,10 +187,17 @@ function _kernel_expr_latest(plan::StructuralPlan, layout::LayoutTable;
     end
     coefs = _coef_reassembly_statements(plan, layout)
     conditioned = _conditioned_value_statements(plan)
-    values = Expr[assigns..., preprocessing_recipes(plan)...,
+    # A coefficient block that is a view of the packed point reads nothing an
+    # assignment computes, so it goes ahead of the assignments. A
+    # bound-statistics region starts after the producers of the live values it
+    # reads; an assignment that only the authored rows need, such as the
+    # `X * beta` beside an intercept, would otherwise stand in front of the
+    # region and run on every call.
+    affine = _affine_coefficient_statements(plan, layout)
+    packed = map(_packed_view_statement, affine)
+    values = Expr[affine[packed]..., assigns..., preprocessing_recipes(plan)...,
         _scan_reconstruction_statements(plan, layout)...,
-        _affine_coefficient_statements(plan, layout)...,
-        _predictor_statements(plan)...]
+        affine[.!packed]..., _predictor_statements(plan)...]
     likelihoods = _likelihood_statements(plan, layout; gathers,
         upstream = Expr[transforms..., coefs..., conditioned..., values...])
     append!(stmts, transforms)
@@ -837,6 +850,14 @@ end
 
 # A contiguous run of identity-transformed declarations needs no packing
 # allocation. This is an optimization of parameter reads, not their layout.
+# Whether an affine coefficient statement is `name = view(unconstrained, a:b)`
+# (`_parameter_coordinate_view`), with or without a declared type.
+function _packed_view_statement(st::Expr)
+    Meta.isexpr(st, :(=), 2) || return false
+    rhs = st.args[2]
+    Meta.isexpr(rhs, :call, 3) && rhs.args[1] === :view && rhs.args[2] === :unconstrained
+end
+
 function _affine_coordinate_view(pred, shape, layout)
     reads = Tuple{Symbol,Int}[]
     for (t, b) in zip(pred.terms, shape.blocks)
@@ -920,15 +941,9 @@ using ReactiveKernelsDistributionKernels.DistributionKernelSources:
     uniform, laplace, logistic,
     student_t, zero_inflated_poisson, zero_inflated_binomial,
     zero_inflated_binomial_logit_zi,
-    normal_id_glm, bernoulli_logit_glm, poisson_log_glm,
     rk_inverse_gaussian_tail, rk_von_mises_cdf, rk_logprob_tail,
     rk_von_mises_periodic_cdf, rk_ordinal_stopping_logpdf, rk_ordinal_stopping_logtail,
     _half_normal_logpdf_on_support, _half_cauchy_logpdf_on_support
-# This copy is used only by generated PPL code. Its cuts were created at
-# package load, before any model built by a caller; generated model methods
-# still require the query's documented latest-world entry.
-const normal_id_glm_lpdf = ReactiveKernels._kernel_latest_rule(
-    DistributionKernelSources.normal_id_glm_lpdf)
 using SpecialFunctions: besseli, besselix, erfc, loggamma
 using ReactiveKernelsDistributionKernels.DistributionKernelSources: logbeta
 # Selective (explicit imports win over any re-export chain, so no `using`
@@ -978,12 +993,9 @@ import .._simplex_slices_breaks, .._simplex_value_from_breaks, .._simplex_logjac
 import .._ordered_slices_constrain, .._ordered_slices_logjac
 end
 
-# Evaluate the generated `@kernel` definition without binding a name in
-# `PPLGeneratedModels`. RK evaluates the recipe closures separately so
-# construction compiles no per-model code (`ReactiveKernels._kernel_eval_definition`).
-_eval_kernel_def(def::Expr) =
-    ReactiveKernels._kernel_eval_definition(PPLGeneratedModels, def;
-        latest_world_native_sources = true)
+# The module fixes how unqualified names in the constructor resolve.
+const _kernel_constructors = ReactiveKernels._KernelConstructors(PPLGeneratedModels)
+_eval_kernel_def(def::Expr) = ReactiveKernels._kernel_eval_definition(_kernel_constructors, def)
 
 # An elementwise cell can take its scalar arguments and selected columns as
 # plate operands. Strict indexing remains a gather even for singleton and
@@ -1540,8 +1552,18 @@ function _factor_gather!(pre, plan, pred, term, block, value, i)
 end
 
 # Keep the authored broadcast axes of each affine block. Beside a factor,
-# declared parameters are read directly. A legacy PopulationPrior owns a
-# packed block, so each of its terms reads the next coordinates of that block.
+# declared parameters are read at their own nodes, and a legacy
+# PopulationPrior owns a packed block whose next coordinates each of its
+# terms reads. Without a factor the predictor reads its declared coefficients
+# as positions of its view of the packed point (`_affine_block_name`).
+#
+# The two reads are the same value but not the same program for a
+# partitioned cell query: a view of the packed point stays at rows, while a
+# scalar node becomes part of the cached shared prefix, whose coordinates
+# invalidate the cache and cannot move under a live cell pass
+# (test_cell_shared.jl, "A prefix reads only some shared coordinates"). The
+# bound least-squares statistics read either form: a position of a live
+# vector is a live coefficient like a live number.
 function _affine_block_terms!(pre, plan, pred, shape)
     has_factors = _has_factor_terms(pred)
     coef = has_factors ? block_name(pred.name) : _affine_block_name(pred)
@@ -2003,6 +2025,11 @@ function _observation_argument_inputs(r::LikelihoodSpec, rs::Vector{Expr})
         rhs.args[1].args[1] === :plate) || return nothing
     inputs = rhs.args[1].args[2:end]
     scale = r.scale isa Real ? Float64(r.scale) : deepcopy(inputs[3])
+    if r.scale isa ScalePredictorRef
+        graph = getglobal(law.binding.mod, law.binding.name)
+        port = _law_coordinate(graph, :scale, r.scale.link)
+        port === :scale || (scale = _inverse_link_expr(r.scale.link, scale))
+    end
     arguments = Pair{Symbol,Any}[:location => deepcopy(inputs[2]), :scale => scale]
     n = 2 + !(r.scale isa Real) + (r.nu !== nothing && !(r.nu isa Real))
     for (i, port) in enumerate(_location_scale_extra_ports(law))
@@ -2165,10 +2192,27 @@ function _cell_broadcast_group(plan::StructuralPlan, response::Symbol, node::Sym
     # its per-index totals; RK evaluates only the plate a query selects. The
     # declared total type also seeds RK's summed plate when the operands'
     # element types are known only at run time (a composed child's output).
-    groupplate_on(sub, statements, result...) = Expr(:do, Expr(:call, :plate, sub...),
-        Expr(:(->), Expr(:tuple, (aliases[v] for v in sub)...),
-            Expr(:block, LineNumberNode(0, :generator), deepcopy(statements)..., result...)))
-    groupplate(statements, result...) = groupplate_on(lanes, statements, result...)
+    function plate_expr(inputs, names, statements...)
+        return Expr(:do, Expr(:call, :plate, inputs...), Expr(:->, Expr(:tuple, names...),
+            Expr(:block, LineNumberNode(0, :generator), statements...)))
+    end
+    nested = response in plan.nested_broadcasts &&
+        _nested_array_entries(plan.columns[response])
+    function groupplate_on(sub, statements, result...; total=false)
+        params = [aliases[v] for v in sub]
+        cellbody = Any[deepcopy(statements)..., result...]
+        nested || return plate_expr(sub, params, cellbody...)
+        outer = [Symbol(p, :_outer) for p in params]
+        subject_values = plate_expr(outer, params, cellbody...)
+        values = Symbol(pw, :_subjects)
+        if total
+            return plate_expr(sub, outer, :($values = $subject_values),
+                :(_ppl_endpoint_total::Float64 = sum($values)), :_ppl_endpoint_total)
+        end
+        return plate_expr(sub, outer, :($values = $subject_values), values)
+    end
+    groupplate(statements, result...; total=false) =
+        groupplate_on(lanes, statements, result...; total)
     # A value the observation's arguments determine (its law, its location
     # and scale) zips only the per-index values it reads: the response is
     # not among them, so a binding that leaves the response absent evaluates
@@ -2186,7 +2230,7 @@ function _cell_broadcast_group(plan::StructuralPlan, response::Symbol, node::Sym
         :($pw = $(groupplate(cell, Expr(:call, GlobalRef(Base, :identity),
             _hsubst(pointvalue, aliases))))),
         :($totals = $(groupplate(cell, :(_ppl_group_total::Float64 = sum($group)),
-            :_ppl_group_total))),
+            :_ppl_group_total; total=true))),
         :($node::Float64 = sum($totals))]
     if lawstmt !== nothing
         lawgroup = Symbol(law, :_group)
@@ -2216,7 +2260,12 @@ function _cell_broadcast_group(plan::StructuralPlan, response::Symbol, node::Sym
             _cell_value_types!(argument_cell, Set{Symbol}(aliases[v] for v in sub))
             grouped_node = Symbol(argument_node, :_groups)
             push!(result, :($grouped_node = $(groupplate_on(sub, argument_cell, groupvalue))))
-            project(field) = :(plate($grouped_node) do argument
+            project(field) = nested ? :(plate($grouped_node) do group
+                subject = plate(group) do argument
+                    getproperty(argument, $(QuoteNode(field)))
+                end
+                subject
+            end) : :(plate($grouped_node) do argument
                 getproperty(argument, $(QuoteNode(field)))
             end)
             arguments = [field => (grouped(value) ?
@@ -2519,7 +2568,6 @@ function _response_likelihood_stmts(r::LikelihoodSpec, plan::StructuralPlan)
     if r.family === OrdinalFam && r.ordinal_structure === :stopping
         return _mi_stopping_response_stmts(r, plan, stmts)
     end
-    _is_glm_family(r.family) && r.evidence.kind === :none && return stmts # fused design selects Jobs before eta
     pre = Expr[]
     jobs = r.mi_jobs
     packed = nothing
@@ -2646,7 +2694,7 @@ function _response_likelihood_stmts_full(r::LikelihoodSpec, plan::StructuralPlan
     law = _location_scale_law(r.family)
     if law !== nothing
         return _location_scale_plate_stmts(r, plan, node, pw, law)
-    elseif r.family === BernoulliLogitFam
+    elseif r.family in (BernoulliLogitFam, BernoulliProbitFam, BernoulliCloglogFam)
         # Keep stable scalar arithmetic through the summed plate. The
         # algebraic dot(y, eta) - sum(log1pexp, eta) loses representable
         # positive tails. RK can fuse the predictor into this same plate.
@@ -2661,12 +2709,12 @@ function _response_likelihood_stmts_full(r::LikelihoodSpec, plan::StructuralPlan
     elseif r.family === ZeroInflatedPoissonFam
         return _zip_plate_stmts(r, plan, node, pw)
     elseif r.family === InverseGaussianFam
-        return _ig_plate_stmts(r, plan, node, pw)
+        return _law_plate_stmts(r, plan, node, pw, :inverse_gaussian, :mu, :lambda)
     elseif r.family === ExponentialLogFam
-        return _exponential_plate_stmts(r, plan, node, pw)
+        return _law_plate_stmts(r, plan, node, pw, :exponential, :scale)
     elseif r.family === VonMisesFam
         return _vonmises_plate_stmts(r, plan, node, pw)
-    elseif r.family === BinomialLogitFam
+    elseif r.family in (BinomialLogitFam, BinomialProbitFam, BinomialCloglogFam)
         # Base GLM case: fused whole-vector reduction with the data-only
         # binomial coefficient a named recipe that preparation folds.
         r.evidence.kind === :none && r.weights === nothing &&
@@ -2684,25 +2732,18 @@ function _response_likelihood_stmts_full(r::LikelihoodSpec, plan::StructuralPlan
     elseif r.family === NegativeBinomial2Fam
         return _nb2_plate_stmts(r, plan, node, pw)
     elseif r.family === NegativeBinomialFam
-        return _nb1_plate_stmts(r, plan, node, pw)
+        return _law_plate_stmts(r, plan, node, pw, :negative_binomial, :r, :p;
+            auxiliary_domain = :closed_unit)
     elseif r.family === WeibullFam || r.family === WeibullValueFam
-        return _weibull_plate_stmts(r, plan, node, pw)
+        return _law_plate_stmts(r, plan, node, pw, :weibull, :theta, :k)
     elseif r.family === GammaLogFam || r.family === GammaValueFam
-        return _gamma_plate_stmts(r, plan, node, pw)
-    elseif r.family === BernoulliProbitFam
-        return _bernoulli_probit_plate_stmts(r, plan, node, pw)
-    elseif r.family === BernoulliCloglogFam
-        return _bernoulli_cloglog_plate_stmts(r, plan, node, pw)
-    elseif r.family === BinomialProbitFam
-        return _binomial_probit_plate_stmts(r, plan, node, pw)
-    elseif r.family === BinomialCloglogFam
-        return _binomial_cloglog_plate_stmts(r, plan, node, pw)
+        return _law_plate_stmts(r, plan, node, pw, :gamma, r.family === GammaValueFam ? :scale : :mu, :shape)
     elseif r.family === BetaLogitFam
-        return _beta_plate_stmts(r, plan, node, pw)
+        return _law_plate_stmts(r, plan, node, pw, :beta, :mu, :precision; domain=:open_unit)
     elseif r.family === BetaShapeFam
         return _beta_shape_plate_stmts(r, plan, node, pw)
     elseif r.family === BetaBinomial2Fam
-        return _betabinomial2_plate_stmts(r, plan, node, pw)
+        return _law_plate_stmts(r, plan, node, pw, :beta_binomial, :mu, :precision; domain=:open_unit)
     elseif r.family === CategoricalLogitFam
         return _categorical_plate_stmts(r, plan, node, pw)
     elseif r.family === OrderedLogisticFam || r.family === OrdinalFam
@@ -2715,8 +2756,6 @@ function _response_likelihood_stmts_full(r::LikelihoodSpec, plan::StructuralPlan
         return _mvn_cholesky_plate_stmts(r, plan, node, pw)
     elseif r.family === MixtureFam
         return _mixture_plate_stmts(r, plan, node, pw)
-    elseif _is_glm_family(r.family)
-        return _glm_object_stmts(r, plan, node, pw)
     else
         throw(ContractValidationError(
             "[generator] response family $(r.family) has no emitter"))
@@ -2951,136 +2990,49 @@ end
 # spelling over that component's slots (per-component precompute labels).
 function _mixture_component_lpdf(f::LikelihoodFamily, r::LikelihoodSpec,
         plan::StructuralPlan, pre::Vector{Expr}, inputs::Vector{Any}, k::Int,
-        klab::Symbol, locref, is_lp::Bool, yv::Symbol, yref, nref;
-        normal_params::Vector{Any} = Any[])
-    if f === BernoulliLogitFam && is_lp && r.link === LogitLink
-        eta = _thread_ref!(inputs, locref)
-        return :(bernoulli(; logit = $eta).logpdf($yref))
-    elseif f === PoissonLogFam && is_lp && r.link === LogLink
-        eta = _thread_ref!(inputs, locref)
-        return :(poisson(; log_rate = $eta).logpdf($yv))
-    elseif f === BinomialLogitFam && is_lp && r.link === LogitLink
-        eta = _thread_ref!(inputs, locref)
-        return :(binomial(; n = $nref, logit = $eta).logpdf($yv))
-    end
+        klab::Symbol, locref, is_lp::Bool, yv::Symbol, yref, nref)
+    # Components bind owner ports through the same graph lookup as a response.
+    law, parameter = f === GaussianFam ? (:normal, :location) :
+        f === BernoulliLogitFam ? (:bernoulli, :p) :
+        f === BinomialLogitFam ? (:binomial, :p) :
+        f === PoissonLogFam ? (:poisson, :rate) :
+        f === NegativeBinomial2Fam ? (:negative_binomial2, :mu) :
+        f === GammaLogFam ? (:gamma, :mu) :
+        f === BetaLogitFam ? (:beta, :mu) :
+        throw(ContractValidationError("[generator] mixture over $f has no cell emitter"))
+    link = is_lp ? r.link : IdentityLink
+    port = _law_coordinate(getglobal(DistributionKernelSources, law), parameter, link)
     value = locref
-    if is_lp && r.link !== IdentityLink
+    if port === parameter && link !== IdentityLink
         value = _mu_name(klab)
         typ = _predictor_value_type(plan, _predictor(plan, r.mixture_locs[k]))
-        push!(pre, :($value::$typ = $(_inverse_link_expr(r.link, locref))))
+        push!(pre, :($value::$typ = $(_inverse_link_expr(link, locref))))
     end
-    locv = _thread_ref!(inputs, value)
+    v = _thread_ref!(inputs, value)
+    if f === BernoulliLogitFam || f === BinomialLogitFam || f === PoissonLogFam
+        dist = f === BinomialLogitFam ? _law_object(law, :n => nref, port => v) :
+            _law_object(law, port => v)
+        y = f === BernoulliLogitFam ? yref : yv
+        cell = :($dist.logpdf($y))
+        port !== parameter && return cell
+        valid = f === PoissonLogFam ? :($v >= 0) : :((0 <= $v) & ($v <= 1))
+        return :($valid ? $cell : -Inf)
+    end
     if f === GaussianFam
-        sarg = _scale_use_plate_arg(r, plan, pre, r.mixture_scales[k], klab)
-        sref = _thread_ref!(inputs, sarg)
-        append!(normal_params, (locv, sref))
-        return :($sref > 0 ? normal($locv, $sref).logpdf($yv) : -Inf)
-    elseif f === BernoulliLogitFam
-        return :((($locv >= 0) & ($locv <= 1)) ? bernoulli($locv).logpdf($yref) : -Inf)
-    elseif f === PoissonLogFam
-        return :($locv >= 0 ? poisson($locv).logpdf($yv) : -Inf)
-    elseif f === BinomialLogitFam
-        return :((($locv >= 0) & ($locv <= 1)) ? binomial($nref, $locv).logpdf($yv) : -Inf)
-    elseif f === NegativeBinomial2Fam
-        sarg = _scale_use_plate_arg(r, plan, pre, r.mixture_scales[k], klab)
-        phiref = _thread_ref!(inputs, sarg)
-        return :($phiref > 0 && $locv >= 0 ?
-            negative_binomial2($locv, $phiref).logpdf($yv) : -Inf)
-    elseif f === GammaLogFam
-        sarg = _scale_use_plate_arg(r, plan, pre, r.mixture_scales[k], klab)
-        aref = _thread_ref!(inputs, sarg)
-        return :($aref > 0 && $locv > 0 ? gamma($aref, $aref / $locv).logpdf($yv) : -Inf)
-    elseif f === BetaLogitFam
-        sarg = _scale_use_plate_arg(r, plan, pre, r.mixture_scales[k], klab)
-        kap = sarg isa Symbol ? sarg : Float64(sarg)
-        a = _shape_a_name(klab)
-        b = _shape_b_name(klab)
-        push!(pre, :($a = $value .* $kap), :($b = (1 .- $value) .* $kap))
-        avv = _thread_ref!(inputs, a)
-        bvv = _thread_ref!(inputs, b)
-        return :($avv > 0 && $bvv > 0 ? beta($avv, $bvv).logpdf($yv) : -Inf)
+        s = _scale_use_plate_arg(r, plan, pre, r.mixture_scales[k], klab)
+        sv = _thread_ref!(inputs, s)
+        return :($sv > 0 ? normal($v, $sv).logpdf($yv) : -Inf)
     end
-    throw(ContractValidationError("[generator] mixture over $f has no cell emitter"))
-end
-
-# A GLM-object response: fused constructed-endpoint applications
-# over the whole column (no plate — the object owns eta). The
-# intercept-free design matrix gains its ones column from the bound
-# row count (data-only, folds at prepare) and the split coefficients
-# rejoin as `beta_full = [alpha; beta]` (the validated P2 spelling).
-function _glm_object_stmts(r::LikelihoodSpec, plan::StructuralPlan, node::Symbol,
-        pw::Symbol)
-    if r.evidence.kind !== :none || haskey(plan.columns, _observed_mask_name(r.response))
-        lp = Symbol(:_ppl_glm_eta_, r.label)
-        pre = Expr[:($lp = $(r.glm_alpha) .+ $(r.predictor) * $(r.glm_beta))]
-        inputs = Any[r.response, lp]
-        yv, etav = _dovar(1), _dovar(2)
-        base = if r.family === NormalIDGLMFam
-            sv = _thread_ref!(inputs, r.scale)
-            :(normal($etav, $sv).logpdf($yv))
-        elseif r.family === BernoulliLogitGLMFam
-            :(bernoulli(; logit=$etav).logpdf($yv == 1))
-        else
-            :(poisson(; log_rate=$etav).logpdf($yv))
-        end
-        cell = _wrap_evidence!(r, plan, pre, inputs, base)
-        return Expr[pre..., _plate_sum_stmts(pw, node, inputs, cell)...]
-    end
-    obj = r.family === NormalIDGLMFam ? :normal_id_glm :
-        r.family === BernoulliLogitGLMFam ? :bernoulli_logit_glm :
-        :poisson_log_glm
-    y, X = r.response, r.predictor
-    yf = _yfloat_name(r.label)
-    xaug = Symbol(:_ppl_glm_X_, r.label)
-    bfull = Symbol(:_ppl_glm_b_, r.label)
-    yconv = r.family === NormalIDGLMFam ? :Float64 : :Int
-    s = r.scale isa Symbol ? r.scale : :(Float64($(r.scale)))
-    o = r.family === NormalIDGLMFam ? :($obj($xaug, $bfull, $s)) : :($obj($xaug, $bfull))
-    design = r.mi_jobs === nothing ? X : Expr(:ref, X, r.mi_jobs, :(:))
-    n = r.mi_jobs === nothing ? _response_rows_source(plan, r) : Expr(:call, :length, r.mi_jobs)
-    xaug_expr, bfull_expr = _glm_design_args(design, r.glm_alpha, r.glm_beta, n)
-    head = Expr[
-        :($yf = $yconv.($y)),
-        :($xaug = $xaug_expr),
-        :($bfull = $bfull_expr),
-    ]
-    r.family === PoissonLogGLMFam &&
-        return Expr[head..., _poisson_glm_split_stmts(r, o, yf, pw, node)...]
-    # Call the owned Normal rule directly, as the equivalent per-observation
-    # design-product path does. The object remains for pointwise queries, but
-    # the sampler need not enter its constructed `logpdf` endpoint. Its
-    # reverse branch is one X'r product; Bernoulli still sums its pointwise
-    # vector.
-    density = r.family === NormalIDGLMFam ?
-        :(normal_id_glm_lpdf($xaug, $bfull, $s, $yf)) : :(sum($pw))
-    return Expr[head..., :($pw = $o.pointwise($yf)), :($node::Float64 = $density)]
-end
-
-# The GLM design and coefficients over `n` rows. A literal zero intercept adds
-# nothing: the object reads X and beta as they are, with no ones column; any
-# other intercept prepends a ones column (data-only, folded at preparation)
-# and its coefficient.
-_glm_design_args(design, alpha, beta, n) = alpha isa Real && iszero(alpha) ?
-    (:(Float64.($design)), :([$beta;])) :
-    (:(hcat(ones($n), $design)), :([$alpha; $beta]))
-
-# The Poisson-log object's density in its two endpoint parts, as a count plate
-# sums them (`_count_plate_stmts!`): `logkernel` reads eta, and
-# `lognormalizer`, `-log(y!)`, reads the bound response only, so preparation
-# folds it and its sum and no `loggamma` runs per evaluation. The pointwise
-# vector adds the two, so a sweep that retains it evaluates the kernel once.
-function _poisson_glm_split_stmts(r::LikelihoodSpec, o::Expr, yf::Symbol,
-        pw::Symbol, node::Symbol)
-    pwk, kern = Symbol(:_ppl_pwk_, r.label), Symbol(:_ppl_kernel_, r.label)
-    pwn, norm = Symbol(:_ppl_pwn_, r.label), Symbol(:_ppl_lnorm_, r.label)
-    return Expr[
-        :($pwk = $o.logkernel($yf)),
-        :($pwn = $o.lognormalizer($yf)),
-        :($pw = $pwk .+ $pwn),
-        :($kern::Float64 = sum($pwk)),
-        :($norm = sum($pwn)),
-        :($node::Float64 = $kern + $norm),
-    ]
+    aux = f === GammaLogFam ? :shape : f === BetaLogitFam ? :precision : :phi
+    aux_port, aux_value = _scale_coordinate!(pre, r, plan, law, aux, r.mixture_scales[k], klab)
+    sv = _thread_ref!(inputs, aux_value)
+    dist = _law_object(law, port => v, aux_port => sv)
+    cell = :($dist.logpdf($yv))
+    aux_valid = aux_port === aux ? :($sv > 0) : :($sv > -Inf)
+    lower = port === parameter ? 0.0 : -Inf
+    valid = f === BetaLogitFam ? (port === parameter ? :(0 < $v && $v < 1) : :(isfinite($v))) :
+        f === NegativeBinomial2Fam ? :($v >= $lower) : :($v > $lower)
+    return :($aux_valid && $valid ? $cell : -Inf)
 end
 
 _predictor(plan::StructuralPlan, name::Symbol) =
@@ -3170,6 +3122,172 @@ end
 # `r.predictor` names a scalar parameter, not a PredictorSpec.
 _is_bare_param_location(r::LikelihoodSpec, plan::StructuralPlan) =
     any(p -> p.name === r.predictor, plan.parameters)
+
+_mu_name(label::Symbol) = Symbol(:_ppl_mu_, label)
+
+# Bind the predictor to an input of the law's declared inverse-link recipe.
+# This also works when a new law gives that coordinate a different port name.
+const _LINK_OPERATIONS = Dict(LogLink => exp, LogitLink => LogExpFunctions.logistic,
+    ProbitLink => PPLGeneratedModels._ppl_normcdf, CloglogLink => LogExpFunctions.cexpexp)
+
+function _law_coordinate(graph, parameter, link)
+    inverse_link = get(_LINK_OPERATIONS, link, nothing)
+    inverse_link === nothing && return parameter
+    return something(ReactiveKernels.kernel_input_port(graph, parameter, inverse_link), parameter)
+end
+
+function _response_coordinate!(pre, r, plan, law, parameter)
+    link = _is_bare_param_location(r, plan) ? IdentityLink : r.link
+    port = _law_coordinate(getglobal(DistributionKernelSources, law), parameter, link)
+    port === parameter || return port, _location_node(r, plan)
+    return parameter, _response_value_node!(pre, r, plan)
+end
+
+function _scale_coordinate!(pre, r, plan, law, parameter, s=r.scale, label=r.label)
+    if s isa ScalePredictorRef
+        graph = law isa GlobalRef ? getglobal(law.mod, law.name) : getglobal(DistributionKernelSources, law)
+        port = _law_coordinate(graph, parameter, s.link)
+        port === parameter || return port, s.predictor
+    end
+    return parameter, _scale_use_plate_arg(r, plan, pre, s, label)
+end
+
+_law_object(law, bindings::Pair...) =
+    Expr(:call, law, Expr(:parameters, (Expr(:kw, name, value) for (name, value) in bindings)...))
+
+# A predictor that is one value for every row, by its value and not by how it
+# is written: every summand is a proven scalar (`_predictor_value_type`): a
+# sampled scalar, a scalar expression or definition, an intercept, a scalar
+# offset or covariate. A vector whose entries happen to be equal is not one.
+_one_value_predictor(plan::StructuralPlan, name::Symbol) =
+    any(p -> p.name === name, plan.predictors) &&
+        _predictor_value_type(plan, _predictor(plan, name)) === :Number
+
+# The converted values a law's own density takes without losing a value or a
+# derivative that the link-space input has: inside this window the cube of
+# the value and of its reciprocal are normal numbers, which the reverse rules
+# of the laws' own densities need (the inverse Gaussian's has the third power
+# of its mean). At a scale of `exp(-400)` the Gamma density is finite in both
+# coordinates, and its derivative only in link space.
+const _CONVERTED_WINDOW = (2.0^-256, 2.0^256)
+_converted_usable(value) =
+    :(($(_CONVERTED_WINDOW[1]) <= $value) & ($value <= $(_CONVERTED_WINDOW[2])))
+
+# The converted value of the scalar predictor `eta` as a statement of its own:
+# `inverse_link(eta)` inside the window, NaN outside it, which fails the
+# cell's test. The first statement is read by the window test alone. The
+# second evaluates the inverse link again, at zero when the first left the
+# window: an exponential that overflowed would otherwise turn the zero
+# derivative of the unused value into NaN on the way back.
+function _converted_value!(pre, name::Symbol, link, eta)
+    plain = Symbol(name, :_plain)
+    inside = _converted_usable(plain)
+    push!(pre, :($plain::Number = $(_inverse_link_expr(link, eta))))
+    push!(pre, :($name::Number =
+        ifelse($inside, $(_inverse_link_expr(link, :(ifelse($inside, $eta, 0.0)))), NaN)))
+    return name
+end
+_cv_name(label::Symbol) = Symbol(:_ppl_cv_, label)
+_is_converted_name(name) = name isa Symbol && startswith(String(name), "_ppl_cv_")
+
+# A law's link-space input spares each row the inverse link and the logarithm
+# that undoes it. A predictor that is one value for every row has no such
+# round trip to spare, and a link-space density still exponentiates in every
+# row, where the law's own density shares its per-call work (a factor outside
+# the sum, a bound statistic). Such a predictor is converted once: these give
+# the law's own port, the converted value as a plate input, and the test
+# under which the cell binds it (`_with_converted_arm`). `nothing` for a
+# predictor per row, which keeps the link-space input alone, and for a
+# parameter of the unit interval: its converted value has lost the
+# complement, which the law's density reads beside it.
+function _converted_response!(pre, inputs, r, plan, port, parameter, domain)
+    port === parameter && return nothing
+    domain === :positive || return nothing
+    !_is_latent_location(r, plan) && _one_value_predictor(plan, r.predictor) || return nothing
+    name = _converted_value!(pre, _cv_name(r.label), r.link, _location_node(r, plan))
+    value = _thread_ref!(inputs, name)
+    return (; port = parameter, value, usable = _converted_usable(value))
+end
+function _converted_scale!(pre, inputs, r, plan, port, parameter, domain,
+        s=r.scale, label=r.label)
+    port === parameter && return nothing
+    domain === :positive || return nothing
+    s isa ScalePredictorRef && _one_value_predictor(plan, s.predictor) || return nothing
+    name = _converted_value!(pre, _cv_name(Symbol(label, :_, parameter)), s.link, s.predictor)
+    value = _thread_ref!(inputs, name)
+    return (; port = parameter, value, usable = _converted_usable(value))
+end
+
+_swap_expr(ex, old, new) = ex == old ? new :
+    ex isa Expr ? Expr(ex.head, Any[_swap_expr(a, old, new) for a in ex.args]...) : ex
+
+# `cell`, written over the law object of `bindings`, with a second arm that
+# binds the converted values (`converted`: link-space port => alternative).
+# The cell takes that arm wherever every converted value is usable, and the
+# link-space inputs otherwise, so an inverse link that leaves the window
+# keeps the density and the derivative its argument defines. The test reads
+# one value for every row: a plate decides it once per call. Both arms are one
+# law, and the readers of a cell's law take the link-space one
+# (`_link_space_arms`).
+function _with_converted_arm(cell, law, bindings, converted)
+    isempty(converted) && return cell
+    own = Pair[haskey(converted, port) ? converted[port].port => converted[port].value :
+        port => value for (port, value) in bindings]
+    usable = foldl((a, b) -> :($a & $b), Any[c.usable for c in values(converted)])
+    arm = _swap_expr(cell, _law_object(law, bindings...), _law_object(law, own...))
+    return :($usable ? $arm : $cell)
+end
+
+# Emit the primary parameter in its available coordinate. Bounds belong around
+# the evidence as well as the density: an invalid parameter rejects the row
+# even if censoring would otherwise select a constant endpoint.
+function _law_plate_stmts(r, plan, node, pw, law, parameter, auxiliary=nothing;
+        domain=:positive, auxiliary_domain=:positive)
+    pre = Expr[]
+    y = r.trials === nothing ? r.response : _count_yplate!(pre, plan, r.response, r.label)
+    inputs = Any[y]
+    port, input = _response_coordinate!(pre, r, plan, law, parameter)
+    value = _thread_ref!(inputs, input)
+    bindings = Pair[port => value]
+    converted = Dict{Symbol,Any}()
+    alternative = _converted_response!(pre, inputs, r, plan, port, parameter, domain)
+    alternative === nothing || (converted[port] = alternative)
+    valid = if domain === :open_unit
+        port === parameter ? :((0 < $value) & ($value < 1)) : :(isfinite($value))
+    else
+        lower = port === parameter ? 0.0 : -Inf
+        :($value > $lower)
+    end
+    if auxiliary !== nothing
+        aux_port, aux_input = _scale_coordinate!(pre, r, plan, law, auxiliary)
+        aux = _thread_ref!(inputs, aux_input)
+        push!(bindings, aux_port => aux)
+        alternative = _converted_scale!(pre, inputs, r, plan, aux_port, auxiliary,
+            auxiliary_domain === :closed_unit ? :unit : :positive)
+        alternative === nothing || (converted[aux_port] = alternative)
+        aux_valid = if auxiliary_domain === :closed_unit
+            aux_port === auxiliary ? :((0 <= $aux) & ($aux <= 1)) : :(!isnan($aux))
+        else
+            aux_port === auxiliary ? :($aux > 0) : :($aux > -Inf)
+        end
+        # These tests read only scalar inputs. Combine their booleans before
+        # the single lazy branch that guards the density or evidence.
+        valid = :($valid & $aux_valid)
+    end
+    if r.trials !== nothing
+        push!(bindings, :n => _thread_ref!(inputs, r.trials, true))
+    end
+    dist = _law_object(law, bindings...)
+    cell = :($dist.logpdf($(_dovar(1))))
+    cell = _wrap_evidence!(r, plan, pre, inputs, cell)
+    # A usable converted value is a valid one, so the tests above guard both arms.
+    cell = _with_converted_arm(cell, law, bindings, converted)
+    cell = :($valid ? $cell : -Inf)
+    if r.weights !== nothing
+        cell = _weighted_cell(_thread_ref!(inputs, r.weights), cell)
+    end
+    return Expr[pre..., _plate_sum_stmts(pw, node, inputs, cell)...]
+end
 
 # The predictor emits its raw Julia value; only this parameter use owns
 # the inverse. Bare sampled locations already carry constrained values.
@@ -3345,7 +3463,7 @@ function _plate_sum_stmts(pointwise::Symbol, node::Symbol, inputs::Vector{Any},
     return Expr[:($pointwise = $doex), :($node::Float64 = sum($pointwise))]
 end
 
-# A count likelihood whose distribution object splits `logpdf` into the
+# A likelihood whose distribution object splits `logpdf` into the
 # parameter-dependent `logkernel` and the data-only `lognormalizer`.
 # `law(method)` is the cell's density call through that endpoint, over
 # `inputs`; `normalizer` is the `lognormalizer` call over `ninputs`, which hold
@@ -3358,7 +3476,7 @@ end
 # response that stretches over a longer location (a number or one entry
 # beside more rows): the normalizer plate iterates the response, so it covers
 # the kernel plate's cells only when the response spans the domain.
-function _count_plate_stmts!(pre::Vector{Expr}, r::LikelihoodSpec,
+function _additive_plate_stmts!(pre::Vector{Expr}, r::LikelihoodSpec,
         plan::StructuralPlan, node::Symbol, pw::Symbol, inputs::Vector{Any},
         law, ninputs::Vector{Any}, normalizer::Expr; evidence_support = nothing)
     y = get(plan.columns, r.response, nothing)
@@ -3510,22 +3628,38 @@ function _location_scale_plate_stmts(r::LikelihoodSpec, plan::StructuralPlan,
     lp = _response_value_node!(pre, r, plan)
     inputs = Any[r.response, lp]
     yv, lpv = _dovar(1), _dovar(2)
-    sref = _thread_ref!(inputs, _scale_plate_arg(r, plan, pre))
-    values = (; location = lpv, scale = sref)
-    valid = :($sref > 0)
+    ref = law.binding
+    scale_port, scale = _scale_coordinate!(pre, r, plan, ref, :scale)
+    sref = _thread_ref!(inputs, scale)
+    values = (; location = :location => lpv, scale = scale_port => sref)
+    valid = scale_port === :scale ? :($sref > 0) : :($sref > -Inf)
     if r.nu !== nothing
-        nu = _scale_use_plate_arg(r, plan, pre, r.nu, Symbol(r.label, :_nu))
+        nu_port, nu = _scale_coordinate!(pre, r, plan, ref, :nu, r.nu, Symbol(r.label, :_nu))
         nuv = _thread_ref!(inputs, nu)
-        values = (; values..., nu = nuv)
-        valid = :($valid && $nuv > 0)
+        values = (; values..., nu = nu_port => nuv)
+        lower = nu_port === :nu ? 0.0 : -Inf
+        valid = :($valid && $nuv > $lower)
     end
     for (port, name) in zip(_location_scale_extra_ports(law), r.extra_predictors)
-        values = merge(values, NamedTuple{(port,)}((_thread_ref!(inputs, name),)))
+        values = merge(values, NamedTuple{(port,)}((port => _thread_ref!(inputs, name),)))
     end
-    ref = law.binding
     ctor = isdefined(PPLGeneratedModels, ref.name) &&
         getglobal(PPLGeneratedModels, ref.name) === getglobal(ref.mod, ref.name) ? ref.name : ref
-    object = Expr(:call, ctor, (values[p] for p in law.ports)...)
+    bindings = map(p -> values[p], law.ports)
+    object = if first.(bindings) == law.ports
+        Expr(:call, ctor, last.(bindings)...)
+    else
+        _law_object(ctor, bindings...)
+    end
+    observations = get(plan.columns, r.response, nothing)
+    if r.weights === nothing && r.evidence.kind === :none && observations isa AbstractArray &&
+            observation_logdensity_split(getglobal(ref.mod, ref.name), eltype(observations))
+        density = method -> :($valid ? $object.$method($yv) : -Inf)
+        normalizer = :($ctor(;).lognormalizer($(_dovar(1))))
+        stmts = _additive_plate_stmts!(pre, r, plan, node, pw, inputs, density,
+                                      Any[r.response], normalizer)
+        return Expr[pre..., stmts...]
+    end
     cell = _wrap_evidence!(r, plan, pre, inputs, :($object.logpdf($yv)))
     cell = :($valid ? $cell : -Inf)
     if r.weights !== nothing
@@ -3578,15 +3712,15 @@ function _bernoulli_plate_stmts(r::LikelihoodSpec, plan::StructuralPlan, node::S
     pre = Expr[]
     yin, yref = _bernoulli_yplate!(pre, plan, y, r.label, yv)
     inputs = Any[yin]
-    if _is_bare_param_location(r, plan) || r.link !== LogitLink
-        p = _response_value_node!(pre, r, plan)
-        pv = _thread_ref!(inputs, p)
-        cell = :((($pv >= 0) & ($pv <= 1)) ? bernoulli($pv).logpdf($yref) : -Inf)
-    else
-        lp = _location_node(r, plan)
-        push!(inputs, lp)
-        etav = _dovar(2)
-        cell = :(bernoulli(; logit = $etav).logpdf($yref))
+    port, input = _response_coordinate!(pre, r, plan, :bernoulli, :p)
+    pv = _thread_ref!(inputs, input)
+    dist = _law_object(:bernoulli, port => pv)
+    cell = :($dist.logpdf($yref))
+    # An inverse probability link already produces a probability. Values
+    # supplied directly still need their support checked before the density.
+    if port === :p && (_is_bare_param_location(r, plan) ||
+            r.link ∉ (LogitLink, ProbitLink, CloglogLink))
+        cell = :((($pv >= 0) & ($pv <= 1)) ? $cell : -Inf)
     end
     cell = _wrap_evidence!(r, plan, pre, inputs, cell)
     if r.weights !== nothing
@@ -3596,7 +3730,7 @@ function _bernoulli_plate_stmts(r::LikelihoodSpec, plan::StructuralPlan, node::S
     return Expr[pre..., _plate_sum_stmts(pw, node, inputs, cell)...]
 end
 
-# The Float64 response of a GLM object, named so binding folds it.
+# A response converted to Float64, named so binding folds it.
 _yfloat_name(label::Symbol) = Symbol(:_ppl_yf_, label)
 
 # Fused whole-vector Binomial-logit likelihood (base case). For counts the
@@ -3652,24 +3786,17 @@ function _wholevec_trials(r::LikelihoodSpec, plan::StructuralPlan)
 end
 
 function _poisson_plate_stmts(r::LikelihoodSpec, plan::StructuralPlan, node::Symbol, pw::Symbol)
-    pre = Expr[]
     y = r.response
     pre = Expr[]
     inputs = Any[y]
     yv = _dovar(1)
-    if _is_bare_param_location(r, plan) || r.link !== LogLink
-        rate = _response_value_node!(pre, r, plan)
-        ratev = _thread_ref!(inputs, rate)
-        law = m -> :($ratev >= 0 ? poisson($ratev).$m($yv) : -Inf)
-    else
-        lp = _location_node(r, plan)
-        push!(inputs, lp)
-        etav = _dovar(2)
-        law = m -> :(poisson(; log_rate = $etav).$m($yv))
-    end
+    port, input = _response_coordinate!(pre, r, plan, :poisson, :rate)
+    value = _thread_ref!(inputs, input)
+    dist = _law_object(:poisson, port => value)
+    law = m -> port === :rate ? :($value >= 0 ? $dist.$m($yv) : -Inf) : :($dist.$m($yv))
     # The keyword form binds no owner port: the normalizer reads none.
     normalizer = :(poisson(; ).lognormalizer($(_dovar(1))))
-    stmts = _count_plate_stmts!(pre, r, plan, node, pw, inputs, law, Any[y], normalizer)
+    stmts = _additive_plate_stmts!(pre, r, plan, node, pw, inputs, law, Any[y], normalizer)
     return Expr[pre..., stmts...]
 end
 
@@ -3682,22 +3809,16 @@ end
 # plate iterates it per cell.
 function _zip_plate_stmts(r::LikelihoodSpec, plan::StructuralPlan, node::Symbol, pw::Symbol)
     y = r.response
-    lp = _location_node(r, plan)
     pre = Expr[]
     ziarg = _scale_use_plate_arg(r, plan, pre, r.zi, r.label)
-    loc = r.link === LogLink ? lp : _response_value_node!(pre, r, plan)
-    inputs = Any[y, loc]
-    yv, etav = _dovar(1), _dovar(2)
+    port, input = _response_coordinate!(pre, r, plan, :zero_inflated_poisson, :rate)
+    inputs = Any[y, input]
+    yv, value = _dovar(1), _dovar(2)
     ziref = _thread_ref!(inputs, ziarg)
-    # All-keyword: the object constructor cannot mix positional and named
-    # owner bindings (matches the `:observed/:log_rate/:zi` HAVE ports).
-    cell = if r.link === LogLink
-        :((($ziref >= 0) & ($ziref <= 1)) ?
-            zero_inflated_poisson(; log_rate = $etav, zi = $ziref).logpdf($yv) : -Inf)
-    else
-        :($etav >= 0 && (($ziref >= 0) & ($ziref <= 1)) ?
-            zero_inflated_poisson($etav, $ziref).logpdf($yv) : -Inf)
-    end
+    dist = _law_object(:zero_inflated_poisson, port => value, :zi => ziref)
+    valid = :(($ziref >= 0) & ($ziref <= 1))
+    port === :rate && (valid = :($value >= 0 && $valid))
+    cell = :($valid ? $dist.logpdf($yv) : -Inf)
     cell = _wrap_evidence!(r, plan, pre, inputs, cell)
     if r.weights !== nothing
         wv = _thread_ref!(inputs, r.weights)
@@ -3705,17 +3826,6 @@ function _zip_plate_stmts(r::LikelihoodSpec, plan::StructuralPlan, node::Symbol,
     end
     return Expr[pre..., _plate_sum_stmts(pw, node, inputs, cell)...]
 end
-
-# Lower-side cdf argument for the inclusive discrete cdf: the mass below
-# lb is F(lb - 1), so TRUNCATED low arms shift their lower argument by one
-# (interval cells stay unshifted — the response is the open lower
-# endpoint). The shared evidence algebra distinguishes real-valued
-# inclusive and exclusive endpoints with floor/ceil.
-
-_poisson_cell(kind::Symbol, base::Expr, yv::Symbol, lb, ub, etav::Symbol) =
-    _evidence_cell(Val(kind), base, yv, lb, ub,
-        b -> :(poisson(; log_rate = $etav).cdf($b)),
-        b -> :(poisson(; log_rate = $etav).ccdf($b)), true)
 
 # Hurdle-Poisson likelihood (SB `hurdle_poisson` mirror): a zero part
 # plus a zero-truncated Poisson positive part. Per cell:
@@ -3735,78 +3845,22 @@ _poisson_cell(kind::Symbol, base::Expr, yv::Symbol, lb, ub, etav::Symbol) =
 # slice.
 function _hurdle_plate_stmts(r::LikelihoodSpec, plan::StructuralPlan, node::Symbol, pw::Symbol)
     y = r.response
-    lp = _location_node(r, plan)
     pre = Expr[]
     sarg = _scale_plate_arg(r, plan, pre)
-    loc = r.link === LogLink ? lp : _response_value_node!(pre, r, plan)
-    inputs = Any[y, loc]
-    yv, etav = _dovar(1), _dovar(2)
+    port, input = _response_coordinate!(pre, r, plan, :poisson, :rate)
+    inputs = Any[y, input]
+    yv, value = _dovar(1), _dovar(2)
     p0v = _thread_ref!(inputs, sarg)
-    rate = r.link === LogLink ? :(exp($etav)) : etav
-    base = r.link === LogLink ? :(poisson(; log_rate = $etav).logpdf($yv)) :
-        :(poisson($etav).logpdf($yv))
+    rate = _observation_port(:poisson, Dict(port => value), :rate)
+    distribution = _law_object(:poisson, port => value)
+    base = :($distribution.logpdf($yv))
     trunc = :(log(-expm1(-$rate)))
     cell = :($yv == 0 ? log($p0v) : log1p(-$p0v) + $base - $trunc)
     cell = :($rate > 0 && (($p0v >= 0) & ($p0v <= 1)) ? $cell : -Inf)
-    distribution = r.link === LogLink ? :(poisson(; log_rate = $etav)) :
-        :(poisson($etav))
     cell = _wrap_evidence!(r, plan, pre, inputs, cell;
         cdf = b -> :($b < 0 ? 0.0 : ($b == 0 ? $p0v :
             $p0v + (1 - $p0v) * ($distribution.cdf($b) - exp(-$rate)) / (-expm1(-$rate)))),
         ccdf = b -> :($b < 0 ? 1.0 : (1 - $p0v) * $distribution.ccdf($b) / (-expm1(-$rate))))
-    if r.weights !== nothing
-        wv = _thread_ref!(inputs, r.weights)
-        cell = _weighted_cell(wv, cell)
-    end
-    return Expr[pre..., _plate_sum_stmts(pw, node, inputs, cell)...]
-end
-
-# The Inverse-Gaussian response and the structural constructor lookup use
-# one owned density/tail graph. Mean/link and shape placement remain the
-# ordinary response-plate machinery; evidence discovers the object's log tails.
-function _ig_plate_stmts(r::LikelihoodSpec, plan::StructuralPlan, node::Symbol, pw::Symbol)
-    y = r.response
-    lp = _location_node(r, plan)
-    mu = _mu_name(r.label)
-    typ = _location_value_type(r, plan)
-    pre = Expr[:($mu::$typ = $(_inverse_link_expr(r.link, lp)))]
-    sarg = _scale_plate_arg(r, plan, pre)
-    inputs = Any[y, mu]
-    yv, muv = _dovar(1), _dovar(2)
-    lamv = _thread_ref!(inputs, sarg)
-    cell = :(inverse_gaussian($muv, $lamv).logpdf($yv))
-    cell = _wrap_evidence!(r, plan, pre, inputs, cell)
-    cell = :($lamv > 0 && $muv > 0 ? $cell : -Inf)
-    if r.weights !== nothing
-        wv = _thread_ref!(inputs, r.weights)
-        cell = _weighted_cell(wv, cell)
-    end
-    return Expr[pre..., _plate_sum_stmts(pw, node, inputs, cell)...]
-end
-
-# Exponential likelihood (SB `exponential_lpdf` mirror): the existing
-# `exponential` distribution-kernel endpoint (prior-proven, Enzyme-covered),
-# spliced per cell with the log-link mean (the Gamma-plate precedent).
-# The mean precomputes outside the cell (`_ppl_mu_`, the NB2 precedent —
-# a computed `exp` constructor arg miscompiles the Enzyme pullback).
-# The `y >= 0` guard lives in the endpoint (`ifelse`, DK-owned); `y` is
-# bound data so preparation splits the plate per taken arm and no
-# backend receives the branch. μ positivity is guarded outside evidence,
-# including raw live values. The family takes no scale
-# (Poisson-shaped; SB's rate is `1 ./ mu`, carried inside the kernel's
-# `-log(μ) - y/μ` spelling). Evidence uses the shared wrapper algebra
-# before optional weights.
-# No whole-vector fusion yet — a perf-lane follow-up, not this slice.
-function _exponential_plate_stmts(r::LikelihoodSpec, plan::StructuralPlan, node::Symbol, pw::Symbol)
-    y = r.response
-    lp = _location_node(r, plan)
-    mu = _mu_name(r.label)
-    typ = _location_value_type(r, plan)
-    pre = Expr[:($mu::$typ = $(_inverse_link_expr(r.link, lp)))]
-    inputs = Any[y, mu]
-    yv, muv = _dovar(1), _dovar(2)
-    cell = :($muv > 0 ? exponential($muv).logpdf($yv) : -Inf)
-    cell = _wrap_evidence!(r, plan, pre, inputs, cell)
     if r.weights !== nothing
         wv = _thread_ref!(inputs, r.weights)
         cell = _weighted_cell(wv, cell)
@@ -3873,28 +3927,19 @@ function _vonmises_plate_stmts(r::LikelihoodSpec, plan::StructuralPlan, node::Sy
 end
 
 function _binomial_plate_stmts(r::LikelihoodSpec, plan::StructuralPlan, node::Symbol, pw::Symbol)
-    pre = Expr[]
     y = r.response
     pre = Expr[]
     yin = _count_yplate!(pre, plan, y, r.label)
     inputs = Any[yin]
     yv = _dovar(1)
-    if _is_bare_param_location(r, plan) || r.link !== LogitLink
-        nref = _thread_ref!(inputs, r.trials, true)
-        p = _response_value_node!(pre, r, plan)
-        pv = _thread_ref!(inputs, p)
-        law = m -> :((($pv >= 0) & ($pv <= 1)) ? binomial($nref, $pv).$m($yv) : -Inf)
-    else
-        lp = _location_node(r, plan)
-        push!(inputs, lp)
-        etav = _dovar(2)
-        nref = _thread_ref!(inputs, r.trials, true)
-        # All-keyword: the object constructor cannot mix positional and named
-        # owner bindings (matches the `:observed/:n/:logit` HAVE ports).
-        law = m -> :(binomial(; n = $nref, logit = $etav).$m($yv))
-    end
+    port, input = _response_coordinate!(pre, r, plan, :binomial, :p)
+    pv = _thread_ref!(inputs, input)
+    nv = _thread_ref!(inputs, r.trials, true)
+    dist = _law_object(:binomial, :n => nv, port => pv)
+    law = m -> port === :p ? :((($pv >= 0) & ($pv <= 1)) ? $dist.$m($yv) : -Inf) :
+        :($dist.$m($yv))
     ninputs, normalizer = _binomial_normalizer(yin, r, :binomial)
-    stmts = _count_plate_stmts!(pre, r, plan, node, pw, inputs, law, ninputs, normalizer)
+    stmts = _additive_plate_stmts!(pre, r, plan, node, pw, inputs, law, ninputs, normalizer)
     return Expr[pre..., stmts...]
 end
 
@@ -3912,7 +3957,6 @@ end
 # the Categorical `r.predictor`-as-symbol precedent), threaded scalar
 # through the plate against the positional prob-space kernel.
 function _binomial_prob_plate_stmts(r::LikelihoodSpec, plan::StructuralPlan, node::Symbol, pw::Symbol)
-    pre = Expr[]
     y = r.response
     pre = Expr[]
     yin = _count_yplate!(pre, plan, y, r.label)
@@ -3922,7 +3966,7 @@ function _binomial_prob_plate_stmts(r::LikelihoodSpec, plan::StructuralPlan, nod
     pref = _thread_ref!(inputs, r.predictor)
     law = m -> :(binomial($nref, $pref).$m($yv))
     ninputs, normalizer = _binomial_normalizer(yin, r, :binomial)
-    stmts = _count_plate_stmts!(pre, r, plan, node, pw, inputs, law, ninputs, normalizer)
+    stmts = _additive_plate_stmts!(pre, r, plan, node, pw, inputs, law, ninputs, normalizer)
     return Expr[pre..., stmts...]
 end
 
@@ -3931,14 +3975,11 @@ end
 # kernel endpoint takes all three positionally; weights multiply the
 # cell (the NB2 precedent).
 function _zib_plate_stmts(r::LikelihoodSpec, plan::StructuralPlan, node::Symbol, pw::Symbol)
-    pre = Expr[]
     y = r.response
     pre = Expr[]
-    # A logit-link location is the endpoint's `logit` HAVE (the ZIP
-    # `log_rate` precedent): no probability vector, no `log(p)` round trip.
-    logit = r.link === LogitLink && !_is_bare_param_location(r, plan)
-    p = logit ? _location_node(r, plan) : _response_value_node!(pre, r, plan)
     zi_logit = _unit_complement_logit(plan, r.zi)
+    family = zi_logit === nothing ? :zero_inflated_binomial : :zero_inflated_binomial_logit_zi
+    port, p = _response_coordinate!(pre, r, plan, family, :p)
     if zi_logit === nothing
         ziarg = _scale_use_plate_arg(r, plan, pre, r.zi, Symbol(r.label, :_zi))
     else
@@ -3951,126 +3992,46 @@ function _zib_plate_stmts(r::LikelihoodSpec, plan::StructuralPlan, node::Symbol,
     nref = _thread_ref!(inputs, r.trials, true)
     pref = _thread_ref!(inputs, p)
     ziref = _thread_ref!(inputs, ziarg)
-    law = zi_logit !== nothing ?
-        (logit ?
-            (m -> :(zero_inflated_binomial_logit_zi(;
-                n = $nref, logit = $pref, zi_logit = $ziref).$m($yv))) :
-            (m -> :((($pref >= 0) & ($pref <= 1)) ?
-                zero_inflated_binomial_logit_zi(;
-                    n = $nref, p = $pref, zi_logit = $ziref).$m($yv) : -Inf))) :
-        (logit ?
-            (m -> :((($ziref >= 0) & ($ziref <= 1)) ?
-                zero_inflated_binomial(; n = $nref, logit = $pref, zi = $ziref).$m($yv) :
-                -Inf)) :
-            (m -> :((($pref >= 0) & ($pref <= 1)) && (($ziref >= 0) & ($ziref <= 1)) ?
-                zero_inflated_binomial($nref, $pref, $ziref).$m($yv) : -Inf)))
-    normalizer_family = zi_logit === nothing ? :zero_inflated_binomial :
-        :zero_inflated_binomial_logit_zi
-    ninputs, normalizer = _binomial_normalizer(yin, r, normalizer_family)
-    stmts = _count_plate_stmts!(pre, r, plan, node, pw, inputs, law, ninputs, normalizer)
+    zi_port = zi_logit === nothing ? :zi : :zi_logit
+    dist = _law_object(family, :n => nref, port => pref, zi_port => ziref)
+    law = function (method)
+        cell = :($dist.$method($yv))
+        if zi_logit === nothing
+            cell = :((($ziref >= 0) & ($ziref <= 1)) ? $cell : -Inf)
+        end
+        return port === :p ? :((($pref >= 0) & ($pref <= 1)) ? $cell : -Inf) : cell
+    end
+    ninputs, normalizer = _binomial_normalizer(yin, r, family)
+    stmts = _additive_plate_stmts!(pre, r, plan, node, pw, inputs, law, ninputs, normalizer)
     return Expr[pre..., stmts...]
 end
-
-# Mean/rate vectors are precomputed statements (like predictor nodes): plate
-# cells take plain do-vars — a computed `exp` constructor arg miscompiles
-# the Enzyme pullback (NB2 eta-gradient, found by test).
-_mu_name(label::Symbol) = Symbol(:_ppl_mu_, label)
-_rate_name(label::Symbol) = Symbol(:_ppl_rate_, label)
 
 function _nb2_plate_stmts(r::LikelihoodSpec, plan::StructuralPlan, node::Symbol, pw::Symbol)
     y = r.response
-    lp = _location_node(r, plan)
-    mu = _mu_name(r.label)
-    typ = _location_value_type(r, plan)
-    pre = Expr[:($mu::$typ = $(_inverse_link_expr(r.link, lp)))]
-    sarg = _scale_plate_arg(r, plan, pre)
-    inputs = Any[y, mu]
-    yv, muv = _dovar(1), _dovar(2)
-    phiref = _thread_ref!(inputs, sarg)
-    law = m -> :(negative_binomial2($muv, $phiref).$m($yv))
+    pre = Expr[]
+    port, input = _response_coordinate!(pre, r, plan, :negative_binomial2, :mu)
+    inputs = Any[y, input]
+    yv, value = _dovar(1), _dovar(2)
+    phi_port, phi_input = _scale_coordinate!(pre, r, plan, :negative_binomial2, :phi)
+    phi = _thread_ref!(inputs, phi_input)
+    bindings = Pair[port => value, phi_port => phi]
+    dist = _law_object(:negative_binomial2, bindings...)
+    # One value for every row is converted once (`_converted_response!`). An
+    # evidence cell reads its endpoints from one law object and keeps the
+    # link-space inputs.
+    converted = Dict{Symbol,Any}()
+    if r.evidence.kind === :none
+        alternative = _converted_response!(pre, inputs, r, plan, port, :mu, :positive)
+        alternative === nothing || (converted[port] = alternative)
+        alternative = _converted_scale!(pre, inputs, r, plan, phi_port, :phi, :positive)
+        alternative === nothing || (converted[phi_port] = alternative)
+    end
+    law = m -> _with_converted_arm(:($dist.$m($yv)), :negative_binomial2, bindings, converted)
     normalizer = :(negative_binomial2(;).lognormalizer($(_dovar(1))))
-    stmts = _count_plate_stmts!(pre, r, plan, node, pw, inputs, law, Any[y], normalizer;
-        evidence_support = :($phiref > 0 && $muv >= 0))
+    lower = port === :mu ? 0.0 : -Inf
+    stmts = _additive_plate_stmts!(pre, r, plan, node, pw, inputs, law, Any[y], normalizer;
+        evidence_support = :($phi > 0 && $value >= $lower))
     return Expr[pre..., stmts...]
-end
-
-# NB1 likelihood (SB `neg_binomial` mirror): the successes-shape r
-# precomputes outside the cell (`_ppl_r_`, the NB2 `_ppl_mu_`
-# precedent — a computed `exp` constructor arg miscompiles the Enzyme
-# pullback); the success probability p threads scalar, per-obs, or
-# predictor-fed (linked per use, the hurdle precedent) via
-# `_scale_plate_arg`. Weights multiply the cell (the
-# NB2 precedent). No whole-vector fusion yet — a perf-lane follow-up,
-# not this slice.
-_nb1_r_name(label::Symbol) = Symbol(:_ppl_r_, label)
-
-function _nb1_plate_stmts(r::LikelihoodSpec, plan::StructuralPlan, node::Symbol, pw::Symbol)
-    y = r.response
-    lp = _location_node(r, plan)
-    rr = _nb1_r_name(r.label)
-    typ = _location_value_type(r, plan)
-    pre = Expr[:($rr::$typ = $(_inverse_link_expr(r.link, lp)))]
-    sarg = _scale_plate_arg(r, plan, pre)
-    inputs = Any[y, rr]
-    yv, rv = _dovar(1), _dovar(2)
-    pref = _thread_ref!(inputs, sarg)
-    cell = :(negative_binomial($rv, $pref).logpdf($yv))
-    cell = _wrap_evidence!(r, plan, pre, inputs, cell)
-    cell = :($rv > 0 && (($pref >= 0) & ($pref <= 1)) ? $cell : -Inf)
-    if r.weights !== nothing
-        wv = _thread_ref!(inputs, r.weights)
-        cell = _weighted_cell(wv, cell)
-    end
-    return Expr[pre..., _plate_sum_stmts(pw, node, inputs, cell)...]
-end
-
-# Weibull likelihood (SB `weibull` mirror): the scale's `log_theta` HAVE
-# route takes the link predictor directly (the Poisson/ZIP precedent —
-# no `exp` precompute, no `log(exp())` round trip); the shape k threads
-# scalar or per observation via `_scale_plate_arg`, including modeled
-# shapes under their own links. Weights multiply the
-# cell (the NB2 precedent). No whole-vector fusion yet — a perf-lane
-# follow-up, not this slice.
-function _weibull_plate_stmts(r::LikelihoodSpec, plan::StructuralPlan, node::Symbol, pw::Symbol)
-    y = r.response
-    lp = _location_node(r, plan)
-    pre = Expr[]
-    sarg = _scale_plate_arg(r, plan, pre)
-    theta = r.link === LogLink ? lp : _response_value_node!(pre, r, plan)
-    inputs = Any[y, theta]
-    yv, etav = _dovar(1), _dovar(2)
-    kref = _thread_ref!(inputs, sarg)
-    # All-keyword: the object constructor cannot mix positional and named
-    # owner bindings (the ZIP precedent).
-    cell = if r.link === LogLink
-        :($kref > 0 ? weibull(; k = $kref, log_theta = $etav).logpdf($yv) : -Inf)
-    else
-        :($kref > 0 && $etav > 0 ? weibull($kref, $etav).logpdf($yv) : -Inf)
-    end
-    cell = _wrap_evidence!(r, plan, pre, inputs, cell)
-    if r.weights !== nothing
-        wv = _thread_ref!(inputs, r.weights)
-        cell = _weighted_cell(wv, cell)
-    end
-    return Expr[pre..., _plate_sum_stmts(pw, node, inputs, cell)...]
-end
-
-function _gamma_plate_stmts(r::LikelihoodSpec, plan::StructuralPlan, node::Symbol, pw::Symbol)
-    pre = Expr[]
-    mu = _response_value_node!(pre, r, plan)
-    sarg = _scale_plate_arg(r, plan, pre)
-    inputs = Any[r.response, mu]
-    yv, muv = _dovar(1), _dovar(2)
-    aref = _thread_ref!(inputs, sarg)
-    rate = r.family === GammaValueFam ? :(1.0 / $muv) : :($aref / $muv)
-    cell = :($aref > 0 && $muv > 0 ?
-        gamma($aref, $rate).logpdf($yv) : -Inf)
-    cell = _wrap_evidence!(r, plan, pre, inputs, cell)
-    if r.weights !== nothing
-        cell = _weighted_cell(_thread_ref!(inputs, r.weights), cell)
-    end
-    return Expr[pre..., _plate_sum_stmts(pw, node, inputs, cell)...]
-
 end
 
 # The scale argument a likelihood plate threads per cell: scalar scales
@@ -4138,98 +4099,6 @@ _inverse_link_expr(::Val{LogitLink}, value) = :(_ppl_logistic.($value))
 _inverse_link_expr(::Val{ProbitLink}, value) = :(0.5 .* erfc.(.-$value ./ sqrt(2)))
 _inverse_link_expr(::Val{CloglogLink}, value) = :(-expm1.(-exp.($value)))
 
-_prob_name(label::Symbol) = Symbol(:_ppl_p_, label)
-_logitp_name(label::Symbol) = Symbol(:_ppl_logitp_, label)
-_shape_a_name(label::Symbol) = Symbol(:_ppl_a_, label)
-_shape_b_name(label::Symbol) = Symbol(:_ppl_b_, label)
-
-# Bernoulli probit: Phi precompute as pure Base arithmetic (Gamma-pre
-# pattern). Phi is 0.5*erfc(-z/sqrt(2)), exactly the `standard_normal.cdf`
-# formula — inlined rather than broadcast through the endpoint object
-# because Enzyme cannot differentiate the object-broadcast (runtime
-# activity on the const kernel object). Positional-p cell (primary form).
-function _bernoulli_probit_plate_stmts(r::LikelihoodSpec, plan::StructuralPlan, node::Symbol, pw::Symbol)
-    y = r.response
-    lp = _location_node(r, plan)
-    p = _prob_name(r.label)
-    pre = Expr[:($p = 0.5 .* erfc.(.-$lp ./ sqrt(2)))]
-    yv, pv = _dovar(1), _dovar(2)
-    yin, yref = _bernoulli_yplate!(pre, plan, y, r.label, yv)
-    inputs = Any[yin, p]
-    cell = :(bernoulli($pv).logpdf($yref))
-    cell = _wrap_evidence!(r, plan, pre, inputs, cell)
-    if r.weights !== nothing
-        wv = _thread_ref!(inputs, r.weights)
-        cell = _weighted_cell(wv, cell)
-    end
-    return Expr[pre..., _plate_sum_stmts(pw, node, inputs, cell)...]
-end
-
-# Bernoulli cloglog: pure-arithmetic p precompute, positional-p cell.
-function _bernoulli_cloglog_plate_stmts(r::LikelihoodSpec, plan::StructuralPlan, node::Symbol, pw::Symbol)
-    y = r.response
-    lp = _location_node(r, plan)
-    p = _prob_name(r.label)
-    pre = Expr[:($p = 1 .- exp.(-exp.($lp)))]
-    yv, pv = _dovar(1), _dovar(2)
-    yin, yref = _bernoulli_yplate!(pre, plan, y, r.label, yv)
-    inputs = Any[yin, p]
-    cell = :(bernoulli($pv).logpdf($yref))
-    cell = _wrap_evidence!(r, plan, pre, inputs, cell)
-    if r.weights !== nothing
-        wv = _thread_ref!(inputs, r.weights)
-        cell = _weighted_cell(wv, cell)
-    end
-    return Expr[pre..., _plate_sum_stmts(pw, node, inputs, cell)...]
-end
-
-# Binomial probit/cloglog: precompute p, then logit(p), and reuse the
-# proven logit route — the binomial kernel's p port is unverified, while
-# the (:n, :logit) route is what slice-1 Binomial emits.
-function _binomial_probit_plate_stmts(r::LikelihoodSpec, plan::StructuralPlan, node::Symbol, pw::Symbol)
-    pre = Expr[]
-    y = r.response
-    lp = _location_node(r, plan)
-    p = _prob_name(r.label)
-    logitp = _logitp_name(r.label)
-    pre = Expr[]
-    yin = _count_yplate!(pre, plan, y, r.label)
-    inputs = Any[yin, logitp]
-    yv, lpv = _dovar(1), _dovar(2)
-    nref = _thread_ref!(inputs, r.trials, true)
-    law = m -> :(binomial(; n = $nref, logit = $lpv).$m($yv))
-    ninputs, normalizer = _binomial_normalizer(yin, r, :binomial)
-    stmts = _count_plate_stmts!(pre, r, plan, node, pw, inputs, law, ninputs, normalizer)
-    return Expr[pre..., :($p = 0.5 .* erfc.(.-$lp ./ sqrt(2))),
-        :($logitp = log.($p) .- log1p.(.-$p)),
-        stmts...]
-end
-
-function _binomial_cloglog_plate_stmts(r::LikelihoodSpec, plan::StructuralPlan, node::Symbol, pw::Symbol)
-    pre = Expr[]
-    y = r.response
-    lp = _location_node(r, plan)
-    p = _prob_name(r.label)
-    logitp = _logitp_name(r.label)
-    pre = Expr[]
-    yin = _count_yplate!(pre, plan, y, r.label)
-    inputs = Any[yin, logitp]
-    yv, lpv = _dovar(1), _dovar(2)
-    nref = _thread_ref!(inputs, r.trials, true)
-    law = m -> :(binomial(; n = $nref, logit = $lpv).$m($yv))
-    ninputs, normalizer = _binomial_normalizer(yin, r, :binomial)
-    stmts = _count_plate_stmts!(pre, r, plan, node, pw, inputs, law, ninputs, normalizer)
-    return Expr[pre..., :($p = _ppl_cloglog_probability.($lp)),
-        :($logitp = log.($p) .- log1p.(.-$p)),
-        stmts...]
-end
-
-# Beta mean-concentration: mu/a/b precomputes (Gamma-pre pattern), kappa
-# by name (Symbol), inlined (literal), or bound once (`_ppl_sc_<label>`
-# via `_scale_plate_arg` for a log-link predictor — the vector folds
-# into the a/b precomputes through broadcast); cell needs only (y, a,
-# b), so kappa is never a plate input. Positional beta cell (primary
-# form).
 function _beta_shape_plate_stmts(r::LikelihoodSpec, plan::StructuralPlan,
         node::Symbol, pw::Symbol)
     pre = Expr[]
@@ -4252,64 +4121,6 @@ function _beta_shape_plate_stmts(r::LikelihoodSpec, plan::StructuralPlan,
         cell = _weighted_cell(weight, cell)
     end
     return Expr[pre..., _plate_sum_stmts(pw, node, inputs, cell)...]
-end
-
-function _beta_plate_stmts(r::LikelihoodSpec, plan::StructuralPlan, node::Symbol, pw::Symbol)
-    y = r.response
-    lp = _location_node(r, plan)
-    mu = _mu_name(r.label)
-    a = _shape_a_name(r.label)
-    b = _shape_b_name(r.label)
-    typ = _location_value_type(r, plan)
-    pre = Expr[:($mu::$typ = $(_inverse_link_expr(r.link, lp)))]
-    sarg = _scale_plate_arg(r, plan, pre)
-    k = sarg isa Symbol ? sarg : Float64(sarg)
-    push!(pre, :($a = $mu .* $k), :($b = (1 .- $mu) .* $k))
-    inputs = Any[y, a, b]
-    yv, avv, bvv = _dovar(1), _dovar(2), _dovar(3)
-    cell = :(beta($avv, $bvv).logpdf($yv))
-    cell = _wrap_evidence!(r, plan, pre, inputs, cell)
-    cell = :($avv > 0 && $bvv > 0 ? $cell : -Inf)
-    if r.weights !== nothing
-        wv = _thread_ref!(inputs, r.weights)
-        cell = _weighted_cell(wv, cell)
-    end
-    return Expr[pre..., _plate_sum_stmts(pw, node, inputs, cell)...]
-end
-
-# BetaBinomial2 mean-precision: mu/a/b precomputes (the Beta-plate
-# pattern) plus trials threading (the Binomial-plate pattern); the cell
-# is the Stan-native `beta_binomial(n, alpha, beta)` endpoint. phi is
-# never a plate input: a Symbol threads through the precomputes (scalar
-# parameter or per-observation column, both broadcast), a literal
-# inlines, and a predictor-fed phi binds its constrained vector once
-# (`_ppl_sc_`, the NB2 precedent) and broadcasts through `a`/`b`.
-function _betabinomial2_plate_stmts(r::LikelihoodSpec, plan::StructuralPlan, node::Symbol, pw::Symbol)
-    y = r.response
-    lp = _location_node(r, plan)
-    pre = Expr[]
-    sarg = _scale_plate_arg(r, plan, pre)
-    k = sarg isa Symbol ? sarg : Float64(sarg)
-    mu = _mu_name(r.label)
-    a = _shape_a_name(r.label)
-    b = _shape_b_name(r.label)
-    yin = _count_yplate!(pre, plan, y, r.label)
-    inputs = Any[yin, a, b]
-    yv, avv, bvv = _dovar(1), _dovar(2), _dovar(3)
-    nref = _thread_ref!(inputs, r.trials, true)
-    cell = :(beta_binomial($nref, $avv, $bvv).logpdf($yv))
-    cell = _wrap_evidence!(r, plan, pre, inputs, cell)
-    cell = :($avv > 0 && $bvv > 0 ? $cell : -Inf)
-    if r.weights !== nothing
-        wv = _thread_ref!(inputs, r.weights)
-        cell = _weighted_cell(wv, cell)
-    end
-    typ = _location_value_type(r, plan)
-    return Expr[pre...,
-        :($mu::$typ = $(_inverse_link_expr(r.link, lp))),
-        :($a = $mu .* $k),
-        :($b = (1 .- $mu) .* $k),
-        _plate_sum_stmts(pw, node, inputs, cell)...]
 end
 
 # Reference-coded multi-logit categorical (SB `CategoricalLogit`): K−1
@@ -5243,42 +5054,6 @@ function _prior_statements(plan::StructuralPlan, layout::LayoutTable;
         end
     end
     _factor_density_statements!(stmts, terms, plan; context, density_sites)
-    # GLM-object coefficient vectors: the same plate-prior shape as a
-    # population-prior coefficient block, driven by the response matrix
-    # columns (priors addressed by response label — validation pins
-    # full coverage).
-    for r in plan.responses
-        _is_glm_family(r.family) && _glm_coefficient_block(plan, r) || continue
-        m = _find_matrix(plan, r.predictor)
-        cols = Symbol[c for c in m.columns if c !== nothing]
-        loc = Float64[]
-        sca = Float64[]
-        for c in cols
-            i = findfirst(p -> p.predictor === r.label && p.addressee === c,
-                plan.population_priors)
-            pr = plan.population_priors[i]
-            (pr.location isa Real && pr.scale isa Real) ||
-                throw(ContractValidationError(
-                    "[generator] internal: GLM beta prior for " *
-                    "$(r.label).$c carries a hyperparameter " *
-                    "(hierarchical GLM priors are not in slice 1)"))
-            push!(loc, Float64(pr.location))
-            push!(sca, Float64(pr.scale))
-        end
-        node = Symbol(:_ppl_prior_, r.label)
-        pw = Symbol(:_ppl_pw_prior_, r.label)
-        mut = Symbol(:_ppl_prmu_, r.label)
-        sdt = Symbol(:_ppl_prsd_, r.label)
-        push!(stmts, :($mut = Float64[$(loc...)]))
-        push!(stmts, :($sdt = Float64[$(sca...)]))
-        cv, mv, sv = _dovar(1), _dovar(2), _dovar(3)
-        cell = :(normal($mv, $sv).logpdf($cv))
-        append!(stmts, _plate_sum_stmts(pw, node,
-            Any[r.glm_beta, mut, sdt], cell))
-        push!(terms, node)
-        _record_density!(density_sites, stmts, :prior, r.label, node;
-            pointwise = pw, count = length(cols), owner = r.glm_beta)
-    end
     # Vector latents (cutpoints/thresholds/simplexes/coefficient packs,
     # joint-factor scales/Cholesky): one plate-sum or broadcast per vector
     # (bound plans carry concrete sizes). Empty packs contribute 0.0.

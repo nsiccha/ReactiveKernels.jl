@@ -105,27 +105,9 @@ function _ls_unusable(k::Int, blocks::Int, groups::Vector{Int}, rows::Int)
         zeros(k, blocks), groups, NaN, rows, false)
 end
 
-# One block: fill block `j` from the rows of `A` and `b`; return its rss₀ as a
-# double-double (hi, lo) pair, or `nothing` when the factor cannot safely
-# represent independent parameter directions.
-function _ls_block!(factor::Array{Float64,3}, perm::Matrix{Int}, hi::Matrix{Float64},
-                    lo::Matrix{Float64}, j::Int, A::Matrix{Float64}, b::Vector{Float64}, scales)
+# Refine a weighted QR solution against the original, unscaled rows.
+function _ls_refined_solution(F, A, b, response, scales)
     n, k = size(A)
-    design = scales === nothing ? A : A ./ scales
-    response = scales === nothing ? b : b ./ scales
-    all(isfinite, design) && all(isfinite, response) || return nothing
-    F = qr(design, ColumnNorm())
-    R = F.R
-    # Test the small factor, reusing the QR already needed for preparation.
-    # Include the original row count in the tolerance: accumulated QR roundoff
-    # can otherwise make exactly repeated columns appear independent when n≫k.
-    # The rank-deficient counterexample in statistics_alternatives.jl has exact
-    # RSS zero but the unguarded statistic returns 15.6 and gradient [120,120].
-    rank(R; rtol = max(n, k) * eps(Float64)) == k || return nothing
-    @inbounds for c in 1:k, r in 1:min(n, k, c)
-        factor[r, c, j] = R[r, c]
-    end
-    perm[:, j] .= F.p
     θh = F \ response
     θl = zeros(k)
     r = Vector{Float64}(undef, n)
@@ -139,6 +121,39 @@ function _ls_block!(factor::Array{Float64,3}, perm::Matrix{Int}, hi::Matrix{Floa
             θh[c], θl[c] = _ls_dd_add(θh[c], θl[c], δ[c], 0.0)
         end
     end
+    return θh, θl
+end
+
+function _ls_independent_factor(R, rows)
+    # Even a finite design can have a column norm larger than floatmax().
+    # LAPACK's singular-value calculation needs a finite triangular factor.
+    all(isfinite, R) || return false
+    # Test the small factor, reusing the QR already needed for preparation.
+    # Include the original row count in the tolerance: accumulated QR roundoff
+    # can otherwise make exactly repeated columns appear independent when n≫k.
+    # The rank-deficient counterexample in statistics_alternatives.jl has exact
+    # RSS zero but the unguarded statistic returns 15.6 and gradient [120,120].
+    k = size(R, 2)
+    rank(R; rtol = max(rows, k) * eps(Float64)) == k
+end
+
+# One block: fill block `j` from the rows of `A` and `b`; return its rss₀ as a
+# double-double (hi, lo) pair, or `nothing` when the factor cannot safely
+# represent independent parameter directions.
+function _ls_block!(factor::Array{Float64,3}, perm::Matrix{Int}, hi::Matrix{Float64},
+                    lo::Matrix{Float64}, j::Int, A::Matrix{Float64}, b::Vector{Float64}, scales)
+    n, k = size(A)
+    design = scales === nothing ? A : A ./ scales
+    response = scales === nothing ? b : b ./ scales
+    all(isfinite, design) && all(isfinite, response) || return nothing
+    F = qr(design, ColumnNorm())
+    R = F.R
+    _ls_independent_factor(R, n) || return nothing
+    @inbounds for c in 1:k, r in 1:min(n, k, c)
+        factor[r, c, j] = R[r, c]
+    end
+    perm[:, j] .= F.p
+    θh, θl = _ls_refined_solution(F, A, b, response, scales)
     hi[:, j] .= θh
     lo[:, j] .= θl
     # Σ (rh + rl)², compensated.
@@ -184,15 +199,19 @@ function _ls_statistics_dense(A::AbstractMatrix{<:Real}, b::AbstractVector{<:Rea
 end
 
 """
-    _ls_statistics_grouped(index, columns, b)
+    _ls_statistics_grouped(index, columns, b, scales = nothing, derived = false)
 
 Statistics of one block per value of the bound `index` present in the data.
 `columns` holds one bound per-row coefficient vector per gathered live source
-(`ones` for a source added as is), `b` the bound response.
+(`ones` for a source added as is), `b` the bound response. `derived` says that
+a coefficient is computed from bound data by more than a product
+(`_ls_product_coefficient`): such a location needs the rows per value of
+`_ls_blocks_pay` as well.
 """
 function _ls_statistics_grouped(index::AbstractVector{<:Integer},
                                 columns::Tuple{Vararg{AbstractVector{<:Real}}},
-                                b::AbstractVector{<:Real}, scales = nothing)
+                                b::AbstractVector{<:Real}, scales = nothing,
+                                derived::Bool = false)
     n = length(b)
     k = length(columns)
     length(index) == n && all(c -> length(c) == n, columns) || throw(DimensionMismatch(
@@ -204,17 +223,18 @@ function _ls_statistics_grouped(index::AbstractVector{<:Integer},
     # need ordering; their rows already have a stable bind-time partition.
     block_order = issorted(labels) ? eachindex(labels) : sortperm(labels)
     row_order = isempty(partition.order) ? Base.OneTo(n) : partition.order
-    _ls_grouped_blocks(partition, labels, block_order, row_order, columns, b, scales)
+    _ls_grouped_blocks(partition, labels, block_order, row_order, columns, b, scales, derived)
 end
 
 # The block loop specializes on both orderings. Contiguous groups use a
 # range of physical rows, and shuffled groups use a view of their permutation.
-function _ls_grouped_blocks(partition, labels, block_order, row_order, columns, b, scales)
+function _ls_grouped_blocks(partition, labels, block_order, row_order, columns, b, scales,
+                            derived::Bool)
     n, k = length(b), length(columns)
     groups = Int[labels[g] for g in block_order]
     blocks = length(groups)
     usable = k >= 1 && n >= _LS_MINIMUM_ROWS_PER_PARAMETER * k * blocks &&
-        all(_ls_finite, columns) && _ls_finite(b)
+        (!derived || _ls_blocks_pay(n, k, blocks)) && all(_ls_finite, columns) && _ls_finite(b)
     usable || return _ls_unusable(k, blocks, groups, n)
     factor = zeros(k, k, blocks)
     perm = Matrix{Int}(undef, k, blocks)
@@ -255,10 +275,14 @@ include("mixed_least_squares.jl")
 end
 @inline _ls_sources_length(::Tuple{}) = 0
 @inline _ls_sources_length(s::Tuple) = _ls_source_length(first(s)) + _ls_sources_length(Base.tail(s))
-# Entry `g` of source `j` of a tuple of gathered sources.
-@inline _ls_group_entry(s::Tuple{Any}, j, g) = first(s)[g]
-@inline _ls_group_entry(s::Tuple, j, g) =
-    j == 1 ? first(s)[g] : _ls_group_entry(Base.tail(s), j - 1, g)
+# Entry `g` of every source of a tuple of gathered sources. Each read keeps
+# its bounds check, so an index value beyond a source raises as the row-wise
+# gather does.
+@inline _ls_group_entries(::Tuple{}, g) = ()
+@inline _ls_group_entries(s::Tuple, g) = (first(s)[g], _ls_group_entries(Base.tail(s), g)...)
+# Entry `j` of those: a single source has only one.
+@inline _ls_tuple_entry(t::Tuple{Any}, j) = first(t)
+@inline _ls_tuple_entry(t::Tuple, j) = @inbounds t[j]
 
 # ‖R_p * (θ[perm] - θ̂[perm])‖² of block `b`, `θ` read by `entry(c)`. Only the
 # statistics' own arrays are read in bounds: a live source keeps its bounds
@@ -303,7 +327,10 @@ function _ls_rss_grouped(s::_LSStatistics, sources::Tuple)
     total = s.rss0
     for b in 1:s.blocks
         g = @inbounds s.groups[b]
-        total += _ls_block_norm(s, b, j -> _ls_group_entry(sources, j, g))
+        # One read per source and block. The block's triangle reads each entry
+        # once per row, through `perm`, which holds positions of this tuple.
+        entries = _ls_group_entries(sources, g)
+        total += _ls_block_norm(s, b, j -> _ls_tuple_entry(entries, j))
     end
     total
 end
@@ -315,7 +342,7 @@ end
 # structure `S` records the operations and argument positions:
 #
 #     S = (gathered_slots, index::Int, terms, offsets)
-#     term = (coefficient, live::Int, matrix::Int)
+#     term = (coefficient, live slot or (slot, literal index), matrix::Int)
 #     coefficient = literal | (:data, position) | (operation, coefficients...)
 #
 # `live` and `matrix` are positions among the operation's live and data
@@ -326,7 +353,13 @@ end
 # term and its other terms directly or through shared data matrices.
 
 _ls_mixed(S) = 0 < length(first(S)) < length(_ls_terms(S))
-_ls_fit_type(S) = _ls_mixed(S) ? _LSMixedStatistics : _LSStatistics
+function _ls_fit_type(S)
+    _ls_mixed(S) || return _LSStatistics
+    length(first(S)) == 1 ? _LSMixedStatistics : _LSMixedBlockStatistics
+end
+_ls_missing_fit(S) = :(_ls_unusable_fit($(_ls_fit_type(S)), n))
+_ls_unusable_fit(::Type{_LSStatistics}, n) = _ls_unusable(0, 0, Int[], n)
+_ls_unusable_fit(::Type{_LSMixedStatistics}, n) = _ls_mixed_unusable(n)
 _ls_grouped(S) = !isempty(first(S))
 _ls_index(S) = S[2]
 _ls_terms(S) = S[3]
@@ -358,13 +391,16 @@ function _ls_coefficient_expr(x::Tuple)
     Expr(:call, GlobalRef(Base, op), map(_ls_coefficient_expr, args)...)
 end
 _ls_coefficient_expr(c, x) = c == 1 ? x : :($(_ls_coefficient_expr(c)) * $x)
+_ls_live_expr(slot::Int) = :(live[$slot])
+_ls_live_expr((slot, index)) = :(live[$slot][$index])
+
 function _ls_row_expr(S)
     grouped, index, terms, offsets = S
     parts = Any[]
     for (j, (coefficient, l, m)) in enumerate(terms)
         gather = j in grouped
         x = gather ? :(live[$l][data[$index][i]]) :
-            m == 0 ? :(live[$l]) : :(_ls_row_product(data[$m], live[$l], i))
+            m == 0 ? _ls_live_expr(l) : :(_ls_row_product(data[$m], live[$l], i))
         push!(parts, _ls_coefficient_expr(coefficient, x))
     end
     for coefficient in offsets
@@ -401,13 +437,14 @@ end
 # The residual sum of squares of the plate's response against the location.
 @generated function _ls_rss(x::_LSLocation{S}) where {S}
     grouped, _, terms, _ = S
-    sources = Expr(:tuple, (:(live[$l]) for (_, l, _) in terms)...)
+    sources = Expr(:tuple, (_ls_live_expr(l) for (_, l, _) in terms)...)
     # `X * v` requires `v` to be a vector with one entry per column of `X`.
     checks = Any[:(_ls_check_product(data[$m], live[$l])) for (_, l, m) in terms if m != 0]
     norm = if _ls_mixed(S)
-        local_slot = only(grouped)
-        shared = Expr(:tuple, (:(live[$l]) for (i, (_, l, _)) in enumerate(terms) if i != local_slot)...)
-        :(_ls_rss_mixed(x.stats, live[$(terms[local_slot][2])], $shared))
+        local_sources = [sources.args[j] for j in grouped]
+        gathered = length(grouped) == 1 ? only(local_sources) : Expr(:tuple, local_sources...)
+        shared = Expr(:tuple, (v for (j, v) in enumerate(sources.args) if j ∉ grouped)...)
+        :(_ls_rss_mixed(x.stats, $gathered, $shared))
     elseif _ls_grouped(S)
         :(_ls_rss_grouped(x.stats, $sources))
     else
@@ -510,10 +547,16 @@ _ls_index_data(x::AbstractVector{<:Integer}, n) =
     !(eltype(x) <: Bool) && length(x) == n && firstindex(x) == 1
 _ls_index_data(x, n) = false
 
+# A coefficient that is a number, a bound column or a product of those: the
+# form a location had before derived coefficients such as `x .- xbar` were read.
+_ls_product_coefficient(x::Real) = true
+_ls_product_coefficient(x::Tuple) = first(x) === :data ||
+    (first(x) === :* && all(_ls_product_coefficient, Base.tail(x)))
+
 # Generated from `S`, so each data read is concretely typed.
 @generated function _ls_bind(::Val{S}, response, data::Tuple, scales = nothing) where {S}
     grouped, index, terms, offsets = S
-    unusable = _ls_mixed(S) ? :(_ls_mixed_unusable(n)) : :(_ls_unusable(0, 0, Int[], n))
+    unusable = _ls_missing_fit(S)
     body = Any[]
     for c in offsets
         push!(body, quote
@@ -531,16 +574,18 @@ _ls_index_data(x, n) = false
         end
     end
     result = if _ls_mixed(S)
-        local_slot = only(grouped)
-        shared = [v for (i, v) in enumerate(columns) if i != local_slot]
+        gathered = length(grouped) == 1 ? columns[only(grouped)] :
+            Expr(:tuple, (columns[j] for j in grouped)...)
+        shared = [v for (i, v) in enumerate(columns) if i ∉ grouped]
         quote
-            _ls_index_data(data[$index], n) || return _ls_mixed_unusable(n)
-            _ls_statistics_mixed(data[$index], $(columns[local_slot]), hcat($(shared...)), b, scales)
+            _ls_index_data(data[$index], n) || return $unusable
+            _ls_statistics_mixed(data[$index], $gathered, hcat($(shared...)), b, scales)
         end
     elseif _ls_grouped(S)
         quote
             _ls_index_data(data[$index], n) || return $unusable
-            _ls_statistics_grouped(data[$index], ($(columns...),), b, scales)
+            _ls_statistics_grouped(data[$index], ($(columns...),), b, scales,
+                $(!all(term -> _ls_product_coefficient(first(term)), terms)))
         end
     else
         :(_ls_statistics_dense(hcat($(columns...)), b, scales))
@@ -626,8 +671,11 @@ _ls_data_ids(x::Tuple) = Iterators.flatten(_ls_data_ids(a) for a in Base.tail(x)
 
 # A location linear in live values: terms `(coefficient, live, matrix, index)`
 # (`matrix`/`index` `nothing` where absent) and data offsets.
+const _LSLiveRead = Union{ValueId,Tuple{ValueId,Int}}
+_ls_read_owner(id::ValueId) = id
+_ls_read_owner((id, _)) = id
 struct _LSLinearForm
-    terms::Vector{Tuple{_LSCoefficient,ValueId,Union{Nothing,ValueId},Union{Nothing,ValueId}}}
+    terms::Vector{Tuple{_LSCoefficient,_LSLiveRead,Union{Nothing,ValueId},Union{Nothing,ValueId}}}
     offsets::Vector{_LSCoefficient}
 end
 _ls_scale(c::_LSCoefficient, d::_LSCoefficient) = c.tree == 1 ? d : d.tree == 1 ? c :
@@ -699,12 +747,32 @@ function _ls_operand(p::Plan, v::Value, dataonly, guarded, depth)
     length(names) == length(r.inputs) || return _LSLive(id, v)
     env = Dict{Symbol,Any}(zip(names, r.inputs))
     x = _ls_expr(p, source, env, dataonly, guarded, depth + 1, false)
-    if x === nothing && guarded && declared === Any && Meta.isexpr(source, :ref, 2)
+    if x === nothing && declared === Any && Meta.isexpr(source, :ref, 2)
         owner, slot = source.args
-        if slot isa Int && owner isa Symbol && haskey(env, owner) && valtype(env[owner]) <: AbstractVector
-            # Inference may only know AbstractVector at this projection. The
-            # weighted guard checks its actual value before reading it as a scalar.
-            return _LSLive(id, Value{Float64}(v.id, v.name))
+        if slot isa Int && owner isa Symbol && haskey(env, owner)
+            container = env[owner]
+            T = valtype(container)
+            if T === Any
+                builder = get(p.producer, canon_id(g, container.id), nothing)
+                if builder !== nothing && length(builder.outputs) == 1
+                    T = _promote_op(builder.op, map(valtype, builder.inputs)...)
+                end
+            end
+            # Keep the actual projection as a live input. A written tuple can
+            # contain arithmetic; its construction and every sibling still run.
+            entry = if isconcretetype(T) && T <: Tuple && 1 <= slot <= fieldcount(T)
+                fieldtype(T, slot)
+            elseif T !== Union{} && T <: AbstractVector
+                _promote_op(getindex, T, Int)
+            else
+                Any
+            end
+            if entry !== Union{} && entry <: Number
+                return _LSLive(id, Value{entry}(v.id, v.name))
+            elseif guarded && T !== Union{} && T <: AbstractVector
+                # The weighted guard checks the projected value at evaluation.
+                return _LSLive(id, Value{Float64}(v.id, v.name))
+            end
         end
     end
     x === nothing && return _LSLive(id, v)
@@ -822,7 +890,13 @@ function _ls_expr(p::Plan, ex, env::Dict{Symbol,Any}, dataonly, guarded, depth, 
         # `src[index]`: a gather of a live source by a data index.
         src, index = ex.args
         if index isa Int && src isa Symbol && get(env, src, nothing) isa Value
-            return _ls_tuple_entry(p, env[src], index, dataonly, guarded, depth)
+            v = env[src]
+            projected = _ls_tuple_entry(p, v, index, dataonly, guarded, depth)
+            projected === nothing || return projected
+            id = canon_id(p.graph, v.id)
+            T = valtype(v)
+            T !== Union{} && T <: AbstractVector{<:Real} && !(id in dataonly) || return nothing
+            return _LSLinearForm([(_ls_one(), (id, index), nothing, nothing)], _LSCoefficient[])
         end
         src isa Symbol && index isa Symbol && haskey(env, src) && haskey(env, index) &&
             env[src] isa Value && env[index] isa Value || return nothing
@@ -900,26 +974,26 @@ function _ls_structure(x::_LSLinearForm, data::Vector{ValueId}, live::Vector{Val
     coef(c) = _ls_slots(c.tree, data)
     local_terms = findall(t -> t[4] !== nothing, x.terms)
     index = isempty(local_terms) ? 0 : findfirst(==(x.terms[first(local_terms)][4]), data)
-    terms = Tuple((coef(c), findfirst(==(l), live),
+    slot(id::ValueId) = something(findfirst(==(id), live))
+    slot((id, i)) = (slot(id), i)
+    terms = Tuple((coef(c), slot(l),
                    m === nothing ? 0 : findfirst(==(m), data)) for (c, l, m, _) in x.terms)
     (Tuple(local_terms), index, terms, Tuple(coef(c) for c in x.offsets))
 end
 
-# One bound index supplies the disjoint blocks. A mixture of shared and
-# local columns currently uses a single local direction per group.
+# One bound index supplies the disjoint blocks of the gathered columns.
 function _ls_consistent(x::_LSLinearForm)
     local_terms = [t for t in x.terms if t[4] !== nothing]
     all(t -> t[3] === nothing, local_terms) || return false
     length(unique(t[4] for t in local_terms)) <= 1 || return false
-    length(local_terms) <= 1 || length(local_terms) == length(x.terms) || return false
-    lives = [l for (_, l, _, _) in x.terms]
-    allunique(lives)
+    reads = [l for (_, l, _, _) in x.terms]
+    allunique(reads) && isdisjoint((l for l in reads if l isa ValueId),
+        (first(l) for l in reads if l isa Tuple))
 end
 
 # Whether this preparation rewrites: the setting, and the lowering that sums
 # the factored residuals (summed_plate_factors.jl) runs.
-_ls_enabled() = _bound_statistics() && _simplify() && !_plate_reverse_enabled() &&
-    !_footprint_recording()
+_ls_enabled() = _bound_statistics() && _simplify() && !_footprint_recording()
 
 function _ls_vector_value(v::Value)
     T = typeintersect(valtype(v), AbstractVector)
@@ -973,6 +1047,8 @@ function _partial_bound_statistics(p::Plan, bound_values::Vector{Value})
     g = p.graph
     wanted = Set(canon_id(g, w.id) for w in p.want)
     bound = Set(canon_id(g, v.id) for v in bound_values)
+    # The QR residual replaces a sum of squared terms. A pointwise reader
+    # needs each original residual, and logarithmic addition has no such QR identity.
     candidates = Recipe[]
     for r in p.recipes
         r.op isa _AuthoredPlateOp || continue
@@ -986,39 +1062,61 @@ function _partial_bound_statistics(p::Plan, bound_values::Vector{Value})
     isempty(candidates) && return p
     _, _, dataonly = _partial_split(p, bound)
     weighted = Dict{Int,Any}()
+    deferred = Dict{Int,Any}()
     rewrites = Dict{Int,Any}()
     next_start = 1
     for r in candidates
         total = _authored_plate_sum_recipe(p, r)
         rewrite = _ls_plate_rewrite(p, r, total, dataonly, wanted)
-        if rewrite !== nothing
+        # A location that reads a matrix product or a gather keeps the lazy
+        # location: its rows pay for that product or gather on every call.
+        # One whose terms are live numbers times bound columns is a loop over
+        # bound vectors, which the duplicate-row grouping can shorten, so only
+        # a binding can tell which arm costs less (`_LSPendingStatistics`).
+        if rewrite !== nothing && !rewrite.columns
             rewrites[r.id] = rewrite
         else
             candidate = _ls_weighted_rewrite(p, r, total, dataonly, wanted, next_start)
-            candidate === nothing && continue
-            weighted[r.id] = candidate
+            if candidate !== nothing
+                weighted[r.id] = candidate
+            elseif rewrite !== nothing
+                # The scale-guarded form does not express this plate (its
+                # cell already holds the location). The lazy location is the
+                # statistics arm; where that arm cannot be placed, the plate
+                # keeps its rows.
+                deferred[r.id] = (r, total, rewrite, next_start)
+            else
+                continue
+            end
         end
         # Each guarded region owns its reduction. Producers for the next
         # plate can precede this total and arrive as ordinary region outputs.
         next_start = max(next_start, findfirst(==(total), p.recipes) + 1)
     end
-    isempty(rewrites) && isempty(weighted) && return p
+    isempty(rewrites) && isempty(weighted) && isempty(deferred) && return p
     copied = Graph(copy(g.values), copy(g.recipes), copy(g.producers), copy(g.aliases),
                    g.version, nothing, copy(g.checks))
     recipes = Recipe[]
     fresh = minimum((r.id for r in p.recipes); init = 0) - 1
-    omitted = Set{Int}()
-    for w in values(weighted)
-        union!(omitted, (r.id for r in w.selected))
-    end
-    totals = Dict(w.total.id => w for w in values(weighted))
-    for r in p.recipes
-        if haskey(totals, r.id)
-            append!(recipes, _ls_weighted_recipes(p, copied, totals[r.id], fresh))
-            fresh -= 3
+    # A binding-chosen candidate keeps its recipes; its fit and marker precede
+    # the first of them (`_LSPendingStatistics`). Three ids each: the fit, the
+    # marker, and one recipe of the statistics arm.
+    starts = Dict{Int,Any}()
+    for r in candidates
+        if haskey(weighted, r.id)
+            w = weighted[r.id]
+            starts[first(w.selected).id] = _ls_weighted_recipes(copied, w, fresh)
+        elseif haskey(deferred, r.id)
+            pending = _ls_location_pending(p, copied, deferred[r.id]..., fresh)
+            pending === nothing && continue
+            starts[pending.first.id] = pending.recipes
+        else
             continue
         end
-        r.id in omitted && continue
+        fresh -= 3
+    end
+    for r in p.recipes
+        append!(recipes, get(starts, r.id, ()))
         rewrite = get(rewrites, r.id, nothing)
         if rewrite === nothing
             push!(recipes, r)
@@ -1070,7 +1168,9 @@ function _ls_plate_rewrite(p::Plan, r::Recipe, total::Recipe, dataonly::Set{Valu
     # The location operation reads the live values and the data itself.
     kept = union(wanted, Set(live), Set(data))
     drop = _ls_exclusive(p, canon_id(g, location.id), r, kept, dataonly)
-    (; S, response, location, position, data, live, drop)
+    # Whether every term is a live number times bound per-row data.
+    columns = all(t -> t[3] === nothing && t[4] === nothing, x.terms)
+    (; S, response, location, position, data, live, drop, columns)
 end
 
 function _ls_inputs(x)
@@ -1078,7 +1178,7 @@ function _ls_inputs(x)
         (_ls_data_ids(c)..., (m === nothing ? () : (m,))..., (i === nothing ? () : (i,))...)])
     append!(data, unique!(ValueId[id for c in x.offsets for id in _ls_data_ids(c) if !(id in data)]))
     unique!(data)
-    live = ValueId[l for (_, l, _, _) in x.terms]
+    live = unique!(ValueId[_ls_read_owner(l) for (_, l, _, _) in x.terms])
     data, live
 end
 
@@ -1210,7 +1310,9 @@ end
 
 function _ls_region_recipe(p::Plan, residual::Vector{Recipe}, region::UnitRange{Int}, id::Int)
     g = p.graph
-    selected = residual[region]
+    # The inner-plate pass closes a scale-guarded marker only at top level.
+    # One this region encloses is dropped: its plate keeps its rows in both arms.
+    selected = Recipe[r for r in residual[region] if !(r.op isa _LSPendingStatistics)]
     locations = Recipe[r for r in selected if r.op isa _LSLocationCall]
     fast = _ls_select_residual(g, selected, true)
     literal = _ls_select_residual(g, selected, false)
@@ -1239,6 +1341,13 @@ function _ls_make_region(id, fast_plan, literal_plan, statistics, cost, effectfu
     Recipe(id, Tuple(have), Tuple(want), _LSRegion(fast_plan, literal_plan, statistics, kernel),
            cost, nothing, effectful)
 end
+
+# The exemplar types of a region's arms, in the order of their HAVE ports,
+# from the types the enclosing lowering inferred for its values; `nothing`
+# without exemplars.
+_ls_region_exemplar_types(g::Graph, region::_LSRegion, ::Nothing) = nothing
+_ls_region_exemplar_types(g::Graph, region::_LSRegion, types::AbstractDict) =
+    Tuple(get(types, canon_id(g, v.id), valtype(v)) for v in region.literal.have)
 
 function _ls_region_program(fast::Plan, literal::Plan, statistics;
                             recycle = Pair{ValueId,Symbol}[], value_ids = nothing, kwargs...)
@@ -1414,7 +1523,8 @@ end
 # runs (index_runs.jl) of a gather a usable binding dropped. An unusable
 # binding's residual is then the plan without the rewrite.
 _ls_dropped_constant(r::Recipe) =
-    r.op isa Union{_BoundConstant{_LSStatistics},_BoundConstant{_IndexRunData}}
+    r.op isa Union{_BoundConstant{_LSStatistics},_BoundConstant{_IndexRunData},
+                   _BoundConstant{<:_LSWeightedStatistics}}
 function _ls_unread_statistics(g::Graph, recipes::Vector{Recipe})
     any(_ls_dropped_constant, recipes) || return recipes
     read = Set{ValueId}(canon_id(g, v.id) for r in recipes for v in r.inputs)

@@ -30,19 +30,20 @@ mode), as metadata reports.
 Julia; `jax.grad` gives `(y, x, 1)`. Integer `fma` and `muladd` are
 `x * y + z`. Subnormals follow the backend.
 
-`rk_cholesky_lower(A)` uses JAX's lower Cholesky factorization, reading only
-the lower triangle, including when unused upper entries are nonfinite.
-It checks for square input and positive pivots, with runtime checks masked
-by the enclosing branch or plate. Empty factors and padded leading square
-blocks are supported. `L \ b` for a `LowerTriangular` factor uses a triangular
-solve; `diag(L)` reads its diagonal. Data-only factorizations and solves run
-in `prepare_data`. Arithmetic follows the module's `float_type`.
+For `qr(A)`, `rk_cholesky_lower(A)` and `L \ b`, see
+[factorizations and triangular solves](jax-translations.md#Factorizations-and-triangular-solves).
 `diagm(v)` also constructs a diagonal matrix, and source loops or
 comprehensions over `axes(A, d)` retain iteration along that dimension.
 Prepared matrix cells retain their rank and row lengths, including in empty
 plates. Ragged cells can vary along their first axis; trailing dimensions
 must agree because the representation carries one extent per cell.
 For raw empty matrix lists, call `pad_ragged([], rank=2)`.
+
+For a ragged row index `r`, `M[r, :]` and `view(M, r, :)` keep every column.
+`sum(M[r, :] * b)` counts each selected row, including repeats. In
+`M[r, :]' * w` the contraction uses only the valid rows. A ragged column
+index beside a kept axis and two array indices including a ragged one
+remain unsupported.
 
 Plate cells can return numerical tuples or named records, including nested
 records and numeric array fields. Later plates can read those fields directly,
@@ -100,6 +101,6 @@ Translation errors identify an unsupported operation instead of substituting a d
 - [JAX helpers and submodels](jax-helpers.md): shared submodel functions, and helpers with loops and branches.
 - [JAX host preparation](jax-host.md): data-only Julia in `prepare_data`.
 - [JAX translations](jax-translations.md): package-defined translations.
-- [JAX runtime and derivatives](jax-runtime.md): accelerator runtime checks, derivative rules, stable rewrites and ODE solves.
+- [JAX runtime and derivatives](jax-runtime.md), [ODE solves](jax-ode.md): runtime checks, derivative rules, stable rewrites, ODE bridges.
 
 The [Eight-schools example](eight-schools.md) explains the model and coordinate boundary that a PPL export must preserve.

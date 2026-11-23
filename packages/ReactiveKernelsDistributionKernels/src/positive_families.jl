@@ -19,13 +19,6 @@ end
     ccdf(x::Float64)::Float64 = exp(logccdf(x))
 end
 
-# log(1-exp(-exp(t))) tends to t with relative correction exp(t)/2.
-# Evaluate that limit only when the correction is below Float64 precision;
-# unlike forming exp(t) first, it preserves representable log probabilities.
-ReactiveKernels.@_record_source function _log1mexp_negexp(t)
-    return t < -36.0 ? t : LogExpFunctions.log1mexp(-exp(t))
-end
-
 # Shared parameter arithmetic is deliberately in the object graph. Numerical
 # tail helpers receive its normalization instead of recomputing it per value.
 """
@@ -127,19 +120,44 @@ Endpoints: `logpdf(x)`, `cdf(x)`, `ccdf(x)`, `logcdf(x)`, `logccdf(x)`,
     quantile(p::Float64)::Float64 = sqrt(chi_squared(nu).quantile(p))
 end
 
+# The density given the logarithm of the mean. expm1 retains small deviations
+# when the observation nearly equals the mean. Its reverse rule reuses the
+# exponential of the log ratio.
+@kernel _inverse_gaussian_linked_logpdf(x::Float64, log_mu::Float64, lambda::Float64,
+        log_normalizer::Float64) = begin
+    residual::Float64 = if x > 0 && isfinite(x)
+        t = log(x) - log_mu
+        rk_expm1(t) / sqrt(x)
+    else
+        0.0
+    end
+    value::Float64 = x > 0 ? (x == Inf ? -Inf :
+        log_normalizer - 1.5log(x) - 0.5lambda * residual^2) : -Inf
+end
+
 """
     inverse_gaussian(mu, lambda)
 
 Inverse Gaussian law of `x > 0` with mean `mu > 0` and shape `lambda > 0`:
 the same law as `Distributions.InverseGaussian(mu, lambda)`.
 
+Named bindings: `log_mu`, the logarithm of the mean.
+
 Endpoints: `logpdf(x)`, `cdf(x)`, `ccdf(x)`, `logcdf(x)`, `logccdf(x)`.
 """
 @kernel inverse_gaussian(mu::Float64, lambda::Float64) = begin
+    log_mu::Float64 = log(mu)
     log_normalizer::Float64 = 0.5 * (log(lambda) - log(2pi))
-    logpdf(x::Float64)::Float64 =
-        x > 0 ? (x == Inf ? -Inf :
+    logpdf(x::Float64)::Float64 = begin
+        # Each coordinate has its density, as the Gamma law's have. A supplied
+        # `log_mu` selects the first; a supplied `mu` selects the second, one
+        # expression in the observation, whose shared factor and logarithm
+        # leave a plate's sum.
+        lp::Float64 = _inverse_gaussian_linked_logpdf(x, log_mu, lambda, log_normalizer)
+        lp::Float64 = x > 0 ? (x == Inf ? -Inf :
             log_normalizer - 1.5log(x) - 0.5lambda * ((x / mu - 1) / sqrt(x))^2) : -Inf
+        lp
+    end
     logcdf(x::Float64)::Float64 = rk_inverse_gaussian_logtail(mu, lambda, x, false)
     logccdf(x::Float64)::Float64 = rk_inverse_gaussian_logtail(mu, lambda, x, true)
     cdf(x::Float64)::Float64 = exp(logcdf(x))

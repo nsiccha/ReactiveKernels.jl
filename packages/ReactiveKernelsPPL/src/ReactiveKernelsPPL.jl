@@ -37,8 +37,7 @@ export LikelihoodFamily, GaussianFam, BernoulliLogitFam, PoissonLogFam,
     BernoulliProbitFam, BernoulliCloglogFam, BinomialProbitFam,
     BinomialCloglogFam, BinomialProbFam, BetaLogitFam, BetaShapeFam, CategoricalLogitFam,
     OrderedLogisticFam, OrdinalFam, MultinomialFam, CategoricalFam,
-    MvNormalCholeskyFam, CensoredAddpropnormalFam, NormalIDGLMFam, BernoulliLogitGLMFam,
-    PoissonLogGLMFam, MixtureFam, StudentTFam, HurdlePoissonFam,
+    MvNormalCholeskyFam, CensoredAddpropnormalFam, MixtureFam, StudentTFam, HurdlePoissonFam,
     ZeroInflatedPoissonFam, InverseGaussianFam, BetaBinomial2Fam, VonMisesFam,
     NegativeBinomialFam, ExponentialLogFam, LogNormalFam, WeibullFam,
     GammaValueFam, WeibullValueFam, CauchyFam,
@@ -89,7 +88,7 @@ export prepare_query, prepare_sampler, SamplerQuery, sampler_value_and_gradient!
 # `adaptive_centering_problem`, and two exports of one name leave it undefined
 # in every module that loads both (snag rkppl-export-ada-38f23f30).
 @compat public adaptive_centering_problem
-export QueryAD, prepare_query_ad
+export QueryAD, prepare_query_ad, indexed_value
 export DensityFactor, DensityFactors, FactorSelection, density_factors, select_factors,
     factor_coordinates, factor_support, FactorQueryAD
 export prepare_cell_query, CellQuery, prepare_cell_sampler, CellSampler, cell_value_and_gradient!
@@ -128,6 +127,7 @@ export prepare_filter, initialize_filter, filter_step, filter_stream,
 export prepare_filter_smc, tune_filter_smc, initialize_filter_smc
 export sampling_logdensity, sampling_geometry, sampling_fragment, LogDensity, ParameterGeometry
 export sampling_distribution_graph
+export observation_logdensity_split
 export RKPPLModel, RKPPLBoundModel, RKPPLSubmodel, lower_rkppl, condition, @rkppl, SurfaceLoweringError
 export marginalize, prepare_marginalized_latents, MarginalizedLatentQuery,
     marginalized_latent_draws, markov_chains
@@ -178,6 +178,7 @@ include("scan.jl")
 include("cell_scan.jl")
 include("cell_latent.jl")
 include("observed_scan.jl")
+include("nested_plate.jl")
 include("marginalize.jl")
 include("marginalize_discrete.jl")
 include("gibbs.jl")
@@ -187,6 +188,7 @@ include("merged_observations.jl")
 include("chains.jl")
 # After the scan lowerings: it translates their helpers.
 include("jax.jl")
+include("jax_partition.jl")
 include("mutating.jl")
 
 include("precompile.jl")

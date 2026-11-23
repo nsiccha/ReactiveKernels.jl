@@ -907,7 +907,10 @@ function _ref_metadata(plan::StructuralPlan, ex::Expr, meta, throw_conflicts::Bo
     base = meta(ex.args[1])
     idx = ex.args[2:end]
     if all(i -> _is_index_position(plan, i) || _is_integer_position(plan, i), idx)
-        _OS.value_rank(base) === length(idx) || return _OS.ValueInfo()
+        # One index into an array of any rank is Julia's linear index: one
+        # position reads one element (`Z[end]` of a matrix is a scalar).
+        length(idx) == 1 || _OS.value_rank(base) === length(idx) ||
+            return _OS.ValueInfo()
         position(i) = _is_integer_position(plan, i) ? meta(i) : _position_metadata(i)
         return _metadata_result(_OS.infer_call(getindex,
             _OS.ValueInfo[base; map(position, idx)]), ex, throw_conflicts)
@@ -1939,6 +1942,24 @@ for (name, row, col) in ((:_ppl_lkj_lower, :j, :i), (:_ppl_lkj_upper, :i, :j))
     end
 end
 
+# The factor's diagonal by the same running product, entry j the final
+# product of column block j. Its own helper, like the factor, so a
+# non-allocating preparation keeps one buffer for it across calls.
+@traceable function _ppl_lkj_diagonal(z, K, P)
+    out = ones(Float64, K)
+    i, j, d = 1, 2, 1.0
+    for p in 1:P
+        d = d * sqrt(1 - z[p]^2)
+        if i + 1 < j
+            i = i + 1
+        else
+            out[j] = d
+            i, j, d = 1, j + 1, 1.0
+        end
+    end
+    out
+end
+
 # The rows of the factor at a cell's rows (`ReactiveKernels._cell_row_method`),
 # by the same arithmetic in the same order: column block j holds the partials
 # (j - 1)(j - 2)/2 + 1, ... and carries its running product over them from 1.
@@ -2000,20 +2021,8 @@ function _lkj_array_transform_statements(e::LayoutEntry)
         # The diagonal is part of constructing the factor. Publish it as a
         # graph value so a guarded prior need not share the whole matrix with
         # response products. Each diagonal entry is still computed once.
-        :($diagonal::Vector{Float64} = let
-            out = ones(Float64, $K)
-            i, j, d = 1, 2, 1.0
-            for p in 1:$P
-                d = d * sqrt(1 - $z[p]^2)
-                if i + 1 < j
-                    i = i + 1
-                else
-                    out[j] = d
-                    i, j, d = 1, j + 1, 1.0
-                end
-            end
-            out
-        end),
+        :($diagonal::Vector{Float64} =
+            $(GlobalRef(@__MODULE__, :_ppl_lkj_diagonal))($z, $K, $P)),
         :($L::Matrix{Float64} = $(GlobalRef(@__MODULE__,
             _is_upper_lkj(e.transform) ? :_ppl_lkj_upper : :_ppl_lkj_lower))($z, $diagonal, $K, $P)),
         :($lj::Float64 = let

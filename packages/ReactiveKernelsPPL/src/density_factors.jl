@@ -227,11 +227,9 @@ function _density_coordinates(s::_DensitySite, plan, layout)
     _density_coordinates(e, s.count, plan)
 end
 
-# A hash of every element of a binding's data, recursively: equal for data that
-# is `isequal`, and different, but for a 64-bit collision, after any in-place
-# change of an entry. Julia's own `hash` of a large array reads only some of its
-# elements, so it cannot detect every change.
-_binding_fingerprint(x) = _fingerprint(x, UInt(0x9d46c6de), IdDict{Any,Nothing}())
+# Read every entry: Julia's own `hash` samples large arrays. Each traversal
+# gets a fresh identity table for visited records and categorical pool hashes.
+_binding_fingerprint(x) = _fingerprint(x, UInt(0x9d46c6de), IdDict{Any,UInt}())
 _fingerprint(x::Union{Number,AbstractString,Symbol,Nothing,Missing,Type}, h::UInt, _) = hash(x, h)
 function _fingerprint(x::AbstractArray, h::UInt, seen)
     h = hash(typeof(x), hash(size(x), h))
@@ -262,7 +260,7 @@ function _fingerprint(x, h::UInt, seen)
     # identity, not its fields again.
     if ismutable(x)
         haskey(seen, x) && return hash(objectid(x), h)
-        seen[x] = nothing
+        seen[x] = 0
     end
     for i in 1:nfields(x)
         h = isdefined(x, i) ? _fingerprint(getfield(x, i), h, seen) : hash(i, h)
@@ -305,6 +303,13 @@ function Base.iterate(c::DensityFactors, state = (1, 1))
     nothing
 end
 
+function _density_factor_spec(plan, layout, sites)
+    def = Base.invokelatest(_kernel_expr_latest, plan, layout; density_sites = sites)
+    spec = _eval_kernel_def(_finish_kernel_expr(plan, def))
+    _register_packed_check!(spec, layout)
+    spec
+end
+
 """
     density_factors(built, plan) -> DensityFactors
 
@@ -335,7 +340,7 @@ function density_factors(built, plan::StructuralPlan; discrete = nothing)
     plan = _fixed_integer_query(plan, built.layout, discrete)
     _check_built_program(built, plan)
     sites = _DensitySite[]
-    def = Base.invokelatest(_kernel_expr_latest, plan, built.layout; density_sites = sites)
+    spec = _density_factor_spec(plan, built.layout, sites)
     coordinates = [_density_coordinates(s, plan, built.layout) for s in sites]
     counts = Dict{Tuple{Symbol,Symbol},Int}()
     for (i, s) in enumerate(sites)
@@ -349,11 +354,6 @@ function density_factors(built, plan::StructuralPlan; discrete = nothing)
         sites[i] = _DensitySite(s.kind, authored, s.total, s.plate, s.count, offset, s.owner)
         counts[key] = offset + s.count
     end
-    def = _elide_named_location_aliases(plan, def)
-    def = _pointwise_arithmetic_plates(plan, def)
-    def = _name_plate_cells(def, _location_value_aliases(plan, def))
-    spec = _eval_kernel_def(def)
-    _register_packed_check!(spec, built.layout)
     # The catalogue reads the binding's own data. A copy of it, kept to detect a
     # later in-place change, held a second copy of every bound array for the
     # catalogue's lifetime (snag per-unit-partiti-9d46c6de); its fingerprint

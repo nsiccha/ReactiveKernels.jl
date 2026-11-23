@@ -240,6 +240,17 @@ end
     copyto!(cache, A)
 end
 
+# The fresh `zeros`/`ones` array of a fill-and-store update
+# (`ReactiveKernels._FillForUpdate`): refilled in place when the dimensions
+# match and no operand the stores read aliases it.
+@inline function MutatingFunctions.apply!!(cache::Array{Float64,N},
+        op::ReactiveKernels._FillForUpdate{F,N}, args::Vararg{Any,M}) where {F,N,M}
+    dims = ReactiveKernels._fill_update_dims(Val(N), args)
+    size(cache) == dims && !ReactiveKernels._replicated_aliases(cache, args) ||
+        return op(args...)
+    fill!(cache, ReactiveKernels._fill_constructor_value(op))
+end
+
 @inline function MutatingFunctions.apply!!(
         cache::AbstractArray, ::ReactiveKernels._MaterializeStep,
         bc::Base.Broadcast.Broadcasted)
@@ -263,12 +274,15 @@ end
 
 @inline function MutatingFunctions.apply!!(cache::_LA.Cholesky{T,Matrix{T}},
         op::ReactiveKernels._CholeskyStep,
-        A::_LA.Symmetric{T,<:StridedMatrix{T}}) where {T<:Union{Float32,Float64}}
+        A::ReactiveKernels._StridedSelfAdjoint) where {T<:_LA.BlasFloat}
     factors = cache.factors
-    size(factors) == size(A) && !Base.mightalias(factors, parent(A)) || return op(A)
-    workspace = _LA.Symmetric(factors, A.uplo == 'U' ? :U : :L)
+    eltype(A) === T && size(factors) == size(A) &&
+        !Base.mightalias(factors, parent(A)) || return op(A)
+    triangle = A.uplo == 'U' ? :U : :L
+    workspace = A isa _LA.Symmetric ? _LA.Symmetric(factors, triangle) :
+                                     _LA.Hermitian(factors, triangle)
     # Match the allocating cholcopy: newer LinearAlgebra copies just the
-    # selected triangle, older releases materialize the symmetric matrix.
+    # selected triangle, older releases materialize the full matrix.
     @static if isdefined(_LA, :copytrito!)
         copyto!(workspace, A)
     else

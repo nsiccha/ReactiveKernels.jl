@@ -4149,6 +4149,10 @@ function _kernel_branch_unwrap(ex)
     length(statements) == 1 ? _kernel_branch_unwrap(only(statements)) : ex
 end
 
+# A tree of calls and qualified names has no local bindings or control flow.
+_kernel_call_tree(x) = !(x isa Expr) ||
+    (x.head in (:call, :.) && all(_kernel_call_tree, x.args))
+
 # One part of a branch recipe as a construction expression, plus the recipe
 # arguments it consumes: a leaf is a closure over its own free ports (in
 # recipe-argument order); a nested branch is a `_KernelBranch` consuming every
@@ -4765,7 +4769,7 @@ function _kernel_lift_plate_expressions(statements, mod)
     result
 end
 
-# Lift a streamed fold of a plate, `sum(p)` or `logsumexp(p)` of a name `p`
+# Lift a recognized reduction of a plate, such as `sum(identity, p)` of a name `p`
 # that a `plate(...)` statement of the same body defines, out of a larger
 # straight-line expression (`scale^2 * sum(terms)`) into a statement of its
 # own, so that the plate sums its cells as it computes them instead of
@@ -4794,12 +4798,17 @@ function _kernel_lift_plate_folds(statements, mod)
         name !== nothing && plate_call(st.args[2]) && push!(plates, name)
     end
     isempty(plates) && return statements
-    # The fold function of `f(p)` for a plate `p`, or `nothing`.
+    # A nested fold becomes its own recipe. Keep the actual call as its
+    # key: a local callable can shadow one spelling of a module binding, and
+    # a seed or mapper can change the result.
     function fold_function(ex)
-        Meta.isexpr(ex, :call, 2) && ex.args[2] isa Symbol && ex.args[2] in plates ||
-            return nothing
-        f = _kernel_resolve_binding(mod, ex.args[1])
-        f === sum || f === LogExpFunctions.logsumexp ? f : nothing
+        Meta.isexpr(ex, :call) && length(ex.args) >= 2 &&
+            last(ex.args) in plates || return nothing
+        function resolve(arg)
+            _kernel_constant_callable(mod, arg) || return nothing
+            arg isa GlobalRef ? getglobal(arg.mod, arg.name) : _kernel_resolve_binding(mod, arg)
+        end
+        _plate_fold_call(ex, resolve) === nothing ? nothing : ex
     end
     # The folds of each plate, whole statements and sub-expressions alike.
     folds = Dict{Symbol,Set{Any}}()
@@ -4808,7 +4817,7 @@ function _kernel_lift_plate_folds(statements, mod)
     function collect!(ex)
         ex isa Expr || return
         f = fold_function(ex)
-        f === nothing || push!(get!(Set{Any}, folds, ex.args[2]), f)
+        f === nothing || push!(get!(Set{Any}, folds, last(ex.args)), f)
         _kernel_is_nonstraight_head(ex.head) && return
         foreach(collect!, ex.args)
     end
@@ -4817,7 +4826,7 @@ function _kernel_lift_plate_folds(statements, mod)
         collect!(st.args[2])
         f = fold_function(st.args[2])
         f === nothing && continue
-        plate_name = st.args[2].args[2]
+        plate_name = last(st.args[2].args)
         st.args[1] isa Symbol && st.args[1] !== _KERNEL_RETURN_PORT ?
             (whole[(f, plate_name)] = st.args[1]) : push!(blocked, plate_name)
     end
@@ -4829,8 +4838,8 @@ function _kernel_lift_plate_folds(statements, mod)
         function rewrite(ex, root = false)
             ex isa Expr || return ex
             f = fold_function(ex)
-            if f !== nothing && !root && liftable(ex.args[2])
-                key = (f, ex.args[2])
+            if f !== nothing && !root && liftable(last(ex.args))
+                key = (f, last(ex.args))
                 name = get(whole, key, nothing)
                 if name === nothing
                     name = whole[key] = _kernel_gensym(:plate_fold)
@@ -5523,6 +5532,10 @@ precompile workload can build generated programs and keep them in its image.
 """
 function _kernel_eval_definition(mod::Module, definition::Expr;
                                  latest_world_native_sources::Bool = false)
+    _kernel_eval_construction(mod, _kernel_definition_construction(mod, definition))
+end
+
+function _kernel_definition_construction(mod::Module, definition::Expr)
     expanded = macroexpand(mod, Expr(:macrocall, Symbol("@kernel"),
                                      LineNumberNode(@__LINE__, Symbol(@__FILE__)),
                                      definition))
@@ -5530,7 +5543,7 @@ function _kernel_eval_definition(mod::Module, definition::Expr;
         expanded.args[1] isa Symbol || throw(ArgumentError(
             "_kernel_eval_definition requires a stateless `name(args...) = body` " *
             "@kernel definition"))
-    _kernel_eval_construction(mod, expanded.args[2])
+    expanded.args[2]
 end
 
 # Evaluate one already-expanded graph construction without compiling its
@@ -5757,6 +5770,11 @@ end
 # leaves as a flat boundary and returns each result in the shape
 # (`_ShapedKernel`), as an emitted module returns it (snag
 # `kernelspec-prepa-ca8878b6`).
+
+function _kernel_default_want_shape(spec::KernelSpec)
+    names = getfield(spec, :want_names)
+    length(names) == 1 ? only(names) : Tuple(names)
+end
 
 _kernel_want_leaves(w::Union{Symbol,Value}) = (w,)
 _kernel_want_leaves(w::Union{Tuple,NamedTuple}) =
@@ -6096,8 +6114,11 @@ workers=...)` explicitly opts in. The scheduler computes shared-only work once,
 then distributes runtime position ranges among independent borrowed workers.
 Each worker retains at most `chunk_size` positions and copies completed chunks
 into the final stacked result. The result still spans the whole batch. Hints
-are caller-selected: there is no automatic cost threshold. Empty batches and
-one-worker calls use the ordinary serial driver. Scheduled instances, including
+are caller-selected: there is no automatic cost threshold. One job runs on
+the calling task. Empty batches use the declared output types. For a scheduled
+reader, `code_expr(reader)` returns `(; prefix, worker)`, the generated Julia
+expressions. The prefix is `nothing` when there is no shared computation.
+Scheduled instances, including
 owning ones, retain worker buffers and are not reentrant; use `copy(template)`
 per concurrent caller. Copies share computation and start with empty buffers.
 Scheduling applies to native primal evaluation; prepare scalar AD with `scalar_kernel` and
@@ -6521,3 +6542,5 @@ function _kernel_rename_signature(::_KernelEndpointCallSignature{I,E}, port_name
     rename_name(x) = x isa Symbol ? port_name(x) : x
     _kernel_endpoint_call_signature(Val(map(rename_name, I)), Val(map(rename_name, E)))
 end
+
+include("kernel_constructors.jl")

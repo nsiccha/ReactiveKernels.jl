@@ -94,20 +94,32 @@ beta = [0.4, 2.1]
    reads_statistics=occursin("_ls_rss", string(code_expr(collapsed))))
 ```
 
-Values and derivatives agree with the per-row plate to rounding. They are
-more accurate where the response is far from zero, where the per-row sum
-itself loses digits. A runtime guard selects the per-row plate when the data
-do not fit: fewer rows than twice the parameters per block, a non-finite
-entry, or data of another shape. With unchanged input types, crossing this
-boundary keeps the same compiled program type. The plate's own loop also still runs where
-the factored sum is not used, for example at a scale of zero. Per-row and
-per-cell queries keep the per-row plate. So does a location that mixes a
-gathered term with a second grouping or with an ungathered live term, such
-as `alpha[g] .+ f .* beta` with a scalar `beta`: its blocks share
-parameters. A gathered source may itself be computed, as a noncentred
-`alpha = m .+ s .* alpha_raw` is. `bound_statistics = false` on a
-preparation, or `bound_statistics = false` under `[ReactiveKernels]` in the
-project's `LocalPreferences.toml`, keeps the per-row plate everywhere.
+Values and derivatives agree with the per-row plate to rounding. Binding can
+improve accuracy when a large common offset in the response and the location
+would otherwise cost digits in each residual.
+
+A grouped location can combine group-specific intercepts and slopes with
+shared coefficients. For example, `alpha[g] .+ f .* beta[g] .+ u .* gamma`
+uses two local columns per group and one shared column. Binding projects the
+shared column and response off the local design within each group, then
+factors the remaining shared design. Shared coefficients may also come from
+a matrix product, fixed positions such as `beta[1]` and `beta[2]`, or
+elements of a tuple such as `(beta, -gamma)`. A gathered vector can itself
+be computed, as in `alpha = m .+ s .* alpha_raw`.
+
+The fit requires independent local columns in every observed group and
+independent shared columns after projection. For example, if `f` is zero
+throughout a group, that group's slope is undetermined. If a shared column
+is constant within every group, the group intercepts already account for it.
+These bindings use the per-row evaluation. So do crossed grouping indices,
+insufficient observations, nonfinite data, and scales that fail the
+evaluation guard. Binding can also choose rows when evaluating them costs
+less than reading the factors. Rebindings that select the same program can
+reuse its compiled callable across observation counts.
+
+Per-row and per-cell queries use the original plate. To keep that evaluation
+for all bindings, pass `bound_statistics = false` to preparation or set it
+under `[ReactiveKernels]` in the project's `LocalPreferences.toml`.
 
 [Bound regression](bound-regression.md) applies this pattern to a design
 matrix and separates prediction from residual evaluation.

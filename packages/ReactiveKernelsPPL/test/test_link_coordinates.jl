@@ -1,0 +1,615 @@
+module LinkCoordinateTests
+
+using Test, ReactiveKernels, ReactiveKernelsPPL, Enzyme
+using DifferentiationInterface: AutoEnzyme
+using SpecialFunctions: logbeta
+using ReactiveKernelsDistributionKernels: DistributionKernelSources as DK
+import Distributions as D
+include(joinpath(@__DIR__, "../../../test/jax_python.jl"))
+@isdefined(jax_raw_data) || include(joinpath(@__DIR__, "jax_ppl_data.jl"))
+
+# Compute the tails in extended precision. The original real-scale formulas
+# remain an independent oracle when the Float64 inverse link would round away.
+function linked_check(rhs, obs, eta, reference)
+    source = quote
+        a ~ Normal(0.0, 100.0)
+        y .~ $rhs
+    end
+    data = (; y = obs, x = zeros(length(obs)))
+    bound = bind_data(lower_rkppl(source, data; conditioned = (:y,)), data)
+    built = build_kernel(bound)
+    u = [eta]
+    sampler = prepare_sampler(built, bound, u; backend = AutoEnzyme(; mode = Enzyme.Reverse))
+    value, g = sampler_value_and_gradient!(sampler, similar(u), u)
+    expected, slope = setprecision(BigFloat, 256) do
+        function target(a)
+            sum(y -> reference(a, y), obs; init = zero(a)) -
+                a^2 / 20000 - log(big(100)) - log(2 * big(pi)) / 2
+        end
+        t = BigFloat(eta)
+        h = big"1e-15"
+        Float64(target(t)), Float64((target(t + h) - target(t - h)) / (2h))
+    end
+    @test value ≈ expected rtol = 1e-11 atol = 1e-11
+    @test only(g) ≈ slope rtol = 2e-10 atol = 2e-10
+end
+
+@testset "linked positive scales and means keep their tails" begin
+    gamma_rhs = :(Gamma.(2.0, exp.(a .+ x) ./ 2.0))
+    gamma_ref(t, y) = 2 * (log(big(2)) - t) + log(BigFloat(y)) - 2 * BigFloat(y) * exp(-t)
+    linked_check(gamma_rhs, [0.7, 1.2], 800.0, gamma_ref)
+    # The rate overflows by itself, although rate * observation is finite.
+    linked_check(gamma_rhs, [1e-313], -720.0, gamma_ref)
+    linked_check(:(Weibull.(2.0, exp.(a .+ x))), [0.7, 1.2], 800.0,
+        (t, y) -> log(big(2)) - t + log(BigFloat(y)) - t - (y / exp(t))^2)
+    linked_check(:(Weibull.(exp.(a .+ x), 1.0)), [0.7], -800.0,
+        (t, y) -> t + (exp(t) - 1) * log(BigFloat(y)) - exp(exp(t) * log(BigFloat(y))))
+    linked_check(:(Weibull.(exp.(a .+ x), 1.0)), [1.0], 800.0, (t, y) -> t - 1)
+    linked_check(:(Exponential.(exp.(a .+ x))), [0.0], -800.0,
+        (t, y) -> -t - y / exp(t))
+    linked_check(:(InverseGaussian.(exp.(a .+ x), 2.0)), [0.7], 800.0,
+        (t, y) -> -(log(big(pi)) + 3 * log(BigFloat(y))) / 2 - (y / exp(t) - 1)^2 / y)
+    # A concentrated observation exposes cancellation when x/mean is near one.
+    linked_check(:(InverseGaussian.(exp.(a .+ x), 1e20)), [1.0], 1e-12,
+        (t, y) -> (log(big"1e20") - log(2 * big(pi))) / 2 - big"1e20" * expm1(-t)^2 / 2)
+    for eta in (-800.0, 0.0)
+        linked_check(:(NegativeBinomial2.(exp.(a .+ x), 1.0)), [0, 2], eta,
+            (t, y) -> y * t - (1 + y) * log1p(exp(t)))
+    end
+    for eta in (-800.0, 0.0)
+        linked_check(:(NegativeBinomial.(exp.(a .+ x), 0.5)), [0, 1, 6], eta,
+            (t, y) -> sum(j -> log(exp(t) + j), 0:(y - 1); init=zero(t)) -
+                log(factorial(big(y))) - (exp(t) + y) * log(big(2)))
+    end
+    p = prevfloat(1.0)
+    for eta in (708.0, 720.0)
+        linked_check(:(NegativeBinomial.(exp.(a .+ x), $p)), [0, 1], eta,
+            (t, y) -> exp(t) * log(BigFloat(p)) + y * (t + log1p(-BigFloat(p))))
+    end
+    linked_check(gamma_rhs, Float64[], -800.0, gamma_ref)
+    # Both count endpoints sum a separate normalizer over the empty plate.
+    for rhs in (:(NegativeBinomial2.(exp.(a .+ x), 1.0)), :(Binomial.(5, cexpexp.(a .+ x))))
+        linked_check(rhs, Int[], 800.0, (t, y) -> error("unexpected count in an empty plate"))
+    end
+end
+
+@testset "location-scale laws use the scale supplied by the predictor" begin
+    for (head, ctor, reference) in (
+            (:Laplace, D.Laplace, (t, y) -> -log(big(2)) - t - abs(y) * exp(-t)),
+            (:Logistic, D.Logistic, (t, y) -> begin
+                z = y * exp(-t)
+                -t - log1p(exp(-z)) - log1p(exp(z))
+            end))
+        data = (; x = [-0.3, 0.7], y = [-0.2, 0.5])
+        for named in (false, true)
+            source = quote
+                a ~ Normal(0.0, 1.0)
+            end
+            scale = :(exp.(a .+ x))
+            if named
+                push!(source.args, :(eta_s = a .+ x), :(s = exp.(eta_s)))
+                scale = :s
+            end
+            push!(source.args, :(y .~ $head.(0.0, $scale)))
+            bound = bind_data(lower_rkppl(source, data; conditioned = (:y,)), data)
+            built = build_kernel(bound)
+            code = string(kernel_expr(bound, built.layout))
+            # Written in the slot, the scale reaches the law as its log scale;
+            # a definition the model names is read by its name.
+            @test occursin(Regex(lowercase(String(head)) * "\\(;[^)]*log_scale"), code) == !named
+            u = [0.2]
+            q = prepare_sampler(built, bound, u; backend = AutoEnzyme(; mode = Enzyme.Reverse))
+            v, g = sampler_value_and_gradient!(q, similar(u), u)
+            scales = exp.(only(u) .+ data.x)
+            @test v ≈ D.logpdf(D.Normal(), only(u)) + sum(D.logpdf.(ctor.(0.0, scales), data.y))
+            h = big"1e-15"
+            slope = -only(u) + sum(zip(data.x, data.y)) do (x, y)
+                eta = BigFloat(only(u)) + x
+                (reference(eta + h, y) - reference(eta - h, y)) / (2h)
+            end
+            @test only(g) ≈ slope
+            observations = Base.invokelatest(prepare_query(built, bound, :observations), u)
+            @test observations.y.scale ≈ scales
+            laws = predictive_laws(prepare_predictive(built, bound), u).y
+            @test D.scale.(laws) ≈ scales
+        end
+        linked_check(:($head.(0.0, exp.(a .+ x))), [0.0, 1.0], 800.0, reference)
+        linked_check(:($head.(0.0, exp.(a .+ x))), [0.0], -800.0, reference)
+    end
+    # A finite log scale defines a finite density at the location even
+    # when constructing the scale in Float64 would round it down to zero.
+    linked_check(:(StudentT.(3.0, 0.0, exp.(a .+ x))), [0.0], -800.0,
+        (t, y) -> log(big(2) / (sqrt(big(3)) * big(pi))) - t)
+    linked_check(:(LogNormal.(0.0, exp.(a .+ x))), [1.0], -800.0,
+        (t, y) -> -log(2 * big(pi)) / 2 - t)
+end
+
+# Calls of `f` in a prepared program, as (loop depth, number of arguments).
+function calls_of(f, ast)
+    found = Tuple{Int,Int}[]
+    function visit(ex, depth)
+        ex isa ReactiveKernels._PlateProgram && return visit(ex.ast, depth)
+        ex isa Expr || return
+        ex.head in (:quote, :inert, :meta, :line) && return
+        ex.head === :call && ReactiveKernels._rw_resolve(first(ex.args), ReactiveKernels) === f &&
+            push!(found, (depth, length(ex.args) - 1))
+        foreach(a -> visit(a, depth + (ex.head in (:for, :while))), ex.args)
+    end
+    visit(ast, 0)
+    found
+end
+
+# One scale for every row, written through `exp`, costs one exponential per
+# call whatever the spelling and the law. Written in the slot, it reaches the
+# law as its log scale, and the rows share one reciprocal scale: the prepared
+# program computes it outside every loop, and no loop calls the
+# standardization that would exponentiate again. Under a name it is a
+# definition the law reads by that name, computed once before the rows. The
+# literal program (`simplify = false`) is the reference for values and
+# gradients.
+@testset "rows that share a scale written through exp share one exponential" begin
+    x = [-0.4, 0.3, 1.1, -0.9, 0.2, 0.7, -1.3]
+    z = [0.5, -1.2, 0.3, 0.8, -0.1, 1.4, 0.0]
+    y = [-0.2, 0.7, 0.9, -1.5, 0.4, 0.1, -0.6]
+    backend = AutoEnzyme(; mode = Enzyme.Reverse)
+    function samplers(body, observed = y)
+        model = ReactiveKernelsPPL.RKPPLModel(body, @__MODULE__)
+        fit = model(; x, z) | (; y = observed)
+        built = build_kernel(fit)
+        u = [0.3 * sin(i) for i in 1:built.layout.total]
+        prep() = prepare_sampler(built, fit, u; backend)
+        prep(), ReactiveKernels._with_simplify(prep, false), u
+    end
+    regression(law, scale; before = ()) = Expr(:block,
+        :(a ~ Normal(0, 5)), :(b ~ Normal(0, 2)), :(ls ~ Normal(0, 1)), before...,
+        :(y .~ $law.(a .+ b .* x, $scale)))
+    spellings = Pair{String,Expr}[
+        "an inline scale" => regression(:Normal, :(exp(ls))),
+        "a scaled exponent" => regression(:Normal, :(exp(-0.5 * ls))),
+        "the exponential of a difference" => quote
+            a ~ Normal(0, 1)
+            k ~ Ordered(Normal(0, 2), 3)
+            mu = a .+ k[2] .* x
+            y .~ Normal.(mu, exp(k[3] - k[1]))
+        end,
+        "a Student-t law" => quote
+            a ~ Normal(0, 5)
+            b ~ Normal(0, 2)
+            ls ~ Normal(0, 1)
+            y .~ StudentT.(4.0, a .+ b .* x, exp(ls))
+        end]
+    for law in (:Laplace, :Cauchy, :Logistic)
+        push!(spellings, "a $law law" => regression(law, :(exp(ls))))
+    end
+    agrees(sampler, literal, u) = for point in (u, zero(u), -2 .* u)
+        g, gl = similar(point), similar(point)
+        v = first(sampler_value_and_gradient!(sampler, g, point))
+        vl = first(sampler_value_and_gradient!(literal, gl, point))
+        @test v ≈ vl rtol = 1e-13
+        @test g ≈ gl rtol = 1e-11 atol = 1e-11
+    end
+    for (label, body) in spellings
+        @testset "$label" begin
+            sampler, literal, u = samplers(body)
+            code = code_expr(sampler.kernel)
+            parts = calls_of(DK._reciprocal_scale, code)
+            @test !isempty(parts) && all(==((0, 1)), parts)
+            @test all(c -> first(c) > 0 && last(c) == 3, calls_of(DK._scaled_residual, code))
+            written = calls_of(DK._scaled_residual, code_expr(literal.kernel))
+            @test !isempty(written) && all(c -> first(c) > 0 && last(c) == 2, written)
+            agrees(sampler, literal, u)
+        end
+    end
+    # Under a name the scale is a definition the law reads: one exponential
+    # outside every loop, and no standardization by a log scale at all.
+    named = Pair{String,Expr}[
+        "a named scale" => regression(:Normal, :s; before = (:(s = exp(ls)),)),
+        "a named exponential of a difference" => quote
+            a ~ Normal(0, 1)
+            k ~ Ordered(Normal(0, 2), 3)
+            s = exp(k[3] - k[1])
+            mu = a .+ k[2] .* x
+            y .~ Normal.(mu, s)
+        end]
+    for law in (:StudentT4, :Laplace, :Cauchy, :Logistic)
+        response = law === :StudentT4 ? :(StudentT.(4.0, a .+ b .* x, s)) : :($law.(a .+ b .* x, s))
+        push!(named, "a named scale of a $law law" => quote
+            a ~ Normal(0, 5)
+            b ~ Normal(0, 2)
+            ls ~ Normal(0, 1)
+            s = exp(ls)
+            y .~ $response
+        end)
+    end
+    for (label, body) in named
+        @testset "$label" begin
+            sampler, literal, u = samplers(body)
+            code = code_expr(sampler.kernel)
+            exponentials = calls_of(exp, code)
+            @test !isempty(exponentials) && all(c -> first(c) == 0, exponentials)
+            @test isempty(calls_of(DK._scaled_residual, code))
+            agrees(sampler, literal, u)
+        end
+    end
+    # A positive response reads the same reciprocal through its logarithm.
+    sampler, literal, u = samplers(regression(:LogNormal, :(exp(ls))), exp.(y))
+    parts = calls_of(DK._reciprocal_scale, code_expr(sampler.kernel))
+    @test !isempty(parts) && all(==((0, 1)), parts)
+    @test first(sampler_value_and_gradient!(sampler, similar(u), u)) ≈
+        first(sampler_value_and_gradient!(literal, similar(u), u)) rtol = 1e-13
+    # A scale that differs by row has no shared reciprocal: nothing is computed
+    # before the rows, and each row's standardization is the law's own call
+    # (made through the plate's table of operations, or written in the cell).
+    sampler, literal, u = samplers(quote
+        a ~ Normal(0, 5)
+        b ~ Normal(0, 2)
+        c ~ Normal(0, 1)
+        d ~ Normal(0, 1)
+        y .~ Normal.(a .+ b .* x, exp.(c .+ d .* z))
+    end)
+    code = code_expr(sampler.kernel)
+    @test isempty(calls_of(DK._reciprocal_scale, code))
+    @test all(c -> first(c) > 0 && last(c) == 2, calls_of(DK._scaled_residual, code))
+    @test first(sampler_value_and_gradient!(sampler, similar(u), u)) ≈
+        first(sampler_value_and_gradient!(literal, similar(u), u)) rtol = 1e-13
+end
+
+# A law's link-space input spares each row an inverse link and the logarithm
+# that undoes it. A predictor that is one value for every row has no such
+# round trip to spare, and a link-space density still exponentiates in every
+# row. The generator converts such a predictor once: the cell binds the law's
+# own parameter while the converted value is inside a window of normal
+# numbers, and the link-space input otherwise. The rule reads the predictor's
+# value, not its spelling and not the law. Three kinds of parameter keep
+# their link-space input: one of the unit interval, whose converted value has
+# lost the complement, and those of the count laws and of the laws that
+# standardize by a scale, whose densities share the per-call work themselves.
+@testset "one value for every row is converted once" begin
+    n = 9
+    x = [0.1 * (i - 5) for i in 1:n]
+    zrow = zeros(n)
+    positive = [0.4, 1.3, 0.7, 2.2, 0.9, 1.6, 0.3, 1.1, 0.8]
+    counts = [0, 2, 1, 5, 3, 0, 1, 4, 2]
+    reals = [0.4, -1.3, 0.7, 2.2, -0.9, 1.6, 0.3, -1.1, 0.0]
+    unit = [0.2, 0.6, 0.05, 0.9, 0.5, 0.35, 0.99, 0.7, 0.15]
+    backend = AutoEnzyme(; mode = Enzyme.Reverse)
+    function sampled(body, y)
+        model = ReactiveKernelsPPL.RKPPLModel(body, @__MODULE__)
+        fit = model(; x, zrow) | (; y)
+        built = build_kernel(fit)
+        u = [0.3 * cos(i) for i in 1:built.layout.total]
+        sampler = prepare_sampler(built, fit, u; backend)
+        text = string(kernel_expr(fit, built.layout))
+        # The value and the gradient at a point.
+        function at(point)
+            gradient = similar(u)
+            value = first(sampler_value_and_gradient!(sampler, gradient, collect(Float64, point)))
+            (value, gradient)
+        end
+        (; text, at, fit, built, names = coordinate_names(built.layout), u)
+    end
+    same(a, b; rtol) = isequal(a, b) || isapprox(a, b; rtol)
+    # Whether the generated program binds `law` through `port` somewhere.
+    binds(text, law, port) = occursin(Regex("\\b$law\\(;[^)]*\\b$port = "), text)
+    one(response) = quote
+        t ~ Normal(0, 1000)
+        y .~ $response
+    end
+    # law, its own port, its link-space port, the response over an argument,
+    # observations, and the Distributions.jl law at the converted value.
+    laws = [
+        (:exponential, :scale, :log_scale, a -> :(Exponential.($a)), positive, s -> D.Exponential(s)),
+        (:gamma, :scale, :log_scale, a -> :(Gamma.(2.0, $a)), positive, s -> D.Gamma(2.0, s)),
+        (:inverse_gaussian, :mu, :log_mu, a -> :(InverseGaussian.($a, 2.0)), positive,
+            s -> D.InverseGaussian(s, 2.0)),
+        (:weibull, :theta, :log_theta, a -> :(Weibull.(1.5, $a)), positive, s -> D.Weibull(1.5, s)),
+        (:negative_binomial2, :mu, :log_mu, a -> :(NegativeBinomial2.($a, 3.0)), counts,
+            s -> D.NegativeBinomial(3.0, 3.0 / (3.0 + s))),
+    ]
+    prior(t) = D.logpdf(D.Normal(0, 1000), t)
+    # The window of converted values ends at 2^±256, a link-space value of
+    # ±177.45 through the exponential.
+    edge = 256 * log(2.0)
+    @test 177 < edge < 178
+    @testset "$law" for (law, own, linked, response, y, reference) in laws
+        shared = sampled(one(response(:(exp(t)))), y)
+        rows = sampled(one(response(:(exp.(t .+ zrow)))), y)
+        # One value for every row: the law's own port in one arm, the
+        # link-space port in the other. A predictor per row: link space only.
+        @test binds(shared.text, law, own) && binds(shared.text, law, linked)
+        @test binds(rows.text, law, linked) && !binds(rows.text, law, own)
+        for t in (-3.0, 0.4, 2.5)
+            @test first(shared.at([t])) ≈ prior(t) + sum(D.logpdf.(reference(exp(t)), y)) rtol = 1e-12
+        end
+        # The value and the derivative are those a predictor per row
+        # defines: at ordinary values, on both sides of each end of the
+        # window, where the law's own density is finite and its derivative
+        # is not (-400), and where the exponential underflows or overflows.
+        for t in (-800.0, -720.0, -400.0, -178.0, -177.0, -3.0, 0.4, 2.5, 177.0, 178.0, 400.0,
+                720.0, 800.0)
+            (value, gradient), (row_value, row_gradient) = shared.at([t]), rows.at([t])
+            @test same(value, row_value; rtol = 1e-12)
+            @test same(only(gradient), only(row_gradient); rtol = 1e-9)
+        end
+        # An exponential that overflows leaves a finite density with a finite
+        # derivative wherever the link-space input has one.
+        value, gradient = shared.at([720.0])
+        @test !isfinite(value) || isfinite(only(gradient))
+        # The cell states one law in two coordinates. Its observation
+        # parameters and its predictive law are read off the link-space arm,
+        # and are those of a predictor per row.
+        observed = Base.invokelatest(prepare_query(shared.built, shared.fit, :observations), [0.4]).y
+        row_observed = Base.invokelatest(prepare_query(rows.built, rows.fit, :observations), [0.4]).y
+        @test keys(observed) == keys(row_observed)
+        @test all(all(getfield(observed, k) .≈ getfield(row_observed, k)) for k in keys(observed))
+        drawn = predictive_laws(prepare_predictive(shared.built, shared.fit), [0.4]).y
+        @test length(drawn) == length(y)
+        @test all(law -> all(D.params(law) .≈ D.params(reference(exp(0.4)))), drawn)
+        # The compiled program runs the same statements: the conversion, its
+        # window test and the zero derivative of a conversion nothing reads.
+        if rk_jax_available()
+            src = jax_source(shared.built, shared.fit)
+            for t in (0.4, 720.0)
+                value, gradient = shared.at([t])
+                compiled = rk_jax_evaluate(src, "log_density",
+                    ([t], jax_raw_data(shared.fit, src)...); grad = true, prepare = true)
+                @test same(compiled.value, value; rtol = 1e-12)
+                @test same(only(compiled.grad), only(gradient); rtol = 1e-9)
+            end
+        else
+            @test_skip rk_jax_available()
+        end
+    end
+
+    # What is one value for every row: a scalar expression, and a predictor
+    # that is only an intercept, written as a named definition.
+    difference = sampled(quote
+        t1 ~ Normal(0, 1)
+        t2 ~ Normal(0, 1)
+        y .~ Gamma.(2.0, exp(t1 - t2))
+    end, positive)
+    @test binds(difference.text, :gamma, :scale) && binds(difference.text, :gamma, :log_scale)
+    named = sampled(quote
+        t ~ Normal(0, 1)
+        eta = t
+        y .~ Gamma.(2.0, exp.(eta))
+    end, positive)
+    @test binds(named.text, :gamma, :scale) && binds(named.text, :gamma, :log_scale)
+    # A parameter beside the primary one follows the same rule.
+    shape = sampled(one(:(Weibull.(exp(t), 1.5))), positive)
+    shape_rows = sampled(one(:(Weibull.(exp.(t .+ zrow), 1.5))), positive)
+    @test binds(shape.text, :weibull, :k) && binds(shape.text, :weibull, :log_k)
+    for t in (-1.0, 0.4, 2.0)
+        @test first(shape.at([t])) ≈
+            prior(t) + sum(D.logpdf.(D.Weibull(exp(t), 1.5), positive)) rtol = 1e-12
+    end
+    for t in (-800.0, -178.0, -177.0, 0.4, 177.0, 178.0, 800.0)
+        (value, gradient), (row_value, row_gradient) = shape.at([t]), shape_rows.at([t])
+        @test same(value, row_value; rtol = 1e-12)
+        @test same(only(gradient), only(row_gradient); rtol = 1e-9)
+    end
+
+    # A parameter of the unit interval keeps its link-space input for one
+    # value as for a value per row, and with it the complement near one.
+    for (law, response, y) in (
+            (:beta, a -> :(BetaLogit.($a, 3.0)), unit),
+            (:beta_binomial, a -> :(BetaBinomial2.(5, logistic.($a), 3.0)), counts))
+        shared = sampled(one(response(:t)), y)
+        rows = sampled(one(response(:(t .+ zrow))), y)
+        @test binds(shared.text, law, :logit_mu) && !binds(shared.text, law, :mu)
+        for t in (-36.0, -20.0, 0.4, 20.0, 36.0)
+            (value, gradient), (row_value, row_gradient) = shared.at([t]), rows.at([t])
+            @test same(value, row_value; rtol = 1e-12)
+            @test same(only(gradient), only(row_gradient); rtol = 1e-9)
+        end
+    end
+
+    # The count laws had a link-space density before any other law, and the
+    # laws that standardize by a scale share one reciprocal: both keep their
+    # link-space input for one value as for a value per row.
+    poisson = sampled(one(:(Poisson.(exp(t)))), counts)
+    @test binds(poisson.text, :poisson, :log_rate) && !binds(poisson.text, :poisson, :rate)
+    bernoulli = sampled(one(:(Bernoulli.(logistic(t)))), Int.(counts .> 1))
+    @test binds(bernoulli.text, :bernoulli, :logit) && !binds(bernoulli.text, :bernoulli, :p)
+    normal = sampled(one(:(Normal.(0.2, exp(t)))), reals)
+    @test binds(normal.text, :normal, :log_scale) && !binds(normal.text, :normal, :scale)
+end
+
+# An argument written through an inverse link is an ordinary value, and the
+# value route takes any expression Julia evaluates. The predictor lowering
+# takes fewer: a composition admits dotted operators only, so Julia's own
+# sum of two vectors is refused there. Such a spelling keeps the value route
+# it had before a link coordinate existed, with the same density as its
+# dotted twin, and nothing of the refused attempt reaches its plan.
+@testset "an argument the predictor lowering refuses keeps its value route" begin
+    x = [-0.4, 0.3, 1.1, -0.9, 0.2, 0.7, -1.3]
+    z = [0.5, -1.2, 0.3, 0.8, -0.1, 1.4, 0.0]
+    y = [-0.2, 0.7, 0.9, -1.5, 0.4, 0.1, -0.6]
+    data = (; x, z, y)
+    lowered(scale) = lower_rkppl(quote
+        a ~ Normal(0, 1)
+        c ~ Normal(0, 1)
+        d ~ Normal(0, 1)
+        y .~ Normal.(a .+ 0.5 .* x, $scale)
+    end, data; conditioned = (:y,))
+    undotted = lowered(:(exp.(c .* z + d .* x)))
+    dotted = lowered(:(exp.(c .* z .+ d .* x)))
+    linked = only(dotted.responses).scale
+    @test linked isa ScalePredictorRef && linked.link == ReactiveKernelsPPL.LogLink
+    @test only(undotted.responses).scale isa Symbol
+    @test Set(p.name for p in undotted.predictors) ==
+        setdiff(Set(p.name for p in dotted.predictors), [linked.predictor])
+    backend = AutoEnzyme(; mode = Enzyme.Reverse)
+    results = map((undotted, dotted)) do plan
+        bound = bind_data(plan, data)
+        built = build_kernel(bound)
+        names = coordinate_names(built.layout)
+        @test Set(names) == Set([:a, :c, :d])
+        u = [0.3, -0.2, 0.45][indexin(names, [:a, :c, :d])]
+        sampler = prepare_sampler(built, bound, u; backend)
+        value, g = sampler_value_and_gradient!(sampler, similar(u), u)
+        value, g[indexin([:a, :c, :d], names)]
+    end
+    a, c, d = 0.3, -0.2, 0.45
+    expected = sum(D.logpdf.(D.Normal(0, 1), (a, c, d))) +
+        sum(D.logpdf.(D.Normal.(a .+ 0.5 .* x, exp.(c .* z .+ d .* x)), y))
+    for (value, g) in results
+        @test value ≈ expected rtol = 1e-13
+        @test g ≈ results[2][2] rtol = 1e-11
+    end
+end
+
+@kernel authored_spread(scale::Float64, location::Float64) = begin
+    width_coordinate::Float64 = log(scale)
+    logpdf(y::Float64)::Float64 =
+        -log(2) - width_coordinate - abs(y - location) * exp(-width_coordinate)
+end
+
+@testset "an authored law names its own linked scale" begin
+    model = ReactiveKernelsPPL.RKPPLModel(quote
+        a ~ Normal(0, 1)
+        y .~ authored_spread.(exp.(a .+ x), 0.0)
+    end, @__MODULE__)
+    x, y = [-0.4, 0.3], [-0.2, 0.7]
+    fit = model(; x) | (; y)
+    built = build_kernel(fit)
+    @test occursin("width_coordinate =", string(kernel_expr(fit, built.layout)))
+    u = [0.1]
+    sampler = prepare_sampler(built, fit, u; backend = AutoEnzyme(; mode = Enzyme.Reverse))
+    value, grad = sampler_value_and_gradient!(sampler, similar(u), u)
+    scales = exp.(only(u) .+ x)
+    @test value ≈ D.logpdf(D.Normal(), only(u)) + sum(D.logpdf.(D.Laplace.(0.0, scales), y))
+    @test only(grad) ≈ -only(u) - length(y) + sum(abs.(y) ./ scales)
+    @test Base.invokelatest(prepare_query(built, fit, :observations), u).y.scale ≈ scales
+end
+
+@testset "NB1 uses the supplied shape coordinate" begin
+    for (given, other) in ((:log_r, :r), (:r, :log_r))
+        spec = extract(DK.negative_binomial; have = (given, :p, :observed), want = :logpdf)
+        selected = plan(spec)
+        @test !haskey(selected.producer, canon_id(selected.graph, spec.ports[other].id))
+    end
+    lp = prepare(extract(DK.negative_binomial; have = (:log_r, :p, :observed), want = :logpdf))
+    log_r, p = 40.0, prevfloat(1.0)
+    # For one count the rising factorial is exactly r, even when r + 1 rounds to r.
+    expected = log_r + exp(log_r) * log(p) + log1p(-p)
+    @test lp(log_r, p, 1) ≈ expected
+    # At this shape, subtracting log-gammas loses the entire count term.
+    n = 71
+    value, slope = setprecision(BigFloat, 256) do
+        shape, prob = exp(BigFloat(log_r)), BigFloat(p)
+        mass = sum(j -> log(shape + j) - log(j + 1 + zero(shape)), 0:n-1)
+        derivative = sum(j -> shape / (shape + j), 0:n-1)
+        Float64(mass + shape * log(prob) + n * log1p(-prob)), Float64(derivative + shape * log(prob))
+    end
+    @test lp(log_r, p, n) ≈ value
+    @test only(only(Enzyme.autodiff(Enzyme.Reverse, t -> lp(t, p, n),
+        Enzyme.Active, Enzyme.Active(log_r)))) ≈ slope
+    @test lp(1e308, 0.5, 2) == -Inf
+end
+
+@testset "complementary log-log probabilities retain small event masses" begin
+    for t in (-800.0, 800.0)
+        linked_check(:(Bernoulli.(cexpexp.(a .+ x))), Bool[true], t,
+            (a, y) -> log(-expm1(-exp(a))))
+    end
+    linked_check(:(Bernoulli.(cexpexp.(a .+ x))), Bool[false], 4.0, (a, y) -> -exp(a))
+    eta = -45.0
+    linked_check(:(Bernoulli.(cexpexp.(a .+ x))), Bool[true], eta,
+        (t, y) -> log(-expm1(-exp(t))))
+    for t in (eta, -800.0, 4.0)
+        linked_check(:(Binomial.(5, cexpexp.(a .+ x))), [1], t,
+            (t, y) -> log(big(5)) + log(-expm1(-exp(t))) - 4exp(t))
+    end
+    linked_check(:(Binomial.(5, cexpexp.(a .+ x))), [5], 800.0,
+        (t, y) -> 5log(-expm1(-exp(t))))
+
+    # The log probability can round to zero before its slope does.
+    target = prepare(extract(DK.bernoulli; have = (:cloglog, :observed), want = :logpdf))
+    t = log(746.0)
+    slope = first(only(Enzyme.autodiff(Enzyme.Reverse, target, Enzyme.Active,
+        Enzyme.Active(t), Enzyme.Const(true))))
+    x = exp(BigFloat(t))
+    expected = Float64(x / expm1(x))
+    @test expected > 0
+    @test abs(slope - expected) <= nextfloat(0.0)
+end
+
+@testset "the observation derivative at zero uses the supplied scale" begin
+    for (graph, have, extra) in ((DK.exponential, (:x, :log_scale), ()),
+            (DK.gamma, (:x, :log_mu, :shape), (1.0,)))
+        density = prepare(extract(graph; have, want = :logpdf))
+        for t in (0.7, -800.0)
+            @test density(0.0, t, extra...) ≈ -t
+            dx, dt = only(Enzyme.autodiff(Enzyme.Reverse, density, Enzyme.Active,
+                Enzyme.Active(0.0), Enzyme.Active(t), map(Enzyme.Const, extra)...))[1:2]
+            @test dx ≈ -exp(-t)
+            @test dt ≈ -1.0
+        end
+    end
+end
+
+@testset "JAX retains the scale gradient at a zero observation" begin
+    if rk_jax_available()
+        for (graph, have, args) in ((DK.exponential, (:log_scale, :x), (-800.0, 0.0)),
+                (DK.gamma, (:log_mu, :x, :shape), (-800.0, 0.0, 1.0)))
+            src = jax_source(graph.logpdf; have, want = :logpdf)
+            result = rk_jax_evaluate(src, :kernel, args; grad = true)
+            @test result.value == 800.0
+            @test result.grad == -1.0
+        end
+    else
+        @test_skip rk_jax_available()
+    end
+end
+
+@testset "logit mean and its complement both reach the shape graph" begin
+    function shapes(t)
+        p, q = inv(1 + exp(-t)), inv(1 + exp(t))
+        3p, 3q
+    end
+    for eta in (-800.0, -45.0, 45.0, 800.0)
+        linked_check(:(BetaLogit.(a .+ x, 3.0)), [0.3], eta,
+            (t, y) -> D.logpdf(D.Beta(shapes(t)...), BigFloat(y)))
+        for (n, counts) in ((0, [0]), (5, [0, 2, 5]))
+            linked_check(:(BetaBinomial2.($n, logistic.(a .+ x), 3.0)), counts, eta,
+                (t, y) -> begin
+                    a, b = shapes(t)
+                    log(big(binomial(n, y))) + logbeta(a + y, b + (n - y)) - logbeta(a, b)
+                end)
+        end
+    end
+end
+
+@testset "a symmetric logit keeps its slope at subnormal concentration" begin
+    precision = 2e-308
+    beta_density = prepare(extract(DK.beta; have = (:logit_mu, :precision, :x), want = :logpdf))
+    dbeta = first(only(Enzyme.autodiff(Enzyme.Reverse, beta_density, Enzyme.Active,
+        Enzyme.Active(0.0), Enzyme.Const(precision), Enzyme.Const(0.5))))
+    @test dbeta ≈ 0.0 atol = eps()
+
+    count_mass = prepare(extract(DK.beta_binomial;
+        have = (:logit_mu, :precision, :n, :observed), want = :logpdf))
+    dlogit, dprecision = only(Enzyme.autodiff(Enzyme.Reverse, count_mass, Enzyme.Active,
+        Enzyme.Active(0.0), Enzyme.Active(precision), Enzyme.Const(5), Enzyme.Const(5)))[1:2]
+    @test count_mass(0.0, precision, 5, 5) ≈ -log(2.0)
+    @test dlogit ≈ 0.5
+    @test dprecision ≈ -sum(inv, 1:4) / 2
+end
+
+@testset "prediction reconstructs natural law parameters from a linked mean" begin
+    source = quote
+        a ~ Normal(0.0, 1.0)
+        y .~ Gamma.(2.0, exp.(a .+ x) ./ 2.0)
+    end
+    data = (; x = [-0.5, 0.5], y = [0.3, 0.9])
+    bound = bind_data(lower_rkppl(source, data; conditioned = (:y,)), data)
+    built = build_kernel(bound)
+    predicted = predictive_laws(prepare_predictive(built, bound), [0.25]).y
+    for (law, x) in zip(predicted, data.x)
+        @test D.shape(law) == 2.0
+        @test D.scale(law) ≈ exp(0.25 + x) / 2
+    end
+end
+
+end
