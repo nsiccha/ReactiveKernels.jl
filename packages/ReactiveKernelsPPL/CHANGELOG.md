@@ -16,6 +16,41 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.1.257
+
+Requires ReactiveKernels 0.1.371 and ReactiveKernelsDistributionKernels
+0.1.18.
+
+- An inverse link written in a parameter slot reaches the law in the
+  coordinate the law declares for it, through one mechanism for every law and
+  slot: the mean, scale, shape or precision of `Gamma`, `Weibull`, both
+  negative binomials, `Exponential`, `InverseGaussian`, `Beta`, the
+  beta-binomial and the location-scale laws, as it already did for `Poisson`,
+  `Bernoulli` and `Binomial`. A parameter that differs by row is then spared
+  the inverse link and the logarithm that undid it. `y .~ Gamma.(alpha,
+  exp.(eta))` is accepted, with the scale in its log coordinate. A linked
+  argument that the predictor lowering cannot read keeps its value route, so
+  no spelling is refused for having an inverse link around it.
+- A linked parameter that is one value for every row costs one inverse link
+  per call, as before. For `Normal`, `StudentT`, `Laplace`, `Cauchy`,
+  `Logistic` and `LogNormal` the rows share one reciprocal scale. A positive
+  parameter of another law (a sampled scalar under `exp`, a scalar
+  expression, an intercept-only predictor) is converted once per call while
+  the converted value lies between 2^-256 and 2^256, and is passed in link
+  space outside that range, where the converted value would lose the density
+  or its derivative.
+- A definition the model names is read by its name. For `sd = exp.(eta)`
+  followed by `y .~ Normal.(mu, sd)` the law reads `sd`, as before; only an
+  inverse link written in the slot itself is passed in link space.
+- A broadcast regression over a design matrix with a separate intercept,
+  `y .~ Normal.(a .+ X * beta, sigma)`, keeps its bound least-squares
+  statistics.
+- A negative-binomial response given its shape and probability uses the
+  rising factorial for small counts.
+- An unweighted `LogNormal` response without censoring or truncation
+  evaluates the part of its density that reads only the observations once at
+  binding, as the count responses do.
+
 ## 0.1.256
 
 `prepare_partition` of a partitioned `jax_source` module runs each event's

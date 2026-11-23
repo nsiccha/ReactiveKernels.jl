@@ -16,6 +16,81 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.371
+
+- A plate reduced by an additive fold is evaluated through the summed-plate
+  passes in more spellings than `sum(p)`: `sum(p; init = 0.0)`,
+  `sum(identity, p)`, `reduce(+, p)`, `mean(p)`, `dot(w, p)` with a dense
+  array of `Float32` or `Float64` weights, `logsumexp(p)`, a sum over a
+  matrix of cells and a sum of nested row sums. The cells are not
+  materialized. With bound operands identical cells are grouped and counted,
+  and `mean` divides by the original number of cells. Two selected totals of
+  one plate are computed in one traversal. A streamed `logsumexp` carries the
+  maximum and the remaining exponential mass, so tied cells keep their weights
+  in the derivative, and a cell of zero mass leaves both unchanged.
+  `foldl`, `reduce` with another operator, `sum(abs2, p)`, `prod`, `maximum`,
+  a seed of another type than the cells (`init = 0` over `Float64` cells),
+  `dot` with integer, complex or non-dense weights and a requested pointwise
+  output keep the authored reduction over the materialized cells.
+- The summed-plate factor pass decides a guard on shared values once per call
+  wherever the cell writes it: inside an expression as before, as a statement
+  of its own (`scale = s == 0 && x == mu ? 1.0 : s`) and as an eager `ifelse`
+  with one shared operand. It reads `abs2(z)` and `z * z` as the square
+  `z^2`, so a shared scale leaves the sum in those spellings too. A shared
+  condition is assumed only where every cell evaluates it. One written in a
+  branch arm or behind another short-circuit operand was evaluated once
+  before the loop: `xi > mu && (sqrt(s) > 1 && xi < 3)` raised `DomainError`
+  for a negative `s` when no cell exceeded `mu`.
+- A function can declare the part of its work that only some of its arguments
+  decide. In a plate whose cells all pass the same operands there, that part
+  is computed once before the cells, and a summed plate takes it out of the
+  sum where the call is a product with it. A call whose operands differ by
+  cell, one in a lazy branch of the cell and one outside a plate run as
+  written. A factor that the factor pass writes back into a cell with two
+  parts is computed once and used only while it is a normal number; the
+  plate's own loop runs otherwise. A LogNormal plate of two rows at their
+  location with a scale of 1e-160 returned `NaN`.
+- A difference of log-gammas whose arguments differ by a small whole count,
+  `loggamma(a + m) - loggamma(a)`, is evaluated as the logarithm of a rising
+  factorial where that is faster for both the value and its derivative
+  (shapes below 256; `Float64` counts through 32, `Float32` through 8, or 16
+  when the shifted shape fits the longer product), also inside a branch arm
+  that binding compiles. For shapes of at least 256 the difference and the shared rising
+  factorial stay accurate where the two log-gammas cancel: at shape 2^60 the
+  subtraction returns zero for a count of one, and the new value agrees with
+  a 256-bit reference to 2e-15.
+- `ReactiveKernels.kernel_input_port(object, output, operation)` returns the
+  owner port from which a pure unary call to `operation` produces `output`,
+  or `nothing`. The operation is matched by identity, in graph order, also on
+  a specialized kernel object. A law states a link-space input as such a
+  recipe.
+- `ReactiveKernels.@additive_endpoints total (live, offset) (fixed_input, ...)
+  @kernel definition` exposes two scalar projections of a kernel's `total`
+  endpoint: `offset` holds the additive terms that read only the listed
+  inputs, `live` the others. A law derives its `logkernel` and
+  `lognormalizer` from its authored `logpdf` this way.
+- `rk_expm1(x)` computes `exp(x) - 1` and shares one exponential between the
+  value and the reverse derivative.
+- In a plate branch that binding selects, a costly computation whose inputs
+  are all written literals is prepared once, as work over bound data already
+  was. A Student-t cell with written degrees of freedom and scale no longer
+  evaluates its normalizer on every call.
+- A bound Gaussian location can combine several coefficients gathered through
+  one index with shared scalar or matrix coefficients. A shared scalar can be
+  a fixed position of a live vector (`beta[1]`) or an element of a written
+  tuple. Binding uses the rows when a group's local design loses rank or the
+  local columns already explain a shared column.
+- Planning prunes a recipe route when an alternative already has every input
+  it needs, and bounds the work of comparing competing routes. The chosen
+  plans are unchanged.
+- With MutatingFunctions loaded, a prepared `cholesky` of a strided
+  `Hermitian` matrix, real or complex, reuses its factor storage, as a
+  `Symmetric` input did.
+- `js_source` iterates plates over homogeneous tuple axes with the broadcast
+  rules of native plates, applies the shared scalar rewrites to authored
+  recipes, and keeps each prepared kernel's rewrite setting. `jax_source`
+  applies those rewrites inside spliced endpoint calls.
+
 ## 0.1.370
 
 - A program that a package image compiled is reused at run time when the
