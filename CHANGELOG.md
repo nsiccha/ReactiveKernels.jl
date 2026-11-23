@@ -42,9 +42,11 @@ are recorded in the git history only.
   before the loop: `xi > mu && (sqrt(s) > 1 && xi < 3)` raised `DomainError`
   for a negative `s` when no cell exceeded `mu`.
 - A function can declare the part of its work that only some of its arguments
-  decide. In a plate whose cells all pass the same operands there, that part
-  is computed once before the cells, and a summed plate takes it out of the
-  sum where the call is a product with it. A call whose operands differ by
+  decide, through a method of the internal `ReactiveKernels._rk_shared_part`;
+  the laws that standardize by a log scale declare their reciprocal scale
+  this way. In a plate whose cells all pass the same operands there, that
+  part is computed once before the cells, and a summed plate takes it out of
+  the sum where the call is a product with it. A call whose operands differ by
   cell, one in a lazy branch of the cell and one outside a plate run as
   written. A factor that the factor pass writes back into a cell with two
   parts is computed once and used only while it is a normal number; the

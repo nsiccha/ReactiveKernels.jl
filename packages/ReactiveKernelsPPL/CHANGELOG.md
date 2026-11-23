@@ -23,25 +23,33 @@ Requires ReactiveKernels 0.1.371 and ReactiveKernelsDistributionKernels
 
 - An inverse link written in a parameter slot reaches the law in the
   coordinate the law declares for it, through one mechanism for every law and
-  slot: the mean, scale, shape or precision of `Gamma`, `Weibull`, both
-  negative binomials, `Exponential`, `InverseGaussian`, `Beta`, the
-  beta-binomial and the location-scale laws, as it already did for `Poisson`,
-  `Bernoulli` and `Binomial`. A parameter that differs by row is then spared
-  the inverse link and the logarithm that undid it. `y .~ Gamma.(alpha,
-  exp.(eta))` is accepted, with the scale in its log coordinate. A linked
-  argument that the predictor lowering cannot read keeps its value route, so
-  no spelling is refused for having an inverse link around it.
-- A linked parameter that is one value for every row costs one inverse link
-  per call, as before. For `Normal`, `StudentT`, `Laplace`, `Cauchy`,
-  `Logistic` and `LogNormal` the rows share one reciprocal scale. A positive
-  parameter of another law (a sampled scalar under `exp`, a scalar
+  slot. New are the mean of `Gamma` (in `exp.(eta) ./ alpha`),
+  `NegativeBinomial2`, `InverseGaussian`, `Beta` and the beta-binomial, the
+  scale of `Gamma`, `Exponential` and the location-scale laws, the shape of
+  `Weibull`, the `r` of `NegativeBinomial`, and a Bernoulli or Binomial
+  probability under `cexpexp`. `Poisson`, `Bernoulli`, `Binomial`, the
+  Weibull scale and the zero-inflated forms already did. A parameter that
+  differs by row is then spared the inverse link and the logarithm that undid
+  it: `y .~ Gamma.(alpha, exp.(eta))`, which was evaluated at the converted
+  scale, now passes the scale in its log coordinate. A slot for which the law
+  declares no coordinate (a Gamma shape, a precision, Student-t `nu`) is
+  converted as before, and a link written in a slot whose argument the
+  predictor lowering cannot read keeps its value route.
+- A positive linked parameter that is one value for every row costs one
+  inverse link per call, as before. For `Normal`, `StudentT`, `Laplace`,
+  `Cauchy`, `Logistic` and `LogNormal` the rows share one reciprocal scale. A
+  positive parameter of another law (a sampled scalar under `exp`, a scalar
   expression, an intercept-only predictor) is converted once per call while
   the converted value lies between 2^-256 and 2^256, and is passed in link
   space outside that range, where the converted value would lose the density
-  or its derivative.
-- A definition the model names is read by its name. For `sd = exp.(eta)`
-  followed by `y .~ Normal.(mu, sd)` the law reads `sd`, as before; only an
-  inverse link written in the slot itself is passed in link space.
+  or its derivative. A Beta or beta-binomial mean that is one value for every
+  row is not converted, because a converted probability has lost its
+  complement; it is evaluated in link space in every row.
+- In a slot beside a law's first, a definition the model names is read by its
+  name: for `sd = exp.(eta)` followed by `y .~ Normal.(mu, sd)` the law reads
+  `sd`, as before, and only an inverse link written in that slot is passed in
+  link space. A named inverse link in a law's first slot keeps the link-space
+  likelihood, as before.
 - A broadcast regression over a design matrix with a separate intercept,
   `y .~ Normal.(a .+ X * beta, sigma)`, keeps its bound least-squares
   statistics.

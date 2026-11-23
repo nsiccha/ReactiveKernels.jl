@@ -6,15 +6,17 @@ Requires ReactiveKernels 0.1.371.
 
 - More laws take a parameter in link space, each as a recipe from a named
   port that `ReactiveKernels.kernel_input_port` finds: `gamma` gains `log_mu`
-  and `log_scale`; `weibull` `log_k`; `negative_binomial2` and
-  `inverse_gaussian` `log_mu`; `negative_binomial` `log_r`; `beta` and
-  `beta_binomial` `logit_mu`; `bernoulli` and `binomial` `cloglog`. The ports
-  that existed (`log_rate`, `log_theta`, `logit`, the `log_scale` of the
-  location-scale laws and of `exponential`) are unchanged.
-- A location-scale law given `log_scale` standardizes with it directly and no
-  longer computes `scale`. Observations in a plate that share the log scale
-  share one reciprocal scale. `inverse_gaussian` states one density per
-  coordinate, so a supplied `mu` no longer pays for the `log_mu` form.
+  and `log_scale`, with `mu` as a parameter of its own; `weibull` `log_k`;
+  `negative_binomial2` and `inverse_gaussian` `log_mu`; `negative_binomial`
+  `log_r`; `beta` and `beta_binomial` `logit_mu`, with `mu` and `precision`;
+  `bernoulli` and `binomial` `cloglog`. No port or endpoint is removed.
+- A location-scale law given `log_scale` standardizes as `(x - location) *
+  exp(-log_scale)` and no longer computes `scale`; values can differ from the
+  division in the last places, and a log scale whose exponential overflows or
+  underflows still gives the law's value. Observations in a plate that share
+  the log scale share one reciprocal scale. `bernoulli`, `binomial` and the
+  zero-inflated binomials derive `p` from a supplied `logit` with
+  `LogExpFunctions.logistic`.
 - `lognormal` gains the endpoints `logkernel` and `lognormalizer`. It,
   `poisson`, `binomial` and `negative_binomial2` derive both from their
   authored `logpdf` with `ReactiveKernels.@additive_endpoints` instead of
