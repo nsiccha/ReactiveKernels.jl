@@ -5,8 +5,8 @@
 Requires ReactiveKernels 0.1.371.
 
 - More laws take a parameter in link space, each as a recipe from a named
-  port that `ReactiveKernels.kernel_input_port` finds: `gamma` gains `log_mu`,
-  `log_scale` and `log_shape`; `weibull` `log_k`; `negative_binomial2` and
+  port that `ReactiveKernels.kernel_input_port` finds: `gamma` gains `log_mu`
+  and `log_scale`; `weibull` `log_k`; `negative_binomial2` and
   `inverse_gaussian` `log_mu`; `negative_binomial` `log_r`; `beta` and
   `beta_binomial` `logit_mu`; `bernoulli` and `binomial` `cloglog`. The ports
   that existed (`log_rate`, `log_theta`, `logit`, the `log_scale` of the
