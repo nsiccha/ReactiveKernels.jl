@@ -1490,13 +1490,10 @@ end
     end
 end
 
-# The Normal law reads the log scale of a scale written through `exp` in its
-# slot, so both backends keep the density where constructing the scale would
-# overflow. A scale the model names is read by its name: the native program
-# still keeps the tail through its stable division by an exponential, and the
-# JAX source constructs the scale and returns -Inf there, as it does on
-# canonical. That disagreement ends when a named definition takes link space
-# too (ReactiveKernels:demech row `0s3zork`).
+# The Normal law reads the log scale of a scale written through `exp`, so both
+# backends keep the density where constructing the scale would overflow. That
+# holds for the link written in the slot and for a scale the model names,
+# which is split into its argument and the link.
 @testset "jax_source(built, plan): an exponential scale in the Normal tail" begin
     inline = @rkppl begin
         a ~ Normal(0, 1)
@@ -1509,9 +1506,9 @@ end
     end
     # The sum of squared standardized observations rounds to zero.
     expected = -1.5 * log(2pi) - 800.0^2 / 2 - 2 * 800.0
-    for (model, linked) in ((inline, true), (named, false))
+    for model in (inline, named)
         plan = model() | (; y = [0.1, -0.3])
-        @test (only(plan.responses).scale isa ReactiveKernelsPPL.ScalePredictorRef) == linked
+        @test only(plan.responses).scale isa ReactiveKernelsPPL.ScalePredictorRef
         built = build_kernel(plan)
         src = jax_source(built, plan)
         query = prepare_query(built, plan, :sampler)
@@ -1523,13 +1520,8 @@ end
             @test r.grad ≈ rk_fd_gradient(query, [1.0]) rtol = 1e-6
             r = rk_jax_evaluate(src, "log_density", ([800.0], jax_raw_data(plan, src)...);
                                 grad = true, prepare = true)
-            if linked
-                @test r.value ≈ expected rtol = 1e-12
-                @test only(r.grad) ≈ -802.0 rtol = 1e-12
-            else
-                @test_broken r.value ≈ expected rtol = 1e-12
-                @test_broken only(r.grad) ≈ -802.0 rtol = 1e-12
-            end
+            @test r.value ≈ expected rtol = 1e-12
+            @test only(r.grad) ≈ -802.0 rtol = 1e-12
         end
     end
 end
