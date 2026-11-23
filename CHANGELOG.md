@@ -40,6 +40,11 @@ are recorded in the git history only.
   branch arm or behind another short-circuit operand was evaluated once
   before the loop: `xi > mu && (sqrt(s) > 1 && xi < 3)` raised `DomainError`
   for a negative `s` when no cell exceeded `mu`.
+- A summed plate over bound rows that repeat runs its softplus cell as vector
+  code, as the same plate without repeats has since 0.1.372. Before, the cell
+  multiplied by its row count stayed scalar, so 2,000 rows that occur twice
+  cost more than 2,000 distinct rows (8.1 against 5.7 µs for a logistic
+  likelihood); they now cost 2.7 µs.
 - A Hessian-vector product or third-order derivative of a kernel whose summed
   plate takes the generated one-pass reverse no longer writes outside its
   buffers. Before, the first in-place product (`ad_gradient_and_hvp!`) after

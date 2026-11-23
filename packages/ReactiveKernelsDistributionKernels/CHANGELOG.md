@@ -20,6 +20,10 @@ Requires ReactiveKernels 0.1.373.
   the log scale share one reciprocal scale. `bernoulli`, `binomial` and the
   zero-inflated binomials derive `p` from a supplied `logit` with
   `LogExpFunctions.logistic`.
+- A law given a parameter and that parameter's logarithm together reads both,
+  as in 0.1.17 (Normal, Cauchy, Laplace, Logistic, Student-t, LogNormal,
+  Exponential, Gamma with a rate): the route of the log coordinate states its
+  cost, so it is taken only where the logarithm is supplied alone.
 - `lognormal` gains the endpoints `logkernel` and `lognormalizer`. It,
   `poisson`, `binomial` and `negative_binomial2` derive both from their
   authored `logpdf` with `ReactiveKernels.@additive_endpoints` instead of
