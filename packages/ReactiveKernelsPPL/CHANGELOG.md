@@ -67,11 +67,13 @@ Requires ReactiveKernels 0.1.371 and ReactiveKernelsDistributionKernels
 - A negative-binomial response given its shape and probability uses the
   rising factorial for small counts.
 - A Binomial regression with a logit link emits its summed plate beside the
-  whole-vector formula. Binding takes the weighted sum when rows repeat and
-  the formula otherwise, and one prepared program serves both. A probit
-  inverse link (a response without a probit coordinate, an auxiliary
-  parameter) and a negated coefficient vector no longer allocate a row-sized
-  array per gradient call.
+  whole-vector formula. Binding takes the sum when it weighted that plate by
+  row multiplicity and the formula otherwise. One built model serves a
+  rebinding from repeated to distinct rows and back, and bindings that choose
+  alike share their compiled program. A probit inverse link (a response
+  without a probit coordinate, an auxiliary parameter) no longer allocates a
+  row-sized array per gradient call, and a negated coefficient vector no
+  longer allocates a copy of itself.
 - An unweighted `LogNormal` response without censoring or truncation
   evaluates the part of its density that reads only the observations once at
   binding, as the count responses do.
