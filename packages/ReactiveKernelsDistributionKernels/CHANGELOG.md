@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.1.18
+
+Requires ReactiveKernels 0.1.371.
+
+- More laws take a parameter in link space, each as a recipe from a named
+  port that `ReactiveKernels.kernel_input_port` finds: `gamma` gains `log_mu`
+  and `log_scale`, with `mu` as a parameter of its own; `weibull` `log_k`;
+  `negative_binomial2` and `inverse_gaussian` `log_mu`; `negative_binomial`
+  `log_r`; `beta` and `beta_binomial` `logit_mu`, with `mu` and `precision`;
+  `bernoulli` and `binomial` `cloglog`. No port or endpoint is removed.
+- A location-scale law given `log_scale` standardizes as `(x - location) *
+  exp(-log_scale)` and no longer computes `scale`; values can differ from the
+  division in the last places, and a log scale whose exponential overflows or
+  underflows still gives the law's value. Observations in a plate that share
+  the log scale share one reciprocal scale. `bernoulli`, `binomial` and the
+  zero-inflated binomials derive `p` from a supplied `logit` with
+  `LogExpFunctions.logistic`.
+- `lognormal` gains the endpoints `logkernel` and `lognormalizer`. It,
+  `poisson`, `binomial` and `negative_binomial2` derive both from their
+  authored `logpdf` with `ReactiveKernels.@additive_endpoints` instead of
+  writing them beside it.
+- The beta-binomial and negative-binomial laws use the shared rising
+  factorial, which stays accurate for long counts and large shapes.
+
 ## 0.1.17
 
 - **Breaking:** the fused whole-vector GLM objects `normal_id_glm`,
