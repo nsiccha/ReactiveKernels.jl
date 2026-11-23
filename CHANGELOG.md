@@ -40,6 +40,14 @@ are recorded in the git history only.
   branch arm or behind another short-circuit operand was evaluated once
   before the loop: `xi > mu && (sqrt(s) > 1 && xi < 3)` raised `DomainError`
   for a negative `s` when no cell exceeded `mu`.
+- `prepare_ad` holds an input constant unless the active inputs determine it:
+  a parameter of a law can be differentiated with the observations held
+  constant, and one natural parameter beside the other (a Beta law's `a`
+  beside `b`, a Gamma law's shape beside its rate). Before, an input that
+  was merely reachable from an active one through the law's recipes was
+  refused (`inactive HAVE port … is transitively downstream of active
+  port …`). A parameter beside its own logarithm is still refused, because
+  either determines the other.
 - A summed plate over bound rows that repeat runs its softplus cell as vector
   code, as the same plate without repeats has since 0.1.372. Before, the cell
   multiplied by its row count stayed scalar, so 2,000 rows that occur twice
