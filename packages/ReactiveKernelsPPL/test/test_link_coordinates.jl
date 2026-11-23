@@ -94,7 +94,9 @@ end
             bound = bind_data(lower_rkppl(source, data; conditioned = (:y,)), data)
             built = build_kernel(bound)
             code = string(kernel_expr(bound, built.layout))
-            @test occursin(Regex(lowercase(String(head)) * "\\(;[^)]*log_scale"), code)
+            # Written in the slot, the scale reaches the law as its log scale;
+            # a definition the model names is read by its name.
+            @test occursin(Regex(lowercase(String(head)) * "\\(;[^)]*log_scale"), code) == !named
             u = [0.2]
             q = prepare_sampler(built, bound, u; backend = AutoEnzyme(; mode = Enzyme.Reverse))
             v, g = sampler_value_and_gradient!(q, similar(u), u)
@@ -137,11 +139,14 @@ function calls_of(f, ast)
     found
 end
 
-# One scale for every row, written through `exp`, reaches the law as its log
-# scale. Whatever the spelling and the law, the rows share one reciprocal
-# scale: the prepared program computes it outside every loop, and no loop calls
-# the standardization that would exponentiate again. The literal program
-# (`simplify = false`), which does, is the reference for values and gradients.
+# One scale for every row, written through `exp`, costs one exponential per
+# call whatever the spelling and the law. Written in the slot, it reaches the
+# law as its log scale, and the rows share one reciprocal scale: the prepared
+# program computes it outside every loop, and no loop calls the
+# standardization that would exponentiate again. Under a name it is a
+# definition the law reads by that name, computed once before the rows. The
+# literal program (`simplify = false`) is the reference for values and
+# gradients.
 @testset "rows that share a scale written through exp share one exponential" begin
     x = [-0.4, 0.3, 1.1, -0.9, 0.2, 0.7, -1.3]
     z = [0.5, -1.2, 0.3, 0.8, -0.1, 1.4, 0.0]
@@ -159,25 +164,29 @@ end
         :(a ~ Normal(0, 5)), :(b ~ Normal(0, 2)), :(ls ~ Normal(0, 1)), before...,
         :(y .~ $law.(a .+ b .* x, $scale)))
     spellings = Pair{String,Expr}[
-        "a named scale" => regression(:Normal, :s; before = (:(s = exp(ls)),)),
         "an inline scale" => regression(:Normal, :(exp(ls))),
         "a scaled exponent" => regression(:Normal, :(exp(-0.5 * ls))),
         "the exponential of a difference" => quote
             a ~ Normal(0, 1)
             k ~ Ordered(Normal(0, 2), 3)
-            s = exp(k[3] - k[1])
             mu = a .+ k[2] .* x
-            y .~ Normal.(mu, s)
+            y .~ Normal.(mu, exp(k[3] - k[1]))
         end,
         "a Student-t law" => quote
             a ~ Normal(0, 5)
             b ~ Normal(0, 2)
             ls ~ Normal(0, 1)
-            s = exp(ls)
-            y .~ StudentT.(4.0, a .+ b .* x, s)
+            y .~ StudentT.(4.0, a .+ b .* x, exp(ls))
         end]
     for law in (:Laplace, :Cauchy, :Logistic)
-        push!(spellings, "a $law law" => regression(law, :s; before = (:(s = exp(ls)),)))
+        push!(spellings, "a $law law" => regression(law, :(exp(ls))))
+    end
+    agrees(sampler, literal, u) = for point in (u, zero(u), -2 .* u)
+        g, gl = similar(point), similar(point)
+        v = first(sampler_value_and_gradient!(sampler, g, point))
+        vl = first(sampler_value_and_gradient!(literal, gl, point))
+        @test v ≈ vl rtol = 1e-13
+        @test g ≈ gl rtol = 1e-11 atol = 1e-11
     end
     for (label, body) in spellings
         @testset "$label" begin
@@ -188,13 +197,38 @@ end
             @test all(c -> first(c) > 0 && last(c) == 3, calls_of(DK._scaled_residual, code))
             written = calls_of(DK._scaled_residual, code_expr(literal.kernel))
             @test !isempty(written) && all(c -> first(c) > 0 && last(c) == 2, written)
-            for point in (u, zero(u), -2 .* u)
-                g, gl = similar(point), similar(point)
-                v = first(sampler_value_and_gradient!(sampler, g, point))
-                vl = first(sampler_value_and_gradient!(literal, gl, point))
-                @test v ≈ vl rtol = 1e-13
-                @test g ≈ gl rtol = 1e-11 atol = 1e-11
-            end
+            agrees(sampler, literal, u)
+        end
+    end
+    # Under a name the scale is a definition the law reads: one exponential
+    # outside every loop, and no standardization by a log scale at all.
+    named = Pair{String,Expr}[
+        "a named scale" => regression(:Normal, :s; before = (:(s = exp(ls)),)),
+        "a named exponential of a difference" => quote
+            a ~ Normal(0, 1)
+            k ~ Ordered(Normal(0, 2), 3)
+            s = exp(k[3] - k[1])
+            mu = a .+ k[2] .* x
+            y .~ Normal.(mu, s)
+        end]
+    for law in (:StudentT4, :Laplace, :Cauchy, :Logistic)
+        response = law === :StudentT4 ? :(StudentT.(4.0, a .+ b .* x, s)) : :($law.(a .+ b .* x, s))
+        push!(named, "a named scale of a $law law" => quote
+            a ~ Normal(0, 5)
+            b ~ Normal(0, 2)
+            ls ~ Normal(0, 1)
+            s = exp(ls)
+            y .~ $response
+        end)
+    end
+    for (label, body) in named
+        @testset "$label" begin
+            sampler, literal, u = samplers(body)
+            code = code_expr(sampler.kernel)
+            exponentials = calls_of(exp, code)
+            @test !isempty(exponentials) && all(c -> first(c) == 0, exponentials)
+            @test isempty(calls_of(DK._scaled_residual, code))
+            agrees(sampler, literal, u)
         end
     end
     # A positive response reads the same reciprocal through its logarithm.

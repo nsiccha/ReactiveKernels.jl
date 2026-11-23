@@ -549,6 +549,13 @@ if occursin('S', fam)
         y .~ Normal.(a .+ b .* x, exp.(c .+ d .* z))
     end
     record(probe("S-links", "S5 Normal, row scale exp.(c+d*z)", S5, (; x, z), (; y)))
+    # The same scale under a name: a definition only the law reads.
+    S5n = @rkppl begin
+        a ~ Normal(0, 5); b ~ Normal(0, 2); c ~ Normal(0, 1); d ~ Normal(0, 1)
+        sd = exp.(c .+ d .* z)
+        y .~ Normal.(a .+ b .* x, sd)
+    end
+    record(probe("S-links", "S5n Normal, named row scale", S5n, (; x, z), (; y)))
     S6 = @rkppl begin
         a ~ Normal(0, 5); b ~ Normal(0, 2); ltau ~ Normal(0, 1)
         y .~ Normal.(a .+ b .* x, exp(-0.5 * ltau))

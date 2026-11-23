@@ -3498,6 +3498,19 @@ function _observation_call_definitions(ast::Expr, data::Set{Symbol},
                     # Base's numbers are literals here too, so the predictor
                     # analysis reads `exp.(ifelse.(f, -Inf, 0.0))` as written.
                     value = _base_number_literals(value, mod, names)
+                    # An inverse link written as the whole argument stays in
+                    # its slot under the name the value vocabulary has for it:
+                    # `Base.exp.(eta)` is the spelling `exp.(eta)`, not a
+                    # definition the model names. Calls inside its argument
+                    # are named as any other.
+                    link = _inverse_link_call(value, mod)
+                    if link !== nothing
+                        inner = _bind_module_calls(link.arg) do call
+                            name!(call, stem, nothing)
+                        end
+                        return link.dotted ? Expr(:., link.head, Expr(:tuple, inner)) :
+                            Expr(:call, link.head, inner)
+                    end
                     _bind_module_calls(value) do call
                         role = call === value ?
                             _argument_role(head, position, nargs) : nothing
@@ -10252,19 +10265,22 @@ end
 function _lower_argument_use(lhs, slot, value, ctx, predictors, pred_idx,
         coefuse)
     value === nothing && return nothing
-    argument = value isa Symbol ? get(ctx.detmap, _alias_target(value, ctx), nothing) : value
-    call = _inverse_link_call(argument, ctx.mod)
+    # A definition the model names is read by its name: it stays the value
+    # the density reads, in the built program too, and is computed once
+    # whoever else reads it. Only an inverse link written in the slot itself
+    # is peeled, and its argument reaches the law in link space.
+    call = value isa Symbol ? nothing : _inverse_link_call(value, ctx.mod)
     if call !== nothing && (call.dotted || _canon_shape(call.arg, ctx) === :scalar)
         # `exp.(eta)` written in the slot over a named predictor has always
         # been the link spelling: what the predictor refuses, it refuses.
-        established = value isa Expr && call.dotted && call.arg isa Symbol &&
+        established = call.dotted && call.arg isa Symbol &&
             _is_scale_predictor_def(call.arg, ctx, true)
-        # Every other spelling (a named `s = exp.(…)`, a scalar `exp(t)`, an
-        # inline argument) is an ordinary value that reaches the law in link
-        # space when its argument lowers as a predictor. The value route below
-        # takes any expression Julia evaluates; the predictor lowering takes
-        # fewer. An argument it refuses keeps the value route, so no spelling
-        # is refused for having an inverse link around it.
+        # Every other inline spelling (a scalar `exp(t)`, an expression) is
+        # an ordinary value that reaches the law in link space when its
+        # argument lowers as a predictor. The value route below takes any
+        # expression Julia evaluates; the predictor lowering takes fewer. An
+        # argument it refuses keeps the value route, so no spelling is
+        # refused for having an inverse link around it.
         admitted = established ||
             _lowering_admits(ctx, predictors, pred_idx, coefuse) do c, p, i, u
                 _lower_linked_argument!(lhs, slot, call, c, p, i, u)
