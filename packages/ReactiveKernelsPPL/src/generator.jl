@@ -961,10 +961,6 @@ const logaddexp = ReactiveKernels._tie_exact_logaddexp
 import LogExpFunctions: cexpexp as _ppl_cexpexp
 _ppl_logistic(x) = exp(-log1pexp(-x))
 _ppl_normcdf(x) = 0.5 * erfc(-x / sqrt(2))
-# The Binomial complementary log-log predictor, one scalar per row. `cexpexp`
-# is the same function through `expm1`, whose ordinary reverse evaluates a
-# second exponential: 8 to 20% of a Binomial value-and-gradient call.
-_ppl_cloglog_probability(x) = 1 - exp(-exp(x))
 # Bijector objects the generated program splices (constrained-parameter
 # transforms); imported from the enclosing module so the emitted
 # `positive_bijector()` / `unit_bijector()` calls resolve.
