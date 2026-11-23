@@ -1313,8 +1313,15 @@ const _NB_LARGE_LOG_SHAPE = _LOG_MAX_FLOAT - log(_LOG_MAX_FLOAT)
 # when a positive shape rounds to zero in natural coordinates.
 ReactiveKernels.@_record_source @inline function _nb1_log_shape_mass(log_r, log_p, observed)
     if log_r <= _NB_LARGE_LOG_SHAPE
-        shape = exp(min(log_r, _NB_LARGE_LOG_SHAPE))
-        rising = observed == 0 ? 0.0 : log_r + logrising(1.0 + shape, observed - 1)
+        # The bound is for a backend that evaluates both arms; a select is
+        # cheaper per cell than `min`, which orders NaN and signed zeros.
+        shape = exp(ifelse(log_r < _NB_LARGE_LOG_SHAPE, log_r, _NB_LARGE_LOG_SHAPE))
+        # A shape that is a normal number carries its leading factor itself.
+        # Below that the factor is taken out as `log_r`, which keeps the mass
+        # and its derivative finite when the shape rounds to zero.
+        normal = shape >= _MIN_NORMAL_SHAPE
+        rising = normal ? logrising(ifelse(normal, shape, 1.0), observed) :
+            (observed == 0 ? 0.0 : log_r + logrising(1.0 + shape, observed - 1))
         return rising + shape * log_p
     end
     log_penalty = log_r + log(-log_p)

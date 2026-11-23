@@ -237,6 +237,54 @@ end
     end
 end
 
+# The value alone multiplies through one chunk of factors, where the product
+# is no slower than two log-gammas, and the value with its slope through the
+# whole product range. Below a shape of 256 the two log-gammas give the same
+# value beyond that chunk; from 256 on the product keeps it.
+@testset "the value alone stops multiplying after one chunk of factors" begin
+    ad = DI.AutoEnzyme(; mode = Enzyme.Reverse)
+    value_product = ReactiveKernels._logrising_value_domain
+    joint_product = ReactiveKernels._logrising_product_domain
+    cut = ReactiveKernels._LOGRISING_VALUE_MAX
+    @test cut == 32
+    for a in (0.3, 1.5, 37.5, prevfloat(256.0))
+        @test value_product(a, cut) && !value_product(a, cut + 1) && !value_product(a, 64)
+        @test joint_product(a, cut + 1) && joint_product(a, 64) && !joint_product(a, 65)
+    end
+    @test value_product(256.0, 33) && value_product(2048.0, 64)
+    rising = ReactiveKernels._rk_logrising
+    for a in (1e-3, 0.3, 1.5, 37.5, prevfloat(256.0), 256.0, 300.0), m in (0, 1, 31, 32, 33, 40, 64, 65, 71)
+        value = sum(j -> log(big(a) + j), 0:m-1; init = big(0.0))
+        slope = sum(j -> inv(big(a) + j), 0:m-1; init = big(0.0))
+        @test rising(a, m) ≈ Float64(value) rtol=32eps() atol=4eps()
+        got, partial = ReactiveKernels._logrising_joint(a, m)
+        @test got ≈ Float64(value) rtol=32eps() atol=4eps()
+        @test partial ≈ Float64(slope) rtol=32eps()
+        @test DI.derivative(x -> rising(x, m), ad, a) ≈ Float64(slope) rtol=32eps()
+    end
+end
+
+# The shape in its log coordinate. An ordinary shape is its own leading
+# factor; a shape below the smallest normal number has the factor taken out as
+# `log_r`, so the mass and its derivative stay finite where the shape rounds
+# to zero. Both forms meet at the boundary.
+@testset "a negative-binomial shape in its log coordinate" begin
+    ad = DI.AutoEnzyme(; mode = Enzyme.Reverse)
+    law = prepare(extract(negative_binomial; have=(:log_r, :p, :observed), want=:logpdf))
+    p = 0.35
+    boundary = log(floatmin(Float64))
+    for t in (-800.0, -745.2, prevfloat(boundary), boundary, nextfloat(boundary), -700.0, -30.0,
+            -1.0, 0.0, 0.4, 3.0, 30.0), n in (0, 1, 5, 32, 33, 40, 64, 65, 71)
+        r = exp(big(t))
+        expected = sum(j -> log(r + j), 0:n-1; init = big(0.0)) -
+            sum(j -> log(big(j)), 1:n; init = big(0.0)) + r * log(big(p)) + n * log1p(-big(p))
+        expected_dt = sum(j -> r / (r + j), 0:n-1; init = big(0.0)) + r * log(big(p))
+        f(z) = law(z, p, n)
+        @test f(t) ≈ Float64(expected) rtol=64eps() atol=1e-12
+        @test DI.derivative(f, ad, t) ≈ Float64(expected_dt) rtol=64eps() atol=1e-300
+    end
+end
+
 @testset "JavaScript evaluates the shared log-gamma increment inside a law" begin
     a, p = exp(40.0), prevfloat(1.0)
     law = negative_binomial.logpdf

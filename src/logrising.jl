@@ -138,10 +138,22 @@ function _logrising_count_partial end
         (m >= 0) & (m == floor(m)) & isfinite(zero(a) + m)
 end
 
+# The value alone stops multiplying earlier than the value with its slope.
+# One chunk of factors costs one logarithm and is no slower than two
+# log-gammas whatever the counts; a second chunk is slower where the counts
+# vary from cell to cell. The slope from the same pass stays cheaper than two
+# digammas through the whole product range. From `_LOGRISING_STIRLING_MIN` on,
+# the difference of the log-gammas starts to lose the increment, and the
+# product keeps the value.
+const _LOGRISING_VALUE_MAX = 32
+@_record_source @inline _logrising_value_domain(a, m) =
+    _logrising_product_domain(a, m) &
+        ((m <= _LOGRISING_VALUE_MAX) | (a >= _LOGRISING_STIRLING_MIN))
+
 # The product runs over `count` factors, zero off its domain, so an
 # evaluation of both arms (a vectorized backend's select) stays bounded.
 @_record_source @inline function _logrising_value(a, m)
-    product = _logrising_product_domain(a, m)
+    product = _logrising_value_domain(a, m)
     count = product ? m : zero(m)
     rising = first(_logrising_product(a, count, false))
     return product ? rising : (_logrising_large_domain(a, m) ?
