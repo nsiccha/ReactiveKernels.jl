@@ -210,6 +210,14 @@ if occursin('B', fam)
     end
     record(probe("B-glm", "B2 Poisson(exp), discrete", B2, (; x = xd), (; y = ycnt)))
     record(probe("B-glm", "B2c Poisson(exp), continuous", B2, (; x), (; y = ycnt)))
+    # Two copies of every row: the fewest at which a cell is multiplied by its
+    # row count, so the weighted plate has the least to gain over the
+    # unweighted one. The discrete rows above repeat each row hundreds of times.
+    doubled(values) = repeat(values[1:N ÷ 2]; inner = 2)
+    record(probe("B-glm", "B0d BernoulliLogit, two copies per row", B0,
+        (; x = doubled(x)), (; y = doubled(ybinc))))
+    record(probe("B-glm", "B2d Poisson(exp), two copies per row", B2,
+        (; x = doubled(x)), (; y = doubled(ycnt))))
     B3 = @rkppl begin
         a ~ Normal(0, 1); b ~ Normal(0, 2)
         y .~ Binomial.(n, logistic.(a .+ b .* x))
