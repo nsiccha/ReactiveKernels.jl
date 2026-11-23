@@ -82,10 +82,9 @@ _with_partial_exemplars(f, exemplars) = task_local_storage(f, _PARTIAL_EXEMPLARS
     exemplars isa Tuple ? map(typeof, exemplars) : nothing)
 
 _cell_group_column(@nospecialize(data)) = data isa AbstractVector && !Base.has_offset_axes(data)
-# A cell may distinguish two separately allocated equal vectors. Numeric
-# row arrays can use content keys when every use reads only dimensions or
-# indexed numeric elements. Compare elements with === to retain signed zero
-# and NaN payloads, which a downstream scalar operation can observe.
+# The key of a row that is an array of numbers: its type, shape and elements
+# (`_cell_content_key` says when). Elements compare with === to retain signed
+# zero and NaN payloads, which a downstream scalar operation can observe.
 struct _BoundArrayContents{A}
     data::A
 end
@@ -95,31 +94,94 @@ function Base.isequal(a::_BoundArrayContents, b::_BoundArrayContents)
 end
 Base.hash(k::_BoundArrayContents, h::UInt) = hash((typeof(k.data), k.data), h)
 
-function _cell_contents_expression(x, name, params, names, mod, ctx)
-    x isa Symbol && return !(x in name)
-    x isa Expr || return true
-    x.head in (:inert, :quote) && return true
-    if x.head === :ref && first(x.args) in name
-        return all(x.args[2:end]) do index
-            T = _bound_shape_expr_type(index, names, mod, ctx)
-            T !== Union{} && T <: Base.BitInteger &&
-                _cell_contents_expression(index, name, params, names, mod, ctx)
+# Rows that are arrays of numbers compare by their contents, so equal rows in
+# separately allocated arrays are one row. The exception is a cell that can be
+# seen to ask which object a row is: it applies one of the operations below to
+# the row, or to a value that may be the row or hold it. Such a cell keeps
+# each array as its own row. A function the cell hands the row to is taken to
+# read its contents, whatever its module.
+const _CELL_ROW_OBSERVERS = Any[===, !==, objectid, pointer, pointer_from_objref,
+    Base.dataids, Base.mightalias, Base.unsafe_convert, Base.cconvert, unsafe_wrap]
+const _CELL_ROW_DIMENSIONS = (length, size, axes, eachindex, firstindex, lastindex,
+    keys, isempty, ndims)
+# The values a call passes: a keyword's value, the entries of a parameter list.
+_cell_call_values(a) = Meta.isexpr(a, :kw, 2) ? (a.args[2],) :
+    Meta.isexpr(a, :parameters) ?
+        Tuple(Iterators.flatten(_cell_call_values(b) for b in a.args)) : (a,)
+
+# How expression `x` of a cell uses the row known under the names `name`:
+# `nothing` when it applies an identity-observing operation to a value that
+# may be the row, `:carries` when its own value may be the row or hold it,
+# and `:none` otherwise. A local the row is assigned to joins `name`.
+function _cell_row_use(x, name::Set{Symbol}, params, names, mod, ctx)
+    x isa Symbol && return x in name ? :carries : :none
+    x isa Expr || return :none
+    x.head in (:inert, :quote) && return :none
+    use(a) = _cell_row_use(a, name, params, names, mod, ctx)
+    # The parts in order, so a later one sees an earlier assignment.
+    function parts(arguments)
+        carried = false
+        for a in arguments
+            a isa LineNumberNode && continue
+            u = use(a)
+            u === nothing && return nothing
+            carried |= u === :carries
         end
+        carried
     end
-    if Meta.isexpr(x, :call, 2) && x.args[2] in name && !_native_callee_shadowed(x.args[1], params)
-        f = _cell_binding(x.args[1], mod)
-        any(op -> f === op, (Base.length, Base.size, Base.axes)) && return true
+    if x.head === :call
+        callee = x.args[1]
+        carried = parts(Iterators.flatten(_cell_call_values(a) for a in x.args[2:end]))
+        carried === nothing && return nothing
+        use(callee) === nothing && return nothing
+        carried || return :none
+        if !_native_callee_shadowed(callee, params)
+            f = _cell_binding(callee, mod)
+            any(g -> f === g, _CELL_ROW_OBSERVERS) && return nothing
+        end
+        # A number, a range or a tuple of them cannot be the row.
+        T = _bound_shape_expr_type(x, names, mod, ctx)
+        return T isa Type && isbitstype(T) ? :none : :carries
+    elseif x.head === :ref
+        carried = parts(x.args)
+        carried === nothing && return nothing
+        # An index read of an array of numbers yields a number or a copy.
+        T = _bound_shape_expr_type(first(x.args), names, mod, ctx)
+        return carried && !(T isa Type && T <: AbstractArray && eltype(T) <: Number) ?
+            :carries : :none
+    elseif x.head === :comparison
+        carried = parts(x.args[1:2:end])
+        carried === nothing && return nothing
+        carried && any(op -> op in (:(===), :(!==), :≡, :≢), x.args[2:2:end]) && return nothing
+        return :none
+    elseif x.head === :(=) && first(x.args) isa Symbol
+        u = use(last(x.args))
+        u === :carries && push!(name, first(x.args))
+        return u
+    elseif x.head === :block
+        last_use = :none
+        for a in x.args
+            a isa LineNumberNode && continue
+            last_use = use(a)
+            last_use === nothing && return nothing
+        end
+        return last_use
     end
-    all(a -> _cell_contents_expression(a, name, params, names, mod, ctx), x.args)
+    carried = parts(x.args)
+    carried === nothing ? nothing : carried ? :carries : :none
 end
 
-function _cell_contents_only(p::Plan, port, types)
-    id = canon_id(p.graph, p.have[port].id)
-    any(v -> canon_id(p.graph, v.id) == id, p.want) && return false
-    ctx = _bound_shape_context(p, types)
+# Whether cell plan `p` can be seen to observe which object the value `id` is
+# (`nothing`), and otherwise whether a WANT of `p` may be that value or hold
+# it (`:carries` or `:none`). A recipe whose value may be the row is followed
+# to its readers; one without readable source is taken to read contents.
+function _cell_row_fate(p::Plan, id::ValueId, ctx, seen::Set{ValueId})
+    id in seen && return :none
+    push!(seen, id)
+    fate = any(v -> canon_id(p.graph, v.id) == id, p.want) ? :carries : :none
     for r in p.recipes, j in eachindex(r.inputs)
         canon_id(p.graph, r.inputs[j].id) == id || continue
-        if r.op isa _AuthoredPlateOp
+        use = if r.op isa _AuthoredPlateOp
             atomic = _plate_atomic(r.op)
             j in atomic || continue # the inner cell sees individual numbers
             child = _plate_cell_kernel(r.op).plan
@@ -129,24 +191,38 @@ function _cell_contents_only(p::Plan, port, types)
                 below[canon_id(child.graph, child.have[k].id)] =
                     k in atomic || !(T <: AbstractArray) ? T : eltype(T)
             end
-            _cell_contents_only(child, j, below) || return false
+            _cell_row_fate(child, canon_id(child.graph, child.have[j].id),
+                           _bound_shape_context(child, below), Set{ValueId}())
         else
-            length(r.inputs) == 1 && any(op -> r.op === op, (Base.length, Base.size, Base.axes)) && continue
+            length(r.inputs) == 1 && any(op -> r.op === op, _CELL_ROW_DIMENSIONS) && continue
             body = _cell_native(r; outlined = true, branches = true)
-            body === nothing && return false
-            native, params, mod = body
-            name = params[j]
-            aliases = (name, Symbol("##", name))
-            _cell_contents_expression(native, aliases, params, Dict(zip(params, r.inputs)),
-                                      mod, ctx) || return false
+            if body === nothing
+                :carries
+            else
+                native, params, mod = body
+                name = params[j]
+                names = Dict{Symbol,Value}(zip(params, r.inputs))
+                names[Symbol("##", name)] = r.inputs[j]
+                _cell_row_use(native, Set((name, Symbol("##", name))), params, names, mod, ctx)
+            end
+        end
+        use === nothing && return nothing
+        use === :carries || continue
+        for out in r.outputs
+            T = _bound_shape_type(ctx, out)
+            T isa Type && isbitstype(T) && continue
+            sub = _cell_row_fate(p, canon_id(p.graph, out.id), ctx, seen)
+            sub === nothing && return nothing
+            sub === :carries && (fate = :carries)
         end
     end
-    true
+    fate
 end
 function _cell_content_key(column, p, port)
     T = eltype(column)
-    isconcretetype(T) && T <: Array{<:_PartialPlateScalar} &&
-        _cell_contents_only(p, port, Dict(canon_id(p.graph, p.have[port].id) => T))
+    isconcretetype(T) && T <: Array{<:_PartialPlateScalar} || return false
+    id = canon_id(p.graph, p.have[port].id)
+    _cell_row_fate(p, id, _bound_shape_context(p, Dict{ValueId,Any}(id => T)), Set{ValueId}()) !== nothing
 end
 _bound_array_contents(x) = _BoundArrayContents(x)
 function _cell_group_lanes(values::Tuple, indices::Tuple = (), contents::Tuple = ())

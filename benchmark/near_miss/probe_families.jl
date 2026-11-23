@@ -270,6 +270,19 @@ if occursin('B', fam)
     record(probe("B-glm", "B4r NegBinomial shape, discrete", B4r, (; x = xd, p = 0.35), (; y = ycnt)))
     record(probe("B-glm", "B4rc NegBinomial shape, continuous", B4r, (; x, p = 0.35), (; y = ycnt)))
     record(probe("B-glm", "B4rt NegBinomial shape, larger counts", B4r, (; x, p = 0.35), (; y = 70 .+ ycnt)))
+    # Capture histories: one array per individual, scored by a function of
+    # this module. Equal histories in separate arrays are one row.
+    history_score(history, p) = sum(h ? log(p) : log1p(-p) for h in history; init = 0.0)
+    B11 = @rkppl begin
+        p ~ Beta(2, 2)
+        @plate for i in eachindex(histories)
+            histories[i] ~ LogDensity(history_score, p)
+        end
+    end
+    record(probe("B-glm", "B11 capture histories, 32 distinct", B11, (;),
+        (; histories = [Bool[isodd(i >> j) for j in 0:4] for i in 1:N])))
+    record(probe("B-glm", "B11c capture histories, all distinct", B11, (;),
+        (; histories = [Bool[isodd((i * 2654435761) >> j) for j in 0:19] for i in 1:N])))
     B5 = @rkppl begin
         a ~ Normal(0, 1); b ~ Normal(0, 2)
         @plate for i in eachindex(y)

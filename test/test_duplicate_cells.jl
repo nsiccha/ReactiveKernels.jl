@@ -3,6 +3,7 @@
 module DuplicateCellAcceptance
 using ReactiveKernels, Enzyme, DifferentiationInterface, Test
 using LogExpFunctions: log1pexp, logistic, logsumexp, logaddexp
+using LinearAlgebra: dot
 include("type_stability_audit.jl")
 include("prepared_structure.jl")
 using .TypeStabilityAudit: findings, ad_call_findings
@@ -76,6 +77,24 @@ pick_by_identity(label, reference, a, b) = ifelse(label === reference, a, b)
 @kernel identity_rows(coef::Vector{Float64}, labels, target) = begin
     terms = plate(labels, Ref(target)) do label, reference
         pick_by_identity(label, reference, coef[1], coef[2])
+    end
+    total::Float64 = sum(terms)
+    return total
+end
+
+# The cell itself asks which array a row is, directly and through a value
+# that is the row under another name.
+@kernel same_array_rows(coef::Vector{Float64}, labels, target) = begin
+    terms = plate(labels, Ref(target)) do label, reference
+        ifelse(label === reference, coef[1], coef[2])
+    end
+    total::Float64 = sum(terms)
+    return total
+end
+@kernel followed_array_rows(coef::Vector{Float64}, labels, target) = begin
+    terms = plate(labels, Ref(target)) do label, reference
+        kept = vec(label)
+        ifelse(kept === reference, coef[1], coef[2])
     end
     total::Float64 = sum(terms)
     return total
@@ -392,15 +411,92 @@ end
     end
 end
 
-@testset "a cell can observe the identity of an array-valued row" begin
+@testset "a cell that asks which array a row is keeps each array as its own row" begin
     a = [1, 2]
     b = copy(a)
     labels = [a, b, a, b, a]
     q = [0.8, -0.5]
-    k = prepare(identity_rows; bound = (; labels, target = a))
+    backend = AutoEnzyme(; mode = Enzyme.Reverse)
+    for spec in (same_array_rows, followed_array_rows)
+        # The reference arrives with each call, so the comparison stays in the
+        # cell: two arrays, three and two rows, whatever their contents.
+        k = prepare(spec; bound = (; labels))
+        @test grouped(k)
+        @test only(multiplicities(k)) == [3, 2]
+        for (target, counts) in ((a, [3.0, 2.0]), (b, [2.0, 3.0]), (copy(a), [0.0, 5.0]))
+            @test k(q, target) ≈ sum(q .* counts)
+            ad = prepare_ad(k, backend, q, target; active = :coef, native_forward_batch = false)
+            value, gradient = ad_value_and_gradient(ad, q, target)
+            @test value ≈ sum(q .* counts)
+            @test gradient ≈ counts
+        end
+    end
+end
+
+# A row that is an array, used whole by functions of Base and LinearAlgebra,
+# through a value built from it, and by a nested plate.
+@kernel array_rows(coef::Vector{Float64}, rows::Vector{Vector{Float64}}) = begin
+    terms = plate(rows) do row
+        table = hcat(fill(coef[1], length(row)), row)
+        cells = plate(eachindex(row)) do i
+            abs2(table[i, 1] - table[i, 2])
+        end
+        sum(cells) + coef[2] * (sum(abs2, row) + dot(row, row) + sum(row .* row))
+    end
+    total::Float64 = sum(terms)
+    return total
+end
+function array_rows_oracle(coef, rows)
+    value = sum(sum(abs2, coef[1] .- row; init = 0.0) + 3coef[2] * sum(abs2, row; init = 0.0)
+                for row in rows; init = 0.0)
+    da = sum(2 * sum(coef[1] .- row; init = 0.0) for row in rows; init = 0.0)
+    value, [da, 3 * sum(sum(abs2, row; init = 0.0) for row in rows; init = 0.0)]
+end
+# A row handed whole to a function of this module, and passed on by `|>`.
+row_score(row, a) = a * sum(row)
+@kernel scored_rows(coef::Vector{Float64}, rows::Vector{Vector{Float64}}) = begin
+    terms = plate(rows) do row
+        row_score(row, coef[1]) + coef[2]
+    end
+    total::Float64 = sum(terms)
+    return total
+end
+@kernel forwarded_rows(coef::Vector{Float64}, rows::Vector{Vector{Float64}}) = begin
+    terms = plate(rows) do row
+        (row |> sum) * coef[1] + coef[2]
+    end
+    total::Float64 = sum(terms)
+    return total
+end
+
+@testset "equal rows in separate arrays are one row" begin
+    coef = [0.3, -0.7]
+    distinct = [[0.2, -0.4], Float64[], [0.7], [1.0, 0.5, -0.3]]
+    # Every row its own array: twelve rows, four distinct contents.
+    rows = [copy(distinct[1 + mod(i, 4)]) for i in 1:12]
+    before = deepcopy(rows)
+    k = prepare(array_rows; bound = (; rows))
     @test grouped(k)
-    @test only(multiplicities(k)) == [3, 2]
-    verify(k, q, (3q[1] + 2q[2], [3.0, 2.0]))
+    @test sort(only(multiplicities(k))) == fill(3, 4)
+    verify(k, coef, array_rows_oracle(coef, rows))
+    @test rows == before
+    # The program does not depend on how many rows repeat a content.
+    longer = prepare(array_rows; bound = (; rows = [copy(r) for r in repeat(rows, 5)]))
+    @test prepared_structure(code_expr(k)) == prepared_structure(code_expr(longer))
+    verify(longer, coef, array_rows_oracle(coef, repeat(rows, 5)))
+    # Signed zeros stay apart, as for scalar rows.
+    zeros_apart = prepare(array_rows; bound = (; rows = [[0.0], [-0.0], [0.0], [-0.0]]))
+    @test only(multiplicities(zeros_apart)) == [2, 2]
+    # A function the cell hands the row to reads its contents, whatever its
+    # module and however the row reaches it.
+    reference = sum(coef[1] * sum(row; init = 0.0) + coef[2] for row in rows; init = 0.0)
+    gradient = [sum(sum(row; init = 0.0) for row in rows; init = 0.0), Float64(length(rows))]
+    for spec in (scored_rows, forwarded_rows)
+        k = prepare(spec; bound = (; rows))
+        @test grouped(k)
+        @test sort(only(multiplicities(k))) == fill(3, 4)
+        verify(k, coef, (reference, gradient))
+    end
 end
 
 @testset "a computed row inherits its bound inputs' grouping" begin

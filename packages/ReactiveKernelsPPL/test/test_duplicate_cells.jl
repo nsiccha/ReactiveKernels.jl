@@ -149,3 +149,36 @@ end
         end
     end
 end
+
+# Capture histories, one array per individual, scored by a function of the
+# model's own module.
+_dup_history_score(history, p) = sum(h ? log(p) : log1p(-p) for h in history; init = 0.0)
+const _DUP_HISTORIES = @rkppl begin
+    p ~ Beta(2, 2)
+    @plate for i in eachindex(histories)
+        histories[i] ~ LogDensity(_dup_history_score, p)
+    end
+end
+_dup_nodes(x) = x isa Expr ? 1 + sum(_dup_nodes, x.args; init = 0) : 0
+
+@testset "equal capture histories in separate arrays are one weighted row" begin
+    sizes = Int[]
+    for n in (40, 400)
+        # Every individual has its own array; eight distinct histories.
+        histories = [Bool[isodd(i >> j) for j in 0:2] for i in 1:n]
+        saved = deepcopy(histories)
+        grouped, flat = _dup_samplers(_DUP_HISTORIES() | (; histories), [0.3])
+        @test _dup_grouped(grouped)
+        @test !_dup_grouped(flat)
+        _dup_agree(grouped, flat, ([0.3], [-1.2]))
+        @test histories == saved
+        push!(sizes, _dup_nodes(ReactiveKernels.code_expr(grouped.kernel)))
+    end
+    # The program does not grow with the number of individuals.
+    @test sizes[1] == sizes[2]
+    # Histories that all differ keep the plate's own loop.
+    histories = [Bool[isodd((i * 2654435761) >> j) for j in 0:11] for i in 1:40]
+    grouped, flat = _dup_samplers(_DUP_HISTORIES() | (; histories), [0.3])
+    @test !_dup_grouped(grouped)
+    _dup_agree(grouped, flat, ([0.3], [-1.2]))
+end
