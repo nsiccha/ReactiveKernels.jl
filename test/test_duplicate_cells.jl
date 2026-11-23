@@ -476,7 +476,7 @@ end
     return total
 end
 
-@testset "a log-sum-exp total weights from a quarter more rows than distinct rows" begin
+@testset "a log-sum-exp total weights fewer copies on larger plates" begin
     coef = [0.3, -0.7]
     function oracle(x, s)
         eta = coef[1] .+ coef[2] .* x
@@ -485,25 +485,38 @@ end
         share = exp.(cells .- total)
         total, [-sum(share .* logistic.(eta)), -sum(share .* logistic.(eta) .* x)]
     end
-    bx, bs = collect(range(-1.5, 2.0; length = 9)), sin.(1:9)
-    # Each removed cell removes an exponential of the total: ten rows over
-    # eight distinct ones are weighted, in any order; eleven over nine are not.
-    for (rows, distinct) in (([1:8; 1; 5], 8), ([5, 1, 8, 2, 7, 3, 1, 6, 4, 5], 8),
-                             ([1:8; 1:8; 3], 8), ([1:9; 1; 5], 0), (1:9, 0))
+    # `distinct` rows, each `pattern[i]` times in turn, in order or interleaved.
+    function rows_of(distinct, pattern, interleave)
+        rows = reduce(vcat, (fill(i, pattern[1 + mod(i - 1, length(pattern))]) for i in 1:distinct))
+        interleave ? rows[sortperm([mod(7i, length(rows)) for i in eachindex(rows)])] : rows
+    end
+    # Each removed cell removes an exponential of the total, and the weighted
+    # form costs a fixed amount per call: 200 rows over 160 distinct ones are
+    # weighted, 40 over 32 are not, 40 over 27 are, and two rows per distinct
+    # row are weighted at any size.
+    for (distinct, pattern, interleave, weighted) in (
+            (160, (1, 1, 1, 2), false, true), (160, (1, 1, 1, 2), true, true),
+            (32, (1, 1, 1, 2), false, false), (27, (1, 2), true, true),
+            (8, (1, 1, 1, 2), false, false), (5, (2,), true, true), (9, (1,), false, false))
+        rows = rows_of(distinct, pattern, interleave)
+        bx, bs = collect(range(-1.5, 2.0; length = distinct)), sin.(1:distinct)
         x, s = bx[rows], bs[rows]
+        @test RK._logsum_weight_pays(length(rows), distinct) == weighted
         k = prepare(logsum_rows; bound = (; x, s))
         counts = multiplicities(k)
-        @test length(counts) == (distinct > 0)
-        if distinct > 0
+        @test length(counts) == weighted
+        if weighted
             @test length(only(counts)) == distinct && sum(only(counts)) == length(rows)
             @test any(r -> r.op === RK._plate_repeated_logsumexp, k.plan.recipes) ||
                   any(op -> op === RK._plate_repeated_logsumexp, RK._kernel_ops(k))
         end
         verify(k, coef, oracle(x, s))
     end
-    # The same cell under a sum pays one count per retained row and saves no
-    # exponential of the total: ten rows over eight keep their loop.
-    x, s = bx[[1:8; 1; 5]], bs[[1:8; 1; 5]]
+    # The same cell under a sum has no such exponential to save: 200 rows
+    # over 160 keep their loop, two rows per distinct row are weighted.
+    rows = rows_of(160, (1, 1, 1, 2), false)
+    bx, bs = collect(range(-1.5, 2.0; length = 160)), sin.(1:160)
+    x, s = bx[rows], bs[rows]
     k = prepare(sum_rows; bound = (; x, s))
     @test !grouped(k) && isempty(multiplicities(k))
     @test k(coef) ≈ sum(s .- log1pexp.(coef[1] .+ coef[2] .* x)) rtol = 1e-12

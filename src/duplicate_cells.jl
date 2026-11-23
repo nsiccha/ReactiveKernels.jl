@@ -29,21 +29,36 @@
 # Weighting adds a multiply and a count load per retained cell. In the
 # family-C row loops the weighted squared residual won at two rows per group;
 # log/exp cells already cost several times the weighting overhead. Charge one
-# unit per retained cell and credit each eliminated cell's planned recipe cost
-# and what the total that reads it spends on a cell (`_fold_cell_cost`).
-_cell_weight_pays(n, groups, cell::Plan, fold_cost = 0.0) =
-    groups > 0 && (n - groups) * (max(1.0, cell.cost) + fold_cost) >= groups
-# What a total spends on each cell besides adding it, in planned-cell units. A
-# log-sum-exp takes an exponential per cell; its weighted form
-# (`_plate_repeated_logsumexp`) takes the same and one multiply. Forced on and
-# off for the same rows (a squared-residual cell and a `log1pexp` cell, 2,000
-# and 12,000 rows, copies adjacent or shuffled, ordinary Reverse), weighted
-# time over unweighted at 1.25 rows per distinct row: density 0.76 to 0.78 and
-# 0.63 to 0.69, value with gradient 0.67 to 0.74 and 0.67 to 0.71; at 2 rows,
-# 0.47 and 0.39 to 0.44, 0.43 to 0.45 and 0.42 to 0.46. A retained cell never
-# cost more than an unweighted one. Three units admit a one-recipe cell at
-# that lowest measured duplication.
-_fold_cell_cost(log_mass::Bool) = log_mass ? 3.0 : 0.0
+# unit per retained cell and credit each eliminated cell's planned recipe cost.
+# A log-sum-exp total has its own account (`_logsum_weight_pays`).
+_cell_weight_pays(n, groups, cell::Plan, log_mass::Bool = false) =
+    log_mass ? _logsum_weight_pays(n, groups) :
+    groups > 0 && (n - groups) * max(1.0, cell.cost) >= groups
+# Under a log-sum-exp each removed cell removes an exponential of the total,
+# and the weighted form (`_plate_repeated_logsumexp` over the stored cells)
+# costs a fixed amount per call. Forced on and off for the same rows (native
+# kernels, 21 pinned pairs, ordinary Reverse), weighted time over unweighted
+# for the density and for the value with gradient, squared-residual cell:
+#
+#   rows per distinct row   10 rows       40 rows       200 rows      2,000 rows
+#   1.25                    1.50, 1.17    1.13, 0.92    0.97, 0.84    0.74, 0.68
+#   1.5                     1.39, 1.07    0.99, 0.78    0.83, 0.70    0.61, 0.57
+#   2                       1.24, 0.80    0.79, 0.62    0.63, 0.53    0.46, 0.44
+#
+# The same cell with a gathered operand loses and wins at the same sizes
+# (1.36, 1.16 at 10 rows and 1.25; 0.96, 0.89 at 200), and 12,000 rows read
+# as 2,000. In the density an unweighted cell costs 3.2 ns and the weighted
+# form 3.1 to 3.9 ns per retained cell plus 23 ns per call. So, in units of
+# that difference per retained cell, a removed cell is worth five and the
+# call costs 35: a plate is weighted from 1.25 rows per distinct row at 175
+# rows and from 1.5 at 36. From two rows per distinct row it is
+# weighted at any size, as the fold lowering had it: there the gradient wins
+# from 10 rows, although the density still loses below about 20. A cell that
+# takes a logarithm or an exponential itself won everywhere (0.87 and 0.89 at
+# 10 rows and 1.25), which the planned cell cost does not show (1.0 for both
+# cells).
+_logsum_weight_pays(n, groups) =
+    groups > 0 && (n >= 2 * groups || 5 * (n - groups) >= groups + 35)
 # A plate whose gathers already have runs in the authored order is weighted
 # only when its rows repeat twice on average. Forced both ways on the same
 # 12,000 sorted rows through RKPPL samplers, weighted time over unweighted
@@ -540,7 +555,7 @@ Base.@nospecializeinfer function _cell_group_recipe(
     append!(keys, bound_data(v) for v in sources.leaves)
     lanes, counts = isempty(indices_key) && isempty(keys) && isempty(contents) ?
         ([1], [n]) : _cell_group_lanes(Tuple(keys), indices_key, Tuple(contents))
-    weighted = _cell_weight_pays(n, length(lanes), inner, _fold_cell_cost(log_mass))
+    weighted = _cell_weight_pays(n, length(lanes), inner, log_mass)
     # Weighting removes duplicate rows; gather runs can still share loads
     # and reverse accumulations among the representatives of different rows.
     # A plate whose gathers already have runs needs more copies to pay
