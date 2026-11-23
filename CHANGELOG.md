@@ -35,12 +35,19 @@ are recorded in the git history only.
 - The summed-plate factor pass decides a guard on shared values once per call
   wherever the cell writes it: inside an expression as before, as a statement
   of its own (`scale = s == 0 && x == mu ? 1.0 : s`) and as an eager `ifelse`
-  with one shared operand. It reads `abs2(z)` and `z * z` as the square
-  `z^2`, so a shared scale leaves the sum in those spellings too. A shared
+  with one shared operand. A shared
   condition is assumed only where every cell evaluates it. One written in a
   branch arm or behind another short-circuit operand was evaluated once
   before the loop: `xi > mu && (sqrt(s) > 1 && xi < 3)` raised `DomainError`
   for a negative `s` when no cell exceeded `mu`.
+- A Hessian-vector product or third-order derivative of a kernel whose summed
+  plate takes the generated one-pass reverse no longer writes outside its
+  buffers. Before, the first in-place product (`ad_gradient_and_hvp!`) after
+  `prepare_ad_hvp` wrote the tangents of the plate's tape past the end of an
+  empty vector, and the process could abort later with `GC error (probable
+  corruption)` or a segmentation fault. Each such product now allocates that
+  tape (two small allocations more per call); a gradient still allocates
+  none.
 - A function can declare the part of its work that only some of its arguments
   decide, through a method of the internal `ReactiveKernels._rk_shared_part`;
   the laws that standardize by a log scale declare their reciprocal scale
