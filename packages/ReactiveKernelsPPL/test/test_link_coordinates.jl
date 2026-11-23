@@ -301,6 +301,16 @@ end
         # derivative wherever the link-space input has one.
         value, gradient = shared.at([720.0])
         @test !isfinite(value) || isfinite(only(gradient))
+        # The cell states one law in two coordinates. Its observation
+        # parameters and its predictive law are read off the link-space arm,
+        # and are those of a predictor per row.
+        observed = Base.invokelatest(prepare_query(shared.built, shared.fit, :observations), [0.4]).y
+        row_observed = Base.invokelatest(prepare_query(rows.built, rows.fit, :observations), [0.4]).y
+        @test keys(observed) == keys(row_observed)
+        @test all(all(getfield(observed, k) .≈ getfield(row_observed, k)) for k in keys(observed))
+        drawn = predictive_laws(prepare_predictive(shared.built, shared.fit), [0.4]).y
+        @test length(drawn) == length(y)
+        @test all(law -> all(D.params(law) .≈ D.params(reference(exp(0.4)))), drawn)
         # The compiled program runs the same statements: the conversion, its
         # window test and the zero derivative of a conversion nothing reads.
         if rk_jax_available()

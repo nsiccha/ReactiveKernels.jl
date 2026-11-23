@@ -3181,6 +3181,7 @@ function _converted_value!(pre, name::Symbol, link, eta)
     return name
 end
 _cv_name(label::Symbol) = Symbol(:_ppl_cv_, label)
+_is_converted_name(name) = name isa Symbol && startswith(String(name), "_ppl_cv_")
 
 # A law's link-space input spares each row the inverse link and the logarithm
 # that undoes it. A predictor that is one value for every row has no such
@@ -3218,7 +3219,9 @@ _swap_expr(ex, old, new) = ex == old ? new :
 # The cell takes that arm wherever every converted value is usable, and the
 # link-space inputs otherwise, so an inverse link that leaves the window
 # keeps the density and the derivative its argument defines. The test reads
-# one value for every row: a plate decides it once per call.
+# one value for every row: a plate decides it once per call. Both arms are one
+# law, and the readers of a cell's law take the link-space one
+# (`_link_space_arms`).
 function _with_converted_arm(cell, law, bindings, converted)
     isempty(converted) && return cell
     own = Pair[haskey(converted, port) ? converted[port].port => converted[port].value :

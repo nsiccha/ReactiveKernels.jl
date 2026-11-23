@@ -123,6 +123,7 @@ function _observation_parameter_stmts(r::LikelihoodSpec, stmts::Vector{Expr})
             final = pop!(locals).args[2]
         end
     end
+    final = _link_space_arms(final, _converted_cell_arguments(params, lanes))
     endpoint = _endpoint_density(final, first(params), r.evidence.kind)
     endpoint === nothing && return Expr[]
     fields = _law_fields(endpoint)
