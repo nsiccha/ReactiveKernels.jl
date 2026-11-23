@@ -45,16 +45,33 @@ Requires ReactiveKernels 0.1.371 and ReactiveKernelsDistributionKernels
   or its derivative. A Beta or beta-binomial mean that is one value for every
   row is not converted, because a converted probability has lost its
   complement; it is evaluated in link space in every row.
-- In a slot beside a law's first, a definition the model names is read by its
-  name: for `sd = exp.(eta)` followed by `y .~ Normal.(mu, sd)` the law reads
-  `sd`, as before, and only an inverse link written in that slot is passed in
-  link space. A named inverse link in a law's first slot keeps the link-space
-  likelihood, as before.
+- A definition the model names and a law reads through its inverse link runs
+  the program of the link written in the slot, in every slot. Beside a law's
+  first slot the definition is split as its author could have written it:
+  `sd = exp.(c .+ d .* z)` followed by `y .~ Normal.(mu, sd)` is lowered as
+  `log_sd = c .+ d .* z` and `sd = exp.(log_sd)`. The law reads `log_sd` in
+  link space; `sd` stays a value of the model, computed from the same
+  `log_sd` for every other reader and read by its name in the observation
+  record. The new name carries the link's prefix (`log_`, `logit_`) and a
+  number where the model already uses it; a definition whose argument is
+  already a name gets none. The density program of such a model shows
+  `log_sd = …` where it showed `sd = …`. Before, the law read `sd` in its
+  natural coordinate and took its logarithm in every row. A named inverse
+  link in a law's first slot keeps the link-space likelihood, as before.
+- A location that reads a named linked scale inside a sum
+  (`sd = exp.(c .+ d .* z)` followed by `y .~ Normal.(a .+ b .* sd, sd)`)
+  failed with `type Nothing has no field args`.
 - A broadcast regression over a design matrix with a separate intercept,
   `y .~ Normal.(a .+ X * beta, sigma)`, keeps its bound least-squares
   statistics.
 - A negative-binomial response given its shape and probability uses the
   rising factorial for small counts.
+- A Binomial regression with a logit link emits its summed plate beside the
+  whole-vector formula. Binding takes the weighted sum when rows repeat and
+  the formula otherwise, and one prepared program serves both. A probit
+  inverse link (a response without a probit coordinate, an auxiliary
+  parameter) and a negated coefficient vector no longer allocate a row-sized
+  array per gradient call.
 - An unweighted `LogNormal` response without censoring or truncation
   evaluates the part of its density that reads only the observations once at
   binding, as the count responses do.

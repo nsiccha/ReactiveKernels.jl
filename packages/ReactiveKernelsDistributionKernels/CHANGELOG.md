@@ -23,6 +23,9 @@ Requires ReactiveKernels 0.1.371.
   writing them beside it.
 - The beta-binomial and negative-binomial laws use the shared rising
   factorial, which stays accurate for long counts and large shapes.
+  `negative_binomial` given `log_r` shifts the shape by one only where the
+  shape is below the smallest normal number, so an ordinary shape costs the
+  two log-gammas of a long count and no more.
 
 ## 0.1.17
 

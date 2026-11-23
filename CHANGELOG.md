@@ -60,7 +60,30 @@ are recorded in the git history only.
   that binding compiles. For shapes of at least 256 the difference and the shared rising
   factorial stay accurate where the two log-gammas cancel: at shape 2^60 the
   subtraction returns zero for a count of one, and the new value agrees with
-  a 256-bit reference to 2e-15.
+  a 256-bit reference to 2e-15. The shared rising factorial that the count
+  laws call multiplies through 64 factors for the value with its slope.
+  Where only the value is wanted and the shape is below 256, it multiplies
+  through 32 factors and takes the two log-gammas beyond.
+- Rows that share bound keys are grouped once per binding by one stable
+  partition, read by gather runs, duplicate-row weighting (flat and nested)
+  and the grouped least-squares statistics. A plate whose only reader is its
+  additive or log-sum-exp total is weighted by row multiplicity when its rows
+  repeat in every bound vector the cell reads, in its gather indices and in
+  the bound inputs of pure row-wise producers of its live operands. Any bound
+  vector without offset axes is a key column, compared with `===` (labels,
+  `missing`, static vectors; numeric row arrays by content where the cell
+  only indexes them). A plate without gather runs under a sum is weighted
+  when `(n - groups) * max(1, cell cost) >= groups`. Under a log-sum-exp
+  total it is weighted from two rows per distinct row, as before, and below
+  that when `5 * (n - groups) >= groups + 35` (from 175 rows at 1.25 rows per
+  distinct row, from 36 rows at 1.5), where the exponentials it removes
+  outweigh the fixed cost of the weighted form. A plate whose gathers have
+  runs is weighted from two rows per distinct row, as before. Gather runs
+  take any integer key type; a `Bool` index, an offset axis and a unit range
+  keep the flat loop. Rows are never reordered, and a plate with an
+  observable pointwise output keeps every row. A port with a direct formula
+  and an alternative summed plate takes the sum when binding weighted that
+  plate.
 - `ReactiveKernels.kernel_input_port(object, output, operation)` returns the
   owner port from which a pure unary call to `operation` produces `output`,
   or `nothing`. The operation is matched by identity, in graph order, also on
