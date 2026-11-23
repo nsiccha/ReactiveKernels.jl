@@ -218,6 +218,25 @@ if occursin('B', fam)
         (; x = doubled(x)), (; y = doubled(ybinc))))
     record(probe("B-glm", "B2d Poisson(exp), two copies per row", B2,
         (; x = doubled(x)), (; y = doubled(ycnt))))
+    # A yes/no response on two small integer covariates, as trial-by-trial
+    # learning data have them: counts of earlier outcomes over 25 trials, so
+    # most rows occur a few times and some once. `B0ts` multiplies the
+    # covariates by 400: at the points the probes are timed at nearly every
+    # logit is then beyond 37, where a scalar softplus returns early and vector
+    # code cannot. Their own generator leaves the data of later families as it was.
+    B0t = @rkppl begin
+        a ~ Normal(0, 1); b ~ Normal(0, 2); c ~ Normal(0, 2)
+        y .~ BernoulliLogit.(a .+ b .* hits .+ c .* misses)
+    end
+    trials = MersenneTwister(4242)
+    trial = [(i - 1) % 25 for i in 1:N]
+    hits = [rand(trials, 0:t) for t in trial]
+    misses = trial .- hits
+    yhit = Int.(rand(trials, N) .< 1 ./ (1 .+ exp.(-(1.0 .- 0.2 .* hits .+ 0.1 .* misses))))
+    record(probe("B-glm", "B0t BernoulliLogit, two integer covariates", B0t,
+        (; hits, misses), (; y = yhit)))
+    record(probe("B-glm", "B0ts BernoulliLogit, integer covariates, saturated", B0t,
+        (; hits = 400 .* hits, misses = 400 .* misses), (; y = yhit)))
     B3 = @rkppl begin
         a ~ Normal(0, 1); b ~ Normal(0, 2)
         y .~ Binomial.(n, logistic.(a .+ b .* x))

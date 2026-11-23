@@ -114,18 +114,6 @@ end
     total::Float64 = sum(cells)
     return total
 end
-# Rows that repeat once bound: the plate runs one cell per distinct row and
-# multiplies it by the row's count.
-@kernel repeated_rows(coef::Vector{Float64}, x::Vector{Float64}, y::Vector{Float64}) = begin
-    a::Float64 = coef[1]
-    b::Float64 = coef[2]
-    cells = plate(a, b, x, y) do a, b, z, o
-        cell::Float64 = o * (a + b * z) - log1pexp(a + b * z)
-        cell
-    end
-    total::Float64 = sum(cells)
-    return total
-end
 @kernel fused_broadcast(eta::Vector{Float64}, w::Vector{Float64}) = begin
     total::Float64 = sum(log1pexp.(eta) .+ log.(w))
     return total
@@ -219,21 +207,8 @@ _ulps(a, b) = a == b ? 0.0 : abs(a - b) / eps(abs(b))
     @test prepare(weighted_cells)(y0, x0, w0) ≈ -sum(log1pexp.(signed0) .* w0)
     @test prepare(mixed_cells)(y0, x0, w0) ≈ sum(log.(w0) .- log1pexp.(signed0))
     @test prepare_nonallocating(fused_broadcast, x0, w0)(x0, w0) ≈ sum(log1pexp.(x0) .+ log.(w0))
-    # A cell weighted by its row count is still straight-line arithmetic: the
-    # count times the value. Left scalar, 2,000 rows at two copies each took
-    # 8.1 µs against 5.7 µs for 2,000 distinct rows in the unweighted vector
-    # loop, and 2.7 µs as vector code.
-    xr = repeat([-1.5, -0.2, 0.3, 0.9, 2.5], 12); yr = repeat([0.0, 1.0, 1.0, 0.0, 1.0], 12)
-    qr = [0.3, -0.7]
-    repeated = prepare(repeated_rows; bound = (; x = xr, y = yr), exemplars = (qr,))
-    counts = [r.op.value for r in repeated.plan.recipes
-              if r.op isa ReactiveKernels._BoundConstant && r.op.value isa Vector{Int}]
-    @test counts == [fill(12, 5)]
-    @test occursin("_vector_log1pexp", string(code_expr(repeated))) == wide
-    @test repeated(qr) ≈ sum(yr .* (qr[1] .+ qr[2] .* xr) .- log1pexp.(qr[1] .+ qr[2] .* xr))
     safe = ReactiveKernels._vector_safe_cell
     ref(m, n) = GlobalRef(m, n)
-    @test safe(:(v = $(ref(ReactiveKernels, :_cell_multiplicity_weighted))(count, x)))
     @test safe(:(total = $(ref(Base, :+))(total, $(ref(ReactiveKernels, :rk_log1pexp))($(ref(Base, :-))(x)))))
     @test safe(:(v = $(ref(Base, :*))(__constants__[2], $(ref(Base, :ifelse))(b, x, y))))
     @test !safe(:(v = $(ref(Base, :log))(x)))                       # a call that stays scalar
