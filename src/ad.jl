@@ -1323,20 +1323,72 @@ function _ad_constant_outputs(kernel::_ADKernel, active_selector, positions)
           if !(canon_id(graph, outputs(kernel)[position].id) in downstream))
 end
 
-# A HAVE value reachable from the active value is not constant model data: it
+# The values computable from `available` (canonical ids): a recipe of the
+# kernel's graph or of its selected plan computes its outputs once every one of
+# its inputs is available. One pass over the recipes and their readers.
+function _ad_computable(kernel::_ADKernel, available::Set{ValueId})
+    graph = kernel.plan.graph
+    available = copy(available)
+    recipes = collect(Recipe, Iterators.flatten((graph.recipes, kernel.plan.recipes)))
+    missing_inputs = zeros(Int, length(recipes))
+    readers = Dict{ValueId,Vector{Int}}()
+    ready = Int[]
+    for (position, recipe) in pairs(recipes)
+        needed = Set{ValueId}(canon_id(graph, input.id) for input in recipe.inputs)
+        for id in needed
+            id in available && continue
+            missing_inputs[position] += 1
+            push!(get!(Vector{Int}, readers, id), position)
+        end
+        missing_inputs[position] == 0 && push!(ready, position)
+    end
+    while !isempty(ready)
+        recipe = recipes[pop!(ready)]
+        for output in recipe.outputs
+            id = canon_id(graph, output.id)
+            id in available && continue
+            push!(available, id)
+            for position in get(readers, id, ())
+                (missing_inputs[position] -= 1) == 0 && push!(ready, position)
+            end
+        end
+    end
+    available
+end
+
+# A HAVE value that the active value determines is not constant model data: it
 # is an active-derived boundary cut. Marking it Constant would sever a real
 # derivative. The caller must instead derive it inside the selected kernel or
 # use DifferentiationInterface directly with an explicit Cache contract.
+#
+# Determined means computable, not reachable: the port can be computed from the
+# other HAVE ports with an active one among them, and not from the inactive
+# ones alone. A graph that holds two coordinates of one quantity links its
+# inputs through recipes that need the port itself: a Beta law's `b` is
+# `precision * (1 - mu)`, and both of those read `b`; a location-scale law's
+# observation is `location + scale * z`, and `z` reads the observation. Such a
+# port is reachable from the active one and is still an input of its own, so
+# holding it constant severs nothing.
 function _ad_validate_constant_boundary(kernel::_ADKernel, active_selector)
     graph = kernel.plan.graph
     active_indices = _ad_selector_indices(active_selector)
     active_inputs = map(index -> inputs(kernel)[index], active_indices)
+    # Reachability is the cheaper, wider test: only a port it names can be
+    # computable from an active one.
     downstream = _ad_active_downstream(kernel, active_selector)
+    ports = Dict{Int,ValueId}(index => canon_id(graph, input.id)
+                              for (index, input) in pairs(inputs(kernel)))
 
     derived = Symbol[]
     for (index, input) in pairs(inputs(kernel))
         index in active_indices && continue
-        canon_id(graph, input.id) in downstream && push!(derived, input.name)
+        ports[index] in downstream || continue
+        others = Set{ValueId}(id for (other, id) in ports if other != index)
+        inactive = Set{ValueId}(id for (other, id) in ports
+                                if other != index && !(other in active_indices))
+        ports[index] in _ad_computable(kernel, others) &&
+            !(ports[index] in _ad_computable(kernel, inactive)) &&
+            push!(derived, input.name)
     end
     active_names = join((":" * string(input.name) for input in active_inputs), ", ")
     isempty(derived) || throw(ArgumentError(
