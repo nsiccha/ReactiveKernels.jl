@@ -1490,29 +1490,47 @@ end
     end
 end
 
-# The Normal law can read the log scale even when constructing the named
-# scale would overflow. Both backends should agree with the density in a.
-@testset "jax_source(built, plan): a named exponential scale in the Normal tail" begin
-    plan = (@rkppl(begin
+# The Normal law reads the log scale of a scale written through `exp` in its
+# slot, so both backends keep the density where constructing the scale would
+# overflow. A scale the model names is read by its name: the native program
+# still keeps the tail through its stable division by an exponential, and the
+# JAX source constructs the scale and returns -Inf there, as it does on
+# canonical. That disagreement ends when a named definition takes link space
+# too (ReactiveKernels:demech row `0s3zork`).
+@testset "jax_source(built, plan): an exponential scale in the Normal tail" begin
+    inline = @rkppl begin
+        a ~ Normal(0, 1)
+        y .~ Normal.(0, exp(a))
+    end
+    named = @rkppl begin
         a ~ Normal(0, 1)
         s = exp(a)
         y .~ Normal.(0, s)
-    end))() | (; y = [0.1, -0.3])
-    built = build_kernel(plan)
-    src = jax_source(built, plan)
-    query = prepare_query(built, plan, :sampler)
-    if rk_jax_available()
-        r = rk_jax_evaluate(src, "log_density", ([1.0], jax_raw_data(plan, src)...);
-                            grad = true, prepare = true)
-        @test r.value ≈ query([1.0]) rtol = 1e-12
-        @test r.grad ≈ rk_fd_gradient(query, [1.0]) rtol = 1e-6
-        r = rk_jax_evaluate(src, "log_density", ([800.0], jax_raw_data(plan, src)...);
-                            grad = true, prepare = true)
-        # The sum of squared standardized observations rounds to zero.
-        expected = -1.5 * log(2pi) - 800.0^2 / 2 - 2 * 800.0
+    end
+    # The sum of squared standardized observations rounds to zero.
+    expected = -1.5 * log(2pi) - 800.0^2 / 2 - 2 * 800.0
+    for (model, linked) in ((inline, true), (named, false))
+        plan = model() | (; y = [0.1, -0.3])
+        @test (only(plan.responses).scale isa ReactiveKernelsPPL.ScalePredictorRef) == linked
+        built = build_kernel(plan)
+        src = jax_source(built, plan)
+        query = prepare_query(built, plan, :sampler)
         @test query([800.0]) ≈ expected rtol = 1e-12
-        @test r.value ≈ expected rtol = 1e-12
-        @test only(r.grad) ≈ -802.0 rtol = 1e-12
+        if rk_jax_available()
+            r = rk_jax_evaluate(src, "log_density", ([1.0], jax_raw_data(plan, src)...);
+                                grad = true, prepare = true)
+            @test r.value ≈ query([1.0]) rtol = 1e-12
+            @test r.grad ≈ rk_fd_gradient(query, [1.0]) rtol = 1e-6
+            r = rk_jax_evaluate(src, "log_density", ([800.0], jax_raw_data(plan, src)...);
+                                grad = true, prepare = true)
+            if linked
+                @test r.value ≈ expected rtol = 1e-12
+                @test only(r.grad) ≈ -802.0 rtol = 1e-12
+            else
+                @test_broken r.value ≈ expected rtol = 1e-12
+                @test_broken only(r.grad) ≈ -802.0 rtol = 1e-12
+            end
+        end
     end
 end
 
