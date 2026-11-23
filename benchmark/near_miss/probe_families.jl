@@ -591,6 +591,72 @@ if occursin('S', fam)
         end, @__MODULE__)
         record(probe("S-links", "S8c $label, sampled", sampled, (;), (; y = response)))
     end
+    # What "one value for every row" covers. S9a: an intercept-only predictor
+    # written as a named definition. S9b: a row vector whose entries
+    # are equal, which is not one value by its type and stays per row.
+    S9a = @rkppl begin
+        t ~ Normal(0, 1)
+        eta = t
+        y .~ Gamma.(2.0, exp.(eta))
+    end
+    record(probe("S-links", "S9a Gamma scale, exp.(eta), eta = t", S9a, (;), (; y = ypos)))
+    S9b = @rkppl begin
+        t ~ Normal(0, 1)
+        y .~ Gamma.(2.0, exp.(t .+ zrow))
+    end
+    record(probe("S-links", "S9b Gamma scale, exp.(t .+ zeros)", S9b, (; zrow = zeros(N)), (; y = ypos)))
+    # A linked parameter beside the primary one, one value for every row, and
+    # the same parameter sampled on its own scale.
+    for (label, linked_rhs, sampled_rhs, response) in (
+            ("Gamma shape", :(Gamma.(exp(t), 1.5)), :(Gamma.(theta, 1.5)), ypos),
+            ("Weibull shape", :(Weibull.(exp(t), 1.5)), :(Weibull.(theta, 1.5)), ypos),
+            ("NegativeBinomial2 phi", :(NegativeBinomial2.(2.0, exp(t))), :(NegativeBinomial2.(2.0, theta)), ycnt),
+            ("StudentT nu", :(StudentT.(exp(t), 0.3, 1.2)), :(StudentT.(theta, 0.3, 1.2)), y))
+        linked = ReactiveKernelsPPL.RKPPLModel(quote
+            t ~ Normal(0, 1)
+            y .~ $linked_rhs
+        end, @__MODULE__)
+        record(probe("S-links", "S10 $label, exp(t)", linked, (;), (; y = response)))
+        sampled = ReactiveKernelsPPL.RKPPLModel(quote
+            theta ~ Exponential(1.0)
+            y .~ $sampled_rhs
+        end, @__MODULE__)
+        record(probe("S-links", "S10c $label, sampled", sampled, (;), (; y = response)))
+    end
+    # The count laws had a link-space route before any other law did.
+    S11 = @rkppl begin
+        t ~ Normal(0, 1)
+        y .~ Bernoulli.(logistic(t))
+    end
+    record(probe("S-links", "S11 Bernoulli, logistic(t)", S11, (;), (; y = ybinc)))
+    S11c = @rkppl begin
+        p ~ Beta(1.0, 1.0)
+        y .~ Bernoulli.(p)
+    end
+    record(probe("S-links", "S11c Bernoulli, sampled p", S11c, (;), (; y = ybinc)))
+    # A parameter of the unit interval, one value for every row. Its converted
+    # value has lost the complement, which the law's density reads beside it.
+    yunit = 1 ./ (1 .+ exp.(-y))
+    S12a = @rkppl begin
+        t ~ Normal(0, 1)
+        y .~ BetaLogit.(t, 3.0)
+    end
+    record(probe("S-links", "S12 Beta mean, logit t", S12a, (;), (; y = yunit)))
+    S12b = @rkppl begin
+        t ~ Normal(0, 1)
+        y .~ BetaBinomial2.(ntr, logistic(t), 3.0)
+    end
+    record(probe("S-links", "S12 BetaBinomial2 mean, logistic(t)", S12b, (; ntr), (; y = ycnt)))
+    S12c = @rkppl begin
+        t ~ Normal(0, 1)
+        y .~ NegativeBinomial.(2.5, logistic(t))
+    end
+    record(probe("S-links", "S12 NegativeBinomial p, logistic(t)", S12c, (;), (; y = ycnt)))
+    S12d = @rkppl begin
+        t ~ Normal(0, 1)
+        y .~ BetaLogit.(0.3, exp(t))
+    end
+    record(probe("S-links", "S12 Beta precision, exp(t)", S12d, (;), (; y = yunit)))
 end
 
 # ------------------------------------------------------ R: hand-written loops
