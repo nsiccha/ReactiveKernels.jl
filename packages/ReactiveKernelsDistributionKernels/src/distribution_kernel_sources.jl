@@ -295,8 +295,43 @@ ReactiveKernels._rk_shared_part(::typeof(_scaled_residual)) =
     (part = _reciprocal_scale, positions = (2,), arity = 2,
      product = (condition = _representable_log_scale, cell = 1))
 
+# What a law's route for a parameter supplied in its log coordinate costs.
+#
+# A plan counts each bound argument of a cell as one recipe. The route of the
+# log coordinate reads one bound value where the ordinary route reads two (the
+# parameter and its logarithm), so at the cost of ordinary recipes it is chosen
+# even in a cell bound with both, and the cell takes an exponential where it
+# only has to divide. Two costs, the same in every law, settle all three
+# bindings:
+#
+#   - the computation in the log coordinate costs two more than the ordinary
+#     one, so a cell bound with both takes the ordinary route, which reads one
+#     bound value more;
+#   - converting the log coordinate costs three, so a cell bound with the log
+#     coordinate alone never converts it to take the ordinary route (which
+#     would lose its tails: a log scale of -800 converts to zero).
+#
+# The laws use these through the helper kernels below. Their own sources
+# carry no recipe metadata.
+
+# `parameter = exp(log coordinate)`. A law names this conversion before the
+# logarithm of the parameter: the logarithm then finds its inverse present
+# and adds none of its own at the cost of an ordinary recipe. The logarithm
+# keeps that ordinary cost and still merges with any other logarithm of the
+# same value.
+@kernel _exp_link(log_value::Float64) = begin
+    @recipe (cost = 3) value::Float64 = exp(log_value)
+end
+
+# The standardized displacement of an observation from a log scale. Its value
+# carries the name the laws' own `z` of `standardized` has, so a prepared
+# program names it the same by either route.
+@kernel _log_scale_residual(x::Float64, location::Float64, log_scale::Float64) = begin
+    @recipe (cost = 3) standardized__z::Float64 = _scaled_residual(x - location, log_scale)
+end
+
 const LOCATION_SCALE_SOURCE = raw"""
-using ReactiveKernelsDistributionKernels.DistributionKernelSources: _scaled_residual
+using ReactiveKernelsDistributionKernels.DistributionKernelSources: _exp_link, _log_scale_residual
 using ReactiveKernelsDistributionKernels.DistributionKernelSources: loggamma, logbeta, rk_beta_inc, rk_student_tail, _standard_normal_logcdf, _student_log_tail, _student_log1p
 using SpecialFunctions: erfc, erfcinv, beta_inc_inv
 using LogExpFunctions: log1pexp
@@ -376,11 +411,12 @@ end
 end
 
 @kernel location_scale(standard, location::Float64, scale::Float64) = begin
+    scale::Float64 = _exp_link(log_scale)
     log_scale::Float64 = log(scale)
 
     standardized(x::Float64)::Float64 = begin
         z::Float64 = (x - location) / (scale == 0 && x == location ? 1.0 : scale)
-        z::Float64 = _scaled_residual(x - location, log_scale)
+        z::Float64 = _log_scale_residual(x, location, log_scale)
         z
     end
     inv(standardized, z::Float64)::Float64 = location + scale * z
@@ -429,11 +465,12 @@ end
 # `standard_student_t(nu).<endpoint>` (a df=1 special case is Cauchy). The
 # `scale`/`log_scale` dual HAVE route matches the `location_scale` families.
 @kernel student_t(nu::Float64, location::Float64, scale::Float64) = begin
+    scale::Float64 = _exp_link(log_scale)
     log_scale::Float64 = log(scale)
 
     standardized(x::Float64)::Float64 = begin
         z::Float64 = (x - location) / scale
-        z::Float64 = _scaled_residual(x - location, log_scale)
+        z::Float64 = _log_scale_residual(x, location, log_scale)
         z
     end
     inv(standardized, z::Float64)::Float64 = location + scale * z
@@ -744,10 +781,11 @@ end
 """
 
 const LOGNORMAL_KERNEL_SOURCE = raw"""
-using ReactiveKernelsDistributionKernels.DistributionKernelSources: _normal_logccdf
+using ReactiveKernelsDistributionKernels.DistributionKernelSources: _normal_logccdf, _exp_link
 using ReactiveKernels: @additive_endpoints
 
 @additive_endpoints logpdf (logkernel, lognormalizer) (x,) @kernel lognormal(location::Float64, scale::Float64) = begin
+    scale::Float64 = _exp_link(log_scale)
     log_scale::Float64 = log(scale)
 
     standardized_log(x::Float64)::Float64 = begin
@@ -755,26 +793,30 @@ using ReactiveKernels: @additive_endpoints
     end
     inv(standardized_log, z::Float64)::Float64 = exp(location + scale * z)
 
+    # The Normal law of the logarithm takes this law's scale and log scale as
+    # they are. Called with the scale alone it would bring its own logarithm,
+    # and with it a conversion of the log scale at the cost of an ordinary
+    # recipe.
     logpdf(x::Float64)::Float64 = begin
         log_x::Float64 = x <= 0 ? -Inf : log(x)
         jacobian::Float64 = x <= 0 ? 0.0 : log_x
-        normal(location, scale).logpdf(log_x) - jacobian
+        normal(; location, scale, log_scale).logpdf(log_x) - jacobian
     end
     cdf(x::Float64)::Float64 = begin
         log_x::Float64 = x <= 0 ? -Inf : log(x)
-        normal(location, scale).cdf(log_x)
+        normal(; location, scale, log_scale).cdf(log_x)
     end
     ccdf(x::Float64)::Float64 = begin
         log_x::Float64 = x <= 0 ? -Inf : log(x)
-        normal(location, scale).ccdf(log_x)
+        normal(; location, scale, log_scale).ccdf(log_x)
     end
     logcdf(x::Float64)::Float64 = begin
         log_x::Float64 = x <= 0 ? -Inf : log(x)
-        normal(location, scale).logcdf(log_x)
+        normal(; location, scale, log_scale).logcdf(log_x)
     end
     logccdf(x::Float64)::Float64 = begin
         log_x::Float64 = x <= 0 ? -Inf : log(x)
-        normal(location, scale).logccdf(log_x)
+        normal(; location, scale, log_scale).logccdf(log_x)
     end
     quantile(p::Float64)::Float64 = begin
         z::Float64 = standard_normal.quantile(p)
@@ -783,26 +825,27 @@ using ReactiveKernels: @additive_endpoints
 end
 """
 
-# Give each coordinate its density directly. With an ordinary scale the
-# logarithm can bind once and the density needs only the original quotient.
-@kernel _exponential_scale_logpdf(scale::Float64, x::Float64) = begin
-    log_scale::Float64 = log(scale)
-    log_density::Float64 = x < 0 ? -Inf : -log_scale - x / scale
-end
-
 ReactiveKernels.@_record_source @inline function _exponential_linked_logpdf(log_scale, x)
     return x < 0 || x == Inf ? -Inf : -log_scale - _standardized_logscale(x, log_scale)
 end
 
+# The density of a scale supplied in its log coordinate, at the cost of a
+# computation in the log coordinate (see `_exp_link`), under the name the
+# law's own `log_density` of `logpdf` has.
+@kernel _exponential_log_scale_logpdf(log_scale::Float64, x::Float64) = begin
+    @recipe (cost = 3) logpdf__log_density::Float64 = _exponential_linked_logpdf(log_scale, x)
+end
+
 const EXPONENTIAL_KERNEL_SOURCE = raw"""
-using ReactiveKernelsDistributionKernels.DistributionKernelSources: _exponential_scale_logpdf, _exponential_linked_logpdf
+using ReactiveKernelsDistributionKernels.DistributionKernelSources: _exp_link, _exponential_log_scale_logpdf
 
 @kernel exponential(scale::Float64) = begin
+    scale::Float64 = _exp_link(log_scale)
     log_scale::Float64 = log(scale)
 
     logpdf(x::Float64)::Float64 = begin
-        log_density::Float64 = _exponential_scale_logpdf(scale, x)
-        log_density::Float64 = _exponential_linked_logpdf(log_scale, x)
+        log_density::Float64 = x < 0 ? -Inf : -log_scale - x / scale
+        log_density::Float64 = _exponential_log_scale_logpdf(log_scale, x)
         log_density
     end
     cdf(x::Float64)::Float64 = x < 0 ? 0.0 : -expm1(-x / scale)
@@ -1038,9 +1081,10 @@ end
 # Keep the rate and log-rate calculations as independent graph recipes. A
 # supplied coordinate can then select its density before graph expansion,
 # while both recipes share the observation logarithm and shape normalizer.
-@kernel _gamma_rate_logpdf(x::Float64, shape::Float64, rate::Float64,
+# The density of a supplied rate reads the law's `rate` and `log_rate`: a cell
+# bound with both takes neither a logarithm nor an exponential.
+@kernel _gamma_rate_logpdf(x::Float64, shape::Float64, rate::Float64, log_rate::Float64,
         log_shape_gamma::Float64, log_x::Float64) = begin
-    log_rate::Float64 = rate > 0 ? log(rate) : -Inf
     value::Float64 = (x >= 0 || isnan(x)) & (shape > 0) & (log_rate > -Inf) ?
         (x == Inf ? -Inf : shape * log_rate - log_shape_gamma +
          (x == 0 && shape == 1 ? 0.0 : (shape - 1) * log_x) - rate * x) : -Inf
@@ -1048,7 +1092,9 @@ end
 
 @kernel _gamma_linked_logpdf(x::Float64, shape::Float64, log_rate::Float64,
         log_shape_gamma::Float64, log_x::Float64) = begin
-    scaled_x::Float64 = if x > 0 && isfinite(x)
+    # With the value below, a computation in the log coordinate: two more than
+    # the density of a supplied rate (see `_exp_link`).
+    @recipe (cost = 2) scaled_x::Float64 = if x > 0 && isfinite(x)
         exp(log_rate + log_x)
     elseif x == 0
         # Preserve the observation derivative at a finite density boundary.
@@ -1063,7 +1109,7 @@ end
 end
 
 const GAMMA_KERNEL_SOURCE = raw"""
-using ReactiveKernelsDistributionKernels.DistributionKernelSources: loggamma, _gamma_log_tail, _gamma_linked_logpdf, _gamma_rate_logpdf
+using ReactiveKernelsDistributionKernels.DistributionKernelSources: loggamma, _gamma_log_tail, _gamma_linked_logpdf, _gamma_rate_logpdf, _exp_link
 using SpecialFunctions: gamma_inc, gamma_inc_inv
 
 @kernel gamma(shape::Float64, rate::Float64) = begin
@@ -1071,15 +1117,15 @@ using SpecialFunctions: gamma_inc, gamma_inc_inv
     # The log-rate view is also a captured density input. Guard its
     # undefined arithmetic before it reaches the rejecting logpdf arm.
     log_rate::Float64 = rate > 0 ? log(rate) : -Inf
-    rate::Float64 = exp(log_rate)
+    rate::Float64 = _exp_link(log_rate)
     scale::Float64 = 1 / rate
     rate::Float64 = 1 / scale
     log_scale::Float64 = scale > 0 ? log(scale) : NaN
-    scale::Float64 = exp(log_scale)
+    scale::Float64 = _exp_link(log_scale)
     log_rate::Float64 = -log_scale
     mu::Float64 = shape / rate
     log_mu::Float64 = mu > 0 ? log(mu) : NaN
-    mu::Float64 = exp(log_mu)
+    mu::Float64 = _exp_link(log_mu)
     log_shape::Float64 = shape > 0 ? log(shape) : -Inf
     log_rate::Float64 = log_shape - log_mu
     rate::Float64 = shape / mu
@@ -1090,7 +1136,7 @@ using SpecialFunctions: gamma_inc, gamma_inc_inv
         # unit-shape density must not differentiate an unused singular log.
         log_x::Float64 = x <= 0 ? -Inf : log(x)
         lp::Float64 = _gamma_linked_logpdf(x, shape, log_rate, log_shape_gamma, log_x)
-        lp::Float64 = _gamma_rate_logpdf(x, shape, rate, log_shape_gamma, log_x)
+        lp::Float64 = _gamma_rate_logpdf(x, shape, rate, log_rate, log_shape_gamma, log_x)
         lp
     end
     cdf(x::Float64)::Float64 =

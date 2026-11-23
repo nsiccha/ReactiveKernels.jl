@@ -816,6 +816,7 @@ include("test_dirichlet_multinomial.jl")
 include("test_js_source.jl")
 include("test_law_docs.jl")
 include("test_shared_log_scale.jl")
+include("test_bound_with_both_coordinates.jl")
 
 include("test_beta_binomial_logrising.jl")
 include("test_gamma_increments.jl")
