@@ -355,19 +355,161 @@ end
         @test same(only(gradient), only(row_gradient); rtol = 1e-9)
     end
 
-    # A parameter of the unit interval keeps its link-space input for one
-    # value as for a value per row, and with it the complement near one.
-    for (law, response, y) in (
-            (:beta, a -> :(BetaLogit.($a, 3.0)), unit),
-            (:beta_binomial, a -> :(BetaBinomial2.(5, logistic.($a), 3.0)), counts))
+    # A mean of the unit interval that is one value for every row, beside a
+    # precision that is one too. A converted mean has lost its complement, so
+    # the cell never binds `mu`. It binds the law's own two shapes in one arm,
+    # derived once from the logit through the law's recipes, which keep the
+    # complement, and the link-space inputs in the other. The value and the
+    # derivative are those of a logit per row: near one, where a shape leaves
+    # the window, and where the logistic has rounded to zero or one.
+    logits = (-800.0, -720.0, -400.0, -178.0, -177.0, -36.0, -20.0, 0.4, 20.0, 36.0, 177.0,
+        178.0, 400.0, 720.0, 800.0)
+    for (law, shapes, response, y) in (
+            (:beta, (:a, :b), a -> :(BetaLogit.($a, 3.0)), unit),
+            (:beta_binomial, (:alpha, :beta), a -> :(BetaBinomial2.(5, logistic.($a), 3.0)), counts))
         shared = sampled(one(response(:t)), y)
         rows = sampled(one(response(:(t .+ zrow))), y)
-        @test binds(shared.text, law, :logit_mu) && !binds(shared.text, law, :mu)
-        for t in (-36.0, -20.0, 0.4, 20.0, 36.0)
+        @test binds(shared.text, law, :logit_mu) && all(p -> binds(shared.text, law, p), shapes)
+        @test !binds(shared.text, law, :mu)
+        @test binds(rows.text, law, :logit_mu) && !any(p -> binds(rows.text, law, p), shapes)
+        for t in logits
             (value, gradient), (row_value, row_gradient) = shared.at([t]), rows.at([t])
             @test same(value, row_value; rtol = 1e-12)
             @test same(only(gradient), only(row_gradient); rtol = 1e-9)
         end
+        # The readers of the cell's law take the link-space arm.
+        observed = Base.invokelatest(prepare_query(shared.built, shared.fit, :observations), [0.4]).y
+        row_observed = Base.invokelatest(prepare_query(rows.built, rows.fit, :observations), [0.4]).y
+        @test keys(observed) == keys(row_observed)
+        @test all(all(getfield(observed, k) .≈ getfield(row_observed, k)) for k in keys(observed))
+        drawn = predictive_laws(prepare_predictive(shared.built, shared.fit), [0.4]).y
+        row_drawn = predictive_laws(prepare_predictive(rows.built, rows.fit), [0.4]).y
+        @test length(drawn) == length(y)
+        @test all(D.params(a) == D.params(b) for (a, b) in zip(drawn, row_drawn))
+        if rk_jax_available()
+            src = jax_source(shared.built, shared.fit)
+            for t in (0.4, 36.0, 720.0)
+                value, gradient = shared.at([t])
+                compiled = rk_jax_evaluate(src, "log_density",
+                    ([t], jax_raw_data(shared.fit, src)...); grad = true, prepare = true)
+                @test same(compiled.value, value; rtol = 1e-12)
+                @test same(only(compiled.grad), only(gradient); rtol = 1e-9)
+            end
+        else
+            @test_skip rk_jax_available()
+        end
+    end
+    # The precision decides the shapes with the mean. One value for every row
+    # written through `exp` or sampled converts with a constant mean; where it
+    # overflows or underflows the cell keeps the link-space inputs.
+    precision = sampled(one(:(BetaLogit.(0.3, exp(t)))), unit)
+    precision_rows = sampled(one(:(BetaLogit.(0.3 .+ zrow, exp.(t .+ zrow)))), unit)
+    @test binds(precision.text, :beta, :a) && binds(precision.text, :beta, :logit_mu)
+    @test !binds(precision_rows.text, :beta, :a)
+    for t in (-800.0, -720.0, -400.0, -178.0, -177.0, -3.0, 0.4, 2.5, 177.0, 178.0, 400.0,
+            720.0, 800.0)
+        (value, gradient), (row_value, row_gradient) = precision.at([t]), precision_rows.at([t])
+        @test same(value, row_value; rtol = 1e-12)
+        @test same(only(gradient), only(row_gradient); rtol = 1e-9)
+    end
+    sampled_precision = sampled(quote
+        t ~ Normal(0, 1)
+        phi ~ Gamma(2.0, 1.0)
+        y .~ BetaLogit.(t, phi)
+    end, unit)
+    @test binds(sampled_precision.text, :beta, :a) && binds(sampled_precision.text, :beta, :b)
+    # Both one value, over the sizes of the precision. Where the mean is
+    # within 1e-15 of zero or one and the precision is large, the derivative
+    # with respect to the logit is that of a logit per row: the law derives
+    # its shapes through recipes that subtract no rounded value. Through
+    # `precision * logistic(logit_mu)` that derivative was 1e-2 off at a logit
+    # of 36 and a precision of e^100, where the value was right. The
+    # beta-binomial law is compared up to a precision of e^20: above e^25 its
+    # mass loses digits in either coordinate, for a logit per row as well
+    # (todo 2026-11-23T09-35-11-617-0fg5fju).
+    for (law, shape, response, y, sizes) in (
+            (:beta, :a, (m, p) -> :(BetaLogit.($m, $p)), unit, (1.1, 20.0, 60.0, 100.0, 170.0)),
+            (:beta_binomial, :alpha, (m, p) -> :(BetaBinomial2.(5, logistic.($m), $p)), counts,
+                (1.1, 10.0, 20.0)))
+        both(mean, precision) = quote
+            t ~ Normal(0, 1000)
+            c ~ Normal(0, 1000)
+            y .~ $(response(mean, precision))
+        end
+        shared = sampled(both(:t, :(exp(c))), y)
+        rows = sampled(both(:(t .+ zrow), :(exp.(c .+ zrow))), y)
+        @test binds(shared.text, law, shape) && !binds(rows.text, law, shape)
+        for t in (-36.0, -20.0, -12.0, 0.4, 12.0, 20.0, 36.0), c in sizes
+            (value, gradient), (row_value, row_gradient) = shared.at([t, c]), rows.at([t, c])
+            @test same(value, row_value; rtol = 1e-12)
+            @test all(same(g, h; rtol = 1e-9) for (g, h) in zip(gradient, row_gradient))
+        end
+    end
+
+    # A mean that is one value for every row beside a precision per row. The
+    # shapes differ by row, so none is derived once. What the logit alone
+    # decides is: the mean and its complement, which the law names
+    # (`mu_complement`), and each row derives its two shapes from them and its
+    # precision, through the law's graph. The value and both derivatives are
+    # those of a logit per row, also where the logit leaves its window, where
+    # every row's precision does, and where only some rows' do (177.1).
+    for (law, shapes, response, y) in (
+            (:beta, (:a, :b), (m, p) -> :(BetaLogit.($m, $p)), unit),
+            (:beta_binomial, (:alpha, :beta),
+                (m, p) -> :(BetaBinomial2.(5, logistic.($m), $p)), counts))
+        both(mean) = quote
+            t ~ Normal(0, 1000)
+            c ~ Normal(0, 1000)
+            y .~ $(response(mean, :(exp.(c .+ x))))
+        end
+        shared = sampled(both(:t), y)
+        rows = sampled(both(:(t .+ zrow)), y)
+        @test binds(shared.text, law, :logit_mu) && all(p -> binds(shared.text, law, p), shapes)
+        @test !binds(shared.text, law, :mu)
+        @test occursin("_ppl_cv_y_resp_mu_complement", shared.text)
+        @test binds(rows.text, law, :logit_mu) && !any(p -> binds(rows.text, law, p), shapes)
+        @test string.(shared.names) == string.(rows.names) == ["t", "c"]
+        for t in (-800.0, -400.0, -178.0, -36.0, 0.4, 36.0, 178.0, 400.0, 800.0),
+                c in (-800.0, -400.0, -177.1, -3.0, 0.4, 2.5, 177.1, 400.0, 800.0)
+            (value, gradient), (row_value, row_gradient) = shared.at([t, c]), rows.at([t, c])
+            @test same(value, row_value; rtol = 1e-12)
+            @test all(same(g, h; rtol = 1e-9) for (g, h) in zip(gradient, row_gradient))
+        end
+        point = [0.4, 0.2]
+        observed = Base.invokelatest(prepare_query(shared.built, shared.fit, :observations), point).y
+        row_observed = Base.invokelatest(prepare_query(rows.built, rows.fit, :observations), point).y
+        @test keys(observed) == keys(row_observed)
+        @test all(all(getfield(observed, k) .≈ getfield(row_observed, k)) for k in keys(observed))
+        drawn = predictive_laws(prepare_predictive(shared.built, shared.fit), point).y
+        row_drawn = predictive_laws(prepare_predictive(rows.built, rows.fit), point).y
+        @test length(drawn) == length(y)
+        @test all(D.params(a) == D.params(b) for (a, b) in zip(drawn, row_drawn))
+        if rk_jax_available()
+            src = jax_source(shared.built, shared.fit)
+            for at in ([0.4, 0.2], [36.0, 0.2], [720.0, 0.2], [0.4, 177.1])
+                value, gradient = shared.at(at)
+                compiled = rk_jax_evaluate(src, "log_density",
+                    (at, jax_raw_data(shared.fit, src)...); grad = true, prepare = true)
+                @test same(compiled.value, value; rtol = 1e-12)
+                @test all(same(g, h; rtol = 1e-9) for (g, h) in zip(compiled.grad, gradient))
+            end
+        else
+            @test_skip rk_jax_available()
+        end
+    end
+    # The law's graph is what derives them: from the logit alone the mean and
+    # its complement and neither shape, and each shape from those and the
+    # precision by one product. Near one the complement is the logistic of
+    # the negated logit, where one minus the mean has rounded to zero.
+    for (law, shapes) in ((DK.beta, (:a, :b)), (DK.beta_binomial, (:alpha, :beta)))
+        derived(have, want) = prepare(extract(law; have, want))
+        @test derived((:logit_mu,), :mu)(40.0) == 1.0
+        @test derived((:logit_mu,), :mu_complement)(40.0) ≈ exp(-40.0) rtol = 1e-15
+        @test_throws ReactiveKernels.PlanningError extract(law; have = (:logit_mu,), want = shapes[1]) |>
+            ReactiveKernels.plan
+        @test derived((:mu, :mu_complement, :precision), shapes[1])(0.25, 0.75, 4.0) == 1.0
+        @test derived((:mu, :mu_complement, :precision), shapes[2])(1.0, 4.0e-18, 4.0) == 1.6e-17
+        @test derived((:mu, :precision), shapes[2])(0.25, 4.0) == 3.0
     end
 
     # The count laws had a link-space density before any other law, and the

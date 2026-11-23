@@ -52,10 +52,11 @@ end
 
 # A cell over a converted value (`_with_converted_arm`) states its law twice:
 # over the converted value in the arm its test selects, and over the
-# link-space input in the other. The test reads generated converted values
-# only (`_ppl_cv_…`), which names such a branch. Both arms are one law, so a
-# reader of the cell's law takes the link-space arm: it holds wherever the
-# cell does, and it is the cell a predictor per row has.
+# link-space input in the other. The test reads a generated converted value
+# (`_ppl_cv_…`), as a plate argument or as a statement of the cell, which
+# names such a branch. Both arms are one law, so a reader of the cell's law
+# takes the link-space arm: it holds wherever the cell does, and it is the
+# cell a predictor per row has.
 _converted_cell_arguments(params, lanes) = Set{Symbol}(p for (p, lane) in zip(params, lanes)
     if p isa Symbol && _is_converted_name(_cell_argument_name(lane)))
 _link_space_arms(ex, converted::Set{Symbol}) = ex
@@ -63,7 +64,7 @@ function _link_space_arms(ex::Expr, converted::Set{Symbol})
     isempty(converted) && return ex
     if Meta.isexpr(ex, :if, 3)
         reads = _statement_value_reads!(Set{Symbol}(), ex.args[1])
-        !isempty(reads) && issubset(reads, converted) &&
+        any(name -> name in converted || _is_converted_name(name), reads) &&
             return _link_space_arms(ex.args[3], converted)
     end
     return Expr(ex.head, Any[_link_space_arms(a, converted) for a in ex.args]...)

@@ -3208,17 +3208,38 @@ const _CONVERTED_WINDOW = (2.0^-256, 2.0^256)
 _converted_usable(value) =
     :(($(_CONVERTED_WINDOW[1]) <= $value) & ($value <= $(_CONVERTED_WINDOW[2])))
 
+# The link-space values a conversion reads. For an exponential, those whose
+# converted value lies in the window: between the logarithms of its ends. For
+# a logit, twice that range: its converted value multiplies a second
+# parameter of the window, and beyond twice the range no such product lies in
+# the window. Inside either range the inverse link and its derivative are
+# finite, however a law's recipes state them (an exponential overflows above
+# 709). `nothing` for a link whose inverse this file cannot invert.
+function _converted_link_window(link)
+    lower, upper = log(_CONVERTED_WINDOW[1]), log(_CONVERTED_WINDOW[2])
+    link === LogLink && return (lower, upper)
+    link === LogitLink && return (2 * lower, 2 * upper)
+    return nothing
+end
+
 # The converted value of the scalar predictor `eta` as a statement of its own:
 # `inverse_link(eta)` inside the window, NaN outside it, which fails the
-# cell's test. The first statement is read by the window test alone. The
-# second evaluates the inverse link again, at zero when the first left the
+# cell's test. The inverse link is evaluated at zero where `eta` leaves the
 # window: an exponential that overflowed would otherwise turn the zero
-# derivative of the unused value into NaN on the way back.
+# derivative of the unused value into NaN on the way back. The window is
+# decided on `eta` itself where the link's own function is known, so the
+# inverse link runs once; otherwise a first evaluation is read by the window
+# test alone and a second gives the value.
 function _converted_value!(pre, name::Symbol, link, eta)
-    plain = Symbol(name, :_plain)
-    inside = _converted_usable(plain)
-    push!(pre, :($plain::Number = $(_inverse_link_expr(link, eta))))
-    push!(pre, :($name::Number =
+    window = _converted_link_window(link)
+    inside = if window === nothing
+        plain = Symbol(name, :_plain)
+        push!(pre, :($plain::Number = $(_inverse_link_expr(link, eta))))
+        _converted_usable(plain)
+    else
+        :(($(window[1]) <= $eta) & ($eta <= $(window[2])))
+    end
+    push!(pre, :($name::Float64 =
         ifelse($inside, $(_inverse_link_expr(link, :(ifelse($inside, $eta, 0.0)))), NaN)))
     return name
 end
@@ -3234,7 +3255,8 @@ _is_converted_name(name) = name isa Symbol && startswith(String(name), "_ppl_cv_
 # under which the cell binds it (`_with_converted_arm`). `nothing` for a
 # predictor per row, which keeps the link-space input alone, and for a
 # parameter of the unit interval: its converted value has lost the
-# complement, which the law's density reads beside it.
+# complement, which the law's density reads beside it
+# (`_converted_parameters!` converts that one).
 function _converted_response!(pre, inputs, r, plan, port, parameter, domain)
     port === parameter && return nothing
     domain === :positive || return nothing
@@ -3251,6 +3273,128 @@ function _converted_scale!(pre, inputs, r, plan, port, parameter, domain,
     name = _converted_value!(pre, _cv_name(Symbol(label, :_, parameter)), s.link, s.predictor)
     value = _thread_ref!(inputs, name)
     return (; port = parameter, value, usable = _converted_usable(value))
+end
+
+# An argument beside the primary one that is one value for every row: a
+# number, a sampled scalar or scalar definition, or a predictor that is one.
+_one_value_argument(plan::StructuralPlan, s) = s isa ScalePredictorRef ?
+    _one_value_predictor(plan, s.predictor) : _proven_scalar(plan, s)
+
+# A mean of the unit interval that is one value for every row. Its converted
+# value alone has lost the complement, so no value of the mean can stand for
+# the logit. The law's own parameters can: the law states them from its
+# link-space input without that loss (both shapes of a Beta law from the logit
+# of its mean and the precision). They are derived through the law's graph, as
+# the observation query derives them (`_observation_port`), so no formula of a
+# law is written here, and the cell binds them in its second arm
+# (`_with_converted_arm`).
+#
+# Where the second parameter is one value for every row too, the law's own
+# parameters are derived once per call (`_converted_shared_parameters!`).
+# Where it differs by row, what the link-space input alone decides is derived
+# once (for a Beta law the mean and its complement), and each row derives the
+# law's own parameters from that and its second parameter
+# (`_converted_row_parameters!`).
+#
+# The inputs of a derivation are replaced where they leave their windows
+# (`_converted_link_window`), so every derivative of an unused value is
+# finite.
+# Returns link-space port => alternative and the cell statements the
+# alternatives read; both empty where the mean differs by row or the law's
+# own parameters are not the two that the cell binds.
+function _converted_parameters!(pre, inputs, r, plan, law, port, eta, aux_port, aux_input, aux)
+    none = (Dict{Symbol,Any}(), Expr[])
+    !_is_latent_location(r, plan) && _one_value_predictor(plan, r.predictor) || return none
+    schema = get(_OBSERVATION_PARAMETERS, law, nothing)
+    schema === nothing && return none
+    bound = (port, aux_port)
+    # The law's positional parameters, without the trials the cell binds as data.
+    own = Symbol[p for p in first(schema) if !(p in bound) && (r.trials === nothing || p !== :n)]
+    length(own) == length(bound) || return none
+    window = _converted_link_window(r.link)
+    window === nothing && return none
+    stem = _cv_name(r.label)
+    inside = :(($(window[1]) <= $eta) & ($eta <= $(window[2])))
+    _one_value_argument(plan, r.scale) && return (_converted_shared_parameters!(pre, inputs,
+        law, stem, inside, bound, (eta, aux_input), own), Expr[])
+    return _converted_row_parameters!(pre, inputs, law, stem, inside, bound, eta, aux, own)
+end
+
+# Both parameters are one value for every row: the law's own parameters are
+# values before the rows, NaN outside the windows, which fails the cell's test.
+function _converted_shared_parameters!(pre, inputs, law, stem, inside, bound, values, own)
+    converted = Dict{Symbol,Any}()
+    inside = :($inside & $(_converted_usable(values[2])))
+    inputs_inside = Dict{Symbol,Any}()
+    for (name, value, fallback) in zip(bound, values, (0.0, 1.0))
+        guarded = Symbol(stem, :_at_, name)
+        # The law's graph takes its inputs as `Float64`.
+        push!(pre, :($guarded::Float64 = ifelse($inside, float($value), $fallback)))
+        inputs_inside[name] = guarded
+    end
+    for (replaced, parameter) in zip(bound, own)
+        derived = Symbol(stem, :_derived_, parameter)
+        name = Symbol(stem, :_, parameter)
+        push!(pre, :($derived::Float64 = $(_observation_port(law, inputs_inside, parameter))))
+        push!(pre, :($name::Float64 = ifelse($inside, $derived, NaN)))
+        value = _thread_ref!(inputs, name)
+        converted[replaced] = (; port = parameter, value, usable = _converted_usable(value))
+    end
+    return converted
+end
+
+# Whether the law's graph derives `want` from `have` alone.
+function _law_derives(law::Symbol, have::Tuple, want::Symbol)
+    try
+        ReactiveKernels.plan(_observation_parameter_graph(law, have, want))
+        return true
+    catch err
+        err isa ReactiveKernels.PlanningError || rethrow()
+        return false
+    end
+end
+
+# The second parameter differs by row. The named values of the law that the
+# link-space input alone decides are derived once per call, at a replaced
+# input outside the window, so they are finite everywhere, and a flag beside
+# them is NaN there. Each row derives the law's own parameters from them and
+# its second parameter in cell statements, at a replaced second parameter
+# where that one leaves the window. The cell's test reads the flag, the
+# second parameter and the derived parameters.
+function _converted_row_parameters!(pre, inputs, law, stem, inside, bound, eta, aux, own)
+    none = (Dict{Symbol,Any}(), Expr[])
+    port, aux_port = bound
+    ports = ReactiveKernels.kernel_spec(getfield(PPLGeneratedModels, law)).port_order
+    decided = Symbol[name for name in ports
+        if !(name in bound) && _law_derives(law, (port,), name)]
+    isempty(decided) && return none
+    have = Tuple(sort!(Symbol[decided..., aux_port]))
+    all(parameter -> _law_derives(law, have, parameter), own) || return none
+    at = Symbol(stem, :_at_, port)
+    push!(pre, :($at::Float64 = ifelse($inside, float($eta), 0.0)))
+    cell_inputs = Dict{Symbol,Any}()
+    for name in decided
+        value = Symbol(stem, :_, name)
+        push!(pre, :($value::Float64 =
+            $(_observation_port(law, Dict{Symbol,Any}(port => at), name))))
+        cell_inputs[name] = _thread_ref!(inputs, value)
+    end
+    flag = Symbol(stem, :_inside)
+    push!(pre, :($flag::Float64 = ifelse($inside, 1.0, NaN)))
+    ok = :($(_converted_usable(_thread_ref!(inputs, flag))) & $(_converted_usable(aux)))
+    at_aux = Symbol(stem, :_at_, aux_port)
+    statements = Expr[:($at_aux::Float64 = ifelse($ok, float($aux), 1.0))]
+    cell_inputs[aux_port] = at_aux
+    converted = Dict{Symbol,Any}()
+    for (replaced, parameter) in zip(bound, own)
+        value = Symbol(stem, :_, parameter)
+        push!(statements,
+            :($value::Float64 = $(_observation_port(law, cell_inputs, parameter))))
+        usable = _converted_usable(value)
+        converted[replaced] = (; port = parameter, value,
+            usable = replaced === port ? :($ok & $usable) : usable)
+    end
+    return converted, statements
 end
 
 _swap_expr(ex, old, new) = ex == old ? new :
@@ -3285,6 +3429,7 @@ function _law_plate_stmts(r, plan, node, pw, law, parameter, auxiliary=nothing;
     value = _thread_ref!(inputs, input)
     bindings = Pair[port => value]
     converted = Dict{Symbol,Any}()
+    statements = Expr[]
     alternative = _converted_response!(pre, inputs, r, plan, port, parameter, domain)
     alternative === nothing || (converted[port] = alternative)
     valid = if domain === :open_unit
@@ -3308,6 +3453,11 @@ function _law_plate_stmts(r, plan, node, pw, law, parameter, auxiliary=nothing;
         # These tests read only scalar inputs. Combine their booleans before
         # the single lazy branch that guards the density or evidence.
         valid = :($valid & $aux_valid)
+        if domain === :open_unit && port !== parameter && aux_port === auxiliary
+            alternatives, statements = _converted_parameters!(pre, inputs, r, plan, law, port,
+                input, aux_port, aux_input, aux)
+            merge!(converted, alternatives)
+        end
     end
     if r.trials !== nothing
         push!(bindings, :n => _thread_ref!(inputs, r.trials, true))
@@ -3321,6 +3471,9 @@ function _law_plate_stmts(r, plan, node, pw, law, parameter, auxiliary=nothing;
     if r.weights !== nothing
         cell = _weighted_cell(_thread_ref!(inputs, r.weights), cell)
     end
+    # The statements a converted arm reads come first in the cell.
+    isempty(statements) ||
+        (cell = Expr[statements..., (cell isa Expr ? (cell,) : cell)...])
     return Expr[pre..., _plate_sum_stmts(pw, node, inputs, cell)...]
 end
 

@@ -1114,6 +1114,22 @@ ReactiveKernels.@_record_source @inline function _beta_logit_shapes(eta, precisi
     return alpha, beta, odds
 end
 
+# The mean a logit states and its complement, each from that exponential, so
+# neither their values nor their derivatives subtract rounded numbers. The
+# reverse derivative of `logistic(eta)` is `mu * (1 - mu)` formed from the
+# rounded `1 - mu`: 4 % off at a logit of 36, and NaN where its exponential
+# overflows. A law derives its own parameters from a logit through these.
+ReactiveKernels.@_record_source @inline function _logit_mean(eta)
+    positive = eta > 0
+    odds = exp(ifelse(positive, -eta, eta))
+    return ifelse(positive, 1.0, odds) / (1 + odds)
+end
+ReactiveKernels.@_record_source @inline function _logit_mean_complement(eta)
+    positive = eta > 0
+    odds = exp(ifelse(positive, -eta, eta))
+    return ifelse(positive, odds, 1.0) / (1 + odds)
+end
+
 # Below the smallest normal shape, a reciprocal shape in the ordinary beta
 # derivative can overflow. The shifted recurrence uses its supplied log odds.
 const _MIN_NORMAL_SHAPE = floatmin(Float64)
@@ -1141,7 +1157,8 @@ const _MIN_NORMAL_SHAPE = floatmin(Float64)
 end
 
 const BETA_KERNEL_SOURCE = raw"""
-using ReactiveKernelsDistributionKernels.DistributionKernelSources: _beta_linked_logpdf, logbeta
+using ReactiveKernelsDistributionKernels.DistributionKernelSources: _beta_linked_logpdf, logbeta,
+    _logit_mean, _logit_mean_complement
 using SpecialFunctions: beta_inc, beta_inc_inv
 
 import LogExpFunctions
@@ -1150,11 +1167,19 @@ import LogExpFunctions
     precision::Float64 = a + b
     mu::Float64 = a / precision
     logit_mu::Float64 = log(a) - log(b)
+    # The log odds state the mean and its complement (`_logit_mean`). The
+    # `logistic` recipe names the link (`kernel_input_port`); a derivation
+    # takes the one before it. Only the log odds supply the complement:
+    # `1 - mu` has rounded where the mean is near one, so no recipe states it
+    # that way. With the mean and its complement each shape is one product.
+    mu::Float64 = _logit_mean(logit_mu)
     mu::Float64 = LogExpFunctions.logistic(logit_mu)
+    mu_complement::Float64 = _logit_mean_complement(logit_mu)
     a::Float64 = precision * mu
+    b::Float64 = precision * mu_complement
     b::Float64 = precision * (1 - mu)
-    a::Float64 = precision * LogExpFunctions.logistic(logit_mu)
-    b::Float64 = precision * LogExpFunctions.logistic(-logit_mu)
+    a::Float64 = precision * _logit_mean(logit_mu)
+    b::Float64 = precision * _logit_mean_complement(logit_mu)
 
     logpdf(x::Float64)::Float64 = begin
         # With natural shapes these two coefficients can bind independently
@@ -1427,7 +1452,8 @@ end
 # shape accuracy and avoiding three gamma differences for large counts.
 const BETA_BINOMIAL_KERNEL_SOURCE = raw"""
 using ReactiveKernelsDistributionKernels.DistributionKernelSources: loggamma, logbeta, logrising,
-    _LOGRISING_PRODUCT_MAX, _LOGRISING_SHAPE_MAX, _beta_logit_shapes, _MIN_NORMAL_SHAPE
+    _LOGRISING_PRODUCT_MAX, _LOGRISING_SHAPE_MAX, _beta_logit_shapes, _MIN_NORMAL_SHAPE,
+    _logit_mean, _logit_mean_complement
 
 using ReactiveKernelsDistributionKernels.DistributionKernelSources: rk_beta_binomial_cdf, rk_beta_binomial_ccdf
 
@@ -1437,11 +1463,15 @@ import LogExpFunctions
     precision::Float64 = alpha + beta
     mu::Float64 = alpha / precision
     logit_mu::Float64 = log(alpha) - log(beta)
+    # The mean and its complement from the log odds, as in `beta`.
+    mu::Float64 = _logit_mean(logit_mu)
     mu::Float64 = LogExpFunctions.logistic(logit_mu)
+    mu_complement::Float64 = _logit_mean_complement(logit_mu)
     alpha::Float64 = precision * mu
+    beta::Float64 = precision * mu_complement
     beta::Float64 = precision * (1 - mu)
-    alpha::Float64 = precision * LogExpFunctions.logistic(logit_mu)
-    beta::Float64 = precision * LogExpFunctions.logistic(-logit_mu)
+    alpha::Float64 = precision * _logit_mean(logit_mu)
+    beta::Float64 = precision * _logit_mean_complement(logit_mu)
 
     logpdf(observed::Int)::Float64 = begin
         coefficient::Float64 = 0 <= observed <= n ?

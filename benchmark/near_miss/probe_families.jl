@@ -698,6 +698,21 @@ if occursin('S', fam)
         y .~ BetaLogit.(0.3, exp(t))
     end
     record(probe("S-links", "S12 Beta precision, exp(t)", S12d, (;), (; y = yunit)))
+    # A shared mean beside a precision per row: what the logit alone decides
+    # is converted once and each row derives its shapes. And the reverse, a
+    # mean per row beside a shared precision, which stays in link space.
+    S12e = @rkppl begin
+        t ~ Normal(0, 1)
+        c ~ Normal(0, 1)
+        y .~ BetaLogit.(t, exp.(c .+ 0.1 .* z))
+    end
+    record(probe("S-links", "S12 Beta mean, precision per row", S12e, (; z), (; y = yunit)))
+    S12f = @rkppl begin
+        t ~ Normal(0, 1)
+        c ~ Normal(0, 1)
+        y .~ BetaLogit.(t .+ c .* z, 3.0)
+    end
+    record(probe("S-links", "S12 Beta mean per row", S12f, (; z), (; y = yunit)))
 end
 
 # ------------------------------------------------------ R: hand-written loops
