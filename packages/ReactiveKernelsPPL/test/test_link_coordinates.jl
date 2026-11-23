@@ -6,6 +6,7 @@ using SpecialFunctions: logbeta
 using ReactiveKernelsDistributionKernels: DistributionKernelSources as DK
 import Distributions as D
 include(joinpath(@__DIR__, "../../../test/jax_python.jl"))
+@isdefined(jax_raw_data) || include(joinpath(@__DIR__, "jax_ppl_data.jl"))
 
 # Compute the tails in extended precision. The original real-scale formulas
 # remain an independent oracle when the Float64 inverse link would round away.
@@ -217,6 +218,157 @@ end
     @test all(c -> first(c) > 0 && last(c) == 2, calls_of(DK._scaled_residual, code))
     @test first(sampler_value_and_gradient!(sampler, similar(u), u)) ≈
         first(sampler_value_and_gradient!(literal, similar(u), u)) rtol = 1e-13
+end
+
+# A law's link-space input spares each row an inverse link and the logarithm
+# that undoes it. A predictor that is one value for every row has no such
+# round trip to spare, and a link-space density still exponentiates in every
+# row. The generator converts such a predictor once: the cell binds the law's
+# own parameter while the converted value is inside a window of normal
+# numbers, and the link-space input otherwise. The rule reads the predictor's
+# value, not its spelling and not the law. Three kinds of parameter keep
+# their link-space input: one of the unit interval, whose converted value has
+# lost the complement, and those of the count laws and of the laws that
+# standardize by a scale, whose densities share the per-call work themselves.
+@testset "one value for every row is converted once" begin
+    n = 9
+    x = [0.1 * (i - 5) for i in 1:n]
+    zrow = zeros(n)
+    positive = [0.4, 1.3, 0.7, 2.2, 0.9, 1.6, 0.3, 1.1, 0.8]
+    counts = [0, 2, 1, 5, 3, 0, 1, 4, 2]
+    reals = [0.4, -1.3, 0.7, 2.2, -0.9, 1.6, 0.3, -1.1, 0.0]
+    unit = [0.2, 0.6, 0.05, 0.9, 0.5, 0.35, 0.99, 0.7, 0.15]
+    backend = AutoEnzyme(; mode = Enzyme.Reverse)
+    function sampled(body, y)
+        model = ReactiveKernelsPPL.RKPPLModel(body, @__MODULE__)
+        fit = model(; x, zrow) | (; y)
+        built = build_kernel(fit)
+        u = [0.3 * cos(i) for i in 1:built.layout.total]
+        sampler = prepare_sampler(built, fit, u; backend)
+        text = string(kernel_expr(fit, built.layout))
+        # The value and the gradient at a point.
+        function at(point)
+            gradient = similar(u)
+            value = first(sampler_value_and_gradient!(sampler, gradient, collect(Float64, point)))
+            (value, gradient)
+        end
+        (; text, at, fit, built, names = coordinate_names(built.layout), u)
+    end
+    same(a, b; rtol) = isequal(a, b) || isapprox(a, b; rtol)
+    # Whether the generated program binds `law` through `port` somewhere.
+    binds(text, law, port) = occursin(Regex("\\b$law\\(;[^)]*\\b$port = "), text)
+    one(response) = quote
+        t ~ Normal(0, 1000)
+        y .~ $response
+    end
+    # law, its own port, its link-space port, the response over an argument,
+    # observations, and the Distributions.jl law at the converted value.
+    laws = [
+        (:exponential, :scale, :log_scale, a -> :(Exponential.($a)), positive, s -> D.Exponential(s)),
+        (:gamma, :scale, :log_scale, a -> :(Gamma.(2.0, $a)), positive, s -> D.Gamma(2.0, s)),
+        (:inverse_gaussian, :mu, :log_mu, a -> :(InverseGaussian.($a, 2.0)), positive,
+            s -> D.InverseGaussian(s, 2.0)),
+        (:weibull, :theta, :log_theta, a -> :(Weibull.(1.5, $a)), positive, s -> D.Weibull(1.5, s)),
+        (:negative_binomial2, :mu, :log_mu, a -> :(NegativeBinomial2.($a, 3.0)), counts,
+            s -> D.NegativeBinomial(3.0, 3.0 / (3.0 + s))),
+    ]
+    prior(t) = D.logpdf(D.Normal(0, 1000), t)
+    # The window of converted values ends at 2^±256, a link-space value of
+    # ±177.45 through the exponential.
+    edge = 256 * log(2.0)
+    @test 177 < edge < 178
+    @testset "$law" for (law, own, linked, response, y, reference) in laws
+        shared = sampled(one(response(:(exp(t)))), y)
+        rows = sampled(one(response(:(exp.(t .+ zrow)))), y)
+        # One value for every row: the law's own port in one arm, the
+        # link-space port in the other. A predictor per row: link space only.
+        @test binds(shared.text, law, own) && binds(shared.text, law, linked)
+        @test binds(rows.text, law, linked) && !binds(rows.text, law, own)
+        for t in (-3.0, 0.4, 2.5)
+            @test first(shared.at([t])) ≈ prior(t) + sum(D.logpdf.(reference(exp(t)), y)) rtol = 1e-12
+        end
+        # The value and the derivative are those a predictor per row
+        # defines: at ordinary values, on both sides of each end of the
+        # window, where the law's own density is finite and its derivative
+        # is not (-400), and where the exponential underflows or overflows.
+        for t in (-800.0, -720.0, -400.0, -178.0, -177.0, -3.0, 0.4, 2.5, 177.0, 178.0, 400.0,
+                720.0, 800.0)
+            (value, gradient), (row_value, row_gradient) = shared.at([t]), rows.at([t])
+            @test same(value, row_value; rtol = 1e-12)
+            @test same(only(gradient), only(row_gradient); rtol = 1e-9)
+        end
+        # An exponential that overflows leaves a finite density with a finite
+        # derivative wherever the link-space input has one.
+        value, gradient = shared.at([720.0])
+        @test !isfinite(value) || isfinite(only(gradient))
+        # The compiled program runs the same statements: the conversion, its
+        # window test and the zero derivative of a conversion nothing reads.
+        if rk_jax_available()
+            src = jax_source(shared.built, shared.fit)
+            for t in (0.4, 720.0)
+                value, gradient = shared.at([t])
+                compiled = rk_jax_evaluate(src, "log_density",
+                    ([t], jax_raw_data(shared.fit, src)...); grad = true, prepare = true)
+                @test same(compiled.value, value; rtol = 1e-12)
+                @test same(only(compiled.grad), only(gradient); rtol = 1e-9)
+            end
+        else
+            @test_skip rk_jax_available()
+        end
+    end
+
+    # What is one value for every row: a scalar expression, and a predictor
+    # that is only an intercept, written as a named definition.
+    difference = sampled(quote
+        t1 ~ Normal(0, 1)
+        t2 ~ Normal(0, 1)
+        y .~ Gamma.(2.0, exp(t1 - t2))
+    end, positive)
+    @test binds(difference.text, :gamma, :scale) && binds(difference.text, :gamma, :log_scale)
+    named = sampled(quote
+        t ~ Normal(0, 1)
+        eta = t
+        y .~ Gamma.(2.0, exp.(eta))
+    end, positive)
+    @test binds(named.text, :gamma, :scale) && binds(named.text, :gamma, :log_scale)
+    # A parameter beside the primary one follows the same rule.
+    shape = sampled(one(:(Weibull.(exp(t), 1.5))), positive)
+    shape_rows = sampled(one(:(Weibull.(exp.(t .+ zrow), 1.5))), positive)
+    @test binds(shape.text, :weibull, :k) && binds(shape.text, :weibull, :log_k)
+    for t in (-1.0, 0.4, 2.0)
+        @test first(shape.at([t])) ≈
+            prior(t) + sum(D.logpdf.(D.Weibull(exp(t), 1.5), positive)) rtol = 1e-12
+    end
+    for t in (-800.0, -178.0, -177.0, 0.4, 177.0, 178.0, 800.0)
+        (value, gradient), (row_value, row_gradient) = shape.at([t]), shape_rows.at([t])
+        @test same(value, row_value; rtol = 1e-12)
+        @test same(only(gradient), only(row_gradient); rtol = 1e-9)
+    end
+
+    # A parameter of the unit interval keeps its link-space input for one
+    # value as for a value per row, and with it the complement near one.
+    for (law, response, y) in (
+            (:beta, a -> :(BetaLogit.($a, 3.0)), unit),
+            (:beta_binomial, a -> :(BetaBinomial2.(5, logistic.($a), 3.0)), counts))
+        shared = sampled(one(response(:t)), y)
+        rows = sampled(one(response(:(t .+ zrow))), y)
+        @test binds(shared.text, law, :logit_mu) && !binds(shared.text, law, :mu)
+        for t in (-36.0, -20.0, 0.4, 20.0, 36.0)
+            (value, gradient), (row_value, row_gradient) = shared.at([t]), rows.at([t])
+            @test same(value, row_value; rtol = 1e-12)
+            @test same(only(gradient), only(row_gradient); rtol = 1e-9)
+        end
+    end
+
+    # The count laws had a link-space density before any other law, and the
+    # laws that standardize by a scale share one reciprocal: both keep their
+    # link-space input for one value as for a value per row.
+    poisson = sampled(one(:(Poisson.(exp(t)))), counts)
+    @test binds(poisson.text, :poisson, :log_rate) && !binds(poisson.text, :poisson, :rate)
+    bernoulli = sampled(one(:(Bernoulli.(logistic(t)))), Int.(counts .> 1))
+    @test binds(bernoulli.text, :bernoulli, :logit) && !binds(bernoulli.text, :bernoulli, :p)
+    normal = sampled(one(:(Normal.(0.2, exp(t)))), reals)
+    @test binds(normal.text, :normal, :log_scale) && !binds(normal.text, :normal, :scale)
 end
 
 # An argument written through an inverse link is an ordinary value, and the

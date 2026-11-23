@@ -3148,6 +3148,86 @@ end
 _law_object(law, bindings::Pair...) =
     Expr(:call, law, Expr(:parameters, (Expr(:kw, name, value) for (name, value) in bindings)...))
 
+# A predictor that is one value for every row, by its value and not by how it
+# is written: every summand is a proven scalar (`_predictor_value_type`): a
+# sampled scalar, a scalar expression or definition, an intercept, a scalar
+# offset or covariate. A vector whose entries happen to be equal is not one.
+_one_value_predictor(plan::StructuralPlan, name::Symbol) =
+    any(p -> p.name === name, plan.predictors) &&
+        _predictor_value_type(plan, _predictor(plan, name)) === :Number
+
+# The converted values a law's own density takes without losing a value or a
+# derivative that the link-space input has: inside this window the cube of
+# the value and of its reciprocal are normal numbers, which the reverse rules
+# of the laws' own densities need (the inverse Gaussian's has the third power
+# of its mean). At a scale of `exp(-400)` the Gamma density is finite in both
+# coordinates, and its derivative only in link space.
+const _CONVERTED_WINDOW = (2.0^-256, 2.0^256)
+_converted_usable(value) =
+    :(($(_CONVERTED_WINDOW[1]) <= $value) & ($value <= $(_CONVERTED_WINDOW[2])))
+
+# The converted value of the scalar predictor `eta` as a statement of its own:
+# `inverse_link(eta)` inside the window, NaN outside it, which fails the
+# cell's test. The first statement is read by the window test alone. The
+# second evaluates the inverse link again, at zero when the first left the
+# window: an exponential that overflowed would otherwise turn the zero
+# derivative of the unused value into NaN on the way back.
+function _converted_value!(pre, name::Symbol, link, eta)
+    plain = Symbol(name, :_plain)
+    inside = _converted_usable(plain)
+    push!(pre, :($plain::Number = $(_inverse_link_expr(link, eta))))
+    push!(pre, :($name::Number =
+        ifelse($inside, $(_inverse_link_expr(link, :(ifelse($inside, $eta, 0.0)))), NaN)))
+    return name
+end
+_cv_name(label::Symbol) = Symbol(:_ppl_cv_, label)
+
+# A law's link-space input spares each row the inverse link and the logarithm
+# that undoes it. A predictor that is one value for every row has no such
+# round trip to spare, and a link-space density still exponentiates in every
+# row, where the law's own density shares its per-call work (a factor outside
+# the sum, a bound statistic). Such a predictor is converted once: these give
+# the law's own port, the converted value as a plate input, and the test
+# under which the cell binds it (`_with_converted_arm`). `nothing` for a
+# predictor per row, which keeps the link-space input alone, and for a
+# parameter of the unit interval: its converted value has lost the
+# complement, which the law's density reads beside it.
+function _converted_response!(pre, inputs, r, plan, port, parameter, domain)
+    port === parameter && return nothing
+    domain === :positive || return nothing
+    !_is_latent_location(r, plan) && _one_value_predictor(plan, r.predictor) || return nothing
+    name = _converted_value!(pre, _cv_name(r.label), r.link, _location_node(r, plan))
+    value = _thread_ref!(inputs, name)
+    return (; port = parameter, value, usable = _converted_usable(value))
+end
+function _converted_scale!(pre, inputs, r, plan, port, parameter, domain,
+        s=r.scale, label=r.label)
+    port === parameter && return nothing
+    domain === :positive || return nothing
+    s isa ScalePredictorRef && _one_value_predictor(plan, s.predictor) || return nothing
+    name = _converted_value!(pre, _cv_name(Symbol(label, :_, parameter)), s.link, s.predictor)
+    value = _thread_ref!(inputs, name)
+    return (; port = parameter, value, usable = _converted_usable(value))
+end
+
+_swap_expr(ex, old, new) = ex == old ? new :
+    ex isa Expr ? Expr(ex.head, Any[_swap_expr(a, old, new) for a in ex.args]...) : ex
+
+# `cell`, written over the law object of `bindings`, with a second arm that
+# binds the converted values (`converted`: link-space port => alternative).
+# The cell takes that arm wherever every converted value is usable, and the
+# link-space inputs otherwise, so an inverse link that leaves the window
+# keeps the density and the derivative its argument defines. The test reads
+# one value for every row: a plate decides it once per call.
+function _with_converted_arm(cell, law, bindings, converted)
+    isempty(converted) && return cell
+    own = Pair[haskey(converted, port) ? converted[port].port => converted[port].value :
+        port => value for (port, value) in bindings]
+    usable = foldl((a, b) -> :($a & $b), Any[c.usable for c in values(converted)])
+    arm = _swap_expr(cell, _law_object(law, bindings...), _law_object(law, own...))
+    return :($usable ? $arm : $cell)
+end
+
 # Emit the primary parameter in its available coordinate. Bounds belong around
 # the evidence as well as the density: an invalid parameter rejects the row
 # even if censoring would otherwise select a constant endpoint.
@@ -3159,6 +3239,9 @@ function _law_plate_stmts(r, plan, node, pw, law, parameter, auxiliary=nothing;
     port, input = _response_coordinate!(pre, r, plan, law, parameter)
     value = _thread_ref!(inputs, input)
     bindings = Pair[port => value]
+    converted = Dict{Symbol,Any}()
+    alternative = _converted_response!(pre, inputs, r, plan, port, parameter, domain)
+    alternative === nothing || (converted[port] = alternative)
     valid = if domain === :open_unit
         port === parameter ? :((0 < $value) & ($value < 1)) : :(isfinite($value))
     else
@@ -3169,6 +3252,9 @@ function _law_plate_stmts(r, plan, node, pw, law, parameter, auxiliary=nothing;
         aux_port, aux_input = _scale_coordinate!(pre, r, plan, law, auxiliary)
         aux = _thread_ref!(inputs, aux_input)
         push!(bindings, aux_port => aux)
+        alternative = _converted_scale!(pre, inputs, r, plan, aux_port, auxiliary,
+            auxiliary_domain === :closed_unit ? :unit : :positive)
+        alternative === nothing || (converted[aux_port] = alternative)
         aux_valid = if auxiliary_domain === :closed_unit
             aux_port === auxiliary ? :((0 <= $aux) & ($aux <= 1)) : :(!isnan($aux))
         else
@@ -3184,6 +3270,8 @@ function _law_plate_stmts(r, plan, node, pw, law, parameter, auxiliary=nothing;
     dist = _law_object(law, bindings...)
     cell = :($dist.logpdf($(_dovar(1))))
     cell = _wrap_evidence!(r, plan, pre, inputs, cell)
+    # A usable converted value is a valid one, so the tests above guard both arms.
+    cell = _with_converted_arm(cell, law, bindings, converted)
     cell = :($valid ? $cell : -Inf)
     if r.weights !== nothing
         cell = _weighted_cell(_thread_ref!(inputs, r.weights), cell)
@@ -3912,8 +4000,19 @@ function _nb2_plate_stmts(r::LikelihoodSpec, plan::StructuralPlan, node::Symbol,
     yv, value = _dovar(1), _dovar(2)
     phi_port, phi_input = _scale_coordinate!(pre, r, plan, :negative_binomial2, :phi)
     phi = _thread_ref!(inputs, phi_input)
-    dist = _law_object(:negative_binomial2, port => value, phi_port => phi)
-    law = m -> :($dist.$m($yv))
+    bindings = Pair[port => value, phi_port => phi]
+    dist = _law_object(:negative_binomial2, bindings...)
+    # One value for every row is converted once (`_converted_response!`). An
+    # evidence cell reads its endpoints from one law object and keeps the
+    # link-space inputs.
+    converted = Dict{Symbol,Any}()
+    if r.evidence.kind === :none
+        alternative = _converted_response!(pre, inputs, r, plan, port, :mu, :positive)
+        alternative === nothing || (converted[port] = alternative)
+        alternative = _converted_scale!(pre, inputs, r, plan, phi_port, :phi, :positive)
+        alternative === nothing || (converted[phi_port] = alternative)
+    end
+    law = m -> _with_converted_arm(:($dist.$m($yv)), :negative_binomial2, bindings, converted)
     normalizer = :(negative_binomial2(;).lognormalizer($(_dovar(1))))
     lower = port === :mu ? 0.0 : -Inf
     stmts = _additive_plate_stmts!(pre, r, plan, node, pw, inputs, law, Any[y], normalizer;
