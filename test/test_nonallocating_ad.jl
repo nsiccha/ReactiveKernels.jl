@@ -151,9 +151,9 @@ end
 # The differentiated program's constants table and hidden operands. Bound and
 # folded values leave the table as placeholders and cross as the pack.
 naad_ad_constants(prepared) = prepared.call.constants === nothing ?
-    prepared.call.f.call.constants : prepared.call.constants
+    prepared.call.f.call.value.constants : prepared.call.constants
 naad_ad_callables(prepared) = prepared.call.callables === nothing ?
-    prepared.call.f.call.callables : prepared.call.callables
+    prepared.call.f.call.value.callables : prepared.call.callables
 naad_hidden(prepared) =
     ReactiveKernels._ad_hidden_operands(prepared.call, prepared.external_values)
 

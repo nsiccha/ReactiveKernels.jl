@@ -132,6 +132,17 @@ are recorded in the git history only.
   rules of native plates, applies the shared scalar rewrites to authored
   recipes, and keeps each prepared kernel's rewrite setting. `jax_source`
   applies those rewrites inside spliced endpoint calls.
+- A gradient prepared for a kernel with bound values no longer costs more for
+  an endpoint that a lazy branch arm calls in place. Such an endpoint is
+  prepared once where its caller is defined, and it was read as bound data:
+  its plan's arrays crossed the backend as hidden operands, the body rebuilt
+  it from them on every call, and the tables that hold it were part of the
+  differentiated callable, for every byte of which a reverse call pays
+  whether or not the arm runs. The prepared endpoint now stays in the table
+  and the callable reaches the backend as one reference. A regression model
+  whose density keeps a formula of its own for one arm took 157 ns per
+  gradient where its one-arm twin took 143, and takes the twin's time. The
+  operands of a gradient call are unchanged.
 
 ## 0.1.378
 

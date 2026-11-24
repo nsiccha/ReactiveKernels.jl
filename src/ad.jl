@@ -346,8 +346,24 @@ end
 # packs per type were tried first: a ragged operand loaded from such a heap
 # vector inside the inlined body failed native Reverse with "Illegal cached
 # pointer"; read from the immutable named tuple it differentiates cleanly.)
+#
+# The packed call holds the externalized call behind one reference
+# (`_ADReference`), so the callable the backend receives is one pointer wide.
+# A reverse backend's call paid for every byte the callable held inline, which
+# is the operation table and the constants that stay in it. An endpoint called
+# in place inside a lazy arm is a prepared child of 208 bytes wherever it is
+# held, so a model whose density keeps a formula of its own for one arm
+# carried 1072 bytes where its one-arm twin carried 16, and its gradient took
+# 157 ns against 143 although the arm never ran; behind the reference both
+# take 140 to 143. The reference's field is constant: what the body reads
+# through it is as fixed as a field of the immutable call was. The operand
+# pack still crosses by value, each operand a value of the call as before.
+mutable struct _ADReference{T}
+    const value::T
+end
+
 struct _PackedOperandCall{K}
-    call::K
+    call::_ADReference{K}
 end
 
 Base.@nospecializeinfer function _pack_hidden_operands(
@@ -364,7 +380,8 @@ Base.@nospecializeinfer function _pack_named_hidden_operands(
     length(names) == length(values) || throw(ArgumentError(
         "internal: $(length(values)) hidden operand(s) but $(length(names)) " *
         "name(s) derived from the bound slots"))
-    packed = _kernel_new_instance(_PackedOperandCall{typeof(call)}, (call,))
+    packed = _kernel_new_instance(_PackedOperandCall{typeof(call)},
+        (_kernel_new_instance(_ADReference{typeof(call)}, (call,)),))
     operands = _kernel_new_instance(NamedTuple{names,typeof(values)}, values)
     packed, (operands,)
 end
@@ -447,7 +464,7 @@ end
     forwarded = Any[[:(getfield(args, $index)) for index in 1:N-1];
                     [:(getfield(getfield(args, $N), $field))
                      for field in 1:fieldcount(args[N])]]
-    :(Base.@inline getfield(call, :call)($(forwarded...)))
+    :(Base.@inline getfield(getfield(call, :call), :value)($(forwarded...)))
 end
 
 # The hidden operands in their original order, as the unpacked externalized

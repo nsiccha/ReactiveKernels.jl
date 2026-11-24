@@ -8930,10 +8930,16 @@ _bound_value_leaf(value) = value isa Number ||
 # whose readonly proof native Reverse cannot then always complete.
 _bound_record(value) = _bound_record_type(typeof(value)) &&
     _has_external_bound_array(_bound_record_fields(value), 0)
+#
+# A prepared child (`_KernelPreparedChild`, an endpoint a lazy arm calls in
+# place) is code, not a record: the arrays it reaches are its plan's, which no
+# call reads, and its own tables', which its own call alone reads. Read as a
+# record, each child sent its plan's five arrays across as hidden operands and
+# the body rebuilt the child from them on every call.
 _bound_record_type(T::DataType) = isconcretetype(T) && isstructtype(T) &&
     !ismutabletype(T) && fieldcount(T) > 0 &&
     !(T <: Union{Tuple,NamedTuple,AbstractArray,Number,Function,Type,
-                 Module,Symbol,AbstractString})
+                 Module,Symbol,AbstractString,_KernelPreparedChild})
 _bound_record_type(T) = false
 _bound_record_fields(value) =
     ntuple(i -> getfield(value, i), Val(fieldcount(typeof(value))))
