@@ -16,7 +16,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.1.379
+## 0.1.381
 
 - A plate reduced by an additive fold is evaluated through the summed-plate
   passes in more spellings than `sum(p)`: `sum(p; init = 0.0)`,
@@ -143,6 +143,20 @@ are recorded in the git history only.
   whose density keeps a formula of its own for one arm took 157 ns per
   gradient where its one-arm twin took 143, and takes the twin's time. The
   operands of a gradient call are unchanged.
+
+## 0.1.380
+
+- A scheduled prefix plate can capture more than 32 operands under
+  `type_stability = :error`. Inline and threaded chunks pass those operands
+  to the generated cell loop in one tuple. The audit follows the same call.
+
+## 0.1.379
+
+- Native Enzyme preparation checks each opt-in summed-plate rule at the
+  exemplar. A skipped plate, an unchecked schedule or a rule Enzyme declines
+  uses the ordinary inline derivative. Other plates can keep their checked
+  schedules. If the exemplar throws during verification, all plates use
+  ordinary differentiation. The visit recorder runs only during preparation.
 
 ## 0.1.378
 
