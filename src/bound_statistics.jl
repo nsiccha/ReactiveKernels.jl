@@ -746,6 +746,22 @@ function _ls_operand(p::Plan, v::Value, dataonly, guarded, depth)
     names, source = source
     length(names) == length(r.inputs) || return _LSLive(id, v)
     env = Dict{Symbol,Any}(zip(names, r.inputs))
+    # A named projection of a live vector (`beta1 = beta[1]`) is a live number
+    # of its own. Read as a position of its owner (`_ls_expr`) its recipe would
+    # be a producer of the location, which the statistics arm drops, and the
+    # guard of a scale defined after it could no longer start before that
+    # recipe (`_ls_weighted_rewrite`): the plate would keep its rows.
+    if Meta.isexpr(source, :ref, 2) && source.args[1] isa Symbol && source.args[2] isa Int
+        container = get(env, source.args[1], nothing)
+        if container isa Value && !(canon_id(g, container.id) in dataonly)
+            T = valtype(container)
+            if T !== Union{} && T <: AbstractVector{<:Real}
+                entry = declared === Any ? _promote_op(getindex, T, Int) : declared
+                entry !== Union{} && entry <: Number &&
+                    return _LSLive(id, Value{entry}(v.id, v.name))
+            end
+        end
+    end
     x = _ls_expr(p, source, env, dataonly, guarded, depth + 1, false)
     if x === nothing && declared === Any && Meta.isexpr(source, :ref, 2)
         owner, slot = source.args

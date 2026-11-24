@@ -1053,4 +1053,63 @@ end
     end
 end
 
+# The hand-written regressions of the examples package: each coefficient is a
+# named position of one live vector, the location a plate over those names,
+# and the scale is defined after them (`earn_height.jl`).
+@kernel ls_named_positions(unconstrained::Vector{Float64}, x::Vector{Float64},
+                           y::Vector{Float64}) = begin
+    beta1::Float64 = unconstrained[1]
+    beta2::Float64 = unconstrained[2]
+    log_sigma::Float64 = unconstrained[3]
+    sigma::Float64 = exp(log_sigma)
+    mu = plate(x, beta1, beta2) do xi, b1, b2
+        b1 + b2 * xi
+    end
+    lp = plate(y, mu, sigma) do yi, mi, s
+        normal(mi, s).logpdf(yi)
+    end
+    total::Float64 = sum(lp) + log_sigma
+    return total
+end
+# The same with untyped names and the log scale as an input of its own.
+@kernel ls_untyped_positions(beta::Vector{Float64}, log_sigma::Float64, x::Vector{Float64},
+                             y::Vector{Float64}) = begin
+    beta1 = beta[1]
+    beta2 = beta[2]
+    sigma::Float64 = exp(log_sigma)
+    mu = plate(x, beta1, beta2) do xi, b1, b2
+        b1 + b2 * xi
+    end
+    lp = plate(y, mu, sigma) do yi, mi, s
+        normal(mi, s).logpdf(yi)
+    end
+    total::Float64 = sum(lp) + log_sigma
+    return total
+end
+
+@testset "a named position of a live vector is a live coefficient" begin
+    rng = Xoshiro(20261123)
+    n = 300
+    # Distinct rows, so no grouping of equal rows costs less than the fit.
+    x = 60 .+ 10 .* rand(rng, n)
+    y = 3 .+ 0.5 .* x .+ 0.8 .* randn(rng, n)
+    for (kernel, point) in ((ls_named_positions, ([0.3, 0.45, -0.2],)),
+                            (ls_untyped_positions, ([0.3, 0.45], -0.2)))
+        k = prepare(kernel; bound = (; x, y))
+        literal = prepare(kernel; bound = (; x, y), bound_statistics = false)
+        # The plate reads the fit: read as positions of the vector, the names
+        # were producers of the location, the guard of the later scale could
+        # not start before them, and the plate kept its rows.
+        @test length(_weighted_fits(k)) == 1
+        @test all(s -> s.fit.usable, _weighted_fits(k))
+        @test isempty(_weighted_fits(literal))
+        @test k(point...) ≈ literal(point...) rtol = 1e-12
+        _, grad = _value_gradient(k, point...)
+        _, ref = _value_gradient(literal, point...)
+        for (g, r) in zip(grad, ref)
+            @test collect(g) ≈ collect(r) rtol = 1e-10
+        end
+    end
+end
+
 end
