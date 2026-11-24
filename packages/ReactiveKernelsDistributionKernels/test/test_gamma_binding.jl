@@ -64,4 +64,22 @@ end
         end
     end
 end
+
+@testset "Gamma log density and log-rate gradient near product overflow" begin
+    density = plate(DKS.gamma.logpdf; have = (:x, :shape, :log_rate),
+        want = :logpdf, batched = (:x,))
+    log_rate = 971.7923471450433
+    x = ldexp(1.0, -378)
+    xs = [x]
+    prepared = prepare_ad(density, DI.AutoEnzyme(; mode = Enzyme.Reverse),
+        xs, 1.0, log_rate; active = :log_rate)
+    # At shape one the rate itself overflows. Its product with x is just
+    # below floatmax(), and its product with 2x genuinely overflows.
+    for observation in (x / 2, x, 2x)
+        xs[1] = observation
+        product = exp(BigFloat(log_rate)) * observation
+        @test density(xs, 1.0, log_rate) ≈ Float64(log_rate - product) rtol=1e-12
+        @test ad_gradient(prepared, xs, 1.0, log_rate) ≈ Float64(1 - product) rtol=1e-12
+    end
+end
 end
