@@ -24,6 +24,9 @@ Requires ReactiveKernels 0.1.381.
   coordinate whose exponential is not representable. `bernoulli`, `binomial`
   and the zero-inflated binomials derive `p` from a supplied `logit` with
   `LogExpFunctions.logistic`.
+- The Gamma log density uses a scalar derivative rule in the log-rate tails.
+  At unit shape the slope at a finite positive observation is `-exp(log_rate)`,
+  including subnormal rates whose product with the observation rounds to zero.
 - A law given a parameter and that parameter's logarithm together reads both,
   as in 0.1.17 (Normal, Cauchy, Laplace, Logistic, Student-t, LogNormal,
   Exponential, Gamma with a rate): the route of the log coordinate states its

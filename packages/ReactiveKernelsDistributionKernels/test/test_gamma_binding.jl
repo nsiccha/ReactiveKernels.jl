@@ -45,6 +45,32 @@ end
     end
 end
 
+@testset "Gamma's formula beyond a representable rate differentiates as its text" begin
+    # The formula's partials are stated in its graph. At an ordinary point
+    # they are what the backend's ordinary reverse pass reads off the text.
+    text(x, shape, log_rate, log_shape_gamma) =
+        shape * (log_rate + log(x)) - log(x) - log_shape_gamma - exp(log_rate + log(x))
+    rule = DKS._gamma_beyond_logpdf
+    for point in ((0.5, 2.0, 0.3, 0.1), (3.0, 0.5, -1.2, 0.7), (1e-3, 4.0, 5.0, 1.8))
+        @test rule(point...) ≈ text(point...) rtol=1e-13
+        for mask in 1:15
+            arguments = ntuple(i -> (mask >> (i - 1)) & 1 == 1 ? Enzyme.Active(point[i]) :
+                Enzyme.Const(point[i]), 4)
+            stated = only(Enzyme.autodiff(Enzyme.Reverse, Enzyme.Const(rule), Enzyme.Active,
+                arguments...))
+            ordinary = only(Enzyme.autodiff(Enzyme.Reverse, Enzyme.Const(text), Enzyme.Active,
+                arguments...))
+            for i in 1:4
+                if stated[i] === nothing
+                    @test ordinary[i] === nothing
+                else
+                    @test stated[i] ≈ ordinary[i] rtol=1e-12
+                end
+            end
+        end
+    end
+end
+
 @testset "Unit-shape Gamma observation gradients across rate overflow" begin
     density = plate(DKS.gamma.logpdf; have = (:x, :shape, :log_rate),
         want = :logpdf, batched = (:x,))
@@ -61,6 +87,24 @@ end
         @test axes(gradient) == axes(xs)
         for slope in gradient
             @test slope ≈ Float64(-rate) rtol=1e-12
+        end
+    end
+end
+
+@testset "Unit-shape Gamma observation gradients at subnormal rates" begin
+    density = plate(DKS.gamma.logpdf; have = (:x, :shape, :log_rate),
+        want = :logpdf, batched = :x)
+    xs = [1e-300, 0.01, 1.0]
+    prepared = prepare_ad(density, DI.AutoEnzyme(; mode = Enzyme.Reverse),
+        xs, 1.0, -710.0; active = :x)
+    for log_rate in (-710.0, -720.0, -740.0)
+        # At unit shape the slope is the same at every positive observation,
+        # even when multiplying the rate by the observation rounds to zero.
+        expected = Float64(-exp(BigFloat(log_rate)))
+        slopes = ad_gradient(prepared, xs, 1.0, log_rate)
+        @test axes(slopes) == axes(xs)
+        for slope in slopes
+            @test slope ≈ expected rtol=1e-12 atol=eps(0.0)
         end
     end
 end

@@ -1121,6 +1121,31 @@ end
          (x == 0 && shape == 1 ? 0.0 : (shape - 1) * log_x) - rate * x) : -Inf
 end
 
+# Positive observations in the log-rate tails. Keeping log(x) inside the
+# rule lets the ordinary arm's reverse pass omit its value when unused.
+# Use the natural logarithm here: converting from log2 can tip a finite
+# rate-observation product over the Float64 overflow boundary.
+@kernel _gamma_beyond_logpdf_graph(x::Float64, shape::Float64, log_rate::Float64,
+        log_shape_gamma::Float64) = begin
+    log_x::Float64 = log(x)
+    log_product::Float64 = log_rate + log_x
+    product::Float64 = exp(log_product)
+    value::Float64 = shape * log_product - log_x - log_shape_gamma - product
+    # At small rates the product can underflow even while the rate is
+    # representable. At large rates combine the terms before dividing so
+    # neither the rate nor the shape term has to be representable on its own.
+    d_x::Float64 = log_rate < 0 ? (shape - 1) / x - exp(log_rate) : (shape - 1 - product) / x
+    d_shape::Float64 = log_product
+    d_log_rate::Float64 = shape - product
+    d_log_shape_gamma::Float64 = -1.0
+    return value, d_x, d_shape, d_log_rate, d_log_shape_gamma
+end
+const _gamma_beyond_logpdf = scalar_derivative_rule(_gamma_beyond_logpdf_graph;
+    primal = :value,
+    partials = (x = :d_x, shape = :d_shape, log_rate = :d_log_rate,
+                log_shape_gamma = :d_log_shape_gamma),
+    name = :_gamma_beyond_logpdf)
+
 @kernel _gamma_linked_logpdf(x::Float64, shape::Float64, log_rate::Float64,
         log_shape_gamma::Float64, log_x::Float64) = begin
     # The rate where it is representable: the reciprocal scale of `-log_rate`,
@@ -1138,7 +1163,7 @@ end
                 # Preserve the observation derivative at a finite density boundary.
                 shape * log_rate - log_shape_gamma + (shape == 1 ? 0.0 : (shape - 1) * log_x) -
                     _split_scale_product(x, log_rate) :
-                shape * (log_rate + log_x) - log_x - log_shape_gamma - exp(log_rate + log_x)) : -Inf)
+                _gamma_beyond_logpdf(x, shape, log_rate, log_shape_gamma)) : -Inf)
 end
 
 const GAMMA_KERNEL_SOURCE = raw"""

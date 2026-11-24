@@ -211,6 +211,44 @@ end
     @test at_location ≈ [-0.5 * log(2π) + 800.0, -0.5 * log(2π) - 800.0] rtol=1e-14
 end
 
+@testset "Gamma log-rate tail densities" begin
+    linked = _prepared(:gamma, :rate, :coordinate)
+    # The function is the formula, also where the rate times the observation
+    # is finite though the rate is not; the cell's shape is the fixture's.
+    formula(x, shape, log_rate) = setprecision(BigFloat, 1024) do
+        lx = log(big(x))
+        Float64(shape * (log_rate + lx) - lx - Laws.loggamma(shape) - exp(log_rate + lx))
+    end
+    _same(a, b) = isequal(a, b) || isapprox(a, b; rtol = 1e-12)
+    cell_shape = SETTINGS[:gamma][1].shape
+    for (x, shape, log_rate) in ((0.5, 2.0, 800.0), (1e-300, 2.5, 1000.0),
+                                 (3.0, 0.5, -800.0), (5e-324, 2.0, 720.0))
+        @test _same(Laws._gamma_beyond_logpdf(x, shape, log_rate, Laws.loggamma(shape)),
+                    formula(x, shape, log_rate))
+        @test _same(only(linked([x], [1.0], [log_rate])), formula(x, cell_shape, log_rate))
+    end
+end
+
+@testset "gamma's formula for a rate beyond the floats states its partials" begin
+    partials(x, shape, log_rate) = setprecision(BigFloat, 1024) do
+        lx = log(big(x))
+        product = exp(log_rate + lx)
+        (Float64((shape - 1 - product) / x), Float64(log_rate + lx),
+         Float64(shape - product), -1.0)
+    end
+    _same(a, b) = isequal(a, b) || isapprox(a, b; rtol = 1e-12)
+    rule = Laws._gamma_beyond_logpdf
+    for (x, shape, log_rate) in ((0.5, 2.0, 0.3), (1e-300, 2.5, 690.0), (1e300, 0.5, -720.0),
+                                 (5e-324, 1.0, 710.0), (1e-300, 1.0, 710.0),
+                                 (5e-324, 2.0, 720.0), (1e-310, 1.0 + 1e-3, 700.0))
+        cut = RK.derivative_cut(rule, (true, true, true, true), x, shape, log_rate,
+            Laws.loggamma(shape))
+        @test first(cut) == rule(x, shape, log_rate, Laws.loggamma(shape))
+        @test all(map(_same, Base.tail(cut), partials(x, shape, log_rate)))
+    end
+    @test RK.derivative_cut(rule, (true, false, false, false), 5e-324, 1.0, 710.0, 0.0)[2] == -Inf
+end
+
 @testset "every endpoint from a log coordinate alone converts nothing it need not" begin
     # A law's density endpoints (a LogNormal has three: the density, its
     # kernel and its normalizer) plan from the log coordinate without `exp` of
