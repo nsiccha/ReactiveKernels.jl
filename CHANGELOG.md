@@ -16,7 +16,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.1.373
+## 0.1.378
 
 - A plate reduced by an additive fold is evaluated through the summed-plate
   passes in more spellings than `sum(p)`: `sum(p; init = 0.0)`,
@@ -132,6 +132,88 @@ are recorded in the git history only.
   rules of native plates, applies the shared scalar rewrites to authored
   recipes, and keeps each prepared kernel's rewrite setting. `jax_source`
   applies those rewrites inside spliced endpoint calls.
+
+## 0.1.377
+
+- A reader that `vectorize` or `prepare_batched` builds with
+  `schedule = NativeScheduling(...)` prepares under `type_stability = :error`
+  when its program has concretely typed inputs and a data-only prefix plate.
+  The code audit (`type_stability_level = :rk` or `:all`) no longer reports
+  the launcher that runs a prefix plate's cells across worker tasks. That
+  launcher reads the call's worker budget from task-local storage and
+  dispatches the cells at run time, once per call of the plate. The audit
+  checks the cells it dispatches instead, with the operand types the
+  prepared program passes, so at `:all` a client function those cells call
+  is still reported. Under the default `type_stability = :warn` the same
+  reader no longer logs that warning.
+- The table through which a scheduled prefix's cells share a call's result
+  is type stable, apart from one read of its untyped slot under its lock,
+  which the audit lists as justified. A reduced prefix plate whose cells
+  share a call no longer returns that call's table from its plate program,
+  whose result type was not concrete.
+
+## 0.1.376
+
+- Indexed JAX events can reuse a data-dependent row lookup across draws.
+  An observation grid that reads a single coefficient row for a station
+  evaluates that row once and broadcasts it across the observations.
+  Dynamic repeated indices use a direct lookup table.
+
+## 0.1.375
+
+- The opt-in generated reverse of summed plates (`with_plate_reverse`, the
+  `plate_reverse` preference) takes its one pass on more programs, and where
+  it engaged at a loss it no longer does. Measured through the public
+  non-allocating sampler on Julia 1.13.1 with Enzyme dogfood, 2,000 rows:
+  - A likelihood that a data-bound branch partitions (a count likelihood's
+    zero and positive rows) reads its group effects through a composed
+    gather. Each part now takes the grouped one pass with one buffer entry
+    per group. A grouped Poisson gradient took 0.59 of ordinary Enzyme's time
+    and 1.08 of a hand-written gradient's; before, the rule did not engage.
+  - Several gathered operands, such as two crossed grouping factors, keep
+    ordinary arithmetic under one range check. Before, every cell took the
+    separate-exponent quotient: ten times ordinary Enzyme on a crossed
+    Gaussian model, now 0.68.
+  - Quotient partials use plain arithmetic while their products stay in the
+    normal range, with the same bits, and the separate-exponent form outside
+    it. A grouped negative-binomial gradient went from 1.09 to 0.80 of
+    ordinary Enzyme.
+  - A cell that selects with `ifelse` on a predicate over active values is
+    differentiated. Before, the plate was refused.
+  - The range check behind the shared reciprocal measures the binary
+    exponents of the values a sweep reads and charges them against the
+    `Float64` range. Before, any value outside 2⁻⁴⁰ to 2⁴⁰ selected the
+    separate-exponent sweep. A grouped Gaussian whose response and scale are
+    multiplied by 10¹³ or 10⁻¹³ now takes the time it takes at unit scale
+    (1.08 and 0.97 µs against 1.00) instead of 38 µs.
+  - The program chooses the schedule from operand types and sizes before the
+    backend sees the call, and the one-pass reverse no longer depends on
+    operands staying unchanged after the primal. Every prepared operator
+    (`prepare_ad` and its relatives, over allocating and non-allocating
+    kernels) evaluates once at its exemplar. If the backend refused a rule
+    call there, the operator is prepared again with the plates inline, as
+    without the generated reverse, so no later evaluation pays for a refused
+    rule. A plate whose call cannot be checked this way keeps no rule: the
+    one-shot forms (`ad_gradient(kernel, backend, ...)`) and a call at the
+    operand limit differentiate the plate inline.
+
+## 0.1.374
+
+- Indexed JAX density events can read a value produced by
+  `jax.lax.platform_dependent`. When the device selects one implementation
+  for the whole batch, `vmap` can batch both the selected rows and their
+  gradients. If a branch depends on the individual point, each lane still
+  executes only its selected arm, including when a loop carry supplies the
+  branch condition.
+
+## 0.1.373
+
+- In a native summed plate, a straight-line cell can use a vector logarithm
+  for a sum of Float64 exponentials, including the shifted normalizer of a
+  positional categorical likelihood. Preparation applies stable rewrites
+  first, so a two-term log-add-exp retains its overflow-safe evaluation.
+  The vector logarithm can differ from Base by a last-place rounding step.
+  Ordinary reverse mode uses the Base logarithm and its reciprocal partial.
 
 ## 0.1.372
 
