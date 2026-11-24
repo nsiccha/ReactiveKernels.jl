@@ -25,8 +25,9 @@ Requires ReactiveKernels 0.1.381.
   and the zero-inflated binomials derive `p` from a supplied `logit` with
   `LogExpFunctions.logistic`.
 - The Gamma log density uses a scalar derivative rule in the log-rate tails.
-  At unit shape the slope at a finite positive observation is `-exp(log_rate)`,
-  including subnormal rates whose product with the observation rounds to zero.
+  Native reverse mode preserves the unit-shape slope `-exp(log_rate)` at a
+  finite positive observation even when the rate-observation product underflows.
+  CPU JAX still gives a zero observation slope at log rate −740.
 - A law given a parameter and that parameter's logarithm together reads both,
   as in 0.1.17 (Normal, Cauchy, Laplace, Logistic, Student-t, LogNormal,
   Exponential, Gamma with a rate): the route of the log coordinate states its
