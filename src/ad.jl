@@ -1094,6 +1094,13 @@ function _ad_na_rebound(kernel::NonAllocatingKernel, program::_ADNAProgram)
     program.f, ad_caches, ad_constants, ops, program.stmts, program
 end
 
+# Prepared kernel types can encode an entire model. Keep function names and
+# source locations without printing those types in every stack frame.
+function _ad_exemplar_exception(err, bt)
+    frames = [Base.StackTraces.StackFrame(f.func, f.file, f.line) for f in stacktrace(bt)]
+    CapturedException(err, frames)
+end
+
 # Seed the primal caches with one call at the exemplars. Preparation needs the
 # exemplars' types and shapes, not a point where the program evaluates: a call
 # that throws (an ODE that does not integrate at the exemplar, a domain error)
@@ -1114,7 +1121,7 @@ function _ad_na_seed!(kernel::NonAllocatingKernel, exemplars::Tuple)
               "program threw there. The preparation continues: the operations " *
               "that evaluation did not reach allocate on every gradient call, " *
               "with unchanged values and gradients. Prepare at a point where " *
-              "the program evaluates for their buffers to be reused." exception = err
+              "the program evaluates for their buffers to be reused." exception = _ad_exemplar_exception(err, catch_backtrace())
     end
     nothing
 end

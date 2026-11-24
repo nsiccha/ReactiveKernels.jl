@@ -196,6 +196,15 @@ end
     @test e isa DerivativeAllocationError
     @test occursin("an allocation on Julia's heap", only(e.messages))
     @test occursin("ad_allocations = :error", sprint(showerror, e))
+    # log(s) throws at a negative scale. The strict audit must keep both the
+    # compiled allocation finding and the location of the failed evaluation.
+    bad_scale = (0.1, 0.5, -1.2, x, y)
+    failed = refusal(() -> prepare_ad(kernel, backend, bad_scale...; active = :a,
+                                      ad_allocations = :error))
+    @test failed isa DerivativeAllocationError
+    message = sprint(showerror, failed)
+    @test occursin("DomainError", message) && occursin("rk:total", message)
+    @test occursin("an allocation on Julia's heap", message)
     # A setting other than `:ignore` checks the derivative at every level.
     @test_throws DerivativeAllocationError prepare_ad(kernel, backend, args...; active = :a,
         ad_allocations = :error, type_stability_level = :values)

@@ -248,7 +248,7 @@ _ad_operator_evaluation(::Val{:third}, prepared, point, seeds, contexts) =
 
 # An evaluation that threw: the report still holds what it reached.
 struct _ADEvaluationFailure
-    exception::Any
+    exception::CapturedException
 end
 
 # Check the derivative native Enzyme compiles for `prepared` with the settings
@@ -288,15 +288,13 @@ function _ad_evaluation_report(reporter, op, prepared, point, seeds, contexts)
             Base.invokelatest(f, args...)
         catch err
             err isa Union{InterruptException,_PRDeclined} && rethrow()
-            _ADEvaluationFailure(err)
+            _ADEvaluationFailure(_ad_exemplar_exception(err, catch_backtrace()))
         end
     end
     report.value isa _ADEvaluationFailure &&
         @warn "The check of the derivative native Enzyme compiles evaluates the " *
               "prepared operator once at the exemplar, and the program threw " *
-              "there. The preparation is kept: the check covers the derivatives " *
-              "that evaluation reached, and whatever it did not reach compiles at " *
-              "its first call." exception = report.value.exception
+              "there. The check covers the derivatives that evaluation reached." exception = report.value.exception
     report
 end
 
@@ -382,9 +380,7 @@ end
 function _derivative_message(::Val{:unstable}, derivative, findings, program)
     "ReactiveKernels: $(_derivative_description(derivative, program)) is not type " *
     "stable:\n" * join(map(_derivative_finding_line, findings), "\n") *
-    "\nEvery evaluation pays for the dynamic dispatch, and Enzyme compiles a further " *
-    "derivative for each call it differentiates at run time. Make the code these " *
-    "lines name type stable. `ad_derivative_report` lists every finding."
+    "\n`ad_derivative_report` lists every finding."
 end
 
 function _derivative_message(::Val{:allocations}, derivative, findings, program)
@@ -400,10 +396,8 @@ _derivative_error(::Val{:allocations}, messages) = DerivativeAllocationError(mes
 
 # Warn once per process about each derivative's findings of one kind
 # (`:unstable` or `:allocations`), or refuse them.
-_report_derivative_findings(kind, pairs, program, mode::Symbol) =
-    _report_derivative_findings(kind, pairs, program, Val(mode))
-_report_derivative_findings(kind, pairs, program, ::Val{:ignore}) = nothing
-function _report_derivative_findings(kind, pairs, program, ::Val{:warn})
+_report_derivative_findings(kind, pairs, program, ::Val{:ignore}, value) = nothing
+function _report_derivative_findings(kind, pairs, program, ::Val{:warn}, value)
     for (derivative, findings) in _findings_by_derivative(pairs)
         id = (:derivative_finding, kind, derivative.func, derivative.mode,
               map(f -> (f.kind, f.callee, f.sweep, f.frames), findings))
@@ -411,10 +405,16 @@ function _report_derivative_findings(kind, pairs, program, ::Val{:warn})
             :type_stability maxlog = 1 _id = id
     end
 end
-function _report_derivative_findings(kind, pairs, program, ::Val{:error})
+function _report_derivative_findings(kind, pairs, program, ::Val{:error}, value)
     messages = [_derivative_message(kind, derivative, findings, program)
                 for (derivative, findings) in _findings_by_derivative(pairs)]
-    isempty(messages) || throw(_derivative_error(kind, messages))
+    isempty(messages) && return nothing
+    if value isa _ADEvaluationFailure
+        cause = sprint(showerror, value.exception; context = :limit => true)
+        messages[1] = "The prepared operator threw at the exemplar.\n" * cause *
+                      "\n\n" * first(messages)
+    end
+    throw(_derivative_error(kind, messages))
 end
 
 # Check the report of one evaluation: its unstable calls with the
@@ -433,7 +433,7 @@ function _report_derivative(report::ADDerivativeReport, program::Type,
               ").") _group = :type_stability maxlog = 1 _id = (:derivative_uninspected, program)
         return nothing
     end
-    _report_derivative_findings(Val(:unstable), report.unstable, program, stability)
-    _report_derivative_findings(Val(:allocations), report.allocations, program, allocations)
+    _report_derivative_findings(Val(:unstable), report.unstable, program, Val(stability), report.value)
+    _report_derivative_findings(Val(:allocations), report.allocations, program, Val(allocations), report.value)
     nothing
 end
