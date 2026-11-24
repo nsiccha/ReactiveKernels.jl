@@ -143,6 +143,13 @@ are recorded in the git history only.
   whose density keeps a formula of its own for one arm took 157 ns per
   gradient where its one-arm twin took 143, and takes the twin's time. The
   operands of a gradient call are unchanged.
+- A scalar derivative rule over four inputs differentiates in reverse mode
+  with Enzyme whichever inputs are active. The adapter selected the cut of the
+  rule's graph from the activity pattern held as a value, which inference does
+  not resolve for a rule type of that size: with the first input inactive the
+  reverse pass ended in `fatal error in type inference (type bound)`. It now
+  reads the pattern from the argument types, as the adapter of the vector
+  rules does.
 
 ## 0.1.380
 
