@@ -301,18 +301,17 @@ ReactiveKernels._rk_shared_part(::typeof(_scaled_residual)) =
 # log coordinate reads one bound value where the ordinary route reads two (the
 # parameter and its logarithm), so at the cost of ordinary recipes it is chosen
 # even in a cell bound with both, and the cell takes an exponential where it
-# only has to divide. Two costs, the same in every law, settle all three
-# bindings:
+# only has to divide. The helper kernels below state what the exponentials
+# cost, the same in every law, and that settles all three bindings:
 #
-#   - the computation in the log coordinate costs two more than the ordinary
-#     one, so a cell bound with both takes the ordinary route, which reads one
-#     bound value more;
-#   - converting the log coordinate costs three, so a cell bound with the log
-#     coordinate alone never converts it to take the ordinary route (which
-#     would lose its tails: a log scale of -800 converts to zero).
+#   - a cell bound with both takes the ordinary route: the route of the log
+#     coordinate costs more than the one bound value it saves;
+#   - a cell bound with the log coordinate alone takes its own route:
+#     converting the coordinate costs more than that route does, and would
+#     lose its tails (a log scale of -800 converts to zero);
+#   - a cell bound with the parameter alone is unchanged.
 #
-# The laws use these through the helper kernels below. Their own sources
-# carry no recipe metadata.
+# The laws' own sources carry no recipe metadata.
 
 # `parameter = exp(log coordinate)`. A law names this conversion before the
 # logarithm of the parameter: the logarithm then finds its inverse present
@@ -323,15 +322,41 @@ ReactiveKernels._rk_shared_part(::typeof(_scaled_residual)) =
     @recipe (cost = 3) value::Float64 = exp(log_value)
 end
 
-# The standardized displacement of an observation from a log scale. Its value
+# The standardized displacement of an observation from a log scale, for the
+# endpoints that read it as such (the distribution functions). Its value
 # carries the name the laws' own `z` of `standardized` has, so a prepared
 # program names it the same by either route.
 @kernel _log_scale_residual(x::Float64, location::Float64, log_scale::Float64) = begin
     @recipe (cost = 3) standardized__z::Float64 = _scaled_residual(x - location, log_scale)
 end
 
+# The reciprocal scale of a log scale for a density: `exp(-log_scale)` where
+# that is representable, taken at zero elsewhere, which is the value of
+# `_reciprocal_scale`. A density from a log scale alone reads it as a value of
+# its own, multiplies by it, and selects between that and the formula of its
+# tails last. A plate over cells that share the log scale then takes one
+# exponential per call, and its cell is the arithmetic of the ordinary density
+# with a product for the quotient, in the value and in the reverse sweep
+# alike. A selection inside the standardized value, with arithmetic after it,
+# costs the reverse sweep more than twice that.
+#
+# The recipe states the exponential itself and does not call
+# `_reciprocal_scale`: a cell whose log scale differs by cell then runs the
+# kernel's own exponential in its loop, where a call of the function runs the
+# library's (a Normal cell 2.3 against 3.1 ns, an Exponential cell 2.1 against
+# 2.9; one value for every cell costs the same either way).
+#
+# Its cost is more than one bound value and less than two recipes: with the
+# product it stands for the ordinary quotient at 2.5. A cell bound with a scale
+# and its logarithm therefore takes the ordinary density, and a cell bound with
+# the log scale alone takes this one before it would convert (3) and divide.
+@kernel _reciprocal_link(log_scale::Float64) = begin
+    @recipe (cost = 1.5) value::Float64 =
+        exp(ifelse(_representable_log_scale(log_scale), -log_scale, 0.0))
+end
+
 const LOCATION_SCALE_SOURCE = raw"""
-using ReactiveKernelsDistributionKernels.DistributionKernelSources: _exp_link, _log_scale_residual
+using ReactiveKernelsDistributionKernels.DistributionKernelSources: _exp_link, _log_scale_residual, _reciprocal_link, _representable_log_scale, _standardized_logscale
 using ReactiveKernelsDistributionKernels.DistributionKernelSources: loggamma, logbeta, rk_beta_inc, rk_student_tail, _standard_normal_logcdf, _student_log_tail, _student_log1p
 using SpecialFunctions: erfc, erfcinv, beta_inc_inv
 using LogExpFunctions: log1pexp
@@ -428,8 +453,15 @@ end
         # on exponentiation still represents a positive scale.
         log_density::Float64 = standard.logpdf(z) -
             (scale == 0 && x != location ? 0.0 : log_scale)
-        log_density::Float64 = standard.logpdf(z) -
-            (log_scale == -Inf && x != location ? 0.0 : log_scale)
+        # From a log scale alone: a product with the reciprocal scale where
+        # that is representable, selected last, so that the cell of a plate
+        # stays arithmetic there; the tails take the other arm.
+        reciprocal::Float64 = _reciprocal_link(log_scale)
+        product::Float64 = (x - location) * reciprocal
+        linked::Float64 = standard.logpdf(product)
+        log_density::Float64 = _representable_log_scale(log_scale) ? linked - log_scale :
+            standard.logpdf(_standardized_logscale(x - location, log_scale)) -
+                (log_scale == -Inf && x != location ? 0.0 : log_scale)
         log_density
     end
     cdf(x::Float64)::Float64 = begin
@@ -477,7 +509,13 @@ end
 
     logpdf(x::Float64)::Float64 = begin
         z::Float64 = standardized(x)
-        standard_student_t(nu).logpdf(z) - log_scale
+        log_density::Float64 = standard_student_t(nu).logpdf(z) - log_scale
+        reciprocal::Float64 = _reciprocal_link(log_scale)
+        product::Float64 = (x - location) * reciprocal
+        linked::Float64 = standard_student_t(nu).logpdf(product)
+        log_density::Float64 = _representable_log_scale(log_scale) ? linked - log_scale :
+            standard_student_t(nu).logpdf(_standardized_logscale(x - location, log_scale)) - log_scale
+        log_density
     end
     cdf(x::Float64)::Float64 = begin
         z::Float64 = standardized(x)
@@ -825,19 +863,8 @@ using ReactiveKernels: @additive_endpoints
 end
 """
 
-ReactiveKernels.@_record_source @inline function _exponential_linked_logpdf(log_scale, x)
-    return x < 0 || x == Inf ? -Inf : -log_scale - _standardized_logscale(x, log_scale)
-end
-
-# The density of a scale supplied in its log coordinate, at the cost of a
-# computation in the log coordinate (see `_exp_link`), under the name the
-# law's own `log_density` of `logpdf` has.
-@kernel _exponential_log_scale_logpdf(log_scale::Float64, x::Float64) = begin
-    @recipe (cost = 3) logpdf__log_density::Float64 = _exponential_linked_logpdf(log_scale, x)
-end
-
 const EXPONENTIAL_KERNEL_SOURCE = raw"""
-using ReactiveKernelsDistributionKernels.DistributionKernelSources: _exp_link, _exponential_log_scale_logpdf
+using ReactiveKernelsDistributionKernels.DistributionKernelSources: _exp_link, _reciprocal_link, _representable_log_scale, _standardized_logscale
 
 @kernel exponential(scale::Float64) = begin
     scale::Float64 = _exp_link(log_scale)
@@ -845,7 +872,11 @@ using ReactiveKernelsDistributionKernels.DistributionKernelSources: _exp_link, _
 
     logpdf(x::Float64)::Float64 = begin
         log_density::Float64 = x < 0 ? -Inf : -log_scale - x / scale
-        log_density::Float64 = _exponential_log_scale_logpdf(log_scale, x)
+        # From a log scale alone (see `_reciprocal_link`).
+        reciprocal::Float64 = _reciprocal_link(log_scale)
+        log_density::Float64 = _representable_log_scale(log_scale) ?
+            (x < 0 ? -Inf : -log_scale - x * reciprocal) :
+            (x < 0 || x == Inf ? -Inf : -log_scale - _standardized_logscale(x, log_scale))
         log_density
     end
     cdf(x::Float64)::Float64 = x < 0 ? 0.0 : -expm1(-x / scale)
@@ -1092,20 +1123,22 @@ end
 
 @kernel _gamma_linked_logpdf(x::Float64, shape::Float64, log_rate::Float64,
         log_shape_gamma::Float64, log_x::Float64) = begin
-    # With the value below, a computation in the log coordinate: two more than
-    # the density of a supplied rate (see `_exp_link`).
-    @recipe (cost = 2) scaled_x::Float64 = if x > 0 && isfinite(x)
-        exp(log_rate + log_x)
-    elseif x == 0
-        # Preserve the observation derivative at a finite density boundary.
-        _split_scale_product(x, log_rate)
-    else
-        0.0
-    end
-    value::Float64 = (x >= 0 || isnan(x)) & (shape > 0) & (log_rate > -Inf) ?
-        (x == Inf ? -Inf : x == 0 ?
-            shape * log_rate - log_shape_gamma + (shape == 1 ? 0.0 : (shape - 1) * log_x) - scaled_x :
-            shape * (log_rate + log_x) - log_x - log_shape_gamma - scaled_x) : -Inf
+    # The rate where it is representable: the reciprocal scale of `-log_rate`,
+    # stated, read and costed as a density's reciprocal is (see
+    # `_reciprocal_link`). The density is the ordinary one there, selected
+    # last; the other arm keeps the tails.
+    @recipe (cost = 1.5) converted_rate::Float64 =
+        exp(ifelse(_representable_log_scale(log_rate), log_rate, 0.0))
+    value::Float64 = _representable_log_scale(log_rate) ?
+        ((x >= 0 || isnan(x)) & (shape > 0) ?
+            (x == Inf ? -Inf : shape * log_rate - log_shape_gamma +
+                (x == 0 && shape == 1 ? 0.0 : (shape - 1) * log_x) - converted_rate * x) : -Inf) :
+        ((x >= 0 || isnan(x)) & (shape > 0) & (log_rate > -Inf) ?
+            (x == Inf ? -Inf : x == 0 ?
+                # Preserve the observation derivative at a finite density boundary.
+                shape * log_rate - log_shape_gamma + (shape == 1 ? 0.0 : (shape - 1) * log_x) -
+                    _split_scale_product(x, log_rate) :
+                shape * (log_rate + log_x) - log_x - log_shape_gamma - exp(log_rate + log_x)) : -Inf)
 end
 
 const GAMMA_KERNEL_SOURCE = raw"""

@@ -122,26 +122,19 @@ end
         (t, y) -> -log(2 * big(pi)) / 2 - t)
 end
 
-# Calls of `f` in a prepared program, as (loop depth, number of arguments).
-function calls_of(f, ast)
-    found = Tuple{Int,Int}[]
-    function visit(ex, depth)
-        ex isa ReactiveKernels._PlateProgram && return visit(ex.ast, depth)
-        ex isa Expr || return
-        ex.head in (:quote, :inert, :meta, :line) && return
-        ex.head === :call && ReactiveKernels._rw_resolve(first(ex.args), ReactiveKernels) === f &&
-            push!(found, (depth, length(ex.args) - 1))
-        foreach(a -> visit(a, depth + (ex.head in (:for, :while))), ex.args)
-    end
-    visit(ast, 0)
-    found
-end
+# Calls of a function in a prepared program, as (loop depth, number of
+# arguments), and the loop depths at which the program decides whether the
+# reciprocal of a log scale is representable.
+include(joinpath(@__DIR__, "../../ReactiveKernelsDistributionKernels/test/prepared_program_calls.jl"))
+using .PreparedProgramCalls: calls_of, decides_representable, exponential_calls
 
 # One scale for every row, written through `exp`, reaches the law as its log
 # scale. Whatever the spelling and the law, the rows share one reciprocal
-# scale: the prepared program computes it outside every loop, and no loop calls
-# the standardization that would exponentiate again. The literal program
-# (`simplify = false`), which does, is the reference for values and gradients.
+# scale: the prepared program takes its exponential outside every loop and
+# decides there whether it is representable, and no loop exponentiates or
+# selects again. Values and gradients are those of the program without the
+# simplifying passes (`simplify = false`); the laws' own tests compare a shared
+# log scale with a plate whose log scale differs by row.
 @testset "rows that share a scale written through exp share one exponential" begin
     x = [-0.4, 0.3, 1.1, -0.9, 0.2, 0.7, -1.3]
     z = [0.5, -1.2, 0.3, 0.8, -0.1, 1.4, 0.0]
@@ -182,12 +175,15 @@ end
     for (label, body) in spellings
         @testset "$label" begin
             sampler, literal, u = samplers(body)
-            code = code_expr(sampler.kernel)
-            parts = calls_of(DK._reciprocal_scale, code)
-            @test !isempty(parts) && all(==((0, 1)), parts)
-            @test all(c -> first(c) > 0 && last(c) == 3, calls_of(DK._scaled_residual, code))
-            written = calls_of(DK._scaled_residual, code_expr(literal.kernel))
-            @test !isempty(written) && all(c -> first(c) > 0 && last(c) == 2, written)
+            # The one exponential is the reciprocal scale's, taken before the
+            # rows (the law's `_reciprocal_link`), and the plate decides once
+            # whether that reciprocal is representable: no row takes an
+            # exponential or selects.
+            taken = exponential_calls(sampler.kernel)
+            @test !isempty(taken) && all(==((0, 1)), taken)
+            decided = decides_representable(sampler.kernel)
+            @test !isempty(decided) && all(==(0), decided)
+            @test isempty(calls_of(DK._scaled_residual, sampler.kernel))
             for point in (u, zero(u), -2 .* u)
                 g, gl = similar(point), similar(point)
                 v = first(sampler_value_and_gradient!(sampler, g, point))
@@ -199,13 +195,15 @@ end
     end
     # A positive response reads the same reciprocal through its logarithm.
     sampler, literal, u = samplers(regression(:LogNormal, :(exp(ls))), exp.(y))
-    parts = calls_of(DK._reciprocal_scale, code_expr(sampler.kernel))
-    @test !isempty(parts) && all(==((0, 1)), parts)
+    taken = exponential_calls(sampler.kernel)
+    @test !isempty(taken) && all(==((0, 1)), taken)
+    decided = decides_representable(sampler.kernel)
+    @test !isempty(decided) && all(==(0), decided)
     @test first(sampler_value_and_gradient!(sampler, similar(u), u)) ≈
         first(sampler_value_and_gradient!(literal, similar(u), u)) rtol = 1e-13
-    # A scale that differs by row has no shared reciprocal: nothing is computed
-    # before the rows, and each row's standardization is the law's own call
-    # (made through the plate's table of operations, or written in the cell).
+    # A scale that differs by row has no shared reciprocal: before the rows no
+    # exponential is taken and nothing is decided. Each row's cell is the
+    # law's own (its program is pinned in the laws' tests).
     sampler, literal, u = samplers(quote
         a ~ Normal(0, 5)
         b ~ Normal(0, 2)
@@ -213,9 +211,8 @@ end
         d ~ Normal(0, 1)
         y .~ Normal.(a .+ b .* x, exp.(c .+ d .* z))
     end)
-    code = code_expr(sampler.kernel)
-    @test isempty(calls_of(DK._reciprocal_scale, code))
-    @test all(c -> first(c) > 0 && last(c) == 2, calls_of(DK._scaled_residual, code))
+    @test all(c -> first(c) > 0, exponential_calls(sampler.kernel))
+    @test all(>(0), decides_representable(sampler.kernel))
     @test first(sampler_value_and_gradient!(sampler, similar(u), u)) ≈
         first(sampler_value_and_gradient!(literal, similar(u), u)) rtol = 1e-13
 end

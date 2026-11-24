@@ -17,8 +17,12 @@ Requires ReactiveKernels 0.1.381.
   exp(-log_scale)` and no longer computes `scale`; values can differ from the
   division in the last places, and a log scale whose exponential overflows or
   underflows still gives the law's value. Observations in a plate that share
-  the log scale share one reciprocal scale. `bernoulli`, `binomial` and the
-  zero-inflated binomials derive `p` from a supplied `logit` with
+  the log scale share one reciprocal scale. `exponential` given `log_scale`
+  alone and `gamma` given `log_rate` alone multiply by `exp(-log_scale)` and
+  by `exp(log_rate)` in the same way, one exponential per call for
+  observations that share the coordinate, and keep their own formulas for a
+  coordinate whose exponential is not representable. `bernoulli`, `binomial`
+  and the zero-inflated binomials derive `p` from a supplied `logit` with
   `LogExpFunctions.logistic`.
 - A law given a parameter and that parameter's logarithm together reads both,
   as in 0.1.17 (Normal, Cauchy, Laplace, Logistic, Student-t, LogNormal,

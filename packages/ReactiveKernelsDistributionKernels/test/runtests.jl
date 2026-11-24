@@ -190,9 +190,11 @@ end
         @test outputs_of(scale_plan)[1:end-1] ==
               [:log_scale, :standardized__z, Symbol("standard.logpdf")]
         @test :scale in density_inputs(scale_plan)
-        # A supplied log scale standardizes directly and converts nothing.
+        # A supplied log scale converts nothing: the density multiplies the
+        # residual by the reciprocal scale, which is the value of the helper
+        # kernel `_reciprocal_link`.
         @test outputs_of(logscale_plan)[1:end-1] ==
-              [:standardized__z, Symbol("standard.logpdf")]
+              [:value, :logpdf__product, Symbol("standard.logpdf")]
         @test :log_scale in density_inputs(logscale_plan)
         @test !(:scale in density_inputs(logscale_plan))
         @test !(:scale in outputs_of(logscale_plan))

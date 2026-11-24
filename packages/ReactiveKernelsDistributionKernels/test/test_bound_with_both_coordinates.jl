@@ -7,10 +7,12 @@
 # A plan counts every bound argument of a cell as a recipe, so a law's route
 # for the log coordinate, which reads one bound value, is one recipe cheaper
 # than the ordinary route, which reads two, unless its cost says that it
-# exponentiates. The laws state that cost through two helper kernels
-# (`_exp_link` and the computation in the log coordinate). This file reads the
-# class from the laws' graphs, so a law that gains such a route is held to the
-# same three bindings: both, the parameter alone, the coordinate alone.
+# exponentiates. The laws state that cost through helper kernels (`_exp_link`
+# for the conversion, `_reciprocal_link` for the reciprocal a density from the
+# coordinate multiplies by, `_log_scale_residual` for a standardized value).
+# This file reads the class from the laws' graphs, so a law that gains such a
+# route is held to the same three bindings: both, the parameter alone, the
+# coordinate alone, and the last also with one coordinate for every cell.
 module BoundWithBothCoordinatesTests
 
 using Test, ReactiveKernels
@@ -83,7 +85,8 @@ for (name, parameter, coordinate) in CLASS
     others = Any[Expr(:kw, key, value) for (key, value) in pairs(SETTINGS[name][1])]
     for (tag, bound) in ((:both, (parameter => :(p[i]), coordinate => :(c[i]))),
                          (:parameter, (parameter => :(p[i]),)),
-                         (:coordinate, (coordinate => :(c[i]),)))
+                         (:coordinate, (coordinate => :(c[i]),)),
+                         (:shared, (coordinate => :c,)))
         keywords = Any[Expr(:kw, key, value) for (key, value) in bound]
         call = Expr(:., Expr(:call, alias, Expr(:parameters, keywords..., others...)),
                     QuoteNode(:logpdf))
@@ -110,6 +113,11 @@ end
 _converts(recipes) = any(r -> length(r.inputs) == 1 &&
     RK._kernel_operation_identity(r) === exp, recipes)
 _converts(prepared::RK.PreparedKernel) = _converts(_cell_recipes(prepared))
+
+include(joinpath(@__DIR__, "prepared_program_calls.jl"))
+using .PreparedProgramCalls: decides_representable as _decides_representable,
+    reciprocals as _reciprocals
+_agrees(a, b) = isequal(a, b) || isapprox(a, b; rtol = 1e-13)
 
 @testset "the laws with a costed route for a log coordinate" begin
     # Every law that standardizes by a scale, the exponential law, and Gamma
@@ -154,6 +162,29 @@ end
     @test !_converts(linked)
     @test linked(x, p, log.(p)) ≈ own(x, p, log.(p)) rtol=1e-13
     @test both(x, p, log.(p)) ≈ own(x, p, log.(p)) rtol=1e-13
+
+    # The log coordinate alone takes the reciprocal its density multiplies by
+    # (the rate, for Gamma), once per cell where the cells differ. The two
+    # other bindings take none.
+    parts = _reciprocals(linked)
+    @test !isempty(parts) && all(>(0), parts)
+    @test isempty(_reciprocals(own))
+    @test isempty(_reciprocals(both))
+
+    # One log coordinate for every cell: the plate takes that reciprocal once,
+    # before its cells, and no cell takes it again. Where the density's
+    # selection reads the bound coordinate itself, the plate also decides once
+    # whether the reciprocal is representable. (Gamma selects on its log rate,
+    # which a scale or a mean supplies through one more recipe.)
+    shared = _prepared(name, parameter, :shared)
+    parts = _reciprocals(shared)
+    @test !isempty(parts) && all(==(0), parts)
+    decided = _decides_representable(shared)
+    @test !isempty(decided)
+    name === :gamma && parameter !== :rate || @test all(==(0), decided)
+    for c in (log(p[1]), -800.0, 800.0)
+        @test all(_agrees.(shared(x, p, c), linked(x, p, fill(c, 5))))
+    end
 
     # One conversion of the log coordinate, at its declared cost. The law's
     # logarithm stays an ordinary recipe, so it still merges with any other
