@@ -16,7 +16,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.1.378
+## 0.1.379
 
 - A plate reduced by an additive fold is evaluated through the summed-plate
   passes in more spellings than `sum(p)`: `sum(p; init = 0.0)`,
@@ -132,6 +132,18 @@ are recorded in the git history only.
   rules of native plates, applies the shared scalar rewrites to authored
   recipes, and keeps each prepared kernel's rewrite setting. `jax_source`
   applies those rewrites inside spliced endpoint calls.
+
+## 0.1.378
+
+- The generated reverse of a summed plate shares an accumulator when the
+  value and a partial derivative sum the same term.
+- A prepared rule keeps the exponent range of each bound operand in its
+  tape slot. Live operands are checked at evaluation.
+- When the range check permits it, a shared reciprocal moves outside the
+  row loop, so a crossed Gaussian sweep accumulates its unscaled residual.
+- A cell's `ifelse` selects the cotangent of the taken arm directly.
+- The generated rule call is inlined into its callable. This restores the
+  split reverse through a constant tape slot with registered Enzyme.
 
 ## 0.1.377
 
