@@ -44,4 +44,24 @@ end
         @test DI.gradient(unit,backend,[x,log(1.2)]) ≈ [-1.2,1-1.2x]
     end
 end
+
+@testset "Unit-shape Gamma observation gradients across rate overflow" begin
+    density = plate(DKS.gamma.logpdf; have = (:x, :shape, :log_rate),
+        want = :logpdf, batched = (:x,))
+    xs = [nextfloat(0.0), 1e-300]
+    backend = DI.AutoEnzyme(; mode = Enzyme.Reverse)
+    prepared = prepare_ad(density, backend, xs, 1.0, 709.0; active = :x)
+    for log_rate in (709.0, 710.0)
+        # At shape one the log density is log_rate - rate*x. It stays finite
+        # at these observations even where its slope overflows Float64.
+        rate = exp(BigFloat(log_rate))
+        expected = Float64(sum(x -> log_rate - rate * x, xs))
+        @test density(xs, 1.0, log_rate) ≈ expected rtol=1e-12
+        gradient = ad_gradient(prepared, xs, 1.0, log_rate)
+        @test axes(gradient) == axes(xs)
+        for slope in gradient
+            @test slope ≈ Float64(-rate) rtol=1e-12
+        end
+    end
+end
 end
