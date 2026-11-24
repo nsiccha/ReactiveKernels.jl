@@ -5,7 +5,7 @@ using DifferentiationInterface: AutoEnzyme
 using SpecialFunctions: logbeta
 using ReactiveKernelsDistributionKernels: DistributionKernelSources as DK
 import Distributions as D
-include(joinpath(@__DIR__, "../../../test/jax_python.jl"))
+include(pkgdir(ReactiveKernels, "test", "jax_python.jl"))
 @isdefined(jax_raw_data) || include(joinpath(@__DIR__, "jax_ppl_data.jl"))
 
 # Compute the tails in extended precision. The original real-scale formulas
@@ -125,7 +125,7 @@ end
 # Calls of a function in a prepared program, as (loop depth, number of
 # arguments), and the loop depths at which the program decides whether the
 # reciprocal of a log scale is representable.
-include(joinpath(@__DIR__, "../../ReactiveKernelsDistributionKernels/test/prepared_program_calls.jl"))
+include(pkgdir(DK, "test", "prepared_program_calls.jl"))
 using .PreparedProgramCalls: calls_of, decides_representable, exponential_calls
 
 # One scale for every row, written through `exp`, reaches the law as its log
