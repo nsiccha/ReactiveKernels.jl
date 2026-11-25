@@ -690,6 +690,56 @@ slope_scale(xs, s) = length(xs) * (2 + 2s) + (s > 0 ? sum(xs) / s : -sum(xs))
 
 loops(prepared) = count("for ", string(Base.remove_linenums!(deepcopy(code_expr(prepared)))))
 
+# A statement of the cell that only one arm reads. The cell as written passes
+# its branch every value either arm reads, so the statement runs in every cell
+# whichever arm is taken. The arm that reads it runs alone. The other arm
+# would leave it without a reader, and a summed plate's loop drops a statement
+# nothing reads, so that arm keeps the cells as written.
+@kernel one_reader(xs::Vector{Float64}, scale::Float64) = begin
+    cells = plate(xs, scale) do xi, si
+        positive::Bool = test(si)
+        seventh = third(xi)
+        value = if positive
+            v = moved(xi, si)
+            v + seventh
+        else
+            -xi + si
+        end
+        value
+    end
+    total = sum(cells)
+end
+@kernel one_reader_undecided(xs::Vector{Float64}, scale::Float64) = begin
+    cells = plate(xs, scale) do xi, si
+        positive::Bool = test(si)
+        seventh = third(xi)
+        value = if positive == true
+            v = moved(xi, si)
+            v + seventh
+        else
+            -xi + si
+        end
+        value
+    end
+    total = sum(cells)
+end
+
+@testset "a statement only one arm reads runs whichever arm is taken" begin
+    xs = [0.25, 0.5, 1.5]
+    for want in (:cells, :total)
+        k = prepare(one_reader; have = (:xs, :scale), want)
+        written = prepare(one_reader_undecided; have = (:xs, :scale), want)
+        # The arm that reads the statement has its own loop.
+        @test loops(k) > loops(written)
+        for rows in (xs, xs[1:1], Float64[]), scale in (2.0, -2.0),
+                throws in (:none, :test, :third, :cell)
+            @test agree(observed(k, rows, scale; throws), observed(written, rows, scale; throws))
+        end
+        @test observed(k, xs, 2.0).seen == [:test, :third, :cell, :third, :cell, :third, :cell]
+        @test observed(k, xs, -2.0).seen == [:test, :third, :third, :third]
+    end
+end
+
 @testset "an arm's cells run alone where its statements stay in place" begin
     xs = [0.25, 0.5, 1.5]
     # Both arms: one loop for each, and the cells as written for a value that

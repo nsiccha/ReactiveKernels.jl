@@ -3468,7 +3468,29 @@ Base.@nospecializeinfer function _plate_arm_in_place(
     reads(g, positions, first(brought).inputs) == called || return nothing
     any(q -> !isempty(reads(g, positions, q.inputs)), Iterators.drop(brought, 1)) &&
         return nothing
+    _plate_variant_reads_every_recipe(variant, inner, index) || return nothing
     kernel
+end
+
+# Whether every recipe of an arm variant of branch recipe `index` still has a
+# reader: its value is the kernel's own, an input of another recipe, or what
+# the branch's condition read, which the decision reads in its place. The cell
+# as written passes the branch every value either arm reads, so a statement of
+# the cell that only the other arm reads is evaluated in every cell. With the
+# branch replaced by one arm such a statement has no reader left, and a pass
+# that treats recipes as pure may drop it (the stable rewrites do, in a summed
+# plate's loop). An arm that would leave one unread does not run alone.
+function _plate_variant_reads_every_recipe(variant::Plan, inner::Plan, index::Int)
+    g = variant.graph
+    read = Set{ValueId}(canon_id(g, v.id) for v in variant.want)
+    r = inner.recipes[index]
+    for i in (typeof(getfield(r.op, :f))::DataType).parameters[1]
+        push!(read, canon_id(g, r.inputs[i].id))
+    end
+    for q in variant.recipes, v in q.inputs
+        push!(read, canon_id(g, v.id))
+    end
+    all(q -> canon_id(g, only(q.outputs).id) in read, variant.recipes)
 end
 
 function _plate_branch_source_inputs(inner::Plan, r::Recipe, atomic, callvalues,
