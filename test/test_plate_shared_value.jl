@@ -740,6 +740,27 @@ end
     end
 end
 
+@testset "a second branch of the cell is decided where only its decision read the first value" begin
+    # `twice` names two values, each read by its own branch and by nothing
+    # else. With the first branch decided, the first value has no reader in
+    # the arm's cells: its decision computed it above them and read it there.
+    # That is no statement the cells lost, so the second branch is decided
+    # inside each arm of the first.
+    xs = [0.25, 0.5, 1.5]
+    k = prepare(twice; have = (:xs, :scale), want = :cells)
+    written = prepare(twice_undecided; have = (:xs, :scale), want = :cells)
+    @test loops(written) == 1
+    @test loops(k) == 5
+    for rows in (xs, xs[1:1], Float64[]), scale in (2.0, 0.5, -2.0),
+            throws in (:none, :test, :other, :cell, :other_cell)
+        @test agree(observed(k, rows, scale; throws), observed(written, rows, scale; throws))
+    end
+    @test observed(k, xs, 2.0).seen ==
+        [:test, :other, :cell, :other_cell, :cell, :other_cell, :cell, :other_cell]
+    @test observed(k, xs, 0.5).seen == [:test, :other, :cell, :cell, :cell]
+    @test observed(k, xs, -2.0).seen == [:test, :other]
+end
+
 @testset "an arm's cells run alone where its statements stay in place" begin
     xs = [0.25, 0.5, 1.5]
     # Both arms: one loop for each, and the cells as written for a value that

@@ -3315,6 +3315,8 @@ Base.@nospecializeinfer function _plate_shared_branch(
     root_positions = Dict(canon_id(g, v.id) => position
                           for (position, v) in enumerate(inner.have))
     dependencies = _plate_dependencies(inner, Set(keys(root_positions))).values
+    # The values the decisions around this kernel read (`_PlateArmVariant`).
+    decided = inner_kernel isa _PlateArmVariant ? getfield(inner_kernel, :decided) : Recipe[]
     for (index, r) in enumerate(inner.recipes)
         _plate_branch_operation(r.op) || continue
         condition_positions = _plate_branch_shared_condition(inner, r, atomic,
@@ -3332,13 +3334,23 @@ Base.@nospecializeinfer function _plate_shared_branch(
             (then_kernel === nothing || else_kernel === nothing) && continue
         else
             then_kernel = _plate_arm_alone(inner, index, :then, branch, names, shared,
-                dependencies, root_positions, atomic, callvalues)
+                dependencies, root_positions, atomic, callvalues; decided)
             else_kernel = _plate_arm_alone(inner, index, :else, branch, names, shared,
-                dependencies, root_positions, atomic, callvalues)
+                dependencies, root_positions, atomic, callvalues; decided)
             then_kernel === nothing && else_kernel === nothing && continue
         end
+        # Each arm's variant records what this decision reads beside what the
+        # decisions around it read: the one recipe of this kernel that
+        # produces the value (a value decided by a call has none).
+        reads = value === nothing ? decided : Recipe[decided;
+            Recipe[q for q in inner.recipes
+                   if canon_id(g, only(q.outputs).id) == canon_id(g, value.id)]]
+        record(@nospecialize(kernel)) = kernel === nothing ? nothing :
+            _PlateArmVariant(getfield(kernel, :plan), getfield(kernel, :constants),
+                getfield(kernel, :callables), getfield(kernel, :lowered_recipes), reads)
         return _PlateSharedBranch(index, condition_positions === nothing ? Any[] :
-            Any[callargs[p] for p in condition_positions], value, then_kernel, else_kernel)
+            Any[callargs[p] for p in condition_positions], value,
+            record(then_kernel), record(else_kernel))
     end
     nothing
 end
@@ -3403,10 +3415,11 @@ end
 # run that work at the first cell that takes the arm.
 Base.@nospecializeinfer function _plate_arm_alone(
         inner::Plan, index::Int, side::Symbol, @nospecialize(native), names, shared,
-        dependencies, root_positions, @nospecialize(atomic), @nospecialize(callvalues))
+        dependencies, root_positions, @nospecialize(atomic), @nospecialize(callvalues);
+        decided = Recipe[])
     then = side === :then
     placed(kernel; single::Bool = false) = _plate_arm_in_place(inner, index, side,
-        kernel, dependencies, root_positions, atomic, callvalues; single)
+        kernel, dependencies, root_positions, atomic, callvalues; single, decided)
     spec = getfield(native, then ? :then_spec : :else_spec)
     spec === nothing &&
         return placed(_plate_branch_arm_kernel(inner, index, side, native, names; shared))
@@ -3442,7 +3455,7 @@ end
 Base.@nospecializeinfer function _plate_arm_in_place(
         inner::Plan, index::Int, side::Symbol, @nospecialize(kernel), dependencies,
         root_positions, @nospecialize(atomic), @nospecialize(callvalues);
-        single::Bool = false)
+        single::Bool = false, decided = Recipe[])
     kernel === nothing && return nothing
     batched(graph, values, positions, v) = Set{ValueId}(
         root for root in get(values, canon_id(graph, v.id), Set{ValueId}())
@@ -3468,7 +3481,7 @@ Base.@nospecializeinfer function _plate_arm_in_place(
     reads(g, positions, first(brought).inputs) == called || return nothing
     any(q -> !isempty(reads(g, positions, q.inputs)), Iterators.drop(brought, 1)) &&
         return nothing
-    _plate_variant_reads_every_recipe(variant, inner, index) || return nothing
+    _plate_variant_reads_every_recipe(variant, inner, index, decided) || return nothing
     kernel
 end
 
@@ -3480,7 +3493,16 @@ end
 # branch replaced by one arm such a statement has no reader left, and a pass
 # that treats recipes as pure may drop it (the stable rewrites do, in a summed
 # plate's loop). An arm that would leave one unread does not run alone.
-function _plate_variant_reads_every_recipe(variant::Plan, inner::Plan, index::Int)
+#
+# `decided`: the recipes whose values the decisions around `inner` read (a
+# kernel that is itself an arm's variant, `_PlateArmVariant`). Such a value
+# has no reader inside the kernel, and needs none: its decision computed it
+# above the cells it selects and read it there, and the cells take it as
+# bound, so no loop holds its statement. A variant keeps the kernel's other
+# recipes as the same objects (`_plate_branch_arm_kernel`), and only those
+# very recipes are excepted.
+function _plate_variant_reads_every_recipe(variant::Plan, inner::Plan, index::Int,
+                                           decided = Recipe[])
     g = variant.graph
     read = Set{ValueId}(canon_id(g, v.id) for v in variant.want)
     r = inner.recipes[index]
@@ -3490,7 +3512,9 @@ function _plate_variant_reads_every_recipe(variant::Plan, inner::Plan, index::In
     for q in variant.recipes, v in q.inputs
         push!(read, canon_id(g, v.id))
     end
-    all(q -> canon_id(g, only(q.outputs).id) in read, variant.recipes)
+    all(variant.recipes) do q
+        canon_id(g, only(q.outputs).id) in read || any(d -> d === q, decided)
+    end
 end
 
 function _plate_branch_source_inputs(inner::Plan, r::Recipe, atomic, callvalues,
@@ -3622,7 +3646,15 @@ struct _PlateArmVariant
     constants::Tuple
     callables::Tuple
     lowered_recipes::Tuple
+    # The recipes whose values the decisions that led to this variant read as
+    # their conditions (`_plate_shared_branch`), outermost first. Each such
+    # decision computes its value above the cells it selects and reads it
+    # there, so the value needs no reader inside the variant
+    # (`_plate_variant_reads_every_recipe`).
+    decided::Vector{Recipe}
 end
+_PlateArmVariant(plan::Plan, constants::Tuple, callables::Tuple, lowered_recipes::Tuple) =
+    _PlateArmVariant(plan, constants, callables, lowered_recipes, Recipe[])
 _kernel_ops(variant::_PlateArmVariant) =
     _table_ops(variant.constants, variant.callables, variant.lowered_recipes)
 
