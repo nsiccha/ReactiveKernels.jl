@@ -7,7 +7,7 @@ using ReactiveKernels
 import ReactiveKernels as RK
 import ReactiveKernelsDistributionKernels.DistributionKernelSources as Laws
 
-export calls_of, decides_representable, exponential_calls, reciprocals
+export calls_of, decides_representable, exponential_calls, reciprocals, representable_names
 
 # What a prepared program calls its operations: a plate's program is one
 # function applied to the kernel's inputs and to entries of the prepared
@@ -52,17 +52,54 @@ end
 # (loop depth, number of arguments).
 exponential_calls(prepared) = vcat(calls_of(exp, prepared), calls_of(RK._native_exp, prepared))
 
+# The names a prepared program gives the test of a log coordinate: a local
+# assigned the test's call (the value the laws name, `_representable_link`'s
+# and `representable` in Gamma's helper kernel), a name bound to such a local,
+# and the parameter of a plate's program that receives one.
+function representable_names(prepared)
+    operation = operations(prepared)
+    names = Set{Any}()
+    tail(ex) = ex isa Expr && ex.head in (:let, :block) && !isempty(ex.args) ?
+        tail(last(filter(a -> !(a isa LineNumberNode), ex.args))) : ex
+    test(ex) = ex isa Expr && ex.head === :call && length(ex.args) == 2 &&
+        operation(first(ex.args)) === Laws._representable_log_scale
+    named(ex) = (value = tail(ex); test(value) || value in names)
+    changed = true
+    function visit(ex)
+        ex isa RK._PlateProgram && return visit(ex.ast)
+        ex isa Expr || return
+        ex.head in (:quote, :inert, :meta, :line) && return
+        if ex.head === :(=) && length(ex.args) == 2 && ex.args[1] isa Symbol &&
+                !(ex.args[1] in names) && named(ex.args[2])
+            push!(names, ex.args[1])
+            changed = true
+        elseif ex.head === :call && first(ex.args) isa RK._PlateProgram
+            for (parameter, argument) in zip(first(first(ex.args).ast.args).args, ex.args[2:end])
+                argument in names && !(parameter in names) || continue
+                push!(names, parameter)
+                changed = true
+            end
+        end
+        foreach(visit, ex.args)
+    end
+    while changed
+        changed = false
+        visit(code_expr(prepared))
+    end
+    names
+end
+
 # The loop depths at which a prepared program takes the reciprocal a density
 # from a log coordinate multiplies by: the exponential of the coordinate under
-# its own test, `exp(ifelse(_representable_log_scale(c), -c, 0.0))`, as
-# `_reciprocal_link` and Gamma's rate state it (with `c` for `-c` there).
+# its own test, `exp(ifelse(representable, -c, 0.0))` with `representable` the
+# value the law names for `_representable_log_scale(c)`, as `_reciprocal_link`
+# and Gamma's rate state it (with `c` for `-c` there).
 function reciprocals(prepared)
     operation = operations(prepared)
+    names = representable_names(prepared)
     found = Int[]
     guarded(ex) = ex isa Expr && ex.head === :call && length(ex.args) == 4 &&
-        operation(first(ex.args)) === ifelse && ex.args[4] == 0.0 &&
-        ex.args[2] isa Expr && ex.args[2].head === :call && length(ex.args[2].args) == 2 &&
-        operation(first(ex.args[2].args)) === Laws._representable_log_scale
+        operation(first(ex.args)) === ifelse && ex.args[4] == 0.0 && ex.args[2] in names
     function visit(ex, depth)
         ex isa RK._PlateProgram && return visit(ex.ast, depth)
         ex isa Expr || return

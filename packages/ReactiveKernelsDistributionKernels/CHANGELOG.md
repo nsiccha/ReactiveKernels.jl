@@ -24,6 +24,15 @@ Requires ReactiveKernels 0.1.381.
   coordinate whose exponential is not representable. `bernoulli`, `binomial`
   and the zero-inflated binomials derive `p` from a supplied `logit` with
   `LogExpFunctions.logistic`.
+- A density given a log coordinate names its test of that coordinate as a
+  value of its graph, which the reciprocal and the selection of the tail
+  formula both read (the helper kernel `_representable_link` for the
+  location-scale laws and `exponential`; `representable` in Gamma's). A plan
+  from `log_scale` or `log_rate` lists that value as one recipe more. A plate
+  whose cells share the coordinate holds the value before its cells and
+  decides the selection once per call, a batched plate
+  (`plate(spec; have, want, batched)`) as well as an authored one, so the
+  cells of the ordinary formula hold no statement of the tails.
 - The Gamma log density uses a scalar derivative rule in the log-rate tails.
   Native reverse mode preserves the unit-shape slope `-exp(log_rate)` at a
   finite positive observation even when the rate-observation product underflows.
