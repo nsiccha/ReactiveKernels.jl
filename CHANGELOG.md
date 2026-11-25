@@ -150,6 +150,14 @@ are recorded in the git history only.
   reverse pass ended in `fatal error in type inference (type bound)`. It now
   reads the pattern from the argument types, as the adapter of the vector
   rules does.
+- A prepared derivative of a plate whose operations carry data (a law's
+  derivative rule, a lazy branch with its arms) no longer pays a fixed cost
+  per call for them. The differentiated call held its tables of constants and
+  callables by value, a kilobyte or more for such a plate, and the backend's
+  compiled derivative received them with every call: the gradient of a plate
+  of one cell took about 70 ns where its arithmetic takes 6. The call now
+  holds both tables behind one reference. Values and derivatives are
+  unchanged.
 
 ## 0.1.380
 

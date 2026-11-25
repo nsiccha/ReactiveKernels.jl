@@ -119,10 +119,35 @@ end
 # Plated and embedding PreparedKernels carry their generated native body in an
 # `_ArrayFunction`. AD differentiates that exact native callable and its live
 # operations. No AD-specific kernel or AST is generated.
+#
+# The two tables are held behind one reference. An operation that carries
+# data (a law's derivative rule, a branch with its arm graphs) makes them a
+# by-value aggregate of a kilobyte or more, which the backend's compiled
+# derivative receives with every call: a gradient of one cell then costs tens
+# of nanoseconds more than its arithmetic. `call.constants` and
+# `call.callables` read through the reference.
+mutable struct _ADNativeTables{C,O}
+    const constants::C
+    const callables::O
+end
 struct _ADNativeKernelCall{I,F,C,O}
     native::F
-    constants::C
-    callables::O
+    tables::_ADNativeTables{C,O}
+    _ADNativeKernelCall{I,F,C,O}(native, constants, callables) where {I,F,C,O} =
+        new{I,F,C,O}(native, _ADNativeTables{C,O}(constants, callables))
+end
+@inline function Base.getproperty(call::_ADNativeKernelCall, name::Symbol)
+    name === :constants && return getfield(getfield(call, :tables), :constants)
+    name === :callables && return getfield(getfield(call, :tables), :callables)
+    getfield(call, name)
+end
+Base.propertynames(::_ADNativeKernelCall) = (:native, :constants, :callables)
+# As `_kernel_new_instance`: no constructor is compiled for the tables' types.
+Base.@nospecializeinfer function _ad_native_kernel_call(::Val{I}, @nospecialize(native),
+        @nospecialize(constants), @nospecialize(callables)) where {I}
+    C, O = typeof(constants), typeof(callables)
+    tables = _kernel_new_instance(_ADNativeTables{C,O}, (constants, callables))
+    _kernel_new_instance(_ADNativeKernelCall{I,typeof(native),C,O}, (native, tables))
 end
 
 # The differentiated call for a `NonAllocatingKernel`: the elided unbound step
@@ -230,8 +255,9 @@ _ad_restore_cotangent(point, cotangent) = cotangent
     # Pass the original operands directly to the existing generated model body,
     # as externalized bound arrays do, without a warm wrapper's image-build
     # dispatch (`_differentiated_body_call_expr`).
-    _differentiated_body_call_expr(F, :(call.native),
-                                   Any[:(call.constants), :(call.callables), positional...])
+    _differentiated_body_call_expr(F, :(getfield(call, :native)),
+        Any[:(getfield(getfield(call, :tables), :constants)),
+            :(getfield(getfield(call, :tables), :callables)), positional...])
 end
 
 function _ad_operation_slots!(used, node)
@@ -305,8 +331,7 @@ Base.@nospecializeinfer function _ad_kernel_call(
             kernel.f.native, constants, callables; materialize_view_copies = true,
             externalize_scalars = true)
         if isempty(values)
-            T = _ADNativeKernelCall{I,typeof(kernel.f.native),typeof(constants),typeof(callables)}
-            return _kernel_new_instance(T, (kernel.f.native, constants, callables)), ()
+            return _ad_native_kernel_call(Val(I), kernel.f.native, constants, callables), ()
         end
         packed, pack = _pack_hidden_operands(
             externalized, values, kernel.lowered_recipes, constants)
@@ -319,8 +344,7 @@ Base.@nospecializeinfer function _ad_kernel_call(
         # and its operands. Repacking the whole PreparedKernel also stores its
         # mutable graph/Expr metadata beside active arguments, which defeats
         # ordinary Enzyme activity analysis through a nested prepared callback.
-        T = _ADNativeKernelCall{I,typeof(kernel.f),typeof(kernel.constants),typeof(kernel.callables)}
-        return _kernel_new_instance(T, (kernel.f, kernel.constants, kernel.callables)), values
+        return _ad_native_kernel_call(Val(I), kernel.f, kernel.constants, kernel.callables), values
     end
     isempty(values) &&
         return _kernel_new_instance(_ADKernelCall{I,typeof(externalized)}, (externalized,)), values

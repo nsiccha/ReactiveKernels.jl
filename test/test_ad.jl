@@ -673,6 +673,30 @@ _test_ad_backend_value_gradient_allocated(prepared, gradient, q, data) =
         @test rk_allocated <= backend_allocated
     end
 
+    @testset "the differentiated call holds its operation tables behind one reference" begin
+        # An operation that carries data, here a lazy branch with its arms,
+        # makes the tables of constants and callables a by-value aggregate.
+        # Handed to the backend's compiled derivative with every call, it cost
+        # the gradient of a plate of one cell tens of nanoseconds more than
+        # its arithmetic. The call object is one reference wider than its
+        # native body, whatever the tables hold.
+        @kernel guarded_objective(q::Vector{Float64}, scale::Float64) = begin
+            pointwise = plate(q, scale) do qi, s
+                s > 0 ? qi * s - 0.5 * qi^2 : -Inf
+            end
+            objective::Float64 = sum(pointwise)
+        end
+        kernel = prepare(guarded_objective; have = (:q, :scale), want = :objective)
+        q = [0.2, -0.4, 0.7]
+        prepared = prepare_ad(kernel, TEST_AD_BACKEND, q, 1.5; active = :q)
+        call = prepared.call
+        @test call isa ReactiveKernels._ADNativeKernelCall
+        @test sizeof(typeof(call.constants)) + sizeof(typeof(call.callables)) > sizeof(Int)
+        @test sizeof(typeof(call)) <= sizeof(typeof(call.native)) + sizeof(Int)
+        @test ad_gradient(prepared, q, 1.5) ≈ 1.5 .- q
+        @test ad_gradient(prepared, q, -1.5) == zero(q)
+    end
+
     @testset "authored plate AD: captured enclosing parameters" begin
         # A cell's captured names enter whole as atomic operands (snag
         # rk-plate-body-ca-091ef037). Reverse mode differentiates a captured
