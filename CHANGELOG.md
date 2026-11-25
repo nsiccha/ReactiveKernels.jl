@@ -158,6 +158,23 @@ are recorded in the git history only.
   of one cell took about 70 ns where its arithmetic takes 6. The call now
   holds both tables behind one reference. Values and derivatives are
   unchanged.
+- An authored plate, `plate(...) do`, decides a cell's lazy branch once per
+  call also where the branch reads, as its whole condition, a `Bool` the cell
+  names (`positive::Bool = s > 0`) and no batched argument decides. Until now
+  it decided only a condition written over the plate's shared arguments
+  themselves, so a cell that named its test kept the branch in every cell.
+  The named value is computed where the plate computed it before: once, after
+  the statements ahead of it that no batched argument decides, and only for a
+  plate that has cells. The cells of an arm then run alone where every
+  statement of that arm stays in its place and every statement of the cell
+  still has a reader. An arm with work that no batched argument decides keeps
+  the cells as written, which run that work at the first cell that takes the
+  arm; so does an arm that does not read some statement of the cell, which
+  the cell runs whichever arm is taken; and so does a value that is not a
+  `Bool` when the plate runs. Results, exceptions and the order of calls are those
+  of the cell that keeps its branch. A condition that calls anything on the
+  value (`!positive`) and a value some batched argument decides keep their
+  branch in every cell.
 
 ## 0.1.380
 

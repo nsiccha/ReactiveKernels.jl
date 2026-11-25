@@ -192,9 +192,13 @@ end
         @test :scale in density_inputs(scale_plan)
         # A supplied log scale converts nothing: the density multiplies the
         # residual by the reciprocal scale, which is the value of the helper
-        # kernel `_reciprocal_link`.
+        # kernel `_reciprocal_link`, taken under the test that the helper
+        # kernel `_representable_link` names (the first value: a plate whose
+        # cells share the log scale holds it before its cells and decides the
+        # density's selection on it once).
         @test outputs_of(logscale_plan)[1:end-1] ==
-              [:value, :logpdf__product, Symbol("standard.logpdf")]
+              [:value, :value, :logpdf__product, Symbol("standard.logpdf")]
+        @test logscale_plan.recipes[1].op === DistributionKernelSources._representable_log_scale
         @test :log_scale in density_inputs(logscale_plan)
         @test !(:scale in density_inputs(logscale_plan))
         @test !(:scale in outputs_of(logscale_plan))

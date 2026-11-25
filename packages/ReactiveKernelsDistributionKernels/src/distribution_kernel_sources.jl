@@ -350,13 +350,15 @@ end
 # product it stands for the ordinary quotient at 2.5. A cell bound with a scale
 # and its logarithm therefore takes the ordinary density, and a cell bound with
 # the log scale alone takes this one before it would convert (3) and divide.
-@kernel _reciprocal_link(log_scale::Float64) = begin
-    @recipe (cost = 1.5) value::Float64 =
-        exp(ifelse(_representable_log_scale(log_scale), -log_scale, 0.0))
+@kernel _representable_link(log_scale::Float64) = begin
+    @recipe (cost = 0.5) value::Bool = _representable_log_scale(log_scale)
+end
+@kernel _reciprocal_link(log_scale::Float64, representable::Bool) = begin
+    @recipe (cost = 1.0) value::Float64 = exp(ifelse(representable, -log_scale, 0.0))
 end
 
 const LOCATION_SCALE_SOURCE = raw"""
-using ReactiveKernelsDistributionKernels.DistributionKernelSources: _exp_link, _log_scale_residual, _reciprocal_link, _representable_log_scale, _standardized_logscale
+using ReactiveKernelsDistributionKernels.DistributionKernelSources: _exp_link, _log_scale_residual, _reciprocal_link, _representable_link, _standardized_logscale
 using ReactiveKernelsDistributionKernels.DistributionKernelSources: loggamma, logbeta, rk_beta_inc, rk_student_tail, _standard_normal_logcdf, _student_log_tail, _student_log1p
 using SpecialFunctions: erfc, erfcinv, beta_inc_inv
 using LogExpFunctions: log1pexp
@@ -456,10 +458,11 @@ end
         # From a log scale alone: a product with the reciprocal scale where
         # that is representable, selected last, so that the cell of a plate
         # stays arithmetic there; the tails take the other arm.
-        reciprocal::Float64 = _reciprocal_link(log_scale)
+        representable::Bool = _representable_link(log_scale)
+        reciprocal::Float64 = _reciprocal_link(log_scale, representable)
         product::Float64 = (x - location) * reciprocal
         linked::Float64 = standard.logpdf(product)
-        log_density::Float64 = _representable_log_scale(log_scale) ? linked - log_scale :
+        log_density::Float64 = representable ? linked - log_scale :
             standard.logpdf(_standardized_logscale(x - location, log_scale)) -
                 (log_scale == -Inf && x != location ? 0.0 : log_scale)
         log_density
@@ -510,10 +513,11 @@ end
     logpdf(x::Float64)::Float64 = begin
         z::Float64 = standardized(x)
         log_density::Float64 = standard_student_t(nu).logpdf(z) - log_scale
-        reciprocal::Float64 = _reciprocal_link(log_scale)
+        representable::Bool = _representable_link(log_scale)
+        reciprocal::Float64 = _reciprocal_link(log_scale, representable)
         product::Float64 = (x - location) * reciprocal
         linked::Float64 = standard_student_t(nu).logpdf(product)
-        log_density::Float64 = _representable_log_scale(log_scale) ? linked - log_scale :
+        log_density::Float64 = representable ? linked - log_scale :
             standard_student_t(nu).logpdf(_standardized_logscale(x - location, log_scale)) - log_scale
         log_density
     end
@@ -864,7 +868,7 @@ end
 """
 
 const EXPONENTIAL_KERNEL_SOURCE = raw"""
-using ReactiveKernelsDistributionKernels.DistributionKernelSources: _exp_link, _reciprocal_link, _representable_log_scale, _standardized_logscale
+using ReactiveKernelsDistributionKernels.DistributionKernelSources: _exp_link, _reciprocal_link, _representable_link, _standardized_logscale
 
 @kernel exponential(scale::Float64) = begin
     scale::Float64 = _exp_link(log_scale)
@@ -873,8 +877,9 @@ using ReactiveKernelsDistributionKernels.DistributionKernelSources: _exp_link, _
     logpdf(x::Float64)::Float64 = begin
         log_density::Float64 = x < 0 ? -Inf : -log_scale - x / scale
         # From a log scale alone (see `_reciprocal_link`).
-        reciprocal::Float64 = _reciprocal_link(log_scale)
-        log_density::Float64 = _representable_log_scale(log_scale) ?
+        representable::Bool = _representable_link(log_scale)
+        reciprocal::Float64 = _reciprocal_link(log_scale, representable)
+        log_density::Float64 = representable ?
             (x < 0 ? -Inf : -log_scale - x * reciprocal) :
             (x < 0 || x == Inf ? -Inf : -log_scale - _standardized_logscale(x, log_scale))
         log_density
@@ -1152,9 +1157,10 @@ const _gamma_beyond_logpdf = scalar_derivative_rule(_gamma_beyond_logpdf_graph;
     # stated, read and costed as a density's reciprocal is (see
     # `_reciprocal_link`). The density is the ordinary one there, selected
     # last; the other arm keeps the tails.
-    @recipe (cost = 1.5) converted_rate::Float64 =
-        exp(ifelse(_representable_log_scale(log_rate), log_rate, 0.0))
-    value::Float64 = _representable_log_scale(log_rate) ?
+    @recipe (cost = 0.5) representable::Bool = _representable_log_scale(log_rate)
+    @recipe (cost = 1.0) converted_rate::Float64 =
+        exp(ifelse(representable, log_rate, 0.0))
+    value::Float64 = representable ?
         ((x >= 0 || isnan(x)) & (shape > 0) ?
             (x == Inf ? -Inf : shape * log_rate - log_shape_gamma +
                 (x == 0 && shape == 1 ? 0.0 : (shape - 1) * log_x) - converted_rate * x) : -Inf) :

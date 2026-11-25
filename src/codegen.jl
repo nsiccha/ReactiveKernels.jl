@@ -3295,6 +3295,13 @@ end
 # atomic operand or a `Number`. A cell holding a nested plate or scan, an
 # embedded kernel or an effectful recipe keeps its per-cell branch, as does a
 # branch none of whose arms has a graph (nothing would be hoisted).
+#
+# A branch whose condition is the read of a `Bool` the cell names, and that no
+# batched argument decides, is decided on that value where the plate already
+# computes it (`_plate_branch_shared_value`). There the cells of an arm run
+# alone only where the arm does what the cell's own call of it does, in the
+# same place (`_plate_arm_alone`); the other arm, and a value that is not a
+# `Bool`, take the cells as written.
 Base.@nospecializeinfer function _plate_shared_branch(
         @nospecialize(inner_kernel), @nospecialize(atomic), @nospecialize(callargs),
         @nospecialize(callvalues))
@@ -3312,18 +3319,178 @@ Base.@nospecializeinfer function _plate_shared_branch(
         _plate_branch_operation(r.op) || continue
         condition_positions = _plate_branch_shared_condition(inner, r, atomic,
                                                              callvalues)
-        condition_positions === nothing && continue
+        value = condition_positions === nothing ? _plate_branch_shared_value(
+            inner, r, dependencies, root_positions, atomic, callvalues) : nothing
+        condition_positions === nothing && value === nothing && continue
         names, shared = _plate_branch_source_inputs(inner, r, atomic,
             callvalues, dependencies, root_positions)
         branch = _plate_branch_source_graphs(r, names, shared)
         _plate_branch_has_graph(branch) || continue
-        then_kernel = _plate_branch_arm_kernel(inner, index, :then, branch, names; shared)
-        else_kernel = _plate_branch_arm_kernel(inner, index, :else, branch, names; shared)
-        (then_kernel === nothing || else_kernel === nothing) && continue
-        return _PlateSharedBranch(index,
-            Any[callargs[p] for p in condition_positions], then_kernel, else_kernel)
+        if value === nothing
+            then_kernel = _plate_branch_arm_kernel(inner, index, :then, branch, names; shared)
+            else_kernel = _plate_branch_arm_kernel(inner, index, :else, branch, names; shared)
+            (then_kernel === nothing || else_kernel === nothing) && continue
+        else
+            then_kernel = _plate_arm_alone(inner, index, :then, branch, names, shared,
+                dependencies, root_positions, atomic, callvalues)
+            else_kernel = _plate_arm_alone(inner, index, :else, branch, names, shared,
+                dependencies, root_positions, atomic, callvalues)
+            then_kernel === nothing && else_kernel === nothing && continue
+        end
+        return _PlateSharedBranch(index, condition_positions === nothing ? Any[] :
+            Any[callargs[p] for p in condition_positions], value, then_kernel, else_kernel)
     end
     nothing
+end
+
+# Whether plate argument `position` is the same value at every cell.
+_plate_shared_argument(position, atomic, callvalues) =
+    position in atomic || valtype(callvalues[position]) <: Number
+
+# The cell value a branch recipe reads as its whole condition, when the plate
+# holds that value before its cells: a value the cell names and declares a
+# `Bool`, produced by a recipe none of whose roots is batched. Such a recipe is
+# a plate invariant, which the plate computes once above its loop whenever it
+# has cells, so the value is there to read and no call is moved, dropped or
+# repeated to decide on it. A condition that calls anything on the value
+# (`!flag`) is not this case. A branch that is a plate invariant itself is
+# computed once as it is and has nothing to decide, and no plate invariant may
+# be a value with a lane slot, which only the loop's own lowering fills.
+Base.@nospecializeinfer function _plate_branch_shared_value(
+        inner::Plan, r::Recipe, dependencies, root_positions,
+        @nospecialize(atomic), @nospecialize(callvalues))
+    condition = (typeof(getfield(r.op, :f))::DataType).parameters[1]
+    length(condition) == 1 || return nothing
+    value = r.inputs[only(condition)]
+    valtype(value) === Bool || return nothing
+    parts = _kernel_branch_parts(r.source)
+    parts !== nothing && parts[1] isa Symbol &&
+        parts[1] === _recipe_source_names(r)[only(condition)] || return nothing
+    g = inner.graph
+    cid = canon_id(g, value.id)
+    haskey(root_positions, cid) && return nothing
+    invariant(id) = all(root -> _plate_shared_argument(root_positions[root], atomic,
+                                                       callvalues),
+                        get(dependencies, id, Set{ValueId}()))
+    invariant(cid) && !invariant(canon_id(g, only(r.outputs).id)) || return nothing
+    produced = false
+    for q in inner.recipes
+        id = canon_id(g, only(q.outputs).id)
+        invariant(id) || continue
+        _replicated_lane_producer(q) && return nothing
+        produced |= id == cid
+    end
+    produced ? value : nothing
+end
+
+# The variant of the cell kernel that runs one arm of branch recipe `index`
+# alone, for a branch decided on a shared value; `nothing` where the cells as
+# written have to serve the arm. The cell as written calls the arm: it reads
+# the arm's arguments, in the order of the branch's own, and runs the arm's
+# statements, all of them and in their order. The variant must do the same in
+# the same place (`_plate_arm_in_place`), so it takes one of two forms.
+#
+# - The arm's graph, spliced as recipes, where the arm is one expression that
+#   becomes one recipe: there is then no second statement to order, to drop or
+#   to read an argument again, and the passes that read a cell's arithmetic
+#   see the arm's.
+# - The arm's own closure, called as the cell calls it, for any other arm
+#   without work over shared values alone, and for an arm that is a branch
+#   itself (which lowers as it does in the cell as written). A graph spliced
+#   from several statements would omit one whose value the arm does not use.
+#
+# An arm with work over shared values alone keeps the cells as written, which
+# run that work at the first cell that takes the arm.
+Base.@nospecializeinfer function _plate_arm_alone(
+        inner::Plan, index::Int, side::Symbol, @nospecialize(native), names, shared,
+        dependencies, root_positions, @nospecialize(atomic), @nospecialize(callvalues))
+    then = side === :then
+    placed(kernel; single::Bool = false) = _plate_arm_in_place(inner, index, side,
+        kernel, dependencies, root_positions, atomic, callvalues; single)
+    spec = getfield(native, then ? :then_spec : :else_spec)
+    spec === nothing &&
+        return placed(_plate_branch_arm_kernel(inner, index, side, native, names; shared))
+    parts = _kernel_branch_parts(inner.recipes[index].source)
+    statement = parts === nothing ? nothing : _kernel_branch_unwrap(parts[then ? 2 : 3])
+    if statement !== nothing && !Meta.isexpr(statement, :block)
+        kernel = placed(_plate_branch_arm_kernel(inner, index, side, native, names; shared);
+                        single = true)
+        kernel === nothing || return kernel
+    end
+    _plate_arm_has_shared_work(_plate_arm_shared_plan(spec, shared), shared) && return nothing
+    placed(_plate_branch_arm_kernel(inner, index, side, native, names; shared, closure = true))
+end
+
+# The arm variant `kernel` of branch recipe `index`, when the loop evaluates
+# every recipe the arm brings where it evaluated the branch: each has the
+# batched roots of the branch recipe itself, so it is scheduled as the branch
+# was, in the branch's place among the cell's statements. `nothing` for an arm
+# that brings a recipe with other roots. One that no batched argument decides
+# would run above the loop, ahead of the first cell's own statements, where
+# the cell as written runs it at the first cell that takes the arm: a
+# statement of that cell which throws must still throw first, with the arm's
+# work not done. One that only some of the branch's roots decide would run for
+# fewer cells than the branch does.
+#
+# A batched plate argument is read where a recipe takes it as an input. The
+# cell as written reads the arm's arguments once and in the order of the
+# branch's own arguments, when it calls the arm. So the first recipe an arm
+# brings must take exactly those arguments in that order, and no later one may
+# take any: an arm whose statement names its operands in another order, or
+# whose later statements take one again, would read a caller's arrays in
+# another order or once more per cell.
+Base.@nospecializeinfer function _plate_arm_in_place(
+        inner::Plan, index::Int, side::Symbol, @nospecialize(kernel), dependencies,
+        root_positions, @nospecialize(atomic), @nospecialize(callvalues);
+        single::Bool = false)
+    kernel === nothing && return nothing
+    batched(graph, values, positions, v) = Set{ValueId}(
+        root for root in get(values, canon_id(graph, v.id), Set{ValueId}())
+        if !_plate_shared_argument(positions[root], atomic, callvalues))
+    expected = batched(inner.graph, dependencies, root_positions,
+                       only(inner.recipes[index].outputs))
+    variant = getfield(kernel, :plan)::Plan
+    g = variant.graph
+    positions = Dict(canon_id(g, v.id) => position
+                     for (position, v) in enumerate(variant.have))
+    values = _plate_dependencies(variant, Set(keys(positions))).values
+    brought = view(variant.recipes,
+                   index:index + length(variant.recipes) - length(inner.recipes))
+    single && length(brought) != 1 && return nothing
+    all(q -> batched(g, values, positions, only(q.outputs)) == expected, brought) ||
+        return nothing
+    reads(graph, taken, inputs) = ValueId[canon_id(graph, v.id) for v in inputs
+        if (position = get(taken, canon_id(graph, v.id), nothing);
+            position !== nothing && !_plate_shared_argument(position, atomic, callvalues))]
+    r = inner.recipes[index]
+    order = (typeof(getfield(r.op, :f))::DataType).parameters[side === :then ? 2 : 3]
+    called = reads(inner.graph, root_positions, Value[r.inputs[i] for i in order])
+    reads(g, positions, first(brought).inputs) == called || return nothing
+    any(q -> !isempty(reads(g, positions, q.inputs)), Iterators.drop(brought, 1)) &&
+        return nothing
+    _plate_variant_reads_every_recipe(variant, inner, index) || return nothing
+    kernel
+end
+
+# Whether every recipe of an arm variant of branch recipe `index` still has a
+# reader: its value is the kernel's own, an input of another recipe, or what
+# the branch's condition read, which the decision reads in its place. The cell
+# as written passes the branch every value either arm reads, so a statement of
+# the cell that only the other arm reads is evaluated in every cell. With the
+# branch replaced by one arm such a statement has no reader left, and a pass
+# that treats recipes as pure may drop it (the stable rewrites do, in a summed
+# plate's loop). An arm that would leave one unread does not run alone.
+function _plate_variant_reads_every_recipe(variant::Plan, inner::Plan, index::Int)
+    g = variant.graph
+    read = Set{ValueId}(canon_id(g, v.id) for v in variant.want)
+    r = inner.recipes[index]
+    for i in (typeof(getfield(r.op, :f))::DataType).parameters[1]
+        push!(read, canon_id(g, r.inputs[i].id))
+    end
+    for q in variant.recipes, v in q.inputs
+        push!(read, canon_id(g, v.id))
+    end
+    all(q -> canon_id(g, only(q.outputs).id) in read, variant.recipes)
 end
 
 function _plate_branch_source_inputs(inner::Plan, r::Recipe, atomic, callvalues,
@@ -3435,9 +3602,15 @@ end
 
 # The shared branch a cell decides once per call, and its two arm variants of
 # the cell kernel. Abstract fields keep the lowering from compiling per model.
+# With a `value`, an arm whose cells are not run alone (`_plate_arm_alone`)
+# is `nothing`: the cells as written serve it.
 struct _PlateSharedBranch
     index::Int
     condition_args::Vector{Any}
+    # The cell value the branch reads as its condition
+    # (`_plate_branch_shared_value`), or `nothing` for a condition called on
+    # shared plate arguments.
+    value::Union{Nothing,Value}
     then_kernel::Any
     else_kernel::Any
 end
@@ -3695,11 +3868,12 @@ end
 # argument, and is examined again), as in `_partition_plate_recipe`.
 Base.@nospecializeinfer function _plate_branch_arm_kernel(
         inner::Plan, index::Int, side::Symbol, @nospecialize(native), names;
-        shared = Set{Symbol}())
+        shared = Set{Symbol}(), closure::Bool = false)
     r = inner.recipes[index]
     then = side === :then
     positions = (typeof(native)::DataType).parameters[then ? 2 : 3]
-    spec = getfield(native, then ? :then_spec : :else_spec)
+    # `closure`: the arm's closure also where the arm has a graph.
+    spec = closure ? nothing : getfield(native, then ? :then_spec : :else_spec)
     g = inner.graph
     # A shallow structural copy keeps the cell's values and operations; only its
     # registry gains the arm's values.
@@ -3777,7 +3951,8 @@ Base.@nospecializeinfer function _lower_plate_shared_branch_native!(
         @nospecialize(branch), @nospecialize(atomic), @nospecialize(callargs),
         @nospecialize(callvalues), raw_arguments, prepared_arguments, marker,
         output_axes, pointwise_lhs, total_lhs; recycled, input_type_hints,
-        element_type, into, nonempty::Bool, total_fold = sum)
+        element_type, into, nonempty::Bool, total_fold = sum, bound = nothing,
+        total_seed = nothing)
     # The cell's own operations come first; the condition and the empty-domain
     # cells read them there. Every arm stores into one container
     # type and seeds one total: the element type the cell's branch gives.
@@ -3807,7 +3982,7 @@ Base.@nospecializeinfer function _lower_plate_shared_branch_native!(
         inner_kernel, branch, atomic, callargs, callvalues, raw_arguments,
         prepared_arguments, marker, output_axes, pointwise_lhs, total_lhs;
         recycled, input_type_hints, element_type, into = into || allocate,
-        nonempty, types, total_fold)
+        nonempty, types, total_fold, bound, total_seed)
     allocate && push!(body.args, :($pointwise_lhs =
         $(GlobalRef(@__MODULE__, :_narrow_plate_output))($pointwise_lhs)))
     body
@@ -3818,18 +3993,58 @@ Base.@nospecializeinfer function _lower_plate_shared_branch_arms!(
         @nospecialize(branch), @nospecialize(atomic), @nospecialize(callargs),
         @nospecialize(callvalues), raw_arguments, prepared_arguments, marker,
         output_axes, pointwise_lhs, total_lhs; recycled, input_type_hints,
-        element_type, into, nonempty::Bool, types, total_fold = sum)
-    operation = Expr(:ref, _CALLABLES_ARG, types.op_offset + branch.index)
-    condition = Expr(:call, :(getfield($operation, :condition)),
-                     branch.condition_args...)
-    arm(@nospecialize(kernel)) = _lower_authored_plate_cells_native!(
+        element_type, into, nonempty::Bool, types, total_fold = sum, bound = nothing,
+        total_seed = nothing)
+    held, invariants = bound, Expr(:block)
+    if branch.value !== nothing
+        held, invariants = _plate_shared_invariants(
+            getfield(inner_kernel, :plan)::Plan, types.op_offset, bound,
+            branch.value, atomic, callargs, callvalues, prepared_arguments)
+        # A summed plate seeds its total ahead of its invariants, and also
+        # when it has no cells (`_lower_authored_plate_loop_native!`). The
+        # value is read after the invariants ahead of it, so the seed is taken
+        # here, once, where the plate as written takes it, and every copy of
+        # the cells starts its total from it.
+        if total_lhs !== nothing && total_seed === nothing
+            total_seed = gensym(:plate_seed)
+            seed = Expr(:call, GlobalRef(@__MODULE__, :_plate_total_seed),
+                        element_type, marker)
+            total_fold === sum || insert!(seed.args, 2, _plate_fold_ref(total_fold))
+            push!(body.args, Expr(:(=), total_seed, seed))
+        end
+    end
+    cells(@nospecialize(kernel); kwargs...) = _lower_authored_plate_cells_native!(
         Expr(:block), runtime_ops, runtime_recipes, kernel, atomic, callargs,
         callvalues, raw_arguments, prepared_arguments, marker, output_axes,
         pointwise_lhs, total_lhs; recycled, input_type_hints, element_type,
-        into, nonempty = true, total_fold)
-    then_block = arm(branch.then_kernel)
-    else_block = arm(branch.else_kernel)
-    selected = Expr(:if, condition, then_block, else_block)
+        into, nonempty = true, total_fold, bound = held, total_seed, kwargs...)
+    selected = if branch.value === nothing
+        operation = Expr(:ref, _CALLABLES_ARG, types.op_offset + branch.index)
+        Expr(:if, Expr(:call, :(getfield($operation, :condition)),
+                       branch.condition_args...),
+             cells(branch.then_kernel), cells(branch.else_kernel))
+    else
+        # The value is read where the plate as written computes it: after the
+        # invariants ahead of it, once, and only for a plate that has cells.
+        # The invariants behind it stay with the cells, which compute them
+        # above their loop. The cells as written serve an arm whose statements
+        # would not stay in place, and a value that is not a `Bool` when the
+        # plate runs: their first cell raises at the branch after its own
+        # statements ahead of it.
+        value = held[canon_id(getfield(inner_kernel, :plan).graph, branch.value.id)]
+        then_block = branch.then_kernel === nothing ? nothing : cells(branch.then_kernel)
+        else_block = branch.else_kernel === nothing ? nothing : cells(branch.else_kernel)
+        written = cells(inner_kernel; unswitch = false, types)
+        is(literal::Bool) = Expr(:call, GlobalRef(Core, :(===)), value, literal)
+        # With both arms the test of the type comes first: Julia decides it
+        # from the value's inferred type, and then compiles no cells as
+        # written for a value it knows to be a `Bool`.
+        decided = then_block === nothing ? Expr(:if, is(false), else_block, written) :
+            else_block === nothing ? Expr(:if, is(true), then_block, written) :
+            Expr(:if, Expr(:call, GlobalRef(Core, :isa), value, GlobalRef(Core, :Bool)),
+                 Expr(:block, Expr(:if, value, then_block, else_block)), written)
+        Expr(:block, invariants.args..., decided)
+    end
     if nonempty
         push!(body.args, selected)
         return body
@@ -3840,11 +4055,49 @@ Base.@nospecializeinfer function _lower_plate_shared_branch_arms!(
         runtime_recipes, inner_kernel, atomic, callargs, callvalues,
         raw_arguments, prepared_arguments, marker, output_axes, pointwise_lhs,
         total_lhs; recycled, input_type_hints, element_type, into,
-        unswitch = false, cells = false, types, total_fold)
+        unswitch = false, cells = false, types, total_fold, total_seed)
     has_cells = Expr(:call, GlobalRef(Base, :!), Expr(:call, GlobalRef(Base, :isempty),
         Expr(:call, GlobalRef(Base, :CartesianIndices), output_axes)))
     push!(body.args, Expr(:if, has_cells, selected, empty_block))
     body
+end
+
+# The plate invariants of a cell kernel (the recipes none of whose roots is
+# batched) up to the one whose value a shared-branch decision reads, lowered
+# in recipe order as the plate's loop lowering computes them above its cells
+# (`_lower_authored_plate_loop_native!`): the local of each, those an
+# enclosing decision already holds (`bound`) among them, and the statements of
+# the others. A cell lowered with these locals as its `bound` reads them and
+# computes none of them again; the invariants behind `value` it computes
+# itself, above its loop.
+Base.@nospecializeinfer function _plate_shared_invariants(
+        inner::Plan, op_offset::Int, bound, value::Value, @nospecialize(atomic),
+        @nospecialize(callargs), @nospecialize(callvalues), prepared_arguments)
+    g = inner.graph
+    root_positions = Dict(canon_id(g, v.id) => position
+                          for (position, v) in enumerate(inner.have))
+    dependencies = _plate_dependencies(inner, Set(keys(root_positions))).values
+    held = bound === nothing ? Dict{ValueId,Symbol}() : copy(bound)
+    last = canon_id(g, value.id)
+    statements = Expr(:block)
+    for (recipe_index, recipe) in enumerate(inner.recipes)
+        output = only(recipe.outputs)
+        cid = canon_id(g, output.id)
+        if !haskey(held, cid) &&
+                all(root -> _plate_shared_argument(root_positions[root], atomic, callvalues),
+                    get(dependencies, cid, Set{ValueId}()))
+            args = Any[_authored_plate_scalar_ref(inner, held, callargs, callvalues,
+                           prepared_arguments, atomic, input, nothing, false)
+                       for input in recipe.inputs]
+            out = gensym(Symbol(:plate_, output.name))
+            held[cid] = out
+            _lower_plate_recipe_native!(statements, recipe, args, out,
+                Expr(:ref, _CALLABLES_ARG, op_offset + recipe_index), nothing;
+                slot_inlines = _inline_sources_enabled())
+        end
+        cid == last && break
+    end
+    held, statements
 end
 
 # `recycled`: the lane slot of the recipe's value (`_lower_authored_plate_loop_native!`),
@@ -4321,7 +4574,7 @@ Base.@nospecializeinfer function _lower_authored_plate_cells_native!(
         unswitch::Bool = true, cells::Bool = true, nonempty::Bool = false,
         types = nothing, total_fold = sum, program::Bool = false,
         deferred = nothing, readonly_slices = Set{Int}(), batch = nothing,
-        cell = nothing, one::Bool = false)
+        cell = nothing, one::Bool = false, bound = nothing, total_seed = nothing)
     # One cell (`cell`, or a domain of one cell by construction, `one`): a
     # shared branch is decided at that cell, where its body runs.
     one |= cell !== nothing
@@ -4339,7 +4592,7 @@ Base.@nospecializeinfer function _lower_authored_plate_cells_native!(
             body, runtime_ops, runtime_recipes, inner_kernel, branch, atomic,
             callargs, callvalues, raw_arguments, prepared_arguments, marker,
             output_axes, pointwise_lhs, total_lhs; recycled, input_type_hints,
-            element_type, into, nonempty, total_fold)
+            element_type, into, nonempty, total_fold, bound, total_seed)
     end
     plate_eltype = gensym(:plate_eltype)
     index = gensym(:plate_index)
@@ -4351,7 +4604,9 @@ Base.@nospecializeinfer function _lower_authored_plate_cells_native!(
     )
     root_ids = Set(keys(root_positions))
     dependencies = _plate_dependencies(inner, root_ids).values
-    locals = Dict{ValueId,Symbol}()
+    # `bound`: the plate invariants an enclosing shared-branch decision already
+    # holds in locals (`_plate_shared_invariants`). The cells read them there.
+    locals = bound === nothing ? Dict{ValueId,Symbol}() : copy(bound)
     for recipe in inner.recipes, output in recipe.outputs
         cid = canon_id(inner.graph, output.id)
         get!(locals, cid) do
@@ -4393,7 +4648,8 @@ Base.@nospecializeinfer function _lower_authored_plate_cells_native!(
         dependencies, locals, op_offset, scan_offsets, plate_type_exprs, nested,
         lane_arms; nonempty, total_fold, runtime_ops, runtime_recipes, program,
         deferred, readonly_slices,
-        batch = element_type === nothing && !one ? batch : nothing, cell, one)
+        batch = element_type === nothing && !one ? batch : nothing, cell, one,
+        bound, total_seed)
 end
 
 # Append a cell kernel's operations to the table and build the type expression
@@ -4475,7 +4731,8 @@ Base.@nospecializeinfer function _lower_authored_plate_loop_native!(
         dependencies, locals, op_offset, scan_offsets, plate_type_exprs, nested,
         lane_arms; nonempty::Bool = false, total_fold = sum,
         runtime_ops, runtime_recipes, program::Bool = false, deferred = nothing,
-        readonly_slices = Set{Int}(), batch = nothing, cell = nothing, one::Bool = false)
+        readonly_slices = Set{Int}(), batch = nothing, cell = nothing, one::Bool = false,
+        bound = nothing, total_seed = nothing)
     groups = nested === nothing ? _authored_plate_recipe_groups(
         inner, dependencies, root_positions, atomic, callvalues) :
         [(Set{ValueId}(), nested.invariants)]
@@ -4617,6 +4874,9 @@ Base.@nospecializeinfer function _lower_authored_plate_loop_native!(
                 push!(body.args, Expr(:local, out))
                 continue
             end
+            # An enclosing decision computed this invariant (`bound`).
+            bound !== nothing && haskey(bound, canon_id(inner.graph, output.id)) &&
+                continue
             args = Any[_authored_plate_scalar_ref(
                 inner, locals, callargs, callvalues, prepared_arguments, atomic,
                 input, index, false) for input in recipe.inputs]
@@ -4640,7 +4900,9 @@ Base.@nospecializeinfer function _lower_authored_plate_loop_native!(
         seed = Expr(:call, GlobalRef(@__MODULE__, :_plate_total_seed),
                     plate_eltype, marker)
         total_fold === sum || insert!(seed.args, 2, _plate_fold_ref(total_fold))
-        push!(body.args, Expr(:(=), accumulator, seed))
+        # `total_seed`: an enclosing decision on a shared value took the seed
+        # where this plate takes it (`_lower_plate_shared_branch_arms!`).
+        push!(body.args, Expr(:(=), accumulator, total_seed === nothing ? seed : total_seed))
     end
 
     loopbody = Expr(:block)
@@ -4840,7 +5102,8 @@ Base.@nospecializeinfer function _lower_authored_plate_loop_native!(
     if parallel_cells && !one
         cell_loop = _scheduled_prefix_loop!(runtime_ops, runtime_recipes, body,
             invariants, declarations, loopbody, callargs, index, previous,
-            first_coordinate, shares, output_axes; deferred)
+            first_coordinate, shares, output_axes; deferred,
+            held = bound === nothing ? () : values(bound))
     end
     if cells
         # A lane arm's ready flag and cached values live for exactly this
