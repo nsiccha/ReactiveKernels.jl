@@ -16,7 +16,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.1.406
+## 0.1.408
 
 - When several requested outputs share only supplied inputs, the planner
   searches their independent recipe graphs separately. Preparing a density
@@ -184,6 +184,19 @@ are recorded in the git history only.
   branch in every cell. In an ordinary plate, a shared multiplication such
   as `2s` before the condition can be computed before the selected traversal.
 
+
+## 0.1.407
+
+Bound JAX gradients confirm overlapping layout timings in interleaved rounds.
+`gradient.calibrate(positions)` reports the installed executable's layout
+first, along with the reason for its selection and the confirmation samples.
+
+## 0.1.406
+
+The JAX gradient binder passes its snapshot of prepared arrays as executable
+inputs. Bindings of the same density can reuse compilation when their prepared
+shapes, dtypes, static layout metadata and target match. The layout examples
+show how to keep those arrays as inputs when a sampler traces the density.
 
 ## 0.1.405
 

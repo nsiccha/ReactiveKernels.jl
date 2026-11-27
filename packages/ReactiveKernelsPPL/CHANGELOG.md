@@ -16,9 +16,9 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
-## 0.1.270
+## 0.1.272
 
-Requires ReactiveKernels 0.1.406 and ReactiveKernelsDistributionKernels
+Requires ReactiveKernels 0.1.408 and ReactiveKernelsDistributionKernels
 0.1.18.
 
 - An inverse link written in a parameter slot reaches the law in the
@@ -84,6 +84,21 @@ Requires ReactiveKernels 0.1.406 and ReactiveKernelsDistributionKernels
   evaluates the part of its density that reads only the observations once at
   binding, as the count responses do.
 
+
+## 0.1.271
+
+A first `bind_data` with an omitted dotted plate response can infer array
+cells from a computed location such as `mu[i] = a .+ times[rows[i]]`.
+For an opaque location, `response_cell_ranks=(y=1,)` declares vector cells.
+Rebinding inherits the declaration. Predictive draws take each cell's
+dimensions from the current law arguments, including empty groups.
+
+## 0.1.270
+
+A truncated prior keeps staged `KernelBuildCache` assembly: the expansion
+inlines the library normalizer kernel, which is now reused while its binding
+and graph revision are unchanged. An edit to that kernel re-stages the
+program.
 
 ## 0.1.269
 
