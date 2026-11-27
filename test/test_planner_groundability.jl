@@ -88,6 +88,39 @@ end
         @test (p.cost, length(p.recipes)) == (97.0, 97)
     end
 
+    @testset "independent choices at a shared input" begin
+        function groups(n)
+            g = Graph()
+            x = value!(g, :x, Float64)
+            want = Value[]
+            for k in 1:n
+                a, b, intermediate = [value!(g, Symbol(name, k), Float64)
+                    for name in (:a, :b, :intermediate)]
+                # Locally cheaper producers share an expensive dependency.
+                # The joint producer is optimal for this pair of outputs.
+                add!(g, x => intermediate, identity; cost = 4.0)
+                add!(g, intermediate => a, identity; cost = 0.25)
+                add!(g, intermediate => b, abs2; cost = 0.25)
+                add!(g, x => (a, b), v -> (v, abs2(v)); cost = 2.0)
+                append!(want, (a, b))
+            end
+            g, x, want
+        end
+        function check(n)
+            g, x, want = groups(n)
+            # Include a supplied output and a repeated want. A component's
+            # multi-output producer must serve both outputs, exactly once.
+            outputs = [x; want; first(want)]
+            p = plan(g; have = x, want = outputs)
+            @test (p.cost, length(p.recipes)) == (2.0n, n)
+            @test prepare(p)(3.0) == (3.0, repeat([3.0, 9.0], n)..., 3.0)
+            @allocated plan(g; have = x, want = outputs)
+        end
+        # Doubling the number of independent pairs adds a second set of
+        # local choices. Enumerating their product grows exponentially.
+        @test check(12) < 3 * check(6)
+    end
+
     @testset "multi-output shared routes survive pruning" begin
         g = Graph()
         x = value!(g, :x, Float64)

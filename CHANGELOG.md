@@ -18,6 +18,12 @@ are recorded in the git history only.
 
 ## 0.1.406
 
+- When several requested outputs share only supplied inputs, the planner
+  searches their independent recipe graphs separately. Preparing a density
+  catalogue with a choice of Normal formulas at each independent site no
+  longer explores combinations across sites. Recipes with shared computed
+  inputs or multiple requested outputs are still costed together.
+
 - A plate reduced by an additive fold is evaluated through the summed-plate
   passes in more spellings than `sum(p)`: `sum(p; init = 0.0)`,
   `sum(identity, p)`, `reduce(+, p)`, `mean(p)`, `dot(w, p)` with a dense

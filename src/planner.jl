@@ -73,7 +73,7 @@ end
 # Candidate recipes: those reachable backward from `want`, stopping at `have`.
 # Effectful recipes are excluded (never selected); if that makes a want
 # unreachable the ordinary impossible-query diagnostic fires (gist §12).
-function _candidate_recipes(g::Graph, have::Set{ValueId}, want::Vector{ValueId})
+function _backward_recipes(g::Graph, have::Set{ValueId}, want::Vector{ValueId})
     cand = Int[]
     seen_recipe = Set{Int}()
     seen_value = Set{ValueId}()
@@ -100,6 +100,10 @@ function _candidate_recipes(g::Graph, have::Set{ValueId}, want::Vector{ValueId})
         end
     end
     sort!(cand)
+end
+
+function _candidate_recipes(g::Graph, have::Set{ValueId}, want::Vector{ValueId},
+                            cand = _backward_recipes(g, have, want))
     _prune_dominated_candidates!(g, have, cand)
     _prune_ungroundable_candidates!(g, have, cand)
     cand
@@ -484,6 +488,60 @@ function _seed_greedy_incumbent!(s::_Search)
     return nothing
 end
 
+# A HAVE value is already available to every recipe. Two sets of wants that
+# share only HAVE inputs cannot share work or ground one another's cycles.
+# Connect candidate recipes through every other input and output, including
+# collateral outputs. Cost and recipe count are additive across the components.
+function _independent_queries(g, have_ids, want_ids, candidates)
+    whole = (; have = have_ids, want = want_ids, candidates)
+    length(want_ids) > 1 || return (whole,)
+    contested(v) = length(get(g.producers, canon_id(g, v.id), ())) > 1
+    any(rid -> any(contested, g.recipes[rid].outputs), candidates) || return (whole,)
+    incident = Dict{ValueId,Vector{Int}}()
+    for rid in candidates
+        r = g.recipes[rid]
+        for ports in (r.inputs, r.outputs), v in ports
+            id = canon_id(g, v.id)
+            id in have_ids || push!(get!(Vector{Int}, incident, id), rid)
+        end
+    end
+
+    queries = typeof(whole)[]
+    owner = Dict{ValueId,Int}()
+    visited = Set{Int}()
+    for want in want_ids
+        want in have_ids && continue
+        if haskey(owner, want)
+            push!(queries[owner[want]].want, want)
+            continue
+        end
+        group = length(queries) + 1
+        have = Set{ValueId}()
+        ids = Int[]
+        pending = [want]
+        owner[want] = group
+        while !isempty(pending)
+            for rid in get(incident, pop!(pending), ())
+                rid in visited && continue
+                push!(visited, rid)
+                push!(ids, rid)
+                r = g.recipes[rid]
+                for ports in (r.inputs, r.outputs), v in ports
+                    id = canon_id(g, v.id)
+                    if id in have_ids
+                        push!(have, id)
+                    elseif !haskey(owner, id)
+                        owner[id] = group
+                        push!(pending, id)
+                    end
+                end
+            end
+        end
+        push!(queries, (; have, want = [want], candidates = sort!(ids)))
+    end
+    length(queries) <= 1 ? (whole,) : queries
+end
+
 # --- public entry point ----------------------------------------------------
 
 """
@@ -524,20 +582,27 @@ function plan(g::Graph; have = (), want = ())
 end
 
 function _plan_selection(g::Graph, have_ids::Set{ValueId}, want_ids::Vector{ValueId})
-    cand_ids = _candidate_recipes(g, have_ids, want_ids)
-    s = _Search(g, have_ids, want_ids, cand_ids)
-    _seed_greedy_incumbent!(s)
-    _search!(s, Int[], 0.0)
-
-    if s.best_sel === nothing
-        if s.saw_cyclic_complete
-            names = join((string(g.values[w].name) for w in want_ids), ", ")
-            throw(PlanningError("Cannot produce $names: every complete recipe selection contains a cycle"))
+    reachable = _backward_recipes(g, have_ids, want_ids)
+    queries = _independent_queries(g, have_ids, want_ids, reachable)
+    selected = Int[]
+    cost = 0.0
+    for (have, want, ids) in queries
+        _candidate_recipes(g, have, want, ids)
+        component = _Search(g, have, want, ids)
+        _seed_greedy_incumbent!(component)
+        _search!(component, Int[], 0.0)
+        if component.best_sel === nothing
+            if component.saw_cyclic_complete
+                names = join((string(g.values[w].name) for w in component.want), ", ")
+                throw(PlanningError("Cannot produce $names: every complete recipe selection contains a cycle"))
+            end
+            throw(PlanningError(_impossible_message(g, have_ids, want_ids, reachable)))
         end
-        throw(PlanningError(_impossible_message(g, have_ids, want_ids, cand_ids)))
+        append!(selected, component.best_sel)
+        cost += component.best_cost
     end
 
-    order = _topo(g, s.best_sel, have_ids)
+    order = _topo(g, selected, have_ids)
     order === nothing && throw(PlanningError("selected computation contains a cycle"))
 
     recipes = [g.recipes[rid] for rid in order]
@@ -547,7 +612,8 @@ function _plan_selection(g::Graph, have_ids::Set{ValueId}, want_ids::Vector{Valu
         cid in have_ids && continue
         haskey(producer, cid) || (producer[cid] = r)
     end
-    recipes, producer, s.best_cost, cand_ids
+    candidates = length(queries) == 1 ? reachable : sort!(reduce(vcat, [q.candidates for q in queries]))
+    recipes, producer, cost, candidates
 end
 
 # Diagnose why `want` cannot be produced: report the values on the missing
