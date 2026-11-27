@@ -16,9 +16,9 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
-## 0.1.272
+## 0.1.274
 
-Requires ReactiveKernels 0.1.408 and ReactiveKernelsDistributionKernels
+Requires ReactiveKernels 0.1.409 and ReactiveKernelsDistributionKernels
 0.1.18.
 
 - An inverse link written in a parameter slot reaches the law in the
@@ -84,6 +84,20 @@ Requires ReactiveKernels 0.1.408 and ReactiveKernelsDistributionKernels
   evaluates the part of its density that reads only the observations once at
   binding, as the count responses do.
 
+## 0.1.273
+
+`@rkppl` declarations expose their named helper and submodel calls to notebook
+dependency analysis. In Pluto, editing a helper now reruns the dependent model
+and its queries; previously a query could silently retain its old value.
+This includes qualified and broadcast calls and calls inside submodel bodies
+and keyword defaults. Capturing a model still leaves helper execution and
+data binding deferred.
+
+## 0.1.272
+
+Repeated submodel calls in a `@plate` can observe a data argument directly
+with `~` or `.~`, including after a nested deterministic plate. The shared
+submodel validator still rejects assignments that redefine an argument.
 
 ## 0.1.271
 

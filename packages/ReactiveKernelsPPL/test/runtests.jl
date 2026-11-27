@@ -10,6 +10,7 @@ using Test
 const _PPL_TEST_FILES = (
     "test_changelog.jl",
     "test_parse_hygiene.jl",
+    "test_macro_dependencies.jl",
     "test_host_draw_queries.jl",
     "test_generation.jl",
     "test_contract.jl",
@@ -158,6 +159,7 @@ const _PPL_TEST_FILES = (
     "test_corpus.jl",
     "test_submodels_full.jl",
     "test_nested_subject_plate.jl",
+    "test_repeated_observed_arguments.jl",
     "test_nested_broadcast_replanning.jl",
     "test_scoped_submodels.jl",
     "test_submodel_return_values.jl",
