@@ -176,8 +176,12 @@ end
                           expression.args[2].args)
     before_loop = Expr(:block, expression.args[2].args[1:loop_index-1]...)
     loop = expression.args[2].args[loop_index]
-    @test occursin("transformed =", string(before_loop))
-    @test !occursin("transformed =", string(loop))
+    # The sum can fold directly into the plate loop, eliminating transformed.
+    has_plate_iteration(ex) = ex isa Expr &&
+        ((ex.head === :call && first(ex.args) == GlobalRef(ReactiveKernels, :_plate_cells)) ||
+         any(has_plate_iteration, ex.args))
+    @test has_plate_iteration(before_loop)
+    @test !has_plate_iteration(loop)
     @test batch([2.0], [1.0, 2.0, 3.0]) == [28.0]
     @test batch(fill(2.0, 23), [1.0, 2.0, 3.0]) == fill(28.0, 23)
     @test code_expr(batch) === expression
@@ -214,6 +218,46 @@ _position_plate_bytes(kernel, args...) =
         bytes = _position_plate_bytes(batch, positions, shifts, n)
         # Per position: the scalar kernel's own arrays plus the stacked output.
         @test bytes <= 2 * size(positions, 2) * scalar_bytes
+    end
+end
+
+@testset "position readers share plate functions across output cuts" begin
+    @kernel function position_plates(p::Vector{Float64}, t::Vector{Int})
+        left = plate(t) do x
+            exp(-p[1] * x)
+        end
+        right = plate(t) do x
+            sin(p[2] + x)
+        end
+        observed = left isa SubArray
+        return left, right, observed
+    end
+
+    function plate_functions(reader)
+        types = Set{DataType}()
+        function visit(node)
+            if node isa ReactiveKernels._PlateProgram
+                node.always_inline || push!(types, typeof(ReactiveKernels.compile(node.ast)))
+            elseif node isa Expr && node.head !== :quote
+                foreach(visit, node.args)
+            end
+        end
+        visit(code_expr(reader))
+        types
+    end
+
+    full = vectorize(prepare(position_plates); batched = :p, reuse = true)
+    pair = vectorize(prepare(position_plates; want = (:left, :right)); batched = :p, reuse = true)
+    programs = plate_functions(full)
+    @test length(programs) == 2
+    @test plate_functions(pair) == programs
+    for width in (1, 4), t in (Int[], [2], [2, 4, 7])
+        p = reshape(collect(range(0.1, 0.9; length = 2 * width)), 2, width)
+        left, right, observed = full(p, t)
+        @test left ≈ [exp(-p[1, i] * x) for x in t, i in axes(p, 2)]
+        @test right ≈ [sin(p[2, i] + x) for x in t, i in axes(p, 2)]
+        @test observed == (axes(p, 2) .!= 1)
+        @test pair(p, t) == (left, right)
     end
 end
 

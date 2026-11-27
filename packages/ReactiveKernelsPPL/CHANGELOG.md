@@ -16,9 +16,9 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
-## 0.1.260
+## 0.1.270
 
-Requires ReactiveKernels 0.1.381 and ReactiveKernelsDistributionKernels
+Requires ReactiveKernels 0.1.406 and ReactiveKernelsDistributionKernels
 0.1.18.
 
 - An inverse link written in a parameter slot reaches the law in the
@@ -83,6 +83,67 @@ Requires ReactiveKernels 0.1.381 and ReactiveKernelsDistributionKernels
 - An unweighted `LogNormal` response without censoring or truncation
   evaluates the part of its density that reads only the observations once at
   binding, as the count responses do.
+
+
+## 0.1.269
+
+- A native `@generate` block can call a submodel per record in a `@plate`.
+  The indexed output holds the submodel's return. A generated binding such
+  as `offsets = value.offset` exposes that local from the same draws.
+
+## 0.1.268
+
+- Restored `deepcopy` for bound plans that retain native draw declarations.
+  Each copy owns its fitted data and resolves code in the original model module.
+
+## 0.1.267
+
+A `KernelBuildCache` hit for a model whose child kernel is called with a
+computed argument or inside a `@plate` no longer expands the program. Each
+build splices the child's current graph into fresh ports. A child in a lazy
+branch still takes the current-operands path. Requires ReactiveKernels
+0.1.405.
+
+## 0.1.266
+
+- Model export forwards the chosen ragged plate layout to the JAX emitter.
+  A grouped export provides prepared layouts and device timing for the caller's
+  own step at its candidate batch widths.
+
+## 0.1.265
+
+- Added native joint prior draws with `prepare_prior` and generated-only
+  declarations with `@generate` and `prepare_generated`. Caller-owned
+  sampling RHS types can define `sampling_draw(rng, law)`.
+
+## 0.1.264
+
+- Partitioned JAX modules export `prepare_unit_coordinates` and
+  `unit_log_density_parts` for scoring a unit from shared and local values.
+
+## 0.1.263
+
+`prepare_partition` in generated JAX modules selects repeated row reads by
+the number of distinct coordinates needed per unit. Adding unrelated table
+rows preserves that reuse on the full-point `unit_log_density` interface.
+
+## 0.1.262
+
+`KernelBuildCache` reuses graph assembly for finite-interval parameters and
+nested calls to imported numerical functions, including the matrix transpose
+in correlated effects and the cumulative sum in monotonic effects. For child
+kernels inside plates and helpers with computed arguments, each build expands
+the current calls and can reuse the resulting assembly instructions.
+
+## 0.1.261
+
+`KernelBuildCache` now reuses graph assembly for models that call RKPPL's
+positive or unit-interval bijector, including regressions with a sampled
+positive scale.
+
+## 0.1.260
+
+- A caller-owned `KernelBuildCache()` can stage graph assembly for `build_kernel(bound; cache)` across independent fits and package-image workloads. Each build uses its current layout and bindings and has fresh editable ports.
 
 ## 0.1.259
 

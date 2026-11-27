@@ -20,6 +20,13 @@ end
 using ReactiveKernels
 using Test
 
+# `RK_JAX_PLATE_GROUPS=<n>` emits every `jax_source` module that has data with
+# plate layouts and runs it in `n` groups (`jax_python.jl`; negative: units one
+# after another), a differential run of the suite's parity checks. Tests of
+# the emitted text itself expect the default emission and fail in that run.
+haskey(ENV, "RK_JAX_PLATE_GROUPS") &&
+    task_local_storage(:reactivekernels_jax_plate_layout_default, :groups)
+
 const _MATRIX_CORE_TESTS = (
     "test_runtests_selector.jl",
     "test_changelog.jl",
@@ -150,6 +157,7 @@ const _MATRIX_CORE_TESTS = (
     "test_input_checks.jl",
     "test_authored_loops.jl",
     "test_jax_source.jl",
+    "test_jax_mixed_cell_data.jl",
     "test_jax_world_age.jl",
     "test_jax_static_guards.jl",
     "test_jax_static_fields.jl",
@@ -163,9 +171,11 @@ const _MATRIX_CORE_TESTS = (
     "test_jax_specialfunctions.jl",
     "test_jax_statistics.jl",
     "test_jax_search.jl",
+    "test_jax_argmax.jl",
     "test_jax_permutations.jl",
     "test_jax_repeat.jl",
     "test_jax_scalar_rules.jl",
+    "test_jax_guarded_scalars.jl",
     "test_jax_shared_softplus.jl",
     "test_jax_join.jl",
     "test_jax_allocations.jl",
@@ -174,8 +184,13 @@ const _MATRIX_CORE_TESTS = (
     "test_jax_keep.jl",
     "test_jax_empty_plate.jl",
     "test_jax_lane_partition.jl",
+    "test_jax_ragged_lanes.jl",
     "test_jax_flat_provenance.jl",
+    "test_jax_nested_inputs.jl",
     "test_jax_translations.jl",
+    "test_jax_guarded_expm.jl",
+    "test_jax_table_expm.jl",
+    "test_jax_layout.jl",
     "test_jax_elementwise.jl",
     "test_jax_captured_records.jl",
     "test_jax_tuple_writes.jl",
@@ -201,6 +216,12 @@ const _MATRIX_CORE_TESTS = (
     "test_jax_columns.jl",
     "test_jax_data_ranges.jl",
     "test_jax_scan_bounds.jl",
+    "test_jax_scan_plate_reads.jl",
+    "test_jax_chain_rows.jl",
+    "test_jax_event_rounds.jl",
+    "test_jax_prepared_indices.jl",
+    "test_jax_shared_record_reads.jl",
+    "test_jax_scan_row_inputs.jl",
     "test_jax_checks.jl",
     "test_jax_history.jl",
     "test_jax_padded_fields.jl",
@@ -213,6 +234,7 @@ const _MATRIX_CORE_TESTS = (
     "test_jax_helper_values.jl",
     "test_jax_loop_exits.jl",
     "test_jax_collection_loops.jl",
+    "test_jax_independent_maps.jl",
     "test_jax_tuple_splats.jl",
     "test_jax_optional.jl",
     "test_jax_polynomial.jl",
@@ -221,9 +243,11 @@ const _MATRIX_CORE_TESTS = (
     "test_jax_rule_host.jl",
     "test_jax_value_ports.jl",
     "test_jax_comprehension_names.jl",
+    "test_jax_eachindex.jl",
     "test_jax_padded_broadcasts.jl",
     "test_jax_masks.jl",
     "test_jax_padded_ranges.jl",
+    "test_jax_guarded_rows.jl",
     "test_js_source.jl",
     "test_js_run.jl",
     "test_js_iterators.jl",
@@ -246,6 +270,7 @@ const _MATRIX_CORE_TESTS = (
     "test_position_record_reverse.jl",
     "test_native_matrix_record_reverse.jl",
     "test_position_batching_reuse.jl",
+    "test_batched_destinations.jl",
     "test_native_scheduling.jl",
     "test_scheduled_prefix.jl",
     "test_position_batching_allocation_slices.jl",

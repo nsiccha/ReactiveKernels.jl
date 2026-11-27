@@ -57,13 +57,14 @@ export PopulationPrior, SampledParameter, PlateParameter, VectorParameter, Assig
 export LevelMap
 export DesignMatrix
 export StructuralPlan, SubmodelScope
+export prepare_prior, prepare_generated, sampling_draw
 export ContractValidationError, validate_plan, validate_structure, validate_data
 export topological_order, isbound, bind_data, COLUMN_ROLES
 export FrozenValues, frozen_values, LoweringCache
 export admitted_families, admitted_terms, admitted_functions, admitted_elementwise
 export supports_term
 export block_name
-export build_kernel, kernel_expr
+export build_kernel, kernel_expr, KernelBuildCache
 export jax_source
 export model_view, RKPPLModelView
 export DesignShape, DesignBlock, design_shape, coefficient_priors
@@ -174,6 +175,7 @@ include("display.jl")
 include("distribution_defaults.jl")
 include("lowering_cache.jl")
 include("surface.jl")
+include("generation.jl")
 include("scan.jl")
 include("cell_scan.jl")
 include("cell_latent.jl")

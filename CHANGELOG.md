@@ -16,7 +16,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.1.381
+## 0.1.406
 
 - A plate reduced by an additive fold is evaluated through the summed-plate
   passes in more spellings than `sum(p)`: `sum(p; init = 0.0)`,
@@ -176,6 +176,172 @@ are recorded in the git history only.
   of the cell that keeps its branch. A condition that calls anything on the
   value (`!positive`) and a value some batched argument decides keep their
   branch in every cell.
+
+
+## 0.1.405
+
+Staged graph assembly can splice a child kernel called with computed
+arguments or inside a plate cell. The stored instructions describe only the
+child's ports. Each replay splices the child's current graph and records the
+call in that build's recipe sources.
+
+## 0.1.404
+
+- A guarded JAX plate cell that reads the row or entry of a shared table its
+  own index selects now gathers it before the cell's activity guard. The
+  batched gradient then adds one row per cell to the table's derivative,
+  instead of building a whole-table derivative for every cell. An active
+  cell's index past the table's last row raises a `BoundsError` instead of
+  reading a clamped row, and a plate whose shared table has no rows traces.
+
+## 0.1.403
+
+- Prepared JAX modules can group the entries of a ragged plate by a
+  data-dependent branch when each outer cell sums its inner plate. Changing
+  the number of entries taking an arm can trigger JAX recompilation.
+
+## 0.1.402
+
+- Prepared JAX modules expose `bind_gradient` for batched values and gradients.
+  A new batch shape runs the first feasible layout. Callers can bound compiled
+  buffer bytes and explicitly calibrate a reusable binding on its device.
+
+## 0.1.401
+
+- Padded JAX exports with eligible subject scans can time the padded and
+  real-event walks on the target device. `select_plate_layout` reports the
+  schedule and returns the prepared data for the winning gradient batch.
+  Timing rows retain every blocked warm call, median latency, elapsed setup
+  through the first synchronized result, and total calibration time per row.
+
+## 0.1.400
+
+- A generated JAX plate can share a guarded scalar derivative rule and its
+  selected partials across cells with the same unmapped operands. Each cell
+  keeps its support test and its own contribution to the derivative.
+
+## 0.1.399
+
+- Native borrowed position readers reuse dense outputs at the two most recent
+  nonempty batch widths and reuse lane storage for ordinary numeric
+  scalar–array products. Serial readers also reuse storage for eligible
+  shared design computations, including `stack` of dense numeric vectors
+  along dimension one or two. `prepare_into(reader)` accepts caller-owned stacked
+  outputs, including disjoint views of one matrix.
+
+## 0.1.398
+
+- Emitted JAX modules with eligible guarded scan reads expose
+  `prepare_guarded_reads(prepared, mode)`. Drivers can select compact or dense
+  reads. The layout tuner times both and returns the winning prepared data.
+
+## 0.1.397
+
+- In JAX's `plate_layout=:chains`, `vcat` can prefix a variable-length row,
+  including an empty row. Indexed reads and gradients use the row's logical
+  length.
+
+## 0.1.396
+
+- JAX exports accept grouped, sequential and round-based layouts for ragged plates.
+  A grouped module can time the caller's compiled step on its device at the requested
+  chain counts. Prepared input tables retain the integer type of the bound port.
+- The padded layout can schedule an eligible subject recurrence over its real events,
+  batch independent interval and offset records, and reduce eligible observation
+  rows over the observations present. The generated function supports ordinary
+  JAX forward and reverse differentiation.
+
+## 0.1.395
+
+Generated JAX functions accept groups of ragged numerical rows. The padded
+values travel with one lengths argument containing the group counts and
+the per-row lengths. `prepare_data` constructs both arrays from the raw input.
+Plate cells can return those groups in tuple fields. Projecting a field
+keeps its row count and each row's length.
+
+## 0.1.394
+
+- JAX data preparation preserves the rank of a shared table when the same
+  plate also prepares per-cell rows. Shared ragged tables retain one length
+  per input row.
+
+## 0.1.393
+
+- `jax_source` supports `eachindex(a, b, ...)` over one-based vectors in
+  numerical kernels and data preparation. It checks all logical lengths,
+  including the lengths of padded rows, before iterating. Comprehensions
+  over these indices also work inside ordinary Julia helper functions.
+
+## 0.1.392
+
+- Indexed JAX event reads can differentiate a subset of packed coordinates against a shared reference point.
+
+## 0.1.391
+
+- Partitioned JAX reads can prepare distinct row coordinates for a unit
+  even when the source table is larger than the request. The indexed
+  reader reuses point-independent rows in their original observation order.
+
+## 0.1.390
+
+- JAX data preparation can group independent indexed updates by a prepared
+  input's positive, negative and remaining entries. The generated function
+  maps the selected numerical arm over each group and restores the input order.
+
+## 0.1.389
+
+- A JAX broadcast or plate over an empty padded row contributes zero to a
+  masked sum and its gradient, including when a real entry would be used
+  as a denominator or the argument of a logarithm.
+
+## 0.1.388
+
+- Regenerated JAX modules skip a guarded matrix exponential and its reverse
+  pass when every lane in a `vmap` batch skips the call. Mixed batches keep
+  the exponential available for each lane that selects it.
+
+## 0.1.387
+
+Graph generators can reuse compiled assembly instructions while supplying the
+operands of the current expansion, including a child graph used in a plate.
+
+## 0.1.386
+
+- Ordinary runtime checks in `jax_source` evaluate the active lanes on the
+  device and call Python on failure. Valid batched gradients can run through
+  checked loop steps without a Python callback at every iteration.
+
+## 0.1.385
+
+- `jax_source` uses the device integer type for the padding and initial
+  values of whole-array `minimum` and `maximum`. Float32 modules can
+  reduce prepared integer rows with JAX's 64-bit mode on or off.
+
+## 0.1.384
+
+- Compare `kernel_revision(child)` before reusing a parent that spliced a supplied child. The revision tracks graph edits and public port bindings.
+
+## 0.1.383
+
+- `jax_source` translates `argmax(x)` on numeric vectors to a one-based
+  integer index. Ties select the first maximum, including the first NaN.
+  Positive zero sorts above negative zero. An empty vector raises when the
+  reduction is evaluated.
+
+## 0.1.382
+
+- Exported JAX RK45 solves control local error in the state and its
+  sensitivities to the initial state and floating-point RHS inputs.
+  Gradients use those forward sensitivities to avoid cancellation near an
+  equilibrium. Value-only calls also track them, which can increase their
+  cost and step count.
+  Regenerate an exported module to pick up the change.
+
+## 0.1.381
+
+- `jax_source` supports `reduce(vcat, cells)` when a cell broadcasts
+  independently sized prepared rows. `prepare_data` counts the selected
+  entries after singleton expansion, including repeated and empty rows.
 
 ## 0.1.380
 

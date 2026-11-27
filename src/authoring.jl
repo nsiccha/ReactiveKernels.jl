@@ -74,6 +74,9 @@ function _kernel_source_hash(x::Expr, names, h::UInt)
     h
 end
 
+# A parent can record its child's identity without retaining its graph.
+mutable struct _KernelSpecIdentity end
+
 """
     KernelSpec
 
@@ -96,11 +99,31 @@ struct KernelSpec{S}
     have_names::Vector{Symbol}
     want_names::Vector{Symbol}
     call_signature::S
+    _revision_identity::_KernelSpecIdentity
+    KernelSpec{S}(g, p, order, have, want, signature) where {S} =
+        new(g, p, order, have, want, signature, _KernelSpecIdentity())
 end
+KernelSpec(g, p, order, have, want, signature::S) where {S} =
+    KernelSpec{S}(g, p, order, have, want, signature)
 
 KernelSpec(graph::Graph, ports::Dict{Symbol,Value}, port_order::Vector{Symbol},
            have_names::Vector{Symbol}, want_names::Vector{Symbol}) =
     KernelSpec(graph, ports, port_order, have_names, want_names, nothing)
+
+"""
+    kernel_revision(child::KernelSpec)
+
+Record the child used to construct a parent kernel. Compare the saved result
+with `kernel_revision(child)` using `==` before reusing the parent. A fresh
+child, a graph edit through the graph API, a port remapping, or a change to
+the order or default boundary invalidates the comparison. The revision holds
+only the child's identity token, graph version, names and value identities.
+"""
+function kernel_revision(child::KernelSpec)
+    (; identity=getfield(child, :_revision_identity), version=child.graph.version,
+       ports=Dict(name => value.id for (name, value) in child.ports),
+       order=copy(child.port_order), have=copy(child.have_names), want=copy(child.want_names))
+end
 
 """
     input_check!(spec::KernelSpec, input::Symbol, f, args...) -> spec
@@ -280,14 +303,15 @@ Base.keys(spec::KernelSpec) = Tuple(spec.port_order)
 Base.haskey(spec::KernelSpec, name::Symbol) = haskey(spec.ports, name)
 
 function Base.getproperty(spec::KernelSpec, name::Symbol)
-    name in fieldnames(KernelSpec) && return getfield(spec, name)
+    name !== :_revision_identity && name in fieldnames(KernelSpec) && return getfield(spec, name)
     ports = getfield(spec, :ports)
     haskey(ports, name) && return ports[name]
     getfield(spec, name)
 end
 
 function Base.propertynames(spec::KernelSpec, private::Bool = false)
-    names = (fieldnames(KernelSpec)..., spec.port_order...)
+    fields = private ? fieldnames(KernelSpec) : Base.front(fieldnames(KernelSpec))
+    names = (fields..., spec.port_order...)
     Tuple(unique(names))
 end
 
@@ -1859,6 +1883,9 @@ end
 function _kernel_unspliced_call_lowering(call::Expr, spec::KernelSpec,
                                          nested_specs)
     callee = call.args[1]
+    # Inlining reads recipes from the child, whereas a staged call describes
+    # only its boundary. Expand the real child on this construction path.
+    _build_call_slot(callee) === nothing || throw(_UnsupportedConstructor())
     callee isa Symbol && haskey(nested_specs, callee) && return nothing
     signature = spec.call_signature
     signature isa _KernelEndpointCallSignature && return nothing
@@ -1939,6 +1966,8 @@ _kernel_lift_scope(lhs) = nothing
 Base.@nospecializeinfer function _kernel_lifted_call_name(@nospecialize(callee),
                                                           @nospecialize(spec::KernelSpec),
                                                           nested_specs)
+    staged = _build_call_slot(callee)
+    staged === nothing || return staged.name
     if callee isa Symbol && haskey(nested_specs, callee)
         names = getfield(spec, :want_names)
         return length(names) == 1 && !_generated_value_name(only(names)) ?
@@ -2221,7 +2250,7 @@ function _kernel_constructed_endpoint(ex::Expr, mod, locals, nested_specs, local
                     nested_specs[generated] = _kernel_new_instance(
                         KernelSpec{typeof(retargeted)},
                         (endpoint.graph, endpoint.ports, endpoint.port_order,
-                         endpoint.have_names, endpoint.want_names, retargeted))::KernelSpec
+                         endpoint.have_names, endpoint.want_names, retargeted, _KernelSpecIdentity()))::KernelSpec
                     return Expr(:call, generated, endpoint_ports...),
                            valtype(only(outputs(endpoint)))
                 end
@@ -6132,12 +6161,16 @@ graph and compiled callable with fresh empty buffer slots, without planning,
 lowering or code generation, even when the template was already called.
 Keyword/default signatures are preserved. Bound data and computation metadata
 remain shared and read-only; previous outputs are neither shared nor copied.
-One instance can serve sequential batches; it is not reentrant. Shape/type changes
-reseed buffers, and buffers aliasing this call's inputs detach. This reuses final
-outputs and the native lane buffers: batched dense array inputs and the
-position values produced by authored plates and scans, top-level dotted calls
-and array slices, including those values inside a plate's cells other than
-each cell's result. Other scalar recipes may still allocate intermediates.
+Use one instance per concurrent caller. The reader keeps compatible dense outputs
+for the two most recent nonempty batch widths, so a full chunk and a short tail
+can alternate after warm-up. New element types or leading shapes require new
+buffers. Buffers that overlap an input detach. Native lane scratch is shared
+across widths for dense array inputs, authored plates and scans, top-level dotted
+calls, numeric scalar–array products and array slices. Plate cells also reuse
+eligible intermediate values. Serial readers also reuse buffers for eligible
+shared computations, including `stack(cells; dims=1)` and `dims=2` for dense
+numeric vectors. Shared inputs are read afresh on every call.
+Use [`prepare_into`](@ref) to supply the final storage on each call.
 
 To bind shared values, lift `prepare(spec; have, want, bound=(; shared...))` with
 `vectorize`. Rebinding new values to the same ports and vectorizing again

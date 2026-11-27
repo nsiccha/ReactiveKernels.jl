@@ -16,7 +16,30 @@ include("evidence.jl")
 
 
 """
-    build_kernel(plan) -> (; spec, layout, program)
+    KernelBuildCache()
+
+Own the reusable instructions for `build_kernel(bound; cache)`. A package can
+keep this handle in its workload image and use it again after loading. Each
+call assigns the current layout and returns an independently editable graph.
+Assembly can include the package's distribution and parameter-transform endpoints.
+Direct positional calls over distinct named ports splice the supplied child
+or bind the named Julia function on each build. A child kernel with computed
+arguments, including one inside a plate, is described by its ports alone, so
+each build splices the current child without expanding the program again.
+For a child in a lazy branch and other nested calls, each build expands the
+current program and supplies its operands to reusable assembly instructions.
+Quoted arrays and callables
+with mutable captures use ordinary construction. The handle holds the last eligible
+assembly program. A consumer can release or evict it by dropping the handle.
+"""
+mutable struct KernelBuildCache
+    const lock::ReentrantLock
+    entry::Union{Nothing,NamedTuple}
+end
+KernelBuildCache() = KernelBuildCache(ReentrantLock(), nothing)
+
+"""
+    build_kernel(plan; cache=nothing) -> (; spec, layout, program)
 
 Validate, assign layout, emit, and evaluate a self-contained `@kernel`
 program for `plan`. `spec` is the `KernelSpec` (callable after `prepare`
@@ -45,14 +68,20 @@ uses its own boundary: `prepare` it and call it through [`prepare_query`](@ref) 
 [`prepare_sampler`](@ref) (which carry the `Base.invokelatest` world-age
 barrier) or wrap those calls in `Base.invokelatest` yourself.
 """
-build_kernel(plan::StructuralPlan) = Base.invokelatest(_build_kernel_latest, plan)
+build_kernel(plan::StructuralPlan; cache::Union{KernelBuildCache,Nothing}=nothing) =
+    Base.invokelatest(_build_kernel_latest, plan, cache)
 
-function _build_kernel_latest(plan::StructuralPlan)
+function _build_kernel_latest(plan::StructuralPlan, cache=nothing)
     validate_plan(plan)
     isbound(plan) || throw(ContractValidationError(
         "[generator] build_kernel requires a bound plan (bind_data first)"))
     layout = assign_layout(plan)
     def = kernel_expr(plan, layout)
+    if cache !== nothing
+        spec = _cached_build_spec(cache, def)
+        _register_packed_check!(spec, layout)
+        return (; spec, layout, program = _program_identity(def))
+    end
     owner = _structural_cache(plan).model_builds.value
     # A package-image workload prepares its example in that image's evaluation
     # module. Keep the example graph out of the model's runtime lookup.
@@ -76,26 +105,29 @@ _build_literal(x::Number) = isprimitivetype(typeof(x)) || x isa Bool
 _build_literal(x::Module) = _build_module(x)
 _build_literal(x::Union{DataType,UnionAll}) = _build_module(parentmodule(x))
 
-function _build_binding(globals, ref::GlobalRef)
-    haskey(globals, ref) && return true
-    _build_module(ref.mod) || return false
+_build_binding(globals, ref::GlobalRef) =
+    _build_binding(globals, ref, ref.mod, ref.name, _build_literal)
+
+function _build_binding(globals, key, mod, name, literal, library_module=_build_module)
+    haskey(globals, key) && return true
+    library_module(mod) || return false
     # Local ports/variables need no global binding. Record that absence too:
     # a subsequent build resolves the same syntax in its current world.
-    binding = ReactiveKernels._global_value(ref.mod, ref.name)
+    binding = ReactiveKernels._global_value(mod, name)
     if binding !== nothing
-        ReactiveKernels._global_isconst(ref.mod, ref.name) || return false
+        ReactiveKernels._global_isconst(mod, name) || return false
         value = something(binding)
         safe = if value isa Function
-            _build_module(parentmodule(typeof(value))) &&
+            library_module(parentmodule(typeof(value))) &&
                 (Base.issingletontype(typeof(value)) || value isa ReactiveKernels.DerivativeRule)
         else
             # Distribution objects reconstruct their endpoints from frozen snapshots.
             value isa Union{KernelObjectSpec,ReactiveKernels._KernelObjectSkeleton} ||
-                _build_literal(value)
+                literal(value)
         end
         safe || return false
     end
-    globals[ref] = binding
+    globals[key] = binding
     return true
 end
 
@@ -104,6 +136,210 @@ _build_source!(globals, x::GlobalRef) = _build_binding(globals, x)
 _build_source!(globals, x::Symbol) = _build_binding(globals, GlobalRef(PPLGeneratedModels, x))
 _build_source!(globals, x::QuoteNode) = _build_source!(globals, x.value)
 _build_source!(globals, x::Expr) = all(a -> _build_source!(globals, a), x.args)
+
+# Slot complete direct calls over named ports before checking the template.
+# More involved calls need their current operands during expansion.
+function _build_call(rhs, index; nested=false)
+    Meta.isexpr(rhs, :call) && length(rhs.args) >= 2 || return nothing
+    ref = first(rhs.args)
+    ref isa GlobalRef && !_build_module(ref.mod) && isdefined(ref.mod, ref.name) || return nothing
+    args = rhs.args[2:end]
+    f = getglobal(ref.mod, ref.name)
+    if f isa KernelSpec
+        any(x -> x isa Expr && x.head in (:kw, :parameters, :...), args) && return nothing
+        f.call_signature isa ReactiveKernels._KernelEndpointCallSignature && return nothing
+        ReactiveKernels._kernel_inline_signature_supported(f.call_signature) || return nothing
+        ins, outs = Tuple(ReactiveKernels.valtype(v) for v in inputs(f)), Tuple(ReactiveKernels.valtype(v) for v in outputs(f))
+        length(ins) == length(args) && all(_build_type, ins) && all(_build_type, outs) ||
+            return nothing
+    elseif !nested && all(x -> x isa Symbol, args) && allunique(args) &&
+            f isa Function && isconst(ref.mod, ref.name) &&
+            (Base.issingletontype(typeof(f)) ||
+             ReactiveKernels._native_generated_function(f) isa ReactiveKernels.RuntimeGeneratedFunction)
+        ins, outs = ntuple(_ -> Any, length(args)), (Any,)
+    else
+        return nothing
+    end
+    (; slot=ReactiveKernels._KernelBuildCall(index, ref.name, ins, outs), f)
+end
+
+# A parameterized package type can itself hold a private type or a value.
+function _build_type(T)
+    T === Union{} && return true
+    T isa UnionAll && return _build_type(T.var) && _build_type(T.body)
+    T isa TypeVar && return _build_type(T.lb) && _build_type(T.ub)
+    T isa Union && return _build_type(T.a) && _build_type(T.b)
+    T isa DataType && _build_module(parentmodule(T)) || return false
+    all(p -> p isa Symbol || p isa Int || _build_type(p), T.parameters)
+end
+
+function _build_call_template(x, calls; nested=true)
+    x isa Expr || return x
+    x.head in (:quote, :inert) && return x
+    call = _build_call(x, length(calls)+1; nested)
+    if call !== nothing
+        push!(calls, (x, call.f))
+        return Expr(:call, ReactiveKernels._build_call_expr(call.slot),
+                    Any[_build_call_template(a, calls) for a in x.args[2:end]]...)
+    end
+    Expr(x.head, Any[_build_call_template(a, calls) for a in x.args]...)
+end
+
+function _build_template(def)
+    body = def.args[2]
+    statements = Any[]
+    calls = Tuple{Expr,Any}[]
+    for stmt in body.args
+        if Meta.isexpr(stmt, :(=), 2)
+            stmt = Expr(:(=), stmt.args[1], _build_call_template(stmt.args[2], calls; nested=false))
+        end
+        push!(statements, stmt)
+    end
+    template = Expr(:(=), def.args[1], Expr(:block, statements...))
+    # A nested call can refer to e.g. Base.transpose through the author's
+    # module. Keep its defining binding in the template. Direct calls above
+    # still supply their actual source and operation at replay.
+    ReactiveKernels._canonical_globals(template), calls
+end
+
+# Only package code, safe literal types and generated boundary descriptions
+# may reach the stored constructor. Check the source before expanding it.
+_stage_literal(x) = _build_literal(x)
+_stage_literal(x::Number) = _build_literal(x) && _build_type(typeof(x))
+_stage_literal(T::Type) = _build_type(T) || _stage_named_type(T)
+
+function _stage_named_type(T)
+    T isa DataType || return false
+    wrapper = T.name.wrapper
+    _lowering_binding(wrapper) === nothing && return false
+    all(p -> p isa Symbol || p isa Int || (p isa Type && _stage_literal(p)), T.parameters)
+end
+
+_stage_module(m) = _build_module(m) || m === LogExpFunctions
+
+# A GlobalRef to a name with no binding can contain a Julia Core.Binding
+# allocated in a closed package during the workload. Julia cannot serialize
+# that binding. Store the lookup, including an absent name, by module and name.
+function _stage_global!(globals, mod, name)
+    key = (mod, name)
+    haskey(globals, key) && return true
+    binding = ReactiveKernels._global_value(mod, name)
+    if binding !== nothing && something(binding) isa ReactiveKernels.ScalarDerivativeRule
+        # A library defines its scalar rules as constants, e.g. the log-gamma
+        # in an LKJ normalizing constant. Retain only such a library binding.
+        _stage_module(mod) && ReactiveKernels._global_isconst(mod, name) &&
+            any(m -> ReactiveKernels._global_value(m, name) === binding,
+                (ReactiveKernels, DistributionKernelSources)) || return false
+        globals[key] = binding
+        return true
+    end
+    if !_stage_module(mod)
+        # A named singleton can also be imported from another package. Its
+        # defining code is stable. Generated namespaces and closures still
+        # supply their operations through the build's call slots.
+        _lowering_named_module(mod) || return false
+        binding === nothing && return false
+        value = something(binding)
+        value isa Function && _lowering_binding(value) !== nothing &&
+            ReactiveKernels._global_isconst(mod, name) || return false
+        globals[key] = binding
+        return true
+    end
+    _build_binding(globals, key, mod, name, _stage_literal, _stage_module) || return false
+    binding === nothing && return true
+    value = something(binding)
+    # Callers can add bindings to the evaluation module. Match the object
+    # against its library binding before retaining its endpoint templates.
+    if value isa Union{KernelObjectSpec,ReactiveKernels._KernelObjectSkeleton}
+        return ReactiveKernels._global_value(DistributionKernelSources, name) === binding ||
+            ReactiveKernels._global_value(@__MODULE__, name) === binding
+    elseif value isa ReactiveKernels.DerivativeRule
+        return ReactiveKernels._global_value(ReactiveKernels, name) === binding
+    end
+    true
+end
+_stage_source!(globals, ref::GlobalRef) = _stage_global!(globals, ref.mod, ref.name)
+_stage_source!(globals, x::Symbol) = _stage_global!(globals, PPLGeneratedModels, x)
+_stage_source!(globals, x) = _stage_literal(x)
+_stage_source!(globals, x::Union{DataType,UnionAll}) = _stage_literal(x)
+_stage_source!(globals, x::QuoteNode) = _stage_source!(globals, x.value)
+_stage_source!(globals, x::Expr) = all(a -> _stage_source!(globals, a), x.args)
+_stage_source!(globals, x::ReactiveKernels._KernelBuildCall) =
+    all(_build_type, x.inputs) && all(_build_type, x.outputs)
+
+# These inputs can participate when supplied anew on every build. A type
+# annotation or nested child may belong to the caller's package. Neither its
+# binding nor the parts of its graph spliced into a plate may enter the cache.
+_current_build_source!(globals, x) = _stage_source!(globals, x)
+_current_build_source!(globals, x::Type) = true
+_current_build_source!(globals, x::QuoteNode) = _current_build_source!(globals, x.value)
+_current_build_source!(globals, x::Expr) = all(a -> _current_build_source!(globals, a), x.args)
+_current_build_source!(globals, name::Symbol) = _current_build_source!(globals, GlobalRef(PPLGeneratedModels, name))
+function _current_build_source!(globals, ref::GlobalRef)
+    _stage_source!(globals, ref) && return true
+    binding = ReactiveKernels._global_value(ref.mod, ref.name)
+    binding === nothing && return false
+    value = something(binding)
+    value isa Union{KernelSpec,ReactiveKernels.DerivativeRule,ReactiveKernels.ScalarDerivativeRule} ||
+        (value isa Function && Base.issingletontype(typeof(value)) &&
+         ReactiveKernels._global_isconst(ref.mod, ref.name))
+end
+
+function _build_with_current_operands(cache, def, template)
+    mod = PPLGeneratedModels
+    _current_build_source!(Dict{Tuple{Module,Symbol},Any}(), template) || return _eval_kernel_def(def)
+    local constructor, operands
+    try
+        form, operands = ReactiveKernels._current_build_form(mod, def)
+        constructor = lock(cache.lock) do
+            entry = cache.entry
+            if entry !== nothing && haskey(entry, :form) && _same_program(entry.form, form)
+                return entry.constructor
+            end
+            steps, local_count = ReactiveKernels._build_steps(mod, form)
+            unstaged = entry !== nothing && haskey(entry, :unstaged) ? entry.unstaged : nothing
+            cache.entry = (; form, constructor=(; steps, local_count), unstaged)
+            cache.entry.constructor
+        end
+    catch err
+        err isa ReactiveKernels._UnsupportedConstructor || rethrow()
+        return _eval_kernel_def(def)
+    end
+    ReactiveKernels._run_build_steps(constructor.steps, constructor.local_count, operands)
+end
+
+function _cached_build_spec(cache, def)
+    template, calls = _build_template(def)
+    entry = lock(cache.lock) do
+        entry = cache.entry
+        if entry !== nothing && haskey(entry, :definition) && _same_program(entry.definition, template) &&
+                all(p -> ReactiveKernels._global_value(p.first...) === p.second,
+                    entry.globals)
+            return entry
+        end
+        # Expansion refuses e.g. a child in a lazy branch, which the splicer
+        # cannot reach. It refuses the same template again: expand it once.
+        entry !== nothing && haskey(entry, :unstaged) && entry.unstaged !== nothing &&
+            _same_program(entry.unstaged, template) && return nothing
+        globals = Dict{Tuple{Module,Symbol},Any}()
+        _stage_source!(globals, template) || return nothing
+        constructor = try
+            ReactiveKernels._stage_build(PPLGeneratedModels, template, length(calls))
+        catch err
+            err isa ReactiveKernels._UnsupportedConstructor || rethrow()
+            cache.entry = (; unstaged=ReactiveKernels._deepcopy_code(template, IdDict()))
+            return nothing
+        end
+        cache.entry = (; definition=ReactiveKernels._deepcopy_code(template, IdDict()), globals, constructor)
+    end
+    entry === nothing && return _build_with_current_operands(cache, def, template)
+    try
+        ReactiveKernels._replay_build(entry.constructor, PPLGeneratedModels, calls)
+    catch err
+        err isa ReactiveKernels._UnsupportedConstructor || rethrow()
+        _eval_kernel_def(def)
+    end
+end
 
 function _model_build_spec(owner::_ModelBuilds, def, layout)
     lock(owner.lock) do

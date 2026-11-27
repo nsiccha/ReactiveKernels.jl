@@ -2880,8 +2880,11 @@ end
 # above the loop), and the iterator and gather source read invariants only.
 # The types are checked when the body is compiled (`_plate_reduction_ready`);
 # otherwise the ordinary cell loop runs.
-function _plate_reduction_plan(inner::Plan, inner_kernel, dependencies,
-                               root_positions, atomic, callvalues, pointwise_lhs)
+# The generated cell function is part of the kernel's type. This planner
+# only reads its callables table after it has found a candidate reduction.
+Base.@nospecializeinfer function _plate_reduction_plan(
+        inner::Plan, @nospecialize(inner_kernel), dependencies,
+        root_positions, atomic, callvalues, pointwise_lhs)
     pointwise_lhs === nothing && return nothing
     graph = inner.graph
     want = canon_id(graph, only(inner.want).id)
@@ -3223,8 +3226,10 @@ end
 # reader's dynamic roots include the scan's, so that is correct wherever it
 # sits; it adds no evaluations when both groups have the same roots, or when
 # both are dynamic groups evaluated at every coordinate (`unconditional`).
-# Neither may be a lane branch.
-function _plate_scan_slice_pairs(inner::Plan, groups, lane_arms, unconditional)
+# Neither may be a lane branch. The predicate captures the plate's arguments.
+# Keeping its type out of inference lets other plates reuse this planner.
+Base.@nospecializeinfer function _plate_scan_slice_pairs(
+        inner::Plan, groups, lane_arms, @nospecialize(unconditional))
     roots_of = Dict{Int,Any}()
     for (roots, recipe_indices) in groups, recipe_index in recipe_indices
         roots_of[recipe_index] = roots
@@ -6032,10 +6037,10 @@ end
 # `ast` with each marked plate block (`_PlateBlock`) a call of its own
 # `_PlateProgram`, or its statements inline where it rebinds a name the rest of
 # the body binds.
-function _extract_plate_programs(ast::Expr)
+function _extract_plate_programs(ast::Expr, captures = (); inline_single::Bool = false)
     ast.head in (:function, :->) && length(ast.args) == 2 &&
         ast.args[1] isa Expr && ast.args[1].head === :tuple || return ast
-    parameters = Set{Symbol}()
+    parameters = Set{Symbol}(captures)
     for arg in ast.args[1].args
         name = _program_parameter(arg)
         name === nothing || push!(parameters, name)
@@ -6114,7 +6119,9 @@ function _extract_plate_programs(ast::Expr)
         get(replacements, node) do
             Expr(node.head, Any[replace_blocks(arg) for arg in node.args]...)
         end : node
-    Expr(ast.head, ast.args[1], replace_blocks(ast.args[2]))
+    extracted = Expr(ast.head, ast.args[1], replace_blocks(ast.args[2]))
+    inline_single && single_plate ?
+        _inline_plate_programs(extracted; expand = _inline_native_plate_program) : extracted
 end
 
 # Mutually exclusive versions of one plate do not add a second plate to a
@@ -6948,9 +6955,9 @@ function _lower_with_ops_collecting(p::Plan;
                     input_type_hints = hints)
             else
                 # A plate program of its own (`_extract_plate_programs`) where
-                # the body is compiled whole and keeps no cell tables.
-                own_program = plate_programs && cells === nothing &&
-                    get(task_local_storage(), _CELL_TABLES, nothing) === nothing
+                # the body is compiled whole. A position residual passes any
+                # cell scratch the plate reads as arguments of that program.
+                own_program = plate_programs && cells === nothing
                 plate_body = own_program ? Expr(:block) : body
                 readonly_slices = Set{Int}()
                 if exemplar_types !== nothing && _readonly_slice_candidate(r)
@@ -7669,7 +7676,7 @@ _replicated_passthrough_output(value::Array) = copy(value)
 _replicated_passthrough_output(value::Union{Tuple,NamedTuple}) =
     map(_replicated_passthrough_output, value)
 _replicated_passthrough_reuse(cache, value) = _replicated_passthrough_output(value)
-@inline function _replicated_passthrough_reuse(cache, value::Array)
+@inline function _replicated_passthrough_reuse(cache, value::Array{T,N})::Array{T,N} where {T,N}
     cache isa typeof(value) && size(cache) == size(value) ?
         copyto!(cache, value) : _replicated_passthrough_output(value)
 end
@@ -7682,16 +7689,11 @@ end
     K == L || return _replicated_passthrough_output(value)
     map(_replicated_passthrough_reuse, cache, value)
 end
-@inline function _replicated_passthrough_output!(slot, value)
-    output = _replicated_passthrough_reuse(slot[], value)
+@inline function _replicated_passthrough_output!(slot, value, count)
+    output = _replicated_passthrough_reuse(_batch_buffer!(slot, count), value)
     slot[] = output
     # Mapping may concretize explicitly abstract NamedTuple fields, just as
     # ordinary projection/stacking does. Its result need not have input's type.
-    output
-end
-@inline function _replicated_passthrough_output!(slot, value::Array{T,N}) where {T,N}
-    output = _replicated_passthrough_reuse(slot[], value)::Array{T,N}
-    slot[] = output
     output
 end
 @inline function _replicated_fill!(output, value, count)
@@ -7699,6 +7701,24 @@ end
         _replicated_store!(output, index, value)
     end
     output
+end
+
+# Stacking copies an array's elements. A user-defined numeric element can
+# itself retain an input lane or an intermediate. Only such results require
+# fresh scratch for the next position.
+_replicated_reference_cells(x::Number) = !isbitstype(typeof(x))
+_replicated_reference_cells(x::AbstractArray) = !isbitstype(eltype(x))
+_replicated_reference_cells(x::NamedTuple) = _replicated_reference_cells(values(x))
+_replicated_reference_cells(::Tuple{}) = false
+@inline _replicated_reference_cells(x::Tuple) =
+    _replicated_reference_cells(first(x)) || _replicated_reference_cells(Base.tail(x))
+_replicated_reference_cells(x) = false
+
+function _discard_batch_scratch!(slots::Tuple)
+    for slot in slots
+        slot isa Base.RefValue{Any} && (slot[] = nothing)
+    end
+    nothing
 end
 
 """
@@ -7742,8 +7762,9 @@ function _replicated_parts(p::Plan, analysis)
     constants = _partial_constants(p, prefix_owned, residual)
     have_ids = Set(canon_id(g, v.id) for v in p.have)
     prefix_want = Value[v for v in constants if !(canon_id(g, v.id) in have_ids)]
+    residual_plan = _partial_subplan(p, vcat(mapped_have, constants), p.want, residual)
     (; plan = p, prefix = _partial_subplan(p, shared_have, prefix_want, prefix),
-       residual = _partial_subplan(p, vcat(mapped_have, constants), p.want, residual))
+       residual = _lane_fuse_gathered_sums(residual_plan))
 end
 
 # Lower one part as `prepare` lowers a scalar kernel, stable rewrites included
@@ -7753,9 +7774,18 @@ end
 # (`log(s)` per position of a shared `s = exp(a)`) is computed as written.
 function _replicated_part_ast(part::Plan; recycle = Pair{ValueId,Symbol}[],
                               cell_slots = nothing, cell_tables = nothing)
+    residual = cell_tables !== nothing
     ast, constants, callables, recipes = _lower_with_ops(_lowering_plan(part);
-        declare = true, recycle, cell_slots, cell_tables)
+        declare = true, recycle, cell_slots, cell_tables, plate_programs = residual)
     _simplify() && (ast = _stable_rewrites(ast, recipes))
+    if residual
+        # The position driver binds these scratch slots outside the residual.
+        # Each extracted plate takes the ones it reads as ordinary arguments.
+        # Expand a lone plate here, while its results still have the residual's
+        # names. Embedding then renames its assignments and their uses together.
+        ast = _extract_plate_programs(ast, Iterators.flatten((cell_slots, cell_tables));
+                                      inline_single = true)
+    end
     ast, constants, callables, recipes
 end
 
@@ -7778,10 +7808,22 @@ function _lower_replicated_with_ops(p::Plan; batched, reuse = false)
     have_ids = Set(canon_id(g, v.id) for v in p.have)
     declared = Set{Symbol}()
 
+    # Shared design values are recomputed on every call. A borrowed serial
+    # reader can reuse their storage just as it reuses a position's scratch.
+    prefix_recycle = Pair{ValueId,Symbol}[]
+    prefix_slots = Symbol[]
+    if reuse && !isempty(parts.prefix.want)
+        for v in _lane_slot_values(parts.prefix, have_ids)
+            name = gensym(Symbol(v.name, :_prefix))
+            push!(prefix_recycle, canon_id(g, v.id) => name)
+            push!(prefix_slots, name)
+        end
+    end
     prefix_ast, prefix_constants, prefix_callables = if isempty(parts.prefix.want)
         nothing, (), ()
     else
-        ast, constants, callables, _ = _replicated_part_ast(parts.prefix)
+        ast, constants, callables, _ = _replicated_part_ast(parts.prefix;
+            recycle=prefix_recycle, cell_slots=reuse ? prefix_slots : nothing)
         ast, constants, callables
     end
     # A WANT whose residual producer has a destination form (an authored plate
@@ -7883,7 +7925,7 @@ function _lower_replicated_with_ops(p::Plan; batched, reuse = false)
             value = nm(v)
             if mapped(canon_id(g, v.id))
                 reuse ? Expr(:call, GlobalRef(@__MODULE__, :_replicated_passthrough_output!),
-                             Expr(:ref, :__output_caches__, output_index), value) :
+                             Expr(:ref, :__output_caches__, output_index), value, :replica_count) :
                         Expr(:call, GlobalRef(@__MODULE__, :_replicated_passthrough_output), value)
             else
                 allocation = reuse ?
@@ -7898,7 +7940,13 @@ function _lower_replicated_with_ops(p::Plan; batched, reuse = false)
                              Expr(:tuple, passthrough_outputs...)
         push!(body.args, Expr(:if, compatible, Expr(:return, passthrough_result)))
     end
+    slot(index) = Expr(:ref, :__output_caches__, index)
+    residual_slots = [scratch_vars; cell_slots; cell_tables]
+    prefix_start = 2 * nout + nhave + length(residual_slots)
     if prefix_ast !== nothing
+        for (index, name) in enumerate(prefix_slots)
+            push!(body.args, Expr(:(=), name, slot(prefix_start + index)))
+        end
         prefix_names = Any[nm(v) for v in parts.prefix.want]
         for v in parts.prefix.want
             _replicated_declares(p, v) &&
@@ -7906,15 +7954,15 @@ function _lower_replicated_with_ops(p::Plan; batched, reuse = false)
         end
         lhs = length(prefix_names) == 1 ? only(prefix_names) :
               Expr(:tuple, prefix_names...)
-        append!(body.args, _embedded_statements(
-            prefix_ast, Any[nm(v) for v in parts.prefix.have], lhs, 0))
+        arguments = Any[nm(v) for v in parts.prefix.have]
+        append!(arguments, last.(prefix_recycle))
+        append!(body.args, _embedded_statements(prefix_ast, arguments, lhs, 0))
     end
 
     # Borrowed cache slots: the stacked outputs, then one lane per HAVE port,
     # then one recycled buffer per WANT, then one slot per intermediate
     # (`_borrowed_batch`). An owning call keeps its intermediate
     # slots for that call only.
-    slot(index) = Expr(:ref, :__output_caches__, index)
     for (position, v) in enumerate(p.have)
         lane = get(lane_vars, canon_id(g, v.id), nothing)
         lane === nothing && continue
@@ -7924,15 +7972,25 @@ function _lower_replicated_with_ops(p::Plan; batched, reuse = false)
             Expr(:call, GlobalRef(@__MODULE__, :_replicated_lane), nm(v), valtype(v))
         push!(body.args, Expr(:(=), lane, allocation))
     end
-    for (index, scratch) in enumerate([scratch_vars; cell_slots; cell_tables])
+    for (index, scratch) in enumerate(residual_slots)
         push!(body.args, Expr(:(=), scratch, reuse ? slot(2 * nout + nhave + index) :
             Expr(:call, Expr(:curly, GlobalRef(Base, :RefValue), GlobalRef(Core, :Any)),
                  GlobalRef(Core, :nothing))))
     end
-    first_recycled = Any[reuse ?
-        :($(GlobalRef(@__MODULE__, :_replicated_recycled))(
-            $(slot(nout + nhave + k)), $(valtype(p.want[k])))) :
-        nothing for k in recycle_wants]
+    # Source recipes can fall back to arbitrary Julia methods, which may
+    # return an input. Only their destination-producing methods may put an
+    # array in the slot. Plates and scans also accept a direct output column.
+    first_recycled = Any[]
+    for (lane, k) in zip(recycle_vars, recycle_wants)
+        if k in column_wants
+            push!(first_recycled, reuse ? :($(GlobalRef(@__MODULE__, :_replicated_recycled))(
+                $(slot(nout + nhave + k)), $(valtype(p.want[k])))) : nothing)
+        else
+            storage = reuse ? slot(nout + nhave + k) : :(Ref{Any}(nothing))
+            push!(body.args, :($lane = $storage))
+            push!(first_recycled, lane)
+        end
+    end
 
     output_vars = Dict(canon_id(g, v.id) => gensym(Symbol(v.name, :_batched))
                        for v in p.want)
@@ -7941,13 +7999,20 @@ function _lower_replicated_with_ops(p::Plan; batched, reuse = false)
     push!(body.args, :($first_index = 1))
     position_block!(body, first_index, first_vars, first_recycled)
     for (lane, k) in zip(recycle_vars, recycle_wants)
+        k in column_wants || continue
         push!(body.args, :($lane = $(first_vars[k])))
     end
     for (output_index, v) in enumerate(p.want)
         cid = canon_id(g, v.id)
         value = first_vars[output_index]
+        # A later scalar recipe can dispatch on the concrete column view
+        # produced by a plate or scan (including the type of its parent).
+        observed_column = output_index in column_wants && any(parts.residual.recipes) do r
+            any(input -> canon_id(g, input.id) == cid, r.inputs)
+        end
         allocation = reuse ?
-            Expr(:call, GlobalRef(@__MODULE__, :_replicated_output!),
+            Expr(:call, GlobalRef(@__MODULE__,
+                 observed_column ? :_replicated_observed_output! : :_replicated_output!),
                  Expr(:ref, :__output_caches__, output_index), value, :replica_count) :
             Expr(:call, GlobalRef(@__MODULE__, :_replicated_output), value, :replica_count)
         push!(body.args, Expr(:(=), output_vars[cid], allocation))
@@ -7957,6 +8022,22 @@ function _lower_replicated_with_ops(p::Plan; batched, reuse = false)
     end
 
     rest_body = Expr(:block)
+    reference_cells = gensym(:reference_cells)
+    push!(body.args, :($reference_cells = $(GlobalRef(@__MODULE__, :_replicated_reference_cells))(
+        $(Expr(:tuple, first_vars...)))))
+    fresh = Expr(:block)
+    local_slots = Any[residual_slots...]
+    for (lane, k) in zip(recycle_vars, recycle_wants)
+        k in column_wants ? push!(fresh.args, :($lane = nothing)) : push!(local_slots, lane)
+    end
+    isempty(local_slots) || push!(fresh.args, Expr(:call, GlobalRef(@__MODULE__, :_discard_batch_scratch!),
+                                                  Expr(:tuple, local_slots...)))
+    for v in p.have
+        lane = get(lane_vars, canon_id(g, v.id), nothing)
+        lane === nothing || push!(fresh.args, :($lane = $(GlobalRef(@__MODULE__, :_replicated_lane))(
+            $(nm(v)), $(valtype(v)))))
+    end
+    isempty(fresh.args) || push!(rest_body.args, Expr(:if, reference_cells, fresh))
     rest_vars = Any[gensym(Symbol(v.name, :_position)) for v in p.want]
     rest_recycled = Any[k in column_wants ?
         :(let column = $(GlobalRef(@__MODULE__, :_replicated_output_lane))(
@@ -7979,8 +8060,11 @@ function _lower_replicated_with_ops(p::Plan; batched, reuse = false)
              Expr(:block, Expr(:continue)), rest_body)))
     if reuse
         for (lane, k) in zip(recycle_vars, recycle_wants)
+            k in column_wants || continue
             push!(body.args, :($(slot(nout + nhave + k))[] = $lane))
         end
+        push!(body.args, :($reference_cells &&
+            $(GlobalRef(@__MODULE__, :_discard_batch_scratch!))(__output_caches__)))
     end
     retval = length(p.want) == 1 ? only(values(output_vars)) :
              Expr(:tuple, (output_vars[canon_id(g, v.id)] for v in p.want)...)
@@ -7988,7 +8072,7 @@ function _lower_replicated_with_ops(p::Plan; batched, reuse = false)
     ast = Expr(:function, Expr(:tuple, argexprs...), body)
     ast, (prefix_constants..., residual_constants...),
     _native_table(ast, (prefix_callables..., residual_callables...)),
-    2 * nout + nhave + length(scratch_vars) + length(cell_slots) + length(cell_tables)
+    prefix_start + length(prefix_slots)
 end
 
 # Destination-form producers of a position value: authored plates and scans,
@@ -9856,11 +9940,12 @@ end
     # so nested native records stay concrete before the retained position loop.
     destination = _replicated_destination_type(V)
     quote
-        output = _replicated_reuse(slot[], value, count)
+        output = _replicated_reuse(_batch_buffer!(slot, count), value, count)
         slot[] = output
         output::$destination
     end
 end
+@inline _replicated_observed_output!(slot, value, count) = _replicated_output!(slot, value, count)
 
 # An array of concrete numeric records cannot hide an array that aliases an
 # output. Keep the outer-array check, and walk elements when their type leaves
@@ -9872,7 +9957,7 @@ end
 # are records (`_lane_cell_take!`, snag lane-cell-take-e-45c66e49). An element
 # type with no values (`Union{}`) holds no array.
 _replicated_type_may_contain_array(::Type) = true
-_replicated_type_may_contain_array(::Type{<:Number}) = false
+_replicated_type_may_contain_array(::Type{T}) where {T<:Number} = !isbitstype(T)
 _replicated_type_may_contain_array(::Type{Union{}}) = false
 function _replicated_type_may_contain_array(::Type{T}) where {T<:Union{Tuple,NamedTuple}}
     isconcretetype(T) || return true
@@ -9897,6 +9982,8 @@ end
 _replicated_alias(cache::AbstractArray, arg::NamedTuple) =
     _replicated_alias(cache, values(arg))
 _replicated_alias(cache::AbstractArray, arg::Tuple) = _replicated_alias_any(cache, arg)
+_replicated_alias(cache::AbstractArray, arg::Number) =
+    !isbitstype(typeof(arg)) && _into_aliases(cache, arg)
 _replicated_alias(cache, arg) = false
 @generated function _replicated_alias_any(cache, items::Tuple)
     foldr((i, rest) -> :(_replicated_alias(cache, getfield(items, $i)) || $rest),
@@ -9922,7 +10009,34 @@ end
 # One slot per stacked output, then one input lane per HAVE port, one recycled
 # lane buffer per WANT and one slot per position intermediate with a
 # destination form; `_lower_replicated_with_ops` returns the count.
-_borrowed_batch_caches(count::Int) = ntuple(_ -> Ref{Any}(nothing), count)
+mutable struct _BatchOutputSlot
+    width::Int
+    buffer::Any
+    other_width::Int
+    other::Any
+end
+_BatchOutputSlot() = _BatchOutputSlot(-1, nothing, -1, nothing)
+Base.getindex(slot::_BatchOutputSlot) = slot.buffer
+Base.setindex!(slot::_BatchOutputSlot, buffer) = (slot.buffer = buffer)
+
+@inline function _batch_buffer!(slot::_BatchOutputSlot, count)
+    if slot.width != count
+        next = slot.other_width == count ? slot.other : nothing
+        slot.other_width, slot.other = slot.width, slot.buffer
+        slot.width, slot.buffer = count, next
+    end
+    slot.buffer
+end
+
+@inline function _detach_batch_inputs!(slot::_BatchOutputSlot, args)
+    _replicated_aliases(slot.buffer, args) && (slot.buffer = nothing)
+    _replicated_aliases(slot.other, args) && (slot.other = nothing)
+    nothing
+end
+
+_borrowed_batch_caches(count::Int, outputs::Int) =
+    (ntuple(_ -> _BatchOutputSlot(), outputs)...,
+     ntuple(_ -> Ref{Any}(nothing), count - outputs)...)
 Base.@nospecializeinfer _borrowed_batch(@nospecialize(target::GraphReplicatedKernel)) =
     _borrowed_batch(target, getfield(target, :plan)::Plan, batched_ports(target))
 # `target` answers `inputs`, `outputs` and `plan` for the borrowed driver of `p`.
@@ -9930,7 +10044,7 @@ Base.@nospecializeinfer function _borrowed_batch(@nospecialize(target), p::Plan,
                                                  @nospecialize(batched))
     ast, constants, callables, slot_count = _lower_replicated_with_ops(p; batched, reuse=true)
     native = compile(ast)
-    caches = _borrowed_batch_caches(slot_count)
+    caches = _borrowed_batch_caches(slot_count, length(p.want))
     T = BorrowedBatchedKernel{typeof(target),typeof(native),typeof(constants),
                               typeof(callables),typeof(caches)}
     _kernel_new_instance(T, (target, native, constants, callables, caches, ast))
@@ -9942,7 +10056,8 @@ end
 Base.@nospecializeinfer Base.copy(@nospecialize(kernel::BorrowedBatchedKernel)) =
     _kernel_new_instance(typeof(kernel), (getfield(kernel, :target), getfield(kernel, :native),
         getfield(kernel, :constants), getfield(kernel, :callables),
-        _borrowed_batch_caches(length(getfield(kernel, :caches))), getfield(kernel, :ast)))
+        _borrowed_batch_caches(length(getfield(kernel, :caches)), length(outputs(kernel))),
+        getfield(kernel, :ast)))
 
 @inline function (kernel::BorrowedBatchedKernel)(args::Vararg{Any,N}) where {N}
     length(args) == length(inputs(kernel)) || throw(MethodError(kernel, args))
@@ -9950,8 +10065,7 @@ Base.@nospecializeinfer Base.copy(@nospecialize(kernel::BorrowedBatchedKernel)) 
         # A caller may feed an earlier borrowed output into the next call.
         # Detach in that case so no input is modified through an output alias.
         # The lane slots after the outputs never leave the call.
-        slot = kernel.caches[index]
-        _replicated_aliases(slot[], args) && (slot[] = nothing)
+        _detach_batch_inputs!(kernel.caches[index], args)
     end
     kernel.native(kernel.constants, kernel.callables, kernel.caches, args...)
 end

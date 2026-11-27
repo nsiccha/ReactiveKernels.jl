@@ -4,25 +4,30 @@ This guide continues [JAX source](jax.md): runtime checks on accelerators, chain
 
 ## Accelerator runtime checks
 
-Data-dependent checks use `jax.debug.callback`: their predicates are computed
-on the numerical device and checked on the host. JAX needs a local CPU device
-for these callbacks, even for valid inputs on CUDA. Start the Python process
-with `JAX_PLATFORMS=cuda,cpu`; `JAX_PLATFORMS=cuda` alone fails when a runtime
-check executes. CPU-only execution remains supported.
+Ordinary runtime checks reduce the active lanes' predicates on the numerical
+device. If a check fails, `jax.debug.callback` reports its error on the host.
+A module using `checkify` checks accumulated numerical errors on the host
+at the function boundary. Set `JAX_PLATFORMS=cuda,cpu` for CUDA execution
+with host callbacks.
 
-An explicit platform list makes CUDA initialization mandatory and CUDA the
-default; it does not silently fall back to CPU if CUDA initialization fails.
-For a GPU-required consumer, select `gpu = jax.devices("gpu")[0]`, place
-numerical inputs with `jax.device_put(value, gpu)`, and verify result and
-gradient arrays with `array.devices() == {gpu}`. Evaluate inside
-`with jax.default_device(gpu):` so newly created constants use that device too.
+This platform list requires successful CUDA initialization and makes CUDA the
+default. Select `gpu = jax.devices("gpu")[0]`, place inputs with
+`jax.device_put(value, gpu)`, and verify result and gradient placement with
+`array.devices() == {gpu}`. Use `with jax.default_device(gpu):` for new constants.
 Numerical function results, including constant terms and numeric leaves of
 tuple/dict results, are JAX arrays with the emitted dtype. `prepare_data`,
 `dimension`, `parameters` and module metadata remain host values.
-The host validates the check predicates; it does not evaluate the numerical kernel. Call
-`jax.block_until_ready(result)` and `jax.effects_barrier()` when checking
-completion and callback errors. Host callbacks incur transfer and
-synchronization costs; `prepare_data` also runs on the host.
+Call `jax.block_until_ready(result)` and `jax.effects_barrier()` when checking
+completion and callback errors. Executed callbacks incur transfer and
+synchronization costs. `prepare_data` also runs on the host.
+
+To inspect a checked gradient, pass a GPU input to
+`jax.jit(jax.value_and_grad(loss)).lower(x).compile()`. Read optimized HLO with `as_text()` and the memory plan with `memory_analysis()`. With JAX 0.12.0.1,
+a recorded CUDA topology can compile a callback-free gradient offline. If the
+gradient contains `jax.debug.callback`, lowering requires a live GPU backend.
+Label offline figures as compiler estimates for the recorded target.
+See [JAX ahead-of-time compilation](https://docs.jax.dev/en/latest/aot.html)
+and the [ReactiveKernels issue tracker](https://github.com/nsiccha/ReactiveKernels.jl/issues?q=is%3Aissue+in%3Atitle+%22checked+CUDA+gradients%22+%22offline+JAX+topology%22).
 
 See JAX's [callback semantics](https://docs.jax.dev/en/latest/external-callbacks.html)
 and [platform configuration](https://docs.jax.dev/en/latest/config_options.html#platforms).
@@ -43,6 +48,18 @@ point. Both support `jax.jit`, `jax.vmap` and reverse differentiation.
 A complete assignment at one point reconstructs `model.log_density(u, **p)`.
 An unsupported indexed primitive raises during tracing.
 
+Bind zero-based packed indices once with
+`c = model.prepare_unit_coordinates(q, reference, shared_indices, local_indices_by_label)`.
+Supply one local index vector per label in `q["labels"]` order. Vectors may
+differ in length or be empty. Each coordinate can occur once within a unit.
+Omitted coordinates use the reference value.
+
+Call `model.unit_log_density_parts(shared_values, local_values, label, **c)`.
+Wrapping this function with `jax.value_and_grad(..., argnums=(0, 1))` returns
+the score and both gradients in input order. Under `vmap`, share `c` across
+draws. Point-dependent checks use the substituted values. Checks and coupled
+operations that consume a whole array can still require work over that array.
+
 A selected read evaluates the requested rows of each event, so it never
 reaches a runtime check, which has no output. A check that reads only data,
 such as a cell's length, has the same outcome at every point:
@@ -62,7 +79,16 @@ distinct entry it requests once, so many rows that read one shared factor
 compute it once, and an entry it does not request is never computed. The
 derivative of a selected read keeps only the selected rows' residuals.
 
+For ragged events, see [grouping subjects and timing batched gradients](jax-plate-layouts.md).
+
 ## Chains under `vmap`
+
+When a run-time branch calls the matrix exponential on a traced matrix, the
+exported density tests whether any chain or plate cell selects it. If every lane skips it,
+`jax.vmap(jax.value_and_grad(density))` skips both the exponential and its
+reverse pass. In a mixed batch, JAX evaluates the exponential in a batch,
+using zero matrices for inactive lanes. The original branch selects each
+lane's result. Reverse AD can recompute the exponential from its input matrix.
 
 A sampler that advances several chains as one batch, `jax.vmap` over its
 transition (BlackJAX's NUTS, for example), runs each of its while loops until

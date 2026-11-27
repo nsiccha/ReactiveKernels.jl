@@ -29,6 +29,26 @@ reverse = compiled(inputs.points[::-1], inputs.labels[::-1], q)
 np.testing.assert_allclose(reverse[0], values[::-1])
 assert len(traces) == 1
 
+# Exercise the public compact call at the same points as the native Julia
+# queries. Each local row has its own order, including for the empty unit.
+shared = np.array([2, 0])
+remaining = np.setdiff1d(np.arange(inputs.points.shape[1]), shared)
+local_rows = [np.roll(remaining, k) for k in range(len(q["labels"]))]
+rows = np.array(local_rows)[np.searchsorted(q["labels"], inputs.labels)]
+compact = model.prepare_unit_coordinates(q, inputs.points[0], shared, local_rows)
+
+
+def parts(g, z, label, binding):
+    return model.unit_log_density_parts(g, z, label, **binding)
+
+
+compact_batch = jax.jit(jax.vmap(jax.value_and_grad(parts, (0, 1)), (0, 0, 0, None)))
+v, (dg, dz) = compact_batch(inputs.points[:, shared], np.take_along_axis(inputs.points, rows, axis=1),
+                           inputs.labels, compact)
+np.testing.assert_allclose(v, values, atol=1e-10)
+np.testing.assert_allclose(dg, gradients[:, shared], atol=1e-10)
+np.testing.assert_allclose(dz, np.take_along_axis(gradients, rows, axis=1), atol=1e-10)
+
 point = inputs.points[0]
 global_term = lambda u: model.global_log_density(u, **q)
 def reconstructed(u):
@@ -123,6 +143,11 @@ scores = jax.jit(jax.vmap(lambda label: model.unit_log_density(point, label, **q
 np.testing.assert_allclose(scores[-1], 0.)
 np.testing.assert_allclose(model.global_log_density(point, **q0) + scores.sum(),
                            model.log_density(point, **p0), atol=1e-10)
+fixed = model.prepare_unit_coordinates(q0, point, [], [[] for _ in scores])
+fixed_scores, (dg, dz) = compact_batch(np.empty((len(scores), 0)), np.empty((len(scores), 0)),
+                                       q0["labels"], fixed)
+np.testing.assert_allclose(fixed_scores, scores, atol=1e-10)
+assert dg.shape == dz.shape == (len(scores), 0)
 
 
 try:
@@ -168,6 +193,25 @@ def raises(f, message):
     else:
         raise AssertionError("accepted a failing check: " + message)
 
+
+# Different unit widths share one binding. Rebinding the omitted coordinates
+# supplies a different reference without changing the active values.
+ragged = [np.array([3, 2]), [], [3], [2, 1], []]
+one_compact = jax.jit(jax.value_and_grad(parts, (0, 1)))
+one_dense = jax.jit(jax.value_and_grad(lambda u, label, binding: model.unit_log_density(u, label, **binding)))
+for base in (inputs.points[0], inputs.points[-1]):
+    binding = model.prepare_unit_coordinates(q, base, [0], ragged)
+    for label, local in zip(q["labels"], ragged):
+        idx = np.array([0, *local])
+        u = base.copy()
+        u[idx] = inputs.points[2, idx]
+        v, g = one_dense(u, label, q)
+        value, (dg, dz) = one_compact(u[idx[:1]], u[idx[1:]], label, binding)
+        np.testing.assert_allclose(value, v)
+        np.testing.assert_allclose(np.r_[dg, dz], g[idx], atol=1e-10)
+raises(lambda: jax.jit(parts)(point[:1], point[:1], q["labels"][1], binding), "coordinate count")
+raises(lambda: model.prepare_unit_coordinates(q, point, [0], [[0]] * len(ragged)), "one value")
+raises(lambda: model.prepare_unit_coordinates(q, point, [len(point)], ragged), "outside")
 
 good = dict(lengths=jnp.array([2, 2, 2]), scale=jnp.array([1., 2., 3.]))
 bad = dict(good, lengths=jnp.array([2, 3, 2]))
@@ -216,6 +260,17 @@ for i in range(len(rows)):
     np.testing.assert_allclose(grads[i], grad, rtol=1e-12)
 raises(lambda: jax.jit(jax.vmap(selected_guarded))(jnp.array([[-20., 1.]]), jnp.array([0])),
        "the guarded parameter is below -10")
+
+with patch.multiple(model, _RK_EVENTS=(guarded_events,), dimension=lambda _: 2):
+    partition = model.prepare_partition(guarded, dict(labels=[3, 5], owners=[[2, 3, 2]]))
+    binding = model.prepare_unit_coordinates(partition, [-20., 0.], [], [[1], [1]])
+    # The guard reads a varying value. Its inactive arm must skip a failing
+    # check on the omitted coordinate, including in the ragged tail under AD.
+    v, (_, dz) = compact_batch(np.empty((2, 0)), np.array([[-1.], [-2.]]), np.array([3, 5]), binding)
+    np.testing.assert_allclose(v, [-4., -4.])
+    np.testing.assert_allclose(dz, [[4.], [2.]])
+    raises(lambda: compact_batch(np.empty((2, 0)), np.array([[-1.], [1.]]),
+                                 np.array([3, 5]), binding), "guarded parameter is below -10")
 
 
 # Operations the selected rows read at gathered coordinates, each compared
@@ -395,21 +450,28 @@ check_repeated(jnp.linalg.cholesky, matrices, requests,
 # Common observations gather coefficient rows and contract them against
 # independent feature columns. Keep the ragged tail out of this row plan.
 def design_event(u, *, group, design):
-    return jnp.sum(jnp.sqrt(u.reshape(4, 3))[group] * design, axis=1)
+    return jnp.sum(jnp.sqrt(u.reshape(-1, 3))[group] * design, axis=1)
 
 
 def point_index_event(u, *, group, design):
     return design_event(u, group=jnp.where(u[-1] > 0, group, 2 - group), design=design)
 
 
-def check_row_plan(groups, width, event=design_event):
-    u = jnp.array([1., 2., 3., 4., 5., 6., 7., 8., 9., -1., -2., -3.])
+def conditional_design_event(u, *, group, design):
+    return jax.lax.cond(u[-1] > 0,
+                        lambda: design_event(u, group=2 - group, design=design),
+                        lambda: design_event(u, group=group, design=design))
+
+
+def check_row_plan(groups, width, event=design_event, table_rows=4, by_reuse=True):
+    u = jnp.arange(1., 3 * table_rows + 1).at[-3:].set(-1.)
     data = dict(group=jnp.asarray(groups), design=jnp.arange(len(groups) * 3.).reshape(-1, 3) / 7)
     rows, offsets, common = np.arange(len(groups)), np.array([0, 7, len(groups)]), 6
     closed, _, _ = model._rk_event_trace(event, u, data)
-    plan = model._rk_prepare_axis(closed, u, data, rows, offsets, common)
+    plan = model._rk_prepare_axis(closed, u, data, rows, offsets, common, by_reuse=by_reuse)
     if width:
-        assert plan[0].shape == (2, width)
+        keys, inverse = next(iter(plan.values())) if by_reuse else plan
+        assert keys.shape == (2, width)
     else:
         assert plan == ()
 
@@ -419,7 +481,9 @@ def check_row_plan(groups, width, event=design_event):
         group = data['group'][row]
         if event is point_index_event:
             group = jnp.where(point[-1] > 0, group, 2 - group)
-        return (jnp.sqrt(point.reshape(4, 3)[group]) * data['design'][row]).sum()
+        elif event is conditional_design_event:
+            group = jnp.where(point[-1] > 0, 2 - group, group)
+        return (jnp.sqrt(point.reshape(-1, 3)[group]) * data['design'][row]).sum()
 
     selected_rows = rows[offsets[:-1, None] + np.arange(common)]
     actual = jax.jit(jax.vmap(jax.value_and_grad(selected), in_axes=(None, 0, 0)))
@@ -434,23 +498,58 @@ def check_row_plan(groups, width, event=design_event):
 check_row_plan([1, 1, 1, 1, 1, 1, 0, 2, 2, 2, 2, 2, 2], 1)
 check_row_plan([1, 0, 1, 0, 2, 1, 0, 2, 2, 0, 2, 0, 2], 3)
 check_row_plan([1, 1, 1, 1, 1, 1, 0, 2, 2, 2, 2, 2, 2], 0, point_index_event)
+check_row_plan([1, 0, 1, 0, 2, 1, 0, 2, 2, 0, 2, 0, 2], 3, table_rows=40)
+check_row_plan([1, 1, 1, 1, 1, 1, 0, 2, 2, 2, 2, 2, 2], 0, point_index_event, table_rows=40)
+check_row_plan([1, 1, 1, 1, 1, 1, 0, 2, 2, 2, 2, 2, 2], 0, conditional_design_event, table_rows=40)
+check_row_plan([0, 1, 2, 3, 4, 5, 0, 5, 4, 3, 2, 1, 0], 0, table_rows=40)
+# A partition prepared by the earlier emitter stores just the two arrays.
+check_row_plan([1, 0, 1, 0, 2, 1, 0, 2, 2, 0, 2, 0, 2], 3, by_reuse=False)
+
+
+# Two reads have the same geometry. Only the second repeats, and the
+# first one's coordinates can change at evaluation. A plan must identify
+# the particular read it describes.
+def two_tables(point, *, group, design):
+    other = (jnp.arange(group.size) + (point[-1] > 0)) % 8
+    table = jnp.sqrt(point.reshape(-1, 3))
+    return ((table[other] + table[group]) * design).sum(axis=1)
+
+
+with patch.multiple(model, _RK_EVENTS=(two_tables,), dimension=lambda _: 36):
+    group = np.repeat([6, 3], 5)
+    data = dict(group=group, design=np.arange(30.).reshape(10, 3) / 7)
+    part = model.prepare_partition(data, dict(labels=[4, 8], owners=[np.repeat([2, 3], 5)]))
+    keys, _ = next(iter(part['read_plans'][0].values()))
+    np.testing.assert_array_equal(keys, [[6], [3]])
+    selected = jax.jit(jax.value_and_grad(lambda u, label: model.unit_log_density(u, label, **part)))
+    for sign in [-1., 1.]:
+        point = jnp.arange(1., 37.).at[-1].set(sign)
+        for i, label in enumerate([4, 8]):
+            rows = np.arange(5) + 5 * i
+            def reference(u):
+                table = u.reshape(-1, 3)
+                values = jnp.sqrt(table[(rows + (u[-1] > 0)) % 8]) + jnp.sqrt(table[group[rows]])
+                return (values * data['design'][rows]).sum()
+            for got, want in zip(selected(point, label), jax.value_and_grad(reference)(point)):
+                np.testing.assert_allclose(got, want, atol=1e-10)
 
 
 # One atomic event per station can itself gather many observations. Its
 # public read should reuse one row, with the same trace as the grid grows.
 def station_event(u, *, group, design):
-    basis = jnp.sqrt(u.reshape(4, 3))[group]
+    basis = jnp.sqrt(u.reshape(-1, 3))[group]
     return (basis * design).sum(axis=(1, 2))
 
 
-def check_station_event(n):
-    u = jnp.array([1., 2., 3., 4., 5., 6., 7., 8., 9., -1., -2., -3.])
-    group = np.broadcast_to(np.array([[2], [1]]), (2, n))
-    design = np.arange(2 * n * 3.).reshape(2, n, 3) / 7
-    owners = dict(labels=[5, 10], owners=[[2, 3]])
+def check_station_event(n, table_rows):
+    u = jnp.arange(1., 3 * table_rows + 1).at[9:].set(-1.)
+    group = np.broadcast_to(np.array([[2], [1], [0], [3]]), (4, n))
+    design = np.arange(4 * n * 3.).reshape(4, n, 3) / 7
+    # Unit 5 has one extra event. The unowned event reads an invalid root.
+    owners = dict(labels=[5, 10], owners=[[2, 3, 2, 0]])
     with patch.multiple(model, _RK_EVENTS=(station_event,), dimension=lambda _: len(u)):
         bound = model.prepare_partition(dict(group=group, design=design), owners)
-        keys, inverse = bound['read_plans'][0]
+        keys, inverse = next(iter(bound['read_plans'][0].values()))
         np.testing.assert_array_equal(keys, [[2], [1]])
         assert inverse.size == 0
 
@@ -461,11 +560,69 @@ def check_station_event(n):
         compiled = jax.jit(result)
         for i, label in enumerate(owners['labels']):
             value, grad = compiled(u, label, bound)
-            reference = lambda x: (jnp.sqrt(x.reshape(4, 3)[group[i]]) * design[i]).sum()
+            chosen = np.flatnonzero(np.array(owners['owners'][0]) == i + 2)
+            reference = lambda x: (jnp.sqrt(x.reshape(-1, 3)[group[chosen]]) * design[chosen]).sum()
             expected, expected_grad = jax.value_and_grad(reference)(u)
             np.testing.assert_allclose(value, expected)
             np.testing.assert_allclose(grad, expected_grad, atol=1e-10)
         return len(list(outputs(jax.make_jaxpr(result)(u, 5, bound))))
 
 
-assert check_station_event(30) == check_station_event(300)
+assert check_station_event(30, 4) == check_station_event(300, 4)
+check_station_event(30, 30)
+check_station_event(30, 300)
+
+
+def compact_station_trace(n):
+    def event(u, *, group, design):
+        coefficients = u[1:].reshape(-1, 3)[group]
+        return jnp.sum(jnp.exp(coefficients) * design, axis=1) + u[0]
+
+    group = np.repeat(np.arange(n), 9)
+    data = dict(group=group, design=np.tile(np.array([0.3, 0.5, -0.8]), (len(group), 1)))
+    owners = dict(labels=np.arange(n), owners=[group + 2])
+    base = np.linspace(-0.2, 0.3, 1 + 3*n)
+    local = 1 + np.arange(3*n).reshape(n, 3)[:, [2, 0]]
+    with patch.multiple(model, _RK_EVENTS=(event,), dimension=lambda _: len(base)):
+        binding = model.prepare_unit_coordinates(model.prepare_partition(data, owners), base, [0], local)
+        labels = np.array([n-1, 0, n-1, 1, 0])
+        g = np.arange(5.)[:, None]
+        z = np.arange(10.).reshape(5, 2) / 12
+        trace = jax.make_jaxpr(compact_batch)(g, z, labels, binding)
+        eqs = list(outputs(trace))
+        for eq in eqs:
+            for var in eq.outvars:
+                shape = var.aval.shape
+                assert not (len(labels) in shape and (n in shape or len(base) in shape)), shape
+        scores, (dg, dz) = compact_batch(g, z, labels, binding)
+        coef = base[1:].reshape(n, 3)[labels].copy()
+        coef[:, [2, 0]] = z
+        terms = 9 * np.exp(coef) * data["design"][0]
+        np.testing.assert_allclose(scores, terms.sum(axis=1) + 9*g[:, 0])
+        np.testing.assert_allclose(dg, 9)
+        np.testing.assert_allclose(dz, terms[:, [2, 0]])
+        return sum(eq.primitive.name == "exp" for eq in eqs)
+
+
+small_body = compact_station_trace(7)
+assert compact_station_trace(31) <= small_body
+
+
+def checked_subset(u):
+    checks._rk_check(u[-1] > 0, "fixed coordinate must be positive")
+    return u[:2] ** 2
+
+
+base = np.ones(1021)
+with patch.multiple(model, _RK_EVENTS=(checked_subset,), dimension=lambda _: base.size):
+    partition = model.prepare_partition({}, dict(labels=[5], owners=[[2, 2]]))
+    binding = model.prepare_unit_coordinates(partition, base, [], [[1]])
+    actual = one_compact(np.empty(0), np.array([3.]), 5, binding)
+    np.testing.assert_allclose(actual[0], 10.)
+    np.testing.assert_allclose(actual[1][1], [6.])
+    trace = jax.make_jaxpr(compact_batch)(np.empty((3, 0)), np.ones((3, 1)), np.full(3, 5), binding)
+    for eq in outputs(trace):
+        for var in eq.outvars:
+            assert not (base.size in var.aval.shape and 3 in var.aval.shape)
+    negative = model.prepare_unit_coordinates(partition, -base, [], [[1]])
+    raises(lambda: one_compact(np.empty(0), np.array([3.]), 5, negative), "fixed coordinate must be positive")

@@ -157,6 +157,7 @@ _callee(ex::Expr) = ex.head === :call ?
     (f = ex.args[1]; f isa GlobalRef ? f.name : f) : nothing
 # The innermost `for` loop around each call of `name` (`nothing` outside any).
 function enclosing_loops(ex, name, loop = nothing, found = Any[])
+    ex isa ReactiveKernels._PlateProgram && return enclosing_loops(ex.ast, name, nothing, found)
     ex isa Expr || return found
     _callee(ex) === name && push!(found, loop)
     for (k, arg) in enumerate(ex.args)
@@ -171,7 +172,7 @@ end
     numbers = typeof((; a = 1.0, b = 2, c = (1.0, 2.0), d = (; x = 1f0)))
     holding = typeof((; a = 1.0, conc = [1.0]))
     for (T, answer) in ((Float64, false), (numbers, false), (Union{}, false),
-                        (NamedTuple{(:a,),Tuple{Real}}, false), (holding, true),
+                        (NamedTuple{(:a,),Tuple{Real}}, true), (holding, true),
                         (Vector{Float64}, true), (Tuple{Int,Vector{Int}}, true),
                         (Tuple, true), (Tuple{Int,Any}, true), (Any, true))
         @test may(T) === answer

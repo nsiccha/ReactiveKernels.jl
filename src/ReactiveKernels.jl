@@ -104,6 +104,8 @@ include("native_ode.jl")
 include("streaming.jl")
 include("streaming_helpers.jl")
 include("jax.jl")
+include("jax_shared_scalars.jl")
+include("jax_chain_scan.jl")
 include("jax_optional.jl")
 include("jax_polynomial.jl")
 include("jax_value_ports.jl")
@@ -111,9 +113,12 @@ include("jax_derivative_rules.jl")
 include("jax_buffers.jl")
 include("jax_regions.jl")
 include("jax_history.jl")
+include("jax_scan_rows.jl")
 include("jax_host.jl")
 include("jax_host_collections.jl")
 include("jax_lanes.jl")
+include("jax_layout.jl")
+include("jax_independent_maps.jl")
 include("jax_ode.jl")
 include("js.jl")
 include("js_iterators.jl")
@@ -160,7 +165,7 @@ export NativeScheduling
 export batched_ports, scalar_kernel
 export explain, code_expr, inputs, outputs, valtype
 export compose, extract, PreparationCache, prepare!, canon_id
-export KernelSpec, KernelObjectSpec, @kernel, @node, @traceable, kernel_graph, port
+export KernelSpec, KernelObjectSpec, @kernel, @node, @traceable, kernel_graph, kernel_revision, port
 export jax_source, JAXSource, JAXFunction, JAXEmissionError, TraceableSource, register_source_provider!
 export DAGVisualization, visualize, dot_source, save_visualization
 export recipe_kind, recipe_inventory

@@ -28,6 +28,14 @@ density(u)
 
 The left side of `|` binds inputs. The right side observes declared variables and retains their densities as likelihood terms. An observed response whose element type admits `missing` is bound with a presence mask, however many entries are missing, so one program serves every absence pattern and the likelihood skips the absent entries. Supplying a declared variable directly as a model-call keyword pins it instead: that declaration and its density are removed. Choose the operation that expresses the intended probability model.
 
+Packages can reuse graph assembly across independent fits and precompile workloads.
+
+```@example ppl
+builds = KernelBuildCache()
+reopened = build_kernel(bound; cache=builds)
+coordinate_names(reopened.layout)
+```
+
 ## Coordinates
 
 The layout maps structured constrained parameters to a packed unconstrained vector. Use the layout conversion rather than constructing that vector from an assumed ordering.
@@ -73,6 +81,42 @@ parameters(coordinates)
 
 Use `prepare_query_ad` for derivatives or `ReactiveKernels.js_source` for
 JavaScript. [`WORKFLOW_WANTS`](@ref) lists the fields and coverage.
+
+## Prior draws
+
+```@example prior_generation
+using ReactiveKernelsPPL, Random, Distributions
+model = @rkppl begin
+    a ~ Normal(location, 1)
+    @generate replicate[1:n] .~ Normal.(a, 0.5)
+end
+fit = model(; location=0.2, n=3)
+draws = prepare_prior(fit)(Xoshiro(7), 4)
+design = model(; location=0.2, n=8)
+prepare_generated(design)(draws[1], Xoshiro(11)).replicate
+```
+
+```@example prior_generation
+using ReactiveKernels: code_expr
+@rkppl calibration(center) = begin
+    offset ~ Normal(center, 1)
+    return 2 * offset
+end
+model = @rkppl begin
+    theta ~ Normal(0, 1)
+    y ~ Normal(theta, 1)
+    @generate begin
+        @plate for i in eachindex(groups)
+            value[i] ~ calibration(theta + groups[i])
+        end
+        offsets = value.offset  # retain the local draw behind each return
+    end
+end
+q = prepare_generated(model(; groups=[1.0, 3.0]) | (; y=0.7))
+draw = q([1.25], Xoshiro(17))
+@assert draw.value == 2 .* draw.offsets
+code_expr(q)
+```
 
 ## Inspection
 

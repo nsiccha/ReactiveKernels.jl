@@ -147,3 +147,65 @@ end
         (r"(?m)^\s*def ", "jax.vmap(", "jax.lax.cond(", "jax.lax.fori_loop(")]
     @test structure(texts[1]) == structure(texts[2]) == structure(texts[3])
 end
+
+@kernel function jax_lkj_weighted_partials(u::Vector{Float64}, margins::Vector{Float64})
+    weights = ReactiveKernelsPPL._ppl_lkj_weights(length(margins), length(u))
+    total = sum(u .* weights)
+    return total
+end
+
+@testset "shape-only LKJ weights in a traced gradient" begin
+    src = jax_source(jax_lkj_weighted_partials; have=(:u, :margins), want=:total)
+    if rk_jax_available()
+        mktempdir() do dir
+            path = joinpath(dir, "weights.py")
+            write(path, src)
+            check = raw"""
+import jax, jax.numpy as jnp, numpy as np, runpy, sys
+jax.config.update("jax_enable_x64", True)
+gradient = jax.value_and_grad(runpy.run_path(sys.argv[1])["kernel"])
+for k in (1, 3, 8):
+    weights = np.array([(j-i+1)/2 for j in range(2, k+1) for i in range(1, j)])
+    u, margins = jnp.arange(weights.size, dtype=jnp.float64), jnp.zeros(k)
+    value, grad = jax.jit(gradient)(u, margins)
+    np.testing.assert_array_equal(grad, weights)
+    np.testing.assert_equal(float(value), np.dot(np.asarray(u), weights))
+    # The packed triangular weights need no device loop on each gradient call.
+    trace = str(jax.make_jaxpr(gradient)(u, margins))
+    assert "scan[" not in trace and "while[" not in trace, trace
+"""
+            @test success(`$RK_JAX_PYTHON -c $check $path`)
+        end
+    else
+        @test_skip false
+    end
+end
+
+@testset "LKJ row products in a bound lower or upper sampler factor" begin
+    for (K, uplo) in ((1, 'L'), (3, 'U'), (8, 'L'))
+        model = lower_rkppl(quote
+            L ~ LKJCholesky(K, eta, $uplo)
+            y ~ Normal(sum(L .* weights), 0.7)
+        end, (:K, :eta, :weights, :y); conditioned = (:y,))
+        raw = (; K, eta = 1.5, weights = reshape(sin.(1:K^2), K, K), y = 0.3)
+        bound = bind_data(model, Dict(pairs(raw)))
+        built = build_kernel(bound)
+        u = 0.2 .* cos.(1:built.layout.total)
+        native = prepare_query(built, bound, :sampler)
+        direction = sin.(eachindex(u))
+        h = 1e-5
+        deriv = (Base.invokelatest(native, u + h * direction) -
+                 Base.invokelatest(native, u - h * direction)) / (2h)
+        for layout in (:padded, :groups)
+            src = jax_source(built, bound; plate_layout = layout)
+            @test occursin("jax.lax.scan(advance", src.text)
+            if rk_jax_available()
+                names = first.(only(f for f in src.functions if f.name == "prepare_data").inputs)
+                data = Tuple(getproperty(raw, Symbol(n)) for n in names)
+                got = rk_jax_evaluate(src, :log_density, (u, data...); grad = true, prepare = :arguments)
+                @test got.value ≈ Base.invokelatest(native, u) atol = 2e-12
+                @test sum(got.grad .* direction; init = 0.0) ≈ deriv atol = 2e-8
+            end
+        end
+    end
+end
