@@ -8172,6 +8172,236 @@ function lower_batched(p::Plan; batched, reduce = :+)
     Expr(:function, Expr(:tuple, argexprs...), body)
 end
 
+# The parts of a statement's right-hand side that is an inlined lazy branch,
+# `let bindings; if condition; a; else; b; end; end` (`_inline_source_form`),
+# or `nothing` for any other form.
+function _batched_branch_parts(rhs)
+    Meta.isexpr(rhs, :let, 2) || return nothing
+    header, value = rhs.args
+    bindings = Meta.isexpr(header, :block) ? header.args : Any[header]
+    all(binding -> Meta.isexpr(binding, :(=), 2) && binding.args[1] isa Symbol,
+        bindings) || return nothing
+    while Meta.isexpr(value, :block)
+        statements = Any[s for s in value.args if !(s isa LineNumberNode)]
+        length(statements) == 1 || return nothing
+        value = only(statements)
+    end
+    Meta.isexpr(value, :if, 3) || return nothing
+    otherwise = value.args[3]
+    Meta.isexpr(otherwise, :elseif) && (otherwise = Expr(:if, otherwise.args...))
+    (; bindings, condition = value.args[1], taken = value.args[2], otherwise)
+end
+
+# `name = f(arguments...)` with exactly `n` arguments, as those arguments, or
+# `nothing` for any other statement.
+function _batched_call_arguments(statement, f::GlobalRef, n::Int)
+    Meta.isexpr(statement, :(=), 2) && statement.args[1] isa Symbol || return nothing
+    call = statement.args[2]
+    Meta.isexpr(call, :call, n + 1) && call.args[1] === f || return nothing
+    call.args[2:end]
+end
+
+# Whether `node` names one of `names`.
+function _batched_names_any(node, names::Set{Symbol})
+    found = false
+    _program_each_symbol(node; declarations = false) do name
+        found |= name in names
+    end
+    found
+end
+
+# The arrays `node` stores into: `array[...] = value`.
+function _batched_stored!(found::Set{Symbol}, node)
+    node isa Expr && node.head !== :quote || return found
+    node.head === :(=) && Meta.isexpr(node.args[1], :ref) &&
+        node.args[1].args[1] isa Symbol && push!(found, node.args[1].args[1])
+    foreach(arg -> _batched_stored!(found, arg), node.args)
+    found
+end
+
+# The preprocessed arguments `cell` reads at a coordinate.
+function _batched_reads!(found::Vector{Any}, node)
+    node isa Expr && node.head !== :quote || return found
+    Meta.isexpr(node, :call, 3) &&
+        node.args[1] === GlobalRef(Base.Broadcast, :_broadcast_getindex) &&
+        push!(found, node.args[2])
+    foreach(arg -> _batched_reads!(found, arg), node.args)
+    found
+end
+
+"""
+    _batched_decide_shared_branch(ast::Expr, active) -> Expr
+
+For the gradient of a program in its HAVE positions `active`, decide once each
+batched traversal's terminal lazy branch whose condition is a `Bool` the
+program holds before that traversal. `ast` is a program after the stable
+rewrites: `lower_batched`'s own, or an outer kernel's with such a traversal
+spliced into it.
+
+A traversal is a top-level loop over the coordinates of axes that
+`_plate_require_axes` returned. It is decided where
+
+- an active input reaches one of the arguments it reads at its coordinates:
+  the argument is the input, or a value a top-level statement computes from
+  one (a gradient there writes an adjoint per coordinate; a gradient in shared
+  inputs alone keeps the traversal as written);
+- exactly one statement of the traversal is an inlined lazy branch whose
+  condition is a name the traversal does not assign and the program assigns
+  before it (an argument, or the value of a recipe no batched port decides);
+- that statement's value goes straight into the traversal's result: the next
+  statement stores it at the coordinate of an array, or reduces it into an
+  accumulator, that the program holds before the traversal.
+
+The traversal is then emitted once per arm under a test of that value, with
+the statement as the arm: the coordinates of the taken arm hold no statement
+of the other, which a reverse pass otherwise pays for in every cell. The
+authored plate's lowering does the same for a cell that is such a branch
+(`_plate_shared_branch`).
+
+This pass decides a value only: a `Bool` the program already holds. Reading a
+`Bool` has no effect, cannot throw and has no method to select, so testing it
+once is what testing it in every cell is (CONTRIBUTING.md, "Lazy branches"). A
+condition that is a call is outside the pass and stays in its cell, called
+there as before. That is the scope of this pass and no rule about such
+conditions: a pure invariant comparison may be decided once where its dispatch
+and observable behaviour are preserved, and this pass does not attempt it. A
+kernel whose branch this pass should decide names the condition as a value of
+its graph. The two traversals are selected only where the value is a `Bool` when
+the program runs. For any other value the one traversal runs as written, so a
+call with an argument of another type keeps its behaviour. The traversals are
+the program's own loop, so no body depends on the data or its length. Any
+other program is returned as it is.
+"""
+function _batched_decide_shared_branch(ast::Expr, active)
+    Meta.isexpr(ast, :function, 2) && Meta.isexpr(ast.args[1], :tuple) &&
+        Meta.isexpr(ast.args[2], :block) || return ast
+    signature, body = ast.args
+    # What an active input reaches: itself, and every name assigned by a
+    # top-level statement that reads a reached name.
+    reached = Set{Symbol}()
+    for position in _ad_selector_indices(active)
+        1 <= position <= length(signature.args) - 2 || continue
+        name = _program_parameter(signature.args[position + 2])
+        name === nothing || push!(reached, name)
+    end
+    isempty(reached) && return ast
+    held = Set{Symbol}(name for name in map(_program_parameter, signature.args)
+                       if name !== nothing)
+    wrapped = Dict{Symbol,Any}()      # a broadcastable object's name => what it wraps
+    prepared = Dict{Symbol,Symbol}()  # a preprocessed argument's name => its object's
+    axes = Set{Symbol}()              # the names `_plate_require_axes` assigned
+    decided = body
+    for (position, statement) in enumerate(body.args)
+        if Meta.isexpr(statement, :for, 2)
+            traversal = _batched_decided_traversal(statement, held, reached, wrapped,
+                                                   prepared, axes)
+            if traversal !== nothing
+                decided === body && (decided = copy(body))
+                decided.args[position] = traversal
+            end
+        end
+        if _batched_names_any(statement, reached)
+            _program_bound!(reached, statement; declarations = false)
+            _batched_stored!(reached, statement)
+        end
+        Meta.isexpr(statement, :(=), 2) && statement.args[1] isa Symbol || continue
+        name = statement.args[1]
+        push!(held, name)
+        delete!(wrapped, name); delete!(prepared, name); delete!(axes, name)
+        arguments = _batched_call_arguments(statement, GlobalRef(Base, :broadcastable), 1)
+        arguments === nothing || (wrapped[name] = arguments[1])
+        arguments = _batched_call_arguments(statement, GlobalRef(Base.Broadcast, :preprocess), 2)
+        arguments !== nothing && arguments[1] === nothing && arguments[2] isa Symbol &&
+            (prepared[name] = arguments[2])
+        _batched_call_arguments(statement, GlobalRef(@__MODULE__, :_plate_require_axes), 1) ===
+            nothing || push!(axes, name)
+    end
+    decided === body ? ast : Expr(:function, signature, decided)
+end
+
+# The traversal `loop` under a test of the `Bool` its terminal branch reads,
+# once per arm and once as written, or `nothing` where it is no batched
+# traversal an active input reaches or holds no such branch
+# (`_batched_decide_shared_branch`).
+function _batched_decided_traversal(loop::Expr, held::Set{Symbol}, reached::Set{Symbol},
+                                    wrapped::Dict{Symbol,Any}, prepared::Dict{Symbol,Symbol},
+                                    axes::Set{Symbol})
+    header, cell = loop.args
+    Meta.isexpr(header, :(=), 2) && header.args[1] isa Symbol &&
+        Meta.isexpr(cell, :block) || return nothing
+    index, iteration = header.args
+    Meta.isexpr(iteration, :call, 2) &&
+        iteration.args[1] === GlobalRef(Base, :CartesianIndices) &&
+        iteration.args[2] in axes || return nothing
+    # Every argument read at a coordinate is one the program preprocessed from
+    # a broadcastable object, and an active input reaches one of them.
+    reads = _batched_reads!(Any[], cell)
+    isempty(reads) && return nothing
+    reaches = false
+    for argument in reads
+        argument isa Symbol && haskey(prepared, argument) &&
+            haskey(wrapped, prepared[argument]) || return nothing
+        reaches |= _batched_names_any(wrapped[prepared[argument]], reached)
+    end
+    reaches || return nothing
+    # A group of the traversal: `if first || changed; statements; end`.
+    group(statement) = Meta.isexpr(statement, :if, 2) &&
+        Meta.isexpr(statement.args[1], :||, 2) && Meta.isexpr(statement.args[2], :block)
+    assignments = _program_bound!(_ProgramNameCounts(), cell)
+    inner(name) = name === index || assignments[name] > 0
+    decided = nothing
+    candidates = 0
+    for (g, statements) in enumerate(cell.args)
+        group(statements) || continue
+        for (i, statement) in enumerate(statements.args[2].args)
+            Meta.isexpr(statement, :(=), 2) && statement.args[1] isa Symbol || continue
+            parts = _batched_branch_parts(statement.args[2])
+            parts === nothing && continue
+            # The condition is a name: one the statement binds to a name held
+            # before the traversal, or such a name itself.
+            condition = parts.condition
+            condition isa Symbol || continue
+            bound = findlast(binding -> binding.args[1] === condition, parts.bindings)
+            value = bound === nothing ? condition : parts.bindings[bound].args[2]
+            value isa Symbol && value in held && !inner(value) || continue
+            candidates += 1
+            decided = (g, i, parts, value)
+        end
+    end
+    candidates == 1 || return nothing
+    g, i, parts, value = decided
+    # Distribute the reduction or store over the branch that supplies its
+    # cell value. Distributing through further row work duplicates that
+    # work in the reverse program, e.g. a density's Jacobian adjustment.
+    group_body = cell.args[g].args[2]
+    i == length(group_body.args) && g < length(cell.args) || return nothing
+    terminal = group_body.args[i].args[1]
+    store = cell.args[g+1]
+    Meta.isexpr(store, :(=), 2) || return nothing
+    dest, rhs = store.args
+    collected = Meta.isexpr(dest, :ref, 2) && dest.args[1] isa Symbol &&
+        dest.args[1] in held && !inner(dest.args[1]) && dest.args[2] === index &&
+        rhs === terminal
+    reduced = dest isa Symbol && dest in held && assignments[dest] == 1 &&
+        Meta.isexpr(rhs, :call, 3) && rhs.args[2] === dest && rhs.args[3] === terminal
+    collected || reduced || return nothing
+    # A selected traversal is a copy of the loop whose branch statement keeps
+    # its bindings and one arm. Both are taken from that copy, which owns its
+    # expression nodes; an arm may be any syntax leaf (a name, a literal).
+    function traversal(taken::Bool)
+        selected = copy(loop)
+        statement = selected.args[2].args[g].args[2].args[i]
+        own = _batched_branch_parts(statement.args[2])
+        statement.args[2] = Expr(:let, Expr(:block, own.bindings...),
+                                 taken ? own.taken : own.otherwise)
+        selected
+    end
+    Expr(:if, Expr(:call, GlobalRef(Core, :isa), value, GlobalRef(Core, :Bool)),
+        Expr(:block, Expr(:if, value, Expr(:block, traversal(true)),
+                          Expr(:block, traversal(false)))),
+        Expr(:block, copy(loop)))
+end
+
 """
     transform(ast, passes...) -> Expr
 

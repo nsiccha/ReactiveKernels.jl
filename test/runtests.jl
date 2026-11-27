@@ -82,6 +82,7 @@ const _MATRIX_CORE_TESTS = (
     "test_composed_names.jl",
     "test_compose_rename.jl",
     "test_plate.jl",
+    "test_plate_shared_branch_decision.jl",
     "test_authored_plate.jl",
     "test_plate_unread_entries.jl",
     "test_readonly_slices.jl",

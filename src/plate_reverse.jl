@@ -3928,7 +3928,7 @@ end
 Base.@nospecializeinfer function _ad_inline_plate_programs(
         @nospecialize(kernel::PreparedKernel), I)
     _plate_reverse_enabled() && _pr_marks() !== nothing && _has_plate_programs(kernel.ast) ||
-        return _ad_inline_plate_programs(kernel)
+        return _ad_inline_plate_programs(kernel; active = I)
     ast, _ = _pr_inline_plate_programs(kernel.ast, kernel, _pr_active_ports(kernel, I))
     native = compile(ast)
     f = kernel.f isa _ArrayFunction ? _ArrayFunction(native) : native

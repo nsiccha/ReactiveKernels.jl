@@ -302,9 +302,16 @@ end
 # faster per gradient), but every program call cost native Reverse a fixed
 # amount: an RKPPL censored response over 10 rows, all censored, went 426 →
 # 544 ns per gradient (snag `sampler-type-dif-ea945700`).
-Base.@nospecializeinfer function _ad_inline_plate_programs(@nospecialize(kernel::PreparedKernel))
-    _has_plate_programs(kernel.ast) || return kernel
-    ast = _inline_plate_programs(kernel.ast)
+Base.@nospecializeinfer function _ad_inline_plate_programs(
+        @nospecialize(kernel::PreparedKernel); active = ())
+    ast = kernel.ast
+    # A gradient that writes an adjoint per coordinate of a batched traversal
+    # takes that traversal with its terminal branch decided, which saves the
+    # reverse work for the unselected arm. A gradient in shared inputs alone
+    # retains the traversal as written.
+    kernel.f isa _ArrayFunction && (ast = _batched_decide_shared_branch(ast, active))
+    _has_plate_programs(ast) && (ast = _inline_plate_programs(ast))
+    ast === kernel.ast && return kernel
     native = compile(ast)
     f = kernel.f isa _ArrayFunction ? _ArrayFunction(native) : native
     _executed_prepared_kernel(f, kernel.constants, kernel.callables, kernel.inputs,
