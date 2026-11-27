@@ -1126,6 +1126,10 @@ end
          (x == 0 && shape == 1 ? 0.0 : (shape - 1) * log_x) - rate * x) : -Inf
 end
 
+# Subtracting a rate larger than half the spacing at floatmax can bring
+# an overflowing shape quotient back into the finite range.
+const _GAMMA_DIRECT_LOG_RATE_MAX = log(eps(floatmax(Float64)) / 2)
+
 # Positive observations in the log-rate tails. Keeping log(x) inside the
 # rule lets the ordinary arm's reverse pass omit its value when unused.
 # Use the natural logarithm here: converting from log2 can tip a finite
@@ -1134,12 +1138,19 @@ end
         log_shape_gamma::Float64) = begin
     log_x::Float64 = log(x)
     log_product::Float64 = log_rate + log_x
-    product::Float64 = exp(log_product)
-    value::Float64 = shape * log_product - log_x - log_shape_gamma - product
+    finite_rate::Bool = _representable_log_scale(log_rate)
+    product::Float64 = finite_rate ? exp(log_rate) * x : exp(log_product)
+    value::Float64 = finite_rate ?
+        shape * log_rate - log_shape_gamma + (shape - 1) * log_x - product :
+        shape * log_product - log_x - log_shape_gamma - product
     # At small rates the product can underflow even while the rate is
-    # representable. At large rates combine the terms before dividing so
-    # neither the rate nor the shape term has to be representable on its own.
-    d_x::Float64 = log_rate < 0 ? (shape - 1) / x - exp(log_rate) : (shape - 1 - product) / x
+    # representable. At large rates subtract in units of sqrt(rate). Even if
+    # both terms of (shape - 1)/x - rate overflow, their difference can fit.
+    root_rate::Float64 = exp(log_rate / 2)
+    d_x::Float64 = log_rate < 0 ? (shape - 1) / x - exp(log_rate) :
+        (log_rate <= 2 * _LOG_MAX_FLOAT ?
+         ((shape - 1) / (x * root_rate) - root_rate) * root_rate :
+         (shape - 1 - product) / x)
     d_shape::Float64 = log_product
     d_log_rate::Float64 = shape - product
     d_log_shape_gamma::Float64 = -1.0
@@ -1155,12 +1166,13 @@ const _gamma_beyond_logpdf = scalar_derivative_rule(_gamma_beyond_logpdf_graph;
         log_shape_gamma::Float64, log_x::Float64) = begin
     # The rate where it is representable: the reciprocal scale of `-log_rate`,
     # stated, read and costed as a density's reciprocal is (see
-    # `_reciprocal_link`). The density is the ordinary one there, selected
-    # last; the other arm keeps the tails.
+    # `_reciprocal_link`). Select the ordinary density where its observation
+    # slope can subtract the rate directly.
     @recipe (cost = 0.5) representable::Bool = _representable_log_scale(log_rate)
     @recipe (cost = 1.0) converted_rate::Float64 =
         exp(ifelse(representable, log_rate, 0.0))
-    value::Float64 = representable ?
+    direct::Bool = representable && log_rate <= _GAMMA_DIRECT_LOG_RATE_MAX
+    value::Float64 = direct ?
         ((x >= 0 || isnan(x)) & (shape > 0) ?
             (x == Inf ? -Inf : shape * log_rate - log_shape_gamma +
                 (x == 0 && shape == 1 ? 0.0 : (shape - 1) * log_x) - converted_rate * x) : -Inf) :

@@ -36,6 +36,9 @@ Requires ReactiveKernels 0.1.406.
 - The Gamma log density uses a scalar derivative rule in the log-rate tails.
   Native reverse mode preserves the unit-shape slope `-exp(log_rate)` at a
   finite positive observation even when the rate-observation product underflows.
+  At large positive log rates, it also preserves finite observation gradients
+  when the shape term divided by a subnormal observation overflows before
+  the rate is subtracted.
   CPU JAX still gives a zero observation slope at log rate −740.
 - A law given a parameter and that parameter's logarithm together reads both,
   as in 0.1.17 (Normal, Cauchy, Laplace, Logistic, Student-t, LogNormal,
