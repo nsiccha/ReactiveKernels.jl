@@ -3309,7 +3309,7 @@ end
 # `Bool`, take the cells as written.
 Base.@nospecializeinfer function _plate_shared_branch(
         @nospecialize(inner_kernel), @nospecialize(atomic), @nospecialize(callargs),
-        @nospecialize(callvalues))
+        @nospecialize(callvalues), readonly_slices)
     inner = getfield(inner_kernel, :plan)::Plan
     for r in inner.recipes
         (r.effectful || length(r.outputs) != 1 ||
@@ -3327,7 +3327,7 @@ Base.@nospecializeinfer function _plate_shared_branch(
         condition_positions = _plate_branch_shared_condition(inner, r, atomic,
                                                              callvalues)
         value = condition_positions === nothing ? _plate_branch_shared_value(
-            inner, r, dependencies, root_positions, atomic, callvalues) : nothing
+            inner, r, dependencies, root_positions, atomic, callvalues, readonly_slices) : nothing
         condition_positions === nothing && value === nothing && continue
         names, shared = _plate_branch_source_inputs(inner, r, atomic,
             callvalues, dependencies, root_positions)
@@ -3371,11 +3371,12 @@ _plate_shared_argument(position, atomic, callvalues) =
 # has cells, so the value is there to read and no call is moved, dropped or
 # repeated to decide on it. A condition that calls anything on the value
 # (`!flag`) is not this case. A branch that is a plate invariant itself is
-# computed once as it is and has nothing to decide, and no plate invariant may
-# be a value with a lane slot, which only the loop's own lowering fills.
+# computed once as it is and has nothing to decide. The loop lowering owns
+# lane slots and read-only slice forms. In an ordinary plate a recipe with
+# a destination form, such as multiplication, still runs as a plain call.
 Base.@nospecializeinfer function _plate_branch_shared_value(
         inner::Plan, r::Recipe, dependencies, root_positions,
-        @nospecialize(atomic), @nospecialize(callvalues))
+        @nospecialize(atomic), @nospecialize(callvalues), readonly_slices)
     condition = (typeof(getfield(r.op, :f))::DataType).parameters[1]
     length(condition) == 1 || return nothing
     value = r.inputs[only(condition)]
@@ -3390,11 +3391,13 @@ Base.@nospecializeinfer function _plate_branch_shared_value(
                                                        callvalues),
                         get(dependencies, id, Set{ValueId}()))
     invariant(cid) && !invariant(canon_id(g, only(r.outputs).id)) || return nothing
+    keep_destinations = get(task_local_storage(), _CELL_SLOTS, nothing) !== nothing ||
+                        !isempty(readonly_slices)
     produced = false
     for q in inner.recipes
         id = canon_id(g, only(q.outputs).id)
         invariant(id) || continue
-        _replicated_lane_producer(q) && return nothing
+        keep_destinations && _replicated_lane_producer(q) && return nothing
         produced |= id == cid
     end
     produced ? value : nothing
@@ -4624,7 +4627,7 @@ Base.@nospecializeinfer function _lower_authored_plate_cells_native!(
     end
     inner = getfield(inner_kernel, :plan)::Plan
     if unswitch
-        branch = _plate_shared_branch(inner_kernel, atomic, callargs, callvalues)
+        branch = _plate_shared_branch(inner_kernel, atomic, callargs, callvalues, readonly_slices)
         branch === nothing || return _lower_plate_shared_branch_native!(
             body, runtime_ops, runtime_recipes, inner_kernel, branch, atomic,
             callargs, callvalues, raw_arguments, prepared_arguments, marker,

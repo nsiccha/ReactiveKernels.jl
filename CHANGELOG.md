@@ -175,7 +175,8 @@ are recorded in the git history only.
   such statement, so a cell with two such branches has both decided. Results, exceptions and the order of calls are those
   of the cell that keeps its branch. A condition that calls anything on the
   value (`!positive`) and a value some batched argument decides keep their
-  branch in every cell.
+  branch in every cell. In an ordinary plate, a shared multiplication such
+  as `2s` before the condition can be computed before the selected traversal.
 
 
 ## 0.1.405
