@@ -93,7 +93,13 @@ are recorded in the git history only.
   `5 * (n - groups) >= groups + 35` (from 175 rows at 1.25 rows per distinct
   row, from 36 rows at 1.5), where the exponentials it removes outweigh the
   fixed cost of the weighted form. A plate whose gathers have runs is
-  weighted from two rows per distinct row, as before. A weighted plate keeps
+  weighted from two rows per distinct row, as before. A plate that bound
+  least-squares statistics replace at the binding, as written and weighted
+  alike, stays as written: its rows run only where the fit is refused, and
+  weighted they would bind compacted columns and row counts that every call
+  is handed without reading them (a regression of 1,192 rows, PosteriorDB
+  `earnings-logearn_logheight_male`: nine bound constants against five, and
+  65.3 ns per value with gradient against 62.5). A weighted plate keeps
   gather runs over consecutive representatives with one key; before,
   weighting dropped a plate's runs. Gather runs take any integer key type; a
   `Bool` index, an offset axis and a unit range keep the flat loop. Rows are

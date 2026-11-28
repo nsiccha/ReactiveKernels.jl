@@ -493,15 +493,76 @@ function _ls_pending_rows(g::Graph, cold::Vector{Recipe}, known)
     rows, grouped = 0, false
     for r in cold
         r.op isa _AuthoredPlateOp || continue
-        longest = 0
-        for v in r.inputs
-            data = get(known, canon_id(g, v.id), nothing)
-            data isa AbstractVector && (longest = max(longest, length(data)))
-        end
-        rows += longest
+        rows += _ls_plate_rows(g, r, known)
         grouped |= _ls_grouped_plate(r)
     end
     rows, grouped
+end
+# The rows one plate visits at this binding: its longest bound vector.
+function _ls_plate_rows(g::Graph, r::Recipe, known)
+    longest = 0
+    for v in r.inputs
+        data = get(known, canon_id(g, v.id), nothing)
+        data isa AbstractVector && (longest = max(longest, length(data)))
+    end
+    longest
+end
+
+# A recipe between a marker and its total that a region can hold.
+_ls_pending_admits(r::Recipe) = r.op isa _BoundConstant ||
+    !(r.effectful || r.op isa Union{_LSRegion,_LSPendingStatistics})
+
+# The values the statistics arm of the marker at `recipes[at]` reads that
+# nothing in front of the marker provides, each to be bound again from this
+# binding's data (a bound vector the grouping replaced); `nothing` where one
+# of them is not bound.
+function _ls_pending_unready(g::Graph, have, recipes::Vector{Recipe}, known, at::Int,
+                             op::_LSPendingStatistics)
+    ready = Set{ValueId}(canon_id(g, v.id) for v in have)
+    for r in view(recipes, 1:at-1), v in r.outputs
+        push!(ready, canon_id(g, v.id))
+    end
+    arm = op.guard === nothing ? op.fast : Recipe[op.guard; op.fast]
+    made = Set(canon_id(g, v.id) for r in arm for v in r.outputs)
+    unready = ValueId[]
+    for r in arm, v in r.inputs
+        id = canon_id(g, v.id)
+        (id in made || id in ready) && continue
+        haskey(known, id) || return nothing
+        push!(unready, id)
+        push!(ready, id)
+    end
+    unready
+end
+
+# Whether the open `marker` takes the statistics whatever the duplicate-row
+# grouping makes of `plate`: the plate's `total` is the total the marker waits
+# for, the fit costs less than the plate's rows as written and less than its
+# `groups` weighted rows, and nothing between the marker and that total makes
+# the close abandon it (`_ls_pending_close!`). Such a plate is the arm that
+# runs only where the fit is refused, so the grouping leaves it as written.
+# Grouped, it would bind its compacted columns and its row counts beside the
+# columns the statistics arm reads, and an ordinary reverse pays for each
+# bound operand it is handed, whether or not the arm that reads it runs. A
+# regression of 1,192 rows on two columns whose rows barely repeat
+# (PosteriorDB `earnings-logearn_logheight_male`) bound nine constants with
+# its unused rows grouped and binds five with them as written; its value with
+# gradient took 65.3 ns against 62.5, its density 27.8 against 27.6 (median
+# batches of one process taking turns).
+function _ls_pending_replaces(g::Graph, have, recipes::Vector{Recipe}, pending::Vector{Recipe},
+                              known, marker::Recipe, plate::Recipe, total::Recipe, groups::Int)
+    _ls_pending_closes(g, marker, total) || return false
+    op = marker.op::_LSPendingStatistics
+    fit = _ls_fit(get(known, canon_id(g, first(marker.inputs).id), nothing))
+    fit === nothing && return false
+    _ls_prefers_statistics(fit, _ls_plate_rows(g, plate, known), false, op.factor) &&
+        _ls_prefers_statistics(fit, groups, true, op.factor) || return false
+    at = findfirst(r -> r === marker, recipes)
+    stop = findfirst(r -> r === total, pending)
+    (at === nothing || stop === nothing) && return false
+    all(_ls_pending_admits, view(recipes, at+1:length(recipes))) &&
+        all(_ls_pending_admits, view(pending, 1:stop)) || return false
+    _ls_pending_unready(g, have, recipes, known, at, op) !== nothing
 end
 
 # Remove an open marker and the fit only it read: the plan without the rewrite.
@@ -548,27 +609,16 @@ function _ls_pending_close!(g::Graph, p::Plan, recipes::Vector{Recipe}, pending:
     inside = recipes[at+1:end]
     constants = Recipe[r for r in inside if r.op isa _BoundConstant]
     cold = Recipe[r for r in inside if !(r.op isa _BoundConstant)]
-    any(r -> r.effectful || r.op isa Union{_LSRegion,_LSPendingStatistics}, cold) && return abandon()
+    all(_ls_pending_admits, cold) || return abandon()
     rows, grouped = _ls_pending_rows(g, cold, known)
     _ls_prefers_statistics(fit, rows, grouped, op.factor) || return abandon()
     # Every value the statistics arm reads is ready in front of the marker: a
     # HAVE port, or the output of an earlier recipe. A bound vector the
     # grouping replaced is bound again from this binding's data.
-    ready = Set{ValueId}(canon_id(g, v.id) for v in p.have)
-    for r in view(recipes, 1:at-1), v in r.outputs
-        push!(ready, canon_id(g, v.id))
-    end
-    arm = op.guard === nothing ? op.fast : Recipe[op.guard; op.fast]
-    made = Set(canon_id(g, v.id) for r in arm for v in r.outputs)
-    restored = Recipe[]
-    for r in arm, v in r.inputs
-        id = canon_id(g, v.id)
-        (id in made || id in ready) && continue
-        haskey(known, id) || return abandon()
-        push!(restored, Recipe(fresh(), (), (g.values[id],), _BoundConstant(known[id]),
-                               0.0, nothing, false))
-        push!(ready, id)
-    end
+    unready = _ls_pending_unready(g, p.have, recipes, known, at, op)
+    unready === nothing && return abandon()
+    restored = Recipe[Recipe(fresh(), (), (g.values[id],), _BoundConstant(known[id]),
+                             0.0, nothing, false) for id in unready]
     region = rewrites === nothing ? nothing : _plate_rewrite(rewrites, key)
     if region === nothing
         region = _ls_pending_region(g, p, pending, marker, cold)

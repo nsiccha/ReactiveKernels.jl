@@ -512,12 +512,15 @@ function _cell_group_drop_unread!(g::Graph, recipes::Vector{Recipe}, readers,
     end
 end
 
-_cell_group_recipe(g, have, recipe, known, op, recipes, pending, want, fresh, rewrites) =
-    nothing
+_cell_group_recipe(g, have, recipe, known, op, recipes, pending, want, fresh, rewrites,
+                   marker = nothing) = nothing
 # Like the passes beside it, this consumes the operation metadata dynamically.
+# `marker` is the open statistics marker the plate stands behind, if any
+# (`_LSPendingStatistics`, weighted_least_squares.jl).
 Base.@nospecializeinfer function _cell_group_recipe(
         g, have::Vector{Value}, recipe::Recipe, known, @nospecialize(op::_AuthoredPlateOp),
-        recipes::Vector{Recipe}, pending::Vector{Recipe}, want, fresh, rewrites)
+        recipes::Vector{Recipe}, pending::Vector{Recipe}, want, fresh, rewrites,
+        marker::Union{Nothing,Recipe} = nothing)
     _simplify() || return nothing
     length(recipe.outputs) == 1 || return nothing
     recipe.effectful && return nothing
@@ -646,6 +649,10 @@ Base.@nospecializeinfer function _cell_group_recipe(
     # Rows that differ keep the plate as it is, with the runs its gathers
     # already have in the authored order.
     weighted || return nothing
+    # So does a plate that bound statistics replace at this binding, grouped
+    # or not: its rows run only where the fit is refused.
+    marker !== nothing && _ls_pending_replaces(g, have, recipes, pending, known, marker,
+        recipe, total, length(lanes)) && return nothing
     indices(q) = view(index_data(q), lanes)
     # A run adds its rows into a partial, which only an additive total can
     # take (`_partial_index_runs`): under a log-sum-exp every gather reads

@@ -2189,7 +2189,7 @@ function _partial_inner_plates(p::Plan, known, rewrites, one_object::Set{ValueId
             # A summed plate whose rows repeat runs once per distinct row,
             # weighted by its row count (`duplicate_cells.jl`).
             grouped = _cell_group_recipe(copied, p.have, r, known, r.op, recipes,
-                pending, p.want, fresh, cell_rewrites)
+                pending, p.want, fresh, cell_rewrites, marker)
             if grouped === nothing
                 push!(recipes, r)
             else

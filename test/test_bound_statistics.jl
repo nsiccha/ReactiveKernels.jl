@@ -739,8 +739,14 @@ end
         statistics || @test _shape(k) == _shape(literal)
         check(k, x, y)
     end
-    # Rows that repeat: the authored arm visits one row per distinct row, so
-    # the distinct rows decide, in the region's authored arm too.
+    # Rows that repeat: a plate without statistics visits one row per distinct
+    # row, so the distinct rows decide. Where they cost less than the
+    # statistics, the binding keeps them, grouped. Where the statistics cost
+    # less than the rows as written and than the distinct rows alike, the
+    # plate runs only where the fit is refused and stays as written: it binds
+    # no compacted column and no row count, which every call would be handed
+    # without reading them.
+    columns(k) = count(c -> c isa Vector{Float64}, k.constants)
     for (distinct, repeats, statistics) in ((4, 100, false), (16, 25, false), (200, 2, true),
                                             (400, 10, true))
         rows = repeat(1:distinct, repeats)[randperm(RNG, distinct * repeats)]
@@ -748,13 +754,14 @@ end
         k = prepare(ls_columns; bound = (; x, y))
         literal = prepare(ls_columns; bound = (; x, y), bound_statistics = false)
         @test multiplicities(literal) == [distinct]
-        @test multiplicities(k) == [distinct]
+        @test multiplicities(k) == (statistics ? Int[] : [distinct])
+        @test columns(k) == 2
         @test length(_weighted_fits(k)) == statistics
         statistics || @test _shape(k) == _shape(literal)
         check(k, x, y)
         statistics || continue
-        # The guard refuses these scales: the grouped rows answer, as the
-        # plan without the rewrite does.
+        # The guard refuses these scales: the rows as written answer. They
+        # are the cells the grouped plan weights, added in the authored order.
         for s in (0.0, 1e-170, 1e170, Inf)
             v, ref = k(a, b, s), literal(a, b, s)
             @test isequal(v, ref) || isapprox(v, ref; rtol = 1e-12)
