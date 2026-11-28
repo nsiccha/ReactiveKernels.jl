@@ -16,6 +16,31 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.1.276
+
+A scoped `merge` statement whose path names no local of its call now declares
+one there, as a fresh name does at model scope. Before, lowering refused it
+with `merge scope (:x,) has no local z`: a scoped statement could replace a
+call's local but not add one. One `merge` on the calling model can therefore
+re-spell a law that a submodel states. Where `x ~ completed(missing_rows)`
+calls a body with argument `rows` that draws
+`y[axes(rows, 1)] .~ Normal.(mu, sigma)`, the overlay
+`x.z[axes(missing_rows, 1)] .~ Normal.(0, 1)` with `x.y = mu .+ sigma .* x.z`
+gives the non-centred model. The new statement joins the call's body where
+`merge(submodel, …)` appends a fresh name, so the model has the plan, the
+coordinates and the density of the one that calls that variant, or a
+hand-written non-centred submodel.
+
+A scoped statement is written in the calling program's names, as a scoped
+replacement already was: the call's locals as author paths (`x.z`), its
+arguments as the expressions the call passes (`missing_rows`, not `rows`).
+
+Still refused: a path through a call the model does not make, an indexed
+assignment to a local nothing declares (`x.c[1] = 2`), a pin of a local that
+does not exist, and a new local named like an argument of the submodel. A
+misspelled local in a scoped replacement (`z.w.tua ~ …`) now declares `tua`
+beside `tau` instead of failing, as a misspelled name at model scope does.
+
 ## 0.1.275
 
 A dotted sum or product of three or more operands, `.+(a, b, c)` or
