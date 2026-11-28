@@ -16,6 +16,23 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.1.277
+
+A multivariate slice declaration (`eachrow(B[a, b]) .~ D`,
+`eachcol(B[a, b]) .~ D` or the one vector `b[a] ~ D`) now reads its axes as
+an elementwise declaration `B[a, b] .~ D.(…)` does. The level source of a
+`levels(g)` or `1:length(levels(g)) - k` axis may be a definition computed
+from data at bind, such as `gg = vcat(g1, g2)` or a table with one entry per
+group, and an axis may be such a definition itself (`eachrow(B[lv, 1:K])`).
+Before, a slice axis accepted only a data column there. A correlated block
+over a level table the model computes then failed to lower with
+"`levels(gg)` needs a data grouping column", at model scope and when the
+table reached a submodel as an argument, while the elementwise declaration
+on the same axis lowered. Coordinates and densities are those of the same
+declaration over a data column with the same levels. A level source that
+reads a parameter is still refused, now with the elementwise declaration's
+message ("gg must be data").
+
 ## 0.1.276
 
 A dotted `@plate` observation whose argument gathers a model value at the
