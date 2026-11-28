@@ -4094,7 +4094,8 @@ function _partition_statements(ast::Expr, data::Set{Symbol};
                     nothing, nothing, pdims, :per_level))
                 continue
             end
-            sl = _array_slices_lhs(st.args[2], st.args[3], bc, tilde, data)
+            sl = _array_slices_lhs(st.args[2], st.args[3], bc, tilde, data,
+                valueaxisnames)
             if sl !== nothing
                 rlhs, rdims, slices = sl
                 _claim!(seen, seelines, rlhs, line)
@@ -6824,10 +6825,12 @@ end
 # as a scalar (Distributions.jl), so every slice is one draw of the
 # multivariate `D` — and `b[ax] ~ D` with a multivariate normal `D` (the
 # vector `b` one draw). The axes are the array axis forms (`1:K`,
-# `levels(g)`, `axes(M, d)`). Returns `(name, dims, slices)` with
-# `slices` one of `:rows`, `:cols`, `:vector`, or `nothing` (not a slice
-# declaration).
-function _array_slices_lhs(lhs, rhs, bc::Bool, tilde, data::Set{Symbol})
+# `levels(g)`, `axes(M, d)`), resolved as `_array_sample_lhs` resolves them:
+# `detnames` are the definitions an axis may name as its level source.
+# Returns `(name, dims, slices)` with `slices` one of `:rows`, `:cols`,
+# `:vector`, or `nothing` (not a slice declaration).
+function _array_slices_lhs(lhs, rhs, bc::Bool, tilde, data::Set{Symbol},
+        detnames::Set{Symbol} = Set{Symbol}())
     if lhs isa Expr && lhs.head === :call && length(lhs.args) >= 1 &&
             lhs.args[1] in (:eachrow, :eachcol)
         it = lhs.args[1]
@@ -6841,7 +6844,7 @@ function _array_slices_lhs(lhs, rhs, bc::Bool, tilde, data::Set{Symbol})
             "slice declaration declares a parameter array")
         bc || _sfail("`$(repr(lhs))` broadcasts over the slices — use " *
             "`.~`, not $tilde (`$(repr(lhs)) .~ MvNormalCholesky(mu, F)`)")
-        return target, Any[_array_axis(target, a, data)
+        return target, Any[_array_axis(target, a, data, detnames)
             for a in lhs.args[2].args[2:3]], it === :eachrow ? :rows : :cols
     end
     # `b[ax] ~ MvNormal(...)`: one draw of a multivariate normal.
@@ -6855,7 +6858,7 @@ function _array_slices_lhs(lhs, rhs, bc::Bool, tilde, data::Set{Symbol})
         "(`eachrow($(repr(lhs))) .~ $head(...)` or `eachcol(...)`)")
     bc && _sfail("`$(repr(lhs))` is one draw of the multivariate `$head` " *
         "— use `~`, not `.~` (`.~` would draw every element separately)")
-    return target, Any[_array_axis(target, lhs.args[2], data)], :vector
+    return target, Any[_array_axis(target, lhs.args[2], data, detnames)], :vector
 end
 
 function _array_axis(target::Symbol, a, data::Set{Symbol},

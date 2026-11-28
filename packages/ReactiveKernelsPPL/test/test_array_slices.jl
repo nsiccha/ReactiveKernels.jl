@@ -22,9 +22,9 @@ end
 
 const _SL_K = [1, 2, 3, 1, 2, 3, 1, 2]
 
-function _sl_check(ast, refprior)
-    data = Dict{Symbol,ColumnData}(:y => _av_y(), :k => _SL_K)
-    bound = bind_data(lower_rkppl(ast, (:y, :k); mod = SliceModels, conditioned = (:y, :k)), data)
+function _sl_check(ast, refprior; mod = SliceModels, k = _SL_K)
+    data = Dict{Symbol,ColumnData}(:y => _av_y(), :k => k)
+    bound = bind_data(lower_rkppl(ast, (:y, :k); mod, conditioned = (:y, :k)), data)
     built = build_kernel(bound)
     u = _av_point(built.layout.total)
     nt = constrain(built.layout, u)
@@ -297,6 +297,135 @@ end
         B, zeros(2), [1.0 2.0; 2.0 1.0])
 end
 
+# A slice axis enumerates the levels of data or of a definition computed from
+# data at bind, as an elementwise array's axis does. `_sl_level_table` is such
+# a definition: one entry per group, a table of its own length beside the
+# observations. The labels below are not their own positions.
+const _SL_LABELS = [30, 10, 20, 30, 10, 20, 30, 10]
+_sl_level_table(k) = sort(unique(k))
+_sl_positions(k, table) = Int[findfirst(==(v), sort(unique(table))) for v in k]
+
+# Correlated rows declared in a submodel that takes its level source as an
+# argument: by position and by label.
+@rkppl _sl_correlated_rows(g, K, eta) = begin
+    sd[1:K] .~ Exponential.(1)
+    L ~ LKJCholesky(K, eta)
+    eachrow(b[1:length(levels(g)), 1:K]) .~ MvNormalCholesky(zeros(K), sd .* L)
+    return b
+end
+@rkppl _sl_correlated_rows_by_label(g, K, eta) = begin
+    sd[1:K] .~ Exponential.(1)
+    L ~ LKJCholesky(K, eta)
+    eachrow(b[levels(g), 1:K]) .~ MvNormalCholesky(zeros(K), sd .* L)
+    return b
+end
+
+@testset "array slices: axes over a definition computed from data" begin
+    pos = _sl_positions(_SL_LABELS, _SL_LABELS)
+    check(ast, refprior) = _sl_check(ast, refprior; mod = @__MODULE__, k = _SL_LABELS)
+    likelihood(r) = _av_node(r.built, r.bound, :likelihood, r.u)
+    # The same declaration over the data column itself: its coordinates and
+    # posterior are the definition's.
+    function same_as_column(r, column)
+        @test coordinate_names(r.built.layout) == coordinate_names(column.built.layout)
+        @test _av_node(r.built, r.bound, :posterior, r.u) ≈
+            _av_node(column.built, column.bound, :posterior, column.u) rtol = 1e-12
+    end
+    rows(B, nt) = sum(logpdf(MvNormal(zeros(3), _sl_cov(nt)), B[j, :]) for j in 1:3)
+
+    @testset "rows, $(repr(axis(:kk)))" for (axis, index) in (
+            (g -> :(levels($g)), :k),
+            (g -> :(1:length(levels($g))), :p))
+        program(g) = :(begin
+            s ~ Exponential(1)
+            L ~ LKJCholesky(3, 2.0)
+            sd[1:3] .~ Exponential.(1)
+            F = sd .* L
+            kk = _sl_level_table(k)
+            p = _sl_positions(k, kk)
+            eachrow(B[$(axis(g)), 1:3]) .~ MvNormalCholesky(zeros(3), F)
+            y .~ Normal.(B[$index, 1] .+ B[$index, 3], s)
+        end)
+        r = check(program(:kk), nt -> _sl_base(nt) + rows(nt.B, nt))
+        @test size(r.nt.B) == (3, 3)
+        @test likelihood(r) ≈ sum(logpdf.(
+            Normal.(r.nt.B[pos, 1] .+ r.nt.B[pos, 3], r.nt.s), _av_y()))
+        same_as_column(r, check(program(:k), nt -> _sl_base(nt) + rows(nt.B, nt)))
+    end
+
+    # The definition itself as the axis: its entries are the labels, in its
+    # own order.
+    @testset "rows, the definition as the axis" begin
+        r = check(:(begin
+            s ~ Exponential(1)
+            L ~ LKJCholesky(3, 2.0)
+            sd[1:3] .~ Exponential.(1)
+            F = sd .* L
+            kk = _sl_level_table(k)
+            eachrow(B[kk, 1:3]) .~ MvNormalCholesky(zeros(3), F)
+            y .~ Normal.(B[k, 1] .+ B[k, 3], s)
+        end), nt -> _sl_base(nt) + rows(nt.B, nt))
+        @test size(r.nt.B) == (3, 3)
+        @test likelihood(r) ≈ sum(logpdf.(
+            Normal.(r.nt.B[pos, 1] .+ r.nt.B[pos, 3], r.nt.s), _av_y()))
+    end
+
+    @testset "columns" begin
+        program(g) = :(begin
+            s ~ Exponential(1)
+            L ~ LKJCholesky(3, 2.0)
+            sd[1:3] .~ Exponential.(1)
+            F = sd .* L
+            kk = _sl_level_table(k)
+            eachcol(B[1:3, levels($g)]) .~ MvNormalCholesky(zeros(3), F)
+            y .~ Normal.(B[1, k] .+ B[3, k], s)
+        end)
+        cols(nt) = sum(logpdf(MvNormal(zeros(3), _sl_cov(nt)), nt.B[:, j]) for j in 1:3)
+        r = check(program(:kk), nt -> _sl_base(nt) + cols(nt))
+        @test likelihood(r) ≈ sum(logpdf.(
+            Normal.(r.nt.B[1, pos] .+ r.nt.B[3, pos], r.nt.s), _av_y()))
+        same_as_column(r, check(program(:k), nt -> _sl_base(nt) + cols(nt)))
+    end
+
+    @testset "one vector" begin
+        program(g) = :(begin
+            s ~ Exponential(1)
+            L ~ LKJCholesky(3, 2.0)
+            sd[1:3] .~ Exponential.(1)
+            F = sd .* L
+            S = F * F'
+            kk = _sl_level_table(k)
+            b[levels($g)] ~ MvNormal([0.5, 0.0, -0.5], S)
+            y .~ Normal.(b[k], s)
+        end)
+        vector(nt) = logpdf(MvNormal([0.5, 0.0, -0.5], Symmetric(_sl_cov(nt))), nt.b)
+        r = check(program(:kk), nt -> _sl_base(nt) + vector(nt))
+        @test likelihood(r) ≈ sum(logpdf.(Normal.(r.nt.b[pos], r.nt.s), _av_y()))
+        same_as_column(r, check(program(:k), nt -> _sl_base(nt) + vector(nt)))
+    end
+
+    # The level source reaches the declaration as a submodel argument: a
+    # correlated block over a table of fitted levels.
+    @testset "submodel argument, $law" for (law, index) in (
+            (:_sl_correlated_rows, :p), (:_sl_correlated_rows_by_label, :k))
+        program(g) = :(begin
+            s ~ Exponential(1)
+            kk = _sl_level_table(k)
+            p = _sl_positions(k, kk)
+            d ~ $law($g, 3, 2.0)
+            y .~ Normal.(d[$index, 1] .+ d[$index, 3], s)
+        end)
+        prior(nt) = logpdf(Exponential(1), nt.s) +
+            logpdf(LKJCholesky(3, 2.0), Cholesky(LowerTriangular(nt.d.L))) +
+            sum(logpdf.(Exponential(1), nt.d.sd)) + rows(nt.d.b, nt.d)
+        r = check(program(:kk), prior)
+        @test size(r.nt.d.b) == (3, 3)
+        @test likelihood(r) ≈ sum(logpdf.(
+            Normal.(r.nt.d.b[pos, 1] .+ r.nt.d.b[pos, 3], r.nt.s), _av_y()))
+        same_as_column(r, check(program(:k), prior))
+    end
+end
+
 # The call throws a `T` whose message names `needle` (so a refusal test
 # cannot pass on an unrelated failure).
 function _sl_refuses(T, f, needle)
@@ -376,6 +505,16 @@ end
         b[1:2] .~ MvNormalCholesky(zeros(2), L)
         y .~ Normal.(b[k], s)
     end)), "is one draw of the multivariate `MvNormalCholesky`")
+    # refused: an axis enumerates levels known at bind, from data or from a
+    # definition computed from data only (rkppl-use §3, "Sized by data");
+    # this level source reads the parameter `s`.
+    _sl_refuses(SurfaceLoweringError, () -> lowerm(:(begin
+        s ~ Exponential(1)
+        L ~ LKJCholesky(2, 2.0)
+        kk = k .* s
+        eachrow(B[levels(kk), 1:2]) .~ MvNormalCholesky(zeros(2), L)
+        y .~ Normal.(B[k, 1], s)
+    end)), "kk must be data")
     # A concentration must be positive.
     _sl_refuses(ContractValidationError, () -> bindm(prog(:(eachrow(B[levels(k),
         1:2]) .~ Dirichlet([1.0, -1.0])))),
