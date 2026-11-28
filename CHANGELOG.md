@@ -16,7 +16,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.1.422
+## 0.1.423
 
 - When several requested outputs share only supplied inputs, the planner
   searches their independent recipe graphs separately. Preparing a density
@@ -54,14 +54,6 @@ are recorded in the git history only.
   refused (`inactive HAVE port … is transitively downstream of active
   port …`). A parameter beside its own logarithm is still refused, because
   either determines the other.
-- A Hessian-vector product or third-order derivative of a kernel whose summed
-  plate takes the generated one-pass reverse no longer writes outside its
-  buffers. Before, the first in-place product (`ad_gradient_and_hvp!`) after
-  `prepare_ad_hvp` wrote the tangents of the plate's tape past the end of an
-  empty vector, and the process could abort later with `GC error (probable
-  corruption)` or a segmentation fault. Each such product now allocates that
-  tape (two small allocations more per call); a gradient still allocates
-  none.
 - A function can declare the part of its work that only some of its arguments
   decide, through a method of the internal `ReactiveKernels._rk_shared_part`;
   the laws that standardize by a log scale declare their reciprocal scale
@@ -191,6 +183,33 @@ are recorded in the git history only.
   cell's call in every row: a Student-t plate over a shared log scale had
   nine `vzeroupper` at the heads of its row loops, and has none. A plate
   whose cells are vector code keeps its exponentials inline.
+
+## 0.1.422
+
+A Hessian-vector product through a generated plate reverse no longer writes
+past the end of a vector. With the generated summed-plate reverse on
+(`with_plate_reverse`, preference `plate_reverse = "on"`), a non-allocating
+kernel keeps the one-pass tape of each plate rule in a slot of its
+preparation's cache table and reuses the vector at the next call when its
+length fits. `prepare_ad_hvp`, a third-order operator and every operator of a
+`SecondOrder` backend differentiate that rule with a second pass, which zeroes
+and fills its own shadow of the tape over the same length.
+DifferentiationInterface's Enzyme extension makes that shadow once per backend
+preparation, while the slot is empty, and a Hessian-vector operator holds two
+preparations: one for `ad_hvp` and `ad_gradient_and_hvp`, one for the in-place
+`ad_hvp!` and `ad_gradient_and_hvp!`. A tape that a call through one of them
+left in the slot was reused by a call through the other, whose shadow vector
+still had no elements, and that call wrote one number per tape entry past its
+end, into the next object on the heap. No bounds check sees such a write. The
+process then died at a later allocation or collection (`GC error (probable
+corruption)`, a segmentation fault in the collector, or a segmentation fault
+while a `TypeError` raised by `new` was printed), or went on with a damaged
+object.
+
+These operators now allocate the tape at every call, and the outer pass
+allocates its shadow beside it with the same length: two small vectors more
+per product for each plate rule. Gradients, pullbacks and pushforwards of a
+first-order backend keep their tape between calls as before.
 
 ## 0.1.421
 
