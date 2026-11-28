@@ -507,6 +507,12 @@ end
         @test derived((:mu, :mu_complement, :precision), shapes[1])(0.25, 0.75, 4.0) == 1.0
         @test derived((:mu, :mu_complement, :precision), shapes[2])(1.0, 4.0e-18, 4.0) == 1.6e-17
         @test derived((:mu, :precision), shapes[2])(0.25, 4.0) == 3.0
+        # The log odds, which the density reads, are the difference of the two
+        # logarithms for a mean bound with its complement: 40 where the mean
+        # has rounded to one. The mean alone has lost them there.
+        @test derived((:mu, :mu_complement, :precision), :logit_mu)(1.0, exp(-40.0), 4.0) ≈ 40.0 rtol = 1e-15
+        @test derived((:mu, :mu_complement, :precision), :logit_mu)(0.25, 0.75, 4.0) ≈ log(1 / 3) rtol = 1e-15
+        @test derived((:mu, :precision), :logit_mu)(1.0, 4.0) == Inf
     end
 
     # The count laws had a link-space density before any other law, and the

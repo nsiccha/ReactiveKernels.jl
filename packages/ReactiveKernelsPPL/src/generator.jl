@@ -3328,11 +3328,15 @@ function _mixture_component_lpdf(f::LikelihoodFamily, r::LikelihoodSpec,
     aux = f === GammaLogFam ? :shape : f === BetaLogitFam ? :precision : :phi
     aux_port, aux_value = _scale_coordinate!(pre, r, plan, law, aux, r.mixture_scales[k], klab)
     sv = _thread_ref!(inputs, aux_value)
-    dist = _law_object(law, port => v, aux_port => sv)
+    complement = f === BetaLogitFam && port === parameter ?
+        _unit_complement!(pre, inputs, law, parameter, value, klab) : nothing
+    dist = complement === nothing ? _law_object(law, port => v, aux_port => sv) :
+        _law_object(law, port => v, complement, aux_port => sv)
     cell = :($dist.logpdf($yv))
     aux_valid = aux_port === aux ? :($sv > 0) : :($sv > -Inf)
     lower = port === parameter ? 0.0 : -Inf
-    valid = f === BetaLogitFam ? (port === parameter ? :(0 < $v && $v < 1) : :(isfinite($v))) :
+    valid = f === BetaLogitFam ? (port !== parameter ? :(isfinite($v)) :
+            complement === nothing ? :(0 < $v && $v < 1) : :(0 < $v && 0 < $(last(complement)))) :
         f === NegativeBinomial2Fam ? :($v >= $lower) : :($v > $lower)
     return :($aux_valid && $valid ? $cell : -Inf)
 end
@@ -3456,6 +3460,26 @@ end
 
 _law_object(law, bindings::Pair...) =
     Expr(:call, law, Expr(:parameters, (Expr(:kw, name, value) for (name, value) in bindings)...))
+
+# A parameter of the unit interval that reaches a cell as a value has rounded
+# away its complement before the cell reads it: from a logit of about 37 a
+# mean is exactly 1 and `1 - mean` is 0, and no formula inside the law brings
+# it back. A law with a port for the complement (`<parameter>_complement`, as
+# the Beta laws have for their mean) is therefore bound with both. The
+# complement is a statement over the parameter's own node before the plate,
+# where ReactiveKernels' stable rewrites compute `1 .- logistic.(eta)` from
+# `eta`; a parameter that is not written through such a link gets the plain
+# difference. Returns the binding `port => cell value`, or `nothing` for a law
+# without that port.
+function _unit_complement!(pre, inputs, law, parameter, node, label)
+    graph = law isa GlobalRef ? getglobal(law.mod, law.name) : getglobal(DistributionKernelSources, law)
+    port = Symbol(parameter, :_complement)
+    haskey(ReactiveKernels.kernel_spec(graph).ports, port) || return nothing
+    node isa Symbol || return port => 1 - Float64(node)
+    name = Symbol(:_ppl_complement_, label)
+    push!(pre, :($name = 1 .- $node))
+    return port => _thread_ref!(inputs, name)
+end
 
 # A predictor that is one value for every row, by its value and not by how it
 # is written: every summand is a proven scalar (`_predictor_value_type`): a
@@ -3695,12 +3719,19 @@ function _law_plate_stmts(r, plan, node, pw, law, parameter, auxiliary=nothing;
     port, input = _response_coordinate!(pre, r, plan, law, parameter)
     value = _thread_ref!(inputs, input)
     bindings = Pair[port => value]
+    # A unit-interval parameter that arrives as a value travels with its
+    # complement, and both must be positive (`_unit_complement!`).
+    complement = domain === :open_unit && port === parameter ?
+        _unit_complement!(pre, inputs, law, parameter, input, r.label) : nothing
+    complement === nothing || push!(bindings, complement)
     converted = Dict{Symbol,Any}()
     statements = Expr[]
     alternative = _converted_response!(pre, inputs, r, plan, port, parameter, domain)
     alternative === nothing || (converted[port] = alternative)
     valid = if domain === :open_unit
-        port === parameter ? :((0 < $value) & ($value < 1)) : :(isfinite($value))
+        port !== parameter ? :(isfinite($value)) :
+            complement === nothing ? :((0 < $value) & ($value < 1)) :
+            :((0 < $value) & (0 < $(last(complement))))
     else
         lower = port === parameter ? 0.0 : -Inf
         :($value > $lower)

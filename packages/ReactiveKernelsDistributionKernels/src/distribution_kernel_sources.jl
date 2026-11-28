@@ -1289,6 +1289,11 @@ import LogExpFunctions
     precision::Float64 = a + b
     mu::Float64 = a / precision
     logit_mu::Float64 = log(a) - log(b)
+    # A caller that holds the mean as a value holds its complement beside it
+    # (`mu_complement`, formed where the mean was) and binds both: the log
+    # odds are the difference of their logarithms. From the mean alone they
+    # are `logit(mu)`, infinite once the mean has rounded to one.
+    logit_mu::Float64 = log(mu) - log(mu_complement)
     # The log odds state the mean and its complement (`_logit_mean`). The
     # `logistic` recipe names the link (`kernel_input_port`); a derivation
     # takes the one before it. Only the log odds supply the complement:
@@ -1585,6 +1590,8 @@ import LogExpFunctions
     precision::Float64 = alpha + beta
     mu::Float64 = alpha / precision
     logit_mu::Float64 = log(alpha) - log(beta)
+    # The log odds from a mean bound with its complement, as in `beta`.
+    logit_mu::Float64 = log(mu) - log(mu_complement)
     # The mean and its complement from the log odds, as in `beta`.
     mu::Float64 = _logit_mean(logit_mu)
     mu::Float64 = LogExpFunctions.logistic(logit_mu)

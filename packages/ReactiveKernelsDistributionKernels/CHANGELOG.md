@@ -12,7 +12,10 @@ Requires ReactiveKernels 0.1.410.
   `mu_complement`, the complement of the mean as the log odds supply it;
   `bernoulli` and `binomial` `cloglog`. `beta` and `beta_binomial` derive the
   mean, its complement and both shapes from the log odds without subtracting
-  rounded values. No port or endpoint is removed.
+  rounded values. Bound with `mu` and `mu_complement` together, they take the
+  log odds as `log(mu) - log(mu_complement)`, which is finite where the mean
+  has rounded to one; from `mu` alone the log odds are `logit(mu)`, as before.
+  No port or endpoint is removed.
 - A location-scale law given `log_scale` standardizes as `(x - location) *
   exp(-log_scale)` and no longer computes `scale`; values can differ from the
   division in the last places, and a log scale whose exponential overflows or

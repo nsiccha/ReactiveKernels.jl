@@ -51,6 +51,14 @@ Requires ReactiveKernels 0.1.410 and ReactiveKernelsDistributionKernels
   with the mean converted by value, the log density of
   `BetaLogit.(eta, kappa)` was 1e-3 off at a logit of 36 and its derivative
   with respect to the logit 4.5 %.
+- A Beta or beta-binomial mean that reaches the law as a value, as in
+  `m = logistic.(eta)` followed by `prop .~ Beta.(m .* kappa, (1 .- m) .* kappa)`,
+  is bound with its complement `1 .- m`. The complement is a statement before
+  the plate, where ReactiveKernels' stable rewrites compute
+  `1 .- logistic.(eta)` from `eta`, and the law takes the log odds from the
+  two. The density and its derivative hold in the tails as they did when the
+  model's two shapes reached the law. Valid means are those with a positive
+  mean and a positive complement.
 - A definition the model names and a law reads through its inverse link runs
   the program of the link written in the slot, in every slot. Beside a law's
   first slot the definition is split as its author could have written it:
