@@ -8712,6 +8712,10 @@ function _jax_recipe(ctx::_JaxContext, p::Plan, recipe::Recipe, op::_KernelSourc
     end
     # A partitioned plate's decided branches take their arm before rewriting.
     recipe = _jax_lane_pruned(recipe)
+    # Row products with table rows gathered by a prepared index read each
+    # table row once per group of rows (`jax_grouped_rowdot.jl`).
+    grouped = _jax_grouped_rowdot(ctx, p, recipe, inputs)
+    grouped === nothing || return _jax_split_outputs(ctx, recipe, grouped)
     stable = _jax_stable_rewrite(ctx, p, recipe, inputs)
     # A recipe's whole source is bound to its one output's name.
     target = length(recipe.outputs) == 1 ? (out = only(recipe.outputs);
@@ -10418,6 +10422,7 @@ function _jax_module_text(plans, types, constants, docstring::String, prepare;
                                       [mod.helpers; bodies])
     if host
         header = rstrip(_JAX_HOST_HEADER) * "\n" * header
+        haskey(mod.helper_names, (:helper, "PreparedData")) && (header = "import collections.abc\n" * header)
         any(b -> occursin("scipy.linalg.", b), [mod.helpers; bodies]) &&
             (header = "import scipy.linalg\n" * header)
     end
@@ -10624,7 +10629,7 @@ function _jax_prepared_functions!(mod::_JaxModule, bodies, functions, plans, typ
             push!(pending, key)
         end
     end
-    bounds = filter(b -> b[2] ∉ (:broadcast_total, :ragged_counts, :scan_index_bound, :scan_rows, :row_layout, :sign_groups, :match_count, :padded_map_rows, :subject_scan, :record_rows, :requested_rows) ||
+    bounds = filter(b -> b[2] ∉ (:broadcast_total, :ragged_counts, :scan_index_bound, :scan_rows, :row_layout, :sign_groups, :row_groups, :match_count, :padded_map_rows, :subject_scan, :record_rows, :requested_rows) ||
                          b[1] in used_inputs, all_bounds)
     if !isempty(bounds)
         bodies[prepare_body] = join(_jax_prepare_bounds_lines(mod, prepare_lines, bounds), "\n")
@@ -10635,6 +10640,7 @@ function _jax_prepared_functions!(mod::_JaxModule, bodies, functions, plans, typ
         append!(prepared_names, (name for (name, _, _) in bounds))
         prepared_types = Any[prepared_types; types]
     end
+    bodies[prepare_body] = _jax_packed_return(mod, bodies[prepare_body])
     meta = (INPUTS = Tuple(first(io) for io in functions[2].inputs),
             PREPARED = [n => _jax_input_metadata(T)
                         for (n, T) in zip(prepared_names, prepared_types)])
