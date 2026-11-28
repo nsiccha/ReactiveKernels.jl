@@ -81,7 +81,8 @@
 # fallbacks spell exactly the authored composition, so a type without a stable
 # method (a matrix, an interval, a custom number) runs the literal program.
 
-const _RwExp = Union{typeof(exp),typeof(_native_exp),typeof(_native_scalar_exp)}
+const _RwExp = Union{typeof(exp),typeof(_native_exp),typeof(_native_scalar_exp),
+    typeof(_plate_invariant_exp)}
 const _RwNonNegative = Union{_RwExp,typeof(abs),typeof(abs2),
                              typeof(LogExpFunctions.logistic)}
 

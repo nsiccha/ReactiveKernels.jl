@@ -183,6 +183,14 @@ are recorded in the git history only.
   value (`!positive`) and a value some batched argument decides keep their
   branch in every cell. In an ordinary plate, a shared multiplication such
   as `2s` before the condition can be computed before the selected traversal.
+- A summed plate whose cells run one at a time, because a cell calls a
+  function the compiler does not inline, calls the exponentials among its
+  invariants (the statements it runs once, above the row loop) and no longer
+  compiles them inline. A call then stands before the row loop, where the
+  compiler clears wide-register state once. Without one it did so before the
+  cell's call in every row: a Student-t plate over a shared log scale had
+  nine `vzeroupper` at the heads of its row loops, and has none. A plate
+  whose cells are vector code keeps its exponentials inline.
 
 ## 0.1.421
 

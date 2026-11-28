@@ -4884,6 +4884,23 @@ Base.@nospecializeinfer function _plate_cell_types!(
     (; op_offset, scan_offsets, plate_type_exprs, nested, lane_arms)
 end
 
+# Whether `ex` calls the inlined scalar exponential (`_native_exp` of a float),
+# and the same statements with those calls made out of line.
+_plate_inline_exp_callee(callee) =
+    callee === _native_exp || callee === _native_scalar_exp ||
+    callee isa GlobalRef && callee.mod === (@__MODULE__) &&
+    (callee.name === :_native_exp || callee.name === :_native_scalar_exp)
+_plate_holds_inline_exp(ex) = ex isa Expr &&
+    (ex.head === :call && !isempty(ex.args) && _plate_inline_exp_callee(ex.args[1]) ||
+     any(_plate_holds_inline_exp, ex.args))
+function _plate_invariant_exp_calls!(ex)
+    ex isa Expr || return ex
+    ex.head === :call && !isempty(ex.args) && _plate_inline_exp_callee(ex.args[1]) &&
+        (ex.args[1] = GlobalRef(@__MODULE__, :_plate_invariant_exp))
+    foreach(_plate_invariant_exp_calls!, ex.args)
+    ex
+end
+
 Base.@nospecializeinfer function _lower_authored_plate_loop_native!(
         body, inner::Plan, @nospecialize(inner_kernel), @nospecialize(atomic),
         @nospecialize(callargs), @nospecialize(callvalues), raw_arguments,
@@ -5257,6 +5274,13 @@ Base.@nospecializeinfer function _lower_authored_plate_loop_native!(
         vector_body = vector_cells ? _vector_softplus_calls(loopbody, table_function) : loopbody
         cell_statements = vector_body !== loopbody && _vector_safe_cell(vector_body, table_function) ?
             vector_body : loopbody
+        # Where the cells run one at a time, the exponentials among the
+        # invariants are called and not inlined, so that a call stands before
+        # the row loop (`_plate_invariant_exp`). A vector loop keeps them
+        # inline: it calls nothing, and the call would only cost.
+        cell_statements === loopbody && _plate_holds_inline_exp(invariants) &&
+            !(vector_cells && _vector_safe_cell(loopbody, table_function)) &&
+            _plate_invariant_exp_calls!(invariants)
         simd_body = Expr(:block,
             Expr(:(=), index, Expr(:call, GlobalRef(Base, :CartesianIndex), linear)),
             cell_statements.args...)
