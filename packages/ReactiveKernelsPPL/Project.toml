@@ -72,7 +72,7 @@ PrecompileTools = "1.2"
 # another binding of one build reuses its preparation (0.1.323). A cell
 # pullback accumulates into a shared fixed-size immutable array (0.1.350).
 # A JAX partition can prepare the row coordinates used across station draws.
-ReactiveKernels = "0.1.409"
+ReactiveKernels = "0.1.410"
 ReactiveKernelsDistributionKernels = "0.1.18"
 SpecialFunctions = "2"
 StaticArrays = "1"
