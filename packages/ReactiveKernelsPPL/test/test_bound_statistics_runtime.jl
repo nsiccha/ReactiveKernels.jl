@@ -244,11 +244,13 @@ end
             # prepared program actually reads the fit when QR wins.
             @test occursin("ReactiveKernels._ls_rss(", string(code_expr(k))) == statistics
         end
-        # Rows that repeat are grouped in either program: in the plan without
-        # the rewrite, and in the authored arm beside the statistics.
+        # Rows that repeat are grouped in the plan without the rewrite, and in
+        # a program that keeps its rows. Where the statistics replace the rows
+        # at the binding, the rows run only where the fit is refused and stay
+        # as written: no row counts are bound for them.
         grouped(q) = [length(c) for c in q.constants if c isa Vector{Int}]
         @test grouped(literal) == (distinct < n ? [distinct] : Int[])
-        @test grouped(k) == grouped(literal)
+        @test grouped(k) == (statistics ? Int[] : grouped(literal))
         # Where the rows cost less, the program is the one without the rewrite.
         statistics || @test shape(k) == shape(literal)
         residual = y .- a .- b .* x
