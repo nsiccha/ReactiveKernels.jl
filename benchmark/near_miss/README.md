@@ -581,3 +581,117 @@ execution. The Enzyme candidate `2a6403f1` returned the analytic derivative
 of the complex pivot on both paths.
 The [backend-only reproducer](../repro_enzyme_hermitian_cholesky.jl) includes
 the analytic pivot derivative.
+
+## Spellings of two native fast paths in the core package
+
+`core_spellings.jl` times sibling spellings of fast paths the core package
+admits, without the model package: whether the prepared program holds the
+fast path's helper, the time of one call and the bytes it allocates. The
+columns are `main` at `48106ad6a` (the source of both paths is the same at
+`3c165e804`, where the change starts) and the change that widened both
+admissions. Each tree ran in its own Julia 1.10.12 process, both at once on
+gordito at a load of 43 to 54 on 32 threads; times are microseconds of the
+measuring thread's CPU time, fastest batch of about 5 ms.
+
+The vector logarithm of a summed plate (0.1.373), 4,096 cells:
+
+| Argument of the logarithm | Before | After |
+| --- | ---: | ---: |
+| `(exp(v) + exp(-v)) + exp(2v)` | 17.8 | 17.9 |
+| `exp(v) + (exp(-v) + exp(2v))` | 17.6 | 16.2 |
+| `exp(v) + exp(-v) + exp(2v)` | 49.4 | 17.6 |
+| five terms in one `+` call | 59.9 | 25.5 |
+| `0.3 * exp(v) + 0.7 * exp(-v)` | 30.9 | 13.1 |
+| `exp(v) * 2 + 0.5 * (exp(-v) + exp(2v))` | 37.4 | 17.2 |
+| `1.5 * exp(v) + -0.25 * exp(-v)` | 41.8 | 43.4 |
+
+Julia reads `a + b + c` as one three-argument call, which the pass did not
+take as a sum. The last row keeps the written logarithm on purpose: with a
+negative factor the argument can be negative, where Base raises a
+`DomainError` and the vector logarithm does not.
+
+The fused gathered row sum of a position batch (`rows = W[index, :]` read once
+by `vec(sum(X .* rows; dims=2))`), 2,000 rows by 6 columns at 16 positions
+unless said otherwise; bytes per call in parentheses:
+
+| Index | Before | After |
+| --- | ---: | ---: |
+| `Vector{Int}` | 73.6 (64) | 74.3 (64) |
+| `Vector{Int32}` | 764.7 (3,334,208) | 82.1 (64) |
+| `Vector{UInt16}` | 600.6 (3,334,208) | 75.5 (64) |
+| view of a `Vector{Int}` | 669.0 (3,334,272) | 75.4 (128) |
+| range `1:1:50`, 50 rows | 34.3 (92,512) | 2.2 (96) |
+
+Before the change every index type but `Vector{Int}` left the fused reader
+for the literal operations at each position, which cost more than not fusing
+at all: the same statements with the product on a line of its own took 283 to
+354 µs and 260,672 bytes for each of these index types.
+
+The same computation written in other statements (0.1.413), with a
+`Vector{Int}` index unless said otherwise; each tree in a process of its own,
+microseconds of CPU time per call with bytes in parentheses, a shared host at
+a load of 47 to 51:
+
+| Statements | Before | After |
+| --- | ---: | ---: |
+| `value = vec(sum(X .* rows; dims=2))` | 74.9 (64) | 74.7 (64) |
+| `scaled = X .* rows`, then `value = vec(sum(scaled; dims=2))` | 201.5 (260,672) | 79.6 (64) |
+| `value = dropdims(sum(X .* rows; dims=2); dims=2)` | 259.8 (260,672) | 77.6 (64) |
+| the product, the sum and `dropdims` each on a line of its own | 240.1 (260,672) | 75.2 (1,344) |
+| the last one with a `Vector{Int32}` index | 238.5 (260,672) | 75.6 (1,344) |
+| the last one with the range `1:1:50`, 50 rows | 23.6 (10,592) | 2.7 (1,376) |
+
+The fusion had matched two adjacent statements. It now follows the values:
+gathered rows whose only use is an elementwise product with one other array,
+whose only use is a sum over the second dimension. A flattening on a line of
+its own stays a statement and wraps each position's sum, which is the 1,280
+bytes of the last three rows. An intermediate with a declared type, a
+requested one and one with a second reader keep the statements as written.
+
+Still missed: beside the vector softplus of 0.1.372, `0.5 * z^2` and
+`log1p(exp(v))` keep the loop scalar (48 to 51 µs against 10 µs for
+`0.5 * abs2(z)` with `log1pexp(v)`).
+
+## Which plates the generated reverse takes
+
+`plate_reverse_shapes.jl` prepares ten model shapes at 60 and 2,000 rows with
+the opt-in generated reverse of summed plates on and off
+(`with_plate_reverse`), both from one plan in one process, and times the two
+gradients in alternating rounds. It prints the lengths of the one-pass tapes
+the preparation owns (none: every plate runs inline, as with the generated
+reverse off) and the gradient time on divided by off.
+
+The generated reverse lets a plate take its one pass below 128 cells, with a
+buffer per row or with scalar cotangents only, when a cell holds work that
+its value and its slope share. The test for that work named `exp`; a native
+program has called the exponential of a number `_native_scalar_exp` since
+0.1.371, so no cell met it. 0.1.416 asks the predicate that knows every name
+of the exponential. Before: `main` `48106ad6a`, one process. After: the
+branch from a fresh build, two processes at once on a host at a load of 62 to
+85, both readings given.
+
+| Model | Rows | Tapes before | Tapes after | On / off before | On / off after |
+| --- | ---: | --- | --- | ---: | ---: |
+| `y .~ Poisson.(exp.(a .+ b .* x))` | 60 | 3 | 3, 3, 3 | 1.03 | 0.39, 0.55 |
+| the same | 2,000 | 3 | 3, 3, 3 | 0.99 | 0.35, 0.37 |
+| Poisson with a parameter per row, `exp.(a .+ sd .* z)` | 60 | none | 62, 62 | 1.01 | 0.51, 0.71 |
+| the same | 2,000 | none | 2002, 2002 | 1.00 | 0.38, 0.44 |
+| Poisson with a group effect, `sd .* z[group]`, 10 groups | 60 | 3 | 14, 14, 3 | 0.95 | 0.67, 0.79 |
+| the same, 20 groups | 2,000 | 24, 24, 3 | 24, 24, 3 | 0.34 | 0.35, 0.44 |
+
+The other seven shapes own the same tapes before and after, so their programs
+did not change: Bernoulli-logit plain (3, 3), with a parameter per row (none)
+and grouped (14 or 24, and 3); a Normal with scale `exp(ls)` plain (none) and
+grouped (3 at 60 rows; 24 and 3 at 2,000); a grouped negative binomial (62 or
+2002); a grouped Normal (none at 60 rows, 24 at 2,000). Where `main` gains
+with the generated reverse on, their readings stay near `main`'s (0.41 to 0.52
+against 0.43, 0.60 to 0.85 against 0.67 to 0.71, 0.46 against 0.41); where
+`main` reads 1.0 to 1.1 they scatter between 0.82 and 1.39, which is what two
+processes of one program give on that host. The tapes are what the probe
+shows for them. The largest absolute difference between the two gradients in
+any row is 5.5e-12; `test_plate_reverse_one_pass.jl` holds them to a relative
+1e-10.
+
+Seen on the way and not changed: the Bernoulli-logit plates take a tape and
+gain nothing (1.0 to 1.1), and a grouped Normal of 60 rows runs inline although
+its tape would be in owned storage (the 128-cell minimum).

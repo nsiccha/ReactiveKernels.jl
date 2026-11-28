@@ -2463,7 +2463,12 @@ function _jax_expr(ctx::_JaxContext, ::Val{:while}, ex)
     # every authored condition is evaluated exactly once.
     condition = _jax_bind!(ctx, :loop_test, _jax_expr(ctx, condition_ex))
     initial = [_jax_carry_value(ctx, ctx.locals[n]) for n in carried]
-    carry_code = "(" * join((v.code for v in initial), ", ") * ", " * condition.code * ")"
+    # An inactive lane enters with a false test and takes no step
+    # (`_jax_live_loop`). Its own test could otherwise hold forever there.
+    live = _jax_live_loop(ctx)
+    entry = live === nothing ? condition.code :
+        "jnp.logical_and(" * condition.code * ", jnp.any(" * live * "))"
+    carry_code = "(" * join((v.code for v in initial), ", ") * ", " * entry * ")"
     function loop_function(hint, build)
         fname = _jax_fresh(ctx, hint)
         carry = _jax_fresh(ctx, :carry)
@@ -2825,8 +2830,21 @@ function _jax_fori_call(ctx, args, carried, running; last_step = nothing)
     isnothing(running) && isnothing(last_step) && return "jax.lax.fori_loop(" * args * ")"
     _jax_helper!(ctx, "_rk_prefix_fori", _JAX_PREFIX_FORI)
     slot = isnothing(running) ? "None" : string(_jax_running_slot(carried, running))
-    "_rk_prefix_fori(" * args * ", " * slot * ", " * something(last_step, "None") * ")"
+    # The loop takes no step where its code is inactive (`_jax_live_loop`).
+    live = _jax_live_loop(ctx)
+    "_rk_prefix_fori(" * args * ", " * slot * ", " * something(last_step, "None") *
+        (live === nothing ? "" : ", " * live) * ")"
 end
+
+# The condition a loop's code runs under (a data-dependent branch arm, a
+# plate mask, a padded step), or nothing. Julia runs the loop only where it
+# holds, so elsewhere the loop's value is unused and it need not iterate.
+# Under `jax.vmap` JAX runs every arm of a branch whose condition differs
+# between lanes: without this an untaken arm's loop iterates on operands
+# it was never written for, to its own exit or its range's end (snag
+# transit-prefix-l-f232d82e: 3.3 million series steps per batched gradient
+# where the unbatched program took 165 thousand).
+_jax_live_loop(ctx::_JaxContext) = ctx.host === nothing ? _jax_active_condition(ctx) : nothing
 
 # A `for` over a range whose ends are data, `lo:hi`, taking a static number
 # of `steps` (`_jax_loop_range`): step `k` is a lazy branch, `jax.lax.cond`,
@@ -7178,8 +7196,11 @@ function _jax_scalar_jvp!(ctx, name, N, Cuts, calls; guarded = false)
         cutname, outputs = calls[mask]
         ret = Cuts[mask][3]
         indices = [i for i in 1:N if (mask >> (i - 1)) & 1 == 1]
+        tangent(i) = guarded ?
+            _jax_helper!(ctx, "_rk_cell_tangent", _JAX_CELL_TANGENT) * "(selected, tangents[" * string(i - 1) * "])" :
+            "tangents[" * string(i - 1) * "]"
         terms = ["values[" * string(findfirst(==(ret[k + 1]), outputs) - 1) *
-                 "] * tangents[" * string(i - 1) * "]" for (k, i) in enumerate(indices)]
+                 "] * " * tangent(i) for (k, i) in enumerate(indices)]
         call = guarded ? _jax_selected_cut!(ctx, cutname) * "(selected, demand, *args)" :
                          cutname * "(*primals)"
         append!(lines, ["    if mask == " * string(mask) * ":",
@@ -9253,7 +9274,10 @@ function _jax_recipe(ctx::_JaxContext, p::Plan, recipe::Recipe,
         end
         prefix, tail = get(cell_scope.prefixed_extents, extent, (0, extent))
         parts = get(ctx.mod.helper_names, (:broadcast_length, tail), nothing)
-        if ctx.mod.layout === :padded && prefix == 0
+        # The prepared rows whose broadcast gives these rows' lengths. A
+        # padded row sum's coordinates (`_jax_padded_row_key`) and a ragged
+        # row sum's proof (`_jax_ragged_counts_proof`) read them.
+        if ctx.mod.layout in (:padded, :groups) && prefix == 0
             keys = _jax_row_length_keys(ctx, something(parts, [tail]), cell_scope, cell_params, args, axes)
             if keys !== nothing
                 key = parts === nothing ? something(outer(extent), lengths) : lengths
@@ -10600,7 +10624,7 @@ function _jax_prepared_functions!(mod::_JaxModule, bodies, functions, plans, typ
             push!(pending, key)
         end
     end
-    bounds = filter(b -> b[2] ∉ (:broadcast_total, :scan_rows, :row_layout, :sign_groups, :match_count, :padded_map_rows, :subject_scan, :record_rows, :requested_rows) ||
+    bounds = filter(b -> b[2] ∉ (:broadcast_total, :ragged_counts, :scan_index_bound, :scan_rows, :row_layout, :sign_groups, :match_count, :padded_map_rows, :subject_scan, :record_rows, :requested_rows) ||
                          b[1] in used_inputs, all_bounds)
     if !isempty(bounds)
         bodies[prepare_body] = join(_jax_prepare_bounds_lines(mod, prepare_lines, bounds), "\n")

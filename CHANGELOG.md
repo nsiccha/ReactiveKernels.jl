@@ -16,7 +16,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.1.410
+## 0.1.420
 
 - When several requested outputs share only supplied inputs, the planner
   searches their independent recipe graphs separately. Preparing a density
@@ -183,6 +183,167 @@ are recorded in the git history only.
   value (`!positive`) and a value some batched argument decides keep their
   branch in every cell. In an ordinary plate, a shared multiplication such
   as `2s` before the condition can be computed before the selected traversal.
+
+## 0.1.419
+
+A plate cell that passes a gather of a computed value to a called submodel
+(`y[g] ~ ar1(mu[rows[g]], sigma, phi)`, the cell BRM emits for `AR1Normal`)
+reads that value at the cell's rows also when it is computed through a matrix
+product (`X * beta`, inline as `lh .+ X * beta` or as a submodel's returned
+product, the shape of BRM's population effects), a `vcat` or a product over a
+bound sparse factor. The proof that the gather's bound indices are in range
+needs the value's full axes before anything runs, and it did not derive them
+through those forms. Each cell then computed the value whole, its footprint
+held every group's coordinates, and `locality = :error` raised nothing.
+Values are unchanged.
+
+## 0.1.418
+
+`prepare_data` also decides the row-length checks and layout branch of a
+ragged row sum (0.1.412) whose location rows an earlier plate computed. The
+lengths of such rows are data when they are the broadcast of prepared rows,
+as for a prediction on each subject's own time grid (`w .* t[s] .+ base[s]`),
+but no prepared array holds them, so the sum kept its two checks and its
+layout branch: four device-to-host copies per gradient call on a GPU. Read
+whole or selected by a prepared one-based row index, including through a
+plate that projects one row of a tuple-valued cell, their lengths are now
+proven like prepared ones, under `plate_layout = :groups` too.
+`prepare_data` returns the selected rows' layout (`_rk_row_layout_…`) next
+to the verdict that reads it. Data that fail keep the checks and the branch,
+so an invalid row still raises when the function runs, in program order.
+
+## 0.1.417
+
+- A borrowed position reader (`vectorize(...; reuse = true)`) gives each plate
+  cell its own shared design again. Since 0.1.399 such a reader keeps the
+  storage of its shared design values from one cell to the next, and a call
+  that equal cells share (one evaluation per distinct argument tuple) compares
+  its arguments by identity first. Where that call read a value its own cell
+  had computed into kept storage (rows gathered as `column[rows]`, a dotted
+  call, a plate inside the cell), every cell after the first received the first
+  cell's result, whatever its own data: wrong values, with no error. A value
+  such a call reads, directly or through other values of the cell, now has its
+  own allocation in every cell, and a plate inside the cell whose cells the
+  call reads keeps no per-cell buffers. The cell's other values keep their
+  storage. Owning and scheduled readers and `bound=` were not affected. A
+  dependant whose borrowed reader computes a design in a plate of its own
+  states 0.1.417 as its floor.
+
+## 0.1.416
+
+- The opt-in generated reverse of summed plates (`with_plate_reverse`, the
+  `plate_reverse` preference) again counts a cell's exponential as work its
+  value and its slope share. Such work lets a plate take the one pass below
+  128 cells, with a buffer per row, or with scalar cotangents only. The test
+  for it named `exp`, and since 0.1.371 a native program calls the
+  exponential of a number `_native_scalar_exp`, so no cell met it: a Poisson
+  regression `y .~ Poisson.(exp.(a .+ b .* x))` was left to the backend at
+  every size, and one with a group effect below 128 rows. The test now asks
+  the predicate the stable rewrites use for every name of the exponential.
+  `benchmark/near_miss/plate_reverse_shapes.jl` reports, for ten model shapes,
+  which plates take a one-pass tape and the gradient time with the generated
+  reverse on against off.
+
+## 0.1.415
+
+A JAX loop written inside a run-time branch takes no step for a `jax.vmap`
+lane that takes the other arm. `jax.vmap` evaluates both arms of a branch
+whose condition differs between chains or plate cells and selects. A loop with
+an exit or a padded length, or a `while` loop, in the arm a lane does not take
+used to iterate on that lane's operands anyway, to its own exit or to the end
+of its range. The emitted loop now receives the condition its code runs under:
+an enclosing branch, plate mask or padded step, or the one its helper was
+called under. A lane where that is false keeps the loop's initial values,
+which the branch discards. Selected values and derivatives are unchanged, as
+is the guarded scan that reverse AD differentiates.
+
+Measured on the emitted module of a 431-parameter transit-compartment model,
+with the condition added to its ten series and time-step loop calls (RTX 5060
+Ti, float64, card alone, host load 44 to 55, medians of 8 calls): the gradient
+under `jax.vmap` took 0.37 s for one chain and 0.47 s for 64, from 4.0 s and
+4.4 s, and the unbatched gradient 0.35 s, from 0.65 s, because the module's
+own plate cells select between arms as well. One batched gradient took 3.3
+million series steps before and 51 thousand after, with the same value and
+gradient.
+
+## 0.1.414
+
+The `1 - logistic(x)` stable rewrite of 0.1.409 reaches a logit mean under
+both samplers. A mean-precision Beta or beta-binomial whose mean is the
+logistic of a scalar, as in every intercept-only model, was rewritten by the
+ordinary sampler only; one whose mean is a vector, by the default
+non-allocating sampler only; and one whose predictor adds a group effect
+gathered per row, such as `logistic.(a .+ z[pos])`, by neither. Each now keeps
+its density and gradient accurate to `eta = ±700` under either sampler, where
+the written form is `-Inf` from `eta ≈ 37`. The rules read through a dotted
+call materialized with Base's `materialize`, through a declaration to an array
+type that leaves the element type free (RKPPL's `mu::AbstractVector`) and the
+name it declares, and through a summand gathered from readable names. The
+call they read through keeps its own call: only the dotted call inside it is
+rewritten, so a materialized value stays materialized and a declaration still
+converts. `simplify = false` keeps the written form.
+
+## 0.1.413
+
+- A single-use gathered row product in a native position batch (0.1.411) runs
+  its fused loop however its statements are written. `rows = W[index, :]`
+  whose only use is an elementwise product with one other array, whose only
+  use is a sum over the second dimension, is one read of `W` row by row: the
+  product may stand inside the sum or on a line of its own, and the n-by-1
+  sum may be taken as it is, under `vec` or under `dropdims(…; dims=2)`. Only
+  `vec(sum(X .* rows; dims=2))` and the bare sum in one statement after the
+  gather did; the same computation with `scaled = X .* rows` on its own line,
+  or with `dropdims`, gathered, multiplied and summed at every position. An
+  intermediate with a declared type, a requested one, and one with a second
+  reader keep the statements as written, as does a sum over another
+  dimension.
+
+## 0.1.412
+
+`prepare_data` decides a ragged plate's row-length checks and its grouped
+or expanded sum from the prepared lengths. Data that pass run the grouped
+sum with no runtime check or branch, which removes device-to-host round trips
+from every GPU evaluation. Other data keep the checks, so invalid rows still
+raise when the function runs, in program order.
+
+In a padded export, `prepare_data` likewise decides the bounds check of a
+subject scan's table reads at a padded index, optionally guarded by a padded
+tag: when every requested index lies within its subject's table rows, the
+compiled function drops that check and its mid-program round trip.
+
+## 0.1.411
+
+- The vector logarithm of a summed native plate (0.1.373) takes a sum of
+  exponentials however it is written: one `+` call of any number of terms,
+  such as `log(exp(a) + exp(b) + exp(c))`, which Julia reads as a single
+  three-argument call and which stayed scalar, and terms or partial sums
+  multiplied by a nonnegative literal on either side, such as
+  `log(0.3 * exp(a) + 0.7 * exp(b))`. Each sum and product is still evaluated
+  where it is written, so values and dispatch are those of the source. A
+  negative factor keeps the written logarithm and its `DomainError`.
+- A single-use gathered row product in a native position batch,
+  `rows = W[index, :]` read once by `sum(X .* rows; dims=2)`, runs its fused
+  loop for every index that is a one-based vector of machine integers: a
+  `Vector` of any such element type, a range, a view. Only `Vector{Int}` did.
+  Any other index computed the gather, the product and the sum afresh at every
+  position, which was slower and allocated more than the same two statements
+  written apart. A `Bool` mask and wider integer types keep the literal
+  operations.
+
+## 0.1.410
+
+A native scan computes the parts of its step that read only shared values
+(closure captures and `Ref` operands, not the carry, a sequence element or the
+`history` vector) once, before its first step, instead of at every step. A
+step that reads `mu[rows][t]` now gathers `mu[rows]` once per scan, so one
+value and one gradient cost time and memory linear in the scan's length
+instead of quadratic. A subexpression of a larger step statement is split out
+as `bound=` partial evaluation splits around bound data, never from a branch
+arm, a short-circuit operand, a generator or a closure. An empty scan still
+evaluates none of its step, and values and derivatives are unchanged.
+`@rkppl` cell scans and submodel calls that read a model vector through a
+gather (`mu[rows[g]][t]`, `y[g] ~ ar1(mu[rows[g]], sigma, phi)`) are linear
+with no change to the model.
 
 ## 0.1.409
 
