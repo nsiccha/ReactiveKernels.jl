@@ -48,9 +48,13 @@ function calls_of(f, prepared)
     found
 end
 
-# Exponentials in a prepared program, the kernel's own and the library's, as
-# (loop depth, number of arguments).
-exponential_calls(prepared) = vcat(calls_of(exp, prepared), calls_of(RK._native_exp, prepared))
+# What a prepared program calls an exponential: the kernel's own, the
+# library's, and the call a plate makes for an exponential that stands before
+# its rows when those rows run one at a time (`RK._plate_invariant_exp`).
+const EXPONENTIALS = (exp, RK._native_exp, RK._plate_invariant_exp)
+
+# Exponentials in a prepared program as (loop depth, number of arguments).
+exponential_calls(prepared) = reduce(vcat, (calls_of(f, prepared) for f in EXPONENTIALS))
 
 # The names a prepared program gives the test of a log coordinate: a local
 # assigned the test's call (the value the laws name, `_representable_link`'s
@@ -105,7 +109,7 @@ function reciprocals(prepared)
         ex isa Expr || return
         ex.head in (:quote, :inert, :meta, :line) && return
         ex.head === :call && length(ex.args) == 2 &&
-            operation(first(ex.args)) in (exp, RK._native_exp) && guarded(ex.args[2]) &&
+            operation(first(ex.args)) in EXPONENTIALS && guarded(ex.args[2]) &&
             push!(found, depth)
         foreach(a -> visit(a, depth + (ex.head in (:for, :while))), ex.args)
     end
