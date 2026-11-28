@@ -5533,8 +5533,114 @@ function _jax_stable_rewrite(ctx::_JaxContext, p::Plan, view, operands, inputs; 
     rewritten === ast && return nothing
     body = rewritten.args[2]
     body = length(body.args) == 1 ? only(body.args) : body
-    (expr = _jax_unqualify(body, view.mod, view.assigned, view.names), names = params,
-     values = values, mod = view.mod)
+    (expr = _jax_unqualify(_jax_stable_dotted(body), view.mod, view.assigned, view.names),
+     names = params, values = values, mod = view.mod)
+end
+
+# The rules read a dotted call at its lazy node, as the native lowering spells
+# it (`_kernel_native_broadcasts`): `(1 .- p) .* k` is
+# `_native_broadcast_materialize(_native_broadcasted(*, _native_broadcasted(-, 1, p), k))`.
+# `ex` in that spelling, each dotted callee qualified in `mod` as a plain
+# call's is (`_jax_qualify_callees`), so a rule matches the function the
+# source broadcasts. A source that broadcasts a name it binds itself (a local
+# callable) stays as written: no rule may read such a name as the function
+# `mod` binds it to. So does what the rules never read (a closure, a quoted
+# expression).
+const _JAX_STABLE_OPAQUE = (_RW_OPAQUE..., _RW_CLOSURES..., :macrocall)
+function _jax_stable_lazy(ex, mod::Module, bound::Set{Symbol})
+    lazy = _kernel_native_broadcasts(ex; opaque = _JAX_STABLE_OPAQUE)
+    lazy == ex || _jax_stable_local_callee(lazy, bound) ? ex :
+        _jax_stable_lazy_callees(lazy, mod)
+end
+_jax_stable_lazy_node(ex) = ex isa Expr && ex.head === :call && length(ex.args) >= 2 &&
+    ex.args[1] == GlobalRef(@__MODULE__, :_native_broadcasted)
+# Whether a lazy node of `ex` broadcasts a name of `bound`.
+function _jax_stable_local_callee(ex, bound::Set{Symbol})
+    ex isa Expr && !(ex.head in _JAX_STABLE_OPAQUE) || return false
+    _jax_stable_lazy_node(ex) && ex.args[2] isa Symbol && ex.args[2] in bound && return true
+    any(a -> _jax_stable_local_callee(a, bound), ex.args)
+end
+function _jax_stable_lazy_callees(ex, mod::Module)
+    ex isa Expr && !(ex.head in _JAX_STABLE_OPAQUE) || return ex
+    args = Any[_jax_stable_lazy_callees(a, mod) for a in ex.args]
+    _jax_stable_lazy_node(ex) && args[2] isa Symbol && isdefined(mod, args[2]) &&
+        (args[2] = GlobalRef(mod, args[2]))
+    Expr(ex.head, args...)
+end
+
+# The rewritten source in the dotted syntax the translation reads: each lazy
+# node as the dotted call it was (`a .- b` for an operator, `f.(x)` for any
+# other callee), and a dotted stable form as the dotted call of its helper
+# over its operands (`_rk_one_minus_of.(1, logistic, x)`). What no rule
+# rewrote is the source as written.
+function _jax_stable_dotted(ex)
+    ex isa Expr || return ex
+    ex.head in _JAX_STABLE_OPAQUE && return ex
+    if ex.head === :call && length(ex.args) == 2 &&
+       ex.args[1] == GlobalRef(@__MODULE__, :_native_broadcast_materialize)
+        return _jax_stable_dotted(ex.args[2])
+    elseif _jax_stable_lazy_node(ex)
+        callee = ex.args[2]
+        name = callee isa GlobalRef ? callee.name : callee
+        args = Any[_jax_stable_dotted(_rw_unwrap_fn(a)) for a in ex.args[3:end]]
+        name isa Symbol && _is_broadcast_operator(Symbol(:., name)) &&
+            return Expr(:call, Symbol(:., name), args...)
+        callee == GlobalRef(Base, :andand) && return Expr(Symbol(".&&"), args...)
+        callee == GlobalRef(Base, :oror) && return Expr(Symbol(".||"), args...)
+        return Expr(:., callee, Expr(:tuple, args...))
+    end
+    Expr(ex.head, Any[_jax_stable_dotted(a) for a in ex.args]...)
+end
+
+# A dotted stable form (`_rk_one_minus_of.(1, logistic, x)`) broadcasts its
+# numbers. An operand that carries no data, the function a rule matched or a
+# literal power's `Val`, is the same in every element's call: the form with
+# those operands fixed is a function of the numeric ones, which broadcasts as
+# any scalar function does. `fixed` holds each such operand in its place and
+# `nothing` in a place left open.
+struct _JaxStableForm{H,A<:Tuple} <: Function
+    helper::H
+    fixed::A
+end
+const _JaxStableHelper = Union{map(typeof, _RK_STABLE_HELPERS)...}
+_jax_dataless(v::_PyVal) = v.T isa Type && v.T <: Union{Function,Val} &&
+    Base.issingletontype(v.T)
+# The helper's operands, `open` in the places left open; a fixed one as the
+# translation carries a value of its type, which exists only while emitting.
+function _jax_stable_form_operands(g::_JaxStableForm, open::Vector{_PyVal})
+    rest = Iterators.Stateful(open)
+    _PyVal[x === nothing ? popfirst!(rest) :
+           _PyVal(x isa Function ? "<function " * string(nameof(x)) * ">" : "None",
+                  Core.Typeof(x)) for x in g.fixed]
+end
+function _jax_return_type(g::_JaxStableForm, argtypes)
+    rest = Iterators.Stateful(argtypes)
+    _jax_return_type(g.helper,
+                     Any[x === nothing ? popfirst!(rest) : Core.Typeof(x) for x in g.fixed])
+end
+_jax_call_positional(ctx::_JaxContext, g::_JaxStableForm, args::Vector{_PyVal}) =
+    _jax_call(ctx, g.helper, _jax_stable_form_operands(g, args))
+nameof_or(g::_JaxStableForm) = nameof(g.helper)
+
+# The stable forms each of whose stable methods is arithmetic of elementwise
+# functions (`stable_rewrites.jl`): every helper but a kernel of a
+# log-magnitude, whose declared form may branch, and the log-sum-exp of a
+# whole array.
+const _JaxElementwiseStableForm = Union{typeof(_rk_log_of),typeof(_rk_log1p_of),
+    typeof(_rk_log1p_neg_of),typeof(_rk_log_one_minus_of),typeof(_rk_one_minus_of),
+    typeof(_rk_log_one_plus),typeof(_rk_log_one_plus_of),typeof(_rk_log_add_of),
+    typeof(_rk_logit_of),typeof(_rk_log_odds_of),typeof(_rk_exp_log_of),
+    typeof(_rk_minus_one_of),typeof(_rk_inv_of),typeof(_rk_div_by_of),typeof(_rk_pow_of),
+    typeof(_rk_sqrt_of),typeof(_rk_log_sigmoid),typeof(_rk_log1m_sigmoid)}
+# Over real numbers, with the functions the rules name (`_rw_ref`), such a
+# form runs its stable method, whose translation over the operands themselves
+# acts on each element, as a dotted `exp` is `jnp.exp` of its array. Any other
+# form is a scalar function vectorized over its operands.
+function _jax_elementwise_call(ctx::_JaxContext, g::_JaxStableForm, args::Vector{_PyVal})
+    ctx.host === nothing && g.helper isa _JaxElementwiseStableForm &&
+        all(x -> x === nothing || x isa Union{_RwNonNegative,Val}, g.fixed) &&
+        all(a -> a.T isa Type && a.T <: Real, args) || return nothing
+    _jax_call_positional(ctx, g, args)
 end
 
 # A recipe's computation as the stable rewrites read it: its expression, the
@@ -5562,7 +5668,8 @@ end
 # Source expression `ex` over `names` in module `mod`, as above.
 function _jax_stable_view(ex, names, mod::Module)
     assigned = Set{Symbol}(keys(_rw_count!(Dict{Symbol,Int}(), ex)))
-    expr = _jax_qualify_callees(ex, mod, union(Set{Symbol}(names), assigned))
+    bound = union(Set{Symbol}(names), assigned)
+    expr = _jax_stable_lazy(_jax_qualify_callees(ex, mod, bound), mod, bound)
     (expr = expr, names = names, assigned = assigned, mod = mod)
 end
 
@@ -5581,6 +5688,11 @@ function _jax_stable_definition(ctx::_JaxContext, p::Plan, v::Value, k::Int)
     end
     r isa Recipe && length(r.outputs) == 1 || return nothing
     r.op isa _KernelSourceOp && !(r.op.f isa _KernelSource) && return nothing
+    # A value that is another under a new name (`mu::AbstractVector = m`) is
+    # defined as that value is.
+    r.op isa _KernelSourceOp && _has_source(r) && r.source isa Symbol &&
+        length(r.inputs) == 1 && _recipe_source_names(r) == [r.source] &&
+        return _jax_stable_definition(ctx, p, only(r.inputs), k)
     view = _jax_stable_view(r)
     view === nothing && return nothing
     values = _PyVal[]
@@ -6742,6 +6854,11 @@ end
 # A dotted call `f.(args...)`: Julia broadcasting aligns leading dimensions.
 # Add trailing singleton axes in the body, where NumPy broadcasts the operands.
 function _jax_broadcast(ctx::_JaxContext, f, args::Vector{_PyVal})
+    # A dotted stable form broadcasts its numeric operands (`_JaxStableForm`).
+    if f isa _JaxStableHelper
+        fixed = Tuple(_jax_dataless(a) ? a.T.instance : nothing for a in args)
+        return _jax_broadcast(ctx, _JaxStableForm(f, fixed), args[.!_jax_dataless.(args)])
+    end
     # A packed row computes each element only when a consumer visits it.
     if ctx.host === nothing && ctx.mod.layout === :chains &&
        any(a -> a.T isa Type && a.T <: AbstractVector && !isempty(a.extent), args) && all(a -> a.T isa Type &&
