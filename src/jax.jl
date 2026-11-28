@@ -5521,14 +5521,14 @@ function _jax_stable_rewrite(ctx::_JaxContext, p::Plan, view, operands, inputs; 
     for (name, v) in zip(view.names, operands)
         # A parameter the source assigns again has no single definition.
         name in view.assigned && continue
-        d = _jax_stable_definition(ctx, p, v, length(definitions) + 1)
+        d = _jax_stable_definition(ctx, p, v, length(definitions) + 1; lazy = true)
         d === nothing && continue
         definitions[name] = d[1]
         append!(params, d[2])
         append!(values, d[3])
     end
     alone || !isempty(definitions) || return nothing
-    ast = Expr(:->, Expr(:tuple, params...), Expr(:block, view.expr))
+    ast = Expr(:->, Expr(:tuple, params...), Expr(:block, _jax_stable_lazy(view)))
     rewritten = _stable_rewrites(ast, (), definitions; parts = false)
     rewritten === ast && return nothing
     body = rewritten.args[2]
@@ -5540,17 +5540,19 @@ end
 # The rules read a dotted call at its lazy node, as the native lowering spells
 # it (`_kernel_native_broadcasts`): `(1 .- p) .* k` is
 # `_native_broadcast_materialize(_native_broadcasted(*, _native_broadcasted(-, 1, p), k))`.
-# `ex` in that spelling, each dotted callee qualified in `mod` as a plain
-# call's is (`_jax_qualify_callees`), so a rule matches the function the
-# source broadcasts. A source that broadcasts a name it binds itself (a local
-# callable) stays as written: no rule may read such a name as the function
-# `mod` binds it to. So does what the rules never read (a closure, a quoted
-# expression).
+# A view's expression in that spelling, each dotted callee qualified in the
+# view's module as a plain call's is (`_jax_qualify_callees`), so a rule
+# matches the function the source broadcasts. A source that broadcasts a name
+# it binds itself (a local callable) stays as written: no rule may read such a
+# name as the function the module binds it to. So does what the rules never
+# read (a closure, a quoted expression). The view itself keeps the source's
+# syntax, which other translations match (`_jax_grouped_rowdot`).
 const _JAX_STABLE_OPAQUE = (_RW_OPAQUE..., _RW_CLOSURES..., :macrocall)
-function _jax_stable_lazy(ex, mod::Module, bound::Set{Symbol})
-    lazy = _kernel_native_broadcasts(ex; opaque = _JAX_STABLE_OPAQUE)
-    lazy == ex || _jax_stable_local_callee(lazy, bound) ? ex :
-        _jax_stable_lazy_callees(lazy, mod)
+function _jax_stable_lazy(view)
+    lazy = _kernel_native_broadcasts(view.expr; opaque = _JAX_STABLE_OPAQUE)
+    bound = union(Set{Symbol}(view.names), view.assigned)
+    lazy == view.expr || _jax_stable_local_callee(lazy, bound) ? view.expr :
+        _jax_stable_lazy_callees(lazy, view.mod)
 end
 _jax_stable_lazy_node(ex) = ex isa Expr && ex.head === :call && length(ex.args) >= 2 &&
     ex.args[1] == GlobalRef(@__MODULE__, :_native_broadcasted)
@@ -5668,8 +5670,7 @@ end
 # Source expression `ex` over `names` in module `mod`, as above.
 function _jax_stable_view(ex, names, mod::Module)
     assigned = Set{Symbol}(keys(_rw_count!(Dict{Symbol,Int}(), ex)))
-    bound = union(Set{Symbol}(names), assigned)
-    expr = _jax_stable_lazy(_jax_qualify_callees(ex, mod, bound), mod, bound)
+    expr = _jax_qualify_callees(ex, mod, union(Set{Symbol}(names), assigned))
     (expr = expr, names = names, assigned = assigned, mod = mod)
 end
 
@@ -5679,12 +5680,14 @@ end
 # their values; else `nothing`. A source operation's lazy branch or split is no
 # definition. An input of a nested plan (an arm's, a cell's unmapped argument)
 # is the enclosing plan's value it is linked to, whose operands the nested
-# Python function reads as a closure.
-function _jax_stable_definition(ctx::_JaxContext, p::Plan, v::Value, k::Int)
+# Python function reads as a closure. `lazy`: its dotted calls as the rules
+# read them (`_jax_stable_lazy`), for the rewrite.
+function _jax_stable_definition(ctx::_JaxContext, p::Plan, v::Value, k::Int; lazy::Bool = false)
     r = get(p.producer, canon_id(p.graph, v.id), nothing)
     if r === nothing
         link = _jax_link(ctx, p.graph, v)
-        return link === nothing ? nothing : _jax_stable_definition(ctx, link[1], link[2], k)
+        return link === nothing ? nothing :
+            _jax_stable_definition(ctx, link[1], link[2], k; lazy)
     end
     r isa Recipe && length(r.outputs) == 1 || return nothing
     r.op isa _KernelSourceOp && !(r.op.f isa _KernelSource) && return nothing
@@ -5692,7 +5695,7 @@ function _jax_stable_definition(ctx::_JaxContext, p::Plan, v::Value, k::Int)
     # defined as that value is.
     r.op isa _KernelSourceOp && _has_source(r) && r.source isa Symbol &&
         length(r.inputs) == 1 && _recipe_source_names(r) == [r.source] &&
-        return _jax_stable_definition(ctx, p, only(r.inputs), k)
+        return _jax_stable_definition(ctx, p, only(r.inputs), k; lazy)
     view = _jax_stable_view(r)
     view === nothing && return nothing
     values = _PyVal[]
@@ -5702,7 +5705,8 @@ function _jax_stable_definition(ctx::_JaxContext, p::Plan, v::Value, k::Int)
         push!(values, val)
     end
     fresh = Symbol[Symbol("#stable_definition#", k, "#", i) for i in eachindex(view.names)]
-    _rw_substitute(view.expr, Dict{Symbol,Any}(zip(view.names, fresh))), fresh, values
+    expr = lazy ? _jax_stable_lazy(view) : view.expr
+    _rw_substitute(expr, Dict{Symbol,Any}(zip(view.names, fresh))), fresh, values
 end
 
 # `ex` with each called name (`f(x)`, `f.(x)`) that `bound` does not bind
