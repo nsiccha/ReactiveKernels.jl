@@ -323,6 +323,160 @@ end
     end
 end
 
+# The law may sit inside a submodel. A scoped statement whose path names no
+# local of its call declares one there, as a fresh name does at model scope,
+# so one overlay on the calling model re-spells the law (snag
+# `rkppl-scoped-mer-ad54cf14`). The statement joins the call's body where
+# `merge(submodel, …)` appends it, and it is written in the calling program's
+# names: the call's locals as `e.z`, its arguments as the expressions passed.
+# Each law below has a hand-written non-centred twin, whose body holds the
+# statements in the order the overlay leaves them.
+@rkppl merge_scoped_effects(g) = begin
+    tau[1:1] .~ LogNormal.(0, 1)
+    b[1:length(levels(g)), 1:1] .~ Normal.(0, tau[1])
+    return b
+end
+
+@rkppl merge_scoped_effects_noncentred(g) = begin
+    tau[1:1] .~ LogNormal.(0, 1)
+    b = z .* tau[1]
+    z[1:length(levels(g)), 1:1] .~ Normal.(0, 1)
+    return b
+end
+
+const merge_scoped_effects_variant = Base.merge(merge_scoped_effects, quote
+    z[1:length(levels(g)), 1:1] .~ Normal.(0, 1)
+    b = z .* tau[1]
+end)
+
+# `mu_x`, `sigma_x` and `missing_rows` are names of the calling program.
+@rkppl merge_scoped_missing(rows) = begin
+    filled[axes(rows, 1)] .~ Normal.(mu_x[missing_rows], sigma_x)
+    return filled
+end
+
+@rkppl merge_scoped_missing_noncentred(rows) = begin
+    filled = centre .+ sigma_x .* z
+    centre = mu_x[missing_rows]
+    z[axes(rows, 1)] .~ Normal.(0, 1)
+    return filled
+end
+
+@rkppl merge_scoped_scale() = begin
+    t ~ LogNormal(0, 1)
+    t
+end
+
+@rkppl merge_scoped_scale_noncentred() = begin
+    t = exp(w)
+    w ~ Normal(0, 1)
+    t
+end
+
+@rkppl merge_scoped_nested() = begin
+    s ~ merge_scoped_scale()
+    s
+end
+
+@rkppl merge_scoped_nested_noncentred() = begin
+    s ~ merge_scoped_scale_noncentred()
+    s
+end
+
+# A variant's relative path reaches the nested call the same way.
+const merge_scoped_nested_variant = Base.merge(merge_scoped_nested, quote
+    s.w ~ Normal(0, 1)
+    s.t = exp(s.w)
+end)
+
+# The overlaid model has the plan, the coordinates and the density of each
+# twin, and the law it was derived from is unchanged.
+function _merge_scoped_checks(law, overlay, twins, data, observed)
+    lower(m) = lower_rkppl(m, data; conditioned = observed)
+    observations = NamedTuple{observed}(data)
+    bound(m) = m(; Base.structdiff(data, observations)...) | observations
+    before = deepcopy(law.ast)
+    merged = Base.merge(law, overlay)
+    @test law.ast == before && isempty(law.rewrites)
+    pm = bound(merged)
+    bm = build_kernel(pm)
+    u = [0.3 * sin(k) for k in 1:bm.layout.total]
+    value(built, plan) = Base.invokelatest(prepare_query(built, plan, :sampler), u)
+    for twin in twins
+        @test _plans_equal(lower(merged), lower(twin))
+        pt = bound(twin)
+        bt = build_kernel(pt)
+        @test coordinate_names(bt.layout) == coordinate_names(bm.layout)
+        @test value(bm, pm) == value(bt, pt)
+    end
+    return (; merged, names = collect(coordinate_names(bm.layout)),
+        centred = collect(coordinate_names(build_kernel(bound(law)).layout)), lower)
+end
+
+@testset "merge appends a fresh local in a call's scope" begin
+    @testset "an effect per level, declared in a submodel" begin
+        model(effects) = RKPPLModel(quote
+            a ~ Normal(0, 5)
+            e ~ $effects(grp)
+            sigma ~ Exponential(1)
+            mu = a .+ e[level, 1]
+            y .~ Normal.(mu, sigma)
+        end, @__MODULE__)
+        law = model(:merge_scoped_effects)
+        twins = model.((:merge_scoped_effects_noncentred, :merge_scoped_effects_variant))
+        data = (; grp = ["a", "b", "b", "c", "a", "c", "b"], level = [1, 2, 2, 3, 1, 3, 2],
+            y = [0.3, -0.8, 1.1, 0.2, -0.4, 0.9, 0.5])
+        got = _merge_scoped_checks(law, quote
+            e.z[1:length(levels(grp)), 1:1] .~ Normal.(0, 1)
+            e.b = e.z .* e.tau[1]
+        end, twins, data, (:y,))
+        # The law samples `e.b`; the overlaid model samples the innovations.
+        @test Symbol("e.b.1.1") in got.centred && Symbol("e.z.1.1") ∉ got.centred
+        @test Symbol("e.z.1.1") in got.names && Symbol("e.b.1.1") ∉ got.names
+        # refused: a path's scope must name a call of the model (rkppl-use §12, scoped targets use author paths).
+        @test_throws SurfaceLoweringError got.lower(Base.merge(law, :(nosuch.z ~ Normal(0, 1))))
+        # refused: an indexed assignment writes an element and never declares a name (merge docstring; single assignment, §9).
+        @test_throws SurfaceLoweringError got.lower(Base.merge(law, :(e.c[1] = 2)))
+        # refused: an argument is the call's input and no local of it, as in a body that binds one (rkppl-use §12).
+        @test_throws SurfaceLoweringError got.lower(Base.merge(law, :(e.g = 1.0)))
+        # refused: a pin removes a statement, so it must name one (merge docstring).
+        @test_throws SurfaceLoweringError got.lower(Base.merge(law, (; var"e.absent" = 1.0)))
+    end
+    @testset "a definition and a draw beside names of the calling program" begin
+        model(covariate) = RKPPLModel(quote
+            m ~ Normal(0, 1)
+            sigma_x ~ Exponential(1)
+            mu_x = m .+ offset
+            x ~ $covariate(missing_rows)
+            sigma ~ Exponential(1)
+            y .~ Normal.(x, sigma)
+        end, @__MODULE__)
+        law = model(:merge_scoped_missing)
+        twins = (model(:merge_scoped_missing_noncentred),)
+        data = (; offset = [0.1, -0.3, 0.2, 0.0, 0.4, -0.2], missing_rows = [2, 5, 6],
+            y = [0.3, -0.8, 1.1])
+        got = _merge_scoped_checks(law, quote
+            x.centre = mu_x[missing_rows]
+            x.z[axes(missing_rows, 1)] .~ Normal.(0, 1)
+            x.filled = x.centre .+ sigma_x .* x.z
+        end, twins, data, (:y,))
+        @test Symbol("x.z.1") in got.names && Symbol("x.filled.1") ∉ got.names
+    end
+    @testset "a nested call's local" begin
+        model(nested) = RKPPLModel(quote
+            scale ~ $nested()
+            y .~ Normal.(0, scale)
+        end, @__MODULE__)
+        law = model(:merge_scoped_nested)
+        twins = model.((:merge_scoped_nested_noncentred, :merge_scoped_nested_variant))
+        got = _merge_scoped_checks(law, quote
+            scale.s.w ~ Normal(0, 1)
+            scale.s.t = exp(scale.s.w)
+        end, twins, (; y = [0.2, -0.1, 0.4]), (:y,))
+        @test got.names == [Symbol("scale.s.w")]
+    end
+end
+
 @testset "merge NamedTuple fix transparency" begin
     n = 6
     fixed = Base.merge(merge_base, (; s = fill(2.0, n)))
