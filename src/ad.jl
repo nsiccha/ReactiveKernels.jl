@@ -1228,6 +1228,10 @@ _ad_hidden_operands(::_ADNonAllocatingKernelCall{I,true}, values) where {I} =
 
 function _ad_active_index(kernel::_ADKernel, active::Symbol)
     matches = findall(input -> input.name === active, inputs(kernel))
+    if isempty(matches)
+        index = _have_alias_index(kernel.plan.graph, inputs(kernel), active)
+        index === nothing || return index
+    end
     isempty(matches) && throw(ArgumentError(
         "active port :$active is not in the selected HAVE boundary " *
         "$(Tuple(input.name for input in inputs(kernel)))"))
@@ -2834,7 +2838,7 @@ end
 
 function replica(prepared::PreparedADKernel{I}; batched) where {I}
     boundary = inputs(prepared.kernel)
-    indices = _replica_batch_indices(boundary, batched)
+    indices = _replica_batch_indices(boundary, batched, prepared.kernel.plan.graph)
     input_types = Tuple{(valtype(boundary[i]) for i in indices)...}
     foreach(_replica_rank, input_types.parameters)
     active_type = I isa Int ? valtype(boundary[I]) :

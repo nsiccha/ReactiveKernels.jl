@@ -16,6 +16,21 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.428
+
+A batched, active or plated port may be named by any name `prepare` accepted
+for it, an alias's included. After `b = a` in a kernel, or an RKPPL submodel
+call `g` whose body returns a local `b`, the two names are one value, and a
+prepared kernel's HAVE boundary holds it under the root's name (`:a`,
+`Symbol("g.b")`). `vectorize`, `prepare_batched`, `replica`, `replica_graph`,
+`plate` and `lower_batched` (`batched`), and `prepare_ad` (`active`) matched
+only that name, so `vectorize(prepare(spec; have = (:unconstrained, :g, …),
+bound); batched = (:unconstrained, :g))` raised `replica batched port :g is
+not in the prepared HAVE boundary` although `prepare` had taken `:g` and the
+scalar kernel read the supplied value. They now resolve an alias's name to its
+port. `inputs` and `batched_ports` still report the root's name, and naming one
+port twice through two of its names is an `ArgumentError`.
+
 ## 0.1.427
 
 `jax_source` applies the stable rewrites to dotted calls. An emitted recipe

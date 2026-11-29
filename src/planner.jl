@@ -504,6 +504,35 @@ function plan(g::Graph; have = (), want = ())
     Plan(g, haves, wants, recipes, producer, cost, [g.recipes[rid] for rid in cand_ids])
 end
 
+# The position in a planned HAVE boundary of the port a caller names by an
+# alias, or `nothing`. `plan` keeps one canonical value per HAVE identity, so
+# a port selected through an alias (`b = a` in a kernel, a submodel whose
+# return is a local) is held under its class root's name, and a later call
+# naming the port as `prepare` accepted it misses that name. A name is
+# resolved only to a value of the boundary; one naming two is ambiguous.
+_have_alias_index(::Nothing, have, name::Symbol) = nothing
+function _have_alias_index(g::Graph, have, name::Symbol)
+    ids = [canon_id(g, v.id) for v in have]
+    found = nothing
+    for v in values(g.values)
+        v.name === name || continue
+        index = findfirst(==(canon_id(g, v.id)), ids)
+        index === nothing && continue
+        found === nothing || found == index || throw(ArgumentError(
+            "port name :$name names more than one HAVE port of this boundary: " *
+            ":$(have[found].name) and :$(have[index].name)"))
+        found = index
+    end
+    found
+end
+
+# The position of the HAVE port `name` names: the first port of that name,
+# else the port it names by an alias; `nothing` when it names none.
+function _have_port_index(g::Union{Graph,Nothing}, have, name::Symbol)
+    index = findfirst(v -> v.name === name, have)
+    index === nothing ? _have_alias_index(g, have, name) : index
+end
+
 function _plan_selection(g::Graph, have_ids::Set{ValueId}, want_ids::Vector{ValueId})
     cand_ids = _candidate_recipes(g, have_ids, want_ids)
     s = _Search(g, have_ids, want_ids, cand_ids)
