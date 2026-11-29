@@ -1738,6 +1738,101 @@ function _nonalloc_cache_reads!(slots::Set{Int}, node)
     slots
 end
 
+# A lazy cell array (`_cell_array_broadcast`, `_lower_cell_arrays_native`)
+# computes an entry each time something reads it. Read by one statement, that
+# is once per entry, and staying lazy saves the store. Read by more, each
+# reader computes every entry again, gathers included: BRM's one-formula
+# predictor `eta = .+(a, b[g, 1], field[pos], m, d)`, read by the buffered
+# inverse link `mu = logistic.(eta)` and by the stable complement
+# `_rk_one_minus_of.(1, logistic, eta)` of the likelihood plate, ran its sum
+# and both gathers twice per row (snag fused-row-operan-f914f8a0). Such a value
+# fills a buffer of the step program instead, once per call: its readers read
+# that buffer, and nothing is allocated after the first call. Its entries are
+# total arithmetic over dense floating storage (`_cell_array_operand`), so
+# computing all of them up front raises nothing a reader would not have
+# raised. The buffer is filled from the value's own fused recipe (its
+# `broadcast`), so an operand that is itself a deeper recipe is read entry by
+# entry there too, not stored first. The readers are counted after the stable
+# rewrites, which can add one (the complement above reads through `mu`'s
+# buffer to `eta`), and through plain aliases. A plate's axis marker
+# (`##plate_axis`, `_lower_authored_plate_native!`) is not a reader: it gives
+# the plate's buffer only its container type and shape, so `plate(z)` over a
+# composed `z` keeps computing each entry where it reads it. A value assigned
+# more than once, one whose static type is not a concrete one-dimensional
+# floating composed broadcast, and one of more than 32 operands, which Base's
+# materialization would read through splatted tuples
+# (`_native_broadcast_wide`), keep their statements.
+function _nonalloc_store_shared_cells!(prog::_StepProgram, types::Dict{Symbol,Any},
+                                       body::Expr)
+    statements = body.args
+    assigned = Dict{Symbol,Int}()
+    for stmt in statements
+        Meta.isexpr(stmt, :(=), 2) && stmt.args[1] isa Symbol || continue
+        assigned[stmt.args[1]] = get(assigned, stmt.args[1], 0) + 1
+    end
+    for (i, stmt) in enumerate(statements)
+        Meta.isexpr(stmt, :(=), 2) && stmt.args[1] isa Symbol || continue
+        name, rhs = stmt.args
+        assigned[name] == 1 && Meta.isexpr(rhs, :call, 2) &&
+            rhs.args[1] == GlobalRef(@__MODULE__, :_cell_array_broadcast) || continue
+        T = get(types, name, Any)
+        T isa DataType && T <: _CellBroadcast && isconcretetype(T) && ndims(T) == 1 &&
+            eltype(T) in (Float32, Float64) && !_nonalloc_wide_type(T.parameters[3]) ||
+            continue
+        # The value's names: itself and every plain alias of it.
+        names = Set([name])
+        aliases = Set{Int}()
+        grew = true
+        while grew
+            grew = false
+            for (k, other) in enumerate(statements)
+                (k in aliases || k == i) && continue
+                Meta.isexpr(other, :(=), 2) && other.args[1] isa Symbol &&
+                    other.args[2] isa Symbol && other.args[2] in names || continue
+                _nonalloc_plate_marker(other.args[1]) && continue
+                get(assigned, other.args[1], 0) == 1 || continue
+                push!(aliases, k); push!(names, other.args[1]); grew = true
+            end
+        end
+        readers = 0
+        for (k, other) in enumerate(statements)
+            k == i || k in aliases || (readers += _nonalloc_entry_reads(other, names))
+        end
+        readers >= 2 || continue
+        A = Array{eltype(T),1}
+        j = _step!(prog, _MaterializeStep(), _nonalloc_slot(A))
+        statements[i] = Expr(:(=), name, _step_call(j,
+            Expr(:call, GlobalRef(@__MODULE__, :_cell_broadcast_recipe), rhs)))
+        for n in names
+            types[n] = A
+        end
+    end
+    body
+end
+# The name `_lower_authored_plate_native!` gives a plate's axis marker
+# (`gensym(:plate_axis)`).
+_nonalloc_plate_marker(name::Symbol) = startswith(String(name), "##plate_axis#")
+# Whether a broadcast type has more than 32 operands at some level.
+_nonalloc_wide_type(@nospecialize(B)) = B isa DataType && B <: Base.Broadcast.Broadcasted &&
+    (fieldcount(B.parameters[4]) > 32 || any(_nonalloc_wide_type, fieldtypes(B.parameters[4])))
+# The reads of `names` in `node` that take their entries: every mention except
+# a shape or type query.
+function _nonalloc_entry_reads(node, names::Set{Symbol})
+    node isa Symbol && return Int(node in names)
+    node isa Expr || return 0
+    node.head in (:quote, :inert) && return 0
+    # A plate's axis marker, the argument itself or `_authored_plate_marker`'s
+    # choice among the plate's arguments, reads no entry.
+    Meta.isexpr(node, :(=), 2) && node.args[1] isa Symbol &&
+        _nonalloc_plate_marker(node.args[1]) && return 0
+    if node.head === :call && length(node.args) == 2 && node.args[2] isa Symbol &&
+            node.args[2] in names && _cell_array_function(node.args[1]) in
+                (size, axes, length, ndims, eltype, firstindex, lastindex, typeof)
+        return 0
+    end
+    sum(a -> _nonalloc_entry_reads(a, names), node.args; init = 0)
+end
+
 function _nonalloc_mentions!(names::Set{Symbol}, node)
     if node isa Symbol
         push!(names, node)
@@ -1870,6 +1965,14 @@ end
     result = op(A, args...)
     slot[] = (A, size(A), args, result)
     result
+end
+
+# A header step without a slot reshapes on every call. A differentiated
+# program has no header slots (`_ad_na_walk`, `_ad_na_owned_kernel`): the
+# backend shadows a header cached before differentiation as an array of its
+# own, not as a view of its parent's shadow.
+@inline function _array_header!(::Nothing, op, owner, A, args::Vararg{Any,N}) where {N}
+    op(A, args...)
 end
 
 function _nonalloc_header_call!(prog, call, owners, types, definitions, constants)
@@ -2011,6 +2114,10 @@ function _nonallocating_program(p::Plan; have_types = nothing,
             j in read || (prog.caches[j] = nothing)
         end
     end
+    # After the rewrites, which can add a reader (a stable complement reads
+    # the operand of a buffered `mu = logistic.(eta)`): a lazy value read by
+    # more than one statement fills a buffer once.
+    _nonalloc_store_shared_cells!(prog, types, body)
     # A value the native lowering never materializes (a summed plate, a scan
     # streamed into its plate, a row computed in a cell) leaves its lane unused.
     mentioned = _nonalloc_mentions!(Set{Symbol}(), body)

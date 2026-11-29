@@ -16,7 +16,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.1.428
+## 0.1.434
 
 - When several requested outputs share only supplied inputs, the planner
   searches their independent recipe graphs separately. Preparing a density
@@ -70,12 +70,15 @@ are recorded in the git history only.
   factorial where that is faster for both the value and its derivative
   (shapes below 256; `Float64` counts through 32, `Float32` through 8, or 16
   when the shifted shape fits the longer product), also inside a branch arm
-  that binding compiles. For shapes of at least 256 the difference and the shared rising
-  factorial stay accurate where the two log-gammas cancel: at shape 2^60 the
+  that binding compiles. For shapes of at least 256 a difference with a whole
+  count of any size goes through the shared rising factorial, which keeps
+  the increment where the two log-gammas cancel (0.1.431): at shape 2^60 the
   subtraction returns zero for a count of one, and the new value agrees with
   a 256-bit reference to 2e-15. The shared rising factorial that the count
   laws call multiplies through 32 factors below a shape of 256 and takes the
-  two log-gammas beyond; from 256 on it multiplies through 64.
+  two log-gammas beyond; from 256 on it multiplies through 64, and at a
+  shape beyond the product's range a whole count through 64 takes a
+  two-term series in place of the differenced Stirling expansion.
 - Rows that share bound keys are grouped once per binding by one stable
   partition, read by gather runs, duplicate-row weighting (flat and nested)
   and the grouped and the mixed least-squares statistics. A plate whose only
@@ -189,6 +192,130 @@ are recorded in the git history only.
   cell's call in every row: a Student-t plate over a shared log scale had
   nine `vzeroupper` at the heads of its row loops, and has none. A plate
   whose cells are vector code keeps its exponentials inline.
+
+## 0.1.433
+
+A plate over a single composed value, `plate(z) do v … end` with `z` a dotted
+expression over dense floating storage, again computes each entry of `z`
+where it reads it in a non-allocating program. RK 0.1.432 counted the plate's
+axis marker, which gives the plate's buffer only its container type and
+shape, as a second reader of `z` and stored `z` first: one more pass per call,
+and a different summation order that moved
+`test_nonallocating_nested_products.jl`'s results by one ulp. A value two
+statements read is still computed once, into a shared buffer (0.1.432).
+
+## 0.1.432
+
+In a non-allocating program (`prepare_nonallocating`, and the sampler RKPPL
+prepares), a composed value that two or more statements read is computed once
+per call, into a buffer its readers share. Before, each reader computed every
+entry again. BRM's one-formula predictor
+`eta = .+(a, b[g, 1], field, m, d)` is such a value: the inverse link
+`mu = logistic.(eta)` reads it, and so does the stable form of the second
+beta-binomial shape `(1 .- mu) .* phi`, which reads through `mu` to `eta`.
+RK 0.1.430 computed that sum and its two gathers twice per row, so the
+zero-allocation one-formula program ran slower than the split program that
+stores its gathered rows. In the wren district pilot (45,031 rows, one thread,
+loaded gordito, 300 alternating rounds in one process), the one-formula
+gradient went from 1.022 to 0.964 times the split program's time and its value
+call from 1.017 to 0.978. Allocation is unchanged, and so are log densities;
+gradients agree to rounding. The pilot timing in the 0.1.430 entry was
+measured before that release bounded the fusion of composed operands.
+
+- Only values the program's own composition kept lazy are affected: a dotted
+  call over dense `Float32`/`Float64` storage and total arithmetic. A value
+  read by one statement stays an entry its reader computes, as does one of
+  more than 32 operands.
+- Ordinary `prepare` is unchanged; its composed values still allocate
+  nothing and are computed by each reader.
+
+## 0.1.431
+
+The shared log rising factorial `log((a)_m) = loggamma(a + m) - loggamma(a)`
+that the overdispersed count laws use keeps its increment at large shapes.
+Past its product range (more than 64 factors, or a shape above 2^30) it took
+the difference of two log-gammas, which loses the increment as the shape
+grows: at a = 1e20 both log-gammas are about 4.5e21, and one rounding step
+of them exceeds the whole increment. A shape of at least 256
+now takes the difference of the two Stirling expansions, written so that
+nothing cancels, for the value and for its slope in the shape: within about
+1e-14 of the exact value from a = 256 up to 1e300, with fractional counts too.
+`negative_binomial2` with a large dispersion now tends to the Poisson law
+instead of drifting from it by about eps * phi * log(phi).
+
+## 0.1.430
+
+A group effect's per-row read that a model names as its own statement,
+`ranef = b[g, 1]` as BRM emits it, costs no more than the same read written
+inline, also beside a predictor term whose row count the program cannot prove,
+such as BRM's HSGP smooth. Under a logit link the named spelling of such a
+model used to copy row-length vectors at each call. At 50,000 rows a value
+call allocated 1,600,224 B named and 1,200,176 B inline, and an Enzyme Reverse
+gradient 3,203,872 B and 2,403,776 B. Both spellings now allocate 16 B per
+value call and about 3.5 KB per gradient, whatever the number of rows, with the
+same log densities. In BRM's wren district pilot (45,031 rows), the
+one-formula program now allocates 0.01 MiB per gradient and takes the split
+program's time.
+
+- A statement that is one column gather of a dense `Float32` or `Float64`
+  matrix at an integer vector, `A[I, k]`, and that is read only entry by entry,
+  reads the column in place, as a gather `x[I]` already did. It checks its
+  bounds as `A[I, k]` does. A gather that escapes keeps Julia's copy.
+- The stable form of `1 .- logistic.(eta)` (0.1.409) composes with the other
+  total arithmetic of a plate cell. So the second shape of a logit-mean Beta or
+  beta-binomial, `(1 .- mu) .* phi`, is again an entry the plate computes,
+  where it had been stored as a vector.
+- A broadcast that is stored, such as `logistic.(eta)` over a composed `eta`,
+  computes each entry of a shallow composed operand as it reads it, instead of
+  storing the operand first. Beside a custom array, whose indexing may have
+  effects, every operand is still stored first, in the written order.
+- A shallow composed operand of another composed broadcast joins it as one
+  fused dotted call. Kept as a nested recipe, its entry read could stop being
+  inlined and then allocated twice at each row. An operand is shallow when its
+  own dotted call nests at most two levels, such as `a .+ r .+ s` or
+  `a .+ b .* x`. A deeper operand stays a recipe of its own, so a chain of
+  statements that each read the one before keeps one recipe per statement.
+  Fused whole, the 80-statement chain in the depth-bound test had an Enzyme
+  reverse that had not compiled after 18 minutes with `--check-bounds=yes`.
+
+## 0.1.429
+
+`prepare_ad` over a `prepare_nonallocating` kernel differentiates a plate whose
+cells return arrays and `reshape` inside the cell. Such a cell's reshape reuses
+an array header that the exemplar call cached (headers are cached since
+0.1.326), and the differentiated program ran the primal kernel's own cell
+slots. Enzyme shadowed that cached header as an array of its own, not as a view
+of its parent's shadow. The gradient, pushforward and Hessian-vector product
+were therefore exactly zero in every coordinate that reaches the plate only
+through such a cell, while the value was right. RKPPL's default sampler
+(`nonallocating = :auto`) met this for a matrix parameter read in an
+array-valued `@plate` cell, such as
+`Etheta = vcat(reshape(exp.(eta[:, 1]), K - 1, K), ones(1, K))` stored per
+cell. Its gradient in `eta` lacked the likelihood's part and kept only the
+prior's.
+
+The differentiated program now runs each such cell over a copy of the nested
+plate's slot that it owns: its own result arrays and cell slots, with the cell's
+reshapes computed on every call. It no longer shares the primal kernel's nested
+slot, as the AD-owned cache contract already said. Gradients equal the ordinary
+kernel's bit for bit on the reported kernels. Primal programs are unchanged.
+The gradient allocates about 130 B more per such cell for the recomputed
+reshape header and its shadow.
+
+## 0.1.428
+
+A batched, active or plated port may be named by any name `prepare` accepted
+for it, an alias's included. After `b = a` in a kernel, or an RKPPL submodel
+call `g` whose body returns a local `b`, the two names are one value, and a
+prepared kernel's HAVE boundary holds it under the root's name (`:a`,
+`Symbol("g.b")`). `vectorize`, `prepare_batched`, `replica`, `replica_graph`,
+`plate` and `lower_batched` (`batched`), and `prepare_ad` (`active`) matched
+only that name, so `vectorize(prepare(spec; have = (:unconstrained, :g, …),
+bound); batched = (:unconstrained, :g))` raised `replica batched port :g is
+not in the prepared HAVE boundary` although `prepare` had taken `:g` and the
+scalar kernel read the supplied value. They now resolve an alias's name to its
+port. `inputs` and `batched_ports` still report the root's name, and naming one
+port twice through two of its names is an `ArgumentError`.
 
 ## 0.1.427
 

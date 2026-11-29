@@ -1,8 +1,8 @@
 # Changelog
 
-## 0.1.18
+## 0.1.19
 
-Requires ReactiveKernels 0.1.428.
+Requires ReactiveKernels 0.1.434.
 
 - More laws take a parameter in link space, each as a recipe from a named
   port that `ReactiveKernels.kernel_input_port` finds: `gamma` gains `log_mu`
@@ -53,9 +53,28 @@ Requires ReactiveKernels 0.1.428.
   writing them beside it.
 - The beta-binomial and negative-binomial laws use the shared rising
   factorial, which stays accurate for long counts and large shapes.
+  `beta_binomial` given `logit_mu` and `precision` is the same three rising
+  factorials at every trial count and precision as given its shapes
+  (0.1.18), from shapes of the smallest normal number on.
   `negative_binomial` given `log_r` shifts the shape by one only where the
   shape is below the smallest normal number, so an ordinary shape costs the
   two log-gammas of a long count and no more.
+
+## 0.1.18
+
+- `beta_binomial`'s density keeps its dependence on the mean at a large
+  precision. With more than 64 trials, or a precision `alpha + beta` above
+  2^30, it was `logbeta(k + alpha, n - k + beta) - logbeta(alpha, beta)`: both
+  terms are about `-(alpha + beta)` times the entropy of the mean, so their
+  difference lost digits from a precision of about 1e9 on and was exactly 0
+  from about 1e20, leaving `lchoose(n, k) > 0` for every row whatever the
+  mean, with a gradient to match. A sampler or optimizer could climb into
+  that region (a pilot of 45,000 rows read about 4e6 above its posterior
+  there). For positive shapes the density is now the three log rising
+  factorials at every trial count, which tend to the binomial density and
+  its gradient. Its `cdf` and `ccdf` sum the same terms the same way.
+  Nonpositive or NaN shapes keep the previous form. Requires ReactiveKernels
+  0.1.431.
 
 ## 0.1.17
 

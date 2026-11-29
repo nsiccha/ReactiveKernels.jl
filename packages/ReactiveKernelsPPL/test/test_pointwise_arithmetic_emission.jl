@@ -652,6 +652,122 @@ end
     end
 end
 
+# The program BRM emits for a group effect beside an HSGP smooth under a logit
+# link (snag named-gather-in-8053df1a): the smooth is the value of a `~`
+# submodel whose `return` is a `@kernel` call, and that kernel builds its basis
+# with nested plates and `stack`, of a size read from the data's values. Its
+# row count is not provable from the program, so the n-ary sum stays the
+# authored dotted call. RK composes it as written: the named column gather is
+# read in place, the sum and the two shapes `mu .* phi` and `(1 .- mu) .* phi`
+# are entries the likelihood plate's cells compute, and neither spelling
+# allocates a row-length vector, for the value or for its gradient.
+module _PointwiseSmoothKernels
+using ReactiveKernels
+@kernel _pointwise_smooth_basis(axis, modes) = begin
+    B = prod(modes)
+    basis_rows = ReactiveKernels.plate(axis) do x
+        values = ReactiveKernels.plate(1:B) do b
+            return sin(b * x) / sqrt(B)
+        end
+        return values
+    end
+    PHI = stack(basis_rows; dims = 1)
+    return PHI
+end
+@kernel _pointwise_smooth_scales(modes, sigma) = begin
+    B = prod(modes)
+    weights = ReactiveKernels.plate(1:B) do b
+        return sigma / b
+    end
+    return weights
+end
+@kernel _pointwise_smooth_value(axis, modes, scales, z) = begin
+    PHI = _pointwise_smooth_basis(axis, modes)
+    value = PHI * (scales .* z)
+    return value
+end
+end
+using ._PointwiseSmoothKernels: _pointwise_smooth_scales, _pointwise_smooth_value
+
+@rkppl _pointwise_smooth_effect(axis, modes) = begin
+    sigma ~ LogNormal(0.0, 1.0)
+    beta_raw[1:prod(modes)] .~ Normal.(0, 1)
+    scales = _pointwise_smooth_scales(modes, sigma)
+    return _pointwise_smooth_value(axis, modes, scales, beta_raw)
+end
+
+function _pointwise_smooth_program(gather)
+    named = gather === :named
+    return Expr(:block,
+        :(sd ~ LogNormal(0, 0.5)),
+        :(Z[1:J, 1:1] .~ Normal.(0, 1)),
+        :(b = Z .* sd),
+        (named ? (:(ranef = b[gi, 1]),) : ())...,
+        :(smooth ~ _pointwise_smooth_effect(t, modes)),
+        :(a ~ Normal(0, 1)),
+        :(eta = .+(a, $(named ? :ranef : :(b[gi, 1])), smooth)),
+        :(phi ~ LogNormal(3, 0.5)),
+        :(p = logistic.(eta)),
+        :(y .~ BetaBinomial2.(n, p, phi)))
+end
+
+@testset "a named column gather beside a kernel-drawn smooth allocates no row vector" begin
+    bytes = Dict(:named => Tuple{Int,Int}[], :inline => Tuple{Int,Int}[])
+    for n_rows in (8, 80), gather in (:named, :inline)
+        gi = [mod1(3i, 4) for i in 1:n_rows]
+        t = [0.07 * i - 0.4 for i in 1:n_rows]
+        n = [5 + mod(i, 7) for i in 1:n_rows]
+        y = [mod(2i, n[i] + 1) for i in 1:n_rows]
+        modes = [3]
+        saved = deepcopy((gi, t, n, y, modes))
+        data = Dict{Symbol,Any}(:J => 4, :gi => gi, :t => t, :modes => modes, :n => n, :y => y)
+        plan = bind_data(lower_rkppl(_pointwise_smooth_program(gather), data;
+            conditioned = (:y,), mod = @__MODULE__), data)
+        built = build_kernel(plan)
+        params = (; sd = 1.2, Z = reshape([0.3, -0.2, 0.1, 0.5], 4, 1), a = 0.2, phi = 18.0,
+            smooth = (; sigma = 0.8, beta_raw = [0.4, -0.3, 0.2]))
+        u = collect(Float64, unconstrain(built.layout, params))
+        sampler = prepare_sampler(built, plan, u; backend = AutoEnzyme(; mode = Enzyme.Reverse))
+        # The inverse link `mu` is stored, and the stable complement of the
+        # second shape reads `eta` again: `eta` is computed once, into a buffer
+        # both read, not once per reader with its gather (snag
+        # fused-row-operan-f914f8a0).
+        emitted = sprint(show, Base.remove_linenums!(deepcopy(code_expr(sampler.kernel))))
+        @test occursin(r"\beta = __cache_apply__\(", emitted)
+        @test occursin(r"_rk_one_minus_of, 1, ReactiveKernels\._RwFn\(LogExpFunctions\.logistic\), eta\)", emitted)
+        oracle(v) = let k = constrain(built.layout, v)
+            sigma, beta_raw = k.smooth.sigma, k.smooth.beta_raw
+            PHI = [sin(b * x) / sqrt(3) for x in t, b in 1:3]
+            eta = k.a .+ (k.Z .* k.sd)[gi, 1] .+ PHI * ((sigma ./ (1:3)) .* beta_raw)
+            mu = inv.(1 .+ exp.(.-eta))
+            logpdf(LogNormal(0, 0.5), k.sd) + log(k.sd) + sum(logpdf.(Normal(), k.Z)) +
+                logpdf(LogNormal(0, 1), sigma) + log(sigma) + sum(logpdf.(Normal(), beta_raw)) +
+                logpdf(Normal(), k.a) + logpdf(LogNormal(3, 0.5), k.phi) + log(k.phi) +
+                sum(logpdf(BetaBinomial(n[i], mu[i] * k.phi, (1 - mu[i]) * k.phi), y[i])
+                    for i in 1:n_rows)
+        end
+        gradient = similar(u)
+        value, _ = sampler_value_and_gradient!(sampler, gradient, u)
+        @test value ≈ oracle(u) rtol = 1e-12
+        for k in eachindex(u)
+            up, down = copy(u), copy(u)
+            up[k] += 1e-6
+            down[k] -= 1e-6
+            @test gradient[k] ≈ (oracle(up) - oracle(down)) / 2e-6 rtol = 1e-6 atol = 2e-6
+        end
+        @test (gi, t, n, y, modes) == saved
+        push!(bytes[gather], (_pointwise_primal_bytes(sampler.kernel, u),
+            _pointwise_reverse_bytes(sampler, gradient, u)))
+    end
+    # Naming the gather allocates nothing the inline spelling does not.
+    @test bytes[:named] == bytes[:inline]
+    # Nothing grows with the observations: no row-length vector, and none for
+    # the gradient's shadows.
+    primal, reverse = bytes[:named][2] .- bytes[:named][1]
+    @test primal <= 64
+    @test reverse <= 128
+end
+
 # A factor term `c[g]` of an affine predictor reads its coefficients by level
 # code, one gather per row, instead of multiplying full-rank dummies, an N×J
 # product per evaluation. Its intercept and covariate read their own

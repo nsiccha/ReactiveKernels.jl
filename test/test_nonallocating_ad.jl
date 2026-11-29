@@ -1002,6 +1002,71 @@ end
     @test slot[] === buffer
 end
 
+# A plate whose cells return arrays keeps its cell kernel in its slot, and the
+# differentiated program runs that kernel inside its own. A reshape in a cell
+# is a cached header step (`_array_header!`). Differentiated over the primal
+# kernel's slot, the header the exemplar call cached had a shadow of its own,
+# not a view of its parent's, so the gradient, pushforward and Hessian-vector
+# product read zero (snag nonallocating-pr-c4018422). The AD copy runs the
+# cell over slots of its own, without header slots.
+@kernel naad_reshaped_cells(u::Vector{Float64}, scale::Float64, who::Vector{Int}) = begin
+    eta = reshape(view(u, 1:8), 4, 2)
+    cells = plate(who) do j
+        E = reshape(exp.(scale .* eta[:, j]), 2, 2)
+        E * E
+    end
+    total::Float64 = sum(c -> sum(c), cells)
+end
+
+@testset "reshaped array cells of a nested plate keep their derivative" begin
+    ext = Base.get_extension(ReactiveKernels, :ReactiveKernelsMutatingFunctionsExt)
+    u = [0.1, -0.2, 0.3, 0.05, 0.5, 0.7, 0.2, 0.9]
+    have = (:u, :scale, :who)
+    bound = (; scale = 0.8, who = [1, 2, 1, 2, 2])
+    kb = prepare(naad_reshaped_cells; have, want = :total, bound)
+    kbna = prepare_nonallocating(naad_reshaped_cells, u; have, want = :total, bound)
+    prep = prepare_ad(kb, NA_AD_BACKEND, u; active = :u)
+    prepna = prepare_ad(kbna, NA_AD_BACKEND, u; active = :u)
+    v, g = ad_value_and_gradient(prep, u)
+    vna, gna = ad_value_and_gradient(prepna, u)
+    @test vna == v
+    @test gna == g
+    @test all(!iszero, gna)
+    @test naad_findiff(kb, u) ≈ gna rtol = 1e-6
+    # The AD caches own the nested slot: its cell kernel, arrays and slots.
+    primal, owned = kbna.caches, last(prepna.external_values).data
+    nested = findall(c -> c isa Base.RefValue && c[] isa ext._NestedPlateCache, primal)
+    @test !isempty(nested)
+    for i in nested
+        p, a = primal[i][], owned[i][]
+        @test a !== p && a.kernel !== p.kernel && a.result !== p.result
+        pc, ac = getfield(p.kernel, :caches), getfield(a.kernel, :caches)
+        @test !any(j -> pc[j] isa Base.RefValue && ac[j] === pc[j], eachindex(pc))
+        @test count(isnothing, ac) > count(isnothing, pc)
+    end
+    # A primal call at another point between gradients changes nothing.
+    kbna(u .+ 0.3)
+    @test ad_value_and_gradient(prepna, u)[2] == gna
+    @test ad_value_and_gradient(prepna, 2 .* u)[2] ≈ ad_value_and_gradient(prep, 2 .* u)[2]
+    # One differentiated type across bound numbers.
+    other = prepare_nonallocating(naad_reshaped_cells, u; have, want = :total,
+                                  bound = (; bound..., scale = 1.7))
+    @test typeof(prepare_ad(other, NA_AD_BACKEND, u; active = :u)) == typeof(prepna)
+    # Forward mode and the Hessian-vector product run the same cell copy. They
+    # are checked against the gradient above: the ordinary kernel's
+    # forward-over-reverse HVP of this program aborts the process in Enzyme
+    # (`double free or corruption`), with or without this repair.
+    dv = collect(range(-1.0, 1.0; length = 8))
+    forward = AutoEnzyme(; mode = Enzyme.Forward)
+    pf = prepare_ad_pushforward(kbna, forward, (dv,), u; active = :u)
+    @test only(ad_pushforward(pf, (dv,), u)) ≈ dot(gna, dv)
+    hna = prepare_ad_hvp(kbna, SecondOrder(forward, NA_AD_BACKEND), (dv,), u; active = :u)
+    h = 1e-6
+    hv = (ad_value_and_gradient(prep, u .+ h .* dv)[2] .-
+          ad_value_and_gradient(prep, u .- h .* dv)[2]) ./ (2h)
+    @test only(ad_hvp(hna, (dv,), u)) ≈ hv rtol = 1e-6
+end
+
 # A dotted composition's stable form is what the differentiated program runs:
 # the same gradient as `prepare` where `exp` overflows, and a step the rewrite
 # removed (`a` below) needs no seeding.

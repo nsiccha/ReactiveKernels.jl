@@ -5,8 +5,10 @@
 # Σ_{j<m} 1/(a + j). In the ordinary shape range each chunk carries four
 # interleaved product/derivative recurrences and costs one log and one
 # division. For large shapes, both values use the summed log1p correction
-# below. Longer whole counts use a differenced Stirling expansion where
-# subtracting the two log-gammas or digammas loses precision.
+# below. Longer whole counts, and fractional counts, of a shape of at least
+# _LOGRISING_STIRLING_MIN use a differenced Stirling expansion, where
+# subtracting the two log-gammas or digammas loses the increment; other
+# counts and shapes take the `loggamma`/`digamma` difference.
 # The partial in `m` is digamma(a + m). A count is data, so ordinary AD
 # selects only the `a` cut.
 const _LOGRISING_PRODUCT_MAX = 64
@@ -151,6 +153,15 @@ const _LOGRISING_SHORT_MAX = 32
     _logrising_product_domain(a, m) &
         ((m <= _LOGRISING_SHORT_MAX) | (a >= _LOGRISING_STIRLING_MIN))
 
+# The expansion holds for any finite count m >= 0 once both a and a + m are
+# at least _LOGRISING_STIRLING_MIN; whole counts are not required. It takes
+# what `_logrising_large_domain` leaves: a fractional count, and a shape of a
+# number type that has no large-shape threshold of its own.
+@_record_source @inline function _logrising_stirling_domain(a, m)
+    return (a >= _LOGRISING_STIRLING_MIN) & isfinite(a) &
+        (m >= 0) & isfinite(zero(a) + m)
+end
+
 # The product runs over `count` factors, zero off its domain, so an
 # evaluation of both arms (a vectorized backend's select) stays bounded.
 @_record_source @inline function _logrising_value(a, m)
@@ -158,7 +169,8 @@ const _LOGRISING_SHORT_MAX = 32
     count = product ? m : zero(m)
     rising = first(_logrising_product(a, count, false))
     return product ? rising : (_logrising_large_domain(a, m) ?
-        first(_logrising_large(a, m, false)) : _logrising_gamma_value(a, m))
+        first(_logrising_large(a, m, false)) : (_logrising_stirling_domain(a, m) ?
+            first(_logrising_stirling(a, m, false)) : _logrising_gamma_value(a, m)))
 end
 
 # Keep the gamma partial outside the primal's reachable call graph. Backends
@@ -168,7 +180,8 @@ end
     count = product ? m : zero(m)
     rising = _logrising_product(a, count, true)
     return product ? rising : (_logrising_large_domain(a, m) ?
-        _logrising_large(a, m, true) : _logrising_gamma_difference(a, m))
+        _logrising_large(a, m, true) : (_logrising_stirling_domain(a, m) ?
+            _logrising_stirling(a, m, true) : _logrising_gamma_difference(a, m)))
 end
 
 @kernel _rk_logrising_graph(a::Float64, m::Float64) = begin

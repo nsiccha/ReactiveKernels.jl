@@ -16,10 +16,10 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
-## 0.1.279
+## 0.1.281
 
-Requires ReactiveKernels 0.1.428 and ReactiveKernelsDistributionKernels
-0.1.18.
+Requires ReactiveKernels 0.1.434 and ReactiveKernelsDistributionKernels
+0.1.19.
 
 - An inverse link written in a parameter slot reaches the law in the
   coordinate the law declares for it, through one mechanism for every law and
@@ -91,6 +91,34 @@ Requires ReactiveKernels 0.1.428 and ReactiveKernelsDistributionKernels
 - An unweighted `LogNormal` response without censoring or truncation
   evaluates the part of its density that reads only the observations once at
   binding, as the count responses do.
+
+## 0.1.280
+
+`lower_rkppl(model::RKPPLModel, data; conditioned, frozen, cache)` takes the
+`frozen` and `cache` keywords of `lower_rkppl(ast, data; …)`, with the same
+meaning. Before, the model method took only `conditioned`, and any other
+keyword, `frozen = nothing` and `cache = nothing` included, raised a
+`MethodError`. A model carrying deferred scoped `merge` edits must be lowered
+as the model (lowering `model.ast` omits them), so such a model could neither
+lower a data-free design from a `frozen_values` record nor reuse a stored
+lowering. Now each input the record describes and the data omit is data of
+its recorded type and size, the plan carries the record, and a
+`LoweringCache` stores and replays the structural pass after the model's
+submodels are expanded with its scoped edits. The model method still takes no
+`mod`: a model lowers in the module it was captured in.
+
+## 0.1.279
+
+A `LoweringCache` reuses a program that calls a function the lowering module
+itself defines, such as a helper a builder generates into its definitions
+module (BRM's `constant(...)` emits one). The entry is keyed by that
+function's identity: later calls from the same module, in the same process or
+after loading a package image, reuse the structural pass, and a new method of
+the function is called by the replayed plan as by fresh lowering. Another
+module's function of the same name lowers anew. The entry holds the function,
+and with it its module, until the cache drops the entry, so keep the cache
+with the builder's definitions. Before, any such program took the ordinary
+lowering path on every call.
 
 ## 0.1.278
 

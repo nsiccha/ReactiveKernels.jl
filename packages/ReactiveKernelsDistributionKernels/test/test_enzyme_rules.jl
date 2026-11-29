@@ -90,10 +90,14 @@ end
 end
 
 # `logrising(a, m) = loggamma(a + m) - loggamma(a)`, the log rising factorial.
-# For whole counts the finite product gives an independent reference at any
-# positive shape, even when adding the count rounds back to the shape.
-_logrising_ref(a, m) = sum(j -> log(big(a) + j), 0:(m - 1); init = big"0.0")
-_logrising_dref(a, m) = sum(j -> inv(big(a) + j), 0:(m - 1); init = big"0.0")
+# Whole counts through 64 take the product path (value and `d/da` from one
+# pass) or, at a shape beyond its range, a two-term series; longer and
+# fractional counts at shapes of at least 256 the differenced Stirling
+# expansion; every other input the loggamma/digamma difference. BigFloat is
+# the oracle.
+_logrising_ref(a, m) = Float64(SpecialFunctions.loggamma(big(a) + m) -
+                               SpecialFunctions.loggamma(big(a)))
+_logrising_dref(a, m) = Float64(digamma(big(a) + m) - digamma(big(a)))
 
 @testset "logrising: one graph, product path and gamma-difference path" begin
     @test _DKS.logrising isa ScalarDerivativeRule
@@ -110,6 +114,21 @@ _logrising_dref(a, m) = sum(j -> inv(big(a) + j), 0:(m - 1); init = big"0.0")
         @test value == _DKS.logrising(a, m)
         @test value ≈ _logrising_ref(a, m) rtol = 1e-14 atol = 1e-14
         @test slope ≈ _logrising_dref(a, m) rtol = 1e-13
+    end
+    # Shapes far beyond the product range, where loggamma(a + m) - loggamma(a)
+    # loses every digit (at a = 1e20 the two log-gammas are about 4.5e21 and
+    # one ulp of them exceeds the increment), and fractional counts beyond it.
+    # The oracle needs enough bits to hold a + m exactly and the increment
+    # below the size of loggamma(a).
+    for a in (256.0, 1e5, 3e9, 1e15, 1e20, 2.5e23, 1e300),
+            m in (1, 7, 60, 64, 65, 2000, 35456, 2.5, 99.5)
+        value, slope = derivative_cut(_DKS.logrising, (true, false), a, m)
+        @test value == _DKS.logrising(a, m)
+        expected, expected_slope = setprecision(BigFloat, 4096) do
+            _logrising_ref(a, m), _logrising_dref(a, m)
+        end
+        @test value ≈ expected rtol = 1e-14
+        @test slope ≈ expected_slope rtol = 1e-13
     end
     # A Float64 count, a fractional count, and the count's own partial.
     @test _DKS.logrising(2.5, 3.0) ≈ _logrising_ref(2.5, 3) rtol = 1e-15

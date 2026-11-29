@@ -17,8 +17,13 @@ module _LoweringCaller end
 Own the reusable structural work of calls to `lower_rkppl(ast, data; cache)`.
 A package may keep the cache in its own image. Every call supplies its current
 data and optional frozen record. Input classifications, including the results
-of computed index definitions, are evaluated at each call. Unrecognized source
-or dependencies take the ordinary lowering path. Each result owns its mutable
+of computed index definitions, are evaluated at each call. A function that
+`mod` itself defines, such as a helper generated into a builder's module, is
+recognized by identity: calls from that module reuse the entry, and another
+module's function of the same name lowers anew. Such an entry holds the
+function, and with it its module, until the cache drops the entry, so keep
+the cache with the builder's definitions. Unrecognized source or
+dependencies take the ordinary lowering path. Each result owns its mutable
 plan storage. Drop the cache to release its entries.
 """
 struct LoweringCache
@@ -77,6 +82,20 @@ end
 struct _UncacheableLowering end
 const _UNCACHEABLE_LOWERING = _UncacheableLowering()
 
+# A function that the module a name is read from defines itself, such as a
+# helper a builder emits into its generated module, guards an entry by
+# identity. Another module's function of the same name lowers anew, while a
+# new method of the same function keeps the entry: a hit calls it through the
+# current module, as fresh lowering does. The key holds the function, and so
+# its module, while the cache holds the entry: keep the cache with the
+# builder's module, as a package that retains its definitions does.
+function _lowering_own_function(mod::Module, @nospecialize(value))
+    value isa Function && Base.issingletontype(typeof(value)) &&
+        isempty(typeof(value).parameters) && parentmodule(typeof(value)) === mod ||
+        return nothing
+    return Some(value)
+end
+
 # Read (including the absence of) the binding without forcing an import into
 # the caller's namespace. Julia's lookup must still see later definitions.
 function _lowering_global(mod::Module, name::Symbol)
@@ -88,6 +107,7 @@ function _lowering_global(mod::Module, name::Symbol)
         return (GlobalRef, Base, name)
     end
     guard = _lowering_binding(value)
+    guard === nothing && (guard = _lowering_own_function(mod, value))
     guard === nothing && return _UNCACHEABLE_LOWERING
     return (ReactiveKernels._global_isconst(mod, name), something(guard))
 end

@@ -7596,6 +7596,21 @@ function lower_with_ops(p::Plan; inline_embedded::Bool = false)
     ast, constants, _native_table(ast, callables), recipes
 end
 
+# The HAVE positions of a plan's batched port names, an alias's name included
+# (`_have_port_index`); `label` names the caller in its errors.
+function _plan_have_positions(p::Plan, names, label::String)
+    positions = Int[]
+    for name in names
+        index = _have_port_index(p.graph, p.have, name)
+        index === nothing && throw(ArgumentError(
+            "$label port :$name is not in the plan HAVE boundary"))
+        index in positions && throw(ArgumentError(
+            "$label ports name one HAVE port twice: :$name is :$(p.have[index].name)"))
+        push!(positions, index)
+    end
+    Tuple(positions)
+end
+
 function _batched_dependency_analysis(p::Plan, batched)
     graph = p.graph
     names = Tuple(batched isa Symbol ? (batched,) : batched)
@@ -7606,14 +7621,7 @@ function _batched_dependency_analysis(p::Plan, batched)
     length(unique(names)) == length(names) || throw(ArgumentError(
         "lower_batched batched ports must be unique; got $(names)"))
 
-    have_by_name = Dict(value.name => value for value in p.have)
-    mapped = Value[]
-    for name in names
-        value = get(have_by_name, name, nothing)
-        value === nothing && throw(ArgumentError(
-            "lower_batched port :$name is not in the plan HAVE boundary"))
-        push!(mapped, value)
-    end
+    mapped = Value[p.have[index] for index in _plan_have_positions(p, names, "lower_batched")]
     mapped_ids = Set(canon_id(graph, value.id) for value in mapped)
     dependencies = _plate_dependencies(p, mapped_ids)
     want = only(p.want)
@@ -7637,18 +7645,10 @@ function _replicated_dependency_analysis(p::Plan, batched)
         "position batching batched ports must be Symbols; got $(names)"))
     length(unique(names)) == length(names) || throw(ArgumentError(
         "position batching batched ports must be unique; got $(names)"))
-    have_by_name = Dict(value.name => value for value in p.have)
-    mapped = Value[]
-    for name in names
-        value = get(have_by_name, name, nothing)
-        value === nothing && throw(ArgumentError(
-            "position batching port :$name is not in the plan HAVE boundary"))
-        push!(mapped, value)
-    end
+    positions = _plan_have_positions(p, names, "position batching")
+    mapped = Value[p.have[index] for index in positions]
     mapped_ids = Set(canon_id(graph, value.id) for value in mapped)
     dependencies = _plate_dependencies(p, mapped_ids)
-    positions = Tuple(
-        findfirst(value -> value.name === name, p.have) for name in names)
     input_types = Tuple{(valtype(p.have[index]) for index in positions)...}
     for T in input_types.parameters
         _replica_expected_rank(T)
@@ -9932,7 +9932,9 @@ _replica_output_type(::Type{T}) where {T<:Union{Tuple,NamedTuple}} =
     !isconcretetype(T) || all(_replica_output_type, fieldtypes(T))
 _replica_output_type(::Type) = false
 
-function _replica_batch_indices(boundary, batched)
+# `graph` resolves a port named by an alias (`_have_alias_index`); `nothing`
+# where the target holds no plan.
+function _replica_batch_indices(boundary, batched, graph::Union{Graph,Nothing})
     names = Tuple(batched isa Symbol ? (batched,) : batched)
     isempty(names) && throw(ArgumentError("replica requires at least one batched port"))
     length(unique(names)) == length(names) || throw(ArgumentError(
@@ -9944,17 +9946,28 @@ function _replica_batch_indices(boundary, batched)
     # adding `sort!` methods, such as Pkg (`construction_iteration.jl`).
     indices = Int[]
     for name in names
-        index = findfirst(value -> value.name === name, boundary)
+        index = _have_port_index(graph, boundary, name)
         index === nothing && throw(ArgumentError(
             "replica batched port :$name is not in the prepared HAVE boundary"))
+        index in indices && throw(ArgumentError(
+            "replica batched ports name one HAVE port twice: :$name is " *
+            ":$(boundary[index].name)"))
         push!(indices, index)
     end
     Tuple(sort!(indices))
 end
 
+# The boundary's own names of the batched ports, in boundary order: what the
+# position lowering reads them by.
+_replica_batched_names(boundary, indices) = Tuple(boundary[i].name for i in indices)
+
+# The graph a target's HAVE boundary was planned in, or `nothing`.
+_boundary_graph(@nospecialize(target)) = nothing
+_boundary_graph(target::PreparedKernel) = getfield(target, :plan).graph
+
 function _replica(target, batched)
     boundary = inputs(target)
-    indices = _replica_batch_indices(boundary, batched)
+    indices = _replica_batch_indices(boundary, batched, _boundary_graph(target))
     input_types = Tuple{(valtype(boundary[i]) for i in indices)...}
     for T in input_types.parameters
         _replica_expected_rank(T)
@@ -10028,10 +10041,11 @@ Base.@nospecializeinfer function _replica_graph(@nospecialize(target::PreparedKe
     plan = getfield(target, :plan)::Plan
     boundary = getfield(target, :inputs)::Tuple
     wants = getfield(target, :outputs)::Tuple
-    indices = _replica_batch_indices(boundary, batched)
+    indices = _replica_batch_indices(boundary, batched, plan.graph)
     _replicated_graph_plan(plan) || throw(ArgumentError(
         "scalar kernel requires the complete-callable replica fallback"))
-    ast, constants, callables = _lower_replicated_with_ops(plan; batched)
+    ast, constants, callables = _lower_replicated_with_ops(
+        plan; batched = _replica_batched_names(boundary, indices))
     native = compile(ast)
     input_types = Tuple{Any[valtype(boundary[i]) for i in indices]...}
     output_types = Tuple{Any[valtype(value) for value in wants]...}
@@ -10407,8 +10421,8 @@ unless `simplify = false` or the project preference turns them off.
 """
 function _prepare_batched(p::Plan; batched, reduce = :+, simplify = nothing)
     batched_names = Set{Symbol}(batched isa Symbol ? (batched,) : batched)
-    input_index = findfirst(v -> v.name in batched_names, p.have)
-    input_index === nothing && throw(ArgumentError(
+    any(name -> _have_port_index(p.graph, p.have, name) !== nothing, batched_names) ||
+        throw(ArgumentError(
         "lower_batched: none of the have ports are batched (batched = $(sort(collect(batched_names))))"))
 
     native_ast = lower_batched(p; batched = batched, reduce = reduce)

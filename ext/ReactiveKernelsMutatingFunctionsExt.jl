@@ -126,6 +126,20 @@ end
     cache_apply!(slot, op, args...)
 ReactiveKernels._ad_na_cache_driver(::typeof(cache_apply!)) = cache_fill!
 
+# The differentiated program's copy of a nested plate's slot: its own cell
+# arrays and an AD copy of the cell kernel (`ReactiveKernels._ad_na_owned_kernel`),
+# never the primal kernel's, which a primal call between gradients overwrites.
+function ReactiveKernels._ad_na_owned_seed(cache::_NestedPlateCache)
+    primal = cache.result
+    result = similar(primal)
+    for index in eachindex(primal)
+        isassigned(primal, index) && (result[index] = copy(primal[index]))
+    end
+    _NestedPlateCache(ReactiveKernels._ad_na_owned_kernel(cache.kernel), result)
+end
+ReactiveKernels._ad_na_owned_cell_value(cache::_NestedPlateCache) =
+    ReactiveKernels._ad_na_owned_seed(cache)
+
 # The reactive getter injects a `cache_apply(cache, op, args...) -> newcache`
 # helper that takes the slot VALUE (not the Ref) and returns the value the
 # getter stores back. `MutatingFunctions.apply!!` already has that exact

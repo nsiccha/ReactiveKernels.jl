@@ -233,8 +233,8 @@ _scheduled_workers(@nospecialize(residual), schedule::NativeScheduling) =
 function _position_schedule(@nospecialize(kernel::PreparedKernel), @nospecialize(batched),
                             schedule::NativeScheduling, mode::Val{Reuse}) where {Reuse}
     boundary = inputs(kernel)
-    indices = _replica_batch_indices(boundary, batched)
-    batched = Tuple(boundary[i].name for i in indices)
+    indices = _replica_batch_indices(boundary, batched, kernel.plan.graph)
+    batched = _replica_batched_names(boundary, indices)
     _replicated_graph_plan(kernel.plan) || throw(ArgumentError(
         "scalar kernel requires the complete-callable replica fallback"))
     analysis = _replicated_dependency_analysis(kernel.plan, batched)

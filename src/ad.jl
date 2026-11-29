@@ -917,6 +917,56 @@ _ad_na_owned_seed(x::LinearAlgebra.Cholesky) = copy(x)
 _ad_na_owned_seed(x::LinearAlgebra.LowerTriangular{T,Matrix{T}}) where {T} =
     LinearAlgebra.LowerTriangular(copy(parent(x)))
 
+# A plate whose cells return arrays keeps its cell kernel in its slot (the
+# MutatingFunctions extension's nested plate cache), and the differentiated
+# program runs that kernel's step program inside its own. The AD copy of such
+# a cell kernel runs the same body over slots of its own, as the outer
+# program's slots are, and without header slots: a reshape header the
+# exemplar call cached is shadowed as a zeroed array of its own, not as a view
+# of its parent's shadow, so an adjoint written through it never reached the
+# active input and the gradient read zero (snag nonallocating-pr-c4018422).
+function _ad_na_owned_kernel(
+        kernel::NonAllocatingKernel{F,K,O,C,A,IN,OUT,S}) where {F,K,O,C,A,IN,OUT,S}
+    headers = _ad_na_header_slots!(Set{Int}(), getfield(kernel, :ast))
+    primal = getfield(kernel, :caches)
+    caches = ntuple(i -> i in headers ? nothing : _ad_na_owned_slot(primal[i]),
+                    length(primal))
+    NonAllocatingKernel{S}(getfield(kernel, :f), getfield(kernel, :constants),
+        getfield(kernel, :callables), caches, getfield(kernel, :cache_apply),
+        getfield(kernel, :inputs), getfield(kernel, :outputs), getfield(kernel, :plan),
+        getfield(kernel, :ast))
+end
+
+# The cache slots a program's reshape headers keep, including those inside
+# its extracted plate programs, which read the same table.
+function _ad_na_header_slots!(slots::Set{Int}, node)
+    if node isa _PlateProgram
+        _ad_na_header_slots!(slots, node.ast)
+    elseif node isa Expr && node.head !== :quote
+        if node.head === :call && first(node.args) == GlobalRef(@__MODULE__, :_array_header!)
+            step = _table_slot(node.args[2], _CACHES_ARG)
+            step === nothing || push!(slots, step)
+        end
+        foreach(arg -> _ad_na_header_slots!(slots, arg), node.args)
+    end
+    slots
+end
+
+# A cell kernel's own driver stores each result back into its slot, so an
+# owned slot keeps the slot's declared type where the copy has it; a nested
+# plate's copy has a cell kernel of another type.
+_ad_na_owned_slot(slot) = slot
+function _ad_na_owned_slot(slot::Base.RefValue{T}) where {T}
+    owned = _ad_na_owned_cell_value(slot[])
+    owned isa T ? Base.RefValue{T}(owned) : Base.RefValue{typeof(owned)}(owned)
+end
+_ad_na_owned_cell_value(x) = x
+_ad_na_owned_cell_value(x::Array) = copy(x)
+_ad_na_owned_cell_value(x::Tuple) = map(_ad_na_owned_cell_value, x)
+_ad_na_owned_cell_value(x::LinearAlgebra.Cholesky) = _ad_na_owned_seed(x)
+_ad_na_owned_cell_value(x::LinearAlgebra.LowerTriangular{T,Matrix{T}}) where {T} =
+    _ad_na_owned_seed(x)
+
 # Re-wrap one seeded primal slot as a concretely-typed AD-owned slot.
 function _ad_na_concretize_cache(slot::Base.RefValue, step::Int, op)
     if slot[] === nothing
@@ -1142,6 +1192,13 @@ function _ad_na_rebound(kernel::NonAllocatingKernel, program::_ADNAProgram)
     program.f, ad_caches, ad_constants, ops, program.stmts, program
 end
 
+# Prepared kernel types can encode an entire model. Keep function names and
+# source locations without printing those types in every stack frame.
+function _ad_exemplar_exception(err, bt)
+    frames = [Base.StackTraces.StackFrame(f.func, f.file, f.line) for f in stacktrace(bt)]
+    CapturedException(err, frames)
+end
+
 # Seed the primal caches with one call at the exemplars. Preparation needs the
 # exemplars' types and shapes, not a point where the program evaluates: a call
 # that throws (an ODE that does not integrate at the exemplar, a domain error)
@@ -1162,7 +1219,7 @@ function _ad_na_seed!(kernel::NonAllocatingKernel, exemplars::Tuple)
               "program threw there. The preparation continues: the operations " *
               "that evaluation did not reach allocate on every gradient call, " *
               "with unchanged values and gradients. Prepare at a point where " *
-              "the program evaluates for their buffers to be reused." exception = err
+              "the program evaluates for their buffers to be reused." exception = _ad_exemplar_exception(err, catch_backtrace())
     end
     nothing
 end
@@ -1276,6 +1333,10 @@ _ad_hidden_operands(::_ADNonAllocatingKernelCall{I,true}, values) where {I} =
 
 function _ad_active_index(kernel::_ADKernel, active::Symbol)
     matches = findall(input -> input.name === active, inputs(kernel))
+    if isempty(matches)
+        index = _have_alias_index(kernel.plan.graph, inputs(kernel), active)
+        index === nothing || return index
+    end
     isempty(matches) && throw(ArgumentError(
         "active port :$active is not in the selected HAVE boundary " *
         "$(Tuple(input.name for input in inputs(kernel)))"))
@@ -2934,7 +2995,7 @@ end
 
 function replica(prepared::PreparedADKernel{I}; batched) where {I}
     boundary = inputs(prepared.kernel)
-    indices = _replica_batch_indices(boundary, batched)
+    indices = _replica_batch_indices(boundary, batched, prepared.kernel.plan.graph)
     input_types = Tuple{(valtype(boundary[i]) for i in indices)...}
     foreach(_replica_rank, input_types.parameters)
     active_type = I isa Int ? valtype(boundary[I]) :
