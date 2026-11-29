@@ -171,6 +171,20 @@ end
 
 function _centering_cells(built, plan::StructuralPlan, cells::NamedTuple;
         u0, on_error)
+    r = _centering_records(built, plan, cells; u0, on_error)
+    kernel = isempty(r.kernel_names) ? nothing :
+        _centering_kernel(r.built, plan, Tuple(r.kernel_names); on_error)
+    chains = _centering_chains(r.built, plan, r.layout, r.entries, r.exemplar,
+        r.selected, r.selected_ids, cells; on_error)
+    (; kernel, records = r.records, chains, dimension = r.layout.total)
+end
+
+# The validated cells of `adaptive_centering_problem` and of a charted
+# `jax_source` (`chart.jl`): one record per selected latent, in level then
+# packed-coordinate order, and the endpoint families its location and
+# log-scale name (`kernel_names`: a graph value's name or a constant).
+function _centering_records(built, plan::StructuralPlan, cells::NamedTuple;
+        u0, on_error)
     isbound(plan) || throw(ContractValidationError(
         "[centering] adaptive_centering_problem requires a bound plan"))
     built = _binding_build(built, plan)
@@ -258,11 +272,7 @@ function _centering_cells(built, plan::StructuralPlan, cells::NamedTuple;
     # need not match packed coordinate order: within a level, increasing
     # indices let WarmupHMC share one kernel evaluation over the level's cells.
     sort!(records; by = cell -> (cell.stage, cell.offset))
-    kernel = isempty(kernel_names) ? nothing :
-        _centering_kernel(built, plan, Tuple(kernel_names); on_error)
-    chains = _centering_chains(built, plan, layout, entries, exemplar,
-        selected, selected_ids, cells; on_error)
-    (; kernel, records, chains, dimension = layout.total)
+    (; built, layout, entries, exemplar, selected, selected_ids, records, kernel_names)
 end
 
 # The recurrences `markov_chains` marked, sorted by name: those whose

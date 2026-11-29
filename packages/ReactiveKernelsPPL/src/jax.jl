@@ -5,7 +5,8 @@
 # one module serves every binding of the same program.
 
 """
-    jax_source(built, plan; values = (), doc = nothing, float_type = Float64, plate_layout = nothing) -> JAXSource
+    jax_source(built, plan; values = (), doc = nothing, float_type = Float64, plate_layout = nothing,
+               cells = nothing) -> JAXSource
 
 A Python module for the `build_kernel` output `built`, evaluating the program
 with `jax.numpy` over the sampler boundary: the packed unconstrained
@@ -27,6 +28,21 @@ parameters, then the prepared data. Its functions:
   returned once). A submodel's values are nested under its name, as native
   `constrain(layout, u)` nests them, and the value of a submodel call `e` whose
   name holds other values is under `return` there: `constrain(u, **p)["e"]["return"]`.
+
+`cells` makes a model's partial centering a runtime argument. It takes the
+cells of `adaptive_centering_problem` (`(z = (location = :z_location,
+log_scale = :z_log_scale, target = 0.0),)`, without `source`), and every
+function then takes `(q, chart, **prepared)`, where `chart` is a dict of one
+chart value `c` per cell. The cells' packed coordinates are chart
+coordinates `q = c·loc + exp(c·ls)·(m − t·loc)·exp(−t·ls)` of their model
+values `m`, with the cell's location `loc`, log-scale `ls` and authored
+target `t`. The density adds `Σ (t − c)·ls` over each cell's elements, so
+`c = t` gives the module without `cells`. The chart is computed in the
+program: the endpoints are evaluated once and shared with the model's own
+terms, nested cells read their parents' model values, and one compiled
+function serves every chart value. `to_model` returns the packed model
+coordinates, `endpoints` each cell's location and log-scale at the model
+point, and the constant `CELLS` the cells' names, targets and levels.
 
 `plate_layout = :groups` lets the Python caller group a plate's prepared
 ragged rows by length. In a module with eligible plates, pass
@@ -80,25 +96,33 @@ the program in Julia's latest world: a function that builds a model and
 translates it needs no `Base.invokelatest`.
 """
 ReactiveKernels.jax_source(built::NamedTuple, plan::StructuralPlan; values = (), doc = nothing,
-                           float_type = Float64, plate_layout = nothing) =
+                           float_type = Float64, plate_layout = nothing, cells = nothing) =
     # In the latest world, as `ReactiveKernels.jax_source` translates: a
     # program built in the caller's own function call has methods its world
     # does not see.
     ReactiveKernels._translate_in_latest_world(ReactiveKernels.JAXSource) do
         ReactiveKernels._jax_with_float_type(float_type) do
-            _jax_module_of(built, plan; values, doc, float_type, plate_layout)
+            _jax_module_of(built, plan; values, doc, float_type, plate_layout, cells)
         end
     end
-function _jax_module_of(built, plan; values, doc, float_type, plate_layout = nothing, events = (;))
+function _jax_module_of(built, plan; values, doc, float_type, plate_layout = nothing, events = (;),
+                        cells = nothing)
     built = _binding_build(built, plan)
     isbound(plan) || throw(ContractValidationError(
         "[jax] jax_source requires a bound plan (bind_data first)"))
     _check_built_program(built, plan)
     _refuse_integer_conditional_values(plan, built.spec, values)
-    have = _query_have(plan)
+    # A charted program (`chart.jl`): the packed coordinates of the selected
+    # latents are chart coordinates, and the chart is a runtime argument.
+    chart = cells === nothing ? nothing : _chart_program(built, plan, cells)
+    isempty(events) || chart === nothing || throw(ContractValidationError(
+        "[jax] a partitioned module has no charted form yet"))
+    spec = chart === nothing ? built.spec : chart.spec
+    have = chart === nothing ? _query_have(plan) : chart.have
     data = _query_bound(plan)
     types = merge((; unconstrained = Vector{Float64}),
                   NamedTuple{keys(data)}(map(typeof, Tuple(data))))
+    chart === nothing || (types = merge(types, (; _ppl_chart = chart.chart_type)))
     integers = filter(e -> e.kind === :integer, built.layout.entries)
     if !isempty(integers)
         tree = _scope_namedtuple(Any[(get(built.layout.name_paths, e.name, (e.name,)),
@@ -123,11 +147,19 @@ function _jax_module_of(built, plan; values, doc, float_type, plate_layout = not
     # the call's own value under `return` there (`_jax_value_paths`).
     paths = _jax_value_paths([get(built.layout.name_paths, name, (name,)) for name in returned])
     constrained = _scope_namedtuple(Any[(p, n) for (p, n) in zip(paths, returned)])
-    functions = (log_density = workflow_wants(:sampler),
-                 log_prior = workflow_wants(:prior),
-                 log_likelihood = workflow_wants(:likelihood),
-                 log_jacobian = workflow_wants(:log_jacobian),
-                 constrain = constrained, events...)
+    functions = chart === nothing ?
+        (log_density = workflow_wants(:sampler),
+         log_prior = workflow_wants(:prior),
+         log_likelihood = workflow_wants(:likelihood),
+         log_jacobian = workflow_wants(:log_jacobian),
+         constrain = constrained, events...) :
+        (log_density = chart.wants.log_density,
+         log_prior = chart.wants.log_prior,
+         log_likelihood = chart.wants.log_likelihood,
+         log_jacobian = chart.wants.log_jacobian,
+         constrain = constrained,
+         to_model = chart.wants.to_model,
+         endpoints = chart.wants.endpoints)
     # The layout's data-derived positions and axis lengths (`_layout_reads`):
     # `prepare_data` returns them, and `dimension`/`parameters` read them, so
     # the module states no binding's sizes. A layout that reads no data is
@@ -144,6 +176,11 @@ function _jax_module_of(built, plan; values, doc, float_type, plate_layout = not
             transform = String(entry.transform), dims = Tuple(entry.dims))
             for entry in built.layout.entries],
         data_meta...)
+    # The charted cells by level, then packed order: the name `chart` keys, the
+    # authored target and the level. Packed positions are `PARAMETERS`' (or
+    # `parameters(prepared)`'s when sizes read data).
+    chart === nothing || (constants = merge(constants, (CELLS = [
+        (name = String(c.name), target = c.target, level = c.level) for c in chart.cells],)))
     definitions = _jax_data_definitions(plan, keys(data))
     # The authored value behind a bound copy only the program reads
     # (`_rkppl_value_r => :r`): the caller passes it, and `jax_source` types
@@ -177,13 +214,21 @@ function _jax_module_of(built, plan; values, doc, float_type, plate_layout = not
         doc,
         "Data: " * join(string.(_jax_data_name.(k for k in keys(data) if !(k in defined))), ", ") * ".",
         model_docs)
-    call = isempty(integers) ? "f(u, **prepared)" : "f(u, discrete, **prepared)"
-    over = " at `unconstrained`, the packed unconstrained parameters (length " *
-        "`dimension(prepared)`), for the data `prepare_data` returned: `" * call * "`." *
+    call = "f(u, " * (isempty(integers) ? "" : "discrete, ") *
+        (chart === nothing ? "" : "chart, ") * "**prepared)"
+    over = (chart === nothing ?
+            " at `unconstrained`, the packed unconstrained parameters (length " *
+            "`dimension(prepared)`), for the data `prepare_data` returned: `" * call * "`." :
+            " at `unconstrained`, the packed chart coordinates (length " *
+            "`dimension(prepared)`; the charted cells' coordinates are " *
+            "`q = c·loc + exp(c·ls)·(m − t·loc)·exp(−t·ls)` of their model values `m`), " *
+            "under `chart`, a dict of one chart value `c` per cell in `CELLS`, for the " *
+            "data `prepare_data` returned: `" * call * "`. One compiled function serves " *
+            "every chart value.") *
         (isempty(integers) ? "" :
          " The `discrete` argument is a nested dictionary of integer parameter values; " *
          "array values retain their declared shapes. Differentiate with respect to `u`.")
-    function_docs = (
+    function_docs = merge((
         log_density = "The log density a sampler targets" * over *
             "\n\nThe sum of `log_prior`, `log_likelihood` and `log_jacobian`.",
         log_prior = "The log prior density of the constrained parameters" * over,
@@ -192,19 +237,41 @@ function _jax_module_of(built, plan; values, doc, float_type, plate_layout = not
         constrain = "The constrained value of each parameter, and of each requested value," *
             over * " Returns a dict, a submodel's values nested under its name (a " *
             "submodel call's own value under `return` there):\n\n" *
-            join(map(entry, paths), "\n"))
-    src = _absent_refusal(plan, built.spec, have, :posterior) do
+            join(map(entry, paths), "\n")),
+        chart === nothing ? (;) :
+        (to_model = "The packed model coordinates of the parameters" * over *
+             " The same layout as the module without `cells` takes.",
+         endpoints = "The location and log-scale of each charted cell at the model point" *
+             over * " Returns a dict by cell name of dicts with `location` and `log_scale`, " *
+             "scalars or arrays of the latent's shape as authored."))
+    src = _absent_refusal(plan, spec, have, :posterior) do
         # The definitions' callees resolve as `bind_data` resolves them
         # (`_eval_callee`): in the generated scope, whatever the caller imported.
         # The density functions answer -inf where a numerical method fails,
         # as the native sampler targets answer -Inf; `constrain` raises.
-        jax_source(built.spec; have, functions, types, constants, module_docstring = module_doc, data,
+        jax_source(spec; have, functions, types, constants, module_docstring = module_doc, data,
                    definitions, definitions_module = PPLGeneratedModels,
                    keep = Tuple(sizes), function_docs, float_type, plate_layout,
                    source_regions = _jax_submodel_regions(built, plan),
                    rejecting = (:log_density, :log_prior, :log_likelihood, :log_jacobian))
     end
     _jax_with_layout(src, built.layout)
+end
+
+# A charted cell's chart value (`chart.jl`): the caller's dict by cell name,
+# or RK's positional form of the chart's named tuple.
+function ReactiveKernels._jax_function_call(ctx::ReactiveKernels._JaxContext,
+        ::typeof(_chart_value), args::Vector{ReactiveKernels._PyVal})
+    chart, name = args
+    key = ReactiveKernels._jax_static_symbol(ctx, name)
+    i = findfirst(==(key), fieldnames(chart.T))
+    i === nothing && ReactiveKernels._jax_error("the chart has no cell `", key, "`")
+    positional = ReactiveKernels._jax_call(ctx, getproperty,
+        [chart, ReactiveKernels._jax_literal(key)])
+    code = "(" * chart.code * "[" * repr(String(key)) * "] if isinstance(" *
+        chart.code * ", dict) else " * positional.code * ")"
+    ReactiveKernels._jax_bind!(ctx, :chart_value,
+        ReactiveKernels._PyVal(code, fieldtype(chart.T, i), chart.static))
 end
 
 _integer_namedtuple_type(T::Type) = T
