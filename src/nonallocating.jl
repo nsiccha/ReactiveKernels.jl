@@ -1802,7 +1802,6 @@ function _nonalloc_store_shared_cells!(prog::_StepProgram, types::Dict{Symbol,An
     end
     body
 end
-@inline _cell_broadcast_recipe(a::_CellBroadcast) = a.broadcast
 # Whether a broadcast type has more than 32 operands at some level.
 _nonalloc_wide_type(@nospecialize(B)) = B isa DataType && B <: Base.Broadcast.Broadcasted &&
     (fieldcount(B.parameters[4]) > 32 || any(_nonalloc_wide_type, fieldtypes(B.parameters[4])))
