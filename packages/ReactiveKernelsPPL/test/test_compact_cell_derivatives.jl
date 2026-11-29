@@ -372,3 +372,107 @@ _ccd_grouped_data(n) = (; group = ["g$g" for g in 1:n],
         @test measured[2].third_bytes <= measured[1].third_bytes + 1024 broken = forced_bounds
     end
 end
+
+# A per-series AR(1) walk (BRM's `cdar`: a `scan` per series inside a `plate`)
+# read by a cell, the series' innovations gathered as `vec(eta)[rows[g]]`. That
+# window read the innovations entry by entry inside its position lookup, and
+# Enzyme's reverse over forward over forward then did not finish compiling in
+# 20 minutes for this cell, compact or as a per-entry term of its sum, where it
+# now takes one to four (snag `per-entry-scan-t-01a68761`). The same walk read
+# through matrix rows, `eta[g, :]`, never took that path: it is the oracle here.
+ReactiveKernels.@kernel _ccd_walk_vec(eta, rho, rows, group, step) = begin
+    flat = vec(eta)
+    walk = ReactiveKernels.plate(rows) do r
+        e = flat[r]
+        path = ReactiveKernels.scan(e, 1:length(r); init = 0.0) do d, x, w
+            next = rho * d + x
+            return (next, next)
+        end
+        return path
+    end
+    values = ReactiveKernels.plate(group, step) do g, s
+        return walk[g][s]
+    end
+    return values
+end
+ReactiveKernels.@kernel _ccd_walk_rows(eta, rho, series, group, step) = begin
+    walk = ReactiveKernels.plate(series) do g
+        e = eta[g, :]
+        path = ReactiveKernels.scan(e, 1:length(e); init = 0.0) do d, x, w
+            next = rho * d + x
+            return (next, next)
+        end
+        return path
+    end
+    values = ReactiveKernels.plate(group, step) do g, s
+        return walk[g][s]
+    end
+    return values
+end
+const _CCD_WALK_VEC = @rkppl begin
+    rho ~ Beta(8.0, 2.0)
+    eta[1:P, 1:W] .~ Normal.(0, 1)
+    level = _ccd_walk_vec(eta, rho, series_rows, group, step)
+    mu = level[pos]
+    @plate for i in eachindex(z)
+        z[i] ~ Normal(sum(exp.(0.1 .* mu[zrows[i]])), 1.0)
+    end
+end
+const _CCD_WALK_ROWS = @rkppl begin
+    rho ~ Beta(8.0, 2.0)
+    eta[1:P, 1:W] .~ Normal.(0, 1)
+    level = _ccd_walk_rows(eta, rho, series, group, step)
+    mu = level[pos]
+    @plate for i in eachindex(z)
+        z[i] ~ Normal(sum(exp.(0.1 .* mu[zrows[i]])), 1.0)
+    end
+end
+
+@testset "compact cell derivatives: a series walk read through vec(eta)[rows[g]]" begin
+    P, W, H = 3, 2, 2
+    hours = repeat(1:W; inner = H)
+    data = (; P, W, group = repeat(1:P; inner = W), step = repeat(1:W; outer = P),
+        pos = [(g - 1) * W + w for g in 1:P for w in hours],
+        zrows = [collect(((g - 1) * W * H + 1):(g * W * H)) for g in 1:P])
+    vec_bound = _CCD_WALK_VEC(; data..., series_rows = [collect(g:P:(P * W)) for g in 1:P]) |
+        (; z = [0.3, -0.2, 0.5])
+    rows_bound = _CCD_WALK_ROWS(; data..., series = collect(1:P)) | (; z = [0.3, -0.2, 0.5])
+    vec_built, rows_built = build_kernel(vec_bound), build_kernel(rows_bound)
+    names = string.(coordinate_names(vec_built.layout))
+    @test names == string.(coordinate_names(rows_built.layout))
+    u = [0.05 + 0.02i for i in eachindex(names)]
+    # Series 1's innovations; the cell and its third entry (week 2) read both.
+    indices = [findfirst(==("eta.1.$w"), names) for w in 1:W]
+    m = length(indices)
+    v = [0.7, -0.4]
+    active = u[indices] .+ 0.05
+    partitioned = (:eta => collect(1:P),)
+    third(built, bound) = prepare_compact_cell_ad(prepare_ad_third, built, bound, :z, u,
+        indices, _CCD_THIRD, (v,); partitioned, locality = :error)
+    t_vec, t_rows = third(vec_built, vec_bound), third(rows_built, rows_bound)
+    factors = prepare_cell_factors(vec_built, vec_bound, :z; locality = :error,
+        partitioned, u0 = u)
+    @test length(cell_reductions(factors)) == 1
+    term = 1 + H
+    h_term = prepare_cell_factor_ad(prepare_ad_hvp, factors, 1, u, indices, _CCD_SECOND,
+        (v,); cell0 = 1, term0 = term)
+    t_term = prepare_cell_factor_ad(prepare_ad_third, factors, 1, u, indices, _CCD_THIRD,
+        (v,); cell0 = 1, term0 = term)
+    delta = 1e-5
+    _ccd_static() do
+        g, (hv,), (tv,) = ad_gradient_hvp_and_third(t_vec, (v,), u, active, indices, 1)
+        g_rows, (hv_rows,), (tv_rows,) = ad_gradient_hvp_and_third(t_rows, (v,), u,
+            active, indices, 1)
+        @test g ≈ g_rows rtol = 1e-12
+        @test hv ≈ hv_rows rtol = 1e-12
+        @test tv ≈ tv_rows rtol = 1e-12
+        # The term's ∇(vᵀ H v) against central differences of its own vᵀ H v.
+        quadratic(x) = dot(only(last(ad_gradient_and_hvp(h_term, (v,), u, active .+ x,
+            indices, 1, term))), v)
+        expected = [(quadratic(delta .* _ccd_unit(k, m)) -
+                     quadratic(-delta .* _ccd_unit(k, m))) / (2delta) for k in 1:m]
+        _, _, (tv_term,) = ad_gradient_hvp_and_third(t_term, (v,), u, active, indices, 1,
+            term)
+        @test tv_term ≈ expected rtol = 1e-6 atol = 1e-8
+    end
+end

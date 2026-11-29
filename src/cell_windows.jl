@@ -858,10 +858,19 @@ end
     sort!(unique!(Int[mod1(u, length(first(shape))) for u in U]))
 @inline _cell_vec_window(data, R::Integer, u::Integer, shape::Tuple) =
     [_cell_vec_entry(data, 1, isempty(shape) ? 1 : cld(u, length(first(shape))))]
+# Each position's window row and trailing entry are integers, computed first;
+# the data is then gathered once at them (`_cell_vec_gather`). Reading the data
+# entry by entry inside that lookup (`[x[p(u), t(u)] for u in U]` over a view of
+# the compact packed point) made Enzyme's reverse over forward over forward
+# (`prepare_ad_third`, an order-2 cell accumulator) of a cell reading
+# `vec(eta)[rows[g]]` not finish compiling in 1 h 47 min, where this form
+# compiles in one to four minutes (snag `per-entry-scan-t-01a68761`). As in
+# `_cell_local_rows`, a gather's positions are computed apart from its data.
 function _cell_vec_window(data, R::Vector{Int}, U::Vector{Int}, shape::Tuple)
     isempty(shape) && return [_cell_vec_entry(data, 1, 1) for _ in U]
     n = length(first(shape))
-    [_cell_vec_entry(data, searchsortedfirst(R, mod1(u, n)), cld(u, n)) for u in U]
+    _cell_vec_gather(data, Int[searchsortedfirst(R, mod1(u, n)) for u in U],
+        Int[cld(u, n) for u in U])
 end
 # Entry `t` (linear over the trailing axes) of window row `p`.
 @inline _cell_vec_entry(data::Number, p::Int, t::Int) = data
@@ -869,6 +878,20 @@ end
     (t == 1 || throw(BoundsError(data, (p, t))); data[p])
 @inline _cell_vec_entry(data::AbstractArray, p::Int, t::Int) =
     data[p, CartesianIndices(Base.tail(axes(data)))[t]]
+# The entries `ts[k]` of window rows `ps[k]`, as `_cell_vec_entry` reads them
+# one at a time, in one gather.
+@inline _cell_vec_gather(data::Number, ps::Vector{Int}, ts::Vector{Int}) =
+    [_cell_vec_entry(data, p, t) for (p, t) in zip(ps, ts)]
+@inline function _cell_vec_gather(data::AbstractVector, ps::Vector{Int}, ts::Vector{Int})
+    for (p, t) in zip(ps, ts)
+        t == 1 || throw(BoundsError(data, (p, t)))
+    end
+    data[ps]
+end
+@inline function _cell_vec_gather(data::AbstractArray, ps::Vector{Int}, ts::Vector{Int})
+    trailing = CartesianIndices(Base.tail(axes(data)))
+    data[[CartesianIndex(p, Tuple(trailing[t])...) for (p, t) in zip(ps, ts)]]
+end
 
 # ---------------------------------------------------------------- analysis
 
