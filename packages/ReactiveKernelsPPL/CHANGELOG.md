@@ -16,9 +16,9 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
-## 0.1.276
+## 0.1.279
 
-Requires ReactiveKernels 0.1.426 and ReactiveKernelsDistributionKernels
+Requires ReactiveKernels 0.1.428 and ReactiveKernelsDistributionKernels
 0.1.18.
 
 - An inverse link written in a parameter slot reaches the law in the
@@ -91,6 +91,66 @@ Requires ReactiveKernels 0.1.426 and ReactiveKernelsDistributionKernels
 - An unweighted `LogNormal` response without censoring or truncation
   evaluates the part of its density that reads only the observations once at
   binding, as the count responses do.
+
+## 0.1.278
+
+A scoped `merge` statement whose path names no local of its call now declares
+one there, as a fresh name does at model scope. Before, lowering refused it
+with `merge scope (:x,) has no local z`: a scoped statement could replace a
+call's local but not add one. One `merge` on the calling model can therefore
+re-spell a law that a submodel states. Where `x ~ completed(missing_rows)`
+calls a body with argument `rows` that draws
+`y[axes(rows, 1)] .~ Normal.(mu, sigma)`, the overlay
+`x.z[axes(missing_rows, 1)] .~ Normal.(0, 1)` with `x.y = mu .+ sigma .* x.z`
+gives the non-centred model. The new statement joins the call's body where
+`merge(submodel, …)` appends a fresh name, so the model has the plan, the
+coordinates and the density of the one that calls that variant, or a
+hand-written non-centred submodel.
+
+A scoped statement is written in the calling program's names, as a scoped
+replacement already was: the call's locals as author paths (`x.z`), its
+arguments as the expressions the call passes (`missing_rows`, not `rows`).
+
+Still refused: a path through a call the model does not make, an indexed
+assignment to a local nothing declares (`x.c[1] = 2`), a pin of a local that
+does not exist, and a new local named like an argument of the submodel. A
+misspelled local in a scoped replacement (`z.w.tua ~ …`) now declares `tua`
+beside `tau` instead of failing, as a misspelled name at model scope does.
+
+## 0.1.277
+
+A multivariate slice declaration (`eachrow(B[a, b]) .~ D`,
+`eachcol(B[a, b]) .~ D` or the one vector `b[a] ~ D`) now reads its axes as
+an elementwise declaration `B[a, b] .~ D.(…)` does. The level source of a
+`levels(g)` or `1:length(levels(g)) - k` axis may be a definition computed
+from data at bind, such as `gg = vcat(g1, g2)` or a table with one entry per
+group, and an axis may be such a definition itself (`eachrow(B[lv, 1:K])`).
+Before, a slice axis accepted only a data column there. A correlated block
+over a level table the model computes then failed to lower with
+"`levels(gg)` needs a data grouping column", at model scope and when the
+table reached a submodel as an argument, while the elementwise declaration
+on the same axis lowered. Coordinates and densities are those of the same
+declaration over a data column with the same levels. A level source that
+reads a parameter is still refused, now with the elementwise declaration's
+message ("gg must be data").
+
+## 0.1.276
+
+A dotted `@plate` observation whose argument gathers a model value at the
+cell's bound rows, `y[g] .~ Normal.(mu[rows[g]], sigma)`, also through a cell
+local (`m = mu[rows[g]]`), keeps that read local in `prepare_cell_query`,
+`prepare_cell_sampler` and their footprints: cell `g` computes `mu` at
+`rows[g]` and reads only the coordinates those rows read, through gathers,
+matrix products, `vcat` and a bound sparse product alike. Before, every cell
+computed `mu` whole and its footprint held every group's coordinates, under
+`locality = :error` too. A gathered value with no row form (one an ordinary
+function computes) is now listed as `:whole` by `partition_locality` and
+raises `PartitionLocalityError` under `locality = :error`; it was listed as
+shared. So is a value gathered through one Boolean mask per cell
+(`mu[mask[g]]`), which selects entries by value; written as plain indexing in
+a cell local, that read made the cell query throw `BoundsError`. Densities and
+gradients are unchanged, and so is the whole-model program, which still reads
+the gather in place. Requires ReactiveKernels 0.1.426.
 
 ## 0.1.275
 

@@ -16,7 +16,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.1.426
+## 0.1.428
 
 - When several requested outputs share only supplied inputs, the planner
   searches their independent recipe graphs separately. Preparing a density
@@ -189,6 +189,46 @@ are recorded in the git history only.
   cell's call in every row: a Student-t plate over a shared log scale had
   nine `vzeroupper` at the heads of its row loops, and has none. A plate
   whose cells are vector code keeps its exponentials inline.
+
+## 0.1.427
+
+`jax_source` applies the stable rewrites to dotted calls. An emitted recipe
+now reads `a .- b` and `f.(x)` at the lazy broadcast nodes the rules match, as
+native preparation lowers them, so a vector program gets the stable forms a
+scalar one already had: `(1 .- p) .* k` after `p = logistic.(eta)` is emitted
+as `exp(-softplus(eta)) * k`, and `log.(exp.(u))`, `log1p.(-p)`,
+`log.(1 .- p)`, `exp.(u) .- 1`, `y ./ exp.(u)`, a literal power or square
+root of `exp.(u)` and `log(sum(exp.(u)))` likewise. Until now a module was
+rewritten only where a composition was spelled with plain calls. The module
+of a mean-precision Beta or BetaBinomial2 with a logit mean, such as RKPPL's
+`BetaBinomial2.(n, logistic.(eta), phi)` that BRM emits, therefore computed
+its second shape `(1 - mu) * phi` from the mean: its log density was `-Inf`
+from `eta ≈ 37` and its gradient wrong, where the native sampler's have been
+accurate since 0.1.409. The module now agrees with the native value and
+gradient at `eta = ±700`. A value that is another under a new name
+(`mu = m`) is read through to that value's definition. A dotted stable form
+is emitted as elementwise code over its array operands, with no wrapper
+vectorizing a scalar function. An emitted module changes only in a recipe
+where a rule applies; `simplify = false` keeps the written form.
+
+## 0.1.426
+
+A plate body that reads a shared argument only through a gather call,
+`f(v, q)` or `f(v, w[q])`, reads it at those positions, as it does through
+`v[q]` and `v[w[q]]`. A cell query, a partition and their footprints then
+compute the argument at the reading cell's rows, and the call reads that
+window in place; before, the call counted as a read of the whole argument. A
+package declares such a function with `_cell_gather_call`. ReactiveKernelsPPL
+0.1.276 declares the in-place read of a dotted cell's gather: until then every
+cell of `y[g] .~ Normal.(mu[rows[g]], sigma)` computed `mu` whole, its
+footprint held every group's coordinates, and `partition_locality` listed `mu`
+as shared, so `locality = :error` raised nothing. Values and gradients are
+unchanged.
+
+A cell's read through one Boolean mask per cell (`mu[mask[g]]`) is no longer
+taken for a read at row positions: the cell query threw `BoundsError`. Such a
+value is computed whole and `partition_locality` names it (`:untyped_index`),
+so `locality = :error` raises `PartitionLocalityError`.
 
 ## 0.1.425
 

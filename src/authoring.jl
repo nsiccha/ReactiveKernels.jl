@@ -3308,9 +3308,11 @@ function _kernel_assignment_head(head)
     !(spelling in ("==", "!=", "<=", ">=", "=>"))
 end
 
-function _kernel_native_broadcasts(ex; in_dotted::Bool = false)
+# `opaque`: the heads whose expressions stay as written.
+function _kernel_native_broadcasts(ex; in_dotted::Bool = false,
+                                   opaque = (:quote, :inert, :meta, :macrocall))
     ex isa Expr || return ex
-    ex.head in (:quote, :inert, :meta, :macrocall) && return ex
+    ex.head in opaque && return ex
     # Julia owns destination/alias handling for dotted assignments. Leave
     # their entire fused RHS intact, including compound forms such as .+=.
     startswith(String(ex.head), ".") &&
@@ -3327,13 +3329,13 @@ function _kernel_native_broadcasts(ex; in_dotted::Bool = false)
         callee = GlobalRef(Base, ex.head === Symbol(".&&") ? :andand : :oror)
         arguments = ex.args
     else
-        return Expr(ex.head, Any[_kernel_native_broadcasts(arg) for arg in ex.args]...)
+        return Expr(ex.head, Any[_kernel_native_broadcasts(arg; opaque) for arg in ex.args]...)
     end
     any(arg -> arg isa Expr && arg.head === :parameters, arguments) && return ex
     # Match Julia's fusion boundary: a non-dotted parent materializes its
     # dotted children; only a directly nested dotted call stays lazy.
     lazy = Expr(:call, GlobalRef(@__MODULE__, :_native_broadcasted), callee,
-                (_kernel_native_broadcasts(arg; in_dotted = true)
+                (_kernel_native_broadcasts(arg; in_dotted = true, opaque)
                  for arg in arguments)...)
     in_dotted && return lazy
     Expr(:call, GlobalRef(@__MODULE__, :_native_broadcast_materialize), lazy)

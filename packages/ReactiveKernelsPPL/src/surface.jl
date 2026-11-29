@@ -507,7 +507,13 @@ easily-rebound data). A pinned number reads as a model-level value
 
 Sized left-hand sides match their complete declaration, including its axes.
 A bare name replaces the whole declaration. Scoped names use author paths
-(`z.w.tau`); keyword pins use `var"z.w.tau" = value`. `merge(submodel, …)`
+(`z.w.tau`); keyword pins use `var"z.w.tau" = value`. A scoped statement is
+written in the calling program's names: a call's locals as author paths
+(`z.b`), its arguments as the expressions the call passes. A path that names
+no local of its call declares one, and its statement joins that call's body
+where `merge(submodel, …)` appends a fresh name
+(`z.raw[1:N] .~ Normal.(0, 1)` beside `z.b = s .* z.raw`). The calls on the
+path must exist, and a pin must name a statement. `merge(submodel, …)`
 derives a reusable variant, including replacements and pins in nested calls.
 Partial array writes, duplicate matches, and unknown pins fail explicitly;
 an indexed assignment (`c[1] = 2`) writes an element and never declares one.
@@ -4118,7 +4124,8 @@ function _partition_statements(ast::Expr, data::Set{Symbol};
                     nothing, nothing, pdims, :per_level))
                 continue
             end
-            sl = _array_slices_lhs(st.args[2], st.args[3], bc, tilde, data)
+            sl = _array_slices_lhs(st.args[2], st.args[3], bc, tilde, data,
+                valueaxisnames)
             if sl !== nothing
                 rlhs, rdims, slices = sl
                 _claim!(seen, seelines, rlhs, line)
@@ -6848,10 +6855,12 @@ end
 # as a scalar (Distributions.jl), so every slice is one draw of the
 # multivariate `D` — and `b[ax] ~ D` with a multivariate normal `D` (the
 # vector `b` one draw). The axes are the array axis forms (`1:K`,
-# `levels(g)`, `axes(M, d)`). Returns `(name, dims, slices)` with
-# `slices` one of `:rows`, `:cols`, `:vector`, or `nothing` (not a slice
-# declaration).
-function _array_slices_lhs(lhs, rhs, bc::Bool, tilde, data::Set{Symbol})
+# `levels(g)`, `axes(M, d)`), resolved as `_array_sample_lhs` resolves them:
+# `detnames` are the definitions an axis may name as its level source.
+# Returns `(name, dims, slices)` with `slices` one of `:rows`, `:cols`,
+# `:vector`, or `nothing` (not a slice declaration).
+function _array_slices_lhs(lhs, rhs, bc::Bool, tilde, data::Set{Symbol},
+        detnames::Set{Symbol} = Set{Symbol}())
     if lhs isa Expr && lhs.head === :call && length(lhs.args) >= 1 &&
             lhs.args[1] in (:eachrow, :eachcol)
         it = lhs.args[1]
@@ -6865,7 +6874,7 @@ function _array_slices_lhs(lhs, rhs, bc::Bool, tilde, data::Set{Symbol})
             "slice declaration declares a parameter array")
         bc || _sfail("`$(repr(lhs))` broadcasts over the slices — use " *
             "`.~`, not $tilde (`$(repr(lhs)) .~ MvNormalCholesky(mu, F)`)")
-        return target, Any[_array_axis(target, a, data)
+        return target, Any[_array_axis(target, a, data, detnames)
             for a in lhs.args[2].args[2:3]], it === :eachrow ? :rows : :cols
     end
     # `b[ax] ~ MvNormal(...)`: one draw of a multivariate normal.
@@ -6879,7 +6888,7 @@ function _array_slices_lhs(lhs, rhs, bc::Bool, tilde, data::Set{Symbol})
         "(`eachrow($(repr(lhs))) .~ $head(...)` or `eachcol(...)`)")
     bc && _sfail("`$(repr(lhs))` is one draw of the multivariate `$head` " *
         "— use `~`, not `.~` (`.~` would draw every element separately)")
-    return target, Any[_array_axis(target, lhs.args[2], data)], :vector
+    return target, Any[_array_axis(target, lhs.args[2], data, detnames)], :vector
 end
 
 function _array_axis(target::Symbol, a, data::Set{Symbol},
@@ -7565,10 +7574,10 @@ function _expand_submodel_stmt!(out, arg, mod::Module, data::Set{Symbol},
         push!(out, Expr(:macrocall, Symbol("@generate"), arg.args[2], Expr(:block, body...)))
     elseif _stmt_is_submodel_call(arg, mod)
         st = _unwrap_trivia(arg)
-        sm, gen = _expand_one_submodel(st.args[2], st.args[3], mod, data,
+        sm, gen, returns = _expand_one_submodel(st.args[2], st.args[3], mod, data,
             used, chain)
         inner = RKPPLSubmodel[chain; sm]
-        gen = _scope_program_edits(sm, gen, st, used, data)
+        gen = _scope_program_edits(sm, gen, st, used, data, returns)
         for g in gen
             _expand_submodel_stmt!(out, g, sm.mod, data, used, inner; generated)
         end
@@ -7594,7 +7603,8 @@ end
 
 # Rewrite the declaration before its child calls expand. Replacing or pinning
 # a submodel use site therefore removes the entire former child program.
-function _scope_program_edits(sm, gen, call, ctx, data)
+# `returns` says that `gen` ends in the call's return binding.
+function _scope_program_edits(sm, gen, call, ctx, data, returns::Bool)
     scope = ctx.by_binding[call.args[2]]
     args = _bind_submodel_arguments(call.args[3], sm)
     substitutions = merge(Dict{Symbol,Any}(zip(_submodel_args(sm), args)), scope.locals)
@@ -7613,6 +7623,9 @@ function _scope_program_edits(sm, gen, call, ctx, data)
     direct(path) = path !== nothing && length(path) == length(scope.path) + 1 &&
         path[1:end-1] == scope.path
     program = RKPPLModel(Expr(:block, gen...), sm.mod)
+    # A statement that declares a fresh local joins the end of the call's
+    # body, before its return binding, where `merge(submodel, …)` appends it.
+    body_end = length(gen) - returns
     remaining = Tuple{Expr,Module}[]
     for (edit, edit_mod) in ctx.rewrites
         lhs = _stmt_lhs(edit)
@@ -7622,8 +7635,15 @@ function _scope_program_edits(sm, gen, call, ctx, data)
             continue
         end
         local_name = last(path)
-        haskey(scope.locals, local_name) || _sfail("merge scope $(scope.path) has no local $local_name")
-        name = scope.locals[local_name]
+        # A path that names no local of this call declares one, as a fresh
+        # name does at model scope. A body cannot bind one of its arguments
+        # (`_submodel_substitution`), so neither can a statement added to it.
+        fresh = !haskey(scope.locals, local_name)
+        fresh && local_name in _submodel_args(sm) && _sfail(
+            "merge scoped target `$(join(path, '.'))` names an argument of " *
+            "submodel `$(sm.name)`: an argument is the call's input, not one " *
+            "of its locals (give the new local another name)")
+        name = _scope_private_name!(ctx, scope, local_name)
         lhs = _replace_scope_path(lhs, (name,))
         rhs = last(edit.args)
         callee = _resolve_submodel(rhs, edit_mod)
@@ -7631,6 +7651,12 @@ function _scope_program_edits(sm, gen, call, ctx, data)
             rhs = Expr(:call, GlobalRef(edit_mod, first(rhs.args)), rhs.args[2:end]...)
         end
         program = Base.merge(program, _replace_statement(edit, lhs, rhs))
+        if fresh
+            # The merge appended it to its own copy of the statements.
+            stmts = program.ast.args
+            body_end += 1
+            insert!(stmts, body_end, pop!(stmts))
+        end
     end
     ctx.rewrites = remaining
     for key in collect(keys(ctx.fixes))
@@ -8113,7 +8139,8 @@ function _expand_one_submodel(lhs::Symbol, callexpr::Expr, mod::Module,
         _hsubst(ret, functions),
         sm.mod, bodynames, "submodel `$(sm.name)` return `$(repr(ret))`";
         values = false), submap)))
-    return sm, out
+    # The third value says whether the statements end in that return binding.
+    return sm, out, !observed
 end
 
 function _resolve_submodel_stmt(st, sm::RKPPLSubmodel, names::Set{Symbol};

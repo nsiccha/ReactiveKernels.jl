@@ -1064,6 +1064,27 @@ end
     total = 1 - p
     return total
 end
+# The same rules over dotted calls, as a vector program spells them (a
+# mean-precision Beta's second shape `(1 .- p) .* k`): a dotted call is read
+# at its lazy broadcast node, as native lowers it (snag
+# `jax-export-leave-88e5501b`). Across statements, inline, and with a scalar
+# definition read by a dotted call.
+@kernel jax_stable_dotted_complement(a::Vector{Float64}, k::Vector{Float64}) = begin
+    p = logistic.(a)
+    q = (1 .- p) .* k
+    total = sum(q)
+    return total
+end
+@kernel jax_stable_dotted(a::Vector{Float64}, y::Vector{Float64}) = begin
+    total = sum(log.(exp.(a)) .+ log1p.(exp.(a)) .+ y ./ exp.(a)) +
+            sum(log.(1 .- logistic.(a))) + log(sum(exp.(a)))
+    return total
+end
+@kernel jax_stable_dotted_powers(a::Vector{Float64}) = begin
+    v = exp.(a)
+    total = sum(sqrt.(v)) + sum(v .^ 2) + sum(v .- 1)
+    return total
+end
 # A lazy arm's read of a value computed before the branch, as native rewrites
 # a leaf arm: the arm stays lazy, and reads `a` instead of `p`.
 @kernel jax_stable_arm(a::Float64) = begin
@@ -2097,6 +2118,41 @@ end
         @test r.value ≈ prepare(jax_stable_complement; have = (:a,), want = :total)(40.0) rtol = 1e-12
         @test r.value ≈ exp(-40.0) / (1 + exp(-40.0)) rtol = 1e-12
         @test only(r.grad) ≈ -exp(-40.0) / (1 + exp(-40.0))^2 rtol = 1e-10
+    end
+    # Dotted calls: the stable forms act on the arrays themselves, with no
+    # wrapper vectorizing a scalar function.
+    dotted_complement = jax_source(jax_stable_dotted_complement; have = (:a, :k), want = :total)
+    literal_dotted = ReactiveKernels._with_simplify(false) do
+        jax_source(jax_stable_dotted_complement; have = (:a, :k), want = :total)
+    end
+    @test !occursin("(1 - p) * k", string(dotted_complement))
+    @test occursin("(1 - p) * k", string(literal_dotted))
+    dotted = jax_source(jax_stable_dotted; have = (:a, :y), want = :total)
+    dotted_powers = jax_source(jax_stable_dotted_powers; have = (:a,), want = :total)
+    for src in (dotted_complement, dotted, dotted_powers)
+        @test !occursin("jnp.vectorize(", string(src))
+        @test !occursin("<function", string(src))
+    end
+    @test !occursin("jnp.log(jnp.exp(", string(dotted))
+    if rk_jax_available()
+        a, k = [40.0, -3.0, 800.0], [2.0, 3.0, 5.0]
+        r = rk_jax_evaluate(dotted_complement, "kernel", (a, k); grad = true)
+        native = prepare(jax_stable_dotted_complement; have = (:a, :k), want = :total)
+        @test r.value ≈ native(a, k) rtol = 1e-12
+        @test r.value ≈ 2 / (1 + exp(40.0)) + 3 / (1 + exp(-3.0)) rtol = 1e-12
+        @test r.grad ≈ [-2 * exp(-40.0), -3 * exp(-3.0) / (1 + exp(-3.0))^2, 0.0] rtol = 1e-10
+        @test rk_jax_evaluate(literal_dotted, "kernel", (a, k)).value ≈
+              3 / (1 + exp(-3.0)) rtol = 1e-12
+        a, y = [800.0, -3.0, 0.5], [1.0, 2.0, 3.0]
+        r = rk_jax_evaluate(dotted, "kernel", (a, y); grad = true)
+        @test r.value ≈ prepare(jax_stable_dotted; have = (:a, :y), want = :total)(a, y) rtol = 1e-12
+        @test isfinite(r.value) && all(isfinite, r.grad)
+        # d/da of a + softplus(a) + y exp(-a) - softplus(a) + logsumexp(a).
+        @test r.grad ≈ 1 .- y .* exp.(-a) .+ exp.(a .- 800.0) ./ sum(exp.(a .- 800.0)) rtol = 1e-10
+        a = [300.0, -3.0, 0.5]
+        r = rk_jax_evaluate(dotted_powers, "kernel", (a,); grad = true)
+        @test r.value ≈ prepare(jax_stable_dotted_powers; have = (:a,), want = :total)(a) rtol = 1e-12
+        @test r.grad ≈ exp.(a ./ 2) ./ 2 .+ 2 .* exp.(2 .* a) .+ exp.(a) rtol = 1e-10
     end
     if rk_jax_available()
         native_across = prepare(jax_stable_across; have = (:a,), want = :total)
