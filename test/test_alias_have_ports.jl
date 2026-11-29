@@ -1,4 +1,6 @@
 using ReactiveKernels
+using DifferentiationInterface: AutoEnzyme
+using Enzyme
 using Test
 
 # `effect = scaled` collapses the two names into one value whose class root is
@@ -64,7 +66,17 @@ end
         @test summed([1.0, 2.0], 3.0) == 3.0 * (1.0 + 4.0)
     end
 
-    # The AD boundary resolves an active port's alias the same way.
-    @test ReactiveKernels._ad_active_index(scalar, :effect) ==
-          ReactiveKernels._ad_active_index(scalar, :scaled) == 1
+    # `prepare_ad`'s active port, and its replica's batched port, resolve
+    # the alias the same way.
+    total = prepare(alias_have_source; have = (:effect, :tau), want = :total)
+    effect = [1.0, -2.0, 0.5]
+    for name in (:effect, :scaled)
+        prepared = prepare_ad(total, AutoEnzyme(mode = Enzyme.Reverse); active = name)
+        value, gradient = ad_value_and_gradient(prepared, effect, 2.0)
+        @test value == 2.0 * sum(abs2, effect)
+        @test gradient ≈ 4.0 .* effect
+        values, gradients = replica(prepared; batched = name)(effects, 2.0)
+        @test values ≈ expected_totals
+        @test gradients ≈ 4.0 .* effects
+    end
 end
