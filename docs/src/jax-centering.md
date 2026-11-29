@@ -66,7 +66,9 @@ own cell, so the map is triangular.
 
 Each function takes `(q, chart, **prepared)`, or
 `(q, discrete, chart, **prepared)` with integer parameters. `chart` is a dict
-with one Python float or 0-d array per cell, such as `{"z": 0.3}`. Pass it as
+with one entry per cell, keyed by the cell's name (a submodel's latent by its
+scoped name, `"lv.z"`): a Python float or 0-d array, such as `{"z": 0.3}`, or
+an array of the latent's shape for one chart value per element. Pass it as
 an argument of the jitted function: one compile then serves every chart value.
 Python floats and float64 arrays share that compile; an array of another dtype
 traces the function again. `prepare_data` is unchanged, because the chart is
@@ -79,10 +81,11 @@ never data.
 | `log_jacobian` | The model's support Jacobian plus the chart term `Σ (t − c)·s` |
 | `constrain` | The constrained values at the model point, plus the requested `values` |
 | `to_model` | The packed model coordinates, in the model-coordinate module's layout |
+| `from_model` | `from_model(u, chart, **prepared)`: the chart coordinates of model coordinates `u`, the inverse of `to_model`; emitted when no cell reads another charted latent |
 | `endpoints` | `{cell: {"location": ℓ, "log_scale": s}}` at the model point, scalars or latent-shaped arrays as authored |
 
 `CELLS` lists the cells in level, then packed-coordinate order, each with its
-`name`, `target` and `level`. A cell's packed positions are those of its
+`name`, `target` and `level` (from 1). A cell's packed positions are those of its
 parameter in `PARAMETERS`, or in `parameters(prepared)` when sizes read data.
 Draws in model coordinates come from `constrain(q, chart, **prepared)` or
 `to_model`.
@@ -99,7 +102,8 @@ with `cells` yet.
 A sampler that changes the chart moves each state to the new chart at the same
 model point. For a cell going from `c` to `c′`, with `ℓ` and `s` from
 `endpoints(q, chart, **prepared)`, the new coordinates are
-`q′ = c′·ℓ + exp(c′·s)·(q − c·ℓ)·exp(−c·s)`.
+`q′ = c′·ℓ + exp(c′·s)·(q − c·ℓ)·exp(−c·s)`. Without nested cells this is
+`from_model(to_model(q, chart), chart′)`.
 
 The endpoints are taken at the model point, which re-charting keeps, so one
 `endpoints` call serves every cell, nested ones included. The log density
