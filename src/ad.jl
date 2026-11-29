@@ -869,6 +869,56 @@ _ad_na_owned_seed(x::LinearAlgebra.Cholesky) = copy(x)
 _ad_na_owned_seed(x::LinearAlgebra.LowerTriangular{T,Matrix{T}}) where {T} =
     LinearAlgebra.LowerTriangular(copy(parent(x)))
 
+# A plate whose cells return arrays keeps its cell kernel in its slot (the
+# MutatingFunctions extension's nested plate cache), and the differentiated
+# program runs that kernel's step program inside its own. The AD copy of such
+# a cell kernel runs the same body over slots of its own, as the outer
+# program's slots are, and without header slots: a reshape header the
+# exemplar call cached is shadowed as a zeroed array of its own, not as a view
+# of its parent's shadow, so an adjoint written through it never reached the
+# active input and the gradient read zero (snag nonallocating-pr-c4018422).
+function _ad_na_owned_kernel(
+        kernel::NonAllocatingKernel{F,K,O,C,A,IN,OUT,S}) where {F,K,O,C,A,IN,OUT,S}
+    headers = _ad_na_header_slots!(Set{Int}(), getfield(kernel, :ast))
+    primal = getfield(kernel, :caches)
+    caches = ntuple(i -> i in headers ? nothing : _ad_na_owned_slot(primal[i]),
+                    length(primal))
+    NonAllocatingKernel{S}(getfield(kernel, :f), getfield(kernel, :constants),
+        getfield(kernel, :callables), caches, getfield(kernel, :cache_apply),
+        getfield(kernel, :inputs), getfield(kernel, :outputs), getfield(kernel, :plan),
+        getfield(kernel, :ast))
+end
+
+# The cache slots a program's reshape headers keep, including those inside
+# its extracted plate programs, which read the same table.
+function _ad_na_header_slots!(slots::Set{Int}, node)
+    if node isa _PlateProgram
+        _ad_na_header_slots!(slots, node.ast)
+    elseif node isa Expr && node.head !== :quote
+        if node.head === :call && first(node.args) == GlobalRef(@__MODULE__, :_array_header!)
+            step = _table_slot(node.args[2], _CACHES_ARG)
+            step === nothing || push!(slots, step)
+        end
+        foreach(arg -> _ad_na_header_slots!(slots, arg), node.args)
+    end
+    slots
+end
+
+# A cell kernel's own driver stores each result back into its slot, so an
+# owned slot keeps the slot's declared type where the copy has it; a nested
+# plate's copy has a cell kernel of another type.
+_ad_na_owned_slot(slot) = slot
+function _ad_na_owned_slot(slot::Base.RefValue{T}) where {T}
+    owned = _ad_na_owned_cell_value(slot[])
+    owned isa T ? Base.RefValue{T}(owned) : Base.RefValue{typeof(owned)}(owned)
+end
+_ad_na_owned_cell_value(x) = x
+_ad_na_owned_cell_value(x::Array) = copy(x)
+_ad_na_owned_cell_value(x::Tuple) = map(_ad_na_owned_cell_value, x)
+_ad_na_owned_cell_value(x::LinearAlgebra.Cholesky) = _ad_na_owned_seed(x)
+_ad_na_owned_cell_value(x::LinearAlgebra.LowerTriangular{T,Matrix{T}}) where {T} =
+    _ad_na_owned_seed(x)
+
 # Re-wrap one seeded primal slot as a concretely-typed AD-owned slot.
 function _ad_na_concretize_cache(slot::Base.RefValue, step::Int, op)
     if slot[] === nothing

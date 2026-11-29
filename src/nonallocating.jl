@@ -1869,6 +1869,14 @@ end
     result
 end
 
+# A header step without a slot reshapes on every call. A differentiated
+# program has no header slots (`_ad_na_walk`, `_ad_na_owned_kernel`): the
+# backend shadows a header cached before differentiation as an array of its
+# own, not as a view of its parent's shadow.
+@inline function _array_header!(::Nothing, op, owner, A, args::Vararg{Any,N}) where {N}
+    op(A, args...)
+end
+
 function _nonalloc_header_call!(prog, call, owners, types, definitions, constants)
     Meta.isexpr(call, :call) || return call
     f = _nonalloc_callee(first(call.args), prog.ops)
