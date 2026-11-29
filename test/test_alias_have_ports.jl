@@ -71,7 +71,8 @@ end
     total = prepare(alias_have_source; have = (:effect, :tau), want = :total)
     effect = [1.0, -2.0, 0.5]
     for name in (:effect, :scaled)
-        prepared = prepare_ad(total, AutoEnzyme(mode = Enzyme.Reverse); active = name)
+        prepared = prepare_ad(total, AutoEnzyme(mode = Enzyme.Reverse), effect, 2.0;
+                              active = name)
         value, gradient = ad_value_and_gradient(prepared, effect, 2.0)
         @test value == 2.0 * sum(abs2, effect)
         @test gradient ≈ 4.0 .* effect
