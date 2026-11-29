@@ -27,6 +27,18 @@ end
 lower(design, frozen; cache=CACHE) =
     lower_rkppl(SOURCE, design; mod=DEFINITIONS, conditioned=(:y,), frozen, cache)
 
+# A builder can also emit a plain helper into its module and call it.
+Core.eval(DEFINITIONS, :(offset_of(scale) = 2scale))
+const HELPER_SOURCE = quote
+    c = offset_of(scale)
+    a ~ Normal(0, 1)
+    mu = a .+ (x .- c)
+    y .~ Normal.(mu, 1)
+end
+const HELPER_CACHE = LoweringCache()
+lower_helper(design; cache=HELPER_CACHE) =
+    lower_rkppl(HELPER_SOURCE, design; mod=DEFINITIONS, conditioned=(:y,), cache)
+
 @kernel clipped(x::Float64) = begin
     z::Float64 = x + 1
     return z
@@ -68,6 +80,7 @@ end
 # Only the cache and program definitions survive the workload.
 if IN_IMAGE
     let design = (; x=[1., 0.], y=zeros(2))
+        lower_helper((; x=[1., 0.], scale=1.0, y=zeros(2)))
         submodel = bind_data(lower(design, fitted([0., 1., 2.])), design)
         build_kernel(submodel; cache=SUBMODEL_BUILDS)
         build_kernel(child_plan([0., 1., 2.], design); cache=BUILDS)

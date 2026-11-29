@@ -45,6 +45,21 @@ for design in ((; x=[2., -1., 3., 0.], y=[1., 0., -0.2, 0.4]),
 end
 @test allequal(programs)
 
+@testset "an image entry keyed by its module's own function replays" begin
+    entry = only(values(W.HELPER_CACHE.entries))
+    design = (; x=[2., -1., 3.], scale=0.5, y=[1., 0., 2.])
+    marker = :from_package_image => :from_package_image
+    push!(entry.plan.named_values, marker)
+    plan = W.lower_helper(design)
+    @test pop!(entry.plan.named_values) == marker
+    @test pop!(plan.named_values) == marker
+    @test length(W.HELPER_CACHE.entries) == 1
+    bound = bind_data(plan, design)
+    @test frozen_values(bound, :c).values.c == 1.0
+    fresh = bind_data(W.lower_helper(design; cache=nothing), design)
+    @test build_kernel(bound).program == build_kernel(fresh).program
+end
+
 @testset "an image constructor reuses nested numerical calls with new bounds" begin
     entry = W.INTERVAL_BUILDS.entry
     @test entry !== nothing
