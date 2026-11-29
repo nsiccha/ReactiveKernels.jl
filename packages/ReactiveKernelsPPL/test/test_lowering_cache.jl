@@ -147,6 +147,77 @@ end
     @test length(cache.entries) == 2
 end
 
+# A captured model takes the AST method's `frozen` and `cache` keywords and
+# keeps its deferred scoped `merge` edits (snag `lower-rkppl-on-a-3649e4be`).
+# Here a submodel states the group effects as their law, one scoped overlay
+# on the calling model makes them non-centred, and a data-only definition is
+# fitted from a fit-role copy of the covariate.
+module LoweringCacheModels
+using ReactiveKernelsPPL
+fit_mean(v) = sum(v) / length(v)
+@rkppl effects(g) = begin
+    tau ~ LogNormal(0, 1)
+    b[1:length(levels(g))] .~ Normal.(0, tau)
+    return b
+end
+const law = RKPPLModel(quote
+    x_mean = fit_mean(x_fit)
+    a ~ Normal(0, 5)
+    e ~ effects(grp)
+    sigma ~ Exponential(1)
+    mu = a .+ (x .- x_mean) .+ e[level]
+    y .~ Normal.(mu, sigma)
+end, @__MODULE__)
+const overlay = quote
+    e.z[1:length(levels(grp))] .~ Normal.(0, 1)
+    e.b = e.z .* e.tau
+end
+end
+
+@testset "a merged model lowers data-free with frozen and cache" begin
+    M = LoweringCacheModels
+    grp = ["a", "b", "b", "c", "a", "c"]
+    level = [1, 2, 2, 3, 1, 3]
+    x = [0.5, 1.5, 2.0, 3.5, 4.0, 5.5]
+    train = Dict{Symbol,Any}(:x => x, :x_fit => x, :grp => grp, :level => level,
+        :y => [0.3, -0.8, 1.1, 0.2, -0.4, 0.9])
+    design = Dict{Symbol,Any}(:x => [1.0, 2.5, 0.0, 4.5, 3.0, 2.0], :grp => grp,
+        :level => level, :y => [0.1, 0.6, -0.5, 1.4, 0.2, -0.3])
+    coordinates(plan) = String.(collect(coordinate_names(build_kernel(plan).layout)))
+    fit = bind_data(lower_rkppl(Base.merge(M.law, M.overlay), train; conditioned = (:y,)), train)
+    state = frozen_values(fit, :x_mean)
+    # The overlay's scoped edits hold: the model samples the innovations.
+    @test any(startswith("e.z"), coordinates(fit)) && !any(startswith("e.b"), coordinates(fit))
+    built = build_kernel(fit)
+    reference = bind_data(fit, merge(design, Dict{Symbol,Any}(:x_fit => x)))
+    u = [0.3 * sin(k) for k in 1:built.layout.total]
+    value(plan) = Base.invokelatest(prepare_query(built, plan, :sampler), u)
+    expected = value(reference)
+    cache = LoweringCache()
+    plans = map((nothing, cache, cache)) do c
+        # A fresh merge each time, as a caller that rebuilds its target does.
+        plan = lower_rkppl(Base.merge(M.law, M.overlay), design;
+            conditioned = (:y,), frozen = state, cache = c)
+        @test plan.frozen == state
+        # Without `x_fit`, the fit's program and its value, through the record.
+        @test value(bind_data(plan, design)) == expected
+        plan
+    end
+    @test length(cache.entries) == 1
+    # Each result owns its plan storage: the hit does not share the stored one.
+    @test plans[3].assignments !== plans[2].assignments
+    # The NamedTuple method takes the same keywords, `nothing` included.
+    nt = (; design...)
+    @test value(bind_data(lower_rkppl(Base.merge(M.law, M.overlay), nt;
+        conditioned = (:y,), frozen = state, cache = nothing), design)) == expected
+    @test lower_rkppl(Base.merge(M.law, M.overlay), nt; conditioned = (:y,),
+        frozen = nothing, cache = nothing).frozen != state
+    # The law without the overlay is another program: no hit on the merged one.
+    centred = lower_rkppl(M.law, design; conditioned = (:y,), frozen = state, cache)
+    @test length(cache.entries) == 2
+    @test any(startswith("e.b"), coordinates(bind_data(centred, design)))
+end
+
 @testset "a downstream image replays a fitted lowering in a new Julia process" begin
     # A package directory lets the child use the active test environment and
     # its exact dependency versions, without a resolver or network access.

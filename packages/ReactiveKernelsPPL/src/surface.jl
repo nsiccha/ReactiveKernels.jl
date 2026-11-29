@@ -764,13 +764,20 @@ end
 # a process counter: a declaration rebound at other sizes spells the same
 # `kernel_expr`, and two builds of one binding share their types (snags
 # `gensym-in-kernel-54164b85`, `kernel-expr-of-a-26ed1e5c`).
-_lower_model(m::RKPPLModel, supplied; conditioned = keys(m.conditioned)) =
+_lower_model(m::RKPPLModel, supplied; conditioned = keys(m.conditioned),
+        frozen = nothing, cache = nothing) =
     ReactiveKernels._within_kernel_names(m.ast) do
-        Base.invokelatest(_lower_model_latest, m, supplied; conditioned)
+        Base.invokelatest(_lower_model_latest, m, supplied; conditioned, frozen, cache)
     end
 
-function _lower_model_latest(m::RKPPLModel, supplied; conditioned = keys(m.conditioned))
+function _lower_model_latest(m::RKPPLModel, supplied; conditioned = keys(m.conditioned),
+        frozen::Union{FrozenValues,Nothing} = nothing,
+        cache::Union{LoweringCache,Nothing} = nothing)
     values = merge(copy(m.fixed), Dict{Symbol,ColumnData}(pairs(supplied)), m.conditioned)
+    # Each input the frozen record describes and no value supplies is data of
+    # its recorded type and size, as in `lower_rkppl(ast, data; frozen)`.
+    frozen === nothing ||
+        (values = Dict{Symbol,ColumnData}(_with_frozen_inputs(values, frozen)))
     observing = Set{Symbol}(_conditioned_names(conditioned))
     scoped = Dict(k => pop!(values, k) for k in collect(keys(values))
         if occursin('.', String(k)) && k ∉ observing)
@@ -830,9 +837,17 @@ function _lower_model_latest(m::RKPPLModel, supplied; conditioned = keys(m.condi
     ast = _merged_observations(ast, values, observing)
     # Pinned values bind as definitions from here on, not as data.
     pinned = setdiff(Set{Symbol}(keys(values)), data)
-    plan = _lower_rkppl_once(ast, data, m.mod;
-        submodel_scopes = scopes, conditioned = observed_parameters,
-        array_entries = setdiff(array_entries, pinned), observing)
+    array_entries = setdiff(array_entries, pinned)
+    # The cache sits where it sits for `lower_rkppl(ast, data; cache)`: after
+    # submodel expansion (here with the model's deferred scoped edits) and
+    # every inspection of the current values.
+    plan = if cache === nothing
+        _lower_rkppl_once(ast, data, m.mod; submodel_scopes = scopes,
+            conditioned = observed_parameters, array_entries, observing)
+    else
+        _cached_lowering(cache, ast, data, m.mod; submodel_scopes = scopes,
+            conditioned = observed_parameters, array_entries, observing)
+    end
     for name in _conditioned_inputs(plan)
         values[_conditioned_input(name)] = pop!(values, name)
     end
@@ -840,8 +855,12 @@ function _lower_model_latest(m::RKPPLModel, supplied; conditioned = keys(m.condi
     return _with(plan; draw_source, documentation, marginalized_integers = integer_marginals), values
 end
 
-lower_rkppl(m::RKPPLModel, data::NamedTuple; conditioned=keys(m.conditioned)) = first(_lower_model(m, data; conditioned))
-lower_rkppl(m::RKPPLModel, data::AbstractDict; conditioned=keys(m.conditioned)) = first(_lower_model(m, data; conditioned))
+for D in (:NamedTuple, :AbstractDict)
+    @eval lower_rkppl(m::RKPPLModel, data::$D; conditioned = keys(m.conditioned),
+            frozen::Union{FrozenValues,Nothing} = nothing,
+            cache::Union{LoweringCache,Nothing} = nothing) =
+        _with_frozen(first(_lower_model(m, data; conditioned, frozen, cache)), frozen)
+end
 
 _conditioned_names(data::Union{NamedTuple,AbstractDict}) = keys(data)
 _conditioned_names(names) = names
@@ -1015,8 +1034,12 @@ _mentions_symbol(ex, s::Symbol) = ex === s ||
 """
     lower_rkppl(ast, data_names; mod=Main, conditioned=(), frozen=nothing, cache=nothing) -> StructuralPlan
     lower_rkppl(ast, data; mod=Main, conditioned=(), frozen=nothing, cache=nothing) -> StructuralPlan
+    lower_rkppl(model::RKPPLModel, data; conditioned=keys(model.conditioned), frozen=nothing, cache=nothing) -> StructuralPlan
 
 Lower a captured `@rkppl` block AST to an unbound plan.
+A captured model lowers in its own module, with its pins, conditioned values
+and deferred scoped `merge` edits; `frozen` and `cache` mean what they mean
+for an AST.
 `data_names` (or the keys of `data`, a dict or `NamedTuple` of values)
 declares supplied values. Pass their observation roles separately with
 `conditioned = (:y, :tau)`. The keyword accepts names or the keys of a
