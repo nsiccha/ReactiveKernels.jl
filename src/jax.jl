@@ -8544,15 +8544,44 @@ function _jax_tuple_element(ctx::_JaxContext, x::_PyVal, i::_PyVal)
             _jax_error("a computed tuple index needs homogeneous numerical fields and an integer index",
                        _jax_where(ctx))
         code = x.T isa _JaxAggregate ? _jax_tuple_code(x.T.fields) : x.code
-        _jax_call(ctx, _runtime_check, [_PyVal("((" * i.code * " >= 1) & (" * i.code * " <= " *
-            string(length(fields)) * "))", Bool),
-            _PyVal(repr("BoundsError: tuple index out of bounds"), BoundsError)])
+        _jax_tuple_index_check(ctx, i, length(fields))
         return _PyVal("jnp.asarray(" * code * ", dtype=" * _jax_dtype(first(fields)) *
                       ")[" * _jax_minus_one(i) * "]", first(fields))
     end
     k = parse(Int, i.code)
     x.T isa _JaxAggregate && return x.T.fields[k]
     _jax_record_field(x, k)
+end
+# Julia's bounds check of a computed index `i` into a tuple of `n` fields. A
+# run-time check is a branch, and on a GPU every branch the program takes
+# waits for the device and reads its condition back to the host: a check in
+# a loop body pays that on every step (snag transit-series-l-9d376f8b). An
+# index whose ends are known while tracing (a loop's index over `1:3` or
+# `1:length(t)`, `_jax_static_integer_bounds`) cannot leave the tuple where
+# both ends lie in `1:n`. Literal ends decide that while emitting, and the
+# check is not emitted. Other ends are Python shape expressions, so the
+# emitted check runs only where tracing finds an end outside `1:n`. Any
+# other index keeps the run-time check.
+function _jax_tuple_index_check(ctx::_JaxContext, i::_PyVal, n::Integer)
+    valid = _PyVal("((" * i.code * " >= 1) & (" * i.code * " <= " * string(n) * "))", Bool)
+    message = repr("BoundsError: tuple index out of bounds")
+    bounds = _jax_static_integer_bounds(i)
+    within = String[]
+    if bounds !== nothing
+        lo, hi = bounds
+        l, h = tryparse(Int, lo), tryparse(Int, hi)
+        l === nothing ? push!(within, "(" * lo * ") >= 1") : l < 1 && (bounds = nothing)
+        h === nothing ? push!(within, "(" * hi * ") <= " * string(n)) : h > n && (bounds = nothing)
+    end
+    if bounds === nothing
+        _jax_call(ctx, _runtime_check, [valid, _PyVal(message, BoundsError)])
+        return nothing
+    end
+    isempty(within) && return nothing
+    _jax_emit!(ctx, "if not (" * _py_infix("and", within) * "): " *
+                    _jax_masked_check_expr(ctx, valid, message))
+    _JAX_EFFECTS[] += 1
+    nothing
 end
 _jax_is_tuple(@nospecialize(T)) = T isa Type && T <: Union{Tuple,NamedTuple} && isconcretetype(T)
 # Indexing called with values (lowered code). A view is the gather: JAX
