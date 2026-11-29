@@ -16,6 +16,30 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.429
+
+`prepare_ad` over a `prepare_nonallocating` kernel differentiates a plate whose
+cells return arrays and `reshape` inside the cell. Such a cell's reshape reuses
+an array header that the exemplar call cached (headers are cached since
+0.1.326), and the differentiated program ran the primal kernel's own cell
+slots. Enzyme shadowed that cached header as an array of its own, not as a view
+of its parent's shadow. The gradient, pushforward and Hessian-vector product
+were therefore exactly zero in every coordinate that reaches the plate only
+through such a cell, while the value was right. RKPPL's default sampler
+(`nonallocating = :auto`) met this for a matrix parameter read in an
+array-valued `@plate` cell, such as
+`Etheta = vcat(reshape(exp.(eta[:, 1]), K - 1, K), ones(1, K))` stored per
+cell. Its gradient in `eta` lacked the likelihood's part and kept only the
+prior's.
+
+The differentiated program now runs each such cell over a copy of the nested
+plate's slot that it owns: its own result arrays and cell slots, with the cell's
+reshapes computed on every call. It no longer shares the primal kernel's nested
+slot, as the AD-owned cache contract already said. Gradients equal the ordinary
+kernel's bit for bit on the reported kernels. Primal programs are unchanged.
+The gradient allocates about 130 B more per such cell for the recomputed
+reshape header and its shadow.
+
 ## 0.1.428
 
 A batched, active or plated port may be named by any name `prepare` accepted
