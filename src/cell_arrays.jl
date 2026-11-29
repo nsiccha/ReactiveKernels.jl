@@ -138,6 +138,10 @@ end
 # Base's own read checks it), so the operand reads are too.
 @inline _cell_broadcast_entry(bc, index) = _native_broadcast_wide(bc) ?
     (@inbounds _native_broadcast_getindex(bc, index)) : bc[index]
+# The fused broadcast a composed value computes its entries from: what a
+# non-allocating program materializes into the buffer of a value several
+# statements read (`_nonalloc_store_shared_cells!`).
+@inline _cell_broadcast_recipe(a::_CellBroadcast) = a.broadcast
 
 # A recipe holds the recipes of the values it reads, so a chain of statements
 # that each read the one before (`m_k = m_{k-1} .+ b[k] .* x_k`) nests their

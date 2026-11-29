@@ -1,0 +1,98 @@
+using ReactiveKernels, MutatingFunctions, DifferentiationInterface, Test
+import Enzyme
+
+# A composed value (`_cell_array_broadcast`) computes each entry where it is
+# read. In a non-allocating step program, one that two statements read fills
+# one buffer instead, so its entries, gathers included, are computed once per
+# call rather than once per reader (snag fused-row-operan-f914f8a0: BRM's
+# one-formula predictor, read by its buffered inverse link and by the stable
+# complement of a beta-binomial's second shape, ran twice per row).
+module SharedCellFixture
+using ReactiveKernels
+const logistic = ReactiveKernels.LogExpFunctions.logistic
+# A link the composition does not take as total arithmetic, as RKPPL's
+# `_ppl_logistic` is not: its broadcast is stored, in a buffer of its own.
+shared_link(x) = exp(-ReactiveKernels.LogExpFunctions.log1pexp(-x))
+@kernel shared_predictor(B::Matrix{Float64}, I::Vector{Int}, h::Vector{Float64},
+                         y::Vector{Float64}, a::Float64, phi::Float64) = begin
+    r = B[I, 1]
+    eta = .+(a, r, h)
+    mu = shared_link.(eta)
+    first_shape = mu .* phi
+    second_shape = exp.(.-eta) .* phi
+    terms = plate(y, first_shape, second_shape) do yi, ai, bi
+        yi * log(ai) - bi
+    end
+    total = sum(terms)
+    return total
+end
+# The same value read by one statement.
+@kernel single_reader(B::Matrix{Float64}, I::Vector{Int}, h::Vector{Float64},
+                      y::Vector{Float64}, a::Float64, phi::Float64) = begin
+    r = B[I, 1]
+    eta = .+(a, r, h)
+    mu = shared_link.(eta)
+    terms = plate(y, mu) do yi, mi
+        yi * log(mi * phi)
+    end
+    total = sum(terms)
+    return total
+end
+end
+
+shared_cell_data(n) = (reshape(collect(range(-1.0, 1.0; length=12)), 6, 2),
+    [mod1(5i, 6) for i in 1:n], [0.1 * sin(i) for i in 1:n], [0.2 * cos(i) for i in 1:n])
+shared_eta(B, I, h, a) = a .+ B[I, 1] .+ h
+function shared_value(B, I, h, y, a, phi)
+    eta = shared_eta(B, I, h, a)
+    sum(y .* log.(SharedCellFixture.logistic.(eta) .* phi) .- exp.(.-eta) .* phi; init=0.0)
+end
+# d/d eta of each term: y (1 - logistic(eta)) + exp(-eta) phi.
+function shared_row_partials(B, I, h, y, a, phi)
+    eta = shared_eta(B, I, h, a)
+    y .* (1 .- SharedCellFixture.logistic.(eta)) .+ exp.(.-eta) .* phi
+end
+function shared_B(B, I, h, y, a, phi)
+    gradient = zero(B)
+    for (row, d) in enumerate(shared_row_partials(B, I, h, y, a, phi))
+        gradient[I[row], 1] += d
+    end
+    gradient
+end
+const SHARED_HAVE = (:B, :I, :h, :y, :a, :phi)
+
+@testset "a composed value two statements read fills one buffer" begin
+    F = SharedCellFixture
+    backend = AutoEnzyme(; mode=Enzyme.Reverse)
+    bytes = Tuple{Int,Int}[]
+    for n in (0, 1, 9, 40)
+        B, I, h, y = shared_cell_data(n)
+        args = (B, I, h, y, 0.3, 4.0)
+        saved = deepcopy(args)
+        ordinary = prepare(F.shared_predictor)
+        k = prepare_nonallocating(F.shared_predictor, args...; have=SHARED_HAVE, want=:total)
+        code = string(code_expr(k))
+        # `eta` is one step's buffer, and both readers read that buffer.
+        @test occursin(r"\beta = __cache_apply__\(", code)
+        @test !occursin(r"\beta = ReactiveKernels\._cell_array_broadcast", code)
+        @test k(args...) ≈ shared_value(args...) atol=1e-12
+        @test k(args...) ≈ ordinary(args...) atol=1e-12
+        da = prepare_ad(k, backend, args...; active=:a)
+        @test ad_gradient(da, args...) ≈ sum(shared_row_partials(args...); init=0.0) atol=1e-12
+        dB = prepare_ad(k, backend, args...; active=:B)
+        @test ad_gradient(dB, args...) ≈ shared_B(args...) atol=1e-12
+        @test args == saved
+        k(args...); ad_gradient(da, args...)
+        push!(bytes, ((@allocated k(args...)), (@allocated ad_gradient(da, args...))))
+    end
+    # The buffer is reused: no call after the first allocates more for more rows.
+    @test bytes[3] == bytes[4]
+
+    # Read by one statement, the value stays an entry its reader computes.
+    B, I, h, y = shared_cell_data(9)
+    single = prepare_nonallocating(F.single_reader, B, I, h, y, 0.3, 4.0;
+                                   have=SHARED_HAVE, want=:total)
+    @test occursin(r"\beta = ReactiveKernels\._cell_array_broadcast", string(code_expr(single)))
+    eta = shared_eta(B, I, h, 0.3)
+    @test single(B, I, h, y, 0.3, 4.0) ≈ sum(y .* log.(F.shared_link.(eta) .* 4.0)) atol=1e-12
+end
