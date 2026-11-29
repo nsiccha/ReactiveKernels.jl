@@ -103,6 +103,50 @@ end
     @test length(cache.entries) == 3
 end
 
+@testset "a function the lowering module defines keys its program by identity" begin
+    # A builder can emit a helper into its generated module and call it from
+    # the program (BRM's `c = constant(scale)`).
+    ast = quote
+        c = offset_of(scale)
+        a ~ Normal(0, 1)
+        mu = a .+ (x .- c)
+        y .~ Normal.(mu, 1)
+    end
+    data = (; x=[2., 3., 8.], scale=2.0, y=[0.5, 1.0, 4.0])
+    cache = LoweringCache()
+    fit = Module(gensym(:RKEmittedModels))
+    Core.eval(fit, :(offset_of(s) = 2s))
+    lower(caller; cache=cache) = lower_rkppl(ast, data; mod=caller, conditioned=(:y,), cache)
+    offset(plan) = frozen_values(bind_data(plan, data), :c).values.c
+    @test offset(lower(fit)) == 4
+    @test length(cache.entries) == 1
+    # Only an actual hit can copy the marker into the returned plan.
+    entry = only(values(cache.entries))
+    marker = :from_cache => :from_cache
+    push!(entry.plan.named_values, marker)
+    replay = lower(fit)
+    @test pop!(entry.plan.named_values) == marker
+    @test pop!(replay.named_values) == marker
+    bound = bind_data(replay, data)
+    built = build_kernel(bound)
+    @test built.program == build_kernel(bind_data(lower(fit; cache=nothing), data)).program
+    u = [0.3]
+    sampler = prepare_sampler(built, bound, u; backend=AutoEnzyme(; mode=Enzyme.Reverse))
+    value, grad = sampler_value_and_gradient!(sampler, similar(u), u)
+    r = data.y .- (only(u) .+ (data.x .- 4))
+    @test value ≈ -0.5 * ((1 + length(r))*log(2pi) + only(u)^2 + sum(abs2, r))
+    @test only(grad) ≈ sum(r) - only(u)
+    # A new method of the same function keeps the entry; the hit calls it.
+    Core.eval(fit, :(offset_of(s) = 3s))
+    @test offset(lower(fit)) == 6
+    @test length(cache.entries) == 1
+    # Another module's function of that name is another dependency.
+    other = Module(gensym(:RKEmittedModels))
+    Core.eval(other, :(offset_of(s) = s - 1))
+    @test offset(lower(other)) == 1
+    @test length(cache.entries) == 2
+end
+
 @testset "a downstream image replays a fitted lowering in a new Julia process" begin
     # A package directory lets the child use the active test environment and
     # its exact dependency versions, without a resolver or network access.

@@ -16,6 +16,19 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.1.277
+
+A `LoweringCache` reuses a program that calls a function the lowering module
+itself defines, such as a helper a builder generates into its definitions
+module (BRM's `constant(...)` emits one). The entry is keyed by that
+function's identity: later calls from the same module, in the same process or
+after loading a package image, reuse the structural pass, and a new method of
+the function is called by the replayed plan as by fresh lowering. Another
+module's function of the same name lowers anew. The entry holds the function,
+and with it its module, until the cache drops the entry, so keep the cache
+with the builder's definitions. Before, any such program took the ordinary
+lowering path on every call.
+
 ## 0.1.276
 
 A dotted `@plate` observation whose argument gathers a model value at the
