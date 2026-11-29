@@ -68,7 +68,9 @@ Each function takes `(q, chart, **prepared)`, or
 `(q, discrete, chart, **prepared)` with integer parameters. `chart` is a dict
 with one Python float or 0-d array per cell, such as `{"z": 0.3}`. Pass it as
 an argument of the jitted function: one compile then serves every chart value.
-`prepare_data` is unchanged, because the chart is never data.
+Python floats and float64 arrays share that compile; an array of another dtype
+traces the function again. `prepare_data` is unchanged, because the chart is
+never data.
 
 | Function | Returns |
 | --- | --- |
