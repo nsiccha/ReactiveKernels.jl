@@ -143,6 +143,85 @@ footprint(fp, u, args...) = Base.invokelatest(fp, u, args...).unconstrained
     end
 end
 
+# A scan bound read as the length of a gather, data (`length(time)` with
+# `time = time[rows[g]]`) or parameter-dependent (`length(m)` with
+# `m = mu[rows[g]]`), reads the gather's index: a term computes no whole
+# gather of its series, so its cost does not grow with the series, and the
+# parameter-dependent spelling keeps one term per entry (snag
+# per-entry-scan-t-6139072c, todo 0cyznoy).
+@rkppl ar1_length(m, sigma, phi) = begin
+    @scan begin
+        y[1] ~ Normal(m[1], sigma / sqrt(1 - phi^2))
+        for t in 2:length(m)
+            y[t] ~ Normal(m[t] + phi * (y[t - 1] - m[t - 1]), sigma)
+        end
+    end
+    return y
+end
+
+const LENGTH = @rkppl begin
+    phi ~ Uniform(-1, 1)
+    sigma ~ Exponential(1)
+    w[1:nw] .~ Normal.(0, 1)
+    mu = w[pos]
+    @plate for g in eachindex(y)
+        y[g] ~ ar1_length(mu[rows[g]], sigma, phi)
+    end
+end
+
+@testset "a scan bound read as a parameter-dependent length gives one term per entry" begin
+    bound = LENGTH(; nw = S * W, pos = POS, rows = ROWS) | (; y = Y)
+    built = build_kernel(bound)
+    names = string.(coordinate_names(built.layout))
+    f = prepare_cell_factors(built, bound, :y; locality = :error)
+    @test cell_reductions(f) == (:_ppl_group_total,)
+    term = prepare_cell_factor_query(f, 1)
+    outer = prepare_cell_factor_query(f, :outer)
+    cell = prepare_cell_query(built, bound, :y; locality = :error)
+    tfp = ReactiveKernels.partition_footprint_kernel(term.kernel)
+    ofp = ReactiveKernels.partition_footprint_kernel(outer.kernel)
+    u = [0.1 + 0.03i for i in 1:built.layout.total]
+    p = parameters(built, u)
+    for g in 1:S
+        @test reduction_rows(f, 1, g) == 1:N
+        values = [term(u, g, t) for t in 1:N]
+        @test values ≈ entries(Y[g], p.w[POS][ROWS[g]], p.phi, p.sigma) rtol = 1e-12
+        for t in 1:N
+            @test Set(names[footprint(tfp, u, g, t)]) == expected_reads(g, t)
+        end
+        @test isempty(footprint(ofp, u, [sum(values)], g))
+        @test outer(u, [sum(values)], g) ≈ cell(u, g) rtol = 1e-12
+    end
+    # The stated bound is still checked against the observed series.
+    short = LENGTH(; nw = S * W, pos = POS, rows = ROWS) | (; y = [Y[1], Y[2][1:end-1]])
+    @test_throws DimensionMismatch begin
+        b = build_kernel(short)
+        q = prepare_cell_factor_query(prepare_cell_factors(b, short, :y; locality = :error), 1)
+        q([0.1 + 0.03i for i in 1:b.layout.total], 2, 1)
+    end
+end
+
+@testset "a term's cost does not grow with its series ($label)" for (label, model) in
+        (("data bound length(time)", CALL), ("parameter bound length(m)", LENGTH))
+    # The same entry of a series of N and of 4N hours: equal bytes per call.
+    bytes = map((W, 4W)) do weeks
+        n = weeks * H
+        pos = [(g - 1) * weeks + k for g in 1:S for k in repeat(1:weeks; inner = H)]
+        rows = [collect(((g - 1) * n + 1):(g * n)) for g in 1:S]
+        y = [[0.4sin(0.9t + g) + 0.1t for t in 1:n] for g in 1:S]
+        data = (; nw = S * weeks, pos, rows)
+        model === CALL && (data = (; data..., time = Float64.(repeat(1:n, S))))
+        bound = model(; data...) | (; y)
+        built = build_kernel(bound)
+        term = prepare_cell_factor_query(prepare_cell_factors(built, bound, :y; locality = :error), 1)
+        u = [0.1 + 0.003i for i in 1:built.layout.total]
+        call() = term(u, 2, H + 1)
+        call(); call()
+        @allocated call()
+    end
+    @test bytes[1] == bytes[2]
+end
+
 @testset "a top-level observed series' entries read their own steps" begin
     y = Y[1]
     bound = TOP(; nw = W, pos = WEEK) | (; y)

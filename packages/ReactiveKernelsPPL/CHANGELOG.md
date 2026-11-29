@@ -16,6 +16,16 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.1.281
+
+An observed cell `@scan`'s length check formats the array's name (`y[g]`)
+only when it fails. A cell factor term evaluates the check in every call, and
+the formatted name cost 264 bytes and about 1 µs per term. Requires
+ReactiveKernels 0.1.436, whose cell factors read a scan bound `length(time)`
+or `length(m)` of a gather `m = mu[rows[g]]` from the gather's index: a term's
+cost no longer grows with its series, and the `length(m)` spelling gives one
+term per entry instead of keeping the total in the outer factor.
+
 ## 0.1.280
 
 `lower_rkppl(model::RKPPLModel, data; conditioned, frozen, cache)` takes the
