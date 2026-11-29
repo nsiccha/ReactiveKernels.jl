@@ -143,6 +143,7 @@ const _MATRIX_CORE_TESTS = (
     "test_view_footprints.jl",
     "test_sparse_product_cells.jl",
     "test_cell_vec_reshape.jl",
+    "test_cell_factor_shape_reads.jl",
     "test_scan_cell_captures.jl",
     "test_scan_step_invariants.jl",
     "test_capture_vec_aliases.jl",

@@ -16,6 +16,24 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.436
+
+In a cell factor (`prepare_cell_factors`), `length(x[I])` and `size(x[I])` of
+a gather by an array of integers read `I` instead of the gathered value:
+indexing by an array gives one entry per index. A factor term reads its rows
+of a cell, but a shape read is a whole read, so every term computed the
+cell's whole gather. An observed `@scan` bounded by `length(time)` with
+`time = t[rows[g]]` (BRM's `AR1Normal`) gathered its series' times in every
+term call, 8 bytes per row of the series, so one pass over a cell's terms
+cost O(n²) (snag per-entry-scan-t-6139072c). A bound `length(m)` of a
+parameter-dependent gather `m = mu[rows[g]]` read parameters, so its row
+labels were not data and the sum stayed in the outer factor; it now gives one
+term per entry, each reading its own and its lags' positions (todo `0cyznoy`).
+Values are unchanged. A Boolean mask still gathers: its length is the number
+of `true`s. A shape read made this way checks no index; as wherever a factor
+reads a gather at its rows, the terms that read the gather's entries check
+the indices they read.
+
 ## 0.1.435
 
 `jax_source` emits no run-time bounds check for a tuple read at a computed
