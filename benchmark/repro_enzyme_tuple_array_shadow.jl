@@ -1,6 +1,8 @@
 # Run with an Enzyme build that provides derivative_report. On Julia 1.10.12
 # and Enzyme dogfood a78be871, make_zero dispatches inside shadow_if_taken for
 # a fresh array of tuples. The same branch over Float64 elements is clean.
+# From dogfood 1da36241 (repair tuple_array_zero_shadow, libEnzyme 1d733454),
+# all six cases report zero dispatches under default and forced bounds.
 using Enzyme, Test
 
 @noinline sum_first_squares(xs) = sum(x -> abs2(first(x)), xs; init = 0.0)
