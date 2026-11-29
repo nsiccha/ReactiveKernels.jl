@@ -46,11 +46,8 @@ Requires ReactiveKernels 0.1.434 and ReactiveKernelsDistributionKernels
   row is converted once: beside a precision that is one too, to the law's two
   shapes; beside a precision per row, to the mean and its complement, from
   which each row forms its shapes. The law derives them from the log odds
-  without the loss of the complement that a converted mean has. A Beta or
-  beta-binomial mean near one therefore keeps its density and its derivative:
-  with the mean converted by value, the log density of
-  `BetaLogit.(eta, kappa)` was 1e-3 off at a logit of 36 and its derivative
-  with respect to the logit 4.5 %.
+  without the loss of the complement that a converted mean has, so a mean
+  near one keeps its density and its derivative.
 - A Beta or beta-binomial mean that reaches the law as a value, as in
   `m = logistic.(eta)` followed by `prop .~ Beta.(m .* kappa, (1 .- m) .* kappa)`,
   is bound with its complement `1 .- m`. The complement is a statement before
