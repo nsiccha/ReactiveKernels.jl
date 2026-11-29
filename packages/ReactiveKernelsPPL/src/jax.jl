@@ -159,6 +159,8 @@ function _jax_module_of(built, plan; values, doc, float_type, plate_layout = not
          log_jacobian = chart.wants.log_jacobian,
          constrain = constrained,
          to_model = chart.wants.to_model,
+         (chart.wants.from_model === nothing ? (;) :
+          (; from_model = chart.wants.from_model))...,
          endpoints = chart.wants.endpoints)
     # The layout's data-derived positions and axis lengths (`_layout_reads`):
     # `prepare_data` returns them, and `dimension`/`parameters` read them, so
@@ -241,6 +243,11 @@ function _jax_module_of(built, plan; values, doc, float_type, plate_layout = not
         chart === nothing ? (;) :
         (to_model = "The packed model coordinates of the parameters" * over *
              " The same layout as the module without `cells` takes.",
+         (chart.wants.from_model === nothing ? (;) : (; from_model =
+             "The packed chart coordinates of the model coordinates " *
+             "`unconstrained` (in the layout of the module without `cells`) under `chart`: " *
+             "the inverse of `to_model`. Emitted when no cell's location or log-scale " *
+             "reads another charted latent."))...,
          endpoints = "The location and log-scale of each charted cell at the model point" *
              over * " Returns a dict by cell name of dicts with `location` and `log_scale`, " *
              "scalars or arrays of the latent's shape as authored."))

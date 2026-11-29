@@ -22,6 +22,7 @@ const _CHART_PORT = :_ppl_chart
 const _CHART_POSTERIOR = :_ppl_chart_posterior
 const _CHART_LOG_JACOBIAN = :_ppl_chart_log_jacobian
 const _CHART_MODEL = :_ppl_chart_model
+const _CHART_FROM_MODEL = :_ppl_chart_from_model
 
 _chart_q_name(x::Symbol) = Symbol(:_ppl_chart_q_, x)
 _chart_endpoint_name(x::Symbol, role::Symbol) = Symbol(:_ppl_chart_, role, :_, x)
@@ -65,9 +66,11 @@ function _chart_program(built, plan::StructuralPlan, cells::NamedTuple;
     endpoints = NamedTuple{names}(Tuple(
         (location = _chart_endpoint_name(n, :location),
          log_scale = _chart_endpoint_name(n, :log_scale)) for n in names))
+    single = all(rec -> rec.stage == 1, r.records)
     wants = (log_density = _CHART_POSTERIOR, log_prior = workflow_wants(:prior),
              log_likelihood = workflow_wants(:likelihood),
-             log_jacobian = _CHART_LOG_JACOBIAN, to_model = _CHART_MODEL, endpoints)
+             log_jacobian = _CHART_LOG_JACOBIAN, to_model = _CHART_MODEL, endpoints,
+             from_model = single ? _CHART_FROM_MODEL : nothing)
     records = [(; rec.name, rec.offset, rec.size, rec.target, level = rec.stage,
                 rec.scalar_location, rec.scalar_log_scale) for rec in r.records]
     (; spec, have, chart_type, wants, cells = records, layout)
@@ -128,6 +131,14 @@ function _chart_fragment_def(model, entries, records, kernel_names, chart_type)
             t == 1 ? :($lname .+ $shifted .* exp.($d)) :
             :($t .* $lname .+ $shifted .* exp.($d))
         push!(stmts, :($x::$(port_type(x)) = $value))
+        # `from_model`: read as model coordinates, the packed slice is the
+        # model value, and its chart coordinates follow from the same
+        # endpoints when they read no other charted latent (level 1).
+        if rec.stage == 1
+            unshifted = t == 0 ? q : :($q .- $t .* $lname)
+            push!(stmts, :($(Symbol(:_ppl_chart_from_, x)) =
+                $c .* $lname .+ $unshifted .* exp.(.-$d)))
+        end
         # A scalar log-scale counts once per element of the latent.
         push!(terms, :(sum($d .+ zero.($q))))
     end
@@ -139,6 +150,7 @@ function _chart_fragment_def(model, entries, records, kernel_names, chart_type)
     # The packed model coordinates: the chart coordinates with each selected
     # latent's range holding its model value, in packed order.
     pieces = Any[]
+    back = Any[]
     stop = :0
     for rec in sort(collect(records); by = rec -> rec.offset)
         e = entries[rec.name]
@@ -149,10 +161,15 @@ function _chart_fragment_def(model, entries, records, kernel_names, chart_type)
         lo, hi = Symbol(:_ppl_chart_lo_, rec.name), Symbol(:_ppl_chart_hi_, rec.name)
         push!(stmts, :($lo = first($range)), :($hi = last($range)))
         push!(pieces, :(view(unconstrained, ($stop + 1):($lo - 1))), :(vec($(rec.name))))
+        push!(back, :(view(unconstrained, ($stop + 1):($lo - 1))),
+            :(vec($(Symbol(:_ppl_chart_from_, rec.name)))))
         stop = hi
     end
     push!(pieces, :(view(unconstrained, ($stop + 1):length(unconstrained))))
+    push!(back, :(view(unconstrained, ($stop + 1):length(unconstrained))))
     push!(stmts, :($(_CHART_MODEL)::Vector{Float64} = vcat($(pieces...))))
+    all(rec -> rec.stage == 1, records) &&
+        push!(stmts, :($(_CHART_FROM_MODEL)::Vector{Float64} = vcat($(back...))))
     push!(stmts, :(return $(_CHART_POSTERIOR)))
     args = Any[:($(_CHART_PORT)::$chart_type)]
     for n in sort!(collect(keys(inputs)))
