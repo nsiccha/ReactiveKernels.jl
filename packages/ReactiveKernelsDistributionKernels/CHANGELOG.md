@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.1.18
+
+- `beta_binomial`'s density keeps its dependence on the mean at a large
+  precision. With more than 64 trials, or a precision `alpha + beta` above
+  2^30, it was `logbeta(k + alpha, n - k + beta) - logbeta(alpha, beta)`: both
+  terms are about `-(alpha + beta)` times the entropy of the mean, so their
+  difference lost digits from a precision of about 1e9 on and was exactly 0
+  from about 1e20, leaving `lchoose(n, k) > 0` for every row whatever the
+  mean, with a gradient to match. A sampler or optimizer could climb into
+  that region (a pilot of 45,000 rows read about 4e6 above its posterior
+  there). For positive shapes the density is now the three log rising
+  factorials at every trial count, which tend to the binomial density and
+  its gradient. Its `cdf` and `ccdf` sum the same terms the same way.
+  Nonpositive or NaN shapes keep the previous form. Requires ReactiveKernels
+  0.1.431.
+
 ## 0.1.17
 
 - **Breaking:** the fused whole-vector GLM objects `normal_id_glm`,

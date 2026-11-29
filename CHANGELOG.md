@@ -16,6 +16,20 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.431
+
+The shared log rising factorial `log((a)_m) = loggamma(a + m) - loggamma(a)`
+that the overdispersed count laws use keeps its increment at large shapes.
+Past its product range (more than 64 factors, or a shape above 2^30) it took
+the difference of two log-gammas, which loses the increment as the shape
+grows: at a = 1e20 both log-gammas are about 4.5e21, and one rounding step
+of them exceeds the whole increment. A shape of at least 256
+now takes the difference of the two Stirling expansions, written so that
+nothing cancels, for the value and for its slope in the shape: within about
+1e-14 of the exact value from a = 256 up to 1e300, with fractional counts too.
+`negative_binomial2` with a large dispersion now tends to the Poisson law
+instead of drifting from it by about eps * phi * log(phi).
+
 ## 0.1.430
 
 A group effect's per-row read that a model names as its own statement,

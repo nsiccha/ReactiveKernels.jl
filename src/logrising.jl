@@ -4,12 +4,39 @@
 # 0 <= m <= _LOGRISING_PRODUCT_MAX it is log Π_{j<m} (a + j), and its partial
 # in `a`, Σ_{j<m} 1/(a + j) = P'/P, comes from the same pass. Each chunk
 # carries four interleaved product/derivative recurrences and costs one
-# `log` and one division. Other counts and
-# shapes take the `loggamma`/`digamma` difference. The partial in `m` is
-# digamma(a + m); a count is data, so ordinary AD selects only the `a` cut.
+# `log` and one division. Outside that range a shape of at least
+# _LOGRISING_STIRLING_MIN takes the differenced Stirling expansion below,
+# where subtracting two log-gammas or digammas loses the increment; other
+# counts and shapes take the `loggamma`/`digamma` difference. The partial in
+# `m` is digamma(a + m); a count is data, so ordinary AD selects only the
+# `a` cut.
 const _LOGRISING_PRODUCT_MAX = 64
 const _LOGRISING_SHAPE_MAX = 1073741824.0
 const _LOGRISING_FLOAT32_MAX = floatmax(Float32)
+const _LOGRISING_STIRLING_MIN = 256
+
+# Subtract the Stirling expansions (DLMF 5.11.1–2) at a and a+m. log1p(m/a)
+# retains their separation even if a+m rounds to a. The correction uses
+# d = 1/a - 1/(a+m) and the factored differences of their higher powers.
+# At a >= 256 the first omitted log-gamma correction is at most 1/(1260a^5).
+# In the digamma difference the omitted inverse-sixth-power term is at most
+# 6/(252a^6) times log1p(m/a), by integrating its derivative.
+@_record_source @inline function _logrising_stirling(a, m, partial::Bool)
+    q = zero(a) + m
+    ratio = q / a
+    growth = log1p(ratio)
+    scale = one(a) + ratio
+    lo = inv(a)
+    hi = lo / scale
+    d = lo * (ratio / scale)
+    squares = lo * lo + hi * hi
+    twelfth = one(a) / 12
+    half = one(a) / 2
+    correction = d * (twelfth - (squares + lo * hi) / 360)
+    value = q * (log(a) - one(a) + growth) + (a - half) * growth - correction
+    slope = partial ? growth + d * (half + (lo + hi) * (twelfth - squares / 120)) : zero(a)
+    return value, slope
+end
 
 @_record_source @inline function _logrising_product(a, m, partial::Bool)
     # Float64 can hold 32 factors below 2^30 + 64. For Float32, use at
@@ -79,13 +106,21 @@ function _logrising_count_partial end
         (a > 0) & (a <= _LOGRISING_SHAPE_MAX)
 end
 
+# The expansion holds for any finite count m >= 0 once both a and a + m are
+# at least _LOGRISING_STIRLING_MIN; whole counts are not required.
+@_record_source @inline function _logrising_stirling_domain(a, m)
+    return (a >= _LOGRISING_STIRLING_MIN) & isfinite(a) &
+        (m >= 0) & isfinite(zero(a) + m)
+end
+
 # The product runs over `count` factors, zero off its domain, so an
 # evaluation of both arms (a vectorized backend's select) stays bounded.
 @_record_source @inline function _logrising_value(a, m)
     product = _logrising_product_domain(a, m)
     count = product ? m : zero(m)
     rising = first(_logrising_product(a, count, false))
-    return product ? rising : _logrising_gamma_value(a, m)
+    return product ? rising : (_logrising_stirling_domain(a, m) ?
+        first(_logrising_stirling(a, m, false)) : _logrising_gamma_value(a, m))
 end
 
 # Keep the gamma partial outside the primal's reachable call graph. Backends
@@ -94,7 +129,8 @@ end
     product = _logrising_product_domain(a, m)
     count = product ? m : zero(m)
     rising = _logrising_product(a, count, true)
-    return product ? rising : _logrising_gamma_difference(a, m)
+    return product ? rising : (_logrising_stirling_domain(a, m) ?
+        _logrising_stirling(a, m, true) : _logrising_gamma_difference(a, m))
 end
 
 @kernel _rk_logrising_graph(a::Float64, m::Float64) = begin
