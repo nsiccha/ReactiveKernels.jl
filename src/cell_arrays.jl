@@ -36,7 +36,7 @@ end
     Base.Broadcast.Broadcasted(bc.style, bc.f, operands, bc.axes)
 end
 # An operand of a broadcast that is about to be stored. Storing reads each
-# entry of the operand once, so a composed broadcast joins it as its own
+# entry of the operand once, so a shallow composed broadcast joins it as its own
 # broadcast (`_cell_array_fused`) instead of being stored first: `f.(eta)` over
 # a composed `eta = a .+ r .+ s` computes each `eta` entry where it reads it,
 # for any `f` (a function that can throw raises at the same entry either way,
@@ -253,9 +253,24 @@ end
 # arguments, two allocations at each read (snag named-gather-in-8053df1a: a
 # stable complement `_rk_one_minus_of.(1, logistic, eta)` over a composed
 # `eta`, read twice per row by a likelihood plate).
+#
+# Only a shallow operand joins: one whose own broadcast nests at most
+# `_CELL_FUSED_OPERAND_DEPTH` levels (a dotted call over stored values, with at
+# most one inner dotted call such as `a .+ b .* x`). A deeper operand stays a
+# recipe of its own. Otherwise a chain of statements that each read the one
+# before (`m_k = m_{k-1} .+ q[k] .* x_k`) would fuse step after step into one of
+# Base's broadcasts, nested as deeply as `_CELL_RECIPE_DEPTH` allows. Enzyme's
+# reverse of such an 80-statement chain (`test_cell_arrays.jl`, the depth
+# bound) had not compiled after 18 minutes under `Pkg.test`'s
+# `--check-bounds=yes`.
+const _CELL_FUSED_OPERAND_DEPTH = 2
+@generated _cell_broadcast_shallow(::_CellBroadcast{T,N,B}) where {T,N,B} =
+    _cell_recipe_depth(B) <= _CELL_FUSED_OPERAND_DEPTH
 @inline _cell_array_fused(x) = x
-@inline _cell_array_fused(a::_CellBroadcast) = a.broadcast
-@inline _cell_array_stored_operand(a::_CellBroadcast) = a.broadcast
+@inline _cell_array_fused(a::_CellBroadcast) =
+    _cell_broadcast_shallow(a) ? a.broadcast : a
+@inline _cell_array_stored_operand(a::_CellBroadcast) =
+    _cell_broadcast_shallow(a) ? a.broadcast : _cell_array_materialize(a)
 @inline _cell_array_fused(bc::Base.Broadcast.Broadcasted) =
     Base.Broadcast.Broadcasted(bc.style, bc.f,
         _native_broadcast_map(_cell_array_fused, bc.args), bc.axes)

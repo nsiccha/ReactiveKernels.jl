@@ -39,12 +39,17 @@ program's time.
   beta-binomial, `(1 .- mu) .* phi`, is again an entry the plate computes,
   where it had been stored as a vector.
 - A broadcast that is stored, such as `logistic.(eta)` over a composed `eta`,
-  computes each entry of a composed operand as it reads it, instead of storing
-  the operand first. Beside a custom array, whose indexing may have effects,
-  every operand is still stored first, in the written order.
-- A composed operand of another composed broadcast joins it as one fused
-  dotted call. Kept as a nested recipe, its entry read could stop being
-  inlined and then allocated twice at each row.
+  computes each entry of a shallow composed operand as it reads it, instead of
+  storing the operand first. Beside a custom array, whose indexing may have
+  effects, every operand is still stored first, in the written order.
+- A shallow composed operand of another composed broadcast joins it as one
+  fused dotted call. Kept as a nested recipe, its entry read could stop being
+  inlined and then allocated twice at each row. An operand is shallow when its
+  own dotted call nests at most two levels, such as `a .+ r .+ s` or
+  `a .+ b .* x`. A deeper operand stays a recipe of its own, so a chain of
+  statements that each read the one before keeps one recipe per statement.
+  Fused whole, the 80-statement chain in the depth-bound test had an Enzyme
+  reverse that had not compiled after 18 minutes with `--check-bounds=yes`.
 
 ## 0.1.427
 

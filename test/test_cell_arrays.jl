@@ -875,6 +875,17 @@ end
     @test RK._CELL_RECIPE_DEPTH - 1 <= deepest <= RK._CELL_RECIPE_DEPTH
     @test stored >= 2
     @test collect(a) == (3RK._CELL_RECIPE_DEPTH + 1) .* x
+    # A shallow composed operand joins its reader as one fused dotted call; a
+    # deeper one stays a recipe of its own, so Base's broadcast never nests a
+    # whole chain (whose Enzyme reverse then compiles far too slowly).
+    b = RK._cell_array_broadcast(Base.broadcasted(+, x, x))
+    b = RK._cell_array_broadcast(Base.broadcasted(+, b, x))
+    @test b.broadcast.args[1] isa Base.Broadcast.Broadcasted
+    for _ in 1:2
+        b = RK._cell_array_broadcast(Base.broadcasted(+, b, x))
+    end
+    @test b.broadcast.args[1] isa RK._CellBroadcast
+    @test collect(b) == 5 .* x
     # A concatenation of composed recipes is bounded the same way.
     c = RK._cell_array_hcat(a, x)
     for k in 1:RK._CELL_RECIPE_DEPTH
