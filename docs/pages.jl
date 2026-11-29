@@ -17,6 +17,7 @@ const SITE_PAGES = [
         "JAX translations" => "jax-translations.md",
         "JAX runtime and derivatives" => "jax-runtime.md",
         "JAX plate layouts" => "jax-plate-layouts.md",
+        "JAX partial centering" => "jax-centering.md",
         "JAX ODE solves" => "jax-ode.md",
         "Derivative graphs" => "manual-derivative-rules.md",
     ],
