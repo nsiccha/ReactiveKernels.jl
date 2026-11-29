@@ -16,6 +16,17 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.433
+
+A plate over a single composed value, `plate(z) do v … end` with `z` a dotted
+expression over dense floating storage, again computes each entry of `z`
+where it reads it in a non-allocating program. RK 0.1.432 counted the plate's
+axis marker, which gives the plate's buffer only its container type and
+shape, as a second reader of `z` and stored `z` first: one more pass per call,
+and a different summation order that moved
+`test_nonallocating_nested_products.jl`'s results by one ulp. A value two
+statements read is still computed once, into a shared buffer (0.1.432).
+
 ## 0.1.432
 
 In a non-allocating program (`prepare_nonallocating`, and the sampler RKPPL

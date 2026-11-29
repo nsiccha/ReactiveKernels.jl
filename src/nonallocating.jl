@@ -1751,11 +1751,14 @@ end
 # `broadcast`), so an operand that is itself a deeper recipe is read entry by
 # entry there too, not stored first. The readers are counted after the stable
 # rewrites, which can add one (the complement above reads through `mu`'s
-# buffer to `eta`), and through plain aliases. A value assigned more than once,
-# one whose static type is not a concrete one-dimensional floating composed
-# broadcast, and one of more than 32 operands, which Base's materialization
-# would read through splatted tuples (`_native_broadcast_wide`), keep their
-# statements.
+# buffer to `eta`), and through plain aliases. A plate's axis marker
+# (`##plate_axis`, `_lower_authored_plate_native!`) is not a reader: it gives
+# the plate's buffer only its container type and shape, so `plate(z)` over a
+# composed `z` keeps computing each entry where it reads it. A value assigned
+# more than once, one whose static type is not a concrete one-dimensional
+# floating composed broadcast, and one of more than 32 operands, which Base's
+# materialization would read through splatted tuples
+# (`_native_broadcast_wide`), keep their statements.
 function _nonalloc_store_shared_cells!(prog::_StepProgram, types::Dict{Symbol,Any},
                                        body::Expr)
     statements = body.args
@@ -1783,6 +1786,7 @@ function _nonalloc_store_shared_cells!(prog::_StepProgram, types::Dict{Symbol,An
                 (k in aliases || k == i) && continue
                 Meta.isexpr(other, :(=), 2) && other.args[1] isa Symbol &&
                     other.args[2] isa Symbol && other.args[2] in names || continue
+                _nonalloc_plate_marker(other.args[1]) && continue
                 get(assigned, other.args[1], 0) == 1 || continue
                 push!(aliases, k); push!(names, other.args[1]); grew = true
             end
@@ -1802,6 +1806,9 @@ function _nonalloc_store_shared_cells!(prog::_StepProgram, types::Dict{Symbol,An
     end
     body
 end
+# The name `_lower_authored_plate_native!` gives a plate's axis marker
+# (`gensym(:plate_axis)`).
+_nonalloc_plate_marker(name::Symbol) = startswith(String(name), "##plate_axis#")
 # Whether a broadcast type has more than 32 operands at some level.
 _nonalloc_wide_type(@nospecialize(B)) = B isa DataType && B <: Base.Broadcast.Broadcasted &&
     (fieldcount(B.parameters[4]) > 32 || any(_nonalloc_wide_type, fieldtypes(B.parameters[4])))
@@ -1811,6 +1818,10 @@ function _nonalloc_entry_reads(node, names::Set{Symbol})
     node isa Symbol && return Int(node in names)
     node isa Expr || return 0
     node.head in (:quote, :inert) && return 0
+    # A plate's axis marker, the argument itself or `_authored_plate_marker`'s
+    # choice among the plate's arguments, reads no entry.
+    Meta.isexpr(node, :(=), 2) && node.args[1] isa Symbol &&
+        _nonalloc_plate_marker(node.args[1]) && return 0
     if node.head === :call && length(node.args) == 2 && node.args[2] isa Symbol &&
             node.args[2] in names && _cell_array_function(node.args[1]) in
                 (size, axes, length, ndims, eltype, firstindex, lastindex, typeof)
