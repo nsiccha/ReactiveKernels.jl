@@ -191,4 +191,74 @@ end
     end
 end
 
+# BRM's `cdar` state frame: one state per series and week, a matrix parameter
+# read through `vec(eta)[index]`, then gathered to the hours. RKPPL declares
+# `eta` as a reshape of its packed block; a cell read `vec` of it by whole rows,
+# so every term read all W weeks of its series (snag observed-scan-en-20041955).
+@rkppl state_frame(group, step, P, K) = begin
+    scale ~ Exponential(1)
+    eta[1:P, 1:K] .~ Normal.(0, 1)
+    index = group .+ P .* (step .- 1)
+    return scale .* vec(eta)[index]
+end
+
+const STATES = @rkppl begin
+    phi ~ Uniform(-1, 1)
+    sigma ~ Exponential(1)
+    state ~ state_frame(group, step, np, nk)
+    mu = state[pos]
+    @plate for g in eachindex(y)
+        y[g] ~ ar1_gaps(mu[rows[g]], sigma, phi, time[rows[g]])
+    end
+end
+
+@testset "a state read through vec(eta)[index] gives each term its own weeks" begin
+    data = (; group = repeat(1:S; inner = W), step = repeat(1:W; outer = S), np = S, nk = W,
+            pos = POS, rows = ROWS, time = TIME)
+    bound = STATES(; data...) | (; y = Y)
+    built = build_kernel(bound)
+    names = string.(coordinate_names(built.layout))
+    total = built.layout.total
+    point = prepare_query(built, bound, :pointwise)
+    f = prepare_cell_factors(built, bound, :y; locality = :error)
+    @test cell_reductions(f) == (:_ppl_group_total,)
+    term = prepare_cell_factor_query(f, 1)
+    tfp = ReactiveKernels.partition_footprint_kernel(term.kernel)
+    eta = Symbol("state.eta")
+    u = [0.1 + 0.03i for i in 1:total]
+    # BRM's form: the states partitioned per series, local footprints.
+    local_factors = prepare_cell_factors(built, bound, :y; locality = :error,
+        partitioned = (eta => collect(1:S),), u0 = u)
+    lfp = ReactiveKernels.partition_footprint_kernel(
+        prepare_cell_factor_query(local_factors, 1); shared = false)
+    weeks(g, t) = Set(["state.eta.$g.$(WEEK[t])", (t > 1 ? ["state.eta.$g.$(WEEK[t - 1])"] : String[])...])
+    for g in 1:S
+        expected = point(u).y[g]
+        @test [term(u, g, t) for t in 1:N] ≈ expected rtol = 1e-12
+        for t in 1:N
+            @test Set(names[footprint(tfp, u, g, t)]) ==
+                union(Set(["phi", "sigma", "state.scale"]), weeks(g, t))
+            @test with_cell_batch(local_factors, u) do batch
+                Set(names[lfp(batch, g, t).unconstrained])
+            end == weeks(g, t)
+        end
+    end
+    # A term crossing a week reads two states; its gradient against central
+    # differences of the plain model's density.
+    grad = prepare_cell_factor_ad(prepare_ad, f, 1, zeros(total), collect(1:total),
+        DI.AutoEnzyme(; mode = Enzyme.Reverse))
+    g, t = 2, H + 1
+    value, gradient = ad_value_and_gradient(grad, u, u, collect(1:total), g, t)
+    @test value ≈ point(u).y[g][t] rtol = 1e-12
+    h = cbrt(eps(Float64))
+    fd = map(1:total) do i
+        up, dn = copy(u), copy(u)
+        up[i] += h
+        dn[i] -= h
+        (point(up).y[g][t] - point(dn).y[g][t]) / 2h
+    end
+    @test gradient ≈ fd rtol = 1e-6 atol = 1e-8
+    @test all(iszero, gradient[setdiff(1:total, footprint(tfp, u, g, t))])
+end
+
 end # module
