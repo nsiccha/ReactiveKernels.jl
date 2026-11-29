@@ -96,6 +96,13 @@ struct _RwFn{F} <: Ref{F}
     f::F
 end
 Base.getindex(x::_RwFn) = x.f
+# A dotted helper call composes as a lazy cell array (`_cell_array_broadcast`)
+# when the helper and its inner function are total: `1 .- logistic.(eta)`
+# rewritten to `_rk_one_minus_of.(1, logistic, eta)` then stays an entry a
+# plate cell computes, as the written difference was, instead of a stored
+# vector (snag named-gather-in-8053df1a).
+_cell_array_operand(x::_RwFn) = _cell_total_function(x.f)
+_cell_array_plain_operand(::_RwFn) = true
 
 # `log(f(x))`.
 @_record_source @inline _rk_log_of(f::F, x) where {F} = log(f(x))

@@ -16,6 +16,41 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.430
+
+A group effect's per-row read that a model names as its own statement,
+`ranef = b[g, 1]` as BRM emits it, costs no more than the same read written
+inline, also beside a predictor term whose row count the program cannot prove,
+such as BRM's HSGP smooth. Under a logit link the named spelling of such a
+model used to copy row-length vectors at each call. At 50,000 rows a value
+call allocated 1,600,224 B named and 1,200,176 B inline, and an Enzyme Reverse
+gradient 3,203,872 B and 2,403,776 B. Both spellings now allocate 16 B per
+value call and about 3.5 KB per gradient, whatever the number of rows, with the
+same log densities. In BRM's wren district pilot (45,031 rows), the
+one-formula program now allocates 0.01 MiB per gradient and takes the split
+program's time.
+
+- A statement that is one column gather of a dense `Float32` or `Float64`
+  matrix at an integer vector, `A[I, k]`, and that is read only entry by entry,
+  reads the column in place, as a gather `x[I]` already did. It checks its
+  bounds as `A[I, k]` does. A gather that escapes keeps Julia's copy.
+- The stable form of `1 .- logistic.(eta)` (0.1.409) composes with the other
+  total arithmetic of a plate cell. So the second shape of a logit-mean Beta or
+  beta-binomial, `(1 .- mu) .* phi`, is again an entry the plate computes,
+  where it had been stored as a vector.
+- A broadcast that is stored, such as `logistic.(eta)` over a composed `eta`,
+  computes each entry of a shallow composed operand as it reads it, instead of
+  storing the operand first. Beside a custom array, whose indexing may have
+  effects, every operand is still stored first, in the written order.
+- A shallow composed operand of another composed broadcast joins it as one
+  fused dotted call. Kept as a nested recipe, its entry read could stop being
+  inlined and then allocated twice at each row. An operand is shallow when its
+  own dotted call nests at most two levels, such as `a .+ r .+ s` or
+  `a .+ b .* x`. A deeper operand stays a recipe of its own, so a chain of
+  statements that each read the one before keeps one recipe per statement.
+  Fused whole, the 80-statement chain in the depth-bound test had an Enzyme
+  reverse that had not compiled after 18 minutes with `--check-bounds=yes`.
+
 ## 0.1.429
 
 `prepare_ad` over a `prepare_nonallocating` kernel differentiates a plate whose

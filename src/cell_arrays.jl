@@ -29,9 +29,22 @@ end
 @inline _cell_array_materialize(a) = a
 # Base's `map` over a tuple of 32 or more operands goes through a heap vector
 # and loses the tuple's concrete type; the structural map keeps it.
-@inline _cell_array_materialize(bc::Base.Broadcast.Broadcasted) =
-    Base.Broadcast.Broadcasted(bc.style, bc.f,
-        _native_broadcast_map(_cell_array_materialize, bc.args), bc.axes)
+@inline function _cell_array_materialize(bc::Base.Broadcast.Broadcasted)
+    operands = _cell_array_plain_operands(bc.args) ?
+        _native_broadcast_map(_cell_array_stored_operand, bc.args) :
+        _native_broadcast_map(_cell_array_materialize, bc.args)
+    Base.Broadcast.Broadcasted(bc.style, bc.f, operands, bc.axes)
+end
+# An operand of a broadcast that is about to be stored. Storing reads each
+# entry of the operand once, so a shallow composed broadcast joins it as its own
+# broadcast (`_cell_array_fused`) instead of being stored first: `f.(eta)` over
+# a composed `eta = a .+ r .+ s` computes each `eta` entry where it reads it,
+# for any `f` (a function that can throw raises at the same entry either way,
+# since a composed operand is total). Only among plain operands
+# (`_cell_array_plain_operands`): a custom array's indexing may have effects a
+# composed operand's reads must precede, so beside one every operand is stored
+# first, in the authored order.
+@inline _cell_array_stored_operand(a) = _cell_array_materialize(a)
 
 # A nonescaping fill snapshots one primitive scalar, with the same runtime
 # dimensions as its dense array. Scalar readers expose that shared value to
@@ -185,10 +198,21 @@ _cell_array_operand(x::Base.Broadcast.Broadcasted) =
     foldr((i, rest) -> :(_cell_array_operand(getfield(args, $i)) && $rest),
           1:fieldcount(args); init=true)
 end
+# Operands whose reads have no effects, whatever function a dotted call among
+# them applies.
+_cell_array_plain_operand(x) = _cell_array_operand(x)
+_cell_array_plain_operand(x::Base.Broadcast.Broadcasted) = _cell_array_plain_operands(x.args)
+@inline @generated function _cell_array_plain_operands(args::Tuple)
+    foldr((i, rest) -> :(_cell_array_plain_operand(getfield(args, $i)) && $rest),
+          1:fieldcount(args); init=true)
+end
 _cell_total_function(f) = f === (+) || f === (-) || f === (*) || f === (/) ||
     f === exp || f === abs || f === abs2 || f === identity ||
     f === LogExpFunctions.logistic || f === LogExpFunctions.log1pexp ||
-    f === _vector_log1pexp || f === _vector_rk_log1pexp
+    f === _vector_log1pexp || f === _vector_rk_log1pexp ||
+    # The stable form of `c - f(x)` (`stable_rewrites.jl`), whose inner
+    # function is an operand of its dotted call (`_RwFn`).
+    f === _rk_one_minus_of
 
 @inline function _cell_array_hcat(args...)
     if !isempty(args) && all(_cell_array_operand, args) &&
@@ -211,7 +235,7 @@ end
 @inline function _cell_array_broadcast(bc::Base.Broadcast.Broadcasted)
     if bc.style isa Base.Broadcast.DefaultArrayStyle &&
             _cell_array_operand(bc)
-        ready = _cell_broadcast_instantiate(bc)
+        ready = _cell_broadcast_instantiate(_cell_array_fused(bc))
         T = _cell_broadcast_eltype(ready)
         if (T === Float32 || T === Float64) && length(axes(ready)) == 1
             return _cell_array_bounded(_CellBroadcast{T,1,typeof(ready)}(ready))
@@ -220,6 +244,36 @@ end
     _native_broadcast_materialize(_cell_array_materialize(bc))
 end
 @inline _cell_array_broadcast(x) = _native_broadcast_materialize(x)
+# A composed broadcast that is an operand of another joins it as its own
+# broadcast: the result is one fused dotted call over stored operands, whose
+# entry read is Base's. Kept as a recipe of its own, the operand's entry read
+# (`getindex` of a `_CellBroadcast`) sits inside the reader's, the same two
+# methods again; Julia's inference treats that as a recursion, and where it
+# limits it the reader's entry is no longer inlined and is called with boxed
+# arguments, two allocations at each read (snag named-gather-in-8053df1a: a
+# stable complement `_rk_one_minus_of.(1, logistic, eta)` over a composed
+# `eta`, read twice per row by a likelihood plate).
+#
+# Only a shallow operand joins: one whose own broadcast nests at most
+# `_CELL_FUSED_OPERAND_DEPTH` levels (a dotted call over stored values, with at
+# most one inner dotted call such as `a .+ b .* x`). A deeper operand stays a
+# recipe of its own. Otherwise a chain of statements that each read the one
+# before (`m_k = m_{k-1} .+ q[k] .* x_k`) would fuse step after step into one of
+# Base's broadcasts, nested as deeply as `_CELL_RECIPE_DEPTH` allows. Enzyme's
+# reverse of such an 80-statement chain (`test_cell_arrays.jl`, the depth
+# bound) had not compiled after 18 minutes under `Pkg.test`'s
+# `--check-bounds=yes`.
+const _CELL_FUSED_OPERAND_DEPTH = 2
+@generated _cell_broadcast_shallow(::_CellBroadcast{T,N,B}) where {T,N,B} =
+    _cell_recipe_depth(B) <= _CELL_FUSED_OPERAND_DEPTH
+@inline _cell_array_fused(x) = x
+@inline _cell_array_fused(a::_CellBroadcast) =
+    _cell_broadcast_shallow(a) ? a.broadcast : a
+@inline _cell_array_stored_operand(a::_CellBroadcast) =
+    _cell_broadcast_shallow(a) ? a.broadcast : _cell_array_materialize(a)
+@inline _cell_array_fused(bc::Base.Broadcast.Broadcasted) =
+    Base.Broadcast.Broadcasted(bc.style, bc.f,
+        _native_broadcast_map(_cell_array_fused, bc.args), bc.axes)
 # Base's `instantiate` and `combine_eltypes` splat the operand tuple, which
 # Julia stops specializing past 32 operands (an n-ary `.+` of many terms). A
 # wide broadcast computes the same axes, with the same pairwise checks, and
@@ -240,6 +294,16 @@ end
 @inline _cell_array_gather(x, I) = x[I]
 @inline _cell_array_gather(x::Union{Vector{Float32},Vector{Float64}}, I::Vector{Int}) =
     _readonly_gather(x, I)
+# One column of a dense floating matrix read at an integer vector, `A[I, k]` (a
+# group effect's margin read per row), is borrowed the same way: the view an
+# inline `a .+ A[I, k]` reads (`_lane_gathered`), checked as `A[I, k]` checks,
+# without `view`'s per-call alias check.
+@inline _cell_array_gather(x, I, k) = x[I, k]
+@inline function _cell_array_gather(x::Union{Matrix{Float32},Matrix{Float64}},
+                                    I::Vector{Int}, k::Int)
+    checkbounds(x, I, k)
+    Base.SubArray(x, (I, k))
+end
 
 # A declaration still converts values as authored. A same-element, same-rank
 # dense Array declaration can keep the internal recipe representation; all
@@ -439,20 +503,23 @@ function _cell_array_broadcast_reads(x, names)
         all(a -> _cell_array_broadcast_reads(a, names), x.args[3:end])
 end
 
-# A statement whose value is one gather `x[I]`, read only entry by entry,
-# borrows `x` (`_cell_array_gather`). Only a whole statement: a gather inside
-# another expression keeps Julia's indexing. An index naming `end` or `begin`
-# keeps it too, since that syntax means `x`'s own extent.
+# A statement whose value is one gather `x[I]` or `A[I, k]`, read only entry by
+# entry, borrows its source (`_cell_array_gather`). Only a whole statement: a
+# gather inside another expression keeps Julia's indexing. An index naming
+# `end` or `begin` keeps it too, since that syntax means the source's own
+# extent.
 function _cell_array_statement_producer(x)
     producer = _cell_array_producer(x)
     producer === nothing || return producer
-    x isa Expr && x.head === :ref && length(x.args) == 2 &&
-        !Meta.isexpr(x.args[2], :...) &&
-        !_cell_array_has(x.args[2], Set((:end, :begin))) || return nothing
-    # A literal position is one entry, and the program's tables are read whole.
-    x.args[2] isa Integer && return nothing
+    x isa Expr && x.head === :ref && length(x.args) in (2, 3) || return nothing
+    indices = x.args[2:end]
+    any(i -> Meta.isexpr(i, :...) || _cell_array_has(i, Set((:end, :begin))), indices) &&
+        return nothing
+    # A literal first position is one entry or one row, and the program's
+    # tables are read whole.
+    first(indices) isa Integer && return nothing
     x.args[1] in (:__constants__, :__callables__) && return nothing
-    Expr(:call, _cell_array_ref(:_cell_array_gather), x.args[1], x.args[2])
+    Expr(:call, _cell_array_ref(:_cell_array_gather), x.args[1], indices...)
 end
 function _cell_array_producer(x)
     x isa Expr && x.head === :call || return nothing

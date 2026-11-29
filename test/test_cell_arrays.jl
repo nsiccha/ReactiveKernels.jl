@@ -609,6 +609,191 @@ end
     @test all(p -> p isa Vector{Float64}, picked)
 end
 
+# One column of a matrix read at an integer vector, `A[I, k]`: a group effect's
+# margin read per row, the statement BRM names (`ranef = b[g_level, 1]`). Read
+# by a dotted sum it borrows the column, as a linear gather borrows its vector,
+# so naming it allocates what the inline `a .+ B[I, 2] .+ h` allocates (snag
+# named-gather-in-8053df1a).
+@kernel column_gather_named(B::Matrix{Float64}, I::Vector{Int}, h::Vector{Float64},
+                            y::Vector{Float64}, a::Float64) = begin
+    r = B[I, 2]
+    eta = .+(a, r, h)
+    terms = plate(eta, y) do e, yi
+        abs2(yi - e)
+    end
+    total = sum(terms)
+    return total
+end
+@kernel column_gather_inline(B::Matrix{Float64}, I::Vector{Int}, h::Vector{Float64},
+                             y::Vector{Float64}, a::Float64) = begin
+    eta = .+(a, B[I, 2], h)
+    terms = plate(eta, y) do e, yi
+        abs2(yi - e)
+    end
+    total = sum(terms)
+    return total
+end
+# A column gather returned whole stays the owned copy that was authored.
+@kernel column_gather_escapes(B::Matrix{Float64}, I::Vector{Int}) = begin
+    r = B[I, 2]
+    return r
+end
+column_gather_data(n) = (reshape(collect(range(-1.0, 1.0; length=12)), 6, 2),
+    [mod1(5i, 6) for i in 1:n], [0.1 * sin(i) for i in 1:n], [0.2 * cos(i) for i in 1:n])
+column_gather_value(B, I, h, y, a) = sum(abs2, y .- (a .+ B[I, 2] .+ h); init=0.0)
+column_gather_a(B, I, h, y, a) = -2sum(y .- (a .+ B[I, 2] .+ h); init=0.0)
+function column_gather_B(B, I, h, y, a)
+    residual = y .- (a .+ B[I, 2] .+ h)
+    gradient = zero(B)
+    for (row, level) in enumerate(I)
+        gradient[level, 2] -= 2residual[row]
+    end
+    gradient
+end
+function column_gather_bytes(kernel, n)
+    B, I, h, y = column_gather_data(n)
+    k = prepare(kernel)
+    ad = prepare_ad(k, AutoEnzyme(; mode=Enzyme.Reverse), B, I, h, y, 0.3; active=:a)
+    k(B, I, h, y, 0.3), ad_gradient(ad, B, I, h, y, 0.3)
+    ((@allocated k(B, I, h, y, 0.3)), (@allocated ad_gradient(ad, B, I, h, y, 0.3)))
+end
+
+@testset "a matrix-column gather read only entry by entry borrows its column" begin
+    B = reshape(collect(range(-1.0, 1.0; length=12)), 6, 2)
+    rows = [6, 1, 1, 4]
+    borrowed = ReactiveKernels._cell_array_gather(B, rows, 2)
+    @test borrowed isa SubArray{Float64,1,Matrix{Float64},Tuple{Vector{Int},Int},false}
+    @test borrowed == B[rows, 2]
+    @test parent(borrowed) === B
+    @test isempty(ReactiveKernels._cell_array_gather(B, Int[], 2))
+    # Every index is checked at the gather, as `B[rows, k]` checks it.
+    @test_throws BoundsError ReactiveKernels._cell_array_gather(B, [1, 7], 2)
+    @test_throws BoundsError ReactiveKernels._cell_array_gather(B, [0], 1)
+    @test_throws BoundsError ReactiveKernels._cell_array_gather(B, rows, 3)
+    # Every other pair of indices is Julia's indexing, a fresh array.
+    @test ReactiveKernels._cell_array_gather(B, 2:3, 1) == B[2:3, 1]
+    @test ReactiveKernels._cell_array_gather(B, 2:3, 1) isa Vector{Float64}
+    @test ReactiveKernels._cell_array_gather(B, rows, 1:2) == B[rows, 1:2]
+    @test ReactiveKernels._cell_array_gather(B, [true, false, true, false, false, true], 2) ==
+        [B[1, 2], B[3, 2], B[6, 2]]
+
+    named = prepare(column_gather_named)
+    inline = prepare(column_gather_inline)
+    @test occursin("_cell_array_gather", string(code_expr(named)))
+    for n in (0, 1, 9)
+        B, I, h, y = column_gather_data(n)
+        saved = deepcopy((B, I, h, y))
+        @test named(B, I, h, y, 0.3) ≈ column_gather_value(B, I, h, y, 0.3)
+        @test named(B, I, h, y, 0.3) == inline(B, I, h, y, 0.3)
+        for k in (named, inline)
+            ad = prepare_ad(k, AutoEnzyme(; mode=Enzyme.Reverse), B, I, h, y, 0.3; active=:a)
+            @test ad_gradient(ad, B, I, h, y, 0.3) ≈ column_gather_a(B, I, h, y, 0.3)
+            # The borrowed column's cotangent scatters to the matrix it reads.
+            ad = prepare_ad(k, AutoEnzyme(; mode=Enzyme.Reverse), B, I, h, y, 0.3; active=:B)
+            @test ad_gradient(ad, B, I, h, y, 0.3) ≈ column_gather_B(B, I, h, y, 0.3)
+        end
+        @test (B, I, h, y) == saved
+    end
+    B, _, h, y = column_gather_data(3)
+    @test_throws BoundsError named(B, [1, 7, 2], h, y, 0.3)
+    @test_throws BoundsError named(B[:, 1:1], [1, 2, 3], h, y, 0.3)
+    # Neither spelling allocates more for more rows, in the value or in its
+    # gradient, and the named value allocates what the inline one does.
+    @test column_gather_bytes(column_gather_named, 8) == column_gather_bytes(column_gather_named, 80)
+    @test column_gather_bytes(column_gather_inline, 8) == column_gather_bytes(column_gather_inline, 80)
+    @test first(column_gather_bytes(column_gather_named, 80)) ==
+        first(column_gather_bytes(column_gather_inline, 80))
+    escapes = prepare(column_gather_escapes)
+    @test !occursin("_cell_array_gather", string(code_expr(escapes)))
+    @test escapes(B, [2, 2, 5]) == B[[2, 2, 5], 2]
+    @test escapes(B, [2, 2, 5]) isa Vector{Float64}
+end
+
+# A mean-precision pair over a composed predictor, the shapes a logit-mean Beta
+# or beta-binomial reads: `mu .* phi` and `(1 .- mu) .* phi`. The stable form of
+# the complement (`_rk_one_minus_of`, `stable_rewrites.jl`) is total arithmetic
+# like the difference it replaces, so both shapes stay entries the plate's
+# cells compute, and the composed `eta` they read joins each of them as one
+# fused dotted call: no row-length vector per call (snag
+# named-gather-in-8053df1a; RK 0.1.409 to 0.1.423 stored the second shape).
+const complement_logistic = ReactiveKernels.LogExpFunctions.logistic
+@kernel complement_shapes(B::Matrix{Float64}, I::Vector{Int}, h::Vector{Float64},
+                          y::Vector{Float64}, a::Float64, phi::Float64) = begin
+    r = B[I, 1]
+    eta = .+(a, r, h)
+    mu = complement_logistic.(eta)
+    first_shape = mu .* phi
+    second_shape = (1 .- mu) .* phi
+    terms = plate(y, first_shape, second_shape) do yi, ai, bi
+        if ai > 0 && bi > 0
+            yi * log(ai) + (1 - yi) * log(bi)
+        else
+            -Inf
+        end
+    end
+    total = sum(terms)
+    return total
+end
+# A function that can throw is stored, with the composed operand it reads
+# computed where it is read instead of stored first.
+@kernel stored_over_composed(B::Matrix{Float64}, I::Vector{Int}, h::Vector{Float64},
+                             a::Float64) = begin
+    r = B[I, 1]
+    eta = .+(a, r, h)
+    m = log1p.(abs2.(eta))
+    terms = plate(m) do mi
+        2mi
+    end
+    total = sum(terms)
+    return total
+end
+function complement_value(B, I, h, y, a, phi)
+    mu = complement_logistic.(a .+ B[I, 1] .+ h)
+    sum(y .* log.(mu .* phi) .+ (1 .- y) .* log.((1 .- mu) .* phi); init=0.0)
+end
+complement_a(B, I, h, y, a, phi) = sum(y .- complement_logistic.(a .+ B[I, 1] .+ h); init=0.0)
+function complement_bytes(n)
+    B, I, h, y = column_gather_data(n)
+    y = abs.(y)
+    k = prepare(complement_shapes)
+    ad = prepare_ad(k, AutoEnzyme(; mode=Enzyme.Reverse), B, I, h, y, 0.3, 4.0; active=:a)
+    k(B, I, h, y, 0.3, 4.0), ad_gradient(ad, B, I, h, y, 0.3, 4.0)
+    ((@allocated k(B, I, h, y, 0.3, 4.0)), (@allocated ad_gradient(ad, B, I, h, y, 0.3, 4.0)))
+end
+function stored_over_composed_bytes(n)
+    B, I, h, _ = column_gather_data(n)
+    k = prepare(stored_over_composed)
+    k(B, I, h, 0.3)
+    @allocated k(B, I, h, 0.3)
+end
+
+@testset "a stable complement and its composed operand stay entries of the plate" begin
+    k = prepare(complement_shapes)
+    @test occursin("_rk_one_minus_of", string(code_expr(k)))
+    for n in (0, 1, 9)
+        B, I, h, y = column_gather_data(n)
+        y = abs.(y)
+        @test k(B, I, h, y, 0.3, 4.0) ≈ complement_value(B, I, h, y, 0.3, 4.0)
+        ad = prepare_ad(k, AutoEnzyme(; mode=Enzyme.Reverse), B, I, h, y, 0.3, 4.0; active=:a)
+        @test ad_gradient(ad, B, I, h, y, 0.3, 4.0) ≈ complement_a(B, I, h, y, 0.3, 4.0)
+    end
+    # The stable form stays finite where the written difference is zero.
+    B, I, h, y = column_gather_data(4)
+    @test isfinite(k(B, I, h, abs.(y), 60.0, 4.0))
+    # Neither the value nor its gradient allocates more for more rows.
+    @test complement_bytes(8) == complement_bytes(80)
+
+    stored = prepare(stored_over_composed)
+    B, I, h, _ = column_gather_data(9)
+    @test stored(B, I, h, 0.3) ≈ 2sum(log1p.(abs2.(0.3 .+ B[I, 1] .+ h)))
+    ad = prepare_ad(stored, AutoEnzyme(; mode=Enzyme.Reverse), B, I, h, 0.3; active=:a)
+    @test ad_gradient(ad, B, I, h, 0.3) ≈
+        sum(4 .* (0.3 .+ B[I, 1] .+ h) ./ (1 .+ abs2.(0.3 .+ B[I, 1] .+ h)))
+    # One stored vector, the function's own result: the composed operand is
+    # not stored before it.
+    @test stored_over_composed_bytes(80) - stored_over_composed_bytes(8) <= 8 * (80 - 8) + 64
+end
+
 # A summed plate whose cell is its lane's entry reads the composed value in the
 # running total itself, a name the plate assigns twice (seed, then each cell).
 @kernel lane_entry_total(b::Vector{Vector{Float64}}, s::Float64) = begin
@@ -690,6 +875,17 @@ end
     @test RK._CELL_RECIPE_DEPTH - 1 <= deepest <= RK._CELL_RECIPE_DEPTH
     @test stored >= 2
     @test collect(a) == (3RK._CELL_RECIPE_DEPTH + 1) .* x
+    # A shallow composed operand joins its reader as one fused dotted call; a
+    # deeper one stays a recipe of its own, so Base's broadcast never nests a
+    # whole chain (whose Enzyme reverse then compiles far too slowly).
+    b = RK._cell_array_broadcast(Base.broadcasted(+, x, x))
+    b = RK._cell_array_broadcast(Base.broadcasted(+, b, x))
+    @test b.broadcast.args[1] isa Base.Broadcast.Broadcasted
+    for _ in 1:2
+        b = RK._cell_array_broadcast(Base.broadcasted(+, b, x))
+    end
+    @test b.broadcast.args[1] isa RK._CellBroadcast
+    @test collect(b) == 5 .* x
     # A concatenation of composed recipes is bounded the same way.
     c = RK._cell_array_hcat(a, x)
     for k in 1:RK._CELL_RECIPE_DEPTH
