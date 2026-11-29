@@ -26,6 +26,18 @@ shared_link(x) = exp(-ReactiveKernels.LogExpFunctions.log1pexp(-x))
     total = sum(terms)
     return total
 end
+# A composed value that is a plate's only lane is also its axis marker, which
+# gives the plate's buffer its container type and shape and reads no entry.
+@kernel single_lane(B::Matrix{Float64}, I::Vector{Int}, h::Vector{Float64},
+                    a::Float64) = begin
+    r = B[I, 1]
+    eta = .+(a, r, h)
+    terms = plate(eta) do e
+        abs2(e)
+    end
+    total = sum(terms)
+    return total
+end
 # The same value read by one statement.
 @kernel single_reader(B::Matrix{Float64}, I::Vector{Int}, h::Vector{Float64},
                       y::Vector{Float64}, a::Float64, phi::Float64) = begin
@@ -95,4 +107,15 @@ const SHARED_HAVE = (:B, :I, :h, :y, :a, :phi)
     @test occursin(r"\beta = ReactiveKernels\._cell_array_broadcast", string(code_expr(single)))
     eta = shared_eta(B, I, h, 0.3)
     @test single(B, I, h, y, 0.3, 4.0) ≈ sum(y .* log.(F.shared_link.(eta) .* 4.0)) atol=1e-12
+
+    # A composed value that is a plate's axis marker as well as its only lane
+    # stays lazy: the marker reads no entry (RK 0.1.432 stored it, one more
+    # pass per call for nothing).
+    lane = prepare_nonallocating(F.single_lane, B, I, h, 0.3; have=(:B, :I, :h, :a), want=:total)
+    code = string(code_expr(lane))
+    @test occursin(r"\beta = ReactiveKernels\._cell_array_broadcast", code)
+    @test occursin("plate_axis", code)
+    @test lane(B, I, h, 0.3) ≈ sum(abs2, eta) atol=1e-12
+    dl = prepare_ad(lane, AutoEnzyme(; mode=Enzyme.Reverse), B, I, h, 0.3; active=:a)
+    @test ad_gradient(dl, B, I, h, 0.3) ≈ 2sum(eta) atol=1e-12
 end
