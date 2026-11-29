@@ -1170,16 +1170,20 @@ end
 # Shapes are Stan-native; mean-precision callers precompute
 # `alpha = mu*kappa`, `beta = (1-mu)*kappa` at the boundary (the Beta
 # precedent). No cdf/quantile (discrete inversion); only `logpdf` is
-# exposed (the NB2 precedent). Up to _LOGRISING_PRODUCT_MAX trials the two
-# lbeta terms are written as log rising factorials,
+# exposed (the NB2 precedent). For positive shapes the two lbeta terms are
+# written as log rising factorials,
 # logbeta(k + α, n - k + β) - logbeta(α, β) =
-# log(α)_k + log(β)_(n-k) - log(α + β)_n, whose `logrising` products give
-# the partials from the same pass with no digamma. More trials or shapes
-# outside the product range keep the two logbeta calls, preserving the large-
-# shape accuracy and avoiding three gamma differences for large counts.
+# log(α)_k + log(β)_(n-k) - log(α + β)_n, at every trial count. Each
+# `logrising` keeps its increment: products up to _LOGRISING_PRODUCT_MAX
+# trials give the partials from the same pass with no digamma, a large shape
+# takes the differenced Stirling expansion, and a small shape with many
+# trials the two log-gammas. The difference of the two logbeta calls instead
+# cancels once the precision α + β is large: both are about -(α + β) times
+# the binary entropy of the mean, so at α + β = 1e20 it returns 0 and the
+# law stops depending on its mean. Nonpositive or NaN shapes keep the logbeta
+# form, as before.
 const BETA_BINOMIAL_KERNEL_SOURCE = raw"""
-using ReactiveKernelsDistributionKernels.DistributionKernelSources: loggamma, logbeta, logrising,
-    _LOGRISING_PRODUCT_MAX, _LOGRISING_SHAPE_MAX
+using ReactiveKernelsDistributionKernels.DistributionKernelSources: loggamma, logbeta, logrising
 
 using ReactiveKernelsDistributionKernels.DistributionKernelSources: rk_beta_binomial_cdf, rk_beta_binomial_ccdf
 
@@ -1188,8 +1192,7 @@ using ReactiveKernelsDistributionKernels.DistributionKernelSources: rk_beta_bino
         (observed >= 0) & (observed <= n) ?
             (loggamma(n + 1.0) - loggamma(observed + 1.0) -
              loggamma(n - observed + 1.0) +
-             ((n <= _LOGRISING_PRODUCT_MAX) & (alpha > 0) & (beta > 0) &
-              (alpha + beta <= _LOGRISING_SHAPE_MAX) ?
+             ((alpha > 0) & (beta > 0) ?
                 (logrising(alpha, observed) + logrising(beta, n - observed) -
                  logrising(alpha + beta, n)) :
                 (logbeta(observed + alpha, n - observed + beta) -

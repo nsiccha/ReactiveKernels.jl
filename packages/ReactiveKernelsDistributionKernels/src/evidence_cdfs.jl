@@ -151,14 +151,24 @@ end
 
 # Finite discrete tails retain a runtime loop. Neither bound trial counts nor
 # observed endpoints are structural constants; no summand is copied per count.
+# Positive shapes write each term's lbeta difference as log rising factorials,
+# as the law's density does: the difference of two logbeta calls cancels
+# once a + b is large.
+ReactiveKernels.@_record_source function _beta_binomial_log_term(n, a, b, j, shared)
+    return (a > 0) & (b > 0) ?
+        logrising(a, j) + logrising(b, n - j) - shared :
+        logbeta(j + a, n - j + b) - logbeta(a, b)
+end
+
 ReactiveKernels.@_record_source function rk_beta_binomial_mass(n, a, b, lo, hi)
     total = zero(a + b)
     i = 0
     count = hi - lo + 1
+    shared = (a > 0) & (b > 0) ? logrising(a + b, n) : zero(a + b)
     while i < count
         j = lo + i
         total += exp(loggamma(n + 1.0) - loggamma(j + 1.0) -
-            loggamma(n - j + 1.0) + logbeta(j + a, n - j + b) - logbeta(a, b))
+            loggamma(n - j + 1.0) + _beta_binomial_log_term(n, a, b, j, shared))
         i = i + 1
     end
     return total

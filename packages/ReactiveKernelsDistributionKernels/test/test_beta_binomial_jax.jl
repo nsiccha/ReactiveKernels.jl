@@ -17,8 +17,11 @@ end
     source = js_source(_beta_binomial_jax_cells;
         have = (:shapes, :ns, :ys), want = :total)
     if ReactiveKernels._js_default_node() !== nothing
+        # The last case has a precision of 1e20, where each rising factorial
+        # takes the differenced Stirling expansion.
         cases = [([2.0, 5.0], Int[], Int[]),
-            ([2.0, 5.0], [0, 32, 64, 65, 1500], [0, 17, 40, 30, 900])]
+            ([2.0, 5.0], [0, 32, 64, 65, 1500], [0, 17, 40, 30, 900]),
+            ([3e18, 9.7e19], [20, 64, 200, 2000], [1, 40, 7, 60])]
         native = prepare(_beta_binomial_jax_cells;
             have = (:shapes, :ns, :ys), want = :total)
         for (args, result) in zip(cases, js_run(source, :kernel, cases))
@@ -91,6 +94,21 @@ print('BETA_BINOMIAL_TRACE_OK', inventories)
                 for (n, y) in zip(ns, ys)); init = 0.0)
             @test result.grad ≈ [da, db] rtol = 1e-10 atol = 1e-10
         end
+        # A precision of 1e20: every rising factorial takes the Stirling form,
+        # and the gradient is the high-precision digamma differences, about
+        # k/alpha - n/(alpha + beta) per row.
+        big_shapes = [3e18, 9.7e19]
+        ns, ys = [20, 64, 200, 2000, 35456], [1, 40, 7, 60, 900]
+        result = rk_jax_evaluate(source, :kernel, (big_shapes, ns, ys); grad = true)
+        @test result.value ≈ native(big_shapes, ns, ys) rtol = 1e-13
+        expected = setprecision(BigFloat, 1024) do
+            psi = SpecialFunctions.digamma
+            A, B = big(big_shapes[1]), big(big_shapes[2])
+            shared(n) = psi(A + B) - psi(n + A + B)
+            [Float64(sum(psi(y + A) - psi(A) + shared(n) for (n, y) in zip(ns, ys))),
+             Float64(sum(psi(n - y + B) - psi(B) + shared(n) for (n, y) in zip(ns, ys)))]
+        end
+        @test result.grad ≈ expected rtol = 1e-10
         inactive = rk_jax_evaluate(source, :kernel, ([2.0, 5.0], [10, 10], [-1, 11]); grad = true)
         @test inactive.value == -Inf
         @test inactive.grad == [0.0, 0.0]
