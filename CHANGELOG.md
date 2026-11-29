@@ -16,6 +16,31 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.431
+
+In a non-allocating program (`prepare_nonallocating`, and the sampler RKPPL
+prepares), a composed value that two or more statements read is computed once
+per call, into a buffer its readers share. Before, each reader computed every
+entry again. BRM's one-formula predictor
+`eta = .+(a, b[g, 1], field, m, d)` is such a value: the inverse link
+`mu = logistic.(eta)` reads it, and so does the stable form of the second
+beta-binomial shape `(1 .- mu) .* phi`, which reads through `mu` to `eta`.
+RK 0.1.430 computed that sum and its two gathers twice per row, so the
+zero-allocation one-formula program ran slower than the split program that
+stores its gathered rows. In the wren district pilot (45,031 rows, one thread,
+loaded gordito, 300 alternating rounds in one process), the one-formula
+gradient went from 1.022 to 0.964 times the split program's time and its value
+call from 1.017 to 0.978. Allocation is unchanged, and so are log densities;
+gradients agree to rounding. The pilot timing in the 0.1.430 entry was
+measured before that release bounded the fusion of composed operands.
+
+- Only values the program's own composition kept lazy are affected: a dotted
+  call over dense `Float32`/`Float64` storage and total arithmetic. A value
+  read by one statement stays an entry its reader computes, as does one of
+  more than 32 operands.
+- Ordinary `prepare` is unchanged; its composed values still allocate
+  nothing and are computed by each reader.
+
 ## 0.1.430
 
 A group effect's per-row read that a model names as its own statement,

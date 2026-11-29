@@ -728,6 +728,13 @@ end
             smooth = (; sigma = 0.8, beta_raw = [0.4, -0.3, 0.2]))
         u = collect(Float64, unconstrain(built.layout, params))
         sampler = prepare_sampler(built, plan, u; backend = AutoEnzyme(; mode = Enzyme.Reverse))
+        # The inverse link `mu` is stored, and the stable complement of the
+        # second shape reads `eta` again: `eta` is computed once, into a buffer
+        # both read, not once per reader with its gather (snag
+        # fused-row-operan-f914f8a0).
+        emitted = sprint(show, Base.remove_linenums!(deepcopy(code_expr(sampler.kernel))))
+        @test occursin(r"\beta = __cache_apply__\(", emitted)
+        @test occursin(r"_rk_one_minus_of, 1, ReactiveKernels\._RwFn\(LogExpFunctions\.logistic\), eta\)", emitted)
         oracle(v) = let k = constrain(built.layout, v)
             sigma, beta_raw = k.smooth.sigma, k.smooth.beta_raw
             PHI = [sin(b * x) / sqrt(3) for x in t, b in 1:3]
