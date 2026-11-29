@@ -16,6 +16,24 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.433
+
+`jax_source` with `definitions` emits a module when a data-only statement
+that neither `prepare_data` nor the functions translate is read only through
+a definition's value: the definition becomes the `prepare_data` input, named
+with the statement's reason in `UNTRANSLATED`. A definition that calls a
+`@kernel` splices the kernel's statements into the program, so such a
+statement (a helper with loops, `fit = f(x, g)`) had a value of its own, and
+`jax_source` raised `JAXEmissionError … The recipe reads data alone, and
+prepare_data does not compute it on the host either` although the binder
+holds the definition's value. BRM's group-projected HSGP basis
+(`hsgp(...; orthogonal_to = ...)`) has such a statement, its fitted
+projection; its module still stops at a later data-only recipe, a computed
+index into a tuple of differently typed grouping factors. A statement whose
+value also reaches the results another way, or a definition-named value that
+reads a parameter (a kernel's local name can equal a definition's), still
+raises that error (snag jax-data-only-hs-ce4e43d3).
+
 ## 0.1.432
 
 In a non-allocating program (`prepare_nonallocating`, and the sampler RKPPL
