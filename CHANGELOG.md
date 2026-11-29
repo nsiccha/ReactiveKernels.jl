@@ -16,6 +16,18 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.435
+
+`jax_source` emits no run-time bounds check for a tuple read at a computed
+index whose range is known while tracing and lies within the tuple, such as
+`t[j]` in `for j in 1:3` or `for j in 1:length(t)`. Where an end of that
+range is a shape (`for j in 1:size(M, 2)`), the check is emitted under a
+condition Python decides when JAX traces the module, so it runs only where
+the range can leave the tuple. Values, gradients and the error a read past
+the tuple raises are unchanged. On a GPU each executed check is a branch
+whose predicate is copied to the host while the device waits, so such a check
+in a loop body cost a transfer at every step of the loop.
+
 ## 0.1.434
 
 `jax_source` with `definitions` emits a module when a data-only statement

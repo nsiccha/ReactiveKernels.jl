@@ -137,4 +137,86 @@ end
         end
     end
 end
+
+# A tuple read at a loop's index. On a GPU a run-time check is a branch the
+# device waits on at every step (snag transit-series-l-9d376f8b), so a read
+# whose index range lies in the tuple has none.
+@traceable function tuple_products(x::Float64, M::Matrix{Float64})
+    a = (x, 2x, 3x)
+    b = (1.0, x * x, 0.5)
+    total = 0.0
+    for j in 1:3
+        total += a[j] * b[j]
+    end
+    for j in 1:length(a)
+        total += a[j]
+    end
+    for j in 1:size(M, 2)
+        total += M[1, j] * a[j]
+    end
+    total
+end
+@kernel tuple_reads(x::Float64, M::Matrix{Float64}) = begin
+    products = tuple_products(x, M)
+    return products
+end
+
+@testset "JAX tuple reads at a loop index within the tuple" begin
+    src = string(jax_source(tuple_reads; have = (:x, :M), functions = (products = :products,)))
+    checks = [l for l in split(src, '\n') if occursin("tuple index out of bounds", l)]
+    # Only the read over `1:size(M, 2)` keeps a check, decided while tracing.
+    @test length(checks) == 1
+    @test occursin(r"^\s*if not \(\(M\.shape\[1\]\) <= 3\): _rk_check\(", only(checks))
+    x = 0.7
+    expected(M) = x + 2x * x^2 + 1.5x + 6x + sum(M[1, j] * (j * x) for j in axes(M, 2); init = 0.0)
+    for M in (zeros(1, 0), [0.5 -1.0], [0.5 -1.0 2.0])
+        @test tuple_products(x, M) ≈ expected(M)
+    end
+    @test_throws BoundsError tuple_products(x, [0.5 -1.0 2.0 1.0])
+    if !rk_jax_available()
+        @test_skip "RK_JAX_PYTHON not set"
+    else
+        mktempdir() do dir
+            path = joinpath(dir, "tuples.py")
+            write(path, src)
+            program = """
+                import importlib.util
+                import jax, numpy as np
+                spec = importlib.util.spec_from_file_location('tuples', $(_rk_py(path)))
+                m = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(m)
+                def callbacks(x):
+                    if hasattr(x, 'eqns'):
+                        return sum((e.primitive.name == 'debug_callback') + callbacks(e.params)
+                                   for e in x.eqns)
+                    if hasattr(x, 'jaxpr'):
+                        return callbacks(x.jaxpr)
+                    if isinstance(x, dict):
+                        return sum(map(callbacks, x.values()))
+                    if isinstance(x, (list, tuple)):
+                        return sum(map(callbacks, x))
+                    return 0
+                x = $x
+                for M in (np.zeros((1, 0)), np.array([[0.5, -1.0]]), np.array([[0.5, -1.0, 2.0]])):
+                    js = np.arange(1, M.shape[1] + 1)
+                    value = x + 2*x*x**2 + 1.5*x + 6*x + np.dot(M[0], js*x)
+                    derivative = 1 + 6*x**2 + 1.5 + 6 + np.dot(M[0], js)
+                    for fn, want in ((m.products, value), (jax.grad(m.products), derivative)):
+                        assert callbacks(jax.make_jaxpr(fn)(x, M)) == 0
+                        np.testing.assert_allclose(jax.jit(fn)(x, M), want, rtol=1e-12)
+                # A fourth column leaves the tuple: the check is traced and raises.
+                M = np.array([[0.5, -1.0, 2.0, 1.0]])
+                assert callbacks(jax.make_jaxpr(m.products)(x, M)) == 1
+                try:
+                    jax.block_until_ready(jax.jit(m.products)(x, M))
+                    jax.effects_barrier()
+                except Exception as e:
+                    assert 'tuple index out of bounds' in str(e), str(e)
+                else:
+                    raise AssertionError('a read past the tuple did not fail')
+                """
+            @test success(pipeline(`$RK_JAX_PYTHON -c $program`; stdout, stderr))
+        end
+    end
+end
 end
