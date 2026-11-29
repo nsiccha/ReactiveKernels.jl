@@ -8726,15 +8726,21 @@ function _jax_plan_recipe_reasoned!(ctx::_JaxContext, p::Plan, recipe::Recipe)
         haskey(ctx.mod.host_reasons, recipe.id) || return _jax_plan_recipe_body!(ctx, p, recipe)
     # A data-only recipe `prepare_data` left to the functions: when they cannot
     # compute it either, the error names both reasons, unless a definition
-    # gives its values (`_JaxPromote`).
+    # gives its values (`_JaxPromote`), or gives the values of the recipes its
+    # values reach the results through (a statement of a `@kernel` that a
+    # definition calls, `_jax_definition_cover`).
     try
         _jax_plan_recipe_body!(ctx, p, recipe)
     catch e
         e isa JAXEmissionError || rethrow()
-        _jax_promotable(ctx.mod.host_definitions, recipe) && throw(_JaxPromote(recipe.id))
-        throw(JAXEmissionError(rstrip(e.message, '.') * ". The recipe reads data alone, " *
+        defined = ctx.mod.host_definitions
+        _jax_promotable(defined, recipe) && throw(_JaxPromote(recipe.id))
+        err = JAXEmissionError(rstrip(e.message, '.') * ". The recipe reads data alone, " *
                                "and `prepare_data` does not compute it on the host either: " *
-                               ctx.mod.host_reasons[recipe.id].message))
+                               ctx.mod.host_reasons[recipe.id].message)
+        cover = isempty(defined) ? Int[] : _jax_definition_cover(p, recipe, defined)
+        isempty(cover) || throw(_JaxPromote(cover, err))
+        throw(err)
     end
 end
 function _jax_plan_recipe_body!(ctx::_JaxContext, p::Plan, recipe::Recipe)
@@ -10367,8 +10373,13 @@ function _jax_module_source(plans, types, constants, docstring::String; data = n
             elseif e isa _HostUnsupported && !(e.recipe in excluded)
                 push!(excluded, e.recipe)
                 reasons[e.recipe] = e.error
-            elseif e isa _JaxPromote && !(e.recipe in promoted)
-                push!(promoted, e.recipe)
+            elseif e isa _JaxPromote && !issubset(e.recipes, promoted)
+                # A cover downstream of the failing recipe is promoted only
+                # when each of its recipes reads data alone.
+                e.error === nothing ||
+                    all(id -> _jax_reads_data_alone(plans, data isa NamedTuple ? keys(data) : data, id),
+                        e.recipes) || throw(e.error)
+                union!(promoted, e.recipes)
             elseif e isa _ConstantHostNeeded
                 e.recipe in host_constants && throw(e.error)
                 push!(host_constants, e.recipe)
@@ -10413,16 +10424,111 @@ function _jax_keep_value(g::Graph, name::Symbol)
     only(found)
 end
 
-# A data-only recipe left to the functions (`_HostUnsupported`) that they
-# cannot compute either, and whose values all have definitions.
+# Data-only recipes whose values all have definitions, promoted to inputs: a
+# recipe left to the functions (`_HostUnsupported`) that they cannot compute
+# either, or the recipes downstream of such a recipe that its values reach
+# the results through (`_jax_definition_cover`). For those, `error` is the
+# recipe's own failure, raised when one of them turns out to read more than
+# data (`_jax_reads_data_alone`).
 struct _JaxPromote <: Exception
-    recipe::Int
+    recipes::Vector{Int}
+    error::Union{Nothing,JAXEmissionError}
 end
+_JaxPromote(recipe::Int) = _JaxPromote([recipe], nothing)
 # A value `keep` names that no data-only recipe computes.
 struct _KeepUnavailable <: Exception
     name::Symbol
 end
 _jax_promotable(defined, r::Recipe) = !isempty(r.outputs) && all(o -> o.name in defined, r.outputs)
+
+# The recipes of `p` that still run once the `promoted` recipes' values
+# (`values`) are inputs: not those, nor the recipes that only they read (the
+# untranslated statement a cover replaces, `_jax_definition_cover`). A recipe
+# the results did not read before is kept as it was.
+function _jax_promoted_recipes(p::Plan, values::Vector{Value}, promoted)
+    g = p.graph
+    function read_by_results(recipes, inputs)
+        needed = Set{ValueId}(canon_id(g, v.id) for v in p.want)
+        for c in p.checks, a in c.args
+            a isa Value && push!(needed, canon_id(g, a.id))
+        end
+        read = Set{Int}()
+        for r in Iterators.reverse(recipes)
+            any(o -> canon_id(g, o.id) in needed, r.outputs) || continue
+            push!(read, r.id)
+            foreach(v -> (cid = canon_id(g, v.id); cid in inputs || push!(needed, cid)), r.inputs)
+        end
+        read
+    end
+    before = read_by_results(p.recipes, Set{ValueId}(canon_id(g, v.id) for v in p.have))
+    kept = Recipe[r for r in p.recipes if !(r.id in promoted)]
+    after = read_by_results(kept, Set{ValueId}(canon_id(g, v.id) for v in [p.have; values]))
+    Recipe[r for r in kept if r.id in after || !(r.id in before)]
+end
+
+# The recipes of `p` downstream of recipe `r` whose values all have
+# definitions, when every value `r` computes reaches the plan's results only
+# through them: promoting them leaves `r` unread. A definition that calls a
+# `@kernel` (`basis = fit_basis(x, g)`) splices the kernel's statements into
+# the program, so a statement neither side translates (`fit = f(x, g)`) has a
+# value of its own, read by the definition's (`basis = (scale, fit)`). Empty
+# when a value of `r` reaches a result another way.
+function _jax_definition_cover(p::Plan, r::Recipe, defined)
+    g = p.graph
+    readers = Dict{ValueId,Vector{Recipe}}()
+    for q in p.recipes, v in q.inputs
+        push!(get!(Vector{Recipe}, readers, canon_id(g, v.id)), q)
+    end
+    wanted = Set{ValueId}(canon_id(g, v.id) for v in p.want)
+    cover = Int[]
+    seen = Set{ValueId}()
+    queue = ValueId[canon_id(g, o.id) for o in r.outputs]
+    while !isempty(queue)
+        id = pop!(queue)
+        id in seen && continue
+        push!(seen, id)
+        id in wanted && return Int[]
+        for q in get(readers, id, Recipe[])
+            q.id == r.id && continue
+            if _jax_promotable(defined, q)
+                q.id in cover || push!(cover, q.id)
+            else
+                foreach(o -> push!(queue, canon_id(g, o.id)), q.outputs)
+            end
+        end
+    end
+    cover
+end
+
+# Whether recipe `id` of `plans` reads data alone: every input it reads,
+# directly or through the recipes producing it, is a HAVE named in `ports`.
+# A definition's name can also be a spliced kernel's local name, so a cover
+# (`_jax_definition_cover`) is promoted only when this holds.
+function _jax_reads_data_alone(plans, ports, id::Int)
+    found = false
+    for (_, (p, _)) in plans
+        g = p.graph
+        start = findfirst(q -> q.id == id, p.recipes)
+        start === nothing && continue
+        found = true
+        haves = Dict{ValueId,Symbol}(canon_id(g, v.id) => v.name for v in p.have)
+        seen = Set{ValueId}()
+        queue = ValueId[canon_id(g, v.id) for v in p.recipes[start].inputs]
+        while !isempty(queue)
+            cid = pop!(queue)
+            cid in seen && continue
+            push!(seen, cid)
+            if haskey(haves, cid)
+                haves[cid] in ports || return false
+            else
+                q = get(p.producer, cid, nothing)
+                q === nothing && return false
+                foreach(v -> push!(queue, canon_id(g, v.id)), q.inputs)
+            end
+        end
+    end
+    found
+end
 
 # The `excluded` recipes upstream of the values named `name` in `plans` whose
 # values all have definitions (`defined`), or all excluded upstream recipes
@@ -10562,7 +10668,7 @@ function _jax_prepared_functions!(mod::_JaxModule, bodies, functions, plans, typ
             end
         end
         plans = [fname => (_partial_subplan(p, [p.have; values], p.want,
-                                            Recipe[r for r in p.recipes if !(r.id in promoted)]), w)
+                                            _jax_promoted_recipes(p, values, promoted)), w)
                  for (fname, (p, w)) in plans]
         ports = union(ports, (v.name for v in values))
     end
