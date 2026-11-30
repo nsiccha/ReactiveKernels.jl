@@ -147,7 +147,7 @@ the graph.
 | 5 | Native allocation failed |
 | 6 | Insufficient output capacity |
 | 7 | Inexact integer conversion |
-| 8 | Range length overflow |
+| 8 | Range or allocation-size overflow |
 
 This example checks an inactive invalid access, two selected errors, recovery
 after a failed call, and the vector output interface. It compiles with C++
