@@ -2,6 +2,8 @@
 # Run in a consumer environment with ReactiveKernelsPPL, WrenCore, WrenDists,
 # and LogExpFunctions. No sampling, data download, or timing comparison.
 # Source: https://juliabayes.org/previews/PR70/news/posts/2026-12-01-announcing-wren/
+isdefined(@__MODULE__, :WrenAnnouncementModels) || include("wren_announcement_models.jl")
+
 module WrenAnnouncementProbe
 
 using ReactiveKernelsPPL
@@ -11,58 +13,7 @@ using WrenDists: Normal, Categorical
 using LogExpFunctions: softmax
 using Test
 
-@wren function mnist_naive(X, y, C)
-    N, D = size(X)
-    @iid W ~ Normal() size=(C-1, D)
-    @iid b ~ Normal() size=(C-1)
-    nonref_logits = W * X' .+ b
-    ref_logits = zeros(eltype(nonref_logits), 1, N)
-    logits = vcat(ref_logits, nonref_logits)
-    probabilities = softmax(logits; dims=1)
-    for i in 1:N
-        y[i] ~ Categorical(probabilities[:, i])
-    end
-end
-
-@wren function mnist_batch(X, y, C)
-    N, D = size(X)
-    @iid W ~ Normal() size=(C-1, D)
-    @iid b ~ Normal() size=(C-1)
-    nonref_logits = W * X' .+ b
-    ref_logits = zeros(eltype(nonref_logits), 1, N)
-    logits = vcat(ref_logits, nonref_logits)
-    probabilities = softmax(logits; dims=1)
-    @batch for i in 1:N
-        y[i] ~ Categorical(probabilities[:, i])
-    end
-end
-
-@wren function mnist_manual(X, y, C)
-    N, D = size(X)
-    @iid W ~ Normal() size=(C-1, D)
-    @iid b ~ Normal() size=(C-1)
-    nonref_logits = W * X' .+ b
-    ref_logits = zeros(eltype(nonref_logits), 1, N)
-    logits = vcat(ref_logits, nonref_logits)
-    probabilities = softmax(logits; dims=1)
-    @addloglikelihood sum(log, probabilities[y .+ C .* (0:(N-1))])
-end
-
-@wren function mnist_batch_tracked(X, y, C)
-    N, D = size(X)
-    @iid W ~ Normal() size=(C-1, D)
-    @iid b ~ Normal() size=(C-1)
-    nonref_logits = W * X' .+ b
-    ref_logits = zeros(eltype(nonref_logits), 1, N)
-    logits = vcat(ref_logits, nonref_logits)
-    probabilities = softmax(logits; dims=1)
-    @batch for i in 1:N
-        y[i] ~ Categorical(probabilities[:, i])
-    end
-    @track accuracy = sum(map(argmax, eachcol(probabilities)) .== y) / N
-end
-
-const MODELS = (mnist_naive, mnist_batch, mnist_manual, mnist_batch_tracked)
+using ..WrenAnnouncementModels: MODELS
 
 function probe(n)
     X = reshape(sin.(collect(1.0:2n)), n, 2)

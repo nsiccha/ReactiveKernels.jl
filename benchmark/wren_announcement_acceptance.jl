@@ -1,37 +1,20 @@
 # Strict density, retained-program and ordinary reverse-mode acceptance for
 # the four announcement models. RKPPL_WREN_AD=0 runs the primal/structure
 # increment in an interpreted development session; the default checks AD.
-isdefined(@__MODULE__, :WrenAnnouncementProbe) || include("wren_announcement_probe.jl")
+isdefined(@__MODULE__, :WrenAnnouncementModels) || include("wren_announcement_models.jl")
 
 module WrenAnnouncementAcceptance
 using Test, LinearAlgebra, ReactiveKernelsPPL
 using ReactiveKernelsPPL: from_wren
 using WrenCore: WrenCore
 using LogExpFunctions: softmax
-using ..WrenAnnouncementProbe: MODELS
+using ..WrenAnnouncementModels: MODELS, fixture, reference_gradient
 
 const CHECK_AD = get(ENV, "RKPPL_WREN_AD", "1") == "1"
 if CHECK_AD
     using Enzyme, DifferentiationInterface
 end
 BLAS.set_num_threads(1)
-
-function fixture(n, d, c)
-    X = reshape(sin.(collect(1.0:n*d)), n, d)
-    y = [mod(i, c) + 1 for i in 1:n]
-    W = reshape(0.2cos.(collect(1.0:(c-1)*d)), c-1, d)
-    b = 0.1sin.(collect(1.0:c-1))
-    return (; X, y, W, b, c)
-end
-
-# Independent multinomial-logit derivative, with standard-normal priors.
-function reference_gradient(f)
-    p = softmax(vcat(zeros(1, length(f.y)), f.W * f.X' .+ f.b); dims=1)
-    residual = [Float64(f.y[i] == k) - p[k, i]
-        for k in 2:f.c, i in eachindex(f.y)]
-    return (; W = residual * f.X - f.W,
-        b = vec(sum(residual; dims=2)) - f.b)
-end
 
 @testset "exact announcement programs: density and retained structure" begin
     for constructor in MODELS
