@@ -22,7 +22,7 @@ end
         y = 0.2 .* sin.(1:n)
         plan = marginalize(MODEL(; T=n, weights, sd, noise), :x) | (; y)
         built = build_kernel(plan)
-        push!(programs, built.kernel_expr)
+        push!(programs, built.program)
         mean, derivative = zeros(n), zeros(n)
         covariance = zeros(n, n)
         mean[1], covariance[1, 1] = a, 1
