@@ -52,14 +52,23 @@ It also extends `true` to 1 instead of all ones and does not reduce a vector
 truncated to `i1` to its low bit. `llvm-cbe-bool-vectors.patch` exports all of
 these with their LLVM meaning.
 
+Upstream llvm-cbe also copies the whole aggregate for every `insertvalue`.
+LLVM builds a structure, such as an Enzyme tape, with one `insertvalue` per
+field, and GCC keeps each copy in its own stack slot: the static-activity
+EpiNow2 negative binomial gradient needed a 7 MB frame and overflowed R's C
+stack, while LLVM's own code for the same IR did not.
+`llvm-cbe-aggregate-chains.patch` lets such a chain update one variable in
+place.
+
 For Clang C compilation or C23, apply the accompanying
 `llvm-cbe-compat.patch` to that CBE revision, then `llvm-cbe-freeze.patch`,
-`llvm-cbe-bit-counts.patch`, `llvm-cbe-int-widths.patch` and
-`llvm-cbe-bool-vectors.patch` in any order, and rebuild. The reduced regression
-`check_cbe_compat.sh` checks allocation attributes, local inline linkage,
-integer-to-boolean truncation, `freeze`, the bit counts and vectors of `i1`
-against LLVM's own code. Details, limits and tested compilers are recorded in
-`llvm-cbe-compat.txt`.
+`llvm-cbe-bit-counts.patch`, `llvm-cbe-int-widths.patch`,
+`llvm-cbe-bool-vectors.patch` and `llvm-cbe-aggregate-chains.patch` in any
+order, and rebuild. The reduced regression `check_cbe_compat.sh` checks
+allocation attributes, local inline linkage, integer-to-boolean truncation,
+`freeze`, the bit counts, vectors of `i1` and `insertvalue` chains against
+LLVM's own code, and the stack frame of a chain. Details, limits and tested
+compilers are recorded in `llvm-cbe-compat.txt`.
 
 Generated C must be compiled and numerically tested independently. CBE erases
 pointer types and signedness in exported declarations; a small C adapter can
