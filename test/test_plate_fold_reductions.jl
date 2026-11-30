@@ -81,6 +81,14 @@ end
     b = logsumexp(terms)
     return a + 2b
 end
+@kernel two_kinds_any(x) = begin
+    terms = plate(x) do xi
+        exp(-xi)
+    end
+    a = sum(terms)
+    b = logsumexp(terms)
+    return a + 2b
+end
 
 # The loop also gives the derivative with respect to a, including for infinite
 # cells. Empty mean returns NaN and has no cells contributing a derivative.
@@ -186,6 +194,17 @@ end
         @test only(Enzyme.gradient(Enzyme.Reverse, k, x)) ≈ -cells .* (1 .+ 2 .* weights)
         @test allocated(k, x) == 0
     end
+end
+
+# A plate over a scalar is Julia's zero-axis broadcast: one cell, which each
+# selected reduction reads by itself.
+@testset "two selected folds of a plate without an axis" begin
+    k = prepare(two_kinds_any)
+    for x in (0.5, fill(0.5), [0.5], [0.5, -1.0, 2.0], Float64[])
+        cells = (xi -> exp(-xi)).(x)
+        @test k(x) ≈ sum(cells) + 2logsumexp(cells)
+    end
+    @test only(Enzyme.gradient(Enzyme.Reverse, k, 0.5)) ≈ -3exp(-0.5)
 end
 
 @testset "JAX reduces the resolved additive operator" begin

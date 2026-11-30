@@ -23,6 +23,11 @@ _plate_fold_ref(f::_PlateFolds) = QuoteNode(f)
 @inline _plate_total_add(::_PlateFolds{F}, t::_PlateTotals, x) where {F} =
     _PlateTotals(map((f, part) -> _fold_add(f, part, x), F, t.parts))
 @inline _plate_total_value(t::_PlateTotals) = map(_plate_total_value, t.parts)
+# A plate over scalar operands only has one cell (Julia's zero-axis
+# broadcast), and each requested reduction is of that cell: finish every part
+# with its own fold, not the tuple of all parts with each.
+@inline _plate_finish_total(::Nothing, t::_PlateTotals, ::_PlateFolds{F}) where {F} =
+    map((f, part) -> _plate_finish_total(nothing, part, f), F, t.parts)
 
 # Normalization may reassociate these folds. An additive pass can multiply a
 # cell by its frequency and add partial sums. A logarithmic reduction scales
