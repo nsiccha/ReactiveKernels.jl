@@ -9344,8 +9344,11 @@ function _materialize_derived_responses!(plan::StructuralPlan,
             "[bind] column $name is derived in the model — drop it from " *
             "bind_data (derived responses materialize from bound data)"))
         try
+            # Frozen definitions supply their values here too, including
+            # the response itself or a definition it reads. Its raw inputs
+            # may be omitted, so do not evaluate those definitions again.
             value = _eval_derived_name(plan, name, det_exprs, columns,
-                Dict{Symbol,Any}(), name)
+                Dict{Symbol,Any}(pairs(plan.frozen.values)), name)
             # A gather from a partly-missing array retains its union
             # eltype even when every selected observation is present.
             # Narrow that representation without dropping any value;
