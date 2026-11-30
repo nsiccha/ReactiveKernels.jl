@@ -22,6 +22,7 @@ using LogExpFunctions: LogExpFunctions
 _refuse(message) = throw(TranslationError(message))
 
 # A statement as its author wrote it, on one line, for an error message.
+_shown(text::AbstractString) = text
 _shown(ex) = replace(sprint(Base.show_unquoted, ex isa Expr ? Base.remove_linenums!(deepcopy(ex)) : ex),
     r"\s*\n\s*" => "; ")
 

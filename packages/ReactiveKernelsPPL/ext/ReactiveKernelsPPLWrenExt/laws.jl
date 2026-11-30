@@ -52,6 +52,17 @@ const _SHARED_LAWS = Tuple{Any,Symbol,Tuple}[
     (WrenDists.PoissonLog, :PoissonLog, (0.0,)),
 ]
 
+# The `@rkppl` names of distributions of integers. Observed, they translate.
+# As a parameter, an unobserved integer is handled by each language's own
+# machinery (RKPPL sums it out of the sampler's density), so a translation
+# refuses it instead of promising the same density.
+const _INTEGER_LAWS = union(
+    Set{Symbol}(name for (wren, name, _) in _SHARED_LAWS if wren <: WrenDists.DiscreteUnivariateDist),
+    Set{Symbol}((:Categorical, :DiscreteUniform, :Multinomial)))
+
+_refuse_integer_parameter(name, statement) = _refuse("`$(_shown(statement))`: `$name` is " *
+    "an unobserved integer, which is not translated; observe it, or sum it out in the model")
+
 # WrenDists' half distributions truncate a location-scale distribution at
 # zero: constructor => the `@rkppl` name of that distribution and the default
 # arguments. A zero location has its own `@rkppl` name where one exists.

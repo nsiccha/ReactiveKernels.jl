@@ -26,7 +26,7 @@ function _program(m::RKPPLModel, data = Dict{Symbol,Any}())
         "a model with scoped rewrites, marginalized arrays or Markov chains is not translated")
     values = Dict{Symbol,Any}(pairs(m.fixed))
     merge!(values, data, m.conditioned)
-    return RKPPLProgram(m.ast, m.mod, values, Set{Symbol}(keys(m.conditioned)))
+    return _checked(RKPPLProgram(m.ast, m.mod, values, Set{Symbol}(keys(m.conditioned))))
 end
 _program(b::RKPPLBoundModel) = _program(b.model, b.data)
 function _program(plan::StructuralPlan)
@@ -35,7 +35,23 @@ function _program(plan::StructuralPlan)
     isempty(source.scopes) || _refuse("a program that calls submodels is not translated")
     isempty(source.generated.args) || _refuse("a program with `@generate` is not translated")
     values = Dict{Symbol,Any}(k => plan.columns[k] for k in source.inputs if haskey(plan.columns, k))
-    return RKPPLProgram(source.model, source.mod, values, intersect(source.observed, keys(values)))
+    observed = intersect(source.observed, keys(values))
+    # A bound response with missing entries is stored beside a presence mask.
+    for name in observed
+        haskey(plan.columns, ReactiveKernelsPPL._observed_mask_name(name)) && _refuse_missing(name)
+    end
+    return _checked(RKPPLProgram(source.model, source.mod, values, observed))
+end
+
+_refuse_missing(name) = _refuse("the observed `$name` has missing entries. An `@rkppl` " *
+    "program skips them, which a Wren model does not: bind the observed entries")
+
+function _checked(program::RKPPLProgram)
+    for name in program.observed
+        value = program.values[name]
+        value isa AbstractArray && Missing <: eltype(value) && _refuse_missing(name)
+    end
+    return program
 end
 
 mutable struct RKPPLTranslation
@@ -317,7 +333,9 @@ function _scalar!(t::RKPPLTranslation, name::Symbol, rhs, statement)
         _is_restricted(law) && _refuse("`$(_shown(statement))`: an observation under a " *
             "`restricted` distribution is not translated")
         return push!(t.statements, _macro("@observe", _tilde(name, _wren_law(t, law, statement))))
-    elseif _is_restricted(law)
+    end
+    law.head in _INTEGER_LAWS && _refuse_integer_parameter(name, statement)
+    if _is_restricted(law)
         push!(t.statements, _tilde(name, _support_law(t, law.bounds..., statement)))
         return push!(t.statements, _macro("@observe",
             _tilde(name, _wren_law(t, _unrestricted(law), statement))))
@@ -376,6 +394,7 @@ function _broadcast!(t::RKPPLTranslation, lhs, rhs, statement)
             "`restricted` distribution is not translated")
         return _observe_array!(t, name, law, statement)
     end
+    law.head in _INTEGER_LAWS && _refuse_integer_parameter(name, statement)
     t.shapes[name] = length(axes) == 1 ? :vector : :array
     size = _axes_size(axes, statement)
     if _is_restricted(law)

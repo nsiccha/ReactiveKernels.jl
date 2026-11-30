@@ -324,10 +324,18 @@ end
 @wren function refused_multivariate()
     p ~ WD.Dirichlet([1.0, 2.0])
 end
+@wren function refused_integer()
+    k ~ WD.Poisson(3.0)
+end
+@wren function refused_missing(y)
+    x ~ WD.Normal()
+    @observe @iid y ~ WD.Normal(x, 1.0)
+end
 
 @testset "statements without an @rkppl counterpart are refused" begin
     for model in (refused_term(1.0), refused_branch(1.0, true), refused_return(),
-            refused_two_densities(), refused_own_size(zeros(3)), refused_multivariate())
+            refused_two_densities(), refused_own_size(zeros(3)), refused_multivariate(),
+            refused_integer(), refused_missing([0.1, missing, 0.3]))
         @test_throws TranslationError rkppl_source(model)
         @test_throws TranslationError from_wren(model)
     end
@@ -505,6 +513,16 @@ end
     for program in (labelled(; g = ["a", "b", "a"]), joint, truncated_prior)
         @test_throws TranslationError wren_source(program | (; y = [0.1, 0.2, 0.3]))
     end
+    # An unobserved integer, and an observed array with missing entries.
+    @test_throws TranslationError wren_source(@rkppl begin
+        k ~ Poisson(3.0)
+    end)
+    plain = @rkppl begin
+        a ~ Normal(0, 1)
+        y .~ Normal.(a, 1.0)
+    end
+    @test_throws TranslationError wren_source(plain() | (; y = [0.1, missing, 0.3]))
+    @test_throws TranslationError wren_source(condition(plain; y = [0.1, missing, 0.3]))
 end
 
 end # module WrenTranslationTests

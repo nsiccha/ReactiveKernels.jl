@@ -213,18 +213,28 @@ function _fold!(t::WrenTranslation, d::Declaration)
     return t
 end
 
+# Record `name` as observed data of the program.
+function _observe!(t::WrenTranslation, name::Symbol, source; once::Bool = true)
+    haskey(t.values, name) || _refuse("`$source`: `$name` is not an argument of the model. " *
+        "An `@rkppl` program observes data; a value the model computes is not translated")
+    value = t.values[name]
+    value isa AbstractArray && Missing <: eltype(value) && _refuse("`$source`: `$name` " *
+        "admits `missing`. An `@rkppl` program skips missing observations, which a Wren " *
+        "model does not: pass the observed entries")
+    name in t.observed && once && _refuse("`$source`: `$name` is observed twice")
+    name in t.observed || push!(t.observed, name)
+    return t
+end
+
 function _declare!(t::WrenTranslation, d::Declaration)
     if d.observed && haskey(t.parameters, d.name)
         return _fold!(t, d)
     elseif d.observed
-        haskey(t.values, d.name) || _refuse(
-            "`$(d.source)`: `$(d.name)` is not an argument of the model. An `@rkppl` " *
-            "program observes data; a value the model computes is not translated")
-        d.name in t.observed && _refuse("`$(d.source)`: `$(d.name)` is observed twice")
-        push!(t.observed, d.name)
+        _observe!(t, d.name, d.source)
         push!(t.statements, d)
     else
         haskey(t.parameters, d.name) && _refuse("`$(d.source)`: `$(d.name)` is sampled twice")
+        d.law.head in _INTEGER_LAWS && _refuse_integer_parameter(d.name, string(d.source))
         push!(t.statements, d)
         t.parameters[d.name] = lastindex(t.statements)
         delete!(t.scalars, d.name)
@@ -428,10 +438,10 @@ function _plate_cell!(t::WrenTranslation, body::Vector{Any}, cell, index::Symbol
         if _is_observed(t, name, cell)
             haskey(t.parameters, name) && _refuse("`$cell`: `$name` is a parameter, and " *
                 "an `@rkppl` program states one density per parameter")
-            haskey(t.values, name) || _refuse("`$cell`: `$name` is not an argument of the model")
-            name in t.observed || push!(t.observed, name)
+            _observe!(t, name, cell; once = false)
         else
             haskey(t.parameters, name) && _refuse("`$cell`: `$name` is sampled twice")
+            law.head in _INTEGER_LAWS && _refuse_integer_parameter(name, string(cell))
             # The plate itself is pushed next.
             t.parameters[name] = lastindex(t.statements) + 1
             delete!(t.scalars, name)
