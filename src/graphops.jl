@@ -16,6 +16,7 @@ function compose(gs::Graph...)
             _register!(out, value)
         end
         merge!(out.aliases, g.aliases)
+        append!(out.checks, g.checks)
     end
     for g in gs
         for r in g.recipes
@@ -246,6 +247,7 @@ function _prepare_bound!(cache::PreparationCache, g::Graph, @nospecialize(have),
                          graph_key; on_error = nothing, _data_cache = nothing,
                          exemplars = nothing)
     ports, data = _partial_bound_pairs(bound)
+    _check_authored_bound(g, ports, data)
     isempty(ports) && return prepare!(cache, g; have = have, want = want,
                                      passes = passes, on_error = on_error)
     # A binding checked under one set of type-stability settings never serves

@@ -604,8 +604,7 @@ end
         slot::Base.RefValue, kernel, ::Val{A}, args...) where {A}
     wrapped = _authored_plate_arguments(Val(A), args...)
     combined_axes = Base.Broadcast.combine_axes(wrapped...)
-    isempty(combined_axes) && throw(ArgumentError(
-        "an authored plate requires at least one non-Ref batched argument"))
+    isempty(combined_axes) && return Base.broadcast(kernel, wrapped...)
     cache = slot[]
     output_type = eltype(cache)
     result = if cache isa Array{output_type}

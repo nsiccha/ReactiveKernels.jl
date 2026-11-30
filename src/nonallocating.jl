@@ -509,7 +509,8 @@ function _decompose_dotcall(ctx::_FusedDecomposition, func, tup,
     end
     rf = _nonalloc_resolve_function(ctx.mod, func)
     rf === nothing && return nothing
-    _decompose_broadcast(ctx, rf[1], rf[2], tup.args, allow_lazy_broadcast)
+    _decompose_broadcast(ctx, rf[1], rf[2], tup.args, allow_lazy_broadcast;
+                         literal_power = _kernel_literal_power(func, tup.args))
 end
 
 @inline _nonalloc_property(x, ::Val{field}) where {field} = getproperty(x, field)
@@ -832,12 +833,16 @@ function _traced_update_expr(ex, mod, bindings, target,
         f in _TRACED_UPDATE_CALLS || return nothing
         args = map(lower, ex.args[2:end])
         any(isnothing, args) && return nothing
-        if f === (^) && length(args) == 2 && ex.args[3] isa Integer &&
-           !(ex.args[3] isa Bool)
+        if _kernel_literal_power(first(ex.args), ex.args[2:end])
             return Expr(:call, GlobalRef(Base, :literal_pow), ref, args[1],
                         Expr(:call, GlobalRef(Base, :Val), ex.args[3]))
         end
-        return Expr(:call, ref, args...)
+        # A resolved GlobalRef named `^` would trigger Julia's syntactic
+        # literal-power lowering again, even when the source used an alias
+        # or a property-qualified call. Read the same function as a value.
+        callee = f === (^) ? Expr(:call, GlobalRef(Core, :getglobal),
+                                  ref.mod, QuoteNode(ref.name)) : ref
+        return Expr(:call, callee, args...)
     elseif ex.head in (:(=), :(+=), :(-=), :(*=)) && length(ex.args) == 2
         lhs = first(ex.args)
         if Meta.isexpr(lhs, :ref)
@@ -1123,11 +1128,19 @@ function _decompose_broadcast(ctx::_FusedDecomposition, base::Symbol, rawargs,
     haskey(ctx.argmap, base) && return nothing
     rf = _nonalloc_resolve_function(ctx.mod, base)
     rf === nothing && return nothing
-    _decompose_broadcast(ctx, rf[1], rf[2], rawargs, allow_lazy_broadcast)
+    _decompose_broadcast(ctx, rf[1], rf[2], rawargs, allow_lazy_broadcast;
+                         literal_power = _kernel_literal_power(base, rawargs))
 end
 
 function _decompose_broadcast(ctx::_FusedDecomposition, f, fref::GlobalRef,
-                              rawargs, allow_lazy_broadcast::Bool)
+                              rawargs, allow_lazy_broadcast::Bool;
+                              literal_power::Bool = false)
+    if literal_power
+        rawargs = Any[fref, rawargs[1],
+            Expr(:call, GlobalRef(Base, :Val), rawargs[2])]
+        f = Base.literal_pow
+        fref = GlobalRef(Base, :literal_pow)
+    end
     args = Any[]
     types = Any[]
     for raw in rawargs
@@ -1423,7 +1436,10 @@ end
 function _nonalloc_plate_eltype(op::_AuthoredPlateOp{K,A}, argtypes,
                                 declared::Type = Any) where {K,A}
     T = _authored_plate_result_eltype(op, argtypes)
-    E = first(_declared_array_layout(declared))
+    # A zero-axis broadcast returns the cell itself. Its array declaration
+    # therefore describes that cell, not an outer array's element type.
+    E = _plate_broadcast_rank(Val(A), argtypes) === 0 ? nothing :
+        first(_declared_array_layout(declared))
     E === nothing || return E
     isconcretetype(T) && return T
     elements = [(i in A || argtypes[i] <: Number) ? argtypes[i] : eltype(argtypes[i])
@@ -1440,7 +1456,7 @@ function _plate_result_type(op::_AuthoredPlateOp{K,A}, argtypes,
                             declared::Type = Any) where {K,A}
     T = _nonalloc_plate_eltype(op, argtypes, declared)
     N = _nonalloc_plate_rank(op, argtypes, declared)
-    N === nothing ? Array{T} : Array{T,N}
+    N === 0 ? T : N === nothing ? Array{T} : Array{T,N}
 end
 
 # --- program builder ---------------------------------------------------------
@@ -2095,10 +2111,10 @@ function _nonallocating_program(p::Plan; have_types = nothing,
     values = _nonalloc_value_types(lowered, argument_types)
     lowered = _nonalloc_nested_plates(lowered, values)
     recycle = _nonalloc_lanes(lowered, values)
-    # No typed local declarations: the program is host-only, and declaring
-    # `W::Matrix{Float64} = reshape(view(u, r), a, b)` would copy the lazy
-    # value into a fresh matrix on every call. Declared plate outputs still
-    # fix their buffers' element types. The steps below read the names and
+    # Explicit typed locals retain Julia's assignment conversion, including
+    # a copy when the authored contract requires one. Inferred matrix types
+    # do not turn a lazy reshape/view into a declared Matrix. Declared plate
+    # outputs also fix their buffers' element types. The steps read the names and
     # value types of `lowered`, so its cells outline nothing (`outline`), and
     # the step program keys its caches on the operation calls
     # (`_nonalloc_statement!`), so this emitter keeps every recipe's call in

@@ -203,7 +203,13 @@ function _partial_constants(p::Plan, prefix_owned::Set{ValueId},
     # arguments cross the boundary as the residual's own reads do.
     have_ids = Set(canon_id(g, v.id) for v in p.have)
     for c in p.checks
-        _check_reads(g, c, have_ids, residual) || continue
+        # Explicit boundary types are checked by the prefix (or by the
+        # binding API), and remaining HAVE values are checked by the residual
+        # itself. Rechecking a frozen input must not retain it solely for its
+        # type, especially on a staged reverse tape. Invocation guards and
+        # shape checks may still need values across this boundary.
+        c.f isa _AuthoredInputCheck && continue
+        _check_reads(g, c, have_ids, residual, p.want) || continue
         for a in c.args
             a isa Value && consider(a)
         end
@@ -2337,6 +2343,7 @@ function partial_evaluation(p::Plan, bound, values; _data_cache = nothing)
     length(bound_values) == length(value_tuple) || throw(ArgumentError(
         "partial evaluation received $(length(bound_values)) bound ports " *
         "but $(length(value_tuple)) bound values"))
+    _check_authored_bound(p.graph, bound_values, value_tuple)
     p = _fuse_authored_plate_chains(_grouped_sum_candidates(p, bound_values); cells_only = true)
     p = _partial_split_bound(_normalize_plate_folds(p), bound_values)
     p = _partial_bound_statistics(p, bound_values)
@@ -2515,7 +2522,7 @@ function _partial_narrow_plate_classes(g::Graph, b::_PartialBoundary,
             class === nothing && continue
             T = typeintersect(typeintersect(valtype(input), valtype(g.values[root])), class)
             (T === valtype(input) || T === Union{}) && continue
-            inputs[position] = Value{T}(input.id, input.name)
+            inputs[position] = Value{T}(input.id, input.name, input.declaration)
             changed = true
         end
         changed || return r

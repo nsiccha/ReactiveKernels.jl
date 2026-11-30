@@ -36,29 +36,64 @@ struct Plan
     checks::Vector{InputCheck}
 end
 # Every plan, a derived one included, runs the input checks that apply to it.
-Plan(g::Graph, have, want, recipes, producer, cost, candidates) =
-    Plan(g, have, want, recipes, producer, cost, candidates,
-         _plan_checks(g, have, recipes, producer))
+function Plan(g::Graph, have, want, recipes, producer, cost, candidates)
+    checks = _plan_checks(g, have, recipes, producer, want)
+    ordered = _authored_call_order(g, recipes, checks, producer)
+    Plan(g, have, want, ordered, producer, cost, candidates, checks)
+end
 
 # The graph's input checks a plan runs: those of a HAVE input that one of its
 # recipes reads, each of whose arguments is a HAVE value, a value the plan
 # produces or a literal. A check whose arguments the plan does not compute is
 # left out; `plan` selects them when it can (`_check_arguments`).
-function _plan_checks(g::Graph, have, recipes, producer)
-    isempty(g.checks) && return InputCheck[]
+function _plan_checks(g::Graph, have, recipes, producer, want = ())
     have_ids = Set(canon_id(g, v.id) for v in have)
     available(a) = !(a isa Value) || (cid = canon_id(g, a.id); cid in have_ids || haskey(producer, cid))
-    InputCheck[c for c in g.checks if _check_reads(g, c, have_ids, recipes) && all(available, c.args)]
+    checks = InputCheck[c for c in g.checks if _check_reads(g, c, have_ids, recipes, want) && all(available, c.args)]
+    for v in have, declaration in _authored_boundary_declarations(g, v)
+        push!(checks, InputCheck(v.id, _AuthoredInputCheck{declaration.type,v.name}(), (v,)))
+    end
+    for v in values(g.values)
+        declaration = v.declaration
+        declaration === nothing && continue
+        declaration.role === :input || continue
+        cid = canon_id(g, v.id)
+        cid in have_ids && continue
+        haskey(producer, cid) || continue
+        # Composition can produce another fragment's formal at an internal
+        # boundary. It checks the produced value; it does not convert it.
+        push!(checks, InputCheck(v.id, _AuthoredInputCheck{declaration.type,v.name}(), (v,)))
+    end
+    unique(checks)
 end
-function _check_reads(g::Graph, c::InputCheck, have_ids, recipes)
+function _authored_boundary_declarations(g::Graph, value::Value)
+    id = canon_id(g, value.id)
+    unique(_AuthoredDeclaration[v.declaration for v in values(g.values)
+        if v.declaration !== nothing && canon_id(g, v.id) == id])
+end
+function _check_authored_bound(g::Graph, ports, data)
+    for (v, x) in zip(ports, data), declaration in _authored_boundary_declarations(g, v)
+        _AuthoredInputCheck{declaration.type,v.name}()(x)
+    end
+    nothing
+end
+function _check_reads(g::Graph, c::InputCheck, have_ids, recipes, want = ())
     input = canon_id(g, c.input)
+    c.f isa _AuthoredInputCheck && return input in have_ids
+    if c.f isa _AuthoredCallCheck
+        input in have_ids && return false # a supplied result bypasses the call
+        return any(v -> canon_id(g, v.id) == input, want) ||
+            any(r -> any(v -> canon_id(g, v.id) == input, (r.inputs..., r.outputs...)), recipes)
+    end
     input in have_ids && any(r -> any(v -> canon_id(g, v.id) == input, r.inputs), recipes)
 end
 # The arguments of the checks a selection would run that it does not compute.
-function _check_arguments(g::Graph, have_ids::Set{ValueId}, recipes, producer)
+function _check_arguments(g::Graph, have_ids::Set{ValueId}, recipes, producer, want = ();
+                          authored = false)
     missing_ids = ValueId[]
     for c in g.checks
-        _check_reads(g, c, have_ids, recipes) || continue
+        (c.f isa _AuthoredCallCheck) == authored || continue
+        _check_reads(g, c, have_ids, recipes, want) || continue
         for a in c.args
             a isa Value || continue
             cid = canon_id(g, a.id)
@@ -66,6 +101,41 @@ function _check_arguments(g::Graph, have_ids::Set{ValueId}, recipes, producer)
         end
     end
     missing_ids
+end
+
+# Extra edges order each inlined call's full argument evaluation before its
+# body, including a formal the child does not read. Ordinary InputChecks keep
+# their existing schedule and selection rules.
+function _authored_call_order(g::Graph, recipes, checks, producer)
+    calls = [c for c in checks if c.f isa _AuthoredCallCheck]
+    isempty(calls) && return recipes
+    predecessors = Dict(r.id => Set{Int}() for r in recipes)
+    for r in recipes, input in r.inputs
+        p = get(producer, canon_id(g, input.id), nothing)
+        p === nothing || p.id == r.id || push!(predecessors[r.id], p.id)
+    end
+    for c in calls
+        argument_producers = Set{Int}()
+        for a in c.args
+            a isa Value || continue
+            p = get(producer, canon_id(g, a.id), nothing)
+            p === nothing || push!(argument_producers, p.id)
+        end
+        body_ids = Set(canon_id(g, v.id) for v in c.f.body)
+        for r in recipes
+            any(v -> canon_id(g, v.id) in body_ids, r.outputs) || continue
+            union!(predecessors[r.id], setdiff(argument_producers, (r.id,)))
+        end
+    end
+    ordered = Recipe[]
+    emitted = Set{Int}()
+    while length(ordered) < length(recipes)
+        index = findfirst(r -> !(r.id in emitted) && issubset(predecessors[r.id], emitted), recipes)
+        index === nothing && throw(PlanningError("authored call argument dependencies are cyclic"))
+        r = recipes[index]
+        push!(ordered, r); push!(emitted, r.id)
+    end
+    ordered
 end
 
 # --- backward reachability -------------------------------------------------
@@ -567,13 +637,23 @@ function plan(g::Graph; have = (), want = ())
     have_ids = Set(canon_id(g, v.id) for v in haves)
     want_ids = [canon_id(g, v.id) for v in wants]
     recipes, producer, cost, cand_ids = _plan_selection(g, have_ids, want_ids)
+    # Unlike optional shape checks, a live authored call requires every
+    # argument, including an unused typed formal. Discover nested calls until
+    # adding their argument producers reaches a fixed point.
+    required = copy(want_ids)
+    while true
+        extra = _check_arguments(g, have_ids, recipes, producer, wants; authored = true)
+        isempty(extra) && break
+        append!(required, extra)
+        recipes, producer, cost, cand_ids = _plan_selection(g, have_ids, unique(required))
+    end
     # An input check this selection runs also reads values it may not compute
     # (a total read from data): select their producers too, when the boundary
     # can compute them. They are not outputs.
-    extra = _check_arguments(g, have_ids, recipes, producer)
+    extra = _check_arguments(g, have_ids, recipes, producer, wants)
     if !isempty(extra)
         try
-            recipes, producer, cost, cand_ids = _plan_selection(g, have_ids, [want_ids; extra])
+            recipes, producer, cost, cand_ids = _plan_selection(g, have_ids, [required; extra])
         catch err
             err isa PlanningError || rethrow()
         end

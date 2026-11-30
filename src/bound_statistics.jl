@@ -758,7 +758,7 @@ function _ls_operand(p::Plan, v::Value, dataonly, guarded, depth)
             if T !== Union{} && T <: AbstractVector{<:Real}
                 entry = declared === Any ? _promote_op(getindex, T, Int) : declared
                 entry !== Union{} && entry <: Number &&
-                    return _LSLive(id, Value{entry}(v.id, v.name))
+                    return _LSLive(id, Value{entry}(v.id, v.name, v.declaration))
             end
         end
     end
@@ -784,10 +784,10 @@ function _ls_operand(p::Plan, v::Value, dataonly, guarded, depth)
                 Any
             end
             if entry !== Union{} && entry <: Number
-                return _LSLive(id, Value{entry}(v.id, v.name))
+                return _LSLive(id, Value{entry}(v.id, v.name, v.declaration))
             elseif guarded && T !== Union{} && T <: AbstractVector
                 # The weighted guard checks the projected value at evaluation.
-                return _LSLive(id, Value{Float64}(v.id, v.name))
+                return _LSLive(id, Value{Float64}(v.id, v.name, v.declaration))
             end
         end
     end
@@ -1013,7 +1013,7 @@ _ls_enabled() = _bound_statistics() && _simplify() && !_footprint_recording()
 
 function _ls_vector_value(v::Value)
     T = typeintersect(valtype(v), AbstractVector)
-    T === Union{} ? v : Value{T}(v.id, v.name)
+    T === Union{} ? v : Value{T}(v.id, v.name, v.declaration)
 end
 
 # The positions `(a, b)` of a plate's arguments whose squared difference its

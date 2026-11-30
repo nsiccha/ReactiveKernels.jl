@@ -190,7 +190,7 @@ end
 struct _KernelRequiredArgument end
 const _KERNEL_REQUIRED_ARGUMENT = _KernelRequiredArgument()
 
-struct _KernelCallSignature{P,K,M,D}
+struct _KernelCallSignature{P,K,M,Types,D}
     defaults::D
 end
 
@@ -201,8 +201,9 @@ struct _KernelEndpointCallSignature{Implicit,Explicit} end
 _kernel_endpoint_call_signature(::Val{I}, ::Val{E}) where {I,E} =
     _KernelEndpointCallSignature{I,E}()
 
-function _kernel_call_signature(::Val{P}, ::Val{K}, ::Val{M}, defaults::D) where {P,K,M,D}
-    _KernelCallSignature{P,K,M,D}(defaults)
+function _kernel_call_signature(::Val{P}, ::Val{K}, ::Val{M}, defaults::D,
+                                ::Type{Types}) where {P,K,M,D,Types}
+    _KernelCallSignature{P,K,M,Types,D}(defaults)
 end
 
 struct _KernelSignatureCallable{F,S}
@@ -252,6 +253,13 @@ end
     end
 
     body = Expr(:block)
+    declared_types = S.parameters[4].parameters
+    # Dispatch on supplied positionals precedes default evaluation in Julia.
+    for index in 1:supplied_count
+        T = declared_types[index]
+        T === Any || push!(body.args,
+            :($(_AuthoredInputCheck{T,positional_names[index]}())(args[$index])))
+    end
     resolved = Symbol[]
     defaults = :(getfield(getfield(callable, :signature), :defaults))
     for index in 1:positional_count
@@ -263,6 +271,14 @@ end
             push!(body.args, :(local $value = $provider($(resolved...))))
         end
         push!(resolved, value)
+    end
+    # Julia's optional-argument wrapper evaluates all omitted positional
+    # defaults before dispatching the full-arity call.
+    for index in (supplied_count + 1):positional_count
+        T = declared_types[index]
+        value = resolved[index]
+        T === Any || push!(body.args,
+            :($(_AuthoredInputCheck{T,positional_names[index]}())($value)))
     end
     for (keyword_index, name) in enumerate(keyword_names)
         index = positional_count + keyword_index
@@ -276,6 +292,11 @@ end
         else
             push!(body.args, :(throw(UndefKeywordError($(QuoteNode(name))))))
         end
+        T = declared_types[index]
+        # Julia checks supplied keyword values while unpacking them. Omitted
+        # keyword defaults are evaluated first, then enter the typed body.
+        (T === Any || supplied_index === nothing) || push!(body.args,
+            :($value isa $T || throw(TypeError(:keyword, $(string(name)), $T, $value))))
         push!(resolved, value)
     end
     target = :(getfield(callable, :target))
@@ -329,7 +350,7 @@ kernel_graph(spec::KernelSpec) = spec.graph
 port(spec::KernelSpec, name::Symbol) = spec[name]
 
 function _kernel_declare!(graph::Graph, ports::Dict{Symbol,Value},
-                          order::Vector{Symbol}, name::Symbol, T)
+                          order::Vector{Symbol}, name::Symbol, T, declaration = nothing)
     T isa Type || throw(ArgumentError(
         "kernel port :$name must be declared with a Julia type, got $(repr(T))"))
     if haskey(ports, name)
@@ -338,7 +359,7 @@ function _kernel_declare!(graph::Graph, ports::Dict{Symbol,Value},
             "kernel port :$name has type $(valtype(existing)); cannot redeclare it as $T"))
         return existing
     end
-    value = value!(graph, name, T)
+    value = value!(graph, name, T; declaration)
     ports[name] = value
     push!(order, name)
     value
@@ -499,7 +520,7 @@ end
 function _kernel_inline_alias!(graph::Graph, from::Value, to::Value, context)
     from_type = valtype(from)
     to_type = valtype(to)
-    from_type == to_type || from_type === Any || to_type === Any || throw(ArgumentError(
+    context == "input" || from_type == to_type || from_type === Any || to_type === Any || throw(ArgumentError(
         "nested kernel $context type mismatch: :$(from.name) has type $from_type, " *
         "but :$(to.name) has type $to_type; declare the caller boundary with the " *
         "exact nested boundary type"))
@@ -507,7 +528,25 @@ function _kernel_inline_alias!(graph::Graph, from::Value, to::Value, context)
     # other side's value directly (`_kernel_alias!`). A differing declaration
     # keeps the identity/conversion recipe of an ordinary typed assignment, so
     # neither the caller nor the child loses its declared boundary type.
-    _kernel_alias!(graph, from, to, identity, 1.0)
+    _kernel_alias!(graph, from, to, identity, context == "input" ? 0.0 : 1.0)
+end
+
+function _kernel_source_proves(graph::Graph, value::Value, T)
+    declaration = value.declaration
+    declaration === nothing && (declaration = graph.values[canon_id(graph, value.id)].declaration)
+    declaration !== nothing && declaration.type <: T
+end
+
+# Elide only a conversion whose identity is fixed by a built-in scalar type
+# and an explicit source contract. User-owned convert methods remain visible.
+function _kernel_assignment_identity(graph::Graph, target::Value, source::Value)
+    declaration = target.declaration
+    declaration === nothing && return true
+    declaration.role === :local || return true
+    T = declaration.type
+    T in (Bool, Int8, Int16, Int32, Int64, Int128,
+          UInt8, UInt16, UInt32, UInt64, UInt128, Float16, Float32, Float64) &&
+        _kernel_source_proves(graph, source, T)
 end
 
 """
@@ -586,6 +625,10 @@ Base.@nospecializeinfer function _kernel_add!(
 
     child_graph = getfield(spec, :graph)
     child_have = Set{ValueId}(canon_id(child_graph, v.id) for v in child_inputs)
+    argument_types = Tuple(v.declaration === nothing ? Any : v.declaration.type
+                           for v in child_inputs)
+    guarded = any(T !== Any && !_kernel_source_proves(graph, actual, T)
+                  for (actual, T) in zip(call_inputs, argument_types))
     # The call owns a lexical namespace under the caller's name for its result:
     # the child's values are named `result.name`, as a bound child endpoint's
     # are `standard.name`, so an argument RK passes through a hygienic port
@@ -602,7 +645,10 @@ Base.@nospecializeinfer function _kernel_add!(
         name = scope === nothing || canon_id(child_graph, id) in results ||
                _generated_value_name(value.name) ? value.name :
             _kernel_scoped_port(scope, value.name)
-        cloned[id] = value!(graph, name, valtype(value))
+        # Formal contracts belong to this invocation, not to every parent
+        # cut that happens to take the same actual as an input.
+        declaration = canon_id(child_graph, id) in child_have ? nothing : value.declaration
+        cloned[id] = value!(graph, name, valtype(value); declaration)
     end
 
     # Preserve all proven aliases before attaching the cloned boundary. Alias
@@ -622,11 +668,26 @@ Base.@nospecializeinfer function _kernel_add!(
     child_read = Set{ValueId}(canon_id(child_graph, value.id)
                           for recipe in child_graph.recipes for value in recipe.inputs)
     cloned_ids = Set{ValueId}(value.id for value in values(cloned))
+    guard_anchors = Value[]
     for (actual, formal) in zip(outs, child_outputs)
         result = cloned[formal.id]
         root = canon_id(graph, result.id)
         result_type = valtype(graph.values[root])
-        if root in cloned_ids &&
+        if guarded || !_kernel_assignment_identity(graph, actual, result)
+            # Keep a live call boundary even for `child(x) = x` or a constant
+            # child. Its argument checks must not vanish through aliasing.
+            if guarded
+                # A private boundary identifies this invocation even when
+                # the caller's output has a different alternative producer.
+                boundary = value!(graph, gensym(:checked_call), valtype(result))
+                _add_recipe!(graph, (result,), (boundary,), identity, 0.0,
+                             nothing, false, Expr(:call, GlobalRef(Base, :identity), result.name))
+                push!(guard_anchors, boundary)
+                result = boundary
+            end
+            _add_recipe!(graph, (result,), (actual,), identity, guarded ? 0.0 : 1.0,
+                         nothing, false, Expr(:call, GlobalRef(Base, :identity), result.name))
+        elseif root in cloned_ids &&
            (result_type == valtype(graph.values[canon_id(graph, actual.id)]) ||
             result_type === Any && !(canon_id(child_graph, formal.id) in child_read))
             # The child's result is the caller's assigned value: the caller's
@@ -661,6 +722,15 @@ Base.@nospecializeinfer function _kernel_add!(
     # The child's input checks follow its values: one runs in a cut that takes
     # the caller's actual as an input.
     _kernel_clone_checks!(graph, cloned, child_graph)
+    if guarded
+        body = Tuple(cloned[v.id] for r in child_graph.recipes for v in r.outputs
+                     if !(canon_id(child_graph, v.id) in child_have))
+        check = _AuthoredCallCheck{Core.apply_type(Tuple, argument_types...),
+            Tuple(v.name for v in child_inputs)}((body..., guard_anchors..., outs...))
+        for output in guard_anchors
+            push!(graph.checks, InputCheck(output.id, check, Tuple(call_inputs)))
+        end
+    end
     # The splice added aliases and recipes only, so the producer index is stale
     # only where an alias moved a class that already had producers.
     _reindex_rerooted_producers!(graph)
@@ -686,7 +756,8 @@ function _kernel_alias!(graph::Graph, from::Value, to::Value, @nospecialize(op),
     dst = canon_id(graph, to.id)
     src == dst && return graph                       # already one class (reverse/transitive)
     from_type = valtype(graph.values[src])
-    if from_type == valtype(graph.values[dst]) || from_type === Any  # proven identity → collapse
+    if (from_type == valtype(graph.values[dst]) || from_type === Any) &&
+       _kernel_assignment_identity(graph, from, to)
         graph.aliases[src] = dst
         graph.version += 1                           # a real canonical mutation (like CSE/merge)
     else                                             # typed conversion → keep the ordinary recipe
@@ -1728,6 +1799,9 @@ function _kernel_inline_endpoint_call(endpoint::KernelSpec, endpoint_name,
     for r in p.recipes, v in r.inputs
         push!(used, canon_id(g, v.id))
     end
+    # Julia evaluates every actual before entering a call, including an
+    # unused formal. Its source contract must also survive lazy inlining.
+    union!(used, (canon_id(g, v.id) for v in p.have))
     taken = Set{Symbol}()
     foreach(actual -> _kernel_symbol_leaves!(taken, actual), actuals)
     function bind_name(value)
@@ -1756,7 +1830,29 @@ function _kernel_inline_endpoint_call(endpoint::KernelSpec, endpoint_name,
         push!(bindings, Expr(:(=), temp, source))
     end
     statements = bindings
+    pending_checks = copy(p.checks)
+    ready(c) = all(a -> !(a isa Value) || haskey(expr_of, canon_id(g, a.id)), c.args)
+    function emit_checks!()
+        for c in pending_checks
+            ready(c) || continue
+            f = c.f isa _AuthoredCallCheck ? typeof(c.f)(()) : c.f
+            push!(statements, Expr(:call, GlobalRef(@__MODULE__, :_input_check), QuoteNode(f),
+                (a isa Value ? expr_of[canon_id(g, a.id)] : a for a in c.args)...))
+        end
+        filter!(c -> !ready(c), pending_checks)
+    end
+    typed_locals = false
+    function declare_outputs!(values, names)
+        for (value, name) in zip(values, names)
+            declaration = value.declaration
+            declaration === nothing && continue
+            declaration.role === :local || continue
+            typed_locals = true
+            push!(statements, Expr(:local, Expr(:(::), name, declaration.type)))
+        end
+    end
     for r in p.recipes
+        emit_checks!()
         r.op isa Union{_AuthoredPlateOp,_AuthoredScanOp} &&
             _kernel_inline_reject(endpoint_name, context,
                                   "it contains a plate or scan")
@@ -1774,6 +1870,7 @@ function _kernel_inline_endpoint_call(endpoint::KernelSpec, endpoint_name,
             for (v, temp) in zip(r.outputs, outs)
                 expr_of[canon_id(g, v.id)] = temp
             end
+            declare_outputs!(r.outputs, outs)
             push!(statements, length(outs) == 1 ? Expr(:(=), outs[1], inlined) :
                 Expr(:(=), Expr(:tuple, outs...), inlined))
             continue
@@ -1834,19 +1931,23 @@ function _kernel_inline_endpoint_call(endpoint::KernelSpec, endpoint_name,
                 "one recipe produces an already-bound value")
             expr_of[cid] = temp
         end
+        declare_outputs!(r.outputs, outs)
         push!(statements,
               length(outs) == 1 ? Expr(:(=), outs[1], inlined) :
               Expr(:(=), Expr(:tuple, outs...), inlined))
     end
+    emit_checks!()
     want_cid = canon_id(g, only(p.want).id)
     haskey(expr_of, want_cid) || _kernel_inline_reject(
         endpoint_name, context, "its output is not available")
     result = expr_of[want_cid]
     # The last recipe's value is the endpoint's value: it is the body itself.
-    if !isempty(statements) && last(statements).args[1] === result
+    if isempty(p.checks) && !typed_locals && !isempty(statements) && last(statements).args[1] === result
         result = pop!(statements).args[2]
     end
-    isempty(statements) ? result : Expr(:let, Expr(:block, statements...), result)
+    isempty(statements) ? result : isempty(p.checks) && !typed_locals ?
+        Expr(:let, Expr(:block, statements...), result) :
+        Expr(:let, Expr(:block), Expr(:block, statements..., result))
 end
 
 # Every bare name in a recipe source, including quoted and label positions.
@@ -2675,6 +2776,10 @@ function _kernel_plate_cell_spec(scalar_body, formals::Vector{Symbol},
                                  varying::Set{Symbol}, shared::Set{Symbol},
                                  mod, scope::Set{Symbol};
                                  endpoint_cache, branch_arm_specs = nothing)
+    original_statements = scalar_body isa Expr && scalar_body.head === :block ?
+        scalar_body.args : Any[scalar_body]
+    authored_declarations = _kernel_enclosing_declarations(original_statements,
+        Tuple{Symbol,Any}[(name, nothing) for name in formals])
     nested_specs = Dict{Symbol,Any}()
     local_types = Dict{Symbol,Any}()
     materialized = Tuple{Symbol,Any,Any}[]
@@ -2715,7 +2820,7 @@ function _kernel_plate_cell_spec(scalar_body, formals::Vector{Symbol},
     spec = _kernel_expand(
         scalar_graph_body, signature, nothing, mod;
         nested_specs = nested_specs, endpoint_cache = endpoint_cache,
-        branch_arm_specs = branch_arm_specs)
+        branch_arm_specs = branch_arm_specs, authored_declarations)
     (; spec, inferred)
 end
 
@@ -3087,8 +3192,16 @@ end
 # `UndefVarError: .* not defined`, so such recipes must take the closure path.
 function _is_broadcast_operator(sym::Symbol)
     s = String(sym)
-    length(s) >= 2 && s[1] === '.' && Base.isoperator(Symbol(s[2:end]))
+    length(s) >= 2 && s[1] === '.' && s[2] !== '.' &&
+        Base.isoperator(Symbol(s[2:end]))
 end
+
+# Julia's literal-power lowering is syntactic: a bare/resolved `^` and an
+# Int literal. Aliases, property-qualified calls, Bool and unsigned literals
+# stay ordinary calls, even when they resolve to the same function.
+_kernel_literal_power(callee, args) =
+    (callee === :^ || callee isa GlobalRef && callee.name === :^) &&
+    length(args) == 2 && args[2] isa Int
 
 # A recipe that is exactly a call of one of these Base functions (or of
 # `LinearAlgebra.dot`) over its ports stays a source operation rather than a
@@ -3331,6 +3444,11 @@ function _kernel_native_broadcasts(ex; in_dotted::Bool = false,
         return Expr(ex.head, Any[_kernel_native_broadcasts(arg; opaque) for arg in ex.args]...)
     end
     any(arg -> arg isa Expr && arg.head === :parameters, arguments) && return ex
+    if _kernel_literal_power(callee, arguments)
+        arguments = Any[callee, arguments[1],
+            Expr(:call, GlobalRef(Base, :Val), arguments[2])]
+        callee = GlobalRef(Base, :literal_pow)
+    end
     # Match Julia's fusion boundary: a non-dotted parent materializes its
     # dotted children; only a directly nested dotted call stays lazy.
     lazy = Expr(:call, GlobalRef(@__MODULE__, :_native_broadcasted), callee,
@@ -4917,7 +5035,11 @@ function _kernel_expand(block, signature_inputs = Tuple{Symbol,Any}[],
                         call_signature = nothing, mod::Union{Module,Nothing} = nothing;
                         nested_specs = Dict{Symbol,Any}(),
                         endpoint_cache = IdDict{Any,Dict{Any,KernelSpec}}(),
-                        branch_arm_specs = nothing)
+                        branch_arm_specs = nothing, authored_declarations = nothing)
+    if authored_declarations === nothing
+        original_statements = block isa Expr && block.head === :block ? block.args : Any[block]
+        authored_declarations = _kernel_enclosing_declarations(original_statements, signature_inputs)
+    end
     # Promote genuine RK `@node(expr)` markers into distinct schedulable recipe nodes
     # (identity-aware, collision-free, straight-line-only). A no-op — byte-identical —
     # for bodies with no `@node` (or only foreign `@node`).
@@ -4927,6 +5049,7 @@ function _kernel_expand(block, signature_inputs = Tuple{Symbol,Any}[],
     statements = _kernel_lift_plate_folds(_kernel_lift_plate_expressions(
         _kernel_normalize_return_expressions(raw_statements), mod), mod)
     declarations = _kernel_enclosing_declarations(statements, signature_inputs)
+    authored_types = Dict(name => T for (name, T) in authored_declarations if T !== nothing)
     enclosing_ports = Set{Symbol}(name for (name, _) in declarations)
     scalar_ports = _kernel_scalar_ports(declarations, mod)
     graph_var = _kernel_gensym(:kernel_graph)
@@ -5153,9 +5276,13 @@ function _kernel_expand(block, signature_inputs = Tuple{Symbol,Any}[],
     for name in port_order
         type_exprs = isempty(annotations[name]) ? Any[GlobalRef(Core, :Any)] :
                      annotations[name]
+        declaration = haskey(authored_types, name) ? Expr(:call,
+            GlobalRef(@__MODULE__, :_AuthoredDeclaration), authored_types[name],
+            QuoteNode(name in have_names ? :input : :local)) : nothing
         for type_expr in type_exprs
             push!(prelude, :($port_values_var[$(port_indices[name])] = $declare_ref(
-                $graph_var, $ports_var, $order_var, $(QuoteNode(name)), $type_expr)))
+                $graph_var, $ports_var, $order_var, $(QuoteNode(name)), $type_expr,
+                $declaration)))
         end
     end
     for name in have_names
@@ -5321,11 +5448,15 @@ function _kernel_call_signature_expr(positional, keywords)
     end
     signature_ref = GlobalRef(@__MODULE__, :_kernel_call_signature)
     val_ref = GlobalRef(Base, :Val)
+    types = Expr(:curly, GlobalRef(Core, :Tuple),
+        (argument.type_expr === nothing ? GlobalRef(Core, :Any) : argument.type_expr
+         for argument in arguments)...)
     :($signature_ref(
         $val_ref($(QuoteNode(positional_names))),
         $val_ref($(QuoteNode(keyword_names))),
         $val_ref($(QuoteNode(default_mask))),
         $(Expr(:tuple, providers...)),
+        $types,
     ))
 end
 
@@ -5464,9 +5595,11 @@ is required. Defaulted and keyword arguments remain exposed `have` ports; the
 signature adapter only fills their values before entering the same generated
 positional kernel. Variadic positional and keyword splats are not supported.
 
-Type annotations are optional metadata. Omitting them does not add dynamic
-dispatch to a prepared kernel: Julia specializes the generated function on the
-concrete operation and input types at the call site. An assignment creates one
+Explicit input annotations constrain arguments without converting them, and
+typed local assignments convert their values, as in Julia. Inferred graph
+types remain metadata. Omitting annotations does not add dynamic dispatch to a
+prepared kernel: Julia specializes the generated function on the concrete
+operation and input types at the call site. An assignment creates one
 recipe; tuple assignment creates a multi-output recipe, and assigning an output
 again creates an alternative producer. Declarations and producers may be
 forward-referenced: the complete named-port namespace is collected before
@@ -5554,8 +5687,11 @@ function _kernel_macro(ex, __module__)
             "pure kernels only."))
     end
     stateless_body = _kernel_expression_result_body(name, inputs, block, ex.head === :(=))
+    original_statements = block isa Expr && block.head === :block ? block.args : Any[block]
+    authored_declarations = _kernel_enclosing_declarations(original_statements, inputs)
     esc(Expr(:(=), name,
-             _kernel_expand(stateless_body, inputs, call_signature, __module__)))
+             _kernel_expand(stateless_body, inputs, call_signature, __module__;
+                            authored_declarations)))
 end
 
 """
@@ -6391,7 +6527,7 @@ function _kernel_clone_value_map!(graph::Graph, ports::Dict{Symbol,Value},
             # Nested inclusions carry graph-visible values which intentionally
             # are not public ports.  Preserve them by identity mapping rather
             # than assuming every recipe value can be recovered by name.
-            value!(graph, source.name, valtype(source))
+            value!(graph, source.name, valtype(source); declaration = source.declaration)
         end
     end
     mapped
@@ -6412,7 +6548,8 @@ end
 # The input checks of `source` (`InputCheck`), on the values `mapped` clones.
 function _kernel_clone_checks!(graph::Graph, mapped::Dict{ValueId,Value}, source::Graph)
     for c in source.checks
-        push!(graph.checks, InputCheck(mapped[c.input].id, c.f,
+        f = c.f isa _AuthoredCallCheck ? typeof(c.f)(Tuple(mapped[v.id] for v in c.f.body)) : c.f
+        push!(graph.checks, InputCheck(mapped[c.input].id, f,
             map(a -> a isa Value ? mapped[a.id] : a, c.args)))
     end
     graph
@@ -6507,8 +6644,20 @@ Base.@nospecializeinfer function _kernel_merge(
             end
         end
         for name in getfield(spec, :port_order)
-            haskey(ports, name) && continue
-            _kernel_declare!(graph, ports, order, name, valtype(spec_ports[name]))
+            if haskey(ports, name)
+                old = ports[name]
+                declaration = spec_ports[name].declaration
+                if declaration !== nothing && (old.declaration === nothing ||
+                   declaration.role === :local && old.declaration.role === :input &&
+                   declaration.type === old.declaration.type)
+                    replacement = Value{valtype(old)}(old.id, old.name, spec_ports[name].declaration)
+                    ports[name] = replacement
+                    graph.values[old.id] = replacement
+                end
+                continue
+            end
+            _kernel_declare!(graph, ports, order, name, valtype(spec_ports[name]),
+                             spec_ports[name].declaration)
         end
     end
     values = Dict{ValueId,Value}[]
@@ -6602,7 +6751,7 @@ Base.@nospecializeinfer function rename(@nospecialize(spec::KernelSpec),
     new_order = Symbol[]
     for name in order
         _kernel_declare!(graph, new_ports, new_order, port_name(name),
-                         valtype(ports[name]))
+                         valtype(ports[name]), ports[name].declaration)
     end
     values = _kernel_clone_value_map!(graph, new_ports, spec, port_name)
     _kernel_clone_aliases!(graph, values, spec)
@@ -6616,9 +6765,9 @@ Base.@nospecializeinfer function rename(@nospecialize(spec::KernelSpec),
 end
 
 _kernel_rename_signature(::Nothing, port_name) = nothing
-_kernel_rename_signature(signature::_KernelCallSignature{P,K,M}, port_name) where {P,K,M} =
+_kernel_rename_signature(signature::_KernelCallSignature{P,K,M,T}, port_name) where {P,K,M,T} =
     _kernel_call_signature(Val(map(port_name, P)), Val(map(port_name, K)), Val(M),
-                           signature.defaults)
+                           signature.defaults, T)
 # An endpoint signature names owner ports, or holds a caller's values once
 # retargeted; only names are renamed.
 function _kernel_rename_signature(::_KernelEndpointCallSignature{I,E}, port_name) where {I,E}

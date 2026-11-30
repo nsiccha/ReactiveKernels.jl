@@ -56,7 +56,7 @@ function _cell_factor_typed_inputs(p::Plan)
         _add_recipe!(h, inputs, r.outputs, r.op, r.cost, r.cse_key, r.effectful, r.source)
     end
     for (id, v) in typed
-        h.values[id] = v.id == id ? v : Value{valtype(v)}(id, v.name)
+        h.values[id] = v.id == id ? v : Value{valtype(v)}(id, v.name, v.declaration)
     end
     plan(h; have = p.have, want = p.want)
 end

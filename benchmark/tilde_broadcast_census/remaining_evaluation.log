@@ -1,0 +1,282 @@
+
+[kb-run-compact] pid=1959536 pgid=1959536 argv=kb-acquire-compute-token --here=cache --fast 600 --memory 4 --why Evaluate\ the\ remaining\ 37\ forms\ accepted\ by\ the\ baseline\ RKPPL\ lowering -- julia --startup-file=no --project=/home/niko/scratch/kb-agent-tmp/ReactiveKerne-4c57a21ea2/claude-1000/-home-niko--local-state-kb-agents-worktrees-ReactiveKernels-wren-tilde-broadcast/2ef537e0-02b3-4d46-80c4-5a429e393c07/scratchpad/env benchmark/tilde_broadcast_census/probes.jl started=2026-11-30T13:16:11Z log=/home/niko/scratch/kb-agent-tmp/ReactiveKerne-4c57a21ea2/kb-run-compact.lG2yEA
+fast lane: work_budget=600s, verified external compile-lock wait_budget=3600s, own-image compile_finish=600s, wall_limit=4800s (token and memory stay reserved; unknown waits consume work time; a run writing its own package image when the work budget runs out may finish it, rule v126; TERM at the exhausted bound, KILL 10s later; a work overrun and an exhausted wait allowance each print their own status line)
+queue position: 0 waiter(s) ahead of you
+pool: held=4/32 longest=tok3/5m11s mem_avail_kb=62071540 next_grant_floor_kb=16700859 pricing=window=4810s,drop_kb=54863136 load=37.75/40.41/38.69 cpus=32 cores=16 runnable=40.15/40.06/43.29 cpu=saturated grants_last_hour=61 last_grant=36s bound=none
+MEM_OK mem_avail_kb=61771400 floor_kb=16700859 holders=10 reserve_kb=1024000 pricing=window=4810s,drop_kb=54863136
+TOKEN_ACQUIRED tok5 (express)
+HOST_LOAD at=grant load=37.75/40.41/38.69 cpus=32 cores=16 holders=13 (a token reserves no CPU: compare timings only at similar load)
+MEM_CAP figure=4GiB kill_at=5.00GiB throttle_at=4.50GiB (the tree gets TERM when its anonymous memory reaches the figure, exit 82 with MEM_CAP_STOP; file cache is reclaimed from throttle_at, so a large file write is slowed, not killed)
+CPU_CAP cpus=1 (fast lane; the run gets at most 1 CPU of time however many threads it starts; thread pools: OPENBLAS_NUM_THREADS=1 (lane), OMP_NUM_THREADS=1 (lane), PJRT_NPROC=1 (lane))
+RKPPL 0.1.287 at /home/niko/.julia/packages/ReactiveKernelsPPL/3bG6a
+RK    0.1.441 at /home/niko/.julia/packages/ReactiveKernels/hmSqp
+Julia 1.10.12
+
+### A04 | begin ; x[1:3] .~ Normal(mvec, s) ; end
+    julia: MethodError: Normal(::Vector, ::Float64)
+    ACCEPTED coords=3 names=[Symbol("x.1"), Symbol("x.2"), Symbol("x.3")]
+    values=(x = [0.47, -0.040000000000000036, 0.81],)
+    VALUES A04 (x = [0.47, -0.040000000000000036, 0.81],)
+    prior=-5.951082141293854 likelihood=0.0 total=-5.951082141293854
+    ref[per-element mean] = -5.951082141293854   <== MATCH
+
+### A05 | begin ; x[1:3] .~ Normal(m, svec) ; end
+    julia: MethodError: Normal(::Float64, ::Vector)
+    ACCEPTED coords=3 names=[Symbol("x.1"), Symbol("x.2"), Symbol("x.3")]
+    values=(x = [0.47, -0.040000000000000036, 0.81],)
+    VALUES A05 (x = [0.47, -0.040000000000000036, 0.81],)
+    prior=-3.613881147925281 likelihood=0.0 total=-3.613881147925281
+    ref[per-element scale] = -3.613881147925281   <== MATCH
+
+### A08 | begin ; d = mvec .* 2 ; x[1:3] .~ Normal(d, s) ; end
+    julia: MethodError: Normal(::Vector, ::Float64)
+    ACCEPTED coords=3 names=[Symbol("x.1"), Symbol("x.2"), Symbol("x.3")]
+    values=(x = [0.47, -0.040000000000000036, 0.81],)
+    VALUES A08 (x = [0.47, -0.040000000000000036, 0.81],)
+    prior=-10.456082141293855 likelihood=0.0 total=-10.456082141293855
+    ref[per-element mean 2mvec] = -10.456082141293853   <== MATCH
+
+### A08c | begin ; x[1:3] .~ Normal(mvec .* 2, s) ; end
+    julia: MethodError: Normal(::Vector, ::Float64)
+    ACCEPTED coords=3 names=[Symbol("x.1"), Symbol("x.2"), Symbol("x.3")]
+    values=(x = [0.47, -0.040000000000000036, 0.81],)
+    VALUES A08c (x = [0.47, -0.040000000000000036, 0.81],)
+    prior=-10.456082141293855 likelihood=0.0 total=-10.456082141293855
+    ref[per-element mean 2mvec] = -10.456082141293853   <== MATCH
+
+### A13 | begin ; z ~ Normal(zeros(3), 1) ; end
+    julia: MethodError: Normal(::Vector, ::Int)
+    ACCEPTED at lowering, FAILED at build/evaluation ArgumentError: ArgumentError: kernel port :z_location has type Vector{Float64}; cannot redeclare it as Float64
+
+### A21 | begin ; x[1:3] .~ truncated(Normal(mvec, s), 0, Inf) ; end
+    julia: MethodError: Normal(::Vector, ::Float64)
+    ACCEPTED coords=3 names=[Symbol("x.1"), Symbol("x.2"), Symbol("x.3")]
+    values=(x = [1.5999941932173602, 0.9607894391523232, 2.2479079866764717],)
+    VALUES A21 (x = [1.5999941932173602, 0.9607894391523232, 2.2479079866764717],)
+    prior=-3.76863431680814 likelihood=0.0 total=-3.76863431680814
+    ref[per-element truncated] = -3.768634316808139   <== MATCH
+
+### A22 | begin ; x[1:3] .~ truncated.(Normal(mvec, s), 0, Inf) ; end
+    julia: MethodError: Normal(::Vector, ::Float64)
+    ACCEPTED coords=3 names=[Symbol("x.1"), Symbol("x.2"), Symbol("x.3")]
+    values=(x = [1.5999941932173602, 0.9607894391523232, 2.2479079866764717],)
+    VALUES A22 (x = [1.5999941932173602, 0.9607894391523232, 2.2479079866764717],)
+    prior=-3.76863431680814 likelihood=0.0 total=-3.76863431680814
+    ref[per-element truncated] = -3.768634316808139   <== MATCH
+
+### A24b | begin ; x[1:3] .~ Exponential(svec) ; end
+    julia: MethodError: Exponential(::Vector)
+    ACCEPTED coords=3 names=[Symbol("x.1"), Symbol("x.2"), Symbol("x.3")]
+    values=(x = [1.5999941932173602, 0.9607894391523232, 2.2479079866764717],)
+    VALUES A24b (x = [1.5999941932173602, 0.9607894391523232, 2.2479079866764717],)
+    prior=-5.368286533295899 likelihood=0.0 total=-5.368286533295899
+    ref[per-element scale] = -5.368286533295899   <== MATCH
+
+### A25b | begin ; x[1:3] .~ Cauchy(mvec, s) ; end
+    julia: MethodError: Cauchy(::Vector, ::Float64)
+    ACCEPTED coords=3 names=[Symbol("x.1"), Symbol("x.2"), Symbol("x.3")]
+    values=(x = [0.47, -0.040000000000000036, 0.81],)
+    VALUES A25b (x = [0.47, -0.040000000000000036, 0.81],)
+    prior=-7.04266272033512 likelihood=0.0 total=-7.04266272033512
+    ref[per-element location] = -7.042662720335121   <== MATCH
+
+### A26b | begin ; B[1:2, 1:3] .~ Normal(MM, s) ; end
+    julia: MethodError: Normal(::Matrix, ::Float64)
+    ACCEPTED coords=6 names=[Symbol("B.1.1"), Symbol("B.2.1"), Symbol("B.1.2"), Symbol("B.2.2"), Symbol("B.1.3"), Symbol("B.2.3")]
+    values=(B = [0.47 0.81 1.1500000000000001; -0.040000000000000036 -0.38000000000000006 -0.72],)
+    VALUES A26b (B = [0.47 0.81 1.1500000000000001; -0.040000000000000036 -0.38000000000000006 -0.72],)
+    prior=-11.18675178258771 likelihood=0.0 total=-11.18675178258771
+    ref[per-entry mean] = -11.186751782587708   <== MATCH
+
+### A30b | begin ; w ~ Dirichlet([1.0, 1.0, 1.0]) ; k[1:3] .~ Categorical.(w) ; end
+    julia: MethodError: Categorical(::Float64)
+    ACCEPTED coords=2 names=[Symbol("w.1"), Symbol("w.2"), :k]
+    values=(w = [0.7619041035375628, 0.11666730667700398, 0.12142858978543326], k = [1, 3, 2])
+    VALUES A30b (w = [0.7619041035375628, 0.11666730667700398, 0.12142858978543326], k = [1, 3, 2])
+    prior=-3.835645253788905 likelihood=0.0 total=-3.835645253788905
+
+### E01 | begin ; eachrow(B[1:2, 1:3]) .~ MvNormal(mu3, S3) ; end
+    julia: valid: one MvNormal, shared by every row
+    ACCEPTED coords=6 names=[Symbol("B.1.1"), Symbol("B.2.1"), Symbol("B.1.2"), Symbol("B.2.2"), Symbol("B.1.3"), Symbol("B.2.3")]
+    values=(B = [0.47 0.81 1.1500000000000001; -0.040000000000000036 -0.38000000000000006 -0.72],)
+    VALUES E01 (B = [0.47 0.81 1.1500000000000001; -0.040000000000000036 -0.38000000000000006 -0.72],)
+    prior=-7.471843979212084 likelihood=0.0 total=-7.471843979212084
+    ref[shared] = -7.471843979212084   <== MATCH
+
+### E03 | begin ; eachrow(B[1:2, 1:3]) .~ MvNormal.(Ref(mu3), Ref(S3)) ; end
+    julia: valid: shared
+    ACCEPTED coords=6 names=[Symbol("B.1.1"), Symbol("B.2.1"), Symbol("B.1.2"), Symbol("B.2.2"), Symbol("B.1.3"), Symbol("B.2.3")]
+    values=(B = [0.47 0.81 1.1500000000000001; -0.040000000000000036 -0.38000000000000006 -0.72],)
+    VALUES E03 (B = [0.47 0.81 1.1500000000000001; -0.040000000000000036 -0.38000000000000006 -0.72],)
+    prior=-7.471843979212084 likelihood=0.0 total=-7.471843979212084
+    ref[shared] = -7.471843979212084   <== MATCH
+
+### E12c | begin ; eachcol(P[1:3, 1:2]) .~ Dirichlet(alpha) ; end
+    julia: valid: one Dirichlet, shared by every column
+    ACCEPTED coords=4 names=[Symbol("P.1.1"), Symbol("P.2.1"), Symbol("P.1.2"), Symbol("P.2.2")]
+    values=(P = [0.7619041035375628 0.8180433979506214; 0.11666730667700398 0.07389747019096113; 0.12142858978543326 0.10805913185841744],)
+    VALUES E12c (P = [0.7619041035375628 0.8180433979506214; 0.11666730667700398 0.07389747019096113; 0.12142858978543326 0.10805913185841744],)
+    prior=-1.771220800837849 likelihood=0.0 total=-1.771220800837849
+
+### E12d | begin ; eachcol(P[1:3, 1:2]) .~ Dirichlet.(Ref(alpha)) ; end
+    julia: valid: shared
+    ACCEPTED coords=4 names=[Symbol("P.1.1"), Symbol("P.2.1"), Symbol("P.1.2"), Symbol("P.2.2")]
+    values=(P = [0.7619041035375628 0.8180433979506214; 0.11666730667700398 0.07389747019096113; 0.12142858978543326 0.10805913185841744],)
+    VALUES E12d (P = [0.7619041035375628 0.8180433979506214; 0.11666730667700398 0.07389747019096113; 0.12142858978543326 0.10805913185841744],)
+    prior=-1.771220800837849 likelihood=0.0 total=-1.771220800837849
+    same total as E12c? true (-1.771220800837849)
+
+### E13 | begin ; c ~ Ordered(Normal(0, 1), 3) ; end
+    julia: RKPPL's own constructor (no Distributions.jl counterpart)
+    ACCEPTED coords=3 names=[Symbol("c.1"), Symbol("c.2"), Symbol("c.3")]
+    values=(c = [0.47, 1.4307894391523233, 3.678697425828795],)
+    VALUES E13 (c = [0.47, 1.4307894391523233, 3.678697425828795],)
+    prior=-10.657252184608629 likelihood=0.0 total=-10.657252184608629
+
+### E13b | begin ; eachrow(C[1:2, 1:3]) .~ Ordered(Normal(0, 1), 3) ; end
+    julia: RKPPL's own constructor
+    ACCEPTED coords=6 names=[Symbol("C.1.1"), Symbol("C.2.1"), Symbol("C.1.2"), Symbol("C.2.2"), Symbol("C.1.3"), Symbol("C.2.3")]
+    values=(C = [0.47 2.7179079866764715 5.876100896366239; -0.040000000000000036 0.6438614092123558 1.1306136651723275],)
+    VALUES E13b (C = [0.47 2.7179079866764715 5.876100896366239; -0.040000000000000036 0.6438614092123558 1.1306136651723275],)
+    prior=-27.429096370459632 likelihood=0.0 total=-27.429096370459632
+
+### E13c | begin ; eachrow(C[1:2, 1:3]) .~ Ordered.(Normal(0, 1), 3) ; end
+    julia: RKPPL's own constructor: over numbers a dotted call is the same call
+    ACCEPTED coords=6 names=[Symbol("C.1.1"), Symbol("C.2.1"), Symbol("C.1.2"), Symbol("C.2.2"), Symbol("C.1.3"), Symbol("C.2.3")]
+    values=(C = [0.47 2.7179079866764715 5.876100896366239; -0.040000000000000036 0.6438614092123558 1.1306136651723275],)
+    VALUES E13c (C = [0.47 2.7179079866764715 5.876100896366239; -0.040000000000000036 0.6438614092123558 1.1306136651723275],)
+    prior=-27.429096370459632 likelihood=0.0 total=-27.429096370459632
+    same total as E13b? true (-27.429096370459632)
+
+### E14 | begin ; sx ~ Dirichlet([1.0, 1.0, 1.0]) ; eachrow(hcat(c1, c2, c3)) .~ Multinomial.(5, Ref(sx)) ; end
+    julia: valid: one Multinomial per row
+    ACCEPTED coords=2 names=[Symbol("sx.1"), Symbol("sx.2")]
+    values=(sx = [0.7619041035375628, 0.11666730667700398, 0.12142858978543326],)
+    VALUES E14 (sx = [0.7619041035375628, 0.11666730667700398, 0.12142858978543326],)
+    prior=0.6931471805599453 likelihood=-10.396488863877458 total=-9.703341683317513
+
+### F12e | begin ; t ~ Normal(0, 1) ; @plate for i = eachindex(yy) ; yy[i] .~ Normal(mm[i] .+ t, s) ; end ; end
+    julia: MethodError: Normal(::Vector, ::Float64)
+    ACCEPTED coords=1 names=[:t]
+    values=(t = 0.47,)
+    VALUES F12e (t = 0.47,)
+    prior=-1.0293885332046726 likelihood=-7.158094641293854 total=-8.187483174498526
+    ref[one mean per entry] = -8.187483174498526   <== MATCH
+
+### F13b | begin ; @plate for i = eachindex(mm) ; v[i] .~ Normal(mm[i], s) ; end ; end
+    julia: MethodError: Normal(::Vector, ::Float64)
+    ACCEPTED at lowering, FAILED at build/evaluation MethodError: MethodError: no method matching -(::Float64, ::Vector{Float64}) For element-wise subtraction, use broadcasting with dot syntax: scalar .- array Closest candidates are: -(::Real, !Matched::Complex{Bool}) @ Base complex.jl:321 -(::Number, !Matched::LinearAlgebra.UniformScaling) @ LinearAlgebra ~/.local/share/kb-julia/julia-1.10.12-kb11/share/julia/stdlib/v1.10/LinearAlgebra/src/uniformscaling.jl:147 -(::Number, !Matched::Missing) @ Base missing.jl:124 ... 
+
+### F13c | begin ; @plate for i = eachindex(mm) ; v[i] ~ Normal(mm[i], s) ; end ; end
+    julia: MethodError: Normal(::Vector, ::Float64)
+    ACCEPTED at lowering, FAILED at build/evaluation MethodError: MethodError: no method matching -(::Float64, ::Vector{Float64}) For element-wise subtraction, use broadcasting with dot syntax: scalar .- array Closest candidates are: -(::Real, !Matched::Complex{Bool}) @ Base complex.jl:321 -(::Number, !Matched::LinearAlgebra.UniformScaling) @ LinearAlgebra ~/.local/share/kb-julia/julia-1.10.12-kb11/share/julia/stdlib/v1.10/LinearAlgebra/src/uniformscaling.jl:147 -(::Number, !Matched::Missing) @ Base missing.jl:124 ... 
+
+### F13d | begin ; @plate for i = eachindex(mm) ; v[i] ~ Normal.(mm[i], s) ; end ; end
+    julia: invalid: the right-hand side is a Vector{Normal}
+    ACCEPTED at lowering, FAILED at build/evaluation MethodError: MethodError: no method matching -(::Float64, ::Vector{Float64}) For element-wise subtraction, use broadcasting with dot syntax: scalar .- array Closest candidates are: -(::Real, !Matched::Complex{Bool}) @ Base complex.jl:321 -(::Number, !Matched::LinearAlgebra.UniformScaling) @ LinearAlgebra ~/.local/share/kb-julia/julia-1.10.12-kb11/share/julia/stdlib/v1.10/LinearAlgebra/src/uniformscaling.jl:147 -(::Number, !Matched::Missing) @ Base missing.jl:124 ... 
+
+### F14c | begin ; @plate for i = 1:2 ; z[i] ~ Normal(zeros(4), 1) ; end ; end
+    julia: MethodError: Normal(::Vector, ::Int) (the standing point's disapproved form)
+    ACCEPTED at lowering, FAILED at build/evaluation DimensionMismatch: DimensionMismatch: arrays could not be broadcast to a common size; got a dimension with lengths 2 and 4
+
+### G01 | begin ; phi ~ Normal(0, 1) ; @scan begin ; u[1] ~ Normal(0, 1) ; for t = 2:T ; eps ~ Normal(0, 1) ; u[t] = phi * u[t - 1] + eps ; end ; end ; y .~ Normal.(u, s) ; end
+    julia: valid
+    ACCEPTED coords=4 names=[:phi, Symbol("_ppl_scan_z_u.1"), Symbol("_ppl_scan_z_u.2"), Symbol("_ppl_scan_z_u.3")]
+    values=(phi = 0.47, _ppl_scan_z_u = [-0.040000000000000036, 0.81, -0.38000000000000006])
+    VALUES G01 (phi = 0.47, _ppl_scan_z_u = [-0.040000000000000036, 0.81, -0.38000000000000006])
+    prior=-4.1872541328186905 likelihood=-4.951621495605854 total=-9.138875628424545
+
+### H01 | begin ; a ~ Normal(0, 1) ; y .~ LogDensity.(normal_lpdf, a) ; end
+    julia: valid: shared
+    ACCEPTED coords=1 names=[:a]
+    values=(a = 0.47,)
+    VALUES H01 (a = 0.47,)
+    prior=-1.0293885332046726 likelihood=-3.2041655996140177 total=-4.23355413281869
+    ref[shared] = -4.23355413281869   <== MATCH
+
+### H02 | begin ; a ~ Normal(0, 1) ; y .~ LogDensity(normal_lpdf, a) ; end
+    julia: valid if the object broadcasts as a scalar: shared
+    ACCEPTED coords=1 names=[:a]
+    values=(a = 0.47,)
+    VALUES H02 (a = 0.47,)
+    prior=-1.0293885332046726 likelihood=-3.2041655996140177 total=-4.23355413281869
+    ref[shared] = -4.23355413281869   <== MATCH
+
+### H04 | begin ; a ~ Normal(0, 1) ; y .~ MyNormal(a, s) ; end
+    julia: valid if the object broadcasts as a scalar: shared
+    ACCEPTED coords=1 names=[:a]
+    values=(a = 0.47,)
+    VALUES H04 (a = 0.47,)
+    prior=-1.0293885332046726 likelihood=-4.948094641293854 total=-5.977483174498526
+    ref[shared] = -5.977483174498526   <== MATCH
+
+### H05 | begin ; a ~ Normal(0, 1) ; y .~ MyNormal.(a, s) ; end
+    julia: valid: shared
+    ACCEPTED coords=1 names=[:a]
+    values=(a = 0.47,)
+    VALUES H05 (a = 0.47,)
+    prior=-1.0293885332046726 likelihood=-4.948094641293854 total=-5.977483174498526
+    ref[shared] = -5.977483174498526   <== MATCH
+
+### H06 | begin ; a ~ Normal(0, 1) ; y .~ MyNormal(mvec .+ a, s) ; end
+    julia: one object holding the whole vector; each y[i] then scored against a vector mean
+    ACCEPTED at lowering, FAILED at build/evaluation MethodError: MethodError: no method matching -(::Float64, ::Vector{Float64}) For element-wise subtraction, use broadcasting with dot syntax: scalar .- array Closest candidates are: -(::Real, !Matched::Complex{Bool}) @ Base complex.jl:321 -(::Number, !Matched::LinearAlgebra.UniformScaling) @ LinearAlgebra ~/.local/share/kb-julia/julia-1.10.12-kb11/share/julia/stdlib/v1.10/LinearAlgebra/src/uniformscaling.jl:147 -(::Number, !Matched::Missing) @ Base missing.jl:124 ... 
+
+### X01 | begin ; x[1:3] .~ Normal(zeros(3), s) ; end
+    julia: MethodError: Normal(::Vector, ::Float64)
+    ACCEPTED coords=3 names=[Symbol("x.1"), Symbol("x.2"), Symbol("x.3")]
+    values=(x = [0.47, -0.040000000000000036, 0.81],)
+    VALUES X01 (x = [0.47, -0.040000000000000036, 0.81],)
+    prior=-4.9460821412938545 likelihood=0.0 total=-4.9460821412938545
+    ref[per-element mean 0] = -4.946082141293854   <== MATCH
+
+### X02 | begin ; x[1:3] .~ Normal(vecfun(s), s) ; end
+    julia: MethodError: Normal(::Vector, ::Float64) (the mean is a function's vector result)
+    ACCEPTED at lowering, FAILED at build/evaluation UndefVarError: UndefVarError: `vecfun` not defined
+
+### X03 | begin ; x[1:3] .~ truncated(Normal(0, s), lo, Inf) ; end
+    julia: MethodError: truncated(::Normal, ::Vector, ::Float64)
+    ACCEPTED coords=3 names=[Symbol("x.1"), Symbol("x.2"), Symbol("x.3")]
+    values=(x = [0.5999941932173602, -1.039210560847677, -0.7520920133235283],)
+    VALUES X03 (x = [0.5999941932173602, -1.039210560847677, -0.7520920133235283],)
+    prior=-4.476112743641631 likelihood=0.0 total=-4.476112743641631
+    ref[per-element lower bound] = -4.476112743641629   <== MATCH
+
+### X07 | begin ; z[1:3] .~ Normal.(0, 1) ; @plate for i = eachindex(y) ; y[i] ~ Normal(z, s) ; end ; end
+    julia: MethodError: Normal(::Vector, ::Float64)
+    ACCEPTED coords=3 names=[Symbol("z.1"), Symbol("z.2"), Symbol("z.3")]
+    values=(z = [0.47, -0.040000000000000036, 0.81],)
+    VALUES X07 (z = [0.47, -0.040000000000000036, 0.81],)
+    prior=-3.196115599614018 likelihood=-5.021832141293855 total=-8.217947740907873
+    ref[per-index mean z[i]] = -8.217947740907873   <== MATCH
+
+### X09c | begin ; @plate for k = levels(g) ; c[k] ~ Normal(v2, s) ; end ; y .~ Normal.(c[g], s) ; end
+    julia: MethodError: Normal(::Vector, ::Float64)
+    ACCEPTED coords=2 names=[Symbol("c.1"), Symbol("c.2")]
+    values=(c = [0.47, -0.040000000000000036],)
+    VALUES X09c (c = [0.47, -0.040000000000000036],)
+    prior=-3.739483927529236 likelihood=-4.933432141293855 total=-8.67291606882309
+    ref[per-level mean] = -8.67291606882309   <== MATCH
+
+### X10 | begin ; a ~ Normal(0, 1) ; y ~ MyNormal.(mvec .+ a, s) ; end
+    julia: MethodError: no logpdf of a Vector of objects
+    ACCEPTED coords=1 names=[:a]
+    values=(a = 0.47,)
+    VALUES X10 (a = 0.47,)
+    prior=-1.0293885332046726 likelihood=-7.158094641293854 total=-8.187483174498526
+    ref[per-element mean] = -8.187483174498526   <== MATCH
+
+### J03 | begin ; t ~ Normal(0, 1) ; m1 = mu1 .+ t ; L_scales[1:2] .~ Exponential.(1.0) ; L_L_corr ~ LKJCholesky(2, 2.0) ; L = L_scales .* L_L_corr ; [y1, y2] ~ MvNormalCholesky([m1, mu2], L) ; end
+    julia: as J01: MethodError, an MvNormal's mean is a vector of numbers
+    ACCEPTED coords=4 names=[:t, Symbol("L_scales.1"), Symbol("L_scales.2"), Symbol("L_L_corr.1")]
+    values=(t = 0.47, L_scales = [0.9607894391523232, 2.2479079866764717], L_L_corr = [1.0 0.0; -0.36270746757805117 0.9319030491221267])
+    VALUES J03 (t = 0.47, L_scales = [0.9607894391523232, 2.2479079866764717], L_L_corr = [1.0 0.0; -0.36270746757805117 0.9319030491221267])
+    prior=-4.666821019994345 likelihood=-8.71518283686056 total=-13.382003856854904
+
+RAN 37 of 219 cases
+
+DONE 219 cases defined
+HOST_LOAD at=release load=43.12/41.66/39.35 held=126s
+MEM_PEAK anon=0.72GiB total=0.76GiB figure=4.00GiB (anon: the highest anonymous memory read, every 1s, so a last burst can be missed, and what --memory compares; total: the kernel's peak, with file cache it can reclaim)
+FAST_ACCOUNTING elapsed=125.62s work=125.62s lock_wait=0.00s wait_budget=3600s observations=63 failed=0
+[kb-run-compact] exit=0 elapsed=128s ended=2026-11-30T13:18:19Z log=/home/niko/scratch/kb-agent-tmp/ReactiveKerne-4c57a21ea2/kb-run-compact.lG2yEA
