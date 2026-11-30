@@ -129,6 +129,50 @@ for path in optimized:
     print("bit counts: %s compiles each of the 20 scalar functions to one call of its LLVM intrinsic"
           % path.name.removesuffix("-bit-counts-optimized.ll"))
 PYCODE
+# Vectors of i1. llvm.experimental.cttz.elts, the bitcasts between such a
+# vector and an integer or bytes, and the vector sext and trunc of i1 must
+# print what LLVM's own code for the module prints. The driver also checks
+# every result against the language reference and exits 1 on a difference.
+"$cbe" "$source_root/cbe_bool_vectors.ll" -o "$output/bool-vectors.c"
+"$reference_clang" -O2 -c "$source_root/cbe_bool_vectors.ll" -o "$output/bool-vectors-reference.o" \
+  > "$output/bool-vectors-reference-build.log" 2>&1
+"$reference_clang" -std=c17 -O2 "$source_root/cbe_bool_vectors_driver.c" \
+  "$output/bool-vectors-reference.o" -o "$output/bool-vectors-reference" \
+  >> "$output/bool-vectors-reference-build.log" 2>&1
+"$output/bool-vectors-reference" > "$output/bool-vectors-reference.out"
+for cc in "${compilers[@]}"; do
+  for standard in c17 c23; do
+    name="$(basename -- "$cc")-$standard-bool-vectors"
+    "$cc" "-std=$standard" -O2 -Werror=attributes "$output/bool-vectors.c" \
+      "$source_root/cbe_bool_vectors_driver.c" -o "$output/$name" > "$output/$name-build.log" 2>&1
+    "$output/$name" > "$output/$name.out" 2> "$output/$name.err"
+    cmp "$output/bool-vectors-reference.out" "$output/$name.out" || {
+      echo "$name: output differs from the LLVM reference" >&2; exit 1; }
+    printf '%s: PASS, output equals the LLVM reference\n' "$name"
+  done
+done
+# Scalable vectors of i1 must be diagnosed, not exported.
+python3 - "$cbe" "$source_root" "$output" <<'PYCODE'
+from pathlib import Path
+import subprocess
+import sys
+cbe, source_root, output = sys.argv[1:]
+for module, details in (
+    ("cbe_unsupported_cttz_elts.ll",
+     (b"llvm.experimental.cttz.elts of a scalable vector is not supported",
+      b"in function unsupported_cttz_elts")),
+    ("cbe_unsupported_bool_bitcast.ll",
+     (b"a bitcast of a scalable vector is not supported",
+      b"in function unsupported_bool_bitcast"))):
+    stem = Path(module).stem
+    result = subprocess.run([cbe, str(Path(source_root) / module), "-o", str(Path(output) / (stem + ".c"))],
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    (Path(output) / (stem + ".log")).write_bytes(result.stdout)
+    assert result.returncode > 0, (module, result.returncode, result.stdout.decode())
+    for detail in details:
+        assert detail in result.stdout, (module, result.stdout.decode())
+    print("%s: diagnosed export failure (exit %d)" % (stem, result.returncode))
+PYCODE
 # A freeze the exporter cannot lower must be diagnosed, in release builds too,
 # without an unexplained trap.
 python3 - "$cbe" "$source_root/cbe_unsupported_freeze.ll" "$output" <<'PYCODE'
