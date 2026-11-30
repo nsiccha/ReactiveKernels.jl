@@ -243,10 +243,12 @@ end
 _cell_ad_values(shared, u) = _refresh_cell_shared!(shared, u)
 _cell_ad_values(shared, p::CellPullback) = _cell_shared_values(shared)
 
-struct CellAccumulator{P,Q,S}
-    prepared::P
-    query::Q
-    local_shadow::S
+# Mutable, so an accumulation crosses `invokelatest` as a reference rather
+# than a copy of its prepared operator and query (`CellFactorAD`).
+mutable struct CellAccumulator{P,Q,S}
+    const prepared::P
+    const query::Q
+    const local_shadow::S
 end
 
 """

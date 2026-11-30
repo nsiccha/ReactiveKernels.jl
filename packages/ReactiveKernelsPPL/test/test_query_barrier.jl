@@ -52,6 +52,16 @@ _public_cell_density(q, u, cell) = q(u, cell)
 _query_gradient(q, g, u) = _measure(() -> sampler_value_and_gradient!(q, g, u))
 _cell_gradient(s, g, u, cell) = _measure(() -> cell_value_and_gradient!(s, g, u, cell))
 _query_ad_gradient(q, g, u) = _measure(() -> ad_value_and_gradient!(q, g, u))
+_factor_gradient(op, g, args::Vararg{Any,N}) where {N} =
+    _measure(() -> ad_value_and_gradient!(op, g, args...))
+
+# A cell whose observation reads one gathered sum: one factor term per row.
+_barrier_factor = @rkppl begin
+    z[1:n] .~ Normal.(0, 1)
+    @plate for i in eachindex(y)
+        y[i] ~ Normal(sum(exp.(z[rows[i]])), 1)
+    end
+end
 
 @testset "query barrier allocates nothing of its own" begin
     for (plan, observation) in _barrier_cases()
@@ -94,4 +104,49 @@ _query_ad_gradient(q, g, u) = _measure(() -> ad_value_and_gradient!(q, g, u))
               Base.invokelatest(_direct_density, cq.kernel, u, 2) + 16
         @test _cell_gradient(cs, g, u, 2) == Base.invokelatest(_direct_gradient, cs.ad, g, u, 2)
     end
+end
+
+# Cell-factor queries and operators cross the same barrier (todo 0axsu1l). They
+# were immutable, so each call copied the query or operator, and the prepared
+# kernel inside it, into boxes: about 2.5 KB per value query and 5.5 KB per
+# gradient of a small observed-scan term (tens of KB for BRM's terms). They are
+# mutable now, and the operator's verb is specialized, so a call allocates what
+# its prepared kernel or operator allocates, plus the result box.
+@testset "cell factor queries and operators allocate nothing of their own" begin
+    rows = [[1, 3], [2], [3, 4, 1]]
+    plan = _barrier_factor(; n = 4, rows) | (; y = [0.3, -0.2, 1.1])
+    built = build_kernel(plan)
+    n = built.layout.total
+    u = [0.1 * sin(k) for k in 1:n]
+    f = prepare_cell_factors(built, plan, :y; locality = :error)
+    @test length(cell_reductions(f)) == 1
+    term = prepare_cell_factor_query(f, 1)
+    outer = prepare_cell_factor_query(f, :outer)
+    cell = 3
+    sums = [sum(term(u, cell, t) for t in eachindex(rows[cell]))]
+    @test outer(u, sums, cell) ≈ -(log(2pi)) / 2 - (1.1 - sum(exp.(u[rows[cell]])))^2 / 2
+    @test _query_density(term, u, cell, 2) <=
+          Base.invokelatest(_direct_density, term.residual, u, cell, 2) + 16
+    @test _query_density(outer, u, sums, cell) <=
+          Base.invokelatest(_direct_density, outer.residual, u, sums, cell) + 16
+
+    term_reads = Base.invokelatest(partition_footprint_kernel(term.kernel), u, cell, 2).unconstrained
+    op = prepare_cell_factor_ad(prepare_ad, f, 1, u, term_reads, _BARRIER_BACKEND)
+    g = zeros(length(term_reads))
+    active = u[term_reads]
+    value, gradient = ad_value_and_gradient!(op, g, u, active, term_reads, cell, 2)
+    @test value ≈ exp(u[rows[cell][2]])
+    @test gradient ≈ [exp(u[rows[cell][2]])]
+    @test _factor_gradient(op, g, u, active, term_reads, cell, 2) <=
+          Base.invokelatest(_direct_gradient, op.prepared, g, u, active, op.slots, cell, 2) + 32
+
+    outer_reads = Base.invokelatest(partition_footprint_kernel(outer.kernel), u, sums, cell).unconstrained
+    outer_op = prepare_cell_factor_ad(prepare_ad, f, :outer, u, outer_reads, _BARRIER_BACKEND)
+    outer_g = (zeros(1), zeros(length(outer_reads)))
+    outer_active = u[outer_reads]
+    # The outer's gradient destination is a `(sums, coordinates)` tuple, which
+    # the barrier boxes too: 32 bytes for it and 32 for the result.
+    @test _factor_gradient(outer_op, outer_g, u, sums, outer_active, outer_reads, cell) <=
+          Base.invokelatest(_direct_gradient, outer_op.prepared, outer_g, u, sums, outer_active,
+                            outer_op.slots, cell) + 64
 end
