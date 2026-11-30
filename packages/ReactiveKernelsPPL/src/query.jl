@@ -685,15 +685,16 @@ function _sampler_nonallocating(choice::Symbol, backend, retain::Tuple,
 end
 
 # Whether a program factors a covariance: a recipe, in any plate or scan body,
-# calls the `MvNormal` slices density, whose `@traceable` body calls
-# `_covariance_cholesky`. `prepare_sampler` keeps its gradient on the ordinary
+# calls the `MvNormal` or `MvTDist` slices density, whose `@traceable` body
+# calls `_covariance_cholesky`. `prepare_sampler` keeps its gradient on the ordinary
 # program under `nonallocating = true` (decision `0tqz3lo`): the covariance, its
 # factor and its solved margins would otherwise all sit in reused buffers that
 # reverse mode tapes, as `Enzyme.API.printperf!` reports.
 _source_mentions(ex, name::Symbol) = ex === name ||
     (ex isa Expr && any(a -> _source_mentions(a, name), ex.args))
 _factors_covariance(kernel) = any(entry ->
-        _source_mentions(entry.recipe.source, :_mvnormal_slices_logpdf),
+        _source_mentions(entry.recipe.source, :_mvnormal_slices_logpdf) ||
+        _source_mentions(entry.recipe.source, :_mvt_slices_logpdf),
     ReactiveKernels.recipe_inventory(kernel))
 
 # The WANT nodes for retained presets. The sampler density is the gradient's
