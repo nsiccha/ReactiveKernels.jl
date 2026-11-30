@@ -16,6 +16,18 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.446
+
+Declared-local type prediction follows Julia's typed assignment, including the
+case where a value already satisfies an abstract declaration and `convert` is
+not called. Such plate cells retain their concrete output element type instead
+of unnecessarily allocating abstract-element arrays.
+
+The value audit reads explicit source declarations and their actual assignment
+conversions in both scalar kernels and plate cells. Inferred graph metadata is
+not treated as a declaration. The full executable audit remains unchanged and
+continues to report non-concrete calls inside an otherwise typed assignment.
+
 ## 0.1.445
 
 Cell-locality diagnostics preserve the block structure of authored source when

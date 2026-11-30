@@ -4152,9 +4152,11 @@ Base.@nospecializeinfer function _body_types!(runtime_ops, runtime_recipes, p::P
     types
 end
 
-# `_declare_typed_output!` converts every assignment to a declared local, so a
-# concrete declaration fixes the value's type; a bound constant is exempt.
-@inline _declared_body_value(::Type{D}, value) where {D} = convert(D, value)::D
+# Infer the assignment `_declare_typed_output!` emits, including Julia's
+# bypass of convert when the value already satisfies an abstract declaration.
+# A concrete declaration fixes the result type; a bound constant is exempt.
+@inline _declared_body_value(::Type{D}, value) where {D} =
+    (local assigned::D = value; assigned)
 function _declared_body_type(declared, recipe, output, T)
     declaration = output.declaration
     declared && !(recipe.op isa _BoundConstant) && declaration !== nothing &&

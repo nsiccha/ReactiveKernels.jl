@@ -160,6 +160,7 @@ const _MATRIX_CORE_TESTS = (
     "test_unread_cell_captures.jl",
     "test_plate_partition.jl",
     "test_locality_source_display.jl",
+    "test_type_stability_declarations.jl",
     "test_partition_guarded_plan.jl",
     "test_partition_prefix.jl",
     "test_partition_prefix_types.jl",

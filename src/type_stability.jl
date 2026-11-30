@@ -98,17 +98,24 @@ Base.@nospecializeinfer function _inferred_recipe_type(@nospecialize(op), input_
     T === Union{} ? nothing : T
 end
 
-# A value whose type is not inferred from its inputs keeps its declaration
-# where the generated body declares typed locals (`_declare_typed_output!`),
-# and is otherwise unknown.
-_declared_value_type(declares::Bool, recipe::Recipe, value::Value) =
-    declares && !(recipe.op isa _BoundConstant) &&
-    _concrete_value_type(valtype(value)) ? valtype(value) : Any
+# Every native body honors source-typed locals, including scalar bodies and
+# plate cells. The legacy `declares` argument remains for internal callers;
+# inferred Value metadata never adds an assignment conversion or assertion.
+function _declared_value_type(::Bool, recipe::Recipe, value::Value, inferred = Any)
+    declaration = value.declaration
+    recipe.op isa _BoundConstant && return inferred
+    declaration !== nothing && declaration.role === :local || return inferred
+    T = declaration.type
+    T === Any && return inferred
+    isconcretetype(T) && return T
+    assigned = _inferred_recipe_type(_declared_body_value, (Type{T}, inferred))
+    assigned === nothing ? Union{} : assigned
+end
 
 # Append the uninferred values of plan `p` over HAVE types `argument_types` to
-# `found` and return the plan's value types. `declares` is whether the
-# generated body declares the plan's typed locals; the body of a plate cell
-# does not.
+# `found` and return the plan's value types after authored local assignments.
+# This value walk does not certify internal calls: the unchanged executable
+# audit separately checks the prepared body and its callees.
 function _uninferred_values!(found::Vector{_UninferredValue}, p::Plan,
                              argument_types, path::Vector{Symbol}, declares::Bool)
     _plan_value_types(p, argument_types) do recipe, input_types
@@ -123,12 +130,12 @@ function _uninferred_values!(found::Vector{_UninferredValue}, p::Plan,
         T === nothing &&
             return map(v -> _declared_value_type(declares, recipe, v), recipe.outputs)
         map(recipe.outputs, _recipe_output_types(recipe, T)) do value, inferred
-            declared = _declared_value_type(declares, recipe, value)
-            declared === Any || return declared
-            _concrete_value_type(inferred) && return inferred
+            assigned = _declared_value_type(declares, recipe, value, inferred)
+            assigned === Union{} && return assigned
+            _concrete_value_type(assigned) && return assigned
             length(found) == before && push!(found, _UninferredValue(
-                path, recipe, value, input_types, inferred))
-            inferred
+                path, recipe, value, input_types, assigned))
+            assigned
         end
     end
 end
