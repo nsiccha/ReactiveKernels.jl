@@ -1943,7 +1943,7 @@ function _response_uses_predictor(r::LikelihoodSpec, pname::Symbol)
         s isa ScalePredictorRef && s.predictor === pname && return true
     end
     for component in r.mixture_components
-        pname in _value_symbols(component.args.rhs) && return true
+        pname in _value_symbols(_mixture_row_arguments(component.args)) && return true
     end
     return false
 end
@@ -4635,11 +4635,25 @@ _is_simplex_family(f) = f === MultinomialFam || f === CategoricalFam
 _is_leveled_family(f) = f === CategoricalLogitFam || _is_ordered_family(f) ||
     _is_simplex_family(f)
 
+# Graph-law keywords are shared by Julia broadcast unless an authored outer
+# index explicitly made them row arguments. This projection is used only for
+# aligned-read analysis; the original RHS retains every dependency.
+_mixture_row_arguments(args) = Expr(:tuple, _external_arguments(args)...,
+    (keyword.args[end] for (index, keyword) in enumerate(_external_keywords(args))
+        if index in get(args, :keyword_rows, ()))...)
+_mixture_shared_keywords(r::LikelihoodSpec) = Any[keyword.args[end]
+    for component in r.mixture_components
+    for (index, keyword) in enumerate(_external_keywords(component.args))
+    if index ∉ get(component.args, :keyword_rows, ())]
+
 # The fields a response's observations read entry by entry. A mixture reads
 # its component slots; its predictor is only an anchor and can name a shared
-# weight vector with an independent axis.
+# weight vector with an independent axis. Component RHSs here are dependency
+# projections, never executable law expressions.
 _observation_fields(r::LikelihoodSpec) =
     r.family === MixtureFam ? _with(r; predictor = r.response,
+        mixture_components = NamedTuple[merge(component, (; args = merge(component.args,
+            (; rhs = _mixture_row_arguments(component.args))))) for component in r.mixture_components],
         mixture_weights = r.mixture_weights isa MixtureWeightRows ? r.mixture_weights : nothing) :
     _is_ordered_family(r.family) && r.thresholds isa Symbol ?
         _with(r; thresholds = nothing) : r
@@ -6645,7 +6659,32 @@ function _validate_response_data(plan::StructuralPlan)
     return nothing
 end
 
-function _validate_response_data(r::LikelihoodSpec, plan::StructuralPlan)
+function _validate_response_data(r::LikelihoodSpec, plan::StructuralPlan;
+        cell::Bool = false)
+    if _plain_gaussian_constructor(r) && haskey(plan.columns, r.response) &&
+            _supplied(plan.columns[r.response])
+        constructor = _gaussian_constructor_axes(plan, r; cell)
+        observed = r.range isa Expr ? _selected_response_column(plan, r) : plan.columns[r.response]
+        if constructor !== nothing
+            try
+                Base.Broadcast.broadcast_shape(axes(observed), constructor)
+            catch e
+                e isa DimensionMismatch || rethrow()
+                _fail(r.label, "Gaussian constructor does not broadcast with the selected response: " *
+                    sprint(showerror, e))
+            end
+            # The RHS is evaluated before broadcasting observations. An empty
+            # constructor broadcast calls no Normal; an empty response alone
+            # does not suppress the constructor's fixed argument checks.
+            any(isempty, constructor) && return nothing
+        elseif isempty(observed)
+            # An opaque/live argument may itself be empty. Do not invent its
+            # axes from its dependencies or from the observation domain.
+            # This is not a runtime constructor check: sampled-invalid and
+            # opaque argument domains retain their existing runtime behavior.
+            return nothing
+        end
+    end
     if r.family === MixtureFam && r.mixture_weights isa Symbol &&
             !any(p -> p.name === r.mixture_weights, plan.vector_parameters)
         w = r.mixture_weights
@@ -6801,7 +6840,8 @@ function _validate_cell_broadcast_data(plan::StructuralPlan, r::LikelihoodSpec)
             # A raw dependency of a reduction is not itself an operand;
             # unknown/query-dependent arguments keep their runtime checks.
             domain = _cell_argument_domain(current, checked)
-            any(isempty, domain) || _validate_response_data(checked, current)
+            (_plain_gaussian_constructor(checked) || !any(isempty, domain)) &&
+                _validate_response_data(checked, current; cell = true)
         end
     end
     return nothing
@@ -6851,6 +6891,68 @@ _cell_validation_value(value) = value
 _cell_validation_value(value::Number) = [value]
 _cell_validation_value(value::_AbsentNumber{T}) where {T} =
     _AbsentArray{T,1}(value.name, (1,))
+
+# This proof concerns only the two numeric ports of an ordinary Normal.
+# A wrapper, joint law or mixture can evaluate a different constructor spine.
+_plain_gaussian_constructor(r::LikelihoodSpec) =
+    r.family === GaussianFam && r.link === IdentityLink &&
+    r.evidence.kind === :none && r.weights === nothing && r.mi_jobs === nothing
+
+function _gaussian_constructor_axes(plan::StructuralPlan, r::LikelihoodSpec;
+        cell::Bool)
+    return try
+        location = _gaussian_argument_axes(plan, r.predictor; cell)
+        scale = _gaussian_argument_axes(plan, r.scale; cell)
+        (location === nothing || scale === nothing) && return nothing
+        Base.Broadcast.broadcast_shape(location, scale)
+    catch e
+        e isa DimensionMismatch || rethrow()
+        _fail(r.label, "Gaussian constructor arguments do not broadcast: " * sprint(showerror, e))
+    end
+end
+
+_gaussian_argument_axes(plan, value::Real; cell::Bool) = _supplied(value) ? () : nothing
+_gaussian_argument_axes(plan, value::ScalePredictorRef; cell::Bool) =
+    _gaussian_argument_axes(plan, value.predictor; cell)
+function _gaussian_argument_axes(plan, value::Symbol; cell::Bool)
+    if haskey(plan.columns, value)
+        bound = plan.columns[value]
+        return _supplied(bound) ? axes(bound) : nothing
+    end
+    p = findfirst(p -> p.name === value, plan.predictors)
+    if p !== nothing
+        pred = plan.predictors[p]
+        _scalar_valued_predictor(plan, pred) && return ()
+        domain = ()
+        for term in pred.terms
+            shape = if term.kind === InterceptTerm
+                ()
+            elseif term.kind === OffsetTerm
+                _gaussian_argument_axes(plan, only(term.columns); cell)
+            elseif term.kind === ComposedTerm && !cell && isempty(term.options.subs)
+                _gaussian_expression_axes(plan, _composed_expr(plan, pred, term))
+            else
+                nothing
+            end
+            shape === nothing && return nothing
+            domain = Base.Broadcast.broadcast_shape(domain, shape)
+        end
+        return domain
+    end
+    _proven_scalar(plan, value) && return ()
+    # An unmaterialized selected producer has its OUTER plate's axes in the
+    # metadata. Those do not prove the shape of its current cell's result.
+    cell && return nothing
+    return _gaussian_expression_axes(plan, value)
+end
+_gaussian_argument_axes(plan, value; cell::Bool) = nothing
+
+function _gaussian_expression_axes(plan, ex)
+    dims = _value_axes(plan, ex; data_axes = true)
+    dims === nothing && return nothing
+    all(d -> d isa Int, dims) || return nothing
+    return Tuple(Base.OneTo(d) for d in dims)
+end
 
 function _cell_argument_domain(plan::StructuralPlan, r::LikelihoodSpec)
     domain = axes(plan.columns[r.response])
@@ -8352,6 +8454,17 @@ function _uncached_model_level_inputs(plan::StructuralPlan, raw::AbstractSet{Sym
         push!(defs, Symbol(:_ppl_weights_input_, r.label) =>
             Expr(:call, GlobalRef(Base, :identity), name))
     end
+    # A shared graph-law keyword is one value, independently of response
+    # axes. Follow the predictor nodes introduced for its authored expression.
+    # Other row consumers can still pin any of these names below.
+    shared_keywords = Any[value for r in plan.responses for value in _mixture_shared_keywords(r)]
+    keyword_predictors = _shared_keyword_predictor_definitions(plan, raw, defs, shared_keywords)
+    append!(defs, keyword_predictors)
+    keyword_predictor_names = Set{Symbol}(first.(keyword_predictors))
+    for (index, value) in enumerate(shared_keywords)
+        push!(defs, Symbol(:_ppl_shared_keyword_, index) =>
+            Expr(:call, GlobalRef(Base, :identity), value))
+    end
     for r in plan.responses
         _is_ordered_family(r.family) && r.thresholds isa Symbol || continue
         push!(defs, Symbol(:_ppl_threshold_input_, r.label) =>
@@ -8412,6 +8525,10 @@ function _uncached_model_level_inputs(plan::StructuralPlan, raw::AbstractSet{Sym
             for r in plan.responses
                 _drop_held_names!(free, _observation_fields(r))
             end
+        elseif f === :predictors
+            for p in plan.predictors
+                p.name in keyword_predictor_names || _drop_held_names!(free, p)
+            end
         elseif f === :matrices
             # Affine matrices retain their row contract. Value-matrix
             # recipes are definitions above, not observation consumers.
@@ -8426,6 +8543,32 @@ function _uncached_model_level_inputs(plan::StructuralPlan, raw::AbstractSet{Sym
     inputs, ctx = _whole_value_reads(defs, raw, held;
         matrices = _product_matrix_names(plan, raw, value_matrices))
     return union!(setdiff!(inputs, held), unused), ctx
+end
+
+# The dependency graph of predictors reached by shared graph-law keywords.
+# Predictor records normally pin their columns to an observation axis. For
+# these nodes, defer that decision to their actual consumers instead. A row
+# use pins the predictor name and propagates through the same definitions.
+function _shared_keyword_predictor_definitions(plan, raw, defs, values)
+    predictors = Dict(p.name => p for p in plan.predictors)
+    candidates = union(Set{Symbol}(raw), Set{Symbol}(first.(defs)), Set{Symbol}(keys(predictors)))
+    pending = Symbol[name for value in values for name in _value_symbols(value)]
+    seen = Set{Symbol}()
+    result = Pair{Symbol,Any}[]
+    while !isempty(pending)
+        name = pop!(pending)
+        name in seen && continue
+        push!(seen, name)
+        haskey(predictors, name) || continue
+        free = copy(candidates)
+        _drop_held_names!(free, predictors[name])
+        reads = sort!(collect(setdiff(candidates, free, Set{Symbol}([name]))))
+        # A block is a dependency-only expression: its leaves inherit the
+        # consumer's context, unlike a tuple, which reads each leaf whole.
+        push!(result, name => Expr(:block, reads...))
+        append!(pending, reads)
+    end
+    return result
 end
 
 # Names that can hold the matrix of a product `M * v` in a finished plan:
@@ -8887,8 +9030,12 @@ function _definition_lookup(plan::StructuralPlan, columns::AbstractDict, exprs,
         # definition before it was materialized.
         ex = nm in vector_defs ?
             _guard_missing_observation_argument(nm, exprs[nm], plan, columns) : exprs[nm]
-        memo[nm] = _eval_value_expr(ex, lookup, nm; calls,
+        value = _eval_value_expr(ex, lookup, nm; calls,
             kernels = spec -> _prepared_kernel(plan, spec))
+        # Only a rewritten private observation argument owns this guarded
+        # result. Promote its numeric storage after lazy cell evaluation;
+        # supplied columns, frozen values and other definitions keep theirs.
+        memo[nm] = ex === exprs[nm] ? value : _concrete_guarded_numeric_storage(value)
         return memo[nm]
     end
     function lookup(nm::Symbol)
