@@ -291,22 +291,29 @@ const _CELL_FUSED_OPERAND_DEPTH = 2
     _native_broadcast_eltype(bc) : Base.Broadcast.combine_eltypes(bc.f, bc.args)
 
 # A gather whose readers only take its entries or its shape. A dense floating
-# vector read at an integer vector is borrowed: `_readonly_gather` checks every
-# index before returning, as `x[I]` does, and nothing writes either side while
-# the gather is read (effectful regions keep their copies). Every other source
-# or index is Julia's indexing, unchanged.
-@inline _cell_array_gather(x, I) = x[I]
-@inline _cell_array_gather(x::Union{Vector{Float32},Vector{Float64}}, I::Vector{Int}) =
-    _readonly_gather(x, I)
-# One column of a dense floating matrix read at an integer vector, `A[I, k]` (a
-# group effect's margin read per row), is borrowed the same way: the view an
-# inline `a .+ A[I, k]` reads (`_lane_gathered`), checked as `A[I, k]` checks,
-# without `view`'s per-call alias check.
-@inline _cell_array_gather(x, I, k) = x[I, k]
-@inline function _cell_array_gather(x::Union{Matrix{Float32},Matrix{Float64}},
-                                    I::Vector{Int}, k::Int)
-    checkbounds(x, I, k)
-    Base.SubArray(x, (I, k))
+# array read with one index per dimension, each a position, a whole axis (`:`),
+# a unit range or an integer vector, is borrowed: the view an inline
+# `a .+ A[I, k]` reads (`_lane_gathered`), with the gather's axes and values.
+# So a vector's rows (`x[I]`, `x[a:b]`), a group effect's margin read per row
+# (`A[I, k]`), one column of a product several predictors share (`P[:, t]`,
+# the statement BRM names `pop_<target> = pop_<columns>[:, t]`) and one row
+# (`A[i, :]`) cost their readers' entry reads and no copy. Every index is
+# checked before the view is returned, as `x[I...]` checks them, and nothing
+# writes either side while the gather is read (effectful regions keep their
+# copies). The view is built directly: `view` would also test on each call
+# whether an index vector shares memory with its source. Its indices are the
+# ones a composed operand may hold (`_cell_array_operand`), so its readers
+# compose over it as over the copy. Positions alone read one entry. Every
+# other source or index (a mask, a stepped range, one index into a matrix,
+# integers of another width, a view) is Julia's indexing, unchanged.
+const _CellGatherIndex = Union{Int,Colon,UnitRange{Int},Vector{Int}}
+@inline _cell_array_gather(x, I...) = x[I...]
+@inline function _cell_array_gather(x::Union{Array{Float32,N},Array{Float64,N}},
+                                    I::Vararg{_CellGatherIndex,N}) where {N}
+    I isa Tuple{Vararg{Int}} && return x[I...]
+    J = to_indices(x, I)
+    checkbounds(x, J...)
+    Base.SubArray(x, J)
 end
 
 # A declaration still converts values as authored. A same-element, same-rank
@@ -434,6 +441,10 @@ function _cell_array_lane_reads(fn, x, names)
     elseif fn === _plate_dependency_changed || fn === _plate_total_seed ||
             fn === _plate_spans_axis
         return length(x.args) >= 3 && named(last(x.args)) && free(x.args[2:end-1])
+    elseif fn === _plate_finish_output || fn === _plate_finish_total
+        # The plate's finished value or total: the axis marker only selects
+        # the method (a plate over scalars alone has none).
+        return length(x.args) >= 3 && named(x.args[2]) && free(x.args[3:end])
     elseif fn === Base.Broadcast._broadcast_getindex || fn === _plate_read ||
             fn === _cell_array_gather
         # A gather of a composed value is its indexing (`_cell_array_select`).
@@ -507,8 +518,9 @@ function _cell_array_broadcast_reads(x, names)
         all(a -> _cell_array_broadcast_reads(a, names), x.args[3:end])
 end
 
-# A statement whose value is one gather `x[I]` or `A[I, k]`, read only entry by
-# entry, borrows its source (`_cell_array_gather`). Only a whole statement: a
+# A statement whose value is one gather with one or two indices (`x[I]`,
+# `A[I, k]`, `P[:, t]`), read only entry by entry, borrows its source where
+# its indices allow (`_cell_array_gather`). Only a whole statement: a
 # gather inside another expression keeps Julia's indexing. An index naming
 # `end` or `begin` keeps it too, since that syntax means the source's own
 # extent.
