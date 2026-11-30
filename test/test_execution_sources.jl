@@ -112,6 +112,26 @@ end
               RK] == Symbol[]
 end
 
+@testset "constructor sources and reverse-run guards own copied expressions" begin
+    mod = Module(gensym(:CopySource))
+    shared = Expr(:call, :identity, mod)
+    source = Expr(:tuple, shared, QuoteNode(mod), shared)
+    original = (RK._BuildRecipeSource(source), RK._PRIndexRun(:runs, [:x, :y], source))
+    copied_source, copied_run = deepcopy(original)
+    @test copied_source.source == source && copied_source.source !== source
+    @test copied_run.guard === copied_source.source
+    @test copied_source.source.args[1] === copied_source.source.args[3]
+    @test copied_source.source.args[1] !== shared
+    @test copied_source.source.args[1].args[2] === mod
+    @test copied_source.source.args[2].value === mod
+    @test copied_run.metadata === :runs
+    @test copied_run.operands == [:x, :y] && copied_run.operands !== original[2].operands
+    copied_source.source.args[1].args[1] = :changed
+    push!(copied_run.operands, :z)
+    @test shared.args[1] === :identity
+    @test original[2].operands == [:x, :y]
+end
+
 @testset "vectorized readers of fresh identical builds share executable types" begin
     # A rebuilt graph's position readers hold the token-free execution copies
     # `prepare` holds, so a rebuild of one program reuses the reader compiled
