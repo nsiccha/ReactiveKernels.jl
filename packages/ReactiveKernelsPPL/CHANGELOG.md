@@ -34,6 +34,8 @@ slices; a singleton mean slice broadcasts over multiple slices.
 Explicit joint rows track every outcome column when binding a prediction
 design. Prior and mean queries work with omitted outcomes; a query that
 reads an omitted outcome refuses it by name.
+Generated array inputs preserve element type and rank without requiring
+dense storage, so views and absent-array placeholders satisfy the signature.
 
 **Breaking:** `Categorical.(p)` no longer silently treats a vector of scalar
 probabilities as one categorical law. It calls the constructor on each

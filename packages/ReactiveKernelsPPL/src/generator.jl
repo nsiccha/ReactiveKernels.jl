@@ -1221,12 +1221,13 @@ _ordered_columns(plan::StructuralPlan) =
 
 # The element type and rank come from the column's type parameters, so this
 # compiles no generic `eltype`/`ndims` call that other packages' array methods
-# could invalidate.
-_data_arg(name::Symbol, ::AbstractVector{T}) where {T} = Expr(:(::), name, Vector{T})
-_data_arg(name::Symbol, ::AbstractMatrix{T}) where {T} = Expr(:(::), name, Matrix{T})
+# could invalidate. Storage is not an authored constraint: views and absent
+# observations implement the same array interface as a supplied dense array.
+_data_arg(name::Symbol, ::AbstractVector{T}) where {T} = Expr(:(::), name, AbstractVector{T})
+_data_arg(name::Symbol, ::AbstractMatrix{T}) where {T} = Expr(:(::), name, AbstractMatrix{T})
 _data_arg(name::Symbol, v::Number) = Expr(:(::), name, typeof(v))
 _data_arg(name::Symbol, v::_AbsentNumber) = Expr(:(::), name, _value_type(v))
-_data_arg(name::Symbol, ::AbstractArray{T,N}) where {T,N} = Expr(:(::), name, Array{T,N})
+_data_arg(name::Symbol, ::AbstractArray{T,N}) where {T,N} = Expr(:(::), name, AbstractArray{T,N})
 
 # Dedicated eval scope for generated models. The `using` lines resolve via
 # this package's own Project (by file location), so generated code loads in
