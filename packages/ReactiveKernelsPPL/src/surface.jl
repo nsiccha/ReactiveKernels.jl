@@ -918,6 +918,8 @@ function _sampling_stems!(out::Set{Symbol}, ex)
         lhs = _stmt_lhs(ex)
         if Meta.isexpr(lhs, :vect)
             foreach(a -> a isa Symbol && push!(out, a), lhs.args)
+        elseif _is_slice_iterator(lhs)
+            _sampled_lhs_names!(out, lhs)
         else
             stem = _merge_stem(lhs)
             stem === nothing || push!(out, stem)
@@ -952,6 +954,9 @@ function _unsupplied_responses(ast, data)
         lhs = (_is_sample(st) || _is_broadcast_sample(st)) ? _stmt_lhs(st) : nothing
         if _is_broadcast_sample(st) && lhs isa Symbol
             push!(out, lhs)
+        elseif _is_broadcast_sample(st) && _is_slice_iterator(lhs) &&
+                !Meta.isexpr(lhs.args[2], :ref)
+            _sampled_lhs_names!(out, lhs)
         elseif _is_sample(st) && Meta.isexpr(lhs, :vect) && all(a -> a isa Symbol, lhs.args)
             union!(out, lhs.args)
         end

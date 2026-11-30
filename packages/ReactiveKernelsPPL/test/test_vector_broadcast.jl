@@ -237,10 +237,16 @@ end
     end
     design = model(;x=x[1:2], L)
     rebuilt = build_kernel(design)
-    @test ReactiveKernelsPPL._absent_observations(design) == [:y1, :y2]
+    @test ReactiveKernelsPPL._absent_observations(
+        ReactiveKernelsPPL._bound_plan(design)) == [:y1, :y2]
     @test rebuilt.program == built.program
     @test Base.invokelatest(prepare_query(rebuilt, design, :prior), u) ≈
         D.logpdf(D.Normal(), only(u))
+    named = bind_data(lower_rkppl(model.ast, (:x, :L);
+        conditioned=(:y1, :y2), mod=@__MODULE__), (;x=x[1:2], L))
+    @test ReactiveKernelsPPL._absent_observations(named) == [:y1, :y2]
+    @test Base.invokelatest(prepare_query(built, named, (:mu1,)), u) ≈
+        only(u) .+ x[1:2]
 end
 
 @testset "constructor broadcasting does not change the sampling operator" begin
