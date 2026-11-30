@@ -1154,10 +1154,14 @@ function _cell_form(r::Recipe; outlined::Bool = false)
     param(x) = x isa Symbol && haskey(position, x)
     # `_readonly_gather(A, I)` and `view(A, I)` have the linear gather's shape.
     # Binding a range can turn `view(A, lo:hi)` into `view(A, bound_range)`.
+    # So does a gather call a package declares (`_cell_gather_call`), which
+    # returns `A[I]` and reads nothing else of `A`: RKPPL's in-place read of a
+    # dotted cell's gather, `_ppl_cell_gather(A, I)`. Without it, a factor term
+    # of such a cell had no row labels and the cell's sum stayed in the outer.
     # `operands_fit` still requires integer-vector indices.
     readonly(ex) = ex isa Expr && ex.head === :call && length(ex.args) == 3 &&
         param(ex.args[3]) && !_native_callee_shadowed(ex.args[1], params) &&
-        _cell_binding(ex.args[1], mod) in (_readonly_gather, Base.view)
+        _cell_readonly_gather_callee(_cell_binding(ex.args[1], mod))
     # `view(A, :, k...)`, RKPPL's in-place column read of a per-observation
     # value (`_observation_slice_views`): the column read `A[:, k...]`, as an
     # `Expr(:ref)`, or `nothing`.
@@ -2074,6 +2078,11 @@ end
 # package extends it for its own reader of that kind (ReactiveKernelsPPL's
 # in-place read of a dotted cell's gather).
 _cell_gather_call(@nospecialize(f)) = false
+
+# Whether a call `f(A, I)` of the callee `f` reads `A` as the linear gather
+# `A[I]` (`_cell_form`).
+_cell_readonly_gather_callee(@nospecialize(f)) =
+    f === _readonly_gather || f === Base.view || _cell_gather_call(f)
 
 # Retained branches may request both arms' capture rows only when those
 # requests cannot introduce an inactive invalid access. Prove their indices

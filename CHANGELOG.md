@@ -16,6 +16,26 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.441
+
+A cell factor graph (`prepare_cell_factors`) reads a gather call that a
+package declares with `_cell_gather_call`, such as ReactiveKernelsPPL's
+in-place read `_ppl_cell_gather(mu, rows[g])` of a dotted cell's gather, as
+the gather `mu[rows[g]]`, as a cell query has since 0.1.426. A factor term of
+such a cell had no row labels, so the cell's sum stayed in the outer factor,
+which read every coordinate of `mu` (todo 1pgzqtr).
+
+A sum over a gather by a Boolean mask (`sum(exp.(mu[mask[g]]))`) is no
+reduction: a mask selects entries, it labels no term. Its entries were taken
+for row labels, one per entry of the source, and preparing the factor failed
+with a `DimensionMismatch` or `BoundsError`. The sum stays in the outer factor.
+
+`_cell_factor_graph(...; flatten = false)` keeps each cell as its cell
+operation, and its result's `lost_rows` says whether flattening dropped the
+row demand of a cell's gather of a computed value by an integer vector
+(`m = mu[rows[g]]`). ReactiveKernelsPPL builds the outer factor of such a
+cell with no factored sum unflattened.
+
 ## 0.1.440
 
 - `_replicated_output!` again takes a plain `Ref` slot. From 0.1.393 it took

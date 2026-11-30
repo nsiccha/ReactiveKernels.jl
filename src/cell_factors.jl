@@ -29,9 +29,10 @@ end
 
 function _cell_factor_graph(spec::KernelSpec, want; have = spec.have_names,
                             bound = NamedTuple(), on_error = nothing, locality = nothing,
-                            _data_cache = nothing)
+                            _data_cache = nothing, flatten::Bool = true)
     p = plan(spec; have, want)
-    _cell_factor_graph(p, spec.ports, spec.port_order; bound, on_error, locality, _data_cache)
+    _cell_factor_graph(p, spec.ports, spec.port_order; bound, on_error, locality,
+                       _data_cache, flatten)
 end
 
 # A shared-prefix cut types its frontier inputs from the producers it removed
@@ -62,9 +63,16 @@ end
 
 # A shared-prefix cut is an authoritative selected plan. Do not replan from
 # its original graph: that would bring the removed shared producers back.
+#
+# `flatten = false` keeps each cell as its cell operation, so the graph has no
+# sums to factor and computes the cell as a cell query does. Flattening a cell
+# into ordinary recipes loses the row demand of its vector gathers (`m =
+# mu[rows[g]]` reads all of `mu`; the result's `lost_rows`), so a factor family
+# whose sums all stay in the outer and whose flattening lost such a gather
+# builds its outer this way: it then reads what the cell query reads.
 function _cell_factor_graph(p::Plan, original_ports, original_order;
                             bound = NamedTuple(), on_error = nothing, locality = nothing,
-                            _data_cache = nothing)
+                            _data_cache = nothing, flatten::Bool = true)
     p = _cell_factor_typed_inputs(p)
     # Prove aliases with the declared live input types, not dense stand-ins:
     # factor value queries also accept other arrays with those declarations.
@@ -206,7 +214,7 @@ function _cell_factor_graph(p::Plan, original_ports, original_order;
     end
     mapping_graph = Ref{Graph}(g)
     for r in p.recipes
-        if !(r.op isa _AuthoredPlateCellOp)
+        if !flatten || !(r.op isa _AuthoredPlateCellOp)
             emit(r)
             continue
         end
@@ -294,7 +302,65 @@ function _cell_factor_graph(p::Plan, original_ports, original_order;
                         Symbol[v.name for v in p.want], nothing)
     result = _cell_factor_scalar_reads(result, cell_outputs; bound, locality)
     result = _cell_factor_shape_reads(result; bound)
-    (; spec = result, sums)
+    lost_rows = !isempty(cell_outputs) && _cell_factor_lost_rows(result, cell_outputs; bound)
+    (; spec = result, sums, lost_rows)
+end
+
+# Whether flattening dropped the row demand of a cell's vector gather: a recipe
+# of a cell (`cell_outputs`) reads a value computed outside it from live inputs
+# at a concrete integer vector, `m = mu[rows[g]]` (also through a declared
+# gather call). A cell query computes `mu` at the cell's rows; the flattened
+# recipe reads all of it. Scalar reads are restored as identity cells
+# (`_cell_factor_scalar_reads`), a gather of bound data reads no coordinate, and
+# a Boolean mask selects by value, which a cell query reads whole as well.
+function _cell_factor_lost_rows(spec::KernelSpec, cell_outputs; bound)
+    p = plan(spec)
+    g = p.graph
+    argument_types = Any[haskey(bound, v.name) ? typeof(bound[v.name]) :
+                         _cell_standin_type(valtype(v)) for v in p.have]
+    types = _plan_value_types(p, argument_types) do r, inputs
+        T = _checked_recipe_type!(_UninferredValue[], r.op, inputs, Symbol[])
+        T === nothing ? map(valtype, r.outputs) : _recipe_output_types(r, T)
+    end
+    type_of(v) = get(types, canon_id(g, v.id), Any)
+    cid(v) = canon_id(g, v.id)
+    # Values of the cells themselves: their recipes' outputs and the cells'
+    # projected inputs and restored reads (identity cells).
+    local_ids = Set{ValueId}(canon_id(g, id) for id in cell_outputs)
+    # Values computed from bound data alone.
+    data = Set{ValueId}(cid(v) for v in p.have if haskey(bound, v.name))
+    for r in p.recipes
+        r.op isa _AuthoredPlateCellOp && !r.op.rows && union!(local_ids, (cid(v) for v in r.outputs))
+        all(v -> cid(v) in data, r.inputs) && !r.effectful && union!(data, (cid(v) for v in r.outputs))
+    end
+    for r in p.recipes
+        any(v -> v.id in cell_outputs, r.outputs) || continue
+        source = _cell_vector_gather_source(r, type_of)
+        source === nothing && continue
+        id = cid(source)
+        id in local_ids || id in data || return true
+    end
+    false
+end
+
+# The source `x` of a single-index gather `x[I]` or declared gather call `f(x, I)`
+# (`_cell_readonly_gather_callee`) by a concrete array of integers, or `nothing`.
+function _cell_vector_gather_source(r::Recipe, type_of)
+    parts = _cell_gather_parts(r, type_of)
+    parts === nothing || return first(parts)
+    length(r.outputs) == 1 && !r.effectful || return nothing
+    analyzed = _cell_native(r; outlined = true)
+    analyzed === nothing && return nothing
+    native, params, mod = analyzed
+    Meta.isexpr(native, :call, 3) && !_native_callee_shadowed(native.args[1], params) &&
+        _cell_readonly_gather_callee(_cell_binding(native.args[1], mod)) || return nothing
+    a = findfirst(==(native.args[2]), params)
+    i = findfirst(==(native.args[3]), params)
+    (a === nothing || i === nothing) && return nothing
+    J = type_of(r.inputs[i])
+    J isa Type && isconcretetype(J) && J <: AbstractArray{<:Integer} &&
+        !(J <: AbstractArray{Bool}) || return nothing
+    r.inputs[a]
 end
 
 # The public inspection kernel has the full dependency graph, while execution
@@ -401,6 +467,12 @@ const _CELL_GATHER_SHAPE_CALLS = (Base.length, Base.size)
 # The index `I` of a single-index gather `x[I]` of an array by a concrete array of
 # integers (not Booleans, which select by mask), or `nothing`.
 function _cell_gather_index(r::Recipe, type_of)
+    parts = _cell_gather_parts(r, type_of)
+    parts === nothing ? nothing : last(parts)
+end
+
+# `(x, I)` of such a gather `x[I]`, or `nothing`.
+function _cell_gather_parts(r::Recipe, type_of)
     length(r.outputs) == 1 && !r.effectful || return nothing
     if r.op === Base.getindex && length(r.inputs) == 2
         x, I = r.inputs
@@ -421,7 +493,7 @@ function _cell_gather_index(r::Recipe, type_of)
     X, J = type_of(x), type_of(I)
     X isa Type && X <: AbstractArray && J isa Type && isconcretetype(J) &&
         J <: AbstractArray{<:Integer} && !(J <: AbstractArray{Bool}) || return nothing
-    I
+    (x, I)
 end
 
 # Whether recipe `r` computes `length` or `size` of its one input.
@@ -508,6 +580,10 @@ function _cell_factor_rows(spec::KernelSpec, argument::Value; bound = NamedTuple
             # labelled by no gather here, so the sum stays in the outer.
             I = get(types, canon_id(g, r.inputs[index].id), Any)
             I isa Type && I !== Any && !(I <: AbstractArray) && return nothing
+            # A Boolean mask selects entries, it does not label them: its
+            # length is the source's, not the sum's, so its entries are no
+            # term positions. The sum stays in the outer.
+            I isa Type && I <: AbstractArray{Bool} && return nothing
             return r.inputs[index]
         end
         if form.kind === :vcat

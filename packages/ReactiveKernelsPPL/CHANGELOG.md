@@ -16,6 +16,36 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.1.287
+
+`prepare_cell_factors` of a dotted observation of a gather,
+`y[g] .~ Normal.(mu[rows[g]], sigma)` written inline or through a cell local
+`m = mu[rows[g]]`, exposes one reduction, `_ppl_group_total`, with one term
+per entry. `reduction_rows(f, 1, g)` are the entries' rows of `mu`
+(`rows[g]`), each term is one entry's density and reads only what that entry
+reads (`sigma` and its own row's coordinates), and the outer reads no
+coordinate. Before, the cell had no reduction and its outer read every
+coordinate `mu` reads, in every cell (todo 1pgzqtr).
+
+A cell with no factored sum that gathers a computed value by an integer
+vector (`m = mu[rows[g]]`) has the cell itself as its outer factor, so the
+outer reads what `prepare_cell_query` reads, and under `locality = :error`
+raises where the cell query does. Before, it was the cell flattened into
+ordinary recipes, where that gather read all of `mu`: a multivariate
+observation of a gathered mean and an observed `@scan` of a positive-support
+family (no entry plates) read every series' states. Other cells with no
+factored sum keep the flattened outer, which reads the same. Values are
+unchanged.
+
+A sum over a Boolean mask gather (`mu[mask[g]]`) is no reduction, and its
+outer reads `mu` whole, as the cell query does. The mask was taken for the
+sum's row labels, and preparing such a cell's factors failed with a
+`DimensionMismatch` or `BoundsError`. Requires ReactiveKernels 0.1.441.
+
+**Breaking:** `cell_reductions` of a dotted cell over a gather gains one
+entry, so a consumer that took that cell as one term (BRM's sparse Laplace)
+receives its entries as terms.
+
 ## 0.1.286
 
 Cell-factor queries (`prepare_cell_factor_query`), operators
