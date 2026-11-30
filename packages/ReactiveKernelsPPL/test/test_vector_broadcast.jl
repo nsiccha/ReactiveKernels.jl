@@ -82,6 +82,26 @@ end
     end
 end
 
+@testset "latent categorical arrays retain constructor broadcasting" begin
+    p, z = [0.2, 0.3, 0.5], [1, 2, 2]
+    ps, counts = [p, reverse(p), p], [2, 3, 4]
+    for (rhs, inputs, expected) in (
+            (:(Categorical(p)), (;p), sum(log.(p[z]))),
+            (:(Categorical.(Ref(p))), (;p), sum(log.(p[z]))),
+            (:(Ref(Categorical(p))), (;p), sum(log.(p[z]))),
+            (:(Categorical.(ps)), (;ps), sum(log(ps[i][z[i]]) for i in eachindex(z))),
+            (:(Categorical.(counts)), (;counts), -sum(log, counts)),
+            (:(Categorical.(p1, p2)), (;p1=0.2, p2=0.8), log(0.2) + 2log(0.8)))
+        model = Core.eval(@__MODULE__, :(@rkppl begin
+            z[axes(x, 1)] .~ $rhs
+        end))
+        plan = Base.invokelatest(model; inputs..., x=zeros(length(z)))
+        built = build_kernel(plan)
+        prior = prepare_query(built, plan, :prior)
+        @test Base.invokelatest(prior, Float64[], (;z)) ≈ expected
+    end
+end
+
 @testset "shared vector constructors validate before empty observations" begin
     Y, M = zeros(0, 2), zeros(0, 2)
     mu, badS = zeros(2), [1.0 0.0; 0.0 -1.0]
