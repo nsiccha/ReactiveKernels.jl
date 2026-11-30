@@ -327,6 +327,152 @@ function _data_checks(walk, plan::StructuralPlan, tag::Tuple)
     return nothing
 end
 
+# ── Analyses a structure and a few data facts decide ─────────────────
+#
+# The axes of a value on a bound plan (`_value_axes(…; data_axes = true)`)
+# follow from the plan's expressions by OutputSignatures' rules and, at the
+# leaves, from facts of the bound data: a column's type and axes, a declared
+# axis's level count, a plate's extent. Validation and the build ask for
+# them on every binding, and walking a location's expression costs far more
+# than reading its leaves (snag `rkppl-bind-data-c8dac791`: three walks of
+# the location were most of a binding of a 13-term BRM program).
+#
+# `_data_facts` runs such an analysis once per structure and per value of
+# the facts it read. The analysis reads every bound value, `n_obs` and
+# evaluated definition through `_data_fact`, which records the reader with
+# what it returned. A later binding reads the recorded facts again, in the
+# order the analysis read them, and takes the recorded result when each is
+# equal. Equal facts so far mean the analysis took the same path to its next
+# read, so the readers that run are the ones the analysis would run, and a
+# reader that fails (a validation error) fails as it would there.
+
+const _DATA_FACTS = :rkppl_data_facts
+
+# Results kept per key: bindings of one structure that differ in a fact (a
+# row count) each keep theirs, the most recent first. A result that does not
+# apply is passed over at its first differing fact, so keeping more costs a
+# lookup little.
+const _DATA_FACT_RESULTS = 16
+
+# A fact an analysis read: its reader and what it returned. `key`, when not
+# `nothing`, names the fact (a column, a parameter's sizes): an analysis
+# that reads it again takes the value it read first, and records it once.
+struct _DataFact
+    key::Any
+    read::Any
+    value::Any
+end
+
+# The facts an analysis has read so far, in order.
+struct _DataFactSink
+    facts::Vector{_DataFact}
+    keyed::Dict{Any,Any}
+end
+_DataFactSink() = _DataFactSink(_DataFact[], Dict{Any,Any}())
+
+function _record_data_fact!(sink::_DataFactSink, fact::_DataFact)
+    if fact.key !== nothing
+        haskey(sink.keyed, fact.key) && return nothing
+        sink.keyed[fact.key] = fact.value
+    end
+    push!(sink.facts, fact)
+    return nothing
+end
+
+mutable struct _DataFactMemo
+    const lock::ReentrantLock
+    # `(facts, result)`, most recent first. The vector is replaced, never
+    # mutated, so a reader's snapshot stays whole.
+    results::Vector{Tuple{Vector{_DataFact},Any}}
+end
+_DataFactMemo() = _DataFactMemo(ReentrantLock(), Tuple{Vector{_DataFact},Any}[])
+
+"""
+    _data_fact(read, plan, key = nothing)
+
+`read(plan)`, a fact of `plan`'s bound data inside an analysis that
+[`_data_facts`](@ref) runs: read now, and recorded with its reader while
+that analysis runs. `read` takes columns, `n_obs` and data values from its
+argument only; naming that argument `plan` keeps it from capturing the
+analysis's plan, which a recorded reader must never hold (it would keep the
+lowering's cache alive). Facts are compared with `isequal`, and the value is
+shared: callers only read it.
+
+`key` names the fact by value (`(:column, name)`): an analysis reads a keyed
+fact once, however often it asks, so two readers under one key must read the
+same thing.
+
+`read` is not specialized on: readers call analyses that read facts of
+their own, so inference following `read` would nest this method under
+itself (see [`_structural`](@ref)).
+"""
+Base.@nospecializeinfer function _data_fact(@nospecialize(read), plan::StructuralPlan,
+        @nospecialize(key = nothing))
+    sink = get(task_local_storage(), _DATA_FACTS, nothing)
+    sink === nothing && return read(plan)
+    if key !== nothing
+        known = get((sink::_DataFactSink).keyed, key, _UNCACHED)
+        known === _UNCACHED || return known
+    end
+    # What a reader reads is part of its own fact.
+    value = task_local_storage(() -> read(plan), _DATA_FACTS, nothing)
+    _record_data_fact!(sink::_DataFactSink, _DataFact(key, read, value))
+    return value
+end
+
+# The first recorded result whose facts `plan` has, or `nothing`.
+function _data_fact_result(memo::_DataFactMemo, plan::StructuralPlan)
+    results = lock(() -> memo.results, memo.lock)
+    isempty(results) && return nothing
+    return task_local_storage(_DATA_FACTS, nothing) do
+        for entry in results
+            all(fact -> isequal(fact.read(plan), fact.value), first(entry)) && return entry
+        end
+        nothing
+    end
+end
+
+"""
+    _data_facts(f, plan, tag)
+
+`f()`, an analysis of `plan` that `tag` identifies (as for
+[`_structural`](@ref)), once per structure and per value of the data facts
+it reads, while `bind_data` or a build runs. `f` reads column names freely
+and every bound value, `n_obs` and evaluated definition through
+[`_data_fact`](@ref); everything else it reads is the structure. Callers
+share the result and only read it. `f` is not specialized on, as in
+`_structural`.
+"""
+Base.@nospecializeinfer function _data_facts(@nospecialize(f), plan::StructuralPlan, tag::Tuple)
+    _structural_enabled() || return f()
+    memo = _structural(() -> _DataFactMemo(), plan, tag; fresh = false,
+        same = (a, b) -> true)::_DataFactMemo
+    recorded = _data_fact_result(memo, plan)
+    facts, result = if recorded === nothing
+        _record_data_facts!(memo, f)
+    else
+        _STRUCTURAL_CACHE_CHECK[] &&
+            !isequal(task_local_storage(f, _DATA_FACTS, nothing), last(recorded)) && error(
+                "structural cache: $(first(tag)) of this plan differs from the " *
+                "result recorded for its data facts")
+        recorded
+    end
+    # An analysis that reads this one reads its facts.
+    outer = get(task_local_storage(), _DATA_FACTS, nothing)
+    outer === nothing || foreach(fact -> _record_data_fact!(outer::_DataFactSink, fact), facts)
+    return result
+end
+
+# Run the analysis `f`, recording the facts it reads, and keep its result.
+Base.@nospecializeinfer function _record_data_facts!(memo::_DataFactMemo, @nospecialize(f))
+    sink = _DataFactSink()
+    entry = (sink.facts, task_local_storage(f, _DATA_FACTS, sink))
+    lock(memo.lock) do
+        memo.results = pushfirst!(memo.results[1:min(end, _DATA_FACT_RESULTS - 1)], entry)
+    end
+    return entry
+end
+
 """`value`, or the equal object an earlier binding of this lowering produced
 (`id` is `value`'s content): binding rebuilds these fields on every call,
 and reusing the earlier object keeps the analyses keyed by it valid across

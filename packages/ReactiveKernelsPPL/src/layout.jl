@@ -183,6 +183,29 @@ function _entry_transform(family::Symbol, override::BoundOverride,
     return (transform, NaN, NaN)
 end
 
+# Per-coordinate labels made from a name and a packed shape (`_array_labels`:
+# `z.i`, `B.i.j`), built when an entry's `labels` are first read. A declared
+# array or vector has one Symbol per coordinate, and most readers of a layout
+# (the generated program, `constrain`, `parameter_metadata`) read none (snag
+# `rkppl-bind-data-c8dac791`: building them was most of `assign_layout` on a
+# 515-coordinate program).
+mutable struct _IndexedLabels
+    const name::Symbol
+    const dims::Vector{Int}
+    @atomic labels::Union{Nothing,Vector{Symbol}}
+end
+_IndexedLabels(name::Symbol, dims::Vector{Int}) = _IndexedLabels(name, dims, nothing)
+
+_entry_labels(labels::Vector{Symbol}) = labels
+function _entry_labels(indexed::_IndexedLabels)
+    labels = @atomic indexed.labels
+    labels === nothing || return labels
+    built = _array_labels(indexed.name, indexed.dims)
+    # Two tasks may build equal labels; every reader gets the ones stored first.
+    old, stored = @atomicreplace indexed.labels nothing => built
+    return stored ? built : old::Vector{Symbol}
+end
+
 """One packed slice: a coefficient block, a scalar latent, a scan vector
 latent, a per-cell latent block, a leveled vector latent (cutpoints,
 thresholds, simplex), a joint-outcomes LKJ Cholesky factor, or an
@@ -200,7 +223,9 @@ struct LayoutEntry
     kind::Symbol # :coefficient | :sampled | :scan | :plate | :vector | :cholesky_corr | :array
     predictor::Union{Nothing,Symbol}
     name::Symbol # block name (`mu_coef`), parameter name, or scan-state name
-    labels::Vector{Symbol} # per-coordinate labels (length == size)
+    # Per-coordinate labels (length == size). `entry.labels` is always a
+    # `Vector{Symbol}`; an entry may hold the recipe that builds it on first read.
+    labels::Union{Vector{Symbol},_IndexedLabels}
     offset::Int # 1-based packed offset
     size::Int
     transform::Symbol # :identity | :exp | :logistic | :interval | :floored | :upper | :ordered | :simplex | :lkj
@@ -227,10 +252,18 @@ struct LayoutEntry
             dims, scan_blocks, sampling, positions = nothing, axes = nothing,
             bound_reads = (nothing, nothing),
             elementwise = (lo isa AbstractArray, hi isa AbstractArray)) =
-        new(kind, predictor, name, labels, offset, size, transform,
+        new(kind, predictor, name,
+            labels isa _IndexedLabels ? labels : convert(Vector{Symbol}, labels),
+            offset, size, transform,
             _layout_bound(lo), _layout_bound(hi), dims, scan_blocks, sampling,
             positions, axes, bound_reads, elementwise)
 end
+
+Base.getproperty(e::LayoutEntry, name::Symbol) =
+    name === :labels ? _entry_labels(getfield(e, :labels)) : getfield(e, name)
+# An entry's labels as it holds them, for a copy of the entry: reading
+# `entry.labels` would build them.
+_held_labels(e::LayoutEntry) = getfield(e, :labels)
 
 # Host transforms (`constrain`, `unconstrain`, `logjac` and the exported
 # vector/LKJ helpers) follow the number type of their input, so dual numbers,
@@ -255,24 +288,24 @@ _static_bound(b) = b isa Real || b isa AbstractArray{<:Real}
 _entry_eltype(e::LayoutEntry, ::Type{T}) where {T} =
     promote_type(T, _bound_type(e.lo), _bound_type(e.hi))
 LayoutEntry(kind::Symbol, predictor::Union{Nothing,Symbol}, name::Symbol,
-    labels::Vector{Symbol}, offset::Int, size::Int, transform::Symbol,
+    labels::Union{Vector{Symbol},_IndexedLabels}, offset::Int, size::Int, transform::Symbol,
     lo, hi, dims::Vector{Int}, blocks::Vector{LayoutEntry}) =
     LayoutEntry(kind, predictor, name, labels, offset, size, transform, lo, hi,
         dims, blocks, nothing)
 LayoutEntry(kind::Symbol, predictor::Union{Nothing,Symbol}, name::Symbol,
-    labels::Vector{Symbol}, offset::Int, size::Int, transform::Symbol,
+    labels::Union{Vector{Symbol},_IndexedLabels}, offset::Int, size::Int, transform::Symbol,
     lo, hi, dims::Vector{Int}) =
     LayoutEntry(kind, predictor, name, labels, offset, size, transform, lo, hi,
         dims, LayoutEntry[])
 # Legacy scalar/block entries carry no axes.
 LayoutEntry(kind::Symbol, predictor::Union{Nothing,Symbol}, name::Symbol,
-    labels::Vector{Symbol}, offset::Int, size::Int, transform::Symbol,
+    labels::Union{Vector{Symbol},_IndexedLabels}, offset::Int, size::Int, transform::Symbol,
     lo, hi) =
     LayoutEntry(kind, predictor, name, labels, offset, size, transform, lo,
         hi, Int[])
 # Non-interval entries omit the bounds.
 LayoutEntry(kind::Symbol, predictor::Union{Nothing,Symbol}, name::Symbol,
-    labels::Vector{Symbol}, offset::Int, size::Int, transform::Symbol) =
+    labels::Union{Vector{Symbol},_IndexedLabels}, offset::Int, size::Int, transform::Symbol) =
     LayoutEntry(kind, predictor, name, labels, offset, size, transform, NaN, NaN)
 
 # One block per sampled body statement, independent of the number of
@@ -576,10 +609,9 @@ function assign_layout(plan::StructuralPlan)
         if p.family === :cholesky_corr_lkj
             K = p.size
             packed = K * (K - 1) ÷ 2
-            labels = [Symbol(string(p.name) * "." * string(i)) for i in 1:packed]
             push!(entries,
-                LayoutEntry(:cholesky_corr, nothing, p.name, labels, offset,
-                    packed, :lkj))
+                LayoutEntry(:cholesky_corr, nothing, p.name,
+                    _IndexedLabels(p.name, [packed]), offset, packed, :lkj))
             offset += packed
             continue
         end
@@ -592,10 +624,9 @@ function assign_layout(plan::StructuralPlan)
         # their size. Constrained length recovers as
         # `_vector_constrained_size`.
         packed = transform === :simplex ? p.size - 1 : p.size
-        labels = [Symbol(string(p.name) * "." * string(i)) for i in 1:packed]
         push!(entries,
-            LayoutEntry(:vector, nothing, p.name, labels, offset, packed,
-                transform))
+            LayoutEntry(:vector, nothing, p.name, _IndexedLabels(p.name, [packed]),
+                offset, packed, transform))
         offset += packed
     end
     # Sequential-recurrence latents: one identity array slice per scan. The
@@ -1339,7 +1370,7 @@ function _resolved_entry(layout::LayoutTable, e::LayoutEntry, values)
     elseif e.transform === :upper
         all(isfinite, hi) || throw(ContractValidationError("[layout] upper bound for $(e.name) must be finite"))
     end
-    return LayoutEntry(e.kind, e.predictor, e.name, e.labels, e.offset,
+    return LayoutEntry(e.kind, e.predictor, e.name, _held_labels(e), e.offset,
         e.size, e.transform, lo, hi, e.dims,
         [_resolved_entry(layout, b, values) for b in e.scan_blocks], nothing,
         nothing, nothing, (nothing, nothing), e.elementwise)
@@ -2123,7 +2154,7 @@ end
 
 function _entry_reads!(reads, plan, tests, e::LayoutEntry, at, scan, bound_reads)
     with(positions, axes = nothing, blocks = e.scan_blocks) =
-        LayoutEntry(e.kind, e.predictor, e.name, e.labels, e.offset, e.size, e.transform,
+        LayoutEntry(e.kind, e.predictor, e.name, _held_labels(e), e.offset, e.size, e.transform,
             e.lo, e.hi, e.dims, blocks, e.sampling, positions, axes, bound_reads,
             e.elementwise)
     if e.kind === :integer
@@ -2168,7 +2199,7 @@ function _entry_reads!(reads, plan, tests, e::LayoutEntry, at, scan, bound_reads
             k += st isa ScanSetup ? b.size : 1
             start, stop, next = at isa Int && T isa Int ? (nothing, nothing, _read_add(at, b.size)) :
                 _block_reads!(reads, b.name, at, st isa ScanSetup ? b.size : steps)
-            push!(blocks, LayoutEntry(b.kind, b.predictor, b.name, b.labels, b.offset, b.size,
+            push!(blocks, LayoutEntry(b.kind, b.predictor, b.name, _held_labels(b), b.offset, b.size,
                 b.transform, b.lo, b.hi, b.dims, b.scan_blocks, b.sampling,
                 start === nothing ? nothing : (start, stop), nothing,
                 map(x -> x !== nothing && tests.reads_data(x) ? x : nothing, b.bound_reads),
@@ -2224,7 +2255,7 @@ function _program_entry(e::LayoutEntry)
         "[layout] the per-element bound of $(e.name) has no authored read; " *
         "the program would hold this binding's numbers"))
     e.bound_reads === (nothing, nothing) && return e
-    return LayoutEntry(e.kind, e.predictor, e.name, e.labels, e.offset, e.size,
+    return LayoutEntry(e.kind, e.predictor, e.name, _held_labels(e), e.offset, e.size,
         e.transform, lo, hi, e.dims, e.scan_blocks, e.sampling,
         e.positions, e.axes, (nothing, nothing), e.elementwise)
 end

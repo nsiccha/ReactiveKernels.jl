@@ -146,8 +146,10 @@ function _array_dim_size(plan::StructuralPlan, name::Symbol, label, d;
     if !haskey(plan.columns, M)
         # Sizing a declared axis needs the shape: a proved conflict in the
         # definition of M is Julia's dimension error, not a missing matrix.
-        shape = _value_axes(plan, M, something(active, Set{Symbol}()); data_axes = true,
-            throw_conflicts = true)
+        # The walk marks the names it is inside in a set of its own: `active`
+        # may be one a recorded data fact holds across bindings.
+        shape = _value_axes(plan, M, active === nothing ? Set{Symbol}() : copy(active);
+            data_axes = true, throw_conflicts = true)
         # Julia supplies singleton dimensions beyond an array's rank.
         shape === nothing || return k <= length(shape) ? shape[k] : 1
     end
@@ -693,14 +695,55 @@ _is_array_assignment(plan::StructuralPlan, name) = name isa Symbol &&
 _value_axes(plan::StructuralPlan, ex, seen::Set{Symbol} = Set{Symbol}();
         data_axes::Bool = false, symbolic_data::Bool = false, throw_conflicts::Bool = false) =
     _declared_dims(_value_metadata(plan, ex, seen; data_axes, symbolic_data, throw_conflicts))
-# A name's declared axes read the structure alone: once per structure.
-_value_axes(plan::StructuralPlan, ex::Symbol, seen::Set{Symbol} = Set{Symbol}();
-        data_axes::Bool = false, symbolic_data::Bool = false, throw_conflicts::Bool = false) =
-    data_axes || symbolic_data || !isempty(seen) ?
-        _declared_dims(_value_metadata(plan, ex, seen; data_axes, symbolic_data, throw_conflicts)) :
-        _structural(plan, (:value_axes, ex, throw_conflicts); columns = :none) do
-            _declared_dims(_value_metadata(plan, ex, seen; data_axes, throw_conflicts))
-        end
+# A name's declared axes read the structure alone: once per structure. With
+# bound data they also read facts of the data (the `_data_fact` leaves of
+# `_value_metadata`): once per structure and per value of those facts.
+function _value_axes(plan::StructuralPlan, ex::Symbol, seen::Set{Symbol} = Set{Symbol}();
+        data_axes::Bool = false, symbolic_data::Bool = false, throw_conflicts::Bool = false)
+    walk() = _declared_dims(_value_metadata(plan, ex, seen; data_axes, symbolic_data,
+        throw_conflicts))
+    (symbolic_data || !_structural_enabled()) && return walk()
+    if data_axes
+        # The names a walk is already inside decide where it stops.
+        within = isempty(seen) ? () : _sorted_names(seen)
+        dims = _data_facts(walk, plan, (:bound_value_axes, ex, throw_conflicts, within))
+        # Bindings share the recorded axes; a caller owns its result.
+        return dims === nothing ? nothing : copy(dims::Vector{Any})
+    end
+    isempty(seen) || return walk()
+    return _structural(walk, plan, (:value_axes, ex, throw_conflicts); columns = :none)
+end
+
+# The facts of the bound data that `_value_metadata` reads: a column's type
+# and axes, and the sizes the data decide. A fact's reader runs again on
+# later bindings, so it takes its plan as its argument. `within` holds the
+# names the walk is inside, which a size's own walk stops at: a set the
+# reader alone holds and nothing changes. Each fact has a key, so a walk
+# that meets one column or parameter many times reads it once.
+_column_metadata(plan::StructuralPlan, name::Symbol) =
+    _data_fact(plan -> _OS.value_info(plan.columns[name]), plan, (:column, name))
+_bound_array_dims(plan::StructuralPlan, p::ArrayParameter, within::Set{Symbol}) =
+    _data_fact(plan, (:array_dims, p.name, within)) do plan
+        p.family === :external ?
+            Any[_sampling_extent(plan, d, p.name) for d in p.dims] :
+            Any[_array_dim_size(plan, p, d; active = within) for d in p.dims]
+    end
+_bound_vector_size(plan::StructuralPlan, p::VectorParameter) =
+    _data_fact(plan, (:vector_size, p.name)) do plan
+        n = _resolve_vector_extent(p, plan, plan.columns, plan.responses).size
+        n === nothing && p.family === :simplex_dirichlet ?
+            _dirichlet_size(plan, p.args.arg1, p.label) : n
+    end
+_bound_plate_rows(plan::StructuralPlan, p::PlateParameter, within::Set{Symbol}) =
+    _data_fact(plan -> _plate_rows(plan, p; active = within), plan,
+        (:plate_rows, p.name, within))
+_bound_scan_length(plan::StructuralPlan, s::ScanSpec) =
+    _data_fact(plan -> _scan_length(plan, s), plan, (:scan_length, first(s.states)))
+# `nothing` when the data do not establish the iterator's extent.
+_bound_iterator_length(plan::StructuralPlan, iterator, within::Set{Symbol}) =
+    _data_fact(plan, (:iterator_length, iterator, within)) do plan
+        _value_iterator_length(plan, :plate, iterator, within; required = false)
+    end
 
 _metadata_axis(d::Int) = d >= 0 ? d : _OS.SymbolicAxis(d)
 _metadata_axis(::Nothing) = nothing
@@ -873,6 +916,9 @@ function _value_metadata(plan::StructuralPlan, ex, seen::Set{Symbol};
         plan, ex, seen, data_axes, symbolic_data, throw_conflicts)::_OS.ValueInfo
 end
 
+# Every read of bound data below (a column's value, `n_obs`, a size the data
+# decide) is a `_data_fact`, so `_value_axes` keeps a name's axes with the
+# facts they follow from.
 function _value_metadata(plan::StructuralPlan, ex, seen::Set{Symbol},
         data_axes::Bool, symbolic_data::Bool, throw_conflicts::Bool)
     ex isa Number && return _OS.known_info(ex)
@@ -882,7 +928,7 @@ function _value_metadata(plan::StructuralPlan, ex, seen::Set{Symbol},
         symbolic_data && input isa Symbol && haskey(plan.columns, input) &&
             return _symbolic_data_metadata(plan.columns[input], input)
         data_axes && input isa Symbol && haskey(plan.columns, input) &&
-            return _OS.value_info(plan.columns[input])
+            return _column_metadata(plan, input)
         return _is_bound_array_value_call(ex) ? _OS.ValueInfo() :
             _OS.ValueInfo(; axes = ())
     end
@@ -891,32 +937,22 @@ function _value_metadata(plan::StructuralPlan, ex, seen::Set{Symbol},
         symbolic_data && haskey(plan.columns, ex) &&
             return _symbolic_data_metadata(plan.columns[ex], ex)
         data_axes && haskey(plan.columns, ex) &&
-            return _OS.value_info(plan.columns[ex])
+            return _column_metadata(plan, ex)
         if _is_array_param(plan, ex)
             p = _array_param(plan, ex)
-            (data_axes && isbound(plan)) || return _parameter_metadata(p, p.dims)
-            push!(seen, ex)
-            r = p.family === :external ?
-                Any[_sampling_extent(plan, d, p.name) for d in p.dims] :
-                Any[_array_dim_size(plan, p, d; active = seen) for d in p.dims]
-            delete!(seen, ex)
-            return _parameter_metadata(p, r)
+            (data_axes && _data_fact(isbound, plan, (:isbound,))) ||
+                return _parameter_metadata(p, p.dims)
+            return _parameter_metadata(p, _bound_array_dims(plan, p, push!(copy(seen), ex)))
         end
         i = findfirst(v -> v.name === ex, plan.vector_parameters)
         if i !== nothing
             p = plan.vector_parameters[i]
-            sz = data_axes ? _resolve_vector_extent(p, plan, plan.columns,
-                plan.responses).size : p.size
-            data_axes && sz === nothing && p.family === :simplex_dirichlet &&
-                (sz = _dirichlet_size(plan, p.args.arg1, p.label))
-            return _sampled_metadata(Any[sz])
+            return _sampled_metadata(Any[data_axes ? _bound_vector_size(plan, p) : p.size])
         end
         if data_axes
             i = findfirst(p -> p.name === ex, plan.plate_parameters)
             if i !== nothing
-                push!(seen, ex)
-                n = _plate_rows(plan, plan.plate_parameters[i]; active = seen)
-                delete!(seen, ex)
+                n = _bound_plate_rows(plan, plan.plate_parameters[i], push!(copy(seen), ex))
                 return _parameter_metadata(plan.plate_parameters[i], Any[n])
             end
             i = findfirst(s -> ex in s.states, plan.scans)
@@ -926,7 +962,7 @@ function _value_metadata(plan::StructuralPlan, ex, seen::Set{Symbol},
                 # of a response that happens to consume another value.
                 (s.hi isa Int || haskey(plan.columns, s.hi)) ||
                     return _OS.ValueInfo()
-                return _sampled_metadata(Any[_scan_length(plan, s)])
+                return _sampled_metadata(Any[_bound_scan_length(plan, s)])
             end
         end
         i = findfirst(p -> p.name === ex, plan.parameters)
@@ -953,8 +989,7 @@ function _value_metadata(plan::StructuralPlan, ex, seen::Set{Symbol},
                  (length(indices.args) == 3 &&
                     indices.args[1] === GlobalRef(Base, :axes) &&
                     indices.args[3] isa Int))
-            n = _value_iterator_length(plan, :plate, _authored_spelling(indices),
-                seen; required = false)
+            n = _bound_iterator_length(plan, _authored_spelling(indices), copy(seen))
             n === nothing || return _OS.ValueInfo(; type_bound = AbstractVector,
                 axes = (Base.OneTo(n),))
         end
@@ -1710,7 +1745,8 @@ end
 # ── layout ───────────────────────────────────────────────────────────
 
 # Per-coordinate labels: `z.i` for one axis, Stan's `z.i.j` (row i,
-# column j, column-major packing) for two.
+# column j, column-major packing) for two. A layout entry holds the name and
+# shape and builds them when first read (`_IndexedLabels`).
 function _array_labels(name::Symbol, dims::Vector{Int})
     length(dims) == 1 && return [Symbol(name, ".", i) for i in 1:dims[1]]
     return [Symbol(name, ".", i, ".", j) for j in 1:dims[2] for i in 1:dims[1]]
@@ -1761,10 +1797,9 @@ function _array_layout_entries!(entries::Vector{LayoutEntry},
         elseif p.family === :lkj_cholesky
             K = dims[1]
             packed = K * (K - 1) ÷ 2
-            labels = [Symbol(p.name, ".", i) for i in 1:packed]
             transform = _lkj_uplo(p) === 'U' ? :lkj_upper : :lkj
             push!(entries, LayoutEntry(:cholesky_corr, nothing, p.name,
-                labels, offset, packed, transform, NaN, NaN, dims))
+                _IndexedLabels(p.name, [packed]), offset, packed, transform, NaN, NaN, dims))
             offset += packed
         elseif p.family === :lkj_cholesky_stack
             # Level k's K(K-1)/2 vine partials are contiguous (`L.p.k`,
@@ -1772,9 +1807,8 @@ function _array_layout_entries!(entries::Vector{LayoutEntry},
             # view, so one broadcast vine serves all S levels.
             K, S = dims[1], dims[3]
             P = K * (K - 1) ÷ 2
-            labels = [Symbol(p.name, ".", i, ".", k) for k in 1:S for i in 1:P]
             transform = _lkj_uplo(p) === 'U' ? :lkj_stack_upper : :lkj_stack
-            push!(entries, LayoutEntry(:array, nothing, p.name, labels,
+            push!(entries, LayoutEntry(:array, nothing, p.name, _IndexedLabels(p.name, [P, S]),
                 offset, P * S, transform, NaN, NaN, dims))
             offset += P * S
         elseif _is_slice_array(p)
@@ -1786,7 +1820,7 @@ function _array_layout_entries!(entries::Vector{LayoutEntry},
             pd = _slice_packed_dims(transform, dims)
             n = prod(pd)
             push!(entries, LayoutEntry(:array, nothing, p.name,
-                _array_labels(p.name, pd), offset, n, transform, NaN, NaN,
+                _IndexedLabels(p.name, pd), offset, n, transform, NaN, NaN,
                 dims))
             offset += n
         else
@@ -1799,7 +1833,7 @@ function _array_layout_entries!(entries::Vector{LayoutEntry},
             p.family === :uniform && _check_uniform_bounds(p, lo, hi)
             n = prod(dims)
             push!(entries, LayoutEntry(:array, nothing, p.name,
-                _array_labels(p.name, dims), offset, n, transform, lo, hi,
+                _IndexedLabels(p.name, dims), offset, n, transform, lo, hi,
                 dims, LayoutEntry[], nothing, nothing, nothing, (nothing, nothing),
                 (sides[1] && !(lo isa Real), sides[2] && !(hi isa Real))))
             offset += n
@@ -1947,7 +1981,7 @@ end
 # (`_elementwise_bound_read`).
 function _array_flat_entry(e::LayoutEntry, flat::Symbol)
     flatten(b, elementwise) = elementwise ? _elementwise_bound_read(e, b) : b
-    return LayoutEntry(:plate, nothing, flat, e.labels, e.offset, e.size,
+    return LayoutEntry(:plate, nothing, flat, _held_labels(e), e.offset, e.size,
         e.transform, flatten(e.lo, e.elementwise[1]), flatten(e.hi, e.elementwise[2]),
         Int[], LayoutEntry[], nothing, e.positions, nothing, (nothing, nothing),
         e.elementwise)

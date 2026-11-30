@@ -3150,7 +3150,9 @@ end
 function _value_iterator_length(plan::StructuralPlan, label,
         iterator, active = Set{Symbol}(); required::Bool = true)
     source = iterator.args[2]
-    shape = _value_axes(plan, source, active; data_axes = true)
+    # The walk marks the names it is inside in a set of its own: `active`
+    # may be one a recorded data fact holds across bindings.
+    shape = _value_axes(plan, source, copy(active); data_axes = true)
     # A response cannot determine an unrelated value's extent. Resolve
     # data and declared axes without running sampled values; an opaque
     # live result whose shape is unavailable remains a capability gap.
@@ -6941,7 +6943,7 @@ function _gaussian_argument_axes(plan, value::Symbol; cell::Bool)
             elseif term.kind === OffsetTerm
                 _gaussian_argument_axes(plan, only(term.columns); cell)
             elseif term.kind === ComposedTerm && !cell && isempty(term.options.subs)
-                _gaussian_expression_axes(plan, _composed_expr(plan, pred, term))
+                _gaussian_composition_axes(plan, pred, term)
             else
                 nothing
             end
@@ -6950,19 +6952,36 @@ function _gaussian_argument_axes(plan, value::Symbol; cell::Bool)
         end
         return domain
     end
-    _proven_scalar(plan, value) && return ()
+    # One read of the value's axes decides both a proven scalar
+    # (`_proven_scalar`) and an array's domain.
+    dims = _value_axes(plan, value; data_axes = true)
+    dims == Any[] && !_reads_rank0_data(plan, value) && return ()
     # An unmaterialized selected producer has its OUTER plate's axes in the
     # metadata. Those do not prove the shape of its current cell's result.
     cell && return nothing
-    return _gaussian_expression_axes(plan, value)
+    return _gaussian_dims_axes(dims)
 end
 _gaussian_argument_axes(plan, value; cell::Bool) = nothing
 
-function _gaussian_expression_axes(plan, ex)
-    dims = _value_axes(plan, ex; data_axes = true)
+_gaussian_expression_axes(plan, ex) =
+    _gaussian_dims_axes(_value_axes(plan, ex; data_axes = true))
+
+function _gaussian_dims_axes(dims)
     dims === nothing && return nothing
     all(d -> d isa Int, dims) || return nothing
     return Tuple(Base.OneTo(d) for d in dims)
+end
+
+# A composition's axes, once per structure and per value of the data facts
+# they follow from (`_data_facts`). Its rewritten expression is the first of
+# those facts: the rewrite reads which of its arguments this binding supplies.
+function _gaussian_composition_axes(plan::StructuralPlan, pred::PredictorSpec, term::TermSpec)
+    position = findfirst(t -> t === term, pred.terms)
+    return _data_facts(plan, (:gaussian_composition_axes, pred.name, position)) do
+        _gaussian_expression_axes(plan, _data_fact(plan, (:composed_expr, pred.name, position)) do plan
+            _composed_expr(plan, pred, term)
+        end)
+    end
 end
 
 function _cell_argument_domain(plan::StructuralPlan, r::LikelihoodSpec)
