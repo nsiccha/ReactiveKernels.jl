@@ -211,8 +211,12 @@ end
     end
     for n in (0,2,5)
         d = (; y=fill(0.2,n), m=[-0.3,0.8,1.2], s=0.7)
-        value, _, _ = _cjb_density(data_only,d,Float64[]; conditioned=(:y,))
+        value, built, bound = _cjb_density(data_only,d,Float64[]; conditioned=(:y,))
         @test value ≈ sum(logpdf(Normal(m,d.s),y) for m in d.m,y in d.y; init=0.0)
+        pw = Base.invokelatest(prepare_query(built,bound,:pointwise),Float64[]).y
+        @test bound.n_obs == n
+        @test length(pw) == n
+        @test all(pw .≈ [logpdf.(Normal.(d.m,d.s),y) for y in d.y])
     end
 end
 

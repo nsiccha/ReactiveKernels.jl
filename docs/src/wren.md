@@ -93,7 +93,7 @@ The function's arguments are the inputs the program reads, in the order its stat
 | `x ~ D(a, b)` | `x ~ D(a, b)` |
 | `@iid x ~ D(a, b) size=n` | `x[1:n] .~ D(a, b)` |
 | `@observe y ~ D(a, b)`, or `model \| (; y)` | `y ~ D(a, b)`, observed |
-| `@observe @iid y ~ D(a, b)` | `y .~ D.(a, b)`, observed |
+| `@observe @iid y ~ D(a, b)` | `y .~ D(a, b)`, observed |
 | `for i in R … end`, `@batch for i in R … end` | dotted statements, or `@plate for i in R … end` |
 | `name = value`, `@track name = value` | `name = value` |
 | top-level `@addloglikelihood value` | `score = value; score ~ LogDensity(Base.identity)`, with a fresh name |
@@ -102,7 +102,7 @@ The function's arguments are the inputs the program reads, in the order its stat
 | `x ~ iid(D(a, b), n)` | `x[1:n] .~ D(a, b)` |
 | `N, D = size(X)` | `(N, D) = size(X)` |
 
-An undotted constructor denotes one distribution. Constructors such as `Normal(m, s)` take number arguments in both languages. `@iid x ~ D(a, b) size=n` and `x[1:n] .~ D(a, b)` put every element under one distribution. A dotted constructor `D.(a, b)` builds one distribution per element from its arguments, and `from_wren` writes it wherever an argument is read per element. `to_wren` refuses an undotted scalar distribution constructor whose argument is not known to be a number, including inside a dotted `truncated` or `restricted` wrapper. RKPPL 0.1.288 lowers an observed array under a dotted constructor only, so `@observe @iid y ~ D(a, b)` is written `y .~ D.(a, b)`, which means the same for numbers. `Categorical(p)` takes the whole vector `p` and stays undotted, shared or per column (`Categorical(P[:, i])` in a loop).
+An undotted constructor denotes one distribution. Constructors such as `Normal(m, s)` take number arguments in both languages. `@iid x ~ D(a, b) size=n` and `x[1:n] .~ D(a, b)` put every element under one distribution. A dotted constructor `D.(a, b)` builds one distribution per element from its arguments, and `from_wren` writes it wherever an argument is read per element. `to_wren` refuses an undotted scalar distribution constructor whose argument is not known to be a number, including inside a dotted `truncated` or `restricted` wrapper. From RKPPL 0.1.290, observed shared draws also retain the undotted constructor: `@observe @iid y ~ D(a, b)` becomes `y .~ D(a, b)`. `Categorical(p)` takes the whole vector `p` and stays undotted, shared or per column (`Categorical(P[:, i])` in a loop).
 
 A Distributions.jl constructor in a Wren model keeps its name where `@rkppl` spells a distribution of its own by it. The WrenDists constructors `Normal`, `LogNormal`, `Cauchy`, `Laplace`, `Logistic`, `Exponential`, `Gamma`, `InverseGamma`, `Weibull`, `Beta`, `Uniform`, `Flat`, `Bernoulli`, `BernoulliLogit`, `Binomial`, `BinomialLogit`, `Categorical`, `NegativeBinomial`, `Poisson` and `PoissonLog` keep their names and arguments, with Wren's default arguments written out. `TDist(ν, μ, σ)` is `StudentT(ν, μ, σ)`. `HalfNormal(0, σ)` and `HalfCauchy(0, σ)` are `HalfNormal(σ)` and `HalfCauchy(σ)`; a half distribution with another location, and `HalfTDist`, is `truncated(D(…), 0, Inf)`. `PositiveFlat()` is `restricted(Flat(), 0, Inf)` and `TruncatedFlat(lo, hi)` is `restricted(Flat(), lo, hi)`. Towards Wren, a rate or probability written under a link (`Poisson.(exp.(eta))`, `Bernoulli.(logistic.(eta))`, `Binomial.(n, logistic.(eta))`) selects the WrenDists distribution on that scale.
 

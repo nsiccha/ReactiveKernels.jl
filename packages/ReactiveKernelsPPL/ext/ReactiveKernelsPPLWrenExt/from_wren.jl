@@ -5,7 +5,7 @@
 # | `x ~ D(a, b)`                                  | `x ~ D(a, b)`                         |
 # | `@iid x ~ D(a, b) size=n`                      | `x[1:n] .~ D(a, b)`                   |
 # | `@observe y ~ D(a, b)`, `model \| (; y)`        | `y ~ D(a, b)`, observed               |
-# | `@observe @iid y ~ D(a, b)`                    | `y .~ D.(a, b)`, observed             |
+# | `@observe @iid y ~ D(a, b)`                    | `y .~ D(a, b)`, observed             |
 # | `for i in R … x[i] ~ D(a[i], b) … end`         | `x .~ D.(a, b)`, or the `@plate` loop |
 # | `@batch for …`                                 | as `for`                              |
 # | `name = value`, `@track name = value`          | `name = value`                        |
@@ -493,11 +493,9 @@ _statement(stmt::Definition) = Expr(:(=), stmt.target, stmt.value)
 function _statement(d::Declaration)
     d.axes === nothing && return Expr(:call, :~, d.name, _law_expr(d.law))
     lhs = isempty(d.axes) ? d.name : Expr(:ref, d.name, d.axes...)
-    # A declared array drawn from one shared distribution states that
-    # distribution undotted, as `@iid` does. An observed array's statement is
-    # dotted even then, the only spelling `@rkppl` lowers for it, unless its
-    # law is over a whole vector, which every element shares undotted.
-    dotted = !d.shared || (d.observed && !_takes_vectors(d.law))
+    # `@iid` constructs one shared law, for declarations and observations
+    # alike. A per-element constructor retains its own broadcasting boundary.
+    dotted = !d.shared
     return Expr(:call, :.~, lhs, _law_expr(d.law; dotted))
 end
 _statement(p::Plate) = _macrocall(Symbol("@plate"),

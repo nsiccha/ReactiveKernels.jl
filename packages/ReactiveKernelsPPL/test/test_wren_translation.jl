@@ -93,15 +93,15 @@ end
 
 # WrenDists observation law of `theta` => the `@rkppl` law, and observed counts.
 const RESPONSES = [
-    :(WD.Normal(theta, 1.5)) => (:(Normal.(theta, 1.5)), [0.3, -1.2, 2.0]),
-    :(WD.Bernoulli(logistic(theta))) => (:(Bernoulli.(logistic(theta))), [1, 0, 1]),
-    :(WD.BernoulliLogit(theta)) => (:(BernoulliLogit.(theta)), [1, 0, 1]),
-    :(WD.Binomial(10, logistic(theta))) => (:(Binomial.(10, logistic(theta))), [3, 7, 10]),
-    :(WD.BinomialLogit(10, theta)) => (:(BinomialLogit.(10, theta)), [3, 7, 10]),
-    :(WD.Poisson(exp(theta))) => (:(Poisson.(exp(theta))), [0, 2, 5]),
-    :(WD.PoissonLog(theta)) => (:(PoissonLog.(theta)), [0, 2, 5]),
+    :(WD.Normal(theta, 1.5)) => (:(Normal(theta, 1.5)), [0.3, -1.2, 2.0]),
+    :(WD.Bernoulli(logistic(theta))) => (:(Bernoulli(logistic(theta))), [1, 0, 1]),
+    :(WD.BernoulliLogit(theta)) => (:(BernoulliLogit(theta)), [1, 0, 1]),
+    :(WD.Binomial(10, logistic(theta))) => (:(Binomial(10, logistic(theta))), [3, 7, 10]),
+    :(WD.BinomialLogit(10, theta)) => (:(BinomialLogit(10, theta)), [3, 7, 10]),
+    :(WD.Poisson(exp(theta))) => (:(Poisson(exp(theta))), [0, 2, 5]),
+    :(WD.PoissonLog(theta)) => (:(PoissonLog(theta)), [0, 2, 5]),
     :(WD.NegativeBinomial(2.5, logistic(theta))) =>
-        (:(NegativeBinomial.(2.5, logistic(theta))), [0, 2, 5]),
+        (:(NegativeBinomial(2.5, logistic(theta))), [0, 2, 5]),
 ]
 
 for (i, (wren, _)) in enumerate(RESPONSES)
@@ -292,7 +292,7 @@ end
     model = draws(3) | (; y = [0.3, -0.2, 1.1])
     @test clean(rkppl_source(model)) == clean(quote
         x ~ Normal(0.0, 1.0)
-        y .~ Normal.(x, 2.0)
+        y .~ Normal(x, 2.0)
     end)
     @test agrees(rkppl_logjoint(from_wren(model), (; x = 0.4)), wren_logjoint(model, (; x = 0.4)))
 end
@@ -420,7 +420,7 @@ end
         p ~ Beta(2.0, 3.0)
         k ~ Binomial(n, p)
         flag ~ Bernoulli(logistic(0.4))
-        y .~ Normal.(k + flag, 1.0)
+        y .~ Normal(k + flag, 1.0)
     end)
     point = (; p = 0.4, k = 2, flag = 1)
     reference = wren_logjoint(model, point)
