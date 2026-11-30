@@ -162,8 +162,8 @@ end
     data = Dict{Symbol,Any}(:y => [0.2, 0.3], :g => [1, missing])
     plan = lower_rkppl(ast, data; conditioned = (:y,))
     @test_throws ContractValidationError bind_data(plan, data)
-    # A missing response entry is skipped by the whole-response statement
-    # (provisional USER 1uhcm3b); the observed row keeps its density.
+    # Missing entries within the statement's selection are skipped
+    # automatically; the observed row keeps its density.
     observed = copy(data)
     observed[:g] = [1, 2]
     observed[:y] = [0.2, missing]

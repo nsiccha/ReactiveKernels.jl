@@ -317,30 +317,46 @@ end
     g = similar(u)
     sampler_value_and_gradient!(sampler, g, u)
     @test g ≈ _findiff_grad(w -> Base.invokelatest(ckern, w), u) rtol = 1e-5 atol = 1e-7
-    # refused: a partial range observes only some entries, exactly as it is
-    # for the same values bound as data (whole-response observations,
-    # provisional user decision 1uhcm3b).
+    # USER 1stmpbw: partial and empty ranges score precisely their selected
+    # entries, equally for computed response values and values bound as data.
     partial(lhs) = quote
         a ~ Normal(0, 1)
         s ~ Exponential(1)
         $lhs .~ Normal.(a, s)
     end
-    derived = try
-        _drc_kernel(Expr(:block, :(y = flatten_cells(raw)), partial(:(y[1:4])).args...), (:raw,))
-        nothing
-    catch e
-        e
+    for (lhs, rows) in ((:(y[1:4]), 1:4), (:(y[1:0]), 1:0))
+        derived = Expr(:block, :(y = flatten_cells(raw)), partial(lhs).args...)
+        for (source, data) in ((derived, (; raw = deepcopy(_DRC_RAW))),
+                (partial(lhs), (; y = copy(_DRC_FLAT))))
+            saved = deepcopy(data)
+            _, bound, built, kern = _drc_kernel(source, data)
+            u = unconstrain(built.layout, q)
+            oracle(v) = let p = constrain(built.layout, v)
+                _drc_oracle(p.a, p.s, _DRC_FLAT[rows])
+            end
+            sampler = prepare_sampler(built, bound, u; backend = _GEN_BACKEND)
+            value, gradient = sampler_value_and_gradient!(sampler, similar(u), u)
+            @test value ≈ oracle(u) rtol = 1e-12
+            @test gradient ≈ _findiff_grad(oracle, u) rtol = 1e-5 atol = 1e-7
+            pointwise = Base.invokelatest(prepare_query(built, bound, :pointwise), u)
+            @test only(values(pointwise)) ≈ logpdf.(Normal(q.a, q.s), _DRC_FLAT[rows])
+            @test isequal(data, saved)
+        end
     end
-    bound = try
-        bind_data(lower_rkppl(partial(:(y[1:4])), (:y,); conditioned = (:y,)), (; y = copy(_DRC_FLAT)))
-        nothing
-    catch e
-        e
+    # Selection follows Julia's indexing rules, including BoundsError.
+    invalid = partial(:(y[1:6]))
+    derived = Expr(:block, :(y = flatten_cells(raw)), invalid.args...)
+    for (source, data) in ((derived, (; raw = deepcopy(_DRC_RAW))),
+            (invalid, (; y = copy(_DRC_FLAT))))
+        error = try
+            _drc_kernel(source, data)
+            nothing
+        catch exception
+            exception
+        end
+        @test error isa Union{BoundsError,ContractValidationError}
+        @test occursin(r"BoundsError|outside|bounds", sprint(showerror, error))
     end
-    @test derived isa ContractValidationError
-    @test bound isa ContractValidationError
-    @test replace(sprint(showerror, derived), r"\s+" => " ") ==
-        replace(sprint(showerror, bound), r"\s+" => " ")
 end
 
 @testset "derived response: elementwise and reduction values" begin

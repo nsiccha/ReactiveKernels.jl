@@ -354,8 +354,8 @@ closed emitter-side. `trials` is the Binomial/BetaBinomial2 trial count
 (Int column or Int literal), `nothing` otherwise. `range` carries a literal
 `y[1:N]` range, or the indexed response expression for `eachindex`, `axes`
 and `:` selections, including positive literal trailing indices.
-`nothing` means the whole column. Literal one-dimensional ranges retain
-their full-cover check; indexed expressions select the stated response cells.
+`nothing` means the whole column. Authored ranges and indexed expressions
+select exactly the stated response cells, including an empty selection.
 An explicit indexed observation loop also selects its row operands before
 evaluating the retained cell; a top-level slice uses ordinary broadcasting.
 
@@ -2252,9 +2252,8 @@ function _response_slot_column(plan, r, name, what;
 end
 
 # ── Observed selections ──────────────────────────────────────────────
-# A top-level response slice observes its selected values. Missing entries
-# among those values are skipped automatically. The older full-coverage
-# policy remains on explicit loops and data-indexed observation gathers.
+# A response slice, explicit loop or data-indexed gather observes precisely
+# its selected values. Missing entries among them are skipped automatically.
 # A selection is a response range (a plate's `y[2:6]` or `y[axes(y, 2)]`,
 # `y[i, 1]`, `y[eachindex(x)]`) or a statement's data-indexed left-hand
 # side (`y[rows] .~ …`, which `_indexed_observation_definitions` rewrites
@@ -2298,10 +2297,6 @@ function _observed_selections(plan::StructuralPlan, columns::AbstractDict)
     return out
 end
 
-_entry_name(name, I::CartesianIndex) = "$name[$(join(Tuple(I), ", "))]"
-_entry_names(name, entries) = join((_entry_name(name, I) for I in first(entries, 3)), ", ") *
-    (length(entries) > 3 ? " and $(length(entries) - 3) more" : "")
-
 const _SHAPE_READS = (:axes, :eachindex, :size, :length)
 _is_shape_read(ex) = Meta.isexpr(ex, :call) && !isempty(ex.args) &&
     (ex.args[1] in _SHAPE_READS || (ex.args[1] isa GlobalRef &&
@@ -2325,8 +2320,8 @@ function _read_only_by_selection(plan::StructuralPlan, name::Symbol)
             found = true
         elseif x isa VectorAssignmentSpec &&
                 startswith(string(x.name), _OBSERVED_GATHER_PREFIX)
-            # The observation gather has already been checked for full
-            # coverage. It carries the same owned values and presence mask.
+            # The observation gather selects owned response values and
+            # their presence mask; it is not a separate model-value read.
             return nothing
         elseif _is_shape_read(x) || _is_presence_read(x)
             return nothing
@@ -2357,25 +2352,6 @@ function _read_only_by_selection(plan::StructuralPlan, name::Symbol)
         visit(getfield(r, f))
     end
     return !found
-end
-
-# Full coverage for explicit loops and data-indexed gathers applies even to
-# missing entries. Ordinary top-level slices retain Julia's selected value
-# (census B10/B10b); their unselected entries contribute no density.
-function _validate_observed_selections!(plan::StructuralPlan, columns::AbstractDict)
-    for s in _observed_selections(plan, columns)
-        s.kernel && s.array ∉ plan.indexed_observations && continue
-        value = columns[s.array]
-        # Out-of-range selections fail with their statement's own message.
-        checkbounds(Bool, value, s.index...) || continue
-        mask = falses(size(value))
-        mask[s.index...] .= true
-        left = [I for I in CartesianIndices(value) if !mask[I]]
-        isempty(left) || _fail(s.label, "partial observation of $(s.array) leaves " *
-            "$(_entry_names(s.array, left)) outside the statement — observe the " *
-            "whole response; missing observations are skipped automatically")
-    end
-    return columns
 end
 
 # The element type of a response port whose values carry none (all missing,
@@ -6631,13 +6607,11 @@ function _validate_response_data(plan::StructuralPlan)
         checked = grouped && _group_thresholds(plan, r) ?
             _with(r; thresholds = ThresholdRows(r.thresholds)) : r
         grouped || (_validate_response_data(checked, plan); continue)
-        # The loop range indexes the cells, which hold the arrays; it covers
-        # them all (a partial observation is refused), so every entry the
-        # cells observe is checked, however many entries a cell holds.
-        r.range isa Expr && _selected_response_column(plan, r)
+        # Validate every entry of the selected cells, however many entries
+        # a cell holds. Unselected cells supply no observations.
         entries = _cell_broadcast_entries(plan, r)
         if r.response in plan.nested_broadcasts && _cell_broadcast_response(entries, r)
-            entries = _cell_broadcast_entries(entries, r)
+            entries = _cell_broadcast_entries(entries, _with(r; range = nothing))
         end
         _validate_response_data(_with(checked; range = nothing), entries)
     end
@@ -6755,15 +6729,24 @@ end
 function _cell_broadcast_entries(plan::StructuralPlan, r::LikelihoodSpec)
     r.mi_jobs === nothing || _fail(r.label,
         "mi() missingness over a response holding arrays is not built yet")
-    y = plan.columns[r.response]
+    indices = r.range isa Expr ? _response_range_indices(plan, r) : nothing
+    y = indices === nothing ? plan.columns[r.response] : _selected_response_column(plan, r)
     # Operands broadcast against each cell's shape; an absent cell has no
     # values to read.
     cellshapes = y isa _AbsentCells ? [falses(d) for d in y.cells] : y
     perindex = plan.cell_broadcasts[r.response]
+    function selected_operand(name, value)
+        (indices === nothing || name ∉ perindex ||
+            _selected_cell_value(plan, r, name)) && return value
+        isempty(indices) && return eltype(value)[]
+        checkbounds(Bool, value, indices) ||
+            _fail(r.label, "indexed operand $name does not cover the authored response range")
+        return value[indices]
+    end
     arrays = Set{Symbol}(k for (k, v) in plan.columns if v isa AbstractArray)
     columns = copy(plan.columns)
     if _group_thresholds(plan, r) && !_computed_thresholds(plan, r)
-        cells = broadcast(y, columns[r.thresholds]) do yi, cuts
+        cells = broadcast(y, selected_operand(r.thresholds, columns[r.thresholds])) do yi, cuts
             fill(cuts, size(yi))
         end
         columns[r.thresholds] = _array_entries(cells)
@@ -6778,7 +6761,7 @@ function _cell_broadcast_entries(plan::StructuralPlan, r::LikelihoodSpec)
     for c in _response_reads(plan, _with(r; range = nothing), arrays;
             stop = Set{Symbol}((perindex..., r.response)))
         c === r.response && continue
-        v = plan.columns[c]
+        v = selected_operand(c, plan.columns[c])
         # Each index's array already has its cell's axes: the broadcast
         # would copy it unchanged.
         cells = c in perindex && _has_cell_axes(v, cellshapes) ? v : try
@@ -9341,7 +9324,6 @@ Base.@nospecializeinfer function _bind_data_latest(input_plan::StructuralPlan,
     # A derived response that evaluates to a number is one observation,
     # exactly like the same number bound as data.
     _scalar_responses_as_observations!(plan, columns)
-    _validate_observed_selections!(plan, columns)
     _prepare_missing_responses!(plan, columns)
     for (k, v) in roles
         haskey(columns, k) || throw(ContractValidationError(

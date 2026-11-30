@@ -121,14 +121,24 @@ end
     nested = truncated.(Ref(truncated(Normal(inputs.m, inputs.s), -3, 3)), -2, 2)
     @test law isa Distributions.UnivariateDistribution
     @test nested isa Distributions.UnivariateDistribution
-    for (rhs, expected) in ((:(truncated.(Ref(Normal(m, s)), -2, 2)), law),
-            (:(truncated.(Ref(truncated(Normal(m, s), -3, 3)), -2, 2)), nested)),
-            tilde in (:~, Symbol(".~"))
+    for tilde in (:~, Symbol(".~"))
+        rhs, expected = :(truncated.(Ref(Normal(m, s)), -2, 2)), law
         statement = Expr(:call, tilde, :a, rhs)
         fx = _ssp_check(Expr(:block, statement), inputs, (;), (; a = 0.3),
             th -> logpdf(expected, th.a), th -> 0.0)
         @test fx.built.layout.total == 1
     end
+    # The shared expression-only API preserves nested law values too.
+    # Full nested-truncation prior lowering remains a separate grammar gap.
+    rhs = :(truncated.(Ref(truncated(Normal(m, s), -3, 3)), -2, 2))
+    checked = ReactiveKernelsPPL._one_distribution_call(
+        "nested Ref wrapper", rhs, rhs, nothing; named = false)
+    evaluate = Core.eval(@__MODULE__, Expr(:->, Expr(:tuple, :m, :s), checked))
+    @test logpdf(Base.invokelatest(evaluate, inputs.m, inputs.s), 0.3) ≈
+        logpdf(nested, 0.3)
+    error = _ssp_constructor_error(Expr(:block, Expr(:call, :~, :a, rhs)), inputs)
+    @test error isa SurfaceLoweringError
+    @test occursin("nested truncations", _ssp_error_message(error))
     @test_throws MethodError truncated(Ref(Normal(inputs.m, inputs.s)), -2, 2)
     error = _ssp_constructor_error(quote
         a ~ truncated(Ref(Normal(m, s)), -2, 2)

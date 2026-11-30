@@ -92,6 +92,12 @@ is invalid.
 Observed scalar-law slices retain their authored selection. For example,
 `y[1:2] .~ Normal(m, s)` uses the first two observations when the bound `y`
 has three elements; changing the unselected tail does not change its density.
+Authored loops and data-indexed gathers follow the same rule, including
+empty selections. This replaces the previous full-response coverage refusal
+under the user's selection decision `1stmpbw`. Bounds checks remain, and
+missing entries are skipped automatically within the selected entries.
+Array-valued observation cells select their outer cells and per-index
+operands before evaluating each cell's broadcast.
 
 `StructuralPlan` has a new last field, `number_arguments`: the data
 an undotted constructor reads as an argument, each with the message a binding

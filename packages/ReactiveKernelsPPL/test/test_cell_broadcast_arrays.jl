@@ -363,12 +363,49 @@ _cba_pick(t, picks, rate) = t[picks] .* exp(rate)
     local_cell = program(:(eachindex(t)), first(first(cells)))
     bindwith(ast, data) = bind_data(lower_rkppl(ast, data; conditioned = (:y,),
         mod = @__MODULE__), data)
-    # refused: the loop indexes `y` outside its entries (Julia's BoundsError),
-    # or leaves entries unobserved (whole-response observation, USER `1uhcm3b`)
+    # Refused: the loop indexes `y` outside its entries (Julia's BoundsError).
     @test_throws "indexes outside" bindwith(local_cell,
         merge(data, Dict(:t => [t; [[1.0]]], :picks => [picks; [Int[]]])))
-    @test_throws "partial observation" bindwith(local_cell,
-        merge(data, Dict(:t => t[1:3], :picks => picks[1:3])))
+    # USER 1stmpbw: the loop scores exactly its authored indices. The fourth
+    # response cell is outside this loop, while its empty third cell remains.
+    selected = merge(data, Dict(:t => t[1:3], :picks => picks[1:3]))
+    saved = deepcopy(selected)
+    bound = bindwith(local_cell, selected)
+    built = build_kernel(bound)
+    selected_entry = last(first(cells))
+    selected_oracle(v) = let q = constrain(built.layout, v)
+        logpdf(Normal(), q.a) + logpdf(Normal(), q.b) +
+            logpdf(Exponential(1), q.sigma) + logjac(built.layout, v) +
+            sum(sum(selected_entry(q, i); init = 0.0) for i in 1:3; init = 0.0)
+    end
+    u = unconstrain(built.layout, (; a = 0.25, b = -0.3, sigma = 0.8))
+    sampler = prepare_sampler(built, bound, u;
+        backend = AutoEnzyme(; mode = Enzyme.Reverse))
+    value, gradient = sampler_value_and_gradient!(sampler, similar(u), u)
+    @test value ≈ selected_oracle(u) rtol = 1e-10
+    @test gradient ≈ _cba_fd(selected_oracle, u) rtol = 1e-5 atol = 1e-7
+    pointwise = Base.invokelatest(prepare_query(built, bound, :pointwise), u).y
+    q = constrain(built.layout, u)
+    @test length.(pointwise) == collect(sizes[1:3])
+    @test all(pointwise .≈ [selected_entry(q, i) for i in 1:3])
+    @test isequal(selected, saved)
+    # Reuse the same build with a longer, non-finite unselected tail. Only
+    # the fourth response cell changes; the loop still selects indices 1:3.
+    changed_tail = deepcopy(selected)
+    changed_tail[:y][4] = [NaN, Inf, -Inf, 99.0]
+    changed_saved = deepcopy(changed_tail)
+    rebound = bind_data(bound, changed_tail)
+    reused = prepare_sampler(built, rebound, u;
+        backend = AutoEnzyme(; mode = Enzyme.Reverse))
+    changed_value, changed_gradient = sampler_value_and_gradient!(reused, similar(u), u)
+    @test isfinite(changed_value) && all(isfinite, changed_gradient)
+    @test changed_value ≈ value rtol = 1e-12
+    @test changed_gradient ≈ gradient rtol = 1e-12 atol = 1e-12
+    changed_pointwise = Base.invokelatest(prepare_query(built, rebound, :pointwise), u).y
+    @test length.(changed_pointwise) == collect(sizes[1:3])
+    @test all(changed_pointwise .≈ pointwise)
+    @test isequal(changed_tail, changed_saved)
+    @test isequal(selected, saved)
     # refused: data read per index must broadcast with each index's response
     # array, as Julia requires (DimensionMismatch)
     @test_throws "`x` does not broadcast" bindwith(

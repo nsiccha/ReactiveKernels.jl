@@ -11,18 +11,12 @@ function _cap_range_fixture(kind, n)
     rows = kind === :literal_single ? (3:3) : (2:n)
     data = Dict{Symbol,Any}(:y => kind in (:matrix, :free_matrix, :axis1_matrix_inactive, :literal_matrix) ? hcat(y, y .+ 10) : y,
         :x => kind === :axis1_matrix_inactive ? hcat(x, fill(-1.0, n)) : x)
-    # Rejected partial-observation fixtures retain the old missing entries
-    # to verify that missing data cannot authorize an authored subset.
+    # Selection is independent of missingness: unselected entries remain
+    # present, and changing them must not change the authored density.
     observed = kind in (:top_singleton, :singleton, :inactive, :singleton_latent) ?
         (1:min(n, 1)) : literal ? rows : (1:n)
-    # A matrix response observed by column (`y[i, 1]`, or `y[i]` over its
-    # first axis) leaves its second column `missing`.
-    if kind in (:matrix, :literal_matrix, :axis1_matrix_inactive)
-        data[:y] = Union{Missing,Float64}[j == 1 && i in observed ? y[i] : missing
-            for i in 1:n, j in 1:2]
-    elseif observed != 1:n
-        data[:y] = Union{Missing,Float64}[i in observed ? y[i] : missing for i in 1:n]
-    end
+    selected = falses(size(data[:y]))
+    selected[observed] .= true
     ast = quote
         a ~ Normal(0, 1)
         b ~ Normal(0, 1)
@@ -88,7 +82,7 @@ function _cap_range_fixture(kind, n)
         prior + sum(pointwise(v); init=0.0)
     end
     sampler = prepare_sampler(built, bound, u; backend=AutoEnzyme(; mode=Enzyme.Reverse))
-    return (; kind, plan, bound, built, u, sampler, pointwise, oracle, data)
+    return (; kind, plan, bound, built, u, sampler, pointwise, oracle, data, selected)
 end
 
 function _cap_range_fd(f, u)
@@ -98,7 +92,9 @@ end
 
 @testset "response ranges preserve Julia indexing and selected cells" begin
     for kind in (:cross_index, :cross_axis, :colon, :top_singleton,
-            :cross_cell, :free_matrix, :longer_inactive)
+            :cross_cell, :free_matrix, :longer_inactive, :singleton, :inactive,
+            :matrix, :singleton_latent, :axis1_matrix_inactive, :literal_tail,
+            :literal_whole, :literal_single, :literal_matrix)
         fx = _cap_range_fixture(kind, 4)
         value, gradient = sampler_value_and_gradient!(fx.sampler, similar(fx.u), fx.u)
         @test value ≈ fx.oracle(fx.u)
@@ -110,14 +106,14 @@ end
         else
             @test pw.y ≈ fx.pointwise(fx.u)
             @test size(pw.y) == size(fx.pointwise(fx.u))
+            if !all(fx.selected)
+                changed = deepcopy(fx.data)
+                changed[:y][.!fx.selected] .= 31.0
+                rebound = bind_data(fx.plan, changed)
+                @test Base.invokelatest(prepare_query(fx.built, rebound, :likelihood), fx.u) ≈
+                    sum(fx.pointwise(fx.u); init = 0.0)
+            end
         end
-    end
-end
-
-@testset "explicit loop response subsets are refused even with missing outside them" begin
-    for kind in (:singleton, :inactive, :matrix, :singleton_latent,
-            :axis1_matrix_inactive, :literal_tail, :literal_whole, :literal_single, :literal_matrix)
-        @test_throws ContractValidationError _cap_range_fixture(kind, 4)
     end
 end
 
@@ -132,7 +128,7 @@ end
     end
 end
 
-@testset "literal plate observations cover the whole response" begin
+@testset "literal plate observations select rows and skip missing values" begin
     x, y = collect(range(0.2, 0.8; length=6)), collect(range(-0.2, 0.4; length=6))
     loop(R) = quote
         a ~ Normal(0, 1)
@@ -142,9 +138,10 @@ end
             y[i] ~ Normal(mu, 0.7)
         end
     end
-    # A literal loop covers the whole response and skips missing entries
-    # automatically, retaining the full pointwise axis.
-    for (R, rows) in ((:(1:6), 1:6),)
+    # USER decision 1stmpbw: score exactly the authored entries. A missing
+    # selected entry contributes zero and keeps its pointwise position.
+    for (R, rows) in ((:(1:6), 1:6), (:(2:6), 2:6), (:(1:4), 1:4),
+            (:(3:3), 3:3), (:(1:0), 1:0), (:(5:4), 5:4))
         data = (; x, y = Union{Missing,Float64}[
             i == 3 ? missing : y[i] for i in eachindex(y)])
         saved = deepcopy(data)
@@ -163,16 +160,6 @@ end
         @test length(output.y) == length(rows)
         @test isequal(data, saved)
     end
-    # Refused under provisional user decision `1uhcm3b`: observation statements
-    # cover the whole response, with missing entries skipped by binding.
-    for R in (:(2:6), :(1:4))
-        plan = lower_rkppl(loop(R), (; y, x); conditioned=(:y, :x))
-        @test_throws ContractValidationError bind_data(plan, (; y, x))
-    end
-    # Missing entries do not authorize a partial authored range.
-    ym = Union{Missing,Float64}[i == 3 ? missing : y[i] for i in 1:6]
-    @test_throws ContractValidationError bind_data(lower_rkppl(loop(:(3:3)),
-        (; y = ym, x); conditioned=(:y, :x)), (; y = ym, x))
     for R in (:(2:7), :(0:3))
         plan = lower_rkppl(loop(R), (; y, x); conditioned=(:y, :x))
         # refused: the loop reads `y[7]` / `y[0]` outside the six bound rows

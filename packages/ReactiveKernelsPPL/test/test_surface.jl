@@ -3446,18 +3446,33 @@ _plate_gauss(R) = Expr(:block,
             Expr(:call, :.~, :(y[1:6]), :(Normal.(mu, s)))), (:y, :x); conditioned = (:y, :x))
     @test repr(ranged.responses[1].range) == repr(:(y[1:6]))
     @test _surface_bound_density_equal(lit, ranged, cols, [0.5, -0.25, 0.1])
-    # PROVISIONAL user decision `1uhcm3b`: authored subsets are refused,
-    # including when every omitted response entry is missing.
+    # USER decision 1stmpbw: the authored loop observes only its entries,
+    # whether unselected entries are present or missing.
     masked(rows) = merge(cols, Dict(:y => Union{Missing,Float64}[
         i in rows ? cols[:y][i] : missing for i in eachindex(cols[:y])]))
-    # refused: `1:4` is a partial observation (`1uhcm3b`, provisional).
-    @test_throws ContractValidationError bind_data(lower_rkppl(
-        _plate_gauss(:(1:4)), (:y, :x); conditioned = (:y, :x)), cols)
-    # Literal iteration does not authorize partial observation.
     for (R, rows) in ((:(1:4), 1:4), (:(2:6), 2:6), (:(3:3), 3:3), (:(1:0), 1:0), (:(5:4), 5:4))
         plan = lower_rkppl(_plate_gauss(R), (:y, :x); conditioned = (:y, :x))
         @test repr(plan.responses[1].range) == repr(:(y[$(first(rows)):$(last(rows))]))
-        @test_throws ContractValidationError bind_data(plan, masked(rows))
+        for data in (cols, masked(rows))
+            saved = deepcopy(data)
+            bound = bind_data(plan, data)
+            built = build_kernel(bound)
+            u = [0.5, -0.25, 0.1]
+            th = constrain(built.layout, u)
+            expected = [logpdf(Normal(th.a + th.b * cols[:x][i], th.s),
+                cols[:y][i]) for i in rows]
+            @test Base.invokelatest(prepare_query(built, bound, :likelihood), u) ≈
+                sum(expected; init = 0.0)
+            @test Base.invokelatest(prepare_query(built, bound, :pointwise), u).y ≈ expected
+            changed = deepcopy(data)
+            for i in eachindex(changed[:y])
+                i in rows || (changed[:y][i] = 41.0)
+            end
+            rebound = bind_data(plan, changed)
+            @test Base.invokelatest(prepare_query(built, rebound, :likelihood), u) ≈
+                sum(expected; init = 0.0)
+            @test isequal(data, saved)
+        end
     end
     # refused: the loop reads `y[7]` or `y[0]` outside the six bound rows
     # (standing @rkppl language principle 3: Julia indexing safety).
