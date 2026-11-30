@@ -33,20 +33,24 @@ end
     end
 end
 
-@testset "beta-binomial JAX retains product loops" begin
+@testset "beta-binomial JAX product is loop-free and does not grow with the data" begin
     have = (:shapes, :ns, :ys)
     native = prepare(_beta_binomial_jax_cells; have, want = :total)
     source = jax_source(_beta_binomial_jax_cells; have, want = :total)
-    @test occursin("jax.lax.while_loop", string(source))
+    # The rising factorial's product runs over a fixed 64 masked factors
+    # (RK 0.1.439), so the module holds no loop for it.
+    @test !occursin("jax.lax.while_loop", string(source))
     # Array sizes remain data; generating with different known data must not
-    # replicate the numerical loop bodies. Compare definitions, not constants.
+    # replicate the numerical bodies. Compare definitions, not constants.
     emitted = [string(jax_source(_beta_binomial_jax_cells; have, want = :total,
         data = (; ns = fill(32, size), ys = fill(17, size)))) for size in (1, 17, 129)]
     @test allequal(count("jax.lax.while_loop", src) for src in emitted)
+    @test allequal(count("\ndef ", src) for src in emitted)
+    @test allequal(count("jnp.where(", src) for src in emitted)
     if rk_jax_available()
         # Inspect reachable primal and reverse traces, including nested bodies.
-        # These counts diagnose this fixed program's retained iteration as the
-        # data length grows; they are not a general optimizer policy.
+        # These counts diagnose that this fixed program stays the same size as
+        # the data length grows; they are not a general optimizer policy.
         mktempdir() do dir
             write(joinpath(dir, "bb.py"), source)
             write(joinpath(dir, "trace.py"), raw"""
@@ -71,8 +75,8 @@ for size in (1, 17, 129):
     inventory = []
     for f in (bb.kernel, jax.grad(bb.kernel)):
         names = primitives(jax.make_jaxpr(f)(shapes, ns, ys))
-        assert 'while' in names, names
-        inventory.append((len(names), names.count('while'), names.count('scan')))
+        assert 'while' not in names and 'scan' not in names, names
+        inventory.append((len(names), names.count('select_n'), names.count('log')))
     inventories.append(inventory)
 assert inventories[0] == inventories[1] == inventories[2], inventories
 print('BETA_BINOMIAL_TRACE_OK', inventories)
