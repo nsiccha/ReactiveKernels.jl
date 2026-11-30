@@ -19,7 +19,7 @@ function _wide_column(::Type{T}, n) where {T}
     T === Vector{Int} && return collect(1:n)
     T === Vector{String} && return [string(j) for j in 1:n]
     T === Matrix{Float64} && return ones(n, 2)
-    T === Vector{Bool} && return isodd.(1:n)
+    T === Vector{Bool} && return Bool[isodd(i) for i in 1:n]
     T === Vector{Int32} && return Int32.(1:n)
     T === Vector{Float32} && return ones(Float32, n)
     error("no column of type $T")

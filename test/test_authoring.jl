@@ -597,18 +597,17 @@ end
               ReactiveKernels.canon_id(identity_graph, identity_model.y.id)
         @test @inferred(prepare(identity_model)(3)) == 3
 
-        @test_throws ArgumentError begin
-            @kernel nested_bad_input(x::Int) = begin
-                (shifted::Float64, squared::Float64) = nested_piece(x)
-                return shifted
-            end
+        @kernel nested_bad_input(x::Int) = begin
+            (shifted::Float64, squared::Float64) = nested_piece(x)
+            return shifted
         end
-        @test_throws ArgumentError begin
-            @kernel nested_bad_output(x::Float64) = begin
-                (shifted::Int, squared::Float64) = nested_piece(x)
-                return shifted
-            end
+        @test_throws MethodError prepare(nested_bad_input)(2)
+        @kernel nested_bad_output(x::Float64) = begin
+            (shifted::Int, squared::Float64) = nested_piece(x)
+            return shifted
         end
+        @test prepare(nested_bad_output)(2.0) === 3
+        @test_throws InexactError prepare(nested_bad_output)(2.5)
         # A multi-output call bound to one name is the tuple `nested_piece(x)`
         # returns at runtime: the child is spliced and its outputs packed.
         # (`nested_piece` is a testset local, so the splice happens when the

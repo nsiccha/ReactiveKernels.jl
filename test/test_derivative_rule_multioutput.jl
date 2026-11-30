@@ -98,3 +98,66 @@ end
     @test @inferred(G.rule(a, b)) == y
     @test @inferred(stage_primal(G.rule, Val(3), a, b))[1] == y
 end
+
+module EncodedDeclarationGraphs
+using ReactiveKernels
+
+@kernel identity_graph(x::Real, xdot::Real, seed::Real) = begin
+    y::Float64 = x
+    ydot::Float64 = xdot
+    xbar::Float64 = seed
+    return y, ydot, xbar
+end
+const identity_rule = derivative_rule(identity_graph; primal = :y,
+    directions = (x = :xdot,), tangent = :ydot,
+    covector = :seed, cotangents = (x = :xbar,))
+
+@kernel scalar_graph(x::Real) = begin
+    y::Float64 = x
+    dx::Float64 = 1
+    return y, dx
+end
+const scalar_rule = scalar_derivative_rule(scalar_graph;
+    primal = :y, partials = (x = :dx,))
+
+@kernel unused_graph(x::Float64) = begin
+    y::Float64 = 1
+    dx::Float64 = 0
+    return y, dx
+end
+const unused_rule = scalar_derivative_rule(unused_graph;
+    primal = :y, partials = (x = :dx,))
+
+@kernel strict_child(x::Float64) = x
+@kernel nested_graph(x::Real) = begin
+    y = strict_child(x)
+    dx::Float64 = 1
+    return y, dx
+end
+const nested_rule = scalar_derivative_rule(nested_graph;
+    primal = :y, partials = (x = :dx,))
+end
+
+@testset "encoded derivative cuts preserve authored checks and conversions" begin
+    G = EncodedDeclarationGraphs
+    @test @inferred(G.scalar_rule(2)) === 2.0
+    @test derivative_cut(G.scalar_rule, (true,), 2) === (2.0, 1.0)
+    @test_throws MethodError G.scalar_rule("2")
+    @test G.unused_rule(2.0) === 1.0
+    @test_throws MethodError G.unused_rule(2)
+    @test_throws MethodError derivative_cut(G.unused_rule, (true,), 2)
+    @test G.nested_rule(2.0) === 2.0
+    @test derivative_cut(G.nested_rule, (true,), 2.0) === (2.0, 1.0)
+    @test_throws MethodError G.nested_rule(2)
+    @test_throws MethodError derivative_cut(G.nested_rule, (true,), 2)
+    @test @inferred(G.identity_rule(2)) === 2.0
+    @test forward_cut(G.identity_rule, 2, 3) === (2.0, 3.0)
+    @test reverse_cut(G.identity_rule, Val(1), 2, 5) === (5.0,)
+    @test_throws MethodError forward_cut(G.identity_rule, "2", 3)
+    @test_throws MethodError reverse_cut(G.identity_rule, Val(1), "2", 5)
+    @test_throws MethodError stage_primal(G.identity_rule, Val(1), "2")
+    primal, tape = stage_primal(G.identity_rule, Val(1), 2)
+    @test primal === 2.0
+    @test stage_reverse(G.identity_rule, Val(1), tape, 5) === (5.0,)
+    @test_throws MethodError stage_reverse(G.identity_rule, Val(1), tape, "5")
+end

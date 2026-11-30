@@ -36,7 +36,7 @@ function _call_metadata(ex::Expr, args::Vector{OutputSignatures.ValueInfo},
         getindex, false
     elseif ex.head === :call && !isempty(ex.args)
         callee = ex.args[1]
-        if callee isa Symbol && startswith(String(callee), ".") && callee !== :.
+        if callee isa Symbol && _is_broadcast_operator(callee)
             _metadata_callable(Symbol(String(callee)[2:end]), mod, shadowed), true
         else
             _metadata_callable(callee, mod, shadowed), false
@@ -53,11 +53,10 @@ function _call_metadata(ex::Expr, args::Vector{OutputSignatures.ValueInfo},
     # the ordinary ^ call can throw instead. Normalize syntax, not a guessed
     # numerical rule, and keep alias calls (pow(x, n)) as ordinary calls.
     callee = first(ex.args)
-    power_syntax = callee in (:^, Symbol(".^")) ||
-        (callee isa GlobalRef && callee.name === :^)
+    power_callee = callee === Symbol(".^") ? :^ : callee
     operands = ex.head === :call ? ex.args[2:end] :
         Meta.isexpr(ex, :., 2) && Meta.isexpr(ex.args[2], :tuple) ? ex.args[2].args : ()
-    if f === Base.:^ && power_syntax && length(operands) == 2 && operands[2] isa Integer
+    if f === Base.:^ && _kernel_literal_power(power_callee, operands)
         f = Base.literal_pow
         args = OutputSignatures.ValueInfo[OutputSignatures.known_info(Base.:^),
             args[1], OutputSignatures.known_info(Val(operands[2]))]
