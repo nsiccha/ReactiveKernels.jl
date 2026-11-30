@@ -799,6 +799,9 @@ function _lower_model_latest(m::RKPPLModel, supplied; conditioned = keys(m.condi
     source, _ = _documentation_source(m.ast)
     documentation = copy(m.documentation)
     ast = Expr(:block, _desugar_destructuring(source.args)...)
+    ast = _normalize_scalar_sampling(ast, data, m.mod; observing,
+        scalars = Set{Symbol}(k for (k, v) in values if v isa Number),
+        arrays = Set{Symbol}(k for (k, v) in values if v isa AbstractArray))
     # Observations the call leaves without a value bind absent.
     union!(data, _conditioned_without_value(ast, observing, data,
         _conditioned_parameters(ast, observing, m.mod)))
@@ -813,8 +816,6 @@ function _lower_model_latest(m::RKPPLModel, supplied; conditioned = keys(m.condi
     _all_symbols!(used, ast)
     ctx = _ScopeExpansion(scopes, Dict(s.binding => s for s in scopes),
         _scope_name_paths(scopes), used)
-    ast, draw_source, scopes = _draw_source(ast, m.mod, data, observing, scopes)
-    expanded = RKPPLModel(ast, m.mod)
     for (path, value) in scoped_observed
         parts = Symbol.(split(String(path), '.'))
         nm = _resolve_scope_properties(foldl((a,b) -> Expr(:., a, QuoteNode(b)), parts), ctx)
@@ -823,6 +824,11 @@ function _lower_model_latest(m::RKPPLModel, supplied; conditioned = keys(m.condi
         push!(observing, nm)
         push!(data, nm)
     end
+    ast = _normalize_scalar_sampling(ast, data, m.mod; observing,
+        scalars = Set{Symbol}(k for (k, v) in values if v isa Number),
+        arrays = Set{Symbol}(k for (k, v) in values if v isa AbstractArray))
+    ast, draw_source, scopes = _draw_source(ast, m.mod, data, observing, scopes)
+    expanded = RKPPLModel(ast, m.mod)
     observed_parameters = _conditioned_declarations(expanded.ast, observing)
     setdiff!(data, observed_parameters)
     # Response LHSs are data only through the explicit conditioning set.
@@ -955,6 +961,9 @@ function _conditioned_without_value(ast, observing, data, declarations)
         _top_level_definitions(ast))
 end
 
+# Scalar spellings have been normalized before this scan. A remaining bare
+# `.~` has an array result or an unresolved shape and retains the existing
+# omitted-observation role.
 function _unsupplied_responses(ast, data)
     out = Set{Symbol}()
     for raw in ast.args
@@ -1213,10 +1222,18 @@ function _lower_rkppl(ast, data_names, scalars::Set{Symbol}, mod::Module,
         _sfail("lower_rkppl takes a `begin ... end` block AST")
     ast, documentation = _documentation_source(ast)
     ast = Expr(:block, _desugar_destructuring(ast.args)...)
+    ast = _normalize_scalar_sampling(ast, data, mod; scalars, observing,
+        unbound_scalars = true,
+        arrays = values === nothing ? Set{Symbol}() :
+            Set{Symbol}(k for (k, v) in pairs(values) if v isa AbstractArray))
     primitive = _conditioned_parameters(ast, observing, mod)
     setdiff!(data, primitive)
     union!(data, _conditioned_without_value(ast, observing, data, primitive))
     ast, scopes = _expand_submodels(ast, data, mod; with_scopes = true, documentation)
+    ast = _normalize_scalar_sampling(ast, data, mod; scalars, observing,
+        unbound_scalars = true,
+        arrays = values === nothing ? Set{Symbol}() :
+            Set{Symbol}(k for (k, v) in pairs(values) if v isa AbstractArray))
     ast, draw_source, scopes = _draw_source(ast, mod, data, observing, scopes)
     observed_parameters = _conditioned_declarations(ast, observing)
     setdiff!(data, observed_parameters)
@@ -1293,7 +1310,170 @@ function _ordinary_sampling(s)
          rhs.args[1] in (:truncated, :restricted)) || _external_rhs(rhs)
 end
 
+# Decide scalar broadcasting from the surrounding program, before response
+# routing and argument hoisting erase that context. A known constructor call
+# produces one scalar law (or throws); a dotted call does so only when its
+# arguments are known numbers. Opaque results remain on their existing path.
+_scalar_sampling_constructor(ex) = (p = _constructor_parts(ex)) !== nothing &&
+    p.head ∉ _VECTOR_PARAMETER_FAMILIES &&
+    (p.head in _SCALAR_PRIOR_HEADS || p.head in _DISTRIBUTION_WRAPPERS ||
+     p.head in _SCALAR_RESPONSE_HEADS || p.head in _FUSED_RESPONSE_HEADS)
+
+function _sampling_number(ex, scalars, arrays, definitions, data, mod,
+        active = Set{Symbol}())
+    ex isa Number && return true
+    if ex isa Symbol
+        ex in arrays && return false
+        ex in scalars && return true
+        if haskey(definitions, ex)
+            ex in active && return false
+            push!(active, ex)
+            result = _sampling_number(definitions[ex], scalars, arrays,
+                definitions, data, mod, active)
+            delete!(active, ex)
+            return result
+        end
+        ex in data && return false
+        return _module_number(mod, ex)
+    end
+    ex isa GlobalRef && return _module_number(ex.mod, ex.name)
+    ex isa Expr || return false
+    _is_bound_value_call(ex) &&
+        return ex.args[1] === GlobalRef(@__MODULE__, :_bound_value)
+    number(a) = _sampling_number(a, scalars, arrays, definitions, data, mod, active)
+    ex.head === :if && length(ex.args) == 3 &&
+        return number(ex.args[2]) && number(ex.args[3])
+    if Meta.isexpr(ex, :call) && !isempty(ex.args)
+        fn, args = ex.args[1], ex.args[2:end]
+        fn in (:length, :ndims) && return true
+        fn in (:(==), :(!=), :(===), :(!==), :(<), :(>), :(<=), :(>=)) &&
+            return true
+        fn === :ifelse && length(args) == 3 &&
+            return number(args[2]) && number(args[3])
+        (fn in (:+, :-, :*, :/, :^, :%, :abs2) ||
+         fn in ELEMENTWISE_OPS || fn in ELEMENTWISE_FNS) &&
+            return all(number, args)
+    elseif _is_dotted_call(ex)
+        fn = ex.args[1]
+        (fn in ELEMENTWISE_FNS || fn === :ifelse) &&
+            return all(number, ex.args[2].args)
+    end
+    return false
+end
+
+function _sampling_scalar_law(rhs, scalars, arrays, definitions, data, mod)
+    _scalar_sampling_constructor(rhs) || return false
+    p = _constructor_parts(rhs)
+    # Ref belongs outside a broadcast statement, never inside its wrapper.
+    if p.head in _DISTRIBUTION_WRAPPERS
+        isempty(p.args) && return false
+        _scalar_sampling_constructor(first(p.args)) || return false
+    end
+    p.dotted || return true
+    return all(enumerate(p.args)) do (i, arg)
+        if i == 1 && p.head in _DISTRIBUTION_WRAPPERS
+            _sampling_scalar_law(arg, scalars, arrays, definitions, data, mod)
+        else
+            _sampling_number(arg, scalars, arrays, definitions, data, mod)
+        end
+    end
+end
+
+function _normalize_scalar_sampling(ast::Expr, data::Set{Symbol}, mod::Module;
+        scalars = Set{Symbol}(), arrays = Set{Symbol}(), observing = Set{Symbol}(),
+        unbound_scalars::Bool = false)
+    scalars, arrays = copy(scalars), copy(arrays)
+    definitions = Dict{Symbol,Any}()
+    statements = Expr[]
+    for raw in ast.args
+        raw isa Expr && !_is_block_macro(raw) || continue
+        st = _unwrap_trivia(raw)
+        if Meta.isexpr(st, :(=), 2) && st.args[1] isa Symbol
+            definitions[st.args[1]] = st.args[2]
+        elseif _is_sample(st) || _is_broadcast_sample(st)
+            push!(statements, st)
+            lhs, rhs = st.args[2:3]
+            if lhs isa Symbol
+                _is_sample(st) && lhs ∉ data && _scalar_sampling_constructor(rhs) &&
+                    push!(scalars, lhs)
+            elseif Meta.isexpr(lhs, :ref) && lhs.args[1] isa Symbol
+                push!(arrays, lhs.args[1])
+            end
+        end
+    end
+    law(rhs) = _sampling_scalar_law(rhs, scalars, arrays, definitions, data, mod)
+    # Names-only lowering has no implicit omitted-response convention. A
+    # fresh bare target there declares one scalar; unknown argument values
+    # are checked when bound. Known arrays retain their broadcast path.
+    reads_array(ex, active = Set{Symbol}()) = if ex isa Symbol
+        ex in arrays || (haskey(definitions, ex) && ex ∉ active &&
+            reads_array(definitions[ex], union(active, Set([ex]))))
+    elseif ex isa Expr
+        ex.head in (:vect, :vcat, :hcat) ||
+            (_is_bound_value_call(ex) &&
+             ex.args[1] === GlobalRef(@__MODULE__, :_bound_array_value)) ||
+            (Meta.isexpr(ex, :call) && !isempty(ex.args) &&
+             ex.args[1] in (:zeros, :ones, :fill, :collect, :reshape, :hcat, :vcat)) ||
+            any(a -> reads_array(a, active), ex.args)
+    else
+        false
+    end
+    unref(rhs) = Meta.isexpr(rhs, :call, 2) && rhs.args[1] === :Ref &&
+        law(rhs.args[2]) ? rhs.args[2] : rhs
+    # Forward scalar declarations contribute the same context as earlier ones.
+    changed = true
+    while changed
+        changed = false
+        for st in statements
+            lhs = st.args[2]
+            lhs isa Symbol && lhs ∉ data && lhs ∉ observing &&
+                lhs ∉ arrays && lhs ∉ scalars &&
+                !haskey(definitions, lhs) || continue
+            rhs = _is_broadcast_sample(st) ? unref(st.args[3]) : st.args[3]
+            if law(rhs) || (unbound_scalars && _scalar_sampling_constructor(rhs) &&
+                    !reads_array(rhs))
+                push!(scalars, lhs)
+                changed = true
+            end
+        end
+    end
+    replacements = IdDict{Any,Any}()
+    for st in statements
+        lhs, rhs = st.args[2:3]
+        bc = _is_broadcast_sample(st)
+        bc && (rhs = unref(rhs))
+        # Observed `.~` belongs to the response grammar even for one number:
+        # Poisson and evidence wrappers need not be scalar prior families.
+        # A definition's factor also keeps Julia's broadcast at each binding.
+        if bc && lhs isa Symbol &&
+                (lhs in data || lhs in observing || haskey(definitions, lhs))
+            replacements[st] = Expr(:call, st.args[1], lhs, rhs)
+            continue
+        end
+        scalar_target = lhs isa Symbol && ((!bc && _scalar_sampling_constructor(rhs)) ||
+            _sampling_number(lhs, scalars, arrays, definitions, data, mod))
+        unbound_scalar = unbound_scalars && lhs isa Symbol && lhs ∉ data &&
+            lhs in scalars && !haskey(definitions, lhs) && !reads_array(rhs)
+        # A scalar declaration's dotted constructor must yield one law;
+        # its argument guards reject array results at every binding.
+        # A scalar observed with `.~ D.(array, ...)` instead broadcasts
+        # against those distributions, so it must retain both dots.
+        if _is_dotted_call(rhs) && _scalar_sampling_constructor(rhs) && scalar_target &&
+                (!bc || law(rhs) || unbound_scalar)
+            rhs = Expr(:call, rhs.args[1], rhs.args[2].args...)
+        end
+        tilde = bc && scalar_target && law(rhs) ? :~ : st.args[1]
+        replacements[st] = Expr(:call, tilde, lhs, rhs)
+    end
+    replace(ex) = haskey(replacements, ex) ? replacements[ex] :
+        ex isa Expr && ex.head === :macrocall && !_is_block_macro(ex) ?
+            Expr(ex.head, ex.args[1:end-1]..., replace(ex.args[end])) : ex
+    return Expr(:block, map(replace, ast.args)...)
+end
+
 function _lower_rkppl_once(ast, data::Set{Symbol}, mod::Module; kwargs...)
+    ast = _normalize_scalar_sampling(ast, data, mod;
+        observing = get(kwargs, :observing, Set{Symbol}()), unbound_scalars = true)
     ast = _fold_literal_positions(ast)
     ast, nested_broadcasts = _expand_nested_plates(ast, data)
     # A `@scan` carried array that is observed data observes its entries
@@ -1740,7 +1920,8 @@ function _plan_rkppl(ast, nested_broadcasts::Set{Symbol}, input_data::Set{Symbol
             "`MvNormalCholesky` factor, or `.~` observes a data-derived vector")
         _external_rhs(s.rhs) && _sfail(
             "deterministic density factor $(s.lhs) needs an admitted scalar distribution")
-        p = _lower_parameter(s.lhs, s.rhs, owned_coefs, ctx.matrices)
+        rhs = _scalar_prior_call(s.lhs, s.rhs, ctx)
+        p = _lower_parameter(s.lhs, rhs, owned_coefs, ctx.matrices)
         push!(factor_params, p)
         push!(paramsyms, p.name)
         for v in (values(p.args)..., _support_args(p.support_override)...)
@@ -2566,6 +2747,9 @@ end
 function _shape_of_call(fn::Symbol, argshapes::Vector{Symbol})
     :invalid in argshapes && return :invalid
     fn in ELEMENTWISE_OPS && return _elementwise_shape(argshapes)
+    # Equality compares whole values, including arrays; it does not
+    # inherit an operand's axes. Numeric consumers check the result value.
+    _is_whole_equality(fn) && return :scalar
     :array in argshapes && return _array_call_shape(fn, argshapes)
     nvec = count(==(:vector), argshapes)
     nmat = count(==(:matrix), argshapes)
@@ -2613,8 +2797,6 @@ function _shape_of_call(fn::Symbol, argshapes::Vector{Symbol})
         nvec == 0 && return :scalar
         argshapes[1] === :vector && argshapes[2] === :scalar && return :vector
         return :invalid
-    elseif fn === :(===) || fn === :(!==)
-        return :scalar  # egal is defined over arrays (Bool result)
     elseif fn === :^ || _is_plain_comparison(fn) || fn === :ifelse ||
             fn in ASSIGNMENT_FNS
         return nvec == 0 ? :scalar : :invalid
@@ -2629,6 +2811,7 @@ end
 # their arguments (per-observation if any is, array otherwise).
 function _array_call_shape(fn::Symbol, argshapes::Vector{Symbol})
     fn in ELEMENTWISE_OPS && return _elementwise_shape(argshapes)
+    _is_whole_equality(fn) && return :scalar
     if fn === :*
         length(argshapes) == 2 || return :invalid
         a, b = argshapes
@@ -2649,6 +2832,8 @@ function _array_call_shape(fn::Symbol, argshapes::Vector{Symbol})
     :vector in argshapes && return :vector
     return :array
 end
+
+_is_whole_equality(fn::Symbol) = fn in (:(==), :(!=), :(===), :(!==))
 
 _is_plain_comparison(fn::Symbol) =
     fn === :< || fn === :> || fn === :(==) || fn === :(!=) ||
@@ -2951,9 +3136,6 @@ function _reject_unknown_calls(where, rhs; composed_maps::Bool = false)
             fn === :treatment && _sfail(
                 "$where calls `treatment`, which was removed " *
                 "(BRM-specific contrasts)")
-            fn === :ifelse && _sfail(
-                "$where calls undotted `ifelse` — use elementwise " *
-                "`ifelse.(condition, x, y)`")
             fn in _RESPONSE_ONLY_FNS && _sfail(
                 "$where calls `$fn`, which only lowers in `.~` " *
                 "responses, not as a value")
@@ -3006,10 +3188,14 @@ end
 
 const _CONSTRUCT_VALUE_HEADS = (:hcat,)
 
+# Undotted `ifelse` follows ordinary module-call resolution, like an
+# explicit `Base.ifelse`: its arms may have different shapes, and Julia
+# selects the result after eagerly evaluating both. Its dotted form keeps
+# the elementwise vocabulary below.
 _builtin_value_head(fn::Symbol) =
     fn in ELEMENTWISE_OPS || fn in ASSIGNMENT_FNS ||
     fn in REDUCTION_FNS || fn in _CONSTRUCT_VALUE_HEADS ||
-    startswith(string(fn), ".") || fn === :treatment || fn === :ifelse ||
+    startswith(string(fn), ".") || fn === :treatment ||
     fn in _RESPONSE_ONLY_FNS
 
 _builtin_dotted_head(f::Symbol) =
@@ -13154,14 +13340,15 @@ function _lower_parameters(sample, coefuse, ctx)
                 syms))
             continue
         end
-        p = if s.lhs in ctx.conditioned && s.rhs isa Expr &&
-                s.rhs.head === :call && first(s.rhs.args) === :Binomial
-            args = _distribution_args(:Binomial, _plain_args(s.rhs, "`Binomial`"))
+        rhs = _scalar_prior_call(s.lhs, s.rhs, ctx)
+        p = if s.lhs in ctx.conditioned && rhs isa Expr &&
+                rhs.head === :call && first(rhs.args) === :Binomial
+            args = _distribution_args(:Binomial, _plain_args(rhs, "`Binomial`"))
             length(args) == 2 || _sfail("observed scalar Binomial takes a trial count and probability")
             vals = Tuple(_lower_param_arg(s.lhs, a, coefuse, ctx.matrices) for a in args)
             SampledParameter(s.lhs, :binomial, (arg1=vals[1], arg2=vals[2]), nothing, s.lhs)
         else
-            _lower_parameter(s.lhs, s.rhs, coefuse, ctx.matrices)
+            _lower_parameter(s.lhs, rhs, coefuse, ctx.matrices)
         end
         push!(params, p)
         for v in (values(p.args)..., _support_args(p.support_override)...)
@@ -13485,10 +13672,9 @@ end
 # `Normal`).
 #
 # So an undotted argument is a number wherever its shape is known. Lowering
-# refuses one it shapes as an array. One that is a number exactly when the
-# data it reads are numbers (`s`, `2 * s`, `m + t`) lowers as written, and
-# `plan.number_arguments` records those data for every binding to check. Any
-# other (a module call's result, a slice) reads through
+# refuses one it shapes as an array. A direct data name or alias lowers as
+# written, and `plan.number_arguments` records that input for every binding
+# to check. An expression (including a reduction, index or function result) reads through
 # `_one_distribution_argument`, which checks the value where the graph
 # computes it.
 
@@ -13550,7 +13736,8 @@ function _one_distribution_call(what, call::Expr, whole, ctx; named::Bool,
                 # existing paths and are not scalar constructors.
                 parts.head ∉ _VECTOR_PARAMETER_FAMILIES &&
                     (_is_array_prior_object(inner) ||
-                     _is_one_distribution_response(inner, ctx)) ||
+                     (ctx === nothing ? _scalar_sampling_constructor(inner) :
+                      _is_one_distribution_response(inner, ctx))) ||
                     _sfail("$what: the undotted `$f` in `$call` requires " *
                         "one distribution; a shared result of `$a` is not " *
                         "supported here. Broadcast the wrapper: " *
@@ -13565,14 +13752,30 @@ function _one_distribution_call(what, call::Expr, whole, ctx; named::Bool,
     return Expr(:call, out...)
 end
 
+# Before a cell has a lowering context, preserve each complete argument
+# expression and check its result at execution. The outer cell expansion
+# owns indexing; this helper adds no bindings and no observation-axis rule.
+function _one_distribution_number(what, call::Expr, a, whole, ::Nothing;
+        named::Bool)
+    named && throw(ArgumentError("expression-only constructor checks require named=false"))
+    a isa Number && return a
+    refusal = _one_distribution_refusal(what, call, a, whole)
+    return Expr(:call, GlobalRef(@__MODULE__, :_one_distribution_argument),
+        a, QuoteNode(Symbol(refusal)))
+end
+
+_one_distribution_refusal(what, call, a, whole) = _author_names(
+    "$what: the constructor `$call` must produce one distribution for every " *
+    "element, so its arguments must be numbers; `$a` is not one. " *
+    "Write `$(_dotted_spelling(whole))` to broadcast the constructor over its arguments")
+
 # One argument `a` of the undotted constructor `call`, as its statement
-# lowers it: `a` itself when it is a number given the data it reads, which
-# are recorded for binding to check; otherwise its value with each part only
-# Julia shapes read through `_one_distribution_argument`. Where the
+# lowers it: direct input names are recorded for binding to check; an
+# expression's result is checked through `_one_distribution_argument`. Where the
 # argument's grammar reads names only (a declared array's prior), `named`
 # binds that value to a definition.
 function _one_distribution_number(what, call::Expr, a, whole, ctx; named::Bool)
-    (a isa Symbol || a isa Expr) || return a
+    a isa Number && return a
     where = "$what: argument `$a` of the undotted `$call`"
     value = _resolve_module_calls(a, ctx.mod, ctx.taken, where)
     value isa Number && return a
@@ -13580,10 +13783,7 @@ function _one_distribution_number(what, call::Expr, a, whole, ctx; named::Bool)
     value = _canonical_expr(value, ctx.data, ctx.detmap, ctx.detshape,
         ctx.shape_env, where)
     shape = _canon_shape(value, ctx)
-    refusal = _author_names("$what: the constructor `$call` must produce one " *
-        "distribution for every element, so its arguments must be numbers; " *
-        "`$a` is not one. Write `$(_dotted_spelling(whole))` to broadcast " *
-        "the constructor over its arguments")
+    refusal = _one_distribution_refusal(what, call, a, whole)
     shape === :scalar || _sfail("$refusal (`$a` is $(_shape_phrase(shape)))")
     leaves = Symbol[]
     checked = _number_checked(value, ctx, leaves, QuoteNode(Symbol(refusal)))
@@ -13600,20 +13800,10 @@ _shape_phrase(shape::Symbol) = shape === :vector ? "one value per observation" :
     shape === :matrix ? "a matrix" : shape === :array ? "an array" :
     "not a value Julia computes from these shapes"
 
-# The calls that give a number for number arguments: scalar arithmetic and
-# math, undotted or broadcast.
-_number_closed_call(fn) = fn isa Symbol && (fn in ASSIGNMENT_FNS ||
-    fn in ELEMENTWISE_OPS || fn === :ifelse || _is_plain_comparison(fn) ||
-    haskey(_AUXILIARY_LINKS, fn))
-_number_closed_broadcast(fn) = fn isa Symbol && (fn in ELEMENTWISE_FNS ||
-    fn === :ifelse || fn in _COMPOSED_UNARY)
-
-# A model-level value `ex` as an undotted constructor reads it. The data it
-# reads join `leaves` when it is a number exactly if they are (`s`, `2 * s`,
-# `exp(m) + t`); a reduction (`sum(v)`) and a position (`v[1]`) are numbers
-# whatever they read. A part only Julia shapes (a module call's result, a
-# slice, a construction) reads through `_one_distribution_argument`, and so
-# does a definition holding one, whose own value the other readers keep.
+# Check the value a constructor actually receives. A direct data name (or
+# alias) can be checked at binding. For expressions, check the result:
+# reductions and indexing can return arrays, while equality and conditional
+# expressions can return numbers even when some operands are arrays.
 function _number_checked(ex, ctx, leaves::Vector{Symbol}, refusal::QuoteNode)
     guarded(x) = Expr(:call,
         GlobalRef(@__MODULE__, :_one_distribution_argument), x, refusal)
@@ -13633,32 +13823,13 @@ function _number_checked(ex, ctx, leaves::Vector{Symbol}, refusal::QuoteNode)
         return _module_number(ctx.mod, ex) ? ex : guarded(ex)
     end
     ex isa GlobalRef && return _module_number(ex.mod, ex.name) ? ex : guarded(ex)
-    ex isa Expr || return ex
-    check(a) = _number_checked(a, ctx, leaves, refusal)
-    if ex.head === :call && !isempty(ex.args)
-        fn = ex.args[1]
-        # A reduction is a number whatever it reduces; `dims` keeps an axis.
-        fn isa Symbol && fn in REDUCTION_FNS && return any(
-            a -> Meta.isexpr(a, (:parameters, :kw)), ex.args[2:end]) ?
-            guarded(ex) : ex
-        _number_closed_call(fn) || return guarded(ex)
-        return Expr(:call, fn, Any[check(a) for a in ex.args[2:end]]...)
-    elseif _is_dotted_call(ex)
-        _number_closed_broadcast(ex.args[1]) || return guarded(ex)
-        return Expr(:., ex.args[1],
-            Expr(:tuple, Any[check(a) for a in ex.args[2].args]...))
-    elseif ex.head === :ref
-        return ex.args[1] isa Symbol &&
-            all(_is_scalar_position, ex.args[2:end]) ? ex : guarded(ex)
-    end
     return guarded(ex)
 end
 
 _module_number(mod::Module, name::Symbol) = isdefined(mod, name) &&
     isconst(mod, name) && getfield(mod, name) isa Number
 
-# The data a definition reads, when its value is a number exactly if they
-# are; `nothing` when it holds a part only Julia shapes.
+# Follow direct aliases only; expressions must be checked at their result.
 function _number_data_leaves(ex, ctx, out::Vector{Symbol}, active::Set{Symbol})
     ex isa Number && return out
     if ex isa Symbol
@@ -13678,27 +13849,12 @@ function _number_data_leaves(ex, ctx, out::Vector{Symbol}, active::Set{Symbol})
         return _module_number(ctx.mod, ex) ? out : nothing
     end
     ex isa GlobalRef && return _module_number(ex.mod, ex.name) ? out : nothing
-    ex isa Expr || return nothing
-    args = if ex.head === :call && !isempty(ex.args)
-        fn = ex.args[1]
-        fn isa Symbol && fn in REDUCTION_FNS && return any(
-            a -> Meta.isexpr(a, (:parameters, :kw)), ex.args[2:end]) ?
-            nothing : out
-        _number_closed_call(fn) || return nothing
-        ex.args[2:end]
-    elseif _is_dotted_call(ex)
-        _number_closed_broadcast(ex.args[1]) || return nothing
-        ex.args[2].args
-    elseif ex.head === :ref
-        return ex.args[1] isa Symbol &&
-            all(_is_scalar_position, ex.args[2:end]) ? out : nothing
-    else
-        return nothing
-    end
-    for a in args
-        _number_data_leaves(a, ctx, out, active) === nothing && return nothing
-    end
-    return out
+    return nothing
+end
+
+function _scalar_prior_call(lhs, rhs, ctx)
+    _is_array_prior_object(rhs) || return rhs
+    return _one_distribution_call("parameter $lhs", rhs, rhs, ctx; named = true)
 end
 
 _is_array_prior_object(a) = (parts = _constructor_parts(a)) !== nothing &&

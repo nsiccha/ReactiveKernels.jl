@@ -282,15 +282,8 @@ end
     end), data)
     q = prepare_query(fx.built, fx.bound, :prior)
     @test_throws DimensionMismatch Base.invokelatest(q, zeros(fx.built.layout.total))
-    # Not built yet: Julia broadcasts a 3-vector over the rows of a 3×2
-    # array (one value per row); per-element arguments currently have the
-    # array's own size. Capability gap, not a refusal.
-    @test_broken try
-        bind_data(plan, merge(_apd_data(), Dict(:M => [0.1, 0.2, 0.3])))
-        true
-    catch
-        false
-    end
+    # Julia broadcasts a 3-vector over the rows of a 3×2 array.
+    @test bind_data(plan, merge(_apd_data(), Dict(:M => [0.1, 0.2, 0.3]))) isa StructuralPlan
 end
 
 @testset "per-slice concentrations and means from data matrices" begin

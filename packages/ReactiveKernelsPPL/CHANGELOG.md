@@ -18,20 +18,34 @@ are recorded in the git history only.
 
 ## 0.1.289
 
-Under `.~`, a distribution constructor reads as Julia reads it, on a declared
-array and on an observed one alike. `D.(args...)` broadcasts the constructor
-over its arguments, as before. The undotted `D(args...)` is one distribution
-for every element, and its arguments are numbers. This holds at each level of
-a wrapper: `truncated.(Normal(m, s), lo, hi)` broadcasts `truncated` over one
-`Normal`, and `truncated(Normal(m, s), lo, hi)` is one truncated distribution.
+Draft release entry: the changes below await executable validation and have
+not landed. The version is provisional until the preceding release lands.
 
-**Breaking:** an undotted constructor with an array argument is refused.
+Scalar distribution constructors retain Julia broadcasting semantics on
+declared arrays, observations and defined values. `D(args...)` constructs one
+distribution; `D.(args...)` broadcasts that constructor. A dotted scalar
+constructor over numbers still produces one distribution. Consequently, for
+scalar `a`, `m` and `s`, `a ~ Normal(m, s)`, `a ~ Normal.(m, s)`,
+`a .~ Normal(m, s)` and `a .~ Normal.(m, s)` express the same density.
+The plain `~` still requires one draw: an array of distributions is not one
+distribution.
+
+Declared array priors use Julia's broadcast axes for dotted scalar
+constructors. A length-one vector argument extends across a declared vector;
+for a 2 × 3 declaration, a length-two vector varies by row and a 1 × 3 row
+varies by column. These forms previously failed the exact-size check.
+Incompatible axes remain errors. Dimensions are read from runtime inputs.
+
+**Breaking:** an array in a scalar family's numeric argument is refused in
+an undotted constructor.
 `x[1:n] .~ Normal(mu0, s)` with a vector `mu0` used to lower and give each
 element its own mean. It is now refused with a message that names
 `Normal.(mu0, s)`; write the dotted constructor to read an argument per
 element. The same holds inside a wrapper (`truncated.(Normal(mu0, s), lo, hi)`,
 `truncated(Normal(mu0, s), lo, hi)`), for the thresholds of an ordinal
-response and for a density factor on a vector definition. The refusal comes
+response and for a density factor on a vector definition. A top-level
+`z ~ Normal(zeros(n), 1)` is refused too; declare the intended array as
+`z[1:n] .~ Normal.(0, 1)`. The refusal comes
 at lowering where the argument's shape is known (a declared array, a literal
 vector, a per-observation column or definition), and from `bind_data` where
 only the data give it (a data input, whichever values the plan was lowered
@@ -42,7 +56,8 @@ the broadcast produces one distribution. Array arguments are refused,
 naming `truncated.(…)`, because the undotted wrapper requires one distribution.
 
 An observed array takes the undotted constructor: `y .~ Normal(m, s)` with
-number arguments lowers, and it is the program `y .~ Normal.(m, s)` is. Before,
+number arguments shares one Normal across observations, as does
+`y .~ Normal.(m, s)`. Before,
 it was refused with "broadcast the object". This covers the scalar response
 families, the fused heads (`BernoulliLogit(eta)`, `PoissonLog(eta)`, …) and
 the wrappers: `truncated`, `censored` and `interval_censored` undotted, and
@@ -51,14 +66,21 @@ each of them and `weighted` dotted around an undotted distribution
 array. The leveled families (`CategoricalLogit`,
 `OrderedLogistic`, `Ordinal`, `Multinomial`) and `MixtureModel` lower dotted
 only; undotted, their refusal now says that one distribution for every element
-is not built. A law over a whole vector is unchanged (`y .~ Categorical(w)`,
+is not built. `x[1:n] .~ Ref(Normal(m, s))` and
+`y .~ Ref(Normal(m, s))` explicitly share the one constructed Normal.
+`Ref` does not make an invalid constructor valid: `Ref(Normal(mu0, s))`
+still fails when `mu0` is an array. A law whose constructor takes a whole
+vector keeps that vector (`y .~ Categorical(w)`,
 `eachrow(B[…]) .~ MvNormal(mu, S)`, `b[1:K] ~ MvNormal(mu, S)`).
+This scalar-family repair does not change caller-owned types' broadcast
+contracts or reinterpret arbitrary `Ref` operands.
 
-With number arguments the undotted and the dotted statement lower to the same
-plan, so values, gradients and emitted programs of existing models are
-unchanged. `StructuralPlan` has a new last field, `number_arguments`: the data
+`StructuralPlan` has a new last field, `number_arguments`: the data
 an undotted constructor reads as an argument, each with the message a binding
 raises for an array there. The shorter positional constructors leave it empty.
+Acceptance must establish densities and ordinary native gradients against
+Julia, including changed data shapes, and bounded emitted-body growth. The
+draft's static checks alone do not establish those results.
 
 ## 0.1.288
 

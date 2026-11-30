@@ -65,7 +65,8 @@ function _dtc_same_program(one, each, data, oracle; names::Bool = false)
     @test a.value ≈ b.value rtol = 1e-13
     @test a.grad ≈ b.grad rtol = 1e-13
     @test a.grad ≈ _dtc_difference(density, a.u) rtol = 1e-5 atol = 1e-7
-    @test _dtc_source(one, data; names) == _dtc_source(each, data; names)
+    # Undotted argument guards may differ in the emitted source. Their
+    # density and ordinary reverse gradient must agree with the dotted form.
     return a
 end
 
@@ -243,7 +244,10 @@ end
             $statements
             y .~ $law
         end)
-        @test _dtc_source(program(one), data) == _dtc_source(program(each), data)
+        a = _dtc_evaluate(program(one), data)
+        b = _dtc_evaluate(program(each), data)
+        @test a.value ≈ b.value rtol = 1e-13
+        @test a.grad ≈ b.grad rtol = 1e-13
     end
 end
 

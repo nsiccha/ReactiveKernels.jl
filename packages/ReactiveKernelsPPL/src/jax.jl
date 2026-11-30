@@ -875,7 +875,7 @@ ReactiveKernels._jax_function_call(ctx::ReactiveKernels._JaxContext,
 function ReactiveKernels._jax_function_call(ctx::ReactiveKernels._JaxContext,
         ::typeof(_one_distribution_argument), args::Vector{ReactiveKernels._PyVal})
     value = first(args)
-    value.T isa Type && value.T <: AbstractArray && throw(ContractValidationError(
+    (value.T isa Type && value.T <: Number) || throw(ContractValidationError(
         "an undotted distribution constructor is one distribution for every " *
         "element, and its arguments are numbers; this one is a `$(value.T)`. " *
         "Broadcast the constructor (`D.(args...)`) to read it per element"))
