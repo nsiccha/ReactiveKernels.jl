@@ -16,7 +16,7 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
-## 0.1.290
+## 0.1.291
 
 Built-in location-scale observations accept integer and Float32 numerical
 arguments again after ReactiveKernels 0.1.443 began enforcing authored input
@@ -25,6 +25,202 @@ declarations. For example, `k ~ Binomial(n, p); y .~ Normal.(k, 1.0)` keeps
 Float64 port. Density and evidence endpoints use the same boundary.
 Caller-authored distribution kernels retain their declared argument types,
 including literal scales and the values returned by observation queries.
+
+
+Selected cells retain their own missing-value masks. Nested selections keep
+their authored observation names in queries, including frozen responses.
+Mixture keyword values remain shared unless explicitly indexed; their axes
+are independent of observation axes. Built-in mixture endpoints use the same
+numeric port promotion as scalar priors, preserving caller-owned argument
+types before that boundary.
+
+Plate cells preserve Julia constructor broadcasting before their arguments
+are collected into columns. A scalar response can broadcast against a
+shared vector of distributions in each cell (`y[i] .~ Normal.(m .+ t, s)`).
+Cells can explicitly declare a local array (`z[1:K] .~ Normal.(0, 1)`) or a
+matrix row (`z[i, 1:K] .~ Normal.(0, 1)`), with runtime extents and ordinary
+prior, transform and gradient paths.
+
+Scalar scan seeds and steps accept `~` and `.~` with dotted or undotted
+scalar constructors over numerical arguments. The authored recurrence and
+inactive-cell evaluation boundaries are retained.
+
+**Breaking:** undotted scalar constructors inside plate and scan cells no
+longer silently treat array arguments as per-element values. This applies
+equally to data, definitions and sampled values, including per-level priors.
+Use an indexed numerical argument for one draw, or explicitly broadcast the
+constructor and `.~` for an array of draws.
+
+Scalar distribution constructors retain Julia broadcasting semantics on
+declared arrays, observations and defined values. `D(args...)` constructs one
+distribution; `D.(args...)` broadcasts that constructor. A dotted scalar
+constructor over numbers still produces one distribution. Consequently, for
+scalar `a`, `m` and `s`, `a ~ Normal(m, s)`, `a ~ Normal.(m, s)`,
+`a .~ Normal(m, s)` and `a .~ Normal.(m, s)` express the same density.
+The plain `~` still requires one draw: an array of distributions is not one
+distribution.
+
+Explicitly conditioned `.~` statements retain their observation role when
+the value is scalar or absent. An otherwise unbound bare `.~` statement whose
+constructor is known to produce one scalar distribution can declare a scalar;
+to omit an observed scalar's value, retain its existing plan or name it in
+`conditioned`. An array-valued constructor such as `Normal.(mvec, s)` retains
+the omitted-observation route when its bare target is neither supplied nor
+explicitly declared. Declaring that latent array requires its own axes.
+
+Declared array priors use Julia's broadcast axes for dotted scalar
+constructors. A length-one vector argument extends across a declared vector;
+for a 2 × 3 declaration, a length-two vector varies by row and a 1 × 3 row
+varies by column. These forms previously failed the exact-size check.
+Incompatible axes remain errors. Dimensions are read from runtime inputs.
+
+**Breaking:** an array in a scalar family's numeric argument is refused in
+an undotted constructor.
+`x[1:n] .~ Normal(mu0, s)` with a vector `mu0` used to lower and give each
+element its own mean. It is now refused with a message that names
+`Normal.(mu0, s)`; write the dotted constructor to read an argument per
+element. The same holds inside a wrapper (`truncated.(Normal(mu0, s), lo, hi)`,
+`truncated(Normal(mu0, s), lo, hi)`), for the thresholds of an ordinal
+response and for a density factor on a vector definition. A top-level
+`z ~ Normal(zeros(n), 1)` is refused too; declare the intended array as
+`z[1:n] .~ Normal.(0, 1)`. The refusal comes
+at lowering where the argument's shape is known (a declared array or literal
+vector), and from `bind_data` for a direct data input, whichever values the
+plan was lowered beside. Computed arguments, including module function
+calls, are checked where the graph computes their results. An undotted wrapper around a dotted scalar constructor
+(`truncated(Normal.(mu, s), lo, hi)`) accepts number arguments, for which
+the broadcast produces one distribution. Array arguments are refused,
+naming `truncated.(…)`, because the undotted wrapper requires one distribution.
+The `lower` and `upper` keywords of `truncated` and `censored` retain
+Julia's open-endpoint value, `nothing`. A bound expression may return a
+number or `nothing` at each evaluation. Keyword arguments stay shared under
+broadcasting; per-element array bounds use positional arguments to the
+dotted wrapper.
+
+An observed array takes the undotted constructor: `y .~ Normal(m, s)` with
+number arguments shares one Normal across observations, as does
+`y .~ Normal.(m, s)`. Before,
+it was refused with "broadcast the object". This covers the scalar response
+families, the fused heads (`BernoulliLogit(eta)`, `PoissonLog(eta)`, …) and
+the wrappers: `truncated`, `censored` and `interval_censored` undotted, and
+each of them and `weighted` dotted around an undotted distribution
+(`weighted.(Normal(m, s), w)`). An array argument is refused as on a declared
+array. The leveled families (`CategoricalLogit`,
+`OrderedLogistic`, `Ordinal`, `Multinomial`) and `MixtureModel` lower dotted
+only; undotted, their refusal now says that one distribution for every element
+is not built. `x[1:n] .~ Ref(Normal(m, s))` and
+`y .~ Ref(Normal(m, s))` explicitly share the one constructed Normal.
+`Ref` does not make an invalid constructor valid: `Ref(Normal(mu0, s))`
+still fails when `mu0` is an array. A law whose constructor takes a whole
+vector keeps that vector (`y .~ Categorical(w)`,
+`eachrow(B[…]) .~ MvNormal(mu, S)`, `b[1:K] ~ MvNormal(mu, S)`).
+Retained RK-owned law values, including laws over vector-valued events,
+broadcast as shared scalar objects; they do not require `Ref`.
+This scalar-family repair does not change caller-owned types' broadcast
+contracts or reinterpret arbitrary `Ref` operands.
+Inside a dotted scalar constructor, `Normal.(Ref(m), Ref(s))` reads the
+shared numbers. An undotted `Normal(Ref(m), s)` still receives a `Ref` and
+is invalid.
+
+Observed scalar-law slices retain their authored selection. For example,
+`y[1:2] .~ Normal(m, s)` uses the first two observations when the bound `y`
+has three elements; changing the unselected tail does not change its density.
+Authored loops and data-indexed gathers follow the same rule, including
+empty selections. This replaces the previous full-response coverage refusal
+with exact Julia selection. Bounds checks remain, and
+missing entries are skipped automatically within the selected entries.
+Array-valued observation cells select their outer cells and per-index
+operands before evaluating each cell's broadcast.
+
+`StructuralPlan` records `number_arguments`: the data an undotted constructor
+reads as an argument, each with the message a binding raises for an array
+there. Its `observation_names` map retains public names for selected responses.
+The shorter positional constructors supply empty records for both fields.
+Wren's `@addloglikelihood value` translates to a fresh named value scored by
+`LogDensity(identity)`. Its contribution belongs to `likelihood`; the model's
+prior remains separate. Generated names avoid every authored input and
+definition, including later definitions. A derived observation that aliases
+a scalar input validates as a scalar and binds its graph node once.
+
+Observation loops may use data-derived colon endpoints, including `1:N`
+after `N, D = size(X)`. Binding evaluates those endpoints from data, and
+emission retains the runtime range. The observation scores exactly those
+indices, including empty and shifted ranges, with ordinary bounds checks.
+
+Named deterministic definitions over declared inputs retain ordinary Julia
+arithmetic before shape inference. Names-only lowering accepts scalar
+`v = m + t`; `v = m + s` no longer silently stretches unequal vector lengths.
+
+A dense matrix column used as a categorical law is validated without an
+escaping copied vector. Its density reads the observed matrix entry;
+other array implementations retain their ordinary column-indexing behavior.
+
+Vector-law observations preserve their constructor's Julia broadcasting.
+Categorical probabilities may be bound data or computed values; a shared
+vector uses `Categorical(p)`, `Categorical.(Ref(p))`, or
+`Ref(Categorical(p))`, while `Categorical.(ps)` constructs one law per
+element. Declared categorical arrays follow the same constructor boundaries.
+Shared vector-law constructors validate even with empty observations; a
+genuinely empty constructor broadcast constructs no laws.
+
+Whole observed vectors support `y ~ MvNormal(mu, S)`. Matrix rows and explicit
+joint columns support `eachrow(Y) .~ MvNormal.(eachrow(M), Ref(S))` and
+`eachrow(hcat(y1, y2)) .~ MvNormalCholesky.(eachrow(hcat(mu1, mu2)), Ref(L))`.
+Shared RK-owned laws and explicit `Ref` work for observed and declared
+slices; a singleton mean slice broadcasts over multiple slices.
+Explicit joint rows track every outcome column when binding a prediction
+design. Prior and mean queries work with omitted outcomes; a query that
+reads an omitted outcome refuses it by name.
+Generated array inputs preserve element type and rank without requiring
+dense storage, so views and absent-array placeholders satisfy the signature.
+Real scalar inputs admit their represented type or its matching absence
+marker. Reading an omitted conditioned scalar raises `AbsentObservationError`;
+unused raw queries keep working, including for integer observations.
+
+**Breaking:** `Categorical.(p)` no longer silently treats a vector of scalar
+probabilities as one categorical law. It calls the constructor on each
+entry, including the ordinary integer category-count overload and scalar
+probability domain checks. Use one of the shared-vector forms above.
+Likewise, a dotted caller-owned constructor on the right of `~` no longer
+changes that operator to `.~`; an array of laws requires `.~` unless that
+array itself implements a whole-event sampling law.
+
+The bracketed joint-response compatibility form remains until its consumers
+adopt explicit row syntax.
+
+## 0.1.290
+
+Multivariate Student-t slice priors: `eachrow(B[a, b]) .~ D`,
+`eachcol(B[a, b]) .~ D` and the one vector `b[ax] ~ D` take
+`D = MvTDistCholesky(nu, mu, F)` (Stan's `multi_student_t_cholesky`: `nu`
+degrees of freedom, location `mu`, scale matrix `F * F'` with `F` its lower
+Cholesky factor) and `D = MvTDist(nu, mu, Sigma)` (Distributions.jl's
+constructor, `Sigma` a symmetric positive-definite scale matrix). `nu` is a
+shared positive scalar: a literal, data, a definition or a sampled
+parameter. The location is shared or per slice
+(`MvTDistCholesky.(Ref(nu), eachrow(M), Ref(F))`); the scale is shared. The
+slices are centered (the entries are the coordinates), as for the
+multivariate normal slices, whose solve and factor checks they share. A
+density factor on a vector definition (`d ~ MvTDist(nu, m, S)`), pointwise
+queries (one density per slice) and prior draws (with Distributions
+loaded) cover them too. `0 < nu < Inf` is checked at runtime
+(`ArgumentError`); a literal `nu ≤ 0` is refused at lowering. Before,
+`MvTDistCholesky` was no RKPPL name (`lower_rkppl` threw "calls
+`MvTDistCholesky`, which is not defined") and `MvTDist` went to the
+external-law protocol, which reads no slices ("sampling RHS MvTDist needs
+sampling_geometry for parameter use").
+
+The factor and covariance checks the multivariate normal slices share with
+these name both families: "MvNormalCholesky or MvTDistCholesky factor has a
+nonpositive diagonal entry", "… is not lower triangular", "MvNormal
+covariance or MvTDist scale matrix is not symmetric" / "… is not positive
+definite". The checks themselves are unchanged.
+
+Not built yet: a multivariate t observed one vector per `@plate` cell
+(`y[i] ~ MvTDist(nu, mu, Sigma)`), a joint response
+(`[y1, y2] ~ MvTDistCholesky(...)`), a vector latent per `@plate` cell,
+and a per-slice `nu`. Not verified yet: `jax_source` of a model with these
+slices.
 
 ## 0.1.289
 

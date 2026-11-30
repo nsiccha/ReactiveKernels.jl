@@ -21,7 +21,7 @@ ReactiveKernelsPPL.sampling_draw(rng, d::Distributions.Distribution) = rand(rng,
 for head in (:Normal, :LogNormal, :Cauchy, :Exponential, :Gamma, :Beta,
         :InverseGamma, :TDist, :Laplace, :Logistic, :Uniform, :Weibull,
         :Bernoulli, :Binomial, :Categorical, :DiscreteUniform, :Dirichlet,
-        :MvNormal, :truncated)
+        :MvNormal, :MvTDist, :truncated)
     @eval ReactiveKernelsPPL._generation_constructor(::Val{$(QuoteNode(head))}) =
         Distributions.$head
 end
@@ -50,6 +50,13 @@ function _mvnormal_cholesky(mu, L)
 end
 ReactiveKernelsPPL._generation_constructor(::Val{:MvNormalCholesky}) =
     _mvnormal_cholesky
+# `MvTDistCholesky(nu, mu, F)`: the multivariate t with scale matrix `F * F'`.
+function _mvt_cholesky(nu, mu, L)
+    ReactiveKernelsPPL._check_mvt_dof(nu)
+    ReactiveKernelsPPL._cholesky_factor_logdet(L, length(mu))
+    return Distributions.MvTDist(nu, mu, L * L')
+end
+ReactiveKernelsPPL._generation_constructor(::Val{:MvTDistCholesky}) = _mvt_cholesky
 
 # Structural mappings consume authored arguments without evaluating them.
 # Defaults and Gamma's scale parameter follow the resolved Julia constructor.

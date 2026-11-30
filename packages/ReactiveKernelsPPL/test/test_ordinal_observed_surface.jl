@@ -81,10 +81,9 @@ end
 function _oos_observed(; n = 4, p = 2)
     m = 2n
     data = Dict{Symbol,Any}(
-        # A whole-response permutation is ordinary indexing, rather than
-        # a manual missing-response selection (provisional `1uhcm3b`).
+        # A reversed subset keeps precisely its authored entries and order.
         :y => [0.1 * i for i in 1:m],
-        :rows => collect(m:-1:1),
+        :rows => collect(m:-2:2),
         :B => [0.1 * cos(i + j) for i in 1:m, j in 1:p])
     ast = quote
         a ~ Normal(0, 1)
@@ -154,5 +153,10 @@ end
     @test only(fx.bound.responses).mi_jobs === nothing
     @test only(fx.bound.array_parameters).name === :w
     _oos_native(fx, _oos_observed_reference)
-    @test fx.data[:rows] == collect(8:-1:1)
+    @test fx.data[:rows] == collect(8:-2:2)
+    changed = deepcopy(fx.data)
+    changed[:y][1:2:end] .= 51.0
+    rebound = bind_data(fx.bound, changed)
+    @test Base.invokelatest(prepare_query(fx.built, rebound, :sampler), fx.u) ≈
+        _oos_observed_reference(fx, fx.u)
 end

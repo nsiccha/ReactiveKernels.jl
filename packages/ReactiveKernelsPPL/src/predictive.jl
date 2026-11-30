@@ -344,7 +344,7 @@ function predictive_targets(built, plan::StructuralPlan)
     # Binding gives a flat absent response that shape; a response holding one
     # array per index is classified by the program the graph was built from.
     program = hasproperty(built, :program) ? _absent_typed_as(plan, built.program) : plan
-    names = Symbol[r.response for r in plan.responses]
+    names = Symbol[_observation_name(plan, r.response) for r in plan.responses]
     targets = map(plan.responses) do r
         column = plan.columns[r.response]
         if _cell_broadcast_response(program, r)

@@ -29,8 +29,6 @@ while retaining a checked fallback. This preserves argument evaluation order,
 empty domains and lazy branches without repeating bodies according to data
 length. Guard-only evidence adds no observable container type queries.
 
-## 0.1.446
-
 Declared-local type prediction follows Julia's typed assignment, including the
 case where a value already satisfies an abstract declaration and `convert` is
 not called. Such plate cells retain their concrete output element type instead
@@ -41,12 +39,23 @@ conversions in both scalar kernels and plate cells. Inferred graph metadata is
 not treated as a declaration. The full executable audit remains unchanged and
 continues to report non-concrete calls inside an otherwise typed assignment.
 
-## 0.1.445
+## 0.1.446
 
 Cell-locality diagnostics preserve the block structure of authored source when
 removing line numbers for display. Nested `do` expressions no longer prevent
 `prepare_cell_query` from checking locality, and displaying a recipe leaves its
 original source unchanged.
+
+## 0.1.445
+
+Inside a traced function, a `jax_source` module's `PreparedData` reads each
+packed value of two or more dimensions with the row-major layout a jitted
+function's argument has (`jax.experimental.layout.with_layout_constraint`).
+Read as the reshape of a slice of its packed array, such a value's layout
+was XLA's to choose, and under `vmap` over many chains XLA could choose
+layouts for the computations reading it that made a batched gradient slower
+than with the same data passed as a `dict`. Values, gradients and the
+pytree's leaves are unchanged.
 
 ## 0.1.444
 

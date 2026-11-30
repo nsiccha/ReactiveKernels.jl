@@ -3,18 +3,18 @@ using DifferentiationInterface, Distributions, Enzyme, LinearAlgebra, ReactiveKe
 function _cap_ranged_ordinal(kind, n, singleton)
     data = Dict(:x => collect(range(-0.4, 0.7; length=n)),
         :y => [mod1(i, 3)+1 for i in 1:n])
-    # Observations cover the whole response and binding skips missing
-    # entries (provisional USER `1uhcm3b`): `singleton` keeps only y[1].
-    singleton && (data[:y] = Union{Missing,Int}[i == 1 ? data[:y][i] : missing
-        for i in 1:n])
+    # USER decision 1stmpbw: an authored singleton loop observes only y[1].
+    rows = singleton ? (1:min(n, 1)) : eachindex(data[:y])
     ast = quote b ~ Normal(0, 2) end
     push!(ast.args, kind === :stopping ? :(c[1:3] .~ Normal.(0, 1)) : :(c ~ Ordered(Normal(0, 1), 3)))
     obj = kind === :ordered ? :(OrderedLogistic(b*x[i], Ref(c))) :
         kind === :cumulative ? :(Ordinal(Cumulative(), LogitLink(), b*x[i], Ref(c))) :
         :(Ordinal(StoppingRatio(), LogitLink(), b*x[i], Ref(c)))
+    iterator = singleton ? :(axes(y, 2)) : :(eachindex(y))
     push!(ast.args, Expr(:macrocall, Symbol("@plate"), LineNumberNode(1),
-        Expr(:for, Expr(:(=), :i, :(eachindex(y))), Expr(:block, Expr(:call, :~, :(y[i]), obj)))))
-    bound = bind_data(lower_rkppl(ast, data; conditioned=keys(data)), data)
+        Expr(:for, Expr(:(=), :i, iterator), Expr(:block, Expr(:call, :~, :(y[i]), obj)))))
+    plan = lower_rkppl(ast, data; conditioned=keys(data))
+    bound = bind_data(plan, data)
     built = build_kernel(bound)
     u = unconstrain(built.layout, (; b=0.35, c=[-0.7, 0.1, 0.8]))
     be = only(e for e in built.layout.entries if e.name === :b)
@@ -26,7 +26,7 @@ function _cap_ranged_ordinal(kind, n, singleton)
     end
     function pointwise(v)
         b, c = values(v)
-        map(eachindex(data[:y])) do i
+        map(rows) do i
             y, eta = data[:y][i], b*data[:x][i]
             # A skipped entry leaves zero in pointwise output.
             ismissing(y) && return 0.0
@@ -46,7 +46,7 @@ function _cap_ranged_ordinal(kind, n, singleton)
         logpdf(Normal(0, 2), b) + sum(logpdf.(Normal(), c)) + jac + sum(pointwise(v))
     end
     sampler = prepare_sampler(built, bound, u; backend=AutoEnzyme(; mode=Enzyme.Reverse))
-    (; kind, singleton, bound, built, u, sampler, oracle, pointwise)
+    (; kind, singleton, plan, bound, built, u, sampler, oracle, pointwise, data, rows)
 end
 
 @testset "indexed ordinal cells retain selected observations and stages" begin
@@ -57,7 +57,14 @@ end
         @test gradient ≈ _cap_range_fd(fx.oracle, fx.u) rtol=5e-6
         pw = Base.invokelatest(prepare_query(fx.built, fx.bound, :pointwise), fx.u).y
         @test pw ≈ fx.pointwise(fx.u)
-        @test size(pw) == (6,)
+        @test size(pw) == (length(fx.rows),)
+        if singleton
+            changed = deepcopy(fx.data)
+            changed[:y][2:end] .= 99
+            rebound = bind_data(fx.plan, changed)
+            @test Base.invokelatest(prepare_query(fx.built, rebound, :likelihood), fx.u) ≈
+                sum(fx.pointwise(fx.u))
+        end
     end
 end
 

@@ -29,14 +29,17 @@ end
 
 # Multivariate slice families (`mv_slices.jl`): family → (stem,
 # slices). `:rows` / `:cols` slice a two-axis array, `:vector` is a
-# one-axis array drawn once; simplex and ordered slices are two-axis only
+# one-axis array drawn once (multivariate normals and Student-t's);
+# simplex and ordered slices are two-axis only
 # (their one-vector forms are `phi ~ Dirichlet(alpha)`,
 # `c ~ Ordered(Normal(m, s), K)`). ICAR fields are one vector or the rows /
 # columns of an array, independent fields over one shared graph.
 const _MV_SLICE_FAMILIES = Dict{Symbol,Tuple{Symbol,Symbol}}(
     Symbol(stem, :_, sl) => (stem, sl)
     for (stem, sls) in ((:mvnormal_cholesky, (:rows, :cols, :vector)),
-        (:mvnormal, (:rows, :cols, :vector)), (:dirichlet, (:rows, :cols)),
+        (:mvnormal, (:rows, :cols, :vector)),
+        (:mvt_cholesky, (:rows, :cols, :vector)), (:mvt, (:rows, :cols, :vector)),
+        (:dirichlet, (:rows, :cols)),
         (:ordered_normal, (:rows, :cols)), (:icar, (:rows, :cols, :vector)))
     for sl in sls)
 
@@ -297,17 +300,20 @@ function _validate_elementwise_array(p::ArrayParameter)
 end
 
 # A density factor on a vector definition (`d .~ Normal.(m, s)`,
-# `d ~ MvNormal(m, S)`): the arguments of a declared array's elementwise or
+# `d ~ MvNormal(m, S)`, `d ~ MvTDist(nu, m, S)`): the arguments of a declared array's elementwise or
 # one-vector multivariate prior, over the definition's value. The value
 # fixes its extent, so a factor declares no axes.
+const _JOINT_VECTOR_STEMS = (:mvnormal, :mvnormal_cholesky, :mvt, :mvt_cholesky)
 function _validate_vector_factor(plan::StructuralPlan, p::ArrayParameter)
     isempty(p.dims) || _fail(p.label,
         "density factor $(p.name) on a definition declares no axes")
     _is_slice_array(p) || return _validate_elementwise_array(p)
     _slice_kind(p) === :vector &&
-        _slice_stem(p) in (:mvnormal, :mvnormal_cholesky) || _fail(p.label,
+        _slice_stem(p) in _JOINT_VECTOR_STEMS || _fail(p.label,
         "density factor $(p.name): a joint law on a vector definition is " *
-        "`MvNormal(mu, Sigma)` or `MvNormalCholesky(mu, F)`, got $(p.family)")
+        "`MvNormal(mu, Sigma)`, `MvNormalCholesky(mu, F)`, " *
+        "`MvTDist(nu, mu, Sigma)` or `MvTDistCholesky(nu, mu, F)`, got " *
+        "$(p.family)")
     return _validate_array_slices(plan, p; check_axes = false)
 end
 
@@ -382,7 +388,7 @@ function _validate_array_parameters_data(plan::StructuralPlan)
                 n === nothing || length(n) == 1 || _fail(p.label,
                     "array $(p.name): Categorical needs a probability vector, got size $n")
             else
-                n === nothing || n == Tuple(dims) || _fail(p.label,
+                n === nothing || _array_arg_broadcasts_to(Tuple(dims), n) || _fail(p.label,
                     _array_arg_mismatch(p.name, k, Tuple(dims), n))
             end
         end
@@ -390,24 +396,34 @@ function _validate_array_parameters_data(plan::StructuralPlan)
     return nothing
 end
 
-# Per-element arguments have the declared array's own shape (an argument
-# of a two-axis `B[a, b]` is a matrix of `B`'s size); shared ones are
-# numbers.
+# Julia's broadcasting permits singleton axes and missing trailing axes.
+# Use Base's check instead of treating equal linear lengths as equal shapes:
+# a 2-vector broadcasts over a 2×3 array, but a 6-vector does not.
+function _array_arg_broadcasts_to(dims::Tuple, shape::Tuple)
+    try
+        Base.Broadcast.check_broadcast_shape(Base.OneTo.(dims), Base.OneTo.(shape))
+        return true
+    catch err
+        err isa DimensionMismatch || rethrow()
+        return false
+    end
+end
+
 _array_arg_mismatch(name, k, dims::Tuple{Int}, n) = "array $name has " *
     "$(only(dims)) elements but its prior $k has " *
-    (length(n) == 1 ? "$(only(n))" : "size $n") * " (per-element " *
-    "arguments match the array; shared ones are scalars)"
+    (length(n) == 1 ? "$(only(n))" : "size $n") *
+    " (the argument must broadcast to the declared array's axes)"
 _array_arg_mismatch(name, k, dims::Tuple, n) = "array $name has size " *
-    "$dims but its prior $k has size $n (per-element arguments have the " *
-    "array's size, one value per element; shared ones are scalars)"
+    "$dims but its prior $k has size $n (the argument must broadcast " *
+    "to the declared array's axes)"
 
 # Statically known size of a per-element prior argument (`nothing` = a
 # number, or only known at run time, where the prior checks it).
 # `Categorical.(ws)` over bound data holding one probability vector per
 # element reads, as in Julia, element `i`'s law from `ws[i]`; any other
 # Categorical argument is one probability vector every element shares.
-_categorical_per_element(plan::StructuralPlan, a) = a isa Symbol &&
-    get(plan.columns, a, nothing) isa AbstractArray{<:AbstractVector}
+_categorical_per_element(plan::StructuralPlan, a) = _categorical_broadcast_argument(a) ||
+    a isa Symbol && get(plan.columns, a, nothing) isa AbstractArray{<:AbstractVector}
 
 function _array_arg_size(plan::StructuralPlan, a)
     _is_array_literal(a) && return _array_literal_size(a)
@@ -441,6 +457,8 @@ _is_fill_call(a) = a isa Expr && a.head === :call && length(a.args) == 3 &&
 # entry per edge, read whole).
 _slice_roles(::Val{:mvnormal_cholesky}) = (arg1 = :vector, arg2 = :matrix)
 _slice_roles(::Val{:mvnormal}) = (arg1 = :vector, arg2 = :matrix)
+_slice_roles(::Val{:mvt_cholesky}) = (arg1 = :scalar, arg2 = :vector, arg3 = :matrix)
+_slice_roles(::Val{:mvt}) = (arg1 = :scalar, arg2 = :vector, arg3 = :matrix)
 _slice_roles(::Val{:dirichlet}) = (arg1 = :vector,)
 _slice_roles(::Val{:ordered_normal}) =
     (arg1 = :scalar, arg2 = :scalar, arg3 = :count)
@@ -537,6 +555,11 @@ function _validate_array_slices(plan::StructuralPlan, p::ArrayParameter;
         sd isa Real && !(sd > 0) && _fail(p.label, "array $(p.name): the " *
             "`Normal` scale is positive, got $(repr(sd))")
     end
+    if _slice_stem(p) in (:mvt, :mvt_cholesky)
+        nu = p.args.arg1
+        nu isa Real && !(nu > 0) && _fail(p.label, "array $(p.name): the " *
+            "multivariate t's degrees of freedom are positive, got $(repr(nu))")
+    end
     return nothing
 end
 
@@ -579,7 +602,9 @@ function _validate_array_slices_data(plan::StructuralPlan, p::ArrayParameter,
             (role === :vector ? (K,) : (K, K)), a
         end
         sz = _slice_arg_size(plan, b)
-        sz === nothing || sz == want || _fail(p.label, "array $(p.name) " *
+        singleton = _is_slice_iterator(a) &&
+            sz == (a.args[1] === :eachrow ? (1, K) : (K, 1))
+        sz === nothing || sz == want || singleton || _fail(p.label, "array $(p.name) " *
             "has $G slice(s) of length $K, so its argument $(repr(a)) has " *
             "size $(repr(want)), but $(repr(b)) has size $(repr(sz))")
     end
@@ -1818,10 +1843,12 @@ function _check_uniform_bounds(p::ArrayParameter, lo, hi)
     return nothing
 end
 
-# Layout transform of a slice array: centered multivariate normals are
-# the identity; simplex / ordered slices transform along each slice.
+# Layout transform of a slice array: centered multivariate normals and
+# Student-t's are the identity; simplex / ordered slices transform along each slice.
 _slice_transform(::Val{:mvnormal_cholesky}, kind) = :identity
 _slice_transform(::Val{:mvnormal}, kind) = :identity
+_slice_transform(::Val{:mvt_cholesky}, kind) = :identity
+_slice_transform(::Val{:mvt}, kind) = :identity
 _slice_transform(::Val{:dirichlet}, kind) = Symbol(:simplex_, kind)
 _slice_transform(::Val{:ordered_normal}, kind) = Symbol(:ordered_, kind)
 _slice_transform(::Val{:icar}, kind) = :identity
@@ -2363,19 +2390,6 @@ function _lkj_prior_dim!(stmts::Vector{Expr}, layout, plan::StructuralPlan,
         _lkj_dim_read(plan, _read_tests(plan), p, K))
 end
 
-# The size a per-element argument of a two-axis prior is checked against
-# (`_array_prior_cells`), as the program reads it: the axes its packed block
-# is reshaped by (`_entry_axes`), which are data-only reads such as `R` or the
-# declared literal size, never one binding's numbers, so a data-only argument
-# still folds at preparation. A conditioned array packs nothing; it is data
-# and reads its own size.
-function _array_cells_dims(layout, p::ArrayParameter)
-    i = layout === nothing ? nothing :
-        findfirst(e -> e.name === p.name && e.kind === :array, layout.entries)
-    i === nothing && return :(size($(p.name)))
-    return Expr(:tuple, _entry_axes(layout.entries[i])...)
-end
-
 # Prior nodes `_ppl_prior_<name>` of the plan's array parameters.
 function _array_prior_stmts!(stmts::Vector{Expr}, terms::Vector{Any},
         plan::StructuralPlan, needed::Set{Tuple{Symbol,Symbol,Int}};
@@ -2481,23 +2495,23 @@ function _array_prior_stmts!(stmts::Vector{Expr}, terms::Vector{Any},
             end
             continue
         end
-        flat = _array_flat_name(p.name, length(dims))
         arg_names = Symbol[]
         arg_values = Any[]
         float64_inputs = _float64_inputs(context, values(p.args))
         # A cell reads an argument value it generated by its role
         # (`normal(location, scale)`).
         cell_names = Dict{Symbol,Symbol}()
-        # A two-axis array reads a per-element argument in its packed
-        # column-major order (`_array_prior_cells`); a number stays shared.
-        cells = length(dims) == 2
+        # Keep the declared array and its arguments at their authored ranks.
+        # The density plate then applies Julia broadcasting directly: a
+        # vector varies along the first axis and a row along the second.
+        # Flattening operands first loses that distinction and requires
+        # allocating repeated arguments to recover it.
         per_element = p.family === :categorical &&
             any(a -> _categorical_per_element(context, a), values(p.args))
         shared_categorical = p.family === :categorical && !per_element
         for (i, (k, a)) in enumerate(pairs(p.args))
             push!(arg_names, k)
-            if a isa Real || a isa Symbol && (shared_categorical || !(cells &&
-                    _value_axes(context, a; data_axes = true) != Any[]))
+            if a isa Real || a isa Symbol
                 push!(arg_values, a)
                 continue
             end
@@ -2513,8 +2527,6 @@ function _array_prior_stmts!(stmts::Vector{Expr}, terms::Vector{Any},
             else
                 _array_gather_rewrite(a, context, needed)
             end
-            cells && !shared_categorical && (val = :(_array_prior_cells($val,
-                $(_array_cells_dims(layout, p)))))
             push!(stmts, :($local_name = $val))
             push!(arg_values, local_name)
         end
@@ -2522,20 +2534,7 @@ function _array_prior_stmts!(stmts::Vector{Expr}, terms::Vector{Any},
         # A bound with axes holds one bound per element, which may be infinite.
         open_bounds = _has_interval_bounds(support) && any(b -> !(b isa Real) &&
             _value_axes(context, b; data_axes = true) != Any[], support[2:end])
-        # A per-element bound of a two-axis array is read in the same packed
-        # order as a per-element argument; a vector array's cells read its
-        # entries in place.
-        if cells && _has_interval_bounds(support)
-            support = (support[1], map(enumerate(support[2:end])) do (i, b)
-                b isa Real && return b
-                _value_axes(context, b; data_axes = true) == Any[] && return b
-                local_name = Symbol(:_ppl_pbound_, p.name, :_, i)
-                push!(stmts, :($local_name = _array_prior_cells($b,
-                    $(_array_cells_dims(layout, p)))))
-                return local_name
-            end...)
-        end
-        _vector_prior_stmts!(stmts, terms, flat, p.family,
+        _vector_prior_stmts!(stmts, terms, p.name, p.family,
             NamedTuple{Tuple(arg_names)}(Tuple(arg_values)),
             support; conditioned = p.name in context.conditioned, open_bounds,
             float64_variate = p.name ∉ context.conditioned, label = p.name,
@@ -2554,6 +2553,8 @@ end
 # `Ordered` length is structural and not passed.
 _slice_density(::Val{:mvnormal_cholesky}) = :_mvnormal_cholesky_slices_logpdf
 _slice_density(::Val{:mvnormal}) = :_mvnormal_slices_logpdf
+_slice_density(::Val{:mvt_cholesky}) = :_mvt_cholesky_slices_logpdf
+_slice_density(::Val{:mvt}) = :_mvt_slices_logpdf
 _slice_density(::Val{:dirichlet}) = :_dirichlet_slices_logpdf
 _slice_density(::Val{:ordered_normal}) = :_ordered_normal_slices_logpdf
 
