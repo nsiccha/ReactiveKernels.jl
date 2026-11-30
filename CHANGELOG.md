@@ -23,6 +23,10 @@ concrete operand types, including unused formals and produced child arguments.
 Compatible declarations no longer block emission after the native declaration
 checks added in 0.1.443. Mismatches are refused without conversion; arbitrary
 shape-check callbacks remain unsupported.
+Primal cuts of owned derivative graphs retain their local declarations and
+argument checks. The shared softplus and log-rising-factorial graphs accept
+their existing real inputs, including Float32 values and integer counts,
+while keeping their Float64 result declarations and numerical helpers.
 
 `cpp_source` preserves eager scalar `ifelse`, lazy `elseif` branches, typed
 `float`, scalar `zero`, `one`, `floatmax` and `inv`, and numerical tuple

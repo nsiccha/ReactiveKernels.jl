@@ -593,10 +593,23 @@ function _cpp_rule_primal(ctx, rule::ScalarDerivativeRule{Name,N,Inputs,Primal},
     names, steps, returned = Primal
     locals = Dict{Symbol,Any}(zip(names, args))
     child = _cpp_subcontext(ctx; locals)
+    declarations = Dict{Symbol,Any}()
     for (outputs, index, inputs) in steps
+        if index === :local
+            declarations[outputs] = typeof(only(inputs)).parameters[1]
+            continue
+        end
         operands = Any[x isa Symbol ? child.locals[x] : _cpp_literal(child, x) for x in inputs]
+        if outputs === nothing
+            Check = typeof(index).parameters[1]
+            check = Check <: _AuthoredCallCheck ? Check(()) : Check()
+            _cpp_authored_check(child, check, operands)
+            continue
+        end
         value = _cpp_value(child, _cpp_call(child, rule.primal_ops[index], operands))
-        _cpp_assign!(child, outputs isa Symbol ? outputs : Expr(:tuple, outputs...), value)
+        target(name) = haskey(declarations, name) ? Expr(:(::), name, declarations[name]) : name
+        lhs = outputs isa Symbol ? target(outputs) : Expr(:tuple, target.(outputs)...)
+        _cpp_assign!(child, lhs, value)
     end
     value = returned isa Symbol ? child.locals[returned] :
         _cpp_expr(child, Expr(:tuple, returned...))

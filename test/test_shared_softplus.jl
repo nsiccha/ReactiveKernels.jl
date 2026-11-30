@@ -41,7 +41,8 @@ end
 
     # The primal call plans the one value-only recipe, whose tail shortcuts
     # (`x` above 34, `exp(x)` below -37) return the joint recipe's bits.
-    @test length(typeof(f).parameters[4][2])==1
+    @test count(step -> step[1] !== nothing && step[2] isa Integer,
+        typeof(f).parameters[4][2]) == 1
     @test f(40.0)===40.0 && f(-40.0)===exp(-40.0)
     for x in Float32[-2, -0.5, 0.5, 2]
         @test f(x) === max(x, 0.0) + log1p(exp(-abs(x)))

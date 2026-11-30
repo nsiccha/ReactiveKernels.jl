@@ -175,7 +175,10 @@ end
         _logrising_stirling(a, m, true) : _logrising_gamma_difference(a, m))
 end
 
-@kernel _rk_logrising_graph(a::Float64, m::Float64) = begin
+# Shapes retain their arithmetic type (including Float32's shorter product
+# chunks), while counts may be integral or real. Only the published values
+# and partials convert to Float64; input declarations must not reject counts.
+@kernel _rk_logrising_graph(a::Real, m::Real) = begin
     y::Float64 = _logrising_value(a, m)
     (y, dy_da::Float64) = _logrising_joint(a, m)
     dy_dm::Float64 = _logrising_count_partial(a, m)
