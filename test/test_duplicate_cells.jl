@@ -179,7 +179,9 @@ end
     # Earlier kernels keep their own groups after a rebinding.
     verify(k1, coef, rows_oracle(coef, X, Y))
     # Rows that barely repeat keep the plate's own loop: another program.
-    x3 = [sin(i / 3) for i in 1:60]; y3 = isodd.(1:60)
+    # Match logit_rows' authored Vector{Bool} input; dotted predicates make
+    # a BitVector, which is a different Julia argument type.
+    x3 = [sin(i / 3) for i in 1:60]; y3 = Bool[isodd(i) for i in 1:60]
     k3 = prepare!(cache, logit_rows; bound = (x = x3, y = y3))
     @test !grouped(k3)
     @test k3.f !== k1.f
@@ -306,7 +308,7 @@ end
     shapes = []
     for (distinct, copies) in ((4, 8), (40, 8), (400, 16))
         x = repeat(collect(range(-2, 2; length = distinct)), copies)
-        y = repeat(isodd.(1:distinct), copies)
+        y = repeat(Bool[isodd(i) for i in 1:distinct], copies)
         k = prepare(logit_rows; bound = (; x, y))
         @test grouped(k)
         @test length(only(multiplicities(k))) == distinct

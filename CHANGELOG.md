@@ -16,6 +16,63 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.449
+
+An emitted JAX module's `bind_gradient` accepts `compiler_options`, snapshots
+them with the binding, and passes them to its outer `jax.jit` for each shape
+and calibration candidate. Callers can opt into backend settings such as GPU
+loop capture while ordinary bindings keep JAX's defaults.
+
+## 0.1.448
+
+Grouped plate sums and bound least-squares statistics remain available after
+authored declaration checks. Their type proofs use enforced declarations and
+actual operation results, including aliases and producer plates. An uncertain
+proof retains the original checked computation; custom broadcasting and local
+conversions keep their Julia behavior.
+
+Native plate lowering can select a dimensional loop from runtime type evidence
+while retaining a checked fallback. This preserves argument evaluation order,
+empty domains and lazy branches without repeating bodies according to data
+length. Each runtime variant owns its deferred preparation bindings, including
+when several plates are extracted into separate programs. Guard-only evidence
+adds no observable container type queries.
+
+Declared-local type prediction follows Julia's typed assignment, including the
+case where a value already satisfies an abstract declaration and `convert` is
+not called. Such plate cells retain their concrete output element type instead
+of unnecessarily allocating abstract-element arrays.
+
+The value audit reads explicit source declarations and their actual assignment
+conversions in both scalar kernels and plate cells. Inferred graph metadata is
+not treated as a declaration. The full executable audit remains unchanged and
+continues to report non-concrete calls inside an otherwise typed assignment.
+A producer proved never to return has no assigned value; its dependent dead
+values no longer cause spurious instability findings, including across
+embedded prepared kernels.
+
+## 0.1.447
+
+`jax_source` emits owned scalar and vector derivative rules whose graphs
+declare their inputs or locals, as every built-in law's rule (`log1pexp`,
+`loggamma`, the log rising factorial) has since 0.1.443. Before, any program
+calling such a rule failed with a `MethodError` from `getindex` while
+emitting. A rule's declared inputs are checked where the module calls it,
+as the native rule checks them, so an argument of another type raises in
+Python where the native call raises `MethodError`; under a condition that
+depends on data, only for the values that take the call. A declared local
+converts its value as Julia's `local name::T` does. `floatmax(T)` of a type
+(the log rising factorial's Float32 threshold) is translated as `floatmax(x)`
+of a value was. The square root of a constant (`sqrt(2.0)`, `sqrt(2 / π)` in
+the standard normal log-CDF) is checked while emitting rather than in the
+module, so a rule using it can be called under a condition that depends on
+data.
+
+In a `float_type = Float32` module, a declared `Float64`, `Int64` or `UInt64`
+argument accepts its 32-bit or its 64-bit array, as JAX stores it with 64-bit
+mode off or on; an `Int64` count array was refused with 64-bit mode off. The
+check no longer names a 64-bit dtype.
+
 ## 0.1.446
 
 Cell-locality diagnostics preserve the block structure of authored source when

@@ -39,7 +39,8 @@ counts the sampler will use.
 For batched gradients, create `gradient = module.bind_gradient(module.log_density,
 prepared, device=device, memory_budget_bytes=budget)` and call
 `values, grads = gradient(positions)`. A scalar kernel can supply
-`module.kernel` in place of the density. Device and budget are optional.
+`module.kernel` in place of the density. Device, budget and
+[compiler options](jax-compiler-options.md) are optional.
 The binding snapshots the prepared data and supplies its arrays to the
 executable as device inputs. Its first call at a device, shape
 and dtype tries the supplied layout and only tries alternatives if memory

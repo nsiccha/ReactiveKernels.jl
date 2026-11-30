@@ -2,7 +2,8 @@ def _rk_batched_gradient(density: Any, positions: ArrayLike, data: Any) -> tuple
     return jax.vmap(jax.value_and_grad(lambda p: density(p, **data)))(positions)
 
 
-def bind_gradient(density: Any, prepared: Any, *, device: Any = None, memory_budget_bytes: int | None = None) -> Any:
+def bind_gradient(density: Any, prepared: Any, *, device: Any = None, memory_budget_bytes: int | None = None,
+                  compiler_options: dict[str, Any] | None = None) -> Any:
     """Bind a batched value-and-gradient to prepared data on one device.
 
     Call the result with a floating-point array whose leading axis is chains.
@@ -14,6 +15,8 @@ def bind_gradient(density: Any, prepared: Any, *, device: Any = None, memory_bud
 
     memory_budget_bytes limits the executable's planned device buffer bytes.
     The device allocator, other live arrays and backend overhead are separate.
+    compiler_options is copied at binding and passed to the outer jax.jit for
+    every shape and calibration candidate. None keeps JAX's defaults.
     """
     from copy import deepcopy
     from functools import partial
@@ -24,6 +27,7 @@ def bind_gradient(density: Any, prepared: Any, *, device: Any = None, memory_bud
         memory_budget_bytes = index(memory_budget_bytes)
         if memory_budget_bytes < 0:
             raise ValueError("memory_budget_bytes must be nonnegative")
+    compiler_options = deepcopy(compiler_options)
 
     # Calibration and execution must see the same bound values, even if the
     # caller later edits a host array. JAX arrays already have value semantics.
@@ -64,7 +68,8 @@ def bind_gradient(density: Any, prepared: Any, *, device: Any = None, memory_bud
         target, shape, dtype, weak = key
         sharding = jax.sharding.SingleDeviceSharding(target)
         function = jax.tree_util.Partial(density)
-        batch = jax.jit(_rk_batched_gradient, in_shardings=sharding)
+        batch = jax.jit(_rk_batched_gradient, in_shardings=sharding,
+                        compiler_options=compiler_options)
         abstract_positions = jax.ShapeDtypeStruct(shape, dtype, sharding=sharding, weak_type=weak)
         program = batch.lower(function, abstract_positions, chosen).compile()
         if memory_budget_bytes is not None:

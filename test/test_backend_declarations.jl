@@ -149,7 +149,49 @@ end
     z = x
     return z
 end
-
+# A scalar derivative rule keeps its graph's declarations in each cut: a
+# declared input is checked and a declared local converts its value.
+@kernel product_graph(a::Float64, b::Float64) = begin
+    y::Float64 = a * b
+    dy_da::Float64 = b
+    dy_db::Float64 = a
+    return y, dy_da, dy_db
+end
+const product_rule = scalar_derivative_rule(product_graph; primal = :y,
+    partials = (a = :dy_da, b = :dy_db), name = :product_rule)
+@kernel product_call(x) = begin
+    z = product_rule(x, 3.0)
+    return z
+end
+@kernel guarded_product(x) = begin
+    z = x > 0 ? product_rule(x, 3.0) : 0.0
+    return z
+end
+@kernel float_graph(a::Real) = begin
+    y::Float64 = a
+    dy::Float64 = one(a)
+    return y, dy
+end
+const float_rule = scalar_derivative_rule(float_graph; primal = :y,
+    partials = (a = :dy,), name = :float_rule)
+@kernel float_call(x) = begin
+    z = float_rule(x)
+    return z
+end
+# A rule whose slope takes the square root of a constant inside a branch, as
+# the standard normal log-CDF does, called under a data-dependent branch.
+@traceable constant_slope(a) = a < 0 ? sqrt(2 / π) : 1.0
+@kernel constant_root_graph(a::Float64) = begin
+    y::Float64 = constant_slope(a) * a
+    dy::Float64 = constant_slope(a)
+    return y, dy
+end
+const constant_root = scalar_derivative_rule(constant_root_graph; primal = :y,
+    partials = (a = :dy,), name = :constant_root)
+@kernel guarded_root(x::Float64) = begin
+    z = x > -1 ? constant_root(x) : 0.0
+    return z
+end
 function jax(k, x; types = nothing, grad = false)
     source = jax_source(k; have = (:x,), want = :z, types)
     rk_jax_evaluate(source, :kernel, (x,); grad)
@@ -201,6 +243,29 @@ end
         @test jax(untyped_input, 2; types = (; x = Int)).value === 2
         result = jax(local_float, 2.0; types = (; x = Float64), grad = true)
         @test result.grad == 1.0
+        # Scalar derivative rules: as natively, an Int is refused at the
+        # rule's declared Float64 input and converted by its declared local.
+        @test_throws MethodError prepare(product_call; have = (:x,), want = :z)(2)
+        product = jax(product_call, 2.0; types = (; x = Float64), grad = true)
+        @test (product.value, product.grad) == (6.0, 3.0)
+        @test_throws ErrorException jax(product_call, 2; types = (; x = Int))
+        # Under a data-dependent branch the rule's check holds where the call
+        # is taken, as natively.
+        native_guarded = prepare(guarded_product; have = (:x,), want = :z)
+        @test native_guarded(-1) == 0.0
+        @test_throws MethodError native_guarded(2)
+        guarded = jax(guarded_product, 2.0; types = (; x = Float64), grad = true)
+        @test (guarded.value, guarded.grad) == (6.0, 3.0)
+        @test jax(guarded_product, -1; types = (; x = Int)).value == 0.0
+        @test_throws ErrorException jax(guarded_product, 2; types = (; x = Int))
+        @test prepare(float_call; have = (:x,), want = :z)(2) === 2.0
+        @test jax(float_call, 2; types = (; x = Int)).value === 2.0
+        native_root = prepare(guarded_root; have = (:x,), want = :z)
+        for x in (-0.5, 0.5, -2.0)
+            root = jax(guarded_root, x; grad = true)
+            @test root.value ≈ native_root(x)
+            @test root.grad ≈ (x > -1 ? constant_slope(x) : 0.0)
+        end
     else
         @test_skip false
     end

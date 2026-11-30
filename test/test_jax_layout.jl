@@ -102,6 +102,8 @@ end
         ["prepare_data", "kernel", "prepare_plate_layout", "select_plate_layout", "bind_gradient"]
     selector = only(filter(f -> f.name == "select_plate_layout", walk.functions))
     @test "confirmation_rounds" in first.(selector.inputs)
+    binding = only(filter(f -> f.name == "bind_gradient", walk.functions))
+    @test "compiler_options" in first.(binding.inputs)
     rows = jax_source(jax_layout_rows; have = (:a, :xs), want = :total, data = (:xs,),
                       plate_layout = :groups)
     # The second plate maps computed rows beside the prepared ones: both

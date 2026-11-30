@@ -23,6 +23,17 @@ with patch.object(dense, "_rk_layout_variants", side_effect=AssertionError("unso
     np.testing.assert_allclose(bound(points[:1]), [[2], [4]])
 np.testing.assert_allclose(dense.bind_gradient(dense.kernel, data)(points), [30 * points, [30, 30]])
 
+# Compiler options belong to the binding, including later shapes. A caller's
+# mutation must not affect a subsequent compilation or another binding.
+options = {"xla_disable_hlo_passes": ""}
+configured = dense.bind_gradient(dense.kernel, data, compiler_options=options)
+options["rk_test_unknown_compiler_option"] = True
+np.testing.assert_allclose(configured(points), [30 * points, [30, 30]])
+np.testing.assert_allclose(configured(points[:1]), [[15], [30]])
+with np.testing.assert_raises_regex(Exception, "rk_test_unknown_compiler_option"):
+    dense.bind_gradient(dense.kernel, data, compiler_options=options)(points)
+np.testing.assert_allclose(dense.bind_gradient(dense.kernel, data)(points), [30 * points, [30, 30]])
+
 # A second binding uses the first trace with new data. Keep both bindings
 # alive to check that each invocation supplies its own snapshot.
 traces = []
@@ -50,6 +61,7 @@ def watch_call(program, *args):
     return call(program, *args)
 
 original = rows._rk_measure_layout
+calibration_options = {"xla_disable_hlo_passes": ""}
 
 def observe(*args, **kwargs):
     step, row = original(*args, **kwargs)
@@ -58,7 +70,9 @@ def observe(*args, **kwargs):
 
 with patch.object(compiled_type, "__call__", watch_call), patch.object(rows, "_rk_measure_layout", observe):
     grouped = rows.prepare_plate_layout(data, groups=2, sequential=True)
-    bound = rows.bind_gradient(rows.kernel, grouped, memory_budget_bytes=10**7)
+    bound = rows.bind_gradient(rows.kernel, grouped, memory_budget_bytes=10**7,
+                               compiler_options=calibration_options)
+    calibration_options["rk_test_unknown_compiler_option"] = True
     report = bound.calibrate(points, repeats=2)
 assert len(report) >= 2 and all(len(r["samples_seconds"]) == 2 for r in report)
 assert [(r["groups"], r["sequential"]) for r in report if r["current"]] == [(2, True)]

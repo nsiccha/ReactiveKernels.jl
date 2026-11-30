@@ -36,6 +36,22 @@ end
 # Count syntax, not the printed lengths of names or values in the tables.
 # This measures RK emission; Julia may specialize its executable afterwards.
 nested_product_nodes(ex) = ex isa Expr ? 1 + sum(nested_product_nodes, ex.args; init=0) : 0
+function nested_product_reference(A, x, s, t)
+    setprecision(BigFloat, 256) do
+        total = BigFloat(0)
+        for column in axes(x, 2), row in axes(A, 1)
+            scaled = BigFloat(0)
+            direct = BigFloat(0)
+            for inner in axes(A, 2)
+                a, b = BigFloat(A[row, inner]), BigFloat(x[inner, column])
+                scaled += a * b * BigFloat(s[inner])
+                direct += a * b
+            end
+            total += ((scaled + direct) * BigFloat(t[row]))^2
+        end
+        total
+    end
+end
 function row_product_bytes(k, A, x)
     k(A, x)
     @allocated k(A, x)
@@ -125,12 +141,19 @@ end
             end
             k, named = ks
             @test count(op -> op isa RK._MatMulStep, k.callables) == 2
-            @test occursin("_cell_array_", string(code_expr(k)))
+            k(x, A, s, t)
+            buffers = [(i, slot[]) for (i, slot) in pairs(k.caches)
+                if slot isa Base.RefValue && isassigned(slot) && slot[] isa AbstractArray]
+            @test !isempty(buffers)
             push!(syntax_sizes, nested_product_nodes(code_expr(k)))
             for point in (x, x .+ 0.25, x)
                 reference = sum(abs2, (A * (point .* s) .+ A * point) .* t)
-                @test k(point, A, s, t) ≈ reference atol=1e-14
+                # Native reductions differ by a few ulps; also compare with
+                # independent scalar MPFR algebra over the exact inputs.
+                @test k(point, A, s, t) ≈ reference atol=1e-14 rtol=4eps(Float64)
+                @test k(point, A, s, t) ≈ nested_product_reference(A, point, s, t) atol=1e-14 rtol=4eps(Float64)
                 @test k(point, A, s, t) == named(point, A, s, t)
+                @test all(k.caches[i][] === buffer for (i, buffer) in buffers)
             end
             @test (x, A, s, t) == originals
             @test nested_product_bytes(k, x, A, s, t) <= nested_product_bytes(named, x, A, s, t)
@@ -149,7 +172,7 @@ end
                 expected = 2 .* (transpose(A) * (t .* z)) .* (s .+ 1)
                 v, _ = ad_value_and_gradient!(ad, g, point)
                 vref, _ = ad_value_and_gradient!(ordinary, native, point)
-                @test v ≈ vref atol=1e-14
+                @test v ≈ vref atol=1e-14 rtol=4eps(Float64)
                 @test g ≈ native atol=1e-13
                 @test g ≈ expected atol=1e-13
             end

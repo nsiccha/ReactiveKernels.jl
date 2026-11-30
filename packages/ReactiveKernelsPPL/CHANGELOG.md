@@ -16,7 +16,7 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
-## 0.1.292
+## 0.1.293
 
 Gaussian scan marginalization recognizes the numerical-result guards added
 to scalar Normal constructors in 0.1.291. Centred recurrences, coupled states,
@@ -25,6 +25,32 @@ integrated transition still checks the resulting constant and coefficients;
 array-valued arguments and genuinely nonlinear state dependence remain refused.
 Data-dependency classification visits each shared definition once per analysis,
 avoiding repeated traversal when a coupled filter expands its affine graph.
+
+## 0.1.292
+
+`jax_source` translates models with multivariate Student-t slices
+(`MvTDistCholesky`, `MvTDist`, 0.1.290). This replaces "Not verified yet:
+`jax_source` of a model with these slices" under 0.1.290. The parity case
+`_JAX_CASES.mvt_slices` in `test/test_jax_source.jl` has a sampled `nu` with
+the factor form over columns (`tau .* L` from an `LKJCholesky` factor) and a
+literal `nu` with a scale matrix over rows. At its test point the JAX log
+density equals the native one to `rtol = 1e-10`, its gradient agrees with
+central differences of the native density to `1e-5`, and the float32 module
+agrees with the float64 module to float32 rounding. The module is standalone
+(`UNTRANSLATED = {}`).
+
+The t density calls `loggamma`. From ReactiveKernels 0.1.443 on,
+`jax_source` threw a `MethodError` in `_jax_rule_body` for a model calling
+`loggamma` or `log1pexp`; 0.1.447 repaired it, so the `[compat]` floor for
+ReactiveKernels is now 0.1.447.
+
+Not translated yet: a literal matrix argument of a slice law, normal or t,
+for example `MvTDist(nu, mu, [1.0 0.3; 0.3 2.0])` or
+`MvNormalCholesky(mu, [1.0 0.0; 0.3 1.2])`. `jax_source` throws
+`JAXEmissionError` ("the construct `typed_vcat` … has no JAX translation
+yet"). Native execution accepts such a literal. For `jax_source`, pass the
+matrix as data (`MvTDist(nu, mu, S)`), as the parity case does; a literal
+location vector (`[0.5, -0.5]`) translates.
 
 ## 0.1.291
 
