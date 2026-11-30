@@ -23,6 +23,8 @@ Categorical probabilities may be bound data or computed values; a shared
 vector uses `Categorical(p)`, `Categorical.(Ref(p))`, or
 `Ref(Categorical(p))`, while `Categorical.(ps)` constructs one law per
 element. Declared categorical arrays follow the same constructor boundaries.
+Shared vector-law constructors validate even with empty observations; a
+genuinely empty constructor broadcast constructs no laws.
 
 Whole observed vectors support `y ~ MvNormal(mu, S)`. Matrix rows and explicit
 joint columns support `eachrow(Y) .~ MvNormal.(eachrow(M), Ref(S))` and

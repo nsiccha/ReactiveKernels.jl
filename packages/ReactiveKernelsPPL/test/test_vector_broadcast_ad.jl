@@ -44,15 +44,23 @@ expression_count(ex) = ex isa Expr ? 1 + sum(expression_count, ex.args; init=0) 
         p = [exp(a) / (1 + exp(a)), 1 / (1 + exp(a))]
         y .~ Categorical.(Ref(p))
     end
-    y = [1, 2, 1, 1]
-    plan = categorical() | (;y)
-    built = build_kernel(plan)
-    sampler = prepare_sampler(built, plan, u;
-        backend=AutoEnzyme(;mode=Enzyme.Reverse), nonallocating=false)
-    value, gradient = sampler_value_and_gradient!(sampler, zeros(1), u)
-    p = exp(u[1]) / (1 + exp(u[1]))
-    @test value ≈ D.logpdf(D.Normal(), u[1]) + 3log(p) + log1p(-p)
-    @test only(gradient) ≈ -u[1] + 3 - length(y) * p
+    categorical_scalars = @rkppl begin
+        a ~ Normal(0, 1)
+        p1 = exp(a) / (1 + exp(a))
+        p2 = 1 / (1 + exp(a))
+        y .~ Categorical.(p1, p2)
+    end
+    for model in (categorical, categorical_scalars), y in (Int[], [1, 2, 1, 1])
+        plan = model() | (;y)
+        built = build_kernel(plan)
+        sampler = prepare_sampler(built, plan, u;
+            backend=AutoEnzyme(;mode=Enzyme.Reverse), nonallocating=false)
+        value, gradient = sampler_value_and_gradient!(sampler, zeros(1), u)
+        p = exp(u[1]) / (1 + exp(u[1]))
+        n1, n2 = count(==(1), y), count(==(2), y)
+        @test value ≈ D.logpdf(D.Normal(), u[1]) + n1*log(p) + n2*log1p(-p)
+        @test only(gradient) ≈ -u[1] + n1 - length(y) * p
+    end
 
     correlated = @rkppl begin
         a ~ Normal(0, 1)
