@@ -37,6 +37,13 @@ Input annotations supply concrete types. For untyped ports, pass
 An existing `Plan` can also be passed to `cpp_source`. `name` selects the C-linkage
 function name and must be a valid C identifier.
 
+Declared argument types remain contracts, including unused arguments of a
+selected child call. The emitter proves these checks from the concrete ABI
+and operation types; `types=` does not override an authored declaration.
+A mismatching type raises `CppEmissionError` rather than inserting a conversion.
+Runtime-failing authored type checks and arbitrary `input_check!` callbacks
+are not translated yet.
+
 ## Call the compiled function
 
 The following authored C++ host program declares the exported interfaces,

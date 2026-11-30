@@ -397,6 +397,15 @@ function _cpp_call(ctx, f, args)
     f === _native_exp && return _cpp_call(ctx, exp, args)
     f === Base.add_sum && return _cpp_call(ctx, +, args)
     f === Base.mul_prod && return _cpp_call(ctx, *, args)
+    if f === _input_check
+        check = first(args)
+        _authored_check(check) || _cpp_error(ctx, "non-authored input check is not translated yet")
+        _cpp_authored_check(ctx, check, args[2:end])
+        return _CppValue("", Nothing)
+    elseif _authored_check(f)
+        _cpp_authored_check(ctx, f, args)
+        return _CppValue("", Nothing)
+    end
     if f in (+, -, *, /, <, <=, >, >=, ==, !=, &, |, xor)
         values = _cpp_value.(Ref(ctx), args)
         op = f === xor ? "^" : string(nameof(f))
@@ -610,8 +619,39 @@ function _cpp_branch(ctx, b::_KernelBranch{CI,TI,EI}, args) where {CI,TI,EI}
                left.owned && right.owned)
 end
 
+function _cpp_authored_check(ctx, ::_AuthoredInputCheck{T,Name}, args) where {T,Name}
+    value = _cpp_value(ctx, only(args))
+    # The numerical ABI and each emitted operation retain their concrete
+    # Julia type. A successful declared-argument check is therefore proved
+    # here, without converting its value or inspecting runtime data.
+    value.T <: T || _cpp_error(ctx, "authored argument `", Name, "` requires ", T,
+        ", but its C++ operand represents ", value.T,
+        "; a failing authored argument check is not translated yet")
+    nothing
+end
+function _cpp_authored_check(ctx, ::_AuthoredCallCheck{Types,Names}, args) where {Types,Names}
+    length(args) == length(Types.parameters) || _cpp_error(ctx,
+        "authored call check argument count differs from its declaration")
+    for (T, name, value) in zip(Types.parameters, Names, args)
+        _cpp_authored_check(ctx, _AuthoredInputCheck{T,name}(), Any[value])
+    end
+    nothing
+end
+
 function _cpp_plan_body!(ctx, plan::Plan, values)
-    isempty(plan.checks) || _cpp_error(ctx, "plan input checks are not translated yet")
+    all(c -> _authored_check(c.f), plan.checks) || _cpp_error(ctx,
+        "non-authored plan input checks are not translated yet")
+    pending = copy(plan.checks)
+    function check_ready!()
+        for check in copy(pending)
+            all(a -> !(a isa Value) || haskey(values, canon_id(plan.graph, a.id)), check.args) || continue
+            args = Any[a isa Value ? values[canon_id(plan.graph, a.id)] :
+                       _cpp_literal(ctx, a) for a in check.args]
+            _cpp_authored_check(ctx, check.f, args)
+            deleteat!(pending, findfirst(c -> c === check, pending))
+        end
+    end
+    check_ready!()
     for recipe in plan.recipes
         push!(ctx.stack, join(string.(getproperty.(recipe.outputs, :name)), ", "))
         args = Any[values[canon_id(plan.graph, v.id)] for v in recipe.inputs]
@@ -636,7 +676,9 @@ function _cpp_plan_body!(ctx, plan::Plan, values)
                 _CppValue("std::get<$(i-1)>($name)", fieldtype(value.T, i), value.owned)
         end
         pop!(ctx.stack)
+        check_ready!()
     end
+    isempty(pending) || _cpp_error(ctx, "authored argument check has unavailable inputs")
     Any[values[canon_id(plan.graph, v.id)] for v in plan.want]
 end
 function _cpp_plan_call(ctx, plan, args)

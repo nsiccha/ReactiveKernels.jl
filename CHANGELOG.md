@@ -18,6 +18,12 @@ are recorded in the git history only.
 
 ## 0.1.444
 
+`cpp_source` verifies authored input and inlined-call declarations against its
+concrete operand types, including unused formals and produced child arguments.
+Compatible declarations no longer block emission after the native declaration
+checks added in 0.1.443. Mismatches are refused without conversion; arbitrary
+shape-check callbacks remain unsupported.
+
 `cpp_source` preserves eager scalar `ifelse`, lazy `elseif` branches, typed
 `float`, scalar `zero`, `one`, `floatmax` and `inv`, and numerical tuple
 `first`/`last`. Tuple indexing no longer collides with an internal method
