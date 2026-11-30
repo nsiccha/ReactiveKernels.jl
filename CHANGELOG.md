@@ -16,7 +16,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.1.440
+## 0.1.442
 
 - When several requested outputs share only supplied inputs, the planner
   searches their independent recipe graphs separately. Preparing a density
@@ -202,6 +202,50 @@ are recorded in the git history only.
   plate reads was stored first: one more pass and one buffer per call. They
   are counted as the shape queries they are, and both shapes of a Beta with a
   logit mean stay entries the plate computes, as in the allocating program.
+
+## 0.1.441
+
+A cell factor graph (`prepare_cell_factors`) reads a gather call that a
+package declares with `_cell_gather_call`, such as ReactiveKernelsPPL's
+in-place read `_ppl_cell_gather(mu, rows[g])` of a dotted cell's gather, as
+the gather `mu[rows[g]]`, as a cell query has since 0.1.426. A factor term of
+such a cell had no row labels, so the cell's sum stayed in the outer factor,
+which read every coordinate of `mu` (todo 1pgzqtr).
+
+A sum over a gather by a Boolean mask (`sum(exp.(mu[mask[g]]))`) is no
+reduction: a mask selects entries, it labels no term. Its entries were taken
+for row labels, one per entry of the source, and preparing the factor failed
+with a `DimensionMismatch` or `BoundsError`. The sum stays in the outer factor.
+
+`_cell_factor_graph(...; flatten = false)` keeps each cell as its cell
+operation, and its result's `lost_rows` says whether flattening dropped the
+row demand of a cell's gather of a computed value by an integer vector
+(`m = mu[rows[g]]`). ReactiveKernelsPPL builds the outer factor of such a
+cell with no factored sum unflattened.
+
+## 0.1.440
+
+- `_replicated_output!` again takes a plain `Ref` slot. From 0.1.393 it took
+  only a borrowed batch's output slots, but RKPPL's recovery of conditional
+  integer state passes a `Ref`, so every query that recovers integer columns
+  raised `MethodError: no method matching
+  _batch_buffer!(::Base.RefValue{Any}, ::Int64)`.
+- `prepare` with exemplars keys its cached bound preparation by
+  `RK_BATCHED_PLATES` as well. Since 0.1.322 a second preparation of one graph
+  and binding under another setting reused the first one's program: a
+  cell-loop reference prepared after the default sampler still ran its plate
+  as matrix products, and the other way round.
+- `jax_source`:
+  - a ragged plate cell that reads an operand without array leaves, such as
+    the `StaticInt` of an integer-literal scale, no longer raises
+    `TypeError: 'StaticInt' object is not subscriptable` in the emitted
+    `_rk_ragged_group` (since 0.1.394);
+  - a data-only range in a plate cell, such as a scan's `2:H` of a prepared
+    integer, stays in the cell again instead of crossing `prepare_data` as a
+    prepared copy (since 0.1.389; 0.1.165 had it in the cell). Index tables a
+    cell computes are still prepared;
+  - the `bind_gradient`, `_rk_batched_gradient` and `_rk_pack_number`
+    functions a module emits are annotated like its other functions.
 
 ## 0.1.439
 

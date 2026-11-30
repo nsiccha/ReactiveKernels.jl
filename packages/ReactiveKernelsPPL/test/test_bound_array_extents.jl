@@ -303,10 +303,13 @@ end
             @test occursin("view(unconstrained, 2:_ppl_last_L)", text)
             @test occursin("_ppl_first_w::Int = _ppl_last_L + 1", text)
             # The factor's loops read the dimension and its partials count.
+            # They run in RKPPL helpers called with both (since `bec352f60`,
+            # which scans independent LKJ rows together), not inline.
             dim = K isa Symbol ? "K" : "_ppl_axis1_L"
-            @test occursin("ones(Float64, $dim)", text)
-            @test occursin("for p = 1:_ppl_lkj_count_L", text)
-            @test occursin("for i = 2:$dim", text)
+            @test occursin("ReactiveKernelsPPL._ppl_lkj_weights($dim, _ppl_lkj_count_L)", text)
+            @test occursin("ReactiveKernelsPPL._ppl_lkj_diagonal(_ppl_lkj_partials_L, $dim, _ppl_lkj_count_L)", text)
+            factor = uplo === 'U' ? "_ppl_lkj_upper" : "_ppl_lkj_lower"
+            @test occursin("ReactiveKernelsPPL.$factor(_ppl_lkj_partials_L, _ppl_lkj_diagonal_L, $dim, _ppl_lkj_count_L)", text)
         end
         # K = 1 packs nothing, and a conditioned factor packs no block at all;
         # both read the dimension from the data, as the sampled factor does. A

@@ -16,9 +16,9 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
-## 0.1.285
+## 0.1.288
 
-Requires ReactiveKernels 0.1.440 and ReactiveKernelsDistributionKernels
+Requires ReactiveKernels 0.1.442 and ReactiveKernelsDistributionKernels
 0.1.20.
 
 - An inverse link written in a parameter slot reaches the law in the
@@ -86,6 +86,64 @@ Requires ReactiveKernels 0.1.440 and ReactiveKernelsDistributionKernels
 - An unweighted `LogNormal` response without censoring or truncation
   evaluates the part of its density that reads only the observations once at
   binding, as the count responses do.
+
+## 0.1.287
+
+`prepare_cell_factors` of a dotted observation of a gather,
+`y[g] .~ Normal.(mu[rows[g]], sigma)` written inline or through a cell local
+`m = mu[rows[g]]`, exposes one reduction, `_ppl_group_total`, with one term
+per entry. `reduction_rows(f, 1, g)` are the entries' rows of `mu`
+(`rows[g]`), each term is one entry's density and reads only what that entry
+reads (`sigma` and its own row's coordinates), and the outer reads no
+coordinate. Before, the cell had no reduction and its outer read every
+coordinate `mu` reads, in every cell (todo 1pgzqtr).
+
+A cell with no factored sum that gathers a computed value by an integer
+vector (`m = mu[rows[g]]`) has the cell itself as its outer factor, so the
+outer reads what `prepare_cell_query` reads, and under `locality = :error`
+raises where the cell query does. Before, it was the cell flattened into
+ordinary recipes, where that gather read all of `mu`: a multivariate
+observation of a gathered mean and an observed `@scan` of a positive-support
+family (no entry plates) read every series' states. Other cells with no
+factored sum keep the flattened outer, which reads the same. Values are
+unchanged.
+
+A sum over a Boolean mask gather (`mu[mask[g]]`) is no reduction, and its
+outer reads `mu` whole, as the cell query does. The mask was taken for the
+sum's row labels, and preparing such a cell's factors failed with a
+`DimensionMismatch` or `BoundsError`. Requires ReactiveKernels 0.1.441.
+
+**Breaking:** `cell_reductions` of a dotted cell over a gather gains one
+entry, so a consumer that took that cell as one term (BRM's sparse Laplace)
+receives its entries as terms.
+
+## 0.1.286
+
+Cell-factor queries (`prepare_cell_factor_query`), operators
+(`prepare_cell_factor_ad`) and accumulators (`prepare_cell_accumulator`) cross
+the world-age barrier of their calls as references. They were immutable and
+held their prepared kernels inline, so every call copied them into boxes at
+`Base.invokelatest`, and an operator's derivative verb was forwarded
+unspecialized and boxed its prepared operator again. They are now mutable,
+like `SamplerQuery` and `CompactCellAD`. A call allocates what its prepared
+kernel or operator allocates, plus the result box. Bytes per call of an
+observed AR(1) scan term at 8 packed coordinates, fresh processes, Julia
+1.10.12 with Enzyme dogfood: value 4,240 → 1,744, gradient 7,712 → 2,208,
+Hessian-vector product 14,160 → 2,880, `accumulate_cell!` 12,608 → 7,552.
+Values and gradients are unchanged. A Reverse derivative still allocates a
+zero copy of the packed base per call, which is Enzyme's (snag
+`first-order-reve-a2566acf`).
+
+## 0.1.285
+
+Requires ReactiveKernels 0.1.440. A query that recovers conditional integer
+state (the joint states of an eliminated integer, its ragged pointwise terms,
+mixture latents conditional on it, a partially eliminated state) and its JAX
+module work again: since ReactiveKernels 0.1.393 they raised
+`MethodError: no method matching _batch_buffer!(::Base.RefValue{Any}, ::Int64)`,
+and `jax_source` of such a model `ArgumentError: Union{} does not have
+elements`. A sampler prepared under `RK_BATCHED_PLATES=0` after the default
+one of the same build now runs its plates cell by cell, as asked.
 
 ## 0.1.284
 

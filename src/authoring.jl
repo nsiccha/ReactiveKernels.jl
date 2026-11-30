@@ -2833,8 +2833,7 @@ Base.@nospecializeinfer function _kernel_authored_plate(
     # Length equality alone does not establish one operation per recipe.
     p = _plate_cell_plan(plan(spec))
     kernel = _prepare(p, _lower_with_ops(p; inline_embedded = false)...)
-    T = _AuthoredPlateOp{typeof(kernel),_val_parameter(atomic)}
-    _kernel_new_instance(T, (kernel, ()))::_AuthoredPlateOp
+    _authored_plate_op(kernel, _val_parameter(atomic))
 end
 
 # The chosen plan of a plate cell, with each multi-output recipe (an authored
@@ -6246,12 +6245,19 @@ For a native `reuse=true` result, `copy(kernel)` creates an independent executio
 instance with empty output buffers and the same prepared computation. See
 [`prepare_batched`](@ref) for its lifetime and concurrency contract.
 """
-function vectorize(kernel::PreparedKernel; batched, reuse = false, schedule = nothing,
-                   simplify = nothing)
-    # A kernel `prepare(…; bound)` rebound from a cached template reuses the
-    # position drivers lowered for an earlier binding (bound_vectorize.jl).
+function vectorize(@nospecialize(kernel::PreparedKernel); batched, reuse = false,
+                   schedule = nothing, simplify = nothing)
+    # One method instance and one closure body for every kernel: a kernel's
+    # type holds its whole operation table, and this entry and its closure,
+    # compiled per type, cost 0.45 s of LLVM optimization in a web-simulator
+    # first view (todo 181xtys). Julia types a closure by its captures' types,
+    # so the kernel is captured through a `Ref{Any}` cell.
+    captured = Ref{Any}((kernel, batched, schedule))
     _with_simplify(simplify) do
-        _vectorize(kernel.rebinding, kernel, batched, reuse, schedule)
+        target, names, scheduling = captured[]
+        # A kernel `prepare(…; bound)` rebound from a cached template reuses
+        # the position drivers lowered for an earlier binding (bound_vectorize.jl).
+        _vectorize(getfield(target, :rebinding), target, names, reuse, scheduling)
     end
 end
 
@@ -6266,7 +6272,7 @@ function vectorize(spec::KernelSpec;
     prepare_batched(spec; batched, have, want, passes, reuse, schedule, simplify)
 end
 
-function vectorize(callable::_KernelSignatureCallable; batched, reuse = false,
+function vectorize(@nospecialize(callable::_KernelSignatureCallable); batched, reuse = false,
                    schedule = nothing, simplify = nothing)
     replicated = vectorize(callable.target; batched, reuse, schedule, simplify)
     _kernel_signature_callable(replicated, callable.signature)

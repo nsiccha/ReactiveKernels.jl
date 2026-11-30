@@ -243,8 +243,14 @@ assert sorted(row["variant"] for row in report) == ["events", "padded"]
 for row in report:
     assert row["chains"] == 2 and row["error"] is None
     samples = row["samples_seconds"]
-    assert len(samples) == 2 and min(samples) == row["seconds"]
+    assert len(samples) == 2
     assert np.median(samples) == row["median_seconds"]
+    # Two layouts compete here, so the selector ranks them by the median of
+    # its interleaved confirmation calls, not by the pilot minimum.
+    assert row["score_method"] == "confirmation_median_per_chain", row["score_method"]
+    confirmation = row["confirmation_samples_seconds"]
+    assert len(confirmation) > 0
+    assert row["seconds"] == row["confirmation_median_seconds"] == np.median(confirmation)
     assert row["setup_seconds"] > 0 and row["calibration_seconds"] >= row["setup_seconds"] + sum(samples)
 name, = model.SUBJECT_SCAN_SCHEDULES
 assert (chosen[name] is None) == (report[0]["variant"] == "padded")

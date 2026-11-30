@@ -108,7 +108,7 @@ class PreparedData(collections.abc.Mapping):
         return "PreparedData(" + ", ".join(self._layout[0]) + ")"
 
 
-def _rk_pack_number(value, dtype):
+def _rk_pack_number(value: Any, dtype: Any) -> Any:
     # The Python number `value` as a NumPy scalar of `dtype` (the dtype
     # `PREPARED` declares for it), or None when no dtype is declared or the
     # dtype cannot hold it: a float rounds to a narrower float, but an integer

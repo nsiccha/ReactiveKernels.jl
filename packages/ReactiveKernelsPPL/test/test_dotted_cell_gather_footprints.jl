@@ -1,7 +1,7 @@
 module DottedCellGatherFootprintTests
 using ReactiveKernels, ReactiveKernelsPPL, SparseArrays, Test
 using DifferentiationInterface: AutoEnzyme
-import Enzyme
+import Distributions, Enzyme
 
 # A dotted `@plate` observation whose argument gathers a model value at the
 # cell's bound rows, `y[g] .~ Normal.(mu[rows[g]], sigma)`: the form a
@@ -139,6 +139,35 @@ const _DCG_OPAQUE = @rkppl begin
     mu = cumsum(w[pos])
     @plate for g in eachindex(y)
         y[g] .~ Normal.(mu[rows[g]], sigma)
+    end
+end
+
+# Cells with no sum to factor: a multivariate observation of the gather, and
+# an observed `@scan` whose positive-support family keeps its entries in one
+# sequential scan (no entry plates, so no reduction).
+const _DCG_NOSUM = @rkppl begin
+    sigma ~ Exponential(1)
+    w[1:nw] .~ Normal.(0, 1)
+    mu = w[pos]
+    @plate for g in eachindex(y)
+        m = mu[rows[g]]
+        y[g] ~ MvNormal(m, sigma^2 .* C)
+    end
+end
+
+const _DCG_LOGNORMAL_SCAN = @rkppl begin
+    phi ~ Uniform(-1, 1)
+    sigma ~ Exponential(1)
+    w[1:nw] .~ Normal.(0, 1)
+    mu = w[pos]
+    @plate for g in eachindex(y)
+        m = mu[rows[g]]
+        @scan begin
+            y[g][1] ~ LogNormal(m[1], sigma)
+            for t in 2:length(y[g])
+                y[g][t] ~ LogNormal(m[t] + phi * (log(y[g][t - 1]) - m[t - 1]), sigma)
+            end
+        end
     end
 end
 
@@ -434,4 +463,161 @@ end
     end
 end
 
+# Cell factors (todo 1pgzqtr). The factor graph flattens a cell into ordinary
+# recipes, where RKPPL's in-place read `_ppl_cell_gather(mu, rows[g])` had no
+# row form: the observation's sum found no row labels, so
+# `prepare_cell_factors` exposed no reduction and its outer read every
+# series' states. The call now has the gather's row form, so each entry is one
+# term reading its own state.
+factor_footprint(q, args...) =
+    Base.invokelatest(partition_footprint_kernel(q.kernel), args...).unconstrained
+
+@testset "a dotted cell's gather gives one factor term per entry" begin
+    S, W, H = 3, 2, 3
+    d = series_data(S, W, H)
+    saved = deepcopy(d)
+    backend = AutoEnzyme(; mode = Enzyme.Reverse)
+    for model in (_DCG_INLINE, _DCG_LOCAL)
+        plan = model(; d.nw, d.pos, d.rows) | (; d.y)
+        built = build_kernel(plan)
+        total = built.layout.total
+        names = coordinate_names(built.layout)
+        sigma_at = findfirst(==(:sigma), names)
+        state_at(r) = findfirst(==(Symbol("w.$(d.pos[r])")), names)
+        for u in (collect(range(-0.4, 0.5; length = total)), [0.2cos(k) for k in 1:total])
+            (; sigma, w) = constrain(built.layout, u)
+            mu = w[d.pos]
+            for locality in (:error, :ignore), partitioned in ((), (:w => collect(1:d.nw),))
+                f = prepare_cell_factors(built, plan, :y; locality, partitioned, u0 = u)
+                @test cell_reductions(f) == (:_ppl_group_total,)
+                term = prepare_cell_factor_query(f, 1)
+                outer = prepare_cell_factor_query(f, :outer)
+                cell = prepare_cell_query(built, plan, :y; locality)
+                for g in 1:S
+                    # The labels are the entries' rows of `mu`, in entry order.
+                    @test reduction_rows(f, 1, g) == d.rows[g]
+                    values = [term(u, g, t) for t in eachindex(d.rows[g])]
+                    @test values ≈ normal_logpdf.(d.y[g], mu[d.rows[g]], sigma) rtol = 1e-12
+                    @test outer(u, [sum(values)], g) ≈ Base.invokelatest(cell, u, g) rtol = 1e-12
+                    isempty(partitioned) || continue
+                    # Each term reads `sigma` and its own entry's state; the
+                    # outer reads no coordinate.
+                    for (t, r) in enumerate(d.rows[g])
+                        @test factor_footprint(term, u, g, t) == sort([sigma_at, state_at(r)])
+                    end
+                    @test isempty(factor_footprint(outer, u, [sum(values)], g))
+                end
+            end
+            # A term's gradient: nonzero at `sigma` and its entry's state only.
+            f = prepare_cell_factors(built, plan, :y; locality = :error)
+            grad = prepare_cell_factor_ad(prepare_ad, f, 1, zeros(total), collect(1:total), backend)
+            # With `w` partitioned, the term's derivative in its own state.
+            fw = prepare_cell_factors(built, plan, :y; locality = :error,
+                partitioned = (:w => collect(1:d.nw),), u0 = u)
+            for g in 1:S, t in (1, length(d.rows[g]))
+                r = d.rows[g][t]
+                e = d.y[g][t] - mu[r]
+                expected = zeros(total)
+                expected[sigma_at] = e^2 / sigma^2 - 1
+                expected[state_at(r)] = e / sigma^2
+                value, gradient = ad_value_and_gradient(grad, u, u, collect(1:total), g, t)
+                @test value ≈ normal_logpdf(d.y[g][t], mu[r], sigma) rtol = 1e-12
+                @test gradient ≈ expected rtol = 1e-10
+                own = [state_at(r)]
+                gw = prepare_cell_factor_ad(prepare_ad, fw, 1, u, own, backend)
+                value, gradient = ad_value_and_gradient(gw, u, u[own], own, g, t)
+                @test value ≈ normal_logpdf(d.y[g][t], mu[r], sigma) rtol = 1e-12
+                @test gradient ≈ [e / sigma^2] rtol = 1e-10
+            end
+        end
+    end
+    @test isequal(d, saved)
+end
+
+# With no sum to factor the outer is the cell. It was the flattened cell, whose
+# gather `mu[rows[g]]` is an ordinary recipe reading all of `mu`: the outer read
+# every series' states where the cell query reads its own. It is now the cell
+# itself, so it reads what the cell query reads.
+@testset "a cell with no factored sum: the outer reads what the cell query reads" begin
+    S, W, H = 3, 2, 3
+    n = W * H
+    d = series_data(S, W, H)
+    C = [0.5^abs(i - j) for i in 1:n, j in 1:n]
+    ylog = [exp.(v) for v in d.y]
+    density(g, sigma, phi, m) = (
+        Distributions.logpdf(Distributions.MvNormal(m, sigma^2 .* C), d.y[g]),
+        Distributions.logpdf(Distributions.LogNormal(m[1], sigma), ylog[g][1]) +
+            sum(Distributions.logpdf(Distributions.LogNormal(m[t] + phi * (log(ylog[g][t - 1]) - m[t - 1]),
+                sigma), ylog[g][t]) for t in 2:n))
+    cases = (
+        (_DCG_NOSUM(; d.nw, d.pos, d.rows, C) | (; d.y), 1),
+        (_DCG_LOGNORMAL_SCAN(; d.nw, d.pos, d.rows) | (; y = ylog), 2),
+    )
+    for (plan, k) in cases
+        built = build_kernel(plan)
+        total = built.layout.total
+        names = coordinate_names(built.layout)
+        u = collect(range(-0.4, 0.5; length = total))
+        function reference(g, v = u)
+            p = constrain(built.layout, v)
+            density(g, p.sigma, get(p, :phi, 0.0), p.w[d.pos][d.rows[g]])[k]
+        end
+        for locality in (:error, :ignore)
+            f = prepare_cell_factors(built, plan, :y; locality)
+            @test cell_reductions(f) == ()
+            outer = prepare_cell_factor_query(f, :outer)
+            cell = prepare_cell_query(built, plan, :y; locality)
+            cfp = partition_footprint_kernel(cell.kernel)
+            for g in 1:S
+                reads = factor_footprint(outer, u, Float64[], g)
+                @test reads == Base.invokelatest(cfp, u, g).unconstrained
+                @test Set(names[reads]) ⊇ Set(Symbol("w.$j") for j in ((g - 1) * W + 1):(g * W))
+                @test !any(j -> Symbol("w.$j") in names[reads], setdiff(1:d.nw, ((g - 1) * W + 1):(g * W)))
+                @test outer(u, Float64[], g) ≈ reference(g) rtol = 1e-12
+            end
+        end
+        f = prepare_cell_factors(built, plan, :y; locality = :error)
+        grad = prepare_cell_factor_ad(prepare_ad, f, :outer, u, collect(1:total),
+            AutoEnzyme(; mode = Enzyme.Reverse))
+        for g in 1:S
+            value, (partials, direct) = ad_value_and_gradient(grad, u, Float64[], u,
+                collect(1:total), g)
+            @test value ≈ reference(g) rtol = 1e-12
+            @test isempty(partials)
+            @test direct ≈ central_differences(v -> reference(g, v), u) atol = 1e-6
+        end
+    end
+end
+
+# A Boolean mask selects entries, it labels no term: its sum stays in the
+# outer, which reads `mu` whole, as the cell query does. A mask's entries were
+# taken for row labels, so a term count was the source's length and preparing
+# the factors failed.
+@testset "a sum over a Boolean mask gather is no reduction" begin
+    d = series_data(3, 2, 3)
+    series = [mod1(r, 3) for r in eachindex(d.pos)]
+    mask = [series .== g for g in 1:3]
+    t = [0.2, -0.1, 0.4]
+    for (plan, observation, reference) in (
+            (_DCG_MASK(; d.nw, d.pos, mask) | (; d.y), :y,
+                (g, mu, sigma) -> sum(normal_logpdf.(d.y[g], mu[mask[g]], sigma))),
+            (_DCG_MASK_LOCAL(; d.nw, d.pos, mask) | (; t), :t,
+                (g, mu, sigma) -> normal_logpdf(t[g], sum(mu[mask[g]]), sigma)))
+        built = build_kernel(plan)
+        u = collect(range(-0.4, 0.5; length = built.layout.total))
+        (; sigma, w) = constrain(built.layout, u)
+        cell = prepare_cell_query(built, plan, observation; locality = :ignore)
+        cfp = partition_footprint_kernel(cell.kernel)
+        for locality in (:error, :ignore)
+            f = prepare_cell_factors(built, plan, observation; locality)
+            @test cell_reductions(f) == ()
+            outer = prepare_cell_factor_query(f, :outer)
+            for g in 1:3
+                @test outer(u, Float64[], g) ≈ reference(g, w[d.pos], sigma)
+                @test factor_footprint(outer, u, Float64[], g) ==
+                    Base.invokelatest(cfp, u, g).unconstrained
+            end
+        end
+    end
+end
 end

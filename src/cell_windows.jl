@@ -1154,10 +1154,14 @@ function _cell_form(r::Recipe; outlined::Bool = false)
     param(x) = x isa Symbol && haskey(position, x)
     # `_readonly_gather(A, I)` and `view(A, I)` have the linear gather's shape.
     # Binding a range can turn `view(A, lo:hi)` into `view(A, bound_range)`.
+    # So does a gather call a package declares (`_cell_gather_call`), which
+    # returns `A[I]` and reads nothing else of `A`: RKPPL's in-place read of a
+    # dotted cell's gather, `_ppl_cell_gather(A, I)`. Without it, a factor term
+    # of such a cell had no row labels and the cell's sum stayed in the outer.
     # `operands_fit` still requires integer-vector indices.
     readonly(ex) = ex isa Expr && ex.head === :call && length(ex.args) == 3 &&
         param(ex.args[3]) && !_native_callee_shadowed(ex.args[1], params) &&
-        _cell_binding(ex.args[1], mod) in (_readonly_gather, Base.view)
+        _cell_readonly_gather_callee(_cell_binding(ex.args[1], mod))
     # `view(A, :, k...)`, RKPPL's in-place column read of a per-observation
     # value (`_observation_slice_views`): the column read `A[:, k...]`, as an
     # `Expr(:ref)`, or `nothing`.
@@ -2075,6 +2079,11 @@ end
 # in-place read of a dotted cell's gather).
 _cell_gather_call(@nospecialize(f)) = false
 
+# Whether a call `f(A, I)` of the callee `f` reads `A` as the linear gather
+# `A[I]` (`_cell_form`).
+_cell_readonly_gather_callee(@nospecialize(f)) =
+    f === _readonly_gather || f === Base.view || _cell_gather_call(f)
+
 # Retained branches may request both arms' capture rows only when those
 # requests cannot introduce an inactive invalid access. Prove their indices
 # from bound data and their full shapes from the existing row forms. No arm,
@@ -2738,7 +2747,7 @@ function _cell_expand_selected(p::Plan, blocked, types)
                 scalar = prepare(small; have = roots, want = roots[findfirst(==(i), batched)])
                 checks = Tuple(Tuple(findfirst(==(j), batched) for j in check)
                                for check in r.op.plate.axis_checks)
-                plate = _AuthoredPlateOp{typeof(scalar),()}(scalar, checks)
+                plate = _authored_plate_op(scalar, (), checks)
                 output = value!(g, Symbol(only(r.outputs).name, :_input_, i), valtype(v))
                 push!(recipes, Recipe(freshid(),
                     (first(r.inputs), Tuple(r.inputs[j + 1] for j in batched)...),
@@ -2814,7 +2823,7 @@ function _cell_index_op(locality)
     inner = Graph()
     x = value!(inner, :term, Any)
     scalar = prepare(inner; have = (x,), want = (x,))
-    plate = _AuthoredPlateOp{typeof(scalar),()}(scalar)
+    plate = _authored_plate_op(scalar, ())
     _AuthoredPlateCellOp(plate, locality)
 end
 
@@ -3079,7 +3088,7 @@ function _cell_scalar_plates(p::Plan; argument_types = nothing,
                 op = _partial_source_op(:cell_scalar, :index, [:i, :x], :(x[i]), @__MODULE__)
                 add!(inner, (i, x) => result, op; source = :(x[i]))
                 kernel = prepare(inner; have = (i, x), want = result)
-                plate = _AuthoredPlateOp{typeof(kernel),(2,)}(kernel)
+                plate = _authored_plate_op(kernel, (2,))
                 push!(recipes, Recipe(r.id, (index, inputs[2]), outputs, plate, r.cost, nothing, false, nothing))
             else
                 axis = value!(inner, :_scalar_axis, Int)
@@ -3089,14 +3098,14 @@ function _cell_scalar_plates(p::Plan; argument_types = nothing,
                 add!(inner, Tuple(roots) => result, r.op; source = r.source)
                 kernel = prepare(inner; have = (axis, roots...), want = result)
                 atomic = Tuple(j + 1 for j in eachindex(r.inputs) if !(cid(r.inputs[j]) in lifted))
-                plate = _AuthoredPlateOp{typeof(kernel),atomic}(kernel)
+                plate = _authored_plate_op(kernel, atomic)
                 push!(recipes, Recipe(r.id, (singleton, inputs...), outputs, plate, r.cost, nothing, false, nothing))
             end
         else
             op = r.op
             if op isa _AuthoredPlateCellOp
                 atomic = Tuple(j for j in _plate_atomic(op.plate) if !(cid(r.inputs[j + 1]) in lifted))
-                plate = _AuthoredPlateOp{typeof(op.plate.kernel),atomic}(op.plate.kernel, op.plate.axis_checks)
+                plate = _authored_plate_op(op.plate.kernel, atomic, op.plate.axis_checks)
                 op = _AuthoredPlateCellOp(plate, op.locality, op.rows, op.partitioned, op.plan, op.plan_constant)
             end
             push!(recipes, Recipe(r.id, inputs, outputs, op, r.cost, r.cse_key, r.effectful, r.source))

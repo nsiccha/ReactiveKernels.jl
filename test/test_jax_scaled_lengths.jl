@@ -90,6 +90,12 @@ def load(name):
     spec.loader.exec_module(module)
     return module
 exec((root / 'cases.py').read_text())
+# `_rk_prefix_fori` runs a loop as a HiJAX primitive whose loop lives in its
+# `expand` callable, not in a nested jaxpr; trace that expansion too.
+def expansion(prim):
+    leaves, tree = jax.tree.flatten(prim.in_avals)
+    specs = [jax.ShapeDtypeStruct(a.shape, a.dtype) for a in leaves]
+    return jax.make_jaxpr(lambda *xs: prim.expand(*jax.tree.unflatten(tree, xs)))(*specs)
 def inventory(jaxpr):
     out = {}
     def walk(value):
@@ -97,6 +103,9 @@ def inventory(jaxpr):
             for eqn in value.eqns:
                 name = eqn.primitive.name
                 out[name] = out.get(name, 0) + 1
+                for param in eqn.params.values():
+                    if hasattr(param, 'expand') and hasattr(param, 'in_avals'):
+                        walk(expansion(param))
                 walk(eqn.params)
         elif hasattr(value, 'jaxpr'):
             walk(value.jaxpr)
@@ -126,8 +135,10 @@ for k, name in enumerate(('scaled', 'signed')):
         traces = [jax.make_jaxpr(f)(weights, **data) for f in (module.kernel, jax.grad(module.kernel))]
         inventories.append([inventory(trace) for trace in traces])
     # Count the reachable bodies as well as the outer trace, including AD.
+    # A runtime loop is a `scan` or a `while` (a loop that stops at its
+    # active prefix, as `_rk_prefix_fori` runs one outside AD).
     for traces in zip(*inventories):
-        assert all(t.get('scan', 0) > 0 for t in traces), traces
+        assert all(t.get('scan', 0) + t.get('while', 0) > 0 for t in traces), traces
         totals = [sum(t.values()) for t in traces]
         assert max(totals) <= min(totals) + 12, totals
     print(name, 'primal/gradient inventories:', inventories)

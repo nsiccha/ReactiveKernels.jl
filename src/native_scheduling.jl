@@ -197,10 +197,14 @@ struct _ScheduledBatchedKernel{Reuse,S,B,BT,PS,N}
     schedule::NativeScheduling
 end
 
-_batch_output_mode(kernel, ::Val{false}) = kernel
-_batch_output_mode(kernel, ::Val{true}) = _borrowed_batch(kernel)
-_position_schedule(kernel, batched, ::Nothing, mode) =
-    _batch_output_mode(replica_graph(kernel; batched), mode)
+# The serial driver, built as the scheduled one is: once for every kernel type.
+Base.@nospecializeinfer _batch_output_mode(@nospecialize(kernel), ::Val{false}) = kernel
+Base.@nospecializeinfer _batch_output_mode(@nospecialize(kernel), ::Val{true}) =
+    _borrowed_batch(kernel)
+Base.@nospecializeinfer _position_schedule(@nospecialize(kernel::PreparedKernel),
+                                           @nospecialize(batched), ::Nothing,
+                                           @nospecialize(mode::Val)) =
+    _batch_output_mode(_replica_graph(kernel, batched), mode)
 
 # The boundary of the workers' residual driver, which the scheduler lowers from
 # the residual plan alone: a scalar kernel and an owning driver around it would
@@ -215,8 +219,15 @@ inputs(r::_ScheduledResidual) = r.inputs
 outputs(r::_ScheduledResidual) = r.outputs
 plan(r::_ScheduledResidual) = r.plan
 
-_scheduled_residual(p::Plan, batched) =
-    _borrowed_batch(_ScheduledResidual(p, Tuple(p.have), Tuple(p.want)), p, batched)
+# The workers' residual driver. Its boundary types are those of the
+# residual's values, which grow with the graph, so it is built without
+# compiling its constructor for each (0.11 s of LLVM optimization in a
+# web-simulator first view, todo 181xtys).
+Base.@nospecializeinfer function _scheduled_residual(p::Plan, @nospecialize(batched))
+    boundary, results = Tuple(p.have), Tuple(p.want)
+    T = _ScheduledResidual{typeof(boundary),typeof(results)}
+    _borrowed_batch(_kernel_new_instance(T, (p, boundary, results)), p, batched)
+end
 
 # One empty copy of the residual driver per worker, without a container or
 # closure typed by the driver.
@@ -252,20 +263,25 @@ function _position_schedule(@nospecialize(kernel::PreparedKernel), @nospecialize
     prefix_sources = Tuple(only(findall(==(canon_id(graph, value.id)), input_ids))
                            for value in parts.prefix.have)
     nout = length(outputs(kernel))
-    _ScheduledBatchedKernel{Reuse,Tuple(sources),analysis.positions,analysis.input_types,
-                           prefix_sources,nout}(kernel, prefix,
-                           _scheduled_workers(residual, schedule),
-                           ntuple(_ -> _BatchOutputSlot(), nout), schedule)
+    # The type's input types are the model's: build it, and copy it below,
+    # without compiling its constructor for each (todo 181xtys).
+    T = _ScheduledBatchedKernel{Reuse,Tuple(sources),analysis.positions,analysis.input_types,
+                                prefix_sources,nout}
+    fields = (kernel, prefix, _scheduled_workers(residual, schedule),
+              ntuple(_ -> _BatchOutputSlot(), nout), schedule)
+    _kernel_new_instance(T, fields)::_ScheduledBatchedKernel
 end
 
-function Base.copy(k::_ScheduledBatchedKernel{R,S,B,BT,PS,N}) where {R,S,B,BT,PS,N}
-    workers = Vector{Any}(undef, length(k.workers))
+Base.@nospecializeinfer function Base.copy(@nospecialize(k::_ScheduledBatchedKernel))
+    original = getfield(k, :workers)::Vector{Any}
+    workers = Vector{Any}(undef, length(original))
     for index in eachindex(workers)
-        workers[index] = copy(k.workers[index])
+        workers[index] = copy(original[index])
     end
-    _ScheduledBatchedKernel{R,S,B,BT,PS,N}(
-        k.scalar, k.prefix, workers,
-        ntuple(_ -> _BatchOutputSlot(), N), k.schedule)
+    caches = getfield(k, :caches)::Tuple
+    _kernel_new_instance(typeof(k), (getfield(k, :scalar), getfield(k, :prefix), workers,
+                                     ntuple(_ -> _BatchOutputSlot(), length(caches)),
+                                     getfield(k, :schedule)))::_ScheduledBatchedKernel
 end
 
 inputs(k::_ScheduledBatchedKernel) = inputs(k.scalar)

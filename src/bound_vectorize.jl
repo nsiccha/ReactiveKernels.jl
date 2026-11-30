@@ -87,8 +87,9 @@ end
 _holds_constant(@nospecialize(table), constants::Vector{Any}) =
     any(x -> any(c -> x === c, constants), table)
 
-_vectorize(::Nothing, kernel::PreparedKernel, @nospecialize(batched), reuse::Bool,
-           @nospecialize(schedule)) =
+Base.@nospecializeinfer _vectorize(::Nothing, @nospecialize(kernel::PreparedKernel),
+                                   @nospecialize(batched), reuse::Bool,
+                                   @nospecialize(schedule)) =
     _position_schedule(kernel, batched, schedule, Val(reuse))
 
 function _vectorize(vectorizations::_BoundVectorizations,

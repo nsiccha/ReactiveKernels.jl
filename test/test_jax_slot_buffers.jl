@@ -289,12 +289,20 @@ for i, error in ((2, 'UndefRefError'), (3, 'BoundsError')):
 prepared = slots.prepare_data(labels=np.array([1, 1]))
 for f in (slots.score, slots.mapped):
     np.testing.assert_allclose(jax.jit(jax.grad(f, argnums=1))(0.4, np.array([0.1, np.nan]), **prepared)[1], 0.)
+# `_rk_prefix_fori` runs a loop as a HiJAX primitive whose loop lives in its
+# `expand` callable, not in a nested jaxpr; count the loops of that expansion.
+def expansion(prim):
+    leaves, tree = jax.tree.flatten(prim.in_avals)
+    specs = [jax.ShapeDtypeStruct(a.shape, a.dtype) for a in leaves]
+    return jax.make_jaxpr(lambda *xs: prim.expand(*jax.tree.unflatten(tree, xs)))(*specs)
 def loops(tree):
     tree = getattr(tree, 'jaxpr', tree)
     count = 0
     for eqn in tree.eqns:
         count += eqn.primitive.name in ('scan', 'while')
         for v in eqn.params.values():
+            if hasattr(v, 'expand') and hasattr(v, 'in_avals'):
+                count += loops(expansion(v))
             for child in v if isinstance(v, (tuple, list)) else (v,):
                 if hasattr(child, 'jaxpr') or hasattr(child, 'eqns'):
                     count += loops(child)

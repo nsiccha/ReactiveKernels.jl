@@ -1053,9 +1053,13 @@ end
                                   bound = (; bound..., scale = 1.7))
     @test typeof(prepare_ad(other, NA_AD_BACKEND, u; active = :u)) == typeof(prepna)
     # Forward mode and the Hessian-vector product run the same cell copy. They
-    # are checked against the gradient above: the ordinary kernel's
-    # forward-over-reverse HVP of this program aborts the process in Enzyme
-    # (`double free or corruption`), with or without this repair.
+    # are checked against the gradient above, and the HVP against the
+    # ordinary kernel's forward-over-reverse HVP where Enzyme can take it.
+    # That HVP aborted the process in Enzyme (`double free or corruption`:
+    # its Forward rule reallocated the inner pass's integer cache twice) until
+    # Enzyme dogfood `66b85074` (libEnzyme `305dfc1f`, repair
+    # `:forward_realloc_own_shadow`). Without the repair the call would abort
+    # the whole test process, so it is not attempted.
     dv = collect(range(-1.0, 1.0; length = 8))
     forward = AutoEnzyme(; mode = Enzyme.Forward)
     pf = prepare_ad_pushforward(kbna, forward, (dv,), u; active = :u)
@@ -1065,6 +1069,12 @@ end
     hv = (ad_value_and_gradient(prep, u .+ h .* dv)[2] .-
           ad_value_and_gradient(prep, u .- h .* dv)[2]) ./ (2h)
     @test only(ad_hvp(hna, (dv,), u)) ≈ hv rtol = 1e-6
+    if isdefined(Enzyme, :has_dogfood_repair) && Enzyme.has_dogfood_repair(:forward_realloc_own_shadow)
+        hordinary = prepare_ad_hvp(kb, SecondOrder(forward, NA_AD_BACKEND), (dv,), u; active = :u)
+        @test only(ad_hvp(hna, (dv,), u)) ≈ only(ad_hvp(hordinary, (dv,), u)) rtol = 1e-10
+    else
+        @test_skip false # needs Enzyme's repair :forward_realloc_own_shadow
+    end
 end
 
 # A dotted composition's stable form is what the differentiated program runs:
