@@ -214,16 +214,19 @@ function prepare_cell_factor_query(f::CellFactors, factor)
 end
 
 "Scalar outer or summand query; construct with [`prepare_cell_factor_query`](@ref)."
-struct CellFactorQuery{K,R,S,A,E}
-    kernel::K
-    residual::R
-    shared::S
-    outer::Bool
-    nsums::Int
+# Mutable, so a call crosses the `invokelatest` barrier as a reference: an
+# immutable query holding its prepared kernels inline was copied to the heap on
+# every call (`SamplerQuery`, query.jl).
+mutable struct CellFactorQuery{K,R,S,A,E}
+    const kernel::K
+    const residual::R
+    const shared::S
+    const outer::Bool
+    const nsums::Int
     # The arguments `residual` was prepared for, and its other specializations.
-    args::A
-    specializations::Dict{DataType,Any}
-    on_error::E
+    const args::A
+    const specializations::Dict{DataType,Any}
+    const on_error::E
 end
 
 # The residual for these arguments: the prepared one is known from the types
@@ -250,8 +253,12 @@ function (q::CellFactorQuery)(u::AbstractVector{Float64}, a, b)
     # concrete cache type. Splatting invokelatest's Any result boxes the
     # prepared callable repeatedly, even when the shared tuple is empty.
     args = (u, a, b, _cell_shared_values(q.shared)...)
-    Base.invokelatest(_cell_factor_residual(q, args), args...)::Float64
+    Base.invokelatest(_cell_factor_value, q, args...)::Float64
 end
+# The residual is read from the query inside the latest world: passed through
+# `invokelatest` itself, the prepared kernel was copied into a box per call.
+_cell_factor_value(q::CellFactorQuery, args::Vararg{Any,N}) where {N} =
+    _cell_factor_residual(q, args)(args...)
 (q::CellFactorQuery)(u::AbstractVector{<:Real}, a, b) = q(Vector{Float64}(u), a, b)
 
 """
@@ -339,15 +346,18 @@ _cell_with_sums(x::Tuple, empty) = map(v -> _cell_with_sums(v, empty), x)
 _cell_with_sums(x::AbstractVector{<:Real}, empty) = (empty, x)
 _cell_single_active(q) = q.outer && q.nsums == 0
 
-struct CellFactorAD{P,L,S}
-    prepared::P
-    layout::L
-    selected::Vector{Int}
-    slots::Vector{Int32}
-    outer::Bool
-    nsums::Int
-    shared::S
-    exemplar_sums::Vector{Float64}
+# Mutable for the same reason as `CellFactorQuery`: each derivative call crosses
+# `invokelatest`, which copied an immutable operator (2.7 KB for a small term)
+# into several boxes per call.
+mutable struct CellFactorAD{P,L,S}
+    const prepared::P
+    const layout::L
+    const selected::Vector{Int}
+    const slots::Vector{Int32}
+    const outer::Bool
+    const nsums::Int
+    const shared::S
+    const exemplar_sums::Vector{Float64}
 end
 
 for verb in (:ad_gradient, :ad_value_and_gradient, :ad_value_and_gradient!,
@@ -360,7 +370,9 @@ for verb in (:ad_gradient, :ad_value_and_gradient, :ad_value_and_gradient!,
         Base.invokelatest(_cell_factor_ad_call, ReactiveKernels.$verb, q, args...)
 end
 
-function _cell_factor_ad_call(verb, q::CellFactorAD, args::Vararg{Any,N}) where {N}
+# `verb::F` specializes the forwarded call: an unspecialized `verb` dispatched it
+# at run time and boxed a copy of the prepared operator per call.
+function _cell_factor_ad_call(verb::F, q::CellFactorAD, args::Vararg{Any,N}) where {F,N}
     N >= 5 || throw(ContractValidationError("[query] a cell factor derivative needs five point arguments"))
     leading = ntuple(k -> args[k], Val(N - 5))
     if q.outer

@@ -16,6 +16,23 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.1.286
+
+Cell-factor queries (`prepare_cell_factor_query`), operators
+(`prepare_cell_factor_ad`) and accumulators (`prepare_cell_accumulator`) cross
+the world-age barrier of their calls as references. They were immutable and
+held their prepared kernels inline, so every call copied them into boxes at
+`Base.invokelatest`, and an operator's derivative verb was forwarded
+unspecialized and boxed its prepared operator again. They are now mutable,
+like `SamplerQuery` and `CompactCellAD`. A call allocates what its prepared
+kernel or operator allocates, plus the result box. Bytes per call of an
+observed AR(1) scan term at 8 packed coordinates, fresh processes, Julia
+1.10.12 with Enzyme dogfood: value 4,240 → 1,744, gradient 7,712 → 2,208,
+Hessian-vector product 14,160 → 2,880, `accumulate_cell!` 12,608 → 7,552.
+Values and gradients are unchanged. A Reverse derivative still allocates a
+zero copy of the packed base per call, which is Enzyme's (snag
+`first-order-reve-a2566acf`).
+
 ## 0.1.285
 
 Requires ReactiveKernels 0.1.440. A query that recovers conditional integer
