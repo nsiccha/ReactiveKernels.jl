@@ -2,6 +2,10 @@ module WrenLikelihoodTermTests
 using Test, ReactiveKernelsPPL
 using ReactiveKernelsPPL: from_wren, rkppl_source
 using WrenCore: WrenCore, @wren
+
+# A Wren author need not import the target language's generated helpers.
+module WrenOnly
+using WrenCore: @wren
 import WrenDists as WD
 
 score(x, y) = -sum(abs2, x .- y)
@@ -13,8 +17,11 @@ score(x, y) = -sum(abs2, x .- y)
     _wren_loglikelihood_2 = x + _wren_loglikelihood_1
     @addloglikelihood -abs2(_wren_loglikelihood_2)
 end
+end
+using .WrenOnly: likelihood_terms, score
 
 @testset "explicit Wren likelihood contributions" begin
+    @test !isdefined(WrenOnly, :LogDensity)
     sources = Expr[]
     programs = Expr[]
     for y in (Float64[], [0.4], [0.4, -0.1, 0.8, 0.2])

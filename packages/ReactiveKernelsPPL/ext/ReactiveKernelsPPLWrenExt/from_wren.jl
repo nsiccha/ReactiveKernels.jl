@@ -526,7 +526,8 @@ function _block(t::WrenTranslation)
             push!(taken, name)
             push!(statements, Expr(:(=), name, s.value))
             push!(statements, Expr(:call, :~, name,
-                Expr(:call, :LogDensity, GlobalRef(Base, :identity))))
+                Expr(:call, GlobalRef(ReactiveKernelsPPL, :LogDensity),
+                    GlobalRef(Base, :identity))))
         else
             push!(statements, _statement(s))
         end
