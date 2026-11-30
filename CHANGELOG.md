@@ -16,6 +16,17 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.443
+
+`cpp_source` preserves eager scalar `ifelse`, lazy `elseif` branches, typed
+`float`, scalar `zero`, `one`, `floatmax` and `inv`, and numerical tuple
+`first`/`last`. Tuple indexing no longer collides with an internal method
+lookup variable. The owned log-rising-factorial algorithm records its
+threshold literals in zero-argument source helpers, shared with the native
+compatibility aliases, so source emission can read its existing numerical
+algorithm without capturing model configuration. Runtime data and numerical
+globals retain their existing input requirements.
+
 ## 0.1.442
 
 `cpp_source(spec; have, want, types, name)` emits C++17 source for a scalar

@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.1.20
+
+- `dirichlet_multinomial` reads the same recorded Stirling-threshold helper
+  as the owned log-rising-factorial source. Its numerical threshold is
+  unchanged. Requires ReactiveKernels 0.1.443, which also supports C++
+  emission of the composed `negative_binomial2` density with runtime counts,
+  means and precisions. Ordinary Enzyme differentiation of an active
+  log-gamma call needs a `digamma` math-library symbol; an R host can bind
+  that emitted symbol to Rmath's `Rf_digamma`. Primal acceptance is verified;
+  the tested ordinary-Enzyme21 builds still fail NB2 precision-gradient
+  acceptance. The backend-only reproducer is retained under
+  `benchmark/cpp_export/nb2_reverse.txt` in the repository root.
+
 ## 0.1.19
 
 - `negative_binomial(r, p)` and `dirichlet_multinomial(n, alpha)` keep their

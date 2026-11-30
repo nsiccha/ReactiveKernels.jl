@@ -111,6 +111,14 @@ before selecting a result. Its value operands must have the same supported
 scalar numerical type. Unlike a lazy `if`, an invalid unused operand still
 raises an error. Scalar `float` preserves Julia's result type, including
 `Float32` inputs and integer-to-`Float64` conversion.
+Scalar `zero`, `one` and `floatmax` use the operand's type while retaining
+evaluation of an instance argument. Recorded helpers can provide fixed
+algorithm literals; numerical model settings still belong in runtime HAVEs.
+
+An external AD compiler can introduce additional math-library symbols. For
+example, ordinary Enzyme reverse differentiation of an active `loggamma`
+call emits `digamma`; an R host can bind it to Rmath's `Rf_digamma`. Source
+emission does not provide a separate derivative implementation.
 
 Default runtime checks throw C++ exceptions for invalid input shapes, indices,
 domains or result capacities. Catch these in a C++ host wrapper before crossing

@@ -507,6 +507,25 @@ function _cpp_call(ctx, f, args)
         return _CppValue(code, eltype(a.T))
     elseif f === Ref
         return only(args)
+    elseif f in (zero, one, floatmax)
+        a = only(args)
+        T = a isa Type ? a : _cpp_value(ctx, a).T
+        supported = f === floatmax ? (Float32, Float64) : (Float32, Float64, Int32, Int64, Bool)
+        T in supported || _cpp_error(ctx, "", f, " operand representation for ", T,
+            " is not translated yet")
+        # These Base operations depend on the scalar type, not its runtime value.
+        return _cpp_literal(ctx, f(T))
+    elseif f === inv
+        a = _cpp_value(ctx, only(args))
+        a.T in (Float32, Float64, Int32, Int64, Bool) || _cpp_error(ctx,
+            "inv operand representation for ", a.T, " is not translated yet")
+        return _cpp_call(ctx, /, Any[_cpp_literal(ctx, one(a.T)), a])
+    elseif f in (first, last)
+        a = _cpp_value(ctx, only(args))
+        a.T <: Union{Tuple,NamedTuple} || _cpp_error(ctx,
+            f, " is currently translated for numerical tuples")
+        index = f === first ? 1 : fieldcount(a.T)
+        return _cpp_call(ctx, getindex, Any[a, _cpp_literal(ctx, index)])
     elseif f === float
         a = _cpp_value(ctx, only(args))
         a.T in (Float64, Float32, Int64, Int32, Bool) || _cpp_error(ctx,
@@ -542,8 +561,8 @@ function _cpp_call(ctx, f, args)
     argtypes = Any[a isa _CppValue ? a.T : Core.Typeof(a) for a in args]
     source = _traceable_source(typeof(f), argtypes...)
     if source !== nothing
-        match = which(f, Tuple{argtypes...})
-        length(source) < 4 || match.sig == source[4] || _cpp_error(ctx,
+        selected_method = which(f, Tuple{argtypes...})
+        length(source) < 4 || selected_method.sig == source[4] || _cpp_error(ctx,
             "the selected method of `$f` differs from its recorded source")
         names, body, mod = source[1:3]
         length(names) == length(args) || _cpp_error(ctx, "vararg source is not translated yet")
