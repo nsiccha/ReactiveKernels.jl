@@ -13518,11 +13518,12 @@ function _dotted_spelling(rhs)
     return Expr(:., f, Expr(:tuple, args...))
 end
 
-# The undotted constructor `call` under `.~`, in call form: one distribution.
+# A constructor `call` whose result must be one distribution, in call form.
 # `what` names the statement and `whole` is its right-hand side, whose dotted
 # spelling a refusal names. A wrapper's distribution is one distribution too
-# (`object` lowers it); a dotted one there is one distribution per element,
-# which only a broadcast wrapper takes. `named` binds a checked argument to a
+# (`object` lowers it). A dotted scalar constructor also produces one
+# distribution when its arguments are numbers; an array result needs a
+# broadcast wrapper. `named` binds a checked argument to a
 # definition where the grammar reads names (`_one_distribution_number`).
 function _one_distribution_call(what, call::Expr, whole, ctx; named::Bool,
         object = a -> _one_distribution_call(what, a, whole, ctx; named))
@@ -13539,10 +13540,23 @@ function _one_distribution_call(what, call::Expr, whole, ctx; named::Bool,
             # `Categorical(w)` is one law over its own probability vector.
             push!(out, a)
         elseif position == 1 && f in _DISTRIBUTION_WRAPPERS
-            _is_dotted_call(a) && _sfail("$what: the undotted `$f` in " *
-                "`$call` wraps one distribution, and `$a` is one " *
-                "distribution per element; broadcast `$f` over them: " *
-                "`$(_dotted_spelling(whole))`")
+            parts = _constructor_parts(a)
+            if parts !== nothing && parts.dotted
+                inner = Expr(:call, parts.head, parts.args...)
+                # A dot alone does not imply an array result: Normal.(m, s)
+                # with numbers is one Normal. Require number arguments at
+                # this boundary, including at later data bindings, before
+                # using the scalar call form. Whole-vector laws keep their
+                # existing paths and are not scalar constructors.
+                parts.head ∉ _VECTOR_PARAMETER_FAMILIES &&
+                    (_is_array_prior_object(inner) ||
+                     _is_one_distribution_response(inner, ctx)) ||
+                    _sfail("$what: the undotted `$f` in `$call` requires " *
+                        "one distribution; a shared result of `$a` is not " *
+                        "supported here. Broadcast the wrapper: " *
+                        "`$(_dotted_spelling(whole))`")
+                a = inner
+            end
             push!(out, Meta.isexpr(a, :call) ? object(a) : a)
         else
             push!(out, _one_distribution_number(what, call, a, whole, ctx; named))
@@ -13566,8 +13580,8 @@ function _one_distribution_number(what, call::Expr, a, whole, ctx; named::Bool)
     value = _canonical_expr(value, ctx.data, ctx.detmap, ctx.detshape,
         ctx.shape_env, where)
     shape = _canon_shape(value, ctx)
-    refusal = _author_names("$what: the undotted `$call` is one " *
-        "distribution for every element, and its arguments are numbers; " *
+    refusal = _author_names("$what: the constructor `$call` must produce one " *
+        "distribution for every element, so its arguments must be numbers; " *
         "`$a` is not one. Write `$(_dotted_spelling(whole))` to broadcast " *
         "the constructor over its arguments")
     shape === :scalar || _sfail("$refusal (`$a` is $(_shape_phrase(shape)))")

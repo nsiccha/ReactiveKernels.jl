@@ -85,9 +85,13 @@ end
     # `Normal`, and the undotted `truncated` is one truncated distribution.
     truncation(th) = sum(logpdf.(truncated(Normal(0.7, 2.0), -5, 5), th.x)) +
         likelihood(th)
-    for one in (:(truncated(Normal(m, s), -5, 5)), :(truncated.(Normal(m, s), -5, 5)))
+    # Broadcasting a constructor over numbers produces one distribution,
+    # so an undotted wrapper also accepts the dotted inner spelling.
+    for one in (:(truncated(Normal(m, s), -5, 5)),
+            :(truncated.(Normal(m, s), -5, 5)),
+            :(truncated(Normal.(m, s), -5, 5))), names in (false, true)
         _dtc_same_program(program(one),
-            program(:(truncated.(Normal.(m, s), -5, 5))), data, truncation)
+            program(:(truncated.(Normal.(m, s), -5, 5))), data, truncation; names)
     end
     # The data an undotted constructor reads are recorded for binding.
     @test Set(first.(_dtc_plan(program(:(Normal(m, s))), data).number_arguments)) ==
@@ -109,6 +113,7 @@ end
             :(Normal(m, s)) => "Normal.(m, s)",
             :(Normal(2 * m, s)) => "Normal.(2 * m, s)",
             :(truncated(Normal(m, s), -5, 5)) => "truncated.(Normal.(m, s), -5, 5)",
+            :(truncated(Normal.(m, s), -5, 5)) => "truncated.(Normal.(m, s), -5, 5)",
             :(truncated.(Normal(m, s), -5, 5)) => "truncated.(Normal.(m, s), -5, 5)")
         ast = :(begin
             x[1:3] .~ $prior
@@ -215,9 +220,10 @@ end
     truncation(th) = prior(th) +
         sum(logpdf.(truncated(Normal(0.7 + th.t, 2.0), -5, 5), y))
     for one in (:(truncated(Normal(m + t, s), -5, 5)),
-            :(truncated.(Normal(m + t, s), -5, 5)))
+            :(truncated.(Normal(m + t, s), -5, 5)),
+            :(truncated(Normal.(m + t, s), -5, 5))), names in (false, true)
         _dtc_same_program(program(one),
-            program(:(truncated.(Normal.(m + t, s), -5, 5))), data, truncation)
+            program(:(truncated.(Normal.(m + t, s), -5, 5))), data, truncation; names)
     end
 end
 
@@ -281,6 +287,18 @@ end
     error = _dtc_error(() -> bind_data(plan, _dtc_data(s = [1.0, 2.0, 3.0, 4.0])))
     @test error isa ContractValidationError
     @test occursin("Normal.(t, s)", sprint(showerror, error))
+    wrapped = :(begin
+        t ~ Normal(0, 1)
+        y .~ truncated(Normal.(t, s), -5, 5)
+    end)
+    for names in (false, true)
+        plan = _dtc_plan(wrapped, number; names)
+        @test bind_data(plan, number).n_obs == 4
+        error = _dtc_error(() -> bind_data(plan,
+            _dtc_data(s = [1.0, 2.0, 3.0, 4.0])))
+        @test error isa ContractValidationError
+        @test occursin("truncated.(Normal.(t, s), -5, 5)", sprint(showerror, error))
+    end
 end
 
 # Laws over a whole vector, slices and joint draws read their arguments

@@ -36,9 +36,10 @@ at lowering where the argument's shape is known (a declared array, a literal
 vector, a per-observation column or definition), and from `bind_data` where
 only the data give it (a data input, whichever values the plan was lowered
 beside). An argument a module function returns is checked where the graph
-computes it. An undotted wrapper around a dotted distribution
-(`truncated(Normal.(mu, s), lo, hi)`) is refused too: the wrapper is one
-distribution, and `truncated.(…)` is named.
+computes it. An undotted wrapper around a dotted scalar constructor
+(`truncated(Normal.(mu, s), lo, hi)`) accepts number arguments, for which
+the broadcast produces one distribution. Array arguments are refused,
+naming `truncated.(…)`, because the undotted wrapper requires one distribution.
 
 An observed array takes the undotted constructor: `y .~ Normal(m, s)` with
 number arguments lowers, and it is the program `y .~ Normal.(m, s)` is. Before,
