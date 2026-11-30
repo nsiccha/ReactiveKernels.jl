@@ -54,9 +54,12 @@ The plain `~` still requires one draw: an array of distributions is not one
 distribution.
 
 Explicitly conditioned `.~` statements retain their observation role when
-the value is scalar or absent. An otherwise unbound bare `.~` statement with
-a known scalar law now declares a scalar; to omit an observed scalar's value,
-retain its existing plan or name it in `conditioned`.
+the value is scalar or absent. An otherwise unbound bare `.~` statement whose
+constructor is known to produce one scalar distribution can declare a scalar;
+to omit an observed scalar's value, retain its existing plan or name it in
+`conditioned`. An array-valued constructor such as `Normal.(mvec, s)` retains
+the omitted-observation route when its bare target is neither supplied nor
+explicitly declared. Declaring that latent array requires its own axes.
 
 Declared array priors use Julia's broadcast axes for dotted scalar
 constructors. A length-one vector argument extends across a declared vector;
@@ -138,6 +141,14 @@ Observation loops may use data-derived colon endpoints, including `1:N`
 after `N, D = size(X)`. Binding evaluates those endpoints from data, and
 emission retains the runtime range. The observation scores exactly those
 indices, including empty and shifted ranges, with ordinary bounds checks.
+
+Named deterministic definitions over declared inputs retain ordinary Julia
+arithmetic before shape inference. Names-only lowering accepts scalar
+`v = m + t`; `v = m + s` no longer silently stretches unequal vector lengths.
+
+A dense matrix column used as a categorical law is validated without an
+escaping copied vector. Its density reads the observed matrix entry;
+other array implementations retain their ordinary column-indexing behavior.
 
 Vector-law observations preserve their constructor's Julia broadcasting.
 Categorical probabilities may be bound data or computed values; a shared
