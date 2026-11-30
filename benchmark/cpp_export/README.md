@@ -15,9 +15,17 @@ python3 benchmark/cpp_export/export.py model.cpp /scratch/new-export \
   --cbe /path/to/llvm-cbe
 ```
 
-The observed toolchain is Enzyme `8fc3136ca458fff85e35b261bbdbddd8d6924513`
-with LLVM 21.1.8, and llvm-cbe `a13fcf3b27079f4989902594b7c72f81f75c5357`
-with LLVM 22.1.2. The newer C backend accepts the older LLVM input in these
+The first experiments used Enzyme `8fc3136ca458fff85e35b261bbdbddd8d6924513`.
+The current static-activity check uses native dogfood libEnzyme
+`952fea4f5fd736bd1093cd3781d4f393fc1012b6` with LLVM 21.1.8. That build
+includes the recurrence-cache repair and prevents reverse from writing
+derivatives into constant data captured beside active pointers in C++ closures.
+The AD request uses ordinary static activity. A mixed-activity error is a
+backend limitation to report; disabling the error or enabling runtime activity
+does not repair it. The exporter itself does not change request activity.
+
+The C backend is llvm-cbe `a13fcf3b27079f4989902594b7c72f81f75c5357`
+with LLVM 22.1.2 and the patches below. It accepts the older LLVM input in these
 experiments. Disabling builtin lowering of `fmax`/`fmin` avoids llvm-cbe's
 unsupported `llvm.maxnum` intrinsic while retaining standard library semantics.
 The generated reverse IR receives ordinary LLVM `default<O2>` optimization

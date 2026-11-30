@@ -1,0 +1,633 @@
+{
+  "passed": true,
+  "checks": 72,
+  "lengths": [
+    0,
+    1,
+    3,
+    30
+  ],
+  "activity": "ordinary static activity; only coefficient a is active",
+  "gradient_reference": "independent geometric expansion, checked against native Julia finite differences",
+  "input_bytes_unchanged": true,
+  "repeated_primal_unchanged": true,
+  "repeated_gradient_unchanged": true,
+  "repeats_per_case": 3,
+  "maximum_value_error": 0.0,
+  "maximum_gradient_error": 3.1086244689504383e-15,
+  "generation": {
+    "julia_version": "1.10.12",
+    "lengths": [
+      0,
+      1,
+      3,
+      30
+    ],
+    "runtime": "portable",
+    "repository_commit": "3805946bc4eda65f46ac91b1a8790904c64e013f",
+    "generation_recipe": "julia --startup-file=no --project=RK_ENV benchmark/cpp_export/generic_recurrence.jl NEW_OUTPUT_DIRECTORY",
+    "artifacts_sha256": {
+      "generic-generated.cpp": "4e2afec1de9a00d62123f4c53185255d1cfe2b76b74c29fb52c01dc258649d36",
+      "cases.toml": "6da7021d9f96eacbc89dbf0984c59f1753390357bffd8674c14c7404b6b71cd5",
+      "generic_enzyme.cpp": "78b5507a54c6cc1f595d6ce7c0be76d195f4bb30dede0279f80a81d02a8827a2"
+    },
+    "source_sha256": {
+      "src/cpp_portable.jl": "521e42ea7aa271c8d072d71a604159817e67dffd015d097e48d572421dbedbc3",
+      "src/cpp.jl": "ab54eb5f3e84c431be89da89dcd01381739fe6cc7e65ed8f626a63244b5e6c69",
+      "benchmark/cpp_export/export.py": "c18c877695514068fe0e9056ab2b549466ce8b913a8e31defed2326f15ba5e00",
+      "src/cpp_loops.jl": "39b7d4e35cd49e8304c9f54e9e046d2990bb0ec4d7eafa8f505c7cb0f2cc52d0",
+      "benchmark/cpp_export/generic_recurrence.jl": "6eec9e901624babcb4870df68186d8004482d6fa02ec38c1e6e09bbf69c55173",
+      "benchmark/cpp_export/generic_enzyme.cpp": "78b5507a54c6cc1f595d6ce7c0be76d195f4bb30dede0279f80a81d02a8827a2"
+    }
+  },
+  "export_manifest_sha256": "56d6fc98150829246d7ca3718cad34668bb8d43d3e12d8874b7db1e3fe5a922a",
+  "tool_versions": {
+    "clang": "Ubuntu clang version 21.1.8 (6ubuntu1)\nTarget: x86_64-pc-linux-gnu\nThread model: posix\nInstalledDir: /usr/lib/llvm-21/bin\n",
+    "opt": "Ubuntu LLVM version 21.1.8\n  Optimized build.\n  Default target: x86_64-pc-linux-gnu\n  Host CPU: znver5\n",
+    "cbe": "Ubuntu LLVM version 22.1.2\n  Optimized build.\n\n  Registered Targets:\n    aarch64     - AArch64 (little endian)\n    aarch64_32  - AArch64 (little endian ILP32)\n    aarch64_be  - AArch64 (big endian)\n    amdgcn      - AMD GCN GPUs\n    arm         - ARM\n    arm64       - ARM64 (little endian)\n    arm64_32    - ARM64 (little endian ILP32)\n    armeb       - ARM (big endian)\n    avr         - Atmel AVR Microcontroller\n    bpf         - BPF (host endian)\n    bpfeb       - BPF (big endian)\n    bpfel       - BPF (little endian)\n    c           - C backend\n    hexagon     - Hexagon\n    lanai       - Lanai\n    loongarch32 - 32-bit LoongArch\n    loongarch64 - 64-bit LoongArch\n    m68k        - Motorola 68000 family\n    mips        - MIPS (32-bit big endian)\n    mips64      - MIPS (64-bit big endian)\n    mips64el    - MIPS (64-bit little endian)\n    mipsel      - MIPS (32-bit little endian)\n    msp430      - MSP430 [experimental]\n    nvptx       - NVIDIA PTX 32-bit\n    nvptx64     - NVIDIA PTX 64-bit\n    ppc32       - PowerPC 32\n    ppc32le     - PowerPC 32 LE\n    ppc64       - PowerPC 64\n    ppc64le     - PowerPC 64 LE\n    r600        - AMD GPUs HD2XXX-HD6XXX\n    riscv32     - 32-bit RISC-V\n    riscv32be   - 32-bit big endian RISC-V\n    riscv64     - 64-bit RISC-V\n    riscv64be   - 64-bit big endian RISC-V\n    sparc       - Sparc\n    sparcel     - Sparc LE\n    sparcv9     - Sparc V9\n    spirv       - SPIR-V Logical\n    spirv32     - SPIR-V 32-bit\n    spirv64     - SPIR-V 64-bit\n    systemz     - SystemZ\n    thumb       - Thumb\n    thumbeb     - Thumb (big endian)\n    ve          - VE\n    wasm32      - WebAssembly 32-bit\n    wasm64      - WebAssembly 64-bit\n    x86         - 32-bit X86: Pentium-Pro and above\n    x86-64      - 64-bit X86: EM64T and AMD64\n    xcore       - XCore\n    xtensa      - Xtensa 32\n"
+  },
+  "enzyme_plugin_sha256": "0ec4590c0ce6fec45d6e1f3e52f2b91cd1c54e730174ba60ec2116f47e227902",
+  "libraries_sha256": {
+    "native_llvm": "1dc40b8a38c749a1c2a50a857bd51cfd84dc1402069179a1cbcba9dcbb49ec83",
+    "gcc": "1d4827e2198caf57a12b0d45aab62e91b799b0a0889692c78f74cc84d6ea8af0",
+    "/usr/lib/llvm-21/bin/clang": "470d280b01e7a34ebc6b79fc67c152bc0c8202d364fb5a1e5d0abc7ed2d93aa4"
+  },
+  "cases": [
+    {
+      "backend": "native_llvm",
+      "kernel": "recurrence",
+      "n": 0,
+      "a": -0.4,
+      "value_error": 0.0,
+      "gradient_error": 0.0
+    },
+    {
+      "backend": "native_llvm",
+      "kernel": "recurrence",
+      "n": 0,
+      "a": 0.0,
+      "value_error": 0.0,
+      "gradient_error": 0.0
+    },
+    {
+      "backend": "native_llvm",
+      "kernel": "recurrence",
+      "n": 0,
+      "a": 0.7,
+      "value_error": 0.0,
+      "gradient_error": 0.0
+    },
+    {
+      "backend": "native_llvm",
+      "kernel": "recurrence",
+      "n": 1,
+      "a": -0.4,
+      "value_error": 0.0,
+      "gradient_error": 0.0
+    },
+    {
+      "backend": "native_llvm",
+      "kernel": "recurrence",
+      "n": 1,
+      "a": 0.0,
+      "value_error": 0.0,
+      "gradient_error": 0.0
+    },
+    {
+      "backend": "native_llvm",
+      "kernel": "recurrence",
+      "n": 1,
+      "a": 0.7,
+      "value_error": 0.0,
+      "gradient_error": 0.0
+    },
+    {
+      "backend": "native_llvm",
+      "kernel": "recurrence",
+      "n": 3,
+      "a": -0.4,
+      "value_error": 0.0,
+      "gradient_error": 0.0
+    },
+    {
+      "backend": "native_llvm",
+      "kernel": "recurrence",
+      "n": 3,
+      "a": 0.0,
+      "value_error": 0.0,
+      "gradient_error": 0.0
+    },
+    {
+      "backend": "native_llvm",
+      "kernel": "recurrence",
+      "n": 3,
+      "a": 0.7,
+      "value_error": 0.0,
+      "gradient_error": 0.0
+    },
+    {
+      "backend": "native_llvm",
+      "kernel": "recurrence",
+      "n": 30,
+      "a": -0.4,
+      "value_error": 0.0,
+      "gradient_error": 8.881784197001252e-16
+    },
+    {
+      "backend": "native_llvm",
+      "kernel": "recurrence",
+      "n": 30,
+      "a": 0.0,
+      "value_error": 0.0,
+      "gradient_error": 2.220446049250313e-16
+    },
+    {
+      "backend": "native_llvm",
+      "kernel": "recurrence",
+      "n": 30,
+      "a": 0.7,
+      "value_error": 0.0,
+      "gradient_error": 3.1086244689504383e-15
+    },
+    {
+      "backend": "native_llvm",
+      "kernel": "scan",
+      "n": 0,
+      "a": -0.4,
+      "value_error": 0.0,
+      "gradient_error": 0.0
+    },
+    {
+      "backend": "native_llvm",
+      "kernel": "scan",
+      "n": 0,
+      "a": 0.0,
+      "value_error": 0.0,
+      "gradient_error": 0.0
+    },
+    {
+      "backend": "native_llvm",
+      "kernel": "scan",
+      "n": 0,
+      "a": 0.7,
+      "value_error": 0.0,
+      "gradient_error": 0.0
+    },
+    {
+      "backend": "native_llvm",
+      "kernel": "scan",
+      "n": 1,
+      "a": -0.4,
+      "value_error": 0.0,
+      "gradient_error": 0.0
+    },
+    {
+      "backend": "native_llvm",
+      "kernel": "scan",
+      "n": 1,
+      "a": 0.0,
+      "value_error": 0.0,
+      "gradient_error": 0.0
+    },
+    {
+      "backend": "native_llvm",
+      "kernel": "scan",
+      "n": 1,
+      "a": 0.7,
+      "value_error": 0.0,
+      "gradient_error": 0.0
+    },
+    {
+      "backend": "native_llvm",
+      "kernel": "scan",
+      "n": 3,
+      "a": -0.4,
+      "value_error": 0.0,
+      "gradient_error": 0.0
+    },
+    {
+      "backend": "native_llvm",
+      "kernel": "scan",
+      "n": 3,
+      "a": 0.0,
+      "value_error": 0.0,
+      "gradient_error": 0.0
+    },
+    {
+      "backend": "native_llvm",
+      "kernel": "scan",
+      "n": 3,
+      "a": 0.7,
+      "value_error": 0.0,
+      "gradient_error": 0.0
+    },
+    {
+      "backend": "native_llvm",
+      "kernel": "scan",
+      "n": 30,
+      "a": -0.4,
+      "value_error": 0.0,
+      "gradient_error": 8.881784197001252e-16
+    },
+    {
+      "backend": "native_llvm",
+      "kernel": "scan",
+      "n": 30,
+      "a": 0.0,
+      "value_error": 0.0,
+      "gradient_error": 2.220446049250313e-16
+    },
+    {
+      "backend": "native_llvm",
+      "kernel": "scan",
+      "n": 30,
+      "a": 0.7,
+      "value_error": 0.0,
+      "gradient_error": 3.1086244689504383e-15
+    },
+    {
+      "backend": "gcc",
+      "kernel": "recurrence",
+      "n": 0,
+      "a": -0.4,
+      "value_error": 0.0,
+      "gradient_error": 0.0
+    },
+    {
+      "backend": "gcc",
+      "kernel": "recurrence",
+      "n": 0,
+      "a": 0.0,
+      "value_error": 0.0,
+      "gradient_error": 0.0
+    },
+    {
+      "backend": "gcc",
+      "kernel": "recurrence",
+      "n": 0,
+      "a": 0.7,
+      "value_error": 0.0,
+      "gradient_error": 0.0
+    },
+    {
+      "backend": "gcc",
+      "kernel": "recurrence",
+      "n": 1,
+      "a": -0.4,
+      "value_error": 0.0,
+      "gradient_error": 0.0
+    },
+    {
+      "backend": "gcc",
+      "kernel": "recurrence",
+      "n": 1,
+      "a": 0.0,
+      "value_error": 0.0,
+      "gradient_error": 0.0
+    },
+    {
+      "backend": "gcc",
+      "kernel": "recurrence",
+      "n": 1,
+      "a": 0.7,
+      "value_error": 0.0,
+      "gradient_error": 0.0
+    },
+    {
+      "backend": "gcc",
+      "kernel": "recurrence",
+      "n": 3,
+      "a": -0.4,
+      "value_error": 0.0,
+      "gradient_error": 0.0
+    },
+    {
+      "backend": "gcc",
+      "kernel": "recurrence",
+      "n": 3,
+      "a": 0.0,
+      "value_error": 0.0,
+      "gradient_error": 0.0
+    },
+    {
+      "backend": "gcc",
+      "kernel": "recurrence",
+      "n": 3,
+      "a": 0.7,
+      "value_error": 0.0,
+      "gradient_error": 0.0
+    },
+    {
+      "backend": "gcc",
+      "kernel": "recurrence",
+      "n": 30,
+      "a": -0.4,
+      "value_error": 0.0,
+      "gradient_error": 8.881784197001252e-16
+    },
+    {
+      "backend": "gcc",
+      "kernel": "recurrence",
+      "n": 30,
+      "a": 0.0,
+      "value_error": 0.0,
+      "gradient_error": 2.220446049250313e-16
+    },
+    {
+      "backend": "gcc",
+      "kernel": "recurrence",
+      "n": 30,
+      "a": 0.7,
+      "value_error": 0.0,
+      "gradient_error": 3.1086244689504383e-15
+    },
+    {
+      "backend": "gcc",
+      "kernel": "scan",
+      "n": 0,
+      "a": -0.4,
+      "value_error": 0.0,
+      "gradient_error": 0.0
+    },
+    {
+      "backend": "gcc",
+      "kernel": "scan",
+      "n": 0,
+      "a": 0.0,
+      "value_error": 0.0,
+      "gradient_error": 0.0
+    },
+    {
+      "backend": "gcc",
+      "kernel": "scan",
+      "n": 0,
+      "a": 0.7,
+      "value_error": 0.0,
+      "gradient_error": 0.0
+    },
+    {
+      "backend": "gcc",
+      "kernel": "scan",
+      "n": 1,
+      "a": -0.4,
+      "value_error": 0.0,
+      "gradient_error": 0.0
+    },
+    {
+      "backend": "gcc",
+      "kernel": "scan",
+      "n": 1,
+      "a": 0.0,
+      "value_error": 0.0,
+      "gradient_error": 0.0
+    },
+    {
+      "backend": "gcc",
+      "kernel": "scan",
+      "n": 1,
+      "a": 0.7,
+      "value_error": 0.0,
+      "gradient_error": 0.0
+    },
+    {
+      "backend": "gcc",
+      "kernel": "scan",
+      "n": 3,
+      "a": -0.4,
+      "value_error": 0.0,
+      "gradient_error": 0.0
+    },
+    {
+      "backend": "gcc",
+      "kernel": "scan",
+      "n": 3,
+      "a": 0.0,
+      "value_error": 0.0,
+      "gradient_error": 0.0
+    },
+    {
+      "backend": "gcc",
+      "kernel": "scan",
+      "n": 3,
+      "a": 0.7,
+      "value_error": 0.0,
+      "gradient_error": 0.0
+    },
+    {
+      "backend": "gcc",
+      "kernel": "scan",
+      "n": 30,
+      "a": -0.4,
+      "value_error": 0.0,
+      "gradient_error": 8.881784197001252e-16
+    },
+    {
+      "backend": "gcc",
+      "kernel": "scan",
+      "n": 30,
+      "a": 0.0,
+      "value_error": 0.0,
+      "gradient_error": 2.220446049250313e-16
+    },
+    {
+      "backend": "gcc",
+      "kernel": "scan",
+      "n": 30,
+      "a": 0.7,
+      "value_error": 0.0,
+      "gradient_error": 3.1086244689504383e-15
+    },
+    {
+      "backend": "/usr/lib/llvm-21/bin/clang",
+      "kernel": "recurrence",
+      "n": 0,
+      "a": -0.4,
+      "value_error": 0.0,
+      "gradient_error": 0.0
+    },
+    {
+      "backend": "/usr/lib/llvm-21/bin/clang",
+      "kernel": "recurrence",
+      "n": 0,
+      "a": 0.0,
+      "value_error": 0.0,
+      "gradient_error": 0.0
+    },
+    {
+      "backend": "/usr/lib/llvm-21/bin/clang",
+      "kernel": "recurrence",
+      "n": 0,
+      "a": 0.7,
+      "value_error": 0.0,
+      "gradient_error": 0.0
+    },
+    {
+      "backend": "/usr/lib/llvm-21/bin/clang",
+      "kernel": "recurrence",
+      "n": 1,
+      "a": -0.4,
+      "value_error": 0.0,
+      "gradient_error": 0.0
+    },
+    {
+      "backend": "/usr/lib/llvm-21/bin/clang",
+      "kernel": "recurrence",
+      "n": 1,
+      "a": 0.0,
+      "value_error": 0.0,
+      "gradient_error": 0.0
+    },
+    {
+      "backend": "/usr/lib/llvm-21/bin/clang",
+      "kernel": "recurrence",
+      "n": 1,
+      "a": 0.7,
+      "value_error": 0.0,
+      "gradient_error": 0.0
+    },
+    {
+      "backend": "/usr/lib/llvm-21/bin/clang",
+      "kernel": "recurrence",
+      "n": 3,
+      "a": -0.4,
+      "value_error": 0.0,
+      "gradient_error": 0.0
+    },
+    {
+      "backend": "/usr/lib/llvm-21/bin/clang",
+      "kernel": "recurrence",
+      "n": 3,
+      "a": 0.0,
+      "value_error": 0.0,
+      "gradient_error": 0.0
+    },
+    {
+      "backend": "/usr/lib/llvm-21/bin/clang",
+      "kernel": "recurrence",
+      "n": 3,
+      "a": 0.7,
+      "value_error": 0.0,
+      "gradient_error": 0.0
+    },
+    {
+      "backend": "/usr/lib/llvm-21/bin/clang",
+      "kernel": "recurrence",
+      "n": 30,
+      "a": -0.4,
+      "value_error": 0.0,
+      "gradient_error": 8.881784197001252e-16
+    },
+    {
+      "backend": "/usr/lib/llvm-21/bin/clang",
+      "kernel": "recurrence",
+      "n": 30,
+      "a": 0.0,
+      "value_error": 0.0,
+      "gradient_error": 2.220446049250313e-16
+    },
+    {
+      "backend": "/usr/lib/llvm-21/bin/clang",
+      "kernel": "recurrence",
+      "n": 30,
+      "a": 0.7,
+      "value_error": 0.0,
+      "gradient_error": 3.1086244689504383e-15
+    },
+    {
+      "backend": "/usr/lib/llvm-21/bin/clang",
+      "kernel": "scan",
+      "n": 0,
+      "a": -0.4,
+      "value_error": 0.0,
+      "gradient_error": 0.0
+    },
+    {
+      "backend": "/usr/lib/llvm-21/bin/clang",
+      "kernel": "scan",
+      "n": 0,
+      "a": 0.0,
+      "value_error": 0.0,
+      "gradient_error": 0.0
+    },
+    {
+      "backend": "/usr/lib/llvm-21/bin/clang",
+      "kernel": "scan",
+      "n": 0,
+      "a": 0.7,
+      "value_error": 0.0,
+      "gradient_error": 0.0
+    },
+    {
+      "backend": "/usr/lib/llvm-21/bin/clang",
+      "kernel": "scan",
+      "n": 1,
+      "a": -0.4,
+      "value_error": 0.0,
+      "gradient_error": 0.0
+    },
+    {
+      "backend": "/usr/lib/llvm-21/bin/clang",
+      "kernel": "scan",
+      "n": 1,
+      "a": 0.0,
+      "value_error": 0.0,
+      "gradient_error": 0.0
+    },
+    {
+      "backend": "/usr/lib/llvm-21/bin/clang",
+      "kernel": "scan",
+      "n": 1,
+      "a": 0.7,
+      "value_error": 0.0,
+      "gradient_error": 0.0
+    },
+    {
+      "backend": "/usr/lib/llvm-21/bin/clang",
+      "kernel": "scan",
+      "n": 3,
+      "a": -0.4,
+      "value_error": 0.0,
+      "gradient_error": 0.0
+    },
+    {
+      "backend": "/usr/lib/llvm-21/bin/clang",
+      "kernel": "scan",
+      "n": 3,
+      "a": 0.0,
+      "value_error": 0.0,
+      "gradient_error": 0.0
+    },
+    {
+      "backend": "/usr/lib/llvm-21/bin/clang",
+      "kernel": "scan",
+      "n": 3,
+      "a": 0.7,
+      "value_error": 0.0,
+      "gradient_error": 0.0
+    },
+    {
+      "backend": "/usr/lib/llvm-21/bin/clang",
+      "kernel": "scan",
+      "n": 30,
+      "a": -0.4,
+      "value_error": 0.0,
+      "gradient_error": 8.881784197001252e-16
+    },
+    {
+      "backend": "/usr/lib/llvm-21/bin/clang",
+      "kernel": "scan",
+      "n": 30,
+      "a": 0.0,
+      "value_error": 0.0,
+      "gradient_error": 2.220446049250313e-16
+    },
+    {
+      "backend": "/usr/lib/llvm-21/bin/clang",
+      "kernel": "scan",
+      "n": 30,
+      "a": 0.7,
+      "value_error": 0.0,
+      "gradient_error": 3.1086244689504383e-15
+    }
+  ]
+}
