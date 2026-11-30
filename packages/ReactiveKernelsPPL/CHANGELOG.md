@@ -18,7 +18,7 @@ are recorded in the git history only.
 
 ## 0.1.289
 
-Wren's `@addloglikelihood value` translates to a fresh named value scored by
+Top-level Wren `@addloglikelihood value` translates to a fresh named value scored by
 `LogDensity(identity)`. Its contribution belongs to `likelihood`; the model's
 prior remains separate. Generated names avoid every authored input and
 definition, including later definitions. A derived observation that aliases

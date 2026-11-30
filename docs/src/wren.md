@@ -96,7 +96,7 @@ The function's arguments are the inputs the program reads, in the order its stat
 | `@observe @iid y ~ D(a, b)` | `y .~ D.(a, b)`, observed |
 | `for i in R … end`, `@batch for i in R … end` | dotted statements, or `@plate for i in R … end` |
 | `name = value`, `@track name = value` | `name = value` |
-| `@addloglikelihood value` | `score = value; score ~ LogDensity(Base.identity)`, with a fresh name |
+| top-level `@addloglikelihood value` | `score = value; score ~ LogDensity(Base.identity)`, with a fresh name |
 | flat prior on `x`, then `@observe x ~ D(a, b)` | `x ~ D(a, b)`, or `x ~ restricted(D(a, b), lo, hi)` on a bounded flat prior |
 | `x ~ independent(D.(a, b))` | `x[axes(a, 1)] .~ D.(a, b)`, a vector among `a`, `b` |
 | `x ~ iid(D(a, b), n)` | `x[1:n] .~ D(a, b)` |
@@ -109,6 +109,8 @@ A Distributions.jl constructor in a Wren model keeps its name where `@rkppl` spe
 ## What is refused
 
 A statement without a counterpart throws a `TranslationError` that names it. Nothing is dropped or approximated.
+
+Additive likelihood terms currently translate from Wren at the top level. A term inside a loop is refused, as is translating a `LogDensity` statement back to Wren.
 
 - From Wren: `if` and `while`, a return value other than `nothing`, submodels, distributions of arrays, a second density on a parameter whose prior is not flat, a loop inside a loop, and a parameter array that takes its size from its own argument.
 - To Wren: `@scan`, submodel calls, joint draws (`b[1:K] ~ MvNormal(…)`, slices), arrays indexed by labels (`c[levels(g)]`), a latent sampled in a `@plate`, truncations other than at zero from below, an undotted constructor with an argument that is not a number, and models with marginalized arrays or scoped rewrites.
