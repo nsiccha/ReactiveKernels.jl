@@ -891,8 +891,12 @@ function _kernel_endpoint_templates_expr(signature_inputs, recipe_stmts,
             push!(signature, (owner_name, T))
         end
         append!(signature, endpoint_formals[name])
+        original_statements = m.body isa Expr && m.body.head === :block ? m.body.args : Any[m.body]
+        authored_declarations = _kernel_enclosing_declarations(
+            original_statements, endpoint_formals[name])
         endpoint_exprs[name] = _kernel_expand(
-            body, signature, nothing, mod; nested_specs = copy(state.nested_specs))
+            body, signature, nothing, mod; nested_specs = copy(state.nested_specs),
+            authored_declarations)
     end
 
     builder_body = Any[state.binding_prelude...]

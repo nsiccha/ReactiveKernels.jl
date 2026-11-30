@@ -14,7 +14,8 @@ end
 
 # The step returns its owned result array. A following plate can use its
 # rank and element type even when the authored plate's fallback is opaque.
-ReactiveKernels._nested_plate_result_type(::Base.RefValue{_NestedPlateCache{K,R}}) where {K,R} = R
+ReactiveKernels._nested_plate_result_type(::Base.RefValue{_NestedPlateCache{K,R}}) where {K,R} =
+    ndims(R) == 0 ? eltype(R) : R
 
 function ReactiveKernels._nested_plate_cache(op::ReactiveKernels._AuthoredPlateOp{K,A},
         argtypes, ::Type{T}, N) where {K,A,T<:AbstractArray}
@@ -63,8 +64,6 @@ end
         $(bindings...)
         cache = slot[]
         combined_axes = $combined
-        isempty(combined_axes) && throw(ArgumentError(
-            "an authored plate requires at least one non-Ref batched argument"))
         result = _authored_plate_array_cache(cache.result, combined_axes)
         $cell = cache.kernel
         for $index in CartesianIndices(combined_axes)
@@ -76,7 +75,7 @@ end
             end
         end
         cache.result = result
-        result
+        isempty(combined_axes) ? result[] : result
     end
 end
 
@@ -115,8 +114,6 @@ ReactiveKernels._nonalloc_fresh_seeded_slot(slot::Base.RefValue{<:_NestedPlateCa
         $(bindings...)
         cache = getfield(fresh, :slot)[]
         combined_axes = $combined
-        isempty(combined_axes) && throw(ArgumentError(
-            "an authored plate requires at least one non-Ref batched argument"))
         result = _authored_plate_fresh_array(cache.result, combined_axes)
         $cell = cache.kernel
         $tables = ReactiveKernels._nonalloc_differentiated_tables($cell)
@@ -125,7 +122,7 @@ ReactiveKernels._nonalloc_fresh_seeded_slot(slot::Base.RefValue{<:_NestedPlateCa
             # cell fills again.
             result[$index] = copy($body)
         end
-        result
+        isempty(combined_axes) ? result[] : result
     end
 end
 
@@ -203,8 +200,7 @@ ReactiveKernels._ad_na_owned_cell_value(cache::_NestedPlateCache) =
         cache, op::ReactiveKernels._AuthoredPlateOp{K,A}, args...) where {K,A}
     wrapped = ReactiveKernels._authored_plate_arguments(Val(A), args...)
     combined_axes = Base.Broadcast.combine_axes(wrapped...)
-    isempty(combined_axes) && throw(ArgumentError(
-        "an authored plate requires at least one non-Ref batched argument"))
+    isempty(combined_axes) && return op(args...)
     # Materialize into the cache's own element type. The cache slot is typed by
     # `_authored_plate_result_eltype` at preparation (a concrete element type for
     # an inferable body, `Any` only when genuinely uninferrable), so this trusts
@@ -244,6 +240,8 @@ end
 @inline function cache_apply!(
         slot::Base.RefValue{A},
         op::ReactiveKernels._AuthoredPlateOp, args...) where {A<:Array}
+    ReactiveKernels._authored_plate_marker(
+        Val(typeof(op).parameters[2]), args...) === nothing && return op(args...)
     result = _apply_authored_plate!(slot[], op, args...)
     slot[] = result
     result
@@ -253,7 +251,7 @@ end
 # through `ntuple` construction and two splats, which boxes one tuple per call
 # on Julia 1.10 even though every element is stack-allocatable. Bind every
 # argument explicitly for the arities programs actually emit; the varargs
-# methods stay as the fallback for degenerate (0-argument, which throws) and
+# methods stay as the fallback for zero-argument and
 # very wide plates. The Array branch still refines through
 # `_authored_plate_array_cache`, which recovers the rank from the inferred
 # axes-tuple type: an untyped batched port seeds the unranked `Ref{Array{T}}`
@@ -271,8 +269,7 @@ for _PLATE_N in 1:8
             $(_a...)) where {K,A,SA<:Array}
         $(_binds...)
         combined_axes = Base.Broadcast.combine_axes($(_w...))
-        isempty(combined_axes) && throw(ArgumentError(
-            "an authored plate requires at least one non-Ref batched argument"))
+        isempty(combined_axes) && return op($(_a...))
         cache = slot[]
         output_type = eltype(cache)
         result = if cache isa Array{output_type}

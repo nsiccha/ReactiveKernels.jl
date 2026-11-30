@@ -3007,6 +3007,9 @@ function _cell_scalar_plates(p::Plan; argument_types = nothing,
     cells = _cell_pushdowns(p; argument_types, outlined)
     types = cells.types
     boundary = Set{ValueId}(cid(v) for v in (p.have..., p.want...))
+    # Checks read scalar arguments at their authored call boundary. Keep those
+    # arguments scalar; their checks cannot consume the lifted one-row arrays.
+    checked = Set(cid(a) for c in p.checks for a in c.args if a isa Value)
     readers = Dict{ValueId,Vector{Recipe}}()
     for r in p.recipes, v in r.inputs
         push!(get!(readers, cid(v), Recipe[]), r)
@@ -3043,6 +3046,7 @@ function _cell_scalar_plates(p::Plan; argument_types = nothing,
         id = cid(only(r.outputs))
         T = get(types, id, Any)
         id in boundary && continue
+        id in checked && continue
         complete && get(needed, id, partitions) == partitions && continue
         T <: Number && isconcretetype(T) || continue
         r.op isa _BoundConstant && continue
@@ -3057,6 +3061,8 @@ function _cell_scalar_plates(p::Plan; argument_types = nothing,
     isempty(lifted) && return p
     g = Graph(copy(p.graph.values), copy(p.graph.recipes), copy(p.graph.producers),
         copy(p.graph.aliases), p.graph.version, nothing, copy(p.graph.checks))
+    # This is a new vector representation. The original scalar declaration
+    # belongs to its inner result assignment below, not to this outer array.
     replacements = Dict(id => Value{AbstractVector{types[id]}}(id, g.values[id].name)
         for id in lifted)
     for (id, v) in replacements
@@ -3084,7 +3090,8 @@ function _cell_scalar_plates(p::Plan; argument_types = nothing,
                 next_id -= 1
                 i = value!(inner, :i, index_type)
                 x = value!(inner, :x, get(types, cid(r.inputs[2]), Any))
-                result = value!(inner, :result, get(types, cid(only(r.outputs)), Any))
+                result = value!(inner, :result, get(types, cid(only(r.outputs)), Any);
+                                declaration = only(r.outputs).declaration)
                 op = _partial_source_op(:cell_scalar, :index, [:i, :x], :(x[i]), @__MODULE__)
                 add!(inner, (i, x) => result, op; source = :(x[i]))
                 kernel = prepare(inner; have = (i, x), want = result)
@@ -3094,7 +3101,8 @@ function _cell_scalar_plates(p::Plan; argument_types = nothing,
                 axis = value!(inner, :_scalar_axis, Int)
                 roots = [value!(inner, Symbol(:input_, j), get(types, cid(v), valtype(v)))
                     for (j, v) in enumerate(r.inputs)]
-                result = value!(inner, :result, get(types, cid(only(r.outputs)), Any))
+                result = value!(inner, :result, get(types, cid(only(r.outputs)), Any);
+                                declaration = only(r.outputs).declaration)
                 add!(inner, Tuple(roots) => result, r.op; source = r.source)
                 kernel = prepare(inner; have = (axis, roots...), want = result)
                 atomic = Tuple(j + 1 for j in eachindex(r.inputs) if !(cid(r.inputs[j]) in lifted))
@@ -3227,10 +3235,16 @@ function _plate_entry_parts(producer::Recipe, groups::Vector)
     body = _plate_body(op)
     inner = body.plan::Plan
     ig = inner.graph
+    # Splitting a checked call across independently demanded parts would also
+    # split its argument/check/body ordering. The unsplit plate keeps that call.
+    isempty(inner.checks) || return nothing
     length(body.lowered_recipes) == length(inner.recipes) || return nothing
     at = _plate_tuple_statement(inner)
     at === nothing && return nothing
     tuple = inner.recipes[at]
+    # Each part substitutes unused tuple entries. A declaration belongs to the
+    # original whole tuple, before projection, so retain that assignment whole.
+    only(tuple.outputs).declaration === nothing || return nothing
     all(entries -> !isempty(entries) && issubset(entries, eachindex(tuple.inputs)), groups) ||
         return nothing
     any(q -> q.effectful, inner.recipes) && return nothing
@@ -3287,7 +3301,7 @@ function _plate_entry_parts(producer::Recipe, groups::Vector)
     end
     parts = map(eachindex(sets)) do i
         scalar = Graph()
-        have = Value[value!(scalar, v.name, valtype(v)) for v in inner.have]
+        have = Value[value!(scalar, v.name, valtype(v); declaration = v.declaration) for v in inner.have]
         mapped = Dict{ValueId,Value}(cid(v) => h for (v, h) in zip(inner.have, have))
         readable = Dict{Int,Recipe}()
         lanes = sort!(unique(home[id] for id in reads[i]))
@@ -3312,7 +3326,7 @@ function _plate_entry_parts(producer::Recipe, groups::Vector)
         for index in Iterators.flatten((aliases, statements[i]))
             q = inner.recipes[index]
             outputs = Tuple(get!(mapped, cid(v)) do
-                value!(scalar, v.name, valtype(v))
+                value!(scalar, v.name, valtype(v); declaration = v.declaration)
             end for v in q.outputs)
             new = add!(scalar, Tuple(mapped[cid(v)] for v in q.inputs) => outputs, q.op;
                        cost = q.cost, source = q.source)

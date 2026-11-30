@@ -1,0 +1,333 @@
+# The portable mode makes escaping errors explicit before differentiation.
+# All storage belongs to one call; numerical array handles are shallow aliases.
+const _CPP_MODE_KEY = gensym(:cpp_runtime)
+_cpp_is_portable(ctx) = get(ctx.locals, _CPP_MODE_KEY, :exceptions) === :portable
+_cpp_backend_type(ctx, T) = _cpp_is_portable(ctx) ?
+    replace(_cpp_type(T), "std::vector<" => "rk_cpp::array<") : _cpp_type(T)
+function _cpp_array_element(ctx, T)
+    _cpp_is_portable(ctx) && !(T <: Union{AbstractFloat,Integer,Bool}) &&
+        _cpp_error(ctx, "portable owned arrays currently require scalar numerical elements; ",
+                   T, " needs explicit object construction and destruction")
+    _cpp_type(T)
+end
+
+function _cpp_wrap(ctx, lines, T; owned = true)
+    body = join("  " .* lines, "\n")
+    if _cpp_is_portable(ctx)
+        type = T <: AbstractVector && !(T <: AbstractUnitRange) && !owned ?
+            "rk_cpp::view<$(_cpp_type(eltype(T)))>" : _cpp_backend_type(ctx, T)
+        body = replace(body, "__RK_CPP_ERROR_RETURN__" => type * "{}")
+        return "([&]() -> $type {\n  if (rk_context.error) return $type{};\n" * body * "\n}())"
+    end
+    "([&]() {\n" * body * "\n}())"
+end
+
+_cpp_portable_runtime() = raw"""
+#ifndef REACTIVEKERNELS_CPP_PORTABLE_RUNTIME_HPP
+#define REACTIVEKERNELS_CPP_PORTABLE_RUNTIME_HPP
+#include <cmath>
+#include <cstdint>
+#include <cstdlib>
+#include <cstddef>
+#include <limits>
+#include <tuple>
+#include <type_traits>
+#include <initializer_list>
+namespace rk_cpp {
+struct owner { void* data; owner* next; };
+struct context { int error; owner* first; };
+inline int64_t checked_size_add(context& ctx, int64_t a, int64_t b) {
+  if (ctx.error) return 0;
+  if (a < 0 || b < 0 || a > INT64_MAX - b) { ctx.error = 8; return 0; }
+  return a + b;
+}
+inline void release(context& ctx) {
+  owner* current = ctx.first;
+  while (current) {
+    owner* next = current->next;
+    std::free(current->data); std::free(current); current = next;
+  }
+  ctx.first = nullptr;
+}
+template<class T> struct array;
+template<class T> struct view {
+  const T* data; int64_t n;
+  view() : data(nullptr), n(0) {}
+  view(const T* p, int64_t size) : data(p), n(size) {}
+  view(const array<T>& a);
+  const T* begin() const { return data; }
+  const T* end() const { return n == 0 ? data : data + n; }
+};
+template<class T> struct array {
+  T* data; int64_t n;
+  T* begin() const { return data; }
+  T* end() const { return n == 0 ? data : data + n; }
+};
+template<class T> view<T>::view(const array<T>& a) : data(a.data), n(a.n) {}
+struct range {
+  int64_t first, last;
+  struct iterator {
+    int64_t value, last; bool done;
+    int64_t operator*() const { return value; }
+    void operator++() { if (value == last) done = true; else ++value; }
+    bool operator!=(const iterator& other) const { return done != other.done; }
+  };
+  iterator begin() const { return {first, last, last < first}; }
+  iterator end() const { return {0, 0, true}; }
+};
+template<class T> int64_t length(context&, const view<T>& a) { return a.n; }
+template<class T> int64_t length(context&, const array<T>& a) { return a.n; }
+inline int64_t length(context& ctx, const range& a) {
+  if (ctx.error || a.last < a.first) return 0;
+  uint64_t d = static_cast<uint64_t>(a.last) - static_cast<uint64_t>(a.first);
+  if (d >= static_cast<uint64_t>(INT64_MAX)) { ctx.error = 8; return 0; }
+  return static_cast<int64_t>(d) + 1;
+}
+inline int64_t broadcast_length(context& ctx, int64_t a, int64_t b) {
+  if (ctx.error) return 0;
+  if (a == b || b == 1) return a;
+  if (a == 1) return b;
+  ctx.error = 1; return 0;
+}
+template<class T> T get(context& ctx, const view<T>& a, int64_t i) {
+  if (ctx.error) return T{};
+  if (i < 1 || i > a.n) { ctx.error = 3; return T{}; }
+  return a.data[i-1];
+}
+template<class T> T get(context& ctx, const array<T>& a, int64_t i) {
+  return get(ctx, view<T>{a.data, a.n}, i);
+}
+inline int64_t get(context& ctx, const range& a, int64_t i) {
+  int64_t n = length(ctx, a);
+  if (ctx.error) return 0;
+  if (i < 1 || i > n) { ctx.error = 3; return 0; }
+  return a.first + (i - 1);
+}
+template<class T> void store(context& ctx, const array<T>& a, int64_t i, T value) {
+  if (ctx.error) return;
+  if (i < 1 || i > a.n) { ctx.error = 3; return; }
+  a.data[i-1] = value;
+}
+template<class T> array<T> filled(context& ctx, int64_t n, T value) {
+  if (ctx.error) return {nullptr, 0};
+  if (n < 0 || static_cast<uint64_t>(n) > SIZE_MAX / sizeof(T)) {
+    ctx.error = 2; return {nullptr, 0};
+  }
+  if (n == 0) return {nullptr, 0};
+  owner* slot = static_cast<owner*>(std::malloc(sizeof(owner)));
+  if (!slot) { ctx.error = 5; return {nullptr, 0}; }
+  T* data = static_cast<T*>(std::malloc(static_cast<size_t>(n) * sizeof(T)));
+  if (!data) { std::free(slot); ctx.error = 5; return {nullptr, 0}; }
+  slot->data = data; slot->next = ctx.first; ctx.first = slot;
+  for (int64_t i = 0; i < n; ++i) data[i] = value;
+  return {data, n};
+}
+template<class T> array<T> array_values(context& ctx, std::initializer_list<T> values) {
+  auto result = filled<T>(ctx, static_cast<int64_t>(values.size()), T{});
+  if (ctx.error) return result;
+  int64_t i = 0; for (T value : values) result.data[i++] = value;
+  return result;
+}
+template<class T> array<T> copy(context& ctx, const view<T>& a) {
+  auto result = filled<T>(ctx, a.n, T{});
+  if (!ctx.error) for (int64_t i = 0; i < a.n; ++i) result.data[i] = a.data[i];
+  return result;
+}
+template<class T> array<T> copy(context& ctx, const array<T>& a) {
+  return copy(ctx, view<T>{a.data, a.n});
+}
+template<class T> view<T> prefix(context& ctx, const array<T>& a, int64_t n) {
+  if (ctx.error) return {nullptr, 0};
+  if (n < 0 || n > a.n) { ctx.error = 3; return {nullptr, 0}; }
+  return {a.data, n};
+}
+template<class T, class A, class B> T add(A a, B b) {
+  using U = typename std::make_unsigned<T>::type;
+  return static_cast<T>(static_cast<U>(a) + static_cast<U>(b));
+}
+template<class T, class A, class B> T subtract(A a, B b) {
+  using U = typename std::make_unsigned<T>::type;
+  return static_cast<T>(static_cast<U>(a) - static_cast<U>(b));
+}
+template<class T, class A, class B> T multiply(A a, B b) {
+  if constexpr (std::is_same<T, bool>::value) return a && b;
+  else {
+    using U = typename std::make_unsigned<T>::type;
+    return static_cast<T>(static_cast<U>(a) * static_cast<U>(b));
+  }
+}
+template<class T> T absolute(T x) {
+  if constexpr (std::is_same<T, bool>::value) return x;
+  else return x < 0 ? subtract<T>(0, x) : x;
+}
+template<class T, class A> T sum(const A& a) {
+  T result = 0;
+  for (auto x : a) {
+    if constexpr (std::is_integral<T>::value) result = add<T>(result, x);
+    else result += x;
+  }
+  return result;
+}
+template<class T, class A> T prod(const A& a) {
+  T result = 1;
+  for (auto x : a) {
+    if constexpr (std::is_integral<T>::value) result = multiply<T>(result, x);
+    else result *= x;
+  }
+  return result;
+}
+template<class T> T min(std::initializer_list<T> args) {
+  auto it = args.begin(); T value = *it++;
+  for (; it != args.end(); ++it) {
+    if constexpr (std::is_floating_point<T>::value) {
+      if (std::isnan(value)) return value;
+      if (std::isnan(*it)) return *it;
+      if (*it == value && *it == 0 && std::signbit(*it)) value = *it;
+    }
+    if (*it < value) value = *it;
+  }
+  return value;
+}
+template<class T> T max(std::initializer_list<T> args) {
+  auto it = args.begin(); T value = *it++;
+  for (; it != args.end(); ++it) {
+    if constexpr (std::is_floating_point<T>::value) {
+      if (std::isnan(value)) return value;
+      if (std::isnan(*it)) return *it;
+      if (*it == value && *it == 0 && !std::signbit(*it)) value = *it;
+    }
+    if (*it > value) value = *it;
+  }
+  return value;
+}
+template<class T, class U> T convert_integer(context& ctx, U x) {
+  if (ctx.error) return T{};
+  if constexpr (std::is_integral<U>::value) {
+    if (static_cast<intmax_t>(x) < static_cast<intmax_t>(std::numeric_limits<T>::min()) ||
+        static_cast<intmax_t>(x) > static_cast<intmax_t>(std::numeric_limits<T>::max())) {
+      ctx.error = 7; return T{};
+    }
+  } else {
+    const long double value = static_cast<long double>(x);
+    const long double lower = static_cast<long double>(std::numeric_limits<T>::min());
+    const long double upper = std::is_same<T, bool>::value ? 2 : -lower;
+    if (!std::isfinite(value) || std::trunc(value) != value || value < lower || value >= upper) {
+      ctx.error = 7; return T{};
+    }
+  }
+  return static_cast<T>(x);
+}
+template<class T, class U> T power(context& ctx, T x, U y) {
+  if (ctx.error) return T{};
+  if (x < 0 && std::trunc(y) != y) { ctx.error = 4; return T{}; }
+  return std::pow(x, y);
+}
+template<class T> auto log(context& ctx, T x) {
+  using R = decltype(std::log(x));
+  if (ctx.error) return R{};
+  if (x < 0) { ctx.error = 4; return R{}; }
+  return std::log(x);
+}
+template<class T> auto log1p(context& ctx, T x) {
+  using R = decltype(std::log1p(x));
+  if (ctx.error) return R{};
+  if (x < -1) { ctx.error = 4; return R{}; }
+  return std::log1p(x);
+}
+template<class T> auto sqrt(context& ctx, T x) {
+  using R = decltype(std::sqrt(x));
+  if (ctx.error) return R{};
+  if (x < 0) { ctx.error = 4; return R{}; }
+  return std::sqrt(x);
+}
+template<class T> auto sin(context& ctx, T x) {
+  using R = decltype(std::sin(x));
+  if (ctx.error) return R{};
+  if (std::isinf(x)) { ctx.error = 4; return R{}; }
+  return std::sin(x);
+}
+template<class T> auto cos(context& ctx, T x) {
+  using R = decltype(std::cos(x));
+  if (ctx.error) return R{};
+  if (std::isinf(x)) { ctx.error = 4; return R{}; }
+  return std::cos(x);
+}
+template<class T> auto tan(context& ctx, T x) {
+  using R = decltype(std::tan(x));
+  if (ctx.error) return R{};
+  if (std::isinf(x)) { ctx.error = 4; return R{}; }
+  return std::tan(x);
+}
+template<class T> auto loggamma(context& ctx, T x) {
+  using R = decltype(std::lgamma(x));
+  if (ctx.error) return R{};
+  if (x < 0 && std::floor(x) != x && std::signbit(std::tgamma(x))) { ctx.error = 4; return R{}; }
+  return std::lgamma(x);
+}
+}
+#endif
+"""
+
+function _cpp_guard!(ctx, condition, status, exception)
+    if _cpp_is_portable(ctx)
+        _cpp_line!(ctx, "if ($condition) { rk_context.error = $status; return __RK_CPP_ERROR_RETURN__; }")
+        push!(ctx.lines, "if (rk_context.error) return __RK_CPP_ERROR_RETURN__;")
+    else
+        _cpp_line!(ctx, "if ($condition) throw $exception;")
+    end
+end
+
+function _cpp_store!(ctx, array, index, value)
+    _cpp_line!(ctx, _cpp_is_portable(ctx) ?
+        "rk_cpp::store(rk_context, $array, $index, $value);" :
+        "rk_cpp::at($array, $index) = $value;")
+end
+
+# Helpers requiring an error channel receive the context. This is a source
+# lowering pass over emitter-owned names, before the source leaves RK.
+function _cpp_portable_body(body)
+    for name in ("at", "length", "filled", "copy", "prefix", "broadcast_length",
+                 "log", "log1p", "sqrt", "power", "convert_integer", "sin", "cos", "tan", "loggamma", "checked_size_add")
+        replacement = name == "at" ? "get" : name
+        pattern = Regex("rk_cpp::" * name * "(<[^\\n]*?>)?\\(")
+        body = replace(body, pattern => function(m)
+            prefix = replace(m, "rk_cpp::$name" => "rk_cpp::$replacement"; count = 1)
+            prefix * "rk_context, "
+        end)
+    end
+    replace(body, "std::vector<" => "rk_cpp::array<")
+end
+
+function _cpp_portable_export(ctx, args, result, name)
+    _cpp_line!(ctx, "return $(result.code);")
+    value = _cpp_portable_body(_cpp_wrap(ctx, ctx.lines, result.T; owned = result.owned))
+    scalar = result.T <: Union{AbstractFloat,Integer,Bool}
+    vector = result.T <: AbstractVector && eltype(result.T) <: Union{AbstractFloat,Integer,Bool}
+    scalar || vector || _cpp_error(ctx, "portable output must be one numerical scalar or vector")
+    T = scalar ? result.T : eltype(result.T)
+    output = _cpp_name!(ctx, :result_data)
+    push!(args, "$(_cpp_type(T))* $output")
+    capacity, count = _cpp_name!(ctx, :result_capacity), _cpp_name!(ctx, :result_length)
+    if vector
+        push!(args, "int64_t $capacity", "int64_t* $count")
+    end
+    lines = String[]
+    push!(lines, scalar ? "if ($output == nullptr) return 1;" : "if ($count == nullptr) return 1;")
+    push!(lines, "rk_cpp::context rk_context{0, nullptr};")
+    push!(lines, "auto rk_result_value = $value;")
+    push!(lines, "if (!rk_context.error) {")
+    if scalar
+        push!(lines, "  *$output = rk_result_value;")
+    else
+        push!(lines, "  const int64_t n = rk_cpp::length(rk_context, rk_result_value);")
+        push!(lines, "  if (rk_context.error) { /* no result is published */ }")
+        push!(lines, "  else if ($output == nullptr && $capacity == 0) *$count = n;")
+        push!(lines, "  else if ($capacity < n || $output == nullptr) rk_context.error = 6;")
+        push!(lines, "  else { for (int64_t i = 0; i < n; ++i) $output[i] = rk_cpp::get(rk_context, rk_result_value, i + 1); *$count = n; }")
+    end
+    push!(lines, "}")
+    push!(lines, "rk_cpp::release(rk_context);")
+    push!(lines, "return rk_context.error;")
+    "// Generated by ReactiveKernels.cpp_source(runtime=:portable).\n" * _cpp_portable_runtime() *
+        "\nextern \"C\" int $name(" * join(args, ", ") * ") {\n" * join("  " .* lines, "\n") * "\n}\n"
+end

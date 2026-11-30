@@ -16,6 +16,47 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.443
+
+- Dotted literal powers retain Julia's `Base.literal_pow` dispatch, including
+  negative powers of integers, signed zero and caller-defined methods. An
+  alias or a property-qualified `^` call keeps ordinary power dispatch.
+  This also applies to nonallocating private update loops and emitted JAX
+  and JavaScript programs. The caller-defined `..` operator remains ordinary.
+- Optimized plate tiles check the cell vector axes for undotted `+` and `-`.
+  A length-one cell vector no longer expands where Julia raises
+  `DimensionMismatch`. Offset-axis cell vectors use the ordinary cell loop.
+  JAX array arithmetic keeps Julia's logical shapes and refuses undefined
+  vector-vector multiplication instead of computing a dot product.
+  JAX real square roots preserve Julia's domain errors, including inside
+  selected branches and dotted calls; NaN inputs remain NaN.
+- An authored plate with only scalar operands evaluates the single cell of
+  Julia's zero-axis broadcast domain. The same source can be rebound to array
+  operands; summing the plate preserves the returned cell's Julia semantics.
+- **Breaking:** explicitly declared `@kernel` arguments now constrain their
+  values without conversion, including bound data and unused arguments of a
+  selected inlined call. Use `::Real` or `::AbstractVector{Float64}` when the
+  source should accept those wider types. Typed local assignments convert in
+  plain kernels as well as kernels containing plates and scans. Inferred
+  graph metadata does not become a source restriction. External emitted
+  targets retain their representation limits, such as JavaScript's shared
+  `Number` representation for Julia integers and floating-point values.
+
+## 0.1.442
+
+`cpp_source(spec; have, want, types, name)` emits C++17 source for a scalar
+or vector query. Vector inputs use a pointer and runtime length; vector
+outputs use caller-owned storage. Supported authored loops, scans, histories
+and plates keep runtime iteration, and guarded branches remain lazy.
+Unsupported source forms raise `CppEmissionError` with recipe context.
+The default C++ runtime checks indices and numerical domains and throws
+exceptions for the embedding wrapper to catch. Source emission is independent
+of an external AD compiler or inference driver.
+With `runtime=:portable`, the generated function returns an error status,
+uses caller-owned results and releases its call-owned buffers on both success
+and failure. Scalar-element arrays use reference-preserving handles; error
+checks retain their authored order before the external compiler sees them.
+
 ## 0.1.441
 
 A cell factor graph (`prepare_cell_factors`) reads a gather call that a
