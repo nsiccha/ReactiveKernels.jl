@@ -200,6 +200,49 @@ end
     end
 end
 
+@testset "joint row observations track every absent outcome" begin
+    model = @rkppl begin
+        a ~ Normal(0, 1)
+        mu1 = a .+ x
+        mu2 = zero.(x)
+        eachrow(hcat(y1, y2)) .~ MvNormalCholesky.(
+            eachrow(hcat(mu1, mu2)), Ref(L))
+    end
+    x, y1, y2 = [-0.2, 0.4, 0.8], [0.1, -0.3, 0.5], [0.3, 0.2, -0.1]
+    L = Matrix{Float64}(I, 2, 2)
+    plan = model(;x, L) | (;y1, y2)
+    built, u = build_kernel(plan), [0.1]
+    pointwise = Base.invokelatest(prepare_query(built, plan, :pointwise), u)
+    @test sum(sum, values(pointwise)) ≈
+        Base.invokelatest(prepare_query(built, plan, :likelihood), u)
+    for (design, absent) in (
+            ((;x=x[1:2], L), [:y1, :y2]),
+            ((;x=Float64[], L), [:y1, :y2]),
+            ((;x, L, y1), [:y2]), ((;x, L, y2), [:y1]))
+        rebound = bind_data(plan, design)
+        @test ReactiveKernelsPPL._absent_observations(rebound) == absent
+        @test Base.invokelatest(prepare_query(built, rebound, :prior), u) ≈
+            D.logpdf(D.Normal(), only(u))
+        @test Base.invokelatest(prepare_query(built, rebound, (:mu1,)), u) ≈
+            only(u) .+ design.x
+        caught = try
+            prepare_query(built, rebound, :likelihood)
+            nothing
+        catch err
+            err
+        end
+        @test caught isa ContractValidationError &&
+            occursin("`$(first(absent))`", sprint(showerror, caught)) &&
+            occursin("absent", sprint(showerror, caught))
+    end
+    design = model(;x=x[1:2], L)
+    rebuilt = build_kernel(design)
+    @test ReactiveKernelsPPL._absent_observations(design) == [:y1, :y2]
+    @test rebuilt.program == built.program
+    @test Base.invokelatest(prepare_query(rebuilt, design, :prior), u) ≈
+        D.logpdf(D.Normal(), only(u))
+end
+
 @testset "constructor broadcasting does not change the sampling operator" begin
     mu, s, y = [0.1, -0.2, 0.3], 0.8, [0.5, 0.2, -0.1]
     @test_throws ArgumentError vector_broadcast_value(quote
