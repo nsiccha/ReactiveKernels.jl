@@ -95,7 +95,9 @@ whose unit effects are centred about their group's effect. It then reads that
 latent's model value. These reads order the cells into levels, and a level is
 mapped after the levels it reads. Reads of a cell's own latent, cycles and
 non-identity transforms are refused. `markov_chains` marks cannot be combined
-with `cells` yet.
+with `cells` yet. A selected latent's packed coordinates are chart coordinates,
+so a model whose generated program would still read them directly, rather than
+through the latent's model value, is refused with an error naming the read.
 
 ## Re-charting a state
 

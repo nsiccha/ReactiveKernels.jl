@@ -41,7 +41,9 @@ model-coordinate module compiled its value and gradient to twice the model's
 matrix products, and the charted module to the model's count
 (`benchmark/jax_chart_sharing.jl`). A `source` field, non-identity
 transforms, an endpoint reading its own latent, cycles between cells and
-`markov_chains` marks are refused. Without `cells` the module is unchanged
+`markov_chains` marks are refused, and so is a model whose generated program
+would read a selected latent's packed coordinates directly instead of its model
+value. Without `cells` the module is unchanged
 byte for byte. The guide page "JAX partial centering" gives the re-charting
 recipe.
 
