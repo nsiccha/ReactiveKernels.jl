@@ -104,6 +104,11 @@ function __init__()
     nothing
 end
 
+struct _AuthoredDeclaration
+    type::Type
+    role::Symbol
+end
+
 """
     Value{T}
 
@@ -115,7 +120,11 @@ immutable and cheap to hash/compare.
 struct Value{T}
     id::ValueId
     name::Symbol
+    # Source declarations and inferred type metadata have different semantics.
+    # In particular an inferred `T` never authorizes a conversion or rejection.
+    declaration::Union{Nothing,_AuthoredDeclaration}
 end
+Value{T}(id::ValueId, name::Symbol) where {T} = Value{T}(id, name, nothing)
 
 Value(name::Symbol, ::Type{T}) where {T} = Value{T}(_next_value_id(), name)
 
@@ -127,7 +136,7 @@ also register it into a graph.
 """
 value(name::Symbol, ::Type{T}) where {T} = Value(name, T)
 
-"The declared Julia runtime type of a value."
+"The Julia type metadata of a graph value; source contracts are stored separately."
 valtype(::Value{T}) where {T} = T
 
 Base.:(==)(a::Value, b::Value) = a.id == b.id
@@ -2293,6 +2302,28 @@ struct InputCheck
     args::Tuple
 end
 
+# Authored argument contracts are distinct from the shape-only public
+# InputCheck API. The planner retains these even for unused selected formals.
+@inline _authored_argument(::Type{T}, value::T) where {T} = nothing
+struct _AuthoredInputCheck{T,Name} end
+Base.show(io::IO, ::_AuthoredInputCheck{T,Name}) where {T,Name} =
+    print(io, "@kernel argument :", Name, "::", T)
+@inline function (check::_AuthoredInputCheck{T})(value) where {T}
+    value isa T || throw(MethodError(check, (value,)))
+    nothing
+end
+
+# A live inlined call checks every supplied argument before its body. `body`
+# contains compile-time graph identities for scheduling, never runtime data.
+struct _AuthoredCallCheck{Types,Names}
+    body::Tuple
+end
+@generated function (::_AuthoredCallCheck{Types,Names})(args::Vararg{Any,N}) where {Types,Names,N}
+    Expr(:block, [:( $(_AuthoredInputCheck{Types.parameters[i],Names[i]}())(args[$i]))
+                  for i in 1:N]..., :(nothing))
+end
+_authored_check(f) = f isa Union{_AuthoredInputCheck,_AuthoredCallCheck}
+
 # A cut runs an input check as `_input_check(f, args...)`. The check reads only
 # its input's shape and returns `nothing`, so nothing about it is
 # differentiable: Enzyme treats the call as constant, as it does
@@ -2357,8 +2388,8 @@ _canon_int(g::Graph, v::Value) = _canon_int(canon_id(g, v.id))
 
 Create a `Value{T}` and register it into graph `g`.
 """
-function value!(g::Graph, name::Symbol, ::Type{T}) where {T}
-    v = Value{T}(_next_value_id(), name)
+function value!(g::Graph, name::Symbol, ::Type{T}; declaration = nothing) where {T}
+    v = Value{T}(_next_value_id(), name, declaration)
     _register!(g, v)
     g.version += 1
     v

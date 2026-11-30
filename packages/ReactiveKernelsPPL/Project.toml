@@ -1,7 +1,7 @@
 name = "ReactiveKernelsPPL"
 uuid = "e266ea2a-6817-46cd-8bec-6238f0035f44"
 authors = ["Nikolas Siccha <nikolassiccha@gmail.com>"]
-version = "0.1.287"
+version = "0.1.288"
 
 [deps]
 Compat = "34da2185-b29b-5c13-b0c7-acf172513d20"
@@ -28,6 +28,8 @@ Random = "9a3f8284-a2c9-5f02-9a11-845980a1fd5c"
 SequentialMonteCarlo = "8c675823-c5d5-50f8-acb2-29aff48dfc1d"
 Treebars = "e1e568c4-3a56-40a4-95fa-9b9c6c16fccb"
 WarmupHMC = "60658175-6863-4866-a322-ab51a11c0cfe"
+WrenCore = "008b59e7-bbda-4991-901b-b08f5cfc584d"
+WrenDists = "2ad4af40-d7c9-42b2-92b0-e09d37d1e75a"
 
 [extensions]
 ReactiveKernelsPPLCategoricalArraysExt = "CategoricalArrays"
@@ -40,6 +42,7 @@ ReactiveKernelsPPLLogDensityProblemsExt = "LogDensityProblems"
 ReactiveKernelsPPLWarmupHMCExt = ["WarmupHMC", "LogDensityProblems"]
 ReactiveKernelsPPLGibbsExt = ["WarmupHMC", "LogDensityProblems", "Random"]
 ReactiveKernelsPPLSamplerConstructionExt = ["WarmupHMC", "Enzyme"]
+ReactiveKernelsPPLWrenExt = ["WrenCore", "WrenDists"]
 
 [sources]
 MutatingFunctions = {url = "https://github.com/nsiccha/MutatingFunctions.jl.git", rev = "02eb981b9770e767f47a7fda287fcbfb9531d587"}
@@ -62,6 +65,8 @@ Serialization = "1"
 SparseArrays = "1"
 Treebars = "0.1.5"
 WarmupHMC = "0.2.21, 0.3"
+WrenCore = "0.1.1, 0.2"
+WrenDists = "0.1"
 PrecompileTools = "1.2"
 # Nested observation parameters project fields from records produced by a plate.
 # Integer marginalization also prepares constant support products on the host,
@@ -103,6 +108,8 @@ StatsFuns = "4c63d2b9-4356-54db-8cca-17b64c39e42c"
 TOML = "fa267f1f-6049-4f14-aa54-33bafae1ed76"
 Test = "8dfed614-e22c-5e08-85e1-65c5234f0b40"
 WarmupHMC = "60658175-6863-4866-a322-ab51a11c0cfe"
+WrenCore = "008b59e7-bbda-4991-901b-b08f5cfc584d"
+WrenDists = "2ad4af40-d7c9-42b2-92b0-e09d37d1e75a"
 
 [targets]
-test = ["CategoricalArrays", "DifferentiationInterface", "Distributions", "Enzyme", "ExpressionExplorer", "InteractiveUtils", "LogDensityProblems", "Profile", "Random", "SHA", "Serialization", "SparseArrays", "StaticArrays", "StatsFuns", "Test", "TOML", "WarmupHMC"]
+test = ["CategoricalArrays", "DifferentiationInterface", "Distributions", "Enzyme", "ExpressionExplorer", "InteractiveUtils", "LogDensityProblems", "Profile", "Random", "SHA", "Serialization", "SparseArrays", "StaticArrays", "StatsFuns", "Test", "TOML", "WarmupHMC", "WrenCore", "WrenDists"]

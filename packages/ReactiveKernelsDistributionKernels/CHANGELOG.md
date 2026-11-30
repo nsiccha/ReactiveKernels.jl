@@ -4,7 +4,7 @@
 
 - `dirichlet_multinomial` reads the same recorded Stirling-threshold helper
   as the owned log-rising-factorial source. Its numerical threshold is
-  unchanged. Requires ReactiveKernels 0.1.443, which also supports C++
+  unchanged. Requires ReactiveKernels 0.1.444, which also supports C++
   emission of the composed `negative_binomial2` density with runtime counts,
   means and precisions. Ordinary Enzyme differentiation of an active
   log-gamma call needs a `digamma` math-library symbol; an R host can bind

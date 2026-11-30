@@ -464,14 +464,26 @@ function _batch_add(a, b, op::Symbol)
     end
     E = _batch_promote(f, a, b)
     ka === :vector && kb === :vector &&
-        return (:vector, _batch_dot(op, a[2], b[2]), _batch_vector_type(E))
+        return (:vector, _batch_vector_add(f, a[2], b[2]), _batch_vector_type(E))
     ka === :vector && kb === :invvec &&
-        return (:vector, _batch_dot(op, a[2], _batch_transpose(b[2])), _batch_vector_type(E))
+        return (:vector, _batch_vector_add(f, a[2], _batch_transpose(b[2])), _batch_vector_type(E))
     ka === :invvec && kb === :vector &&
-        return (:vector, _batch_dot(op, _batch_transpose(a[2]), b[2]), _batch_vector_type(E))
+        return (:vector, _batch_vector_add(f, _batch_transpose(a[2]), b[2]), _batch_vector_type(E))
     _batch_number(ka) && _batch_number(kb) &&
         return (:scalar, _batch_dot(op, a[2], b[2]), E)
     nothing
+end
+
+_batch_vector_add(f, a, b) = Expr(:call, GlobalRef(@__MODULE__, :_plate_batch_vector_add),
+                                GlobalRef(Base, nameof(f)), a, b)
+
+# A tile stores each cell's vector as a row. Undotted vector + and - require
+# equal cell axes; only the tile's row axis may expand a shared vector. Check
+# at the operation, inside the tile loop, so an empty plate evaluates no check.
+function _plate_batch_vector_add(f, a, b)
+    axes(a, 2) == axes(b, 2) || throw(DimensionMismatch(
+        "vector operands have different axes: $(axes(a, 2)) and $(axes(b, 2))"))
+    broadcast(f, a, b)
 end
 
 function _batch_negate(a, f)
@@ -542,12 +554,14 @@ end
 @inline _plate_batch_fits(::Val, ::Type{T}, x) where {T} =
     x isa AbstractVector && eltype(x) === eltype(T)
 
-# Whether every vector of `x` has the length of the first.
+# Whether every vector of `x` has the length of the first and the one-based
+# cell axis copied by `_plate_batch_rows`. Other axes keep the cell loop, which
+# preserves their indexing and the axes checks of the authored operations.
 function _plate_batch_uniform(x::AbstractVector)
     isempty(x) && return true
     n = length(first(x))
     for v in x
-        length(v) == n || return false
+        length(v) == n && !Base.has_offset_axes(v) || return false
     end
     true
 end

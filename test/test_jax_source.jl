@@ -1307,7 +1307,7 @@ end
     @test !occursin("jnp.where(t <= ", rows)
     @test occursin("jax.lax.while_loop(", string(jax_source(jax_tuple_while; have = (:x,), want = :t)))
     plain = string(jax_source(jax_plain; have = (:w, :x), want = :s))
-    @test occursin("w ** 2", plain)
+    @test occursin("w * w", plain)
     @test !occursin(r"<[a-z]", plain)
     # Module reads, `Val` tags and Vararg splats resolve while emitting: only
     # the arithmetic they reach is emitted.
@@ -1385,7 +1385,9 @@ end
     src = jax_source(jax_plain_shapes; have = (:a, :M), want = :total)
     text = string(src)
     @test occursin("jnp.cumsum(", text) && occursin(", axis=", text)
-    @test occursin(" ** 2", text) && !occursin("vectorize", text)
+    # Base.literal_pow's selected hardware-number method multiplies its
+    # operand by itself; arbitrary selected methods keep their own bodies.
+    @test occursin(r"return (\w+) \* \1", text)
     if !rk_jax_available()
         @test_skip false
     else

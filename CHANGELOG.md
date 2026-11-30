@@ -16,7 +16,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.1.443
+## 0.1.444
 
 `cpp_source` preserves eager scalar `ifelse`, lazy `elseif` branches, typed
 `float`, scalar `zero`, `one`, `floatmax` and `inv`, and numerical tuple
@@ -31,6 +31,32 @@ The owned Float64 softplus primal uses smooth sign-specific expressions at
 signed zero. Ordinary differentiation of emitted code now returns the correct
 midpoint derivative while preserving its Float64 primal values; the generic
 fallback and generated derivative adapters are unchanged.
+
+## 0.1.443
+
+- Dotted literal powers retain Julia's `Base.literal_pow` dispatch, including
+  negative powers of integers, signed zero and caller-defined methods. An
+  alias or a property-qualified `^` call keeps ordinary power dispatch.
+  This also applies to nonallocating private update loops and emitted JAX
+  and JavaScript programs. The caller-defined `..` operator remains ordinary.
+- Optimized plate tiles check the cell vector axes for undotted `+` and `-`.
+  A length-one cell vector no longer expands where Julia raises
+  `DimensionMismatch`. Offset-axis cell vectors use the ordinary cell loop.
+  JAX array arithmetic keeps Julia's logical shapes and refuses undefined
+  vector-vector multiplication instead of computing a dot product.
+  JAX real square roots preserve Julia's domain errors, including inside
+  selected branches and dotted calls; NaN inputs remain NaN.
+- An authored plate with only scalar operands evaluates the single cell of
+  Julia's zero-axis broadcast domain. The same source can be rebound to array
+  operands; summing the plate preserves the returned cell's Julia semantics.
+- **Breaking:** explicitly declared `@kernel` arguments now constrain their
+  values without conversion, including bound data and unused arguments of a
+  selected inlined call. Use `::Real` or `::AbstractVector{Float64}` when the
+  source should accept those wider types. Typed local assignments convert in
+  plain kernels as well as kernels containing plates and scans. Inferred
+  graph metadata does not become a source restriction. External emitted
+  targets retain their representation limits, such as JavaScript's shared
+  `Number` representation for Julia integers and floating-point values.
 
 ## 0.1.442
 

@@ -1,0 +1,5 @@
+id	program	rkppl	rkppl_detail	julia	julia_detail	verdict
+A15c	begin ; z .~ Normal.(mvec, s) ; end	ACCEPTED	total=-6.8637571412938545 coords=0	VALID	total=-6.8637571412938545 terms=3	agree
+A30	begin ; w ~ Dirichlet([1.0, 1.0, 1.0]) ; k[1:3] .~ Categorical(w) ; end	ACCEPTED	total=-3.835645253788905 coords=2	VALID	total=-3.835645253788905 terms=4	agree
+C04b	begin ; a .~ Normal.(m, s) ; end	ACCEPTED	total=-1.643335713764618 coords=0	VALID	total=-1.643335713764618 terms=1	agree
+C07b	begin ; a .~ Normal.(mvec, s) ; end	ACCEPTED	total=-6.8637571412938545 coords=0	VALID	total=-6.8637571412938545 terms=3	agree

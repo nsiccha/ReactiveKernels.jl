@@ -25,6 +25,31 @@ predict = prepare(calibration)
 
 The call supplies arguments in signature order. Type annotations are optional;
 the prepared function specializes on the values passed to it.
+An authored input declaration constrains the argument as a Julia method
+signature does: `x::Float64` accepts a `Float64`, and rejects an `Int` or an
+array without converting it. Use `::Real` or `::AbstractVector{Float64}` when
+the input should accept a wider family of values, including views in the
+latter case. Bound inputs obey the same declaration.
+
+A typed assignment such as `y::Float64 = x` converts at the assignment,
+including in a plain kernel with no plate or scan. Supplying that named
+value through a selected `have` boundary instead checks its declared type.
+Inferred graph types do not add restrictions to unannotated source.
+
+Calls and operators follow Julia's dotted and undotted forms. For example,
+`x + y` on vectors requires matching axes, while `x .+ y` can expand a
+singleton. An undotted call keeps the selected Julia method; it does not
+become an elementwise call because an argument is an array.
+
+An authored plate with only scalar operands evaluates one cell, following
+Julia's zero-axis broadcast. Rebinding the same source to array operands
+supplies broadcast axes normally.
+
+A literal power also retains Julia's lowering: `x .^ -1` and `(^).(x, -1)`
+use `Base.literal_pow`, so integer entries produce floating-point inverses.
+An exponent supplied at runtime, or a call through an alias such as
+`power.(x, -1)` with `power = ^`, keeps ordinary `^` dispatch. The ordinary
+operator `..` remains an ordinary call when the caller defines it.
 
 ## Boundary
 

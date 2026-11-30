@@ -720,7 +720,7 @@ function _ls_operand(p::Plan, v::Value, dataonly, guarded, depth)
         if slot isa Int && owner isa Symbol && haskey(env, owner) && valtype(env[owner]) <: AbstractVector
             # Inference may only know AbstractVector at this projection. The
             # weighted guard checks its actual value before reading it as a scalar.
-            return _LSLive(id, Value{Float64}(v.id, v.name))
+            return _LSLive(id, Value{Float64}(v.id, v.name, v.declaration))
         end
     end
     x === nothing && return _LSLive(id, v)
@@ -938,7 +938,7 @@ _ls_enabled() = _bound_statistics() && _simplify() && !_footprint_recording()
 
 function _ls_vector_value(v::Value)
     T = typeintersect(valtype(v), AbstractVector)
-    T === Union{} ? v : Value{T}(v.id, v.name)
+    T === Union{} ? v : Value{T}(v.id, v.name, v.declaration)
 end
 
 # The positions `(a, b)` of a plate's arguments whose squared difference its

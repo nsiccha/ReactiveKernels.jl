@@ -7,6 +7,7 @@ const SITE_PAGES = [
         "Sequential recurrences" => "scan.md",
         "Prepared differentiation" => "automatic-differentiation.md",
         "Probabilistic graphs" => "rkppl.md",
+        "Wren models" => "wren.md",
         "Finite integer parameters" => "integer-parameters.md",
         "Coordinate updates" => "coordinate-updates.md",
         "Reusable buffers" => "nonallocating.md",

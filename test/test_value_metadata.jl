@@ -67,6 +67,13 @@ end
     @test OS.type_bound(info(:( (^).(x, -1) ), bindings)) === Vector{Float64}
     @test OS.type_bound(info(Expr(:call, GlobalRef(Base, :^), :a, -1), bindings)) === Float64
     @test OS.type_bound(info(:(a ^ n), bindings)) === Int8
+    # Julia's parser rule uses an Int literal, not arbitrary integer values
+    # inserted into an expression by a macro or builder.
+    for exponent in (Int32(-1), Int128(-1), true, 0x01)
+        @test OS.type_bound(info(Expr(:call, :^, :a, exponent), bindings)) === Int8
+        @test OS.type_bound(info(Expr(:call, Symbol(".^"), :x, exponent), bindings)) === Vector{Int8}
+    end
+    @test OS.type_bound(info(:(Base.:^.(x, -1)), bindings)) === Vector{Int8}
 end
 
 @testset "concatenation keeps the axes of an opaque broadcast" begin
