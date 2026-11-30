@@ -127,6 +127,7 @@ include("js_ode.jl")
 include("js_linalg.jl")
 include("js_functions.jl")
 include("js_calls.jl")
+include("cpp.jl")
 
 export Value, Recipe, Graph, Plan, PreparedKernel, PreparedADKernel, PreparedADPullback, ReplicatedKernel, NonAllocatingKernel, PlanningError
 export TypeInstabilityError, DerivativeAllocationError
@@ -166,6 +167,7 @@ export explain, code_expr, inputs, outputs, valtype
 export compose, extract, PreparationCache, prepare!, canon_id
 export KernelSpec, KernelObjectSpec, @kernel, @node, @traceable, kernel_graph, kernel_revision, port
 export jax_source, JAXSource, JAXFunction, JAXEmissionError, TraceableSource, register_source_provider!
+export cpp_source, CppEmissionError
 export DAGVisualization, visualize, dot_source, save_visualization
 export recipe_kind, recipe_inventory
 # Reactive layer

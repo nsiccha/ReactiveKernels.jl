@@ -21,4 +21,3 @@ function _shared_vector_constructor(rhs; broadcast::Bool=false)
     return Expr(:call, rhs.args[1],
         (a isa Number ? a : a.args[2] for a in args)...)
 end
-

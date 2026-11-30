@@ -16,7 +16,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.1.442
+## 0.1.443
 
 - Dotted literal powers retain Julia's `Base.literal_pow` dispatch, including
   negative powers of integers, signed zero and caller-defined methods. An
@@ -41,6 +41,21 @@ are recorded in the git history only.
   graph metadata does not become a source restriction. External emitted
   targets retain their representation limits, such as JavaScript's shared
   `Number` representation for Julia integers and floating-point values.
+
+## 0.1.442
+
+`cpp_source(spec; have, want, types, name)` emits C++17 source for a scalar
+or vector query. Vector inputs use a pointer and runtime length; vector
+outputs use caller-owned storage. Supported authored loops, scans, histories
+and plates keep runtime iteration, and guarded branches remain lazy.
+Unsupported source forms raise `CppEmissionError` with recipe context.
+The default C++ runtime checks indices and numerical domains and throws
+exceptions for the embedding wrapper to catch. Source emission is independent
+of an external AD compiler or inference driver.
+With `runtime=:portable`, the generated function returns an error status,
+uses caller-owned results and releases its call-owned buffers on both success
+and failure. Scalar-element arrays use reference-preserving handles; error
+checks retain their authored order before the external compiler sees them.
 
 ## 0.1.441
 

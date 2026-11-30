@@ -20,6 +20,7 @@ by other packages is linked from the relevant example.
 - `rkppl.md`: declare a probabilistic model, bind observations and query its density.
 - `nonallocating.md`: reuse owned kernel buffers and understand returned-value lifetimes.
 - `visualization.md`: inspect a live plan and export its graph or generated expression.
+- `cpp.md`: emit C++17 source with a scalar or pointer-and-length interface.
 - `jax.md`: emit a Python/JAX module and identify the execution boundary.
 - `manual-derivative-rules.md`: derive an owned primitive's AD adapters from one mathematical graph.
 

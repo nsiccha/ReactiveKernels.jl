@@ -1,0 +1,65 @@
+
+[kb-run-compact] pid=994729 pgid=994729 argv=kb-acquire-compute-token --here=cache --fast 180 --memory 3 --why Focused\ eight-case\ literal-power\ verification\ using\ the\ cached\ census\ environment -- julia --startup-file=no --project=/home/niko/scratch/kb-agent-tmp/ReactiveKerne-4c57a21ea2/claude-1000/-home-niko--local-state-kb-agents-worktrees-ReactiveKernels-wren-tilde-broadcast/2ef537e0-02b3-4d46-80c4-5a429e393c07/scratchpad/env benchmark/tilde_broadcast_census/probes.jl P started=2026-11-30T13:04:08Z log=/home/niko/scratch/kb-agent-tmp/ReactiveKerne-4c57a21ea2/kb-run-compact.GlrPtu
+fast lane: work_budget=180s, verified external compile-lock wait_budget=3600s, own-image compile_finish=180s, wall_limit=3960s (token and memory stay reserved; unknown waits consume work time; a run writing its own package image when the work budget runs out may finish it, rule v126; TERM at the exhausted bound, KILL 10s later; a work overrun and an exhausted wait allowance each print their own status line)
+queue position: 0 waiter(s) ahead of you
+pool: held=3/32 longest=tok1/12m34s mem_avail_kb=63185656 next_grant_floor_kb=17724859 pricing=window=3970s,drop_kb=54863136 load=46.01/37.54/34.24 cpus=32 cores=16 runnable=41.08/38.25/36.07 cpu=saturated grants_last_hour=43 last_grant=2m47s bound=none
+MEM_OK mem_avail_kb=63019380 floor_kb=17724859 holders=11 reserve_kb=1024000 pricing=window=3970s,drop_kb=54863136
+TOKEN_ACQUIRED tok3 (express)
+HOST_LOAD at=grant load=46.01/37.54/34.24 cpus=32 cores=16 holders=15 (a token reserves no CPU: compare timings only at similar load)
+MEM_CAP figure=3GiB kill_at=4.00GiB throttle_at=3.50GiB (the tree gets TERM when its anonymous memory reaches the figure, exit 82 with MEM_CAP_STOP; file cache is reclaimed from throttle_at, so a large file write is slowed, not killed)
+CPU_CAP cpus=1 (fast lane; the run gets at most 1 CPU of time however many threads it starts; thread pools: OPENBLAS_NUM_THREADS=1 (lane), OMP_NUM_THREADS=1 (lane), PJRT_NPROC=1 (lane))
+RKPPL 0.1.287 at /home/niko/.julia/packages/ReactiveKernelsPPL/3bG6a
+RK    0.1.441 at /home/niko/.julia/packages/ReactiveKernels/hmSqp
+Julia 1.10.12
+
+### P01 | begin ; y .~ Normal.(n .^ -1, s) ; end
+    julia: valid: [2, 4, 5] .^ -1 is [0.5, 0.25, 0.2]
+    ACCEPTED at lowering, FAILED at build/evaluation DomainError: DomainError with -1: Cannot raise an integer x to a negative power -1. Make x or -1 a float by adding a zero decimal (e.g., 2.0^-1 or 2^-1.0 instead of 2^-1)or write 1/x^1, float(x)^-1, x^float(-1) or (x//1)^-1.
+
+### P02 | begin ; r = n .^ -1 ; y .~ Normal.(r, s) ; end
+    julia: valid: the same through a named definition
+    ACCEPTED at lowering, FAILED at build/evaluation DomainError: DomainError with -1: Cannot raise an integer x to a negative power -1. Make x or -1 a float by adding a zero decimal (e.g., 2.0^-1 or 2^-1.0 instead of 2^-1)or write 1/x^1, float(x)^-1, x^float(-1) or (x//1)^-1.
+
+### P03 | begin ; y0 ~ Normal(k ^ -1, s) ; end
+    julia: valid: 2 ^ -1 is 0.5
+    ACCEPTED coords=0 names=Symbol[]
+    values=NamedTuple()
+    VALUES P03 NamedTuple()
+    prior=0.0 likelihood=-1.612085713764618 total=-1.612085713764618
+    ref[literal power] = -1.612085713764618   <== MATCH
+
+### P04 | begin ; t ~ Normal(0, 1) ; y .~ Normal.(t .* n .^ -1, s) ; end
+    julia: valid: the power is evaluated beside a parameter
+    ACCEPTED at lowering, FAILED at build/evaluation DomainError: DomainError with -1: Cannot raise an integer x to a negative power -1. Make x or -1 a float by adding a zero decimal (e.g., 2.0^-1 or 2^-1.0 instead of 2^-1)or write 1/x^1, float(x)^-1, x^float(-1) or (x//1)^-1.
+
+### P05 | begin ; t ~ Normal(0, 1) ; y0 ~ Normal(t * k ^ -1, s) ; end
+    julia: valid: scalar literal power beside a parameter
+    ACCEPTED coords=1 names=[:t]
+    values=(t = 0.47,)
+    VALUES P05 (t = 0.47,)
+    prior=-1.0293885332046726 likelihood=-1.620863838764618 total=-2.6502523719692905
+    ref[literal power] = -2.6502523719692905   <== MATCH
+
+### P06 | begin ; r = k ^ -1 ; y0 ~ Normal(r, s) ; end
+    julia: valid: scalar literal power through a definition
+    ACCEPTED coords=0 names=Symbol[]
+    values=NamedTuple()
+    VALUES P06 NamedTuple()
+    prior=0.0 likelihood=-1.612085713764618 total=-1.612085713764618
+    ref[literal power] = -1.612085713764618   <== MATCH
+
+### P07 | begin ; y0 ~ Normal(k ^ power, s) ; end
+    julia: DomainError: a negative integer input is not a literal exponent
+    ACCEPTED at lowering, FAILED at build/evaluation DomainError: DomainError with -1: Cannot raise an integer x to a negative power -1. Make x or -1 a float by adding a zero decimal (e.g., 2.0^-1 or 2^-1.0 instead of 2^-1)or write 1/x^1, float(x)^-1, x^float(-1) or (x//1)^-1.
+
+### P08 | begin ; y .~ Normal.(n .^ power, s) ; end
+    julia: DomainError: a broadcast negative integer input is not a literal exponent
+    ACCEPTED at lowering, FAILED at build/evaluation DomainError: DomainError with -1: Cannot raise an integer x to a negative power -1. Make x or -1 a float by adding a zero decimal (e.g., 2.0^-1 or 2^-1.0 instead of 2^-1)or write 1/x^1, float(x)^-1, x^float(-1) or (x//1)^-1.
+
+RAN 8 of 216 cases
+
+DONE 216 cases defined
+HOST_LOAD at=release load=41.19/37.25/34.27 held=34s
+MEM_PEAK anon=0.45GiB total=0.71GiB figure=3.00GiB (anon: the highest anonymous memory read, every 1s, so a last burst can be missed, and what --memory compares; total: the kernel's peak, with file cache it can reclaim)
+FAST_ACCOUNTING elapsed=33.53s work=33.53s lock_wait=0.00s wait_budget=3600s observations=17 failed=0
+[kb-run-compact] exit=0 elapsed=36s ended=2026-11-30T13:04:44Z log=/home/niko/scratch/kb-agent-tmp/ReactiveKerne-4c57a21ea2/kb-run-compact.GlrPtu

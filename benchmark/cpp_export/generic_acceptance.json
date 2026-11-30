@@ -1,0 +1,70 @@
+{
+  "passed": true,
+  "checks": 72,
+  "lengths": [
+    0,
+    1,
+    3,
+    30
+  ],
+  "activity": "standard enzyme_runtime_activity marker",
+  "gradient_reference": "independent geometric expansion, checked against native Julia finite differences",
+  "input_bytes_unchanged": true,
+  "repeated_primal_unchanged": true,
+  "maximum_value_error": 0.0,
+  "maximum_gradient_error": 3.1086244689504383e-15,
+  "enzyme_plugin_sha256": "b541fe54b9f4231d7da834449b5b80b6e249a1e75e6a407aa9aa1b4f87c4df5a",
+  "generation": {
+    "julia_version": "1.10.12",
+    "lengths": [
+      0,
+      1,
+      3,
+      30
+    ],
+    "runtime": "portable",
+    "repository_commit": "848f8f2075a075a9f7aeadb78c3299a316502914",
+    "generation_recipe": "julia --startup-file=no --project=RK_ENV benchmark/cpp_export/generic_recurrence.jl NEW_OUTPUT_DIRECTORY",
+    "artifacts_sha256": {
+      "generic-generated.cpp": "7f27a80c636ffe377aef3a19029df789c41aeef19b83c78f819c8fde1ab0f204",
+      "cases.toml": "6da7021d9f96eacbc89dbf0984c59f1753390357bffd8674c14c7404b6b71cd5",
+      "generic_enzyme.cpp": "0d2e208bd69d72bb0d762491f27fc11e0b2ab4f892a7d549937e5753d89dd180"
+    },
+    "source_sha256": {
+      "src/cpp_portable.jl": "b7be98d1c49a6fb276c68e9b2ef8fed0da2f5edd9ee100b22b859602b8f616c8",
+      "src/cpp.jl": "d953a8897591c0fe79c58dbe49b126150a00214c161f57181c4cc0443b51c235",
+      "benchmark/cpp_export/export.py": "c18c877695514068fe0e9056ab2b549466ce8b913a8e31defed2326f15ba5e00",
+      "src/cpp_loops.jl": "39b7d4e35cd49e8304c9f54e9e046d2990bb0ec4d7eafa8f505c7cb0f2cc52d0",
+      "benchmark/cpp_export/generic_recurrence.jl": "6eec9e901624babcb4870df68186d8004482d6fa02ec38c1e6e09bbf69c55173",
+      "benchmark/cpp_export/generic_enzyme.cpp": "0d2e208bd69d72bb0d762491f27fc11e0b2ab4f892a7d549937e5753d89dd180"
+    }
+  },
+  "check_driver_sha256": "669bf5a7b0df7f56a4259eab0bff796bc25aa09ca808940a2209a64972607560",
+  "export_manifest_sha256": "0769a5a53e83520abc877597a9008ac8c9f39f1ce53dcc442bc505fdffa0cbe8",
+  "tool_binaries": {
+    "clang": {
+      "path": "/usr/lib/llvm-21/bin/clang",
+      "sha256": "412bbe8c60571a1eb06f48fde89635033621caeb01a9b4ee76d46711bae8e932"
+    },
+    "opt": {
+      "path": "/usr/lib/llvm-21/bin/opt",
+      "sha256": "f3a0c71473eb573797c003382bbe096e6a6468f4da5caf406246f2dbb5e86531"
+    },
+    "cbe": {
+      "path": "/home/niko/scratch/kb-agent-tmp/ReactiveKernels-cran/r-package-smoke/cbe-compat/build22-diagnostics/tools/llvm-cbe/llvm-cbe",
+      "sha256": "3e7b50b87d923ddcfda9c70efd0f1320ea3d253e77722e81446dca36cf02f12f"
+    }
+  },
+  "tool_versions": {
+    "clang": "Ubuntu clang version 21.1.8 (6ubuntu1)",
+    "opt": "Ubuntu LLVM version 21.1.8",
+    "cbe": "Ubuntu LLVM version 22.1.2"
+  },
+  "evidence_directory": "/home/niko/scratch/kb-agent-tmp/ReactiveKernels-cran/generic-cpp-acceptance-patched",
+  "limitations": [
+    "GNU/Linux x86-64 execution only; not a cross-platform CRAN claim.",
+    "Native Julia finite differences and an independent geometric expansion are reference checks, not production derivative implementations.",
+    "The source export requires the recorded CBE compatibility patch.",
+    "Enzyme freeing-without-malloc diagnostics remain in export/enzyme.log; input preservation and numerical checks passed in this run."
+  ]
+}

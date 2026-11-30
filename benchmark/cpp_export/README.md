@@ -1,0 +1,45 @@
+# C++ to Enzyme to C source experiment
+
+`export.py` runs the maintainer-side compiler pipeline on a supplied C++
+translation unit. That unit contains its primal and ordinary
+`__enzyme_autodiff` boundary. The driver retains compiler logs, LLVM IR,
+generated C, the preprocessed translation unit, exact commands, tool versions
+and SHA-256 provenance. It requires
+Python 3, matching Clang/opt/Enzyme versions, and llvm-cbe.
+
+```sh
+python3 benchmark/cpp_export/export.py model.cpp /scratch/new-export \
+  --clang /usr/lib/llvm-21/bin/clang++ \
+  --opt /usr/lib/llvm-21/bin/opt \
+  --enzyme /path/to/LLVMEnzyme-21.so \
+  --cbe /path/to/llvm-cbe
+```
+
+The observed toolchain is Enzyme `8fc3136ca458fff85e35b261bbdbddd8d6924513`
+with LLVM 21.1.8, and llvm-cbe `a13fcf3b27079f4989902594b7c72f81f75c5357`
+with LLVM 22.1.2. The newer C backend accepts the older LLVM input in these
+experiments. Disabling builtin lowering of `fmax`/`fmin` avoids llvm-cbe's
+unsupported `llvm.maxnum` intrinsic while retaining standard library semantics.
+The generated reverse IR receives ordinary LLVM `default<O2>` optimization
+before export. This removes redundant `freeze` instructions in the tested
+portable model. Remaining unsupported LLVM instructions are still a backend
+limitation; the driver does not erase them.
+
+For Clang C compilation or C23, apply the accompanying
+`llvm-cbe-compat.patch` to that CBE revision and rebuild. The reduced regression
+`check_cbe_compat.sh` checks allocation attributes, local inline linkage and
+integer-to-boolean truncation. Details and tested compilers are recorded in
+`llvm-cbe-compat.txt`.
+
+Generated C must be compiled and numerically tested independently. CBE erases
+pointer types and signedness in exported declarations; a small C adapter can
+provide the intended typed ABI using declarations matching the raw generated
+functions. `--define NAME=RAW_NAME` can rename entry points before LLVM emission
+to leave their public names available for that adapter.
+
+Source export does not establish cross-platform portability. In particular,
+C++ standard-library layouts, exception handling, and runtime symbols cannot
+be assumed portable after LLVM lowering. Keep runtime dimensions and numerical
+configuration in the supplied inputs, preserve lazy/error behavior before AD,
+and compare values, ordinary reverse gradients, storage ownership and error
+paths after rebuilding the generated C with each target compiler.
