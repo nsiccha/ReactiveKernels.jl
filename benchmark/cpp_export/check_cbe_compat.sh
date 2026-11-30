@@ -13,6 +13,9 @@ source_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 [[ -x "$cbe" ]] || { echo "missing exporter: $cbe" >&2; exit 66; }
 [[ ! -e "$output" ]] || { echo "refusing existing output: $output" >&2; exit 64; }
 for cc in "${compilers[@]}"; do command -v "$cc" >/dev/null; done
+# A Clang whose LLVM compiles cbe_freeze.ll itself: the reference for freeze.
+reference_clang=${LLVM_REFERENCE_CLANG:-clang-22}
+command -v "$reference_clang" >/dev/null || { echo "missing reference compiler: $reference_clang (set LLVM_REFERENCE_CLANG)" >&2; exit 66; }
 mkdir -p "$output"
 "$cbe" "$source_root/cbe_compat.ll" -o "$output/compat.c"
 for cc in "${compilers[@]}"; do
@@ -24,7 +27,46 @@ for cc in "${compilers[@]}"; do
     printf '%s: PASS\n' "$name"
   done
 done
-# Unsupported freeze must be diagnosed without an unexplained release-build trap.
+# freeze. The generated C must print what LLVM's own code for the same module
+# prints: a defined operand unchanged, one value for every use of an undef one.
+"$cbe" "$source_root/cbe_freeze.ll" -o "$output/freeze.c"
+"$cbe" -cbe-declare-locals-late "$source_root/cbe_freeze.ll" -o "$output/freeze-late.c"
+"$reference_clang" -O2 -c "$source_root/cbe_freeze.ll" -o "$output/freeze-reference.o" \
+  > "$output/freeze-reference-build.log" 2>&1
+"$reference_clang" -std=c17 -O2 -DCBE_FREEZE_REFERENCE "$source_root/cbe_freeze_driver.c" \
+  "$output/freeze-reference.o" -o "$output/freeze-reference" >> "$output/freeze-reference-build.log" 2>&1
+"$output/freeze-reference" > "$output/freeze-reference.out"
+plain_copy_rejected=0
+for cc in "${compilers[@]}"; do
+  for standard in c17 c23; do
+    for variant in freeze freeze-late; do
+      name="$(basename -- "$cc")-$standard-$variant"
+      "$cc" "-std=$standard" -O2 -Werror=attributes "$output/$variant.c" \
+        "$source_root/cbe_freeze_driver.c" -o "$output/$name" > "$output/$name-build.log" 2>&1
+      "$output/$name" > "$output/$name.out" 2> "$output/$name.err"
+      cmp "$output/freeze-reference.out" "$output/$name.out" || {
+        echo "$name: output differs from the LLVM reference" >&2; exit 1; }
+      printf '%s: PASS, output equals the LLVM reference\n' "$name"
+    done
+    # Control: the same generated C with its volatile barrier compiled away is a
+    # plain copy. A compiler that tracks the undef value must then get the
+    # stable_* results wrong, or the checks above could not fail at all.
+    name="$(basename -- "$cc")-$standard-freeze-plain-copy"
+    "$cc" "-std=$standard" -O2 -Dvolatile= "$output/freeze.c" \
+      "$source_root/cbe_freeze_driver.c" -o "$output/$name" > "$output/$name-build.log" 2>&1
+    if "$output/$name" > "$output/$name.out" 2> "$output/$name.err"; then
+      printf '%s: control passes, this compiler did not use the undef value\n' "$name"
+    else
+      plain_copy_rejected=$((plain_copy_rejected + 1))
+      printf '%s: control fails as it must without the barrier\n' "$name"
+    fi
+  done
+done
+(( plain_copy_rejected > 0 )) || {
+  echo 'no tested compiler gets the plain-copy control wrong, so the stable_* checks prove nothing here; include a Clang' >&2
+  exit 1; }
+# A freeze the exporter cannot lower must be diagnosed, in release builds too,
+# without an unexplained trap.
 python3 - "$cbe" "$source_root/cbe_unsupported_freeze.ll" "$output" <<'PYCODE'
 from pathlib import Path
 import subprocess
@@ -35,7 +77,8 @@ result = subprocess.run([cbe, source, "-o", str(Path(output) / "unsupported.c")]
 log = Path(output) / "unsupported-freeze.log"
 log.write_bytes(result.stdout)
 assert result.returncode > 0, (result.returncode, result.stdout.decode())
-for detail in (b"unsupported LLVM instruction", b"freeze i32", b"in function unsupported_freeze"):
+for detail in (b"freeze of an integer wider than 64 bits other than i128 is not supported",
+               b"freeze i100", b"in function unsupported_freeze"):
     assert detail in result.stdout, result.stdout.decode()
 print("unsupported freeze: diagnosed export failure (exit %d)" % result.returncode)
 PYCODE
