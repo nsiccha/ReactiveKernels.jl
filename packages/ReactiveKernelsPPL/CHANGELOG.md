@@ -16,6 +16,23 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.1.282
+
+The first binding of a design that omits a dotted `@plate` response
+(`y[i] .~ D.(…)`) reads the response's cell rank off every law argument the
+cell reads per index, a cell local included: a location computed in the cell
+(`loc = 1.0 .+ 0.1 .* conc[rows[i]]`, `conc` from a helper) and a scale
+(`s ./ sqrt.(k[i])`) each make it hold one array per index, as
+`response_cell_ranks = (y = 1,)` does. Before, only a location defined by its
+own `@plate` was read, so such a response bound one value per index, and its
+predictive node held an array per law argument: `prepare_predictive` raised a
+`MethodError`, and a cut vectorized over draws refused the node with
+`position output arrays must have numeric elements`. A reduction of the same
+local (`1.0 + 0.1 * sum(conc[rows[i]])`) still gives one value per index.
+When no argument's rank can be inferred (a helper whose result Julia cannot
+infer) and the laws turn out to hold arrays, the predictive node raises a
+`ContractValidationError` naming the response and `response_cell_ranks`.
+
 ## 0.1.281
 
 An observed cell `@scan`'s length check formats the array's name (`y[g]`)

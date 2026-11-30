@@ -2613,7 +2613,7 @@ function _size_absent_responses!(plan::StructuralPlan, columns::AbstractDict)
         declared = get(plan.data_values.response_cell_ranks, r.response, nothing)
         rank = declared
         rank === nothing && (rank = _rebound_cell_ndims(plan, r.response))
-        rank === nothing && (rank = _computed_location_cell_rank(axis_plan, r))
+        rank === nothing && (rank = _computed_cell_rank(axis_plan, r))
         if rank !== nothing && cells === nothing
             cells = fill(ntuple(_ -> 1, rank), first(dims))
         elseif rank !== nothing
@@ -9184,9 +9184,11 @@ plan's frozen values unless `frozen` replaces them; `frozen = nothing`
 evaluates every definition again.
 
 A dotted plate likelihood such as `y[i] .~ Normal.(mu[i], s)` can infer
-array cells from a collected location on the first binding. If its result
-type is opaque, pass `response_cell_ranks=(y=1,)` for vectors or `(y=2,)`
-for matrices. The law arguments supply each cell's dimensions at prediction.
+array cells on the first binding from the law arguments its cell reads per
+index: a collected location or scale, a cell local included. If their result
+types are opaque, pass `response_cell_ranks=(y=1,)` for vectors or `(y=2,)`
+for matrices; a predictive query whose laws then hold arrays per index says
+so. The law arguments supply each cell's dimensions at prediction.
 Rebinding inherits the declarations unless a new named tuple or dictionary
 replaces them. Observed cells must agree with their declared rank.
 
