@@ -237,6 +237,48 @@ end
 # A range constructor that is not Base's: a fold over it keeps its call.
 _fold_steps(a, b) = a:b
 
+# Folds without `init`.  The first element seeds the sum, the first ACCEPTED
+# one under a filter, and a fold over no element is whatever Base makes of it
+# (`0` for a generator of its own variable, an error otherwise).  Each
+# `_base` twin is the same fold as an ordinary method: Base's own evaluation.
+ReactiveKernels.@traceable _fold_bare(x, n) = sum(x[i] * 2 for i in 1:n)
+_fold_bare_base(x, n) = sum(x[i] * 2 for i in 1:n)
+ReactiveKernels.@traceable _fold_bare_filtered(x, n) = sum(x[i] for i in 1:n if x[i] > 0)
+_fold_bare_filtered_base(x, n) = sum(x[i] for i in 1:n if x[i] > 0)
+ReactiveKernels.@traceable _fold_bare_identity(n) = sum(i for i in 1:n)
+_fold_bare_identity_base(n) = sum(i for i in 1:n)
+ReactiveKernels.@traceable _fold_bare_identity_filtered(n, k) = sum(i for i in 1:n if i > k)
+_fold_bare_identity_filtered_base(n, k) = sum(i for i in 1:n if i > k)
+# Small integers and Booleans widen, as `Base.add_sum` and `reduce_first` do.
+ReactiveKernels.@traceable _fold_bare_small(n) = sum(Int8(i) for i in 1:n)
+_fold_bare_small_base(n) = sum(Int8(i) for i in 1:n)
+ReactiveKernels.@traceable _fold_bare_count(x) = sum(x[i] > 0 for i in eachindex(x))
+_fold_bare_count_base(x) = sum(x[i] > 0 for i in eachindex(x))
+ReactiveKernels.@traceable _fold_bare_nested(W, a, b) =
+    sum(sum(sin(a * i) * W[i, j] for i in axes(W, 1)) * sin(b * j) for j in axes(W, 2))
+_fold_bare_nested_base(W, a, b) =
+    sum(sum(sin(a * i) * W[i, j] for i in axes(W, 1)) * sin(b * j) for j in axes(W, 2))
+# Kept as written: several `for` clauses, a term that assigns, a tuple.
+ReactiveKernels.@traceable _fold_bare_product(n, m) = sum(i * j for i in 1:n, j in 1:m)
+ReactiveKernels.@traceable _fold_bare_assigning(x) = sum((y = x[i]; y * y) for i in eachindex(x))
+ReactiveKernels.@traceable _fold_bare_tuple(t) = sum(2v for v in t)
+
+# A scan step and a plate cell that fold without `init`.
+@kernel authored_scan_bare_fold(xs::Vector{Float64}, w::Vector{Float64}) = begin
+    ys::Vector{Float64} = scan(xs; init = 0.0) do carry, x
+        value = x * sum(w[j] * sin(x * j) for j in eachindex(w))
+        (carry + value, value)
+    end
+    return ys
+end
+
+@kernel authored_plate_bare_fold(xs::Vector{Float64}, w::Vector{Float64}) = begin
+    ys::Vector{Float64} = plate(xs) do x
+        x * sum(w[j] * sin(x * j) for j in eachindex(w))
+    end
+    return ys
+end
+
 # A plain scan sharing a host struct and a host named tuple by `Ref`: under a
 # tracing backend both stay host values inside the retained loop, so the plan
 # helper indexes the struct and `_history_scale` loops over a host bound.

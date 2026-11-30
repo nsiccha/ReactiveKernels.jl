@@ -3483,32 +3483,34 @@ _kernel_range_iterator(iter) =
          iter.args[1].args[end] isa QuoteNode &&
          _symbol_in(iter.args[1].args[end].value, (:OneTo, :eachindex, :axes, :range))))
 
+# A generator reduction written without `init`.
+struct _NoFoldInit end
+
 # The parts `(; term, condition, variable, iterator, init)` of a generator
-# reduction `sum(term for i in iter [if condition]; init = x)`, or `nothing`.
-# Only the `init` form is decomposed: without it the first ACCEPTED element
-# seeds the sum.
-function _kernel_generator_sum_parts(ex)
+# reduction `sum(term for i in iter [if condition] [; init = x])`, or
+# `nothing`. `init` is `_NoFoldInit()` for a fold written without one.
+function _kernel_generator_fold_parts(ex)
     ex isa Expr && ex.head === :call && length(ex.args) >= 2 || return nothing
     callee = ex.args[1]
     callee === :sum || callee == GlobalRef(Base, :sum) || return nothing
     generator = nothing
-    init = nothing
+    init = _NoFoldInit()
     for arg in ex.args[2:end]
         if arg isa Expr && arg.head === :parameters
             for parameter in arg.args
                 if parameter === :init
-                    init === nothing || return nothing
+                    init isa _NoFoldInit || return nothing
                     init = :init
                 elseif parameter isa Expr && parameter.head === :kw &&
                        parameter.args[1] === :init
-                    init === nothing || return nothing
+                    init isa _NoFoldInit || return nothing
                     init = parameter.args[2]
                 else
                     return nothing
                 end
             end
         elseif arg isa Expr && arg.head === :kw && arg.args[1] === :init
-            init === nothing || return nothing
+            init isa _NoFoldInit || return nothing
             init = arg.args[2]
         elseif arg isa Expr && arg.head === :generator && generator === nothing
             generator = arg
@@ -3516,6 +3518,7 @@ function _kernel_generator_sum_parts(ex)
             return nothing
         end
     end
+    # A literal `init = nothing` keeps Base's call, as it always has.
     (generator === nothing || init === nothing) && return nothing
     length(generator.args) == 2 || return nothing
     term, clause = generator.args
@@ -3529,11 +3532,18 @@ function _kernel_generator_sum_parts(ex)
     (; term, condition, variable = clause.args[1], iterator = clause.args[2], init)
 end
 
+# The `init` form only, for the readers that decompose a fold around its seed
+# (`_kernel_reduction_callable`, a cell's footprint walk).
+function _kernel_generator_sum_parts(ex)
+    parts = _kernel_generator_fold_parts(ex)
+    parts === nothing || parts.init isa _NoFoldInit ? nothing : parts
+end
+
 # The NATIVE body of authored source (a recipe, a plate cell, a scan step, a
 # `@traceable` method) with each generator fold over a data-length iterator,
-# `sum(term for i in iter [if condition]; init = x)` with `iter` matching
+# `sum(term for i in iter [if condition] [; init = x])` with `iter` matching
 # `_kernel_native_range_iterator` (`_kernel_range_iterator`, or the same call
-# with a resolved head), spelled as its explicit-accumulator loop:
+# with a resolved head), spelled as its explicit-accumulator loop.  With `init`:
 #
 #     let it = iter, acc = x
 #         for i in it
@@ -3545,22 +3555,49 @@ end
 # That is Base's evaluation of the fold — `sum` with `init` is the left fold
 # `foldl(add_sum, …; init)` on Julia 1.10 through 1.13, evaluating the
 # iterator, then `init`, then per element the condition and the term — so the
-# value is Base's, bitwise.  It exists for Julia 1.10's inference: a Base fold
+# value is Base's, bitwise.  Without `init` the first element seeds the sum
+# through `reduce_first`, as in `Base._foldl_impl`:
+#
+#     let it = iter, first = iterate(it)
+#         if first === nothing
+#             _native_empty_sum(it)
+#         else
+#             let acc = (let i = first[1]; reduce_first(add_sum, term) end)
+#                 for i in Iterators.rest(it, first[2])
+#                     acc = add_sum(acc, term)
+#                 end
+#                 acc
+#             end
+#         end
+#     end
+#
+# With a filter the first ACCEPTED element seeds it, so the accumulator starts
+# unseeded (`_NativeSumUnseeded`, Base's `_InitialValue`) and the loop is the
+# `init` one with `_native_sum_add`.  A generator of its own variable,
+# `sum(i for i in iter)`, is `sum(Generator(identity, iter))`, which is how
+# Julia lowers it.  Over no (accepted) element the fold has no value of its
+# own, and the loop asks Base (`_native_empty_sum`).
+#
+# The loops exist for two reasons.  Julia 1.10's inference: a Base fold
 # inferred while inferring another fold's term (a nested sum, or a sum inside a
 # helper that term calls) re-enters `mapfoldl` with a larger signature, and
 # inference widens that frame to `Any`.  Every element then dispatches
 # dynamically and boxes (a 4 × 4 nested sum: 10 allocations per call), though
 # Julia 1.12 infers the same nest concretely.  The loop has no such
 # frame, so a fold the rewrite reaches never re-enters `mapfoldl`, and a nest
-# keeps at most one Base fold.
+# keeps at most one Base fold.  And a generator is a closure: a recipe whose
+# body holds one is source Julia has to lower itself
+# (`_kernel_source_native_scope`), which a kernel built at run time can only
+# get by evaluating it.  The loop is an ordinary source record.
 #
 # The rewrite keeps to terms and conditions that are plain expressions.  One
 # that assigns, declares, returns, jumps, loops, or holds a macro call keeps
 # Base's `sum`: a `return` or `break` there belongs to the generator's closure,
 # and in the loop it would leave the enclosing method or loop.  So does a fold
 # whose `sum` is not Base's (a local, a port, or a module binding of that
-# name), a fold without `init`, and one over any other iterator: a tuple's
-# fold is Base's unrolled one, which a loop over a heterogeneous tuple is not.
+# name), a generator with several `for` clauses, and a fold over any other
+# iterator: a tuple's fold is Base's unrolled one, which a loop over a
+# heterogeneous tuple is not.
 function _kernel_native_body(ex, mod, names)
     shadowed = _local_symbols!(Set{Symbol}(names), ex)
     _kernel_native_broadcasts(_kernel_native_calls(
@@ -3731,27 +3768,98 @@ function _kernel_base_range_head(head::GlobalRef)
     any(g -> f === g, (Base.:(:), Base.eachindex, Base.axes, Base.range, Base.OneTo))
 end
 
+# A fold without `init` has no value of its own over no elements.  Base decides
+# what happens then, and it depends on the term and on the Julia version:
+# `sum(i for i in 1:0)` is `0` (a generator of its own variable is
+# `Generator(identity, …)`), any other term is an error (a `MethodError` on
+# Julia 1.10, an `ArgumentError` from 1.11).  So the loop asks Base: the same
+# `sum` over the generator Julia would build, with `identity` for a bare
+# variable and otherwise a term that is never called.
+struct _NativeEmptySumTerm end
+(::_NativeEmptySumTerm)(x) =
+    error("internal error: the term of an empty generator sum was evaluated")
+_native_sum_rejects(x) = false
+@noinline function _native_empty_sum(iterator)
+    Base.sum(Base.Generator(_NativeEmptySumTerm(), iterator))
+    error("internal error: Base returned a value for an empty generator sum")
+end
+@noinline _native_empty_filtered_sum(term, iterator) =
+    Base.sum(Base.Generator(term, Base.Iterators.filter(_native_sum_rejects, iterator)))
+
+# The accumulator of a filtered fold without `init` before its first accepted
+# element, as Base's own fold carries its `_InitialValue`.
+struct _NativeSumUnseeded end
+@inline _native_sum_add(::_NativeSumUnseeded, term) = Base.reduce_first(Base.add_sum, term)
+@inline _native_sum_add(accumulator, term) = Base.add_sum(accumulator, term)
+@inline _native_sum_value(::_NativeSumUnseeded, term, iterator) =
+    _native_empty_filtered_sum(term, iterator)
+@inline _native_sum_value(accumulator, term, iterator) = accumulator
+
 function _kernel_native_folds_walk(ex)
     ex isa Expr || return ex
     ex.head in (:quote, :inert, :meta, :macrocall) && return ex
-    parts = _kernel_generator_sum_parts(ex)
+    parts = _kernel_generator_fold_parts(ex)
     if parts !== nothing && _kernel_native_range_iterator(parts.iterator) &&
        !_kernel_fold_term_escapes(parts.term) &&
        (parts.condition === nothing || !_kernel_fold_term_escapes(parts.condition))
         iterator = _kernel_gensym(:native_sum_iterator)
         accumulator = _kernel_gensym(:native_sum)
-        update = Expr(:(=), accumulator, Expr(:call, GlobalRef(Base, :add_sum),
-                                              accumulator,
-                                              _kernel_native_folds_walk(parts.term)))
-        parts.condition === nothing ||
-            (update = Expr(:if, _kernel_native_folds_walk(parts.condition), update))
-        return Expr(:let,
-            Expr(:block,
-                 Expr(:(=), iterator, _kernel_native_folds_walk(parts.iterator)),
-                 Expr(:(=), accumulator, _kernel_native_folds_walk(parts.init))),
-            Expr(:block,
-                 Expr(:for, Expr(:(=), parts.variable, iterator), Expr(:block, update)),
-                 accumulator))
+        source = _kernel_native_folds_walk(parts.iterator)
+        term = _kernel_native_folds_walk(parts.term)
+        condition = parts.condition === nothing ? nothing :
+            _kernel_native_folds_walk(parts.condition)
+        add(seed, term) = Expr(:call, GlobalRef(Base, :add_sum), seed, term)
+        if !(parts.init isa _NoFoldInit)
+            update = Expr(:(=), accumulator, add(accumulator, term))
+            condition === nothing || (update = Expr(:if, condition, update))
+            return Expr(:let,
+                Expr(:block,
+                     Expr(:(=), iterator, source),
+                     Expr(:(=), accumulator, _kernel_native_folds_walk(parts.init))),
+                Expr(:block,
+                     Expr(:for, Expr(:(=), parts.variable, iterator), Expr(:block, update)),
+                     accumulator))
+        elseif condition === nothing && parts.term === parts.variable
+            # `(i for i in iter)` is `Generator(identity, iter)`: no closure.
+            return Expr(:call, GlobalRef(Base, :sum),
+                Expr(:call, GlobalRef(Base, :Generator), GlobalRef(Base, :identity), source))
+        elseif condition === nothing
+            leading = _kernel_gensym(:native_sum_first)
+            seed = Expr(:let, Expr(:(=), parts.variable,
+                                    Expr(:call, GlobalRef(Core, :getfield), leading, 1)),
+                        Expr(:call, GlobalRef(Base, :reduce_first),
+                             GlobalRef(Base, :add_sum), term))
+            rest = Expr(:call, GlobalRef(Base.Iterators, :rest), iterator,
+                        Expr(:call, GlobalRef(Core, :getfield), leading, 2))
+            # The term is written twice (the seed and the loop); the copies
+            # share no syntax node.
+            update = Expr(:(=), accumulator, add(accumulator, _deepcopy_code(term, IdDict())))
+            return Expr(:let,
+                Expr(:block,
+                     Expr(:(=), iterator, source),
+                     Expr(:(=), leading, Expr(:call, GlobalRef(Base, :iterate), iterator))),
+                Expr(:if, Expr(:call, GlobalRef(Core, :(===)), leading, nothing),
+                     Expr(:call, GlobalRef(@__MODULE__, :_native_empty_sum), iterator),
+                     Expr(:let, Expr(:(=), accumulator, seed),
+                          Expr(:block,
+                               Expr(:for, Expr(:(=), parts.variable, rest),
+                                    Expr(:block, update)),
+                               accumulator))))
+        else
+            empty_term = parts.term === parts.variable ? GlobalRef(Base, :identity) :
+                Expr(:call, GlobalRef(@__MODULE__, :_NativeEmptySumTerm))
+            update = Expr(:if, condition, Expr(:(=), accumulator,
+                Expr(:call, GlobalRef(@__MODULE__, :_native_sum_add), accumulator, term)))
+            return Expr(:let,
+                Expr(:block,
+                     Expr(:(=), iterator, source),
+                     Expr(:(=), accumulator,
+                          Expr(:call, GlobalRef(@__MODULE__, :_NativeSumUnseeded)))),
+                Expr(:block,
+                     Expr(:for, Expr(:(=), parts.variable, iterator), Expr(:block, update)),
+                     Expr(:call, GlobalRef(@__MODULE__, :_native_sum_value), accumulator,
+                          empty_term, iterator)))
+        end
     end
     Expr(ex.head, (_kernel_native_folds_walk(arg) for arg in ex.args)...)
 end
@@ -3827,9 +3935,10 @@ end
     @traceable function f(args...) ... end
 
 Define an ordinary method of `f` whose generator folds over a data-length
-iterator, `sum(term for i in iter [if condition]; init = x)` with `iter` an
-`eachindex`, `axes`, `range` or `a:b` call, run as their explicit-accumulator
-loop: Base's value, bitwise, without the `Any` that Julia 1.10 infers for a
+iterator, `sum(term for i in iter [if condition])` with or without `init = x`
+and with `iter` an `eachindex`, `axes`, `range` or `a:b` call, run as their
+explicit-accumulator loop: Base's value, bitwise (and Base's answer for no
+elements), without the `Any` that Julia 1.10 infers for a
 nested Base fold (the compiler page, "Lowering and emitted ABI"). The method's
 source is recorded for source-reading compilers ([`jax_source`](@ref)), and an
 `on_error = :ignore` preparation calls its throw-stripped twin.
