@@ -132,6 +132,10 @@ const _JAX_TIME_Y = [3.1, 1.9, 6.2, 0.2]
 const _JAX_TRIALS = rand(_JAX_RNG, 10:20, _JAX_N)
 const _JAX_SUCCESSES = [rand(_JAX_RNG, 0:n) for n in _JAX_TRIALS]
 const _JAX_HURDLE = [rand(_JAX_RNG) < 0.3 ? 0 : rand(_JAX_RNG, 1:5) for _ in 1:_JAX_N]
+# Trial counts from 0 to 200, so the rows' log rising factorials mix counts
+# in the product range (at most 64) with larger ones, under one `vmap`.
+const _JAX_WIDE_TRIALS = [(37 * i) % 201 for i in 1:_JAX_N]
+const _JAX_WIDE_SUCCESSES = [(13 * i) % (n + 1) for (i, n) in enumerate(_JAX_WIDE_TRIALS)]
 # Per-row evidence bounds, infinite on the rows without one (rkppl-use §9).
 const _JAX_LIMIT = [isodd(i) ? -Inf : 1.0 for i in 1:_JAX_N]
 const _JAX_LOWER = [i % 3 == 0 ? -Inf : -6.0 for i in 1:_JAX_N]
@@ -238,6 +242,11 @@ const _JAX_CASES = (
         a ~ Normal(0, 1); phi ~ Exponential(10.0)
         c .~ BetaBinomial2.(n, logistic.(a .+ 0.3 .* x), phi)
     end))(; x = _JAX_X, n = _JAX_TRIALS) | (; c = _JAX_SUCCESSES),
+    # Counts inside and past the rising factorial's product range.
+    beta_binomial_wide = () -> (@rkppl(begin
+        a ~ Normal(0, 1); phi ~ Exponential(10.0)
+        c .~ BetaBinomial2.(n, logistic.(a .+ 0.3 .* x), phi)
+    end))(; x = _JAX_X, n = _JAX_WIDE_TRIALS) | (; c = _JAX_WIDE_SUCCESSES),
     # Nested lazy branches inside a plate cell.
     hurdle = () -> (@rkppl(begin
         a ~ Normal(0, 1); e ~ Normal(0, 1)
@@ -721,6 +730,20 @@ end
         reference = rk_fd_gradient(query, u)
         @test maximum(abs.(r.grad .- reference) ./ max.(1, abs.(reference))) < 1e-5
     end
+end
+
+# Under `vmap`, a loop to each row's own count would run every row to the
+# largest count of the batch, and each step is a round trip on a GPU. The
+# rising factorial's product is straight-line arithmetic instead (todo
+# 0vemo2h: on one CPU core, a 45,000-row synthetic beta-binomial gradient
+# took 128 ms with the loops and 108 ms without, and eight chains under
+# `vmap` 2.88 s and 0.93 s).
+@testset "jax_source: the log rising factorial runs no loop" begin
+    plan = _JAX_CASES.beta_binomial_wide()
+    text = string(jax_source(build_kernel(plan), plan))
+    defs = [m.match for m in eachmatch(r"^def _logrising\w*\(.*?(?=^\S)"ms, text)]
+    @test any(d -> startswith(d, "def _logrising_product("), defs)
+    @test !any(d -> occursin(r"while_loop|fori_loop|_rk_prefix_fori", d), defs)
 end
 
 # The module does not depend on what the caller imported (snag
