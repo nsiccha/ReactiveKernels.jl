@@ -1,11 +1,16 @@
-Known ordinary-Enzyme boundary discrepancy: owned softplus composition
+Ordinary-Enzyme regression: owned softplus at signed zero
 
 The actual portable source for
     log(upper-lower)-rk_log1pexp(-u)-rk_log1pexp(u)
-matches native Julia values. Ordinary Enzyme21 differentiates it correctly at
-the tested nonzero values but returns +1 at u=+0 (native-primal central
-difference: 0). The test keeps this failure visible and exits nonzero; no
-production derivative substitution or skipped core test is added.
+matched native Julia values before the repair, but ordinary Enzyme21 returned
++1 at u=+0 (the exact derivative and native-primal central difference are 0).
+The Float64 value recipe split its near-zero value into a positive part and
+abs(x), introducing nonsmooth intermediates into a smooth function. The
+shared primitive now uses the sign-specific lazy expressions
+    x > 0 ? x + log1p(exp(-x)) : log1p(exp(x))
+throughout its middle region. Both branches have derivative 1/2 at zero.
+Tail shortcuts, Float64 primal values and the joint value/partial recipe are
+unchanged. No production derivative substitution is added.
 
 Generate from a consumer environment resolving this checkout:
   julia --project=/path/to/env benchmark/cpp_export/softplus_zero.jl \
@@ -22,8 +27,16 @@ Generate from a consumer environment resolving this checkout:
   ./softplus-zero
 
 Run heavy commands through the site's compute-token wrapper where required.
-The generated primal retains the owned numerical graph's ifelse and abs
-operations. This reproducer does not attribute the failure to a particular
-compiler pass or add a handwritten derivative. In particular, adding eager
-ifelse emission support does not itself establish ordinary-AD acceptance of
-this exact-zero transform boundary.
+The test differentiates actual cpp_source output, with no source rewriting,
+handwritten AD rule or activity rule. It checks both signed zeros, nonzero
+middle values and both tails against -tanh(u/2), with central differences as
+a second diagnostic, and preserves the input bytes. The analytic expression
+is a test oracle only. Failure exits nonzero.
+
+The native Julia regression in test/test_shared_softplus.jl differentiates
+_rk_log1pexp_value directly, bypassing the owned callable's generated joint
+adapter. Existing value/joint tests cover the threshold neighbours and a
+40,001-point Float64 grid. Performance can change for scalar inputs near
+zero: the value recipe now selects a sign-specific lazy branch instead of
+the former abs/ifelse decomposition. This fix makes no speed claim; the
+separate vector-loop softplus recipe and the joint recipe are unchanged.

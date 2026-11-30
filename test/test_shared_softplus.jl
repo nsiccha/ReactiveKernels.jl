@@ -73,6 +73,34 @@ end
     end
 end
 
+# Exercise the owned value recipe itself: differentiating rk_log1pexp uses
+# its generated joint adapter and would conceal a nonsmooth primal at zero.
+@testset "ordinary differentiation of the softplus value recipe" begin
+    f = ReactiveKernels._rk_log1pexp_value
+    for x in (-Inf, -1000.0, -745.0, prevfloat(-37.0), -37.0,
+            nextfloat(-37.0), prevfloat(-1.0), -1.0, nextfloat(-1.0),
+            -eps(), prevfloat(0.0), -0.0, 0.0, nextfloat(0.0), eps(),
+            prevfloat(1.0), 1.0, nextfloat(1.0), prevfloat(34.0), 34.0,
+            nextfloat(34.0), 1000.0, Inf)
+        reverse = Enzyme.autodiff(Enzyme.ReverseWithPrimal, Enzyme.Const(f),
+                                  Enzyme.Active, Enzyme.Active(x))
+        dref = setprecision(BigFloat, 512) do
+            Float64(inv(1 + exp(-BigFloat(x))))
+        end
+        @test reverse[2] === rk_log1pexp(x)
+        @test reverse[1][1] ≈ dref rtol = 8eps(Float64)
+        if iszero(x)
+            @test reverse[1][1] === 0.5
+        end
+    end
+    jacobian(x) = -f(-x) - f(x)
+    for x in (-1.0, -eps(), -0.0, 0.0, eps(), 1.0)
+        gradient = Enzyme.autodiff(Enzyme.Reverse, jacobian, Enzyme.Active(x))[1][1]
+        @test gradient ≈ logistic(-x) - logistic(x) atol = 2eps(Float64)
+        iszero(x) && @test iszero(gradient)
+    end
+end
+
 # A summed plate over the owned softplus, over LogExpFunctions' softplus, and a
 # plate that keeps its cells; a broadcast under a dot product.
 @kernel owned_sum(y::Vector{Bool}, eta::Vector{Float64}) = begin
