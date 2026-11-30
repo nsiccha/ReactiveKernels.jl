@@ -322,10 +322,6 @@ end
     @test agrees(rkppl_logjoint(from_wren(model), point), wren_logjoint(model, point))
 end
 
-@wren function refused_term(y)
-    x ~ WD.Normal()
-    @addloglikelihood -abs2(x - y)
-end
 @wren function refused_branch(y, flag)
     x ~ WD.Normal()
     if flag
@@ -435,7 +431,7 @@ end
 end
 
 @testset "statements without an @rkppl counterpart are refused" begin
-    for model in (refused_term(1.0), refused_branch(1.0, true), refused_return(),
+    for model in (refused_branch(1.0, true), refused_return(),
             refused_two_densities(), refused_own_size(zeros(3)), refused_multivariate(),
             refused_integer(), refused_missing([0.1, missing, 0.3]))
         @test_throws TranslationError rkppl_source(model)

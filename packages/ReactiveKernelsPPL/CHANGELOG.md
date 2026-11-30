@@ -105,6 +105,16 @@ raises for an array there. The shorter positional constructors leave it empty.
 Acceptance must establish densities and ordinary native gradients against
 Julia, including changed data shapes, and bounded emitted-body growth. The
 draft's static checks alone do not establish those results.
+Wren's `@addloglikelihood value` translates to a fresh named value scored by
+`LogDensity(identity)`. Its contribution belongs to `likelihood`; the model's
+prior remains separate. Generated names avoid every authored input and
+definition, including later definitions. A derived observation that aliases
+a scalar input validates as a scalar and binds its graph node once.
+
+Observation loops may use data-derived colon endpoints, including `1:N`
+after `N, D = size(X)`. Binding evaluates those endpoints from data, and
+emission retains the runtime range. The observation scores exactly those
+indices, including empty and shifted ranges, with ordinary bounds checks.
 
 ## 0.1.288
 

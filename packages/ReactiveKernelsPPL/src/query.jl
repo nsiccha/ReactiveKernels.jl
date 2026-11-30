@@ -103,8 +103,14 @@ end
 # nothing to read (`_absent_refusal`). Frozen definitions the graph computes
 # are inputs too, at their own nodes: RK computes neither them nor what only
 # they read (`_frozen_graph_names`).
-_query_columns(plan::StructuralPlan) =
-    sort!([k for (k, v) in plan.columns if _supplied(v)])
+function _query_columns(plan::StructuralPlan)
+    # Binding materializes derived observations for validation. An alias
+    # still denotes its source node in the graph, so binding both names
+    # would designate the same port twice. Keep the supplied source once.
+    aliases = Set{Symbol}(d.name for d in plan.derived if d.expr isa Symbol &&
+        haskey(plan.columns, d.expr) && _supplied(plan.columns[d.expr]))
+    return sort!([k for (k, v) in plan.columns if _supplied(v) && k ∉ aliases])
+end
 
 _query_have(plan::StructuralPlan) =
     Tuple(unique((:unconstrained, (_has_integer_parameters(plan) ? (:_ppl_discrete,) : ())...,
