@@ -1,11 +1,13 @@
 LLVM-CBE compiler-compatibility experiment
 Upstream base: a13fcf3b27079f4989902594b7c72f81f75c5357
 
-Apply llvm-cbe-compat.patch to a separate upstream checkout, rebuild its
-llvm-cbe executable, then run:
+Apply llvm-cbe-compat.patch and then llvm-cbe-freeze.patch to a separate
+upstream checkout, rebuild its llvm-cbe executable, then run:
   bash check_cbe_compat.sh /path/to/llvm-cbe NEW_OUTPUT_DIR gcc clang-21 clang-22
-The script regenerates C from cbe_compat.ll; it never rewrites emitted C.
-It also checks that an unsupported freeze instruction reports its function
+The script regenerates C from cbe_compat.ll and cbe_freeze.ll; it never
+rewrites emitted C. It compares the freeze results with LLVM's own code for
+cbe_freeze.ll, built by clang-22 (LLVM_REFERENCE_CLANG names another Clang).
+It also checks that a freeze the exporter cannot lower reports its function
 and instruction in release builds, with a nonzero exit rather than a signal.
 
 Fixes and demonstrated failures:
@@ -24,12 +26,35 @@ Fixes and demonstrated failures:
 - Unsupported LLVM instructions reached llvm_unreachable after a diagnostic
   guarded by NDEBUG, so release builds emitted an unexplained SIGILL. The
   error path now prints the offending instruction and function in all builds
-  and uses report_fatal_error. This is an error-reporting fix: freeze remains
-  unsupported, and the patch does not erase it or change poison/undef behavior.
-  LLVM's ordinary post-AD default<O2> pipeline eliminated the two freezes in
-  the actual RK portable EpiNow2 model and then CBE exported that model. This
-  observed optimization is not a guarantee that every freeze can be removed.
-  LLVM freeze semantics: https://llvm.org/docs/LangRef.html#freeze-instruction
+  and uses report_fatal_error.
+
+freeze (llvm-cbe-freeze.patch, separate so that it also applies to upstream
+without the compatibility patch):
+- Upstream CBE has no lowering for freeze and refuses every module that
+  contains one (upstream issue 175). LLVM's ordinary post-AD default<O2>
+  removed the two freezes of the portable EpiNow2 model, but it cannot remove
+  one whose operand it cannot prove defined: a value loaded from memory, or an
+  argument. The default nonstationary GP gradient keeps seven of those.
+- Semantics, https://llvm.org/docs/LangRef.html#freeze-instruction: a defined
+  operand is returned unchanged. For an undef or poison operand the result is
+  an arbitrary value that every use sees alike, chosen separately for each
+  element of an aggregate or vector.
+- A plain C copy is not a freeze. CBE reads uninitialized memory as it is and
+  leaves an undef PHI input unassigned, and a C compiler keeps such a value
+  indeterminate through copies, so two uses may see two values. The patch
+  copies the operand and then writes every scalar of the result to a volatile
+  object and reads it back once. The compiler must perform that store and
+  that load, and what it loaded is an ordinary value. An integer narrower than
+  its C type is also reduced to its own bits, so a frozen i1 is 0 or 1.
+- The patch deletes no freeze, assumes no operand defined and rewrites no
+  emitted text. ISO C has no freeze of its own: the guarantee rests on the
+  rule that a compiler performs every access to a volatile object.
+- Not lowered, refused with the instruction and function named: a scalable
+  vector, and an integer of 65 to 127 bits. CBE computes those integers
+  wrongly without any freeze (cbe_unsupported_freeze.ll has the reasons).
+- The lowering cannot repair what CBE already turned into undefined C before
+  the freeze, for example a shift by the bit width or more, which is poison
+  in LLVM and undefined in C.
 
 2026-11-30 evidence on x86_64 Linux:
 GCC 15.2, Clang 21.1.8 and Clang 22.1.2, each in C17 and C23 mode, compiled
@@ -38,6 +63,28 @@ A fresh export of the manual EpiNow2 primal and Enzyme derivative also built
 in each combination and passed five independent R oracle cases, repeated
 calls and unchanged-input checks. Those domain-specific artifacts remain in
 scratch/downstream rather than this general compiler experiment.
+
+2026-11-30 freeze evidence on x86_64 Linux, same compilers and standards:
+- check_cbe_compat.sh: cbe_freeze.ll covers i1, i7, i8, i16, i32, i33, i64,
+  i128, float, double, ptr, a nested struct, nested arrays, <4 x i32> and
+  <4 x i1>, each with defined operands, plus undef operands from the heap,
+  the stack, a PHI and a partly written struct. All six builds print exactly
+  what LLVM's own code prints (172 lines), also with -cbe-declare-locals-late
+  and at -O0, -O1 and -O3.
+- Control: the same generated C compiled with -Dvolatile= is a plain copy.
+  Clang 21 and 22 then return 0 where freeze requires 1 for the heap and the
+  stack operand, at -O1 to -O3. GCC 15.2 did not use the undef value there.
+- The unchanged default GP gradient (optimized.ll, SHA-256 917f9fbb...dd37,
+  seven freezes, one of them an Enzyme tape of 589 scalars) exports. Its C
+  (SHA-256 d5aab220...e698) built in all six combinations. Density, gradient,
+  rho and five predictions of the 23 fixtures are bit-identical to LLVM 21's
+  code for the same IR once that IR's fast-math flags are removed. With the
+  flags, which C cannot express, LLVM's gradients differ by at most 32 ulp
+  (relative 6.6e-15); values and predictions stay identical.
+- Cost: within the noise of a loaded shared host, at most about 1.4
+  microseconds per gradient. One gradient of each of the 23 fixtures, best of
+  twelve interleaved rounds: 821 microseconds with the barrier and 790 without
+  it for Clang 22, 1517 and 1617 for GCC.
 
 All generated model C is exporter output without textual postprocessing.
 The isolated build did not replace the parent's existing cbe-build22.

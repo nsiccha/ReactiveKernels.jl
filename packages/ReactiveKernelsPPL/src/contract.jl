@@ -2473,6 +2473,12 @@ Base.show(io::IO, x::_AbsentNumber{T}) where {T} =
 _value_type(v) = typeof(v)
 _value_type(::_AbsentNumber{T}) where {T} = T
 
+# Reading a conditioned scalar must refuse absence before a downstream law
+# dispatches on its concrete numeric type (for example an integer count).
+@inline _conditioned_scalar_value(x) = x
+@inline _conditioned_scalar_value(x::_AbsentNumber) =
+    throw(AbsentObservationError(x.name))
+
 _absent_like(name::Symbol, ::Type{T}, dims::Tuple) where {T} =
     _AbsentArray{T,length(dims)}(name, dims)
 _absent_like(name::Symbol, ::Type{T}, ::Tuple{}) where {T<:Real} = _AbsentNumber{T}(name)
@@ -2565,6 +2571,8 @@ _is_absent_raw_source(plan::StructuralPlan, k::Symbol, v) = v isa _Absent &&
 function _absent_conditioned_value(plan::StructuralPlan, name::Symbol)
     for p in plan.parameters
         p.name === name || continue
+        previous = get(plan.columns, _conditioned_input(name), nothing)
+        previous isa Real && return _absent_like(name, _value_type(previous), ())
         return _absent_like(name, p.family in (:binomial, :poisson, :bernoulli, :categorical, :discrete_uniform) ?
             Int : Float64, ())
     end

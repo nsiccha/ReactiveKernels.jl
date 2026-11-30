@@ -44,11 +44,6 @@ equally to data, definitions and sampled values, including per-level priors.
 Use an indexed numerical argument for one draw, or explicitly broadcast the
 constructor and `.~` for an array of draws.
 
-## 0.1.289
-
-Draft release entry: the changes below await executable validation and have
-not landed.
-
 Scalar distribution constructors retain Julia broadcasting semantics on
 declared arrays, observations and defined values. `D(args...)` constructs one
 distribution; `D.(args...)` broadcasts that constructor. A dotted scalar
@@ -160,6 +155,11 @@ slices; a singleton mean slice broadcasts over multiple slices.
 Explicit joint rows track every outcome column when binding a prediction
 design. Prior and mean queries work with omitted outcomes; a query that
 reads an omitted outcome refuses it by name.
+Generated array inputs preserve element type and rank without requiring
+dense storage, so views and absent-array placeholders satisfy the signature.
+Real scalar inputs admit their represented type or its matching absence
+marker. Reading an omitted conditioned scalar raises `AbsentObservationError`;
+unused raw queries keep working, including for integer observations.
 
 **Breaking:** `Categorical.(p)` no longer silently treats a vector of scalar
 probabilities as one categorical law. It calls the constructor on each
@@ -171,6 +171,25 @@ array itself implements a whole-event sampling law.
 
 The bracketed joint-response compatibility form remains until its consumers
 adopt explicit row syntax.
+
+## 0.1.289
+
+A `@scan` seed or step takes keyword arguments as Julia does. A keyword's
+name is not a model value, and the value it passes reads whatever the
+statement may read: `sum(a[s] * w[t - s] for s in 1:(t - 1); init = 0.0)`,
+`f(x, name = v)` and the shorthand `f(x; name)`, which passes the value of
+that name. That holds for assigned seeds, deterministic and sampled steps, a
+centered step, an innovation's arguments and an observed carried array.
+
+Before, a top-level `@scan` read the keyword's name as a value. For a fold
+written with `init`, the form a fold over a possibly empty range needs,
+`build_kernel` threw ``ContractValidationError: … step leaf `init` is not a
+scalar parameter or definition or supplied data value`` (`seed leaf` in a
+seed, `unknown captured value` in a centered step). With a step local of the
+keyword's name the model built, passed the keyword under the local's internal
+name and failed at evaluation with a `MethodError`. The front end also refused
+a carried array, and a step local defined further down, that shares a
+keyword's name. A `@scan` in a `@plate` cell already took keywords.
 
 ## 0.1.288
 

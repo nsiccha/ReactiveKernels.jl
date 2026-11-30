@@ -189,6 +189,7 @@ const _PPL_TEST_FILES = (
     "test_external_sampling.jl",
     "test_vector_broadcast.jl",
     "test_vector_broadcast_ad.jl",
+    "test_data_argument_storage.jl",
     "test_external_geometry_derivatives.jl",
     "test_dirichlet_multinomial_adapter.jl",
     "test_dirichlet_multinomial_graph.jl",

@@ -1,0 +1,145 @@
+diff --git a/lib/Target/CBackend/CBackend.cpp b/lib/Target/CBackend/CBackend.cpp
+index 1a747cd..80f874c 100644
+--- a/lib/Target/CBackend/CBackend.cpp
++++ b/lib/Target/CBackend/CBackend.cpp
+@@ -200,7 +200,8 @@ bool CWriter::isInlinableInst(Instruction &I) const {
+   // emit it inline where it would go.
+   if (isEmptyType(I.getType()) || !I.hasOneUse() || I.isTerminator() ||
+       isa<CallInst>(I) || isa<PHINode>(I) || isa<LoadInst>(I) ||
+-      isa<VAArgInst>(I) || isa<InsertElementInst>(I) || isa<InsertValueInst>(I))
++      isa<VAArgInst>(I) || isa<InsertElementInst>(I) ||
++      isa<InsertValueInst>(I) || isa<FreezeInst>(I))
+     // Don't inline a load across a store or other bad things!
+     return false;
+ 
+@@ -3906,6 +3907,11 @@ void CWriter::printBasicBlock(BasicBlock *BB) {
+           << "\n";
+       LastAnnotatedSourceLine = Loc->getLine();
+     }
++    if (FreezeInst *FI = dyn_cast<FreezeInst>(&*II)) {
++      // freeze is a statement sequence that prints its own destination.
++      visitFreezeInst(*FI);
++      continue;
++    }
+     if (!isInlinableInst(*II) && !isDirectAlloca(&*II)) {
+       Out << "  ";
+       if (!isEmptyType(II->getType()) && !isInlineAsm(*II)) {
+@@ -5807,6 +5813,104 @@ void CWriter::visitShuffleVectorInst(ShuffleVectorInst &SVI) {
+   Out << ")";
+ }
+ 
++// freeze returns its operand when that is a well defined value. For an undef or
++// poison operand it returns an arbitrary value that every use observes alike,
++// and it does so separately for each element of an aggregate or vector.
++//
++// A plain C copy does not provide that. CBE leaves an undef PHI input
++// unassigned and reads uninitialized memory as it is, and a C compiler keeps
++// such a value indeterminate through copies: each use may see another value.
++// So every scalar is written to a volatile object and read back once. The
++// compiler has to perform that store and that load, and the value it loaded is
++// an ordinary value from then on. A valid operand passes through unchanged.
++//
++// An integer narrower than its C type is also reduced to its own bits: the
++// arbitrary value of an i1 is 0 or 1, not any byte.
++void CWriter::visitFreezeInst(FreezeInst &I) {
++  CurInstr = &I;
++
++  Type *Ty = I.getType();
++  if (isEmptyType(Ty))
++    return;
++
++  std::string Name = GetValueName(&I);
++  Out << "  ";
++  if (canDeclareLocalLate(I))
++    printTypeName(Out, Ty, false) << ' ';
++  Out << Name << " = ";
++  writeOperand(I.getOperand(0), ContextCasted);
++  Out << ";   /* freeze */\n";
++  printFreezeBarrier(Ty, Name, 1);
++}
++
++void CWriter::printFreezeBarrier(Type *Ty, const std::string &LValue,
++                                 unsigned Depth) {
++  if (isEmptyType(Ty))
++    return;
++
++  std::string Indent(2 * Depth, ' ');
++
++  if (StructType *STy = dyn_cast<StructType>(Ty)) {
++    for (unsigned i = 0, e = STy->getNumElements(); i != e; ++i)
++      printFreezeBarrier(STy->getElementType(i),
++                         LValue + ".field" + utostr(i), Depth);
++    return;
++  }
++
++  if (Ty->isArrayTy() || Ty->isVectorTy()) {
++    Type *EltTy;
++    uint64_t NumElts;
++    const char *Member;
++    if (ArrayType *ATy = dyn_cast<ArrayType>(Ty)) {
++      EltTy = ATy->getElementType();
++      NumElts = ATy->getNumElements();
++      Member = ".array[";
++    } else {
++      FixedVectorType *VTy = dyn_cast<FixedVectorType>(Ty);
++      if (!VTy)
++        errorWithMessage("freeze of a scalable vector is not supported");
++      EltTy = VTy->getElementType();
++      NumElts = VTy->getNumElements();
++      Member = ".vector[";
++    }
++    std::string Index = "llvm_cbe_freeze_i" + utostr(Depth);
++    Out << Indent << "{ uint64_t " << Index << "; for (" << Index << " = 0; "
++        << Index << " < UINT64_C(" << NumElts << "); ++" << Index << ") {\n";
++    printFreezeBarrier(EltTy, LValue + Member + Index + "]", Depth + 1);
++    Out << Indent << "} }\n";
++    return;
++  }
++
++  if (!Ty->isIntegerTy() && !Ty->isFloatingPointTy() && !Ty->isPointerTy())
++    errorWithMessage("freeze of this type is not supported");
++
++  // Bits of the C type that are not bits of the LLVM integer type.
++  uint64_t Mask = 0;
++  if (IntegerType *ITy = dyn_cast<IntegerType>(Ty)) {
++    unsigned NumBits = ITy->getBitWidth();
++    if (NumBits > 64 && NumBits != 128)
++      errorWithMessage(
++          "freeze of an integer wider than 64 bits other than i128 is not "
++          "supported");
++    if (NumBits > 64)
++      headerUseInt128();
++    if (NumBits < 64 && NumBits != 8 && NumBits != 16 && NumBits != 32)
++      Mask = maskTrailingOnes<uint64_t>(NumBits);
++  }
++
++  Out << Indent << "{ ";
++  printTypeName(Out, Ty, false) << " volatile llvm_cbe_frozen = " << LValue
++                                << "; " << LValue << " = ";
++  if (Mask) {
++    Out << "(";
++    printTypeName(Out, Ty, false) << ")(llvm_cbe_frozen & UINT64_C(" << Mask
++                                  << "))";
++  } else {
++    Out << "llvm_cbe_frozen";
++  }
++  Out << "; }\n";
++}
++
+ void CWriter::visitInsertValueInst(InsertValueInst &IVI) {
+   CurInstr = &IVI;
+ 
+diff --git a/lib/Target/CBackend/CBackend.h b/lib/Target/CBackend/CBackend.h
+index 2468501..a5ed3b3 100644
+--- a/lib/Target/CBackend/CBackend.h
++++ b/lib/Target/CBackend/CBackend.h
+@@ -325,6 +325,9 @@ private:
+   void visitInsertValueInst(InsertValueInst &I);
+   void visitExtractValueInst(ExtractValueInst &I);
+ 
++  void visitFreezeInst(FreezeInst &I);
++  void printFreezeBarrier(Type *Ty, const std::string &LValue, unsigned Depth);
++
+   void visitInstruction(Instruction &I) {
+     CurInstr = &I;
+     errorWithMessage("unsupported LLVM instruction");

@@ -1,8 +1,11 @@
-; This instruction must produce a useful export error until CBE supports its
-; poison/undef semantics. Substituting the load directly is not equivalent.
-define i32 @unsupported_freeze(ptr %p) {
+; The exporter must refuse this freeze with a useful error. An i100 lives in a
+; 128-bit C integer, so its frozen value would have to be reduced to 100 bits,
+; and CBE does not compute integers of 65 to 127 bits correctly to begin with.
+; Supported freeze operands are covered by cbe_freeze.ll.
+define void @unsupported_freeze(ptr %out, ptr %in) {
 entry:
-  %value = load i32, ptr %p
-  %stable = freeze i32 %value
-  ret i32 %stable
+  %value = load i100, ptr %in
+  %stable = freeze i100 %value
+  store i100 %stable, ptr %out
+  ret void
 }
