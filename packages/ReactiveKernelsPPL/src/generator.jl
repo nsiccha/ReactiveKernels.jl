@@ -1072,7 +1072,10 @@ end
 function _conditioned_value_statements(plan)
     stmts = Expr[]
     for name in sort!(collect(_conditioned_inputs(plan)))
-        push!(stmts, :($name = $(_conditioned_input(name))))
+        input = _conditioned_input(name)
+        value = any(p -> p.name === name, plan.parameters) ?
+            Expr(:call, GlobalRef(@__MODULE__, :_conditioned_scalar_value), input) : input
+        push!(stmts, :($name = $value))
         for p in plan.array_parameters
             p.name === name || continue
             nd = length(_array_dims(plan, p))
@@ -1226,7 +1229,12 @@ _ordered_columns(plan::StructuralPlan) =
 _data_arg(name::Symbol, ::AbstractVector{T}) where {T} = Expr(:(::), name, AbstractVector{T})
 _data_arg(name::Symbol, ::AbstractMatrix{T}) where {T} = Expr(:(::), name, AbstractMatrix{T})
 _data_arg(name::Symbol, v::Number) = Expr(:(::), name, typeof(v))
-_data_arg(name::Symbol, v::_AbsentNumber) = Expr(:(::), name, _value_type(v))
+# An omitted scalar carries its value type without containing a value. Both
+# bindings must produce the same program, while a read still refuses absence.
+_data_arg(name::Symbol, ::T) where {T<:Real} =
+    Expr(:(::), name, Union{T,_AbsentNumber{T}})
+_data_arg(name::Symbol, ::_AbsentNumber{T}) where {T} =
+    Expr(:(::), name, Union{T,_AbsentNumber{T}})
 _data_arg(name::Symbol, ::AbstractArray{T,N}) where {T,N} = Expr(:(::), name, AbstractArray{T,N})
 
 # Dedicated eval scope for generated models. The `using` lines resolve via

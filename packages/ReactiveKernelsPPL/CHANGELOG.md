@@ -36,6 +36,9 @@ design. Prior and mean queries work with omitted outcomes; a query that
 reads an omitted outcome refuses it by name.
 Generated array inputs preserve element type and rank without requiring
 dense storage, so views and absent-array placeholders satisfy the signature.
+Real scalar inputs admit their represented type or its matching absence
+marker. Reading an omitted conditioned scalar raises `AbsentObservationError`;
+unused raw queries keep working, including for integer observations.
 
 **Breaking:** `Categorical.(p)` no longer silently treats a vector of scalar
 probabilities as one categorical law. It calls the constructor on each

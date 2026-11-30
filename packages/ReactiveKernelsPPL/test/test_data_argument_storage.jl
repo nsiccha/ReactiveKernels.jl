@@ -1,5 +1,6 @@
 module DataArgumentStorageChecks
 using Test, ReactiveKernels, ReactiveKernelsPPL
+import Distributions as D
 
 storage_logdensity(y, a) = -sum(abs2, y .- a)
 
@@ -19,6 +20,40 @@ storage_logdensity(y, a) = -sum(abs2, y .- a)
         query = ReactiveKernels.prepare(built.spec; have=(:unconstrained, :y),
             want=(:likelihood,), bound=(;y))
         @test Base.invokelatest(query, u) ≈ expected
+    end
+end
+
+@testset "raw cuts accept absent scalar observations" begin
+    for (rhs, y) in ((:(Normal(a, 1)), 0.4), (:(Normal(a, 1)), 0.4f0),
+            (:(Binomial(5, 0.4)), 2), (:(Binomial(5, 0.4)), Int16(2)))
+        @testset "$(typeof(y))" begin
+            src = quote
+                a ~ Normal(0, 1)
+                y ~ $rhs
+            end
+            fit = bind_data(lower_rkppl(src, (;y); conditioned=(:y,),
+                mod=@__MODULE__), (;y))
+            built, u = build_kernel(fit), [0.3]
+            law = y isa Integer ? D.Binomial(5, 0.4) : D.Normal(only(u), 1)
+            @test Base.invokelatest(prepare_query(built, fit, :likelihood), u) ≈
+                D.logpdf(law, y)
+            design = bind_data(fit, NamedTuple())
+            @test build_kernel(design).program == built.program
+            @test Base.invokelatest(prepare_query(built, design, :prior), u) ≈
+                D.logpdf(D.Normal(), only(u))
+            names = Tuple(sort!(collect(keys(design.columns))))
+            bound = NamedTuple{names}(Tuple(design.columns[k] for k in names))
+            query = ReactiveKernels.prepare(built.spec;
+                have=(:unconstrained, names...), want=(:a,), bound)
+            @test Base.invokelatest(query, u) ≈ only(u)
+            other = y isa Integer ? Float64(y) : Int(round(y))
+            @test_throws MethodError ReactiveKernels.prepare(built.spec;
+                have=(:unconstrained, names...), want=(:a,),
+                bound=NamedTuple{names}((other,)))
+            @test_throws ReactiveKernelsPPL.AbsentObservationError Base.invokelatest(
+                ReactiveKernels.prepare(built.spec; have=(:unconstrained, names...),
+                    want=(:likelihood,), bound), u)
+        end
     end
 end
 end

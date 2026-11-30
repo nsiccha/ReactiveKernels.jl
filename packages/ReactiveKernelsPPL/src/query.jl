@@ -450,7 +450,11 @@ function _absent_typed_as(plan::StructuralPlan, program::Expr)
         elseif v isa _AbsentArray && T <: AbstractArray && ndims(T) == ndims(v)
             columns[k] = _AbsentArray{eltype(T),ndims(v)}(v.name, v.dims)
         elseif v isa _AbsentNumber && T <: Real
-            columns[k] = _AbsentNumber{T}(v.name)
+            # A generated scalar signature admits its represented value or
+            # that value's absence marker; retain the marker's concrete type.
+            marker = typeintersect(T, _AbsentNumber)
+            columns[k] = marker !== Union{} && isconcretetype(marker) ?
+                marker(v.name) : _AbsentNumber{T}(v.name)
         end
     end
     return _with(plan; columns)
