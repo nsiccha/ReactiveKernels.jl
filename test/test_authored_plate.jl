@@ -1144,9 +1144,9 @@ end
     # never has (the only codegen difference; reported to slow the primal under
     # concurrent load, but NOT reproducible under controlled conditions —
     # structural cleanup, not a proven speedup). These lock BOTH halves of it:
-    # the redundant checks are ELIDED over typed/bound array ports, and the
-    # axis-domain guards are PRESERVED (an axis-less producer sub-plate must still
-    # be rejected, never silently borrow a sibling's axis).
+    # the redundant checks are ELIDED over typed/bound array ports, and
+    # each producer keeps its own domain, including Julia's valid zero-axis
+    # domain, instead of silently borrowing a sibling's axis.
 
     # POSITIVE — check elision + value: a typed fused chain lowers to the SAME
     # number of axis checks as the equivalent single plate, and the same value.
@@ -1180,12 +1180,8 @@ end
     @test axis_checks(ch) == axis_checks(op)   # redundant per-sub-plate checks elided
     @test axis_checks(ch) == 1
 
-    # NEGATIVE — an axis-less producer sub-plate in a fused chain must STILL be
-    # rejected (it has no batched axis of its own). The reviewed regression let an
-    # EMPTY-filtered axis-check group be skipped, so the producer silently borrowed
-    # the consumer's axis and returned a wrong value instead of throwing. These
-    # match the pre-fusion / single-plate rejection (a zero-operand
-    # `combine_axes()` — currently a `MethodError`).
+    # A scalar or Ref producer evaluates its one zero-axis cell, then the next
+    # plate broadcasts that returned value over its own vector domain.
     @kernel _ce_scalar_producer(s::Float64, y::Vector{Float64}) = begin
         producer = plate(s) do si
             si * 2.0
@@ -1196,7 +1192,7 @@ end
         total::Float64 = sum(pointwise)
     end
     ksp = prepare(_ce_scalar_producer)
-    @test_throws MethodError ksp(2.0, y)
+    @test ksp(2.0, y) ≈ sum(y .+ ((si -> si * 2.0).(2.0)))
 
     @kernel _ce_ref_producer(a::Float64, y::Vector{Float64}) = begin
         producer = plate(Ref(a)) do ra
@@ -1208,7 +1204,7 @@ end
         total::Float64 = sum(pointwise)
     end
     krp = prepare(_ce_ref_producer)
-    @test_throws MethodError krp(2.0, y)
+    @test krp(2.0, y) ≈ sum(y .+ ((ra -> ra * 2.0).(Ref(2.0))))
 end
 
 @testset "authored plate block: automatic caller-scalar threading" begin
@@ -1584,12 +1580,36 @@ end
 end
 _emitted_count(kernel, literal) =
     count(_ -> true, eachmatch(literal, string(code_expr(kernel))))
-# How often the body calls the callable `f` through its table position (a
-# plate's type seed reads the position too, without calling it).
+# Count actual call sites, following callable-table entries passed as a plate
+# program's formal arguments. Type-seed references are not calls to `f`.
 function _callable_mentions(kernel, f)
-    i = findfirst(op -> op === f, kernel.callables)
-    i === nothing && return 0
-    count(_ -> true, eachmatch(Regex("\\(__callables__\\[$i\\]\\)\\("), string(code_expr(kernel))))
+    function matches(node, aliases)
+        node === f && return true
+        node isa Symbol && return node in aliases
+        node isa GlobalRef && return getfield(node.mod, node.name) === f
+        node isa QuoteNode && return node.value === f
+        node isa Expr && node.head === :ref && length(node.args) == 2 || return false
+        node.args[1] === :__callables__ || return false
+        index = node.args[2]
+        index isa Int && 1 <= index <= length(kernel.callables) &&
+            kernel.callables[index] === f
+    end
+    function visits(node, aliases = Set{Symbol}())
+        node isa Expr && node.head !== :quote || return 0
+        if node.head === :call && first(node.args) isa ReactiveKernels._PlateProgram
+            program = first(node.args).ast
+            formals = program.args[1].args
+            actuals = node.args[2:end]
+            bindings = Set{Symbol}(
+                formal for (formal, actual) in zip(formals, actuals)
+                if matches(actual, aliases))
+            return visits(program.args[2], bindings) +
+                sum(arg -> visits(arg, aliases), actuals; init = 0)
+        end
+        own = node.head === :call && matches(first(node.args), aliases) ? 1 : 0
+        own + sum(arg -> visits(arg, aliases), node.args; init = 0)
+    end
+    visits(code_expr(kernel))
 end
 
 @testset "authored plate native: each cell recipe is emitted once" begin
@@ -1691,9 +1711,17 @@ _lowered_body(kernel) = [replace(line, r"#\d+" => "#", r"#op\d+" => "#op",
         @test _emitted_count(kernel, r"0\.75") == 1
         @test kernel(0.5) == typed(collect(Float64, xs), 0.5)
     end
-    # Identical to the declared-type lowering, line for line.
+    # The live declared port checks its source type; the bound untyped port
+    # has no such contract. Every line after that boundary check is identical.
+    typed_check = first(code_expr(typed).args[2].args)
+    @test typed_check isa Expr && typed_check.head === :call &&
+          typed_check.args[1] === GlobalRef(ReactiveKernels, :_input_check) &&
+          typed_check.args[2] isa QuoteNode &&
+          typed_check.args[2].value isa ReactiveKernels._AuthoredInputCheck{Vector{Float64},:xs} &&
+          typed_check.args[3] === :xs
+    @test_throws MethodError typed(1:4, 0.5)
     @test _lowered_body(prepare(_emitted_once_untyped; bound = (; xs = collect(1.0:4.0)))) ==
-          _lowered_body(typed)
+          _lowered_body(typed)[2:end]
     # A live untyped domain keeps its runtime guard.
     @test !_unguarded(prepare(_emitted_once_untyped))
 
