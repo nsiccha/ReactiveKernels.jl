@@ -6753,11 +6753,13 @@ function _validate_cell_broadcast_data(plan::StructuralPlan, r::LikelihoodSpec)
     indices = r.range isa Expr ? _response_range_indices(plan, r) : nothing
     y = indices === nothing ? plan.columns[r.response] : _selected_response_column(plan, r)
     present = _response_observed_mask(plan, r)
-    perindex = plan.cell_broadcasts[r.response]
+    isempty(y) && return nothing
+    present !== nothing && !any(present) && return nothing
+    outer_columns, perindex = _cell_validation_columns(plan, r)
     for position in eachindex(y)
         present === nothing || present[position] || continue
         row = indices === nothing ? position : indices[position]
-        columns = copy(plan.columns)
+        columns = copy(outer_columns)
         for name in perindex
             name === r.response && continue
             haskey(columns, name) || continue # query-dependent cell value
@@ -6798,6 +6800,46 @@ function _validate_cell_broadcast_data(plan::StructuralPlan, r::LikelihoodSpec)
         end
     end
     return nothing
+end
+
+# Resolve fixed per-index producers before narrowing any input to one cell.
+# Their retained plate reads the original iterator and shared values; running
+# it in the narrowed scope would confuse outer positions with inner entries.
+# The usual definition evaluator retains missing-observation guards and caches
+# each producer once. Query-dependent producers keep their runtime checks.
+function _cell_validation_columns(plan::StructuralPlan, r::LikelihoodSpec)
+    columns = copy(plan.columns)
+    perindex = Set(plan.cell_broadcasts[r.response])
+    exprs, vector_defs = _definition_exprs(plan)
+    for name in plan.cell_broadcasts[r.response]
+        p = findfirst(p -> p.name === name, plan.predictors)
+        p === nothing && continue
+        terms = plan.predictors[p].terms
+        length(terms) == 1 && only(terms).kind === OffsetTerm || continue
+        source = only(only(terms).columns)
+        # Location extraction may name a predictor over the selected producer
+        # instead of leaving the producer's own name in the cell metadata.
+        _selected_plate_indices(get(exprs, source, nothing)) === nothing ||
+            push!(perindex, source)
+    end
+    names = _all_name_set(plan)
+    absent = _absent_definition_sources(plan, columns)
+    lookup = _definition_lookup(plan, columns, exprs, vector_defs)
+    for name in perindex
+        name === r.response && continue
+        haskey(columns, name) && continue
+        haskey(exprs, name) || continue
+        _reads_data_only(plan, name, names, Set{Symbol}()) || continue
+        haskey(absent, name) && !_holds_bound_value(plan, columns, name) && continue
+        columns[name] = try
+            lookup(name)
+        catch e
+            e isa ContractValidationError && rethrow()
+            _fail(r.label, "cell argument $(_slot_value_label(plan, name)) failed in Julia: " *
+                sprint(showerror, e))
+        end
+    end
+    return columns, perindex
 end
 
 _cell_validation_value(value) = value
