@@ -3,6 +3,31 @@ using Test, LinearAlgebra, Distributions, ReactiveKernels, ReactiveKernelsPPL
 import DifferentiationInterface as DI
 import Enzyme
 
+mutable struct CountingDefinitions
+    entries::Dict{Symbol,Any}
+    reads::Int
+end
+Base.haskey(d::CountingDefinitions, s) = haskey(d.entries, s)
+Base.getindex(d::CountingDefinitions, s) = (d.reads += 1; d.entries[s])
+
+@testset "shared affine definitions are classified once per data analysis" begin
+    entries = Dict{Symbol,Any}(:a0 => :input, :b0 => :input)
+    for i in 1:24
+        a, b = Symbol(:a, i-1), Symbol(:b, i-1)
+        entries[Symbol(:a, i)] = :($a + $b)
+        entries[Symbol(:b, i)] = :($a - $b)
+    end
+    defs = CountingDefinitions(entries, 0)
+    @test ReactiveKernelsPPL._data_only(:(a24 + b24), Set([:input]), defs)
+    @test defs.reads == length(entries)
+    # A new data environment must not reuse the previous classification.
+    @test !ReactiveKernelsPPL._data_only(:(a24 + b24), Set{Symbol}(), defs)
+    @test !ReactiveKernelsPPL._data_only(:(a24 + parameter), Set([:input]), defs)
+    cycles = Dict{Symbol,Any}(:a => :b, :b => :a)
+    @test !ReactiveKernelsPPL._data_only(:a, Set{Symbol}(), cycles)
+    @test ReactiveKernelsPPL._data_only(:a, Set([:b]), cycles)
+end
+
 const MODEL = @rkppl begin
     shift ~ Normal(0, 1)
     @scan begin

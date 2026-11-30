@@ -23,6 +23,8 @@ to scalar Normal constructors in 0.1.291. Centred recurrences, coupled states,
 dependent seeds and grouped scans again retain their affine transition. The
 integrated transition still checks the resulting constant and coefficients;
 array-valued arguments and genuinely nonlinear state dependence remain refused.
+Data-dependency classification visits each shared definition once per analysis,
+avoiding repeated traversal when a coupled filter expands its affine graph.
 
 ## 0.1.291
 
