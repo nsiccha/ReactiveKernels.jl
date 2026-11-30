@@ -23,6 +23,11 @@ concrete operand types, including unused formals and produced child arguments.
 Compatible declarations no longer block emission after the native declaration
 checks added in 0.1.443. Mismatches are refused without conversion; arbitrary
 shape-check callbacks remain unsupported.
+Source-local declarations convert assigned values as Julia does, including
+typed `let` and loop bindings. Lexical shadowing, assignment-expression values,
+and conversion errors retain their source semantics. A local that is not
+definitely bound in the emitted scope, or is declared in a `while` condition,
+is still refused rather than read from uninitialized C++ storage.
 Primal cuts of owned derivative graphs retain their local declarations and
 argument checks without losing the single-recipe inlining hint. The shared
 softplus and log-rising-factorial graphs accept

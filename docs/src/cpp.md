@@ -43,6 +43,10 @@ and operation types; `types=` does not override an authored declaration.
 A mismatching type raises `CppEmissionError` rather than inserting a conversion.
 Runtime-failing authored type checks and arbitrary `input_check!` callbacks
 are not translated yet.
+Typed local assignments perform the declared conversion. `let` and loop-local
+bindings keep their scopes; an assignment expression returns its original right
+hand side. Locals bound only inside separate statement branches, and declarations
+in a `while` condition, remain unsupported.
 
 ## Call the compiled function
 

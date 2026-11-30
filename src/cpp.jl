@@ -21,9 +21,10 @@ mutable struct _CppContext
     taken::Set{String}
     stack::Vector{String}
     returns::Vector{Any}
+    declarations::Dict{Symbol,Any}
 end
 _CppContext(mod::Module = Main) = _CppContext(Dict{Symbol,Any}(), mod, nothing,
-    String[], Set{String}(), String[], Any[])
+    String[], Set{String}(), String[], Any[], Dict{Symbol,Any}())
 
 _cpp_error(ctx, parts...) = throw(CppEmissionError(string(parts...) *
     (isempty(ctx.stack) ? "" : " (in " * join(reverse(ctx.stack), ", called from ") * ")")))
@@ -77,6 +78,7 @@ function _cpp_literal(ctx, x)
 end
 function _cpp_lookup(ctx, x::Symbol)
     haskey(ctx.locals, x) && return ctx.locals[x]
+    haskey(ctx.declarations, x) && _cpp_error(ctx, "local `$x` is read before assignment")
     if ctx.captures !== nothing && hasproperty(ctx.captures, x)
         value = getproperty(ctx.captures, x)
         value isa Union{Number,AbstractArray} && _cpp_error(ctx,
@@ -95,11 +97,13 @@ _cpp_value(ctx, x) = _cpp_error(ctx, "a compile-time value `$x` reached a numeri
 _cpp_code(ctx, x) = _cpp_value(ctx, x).code
 
 function _cpp_subcontext(ctx; mod = ctx.source_module, captures = ctx.captures,
-                         locals = copy(ctx.locals))
+                         locals = nothing)
+    declarations = locals === nothing ? copy(ctx.declarations) : Dict{Symbol,Any}()
+    locals === nothing && (locals = copy(ctx.locals))
     locals[_CPP_MODE_KEY] = get(ctx.locals, _CPP_MODE_KEY, :exceptions)
-    _CppContext(locals, mod, captures, String[], ctx.taken, ctx.stack, Any[])
+    _CppContext(locals, mod, captures, String[], ctx.taken, ctx.stack, Any[], declarations)
 end
-function _cpp_lambda(ctx, body; locals = copy(ctx.locals), mod = ctx.source_module,
+function _cpp_lambda(ctx, body; locals = nothing, mod = ctx.source_module,
                      captures = ctx.captures, arguments = Symbol[])
     child = _cpp_subcontext(ctx; locals, mod, captures)
     for name in arguments
@@ -140,8 +144,13 @@ function _cpp_assign!(ctx, lhs, value)
     if lhs isa Expr && lhs.head === :(::)
         T = _cpp_expr(ctx, lhs.args[2])
         T isa Type || _cpp_error(ctx, "local type annotation must resolve to a type")
-        value.T <: T || (value = _cpp_call(ctx, T, Any[value]))
         lhs = lhs.args[1]
+        lhs isa Symbol || _cpp_error(ctx, "typed local target must be a name")
+        _cpp_declare!(ctx, lhs, T)
+    end
+    if lhs isa Symbol && haskey(ctx.declarations, lhs)
+        T = ctx.declarations[lhs]
+        value.T <: T || (value = _cpp_call(ctx, T, Any[value]))
     end
     if !_cpp_is_portable(ctx) && lhs isa Symbol && value.owned && value.T <: AbstractArray &&
            any(pair -> first(pair) != lhs && last(pair) isa _CppValue &&
@@ -170,7 +179,67 @@ function _cpp_assign!(ctx, lhs, value)
     end
     _cpp_error(ctx, "unsupported assignment target `$lhs`")
 end
+function _cpp_declare!(ctx, name::Symbol, T)
+    if haskey(ctx.declarations, name)
+        T === Any && return nothing
+        ctx.declarations[name] in (Any, T) || _cpp_error(ctx, "conflicting local declarations for `$name`")
+    end
+    ctx.declarations[name] = T
+    nothing
+end
+function _cpp_local_names(body)
+    names = Symbol[]
+    function visit(ex)
+        ex isa Symbol && (push!(names, ex); return)
+        ex isa Expr || return
+        if ex.head in (:(::), :(=))
+            visit(ex.args[1])
+        elseif ex.head === :tuple
+            foreach(visit, ex.args)
+        end
+    end
+    visit(body)
+    names
+end
+function _cpp_shadow_locals!(ctx, body; keep = Set{Symbol}())
+    body isa Expr || return
+    body.head in (:let, :for, :while, :function, :(->), :quote, :generator, :comprehension) && return
+    if body.head === :local
+        for declaration in body.args, name in _cpp_local_names(declaration)
+            name in keep && continue
+            delete!(ctx.locals, name)
+            delete!(ctx.declarations, name)
+        end
+    end
+    foreach(x -> _cpp_shadow_locals!(ctx, x; keep), body.args)
+    nothing
+end
+function _cpp_local_declaration!(ctx, declaration)
+    if declaration isa Symbol
+        _cpp_declare!(ctx, declaration, Any)
+    elseif declaration isa Expr && declaration.head === :(::) && declaration.args[1] isa Symbol
+        T = _cpp_expr(ctx, declaration.args[2])
+        T isa Type || _cpp_error(ctx, "local type annotation must resolve to a type")
+        _cpp_declare!(ctx, declaration.args[1], T)
+    elseif declaration isa Expr && declaration.head === :(=)
+        _cpp_local_declaration!(ctx, declaration.args[1])
+    else
+        _cpp_error(ctx, "unsupported local declaration `$declaration`")
+    end
+end
+function _cpp_collect_declarations!(ctx, body)
+    body isa Expr || return
+    body.head in (:let, :for, :while, :function, :(->), :quote, :generator, :comprehension) && return
+    if body.head === :local
+        foreach(x -> _cpp_local_declaration!(ctx, x), body.args)
+    elseif body.head === :(=) && body.args[1] isa Expr && body.args[1].head === :(::)
+        _cpp_local_declaration!(ctx, body.args[1])
+    end
+    foreach(x -> _cpp_collect_declarations!(ctx, x), body.args)
+    nothing
+end
 function _cpp_body!(ctx, body; result = false)
+    _cpp_collect_declarations!(ctx, body)
     statements = body isa Expr && body.head === :block ?
         Any[x for x in body.args if !(x isa LineNumberNode)] : Any[body]
     isempty(statements) && return _CppValue("", Nothing)
@@ -196,6 +265,13 @@ function _cpp_statement!(ctx, ex)
             return _cpp_assign!(ctx, ex.args[1], _cpp_expr(ctx, Expr(:call, op, ex.args...)))
         elseif ex.head === :block
             return _cpp_body!(ctx, ex)
+        elseif ex.head === :local
+            for declaration in ex.args
+                _cpp_local_declaration!(ctx, declaration)
+                declaration isa Expr && declaration.head === :(=) &&
+                    _cpp_assign!(ctx, declaration.args[1], _cpp_expr(ctx, declaration.args[2]))
+            end
+            return
         elseif ex.head === :return
             value = _cpp_value(ctx, _cpp_expr(ctx, only(ex.args)))
             push!(ctx.returns, value)
@@ -229,16 +305,32 @@ function _cpp_statement!(ctx, ex)
             iterator_type = element <: Union{AbstractFloat,Integer,Bool} ? _cpp_type(element) : "auto&"
             _cpp_line!(ctx, "for (const " * iterator_type * " " * name * " : " * sequence * ") {")
             child = _cpp_subcontext(ctx)
-            child.locals[iterator.args[1]] = _CppValue(name, eltype(iterable.T))
+            _cpp_shadow_locals!(child, ex.args[2]; keep = Set([iterator.args[1]]))
+            delete!(child.locals, iterator.args[1])
+            delete!(child.declarations, iterator.args[1])
+            _cpp_collect_declarations!(child, ex.args[2])
+            iteration = _CppValue(name, eltype(iterable.T))
+            if haskey(child.declarations, iterator.args[1]) &&
+                    !(iteration.T <: child.declarations[iterator.args[1]])
+                _cpp_assign!(child, iterator.args[1], iteration)
+            else
+                child.locals[iterator.args[1]] = iteration
+            end
             _cpp_body!(child, ex.args[2])
             append!(ctx.lines, "  " .* child.lines)
             append!(ctx.returns, child.returns)
             _cpp_line!(ctx, "}")
             return
         elseif ex.head === :while
+            declarations = _cpp_subcontext(ctx)
+            empty!(declarations.declarations)
+            _cpp_collect_declarations!(declarations, ex.args[1])
+            isempty(declarations.declarations) || _cpp_error(ctx,
+                "local declarations in a while condition are not translated yet")
             condition = _cpp_boolean(ctx, _cpp_lambda(ctx, ex.args[1]))
             _cpp_line!(ctx, "while (" * condition * ") {")
             child = _cpp_subcontext(ctx)
+            _cpp_shadow_locals!(child, ex.args[2])
             _cpp_body!(child, ex.args[2])
             append!(ctx.lines, "  " .* child.lines)
             append!(ctx.returns, child.returns)
@@ -291,12 +383,36 @@ function _cpp_expr(ctx, ex)
         return _cpp_call(ctx, f, args)
     elseif ex.head === :block || ex.head === :let
         if ex.head === :let
+            bindings = ex.args[1] isa Expr && ex.args[1].head === :block ?
+                Any[x for x in ex.args[1].args if !(x isa LineNumberNode)] : Any[ex.args[1]]
+            if length(bindings) > 1
+                # Julia introduces a fresh nested scope for each authored
+                # header binding; later local declarations belong to the last.
+                inner = Expr(:let, Expr(:block, bindings[2:end]...), ex.args[2])
+                return _cpp_expr(ctx, Expr(:let, first(bindings), inner))
+            end
             child = _cpp_subcontext(ctx)
-            bindings = ex.args[1] isa Expr && ex.args[1].head === :block ? ex.args[1].args : Any[ex.args[1]]
+            bound = Set{Symbol}()
+            declared = _cpp_subcontext(ctx)
+            empty!(declared.declarations)
+            _cpp_collect_declarations!(declared, ex.args[2])
             for binding in bindings
                 binding isa LineNumberNode && continue
-                _cpp_statement!(child, binding)
+                value = binding isa Expr && binding.head === :(=) ? _cpp_expr(child, binding.args[2]) : nothing
+                for name in _cpp_local_names(binding)
+                    push!(bound, name)
+                    delete!(child.locals, name)
+                    delete!(child.declarations, name)
+                    haskey(declared.declarations, name) &&
+                        (child.declarations[name] = declared.declarations[name])
+                end
+                if value === nothing
+                    _cpp_local_declaration!(child, binding)
+                else
+                    _cpp_assign!(child, binding.args[1], value)
+                end
             end
+            _cpp_shadow_locals!(child, ex.args[2]; keep = bound)
             value = _cpp_body!(child, ex.args[2]; result = true)
             return _CppValue(_cpp_wrap(ctx, child.lines, value.T; owned = value.owned), value.T, value.owned)
         end
@@ -360,7 +476,18 @@ function _cpp_expr(ctx, ex)
         T isa Type && value.T <: T || _cpp_error(ctx, "a failing type assertion is not translated yet")
         return value
     elseif ex.head === :(=)
-        return _cpp_assign!(ctx, ex.args[1], _cpp_expr(ctx, ex.args[2]))
+        # Julia returns the RHS of an assignment, before a declared local's
+        # storage conversion. Materialize once before updating that storage.
+        value = _cpp_value(ctx, _cpp_expr(ctx, ex.args[2]))
+        name = _cpp_name!(ctx, :assigned_value)
+        kind = value.T <: AbstractArray ? "auto&& " : "auto "
+        _cpp_line!(ctx, kind * name * " = " * value.code * ";")
+        original = _CppValue(name, value.T, value.owned)
+        _cpp_assign!(ctx, ex.args[1], original)
+        return original
+    elseif ex.head === :local
+        _cpp_statement!(ctx, ex)
+        return _CppValue("", Nothing)
     elseif ex.head === :.
         object = _cpp_expr(ctx, ex.args[1])
         field = ex.args[2] isa QuoteNode ? ex.args[2].value : ex.args[2]
