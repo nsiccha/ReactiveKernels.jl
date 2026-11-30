@@ -211,3 +211,110 @@ end
         @test prepare_predictive(built, bound)([0.3], Xoshiro(17)).y == expected
     end
 end
+
+# A cell-local location and scale (snag rkppl-predictive-e113b71c, Bruno's
+# QT cell): the surface collects each per-index law argument into a private
+# plate, so the first binding of an absent response reads its cell rank off
+# those plates, whatever the location's name. A helper the binding cannot
+# see through still needs the declared rank, and its laws say so instead of
+# leaving the predictive node with an array per argument.
+_aps_conc(a, dt) = exp.(-a .* cumsum(dt))
+_aps_hidden(a, dt) = Base.inferencebarrier(exp.(-a .* cumsum(dt)))
+_aps_ports(plan) = ReactiveKernelsPPL._query_columns(plan)
+_aps_data(plan) = Tuple(plan.columns[k] for k in _aps_ports(plan))
+_aps_cell_local(loc, scale) = quote
+    a ~ Normal(0, 1); nu ~ Gamma(4.0, 1.0); s ~ Exponential(1)
+    @plate for i in eachindex(subject)
+        conc = _aps_conc(a, dt[i])
+        ecg_conc[i] = conc[ecg_rows[i]]
+        loc = $loc
+        y[i] .~ StudentT.(nu, loc, $scale)
+        pk_loc[i] = conc[pk_rows[i]]
+        pk[i] .~ Normal.(pk_loc[i], 0.1)
+    end
+end
+
+@testset "first predictive binding with a cell-local location" begin
+    data = (; subject = [1, 2, 3], dt = [[0.5, 1.0, 2.0], [1.0, 1.0], [3.0]],
+        k = [[1.0, 2.0, 1.0], [1.0, 4.0], [2.0]], ecg_rows = [[1, 2, 3], [1, 2], [1]],
+        pk_rows = [[1, 3], [2], [1]], pk = [[0.9, 0.5], [0.4], [0.2]])
+    U = [0.3 0.4 0.2; 0.2 0.3 0.1; -0.1 0.0 -0.2]
+    models = (
+        # Bruno's QT cell: the scale reads an array per index.
+        (:(1.0 .+ 0.1 .* ecg_conc[i]), :(s ./ sqrt.(k[i])), true),
+        # Only the location, a cell local, holds an array per index.
+        (:(1.0 .+ 0.1 .* conc[ecg_rows[i]]), :s, false),
+    )
+    for (loc, scale, per_index_scale) in models
+        base = lower_rkppl(_aps_cell_local(loc, scale), data;
+            conditioned = (:y, :pk), mod = @__MODULE__)
+        plan = bind_data(base, data)
+        declared = bind_data(base, data; response_cell_ranks = (y = 1,))
+        built, dbuilt = build_kernel(plan), build_kernel(declared)
+        targets = predictive_targets(built, plan)
+        @test targets.y.kind === :cells && targets.y.dims === nothing
+        q, qd = prepare_predictive(built, plan), prepare_predictive(dbuilt, declared)
+        for j in axes(U, 2)
+            u = U[:, j]
+            c = constrain(built.layout, u)
+            laws = predictive_laws(q, u).y
+            @test length.(laws) == length.(data.ecg_rows)
+            for i in eachindex(data.subject), e in eachindex(data.ecg_rows[i])
+                l = laws[i][e]
+                conc = _aps_conc(c.a, data.dt[i])
+                @test l.μ ≈ 1.0 + 0.1 * conc[data.ecg_rows[i][e]]
+                @test l.σ ≈ (per_index_scale ? c.s / sqrt(data.k[i][e]) : c.s)
+                @test l.ρ.ν ≈ c.nu
+            end
+            @test q(u, Xoshiro(17)) == qd(u, Xoshiro(17))
+        end
+        # The node is numeric, so a cut vectorized over draws stacks it.
+        cut = Base.invokelatest(ReactiveKernels.prepare, built.spec;
+            have = (:unconstrained, _aps_ports(plan)...), want = predictive_node(built))
+        reader = Base.invokelatest(ReactiveKernels.vectorize, cut;
+            batched = :unconstrained, reuse = true,
+            schedule = ReactiveKernels.NativeScheduling(; chunk_size = 2))
+        value = Base.invokelatest(reader, U, _aps_data(plan)...)
+        for j in axes(U, 2)
+            @test predictive_draws(value, targets, Xoshiro(j); position = j) ==
+                q(U[:, j], Xoshiro(j))
+        end
+    end
+
+    # A reduction of the same cell local is one number per index.
+    reduced = lower_rkppl(_aps_cell_local(:(1.0 + 0.1 * sum(conc[ecg_rows[i]])), :s),
+        data; conditioned = (:y, :pk), mod = @__MODULE__)
+    rplan = bind_data(reduced, data)
+    rbuilt = build_kernel(rplan)
+    @test predictive_targets(rbuilt, rplan).y.kind === :array
+    u = U[:, 1]
+    c = constrain(rbuilt.layout, u)
+    laws = predictive_laws(prepare_predictive(rbuilt, rplan), u).y
+    @test size(laws) == (3,)
+    @test [l.μ for l in laws] ≈ [1.0 + 0.1 * sum(_aps_conc(c.a, data.dt[i])[data.ecg_rows[i]])
+        for i in 1:3]
+
+    # A helper the binding cannot see through hides the rank: the laws name
+    # the declaration, which then draws what the visible helper does.
+    hidden = lower_rkppl(_aps_cell_local(:(1.0 .+ 0.1 .* _aps_hidden(a, dt[i])[ecg_rows[i]]), :s),
+        data; conditioned = (:y, :pk), mod = @__MODULE__)
+    hplan = bind_data(hidden, data)
+    hbuilt = build_kernel(hplan)
+    @test predictive_targets(hbuilt, hplan).y.kind === :array
+    err = try
+        prepare_predictive(hbuilt, hplan)(u, Xoshiro(17))
+        nothing
+    catch e
+        e
+    end
+    @test err isa ContractValidationError
+    @test occursin("response_cell_ranks = (y = 1,)", sprint(showerror, err))
+    cut = Base.invokelatest(ReactiveKernels.prepare, hbuilt.spec;
+        have = (:unconstrained, _aps_ports(hplan)...), want = predictive_node(hbuilt))
+    @test_throws ContractValidationError Base.invokelatest(cut, u, _aps_data(hplan)...)
+    hdeclared = bind_data(hidden, data; response_cell_ranks = (y = 1,))
+    visible = bind_data(lower_rkppl(_aps_cell_local(:(1.0 .+ 0.1 .* conc[ecg_rows[i]]), :s),
+        data; conditioned = (:y, :pk), mod = @__MODULE__), data)
+    @test prepare_predictive(build_kernel(hdeclared), hdeclared)(u, Xoshiro(17)) ==
+        prepare_predictive(build_kernel(visible), visible)(u, Xoshiro(17))
+end
