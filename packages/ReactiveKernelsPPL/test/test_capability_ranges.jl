@@ -97,7 +97,8 @@ function _cap_range_fd(f, u)
 end
 
 @testset "response ranges preserve Julia indexing and selected cells" begin
-    for kind in (:cross_index, :cross_axis, :colon, :cross_cell, :free_matrix, :longer_inactive)
+    for kind in (:cross_index, :cross_axis, :colon, :top_singleton,
+            :cross_cell, :free_matrix, :longer_inactive)
         fx = _cap_range_fixture(kind, 4)
         value, gradient = sampler_value_and_gradient!(fx.sampler, similar(fx.u), fx.u)
         @test value ≈ fx.oracle(fx.u)
@@ -113,8 +114,8 @@ end
     end
 end
 
-@testset "authored response subsets are refused even with missing outside them" begin
-    for kind in (:top_singleton, :singleton, :inactive, :matrix, :singleton_latent,
+@testset "explicit loop response subsets are refused even with missing outside them" begin
+    for kind in (:singleton, :inactive, :matrix, :singleton_latent,
             :axis1_matrix_inactive, :literal_tail, :literal_whole, :literal_single, :literal_matrix)
         @test_throws ContractValidationError _cap_range_fixture(kind, 4)
     end

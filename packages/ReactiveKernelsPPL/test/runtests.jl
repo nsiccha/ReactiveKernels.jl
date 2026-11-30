@@ -12,6 +12,12 @@ const _PPL_TEST_FILES = (
     # loading the helper definitions of the other package tests.
     "test_wren_broadcast.jl",
     "test_wren_translation.jl",
+    # These scalar-broadcast regressions have their own fixtures and helpers.
+    "test_dotted_tilde_constructors.jl",
+    "test_array_prior_broadcast_shapes.jl",
+    "test_scalar_sampling_spellings.jl",
+    "test_constructor_argument_values.jl",
+    "test_observed_scalar_slices.jl",
     "test_changelog.jl",
     "test_parse_hygiene.jl",
     "test_macro_dependencies.jl",
@@ -218,10 +224,6 @@ const _PPL_TEST_FILES = (
     "test_array_data_values.jl",
     "test_whole_value_audit.jl",
     "test_array_prior_data.jl",
-    "test_dotted_tilde_constructors.jl",
-    "test_array_prior_broadcast_shapes.jl",
-    "test_scalar_sampling_spellings.jl",
-    "test_constructor_argument_values.jl",
     "test_multivariate_prior_values.jl",
     "test_shared_array_location.jl",
     "test_ordinal_explicit.jl",

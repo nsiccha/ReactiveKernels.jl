@@ -92,6 +92,13 @@ _is_bound_value_call(ex) = ex isa Expr && ex.head === :call &&
 _one_distribution_argument(x::Number, refusal::Symbol) = x
 @noinline _one_distribution_argument(x, refusal::Symbol) = throw(
     ContractValidationError(string(refusal, " (it is ", summary(x), ")")))
+# Julia's truncation/censoring endpoints may be `nothing`. Keep that value
+# when evaluating the authored constructor; internal support metadata uses
+# the corresponding open endpoint instead.
+_one_distribution_keyword_bound(x, refusal::Symbol) =
+    x === nothing ? nothing : _one_distribution_argument(x, refusal)
+_open_distribution_bound(x, side::Symbol) =
+    x === nothing ? (side === :lower ? -Inf : Inf) : x
 _is_bound_array_value_call(ex) = ex isa Expr && ex.head === :call &&
     length(ex.args) == 2 && ex.args[1] == GlobalRef(@__MODULE__, :_bound_array_value)
 
@@ -2245,14 +2252,14 @@ function _response_slot_column(plan, r, name, what;
 end
 
 # ── Observed selections ──────────────────────────────────────────────
-# Observation statements cover their whole response. Missing entries are
-# skipped automatically (PROVISIONAL user decision `1uhcm3b`, 2026-10-05),
-# never selected manually by shortening the authored observation domain.
+# A top-level response slice observes its selected values. Missing entries
+# among those values are skipped automatically. The older full-coverage
+# policy remains on explicit loops and data-indexed observation gathers.
 # A selection is a response range (a plate's `y[2:6]` or `y[axes(y, 2)]`,
 # `y[i, 1]`, `y[eachindex(x)]`) or a statement's data-indexed left-hand
 # side (`y[rows] .~ …`, which `_indexed_observation_definitions` rewrites
 # into an observed gather). A definition the author wrote, such as a lag,
-# is ordinary data use, not a selection. Each observation covers its array.
+# is ordinary data use, not a selection.
 const _OBSERVED_GATHER_PREFIX = "_rkppl_observed_"
 _observed_mask_name(name::Symbol) = Symbol(:_rkppl_present_, name)
 
@@ -2352,10 +2359,12 @@ function _read_only_by_selection(plan::StructuralPlan, name::Symbol)
     return !found
 end
 
-# Full coverage applies even to missing entries. Skipping is the binder's
-# responsibility, rather than an authored subset or a union of partial statements.
+# Full coverage for explicit loops and data-indexed gathers applies even to
+# missing entries. Ordinary top-level slices retain Julia's selected value
+# (census B10/B10b); their unselected entries contribute no density.
 function _validate_observed_selections!(plan::StructuralPlan, columns::AbstractDict)
     for s in _observed_selections(plan, columns)
+        s.kernel && s.array ∉ plan.indexed_observations && continue
         value = columns[s.array]
         # Out-of-range selections fail with their statement's own message.
         checkbounds(Bool, value, s.index...) || continue

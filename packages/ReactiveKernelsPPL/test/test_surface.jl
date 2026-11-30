@@ -3344,13 +3344,13 @@ end
     end
     # Literal range rides the plan and values identically end to end.
     lit = lower_rkppl(_ranged_ast(:(y[1:6])), (:y, :x); conditioned = (:y, :x))
-    @test lit.responses[1].range == 1:6
+    @test repr(lit.responses[1].range) == repr(:(y[1:6]))
     u = [0.5, -0.25, 0.1]
     @test _query(build_kernel(bind_data(lit, cols)).spec,
         bind_data(lit, cols), :posterior, u) ==
         _query(build_kernel(bind_data(bare, cols)).spec,
             bind_data(bare, cols), :posterior, u)
-    # Mismatched literal range fails at bind, naming both lengths.
+    # A selected response must broadcast with the authored RHS operands.
     badn = lower_rkppl(_ranged_ast(:(y[1:5])), (:y, :x); conditioned = (:y, :x))
     err = try
         bind_data(badn, cols)
@@ -3358,11 +3358,11 @@ end
     catch e
         e
     end
-    # refused: the explicit range disagrees with the bound response length (index dimensions, P3).
-    @test err isa ContractValidationError && occursin("6 rows", err.message)
-    # Each statement is a Julia error beside the six-row `mu`. A top-level
-    # literal range covers its whole response (the IR contract); a `@plate`
-    # loop selects a partial range instead ("surface plate").
+    # refused: five selected values cannot broadcast with the six-row mean.
+    @test err isa ContractValidationError && occursin("column length 6", err.message) &&
+        occursin("5 rows", err.message)
+    # Each statement is a Julia error beside the six-row `mu`. Top-level
+    # selection retains the authored RHS, including that whole mean vector.
     for (lhs, err) in (
             (:(y[2:6]), ContractValidationError),  # 5 vs 6 cells: DimensionMismatch
             (:(y[0:6]), ContractValidationError),  # y[0]: BoundsError
@@ -3372,7 +3372,8 @@ end
             (:(y[axes(y)]), SurfaceLoweringError), # tuple index: ArgumentError
             (:(y[i]), SurfaceLoweringError))       # i: UndefVarError
         # refused: Julia rejects the statement with these operands (P3).
-        @test_throws err lower_rkppl(_ranged_ast(lhs), (:y, :x); conditioned = (:y, :x))
+        @test_throws err bind_data(lower_rkppl(_ranged_ast(lhs), (:y, :x);
+            conditioned = (:y, :x)), cols)
     end
     # One scalar cell broadcast against six distributions is valid Julia
     # (six observations of `y[3]`); top-level scalar cells do not lower yet
@@ -3434,8 +3435,8 @@ _plate_gauss(R) = Expr(:block,
         @test _surface_bound_density_equal(lower_rkppl(_plate_gauss(R), (:y, :x); conditioned = (:y, :x)), bare, cols, [0.5, -0.25, 0.1])
     end
     # A literal-range plate selects its authored cells, like `eachindex` /
-    # `axes`: the response keeps the explicit index `y[1:N]`. The top-level
-    # `y[1:N] .~` broadcast instead checks that the range covers `y`.
+    # `axes`: the response keeps the explicit index `y[1:N]`. A top-level
+    # `y[1:N] .~` selects its response while keeping its RHS operands whole.
     lit = lower_rkppl(_plate_gauss(:(1:6)), (:y, :x); conditioned = (:y, :x))
     @test repr(lit.responses[1].range) == repr(:(y[1:6]))
     @test :y in lit.indexed_observations
@@ -3443,7 +3444,7 @@ _plate_gauss(R) = Expr(:block,
             :(a ~ Normal(0, 1)), :(b ~ Normal(0, 2)), :(s ~ Exponential(1)),
             :(mu = a .+ b .* x),
             Expr(:call, :.~, :(y[1:6]), :(Normal.(mu, s)))), (:y, :x); conditioned = (:y, :x))
-    @test ranged.responses[1].range == 1:6
+    @test repr(ranged.responses[1].range) == repr(:(y[1:6]))
     @test _surface_bound_density_equal(lit, ranged, cols, [0.5, -0.25, 0.1])
     # PROVISIONAL user decision `1uhcm3b`: authored subsets are refused,
     # including when every omitted response entry is missing.

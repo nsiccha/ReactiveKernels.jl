@@ -251,6 +251,25 @@ end
     end
 end
 
+@testset "numeric-result checks retain stable inverse links" begin
+    for (call, link, y) in ((:(exp(a)), LogLink, [1, 0, 3]),
+            (:(logistic(a)), LogitLink, [1, 0, 1]))
+        family = link === LogLink ? :Poisson : :Bernoulli
+        for named in (false, true)
+            ast = named ? :(begin
+                a ~ Normal(0, 1)
+                rate = $call
+                y .~ $(Expr(:call, family, :rate))
+            end) : :(begin
+                a ~ Normal(0, 1)
+                y .~ $(Expr(:call, family, call))
+            end)
+            plan = _dtc_plan(ast, Dict{Symbol,Any}(:y => y))
+            @test only(plan.responses).link === link
+        end
+    end
+end
+
 @testset "an observed array refuses an array argument" begin
     data = _dtc_data(x = [0.2, 0.4, 0.6, 0.8], s = 2.0)
     program(law) = :(begin

@@ -1364,13 +1364,14 @@ end
 function _sampling_scalar_law(rhs, scalars, arrays, definitions, data, mod)
     _scalar_sampling_constructor(rhs) || return false
     p = _constructor_parts(rhs)
+    args = filter(a -> !Meta.isexpr(a, :parameters), p.args)
     # Ref belongs outside a broadcast statement, never inside its wrapper.
     if p.head in _DISTRIBUTION_WRAPPERS
-        isempty(p.args) && return false
-        _scalar_sampling_constructor(first(p.args)) || return false
+        isempty(args) && return false
+        _scalar_sampling_constructor(first(args)) || return false
     end
     p.dotted || return true
-    return all(enumerate(p.args)) do (i, arg)
+    return all(enumerate(args)) do (i, arg)
         if i == 1 && p.head in _DISTRIBUTION_WRAPPERS
             _sampling_scalar_law(arg, scalars, arrays, definitions, data, mod)
         else
@@ -2134,10 +2135,11 @@ function _plan_rkppl(ast, nested_broadcasts::Set{Symbol}, input_data::Set{Symbol
     # (`y[i] .~ LogDensity.(f, loc[i], s)`).
     indexed_external = intersect(Set{Symbol}(first(c) for c in plate_ctx),
         Set{Symbol}(p.name for p in external_observations))
-    # Explicit loops select each operand at the authored indices. Keep a
-    # literal response iterator on that same gather path as eachindex/axes;
-    # the older UnitRange response contract only checked full-column cover.
-    responses = [r.range isa UnitRange && r.response in indexed_observations ?
+    # Unpacked response slices retain their authored gather, including a
+    # literal range. A top-level slice selects only the response; an explicit
+    # loop also selects its operands. Packed mi rows keep their own selection.
+    responses = [r.range isa UnitRange &&
+            (r.mi_jobs === nothing || r.response in indexed_observations) ?
         _with(r; range=Expr(:ref, r.response,
             Expr(:call, :(:), first(r.range), last(r.range)))) : r for r in responses]
     named_values = _absorbed_named_values(det, canonmap, skip, predictors)
@@ -7295,9 +7297,8 @@ end
 
 function _lower_lhs_range(col::Symbol, r)
     # A literal `a:b` is its authored range. Each consumer states its own
-    # requirement: a plate observation selects these indices, a top-level
-    # response covers its whole column (the IR contract), and a per-cell
-    # latent defines cells `1:N`.
+    # requirement: an observation selects these indices, and a per-cell
+    # latent defines cells `1:N`. Response lowering retains the gather.
     if r isa Expr && r.head === :call && length(r.args) == 3 && r.args[1] === :(:)
         lo, hi = _static_count(r.args[2]), _static_count(r.args[3])
         lo isa Integer && hi isa Integer || _sfail("response $col range " *
@@ -13695,6 +13696,7 @@ end
 # spelling a refusal names. A law over a whole vector keeps its own
 # (`Categorical(w)`).
 function _dotted_spelling(rhs)
+    rhs = _positional_bound_keywords(rhs)
     parts = _constructor_parts(rhs)
     parts === nothing && return rhs
     f = parts.head
@@ -13718,7 +13720,19 @@ function _one_distribution_call(what, call::Expr, whole, ctx; named::Bool,
     position = 0
     for a in call.args[2:end]
         if Meta.isexpr(a, :parameters)
-            push!(out, a)
+            keywords = Any[]
+            for kw in a.args
+                if f in (:truncated, :censored) && Meta.isexpr(kw, :kw, 2) &&
+                        kw.args[1] in (:lower, :upper)
+                    key, value = kw.args
+                    checked = _one_distribution_bound_keyword(what, call,
+                        value, key, whole, ctx; named)
+                    push!(keywords, Expr(:kw, key, checked))
+                else
+                    push!(keywords, kw)
+                end
+            end
+            push!(out, Expr(:parameters, keywords...))
             continue
         end
         position += 1
@@ -13749,7 +13763,53 @@ function _one_distribution_call(what, call::Expr, whole, ctx; named::Bool,
             push!(out, _one_distribution_number(what, call, a, whole, ctx; named))
         end
     end
-    return Expr(:call, out...)
+    checked = Expr(:call, out...)
+    return ctx === nothing ? checked : _positional_bound_keywords(checked)
+end
+
+_literal_nothing(ex) = ex === nothing ||
+    ex === GlobalRef(Core, :nothing) || ex === GlobalRef(Base, :nothing)
+
+function _one_distribution_bound_keyword(what, call, value, side, whole, ctx;
+        named::Bool)
+    _literal_nothing(value) && return value
+    if ctx === nothing
+        value isa Number && return value
+        refusal = QuoteNode(Symbol(_one_distribution_refusal(what, call, value, whole)))
+        return Expr(:call, GlobalRef(@__MODULE__, :_one_distribution_keyword_bound),
+            value, refusal)
+    end
+    # A direct bound input is a Number or AbstractArray (ColumnData), so its
+    # ordinary numeric binding check suffices. Other expressions may also
+    # return `nothing`, which means the open endpoint at that evaluation.
+    direct = value isa Symbol && (value in ctx.data ||
+        _is_bound_value_call(get(ctx.detmap, value, nothing)))
+    bound = value isa Number || direct ? value :
+        Expr(:call, GlobalRef(@__MODULE__, :_open_distribution_bound),
+            value, QuoteNode(side))
+    return _one_distribution_number(what, call, bound, whole, ctx; named)
+end
+
+# Only the verified Distributions.jl keyword API is rewritten. Unknown
+# keywords, splats, duplicate keys and mixed positional/keyword forms stay
+# authored for Julia or the existing family grammar to handle.
+function _positional_bound_keywords(rhs)
+    Meta.isexpr(rhs, :call) && !isempty(rhs.args) &&
+        rhs.args[1] in (:truncated, :censored) || return rhs
+    params = filter(a -> Meta.isexpr(a, :parameters), rhs.args[2:end])
+    length(params) == 1 || return rhs
+    positional = filter(a -> !Meta.isexpr(a, :parameters), rhs.args[2:end])
+    length(positional) == 1 || return rhs
+    keywords = only(params).args
+    all(kw -> Meta.isexpr(kw, :kw, 2) && kw.args[1] in (:lower, :upper),
+        keywords) || return rhs
+    names = Any[kw.args[1] for kw in keywords]
+    length(unique(names)) == length(names) || return rhs
+    bounds = Dict{Symbol,Any}(kw.args[1] => kw.args[2] for kw in keywords)
+    lower, upper = get(bounds, :lower, -Inf), get(bounds, :upper, Inf)
+    _literal_nothing(lower) && (lower = -Inf)
+    _literal_nothing(upper) && (upper = Inf)
+    return Expr(:call, rhs.args[1], only(positional), lower, upper)
 end
 
 # Before a cell has a lowering context, preserve each complete argument
@@ -13807,7 +13867,7 @@ _shape_phrase(shape::Symbol) = shape === :vector ? "one value per observation" :
 function _number_checked(ex, ctx, leaves::Vector{Symbol}, refusal::QuoteNode)
     guarded(x) = Expr(:call,
         GlobalRef(@__MODULE__, :_one_distribution_argument), x, refusal)
-    ex isa Number && return ex
+    _proven_number_result(ex, ctx) && return ex
     if ex isa Symbol
         if haskey(ctx.detmap, ex)
             _is_bound_value_call(ctx.detmap[ex]) && (push!(leaves, ex); return ex)
@@ -13817,9 +13877,9 @@ function _number_checked(ex, ctx, leaves::Vector{Symbol}, refusal::QuoteNode)
             return ex
         end
         ex in ctx.data && (push!(leaves, ex); return ex)
-        # Any other model name is a sampled scalar; a module's binding has
-        # the value Julia reads there.
-        ex in ctx.taken && return ex
+        # Only the proof above establishes a sampled scalar. A remaining
+        # model name can hold a whole array or a value computed by a scan.
+        ex in ctx.taken && return guarded(ex)
         return _module_number(ctx.mod, ex) ? ex : guarded(ex)
     end
     ex isa GlobalRef && return _module_number(ex.mod, ex.name) ? ex : guarded(ex)
@@ -13828,6 +13888,42 @@ end
 
 _module_number(mod::Module, name::Symbol) = isdefined(mod, name) &&
     isconst(mod, name) && getfield(mod, name) isa Number
+
+# Keep a proven scalar inverse-link expression visible to link extraction
+# (`Poisson(exp(a))`, `Bernoulli(logistic(a))`). This proof adds no input
+# constraints: unknown inputs, reductions, indexing and selection retain
+# their complete-result check, even if some operands happen to be arrays.
+function _proven_number_result(ex, ctx, active = Set{Symbol}())
+    ex isa Number && return true
+    if ex isa Symbol
+        if haskey(ctx.detmap, ex)
+            ex in active && return false
+            push!(active, ex)
+            result = _proven_number_result(ctx.detmap[ex], ctx, active)
+            delete!(active, ex)
+            return result
+        end
+        ex in ctx.data && return false
+        ex in ctx.vector_params && return false
+        ex in ctx.array_decls && return false
+        ex in ctx.scan_states && return false
+        ex in ctx.plate_names && return false
+        ex in ctx.prior_names && return true
+        return _module_number(ctx.mod, ex)
+    end
+    ex isa GlobalRef && return _module_number(ex.mod, ex.name)
+    ex isa Expr || return false
+    head, args = if Meta.isexpr(ex, :call) && !isempty(ex.args)
+        (ex.args[1], ex.args[2:end])
+    elseif _is_dotted_call(ex)
+        (ex.args[1], ex.args[2].args)
+    else
+        return false
+    end
+    head isa Symbol && (head in ELEMENTWISE_FNS || head in (:+, :-, :*, :/, :^,
+        :tanh) || haskey(_AUXILIARY_LINKS, head)) || return false
+    return all(a -> _proven_number_result(a, ctx, active), args)
+end
 
 # Follow direct aliases only; expressions must be checked at their result.
 function _number_data_leaves(ex, ctx, out::Vector{Symbol}, active::Set{Symbol})
@@ -13845,7 +13941,7 @@ function _number_data_leaves(ex, ctx, out::Vector{Symbol}, active::Set{Symbol})
         ex in ctx.data && return push!(out, ex)
         (ex in ctx.shape_env.values || ex in ctx.shape_env.matrices) &&
             return nothing
-        ex in ctx.taken && return out
+        ex in ctx.taken && return _proven_number_result(ex, ctx) ? out : nothing
         return _module_number(ctx.mod, ex) ? out : nothing
     end
     ex isa GlobalRef && return _module_number(ex.mod, ex.name) ? out : nothing

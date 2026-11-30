@@ -19,7 +19,7 @@ are recorded in the git history only.
 ## 0.1.289
 
 Draft release entry: the changes below await executable validation and have
-not landed. The version is provisional until the preceding release lands.
+not landed.
 
 Scalar distribution constructors retain Julia broadcasting semantics on
 declared arrays, observations and defined values. `D(args...)` constructs one
@@ -29,6 +29,11 @@ scalar `a`, `m` and `s`, `a ~ Normal(m, s)`, `a ~ Normal.(m, s)`,
 `a .~ Normal(m, s)` and `a .~ Normal.(m, s)` express the same density.
 The plain `~` still requires one draw: an array of distributions is not one
 distribution.
+
+Explicitly conditioned `.~` statements retain their observation role when
+the value is scalar or absent. An otherwise unbound bare `.~` statement with
+a known scalar law now declares a scalar; to omit an observed scalar's value,
+retain its existing plan or name it in `conditioned`.
 
 Declared array priors use Julia's broadcast axes for dotted scalar
 constructors. A length-one vector argument extends across a declared vector;

@@ -18,6 +18,85 @@ catch error
 end
 _cav_error_message(error) = error === nothing ? "" : sprint(showerror, error)
 
+module ConstructorArgumentPrivateModels
+using ReactiveKernelsPPL
+
+# These helpers are deliberately not exported or imported by the test's
+# module. Each model must retain the module in which @rkppl was expanded.
+_cav_private_number(t) = 2t
+_cav_private_vector(t) = [t, t + 1, t + 2]
+
+array_number() = @rkppl begin
+    x[1:3] .~ Normal(_cav_private_number(s), s)
+end
+array_vector() = @rkppl begin
+    x[1:3] .~ Normal(_cav_private_vector(s), s)
+end
+response_number() = @rkppl begin
+    t ~ Normal(0, 1)
+    y .~ Normal(_cav_private_number(t), s)
+end
+response_vector() = @rkppl begin
+    t ~ Normal(0, 1)
+    y .~ Normal(_cav_private_vector(t), s)
+end
+end
+
+function _cav_private_bound(model, inputs, observations, route)
+    route === :captured && return model(; inputs...) | observations
+    data = merge(inputs, observations)
+    plan = lower_rkppl(model.ast, route === :names ? keys(data) : data;
+        mod = model.mod, conditioned = keys(observations))
+    return bind_data(plan, data)
+end
+
+function _cav_density(bound, parameters)
+    built = build_kernel(bound)
+    u = collect(Float64, unconstrain(built.layout, parameters))
+    query = prepare_query(built, bound, :posterior)
+    return Base.invokelatest(query, u)
+end
+
+@testset "private module helper results reach constructor validation" begin
+    @test !isdefined(@__MODULE__, :_cav_private_number)
+    @test !isdefined(@__MODULE__, :_cav_private_vector)
+    @test !isdefined(Main, :_cav_private_number)
+    @test !isdefined(Main, :_cav_private_vector)
+    inputs = (; s = 1.3)
+    x, y, t = [-0.2, 0.1, 0.4], [0.1, -0.3, 0.6], 0.25
+    for route in (:captured, :names, :values)
+        # A data-only helper result is checked during binding/preparation.
+        number_model = ConstructorArgumentPrivateModels.array_number()
+        @test number_model.mod === ConstructorArgumentPrivateModels
+        bound = _cav_private_bound(number_model, inputs, (;), route)
+        @test _cav_density(bound, (; x)) ≈
+            sum(logpdf.(Normal(2 * inputs.s, inputs.s), x))
+
+        error = _cav_error() do
+            model = ConstructorArgumentPrivateModels.array_vector()
+            _cav_density(_cav_private_bound(model, inputs, (;), route), (; x))
+        end
+        @test error isa ContractValidationError
+        @test occursin("Normal.", _cav_error_message(error))
+        @test !occursin("UndefVarError", _cav_error_message(error))
+
+        # A sampled argument reaches the same helper in the executable
+        # graph, so its actual result must be checked there too.
+        model = ConstructorArgumentPrivateModels.response_number()
+        bound = _cav_private_bound(model, inputs, (; y), route)
+        @test _cav_density(bound, (; t)) ≈
+            logpdf(Normal(), t) + sum(logpdf.(Normal(2t, inputs.s), y))
+
+        error = _cav_error() do
+            model = ConstructorArgumentPrivateModels.response_vector()
+            _cav_density(_cav_private_bound(model, inputs, (; y), route), (; t))
+        end
+        @test error isa ContractValidationError
+        @test occursin("Normal.", _cav_error_message(error))
+        @test !occursin("UndefVarError", _cav_error_message(error))
+    end
+end
+
 @testset "ifelse constructor arguments retain whole-value selection" begin
     # Both arms are evaluated, but only the selected value is supplied to
     # Normal. An unselected array does not invalidate a numeric location.

@@ -173,6 +173,89 @@ end
         sum(logpdf.(Normal(0.3, 1), y))
 end
 
+@testset "scalar wrapper keyword bounds follow Julia" begin
+    inputs = (; m = 0.2, s = 1.3, lo = 0.0)
+    ast = :(begin
+        a ~ truncated(Normal(m, s); lower = lo, upper = nothing)
+    end)
+    law = truncated(Normal(inputs.m, inputs.s); lower = inputs.lo, upper = nothing)
+    _ssp_check(ast, inputs, (;), (; a = 0.7), th -> logpdf(law, th.a), th -> 0.0)
+    for (wrapper, y) in ((:truncated, [0.2, 0.8]), (:censored, [0.0, 0.8]))
+        statement = :(y .~ $wrapper(Normal(t, s); lower = lo, upper = nothing))
+        source = Expr(:block, :(t ~ Normal(0, 1)), statement)
+        construct = wrapper === :truncated ? truncated : censored
+        _ssp_check(source, (; s = inputs.s, lo = inputs.lo), (; y), (; t = 0.2),
+            th -> logpdf(Normal(), th.t),
+            th -> sum(logpdf.(construct(Normal(th.t, inputs.s);
+                lower = inputs.lo, upper = nothing), y)))
+    end
+end
+
+@testset "keyword bound results may switch between a number and nothing" begin
+    ast = :(begin
+        a ~ truncated(Normal(0, 1); lower = flag ? lo : nothing, upper = nothing)
+    end)
+    plan = lower_rkppl(ast, (; flag = true, lo = 0.2); mod = @__MODULE__)
+    for flag in (true, false, true)
+        bound = bind_data(plan, (; flag, lo = 0.2))
+        built = build_kernel(bound)
+        u = unconstrain(built.layout, (; a = 0.7))
+        expected = logpdf(truncated(Normal(); lower = flag ? 0.2 : nothing), 0.7)
+        @test Base.invokelatest(prepare_query(built, bound, :prior), u) ≈ expected
+    end
+end
+
+@testset "one wrapper's keyword bound is not an array" begin
+    source = :(begin
+        a ~ truncated(Normal(0, 1); lower = lo)
+    end)
+    plan = lower_rkppl(source, (; lo = 0.0); mod = @__MODULE__)
+    @test bind_data(plan, (; lo = 0.1)) isa StructuralPlan
+    error = _ssp_error(() -> bind_data(plan, (; lo = [0.0, 0.2])))
+    @test error isa ContractValidationError
+    @test occursin("truncated.", _ssp_error_message(error))
+    for wrapper in (:truncated, :censored)
+        ast = Expr(:block, :(t ~ Normal(0, 1)),
+            :(y .~ $wrapper(Normal(t, 1); lower = lo)))
+        error = _ssp_constructor_error(ast, (; lo = [0.0, 0.2]), (; y = [0.4, 0.7]))
+        @test error isa ContractValidationError
+        @test occursin(string(wrapper, "."), _ssp_error_message(error))
+    end
+    # Julia broadcasts positional bounds; keyword arguments themselves
+    # would be shared even in a dotted call.
+    lo = [0.0, 0.2]
+    replacement = :(begin
+        x[1:2] .~ truncated.(Normal.(0, 1), lo, Inf)
+    end)
+    _ssp_check(replacement, (; lo), (;), (; x = [0.4, 0.7]),
+        th -> sum(logpdf.(truncated.(Normal(), lo, Inf), th.x)), th -> 0.0)
+end
+
+_ssp_keyword_metadata(; tag) = tag
+
+@testset "expression-only wrapper checks preserve keyword semantics" begin
+    for wrapper in (:truncated, :censored)
+        call = :($wrapper(Normal(0, 1); lower = lo, upper = nothing))
+        checked = ReactiveKernelsPPL._one_distribution_call(
+            "keyword-bound regression", call, call, nothing; named = false)
+        evaluate = Core.eval(@__MODULE__, Expr(:->, :lo, checked))
+        construct = wrapper === :truncated ? truncated : censored
+        for lo in (0.2, nothing, 0.1)
+            got = Base.invokelatest(evaluate, lo)
+            expected = construct(Normal(); lower = lo, upper = nothing)
+            @test logpdf(got, 0.7) ≈ logpdf(expected, 0.7)
+            lo === nothing && @test got isa Normal
+        end
+        error = _ssp_error(() -> Base.invokelatest(evaluate, [0.0, 0.1]))
+        @test error isa ContractValidationError
+        @test occursin(string(wrapper, "."), _ssp_error_message(error))
+    end
+    call = :(_ssp_keyword_metadata(; tag = "metadata"))
+    checked = ReactiveKernelsPPL._one_distribution_call(
+        "keyword metadata regression", call, call, nothing; named = false)
+    @test Core.eval(@__MODULE__, checked) == "metadata"
+end
+
 @testset "one scalar definition keeps all scalar sampling spellings" begin
     # Census D01:D04, row 14: the extra density contributes once and creates
     # no extra coordinate, regardless of the two dots.
@@ -185,6 +268,56 @@ end
             :(total = a + b), statement)
         fx = _ssp_check(ast, inputs, (;), (; a = 0.3, b = -0.1), prior, th -> 0.0)
         @test fx.built.layout.total == 2
+    end
+end
+
+@testset "a dotted definition factor keeps scalar and array argument bindings" begin
+    # Census D04 retains Julia broadcasting when a names-only plan is rebound.
+    # Conditioning the definition exposes its pointwise density as well as
+    # checking its value and ordinary reverse derivative. The preceding D04
+    # case checks its unconditioned prior role.
+    ast = :(begin
+        a ~ Normal(0, 1)
+        b ~ Normal(0, 1)
+        total = a + b
+        total .~ Normal.(m, s)
+    end)
+    plan = lower_rkppl(ast, (:m, :s); conditioned = (:total,), mod = @__MODULE__)
+    for m in (0.7, [-0.7, 0.1, 0.8], -0.2)
+        data = (; m, s = 1.3)
+        saved = deepcopy(data)
+        bound = bind_data(plan, data)
+        built = build_kernel(bound)
+        @test built.layout.total == 2
+        u = collect(Float64, unconstrain(built.layout, (; a = 0.3, b = -0.1)))
+        sampler = prepare_sampler(built, bound, u;
+            backend = AutoEnzyme(; mode = Enzyme.Reverse))
+        prior = prepare_query(built, bound, :prior)
+        likelihood = prepare_query(built, bound, :likelihood)
+        pointwise = prepare_query(built, bound, :pointwise)
+        points(th) = logpdf.(Normal.(data.m, data.s), th.a + th.b)
+        factor(th) = m isa Number ? points(th) : sum(points(th))
+        parameter_prior(th) = logpdf(Normal(), th.a) + logpdf(Normal(), th.b)
+        density(v) = begin
+            th = constrain(built.layout, v)
+            parameter_prior(th) + factor(th) + logjac(built.layout, v)
+        end
+        for shift in (0.0, 0.09)
+            v = u .+ shift
+            original = copy(v)
+            th = constrain(built.layout, v)
+            gradient = similar(v)
+            value, _ = sampler_value_and_gradient!(sampler, gradient, v)
+            @test value ≈ density(v) rtol = 1e-11 atol = 1e-11
+            @test gradient ≈ _ssp_difference(density, v) rtol = 2e-5 atol = 2e-7
+            @test Base.invokelatest(prior, v) ≈ parameter_prior(th)
+            @test Base.invokelatest(likelihood, v) ≈ factor(th)
+            got, expected = Base.invokelatest(pointwise, v).total, points(th)
+            @test got ≈ expected
+            @test m isa Number ? got isa Number : size(got) == size(m)
+            @test v == original
+        end
+        @test data == saved
     end
 end
 
