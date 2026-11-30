@@ -1,8 +1,8 @@
-def _rk_batched_gradient(density, positions, data):
+def _rk_batched_gradient(density: Any, positions: ArrayLike, data: Any) -> tuple:
     return jax.vmap(jax.value_and_grad(lambda p: density(p, **data)))(positions)
 
 
-def bind_gradient(density, prepared, *, device=None, memory_budget_bytes=None):
+def bind_gradient(density: Any, prepared: Any, *, device: Any = None, memory_budget_bytes: int | None = None) -> Any:
     """Bind a batched value-and-gradient to prepared data on one device.
 
     Call the result with a floating-point array whose leading axis is chains.
