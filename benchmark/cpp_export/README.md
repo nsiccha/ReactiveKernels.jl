@@ -48,6 +48,17 @@ provide the intended typed ABI using declarations matching the raw generated
 functions. `--define NAME=RAW_NAME` can rename entry points before LLVM emission
 to leave their public names available for that adapter.
 
+LLVM integers can have any width, and LLVM creates widths such as `i24` or
+`i48` itself, for example for a bit field or a table of small constants. The
+exporter computes an integer that is not 8, 16, 32, 64 or 128 bits wide
+wrongly, without a diagnostic, unless `llvm-cbe-int-widths.patch` is applied
+after `llvm-cbe-compat.patch`. With it such integers compute what LLVM
+computes, and so do the integer intrinsics for absolute value, saturating
+arithmetic, arithmetic with overflow, bit reversal and funnel shifts at every
+width. `check_cbe_int_widths.sh` compares the exported C of a generated module
+with LLVM's own code for it. What stays refused, and the evidence, is recorded
+in `llvm-cbe-int-widths.txt`.
+
 Source export does not establish cross-platform portability. In particular,
 C++ standard-library layouts, exception handling, and runtime symbols cannot
 be assumed portable after LLVM lowering. Keep runtime dimensions and numerical
