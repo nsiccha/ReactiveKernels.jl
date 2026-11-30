@@ -2391,9 +2391,11 @@ function _compose_authored_plates(g::Graph, producer::Recipe, consumer::Recipe)
     # numeric cell result. Metadata/exemplars alone do not constrain rebinding.
     producer_atomic = _plate_atomic(producer.op)
     constrained_axis = any(enumerate(producer.inputs)) do (index, input)
-        declaration = input.declaration
-        !(index in producer_atomic) && declaration !== nothing &&
-            _static_plate_axis_class(declaration.type) === :axis
+        # Aliases share declarations enforced at their HAVE or bound boundary.
+        # Metadata and exemplars alone still do not constrain rebinding.
+        !(index in producer_atomic) && any(
+            declaration -> _static_plate_axis_class(declaration.type) === :axis,
+            _authored_boundary_declarations(g, input))
     end
     result_declaration = only(_plate_body(producer.op).plan.want).declaration
     numeric_cell = result_declaration !== nothing &&
@@ -3851,6 +3853,180 @@ _authored_cell_contract(p::Plan) = !isempty(p.checks) || any(
     v -> v.declaration !== nothing && v.declaration.role === :local,
     (v for r in p.recipes for v in r.outputs))
 
+# Guard-only type evidence must not invoke a container's eltype methods.
+# Reflect only native primitive storage; arbitrary broadcasting/read protocols
+# retain the original checked loop. Atomic operands arrive whole.
+@inline _plate_guard_primitive(T) = T isa DataType && T <: Number &&
+    getfield(getfield(T, :name), :module) === Core && isprimitivetype(T)
+
+@inline function _plate_guard_argument_type(::Type{T}, atomic::Bool = false) where {T}
+    atomic && return T
+    _plate_guard_primitive(T) && return T
+    T isa DataType || return Any
+    wrapper = getfield(getfield(T, :name), :wrapper)
+    element = if wrapper === Array || wrapper === Base.RefValue
+        getfield(T, :parameters)[1]
+    elseif T <: Tuple && isconcretetype(T) && fieldcount(T) > 0
+        firsttype = fieldtype(T, 1)
+        for i in 2:fieldcount(T)
+            fieldtype(T, i) === firsttype || return Any
+        end
+        firsttype
+    else
+        Any
+    end
+    _plate_guard_primitive(element) ? element : Any
+end
+
+# Static evidence starts before broadcastable; runtime guard reflection starts
+# after it. Do not infer the projected type from the source container alone.
+function _plate_contract_argument_type(T, atomic::Bool)
+    atomic && return T
+    T isa Type || return Any
+    element = _plate_guard_argument_type(T)
+    element === Any && return Any
+    _promote_op(Base.broadcastable, T) === T ? element : Any
+end
+
+# Type evidence for omitting a type-only check, distinct from optimization
+# metadata. HAVE declarations are checked by the enclosing plan; supplied
+# evidence names actual enclosing bindings, never preparation exemplars.
+function _plate_contract_value_types(p::Plan; have_types = nothing)
+    g = p.graph
+    types = Dict{ValueId,Any}()
+    for v in p.have
+        cid = canon_id(g, v.id)
+        types[cid] = have_types !== nothing && haskey(have_types, cid) ? have_types[cid] :
+            foldl((T, d) -> typeintersect(T, d.type),
+                  _authored_boundary_declarations(g, v); init = Any)
+    end
+    for r in p.recipes
+        inputs = Any[get(types, canon_id(g, v.id), Any) for v in r.inputs]
+        inferred = r.op isa _AuthoredPlateOp ?
+            _recipe_output_types(r, _plate_contract_output_type(r.op, inputs)) :
+            _recipe_inferred_output_types(r, inputs)
+        for (v, T) in zip(r.outputs, inferred)
+            cid = canon_id(g, v.id)
+            haskey(types, cid) && continue # the first selected binding owns it
+            declaration = v.declaration
+            if !(r.op isa _BoundConstant) && declaration !== nothing &&
+                    declaration.role === :local
+                D = declaration.type
+                T = isconcretetype(D) ? D :
+                    _promote_op(_declared_body_value, Type{D}, T)
+            end
+            types[cid] = T
+        end
+    end
+    types
+end
+
+# Infer the actual scalar graph and native allocation for a producer plate.
+# No metadata or representative element participates. Custom broadcast
+# containers keep the unknown result unless their allocation protocol is
+# covered explicitly here.
+function _plate_contract_output_type(op::_AuthoredPlateOp, inputs)
+    all(_concrete_value_type, inputs) || return Any
+    atomic = typeof(op).parameters[2]
+    all(enumerate(inputs)) do (i, T)
+        i in atomic || (T <: Union{Number,Array,Base.RefValue,Tuple} &&
+            _promote_op(Base.broadcastable, T) === T)
+    end || return Any
+    celltypes = Any[_plate_contract_argument_type(T, i in atomic)
+                    for (i, T) in enumerate(inputs)]
+    all(_concrete_value_type, celltypes) || return Any
+    inner = op.kernel.plan
+    evidence = Dict(canon_id(inner.graph, v.id) => T for (v, T) in zip(inner.have, celltypes))
+    types = _plate_contract_value_types(inner; have_types = evidence)
+    element = get(types, canon_id(inner.graph, only(inner.want).id), Any)
+    _concrete_value_type(element) || return Any
+    result = _plate_array_type(element, Val(atomic), inputs...)
+    _concrete_value_type(result) ? result : Any
+end
+
+_plate_check_signature(::_AuthoredInputCheck{T}) where {T} = (T,)
+_plate_check_signature(::_AuthoredCallCheck{T}) where {T} = Tuple(T.parameters)
+
+# A passing isa check has no effect. Its argument computations still belong
+# to the selected plan. A computed argument must already precede every body
+# recipe through ordinary data dependencies; otherwise the dimensional
+# scheduler could hoist a body calculation before that argument throws.
+function _plate_guards_ordered(inner::Plan)
+    g = inner.graph
+    have = Set(canon_id(g, v.id) for v in inner.have)
+    ancestors = Dict{ValueId,Set{ValueId}}()
+    for r in inner.recipes
+        dependencies = Set{ValueId}()
+        for v in r.inputs
+            cid = canon_id(g, v.id)
+            push!(dependencies, cid)
+            union!(dependencies, get(ancestors, cid, Set{ValueId}()))
+        end
+        for v in r.outputs
+            get!(ancestors, canon_id(g, v.id), dependencies)
+        end
+    end
+    for check in inner.checks
+        _authored_check(check.f) || return false
+        computed = unique(ValueId[canon_id(g, a.id) for a in check.args
+                                  if a isa Value && !(canon_id(g, a.id) in have)])
+        # A shared later argument must not move before an earlier per-cell
+        # argument that can throw. Independent argument computations keep
+        # the original call scheduler, even when both infer passing types.
+        for (i, a) in enumerate(computed), b in computed[i+1:end]
+            (a in get(ancestors, b, Set{ValueId}()) ||
+             b in get(ancestors, a, Set{ValueId}())) || return false
+        end
+        for a in check.args
+            a isa Value || continue
+            cid = canon_id(g, a.id)
+            cid in have && continue
+            check.f isa _AuthoredCallCheck || return false
+            body = Set(canon_id(g, v.id) for v in check.f.body)
+            for r in inner.recipes
+                any(v -> canon_id(g, v.id) in body, r.outputs) || continue
+                all(v -> cid in get(ancestors, canon_id(g, v.id), Set{ValueId}()),
+                    r.outputs) || return false
+            end
+        end
+    end
+    true
+end
+
+function _plate_guards_proven(inner::Plan, argument_types)
+    isempty(inner.checks) && return true
+    argument_types === nothing && return false
+    length(argument_types) == length(inner.have) || return false
+    _plate_guards_ordered(inner) || return false
+    g = inner.graph
+    actual = Dict(canon_id(g, v.id) => T for (v, T) in zip(inner.have, argument_types))
+    types = _plate_contract_value_types(inner; have_types = actual)
+    all(inner.checks) do check
+        required = _plate_check_signature(check.f)
+        length(required) == length(check.args) && all(zip(check.args, required)) do (a, D)
+            T = a isa Value ? get(types, canon_id(g, a.id), Any) : typeof(a)
+            T isa Type && T !== Union{} && isconcretetype(T) && T <: D
+        end
+    end
+end
+
+# Actual type queries select the fast loop; the original checked loop handles
+# all other types, including an empty domain whose checks must never run.
+function _plate_runtime_guard(inner::Plan, types)
+    condition = true
+    for check in inner.checks
+        required = _plate_check_signature(check.f)
+        length(required) == length(check.args) || return false
+        for (a, D) in zip(check.args, required)
+            T = a isa Value ? get(types, canon_id(inner.graph, a.id), Any) : typeof(a)
+            test = Expr(:&&, Expr(:call, GlobalRef(Base, :isconcretetype), T),
+                Expr(:call, GlobalRef(Core, :(<:)), T, D))
+            condition = condition === true ? test : Expr(:&&, condition, test)
+        end
+    end
+    condition
+end
+
 # Branch metadata is read with the `getfield` builtin and without specializing:
 # every authored branch is a new concrete type, and these lowering queries must
 # not compile per model (the construction rule of the primer's cold-construction
@@ -4360,7 +4536,8 @@ Base.@nospecializeinfer function _lower_authored_plate_native!(
         body, runtime_ops, runtime_recipes,
         @nospecialize(op::_AuthoredPlateOp), @nospecialize(callargs), @nospecialize(callvalues),
         pointwise_lhs, total_lhs; recycled = nothing,
-        input_type_hints = nothing, element_type = nothing, into::Bool = false,
+        input_type_hints = nothing, contract_types = nothing,
+        element_type = nothing, into::Bool = false,
         total_fold = sum, program::Bool = false, readonly_slices = Set{Int}(),
         batch = nothing, cell::Union{Nothing,Symbol} = nothing, one::Bool = false)
     # `into`: `pointwise_lhs` already holds a buffer at least as long as the
@@ -4490,7 +4667,7 @@ Base.@nospecializeinfer function _lower_authored_plate_native!(
     result = _lower_authored_plate_cells_native!(body, runtime_ops, runtime_recipes,
         inner_kernel, atomic, callargs, callvalues, raw_arguments,
         prepared_arguments, marker, output_axes, pointwise_lhs, total_lhs;
-        recycled, input_type_hints, element_type, into, total_fold, program,
+        recycled, input_type_hints, contract_types, element_type, into, total_fold, program,
         deferred, readonly_slices, batch, cell, one)
     # No program took the prepared arguments: prepare them where they stood.
     deferred === nothing || isempty(deferred) ||
@@ -4508,7 +4685,8 @@ Base.@nospecializeinfer function _lower_authored_plate_cells_native!(
         @nospecialize(atomic), @nospecialize(callargs), @nospecialize(callvalues),
         raw_arguments, prepared_arguments, marker,
         output_axes, pointwise_lhs, total_lhs; recycled = nothing,
-        input_type_hints = nothing, element_type = nothing, into::Bool = false,
+        input_type_hints = nothing, contract_types = nothing,
+        element_type = nothing, into::Bool = false,
         unswitch::Bool = true, cells::Bool = true, nonempty::Bool = false,
         types = nothing, total_fold = sum, program::Bool = false,
         deferred = nothing, readonly_slices = Set{Int}(), batch = nothing,
@@ -4559,13 +4737,13 @@ Base.@nospecializeinfer function _lower_authored_plate_cells_native!(
         try
             types = _plate_cell_types!(runtime_ops, runtime_recipes,
                 inner_kernel, atomic, callargs, callvalues, raw_arguments,
-                input_type_hints;
+                input_type_hints; contract_types,
                 result_slot = _plate_stores_cells(pointwise_lhs, into, cells))
         finally
             scheduled && task_local_storage(_SCHEDULED_PREFIX_LOWERING, true)
         end
     end
-    (; op_offset, scan_offsets, plate_type_exprs, nested, lane_arms) = types
+    (; op_offset, scan_offsets, plate_type_exprs, nested, lane_arms, guard_condition) = types
     inferred_eltype = nested === nothing ?
         get(plate_type_exprs, canon_id(inner.graph, only(inner.want).id),
             GlobalRef(Core, :Any)) : nested.type
@@ -4577,6 +4755,34 @@ Base.@nospecializeinfer function _lower_authored_plate_cells_native!(
     push!(body.args, Expr(:(=), plate_eltype, element_type !== nothing ? element_type :
         Expr(:call, GlobalRef(@__MODULE__, :_plate_result_eltype),
              inferred_eltype, valtype(only(inner.want)))))
+    if guard_condition !== nothing && cells &&
+            get(task_local_storage(), _CELL_SLOTS, nothing) === nothing
+        # Separate local bindings keep the two constant-sized variants
+        # independent for the following source/factor passes.
+        fast, fallback = Expr(:block), Expr(:block)
+        guard = _plate_runtime_guard(inner,
+            Dict(id => T for (id, T) in zip(keys(guard_condition),
+                _bind_native_type_exprs!(body, collect(values(guard_condition))))))
+        fastlocals = Dict(id => gensym(name) for (id, name) in locals)
+        _lower_authored_plate_loop_native!(fast, inner, inner_kernel, atomic,
+            callargs, callvalues, raw_arguments, prepared_arguments, marker,
+            output_axes, pointwise_lhs, total_lhs, recycled, into, cells,
+            plate_eltype, gensym(:plate_index), gensym(:plate_previous),
+            gensym(:plate_first), root_positions,
+            dependencies, fastlocals, op_offset, scan_offsets, plate_type_exprs,
+            nothing, lane_arms; nonempty, total_fold, runtime_ops, runtime_recipes,
+            program, deferred = deferred === nothing ? nothing : copy(deferred),
+            readonly_slices, batch = nothing, cell, one)
+        _lower_authored_plate_loop_native!(fallback, inner, inner_kernel, atomic,
+            callargs, callvalues, raw_arguments, prepared_arguments, marker,
+            output_axes, pointwise_lhs, total_lhs, recycled, into, cells,
+            plate_eltype, index, previous, first_coordinate, root_positions,
+            dependencies, locals, op_offset, scan_offsets, plate_type_exprs, nested,
+            lane_arms; nonempty, total_fold, runtime_ops, runtime_recipes, program,
+            deferred, readonly_slices, batch = nothing, cell, one)
+        push!(body.args, Expr(:if, guard, fast, fallback))
+        return body
+    end
     _lower_authored_plate_loop_native!(body, inner, inner_kernel, atomic,
         callargs, callvalues, raw_arguments, prepared_arguments, marker,
         output_axes, pointwise_lhs, total_lhs, recycled, into, cells,
@@ -4592,7 +4798,8 @@ end
 Base.@nospecializeinfer function _plate_cell_types!(
         runtime_ops, runtime_recipes, @nospecialize(inner_kernel),
         @nospecialize(atomic), @nospecialize(callargs), @nospecialize(callvalues),
-        raw_arguments, input_type_hints; result_slot::Bool = false)
+        raw_arguments, input_type_hints; result_slot::Bool = false,
+        contract_types = nothing)
     inner = getfield(inner_kernel, :plan)::Plan
     op_offset = length(runtime_ops)
     append!(runtime_ops, _kernel_ops(inner_kernel))
@@ -4614,12 +4821,17 @@ Base.@nospecializeinfer function _plate_cell_types!(
     # narrowed at runtime by `_narrow_plate_output`, and a total starts from its
     # first cell (`_plate_total_seed`).
     plate_type_exprs = Dict{ValueId,Any}()
+    actual_type_exprs = Dict{ValueId,Any}()
     for (position, input) in enumerate(inner.have)
         cid = canon_id(inner.graph, input.id)
         plate_type_exprs[cid] =
             (position in atomic || valtype(callvalues[position]) <: Number) ?
                 Expr(:call, GlobalRef(Base, :typeof), callargs[position]) :
                 Expr(:call, GlobalRef(Base, :eltype), raw_arguments[position])
+        actual_type_exprs[cid] = position in atomic || raw_arguments[position] === nothing ?
+            Expr(:call, GlobalRef(Base, :typeof), callargs[position]) :
+            Expr(:call, GlobalRef(@__MODULE__, :_plate_guard_argument_type),
+                Expr(:call, GlobalRef(Core, :typeof), raw_arguments[position]))
         if input_type_hints !== nothing
             hint = Expr(:call, GlobalRef(@__MODULE__, :_plate_argument_type),
                         input_type_hints[position], position in atomic)
@@ -4631,12 +4843,17 @@ Base.@nospecializeinfer function _plate_cell_types!(
     # Invocation guards retain the graph emitter's dependency schedule.
     # Typed locals alone use the ordinary dimensional plate schedule below,
     # with declarations inside its execution scope.
-    nested = (!isempty(inner.checks) ||
+    arguments = contract_types === nothing ? nothing :
+        Any[_plate_contract_argument_type(T, i in atomic) for (i, T) in enumerate(contract_types)]
+    nested = (!_plate_guards_proven(inner, arguments) ||
               any(r -> r.op isa _AuthoredPlateOp, inner.recipes)) ?
         _plate_nested_native!(runtime_ops, runtime_recipes, inner_kernel,
             Any[plate_type_exprs[canon_id(inner.graph, v.id)] for v in inner.have],
             atomic, callvalues; result_slot) :
         nothing
+    runtime_guard = nested !== nothing && !isempty(inner.checks) &&
+        _plate_guards_ordered(inner) && !_owns_array_regions(inner) &&
+        !any(r -> r.op isa Union{_AuthoredPlateOp,_AuthoredScanOp}, inner.recipes)
     for (recipe_index, recipe) in enumerate(inner.recipes)
         input_type_exprs = Any[
             get(plate_type_exprs, canon_id(inner.graph, input.id),
@@ -4659,8 +4876,16 @@ Base.@nospecializeinfer function _plate_cell_types!(
             _slot_type_expr(recipe, op_offset + recipe_index, input_type_exprs) : scan_type
         plate_type_exprs[output_cid] = _declared_body_type(true, recipe,
             only(recipe.outputs), inferred)
+        if runtime_guard
+            actual_inputs = Any[get(actual_type_exprs, canon_id(inner.graph, v.id), Any)
+                                for v in recipe.inputs]
+            actual_type_exprs[output_cid] = _declared_body_type(true, recipe,
+                only(recipe.outputs), _slot_type_expr(recipe, op_offset + recipe_index,
+                                                      actual_inputs))
+        end
     end
-    (; op_offset, scan_offsets, plate_type_exprs, nested, lane_arms)
+    guard_condition = runtime_guard ? actual_type_exprs : nothing
+    (; op_offset, scan_offsets, plate_type_exprs, nested, lane_arms, guard_condition)
 end
 
 Base.@nospecializeinfer function _lower_authored_plate_loop_native!(
@@ -6581,6 +6806,7 @@ function _lower_with_ops_collecting(p::Plan;
                          inline_sources::Bool = _inline_sources_enabled(),
                          shares::Vector{Pair{Int,Symbol}} = Pair{Int,Symbol}[],
                          cell_have_types = nothing,
+                         contract_have_types = nothing,
                          plate_programs::Bool = false)
     # The footprint variant (`partition_footprint`, plate_partition.jl): the
     # body records every read of a HAVE port and returns them instead of the
@@ -6588,7 +6814,7 @@ function _lower_with_ops_collecting(p::Plan;
     footprint && return task_local_storage(_FOOTPRINT, _FootprintRecords(footprint_selection)) do
         _lower_with_ops_collecting(p; inline_embedded, native_passes, declare, recycle, pushdowns, outline,
                                    plate_element_types, type_hints, exemplar_types, inline_sources,
-                                   shares, cell_have_types)
+                                   shares, cell_have_types, contract_have_types)
     end
     # Only the lowering the footprint was asked for records reads and returns
     # them: a lowering nested in it (a plate body, an embedded kernel) runs
@@ -6598,7 +6824,7 @@ function _lower_with_ops_collecting(p::Plan;
         recording.active && return task_local_storage(_FOOTPRINT, nothing) do
             _lower_with_ops_collecting(p; inline_embedded, native_passes, declare, recycle, pushdowns, outline,
                                        plate_element_types, type_hints, exemplar_types, inline_sources,
-                                       shares, cell_have_types)
+                                       shares, cell_have_types, contract_have_types)
         end
         recording.active = true
     end
@@ -6627,6 +6853,7 @@ function _lower_with_ops_collecting(p::Plan;
         p = _cell_compose_shared(p)
     end
     g = p.graph
+    contract_value_types = nothing
     names = _varnames(p)
     if value_ids !== nothing
         for (id, name) in names
@@ -6748,6 +6975,13 @@ function _lower_with_ops_collecting(p::Plan;
 
         if inline_embedded && r.op isa _AuthoredPlateOp
             callvalues = r.inputs
+            contract_types = nothing
+            if !isempty(r.op.kernel.plan.checks)
+                contract_value_types === nothing && (contract_value_types =
+                    _plate_contract_value_types(p; have_types = contract_have_types))
+                contract_types = Any[get(contract_value_types, canon_id(g, v.id), Any)
+                                     for v in r.inputs]
+            end
             # The emitted body and its operation table are built together,
             # so shared branches can use the exact HAVE types promised by
             # exemplar preparation as well as declared input types. A nested
@@ -6835,7 +7069,7 @@ function _lower_with_ops_collecting(p::Plan;
                 _lower_authored_plate_native!(
                     Expr(:block), runtime_ops, runtime_recipes, r.op, callargs,
                     callvalues, pointwise_lhs, total_lhs; recycled = recycled(pointwise_id),
-                    total_fold,
+                    total_fold, contract_types,
                     input_type_hints = type_hints === nothing ? nothing :
                         Any[type_hints[canon_id(g, v.id)] for v in r.inputs])
             elseif haskey(pending_scans, r.id)
@@ -6893,7 +7127,7 @@ function _lower_with_ops_collecting(p::Plan;
                 _lower_authored_plate_native!(
                     plate_body, runtime_ops, runtime_recipes, r.op, callargs, callvalues,
                     pointwise_lhs, raw_total; recycled = recycled(pointwise_id),
-                    total_fold, program = own_program,
+                    total_fold, contract_types, program = own_program,
                     readonly_slices, batch,
                     element_type = plate_element_types ?
                         first(_declared_array_layout(valtype(pointwise))) : nothing,
@@ -7098,9 +7332,12 @@ function _lower_with_ops_collecting(p::Plan;
             if exemplar_types !== nothing && inferred_exemplar_types === nothing
                 inferred_exemplar_types = _plate_inferred_input_types(p; exemplar_types)
             end
+            contract_value_types === nothing && (contract_value_types =
+                _plate_contract_value_types(p; have_types = contract_have_types))
             ast, constants, callables, recipes = _ls_region_program(
                 r.op.fast, r.op.literal, r.op.statistics;
                 exemplar_types = _ls_region_exemplar_types(g, r.op, inferred_exemplar_types),
+                contract_have_types = contract_value_types,
                 native_passes = false,
                 declare, recycle, pushdowns, outline, plate_element_types,
                 inline_sources, plate_programs, value_ids = region_ids)

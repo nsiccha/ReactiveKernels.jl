@@ -16,6 +16,19 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.447
+
+Grouped plate sums and bound least-squares statistics remain available after
+authored declaration checks. Their type proofs use enforced declarations and
+actual operation results, including aliases and producer plates. An uncertain
+proof retains the original checked computation; custom broadcasting and local
+conversions keep their Julia behavior.
+
+Native plate lowering can select a dimensional loop from runtime type evidence
+while retaining a checked fallback. This preserves argument evaluation order,
+empty domains and lazy branches without repeating bodies according to data
+length. Guard-only evidence adds no observable container type queries.
+
 ## 0.1.446
 
 Declared-local type prediction follows Julia's typed assignment, including the
