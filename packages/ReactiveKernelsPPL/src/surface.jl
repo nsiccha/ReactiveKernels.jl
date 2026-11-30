@@ -1574,6 +1574,22 @@ function _plan_rkppl(ast, nested_broadcasts::Set{Symbol}, input_data::Set{Symbol
         union(model_names, _expr_names(ast));
         resolve = a -> _resolve_module_calls(a, mod, model_names,
             "gather index `$(repr(a))`"))
+    # Arithmetic over explicitly supplied values is ordinary Julia, even
+    # when names-only lowering cannot yet know whether an input is a number
+    # or an array. Resolve its operator calls before shape canonicalization;
+    # implicit coefficient expressions retain their predictor grammar.
+    arithmetic_defs = Dict{Symbol,Any}(det)
+    arithmetic_parameters = Set{Symbol}(s.lhs for s in sample if s.lhs ∉ data)
+    arithmetic_numbers = Set{Symbol}(s.lhs for s in sample if s.lhs ∉ data &&
+        !s.broadcast && s.dims === nothing && _scalar_sampling_constructor(s.rhs))
+    arithmetic_arrays = setdiff(arithmetic_parameters, arithmetic_numbers)
+    arithmetic_values = union(data, arithmetic_parameters,
+        Set{Symbol}(nm for (nm, _, _, _) in plate_specs),
+        Set{Symbol}(st for s in scans for st in s.states))
+    det = Pair{Symbol,Any}[nm => (_data_only(rhs, arithmetic_values, arithmetic_defs) &&
+        !_sampling_number(rhs, arithmetic_numbers, arithmetic_arrays,
+            arithmetic_defs, data, mod) ? _whole_arithmetic_calls(rhs) : rhs)
+        for (nm, rhs) in det]
     # A data-only module value a response reads per observation is that
     # observation column or matrix (user decision `0z5bsqi`, prong
     # `in_model`): it lowers as data, computed once by `bind_data`, which
