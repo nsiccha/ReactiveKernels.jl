@@ -5188,7 +5188,8 @@ function _categorical_plate_cell(c, plate_defs::Set{Symbol}, data::Set{Symbol})
     Meta.isexpr(lhs, :ref) && lhs.args[1] in data || return c
     rhs = c.args[3]
     Meta.isexpr(rhs, :call, 2) && rhs.args[1] === :Categorical &&
-        rhs.args[2] isa Symbol && rhs.args[2] ∉ plate_defs && return c
+        rhs.args[2] isa Symbol && rhs.args[2] ∉ plate_defs &&
+        rhs.args[2] ∉ data && return c
     Meta.isexpr(rhs, :call, 2) && rhs.args[1] === :Categorical || return c
     p = rhs.args[2]
     if Meta.isexpr(p, :call, 3) && p.args[1] === :* && p.args[2] isa Symbol &&
