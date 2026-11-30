@@ -14,6 +14,10 @@ dispatch and the original full-array shape checks must be proved; addition
 is not treated as a broadcast with singleton expansion.
 Typed identity assignments between plates do not hide these sums when the
 input already satisfies the declaration; real conversions remain in the graph.
+A dotted observation of a gather, `y[g] .~ Normal.(mu[rows[g]], sigma)` (inline
+or through a cell local `m = mu[rows[g]]`), is one such sum: one term per
+entry, labelled by its row of `mu`. A gather by a Boolean mask labels no term,
+so its sum stays in the outer.
 `cell_reductions(f)` gives the reductions in graph order;
 `reduction_rows(f, j, cell)` gives reduction `j`'s row labels in term order.
 When several operands gather different arrays, labels come from the first
@@ -22,7 +26,8 @@ gather; each term still reads all operands at its corresponding position.
 Use [`prepare_cell_factor_query`](@ref) for values and packed-coordinate
 footprints before selecting coordinates for [`prepare_cell_factor_ad`](@ref).
 Both prepare the outer density (`:outer`) or one
-summand (reduction index `j`). With no sums the outer is the ordinary cell.
+summand (reduction index `j`). With no sums the outer is the ordinary cell,
+reading what [`prepare_cell_query`](@ref) reads.
 The outer's sum inputs are independent values: their dependence on the packed
 point is supplied by the summand operators and the chain rule.
 
@@ -55,23 +60,28 @@ function prepare_cell_factors(built, plan::StructuralPlan, observation::Symbol;
     shared = isempty(rule) ? nothing : _make_cell_shared(parts, built.layout,
         last(only(rule)), exemplar, on_error)
     factor_bound = _query_bound(plan)
-    factors = if parts === nothing
-        _with_query_data(plan, spec, on_error) do cache
-            ReactiveKernels._cell_factor_graph(spec, want;
-                have, bound = factor_bound, on_error, locality, _data_cache = cache)
+    function factor_graph(flatten)
+        factors = if parts === nothing
+            _with_query_data(plan, spec, on_error) do cache
+                ReactiveKernels._cell_factor_graph(spec, want;
+                    have, bound = factor_bound, on_error, locality, _data_cache = cache,
+                    flatten)
+            end
+        else
+            Base.invokelatest(ReactiveKernels._cell_factor_graph, parts.residual,
+                spec.ports, spec.port_order; on_error, locality, flatten)
         end
-    else
-        Base.invokelatest(ReactiveKernels._cell_factor_graph, parts.residual,
-            spec.ports, spec.port_order; on_error, locality)
-    end
-    # Factoring exposes new expressions inside cells. Reintroduce the original
-    # data ports as bound HAVE values so ordinary partial evaluation can hoist
-    # those expressions too. The shared frontier stays a live HAVE boundary.
-    if parts !== nothing
-        for name in keys(factor_bound)
-            name in factors.spec.have_names || push!(factors.spec.have_names, name)
+        # Factoring exposes new expressions inside cells. Reintroduce the original
+        # data ports as bound HAVE values so ordinary partial evaluation can hoist
+        # those expressions too. The shared frontier stays a live HAVE boundary.
+        if parts !== nothing
+            for name in keys(factor_bound)
+                name in factors.spec.have_names || push!(factors.spec.have_names, name)
+            end
         end
+        factors
     end
+    factors = factor_graph(true)
     gathered = NamedTuple[]
     for s in factors.sums
         rows = ReactiveKernels._cell_factor_rows(factors.spec, s.argument; bound = factor_bound)
@@ -89,6 +99,14 @@ function prepare_cell_factors(built, plan::StructuralPlan, observation::Symbol;
         inputs = Set(id(factors.spec[n]) for n in rowhave)
         _, available = ReactiveKernels._executable_prefix(g, collect(eachindex(g.recipes)), inputs)
         filter!(s -> id(s.positions) in available, innermost)
+    end
+    # With no sum to factor, the outer is the ordinary cell. Where the
+    # flattened graph lost a vector gather's row demand (`m = mu[rows[g]]` reads
+    # all of `mu`), build it unflattened: it reads what the cell query reads.
+    # Otherwise keep the flattened graph, which reads the same; it also accepts
+    # values the cell query cannot type (an untyped helper's).
+    if isempty(innermost) && isempty(enclosing) && factors.lost_rows
+        factors = factor_graph(false)
     end
     reductions = map(innermost) do s
         kernel = Base.invokelatest(_prepare_cached, plan, factors.spec; have = rowhave,
