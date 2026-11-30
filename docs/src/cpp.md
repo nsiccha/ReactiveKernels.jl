@@ -4,6 +4,11 @@ Use `cpp_source` to emit a complete C++17 translation unit for one scalar or
 vector query. Julia generates the source; a C++ compiler builds the resulting
 numerical function. The source string includes its runtime helpers.
 
+Immediate recipe closures carry an inlining attribute on GCC and Clang so their
+numerical bodies are visible together before ordinary Enzyme differentiation.
+Other compilers receive ordinary closures. This changes neither the exported
+ABI nor the model's runtime loops, bounds checks or error handling.
+
 ## Emit a recurrence
 
 This graph produces a trajectory and its sum. The scan length comes from the
