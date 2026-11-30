@@ -1091,3 +1091,92 @@ end
         @test isnan(vliteral) && any(isnan, gliteral)
     end
 end
+
+# Plain Enzyme over a NonAllocatingKernel (snag plain-enzyme-wit-f04ab36b). The
+# kernel holds the buffers its steps fill. Received as constant data
+# (`Enzyme.Const`), those buffers were treated as holding no derivatives, and a
+# value read back from one lost its derivative with no error: 0.0 for
+# `naad_plain_twice`, in Reverse and Forward mode. Unannotated, Enzyme could
+# not prove the kernel readonly and raised `EnzymeMutabilityException`. A
+# differentiated call runs the same body over fresh slots instead.
+@kernel naad_plain_twice(u::Float64, x::Vector{Float64}) = begin
+    z = exp.(u .* x)
+    s = sum(z)
+    t = sum(z .* x)
+    total = s + t
+end
+@kernel naad_plain_dense(u::Vector{Float64}, A::Matrix{Float64}) = begin
+    z = A * u
+    w = exp.(z)
+    total = sum(w) + sum(w .* z) + sum(abs2, A' * w)
+end
+function naad_plain_gradient(k, u)
+    du = zero(u)
+    Enzyme.autodiff(Enzyme.Reverse, Enzyme.Const(k), Enzyme.Active, Enzyme.Duplicated(copy(u), du))
+    du
+end
+naad_plain_bytes(k, args...) = @allocated k(args...)
+# DifferentiationInterface's form of `Enzyme.Const(k)`.
+const NA_AD_CONST_BACKEND = AutoEnzyme(; mode = Enzyme.Reverse,
+                                       function_annotation = Enzyme.Const)
+@testset "plain Enzyme differentiates a NonAllocatingKernel through its buffers" begin
+    @testset "a scalar input read by two sums" begin
+        k = prepare_nonallocating(naad_plain_twice)
+        @test occursin("__cache_apply__", string(code_expr(k)))
+        # Differentiation writes nothing into the kernel: its slots keep the
+        # buffers a primal call left, and the next primal call reuses them.
+        x = [0.0, 0.5, -0.25]
+        k(0.3, x)
+        bytes = naad_plain_bytes(k, 0.3, x)
+        held = map(slot -> slot isa Base.RefValue ? slot[] : slot, k.caches)
+        @test any(!isnothing, held)
+        Enzyme.autodiff(Enzyme.Reverse, Enzyme.Const(k), Enzyme.Active,
+                        Enzyme.Active(0.7), Enzyme.Const(2 .* x))
+        Enzyme.autodiff(Enzyme.Forward, Enzyme.Const(k),
+                        Enzyme.Duplicated(0.7, 1.0), Enzyme.Const(2 .* x))
+        @test all(map((slot, h) -> (slot isa Base.RefValue ? slot[] : slot) === h,
+                      k.caches, held))
+        @test naad_plain_bytes(k, 0.3, x) == bytes
+        for x in ([0.0, 0.5, -0.25], Float64[]), u in (0.0, 0.3)
+            slope = sum(x .* exp.(u .* x)) + sum(x .^ 2 .* exp.(u .* x))
+            @test Enzyme.autodiff(Enzyme.Reverse, Enzyme.Const(k), Enzyme.Active,
+                Enzyme.Active(u), Enzyme.Const(x))[1][1] ≈ slope atol = 1e-14
+            @test only(Enzyme.autodiff(Enzyme.Forward, Enzyme.Const(k),
+                Enzyme.Duplicated(u, 1.0), Enzyme.Const(x))) ≈ slope atol = 1e-14
+            # An unannotated closure over the kernel: the differentiated call
+            # writes nothing into it, so the backend's readonly check passes.
+            @test DifferentiationInterface.derivative(v -> k(v, x), NA_AD_BACKEND, u) ≈
+                  slope atol = 1e-14
+        end
+        @test k(0.3, x) == prepare(naad_plain_twice)(0.3, x)
+    end
+    @testset "matrix products and a nested plate of array cells" begin
+        u = [0.1, -0.2, 0.3, 0.05, 0.5, 0.7, 0.2, 0.9]
+        A = [sin(i + 3j) for i in 1:5, j in 1:8]
+        cells = (; have = (:u, :scale, :who), want = :total,
+                 bound = (; scale = 0.8, who = [1, 2, 1, 2, 2]))
+        dense = (; have = (:u, :A), want = :total, bound = (; A))
+        for (spec, options) in ((naad_reshaped_cells, cells), (naad_plain_dense, dense))
+            ordinary = prepare(spec; options...)
+            k = prepare_nonallocating(spec, u; options...)
+            g = ad_gradient(prepare_ad(ordinary, NA_AD_BACKEND, u; active = :u), u)
+            @test all(!iszero, g)
+            # Twice: a first call that seeded nothing into the kernel, and a
+            # second over the slots a primal call between them filled.
+            @test naad_plain_gradient(k, u) ≈ g rtol = 1e-12
+            k(u .+ 0.3)
+            @test naad_plain_gradient(k, u) ≈ g rtol = 1e-12
+            v = collect(range(-1.0, 1.0; length = 8))
+            @test only(Enzyme.autodiff(Enzyme.Forward, Enzyme.Const(k),
+                Enzyme.Duplicated(copy(u), v))) ≈ dot(g, v) rtol = 1e-12
+            @test DifferentiationInterface.gradient(k, NA_AD_CONST_BACKEND, u) ≈ g rtol = 1e-12
+            # Unannotated, Enzyme first proves the callable readonly. It cannot
+            # for a held matrix that two products read through `gemv!` (Enzyme
+            # snag reverse-enzyme-g-02b77914), one reason `prepare_ad` passes
+            # bound values as hidden operands (`_ad_kernel_call`).
+            spec === naad_reshaped_cells &&
+                @test DifferentiationInterface.gradient(k, NA_AD_BACKEND, u) ≈ g rtol = 1e-12
+            @test k(u) == ordinary(u)
+        end
+    end
+end

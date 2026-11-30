@@ -80,6 +80,55 @@ end
     end
 end
 
+# A nested plate slot in a differentiated call of its kernel
+# (`ReactiveKernels._nonalloc_differentiated_tables`): the kernel's own slot,
+# which this call only reads, for its cell kernel and the result type. The
+# plate runs its cells over fresh slots of that cell kernel and collects them
+# into a fresh array, so nothing it writes is the kernel's storage. The
+# differentiated program of `prepare_ad` owns a slot of its own and keeps the
+# driver above.
+struct _FreshNestedPlate{S}
+    slot::S
+end
+ReactiveKernels._nonalloc_fresh_seeded_slot(slot::Base.RefValue{<:_NestedPlateCache}) =
+    _FreshNestedPlate(slot)
+
+@inline _authored_plate_fresh_array(cache::Array{T},
+        combined_axes::Tuple{Vararg{Any,N}}) where {T,N} =
+    similar(cache, T, combined_axes)::Array{T,N}
+
+@generated function cache_apply!(fresh::_FreshNestedPlate{Base.RefValue{C}},
+        op::ReactiveKernels._AuthoredPlateOp{K,A}, args::Vararg{Any,N}) where {C<:_NestedPlateCache,K,A,N}
+    wrapped = gensym.([Symbol(:plate_operand_, i) for i in 1:N])
+    bindings = [:($(wrapped[i]) = args[$i]) for i in 1:N]
+    combined = foldl((ax, i) -> :(Base.Broadcast.broadcast_shape(
+        $ax, Base.axes($(wrapped[i])))), (i for i in 1:N if !(i in A)); init=:(()))
+    index = gensym(:plate_index)
+    cellargs = [i in A ? wrapped[i] :
+        :(Base.Broadcast._broadcast_getindex($(wrapped[i]), $index)) for i in 1:N]
+    cell, tables = gensym(:cell_kernel), gensym(:cell_tables)
+    F = fieldtype(fieldtype(C, :kernel), :f)
+    body = ReactiveKernels._differentiated_body_call_expr(F, :(getfield($cell, :f)),
+        Any[tables, cellargs...])
+    quote
+        $(Expr(:meta, :inline))
+        $(bindings...)
+        cache = getfield(fresh, :slot)[]
+        combined_axes = $combined
+        isempty(combined_axes) && throw(ArgumentError(
+            "an authored plate requires at least one non-Ref batched argument"))
+        result = _authored_plate_fresh_array(cache.result, combined_axes)
+        $cell = cache.kernel
+        $tables = ReactiveKernels._nonalloc_differentiated_tables($cell)
+        for $index in CartesianIndices(combined_axes)
+            # The cell's result can be a buffer of its slots, which the next
+            # cell fills again.
+            result[$index] = copy($body)
+        end
+        result
+    end
+end
+
 @inline function cache_apply!(slot::Base.RefValue{S}, op, args...) where {S}
     R = ReactiveKernels._nonalloc_step_type(S, op, args...)
     R isa Type && isconcretetype(R) && return _cache_apply_as!(slot, R, op, args...)

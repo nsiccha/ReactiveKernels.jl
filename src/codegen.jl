@@ -9941,11 +9941,69 @@ NonAllocatingKernel{S}(f::F, constants::K, callables::O, caches::C, cache_apply:
 # wrapper, whose own splat allocates per call past 32 HAVE ports
 # (`_native_body_call_expr`). Keep the public call nongenerated so reflection
 # over it continues to accept abstract argument types.
+#
+# A differentiated call runs the same body over fresh slots
+# (`_nonalloc_differentiated_tables`). The kernel's own slots hold the buffers
+# its steps fill, and a backend that receives the kernel as constant data
+# (`Enzyme.Const(k)`) treats memory reachable from it as holding no
+# derivatives: a value computed from an active argument and read back from a
+# slot lost its derivative, with no error (snag plain-enzyme-wit-f04ab36b).
+# Unannotated, Enzyme could not prove the kernel readonly. Fresh slots are
+# allocated inside the differentiated call, so the backend shadows them, and
+# nothing is written into the kernel. Every step then allocates its result
+# there, as `prepare`'s program does; `prepare_ad` is the gradient that reuses
+# buffers, and it enters the body through `_ADNonAllocatingKernelCall`, never
+# through this call.
+# `within_autodiff()` is the constant `false` outside differentiation and
+# Enzyme's interpreter folds it to `true` inside, so the primal call is
+# unchanged.
 @generated function _nonallocating_call(
         k::NonAllocatingKernel{F}, args::A, ::Val{N}) where {F,A<:Tuple,N}
     positional = Any[:(getfield(args, $index)) for index in 1:N]
-    _native_body_call_expr(F, :(k.f), Any[:(k.tables), positional...])
+    primal = _native_body_call_expr(F, :(k.f), Any[:(k.tables), positional...])
+    differentiated = _differentiated_body_call_expr(F, :(k.f),
+        Any[:($(GlobalRef(@__MODULE__, :_nonalloc_differentiated_tables))(k)), positional...])
+    :($(GlobalRef(EnzymeCore, :within_autodiff))() ? $differentiated : $primal)
 end
+
+# The tables a differentiated call reads: the kernel's constants, callables and
+# driver, and a fresh slot for each of its slots. The body reads them by field
+# name, as it reads `_NonallocTables`. An immutable record, so after inlining
+# the backend sees each field on its own and no constant value is stored into
+# memory it shadows.
+struct _NonallocFreshTables{K,O,C,A}
+    constants::K
+    callables::O
+    caches::C
+    cache_apply::A
+end
+
+@inline _nonalloc_differentiated_tables(k::NonAllocatingKernel) =
+    _NonallocFreshTables(getfield(k, :constants), getfield(k, :callables),
+        _nonalloc_fresh_caches(getfield(k, :caches)), getfield(k, :cache_apply))
+
+# One fresh slot per slot, unrolled: `map` over a tuple of more than 32 slots
+# would build it through a `Vector{Any}`.
+@generated _nonalloc_fresh_caches(caches::C) where {C<:Tuple} =
+    Expr(:tuple, (:(_nonalloc_fresh_slot(getfield(caches, $i))) for i in 1:fieldcount(C))...)
+
+# A slot as preparation leaves it. Every slot whose type admits `nothing`
+# starts there, and each step that finds `nothing` allocates its result and
+# keeps it (`cache_apply`, `_lane_acquire`, `_array_header!`). A step without a
+# slot keeps none.
+@inline _nonalloc_fresh_slot(::Nothing) = nothing
+_nonalloc_fresh_slot(slot) = _nonalloc_no_fresh_slot(slot)
+@inline _nonalloc_fresh_slot(slot::Base.RefValue{T}) where {T} =
+    Nothing <: T ? Base.RefValue{T}(nothing) : _nonalloc_fresh_seeded_slot(slot)
+# A slot preparation seeds with a value of its own is fresh only by a method for
+# its kind; the MutatingFunctions extension's nested plate slot has one. Any
+# other kind refuses, rather than give the backend the kernel's own storage.
+_nonalloc_fresh_seeded_slot(slot) = _nonalloc_no_fresh_slot(slot)
+@noinline _nonalloc_no_fresh_slot(slot) = throw(ArgumentError(
+    "a NonAllocatingKernel called inside automatic differentiation runs over " *
+    "fresh cache slots, and it has no fresh form for a slot of type " *
+    "$(typeof(slot)). Differentiate it through `prepare_ad`, whose gradient " *
+    "owns its caches"))
 
 @inline function (k::NonAllocatingKernel{F,K,O,C,A,IN,OUT,S})(
         args::Vararg{Any,N}) where {F,K,O,C,A,IN,OUT,S,N}
