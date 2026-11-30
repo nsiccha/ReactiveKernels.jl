@@ -1,6 +1,7 @@
 module CppNegativeBinomialTests
 
 using Test, Libdl, ReactiveKernels
+import SpecialFunctions
 using ReactiveKernelsDistributionKernels: DistributionKernelSources
 using ReactiveKernelsDistributionKernels.DistributionKernelSources:
     negative_binomial2, dirichlet_multinomial_logdensity
@@ -19,7 +20,9 @@ end
     # The DK caller must read the same recorded Stirling threshold as RK.
     @test DistributionKernelSources._logrising_stirling_min === ReactiveKernels._logrising_stirling_min
     dm = prepare(dirichlet_multinomial_logdensity)
-    lg = DistributionKernelSources.loggamma
+    # The independent BigFloat oracle must retain high precision, rather than
+    # call the model's owned Float64-returning derivative wrapper.
+    lg = SpecialFunctions.loggamma
     for alpha in ([0.2,0.5,0.3],[255.0,256.0,257.0],[1e12,2e12,3e12])
         counts = [1,2,3]; n = sum(counts)
         reference = setprecision(BigFloat,256) do
