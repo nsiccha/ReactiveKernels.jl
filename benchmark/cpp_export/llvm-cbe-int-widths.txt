@@ -2,12 +2,13 @@ LLVM-CBE integer-width patch
 Upstream base: a13fcf3b27079f4989902594b7c72f81f75c5357, with
 llvm-cbe-compat.patch applied first
 
-Apply llvm-cbe-compat.patch, llvm-cbe-freeze.patch and then
-llvm-cbe-int-widths.patch to a separate upstream checkout (git apply; this
-patch adds two source files), rebuild its llvm-cbe executable, then run:
+Apply llvm-cbe-compat.patch, then llvm-cbe-freeze.patch,
+llvm-cbe-bit-counts.patch and llvm-cbe-int-widths.patch to a separate upstream
+checkout (git apply; this patch adds two source files), rebuild its llvm-cbe
+executable, then run:
   bash check_cbe_int_widths.sh /path/to/llvm-cbe NEW_OUTPUT_DIR \
     gcc clang-21 clang-22
-The freeze patch and this one apply in either order and give the same
+The three patches after the compat patch apply in any order and give the same
 sources. This patch also works without the freeze patch; the check then
 leaves freeze out and says so.
 
@@ -70,7 +71,7 @@ uses them:
   helpers for sadd and ssub.
 Measured per test group and width (532 runs, GCC 15.2): 43 exports refused or
 aborted, 64 produced C that does not compile, and in the rest 438 of 1012
-compared functions returned a wrong result. None of the 14 model exports in
+compared functions returned a wrong result. None of the 17 model exports in
 the owner's scratch on that day contains an odd width or one of the
 intrinsics named above, and the patch changes none of their exported C, so
 no exported model was affected.
@@ -91,7 +92,10 @@ What the patch does:
   instructions first: abs, usub.sat, sadd.sat, ssub.sat, sadd, ssub, umul and
   smul with overflow, bitreverse, fshl and fshr at every width, and smax,
   smin, umax, umin, ctpop, ctlz, cttz, bswap, uadd.sat, uadd and usub with
-  overflow and expect at odd widths (uadd.sat also at 128 bits).
+  overflow and expect at odd widths (uadd.sat also at 128 bits). An odd-width
+  ctpop, ctlz or cttz becomes the count of the C integer that holds it, so
+  with llvm-cbe-bit-counts.patch a count of up to 64 bits has no loop; 65 to
+  128 bits keep upstream's loop.
 - The printer refuses any computation on an odd integer that reaches it, with
   the instruction and function named, so a case the rewrite misses is an
   export error and not a wrong value.
@@ -140,19 +144,23 @@ Limits:
   pseudo-random ones. All six compiler and standard combinations, with early
   and late local declarations, and each compiler at -O0, print exactly what
   LLVM's own code prints (15 builds): 1801 functions with the freeze patch
-  applied, 1782 without it. A GCC build with -fsanitize=undefined,address
-  reports nothing. Four refusal modules are diagnosed with exit 1.
+  applied, 1782 without it, each also with llvm-cbe-bit-counts.patch
+  applied. A GCC build with -fsanitize=undefined,address reports nothing.
+  Four refusal modules are diagnosed with exit 1.
+- The three patches after the compat patch give identical sources in all six
+  orders.
 - The check fails without this patch: the exporter aborts on
   llvm.bitreverse.i2.
 - check_cbe_compat.sh passes with and without this patch. Its example of a
   freeze that must be refused is now a scalable vector, because a frozen
   i100 is exported once this patch is applied.
-- Model exports, three runs each. The seven that need no freeze give
-  byte-identical C with and without this patch. With the freeze patch, 12 of
-  the 14 are byte-identical with and without this patch. The other two (the
-  default GP gradient and the combined GP model) are not reproducible from
-  run to run by the exporter itself: the same executable writes one of two
-  files that hold the same lines with the unnamed struct declarations in
-  another order. Both files appear with and without this patch.
+- Model exports: the 17 optimized.ll in the owner's scratch, three runs each
+  through the exporter with the compat, freeze and bit-counts patches and
+  through the same exporter with this patch as well. All 17 give one
+  byte-identical C file per model, the same with and without this patch.
+  In an earlier measurement before the bit-counts patch, the exporter itself
+  sometimes wrote the default GP gradient and the combined GP model with
+  their unnamed struct declarations in another order, with and without this
+  patch; that run-to-run reordering is not caused by this patch.
 
 No upstream issue, message or publication was sent.

@@ -35,8 +35,9 @@ exported C. `llvm-cbe-bit-counts.patch` exports the counts for `i8`, `i16`,
 `i32` and `i64` without a loop.
 
 For Clang C compilation or C23, apply the accompanying
-`llvm-cbe-compat.patch` to that CBE revision, then `llvm-cbe-freeze.patch` and
-`llvm-cbe-bit-counts.patch`, and rebuild. The reduced regression
+`llvm-cbe-compat.patch` to that CBE revision, then `llvm-cbe-freeze.patch`,
+`llvm-cbe-bit-counts.patch` and `llvm-cbe-int-widths.patch` in any order, and
+rebuild. The reduced regression
 `check_cbe_compat.sh` checks allocation attributes, local inline linkage,
 integer-to-boolean truncation, `freeze` and the bit counts against LLVM's own
 code. Details, limits and tested compilers are recorded in
