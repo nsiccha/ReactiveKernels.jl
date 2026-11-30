@@ -1,0 +1,116 @@
+# Wren models
+
+Load WrenCore and WrenDists beside ReactiveKernelsPPL to translate a [Wren](https://github.com/JuliaBayes/Wren.jl) model into an `@rkppl` program, or a program into a Wren model. Both languages state a model as Julia statements around `~`, so a translation maps statement to statement and leaves every other expression as written. The translated model has the same joint density at the same parameter values, under the same parameter names.
+
+The four entry points are public and not exported: `from_wren`, `rkppl_source`, `to_wren` and `wren_source`. WrenCore and ReactiveKernelsPPL both export `condition`, so import one of the two packages by name.
+
+## From Wren
+
+`rkppl_source` returns the translated program as a Julia expression. `from_wren` binds that program to the model's arguments and observes what the Wren model observes: its `@observe` statements and its conditioned values.
+
+```@example wren
+using ReactiveKernelsPPL
+using ReactiveKernelsPPL: from_wren, rkppl_source, to_wren, wren_source
+using WrenCore: WrenCore, @wren
+using WrenDists: WrenDists
+
+@wren function radon(J, county, floor_measure, log_radon)
+    @iid alpha ~ WrenDists.Flat() size=J
+    beta ~ WrenDists.Normal(0.0, 10.0)
+    mu_alpha ~ WrenDists.Normal(0.0, 10.0)
+    sigma_alpha ~ WrenDists.HalfNormal(0.0, 1.0)
+    sigma_y ~ WrenDists.HalfNormal(0.0, 1.0)
+    @observe @iid alpha ~ WrenDists.Normal(mu_alpha, sigma_alpha) size=J
+    mu = alpha[county] .+ beta .* floor_measure
+    @batch for i in eachindex(log_radon)
+        @observe log_radon[i] ~ WrenDists.Normal(mu[i], sigma_y)
+    end
+    return nothing
+end
+
+county = [1, 2, 2, 3, 4, 4, 1]
+floor_measure = [0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 0.0]
+log_radon = [0.3, 1.2, -0.4, 0.8, 1.9, 0.1, 0.6]
+wren_model = radon(4, county, floor_measure, log_radon)
+rkppl_source(wren_model)
+```
+
+The program reads as an `@rkppl` author would write it. A repeated draw is a declared array, the loop over observations is one dotted statement, and the intercepts have one declaration: Wren's flat prior followed by an observation of the same parameter states that parameter's density, which an `@rkppl` program states once.
+
+The bound plan evaluates like any other. Its density at a point equals Wren's.
+
+```@example wren
+plan = from_wren(wren_model)
+built = build_kernel(plan)
+point = (; alpha=[0.1, -0.3, 0.5, 0.2], beta=0.4, mu_alpha=0.1, sigma_alpha=0.8, sigma_y=1.1)
+u = unconstrain(built.layout, point)
+density = prepare_query(built, plan, :sampler)
+rkppl_value = density(u) - logjac(built.layout, u)
+wren_value = WrenCore.logjoint(wren_model, WrenCore.VarNamedTuple(; point...))
+(rkppl_value, wren_value)
+```
+
+`loops = :plate` keeps every loop as a `@plate` instead of writing dotted statements. A loop is also kept when a dotted statement would not mean the same: when its cells bind locals, read the index other than as `array[i]`, or share an array whole.
+
+```@example wren
+rkppl_source(wren_model; loops=:plate)
+```
+
+## To Wren
+
+`wren_source` returns the `@wren` function a program translates to, and `to_wren` the Wren model, called with the program's inputs. Both take a captured model, a binding or a bound plan. The inputs become the function's arguments and the observations become `@observe` statements.
+
+```@example wren
+program = @rkppl begin
+    mu ~ Normal(0, 5)
+    tau ~ HalfCauchy(5)
+    theta[axes(y, 1)] .~ Normal.(mu, tau)
+    y .~ Normal.(theta, sigma)
+end
+
+schools = program(; sigma=[15.0, 10.0, 16.0, 11.0]) | (; y=[28.0, 8.0, -3.0, 7.0])
+wren_source(schools; name=:schools)
+```
+
+```@example wren
+school_point = (; mu=4.0, tau=3.0, theta=[10.0, 6.0, 1.0, 5.0])
+school_model = to_wren(schools; name=:schools)
+WrenCore.logjoint(school_model, WrenCore.VarNamedTuple(; school_point...))
+```
+
+A dotted statement becomes a loop when its arguments are numbers and vectors, read element by element. A vector written inline, such as `a .+ b .* x`, is first bound to a name made of the observed array and the argument's WrenDists field (`y_μ`), because Wren batches a loop only over named vectors. Writing the loop needs the shape of each argument before the model runs. It is known for data, declared parameters and definitions over them. An argument computed by a function of parameters whose result shape is not known is refused; name it in a definition written with dotted operations.
+
+`rkppl_source` and `wren_source` return expressions without source lines, for reading. `from_wren` and `to_wren` return the models.
+
+## Statements
+
+| Wren | `@rkppl` |
+| --- | --- |
+| `x ~ D(a, b)` | `x ~ D(a, b)` |
+| `@iid x ~ D(a, b) size=n` | `x[1:n] .~ D.(a, b)` |
+| `@observe y ~ D(a, b)`, or `model \| (; y)` | `y ~ D(a, b)`, observed |
+| `@observe @iid y ~ D(a, b)` | `y .~ D.(a, b)`, observed |
+| `for i in R … end`, `@batch for i in R … end` | dotted statements, or `@plate for i in R … end` |
+| `name = value`, `@track name = value` | `name = value` |
+| flat prior on `x`, then `@observe x ~ D(a, b)` | `x ~ D(a, b)`, or `x ~ restricted(D(a, b), lo, hi)` on a bounded flat prior |
+| `x ~ independent(D.(a, b))` | `x[axes(a, 1)] .~ D.(a, b)`, a vector among `a`, `b` |
+| `x ~ iid(D(a, b), n)` | `x[1:n] .~ D.(a, b)` |
+
+The WrenDists constructors `Normal`, `LogNormal`, `Cauchy`, `Laplace`, `Logistic`, `Exponential`, `Gamma`, `InverseGamma`, `Weibull`, `Beta`, `Uniform`, `Flat`, `Bernoulli`, `BernoulliLogit`, `Binomial`, `BinomialLogit`, `NegativeBinomial`, `Poisson` and `PoissonLog` keep their names and arguments, with Wren's default arguments written out. `TDist(ν, μ, σ)` is `StudentT(ν, μ, σ)`. `HalfNormal(0, σ)` and `HalfCauchy(0, σ)` are `HalfNormal(σ)` and `HalfCauchy(σ)`; a half distribution with another location, and `HalfTDist`, is `truncated(D(…), 0, Inf)`. `PositiveFlat()` is `restricted(Flat(), 0, Inf)` and `TruncatedFlat(lo, hi)` is `restricted(Flat(), lo, hi)`. Towards Wren, a rate or probability written under a link (`Poisson.(exp.(eta))`, `Bernoulli.(logistic.(eta))`, `Binomial.(n, logistic.(eta))`) selects the WrenDists distribution on that scale.
+
+## What is refused
+
+A statement without a counterpart throws a `TranslationError` that names it. Nothing is dropped or approximated.
+
+- From Wren: `@addloglikelihood`, `if` and `while`, a return value other than `nothing`, submodels, distributions of arrays, a second density on a parameter whose prior is not flat, a loop inside a loop, and a parameter array that takes its size from its own argument.
+- To Wren: `@scan`, submodel calls, joint draws (`b[1:K] ~ MvNormal(…)`, slices), arrays indexed by labels (`c[levels(g)]`), a latent sampled in a `@plate`, truncations other than at zero from below, and models with marginalized arrays or scoped rewrites.
+
+Wren's `@batch` takes sampling statements only, so a `@plate` whose cells bind locals becomes a plain `for` loop.
+
+```@docs
+ReactiveKernelsPPL.from_wren
+ReactiveKernelsPPL.rkppl_source
+ReactiveKernelsPPL.to_wren
+ReactiveKernelsPPL.wren_source
+ReactiveKernelsPPL.TranslationError
+```

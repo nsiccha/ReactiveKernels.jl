@@ -16,6 +16,28 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.1.288
+
+Wren models translate to `@rkppl` programs and back. With WrenCore and
+WrenDists loaded, `from_wren(model)` returns the program of a `WrenCore.Model`
+bound to the model's arguments and observing what it observes, and
+`to_wren(program)` returns the Wren model of a captured model, a binding or a
+bound plan. `rkppl_source` and `wren_source` return the translated source as
+Julia expressions. The four names and `TranslationError` are public and not
+exported. The translated model states the same joint density at the same
+parameter values, under the same parameter names, with the target language's
+own distributions.
+
+A translation maps statement to statement: sampling statements, repeated draws
+(`@iid` and declared arrays), loops (`for` and `@batch for`, dotted statements
+and `@plate`), observations (`@observe`, conditioning and `|`), definitions and
+tracked values. Wren's flat prior followed by an observation of the same
+parameter is one `@rkppl` declaration, `restricted` on a bounded flat prior.
+A statement without a counterpart throws a `TranslationError` that names it:
+`@addloglikelihood`, branches, submodels, distributions of arrays, `@scan`,
+joint draws and arrays indexed by labels among them. The guide "Wren models"
+lists the statement and distribution tables.
+
 ## 0.1.287
 
 `prepare_cell_factors` of a dotted observation of a gather,

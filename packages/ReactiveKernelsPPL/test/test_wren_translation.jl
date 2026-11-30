@@ -1,0 +1,510 @@
+# Translation between Wren models and `@rkppl` programs (the package
+# extension loaded with WrenCore and WrenDists). A translation states the same
+# joint density at the same parameter values under the same parameter names,
+# so every model here is evaluated in both languages at one point. The
+# expected programs pin the spelling a translation produces. Nothing here
+# samples.
+#
+# WrenCore and ReactiveKernelsPPL both export `condition`, so the Wren names
+# stay inside this module.
+module WrenTranslationTests
+
+using ReactiveKernelsPPL
+using ReactiveKernelsPPL: from_wren, to_wren, rkppl_source, wren_source, TranslationError
+using LogExpFunctions: logistic
+using Test
+using WrenCore: WrenCore, @wren
+using WrenDists: WrenDists
+const WD = WrenDists
+
+wren_logjoint(model, values::NamedTuple) =
+    WrenCore.logjoint(model, WrenCore.VarNamedTuple(; values...))
+
+# The joint density of a bound program at model-space values: the sampler's
+# density on unconstrained coordinates without its log-Jacobian.
+function rkppl_logjoint(plan, values::NamedTuple)
+    built = build_kernel(plan)
+    query = prepare_query(built, plan, :sampler)
+    u = unconstrain(built.layout, values)
+    return Base.invokelatest(query, u) - logjac(built.layout, u)
+end
+
+# An expression without its source lines, those of macro calls included.
+clean(ex) = unline!(Base.remove_linenums!(deepcopy(ex)))
+unline!(x) = x
+function unline!(ex::Expr)
+    ex.head === :macrocall && (ex.args[2] = nothing)
+    foreach(unline!, ex.args)
+    return ex
+end
+agrees(a, b) = isapprox(a, b; rtol = 1e-10, atol = 1e-10)
+
+# ── Distribution vocabulary ────────────────────────────────────────────────
+
+# WrenDists prior => the `@rkppl` prior it translates to, and a value in its support.
+const PRIORS = [
+    :(WD.Normal(0.5, 2.0)) => (:(Normal(0.5, 2.0)), 0.3),
+    :(WD.Normal(0.5)) => (:(Normal(0.5, 1.0)), 0.3),
+    :(WD.Normal()) => (:(Normal(0.0, 1.0)), 0.3),
+    :(WD.LogNormal(0.1, 0.7)) => (:(LogNormal(0.1, 0.7)), 1.3),
+    :(WD.Cauchy(-1.0, 2.0)) => (:(Cauchy(-1.0, 2.0)), 0.3),
+    :(WD.Laplace(0.3, 1.5)) => (:(Laplace(0.3, 1.5)), -0.4),
+    :(WD.Logistic(0.2, 0.9)) => (:(Logistic(0.2, 0.9)), 0.7),
+    :(WD.Exponential(2.5)) => (:(Exponential(2.5)), 0.8),
+    :(WD.Gamma(2.0, 1.5)) => (:(Gamma(2.0, 1.5)), 2.2),
+    :(WD.InverseGamma(3.0, 2.0)) => (:(InverseGamma(3.0, 2.0)), 0.9),
+    :(WD.Weibull(1.5, 2.0)) => (:(Weibull(1.5, 2.0)), 1.1),
+    :(WD.Beta(2.0, 3.0)) => (:(Beta(2.0, 3.0)), 0.35),
+    :(WD.Uniform(-1.0, 3.0)) => (:(Uniform(-1.0, 3.0)), 0.6),
+    :(WD.TDist(4.0, 1.0, 2.0)) => (:(StudentT(4.0, 1.0, 2.0)), 0.2),
+    :(WD.TDist(4.0)) => (:(StudentT(4.0, 0.0, 1.0)), 0.2),
+    :(WD.Flat()) => (:(Flat()), 0.2),
+    :(WD.HalfNormal(0.0, 1.5)) => (:(HalfNormal(1.5)), 0.9),
+    :(WD.HalfNormal(0.7, 1.5)) => (:(truncated(Normal(0.7, 1.5), 0, Inf)), 0.9),
+    :(WD.HalfCauchy(0.0, 2.0)) => (:(HalfCauchy(2.0)), 0.9),
+    :(WD.HalfCauchy(0.5, 2.0)) => (:(truncated(Cauchy(0.5, 2.0), 0, Inf)), 0.9),
+    :(WD.HalfTDist(3.0, 0.0, 2.0)) => (:(truncated(StudentT(3.0, 0.0, 2.0), 0, Inf)), 0.9),
+    :(WD.PositiveFlat()) => (:(restricted(Flat(), 0, Inf)), 0.9),
+    :(WD.TruncatedFlat(-1.0, 2.0)) => (:(restricted(Flat(), -1.0, 2.0)), 0.9),
+]
+
+for (i, (wren, _)) in enumerate(PRIORS)
+    @eval @wren function $(Symbol(:prior_, i))()
+        x ~ $wren
+        return nothing
+    end
+end
+
+@testset "prior vocabulary" begin
+    for (i, (wren, (rkppl, value))) in enumerate(PRIORS)
+        @testset "$wren" begin
+            model = getfield(@__MODULE__, Symbol(:prior_, i))()
+            @test rkppl_source(model) == Expr(:block, :(x ~ $rkppl))
+            reference = wren_logjoint(model, (; x = value))
+            @test isfinite(reference)
+            @test agrees(rkppl_logjoint(from_wren(model), (; x = value)), reference)
+            # Back to Wren, from the translated program.
+            @test agrees(wren_logjoint(to_wren(from_wren(model)), (; x = value)), reference)
+        end
+    end
+end
+
+# WrenDists observation law of `theta` => the `@rkppl` law, and observed counts.
+const RESPONSES = [
+    :(WD.Normal(theta, 1.5)) => (:(Normal.(theta, 1.5)), [0.3, -1.2, 2.0]),
+    :(WD.Bernoulli(logistic(theta))) => (:(Bernoulli.(logistic(theta))), [1, 0, 1]),
+    :(WD.BernoulliLogit(theta)) => (:(BernoulliLogit.(theta)), [1, 0, 1]),
+    :(WD.Binomial(10, logistic(theta))) => (:(Binomial.(10, logistic(theta))), [3, 7, 10]),
+    :(WD.BinomialLogit(10, theta)) => (:(BinomialLogit.(10, theta)), [3, 7, 10]),
+    :(WD.Poisson(exp(theta))) => (:(Poisson.(exp(theta))), [0, 2, 5]),
+    :(WD.PoissonLog(theta)) => (:(PoissonLog.(theta)), [0, 2, 5]),
+    :(WD.NegativeBinomial(2.5, logistic(theta))) =>
+        (:(NegativeBinomial.(2.5, logistic(theta))), [0, 2, 5]),
+]
+
+for (i, (wren, _)) in enumerate(RESPONSES)
+    @eval @wren function $(Symbol(:response_, i))(y)
+        theta ~ WD.Normal(0.0, 1.0)
+        @observe @iid y ~ $wren
+        return nothing
+    end
+end
+
+@testset "response vocabulary" begin
+    for (i, (wren, (rkppl, y))) in enumerate(RESPONSES)
+        @testset "$wren" begin
+            model = getfield(@__MODULE__, Symbol(:response_, i))(y)
+            @test rkppl_source(model) ==
+                Expr(:block, :(theta ~ Normal(0.0, 1.0)), :(y .~ $rkppl))
+            reference = wren_logjoint(model, (; theta = 0.4))
+            @test isfinite(reference)
+            plan = from_wren(model)
+            @test agrees(rkppl_logjoint(plan, (; theta = 0.4)), reference)
+            @test agrees(wren_logjoint(to_wren(plan), (; theta = 0.4)), reference)
+        end
+    end
+end
+
+const X_DATA = [0.1, 0.5, -0.3, 1.2, 0.8]
+const Y_DATA = [0.4, 1.1, -0.2, 1.5, 0.3]
+
+# ── Wren models ────────────────────────────────────────────────────────────
+
+# A varying-intercept regression as Wren's PosteriorDB models state one: a
+# flat prior on the intercepts, their distribution as an observation, and the
+# likelihood as a loop.
+@wren function radon(J, county, floor_measure, log_radon)
+    @iid alpha ~ WD.Flat() size=J
+    beta ~ WD.Normal(0.0, 10.0)
+    mu_alpha ~ WD.Normal(0.0, 10.0)
+    sigma_alpha ~ WD.HalfNormal(0.0, 1.0)
+    sigma_y ~ WD.PositiveFlat()
+    @observe sigma_y ~ WD.Normal(0.0, 1.0)
+    @observe @iid alpha ~ WD.Normal(mu_alpha, sigma_alpha) size=J
+    mu = alpha[county] .+ beta .* floor_measure
+    @batch for i in eachindex(log_radon)
+        @observe log_radon[i] ~ WD.Normal(mu[i], sigma_y)
+    end
+    return nothing
+end
+
+const COUNTY = [1, 2, 2, 3, 4, 4, 1]
+const FLOOR = [0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 0.0]
+const LOG_RADON = [0.3, 1.2, -0.4, 0.8, 1.9, 0.1, 0.6]
+const RADON_POINT = (; alpha = [0.1, -0.3, 0.5, 0.2], beta = 0.4, mu_alpha = 0.1,
+    sigma_alpha = 0.8, sigma_y = 1.1)
+
+@testset "flat priors, repeated draws and an observation loop" begin
+    model = radon(4, COUNTY, FLOOR, LOG_RADON)
+    @test clean(rkppl_source(model)) == clean(quote
+        beta ~ Normal(0.0, 10.0)
+        mu_alpha ~ Normal(0.0, 10.0)
+        sigma_alpha ~ HalfNormal(1.0)
+        sigma_y ~ restricted(Normal(0.0, 1.0), 0, Inf)
+        alpha[1:J] .~ Normal.(mu_alpha, sigma_alpha)
+        mu = alpha[county] .+ beta .* floor_measure
+        log_radon .~ Normal.(mu, sigma_y)
+    end)
+    reference = wren_logjoint(model, RADON_POINT)
+    plan = from_wren(model)
+    @test plan isa StructuralPlan
+    @test agrees(rkppl_logjoint(plan, RADON_POINT), reference)
+    @test agrees(rkppl_logjoint(from_wren(model; loops = :plate), RADON_POINT), reference)
+    @test agrees(wren_logjoint(to_wren(plan), RADON_POINT), reference)
+end
+
+# A loop reads the index through an index array and through arithmetic.
+@wren function varying_slopes(x, group, y, G)
+    @iid a ~ WD.Normal(0.0, 1.0) size=G
+    b ~ WD.Normal(0.0, 1.0)
+    sigma ~ WD.Exponential(1.0)
+    for i in eachindex(y)
+        @observe y[i] ~ WD.Normal(a[group[i]] + b * x[i], sigma)
+    end
+end
+
+const SLOPES_POINT = (; a = [0.2, -0.1, 0.4], b = 0.7, sigma = 0.9)
+
+@testset "a loop over gathers and arithmetic" begin
+    x, group, y = [0.1, 0.5, -0.3, 1.2, 0.8], [1, 3, 2, 3, 1], [0.4, 1.1, -0.2, 1.5, 0.3]
+    model = varying_slopes(x, group, y, 3)
+    @test clean(rkppl_source(model)) == clean(quote
+        a[1:G] .~ Normal.(0.0, 1.0)
+        b ~ Normal(0.0, 1.0)
+        sigma ~ Exponential(1.0)
+        y .~ Normal.(a[group] .+ b .* x, sigma)
+    end)
+    @test clean(rkppl_source(model; loops = :plate)) == clean(quote
+        a[1:G] .~ Normal.(0.0, 1.0)
+        b ~ Normal(0.0, 1.0)
+        sigma ~ Exponential(1.0)
+        @plate for i in eachindex(y)
+            y[i] ~ Normal(a[group[i]] + b * x[i], sigma)
+        end
+    end)
+    reference = wren_logjoint(model, SLOPES_POINT)
+    @test agrees(rkppl_logjoint(from_wren(model), SLOPES_POINT), reference)
+    @test agrees(rkppl_logjoint(from_wren(model; loops = :plate), SLOPES_POINT), reference)
+    @test agrees(wren_logjoint(to_wren(from_wren(model)), SLOPES_POINT), reference)
+end
+
+# An array sized by a design matrix, a tracked quantity and a counted loop.
+@wren function design(X, y)
+    @iid beta ~ WD.Normal(0.0, 2.0) size=size(X, 2)
+    sigma ~ WD.HalfCauchy(0.0, 2.5)
+    @track mu = X * beta
+    for i in 1:size(X, 1)
+        @observe y[i] ~ WD.Normal(mu[i], sigma)
+    end
+end
+
+@testset "design matrix and tracked value" begin
+    X = [1.0 0.2; 1.0 -0.4; 1.0 1.3]
+    model = design(X, [0.5, -0.1, 1.9])
+    @test clean(rkppl_source(model)) == clean(quote
+        beta[axes(X, 2)] .~ Normal.(0.0, 2.0)
+        sigma ~ HalfCauchy(2.5)
+        mu = X * beta
+        y .~ Normal.(mu, sigma)
+    end)
+    point = (; beta = [0.3, -0.6], sigma = 1.2)
+    reference = wren_logjoint(model, point)
+    @test agrees(rkppl_logjoint(from_wren(model), point), reference)
+    @test agrees(wren_logjoint(to_wren(from_wren(model)), point), reference)
+end
+
+# Conditioning a Wren model observes the variable; without it the same
+# statement declares a parameter.
+@wren function draws(n)
+    x ~ WD.Normal()
+    @iid y ~ WD.Normal(x, 2.0) size=n
+end
+
+# The function forms of a repeated and of an elementwise draw.
+@wren function products(x, n)
+    s ~ WD.Exponential(1.0)
+    z ~ WrenCore.iid(WD.Normal(0.0, s), n)
+    w ~ WrenCore.independent(WD.Normal.(x, s))
+end
+
+@testset "iid and independent as right-hand sides" begin
+    model = products(X_DATA, 2)
+    @test clean(rkppl_source(model)) == clean(quote
+        s ~ Exponential(1.0)
+        z[1:n] .~ Normal.(0.0, s)
+        w[axes(x, 1)] .~ Normal.(x, s)
+    end)
+    point = (; s = 0.7, z = [0.2, -0.5], w = [0.0, 0.4, -0.2, 1.0, 0.9])
+    @test agrees(rkppl_logjoint(from_wren(model), point), wren_logjoint(model, point))
+end
+
+@testset "conditioned values are observations" begin
+    @test clean(rkppl_source(draws(3))) == clean(quote
+        x ~ Normal(0.0, 1.0)
+        y[1:n] .~ Normal.(x, 2.0)
+    end)
+    prior_point = (; x = 0.4, y = [0.3, -0.2, 1.1])
+    @test from_wren(draws(3)) isa RKPPLBoundModel
+    @test agrees(rkppl_logjoint(from_wren(draws(3)), prior_point),
+        wren_logjoint(draws(3), prior_point))
+    model = draws(3) | (; y = [0.3, -0.2, 1.1])
+    @test clean(rkppl_source(model)) == clean(quote
+        x ~ Normal(0.0, 1.0)
+        y .~ Normal.(x, 2.0)
+    end)
+    @test agrees(rkppl_logjoint(from_wren(model), (; x = 0.4)), wren_logjoint(model, (; x = 0.4)))
+end
+
+# A loop with a cell local stays a loop.
+@wren function cell_local(x, y)
+    a ~ WD.Normal(0.0, 1.0)
+    sigma ~ WD.Exponential(1.0)
+    for i in eachindex(y)
+        m = a * x[i]^2
+        @observe y[i] ~ WD.Normal(m, sigma)
+    end
+end
+
+@testset "a loop with a cell local is a plate" begin
+    x, y = [0.5, 1.0, 1.5], [0.2, 0.9, 2.5]
+    model = cell_local(x, y)
+    @test clean(rkppl_source(model)) == clean(quote
+        a ~ Normal(0.0, 1.0)
+        sigma ~ Exponential(1.0)
+        @plate for i in eachindex(y)
+            m = a * x[i] ^ 2
+            y[i] ~ Normal(m, sigma)
+        end
+    end)
+    point = (; a = 0.8, sigma = 0.7)
+    @test agrees(rkppl_logjoint(from_wren(model), point), wren_logjoint(model, point))
+end
+
+@wren function refused_term(y)
+    x ~ WD.Normal()
+    @addloglikelihood -abs2(x - y)
+end
+@wren function refused_branch(y, flag)
+    x ~ WD.Normal()
+    if flag
+        @observe y ~ WD.Normal(x)
+    end
+end
+@wren function refused_return()
+    x ~ WD.Normal()
+    return x^2
+end
+@wren function refused_two_densities()
+    x ~ WD.Normal()
+    @observe x ~ WD.Normal(1.0, 2.0)
+end
+@wren function refused_own_size(x)
+    @iid x ~ WD.Normal()
+end
+@wren function refused_multivariate()
+    p ~ WD.Dirichlet([1.0, 2.0])
+end
+
+@testset "statements without an @rkppl counterpart are refused" begin
+    for model in (refused_term(1.0), refused_branch(1.0, true), refused_return(),
+            refused_two_densities(), refused_own_size(zeros(3)), refused_multivariate())
+        @test_throws TranslationError rkppl_source(model)
+        @test_throws TranslationError from_wren(model)
+    end
+    message = sprint(showerror, try rkppl_source(refused_two_densities()) catch e; e end)
+    @test occursin("x", message) && occursin("one density per parameter", message)
+end
+
+# ── `@rkppl` programs ──────────────────────────────────────────────────────
+
+@testset "a regression program" begin
+    program = @rkppl begin
+        a ~ Normal(0, 5)
+        b ~ Normal(0, 2)
+        sigma ~ Exponential(1.0)
+        mu = a .+ b .* x
+        y .~ Normal.(mu, sigma)
+    end
+    plan = program(; x = X_DATA) | (; y = Y_DATA)
+    @test clean(wren_source(plan)) == clean(:(@wren function model(x, y)
+        a ~ WrenDists.Normal(0, 5)
+        b ~ WrenDists.Normal(0, 2)
+        sigma ~ WrenDists.Exponential(1.0)
+        mu = a .+ b .* x
+        @batch for i in eachindex(y)
+            @observe y[i] ~ WrenDists.Normal(mu[i], sigma)
+        end
+        return nothing
+    end))
+    @test wren_source(plan; name = :regression, dists = nothing).args[3].args[1] ==
+        :(regression(x, y))
+    point = (; a = 0.3, b = 0.9, sigma = 0.8)
+    reference = rkppl_logjoint(plan, point)
+    model = to_wren(plan)
+    @test model isa WrenCore.Model
+    @test agrees(wren_logjoint(model, point), reference)
+    # The Wren model translates back to a program with the same density.
+    @test agrees(rkppl_logjoint(from_wren(model), point), reference)
+end
+
+@testset "declared arrays, links and restricted priors" begin
+    program = @rkppl begin
+        mu ~ Normal(0, 5)
+        tau ~ restricted(Normal(0, 2), 0, Inf)
+        scale ~ HalfNormal(1.5)
+        theta[axes(y, 1)] .~ Normal.(mu, tau)
+        shift[1:K] .~ Normal.(center, scale)
+        eta = theta .+ shift[group]
+        y .~ Poisson.(exp.(eta))
+        k .~ Binomial.(trials, logistic.(theta))
+    end
+    y, k, trials = [0, 3, 1, 7], [1, 4, 0, 9], [5, 6, 3, 9]
+    data = (; K = 2, center = [-0.5, 0.5], group = [1, 2, 2, 1], trials)
+    plan = program(; data...) | (; y, k)
+    @test clean(wren_source(plan; dists = :WD)) == clean(:(@wren function model(y, center, group, k, trials)
+        mu ~ WD.Normal(0, 5)
+        tau ~ WD.PositiveFlat()
+        @observe tau ~ WD.Normal(0, 2)
+        scale ~ WD.HalfNormal(0.0, 1.5)
+        @iid theta ~ WD.Normal(mu, tau) size=size(y, 1)
+        shift ~ WrenCore.independent(WD.Normal.(center, scale))
+        eta = theta .+ shift[group]
+        @batch for i in eachindex(y)
+            @observe y[i] ~ WD.PoissonLog(eta[i])
+        end
+        @batch for i2 in eachindex(k)
+            @observe k[i2] ~ WD.BinomialLogit(trials[i2], theta[i2])
+        end
+        return nothing
+    end))
+    point = (; mu = 0.2, tau = 0.7, scale = 1.1, theta = [0.1, 0.8, -0.2, 1.4], shift = [0.3, -0.4])
+    reference = rkppl_logjoint(plan, point)
+    model = to_wren(plan)
+    @test agrees(wren_logjoint(model, point), reference)
+    # Every statement `to_wren` writes translates back.
+    @test clean(rkppl_source(model)) == clean(quote
+        mu ~ Normal(0, 5)
+        tau ~ restricted(Normal(0, 2), 0, Inf)
+        scale ~ HalfNormal(1.5)
+        theta[axes(y, 1)] .~ Normal.(mu, tau)
+        shift[axes(center, 1)] .~ Normal.(center, scale)
+        eta = theta .+ shift[group]
+        y .~ PoissonLog.(eta)
+        k .~ BinomialLogit.(trials, theta)
+    end)
+    @test agrees(rkppl_logjoint(from_wren(model), point), reference)
+end
+
+@testset "an inline vector argument is named before its loop" begin
+    program = @rkppl begin
+        a ~ Normal(0, 1)
+        b ~ Normal(0, 1)
+        sigma ~ Exponential(1.0)
+        y .~ Normal.(a .+ b .* x, 2 * sigma)
+        k .~ Poisson.(exp.(a .+ x))
+    end
+    plan = program(; x = X_DATA) | (; y = Y_DATA, k = [0, 2, 1, 4, 3])
+    @test clean(wren_source(plan; dists = :WD)) == clean(:(@wren function model(x, y, k)
+        a ~ WD.Normal(0, 1)
+        b ~ WD.Normal(0, 1)
+        sigma ~ WD.Exponential(1.0)
+        y_μ = a .+ b .* x
+        @batch for i in eachindex(y)
+            @observe y[i] ~ WD.Normal(y_μ[i], 2 * sigma)
+        end
+        k_logλ = a .+ x
+        @batch for i2 in eachindex(k)
+            @observe k[i2] ~ WD.PoissonLog(k_logλ[i2])
+        end
+        return nothing
+    end))
+    point = (; a = 0.3, b = 0.9, sigma = 0.8)
+    @test agrees(wren_logjoint(to_wren(plan), point), rkppl_logjoint(plan, point))
+end
+
+# A program spells its link functions by name; its module need not bind them.
+module Unlinked
+using ReactiveKernelsPPL
+const PROGRAM = @rkppl begin
+    a ~ Normal(0, 1)
+    p = logistic.(a .+ x)
+    y .~ Bernoulli.(p)
+end
+end
+
+@testset "link names without a binding in the program's module" begin
+    @test !isdefined(Unlinked, :logistic)
+    plan = Unlinked.PROGRAM(; x = X_DATA) | (; y = [1, 0, 0, 1, 1])
+    @test agrees(wren_logjoint(to_wren(plan), (; a = 0.2)), rkppl_logjoint(plan, (; a = 0.2)))
+end
+
+@testset "a plate of observations, and each kind of input" begin
+    program = @rkppl begin
+        a ~ Normal(0, 1)
+        sigma ~ HalfCauchy(2.0)
+        @plate for n in eachindex(y)
+            m = a * x[n]
+            y[n] ~ Normal(m, sigma)
+        end
+    end
+    point = (; a = 0.6, sigma = 1.3)
+    plan = program(; x = X_DATA) | (; y = Y_DATA)
+    reference = rkppl_logjoint(plan, point)
+    @test agrees(wren_logjoint(to_wren(plan), point), reference)
+    # A captured model that carries its own observations.
+    captured = condition(@rkppl(begin
+        a ~ Normal(0, 1)
+        y .~ Normal.(a, 1.3)
+    end); y = Y_DATA)
+    @test captured isa RKPPLModel
+    @test agrees(wren_logjoint(to_wren(captured), (; a = 0.6)), rkppl_logjoint(captured(), (; a = 0.6)))
+    # A binding with nothing observed states the prior of every declaration.
+    prior_only = @rkppl begin
+        a ~ Normal(0, 1)
+        z[1:n] .~ Normal.(a, 2.0)
+    end
+    binding = prior_only(; n = 3)
+    prior_point = (; a = 0.6, z = [0.1, -0.5, 1.0])
+    @test agrees(wren_logjoint(to_wren(binding), prior_point), rkppl_logjoint(binding, prior_point))
+end
+
+@testset "statements without a Wren counterpart are refused" begin
+    labelled = @rkppl begin
+        c[levels(g)] .~ Normal.(0, 1)
+        y .~ Normal.(c[g], 1.0)
+    end
+    joint = @rkppl begin
+        s ~ Exponential(1.0)
+        b[1:2] ~ MvNormal(zeros(2), [1.0 0.0; 0.0 1.0])
+        y .~ Normal.(b[1], s)
+    end
+    truncated_prior = @rkppl begin
+        s ~ truncated(Normal(0, 1), -1, 2)
+        y .~ Normal.(0.0, 1.0)
+    end
+    for program in (labelled(; g = ["a", "b", "a"]), joint, truncated_prior)
+        @test_throws TranslationError wren_source(program | (; y = [0.1, 0.2, 0.3]))
+    end
+end
+
+end # module WrenTranslationTests

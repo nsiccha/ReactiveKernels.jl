@@ -380,6 +380,7 @@ const _PPL_TEST_FILES = (
     "test_cell_batch.jl",
     "test_logistic_values.jl",
     "test_plate_reverse.jl",
+    "test_wren_translation.jl",
 )
 
 include("sharding.jl")
