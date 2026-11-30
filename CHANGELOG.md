@@ -16,6 +16,27 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.437
+
+A `NonAllocatingKernel` differentiated with plain Enzyme gives the derivative
+`prepare_ad` gives, with the kernel passed as `Enzyme.Const(k)` or through
+`AutoEnzyme(; function_annotation = Enzyme.Const)`, in Reverse and Forward
+mode. The kernel keeps the values its steps compute in buffers it owns, and a
+backend that receives it as constant data treats them as holding no
+derivatives: a value computed from an active argument and read back from a
+buffer lost its derivative without an error. A program that keeps a composed
+value two statements read, a matrix product or a plate of array cells gave
+0.0 or a partial derivative (snag plain-enzyme-wit-f04ab36b). A call inside
+differentiation now runs the same program over fresh slots, so each step
+allocates its result there, as `prepare`'s program does, and nothing is
+written into the kernel. Passed unannotated, a kernel that keeps buffers
+raised `EnzymeMutabilityException`, since Enzyme could not prove it readonly;
+it now differentiates unless a bound array of its program reaches a call
+Enzyme cannot prove readonly, such as `gemv!`. The primal call is unchanged:
+`EnzymeCore.within_autodiff()` is `false` outside differentiation.
+`prepare_ad`, whose gradient owns its caches, is still the one that reuses
+buffers.
+
 ## 0.1.436
 
 In a cell factor (`prepare_cell_factors`), `length(x[I])` and `size(x[I])` of
