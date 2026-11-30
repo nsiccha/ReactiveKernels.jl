@@ -125,9 +125,10 @@ missing entries are skipped automatically within the selected entries.
 Array-valued observation cells select their outer cells and per-index
 operands before evaluating each cell's broadcast.
 
-`StructuralPlan` has a new last field, `number_arguments`: the data
-an undotted constructor reads as an argument, each with the message a binding
-raises for an array there. The shorter positional constructors leave it empty.
+`StructuralPlan` records `number_arguments`: the data an undotted constructor
+reads as an argument, each with the message a binding raises for an array
+there. Its `observation_names` map retains public names for selected responses.
+The shorter positional constructors supply empty records for both fields.
 Acceptance must establish densities and ordinary native gradients against
 Julia, including changed data shapes, and bounded emitted-body growth. The
 draft's static checks alone do not establish those results.
