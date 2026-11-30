@@ -6919,7 +6919,9 @@ end
 _jax_call_positional(ctx::_JaxContext, ::typeof(promote_type), args::Vector{_PyVal}) =
     _jax_type_value(promote_type(map(_jax_type_of, args)...))
 function _jax_call_positional(ctx::_JaxContext, ::typeof(floatmax), args::Vector{_PyVal})
-    T = isempty(args) ? Float64 : _jax_type_of(only(args))
+    # `floatmax(T)` of a type, or `floatmax(x)` of a value's type.
+    T = isempty(args) ? Float64 :
+        something(_jax_type_of_value(only(args)), _jax_type_of(only(args)))
     T in (Float32, Float64) || _jax_error("`floatmax` of ", T, _jax_where(ctx))
     return _jax_literal(floatmax(T === Float32 ? Float32 : _jax_float_type()))
 end
@@ -7442,19 +7444,65 @@ function _jax_rule_primal(ctx::_JaxContext, rule, Primal, args::Vector{_PyVal})
     _PyVal(value.code, T)
 end
 
-function _jax_rule_body(ctx::_JaxContext, spec, ops, args::Vector{_PyVal})
+# The steps of a rule body that check its arguments before any operation
+# (`_lower_with_ops` runs a check reading only inputs at entry).
+function _jax_rule_entry_checks(spec)
+    signature, steps, _ = spec
+    entry = Int[]
+    for (k, (output, index, arguments)) in enumerate(steps)
+        index === :local && continue
+        output === nothing && all(a -> a isa Symbol && a in signature, arguments) || break
+        push!(entry, k)
+    end
+    entry
+end
+
+# A scalar rule's helpers are shared by every call site and translated without
+# the caller's branch guard, so its entry checks run at each call site instead:
+# a check that fails under a data-dependent branch then fails for the lanes
+# that take the call, as natively. Every cut checks the same arguments.
+function _jax_rule_call_checks!(ctx::_JaxContext, specs, args::Vector{_PyVal})
+    emitted = Set{Any}()
+    for spec in specs
+        env = Dict{Symbol,_PyVal}(zip(spec[1], args))
+        for k in _jax_rule_entry_checks(spec)
+            _, index, arguments = spec[2][k]
+            (index, arguments) in emitted && continue
+            push!(emitted, (index, arguments))
+            _jax_call(ctx, _rule_step_check(index), _PyVal[env[a] for a in arguments])
+        end
+    end
+end
+
+function _jax_rule_body(ctx::_JaxContext, spec, ops, args::Vector{_PyVal};
+                        entry_checks::Bool = true)
     signature, steps, ret = spec
     env = Dict{Symbol,_PyVal}(zip(signature, args))
-    for (output, index, arguments) in steps
-        op = ops[index]
+    # The rule's authored declarations (`_rule_step_declared_type`): a
+    # declared local converts its assignment, as a plan's declared local does.
+    declared = Dict{Symbol,Any}()
+    assign!(name, v) = env[name] = haskey(declared, name) ?
+        _jax_declared_conversion(ctx, declared[name], v) : v
+    skipped = entry_checks ? Int[] : _jax_rule_entry_checks(spec)
+    for (k, (output, index, arguments)) in enumerate(steps)
+        if index === :local
+            declared[output] = _rule_step_declared_type(arguments)
+            continue
+        end
+        k in skipped && continue
         inputs = _PyVal[a isa Symbol ? env[a] : _jax_literal(a) for a in arguments]
-        v = _jax_call(ctx, op, inputs)
+        if output === nothing
+            # An authored argument check, emitted as a plan's own checks are.
+            _jax_call(ctx, _rule_step_check(index), inputs)
+            continue
+        end
+        v = _jax_call(ctx, ops[index], inputs)
         if output isa Symbol
-            env[output] = v
+            assign!(output, v)
         else
             bound = _jax_bind!(ctx, :outputs, v)
             for (k, o) in enumerate(output)
-                env[o] = _jax_tuple_element(ctx, bound, _jax_literal(k))
+                assign!(o, _jax_tuple_element(ctx, bound, _jax_literal(k)))
             end
         end
     end
@@ -7477,7 +7525,9 @@ function _jax_rule_function(ctx, name, spec, ops, types; owner = name,
     function emit()
         arguments = layouts === nothing ? [_PyVal(p, T) for (p, T) in zip(params, types)] :
             [_jax_port_unpack(inner, p, T, layout) for (p, T, layout) in zip(params, types, layouts)]
-        _jax_rule_body(inner, spec, ops, arguments)
+        # A guarded helper masks its own checks with its caller's activity;
+        # an unguarded one's callers check its arguments (`_jax_rule_call_checks!`).
+        _jax_rule_body(inner, spec, ops, arguments; entry_checks = guarded)
     end
     result = guarded ? _jax_with_function_guard(emit, scope, guard) :
                        _jax_shared_function(emit, ctx, owner)
@@ -7526,6 +7576,7 @@ function _jax_scalar_rule(ctx::_JaxContext,
         ctx.mod.helper_names[(:scalar_cuts, name)] = calls
         _jax_scalar_jvp!(ctx, name, N, Cuts, calls)
     end
+    _jax_rule_call_checks!(ctx, (Primal, Cuts...), args)
     _jax_shared_guard_check(ctx, name)
     value = _PyVal(name * "(" * _jax_args(args) * ")", _jax_return_type(rule, collect(types)))
     shared = _jax_guarded_scalar(ctx, name, args, value, N, Cuts)

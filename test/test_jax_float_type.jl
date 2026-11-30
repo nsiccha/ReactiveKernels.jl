@@ -41,6 +41,24 @@ end
     return total
 end
 
+# `floatmax(T)` of a type, as the log rising factorial's Float32 threshold
+# reads it, beside `floatmax(x)` of a value.
+@kernel jax_float32_threshold(x::Float64) = begin
+    z = x < floatmax(Float32) ? x : 0.0
+    return z
+end
+@testset "jax_source: floatmax of a type" begin
+    src = jax_source(jax_float32_threshold; have = (:x,), want = :z)
+    native = prepare(jax_float32_threshold; have = (:x,), want = :z)
+    if rk_jax_available()
+        for x in (2.0, 1e39)
+            @test rk_jax_evaluate(src, :kernel, (x,)).value == native(x)
+        end
+    else
+        @test_skip false
+    end
+end
+
 @testset "jax_source: float_type = Float32" begin
     branch = (jax_float_branch, (:y, :mu, :sigma), :total)
     loop = (jax_float_loop, (:x, :rate), :total)
