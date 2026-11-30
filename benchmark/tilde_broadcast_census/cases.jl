@@ -797,3 +797,19 @@ case("P04", "valid: the power is evaluated beside a parameter", :(begin
         y .~ Normal.(t .* n .^ -1, s)
     end); inputs = (; n = N3, s = S), obs = (; y = Y3),
     refs = ("literal power" => v -> ref_normal(v.t, 0, 1) + sum(ref_normal.(Y3, v.t ./ N3, S)),))
+case("P05", "valid: scalar literal power beside a parameter", :(begin
+        t ~ Normal(0, 1)
+        y0 ~ Normal(t * (k ^ -1), s)
+    end); inputs = (; k = 2, s = S), obs = (; y0 = 0.5),
+    refs = ("literal power" => v -> ref_normal(v.t, 0, 1) + ref_normal(0.5, v.t / 2, S),))
+case("P06", "valid: scalar literal power through a definition", :(begin
+        r = k ^ -1
+        y0 ~ Normal(r, s)
+    end); inputs = (; k = 2, s = S), obs = (; y0 = 0.5),
+    refs = ("literal power" => v -> ref_normal(0.5, 0.5, S),))
+case("P07", "DomainError: a negative integer input is not a literal exponent", :(begin
+        y0 ~ Normal(k ^ power, s)
+    end); inputs = (; k = 2, power = -1, s = S), obs = (; y0 = 0.5))
+case("P08", "DomainError: a broadcast negative integer input is not a literal exponent", :(begin
+        y .~ Normal.(n .^ power, s)
+    end); inputs = (; n = N3, power = -1, s = S), obs = (; y = Y3))

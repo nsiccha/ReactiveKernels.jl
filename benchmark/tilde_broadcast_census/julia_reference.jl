@@ -12,10 +12,14 @@
 # program (so both totals are taken at one point), from `DEFAULTS` otherwise.
 #
 #   julia --project=<env with Distributions> julia_reference.jl PROBE_OUTPUT [TSV_OUT]
+# Set CENSUS_CHECK=1 for a nonzero exit on any mismatch or missing evidence.
+# CENSUS_CASES=A01,A02 selects exact case ids for a focused check. The default
+# checks the complete census, including cases missing from PROBE_OUTPUT.
 
 module JM
 using Distributions, LinearAlgebra
 include(joinpath(@__DIR__, "cases.jl"))
+include(joinpath(@__DIR__, "probe_records.jl"))
 
 # Stand-ins for the RKPPL-only names a program may use.
 logistic(x::Real) = 1 / (1 + exp(-x))
@@ -75,81 +79,57 @@ const DEFAULTS = (; t = 0.3, a = 0.2, b = -0.4, x = [0.47, -0.04, 0.81],
     P = [0.2 0.5; 0.3 0.1; 0.5 0.4], sx = [0.2, 0.3, 0.5])
 
 errline(e) = string(nameof(typeof(e)), ": ",
-    first(replace(sprint(showerror, e), r"\s+" => " "), 300))
-
-# The RKPPL probe's outcome per case id.
-function read_probe(path)
-    out = Dict{String,Any}()
-    id = ""
-    for line in eachline(path)
-        m = match(r"^### (\S+) \|", line)
-        if m !== nothing
-            id = String(m.captures[1])
-            out[id] = Dict{Symbol,Any}(:status => "not run", :matches => String[])
-            continue
-        end
-        isempty(id) && continue
-        d = out[id]
-        if (m = match(r"^    REFUSED \(lowering\) (.*)$", line)) !== nothing
-            d[:status] = "REFUSED"
-            d[:message] = String(m.captures[1])
-        elseif (m = match(r"^    ACCEPTED coords=(\d+) names=(.*)$", line)) !== nothing
-            d[:status] = "ACCEPTED"
-            d[:coords] = parse(Int, m.captures[1])
-            d[:names] = String(m.captures[2])
-        elseif (m = match(r"^    ACCEPTED at lowering, FAILED at build/evaluation (.*)$", line)) !== nothing
-            d[:status] = "LOWERED, FAILED LATER"
-            d[:message] = String(m.captures[1])
-        elseif (m = match(r"^    VALUES \S+ (.*)$", line)) !== nothing
-            d[:values] = String(m.captures[1])
-        elseif (m = match(r"^    prior=(\S+) likelihood=(\S+) total=(\S+)$", line)) !== nothing
-            d[:prior] = parse(Float64, m.captures[1])
-            d[:likelihood] = parse(Float64, m.captures[2])
-            d[:total] = parse(Float64, m.captures[3])
-        elseif (m = match(r"^    ref\[(.*)\] = .*<== MATCH$", line)) !== nothing
-            push!(d[:matches], String(m.captures[1]))
-        end
-    end
-    return out
-end
+    replace(sprint(showerror, e), r"\s+" => " "))
 
 compact(body) = replace(string(Base.remove_linenums!(deepcopy(body))),
     r"\s*\n\s*" => " ; ", r"^quote ; " => "", r"^begin ; " => "", r" ; end$" => "",
     r"#= [^=]* =# ?" => "")
 
 function main(probe_path, tsv_path)
-    probe = isfile(probe_path) ? read_probe(probe_path) : Dict{String,Any}()
+    probe = isempty(probe_path) ? Dict{String,Any}() : read_probe(probe_path)
+    selected = Set(filter(!isempty, split(get(ENV, "CENSUS_CASES", ""), ',')))
+    ids = Set(args[1] for (args, _) in CASES)
+    unknown = setdiff(selected, ids)
+    isempty(unknown) || error("unknown case ids: $(join(sort!(collect(unknown)), ", "))")
     println("Distributions ", pkgversion(Distributions), ", Julia ", VERSION)
     rows = String[]
+    failures = String[]
     push!(rows, join(("id", "program", "rkppl", "rkppl_detail", "julia",
         "julia_detail", "verdict"), '\t'))
     for (args, kw) in CASES
         id, expected, body = args
+        isempty(selected) || id in selected || continue
         p = get(probe, id, Dict{Symbol,Any}(:status => "not run", :matches => String[]))
         inputs = get(kw, :inputs, (;))
         obs = get(kw, :obs, (;))
         jvals = get(kw, :jvals, (;))
         vals = (;)
+        value_error = nothing
         if haskey(p, :values)
-            vals = try
-                Core.eval(JM, Meta.parse(p[:values]))
+            try
+                vals = parse_probe_values(p[:values], JM)
             catch e
-                println("  (", id, ": could not read RKPPL's values: ", errline(e), ")")
-                (;)
+                value_error = "could not read RKPPL's values: " * errline(e)
             end
         end
-        env = merge(DEFAULTS, jvals, inputs, obs, vals)
         jstatus, jdetail, jtotal = "", "", NaN
-        if startswith(id, "G") || startswith(id, "E13")
+        if value_error !== nothing
+            # Do not replace an unreadable coordinate record by DEFAULTS: that
+            # would compare two different parameter points and could pass.
+            jstatus, jdetail = "REFERENCE FAILED", value_error
+        elseif startswith(id, "G") || startswith(id, "E13")
             jstatus, jdetail = "n/a", expected
         else
+            env = merge(DEFAULTS, jvals, inputs, obs, vals)
             try
                 jtotal, terms = Base.invokelatest(julia_total, body, env)
                 jstatus = "VALID"
                 jdetail = string("total=", jtotal, " terms=", terms)
             catch e
                 e isa LoadError && (e = e.error)
-                jstatus = "ERROR"
+                # A missing binding is a broken reference environment, not
+                # evidence that Julia rejects the author's sampling syntax.
+                jstatus = e isa UndefVarError ? "REFERENCE FAILED" : "ERROR"
                 jdetail = errline(e)
             end
         end
@@ -158,28 +138,21 @@ function main(probe_path, tsv_path)
             string("total=", get(p, :total, NaN), " coords=", get(p, :coords, -1),
                 isempty(p[:matches]) ? "" : " matches=" * join(p[:matches], ",")) :
             get(p, :message, "")
-        verdict = if rstatus == "not run" || jstatus == "n/a"
-            "-"
-        elseif rstatus == "ACCEPTED" && jstatus == "VALID"
-            isapprox(p[:total], jtotal; rtol = 1e-8, atol = 1e-8) ? "agree" :
-                "DIFFERENT VALUE"
-        elseif rstatus == "ACCEPTED" && jstatus == "ERROR"
-            "RKPPL ACCEPTS WHAT JULIA REJECTS"
-        elseif jstatus == "VALID"
-            "RKPPL REFUSES VALID JULIA"
-        else
-            "both refuse"
-        end
+        verdict = comparison(p, jstatus, jtotal)
+        comparison_passed(verdict) || push!(failures, id * ": " * verdict)
         println("\n### ", id, " | ", compact(body))
         println("    expected: ", expected)
         println("    rkppl: ", rstatus, " ", rdetail)
         println("    julia: ", jstatus, " ", jdetail)
         println("    verdict: ", verdict)
-        push!(rows, join((id, compact(body), rstatus, rdetail, jstatus, jdetail,
-            verdict), '\t'))
+        push!(rows, tsvrow((id, compact(body), rstatus, rdetail, jstatus, jdetail, verdict)))
     end
     tsv_path === nothing || write(tsv_path, join(rows, '\n') * "\n")
-    println("\nDONE ", length(CASES), " cases")
+    println("\nDONE ", length(rows) - 1, " cases; ", length(failures),
+        " mismatches or incomplete checks")
+    if get(ENV, "CENSUS_CHECK", "0") == "1" && !isempty(failures)
+        error("census check did not pass:\n" * join(failures, '\n'))
+    end
 end
 end # module
 

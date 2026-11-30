@@ -7,7 +7,8 @@
 #   ACCEPTED  with the coordinates it declared and the prior and likelihood it
 #             evaluates at a fixed point, compared against hand-written
 #             reference densities that name each candidate meaning.
-# Nothing here asserts: it records what the lowering does today.
+# This records what the lowering does today. `julia_reference.jl` compares the
+# results; CENSUS_CHECK=1 there fails on mismatches or missing evidence.
 #
 #   julia --project=<env with ReactiveKernelsPPL> probes.jl [GROUPS]
 # GROUPS is a comma list of case-id prefixes (default: all), e.g. `A,B`.
@@ -27,7 +28,7 @@ include(joinpath(@__DIR__, "cases.jl"))
 RKP.sampling_logdensity(d::MyNormal, y) = ref_normal(y, d.mu, d.sigma)
 
 errline(e) = string(nameof(typeof(e)), ": ",
-    first(replace(sprint(showerror, e), r"\s+" => " "), 420))
+    replace(sprint(showerror, e), r"\s+" => " "))
 
 const TOTALS = Dict{String,Float64}()
 const LOWER_ONLY = get(ENV, "CENSUS_LOWER_ONLY", "0") == "1"
@@ -60,11 +61,11 @@ function run_case(id, julia, body; inputs = (;), obs = (;), refs = (), same = no
         for field in (:array_parameters, :parameters, :plate_parameters,
                 :vector_parameters, :factors, :external_observations)
             for p in getfield(plan, field)
-                println("      ", field, ": ", first(replace(repr(p), r"\s+" => " "), 300))
+                println("      ", field, ": ", replace(repr(p), r"\s+" => " "))
             end
         end
         for r in plan.responses
-            println("      responses: ", first(replace(repr(r), r"\s+" => " "), 300))
+            println("      responses: ", replace(repr(r), r"\s+" => " "))
         end
         isempty(plan.cell_latents) || println("      cell_latents: ", plan.cell_latents)
         isempty(plan.conditioned) || println("      conditioned: ", sort!(collect(plan.conditioned)))
