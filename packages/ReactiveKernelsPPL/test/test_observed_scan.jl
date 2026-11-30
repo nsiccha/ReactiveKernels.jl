@@ -679,8 +679,9 @@ end
 end
 
 # A step that reads its series through a gather of a model vector,
-# `mu[rows[g]][t]`, written in the step or substituted from a submodel
-# argument (`y[g] ~ ar1_mean(mu[rows[g]], …)`), runs that gather once per cell,
+# `mu[rows[g]][t]` or the composed scalar read `mu[rows[g][t]]`, written in
+# the step or substituted from a submodel argument
+# (`y[g] ~ ar1_mean(mu[rows[g]], …)`), runs that gather once per cell,
 # as the cell-local spelling `m = mu[rows[g]]` does, not at every step: one
 # value costs time and memory linear in the series length (snag
 # `scan-step-re-eva-8952ed66`; ReactiveKernels' `test_scan_step_invariants.jl`
@@ -725,6 +726,21 @@ gathered_step = quote
         end
     end
 end
+gathered_composed = quote
+    phi ~ Uniform(-1, 1)
+    sigma ~ Exponential(1)
+    a ~ Normal(0, 1)
+    mu = a .+ xflat
+    @plate for g in eachindex(y)
+        @scan begin
+            y[g][1] ~ Normal(mu[rows[g][1]], sigma / sqrt(1 - phi^2))
+            for t in 2:length(y[g])
+                y[g][t] ~ Normal(mu[rows[g][t]] + phi * (y[g][t - 1] - mu[rows[g][t - 1]]),
+                    sigma)
+            end
+        end
+    end
+end
 gathered_call = quote
     phi ~ Uniform(-1, 1)
     sigma ~ Exponential(1)
@@ -743,12 +759,26 @@ end
         rows = [collect(1:n), collect(2n:-1:(n + 1))]
         data = (; y, xflat, rows)
         fs = [build(p, data; mod = @__MODULE__)
-              for p in (gathered_local, gathered_step, gathered_call)]
+              for p in (gathered_local, gathered_step, gathered_call, gathered_composed)]
         qs = [prepare_query(f.built, f.bound, :sampler) for f in fs]
         for u in ([0.2, -0.3, 0.1], [-0.7, 0.4, -0.5])
             value = Base.invokelatest(qs[1], u)
-            @test Base.invokelatest(qs[2], u) ≈ value rtol = 1e-12
-            @test Base.invokelatest(qs[3], u) ≈ value rtol = 1e-12
+            for k in 2:4
+                @test Base.invokelatest(qs[k], u) ≈ value rtol = 1e-12
+            end
+        end
+        if n == 200
+            # The composed read differentiates as the cell-local gather does.
+            u = [0.2, -0.3, 0.1]
+            local_, composed = map((fs[1], fs[4])) do f
+                sampler = prepare_sampler(f.built, f.bound, u;
+                    backend = DI.AutoEnzyme(; mode = Enzyme.Reverse))
+                gradient = similar(u)
+                value, _ = sampler_value_and_gradient!(sampler, gradient, u)
+                (value, gradient)
+            end
+            @test composed[1] ≈ local_[1] rtol = 1e-12
+            @test composed[2] ≈ local_[2] rtol = 1e-10
         end
         u = [0.2, -0.3, 0.1]
         allocated[n] = map(qs) do q
@@ -758,11 +788,23 @@ end
     end
     # Eight times the series: about eight times the bytes. A gather per step
     # read would be 64 times (8 bytes x n^2 per read).
-    for k in 1:3
+    for k in 1:4
         @test allocated[1600][k] <= 12 * allocated[200][k] + 4096
     end
-    @test allocated[1600][2] <= 2 * allocated[1600][1] + 4096
-    @test allocated[1600][3] <= 2 * allocated[1600][1] + 4096
+    for k in 2:4
+        @test allocated[1600][k] <= 2 * allocated[1600][1] + 4096
+    end
+    # refused: outside a `@scan`, `mu[rows[g][1]]` is a cross-index cell read;
+    # cells read `v[g]` or gather `v[i[g]]` (todo `1o63gp8`). The message names
+    # the remedy.
+    @test_throws "cross-index reads need `@scan`" lower_rkppl(quote
+            sigma ~ Exponential(1)
+            a ~ Normal(0, 1)
+            mu = a .+ xflat
+            @plate for g in eachindex(y)
+                y[g] ~ Normal(mu[rows[g][1]], sigma)
+            end
+        end, (:y, :xflat, :rows); conditioned = (:y, :xflat, :rows))
 end
 
 module ObservedScanTypeStability
