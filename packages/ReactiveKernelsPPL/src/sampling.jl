@@ -669,6 +669,16 @@ function _external_graph_density_call(graph_density, arguments, keywords)
     return statements
 end
 
+# One external observation can read several authored outcome columns, such
+# as eachrow(hcat(y1, y2)). The first name labels its density; every outcome
+# still belongs to the observation for rebinding and absent-value checks.
+function _external_observation_names(p)
+    names = _sampled_lhs_names!(Set{Symbol}(),
+        get(p.args, :observation, p.name))
+    isempty(names) && push!(names, p.name)
+    return sort!(collect(names))
+end
+
 function _external_density_statements(p; observation = p.name)
     node = Symbol(:_ppl_prior_, p.name)
     density = GlobalRef(@__MODULE__, :sampling_logdensity)

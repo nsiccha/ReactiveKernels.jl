@@ -31,6 +31,9 @@ joint columns support `eachrow(Y) .~ MvNormal.(eachrow(M), Ref(S))` and
 `eachrow(hcat(y1, y2)) .~ MvNormalCholesky.(eachrow(hcat(mu1, mu2)), Ref(L))`.
 Shared RK-owned laws and explicit `Ref` work for observed and declared
 slices; a singleton mean slice broadcasts over multiple slices.
+Explicit joint rows track every outcome column when binding a prediction
+design. Prior and mean queries work with omitted outcomes; a query that
+reads an omitted outcome refuses it by name.
 
 **Breaking:** `Categorical.(p)` no longer silently treats a vector of scalar
 probabilities as one categorical law. It calls the constructor on each
