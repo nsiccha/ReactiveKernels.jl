@@ -192,6 +192,16 @@ are recorded in the git history only.
   cell's call in every row: a Student-t plate over a shared log scale had
   nine `vzeroupper` at the heads of its row loops, and has none. A plate
   whose cells are vector code keeps its exponentials inline.
+- A non-allocating program (`prepare_nonallocating`, and the sampler RKPPL
+  prepares) no longer stores a composed vector because a plate schedules a
+  part of its cell by it. A plate that computes a part one lane decides once
+  per change of that lane (`a - 1` of the Beta law given `a`) asks the lane
+  whether it is an axis and whether its coordinate moved, and its loop
+  function takes the lane under its own name. The reader count of 0.1.432
+  took each of these for a read of the lane's entries, so a lane only the
+  plate reads was stored first: one more pass and one buffer per call. They
+  are counted as the shape queries they are, and both shapes of a Beta with a
+  logit mean stay entries the plate computes, as in the allocating program.
 
 ## 0.1.433
 
