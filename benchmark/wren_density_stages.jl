@@ -1,6 +1,5 @@
 # Diagnostic only: compare the translated density with direct Julia evaluation
-# of the same authored arithmetic and validated categorical constructors. The
-# view variant isolates column materialization; it is not a replacement model.
+# of the same authored arithmetic and validated categorical constructors.
 include("wren_announcement_models.jl")
 
 module WrenDensityStages
@@ -11,21 +10,18 @@ using ..WrenAnnouncementModels: mnist_batch, fixture
 
 BLAS.set_num_threads(1)
 
-function direct_density(f, columns)
+function direct_density(f)
     nonref = f.W * f.X' .+ f.b
     logits = vcat(zeros(eltype(nonref), 1, length(f.y)), nonref)
     probabilities = softmax(logits; dims=1)
     value = sum(logpdf.(Normal(), f.W)) + sum(logpdf.(Normal(), f.b))
     for i in eachindex(f.y)
-        value += logpdf(Categorical(columns(probabilities, i)), f.y[i])
+        value += logpdf(Categorical(probabilities[:, i]), f.y[i])
     end
     return value
 end
 
-copied_column(p, i) = p[:, i]
-viewed_column(p, i) = view(p, :, i)
-
-function compare(n, d, c; rounds=15, repetitions=100)
+function compare(n, d, c; rounds=16, repetitions=100)
     f = fixture(n, d, c)
     saved = deepcopy(f)
     model = mnist_batch(f.X, f.y, c) | (; f.y)
@@ -35,11 +31,9 @@ function compare(n, d, c; rounds=15, repetitions=100)
     q = prepare_query(built, bound, :sampler)
     calls = (
         translated=() -> Base.invokelatest(q, u),
-        julia_copied=() -> Base.invokelatest(direct_density, f, copied_column),
-        julia_viewed=() -> Base.invokelatest(direct_density, f, viewed_column))
+        julia_copied=() -> Base.invokelatest(direct_density, f))
     values = map(call -> call(), calls)
     @test values.translated ≈ values.julia_copied rtol=1e-10
-    @test values.translated ≈ values.julia_viewed rtol=1e-10
     times = [Float64[] for _ in calls]
     bytes = [Float64[] for _ in calls]
     for round in 1:rounds
@@ -64,6 +58,7 @@ function compare(n, d, c; rounds=15, repetitions=100)
 end
 
 println("engine\tn\td\tc\tmedian_s\tminimum_s\tmaximum_s\tbytes")
+flush(stdout)
 @testset "direct Julia density-stage controls" begin
     compare(128, 8, 4)
     compare(2048, 40, 10)
