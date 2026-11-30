@@ -1,0 +1,110 @@
+# Structured plan operations retain one runtime loop irrespective of input sizes.
+function _cpp_scan!(ctx, op::_AuthoredScanOp{K,A,I,H}, args) where {K,A,I,H}
+    last_shared = length(args) - H
+    iterated = Int[i for i in 2:last_shared if !(i in A)]
+    shared = Int[i for i in 2:last_shared if i in A]
+    isempty(iterated) && _cpp_error(ctx, "a scan needs an iterated operand")
+    child = _cpp_subcontext(ctx)
+    _cpp_has_array(args[1].T) && _cpp_error(ctx,
+        "array-valued scan carry requires reference-preserving storage, not translated yet")
+    n, i, carry, out = (_cpp_name!(ctx, s) for s in (:scan_length, :scan_index, :carry, :scan_output))
+    _cpp_line!(child, "const int64_t $n = rk_cpp::length($(args[first(iterated)].code));")
+    for j in iterated[2:end]
+        _cpp_line!(child, "if (rk_cpp::length($(args[j].code)) != $n) throw std::invalid_argument(\"RK scan lengths differ\");")
+    end
+    _cpp_line!(child, "auto $carry = $(args[1].code);")
+    step_args = Any[_CppValue(carry, args[1].T, args[1].owned)]
+    append!(step_args, (_CppValue("rk_cpp::at($(args[j].code), $i)", eltype(args[j].T)) for j in iterated))
+    append!(step_args, args[shared])
+    offset = I ? "int64_t(1)" : "int64_t(0)"
+    if H
+        h = args[end]
+        h.T <: Union{Number,AbstractVector} || _cpp_error(ctx, "named-column history is not translated yet")
+        T = h.T <: AbstractVector ? eltype(h.T) : h.T
+        offset = h.T <: AbstractVector ? "rk_cpp::length($(h.code))" : "int64_t(0)"
+        fill = h.T <: AbstractVector ? "0" : h.code
+        _cpp_line!(child, "auto $out = rk_cpp::filled<$(_cpp_type(T))>($n + $offset, $fill);")
+        if h.T <: AbstractVector
+            seed_i = _cpp_name!(ctx, :seed_index)
+            _cpp_line!(child, "for (int64_t $seed_i = 1; $seed_i <= $offset; ++$seed_i) rk_cpp::at($out, $seed_i) = rk_cpp::at($(h.code), $seed_i);")
+        end
+        push!(step_args, _CppValue("rk_cpp::prefix($out, rk_cpp::length($out))", _ScanHistory{T,Vector{T}}))
+    end
+    step = _cpp_plan_call(child, op.kernel.plan, step_args)
+    step.T <: Tuple && fieldcount(step.T) == 2 || _cpp_error(ctx, "scan step must return (carry, output)")
+    C, T = fieldtypes(step.T)
+    C == args[1].T || _cpp_error(ctx, "a scan whose first step changes the carry type is not translated yet")
+    if H
+        HT = args[end].T <: AbstractVector ? eltype(args[end].T) : args[end].T
+        T == HT || _cpp_error(ctx, "scan output differs from history storage element type")
+    else
+        I && T != args[1].T && _cpp_error(ctx, "included scan seed differs from output type")
+        _cpp_line!(child, "auto $out = rk_cpp::filled<$(_cpp_type(T))>($n + $offset, $(_cpp_type(T)){});")
+        I && _cpp_line!(child, "rk_cpp::at($out, 1) = $(args[1].code);")
+    end
+    value = _cpp_name!(ctx, :step)
+    _cpp_line!(child, "for (int64_t $i = 1; $i <= $n; ++$i) {")
+    _cpp_line!(child, "  auto $value = $(step.code);")
+    _cpp_line!(child, "  $carry = std::get<0>($value);")
+    _cpp_line!(child, "  rk_cpp::at($out, $offset + $i) = std::get<1>($value);")
+    _cpp_line!(child, "}")
+    _cpp_line!(child, "return $out;")
+    _CppValue("([&]() {\n" * join("  " .* child.lines, "\n") * "\n}())", Vector{T}, true)
+end
+
+_cpp_has_array(T) = T <: AbstractArray ||
+    (T <: Union{Tuple,NamedTuple} && any(_cpp_has_array, fieldtypes(T)))
+
+function _cpp_plate!(ctx, op::_AuthoredPlateOp{K,A}, args) where {K,A}
+    isempty(op.axis_checks) || _cpp_error(ctx, "absorbed plate axis checks are not translated yet")
+    iterated = Int[j for j in eachindex(args) if !(j in A) && args[j].T <: AbstractVector]
+    isempty(iterated) && return _cpp_plan_call(ctx, op.kernel.plan, args)
+    child = _cpp_subcontext(ctx)
+    n, i, out = (_cpp_name!(ctx, s) for s in (:plate_length, :plate_index, :plate_output))
+    _cpp_line!(child, "int64_t $n = 1;")
+    for j in iterated
+        _cpp_line!(child, "$n = rk_cpp::broadcast_length($n, rk_cpp::length($(args[j].code)));")
+    end
+    cell_args = Any[j in iterated ? _CppValue(
+        "rk_cpp::at($(args[j].code), rk_cpp::length($(args[j].code)) == 1 ? 1 : $i)", eltype(args[j].T)) : args[j]
+        for j in eachindex(args)]
+    cell = _cpp_plan_call(child, op.kernel.plan, cell_args)
+    T = cell.T
+    _cpp_line!(child, "auto $out = rk_cpp::filled<$(_cpp_type(T))>($n, $(_cpp_type(T)){});")
+    _cpp_line!(child, "for (int64_t $i = 1; $i <= $n; ++$i) {")
+    _cpp_line!(child, "  rk_cpp::at($out, $i) = $(cell.code);")
+    _cpp_line!(child, "}")
+    _cpp_line!(child, "return $out;")
+    _CppValue("([&]() {\n" * join("  " .* child.lines, "\n") * "\n}())", Vector{T}, true)
+end
+
+function _cpp_generator_sum(ctx, generator, initial)
+    generator isa Expr && generator.head === :generator || _cpp_error(ctx, "expected a generator")
+    child = _cpp_subcontext(ctx)
+    loops = Tuple{String,String,Vector{String}}[]
+    for iterator in generator.args[2:end]
+        iterator isa Expr && iterator.head === :(=) && iterator.args[1] isa Symbol ||
+            _cpp_error(ctx, "filtered or destructured generator is not translated yet")
+        start = length(child.lines)
+        sequence = _cpp_value(child, _cpp_expr(child, iterator.args[2]))
+        setup = splice!(child.lines, (start + 1):length(child.lines))
+        index = _cpp_name!(child, iterator.args[1])
+        push!(loops, (index, sequence.code, setup))
+        child.locals[iterator.args[1]] = _CppValue(index, eltype(sequence.T))
+    end
+    body = _cpp_subcontext(child)
+    value = _cpp_value(body, _cpp_expr(body, generator.args[1]))
+    T = Base.promote_op(Base.add_sum, initial === nothing ? value.T : initial.T, value.T)
+    name = _cpp_name!(ctx, :sum)
+    init = initial === nothing ? "$(_cpp_type(T)){}" : initial.code
+    _cpp_line!(child, "$(_cpp_type(T)) $name = $init;")
+    for (index, sequence, setup) in loops
+        append!(child.lines, setup)
+        _cpp_line!(child, "for (const auto $index : $sequence) {")
+    end
+    append!(child.lines, body.lines)
+    _cpp_line!(child, "$name += $(value.code);")
+    foreach(_ -> _cpp_line!(child, "}"), loops)
+    _cpp_line!(child, "return $name;")
+    _CppValue("([&]() {\n" * join("  " .* child.lines, "\n") * "\n}())", T)
+end

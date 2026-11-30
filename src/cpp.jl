@@ -1,0 +1,826 @@
+# C++ source emission from RK plans. This first target deliberately emits ordinary
+# source, with runtime lengths and lazy control flow, for an external AOT compiler.
+
+struct CppEmissionError <: Exception
+    message::String
+end
+Base.showerror(io::IO, e::CppEmissionError) = print(io, "CppEmissionError: ", e.message)
+
+struct _CppValue
+    code::String
+    T::Any
+    owned::Bool
+end
+_CppValue(code, T) = _CppValue(code, T, false)
+
+mutable struct _CppContext
+    locals::Dict{Symbol,Any}
+    source_module::Module
+    captures::Any
+    lines::Vector{String}
+    taken::Set{String}
+    stack::Vector{String}
+    returns::Vector{Any}
+end
+_CppContext(mod::Module = Main) = _CppContext(Dict{Symbol,Any}(), mod, nothing,
+    String[], Set{String}(), String[], Any[])
+
+_cpp_error(ctx, parts...) = throw(CppEmissionError(string(parts...) *
+    (isempty(ctx.stack) ? "" : " (in " * join(reverse(ctx.stack), ", called from ") * ")")))
+_cpp_line!(ctx, s) = push!(ctx.lines, s)
+function _cpp_name!(ctx, name)
+    base = replace(String(name), r"[^a-zA-Z0-9_]" => "_")
+    base = "rk_" * base
+    candidate, n = base, 1
+    while candidate in ctx.taken
+        n += 1
+        candidate = base * "_" * string(n)
+    end
+    push!(ctx.taken, candidate)
+    candidate
+end
+function _cpp_type(T)
+    T === Float64 && return "double"
+    T === Float32 && return "float"
+    T === Int64 && return "int64_t"
+    T === Int32 && return "int32_t"
+    T === Bool && return "bool"
+    T === Nothing && return "void"
+    T <: AbstractUnitRange && return "rk_cpp::range"
+    T <: AbstractVector && return "std::vector<" * _cpp_type(eltype(T)) * ">"
+    T <: Tuple && return "std::tuple<" * join(_cpp_type.(fieldtypes(T)), ", ") * ">"
+    T <: NamedTuple && return "std::tuple<" * join(_cpp_type.(fieldtypes(T)), ", ") * ">"
+    throw(CppEmissionError("no C++ representation of `$T` yet"))
+end
+function _cpp_literal(ctx, x)
+    x isa Bool && return _CppValue(x ? "true" : "false", Bool)
+    if x isa Integer
+        typeof(x) in (Int64, Int32) || _cpp_error(ctx, "integer literal type ", typeof(x), " is not translated yet")
+        return _CppValue(_cpp_type(typeof(x)) * "(" * string(x) * ")", typeof(x))
+    end
+    if x isa AbstractFloat
+        code = isnan(x) ? "std::numeric_limits<double>::quiet_NaN()" :
+               isinf(x) ? (x > 0 ? "" : "-") * "std::numeric_limits<double>::infinity()" : repr(Float64(x))
+        x isa Float32 && (code = "static_cast<float>(" * code * ")")
+        return _CppValue(code, typeof(x))
+    end
+    x === nothing && return _CppValue("", Nothing)
+    x isa String && return _CppValue(repr(x), String)
+    x isa AbstractIrrational && return _cpp_literal(ctx, Float64(x))
+    return x
+end
+function _cpp_lookup(ctx, x::Symbol)
+    haskey(ctx.locals, x) && return ctx.locals[x]
+    if ctx.captures !== nothing && hasproperty(ctx.captures, x)
+        value = getproperty(ctx.captures, x)
+        value isa Union{Number,AbstractArray} && _cpp_error(ctx,
+            "captured numerical value `$x` must remain a runtime HAVE input")
+        return value
+    end
+    isdefined(ctx.source_module, x) || _cpp_error(ctx, "unresolved name `$x`")
+    v = getglobal(ctx.source_module, x)
+    x in (:Inf, :NaN, :Inf32, :NaN32) && return _cpp_literal(ctx, v)
+    v isa Union{Number,AbstractArray} && !(v isa AbstractIrrational) &&
+        _cpp_error(ctx, "global numerical value `$x` must remain a runtime HAVE input")
+    _cpp_literal(ctx, v)
+end
+_cpp_value(ctx, x::_CppValue) = x
+_cpp_value(ctx, x) = _cpp_error(ctx, "a compile-time value `$x` reached a numerical operand")
+_cpp_code(ctx, x) = _cpp_value(ctx, x).code
+
+function _cpp_subcontext(ctx; mod = ctx.source_module, captures = ctx.captures,
+                         locals = copy(ctx.locals))
+    _CppContext(locals, mod, captures, String[], ctx.taken, ctx.stack, Any[])
+end
+function _cpp_lambda(ctx, body; locals = copy(ctx.locals), mod = ctx.source_module,
+                     captures = ctx.captures, arguments = Symbol[])
+    child = _cpp_subcontext(ctx; locals, mod, captures)
+    for name in arguments
+        operand = child.locals[name]
+        operand isa _CppValue || continue
+        binding = _cpp_name!(child, name)
+        declaration = operand.T <: AbstractArray ? "auto&& " : "auto "
+        _cpp_line!(child, declaration * binding * " = " * operand.code * ";")
+        child.locals[name] = _CppValue(binding, operand.T, operand.owned)
+    end
+    borrowed_names = Set(v.code for v in values(child.locals) if v isa _CppValue && v.T <: AbstractArray)
+    value = _cpp_body!(child, body; result = true)
+    escaping = Any[child.returns...; value]
+    any(v -> v isa _CppValue && v.owned && v.T <: AbstractArray && v.code in borrowed_names, escaping) &&
+        _cpp_error(ctx, "returning an existing owned-array alias from a source helper is not translated yet")
+    types = Any[v.T for v in child.returns]
+    value isa _CppValue && value.T !== Nothing && push!(types, value.T)
+    isempty(types) && _cpp_error(ctx, "source body returns no numerical value")
+    T = first(types)
+    all(==(T), types) || _cpp_error(ctx, "source body returns incompatible types ", types)
+    code = "([&]() {\n" * join(("  " * s for s in child.lines), "\n") * "\n}())"
+    _CppValue(code, T, value isa _CppValue && value.owned)
+end
+function _cpp_bind!(ctx, name::Symbol, value::_CppValue)
+    if haskey(ctx.locals, name)
+        old = _cpp_value(ctx, ctx.locals[name])
+        old.T == value.T || _cpp_error(ctx, "local `$name` changes type from ", old.T, " to ", value.T)
+        _cpp_line!(ctx, old.code * " = " * value.code * ";")
+        return old
+    end
+    code = _cpp_name!(ctx, name)
+    _cpp_line!(ctx, "auto " * code * " = " * value.code * ";")
+    ctx.locals[name] = _CppValue(code, value.T, value.owned)
+end
+function _cpp_assign!(ctx, lhs, value)
+    value = _cpp_value(ctx, value)
+    if lhs isa Expr && lhs.head === :(::)
+        T = _cpp_expr(ctx, lhs.args[2])
+        T isa Type || _cpp_error(ctx, "local type annotation must resolve to a type")
+        value.T <: T || (value = _cpp_call(ctx, T, Any[value]))
+        lhs = lhs.args[1]
+    end
+    if lhs isa Symbol && value.owned && value.T <: AbstractArray &&
+           any(pair -> first(pair) != lhs && last(pair) isa _CppValue &&
+                       last(pair).code == value.code, ctx.locals)
+        _cpp_error(ctx, "owned-array alias assignment `$lhs` is not translated yet")
+    end
+    lhs isa Symbol && return _cpp_bind!(ctx, lhs, value)
+    if lhs isa Expr && lhs.head === :ref
+        array = _cpp_value(ctx, _cpp_expr(ctx, lhs.args[1]))
+        array.owned || _cpp_error(ctx, "writing a borrowed input is not permitted; allocate an owned result")
+        length(lhs.args) == 2 || _cpp_error(ctx, "only vector indexed writes are translated yet")
+        value.T <: eltype(array.T) || (value = _cpp_call(ctx, eltype(array.T), Any[value]))
+        child = _cpp_subcontext(ctx)
+        child.locals[:end] = _CppValue("rk_cpp::length(" * array.code * ")", Int64)
+        index = _cpp_index(child, _cpp_expr(child, lhs.args[2]))
+        append!(ctx.lines, child.lines)
+        _cpp_line!(ctx, "rk_cpp::at(" * array.code * ", " * index * ") = " * value.code * ";")
+        return value
+    elseif lhs isa Expr && lhs.head === :tuple
+        name = _cpp_name!(ctx, :unpack)
+        _cpp_line!(ctx, "auto " * name * " = " * value.code * ";")
+        for (i, target) in enumerate(lhs.args)
+            _cpp_assign!(ctx, target, _CppValue("std::get<$(i-1)>($name)", fieldtype(value.T, i), value.owned))
+        end
+        return value
+    end
+    _cpp_error(ctx, "unsupported assignment target `$lhs`")
+end
+function _cpp_body!(ctx, body; result = false)
+    statements = body isa Expr && body.head === :block ?
+        Any[x for x in body.args if !(x isa LineNumberNode)] : Any[body]
+    isempty(statements) && return _CppValue("", Nothing)
+    for statement in statements[1:end-1]
+        _cpp_statement!(ctx, statement)
+    end
+    last = statements[end]
+    if result && !(last isa Expr && last.head in (:return, :for, :while, :break, :continue))
+        value = _cpp_value(ctx, _cpp_expr(ctx, last))
+        value.T !== Nothing && _cpp_line!(ctx, "return " * value.code * ";")
+        return value
+    end
+    _cpp_statement!(ctx, last)
+    _CppValue("", Nothing)
+end
+function _cpp_statement!(ctx, ex)
+    ex isa LineNumberNode && return
+    if ex isa Expr
+        if ex.head === :(=)
+            return _cpp_assign!(ctx, ex.args[1], _cpp_expr(ctx, ex.args[2]))
+        elseif ex.head in (:(+=), :(-=), :(*=), :(/=))
+            op = Symbol(first(String(ex.head)))
+            return _cpp_assign!(ctx, ex.args[1], _cpp_expr(ctx, Expr(:call, op, ex.args...)))
+        elseif ex.head === :block
+            return _cpp_body!(ctx, ex)
+        elseif ex.head === :return
+            value = _cpp_value(ctx, _cpp_expr(ctx, only(ex.args)))
+            push!(ctx.returns, value)
+            _cpp_line!(ctx, "return " * value.code * ";")
+            return
+        elseif ex.head === :if
+            condition = _cpp_boolean(ctx, _cpp_expr(ctx, ex.args[1]))
+            _cpp_line!(ctx, "if (" * condition * ") {")
+            child = _cpp_subcontext(ctx)
+            _cpp_body!(child, ex.args[2])
+            append!(ctx.lines, "  " .* child.lines)
+            append!(ctx.returns, child.returns)
+            if length(ex.args) == 3
+                _cpp_line!(ctx, "} else {")
+                child = _cpp_subcontext(ctx)
+                _cpp_body!(child, ex.args[3])
+                append!(ctx.lines, "  " .* child.lines)
+                append!(ctx.returns, child.returns)
+            end
+            _cpp_line!(ctx, "}")
+            return
+        elseif ex.head === :for
+            iterator = ex.args[1]
+            iterator isa Expr && iterator.head === :(=) && iterator.args[1] isa Symbol ||
+                _cpp_error(ctx, "unsupported loop iterator `$iterator`")
+            iterable = _cpp_value(ctx, _cpp_expr(ctx, iterator.args[2]))
+            name = _cpp_name!(ctx, iterator.args[1])
+            sequence = _cpp_name!(ctx, :sequence)
+            _cpp_line!(ctx, "const auto& " * sequence * " = " * iterable.code * ";")
+            _cpp_line!(ctx, "for (const auto " * name * " : " * sequence * ") {")
+            child = _cpp_subcontext(ctx)
+            child.locals[iterator.args[1]] = _CppValue(name, eltype(iterable.T))
+            _cpp_body!(child, ex.args[2])
+            append!(ctx.lines, "  " .* child.lines)
+            append!(ctx.returns, child.returns)
+            _cpp_line!(ctx, "}")
+            return
+        elseif ex.head === :while
+            condition = _cpp_boolean(ctx, _cpp_lambda(ctx, ex.args[1]))
+            _cpp_line!(ctx, "while (" * condition * ") {")
+            child = _cpp_subcontext(ctx)
+            _cpp_body!(child, ex.args[2])
+            append!(ctx.lines, "  " .* child.lines)
+            append!(ctx.returns, child.returns)
+            _cpp_line!(ctx, "}")
+            return
+        elseif ex.head in (:break, :continue)
+            _cpp_line!(ctx, string(ex.head) * ";")
+            return
+        end
+    end
+    value = _cpp_value(ctx, _cpp_expr(ctx, ex))
+    isempty(value.code) || _cpp_line!(ctx, value.code * ";")
+end
+function _cpp_expr(ctx, ex)
+    ex isa _CppValue && return ex
+    ex isa Symbol && return _cpp_lookup(ctx, ex)
+    ex isa QuoteNode && return _cpp_literal(ctx, ex.value)
+    ex isa GlobalRef && return _cpp_lookup(_cpp_subcontext(ctx; mod = ex.mod, locals = Dict{Symbol,Any}()), ex.name)
+    ex isa Expr || return _cpp_literal(ctx, ex)
+    if ex.head === :call
+        f = _cpp_expr(ctx, ex.args[1])
+        generator = findfirst(x -> x isa Expr && x.head === :generator, ex.args)
+        if f === sum && generator !== nothing
+            initial = nothing
+            for keywords in ex.args
+                keywords isa Expr && keywords.head === :parameters || continue
+                for kw in keywords.args
+                    kw isa Expr && kw.head === :kw && kw.args[1] === :init ||
+                        _cpp_error(ctx, "unsupported generator reduction keyword")
+                    initial = _cpp_value(ctx, _cpp_expr(ctx, kw.args[2]))
+                end
+            end
+            return _cpp_generator_sum(ctx, ex.args[generator], initial)
+        end
+        args = Any[]
+        for x in ex.args[2:end]
+            value = _cpp_expr(ctx, x)
+            if value isa _CppValue && value.T !== Nothing
+                name = _cpp_name!(ctx, :argument)
+                kind = value.T <: AbstractArray ? "auto&& " : "auto "
+                _cpp_line!(ctx, kind * name * " = " * value.code * ";")
+                value = _CppValue(name, value.T, value.owned)
+                ctx.locals[gensym(:cpp_argument)] = value
+            end
+            push!(args, value)
+        end
+        return _cpp_call(ctx, f, args)
+    elseif ex.head === :block || ex.head === :let
+        if ex.head === :let
+            child = _cpp_subcontext(ctx)
+            bindings = ex.args[1] isa Expr && ex.args[1].head === :block ? ex.args[1].args : Any[ex.args[1]]
+            for binding in bindings
+                binding isa LineNumberNode && continue
+                _cpp_statement!(child, binding)
+            end
+            value = _cpp_body!(child, ex.args[2]; result = true)
+            return _CppValue("([&]() {\n" * join("  " .* child.lines, "\n") * "\n}())", value.T, value.owned)
+        end
+        return _cpp_lambda(ctx, ex)
+    elseif ex.head === :if
+        length(ex.args) == 3 || _cpp_error(ctx, "an if used as a value must have an else arm")
+        condition = _cpp_boolean(ctx, _cpp_expr(ctx, ex.args[1]))
+        left = _cpp_lambda(ctx, ex.args[2])
+        right = _cpp_lambda(ctx, ex.args[3])
+        left.T == right.T || _cpp_error(ctx, "conditional arms have different types: ", left.T, " and ", right.T)
+        return _CppValue("(" * condition * " ? " * left.code * " : " * right.code * ")", left.T,
+                         left.owned && right.owned)
+    elseif ex.head in (:&&, :||)
+        left = _cpp_boolean(ctx, _cpp_expr(ctx, ex.args[1]))
+        right = _cpp_boolean(ctx, _cpp_lambda(ctx, ex.args[2]))
+        return _CppValue("(" * left * " " * string(ex.head) * " " * right * ")", Bool)
+    elseif ex.head === :ref
+        array = _cpp_value(ctx, _cpp_expr(ctx, ex.args[1]))
+        length(ex.args) == 2 || _cpp_error(ctx, "only vector indexing is translated yet")
+        child = _cpp_subcontext(ctx)
+        child.locals[:end] = _CppValue("rk_cpp::length(" * array.code * ")", Int64)
+        index = _cpp_index(child, _cpp_expr(child, ex.args[2]))
+        append!(ctx.lines, child.lines)
+        return _CppValue("rk_cpp::at(" * array.code * ", " * index * ")", eltype(array.T))
+    elseif ex.head === :tuple
+        values = Any[_cpp_expr(ctx, x) for x in ex.args]
+        any(x -> x isa _CppValue && x.T <: AbstractArray, values) &&
+            _cpp_error(ctx, "tuples containing arrays require reference-preserving storage, not translated yet")
+        return _CppValue("std::make_tuple(" * join(_cpp_code.(Ref(ctx), values), ", ") * ")",
+                         Tuple{(x.T for x in values)...}, all(x -> x.owned, values))
+    elseif ex.head === :vect
+        values = Any[_cpp_value(ctx, _cpp_expr(ctx, x)) for x in ex.args]
+        isempty(values) && _cpp_error(ctx, "an untyped empty vector has no C++ element type")
+        T = promote_type((x.T for x in values)...)
+        return _CppValue("std::vector<" * _cpp_type(T) * ">{" * join((x.code for x in values), ", ") * "}",
+                         Vector{T}, true)
+    elseif ex.head === :(::)
+        value = _cpp_value(ctx, _cpp_expr(ctx, ex.args[1]))
+        T = _cpp_expr(ctx, ex.args[2])
+        T isa Type && value.T <: T || _cpp_error(ctx, "a failing type assertion is not translated yet")
+        return value
+    elseif ex.head === :(=)
+        return _cpp_assign!(ctx, ex.args[1], _cpp_expr(ctx, ex.args[2]))
+    elseif ex.head === :.
+        object = _cpp_expr(ctx, ex.args[1])
+        field = ex.args[2] isa QuoteNode ? ex.args[2].value : ex.args[2]
+        object isa Module && return _cpp_lookup(_cpp_subcontext(ctx; mod = object, locals = Dict{Symbol,Any}()), field)
+        value = _cpp_value(ctx, object)
+        value.T <: NamedTuple || _cpp_error(ctx, "field access on ", value.T)
+        i = findfirst(==(field), fieldnames(value.T))
+        i === nothing && _cpp_error(ctx, "no field `$field` in ", value.T)
+        return _CppValue("std::get<$(i-1)>(" * value.code * ")", fieldtype(value.T, i), value.owned)
+    elseif ex.head === :macrocall
+        name = ex.args[1]
+        name in (Symbol("@inbounds"), Symbol("@simd")) && return _cpp_expr(ctx, ex.args[end])
+    end
+    _cpp_error(ctx, "source construct `", ex.head, "` is not translated yet: ", ex)
+end
+
+function _cpp_boolean(ctx, value)
+    value = _cpp_value(ctx, value)
+    value.T === Bool || _cpp_error(ctx, "non-Boolean control operand is not translated yet")
+    value.code
+end
+
+function _cpp_index(ctx, value)
+    value = _cpp_value(ctx, value)
+    value.T <: Integer && value.T !== Bool || _cpp_error(ctx,
+        "vector indexing with ", value.T, " is not translated; an integer index is required")
+    value.code
+end
+
+function _cpp_call(ctx, f, args)
+    f isa _CppValue && _cpp_error(ctx, "runtime callable arguments are not translated yet")
+    f isa _TypeOperation && return _cpp_call(ctx, _type_operation_type(f), args)
+    f === _native_mul && return _cpp_call(ctx, *, args)
+    f === _native_exp && return _cpp_call(ctx, exp, args)
+    f === Base.add_sum && return _cpp_call(ctx, +, args)
+    f === Base.mul_prod && return _cpp_call(ctx, *, args)
+    if f in (+, -, *, /, <, <=, >, >=, ==, !=, &, |, xor)
+        values = _cpp_value.(Ref(ctx), args)
+        op = f === xor ? "^" : string(nameof(f))
+        code = length(values) == 1 ? "(" * op * only(values).code * ")" :
+               "(" * join((v.code for v in values), " " * op * " ") * ")"
+        T = Base.promote_op(f, (v.T for v in values)...)
+        if f in (+, -, *) && T <: Integer
+            operation = f === (+) ? "add" : f === (-) ? "subtract" : "multiply"
+            if length(values) == 1
+                f === (-) && (code = "rk_cpp::subtract<$(_cpp_type(T))>(0, $(only(values).code))")
+            else
+                code = first(values).code
+                for value in values[2:end]
+                    code = "rk_cpp::$operation<$(_cpp_type(T))>($code, $(value.code))"
+                end
+            end
+        end
+        if f === /
+            T = Base.promote_op(/, (v.T for v in values)...)
+            code = "(static_cast<$(_cpp_type(T))>(" * values[1].code * ") / " * values[2].code * ")"
+        end
+        return _CppValue(code, T)
+    elseif f === !
+        return _CppValue("(!" * _cpp_boolean(ctx, only(args)) * ")", Bool)
+    elseif f in (exp, log, log1p, expm1, sqrt, sin, cos, tan, tanh, abs, floor, ceil, isfinite, isnan, isinf)
+        value = _cpp_value(ctx, only(args))
+        name = string(nameof(f))
+        name = f === abs ? "abs" : name
+        T = f in (isfinite, isnan, isinf) ? Bool :
+            f in (abs, floor, ceil) ? value.T : float(value.T)
+        f in (floor, ceil) && value.T <: Integer && return value
+        f === abs && value.T <: Integer && return _CppValue("rk_cpp::absolute<$(_cpp_type(value.T))>($(value.code))", value.T)
+        prefix = f in (log, log1p, sqrt, sin, cos, tan) ? "rk_cpp::" : "std::"
+        return _CppValue(prefix * name * "(" * value.code * ")", T)
+    elseif f === ^
+        values = _cpp_value.(Ref(ctx), args)
+        values[1].T <: AbstractFloat || _cpp_error(ctx, "integer exponentiation is not translated yet")
+        return _CppValue("rk_cpp::power(" * join((v.code for v in values), ", ") * ")", values[1].T)
+    elseif f in (min, max)
+        values = _cpp_value.(Ref(ctx), args)
+        T = promote_type((v.T for v in values)...)
+        return _CppValue("rk_cpp::" * string(nameof(f)) * "<" * _cpp_type(T) * ">({" *
+                         join((v.code for v in values), ", ") * "})", T)
+    elseif f === length || f === lastindex
+        return _CppValue("rk_cpp::length(" * _cpp_code(ctx, only(args)) * ")", Int64)
+    elseif f === firstindex
+        return _CppValue("int64_t(1)", Int64)
+    elseif f === isempty
+        return _CppValue("(rk_cpp::length(" * _cpp_code(ctx, only(args)) * ") == 0)", Bool)
+    elseif f === eachindex
+        length(args) == 1 || _cpp_error(ctx, "multiple eachindex arguments are not translated yet")
+        return _CppValue("rk_cpp::range{1, rk_cpp::length(" * _cpp_code(ctx, only(args)) * ")}", UnitRange{Int64})
+    elseif f === Colon() || f === (:)
+        length(args) == 2 || _cpp_error(ctx, "stepped ranges are not translated yet")
+        return _CppValue("rk_cpp::range{" * join(_cpp_code.(Ref(ctx), args), ", ") * "}", UnitRange{Int64})
+    elseif f in (zeros, ones, fill)
+        if f === fill
+            length(args) == 2 || _cpp_error(ctx, "only vector fill is translated yet")
+            value = _cpp_value(ctx, args[1]); n = _cpp_code(ctx, args[2]); T = value.T
+        else
+            length(args) in (1, 2) || _cpp_error(ctx, "only vector allocation is translated yet")
+            T = length(args) == 2 ? args[1] : Float64
+            T isa Type || _cpp_error(ctx, "array element type is not a type")
+            n = _cpp_code(ctx, args[end]); value = _CppValue(f === zeros ? "0" : "1", T)
+        end
+        _cpp_value(ctx, args[end]).T <: Integer || _cpp_error(ctx, "array length must have integer type")
+        return _CppValue("rk_cpp::filled<" * _cpp_type(T) * ">(" * n * ", " * value.code * ")", Vector{T}, true)
+    elseif f === copy
+        a = _cpp_value(ctx, only(args))
+        a.T <: AbstractUnitRange && return a
+        return _CppValue("rk_cpp::copy(" * a.code * ")", Vector{eltype(a.T)}, true)
+    elseif f === sum || f === prod
+        a = _cpp_value(ctx, only(args))
+        T = Base.promote_op(f === sum ? Base.add_sum : Base.mul_prod, eltype(a.T), eltype(a.T))
+        return _CppValue("rk_cpp::" * string(nameof(f)) * "<$(_cpp_type(T))>(" * a.code * ")", T)
+    elseif f === getindex
+        a = _cpp_value(ctx, args[1])
+        index = args[2]
+        if a.T <: Union{Tuple,NamedTuple}
+            index isa _CppValue && startswith(index.code, "int64_t(") || _cpp_error(ctx, "tuple index must be structural")
+            i = parse(Int, chop(index.code; head = 8, tail = 1))
+            return _CppValue("std::get<$(i-1)>(" * a.code * ")", fieldtype(a.T, i), a.owned)
+        end
+        return _CppValue("rk_cpp::at(" * a.code * ", " * _cpp_index(ctx, index) * ")", eltype(a.T))
+    elseif f === Ref
+        return only(args)
+    elseif f isa Type && f <: Union{AbstractFloat,Integer}
+        a = _cpp_value(ctx, only(args))
+        convert = f <: Integer ? "rk_cpp::convert_integer" : "static_cast"
+        return _CppValue(convert * "<" * _cpp_type(f) * ">(" * a.code * ")", f)
+    elseif f === identity
+        return only(args)
+    elseif f isa _KernelSource
+        params, body, captures = _jax_op_body(f)
+        return _cpp_lambda(ctx, body; locals = Dict{Symbol,Any}(zip(params, args)),
+                           mod = _kernel_endpoint_source_module(f), captures, arguments = params)
+    elseif f isa _KernelSourceOp
+        return _cpp_call(ctx, f.f, args)
+    elseif f isa Union{_KernelSplit,_KernelReduction}
+        return _cpp_call(ctx, f.call, args)
+    elseif f isa _KernelBranch
+        return _cpp_branch(ctx, f, args)
+    elseif f isa PreparedKernel
+        return _cpp_plan_call(ctx, f.plan, args)
+    elseif f isa _KernelPreparedChild
+        return _cpp_plan_call(ctx, f.kernel.plan, args)
+    elseif f isa KernelSpec
+        return _cpp_plan_call(ctx, plan(f), args)
+    elseif f isa ScalarDerivativeRule
+        return _cpp_rule_primal(ctx, f, args)
+    end
+    external = _cpp_external_call(ctx, f, args)
+    external === nothing || return external
+    argtypes = Any[a isa _CppValue ? a.T : Core.Typeof(a) for a in args]
+    source = _traceable_source(typeof(f), argtypes...)
+    if source !== nothing
+        match = which(f, Tuple{argtypes...})
+        length(source) < 4 || match.sig == source[4] || _cpp_error(ctx,
+            "the selected method of `$f` differs from its recorded source")
+        names, body, mod = source[1:3]
+        length(names) == length(args) || _cpp_error(ctx, "vararg source is not translated yet")
+        push!(ctx.stack, string(f))
+        result = _cpp_lambda(ctx, body; locals = Dict{Symbol,Any}(zip(names, args)), mod,
+                             captures = nothing, arguments = collect(Symbol, names))
+        pop!(ctx.stack)
+        return result
+    end
+    _cpp_error(ctx, "call to `$f` with types ", argtypes,
+               " has no C++ translation or captured source yet")
+end
+
+# Package extensions register primitive source spellings here. Derivative
+# adapters, when needed, must be generated from the owned rule graph.
+_cpp_external_call(ctx, f, args) = nothing
+
+function _cpp_rule_primal(ctx, rule::ScalarDerivativeRule{Name,N,Inputs,Primal}, args) where {Name,N,Inputs,Primal}
+    names, steps, returned = Primal
+    locals = Dict{Symbol,Any}(zip(names, args))
+    child = _cpp_subcontext(ctx; locals)
+    for (outputs, index, inputs) in steps
+        operands = Any[x isa Symbol ? child.locals[x] : _cpp_literal(child, x) for x in inputs]
+        value = _cpp_value(child, _cpp_call(child, rule.primal_ops[index], operands))
+        _cpp_assign!(child, outputs isa Symbol ? outputs : Expr(:tuple, outputs...), value)
+    end
+    value = returned isa Symbol ? child.locals[returned] :
+        _cpp_expr(child, Expr(:tuple, returned...))
+    _cpp_line!(child, "return $(value.code);")
+    _CppValue("([&]() {\n" * join("  " .* child.lines, "\n") * "\n}())", value.T, value.owned)
+end
+
+function _cpp_loggamma(ctx, args)
+    value = _cpp_value(ctx, only(args))
+    value.T <: AbstractFloat || _cpp_error(ctx, "loggamma requires a floating point operand")
+    _CppValue("rk_cpp::loggamma($(value.code))", value.T)
+end
+
+function _cpp_branch(ctx, b::_KernelBranch{CI,TI,EI}, args) where {CI,TI,EI}
+    condition = _cpp_value(ctx, _cpp_call(ctx, b.condition, args[collect(Int, CI)]))
+    left = _cpp_value(ctx, _cpp_call(ctx, b.then_arm, args[collect(Int, TI)]))
+    right = _cpp_value(ctx, _cpp_call(ctx, b.else_arm, args[collect(Int, EI)]))
+    left.T == right.T || _cpp_error(ctx, "branch result types differ")
+    _CppValue("(" * condition.code * " ? " * left.code * " : " * right.code * ")", left.T,
+               left.owned && right.owned)
+end
+
+function _cpp_plan_body!(ctx, plan::Plan, values)
+    isempty(plan.checks) || _cpp_error(ctx, "plan input checks are not translated yet")
+    for recipe in plan.recipes
+        push!(ctx.stack, join(string.(getproperty.(recipe.outputs, :name)), ", "))
+        args = Any[values[canon_id(plan.graph, v.id)] for v in recipe.inputs]
+        op = recipe.op
+        value = if op isa _BoundConstant
+            _cpp_error(ctx, "bound numerical data must remain runtime HAVE inputs")
+        elseif op isa _KernelSourceOp
+            _cpp_call(ctx, op.f, args)
+        elseif op isa _AuthoredScanOp
+            _cpp_scan!(ctx, op, args)
+        elseif op isa _AuthoredPlateOp
+            _cpp_plate!(ctx, op, args)
+        else
+            _cpp_call(ctx, op, args)
+        end
+        value = _cpp_value(ctx, value)
+        name = _cpp_name!(ctx, first(recipe.outputs).name)
+        _cpp_line!(ctx, "auto " * name * " = " * value.code * ";")
+        for (i, output) in enumerate(recipe.outputs)
+            values[canon_id(plan.graph, output.id)] = length(recipe.outputs) == 1 ?
+                _CppValue(name, value.T, value.owned) :
+                _CppValue("std::get<$(i-1)>($name)", fieldtype(value.T, i), value.owned)
+        end
+        pop!(ctx.stack)
+    end
+    Any[values[canon_id(plan.graph, v.id)] for v in plan.want]
+end
+function _cpp_plan_call(ctx, plan, args)
+    child = _cpp_subcontext(ctx; locals = Dict{Symbol,Any}())
+    values = Dict(canon_id(plan.graph, v.id) => a for (v, a) in zip(plan.have, args))
+    outs = _cpp_plan_body!(child, plan, values)
+    result = length(outs) == 1 ? only(outs) :
+        _CppValue("std::make_tuple(" * join((v.code for v in outs), ", ") * ")", Tuple{(v.T for v in outs)...})
+    _cpp_line!(child, "return " * result.code * ";")
+    _CppValue("([&]() {\n" * join("  " .* child.lines, "\n") * "\n}())", result.T, result.owned)
+end
+
+_cpp_runtime() = raw"""
+#ifndef REACTIVEKERNELS_CPP_RUNTIME_HPP
+#define REACTIVEKERNELS_CPP_RUNTIME_HPP
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <limits>
+#include <numeric>
+#include <stdexcept>
+#include <tuple>
+#include <type_traits>
+#include <vector>
+namespace rk_cpp {
+template<class T, class A, class B> T add(A a, B b) {
+  using U = typename std::make_unsigned<T>::type;
+  return static_cast<T>(static_cast<U>(a) + static_cast<U>(b));
+}
+template<class T, class A, class B> T subtract(A a, B b) {
+  using U = typename std::make_unsigned<T>::type;
+  return static_cast<T>(static_cast<U>(a) - static_cast<U>(b));
+}
+template<class T, class A, class B> T multiply(A a, B b) {
+  if constexpr (std::is_same<T, bool>::value) return a && b;
+  else {
+    using U = typename std::make_unsigned<T>::type;
+    return static_cast<T>(static_cast<U>(a) * static_cast<U>(b));
+  }
+}
+template<class T> T absolute(T x) { return x < 0 ? subtract<T>(0, x) : x; }
+template<class T> auto sin(T x) {
+  if (std::isinf(x)) throw std::domain_error("RK sin domain");
+  return std::sin(x);
+}
+template<class T> auto cos(T x) {
+  if (std::isinf(x)) throw std::domain_error("RK cos domain");
+  return std::cos(x);
+}
+template<class T> auto tan(T x) {
+  if (std::isinf(x)) throw std::domain_error("RK tan domain");
+  return std::tan(x);
+}
+template<class T, class U> T convert_integer(U x) {
+  if constexpr (std::is_integral<U>::value) {
+    if (static_cast<intmax_t>(x) < static_cast<intmax_t>(std::numeric_limits<T>::min()) ||
+        static_cast<intmax_t>(x) > static_cast<intmax_t>(std::numeric_limits<T>::max()))
+      throw std::domain_error("RK inexact integer conversion");
+  } else {
+    const long double value = static_cast<long double>(x);
+    const long double lower = static_cast<long double>(std::numeric_limits<T>::min());
+    const long double upper = std::is_same<T, bool>::value ? 2 : -lower;
+    if (!std::isfinite(value) || std::trunc(value) != value || value < lower || value >= upper)
+      throw std::domain_error("RK inexact integer conversion");
+    if constexpr (std::is_same<T, bool>::value)
+      if (value > 1) throw std::domain_error("RK inexact Boolean conversion");
+  }
+  return static_cast<T>(x);
+}
+template<class T, class U> T power(T x, U y) {
+  if (x < 0 && std::trunc(y) != y) throw std::domain_error("RK power domain");
+  return std::pow(x, y);
+}
+template<class T> T min(std::initializer_list<T> args) {
+  auto it = args.begin(); T value = *it++;
+  for (; it != args.end(); ++it) {
+    if constexpr (std::is_floating_point<T>::value) {
+      if (std::isnan(value)) return value;
+      if (std::isnan(*it)) return *it;
+      if (*it == value && *it == 0 && std::signbit(*it)) value = *it;
+    }
+    if (*it < value) value = *it;
+  }
+  return value;
+}
+template<class T> T max(std::initializer_list<T> args) {
+  auto it = args.begin(); T value = *it++;
+  for (; it != args.end(); ++it) {
+    if constexpr (std::is_floating_point<T>::value) {
+      if (std::isnan(value)) return value;
+      if (std::isnan(*it)) return *it;
+      if (*it == value && *it == 0 && !std::signbit(*it)) value = *it;
+    }
+    if (*it > value) value = *it;
+  }
+  return value;
+}
+template<class T> auto loggamma(T x) {
+  if (x < 0 && std::floor(x) != x && std::signbit(std::tgamma(x)))
+    throw std::domain_error("RK loggamma domain");
+  return std::lgamma(x);
+}
+template<class T> auto log(T x) {
+  if (x < 0) throw std::domain_error("RK log domain");
+  return std::log(x);
+}
+template<class T> auto log1p(T x) {
+  if (x < -1) throw std::domain_error("RK log1p domain");
+  return std::log1p(x);
+}
+template<class T> auto sqrt(T x) {
+  if (x < 0) throw std::domain_error("RK sqrt domain");
+  return std::sqrt(x);
+}
+inline int64_t broadcast_length(int64_t a, int64_t b) {
+  if (a == b || b == 1) return a;
+  if (a == 1) return b;
+  throw std::invalid_argument("RK plate lengths differ");
+}
+template<class T> struct view {
+  const T* data;
+  int64_t n;
+  const T* begin() const { return data; }
+  const T* end() const { return n == 0 ? data : data + n; }
+};
+struct range {
+  int64_t first, last;
+  struct iterator {
+    int64_t value, last;
+    bool done;
+    int64_t operator*() const { return value; }
+    void operator++() { if (value == last) done = true; else ++value; }
+    bool operator!=(const iterator& other) const { return done != other.done; }
+  };
+  iterator begin() const { return {first, last, last < first}; }
+  iterator end() const { return {0, 0, true}; }
+};
+template<class T> int64_t length(const view<T>& a) { return a.n; }
+template<class T> int64_t length(const std::vector<T>& a) { return static_cast<int64_t>(a.size()); }
+inline int64_t length(const range& a) {
+  if (a.last < a.first) return 0;
+  uint64_t difference = static_cast<uint64_t>(a.last) - static_cast<uint64_t>(a.first);
+  if (difference >= static_cast<uint64_t>(INT64_MAX)) throw std::overflow_error("RK range length");
+  return static_cast<int64_t>(difference) + 1;
+}
+template<class T> const T& at(const view<T>& a, int64_t i) {
+  if (i < 1 || i > a.n) throw std::out_of_range("RK vector index");
+  return a.data[i-1];
+}
+template<class T> decltype(auto) at(const std::vector<T>& a, int64_t i) {
+  if (i < 1 || i > length(a)) throw std::out_of_range("RK vector index");
+  return a[static_cast<size_t>(i-1)];
+}
+template<class T> decltype(auto) at(std::vector<T>& a, int64_t i) {
+  if (i < 1 || i > length(a)) throw std::out_of_range("RK vector index");
+  return a[static_cast<size_t>(i-1)];
+}
+inline int64_t at(const range& a, int64_t i) {
+  if (i < 1 || i > length(a)) throw std::out_of_range("RK range index");
+  return a.first + (i - 1);
+}
+template<class T> std::vector<T> filled(int64_t n, T value) {
+  if (n < 0) throw std::length_error("negative RK vector length");
+  return std::vector<T>(static_cast<size_t>(n), value);
+}
+template<class T> std::vector<T> copy(const view<T>& a) {
+  return a.n == 0 ? std::vector<T>() : std::vector<T>(a.begin(), a.end());
+}
+template<class T> std::vector<T> copy(const std::vector<T>& a) { return a; }
+template<class T, class A> T sum(const A& a) {
+  T value = 0;
+  for (auto x : a) {
+    if constexpr (std::is_integral<T>::value) value = add<T>(value, x);
+    else value += x;
+  }
+  return value;
+}
+template<class T, class A> T prod(const A& a) {
+  T value = 1;
+  for (auto x : a) {
+    if constexpr (std::is_integral<T>::value) value = multiply<T>(value, x);
+    else value *= x;
+  }
+  return value;
+}
+template<class T> view<T> prefix(const std::vector<T>& a, int64_t n) {
+  if (n < 0 || n > length(a)) throw std::out_of_range("RK history prefix");
+  return {a.data(), n};
+}
+}
+#endif
+"""
+
+"""
+    cpp_source(spec; have, want, types=nothing, name=:kernel) -> String
+
+Emit C++17 source for one scalar or vector output of a supported RK plan. Scalars are C ABI
+arguments; each vector input becomes `const T* <name>_data, int64_t <name>_size`.
+The selected `name` has C linkage. A scalar WANT returns its scalar value. A
+vector WANT appends `T* rk_result_data, int64_t rk_result_capacity` and returns
+its length as `int64_t`; the caller owns that result storage. Passing a null
+result pointer and zero capacity queries the length without copying.
+Lengths remain runtime inputs. Index checks
+throw C++ exceptions, which an embedding wrapper must catch before crossing its
+foreign-function boundary. This emitter contains no AD implementation: compile
+its numerical function with the target's ordinary Enzyme integration.
+
+This initial coverage includes captured numerical source, recorded `@traceable`
+helpers, loops, lazy branches, scalar math, tuples and fresh vector storage.
+Unsupported constructs raise `CppEmissionError` with their recipe context.
+"""
+function cpp_source(spec::KernelSpec; have = _KERNEL_DEFAULT_BOUNDARY,
+                    want = _KERNEL_DEFAULT_BOUNDARY, types = nothing, name = :kernel)
+    p = want === _KERNEL_DEFAULT_BOUNDARY ? plan(spec; have) :
+        plan(spec; have, want = _kernel_want_leaves(want))
+    cpp_source(p; types, name)
+end
+
+include("cpp_loops.jl")
+cpp_source(p::Plan; types = nothing, name = :kernel) =
+    _translate_in_latest_world(() -> _cpp_source(p, types, name), String)
+function _cpp_source(p::Plan, types, name)
+    occursin(r"^[A-Za-z_][A-Za-z0-9_]*$", String(name)) || throw(ArgumentError("invalid C++ function name `$name`"))
+    ctx = _CppContext()
+    input_types = types === nothing ? Any[valtype(v) for v in p.have] :
+        types isa NamedTuple ? Any[get(types, v.name, valtype(v)) for v in p.have] : Any[types...]
+    length(input_types) == length(p.have) || throw(ArgumentError("one type is required per HAVE input"))
+    args = String[]
+    values = Dict{ValueId,Any}()
+    for (v, T) in zip(p.have, input_types)
+        isconcretetype(T) || _cpp_error(ctx, "HAVE `", v.name, "` requires a concrete type")
+        n = _cpp_name!(ctx, v.name)
+        if T <: Vector && eltype(T) <: Union{AbstractFloat,Integer,Bool}
+            push!(args, "const " * _cpp_type(eltype(T)) * "* " * n * "_data", "int64_t " * n * "_size")
+            _cpp_line!(ctx, "if (" * n * "_size < 0 || (" * n * "_size != 0 && " * n * "_data == nullptr)) throw std::invalid_argument(\"RK input vector\");")
+            _cpp_line!(ctx, "rk_cpp::view<" * _cpp_type(eltype(T)) * "> " * n * "{" * n * "_data, " * n * "_size};")
+        elseif T <: Union{AbstractFloat,Integer,Bool}
+            push!(args, _cpp_type(T) * " " * n)
+        else
+            _cpp_error(ctx, "HAVE `", v.name, "` has unsupported ABI type ", T,
+                "; this pointer/length ABI requires ordinary vectors with one-based contiguous storage")
+        end
+        values[canon_id(p.graph, v.id)] = _CppValue(n, T)
+    end
+    outs = _cpp_plan_body!(ctx, p, values)
+    length(outs) == 1 || _cpp_error(ctx, "the C ABI currently returns one WANT")
+    result = only(outs)
+    if result.T <: AbstractVector && eltype(result.T) <: Union{AbstractFloat,Integer,Bool}
+        data = _cpp_name!(ctx, :result_data)
+        capacity = _cpp_name!(ctx, :result_capacity)
+        n = _cpp_name!(ctx, :result_length)
+        push!(args, _cpp_type(eltype(result.T)) * "* " * data, "int64_t " * capacity)
+        _cpp_line!(ctx, "const int64_t $n = rk_cpp::length($(result.code));")
+        _cpp_line!(ctx, "if ($data == nullptr && $capacity == 0) return $n;")
+        _cpp_line!(ctx, "if ($capacity < $n || $data == nullptr) throw std::length_error(\"RK result capacity\");")
+        i = _cpp_name!(ctx, :result_index)
+        _cpp_line!(ctx, "for (int64_t $i = 0; $i < $n; ++$i) $data[$i] = rk_cpp::at($(result.code), $i + 1);")
+        _cpp_line!(ctx, "return $n;")
+        return_type = "int64_t"
+    elseif result.T <: Union{AbstractFloat,Integer,Bool}
+        _cpp_line!(ctx, "return " * result.code * ";")
+        return_type = _cpp_type(result.T)
+    else
+        _cpp_error(ctx, "the C ABI output must be a numerical scalar or vector")
+    end
+    "// Generated by ReactiveKernels.cpp_source.\n" * _cpp_runtime() * "\nextern \"C\" " *
+        return_type * " " * string(name) * "(" * join(args, ", ") * ") {\n" *
+        join("  " .* ctx.lines, "\n") * "\n}\n"
+end
