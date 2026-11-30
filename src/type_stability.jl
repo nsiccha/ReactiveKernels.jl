@@ -179,7 +179,7 @@ Base.@nospecializeinfer function _checked_recipe_type!(
         class === :ambiguous && return nothing
         class === :axis && (marker = T; break)
     end
-    marker === nothing && return nothing
+    marker === nothing && return element
     # The generated body's nested type query shares this same allocation
     # inference; neither path infers the wide semantic-fallback operation.
     T = _plate_array_type(element, Val(A), input_types...)

@@ -1099,7 +1099,7 @@ function _partition_shared_parts(p::Plan, partitioned; varying = (), preserve_ro
     # array container: a caller may own a copied cache rather than a view.
     map!(frontier, frontier) do v
         T = typeintersect(valtype(v), _cell_element_type(get(row_types, cidof(v), Any)))
-        T === Union{} || T === valtype(v) ? v : Value{T}(v.id, v.name)
+        T === Union{} || T === valtype(v) ? v : Value{T}(v.id, v.name, v.declaration)
     end
 
     # Prune against authoritative outputs in forward execution order before

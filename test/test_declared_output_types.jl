@@ -45,7 +45,7 @@ end
 
 # A kernel with a plate is prepared as a native/tensorized pair, so its native
 # body is host-only and may declare.
-@kernel _dot_convert(n::Int, xs::Vector{Float64}, w::Vector{Float64}) = begin
+@kernel _dot_convert(n::Int, xs::Vector{Float64}, w::AbstractVector{Float64}) = begin
     y::Vector{Float64} = fill(n, 3)
     z::Float64 = 2 * n
     scaled::Vector{Float64} = plate(xs) do x
@@ -54,7 +54,7 @@ end
     return (y, z, scaled)
 end
 
-# A plain kernel's native body must not bind host types.
+# A plain kernel preserves explicitly authored local declarations too.
 @kernel _dot_plain(n::Int, xs::Vector{Float64}) = begin
     y::Vector{Float64} = xs .* n
     return y
@@ -130,9 +130,9 @@ end
         _dot_decl(:y, Vector{Float64}), _dot_decl(:z, Float64),
         _dot_decl(:scaled, Vector{Float64})])
     @test Set(_dot_declarations(code_expr(k))) == Set(_dot_declarations(native))
-    # A plain kernel (no plate, scan or embedded array kernel) declares nothing.
+    # Explicit locals convert consistently in a plain kernel too.
     plain = prepare(_dot_plain)
-    @test isempty(_dot_declarations(code_expr(plain)))
+    @test _dot_decl(:y, Vector{Float64}) in _dot_declarations(code_expr(plain))
     @test plain(2, [1.0, 2.0]) == [2.0, 4.0]
     # A bound constant never declares, so a deliberately bound view stays a view.
     shifts = [0.5, 1.5, 2.5]

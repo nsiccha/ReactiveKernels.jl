@@ -69,6 +69,17 @@ function _rule_body_expr_mapped(spec, ops_expr; tuple_return::Bool = false)
             Expr(:(=), localname(name), Expr(:call, :getfield, :args, index)))
     end
     for (output, op, arguments) in body
+        if op === :local
+            T = typeof(only(arguments)).parameters[1]
+            push!(statements, Expr(:local, Expr(:(::), localname(output), T)))
+            continue
+        elseif output === nothing
+            Check = typeof(op).parameters[1]
+            check = Check <: _AuthoredCallCheck ? Check(()) : Check()
+            push!(statements, Expr(:call, GlobalRef(@__MODULE__, :_input_check),
+                QuoteNode(check), map(localname, arguments)...))
+            continue
+        end
         call_arguments = map(arguments) do argument
             argument isa Symbol ? localname(argument) : argument
         end
@@ -309,11 +320,21 @@ function _encode_cut_body(ast::Expr, name::Symbol, generator::Symbol)
     ret = nothing
     for statement in ast.args[2].args
         statement isa LineNumberNode && continue
-        # A declared-type local (`local y::T`, emitted by the native lowering
-        # for an annotated recipe output) carries no computation: the cut is
-        # regenerated from the encoded assignments, whose operations infer
-        # their own result types.
-        statement isa Expr && statement.head === :local && continue
+        if statement isa Expr && statement.head === :local
+            declaration = only(statement.args)
+            declaration isa Expr && declaration.head === :(::) ||
+                unsupported("the local declaration $(statement)")
+            push!(body, (declaration.args[1], :local, (Val(declaration.args[2]),)))
+            continue
+        end
+        if statement isa Expr && statement.head === :call &&
+           statement.args[1] === GlobalRef(@__MODULE__, :_input_check) &&
+           statement.args[2] isa QuoteNode && _authored_check(statement.args[2].value)
+            arguments = Tuple(statement.args[3:end])
+            all(x -> x isa Symbol, arguments) || unsupported("the authored check $(statement)")
+            push!(body, (nothing, Val(typeof(statement.args[2].value)), arguments))
+            continue
+        end
         if statement isa Expr && statement.head === :return
             ret === nothing || unsupported("a second return")
             value = statement.args[1]
@@ -833,7 +854,7 @@ function _reverse_frontier(cut_spec, covector::Symbol, inputs)
         # Every result of a joint recipe depends on the recipe's arguments.
         # Record the names separately so none becomes a false residual that
         # preparation tries to compute before the covector is available.
-        union!(dependent, output isa Symbol ? (output,) : output)
+        output === nothing || union!(dependent, output isa Symbol ? (output,) : output)
         for a in arguments
             note!(a)
         end

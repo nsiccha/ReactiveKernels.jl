@@ -1,0 +1,234 @@
+module TestBackendDeclarations
+
+using ReactiveKernels
+using Test
+include("jax_python.jl")
+
+@kernel scalar_input(x::Float64) = begin
+    z = x + 1
+    return z
+end
+@kernel vector_input(x::Vector{Float64}) = begin
+    z = sum(x)
+    return z
+end
+@kernel unused_input(x::Float64) = begin
+    z = 2.0
+    return z
+end
+@kernel local_float(x) = begin
+    y::Float64 = x
+    z = y + 1
+    return z
+end
+@kernel local_integer(x::Float64) = begin
+    y::Int = x
+    z = y
+    return z
+end
+function typed_helper(x)
+    y::Int = x
+    y
+end
+@kernel helper_integer(x::Float64) = begin
+    z = typed_helper(x)
+    return z
+end
+@kernel local_vector(x::Vector{Int}) = begin
+    y::Vector{Float64} = x
+    z = sum(y)
+    return z
+end
+@kernel child(x::Float64) = begin
+    z = 3.0
+    return z
+end
+@kernel bad_call(x::Int) = begin
+    y = child(x)
+    z = y + 1
+    return z
+end
+@kernel bad_literal_call(x::Float64) = begin
+    a = 1
+    y = child(a)
+    z = y + x
+    return z
+end
+@kernel untyped_call(x) = begin
+    y = child(x)
+    z = y
+    return z
+end
+@kernel guarded_call(x::Float64) = begin
+    z = if x > 0
+        child(1)
+    else
+        x * x
+    end
+    return z
+end
+@kernel prepared_scalar(t::Float64, x::Float64) = begin
+    z = t * x
+    return z
+end
+@kernel mixed_call(x::Float64) = begin
+    a = if x > 0
+        1
+    else
+        1.0
+    end
+    y = child(a)
+    z = y
+    return z
+end
+@kernel mixed_integer_local(x::Float64) = begin
+    a = if x > 0
+        9007199254740993
+    else
+        0.0
+    end
+    y::Int64 = a
+    z = y
+    return z
+end
+@kernel mixed_arithmetic_call(x::Float64) = begin
+    a = x > 0 ? 1 : 1.0
+    b = a * 1
+    y = child(b)
+    z = y
+    return z
+end
+@kernel mixed_arithmetic_local(x::Float64) = begin
+    a = x > 0 ? 9007199254740993 : 0.0
+    b = a * 1
+    y::Int64 = b
+    z = y
+    return z
+end
+@kernel mixed_tuple_call(x::Float64) = begin
+    a = x > 0 ? (1, 2.0) : (1.0, 2.0)
+    y = child(a[1])
+    z = y
+    return z
+end
+@traceable function mixed_carried_value(x)
+    a = 1.0
+    for i in 1:2
+        a = x > 0 ? 1 : 1.0
+    end
+    a
+end
+@kernel mixed_carried_call(x::Float64) = begin
+    a = mixed_carried_value(x)
+    y = child(a)
+    z = y
+    return z
+end
+@traceable function concrete_carried_value(x)
+    a = x
+    for i in 1:2
+        a *= 2
+    end
+    a
+end
+@kernel concrete_carried(x::Float64) = begin
+    z = concrete_carried_value(x)
+    return z
+end
+@kernel mixed_float_local(x::Float64) = begin
+    a = if x > 0
+        1
+    else
+        1.0
+    end
+    y::Float64 = a
+    z = child(y)
+    return z
+end
+@kernel untyped_input(x) = begin
+    z = x
+    return z
+end
+
+function jax(k, x; types = nothing, grad = false)
+    source = jax_source(k; have = (:x,), want = :z, types)
+    rk_jax_evaluate(source, :kernel, (x,); grad)
+end
+function js(k, x; types = nothing)
+    source = ReactiveKernels.js_source(k; have = (:x,), want = :z, types)
+    result = only(ReactiveKernels.js_run(source, :kernel, [(x,)]))
+    result.error === nothing || error(result.error)
+    result.value
+end
+
+@testset "authored declarations in JAX" begin
+    if rk_jax_available()
+        @test jax(scalar_input, 2.0).value == 3.0
+        @test_throws ErrorException jax(scalar_input, [2.0])
+        @test_throws ErrorException jax(scalar_input, 2)
+        @test_throws ErrorException jax(vector_input, 2.0)
+        @test_throws ErrorException jax(vector_input, [1, 2])
+        @test_throws ErrorException jax(unused_input, [2.0])
+        @test jax(local_float, 2; types = (; x = Int)).value === 3.0
+        @test_throws ReactiveKernels.JAXEmissionError jax_source(local_float;
+            have = (:x,), want = :z, types = (; x = Vector{Float64}))
+        @test jax(local_integer, 2.0).value == 2
+        @test_throws ErrorException jax(local_integer, 2.5)
+        @test jax(helper_integer, 2.0).value == 2
+        @test_throws ErrorException jax(helper_integer, 2.5)
+        @test jax(local_vector, [1, 2]).value === 3.0
+        @test_throws ErrorException jax(bad_call, 2)
+        @test_throws ErrorException jax(bad_literal_call, 2.0)
+        @test jax(untyped_call, 2.0; types = (; x = Float64)).value == 3.0
+        @test_throws ErrorException jax(untyped_call, 2; types = (; x = Float64))
+        @test jax(guarded_call, -2.0; grad = true).grad == -4.0
+        @test_throws ErrorException jax(guarded_call, 2.0)
+        # JAX's common branch dtype loses the source type and, for a large
+        # integer, can lose its exact value. These dependent declarations
+        # remain explicitly unsupported until that provenance is representable.
+        @test_throws ReactiveKernels.JAXEmissionError jax_source(mixed_call; have = (:x,), want = :z)
+        @test_throws ReactiveKernels.JAXEmissionError jax_source(mixed_integer_local; have = (:x,), want = :z)
+        @test_throws ReactiveKernels.JAXEmissionError jax_source(mixed_arithmetic_call; have = (:x,), want = :z)
+        @test_throws ReactiveKernels.JAXEmissionError jax_source(mixed_arithmetic_local; have = (:x,), want = :z)
+        @test_throws ReactiveKernels.JAXEmissionError jax_source(mixed_tuple_call; have = (:x,), want = :z)
+        @test_throws ReactiveKernels.JAXEmissionError jax_source(mixed_carried_call; have = (:x,), want = :z)
+        carried = jax(concrete_carried, 2.0; grad = true)
+        @test (carried.value, carried.grad) == (8.0, 4.0)
+        @test jax(mixed_float_local, 2.0).value == 3.0
+        bound = jax_source(prepared_scalar; have = (:t, :x), want = :z, data = (; x = 2.0))
+        @test rk_jax_evaluate(bound, :kernel, (1.0, 2.0); prepare = true).value == 2.0
+        @test_throws ErrorException rk_jax_evaluate(bound, :kernel, (1.0, 2); prepare = true)
+        @test jax(untyped_input, 2; types = (; x = Int)).value === 2
+        result = jax(local_float, 2.0; types = (; x = Float64), grad = true)
+        @test result.grad == 1.0
+    else
+        @test_skip false
+    end
+end
+
+@testset "authored declarations in JavaScript" begin
+    if ReactiveKernels._js_default_node() !== nothing
+        @test js(scalar_input, 2.0) == 3.0
+        @test_throws ErrorException js(scalar_input, [2.0])
+        @test_throws ErrorException js(vector_input, 2.0)
+        @test_throws ErrorException js(unused_input, [2.0])
+        @test js(local_float, 2; types = (; x = Int)) == 3.0
+        @test_throws ReactiveKernels.JSEmissionError ReactiveKernels.js_source(local_float;
+            have = (:x,), want = :z, types = (; x = Vector{Float64}))
+        @test js(local_integer, 2.0) == 2
+        @test_throws ErrorException js(local_integer, 2.5)
+        @test js(helper_integer, 2.0) == 2
+        @test_throws ErrorException js(helper_integer, 2.5)
+        @test js(local_vector, [1, 2]) == 3.0
+        @test_throws ErrorException js(bad_call, 2)
+        @test_throws ErrorException js(bad_literal_call, 2.0)
+        @test js(guarded_call, -2.0) == 4.0
+        @test_throws ErrorException js(guarded_call, 2.0)
+        @test js(mixed_float_local, 2.0) == 3.0
+        @test js(untyped_input, 2; types = (; x = Int)) == 2
+    else
+        @test_skip false
+    end
+end
+
+end

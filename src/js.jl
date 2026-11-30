@@ -1481,6 +1481,43 @@ method for its own function type.
 """
 _js_function_call(ir, f, args, T) = nothing
 
+function _js_authored_argument(ir, T, value)
+    S = _js_argtype(value)
+    S <: T && return _js_static(nothing)
+    typeintersect(S, T) === Union{} ||
+        _js_error(ir.fn.mod, "checking authored argument type ", T, " from ", S,
+                  " is unsupported by this target representation")
+    # JS Number and Array are the module's existing numeric ABI. Their
+    # Julia types come from the translated operation, never inferred ports.
+    _js_use!(ir.fn.mod, :JuliaError)
+    _js_rt("throw new JuliaError(\"MethodError\", " *
+           _js_string_literal("authored argument requires " * string(T) * ", received " * string(S)) *
+           ")", Union{}; pure = false)
+end
+_js_function_call(ir, ::_AuthoredInputCheck{T}, args, RT) where {T} =
+    _js_authored_argument(ir, T, only(args))
+function _js_function_call(ir::_JsIR, ::typeof(_input_check), args, RT)
+    check = first(args)
+    check isa _JsVal && check.static && _authored_check(check.value) || return nothing
+    _js_function_call(ir, check.value, Any[args[2:end]...], Nothing)
+end
+function _js_function_call(ir, ::_AuthoredCallCheck{Types}, args, RT) where {Types}
+    for (T, value) in zip(Types.parameters, args)
+        result = _js_authored_argument(ir, T, value)
+        result isa _JsVal && result.T === Union{} && return result
+    end
+    _js_static(nothing)
+end
+function _js_declared_conversion(ir, T, value)
+    S = _js_argtype(value)
+    S <: T && return value
+    if T <: Array && S <: AbstractArray && ndims(T) == ndims(S) &&
+       eltype(T) in (Float64, Int64) && eltype(S) <: Real
+        return _js_materialize!(ir, _JsBroadcast(eltype(T), Any[value], Nothing), T)
+    end
+    _js_call!(ir, convert, Any[_js_static(T), value], T)
+end
+
 # The `MethodError` of a keyword call `f(x; a, b)` that no method of `f`
 # takes: `args` are the keywords, `f` and the positional arguments.
 function _js_kwerr(mod::_JsModule, args)
@@ -1938,16 +1975,12 @@ function _js_function_call(ir::_JsIR, f::Function, args, T)
         return _js_rt("new Array(" * _js_code(mod, args[1], _JS_ATOM) * ".length)" *
                       (_js_isflatvector(args[1]) ? ".fill(" * (eltype(T) === Bool ? "false" : "0") * ")" : ""),
                       T; pure = false)
-    elseif f === Base.literal_pow && length(args) == 3 && _js_isnumber(args[2]) && args[3] isa _JsVal &&
-       args[3].static && args[3].value isa Val
-        p = typeof(args[3].value).parameters[1]
-        x = _js_simple!(ir, args[2])
-        p == 0 && return _js_static(one(_js_type(x)))
-        p == 1 && return x
-        p == 2 && return _js_infix(ir, "*", _JS_MUL, x, x, T)
-        p == 3 && return _js_rt(_js_code(mod, x, _JS_MUL) * " * " * _js_code(mod, x, _JS_MUL + 1) *
-                                " * " * _js_code(mod, x, _JS_MUL + 1), T; prec = _JS_MUL)
-        return _js_call!(ir, ^, Any[x, _js_static(p)], T)
+    elseif f === Base.literal_pow && length(args) == 3
+        # Translate the selected Julia method, including negative integer
+        # literals and a custom power callable supplied as the first operand.
+        _js_flush!(ir)
+        value, _ = _js_inline!(ir.fn, f, args, "value")
+        return value
     elseif f === (^) && length(args) == 2 && nums
         if _js_isfloat(args[1]) && _js_isint(args[2])
             return _js_rt(_js_code(mod, args[1], _JS_EXP + 2) * " ** " * _js_code(mod, args[2], _JS_EXP), T; prec = _JS_EXP)
@@ -2168,6 +2201,8 @@ function _js_function_call(ir::_JsIR, f::Function, args, T)
     elseif f === setindex! && length(args) == 3 && _js_isanyvector(args[1]) && _js_isint(args[3])
         _js_isflatvector(args[1]) || _js_type(args[2]) === eltype(_js_type(args[1])) || return nothing
         return _js_fcall(ir, _js_use!(mod, :_rk_set), args, T; pure = false)
+    elseif f === sum && length(args) == 1 && _js_type(args[1]) <: _JsNumber
+        return only(args)
     elseif f === sum && length(args) == 1 && _js_isvector(args[1]) && eltype(_js_type(args[1])) <: _JsNumber
         return _js_fcall(ir, _js_use!(mod, :_rk_sum), args, T)
     elseif f === sum && length(args) == 1 && _js_isvector(args[1]) && eltype(_js_type(args[1])) === Bool
@@ -2713,6 +2748,11 @@ function _js_plan_body!(fn::_JsFn, p::Plan, values::Dict{ValueId,Any}; checks = 
         end
         if length(recipe.outputs) == 1
             v = only(recipe.outputs)
+            declaration = v.declaration
+            if declaration !== nothing && declaration.role === :local && !(op isa _BoundConstant)
+                result = _js_declared_conversion(kir, declaration.type, result)
+                _js_flush!(kir)
+            end
             if result isa _JsVal && !result.static && !result.ref
                 name = _js_local!(fn, v.name)
                 _js_line!(fn, "const " * name * " = " * result.code * ";")
@@ -2731,6 +2771,11 @@ function _js_plan_body!(fn::_JsFn, p::Plan, values::Dict{ValueId,Any}; checks = 
             for (k, v) in enumerate(recipe.outputs)
                 item = result isa _JsTuple ? result.items[k] :
                     _js_rt(_js_code(mod, result, _JS_ATOM) * "[" * string(k - 1) * "]", fieldtype(RT, k))
+                declaration = v.declaration
+                if declaration !== nothing && declaration.role === :local && !(op isa _BoundConstant)
+                    item = _js_declared_conversion(kir, declaration.type, item)
+                    _js_flush!(kir)
+                end
                 values[canon_id(p.graph, v.id)] = item
             end
         end
@@ -2865,7 +2910,15 @@ function _js_plate!(fn::_JsFn, op::_AuthoredPlateOp{K,A}, inputs, hint) where {K
         !(i in A) && !mapped[i] && !(_js_type(v) <: Union{Number,Bool}) &&
             _js_error(mod, "a plate over a `", _js_type(v), "` has no JavaScript translation (vectors and ranges are)")
     end
-    any(mapped) || _js_error(mod, "a plate without a vector argument")
+    if !any(mapped)
+        cell = Dict{ValueId,Any}()
+        for (port, a) in zip(body.have, inputs)
+            cell[canon_id(body.graph, port.id)] =
+                a isa _JsVal && a.static && a.value isa Base.RefValue ? _js_static(a.value[]) : a
+        end
+        value = only(_js_plan_body!(fn, body, cell))
+        return value, _js_value_type(value)
+    end
     kir = _js_ir(fn, only(Base.code_lowered(_js_noop, Tuple{})), 0)
     args = Any[!mapped[i] ? inputs[i] : _js_isrange(inputs[i]) ? _js_range!(kir, inputs[i], "x") :
                _js_simple!(kir, inputs[i], "x") for i in eachindex(inputs)]
