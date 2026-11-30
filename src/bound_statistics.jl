@@ -958,7 +958,11 @@ function _ls_squared_ports(p::Plan, r::Recipe, total::Recipe)
     plate = Recipe(r.id, Tuple(inputs), r.outputs, r.op, r.cost, r.cse_key, r.effectful, r.source)
     have = unique(v -> canon_id(g, v.id), inputs)
     alone = _partial_subplan(p, have, Value[only(total.outputs)], Recipe[plate, total])
-    ast = first(_lower_with_ops(alone))
+    # The isolated cut's computed inputs keep the full parent's proved types.
+    # Narrowed vector metadata above is only a pattern-analysis hint and must
+    # not serve as evidence that an authored call check always passes.
+    proof = _plate_contract_value_types(p)
+    ast = first(_lower_with_ops(alone; contract_have_types = proof))
     signature = ast.args[1]
     params = Any[a isa Expr && a.head === :(::) ? a.args[1] : a for a in signature.args[3:end]]
     length(params) == length(have) || return nothing

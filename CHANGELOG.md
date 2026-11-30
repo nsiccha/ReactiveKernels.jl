@@ -16,6 +16,34 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.448
+
+Grouped plate sums and bound least-squares statistics remain available after
+authored declaration checks. Their type proofs use enforced declarations and
+actual operation results, including aliases and producer plates. An uncertain
+proof retains the original checked computation; custom broadcasting and local
+conversions keep their Julia behavior.
+
+Native plate lowering can select a dimensional loop from runtime type evidence
+while retaining a checked fallback. This preserves argument evaluation order,
+empty domains and lazy branches without repeating bodies according to data
+length. Each runtime variant owns its deferred preparation bindings, including
+when several plates are extracted into separate programs. Guard-only evidence
+adds no observable container type queries.
+
+Declared-local type prediction follows Julia's typed assignment, including the
+case where a value already satisfies an abstract declaration and `convert` is
+not called. Such plate cells retain their concrete output element type instead
+of unnecessarily allocating abstract-element arrays.
+
+The value audit reads explicit source declarations and their actual assignment
+conversions in both scalar kernels and plate cells. Inferred graph metadata is
+not treated as a declaration. The full executable audit remains unchanged and
+continues to report non-concrete calls inside an otherwise typed assignment.
+A producer proved never to return has no assigned value; its dependent dead
+values no longer cause spurious instability findings, including across
+embedded prepared kernels.
+
 ## 0.1.447
 
 `jax_source` emits owned scalar and vector derivative rules whose graphs

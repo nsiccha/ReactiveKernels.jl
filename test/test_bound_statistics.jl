@@ -826,7 +826,7 @@ end
     x = fill(isqrt(typemax(Int)) + 1, n)
     # Distinct rows: equal rows are one grouped cell, which costs less than
     # any statistics.
-    y = 1 .+ (1:n) ./ n
+    y = collect(1 .+ (1:n) ./ n)
     b = 0.1 / Float64(first(x))^2
     for (w, v, sigma, usable) in ((2.0, 0.5, 0.8, true), (1e200, 1e-200, 1e120, false))
         data = (; x, z=x, w=fill(w,n), v=fill(v,n), y)

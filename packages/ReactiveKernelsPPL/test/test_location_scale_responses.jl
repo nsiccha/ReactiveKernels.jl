@@ -234,6 +234,10 @@ end
         s ~ Exponential()
         y .~ Logistic.(a .+ x, s)
     end
+    syntax_sizes = Int[]
+    nodes(x::Expr) = 1 + sum(nodes, x.args; init = 0)
+    nodes(x::ReactiveKernels._PlateProgram) = nodes(x.ast)
+    nodes(x) = 1
     for n in (100, 400)
         x = repeat([0.1, 0.5], n)
         y = repeat([-0.2, 0.4], n)
@@ -241,9 +245,13 @@ end
         u = [0.2, -0.3]
         q = prepare_sampler(build_kernel(fit), fit, u; backend)
         @test occursin("_multiplicity", string(ReactiveKernels.code_expr(q.kernel)))
+        @test any(op -> op === ReactiveKernels._cell_multiplicity_weighted,
+                  q.kernel.callables)
+        push!(syntax_sizes, nodes(ReactiveKernels.code_expr(q.kernel)))
         value = D.logpdf(D.Normal(), u[1]) + D.logpdf(D.Exponential(), exp(u[2])) + u[2] +
             sum(D.logpdf.(D.Logistic.(u[1] .+ x, exp(u[2])), y))
         @test q(u) ≈ value
     end
+    @test allequal(syntax_sizes)
 end
 end

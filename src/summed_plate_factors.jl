@@ -247,7 +247,10 @@ function _spf_callterm(e::Expr, env, ctx::_SPFCtx)
         slot !== nothing && slot <= length(ctx.ops) && ctx.ops[slot] isa Function &&
             (f = ctx.ops[slot])
     end
-    if f === Base.:+
+    if f === Base.identity && length(terms) == 1
+        x = only(terms)
+        return _SPFTerm(x.a, x.c, x.t, orig)
+    elseif f === Base.:+
         result = terms[1]
         for k in 2:length(terms)
             result = _spf_add(result, terms[k], k == length(terms) ? orig : nothing)
