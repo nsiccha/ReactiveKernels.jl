@@ -173,6 +173,50 @@ for module, details in (
         assert detail in result.stdout, (module, result.stdout.decode())
     print("%s: diagnosed export failure (exit %d)" % (stem, result.returncode))
 PYCODE
+# insertvalue chains. The generated C must print what LLVM's own code for the
+# module prints, with locals declared early and late, and a chain that fills a
+# structure must not keep a copy of the structure per insertvalue: GCC gives
+# each such copy its own stack slot.
+"$cbe" "$source_root/cbe_aggregate_chains.ll" -o "$output/aggregate-chains.c"
+"$cbe" -cbe-declare-locals-late "$source_root/cbe_aggregate_chains.ll" \
+  -o "$output/aggregate-chains-late.c"
+"$reference_clang" -O2 -c "$source_root/cbe_aggregate_chains.ll" \
+  -o "$output/aggregate-chains-reference.o" > "$output/aggregate-chains-reference-build.log" 2>&1
+"$reference_clang" -std=c17 -O2 "$source_root/cbe_aggregate_chains_driver.c" \
+  "$output/aggregate-chains-reference.o" -o "$output/aggregate-chains-reference" \
+  >> "$output/aggregate-chains-reference-build.log" 2>&1
+"$output/aggregate-chains-reference" > "$output/aggregate-chains-reference.out"
+for cc in "${compilers[@]}"; do
+  for standard in c17 c23; do
+    for variant in aggregate-chains aggregate-chains-late; do
+      name="$(basename -- "$cc")-$standard-$variant"
+      "$cc" "-std=$standard" -O2 -Werror=attributes -fstack-usage -c "$output/$variant.c" \
+        -o "$output/$name.o" > "$output/$name-build.log" 2>&1
+      "$cc" "-std=$standard" -O2 "$output/$name.o" "$source_root/cbe_aggregate_chains_driver.c" \
+        -o "$output/$name" >> "$output/$name-build.log" 2>&1
+      "$output/$name" > "$output/$name.out" 2> "$output/$name.err"
+      cmp "$output/aggregate-chains-reference.out" "$output/$name.out" || {
+        echo "$name: output differs from the LLVM reference" >&2; exit 1; }
+      printf '%s: PASS, output equals the LLVM reference\n' "$name"
+    done
+  done
+done
+python3 - "$output" "$(( ${#compilers[@]} * 4 ))" <<'PYCODE'
+from pathlib import Path
+import sys
+output, builds = Path(sys.argv[1]), int(sys.argv[2])
+size = 64 * 8 + 8 + 16  # %wide in cbe_aggregate_chains.ll
+frames = {}
+for usage in sorted(output.glob("*-aggregate-chains*.su")):
+    for line in usage.read_text().splitlines():
+        location, frame, _ = line.split("\t")
+        if location.endswith(":wide_chain"):
+            frames[usage.stem] = int(frame)
+assert len(frames) == builds, (builds, frames)
+for name, frame in sorted(frames.items()):
+    assert frame < 2 * size, f"{name}: wide_chain needs a {frame}-byte frame for its {size}-byte structure"
+    print(f"{name}: wide_chain frame {frame} bytes, less than two copies of its {size}-byte structure")
+PYCODE
 # A freeze the exporter cannot lower must be diagnosed, in release builds too,
 # without an unexplained trap.
 python3 - "$cbe" "$source_root/cbe_unsupported_freeze.ll" "$output" <<'PYCODE'

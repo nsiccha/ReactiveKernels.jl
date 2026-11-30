@@ -1,0 +1,176 @@
+diff --git a/lib/Target/CBackend/CBackend.cpp b/lib/Target/CBackend/CBackend.cpp
+index 1a747cd..8225bb0 100644
+--- a/lib/Target/CBackend/CBackend.cpp
++++ b/lib/Target/CBackend/CBackend.cpp
+@@ -1661,6 +1661,13 @@ void CWriter::printConstantWithCast(Constant *CPV, unsigned Opcode) {
+ 
+ std::string CWriter::GetValueName(const Value *Operand) {
+ 
++  // An insertvalue that updates its chain's variable in place is named by it.
++  if (const Instruction *I = dyn_cast<Instruction>(Operand)) {
++    auto Storage = AggregateStorage.find(I);
++    if (Storage != AggregateStorage.end())
++      Operand = Storage->second;
++  }
++
+   // Resolve potential alias.
+   if (const GlobalAlias *GA = dyn_cast<GlobalAlias>(Operand)) {
+     Operand = GA->getAliasee();
+@@ -3703,11 +3710,55 @@ static inline bool isFPIntBitCast(Instruction &I) {
+          (DstTy->isFloatingPointTy() && SrcTy->isIntegerTy());
+ }
+ 
++// An insertvalue copies its aggregate operand into its own variable and then
++// replaces one field (visitInsertValueInst). LLVM builds a structure, such as
++// an Enzyme tape, with one insertvalue per field, each taking the previous
++// one as its aggregate. GCC keeps every one of those function-scope variables
++// in its own stack slot, so a structure of N fields built this way occupies N
++// copies of itself in the frame, where LLVM's own code generation and Clang
++// keep none of them. When an insertvalue's aggregate operand is an
++// earlier insertvalue of the same basic block that nothing else uses, that
++// operand is dead once the field is replaced: the chain then shares the
++// variable of its first member, and every later member updates it in place.
++// Chains are taken within one basic block only: each is then a straight-line
++// sequence that starts from a fresh copy every time it runs.
++void CWriter::assignAggregateStorage(Function &F) {
++  AggregateStorage.clear();
++  AggregateStorageRoots.clear();
++  for (BasicBlock &BB : F) {
++    for (Instruction &I : BB) {
++      auto *IVI = dyn_cast<InsertValueInst>(&I);
++      if (!IVI || isEmptyType(IVI->getType()))
++        continue;
++      auto *Aggregate = dyn_cast<InsertValueInst>(IVI->getAggregateOperand());
++      if (!Aggregate || !Aggregate->hasOneUse() ||
++          Aggregate->getParent() != &BB || !Aggregate->comesBefore(IVI))
++        continue;
++      auto Storage = AggregateStorage.find(Aggregate);
++      const Instruction *Root =
++          Storage == AggregateStorage.end() ? Aggregate : Storage->second;
++      AggregateStorage[IVI] = Root;
++      AggregateStorageRoots.insert(Root);
++    }
++  }
++}
++
++bool CWriter::updatesAggregateInPlace(const Instruction &I) const {
++  return AggregateStorage.count(&I);
++}
++
+ bool CWriter::canDeclareLocalLate(Instruction &I) {
+   if (!DeclareLocalsLate) {
+     return false;
+   }
+ 
++  // An insertvalue updating its chain's variable in place has no variable of
++  // its own, and later members of a chain use its first member's variable,
++  // possibly outside this block (assignAggregateStorage).
++  if (updatesAggregateInPlace(I) || AggregateStorageRoots.count(&I)) {
++    return false;
++  }
++
+   // When a late declaration ends up inside a deeper scope than one of its uses,
+   // the C compiler will reject it. That doesn't happen if we restrict to a
+   // single block.
+@@ -3787,6 +3838,8 @@ void CWriter::printFunction(Function &F) {
+ 
+   bool PrintedVar = false;
+ 
++  assignAggregateStorage(F);
++
+   // print local variable information for the function
+   for (inst_iterator I = inst_begin(&F), E = inst_end(&F); I != E; ++I) {
+     if (AllocaInst *AI = isDirectAlloca(&*I)) {
+@@ -3807,7 +3860,8 @@ void CWriter::printFunction(Function &F) {
+       }
+       Out << ";    /* Address-exposed local */\n";
+       PrintedVar = true;
+-    } else if (!isEmptyType(I->getType()) && !isInlinableInst(*I)) {
++    } else if (!isEmptyType(I->getType()) && !isInlinableInst(*I) &&
++               !updatesAggregateInPlace(*I)) {
+       if (!canDeclareLocalLate(*I)) {
+         Out << "  ";
+         printTypeName(Out, I->getType(), false) << ' ' << GetValueName(&*I);
+@@ -3847,6 +3901,8 @@ void CWriter::printFunction(Function &F) {
+   }
+ 
+   Out << "}\n\n";
++  AggregateStorage.clear();
++  AggregateStorageRoots.clear();
+ }
+ 
+ void CWriter::printLoop(Loop *L) {
+@@ -3912,7 +3968,10 @@ void CWriter::printBasicBlock(BasicBlock *BB) {
+         if (canDeclareLocalLate(*II)) {
+           printTypeName(Out, II->getType(), false) << ' ';
+         }
+-        Out << GetValueName(&*II) << " = ";
++        // An insertvalue updating its chain's variable in place prints that
++        // variable itself (visitInsertValueInst).
++        if (!updatesAggregateInPlace(*II))
++          Out << GetValueName(&*II) << " = ";
+       }
+       writeInstComputationInline(*II);
+       Out << ";\n";
+@@ -5810,14 +5869,20 @@ void CWriter::visitShuffleVectorInst(ShuffleVectorInst &SVI) {
+ void CWriter::visitInsertValueInst(InsertValueInst &IVI) {
+   CurInstr = &IVI;
+ 
+-  // Start by copying the entire aggregate value into the result variable.
+-  writeOperand(IVI.getOperand(0));
+   Type *EltTy = IVI.getOperand(1)->getType();
+-  if (isEmptyType(EltTy))
+-    return;
++  if (updatesAggregateInPlace(IVI)) {
++    // The chain's variable already holds the aggregate operand: update it.
++    if (isEmptyType(EltTy))
++      return;
++  } else {
++    // Start by copying the entire aggregate value into the result variable.
++    writeOperand(IVI.getOperand(0));
++    if (isEmptyType(EltTy))
++      return;
+ 
+-  // Then do the insert to update the field.
+-  Out << ";\n  ";
++    // Then do the insert to update the field.
++    Out << ";\n  ";
++  }
+   Out << GetValueName(&IVI);
+   for (const unsigned *b = IVI.idx_begin(), *i = b, *e = IVI.idx_end(); i != e;
+        ++i) {
+diff --git a/lib/Target/CBackend/CBackend.h b/lib/Target/CBackend/CBackend.h
+index 2468501..f580439 100644
+--- a/lib/Target/CBackend/CBackend.h
++++ b/lib/Target/CBackend/CBackend.h
+@@ -2,6 +2,7 @@
+ #include "llvm/ADT/DenseMap.h"
+ #include "llvm/ADT/DenseMapInfoVariant.h"
+ #include "llvm/ADT/STLExtras.h"
++#include "llvm/ADT/SmallPtrSet.h"
+ #include "llvm/ADT/SmallSet.h"
+ #include "llvm/ADT/SmallString.h"
+ #include "llvm/ADT/StringExtras.h"
+@@ -73,6 +74,13 @@ class CWriter : public FunctionPass, public InstVisitor<CWriter> {
+ 
+   IDMap<const Value *> AnonValueNumbers;
+ 
++  /// AggregateStorage - Maps an insertvalue that updates its aggregate
++  /// operand's variable in place to the instruction that owns that variable,
++  /// the first insertvalue of its chain (assignAggregateStorage).
++  DenseMap<const Instruction *, const Instruction *> AggregateStorage;
++  /// AggregateStorageRoots - The first insertvalue of each such chain.
++  SmallPtrSet<const Instruction *, 16> AggregateStorageRoots;
++
+   /// UnnamedStructIDs - This contains a unique ID for each struct that is
+   /// either anonymous or has no name.
+   IDMap<StructType *> UnnamedStructIDs;
+@@ -334,6 +342,8 @@ private:
+ 
+   bool isGotoCodeNecessary(BasicBlock *From, BasicBlock *To);
+   bool canDeclareLocalLate(Instruction &I);
++  void assignAggregateStorage(Function &F);
++  bool updatesAggregateInPlace(const Instruction &I) const;
+   void printPHICopiesForSuccessor(BasicBlock *CurBlock, BasicBlock *Successor,
+                                   unsigned Indent);
+   void printBranchToBlock(BasicBlock *CurBlock, BasicBlock *SuccBlock,
