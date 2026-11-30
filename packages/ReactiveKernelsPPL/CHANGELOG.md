@@ -16,6 +16,32 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.1.282
+
+A fully observed `@scan` whose seed or step law has only written numbers
+(`s[1] ~ Normal(0, 1)` with `s` observed) binds again. From 0.1.274 binding
+evaluated that entry's density as a value of the data alone and refused its
+endpoint call (`ContractValidationError: … unsupported call head`). The
+plate's cell now runs as its kernel (probe row A16 of
+`benchmark/near_miss/probe_families.jl`).
+
+A predictor that gathers a definition reading undeclared names
+(`b = z .* tau[1]; mu = b[level, 1]`) is refused naming them: "predictor mu
+reads `z` and `tau`, which are not data columns, definitions, or declared
+parameters", with the declaration to write. It previously said "factor
+indexing takes `coefficients[group]` exactly".
+
+A named column gather read directly by an elementwise broadcast that is not
+arithmetic (`ranef = b[g, 1]; p = logistic.(a .+ ranef)`) borrows a read-only
+view, as the inline `b[g, 1]` does, instead of copying a row vector. Both
+spellings now allocate the same bytes for a value and its gradient. A
+broadcast that also reads a name the body does not bind keeps the copy.
+
+Inside a cell `@scan`, the composed scalar read `mu[rows[g][t]]` gives the
+density and gradient of `mu[rows[g]][t]` and of `m = mu[rows[g]]`, at a cost
+linear in the series length (pinned; it lowers since 0.1.274). Outside a
+`@scan` it stays refused ("cross-index reads need `@scan`").
+
 ## 0.1.281
 
 An observed cell `@scan`'s length check formats the array's name (`y[g]`)

@@ -7714,6 +7714,9 @@ end
 _contains_plate_column(ex) = ex isa Expr &&
     (_is_plate_column_expr(ex) || any(_contains_plate_column, ex.args))
 
+_contains_endpoint_call(ex) = ex isa Expr &&
+    (_constructed_endpoint_call(ex) || any(_contains_endpoint_call, ex.args))
+
 # A retained column as its native kernel, used for both binding data-only
 # plates and inferring the result type of a sampled location.
 function _plate_column_kernel(ex, names)
@@ -7729,7 +7732,10 @@ function _eval_plate_column(ex, lookup, label)
     # A nested plate can have no subjects at one endpoint, or no endpoints.
     # Evaluate its authored graph with typed data inputs. The interpreter
     # below cannot infer the element type of an empty cell from its AST.
-    if _contains_plate_column(ex.args[2])
+    # A cell that calls a constructed law's endpoint (`normal(0.0, 1.0).logpdf(x)`,
+    # an observed scan's entry density whose law has only written numbers)
+    # is a kernel graph value, which the interpreter does not evaluate either.
+    if _contains_plate_column(ex.args[2]) || _contains_endpoint_call(ex.args[2])
         names = sort!(collect(_plate_column_reads(ex)))
         spec = _plate_column_kernel(ex, names)
         return Base.invokelatest(spec, map(lookup, names)...)

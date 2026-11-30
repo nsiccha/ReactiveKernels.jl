@@ -571,6 +571,92 @@ end
     end
 end
 
+# A seed or step whose law has only written numbers reads nothing but the data
+# at its observed entry, so its density is a value of the data alone, computed
+# when the data bind (probe row A16 of benchmark/near_miss/probe_families.jl).
+@testset "observed entries whose laws have only written numbers" begin
+    written = quote
+        b ~ Normal(0, 2)
+        sigma ~ Exponential(1.0)
+        alpha[levels(g)] .~ Normal.(0, 2)
+        @scan begin
+            s[1] ~ Normal(0, 1)
+            for t in 2:T
+                s[t] ~ Normal(s[t - 1], 1)
+            end
+        end
+        y .~ Normal.(alpha[g] .+ b .* x, sigma)
+    end
+    # Only the seed's law is written; the steps read a parameter.
+    seeded = quote
+        rho ~ Normal(0, 0.5)
+        @scan begin
+            s[1] ~ Normal(0, 1)
+            for t in 2:T
+                s[t] ~ Normal(rho * s[t - 1], 1)
+            end
+        end
+    end
+    written_density(s) = [logpdf(Normal(0, 1), s[1]);
+        [logpdf(Normal(s[t - 1], 1), s[t]) for t in 2:length(s)]]
+    x, g, y = [0.3cos(i) for i in 1:8], [1, 1, 2, 2, 2, 3, 3, 3], series(8)
+    for s in ([0.5, -0.25, 0.1], series(6, 0.4), [0.7])
+        f = build(written, (; x, g, y, s, T = length(s)); observed = (:y, :s))
+        oracle(f, s) = u -> begin
+            b = only(raw(f, u, :b))
+            ls = only(raw(f, u, :sigma))
+            alpha = raw(f, u, :alpha)
+            pw = written_density(s)
+            prior = logpdf(Normal(0, 2), b) + logpdf(Exponential(1.0), exp(ls)) +
+                sum(logpdf.(Normal(0, 2), alpha))
+            likelihood = sum(logpdf.(Normal.(alpha[g] .+ b .* x, exp(ls)), y)) + sum(pw)
+            (; prior, likelihood, jac = ls, pointwise = pw)
+        end
+        check(f, oracle(f, s); name = :s)
+        # New observed values of the same length bind to the same build, and
+        # their densities are those values' own.
+        s2 = s .+ 0.3
+        rebound = bind_data(f.bound, (; x, g, y, s = s2, T = length(s2)))
+        u = [0.05i for i in 1:f.built.layout.total]
+        @test Base.invokelatest(prepare_query(f.built, rebound, :likelihood), u) ≈
+            oracle(f, s2)(u).likelihood rtol = 1e-12
+        @test getproperty(Base.invokelatest(prepare_query(f.built, rebound, :pointwise), u),
+            :s) ≈ written_density(s2) rtol = 1e-12
+        h = build(seeded, (; s, T = length(s)); observed = (:s,))
+        check(h, u -> begin
+            rho = only(u)
+            pw = [logpdf(Normal(0, 1), s[1]);
+                [logpdf(Normal(rho * s[t - 1], 1), s[t]) for t in 2:length(s)]]
+            (; prior = logpdf(Normal(0, 0.5), rho), likelihood = sum(pw), jac = 0.0,
+                pointwise = pw)
+        end; name = :s)
+    end
+    # The model call observes the scan through `|`, as the probe binds it.
+    m = @rkppl begin
+        b ~ Normal(0, 2)
+        sigma ~ Exponential(1.0)
+        alpha[levels(g)] .~ Normal.(0, 2)
+        @scan begin
+            s[1] ~ Normal(0, 1)
+            for t in 2:T
+                s[t] ~ Normal(s[t - 1], 1)
+            end
+        end
+        y .~ Normal.(alpha[g] .+ b .* x, sigma)
+    end
+    s = [0.5, -0.25, 0.1]
+    bound = m(; x, g, T = 3) | (; y, s)
+    built = build_kernel(bound)
+    u = [0.1, -0.2, 0.3, -0.4, 0.5]
+    sampler = prepare_sampler(built, bound, u; backend = DI.AutoEnzyme(; mode = Enzyme.Reverse))
+    b, ls, alpha = only(raw((; built), u, :b)), only(raw((; built), u, :sigma)),
+        raw((; built), u, :alpha)
+    @test first(sampler_value_and_gradient!(sampler, similar(u), u)) ≈ logpdf(Normal(0, 2), b) + logpdf(Exponential(1.0), exp(ls)) + ls +
+        sum(logpdf.(Normal(0, 2), alpha)) +
+        sum(logpdf.(Normal.(alpha[g] .+ b .* x, exp(ls)), y)) +
+        sum(written_density(s)) rtol = 1e-12
+end
+
 @testset "a prediction design leaves the observed array absent" begin
     fit = build(ar_errors, (; y = series(6), x = collect(0.1:0.1:0.6), T = 6))
     design = bind_data(fit.bound, (; x = collect(0.2:0.1:0.7), T = 6))
