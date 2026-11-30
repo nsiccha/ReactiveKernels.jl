@@ -103,8 +103,14 @@ end
 # nothing to read (`_absent_refusal`). Frozen definitions the graph computes
 # are inputs too, at their own nodes: RK computes neither them nor what only
 # they read (`_frozen_graph_names`).
-_query_columns(plan::StructuralPlan) =
-    sort!([k for (k, v) in plan.columns if _supplied(v)])
+function _query_columns(plan::StructuralPlan)
+    # Binding materializes derived observations for validation. An alias
+    # still denotes its source node in the graph, so binding both names
+    # would designate the same port twice. Keep the supplied source once.
+    aliases = Set{Symbol}(d.name for d in plan.derived if d.expr isa Symbol &&
+        haskey(plan.columns, d.expr) && _supplied(plan.columns[d.expr]))
+    return sort!([k for (k, v) in plan.columns if _supplied(v) && k ∉ aliases])
+end
 
 _query_have(plan::StructuralPlan) =
     Tuple(unique((:unconstrained, (_has_integer_parameters(plan) ? (:_ppl_discrete,) : ())...,
@@ -192,7 +198,15 @@ end
 
 # A cell query evaluates its observations' densities, which read them.
 function _refuse_absent_cells(plan::StructuralPlan, names)
-    absent = intersect(names, _absent_observations(plan))
+    # A selected observation can be frozen while its original raw input is
+    # absent. Resolve public aliases from the actual observation column;
+    # absence of an unrelated raw input with that public name is insufficient.
+    aliased = Set{Symbol}(values(plan.observation_names))
+    absent_values = Symbol[name for name in _absent_observations(plan) if name ∉ aliased]
+    for (internal, _) in plan.observation_names
+        get(plan.columns, internal, nothing) isa _Absent && push!(absent_values, internal)
+    end
+    absent = intersect(names, [_observation_name(plan, name) for name in absent_values])
     isempty(absent) || _refuse_absent(plan, absent)
     return nothing
 end
@@ -450,7 +464,11 @@ function _absent_typed_as(plan::StructuralPlan, program::Expr)
         elseif v isa _AbsentArray && T <: AbstractArray && ndims(T) == ndims(v)
             columns[k] = _AbsentArray{eltype(T),ndims(v)}(v.name, v.dims)
         elseif v isa _AbsentNumber && T <: Real
-            columns[k] = _AbsentNumber{T}(v.name)
+            # A generated scalar signature admits its represented value or
+            # that value's absence marker; retain the marker's concrete type.
+            marker = typeintersect(T, _AbsentNumber)
+            columns[k] = marker !== Union{} && isconcretetype(marker) ?
+                marker(v.name) : _AbsentNumber{T}(v.name)
         end
     end
     return _with(plan; columns)

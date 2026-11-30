@@ -16,6 +16,13 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.446
+
+Cell-locality diagnostics preserve the block structure of authored source when
+removing line numbers for display. Nested `do` expressions no longer prevent
+`prepare_cell_query` from checking locality, and displaying a recipe leaves its
+original source unchanged.
+
 ## 0.1.445
 
 Inside a traced function, a `jax_source` module's `PreparedData` reads each

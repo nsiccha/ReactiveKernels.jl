@@ -443,8 +443,11 @@ end
             # These constructors require scalar arguments or a probability
             # vector; preserving a matrix value does not change their arity.
             if occursin("argument X", msg)
-                @test err isa ContractValidationError &&
-                    occursin("matrix value X", sprint(showerror, err))
+                # The constructor now rejects the known matrix at surface
+                # lowering and names the broadcast spelling.
+                @test err isa SurfaceLoweringError
+                @test occursin("arguments must be numbers", sprint(showerror, err))
+                @test occursin("`X` is a matrix", sprint(showerror, err))
                 @test_throws MethodError Normal(ones(2,2), 1.0)
                 @test_throws MethodError Normal(0.0, ones(2,2))
             else

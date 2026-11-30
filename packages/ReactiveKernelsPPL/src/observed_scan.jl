@@ -156,10 +156,10 @@ end
 _observed_scan_setups(block) = [s for s in block.args
     if !(s isa LineNumberNode) && !Meta.isexpr(s, :for)]
 
-_observed_scan_lhs(s) = Meta.isexpr(s, :call, 3) && s.args[1] === :~ ? s.args[2] :
+_observed_scan_lhs(s) = Meta.isexpr(s, :call, 3) && s.args[1] in (:~, :.~) ? s.args[2] :
     Meta.isexpr(s, :(=), 2) ? s.args[1] : nothing
 
-_observed_scan_sample(s) = Meta.isexpr(s, :call, 3) && s.args[1] === :~
+_observed_scan_sample(s) = Meta.isexpr(s, :call, 3) && s.args[1] in (:~, :.~)
 
 # Every statement writing an observed carried array is a `~` statement: an
 # assignment would replace an observed value.

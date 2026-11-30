@@ -5,11 +5,12 @@
 # | `x ~ D(a, b)`                                  | `x ~ D(a, b)`                         |
 # | `@iid x ~ D(a, b) size=n`                      | `x[1:n] .~ D(a, b)`                   |
 # | `@observe y ~ D(a, b)`, `model \| (; y)`        | `y ~ D(a, b)`, observed               |
-# | `@observe @iid y ~ D(a, b)`                    | `y .~ D.(a, b)`, observed             |
+# | `@observe @iid y ~ D(a, b)`                    | `y .~ D(a, b)`, observed             |
 # | `for i in R … x[i] ~ D(a[i], b) … end`         | `x .~ D.(a, b)`, or the `@plate` loop |
 # | `@batch for …`                                 | as `for`                              |
 # | `name = value`, `@track name = value`          | `name = value`                        |
 # | `a, b = value`                                 | `(a, b) = value`                      |
+# | `@addloglikelihood value`                      | `score = value; score ~ LogDensity(identity)` |
 # | `return nothing`                               | (ends the program)                    |
 # | flat prior on `x`, then `@observe x ~ D(a, b)` | `x ~ D(a, b)` on the flat support     |
 # | `x ~ independent(D.(a, b))`                    | `x[axes(a, 1)] .~ D.(a, b)`           |
@@ -34,6 +35,12 @@ Declaration(name, axes, law, observed, source) =
 # `target = value`: a name, or a tuple of names for a destructuring.
 struct Definition
     target::Any
+    value::Any
+end
+
+# An explicit Wren likelihood contribution, before choosing a fresh name in
+# the complete translated program. `LogDensity(identity)` scores its value.
+struct LikelihoodTerm
     value::Any
 end
 
@@ -332,9 +339,8 @@ function _translate!(t::WrenTranslation, stmt::ReturnStatement)
     return t
 end
 
-_translate!(t::WrenTranslation, stmt::AddLogLikelihood) = _refuse("`$stmt`: " *
-    "`@addloglikelihood` is not translated. An `@rkppl` program states a density term as " *
-    "an observation, `value ~ LogDensity(f, args...)`")
+_translate!(t::WrenTranslation, stmt::AddLogLikelihood) =
+    push!(t.statements, LikelihoodTerm(_expr(stmt.expr)))
 
 _translate!(t::WrenTranslation, stmt::Batch) =
     _loop!(t, stmt.loop_idx, _expr(stmt.loop_iters), stmt.body, stmt)
@@ -487,18 +493,45 @@ _statement(stmt::Definition) = Expr(:(=), stmt.target, stmt.value)
 function _statement(d::Declaration)
     d.axes === nothing && return Expr(:call, :~, d.name, _law_expr(d.law))
     lhs = isempty(d.axes) ? d.name : Expr(:ref, d.name, d.axes...)
-    # A declared array drawn from one shared distribution states that
-    # distribution undotted, as `@iid` does. An observed array's statement is
-    # dotted even then, the only spelling `@rkppl` lowers for it, unless its
-    # law is over a whole vector, which every element shares undotted.
-    dotted = !d.shared || (d.observed && !_takes_vectors(d.law))
+    # `@iid` constructs one shared law, for declarations and observations
+    # alike. A per-element constructor retains its own broadcasting boundary.
+    dotted = !d.shared
     return Expr(:call, :.~, lhs, _law_expr(d.law; dotted))
 end
 _statement(p::Plate) = _macrocall(Symbol("@plate"),
     Expr(:for, Expr(:(=), p.index, p.range), Expr(:block, p.body...)))
 
-_block(t::WrenTranslation) =
-    Expr(:block, Any[_statement(s) for s in t.statements if s !== nothing]...)
+function _block(t::WrenTranslation)
+    # Include later declarations and all expression reads before choosing a
+    # name. Repeated translations are stable and cannot capture an authored
+    # input, definition or parameter with the same spelling.
+    taken = Set{Symbol}(keys(t.values))
+    for s in t.statements
+        s === nothing && continue
+        _mentioned!(taken, s isa LikelihoodTerm ? s.value : _statement(s))
+    end
+    statements = Any[]
+    index = 0
+    for s in t.statements
+        s === nothing && continue
+        if s isa LikelihoodTerm
+            index += 1
+            name = Symbol(:_wren_loglikelihood_, index)
+            while name in taken
+                index += 1
+                name = Symbol(:_wren_loglikelihood_, index)
+            end
+            push!(taken, name)
+            push!(statements, Expr(:(=), name, s.value))
+            push!(statements, Expr(:call, :~, name,
+                Expr(:call, GlobalRef(ReactiveKernelsPPL, :LogDensity),
+                    GlobalRef(Base, :identity))))
+        else
+            push!(statements, _statement(s))
+        end
+    end
+    return Expr(:block, statements...)
+end
 
 function _mentioned!(names::Set{Symbol}, ex)
     ex isa Symbol && push!(names, ex)

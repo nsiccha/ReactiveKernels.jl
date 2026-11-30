@@ -2524,8 +2524,8 @@ function _bounded_cell(edge::Symbol, l, h, v)
 end
 
 # A per-element bound as an elementwise array's cells read it: column-major,
-# after the check that it has the array's size (`_array_prior_cells`, as for a
-# per-element prior argument; a graph value is checked where it is computed).
+# after the check that it has the array's size (`_array_prior_cells`; a graph
+# value is checked where it is computed).
 # A plate's bound is already one entry per cell.
 _elementwise_bound_read(e::LayoutEntry, b) = e.kind === :array ?
     :(_array_prior_cells($b, ($(_entry_axes(e)...),))) : b

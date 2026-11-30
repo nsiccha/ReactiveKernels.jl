@@ -30,8 +30,8 @@ function _prv_fixture(kind, n; unbound = nothing)
         Expr(:block, :(y[i] ~ Normal($value, 0.7)))
     push!(ast.args, Expr(:macrocall, Symbol("@plate"), LineNumberNode(1),
         Expr(:for, :(i = $iterator), cell)))
-    # Observations cover the whole response and binding skips missing
-    # entries (provisional USER `1uhcm3b`).
+    # This loop selects every entry; binding masks missing entries within
+    # that authored selection before evaluating their cell expressions.
     observed_y = selected ? Union{Missing,Float64}[i == 1 ? y[i] : missing
         for i in eachindex(y)] : y
     data = Dict(:x => x, :y => observed_y, :g => g)
