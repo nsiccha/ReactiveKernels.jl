@@ -5,6 +5,7 @@
 module WrenAnnouncementProbe
 
 using ReactiveKernelsPPL
+using ReactiveKernelsPPL: from_wren, rkppl_source
 using WrenCore: WrenCore, @wren
 using WrenDists: Normal, Categorical
 using LogExpFunctions: softmax
@@ -75,21 +76,26 @@ function probe(n)
         @test isfinite(expected)
         reference === nothing ? (reference = expected) : (@test expected ≈ reference)
         println("WREN model=", name, " n=", n, " logjoint=", expected)
+        stage = :source
         try
             source = rkppl_source(model)
             println("TRANSLATED SOURCE model=", name, " n=", n)
             Base.show_unquoted(stdout, source)
             println()
+            stage = :lower
             plan = from_wren(model)
+            stage = :build
             built = build_kernel(plan)
             query = prepare_query(built, plan, :sampler)
             u = unconstrain(built.layout, point)
+            stage = :evaluate
             actual = Base.invokelatest(query, u) - logjac(built.layout, u)
             @test actual ≈ expected rtol=1e-10 atol=1e-10
             println("DENSITY_PASS model=", name, " n=", n, " logjoint=", actual)
         catch err
             err isa Test.TestSetException && rethrow()
-            println("TRANSLATION_GAP model=", name, " n=", n, " exception=", typeof(err))
+            println("TRANSLATION_GAP model=", name, " n=", n,
+                " stage=", stage, " exception=", typeof(err))
             showerror(stdout, err)
             println()
         end
