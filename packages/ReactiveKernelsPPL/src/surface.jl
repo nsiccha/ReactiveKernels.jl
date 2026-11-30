@@ -13218,15 +13218,14 @@ function _lower_array_parameter(lhs, dims::Vector{Any}, rhs, coefuse, ctx,
     end
     call = _undot_distribution(lhs, rhs)
     if _is_dotted_call(rhs) && call.args[1] === :Categorical
-        length(call.args) == 2 || _sfail("array $lhs: `Categorical` takes one argument")
-        p = call.args[2]
-        p = _is_ref_call(p) ? Expr(:call,
-            GlobalRef(@__MODULE__, :_ppl_categorical_probabilities), p.args[2]) :
-            Expr(:call, GlobalRef(@__MODULE__, :_ppl_categorical_broadcast_probabilities), p)
+        args = call.args[2:end]
+        p = length(args) == 1 && _is_ref_call(only(args)) ? Expr(:call,
+            GlobalRef(@__MODULE__, :_ppl_categorical_probabilities), only(args).args[2]) :
+            Expr(:call, GlobalRef(@__MODULE__, :_ppl_categorical_broadcast_probabilities), args...)
         call = Expr(:call, :Categorical, p)
-    elseif Meta.isexpr(rhs, :call) && call.args[1] === :Categorical && length(call.args) == 2
+    elseif Meta.isexpr(rhs, :call) && call.args[1] === :Categorical
         call = Expr(:call, :Categorical,
-            Expr(:call, GlobalRef(@__MODULE__, :_ppl_categorical_probabilities), call.args[2]))
+            Expr(:call, GlobalRef(@__MODULE__, :_ppl_categorical_probabilities), call.args[2:end]...))
     end
     if Meta.isexpr(rhs, :call)
         for (j, a) in enumerate(call.args[2:end])

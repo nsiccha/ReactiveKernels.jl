@@ -60,6 +60,7 @@ end
 end
 
 _categorical_support(probabilities::AbstractVector{<:Real}) = 1:length(probabilities)
+_categorical_support(probabilities::Ref) = _categorical_support(probabilities[])
 _categorical_support(probabilities::AbstractArray{<:AbstractVector}) =
     map(_categorical_support, probabilities)
 

@@ -17,6 +17,15 @@ end
 ReactiveKernelsPPL.sampling_logdensity(d::BroadcastNormal, y::Number) =
     -log(d.scale) - 0.5log(2pi) - 0.5abs2((y - d.mean) / d.scale)
 
+@testset "shared vector constructors preserve statement roles" begin
+    normalize = ReactiveKernelsPPL._shared_vector_constructor
+    @test normalize(:(Categorical.(Ref(p)))) == :(Categorical(p))
+    @test normalize(:(MvNormal.(Ref(mu), Ref(S)))) == :(MvNormal(mu, S))
+    @test normalize(:(Categorical.(p))) == :(Categorical.(p))
+    @test normalize(:(Ref(Categorical(p)))) == :(Ref(Categorical(p)))
+    @test normalize(:(Ref(Categorical(p))); broadcast=true) == :(Categorical(p))
+end
+
 @testset "whole-vector laws retain constructor broadcasting" begin
     p = [0.2, 0.3, 0.5]
     y = [1, 3, 2, 3]
@@ -33,9 +42,24 @@ ReactiveKernelsPPL.sampling_logdensity(d::BroadcastNormal, y::Number) =
     @test value ≈ sum(log.(p[y]))
     @test_throws DomainError ReactiveKernelsPPL._ppl_categorical_broadcast_probabilities(p)
     @test ReactiveKernelsPPL._ppl_categorical_broadcast_probabilities([1.0]) == [[1.0]]
+    value, _ = vector_broadcast_value(quote
+        y .~ Categorical.(0.2, 0.8)
+    end, (;), (;y=[1, 2, 2]))
+    @test value ≈ log(0.2) + 2log(0.8)
+    for rhs in (:(Categorical.(p1, p2)), :(Categorical(p1, p2)), :(Categorical.(n)))
+        value, _ = vector_broadcast_value(quote
+            y[axes(x, 1)] .~ $rhs
+        end, (;p1=0.2, p2=0.8, n=2, x=zeros(3)), (;y=[1, 2, 2]))
+        expected = rhs == :(Categorical.(n)) ? 3log(0.5) : log(0.2) + 2log(0.8)
+        @test value ≈ expected
+    end
     @test_throws DomainError vector_broadcast_value(quote
         y .~ Categorical.(p)
     end, (;p), (;y=y[1:length(p)]))
+    @test_throws DomainError vector_broadcast_value(quote
+        w ~ Dirichlet([1.0, 1.0, 1.0])
+        y .~ Categorical.(w)
+    end, (;), (;y=[1, 2, 3]))
     for rhs in (:(Categorical(p)), :(Categorical.(Ref(p))), :(Ref(Categorical(p))))
         value, _ = vector_broadcast_value(quote
             y[axes(x, 1)] .~ $rhs
@@ -55,6 +79,33 @@ ReactiveKernelsPPL.sampling_logdensity(d::BroadcastNormal, y::Number) =
             $lhs .~ Categorical.(counts)
         end, (;counts, x=zeros(length(y))), (;y))
         @test value ≈ sum(D.logpdf(D.Categorical(counts[i]), y[i]) for i in eachindex(y))
+    end
+end
+
+@testset "shared vector constructors validate before empty observations" begin
+    Y, M = zeros(0, 2), zeros(0, 2)
+    mu, badS = zeros(2), [1.0 0.0; 0.0 -1.0]
+    for rhs in (:(MvNormal(mu, badS)), :(Ref(MvNormal(mu, badS))),
+            :(MvNormalCholesky(mu, badS)), :(Ref(MvNormalCholesky(mu, badS))))
+        @test_throws ArgumentError vector_broadcast_value(quote
+            eachrow(Y) .~ $rhs
+        end, (;mu, badS), (;Y))
+    end
+    for rhs in (:(MvNormal.(eachrow(M), Ref(badS))),
+            :(MvNormalCholesky.(eachrow(M), Ref(badS))))
+        value, _ = vector_broadcast_value(quote
+            eachrow(Y) .~ $rhs
+        end, (;M, badS), (;Y))
+        @test value == 0.0
+    end
+    for head in (:MvNormal, :MvNormalCholesky)
+        rhs = Expr(:call, head, :mu, :S)
+        @test_throws ArgumentError vector_broadcast_value(quote
+            eachrow(Y) .~ $rhs
+        end, (;mu=0.0, S=Matrix{Float64}(I, 2, 2)), (;Y))
+        @test_throws DimensionMismatch vector_broadcast_value(quote
+            eachrow(Y) .~ $rhs
+        end, (;mu, S=ones(1, 1)), (;Y))
     end
 end
 
