@@ -6702,7 +6702,7 @@ function _computed_thresholds(plan, r::LikelihoodSpec)
     return !_reads_data_only(plan, name, _all_name_set(plan), Set{Symbol}())
 end
 _cell_broadcast_observation(plan::StructuralPlan, name::Symbol) =
-    haskey(plan.cell_broadcasts, name) && _holds_arrays(get(plan.columns, name, nothing))
+    haskey(plan.cell_broadcasts, name)
 
 # Observing one array per index otherwise broadcasts a univariate
 # distribution over arrays, which Julia refuses: it takes no array argument.
@@ -7791,6 +7791,14 @@ function _eval_plate_column(ex, lookup, label)
     n = length(first(zipped))
     all(l -> length(l) == n, zipped) || throw(ContractValidationError(
         "[bind] $label: plate inputs differ in length"))
+    if n == 0
+        # No iteration can reveal the result type to the interpreter. Use
+        # the same typed empty-domain evaluation as a nested plate, without
+        # evaluating an otherwise inactive cell just to obtain an exemplar.
+        names = sort!(collect(_plate_column_reads(ex)))
+        spec = _plate_column_kernel(ex, names)
+        return Base.invokelatest(spec, map(lookup, names)...)
+    end
     formals = Meta.isexpr(lam.args[1], :tuple) ? lam.args[1].args : Any[lam.args[1]]
     return [begin
         # A loop, not `Dict(… for (f, lane) in zip(formals, lanes))`: the

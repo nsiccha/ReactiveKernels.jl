@@ -4942,6 +4942,8 @@ function _expand_plates(args, data::Set{Symbol};
             if length(arg.args) >= 2 && arg.args[2] isa LineNumberNode
                 pl = arg.args[2].line
             end
+            arg = _check_cell_distributions(arg)
+            arg = _scope_sized_cell_latents(arg, taken, plate_data)
             joint, arg, geometries, jointpriors, jointsums = _expand_cell_joint_latents(
                 arg, taken, plate_data, mod, value_names)
             merge!(cell_geometries, geometries)
@@ -5381,7 +5383,8 @@ function _desugar_selected_plate(cells, ivar, rkind, line, data, plate_defs; mod
                     Expr(:., ex.args[1], Expr(:tuple, arguments...))
             end
             if _expr_has_sym(ex, ivar) || any(n -> _expr_has_sym(ex, n), lnames) ||
-                    _retained_cell_expr(ex, ivar, Set{Symbol}())
+                    _retained_cell_expr(ex, ivar, Set{Symbol}()) ||
+                    (_is_broadcast_sample(c) && ex isa Union{Symbol,Expr})
                 nm = ReactiveKernels._kernel_gensym(:_rkppl_selected)
                 _is_broadcast_sample(c) &&
                     (ex = _cell_index_vector_gather(ex, ivar, data, locals, arrays))
@@ -5636,6 +5639,7 @@ function _retained_cell_expr(ex::Expr, ivar, perlocals)
     elseif ex.head === :call && !isempty(ex.args)
         f = ex.args[1]
         args = ex.args[2:end]
+        f === GlobalRef(@__MODULE__, :_one_distribution_argument) && return true
         if any(per, args)
             f isa Symbol && startswith(string(f), ".") && return true
             f isa Symbol && f in REDUCTION_FNS && return true
@@ -5759,7 +5763,8 @@ function _desugar_array_plate(cells, ivar::Symbol, rkind, line, data,
     for c in samples
         if axis !== nothing
             obj = c.args[3]
-            if _expr_has_sym(obj, ivar) || any(nm -> _expr_has_sym(obj, nm), lnames)
+            if _expr_has_sym(obj, ivar) || any(nm -> _expr_has_sym(obj, nm), lnames) ||
+                    _retained_cell_expr(obj, ivar, Set{Symbol}())
                 # Each varying scalar argument is itself one RK plate
                 # column; the ordinary array prior pairs its elements
                 # with the draw. Shared arguments retain their spelling.
@@ -5768,7 +5773,8 @@ function _desugar_array_plate(cells, ivar::Symbol, rkind, line, data,
                     "varying arguments currently take an elementwise prior")
                 args = Any[]
                 for (i, arg) in enumerate(obj.args[2:end])
-                    if _expr_has_sym(arg, ivar) || any(nm -> _expr_has_sym(arg, nm), lnames)
+                    if _expr_has_sym(arg, ivar) || any(nm -> _expr_has_sym(arg, nm), lnames) ||
+                            _retained_cell_expr(arg, ivar, Set{Symbol}())
                         nm = Symbol(:_rkppl_level_, c.args[2].args[1], :_arg_, i)
                         _cell_value!(out, values, nm, locals, arg)
                         push!(args, nm)

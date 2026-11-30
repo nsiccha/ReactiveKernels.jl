@@ -16,6 +16,25 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.1.290
+
+Plate cells preserve Julia constructor broadcasting before their arguments
+are collected into columns. A scalar response can broadcast against a
+shared vector of distributions in each cell (`y[i] .~ Normal.(m .+ t, s)`).
+Cells can explicitly declare a local array (`z[1:K] .~ Normal.(0, 1)`) or a
+matrix row (`z[i, 1:K] .~ Normal.(0, 1)`), with runtime extents and ordinary
+prior, transform and gradient paths.
+
+Scalar scan seeds and steps accept `~` and `.~` with dotted or undotted
+scalar constructors over numerical arguments. The authored recurrence and
+inactive-cell evaluation boundaries are retained.
+
+**Breaking:** undotted scalar constructors inside plate and scan cells no
+longer silently treat array arguments as per-element values. This applies
+equally to data, definitions and sampled values, including per-level priors.
+Use an indexed numerical argument for one draw, or explicitly broadcast the
+constructor and `.~` for an array of draws.
+
 ## 0.1.289
 
 Draft release entry: the changes below await executable validation and have
