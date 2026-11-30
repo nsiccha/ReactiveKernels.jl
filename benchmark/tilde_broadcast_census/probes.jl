@@ -12,6 +12,7 @@
 #
 #   julia --project=<env with ReactiveKernelsPPL> probes.jl [GROUPS]
 # GROUPS is a comma list of case-id prefixes (default: all), e.g. `A,B`.
+# CENSUS_CASES optionally restricts that selection to exact comma-separated ids.
 
 import ReactiveKernelsPPL as RKP
 import ReactiveKernels as RK
@@ -25,6 +26,7 @@ using ReactiveKernels: @kernel
 using LinearAlgebra
 
 include(joinpath(@__DIR__, "cases.jl"))
+include(joinpath(@__DIR__, "probe_records.jl"))
 RKP.sampling_logdensity(d::MyNormal, y) = ref_normal(y, d.mu, d.sigma)
 
 errline(e) = string(nameof(typeof(e)), ": ",
@@ -109,9 +111,11 @@ function main(groups)
     println("RK    ", pkgversion(RK), " at ", pkgdir(RK))
     println("Julia ", VERSION)
     # Groups run in the order given, each case once.
+    selected = selected_case_ids(CASES)
     done = Set{String}()
     for g in (isempty(groups) ? [""] : groups), (args, kw) in CASES
         id = args[1]
+        id in selected || continue
         startswith(id, g) && !(id in done) || continue
         push!(done, id)
         run_case(args...; kw...)

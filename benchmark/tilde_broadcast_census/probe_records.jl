@@ -50,6 +50,14 @@ end
 tsvrow(fields) = join((replace(string(f), '\t' => ' ', '\n' => ' ')
     for f in fields), '\t')
 
+function selected_case_ids(cases, selection = get(ENV, "CENSUS_CASES", ""))
+    ids = Set(args[1] for (args, _) in cases)
+    selected = Set(filter(!isempty, split(selection, ',')))
+    unknown = setdiff(selected, ids)
+    isempty(unknown) || error("unknown case ids: $(join(sort!(collect(unknown)), ", "))")
+    return isempty(selected) ? ids : selected
+end
+
 function comparison(p, jstatus, jtotal)
     status = p[:status]
     status == "not run" && return "NOT RUN"

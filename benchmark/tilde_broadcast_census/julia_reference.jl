@@ -87,10 +87,7 @@ compact(body) = replace(string(Base.remove_linenums!(deepcopy(body))),
 
 function main(probe_path, tsv_path)
     probe = isempty(probe_path) ? Dict{String,Any}() : read_probe(probe_path)
-    selected = Set(filter(!isempty, split(get(ENV, "CENSUS_CASES", ""), ',')))
-    ids = Set(args[1] for (args, _) in CASES)
-    unknown = setdiff(selected, ids)
-    isempty(unknown) || error("unknown case ids: $(join(sort!(collect(unknown)), ", "))")
+    selected = selected_case_ids(CASES)
     println("Distributions ", pkgversion(Distributions), ", Julia ", VERSION)
     rows = String[]
     failures = String[]
@@ -98,7 +95,7 @@ function main(probe_path, tsv_path)
         "julia_detail", "verdict"), '\t'))
     for (args, kw) in CASES
         id, expected, body = args
-        isempty(selected) || id in selected || continue
+        id in selected || continue
         p = get(probe, id, Dict{Symbol,Any}(:status => "not run", :matches => String[]))
         inputs = get(kw, :inputs, (;))
         obs = get(kw, :obs, (;))

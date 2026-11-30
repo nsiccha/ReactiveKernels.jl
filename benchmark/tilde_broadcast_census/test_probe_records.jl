@@ -57,6 +57,14 @@ include(joinpath(@__DIR__, "probe_records.jl"))
     end
 end
 
+@testset "focused checks select exact case ids" begin
+    cases = [(("A01",), (;)), (("A01b",), (;)), (("P01",), (;))]
+    @test selected_case_ids(cases, "") == Set(["A01", "A01b", "P01"])
+    @test selected_case_ids(cases, "A01") == Set(["A01"])
+    @test selected_case_ids(cases, "P01,A01") == Set(["A01", "P01"])
+    @test_throws ErrorException selected_case_ids(cases, "A010")
+end
+
 @testset "stored census has no density evidence" begin
     records = read_probe(joinpath(@__DIR__, "rkppl_lowering.log"))
     @test length(records) == 212
