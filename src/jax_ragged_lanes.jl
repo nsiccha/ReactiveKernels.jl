@@ -155,7 +155,9 @@ def _rk_ragged_group(cell, operands):
 
     # Each group here is nonempty. Trace the element types, including JAX's
     # weak scalar types, with the same operands that the cell actually sees.
-    closed = jax.make_jaxpr(cell)(*(x[0] for x in operands))
+    # Index only array leaves: an operand without any (a `StaticInt`, such
+    # as an integer-literal scale) is the same at every visit.
+    closed = jax.make_jaxpr(cell)(*jax.tree.map(lambda x: x[0], operands))
     graph = closed.jaxpr
     equations = graph.eqns
     if closed.effects:
