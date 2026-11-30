@@ -13,8 +13,12 @@ class PreparedData(collections.abc.Mapping):
     dtype rather than a weakly typed one. A number the declared dtype cannot
     hold stays its own leaf. Passing it to a jitted function costs a few leaves
     however many arrays it holds, and the function reads each value as a static
-    slice of its array. `jax.device_put` and `jax.tree_util.tree_map` keep it
-    packed.
+    slice of its array. A value of two or more dimensions is read with the
+    row-major layout an argument has (`with_layout_constraint`): unpinned, the
+    reshape of a slice leaves its layout to XLA, whose choice under `vmap` over
+    many chains slowed the computations reading it (snag
+    `packed-preparedd-20adb5a4`). `jax.device_put` and `jax.tree_util.tree_map`
+    keep it packed.
     """
 
     __slots__ = ("_buffers", "_others", "_layout", "_values")
@@ -83,7 +87,11 @@ class PreparedData(collections.abc.Mapping):
             if scalar:
                 return buffer[offset] if python is None else python(buffer[offset])
             return buffer[offset:offset + size].reshape(shape)
-        return jax.lax.slice_in_dim(buffer, offset, offset + size).reshape(shape)
+        value = jax.lax.slice_in_dim(buffer, offset, offset + size).reshape(shape)
+        if len(shape) < 2:
+            return value
+        from jax.experimental.layout import Layout, with_layout_constraint
+        return with_layout_constraint(value, Layout(major_to_minor=tuple(range(len(shape)))))
 
     def _dict(self):
         if self._values is None:
