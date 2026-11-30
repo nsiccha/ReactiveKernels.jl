@@ -104,6 +104,7 @@ A statement without a counterpart throws a `TranslationError` that names it. Not
 
 - From Wren: `@addloglikelihood`, `if` and `while`, a return value other than `nothing`, submodels, distributions of arrays, a second density on a parameter whose prior is not flat, a loop inside a loop, and a parameter array that takes its size from its own argument.
 - To Wren: `@scan`, submodel calls, joint draws (`b[1:K] ~ MvNormal(…)`, slices), arrays indexed by labels (`c[levels(g)]`), a latent sampled in a `@plate`, truncations other than at zero from below, and models with marginalized arrays or scoped rewrites.
+- Both ways: an unobserved integer variable, which each language handles with its own machinery, and an observed array with `missing` entries, which an `@rkppl` program skips and a Wren model does not.
 
 Wren's `@batch` takes sampling statements only, so a `@plate` whose cells bind locals becomes a plain `for` loop.
 
