@@ -101,4 +101,88 @@ fd(f, x; h = 1e-6) = (f(x + h) - f(x - h)) / 2h
     end
 end
 
+# Constants computed once, then read at fixed positions inside the arms of a
+# branch on a value that varies along a plate (snag traced-one-batch-bd4eb2bf).
+@traceable function jax_form_constants(a)
+    k = fill(0.0, 4)
+    k[1] = a
+    k[2] = 2a
+    k[3] = a * a
+    k[4] = 1.0
+    return k
+end
+@traceable function jax_form_entries(k, dt)
+    out = 0.0
+    if dt > 0
+        w = fill(dt, 2)
+        w[2] = 3dt
+        if k[4] > 0.5
+            out = exp(-k[1] * dt) + k[2] * w[1] + k[3] + k[1]
+        else
+            out = k[1] * w[2]
+        end
+    end
+    return out
+end
+@kernel jax_form_vector(a::Float64, dts::Vector{Float64}) = begin
+    k = jax_form_constants(a)
+    values = plate(dts, Ref(k)) do dt, ks
+        jax_form_entries(ks, dt)
+    end
+    total = sum(values)
+    return total
+end
+
+@testset "jax_source: an arm reads an outer array's fixed entries before its branch" begin
+    # `jax.lax.cond` under `vmap` selects every operand its arms capture per
+    # lane: an arm capturing the vector makes each read as wide as the vector.
+    have = (:a, :dts)
+    src = jax_source(jax_form_vector; have, want = :total, data = (:dts,))
+    body = first(split(last(split(string(src), "def jax_form_entries(")), "\n\n\n"))
+    before, outer = split(body, "def then_arm_2():"; limit = 2)
+    for i in 0:3
+        @test occursin("    k_at_$i = k[$i]\n", before)
+    end
+    @test !occursin("k[", outer)
+    # An array the outer arm builds is read there, before the inner branch.
+    written, inner = split(outer, "def then_arm():"; limit = 2)
+    @test occursin(r"\n        (w\w*)_at_0 = \1\[0\]\n", written)
+    @test occursin(r"\n        (w\w*)_at_1 = \1\[1\]\n", written)
+    @test !occursin(r"\bw\w*\[", inner)
+    if !rk_jax_available()
+        @test_skip false
+    else
+        native = prepare(jax_form_vector; have, want = :total)
+        for dts in ([0.1, 0.0, 0.5, -1.0], [0.0], Float64[])
+            r = rk_jax_evaluate(src, "kernel", (0.75, dts); prepare = :arguments, grad = true)
+            @test r.value ≈ native(0.75, dts) rtol = 1e-14
+            @test r.grad ≈ fd(a -> native(a, dts), 0.75) rtol = 1e-6 atol = 1e-9
+        end
+        mktempdir() do dir
+            write(joinpath(dir, "model.py"), src)
+            write(joinpath(dir, "trace.py"), raw"""
+import jax
+import numpy as np
+import model
+
+def shapes(jaxpr):
+    for eq in getattr(jaxpr, "jaxpr", jaxpr).eqns:
+        for v in eq.outvars:
+            yield v.aval.shape
+        for param in eq.params.values():
+            for child in param if isinstance(param, (tuple, list)) else (param,):
+                if hasattr(child, "jaxpr") or hasattr(child, "eqns"):
+                    yield from shapes(child)
+
+# Seven lanes of the plate and a vector of four: no value of the gradient is
+# the vector repeated for every lane.
+data = model.prepare_data(dts=np.linspace(-0.2, 1.0, 7))
+grad = jax.grad(lambda a: model.kernel(a, **data))
+assert (7, 4) not in set(shapes(jax.make_jaxpr(grad)(0.75)))
+""")
+            @test success(Cmd(`$RK_JAX_PYTHON $(joinpath(dir, "trace.py"))`; dir))
+        end
+    end
+end
+
 end

@@ -426,15 +426,20 @@ struct _JaxScanRowRead
     checked_fallback::Bool
 end
 
+# `stacked` names, for each uniform record table a step reads one row of, the
+# array of its columns that is built once before the scan
+# (`_jax_scan_stacked_table!`). A lowering that reads rows another way leaves
+# it out.
 struct _JaxScanRowInputs
     tables::Set{String}
     sequences::Dict{String,_PyVal}
     reads::Vector{_JaxScanRowRead}
     padded::Bool
     direct_bounds::Union{Nothing,Vector{Tuple{String,String,String}}}
+    stacked::Union{Nothing,Dict{String,String}}
 end
-_JaxScanRowInputs(tables, sequences, reads; padded = false, direct_bounds = nothing) =
-    _JaxScanRowInputs(tables, sequences, reads, padded, direct_bounds)
+_JaxScanRowInputs(tables, sequences, reads; padded = false, direct_bounds = nothing, stacked = nothing) =
+    _JaxScanRowInputs(tables, sequences, reads, padded, direct_bounds, stacked)
 
 struct _JaxPrefixChecks
     ports::Dict{String,Tuple{_PyVal,Bool}}
@@ -1493,8 +1498,13 @@ function _jax_index(ctx::_JaxContext, x::_PyVal, indices; target::Bool = false)
            length(indices) == 1 && !_jax_written_slice(only(indices))
             i = _jax_bound_expr(ctx, _jax_column(x, 1), 1, only(indices))
             if i.T isa Type && i.T <: Integer && i.T !== Bool
-                read = _jax_helper!(ctx, "_rk_record_at", _JAX_RECORD_AT)
-                row = _PyVal(read * "(" * x.code * ", " * _jax_minus_one(i) * ")", E)
+                stacked = _jax_scan_stacked_table!(ctx, x)
+                row = if stacked === nothing
+                    read = _jax_helper!(ctx, "_rk_record_at", _JAX_RECORD_AT)
+                    _PyVal(read * "(" * x.code * ", " * _jax_minus_one(i) * ")", E)
+                else
+                    _PyVal("_rk_stacked_row(" * stacked * ", " * _jax_minus_one(i) * ")", E)
+                end
                 row = _jax_cell_record_read!(ctx, x, i, row)
                 return _jax_bind_record_entry(ctx, row)
             end
@@ -1592,9 +1602,49 @@ function _jax_index(ctx::_JaxContext, x::_PyVal, indices; target::Bool = false)
         return _jax_gather_result(ctx, x, parts, T, values, kept; target)
     end
     v = _jax_gather_result(ctx, x, parts, T, values, kept; target)
+    kept == 0 && !target || return v
+    v = _jax_entry_before_branch(ctx, x, parts, v)
     # An entry of a prepared integer array keeps where it comes from, so a
     # loop over a range it ends has a static number of steps.
-    kept == 0 && !target ? _jax_with_origin(v, _jax_selected_origin(x, T, join(parts, ", "))) : v
+    _jax_with_origin(v, _jax_selected_origin(x, T, join(parts, ", ")))
+end
+
+# A batched `jax.lax.cond` selects each operand its arms capture once per
+# lane. An arm that reads fixed entries of an array defined before the branch
+# captures the whole array, so every such read transposes to an array of the
+# captured size for each lane. Read the entry before the outermost branch the
+# array is defined outside of: the arms then capture that number. The read is
+# of a traced array at positions written in the source, so it has the same
+# value, and raises under the same conditions, at either place.
+function _jax_entry_before_branch(ctx::_JaxContext, x::_PyVal, parts, v::_PyVal)
+    scope = ctx.scope
+    (ctx.host === nothing && scope.conditional_arm && !x.static) || return v
+    source = x.code
+    occursin(r"^[A-Za-z_][A-Za-z_0-9]*$", source) && all(p -> occursin(r"^\d+$", p), parts) ||
+        return v
+    v.code == source * "[" * join(parts, ", ") * "]" || return v
+    # A name of an enclosing scope is never defined again in a scope nested
+    # in it, so one a parent scope knows was bound there or further out.
+    outside = scope
+    while outside.conditional_arm && outside.parent !== nothing && source in outside.parent.used
+        outside = outside.parent
+    end
+    outside === scope && return v
+    key = (:entry_before_branch, outside, v.code)
+    name = get(ctx.mod.helper_names, key, nothing)
+    line = name === nothing ? "" : "    "^outside.indent * name * " = " * v.code
+    if name === nothing || !(line in outside.lines)
+        # A translation that was rolled back took its read with it.
+        name === nothing && (name = _jax_fresh(ctx, Symbol(source, :_at_, join(parts, "_"))))
+        ctx.mod.helper_names[key] = name
+        push!(outside.lines, "    "^outside.indent * name * " = " * v.code)
+    end
+    while true
+        push!(scope.used, name)
+        scope === outside && break
+        scope = scope.parent
+    end
+    _PyVal(name, v.T, v.static, v.extent, v.limit, v.padded, v.origin, v.field_extents)
 end
 # Gather the requested row (and its length, for ragged storage) before the
 # batched conditional. The gather fills inactive indices without reading a
@@ -10031,8 +10081,11 @@ function _jax_scan_plate_read(ctx, x, i)
     elseif E <: Number
         _py_atom(x.code) * "[" * at * "]"
     else
-        _jax_tuple_code([_PyVal(_jax_column(x, k).code * "[" * at * "]", fieldtype(E, k))
-                         for k in 1:fieldcount(E)])
+        stacked = _jax_scan_stacked_table!(ctx, x)
+        stacked === nothing ?
+            _jax_tuple_code([_PyVal(_jax_column(x, k).code * "[" * at * "]", fieldtype(E, k))
+                             for k in 1:fieldcount(E)]) :
+            "_rk_stacked_row(" * stacked * ", " * at * ")"
     end
     if guard !== nothing
         token = _jax_named_function(ctx, :scan_read; private = true)
@@ -10056,6 +10109,44 @@ function _jax_scan_plate_read(ctx, x, i)
         return cell === nothing ? _jax_with_origin(value, _jax_selected_origin(x, E, at)) : value
     end
     _jax_bind!(ctx, :plate_entry, _PyVal(code, E))
+end
+
+# A step that reads one row of a record table whose fields share a type reads
+# it from the table's columns stacked into one array before the scan: one
+# gather in each round, whose transpose is one scatter of adjacent fields.
+# Read column by column, every field has its own gather and reverse scatter
+# in every round, and under `vmap` each of them touches one entry per lane
+# of a separate array.
+const _JAX_STACKED_ROW = raw"""
+def _rk_stacked_row(table, at):
+    # Columns that could not be stacked keep their separate reads.
+    if isinstance(table, tuple):
+        return _rk_record_at(table, at)
+    return tuple(table[at])
+"""
+
+# The name of `x`'s stacked columns, for a row read in the step of the scan
+# that shares `x`: `nothing` for any other value or lowering.
+function _jax_scan_stacked_table!(ctx, x)
+    rows = ctx.scope.scan_rows
+    (ctx.host !== nothing || rows === nothing || rows.stacked === nothing) && return nothing
+    x.code in rows.tables && _jax_uniform_record(eltype(x.T)) || return nothing
+    get!(() -> _jax_fresh(ctx, :table_rows), rows.stacked, x.code)
+end
+
+# Stack, before the step is defined, each table whose rows the emitted step
+# still reads. A read that became a scanned input needs no stacked table.
+function _jax_scan_stack_tables!(ctx, inner, rows)
+    (rows.stacked === nothing || isempty(rows.stacked)) && return
+    words = Set(m.match for m in eachmatch(_JAX_HISTORY_TOKENS, join(inner.lines, "\n")))
+    for (table, name) in sort!(collect(rows.stacked); by = last)
+        name in words || continue
+        _jax_helper!(ctx, "_rk_record_at", _JAX_RECORD_AT)
+        _jax_helper!(ctx, "_rk_stacked_row", _JAX_STACKED_ROW)
+        pack = _jax_helper!(ctx, "_rk_pack_record", _JAX_PACK_RECORD)
+        push!(ctx.scope.used, name)
+        _jax_emit!(ctx, name * " = " * pack * "(" * table * ")")
+    end
 end
 
 const _JAX_TABLE_SCAN_STEP = raw"""
@@ -10104,7 +10195,7 @@ function _jax_recipe(ctx::_JaxContext, p::Plan, recipe::Recipe,
     padded_inputs = [i for i in iterated if !isempty(inputs[i].extent)]
     extent = isempty(padded_inputs) ? "" : inputs[first(padded_inputs)].extent
     scan_rows = _JaxScanRowInputs(Set{String}(), Dict{String,_PyVal}(), _JaxScanRowRead[];
-                                  padded = !isempty(extent))
+                                  padded = !isempty(extent), stacked = Dict{String,String}())
     inner.scan_rows = scan_rows
     entry_position = string("scan ", _JAX_CELL_POSITIONS[] += 1)
     for (k, i) in enumerate(iterated)
@@ -10157,6 +10248,7 @@ function _jax_recipe(ctx::_JaxContext, p::Plan, recipe::Recipe,
     else
         _jax_scan_row_inputs!(ctx, inner, scan_rows, unpack, seqs, width, extent, pure; subject_rows)
     end
+    _jax_scan_stack_tables!(ctx, inner, scan_rows)
     subject_scan = subject_rows !== nothing && !isempty(subject_rows.reads)
     shared_names = String[]
     if subject_scan
