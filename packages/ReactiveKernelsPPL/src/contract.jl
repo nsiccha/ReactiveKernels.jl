@@ -8764,7 +8764,14 @@ function _materialize_module_data!(plan::StructuralPlan,
     merge!(memo, pairs(frozen))
     lookup = _definition_lookup(plan, columns, exprs, vector_defs, memo)
     absent = _absent_definition_sources(plan, columns; supplied = keys(frozen))
-    for nm in sort!(collect(names))
+    # A private observation-argument producer asks its missing-value guard
+    # for the selected rows before evaluating its own expression. Materialize
+    # the range's data definitions first, independently of their names.
+    range_inputs = Set{Symbol}()
+    for r in plan.responses
+        r.range isa Expr && union!(range_inputs, _expr_value_symbols(r.range.args[2]))
+    end
+    for nm in sort!(collect(names); by = nm -> (nm ∉ range_inputs, nm))
         source = get(absent, nm, nothing)
         v = try
             haskey(frozen, nm) ? frozen[nm] :
