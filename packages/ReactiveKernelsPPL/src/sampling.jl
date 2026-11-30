@@ -230,6 +230,10 @@ sampling_fragment(binding) = nothing
 # Builtin spellings select existing optimized lowerings. Everything else
 # follows ordinary module resolution and the open protocol, not an allow-list.
 function _external_rhs(rhs)
+    if _is_ref_call(rhs) && Meta.isexpr(rhs.args[2], :call)
+        inner = rhs.args[2]
+        (inner.args[1] === :Categorical || _mv_head(inner) !== nothing) && return false
+    end
     rhs isa Union{Symbol,GlobalRef} && return true
     rhs isa Expr || return false
     rhs.head === :. && length(rhs.args) == 2 && rhs.args[2] isa QuoteNode && return true
@@ -267,6 +271,12 @@ function _external_parameter(name, rhs, shape, mod, names; observed=false,
         _resolve_module_calls(rhs, mod, names, "sampling RHS $name")
     call = _is_dotted_call(resolved) ?
         Expr(:call, resolved.args[1], resolved.args[2].args...) : resolved
+    # `~` scores one RHS value. Broadcasting the constructor does not turn
+    # that statement into `.~`: an array of laws remains an array of laws.
+    if observed && !broadcast && _is_dotted_call(resolved)
+        return (rhs=resolved, geometry=nothing, broadcast=false,
+            constructor_broadcast=false)
+    end
     (bare || call isa Expr && call.head === :call) || _sfail("sampling RHS $name needs a callable or RHS value")
     arguments = bare ? Any[] : call.args[2:end]
     geometry = if observed
@@ -280,7 +290,7 @@ function _external_parameter(name, rhs, shape, mod, names; observed=false,
             "but its declaration has shape $(Tuple(shape)); declare its constrained dimensions")
         g
     end
-    return (rhs=call, geometry=geometry, broadcast=broadcast || _is_dotted_call(rhs),
+    return (rhs=call, geometry=geometry, broadcast=broadcast,
         constructor_broadcast=_is_dotted_call(rhs))
 end
 
