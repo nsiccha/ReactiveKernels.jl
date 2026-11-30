@@ -42,14 +42,24 @@ _evidence_logdifference(a, b) = Expr(:call, GlobalRef(@__MODULE__, :_ppl_log_tai
 # standardized coordinates. Custom tails, including mixtures, keep their
 # own interval calculation.
 function _evidence_normal_logmass(lower_tail, lo, hi, fallback)
-    Meta.isexpr(lower_tail, :call, 2) && isequal(lower_tail.args[2], lo) || return fallback
+    Meta.isexpr(lower_tail, :call, 2) || return fallback
     endpoint = lower_tail.args[1]
     Meta.isexpr(endpoint, :., 2) && endpoint.args[2] == QuoteNode(:logcdf) || return fallback
     dist = endpoint.args[1]
     Meta.isexpr(dist, :call, 3) || return fallback
     head, location, scale = dist.args
     _evidence_object(head) === DistributionKernelSources.normal || return fallback
-    a, b = :(($lo - $location) / $scale), :(($hi - $location) / $scale)
+    lower = lower_tail.args[2]
+    upper = if isequal(lower, lo)
+        hi
+    elseif isequal(lower, _float64_port(lo))
+        # The owned law's numeric port adapts both endpoints alike. An
+        # arbitrary transformed CDF argument still cannot identify a bound.
+        _float64_port(hi)
+    else
+        return fallback
+    end
+    a, b = :(($lower - $location) / $scale), :(($upper - $location) / $scale)
     central = GlobalRef(DistributionKernelSources, :_normal_direct_interval)
     logmass = GlobalRef(DistributionKernelSources, :_normal_central_logmass)
     return :(($scale > 0 && $central($a, $b)) ? $logmass($a, $b) : $fallback)

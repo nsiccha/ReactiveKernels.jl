@@ -20,6 +20,15 @@ are recorded in the git history only.
 
 Draft integration: focused executable validation remains in progress.
 
+Built-in location-scale observations accept integer and Float32 numerical
+arguments again after ReactiveKernels 0.1.443 began enforcing authored input
+declarations. For example, `k ~ Binomial(n, p); y .~ Normal.(k, 1.0)` keeps
+`k` as integer state and adapts its value at the distribution kernel's
+Float64 port. Density and evidence endpoints use the same boundary.
+Caller-authored distribution kernels retain their declared argument types,
+including literal scales and the values returned by observation queries.
+
+
 Selected cells retain their own missing-value masks. Nested selections keep
 their authored observation names in queries, including frozen responses.
 Mixture keyword values remain shared unless explicitly indexed; their axes

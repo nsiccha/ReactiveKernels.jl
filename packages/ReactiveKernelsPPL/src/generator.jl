@@ -2335,7 +2335,7 @@ function _observation_argument_inputs(r::LikelihoodSpec, rs::Vector{Expr})
     (Meta.isexpr(rhs, :do) && Meta.isexpr(rhs.args[1], :call) &&
         rhs.args[1].args[1] === :plate) || return nothing
     inputs = rhs.args[1].args[2:end]
-    scale = r.scale isa Real ? Float64(r.scale) : deepcopy(inputs[3])
+    scale = r.scale isa Real ? r.scale : deepcopy(inputs[3])
     arguments = Pair{Symbol,Any}[:location => deepcopy(inputs[2]), :scale => scale]
     n = 2 + !(r.scale isa Real) + (r.nu !== nothing && !(r.nu isa Real))
     for (i, port) in enumerate(_location_scale_extra_ports(law))
@@ -3830,23 +3830,35 @@ function _location_scale_plate_stmts(r::LikelihoodSpec, plan::StructuralPlan,
     lp = _response_value_node!(pre, r, plan)
     inputs = Any[r.response, lp]
     yv, lpv = _dovar(1), _dovar(2)
-    sref = _thread_ref!(inputs, _scale_plate_arg(r, plan, pre))
+    # Preserve a caller's literal types too; only the owned law boundary
+    # below may promote a numerical argument.
+    thread(value) = value isa Real ? value : _thread_ref!(inputs, value)
+    sref = thread(_scale_plate_arg(r, plan, pre))
     values = (; location = lpv, scale = sref)
     valid = :($sref > 0)
     if r.nu !== nothing
         nu = _scale_use_plate_arg(r, plan, pre, r.nu, Symbol(r.label, :_nu))
-        nuv = _thread_ref!(inputs, nu)
+        nuv = thread(nu)
         values = (; values..., nu = nuv)
         valid = :($valid && $nuv > 0)
     end
     for (port, name) in zip(_location_scale_extra_ports(law), r.extra_predictors)
-        values = merge(values, NamedTuple{(port,)}((_thread_ref!(inputs, name),)))
+        values = merge(values, NamedTuple{(port,)}((thread(name),)))
     end
     ref = law.binding
     ctor = isdefined(PPLGeneratedModels, ref.name) &&
         getglobal(PPLGeneratedModels, ref.name) === getglobal(ref.mod, ref.name) ? ref.name : ref
-    object = Expr(:call, ctor, (values[p] for p in law.ports)...)
-    cell = _wrap_evidence!(r, plan, pre, inputs, :($object.logpdf($yv)))
+    # The owned distribution kernels expose Float64 numerical ports. Adapt
+    # their arguments at the same boundary as scalar priors; the source
+    # values (including integer state) and other readers keep their types.
+    # Caller-authored location-scale kernels retain their declared contract.
+    owned = ref.mod === DistributionKernelSources
+    port(value) = owned ? _float64_port(value) : value
+    object = Expr(:call, ctor, (port(values[p]) for p in law.ports)...)
+    endpoint(method, value) = Expr(:call,
+        Expr(:., object, QuoteNode(method)), port(value))
+    cell = _wrap_evidence!(r, plan, pre, inputs, endpoint(:logpdf, yv);
+        cdf = b -> endpoint(:cdf, b), ccdf = b -> endpoint(:ccdf, b))
     cell = :($valid ? $cell : -Inf)
     if r.weights !== nothing
         cell = _weighted_cell(_thread_ref!(inputs, r.weights), cell)
