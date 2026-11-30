@@ -65,6 +65,46 @@ end
     @test occursin("`b[axes(X, 2)] .~ Normal.(0, 1)`", sprint(showerror, err))
 end
 
+@testset "strict declarations: a gathered definition reads undeclared names" begin
+    # The gather inlines its definition into the predictor; the names that
+    # definition reads are the error, not the gather's grammar.
+    m = @rkppl begin
+        sigma ~ Exponential(1)
+        b = z .* tau[1]
+        mu = b[level, 1]
+        y .~ Normal.(mu, sigma)
+    end
+    level, y = [1, 2, 2, 3], [0.3, -0.8, 1.1, 0.2]
+    err = _strict_err(() -> (m(; level) | (; y)))
+    # refused: every name a definition reads needs a declaration (P6, 05oe96l).
+    @test err isa SurfaceLoweringError
+    msg = sprint(showerror, err)
+    @test occursin("predictor mu reads `z` and `tau`, which are not data columns, " *
+                   "definitions, or declared parameters", msg)
+    @test occursin("`z ~ Normal(0, 1)`", msg)
+    @test !occursin("factor indexing", msg)
+    # One undeclared name is named alone.
+    one = @rkppl begin
+        sigma ~ Exponential(1)
+        tau ~ Exponential(1)
+        b = z .* tau
+        mu = b[level, 1]
+        y .~ Normal.(mu, sigma)
+    end
+    msg = sprint(showerror, _strict_err(() -> (one(; level) | (; y))))
+    @test occursin("predictor mu reads `z`, which is not a data column", msg)
+    # Declared, the same gather lowers.
+    ok = @rkppl begin
+        sigma ~ Exponential(1)
+        z[1:3, 1:1] .~ Normal.(0, 1)
+        tau ~ Exponential(1)
+        b = z .* tau[1]
+        mu = b[level, 1]
+        y .~ Normal.(mu, sigma)
+    end
+    @test _strict_err(() -> build_kernel(ok(; level) | (; y))) === nothing
+end
+
 @testset "strict declarations: computed coefficient predictor" begin
     err = _strict_err(() -> lower_rkppl(quote
             raw ~ Normal(0, 1)
