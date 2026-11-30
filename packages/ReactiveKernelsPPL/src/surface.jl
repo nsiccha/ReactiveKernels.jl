@@ -7518,7 +7518,7 @@ end
 # value per row each, or one number each: a single mean row, which
 # broadcasts over the outcome rows. Julia refuses a number beside a column,
 # where the bracketed form reads every mean as a location that broadcasts.
-function _check_joint_mean_columns(j::JointSampleStmt, ctx)
+function _check_joint_mean_columns(j, ctx)
     column(m) = _obs_axis(m, ctx.data, ctx.detmap, ctx.detshape,
         Set{Symbol}(), ctx.shape_env)
     i = findfirst(m -> _certain_number(m, ctx), j.means)
