@@ -30,6 +30,14 @@ end
 nodes(ex::Expr) = 1 + sum(nodes, ex.args; init = 0)
 nodes(ex) = 1
 
+# A design matrix that counts its element reads.
+struct CountingMatrix <: AbstractMatrix{Float64}
+    data::Matrix{Float64}
+    reads::Base.RefValue{Int}
+end
+Base.size(m::CountingMatrix) = size(m.data)
+Base.getindex(m::CountingMatrix, i::Int, j::Int) = (m.reads[] += 1; m.data[i, j])
+
 @testset "checked identity forwarding preserves collapsed statistics" begin
     p = plan(guarded_rows)
     r = only(r for r in p.recipes if r.op isa RK._AuthoredPlateOp)
@@ -96,5 +104,30 @@ end
     @test sizes[1] == sizes[2]
     empty = prepare(runtime_guarded_rows; bound = (X = zeros(0, 2), y = Float64[]))
     @test empty([0.3, 0.4], 1) == 0.0
+end
+
+# The runtime guard reads a bound location's rows as their type, so a call whose
+# rows pass the law's `location::Float64` takes the collapsed residual and
+# reads no row of the bound design. Rows of another type keep the checked loop.
+@testset "a bound location's rows pass the runtime guard" begin
+    n = 40
+    data = [ones(n) collect(range(-1.0, 1.0; length = n))]
+    X = CountingMatrix(data, Ref(0))
+    y = sin.(1:n)
+    k = prepare(runtime_guarded_rows; bound = (; X, y))
+    @test occursin("_ls_rss", string(code_expr(k)))
+    sigma = 0.8
+    for beta in ([0.2, -0.1], [1, 2], Float32[0.2, -0.1])
+        expected = native_rows(data, y, beta, sigma)
+        @test k(beta, sigma) ≈ expected rtol = 1e-12
+        X.reads[] = 0
+        @test k(beta, sigma) ≈ expected rtol = 1e-12
+        @test X.reads[] == 0
+    end
+    call = only(op for op in RK._kernel_ops(k) if op isa RK._LSLocationCall)
+    stats = only(c for c in k.constants if c isa RK._LSStatistics)
+    @test RK._plate_guard_argument_type(typeof(call(stats, y, data, [0.2, -0.1]))) === Float64
+    @test RK._plate_guard_argument_type(typeof(call(stats, y, data, big.([0.2, -0.1])))) === Any
+    @test_throws MethodError k(big.([0.2, -0.1]), sigma)
 end
 end
