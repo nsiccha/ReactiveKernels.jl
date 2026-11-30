@@ -25,6 +25,9 @@ function read_probe(io::IO)
             d[:names] = String(m.captures[2])
         elseif (m = match(r"^    ACCEPTED at lowering, FAILED at build/evaluation (.*)$", line)) !== nothing
             d[:status], d[:message] = "BUILD/EVALUATION FAILED", String(m.captures[1])
+        elseif (m = match(r"^    REFUSED \(runtime sampling argument; query=(prior|likelihood)\) (ContractValidationError: .*)$", line)) !== nothing
+            d[:status], d[:message] = "RUNTIME REFUSED", String(m.captures[2])
+            d[:query] = Symbol(m.captures[1])
         elseif (m = match(r"^    VALUES (\S+) (.*)$", line)) !== nothing
             m.captures[1] == id || error("values for $(m.captures[1]) inside $id")
             d[:values] = String(m.captures[2])
@@ -39,6 +42,18 @@ function read_probe(io::IO)
     return out
 end
 read_probe(path::AbstractString) = open(read_probe, path)
+
+# An exception type shared by many contract failures is not sufficient.
+# Require the exact throwing Method, not a matching message or a guard
+# somewhere above an unrelated failure in the stack. Missing provenance
+# fails closed. The caller supplies the package's dedicated noinline guard.
+function runtime_argument_refusal(e, bt, error_type::Type, rejection_method)
+    e isa error_type && rejection_method isa Method || return false
+    frames = stacktrace(bt)
+    isempty(frames) && return false
+    origin = first(frames).linfo
+    return origin isa Core.MethodInstance && origin.def === rejection_method
+end
 
 # These strings are produced by this trusted local probe, not user input.
 function parse_probe_values(text, mod::Module)
@@ -58,7 +73,7 @@ function selected_case_ids(cases, selection = get(ENV, "CENSUS_CASES", ""))
     return isempty(selected) ? ids : selected
 end
 
-function comparison(p, jstatus, jtotal)
+function comparison(p, jstatus, jtotal; julia_argument_refusal::Bool = false)
     status = p[:status]
     status == "not run" && return "NOT RUN"
     status == "INCOMPLETE" && return "INCOMPLETE PROBE"
@@ -66,6 +81,14 @@ function comparison(p, jstatus, jtotal)
     status == "BUILD/EVALUATION FAILED" && return status
     jstatus == "REFERENCE FAILED" && return jstatus
     jstatus == "n/a" && return "NO JULIA REFERENCE"
+    if status == "RUNTIME REFUSED"
+        haskey(p, :values) && get(p, :query, nothing) in (:prior, :likelihood) ||
+            return "INCOMPLETE PROBE"
+        jstatus == "VALID" && return "RKPPL REFUSES VALID JULIA"
+        jstatus == "ERROR" || error("unknown Julia status: $jstatus")
+        return julia_argument_refusal ? "both refuse (runtime sampling argument)" :
+            "RUNTIME REFUSAL NOT VERIFIED"
+    end
     if status == "ACCEPTED"
         # Successful construction alone is insufficient, and a comparison at
         # the reference's default coordinates is not the same experiment.
@@ -82,4 +105,5 @@ function comparison(p, jstatus, jtotal)
     error("unknown Julia status: $jstatus")
 end
 
-comparison_passed(verdict) = verdict in ("agree", "both refuse")
+comparison_passed(verdict) = verdict in
+    ("agree", "both refuse", "both refuse (runtime sampling argument)")

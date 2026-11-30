@@ -3,6 +3,27 @@
 using Test
 include(joinpath(@__DIR__, "probe_records.jl"))
 
+module RuntimeRefusalFixture
+struct ContractValidationError <: Exception
+    message::String
+end
+@noinline argument(x::Number, refusal::Symbol) = x
+@noinline argument(x, refusal::Symbol) = throw(ContractValidationError(string(refusal)))
+@noinline unrelated() = throw(ContractValidationError("missing observation"))
+@noinline unsupported() = throw(ContractValidationError("unsupported backend"))
+@noinline delegating(x, refusal::Symbol) = unrelated()
+@noinline undefined_helper() = throw(UndefVarError(:missing_helper))
+end
+
+function caught(f)
+    try
+        f()
+    catch e
+        return e, catch_backtrace()
+    end
+    error("fixture did not throw")
+end
+
 @testset "census distinguishes execution failures from refusals" begin
     log = """
     ### A01 | x[1:3] .~ Normal.(0, 1)
@@ -54,6 +75,63 @@ include(joinpath(@__DIR__, "probe_records.jl"))
     for verdict in ("DIFFERENT VALUE", "NOT RUN", "REFERENCE FAILED", "INCOMPLETE PROBE",
             "DENSITY NOT RUN", "BUILD/EVALUATION FAILED", "NO JULIA REFERENCE")
         @test !comparison_passed(verdict)
+    end
+end
+
+@testset "runtime refusal requires typed throw-site evidence and a matching reference" begin
+    fixture = RuntimeRefusalFixture
+    guard = which(fixture.argument, Tuple{Any,Symbol})
+    e, bt = caught(() -> fixture.argument([1.0], :not_numeric))
+    @test runtime_argument_refusal(e, bt, fixture.ContractValidationError, guard)
+    @test !runtime_argument_refusal(e, bt, ArgumentError, guard)
+    @test !runtime_argument_refusal(e, bt, fixture.ContractValidationError, nothing)
+    @test !runtime_argument_refusal(e, typeof(bt)(), fixture.ContractValidationError, guard)
+    for f in (fixture.unrelated, fixture.unsupported, fixture.undefined_helper)
+        e, bt = caught(f)
+        @test !runtime_argument_refusal(e, bt, fixture.ContractValidationError, guard)
+    end
+    # Having a nominated guard elsewhere in the stack is insufficient.
+    e, bt = caught(() -> fixture.delegating([1.0], :not_numeric))
+    @test !runtime_argument_refusal(e, bt, fixture.ContractValidationError,
+        which(fixture.delegating, Tuple{Any,Symbol}))
+
+    log = """
+    ### B04 | y .~ Normal(mvec .+ t, s)
+        VALUES B04 (t = 0.47,)
+        REFUSED (runtime sampling argument; query=likelihood) ContractValidationError: vector argument
+    ### A15 | z .~ Normal.(mvec, s)
+        VALUES A15 NamedTuple()
+        ACCEPTED at lowering, FAILED at build/evaluation ContractValidationError: missing observation
+    ### X02 | x[1:3] .~ Normal(vecfun(s), s)
+        ACCEPTED at lowering, FAILED at build/evaluation UndefVarError: vecfun
+    ### B05 | y .~ Normal(mvec .+ t, s)
+        REFUSED (runtime sampling argument; query=build) ContractValidationError: wrong phase
+    ### B06 | y .~ Normal(mvec .+ t, s)
+        REFUSED (runtime sampling argument; query=prior) UndefVarError: wrong type
+    """
+    records = read_probe(IOBuffer(log))
+    p = records["B04"]
+    @test p[:status] == "RUNTIME REFUSED"
+    @test p[:query] == :likelihood
+    @test parse_probe_values(p[:values], @__MODULE__) == (; t = 0.47)
+    @test comparison(p, "ERROR", NaN; julia_argument_refusal = true) ==
+        "both refuse (runtime sampling argument)"
+    @test comparison_passed("both refuse (runtime sampling argument)")
+    @test comparison(p, "ERROR", NaN) == "RUNTIME REFUSAL NOT VERIFIED"
+    @test !comparison_passed("RUNTIME REFUSAL NOT VERIFIED")
+    @test comparison(p, "VALID", 0.0; julia_argument_refusal = true) == "RKPPL REFUSES VALID JULIA"
+    @test comparison(p, "REFERENCE FAILED", NaN; julia_argument_refusal = true) == "REFERENCE FAILED"
+    @test comparison(p, "n/a", NaN; julia_argument_refusal = true) == "NO JULIA REFERENCE"
+    for key in (:values, :query)
+        partial = copy(p)
+        delete!(partial, key)
+        @test comparison(partial, "ERROR", NaN; julia_argument_refusal = true) == "INCOMPLETE PROBE"
+    end
+    for id in ("A15", "X02")
+        @test comparison(records[id], "ERROR", NaN; julia_argument_refusal = true) == "BUILD/EVALUATION FAILED"
+    end
+    for id in ("B05", "B06")
+        @test comparison(records[id], "ERROR", NaN; julia_argument_refusal = true) == "INCOMPLETE PROBE"
     end
 end
 

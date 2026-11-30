@@ -81,6 +81,16 @@ const DEFAULTS = (; t = 0.3, a = 0.2, b = -0.4, x = [0.47, -0.04, 0.81],
 errline(e) = string(nameof(typeof(e)), ": ",
     replace(sprint(showerror, e), r"\s+" => " "))
 
+# The runtime category covers invalid constructor/wrapper arguments, not
+# arbitrary Julia errors (for example, a missing helper or broadcast method).
+function sampling_argument_methoderror(e)
+    e isa MethodError || return false
+    # These are the census's number-argument constructors and wrappers.
+    # UnivariateDistribution is too broad: Categorical accepts a vector.
+    return any(f -> e.f === f,
+        (Normal, Cauchy, Exponential, Poisson, Bernoulli, truncated, censored))
+end
+
 compact(body) = replace(string(Base.remove_linenums!(deepcopy(body))),
     r"\s*\n\s*" => " ; ", r"^quote ; " => "", r"^begin ; " => "", r" ; end$" => "",
     r"#= [^=]* =# ?" => "")
@@ -110,10 +120,13 @@ function main(probe_path, tsv_path)
             end
         end
         jstatus, jdetail, jtotal = "", "", NaN
+        julia_argument_refusal = false
         if value_error !== nothing
             # Do not replace an unreadable coordinate record by DEFAULTS: that
             # would compare two different parameter points and could pass.
             jstatus, jdetail = "REFERENCE FAILED", value_error
+        elseif p[:status] == "RUNTIME REFUSED" && !haskey(p, :values)
+            jstatus, jdetail = "REFERENCE FAILED", "runtime refusal has no recorded constrained point"
         elseif startswith(id, "G") || startswith(id, "E13")
             jstatus, jdetail = "n/a", expected
         elseif id in ("J03", "J04")
@@ -125,7 +138,7 @@ function main(probe_path, tsv_path)
             # An evaluated probe supplies the actual point. Defaults are only
             # hypothetical points for admission comparisons without a value;
             # never let them fill a missing binding in an equality check.
-            defaults = p[:status] == "ACCEPTED" ? (;) : DEFAULTS
+            defaults = p[:status] in ("ACCEPTED", "RUNTIME REFUSED") ? (;) : DEFAULTS
             env = merge(defaults, jvals, inputs, obs, vals)
             try
                 jtotal, terms = Base.invokelatest(julia_total, body, env)
@@ -137,6 +150,7 @@ function main(probe_path, tsv_path)
                 # evidence that Julia rejects the author's sampling syntax.
                 jstatus = e isa UndefVarError ? "REFERENCE FAILED" : "ERROR"
                 jdetail = errline(e)
+                julia_argument_refusal = sampling_argument_methoderror(e)
             end
         end
         rstatus = p[:status]
@@ -144,7 +158,7 @@ function main(probe_path, tsv_path)
             string("total=", get(p, :total, NaN), " coords=", get(p, :coords, -1),
                 isempty(p[:matches]) ? "" : " matches=" * join(p[:matches], ",")) :
             get(p, :message, "")
-        verdict = comparison(p, jstatus, jtotal)
+        verdict = comparison(p, jstatus, jtotal; julia_argument_refusal)
         comparison_passed(verdict) || push!(failures, id * ": " * verdict)
         println("\n### ", id, " | ", compact(body))
         println("    expected: ", expected)
