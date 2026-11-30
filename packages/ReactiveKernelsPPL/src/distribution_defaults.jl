@@ -66,6 +66,8 @@ const _DISTRIBUTION_ROLES = Dict{Symbol,Tuple{Vararg{Symbol}}}(
     :VonMises => (:location, :concentration),
     :ZeroInflatedPoisson => (:rate, :zi), :ZeroInflatedBinomial => (:n, :p, :zi),
     :MvNormal => (:mean, :covariance), :MvNormalCholesky => (:mean, :factor),
+    :MvTDist => (:nu, :location, :scale),
+    :MvTDistCholesky => (:nu, :location, :factor),
     :Dirichlet => (:concentration,), :ICAR => (:node1, :node2),
 )
 

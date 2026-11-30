@@ -16,6 +16,40 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.1.289
+
+Multivariate Student-t slice priors: `eachrow(B[a, b]) .~ D`,
+`eachcol(B[a, b]) .~ D` and the one vector `b[ax] ~ D` take
+`D = MvTDistCholesky(nu, mu, F)` (Stan's `multi_student_t_cholesky`: `nu`
+degrees of freedom, location `mu`, scale matrix `F * F'` with `F` its lower
+Cholesky factor) and `D = MvTDist(nu, mu, Sigma)` (Distributions.jl's
+constructor, `Sigma` a symmetric positive-definite scale matrix). `nu` is a
+shared positive scalar: a literal, data, a definition or a sampled
+parameter. The location is shared or per slice
+(`MvTDistCholesky.(Ref(nu), eachrow(M), Ref(F))`); the scale is shared. The
+slices are centered (the entries are the coordinates), as for the
+multivariate normal slices, whose solve and factor checks they share. A
+density factor on a vector definition (`d ~ MvTDist(nu, m, S)`), pointwise
+queries (one density per slice) and prior draws (with Distributions
+loaded) cover them too. `0 < nu < Inf` is checked at runtime
+(`ArgumentError`); a literal `nu ≤ 0` is refused at lowering. Before,
+`MvTDistCholesky` was no RKPPL name (`lower_rkppl` threw "calls
+`MvTDistCholesky`, which is not defined") and `MvTDist` went to the
+external-law protocol, which reads no slices ("sampling RHS MvTDist needs
+sampling_geometry for parameter use").
+
+The factor and covariance checks the multivariate normal slices share with
+these name both families: "MvNormalCholesky or MvTDistCholesky factor has a
+nonpositive diagonal entry", "… is not lower triangular", "MvNormal
+covariance or MvTDist scale matrix is not symmetric" / "… is not positive
+definite". The checks themselves are unchanged.
+
+Not built yet: a multivariate t observed one vector per `@plate` cell
+(`y[i] ~ MvTDist(nu, mu, Sigma)`), a joint response
+(`[y1, y2] ~ MvTDistCholesky(...)`), a vector latent per `@plate` cell,
+and a per-slice `nu`. Not verified yet: `jax_source` of a model with these
+slices.
+
 ## 0.1.288
 
 Wren models translate to `@rkppl` programs and back. With WrenCore and
