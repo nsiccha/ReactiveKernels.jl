@@ -652,6 +652,71 @@ end
     end
 end
 
+# A named column gather read directly by a non-arithmetic broadcast
+# (`ranef = b[gi, 1]; p = logistic.(a .+ ranef)`) is read entry by entry in
+# the fused loop, so it borrows a read-only view, as the inline `b[gi, 1]`
+# does, instead of copying a row vector (todo `1fhebpy`).
+function _pointwise_broadcast_program(reader, gather)
+    named = gather === :named
+    g = named ? :ranef : :(b[gi, 1])
+    return Expr(:block,
+        :(sd ~ LogNormal(0, 0.5)),
+        :(Z[1:J, 1:1] .~ Normal.(0, 1)),
+        :(a ~ Normal(0, 1)),
+        :(phi ~ LogNormal(3, 0.5)),
+        :(b = Z .* sd),
+        (named ? (:(ranef = b[gi, 1]),) : ())...,
+        :(p = $(reader.expr(g))),
+        :(y .~ BetaBinomial2.(n, p, phi)))
+end
+
+@testset "a named column gather read by a non-arithmetic broadcast borrows its view" begin
+    readers = (
+        (; expr = g -> :(logistic.(a .+ $g)), mean = (a, r) -> inv.(1 .+ exp.(.-(a .+ r)))),
+        (; expr = g -> :(inv.(1 .+ exp.(a .- $g))), mean = (a, r) -> inv.(1 .+ exp.(a .- r))))
+    for reader in readers
+        bytes = Dict(:named => Tuple{Int,Int}[], :inline => Tuple{Int,Int}[])
+        for n_rows in (8, 80), gather in (:named, :inline)
+            gi = [mod1(3i, 4) for i in 1:n_rows]
+            n = [5 + mod(i, 7) for i in 1:n_rows]
+            y = [mod(2i, n[i] + 1) for i in 1:n_rows]
+            saved = deepcopy((gi, n, y))
+            data = Dict{Symbol,Any}(:J => 4, :gi => gi, :n => n, :y => y)
+            plan = bind_data(lower_rkppl(_pointwise_broadcast_program(reader, gather), data;
+                conditioned = (:y,), mod = @__MODULE__), data)
+            built = build_kernel(plan)
+            source = sprint(show, Base.remove_linenums!(deepcopy(kernel_expr(plan, built.layout))))
+            gather === :named &&
+                @test occursin("ranef = ReactiveKernels._readonly_gather(", source)
+            params = (; sd = 1.2, Z = reshape([0.3, -0.2, 0.1, 0.5], 4, 1), a = 0.2,
+                phi = 18.0)
+            u = collect(Float64, unconstrain(built.layout, params))
+            sampler = prepare_sampler(built, plan, u; backend = AutoEnzyme(; mode = Enzyme.Reverse))
+            oracle(v) = let k = constrain(built.layout, v)
+                mu = reader.mean(k.a, (k.Z .* k.sd)[gi, 1])
+                logpdf(LogNormal(0, 0.5), k.sd) + sum(logpdf.(Normal(), k.Z)) + log(k.sd) +
+                    logpdf(Normal(), k.a) + logpdf(LogNormal(3, 0.5), k.phi) + log(k.phi) +
+                    sum(logpdf(BetaBinomial(n[i], mu[i] * k.phi, (1 - mu[i]) * k.phi), y[i])
+                        for i in 1:n_rows)
+            end
+            gradient = similar(u)
+            value, _ = sampler_value_and_gradient!(sampler, gradient, u)
+            @test value ≈ oracle(u) rtol = 1e-12
+            for k in eachindex(u)
+                up, down = copy(u), copy(u)
+                up[k] += 1e-6
+                down[k] -= 1e-6
+                @test gradient[k] ≈ (oracle(up) - oracle(down)) / 2e-6 rtol = 1e-6 atol = 2e-6
+            end
+            @test (gi, n, y) == saved
+            push!(bytes[gather], (_pointwise_primal_bytes(sampler.kernel, u),
+                _pointwise_reverse_bytes(sampler, gradient, u)))
+        end
+        # Naming the gather allocates nothing the inline spelling does not.
+        @test bytes[:named] == bytes[:inline]
+    end
+end
+
 # The program BRM emits for a group effect beside an HSGP smooth under a logit
 # link (snag named-gather-in-8053df1a): the smooth is the value of a `~`
 # submodel whose `return` is a `@kernel` call, and that kernel builds its basis

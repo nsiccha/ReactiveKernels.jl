@@ -293,6 +293,7 @@ function _cell_factor_graph(p::Plan, original_ports, original_order;
     result = KernelSpec(g, ports, order, Symbol[v.name for v in p.have],
                         Symbol[v.name for v in p.want], nothing)
     result = _cell_factor_scalar_reads(result, cell_outputs; bound, locality)
+    result = _cell_factor_shape_reads(result; bound)
     (; spec = result, sums)
 end
 
@@ -378,6 +379,88 @@ function _cell_factor_scalar_reads(spec::KernelSpec, cell_outputs; bound, locali
         _add_recipe!(g, inputs, r.outputs, op, r.cost, r.cse_key, r.effectful, r.source)
         op isa _AuthoredPlateCellOp && !op.rows &&
             union!(cellvalues, (canon_id(old, v.id) for v in r.outputs))
+    end
+    KernelSpec(g, copy(spec.ports), copy(spec.port_order), copy(spec.have_names),
+               copy(spec.want_names), nothing)
+end
+
+# A shape read of a gather, `length(x[I])` or `size(x[I])`, needs only the index:
+# indexing an array by an array of integers gives one entry per index, in the
+# index's shape. Such a read reads `I` instead. A factor term reads its rows of a
+# cell, but a shape read of a gather is a whole read, so every term computed the
+# cell's whole gather: an observed scan bounded by `length(time)` with
+# `time = t[rows[g]]` gathered the series' times in every term, O(n) per term
+# and O(n²) per cell (snag per-entry-scan-t-6139072c). For a gather of a
+# parameter-dependent array (`length(mu[rows[g]])`) the read no longer reads
+# parameters either, so the row labels it bounds are data and the sum keeps its
+# terms (todo `0cyznoy`). Values are unchanged. A read made this way checks no
+# index: as wherever a factor reads a gather at its rows, the readers of its
+# entries check the indices they read.
+const _CELL_GATHER_SHAPE_CALLS = (Base.length, Base.size)
+
+# The index `I` of a single-index gather `x[I]` of an array by a concrete array of
+# integers (not Booleans, which select by mask), or `nothing`.
+function _cell_gather_index(r::Recipe, type_of)
+    length(r.outputs) == 1 && !r.effectful || return nothing
+    if r.op === Base.getindex && length(r.inputs) == 2
+        x, I = r.inputs
+    else
+        analyzed = _cell_native(r; outlined = true)
+        analyzed === nothing && return nothing
+        native, params, mod = analyzed
+        if Meta.isexpr(native, :call, 3) && !_native_callee_shadowed(native.args[1], params) &&
+                _cell_binding(native.args[1], mod) === Base.getindex
+            native = Expr(:ref, native.args[2:end]...)
+        end
+        Meta.isexpr(native, :ref, 2) || return nothing
+        a = findfirst(==(native.args[1]), params)
+        i = findfirst(==(native.args[2]), params)
+        (a === nothing || i === nothing) && return nothing
+        x, I = r.inputs[a], r.inputs[i]
+    end
+    X, J = type_of(x), type_of(I)
+    X isa Type && X <: AbstractArray && J isa Type && isconcretetype(J) &&
+        J <: AbstractArray{<:Integer} && !(J <: AbstractArray{Bool}) || return nothing
+    I
+end
+
+# Whether recipe `r` computes `length` or `size` of its one input.
+function _cell_shape_call(r::Recipe)
+    length(r.inputs) == 1 && length(r.outputs) == 1 && !r.effectful || return false
+    any(f -> r.op === f, _CELL_GATHER_SHAPE_CALLS) && return true
+    analyzed = _cell_native(r; outlined = true)
+    analyzed === nothing && return false
+    native, params, mod = analyzed
+    Meta.isexpr(native, :call, 2) && native.args[2] == only(params) &&
+        !_native_callee_shadowed(native.args[1], params) || return false
+    callee = _cell_binding(native.args[1], mod)
+    any(f -> callee === f, _CELL_GATHER_SHAPE_CALLS)
+end
+
+function _cell_factor_shape_reads(spec::KernelSpec; bound)
+    p = plan(spec)
+    argument_types = Any[haskey(bound, v.name) ? typeof(bound[v.name]) :
+                         _cell_standin_type(valtype(v)) for v in p.have]
+    types = _plan_value_types(p, argument_types) do r, inputs
+        T = _checked_recipe_type!(_UninferredValue[], r.op, inputs, Symbol[])
+        T === nothing ? map(valtype, r.outputs) : _recipe_output_types(r, T)
+    end
+    old = spec.graph
+    type_of(v) = get(types, canon_id(old, v.id), Any)
+    indices = Dict{ValueId,Value}()
+    for r in p.recipes
+        I = _cell_gather_index(r, type_of)
+        I === nothing || (indices[canon_id(old, only(r.outputs).id)] = I)
+    end
+    isempty(indices) && return spec
+    reads = Set(r.id for r in p.recipes if _cell_shape_call(r) &&
+                haskey(indices, canon_id(old, only(r.inputs).id)))
+    isempty(reads) && return spec
+    g = Graph(copy(old.values), Recipe[], Dict{ValueId,Vector{Int}}(),
+              copy(old.aliases), old.version, nothing, copy(old.checks))
+    for r in p.recipes
+        inputs = r.id in reads ? (indices[canon_id(old, only(r.inputs).id)],) : r.inputs
+        _add_recipe!(g, inputs, r.outputs, r.op, r.cost, r.cse_key, r.effectful, r.source)
     end
     KernelSpec(g, copy(spec.ports), copy(spec.port_order), copy(spec.have_names),
                copy(spec.want_names), nothing)

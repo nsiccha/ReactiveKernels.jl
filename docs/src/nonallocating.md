@@ -97,8 +97,10 @@ Tutorials.generated(run)
 ```
 
 Give each concurrent caller its own `prepare_nonallocating` object when
-consuming borrowed results directly. For differentiation of those kernels,
-use the prepared AD APIs that manage derivative storage.
+consuming borrowed results directly. The prepared AD APIs differentiate those
+kernels with derivative storage they reuse. Plain Enzyme, including
+`Enzyme.Const(kernel)`, gives the same derivatives: inside differentiation the
+kernel runs over fresh buffers and allocates as a `prepare` kernel does.
 
 A prepared reverse gradient reuses its buffers' derivative storage across calls. For Enzyme differentiation through a matrix product's buffer, use the `blas_overwritten_output` repair (dogfood `cb2b2b1e` or later). Registered Enzyme keeps a non-finite adjoint in that storage, so after one call whose gradient is not finite, later gradients from the same preparation can also be `NaN`. The non-allocating acceptance suite checks that a gradient after such a call equals the first one bit for bit.
 

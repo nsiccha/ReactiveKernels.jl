@@ -132,6 +132,10 @@ const _JAX_TIME_Y = [3.1, 1.9, 6.2, 0.2]
 const _JAX_TRIALS = rand(_JAX_RNG, 10:20, _JAX_N)
 const _JAX_SUCCESSES = [rand(_JAX_RNG, 0:n) for n in _JAX_TRIALS]
 const _JAX_HURDLE = [rand(_JAX_RNG) < 0.3 ? 0 : rand(_JAX_RNG, 1:5) for _ in 1:_JAX_N]
+# Trial counts from 0 to 200, so the rows' log rising factorials mix counts
+# in the product range (at most 64) with larger ones, under one `vmap`.
+const _JAX_WIDE_TRIALS = [(37 * i) % 201 for i in 1:_JAX_N]
+const _JAX_WIDE_SUCCESSES = [(13 * i) % (n + 1) for (i, n) in enumerate(_JAX_WIDE_TRIALS)]
 # Per-row evidence bounds, infinite on the rows without one (rkppl-use §9).
 const _JAX_LIMIT = [isodd(i) ? -Inf : 1.0 for i in 1:_JAX_N]
 const _JAX_LOWER = [i % 3 == 0 ? -Inf : -6.0 for i in 1:_JAX_N]
@@ -238,6 +242,11 @@ const _JAX_CASES = (
         a ~ Normal(0, 1); phi ~ Exponential(10.0)
         c .~ BetaBinomial2.(n, logistic.(a .+ 0.3 .* x), phi)
     end))(; x = _JAX_X, n = _JAX_TRIALS) | (; c = _JAX_SUCCESSES),
+    # Counts inside and past the rising factorial's product range.
+    beta_binomial_wide = () -> (@rkppl(begin
+        a ~ Normal(0, 1); phi ~ Exponential(10.0)
+        c .~ BetaBinomial2.(n, logistic.(a .+ 0.3 .* x), phi)
+    end))(; x = _JAX_X, n = _JAX_WIDE_TRIALS) | (; c = _JAX_WIDE_SUCCESSES),
     # Nested lazy branches inside a plate cell.
     hurdle = () -> (@rkppl(begin
         a ~ Normal(0, 1); e ~ Normal(0, 1)
@@ -721,6 +730,20 @@ end
         reference = rk_fd_gradient(query, u)
         @test maximum(abs.(r.grad .- reference) ./ max.(1, abs.(reference))) < 1e-5
     end
+end
+
+# Under `vmap`, a loop to each row's own count would run every row to the
+# largest count of the batch, and each step is a round trip on a GPU. The
+# rising factorial's product is straight-line arithmetic instead (todo
+# 0vemo2h: on one CPU core, a 45,000-row synthetic beta-binomial gradient
+# took 128 ms with the loops and 108 ms without, and eight chains under
+# `vmap` 2.88 s and 0.93 s).
+@testset "jax_source: the log rising factorial runs no loop" begin
+    plan = _JAX_CASES.beta_binomial_wide()
+    text = string(jax_source(build_kernel(plan), plan))
+    defs = [m.match for m in eachmatch(r"^def _logrising\w*\(.*?(?=^\S)"ms, text)]
+    @test any(d -> startswith(d, "def _logrising_product("), defs)
+    @test !any(d -> occursin(r"while_loop|fori_loop|_rk_prefix_fori", d), defs)
 end
 
 # The module does not depend on what the caller imported (snag
@@ -1250,6 +1273,77 @@ end
         r = rk_jax_evaluate(src, "log_density",
                             (u, (d isa NamedTuple ? Tuple(d) : d for d in data)...); prepare = true)
         @test r.value ≈ query(u) rtol = 1e-12
+    end
+end
+
+# A definition that calls a `@kernel` read by a value that reads a parameter
+# splices the kernel's statements into the program, so a statement no side
+# translates (a helper with loops) has a value of its own, which only the
+# definition's value reads. The definition is then the input of
+# `prepare_data`, named in `UNTRANSLATED`, as for a definition calling the
+# helper directly (snag jax-data-only-hs-ce4e43d3: BRM's group-projected HSGP
+# basis, `basis = fit(...)` whose kernel has `group_projection = f(...)`).
+function jax_ppl_spliced_levels(x, labels)
+    d = Dict{Int,Int}()
+    for l in labels
+        get!(d, l, length(d) + 1)
+    end
+    levels = sort!(collect(keys(d)))
+    sums = zeros(length(levels))
+    counts = zeros(length(levels))
+    for i in eachindex(x)
+        k = searchsortedfirst(levels, labels[i])
+        sums[k] += x[i]
+        counts[k] += 1
+    end
+    (; levels, means = sums ./ counts)
+end
+@kernel jax_ppl_spliced_basis(x, labels) = begin
+    scale = sum(x .* x)
+    fit = jax_ppl_spliced_levels(x, labels)
+    return (scale, fit)
+end
+@kernel jax_ppl_spliced_centred(x, labels, basis, b) = begin
+    (scale, fit) = basis
+    centred = ReactiveKernels.plate(1:length(x)) do i
+        return x[i] - fit.means[searchsortedfirst(fit.levels, labels[i])]
+    end
+    value = b .* centred ./ sqrt(scale)
+    return value
+end
+@testset "jax_source(built, plan): a definition calling a kernel with an untranslated statement" begin
+    model = @rkppl begin
+        basis = jax_ppl_spliced_basis(x_fit, g_fit)
+        s ~ Exponential(1.0)
+        b ~ Normal(0, 1)
+        y .~ Normal.(jax_ppl_spliced_centred(x, g, basis, b), s)
+    end
+    plan = model(; x_fit = [0.3, 1.2, -0.5, 2.0, 0.7], g_fit = [1, 2, 1, 3, 2],
+                 x = [0.3, 1.2, -0.5, 2.0, 0.7], g = [1, 2, 1, 3, 2]) |
+           (; y = [0.1, -0.2, 0.3, 0.0, 0.5])
+    # Other fitted levels, and a prediction at fewer rows.
+    other = model(; x_fit = [1.0, -0.4, 0.2, 0.9, 1.5, -1.1, 0.3], g_fit = [4, 1, 4, 2, 1, 2, 7],
+                  x = [0.5, -0.2, 1.1], g = [1, 4, 7]) | (; y = [0.2, 0.1, -0.4])
+    src = jax_source(build_kernel(plan), plan)
+    text = string(src)
+    inputs = first.(src.functions[1].inputs)
+    @test "basis" in inputs && !("fit" in inputs)
+    @test occursin("UNTRANSLATED = {\"basis\": \"the function `jax_ppl_spliced_levels` " *
+                   "has loops or branches", text)
+    # One module serves every binding.
+    @test string(jax_source(build_kernel(other), other)) == text
+    if !rk_jax_available()
+        @test_skip false
+    else
+        for p in (plan, other)
+            b = build_kernel(p)
+            query = prepare_query(b, p, :sampler)
+            u = collect(range(-0.4, 0.6; length = b.layout.total))
+            r = rk_jax_evaluate(src, "log_density", (u, jax_raw_data(p, src)...);
+                                grad = true, prepare = true)
+            @test r.value ≈ query(u) rtol = 1e-12
+            @test r.grad ≈ rk_fd_gradient(query, u) rtol = 1e-6
+        end
     end
 end
 

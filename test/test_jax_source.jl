@@ -1804,6 +1804,47 @@ end
     end
 end
 
+# A data-only statement no side translates (a helper with loops) whose value
+# a definition's value reads is replaced by that definition, an input of
+# `prepare_data` (RKPPL's test_jax_source.jl covers it, snag
+# jax-data-only-hs-ce4e43d3). A kernel's local name can equal a definition's:
+# a value that reads a parameter is no definition's, whatever its name, so
+# the statement's error stays.
+function jax_spliced_levels(x, labels)
+    d = Dict{Int,Int}()
+    for l in labels
+        get!(d, l, length(d) + 1)
+    end
+    levels = sort!(collect(keys(d)))
+    sums = zeros(length(levels))
+    for i in eachindex(x)
+        sums[searchsortedfirst(levels, labels[i])] += x[i]
+    end
+    (; levels, sums)
+end
+@kernel jax_spliced_scaled(theta, x, labels) = begin
+    fit = jax_spliced_levels(x, labels)
+    w = theta .* fit.sums
+    total = sum(w)
+    return total
+end
+@testset "jax_source: a parameter's value is no definition's, whatever its name" begin
+    x = [0.3, 1.2, -0.5, 2.0, 0.7]
+    labels = [1, 2, 1, 3, 2]
+    for definitions in ([:w => :(x .+ 1)], [:u => :(x .+ 1)])
+        err = try
+            jax_source(jax_spliced_scaled; have = (:theta, :x, :labels), want = :total,
+                       data = (; x, labels), types = (; theta = Float64), definitions)
+            nothing
+        catch e
+            e
+        end
+        @test err isa JAXEmissionError
+        @test occursin("the function `jax_spliced_levels` has loops or branches", err.message)
+        @test occursin("`prepare_data` does not compute it on the host either", err.message)
+    end
+end
+
 # A definition's globals resolve in `definitions_module`, by default `Main`: a
 # binder passes the module it evaluates its definitions in, so what it emits
 # does not depend on the caller's imports (snag jax-source-stand-a5129478:

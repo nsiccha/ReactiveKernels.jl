@@ -26,6 +26,8 @@ Direct positional calls over distinct named ports splice the supplied child
 or bind the named Julia function on each build. A child kernel with computed
 arguments, including one inside a plate, is described by its ports alone, so
 each build splices the current child without expanding the program again.
+Each plate's cell is prepared once and reused by later builds while the
+child kernels it calls are unchanged; each build still edits its own copy.
 For a child in a lazy branch and other nested calls, each build expands the
 current program and supplies its operands to reusable assembly instructions.
 A library kernel that the program inlines, such as the normalizer of a
@@ -865,7 +867,7 @@ function _pointwise_container(ex, name)
     return ex.head === :tuple && all(a -> _pointwise_container(a, name), ex.args)
 end
 
-function _pointwise_readonly_use(rhs, name, vector)
+function _pointwise_readonly_use(rhs, name, vector, bound)
     _pointwise_container(rhs, name) && return :borrow
     if Meta.isexpr(rhs, :return, 1) && _pointwise_container(rhs.args[1], name)
         return :value
@@ -880,17 +882,39 @@ function _pointwise_readonly_use(rhs, name, vector)
         args = Meta.isexpr(cell.args[1], :tuple) ? cell.args[1].args : Any[cell.args[1]]
         name in args || _pointwise_occurrences(cell.args[2], name) == 0 || return :sensitive
         return :value
+    elseif vector && _pointwise_broadcast_operand(rhs, name, bound)
+        return :value
     end
     return :sensitive
 end
 
-function _pointwise_readonly_uses(stmts, name, seen = Set{Symbol}(); vector = true)
+# Whether every read of `name` in `ex` is a direct operand of an elementwise
+# broadcast: a dotted call `f.(…)` or operator `a .+ b`, nested only in
+# others (`logistic.(a .+ ranef)`). Julia fuses the nest into one loop over
+# the operands' entries, so a borrowed view is read entry by entry, as an
+# arithmetic plate reads it. Every other operand must be a value of this
+# body (`bound`) or a number: an unknown operand could bring its own
+# broadcast style, which sees the container. Inside an undotted call
+# (`f.(sum(v))`, `exp.(Ref(v))`) the container itself is an argument, and
+# the use stays representation-sensitive.
+function _pointwise_broadcast_operand(ex, name, bound)
+    dotted = _is_dotted_call(ex)
+    dotted || _is_dotted_operator_call(ex) || return false
+    _pointwise_occurrences(ex.args[1], name) == 0 || return false
+    return all(dotted ? ex.args[2].args : ex.args[2:end]) do a
+        a === name || a isa Number || (a isa Symbol && a in bound) ||
+            _pointwise_broadcast_operand(a, name, bound)
+    end
+end
+
+function _pointwise_readonly_uses(stmts, name, bound, seen = Set{Symbol}();
+        vector = true)
     name in seen && return true
     push!(seen, name)
     for st in stmts
         rhs = Meta.isexpr(st, :(=), 2) ? st.args[2] : st
         _pointwise_occurrences(rhs, name) == 0 && continue
-        use = _pointwise_readonly_use(rhs, name, vector)
+        use = _pointwise_readonly_use(rhs, name, vector, bound)
         use === :sensitive && return false
         if use === :borrow && Meta.isexpr(st, :(=), 2)
             # A concrete container annotation is itself a representation boundary.
@@ -898,7 +922,7 @@ function _pointwise_readonly_uses(stmts, name, seen = Set{Symbol}(); vector = tr
             lhs isa Symbol || return false
             # Indexing a tuple that contains the view can expose the array
             # itself; only direct vector aliases yield scalars when indexed.
-            _pointwise_readonly_uses(stmts, lhs, seen;
+            _pointwise_readonly_uses(stmts, lhs, bound, seen;
                 vector = vector && rhs === name) || return false
         end
     end
@@ -1033,7 +1057,7 @@ function _pointwise_arithmetic_plates(plan::StructuralPlan, def::Expr)
         # Read-only queries and any number of value consumers may share a view.
         # A representation-sensitive consumer retains the ordinary copied node;
         # recognized arithmetic still borrows directly from its parent.
-        _pointwise_readonly_uses(stmts, name) || continue
+        _pointwise_readonly_uses(stmts, name, bound_names) || continue
         gather_stmts[name].args[2] = _pointwise_gather_expr(rhs, columns, bound_names)
     end
     _pointwise_column_statements!(stmts, columns)
@@ -1155,7 +1179,18 @@ function _affine_coordinate_view(pred, shape, layout)
     return _parameter_coordinate_view(reads, layout)
 end
 
+# Parameters whose packed coordinates are not their values while a program is
+# generated: the latents a charted program (`chart.jl`) computes from its
+# chart coordinates. A reader of one reads the named value, never a view of
+# its coordinates.
+const _UNVIEWED_COORDINATES_KEY = :_ppl_unviewed_coordinates
+_unviewed_coordinates() = get(task_local_storage(), _UNVIEWED_COORDINATES_KEY, ())::Tuple
+_with_unviewed_coordinates(f, names::Tuple) =
+    task_local_storage(f, _UNVIEWED_COORDINATES_KEY, names)
+
 function _parameter_coordinate_view(reads, layout)
+    unviewed = _unviewed_coordinates()
+    any(r -> first(r) in unviewed, reads) && return nothing
     start = nothing
     stop = nothing
     for (name, width) in reads

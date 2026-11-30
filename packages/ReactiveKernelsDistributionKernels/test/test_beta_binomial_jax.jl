@@ -1,6 +1,6 @@
 using ReactiveKernels, ReactiveKernelsDistributionKernels, Test
 using ReactiveKernels: js_source, js_run
-using ReactiveKernelsDistributionKernels.DistributionKernelSources: beta_binomial
+using ReactiveKernelsDistributionKernels.DistributionKernelSources: beta_binomial, negative_binomial
 import SpecialFunctions
 isdefined(@__MODULE__, :rk_jax_evaluate) ||
     include(joinpath(@__DIR__, "../../../test/jax_python.jl"))
@@ -114,5 +114,33 @@ print('BETA_BINOMIAL_TRACE_OK', inventories)
         @test inactive.grad == [0.0, 0.0]
     else
         @test_skip false # RK_JAX_PYTHON enables execution and gradient parity.
+    end
+end
+
+@kernel _negative_binomial_js_cells(theta::Vector{Float64}, ys::Vector{Int}) = begin
+    terms = plate(ys) do y
+        negative_binomial(theta[1], theta[2]).logpdf(y)
+    end
+    total = sum(terms)
+    return total
+end
+
+@testset "negative_binomial(r, p) JavaScript values" begin
+    have = (:theta, :ys)
+    source = js_source(_negative_binomial_js_cells; have, want = :total)
+    @test occursin("def ", string(jax_source(_negative_binomial_js_cells; have, want = :total)))
+    if ReactiveKernels._js_default_node() !== nothing
+        # The shape term is a rising factorial: products, the two log-gammas
+        # past 64 counts at a small shape, and the differenced Stirling
+        # expansion at r = 1e12.
+        ys = [0, 3, 40, 64, 65, 900]
+        cases = [([2.5, 0.4], Int[]), ([2.5, 0.4], ys), ([1e12, 1e12 / (1e12 + 30.0)], ys)]
+        native = prepare(_negative_binomial_js_cells; have, want = :total)
+        for (args, result) in zip(cases, js_run(source, :kernel, cases))
+            @test result.error === nothing
+            @test result.value ≈ native(args...) rtol = 1e-10 atol = 1e-10
+        end
+    else
+        @test_skip false
     end
 end

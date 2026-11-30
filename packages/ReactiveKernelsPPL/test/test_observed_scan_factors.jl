@@ -143,6 +143,85 @@ footprint(fp, u, args...) = Base.invokelatest(fp, u, args...).unconstrained
     end
 end
 
+# A scan bound read as the length of a gather, data (`length(time)` with
+# `time = time[rows[g]]`) or parameter-dependent (`length(m)` with
+# `m = mu[rows[g]]`), reads the gather's index: a term computes no whole
+# gather of its series, so its cost does not grow with the series, and the
+# parameter-dependent spelling keeps one term per entry (snag
+# per-entry-scan-t-6139072c, todo 0cyznoy).
+@rkppl ar1_length(m, sigma, phi) = begin
+    @scan begin
+        y[1] ~ Normal(m[1], sigma / sqrt(1 - phi^2))
+        for t in 2:length(m)
+            y[t] ~ Normal(m[t] + phi * (y[t - 1] - m[t - 1]), sigma)
+        end
+    end
+    return y
+end
+
+const LENGTH = @rkppl begin
+    phi ~ Uniform(-1, 1)
+    sigma ~ Exponential(1)
+    w[1:nw] .~ Normal.(0, 1)
+    mu = w[pos]
+    @plate for g in eachindex(y)
+        y[g] ~ ar1_length(mu[rows[g]], sigma, phi)
+    end
+end
+
+@testset "a scan bound read as a parameter-dependent length gives one term per entry" begin
+    bound = LENGTH(; nw = S * W, pos = POS, rows = ROWS) | (; y = Y)
+    built = build_kernel(bound)
+    names = string.(coordinate_names(built.layout))
+    f = prepare_cell_factors(built, bound, :y; locality = :error)
+    @test cell_reductions(f) == (:_ppl_group_total,)
+    term = prepare_cell_factor_query(f, 1)
+    outer = prepare_cell_factor_query(f, :outer)
+    cell = prepare_cell_query(built, bound, :y; locality = :error)
+    tfp = ReactiveKernels.partition_footprint_kernel(term.kernel)
+    ofp = ReactiveKernels.partition_footprint_kernel(outer.kernel)
+    u = [0.1 + 0.03i for i in 1:built.layout.total]
+    p = parameters(built, u)
+    for g in 1:S
+        @test reduction_rows(f, 1, g) == 1:N
+        values = [term(u, g, t) for t in 1:N]
+        @test values ≈ entries(Y[g], p.w[POS][ROWS[g]], p.phi, p.sigma) rtol = 1e-12
+        for t in 1:N
+            @test Set(names[footprint(tfp, u, g, t)]) == expected_reads(g, t)
+        end
+        @test isempty(footprint(ofp, u, [sum(values)], g))
+        @test outer(u, [sum(values)], g) ≈ cell(u, g) rtol = 1e-12
+    end
+    # The stated bound is still checked against the observed series.
+    short = LENGTH(; nw = S * W, pos = POS, rows = ROWS) | (; y = [Y[1], Y[2][1:end-1]])
+    @test_throws DimensionMismatch begin
+        b = build_kernel(short)
+        q = prepare_cell_factor_query(prepare_cell_factors(b, short, :y; locality = :error), 1)
+        q([0.1 + 0.03i for i in 1:b.layout.total], 2, 1)
+    end
+end
+
+@testset "a term's cost does not grow with its series ($label)" for (label, model) in
+        (("data bound length(time)", CALL), ("parameter bound length(m)", LENGTH))
+    # The same entry of a series of N and of 4N hours: equal bytes per call.
+    bytes = map((W, 4W)) do weeks
+        n = weeks * H
+        pos = [(g - 1) * weeks + k for g in 1:S for k in repeat(1:weeks; inner = H)]
+        rows = [collect(((g - 1) * n + 1):(g * n)) for g in 1:S]
+        y = [[0.4sin(0.9t + g) + 0.1t for t in 1:n] for g in 1:S]
+        data = (; nw = S * weeks, pos, rows)
+        model === CALL && (data = (; data..., time = Float64.(repeat(1:n, S))))
+        bound = model(; data...) | (; y)
+        built = build_kernel(bound)
+        term = prepare_cell_factor_query(prepare_cell_factors(built, bound, :y; locality = :error), 1)
+        u = [0.1 + 0.003i for i in 1:built.layout.total]
+        call() = term(u, 2, H + 1)
+        call(); call()
+        @allocated call()
+    end
+    @test bytes[1] == bytes[2]
+end
+
 @testset "a top-level observed series' entries read their own steps" begin
     y = Y[1]
     bound = TOP(; nw = W, pos = WEEK) | (; y)
@@ -189,6 +268,76 @@ end
         @test [footprint(tfp, u, i, t) for t in eachindex(expected)] == [[j] for j in vcat(a[i], b[i])]
         @test outer(u, [sum(values)], i) ≈ logpdf(Normal(sum(expected), 1), y[i]) rtol = 1e-12
     end
+end
+
+# BRM's `cdar` state frame: one state per series and week, a matrix parameter
+# read through `vec(eta)[index]`, then gathered to the hours. RKPPL declares
+# `eta` as a reshape of its packed block; a cell read `vec` of it by whole rows,
+# so every term read all W weeks of its series (snag observed-scan-en-20041955).
+@rkppl state_frame(group, step, P, K) = begin
+    scale ~ Exponential(1)
+    eta[1:P, 1:K] .~ Normal.(0, 1)
+    index = group .+ P .* (step .- 1)
+    return scale .* vec(eta)[index]
+end
+
+const STATES = @rkppl begin
+    phi ~ Uniform(-1, 1)
+    sigma ~ Exponential(1)
+    state ~ state_frame(group, step, np, nk)
+    mu = state[pos]
+    @plate for g in eachindex(y)
+        y[g] ~ ar1_gaps(mu[rows[g]], sigma, phi, time[rows[g]])
+    end
+end
+
+@testset "a state read through vec(eta)[index] gives each term its own weeks" begin
+    data = (; group = repeat(1:S; inner = W), step = repeat(1:W; outer = S), np = S, nk = W,
+            pos = POS, rows = ROWS, time = TIME)
+    bound = STATES(; data...) | (; y = Y)
+    built = build_kernel(bound)
+    names = string.(coordinate_names(built.layout))
+    total = built.layout.total
+    point = prepare_query(built, bound, :pointwise)
+    f = prepare_cell_factors(built, bound, :y; locality = :error)
+    @test cell_reductions(f) == (:_ppl_group_total,)
+    term = prepare_cell_factor_query(f, 1)
+    tfp = ReactiveKernels.partition_footprint_kernel(term.kernel)
+    eta = Symbol("state.eta")
+    u = [0.1 + 0.03i for i in 1:total]
+    # BRM's form: the states partitioned per series, local footprints.
+    local_factors = prepare_cell_factors(built, bound, :y; locality = :error,
+        partitioned = (eta => collect(1:S),), u0 = u)
+    lfp = ReactiveKernels.partition_footprint_kernel(
+        prepare_cell_factor_query(local_factors, 1); shared = false)
+    weeks(g, t) = Set(["state.eta.$g.$(WEEK[t])", (t > 1 ? ["state.eta.$g.$(WEEK[t - 1])"] : String[])...])
+    for g in 1:S
+        expected = point(u).y[g]
+        @test [term(u, g, t) for t in 1:N] ≈ expected rtol = 1e-12
+        for t in 1:N
+            @test Set(names[footprint(tfp, u, g, t)]) ==
+                union(Set(["phi", "sigma", "state.scale"]), weeks(g, t))
+            @test with_cell_batch(local_factors, u) do batch
+                Set(names[lfp(batch, g, t).unconstrained])
+            end == weeks(g, t)
+        end
+    end
+    # A term crossing a week reads two states; its gradient against central
+    # differences of the plain model's density.
+    grad = prepare_cell_factor_ad(prepare_ad, f, 1, zeros(total), collect(1:total),
+        DI.AutoEnzyme(; mode = Enzyme.Reverse))
+    g, t = 2, H + 1
+    value, gradient = ad_value_and_gradient(grad, u, u, collect(1:total), g, t)
+    @test value ≈ point(u).y[g][t] rtol = 1e-12
+    h = cbrt(eps(Float64))
+    fd = map(1:total) do i
+        up, dn = copy(u), copy(u)
+        up[i] += h
+        dn[i] -= h
+        (point(up).y[g][t] - point(dn).y[g][t]) / 2h
+    end
+    @test gradient ≈ fd rtol = 1e-6 atol = 1e-8
+    @test all(iszero, gradient[setdiff(1:total, footprint(tfp, u, g, t))])
 end
 
 end # module

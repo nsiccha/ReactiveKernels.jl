@@ -12451,9 +12451,8 @@ function _classify_ref(pname, core::Expr, sign::Int, ctx)
         _is_array_def(core.args[1], ctx) ||
         _is_model_value_def(core.args[1], ctx)) &&
         return _extract_summand(pname, core, sign, ctx)
-    length(core.args) == 2 || _sfail("predictor $pname: factor indexing " *
-                                     "takes `coefficients[group]` exactly, " *
-                                     "got $(repr(core))")
+    length(core.args) == 2 || _gather_grammar_error(pname, core, ctx,
+        "factor indexing takes `coefficients[group]` exactly, got $(repr(core))")
     base, idx = core.args
     # An endpoint (`s[end]`) is one literal position: a value, as in Julia.
     _is_endpoint_position(idx) &&
@@ -12465,8 +12464,8 @@ function _classify_ref(pname, core::Expr, sign::Int, ctx)
     # A literal element (`b[1]`, `x[1]`) is one scalar value, broadcast
     # onto the predictor as Julia does, not a per-level column.
     idx isa Integer && return _extract_summand(pname, core, sign, ctx)
-    base isa Symbol || _sfail("predictor $pname: factor base must be a " *
-                              "bare coefficient vector, got $(repr(base))")
+    base isa Symbol || _gather_grammar_error(pname, core, ctx,
+        "factor base must be a bare coefficient vector, got $(repr(base))")
     # Data read at a parameter's positions (`centers[z]`, `z` an integer
     # parameter) is a value, as in Julia: the index decides the read when
     # the program runs.
@@ -12519,6 +12518,30 @@ function _undeclared_coefficient(name::Symbol, pname::Symbol, alt = nothing)
            "or a declared parameter — declare its prior " *
            "(`$name ~ Normal(0, 1)`" *
            (alt === nothing ? "" : " or `$alt`") * ") or fix the name")
+end
+
+# A gather of a definition that reads names nothing declares
+# (`b = z .* tau[1]; mu = b[g, 1]`) reaches the factor grammar as its
+# inlined value, which that grammar refuses. The undeclared names are the
+# error: name them as strict declarations do, and the grammar only when
+# every name the gather reads is known.
+function _gather_grammar_error(pname, core::Expr, ctx, what::AbstractString)
+    reads = _value_symbols(core)
+    # In the order the author wrote them.
+    unknown = Symbol[]
+    walk(e) = e isa Symbol ? (e in reads && e ∉ unknown && e ∉ ctx.taken &&
+            !isdefined(ctx.mod, e) && push!(unknown, e)) :
+        e isa Expr && foreach(walk, e.args)
+    walk(core)
+    isempty(unknown) && _sfail("predictor $pname: $what")
+    one = length(unknown) == 1
+    names = join(("`$s`" for s in unknown), ", ", " and ")
+    _sfail("predictor $pname reads $names, which " *
+           (one ? "is not a data column, a definition, or a declared parameter" :
+                  "are not data columns, definitions, or declared parameters") *
+           " — declare " * (one ? "its prior" : "a prior for each") *
+           " (`$(first(unknown)) ~ Normal(0, 1)`), define " * (one ? "it" : "them") *
+           ", bind " * (one ? "it" : "them") * " as data, or fix the name")
 end
 
 function _undeclared_vector(name::Symbol, X::Symbol, where::Symbol)

@@ -737,26 +737,94 @@ ReactiveKernels._metadata_function(::typeof(PPLGeneratedModels._ppl_logistic)) =
 _position_metadata(i) = i === :(:) ? _OS.known_info(Colon()) :
     i isa Int ? _OS.known_info(i) : _OS.scalar_info(Int)
 
-# Infer the type of a collected location from its native plate and the
-# types at its input ports. This also works when the iterator is empty.
-# Julia infers the cell body; a gather and a reduction of the same gather
-# can therefore yield different ranks without executing a sampled value.
-function _computed_location_cell_rank(plan::StructuralPlan, r::LikelihoodSpec)
+# The rank of the arrays a dotted cell's response holds per index, inferred
+# from the law arguments the cell reads per index (`plan.cell_broadcasts`):
+# a collected location, scale or shape parameter, a cell local included
+# (the surface collects it into a private plate). Each argument's native
+# plate is inferred from the types at its input ports, so this also works
+# when the iterator is empty, and a gather and a reduction of the same
+# gather yield different ranks without executing a sampled value. The cell
+# broadcasts over all of them, so its entries take the largest rank any is
+# proven to have; `nothing` when none is proven to hold arrays.
+function _computed_cell_rank(plan::StructuralPlan, r::LikelihoodSpec)
     reads = get(plan.cell_broadcasts, r.response, nothing)
     reads === nothing && return nothing
     _is_simplex_family(r.family) && return nothing  # probability vectors are whole law arguments
-    name = _identity_location_value(plan, r.predictor)
-    name in reads || return nothing
+    whole = _whole_cell_arguments(r)
+    rank = nothing
+    for name in reads
+        (name === r.response || name in whole) && continue
+        n = _cell_argument_rank(plan, name)
+        n === nothing || (rank = max(something(rank, n), n))
+    end
+    return rank
+end
+
+# Per-index values a cell's law reads whole, not entry by entry: an ordinal
+# response's thresholds and a mixture's weights.
+function _whole_cell_arguments(r::LikelihoodSpec)
+    whole = Set{Symbol}()
+    r.thresholds === nothing || push!(whole, _threshold_name(r.thresholds))
+    w = r.mixture_weights
+    w isa Symbol && push!(whole, w)
+    (w isa MixtureWeightRows || w isa MixtureWeightValue) && push!(whole, w.name)
+    return whole
+end
+
+# The plate that computes a per-index law argument: its definition, or the
+# one value the predictor a location became adds up: the offset column a
+# cell local's private plate is kept as, a composed plate, or the named
+# definition an identity location reads.
+function _cell_argument_plate(plan::StructuralPlan, name::Symbol, seen = Set{Symbol}())
+    name in seen && return nothing
+    push!(seen, name)
     d = _find_definition(plan, name)
-    _is_plate_column_expr(d.expr) || return nothing
-    names = sort!(collect(_plate_column_reads(d.expr)))
-    types = Any[_OS.type_bound(_value_metadata(plan, n, Set([name]);
-        data_axes = false, symbolic_data = true)) for n in names]
-    p = ReactiveKernels.plan(_plate_column_kernel(d.expr, names))
-    inferred = ReactiveKernels._cell_value_types(p; argument_types = types)
-    T = inferred[ReactiveKernels.canon_id(p.graph, only(p.want).id)]
+    d === nothing || return _is_plate_column_expr(d.expr) ? d.expr : nothing
+    i = findfirst(p -> p.name === name, plan.predictors)
+    i === nothing && return nothing
+    pred = plan.predictors[i]
+    length(pred.terms) == 1 || return nothing
+    term = only(pred.terms)
+    term.kind === OffsetTerm && length(term.columns) == 1 &&
+        return _cell_argument_plate(plan, only(term.columns), seen)
+    term.kind === ComposedTerm || return nothing
+    tree = term.options.tree
+    tree isa Symbol && return _cell_argument_plate(plan, tree, seen)
+    return _is_plate_column_expr(tree) ? tree : nothing
+end
+
+# The array rank of each value a per-index argument's plate collects, or
+# `nothing` when it is not proven to collect arrays.
+function _cell_argument_rank(plan::StructuralPlan, name::Symbol)
+    ex = _cell_argument_plate(plan, name)
+    ex === nothing && return nothing
+    T = _inferred_plate_type(plan, ex, name, Set{Symbol}([name]))
     T !== Union{} && T <: AbstractVector || return nothing
     return _array_type_rank(eltype(T))
+end
+
+# The type Julia infers for the column a native plate collects, from the
+# types at its input ports.
+function _inferred_plate_type(plan::StructuralPlan, ex, name::Symbol, seen::Set{Symbol})
+    names = sort!(collect(_plate_column_reads(ex)))
+    types = Any[_plate_input_type(plan, n, name, seen) for n in names]
+    p = ReactiveKernels.plan(_plate_column_kernel(ex, names))
+    inferred = ReactiveKernels._cell_value_types(p; argument_types = types)
+    return inferred[ReactiveKernels.canon_id(p.graph, only(p.want).id)]
+end
+
+# One input's type. A plate column the binding has no type for (a cell's
+# shared plate, whose column holds one tuple of values per index that each
+# value projects) is inferred from its own plate.
+function _plate_input_type(plan::StructuralPlan, n::Symbol, name::Symbol, seen::Set{Symbol})
+    T = _OS.type_bound(_value_metadata(plan, n, Set([name]);
+        data_axes = false, symbolic_data = true))
+    (isconcretetype(T) || n in seen) && return T
+    d = _find_definition(plan, n)
+    (d !== nothing && _is_plate_column_expr(d.expr)) || return T
+    push!(seen, n)
+    S = _inferred_plate_type(plan, d.expr, n, seen)
+    return S !== Union{} && isconcretetype(S) ? S : T
 end
 
 _array_type_rank(T) = T !== Union{} && T <: AbstractArray ?

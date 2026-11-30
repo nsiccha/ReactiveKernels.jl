@@ -66,12 +66,22 @@ function _observed_scan_values(name::Symbol, value, len)
     return value
 end
 
+# One index's observed array, `name[index]`, as an error message names it. It
+# prints only when a check fails: a cell factor term evaluates the check in
+# every call, and a formatted string there cost an allocation per term.
+struct _ObservedScanCellName{I}
+    name::Symbol
+    index::I
+end
+Base.print(io::IO, n::_ObservedScanCellName) = print(io, n.name, "[", n.index, "]")
+
 # Cell check of one index's observed array; returns the scan's upper bound.
 function _observed_scan_cell_bound(name::Symbol, index, value, hi)
-    _check_observed_scan_entries("$name[$index]", value)
+    label = _ObservedScanCellName(name, index)
+    _check_observed_scan_entries(label, value)
     hi isa Integer || throw(ArgumentError(
-        "the `@scan` upper bound for `$name[$index]` must be an integer; got $(repr(hi))"))
-    length(value) == hi || _observed_scan_length_error("$name[$index]", length(value), hi)
+        "the `@scan` upper bound for `$label` must be an integer; got $(repr(hi))"))
+    length(value) == hi || _observed_scan_length_error(label, length(value), hi)
     return hi
 end
 # An absent observed array (a prediction design) has no entries to check.

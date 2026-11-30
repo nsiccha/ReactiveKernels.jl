@@ -16,7 +16,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.1.434
+## 0.1.440
 
 - When several requested outputs share only supplied inputs, the planner
   searches their independent recipe graphs separately. Preparing a density
@@ -202,6 +202,107 @@ are recorded in the git history only.
   plate reads was stored first: one more pass and one buffer per call. They
   are counted as the shape queries they are, and both shapes of a Beta with a
   logit mean stay entries the plate computes, as in the allocating program.
+
+## 0.1.439
+
+The log rising factorial's product (the beta-binomial, negative binomial and
+Dirichlet-multinomial counts at most 64) runs over a fixed 64 factors, a
+factor at or past the count leaving the product unchanged. A `jax_source`
+module therefore emits it as straight-line arithmetic, without its nested
+`while_loop`s, which under `vmap` ran every row to the largest count of the
+batch (todo `0vemo2h`). Natively the product still stops after the block of
+sixteen factors that holds the count, at the same cost. Values agree with the
+previous product to rounding, at most 6.8e-16 against a BigFloat reference
+over counts 0 to 64. On one CPU core, a 45,000-row synthetic beta-binomial
+gradient took 108 ms instead of 128 ms, and eight chains under `vmap` 0.93 s
+instead of 2.88 s.
+
+## 0.1.438
+
+A `NonAllocatingKernel` differentiated with plain Enzyme gives the derivative
+`prepare_ad` gives, with the kernel passed as `Enzyme.Const(k)` or through
+`AutoEnzyme(; function_annotation = Enzyme.Const)`, in Reverse and Forward
+mode. The kernel keeps the values its steps compute in buffers it owns, and a
+backend that receives it as constant data treats them as holding no
+derivatives: a value computed from an active argument and read back from a
+buffer lost its derivative without an error. A program that keeps a composed
+value two statements read, a matrix product or a plate of array cells gave
+0.0 or a partial derivative (snag plain-enzyme-wit-f04ab36b). A call inside
+differentiation now runs the same program over fresh slots, so each step
+allocates its result there, as `prepare`'s program does, and nothing is
+written into the kernel. Passed unannotated, a kernel that keeps buffers
+raised `EnzymeMutabilityException`, since Enzyme could not prove it readonly;
+it now differentiates unless a bound array of its program reaches a call
+Enzyme cannot prove readonly, such as `gemv!`. The primal call is unchanged:
+`EnzymeCore.within_autodiff()` is `false` outside differentiation.
+`prepare_ad`, whose gradient owns its caches, is still the one that reuses
+buffers.
+
+## 0.1.437
+
+A borrowed position reader (`vectorize(...; reuse = true)`) keeps a design
+argument a shared call reads in its lane buffer again. A call that equal plate
+cells share (one evaluation per distinct argument tuple) and that reads a
+dotted call or a slice of its cell directly, such as `t = column[r]` or
+`t = 2 .* column[r]` before `design(t)`, compares that argument by value alone
+and, for a new design, stores and calls an owned copy of it. Since 0.1.417
+such a value, and every value it was computed from, had an allocation of its
+own in every cell, so equal subjects each paid a gathered row: a read of 256
+subjects of 40 rows at 32 positions whose designs are all equal went from
+151,680 to 3,872 bytes per call, two designs from 152,480 to 5,072, and 256
+distinct designs from 491,136 to 456,080 (one owned copy each). Values are
+unchanged, and so is a call reading a plate, a scan or a value computed from
+such an argument (a view of it): those keep their own allocation as before.
+Owning and scheduled readers and `bound=` have no lane slots and are not
+affected.
+
+## 0.1.436
+
+In a cell factor (`prepare_cell_factors`), `length(x[I])` and `size(x[I])` of
+a gather by an array of integers read `I` instead of the gathered value:
+indexing by an array gives one entry per index. A factor term reads its rows
+of a cell, but a shape read is a whole read, so every term computed the
+cell's whole gather. An observed `@scan` bounded by `length(time)` with
+`time = t[rows[g]]` (BRM's `AR1Normal`) gathered its series' times in every
+term call, 8 bytes per row of the series, so one pass over a cell's terms
+cost O(n²) (snag per-entry-scan-t-6139072c). A bound `length(m)` of a
+parameter-dependent gather `m = mu[rows[g]]` read parameters, so its row
+labels were not data and the sum stayed in the outer factor; it now gives one
+term per entry, each reading its own and its lags' positions (todo `0cyznoy`).
+Values are unchanged. A Boolean mask still gathers: its length is the number
+of `true`s. A shape read made this way checks no index; as wherever a factor
+reads a gather at its rows, the terms that read the gather's entries check
+the indices they read.
+
+## 0.1.435
+
+`jax_source` emits no run-time bounds check for a tuple read at a computed
+index whose range is known while tracing and lies within the tuple, such as
+`t[j]` in `for j in 1:3` or `for j in 1:length(t)`. Where an end of that
+range is a shape (`for j in 1:size(M, 2)`), the check is emitted under a
+condition Python decides when JAX traces the module, so it runs only where
+the range can leave the tuple. Values, gradients and the error a read past
+the tuple raises are unchanged. On a GPU each executed check is a branch
+whose predicate is copied to the host while the device waits, so such a check
+in a loop body cost a transfer at every step of the loop.
+
+## 0.1.434
+
+`jax_source` with `definitions` emits a module when a data-only statement
+that neither `prepare_data` nor the functions translate is read only through
+a definition's value: the definition becomes the `prepare_data` input, named
+with the statement's reason in `UNTRANSLATED`. A definition that calls a
+`@kernel` splices the kernel's statements into the program, so such a
+statement (a helper with loops, `fit = f(x, g)`) had a value of its own, and
+`jax_source` raised `JAXEmissionError … The recipe reads data alone, and
+prepare_data does not compute it on the host either` although the binder
+holds the definition's value. BRM's group-projected HSGP basis
+(`hsgp(...; orthogonal_to = ...)`) has such a statement, its fitted
+projection; its module still stops at a later data-only recipe, a computed
+index into a tuple of differently typed grouping factors. A statement whose
+value also reaches the results another way, or a definition-named value that
+reads a parameter (a kernel's local name can equal a definition's), still
+raises that error (snag jax-data-only-hs-ce4e43d3).
 
 ## 0.1.433
 

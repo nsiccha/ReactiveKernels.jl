@@ -1095,6 +1095,8 @@ function _cell_form(r::Recipe; outlined::Bool = false)
     # operand is read at the columns those rows store.
     r.op isa _CellSparseProduct &&
         return _CellForm(:sparse_product, [:sparse_rows, :sparse_operand], [0, 0], Int[], 2)
+    # `vec(reshape(v, dims...))` of a vector (cell_vec_reshapes.jl): `v`'s rows.
+    r.op === _cell_vec_of_reshape && length(r.inputs) >= 2 && return _cell_vec_reshape_form(r)
     r.source isa Symbol && return _cell_identity_form(r)
     if r.op === Base.:* && length(r.inputs) >= 2
         # A bare exact call `A * B...` keeps Base's `*` itself as its
@@ -3369,6 +3371,8 @@ function _cell_outlined_pushdowns(p::Plan; argument_types = nothing)
     while true
         q, outlined = _cell_outline(p, kept)
         union!(outlined, scalar_outlined)
+        # A `vec` of a vector's reshape, outlined or not, reads the vector.
+        q = _cell_vec_reshapes(q; argument_types, outlined, known)
         blocked = Set{Int}()
         cells = _cell_pushdowns(q; argument_types, outlined, blocked, known)
         cells === nothing && return q, cells

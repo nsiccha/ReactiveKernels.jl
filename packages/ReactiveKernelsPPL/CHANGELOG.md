@@ -16,10 +16,10 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
-## 0.1.281
+## 0.1.285
 
-Requires ReactiveKernels 0.1.434 and ReactiveKernelsDistributionKernels
-0.1.19.
+Requires ReactiveKernels 0.1.440 and ReactiveKernelsDistributionKernels
+0.1.20.
 
 - An inverse link written in a parameter slot reaches the law in the
   coordinate the law declares for it, through one mechanism for every law and
@@ -75,8 +75,6 @@ Requires ReactiveKernels 0.1.434 and ReactiveKernelsDistributionKernels
 - A broadcast regression over a design matrix with a separate intercept,
   `y .~ Normal.(a .+ X * beta, sigma)`, keeps its bound least-squares
   statistics.
-- A negative-binomial response given its shape and probability uses the
-  rising factorial for small counts.
 - A Binomial regression with a logit link emits its summed plate beside the
   whole-vector formula. Binding takes the sum when it weighted that plate by
   row multiplicity and the formula otherwise. One built model serves a
@@ -88,6 +86,90 @@ Requires ReactiveKernels 0.1.434 and ReactiveKernelsDistributionKernels
 - An unweighted `LogNormal` response without censoring or truncation
   evaluates the part of its density that reads only the observations once at
   binding, as the count responses do.
+
+## 0.1.284
+
+`jax_source(built, plan; cells)` emits a module whose log density takes the
+partial centering of selected latents as a runtime argument, so a JAX sampler
+can adapt the centering on the device. `cells` has the grammar of
+`adaptive_centering_problem`: each entry names a whole identity-transformed
+real latent, its `location` and `log_scale` (a `Real` or the name of a scalar
+or latent-shaped graph value) and its authored `target`. The functions take
+`(q, chart, **prepared)`, or `(q, discrete, chart, **prepared)` with integer
+parameters: `q` holds chart coordinates and `chart` is a dict with one value
+per cell (a float, or an array of the latent's shape for one value per
+element), which `jax.jit` traces, so one compile serves every chart value;
+`prepare_data` is unchanged. Per element,
+`m = t·loc + exp(t·ls)·(q − c·loc)·exp(−c·ls)` gives the model coordinate and
+the log density adds `(t − c)·ls`. `to_model` returns the packed model
+coordinates, `from_model` its inverse (when no cell reads another charted
+latent), `endpoints` each cell's location and log-scale at the model point,
+and `CELLS` the cells' names, targets and levels in level order. A cell whose
+endpoints read another selected latent nests at its model value. The chart is
+part of the RK graph, so its endpoints are computed once with the model's own
+terms: on a grouped regression, a chart composed in JAX around the
+model-coordinate module compiled its value and gradient to twice the model's
+matrix products, and the charted module to the model's count
+(`benchmark/jax_chart_sharing.jl`). A `source` field, non-identity
+transforms, an endpoint reading its own latent, cycles between cells and
+`markov_chains` marks are refused, and so is a model whose generated program
+would read a selected latent's packed coordinates directly instead of its model
+value. Without `cells` the module is unchanged
+byte for byte. The guide page "JAX partial centering" gives the re-charting
+recipe.
+
+## 0.1.283
+
+A fully observed `@scan` whose seed or step law has only written numbers
+(`s[1] ~ Normal(0, 1)` with `s` observed) binds again. From 0.1.274 binding
+evaluated that entry's density as a value of the data alone and refused its
+endpoint call (`ContractValidationError: … unsupported call head`). The
+plate's cell now runs as its kernel (probe row A16 of
+`benchmark/near_miss/probe_families.jl`).
+
+A predictor that gathers a definition reading undeclared names
+(`b = z .* tau[1]; mu = b[level, 1]`) is refused naming them: "predictor mu
+reads `z` and `tau`, which are not data columns, definitions, or declared
+parameters", with the declaration to write. It previously said "factor
+indexing takes `coefficients[group]` exactly".
+
+A named column gather read directly by an elementwise broadcast that is not
+arithmetic (`ranef = b[g, 1]; p = logistic.(a .+ ranef)`) borrows a read-only
+view, as the inline `b[g, 1]` does, instead of copying a row vector. Both
+spellings now allocate the same bytes for a value and its gradient. A
+broadcast that also reads a name the body does not bind keeps the copy.
+
+Inside a cell `@scan`, the composed scalar read `mu[rows[g][t]]` gives the
+density and gradient of `mu[rows[g]][t]` and of `m = mu[rows[g]]`, at a cost
+linear in the series length (pinned; it lowers since 0.1.274). Outside a
+`@scan` it stays refused ("cross-index reads need `@scan`").
+
+## 0.1.282
+
+The first binding of a design that omits a dotted `@plate` response
+(`y[i] .~ D.(…)`) reads the response's cell rank off every law argument the
+cell reads per index, a cell local included: a location computed in the cell
+(`loc = 1.0 .+ 0.1 .* conc[rows[i]]`, `conc` from a helper) and a scale
+(`s ./ sqrt.(k[i])`) each make it hold one array per index, as
+`response_cell_ranks = (y = 1,)` does. Before, only a location defined by its
+own `@plate` was read, so such a response bound one value per index, and its
+predictive node held an array per law argument: `prepare_predictive` raised a
+`MethodError`, and a cut vectorized over draws refused the node with
+`position output arrays must have numeric elements`. A reduction of the same
+local (`1.0 + 0.1 * sum(conc[rows[i]])`) still gives one value per index.
+When no argument's rank can be inferred (a helper whose result Julia cannot
+infer) and the laws turn out to hold arrays, the predictive node raises a
+`ContractValidationError` naming the response and `response_cell_ranks`.
+
+## 0.1.281
+
+An observed cell `@scan`'s length check formats the array's name (`y[g]`)
+only when it fails. A cell factor term evaluates the check in every call, and
+the formatted name cost 264 bytes and about 1 µs per term. Requires
+ReactiveKernels 0.1.436, whose cell factors read a scan bound `length(time)`
+or `length(m)` of a gather `m = mu[rows[g]]` from the gather's index: a term's
+cost no longer grows with its series, and the `length(m)` spelling gives one
+term per entry instead of keeping the total in the outer factor.
 
 ## 0.1.280
 

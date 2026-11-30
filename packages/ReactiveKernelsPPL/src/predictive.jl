@@ -183,12 +183,13 @@ function _law_entry(r::LikelihoodSpec, plan::StructuralPlan, rs::Vector{Expr})
     name = _law_name(r.label)
     any(st -> _assigned_name(st) === name, rs) || return nothing
     columns = GlobalRef(@__MODULE__, :_ppl_law_columns)
+    response = QuoteNode(r.response)
     indices = Symbol(:_ppl_range_indices_, r.label)
     if r.range isa Expr && !_cell_broadcast_response(plan, r) &&
             any(st -> _assigned_name(st) === indices, rs)
-        return :((; $columns($name)..., indices = $indices))
+        return :((; $columns($name, $response)..., indices = $indices))
     end
-    return :($columns($name))
+    return :($columns($name, $response))
 end
 
 # The law plate returns one record per cell, `(law = Val{:normal}(), _1 = …,
@@ -200,24 +201,26 @@ end
 # Every column has the law plate's shape. A response holding one array per
 # index concatenates its indices' cells, in index order, and records each
 # index's plate shape as a column of `sizes`. An empty response has no law.
-function _ppl_law_columns(cells::AbstractArray{T}) where {T<:NamedTuple}
-    isconcretetype(T) && return _law_record_columns(cells, T)
+# `response` names the response in errors.
+function _ppl_law_columns(cells::AbstractArray{T}, response::Symbol) where {T<:NamedTuple}
+    isconcretetype(T) && return _law_record_columns(cells, T, response)
     return isempty(cells) ? (law = NamedTuple(),) :
-        _law_record_columns(cells, typeof(first(cells)))
+        _law_record_columns(cells, typeof(first(cells)), response)
 end
-function _ppl_law_columns(groups::AbstractVector{<:AbstractArray{<:NamedTuple,N}}) where {N}
+function _ppl_law_columns(groups::AbstractVector{<:AbstractArray{<:NamedTuple,N}},
+        response::Symbol) where {N}
     sizes = Matrix{Int}(undef, N, length(groups))
     for (i, g) in enumerate(groups)
         sizes[:, i] .= size(g)
     end
     cells = isempty(groups) ? eltype(eltype(groups))[] : reduce(vcat, vec.(groups))
-    return (; _ppl_law_columns(cells)..., sizes)
+    return (; _ppl_law_columns(cells, response)..., sizes)
 end
 # An empty response, or one whose law plate yields no typed cells.
-function _ppl_law_columns(cells::Union{Tuple{},AbstractArray})
+function _ppl_law_columns(cells::Union{Tuple{},AbstractArray}, response::Symbol)
     isempty(cells) || all(isempty, cells) || throw(ContractValidationError(
-        "[query] the observation laws are $(typeof(cells)), not records of " *
-        "law arguments"))
+        "[query] the observation laws of `$response` are $(typeof(cells)), not " *
+        "records of law arguments"))
     return (law = NamedTuple(),)
 end
 
@@ -226,13 +229,27 @@ _law_column(cells, ::Val{field}) where {field} = map(c -> getfield(c, field), ce
 _tagged_columns_expr(::Type{Val{name}}, fields::Tuple) where {name} =
     :(NamedTuple{($(QuoteNode(name)),)}((NamedTuple{$fields}(($((
         :(_law_column(cells, Val($(QuoteNode(f))))) for f in fields)...),)),)))
+# A law argument that holds an array per cell: the cell broadcasts its law
+# over an array per index, but the binding observes one value per index
+# because it could not prove the cell's rank (an opaque location; see
+# `_computed_cell_rank`). Its laws have no one-number-per-argument layout.
+_ppl_law_array_cells(response::Symbol, fields) = throw(ContractValidationError(
+    "[query] the observation cells of `$response` broadcast their law over an " *
+    "array per index (law arguments $(join(fields, ", ")) hold arrays), but its " *
+    "binding observes one value per index: the binding could not prove the " *
+    "cells' rank from the model. Declare it when binding the design: " *
+    "`bind_data(plan, design; response_cell_ranks = ($response = 1,))` for a " *
+    "vector per index, `2` for a matrix"))
 # `_law_statement` writes a cell as the law, its arguments, then `evidence`
 # and the bounds. The field names are the cell type's, so the columns'
 # layout is known when this compiles and the node stays concretely typed.
 @generated function _law_record_columns(cells::AbstractArray,
-        ::Type{NamedTuple{K,V}}) where {K,V}
+        ::Type{NamedTuple{K,V}}, response::Symbol) where {K,V}
     i = findfirst(==(:evidence), K)
     args, bounds = i === nothing ? (K[2:end], ()) : (K[2:i-1], K[i+1:end])
+    arrays = Tuple(f for (f, T) in zip(K, V.parameters)
+        if f in args && T <: AbstractArray)
+    isempty(arrays) || return :(_ppl_law_array_cells(response, $arrays))
     entry = :(law = $(_tagged_columns_expr(V.parameters[1], args)))
     i === nothing && return :(($entry,))
     return :(($entry, evidence = $(_tagged_columns_expr(V.parameters[i], bounds))))

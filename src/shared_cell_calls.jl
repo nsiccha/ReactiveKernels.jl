@@ -29,7 +29,9 @@
 # object says the values are equal, but different objects do not
 # say they differ. Each subject's rows of a data column are different indices, so
 # the column's values gathered for equal subjects are equal values in fresh objects,
-# and a call reading them shares only by value.
+# and a call reading them shares only by value. A borrowed reader gathers them
+# into one lane buffer instead, which the call compares by value alone and never
+# keeps (`_shared_borrowed_step`, below).
 #
 # Which arguments can skip the comparison by value: a closure or `Ref` operand and
 # a value of the closures alone are one object in every cell. A value equal cells
@@ -164,6 +166,85 @@ end
 # its own evaluation.
 @inline _shared_table(table, ::Type, ::Type, ::Type) = nothing
 
+# Borrowed arguments. In a position residual a cell's dotted call or slice fills
+# a lane slot (`_lower_authored_plate_loop_native!`, `_plate_nested_native!`):
+# one buffer, rewritten by every cell. A shared call that reads such a value
+# directly (`Borrowed[i]`, `_shared_borrowed_inputs`) cannot key it by identity,
+# which is the same in every cell, nor keep it, which the next cell rewrites
+# (snag position-shared-4771ab38). It compares it by value alone and, for a new
+# design, keys and calls an owned copy, so the buffer stays in its slot while
+# equal cells still share one evaluation.
+
+# A key with its content hash: a lookup hashes the arguments once, and the
+# owned copy it stores reuses that hash.
+struct _HashedKey{K}
+    key::K
+    hash::UInt
+end
+Base.hash(k::_HashedKey, h::UInt) = hash(k.hash, h)
+Base.isequal(a::_HashedKey, b::_HashedKey) = a.hash === b.hash && isequal(a.key, b.key)
+
+# One shared call's results by its arguments' values alone (`_shared_borrowed_step`).
+struct _SharedValueTable{K,T}
+    values::Dict{_HashedKey{K},T}
+end
+struct _SharedMiss end
+
+# An owned copy of a borrowed argument, of the same type: a dense array of plain
+# values copies its elements; anything else may hold rewritten storage deeper
+# down (a slice of a plate whose cells are arrays), so it is copied whole.
+@inline _shared_own(x::Array{T}) where {T} = isbitstype(T) ? copy(x) : deepcopy(x)
+@inline _shared_own(x) = isbits(x) ? x : deepcopy(x)
+@generated function _shared_owned(::Val{B}, args::Tuple) where {B}
+    Expr(:tuple, (B[i] ? :(_shared_own(getfield(args, $i))) : :(getfield(args, $i))
+                  for i in 1:fieldcount(args))...)
+end
+@generated _shared_by_value_or(::Val{V}, ::Val{B}) where {V,B} = :(Val($(map(|, V, B))))
+
+@inline _shared_value_table(::Nothing, ::Type{K}, ::Type{T}) where {K,T} =
+    _SharedValueTable{K,T}(Dict{_HashedKey{K},T}())
+@inline _shared_value_table(table::_SharedValueTable{K,T}, ::Type{K}, ::Type{T}) where {K,T} = table
+@inline _shared_value_table(table, ::Type, ::Type) = nothing
+
+# The result for `args` (`key` their key by value), computed from an owned copy
+# of the borrowed ones by the first cell with equal arguments. While the table
+# holds one value its key is compared directly, unhashed (`_shared_result`).
+@inline function _shared_value_result(f::F, table::_SharedValueTable{K,T}, key::K,
+                                      ::Val{W}, ::Val{B}, args::Tuple) where {F,K,T,W,B}
+    values = table.values
+    if length(values) == 1
+        entry = first(values)
+        isequal(first(entry).key, key) && return last(entry)
+    end
+    hashed = _HashedKey{K}(key, hash(key))
+    found = get(values, hashed, _SharedMiss())
+    found isa _SharedMiss || return found
+    owned = _shared_owned(Val(B), args)
+    value = f(owned...)
+    values[_HashedKey{K}(_shared_key(Val(W), owned)::K, hashed.hash)] = value
+    value
+end
+
+# One cell's evaluation of shared call `c` whose arguments `Borrowed[i]` are
+# borrowed, with the plate loop's table for it, as `_shared_step`. Lane slots
+# exist only in a position residual, which is never differentiated, so under
+# automatic differentiation the call runs as `_shared_step` runs it.
+@inline function _shared_borrowed_step(table, c::_SharedCall{V}, ::Val{B},
+                                       args::Vararg{Any,N}) where {V,B,N}
+    EnzymeCore.within_autodiff() && return (table, c.f(args...))
+    by_value = _shared_by_value_or(Val(V), Val(B))
+    # Only borrowed numbers: nothing to own, and cheaper to compute than to key.
+    _shared_worthwhile(by_value, args) || return (table, c.f(args...))
+    key = _shared_key(by_value, args)
+    R = _promote_op(c.f, map(typeof, args)...)
+    T = isconcretetype(R) ? R : Any
+    shared = _shared_value_table(table, typeof(key), T)
+    shared === nothing && return (table, c.f(_shared_owned(Val(B), args)...))
+    (shared, _shared_value_result(c.f, shared, key, by_value, Val(B), args)::T)
+end
+@inline _shared_borrowed_step(table, f, ::Val, args::Vararg{Any,N}) where {N} =
+    (table, f(args...))
+
 # A scheduled prefix shares one table across its chunks, for this call only.
 # Reserve a key under the lock, then evaluate outside it: distinct expensive
 # calls run concurrently, while equal cells wait for the same result. Failed
@@ -204,6 +285,10 @@ _SharedPending{T}() where {T} = _SharedPending{T}(Base.Event(), nothing, nothing
     pending.error === nothing || throw(something(pending.error))
     (slot, something(pending.value)::T)
 end
+# A scheduled prefix has no lane slots; owned copies keep it correct regardless.
+@inline _shared_borrowed_step(slot::_ConcurrentSharedTable, c::_SharedCall, ::Val{B},
+                              args::Vararg{Any,N}) where {B,N} =
+    _shared_step(slot, c, _shared_owned(Val(B), args)...)
 
 function _shared_reserve!(slot::_ConcurrentSharedTable, objects::O, key::K,
                           ::Type{T}) where {O,K,T}
@@ -241,6 +326,18 @@ function _concurrent_shared_table(slot::_ConcurrentSharedTable, ::Type{O}, ::Typ
     current isa _SharedTable{O,K,P} ? current : nothing
 end
 
+# The step of a shared call `operation` of `args` with table `table`, in a
+# plate loop's body: it returns the table and the cell's value. `borrowed`
+# marks the arguments it borrows, or is `nothing` when none is.
+function _shared_step_expr(table::Symbol, operation, args, borrowed::Union{Nothing,Vector{Bool}})
+    borrowed === nothing &&
+        return Expr(:call, GlobalRef(@__MODULE__, :_shared_step), table, operation, args...)
+    length(borrowed) == length(args) || throw(ArgumentError(
+        "a shared call borrows $(length(borrowed)) arguments of $(length(args))"))
+    Expr(:call, GlobalRef(@__MODULE__, :_shared_borrowed_step), table, operation,
+         Expr(:call, GlobalRef(Base, :Val), Expr(:tuple, borrowed...)), args...)
+end
+
 # The parameter of a cell lowering that holds recipe `id`'s table, or `nothing`
 # when the lowering is not embedded in a plate loop that carries one.
 function _shared_table_param(shares::Vector{Pair{Int,Symbol}}, id::Int)
@@ -248,7 +345,7 @@ function _shared_table_param(shares::Vector{Pair{Int,Symbol}}, id::Int)
     index === nothing ? nothing : last(shares[index])
 end
 
-# The values of cell plan `p` that one of its shared calls reads, directly or
+# The values of cell plan `p` that one of its shared calls keeps, directly or
 # through other values the cell computes. A shared call's table keeps its
 # arguments, and its results, until the plate returns, and a later cell is
 # compared with them, by identity first. So none of these values may live in
@@ -258,17 +355,31 @@ end
 # these values no lane slot (`_lower_authored_plate_loop_native!`,
 # `_plate_nested_native!`), so each cell allocates its own. A value reaches a
 # rewritten buffer only through the values it was computed from, hence the
-# closure over the cell's recipes; they need not be listed in dependency order.
-function _shared_keyed_values(p::Plan)
+# closure over the cell's other recipes; they need not be listed in dependency
+# order. A shared call's result holds only what its table keeps, so the
+# closure stops there.
+#
+# An argument the call borrows (`_shared_borrowed_input`) is not kept: it may
+# stay in its slot, and so may what it is computed from. `fixed` holds values
+# that get no slot whatever the call does (the cell's inputs, and its result
+# where the plate stores it by reference), which therefore cannot be borrowed.
+function _shared_keyed_values(p::Plan; borrow::Bool = false, fixed = ())
     g = p.graph
     keyed = Set{ValueId}()
     any(r -> r.op isa _SharedCall, p.recipes) || return keyed
+    for r in p.recipes
+        r.op isa _SharedCall || continue
+        for i in eachindex(r.inputs)
+            borrow && _shared_borrowed_input(p, r, i, fixed) && continue
+            push!(keyed, canon_id(g, r.inputs[i].id))
+        end
+    end
     grew = true
     while grew
         grew = false
         for r in p.recipes
-            r.op isa _SharedCall ||
-                any(v -> canon_id(g, v.id) in keyed, r.outputs) || continue
+            r.op isa _SharedCall && continue
+            any(v -> canon_id(g, v.id) in keyed, r.outputs) || continue
             for v in r.inputs
                 cid = canon_id(g, v.id)
                 cid in keyed && continue
@@ -278,6 +389,29 @@ function _shared_keyed_values(p::Plan)
         end
     end
     keyed
+end
+
+# Whether shared call `r` of cell plan `p` may borrow its argument `i`: one it
+# compares by value, varying across cells, that a dotted call or a slice of the
+# cell produces (`_lane_source_eligible`), the values whose lane slot holds one
+# dense array. A plate's or scan's value keeps the rule above: its cells may
+# live in per-cell tables (`_lane_cell_take!`) that the next outer cell refills,
+# which an owned copy would have to copy whole.
+function _shared_borrowed_input(p::Plan, r::Recipe, i::Int, fixed = ())
+    _shared_call_by_value(r.op)[i] || return false
+    cid = canon_id(p.graph, r.inputs[i].id)
+    cid in fixed && return false
+    producer = get(p.producer, cid, nothing)
+    producer isa Recipe && length(producer.outputs) == 1 && _lane_source_eligible(producer)
+end
+_shared_call_by_value(::_SharedCall{V}) where {V} = V
+
+# Which arguments of shared call `r` of cell plan `p` are borrowed, given the
+# values the cell's shared calls keep (`keyed`): `nothing` when none is.
+function _shared_borrowed_inputs(p::Plan, r::Recipe, keyed::Set{ValueId}, fixed = ())
+    borrowed = Bool[_shared_borrowed_input(p, r, i, fixed) &&
+                    !(canon_id(p.graph, r.inputs[i].id) in keyed) for i in eachindex(r.inputs)]
+    any(borrowed) ? borrowed : nothing
 end
 
 # Whether recipe `q` is the property read `x.name` of one value.

@@ -1,8 +1,8 @@
 # Changelog
 
-## 0.1.19
+## 0.1.20
 
-Requires ReactiveKernels 0.1.434.
+Requires ReactiveKernels 0.1.440.
 
 - More laws take a parameter in link space, each as a recipe from a named
   port that `ReactiveKernels.kernel_input_port` finds: `gamma` gains `log_mu`
@@ -51,14 +51,29 @@ Requires ReactiveKernels 0.1.434.
   `poisson`, `binomial` and `negative_binomial2` derive both from their
   authored `logpdf` with `ReactiveKernels.@additive_endpoints` instead of
   writing them beside it.
-- The beta-binomial and negative-binomial laws use the shared rising
-  factorial, which stays accurate for long counts and large shapes.
-  `beta_binomial` given `logit_mu` and `precision` is the same three rising
+- `beta_binomial` given `logit_mu` and `precision` is the same three rising
   factorials at every trial count and precision as given its shapes
   (0.1.18), from shapes of the smallest normal number on.
-  `negative_binomial` given `log_r` shifts the shape by one only where the
+  `negative_binomial` given `log_r` takes the rising factorial of its shape
+  as it does given `r` (0.1.19). It shifts the shape by one only where the
   shape is below the smallest normal number, so an ordinary shape costs the
   two log-gammas of a long count and no more.
+
+## 0.1.19
+
+- `negative_binomial(r, p)` and `dirichlet_multinomial(n, alpha)` keep their
+  shape and concentration terms at a large shape. Both wrote the log rising
+  factorial as the difference `loggamma(y + a) - loggamma(a)`, which loses
+  its increment once `a` is large (absolute error about `eps * a * log a`):
+  `negative_binomial` was 1e-3 off at `r = 1e12` and 4 nats off at
+  `r = 1e15`, where the reverse pass also rounded the shape's slope to 0, and
+  `dirichlet_multinomial` was 73 nats off at a total concentration of 1e16,
+  with a positive log density. `negative_binomial` now calls `logrising`, as
+  `negative_binomial2` does, and tends to the Poisson. `dirichlet_multinomial`
+  takes `logrising` for its shared term, and for every cell once any
+  concentration reaches 256; while all are below 256 its cells keep the
+  difference with the retained `loggamma(alpha)`, which is accurate there. It
+  tends to the multinomial.
 
 ## 0.1.18
 

@@ -4259,16 +4259,18 @@ end
 function _lower_plate_recipe_native!(body, recipe, args, out, operation, slots;
                                      recycled = nothing, slot_inlines::Bool = false,
                                      shared::Union{Nothing,Symbol} = nothing,
+                                     borrowed::Union{Nothing,Vector{Bool}} = nothing,
                                      readonly_slice::Bool = false)
     # A slice whose readers only read it (`_readonly_cell_slices`). A position
     # residual keeps its lane slot.
     readonly_slice && shared === nothing && recycled === nothing &&
         return _readonly_slice_statements!(body, recipe, args, out)
     # A shared call with the cell loop's table for it (`shared`): the step
-    # returns the table and the cell's value.
+    # returns the table and the cell's value. `borrowed` marks the arguments
+    # it borrows (`_shared_borrowed_inputs`).
     if shared !== nothing
         push!(body.args, Expr(:(=), Expr(:tuple, shared, out),
-            Expr(:call, GlobalRef(@__MODULE__, :_shared_step), shared, operation, args...)))
+            _shared_step_expr(shared, operation, args, borrowed)))
         return body
     end
     if recipe.op isa _AuthoredScanOp
@@ -4469,14 +4471,16 @@ function _plate_nested_native!(runtime_ops, runtime_recipes, kernel, input_types
     if cell_slots !== nothing
         excluded = Set(canon_id(scalar.graph, v.id) for v in
                        (result_slot ? scalar.have : vcat(scalar.want, scalar.have)))
-        # What a shared call reads stays in its table for the whole plate, so
+        # What a shared call keeps stays in its table for the whole plate, so
         # it keeps its own allocation (`_shared_keyed_values`). A plate inside
         # the cell whose cells such a call reads keeps no per-cell table
         # either: a table's buffers are refilled when the next outer cell runs
         # that plate, while the stored cells are still a key. Without tables a
         # stored cell takes the buffer it holds out of its slot
-        # (`_lane_release!`).
-        keyed = _shared_keyed_values(scalar)
+        # (`_lane_release!`). An argument the call borrows keeps its slot:
+        # every borrowable argument outside `excluded` gets one below, and the
+        # call borrows exactly the arguments that have one (`_lower_with_ops`).
+        keyed = _shared_keyed_values(scalar; borrow = true, fixed = excluded)
         union!(excluded, keyed)
         any(r -> r.op isa _AuthoredPlateOp &&
                  any(v -> canon_id(scalar.graph, v.id) in keyed, r.outputs),
@@ -4954,12 +4958,21 @@ Base.@nospecializeinfer function _lower_authored_plate_loop_native!(
         reduction === nothing && cells && pointwise_lhs !== nothing &&
         total_lhs === nothing && cell_slots === nothing && !into && recycled === nothing
     slotted = Pair{Int,Symbol}[]
+    # The arguments each shared call borrows (shared_cell_calls.jl), by recipe id.
+    borrowed_inputs = Dict{Int,Vector{Bool}}()
     if cell_slots !== nothing
         emitted = Set(i for (_, indices) in groups for i in indices)
         excluded = Set(canon_id(inner.graph, v.id) for v in inner.have)
-        # What a shared call reads stays in its table for the whole plate, so
-        # it keeps its own allocation (`_shared_keyed_values`).
-        union!(excluded, _shared_keyed_values(inner))
+        # What a shared call keeps stays in its table for the whole plate, so
+        # it keeps its own allocation (`_shared_keyed_values`). What it
+        # borrows may keep a slot, and the call then keys an owned copy of it.
+        keyed = _shared_keyed_values(inner; borrow = true)
+        union!(excluded, keyed)
+        for r in inner.recipes
+            r.op isa _SharedCall || continue
+            borrowed = _shared_borrowed_inputs(inner, r, keyed)
+            borrowed === nothing || (borrowed_inputs[r.id] = borrowed)
+        end
         result_ids = Set(canon_id(inner.graph, v.id) for v in inner.want)
         for i in _lane_slot_recipes(inner, excluded)
             i in emitted && !haskey(lane_arms, i) && !(i in sliced_scans) &&
@@ -5017,6 +5030,7 @@ Base.@nospecializeinfer function _lower_authored_plate_loop_native!(
             get(getfield(c, :scan_offsets), recipe_index, nothing); recycled = slot_of(recipe_index),
             slot_inlines = _inline_sources_enabled(),
             shared = looped ? get(shares, inner.recipes[recipe_index].id, nothing) : nothing,
+            borrowed = get(borrowed_inputs, inner.recipes[recipe_index].id, nothing),
             readonly_slice = inner.recipes[recipe_index].id in getfield(c, :readonly_slices))
         scan_index, demand = getfield(c, :slices)[recipe_index]
         scan_recipe = inner.recipes[scan_index]
@@ -7375,12 +7389,14 @@ function _lower_with_ops_collecting(p::Plan;
                 push!(body.args, Expr(:(=), lhs, Expr(:ref, _CONSTANTS_ARG, length(runtime_ops))))
                 continue
             end
-            # A shared call with its plate loop's table (`shares`).
+            # A shared call with its plate loop's table (`shares`). It borrows
+            # the arguments that keep a lane slot (`_plate_nested_native!`).
             share = r.op isa _SharedCall ? _shared_table_param(shares, r.id) : nothing
             if share !== nothing
+                borrowed = Bool[recycled(canon_id(g, v.id)) !== nothing for v in r.inputs]
                 push!(body.args, Expr(:(=), Expr(:tuple, share, lhs),
-                    Expr(:call, GlobalRef(@__MODULE__, :_shared_step), share,
-                         Expr(:ref, _CALLABLES_ARG, length(runtime_ops)), callargs...)))
+                    _shared_step_expr(share, Expr(:ref, _CALLABLES_ARG, length(runtime_ops)),
+                                      callargs, any(borrowed) ? borrowed : nothing)))
                 continue
             end
             # A recycled dotted-call or slice result fills its lane buffer
@@ -10500,11 +10516,69 @@ NonAllocatingKernel{S}(f::F, constants::K, callables::O, caches::C, cache_apply:
 # wrapper, whose own splat allocates per call past 32 HAVE ports
 # (`_native_body_call_expr`). Keep the public call nongenerated so reflection
 # over it continues to accept abstract argument types.
+#
+# A differentiated call runs the same body over fresh slots
+# (`_nonalloc_differentiated_tables`). The kernel's own slots hold the buffers
+# its steps fill, and a backend that receives the kernel as constant data
+# (`Enzyme.Const(k)`) treats memory reachable from it as holding no
+# derivatives: a value computed from an active argument and read back from a
+# slot lost its derivative, with no error (snag plain-enzyme-wit-f04ab36b).
+# Unannotated, Enzyme could not prove the kernel readonly. Fresh slots are
+# allocated inside the differentiated call, so the backend shadows them, and
+# nothing is written into the kernel. Every step then allocates its result
+# there, as `prepare`'s program does; `prepare_ad` is the gradient that reuses
+# buffers, and it enters the body through `_ADNonAllocatingKernelCall`, never
+# through this call.
+# `within_autodiff()` is the constant `false` outside differentiation and
+# Enzyme's interpreter folds it to `true` inside, so the primal call is
+# unchanged.
 @generated function _nonallocating_call(
         k::NonAllocatingKernel{F}, args::A, ::Val{N}) where {F,A<:Tuple,N}
     positional = Any[:(getfield(args, $index)) for index in 1:N]
-    _native_body_call_expr(F, :(k.f), Any[:(k.tables), positional...])
+    primal = _native_body_call_expr(F, :(k.f), Any[:(k.tables), positional...])
+    differentiated = _differentiated_body_call_expr(F, :(k.f),
+        Any[:($(GlobalRef(@__MODULE__, :_nonalloc_differentiated_tables))(k)), positional...])
+    :($(GlobalRef(EnzymeCore, :within_autodiff))() ? $differentiated : $primal)
 end
+
+# The tables a differentiated call reads: the kernel's constants, callables and
+# driver, and a fresh slot for each of its slots. The body reads them by field
+# name, as it reads `_NonallocTables`. An immutable record, so after inlining
+# the backend sees each field on its own and no constant value is stored into
+# memory it shadows.
+struct _NonallocFreshTables{K,O,C,A}
+    constants::K
+    callables::O
+    caches::C
+    cache_apply::A
+end
+
+@inline _nonalloc_differentiated_tables(k::NonAllocatingKernel) =
+    _NonallocFreshTables(getfield(k, :constants), getfield(k, :callables),
+        _nonalloc_fresh_caches(getfield(k, :caches)), getfield(k, :cache_apply))
+
+# One fresh slot per slot, unrolled: `map` over a tuple of more than 32 slots
+# would build it through a `Vector{Any}`.
+@generated _nonalloc_fresh_caches(caches::C) where {C<:Tuple} =
+    Expr(:tuple, (:(_nonalloc_fresh_slot(getfield(caches, $i))) for i in 1:fieldcount(C))...)
+
+# A slot as preparation leaves it. Every slot whose type admits `nothing`
+# starts there, and each step that finds `nothing` allocates its result and
+# keeps it (`cache_apply`, `_lane_acquire`, `_array_header!`). A step without a
+# slot keeps none.
+@inline _nonalloc_fresh_slot(::Nothing) = nothing
+_nonalloc_fresh_slot(slot) = _nonalloc_no_fresh_slot(slot)
+@inline _nonalloc_fresh_slot(slot::Base.RefValue{T}) where {T} =
+    Nothing <: T ? Base.RefValue{T}(nothing) : _nonalloc_fresh_seeded_slot(slot)
+# A slot preparation seeds with a value of its own is fresh only by a method for
+# its kind; the MutatingFunctions extension's nested plate slot has one. Any
+# other kind refuses, rather than give the backend the kernel's own storage.
+_nonalloc_fresh_seeded_slot(slot) = _nonalloc_no_fresh_slot(slot)
+@noinline _nonalloc_no_fresh_slot(slot) = throw(ArgumentError(
+    "a NonAllocatingKernel called inside automatic differentiation runs over " *
+    "fresh cache slots, and it has no fresh form for a slot of type " *
+    "$(typeof(slot)). Differentiate it through `prepare_ad`, whose gradient " *
+    "owns its caches"))
 
 @inline function (k::NonAllocatingKernel{F,K,O,C,A,IN,OUT,S})(
         args::Vararg{Any,N}) where {F,K,O,C,A,IN,OUT,S,N}
