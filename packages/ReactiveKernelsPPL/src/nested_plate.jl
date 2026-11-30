@@ -75,10 +75,17 @@ function _expand_nested_cells!(cells, nested, loop, outer, data, taken)
                 lhs.args[1].args[1] in data) || _sfail(
                     "nested plate draw $(repr(lhs)) has no packed parameter layout")
             group = lhs.args[1]
-            (domain == Expr(:call, :eachindex, group) ||
-                domain == Expr(:call, :axes, group, 1)) || _sfail(
-                    "nested observation `$lhs` needs a plate covering the subject axis " *
-                    "of `$group`; scoring selected subjects of this response is not implemented")
+            # The whole subject axis can retain its existing response column.
+            # Any other iterator selects the response in precisely the same
+            # order as its argument columns, including repetitions and an
+            # empty domain. Observing the original group here would broadcast
+            # a singleton selected law onto subjects the author never read.
+            if domain != Expr(:call, :eachindex, group) &&
+                    domain != Expr(:call, :axes, group, 1)
+                selected = _cell_scan_fresh!(taken, Symbol(group.args[1], :_selected))
+                group = Expr(:ref, selected, outer)
+                push!(cells, Expr(:(=), group, column(lhs)))
+            end
             response = group.args[1]
             arg(value) = begin
                 value isa Union{Number,QuoteNode,GlobalRef} && return value
@@ -103,7 +110,7 @@ function _expand_nested_cells!(cells, nested, loop, outer, data, taken)
             elseif Meta.isexpr(lifted, :call)
                 lifted = Expr(:., lifted.args[1], Expr(:tuple, lifted.args[2:end]...))
             end
-            push!(cells, Expr(:call, :.~, lhs.args[1], lifted))
+            push!(cells, Expr(:call, :.~, group, lifted))
         else
             _sfail("unsupported nested plate statement $(repr(st))")
         end

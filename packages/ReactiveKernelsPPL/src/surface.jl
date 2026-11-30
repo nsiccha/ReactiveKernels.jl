@@ -5343,7 +5343,17 @@ function _desugar_selected_plate(cells, ivar, rkind, line, data, plate_defs; mod
         (_is_sample(c) || _is_broadcast_sample(c)) ||
             _sfail("cells hold `~` observations and `=` assignments only")
         lhs = c.args[2]
-        latent = Meta.isexpr(lhs, :ref, 2) && lhs.args[1] ∉ data
+        # A data-only indexed local can itself be the observed value. Its
+        # column is packed in this iterator's order, so later observation
+        # reads use positions, while its arguments are still evaluated at the
+        # authored indices. Sampled local definitions keep their prior/factor
+        # role. Use the cell's scoped read analysis (including nested lambdas)
+        # rather than treating a nested plate's binder as an input name.
+        observed_local = _is_broadcast_sample(c) && Meta.isexpr(lhs, :ref, 2) &&
+            lhs.args[1] in indexedlocals && lhs.args[2] === ivar &&
+            issubset(first(_cell_value_reads(lhs.args[1], locals, ivar)), data)
+        observation_data = observed_local ? union(data, (lhs.args[1],)) : data
+        latent = Meta.isexpr(lhs, :ref, 2) && lhs.args[1] ∉ observation_data
         lnames = Set(first.(locals))
         external = _external_rhs(c.args[3])
         function arg(ex; object=false, link_family=nothing)
@@ -5356,7 +5366,7 @@ function _desugar_selected_plate(cells, ivar, rkind, line, data, plate_defs; mod
             # An external constructor's indexed argument follows the authored
             # iterator. Retain its read in the cell, including bounds checks;
             # stripping it to a column would broadcast a singleton instead.
-            !external && Meta.isexpr(ex, :ref, 2) && ex.args[2] === ivar &&
+            !external && !observed_local && Meta.isexpr(ex, :ref, 2) && ex.args[2] === ivar &&
                 ex.args[1] isa Symbol && ex.args[1] ∉ lnames && return ex
             # Preserve the link around its selected argument. The latter
             # still reads precisely this row and keeps its missing-data guard.
@@ -5412,11 +5422,12 @@ function _desugar_selected_plate(cells, ivar, rkind, line, data, plate_defs; mod
         # response holds one array per index, each of these supplies that
         # index's value and every other operand is shared by all indices.
         if _is_broadcast_sample(c) && Meta.isexpr(lhs, :ref, 2) &&
-                lhs.args[1] isa Symbol && lhs.args[1] in data && lhs.args[2] === ivar
+                lhs.args[1] isa Symbol && lhs.args[1] in observation_data && lhs.args[2] === ivar
             broadcasts[lhs.args[1]] = sort!(collect(_cell_index_reads(obj, ivar)))
         end
+        response_range = observed_local ? (:eachindex, lhs.args[1]) : rkind
         append!(out, _desugar_cell_sample(Expr(:call, c.args[1], c.args[2], obj),
-            ivar, rkind, line, data, plate_defs, ctx, params, pidx))
+            ivar, response_range, line, observation_data, plate_defs, ctx, params, pidx))
     end
     _emit_cell_values!(out, values, plate_defs)
     return out, ctx, params
