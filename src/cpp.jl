@@ -838,7 +838,18 @@ function _cpp_plan_call(ctx, plan, args)
     _CppValue(_cpp_wrap(ctx, child.lines, result.T; owned = result.owned), result.T, result.owned)
 end
 
-_cpp_runtime() = raw"""
+_cpp_inline_hint() = raw"""
+#ifndef REACTIVEKERNELS_CPP_INLINE_HINT_HPP
+#define REACTIVEKERNELS_CPP_INLINE_HINT_HPP
+#if defined(__GNUC__) || defined(__clang__)
+#define RK_CPP_INLINE_LAMBDA __attribute__((always_inline))
+#else
+#define RK_CPP_INLINE_LAMBDA
+#endif
+#endif
+"""
+
+_cpp_runtime() = _cpp_inline_hint() * raw"""
 #ifndef REACTIVEKERNELS_CPP_RUNTIME_HPP
 #define REACTIVEKERNELS_CPP_RUNTIME_HPP
 #include <algorithm>

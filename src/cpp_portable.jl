@@ -17,12 +17,12 @@ function _cpp_wrap(ctx, lines, T; owned = true)
         type = T <: AbstractVector && !(T <: AbstractUnitRange) && !owned ?
             "rk_cpp::view<$(_cpp_type(eltype(T)))>" : _cpp_backend_type(ctx, T)
         body = replace(body, "__RK_CPP_ERROR_RETURN__" => type * "{}")
-        return "([&]() -> $type {\n  if (rk_context.error) return $type{};\n" * body * "\n}())"
+        return "([&]() RK_CPP_INLINE_LAMBDA -> $type {\n  if (rk_context.error) return $type{};\n" * body * "\n}())"
     end
-    "([&]() {\n" * body * "\n}())"
+    "([&]() RK_CPP_INLINE_LAMBDA {\n" * body * "\n}())"
 end
 
-_cpp_portable_runtime() = raw"""
+_cpp_portable_runtime() = _cpp_inline_hint() * raw"""
 #ifndef REACTIVEKERNELS_CPP_PORTABLE_RUNTIME_HPP
 #define REACTIVEKERNELS_CPP_PORTABLE_RUNTIME_HPP
 #include <cmath>
