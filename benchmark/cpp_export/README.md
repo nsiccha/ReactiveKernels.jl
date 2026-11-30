@@ -42,13 +42,23 @@ forced-inline EpiNow2 gradient these loops doubled the run time of the
 exported C. `llvm-cbe-bit-counts.patch` exports the counts for `i8`, `i16`,
 `i32` and `i64` without a loop.
 
+LLVM's loop vectorizer turns a loop that can leave early, such as a search
+or a bounds check, into a vector loop that tests a mask of lanes, a vector of
+`i1`: it casts the mask to an integer to ask whether any lane leaves, then
+finds the first such lane with `llvm.experimental.cttz.elts`. Upstream llvm-cbe
+refuses that intrinsic, and it computes the cast wrongly without a diagnostic:
+it stores a vector of `i1` as one byte per element where LLVM uses one bit.
+It also extends `true` to 1 instead of all ones and does not reduce a vector
+truncated to `i1` to its low bit. `llvm-cbe-bool-vectors.patch` exports all of
+these with their LLVM meaning.
+
 For Clang C compilation or C23, apply the accompanying
 `llvm-cbe-compat.patch` to that CBE revision, then `llvm-cbe-freeze.patch`,
-`llvm-cbe-bit-counts.patch` and `llvm-cbe-int-widths.patch` in any order, and
-rebuild. The reduced regression
+`llvm-cbe-bit-counts.patch`, `llvm-cbe-int-widths.patch` and
+`llvm-cbe-bool-vectors.patch` in any order, and rebuild. The reduced regression
 `check_cbe_compat.sh` checks allocation attributes, local inline linkage,
-integer-to-boolean truncation, `freeze` and the bit counts against LLVM's own
-code. Details, limits and tested compilers are recorded in
+integer-to-boolean truncation, `freeze`, the bit counts and vectors of `i1`
+against LLVM's own code. Details, limits and tested compilers are recorded in
 `llvm-cbe-compat.txt`.
 
 Generated C must be compiled and numerically tested independently. CBE erases
