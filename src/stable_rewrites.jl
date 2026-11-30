@@ -1099,6 +1099,16 @@ function _rw_rule_pow(outer::_RwView, ctx, env)
     power = k isa Int ? Expr(:call, GlobalRef(Base, :Val), k) : k
     _rw_emit(ctx, outer, :_rk_pow_of, _rw_ref(hit[1].f), hit[2], power)
 end
+function _rw_rule_literal_pow(outer::_RwView, ctx, env)
+    length(outer.args) == 3 || return nothing
+    _rw_resolve(outer.args[1], @__MODULE__) === (^) || return nothing
+    power = outer.args[3]
+    Meta.isexpr(power, :call, 2) && power.args[2] isa Int &&
+        _rw_resolve(power.args[1], @__MODULE__) === Val || return nothing
+    hit = _rw_unary(outer.args[2], ctx, env, outer, _rw_is_exp)
+    hit === nothing && return nothing
+    _rw_emit(ctx, outer, :_rk_pow_of, _rw_ref(hit[1].f), hit[2], power)
+end
 function _rw_rule_sqrt(outer::_RwView, ctx, env)
     length(outer.args) == 1 || return nothing
     hit = _rw_unary(only(outer.args), ctx, env, outer, _rw_is_exp)
@@ -1217,6 +1227,7 @@ function _rw_rules(ex::Expr, ctx::_RwContext, env)
     g === inv && return _rw_rule_inv(outer, ctx, env)
     g === (/) && return _rw_rule_div(outer, ctx, env)
     g === (^) && return _rw_rule_pow(outer, ctx, env)
+    g === Base.literal_pow && return _rw_rule_literal_pow(outer, ctx, env)
     g === sqrt && return _rw_rule_sqrt(outer, ctx, env)
     _rk_log_abs_form(g) === nothing || return _rw_rule_log_abs(outer, ctx, env)
     nothing
@@ -1238,6 +1249,7 @@ function _rw_resolve_view_rule(outer::_RwView, ctx, env)
     g === LogExpFunctions.logit && return _rw_rule_logit(outer, ctx, env)
     g === (-) && return _rw_rule_minus(outer, ctx, env)
     g === inv && return _rw_rule_inv(outer, ctx, env)
+    g === Base.literal_pow && return _rw_rule_literal_pow(outer, ctx, env)
     g === (/) && return _rw_rule_div(outer, ctx, env)
     g === sqrt && return _rw_rule_sqrt(outer, ctx, env)
     _rk_log_abs_form(g) === nothing || return _rw_rule_log_abs(outer, ctx, env)

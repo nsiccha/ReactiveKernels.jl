@@ -180,8 +180,6 @@ end
 @inline function _authored_plate_broadcast(::Val{A}, args...) where {A}
     wrapped = _authored_plate_arguments(Val(A), args...)
     broadcasted = Base.broadcasted(tuple, wrapped...)
-    isempty(axes(broadcasted)) && throw(ArgumentError(
-        "an authored plate requires at least one non-Ref batched argument"))
     # Instantiation performs Julia's ordinary broadcast-axis compatibility
     # check before any scalar endpoint recipe or output mutation executes.
     Base.Broadcast.instantiate(broadcasted)
@@ -194,8 +192,7 @@ end
 # a `findfirst` closure over the argument tuple instead allocated per call
 # (304 bytes for a three-port plate whose domain port carries no declared type).
 @generated function _authored_plate_marker(::Val{A}, args...) where {A}
-    body = :(throw(ArgumentError(
-        "an authored plate requires at least one batched argument")))
+    body = :(nothing)
     for position in reverse(eachindex(args))
         position in A && continue
         body = :(_authored_plate_is_axis(getfield(args, $position)) ?
@@ -321,6 +318,7 @@ function _plate_total_consumer_fold(recipe::Recipe)
 end
 
 # The generated-code reference of a streamed fold other than `sum`.
+_plate_fold_ref(::typeof(sum)) = GlobalRef(Base, :sum)
 _plate_fold_ref(::typeof(LogExpFunctions.logsumexp)) =
     GlobalRef(LogExpFunctions, :logsumexp)
 
@@ -341,6 +339,16 @@ _plate_fold_ref(::typeof(LogExpFunctions.logsumexp)) =
     similar(marker, T, output_axes)
 @inline _plate_similar_output(marker::Tuple, ::Type{T}, output_axes) where {T} =
     similar(Array{T}, output_axes)
+@inline _plate_similar_output(::Nothing, ::Type{T}, output_axes::Tuple{}) where {T} =
+    similar(Array{T}, output_axes)
+
+# Julia's zero-axis broadcast evaluates one cell and returns that cell's
+# value, even when the value is itself an array. Keep its genuine rank-zero
+# buffer during the runtime loop, then remove only the broadcast container.
+@inline _plate_finish_output(marker, result) = _narrow_plate_output(result)
+@inline _plate_finish_output(::Nothing, result) = result[]
+@inline _plate_finish_total(marker, total, fold) = _plate_total_value(total)
+@inline _plate_finish_total(::Nothing, total, fold) = fold(_plate_total_value(total))
 
 # Keep scan allocation identifiable to the partition planner: the fresh output
 # cannot alias the sequence used to choose its container type and dimensions.
@@ -444,11 +452,7 @@ function _plate_similar(arguments::Tuple, ::Type{T}, output_axes) where {T}
     similar(broadcasted, T)
 end
 
-@inline function _plate_require_axes(output_axes)
-    isempty(output_axes) && throw(ArgumentError(
-        "a plate requires at least one batched broadcast axis"))
-    output_axes
-end
+@inline _plate_require_axes(output_axes) = output_axes
 
 # Whether a plate's cells can read the batched argument `arg` (its
 # `Base.broadcastable` value) at their own coordinates: an array with exactly
@@ -473,11 +477,10 @@ Base.@propagate_inbounds _plate_read(arg, index) =
 # past 33 operands Julia lowers its inner step to a dynamic `_apply_iterate`
 # over one tuple holding every remaining operand, and native Reverse rejects
 # the constant arrays of arrays stored there beside live vectors (snag
-# `rk-cached-bound-aa544610`). With no operand this stays `combine_axes()`,
-# which rejects the axis-less plate.
+# `rk-cached-bound-aa544610`). With no operand the domain is Julia's
+# zero-axis broadcast domain, containing one CartesianIndex().
 function _plate_combined_axes_expr(arguments)
-    isempty(arguments) &&
-        return Expr(:call, GlobalRef(Base.Broadcast, :combine_axes))
+    isempty(arguments) && return Expr(:tuple)
     shapes = Expr(:tuple, Any[Expr(:call, GlobalRef(Base, :axes), argument)
                               for argument in arguments]...)
     Expr(:call, GlobalRef(@__MODULE__, :_plate_broadcast_shape), shapes)
@@ -492,6 +495,7 @@ end
 # native Reverse gradient compiling for over 33 minutes; out of line the same
 # gradient compiled in about a minute.
 @generated function _plate_broadcast_shape(shapes::Tuple)
+    fieldcount(shapes) == 0 && return :(())
     fold = foldr(Any[:(getfield(shapes, $index))
                      for index in 1:fieldcount(shapes)]) do shape, rest
         Expr(:call, GlobalRef(Base.Broadcast, :broadcast_shape), shape, rest)
@@ -537,7 +541,7 @@ function (op::_AuthoredPlateOp{K,A})(args...) where {K,A}
     # uninferrable (`valtype(output) === Any` and `promote_op` could not narrow):
     # a no-op for the typed buffer above, recovering a homogeneous element type
     # otherwise.
-    _narrow_plate_output(result)
+    _plate_finish_output(marker, result)
 end
 
 # One cell of an authored plate at a runtime index (`plate_cell`, cells.jl):
@@ -929,7 +933,7 @@ Base.@nospecializeinfer function _scan_step_types!(runtime_ops, runtime_recipes,
     p = getfield(step, :plan)::Plan
     types = _body_types!(runtime_ops, runtime_recipes, p,
         Any[recipe.op for recipe in p.recipes], p.recipes, input_types, base;
-        declared = _owns_array_regions(p))
+        declared = true)
     (get(types, canon_id(p.graph, p.want[1].id), nothing),
      types[canon_id(p.graph, p.want[2].id)])
 end
@@ -2078,6 +2082,9 @@ function _authored_scan_hoistable(op::_AuthoredScanOp)
     step = op.kernel
     _scan_step_is_plain(step) || return hoisted
     sp = step.plan
+    # A checked call's argument and body dependencies must stay together.
+    # The ordinary step retains their checks; individual strip statements do not.
+    isempty(sp.checks) || return hoisted
     cid(v) = canon_id(sp.graph, v.id)
     atomic = typeof(op).parameters[2]
     count = length(sp.have)
@@ -2132,7 +2139,7 @@ function _scan_hoisted_plate(step, index, lane_of, shared_of, hoisted_of)
     for v in recipe.inputs
         cid = canon_id(sp.graph, v.id)
         haskey(mapped, cid) && continue
-        local_value = value!(graph, v.name, valtype(v))
+        local_value = value!(graph, v.name, valtype(v); declaration = v.declaration)
         mapped[cid] = local_value
         push!(have, local_value)
         if haskey(lane_of, cid)
@@ -2148,7 +2155,7 @@ function _scan_hoisted_plate(step, index, lane_of, shared_of, hoisted_of)
         end
     end
     output = only(recipe.outputs)
-    result = value!(graph, output.name, valtype(output))
+    result = value!(graph, output.name, valtype(output); declaration = output.declaration)
     add!(graph, Tuple(mapped[canon_id(sp.graph, v.id)] for v in recipe.inputs) =>
          (result,), recipe.op; cost = recipe.cost, effectful = recipe.effectful,
          source = recipe.source)
@@ -2209,8 +2216,9 @@ function _scan_hoisted_records!(records, scan_recipe::Recipe, callargs, hoisted,
         hoisted_of[cid(output)] = buffer
         slots[offset + index] = buffer
         lhs[step_names[cid(output)]] = buffer
-        types[cid(output)] = _slot_type_expr(sp.recipes[index], offset + index,
+        inferred = _slot_type_expr(sp.recipes[index], offset + index,
             (types[cid(v)] for v in sp.recipes[index].inputs))
+        types[cid(output)] = _declared_body_type(true, sp.recipes[index], output, inferred)
         push!(hoisted_types, types[cid(output)])
     end
     (; slots, lhs, types = hoisted_types)
@@ -2347,11 +2355,50 @@ _built_plate_recipe(r::Recipe) =
     Recipe(r.id, r.inputs, r.outputs, _built_plate_op(r.op), r.cost, r.cse_key,
            r.effectful, r.source) : r
 
+# Copy a selected scalar plan's checks with its cloned values. Scheduling-only
+# body identities outside this selected plan do not participate in the clone.
+function _clone_selected_checks!(graph::Graph, source::Plan, mapped, have)
+    cid(v::Value) = canon_id(source.graph, v.id)
+    cid(id::ValueId) = canon_id(source.graph, id)
+    have_ids = Set(canon_id(graph, v.id) for v in have)
+    copied = InputCheck[]
+    for check in source.checks
+        haskey(mapped, cid(check.input)) || return false
+        all(a -> !(a isa Value) || haskey(mapped, cid(a)), check.args) || return false
+        input = mapped[cid(check.input)]
+        # Ordinary input checks are attached to a HAVE boundary. If composition
+        # makes that input computed, keep the original cell instead of dropping
+        # its check or moving it before the value exists.
+        check.f isa _AuthoredCallCheck || canon_id(graph, input.id) in have_ids || return false
+        f = check.f isa _AuthoredCallCheck ? typeof(check.f)(Tuple(
+            mapped[cid(v)] for v in check.f.body if haskey(mapped, cid(v)))) : check.f
+        args = map(a -> a isa Value ? mapped[cid(a)] : a, check.args)
+        push!(copied, InputCheck(input.id, f, args))
+    end
+    append!(graph.checks, copied)
+    true
+end
+
 # Compose selected scalar DAGs only at code generation. The public graph and
 # Plan retain every named array node, so another WANT/HAVE query can still
 # materialize it or cut the graph there. A whole-array/Ref use is a boundary,
 # as is any additional selected consumer; no source expression is rewritten.
 function _compose_authored_plates(g::Graph, producer::Recipe, consumer::Recipe)
+    # With a zero-axis producer Julia returns its cell value directly. If that
+    # value is a collection, the next broadcast reads its elements rather than
+    # receiving the collection as one cell. Keep that binding boundary unless
+    # an enforced source declaration proves a nonzero producer axis or a
+    # numeric cell result. Metadata/exemplars alone do not constrain rebinding.
+    producer_atomic = _plate_atomic(producer.op)
+    constrained_axis = any(enumerate(producer.inputs)) do (index, input)
+        declaration = input.declaration
+        !(index in producer_atomic) && declaration !== nothing &&
+            _static_plate_axis_class(declaration.type) === :axis
+    end
+    result_declaration = only(_plate_body(producer.op).plan.want).declaration
+    numeric_cell = result_declaration !== nothing &&
+                   result_declaration.type <: Number
+    constrained_axis || numeric_cell || return nothing
     scalar_graph = Graph()
     callvalues = Value[]
     scalar_have = Value[]
@@ -2378,7 +2425,8 @@ function _compose_authored_plates(g::Graph, producer::Recipe, consumer::Recipe)
             key = (cid, index in old_atomic)
             position = get!(positions, key) do
                 push!(callvalues, outer)
-                push!(scalar_have, value!(scalar_graph, input.name, valtype(input)))
+                push!(scalar_have, value!(scalar_graph, input.name, valtype(input);
+                                         declaration = input.declaration))
                 last(key) && push!(atomic, length(callvalues))
                 length(callvalues)
             end
@@ -2403,17 +2451,20 @@ function _compose_authored_plates(g::Graph, producer::Recipe, consumer::Recipe)
         for (recipe_index, r) in enumerate(inner.recipes)
             ins = Tuple(mapped[canon_id(inner.graph, v.id)] for v in r.inputs)
             outs = Tuple(get!(mapped, canon_id(inner.graph, v.id)) do
-                value!(scalar_graph, v.name, valtype(v))
+                value!(scalar_graph, v.name, valtype(v); declaration = v.declaration)
             end for v in r.outputs)
             copied = add!(scalar_graph, ins => outs, r.op; cost = r.cost,
                           effectful = r.effectful, source = r.source)
             readable_recipes[copied.id] = body.lowered_recipes[recipe_index]
         end
+        _clone_selected_checks!(scalar_graph, inner, mapped, scalar_have) || return nothing
         (; value = mapped[canon_id(inner.graph, only(inner.want).id)], axes)
     end
 
     intermediate = append_body(producer)
+    intermediate === nothing && return nothing
     result = append_body(consumer, intermediate)
+    result === nothing && return nothing
     # Keep the complete HAVE boundary, including unused axis arguments.
     scalar_plan = plan(scalar_graph; have = scalar_have, want = (result.value,))
     draft = _AuthoredPlateDraft{Tuple(atomic)}(scalar_plan,
@@ -2818,6 +2869,7 @@ function _compose_plate_into(g::Graph, producer::Recipe, consumer::Recipe, cid)
     any(position -> position in atomic && canon_id(g, plate.inputs[position].id) == cid,
         eachindex(plate.inputs)) && return nothing
     composed = _compose_authored_plates(g, producer, plate)
+    composed === nothing && return nothing
     cell || return composed
     Recipe(composed.id, (first(consumer.inputs), composed.inputs...), composed.outputs,
         _AuthoredPlateCellDraft(composed.op, consumer.op.locality, consumer.op.rows,
@@ -3708,7 +3760,8 @@ Base.@nospecializeinfer function _plate_lane_branch_slots!(
         nothing
     else
         armplan = _plate_arm_shared_plan(spec, shared)
-        fits = all(port -> port.name in names, armplan.have) &&
+        fits = !_authored_cell_contract(armplan) &&
+            all(port -> port.name in names, armplan.have) &&
             !any(port -> canon_id(armplan.graph, port.id) ==
                          canon_id(armplan.graph, only(armplan.want).id),
                  armplan.have) &&
@@ -3794,6 +3847,10 @@ function _native_plate_inline_arm(entry, by_name, declarations)
     cell
 end
 
+_authored_cell_contract(p::Plan) = !isempty(p.checks) || any(
+    v -> v.declaration !== nothing && v.declaration.role === :local,
+    (v for r in p.recipes for v in r.outputs))
+
 # Branch metadata is read with the `getfield` builtin and without specializing:
 # every authored branch is a new concrete type, and these lowering queries must
 # not compile per model (the construction rule of the primer's cold-construction
@@ -3873,7 +3930,10 @@ Base.@nospecializeinfer function _plate_branch_arm_recipes!(
     end
     value = canon_id(ag, only(arm.want).id)
     haskey(mapping, value) && return nothing
-    mapping[value] = only(r.outputs)
+    final = only(arm.want)
+    separate = final.declaration !== nothing && final.declaration.role === :local
+    mapping[value] = separate ?
+        value!(copied, final.name, valtype(final); declaration = final.declaration) : only(r.outputs)
     recipes = Recipe[]
     for q in arm.recipes
         (q.effectful || length(q.outputs) != 1 ||
@@ -3884,10 +3944,15 @@ Base.@nospecializeinfer function _plate_branch_arm_recipes!(
         # Two branches in one cell can use the same arm graph. Each occurrence
         # needs its own intermediate values over its own inputs.
         output = get!(mapping, canon_id(ag, v.id)) do
-            value!(copied, v.name, valtype(v))
+            value!(copied, v.name, valtype(v); declaration = v.declaration)
         end
         push!(recipes, Recipe(fresh(), args, (output,), q.op, q.cost, nothing, false, q.source))
     end
+    # An arm's formals may be computed values in the enclosing cell. Retain
+    # that arm's ordinary callable when a HAVE check cannot keep its boundary.
+    _clone_selected_checks!(copied, arm, mapping, ()) || return nothing
+    separate && push!(recipes, Recipe(fresh(), (mapping[value],), r.outputs, identity,
+                                     0.0, nothing, false, nothing))
     recipes
 end
 
@@ -3928,7 +3993,7 @@ Base.@nospecializeinfer function _lower_plate_shared_branch_native!(
         recycled, input_type_hints, element_type, into = into || allocate,
         nonempty, types, total_fold)
     allocate && push!(body.args, :($pointwise_lhs =
-        $(GlobalRef(@__MODULE__, :_narrow_plate_output))($pointwise_lhs)))
+        $(GlobalRef(@__MODULE__, :_plate_finish_output))($marker, $pointwise_lhs)))
     body
 end
 
@@ -4038,7 +4103,7 @@ Base.@nospecializeinfer function _plate_body_types!(
         runtime_ops, runtime_recipes, @nospecialize(kernel), @nospecialize(input_types);
         base = 0)
     _body_types!(runtime_ops, runtime_recipes, getfield(kernel, :plan)::Plan, _kernel_ops(kernel),
-                 getfield(kernel, :lowered_recipes), input_types, base)
+                 getfield(kernel, :lowered_recipes), input_types, base; declared = true)
 end
 
 # One slot per recipe of `p` (`ops`, `recipes`). A nested plate or scan is typed
@@ -4089,9 +4154,19 @@ end
 
 # `_declare_typed_output!` converts every assignment to a declared local, so a
 # concrete declaration fixes the value's type; a bound constant is exempt.
-_declared_body_type(declared, recipe, output, T) =
-    declared && !(recipe.op isa _BoundConstant) &&
-    isconcretetype(valtype(output)) ? valtype(output) : T
+@inline _declared_body_value(::Type{D}, value) where {D} = convert(D, value)::D
+function _declared_body_type(declared, recipe, output, T)
+    declaration = output.declaration
+    declared && !(recipe.op isa _BoundConstant) && declaration !== nothing &&
+        declaration.role === :local || return T
+    D = declaration.type
+    isconcretetype(D) && return D
+    # An abstract declaration can still change the value's concrete type,
+    # such as `Integer` assigned a Float64. Infer the actual conversion and
+    # assertion instead of assuming either the raw type or abstract target.
+    Expr(:call, GlobalRef(@__MODULE__, :_promote_op),
+         GlobalRef(@__MODULE__, :_declared_body_value), Type{D}, T)
+end
 
 Base.@nospecializeinfer function _plate_body_type!(
         runtime_ops, runtime_recipes, @nospecialize(kernel), @nospecialize(input_types);
@@ -4135,7 +4210,8 @@ end
     shapes = Any[:(_promote_op(axes, $arg)) for arg in batched]
     quote
         marker = _plate_marker_type(($(batched...),))
-        (marker === Nothing || marker === Any) && return Any # the region validates its axis
+        marker === Nothing && return T
+        marker === Any && return Any
         axes_type = _promote_op(_plate_broadcast_shape,
                                Core.apply_type(Tuple, $(shapes...)))
         _promote_op(_plate_similar_output, marker, Type{T}, axes_type)
@@ -4169,6 +4245,7 @@ Base.@nospecializeinfer function _nested_cell_plan(@nospecialize(kernel), @nospe
 end
 Base.@nospecializeinfer function _composed_cell_plan(inner::Plan, @nospecialize(atomic),
                                                      @nospecialize(callvalues))
+    isempty(inner.checks) || return (nothing, inner)
     hoisted = _nested_plate_invariants(inner, atomic, callvalues)
     scalar = hoisted === nothing ? inner : _partial_subplan(inner,
         vcat(inner.have, hoisted.frontier), inner.want, hoisted.residual)
@@ -4388,54 +4465,15 @@ Base.@nospecializeinfer function _lower_authored_plate_native!(
     end
     deferred_at = length(body.args) + 1
     output_axes = gensym(:plate_axes)
-    # A fused plate chain absorbs one axis-check group per sub-plate
-    # (`_compose_authored_plates`), so it emits extra pre-loop
-    # `_plate_require_axes(combine_axes(...))` calls that an equivalent single
-    # `plate` never has — the ONLY codegen difference between the two forms
-    # (verified: `code_expr` is otherwise identical modulo gensyms). They
-    # validate nothing new (the always-emitted `combined_axes` check below
-    # subsumes broadcast-compatibility), so eliding them is a STRUCTURAL CLEANUP
-    # that makes a fused chain lower identically to a single plate. (snag
-    # `composed-authore` reported a ~1.56× composed-vs-single-plate primal gap
-    # under concurrent benchmark load; it is NOT reproducible under controlled
-    # conditions and its mechanism is UNLOCATED — this elision is a cleanup, not
-    # a proven speedup.) Skip a group ONLY when the `combined_axes` check fully
-    # subsumes it — both conditions required:
-    #   (a) its operands ⊆ the combined operand set, so broadcast-compatibility
-    #       is already validated (the superset's `combine_axes` throws the same
-    #       `DimensionMismatch`); AND
-    #   (b) at least one operand is a STATICALLY provable ≥1-dim axis
-    #       (`_static_plate_axis_class === :axis`), so this sub-plate's own
-    #       "at least one batched broadcast axis" guard cannot fire.
-    # Without (b) an all-scalar sub-plate (e.g. a fused producer over untyped
-    # ports bound to runtime scalars) would wrongly pass on an axis contributed
-    # by ANOTHER sub-plate — the `test_authored_plate` `multi`/`unused`
-    # rejection guards. A chain over typed/bound array ports (the common case)
-    # meets both and drops the redundant checks, matching the single plate.
+    # A fused chain retains each producer's broadcast-compatibility checks.
+    # Zero-axis producers are valid: their domain contains one cell. A check
+    # over a subset of the combined operands is subsumed by the combined shape.
     combined_positions = Set(position for position in eachindex(raw_arguments)
                              if raw_arguments[position] !== nothing)
     for group in op.axis_checks
         group_positions = Int[position for position in group
                               if raw_arguments[position] !== nothing]
-        # Skip ONLY when the combined check subsumes this group — BOTH required:
-        # (a) operands ⊆ the combined operand set, and (b) at least one operand
-        # is a statically provable ≥1-dim axis. An EMPTY `group_positions` (every
-        # original operand filtered out because it is Ref-atomic or a static
-        # `Number`) is NOT skippable: this sub-plate has NO batched axis of its
-        # own and must still be REJECTED, exactly as the pre-fusion single plate.
-        # Both `issubset` (empty ⊆ anything) and `any` (`false` over empty)
-        # already give that verdict, so no special-case skip: the group then
-        # lowers to a zero-operand `combine_axes()`, which throws (currently a
-        # `MethodError` — there is no zero-arg method), rejecting the axis-less
-        # sub-plate. (An UNTYPED all-scalar operand instead survives the filter
-        # as a 0-dim arg and is rejected one step later by `_plate_require_axes`
-        # over an empty axes tuple ⇒ `ArgumentError` — see the `multi`/`unused`
-        # tests; both paths reject.) A `continue` here would instead let an
-        # axis-less producer silently borrow a sibling's axis (regression caught
-        # in review of the first candidate; negative-domain tests below).
-        if issubset(group_positions, combined_positions) &&
-           any(p -> _static_plate_axis_class(valtype(callvalues[p])) === :axis,
-               group_positions)
+        if issubset(group_positions, combined_positions)
             continue
         end
         group_axes = _plate_combined_axes_expr(
@@ -4588,7 +4626,11 @@ Base.@nospecializeinfer function _plate_cell_types!(
                 plate_type_exprs[cid], hint)
         end
     end
-    nested = any(r -> r.op isa _AuthoredPlateOp, inner.recipes) ?
+    # Invocation guards retain the graph emitter's dependency schedule.
+    # Typed locals alone use the ordinary dimensional plate schedule below,
+    # with declarations inside its execution scope.
+    nested = (!isempty(inner.checks) ||
+              any(r -> r.op isa _AuthoredPlateOp, inner.recipes)) ?
         _plate_nested_native!(runtime_ops, runtime_recipes, inner_kernel,
             Any[plate_type_exprs[canon_id(inner.graph, v.id)] for v in inner.have],
             atomic, callvalues; result_slot) :
@@ -4611,8 +4653,10 @@ Base.@nospecializeinfer function _plate_cell_types!(
                 scan_type = _scan_result_type_expr(recipe.op, input_type_exprs, element)
             end
         end
-        plate_type_exprs[output_cid] = scan_type === nothing ?
+        inferred = scan_type === nothing ?
             _slot_type_expr(recipe, op_offset + recipe_index, input_type_exprs) : scan_type
+        plate_type_exprs[output_cid] = _declared_body_type(true, recipe,
+            only(recipe.outputs), inferred)
     end
     (; op_offset, scan_offsets, plate_type_exprs, nested, lane_arms)
 end
@@ -4661,7 +4705,7 @@ Base.@nospecializeinfer function _lower_authored_plate_loop_native!(
     # The cell's result is stored by reference, so it keeps one only where a
     # per-cell table keeps its buffer for that cell.
     cell_slots = get(task_local_storage(), _CELL_SLOTS, nothing)
-    reduction = cells && nested === nothing &&
+    reduction = cells && nested === nothing && !_authored_cell_contract(inner) &&
             (total_lhs === nothing || total_fold === sum) ? _plate_reduction_plan(
         inner, inner_kernel, dependencies, root_positions, atomic, callvalues,
         pointwise_lhs) : nothing
@@ -4778,7 +4822,10 @@ Base.@nospecializeinfer function _lower_authored_plate_loop_native!(
             output = only(recipe.outputs)
             out = locals[canon_id(inner.graph, output.id)]
             if !isempty(roots)
-                push!(body.args, Expr(:local, out))
+                declaration = output.declaration
+                if declaration === nothing || declaration.role !== :local
+                    push!(body.args, Expr(:local, out))
+                end
                 continue
             end
             args = Any[_authored_plate_scalar_ref(
@@ -4826,6 +4873,16 @@ Base.@nospecializeinfer function _lower_authored_plate_loop_native!(
     # (`_plate_lane_arm_slots!`); its flags and shared locals are declared
     # above the loop.
     declarations = Any[]
+    if nested === nothing
+        typed = Expr(:block)
+        declared = Set{Symbol}()
+        for recipe in inner.recipes, output in recipe.outputs
+            recipe.op isa _BoundConstant && continue
+            _declare_typed_output!(typed, output,
+                locals[canon_id(inner.graph, output.id)], declared)
+        end
+        append!(declarations, typed.args)
+    end
     shared(v) = all(get(dependencies, canon_id(inner.graph, v.id), Set{ValueId}())) do root
         root_positions[root] in atomic ||
             valtype(callvalues[root_positions[root]]) <: Number
@@ -5019,6 +5076,7 @@ Base.@nospecializeinfer function _lower_authored_plate_loop_native!(
         # scheduled groups, branch arms, scan slices, shared calls, nested
         # plates and a scheduled prefix keep it.
         batched = !one && batch isa _PlateBatchPlan && batch.inner === inner && nested === nothing &&
+            !_authored_cell_contract(inner) &&
             !has_scheduled_groups && isempty(lane_arms) && !into && recycled === nothing &&
             cell_slots === nothing && !stores_cells && isempty(slices) && !parallel_cells &&
             isempty(shares) && total_fold === sum
@@ -5103,10 +5161,11 @@ Base.@nospecializeinfer function _lower_authored_plate_loop_native!(
     # touches only the pointwise materialization.
     if pointwise_lhs !== nothing && !into
         push!(body.args, :($pointwise_lhs =
-            $(GlobalRef(@__MODULE__, :_narrow_plate_output))($pointwise_lhs)))
+            $(GlobalRef(@__MODULE__, :_plate_finish_output))($marker, $pointwise_lhs)))
     end
     total_lhs === nothing || push!(body.args, :($total_lhs =
-        $(GlobalRef(@__MODULE__, :_plate_total_value))($accumulator)))
+        $(GlobalRef(@__MODULE__, :_plate_finish_total))(
+            $marker, $accumulator, $(_plate_fold_ref(total_fold)))))
     body
 end
 
@@ -6300,34 +6359,17 @@ function _comprehension_captures!(found::Vector{Symbol}, node, visible::Set{Symb
     all(walk, node.args)
 end
 
-# A recipe output authored with a type (`weights::Vector{Float64} = ...`) is
-# emitted as a typed local of the NATIVE product: Julia converts the assigned
-# value to the declared type (an identity for a value already of that type, a
-# loud error for an inconvertible one) and, decisively, keeps the value's type
-# known to inference for every consumer. Without it a nested prepared kernel
-# called from inside a recipe -- a prepared scan child in a lazy arm, a prepared
-# plate child -- re-enters the same generic RK call operators that are already
-# on the inference stack (`_KernelSourceOp`, `_kernel_source_call`,
-# `_prepared_call`, RGF `generated_callfunc`); Julia's recursion heuristic then
-# widens the re-entered signatures and the child's result reaches the parent as
-# an abstract type (`Vector`, `Any`) even though the child alone infers exactly.
-# Every consumer of that value dispatches dynamically -- inside an embedded plate
-# loop once per cell, boxing the coordinate and the result (measured on the
-# ShinyRK simulation graph: 2.4x the read time and 3x the bytes of the children's
-# sum; snag `embedded-prepare-612e5944`). The declaration restores the authored
-# contract at the assignment. `_lower_with_ops` declares in the body of a
-# kernel that owns a plate, scan or embedded array kernel
-# (`_owns_array_regions`), `lower_batched` in its native loop, and the position
-# driver (`_lower_replicated_with_ops`) in both of its parts. A plain kernel
-# keeps its undeclared body; that boundary dates from the removed traced
-# lowering, and widening it would change those kernels' generated code.
-# A bound constant (`_BoundConstant`) is exempt: inference already knows its
-# exact value type, and a declaration would only convert a deliberately bound
-# view or range into an owning copy. `Any` declares nothing.
+# A source-typed recipe output is a Julia typed local in every native body.
+# Its assignments convert and assert before downstream recipes consume it.
+# Inferred Value metadata is not a declaration. Bound constants bypass the
+# assignment and are validated as boundary values instead of converted here.
 function _declare_typed_output!(body::Expr, value::Value, name, declared::Set{Symbol})
     name isa Symbol || return
     name in declared && return
-    T = valtype(value)
+    declaration = value.declaration
+    declaration === nothing && return
+    declaration.role === :local || return
+    T = declaration.type
     T === Any && return
     push!(declared, name)
     push!(body.args, Expr(:local, Expr(:(::), name, T)))
@@ -6431,7 +6473,7 @@ function _plate_inferred_values(g::Graph, values, scalar_types; rank_types = not
             Any
         end
         push!(result, T !== Any && !(valtype(v) <: T) ?
-            Value{T}(v.id, v.name) : v)
+            Value{T}(v.id, v.name, v.declaration) : v)
     end
     result
 end
@@ -6614,7 +6656,9 @@ function _lower_with_ops_collecting(p::Plan;
     inferred_exemplar_types = nothing
     readonly_value_types = nothing
     declared = Set{Symbol}()
-    declare_types = declare
+    # Explicit local assignments convert in every native product. Inferred
+    # value metadata never introduces a Julia local declaration.
+    declare_types = true
     # HAVE is authoritative, and the first selected producer of any other
     # logical value owns its binding. Later recipes may emit that value as a
     # collateral multi-output; execute the recipe but discard the duplicate so
@@ -6659,7 +6703,7 @@ function _lower_with_ops_collecting(p::Plan;
         have_cids = Set(canon_id(g, v.id) for v in p.have)
         at_entry(c) = all(a -> !(a isa Value) || canon_id(g, a.id) in have_cids, c.args)
         check_call(c) = Expr(:call, GlobalRef(@__MODULE__, :_input_check),
-            GlobalRef(parentmodule(c.f), nameof(c.f)),
+            _authored_check(c.f) ? QuoteNode(c.f) : GlobalRef(parentmodule(c.f), nameof(c.f)),
             (a isa Value ? nm(a) : a for a in c.args)...)
         for c in input_checks
             at_entry(c) && push!(body.args, check_call(c))
@@ -8461,7 +8505,12 @@ Base.@nospecializeinfer _execution_copy_object(c::_ExecutionCopier,
 Base.@nospecializeinfer _execution_copy_object(c::_ExecutionCopier,
                                                @nospecialize(v::Value)) =
     _kernel_new_instance(typeof(v), (_execution_copy(c, getfield(v, :id)),
-                                     _execution_name(c, getfield(v, :name))))
+                                     _execution_name(c, getfield(v, :name)),
+                                     getfield(v, :declaration)))
+
+Base.@nospecializeinfer _execution_copy_object(c::_ExecutionCopier,
+                                               @nospecialize(check::_AuthoredCallCheck)) =
+    typeof(check)(()) # scheduling identities do not belong in executable code
 
 Base.@nospecializeinfer function _execution_copy_object(c::_ExecutionCopier,
                                                         @nospecialize(op::_KernelSourceOp))

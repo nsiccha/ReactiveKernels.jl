@@ -55,19 +55,22 @@ isdefined(@__MODULE__, :AuthoredPlateChains) ||
     scales = reshape([2.0, 3.0], 1, 2)
     @test multi(a, b, observations, scales) ≈
         sum(((a .+ b) .- observations) .* log.(scales))
-    # A later vector must not make a scalar-only producer a valid plate.
-    @test_throws ArgumentError multi(1.0, 2.0, y, 2.0)
+    # A scalar producer has Julia's zero-axis broadcast result, which the
+    # following plate broadcasts against its own vector domain.
+    @test multi(1.0, 2.0, y, 2.0) ≈ sum(((1.0 .+ 2.0) .- y) .* log.(2.0))
     @test_throws DimensionMismatch multi(ones(2), ones(3), y, 2.0)
     @test multi(zeros(0, 1), ones(1, 2), zeros(0, 2), 2.0) == 0.0
     repeated = prepare(C.repeated)
     @test repeated(x, 2.0) ≈ sum(4 .* x) atol = 1e-10
-    @test !occursin("similar", string(code_expr(repeated)))
+    # Its untyped producer may return a collection from a zero-axis domain.
+    # Keep the original runtime plate boundaries until that domain is proved.
+    @test occursin("CartesianIndices", string(code_expr(repeated)))
     atomic = prepare(C.atomic)
     @test atomic(x, y) ≈ sum(y .+ sum(abs2, x))
     @test occursin("similar", string(code_expr(atomic)))
     unused = prepare(C.unused_axis)
     @test unused(x, y) ≈ sum(1 .+ y)
-    @test_throws ArgumentError unused(1.0, y)
+    @test unused(1.0, y) ≈ sum(1.0 .+ y)
     @test_throws DimensionMismatch unused(ones(2), y)
 end
 
@@ -578,8 +581,17 @@ end
     both_have = prepare(authored_normal_both_loglik)
     @test both_have(xs, location, scale, log(scale)) ≈ sum(reference)
     both_have_scalar = plate_body(first(plan(authored_normal_both_loglik).recipes))
-    @test [only(recipe.outputs).name for recipe in both_have_scalar.recipes] ==
+    # An unproven typed endpoint needs a private checked invocation boundary.
+    # Its forwarding identities do not change the three authored recipes.
+    public_recipes = filter(both_have_scalar.recipes) do recipe
+        !ReactiveKernels._generated_value_name(only(recipe.outputs).name)
+    end
+    @test [only(recipe.outputs).name for recipe in public_recipes] ==
           [:standardized, Symbol("standard.logpdf"), :logpdf]
+    @test all(recipe -> recipe.op === identity,
+              setdiff(both_have_scalar.recipes, public_recipes))
+    @test any(check -> check.f isa ReactiveKernels._AuthoredCallCheck,
+              both_have_scalar.checks)
     @test !occursin("KernelObjectSpec", string(code_expr(both_have)))
 
     θ = [0.25 * index for index in 1:8]
