@@ -103,7 +103,7 @@ end
 # The authored source of a recipe for a message: its source expression without
 # line numbers, else its operation's name.
 function _locality_source(r::Recipe)
-    r.source isa Expr && return string(_lane_strip_lines(r.source))
+    r.source isa Expr && return string(Base.remove_linenums!(deepcopy(r.source)))
     r.source isa Symbol && return string(r.source)
     string(_opname(r.op))
 end
