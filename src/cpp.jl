@@ -627,6 +627,11 @@ _cpp_runtime() = raw"""
 #include <type_traits>
 #include <vector>
 namespace rk_cpp {
+inline int64_t checked_size_add(int64_t a, int64_t b) {
+  if (a < 0 || b < 0 || a > INT64_MAX - b)
+    throw std::overflow_error("RK combined vector length");
+  return a + b;
+}
 template<class T, class A, class B> T add(A a, B b) {
   using U = typename std::make_unsigned<T>::type;
   return static_cast<T>(static_cast<U>(a) + static_cast<U>(b));

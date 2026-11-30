@@ -36,6 +36,11 @@ _cpp_portable_runtime() = raw"""
 namespace rk_cpp {
 struct owner { void* data; owner* next; };
 struct context { int error; owner* first; };
+inline int64_t checked_size_add(context& ctx, int64_t a, int64_t b) {
+  if (ctx.error) return 0;
+  if (a < 0 || b < 0 || a > INT64_MAX - b) { ctx.error = 8; return 0; }
+  return a + b;
+}
 inline void release(context& ctx) {
   owner* current = ctx.first;
   while (current) {
@@ -282,7 +287,7 @@ end
 # lowering pass over emitter-owned names, before the source leaves RK.
 function _cpp_portable_body(body)
     for name in ("at", "length", "filled", "copy", "prefix", "broadcast_length",
-                 "log", "log1p", "sqrt", "power", "convert_integer", "sin", "cos", "tan", "loggamma")
+                 "log", "log1p", "sqrt", "power", "convert_integer", "sin", "cos", "tan", "loggamma", "checked_size_add")
         replacement = name == "at" ? "get" : name
         pattern = Regex("rk_cpp::" * name * "(<[^\\n]*?>)?\\(")
         body = replace(body, pattern => function(m)

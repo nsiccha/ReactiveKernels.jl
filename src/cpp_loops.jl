@@ -26,7 +26,7 @@ function _cpp_scan!(ctx, op::_AuthoredScanOp{K,A,I,H}, args) where {K,A,I,H}
             "Boolean scan history is not supported by the exception runtime's packed storage")
         offset = h.T <: AbstractVector ? "rk_cpp::length($(h.code))" : "int64_t(0)"
         fill = h.T <: AbstractVector ? "0" : h.code
-        _cpp_line!(child, "auto $out = rk_cpp::filled<$(_cpp_type(T))>($n + $offset, $fill);")
+        _cpp_line!(child, "auto $out = rk_cpp::filled<$(_cpp_type(T))>(rk_cpp::checked_size_add($n, $offset), $fill);")
         if h.T <: AbstractVector
             seed_i = _cpp_name!(ctx, :seed_index)
             _cpp_line!(child, "for (int64_t $seed_i = 1; $seed_i <= $offset; ++$seed_i) {")
@@ -45,7 +45,7 @@ function _cpp_scan!(ctx, op::_AuthoredScanOp{K,A,I,H}, args) where {K,A,I,H}
         T == HT || _cpp_error(ctx, "scan output differs from history storage element type")
     else
         I && T != args[1].T && _cpp_error(ctx, "included scan seed differs from output type")
-        _cpp_line!(child, "auto $out = rk_cpp::filled<$(_cpp_type(T))>($n + $offset, $(_cpp_type(T)){});")
+        _cpp_line!(child, "auto $out = rk_cpp::filled<$(_cpp_type(T))>(rk_cpp::checked_size_add($n, $offset), $(_cpp_type(T)){});")
         I && _cpp_store!(child, out, "1", args[1].code)
     end
     value = _cpp_name!(ctx, :step)
@@ -110,7 +110,9 @@ function _cpp_generator_sum(ctx, generator, initial)
         _cpp_line!(child, "for (const auto $index : $sequence) {")
     end
     append!(child.lines, body.lines)
-    _cpp_line!(child, "$name += $(value.code);")
+    _cpp_line!(child, T <: Integer ?
+        "$name = rk_cpp::add<$(_cpp_type(T))>($name, $(value.code));" :
+        "$name += $(value.code);")
     foreach(_ -> _cpp_line!(child, "}"), loops)
     _cpp_line!(child, "return $name;")
     _CppValue(_cpp_wrap(ctx, child.lines, T), T)

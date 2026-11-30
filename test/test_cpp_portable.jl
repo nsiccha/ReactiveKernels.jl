@@ -62,6 +62,18 @@ end
     total = sum(ys)
 end
 
+@kernel included_scan(n::Int64) = begin
+    ys = scan(1:n; init = 0.0, include_init = true) do carry, i
+        (carry, carry)
+    end
+    total = sum(ys)
+end
+
+@traceable integer_generator_sum(x) = sum(item for item in x)
+@kernel generator_sum(x::Vector{Int64}) = begin
+    total = integer_generator_sum(x)
+end
+
 @testset "Portable C++ status and call-owned storage" begin
     sources = [
         cpp_source(aliases; want = :result, name = :portable_aliases, runtime = :portable),
@@ -72,6 +84,8 @@ end
         cpp_source(input_vector; want = :y, name = :portable_input, runtime = :portable),
         cpp_source(range_history; want = :total, name = :portable_range_history, runtime = :portable),
         cpp_source(range_history; want = :indices, name = :portable_range, runtime = :portable),
+        cpp_source(included_scan; want = :total, name = :portable_included_scan, runtime = :portable),
+        cpp_source(generator_sum; want = :total, name = :portable_generator_sum, runtime = :portable),
     ]
     @test all(s -> !occursin("throw ", s) && !occursin("std::vector", s), sources)
     @test all(s -> !occursin("__RK_CPP_ERROR_RETURN__", s), sources)
@@ -95,6 +109,8 @@ end
                 inputptr = Libdl.dlsym(handle, :portable_input)
                 rangehistptr = Libdl.dlsym(handle, :portable_range_history)
                 rangeptr = Libdl.dlsym(handle, :portable_range)
+                includedptr = Libdl.dlsym(handle, :portable_included_scan)
+                generatorptr = Libdl.dlsym(handle, :portable_generator_sum)
                 output = Ref(-99.0)
                 for n in (0, 1, 7), theta in (-1.0, 0.0, 2.0)
                     @test ccall(aliasptr, Cint, (Int64, Cdouble, Ref{Cdouble}), n, theta, output) == 0
@@ -135,6 +151,14 @@ end
                     end
                 end
                 @test ccall(aliasptr, Cint, (Int64, Cdouble, Ref{Cdouble}), -1, 1.0, output) == 2
+                output[] = -99.0
+                @test ccall(includedptr, Cint, (Int64, Ref{Cdouble}), typemax(Int64), output) == 8
+                @test output[] == -99.0
+                integers = Int64[typemax(Int64), 1]
+                integer_result = Ref(Int64(0))
+                @test ccall(generatorptr, Cint, (Ptr{Int64}, Int64, Ref{Int64}),
+                    integers, length(integers), integer_result) == 0
+                @test integer_result[] == typemin(Int64)
                 for n in (0, 1, 7)
                     @test ccall(rangehistptr, Cint, (Int64, Cdouble, Ref{Cdouble}), n, 0.5, output) == 0
                     @test output[] == prepare(range_history; want = :total)(n, 0.5)
