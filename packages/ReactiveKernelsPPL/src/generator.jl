@@ -1137,7 +1137,18 @@ function _affine_coordinate_view(pred, shape, layout)
     return _parameter_coordinate_view(reads, layout)
 end
 
+# Parameters whose packed coordinates are not their values while a program is
+# generated: the latents a charted program (`chart.jl`) computes from its
+# chart coordinates. A reader of one reads the named value, never a view of
+# its coordinates.
+const _UNVIEWED_COORDINATES_KEY = :_ppl_unviewed_coordinates
+_unviewed_coordinates() = get(task_local_storage(), _UNVIEWED_COORDINATES_KEY, ())::Tuple
+_with_unviewed_coordinates(f, names::Tuple) =
+    task_local_storage(f, _UNVIEWED_COORDINATES_KEY, names)
+
 function _parameter_coordinate_view(reads, layout)
+    unviewed = _unviewed_coordinates()
+    any(r -> first(r) in unviewed, reads) && return nothing
     start = nothing
     stop = nothing
     for (name, width) in reads

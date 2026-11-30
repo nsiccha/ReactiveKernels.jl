@@ -52,13 +52,18 @@ function _chart_program(built, plan::StructuralPlan, cells::NamedTuple;
         "chart its cells without the marks"))
     layout = built.layout
     entries = r.entries
-    def = _kernel_expr(plan, layout; validated = true)
-    def = _chart_model_def(def, r.records)
     names = Tuple(rec.name for rec in r.records)
+    # No reader of a charted latent may read its packed coordinates, which
+    # are chart coordinates here: affine coefficients and grouped priors
+    # read the named model value instead of a coordinate view.
+    def = _with_unviewed_coordinates(names) do
+        _kernel_expr(plan, layout; validated = true)
+    end
+    def, flats = _chart_model_def(def, r.records, entries)
     chart_type = NamedTuple{names,NTuple{length(names),Float64}}
     model = _register_packed_check!(_eval_kernel_def(def), layout)
     fragment = _eval_kernel_def(_chart_fragment_def(model, entries, r.records,
-        r.kernel_names, chart_type))
+        r.kernel_names, chart_type, flats))
     spec = ReactiveKernels.compose(model, fragment)
     base = _query_have(plan)
     at = findlast(n -> n === :unconstrained || n === :_ppl_discrete, base)
@@ -78,37 +83,145 @@ end
 
 # The model's kernel definition with each selected latent's packed read
 # assigned to `_ppl_chart_q_<name>` and the latent taken as an input, so the
-# chart fragment's value of it is what every statement reads.
-function _chart_model_def(def::Expr, records)
+# chart fragment's value of it is what every statement reads. A matrix latent
+# is read in two steps, its flat column-major block
+# (`_ppl_arrflat_<name> = view(unconstrained, …)`, which its prior reads)
+# and `<name> = reshape(_ppl_arrflat_<name>, …)`: both are renamed, and both
+# become inputs, the flat block being `vec` of the latent's model value.
+# Returns the definition and, per latent, its flat block's name or `nothing`.
+function _chart_model_def(def::Expr, records, entries)
     Meta.isexpr(def, :(=), 2) || throw(ArgumentError("[chart] unexpected kernel definition"))
     signature, body = def.args
     body = copy(body)
     args = copy(signature.args)
-    for rec in records
-        found = 0
-        for (i, ex) in enumerate(body.args)
-            Meta.isexpr(ex, :(=), 2) || continue
-            lhs = ex.args[1]
-            sym, type = Meta.isexpr(lhs, :(::), 2) ? (lhs.args[1], lhs.args[2]) : (lhs, nothing)
-            sym === rec.name || continue
-            found += 1
-            q = _chart_q_name(rec.name)
-            body.args[i] = Expr(:(=), type === nothing ? q : :($q::$type), ex.args[2])
-            push!(args, type === nothing ? rec.name : :($(rec.name)::$type))
-        end
-        found == 1 || throw(ContractValidationError(
-            "[chart] `$(rec.name)`: expected one packed read of the latent in the " *
-            "generated program, found $found"))
+    flats = Dict{Symbol,Union{Symbol,Nothing}}()
+    roots = Set{Int}()
+    # Rename the one statement assigning `name` to `to` (with `rhs`
+    # replaced), take `name` as an input of its declared type, and return
+    # the statement's position and right-hand side.
+    function rename!(name, to; rhs = identity)
+        at = [i for (i, ex) in enumerate(body.args) if Meta.isexpr(ex, :(=), 2) &&
+              _chart_lhs(ex.args[1])[1] === name]
+        length(at) == 1 || throw(ContractValidationError(
+            "[chart] `$name`: expected one packed read of the latent in the " *
+            "generated program, found $(length(at))"))
+        i = only(at)
+        sym, type = _chart_lhs(body.args[i].args[1])
+        value = rhs(body.args[i].args[2])
+        body.args[i] = Expr(:(=), type === nothing ? to : :($to::$type), value)
+        push!(args, type === nothing ? name : :($name::$type))
+        push!(roots, i)
+        i, value
     end
-    Expr(:(=), Expr(:call, args...), body)
+    for rec in records
+        x = rec.name
+        flat = Symbol(:_ppl_arrflat_, x)
+        qflat = Symbol(:_ppl_chart_qflat_, x)
+        _, value = rename!(x, _chart_q_name(x);
+            rhs = v -> _chart_reads_flat(v, flat) ? _chart_substitute(v, flat => qflat) : v)
+        if _chart_reads_flat(value, qflat)
+            rename!(flat, qflat)
+            flats[x] = flat
+        else
+            flats[x] = nothing
+        end
+    end
+    _chart_check_packed_reads(body, roots, records, entries)
+    Expr(:(=), Expr(:call, args...), body), flats
+end
+
+_chart_lhs(lhs) = Meta.isexpr(lhs, :(::), 2) ? (lhs.args[1], lhs.args[2]) : (lhs, nothing)
+
+# `reshape(<flat>, dims...)`: a matrix latent's read of its flat block.
+_chart_reads_flat(v, flat::Symbol) = Meta.isexpr(v, :call) && length(v.args) >= 2 &&
+    v.args[1] === :reshape && v.args[2] === flat
+
+_chart_substitute(ex::Symbol, (from, to)::Pair) = ex === from ? to : ex
+_chart_substitute(ex::Expr, p::Pair) = Expr(ex.head, (_chart_substitute(a, p) for a in ex.args)...)
+_chart_substitute(ex, ::Pair) = ex
+
+# Every read of the packed vector at an index (`view(unconstrained, i)`,
+# `unconstrained[i]`) in `ex`.
+function _chart_packed_indices!(out, ex)
+    ex isa Expr || return out
+    f = ex.head === :call && !isempty(ex.args) ? ex.args[1] : nothing
+    if f !== nothing && (f === :view || f == :(Base.view) ||
+            (f isa GlobalRef && f.name === :view)) &&
+            length(ex.args) == 3 && ex.args[2] === :unconstrained
+        push!(out, ex.args[3])
+    elseif ex.head === :ref && length(ex.args) == 2 && ex.args[1] === :unconstrained
+        push!(out, ex.args[2])
+    end
+    foreach(a -> _chart_packed_indices!(out, a), ex.args)
+    out
+end
+
+# The positions an index denotes in this binding (`k`, `a:b`, `a:s:b`, with
+# integer arithmetic over literals and the layout's position names, whose
+# values `values` holds), or `nothing` when it is not such an expression.
+_chart_index_value(i::Integer, values) = Int(i)
+_chart_index_value(i::Symbol, values) = get(values, i, nothing)
+function _chart_index_value(i::Expr, values)
+    Meta.isexpr(i, :call) && i.args[1] in (:+, :-, :*, :(:)) || return nothing
+    args = [_chart_index_value(a, values) for a in i.args[2:end]]
+    all(a -> a isa Int, args) || return nothing
+    f = i.args[1]
+    f === :(:) ? (length(args) == 2 ? (args[1]:args[2]) :
+                  length(args) == 3 ? (args[1]:args[2]:args[3]) : nothing) :
+        f === :+ ? sum(args) : f === :* ? prod(args) :
+        length(args) == 1 ? -args[1] : length(args) == 2 ? args[1] - args[2] : nothing
+end
+_chart_index_value(i, values) = nothing
+
+# The value of each position name of the layout in this binding: an entry's
+# first and last packed positions (`e.positions`, a computed size's
+# `_ppl_last_z`), from its offset and size.
+function _chart_position_values(entries)
+    out = Dict{Symbol,Int}()
+    for e in values(entries)
+        e.positions === nothing && continue
+        lo, hi = e.positions
+        lo isa Symbol && (out[lo] = e.offset)
+        hi isa Symbol && (out[hi] = e.offset + e.size - 1)
+    end
+    out
+end
+
+# A charted latent's coordinates are chart coordinates, so a statement other
+# than its own read that reads them would see the chart, not the model: refuse
+# such a program instead of computing it. Each read's positions in this
+# binding are compared with the charted latents'; a read at an index this
+# cannot evaluate is refused too, since nothing shows it misses them.
+function _chart_check_packed_reads(body, roots, records, entries)
+    charted = Dict(rec.name => entries[rec.name] for rec in records)
+    numeric = Dict(n => e.offset:(e.offset + e.size - 1) for (n, e) in charted)
+    positions = _chart_position_values(entries)
+    for (i, ex) in enumerate(body.args)
+        i in roots && continue
+        for index in _chart_packed_indices!(Any[], ex)
+            at = _chart_index_value(index, positions)
+            hit = at === nothing ? :unknown :
+                findfirst(r -> !isempty(intersect(r, at)), numeric)
+            hit === nothing && continue
+            what = hit === :unknown ? "a charted latent" : "`$hit`"
+            throw(ContractValidationError(
+                "[chart] the generated program reads the packed coordinates of " *
+                "$what directly (`$(sprint(show, ex))`), where they are chart " *
+                "coordinates; this model has no charted program yet"))
+        end
+    end
 end
 
 # The chart fragment: inputs are the latents' chart coordinates, the chart,
 # the endpoints and the model's density and Jacobian; outputs are the latents'
 # model values, the chart log Jacobian and density, the packed model
-# coordinates and one location and log-scale port per cell.
-function _chart_fragment_def(model, entries, records, kernel_names, chart_type)
+# coordinates and one location and log-scale port per cell. A matrix latent's
+# flat block (`flats`) is `vec` of its model value.
+function _chart_fragment_def(model, entries, records, kernel_names, chart_type, flats)
     port_type(n) = ReactiveKernels.valtype(model.ports[n])
+    # One packed piece of a latent's value: a scalar as it is, an array by
+    # `vec` in column-major order.
+    packed(x, value) = port_type(x) <: Real ? value : :(vec($value))
     inputs = Dict{Symbol,Any}()
     use(n::Symbol) = (inputs[n] = port_type(n); n)
     use(x) = x
@@ -131,6 +244,8 @@ function _chart_fragment_def(model, entries, records, kernel_names, chart_type)
             t == 1 ? :($lname .+ $shifted .* exp.($d)) :
             :($t .* $lname .+ $shifted .* exp.($d))
         push!(stmts, :($x::$(port_type(x)) = $value))
+        flat = flats[x]
+        flat === nothing || push!(stmts, :($flat::$(port_type(flat)) = vec($x)))
         # `from_model`: read as model coordinates, the packed slice is the
         # model value, and its chart coordinates follow from the same
         # endpoints when they read no other charted latent (level 1).
@@ -154,15 +269,20 @@ function _chart_fragment_def(model, entries, records, kernel_names, chart_type)
     stop = :0
     for rec in sort(collect(records); by = rec -> rec.offset)
         e = entries[rec.name]
-        range = _entry_range(e)
-        for s in _expr_symbols(range)
+        # The latent's first and last packed positions as the layout states
+        # them: literals, or the layout's position names (data-derived sizes).
+        # Written out rather than as `first(a:b)`, which jax_source would not
+        # keep a static integer for a literal range.
+        first_at, last_at = e.positions === nothing ?
+            (e.offset, e.offset + e.size - 1) : e.positions
+        for s in union(_expr_symbols(first_at), _expr_symbols(last_at))
             haskey(model.ports, s) && use(s)
         end
         lo, hi = Symbol(:_ppl_chart_lo_, rec.name), Symbol(:_ppl_chart_hi_, rec.name)
-        push!(stmts, :($lo = first($range)), :($hi = last($range)))
-        push!(pieces, :(view(unconstrained, ($stop + 1):($lo - 1))), :(vec($(rec.name))))
+        push!(stmts, :($lo = $first_at), :($hi = $last_at))
+        push!(pieces, :(view(unconstrained, ($stop + 1):($lo - 1))), packed(rec.name, rec.name))
         push!(back, :(view(unconstrained, ($stop + 1):($lo - 1))),
-            :(vec($(Symbol(:_ppl_chart_from_, rec.name)))))
+            packed(rec.name, Symbol(:_ppl_chart_from_, rec.name)))
         stop = hi
     end
     push!(pieces, :(view(unconstrained, ($stop + 1):length(unconstrained))))
