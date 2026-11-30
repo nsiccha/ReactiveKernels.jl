@@ -1,0 +1,71 @@
+
+[kb-run-compact] pid=1468667 pgid=1468667 argv=kb-acquire-compute-token --here=cache --fast 180 --memory 3 --why Verify\ the\ categorical\ census\ with\ its\ explicit\ integer\ state -- julia --startup-file=no --project=/home/niko/scratch/kb-agent-tmp/ReactiveKerne-4c57a21ea2/claude-1000/-home-niko--local-state-kb-agents-worktrees-ReactiveKernels-wren-tilde-broadcast/2ef537e0-02b3-4d46-80c4-5a429e393c07/scratchpad/env benchmark/tilde_broadcast_census/probes.jl started=2026-11-30T13:10:03Z log=/home/niko/scratch/kb-agent-tmp/ReactiveKerne-4c57a21ea2/kb-run-compact.enauU5
+fast lane: work_budget=180s, verified external compile-lock wait_budget=3600s, own-image compile_finish=180s, wall_limit=3960s (token and memory stay reserved; unknown waits consume work time; a run writing its own package image when the work budget runs out may finish it, rule v126; TERM at the exhausted bound, KILL 10s later; a work overrun and an exhausted wait allowance each print their own status line)
+queue position: 0 waiter(s) ahead of you
+pool: held=3/32 longest=tok2/4m45s mem_avail_kb=59218120 next_grant_floor_kb=15676859 pricing=window=3970s,drop_kb=54863136 load=45.04/45.22/38.79 cpus=32 cores=16 runnable=47.50/51.06/41.76 cpu=saturated grants_last_hour=52 last_grant=2m00s bound=none
+MEM_OK mem_avail_kb=58868672 floor_kb=15676859 holders=9 reserve_kb=1024000 pricing=window=3970s,drop_kb=54863136
+TOKEN_ACQUIRED tok3 (express)
+HOST_LOAD at=grant load=45.04/45.22/38.79 cpus=32 cores=16 holders=12 (a token reserves no CPU: compare timings only at similar load)
+MEM_CAP figure=3GiB kill_at=4.00GiB throttle_at=3.50GiB (the tree gets TERM when its anonymous memory reaches the figure, exit 82 with MEM_CAP_STOP; file cache is reclaimed from throttle_at, so a large file write is slowed, not killed)
+CPU_CAP cpus=1 (fast lane; the run gets at most 1 CPU of time however many threads it starts; thread pools: OPENBLAS_NUM_THREADS=1 (lane), OMP_NUM_THREADS=1 (lane), PJRT_NPROC=1 (lane))
+RKPPL 0.1.287 at /home/niko/.julia/packages/ReactiveKernelsPPL/3bG6a
+RK    0.1.441 at /home/niko/.julia/packages/ReactiveKernels/hmSqp
+Julia 1.10.12
+
+### A30 | begin ; w ~ Dirichlet([1.0, 1.0, 1.0]) ; k[1:3] .~ Categorical(w) ; end
+    julia: valid: one Categorical, shared
+    ACCEPTED coords=2 names=[Symbol("w.1"), Symbol("w.2"), :k]
+    values=(w = [0.7619041035375628, 0.11666730667700398, 0.12142858978543326], k = [1, 3, 2])
+    VALUES A30 (w = [0.7619041035375628, 0.11666730667700398, 0.12142858978543326], k = [1, 3, 2])
+    prior=-3.835645253788905 likelihood=0.0 total=-3.835645253788905
+
+RAN 1 of 216 cases
+
+DONE 216 cases defined
+HOST_LOAD at=release load=45.42/45.27/38.98 held=23s
+MEM_PEAK anon=0.41GiB total=0.46GiB figure=3.00GiB (anon: the highest anonymous memory read, every 1s, so a last burst can be missed, and what --memory compares; total: the kernel's peak, with file cache it can reclaim)
+FAST_ACCOUNTING elapsed=23.38s work=23.38s lock_wait=0.00s wait_budget=3600s observations=12 failed=0
+[kb-run-compact] exit=0 elapsed=27s ended=2026-11-30T13:10:30Z log=/home/niko/scratch/kb-agent-tmp/ReactiveKerne-4c57a21ea2/kb-run-compact.enauU5
+
+
+[kb-run-compact] pid=1772306 pgid=1772306 argv=kb-acquire-compute-token --here=cache --fast 180 --memory 3 --why Check\ three\ census\ forms\ with\ their\ observations\ supplied\ explicitly -- julia --startup-file=no --project=/home/niko/scratch/kb-agent-tmp/ReactiveKerne-4c57a21ea2/claude-1000/-home-niko--local-state-kb-agents-worktrees-ReactiveKernels-wren-tilde-broadcast/2ef537e0-02b3-4d46-80c4-5a429e393c07/scratchpad/env benchmark/tilde_broadcast_census/probes.jl started=2026-11-30T13:13:44Z log=/home/niko/scratch/kb-agent-tmp/ReactiveKerne-4c57a21ea2/kb-run-compact.gBPLBJ
+fast lane: work_budget=180s, verified external compile-lock wait_budget=3600s, own-image compile_finish=180s, wall_limit=3960s (token and memory stay reserved; unknown waits consume work time; a run writing its own package image when the work budget runs out may finish it, rule v126; TERM at the exhausted bound, KILL 10s later; a work overrun and an exhausted wait allowance each print their own status line)
+queue position: 0 waiter(s) ahead of you
+pool: held=4/32 longest=tok1/3m16s mem_avail_kb=57576720 next_grant_floor_kb=16700859 pricing=window=3970s,drop_kb=54863136 load=39.17/42.19/38.90 cpus=32 cores=16 runnable=42.33/40.85/42.21 cpu=saturated grants_last_hour=58 last_grant=29s bound=none
+MEM_OK mem_avail_kb=57478828 floor_kb=16700859 holders=10 reserve_kb=1024000 pricing=window=3970s,drop_kb=54863136
+TOKEN_ACQUIRED tok5 (express)
+HOST_LOAD at=grant load=39.17/42.19/38.90 cpus=32 cores=16 holders=13 (a token reserves no CPU: compare timings only at similar load)
+MEM_CAP figure=3GiB kill_at=4.00GiB throttle_at=3.50GiB (the tree gets TERM when its anonymous memory reaches the figure, exit 82 with MEM_CAP_STOP; file cache is reclaimed from throttle_at, so a large file write is slowed, not killed)
+CPU_CAP cpus=1 (fast lane; the run gets at most 1 CPU of time however many threads it starts; thread pools: OPENBLAS_NUM_THREADS=1 (lane), OMP_NUM_THREADS=1 (lane), PJRT_NPROC=1 (lane))
+RKPPL 0.1.287 at /home/niko/.julia/packages/ReactiveKernelsPPL/3bG6a
+RK    0.1.441 at /home/niko/.julia/packages/ReactiveKernels/hmSqp
+Julia 1.10.12
+
+### A15c | begin ; z .~ Normal.(mvec, s) ; end
+    julia: valid with supplied z: one Normal per element
+    ACCEPTED coords=0 names=Symbol[]
+    values=NamedTuple()
+    VALUES A15c NamedTuple()
+    prior=0.0 likelihood=-6.8637571412938545 total=-6.8637571412938545
+
+### C04b | begin ; a .~ Normal.(m, s) ; end
+    julia: valid with supplied scalar a: one draw
+    ACCEPTED coords=0 names=Symbol[]
+    values=NamedTuple()
+    VALUES C04b NamedTuple()
+    prior=0.0 likelihood=-1.643335713764618 total=-1.643335713764618
+
+### C07b | begin ; a .~ Normal.(mvec, s) ; end
+    julia: valid with supplied a: one Normal per element
+    ACCEPTED coords=0 names=Symbol[]
+    values=NamedTuple()
+    VALUES C07b NamedTuple()
+    prior=0.0 likelihood=-6.8637571412938545 total=-6.8637571412938545
+
+RAN 3 of 219 cases
+
+DONE 219 cases defined
+HOST_LOAD at=release load=40.19/42.18/38.98 held=27s
+MEM_PEAK anon=0.42GiB total=0.53GiB figure=3.00GiB (anon: the highest anonymous memory read, every 1s, so a last burst can be missed, and what --memory compares; total: the kernel's peak, with file cache it can reclaim)
+FAST_ACCOUNTING elapsed=26.99s work=26.99s lock_wait=0.00s wait_budget=3600s observations=14 failed=0
+[kb-run-compact] exit=0 elapsed=49s ended=2026-11-30T13:14:33Z log=/home/niko/scratch/kb-agent-tmp/ReactiveKerne-4c57a21ea2/kb-run-compact.gBPLBJ

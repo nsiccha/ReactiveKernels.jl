@@ -116,8 +116,17 @@ function main(probe_path, tsv_path)
             jstatus, jdetail = "REFERENCE FAILED", value_error
         elseif startswith(id, "G") || startswith(id, "E13")
             jstatus, jdetail = "n/a", expected
+        elseif id in ("J03", "J04")
+            # RKPPL serializes the LKJ factor as a matrix; Distributions uses
+            # a Cholesky object. Without a representation adapter, a logpdf
+            # MethodError here says nothing about the joint response below it.
+            jstatus, jdetail = "n/a", "LKJ factor representation is not adapted by this reference"
         else
-            env = merge(DEFAULTS, jvals, inputs, obs, vals)
+            # An evaluated probe supplies the actual point. Defaults are only
+            # hypothetical points for admission comparisons without a value;
+            # never let them fill a missing binding in an equality check.
+            defaults = p[:status] == "ACCEPTED" ? (;) : DEFAULTS
+            env = merge(defaults, jvals, inputs, obs, vals)
             try
                 jtotal, terms = Base.invokelatest(julia_total, body, env)
                 jstatus = "VALID"

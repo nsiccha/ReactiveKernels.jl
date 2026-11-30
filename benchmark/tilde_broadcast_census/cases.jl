@@ -125,6 +125,8 @@ case("A15", "valid if z is a 3-array: one Normal per element", :(begin z .~ Norm
     inputs = (; mvec = MVEC, s = S), refs = ("per-element mean" => v -> sum(ref_normal.(v.z, MVEC, S)),))
 case("A15b", "MethodError: Normal(::Vector, ::Float64)", :(begin z .~ Normal(mvec, s) end);
     inputs = (; mvec = MVEC, s = S), refs = ("per-element mean" => v -> sum(ref_normal.(v.z, MVEC, S)),))
+case("A15c", "valid with supplied z: one Normal per element", :(begin z .~ Normal.(mvec, s) end);
+    inputs = (; mvec = MVEC, s = S), obs = (; z = Y3))
 hn(v) = sum(ref_truncnormal.(v.x, 0.0, S, 0.0, Inf))
 case("A16", "valid: shared", :(begin x[1:3] .~ truncated.(Normal.(0, s), 0, Inf) end);
     inputs = (; s = S), refs = ("shared half-normal" => hn,))
@@ -194,11 +196,11 @@ case("A29", "valid: shared (Ref marks a shared argument)", :(begin x[1:3] .~ Nor
 case("A30", "valid: one Categorical, shared", :(begin
         w ~ Dirichlet([1.0, 1.0, 1.0])
         k[1:3] .~ Categorical(w)
-    end))
+    end); discrete = (; k = C3))
 case("A30b", "MethodError: Categorical(::Float64)", :(begin
         w ~ Dirichlet([1.0, 1.0, 1.0])
         k[1:3] .~ Categorical.(w)
-    end))
+    end); discrete = (; k = C3))
 
 # =============================================================================
 # B. Observed array (data), top level
@@ -386,6 +388,8 @@ case("C03", "valid: one draw (broadcast over numbers)", :(begin a .~ Normal(m, s
     inputs = (; m = M, s = S), refs = ("one draw" => ca,))
 case("C04", "valid: one draw (broadcast over numbers)", :(begin a .~ Normal.(m, s) end);
     inputs = (; m = M, s = S), refs = ("one draw" => ca,))
+case("C04b", "valid with supplied scalar a: one draw", :(begin a .~ Normal.(m, s) end);
+    inputs = (; m = M, s = S), obs = (; a = 0.2))
 cav(v) = sum(ref_normal.(v.a, MVEC, S))
 case("C05", "MethodError: Normal(::Vector, ::Float64)", :(begin a ~ Normal(mvec, s) end);
     inputs = (; mvec = MVEC, s = S), refs = ("a is 3 elements, per-element mean" => cav,))
@@ -393,6 +397,8 @@ case("C06", "invalid: the right-hand side is a Vector{Normal}", :(begin a ~ Norm
     inputs = (; mvec = MVEC, s = S), refs = ("a is 3 elements, per-element mean" => cav,))
 case("C07", "valid only if a is a 3-array", :(begin a .~ Normal.(mvec, s) end);
     inputs = (; mvec = MVEC, s = S), refs = ("a is 3 elements, per-element mean" => cav,))
+case("C07b", "valid with supplied a: one Normal per element", :(begin a .~ Normal.(mvec, s) end);
+    inputs = (; mvec = MVEC, s = S), obs = (; a = Y3))
 case("C08", "MethodError: Normal(::Vector, ::Float64)", :(begin a .~ Normal(mvec, s) end);
     inputs = (; mvec = MVEC, s = S), refs = ("a is 3 elements, per-element mean" => cav,))
 

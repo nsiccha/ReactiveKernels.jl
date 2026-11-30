@@ -40,7 +40,7 @@ compact(body) = replace(string(Base.remove_linenums!(deepcopy(body))),
     r"#= [^=]* =# ?" => "")
 
 function run_case(id, julia, body; inputs = (;), obs = (;), refs = (), same = nothing,
-        jvals = (;))
+        jvals = (;), discrete = (;))
     println("\n### ", id, " | ", compact(body))
     println("    julia: ", julia)
     plan = try
@@ -77,9 +77,10 @@ function run_case(id, julia, body; inputs = (;), obs = (;), refs = (), same = no
         built = Base.invokelatest(build_kernel, plan)
         n = built.layout.total
         u = Float64[0.3 + 0.17 * i * (isodd(i) ? 1 : -1) for i in 1:n]
-        vals = Base.invokelatest(constrain, built.layout, u)
-        prior = Base.invokelatest(Base.invokelatest(prepare_query, built, plan, :prior), u)
-        lik = Base.invokelatest(Base.invokelatest(prepare_query, built, plan, :likelihood), u)
+        vals = Base.invokelatest(constrain, built.layout, u, discrete)
+        query_args = isempty(discrete) ? (u,) : (u, discrete)
+        prior = Base.invokelatest(Base.invokelatest(prepare_query, built, plan, :prior), query_args...)
+        lik = Base.invokelatest(Base.invokelatest(prepare_query, built, plan, :likelihood), query_args...)
         total = prior + lik
         TOTALS[id] = total
         println("    ACCEPTED coords=", n, " names=", collect(coordinate_names(built.layout)))
