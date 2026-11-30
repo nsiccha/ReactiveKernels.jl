@@ -8,14 +8,13 @@
 @_record_source @inline _rk_log1pexp_middle(x) =
     max(x, 0.0) + log1p(exp(-abs(x)))
 
-# Near zero, select the positive part without branching on the sign. Farther
-# out, the sign-specific expressions are faster on wider logit distributions.
-# The split at 1 changes only the evaluation cost: all three arms perform the
-# joint recipe's arithmetic, omitting an addition of zero for negative x.
+# Each sign-specific primal is smooth at zero, with derivative 1/2 there.
+# Splitting a near-zero value into its positive part and abs(x) gives ordinary
+# AD two nonsmooth intermediates whose selected derivatives need not cancel.
+# These arms retain the joint recipe's Float64 values, omitting an addition
+# of zero for negative x, without relying on the generated derivative rule.
 @_record_source @inline function _rk_log1pexp_middle(x::Float64)
-    if abs(x) <= 1.0
-        ifelse(x > 0.0, x, 0.0) + log1p(exp(-abs(x)))
-    elseif x > 0.0
+    if x > 0.0
         x + log1p(exp(-x))
     else
         log1p(exp(x))
@@ -25,7 +24,9 @@ end
 # A joint numerical graph keeps the expensive exponential available to both
 # the stable value and its partial. Planning selects the value-only recipe for
 # a primal call and the joint recipe for a derivative cut.
-@kernel rk_log1pexp_graph(x::Float64) = begin
+# Keep the generic real-input helper available (notably for Float32); the
+# result declarations retain the callable's existing Float64 output contract.
+@kernel rk_log1pexp_graph(x::Real) = begin
     value::Float64 = _rk_log1pexp_value(x)
     q::Float64 = exp(-abs(x))
     (value, partial::Float64) = (max(x, 0.0) + log1p(q), ifelse(x >= 0, 1.0, q) / (1 + q))
@@ -33,14 +34,18 @@ end
 end
 
 """
-    rk_log1pexp(x::Float64)
+    rk_log1pexp(x::Real)
 
 Stable `log(1 + exp(x))` with a generated scalar derivative rule. The joint
 value/partial graph shares `exp(-abs(x))`; neither tail evaluates `exp(abs(x))`.
 A primal-only call selects a value recipe that returns `x` for `x >= 34`
 without an `exp` and `exp(x)` for `x < -37` without a `log1p`, the same
-Float64 values. Ordinary supported AD backends select the joint
-value/partial recipe.
+Float64 values. The Float64 middle region uses sign-specific smooth
+expressions, so ordinary differentiation of that primal itself gives `1/2`
+at either signed zero. Supported AD adapters select the joint value/partial
+recipe.
+The result is Float64. Other real inputs retain the generic helper's
+arithmetic before that output conversion.
 """
 const rk_log1pexp = scalar_derivative_rule(rk_log1pexp_graph;
     primal=:value, partials=(x=:partial,), name=:rk_log1pexp)

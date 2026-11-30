@@ -16,6 +16,38 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.444
+
+`cpp_source` verifies authored input and inlined-call declarations against its
+concrete operand types, including unused formals and produced child arguments.
+Compatible declarations no longer block emission after the native declaration
+checks added in 0.1.443. Mismatches are refused without conversion; arbitrary
+shape-check callbacks remain unsupported.
+Source-local declarations convert assigned values as Julia does, including
+typed `let` and loop bindings. Lexical shadowing, assignment-expression values,
+and conversion errors retain their source semantics. A local that is not
+definitely bound in the emitted scope, or is declared in a `while` condition,
+is still refused rather than read from uninitialized C++ storage.
+Primal cuts of owned derivative graphs retain their local declarations and
+argument checks without losing the single-recipe inlining hint. The shared
+softplus and log-rising-factorial graphs accept
+their existing real inputs, including Float32 values and integer counts,
+while keeping their Float64 result declarations and numerical helpers.
+
+`cpp_source` preserves eager scalar `ifelse`, lazy `elseif` branches, typed
+`float`, scalar `zero`, `one`, `floatmax` and `inv`, and numerical tuple
+`first`/`last`. Tuple indexing no longer collides with an internal method
+lookup variable. The owned log-rising-factorial algorithm records its
+threshold literals in zero-argument source helpers, shared with the native
+compatibility aliases, so source emission can read its existing numerical
+algorithm without capturing model configuration. Runtime data and numerical
+globals retain their existing input requirements.
+
+The owned Float64 softplus primal uses smooth sign-specific expressions at
+signed zero. Ordinary differentiation of emitted code now returns the correct
+midpoint derivative while preserving its Float64 primal values; the generic
+fallback and generated derivative adapters are unchanged.
+
 ## 0.1.443
 
 - Dotted literal powers retain Julia's `Base.literal_pow` dispatch, including

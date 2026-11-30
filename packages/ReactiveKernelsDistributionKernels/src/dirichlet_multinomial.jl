@@ -62,7 +62,7 @@ Endpoints: `logpdf(observed)`.
     # loggamma(alpha_sum) - loggamma(n + alpha_sum), which cancels the same
     # way once alpha_sum is large; the law tends to the multinomial there.
     shared::Float64 = -logrising(alpha_sum, checked_n)
-    literal::Bool = maximum(checked_alpha; init = 0.0) < _LOGRISING_STIRLING_MIN
+    literal::Bool = maximum(checked_alpha; init = 0.0) < _logrising_stirling_min()
 
     logpdf(observed)::Float64 = begin
         # Count-only work must not acquire a dependency on alpha through a

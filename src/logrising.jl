@@ -10,10 +10,19 @@
 # counts and shapes take the `loggamma`/`digamma` difference. The partial in
 # `m` is digamma(a + m); a count is data, so ordinary AD selects only the
 # `a` cut.
-const _LOGRISING_PRODUCT_MAX = 64
-const _LOGRISING_SHAPE_MAX = 1073741824.0
-const _LOGRISING_FLOAT32_MAX = floatmax(Float32)
-const _LOGRISING_STIRLING_MIN = 256
+# These are algorithm-selection thresholds, justified by the product overflow
+# and Stirling remainder bounds below, not model configuration or input sizes.
+# Record their single source so every backend can read the same owned primal.
+@_record_source @inline _logrising_product_max() = 64
+@_record_source @inline _logrising_shape_max() = 1073741824.0
+@_record_source @inline _logrising_float32_max() = floatmax(Float32)
+@_record_source @inline _logrising_stirling_min() = 256
+
+# Keep the existing native aliases for consumers of these internal names.
+const _LOGRISING_PRODUCT_MAX = _logrising_product_max()
+const _LOGRISING_SHAPE_MAX = _logrising_shape_max()
+const _LOGRISING_FLOAT32_MAX = _logrising_float32_max()
+const _LOGRISING_STIRLING_MIN = _logrising_stirling_min()
 
 # Subtract the Stirling expansions (DLMF 5.11.1–2) at a and a+m. log1p(m/a)
 # retains their separation even if a+m rounds to a. The correction uses
@@ -107,7 +116,7 @@ end
     # One logarithm per group of factors: Float64 can hold 32 factors below
     # 2^30 + 64. For Float32, use at most 16 factors below 256, or four
     # across the full shape range.
-    wide = floatmax(float(a)) > _LOGRISING_FLOAT32_MAX
+    wide = floatmax(float(a)) > _logrising_float32_max()
     half = !wide
     each = wide ? false : a + m > 256
     none = (zero(a), zero(a))
@@ -135,14 +144,14 @@ function _logrising_gamma_difference end
 function _logrising_count_partial end
 
 @_record_source @inline function _logrising_product_domain(a, m)
-    return (m >= 0) & (m <= _LOGRISING_PRODUCT_MAX) & (m == floor(m)) &
-        (a > 0) & (a <= _LOGRISING_SHAPE_MAX)
+    return (m >= 0) & (m <= _logrising_product_max()) & (m == floor(m)) &
+        (a > 0) & (a <= _logrising_shape_max())
 end
 
 # The expansion holds for any finite count m >= 0 once both a and a + m are
 # at least _LOGRISING_STIRLING_MIN; whole counts are not required.
 @_record_source @inline function _logrising_stirling_domain(a, m)
-    return (a >= _LOGRISING_STIRLING_MIN) & isfinite(a) &
+    return (a >= _logrising_stirling_min()) & isfinite(a) &
         (m >= 0) & isfinite(zero(a) + m)
 end
 
@@ -166,7 +175,10 @@ end
         _logrising_stirling(a, m, true) : _logrising_gamma_difference(a, m))
 end
 
-@kernel _rk_logrising_graph(a::Float64, m::Float64) = begin
+# Shapes retain their arithmetic type (including Float32's shorter product
+# chunks), while counts may be integral or real. Only the published values
+# and partials convert to Float64; input declarations must not reject counts.
+@kernel _rk_logrising_graph(a::Real, m::Real) = begin
     y::Float64 = _logrising_value(a, m)
     (y, dy_da::Float64) = _logrising_joint(a, m)
     dy_dm::Float64 = _logrising_count_partial(a, m)
