@@ -186,16 +186,17 @@ end
 # Σ log F[i, i] of a K×K lower-triangular Cholesky factor, checking the
 # positive diagonal and the zero upper triangle.
 @traceable function _cholesky_factor_logdet(F, k)
-    size(F) == (k, k) || throw(DimensionMismatch("MvNormalCholesky slices " *
-        "have length $k, but the factor has size $(size(F))"))
+    size(F) == (k, k) || throw(DimensionMismatch("MvNormalCholesky or " *
+        "MvTDistCholesky slices have length $k, but the factor has size " *
+        "$(size(F))"))
     logdet = 0.0
     for i in 1:k
         ReactiveKernels._runtime_check(F[i, i] > 0,
-            ArgumentError("MvNormalCholesky factor has a nonpositive diagonal entry"))
+            ArgumentError("MvNormalCholesky or MvTDistCholesky factor has a nonpositive diagonal entry"))
         for j in 1:k
             if j > i
                 ReactiveKernels._runtime_check(iszero(F[i, j]),
-                    ArgumentError("MvNormalCholesky factor is not lower triangular"))
+                    ArgumentError("MvNormalCholesky or MvTDistCholesky factor is not lower triangular"))
             end
         end
         logdet += log(F[i, i])
@@ -217,7 +218,7 @@ end
     end
     if i == j
         ReactiveKernels._runtime_check(s > 0,
-            ArgumentError("MvNormal covariance is not positive definite"))
+            ArgumentError("MvNormal covariance or MvTDist scale matrix is not positive definite"))
         sqrt(s)
     else
         s / F[j, j]
@@ -225,15 +226,16 @@ end
 end
 
 @traceable function _covariance_cholesky(Sigma, k)
-    size(Sigma) == (k, k) || throw(DimensionMismatch("MvNormal slices " *
-        "have length $k, but the covariance has size $(size(Sigma))"))
+    size(Sigma) == (k, k) || throw(DimensionMismatch("MvNormal or MvTDist " *
+        "slices have length $k, but the covariance or scale matrix has size " *
+        "$(size(Sigma))"))
     F = zeros(eltype(Sigma), k, k)
     factor_entry = zero(eltype(Sigma))
     for i in 1:k
         for j in 1:k
             if j < i
                 ReactiveKernels._runtime_check(abs(Sigma[i, j] - Sigma[j, i]) <= 1e-8,
-                    ArgumentError("MvNormal covariance is not symmetric"))
+                    ArgumentError("MvNormal covariance or MvTDist scale matrix is not symmetric"))
             end
         end
         for j in 1:k
@@ -260,11 +262,12 @@ _covariance_cholesky(Sigma::AbstractMatrix{Float64}, k) =
     _covariance_cholesky!(zeros(Float64, k, k), Sigma, k)
 
 function _covariance_cholesky!(F::Matrix{Float64}, Sigma::AbstractMatrix{Float64}, k)
-    size(Sigma) == (k, k) || throw(DimensionMismatch("MvNormal slices " *
-        "have length $k, but the covariance has size $(size(Sigma))"))
+    size(Sigma) == (k, k) || throw(DimensionMismatch("MvNormal or MvTDist " *
+        "slices have length $k, but the covariance or scale matrix has size " *
+        "$(size(Sigma))"))
     for j in 1:k, i in (j + 1):k
         ReactiveKernels._runtime_check(abs(Sigma[i, j] - Sigma[j, i]) <= 1e-8,
-            ArgumentError("MvNormal covariance is not symmetric"))
+            ArgumentError("MvNormal covariance or MvTDist scale matrix is not symmetric"))
     end
     # The upper triangle is zeroed before the factor loop, not inside it:
     # stores to `F` between the loop's reads of `F` make native Enzyme reverse
@@ -278,7 +281,7 @@ function _covariance_cholesky!(F::Matrix{Float64}, Sigma::AbstractMatrix{Float64
             d -= F[j, p] * F[j, p]
         end
         ReactiveKernels._runtime_check(d > 0,
-            ArgumentError("MvNormal covariance is not positive definite"))
+            ArgumentError("MvNormal covariance or MvTDist scale matrix is not positive definite"))
         pivot = sqrt(d)
         F[j, j] = pivot
         for i in (j + 1):k
@@ -337,6 +340,97 @@ for a symmetric positive-definite covariance `Sigma`, through its lower
 Cholesky factor. Native and compiled execution both check the covariance
 at runtime.
 """ _mvnormal_slices_logpdf
+
+# ── multivariate Student-t slices ────────────────────────────────────
+
+# The degrees of freedom `nu` of a multivariate t, shared by every slice:
+# positive and finite (an infinite `nu` is the multivariate normal, which is
+# its own family).
+@traceable function _check_mvt_dof(nu)
+    ReactiveKernels._runtime_check((nu > 0) & (nu < Inf),
+        ArgumentError("MvTDist or MvTDistCholesky degrees of freedom nu must be positive and finite"))
+    return nothing
+end
+
+# The density of the slices from their solved margins `Z` (`F z = x - mu`):
+# per slice, `loggamma((nu + k)/2) - loggamma(nu/2) - k/2 log(nu pi) - logdet
+# - (nu + k)/2 log1p(z'z / nu)`, `logdet` the factor's `Σ log F[i, i]`
+# (Stan's `multi_student_t_cholesky`). One squared norm per slice, the
+# normalizing terms once for all slices.
+@traceable function _solved_rows_mvt_logpdf(Z, nu, logdet)
+    k, groups = size(Z)
+    if groups == 0
+        0.0
+    else
+        tail = sum(log1p.(vec(sum(Z .^ 2; dims = 1)) ./ nu))
+        groups * (DistributionKernelSources.loggamma((nu + k) / 2) -
+            DistributionKernelSources.loggamma(nu / 2) -
+            0.5k * log(nu * pi) - logdet) - 0.5(nu + k) * tail
+    end
+end
+
+# The same density over `Float64` solved margins, in the order the solve
+# writes them, with no temporaries.
+function _solved_rows_mvt_logpdf(Z::AbstractMatrix{Float64}, nu::Float64,
+        logdet::Float64)
+    k, groups = size(Z)
+    groups == 0 && return 0.0
+    tail = 0.0
+    @inbounds for g in 1:groups
+        squares = 0.0
+        for i in 1:k
+            z = Z[i, g]
+            squares += z * z
+        end
+        tail += log1p(squares / nu)
+    end
+    return groups * (DistributionKernelSources.loggamma((nu + k) / 2) -
+        DistributionKernelSources.loggamma(nu / 2) -
+        0.5k * log(nu * pi) - logdet) - 0.5(nu + k) * tail
+end
+
+@traceable _lower_solve_rows_mvt_logpdf(X, F, nu, logdet) =
+    _solved_rows_mvt_logpdf(_lower_solve_rows(X, F), nu, logdet)
+
+@traceable function _mvt_slices_core(o, B, nu, mu, F, logdet)
+    return _lower_solve_rows_mvt_logpdf(
+        _slice_rows(o, B) .- _arg_rows(mu), F, nu, logdet)
+end
+
+@traceable function _mvt_cholesky_slices_logpdf(o, B, nu, mu, F)
+    groups, k = _slice_count(o, B), _slice_length(o, B)
+    _check_slice_vector_arg("the MvTDistCholesky location", mu, groups, k)
+    _check_mvt_dof(nu)
+    return _mvt_slices_core(o, B, nu, mu, F, _cholesky_factor_logdet(F, k))
+end
+
+@doc """
+    _mvt_cholesky_slices_logpdf(o, B, nu, mu, F)
+
+Σ over the slices `x_g` of `B` (orientation `o`) of
+`logpdf(MvTDist(nu, mu_g, F * F'), x_g)`: the multivariate Student-t with
+`nu` degrees of freedom, location `mu_g` and scale matrix `F * F'`, `F` its
+lower-triangular Cholesky factor (Stan's `multi_student_t_cholesky`). `nu`
+is a shared positive scalar, `mu` a shared K-vector or a
+[`_PerSlice`](@ref) argument. Shares the multivariate normal slices' solve
+and factor checks; `nu` and the factor are checked at runtime.
+""" _mvt_cholesky_slices_logpdf
+
+@traceable function _mvt_slices_logpdf(o, B, nu, mu, Sigma)
+    groups, k = _slice_count(o, B), _slice_length(o, B)
+    _check_slice_vector_arg("the MvTDist location", mu, groups, k)
+    _check_mvt_dof(nu)
+    F = _covariance_cholesky(Sigma, k)
+    return _mvt_slices_core(o, B, nu, mu, F, _factor_diagonal_logdet(F, k))
+end
+
+@doc """
+    _mvt_slices_logpdf(o, B, nu, mu, Sigma)
+
+Σ over the slices `x_g` of `B` of `logpdf(MvTDist(nu, mu_g, Sigma), x_g)`
+for a symmetric positive-definite scale matrix `Sigma`, through its lower
+Cholesky factor (the `MvNormal` slices' factorization and checks).
+""" _mvt_slices_logpdf
 
 # ── one observed vector per plate cell ───────────────────────────────
 
@@ -433,6 +527,25 @@ end
 
 function _mvnormal_slices_pointwise(o, B, mu, Sigma)
     return _mvnormal_cholesky_slices_pointwise(o, B, mu,
+        _covariance_cholesky(Sigma, _slice_length(o, B)))
+end
+
+function _mvt_cholesky_slices_pointwise(o, B, nu, mu, F)
+    groups, k = _slice_count(o, B), _slice_length(o, B)
+    _check_slice_vector_arg("the MvTDistCholesky location", mu, groups, k)
+    _check_mvt_dof(nu)
+    logdet = _cholesky_factor_logdet(F, k)
+    X = _slice_rows(o, B) .- _arg_rows(mu)
+    out = zeros(promote_type(eltype(X), eltype(F), typeof(float(nu))), groups)
+    for g in 1:groups
+        # Each slice is the shared core's one-row case.
+        out[g] = _lower_solve_rows_mvt_logpdf(X[g:g, :], F, nu, logdet)
+    end
+    return out
+end
+
+function _mvt_slices_pointwise(o, B, nu, mu, Sigma)
+    return _mvt_cholesky_slices_pointwise(o, B, nu, mu,
         _covariance_cholesky(Sigma, _slice_length(o, B)))
 end
 

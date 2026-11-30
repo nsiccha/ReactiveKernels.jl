@@ -65,6 +65,70 @@ done
 (( plain_copy_rejected > 0 )) || {
   echo 'no tested compiler gets the plain-copy control wrong, so the stable_* checks prove nothing here; include a Clang' >&2
   exit 1; }
+# Bit counts. llvm.ctpop, llvm.ctlz and llvm.cttz must print what LLVM's own
+# code for the module prints, in the form that uses compiler builtins and in
+# the ISO C form, and neither form may count with a loop.
+"$cbe" "$source_root/cbe_bit_counts.ll" -o "$output/bit-counts.c"
+"$reference_clang" -O2 -c "$source_root/cbe_bit_counts.ll" -o "$output/bit-counts-reference.o" \
+  > "$output/bit-counts-reference-build.log" 2>&1
+"$reference_clang" -std=c17 -O2 "$source_root/cbe_bit_counts_driver.c" \
+  "$output/bit-counts-reference.o" -o "$output/bit-counts-reference" \
+  >> "$output/bit-counts-reference-build.log" 2>&1
+"$output/bit-counts-reference" > "$output/bit-counts-reference.out"
+for cc in "${compilers[@]}"; do
+  for standard in c17 c23; do
+    for form in builtin iso-c; do
+      name="$(basename -- "$cc")-$standard-bit-counts-$form"
+      # -U leaves the builtins on; -D selects the ISO C form for every count.
+      if [[ $form == builtin ]]; then choice=-U; else choice=-D; fi
+      "$cc" "-std=$standard" -O2 -Werror=attributes "${choice}LLVM_CBE_NO_BUILTIN_BIT_COUNTS" \
+        "$output/bit-counts.c" "$source_root/cbe_bit_counts_driver.c" \
+        -o "$output/$name" > "$output/$name-build.log" 2>&1
+      "$output/$name" > "$output/$name.out" 2> "$output/$name.err"
+      cmp "$output/bit-counts-reference.out" "$output/$name.out" || {
+        echo "$name: output differs from the LLVM reference" >&2; exit 1; }
+      printf '%s: PASS, output equals the LLVM reference\n' "$name"
+    done
+  done
+  # Clang's optimized LLVM IR for the generated C shows what the C compiled to.
+  if "$cc" --version | grep -qi clang; then
+    "$cc" -std=c17 -O2 -S -emit-llvm "$output/bit-counts.c" \
+      -o "$output/$(basename -- "$cc")-bit-counts-optimized.ll" \
+      > "$output/$(basename -- "$cc")-bit-counts-optimized.log" 2>&1
+  fi
+done
+python3 - "$output" <<'PYCODE'
+from pathlib import Path
+import re
+import sys
+output = Path(sys.argv[1])
+operations, widths = ("ctpop", "ctlz", "cttz"), (8, 16, 32, 64)
+# The exporter's helpers: twelve scalar ones, and for each of the six vector
+# intrinsics the per-element helper and its wrapper.
+helpers = dict(re.findall(
+    r"^static __forceinline [^\n(]*\b(llvm_OC_(?:ctpop|ctlz|cttz)_OC_\w+)\((.*?)^\}",
+    (output / "bit-counts.c").read_text(), re.M | re.S))
+expected = {f"llvm_OC_{op}_OC_i{w}" for op in operations for w in widths}
+expected |= {f"llvm_OC_{op}_OC_{v}{s}" for op in operations
+             for v in ("v4i32", "v2i64") for s in ("", "_devec")}
+assert set(helpers) == expected, sorted(set(helpers) ^ expected)
+for name, body in helpers.items():
+    assert not re.search(r"\b(for|while|goto)\b", body), f"{name} counts with a loop:\n{body}"
+print("bit counts: none of the %d generated helpers has a loop" % len(helpers))
+optimized = sorted(output.glob("*-bit-counts-optimized.ll"))
+assert optimized, "no Clang among the compilers, so no optimized LLVM IR to inspect; include one"
+for path in optimized:
+    functions = dict(re.findall(r"^define [^@]*@(\w+)\((.*?)^\}", path.read_text(), re.M | re.S))
+    for op in operations:
+        for w in widths:
+            for name in [f"{op}_i{w}"] + ([f"{op}_nonzero_i{w}"] if op != "ctpop" else []):
+                body = functions[name]
+                calls = re.findall(r"@llvm\.[\w.]+", body)
+                assert calls == [f"@llvm.{op}.i{w}"], (path.name, name, calls, body)
+                assert not re.search(r"\b(br|phi|switch)\b", body), (path.name, name, body)
+    print("bit counts: %s compiles each of the 20 scalar functions to one call of its LLVM intrinsic"
+          % path.name.removesuffix("-bit-counts-optimized.ll"))
+PYCODE
 # A freeze the exporter cannot lower must be diagnosed, in release builds too,
 # without an unexplained trap.
 python3 - "$cbe" "$source_root/cbe_unsupported_freeze.ll" "$output" <<'PYCODE'
@@ -77,8 +141,8 @@ result = subprocess.run([cbe, source, "-o", str(Path(output) / "unsupported.c")]
 log = Path(output) / "unsupported-freeze.log"
 log.write_bytes(result.stdout)
 assert result.returncode > 0, (result.returncode, result.stdout.decode())
-for detail in (b"freeze of an integer wider than 64 bits other than i128 is not supported",
-               b"freeze i100", b"in function unsupported_freeze"):
+for detail in (b"freeze of a scalable vector is not supported",
+               b"freeze <vscale x 2 x i32>", b"in function unsupported_freeze"):
     assert detail in result.stdout, result.stdout.decode()
 print("unsupported freeze: diagnosed export failure (exit %d)" % result.returncode)
 PYCODE

@@ -832,13 +832,16 @@ coefficient block. Two kinds of family:
   `b[ax] ~ D` (`_vector`) — every slice of the array one draw of the
   multivariate `D`. Stems: `mvnormal_cholesky` (`args = (arg1 = mean,
   arg2 = factor)`), `mvnormal` (`(arg1 = mean, arg2 = covariance)`),
-  `dirichlet` (`(arg1 = concentration,)`, rows/cols only) and
-  `ordered_normal` (`(arg1 = m, arg2 = s, arg3 = K)` for
-  `Ordered(Normal(m, s), K)`, rows/cols only). A vector argument is a
-  shared value or a per-slice `:(eachrow(M))` / `:(eachcol(M))`
-  expression; matrices and scalars are shared. Multivariate normal slices
-  are centered (the entries are the coordinates); simplex and ordered
-  slices constrain along each slice.
+  `mvt_cholesky` (`(arg1 = nu, arg2 = location, arg3 = factor)` for
+  `MvTDistCholesky(nu, mu, F)`), `mvt` (`(arg1 = nu, arg2 = location,
+  arg3 = scale)` for `MvTDist(nu, mu, Sigma)`), `dirichlet`
+  (`(arg1 = concentration,)`, rows/cols only) and `ordered_normal`
+  (`(arg1 = m, arg2 = s, arg3 = K)` for `Ordered(Normal(m, s), K)`,
+  rows/cols only). A vector argument is a shared value or a per-slice
+  `:(eachrow(M))` / `:(eachcol(M))` expression; matrices and scalars are
+  shared. Multivariate normal and Student-t slices are centered (the
+  entries are the coordinates); simplex and ordered slices constrain along
+  each slice.
 
 A `phi ~ Dirichlet(alpha)` simplex is not an array parameter: it stays a
 [`VectorParameter`](@ref), which definitions already read as a model-level

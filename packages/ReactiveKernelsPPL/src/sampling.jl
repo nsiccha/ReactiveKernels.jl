@@ -273,7 +273,8 @@ _builtin_rhs_head(head::Symbol) =
          :Gaussian, :Bernoulli, :Poisson, :Binomial, :NegativeBinomial,
          :NegativeBinomial2, :Gamma, :Beta, :BetaBinomial2, :BetaKappa,
          :CircularVonMises, :Categorical, :CategoricalLogit, :OrderedLogistic, :Ordinal,
-         :Multinomial, :MvNormal, :MvNormalCholesky, :VonMises,
+         :Multinomial, :MvNormal, :MvNormalCholesky, :MvTDist,
+         :MvTDistCholesky, :VonMises,
          :InverseGaussian, :HurdlePoisson, :ZeroInflatedPoisson,
          :ZeroInflatedBinomial))
 _builtin_rhs_head(head) = false

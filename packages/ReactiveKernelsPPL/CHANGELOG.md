@@ -16,9 +16,7 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
-## 0.1.290
-
-Draft integration: focused executable validation remains in progress.
+## 0.1.291
 
 Built-in location-scale observations accept integer and Float32 numerical
 arguments again after ReactiveKernels 0.1.443 began enforcing authored input
@@ -129,7 +127,7 @@ Observed scalar-law slices retain their authored selection. For example,
 has three elements; changing the unselected tail does not change its density.
 Authored loops and data-indexed gathers follow the same rule, including
 empty selections. This replaces the previous full-response coverage refusal
-under the user's selection decision `1stmpbw`. Bounds checks remain, and
+with exact Julia selection. Bounds checks remain, and
 missing entries are skipped automatically within the selected entries.
 Array-valued observation cells select their outer cells and per-index
 operands before evaluating each cell's broadcast.
@@ -138,9 +136,6 @@ operands before evaluating each cell's broadcast.
 reads as an argument, each with the message a binding raises for an array
 there. Its `observation_names` map retains public names for selected responses.
 The shorter positional constructors supply empty records for both fields.
-Acceptance must establish densities and ordinary native gradients against
-Julia, including changed data shapes, and bounded emitted-body growth. The
-draft's static checks alone do not establish those results.
 Wren's `@addloglikelihood value` translates to a fresh named value scored by
 `LogDensity(identity)`. Its contribution belongs to `likelihood`; the model's
 prior remains separate. Generated names avoid every authored input and
@@ -192,6 +187,40 @@ array itself implements a whole-event sampling law.
 
 The bracketed joint-response compatibility form remains until its consumers
 adopt explicit row syntax.
+
+## 0.1.290
+
+Multivariate Student-t slice priors: `eachrow(B[a, b]) .~ D`,
+`eachcol(B[a, b]) .~ D` and the one vector `b[ax] ~ D` take
+`D = MvTDistCholesky(nu, mu, F)` (Stan's `multi_student_t_cholesky`: `nu`
+degrees of freedom, location `mu`, scale matrix `F * F'` with `F` its lower
+Cholesky factor) and `D = MvTDist(nu, mu, Sigma)` (Distributions.jl's
+constructor, `Sigma` a symmetric positive-definite scale matrix). `nu` is a
+shared positive scalar: a literal, data, a definition or a sampled
+parameter. The location is shared or per slice
+(`MvTDistCholesky.(Ref(nu), eachrow(M), Ref(F))`); the scale is shared. The
+slices are centered (the entries are the coordinates), as for the
+multivariate normal slices, whose solve and factor checks they share. A
+density factor on a vector definition (`d ~ MvTDist(nu, m, S)`), pointwise
+queries (one density per slice) and prior draws (with Distributions
+loaded) cover them too. `0 < nu < Inf` is checked at runtime
+(`ArgumentError`); a literal `nu ≤ 0` is refused at lowering. Before,
+`MvTDistCholesky` was no RKPPL name (`lower_rkppl` threw "calls
+`MvTDistCholesky`, which is not defined") and `MvTDist` went to the
+external-law protocol, which reads no slices ("sampling RHS MvTDist needs
+sampling_geometry for parameter use").
+
+The factor and covariance checks the multivariate normal slices share with
+these name both families: "MvNormalCholesky or MvTDistCholesky factor has a
+nonpositive diagonal entry", "… is not lower triangular", "MvNormal
+covariance or MvTDist scale matrix is not symmetric" / "… is not positive
+definite". The checks themselves are unchanged.
+
+Not built yet: a multivariate t observed one vector per `@plate` cell
+(`y[i] ~ MvTDist(nu, mu, Sigma)`), a joint response
+(`[y1, y2] ~ MvTDistCholesky(...)`), a vector latent per `@plate` cell,
+and a per-slice `nu`. Not verified yet: `jax_source` of a model with these
+slices.
 
 ## 0.1.289
 

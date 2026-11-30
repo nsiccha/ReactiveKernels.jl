@@ -27,11 +27,20 @@ Upstream llvm-cbe refuses those; `llvm-cbe-freeze.patch` exports them with
 their LLVM meaning. Remaining unsupported LLVM instructions are still a backend
 limitation; the driver does not erase them.
 
+Upstream llvm-cbe also counts bits (`llvm.ctpop`, `llvm.ctlz`, `llvm.cttz`)
+with one loop iteration per bit, and C compilers keep that loop. Enzyme calls
+`ctpop` in every iteration of a loop that fills a reverse-pass cache; in the
+forced-inline EpiNow2 gradient these loops doubled the run time of the
+exported C. `llvm-cbe-bit-counts.patch` exports the counts for `i8`, `i16`,
+`i32` and `i64` without a loop.
+
 For Clang C compilation or C23, apply the accompanying
-`llvm-cbe-compat.patch` to that CBE revision, then `llvm-cbe-freeze.patch`, and
-rebuild. The reduced regression `check_cbe_compat.sh` checks allocation
-attributes, local inline linkage, integer-to-boolean truncation and `freeze`
-against LLVM's own code. Details, limits and tested compilers are recorded in
+`llvm-cbe-compat.patch` to that CBE revision, then `llvm-cbe-freeze.patch`,
+`llvm-cbe-bit-counts.patch` and `llvm-cbe-int-widths.patch` in any order, and
+rebuild. The reduced regression
+`check_cbe_compat.sh` checks allocation attributes, local inline linkage,
+integer-to-boolean truncation, `freeze` and the bit counts against LLVM's own
+code. Details, limits and tested compilers are recorded in
 `llvm-cbe-compat.txt`.
 
 Generated C must be compiled and numerically tested independently. CBE erases
@@ -39,6 +48,17 @@ pointer types and signedness in exported declarations; a small C adapter can
 provide the intended typed ABI using declarations matching the raw generated
 functions. `--define NAME=RAW_NAME` can rename entry points before LLVM emission
 to leave their public names available for that adapter.
+
+LLVM integers can have any width, and LLVM creates widths such as `i24` or
+`i48` itself, for example for a bit field or a table of small constants. The
+exporter computes an integer that is not 8, 16, 32, 64 or 128 bits wide
+wrongly, without a diagnostic, unless `llvm-cbe-int-widths.patch` is applied
+after `llvm-cbe-compat.patch`. With it such integers compute what LLVM
+computes, and so do the integer intrinsics for absolute value, saturating
+arithmetic, arithmetic with overflow, bit reversal and funnel shifts at every
+width. `check_cbe_int_widths.sh` compares the exported C of a generated module
+with LLVM's own code for it. What stays refused, and the evidence, is recorded
+in `llvm-cbe-int-widths.txt`.
 
 Source export does not establish cross-platform portability. In particular,
 C++ standard-library layouts, exception handling, and runtime symbols cannot

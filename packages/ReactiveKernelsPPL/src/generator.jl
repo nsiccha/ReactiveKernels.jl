@@ -1292,9 +1292,11 @@ import .._array_prior_cells
 # arguments, simplex / ordered slice transforms and the slice densities.
 import .._SliceRows, .._SliceCols, .._SliceWhole, .._PerSlice
 import .._mvnormal_cholesky_slices_logpdf, .._mvnormal_slices_logpdf
+import .._mvt_cholesky_slices_logpdf, .._mvt_slices_logpdf
 import .._dirichlet_slices_logpdf, .._ordered_normal_slices_logpdf
 import .._check_slice_vector_arg
 import .._mvnormal_cholesky_slices_pointwise, .._mvnormal_slices_pointwise
+import .._mvt_cholesky_slices_pointwise, .._mvt_slices_pointwise
 import .._dirichlet_slices_pointwise, .._ordered_normal_slices_pointwise
 import .._icar_slices_pointwise
 import .._simplex_slices_constrain, .._simplex_slices_logjac

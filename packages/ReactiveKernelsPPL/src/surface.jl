@@ -1951,7 +1951,8 @@ function _plan_rkppl(ast, nested_broadcasts::Set{Symbol}, input_data::Set{Symbol
             "deterministic density factor $(s.lhs) needs a scalar definition; " *
             "a vector definition takes an elementwise factor " *
             "(`$(s.lhs) .~ Normal.(0, s)`) or a joint `MvNormal` / " *
-            "`MvNormalCholesky` factor, or `.~` observes a data-derived vector")
+            "`MvNormalCholesky` / `MvTDist` / `MvTDistCholesky` factor, or " *
+            "`.~` observes a data-derived vector")
         _external_rhs(s.rhs) && _sfail(
             "deterministic density factor $(s.lhs) needs an admitted scalar distribution")
         rhs = _scalar_prior_call(s.lhs, s.rhs, ctx)
@@ -4023,8 +4024,8 @@ function _vector_density_factors(sample, factors, det, data, plate_specs, scans,
         end
     end
     for (i, s) in enumerate(factors)
-        !s.broadcast && _mv_head(s.rhs) in (:MvNormal, :MvNormalCholesky) &&
-            factor_value(s.lhs) || continue
+        !s.broadcast && _mv_joint_head(s.rhs) && factor_value(s.lhs) ||
+            continue
         factors[i] = SampleStmt(s.lhs, s.rhs, false, nothing, nothing,
             nothing, nothing, :vector)
     end
@@ -6336,7 +6337,8 @@ function _desugar_levels_cell(c, ivar::Symbol, g::Symbol, data)
     end
     _mv_head(obj) === nothing && _sfail("$where: a row `$col[$ivar, :]` " *
         "is one draw of a multivariate distribution (`MvNormal`, " *
-        "`MvNormalCholesky`, `Dirichlet`, `Ordered`)")
+        "`MvNormalCholesky`, `MvTDist`, `MvTDistCholesky`, `Dirichlet`, " *
+        "`Ordered`)")
     ax = lhs.args[3]
     if ax === :(:)
         K = _mv_slice_len(obj)
@@ -6350,13 +6352,15 @@ end
 
 # The slice length of a multivariate distribution call whose arguments
 # state it literally: `MvNormal(zeros(K), …)` / `MvNormalCholesky(ones(K),
-# …)` / a literal mean vector, `Dirichlet(K, a)` / a literal concentration
-# vector, `Ordered(D, K)`. `nothing` when it is not literal.
+# …)` / a literal mean vector, the location of `MvTDist(nu, zeros(K), …)`,
+# `Dirichlet(K, a)` / a literal concentration vector, `Ordered(D, K)`.
+# `nothing` when it is not literal.
 function _mv_slice_len(obj)
     h = _mv_head(obj)
     (h === nothing || obj.head !== :call || length(obj.args) < 2) &&
         return nothing
-    a = obj.args[2]
+    h in (:MvTDist, :MvTDistCholesky) && length(obj.args) < 3 && return nothing
+    a = obj.args[h in (:MvTDist, :MvTDistCholesky) ? 3 : 2]
     lit(x) = x isa Int && x >= 1 ? x : nothing
     if h === :Ordered
         return length(obj.args) == 3 ? lit(obj.args[3]) : nothing
@@ -13640,10 +13644,10 @@ end
 # Multivariate slice families (`mv_slices.jl`): the distribution head and
 # its family stem. An [`ArrayParameter`](@ref) slice family is
 # `<stem>_<slices>` (`:mvnormal_cholesky_rows`, `:dirichlet_cols`,
-# `:mvnormal_vector`, …).
+# `:mvnormal_vector`, `:mvt_cholesky_rows`, …).
 const _MV_SLICE_STEMS = (MvNormalCholesky = :mvnormal_cholesky,
-    MvNormal = :mvnormal, Dirichlet = :dirichlet, Ordered = :ordered_normal,
-    ICAR = :icar)
+    MvNormal = :mvnormal, MvTDistCholesky = :mvt_cholesky, MvTDist = :mvt,
+    Dirichlet = :dirichlet, Ordered = :ordered_normal, ICAR = :icar)
 
 # The head of a multivariate distribution `D(args...)` / `D.(args...)`
 # (`nothing` otherwise).
@@ -13655,11 +13659,17 @@ function _mv_head(rhs)
     return h
 end
 
-# Multivariate normals and an ICAR field also declare one vector
-# (`b[1:K] ~ MvNormal(...)`, `phi[1:N] ~ ICAR(node1, node2)`); a simplex and
-# an ordered vector keep their unsized declarations (`phi ~ Dirichlet(alpha)`,
-# `c ~ Ordered(Normal(0, 1), K)`).
-_mv_vector_head(rhs) = _mv_head(rhs) in (:MvNormalCholesky, :MvNormal, :ICAR)
+# Multivariate normals and Student-t's and an ICAR field also declare one
+# vector (`b[1:K] ~ MvNormal(...)`, `b[1:K] ~ MvTDist(...)`,
+# `phi[1:N] ~ ICAR(node1, node2)`); a simplex and an ordered vector keep their
+# unsized declarations (`phi ~ Dirichlet(alpha)`, `c ~ Ordered(Normal(0, 1), K)`).
+_mv_vector_head(rhs) = _mv_head(rhs) in
+    (:MvNormalCholesky, :MvNormal, :MvTDistCholesky, :MvTDist, :ICAR)
+
+# The joint vector laws a density factor on a vector definition may state
+# (`d ~ MvNormal(m, S)`); an ICAR field is a declaration only.
+_mv_joint_head(rhs) = _mv_head(rhs) in
+    (:MvNormal, :MvNormalCholesky, :MvTDist, :MvTDistCholesky)
 
 _is_slice_iterator(a) = a isa Expr && a.head === :call &&
     length(a.args) == 2 && a.args[1] in (:eachrow, :eachcol)
@@ -13768,6 +13778,28 @@ function _mv_slice_args(::Val{:MvNormal}, what, args)
     return (arg1 = _slice_vector_arg(what, :MvNormal, "mean", args[1]),
         arg2 = _slice_matrix_arg(what, :MvNormal, "covariance", args[2]))
 end
+# The multivariate Student-t, Distributions.jl's `MvTDist(nu, mu, Sigma)`
+# and its Cholesky form `MvTDistCholesky(nu, mu, F)` (Stan's
+# `multi_student_t_cholesky`): degrees of freedom, location, scale.
+function _mv_slice_args(::Val{:MvTDistCholesky}, what, args)
+    length(args) == 3 || _sfail("$what: `MvTDistCholesky` takes (degrees " *
+        "of freedom, location vector, scale Cholesky factor), got " *
+        "$(length(args)) arguments (a zero location is `zeros(K)`)")
+    return (arg1 = _slice_scalar_arg(what, :MvTDistCholesky,
+            "degrees of freedom", args[1]),
+        arg2 = _slice_vector_arg(what, :MvTDistCholesky, "location", args[2]),
+        arg3 = _slice_matrix_arg(what, :MvTDistCholesky,
+            "scale Cholesky factor", args[3]))
+end
+function _mv_slice_args(::Val{:MvTDist}, what, args)
+    length(args) == 3 || _sfail("$what: `MvTDist` takes (degrees of " *
+        "freedom, location vector, scale matrix), got $(length(args)) " *
+        "arguments (a zero location is `zeros(K)`)")
+    return (arg1 = _slice_scalar_arg(what, :MvTDist, "degrees of freedom",
+            args[1]),
+        arg2 = _slice_vector_arg(what, :MvTDist, "location", args[2]),
+        arg3 = _slice_matrix_arg(what, :MvTDist, "scale matrix", args[3]))
+end
 function _mv_slice_args(::Val{:Dirichlet}, what, args)
     if length(args) == 2
         # Symmetric `Dirichlet(K, a)` (Distributions.jl): K copies of `a`.
@@ -13839,6 +13871,7 @@ function _lower_array_slices(lhs, dims::Vector{Any}, slices::Symbol, rhs,
             rhs.args[1] : nothing
         _sfail("$what: each $noun is a vector, drawn by a multivariate " *
             "distribution — `MvNormalCholesky(mu, F)`, `MvNormal(mu, " *
+            "Sigma)`, `MvTDistCholesky(nu, mu, F)`, `MvTDist(nu, mu, " *
             "Sigma)`, `Dirichlet(alpha)` or `Ordered(Normal(m, s), K)` — " *
             "got $(repr(rhs))" * (h isa Symbol ? " (an elementwise prior " *
             "is `$lhs[a, b] .~ $h.(…)`)" : ""))

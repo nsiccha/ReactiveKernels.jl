@@ -29,14 +29,17 @@ end
 
 # Multivariate slice families (`mv_slices.jl`): family → (stem,
 # slices). `:rows` / `:cols` slice a two-axis array, `:vector` is a
-# one-axis array drawn once; simplex and ordered slices are two-axis only
+# one-axis array drawn once (multivariate normals and Student-t's);
+# simplex and ordered slices are two-axis only
 # (their one-vector forms are `phi ~ Dirichlet(alpha)`,
 # `c ~ Ordered(Normal(m, s), K)`). ICAR fields are one vector or the rows /
 # columns of an array, independent fields over one shared graph.
 const _MV_SLICE_FAMILIES = Dict{Symbol,Tuple{Symbol,Symbol}}(
     Symbol(stem, :_, sl) => (stem, sl)
     for (stem, sls) in ((:mvnormal_cholesky, (:rows, :cols, :vector)),
-        (:mvnormal, (:rows, :cols, :vector)), (:dirichlet, (:rows, :cols)),
+        (:mvnormal, (:rows, :cols, :vector)),
+        (:mvt_cholesky, (:rows, :cols, :vector)), (:mvt, (:rows, :cols, :vector)),
+        (:dirichlet, (:rows, :cols)),
         (:ordered_normal, (:rows, :cols)), (:icar, (:rows, :cols, :vector)))
     for sl in sls)
 
@@ -297,17 +300,20 @@ function _validate_elementwise_array(p::ArrayParameter)
 end
 
 # A density factor on a vector definition (`d .~ Normal.(m, s)`,
-# `d ~ MvNormal(m, S)`): the arguments of a declared array's elementwise or
+# `d ~ MvNormal(m, S)`, `d ~ MvTDist(nu, m, S)`): the arguments of a declared array's elementwise or
 # one-vector multivariate prior, over the definition's value. The value
 # fixes its extent, so a factor declares no axes.
+const _JOINT_VECTOR_STEMS = (:mvnormal, :mvnormal_cholesky, :mvt, :mvt_cholesky)
 function _validate_vector_factor(plan::StructuralPlan, p::ArrayParameter)
     isempty(p.dims) || _fail(p.label,
         "density factor $(p.name) on a definition declares no axes")
     _is_slice_array(p) || return _validate_elementwise_array(p)
     _slice_kind(p) === :vector &&
-        _slice_stem(p) in (:mvnormal, :mvnormal_cholesky) || _fail(p.label,
+        _slice_stem(p) in _JOINT_VECTOR_STEMS || _fail(p.label,
         "density factor $(p.name): a joint law on a vector definition is " *
-        "`MvNormal(mu, Sigma)` or `MvNormalCholesky(mu, F)`, got $(p.family)")
+        "`MvNormal(mu, Sigma)`, `MvNormalCholesky(mu, F)`, " *
+        "`MvTDist(nu, mu, Sigma)` or `MvTDistCholesky(nu, mu, F)`, got " *
+        "$(p.family)")
     return _validate_array_slices(plan, p; check_axes = false)
 end
 
@@ -451,6 +457,8 @@ _is_fill_call(a) = a isa Expr && a.head === :call && length(a.args) == 3 &&
 # entry per edge, read whole).
 _slice_roles(::Val{:mvnormal_cholesky}) = (arg1 = :vector, arg2 = :matrix)
 _slice_roles(::Val{:mvnormal}) = (arg1 = :vector, arg2 = :matrix)
+_slice_roles(::Val{:mvt_cholesky}) = (arg1 = :scalar, arg2 = :vector, arg3 = :matrix)
+_slice_roles(::Val{:mvt}) = (arg1 = :scalar, arg2 = :vector, arg3 = :matrix)
 _slice_roles(::Val{:dirichlet}) = (arg1 = :vector,)
 _slice_roles(::Val{:ordered_normal}) =
     (arg1 = :scalar, arg2 = :scalar, arg3 = :count)
@@ -546,6 +554,11 @@ function _validate_array_slices(plan::StructuralPlan, p::ArrayParameter;
         sd = p.args.arg2
         sd isa Real && !(sd > 0) && _fail(p.label, "array $(p.name): the " *
             "`Normal` scale is positive, got $(repr(sd))")
+    end
+    if _slice_stem(p) in (:mvt, :mvt_cholesky)
+        nu = p.args.arg1
+        nu isa Real && !(nu > 0) && _fail(p.label, "array $(p.name): the " *
+            "multivariate t's degrees of freedom are positive, got $(repr(nu))")
     end
     return nothing
 end
@@ -1830,10 +1843,12 @@ function _check_uniform_bounds(p::ArrayParameter, lo, hi)
     return nothing
 end
 
-# Layout transform of a slice array: centered multivariate normals are
-# the identity; simplex / ordered slices transform along each slice.
+# Layout transform of a slice array: centered multivariate normals and
+# Student-t's are the identity; simplex / ordered slices transform along each slice.
 _slice_transform(::Val{:mvnormal_cholesky}, kind) = :identity
 _slice_transform(::Val{:mvnormal}, kind) = :identity
+_slice_transform(::Val{:mvt_cholesky}, kind) = :identity
+_slice_transform(::Val{:mvt}, kind) = :identity
 _slice_transform(::Val{:dirichlet}, kind) = Symbol(:simplex_, kind)
 _slice_transform(::Val{:ordered_normal}, kind) = Symbol(:ordered_, kind)
 _slice_transform(::Val{:icar}, kind) = :identity
@@ -2538,6 +2553,8 @@ end
 # `Ordered` length is structural and not passed.
 _slice_density(::Val{:mvnormal_cholesky}) = :_mvnormal_cholesky_slices_logpdf
 _slice_density(::Val{:mvnormal}) = :_mvnormal_slices_logpdf
+_slice_density(::Val{:mvt_cholesky}) = :_mvt_cholesky_slices_logpdf
+_slice_density(::Val{:mvt}) = :_mvt_slices_logpdf
 _slice_density(::Val{:dirichlet}) = :_dirichlet_slices_logpdf
 _slice_density(::Val{:ordered_normal}) = :_ordered_normal_slices_logpdf
 
