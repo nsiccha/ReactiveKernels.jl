@@ -1,14 +1,16 @@
 LLVM-CBE compiler-compatibility experiment
 Upstream base: a13fcf3b27079f4989902594b7c72f81f75c5357
 
-Apply llvm-cbe-compat.patch and then llvm-cbe-freeze.patch to a separate
-upstream checkout, rebuild its llvm-cbe executable, then run:
+Apply llvm-cbe-compat.patch, then llvm-cbe-freeze.patch, then
+llvm-cbe-bit-counts.patch to a separate upstream checkout, rebuild its
+llvm-cbe executable, then run:
   bash check_cbe_compat.sh /path/to/llvm-cbe NEW_OUTPUT_DIR gcc clang-21 clang-22
-The script regenerates C from cbe_compat.ll and cbe_freeze.ll; it never
-rewrites emitted C. It compares the freeze results with LLVM's own code for
-cbe_freeze.ll, built by clang-22 (LLVM_REFERENCE_CLANG names another Clang).
-It also checks that a freeze the exporter cannot lower reports its function
-and instruction in release builds, with a nonzero exit rather than a signal.
+The script regenerates C from cbe_compat.ll, cbe_freeze.ll and
+cbe_bit_counts.ll; it never rewrites emitted C. It compares the freeze results
+and the bit counts with LLVM's own code for the same module, built by clang-22
+(LLVM_REFERENCE_CLANG names another Clang). It also checks that a freeze the
+exporter cannot lower reports its function and instruction in release builds,
+with a nonzero exit rather than a signal.
 
 Fixes and demonstrated failures:
 - LLVM allocsize parameter indices are zero based; GNU/Clang C alloc_size
@@ -56,6 +58,31 @@ without the compatibility patch):
   the freeze, for example a shift by the bit width or more, which is poison
   in LLVM and undefined in C.
 
+bit counts (llvm-cbe-bit-counts.patch, the third patch; it also applies to
+upstream alone and to upstream with only the compatibility patch):
+- Upstream CBE computes llvm.ctpop, llvm.ctlz and llvm.cttz with a loop over
+  the bits of the operand. GCC 15.2, Clang 21 and Clang 22 keep that loop at
+  -O2. Enzyme calls ctpop in every iteration of a loop that fills a
+  reverse-pass cache, to decide whether the cache has to grow, and ctlz when
+  it grows.
+- For i8, i16, i32 and i64 the generated helper now has no loop. ctlz and
+  cttz use __builtin_clzll and __builtin_ctzll under GCC and Clang. ctpop
+  uses __builtin_popcountll under Clang. Every other case is ISO C without a
+  loop or a branch: ctpop under GCC, and all three counts under any other
+  compiler or when the C build defines LLVM_CBE_NO_BUILTIN_BIT_COUNTS.
+- ctpop differs under GCC because of what GCC 15.2 emits: without a
+  population-count instruction enabled it compiles the builtin to a call of
+  libgcc's __popcountdi2 and the ISO C form to inline code; with -mpopcnt it
+  compiles the ISO C form to one popcnt instruction.
+- A zero operand of ctlz or cttz gives the bit width, also where the call
+  says that LLVM leaves the result unspecified for zero (second argument
+  true). __builtin_clzll(0) and __builtin_ctzll(0) are undefined in C, and
+  the exported C must not have undefined behavior where LLVM has only an
+  unspecified value. The price is one conditional move where the processor
+  has no instruction that is defined for zero.
+- Not changed: integers of any other width keep upstream's loop, and a vector
+  still calls the scalar helper once per element.
+
 2026-11-30 evidence on x86_64 Linux:
 GCC 15.2, Clang 21.1.8 and Clang 22.1.2, each in C17 and C23 mode, compiled
 and ran this regression with -Werror=attributes (six combinations, exit 0).
@@ -85,6 +112,44 @@ scratch/downstream rather than this general compiler experiment.
   microseconds per gradient. One gradient of each of the 23 fixtures, best of
   twelve interleaved rounds: 821 microseconds with the barrier and 790 without
   it for Clang 22, 1517 and 1617 for GCC.
+
+2026-11-30 bit-count evidence on x86_64 Linux, same compilers and standards:
+- check_cbe_compat.sh: cbe_bit_counts.ll calls the three intrinsics for i8,
+  i16, i32 and i64 with both values of the second argument, on <4 x i32> and
+  <2 x i64>, and in a loop shaped like the cache bookkeeping. Its driver
+  compares 12,316 to 12,484 operands per function with a count made one bit
+  at a time. All six builds print exactly what LLVM's own code prints (37
+  lines), with the builtins and with LLVM_CBE_NO_BUILTIN_BIT_COUNTS, also at
+  -O0, -O1 and -O3 and with -cbe-declare-locals-late. Clang 21 and Clang 22
+  compile each of the 20 scalar functions to one call of its LLVM intrinsic.
+- Control: on the exporter without this patch the script exits 1, because the
+  helpers contain a loop. The values are right there too. Three wrong
+  variants of the generated C (zero result 63, one bit off in a constant, the
+  width adjustment off by one) each fail the driver.
+- The unchanged forced-inline EpiNow2 gradient (optimized.ll, SHA-256
+  7d9002ad...3bf2, eight ctpop and eight ctlz calls): its C before and after
+  the patch (SHA-256 6e59cd35...6730 and 5d91d32f...e8b1) differs in the two
+  helpers only. Clang 21's optimized IR of the gradient function has 3,875
+  lines and 430 branches for the old C and 3,288 and 349 for the new one,
+  which contains the sixteen intrinsic calls again; LLVM's own IR has 2,798
+  and 320.
+- All 48 numbers of its 16 parity points (T = 15, 100, 365, 1000) are
+  bit-identical to LLVM 21's own code in each of the six builds and in three
+  builds with LLVM_CBE_NO_BUILTIN_BIT_COUNTS. Inputs are preserved and
+  repeated calls agree.
+- Cost, on a loaded shared host. One gradient at T = 1000, best of 25
+  interleaved rounds of 40 calls: LLVM 21's own code 92 microseconds; the old
+  C 182 (Clang 21), 181 (Clang 22) and 200 (GCC); the new C 90, 90 and 88;
+  the new C with LLVM_CBE_NO_BUILTIN_BIT_COUNTS 94, 93 and 91. At T = 365:
+  36; 69, 70 and 77; 36, 36 and 36; 37, 37 and 36.
+- One count through a function pointer, median of five batches of 200,000,
+  which includes about 1.3 ns for the call: population count 15.6 ns before
+  and 1.34 ns after with Clang 21, 22.1 and 1.36 with GCC; leading zeros 13.5
+  and 1.48 with Clang 21, 17.6 and 1.36 with GCC; LLVM's own code 1.3 to 1.7.
+  With __builtin_popcountll, GCC took 2.26 ns for the population count.
+- Not run: 32-bit targets, other architectures, MSVC and other compilers
+  without the GCC builtins. They get the ISO C form, which is tested here
+  only through LLVM_CBE_NO_BUILTIN_BIT_COUNTS under GCC and Clang.
 
 All generated model C is exporter output without textual postprocessing.
 The isolated build did not replace the parent's existing cbe-build22.

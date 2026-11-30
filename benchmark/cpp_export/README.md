@@ -27,11 +27,19 @@ Upstream llvm-cbe refuses those; `llvm-cbe-freeze.patch` exports them with
 their LLVM meaning. Remaining unsupported LLVM instructions are still a backend
 limitation; the driver does not erase them.
 
+Upstream llvm-cbe also counts bits (`llvm.ctpop`, `llvm.ctlz`, `llvm.cttz`)
+with one loop iteration per bit, and C compilers keep that loop. Enzyme calls
+`ctpop` in every iteration of a loop that fills a reverse-pass cache; in the
+forced-inline EpiNow2 gradient these loops doubled the run time of the
+exported C. `llvm-cbe-bit-counts.patch` exports the counts for `i8`, `i16`,
+`i32` and `i64` without a loop.
+
 For Clang C compilation or C23, apply the accompanying
-`llvm-cbe-compat.patch` to that CBE revision, then `llvm-cbe-freeze.patch`, and
-rebuild. The reduced regression `check_cbe_compat.sh` checks allocation
-attributes, local inline linkage, integer-to-boolean truncation and `freeze`
-against LLVM's own code. Details, limits and tested compilers are recorded in
+`llvm-cbe-compat.patch` to that CBE revision, then `llvm-cbe-freeze.patch` and
+`llvm-cbe-bit-counts.patch`, and rebuild. The reduced regression
+`check_cbe_compat.sh` checks allocation attributes, local inline linkage,
+integer-to-boolean truncation, `freeze` and the bit counts against LLVM's own
+code. Details, limits and tested compilers are recorded in
 `llvm-cbe-compat.txt`.
 
 Generated C must be compiled and numerically tested independently. CBE erases

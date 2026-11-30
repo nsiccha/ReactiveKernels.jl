@@ -1,0 +1,172 @@
+diff --git a/lib/Target/CBackend/CBackend.cpp b/lib/Target/CBackend/CBackend.cpp
+index 80f874c..bc4068e 100644
+--- a/lib/Target/CBackend/CBackend.cpp
++++ b/lib/Target/CBackend/CBackend.cpp
+@@ -4518,6 +4518,115 @@ static bool isSupportedIntegerSize(IntegerType &T) {
+ }
+ #endif
+ 
++// Body of the helper for llvm.ctpop, llvm.ctlz and llvm.cttz: it sets r, of
++// the C type TypeName, from the operand a.
++//
++// For i8, i16, i32 and i64 the body has no loop. It is a compiler builtin
++// where that gives the code the compiler emits for the LLVM intrinsic itself,
++// and otherwise, or when LLVM_CBE_NO_BUILTIN_BIT_COUNTS is defined, ISO C
++// without a loop or a branch:
++// - ctlz and cttz use __builtin_clzll and __builtin_ctzll under GCC and Clang.
++// - ctpop uses __builtin_popcountll under Clang only. GCC compiles that
++//   builtin to a call into libgcc unless the target has a population-count
++//   instruction enabled, and it compiles the ISO C form to that instruction
++//   when the target has one, so the ISO C form is never the slower one there.
++// Both forms return the bit width for a zero operand of ctlz and cttz,
++// whatever the is_zero_poison argument says: LLVM leaves that result
++// unspecified when the argument is true, and C must not turn it into
++// undefined behavior, which __builtin_clzll(0) and __builtin_ctzll(0) are.
++//
++// Every other width keeps the bit loop.
++static void printBitCountBody(raw_ostream &Out, unsigned Opcode,
++                              unsigned BitWidth, const std::string &TypeName) {
++  if (BitWidth != 8 && BitWidth != 16 && BitWidth != 32 && BitWidth != 64) {
++    Out << "  int i;\n";
++    Out << "  r = 0;\n";
++    Out << "  int bitwidth = " << BitWidth << ";\n";
++    switch (Opcode) {
++    case Intrinsic::ctpop:
++      Out << "  for (i = 0; i < bitwidth; i++)\n";
++      Out << "    if ( (a >> i ) & 1 )\n";
++      Out << "      r++;\n";
++      break;
++    case Intrinsic::ctlz:
++      Out << "  for (i = bitwidth - 1; i >= 0; i--)\n";
++      Out << "    if ( ((a >> i ) & 1) == 0 )\n";
++      Out << "      r++;\n";
++      Out << "    else\n";
++      Out << "      break;\n";
++      break;
++    default: // Intrinsic::cttz
++      Out << "  for (i = 0; i < bitwidth; i++)\n";
++      Out << "    if ( ((a >> i) & 1) == 0 )\n";
++      Out << "      r++;\n";
++      Out << "    else\n";
++      Out << "      break;\n";
++      break;
++    }
++    return;
++  }
++
++  // unsigned long long has at least 64 bits in every C implementation, so one
++  // family of builtins and one set of constants serve all four widths.
++  Out << "#if "
++      << (Opcode == Intrinsic::ctpop
++              ? "defined(__clang__)"
++              : "(defined(__GNUC__) || defined(__clang__))")
++      << " && !defined(LLVM_CBE_NO_BUILTIN_BIT_COUNTS)\n";
++  switch (Opcode) {
++  case Intrinsic::ctpop:
++    Out << "  r = (" << TypeName
++        << ")__builtin_popcountll((unsigned long long)a);\n";
++    break;
++  case Intrinsic::ctlz:
++    // The operand is zero extended, so the wider count has that many more
++    // leading zeros.
++    Out << "  r = (" << TypeName
++        << ")(a ? __builtin_clzll((unsigned long long)a) - "
++           "(int)(__CHAR_BIT__ * sizeof(unsigned long long) - "
++        << BitWidth << ") : " << BitWidth << ");\n";
++    break;
++  default: // Intrinsic::cttz
++    Out << "  r = (" << TypeName
++        << ")(a ? __builtin_ctzll((unsigned long long)a) : " << BitWidth
++        << ");\n";
++    break;
++  }
++  Out << "#else\n";
++  Out << "  unsigned long long x = a;\n";
++  switch (Opcode) {
++  case Intrinsic::ctpop:
++    break;
++  case Intrinsic::ctlz:
++    // Set every bit below the highest set bit: the count of set bits is then
++    // the number of bits the value needs.
++    Out << "  x |= x >> 1;\n";
++    Out << "  x |= x >> 2;\n";
++    Out << "  x |= x >> 4;\n";
++    Out << "  x |= x >> 8;\n";
++    Out << "  x |= x >> 16;\n";
++    Out << "  x |= x >> 32;\n";
++    break;
++  default: // Intrinsic::cttz
++    // Keep exactly the bits below the lowest set bit, all of them for zero.
++    Out << "  x = ~x & (x - 1) & 0x" << std::string(BitWidth / 4, 'f')
++        << "ull;\n";
++    break;
++  }
++  // Count the set bits of x, which is below 2^64: sums of 2, 4 and 8 bits,
++  // then the eight byte sums added up in the top byte.
++  Out << "  x = x - ((x >> 1) & 0x5555555555555555ull);\n";
++  Out << "  x = (x & 0x3333333333333333ull) + "
++         "((x >> 2) & 0x3333333333333333ull);\n";
++  Out << "  x = (x + (x >> 4)) & 0x0f0f0f0f0f0f0f0full;\n";
++  Out << "  x = ((x * 0x0101010101010101ull) >> 56) & 0xff;\n";
++  if (Opcode == Intrinsic::ctlz)
++    Out << "  r = (" << TypeName << ")(" << BitWidth << " - x);\n";
++  else
++    Out << "  r = (" << TypeName << ")x;\n";
++  Out << "#endif\n";
++}
++
+ void CWriter::printIntrinsicDefinition(FunctionType *funT, unsigned Opcode,
+                                        std::string OpName, raw_ostream &Out) {
+   // NOTE: If any intrinsic definition uses a header file, then we need to mark
+@@ -4752,44 +4861,18 @@ void CWriter::printIntrinsicDefinition(FunctionType *funT, unsigned Opcode,
+       break;
+ 
+     case Intrinsic::ctpop:
+-      cwriter_assert(retT == elemT);
+-      cwriter_assert(!isa<VectorType>(retT));
+-      cwriter_assert(elemT->getIntegerBitWidth() <= 64);
+-      Out << "  int i;\n";
+-      Out << "  r = 0;\n";
+-      Out << "  int bitwidth = " << elemT->getIntegerBitWidth() << ";\n";
+-      Out << "  for (i = 0; i < bitwidth; i++)\n";
+-      Out << "    if ( (a >> i ) & 1 )\n";
+-      Out << "      r++;\n";
+-
+-      break;
+-
+     case Intrinsic::ctlz:
+-      cwriter_assert(retT == elemT);
+-      cwriter_assert(!isa<VectorType>(retT));
+-      cwriter_assert(elemT->getIntegerBitWidth() <= 64);
+-      Out << "  int i;\n";
+-      Out << "  r = 0;\n";
+-      Out << "  int bitwidth = " << elemT->getIntegerBitWidth() << ";\n";
+-      Out << "  for (i = bitwidth - 1; i >= 0; i--)\n";
+-      Out << "    if ( ((a >> i ) & 1) == 0 )\n";
+-      Out << "      r++;\n";
+-      Out << "    else\n";
+-      Out << "      break;\n";
+-      break;
+-
+     case Intrinsic::cttz:
+       cwriter_assert(retT == elemT);
+       cwriter_assert(!isa<VectorType>(retT));
+       cwriter_assert(elemT->getIntegerBitWidth() <= 64);
+-      Out << "  int i;\n";
+-      Out << "  r = 0;\n";
+-      Out << "  int bitwidth = " << elemT->getIntegerBitWidth() << ";\n";
+-      Out << "  for (i = 0; i < bitwidth; i++)\n";
+-      Out << "    if ( ((a >> i) & 1) == 0 )\n";
+-      Out << "      r++;\n";
+-      Out << "    else\n";
+-      Out << "      break;\n";
++      {
++        std::string TypeName;
++        raw_string_ostream TypeOut(TypeName);
++        printTypeName(TypeOut, retT);
++        printBitCountBody(Out, Opcode, elemT->getIntegerBitWidth(),
++                          TypeOut.str());
++      }
+       break;
+ 
+     case Intrinsic::umax:
