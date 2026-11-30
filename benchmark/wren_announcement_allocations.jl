@@ -25,7 +25,8 @@ function inspect_allocations(constructor; n=2048, d=40, c=10)
             occursin("ReactiveKernels", string(frame.file)) &&
                 !occursin("wren_announcement_allocations.jl", string(frame.file))
         end
-        site = join(string.(first(frames, min(3, length(frames)))), " <- ")
+        site = join((string(frame.func, " at ", frame.file, ':', frame.line)
+            for frame in first(frames, min(3, length(frames)))), " <- ")
         key = (string(allocation.type), site)
         count, total = get(groups, key, (0, 0))
         groups[key] = (count + 1, total + allocation.size)
@@ -40,11 +41,11 @@ function inspect_allocations(constructor; n=2048, d=40, c=10)
     if !isempty(destination)
         mkpath(destination)
         open(joinpath(destination, string(nameof(constructor), "-kernel.txt")), "w") do io
-            show(io, MIME"text/plain"(), built.kernel_expr)
+            show(io, MIME"text/plain"(), kernel_expr(bound, built.layout))
             println(io)
         end
     end
-    return (; bound, built, q, u, bytes)
+    return (; bound, built, q, u, bytes, groups)
 end
 
 const RESULTS = [inspect_allocations(constructor) for constructor in (mnist_batch, mnist_manual)]
