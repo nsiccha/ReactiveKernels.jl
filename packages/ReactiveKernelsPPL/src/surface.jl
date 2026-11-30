@@ -1379,10 +1379,12 @@ function _sampling_scalar_law(rhs, scalars, arrays, definitions, data, mod)
     _scalar_sampling_constructor(rhs) || return false
     p = _constructor_parts(rhs)
     args = filter(a -> !Meta.isexpr(a, :parameters), p.args)
-    # Ref belongs outside a broadcast statement, never inside its wrapper.
+    # A dotted wrapper broadcasts Ref's value, including a shared law.
+    # An undotted wrapper still receives the Ref itself, which is not a law.
     if p.head in _DISTRIBUTION_WRAPPERS
         isempty(args) && return false
-        _scalar_sampling_constructor(first(args)) || return false
+        inner = p.dotted ? _scalar_broadcast_argument(first(args)) : first(args)
+        _scalar_sampling_constructor(inner) || return false
     end
     p.dotted || return true
     return all(enumerate(args)) do (i, arg)
@@ -1580,17 +1582,9 @@ function _plan_rkppl(ast, nested_broadcasts::Set{Symbol}, input_data::Set{Symbol
     plate_names = Set{Symbol}(nm for (nm, _, _, _) in plate_specs)
     detmap = Dict{Symbol,Any}(nm => rhs for (nm, rhs) in det)
     detnames_all = Set{Symbol}(nm for (nm, _) in det)
-    for s in sample
-        s.lhs in conditioned && !s.broadcast && s.dims === nothing || continue
-        rhs = s.rhs
-        rhs isa Expr && rhs.head === :call && first(rhs.args) in
-            union(keys(_PARAM_FAMILIES), (:HalfNormal, :HalfCauchy)) || continue
-        for argument in rhs.args[2:end]
-            _shape_of(argument, data, detmap, Dict{Symbol,Symbol}(), Set{Symbol}()) === :scalar ||
-                _sfail("conditioned scalar $(s.lhs) has a vector-valued distribution argument; " *
-                    "observe a vector with `.~`")
-        end
-    end
+    # Conditioned scalar constructors use the same argument checks as free
+    # scalars in `_lower_parameters`. Their bound inputs have unknown shape
+    # here; the constructor context and each binding validate whole results.
     # Derived responses (`.~` over a deterministic definition, either
     # order): data-like everywhere downstream — excluded from the sampled
     # name table (mixture/coef-prior/param positions keep treating them
@@ -9805,12 +9799,36 @@ end
 function _dot2call_spine_arg(lhs, f, i, a, whole, ctx)
     if f in _DOT_WRAPPERS && i == 1
         return _dot2call_nested_object(lhs, a, whole, ctx)
-    elseif get(_LINK_SLOTS, f, 0) == i
+    end
+    a = _broadcast_argument_arithmetic(a, ctx)
+    if get(_LINK_SLOTS, f, 0) == i
         return _dot2call_nested_link(lhs, a, f)
     end
     # Gamma position 2 (`exp.(eta) ./ alpha`) passes through; the
     # response branch matches the `./` structure (link + alpha identity).
     return a
+end
+
+# Julia evaluates undotted arithmetic before the surrounding constructor
+# broadcasts. Retain those calls as whole values: names-only data can be
+# numbers, and array + array requires equal axes rather than singleton
+# expansion. An implicit coefficient still belongs to predictor analysis.
+# Known scalar trees keep their existing inverse-link/coefficient plans.
+function _broadcast_argument_arithmetic(a, ctx)
+    a isa Expr && !_proven_number_result(a, ctx) || return a
+    declared = union(ctx.data, ctx.prior_names, ctx.plate_names, ctx.scan_states)
+    _data_only(a, declared, ctx.detmap) || return a
+    return _whole_arithmetic_calls(a)
+end
+
+function _whole_arithmetic_calls(ex)
+    ex isa Expr || return ex
+    args = Any[_whole_arithmetic_calls(a) for a in ex.args]
+    if ex.head === :call && !isempty(args) &&
+            args[1] in (:+, :-, :*, :/, :^, :%, :abs2)
+        args[1] = GlobalRef(Base, args[1])
+    end
+    return Expr(ex.head, args...)
 end
 
 # The distribution a broadcast wrapper wraps: one per element when dotted,
@@ -13873,6 +13891,13 @@ function _one_distribution_number(what, call::Expr, a, whole, ctx; named::Bool)
     for name in leaves
         any(p -> first(p) === name, ctx.number_arguments) ||
             push!(ctx.number_arguments, name => refusal)
+    end
+    if named && checked isa Symbol && checked in ctx.data
+        # Scalar prior arguments name model values, not raw data columns.
+        # Names-only lowering has not yet introduced the bound-number alias;
+        # retain the original runtime input through the same whole-value read.
+        return _named_argument_value(Expr(:call,
+            GlobalRef(@__MODULE__, :_bound_value), checked), ctx)
     end
     checked == value && return a
     return named ? _named_argument_value(_argument_value_calls(checked), ctx) :

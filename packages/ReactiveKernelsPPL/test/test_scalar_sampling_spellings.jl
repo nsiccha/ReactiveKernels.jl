@@ -115,6 +115,27 @@ end
     @test_throws ContractValidationError Base.invokelatest(evaluate, 0.7)
 end
 
+@testset "a dotted scalar wrapper reads a Ref distribution's value" begin
+    inputs = (; m = 0.7, s = 1.3)
+    law = truncated.(Ref(Normal(inputs.m, inputs.s)), -2, 2)
+    nested = truncated.(Ref(truncated(Normal(inputs.m, inputs.s), -3, 3)), -2, 2)
+    @test law isa Distributions.UnivariateDistribution
+    @test nested isa Distributions.UnivariateDistribution
+    for (rhs, expected) in ((:(truncated.(Ref(Normal(m, s)), -2, 2)), law),
+            (:(truncated.(Ref(truncated(Normal(m, s), -3, 3)), -2, 2)), nested)),
+            tilde in (:~, Symbol(".~"))
+        statement = Expr(:call, tilde, :a, rhs)
+        fx = _ssp_check(Expr(:block, statement), inputs, (;), (; a = 0.3),
+            th -> logpdf(expected, th.a), th -> 0.0)
+        @test fx.built.layout.total == 1
+    end
+    @test_throws MethodError truncated(Ref(Normal(inputs.m, inputs.s)), -2, 2)
+    error = _ssp_constructor_error(quote
+        a ~ truncated(Ref(Normal(m, s)), -2, 2)
+    end, inputs)
+    @test error isa Union{SurfaceLoweringError,ContractValidationError}
+end
+
 @testset "one observed number keeps all scalar sampling spellings" begin
     # Census B11:B11d, row 14: a scalar datum is one observation for each form.
     inputs, observations = (; m = 0.7, s = 1.3), (; y = -0.4)

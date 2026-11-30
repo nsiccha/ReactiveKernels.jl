@@ -110,3 +110,33 @@ end
             _oss_model(:(1:2); dotted, broadcast = false), keys(data); conditioned = (:y,))
     end
 end
+
+@testset "dotted constructor arguments retain whole Julia arithmetic" begin
+    ast = quote
+        y .~ Normal.(m + s, 1)
+    end
+    plan = lower_rkppl(ast, (:m, :s, :y); conditioned = (:y,))
+    function likelihood(data)
+        saved = deepcopy(data)
+        bound = bind_data(plan, data)
+        built = build_kernel(bound)
+        value = Base.invokelatest(prepare_query(built, bound, :likelihood), Float64[])
+        @test isequal(data, saved)
+        return value
+    end
+    for data in ((; m = [0.2, -0.4], s = [0.7, 0.9], y = [0.1, 0.6]),
+            (; m = 0.2, s = 0.7, y = [0.1, 0.6]),
+            (; m = Float64[], s = Float64[], y = Float64[]))
+        expected = sum(logpdf.(Normal.(data.m + data.s, 1), data.y); init = 0.0)
+        @test likelihood(data) ≈ expected
+    end
+    mismatched = (; m = [0.2, -0.4], s = [0.7], y = [0.1, 0.6])
+    @test_throws DimensionMismatch mismatched.m + mismatched.s
+    error = try
+        likelihood(mismatched)
+        nothing
+    catch e
+        e
+    end
+    @test error isa Union{DimensionMismatch,ContractValidationError}
+end
