@@ -27,6 +27,11 @@ compatibility aliases, so source emission can read its existing numerical
 algorithm without capturing model configuration. Runtime data and numerical
 globals retain their existing input requirements.
 
+The owned Float64 softplus primal uses smooth sign-specific expressions at
+signed zero. Ordinary differentiation of emitted code now returns the correct
+midpoint derivative while preserving its Float64 primal values; the generic
+fallback and generated derivative adapters are unchanged.
+
 ## 0.1.442
 
 `cpp_source(spec; have, want, types, name)` emits C++17 source for a scalar
