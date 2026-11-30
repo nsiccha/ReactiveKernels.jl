@@ -1,0 +1,131 @@
+module VectorBroadcastChecks
+using Test, ReactiveKernels, ReactiveKernelsPPL, LinearAlgebra
+import Distributions as D
+
+function vector_broadcast_value(ast, inputs, observations)
+    model = Core.eval(@__MODULE__, :(@rkppl $ast))
+    plan = Base.invokelatest(|, Base.invokelatest(model; inputs...), observations)
+    built = build_kernel(plan)
+    query = prepare_query(built, plan, :likelihood)
+    return Base.invokelatest(query, zeros(built.layout.total)), built
+end
+
+struct BroadcastNormal{M,S}
+    mean::M
+    scale::S
+end
+ReactiveKernelsPPL.sampling_logdensity(d::BroadcastNormal, y::Number) =
+    -log(d.scale) - 0.5log(2pi) - 0.5abs2((y - d.mean) / d.scale)
+
+@testset "whole-vector laws retain constructor broadcasting" begin
+    p = [0.2, 0.3, 0.5]
+    y = [1, 3, 2, 3]
+    for rhs in (:(Categorical(p)), :(Categorical.(Ref(p))), :(Ref(Categorical(p))))
+        value, _ = vector_broadcast_value(quote
+            y .~ $rhs
+        end, (;p), (;y))
+        @test value ≈ sum(D.logpdf.(D.Categorical(p), y))
+    end
+    value, _ = vector_broadcast_value(quote
+        q = p ./ sum(p)
+        y .~ Categorical(q)
+    end, (;p), (;y))
+    @test value ≈ sum(log.(p[y]))
+    @test_throws DomainError ReactiveKernelsPPL._ppl_categorical_broadcast_probabilities(p)
+    @test ReactiveKernelsPPL._ppl_categorical_broadcast_probabilities([1.0]) == [[1.0]]
+    @test_throws DomainError vector_broadcast_value(quote
+        y .~ Categorical.(p)
+    end, (;p), (;y=y[1:length(p)]))
+    for rhs in (:(Categorical(p)), :(Categorical.(Ref(p))), :(Ref(Categorical(p))))
+        value, _ = vector_broadcast_value(quote
+            y[axes(x, 1)] .~ $rhs
+        end, (;p, x=zeros(length(y))), (;y))
+        @test value ≈ sum(log.(p[y]))
+    end
+    ps = [p, reverse(p), p, reverse(p)]
+    for lhs in (:y, :(y[axes(x, 1)]))
+        value, _ = vector_broadcast_value(quote
+            $lhs .~ Categorical.(ps)
+        end, (;ps, x=zeros(length(y))), (;y))
+        @test value ≈ sum(log(ps[i][y[i]]) for i in eachindex(y))
+    end
+    counts = [2, 3, 4, 4]
+    for lhs in (:y, :(y[axes(x, 1)]))
+        value, _ = vector_broadcast_value(quote
+            $lhs .~ Categorical.(counts)
+        end, (;counts, x=zeros(length(y))), (;y))
+        @test value ≈ sum(D.logpdf(D.Categorical(counts[i]), y[i]) for i in eachindex(y))
+    end
+end
+
+@testset "whole and sliced multivariate observations" begin
+    mu = [0.1, -0.2]
+    S = [1.4 0.2; 0.2 0.8]
+    y = [0.4, 0.7]
+    value, _ = vector_broadcast_value(quote
+        y ~ MvNormal(mu, S)
+    end, (;mu, S), (;y))
+    @test value ≈ D.logpdf(D.MvNormal(mu, S), y)
+
+    bodies = Dict{String,Any}()
+    for n in (0, 1, 3)
+        Y = repeat(reshape(y, 1, :), n, 1)
+        M = repeat(reshape(mu, 1, :), n, 1)
+        for rhs in (:(MvNormal(mu, S)), :(Ref(MvNormal(mu, S))),
+                :(MvNormal.(eachrow(M), Ref(S))))
+            value, built = vector_broadcast_value(quote
+                eachrow(Y) .~ $rhs
+            end, (;mu, S, M), (;Y))
+            @test value ≈ n * D.logpdf(D.MvNormal(mu, S), y)
+            body = Base.remove_linenums!(deepcopy(built.program))
+            key = string(rhs)
+            if haskey(bodies, key)
+                @test body == bodies[key]
+            else
+                bodies[key] = body
+            end
+        end
+    end
+    L = Matrix(cholesky(S).L)
+    y1, y2 = [0.4, 0.7, -0.2], [0.7, -0.1, 0.2]
+    mu1, mu2 = fill(mu[1], 3), fill(mu[2], 3)
+    value, _ = vector_broadcast_value(quote
+        eachrow(hcat(y1, y2)) .~
+            MvNormalCholesky.(eachrow(hcat(mu1, mu2)), Ref(L))
+    end, (;mu1, mu2, L), (;y1, y2))
+    @test value ≈ sum(D.logpdf(D.MvNormal(mu, S), [a, b]) for (a, b) in zip(y1, y2))
+    value, _ = vector_broadcast_value(quote
+        eachrow(hcat(y1, y2)) .~ MvNormalCholesky.(
+            eachrow(hcat(mu1 .+ zeros(length(y1)), mu2)), Ref(L))
+    end, (;mu1=mu[1], mu2, L), (;y1, y2))
+    @test value ≈ sum(D.logpdf(D.MvNormal(mu, S), [a, b]) for (a, b) in zip(y1, y2))
+
+    Y = hcat(y1, y2)
+    value, _ = vector_broadcast_value(quote
+        eachrow(Y[axes(x, 1), 1:2]) .~ Ref(MvNormal(mu, S))
+    end, (;mu, S, x=zeros(length(y1))), (;Y))
+    @test value ≈ sum(D.logpdf(D.MvNormal(mu, S), row) for row in eachrow(Y))
+    M = reshape(mu, 1, :)
+    for lhs in (:(eachrow(Y)), :(eachrow(Y[axes(x, 1), 1:2])))
+        value, _ = vector_broadcast_value(quote
+            $lhs .~ MvNormal.(eachrow(M), Ref(S))
+        end, (;M, S, x=zeros(length(y1))), (;Y))
+        @test value ≈ sum(D.logpdf(D.MvNormal(mu, S), row) for row in eachrow(Y))
+    end
+end
+
+@testset "constructor broadcasting does not change the sampling operator" begin
+    mu, s, y = [0.1, -0.2, 0.3], 0.8, [0.5, 0.2, -0.1]
+    @test_throws ArgumentError vector_broadcast_value(quote
+        y ~ BroadcastNormal.(mu, s)
+    end, (;mu, s), (;y))
+    value, _ = vector_broadcast_value(quote
+        y .~ BroadcastNormal.(mu, s)
+    end, (;mu, s), (;y))
+    @test value ≈ sum(D.logpdf.(D.Normal.(mu, s), y))
+    value, _ = vector_broadcast_value(quote
+        y ~ BroadcastNormal.(mu, s)
+    end, (;mu=first(mu), s), (;y=first(y)))
+    @test value ≈ D.logpdf(D.Normal(first(mu), s), first(y))
+end
+end
