@@ -16,6 +16,17 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.445
+
+Inside a traced function, a `jax_source` module's `PreparedData` reads each
+packed value of two or more dimensions with the row-major layout a jitted
+function's argument has (`jax.experimental.layout.with_layout_constraint`).
+Read as the reshape of a slice of its packed array, such a value's layout
+was XLA's to choose, and under `vmap` over many chains XLA could choose
+layouts for the computations reading it that made a batched gradient slower
+than with the same data passed as a `dict`. Values, gradients and the
+pytree's leaves are unchanged.
+
 ## 0.1.444
 
 `cpp_source` verifies authored input and inlined-call declarations against its
