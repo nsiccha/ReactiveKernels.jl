@@ -38,7 +38,7 @@ index c07ea16..1a747cd 100644
 +                                 std::to_string(AllocSize.first + 1) + ")");
          }
        } break;
- 
+
 @@ -2141,34 +2142,34 @@ static void defineInt128(raw_ostream &Out) {
        << "static __forceinline uint128_t llvm_ctor_u128(uint64_t hi, uint64_t "
           "lo) {"
@@ -83,7 +83,7 @@ index c07ea16..1a747cd 100644
 +      << "static __forceinline llvm_cbe_bool llvm_icmp_sgt_i128(int128_t l, int128_t r) "
           "{"
        << " return l > r; }\n"
- 
+
 @@ -2181,37 +2182,37 @@ static void defineInt128(raw_ostream &Out) {
        << "static __forceinline uint128_t llvm_ctor_u128(uint64_t hi, uint64_t "
           "lo) {"
@@ -142,12 +142,12 @@ index c07ea16..1a747cd 100644
 +  // A language bool would normalize before that mask (e.g. truncating 2 to i1).
 +  OutHeaders << "typedef unsigned char llvm_cbe_bool;\n";
    OutHeaders << "\n";
- 
+
    Out << "\n\n/* Global Declarations */\n";
 @@ -2632,8 +2634,11 @@ void CWriter::generateHeader(Module &M) {
      else if (I->hasDLLExportStorageClass())
        Out << "__declspec(dllexport) ";
- 
+
 -    if (I->hasLocalLinkage())
 +    if (I->hasLocalLinkage()) {
        Out << "static ";
@@ -176,12 +176,12 @@ index c07ea16..1a747cd 100644
 +    if (F.hasFnAttribute(Attribute::AlwaysInline))
 +      Out << "inline ";
 +  }
- 
+
    std::string Name = GetValueName(&F);
- 
+
 @@ -5849,19 +5857,18 @@ void CWriter::visitExtractValueInst(ExtractValueInst &EVI) {
  }
- 
+
  [[noreturn]] void CWriter::errorWithMessage(const char *message) {
 -#ifndef NDEBUG
 -  errs() << message;
@@ -203,5 +203,5 @@ index c07ea16..1a747cd 100644
 +  // llvm_unreachable would hide the instruction and emit an unexplained trap.
 +  report_fatal_error(message, false);
  }
- 
+
  } // namespace llvm_cbe
