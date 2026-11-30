@@ -329,8 +329,11 @@ end
 
 # Range, censored and truncated evidence over thresholds computed in a cell
 # (snag jax-source-of-an-6bfaf24a). Its stopping-ratio survival loops run to
-# the vector's length, a padded row's length in JAX: lazy steps to that row's
-# static limit, which `jax.grad` reverses. The second form is the one
+# the vector's length, a padded row's length in JAX: `_rk_prefix_fori` loops
+# that stop at the length and give reverse AD a guarded scan to the row's
+# static limit, never an authored `while_loop` (which `jax.grad` cannot
+# reverse). The module's prefix-loop helper itself contains `while_loop`
+# (since RK `ae11bbaff`). The second form is the one
 # BayesianRegressionModels emits: the cell's latent thresholds are stored by
 # group and read in a second plate.
 function _ct_evidence(kind, structure, link, eta, cuts)
@@ -390,7 +393,9 @@ end
             @test isfinite(value) && all(isfinite, grad)
             src = _ct_jax_check(built, bound, data)
             if rk_jax_available()
-                @test !occursin("while_loop", src.text)
+                @test !occursin("= jax.lax.while_loop(", src.text)
+                structure === :StoppingRatio &&
+                    @test occursin("_rk_prefix_fori(0, max(", src.text)
                 push!(texts, src.text)
             end
         end
