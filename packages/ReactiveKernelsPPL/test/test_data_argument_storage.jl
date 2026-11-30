@@ -23,6 +23,21 @@ storage_logdensity(y, a) = -sum(abs2, y .- a)
     end
 end
 
+@testset "bound scalar prior arguments cross numeric ports" begin
+    src = quote
+        a ~ Normal(m, 1)
+    end
+    for m in (0.4, 0.4f0, Int16(2))
+        fit = bind_data(lower_rkppl(src, (;m); mod=@__MODULE__), (;m))
+        built, u = build_kernel(fit), [0.3]
+        for value in (m, m + one(m))
+            data = bind_data(fit, (;m=value))
+            @test Base.invokelatest(prepare_query(built, data, :prior), u) ≈
+                D.logpdf(D.Normal(value, 1), only(u))
+        end
+    end
+end
+
 @testset "raw cuts accept absent scalar observations" begin
     for (rhs, y) in ((:(Normal(a, 1)), 0.4), (:(Normal(a, 1)), 0.4f0),
             (:(Binomial(5, 0.4)), 2), (:(Binomial(5, 0.4)), Int16(2)))

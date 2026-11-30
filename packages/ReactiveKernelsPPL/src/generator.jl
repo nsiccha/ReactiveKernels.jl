@@ -5750,19 +5750,21 @@ const _PRIOR_ENDPOINTS = Dict{Symbol,Symbol}(
 # literal takes the same promotion (and Gamma's reciprocal) at emission. A
 # variate the caller knows is a Float64 parameter (`float64_variate`), and an
 # argument it knows is `Float64` (`float64_args`: a literal `Float64[...]`
-# prior argument, `Float64` data, a sampled scalar), are read as they are.
+# prior argument, `Float64` array elements, a sampled scalar), are read as they are.
 _float64_port(v) = :(1.0 * $v)
 _float64_port(v::Union{Bool,Base.BitInteger,Base.IEEEFloat}) = 1.0 * v
 
 # The names among `values` the kernel reads as `Float64`: a sampled scalar
-# with a built-in transform (its constrained value) or bound `Float64` data.
+# with a built-in transform (its constrained value) or bound `Float64` array
+# elements. A scalar data input also admits its owned absence marker, so it
+# must pass through the numeric boundary instead of redeclaring that input.
 # A caller-owned geometry (`:external`) constrains through caller code.
 _float64_inputs(plan::StructuralPlan, values) = Set{Symbol}(v for v in values
     if v isa Symbol && _reads_float64(plan, v))
 _reads_float64(plan::StructuralPlan, x::Symbol) =
     (x ∉ plan.conditioned &&
         any(p -> p.name === x && p.family !== :external && !_integer_parameter(p), plan.parameters)) ||
-    _value_type(get(plan.columns, x, nothing)) <: Union{Float64,AbstractArray{Float64}}
+    _value_type(get(plan.columns, x, nothing)) <: AbstractArray{Float64}
 _gamma_rate(v) = :(1 / $v)
 _gamma_rate(v::Union{Bool,Base.BitInteger,Base.IEEEFloat}) = 1 / v
 
