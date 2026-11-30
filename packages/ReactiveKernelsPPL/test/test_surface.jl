@@ -3367,7 +3367,7 @@ end
             (:(y[2:6]), ContractValidationError),  # 5 vs 6 cells: DimensionMismatch
             (:(y[0:6]), ContractValidationError),  # y[0]: BoundsError
             (:(y[1:0]), ContractValidationError),  # 0 vs 6 cells: DimensionMismatch
-            (:(y[1:n]), SurfaceLoweringError),     # n: UndefVarError
+            (:(y[1:n]), ContractValidationError), # valid range syntax; n is unbound at binding
             (:(y[1:2:6]), SurfaceLoweringError),   # 3 vs 6 cells: DimensionMismatch
             (:(y[axes(y)]), SurfaceLoweringError), # tuple index: ArgumentError
             (:(y[i]), SurfaceLoweringError))       # i: UndefVarError
@@ -3461,7 +3461,7 @@ _plate_gauss(R) = Expr(:block,
             built = build_kernel(bound)
             u = [0.5, -0.25, 0.1]
             th = constrain(built.layout, u)
-            expected = [logpdf(Normal(th.a + th.b * cols[:x][i], th.s),
+            expected = Float64[logpdf(Normal(th.a + th.b * cols[:x][i], th.s),
                 cols[:y][i]) for i in rows]
             @test Base.invokelatest(prepare_query(built, bound, :likelihood), u) ≈
                 sum(expected; init = 0.0)
