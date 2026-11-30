@@ -510,6 +510,19 @@ joined_design(parts) = (CALLS[] += 1; (; c = Hashed(cumsum(reduce(vcat, parts)))
     end
     return cells
 end
+# The call borrows a slice of that plate: the slice keeps its lane buffer, and
+# its elements are the inner plate's buffers, which the next cell refills.
+@kernel inner_arrays_slice_cell(blocks, eta, theta) = begin
+    cells = plate(blocks, eta) do b, e
+        parts = plate(b) do x
+            2 .* x
+        end
+        picked = parts[1:2]
+        d = joined_design(picked)
+        sum(d.c) * (theta + e)
+    end
+    return cells
+end
 
 function hashed_calls(reader, args...)
     reader(args...)
@@ -637,7 +650,8 @@ end
     vectors(scale) = [scale .* grid for _ in 1:NSUB]
     halves(scale) = [[scale .* grid[1:3], scale .* grid[4:5]] for _ in 1:NSUB]
     mixed(rows) = [isodd(s) ? rows(1)[s] : rows(2)[s] for s in 1:NSUB]
-    for (spec, name, rows) in ((inner_plate_cell, :ts, vectors), (inner_arrays_cell, :blocks, halves))
+    for (spec, name, rows) in ((inner_plate_cell, :ts, vectors), (inner_arrays_cell, :blocks, halves),
+                               (inner_arrays_slice_cell, :blocks, halves))
         scalar = prepare(spec; have = (name, :eta, :theta), want = :cells)
         for (data, distinct) in ((rows(1), 1), (mixed(rows), 2))
             expected = reduce(hcat, [scalar(data, etas[:, k], thetas[k]) for k in 1:NPOS])
@@ -648,6 +662,60 @@ end
             end
         end
     end
+end
+
+@testset "a shared call borrows a gathered design in its lane buffer" begin
+    # Each subject gathers its rows into one lane buffer, which the shared call
+    # compares by value; it keys an owned copy only for a new design. So equal
+    # designs cost no gathered row per subject, and the values stay right
+    # however many designs there are.
+    nrow, npos = 40, 3
+    have = (:column, :rows, :eta, :theta)
+    function borrowed_bytes(spec, nsub, design)
+        rows = [collect(((s - 1) * nrow + 1):(s * nrow)) for s in 1:nsub]
+        column = reduce(vcat, [design(s) .* collect(1.0:nrow) for s in 1:nsub])
+        etas = reshape(collect(range(-1.0, 1.0; length = nsub * npos)), nsub, npos)
+        thetas = collect(range(0.3, 2.0; length = npos))
+        scalar = prepare(spec; have, want = :cells)
+        reader = vectorize(scalar; batched = (:eta, :theta), reuse = true)
+        reader(column, rows, etas, thetas)
+        expected = reduce(hcat, [scalar(column, rows, etas[:, k], thetas[k]) for k in 1:npos])
+        @test isequal(reader(column, rows, etas, thetas), expected)
+        minimum(@allocated(reader(column, rows, etas, thetas)) for _ in 1:3)
+    end
+    for spec in (gathered_plate, gathered_scaled)
+        small, large = borrowed_bytes(spec, 4, _ -> 1.0), borrowed_bytes(spec, 64, _ -> 1.0)
+        @test (large - small) / 60 < 8nrow
+        # Distinct designs: one owned copy each, and right values.
+        borrowed_bytes(spec, 64, s -> Float64(s))
+        borrowed_bytes(spec, 64, s -> Float64(1 + isodd(s)))
+    end
+    # The step itself, on one buffer refilled between cells: the table keys an
+    # owned copy, so a refill never changes a stored design, and an equal
+    # refill receives the first result object.
+    call = ReactiveKernels._SharedCall{(true,)}(t -> (CALLS[] += 1; (; c = cumsum(t), t)))
+    buffer = [1.0, 2.0]
+    CALLS[] = 0
+    table, first_result = @inferred ReactiveKernels._shared_borrowed_step(
+        nothing, call, Val((true,)), buffer)
+    @test first_result.t !== buffer
+    buffer .= (3.0, 4.0)
+    table, second = @inferred ReactiveKernels._shared_borrowed_step(table, call, Val((true,)), buffer)
+    @test second.c == [3.0, 7.0]
+    @test first_result.c == [1.0, 3.0] && first_result.t == [1.0, 2.0]
+    buffer .= (1.0, 2.0)
+    table, again = ReactiveKernels._shared_borrowed_step(table, call, Val((true,)), buffer)
+    @test again === first_result
+    buffer .= (3.0, 4.0)
+    table, again = ReactiveKernels._shared_borrowed_step(table, call, Val((true,)), buffer)
+    @test again === second
+    @test CALLS[] == 2
+    # Arrays of arrays are copied whole: their elements may be refilled too.
+    inner = [1.0, 2.0]
+    nested = [inner]
+    table, held = ReactiveKernels._shared_borrowed_step(nothing, call, Val((true,)), nested)
+    inner .= 0.0
+    @test held.t == [[1.0, 2.0]]
 end
 
 @testset "fresh equal arrays avoid repeated content hashes" begin
