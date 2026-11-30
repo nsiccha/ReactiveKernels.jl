@@ -21,14 +21,17 @@ with LLVM 22.1.2. The newer C backend accepts the older LLVM input in these
 experiments. Disabling builtin lowering of `fmax`/`fmin` avoids llvm-cbe's
 unsupported `llvm.maxnum` intrinsic while retaining standard library semantics.
 The generated reverse IR receives ordinary LLVM `default<O2>` optimization
-before export. This removes redundant `freeze` instructions in the tested
-portable model. Remaining unsupported LLVM instructions are still a backend
+before export. This removes redundant `freeze` instructions, but not one whose
+operand LLVM cannot prove defined, such as a loaded value or an argument.
+Upstream llvm-cbe refuses those; `llvm-cbe-freeze.patch` exports them with
+their LLVM meaning. Remaining unsupported LLVM instructions are still a backend
 limitation; the driver does not erase them.
 
 For Clang C compilation or C23, apply the accompanying
-`llvm-cbe-compat.patch` to that CBE revision and rebuild. The reduced regression
-`check_cbe_compat.sh` checks allocation attributes, local inline linkage and
-integer-to-boolean truncation. Details and tested compilers are recorded in
+`llvm-cbe-compat.patch` to that CBE revision, then `llvm-cbe-freeze.patch`, and
+rebuild. The reduced regression `check_cbe_compat.sh` checks allocation
+attributes, local inline linkage, integer-to-boolean truncation and `freeze`
+against LLVM's own code. Details, limits and tested compilers are recorded in
 `llvm-cbe-compat.txt`.
 
 Generated C must be compiled and numerically tested independently. CBE erases
