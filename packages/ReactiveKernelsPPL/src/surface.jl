@@ -6041,8 +6041,8 @@ function _cell_reads_output(rhs, locals, outputs, ivar)
     return bad(rhs) || any(l -> bad(last(l)), locals)
 end
 
-# The shared cell: every cell statement up to the last fused value, with each
-# fused value bound to a local of its own name (a holding local already is);
+# The shared cell: the statements its returned values read, with each fused
+# value bound to a local of its own name (a holding local already is);
 # reads `c[i]` of a fused output become that local.
 function _fused_cell_statements(values::_CellValues, fused)
     (; ivar, statements, entries) = values
@@ -6063,7 +6063,11 @@ function _fused_cell_statements(values::_CellValues, fused)
             push!(stmts, first(statements[position+1]) =>
                 readlocal(last(statements[position+1])))
     end
-    return stmts
+    # Match the dependencies of the unfused values. An unrelated earlier
+    # data-only output keeps its own plate (or frozen value); copying its
+    # statements here would make the live producer read its raw inputs again.
+    result = Expr(:tuple, (entries[k].name for k in fused)...)
+    return _needed_cell_locals(stmts, result)
 end
 
 # Shared cell construction for observation and level axes. The fourth
