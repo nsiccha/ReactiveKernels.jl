@@ -1154,4 +1154,161 @@ end
     @test occursin("markov_chains(`w`)", msg) && occursin("is not linear", msg)
 end
 
+# ── The in-graph chart of `jax_source(built, plan; cells)` (todo 1ysve2w) ───
+#
+# WarmupHMC's reparametrized problem at `source = c` and `target = t` is the
+# existing reference implementation of the chart `jax_source` emits with
+# `cells` at chart value `c`: WarmupHMC maps its sampler coordinates `q` to
+# the model's by `m = t*loc + (q - c*loc) * exp((t - c)*ls)` and adds
+# `sum((t - c)*ls)`, which is the chart's `m = t*loc + exp(t*ls)*(q -
+# c*loc)*exp(-c*ls)` and chart term. The oracle (chart_oracle.jl) is written
+# from public queries alone; these checks validate it against that reference.
+
+include(joinpath(@__DIR__, "..", "chart_oracle.jl"))
+
+# The grouped regression measured in brief `if3cfb`.
+const GROUPED = @rkppl begin
+    beta[1:K] .~ Normal.(0, 1)
+    log_tau ~ Normal(0, 1)
+    sigma ~ Exponential(1)
+    z[1:J] .~ Normal.(0, 1)
+    z_location = X * beta
+    z_log_scale = log_tau
+    effect = z_location .+ exp(log_tau) .* z
+    y .~ Normal.(effect[g], sigma)
+end
+
+function grouped_setup(J = 5, K = 2, N = 12)
+    X = [sin(i + 2j) for i in 1:J, j in 1:K]
+    g = [mod1(3i, J) for i in 1:N]
+    plan = GROUPED(; J, K, X, g) | (; y = collect(range(-0.6, 0.9; length = N)))
+    built = build_kernel(plan)
+    layout = assign_layout(plan)
+    u = 0.1 .* sin.(1:layout.total)
+    (; built, plan, layout, u, problem = prepare_sampler(built, plan, u; backend = BACKEND))
+end
+
+function matrix_setup()
+    plan = MATRIX(; M = 2, N = 3, offsets = [0.1 0.3 0.5; 0.2 0.4 0.6],
+        scales = [0.7 1.1 1.5; 0.9 1.3 1.7], mu_sd = 2.0, se = 0.8) |
+        (; y = [0.3 -0.1 0.2; 0.0 0.4 -0.3])
+    built = build_kernel(plan)
+    layout = assign_layout(plan)
+    u = 0.1 .* cos.(1:layout.total)
+    (; built, plan, layout, u, problem = prepare_sampler(built, plan, u; backend = BACKEND))
+end
+
+# Each case: its setup, cells in the chart grammar (no `source`), and chart
+# values per cell. Targets are set per case below. Built once for the
+# testsets below.
+const CHART_CASES = Ref{Any}(nothing)
+chart_cases() = CHART_CASES[] === nothing ? (CHART_CASES[] = build_chart_cases()) :
+    CHART_CASES[]
+function build_chart_cases()
+    simple = setup()
+    nested = nested_setup()
+    shared = shared_setup()
+    grid = (0.0, 0.3, 1.0)
+    uniform(cells) = [NamedTuple{keys(cells)}(ntuple(_ -> c, length(cells))) for c in grid]
+    cases = Any[]
+    for cells in ((z = (location = :z_location, log_scale = :log_scale),),
+                  (t = (location = :t_location, log_scale = :log_scale),),
+                  (z = (location = 0.0, log_scale = :log_scale),),
+                  (z = (location = 0.0, log_scale = 0.2),),
+                  (t = (location = :t_location, log_scale = :log_scale),
+                   z = (location = :z_location, log_scale = :log_scale)))
+        push!(cases, ("simple $(keys(cells))", simple, cells,
+            [uniform(cells); length(cells) == 2 ? [(t = 0.3, z = 1.0), (t = 1.0, z = 0.0)] : []]))
+    end
+    hierarchy = (z_g = (location = :mu, log_scale = :log_tau_g),
+                 z_u = (location = :unit_location, log_scale = :log_tau_u))
+    push!(cases, ("nested", nested, hierarchy,
+        [(z_g = cg, z_u = cu) for cg in grid for cu in grid]))
+    m = matrix_setup()
+    cells = (z = (location = :location, log_scale = :log_scale),)
+    push!(cases, ("matrix", m, cells, uniform(cells)))
+    for node in (:location, :array_location)
+        cells = (z = (location = node, log_scale = :log_scale),)
+        push!(cases, ("shared $node", shared, cells, uniform(cells)))
+    end
+    gr = grouped_setup()
+    cells = (z = (location = :z_location, log_scale = :z_log_scale),)
+    push!(cases, ("grouped regression", gr, cells, uniform(cells)))
+    cases
+end
+
+# WarmupHMC's problem at `source = chart[cell]` and `target = t`.
+adaptive_at(s, cells, t, chart) = adaptive_centering_problem(s.built, s.plan, s.problem,
+    BACKEND; cells = NamedTuple{keys(cells)}(Tuple(merge(cells[k], (; target = t,
+        source = chart[k])) for k in keys(cells))), u0 = s.u)
+
+targeted(cells, t) = map(cell -> merge(cell, (; target = t)), cells)
+chart_points(s) = (s.u, s.u .+ 0.05, 0.3 .* cos.(1:length(s.u)))
+
+@testset "the chart oracle equals adaptive_centering_problem at source = c" begin
+    # The largest differences seen, reported once at the end.
+    worst = Dict(:density => 0.0, :map => 0.0, :jacobian => 0.0, :gradient => 0.0)
+    record!(; seen...) = foreach(((k, v),) -> worst[k] = max(worst[k], v), pairs(seen))
+    @testset "$label, t = $t" for (label, s, cells, charts) in chart_cases(), t in (0.0, 1.0)
+        o = chart_oracle(s.built, s.plan, targeted(cells, t))
+        for chart in charts
+            rp = adaptive_at(s, cells, t, chart)
+            for q in chart_points(s)
+                r = oracle_chart(o, q, chart)
+                value = LDP.logdensity(rp, q)
+                @test value ≈ r.log_density rtol = 1e-12
+                jac, mapped = WarmupHMC.with_logabsdet_jacobian!(copy(q), rp.reparametrizer, q)
+                @test mapped ≈ r.u rtol = 1e-12
+                @test jac ≈ r.jacobian rtol = 1e-12 atol = 1e-12
+                record!(density = abs(value - r.log_density) / abs(r.log_density),
+                    map = maximum(abs.(mapped .- r.u)), jacobian = abs(jac - r.jacobian))
+            end
+            # WarmupHMC's ordinary-AD gradient against finite differences of the oracle.
+            q = s.u .+ 0.05
+            gradient = last(LDP.logdensity_and_gradient(rp, q))
+            reference = chart_fd_gradient(oracle_density(o, chart), q)
+            @test chart_gradient_error(gradient, reference) < 1e-6
+            record!(gradient = chart_gradient_error(gradient, reference))
+        end
+    end
+    @info "chart oracle vs adaptive_centering_problem: largest relative density " *
+        "difference $(worst[:density]), largest map difference $(worst[:map]), largest " *
+        "chart-term difference $(worst[:jacobian]), largest scaled gradient difference " *
+        "(oracle by central differences) $(worst[:gradient])"
+end
+
+@testset "the chart oracle at c = t is the model's sampler" begin
+    @testset "$label, t = $t" for (label, s, cells, _) in chart_cases(), t in (0.0, 0.3, 1.0)
+        o = chart_oracle(s.built, s.plan, targeted(cells, t))
+        chart = NamedTuple{keys(cells)}(ntuple(_ -> t, length(cells)))
+        for q in chart_points(s)
+            r = oracle_chart(o, q, chart)
+            @test r.u ≈ q rtol = 1e-12
+            @test r.jacobian == 0
+            @test r.log_density ≈ LDP.logdensity(s.problem, q) rtol = 1e-12
+        end
+    end
+end
+
+@testset "the charted program equals adaptive_centering_problem at source = c" begin
+    chart_implemented() || error(CHART_NOT_IMPLEMENTED)
+    @testset "$label, t = $t" for (label, s, cells, charts) in chart_cases(), t in (0.0, 1.0)
+        n = native_chart(s.built, s.plan, targeted(cells, t); u0 = s.u)
+        for chart in charts
+            rp = adaptive_at(s, cells, t, chart)
+            for q in chart_points(s)
+                @test native_chart_value(n, :log_density, q, chart) ≈
+                    LDP.logdensity(rp, q) rtol = 1e-12
+                _, mapped = WarmupHMC.with_logabsdet_jacobian!(copy(q), rp.reparametrizer, q)
+                @test native_chart_value(n, :to_model, q, chart) ≈ mapped rtol = 1e-12
+            end
+            q = s.u .+ 0.05
+            value, gradient = native_chart_gradient(n, q, chart)
+            reference_value, reference = LDP.logdensity_and_gradient(rp, q)
+            @test value ≈ reference_value rtol = 1e-12
+            @test chart_gradient_error(gradient, reference) < 1e-10
+        end
+    end
+end
+
 end

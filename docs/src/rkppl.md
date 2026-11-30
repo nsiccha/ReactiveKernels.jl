@@ -309,7 +309,7 @@ The filter requires Normal observations. Nested plates, missing entries or gathe
 Select affine cells when setting up WarmupHMC. Declare their location and
 log-scale as ordinary named values in the model, then pass those names to
 `adaptive_centering_problem`. It is public but not exported, because
-BayesianRegressionModels exports a different function of that name; import it
+BayesianRegressionModels exports another function of that name; import it
 explicitly:
 
 ```@example adaptive_centering
@@ -357,7 +357,7 @@ keeps its ICAR density and any soft sum constraint.
 Any latent or definition can be named. Append a missing one before binding,
 without editing the model's text:
 `merge(model, quote log_s = log(s); z_location = a_mean .+ effect end)`.
-Definitions only cells read leave the sampler and `jax_source` unchanged.
+Definitions only cells read leave the sampler and `jax_source` without [`cells`](jax-centering.md) unchanged.
 
 A cell's location and log-scale must not read its own latent. They may read
 another selected cell's latent, as in a nested hierarchy where unit effects

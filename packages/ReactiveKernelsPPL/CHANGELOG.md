@@ -16,6 +16,37 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.1.284
+
+`jax_source(built, plan; cells)` emits a module whose log density takes the
+partial centering of selected latents as a runtime argument, so a JAX sampler
+can adapt the centering on the device. `cells` has the grammar of
+`adaptive_centering_problem`: each entry names a whole identity-transformed
+real latent, its `location` and `log_scale` (a `Real` or the name of a scalar
+or latent-shaped graph value) and its authored `target`. The functions take
+`(q, chart, **prepared)`, or `(q, discrete, chart, **prepared)` with integer
+parameters: `q` holds chart coordinates and `chart` is a dict with one value
+per cell (a float, or an array of the latent's shape for one value per
+element), which `jax.jit` traces, so one compile serves every chart value;
+`prepare_data` is unchanged. Per element,
+`m = t·loc + exp(t·ls)·(q − c·loc)·exp(−c·ls)` gives the model coordinate and
+the log density adds `(t − c)·ls`. `to_model` returns the packed model
+coordinates, `from_model` its inverse (when no cell reads another charted
+latent), `endpoints` each cell's location and log-scale at the model point,
+and `CELLS` the cells' names, targets and levels in level order. A cell whose
+endpoints read another selected latent nests at its model value. The chart is
+part of the RK graph, so its endpoints are computed once with the model's own
+terms: on a grouped regression, a chart composed in JAX around the
+model-coordinate module compiled its value and gradient to twice the model's
+matrix products, and the charted module to the model's count
+(`benchmark/jax_chart_sharing.jl`). A `source` field, non-identity
+transforms, an endpoint reading its own latent, cycles between cells and
+`markov_chains` marks are refused, and so is a model whose generated program
+would read a selected latent's packed coordinates directly instead of its model
+value. Without `cells` the module is unchanged
+byte for byte. The guide page "JAX partial centering" gives the re-charting
+recipe.
+
 ## 0.1.283
 
 A fully observed `@scan` whose seed or step law has only written numbers
