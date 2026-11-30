@@ -24,7 +24,8 @@ Compatible declarations no longer block emission after the native declaration
 checks added in 0.1.443. Mismatches are refused without conversion; arbitrary
 shape-check callbacks remain unsupported.
 Primal cuts of owned derivative graphs retain their local declarations and
-argument checks. The shared softplus and log-rising-factorial graphs accept
+argument checks without losing the single-recipe inlining hint. The shared
+softplus and log-rising-factorial graphs accept
 their existing real inputs, including Float32 values and integer counts,
 while keeping their Float64 result declarations and numerical helpers.
 

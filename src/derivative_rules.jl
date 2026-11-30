@@ -103,7 +103,9 @@ end
     body = _rule_body_expr(Primal, :(getfield(rule, :primal_ops)))
     # A single-recipe primal just forwards to its operation. Let the caller
     # see that operation even when its inlined arithmetic contains branches.
-    if length(Primal[2]) == 1
+    # Declarations and argument checks are retained in the body, but do not
+    # add another numerical recipe to the primal's operation table.
+    if count(step -> step[1] !== nothing && step[2] isa Integer, Primal[2]) == 1
         pushfirst!(body.args, Expr(:meta, :inline))
     end
     body
