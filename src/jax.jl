@@ -3661,8 +3661,15 @@ function _jax_authored_dtype_test(code, T)
     T === Integer && return "jnp.issubdtype(" * code * ", jnp.integer) or " * code * " == jnp.bool_"
     T === AbstractFloat && return "jnp.issubdtype(" * code * ", jnp.floating)"
     T <: Union{Bool,Integer,AbstractFloat} && isconcretetype(T) || return nothing
-    T === Float64 && _jax_float_type() === Float32 &&
-        return code * " == jnp.float64 or " * code * " == jnp.float32"
+    # A float32 module runs without JAX's 64-bit mode, which stores a 64-bit
+    # array at 32 bits; imported after a float64 module it keeps 64. Either
+    # representation satisfies a 64-bit declaration, named by its kind and
+    # width so the module names no 64-bit dtype.
+    if _jax_float_type() === Float32 && T !== Bool && sizeof(T) == 8
+        kind = T <: AbstractFloat ? "jnp.floating" : T <: Signed ? "jnp.signedinteger" :
+               "jnp.unsignedinteger"
+        return "jnp.issubdtype(" * code * ", " * kind * ") and " * code * ".itemsize >= 4"
+    end
     code * " == " * _jax_dtype(T)
 end
 function _jax_authored_argument(ctx, T, x::_PyVal; boundary = false)
@@ -4783,6 +4790,23 @@ package adds one for its own function with a method of this function.
 """
 _jax_elementwise_call(ctx::_JaxContext, f, args::Vector{_PyVal}) = nothing
 
+# The value of Python arithmetic on numeric literals and `pi` (`2 / jnp.pi`),
+# computed as Python does in float64, or `nothing` for any other code or a
+# value that is not finite.
+function _jax_constant_real(code::AbstractString)
+    value = _jax_constant_real(Meta.parse(code; raise = false))
+    value === nothing || isfinite(value) ? value : nothing
+end
+_jax_constant_real(x::Real) = x isa Bool ? nothing : Float64(x)
+function _jax_constant_real(ex)
+    (ex == :(jnp.pi) || ex == :(np.pi)) && return Float64(π)
+    ex isa Expr && ex.head === :call || return nothing
+    op, terms = ex.args[1], map(_jax_constant_real, ex.args[2:end])
+    any(isnothing, terms) && return nothing
+    op === :- && length(terms) == 1 && return -only(terms)
+    length(terms) == 2 && op in (:+, :-, :*, :/) || return nothing
+    op === :+ ? +(terms...) : op === :- ? -(terms...) : op === :* ? *(terms...) : /(terms...)
+end
 function _jax_real_sqrt(ctx::_JaxContext, x::_PyVal)
     # Julia rejects negative real inputs; NaN and signed zero are valid.
     # Padded broadcast storage contains no authored scalar invocations.
@@ -4790,8 +4814,15 @@ function _jax_real_sqrt(ctx::_JaxContext, x::_PyVal)
     valid = api * ".logical_not(" * _py_atom(x.code) * " < 0)"
     mask = _jax_padded_mask(x)
     mask === nothing || (valid = api * ".where(" * replace(mask, "jnp." => api * ".") * ", " * valid * ", True)")
-    _jax_call(ctx, _runtime_check, [_PyVal(api * ".all(" * valid * ")", Bool, x.static),
-        _PyVal(repr("DomainError: sqrt of a negative real value"), DomainError)])
+    # A constant operand (`sqrt(2.0)`, `sqrt(2 / π)`) is decided while
+    # emitting, so no raise is emitted where none can happen: a shared helper
+    # cannot mask one, and its callers under a data branch refuse its checks.
+    literal = x.static && mask === nothing ? _jax_constant_real(x.code) : nothing
+    if literal === nothing || literal < 0
+        _jax_call(ctx, _runtime_check, [_PyVal(literal === nothing ? api * ".all(" * valid * ")" : "False",
+                                               Bool, x.static),
+            _PyVal(repr("DomainError: sqrt of a negative real value"), DomainError)])
+    end
     _jax_result(sqrt, [x], "jnp.sqrt(" * x.code * ")")
 end
 function _jax_elementwise_call(ctx::_JaxContext, ::typeof(sqrt), args::Vector{_PyVal})

@@ -28,7 +28,15 @@ Python where the native call raises `MethodError`; under a condition that
 depends on data, only for the values that take the call. A declared local
 converts its value as Julia's `local name::T` does. `floatmax(T)` of a type
 (the log rising factorial's Float32 threshold) is translated as `floatmax(x)`
-of a value was.
+of a value was. The square root of a constant (`sqrt(2.0)`, `sqrt(2 / π)` in
+the standard normal log-CDF) is checked while emitting rather than in the
+module, so a rule using it can be called under a condition that depends on
+data.
+
+In a `float_type = Float32` module, a declared `Float64`, `Int64` or `UInt64`
+argument accepts its 32-bit or its 64-bit array, as JAX stores it with 64-bit
+mode off or on; an `Int64` count array was refused with 64-bit mode off. The
+check no longer names a 64-bit dtype.
 
 ## 0.1.446
 

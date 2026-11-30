@@ -178,6 +178,20 @@ const float_rule = scalar_derivative_rule(float_graph; primal = :y,
     z = float_rule(x)
     return z
 end
+# A rule whose slope takes the square root of a constant inside a branch, as
+# the standard normal log-CDF does, called under a data-dependent branch.
+@traceable constant_slope(a) = a < 0 ? sqrt(2 / π) : 1.0
+@kernel constant_root_graph(a::Float64) = begin
+    y::Float64 = constant_slope(a) * a
+    dy::Float64 = constant_slope(a)
+    return y, dy
+end
+const constant_root = scalar_derivative_rule(constant_root_graph; primal = :y,
+    partials = (a = :dy,), name = :constant_root)
+@kernel guarded_root(x::Float64) = begin
+    z = x > -1 ? constant_root(x) : 0.0
+    return z
+end
 function jax(k, x; types = nothing, grad = false)
     source = jax_source(k; have = (:x,), want = :z, types)
     rk_jax_evaluate(source, :kernel, (x,); grad)
@@ -246,6 +260,12 @@ end
         @test_throws ErrorException jax(guarded_product, 2; types = (; x = Int))
         @test prepare(float_call; have = (:x,), want = :z)(2) === 2.0
         @test jax(float_call, 2; types = (; x = Int)).value === 2.0
+        native_root = prepare(guarded_root; have = (:x,), want = :z)
+        for x in (-0.5, 0.5, -2.0)
+            root = jax(guarded_root, x; grad = true)
+            @test root.value ≈ native_root(x)
+            @test root.grad ≈ (x > -1 ? constant_slope(x) : 0.0)
+        end
     else
         @test_skip false
     end
