@@ -6321,8 +6321,6 @@ function _validate_mixture_response(r::LikelihoodSpec, plan::StructuralPlan,
         _fail(r.label, "a mixture response carries no top-level scale " *
             "(scales ride the per-component mixture_scales)")
     _validate_evidence_structure(r, plan)
-    r.range === nothing ||
-        _fail(r.label, "mixture responses take no range (v1)")
     r.n_levels === nothing ||
         _fail(r.label,
             "a mixture response takes no n_levels (widths are structural)")

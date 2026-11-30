@@ -8908,8 +8908,6 @@ end
 function _lower_mixture_response(lhs, call, range, weights, evidence, ctx,
         predictors, pred_idx, coefuse)
     label = Symbol(lhs, "_resp")
-    range === nothing || _sfail("response $lhs: mixture responses take no " *
-        "range (v1 — mixtures cover the whole column)")
     args = _plain_args(call, "`MixtureModel`")
     length(args) in (1, 2) || _sfail("response $lhs: `MixtureModel` takes " *
         "`MixtureModel.(vcat.(C1, ..., CK), Ref(w))` " *

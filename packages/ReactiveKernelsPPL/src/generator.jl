@@ -2782,7 +2782,8 @@ function _indexed_row_operands(r, plan)
     end
     for slot in (r.scale, r.nu, r.zi, r.discrimination, r.weights, r.trials,
             r.evidence.lower, r.evidence.upper, r.threshold_columns...,
-            r.count_columns..., r.extra_responses...)
+            r.count_columns..., r.extra_responses..., r.mixture_locs...,
+            r.mixture_scales..., r.mixture_trials...)
         if slot isa ScalePredictorRef
             push!(rows, slot.predictor)
         elseif slot isa Symbol
@@ -2791,6 +2792,18 @@ function _indexed_row_operands(r, plan)
     end
     r.thresholds isa ThresholdRows && push!(rows, r.thresholds.name)
     r.mixture_weights isa MixtureWeightRows && push!(rows, r.mixture_weights.name)
+    # Each component reads its own argument columns at the authored index.
+    # Graph components have already lowered those values to named ports;
+    # their constructor/keyword names and shared mixing weights stay whole.
+    for component in r.mixture_components
+        for argument in _external_arguments(component.args)
+            argument isa Symbol && push!(rows, argument)
+        end
+        for keyword in _external_keywords(component.args)
+            value = last(keyword.args)
+            value isa Symbol && push!(rows, value)
+        end
+    end
     return rows
 end
 

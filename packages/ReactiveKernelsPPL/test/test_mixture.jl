@@ -520,6 +520,75 @@ end
             @test isequal(data, original)
         end
     end
+
+    # Keep a real response range: literal mixture slices also have an older
+    # data-gather spelling, so they alone do not exercise ranged lowering.
+    ranged = quote
+        mu1 ~ Normal(0.0, 5.0)
+        s ~ Exponential(1.0)
+        y[eachindex(selected)] .~ MixtureModel.(vcat.(Normal.(mu1, s),
+            Normal.(1.0, 0.5)), Ref([0.3, 0.7]))
+    end
+    data = (; y = [0.2, -0.4, 0.6], selected = zeros(2))
+    plan = lower_rkppl(ranged, data; conditioned=(:y,))
+    built = build_kernel(bind_data(plan, data))
+    u = unconstrain(built.layout, (; mu1=0.3, s=0.7))
+    for d in ((; data..., selected=zeros(0)), (; data..., selected=zeros(1)),
+            data, (; data..., selected=zeros(3)),
+            (; y=[0.2, -0.4, NaN, Inf], selected=zeros(2)))
+        original = deepcopy(d)
+        bound = bind_data(plan, d)
+        points(nt) = [logpdf(MixtureModel([Normal(nt.mu1, nt.s), Normal(1.0, 0.5)],
+            [0.3, 0.7]), d.y[i]) for i in eachindex(d.selected)]
+        oracle = v -> begin
+            nt = constrain(built.layout, v)
+            sum(points(nt)) + logpdf(Normal(0, 5), nt.mu1) +
+                logpdf(Exponential(1), nt.s) + log(nt.s)
+        end
+        sampler = prepare_sampler(built, bound, u; backend=_GEN_BACKEND)
+        value, grad = sampler_value_and_gradient!(sampler, similar(u), u)
+        @test value ≈ oracle(u)
+        @test grad ≈ _findiff_grad(oracle, u) rtol=2e-5 atol=2e-7
+        pointwise = Base.invokelatest(prepare_query(built, bound, :pointwise), u)
+        @test only(values(pointwise)) ≈ points(constrain(built.layout, u))
+        @test isequal(d, original)
+    end
+    @test_throws ContractValidationError bind_data(plan, (; data..., selected=zeros(4)))
+
+    # A loop selects every component's mean and scale at its own indices;
+    # the probability vector is shared whole by all selected observations.
+    indexed = quote
+        s ~ Exponential(1.0)
+        @plate for i in 2:3
+            y[i] ~ MixtureModel.(vcat.(Normal.(x1[i], s),
+                Normal.(x2[i], s2[i])), Ref([0.3, 0.7]))
+        end
+    end
+    data = (; y=[Inf, 0.2, -0.4, NaN], x1=[NaN, 0.3, -0.2, Inf],
+        x2=[Inf, -0.7, 0.9, NaN], s2=[-1.0, 0.5, 1.3, -2.0])
+    plan = lower_rkppl(indexed, data; conditioned=(:y,))
+    built = build_kernel(bind_data(plan, data))
+    u = unconstrain(built.layout, (; s=0.7))
+    for d in (data, (; y=[NaN, 0.2, -0.4, Inf, -Inf],
+            x1=[Inf, 0.3, -0.2, NaN, Inf], x2=[NaN, -0.7, 0.9, Inf, NaN],
+            s2=[-2.0, 0.5, 1.3, -3.0, -4.0]))
+        original = deepcopy(d)
+        bound = bind_data(plan, d)
+        points(nt) = [logpdf(MixtureModel([Normal(d.x1[i], nt.s),
+            Normal(d.x2[i], d.s2[i])], [0.3, 0.7]), d.y[i]) for i in 2:3]
+        oracle = v -> begin
+            nt = constrain(built.layout, v)
+            sum(points(nt)) + logpdf(Exponential(1), nt.s) + log(nt.s)
+        end
+        sampler = prepare_sampler(built, bound, u; backend=_GEN_BACKEND)
+        value, grad = sampler_value_and_gradient!(sampler, similar(u), u)
+        @test value ≈ oracle(u)
+        @test grad ≈ _findiff_grad(oracle, u) rtol=2e-5 atol=2e-7
+        pointwise = Base.invokelatest(prepare_query(built, bound, :pointwise), u)
+        @test only(values(pointwise)) ≈ points(constrain(built.layout, u))
+        @test isequal(d, original)
+    end
+    @test_throws ContractValidationError bind_data(plan, (; data..., x2=[0.0, -0.7]))
 end
 
 @testset "mixture value parity" begin
