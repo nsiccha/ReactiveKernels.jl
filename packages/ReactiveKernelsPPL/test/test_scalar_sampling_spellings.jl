@@ -450,7 +450,10 @@ end
         data = Dict{Symbol,Any}(:m => 0.3, :s => 1.2)
         isempty(conditioned) || merge!(data, pairs(observations))
         changed = copy(data)
-        changed[:m] = [0.3, 0.2, -0.1]
+        # Check a direct constructor argument at binding. In the final
+        # model m is only an operand of m+t; that complete expression has
+        # its own execution-time Julia semantics and result check.
+        changed[isempty(conditioned) ? :m : :s] = [0.3, 0.2, -0.1]
         for names in (false, true)
             plan = lower_rkppl(ast, names ? keys(data) : data; conditioned)
             @test bind_data(plan, data) isa StructuralPlan
