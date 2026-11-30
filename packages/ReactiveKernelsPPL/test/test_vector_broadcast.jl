@@ -106,7 +106,9 @@ end
     Y, M = zeros(0, 2), zeros(0, 2)
     mu, badS = zeros(2), [1.0 0.0; 0.0 -1.0]
     for rhs in (:(MvNormal(mu, badS)), :(Ref(MvNormal(mu, badS))),
-            :(MvNormalCholesky(mu, badS)), :(Ref(MvNormalCholesky(mu, badS))))
+            :(MvNormalCholesky(mu, badS)), :(Ref(MvNormalCholesky(mu, badS))),
+            :(MvNormal.(Ref(mu), Ref(badS))),
+            :(MvNormalCholesky.(Ref(mu), Ref(badS))))
         @test_throws ArgumentError vector_broadcast_value(quote
             eachrow(Y) .~ $rhs
         end, (;mu, badS), (;Y))
@@ -126,6 +128,19 @@ end
         @test_throws DimensionMismatch vector_broadcast_value(quote
             eachrow(Y) .~ $rhs
         end, (;mu, S=ones(1, 1)), (;Y))
+    end
+    for rhs in (:(Categorical(p1, p2)), :(Categorical.(p1, p2)),
+            :(Categorical.(0.2, 0.2)), :(Categorical.(Ref(p))))
+        @test_throws DomainError vector_broadcast_value(quote
+            y .~ $rhs
+        end, (;p1=0.2, p2=0.2, p=[0.2, 0.2]), (;y=Int[]))
+    end
+    for (rhs, inputs) in ((:(Categorical.(p1, p2)), (;p1=0.2, p2=0.8)),
+            (:(Categorical.(p)), (;p=Float64[])))
+        value, _ = vector_broadcast_value(quote
+            y .~ $rhs
+        end, inputs, (;y=Int[]))
+        @test value == 0.0
     end
 end
 

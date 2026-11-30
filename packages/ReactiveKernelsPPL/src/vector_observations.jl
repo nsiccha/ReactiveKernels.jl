@@ -23,6 +23,7 @@ function _shared_vector_constructor(rhs; broadcast::Bool=false)
 end
 
 function _vector_observation_rhs(rhs; broadcast::Bool, simplex_parameters=Set{Symbol}())
+    rhs = _shared_vector_constructor(rhs; broadcast)
     if _is_ref_call(rhs)
         # Ref shares the resulting law, not each of its constructor inputs.
         # Only a plain constructor is necessarily one law here.
@@ -32,10 +33,7 @@ function _vector_observation_rhs(rhs; broadcast::Bool, simplex_parameters=Set{Sy
     dotted = _is_dotted_call(rhs)
     (dotted || Meta.isexpr(rhs, :call)) && !isempty(rhs.args) || return nothing
     head = rhs.args[1]
-    density = head === :Categorical ? :_ppl_checked_categorical_logdensity :
-        head === :MvNormal ? :_ppl_mvnormal_logdensity :
-        head === :MvNormalCholesky ? :_ppl_mvnormal_cholesky_logdensity : nothing
-    density === nothing && return nothing
+    head in (:Categorical, :MvNormal, :MvNormalCholesky) || return nothing
     args = dotted ? rhs.args[2].args : rhs.args[2:end]
     law = GlobalRef(@__MODULE__, :LogDensity)
     if head in (:MvNormal, :MvNormalCholesky) && !dotted
@@ -46,27 +44,32 @@ function _vector_observation_rhs(rhs; broadcast::Bool, simplex_parameters=Set{Sy
         constructed = Expr(:call, GlobalRef(@__MODULE__, constructor), args...)
         return Expr(:call, law, GlobalRef(@__MODULE__, :_ppl_preconstructed_logdensity), constructed)
     end
-    if head === :Categorical && (!dotted || length(args) == 1 && _is_ref_call(only(args)))
+    if head === :Categorical && !dotted
         # Construct and check a shared law before iterating its observations,
         # including an empty observation collection. Ref(p) makes the dotted
         # constructor scalar; it never iterates the entries of p.
-        values = dotted ? Any[only(args).args[2]] : args
         # Retain the existing simplex-response metadata and predictive path.
         # Explicit Ref spells the same shared law on that path.
-        if broadcast && length(values) == 1 && only(values) in simplex_parameters
-            return Expr(:call, :Categorical, values...)
+        if broadcast && length(args) == 1 && only(args) in simplex_parameters
+            return Expr(:call, :Categorical, args...)
         end
-        probabilities = Expr(:call, GlobalRef(@__MODULE__, :_ppl_categorical_probabilities), values...)
+        probabilities = Expr(:call, GlobalRef(@__MODULE__, :_ppl_categorical_probabilities), args...)
         return Expr(:call, law, GlobalRef(@__MODULE__, :_ppl_categorical_logdensity), probabilities)
     end
+    if head === :Categorical
+        # Materialize the constructor broadcast before broadcasting its laws
+        # over observations. Scalar-valued arguments construct one checked law
+        # even when the observations are empty; empty arrays construct none.
+        probabilities = Expr(:call,
+            GlobalRef(@__MODULE__, :_ppl_categorical_broadcast_probabilities), args...)
+        return Expr(:., law, Expr(:tuple,
+            GlobalRef(@__MODULE__, :_ppl_categorical_logdensity), probabilities))
+    end
+    density = head === :MvNormal ? :_ppl_mvnormal_logdensity :
+        :_ppl_mvnormal_cholesky_logdensity
     f = GlobalRef(@__MODULE__, density)
     return dotted ? Expr(:., law, Expr(:tuple, f, args...)) :
         Expr(:call, law, f, args...)
-end
-
-function _ppl_checked_categorical_logdensity(value::Integer, probabilities::AbstractVector)
-    return _ppl_categorical_logdensity(value,
-        _ppl_categorical_probabilities(probabilities))
 end
 
 _ppl_categorical_probabilities(n::Integer) =
@@ -75,12 +78,6 @@ _ppl_categorical_probabilities(p::Real) =
     DistributionKernelSources._checked_categorical_probabilities(p)
 _ppl_categorical_probabilities(p::Real, ps::Real...) =
     DistributionKernelSources._checked_categorical_probabilities([p, ps...])
-_ppl_checked_categorical_logdensity(value::Integer, n::Integer) =
-    _ppl_checked_categorical_logdensity(value, _ppl_categorical_probabilities(n))
-_ppl_checked_categorical_logdensity(value::Integer, p::Real) =
-    _ppl_checked_categorical_logdensity(value, _ppl_categorical_probabilities(p))
-_ppl_checked_categorical_logdensity(value::Integer, p::Real, q::Real, ps::Real...) =
-    _ppl_categorical_logdensity(value, _ppl_categorical_probabilities(p, q, ps...))
 
 _ppl_preconstructed_logdensity(value, law) = sampling_logdensity(law, value)
 function _ppl_mvnormal_observation(mu::AbstractVector{<:Real}, S::AbstractMatrix{<:Real})
