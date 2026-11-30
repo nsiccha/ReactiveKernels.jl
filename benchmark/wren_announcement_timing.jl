@@ -12,20 +12,33 @@ using ..WrenAnnouncementModels: MODELS, fixture, reference_gradient
 BLAS.set_num_threads(1)
 WrenCore.AUTO_RUNTIME_ACTIVITY[] = true # Wren's documented default; report the resulting mode.
 
-function timed_calls(f; rounds=9, repetitions=20)
-    f()
-    elapsed = Float64[]
-    allocated = Float64[]
-    for _ in 1:rounds
+function timed_pair(calls::NamedTuple; rounds=16, repetitions=100)
+    foreach(call -> call(), calls)
+    elapsed = [Float64[] for _ in calls]
+    allocated = [Float64[] for _ in calls]
+    for round in 1:rounds
         GC.gc()
-        trial = @timed for _ in 1:repetitions
-            f()
+        # Pair the engines in each round and rotate their order. This limits
+        # order bias on a shared host; retain the spread rather than claiming
+        # that a difference between two separate medians is a stable gap.
+        for k in 1:length(calls)
+            index = mod1(k + round - 1, length(calls))
+            call = calls[index]
+            trial = @timed for _ in 1:repetitions
+                call()
+            end
+            push!(elapsed[index], trial.time / repetitions)
+            push!(allocated[index], trial.bytes / repetitions)
         end
-        push!(elapsed, trial.time / repetitions)
-        push!(allocated, trial.bytes / repetitions)
     end
-    return (; seconds=median(elapsed), bytes=median(allocated),
-        minimum_seconds=minimum(elapsed))
+    measurements = map(eachindex(calls)) do i
+        (; seconds=median(elapsed[i]), bytes=median(allocated[i]),
+            minimum_seconds=minimum(elapsed[i]), maximum_seconds=maximum(elapsed[i]))
+    end
+    ratios = elapsed[1] ./ elapsed[2]
+    return (; measurements=NamedTuple{keys(calls)}(Tuple(measurements)),
+        ratio=median(ratios), ratio_q25=quantile(ratios, 0.25),
+        ratio_q75=quantile(ratios, 0.75))
 end
 
 function compare(constructor, n, d, c)
@@ -63,22 +76,27 @@ function compare(constructor, n, d, c)
     @test grk ≈ expected_rk rtol=1e-8 atol=1e-9
     @test gwren ≈ expected_wren rtol=1e-8 atol=1e-9
 
-    # Alternate the engine order between density and gradient measurements.
-    rk_density = timed_calls(rk_lp)
-    wren_density = timed_calls(wren_lp)
-    wren_gradient = timed_calls(wren_ad)
-    rk_gradient = timed_calls(rk_ad)
+    density = timed_pair((rkppl=rk_lp, wren=wren_lp))
+    gradient = timed_pair((rkppl=rk_ad, wren=wren_ad))
+    rk_density, wren_density = density.measurements
+    rk_gradient, wren_gradient = gradient.measurements
     @test f == saved
     println(join((nameof(constructor), n, d, c, length(u), rk_setup, wren_setup,
         rk_density.seconds, wren_density.seconds, rk_density.bytes, wren_density.bytes,
-        rk_gradient.seconds, wren_gradient.seconds, rk_gradient.bytes, wren_gradient.bytes), '\t'))
+        rk_gradient.seconds, wren_gradient.seconds, rk_gradient.bytes, wren_gradient.bytes,
+        density.ratio, density.ratio_q25, density.ratio_q75,
+        gradient.ratio, gradient.ratio_q25, gradient.ratio_q75,
+        rk_density.minimum_seconds, rk_density.maximum_seconds,
+        wren_density.minimum_seconds, wren_density.maximum_seconds,
+        rk_gradient.minimum_seconds, rk_gradient.maximum_seconds,
+        wren_gradient.minimum_seconds, wren_gradient.maximum_seconds), '\t'))
     flush(stdout)
 end
 
 println("CONFIG julia=", VERSION, " rkppl=", pkgversion(ReactiveKernelsPPL),
     " wren_core=", pkgversion(WrenCore), " enzyme=", pkgversion(Enzyme),
-    " blas_threads=", BLAS.get_num_threads(), " rkppl_static_activity=true wren_auto_runtime_activity=true reduce_copies=true")
-println("model\tn\td\tc\tcoordinates\trk_setup_s\twren_setup_s\trk_lp_s\twren_lp_s\trk_lp_bytes\twren_lp_bytes\trk_grad_s\twren_grad_s\trk_grad_bytes\twren_grad_bytes")
+    " blas_threads=", BLAS.get_num_threads(), " rkppl_static_activity=true wren_auto_runtime_activity=true reduce_copies=true rounds=16 repetitions=100 rotating_engine_order=true")
+println("model\tn\td\tc\tcoordinates\trk_setup_s\twren_setup_s\trk_lp_s\twren_lp_s\trk_lp_bytes\twren_lp_bytes\trk_grad_s\twren_grad_s\trk_grad_bytes\twren_grad_bytes\tlp_paired_ratio\tlp_ratio_q25\tlp_ratio_q75\tgrad_paired_ratio\tgrad_ratio_q25\tgrad_ratio_q75\trk_lp_min_s\trk_lp_max_s\twren_lp_min_s\twren_lp_max_s\trk_grad_min_s\trk_grad_max_s\twren_grad_min_s\twren_grad_max_s")
 @testset "native announcement timing controls" begin
     for (n, d, c) in ((128, 8, 4), (2048, 40, 10)), constructor in MODELS
         compare(constructor, n, d, c)
