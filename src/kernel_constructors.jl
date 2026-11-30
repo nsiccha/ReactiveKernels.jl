@@ -211,11 +211,30 @@ struct _BuildStep
     slots::Vector{Int}
 end
 
+# The prepared operation of one authored plate cell, kept from the last replay
+# that built it. `range` holds the cell's instructions, which touch no build
+# local outside it, and `result` the local that receives the operation. The
+# cell is a function of the constructor's own operands, its dynamic operands
+# `operands` (a child kernel or a recipe source) and the bindings `globals` it
+# reads, so `key` records those. Each build gets its own copy of `value`.
+mutable struct _BuildMemo
+    const range::UnitRange{Int}
+    const result::Int
+    const operands::Vector{Int}
+    const globals::Vector{Tuple{Module,Symbol}}
+    const lock::ReentrantLock
+    key::Any
+    value::Any
+end
+_BuildMemo(range, result, operands, globals) =
+    _BuildMemo(range, result, operands, globals, ReentrantLock(), nothing, nothing)
+
 struct _BuildConstructor
     steps::Vector{_BuildStep}
     local_count::Int
     operands::Vector{Any}
     dynamic::Vector{Int}
+    memos::Vector{_BuildMemo}
 end
 
 function _build_callable(mod, form)
@@ -287,7 +306,16 @@ struct _BuildFlat
     out::Vector{Pair{Union{Nothing,Symbol},Any}}
     locals::Set{Symbol}
     temps::Set{Symbol}
+    # The instructions of each authored plate cell (`_build_cell_call`).
+    cells::Vector{UnitRange{Int}}
 end
+_BuildFlat(locals) =
+    _BuildFlat(Pair{Union{Nothing,Symbol},Any}[], locals, Set{Symbol}(), UnitRange{Int}[])
+
+# An authored plate cell's construction and preparation, whose result is the
+# cell's operation (`_kernel_authored_plate_expr`).
+_build_cell_call(@nospecialize(x)) = Meta.isexpr(x, :call) &&
+    first(x.args) === GlobalRef(@__MODULE__, :_kernel_authored_plate)
 
 # Can a read of `x` change before a later part of the same call executes?
 function _build_mutable_read(@nospecialize(x), assigned, flat)
@@ -349,9 +377,11 @@ function _build_statement!(flat, @nospecialize(x))
         end
     elseif Meta.isexpr(x, :(=), 2) && x.args[1] isa Symbol
         lhs, rhs = x.args
+        start = length(flat.out) + 1
         value = _build_node(rhs) ? _build_node!(flat, rhs) :
             _build_inline(rhs) ? rhs : _build_value!(flat, rhs)
         push!(flat.out, lhs => value)
+        _build_cell_call(rhs) && push!(flat.cells, start:length(flat.out))
     elseif _build_index_assignment(x)
         push!(flat.out, nothing => first(_build_index_assign!(flat, x)))
     elseif _build_node(x)
@@ -383,7 +413,10 @@ function _build_value!(flat, @nospecialize(x))
         push!(flat.out, nothing => assignment)
         return value
     end
-    _build_temp!(flat, _build_node(x) ? _build_node!(flat, x) : x)
+    start = length(flat.out) + 1
+    value = _build_temp!(flat, _build_node(x) ? _build_node!(flat, x) : x)
+    _build_cell_call(x) && push!(flat.cells, start:length(flat.out))
+    value
 end
 
 function _build_step_form(x, slot, indices, slots)
@@ -407,7 +440,11 @@ function _build_step_form(x, slot, indices, slots)
     Expr(x.head, Any[_build_step_form(a, slot, indices, slots) for a in x.args]...)
 end
 
-function _build_steps(mod, form)
+_build_steps(mod, form) = Base.front(_build_program(mod, form))
+
+# The instructions, the number of build locals, and the cells' instructions
+# with the local their operation is assigned to. Instruction `j` is `out[j]`.
+function _build_program(mod, form)
     while Meta.isexpr(form, :block)
         body = filter(x -> !(x isa LineNumberNode), form.args)
         length(body) == 1 || throw(_UnsupportedConstructor())
@@ -415,7 +452,7 @@ function _build_steps(mod, form)
     end
     Meta.isexpr(form, :let, 2) && Meta.isexpr(form.args[1], :block, 0) &&
         Meta.isexpr(form.args[2], :block) || throw(_UnsupportedConstructor())
-    flat = _BuildFlat(Pair{Union{Nothing,Symbol},Any}[], _build_assigned!(Set{Symbol}(), form), Set{Symbol}())
+    flat = _BuildFlat(_build_assigned!(Set{Symbol}(), form))
     result = _build_value!(flat, form)
     out = flat.out
     (isempty(out) || first(out[end]) !== result) && push!(out, nothing => result)
@@ -441,7 +478,121 @@ function _build_steps(mod, form)
         end
         push!(steps, _BuildStep(run, indices, slots))
     end
-    steps, length(slot)
+    steps, length(slot), (; out, cells = flat.cells, slot)
+end
+
+# The cells a replay can take from a memo. A cell qualifies when its
+# instructions read and write only build locals they assign themselves, and no
+# other instruction reads or writes those locals except the one that receives
+# the operation, so skipping the cell changes nothing else. A cell nested in a
+# qualifying cell is covered by it.
+function _build_memos(steps, program, operands, dynamic, mod)
+    (; out, cells, slot) = program
+    users = Dict{Int,Vector{Int}}()
+    for (j, step) in enumerate(steps), s in step.slots
+        push!(get!(() -> Int[], users, s), j)
+    end
+    dynamic = BitSet(dynamic)
+    memos = _BuildMemo[]
+    covered = 0
+    for range in sort(cells; by = r -> (first(r), -last(r)))
+        first(range) > covered || continue
+        target = first(out[last(range)])
+        target === nothing && continue
+        result = slot[target]
+        inside = BitSet(slot[t] for (t, _) in out[range] if t !== nothing)
+        all(s -> s in inside, (s for j in range for s in steps[j].slots)) || continue
+        all(s -> s == result || all(in(range), users[s]), inside) || continue
+        globals = Tuple{Module,Symbol}[]
+        all(j -> _build_memo_globals!(globals, last(out[j]), operands, mod), range) || continue
+        reads = sort!(unique!([i for j in range for i in steps[j].indices if i in dynamic]))
+        push!(memos, _BuildMemo(range, result, reads, unique!(globals)))
+        covered = last(range)
+    end
+    memos
+end
+
+# The bindings an instruction reads when it executes: `Core.getglobal` of a
+# module and name operand, and a reference into the evaluation module.
+function _build_memo_globals!(globals, @nospecialize(x), operands, mod)
+    if x isa GlobalRef
+        x.mod === mod && push!(globals, (x.mod, x.name))
+        return true
+    end
+    x isa Expr || return true
+    if Meta.isexpr(x, :call, 3) && x.args[1] === GlobalRef(Core, :getglobal)
+        m, n = x.args[2], x.args[3]
+        _build_operand(m) && _build_operand(n) || return false
+        m, n = operands[m.args[3]], operands[n.args[3]]
+        m isa Module && n isa Symbol || return false
+        push!(globals, (m, n))
+        return true
+    end
+    all(a -> _build_memo_globals!(globals, a, operands, mod), x.args)
+end
+
+# What a cell's operation depends on beyond the constructor. A child kernel
+# is compared by its revision, a recipe source by its expression, a binding by
+# its object (and a kernel's revision). `nothing`: the cell cannot be compared.
+function _build_memo_key(memo::_BuildMemo, args)
+    key = Any[]
+    for i in memo.operands
+        x = args[i]
+        x isa KernelSpec ? push!(key, kernel_revision(x)) :
+            x isa Expr ? push!(key, x) : return nothing
+    end
+    for (m, n) in memo.globals
+        binding = _global_value(m, n)
+        value = binding === nothing ? nothing : something(binding)
+        push!(key, value isa KernelSpec ? (binding, kernel_revision(value)) : binding)
+    end
+    key
+end
+
+_build_memo_same(a::Expr, b::Expr) = isequal(a, b)
+_build_memo_same(a::NamedTuple, b::NamedTuple) = a == b
+_build_memo_same(a::Tuple, b::Tuple) =
+    length(a) == length(b) && all(map(_build_memo_same, a, b))
+_build_memo_same(a, b) = a === b
+_build_memo_same(a::Vector{Any}, b::Vector{Any}) =
+    length(a) == length(b) && all(_build_memo_same(x, y) for (x, y) in zip(a, b))
+
+function _build_memo_get(memo::_BuildMemo, key)
+    stored, value = @lock memo.lock (memo.key, memo.value)
+    stored !== nothing && _build_memo_same(stored, key) || return nothing
+    Some(_build_memo_copy(value))
+end
+
+function _build_memo_put!(memo::_BuildMemo, key, @nospecialize(value))
+    value isa _AuthoredPlateOp && getfield(value, :kernel) isa PreparedKernel ||
+        return nothing
+    kept = _build_memo_copy(value)
+    @lock memo.lock begin
+        memo.key = key
+        memo.value = kept
+    end
+    nothing
+end
+
+# A build's own instance of a kept cell operation. Like a freshly prepared
+# cell, it plans over a graph of its own, which a build may prepare or edit,
+# copied as `_plate_cell_plan` copies one. It shares the values, recipes,
+# operations and compiled program, as graphs that `merge`, `compose` and
+# `rename` derive share their recipes' operations: no build changes those.
+Base.@nospecializeinfer function _build_memo_copy(@nospecialize(op::_AuthoredPlateOp))
+    k = getfield(op, :kernel)::PreparedKernel
+    p = getfield(k, :plan)
+    g = p.graph
+    graph = Graph(copy(g.values), copy(g.recipes),
+        Dict{ValueId,Vector{Int}}(id => copy(ids) for (id, ids) in g.producers),
+        copy(g.aliases), g.version, nothing, copy(g.checks))
+    plan = Plan(graph, copy(p.have), copy(p.want), copy(p.recipes), copy(p.producer),
+                p.cost, copy(p.candidates), copy(p.checks))
+    kernel = _executed_prepared_kernel(getfield(k, :f), getfield(k, :constants),
+        getfield(k, :callables), getfield(k, :inputs), getfield(k, :outputs), plan,
+        getfield(k, :ast), getfield(k, :lowered_recipes), _exact_signature(k),
+        getfield(k, :rebinding))
+    _kernel_new_instance(typeof(op), (kernel, getfield(op, :axis_checks)))::_AuthoredPlateOp
 end
 
 function _stage_build(mod, definition, count)
@@ -458,8 +609,9 @@ function _stage_build(mod, definition, count)
     operands = Any[]
     form = _constructor_form(construction, operands, locals, mod, true)
     dynamic = findall(x -> x isa Union{_BuildRecipeOperand,_BuildRecipeSource}, operands)
-    steps, local_count = _build_steps(mod, form)
-    _BuildConstructor(steps, local_count, operands, dynamic)
+    steps, local_count, program = _build_program(mod, form)
+    memos = _build_memos(steps, program, operands, dynamic, mod)
+    _BuildConstructor(steps, local_count, operands, dynamic, memos)
 end
 
 # Expansion of a nested child (e.g. a call inside a plate) reads the child's
@@ -499,17 +651,37 @@ function _replay_build(entry::_BuildConstructor, mod, calls)
             args[i] = _current_build_operation(mod, rhs, f)
         end
     end
-    _run_build_steps(entry.steps, entry.local_count, args)
+    _run_build_steps(entry.steps, entry.local_count, args, entry.memos)
 end
 
-function _run_build_steps(steps, local_count, args)
+function _run_build_steps(steps, local_count, args, memos=_BuildMemo[])
     frame = Vector{Any}(undef, local_count)
     result = nothing
+    execute(j) = (step = steps[j];
+                  Base.invokelatest(step.run, frame, args, step.indices, step.slots))
     # The instructions build this definition's graphs and nothing else holds
     # them yet: nested kernel calls find their keyed recipes by key.
     _with_assembly_tables() do
-        for step in steps
-            result = Base.invokelatest(step.run, frame, args, step.indices, step.slots)
+        j, next = 1, 1
+        while j <= length(steps)
+            if next <= length(memos) && first(memos[next].range) == j
+                memo = memos[next]
+                next += 1
+                key = _build_memo_key(memo, args)
+                kept = key === nothing ? nothing : _build_memo_get(memo, key)
+                if kept === nothing
+                    for i in memo.range
+                        result = execute(i)
+                    end
+                    key === nothing || _build_memo_put!(memo, key, frame[memo.result])
+                else
+                    result = frame[memo.result] = something(kept)
+                end
+                j = last(memo.range) + 1
+            else
+                result = execute(j)
+                j += 1
+            end
         end
     end
     result::KernelSpec
