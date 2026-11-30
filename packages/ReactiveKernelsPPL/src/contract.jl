@@ -2115,12 +2115,11 @@ function _validate_response_range_expr(r::LikelihoodSpec)
         _fail(r.label, "response range must retain its indexed response expression")
     index = ex.args[2]
     valid = index === :(:) ||
-        (Meta.isexpr(index, :call, 3) && index.args[1] === :(:) &&
-            index.args[2] isa Int && index.args[3] isa Int) ||
+        (Meta.isexpr(index, :call, 3) && index.args[1] === :(:)) ||
         (Meta.isexpr(index, :call, 2) && index.args[1] === :eachindex && index.args[2] isa Symbol) ||
         (Meta.isexpr(index, :call, 3) && index.args[1] === :axes && index.args[2] isa Symbol &&
             index.args[3] isa Integer && !(index.args[3] isa Bool) && index.args[3] >= 1)
-    valid || _fail(r.label, "response range uses a literal a:b, eachindex(v), axes(v, d), or :")
+    valid || _fail(r.label, "response range uses a:b, eachindex(v), axes(v, d), or :")
     all(i -> i isa Integer && !(i isa Bool) && i >= 1, ex.args[3:end]) ||
         _fail(r.label, "response trailing indices must be positive literal integers")
     r.mi_jobs === nothing || _fail(r.label, "dynamic index ranges beside packed mi rows are not built yet")
@@ -2140,7 +2139,11 @@ function _response_range_indices(columns::AbstractDict, r::LikelihoodSpec)
     value = columns[source]
     value isa AbstractArray || _fail(r.label, "response index source $source must be an array")
     index = r.range.args[2]
-    index isa Expr && index.args[1] === :(:) && return index.args[2]:index.args[3]
+    if index isa Expr && index.args[1] === :(:)
+        lookup = name -> haskey(columns, name) ? columns[name] :
+            _fail(r.label, "response range input $name is not bound as data")
+        return _eval_value_expr(index, lookup, r.label)
+    end
     return _response_column_axis(value, index)
 end
 
@@ -2317,10 +2320,11 @@ function _read_only_by_selection(plan::StructuralPlan, name::Symbol)
     return !found
 end
 
-# Full coverage applies even to missing entries. Skipping is the binder's
-# responsibility, rather than an authored subset or a union of partial statements.
+# Explicit runtime ranges score exactly their authored indices. Rewritten
+# gather selections share the remaining check until their lowering migration.
 function _validate_observed_selections!(plan::StructuralPlan, columns::AbstractDict)
     for s in _observed_selections(plan, columns)
+        s.kernel && continue
         value = columns[s.array]
         # Out-of-range selections fail with their statement's own message.
         checkbounds(Bool, value, s.index...) || continue
@@ -3511,14 +3515,14 @@ function _validate_vector_data(plan::StructuralPlan)
     return nothing
 end
 
-# A bare-Symbol derived expression aliases a column (raw or derived) —
-# never a scalar name (length mismatch).
+# A column alias preserves its column shape. A derived observation may
+# instead score one whole scalar, just like a non-alias scalar expression.
 function _validate_vector_alias(d::VectorAssignmentSpec, plan, bound::Bool)
     d.expr isa Symbol || return nothing
     target = d.expr
     any(s -> target in s.states, plan.scans) && return nothing
     _is_derived(plan, target) && return nothing
-    target in _union_name_set(plan) &&
+    target in _union_name_set(plan) && !_bind_checked_derived(plan, d.name) &&
         _fail(d.label, "alias target $target is a scalar name — aliases " *
                        "take columns only")
     bound || return nothing
@@ -7874,6 +7878,12 @@ _module_data_names(plan::StructuralPlan, raw::AbstractSet{Symbol};
 function _uncached_module_data_names(plan::StructuralPlan, raw::AbstractSet{Symbol};
         bind_only = false, unbound::Bool=false)
     required = Set{Symbol}(r.weights for r in plan.responses if r.weights !== nothing)
+    # Runtime range endpoints are binding metadata as well as graph inputs.
+    # Keep data-only definitions such as N = size(X, 1) available to range
+    # validation, without replacing their expressions by bound values.
+    for r in plan.responses
+        r.range isa Expr && union!(required, _expr_value_symbols(r.range.args[2]))
+    end
     # An auxiliary slot's fixed value validates at bind, like the data it reads.
     for r in plan.responses, slot in (r.scale, r.nu, r.zi, r.mixture_scales...)
         slot isa Symbol && push!(required, slot)

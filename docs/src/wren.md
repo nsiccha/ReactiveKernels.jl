@@ -50,7 +50,7 @@ wren_value = WrenCore.logjoint(wren_model, WrenCore.VarNamedTuple(; point...))
 (rkppl_value, wren_value)
 ```
 
-`loops = :plate` keeps every loop as a `@plate` instead of writing dotted statements. A loop is also kept when a dotted statement would not mean the same: when its cells bind locals, read the index other than as `array[i]`, share an array whole, or when its range is not written over the array (`eachindex(y)`, `axes(y, 1)`, `1:length(y)`). A loop over `1:n` therefore stays a `@plate` over `1:n`, even where `n` equals the length of `y` in the given arguments: the program has to mean the same for other arguments. RKPPL lowers a `@plate` of observations over `eachindex(y)` or a literal range, so `from_wren` refuses such a program in lowering; write the Wren loop over `eachindex(y)`.
+`loops = :plate` keeps every loop as a `@plate` instead of writing dotted statements. A loop is also kept when a dotted statement would not mean the same: when its cells bind locals, read the index other than as `array[i]`, share an array whole, or when its range is not written over the array (`eachindex(y)`, `axes(y, 1)`, `1:length(y)`). A loop over `1:n` therefore stays a `@plate` over `1:n`, even where `n` equals the length of `y` in the given arguments. RKPPL 0.1.289 accepts data-derived endpoints, including `N` from `N, D = size(X)`, and retains them as runtime values. The observation scores exactly the selected entries. A longer response does not extend the authored range, and empty ranges contribute no observations.
 
 ```@example wren
 rkppl_source(wren_model; loops=:plate)
@@ -96,6 +96,7 @@ The function's arguments are the inputs the program reads, in the order its stat
 | `@observe @iid y ~ D(a, b)` | `y .~ D.(a, b)`, observed |
 | `for i in R … end`, `@batch for i in R … end` | dotted statements, or `@plate for i in R … end` |
 | `name = value`, `@track name = value` | `name = value` |
+| `@addloglikelihood value` | `score = value; score ~ LogDensity(Base.identity)`, with a fresh name |
 | flat prior on `x`, then `@observe x ~ D(a, b)` | `x ~ D(a, b)`, or `x ~ restricted(D(a, b), lo, hi)` on a bounded flat prior |
 | `x ~ independent(D.(a, b))` | `x[axes(a, 1)] .~ D.(a, b)`, a vector among `a`, `b` |
 | `x ~ iid(D(a, b), n)` | `x[1:n] .~ D(a, b)` |
@@ -109,7 +110,7 @@ A Distributions.jl constructor in a Wren model keeps its name where `@rkppl` spe
 
 A statement without a counterpart throws a `TranslationError` that names it. Nothing is dropped or approximated.
 
-- From Wren: `@addloglikelihood`, `if` and `while`, a return value other than `nothing`, submodels, distributions of arrays, a second density on a parameter whose prior is not flat, a loop inside a loop, and a parameter array that takes its size from its own argument.
+- From Wren: `if` and `while`, a return value other than `nothing`, submodels, distributions of arrays, a second density on a parameter whose prior is not flat, a loop inside a loop, and a parameter array that takes its size from its own argument.
 - To Wren: `@scan`, submodel calls, joint draws (`b[1:K] ~ MvNormal(…)`, slices), arrays indexed by labels (`c[levels(g)]`), a latent sampled in a `@plate`, truncations other than at zero from below, an undotted constructor with an argument that is not a number, and models with marginalized arrays or scoped rewrites.
 - Both ways: an unobserved integer under a distribution other than `Bernoulli`, `Binomial` and `Categorical`, which an `@rkppl` program does not hold as integer state, and an observed array with `missing` entries, which an `@rkppl` program skips and a Wren model does not.
 

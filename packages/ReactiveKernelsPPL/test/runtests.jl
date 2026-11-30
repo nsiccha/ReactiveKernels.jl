@@ -11,6 +11,9 @@ const _PPL_TEST_FILES = (
     # These extension tests are self-contained modules and can run without
     # loading the helper definitions of the other package tests.
     "test_wren_broadcast.jl",
+    "test_wren_likelihood_terms.jl",
+    "test_runtime_observation_ranges.jl",
+    "test_wren_followup_ad.jl",
     "test_wren_translation.jl",
     "test_changelog.jl",
     "test_parse_hygiene.jl",

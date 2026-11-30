@@ -1783,6 +1783,7 @@ function _plan_rkppl(ast, nested_broadcasts::Set{Symbol}, input_data::Set{Symbol
     # retained recurrence body. Keep their definition dependencies too.
     needed = copy(declaration_dependencies)
     for r in responses
+        r.range isa Expr && union!(needed, _value_symbols(r.range))
         r.mixture_weights isa Union{MixtureWeightRows,MixtureWeightValue} &&
             push!(needed, r.mixture_weights.name)
     end
@@ -5855,11 +5856,11 @@ end
 # the desugared `y[a:b]` form), `eachindex(v)`, `axes(v, 1)`.
 function _plate_range_kind(R)
     R isa Expr && R.head === :call && !isempty(R.args) || return _sfail(
-        "`@plate` range must be a literal `a:b`, `eachindex(v)`, `axes(v, 1)`, or " *
+        "`@plate` range must be `a:b`, `eachindex(v)`, `axes(v, 1)`, or " *
         "`levels(g)` — got $(repr(R)) (values-iteration is planned)")
     if R.args[1] === :(:)
-        # Folded literal endpoints give the response range and the selected
-        # cells one spelling; an unbound endpoint fails at the response.
+        # Fold only authored literals. Data-derived endpoints keep their
+        # expressions for binding and the retained runtime iteration.
         lo, hi = length(R.args) == 3 ? _static_count.(R.args[2:3]) : (nothing, nothing)
         return (:coloncall, lo isa Integer && hi isa Integer ?
             Expr(:call, :(:), lo, hi) : R)
@@ -7090,16 +7091,14 @@ function _subset_range(col::Symbol, lo::Integer, hi::Integer)
 end
 
 function _lower_lhs_range(col::Symbol, r)
-    # A literal `a:b` is its authored range. Each consumer states its own
+    # `a:b` is its authored range. Each consumer states its own
     # requirement: a plate observation selects these indices, a top-level
     # response covers its whole column (the IR contract), and a per-cell
     # latent defines cells `1:N`.
     if r isa Expr && r.head === :call && length(r.args) == 3 && r.args[1] === :(:)
         lo, hi = _static_count(r.args[2]), _static_count(r.args[3])
-        lo isa Integer && hi isa Integer || _sfail("response $col range " *
-            "$(repr(r)) has an unbound endpoint — no count is bound in the " *
-            "surface; write `eachindex($col)` or a literal range")
-        return UnitRange(lo, hi)
+        lo isa Integer && hi isa Integer && return UnitRange(lo, hi)
+        return Expr(:ref, col, r)
     end
     # Self-covering forms: the column's own full index set, by construction.
     if r isa Expr && r.head === :call && !isempty(r.args) && r.args[1] === :eachindex
