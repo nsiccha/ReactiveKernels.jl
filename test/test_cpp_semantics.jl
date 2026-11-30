@@ -42,6 +42,16 @@ end
 @kernel boolean_index(x::Vector{Float64}, i::Bool) = begin
     result = x[i]
 end
+@kernel nonboolean_not(x::Int64) = begin
+    result = !x
+end
+@kernel unsupported_literal(n::Int64) = begin
+    result = begin
+        byte = 0xff
+        doubled = byte + byte
+        Int64(doubled) + n
+    end
+end
 
 @traceable returned_array(x::Vector{Float64}) = x
 @kernel helper_alias(n::Int64) = begin
@@ -94,6 +104,8 @@ end
 @testset "C++ source preserves scalar and local-storage semantics" begin
     @test_throws CppEmissionError cpp_source(floating_index; want = :result)
     @test_throws CppEmissionError cpp_source(boolean_index; want = :result)
+    @test_throws CppEmissionError cpp_source(nonboolean_not; want = :result)
+    @test_throws CppEmissionError cpp_source(unsupported_literal; want = :result)
     @test_throws CppEmissionError cpp_source(helper_alias; want = :result)
     @test_throws CppEmissionError cpp_source(branch_alias; want = :result)
 
