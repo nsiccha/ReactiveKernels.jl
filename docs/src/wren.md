@@ -50,7 +50,7 @@ wren_value = WrenCore.logjoint(wren_model, WrenCore.VarNamedTuple(; point...))
 (rkppl_value, wren_value)
 ```
 
-`loops = :plate` keeps every loop as a `@plate` instead of writing dotted statements. A loop is also kept when a dotted statement would not mean the same: when its cells bind locals, read the index other than as `array[i]`, share an array whole, or when its range is not written over the array (`eachindex(y)`, `axes(y, 1)`, `1:length(y)`). A loop over `1:n` therefore stays a `@plate` over `1:n`, even where `n` equals the length of `y` in the given arguments. RKPPL 0.1.289 accepts data-derived endpoints, including `N` from `N, D = size(X)`, and retains them as runtime values. The observation scores exactly the selected entries. A longer response does not extend the authored range, and empty ranges contribute no observations.
+`loops = :plate` keeps every loop as a `@plate` instead of writing dotted statements. A loop is also kept when a dotted statement would not mean the same: when its cells bind locals, read the index other than as `array[i]`, share an array whole, or when its range is not written over the array (`eachindex(y)`, `axes(y, 1)`, `1:length(y)`). A loop over `1:n` therefore stays a `@plate` over `1:n`, even where `n` equals the length of `y` in the given arguments. RKPPL 0.1.290 accepts data-derived endpoints, including `N` from `N, D = size(X)`, and retains them as runtime values. The observation scores exactly the selected entries. A longer response does not extend the authored range, and empty ranges contribute no observations.
 
 ```@example wren
 rkppl_source(wren_model; loops=:plate)
