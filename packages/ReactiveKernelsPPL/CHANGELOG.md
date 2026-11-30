@@ -135,6 +135,34 @@ after `N, D = size(X)`. Binding evaluates those endpoints from data, and
 emission retains the runtime range. The observation scores exactly those
 indices, including empty and shifted ranges, with ordinary bounds checks.
 
+Vector-law observations preserve their constructor's Julia broadcasting.
+Categorical probabilities may be bound data or computed values; a shared
+vector uses `Categorical(p)`, `Categorical.(Ref(p))`, or
+`Ref(Categorical(p))`, while `Categorical.(ps)` constructs one law per
+element. Declared categorical arrays follow the same constructor boundaries.
+Shared vector-law constructors validate even with empty observations; a
+genuinely empty constructor broadcast constructs no laws.
+
+Whole observed vectors support `y ~ MvNormal(mu, S)`. Matrix rows and explicit
+joint columns support `eachrow(Y) .~ MvNormal.(eachrow(M), Ref(S))` and
+`eachrow(hcat(y1, y2)) .~ MvNormalCholesky.(eachrow(hcat(mu1, mu2)), Ref(L))`.
+Shared RK-owned laws and explicit `Ref` work for observed and declared
+slices; a singleton mean slice broadcasts over multiple slices.
+Explicit joint rows track every outcome column when binding a prediction
+design. Prior and mean queries work with omitted outcomes; a query that
+reads an omitted outcome refuses it by name.
+
+**Breaking:** `Categorical.(p)` no longer silently treats a vector of scalar
+probabilities as one categorical law. It calls the constructor on each
+entry, including the ordinary integer category-count overload and scalar
+probability domain checks. Use one of the shared-vector forms above.
+Likewise, a dotted caller-owned constructor on the right of `~` no longer
+changes that operator to `.~`; an array of laws requires `.~` unless that
+array itself implements a whole-event sampling law.
+
+The bracketed joint-response compatibility form remains until its consumers
+adopt explicit row syntax.
+
 ## 0.1.288
 
 Wren models translate to `@rkppl` programs and back. With WrenCore and

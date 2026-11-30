@@ -915,7 +915,8 @@ function _conditioned_declarations(ast, names)
                     return other !== st && _mentions_symbol(last(other.args), name)
                 end ||
                 (_is_axes2_call(lhs.args[2]) && lhs.args[2].args[2] !== name))) ||
-            (lhs.head === :call && first(lhs.args) in (:eachrow, :eachcol)))
+            (lhs.head === :call && first(lhs.args) in (:eachrow, :eachcol) &&
+                length(lhs.args) == 2 && Meta.isexpr(lhs.args[2], :ref)))
         (_is_sample(st) || array) && push!(out, name)
     end
     return out
@@ -935,6 +936,8 @@ function _sampling_stems!(out::Set{Symbol}, ex)
         lhs = _stmt_lhs(ex)
         if Meta.isexpr(lhs, :vect)
             foreach(a -> a isa Symbol && push!(out, a), lhs.args)
+        elseif _is_slice_iterator(lhs)
+            _sampled_lhs_names!(out, lhs)
         else
             stem = _merge_stem(lhs)
             stem === nothing || push!(out, stem)
@@ -972,6 +975,9 @@ function _unsupplied_responses(ast, data)
         lhs = (_is_sample(st) || _is_broadcast_sample(st)) ? _stmt_lhs(st) : nothing
         if _is_broadcast_sample(st) && lhs isa Symbol
             push!(out, lhs)
+        elseif _is_broadcast_sample(st) && _is_slice_iterator(lhs) &&
+                !Meta.isexpr(lhs.args[2], :ref)
+            _sampled_lhs_names!(out, lhs)
         elseif _is_sample(st) && Meta.isexpr(lhs, :vect) && all(a -> a isa Symbol, lhs.args)
             union!(out, lhs.args)
         end
@@ -1497,7 +1503,8 @@ function _lower_rkppl_once(ast, data::Set{Symbol}, mod::Module; kwargs...)
     # A `@scan` carried array that is observed data observes its entries
     # (`observed_scan.jl`); the rewrite is an ordinary program.
     ast = Expr(:block, _expand_observed_scans(ast.args, data)...)
-    ast = _observation_call_definitions(ast, data, mod)
+    ast = _observation_call_definitions(ast, data, mod;
+        conditioned=get(kwargs, :conditioned, Set{Symbol}()))
     ast = _gathered_value_definitions(ast, data, mod)
     # Predictor replanning reuses the expanded program. The rewritten cells
     # no longer carry the syntax that distinguishes nested dotted observations.
@@ -1829,10 +1836,10 @@ function _plan_rkppl(ast, nested_broadcasts::Set{Symbol}, input_data::Set{Symbol
         # Declared arrays lower with the parameters.
         s.dims !== nothing && continue
         _external_rhs(s.rhs) && s.lhs in conditioned && continue
-        if s.broadcast && (s.lhs in data || s.lhs in ctx.vecdefs) &&
+        if (s.lhs in data || s.broadcast && s.lhs in ctx.vecdefs) &&
                 _external_observation_rhs(s.rhs, mod)
             args = _external_parameter(s.lhs, s.rhs, (), mod, ctx.taken;
-                observed=true, broadcast=true)
+                observed=true, broadcast=s.broadcast)
             observation = s.range isa UnitRange ? Expr(:ref, s.lhs,
                 Expr(:call, :(:), first(s.range), last(s.range))) :
                 s.range === nothing ? s.lhs : s.range
@@ -2010,6 +2017,7 @@ function _plan_rkppl(ast, nested_broadcasts::Set{Symbol}, input_data::Set{Symbol
     for observation in external_observations
         push!(needed, observation.name)
         union!(needed, _value_symbols(observation.args.rhs))
+        union!(needed, _value_symbols(get(observation.args, :observation, observation.name)))
     end
     for p in arrays, d in p.dims
         union!(needed, _value_symbols(d))
@@ -3774,7 +3782,12 @@ end
 # hoist (`_hoist_prior_args!`); external RHSs resolve their arguments
 # themselves.
 function _observation_call_definitions(ast::Expr, data::Set{Symbol},
-        mod::Module)
+        mod::Module; conditioned::Set{Symbol}=Set{Symbol}())
+    definitions = Dict(st.args[1] => st.args[2] for st in ast.args
+        if Meta.isexpr(st, :(=), 2) && st.args[1] isa Symbol)
+    simplex_parameters = Set(st.args[2] for st in ast.args
+        if st isa Expr && _is_sample(st) && st.args[2] isa Symbol &&
+            Meta.isexpr(st.args[3], :call) && st.args[3].args[1] === :Dirichlet)
     defined = Set{Symbol}(st.args[1] for st in ast.args
         if Meta.isexpr(st, :(=), 2) && st.args[1] isa Symbol)
     names = _statement_lhs_names!(union(data, defined), ast)
@@ -3797,6 +3810,17 @@ function _observation_call_definitions(ast::Expr, data::Set{Symbol},
         end
     end
     for st in ast.args
+        if st isa Expr && (_is_sample(st) || _is_broadcast_sample(st)) &&
+                !Meta.isexpr(st.args[2], :vect)
+            observed = _sampled_lhs_names!(Set{Symbol}(), st.args[2])
+            if any(in(data), observed) || st.args[2] isa Symbol && st.args[2] in conditioned ||
+                    any(n -> haskey(definitions, n) &&
+                    _data_only(definitions[n], data, definitions), observed)
+                rhs = _vector_observation_rhs(st.args[3]; broadcast=_is_broadcast_sample(st),
+                    simplex_parameters)
+                rhs === nothing || (st = Expr(:call, st.args[1], st.args[2], rhs))
+            end
+        end
         if st isa Expr && (_is_sample(st) || _is_broadcast_sample(st)) &&
                 !_external_observation_rhs(st.args[3], mod)
             observed = _sampled_lhs_names!(Set{Symbol}(), st.args[2])
@@ -4308,6 +4332,24 @@ function _partition_statements(ast::Expr, data::Set{Symbol};
         if _is_sample(st) || _is_broadcast_sample(st)
             bc = _is_broadcast_sample(st)
             tilde = bc ? "`.~`" : "`~`"
+            if bc && _is_slice_iterator(st.args[2]) && _external_observation_rhs(st.args[3], mod)
+                observed = _sampled_lhs_names!(Set{Symbol}(), st.args[2])
+                if !isempty(observed) && all(in(union(data, detnames)), observed)
+                    lhs = first(sort!(collect(observed)))
+                    for name in sort!(collect(observed))
+                        if name in detnames && name ∉ data
+                            name in derived_observed && _sfail("$name is already observed")
+                            push!(derived_observed, name)
+                            name in seen || _claim!(seen, seelines, name, line)
+                        else
+                            _claim!(seen, seelines, name, line)
+                        end
+                    end
+                    push!(sample, SampleStmt(lhs, st.args[3], true,
+                        st.args[2], nothing, nothing))
+                    continue
+                end
+            end
             # A vector LHS is the joint correlated-outcomes form (plain `~`
             # only — row-grouped, never broadcast).
             if st.args[2] isa Expr && st.args[2].head === :vect
@@ -13505,7 +13547,21 @@ function _lower_array_parameter(lhs, dims::Vector{Any}, rhs, coefuse, ctx,
     haskey(coefuse, lhs) && _sfail("array $lhs is used as a predictor " *
         "coefficient — read it as a value (`$lhs[g]` per observation, " *
         "`B * $lhs` through a data matrix)")
+    if _is_ref_call(rhs) && Meta.isexpr(rhs.args[2], :call) &&
+            rhs.args[2].args[1] === :Categorical
+        rhs = rhs.args[2]
+    end
     call = _array_prior_call(lhs, rhs, rhs, ctx)
+    if _is_dotted_call(rhs) && call.args[1] === :Categorical
+        args = call.args[2:end]
+        p = length(args) == 1 && _is_ref_call(only(args)) ? Expr(:call,
+            GlobalRef(@__MODULE__, :_ppl_categorical_probabilities), only(args).args[2]) :
+            Expr(:call, GlobalRef(@__MODULE__, :_ppl_categorical_broadcast_probabilities), args...)
+        call = Expr(:call, :Categorical, p)
+    elseif Meta.isexpr(rhs, :call) && call.args[1] === :Categorical
+        call = Expr(:call, :Categorical,
+            Expr(:call, GlobalRef(@__MODULE__, :_ppl_categorical_probabilities), call.args[2:end]...))
+    end
     held = Dict{Symbol,Any}()
     call = _hold_array_args(lhs, call, held)
     p = _lower_parameter(lhs, call, coefuse, ctx.matrices)
@@ -13709,6 +13765,10 @@ end
 # (`eachrow(M)` / `eachcol(M)` in a dotted `D.(…)`).
 function _lower_array_slices(lhs, dims::Vector{Any}, slices::Symbol, rhs,
         coefuse, syms::Set{Symbol})
+    if slices !== :vector && _is_ref_call(rhs) &&
+            Meta.isexpr(rhs.args[2], :call) && _mv_head(rhs.args[2]) !== nothing
+        rhs = rhs.args[2]
+    end
     haskey(coefuse, lhs) && _sfail("array $lhs is used as a predictor " *
         "coefficient — read it as a value (`$lhs[g, 1]`, `$lhs[g, :] * v`)")
     what = slices === :vector ? "array $lhs" : "slice array $lhs"

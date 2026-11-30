@@ -230,6 +230,10 @@ sampling_fragment(binding) = nothing
 # Builtin spellings select existing optimized lowerings. Everything else
 # follows ordinary module resolution and the open protocol, not an allow-list.
 function _external_rhs(rhs)
+    if _is_ref_call(rhs) && Meta.isexpr(rhs.args[2], :call)
+        inner = rhs.args[2]
+        (inner.args[1] === :Categorical || _mv_head(inner) !== nothing) && return false
+    end
     rhs isa Union{Symbol,GlobalRef} && return true
     rhs isa Expr || return false
     rhs.head === :. && length(rhs.args) == 2 && rhs.args[2] isa QuoteNode && return true
@@ -267,6 +271,12 @@ function _external_parameter(name, rhs, shape, mod, names; observed=false,
         _resolve_module_calls(rhs, mod, names, "sampling RHS $name")
     call = _is_dotted_call(resolved) ?
         Expr(:call, resolved.args[1], resolved.args[2].args...) : resolved
+    # `~` scores one RHS value. Broadcasting the constructor does not turn
+    # that statement into `.~`: an array of laws remains an array of laws.
+    if observed && !broadcast && _is_dotted_call(resolved)
+        return (rhs=resolved, geometry=nothing, broadcast=false,
+            constructor_broadcast=false)
+    end
     (bare || call isa Expr && call.head === :call) || _sfail("sampling RHS $name needs a callable or RHS value")
     arguments = bare ? Any[] : call.args[2:end]
     geometry = if observed
@@ -280,7 +290,7 @@ function _external_parameter(name, rhs, shape, mod, names; observed=false,
             "but its declaration has shape $(Tuple(shape)); declare its constrained dimensions")
         g
     end
-    return (rhs=call, geometry=geometry, broadcast=broadcast || _is_dotted_call(rhs),
+    return (rhs=call, geometry=geometry, broadcast=broadcast,
         constructor_broadcast=_is_dotted_call(rhs))
 end
 
@@ -663,6 +673,16 @@ function _external_graph_density_call(graph_density, arguments, keywords)
     return statements
 end
 
+# One external observation can read several authored outcome columns, such
+# as eachrow(hcat(y1, y2)). The first name labels its density; every outcome
+# still belongs to the observation for rebinding and absent-value checks.
+function _external_observation_names(p)
+    names = _sampled_lhs_names!(Set{Symbol}(),
+        get(p.args, :observation, p.name))
+    isempty(names) && push!(names, p.name)
+    return sort!(collect(names))
+end
+
 function _external_density_statements(p; observation = p.name)
     node = Symbol(:_ppl_prior_, p.name)
     density = GlobalRef(@__MODULE__, :sampling_logdensity)
@@ -677,9 +697,10 @@ function _external_density_statements(p; observation = p.name)
         end
         return Expr[:($node::Float64 = $density($(p.args.rhs), $(p.name)))]
     end
+    pre = Expr[]
     inputs = Any[observation]
     args = Any[]
-    for arg in _external_arguments(p.args)
+    for (i, arg) in enumerate(_external_arguments(p.args))
         # Function values and literal scalars are invariant; array/value
         # operands participate in Julia broadcasting through the RK plate.
         if arg isa Number || arg isa QuoteNode || arg isa GlobalRef
@@ -687,6 +708,14 @@ function _external_density_statements(p; observation = p.name)
         else
             input = p.args.constructor_broadcast ? arg :
                 Expr(:call, GlobalRef(Base, :Ref), arg)
+            if _is_shared_input(input) && input.args[2] isa Expr
+                # Evaluate an authored shared argument before the plate.
+                # Closing over its expression would skip construction and
+                # its validation when the observation collection is empty.
+                shared = Symbol(:_ppl_shared_rhs_, p.name, :_, i)
+                push!(pre, :($shared = $(input.args[2])))
+                input = Expr(:call, GlobalRef(Base, :Ref), shared)
+            end
             push!(inputs, input)
             push!(args, _dovar(length(inputs)))
         end
@@ -695,7 +724,7 @@ function _external_density_statements(p; observation = p.name)
     if graph_density !== nothing
         cell = _external_graph_density_call(graph_density,
             Any[_dovar(1), args[graph_density.first_argument:end]...], keywords)
-        return _plate_sum_stmts(Symbol(:_ppl_pw_prior_, p.name), node, inputs, cell)
+        return vcat(pre, _plate_sum_stmts(Symbol(:_ppl_pw_prior_, p.name), node, inputs, cell))
     end
     rhs = if _external_call(p.args)
         _external_endpoint_call(_external_constructor(p.args), args,
@@ -707,5 +736,5 @@ function _external_density_statements(p; observation = p.name)
         _dovar(length(inputs))
     end
     cell = Expr(:call, density, rhs, _dovar(1))
-    return _plate_sum_stmts(Symbol(:_ppl_pw_prior_, p.name), node, inputs, cell)
+    return vcat(pre, _plate_sum_stmts(Symbol(:_ppl_pw_prior_, p.name), node, inputs, cell))
 end

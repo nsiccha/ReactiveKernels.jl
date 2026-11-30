@@ -183,6 +183,8 @@ const _PPL_TEST_FILES = (
     "test_submodel_return_have_ports.jl",
     "test_qualified_submodels.jl",
     "test_external_sampling.jl",
+    "test_vector_broadcast.jl",
+    "test_vector_broadcast_ad.jl",
     "test_external_geometry_derivatives.jl",
     "test_dirichlet_multinomial_adapter.jl",
     "test_dirichlet_multinomial_graph.jl",

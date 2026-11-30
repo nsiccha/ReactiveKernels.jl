@@ -2504,8 +2504,7 @@ function _absent_observations!(plan::StructuralPlan, columns::AbstractDict)
     end
     # A caller-owned law's observation (`y .~ LogDensity.(f, …)`) is absent
     # the same way.
-    for p in plan.external_observations
-        nm = p.name
+    for p in plan.external_observations, nm in _external_observation_names(p)
         (haskey(columns, nm) || nm in derived || nm in defined) && continue
         columns[nm] = _absent_like(nm, Float64, (1,))
     end
@@ -2691,8 +2690,7 @@ function _size_absent_responses!(plan::StructuralPlan, columns::AbstractDict)
     end
     # A caller-owned law broadcasts over its own arguments, so only a dotted
     # `@plate` cell's per-index data shape its absent observation.
-    for p in plan.external_observations
-        nm = p.name
+    for p in plan.external_observations, nm in _external_observation_names(p)
         nm in absent || continue
         cells = _absent_cell_shapes(plan, columns, nm)
         cells === nothing && continue
@@ -3524,10 +3522,10 @@ function _uncached_derived_response_names(plan::StructuralPlan)
     names = Symbol[r.response for r in plan.responses
         if _is_derived(plan, r.response)]
     known = _all_name_set(plan)
-    for p in plan.external_observations
-        _is_derived(plan, p.name) &&
-            _reads_data_only(plan, p.name, known, Set{Symbol}()) &&
-            push!(names, p.name)
+    for p in plan.external_observations, nm in _external_observation_names(p)
+        _is_derived(plan, nm) &&
+            _reads_data_only(plan, nm, known, Set{Symbol}()) &&
+            push!(names, nm)
     end
     return unique!(names)
 end
@@ -8780,7 +8778,10 @@ end
 function _scalar_responses_as_observations!(plan::StructuralPlan,
         columns::Dict{Symbol,ColumnData})
     # An undotted caller-owned observation reads its value whole.
-    observed = Symbol[p.name for p in plan.external_observations if p.args.broadcast]
+    observed = Symbol[]
+    for p in plan.external_observations
+        p.args.broadcast && append!(observed, _external_observation_names(p))
+    end
     for r in plan.responses
         push!(observed, r.response, r.count_columns..., r.extra_responses...)
     end

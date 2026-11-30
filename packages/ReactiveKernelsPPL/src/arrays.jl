@@ -416,8 +416,8 @@ _array_arg_mismatch(name, k, dims::Tuple, n) = "array $name has size " *
 # `Categorical.(ws)` over bound data holding one probability vector per
 # element reads, as in Julia, element `i`'s law from `ws[i]`; any other
 # Categorical argument is one probability vector every element shares.
-_categorical_per_element(plan::StructuralPlan, a) = a isa Symbol &&
-    get(plan.columns, a, nothing) isa AbstractArray{<:AbstractVector}
+_categorical_per_element(plan::StructuralPlan, a) = _categorical_broadcast_argument(a) ||
+    a isa Symbol && get(plan.columns, a, nothing) isa AbstractArray{<:AbstractVector}
 
 function _array_arg_size(plan::StructuralPlan, a)
     _is_array_literal(a) && return _array_literal_size(a)
@@ -589,7 +589,9 @@ function _validate_array_slices_data(plan::StructuralPlan, p::ArrayParameter,
             (role === :vector ? (K,) : (K, K)), a
         end
         sz = _slice_arg_size(plan, b)
-        sz === nothing || sz == want || _fail(p.label, "array $(p.name) " *
+        singleton = _is_slice_iterator(a) &&
+            sz == (a.args[1] === :eachrow ? (1, K) : (K, 1))
+        sz === nothing || sz == want || singleton || _fail(p.label, "array $(p.name) " *
             "has $G slice(s) of length $K, so its argument $(repr(a)) has " *
             "size $(repr(want)), but $(repr(b)) has size $(repr(sz))")
     end

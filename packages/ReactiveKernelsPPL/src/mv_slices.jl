@@ -62,7 +62,7 @@ end
 
 @inline _arg_entry(v::AbstractVector, g, i) = v[i]
 @inline _arg_entry(a::_PerSlice, g, i) =
-    _slice_entry(a.orientation, a.value, g, i)
+    _slice_entry(a.orientation, a.value, _arg_count(a) == 1 ? 1 : g, i)
 
 # Slice length and count of an argument (`nothing`: shared by every slice).
 _arg_length(v::AbstractVector) = length(v)
@@ -79,7 +79,7 @@ _arg_rows(a::_PerSlice) = _slice_rows(a.orientation, a.value)
     _arg_length(a) == k || throw(DimensionMismatch("$what has slices of " *
         "length $(_arg_length(a)), but the declared slices have length $k"))
     n = _arg_count(a)
-    n === nothing || n == groups || throw(DimensionMismatch("$what has $n " *
+    n === nothing || n == 1 || n == groups || throw(DimensionMismatch("$what has $n " *
         "slices, but the declared array has $groups"))
     return nothing
 end
