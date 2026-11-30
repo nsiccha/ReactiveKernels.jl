@@ -41,6 +41,7 @@ def main():
                 state.update(block)
         return state.hexdigest()
 
+    input_digest = digest(source)
     flags = ["-std=c++17", "-O2", "-fno-vectorize", "-fno-slp-vectorize",
              "-fno-unroll-loops", "-fno-builtin-fmax", "-fno-builtin-fmin"]
     # Retain the actual translation unit, including generated-source includes.
@@ -48,6 +49,8 @@ def main():
     run([args.clang, *flags, *["-D" + define for define in args.define],
          "-E", str(source), "-o", str(output / "translation-unit.ii")],
         "preprocess.log")
+    if digest(source) != input_digest:
+        raise RuntimeError("input source changed during preprocessing; retained translation-unit.ii records the actual compiler input")
     # Current llvm-cbe cannot lower llvm.{min,max}num. The flags above preserve
     # standard library calls with their NaN/signed-zero semantics.
     run([args.clang, *flags, "-S", "-emit-llvm", str(output / "translation-unit.ii"),
@@ -67,7 +70,7 @@ def main():
         binary = Path(shutil.which(tool)).resolve(strict=True)
         tool_binaries[name] = {"path": str(binary), "sha256": digest(binary)}
     manifest = {
-        "input": str(source), "input_sha256": digest(source),
+        "input": str(source), "input_sha256": input_digest,
         "enzyme_plugin": str(enzyme), "enzyme_plugin_sha256": digest(enzyme),
         "versions": versions, "tool_binaries": tool_binaries, "commands": commands,
         "artifacts": {name: digest(output / name)
