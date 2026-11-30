@@ -101,6 +101,22 @@ function _ppl_categorical_logdensity(value::Integer, probabilities::AbstractVect
     return log(probabilities[value])
 end
 
+# A dense matrix column used only as a categorical law need not escape as
+# a copied vector. Validate its view once and retain its column index; the
+# density reads the observed entry from that same matrix. Other array
+# implementations retain their ordinary getindex result and its semantics.
+function _ppl_categorical_column(P::Matrix{<:Real}, j::Integer)
+    _ppl_categorical_probabilities(view(P, :, j))
+    return j
+end
+_ppl_categorical_column(P, j) = _ppl_categorical_probabilities(P[:, j])
+function _ppl_categorical_logdensity(value::Integer, P::Matrix{<:Real}, j::Integer)
+    1 <= value <= size(P, 1) || return log(zero(eltype(P)))
+    return log(P[value, j])
+end
+_ppl_categorical_logdensity(value::Integer, P, probabilities::AbstractVector) =
+    _ppl_categorical_logdensity(value, probabilities)
+
 # A categorical vector written as a matrix times a column, `A * B[:, j]` (a
 # mixture of the categorical columns of `A` with the weights in column `j` of
 # `B`, as in topic models), is scored one observed entry at a time,

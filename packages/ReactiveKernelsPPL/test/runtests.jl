@@ -22,6 +22,7 @@ const _PPL_TEST_FILES = (
     "test_constructor_argument_values.jl",
     "test_observed_scalar_slices.jl",
     "test_definition_arithmetic.jl",
+    "test_categorical_matrix_columns.jl",
     "test_changelog.jl",
     "test_parse_hygiene.jl",
     "test_macro_dependencies.jl",

@@ -5252,6 +5252,13 @@ function _categorical_plate_cell(c, plate_defs::Set{Symbol}, data::Set{Symbol})
         rhs.args[2] ∉ data && return c
     Meta.isexpr(rhs, :call, 2) && rhs.args[1] === :Categorical || return c
     p = rhs.args[2]
+    if Meta.isexpr(p, :ref, 3) && p.args[1] isa Symbol && p.args[2] === :(:)
+        P, j = p.args[1], p.args[3]
+        column = Expr(:call, GlobalRef(@__MODULE__, :_ppl_categorical_column), P, j)
+        density = Expr(:call, GlobalRef(@__MODULE__, :LogDensity),
+            GlobalRef(@__MODULE__, :_ppl_categorical_logdensity), P, column)
+        return Expr(:call, c.args[1], c.args[2], density)
+    end
     if Meta.isexpr(p, :call, 3) && p.args[1] === :* && p.args[2] isa Symbol &&
             Meta.isexpr(p.args[3], :ref, 3) && p.args[3].args[1] isa Symbol &&
             p.args[3].args[2] === :(:)
