@@ -1,7 +1,7 @@
 name = "ReactiveKernelsPPL"
 uuid = "e266ea2a-6817-46cd-8bec-6238f0035f44"
 authors = ["Nikolas Siccha <nikolassiccha@gmail.com>"]
-version = "0.1.291"
+version = "0.1.292"
 
 [deps]
 Compat = "34da2185-b29b-5c13-b0c7-acf172513d20"
@@ -82,7 +82,9 @@ PrecompileTools = "1.2"
 # Integer-state recovery stacks its columns through a plain `Ref` slot (0.1.440).
 # A cell factor reads a declared gather call at its rows, and a factor graph can
 # keep its cells whole (`_cell_factor_graph(...; flatten = false)`, 0.1.441).
-ReactiveKernels = "0.1.446"
+# `jax_source` emits scalar rules whose graphs declare their inputs, such as
+# `loggamma` in the multivariate t slices' density (0.1.447).
+ReactiveKernels = "0.1.447"
 ReactiveKernelsDistributionKernels = "0.1.14"
 SpecialFunctions = "2"
 StaticArrays = "1"
