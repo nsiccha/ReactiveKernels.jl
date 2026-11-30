@@ -76,11 +76,18 @@ def main():
             for case in cases:
                 data = (ctypes.c_double * case["n"])(*case["x"])
                 before = bytes(data)
-                primal = value(data, case["n"], case["a"])
-                derivative = gradient(data, case["n"], case["a"])
-                assert bytes(data) == before, (label, kernel, case, "input mutated during reverse")
-                repeated = value(data, case["n"], case["a"])
-                assert repeated == primal, (label, kernel, case, "value changed after reverse")
+                first = None
+                for repeat in range(3):
+                    primal = value(data, case["n"], case["a"])
+                    assert bytes(data) == before, (label, kernel, case, "input mutated during primal")
+                    derivative = gradient(data, case["n"], case["a"])
+                    assert bytes(data) == before, (label, kernel, case, "input mutated during reverse")
+                    repeated = value(data, case["n"], case["a"])
+                    assert bytes(data) == before and repeated == primal, (label, kernel, case, "value changed after reverse")
+                    bits = bytes(ctypes.c_double(primal)) + bytes(ctypes.c_double(derivative))
+                    if first is None:
+                        first = bits
+                    assert bits == first, (label, kernel, case, "repeated gradient changed")
                 assert math.isclose(primal, case["native_" + kernel], rel_tol=1e-12, abs_tol=1e-12)
                 assert math.isclose(derivative, case["reference_gradient"], rel_tol=1e-10, abs_tol=1e-11)
                 assert math.isclose(derivative, case["native_finite_difference"], rel_tol=2e-7, abs_tol=2e-8)
@@ -89,9 +96,10 @@ def main():
                                 "gradient_error": abs(derivative - case["reference_gradient"])})
     report = {
         "passed": True, "checks": len(results), "lengths": sorted({c["n"] for c in cases}),
-        "activity": "standard enzyme_runtime_activity marker",
+        "activity": "ordinary static activity; only coefficient a is active",
         "gradient_reference": "independent geometric expansion, checked against native Julia finite differences",
         "input_bytes_unchanged": True, "repeated_primal_unchanged": True,
+        "repeated_gradient_unchanged": True, "repeats_per_case": 3,
         "maximum_value_error": max(r["value_error"] for r in results),
         "maximum_gradient_error": max(r["gradient_error"] for r in results),
         "generation": generation, "export_manifest_sha256": digest(exported / "manifest.json"),
