@@ -388,6 +388,179 @@ end
     end)
 end
 
+# A keyword argument in a seed or step is Julia's: its name is not a model
+# value, the value it passes is. `init` is what gives a fold over an empty
+# range a value (Base's `sum` of an empty generator throws), and the form of
+# a fold `rkppl-use` §5 tells authors to write.
+@testset "scan history: keyword arguments in seeds and steps" begin
+    w = _HIST_SI
+    # The renewal step's fold with `init`. The program keeps the keyword, and
+    # the recurrence stays one RK scan whose structure no length changes.
+    shapes = map((6, _HIST_T)) do T
+        y = _HIST_Y[1:T]
+        f = _hist_sampler(quote
+            r ~ LogNormal(0, 0.3)
+            i0 ~ Exponential(1)
+            @scan begin
+                infections[1] = i0
+                for t in 2:T
+                    infections[t] = r * sum(infections[s] * w[t - s] for s in 1:(t - 1); init = 0.0)
+                end
+            end
+            y .~ Normal.(infections, 0.5)
+        end, Dict{Symbol,Any}(:y => y, :T => T, :w => w))
+        _hist_check(f, function (u)
+            r, i0 = exp(u[1]), exp(u[2])
+            p = fill(i0, T)
+            for t in 2:T
+                p[t] = r * sum(p[s] * w[t - s] for s in 1:(t - 1))
+            end
+            logpdf(LogNormal(0, 0.3), r) + u[1] + logpdf(Exponential(1), i0) + u[2] +
+                sum(logpdf.(Normal.(p, 0.5), y))
+        end)
+        @test _hist_scans(f.built.spec) == 1
+        @test occursin("init = 0.0", string(kernel_expr(f.plan, f.built.layout)))
+        _hist_structure(f.built.spec)
+    end
+    @test allequal(shapes)
+
+    T = 9
+    y = _HIST_Y[1:T]
+    data = Dict{Symbol,Any}(:y => y, :T => T, :w => w)
+    # The other spelling (`f(x, name = v)`) passing a parameter, over a range
+    # that is empty at the first steps; the shorthand `; init`, which passes
+    # the step local of that name; and a seed with a keyword call.
+    f = _hist_sampler(quote
+        r ~ LogNormal(0, 0.3)
+        i0 ~ Exponential(1)
+        z0 ~ Normal(0, 1)
+        @scan begin
+            p[1] = i0 * sum(w; init = 0.0)
+            for t in 2:T
+                init = 0.01 * t
+                recent = sum((w[j] * r for j in 1:(t - 3)), init = z0)
+                p[t] = r * sum(p[s] * w[t - s] for s in 1:(t - 1); init) + recent
+            end
+        end
+        y .~ Normal.(p, 1.0)
+    end, data)
+    _hist_check(f, function (u)
+        r, i0, z0 = exp(u[1]), exp(u[2]), u[3]
+        p = fill(i0 * sum(w), T)
+        for t in 2:T
+            recent = z0
+            for j in 1:(t - 3)
+                recent += w[j] * r
+            end
+            fold = 0.01 * t
+            for s in 1:(t - 1)
+                fold += p[s] * w[t - s]
+            end
+            p[t] = r * fold + recent
+        end
+        logpdf(LogNormal(0, 0.3), r) + u[1] + logpdf(Exponential(1), i0) + u[2] +
+            logpdf(Normal(0, 1), z0) + sum(logpdf.(Normal.(p, 1.0), y))
+    end)
+
+    # A centered scan reads its fold the same way.
+    f = _hist_sampler(quote
+        sigma ~ LogNormal(0, 0.3)
+        @scan begin
+            h[1] ~ Normal(0, 1)
+            for t in 2:T
+                h[t] ~ Normal(0.5 * sum(h[s] * w[t - s] for s in 1:(t - 1); init = 0.0), sigma)
+            end
+        end
+        y .~ Normal.(h, 1.0)
+    end, data)
+    _hist_check(f, function (u)
+        sigma, h = exp(u[1]), u[2:end]
+        lp = logpdf(LogNormal(0, 0.3), sigma) + u[1] + logpdf(Normal(), h[1])
+        for t in 2:T
+            lp += logpdf(Normal(0.5 * sum(h[s] * w[t - s] for s in 1:(t - 1)), sigma), h[t])
+        end
+        lp + sum(logpdf.(Normal.(h, 1.0), y))
+    end)
+
+    # So does an innovation's argument.
+    f = _hist_sampler(quote
+        phi ~ Normal(0, 0.5)
+        @scan begin
+            h[1] ~ Normal(0, 1)
+            for t in 2:T
+                e ~ Normal(0, exp(0.1 * sum(h[s] for s in 1:(t - 1); init = 0.0) / (t - 1)))
+                h[t] = phi * h[t - 1] + e
+            end
+        end
+        y .~ Normal.(h, 1.0)
+    end, data)
+    _hist_check(f, function (u)
+        phi, z = u[1], u[2:end]
+        lp = logpdf(Normal(0, 0.5), phi) + logpdf(Normal(), z[1])
+        h = [z[1]; zeros(T - 1)]
+        for t in 2:T
+            lp += logpdf(Normal(0, exp(0.1 * sum(h[1:(t - 1)]) / (t - 1))), z[t])
+            h[t] = phi * h[t - 1] + z[t]
+        end
+        lp + sum(logpdf.(Normal.(h, 1.0), y))
+    end)
+
+    # And an observed carried array, whose steps condition on the data.
+    f = _hist_sampler(quote
+        phi ~ Normal(0, 0.5)
+        sigma ~ LogNormal(0, 0.3)
+        @scan begin
+            y[1] ~ Normal(0, 1)
+            for t in 2:T
+                y[t] ~ Normal(phi * sum(y[s] * w[t - s] for s in 1:(t - 1); init = 0.0), sigma)
+            end
+        end
+    end, data)
+    _hist_check(f, function (u)
+        phi, sigma = u[1], exp(u[2])
+        lp = logpdf(Normal(0, 0.5), phi) + logpdf(LogNormal(0, 0.3), sigma) + u[2] +
+            logpdf(Normal(), y[1])
+        for t in 2:T
+            lp += logpdf(Normal(phi * sum(y[s] * w[t - s] for s in 1:(t - 1)), sigma), y[t])
+        end
+        lp
+    end)
+
+    # A keyword's name is no read of the carried array or the step local that
+    # shares it, to the front end as to the generator.
+    @test parse_scan_block(quote
+        init[1] = 1.0
+        for t in 2:T
+            init[t] = r * sum(init[s] * w[t - s] for s in 1:(t - 1); init = 0.0)
+        end
+    end) isa ScanSpec
+    @test parse_scan_block(quote
+        p[1] = 1.0
+        for t in 2:T
+            p[t] = r * sum(p[s] * w[t - s] for s in 1:(t - 1); init = 0.0)
+            init = p[t]
+        end
+    end) isa ScanSpec
+    # refused as before: the shorthand `; p` passes the value named `p`, which
+    # reads the carried array whole inside its own loop (§5: a step reads a
+    # carried array at a lag, at the loop index or at an earlier entry)
+    @test_throws SurfaceLoweringError parse_scan_block(quote
+        p[1] = 1.0
+        for t in 2:T
+            p[t] = sum(w; p)
+        end
+    end)
+    # A keyword named like the loop index keeps its name where a centered
+    # step's reads of the index are renamed.
+    @test ReactiveKernelsPPL._subst_syms(:(f(h; t = t + 1)), Dict(:t => :_ppl_c2)) ==
+        :(f(h; t = _ppl_c2 + 1))
+    @test ReactiveKernelsPPL._subst_syms(:(f(h, t = t)), Dict(:t => :_ppl_c2)) ==
+        :(f(h, t = _ppl_c2))
+    @test ReactiveKernelsPPL._subst_syms(:(f(h; t)), Dict(:t => :_ppl_c2)) ==
+        :(f(h; t = _ppl_c2))
+    @test ReactiveKernelsPPL._subst_syms(:(f(h; s)), Dict(:t => :_ppl_c2)) == :(f(h; s))
+end
+
 # A `@scan` in a `@plate` cell runs one recurrence per index: an RK scan
 # retained inside the plate cell.
 _hist_window_columns(deaths, first_day, last_day) =

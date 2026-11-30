@@ -1,0 +1,59 @@
+Owned NB2 reverse: known ordinary-Enzyme limitation
+
+The emitted source of the existing owned negative_binomial2 law passes native
+primal comparisons across its product, gamma and Stirling paths. The source
+keeps counts and array lengths at runtime. Ordinary Enzyme21 runtime-activity
+reverse is NOT accepted for this graph: at observed=[17], mu=5, phi=1e12, its
+log-precision gradient is about -17 while central differences of both native
+Julia and compiled primals are about 0. The log-mean derivative is about 12
+in both. A standalone C++ caller reproduces this with fresh inputs and repeats.
+Both the original upstream Enzyme21 build (plugin SHA256
+b541fe54b9f4231d7da834449b5b80b6e249a1e75e6a407aa9aa1b4f87c4df5a)
+and dogfood source 305dfc1ffbdfc2a8c85e6d891833e5f77ce1e4b8 (plugin
+461d1c6d1df610bbcd4112551f9d82f4070811e5f9fec6cb3e72ccad2ee3bbc4)
+failed on the same primal LLVM module. The original failure is preserved;
+no backend internals or generated numerical code were changed.
+
+Separately, an ASan-instrumented derivative called through a correctly typed
+ctypes ABI reported a free of unallocated memory in a generated derivative
+closure at observed=[17], mu=5, phi=.125. The standalone C++ ASan caller did
+not reproduce that allocator failure; it did retain the wrong gradient.
+Primal-only ASan/UBSan passed 20 cases, each with two fresh/repeated calls.
+These observations do not by themselves classify the backend root cause.
+
+No tests of compiled NB2 gradients are marked accepted or silently skipped.
+This reproducer is outside the ordinary test selector because its purpose is
+to retain the failed backend acceptance. The primal C++ law tests remain in
+packages/ReactiveKernelsDistributionKernels/test/test_cpp_nb2.jl.
+
+Generate with a consumer environment resolving RK and DK to this checkout:
+  julia --project=/path/to/env benchmark/cpp_export/nb2_reverse.jl \
+    /scratch/repro/nb2-reverse-generated.cpp
+  cp benchmark/cpp_export/nb2_reverse*.cpp benchmark/cpp_export/nb2_reverse_rmath.c \
+    /scratch/repro/
+  cd /scratch/repro
+  clang++-21 -std=c++17 -O2 -fno-exceptions -fno-vectorize -fno-slp-vectorize \
+    -fno-unroll-loops -fno-builtin-fmax -fno-builtin-fmin \
+    -S -emit-llvm nb2_reverse.cpp -o primal.ll
+  opt-21 -load-pass-plugin=/path/to/LLVMEnzyme-21.so -passes=enzyme \
+    -S primal.ll -o enzyme.ll
+  opt-21 '-passes=default<O2>' -S enzyme.ll -o optimized.ll
+  clang-21 -O2 -fPIC $(R CMD config --cppflags) -c nb2_reverse_rmath.c -o rmath.o
+  clang++-21 -std=c++17 -O2 optimized.ll rmath.o nb2_reverse_host.cpp \
+    -L/usr/lib/R/lib -lR -lm -o nb2-reverse
+  ./nb2-reverse 1 1e12 2
+
+The Rmath bridge binds the external digamma call that ordinary Enzyme emits
+to Rf_digamma; it contains no derivative formula. Adjust the R library path
+to the local installation. No sampler or fitting operation is involved.
+
+For the independent primal sanitizer control:
+  clang++-21 -std=c++17 -O1 -fsanitize=address,undefined \
+    -fno-omit-frame-pointer -DNB2_PRIMAL_ONLY nb2_reverse_primal.cpp \
+    nb2_reverse_host.cpp -lm -o nb2-primal
+  ./nb2-primal 30 1.5 2
+
+Use the site's compute-token wrapper where required. The full original
+investigation (native reference cases, IR, scalar and plate tests, wrapper
+audit, allocation-failure log and source hashes) is retained at
+/home/niko/scratch/kb-agent-tmp/ReactiveKernels-cran/nb2-next.
