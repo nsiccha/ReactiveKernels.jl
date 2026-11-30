@@ -52,6 +52,24 @@ end
     return total
 end
 
+# The observation plate reads a selection of another plate's cells, each one
+# array: one row of `selected` is that row's whole array.
+@kernel _cell_selected_arrays(x::Vector{Vector{Float64}}, y::Vector{Vector{Float64}},
+                              index::Vector{Int}, s::Float64) = begin
+    loc = plate(x) do xi
+        s .* xi
+    end
+    selected = loc[index]
+    dens = plate(selected, y) do m, yi
+        pointwise = plate(m, yi) do mk, yk
+            -(mk - yk)^2 / 2
+        end
+        sum(pointwise)
+    end
+    total = sum(dens)
+    return total
+end
+
 @kernel _cell_matrix(M, v) = begin
     cells = plate(M, v) do m, vi
         m^2 + vi
@@ -145,6 +163,41 @@ end
         @test groups == original
     end
     @test [k(groups, 1.3, i) for i in eachindex(groups)] ≈ full(groups, 1.3)
+end
+
+# A gather of a vector holding one array per row, read at one row, is that
+# row's array. Held bare it was taken for the reading plate's rows: the cell
+# stopped with `internal: a plate of one cell by construction has axes
+# (Base.OneTo(3),)` (snag `rkppl-0-1-291-ra-833a4df7`).
+@testset "plate_cell: a selection of another plate's array cells" begin
+    k = prepare(plate_cell(_cell_selected_arrays, :dens; index = :i);
+        have = (:x, :y, :index, :s, :i), want = :dens_cell)
+    full = prepare(_cell_selected_arrays; have = (:x, :y, :index, :s), want = :dens)
+    x = [[0.2, 0.7], Float64[], [-1.2], [0.1, 0.4, -0.3]]
+    index = [4, 1, 2]
+    y = [[1.0, 0.5, 0.2], [0.3, 0.1], Float64[]]
+    reference = full(x, y, index, 1.3)
+    @test reference ≈ [sum(-(1.3 .* x[j] .- yi) .^ 2 ./ 2; init = 0.0)
+                       for (j, yi) in zip(index, y)]
+    @test [k(x, y, index, 1.3, i) for i in eachindex(y)] ≈ reference
+    @test k(x, y, index, 1.3, 3) == 0.0
+    @test_throws BoundsError k(x, y, index, 1.3, 4)
+    backend = AutoEnzyme(; mode = Enzyme.Reverse)
+    for i in (1, 2)
+        ad = prepare_ad(k, backend, x, y, index, 1.3, i; active = :s)
+        value, ds = ad_value_and_gradient(ad, x, y, index, 1.3, i)
+        @test value ≈ reference[i]
+        @test ds ≈ _cell_central(s -> k(x, y, index, s, i), 1.3) rtol = 1e-6
+    end
+    # The cell computes its own row of the selected plate only.
+    function allocated(n)
+        xs = [fill(0.1j, 3) for j in 1:n]
+        ys = [fill(0.2, 3) for _ in 1:n]
+        order = collect(n:-1:1)
+        k(xs, ys, order, 1.3, 2)
+        @allocated k(xs, ys, order, 1.3, 2)
+    end
+    @test allocated(10) == allocated(10_000)
 end
 
 @testset "plate_cell: Cartesian and linear positions, extruded arguments" begin

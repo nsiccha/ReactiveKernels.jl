@@ -382,6 +382,7 @@ const _PPL_TEST_FILES = (
     "test_shared_prefix_world_age.jl",
     "test_scalar_partition_reads.jl",
     "test_partition_by.jl",
+    "test_partition_selected_cells.jl",
     "test_slices.jl",
     "test_joined_windows.jl",
     "test_cell_kernel_design.jl",

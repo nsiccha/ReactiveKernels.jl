@@ -409,6 +409,13 @@ Base.IndexStyle(::Type{<:_CellOne}) = IndexLinear()
 # A plate's batched argument at one row: a number becomes its one-element vector.
 @inline _cell_lane_one(x) = x
 @inline _cell_lane_one(x::Number) = _CellOne(x)
+# A value computed at one row whose element is not a number (`_cell_scalar_window!`;
+# a gather from a vector of arrays reads one of those arrays) is held in its
+# one-element vector, as an authored plate's cell is. Held bare, that array
+# would be read as the value's rows: a plate would take a subject's five
+# observations for five cells.
+@inline _cell_scalar_hold(x::Number) = x
+@inline _cell_scalar_hold(x) = _CellOne(x)
 
 """
     _CellOneRow(values)
@@ -2076,7 +2083,8 @@ end
 # the argument is computed at the reading cell's rows and handed over as a
 # `_CellWindow`: `f` must accept one as `v` (`_cell_gather_view` reads it). A
 # package extends it for its own reader of that kind (ReactiveKernelsPPL's
-# in-place read of a dotted cell's gather).
+# in-place read of a dotted cell's gather, and its selection of an observation
+# loop's arguments at the loop's indices).
 _cell_gather_call(@nospecialize(f)) = false
 
 # Whether a call `f(A, I)` of the callee `f` reads `A` as the linear gather
@@ -4650,7 +4658,13 @@ function _cell_scalar_window!(e::_CellEmitter, cid::ValueId, r::Recipe, f::_Cell
             push!(args, e.names[icid])
         end
     end
-    _cell_bind!(e, :cell_rows, _slot_call_expr(r, d.slots[r.id], args))
+    call = _slot_call_expr(r, d.slots[r.id], args)
+    # An element proved not to be a number keeps an axis (`_cell_scalar_hold`).
+    T = get(d.types, cid, Any)
+    element = T isa Type && T <: AbstractVector ? eltype(T) : Any
+    element === Any || element <: Number ||
+        (call = Expr(:call, _cell_ref(:_cell_scalar_hold), call))
+    _cell_bind!(e, :cell_rows, call)
 end
 
 # A `vcat` at one row: the entry of the operand holding it (`_cell_vcat_one`),

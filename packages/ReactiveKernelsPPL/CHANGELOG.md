@@ -16,6 +16,34 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.1.293
+
+A strict cell or partition query (`prepare_partition`, or `prepare_cell_query`
+with `locality = :error`) accepts an observation loop whose cells hold one
+array per index and read an argument that another `@plate` computes:
+
+```julia
+@plate for i = eachindex(a)
+    mu[i] = a[i] .+ b[i] .* x[i]
+end
+@plate for i = eachindex(y)
+    y[i] .~ Normal.(mu[i], sigma)
+end
+```
+
+Since 0.1.291 such a loop selects its cells and their per-index arguments at
+the loop's indices. That selection of an argument had no row form, so
+`prepare_partition` refused the model with `PartitionLocalityError`
+(`_ppl_range_values(…)` "has no row form"), and a cell query without
+`locality = :error` computed the argument plate for every index. The
+selection is now read at the query's rows: a partition computes its own cells
+of the argument plate and reads its own parameters only, as before 0.1.291.
+A loop over some of the cells (`for i = 2:5`) reads each selected cell's
+argument at the loop's index. This is the program BayesianRegressionModels
+emits for a `@plate for` cell that observes one array per subject, which its
+minibatch SVI and per-subject SAEM partition by subject. Requires
+ReactiveKernels 0.1.450.
+
 ## 0.1.292
 
 `jax_source` translates models with multivariate Student-t slices
