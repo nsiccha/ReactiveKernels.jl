@@ -51,14 +51,18 @@ element. The same holds inside a wrapper (`truncated.(Normal(mu0, s), lo, hi)`,
 response and for a density factor on a vector definition. A top-level
 `z ~ Normal(zeros(n), 1)` is refused too; declare the intended array as
 `z[1:n] .~ Normal.(0, 1)`. The refusal comes
-at lowering where the argument's shape is known (a declared array, a literal
-vector, a per-observation column or definition), and from `bind_data` where
-only the data give it (a data input, whichever values the plan was lowered
-beside). An argument a module function returns is checked where the graph
-computes it. An undotted wrapper around a dotted scalar constructor
+at lowering where the argument's shape is known (a declared array or literal
+vector), and from `bind_data` for a direct data input, whichever values the
+plan was lowered beside. Computed arguments, including module function
+calls, are checked where the graph computes their results. An undotted wrapper around a dotted scalar constructor
 (`truncated(Normal.(mu, s), lo, hi)`) accepts number arguments, for which
 the broadcast produces one distribution. Array arguments are refused,
 naming `truncated.(…)`, because the undotted wrapper requires one distribution.
+The `lower` and `upper` keywords of `truncated` and `censored` retain
+Julia's open-endpoint value, `nothing`. A bound expression may return a
+number or `nothing` at each evaluation. Keyword arguments stay shared under
+broadcasting; per-element array bounds use positional arguments to the
+dotted wrapper.
 
 An observed array takes the undotted constructor: `y .~ Normal(m, s)` with
 number arguments shares one Normal across observations, as does
@@ -77,8 +81,17 @@ is not built. `x[1:n] .~ Ref(Normal(m, s))` and
 still fails when `mu0` is an array. A law whose constructor takes a whole
 vector keeps that vector (`y .~ Categorical(w)`,
 `eachrow(B[…]) .~ MvNormal(mu, S)`, `b[1:K] ~ MvNormal(mu, S)`).
+Retained RK-owned law values, including laws over vector-valued events,
+broadcast as shared scalar objects; they do not require `Ref`.
 This scalar-family repair does not change caller-owned types' broadcast
 contracts or reinterpret arbitrary `Ref` operands.
+Inside a dotted scalar constructor, `Normal.(Ref(m), Ref(s))` reads the
+shared numbers. An undotted `Normal(Ref(m), s)` still receives a `Ref` and
+is invalid.
+
+Observed scalar-law slices retain their authored selection. For example,
+`y[1:2] .~ Normal(m, s)` uses the first two observations when the bound `y`
+has three elements; changing the unselected tail does not change its density.
 
 `StructuralPlan` has a new last field, `number_arguments`: the data
 an undotted constructor reads as an argument, each with the message a binding

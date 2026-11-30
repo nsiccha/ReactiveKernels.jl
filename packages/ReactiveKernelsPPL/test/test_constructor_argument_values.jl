@@ -53,7 +53,7 @@ end
 function _cav_density(bound, parameters)
     built = build_kernel(bound)
     u = collect(Float64, unconstrain(built.layout, parameters))
-    query = prepare_query(built, bound, :posterior)
+    query = prepare_query(built, bound, :sampler)
     return Base.invokelatest(query, u)
 end
 

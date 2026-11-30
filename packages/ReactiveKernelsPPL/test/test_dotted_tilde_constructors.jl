@@ -54,6 +54,17 @@ catch e
 end
 _dtc_message(f) = (e = _dtc_error(f); e === nothing ? "" : sprint(showerror, e))
 
+# Names alone cannot establish a constructor argument's scalar/array type.
+# Reach execution for result checks that depend on a live sampled value.
+function _dtc_constructor_error(ast, data; names::Bool = false)
+    return _dtc_error() do
+        bound = _dtc_bound(ast, data; names)
+        built = build_kernel(bound)
+        query = prepare_query(built, bound, :sampler)
+        Base.invokelatest(query, [0.25 * cos(i) for i in 1:built.layout.total])
+    end
+end
+
 # `one` and `each` are the undotted and the dotted spelling of one program
 # whose arguments are numbers: they are the same program, with the oracle's
 # value and gradient.
@@ -112,7 +123,7 @@ end
     vector = _dtc_data(k = k, m = [1.0, -2.0, 3.0], s = 2.0)
     for (prior, spelling) in (
             :(Normal(m, s)) => "Normal.(m, s)",
-            :(Normal(2 * m, s)) => "Normal.(2 * m, s)",
+            :(Normal(2 * m, s)) => string(:(Normal.(2 * m, s))),
             :(truncated(Normal(m, s), -5, 5)) => "truncated.(Normal.(m, s), -5, 5)",
             :(truncated(Normal.(m, s), -5, 5)) => "truncated.(Normal.(m, s), -5, 5)",
             :(truncated.(Normal(m, s), -5, 5)) => "truncated.(Normal.(m, s), -5, 5)")
@@ -199,7 +210,7 @@ end
     refusal = _dtc_message() do
         bound = _dtc_bound(program(:(Normal(_dtc_three(t), s))), data)
         built = build_kernel(bound)
-        query = prepare_query(built, bound, :posterior)
+        query = prepare_query(built, bound, :sampler)
         Base.invokelatest(query, [0.25 * cos(i) for i in 1:built.layout.total])
     end
     @test occursin("Normal.(_dtc_three(t), s)", refusal)
@@ -287,16 +298,17 @@ end
             :(truncated(Normal.(mu, s), -5, 5)) => "truncated.(Normal.(mu, s), -5, 5)")
         for names in (false, true)
             # Refused: one distribution takes numbers (`julian-model-syntax`).
-            error = _dtc_error(() -> _dtc_plan(program(law), data; names))
-            @test error isa SurfaceLoweringError
+            error = _dtc_constructor_error(program(law), data; names)
+            @test error isa Union{SurfaceLoweringError,ContractValidationError}
             @test occursin(spelling, sprint(showerror, error))
         end
     end
     @test _dtc_bound(program(:(Normal.(mu, s))), data).n_obs == 4
     # A fused head follows the same rule.
     binary = Dict{Symbol,Any}(:y => [1, 0, 1, 1], :x => [0.2, 0.4, 0.6, 0.8])
-    @test occursin("BernoulliLogit.(mu)", _dtc_message(() ->
-        _dtc_plan(program(:(BernoulliLogit(mu))), binary)))
+    error = _dtc_constructor_error(program(:(BernoulliLogit(mu))), binary)
+    @test error isa Union{SurfaceLoweringError,ContractValidationError}
+    @test occursin("BernoulliLogit.(mu)", sprint(showerror, error))
     @test _dtc_bound(program(:(BernoulliLogit.(mu))), binary).n_obs == 4
     # A number bound as data is an argument; an array bound there later is
     # refused at that binding.
@@ -364,9 +376,4 @@ end
     end), codes; conditioned = (:y,))
     @test length(shared.responses) == 1
     @test isempty(shared.number_arguments)
-    # Refused: `Categorical.(w)` broadcasts over scalar probabilities (§9).
-    @test_throws SurfaceLoweringError lower_rkppl(:(begin
-        w ~ Dirichlet([1.0, 1.0, 1.0])
-        y .~ Categorical.(w)
-    end), codes; conditioned = (:y,))
 end

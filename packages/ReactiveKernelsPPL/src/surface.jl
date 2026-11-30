@@ -1319,6 +1319,20 @@ _scalar_sampling_constructor(ex) = (p = _constructor_parts(ex)) !== nothing &&
     (p.head in _SCALAR_PRIOR_HEADS || p.head in _DISTRIBUTION_WRAPPERS ||
      p.head in _SCALAR_RESPONSE_HEADS || p.head in _FUSED_RESPONSE_HEADS)
 
+# At a dotted constructor, Ref shares its value as one broadcast argument.
+# Erase it only while converting that dotted constructor to a scalar call;
+# an authored undotted Normal(Ref(s), 1) still receives a Ref and is invalid.
+_scalar_broadcast_argument(a) = Meta.isexpr(a, :call, 2) &&
+    (a.args[1] === :Ref || a.args[1] === GlobalRef(Base, :Ref) ||
+     a.args[1] === GlobalRef(Core, :Ref)) ? a.args[2] : a
+
+function _scalar_constructor_call(rhs::Expr)
+    parts = _constructor_parts(rhs)
+    parts !== nothing && parts.dotted || return rhs
+    return Expr(:call, parts.head,
+        (_scalar_broadcast_argument(a) for a in parts.args)...)
+end
+
 function _sampling_number(ex, scalars, arrays, definitions, data, mod,
         active = Set{Symbol}())
     ex isa Number && return true
@@ -1372,6 +1386,7 @@ function _sampling_scalar_law(rhs, scalars, arrays, definitions, data, mod)
     end
     p.dotted || return true
     return all(enumerate(args)) do (i, arg)
+        arg = _scalar_broadcast_argument(arg)
         if i == 1 && p.head in _DISTRIBUTION_WRAPPERS
             _sampling_scalar_law(arg, scalars, arrays, definitions, data, mod)
         else
@@ -1461,7 +1476,7 @@ function _normalize_scalar_sampling(ast::Expr, data::Set{Symbol}, mod::Module;
         # against those distributions, so it must retain both dots.
         if _is_dotted_call(rhs) && _scalar_sampling_constructor(rhs) && scalar_target &&
                 (!bc || law(rhs) || unbound_scalar)
-            rhs = Expr(:call, rhs.args[1], rhs.args[2].args...)
+            rhs = _scalar_constructor_call(rhs)
         end
         tilde = bc && scalar_target && law(rhs) ? :~ : st.args[1]
         replacements[st] = Expr(:call, tilde, lhs, rhs)
@@ -13715,6 +13730,7 @@ end
 # definition where the grammar reads names (`_one_distribution_number`).
 function _one_distribution_call(what, call::Expr, whole, ctx; named::Bool,
         object = a -> _one_distribution_call(what, a, whole, ctx; named))
+    call = _scalar_constructor_call(call)
     f = call.args[1]
     out = Any[f]
     position = 0
@@ -13742,7 +13758,7 @@ function _one_distribution_call(what, call::Expr, whole, ctx; named::Bool,
         elseif position == 1 && f in _DISTRIBUTION_WRAPPERS
             parts = _constructor_parts(a)
             if parts !== nothing && parts.dotted
-                inner = Expr(:call, parts.head, parts.args...)
+                inner = _scalar_constructor_call(a)
                 # A dot alone does not imply an array result: Normal.(m, s)
                 # with numbers is one Normal. Require number arguments at
                 # this boundary, including at later data bindings, before
@@ -13839,10 +13855,17 @@ function _one_distribution_number(what, call::Expr, a, whole, ctx; named::Bool)
     where = "$what: argument `$a` of the undotted `$call`"
     value = _resolve_module_calls(a, ctx.mod, ctx.taken, where)
     value isa Number && return a
-    # As in Julia, an undotted combination over an array fails by name here.
-    value = _canonical_expr(value, ctx.data, ctx.detmap, ctx.detshape,
-        ctx.shape_env, where)
-    shape = _canon_shape(value, ctx)
+    # Constructor arguments are whole Julia values. In names-only lowering
+    # an input has no known scalar/array shape; the response-axis assumption
+    # must not turn `m + t` into vector arithmetic or reject scalar `s`.
+    # Recompute dependencies in that context, retaining declared arrays.
+    # The result check below settles unknown values at binding/execution.
+    argument_env = _ShapeEnv(ctx.shape_env.aligned,
+        union(ctx.shape_env.values, ctx.data), ctx.shape_env.matrices)
+    argument_shapes = Dict{Symbol,Symbol}(nm => :array for nm in ctx.sized_decls)
+    value = _canonical_expr(value, ctx.data, ctx.detmap, argument_shapes,
+        argument_env, where)
+    shape = _canon_shape(value, ctx.data, ctx.detmap, argument_shapes, argument_env)
     refusal = _one_distribution_refusal(what, call, a, whole)
     shape === :scalar || _sfail("$refusal (`$a` is $(_shape_phrase(shape)))")
     leaves = Symbol[]

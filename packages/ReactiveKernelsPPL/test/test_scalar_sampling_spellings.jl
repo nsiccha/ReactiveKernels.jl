@@ -67,7 +67,7 @@ function _ssp_constructor_error(ast, inputs, observations = (;))
     return _ssp_error() do
         bound = _ssp_bound(ast, inputs, observations)
         built = build_kernel(bound)
-        query = prepare_query(built, bound, :posterior)
+        query = prepare_query(built, bound, :sampler)
         Base.invokelatest(query, zeros(built.layout.total))
     end
 end
@@ -85,6 +85,34 @@ end
         @test fx.built.layout.total == 1
         @test constrain(fx.built.layout, fx.u).a isa Number
     end
+end
+
+@testset "a dotted scalar constructor reads a Ref argument's value" begin
+    inputs = (; m = 0.7, s = 1.3)
+    law = Normal.(Ref(inputs.m), Ref(inputs.s))
+    @test law isa Normal
+    for statement in (:(a ~ Normal.(Ref(m), Ref(s))),
+            :(a .~ Normal.(Ref(m), Ref(s))),
+            :(a ~ truncated(Normal.(Ref(m), Ref(s)), -2, 2)))
+        expected = statement.args[3].args[1] === :truncated ?
+            truncated(law, -2, 2) : law
+        _ssp_check(Expr(:block, statement), inputs, (;), (; a = 0.3),
+            th -> logpdf(expected, th.a), th -> 0.0)
+    end
+    # The early cell API must receive the dotted expression, so it sees
+    # which arguments Julia broadcasts before applying the shared check.
+    dotted = :(Normal.(Ref(m), 1))
+    checked = ReactiveKernelsPPL._one_distribution_call(
+        "Ref scalar regression", dotted, dotted, nothing; named = false)
+    evaluate = Core.eval(@__MODULE__, Expr(:->, :m, checked))
+    @test logpdf(Base.invokelatest(evaluate, 0.7), 0.3) ≈ logpdf(Normal(0.7), 0.3)
+    @test_throws ContractValidationError Base.invokelatest(evaluate, [0.2, 0.3])
+    undotted = :(Normal(Ref(m), 1))
+    checked = ReactiveKernelsPPL._one_distribution_call(
+        "Ref scalar regression", undotted, undotted, nothing; named = false)
+    evaluate = Core.eval(@__MODULE__, Expr(:->, :m, checked))
+    @test_throws MethodError Normal(Ref(0.7), 1)
+    @test_throws ContractValidationError Base.invokelatest(evaluate, 0.7)
 end
 
 @testset "one observed number keeps all scalar sampling spellings" begin
