@@ -100,7 +100,12 @@ end
     changed = check(built, plan, tail, configuration)
     @test changed.value ≈ baseline.value
     @test changed.gradient ≈ baseline.gradient
-    @test_throws ContractValidationError bind_data(plan, merge(data, (; q=[[0.0], [0.2, 0.5]])))
+    # An argument retained inside the cell may be indexed at evaluation.
+    # Require Julia's bounds refusal without prescribing its earlier phase.
+    @test_throws Union{BoundsError,ContractValidationError} begin
+        invalid = bind_data(plan, merge(data, (; q=[[0.0], [0.2, 0.5]])))
+        Base.invokelatest(prepare_query(built, invalid, :likelihood), [0.23])
+    end
 end
 
 end

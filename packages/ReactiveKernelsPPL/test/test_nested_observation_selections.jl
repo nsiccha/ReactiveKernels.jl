@@ -132,7 +132,10 @@ end
     none = check_binding(built, plan, empty, expected)
     @test isempty(none.pointwise)
     @test none.program == result.program
-    @test none.emitted == result.emitted
+    # Empty-domain preparation can remove pure work. The authored program
+    # stays identical and the emitted runtime loops remain without growth.
+    @test none.emitted[1] <= result.emitted[1]
+    @test none.emitted[2] == result.emitted[2]
 end
 
 @testset "nested dotted observations retain selected subject arrays" begin
@@ -167,7 +170,7 @@ end
         end
     end
     data = (; y=[[0.2, -0.3, 0.5, NaN], [0.4, NaN]], picks=[[3, 1, 3], Int[]])
-    plan = lower_rkppl(ast, data; mod=@__MODULE__)
+    plan = lower_rkppl(ast, data; mod=@__MODULE__, conditioned=(:y,))
     fit = bind_data(plan, data)
     built = build_kernel(fit)
     selected = only(fit.responses).response

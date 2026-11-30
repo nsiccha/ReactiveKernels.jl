@@ -6661,7 +6661,32 @@ function _validate_response_data(plan::StructuralPlan)
     return nothing
 end
 
-function _validate_response_data(r::LikelihoodSpec, plan::StructuralPlan)
+function _validate_response_data(r::LikelihoodSpec, plan::StructuralPlan;
+        cell::Bool = false)
+    if _plain_gaussian_constructor(r) && haskey(plan.columns, r.response) &&
+            _supplied(plan.columns[r.response])
+        constructor = _gaussian_constructor_axes(plan, r; cell)
+        observed = r.range isa Expr ? _selected_response_column(plan, r) : plan.columns[r.response]
+        if constructor !== nothing
+            try
+                Base.Broadcast.broadcast_shape(axes(observed), constructor)
+            catch e
+                e isa DimensionMismatch || rethrow()
+                _fail(r.label, "Gaussian constructor does not broadcast with the selected response: " *
+                    sprint(showerror, e))
+            end
+            # The RHS is evaluated before broadcasting observations. An empty
+            # constructor broadcast calls no Normal; an empty response alone
+            # does not suppress the constructor's fixed argument checks.
+            any(isempty, constructor) && return nothing
+        elseif isempty(observed)
+            # An opaque/live argument may itself be empty. Do not invent its
+            # axes from its dependencies or from the observation domain.
+            # This is not a runtime constructor check: sampled-invalid and
+            # opaque argument domains retain their existing runtime behavior.
+            return nothing
+        end
+    end
     if r.family === MixtureFam && r.mixture_weights isa Symbol &&
             !any(p -> p.name === r.mixture_weights, plan.vector_parameters)
         w = r.mixture_weights
@@ -6817,7 +6842,8 @@ function _validate_cell_broadcast_data(plan::StructuralPlan, r::LikelihoodSpec)
             # A raw dependency of a reduction is not itself an operand;
             # unknown/query-dependent arguments keep their runtime checks.
             domain = _cell_argument_domain(current, checked)
-            any(isempty, domain) || _validate_response_data(checked, current)
+            (_plain_gaussian_constructor(checked) || !any(isempty, domain)) &&
+                _validate_response_data(checked, current; cell = true)
         end
     end
     return nothing
@@ -6867,6 +6893,68 @@ _cell_validation_value(value) = value
 _cell_validation_value(value::Number) = [value]
 _cell_validation_value(value::_AbsentNumber{T}) where {T} =
     _AbsentArray{T,1}(value.name, (1,))
+
+# This proof concerns only the two numeric ports of an ordinary Normal.
+# A wrapper, joint law or mixture can evaluate a different constructor spine.
+_plain_gaussian_constructor(r::LikelihoodSpec) =
+    r.family === GaussianFam && r.link === IdentityLink &&
+    r.evidence.kind === :none && r.weights === nothing && r.mi_jobs === nothing
+
+function _gaussian_constructor_axes(plan::StructuralPlan, r::LikelihoodSpec;
+        cell::Bool)
+    return try
+        location = _gaussian_argument_axes(plan, r.predictor; cell)
+        scale = _gaussian_argument_axes(plan, r.scale; cell)
+        (location === nothing || scale === nothing) && return nothing
+        Base.Broadcast.broadcast_shape(location, scale)
+    catch e
+        e isa DimensionMismatch || rethrow()
+        _fail(r.label, "Gaussian constructor arguments do not broadcast: " * sprint(showerror, e))
+    end
+end
+
+_gaussian_argument_axes(plan, value::Real; cell::Bool) = _supplied(value) ? () : nothing
+_gaussian_argument_axes(plan, value::ScalePredictorRef; cell::Bool) =
+    _gaussian_argument_axes(plan, value.predictor; cell)
+function _gaussian_argument_axes(plan, value::Symbol; cell::Bool)
+    if haskey(plan.columns, value)
+        bound = plan.columns[value]
+        return _supplied(bound) ? axes(bound) : nothing
+    end
+    p = findfirst(p -> p.name === value, plan.predictors)
+    if p !== nothing
+        pred = plan.predictors[p]
+        _scalar_valued_predictor(plan, pred) && return ()
+        domain = ()
+        for term in pred.terms
+            shape = if term.kind === InterceptTerm
+                ()
+            elseif term.kind === OffsetTerm
+                _gaussian_argument_axes(plan, only(term.columns); cell)
+            elseif term.kind === ComposedTerm && !cell && isempty(term.options.subs)
+                _gaussian_expression_axes(plan, _composed_expr(plan, pred, term))
+            else
+                nothing
+            end
+            shape === nothing && return nothing
+            domain = Base.Broadcast.broadcast_shape(domain, shape)
+        end
+        return domain
+    end
+    _proven_scalar(plan, value) && return ()
+    # An unmaterialized selected producer has its OUTER plate's axes in the
+    # metadata. Those do not prove the shape of its current cell's result.
+    cell && return nothing
+    return _gaussian_expression_axes(plan, value)
+end
+_gaussian_argument_axes(plan, value; cell::Bool) = nothing
+
+function _gaussian_expression_axes(plan, ex)
+    dims = _value_axes(plan, ex; data_axes = true)
+    dims === nothing && return nothing
+    all(d -> d isa Int, dims) || return nothing
+    return Tuple(Base.OneTo(d) for d in dims)
+end
 
 function _cell_argument_domain(plan::StructuralPlan, r::LikelihoodSpec)
     domain = axes(plan.columns[r.response])
@@ -8941,8 +9029,12 @@ function _definition_lookup(plan::StructuralPlan, columns::AbstractDict, exprs,
         # definition before it was materialized.
         ex = nm in vector_defs ?
             _guard_missing_observation_argument(nm, exprs[nm], plan, columns) : exprs[nm]
-        memo[nm] = _eval_value_expr(ex, lookup, nm; calls,
+        value = _eval_value_expr(ex, lookup, nm; calls,
             kernels = spec -> _prepared_kernel(plan, spec))
+        # Only a rewritten private observation argument owns this guarded
+        # result. Promote its numeric storage after lazy cell evaluation;
+        # supplied columns, frozen values and other definitions keep theirs.
+        memo[nm] = ex === exprs[nm] ? value : _concrete_guarded_numeric_storage(value)
         return memo[nm]
     end
     function lookup(nm::Symbol)

@@ -20,11 +20,13 @@ ReactiveKernelsPPL.sampling_distribution_graph(::Type{IntegerOffsetLaw}, args::T
         end
         data = (; y=[0.2, -0.3], scale=2, df=3, offset=1)
         plan = lower_rkppl(ast, data; conditioned=(:y,), mod=@__MODULE__)
-        built = build_kernel(bind_data(plan, data))
         point = [0.23]
         for inputs in (data, merge(data, (; scale=Float32(1.4), df=5, offset=-2)))
             saved = deepcopy(inputs)
             bound = bind_data(plan, inputs)
+            # Changing the numeric type changes the declared input signature;
+            # each signature gets its own prepared graph.
+            built = build_kernel(bound)
             law(a) = family === :Normal ? D.Normal(a, inputs.scale) :
                 family === :Cauchy ? D.Cauchy(a, inputs.scale) :
                 D.LocationScale(a, inputs.scale, D.TDist(inputs.df))
