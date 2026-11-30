@@ -176,6 +176,7 @@ const _PPL_TEST_FILES = (
     "test_nested_subject_plate.jl",
     "test_nested_observation_selections.jl",
     "test_mixture_selected_keywords.jl",
+    "test_mixture_builtin_numeric_ports.jl",
     "test_repeated_observed_arguments.jl",
     "test_nested_broadcast_replanning.jl",
     "test_scoped_submodels.jl",

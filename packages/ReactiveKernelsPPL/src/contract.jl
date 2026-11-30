@@ -1943,7 +1943,7 @@ function _response_uses_predictor(r::LikelihoodSpec, pname::Symbol)
         s isa ScalePredictorRef && s.predictor === pname && return true
     end
     for component in r.mixture_components
-        pname in _value_symbols(component.args.rhs) && return true
+        pname in _value_symbols(_mixture_row_arguments(component.args)) && return true
     end
     return false
 end
@@ -4637,11 +4637,25 @@ _is_simplex_family(f) = f === MultinomialFam || f === CategoricalFam
 _is_leveled_family(f) = f === CategoricalLogitFam || _is_ordered_family(f) ||
     _is_simplex_family(f)
 
+# Graph-law keywords are shared by Julia broadcast unless an authored outer
+# index explicitly made them row arguments. This projection is used only for
+# aligned-read analysis; the original RHS retains every dependency.
+_mixture_row_arguments(args) = Expr(:tuple, _external_arguments(args)...,
+    (keyword.args[end] for (index, keyword) in enumerate(_external_keywords(args))
+        if index in get(args, :keyword_rows, ()))...)
+_mixture_shared_keywords(r::LikelihoodSpec) = Any[keyword.args[end]
+    for component in r.mixture_components
+    for (index, keyword) in enumerate(_external_keywords(component.args))
+    if index ∉ get(component.args, :keyword_rows, ())]
+
 # The fields a response's observations read entry by entry. A mixture reads
 # its component slots; its predictor is only an anchor and can name a shared
-# weight vector with an independent axis.
+# weight vector with an independent axis. Component RHSs here are dependency
+# projections, never executable law expressions.
 _observation_fields(r::LikelihoodSpec) =
     r.family === MixtureFam ? _with(r; predictor = r.response,
+        mixture_components = NamedTuple[merge(component, (; args = merge(component.args,
+            (; rhs = _mixture_row_arguments(component.args))))) for component in r.mixture_components],
         mixture_weights = r.mixture_weights isa MixtureWeightRows ? r.mixture_weights : nothing) :
     _is_ordered_family(r.family) && r.thresholds isa Symbol ?
         _with(r; thresholds = nothing) : r
@@ -8354,6 +8368,17 @@ function _uncached_model_level_inputs(plan::StructuralPlan, raw::AbstractSet{Sym
         push!(defs, Symbol(:_ppl_weights_input_, r.label) =>
             Expr(:call, GlobalRef(Base, :identity), name))
     end
+    # A shared graph-law keyword is one value, independently of response
+    # axes. Follow the predictor nodes introduced for its authored expression.
+    # Other row consumers can still pin any of these names below.
+    shared_keywords = Any[value for r in plan.responses for value in _mixture_shared_keywords(r)]
+    keyword_predictors = _shared_keyword_predictor_definitions(plan, raw, defs, shared_keywords)
+    append!(defs, keyword_predictors)
+    keyword_predictor_names = Set{Symbol}(first.(keyword_predictors))
+    for (index, value) in enumerate(shared_keywords)
+        push!(defs, Symbol(:_ppl_shared_keyword_, index) =>
+            Expr(:call, GlobalRef(Base, :identity), value))
+    end
     for r in plan.responses
         _is_ordered_family(r.family) && r.thresholds isa Symbol || continue
         push!(defs, Symbol(:_ppl_threshold_input_, r.label) =>
@@ -8414,6 +8439,10 @@ function _uncached_model_level_inputs(plan::StructuralPlan, raw::AbstractSet{Sym
             for r in plan.responses
                 _drop_held_names!(free, _observation_fields(r))
             end
+        elseif f === :predictors
+            for p in plan.predictors
+                p.name in keyword_predictor_names || _drop_held_names!(free, p)
+            end
         elseif f === :matrices
             # Affine matrices retain their row contract. Value-matrix
             # recipes are definitions above, not observation consumers.
@@ -8428,6 +8457,32 @@ function _uncached_model_level_inputs(plan::StructuralPlan, raw::AbstractSet{Sym
     inputs, ctx = _whole_value_reads(defs, raw, held;
         matrices = _product_matrix_names(plan, raw, value_matrices))
     return union!(setdiff!(inputs, held), unused), ctx
+end
+
+# The dependency graph of predictors reached by shared graph-law keywords.
+# Predictor records normally pin their columns to an observation axis. For
+# these nodes, defer that decision to their actual consumers instead. A row
+# use pins the predictor name and propagates through the same definitions.
+function _shared_keyword_predictor_definitions(plan, raw, defs, values)
+    predictors = Dict(p.name => p for p in plan.predictors)
+    candidates = union(Set{Symbol}(raw), Set{Symbol}(first.(defs)), Set{Symbol}(keys(predictors)))
+    pending = Symbol[name for value in values for name in _value_symbols(value)]
+    seen = Set{Symbol}()
+    result = Pair{Symbol,Any}[]
+    while !isempty(pending)
+        name = pop!(pending)
+        name in seen && continue
+        push!(seen, name)
+        haskey(predictors, name) || continue
+        free = copy(candidates)
+        _drop_held_names!(free, predictors[name])
+        reads = sort!(collect(setdiff(candidates, free, Set{Symbol}([name]))))
+        # A block is a dependency-only expression: its leaves inherit the
+        # consumer's context, unlike a tuple, which reads each leaf whole.
+        push!(result, name => Expr(:block, reads...))
+        append!(pending, reads)
+    end
+    return result
 end
 
 # Names that can hold the matrix of a product `M * v` in a finished plan:

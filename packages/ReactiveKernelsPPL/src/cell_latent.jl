@@ -373,7 +373,10 @@ function _expand_cell_array_latents(st, taken, scope::_CellLatentScope)
         Meta.isexpr(loop.args[2], :block)) || return Any[], st, sites
     ivar, domain = loop.args[1].args
     ivar isa Symbol || return Any[], st, sites
-    any(c -> _is_cell_array_latent(c, ivar, scope.data), loop.args[2].args) ||
+    observations = _data_only_cell_observations(loop.args[2].args, ivar, scope.data)
+    any(position -> position ∉ observations &&
+        _is_cell_array_latent(loop.args[2].args[position], ivar, scope.data),
+        eachindex(loop.args[2].args)) ||
         return Any[], st, sites
     Meta.isexpr(domain, :call) && domain.args[1] === :levels && _sfail("cell " *
         "latents `v[k] .~ D.(…)` holding arrays over `levels(…)` are not built " *
@@ -390,7 +393,7 @@ function _expand_cell_array_latents(st, taken, scope::_CellLatentScope)
     prelude, cells = Any[], Any[]
     column(rhs) = _plate_column_call(ivar, _needed_cell_locals(cx.locals, rhs), rhs,
         nothing; indices)
-    for c in loop.args[2].args
+    for (cell_position, c) in enumerate(loop.args[2].args)
         if Meta.isexpr(c, :(=), 2) && c.args[1] isa Symbol
             _push_cell_local!(cx, c.args[1], c.args[2])
         elseif _is_cell_latent_block(c) && Meta.isexpr(c.args[1], :ref, 2) &&
@@ -408,7 +411,8 @@ function _expand_cell_array_latents(st, taken, scope::_CellLatentScope)
                 c.args[2].args[1] isa Symbol && !(c.args[2].args[1] in scope.data)
             push!(cx.scalars, c.args[2].args[1])
         end
-        _is_cell_array_latent(c, ivar, scope.data) || (push!(cells, c); continue)
+        (cell_position ∉ observations && _is_cell_array_latent(c, ivar, scope.data)) ||
+            (push!(cells, c); continue)
         lhs = c.args[2]
         row = _cell_row_lhs(lhs, ivar)
         sized = row || _cell_sized_lhs(lhs)

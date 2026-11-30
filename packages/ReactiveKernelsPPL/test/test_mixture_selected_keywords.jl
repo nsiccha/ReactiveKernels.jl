@@ -21,13 +21,13 @@ function model(keyword)
     end
 end
 
-function check(built, plan, data, configuration)
+function check(built, plan, data, configuration; selected=2:3)
     saved = deepcopy(data)
     bound = bind_data(plan, data)
     point = [0.23]
     points(u) = [D.logpdf(D.MixtureModel([D.Normal(only(u), 1),
         D.Normal(only(u) + sum(configuration(data, i)), 1)], [0.5, 0.5]), data.y[i])
-        for i in 2:3]
+        for i in selected]
     oracle(u) = D.logpdf(D.Normal(), only(u)) + sum(points(u))
     sampler = prepare_sampler(built, bound, point;
         backend=AutoEnzyme(; mode=Enzyme.Reverse))
@@ -43,13 +43,13 @@ function check(built, plan, data, configuration)
 end
 
 @testset "selected mixtures keep shared keyword values whole" begin
-    for keyword in (:([1.0, 2.0, 4.0, 8.0]), :(copy(q)))
-        data = keyword == :(copy(q)) ?
+    for keyword in (:([1.0, 2.0, 4.0, 8.0]), :q, :(copy(q)))
+        data = keyword in (:q, :(copy(q))) ?
             (; y=[NaN, 14.8, 15.4, Inf], q=[1.0, 2.0, 4.0, 8.0]) :
             (; y=[NaN, 14.8, 15.4, Inf])
         plan = lower_rkppl(model(keyword), data; mod=@__MODULE__, conditioned=(:y,))
         built = build_kernel(bind_data(plan, data))
-        configuration = keyword == :(copy(q)) ? ((d, i) -> d.q) :
+        configuration = keyword in (:q, :(copy(q))) ? ((d, i) -> d.q) :
             ((d, i) -> [1.0, 2.0, 4.0, 8.0])
         baseline = check(built, plan, data, configuration)
         tail = merge(data, (; y=[Inf, 14.8, 15.4, NaN, -Inf]))
@@ -57,8 +57,35 @@ end
         @test changed.value ≈ baseline.value
         @test changed.gradient ≈ baseline.gradient
         # Its own vector width is independent of the observation iterator.
-        keyword == :(copy(q)) && check(built, plan,
-            merge(data, (; q=[1.0, 2.0, 4.0, 8.0, 0.2, -0.4, 0.1])), configuration)
+        if keyword in (:q, :(copy(q)))
+            for q in (Float64[], [0.7], [0.1, 0.3], [1.0, 2.0, 4.0, 8.0, 0.2, -0.4, 0.1])
+                check(built, plan, merge(data, (; q)), configuration)
+            end
+        end
+    end
+end
+
+@testset "top-level mixture keywords have independent axes" begin
+    ast = quote
+        a ~ Normal(0, 1)
+        y .~ MixtureModel.(vcat.(Normal.(a, 1), VectorKeywordLaw.(a; cfg=q)), Ref([0.5, 0.5]))
+    end
+    data = (; y=[14.8, 15.4], q=[1.0, 2.0, 4.0, 8.0])
+    plan = lower_rkppl(ast, data; mod=@__MODULE__, conditioned=(:y,))
+    built = build_kernel(bind_data(plan, data))
+    configuration(d, i) = d.q
+    for q in (data.q, Float64[], [0.7], [0.1, 0.3], [1.0, 2.0, 4.0, 8.0, 0.2, -0.4, 0.1])
+        check(built, plan, merge(data, (; q)), configuration; selected=eachindex(data.y))
+    end
+    # A second, ordinary broadcast use still owns its row alignment even
+    # when the same value is also supplied through a shared keyword.
+    aligned = quote
+        a ~ Normal(0, 1)
+        y .~ MixtureModel.(vcat.(Normal.(a .+ q, 1), VectorKeywordLaw.(a; cfg=q)), Ref([0.5, 0.5]))
+    end
+    @test_throws ContractValidationError begin
+        aligned_plan = lower_rkppl(aligned, data; mod=@__MODULE__, conditioned=(:y,))
+        bind_data(aligned_plan, data)
     end
 end
 

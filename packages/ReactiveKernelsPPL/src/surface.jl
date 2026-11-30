@@ -5140,9 +5140,10 @@ function _desugar_plate(st::Expr, line::Int, data::Set{Symbol}; mod::Module = Ma
     out = Expr[]
     ctx = Tuple{Symbol,Int,Set{Symbol}}[]
     params = Tuple{Symbol,Any,Union{Nothing,UnitRange{Int},Symbol,Expr},Int}[]
-    selected = rkind[1] !== :levels && any(c -> c isa Expr &&
+    selected = rkind[1] !== :levels && (any(c -> c isa Expr &&
         (_is_sample(c) || _is_broadcast_sample(c)) &&
-        Meta.isexpr(c.args[2], :ref) && c.args[2].args[1] in data, cells)
+        Meta.isexpr(c.args[2], :ref) && c.args[2].args[1] in data, cells) ||
+        !isempty(_data_only_cell_observations(cells, ivar, data)))
     (selected || scanned) &&
         return _desugar_selected_plate(cells, ivar, rkind, line, data, plate_defs;
             broadcasts, arrays, mod)
@@ -5279,6 +5280,35 @@ function _mvnormal_plate_cell(c, data::Set{Symbol})
     density = Expr(:call, GlobalRef(@__MODULE__, :LogDensity),
         GlobalRef(@__MODULE__, _CELL_MVNORMAL_LAWS[head]), args...)
     return Expr(:call, :~, lhs, density)
+end
+
+# Data-only indexed definitions can be observed in the cell that computes
+# them. Classify those statements before latent expansion or array-cell
+# routing; waiting until selected-plate desugaring misclassifies them first.
+# Keep statement positions rather than just names so a later redefinition
+# cannot change the role of an earlier observation (or conversely).
+function _data_only_cell_observations(cells, ivar, data)
+    locals = Pair{Symbol,Any}[]
+    indexed = Set{Symbol}()
+    observed = BitSet()
+    for (position, c) in enumerate(cells)
+        c isa Expr || continue
+        if Meta.isexpr(c, :(=), 2)
+            lhs, rhs = c.args
+            name = lhs isa Symbol ? lhs :
+                Meta.isexpr(lhs, :ref, 2) && lhs.args[2] === ivar ? lhs.args[1] : nothing
+            name isa Symbol || continue
+            push!(locals, name => rhs)
+            lhs isa Expr && push!(indexed, name)
+        elseif _is_broadcast_sample(c)
+            lhs = c.args[2]
+            Meta.isexpr(lhs, :ref, 2) && lhs.args[1] in indexed &&
+                lhs.args[2] === ivar || continue
+            issubset(first(_cell_value_reads(lhs.args[1], locals, ivar)), data) &&
+                push!(observed, position)
+        end
+    end
+    return observed
 end
 
 # Partial observation loops compute their arguments inside retained RK cells.
@@ -6683,7 +6713,10 @@ function _cell_bares!(ex::Expr, ivar, bares, data)
         return nothing
     end
     if ex.head === :kw
+        # Julia broadcast passes keyword arguments whole. An explicitly
+        # indexed keyword still obeys the authored cell-index checks.
         for a in ex.args[2:end]
+            _expr_has_sym(a, ivar) || continue
             _cell_bares!(a, ivar, bares, data)
         end
         return nothing

@@ -547,17 +547,44 @@ end
     @test isequal(empty, saved_empty)
 
     # Fixed argument materialization keeps the missing-observation guard:
-    # the negative input belongs to a missing cell and is never logged.
+    # negative inputs belong to missing or unselected cells and are never
+    # logged. The presence bit follows the same outer selection as y.
     missing_data = (; t = zeros(3), x = [1.0, -1.0, 2.0],
         y = Union{Missing,Float64}[0.1, missing, 0.7])
-    saved_missing = deepcopy(missing_data)
-    ast = program(:(eachindex(t)), :(log(x[i])))
-    bound = bind_data(lower_rkppl(ast, keys(missing_data); conditioned = (:y,)), missing_data)
-    built = build_kernel(bound)
-    expected = sum(logpdf(Normal(log(missing_data.x[i]), exp(only(u))), missing_data.y[i])
-        for i in (1, 3))
-    @test Base.invokelatest(prepare_query(built, bound, :likelihood), u) ≈ expected
-    @test isequal(missing_data, saved_missing)
+    offset_missing = (; t = zeros(4), x = [-1.0, 1.5, -1.0, -1.0],
+        y = Union{Missing,Float64}[Inf, 0.3, missing, NaN])
+    for (iterator, inputs, rows) in ((:(eachindex(t)), missing_data, 1:3),
+            (:(2:3), offset_missing, 2:3))
+        ast = program(iterator, :(log(x[i])))
+        plan = lower_rkppl(ast, keys(inputs); conditioned = (:y,))
+        first_bound = bind_data(plan, inputs)
+        built = build_kernel(first_bound)
+        all_missing = merge(inputs, (; x = fill(-1.0, length(inputs.x)),
+            y = Union{Missing,Float64}[missing for _ in inputs.y]))
+        programs = Expr[]
+        for current in (inputs, all_missing)
+            saved = deepcopy(current)
+            bound = bind_data(plan, current)
+            pointwise(v) = [ismissing(current.y[i]) ? 0.0 :
+                logpdf(Normal(log(current.x[i]), exp(only(v))), current.y[i]) for i in rows]
+            oracle(v) = logpdf(Normal(), only(v)) + sum(pointwise(v))
+            sampler = prepare_sampler(built, bound, u;
+                backend = AutoEnzyme(; mode = Enzyme.Reverse))
+            value, gradient = sampler_value_and_gradient!(sampler, similar(u), u)
+            @test value ≈ oracle(u)
+            @test gradient ≈ _cba_fd(oracle, u) rtol = 1e-5 atol = 1e-7
+            @test Base.invokelatest(prepare_query(built, bound, :likelihood), u) ≈ sum(pointwise(u))
+            @test Base.invokelatest(prepare_query(built, bound, :pointwise), u).y ≈ pointwise(u)
+            @test isequal(current, saved)
+            push!(programs, Base.remove_linenums!(kernel_expr(bound, built.layout)))
+        end
+        @test first(programs) == last(programs)
+        # A first binding with every selected cell missing also retains the
+        # grouped observation plate and succeeds without evaluating log(-1).
+        absent_bound = bind_data(plan, all_missing)
+        absent_built = build_kernel(absent_bound)
+        @test Base.invokelatest(prepare_query(absent_built, absent_bound, :likelihood), u) == 0.0
+    end
 
     # Evaluate a data-only shared reduction in its original scope. Its
     # five inputs neither define the two inner entries nor the three cells.

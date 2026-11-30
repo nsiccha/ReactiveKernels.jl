@@ -198,8 +198,15 @@ end
 
 # A cell query evaluates its observations' densities, which read them.
 function _refuse_absent_cells(plan::StructuralPlan, names)
-    absent = intersect(names, [_observation_name(plan, name)
-        for name in _absent_observations(plan)])
+    # A selected observation can be frozen while its original raw input is
+    # absent. Resolve public aliases from the actual observation column;
+    # absence of an unrelated raw input with that public name is insufficient.
+    aliased = Set{Symbol}(values(plan.observation_names))
+    absent_values = Symbol[name for name in _absent_observations(plan) if name ∉ aliased]
+    for (internal, _) in plan.observation_names
+        get(plan.columns, internal, nothing) isa _Absent && push!(absent_values, internal)
+    end
+    absent = intersect(names, [_observation_name(plan, name) for name in absent_values])
     isempty(absent) || _refuse_absent(plan, absent)
     return nothing
 end

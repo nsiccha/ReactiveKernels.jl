@@ -1947,6 +1947,9 @@ _composed_expr(plan::StructuralPlan, pred::PredictorSpec, t::TermSpec) =
 # plan with a design matrix, scan or latent plate, give it the location's rows.
 function _composed_needs_rows(plan::StructuralPlan, pred::PredictorSpec,
         t::TermSpec, ex)
+    # A predictor used only as a shared graph-law keyword has its own value
+    # shape; there is no observation domain to expand it over.
+    isempty(_located_responses(plan, pred.name)) && return false
     !_is_plate_column_expr(ex) && isempty(t.options.subs) &&
         all(c -> _proven_scalar(plan, c), t.columns) &&
         !_broadcast_affine(plan, pred) || return false
@@ -2417,6 +2420,11 @@ function _cell_broadcast_group(plan::StructuralPlan, response::Symbol, node::Sym
     # response's observation axis and every upstream definition computed
     # from them.
     pergroup = Set{Symbol}([response; plan.cell_broadcasts[response]; axisnodes])
+    # Presence belongs to the same outer cell as its response. Sharing the
+    # full mask inside every cell would observe a missing cell under another
+    # cell's true bit (including its guarded argument's neutral value).
+    mask = _observed_mask_name(response)
+    haskey(plan.columns, mask) && push!(pergroup, mask)
     # A named identity location may be elided below, leaving its authored
     # plate result as the actual argument of the observation cell.
     for node in axisnodes
@@ -2484,7 +2492,7 @@ function _cell_broadcast_group(plan::StructuralPlan, response::Symbol, node::Sym
         for (i, value) in enumerate(lanes)
             value !== response && _selected_cell_value(plan, selection, value) && continue
             selected = Symbol(:_ppl_range_group_, selection.label, :_, i)
-            expr = value === response ?
+            expr = value === response || value === mask ?
                 Expr(:ref, value, idx, selection.range.args[3:end]...) :
                 Expr(:call, GlobalRef(@__MODULE__, :_ppl_range_values), value, idx)
             push!(selection_stmts, Expr(:(=), selected, expr))
@@ -2867,8 +2875,11 @@ _mixture_normal_cdf(x, mu, sigma) = 0.5 * erfc((mu - x) / (sqrt(2.0) * sigma))
 function _response_likelihood_stmts(r::LikelihoodSpec, plan::StructuralPlan)
     # Keep the authored plate on an empty domain: it evaluates no cells and
     # sums to zero, while the same graph can later observe nonempty data.
-    # Nonempty all-missing responses retain their presence specialization.
-    if _response_rows(plan, r) > 0 && !_has_observed_response(plan, r)
+    # Nonempty all-missing flat responses retain their presence specialization.
+    # Grouped cells retain the masked plate: their outer loop still owns each
+    # cell, and the same structure supports a different presence pattern.
+    if !_cell_broadcast_response(plan, r) &&
+            _response_rows(plan, r) > 0 && !_has_observed_response(plan, r)
         obs = _observation_axes(plan)
         shape = obs !== nothing && hasproperty(obs, :domains) ?
             length.(obs.domains[r.label]) :
@@ -3272,6 +3283,11 @@ function _mixture_graph_component_call(component, inputs, y)
         _thread_ref!(inputs, value) for value in _external_arguments(args)]
     keywords = _external_cell_keywords!(inputs, args)
     if component.builtin !== nothing
+        # Owned distribution kernels use Float64 ports, just like scalar
+        # priors. Promote only at this endpoint boundary: the authored
+        # inputs and caller-owned graph components retain their types.
+        ports = _float64_port.(ports)
+        y = _float64_port(y)
         head = component.builtin
         if head in (:Normal, :Cauchy)
             length(ports) <= 2 || throw(ContractValidationError("$head takes at most two arguments"))

@@ -18,6 +18,15 @@ are recorded in the git history only.
 
 ## 0.1.290
 
+Draft integration: focused executable validation remains in progress.
+
+Selected cells retain their own missing-value masks. Nested selections keep
+their authored observation names in queries, including frozen responses.
+Mixture keyword values remain shared unless explicitly indexed; their axes
+are independent of observation axes. Built-in mixture endpoints use the same
+numeric port promotion as scalar priors, preserving caller-owned argument
+types before that boundary.
+
 Plate cells preserve Julia constructor broadcasting before their arguments
 are collected into columns. A scalar response can broadcast against a
 shared vector of distributions in each cell (`y[i] .~ Normal.(m .+ t, s)`).

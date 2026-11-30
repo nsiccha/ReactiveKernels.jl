@@ -157,4 +157,32 @@ end
     @test changed.emitted == result.emitted
 end
 
+@testset "nested observation names do not retain frozen raw inputs" begin
+    ast = quote
+        a ~ Normal(0, 1)
+        @plate for e in eachindex(picks)
+            @plate for j in picks[e]
+                y[e][j] ~ Normal(a, 1)
+            end
+        end
+    end
+    data = (; y=[[0.2, -0.3, 0.5, NaN], [0.4, NaN]], picks=[[3, 1, 3], Int[]])
+    plan = lower_rkppl(ast, data; mod=@__MODULE__)
+    fit = bind_data(plan, data)
+    built = build_kernel(fit)
+    selected = only(fit.responses).response
+    state = frozen_values(fit, selected)
+    replay = bind_data(fit, (; picks=data.picks); frozen=state)
+    @test !ReactiveKernelsPPL._supplied(replay.columns[:y])
+    @test isequal(replay.columns[selected], fit.columns[selected])
+    expected(d, a) = [[logpdf(Normal(a, 1), data.y[e][j])
+        for j in data.picks[e]] for e in eachindex(data.picks)]
+    baseline = check_binding(built, plan, data, expected)
+    result = check_binding(built, replay, (; picks=data.picks), expected)
+    @test result.value ≈ baseline.value
+    @test result.gradient ≈ baseline.gradient
+    @test tree_approx(result.pointwise, baseline.pointwise)
+    @test result.program == baseline.program
+end
+
 end
