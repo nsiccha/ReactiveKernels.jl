@@ -363,17 +363,212 @@ _cba_pick(t, picks, rate) = t[picks] .* exp(rate)
     local_cell = program(:(eachindex(t)), first(first(cells)))
     bindwith(ast, data) = bind_data(lower_rkppl(ast, data; conditioned = (:y,),
         mod = @__MODULE__), data)
-    # refused: the loop indexes `y` outside its entries (Julia's BoundsError),
-    # or leaves entries unobserved (whole-response observation, USER `1uhcm3b`)
+    # Refused: the loop indexes `y` outside its entries (Julia's BoundsError).
     @test_throws "indexes outside" bindwith(local_cell,
         merge(data, Dict(:t => [t; [[1.0]]], :picks => [picks; [Int[]]])))
-    @test_throws "partial observation" bindwith(local_cell,
-        merge(data, Dict(:t => t[1:3], :picks => picks[1:3])))
+    # USER 1stmpbw: the loop scores exactly its authored indices. The fourth
+    # response cell is outside this loop, while its empty third cell remains.
+    selected = merge(data, Dict(:t => t[1:3], :picks => picks[1:3]))
+    saved = deepcopy(selected)
+    bound = bindwith(local_cell, selected)
+    built = build_kernel(bound)
+    selected_entry = last(first(cells))
+    selected_oracle(v) = let q = constrain(built.layout, v)
+        logpdf(Normal(), q.a) + logpdf(Normal(), q.b) +
+            logpdf(Exponential(1), q.sigma) + logjac(built.layout, v) +
+            sum(sum(selected_entry(q, i); init = 0.0) for i in 1:3; init = 0.0)
+    end
+    u = unconstrain(built.layout, (; a = 0.25, b = -0.3, sigma = 0.8))
+    sampler = prepare_sampler(built, bound, u;
+        backend = AutoEnzyme(; mode = Enzyme.Reverse))
+    value, gradient = sampler_value_and_gradient!(sampler, similar(u), u)
+    @test value ≈ selected_oracle(u) rtol = 1e-10
+    @test gradient ≈ _cba_fd(selected_oracle, u) rtol = 1e-5 atol = 1e-7
+    pointwise = Base.invokelatest(prepare_query(built, bound, :pointwise), u).y
+    q = constrain(built.layout, u)
+    @test length.(pointwise) == collect(sizes[1:3])
+    @test all(pointwise .≈ [selected_entry(q, i) for i in 1:3])
+    @test isequal(selected, saved)
+    # Reuse the same build with a longer, non-finite unselected tail. Only
+    # the fourth response cell changes; the loop still selects indices 1:3.
+    changed_tail = deepcopy(selected)
+    changed_tail[:y][4] = [NaN, Inf, -Inf, 99.0]
+    changed_saved = deepcopy(changed_tail)
+    rebound = bind_data(bound, changed_tail)
+    reused = prepare_sampler(built, rebound, u;
+        backend = AutoEnzyme(; mode = Enzyme.Reverse))
+    changed_value, changed_gradient = sampler_value_and_gradient!(reused, similar(u), u)
+    @test isfinite(changed_value) && all(isfinite, changed_gradient)
+    @test changed_value ≈ value rtol = 1e-12
+    @test changed_gradient ≈ gradient rtol = 1e-12 atol = 1e-12
+    changed_pointwise = Base.invokelatest(prepare_query(built, rebound, :pointwise), u).y
+    @test length.(changed_pointwise) == collect(sizes[1:3])
+    @test all(changed_pointwise .≈ pointwise)
+    @test isequal(changed_tail, changed_saved)
+    @test isequal(selected, saved)
     # refused: data read per index must broadcast with each index's response
     # array, as Julia requires (DimensionMismatch)
     @test_throws "`x` does not broadcast" bindwith(
         program(:(eachindex(t)), :(y[i] .~ Normal.(x[i], sigma))),
         merge(data, Dict(:x => t)))
+end
+
+@testset "selected scalar cells broadcast over shared vectors" begin
+    ast = quote
+        a ~ Normal(0, 1)
+        @plate for i in lo:hi
+            y[i] .~ Normal.(a .+ shared, s)
+        end
+    end
+    data = (; lo = 1, hi = 1, y = [0.1, 0.2], shared = [-0.3, 0.4, 0.8], s = 0.7)
+    plan = lower_rkppl(ast, data; conditioned = (:y,))
+    first_bound = bind_data(plan, data)
+    built = build_kernel(first_bound)
+    u = unconstrain(built.layout, (; a = 0.25))
+    programs = Expr[]
+    for inputs in (data, merge(data, (; hi = 2)),
+            merge(data, (; hi = 0)),
+            merge(data, (; shared = Float64[])),
+            merge(data, (; shared = collect(range(-0.4, 0.9; length = 7)))),
+            merge(data, (; y = [0.1, NaN, Inf, -Inf])))
+        saved = deepcopy(inputs)
+        bound = bind_data(plan, inputs)
+        pointwise(v) = [logpdf.(Normal.(only(v) .+ inputs.shared, inputs.s), inputs.y[i])
+            for i in inputs.lo:inputs.hi]
+        oracle(v) = logpdf(Normal(), only(v)) +
+            sum((sum(p; init = 0.0) for p in pointwise(v)); init = 0.0)
+        sampler = prepare_sampler(built, bound, u;
+            backend = AutoEnzyme(; mode = Enzyme.Reverse))
+        value, gradient = sampler_value_and_gradient!(sampler, similar(u), u)
+        @test value ≈ oracle(u)
+        @test gradient ≈ _cba_fd(oracle, u) rtol = 1e-5 atol = 1e-7
+        actual = Base.invokelatest(prepare_query(built, bound, :pointwise), u).y
+        expected = pointwise(u)
+        @test length(actual) == length(expected)
+        @test all(a ≈ b for (a, b) in zip(actual, expected))
+        @test bound.n_obs == length(inputs.lo:inputs.hi)
+        @test isequal(inputs, saved)
+        push!(programs, Base.remove_linenums!(kernel_expr(bound, built.layout)))
+    end
+    @test all(==(first(programs)), programs)
+
+    # The shared trial vector broadcasts independently in each scalar cell.
+    # Flattening first would compare two response values with six trials.
+    counts = quote
+        p ~ Beta(2, 3)
+        @plate for i in lo:hi
+            y[i] .~ Binomial.(trials, p)
+        end
+    end
+    inputs = (; lo = 1, hi = 2, y = [1, 2, 99], trials = [2, 3, 4])
+    bound = bind_data(lower_rkppl(counts, inputs; conditioned = (:y,)), inputs)
+    built_counts = build_kernel(bound)
+    v = unconstrain(built_counts.layout, (; p = 0.4))
+    expected = [logpdf.(Binomial.(inputs.trials, 0.4), inputs.y[i]) for i in 1:2]
+    actual = Base.invokelatest(prepare_query(built_counts, bound, :pointwise), v).y
+    @test length(actual) == 2
+    @test all(a ≈ b for (a, b) in zip(actual, expected))
+    @test Base.invokelatest(prepare_query(built_counts, bound, :likelihood), v) ≈ sum(sum, expected)
+
+    # A shared reduction reads its vector whole; that raw dependency's
+    # length does not create extra observations in any cell.
+    reduced = quote
+        a ~ Normal(0, 1)
+        @plate for i in lo:hi
+            y[i] .~ Normal.(a + sum(shared), s)
+        end
+    end
+    reduced_data = merge(data, (; hi = 2))
+    reduced_bound = bind_data(lower_rkppl(reduced, reduced_data;
+        conditioned = (:y,)), reduced_data)
+    reduced_build = build_kernel(reduced_bound)
+    reduced_u = unconstrain(reduced_build.layout, (; a = 0.25))
+    @test Base.invokelatest(prepare_query(reduced_build, reduced_bound, :likelihood), reduced_u) ≈
+        sum(logpdf.(Normal(0.25 + sum(data.shared), data.s), data.y))
+end
+
+@testset "fixed selected cell arguments keep their outer scope" begin
+    program(iterator, location) = quote
+        a ~ Normal(0, 1)
+        @plate for i in $iterator
+            y[i] .~ Normal.($location, exp(a))
+        end
+    end
+    data(n, k) = (; t = zeros(n),
+        x = [[0.1 * i + 0.2 * j for j in 1:k] for i in 1:n],
+        y = [[0.3 * i - 0.1 * j for j in 1:k] for i in 1:n])
+    seed = data(3, 2)
+    u = [0.2]
+    for iterator in (:(eachindex(t)), :(2:3))
+        ast = program(iterator, :(x[i] .+ 1))
+        plan = lower_rkppl(ast, keys(seed); conditioned = (:y,))
+        built = build_kernel(bind_data(plan, seed))
+        programs = Expr[]
+        for inputs in (seed, data(5, 4), data(3, 0))
+            saved = deepcopy(inputs)
+            bound = bind_data(plan, inputs)
+            rows = iterator == :(eachindex(t)) ? eachindex(inputs.t) : 2:3
+            pointwise(v) = [logpdf.(Normal.(inputs.x[i] .+ 1, exp(only(v))), inputs.y[i])
+                for i in rows]
+            oracle(v) = logpdf(Normal(), only(v)) +
+                sum((sum(p; init = 0.0) for p in pointwise(v)); init = 0.0)
+            sampler = prepare_sampler(built, bound, u;
+                backend = AutoEnzyme(; mode = Enzyme.Reverse))
+            value, gradient = sampler_value_and_gradient!(sampler, similar(u), u)
+            @test value ≈ oracle(u)
+            @test gradient ≈ _cba_fd(oracle, u) rtol = 1e-5 atol = 1e-7
+            actual = Base.invokelatest(prepare_query(built, bound, :pointwise), u).y
+            expected = pointwise(u)
+            @test length(actual) == length(expected)
+            @test all(a ≈ b for (a, b) in zip(actual, expected))
+            @test bound.n_obs == length(rows)
+            @test isequal(inputs, saved)
+            push!(programs, Base.remove_linenums!(kernel_expr(bound, built.layout)))
+        end
+        @test all(==(first(programs)), programs)
+    end
+
+    # A scalar response broadcasts against an empty fixed location without
+    # evaluating a density. The nonfinite responses are never observed.
+    empty = (; t = zeros(3), x = [Float64[] for _ in 1:3], y = [NaN, Inf, -Inf])
+    saved_empty = deepcopy(empty)
+    ast = program(:(eachindex(t)), :(x[i] .+ 1))
+    bound = bind_data(lower_rkppl(ast, keys(empty); conditioned = (:y,)), empty)
+    built = build_kernel(bound)
+    sampler = prepare_sampler(built, bound, u;
+        backend = AutoEnzyme(; mode = Enzyme.Reverse))
+    value, gradient = sampler_value_and_gradient!(sampler, similar(u), u)
+    native = [logpdf.(Normal.(empty.x[i] .+ 1, exp(only(u))), empty.y[i]) for i in eachindex(empty.t)]
+    @test all(isempty, native)
+    @test value ≈ logpdf(Normal(), only(u))
+    @test gradient ≈ -u
+    @test all(isempty, Base.invokelatest(prepare_query(built, bound, :pointwise), u).y)
+    @test bound.n_obs == 3
+    @test isequal(empty, saved_empty)
+
+    # Fixed argument materialization keeps the missing-observation guard:
+    # the negative input belongs to a missing cell and is never logged.
+    missing_data = (; t = zeros(3), x = [1.0, -1.0, 2.0],
+        y = Union{Missing,Float64}[0.1, missing, 0.7])
+    saved_missing = deepcopy(missing_data)
+    ast = program(:(eachindex(t)), :(log(x[i])))
+    bound = bind_data(lower_rkppl(ast, keys(missing_data); conditioned = (:y,)), missing_data)
+    built = build_kernel(bound)
+    expected = sum(logpdf(Normal(log(missing_data.x[i]), exp(only(u))), missing_data.y[i])
+        for i in (1, 3))
+    @test Base.invokelatest(prepare_query(built, bound, :likelihood), u) ≈ expected
+    @test isequal(missing_data, saved_missing)
+
+    # Evaluate a data-only shared reduction in its original scope. Its
+    # five inputs neither define the two inner entries nor the three cells.
+    reduced = merge(seed, (; shared = [0.1, -0.2, 0.4, 0.7, -0.3]))
+    saved_reduced = deepcopy(reduced)
+    ast = program(:(eachindex(t)), :(sum(shared)))
+    bound = bind_data(lower_rkppl(ast, keys(reduced); conditioned = (:y,)), reduced)
+    built = build_kernel(bound)
+    expected = sum(sum(logpdf.(Normal(sum(reduced.shared), exp(only(u))), yi)) for yi in reduced.y)
+    @test Base.invokelatest(prepare_query(built, bound, :likelihood), u) ≈ expected
+    @test isequal(reduced, saved_reduced)
 end
 
 @testset "observing arrays per index outside a dotted cell follows Julia" begin

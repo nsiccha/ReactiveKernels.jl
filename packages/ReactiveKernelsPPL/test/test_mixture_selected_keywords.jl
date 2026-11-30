@@ -1,0 +1,79 @@
+module TestMixtureSelectedKeywords
+
+using Test, ReactiveKernels, ReactiveKernelsPPL, Enzyme
+using ReactiveKernelsDistributionKernels.DistributionKernelSources: normal
+using DifferentiationInterface: AutoEnzyme
+import Distributions as D
+
+struct VectorKeywordLaw end
+@kernel keyword_score(value, mu; cfg=[0.0]) = begin
+    return normal(mu + sum(cfg), 1.0).logpdf(value)
+end
+ReactiveKernelsPPL.sampling_distribution_graph(::Type{VectorKeywordLaw}, args::Tuple) = keyword_score
+
+function model(keyword)
+    quote
+        a ~ Normal(0, 1)
+        @plate for i in 2:3
+            y[i] ~ MixtureModel.(vcat.(Normal.(a, 1),
+                VectorKeywordLaw.(a; cfg=$keyword)), Ref([0.5, 0.5]))
+        end
+    end
+end
+
+function check(built, plan, data, configuration)
+    saved = deepcopy(data)
+    bound = bind_data(plan, data)
+    point = [0.23]
+    points(u) = [D.logpdf(D.MixtureModel([D.Normal(only(u), 1),
+        D.Normal(only(u) + sum(configuration(data, i)), 1)], [0.5, 0.5]), data.y[i])
+        for i in 2:3]
+    oracle(u) = D.logpdf(D.Normal(), only(u)) + sum(points(u))
+    sampler = prepare_sampler(built, bound, point;
+        backend=AutoEnzyme(; mode=Enzyme.Reverse))
+    value, gradient = Base.invokelatest(sampler_value_and_gradient!, sampler, similar(point), point)
+    h = cbrt(eps(Float64))
+    @test value ≈ oracle(point) rtol=1e-10
+    @test only(gradient) ≈ (oracle(point .+ h) - oracle(point .- h)) / (2h) rtol=1e-5 atol=1e-7
+    actual = Base.invokelatest(prepare_query(built, bound, :pointwise), point)
+    @test keys(actual) == (:y,)
+    @test actual.y ≈ points(point)
+    @test isequal(data, saved)
+    return (; value, gradient)
+end
+
+@testset "selected mixtures keep shared keyword values whole" begin
+    for keyword in (:([1.0, 2.0, 4.0, 8.0]), :(copy(q)))
+        data = keyword == :(copy(q)) ?
+            (; y=[NaN, 14.8, 15.4, Inf], q=[1.0, 2.0, 4.0, 8.0]) :
+            (; y=[NaN, 14.8, 15.4, Inf])
+        plan = lower_rkppl(model(keyword), data; mod=@__MODULE__, conditioned=(:y,))
+        built = build_kernel(bind_data(plan, data))
+        configuration = keyword == :(copy(q)) ? ((d, i) -> d.q) :
+            ((d, i) -> [1.0, 2.0, 4.0, 8.0])
+        baseline = check(built, plan, data, configuration)
+        tail = merge(data, (; y=[Inf, 14.8, 15.4, NaN, -Inf]))
+        changed = check(built, plan, tail, configuration)
+        @test changed.value ≈ baseline.value
+        @test changed.gradient ≈ baseline.gradient
+        # Its own vector width is independent of the observation iterator.
+        keyword == :(copy(q)) && check(built, plan,
+            merge(data, (; q=[1.0, 2.0, 4.0, 8.0, 0.2, -0.4, 0.1])), configuration)
+    end
+end
+
+@testset "selected mixtures retain explicitly indexed keyword values" begin
+    data = (; y=[NaN, 1.1, 0.6, Inf], q=[[NaN], [0.2, 0.5], [0.3, -0.1, 0.4], [Inf]])
+    plan = lower_rkppl(model(:(q[i])), data; mod=@__MODULE__, conditioned=(:y,))
+    built = build_kernel(bind_data(plan, data))
+    configuration(d, i) = d.q[i]
+    baseline = check(built, plan, data, configuration)
+    tail = merge(data, (; q=[[Inf, NaN], [0.2, 0.5], [0.3, -0.1, 0.4], [NaN, Inf], [99.0]],
+        y=[Inf, 1.1, 0.6, NaN, -Inf]))
+    changed = check(built, plan, tail, configuration)
+    @test changed.value ≈ baseline.value
+    @test changed.gradient ≈ baseline.gradient
+    @test_throws ContractValidationError bind_data(plan, merge(data, (; q=[[0.0], [0.2, 0.5]])))
+end
+
+end

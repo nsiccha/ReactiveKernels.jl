@@ -49,6 +49,10 @@ _scan_fail(msg) = _sfail("@scan: " * msg)
 # expressions, so they may read lags, locals and the loop index; bounds stay
 # expressions too, and the layout requires them fixed across steps.
 function _scan_parse_dist(call, what)
+    # A scan state is one number at each index. Dots over numerical
+    # arguments have the same Julia value as the scalar constructor, but
+    # must not turn an array argument into an implicitly vectorized prior.
+    call = _cell_distribution_call(call, "@scan: $what"; one = true)
     p = _parse_prior(:_ppl_scan_draw, call, "@scan: $what", identity,
         _scan_bound, fam -> _scan_fail("$what: unknown distribution " *
             "`$(repr(fam))` (admitted: Normal, Cauchy, Exponential, Gamma, " *
@@ -133,8 +137,7 @@ function _parse_scan_setup(setups_ast)
             lhs.args[1] isa Symbol) && push!(carried, lhs.args[1])
     end
     for (k, s) in enumerate(setups_ast)
-        sampled = s isa Expr && s.head === :call && length(s.args) == 3 &&
-            s.args[1] === :~
+        sampled = s isa Expr && (_is_sample(s) || _is_broadcast_sample(s))
         assigned = s isa Expr && s.head === :(=) && length(s.args) == 2
         (sampled || assigned) || _scan_fail(
             "setup statement $(k) must be a seed fill `state[i] ~ Dist(…)` " *
@@ -220,7 +223,7 @@ function _parse_scan_for_head(forx, m)
 end
 
 function _parse_scan_step(s, states, loopvar, lo)
-    if s isa Expr && s.head === :call && length(s.args) == 3 && s.args[1] === :~
+    if s isa Expr && (_is_sample(s) || _is_broadcast_sample(s))
         lhs = s.args[2]
         target, indexed = _scan_step_lhs(lhs, states, loopvar, "`~`")
         fam, args, support = _scan_parse_dist(s.args[3], "step `$(_scan_lhs_show(lhs))`")

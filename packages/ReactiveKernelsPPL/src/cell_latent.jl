@@ -17,6 +17,38 @@ struct _CellLatentScope
     numbers::Set{Symbol}            # sampled model values holding numbers
 end
 
+# Validate the authored constructor before cell expansion changes its
+# arguments into columns. Only its distribution spine is syntax: all
+# other expressions are checked as complete results by the shared scalar
+# validator. A dotted spine keeps the cell's own broadcasting axes.
+function _cell_distribution_call(rhs, what; one = false, whole = rhs)
+    parts = _constructor_parts(rhs)
+    parts === nothing && return rhs
+    f = parts.head
+    (_scalar_sampling_constructor(rhs) || f in _VECTOR_PARAMETER_FAMILIES) || return rhs
+    if one || !parts.dotted
+        return _one_distribution_call(what, rhs,
+            whole, nothing; named = false)
+    end
+    args = Any[i == 1 && f in _DISTRIBUTION_WRAPPERS ?
+        _cell_distribution_call(a, what; whole) : a
+        for (i, a) in enumerate(parts.args)]
+    return Expr(:., f, Expr(:tuple, args...))
+end
+
+function _check_cell_distributions(st)
+    st isa Expr || return st
+    if _is_sample(st) || _is_broadcast_sample(st)
+        whole = st.args[3]
+        rhs = _shared_vector_constructor(whole; broadcast = _is_broadcast_sample(st))
+        return Expr(:call, st.args[1], st.args[2],
+            _cell_distribution_call(rhs, "cell $(st.args[2])";
+                one = _is_sample(st), whole))
+    end
+    st.head in (:quote, :inert) && return st
+    return Expr(st.head, map(_check_cell_distributions, st.args)...)
+end
+
 # Model-level `x ~ D(…)` with a scalar prior: a number wherever it is read.
 function _scalar_parameter_names(args)
     out = Set{Symbol}()
@@ -47,10 +79,11 @@ function _number_value_names(args, data::Set{Symbol})
                 Meta.isexpr(st.args[3], :for) && Meta.isexpr(st.args[3].args[1], :(=), 2)
             ivar = st.args[3].args[1].args[1]
             for c in st.args[3].args[2].args
-                Meta.isexpr(c, :call, 3) && c.args[1] === :~ &&
+                Meta.isexpr(c, :call, 3) && c.args[1] in (:~, :.~) &&
                     Meta.isexpr(c.args[2], :ref) && length(c.args[2].args) >= 2 &&
                     c.args[2].args[2] === ivar || continue
                 rhs = c.args[3]
+                _cell_row_lhs(c.args[2], ivar) && (add!(c.args[2].args[1]); continue)
                 (length(c.args[2].args) == 2 ? _scalar_prior_object(rhs) :
                     Meta.isexpr(rhs, :call) && rhs.args[1] in (:MvNormal, :MvNormalCholesky)) ||
                     continue
@@ -60,7 +93,7 @@ function _number_value_names(args, data::Set{Symbol})
                 Meta.isexpr(st.args[end], :block)
             for c in st.args[end].args
                 lhs = Meta.isexpr(c, :(=), 2) ? c.args[1] :
-                    Meta.isexpr(c, :call, 3) && c.args[1] === :~ ? c.args[2] : nothing
+                    Meta.isexpr(c, :call, 3) && c.args[1] in (:~, :.~) ? c.args[2] : nothing
                 Meta.isexpr(lhs, :ref) && add!(lhs.args[1])
             end
         end
@@ -80,17 +113,45 @@ _declared_value_name(lhs) = nothing
 _cell_sized_lhs(lhs) = Meta.isexpr(lhs, :ref) && length(lhs.args) in (2, 3) &&
     all(_is_literal_range, lhs.args[2:end])
 
+_cell_row_lhs(lhs, ivar) = Meta.isexpr(lhs, :ref) && length(lhs.args) >= 3 &&
+    lhs.args[1] isa Symbol && lhs.args[2] === ivar &&
+    all(_is_literal_range, lhs.args[3:end])
+
+# A declared array local belongs to each iteration, just like a local
+# assignment. Give it an indexed binding before the ordinary cell-array
+# pass packs its runtime shape. This is the same representation used by a
+# sized declaration inside a submodel called in a plate.
+function _scope_sized_cell_latents(st, taken, data)
+    loop = st.args[3]
+    Meta.isexpr(loop, :for) && Meta.isexpr(loop.args[1], :(=), 2) &&
+        Meta.isexpr(loop.args[2], :block) || return st
+    ivar = loop.args[1].args[1]
+    ivar isa Symbol || return st
+    body = loop.args[2]
+    for c in loop.args[2].args
+        c isa Expr && _is_broadcast_sample(c) &&
+            _cell_sized_lhs(c.args[2]) && c.args[2].args[1] isa Symbol &&
+            c.args[2].args[1] ∉ data || continue
+        name = c.args[2].args[1]
+        cellname = _cell_scan_fresh!(taken, Symbol(:_rkppl_cell_, name))
+        body = _hsubst(body, Dict(name => Expr(:ref, cellname, ivar)))
+    end
+    return Expr(st.head, st.args[1:2]...,
+        Expr(:for, loop.args[1], body))
+end
+
 function _is_cell_array_latent(c, ivar::Symbol, data::Set{Symbol})
     Meta.isexpr(c, :call, 3) && c.args[1] === :.~ && _is_cell_latent_object(c.args[3]) ||
         return false
     lhs = c.args[2]
+    _cell_row_lhs(lhs, ivar) && return lhs.args[1] ∉ data
     cell = _cell_sized_lhs(lhs) ? lhs.args[1] : lhs
     return Meta.isexpr(cell, :ref, 2) && cell.args[1] isa Symbol &&
         cell.args[2] === ivar && !(cell.args[1] in data)
 end
 
-_is_cell_latent_object(ex) = _is_dotted_call(ex) && ex.args[1] isa Symbol &&
-    _cell_object_call(ex.args[1])
+_is_cell_latent_object(ex) = _scalar_prior_object(ex) ||
+    _is_dotted_call(ex) && ex.args[1] isa Symbol && _cell_object_call(ex.args[1])
 
 # Visit the value arguments of a prior. A bounded prior's first argument
 # is itself a distribution. An undotted base constructs one law per cell:
@@ -141,6 +202,8 @@ const _CELL_SCALAR_CALLS = (:+, :-, :*, :/, :^, :exp, :log, :log1p, :expm1,
 
 function _cell_latent_shape(ex, cx::_CellShapes, active::Set{Symbol} = Set{Symbol}())
     ex isa Number && return :scalar
+    Meta.isexpr(ex, :call) &&
+        ex.args[1] === GlobalRef(@__MODULE__, :_one_distribution_argument) && return :scalar
     ex isa Union{Symbol,Expr} || return (nothing, "it is not a value")
     _cell_reads_only_data(ex, cx) &&
         return Expr(:call, GlobalRef(Base, :axes), ex)
@@ -347,9 +410,20 @@ function _expand_cell_array_latents(st, taken, scope::_CellLatentScope)
         end
         _is_cell_array_latent(c, ivar, scope.data) || (push!(cells, c); continue)
         lhs = c.args[2]
-        sized = _cell_sized_lhs(lhs)
-        cell = sized ? lhs.args[1] : lhs
+        row = _cell_row_lhs(lhs, ivar)
+        sized = row || _cell_sized_lhs(lhs)
+        cell = row ? Expr(:ref, lhs.args[1], ivar) : sized ? lhs.args[1] : lhs
         name = cell.args[1]
+        declared_axes = row ? lhs.args[3:end] : sized ? lhs.args[2:end] : Any[]
+        if row
+            for (localname, value) in Iterators.reverse(cx.locals)
+                declared_axes = [_hsubst(a, Dict(localname => value)) for a in declared_axes]
+            end
+            any(a -> _expr_has_sym(a, ivar), declared_axes) &&
+                _sfail("rectangular array `$name`: row axes depending on the plate " *
+                    "index are not supported yet; `$name[$ivar][1:n]` declares " *
+                    "separate arrays with per-cell shapes")
+        end
         shapes = Any[]
         _map_cell_prior_args(c.args[3]) do leaf, shared
             shared && return leaf
@@ -368,12 +442,12 @@ function _expand_cell_array_latents(st, taken, scope::_CellLatentScope)
             continue
         end
         prefix = Symbol(:_rkppl_latent_, name)
-        site, dims = fresh(prefix), fresh(Symbol(prefix, :_dims))
+        site, dims = row ? name : fresh(prefix), fresh(Symbol(prefix, :_dims))
         offsets, count = fresh(Symbol(prefix, :_offsets)), fresh(Symbol(prefix, :_size))
         blocks = fresh(Symbol(prefix, :_blocks))
         celldims = if sized
             Expr(:tuple, (Expr(:call, GlobalRef(@__MODULE__, :_ppl_cell_extent),
-                _array_axis(name, axis, scope.data)) for axis in lhs.args[2:end])...)
+                _array_axis(name, axis, scope.data)) for axis in declared_axes)...)
         else
             Expr(:call, GlobalRef(@__MODULE__, :_ppl_cell_latent_dims),
                 _cell_broadcast_shape(shapes))
@@ -382,7 +456,7 @@ function _expand_cell_array_latents(st, taken, scope::_CellLatentScope)
         push!(prelude, Expr(:(=), dimscells, column(celldims)))
         table = Expr(:call, GlobalRef(@__MODULE__, :_ppl_cell_latent_shapes),
             QuoteNode(name), dimscells)
-        sized && push!(table.args, length(lhs.args) - 1)
+        sized && push!(table.args, length(declared_axes))
         push!(prelude, Expr(:(=), dims, table))
         push!(prelude, Expr(:(=), offsets,
             Expr(:call, GlobalRef(@__MODULE__, :_ppl_cell_latent_offsets), dims)))
@@ -396,7 +470,8 @@ function _expand_cell_array_latents(st, taken, scope::_CellLatentScope)
         object = _map_cell_prior_args(c.args[3]) do leaf, shared
             k += 1
             if !_expr_has_sym(leaf, ivar) && !any(l -> _expr_has_sym(leaf, first(l)), cx.locals) &&
-                    _cell_latent_shape(leaf, cx) === :scalar
+                    _cell_latent_shape(leaf, cx) === :scalar &&
+                    !_retained_cell_expr(leaf, ivar, Set{Symbol}())
                 return leaf
             end
             entries = fresh(Symbol(prefix, :_arg, k, :_cells))
@@ -408,7 +483,34 @@ function _expand_cell_array_latents(st, taken, scope::_CellLatentScope)
             push!(prelude, Expr(:(=), entries, column(values)))
             push!(prelude, Expr(:(=), flat, Expr(:call,
                 GlobalRef(@__MODULE__, :_ppl_cell_latent_flatten), entries)))
+            if row
+                # The existing cell packing is row-major; Julia's declared
+                # array has its iteration axis first. Reshape and permute
+                # those runtime dimensions without repeating the body.
+                extents = [_array_axis(name, axis, scope.data) for axis in declared_axes]
+                nrows = Expr(:call, GlobalRef(Base, :length), indices)
+                shape = Expr(:tuple, extents..., nrows)
+                order = Expr(:tuple, length(extents) + 1, (1:length(extents))...)
+                return Expr(:call, GlobalRef(Base, :permutedims),
+                    Expr(:call, GlobalRef(Base, :reshape), flat, shape), order)
+            end
             return flat
+        end
+        # The flattened arguments now contain one validated constructor
+        # argument per draw. Broadcast the generated constructor over those
+        # entries, independently of the author's outer-cell spelling.
+        object = first(_dotify_cell(object, ivar, Set{Symbol}(), true))
+        if row
+            nrows = Expr(:call, GlobalRef(Base, :length), dims)
+            push!(prelude, Expr(:call, :.~, Expr(:ref, site,
+                Expr(:call, :(:), 1, nrows), declared_axes...), object))
+            # Keep reads of the declared matrix as Julia indexing. This
+            # local also gives an otherwise declaration-only cell a body;
+            # unused reads are removed by the ordinary dependency planner.
+            localrow = fresh(Symbol(prefix, :_row))
+            push!(cells, Expr(:(=), localrow,
+                Expr(:ref, name, ivar, (:(:) for _ in declared_axes)...)))
+            continue
         end
         push!(prelude, Expr(:call, :.~, Expr(:ref, site, Expr(:call, :(:), 1, count)), object))
         pos = fresh(Symbol(prefix, :_cell))

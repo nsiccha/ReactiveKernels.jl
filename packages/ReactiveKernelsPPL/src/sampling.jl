@@ -365,6 +365,9 @@ _external_authored_arguments(args) = _external_call(args) ? args.rhs.args[2:end]
 _external_arguments(args) = filter(a->!Meta.isexpr(a, :parameters), _external_authored_arguments(args))
 _external_keywords(args) = Any[k for a in _external_authored_arguments(args)
     if Meta.isexpr(a, :parameters) for k in a.args]
+# Lowering marker: a mixture keyword explicitly indexed by its enclosing
+# plate. It is removed into argument metadata before emitting numerical code.
+_ppl_keyword_row(value) = value
 _external_constructor(args) = _external_call(args) ? args.rhs.args[1] : args.rhs
 _sampling_rhs_broadcast(rhs::Union{AbstractArray,Tuple,Ref}) = rhs
 _sampling_rhs_broadcast(rhs) = Ref(rhs)
@@ -586,9 +589,10 @@ function _external_host_kwargs(layout, e, values)
 end
 function _external_cell_keywords!(inputs, args)
     keywords = Any[]
-    for keyword in _external_keywords(args)
+    for (index, keyword) in enumerate(_external_keywords(args))
         value = keyword.args[end]
-        push!(inputs, Expr(:call, GlobalRef(Base, :Ref), value))
+        push!(inputs, index in get(args, :keyword_rows, ()) ? value :
+            Expr(:call, GlobalRef(Base, :Ref), value))
         push!(keywords, Expr(keyword.head, keyword.args[1:end-1]..., _dovar(length(inputs))))
     end
     return keywords

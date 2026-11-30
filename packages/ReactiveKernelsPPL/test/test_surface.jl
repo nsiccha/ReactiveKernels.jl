@@ -921,13 +921,21 @@ end
         zi ~ Beta(1.0, 1.0)
         s .~ ZeroInflatedBinomial.(3, 0.5, zi)
     end, Ds; conditioned = Ds)).responses)
-    # An unbracketed head names the broadcast fix.
-    # refused: undotted ZeroInflatedBinomial head over per-obs args (P3)
-    @test_throws SurfaceLoweringError lower_rkppl(quote
+    # An undotted head with number arguments is one distribution for every
+    # element, the dotted statement's plan.
+    zib(law) = lower_rkppl(:(begin
         p ~ Beta(1.0, 1.0)
         zi ~ Beta(1.0, 1.0)
+        s .~ $law
+    end), Ds; conditioned = Ds)
+    @test repr(zib(:(ZeroInflatedBinomial(3, p, zi))).responses) ==
+        repr(zib(:(ZeroInflatedBinomial.(3, p, zi))).responses)
+    # refused: an undotted head is one distribution, with number arguments (P3)
+    @test_throws SurfaceLoweringError lower_rkppl(quote
+        zi ~ Beta(1.0, 1.0)
+        p = logistic.(x)
         s .~ ZeroInflatedBinomial(3, p, zi)
-    end, Ds; conditioned = Ds)
+    end, (:s, :x); conditioned = Ds)
 end
 
 # Inverse-Gaussian scalar log-density (Distributions.jl oracle; SB
@@ -3202,9 +3210,10 @@ end
             mu = a .+ b .* x
             y .~ BernoulliLogit.(mu; foo = 1)
         end, Dn; conditioned = Dn)))
-    # An unbracketed fused head names the broadcast fix.
-    # refused: fused constructor arity/keyword signature (P3)
-    @test occursin("broadcast the object",
+    # An undotted fused head is one distribution: over a vector argument it
+    # names the dotted head.
+    # refused: an undotted head is one distribution, with number arguments (P3)
+    @test occursin("BernoulliLogit.(mu)",
         _fused_errmsg(() -> lower_rkppl(quote
             mu = a .+ b .* x
             y .~ BernoulliLogit(mu)
@@ -3335,13 +3344,13 @@ end
     end
     # Literal range rides the plan and values identically end to end.
     lit = lower_rkppl(_ranged_ast(:(y[1:6])), (:y, :x); conditioned = (:y, :x))
-    @test lit.responses[1].range == 1:6
+    @test repr(lit.responses[1].range) == repr(:(y[1:6]))
     u = [0.5, -0.25, 0.1]
     @test _query(build_kernel(bind_data(lit, cols)).spec,
         bind_data(lit, cols), :posterior, u) ==
         _query(build_kernel(bind_data(bare, cols)).spec,
             bind_data(bare, cols), :posterior, u)
-    # Mismatched literal range fails at bind, naming both lengths.
+    # A selected response must broadcast with the authored RHS operands.
     badn = lower_rkppl(_ranged_ast(:(y[1:5])), (:y, :x); conditioned = (:y, :x))
     err = try
         bind_data(badn, cols)
@@ -3349,11 +3358,11 @@ end
     catch e
         e
     end
-    # refused: the explicit range disagrees with the bound response length (index dimensions, P3).
-    @test err isa ContractValidationError && occursin("6 rows", err.message)
-    # Each statement is a Julia error beside the six-row `mu`. A top-level
-    # literal range covers its whole response (the IR contract); a `@plate`
-    # loop selects a partial range instead ("surface plate").
+    # refused: five selected values cannot broadcast with the six-row mean.
+    @test err isa ContractValidationError && occursin("column length 6", err.message) &&
+        occursin("5 rows", err.message)
+    # Each statement is a Julia error beside the six-row `mu`. Top-level
+    # selection retains the authored RHS, including that whole mean vector.
     for (lhs, err) in (
             (:(y[2:6]), ContractValidationError),  # 5 vs 6 cells: DimensionMismatch
             (:(y[0:6]), ContractValidationError),  # y[0]: BoundsError
@@ -3363,7 +3372,8 @@ end
             (:(y[axes(y)]), SurfaceLoweringError), # tuple index: ArgumentError
             (:(y[i]), SurfaceLoweringError))       # i: UndefVarError
         # refused: Julia rejects the statement with these operands (P3).
-        @test_throws err lower_rkppl(_ranged_ast(lhs), (:y, :x); conditioned = (:y, :x))
+        @test_throws err bind_data(lower_rkppl(_ranged_ast(lhs), (:y, :x);
+            conditioned = (:y, :x)), cols)
     end
     # One scalar cell broadcast against six distributions is valid Julia
     # (six observations of `y[3]`); top-level scalar cells do not lower yet
@@ -3393,7 +3403,7 @@ end
     @test err isa SurfaceLoweringError &&
         occursin("defined twice", err.message) &&
         occursin("first at line 11", err.message)
-    # Hand-built off-start ranges fail structural validation, not lowering.
+    # Hand-built ranges use the same authored selection as surface syntax.
     off = let p = bare
         rs = [LikelihoodSpec(r.family, r.link, r.response, r.predictor,
                 r.scale, r.weights, r.evidence, r.label, 2:6)
@@ -3401,8 +3411,10 @@ end
         StructuralPlan(rs, p.predictors, p.population_priors, p.parameters,
             p.assignments, p.columns, p.n_obs; derived = p.derived)
     end
-    # refused: response range must start at 1 (IR contract)
-    @test_throws ContractValidationError validate_structure(off)
+    @test validate_structure(off) === nothing
+    @test repr(only(off.responses).range) == repr(:(y[2:6]))
+    # The unchanged six-row mean still cannot broadcast with five entries.
+    @test_throws ContractValidationError bind_data(off, cols)
 end
 
 # Slice B: `@plate for i in R` desugar — observations + deterministic
@@ -3425,8 +3437,8 @@ _plate_gauss(R) = Expr(:block,
         @test _surface_bound_density_equal(lower_rkppl(_plate_gauss(R), (:y, :x); conditioned = (:y, :x)), bare, cols, [0.5, -0.25, 0.1])
     end
     # A literal-range plate selects its authored cells, like `eachindex` /
-    # `axes`: the response keeps the explicit index `y[1:N]`. The top-level
-    # `y[1:N] .~` broadcast instead checks that the range covers `y`.
+    # `axes`: the response keeps the explicit index `y[1:N]`. A top-level
+    # `y[1:N] .~` selects its response while keeping its RHS operands whole.
     lit = lower_rkppl(_plate_gauss(:(1:6)), (:y, :x); conditioned = (:y, :x))
     @test repr(lit.responses[1].range) == repr(:(y[1:6]))
     @test :y in lit.indexed_observations
@@ -3434,20 +3446,35 @@ _plate_gauss(R) = Expr(:block,
             :(a ~ Normal(0, 1)), :(b ~ Normal(0, 2)), :(s ~ Exponential(1)),
             :(mu = a .+ b .* x),
             Expr(:call, :.~, :(y[1:6]), :(Normal.(mu, s)))), (:y, :x); conditioned = (:y, :x))
-    @test ranged.responses[1].range == 1:6
+    @test repr(ranged.responses[1].range) == repr(:(y[1:6]))
     @test _surface_bound_density_equal(lit, ranged, cols, [0.5, -0.25, 0.1])
-    # PROVISIONAL user decision `1uhcm3b`: authored subsets are refused,
-    # including when every omitted response entry is missing.
+    # USER decision 1stmpbw: the authored loop observes only its entries,
+    # whether unselected entries are present or missing.
     masked(rows) = merge(cols, Dict(:y => Union{Missing,Float64}[
         i in rows ? cols[:y][i] : missing for i in eachindex(cols[:y])]))
-    # refused: `1:4` is a partial observation (`1uhcm3b`, provisional).
-    @test_throws ContractValidationError bind_data(lower_rkppl(
-        _plate_gauss(:(1:4)), (:y, :x); conditioned = (:y, :x)), cols)
-    # Literal iteration does not authorize partial observation.
     for (R, rows) in ((:(1:4), 1:4), (:(2:6), 2:6), (:(3:3), 3:3), (:(1:0), 1:0), (:(5:4), 5:4))
         plan = lower_rkppl(_plate_gauss(R), (:y, :x); conditioned = (:y, :x))
         @test repr(plan.responses[1].range) == repr(:(y[$(first(rows)):$(last(rows))]))
-        @test_throws ContractValidationError bind_data(plan, masked(rows))
+        for data in (cols, masked(rows))
+            saved = deepcopy(data)
+            bound = bind_data(plan, data)
+            built = build_kernel(bound)
+            u = [0.5, -0.25, 0.1]
+            th = constrain(built.layout, u)
+            expected = [logpdf(Normal(th.a + th.b * cols[:x][i], th.s),
+                cols[:y][i]) for i in rows]
+            @test Base.invokelatest(prepare_query(built, bound, :likelihood), u) ≈
+                sum(expected; init = 0.0)
+            @test Base.invokelatest(prepare_query(built, bound, :pointwise), u).y ≈ expected
+            changed = deepcopy(data)
+            for i in eachindex(changed[:y])
+                i in rows || (changed[:y][i] = 41.0)
+            end
+            rebound = bind_data(plan, changed)
+            @test Base.invokelatest(prepare_query(built, rebound, :likelihood), u) ≈
+                sum(expected; init = 0.0)
+            @test isequal(data, saved)
+        end
     end
     # refused: the loop reads `y[7]` or `y[0]` outside the six bound rows
     # (standing @rkppl language principle 3: Julia indexing safety).

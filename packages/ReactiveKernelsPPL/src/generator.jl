@@ -2206,17 +2206,18 @@ function _likelihood_statements(plan::StructuralPlan, layout; gathers,
     uncovered_latents = Symbol[]
     for r in plan.responses
         _whole_response_range(plan, r) && (r = _with(r; range = nothing))
-        # A plate loop covers its whole response, so a cell-broadcast
-        # response observes every entry of each index's array.
+        # A cell-broadcast response observes every entry within each
+        # selected index's array.
         rs = _cell_broadcast_response(plan, r) ?
             _cell_broadcast_stmts(r, plan,
                 _response_likelihood_stmts(_with(r; range = nothing), plan), upstream) :
             _response_likelihood_stmts(r, plan)
         append!(stmts, rs)
         args = _observation_arguments(r, plan, rs)
-        args === nothing || push!(arguments, r.response => args)
+        public_name = _observation_name(plan, r.response)
+        args === nothing || push!(arguments, public_name => args)
         law = _law_entry(r, plan, rs)
-        law === nothing || push!(laws, r.response => law)
+        law === nothing || push!(laws, public_name => law)
         _membership_entry!(latents, uncovered_latents, r, rs)
         push!(terms, _lik_name(r.label))
         pw = _pw_name(r.label)
@@ -2224,7 +2225,7 @@ function _likelihood_statements(plan::StructuralPlan, layout; gathers,
             pointstmts, pw = _ordinal_pointwise_stmts(r, plan)
             append!(stmts, pointstmts)
         end
-        push!(points, r.response => pw)
+        push!(points, public_name => pw)
     end
     for p in plan.external_observations
         observation = get(p.args, :observation, p.name)
@@ -2240,7 +2241,7 @@ function _likelihood_statements(plan::StructuralPlan, layout; gathers,
         _hidden_state_entry!(stmts, latents, uncovered_latents, plan, p)
         push!(terms, Symbol(:_ppl_prior_, p.name))
         # An undotted observation is one whole-event density.
-        push!(points, p.name => Symbol(
+        push!(points, _observation_name(plan, p.name) => Symbol(
             p.args.broadcast ? :_ppl_pw_prior_ : :_ppl_prior_, p.name))
     end
     observed = _density_selection(plan, n -> n in plan.conditioned)
@@ -2371,7 +2372,7 @@ function _cell_broadcast_stmts(r::LikelihoodSpec, plan::StructuralPlan,
         "response $(r.label) observes one array per index, and its $(r.family) statements";
         arguments,
         argument_node = _observation_argument_node(r), pointstmts, pointvalue,
-        law = _law_name(r.label))
+        law = _law_name(r.label), selection = r)
 end
 
 # A caller-owned sampling RHS (`y[i] .~ LogDensity.(f, loc[i], s)`) in the
@@ -2392,7 +2393,8 @@ function _cell_broadcast_group(plan::StructuralPlan, response::Symbol, node::Sym
         pw::Symbol, stmts::Vector{Expr}, upstream::Vector{Expr},
         axisnodes::Vector{Symbol}, what::String; arguments = nothing,
         argument_node::Symbol = :_ppl_unused_observation_arguments,
-        pointstmts = Expr[], pointvalue = pw, law::Union{Nothing,Symbol} = nothing)
+        pointstmts = Expr[], pointvalue = pw, law::Union{Nothing,Symbol} = nothing,
+        selection::Union{Nothing,LikelihoodSpec} = nothing)
     k = findall(st -> Meta.isexpr(st, :(=), 2) && st.args[1] == :($node::Float64), stmts)
     (length(k) == 1 && stmts[only(k)].args[2] == :(sum($pw))) ||
         throw(ContractValidationError("[generator] $what have no summed " *
@@ -2470,6 +2472,25 @@ function _cell_broadcast_group(plan::StructuralPlan, response::Symbol, node::Sym
     # The plate zips the per-index values; the cell reads every other input
     # whole by closing over it.
     lanes = Symbol[v for v in inputs if v in pergroup]
+    # Select the outer cells at runtime before their inner broadcasts.
+    # The dependency classification above distinguishes per-index operands
+    # from shared whole arrays. A producer already computed on these rows
+    # keeps its selected order instead of being indexed a second time.
+    selection_stmts = Expr[]
+    selected_lanes = Dict{Symbol,Symbol}()
+    if selection !== nothing && selection.range isa Expr
+        idx = Symbol(:_ppl_range_indices_, selection.label)
+        push!(selection_stmts, :($idx = collect($(_range_index_expr(selection)))))
+        for (i, value) in enumerate(lanes)
+            value !== response && _selected_cell_value(plan, selection, value) && continue
+            selected = Symbol(:_ppl_range_group_, selection.label, :_, i)
+            expr = value === response ?
+                Expr(:ref, value, idx, selection.range.args[3:end]...) :
+                Expr(:call, GlobalRef(@__MODULE__, :_ppl_range_values), value, idx)
+            push!(selection_stmts, Expr(:(=), selected, expr))
+            selected_lanes[value] = selected
+        end
+    end
     aliases = Dict{Symbol,Symbol}(v => Symbol(:_ppl_group_, v) for v in lanes)
     group = Symbol(pw, :_group)
     aliases[pw] = group
@@ -2493,16 +2514,17 @@ function _cell_broadcast_group(plan::StructuralPlan, response::Symbol, node::Sym
         _nested_array_entries(plan.columns[response])
     function groupplate_on(sub, statements, result...; total=false)
         params = [aliases[v] for v in sub]
+        values = [get(selected_lanes, v, v) for v in sub]
         cellbody = Any[deepcopy(statements)..., result...]
-        nested || return plate_expr(sub, params, cellbody...)
+        nested || return plate_expr(values, params, cellbody...)
         outer = [Symbol(p, :_outer) for p in params]
         subject_values = plate_expr(outer, params, cellbody...)
-        values = Symbol(pw, :_subjects)
+        subjects = Symbol(pw, :_subjects)
         if total
-            return plate_expr(sub, outer, :($values = $subject_values),
-                :(_ppl_endpoint_total::Float64 = sum($values)), :_ppl_endpoint_total)
+            return plate_expr(values, outer, :($subjects = $subject_values),
+                :(_ppl_endpoint_total::Float64 = sum($subjects)), :_ppl_endpoint_total)
         end
-        return plate_expr(sub, outer, :($values = $subject_values), values)
+        return plate_expr(values, outer, :($subjects = $subject_values), subjects)
     end
     groupplate(statements, result...; total=false) =
         groupplate_on(lanes, statements, result...; total)
@@ -2567,7 +2589,7 @@ function _cell_broadcast_group(plan::StructuralPlan, response::Symbol, node::Sym
         end
         push!(result, :($argument_node = $(_observation_tuple(arguments))))
     end
-    return result
+    return Expr[selection_stmts..., result...]
 end
 
 # The ordinary statements declare array types for values on the response's
@@ -2761,7 +2783,8 @@ function _indexed_row_operands(r, plan)
     end
     for slot in (r.scale, r.nu, r.zi, r.discrimination, r.weights, r.trials,
             r.evidence.lower, r.evidence.upper, r.threshold_columns...,
-            r.count_columns..., r.extra_responses...)
+            r.count_columns..., r.extra_responses..., r.mixture_locs...,
+            r.mixture_scales..., r.mixture_trials...)
         if slot isa ScalePredictorRef
             push!(rows, slot.predictor)
         elseif slot isa Symbol
@@ -2770,6 +2793,19 @@ function _indexed_row_operands(r, plan)
     end
     r.thresholds isa ThresholdRows && push!(rows, r.thresholds.name)
     r.mixture_weights isa MixtureWeightRows && push!(rows, r.mixture_weights.name)
+    # Each component reads its own argument columns at the authored index.
+    # Graph components have already lowered those values to named ports;
+    # their constructor/keyword names and shared mixing weights stay whole.
+    for component in r.mixture_components
+        for argument in _external_arguments(component.args)
+            argument isa Symbol && push!(rows, argument)
+        end
+        for (index, keyword) in enumerate(_external_keywords(component.args))
+            index in get(component.args, :keyword_rows, ()) || continue
+            value = last(keyword.args)
+            value isa Symbol && push!(rows, value)
+        end
+    end
     return rows
 end
 

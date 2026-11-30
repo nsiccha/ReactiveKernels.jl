@@ -78,6 +78,27 @@ _author_names(msg::AbstractString) = replace(String(msg),
 _is_bound_value_call(ex) = ex isa Expr && ex.head === :call &&
     length(ex.args) == 2 && ex.args[1] in
         (GlobalRef(@__MODULE__, :_bound_value), GlobalRef(@__MODULE__, :_bound_array_value))
+
+# ── One distribution, number arguments ─────────────────────────────────
+# Under `.~` an undotted constructor is one distribution, as in Julia, and
+# every element is drawn from or observed under it (`x[1:n] .~ Normal(m, s)`,
+# `y .~ Normal(m, s)`); its arguments are numbers. Lowering refuses an
+# argument it shapes as an array and records the data an argument reads
+# (`StructuralPlan.number_arguments`), which every binding checks. An
+# argument holding a value only Julia shapes (a module call's result) reads
+# through this call instead, where the graph computes it: a number passes
+# unchanged and anything else raises `refusal`, the message lowering wrote
+# for the statement, which names the dotted constructor.
+_one_distribution_argument(x::Number, refusal::Symbol) = x
+@noinline _one_distribution_argument(x, refusal::Symbol) = throw(
+    ContractValidationError(string(refusal, " (it is ", summary(x), ")")))
+# Julia's truncation/censoring endpoints may be `nothing`. Keep that value
+# when evaluating the authored constructor; internal support metadata uses
+# the corresponding open endpoint instead.
+_one_distribution_keyword_bound(x, refusal::Symbol) =
+    x === nothing ? nothing : _one_distribution_argument(x, refusal)
+_open_distribution_bound(x, side::Symbol) =
+    x === nothing ? (side === :lower ? -Inf : Inf) : x
 _is_bound_array_value_call(ex) = ex isa Expr && ex.head === :call &&
     length(ex.args) == 2 && ex.args[1] == GlobalRef(@__MODULE__, :_bound_array_value)
 
@@ -333,8 +354,8 @@ closed emitter-side. `trials` is the Binomial/BetaBinomial2 trial count
 (Int column or Int literal), `nothing` otherwise. `range` carries a literal
 `y[1:N]` range, or the indexed response expression for `eachindex`, `axes`
 and `:` selections, including positive literal trailing indices.
-`nothing` means the whole column. Literal one-dimensional ranges retain
-their full-cover check; indexed expressions select the stated response cells.
+`nothing` means the whole column. Authored ranges and indexed expressions
+select exactly the stated response cells, including an empty selection.
 An explicit indexed observation loop also selects its row operands before
 evaluating the retained cell; a top-level slice uses ordinary broadcasting.
 
@@ -1148,6 +1169,10 @@ index under that name.
 cell latent with a caller-owned joint geometry (`c[i] ~ F(…)`) to its
 `CellGeometry`; draws show it as one
 constrained value per index under the authored name.
+`number_arguments` names the data an undotted constructor under `.~` reads
+as an argument (`x[1:n] .~ Normal(m, s)` with data `m`): the constructor is
+one distribution, so each binding requires a number there and raises the
+paired message, which names the dotted constructor, for an array.
 """
 struct StructuralPlan
     responses::Vector{LikelihoodSpec}
@@ -1189,9 +1214,58 @@ struct StructuralPlan
     # Dotted observations inside a second explicitly authored plate.
     nested_broadcasts::Set{Symbol}
     draw_source::Union{Nothing,_DrawSource}
+    # Data an undotted constructor reads as an argument => its refusal.
+    number_arguments::Vector{Pair{Symbol,String}}
+    # Internal selected response columns retain their authored public names.
+    observation_names::Dict{Symbol,Symbol}
+
+    # Every entry point, including the all-fields copy used by `_with`,
+    # sees complete response metadata before interpreting a range. A mi
+    # range filters packed Jobs and therefore keeps its distinct form.
+    function StructuralPlan(responses, predictors, population_priors, parameters,
+            assignments, derived, columns, n_obs, roles, levelmaps,
+            plate_parameters, scans, vector_parameters, matrices, array_parameters,
+            submodel_scopes, conditioned, indexed_observations, external_observations,
+            cell_broadcasts, named_values, factors, cell_priors, frozen, cell_latents,
+            cell_geometries, data_values, documentation, marginalized_integers,
+            nested_broadcasts, draw_source, number_arguments,
+            observation_names = Dict{Symbol,Symbol}())
+        return new(_canonical_response_ranges(responses), predictors,
+            population_priors, parameters, assignments, derived, columns, n_obs,
+            roles, levelmaps, plate_parameters, scans, vector_parameters, matrices,
+            array_parameters, submodel_scopes, conditioned, indexed_observations,
+            external_observations, cell_broadcasts, named_values, factors, cell_priors,
+            frozen, cell_latents, cell_geometries, data_values, documentation,
+            marginalized_integers, nested_broadcasts, draw_source, number_arguments,
+            observation_names)
+    end
+end
+
+_observation_name(plan::StructuralPlan, name::Symbol) =
+    get(plan.observation_names, name, name)
+
+function _canonical_response_ranges(responses)
+    values = convert(Vector{LikelihoodSpec}, responses)
+    selected(r) = r.mi_jobs === nothing && r.range isa UnitRange
+    any(selected, values) || return values
+    return LikelihoodSpec[selected(r) ? _with(r; range = Expr(:ref, r.response,
+        Expr(:call, :(:), first(r.range), last(r.range)))) : r for r in values]
 end
 
 # Full positional constructor used by existing programmatic plans.
+StructuralPlan(responses, predictors, population_priors, parameters, assignments,
+    derived, columns, n_obs, roles, levelmaps, plate_parameters, scans, vector_parameters,
+    matrices, array_parameters, submodel_scopes, conditioned, indexed_observations,
+    external_observations, cell_broadcasts, named_values, factors, cell_priors, frozen,
+    cell_latents, cell_geometries, data_values, documentation, marginalized_integers,
+    nested_broadcasts, draw_source::Union{Nothing,_DrawSource}) =
+    StructuralPlan(responses, predictors, population_priors,
+        parameters, assignments, derived, columns, n_obs, roles, levelmaps, plate_parameters,
+        scans, vector_parameters, matrices, array_parameters, submodel_scopes, conditioned,
+        indexed_observations, external_observations, cell_broadcasts, named_values, factors,
+        cell_priors, frozen, cell_latents, cell_geometries, data_values, documentation,
+        marginalized_integers, nested_broadcasts, draw_source, Pair{Symbol,String}[])
+
 StructuralPlan(responses, predictors, population_priors, parameters, assignments,
     derived, columns, n_obs, roles, levelmaps, plate_parameters, scans, vector_parameters,
     matrices, array_parameters, submodel_scopes, conditioned, indexed_observations,
@@ -1920,8 +1994,8 @@ end
 
 """Plan slots whose dimensions resolve from their authored inputs or uses.
 New slots must establish the same property before joining this list.
-`named_values`, `cell_priors`, `cell_latents` and `cell_geometries` only name
-existing nodes, so they have their dimensions.
+`named_values`, `cell_priors`, `cell_latents`, `cell_geometries` and
+`number_arguments` only name existing nodes, so they have their dimensions.
 Scalar density `factors` read their definitions and arguments, never an
 observation count, and contribute once irrespective of response axes."""
 const _MULTI_AXIS_SLOTS = (:responses, :predictors, :population_priors,
@@ -1931,7 +2005,8 @@ const _MULTI_AXIS_SLOTS = (:responses, :predictors, :population_priors,
     :matrices,
     :array_parameters, :indexed_observations, :external_observations,
     :cell_broadcasts, :named_values, :factors, :cell_priors, :frozen,
-    :cell_latents, :cell_geometries, :data_values, :draw_source, :documentation, :marginalized_integers, :nested_broadcasts)
+    :cell_latents, :cell_geometries, :data_values, :draw_source, :documentation, :marginalized_integers, :nested_broadcasts,
+    :number_arguments, :observation_names)
 
 # Observation-shaped values and their data dependencies. Parameters sized
 # by levels or coefficient width are shared values, so their priors do not
@@ -2214,14 +2289,13 @@ function _response_slot_column(plan, r, name, what;
 end
 
 # ── Observed selections ──────────────────────────────────────────────
-# Observation statements cover their whole response. Missing entries are
-# skipped automatically (PROVISIONAL user decision `1uhcm3b`, 2026-10-05),
-# never selected manually by shortening the authored observation domain.
+# A response slice, explicit loop or data-indexed gather observes precisely
+# its selected values. Missing entries among them are skipped automatically.
 # A selection is a response range (a plate's `y[2:6]` or `y[axes(y, 2)]`,
 # `y[i, 1]`, `y[eachindex(x)]`) or a statement's data-indexed left-hand
 # side (`y[rows] .~ …`, which `_indexed_observation_definitions` rewrites
 # into an observed gather). A definition the author wrote, such as a lag,
-# is ordinary data use, not a selection. Each observation covers its array.
+# is ordinary data use, not a selection.
 const _OBSERVED_GATHER_PREFIX = "_rkppl_observed_"
 _observed_mask_name(name::Symbol) = Symbol(:_rkppl_present_, name)
 
@@ -2260,10 +2334,6 @@ function _observed_selections(plan::StructuralPlan, columns::AbstractDict)
     return out
 end
 
-_entry_name(name, I::CartesianIndex) = "$name[$(join(Tuple(I), ", "))]"
-_entry_names(name, entries) = join((_entry_name(name, I) for I in first(entries, 3)), ", ") *
-    (length(entries) > 3 ? " and $(length(entries) - 3) more" : "")
-
 const _SHAPE_READS = (:axes, :eachindex, :size, :length)
 _is_shape_read(ex) = Meta.isexpr(ex, :call) && !isempty(ex.args) &&
     (ex.args[1] in _SHAPE_READS || (ex.args[1] isa GlobalRef &&
@@ -2287,8 +2357,8 @@ function _read_only_by_selection(plan::StructuralPlan, name::Symbol)
             found = true
         elseif x isa VectorAssignmentSpec &&
                 startswith(string(x.name), _OBSERVED_GATHER_PREFIX)
-            # The observation gather has already been checked for full
-            # coverage. It carries the same owned values and presence mask.
+            # The observation gather selects owned response values and
+            # their presence mask; it is not a separate model-value read.
             return nothing
         elseif _is_shape_read(x) || _is_presence_read(x)
             return nothing
@@ -2309,7 +2379,8 @@ function _read_only_by_selection(plan::StructuralPlan, name::Symbol)
     end
     for f in fieldnames(StructuralPlan)
         f in (:columns, :roles, :n_obs, :submodel_scopes, :responses,
-            :indexed_observations, :cell_broadcasts, :frozen, :data_values, :draw_source, :documentation) && continue
+            :indexed_observations, :cell_broadcasts, :frozen, :data_values, :draw_source, :documentation,
+            :number_arguments, :observation_names) && continue
         visit(getfield(plan, f))
     end
     for r in plan.responses, f in fieldnames(LikelihoodSpec)
@@ -2318,24 +2389,6 @@ function _read_only_by_selection(plan::StructuralPlan, name::Symbol)
         visit(getfield(r, f))
     end
     return !found
-end
-
-# Explicit runtime ranges score exactly their authored indices. Rewritten
-# gather selections share the remaining check until their lowering migration.
-function _validate_observed_selections!(plan::StructuralPlan, columns::AbstractDict)
-    for s in _observed_selections(plan, columns)
-        s.kernel && continue
-        value = columns[s.array]
-        # Out-of-range selections fail with their statement's own message.
-        checkbounds(Bool, value, s.index...) || continue
-        mask = falses(size(value))
-        mask[s.index...] .= true
-        left = [I for I in CartesianIndices(value) if !mask[I]]
-        isempty(left) || _fail(s.label, "partial observation of $(s.array) leaves " *
-            "$(_entry_names(s.array, left)) outside the statement — observe the " *
-            "whole response; missing observations are skipped automatically")
-    end
-    return columns
 end
 
 # The element type of a response port whose values carry none (all missing,
@@ -3173,7 +3226,8 @@ function _uncached_label_only_columns(plan::StructuralPlan)
     end
     for f in fieldnames(StructuralPlan)
         f in (:columns, :roles, :n_obs, :submodel_scopes, :cell_broadcasts,
-            :frozen, :data_values, :draw_source, :documentation) && continue
+            :frozen, :data_values, :draw_source, :documentation,
+            :number_arguments, :observation_names) && continue
         visit(getfield(plan, f))
     end
     return setdiff!(labels, numeric)
@@ -6274,8 +6328,6 @@ function _validate_mixture_response(r::LikelihoodSpec, plan::StructuralPlan,
         _fail(r.label, "a mixture response carries no top-level scale " *
             "(scales ride the per-component mixture_scales)")
     _validate_evidence_structure(r, plan)
-    r.range === nothing ||
-        _fail(r.label, "mixture responses take no range (v1)")
     r.n_levels === nothing ||
         _fail(r.label,
             "a mixture response takes no n_levels (widths are structural)")
@@ -6586,19 +6638,11 @@ end
 
 function _validate_response_data(plan::StructuralPlan)
     for r in plan.responses
-        grouped = _cell_broadcast_response(plan, r)
-        checked = grouped && _group_thresholds(plan, r) ?
-            _with(r; thresholds = ThresholdRows(r.thresholds)) : r
-        grouped || (_validate_response_data(checked, plan); continue)
-        # The loop range indexes the cells, which hold the arrays; it covers
-        # them all (a partial observation is refused), so every entry the
-        # cells observe is checked, however many entries a cell holds.
-        r.range isa Expr && _selected_response_column(plan, r)
-        entries = _cell_broadcast_entries(plan, r)
-        if r.response in plan.nested_broadcasts && _cell_broadcast_response(entries, r)
-            entries = _cell_broadcast_entries(entries, r)
+        if _cell_broadcast_response(plan, r)
+            _validate_cell_broadcast_data(plan, r)
+        else
+            _validate_response_data(r, plan)
         end
-        _validate_response_data(_with(checked; range = nothing), entries)
     end
     return nothing
 end
@@ -6690,7 +6734,7 @@ function _computed_thresholds(plan, r::LikelihoodSpec)
     return !_reads_data_only(plan, name, _all_name_set(plan), Set{Symbol}())
 end
 _cell_broadcast_observation(plan::StructuralPlan, name::Symbol) =
-    haskey(plan.cell_broadcasts, name) && _holds_arrays(get(plan.columns, name, nothing))
+    haskey(plan.cell_broadcasts, name)
 
 # Observing one array per index otherwise broadcasts a univariate
 # distribution over arrays, which Julia refuses: it takes no array argument.
@@ -6706,62 +6750,131 @@ function _refuse_array_response(r::LikelihoodSpec, plan::StructuralPlan)
         "eachindex($y); $y[i] .~ D.(…); end`")
 end
 
-# Data validators check observation entries. A cell-broadcast response is
-# checked on the entries its cells observe: each data array the response
-# reads is broadcast against each index's response array, as the cell does
-# (an operand read per index supplies that index's value; any other is
-# shared by every index), and the results are concatenated.
-function _cell_broadcast_entries(plan::StructuralPlan, r::LikelihoodSpec)
+# Validate each selected outer cell with its own Julia broadcast operands.
+# Flattening the response and each operand separately loses scalar expansion:
+# two scalar cells beside a shared three-element trials vector are two valid
+# broadcasts, not a length-two response beside six flattened trials.
+function _validate_cell_broadcast_data(plan::StructuralPlan, r::LikelihoodSpec)
     r.mi_jobs === nothing || _fail(r.label,
         "mi() missingness over a response holding arrays is not built yet")
-    y = plan.columns[r.response]
-    # Operands broadcast against each cell's shape; an absent cell has no
-    # values to read.
-    cellshapes = y isa _AbsentCells ? [falses(d) for d in y.cells] : y
-    perindex = plan.cell_broadcasts[r.response]
-    arrays = Set{Symbol}(k for (k, v) in plan.columns if v isa AbstractArray)
-    columns = copy(plan.columns)
-    if _group_thresholds(plan, r) && !_computed_thresholds(plan, r)
-        cells = broadcast(y, columns[r.thresholds]) do yi, cuts
-            fill(cuts, size(yi))
-        end
-        columns[r.thresholds] = _array_entries(cells)
-    end
-    # A definition the cell reads per index (`sc[i]` with `sc = dose .* s`)
-    # supplies that index's value; the data it reads are whole inputs of
-    # that value, not observation operands. So are the inputs of a derived
-    # response (`y = cells[perm]`), which binding has already evaluated.
-    # The loop's index source (`t` in `@plate for i in eachindex(t)`, held by
-    # the response range `y[eachindex(t)]`) supplies indices, not values: the
-    # range is validated against the response, so only the values are read.
-    for c in _response_reads(plan, _with(r; range = nothing), arrays;
-            stop = Set{Symbol}((perindex..., r.response)))
-        c === r.response && continue
-        v = plan.columns[c]
-        # Each index's array already has its cell's axes: the broadcast
-        # would copy it unchanged.
-        cells = c in perindex && _has_cell_axes(v, cellshapes) ? v : try
-            broadcast(cellshapes, c in perindex ? v : Ref(v)) do yi, vi
-                broadcast((_, x) -> x, yi, vi)
+    indices = r.range isa Expr ? _response_range_indices(plan, r) : nothing
+    y = indices === nothing ? plan.columns[r.response] : _selected_response_column(plan, r)
+    present = _response_observed_mask(plan, r)
+    isempty(y) && return nothing
+    present !== nothing && !any(present) && return nothing
+    outer_columns, perindex = _cell_validation_columns(plan, r)
+    for position in eachindex(y)
+        present === nothing || present[position] || continue
+        row = indices === nothing ? position : indices[position]
+        columns = copy(outer_columns)
+        for name in perindex
+            name === r.response && continue
+            haskey(columns, name) || continue # query-dependent cell value
+            index = indices !== nothing && _selected_cell_value(plan, r, name) ? position : row
+            value = columns[name]
+            columns[name] = if value isa _AbsentArray
+                _AbsentNumber{eltype(value)}(value.name)
+            else
+                try
+                    value[index]
+                catch e
+                    e isa BoundsError || rethrow()
+                    _fail(r.label, "indexed operand $name does not cover the authored response range")
+                end
             end
-        catch e
-            e isa DimensionMismatch || rethrow()
-            _fail(r.label, "`$c` does not broadcast with the arrays of " *
-                "`$(r.response)`, as each `$(r.response)[i] .~ …` cell requires: " *
-                sprint(showerror, e))
+            columns[name] = _cell_validation_value(columns[name])
         end
-        columns[c] = _array_entries(cells)
+        cell = y isa _AbsentArray ? _AbsentArray{eltype(y),1}(y.name, (1,)) : y[position]
+        columns[r.response] = _cell_validation_value(cell)
+        present === nothing || (columns[_observed_mask_name(r.response)] = trues(size(columns[r.response])))
+        checked = _with(r; range = nothing)
+        if _group_thresholds(plan, r) && !_computed_thresholds(plan, r)
+            columns[r.thresholds] = fill(columns[r.thresholds], size(columns[r.response]))
+            checked = _with(checked; thresholds = ThresholdRows(r.thresholds))
+        end
+        current = _with(plan; columns = Dict{Symbol,ColumnData}(columns),
+            responses = [checked], indexed_observations = setdiff(plan.indexed_observations, (r.response,)))
+        if r.response in plan.nested_broadcasts && _holds_arrays(columns[r.response])
+            _validate_cell_broadcast_data(current, checked)
+        else
+            _supplied(cell) && any(ismissing, cell) && _fail(r.label,
+                "missing entries inside the arrays of `$(r.response)` are not built yet; drop them from their array")
+            # Fixed actual argument values determine known broadcast axes.
+            # A raw dependency of a reduction is not itself an operand;
+            # unknown/query-dependent arguments keep their runtime checks.
+            domain = _cell_argument_domain(current, checked)
+            any(isempty, domain) || _validate_response_data(checked, current)
+        end
     end
-    entries = _array_entries(y)
-    _supplied(entries) && any(ismissing, entries) && _fail(r.label, "missing entries inside the " *
-        "arrays of `$(r.response)` are not built yet; drop them from their array")
-    columns[r.response] = entries
-    return _with(plan; columns = Dict{Symbol,ColumnData}(columns))
+    return nothing
 end
 
-_has_cell_axes(v::AbstractArray, cells::AbstractArray) = axes(v) == axes(cells) &&
-    all(i -> v[i] isa AbstractArray && axes(v[i]) == axes(cells[i]), eachindex(v, cells))
-_has_cell_axes(v, cells) = false
+# Resolve fixed per-index producers before narrowing any input to one cell.
+# Their retained plate reads the original iterator and shared values; running
+# it in the narrowed scope would confuse outer positions with inner entries.
+# The usual definition evaluator retains missing-observation guards and caches
+# each producer once. Query-dependent producers keep their runtime checks.
+function _cell_validation_columns(plan::StructuralPlan, r::LikelihoodSpec)
+    columns = copy(plan.columns)
+    perindex = Set(plan.cell_broadcasts[r.response])
+    exprs, vector_defs = _definition_exprs(plan)
+    for name in plan.cell_broadcasts[r.response]
+        p = findfirst(p -> p.name === name, plan.predictors)
+        p === nothing && continue
+        terms = plan.predictors[p].terms
+        length(terms) == 1 && only(terms).kind === OffsetTerm || continue
+        source = only(only(terms).columns)
+        # Location extraction may name a predictor over the selected producer
+        # instead of leaving the producer's own name in the cell metadata.
+        _selected_plate_indices(get(exprs, source, nothing)) === nothing ||
+            push!(perindex, source)
+    end
+    names = _all_name_set(plan)
+    absent = _absent_definition_sources(plan, columns)
+    lookup = _definition_lookup(plan, columns, exprs, vector_defs)
+    for name in perindex
+        name === r.response && continue
+        haskey(columns, name) && continue
+        haskey(exprs, name) || continue
+        _reads_data_only(plan, name, names, Set{Symbol}()) || continue
+        haskey(absent, name) && !_holds_bound_value(plan, columns, name) && continue
+        columns[name] = try
+            lookup(name)
+        catch e
+            e isa ContractValidationError && rethrow()
+            _fail(r.label, "cell argument $(_slot_value_label(plan, name)) failed in Julia: " *
+                sprint(showerror, e))
+        end
+    end
+    return columns, perindex
+end
+
+_cell_validation_value(value) = value
+_cell_validation_value(value::Number) = [value]
+_cell_validation_value(value::_AbsentNumber{T}) where {T} =
+    _AbsentArray{T,1}(value.name, (1,))
+
+function _cell_argument_domain(plan::StructuralPlan, r::LikelihoodSpec)
+    domain = axes(plan.columns[r.response])
+    for name in _indexed_row_operands(r, plan)
+        argument = name
+        value = get(plan.columns, name, nothing)
+        if value === nothing && any(p -> p.name === name, plan.predictors)
+            value = _fixed_predictor_value(r, plan, ScalePredictorRef(name, IdentityLink))
+            terms = _predictor(plan, name).terms
+            length(terms) == 1 && only(terms).kind === OffsetTerm &&
+                (argument = only(only(terms).columns))
+        end
+        (value === nothing || !_supplied(value)) && continue
+        domain = try
+            Base.Broadcast.broadcast_shape(domain, axes(value))
+        catch e
+            e isa DimensionMismatch || rethrow()
+            _fail(r.label, "`$argument` does not broadcast with the response cell: " * sprint(showerror, e))
+        end
+    end
+    return domain
+end
 
 function _validate_response_column(r::LikelihoodSpec, plan::StructuralPlan)
     if _is_derived(plan, r.response) && !haskey(plan.columns, r.response)
@@ -7752,6 +7865,14 @@ function _eval_plate_column(ex, lookup, label)
     n = length(first(zipped))
     all(l -> length(l) == n, zipped) || throw(ContractValidationError(
         "[bind] $label: plate inputs differ in length"))
+    if n == 0
+        # No iteration can reveal the result type to the interpreter. Use
+        # the same typed empty-domain evaluation as a nested plate, without
+        # evaluating an otherwise inactive cell just to obtain an exemplar.
+        names = sort!(collect(_plate_column_reads(ex)))
+        spec = _plate_column_kernel(ex, names)
+        return Base.invokelatest(spec, map(lookup, names)...)
+    end
     formals = Meta.isexpr(lam.args[1], :tuple) ? lam.args[1].args : Any[lam.args[1]]
     return [begin
         # A loop, not `Dict(… for (f, lane) in zip(formals, lanes))`: the
@@ -8084,7 +8205,8 @@ function _preparation_data_names(plan, nodes, raw, onlydata, names;
     free = Set{Symbol}(keys(nodes))
     for f in fieldnames(StructuralPlan)
         f in (:assignments, :derived, :columns, :submodel_scopes,
-            :cell_broadcasts, :factors, :conditioned, :frozen, :data_values, :draw_source, :documentation) && continue
+            :cell_broadcasts, :factors, :conditioned, :frozen, :data_values, :draw_source, :documentation,
+            :number_arguments, :observation_names) && continue
         _drop_held_names!(free, getfield(plan, f))
     end
     # Whole-value classification exempts `axes(M, d)` from observation
@@ -8141,7 +8263,8 @@ function _uncached_model_level_inputs(plan::StructuralPlan, raw::AbstractSet{Sym
     unused = Set{Symbol}(raw)
     for f in fieldnames(StructuralPlan)
         f in (:columns, :n_obs, :roles, :submodel_scopes, :cell_broadcasts,
-            :frozen, :data_values, :draw_source, :documentation) && continue
+            :frozen, :data_values, :draw_source, :documentation,
+            :number_arguments, :observation_names) && continue
         _drop_held_names!(unused, getfield(plan, f))
     end
     defs = Pair{Symbol,Any}[a.name => a.expr for a in plan.assignments]
@@ -8245,7 +8368,8 @@ function _uncached_model_level_inputs(plan::StructuralPlan, raw::AbstractSet{Sym
     named = copy(free)
     for f in fieldnames(StructuralPlan)
         f in (:assignments, :derived, :columns, :n_obs, :roles,
-            :submodel_scopes, :frozen, :data_values, :draw_source, :documentation) && continue
+            :submodel_scopes, :frozen, :data_values, :draw_source, :documentation,
+            :number_arguments, :observation_names) && continue
         if f === :parameters
             for p in plan.parameters
                 p.family === :external && p.name in plan.conditioned && continue
@@ -8580,7 +8704,8 @@ function _uncached_bound_value_inputs(plan::StructuralPlan)
     found = Set{Symbol}()
     seen = Base.IdSet{Any}()
     for f in fieldnames(StructuralPlan)
-        f in (:columns, :submodel_scopes, :frozen, :data_values, :draw_source, :documentation) && continue
+        f in (:columns, :submodel_scopes, :frozen, :data_values, :draw_source, :documentation,
+            :number_arguments, :observation_names) && continue
         _collect_bound_value_inputs!(found, getfield(plan, f), seen)
     end
     return found
@@ -8634,6 +8759,21 @@ function _route_bound_values!(plan::StructuralPlan,
     return columns
 end
 
+# Data an undotted constructor reads as an argument is a number at every
+# binding (`plan.number_arguments`): the constructor is one distribution,
+# whatever values the plan was lowered beside. A value lowering routed
+# through `_bound_value` is read at its input.
+function _check_number_arguments(plan::StructuralPlan, columns::AbstractDict{Symbol})
+    for (name, refusal) in plan.number_arguments
+        input = _bound_value_input(name)
+        value = haskey(columns, input) ? columns[input] :
+            haskey(columns, name) ? columns[name] : continue
+        value isa Number || throw(ContractValidationError(
+            "[bind] $refusal ($name is bound to $(summary(value)))"))
+    end
+    return nothing
+end
+
 # A response bound to a number is one observation (`y .~ Normal.(mu, s)`
 # with a scalar `y`, as in Julia): it binds as a one-entry vector, whatever
 # law observes it (`y .~ LogDensity.(f, mu)` too).
@@ -8671,7 +8811,14 @@ function _materialize_module_data!(plan::StructuralPlan,
     merge!(memo, pairs(frozen))
     lookup = _definition_lookup(plan, columns, exprs, vector_defs, memo)
     absent = _absent_definition_sources(plan, columns; supplied = keys(frozen))
-    for nm in sort!(collect(names))
+    # A private observation-argument producer asks its missing-value guard
+    # for the selected rows before evaluating its own expression. Materialize
+    # the range's data definitions first, independently of their names.
+    range_inputs = Set{Symbol}()
+    for r in plan.responses
+        r.range isa Expr && union!(range_inputs, _expr_value_symbols(r.range.args[2]))
+    end
+    for nm in sort!(collect(names); by = nm -> (nm ∉ range_inputs, nm))
         source = get(absent, nm, nothing)
         v = try
             haskey(frozen, nm) ? frozen[nm] :
@@ -9268,6 +9415,7 @@ Base.@nospecializeinfer function _bind_data_latest(input_plan::StructuralPlan,
     _absent_observations!(plan, columns)
     _route_conditioned_values!(plan, columns)
     _route_bound_values!(plan, columns)
+    _check_number_arguments(plan, columns)
     _absent_derived_responses!(plan, columns, frozen)
     _scalar_responses_as_observations!(plan, columns)
     plan = _split_data_definitions(plan, Set{Symbol}(keys(columns)))
@@ -9286,7 +9434,6 @@ Base.@nospecializeinfer function _bind_data_latest(input_plan::StructuralPlan,
     # A derived response that evaluates to a number is one observation,
     # exactly like the same number bound as data.
     _scalar_responses_as_observations!(plan, columns)
-    _validate_observed_selections!(plan, columns)
     _prepare_missing_responses!(plan, columns)
     for (k, v) in roles
         haskey(columns, k) || throw(ContractValidationError(
