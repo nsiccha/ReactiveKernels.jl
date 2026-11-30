@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """Write the integer-width regression for the C exporter.
 
-    python3 cbe_int_widths.py OUTPUT_DIRECTORY [GROUP ...] [widths=W,W,...]
+    python3 cbe_int_widths.py OUTPUT_DIRECTORY [GROUP | -GROUP ...] [widths=W,W,...]
 
 writes int_widths.ll and int_widths_driver.c, by default for every group and
 width below, and one int_widths_refused_*.ll per construct the exporter must
-refuse; each of those starts with the diagnostic it must produce.
+refuse; each of those starts with the diagnostic it must produce. -GROUP
+leaves a group out: an exporter without a freeze lowering needs -freeze.
 check_cbe_int_widths.sh runs the comparison.
 
 Every test function of the module has the C signature
@@ -37,7 +38,8 @@ OVERFLOW = ["uadd", "usub", "sadd", "ssub", "umul", "smul"]
 GROUPS = ["binop", "icmp", "cast", "narrow", "select", "loop", "store", "load",
           "array", "struct", "aggregate", "gep", "pointer", "global", "call",
           "abi", "fp", "minmax", "abs", "count", "bswap", "bitreverse",
-          "saturating", "overflow", "funnel", "expect", "switch", "vector"]
+          "saturating", "overflow", "funnel", "expect", "switch", "vector",
+          "freeze"]
 # Modules the exporter must refuse, with the text its diagnostic must contain.
 REFUSED = {
     "vector": ("vectors of integers that are not 8, 16, 32, 64 or 128 bits wide",
@@ -347,6 +349,16 @@ def expect(module, width):
     f.finish()
 
 
+def freeze(module, width):
+    """A frozen defined value keeps its bits, for signed and unsigned uses."""
+    f = Function(module, f"freeze_{width}", width)
+    a, b = f.operand(0, width), f.operand(1, width)
+    frozen = f.ins(f"freeze i{width} {f.ins(f'mul i{width} {a}, {b}')}")
+    halved = f.ins(f"ashr i{width} {frozen}, 1")
+    f.result(f.ins(f"xor i{width} {halved}, {frozen}"), width)
+    f.finish()
+
+
 def patterned(width):
     """A constant with its sign bit and a spread of other bits set."""
     return (0xC3A5_5A3C_F00F_0FF0_1234_5678_9ABC_DEF1 >> (128 - width)) | (1 << (width - 1))
@@ -585,6 +597,8 @@ def build(groups, widths=WIDTHS):
             switch(module, width)
         if "vector" in groups and width == c_bits(width):
             vector(module, width)  # other element widths are refused, see REFUSED
+        if "freeze" in groups:
+            freeze(module, width)
     return module
 
 
@@ -709,14 +723,16 @@ def main(arguments):
     if not arguments:
         sys.exit(__doc__)
     output, widths = Path(arguments[0]), WIDTHS
-    groups = [argument for argument in arguments[1:] if not argument.startswith("widths=")]
+    named = [argument for argument in arguments[1:] if not argument.startswith("widths=")]
     for argument in arguments[1:]:
         if argument.startswith("widths="):
             widths = [int(width) for width in argument[len("widths="):].split(",")]
-    groups = groups or GROUPS
-    unknown = sorted(set(groups) - set(GROUPS))
+    excluded = [argument[1:] for argument in named if argument.startswith("-")]
+    groups = [argument for argument in named if not argument.startswith("-")] or GROUPS
+    unknown = sorted(set(groups + excluded) - set(GROUPS))
     if unknown:
         sys.exit(f"unknown group(s) {unknown}; known: {GROUPS}")
+    groups = [group for group in groups if group not in excluded]
     module = build(groups, widths)
     output.mkdir(parents=True, exist_ok=True)
     (output / "int_widths.ll").write_text(module.text())

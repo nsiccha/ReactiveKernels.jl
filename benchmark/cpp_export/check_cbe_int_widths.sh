@@ -18,7 +18,14 @@ for cc in "${compilers[@]}"; do command -v "$cc" >/dev/null; done
 reference_clang=${LLVM_REFERENCE_CLANG:-clang-22}
 command -v "$reference_clang" >/dev/null || { echo "missing reference compiler: $reference_clang (set LLVM_REFERENCE_CLANG)" >&2; exit 66; }
 mkdir -p "$output"
-python3 "$source_root/cbe_int_widths.py" "$output" > "$output/generate.log"
+# freeze is exported only by an exporter that lowers it (llvm-cbe-freeze.patch).
+printf 'define i32 @probe(i32 %%x) {\n  %%f = freeze i32 %%x\n  ret i32 %%f\n}\n' > "$output/freeze-probe.ll"
+without=()
+if ! "$cbe" "$output/freeze-probe.ll" -o "$output/freeze-probe.c" > "$output/freeze-probe.log" 2>&1; then
+  without=(-freeze)
+  echo 'freeze: SKIPPED, this exporter has no freeze lowering'
+fi
+python3 "$source_root/cbe_int_widths.py" "$output" ${without[@]+"${without[@]}"} > "$output/generate.log"
 cat "$output/generate.log"
 
 "$reference_clang" -O2 -c "$output/int_widths.ll" -o "$output/reference.o" > "$output/reference-build.log" 2>&1

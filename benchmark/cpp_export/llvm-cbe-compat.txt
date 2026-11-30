@@ -52,8 +52,10 @@ without the compatibility patch):
   emitted text. ISO C has no freeze of its own: the guarantee rests on the
   rule that a compiler performs every access to a volatile object.
 - Not lowered, refused with the instruction and function named: a scalable
-  vector, and an integer of 65 to 127 bits. CBE computes those integers
-  wrongly without any freeze (cbe_unsupported_freeze.ll has the reasons).
+  vector (cbe_unsupported_freeze.ll), and an integer of 65 to 127 bits. With
+  llvm-cbe-int-widths.patch a scalar integer of that width is frozen at 128
+  bits and reduced to its width; inside an aggregate or vector it stays
+  refused.
 - The lowering cannot repair what CBE already turned into undefined C before
   the freeze, for example a shift by the bit width or more, which is poison
   in LLVM and undefined in C.

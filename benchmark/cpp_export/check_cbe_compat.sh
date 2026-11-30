@@ -141,8 +141,8 @@ result = subprocess.run([cbe, source, "-o", str(Path(output) / "unsupported.c")]
 log = Path(output) / "unsupported-freeze.log"
 log.write_bytes(result.stdout)
 assert result.returncode > 0, (result.returncode, result.stdout.decode())
-for detail in (b"freeze of an integer wider than 64 bits other than i128 is not supported",
-               b"freeze i100", b"in function unsupported_freeze"):
+for detail in (b"freeze of a scalable vector is not supported",
+               b"freeze <vscale x 2 x i32>", b"in function unsupported_freeze"):
     assert detail in result.stdout, result.stdout.decode()
 print("unsupported freeze: diagnosed export failure (exit %d)" % result.returncode)
 PYCODE

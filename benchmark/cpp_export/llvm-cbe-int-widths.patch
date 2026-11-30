@@ -387,10 +387,10 @@ index 5f01749..4611e9a 100644
    Analysis
 diff --git a/lib/Target/CBackend/IntegerLegalize.cpp b/lib/Target/CBackend/IntegerLegalize.cpp
 new file mode 100644
-index 0000000..823e668
+index 0000000..a9868e5
 --- /dev/null
 +++ b/lib/Target/CBackend/IntegerLegalize.cpp
-@@ -0,0 +1,831 @@
+@@ -0,0 +1,825 @@
 +//===-- IntegerLegalize.cpp - Integers the C writer can print -------------===//
 +//
 +// The C writer holds an LLVM integer in the C integer of 8, 16, 32, 64 or 128
@@ -408,10 +408,10 @@ index 0000000..823e668
 +//   %q = sdiv i48 %a, %b     ->   both operands sign-extended in i64 first
 +//   store i48 %a, ptr %p     ->   store i32 at %p and i16 at %p + 4
 +//
-+// An odd type survives only where a value crosses a function boundary, sits in
-+// an aggregate or is frozen: as a parameter, a call result, a returned value,
-+// a field or the operand and result of a freeze. There a zext brings it into
-+// its C width and a trunc takes it back, and the writer reduces at the zext. Integer intrinsics the writer has no correct
++// An odd type survives only where a value crosses a function boundary or sits
++// in an aggregate: as a parameter, a call result, a returned value or a field.
++// There a zext brings it into its C width and a trunc takes it back, and the
++// writer reduces at the zext. Integer intrinsics the writer has no correct
 +// lowering for are expanded into ordinary instructions first, at any width.
 +//
 +//===----------------------------------------------------------------------===//
@@ -496,7 +496,6 @@ index 0000000..823e668
 +  case Instruction::Ret:
 +  case Instruction::ExtractValue:
 +  case Instruction::InsertValue:
-+  case Instruction::Freeze:
 +    return nullptr;
 +  default:
 +    break;
@@ -1108,15 +1107,10 @@ index 0000000..823e668
 +    return;
 +  }
 +  case Instruction::Freeze:
-+    // How a freeze becomes C is the writer's business: hand it the odd value
-+    // and take its odd result back. A writer that lowers freeze reduces an
-+    // integer of up to 64 bits to its width and refuses a wider odd one;
-+    // refuse that here, where the freeze can still be named.
-+    if (I.getType()->getIntegerBitWidth() > 64)
-+      refuse(I, "freeze of an integer wider than 64 bits other than i128 is "
-+                "not supported");
-+    I.getOperandUse(0).set(leave(I.getOperand(0), I.getIterator()));
-+    define(I, enter(&I, std::next(I.getIterator())), /*Keep=*/true);
++    // Freeze the twin. Whatever value an undefined operand settles on, the
++    // result must stay inside the width.
++    define(I, lowBits(B, B.CreateFreeze(wide(I.getOperand(0))),
++                      I.getType()->getIntegerBitWidth()));
 +    return;
 +  case Instruction::Load:
 +    return legalizeLoad(cast<LoadInst>(I));

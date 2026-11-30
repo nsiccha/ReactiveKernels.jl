@@ -2,13 +2,14 @@ LLVM-CBE integer-width patch
 Upstream base: a13fcf3b27079f4989902594b7c72f81f75c5357, with
 llvm-cbe-compat.patch applied first
 
-Apply llvm-cbe-compat.patch and then llvm-cbe-int-widths.patch to a separate
-upstream checkout (git apply; the patch adds two source files), rebuild its
-llvm-cbe executable, then run:
+Apply llvm-cbe-compat.patch, llvm-cbe-freeze.patch and then
+llvm-cbe-int-widths.patch to a separate upstream checkout (git apply; this
+patch adds two source files), rebuild its llvm-cbe executable, then run:
   bash check_cbe_int_widths.sh /path/to/llvm-cbe NEW_OUTPUT_DIR \
     gcc clang-21 clang-22
-A patch that lowers freeze (llvm-cbe-freeze.patch) applies before or after
-this one; both orders give the same sources.
+The freeze patch and this one apply in either order and give the same
+sources. This patch also works without the freeze patch; the check then
+leaves freeze out and says so.
 
 Background:
 An LLVM integer has any width from 1 bit up. The exporter (LLVM-CBE) prints it
@@ -94,6 +95,9 @@ What the patch does:
 - The printer refuses any computation on an odd integer that reaches it, with
   the instruction and function named, so a case the rewrite misses is an
   export error and not a wrong value.
+- A freeze of an odd integer becomes a freeze of its twin, reduced to the
+  width afterwards. With llvm-cbe-freeze.patch that exports a frozen scalar
+  integer of 65 to 127 bits, which that patch alone refuses.
 - Printer fixes: constants of odd widths, the 128-bit typedefs and helper
   attribute, the 128-bit casts and switch, array struct names, unsigned
   negation, the 16-bit multiplication and the narrow signed casts.
@@ -106,10 +110,9 @@ Still refused, diagnosed with the instruction and function named:
   and va_arg on one, and an invoke that returns one;
 - constant expressions and any other intrinsic on an odd width, and a bitcast
   between an odd width and another type;
-- freeze. This patch leaves freeze to the exporter: unsupported without a
-  freeze lowering, as before. With llvm-cbe-freeze.patch an odd width of up
-  to 64 bits is frozen correctly and one of 65 to 127 bits stays refused, as
-  that patch's own check expects.
+- a freeze of an aggregate or vector that holds an integer of 65 to 127 bits,
+  which llvm-cbe-freeze.patch refuses, and every freeze without that patch,
+  as before.
 
 Limits:
 - Built and tested against LLVM 22.1.2 on x86_64 Linux only. The byte order of
@@ -127,28 +130,29 @@ Limits:
   leaves them unspecified.
 
 2026-11-30 evidence on x86_64 Linux, GCC 15.2, Clang 21.1.8, Clang 22.1.2:
-- check_cbe_int_widths.sh generates 1782 functions over the widths 2, 7, 8,
+- check_cbe_int_widths.sh generates its functions over the widths 2, 7, 8,
   13, 16, 17, 24, 31, 32, 33, 40, 48, 63, 64, 65, 96, 100, 127 and 128:
   arithmetic, comparisons, casts between all pairs, select, a loop, loads and
   stores at an unaligned address, arrays, structs, aggregates, indexing,
   pointer conversions, globals, calls, exported functions called from C,
-  floating point conversions, the intrinsics above and switch. Each runs 224
-  operand pairs: the edge values of its width and fixed pseudo-random ones.
-  All six compiler and standard combinations, with early and late local
-  declarations, and each compiler at -O0, print exactly what LLVM's own code
-  prints (15 builds). A GCC build with -fsanitize=undefined,address reports
-  nothing. Four refusal modules are diagnosed with exit 1.
-- The check fails without the patch: the exporter aborts on llvm.bitreverse.i2.
-- check_cbe_compat.sh passes unchanged with the patched exporter.
-- The seven model exports that the unpatched exporter accepts give
-  byte-identical C with the patch, in three runs each. The other seven
-  contain freeze and are refused with and without it.
-- With llvm-cbe-freeze.patch stacked in either order: the freeze candidate's
-  own check passes unchanged, this check passes, and 13 of the 14 model
-  exports are byte-identical with and without this patch in three runs each.
-  The fourteenth is not reproducible from run to run by the exporter itself:
-  the same executable writes one of two files that differ in the order of the
-  unnamed struct declarations. The same two files appear with and without
-  this patch.
+  floating point conversions, the intrinsics above, switch and freeze. Each
+  runs 224 operand pairs: the edge values of its width and fixed
+  pseudo-random ones. All six compiler and standard combinations, with early
+  and late local declarations, and each compiler at -O0, print exactly what
+  LLVM's own code prints (15 builds): 1801 functions with the freeze patch
+  applied, 1782 without it. A GCC build with -fsanitize=undefined,address
+  reports nothing. Four refusal modules are diagnosed with exit 1.
+- The check fails without this patch: the exporter aborts on
+  llvm.bitreverse.i2.
+- check_cbe_compat.sh passes with and without this patch. Its example of a
+  freeze that must be refused is now a scalable vector, because a frozen
+  i100 is exported once this patch is applied.
+- Model exports, three runs each. The seven that need no freeze give
+  byte-identical C with and without this patch. With the freeze patch, 12 of
+  the 14 are byte-identical with and without this patch. The other two (the
+  default GP gradient and the combined GP model) are not reproducible from
+  run to run by the exporter itself: the same executable writes one of two
+  files that hold the same lines with the unnamed struct declarations in
+  another order. Both files appear with and without this patch.
 
 No upstream issue, message or publication was sent.
