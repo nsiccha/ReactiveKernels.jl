@@ -68,6 +68,16 @@ end
     end
 end
 
+@kernel bool_storage(n::Int64) = begin
+    total = begin
+        a = zeros(Bool, n)
+        a[1] = true
+        snapshot = a[1]
+        a[1] = false
+        sum(a) + (snapshot ? 1 : 0)
+    end
+end
+
 @kernel owned_alias(n::Int64) = begin
     y = begin
         x = zeros(n)
@@ -94,6 +104,7 @@ end
         cpp_source(ragged; want = :total, name = :cpp_ragged),
         cpp_source(lazy; want = :y, name = :cpp_lazy),
         cpp_source(halved; want = :y, name = :cpp_halved),
+        cpp_source(bool_storage; want = :total, name = :cpp_bool_storage),
     ]
     @test occursin("rk_x_size", sources[1])
     @test occursin("for (", sources[1])
@@ -128,6 +139,8 @@ end
                 outptr = Libdl.dlsym(handle, :cpp_trajectory)
                 halfptr = Libdl.dlsym(handle, :cpp_halved)
                 @test ccall(halfptr, Cdouble, (Cdouble,), 8.0) == 1.0
+                boolptr = Libdl.dlsym(handle, :cpp_bool_storage)
+                @test ccall(boolptr, Int64, (Int64,), 3) == 1
                 native = prepare(recurrence; want = :total)
                 native_history = prepare(history; want = :total)
                 native_plate = prepare(plated; want = :total)

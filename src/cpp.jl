@@ -27,7 +27,13 @@ _CppContext(mod::Module = Main) = _CppContext(Dict{Symbol,Any}(), mod, nothing,
 
 _cpp_error(ctx, parts...) = throw(CppEmissionError(string(parts...) *
     (isempty(ctx.stack) ? "" : " (in " * join(reverse(ctx.stack), ", called from ") * ")")))
-_cpp_line!(ctx, s) = push!(ctx.lines, s)
+function _cpp_line!(ctx, s)
+    push!(ctx.lines, s)
+    if _cpp_is_portable(ctx) && (endswith(strip(s), ";") || endswith(strip(s), "{") || strip(s) == "}")
+        push!(ctx.lines, "if (rk_context.error) return __RK_CPP_ERROR_RETURN__;")
+    end
+    nothing
+end
 function _cpp_name!(ctx, name)
     base = replace(String(name), r"[^a-zA-Z0-9_]" => "_")
     base = "rk_" * base
@@ -90,6 +96,7 @@ _cpp_code(ctx, x) = _cpp_value(ctx, x).code
 
 function _cpp_subcontext(ctx; mod = ctx.source_module, captures = ctx.captures,
                          locals = copy(ctx.locals))
+    locals[_CPP_MODE_KEY] = get(ctx.locals, _CPP_MODE_KEY, :exceptions)
     _CppContext(locals, mod, captures, String[], ctx.taken, ctx.stack, Any[])
 end
 function _cpp_lambda(ctx, body; locals = copy(ctx.locals), mod = ctx.source_module,
@@ -106,15 +113,16 @@ function _cpp_lambda(ctx, body; locals = copy(ctx.locals), mod = ctx.source_modu
     borrowed_names = Set(v.code for v in values(child.locals) if v isa _CppValue && v.T <: AbstractArray)
     value = _cpp_body!(child, body; result = true)
     escaping = Any[child.returns...; value]
-    any(v -> v isa _CppValue && v.owned && v.T <: AbstractArray && v.code in borrowed_names, escaping) &&
+    !_cpp_is_portable(ctx) && any(v -> v isa _CppValue && v.owned && v.T <: AbstractArray && v.code in borrowed_names, escaping) &&
         _cpp_error(ctx, "returning an existing owned-array alias from a source helper is not translated yet")
     types = Any[v.T for v in child.returns]
     value isa _CppValue && value.T !== Nothing && push!(types, value.T)
     isempty(types) && _cpp_error(ctx, "source body returns no numerical value")
     T = first(types)
     all(==(T), types) || _cpp_error(ctx, "source body returns incompatible types ", types)
-    code = "([&]() {\n" * join(("  " * s for s in child.lines), "\n") * "\n}())"
-    _CppValue(code, T, value isa _CppValue && value.owned)
+    owned = T <: AbstractArray && all(v -> !(v isa _CppValue && v.T <: AbstractArray) || v.owned, escaping)
+    code = _cpp_wrap(ctx, child.lines, T; owned)
+    _CppValue(code, T, owned)
 end
 function _cpp_bind!(ctx, name::Symbol, value::_CppValue)
     if haskey(ctx.locals, name)
@@ -135,7 +143,7 @@ function _cpp_assign!(ctx, lhs, value)
         value.T <: T || (value = _cpp_call(ctx, T, Any[value]))
         lhs = lhs.args[1]
     end
-    if lhs isa Symbol && value.owned && value.T <: AbstractArray &&
+    if !_cpp_is_portable(ctx) && lhs isa Symbol && value.owned && value.T <: AbstractArray &&
            any(pair -> first(pair) != lhs && last(pair) isa _CppValue &&
                        last(pair).code == value.code, ctx.locals)
         _cpp_error(ctx, "owned-array alias assignment `$lhs` is not translated yet")
@@ -150,7 +158,7 @@ function _cpp_assign!(ctx, lhs, value)
         child.locals[:end] = _CppValue("rk_cpp::length(" * array.code * ")", Int64)
         index = _cpp_index(child, _cpp_expr(child, lhs.args[2]))
         append!(ctx.lines, child.lines)
-        _cpp_line!(ctx, "rk_cpp::at(" * array.code * ", " * index * ") = " * value.code * ";")
+        _cpp_store!(ctx, array.code, index, value.code)
         return value
     elseif lhs isa Expr && lhs.head === :tuple
         name = _cpp_name!(ctx, :unpack)
@@ -217,7 +225,9 @@ function _cpp_statement!(ctx, ex)
             name = _cpp_name!(ctx, iterator.args[1])
             sequence = _cpp_name!(ctx, :sequence)
             _cpp_line!(ctx, "const auto& " * sequence * " = " * iterable.code * ";")
-            _cpp_line!(ctx, "for (const auto " * name * " : " * sequence * ") {")
+            element = eltype(iterable.T)
+            iterator_type = element <: Union{AbstractFloat,Integer,Bool} ? _cpp_type(element) : "auto&"
+            _cpp_line!(ctx, "for (const " * iterator_type * " " * name * " : " * sequence * ") {")
             child = _cpp_subcontext(ctx)
             child.locals[iterator.args[1]] = _CppValue(name, eltype(iterable.T))
             _cpp_body!(child, ex.args[2])
@@ -250,6 +260,9 @@ function _cpp_expr(ctx, ex)
     ex isa Expr || return _cpp_literal(ctx, ex)
     if ex.head === :call
         f = _cpp_expr(ctx, ex.args[1])
+        if f === getindex && length(ex.args) == 3 && ex.args[3] isa Integer
+            return _cpp_call(ctx, f, Any[_cpp_expr(ctx, ex.args[2]), _cpp_literal(ctx, ex.args[3])])
+        end
         generator = findfirst(x -> x isa Expr && x.head === :generator, ex.args)
         if f === sum && generator !== nothing
             initial = nothing
@@ -285,7 +298,7 @@ function _cpp_expr(ctx, ex)
                 _cpp_statement!(child, binding)
             end
             value = _cpp_body!(child, ex.args[2]; result = true)
-            return _CppValue("([&]() {\n" * join("  " .* child.lines, "\n") * "\n}())", value.T, value.owned)
+            return _CppValue(_cpp_wrap(ctx, child.lines, value.T; owned = value.owned), value.T, value.owned)
         end
         return _cpp_lambda(ctx, ex)
     elseif ex.head === :if
@@ -303,22 +316,43 @@ function _cpp_expr(ctx, ex)
     elseif ex.head === :ref
         array = _cpp_value(ctx, _cpp_expr(ctx, ex.args[1]))
         length(ex.args) == 2 || _cpp_error(ctx, "only vector indexing is translated yet")
+        if array.T <: Union{Tuple,NamedTuple}
+            return _cpp_call(ctx, getindex, Any[array, _cpp_expr(ctx, ex.args[2])])
+        end
         child = _cpp_subcontext(ctx)
         child.locals[:end] = _CppValue("rk_cpp::length(" * array.code * ")", Int64)
         index = _cpp_index(child, _cpp_expr(child, ex.args[2]))
         append!(ctx.lines, child.lines)
-        return _CppValue("rk_cpp::at(" * array.code * ", " * index * ")", eltype(array.T))
+        code = "rk_cpp::at(" * array.code * ", " * index * ")"
+        eltype(array.T) === Bool && (code = "static_cast<bool>($code)")
+        return _CppValue(code, eltype(array.T))
     elseif ex.head === :tuple
-        values = Any[_cpp_expr(ctx, x) for x in ex.args]
-        any(x -> x isa _CppValue && x.T <: AbstractArray, values) &&
+        values = Any[]
+        for x in ex.args
+            value = _cpp_value(ctx, _cpp_expr(ctx, x))
+            name = _cpp_name!(ctx, :tuple_element)
+            kind = value.T <: AbstractArray ? "auto&& " : "auto "
+            _cpp_line!(ctx, kind * name * " = " * value.code * ";")
+            push!(values, _CppValue(name, value.T, value.owned))
+        end
+        !_cpp_is_portable(ctx) && any(x -> x isa _CppValue && x.T <: AbstractArray, values) &&
             _cpp_error(ctx, "tuples containing arrays require reference-preserving storage, not translated yet")
         return _CppValue("std::make_tuple(" * join(_cpp_code.(Ref(ctx), values), ", ") * ")",
                          Tuple{(x.T for x in values)...}, all(x -> x.owned, values))
     elseif ex.head === :vect
-        values = Any[_cpp_value(ctx, _cpp_expr(ctx, x)) for x in ex.args]
+        values = Any[]
+        for x in ex.args
+            value = _cpp_value(ctx, _cpp_expr(ctx, x))
+            name = _cpp_name!(ctx, :literal_element)
+            _cpp_line!(ctx, "auto $name = $(value.code);")
+            push!(values, _CppValue(name, value.T, value.owned))
+        end
         isempty(values) && _cpp_error(ctx, "an untyped empty vector has no C++ element type")
         T = promote_type((x.T for x in values)...)
-        return _CppValue("std::vector<" * _cpp_type(T) * ">{" * join((x.code for x in values), ", ") * "}",
+        _cpp_array_element(ctx, T)
+        code = _cpp_is_portable(ctx) ? "rk_cpp::array_values<$(_cpp_type(T))>(rk_context, {" * join((x.code for x in values), ", ") * "})" :
+            "std::vector<" * _cpp_type(T) * ">{" * join((x.code for x in values), ", ") * "}"
+        return _CppValue(code,
                          Vector{T}, true)
     elseif ex.head === :(::)
         value = _cpp_value(ctx, _cpp_expr(ctx, ex.args[1]))
@@ -407,6 +441,8 @@ function _cpp_call(ctx, f, args)
         return _CppValue("rk_cpp::" * string(nameof(f)) * "<" * _cpp_type(T) * ">({" *
                          join((v.code for v in values), ", ") * "})", T)
     elseif f === length || f === lastindex
+        value = _cpp_value(ctx, only(args))
+        value.T <: Union{Tuple,NamedTuple} && return _cpp_literal(ctx, fieldcount(value.T))
         return _CppValue("rk_cpp::length(" * _cpp_code(ctx, only(args)) * ")", Int64)
     elseif f === firstindex
         return _CppValue("int64_t(1)", Int64)
@@ -429,7 +465,7 @@ function _cpp_call(ctx, f, args)
             n = _cpp_code(ctx, args[end]); value = _CppValue(f === zeros ? "0" : "1", T)
         end
         _cpp_value(ctx, args[end]).T <: Integer || _cpp_error(ctx, "array length must have integer type")
-        return _CppValue("rk_cpp::filled<" * _cpp_type(T) * ">(" * n * ", " * value.code * ")", Vector{T}, true)
+        return _CppValue("rk_cpp::filled<" * _cpp_array_element(ctx, T) * ">(" * n * ", " * value.code * ")", Vector{T}, true)
     elseif f === copy
         a = _cpp_value(ctx, only(args))
         a.T <: AbstractUnitRange && return a
@@ -442,11 +478,15 @@ function _cpp_call(ctx, f, args)
         a = _cpp_value(ctx, args[1])
         index = args[2]
         if a.T <: Union{Tuple,NamedTuple}
-            index isa _CppValue && startswith(index.code, "int64_t(") || _cpp_error(ctx, "tuple index must be structural")
-            i = parse(Int, chop(index.code; head = 8, tail = 1))
+            matched = index isa _CppValue ? match(r"^int(?:32|64)_t\((-?[0-9]+)\)$", index.code) : nothing
+            matched === nothing && _cpp_error(ctx, "tuple index must be structural")
+            i = parse(Int, matched.captures[1])
+            1 <= i <= fieldcount(a.T) || _cpp_error(ctx, "tuple index ", i, " is outside its structural fields")
             return _CppValue("std::get<$(i-1)>(" * a.code * ")", fieldtype(a.T, i), a.owned)
         end
-        return _CppValue("rk_cpp::at(" * a.code * ", " * _cpp_index(ctx, index) * ")", eltype(a.T))
+        code = "rk_cpp::at(" * a.code * ", " * _cpp_index(ctx, index) * ")"
+        eltype(a.T) === Bool && (code = "static_cast<bool>($code)")
+        return _CppValue(code, eltype(a.T))
     elseif f === Ref
         return only(args)
     elseif f isa Type && f <: Union{AbstractFloat,Integer}
@@ -510,7 +550,7 @@ function _cpp_rule_primal(ctx, rule::ScalarDerivativeRule{Name,N,Inputs,Primal},
     value = returned isa Symbol ? child.locals[returned] :
         _cpp_expr(child, Expr(:tuple, returned...))
     _cpp_line!(child, "return $(value.code);")
-    _CppValue("([&]() {\n" * join("  " .* child.lines, "\n") * "\n}())", value.T, value.owned)
+    _CppValue(_cpp_wrap(ctx, child.lines, value.T; owned = value.owned), value.T, value.owned)
 end
 
 function _cpp_loggamma(ctx, args)
@@ -561,10 +601,17 @@ function _cpp_plan_call(ctx, plan, args)
     child = _cpp_subcontext(ctx; locals = Dict{Symbol,Any}())
     values = Dict(canon_id(plan.graph, v.id) => a for (v, a) in zip(plan.have, args))
     outs = _cpp_plan_body!(child, plan, values)
+    if !_cpp_is_portable(ctx)
+        length(outs) > 1 && any(v -> v.T <: AbstractArray, outs) && _cpp_error(ctx,
+            "multiple array outputs require reference-preserving storage, not translated by the exception runtime")
+        length(outs) == 1 && only(outs).T <: AbstractArray && only(outs).owned &&
+            any(v -> v isa _CppValue && v.code == only(outs).code, args) && _cpp_error(ctx,
+                "returning an existing owned-array alias from a prepared helper is not translated yet")
+    end
     result = length(outs) == 1 ? only(outs) :
         _CppValue("std::make_tuple(" * join((v.code for v in outs), ", ") * ")", Tuple{(v.T for v in outs)...})
     _cpp_line!(child, "return " * result.code * ";")
-    _CppValue("([&]() {\n" * join("  " .* child.lines, "\n") * "\n}())", result.T, result.owned)
+    _CppValue(_cpp_wrap(ctx, child.lines, result.T; owned = result.owned), result.T, result.owned)
 end
 
 _cpp_runtime() = raw"""
@@ -749,7 +796,7 @@ template<class T> view<T> prefix(const std::vector<T>& a, int64_t n) {
 """
 
 """
-    cpp_source(spec; have, want, types=nothing, name=:kernel) -> String
+    cpp_source(spec; have, want, types=nothing, name=:kernel, runtime=:exceptions) -> String
 
 Emit C++17 source for one scalar or vector output of a supported RK plan. Scalars are C ABI
 arguments; each vector input becomes `const T* <name>_data, int64_t <name>_size`.
@@ -765,20 +812,35 @@ its numerical function with the target's ordinary Enzyme integration.
 This initial coverage includes captured numerical source, recorded `@traceable`
 helpers, loops, lazy branches, scalar math, tuples and fresh vector storage.
 Unsupported constructs raise `CppEmissionError` with their recipe context.
+
+With `runtime=:portable`, the C ABI instead returns an integer status and
+appends a caller-owned result pointer. Vector results additionally take a
+capacity and a pointer to their returned length. Status zero means success;
+statuses 1–8 identify input shape, length, bounds, domain, allocation, output
+capacity, inexact conversion, and integer overflow errors. Generated numerical
+code uses explicit error propagation and call-owned storage without C++
+exceptions. Only scalar numerical buffer elements are currently supported.
+All allocations are retained until the call ends. Compiler/AD/export support
+must be validated separately; this mode alone does not establish it.
 """
 function cpp_source(spec::KernelSpec; have = _KERNEL_DEFAULT_BOUNDARY,
-                    want = _KERNEL_DEFAULT_BOUNDARY, types = nothing, name = :kernel)
+                    want = _KERNEL_DEFAULT_BOUNDARY, types = nothing, name = :kernel,
+                    runtime = :exceptions)
     p = want === _KERNEL_DEFAULT_BOUNDARY ? plan(spec; have) :
         plan(spec; have, want = _kernel_want_leaves(want))
-    cpp_source(p; types, name)
+    cpp_source(p; types, name, runtime)
 end
 
 include("cpp_loops.jl")
-cpp_source(p::Plan; types = nothing, name = :kernel) =
-    _translate_in_latest_world(() -> _cpp_source(p, types, name), String)
-function _cpp_source(p::Plan, types, name)
+include("cpp_portable.jl")
+cpp_source(p::Plan; types = nothing, name = :kernel, runtime = :exceptions) =
+    _translate_in_latest_world(() -> _cpp_source(p, types, name, runtime), String)
+function _cpp_source(p::Plan, types, name, runtime)
+    runtime in (:exceptions, :portable) || throw(ArgumentError("unknown C++ runtime `$runtime`"))
     occursin(r"^[A-Za-z_][A-Za-z0-9_]*$", String(name)) || throw(ArgumentError("invalid C++ function name `$name`"))
     ctx = _CppContext()
+    ctx.locals[_CPP_MODE_KEY] = runtime
+    push!(ctx.taken, "rk_context")
     input_types = types === nothing ? Any[valtype(v) for v in p.have] :
         types isa NamedTuple ? Any[get(types, v.name, valtype(v)) for v in p.have] : Any[types...]
     length(input_types) == length(p.have) || throw(ArgumentError("one type is required per HAVE input"))
@@ -789,7 +851,8 @@ function _cpp_source(p::Plan, types, name)
         n = _cpp_name!(ctx, v.name)
         if T <: Vector && eltype(T) <: Union{AbstractFloat,Integer,Bool}
             push!(args, "const " * _cpp_type(eltype(T)) * "* " * n * "_data", "int64_t " * n * "_size")
-            _cpp_line!(ctx, "if (" * n * "_size < 0 || (" * n * "_size != 0 && " * n * "_data == nullptr)) throw std::invalid_argument(\"RK input vector\");")
+            _cpp_guard!(ctx, n * "_size < 0 || (" * n * "_size != 0 && " * n * "_data == nullptr)", 1,
+                        "std::invalid_argument(\"RK input vector\")")
             _cpp_line!(ctx, "rk_cpp::view<" * _cpp_type(eltype(T)) * "> " * n * "{" * n * "_data, " * n * "_size};")
         elseif T <: Union{AbstractFloat,Integer,Bool}
             push!(args, _cpp_type(T) * " " * n)
@@ -802,6 +865,7 @@ function _cpp_source(p::Plan, types, name)
     outs = _cpp_plan_body!(ctx, p, values)
     length(outs) == 1 || _cpp_error(ctx, "the C ABI currently returns one WANT")
     result = only(outs)
+    _cpp_is_portable(ctx) && return _cpp_portable_export(ctx, args, result, name)
     if result.T <: AbstractVector && eltype(result.T) <: Union{AbstractFloat,Integer,Bool}
         data = _cpp_name!(ctx, :result_data)
         capacity = _cpp_name!(ctx, :result_capacity)
