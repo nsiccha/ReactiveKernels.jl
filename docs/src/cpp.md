@@ -106,6 +106,12 @@ fresh vector storage, explicit copies, reductions, plates and scans. Scans suppo
 carries and numerical history storage. Empty sequences execute no cell or step.
 See [Sequential recurrences](scan.md) for the authored scan contract.
 
+Scalar `ifelse` evaluates its condition and both value operands in source order
+before selecting a result. Its value operands must have the same supported
+scalar numerical type. Unlike a lazy `if`, an invalid unused operand still
+raises an error. Scalar `float` preserves Julia's result type, including
+`Float32` inputs and integer-to-`Float64` conversion.
+
 Default runtime checks throw C++ exceptions for invalid input shapes, indices,
 domains or result capacities. Catch these in a C++ host wrapper before crossing
 a foreign-function boundary such as Julia `ccall` or R `.Call`. C linkage alone

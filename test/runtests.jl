@@ -253,6 +253,7 @@ const _MATRIX_CORE_TESTS = (
     "test_cpp_source.jl",
     "test_cpp_semantics.jl",
     "test_cpp_portable.jl",
+    "test_cpp_ifelse.jl",
     "test_js_source.jl",
     "test_js_run.jl",
     "test_js_iterators.jl",

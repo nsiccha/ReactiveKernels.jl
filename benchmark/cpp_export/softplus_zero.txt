@@ -1,0 +1,29 @@
+Known ordinary-Enzyme boundary discrepancy: owned softplus composition
+
+The actual portable source for
+    log(upper-lower)-rk_log1pexp(-u)-rk_log1pexp(u)
+matches native Julia values. Ordinary Enzyme21 differentiates it correctly at
+the tested nonzero values but returns +1 at u=+0 (native-primal central
+difference: 0). The test keeps this failure visible and exits nonzero; no
+production derivative substitution or skipped core test is added.
+
+Generate from a consumer environment resolving this checkout:
+  julia --project=/path/to/env benchmark/cpp_export/softplus_zero.jl \
+    /scratch/repro/softplus-zero-generated.cpp
+  cp benchmark/cpp_export/softplus_zero.cpp /scratch/repro/
+  cd /scratch/repro
+  clang++-21 -std=c++17 -O2 -fno-exceptions -fno-vectorize -fno-slp-vectorize \
+    -fno-unroll-loops -fno-builtin-fmax -fno-builtin-fmin \
+    -S -emit-llvm softplus_zero.cpp -o primal.ll
+  opt-21 -load-pass-plugin=/path/to/LLVMEnzyme-21.so -passes=enzyme \
+    -S primal.ll -o enzyme.ll
+  opt-21 '-passes=default<O2>' -S enzyme.ll -o optimized.ll
+  clang++-21 -O2 optimized.ll -lm -o softplus-zero
+  ./softplus-zero
+
+Run heavy commands through the site's compute-token wrapper where required.
+The generated primal retains the owned numerical graph's ifelse and abs
+operations. This reproducer does not attribute the failure to a particular
+compiler pass or add a handwritten derivative. In particular, adding eager
+ifelse emission support does not itself establish ordinary-AD acceptance of
+this exact-zero transform boundary.

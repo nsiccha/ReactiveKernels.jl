@@ -201,7 +201,7 @@ function _cpp_statement!(ctx, ex)
             push!(ctx.returns, value)
             _cpp_line!(ctx, "return " * value.code * ";")
             return
-        elseif ex.head === :if
+        elseif ex.head in (:if, :elseif)
             condition = _cpp_boolean(ctx, _cpp_expr(ctx, ex.args[1]))
             _cpp_line!(ctx, "if (" * condition * ") {")
             child = _cpp_subcontext(ctx)
@@ -301,7 +301,7 @@ function _cpp_expr(ctx, ex)
             return _CppValue(_cpp_wrap(ctx, child.lines, value.T; owned = value.owned), value.T, value.owned)
         end
         return _cpp_lambda(ctx, ex)
-    elseif ex.head === :if
+    elseif ex.head in (:if, :elseif)
         length(ex.args) == 3 || _cpp_error(ctx, "an if used as a value must have an else arm")
         condition = _cpp_boolean(ctx, _cpp_expr(ctx, ex.args[1]))
         left = _cpp_lambda(ctx, ex.args[2])
@@ -421,6 +421,24 @@ function _cpp_call(ctx, f, args)
         return _CppValue(code, T)
     elseif f === !
         return _CppValue("(!" * _cpp_boolean(ctx, only(args)) * ")", Bool)
+    elseif f === ifelse
+        length(args) == 3 || _cpp_error(ctx, "ifelse requires three operands")
+        condition, left, right = _cpp_value.(Ref(ctx), args)
+        _cpp_boolean(ctx, condition)
+        left.T === right.T || _cpp_error(ctx,
+            "ifelse operands have different types: ", left.T, " and ", right.T)
+        left.T in (Float64, Float32, Int64, Int32, Bool) || _cpp_error(ctx,
+            "ifelse result representation for ", left.T, " is not translated yet")
+        # Every call operand is eager, including callers that bypass source
+        # expression lowering. Bind in Julia order before the value selection;
+        # portable bindings also propagate the first error before the next one.
+        names = String[]
+        for value in (condition, left, right)
+            name = _cpp_name!(ctx, :ifelse_operand)
+            _cpp_line!(ctx, "auto $name = $(value.code);")
+            push!(names, name)
+        end
+        return _CppValue("($(names[1]) ? $(names[2]) : $(names[3]))", left.T)
     elseif f in (exp, log, log1p, expm1, sqrt, sin, cos, tan, tanh, abs, floor, ceil, isfinite, isnan, isinf)
         value = _cpp_value(ctx, only(args))
         name = string(nameof(f))
@@ -489,6 +507,11 @@ function _cpp_call(ctx, f, args)
         return _CppValue(code, eltype(a.T))
     elseif f === Ref
         return only(args)
+    elseif f === float
+        a = _cpp_value(ctx, only(args))
+        a.T in (Float64, Float32, Int64, Int32, Bool) || _cpp_error(ctx,
+            "float operand representation for ", a.T, " is not translated yet")
+        return _cpp_call(ctx, float(a.T), args)
     elseif f isa Type && f <: Union{AbstractFloat,Integer}
         a = _cpp_value(ctx, only(args))
         convert = f <: Integer ? "rk_cpp::convert_integer" : "static_cast"
