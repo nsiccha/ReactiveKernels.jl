@@ -16,6 +16,14 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.1.292
+
+Gaussian scan marginalization recognizes the numerical-result guards added
+to scalar Normal constructors in 0.1.291. Centred recurrences, coupled states,
+dependent seeds and grouped scans again retain their affine transition. The
+integrated transition still checks the resulting constant and coefficients;
+array-valued arguments and genuinely nonlinear state dependence remain refused.
+
 ## 0.1.291
 
 Built-in location-scale observations accept integer and Float32 numerical

@@ -393,6 +393,21 @@ function _affine(ex, leaf, reads, dotted::Bool)
     reads(ex) || return _Affine(ex)
     Meta.isexpr(ex, :call) && length(ex.args) >= 2 || return nothing
     f = ex.args[1]
+    if !dotted && f === GlobalRef(@__MODULE__, :_one_distribution_argument) &&
+            length(ex.args) == 3
+        # A scan constructor checks the complete mean's numerical result.
+        # The check is an identity on the scalar affine mean, not a nonlinear
+        # function of the state. After integrating that state out, its constant
+        # and coefficients are the numerical inputs of the scalar Gaussian
+        # transition. Keep the same result check on those completed expressions
+        # (not their operands), so an array-valued mean cannot become a filter.
+        form = _affine(ex.args[2], leaf, reads, dotted)
+        form === nothing && return nothing
+        checked(a) = a === nothing || a isa Number ? a :
+            Expr(:call, f, a, ex.args[3])
+        return _Affine(checked(form.constant),
+            Dict{Any,Any}(k => checked(c) for (k, c) in form.coefs))
+    end
     f isa Symbol || return nothing
     s = String(f)
     op = startswith(s, '.') && length(s) > 1 ? Symbol(s[2:end]) : f
