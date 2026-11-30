@@ -52,19 +52,9 @@ options for this binding. The binding copies the options and uses them for
 every shape and calibration candidate. Omitting the keyword keeps JAX's
 defaults; create a new binding to change the options.
 
-For example, a CUDA caller can opt into device-side capture of loops with:
-
-```python
-capture_options = {
-    "xla_gpu_enable_command_buffer":
-        "FUSION,CUBLAS,CUBLASLT,CUSTOM_CALL,CUDNN,CONDITIONAL,WHILE"
-}
-gradient = module.bind_gradient(
-    module.log_density, prepared, device=device,
-    compiler_options=capture_options,
-)
-values, grads = gradient(positions)
-```
+For CUDA loop capture, set the dictionary's `xla_gpu_enable_command_buffer`
+entry to `"FUSION,CUBLAS,CUBLASLT,CUSTOM_CALL,CUDNN,CONDITIONAL,WHILE"`,
+then pass it as `compiler_options=capture_options` to `bind_gradient`.
 
 Choose compiler options for the target backend and compare the workload's
 runtime, compilation and memory use. Capture applies to the whole compiled
