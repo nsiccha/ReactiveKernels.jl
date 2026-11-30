@@ -47,6 +47,31 @@ prevents execution. If `select_plate_layout` has already measured this
 workload on the same device at this width, pass its returned prepared data
 to the binder. Later batches reuse the executable with new positions.
 
+Pass `compiler_options={...}` to `bind_gradient` to choose JAX compiler
+options for this binding. The binding copies the options and uses them for
+every shape and calibration candidate. Omitting the keyword keeps JAX's
+defaults; create a new binding to change the options.
+
+For example, a CUDA caller can opt into device-side capture of loops with:
+
+```python
+capture_options = {
+    "xla_gpu_enable_command_buffer":
+        "FUSION,CUBLAS,CUBLASLT,CUSTOM_CALL,CUDNN,CONDITIONAL,WHILE"
+}
+gradient = module.bind_gradient(
+    module.log_density, prepared, device=device,
+    compiler_options=capture_options,
+)
+values, grads = gradient(positions)
+```
+
+Choose compiler options for the target backend and compare the workload's
+runtime, compilation and memory use. Capture applies to the whole compiled
+program. When the caller owns the outer compilation, pass the same dictionary
+to `jax.jit(step, compiler_options=capture_options)` there. JAX ignores compiler
+options on nested jits. See [JAX's compiler-option documentation](https://docs.jax.dev/en/latest/201/controlling-xla.html).
+
 For a sampler that traces a scalar log density, use the module's
 `select_plate_layout` when available. The callable from `bind_gradient`
 runs a compiled batched gradient that JAX cannot trace inside the sampler. Call

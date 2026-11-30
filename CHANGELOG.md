@@ -16,6 +16,13 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.447
+
+An emitted JAX module's `bind_gradient` accepts `compiler_options`, snapshots
+them with the binding, and passes them to its outer `jax.jit` for each shape
+and calibration candidate. Callers can opt into backend settings such as GPU
+loop capture while ordinary bindings keep JAX's defaults.
+
 ## 0.1.446
 
 Cell-locality diagnostics preserve the block structure of authored source when
