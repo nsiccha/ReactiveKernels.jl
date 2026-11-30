@@ -42,6 +42,45 @@
 
 _scan_fail(msg) = _sfail("@scan: " * msg)
 
+# --- Keyword arguments ---------------------------------------------------------
+#
+# A keyword argument's name is not a value its expression reads: in
+# `sum(xs; init = z)` and `sum(xs, init = z)` only `z` is read, as in Julia.
+# The shorthand `f(x; init)` reads the value named `init` and passes it under
+# that name. Every walk over a seed or step expression takes an expression's
+# arguments through one of these two, so a keyword means the same to the
+# front-end checks here and to the generator's translators.
+
+# The values among `args`: a keyword argument gives its value, never its name.
+function _scan_value_args(args)
+    values = Any[]
+    for a in args
+        if Meta.isexpr(a, :kw, 2)
+            push!(values, a.args[2])
+        elseif Meta.isexpr(a, :parameters)
+            append!(values, _scan_value_args(a.args))
+        else
+            push!(values, a)
+        end
+    end
+    return values
+end
+
+# `args` with `f` applied to each value; keyword names stay as written.
+_scan_map_values(f, args) = Any[_scan_map_value(f, a) for a in args]
+function _scan_map_value(f, a)
+    Meta.isexpr(a, :kw, 2) && return Expr(:kw, a.args[1], f(a.args[2]))
+    Meta.isexpr(a, :parameters) || return f(a)
+    return Expr(:parameters, Any[_scan_map_keyword(f, p) for p in a.args]...)
+end
+# `; name` stays the shorthand while `f` leaves the name alone, and names the
+# keyword explicitly once the value it passes is spelled differently.
+function _scan_map_keyword(f, p)
+    p isa Symbol || return _scan_map_value(f, p)
+    value = f(p)
+    return value === p ? p : Expr(:kw, p, value)
+end
+
 # `Dist(args…)` → (internal family symbol, positional argument expressions,
 # support override). `Flat()`, `HalfNormal(s)` / `HalfCauchy(s)` and the
 # `truncated(D, lo, hi)` / `restricted(D, lo, hi)` wrappers read exactly as a
@@ -195,7 +234,7 @@ function _scan_check_seed_reads(ex, states, next, what)
             "scalars and earlier seeds by literal index)")
         return nothing
     end
-    for a in ex.args
+    for a in _scan_value_args(ex.args)
         _scan_check_seed_reads(a, states, next, what)
     end
     return nothing
@@ -365,7 +404,7 @@ function _scan_check_reads(ex, states, loopvar, lo, env = Dict{Symbol,Any}())
         _scan_read_kind(ex.args[2], ex.args[1], loopvar, lo, env)   # validates
         return nothing
     end
-    for a in ex.args
+    for a in _scan_value_args(ex.args)
         _scan_check_reads(a, states, loopvar, lo, env)
     end
     return nothing
@@ -438,7 +477,7 @@ function _scan_check_defined(ex, states, loopvar, locals, defined, written)
         return nothing
     end
     args = ex.head === :call ? ex.args[2:end] : ex.args
-    for a in args
+    for a in _scan_value_args(args)
         _scan_check_defined(a, states, loopvar, locals, defined, written)
     end
     return nothing

@@ -5947,7 +5947,8 @@ end
 
 # Value symbols in a (lag-substituted) recurrence arg that must be threaded as
 # plate inputs: captured scalars (params/assignments). Excludes call heads,
-# generator variables and the already-substituted lag do-vars (`_ppl_c…`).
+# keyword names (`_scan_value_args`), generator variables and the
+# already-substituted lag do-vars (`_ppl_c…`).
 function _scan_cell_caps!(caps::Vector{Symbol}, ex, bound = Set{Symbol}())
     if ex isa Symbol
         (startswith(string(ex), "_ppl_c") || ex in caps || ex in bound) ||
@@ -5968,18 +5969,19 @@ function _scan_cell_caps!(caps::Vector{Symbol}, ex, bound = Set{Symbol}())
         return nothing
     end
     args = ex.head === :call ? ex.args[2:end] : ex.args
-    for a in args
+    for a in _scan_value_args(args)
         _scan_cell_caps!(caps, a, bound)
     end
     return nothing
 end
 
 # Replace symbols per `map` (leaves call heads alone — they never appear in the
-# capture map).
+# capture map). A keyword argument keeps its name: only the value it passes is
+# a symbol the expression reads (`_scan_map_values`).
 function _subst_syms(ex, map::Dict{Symbol,Symbol})
     ex isa Symbol && return get(map, ex, ex)
     ex isa Expr || return ex
-    return Expr(ex.head, (_subst_syms(a, map) for a in ex.args)...)
+    return Expr(ex.head, _scan_map_values(a -> _subst_syms(a, map), ex.args)...)
 end
 
 # --- Non-centered scan reconstruction (tuple carry) ---
@@ -6038,7 +6040,8 @@ end
 _scan_init_name(a::Symbol, k::Int) = Symbol(:_ppl_scan_init_, a, :_, k)
 
 # Translate a seed expression: an earlier seed `a[j]` becomes its value name;
-# every other leaf must be a scalar parameter or definition.
+# every other leaf must be a scalar parameter or definition. A keyword
+# argument's name is no leaf (`_scan_map_values`).
 function _scan_translate_seed(ex, s::ScanSpec, scalars)
     if ex isa Symbol
         ex in scalars || throw(ContractValidationError(
@@ -6052,7 +6055,7 @@ function _scan_translate_seed(ex, s::ScanSpec, scalars)
         return _scan_init_name(ex.args[1], ex.args[2])
     end
     args = ex.head === :call ? ex.args[2:end] : ex.args
-    newargs = Any[_scan_translate_seed(a, s, scalars) for a in args]
+    newargs = _scan_map_values(a -> _scan_translate_seed(a, s, scalars), args)
     return ex.head === :call ?
         Expr(:call, _scan_translate_head(ex.args[1],
             h -> _scan_translate_seed(h, s, scalars)), newargs...) :
@@ -6086,7 +6089,9 @@ end
 # trajectory, a local its in-step
 # binding, and every other leaf must be a scalar parameter or definition,
 # which the step reads by closing over it. Generator variables are local to
-# their generator. The contract never inspects step expressions, so these
+# their generator. A keyword argument's name is no leaf: only the value it
+# passes is translated (`_scan_map_values`), so `sum(…; init = 0.0)` keeps
+# its keyword. The contract never inspects step expressions, so these
 # leaves are the only screen for hand-built plans — everything else fails
 # closed.
 function _scan_translate_step(ex, s::ScanSpec, env, scalars)
@@ -6149,7 +6154,7 @@ function _scan_translate_step(ex, s::ScanSpec, env, scalars)
             Expr(:ref, source, tidx)
     end
     args = ex.head === :call ? ex.args[2:end] : ex.args
-    newargs = Any[_scan_translate_step(a, s, env, scalars) for a in args]
+    newargs = _scan_map_values(a -> _scan_translate_step(a, s, env, scalars), args)
     return ex.head === :call ?
         Expr(:call, _scan_translate_head(ex.args[1],
             h -> _scan_translate_step(h, s, env, scalars)), newargs...) :

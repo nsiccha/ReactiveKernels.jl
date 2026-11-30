@@ -16,6 +16,25 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.1.289
+
+A `@scan` seed or step takes keyword arguments as Julia does. A keyword's
+name is not a model value, and the value it passes reads whatever the
+statement may read: `sum(a[s] * w[t - s] for s in 1:(t - 1); init = 0.0)`,
+`f(x, name = v)` and the shorthand `f(x; name)`, which passes the value of
+that name. That holds for assigned seeds, deterministic and sampled steps, a
+centered step, an innovation's arguments and an observed carried array.
+
+Before, a top-level `@scan` read the keyword's name as a value. For a fold
+written with `init`, the form a fold over a possibly empty range needs,
+`build_kernel` threw ``ContractValidationError: … step leaf `init` is not a
+scalar parameter or definition or supplied data value`` (`seed leaf` in a
+seed, `unknown captured value` in a centered step). With a step local of the
+keyword's name the model built, passed the keyword under the local's internal
+name and failed at evaluation with a `MethodError`. The front end also refused
+a carried array, and a step local defined further down, that shares a
+keyword's name. A `@scan` in a `@plate` cell already took keywords.
+
 ## 0.1.288
 
 Wren models translate to `@rkppl` programs and back. With WrenCore and
