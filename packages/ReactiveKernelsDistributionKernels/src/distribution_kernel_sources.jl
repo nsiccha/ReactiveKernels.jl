@@ -36,7 +36,7 @@ const logbeta = scalar_derivative_rule(
 
 # General numerical machinery and its derivative graph live in RK proper.
 using ReactiveKernels: _rk_logrising as logrising, _rk_logrising_graph as logrising_graph,
-    _LOGRISING_PRODUCT_MAX, _LOGRISING_SHAPE_MAX
+    _LOGRISING_PRODUCT_MAX, _LOGRISING_SHAPE_MAX, _LOGRISING_STIRLING_MIN
 
 include("gamma_logtails.jl")
 
@@ -1098,9 +1098,14 @@ end
 # spelled directly in the (r, p) HAVE — no (alpha, beta) round trip. The
 # support guard is a LAZY branch, so nothing is evaluated on an invalid
 # side (CONTRIBUTING.md). No cdf/quantile (discrete inversion);
-# only `logpdf` is exposed (the NB2 precedent).
+# only `logpdf` is exposed (the NB2 precedent). The shape term
+# loggamma(y + r) - loggamma(r) is the log rising factorial `logrising(r, y)`,
+# as in NB2. Written as the difference it lost its increment at a large shape
+# (absolute error about eps * r * log r, 4 nats at r = 1e15), and the reverse
+# pass summed digamma(y + r) + log(p) - digamma(r), which rounds the shape's
+# slope to 0 there.
 const NEGATIVE_BINOMIAL_KERNEL_SOURCE = raw"""
-using ReactiveKernelsDistributionKernels.DistributionKernelSources: loggamma
+using ReactiveKernelsDistributionKernels.DistributionKernelSources: loggamma, logrising
 using LogExpFunctions: log1p
 
 using SpecialFunctions: beta_inc
@@ -1110,7 +1115,7 @@ using SpecialFunctions: beta_inc
         valid::Bool = (observed >= 0) & (r > 0) & (p > 0) & (p < 1)
         y::Float64 = float(observed)
         valid ?
-            (loggamma(y + r) - loggamma(r) - loggamma(y + 1.0) +
+            (logrising(r, observed) - loggamma(y + 1.0) +
              r * log(p) + y * log1p(-p)) :
             -Inf
     end
