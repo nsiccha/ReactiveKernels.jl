@@ -9618,6 +9618,11 @@ Base.setindex!(slot::_BatchOutputSlot, buffer) = (slot.buffer = buffer)
     end
     slot.buffer
 end
+# A plain `Ref` keeps one buffer whatever the width, which `_replicated_reuse`
+# replaces when its shape or type no longer fits. RKPPL's integer-state
+# recovery (`_integer_conditional_columns`) stacks its columns into a fresh
+# `Ref{Any}(nothing)` this way.
+@inline _batch_buffer!(slot::Base.RefValue, count) = slot[]
 
 @inline function _detach_batch_inputs!(slot::_BatchOutputSlot, args)
     _replicated_aliases(slot.buffer, args) && (slot.buffer = nothing)
