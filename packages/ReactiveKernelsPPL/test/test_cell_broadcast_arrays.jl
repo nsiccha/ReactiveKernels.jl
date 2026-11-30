@@ -413,6 +413,80 @@ _cba_pick(t, picks, rate) = t[picks] .* exp(rate)
         merge(data, Dict(:x => t)))
 end
 
+@testset "selected scalar cells broadcast over shared vectors" begin
+    ast = quote
+        a ~ Normal(0, 1)
+        @plate for i in lo:hi
+            y[i] .~ Normal.(a .+ shared, s)
+        end
+    end
+    data = (; lo = 1, hi = 1, y = [0.1, 0.2], shared = [-0.3, 0.4, 0.8], s = 0.7)
+    plan = lower_rkppl(ast, data; conditioned = (:y,))
+    first_bound = bind_data(plan, data)
+    built = build_kernel(first_bound)
+    u = unconstrain(built.layout, (; a = 0.25))
+    programs = Expr[]
+    for inputs in (data, merge(data, (; hi = 2)),
+            merge(data, (; hi = 0)),
+            merge(data, (; shared = Float64[])),
+            merge(data, (; shared = collect(range(-0.4, 0.9; length = 7)))),
+            merge(data, (; y = [0.1, NaN, Inf, -Inf])))
+        saved = deepcopy(inputs)
+        bound = bind_data(plan, inputs)
+        pointwise(v) = [logpdf.(Normal.(only(v) .+ inputs.shared, inputs.s), inputs.y[i])
+            for i in inputs.lo:inputs.hi]
+        oracle(v) = logpdf(Normal(), only(v)) +
+            sum((sum(p; init = 0.0) for p in pointwise(v)); init = 0.0)
+        sampler = prepare_sampler(built, bound, u;
+            backend = AutoEnzyme(; mode = Enzyme.Reverse))
+        value, gradient = sampler_value_and_gradient!(sampler, similar(u), u)
+        @test value ≈ oracle(u)
+        @test gradient ≈ _cba_fd(oracle, u) rtol = 1e-5 atol = 1e-7
+        actual = Base.invokelatest(prepare_query(built, bound, :pointwise), u).y
+        expected = pointwise(u)
+        @test length(actual) == length(expected)
+        @test all(a ≈ b for (a, b) in zip(actual, expected))
+        @test bound.n_obs == length(inputs.lo:inputs.hi)
+        @test isequal(inputs, saved)
+        push!(programs, Base.remove_linenums!(kernel_expr(bound, built.layout)))
+    end
+    @test all(==(first(programs)), programs)
+
+    # The shared trial vector broadcasts independently in each scalar cell.
+    # Flattening first would compare two response values with six trials.
+    counts = quote
+        p ~ Beta(2, 3)
+        @plate for i in lo:hi
+            y[i] .~ Binomial.(trials, p)
+        end
+    end
+    inputs = (; lo = 1, hi = 2, y = [1, 2, 99], trials = [2, 3, 4])
+    bound = bind_data(lower_rkppl(counts, inputs; conditioned = (:y,)), inputs)
+    built_counts = build_kernel(bound)
+    v = unconstrain(built_counts.layout, (; p = 0.4))
+    expected = [logpdf.(Binomial.(inputs.trials, 0.4), inputs.y[i]) for i in 1:2]
+    actual = Base.invokelatest(prepare_query(built_counts, bound, :pointwise), v).y
+    @test length(actual) == 2
+    @test all(a ≈ b for (a, b) in zip(actual, expected))
+    @test Base.invokelatest(prepare_query(built_counts, bound, :likelihood), v) ≈ sum(sum, expected)
+
+    # A shared reduction reads its vector whole; that raw dependency's
+    # length does not create extra observations in any cell.
+    reduced = quote
+        a ~ Normal(0, 1)
+        @plate for i in lo:hi
+            y[i] .~ Normal.(a + sum(shared), s)
+        end
+    end
+    reduced_data = merge(data, (; hi = 2))
+    reduced_bound = bind_data(lower_rkppl(reduced, reduced_data;
+        conditioned = (:y,)), reduced_data)
+    reduced_build = build_kernel(reduced_bound)
+    reduced_u = unconstrain(reduced_build.layout, (; a = 0.25))
+    @test Base.invokelatest(prepare_query(reduced_build, reduced_bound, :likelihood), reduced_u) ≈
+        sum(logpdf.(Normal(0.25 + sum(data.shared), data.s), data.y))
+end
+
 @testset "observing arrays per index outside a dotted cell follows Julia" begin
     y = [[0.7, 0.3, 0.1], [1.4, 0.6], Float64[]]
     whole = @rkppl begin

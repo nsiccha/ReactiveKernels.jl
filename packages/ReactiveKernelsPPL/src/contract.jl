@@ -6606,17 +6606,11 @@ end
 
 function _validate_response_data(plan::StructuralPlan)
     for r in plan.responses
-        grouped = _cell_broadcast_response(plan, r)
-        checked = grouped && _group_thresholds(plan, r) ?
-            _with(r; thresholds = ThresholdRows(r.thresholds)) : r
-        grouped || (_validate_response_data(checked, plan); continue)
-        # Validate every entry of the selected cells, however many entries
-        # a cell holds. Unselected cells supply no observations.
-        entries = _cell_broadcast_entries(plan, r)
-        if r.response in plan.nested_broadcasts && _cell_broadcast_response(entries, r)
-            entries = _cell_broadcast_entries(entries, _with(r; range = nothing))
+        if _cell_broadcast_response(plan, r)
+            _validate_cell_broadcast_data(plan, r)
+        else
+            _validate_response_data(r, plan)
         end
-        _validate_response_data(_with(checked; range = nothing), entries)
     end
     return nothing
 end
@@ -6724,71 +6718,89 @@ function _refuse_array_response(r::LikelihoodSpec, plan::StructuralPlan)
         "eachindex($y); $y[i] .~ D.(…); end`")
 end
 
-# Data validators check observation entries. A cell-broadcast response is
-# checked on the entries its cells observe: each data array the response
-# reads is broadcast against each index's response array, as the cell does
-# (an operand read per index supplies that index's value; any other is
-# shared by every index), and the results are concatenated.
-function _cell_broadcast_entries(plan::StructuralPlan, r::LikelihoodSpec)
+# Validate each selected outer cell with its own Julia broadcast operands.
+# Flattening the response and each operand separately loses scalar expansion:
+# two scalar cells beside a shared three-element trials vector are two valid
+# broadcasts, not a length-two response beside six flattened trials.
+function _validate_cell_broadcast_data(plan::StructuralPlan, r::LikelihoodSpec)
     r.mi_jobs === nothing || _fail(r.label,
         "mi() missingness over a response holding arrays is not built yet")
     indices = r.range isa Expr ? _response_range_indices(plan, r) : nothing
     y = indices === nothing ? plan.columns[r.response] : _selected_response_column(plan, r)
-    # Operands broadcast against each cell's shape; an absent cell has no
-    # values to read.
-    cellshapes = y isa _AbsentCells ? [falses(d) for d in y.cells] : y
+    present = _response_observed_mask(plan, r)
     perindex = plan.cell_broadcasts[r.response]
-    function selected_operand(name, value)
-        (indices === nothing || name ∉ perindex ||
-            _selected_cell_value(plan, r, name)) && return value
-        isempty(indices) && return eltype(value)[]
-        checkbounds(Bool, value, indices) ||
-            _fail(r.label, "indexed operand $name does not cover the authored response range")
-        return value[indices]
-    end
-    arrays = Set{Symbol}(k for (k, v) in plan.columns if v isa AbstractArray)
-    columns = copy(plan.columns)
-    if _group_thresholds(plan, r) && !_computed_thresholds(plan, r)
-        cells = broadcast(y, selected_operand(r.thresholds, columns[r.thresholds])) do yi, cuts
-            fill(cuts, size(yi))
-        end
-        columns[r.thresholds] = _array_entries(cells)
-    end
-    # A definition the cell reads per index (`sc[i]` with `sc = dose .* s`)
-    # supplies that index's value; the data it reads are whole inputs of
-    # that value, not observation operands. So are the inputs of a derived
-    # response (`y = cells[perm]`), which binding has already evaluated.
-    # The loop's index source (`t` in `@plate for i in eachindex(t)`, held by
-    # the response range `y[eachindex(t)]`) supplies indices, not values: the
-    # range is validated against the response, so only the values are read.
-    for c in _response_reads(plan, _with(r; range = nothing), arrays;
-            stop = Set{Symbol}((perindex..., r.response)))
-        c === r.response && continue
-        v = selected_operand(c, plan.columns[c])
-        # Each index's array already has its cell's axes: the broadcast
-        # would copy it unchanged.
-        cells = c in perindex && _has_cell_axes(v, cellshapes) ? v : try
-            broadcast(cellshapes, c in perindex ? v : Ref(v)) do yi, vi
-                broadcast((_, x) -> x, yi, vi)
+    for position in eachindex(y)
+        present === nothing || present[position] || continue
+        row = indices === nothing ? position : indices[position]
+        columns = copy(plan.columns)
+        for name in perindex
+            name === r.response && continue
+            haskey(columns, name) || continue # query-dependent cell value
+            index = indices !== nothing && _selected_cell_value(plan, r, name) ? position : row
+            value = columns[name]
+            columns[name] = if value isa _AbsentArray
+                _AbsentNumber{eltype(value)}(value.name)
+            else
+                try
+                    value[index]
+                catch e
+                    e isa BoundsError || rethrow()
+                    _fail(r.label, "indexed operand $name does not cover the authored response range")
+                end
             end
-        catch e
-            e isa DimensionMismatch || rethrow()
-            _fail(r.label, "`$c` does not broadcast with the arrays of " *
-                "`$(r.response)`, as each `$(r.response)[i] .~ …` cell requires: " *
-                sprint(showerror, e))
+            columns[name] = _cell_validation_value(columns[name])
         end
-        columns[c] = _array_entries(cells)
+        cell = y isa _AbsentArray ? _AbsentArray{eltype(y),1}(y.name, (1,)) : y[position]
+        columns[r.response] = _cell_validation_value(cell)
+        present === nothing || (columns[_observed_mask_name(r.response)] = trues(size(columns[r.response])))
+        checked = _with(r; range = nothing)
+        if _group_thresholds(plan, r) && !_computed_thresholds(plan, r)
+            columns[r.thresholds] = fill(columns[r.thresholds], size(columns[r.response]))
+            checked = _with(checked; thresholds = ThresholdRows(r.thresholds))
+        end
+        current = _with(plan; columns = Dict{Symbol,ColumnData}(columns),
+            responses = [checked], indexed_observations = setdiff(plan.indexed_observations, (r.response,)))
+        if r.response in plan.nested_broadcasts && _holds_arrays(columns[r.response])
+            _validate_cell_broadcast_data(current, checked)
+        else
+            _supplied(cell) && any(ismissing, cell) && _fail(r.label,
+                "missing entries inside the arrays of `$(r.response)` are not built yet; drop them from their array")
+            # Fixed actual argument values determine known broadcast axes.
+            # A raw dependency of a reduction is not itself an operand;
+            # unknown/query-dependent arguments keep their runtime checks.
+            domain = _cell_argument_domain(current, checked)
+            any(isempty, domain) || _validate_response_data(checked, current)
+        end
     end
-    entries = _array_entries(y)
-    _supplied(entries) && any(ismissing, entries) && _fail(r.label, "missing entries inside the " *
-        "arrays of `$(r.response)` are not built yet; drop them from their array")
-    columns[r.response] = entries
-    return _with(plan; columns = Dict{Symbol,ColumnData}(columns))
+    return nothing
 end
 
-_has_cell_axes(v::AbstractArray, cells::AbstractArray) = axes(v) == axes(cells) &&
-    all(i -> v[i] isa AbstractArray && axes(v[i]) == axes(cells[i]), eachindex(v, cells))
-_has_cell_axes(v, cells) = false
+_cell_validation_value(value) = value
+_cell_validation_value(value::Number) = [value]
+_cell_validation_value(value::_AbsentNumber{T}) where {T} =
+    _AbsentArray{T,1}(value.name, (1,))
+
+function _cell_argument_domain(plan::StructuralPlan, r::LikelihoodSpec)
+    domain = axes(plan.columns[r.response])
+    for name in _indexed_row_operands(r, plan)
+        argument = name
+        value = get(plan.columns, name, nothing)
+        if value === nothing && any(p -> p.name === name, plan.predictors)
+            value = _fixed_predictor_value(r, plan, ScalePredictorRef(name, IdentityLink))
+            terms = _predictor(plan, name).terms
+            length(terms) == 1 && only(terms).kind === OffsetTerm &&
+                (argument = only(only(terms).columns))
+        end
+        (value === nothing || !_supplied(value)) && continue
+        domain = try
+            Base.Broadcast.broadcast_shape(domain, axes(value))
+        catch e
+            e isa DimensionMismatch || rethrow()
+            _fail(r.label, "`$argument` does not broadcast with the response cell: " * sprint(showerror, e))
+        end
+    end
+    return domain
+end
 
 function _validate_response_column(r::LikelihoodSpec, plan::StructuralPlan)
     if _is_derived(plan, r.response) && !haskey(plan.columns, r.response)
