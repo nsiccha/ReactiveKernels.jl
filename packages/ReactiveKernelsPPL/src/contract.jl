@@ -1216,6 +1216,8 @@ struct StructuralPlan
     draw_source::Union{Nothing,_DrawSource}
     # Data an undotted constructor reads as an argument => its refusal.
     number_arguments::Vector{Pair{Symbol,String}}
+    # Internal selected response columns retain their authored public names.
+    observation_names::Dict{Symbol,Symbol}
 
     # Every entry point, including the all-fields copy used by `_with`,
     # sees complete response metadata before interpreting a range. A mi
@@ -1226,16 +1228,21 @@ struct StructuralPlan
             submodel_scopes, conditioned, indexed_observations, external_observations,
             cell_broadcasts, named_values, factors, cell_priors, frozen, cell_latents,
             cell_geometries, data_values, documentation, marginalized_integers,
-            nested_broadcasts, draw_source, number_arguments)
+            nested_broadcasts, draw_source, number_arguments,
+            observation_names = Dict{Symbol,Symbol}())
         return new(_canonical_response_ranges(responses), predictors,
             population_priors, parameters, assignments, derived, columns, n_obs,
             roles, levelmaps, plate_parameters, scans, vector_parameters, matrices,
             array_parameters, submodel_scopes, conditioned, indexed_observations,
             external_observations, cell_broadcasts, named_values, factors, cell_priors,
             frozen, cell_latents, cell_geometries, data_values, documentation,
-            marginalized_integers, nested_broadcasts, draw_source, number_arguments)
+            marginalized_integers, nested_broadcasts, draw_source, number_arguments,
+            observation_names)
     end
 end
+
+_observation_name(plan::StructuralPlan, name::Symbol) =
+    get(plan.observation_names, name, name)
 
 function _canonical_response_ranges(responses)
     values = convert(Vector{LikelihoodSpec}, responses)
@@ -1999,7 +2006,7 @@ const _MULTI_AXIS_SLOTS = (:responses, :predictors, :population_priors,
     :array_parameters, :indexed_observations, :external_observations,
     :cell_broadcasts, :named_values, :factors, :cell_priors, :frozen,
     :cell_latents, :cell_geometries, :data_values, :draw_source, :documentation, :marginalized_integers, :nested_broadcasts,
-    :number_arguments)
+    :number_arguments, :observation_names)
 
 # Observation-shaped values and their data dependencies. Parameters sized
 # by levels or coefficient width are shared values, so their priors do not
@@ -2373,7 +2380,7 @@ function _read_only_by_selection(plan::StructuralPlan, name::Symbol)
     for f in fieldnames(StructuralPlan)
         f in (:columns, :roles, :n_obs, :submodel_scopes, :responses,
             :indexed_observations, :cell_broadcasts, :frozen, :data_values, :draw_source, :documentation,
-            :number_arguments) && continue
+            :number_arguments, :observation_names) && continue
         visit(getfield(plan, f))
     end
     for r in plan.responses, f in fieldnames(LikelihoodSpec)
@@ -3220,7 +3227,7 @@ function _uncached_label_only_columns(plan::StructuralPlan)
     for f in fieldnames(StructuralPlan)
         f in (:columns, :roles, :n_obs, :submodel_scopes, :cell_broadcasts,
             :frozen, :data_values, :draw_source, :documentation,
-            :number_arguments) && continue
+            :number_arguments, :observation_names) && continue
         visit(getfield(plan, f))
     end
     return setdiff!(labels, numeric)
@@ -8199,7 +8206,7 @@ function _preparation_data_names(plan, nodes, raw, onlydata, names;
     for f in fieldnames(StructuralPlan)
         f in (:assignments, :derived, :columns, :submodel_scopes,
             :cell_broadcasts, :factors, :conditioned, :frozen, :data_values, :draw_source, :documentation,
-            :number_arguments) && continue
+            :number_arguments, :observation_names) && continue
         _drop_held_names!(free, getfield(plan, f))
     end
     # Whole-value classification exempts `axes(M, d)` from observation
@@ -8257,7 +8264,7 @@ function _uncached_model_level_inputs(plan::StructuralPlan, raw::AbstractSet{Sym
     for f in fieldnames(StructuralPlan)
         f in (:columns, :n_obs, :roles, :submodel_scopes, :cell_broadcasts,
             :frozen, :data_values, :draw_source, :documentation,
-            :number_arguments) && continue
+            :number_arguments, :observation_names) && continue
         _drop_held_names!(unused, getfield(plan, f))
     end
     defs = Pair{Symbol,Any}[a.name => a.expr for a in plan.assignments]
@@ -8362,7 +8369,7 @@ function _uncached_model_level_inputs(plan::StructuralPlan, raw::AbstractSet{Sym
     for f in fieldnames(StructuralPlan)
         f in (:assignments, :derived, :columns, :n_obs, :roles,
             :submodel_scopes, :frozen, :data_values, :draw_source, :documentation,
-            :number_arguments) && continue
+            :number_arguments, :observation_names) && continue
         if f === :parameters
             for p in plan.parameters
                 p.family === :external && p.name in plan.conditioned && continue
@@ -8698,7 +8705,7 @@ function _uncached_bound_value_inputs(plan::StructuralPlan)
     seen = Base.IdSet{Any}()
     for f in fieldnames(StructuralPlan)
         f in (:columns, :submodel_scopes, :frozen, :data_values, :draw_source, :documentation,
-            :number_arguments) && continue
+            :number_arguments, :observation_names) && continue
         _collect_bound_value_inputs!(found, getfield(plan, f), seen)
     end
     return found

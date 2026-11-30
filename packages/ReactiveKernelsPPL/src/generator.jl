@@ -2214,9 +2214,10 @@ function _likelihood_statements(plan::StructuralPlan, layout; gathers,
             _response_likelihood_stmts(r, plan)
         append!(stmts, rs)
         args = _observation_arguments(r, plan, rs)
-        args === nothing || push!(arguments, r.response => args)
+        public_name = _observation_name(plan, r.response)
+        args === nothing || push!(arguments, public_name => args)
         law = _law_entry(r, plan, rs)
-        law === nothing || push!(laws, r.response => law)
+        law === nothing || push!(laws, public_name => law)
         _membership_entry!(latents, uncovered_latents, r, rs)
         push!(terms, _lik_name(r.label))
         pw = _pw_name(r.label)
@@ -2224,7 +2225,7 @@ function _likelihood_statements(plan::StructuralPlan, layout; gathers,
             pointstmts, pw = _ordinal_pointwise_stmts(r, plan)
             append!(stmts, pointstmts)
         end
-        push!(points, r.response => pw)
+        push!(points, public_name => pw)
     end
     for p in plan.external_observations
         observation = get(p.args, :observation, p.name)
@@ -2240,7 +2241,7 @@ function _likelihood_statements(plan::StructuralPlan, layout; gathers,
         _hidden_state_entry!(stmts, latents, uncovered_latents, plan, p)
         push!(terms, Symbol(:_ppl_prior_, p.name))
         # An undotted observation is one whole-event density.
-        push!(points, p.name => Symbol(
+        push!(points, _observation_name(plan, p.name) => Symbol(
             p.args.broadcast ? :_ppl_pw_prior_ : :_ppl_prior_, p.name))
     end
     observed = _density_selection(plan, n -> n in plan.conditioned)
@@ -2799,7 +2800,8 @@ function _indexed_row_operands(r, plan)
         for argument in _external_arguments(component.args)
             argument isa Symbol && push!(rows, argument)
         end
-        for keyword in _external_keywords(component.args)
+        for (index, keyword) in enumerate(_external_keywords(component.args))
+            index in get(component.args, :keyword_rows, ()) || continue
             value = last(keyword.args)
             value isa Symbol && push!(rows, value)
         end

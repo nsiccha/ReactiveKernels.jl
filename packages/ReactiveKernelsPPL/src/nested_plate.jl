@@ -20,6 +20,7 @@ end
 # index. A dotted observation consumes the resulting columns at both levels.
 function _expand_nested_plates(ast, data)
     nested = Set{Symbol}()
+    observation_names = Dict{Symbol,Symbol}()
     taken = nothing
     statements = Any[]
     for st in ast.args
@@ -36,16 +37,16 @@ function _expand_nested_plates(ast, data)
             if inner === nothing
                 push!(cells, cell)
             else
-                _expand_nested_cells!(cells, nested, inner, outer, data, taken)
+                _expand_nested_cells!(cells, nested, observation_names, inner, outer, data, taken)
             end
         end
         push!(statements, Expr(:macrocall, st.args[1:2]...,
             Expr(:for, loop.args[1], Expr(:block, cells...))))
     end
-    return Expr(:block, statements...), nested
+    return Expr(:block, statements...), nested, observation_names
 end
 
-function _expand_nested_cells!(cells, nested, loop, outer, data, taken)
+function _expand_nested_cells!(cells, nested, observation_names, loop, outer, data, taken)
     index, domain = loop.args[1].args
     locals = Pair{Symbol,Any}[]
     outputs = Set{Symbol}()
@@ -83,6 +84,7 @@ function _expand_nested_cells!(cells, nested, loop, outer, data, taken)
             if domain != Expr(:call, :eachindex, group) &&
                     domain != Expr(:call, :axes, group, 1)
                 selected = _cell_scan_fresh!(taken, Symbol(group.args[1], :_selected))
+                observation_names[selected] = group.args[1]
                 group = Expr(:ref, selected, outer)
                 push!(cells, Expr(:(=), group, column(lhs)))
             end

@@ -198,7 +198,8 @@ end
 
 # A cell query evaluates its observations' densities, which read them.
 function _refuse_absent_cells(plan::StructuralPlan, names)
-    absent = intersect(names, _absent_observations(plan))
+    absent = intersect(names, [_observation_name(plan, name)
+        for name in _absent_observations(plan)])
     isempty(absent) || _refuse_absent(plan, absent)
     return nothing
 end

@@ -1493,7 +1493,7 @@ function _lower_rkppl_once(ast, data::Set{Symbol}, mod::Module; kwargs...)
     ast = _normalize_scalar_sampling(ast, data, mod;
         observing = get(kwargs, :observing, Set{Symbol}()), unbound_scalars = true)
     ast = _fold_literal_positions(ast)
-    ast, nested_broadcasts = _expand_nested_plates(ast, data)
+    ast, nested_broadcasts, observation_names = _expand_nested_plates(ast, data)
     # A `@scan` carried array that is observed data observes its entries
     # (`observed_scan.jl`); the rewrite is an ordinary program.
     ast = Expr(:block, _expand_observed_scans(ast.args, data)...)
@@ -1501,10 +1501,11 @@ function _lower_rkppl_once(ast, data::Set{Symbol}, mod::Module; kwargs...)
     ast = _gathered_value_definitions(ast, data, mod)
     # Predictor replanning reuses the expanded program. The rewritten cells
     # no longer carry the syntax that distinguishes nested dotted observations.
-    return _plan_rkppl(ast, nested_broadcasts, data, mod; kwargs...)
+    return _plan_rkppl(ast, nested_broadcasts, data, mod; observation_names, kwargs...)
 end
 
 function _plan_rkppl(ast, nested_broadcasts::Set{Symbol}, input_data::Set{Symbol}, mod::Module;
+        observation_names::Dict{Symbol,Symbol} = Dict{Symbol,Symbol}(),
         submodel_scopes::Vector{SubmodelScope} = SubmodelScope[],
         conditioned::Set{Symbol} = Set{Symbol}(),
         value_defs::Set{Symbol} = Set{Symbol}(),
@@ -2040,7 +2041,7 @@ function _plan_rkppl(ast, nested_broadcasts::Set{Symbol}, input_data::Set{Symbol
     retained = setdiff(intersect(kept, Set(p.name for p in predictors)),
         value_defs)
     if !isempty(retained)
-        return _plan_rkppl(ast, nested_broadcasts, input_data, mod;
+        return _plan_rkppl(ast, nested_broadcasts, input_data, mod; observation_names,
             submodel_scopes, conditioned, value_defs = union(value_defs, retained),
             shared_defs, array_entries, observing)
     end
@@ -2054,7 +2055,7 @@ function _plan_rkppl(ast, nested_broadcasts::Set{Symbol}, input_data::Set{Symbol
     whole = Set{Symbol}(nm for nm in ctx.whole_values
         if nm ∉ value_defs && _mentions_symbol(ast, nm))
     if !isempty(whole)
-        return _plan_rkppl(ast, nested_broadcasts, input_data, mod;
+        return _plan_rkppl(ast, nested_broadcasts, input_data, mod; observation_names,
             submodel_scopes, conditioned, value_defs = union(value_defs, whole),
             shared_defs, array_entries, observing)
     end
@@ -2068,7 +2069,7 @@ function _plan_rkppl(ast, nested_broadcasts::Set{Symbol}, input_data::Set{Symbol
     if !isempty(shared)
         columns = Set{Symbol}(nm for nm in shared
             if get(ctx.detshape, nm, :scalar) === :vector)
-        return _plan_rkppl(ast, nested_broadcasts, input_data, mod;
+        return _plan_rkppl(ast, nested_broadcasts, input_data, mod; observation_names,
             submodel_scopes, conditioned,
             value_defs = union(value_defs, columns),
             shared_defs = union(shared_defs, setdiff(shared, columns)), array_entries,
@@ -2164,7 +2165,8 @@ function _plan_rkppl(ast, nested_broadcasts::Set{Symbol}, input_data::Set{Symbol
             if k in indexed_observations || k in indexed_external),
         named_values, factors = factor_params, cell_priors, cell_latents,
         cell_geometries)
-    isempty(nested_broadcasts) || (plan = _with(plan; nested_broadcasts))
+    isempty(nested_broadcasts) && isempty(observation_names) ||
+        (plan = _with(plan; nested_broadcasts, observation_names))
     isempty(ctx.number_arguments) ||
         (plan = _with(plan; number_arguments = ctx.number_arguments))
     _confirm_whole_value_data(plan, rawdata; whole)
@@ -5356,7 +5358,7 @@ function _desugar_selected_plate(cells, ivar, rkind, line, data, plate_defs; mod
         latent = Meta.isexpr(lhs, :ref, 2) && lhs.args[1] ∉ observation_data
         lnames = Set(first.(locals))
         external = _external_rhs(c.args[3])
-        function arg(ex; object=false, link_family=nothing)
+        function arg(ex; object=false, link_family=nothing, mixture_component=false)
             # Preserve sharing within a dotted cell while lowering the
             # indexed vector through the ordinary selected-plate path.
             if _is_ref_call(ex) && _expr_has_sym(ex, ivar)
@@ -5389,7 +5391,32 @@ function _desugar_selected_plate(cells, ivar, rkind, line, data, plate_defs; mod
                     !isempty(ex.args) && (_cell_object_call(ex.args[1]) || object)
                 vals = ex.head === :call ? ex.args[2:end] : ex.args[2].args
                 slot = get(_LINK_SLOTS, ex.args[1], 0)
-                arguments = [arg(v; link_family = k == slot ? ex.args[1] : nothing) for (k, v) in enumerate(vals)]
+                arguments = Any[]
+                for (k, v) in enumerate(vals)
+                    if mixture_component && _external_rhs(ex) && Meta.isexpr(v, :parameters)
+                        keywords = Any[]
+                        for keyword in v.args
+                            value = keyword.args[end]
+                            if _expr_has_sym(value, ivar) || any(n -> _expr_has_sym(value, n), lnames)
+                                name = ReactiveKernels._kernel_gensym(:_rkppl_keyword)
+                                _cell_value!(out, values, name, locals, value)
+                                push!(plate_defs, name)
+                                push!(pidx, name)
+                                value = Expr(:call, GlobalRef(@__MODULE__, :_ppl_keyword_row),
+                                    Expr(:ref, name, ivar))
+                            end
+                            push!(keywords, Expr(keyword.head, keyword.args[1:end-1]..., value))
+                        end
+                        push!(arguments, Expr(:parameters, keywords...))
+                    else
+                        # Mixture component containers hold constructors,
+                        # never runtime arrays of distribution objects.
+                        component = (ex.args[1] === :MixtureModel && k == 1) ||
+                            (mixture_component && ex.args[1] === :vcat)
+                        push!(arguments, arg(v; object=component, mixture_component=component,
+                            link_family = k == slot ? ex.args[1] : nothing))
+                    end
+                end
                 return ex.head === :call ? Expr(:call, ex.args[1], arguments...) :
                     Expr(:., ex.args[1], Expr(:tuple, arguments...))
             end
@@ -9050,15 +9077,21 @@ function _lower_graph_mixture_response(lhs, components, wraw, range, weights,
                     coefuse, Symbol(lhs, :_mix_, k, :_arg_, j)))
         end
         keywords = Any[]
-        for keyword in _external_keywords(args)
+        keyword_rows = Int[]
+        for (index, keyword) in enumerate(_external_keywords(args))
             value = keyword.args[end]
+            if Meta.isexpr(value, :call, 2) &&
+                    value.args[1] == GlobalRef(@__MODULE__, :_ppl_keyword_row)
+                value = value.args[2]
+                push!(keyword_rows, index)
+            end
             lowered_value = value isa Number || value isa GlobalRef || value isa QuoteNode ? value :
                 _lower_argument_predictor!(lhs, value, ctx, predictors, pred_idx,
                     coefuse, Symbol(lhs, :_mix_, k, :_kw_, length(keywords) + 1))
             push!(keywords, Expr(keyword.head, keyword.args[1:end-1]..., lowered_value))
         end
         lowered = merge(args, (;rhs=_external_endpoint_call(
-            _external_constructor(args), values, keywords)))
+            _external_constructor(args), values, keywords), keyword_rows=Tuple(keyword_rows)))
         push!(graphs, (;args=lowered, builtin))
     end
     wraw isa Symbol && wraw ∉ ctx.data && wraw ∉ ctx.dirichlet_names &&

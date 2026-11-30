@@ -1,6 +1,6 @@
 module TestNestedObservationSelections
 
-using Test, ReactiveKernels, ReactiveKernelsPPL, Distributions, Enzyme
+using Test, ReactiveKernels, ReactiveKernelsPPL, Distributions, Enzyme, Random
 using DifferentiationInterface: AutoEnzyme
 
 # USER1stmpbw: score exactly the entries selected by each authored iterator.
@@ -51,8 +51,16 @@ function check_binding(built, plan, data, expected)
     @test value ≈ reference(u) rtol = 1e-10
     @test gradient ≈ finite_difference(reference, u) rtol = 1e-5 atol = 1e-7
     @test all(isfinite, gradient)
-    pointwise = only(values(Base.invokelatest(prepare_query(built, bound, :pointwise), u)))
+    points = Base.invokelatest(prepare_query(built, bound, :pointwise), u)
+    @test keys(points) == (:y,)
+    pointwise = points.y
     @test tree_approx(pointwise, expected(data, only(u)))
+    arguments = Base.invokelatest(prepare_query(built, bound, :observations), u)
+    @test keys(arguments) == (:y,)
+    @test keys(predictive_targets(built, bound)) == (:y,)
+    cells = prepare_cell_query(built, bound, :y)
+    @test all(Base.invokelatest(cells, u, i) ≈ tree_sum(pointwise[i])
+        for i in eachindex(pointwise))
     @test Base.invokelatest(prepare_query(built, bound, :likelihood), u) ≈
         tree_sum(expected(data, only(u))) rtol = 1e-10 atol = 1e-12
     @test isequal(data, saved)
@@ -77,6 +85,24 @@ end
     @test all(r.program == first(results).program for r in results)
     @test all(r.emitted == first(results).emitted for r in results)
     @test last(first(results).emitted) > 0
+
+    # Public names do not change the selected column supplying prediction
+    # shapes. Original y has lengths 4 and 2; its observations have 3 and 0.
+    bound = bind_data(plan, small)
+    targets = predictive_targets(built, bound)
+    @test targets.y.dims == [(3,), (0,)]
+    prediction = prepare_predictive(built, bound)
+    laws = predictive_laws(prediction, [0.23])
+    @test keys(laws) == (:y,)
+    @test length.(laws.y) == [3, 0]
+    @test all(mean(laws.y[e][k]) ≈ 0.23 + small.x[e][j]
+        for e in eachindex(small.y) for (k, j) in enumerate(small.picks[e]))
+    actual_draw = Base.invokelatest(prediction, [0.23], MersenneTwister(17))
+    rng = MersenneTwister(17)
+    expected_draw = [[rand(rng, Normal(0.23 + small.x[e][j], 1))
+        for j in small.picks[e]] for e in eachindex(small.y)]
+    @test keys(actual_draw) == (:y,)
+    @test actual_draw.y == expected_draw
 
     # Reuse the same graph after changing only unselected response/argument
     # tails, including their lengths and nonfinite values.
