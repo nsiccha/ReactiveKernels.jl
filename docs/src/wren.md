@@ -50,7 +50,7 @@ wren_value = WrenCore.logjoint(wren_model, WrenCore.VarNamedTuple(; point...))
 (rkppl_value, wren_value)
 ```
 
-`loops = :plate` keeps every loop as a `@plate` instead of writing dotted statements. A loop is also kept when a dotted statement would not mean the same: when its cells bind locals, read the index other than as `array[i]`, share an array whole, or when its range is not written over the array (`eachindex(y)`, `axes(y, 1)`, `1:length(y)`). A loop over `1:n` therefore stays a `@plate` over `1:n`, even where `n` equals the length of `y` in the given arguments: the program has to mean the same for other arguments.
+`loops = :plate` keeps every loop as a `@plate` instead of writing dotted statements. A loop is also kept when a dotted statement would not mean the same: when its cells bind locals, read the index other than as `array[i]`, share an array whole, or when its range is not written over the array (`eachindex(y)`, `axes(y, 1)`, `1:length(y)`). A loop over `1:n` therefore stays a `@plate` over `1:n`, even where `n` equals the length of `y` in the given arguments: the program has to mean the same for other arguments. RKPPL lowers a `@plate` of observations over `eachindex(y)` or a literal range, so `from_wren` refuses such a program in lowering; write the Wren loop over `eachindex(y)`.
 
 ```@example wren
 rkppl_source(wren_model; loops=:plate)
@@ -80,7 +80,11 @@ WrenCore.logjoint(school_model, WrenCore.VarNamedTuple(; school_point...))
 
 A dotted statement becomes a loop when its arguments are numbers and vectors, read element by element. A vector written inline, such as `a .+ b .* x`, is first bound to a name made of the observed array and the argument's WrenDists field (`y_μ`), because Wren batches a loop only over named vectors. Writing the loop needs the shape of each argument before the model runs. It is known for data, declared parameters and definitions over them. An argument computed by a function of parameters whose result shape is not known is refused; name it in a definition written with dotted operations.
 
-`rkppl_source` and `wren_source` return expressions without source lines, for reading. `from_wren` and `to_wren` return the models.
+The function's arguments are the inputs the program reads, in the order its statements first name them. `to_wren` defines the function in a module of its own, in which the names its body reads are those of the program's module; `logistic`, `logit`, `log1pexp`, `logsumexp`, `logaddexp` and `log1mexp` resolve to LogExpFunctions when that module does not bind them. `wren_source` qualifies distribution constructors with `WrenDists`; pass `dists = :WD` for another prefix or `dists = nothing` for none.
+
+`rkppl_source` and `wren_source` return expressions without source lines, for reading. `from_wren` and `to_wren` return the models. WrenCore's `@batch` does not accept an expression whose macro calls carry no source line, so evaluate the printed text of a `wren_source`, or call `to_wren`.
+
+`from_wren` reads every statement `to_wren` writes, with one exception: `independent(D.(…))` whose vector arguments are all definitions, because an `@rkppl` program sizes a declared array from data or from a declared array.
 
 ## Statements
 
@@ -96,7 +100,7 @@ A dotted statement becomes a loop when its arguments are numbers and vectors, re
 | `x ~ independent(D.(a, b))` | `x[axes(a, 1)] .~ D.(a, b)`, a vector among `a`, `b` |
 | `x ~ iid(D(a, b), n)` | `x[1:n] .~ D.(a, b)` |
 
-The WrenDists constructors `Normal`, `LogNormal`, `Cauchy`, `Laplace`, `Logistic`, `Exponential`, `Gamma`, `InverseGamma`, `Weibull`, `Beta`, `Uniform`, `Flat`, `Bernoulli`, `BernoulliLogit`, `Binomial`, `BinomialLogit`, `NegativeBinomial`, `Poisson` and `PoissonLog` keep their names and arguments, with Wren's default arguments written out. `TDist(ν, μ, σ)` is `StudentT(ν, μ, σ)`. `HalfNormal(0, σ)` and `HalfCauchy(0, σ)` are `HalfNormal(σ)` and `HalfCauchy(σ)`; a half distribution with another location, and `HalfTDist`, is `truncated(D(…), 0, Inf)`. `PositiveFlat()` is `restricted(Flat(), 0, Inf)` and `TruncatedFlat(lo, hi)` is `restricted(Flat(), lo, hi)`. Towards Wren, a rate or probability written under a link (`Poisson.(exp.(eta))`, `Bernoulli.(logistic.(eta))`, `Binomial.(n, logistic.(eta))`) selects the WrenDists distribution on that scale.
+A Distributions.jl constructor in a Wren model keeps its name where `@rkppl` spells a distribution of its own by it. The WrenDists constructors `Normal`, `LogNormal`, `Cauchy`, `Laplace`, `Logistic`, `Exponential`, `Gamma`, `InverseGamma`, `Weibull`, `Beta`, `Uniform`, `Flat`, `Bernoulli`, `BernoulliLogit`, `Binomial`, `BinomialLogit`, `NegativeBinomial`, `Poisson` and `PoissonLog` keep their names and arguments, with Wren's default arguments written out. `TDist(ν, μ, σ)` is `StudentT(ν, μ, σ)`. `HalfNormal(0, σ)` and `HalfCauchy(0, σ)` are `HalfNormal(σ)` and `HalfCauchy(σ)`; a half distribution with another location, and `HalfTDist`, is `truncated(D(…), 0, Inf)`. `PositiveFlat()` is `restricted(Flat(), 0, Inf)` and `TruncatedFlat(lo, hi)` is `restricted(Flat(), lo, hi)`. Towards Wren, a rate or probability written under a link (`Poisson.(exp.(eta))`, `Bernoulli.(logistic.(eta))`, `Binomial.(n, logistic.(eta))`) selects the WrenDists distribution on that scale.
 
 ## What is refused
 
