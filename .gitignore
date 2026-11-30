@@ -5,3 +5,4 @@
 *.cov
 /docs/build/
 .rk-deps/
+__pycache__/
