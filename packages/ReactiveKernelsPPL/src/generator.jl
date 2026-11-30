@@ -26,6 +26,8 @@ Direct positional calls over distinct named ports splice the supplied child
 or bind the named Julia function on each build. A child kernel with computed
 arguments, including one inside a plate, is described by its ports alone, so
 each build splices the current child without expanding the program again.
+Each plate's cell is prepared once and reused by later builds while the
+child kernels it calls are unchanged; each build still edits its own copy.
 For a child in a lazy branch and other nested calls, each build expands the
 current program and supplies its operands to reusable assembly instructions.
 A library kernel that the program inlines, such as the normalizer of a

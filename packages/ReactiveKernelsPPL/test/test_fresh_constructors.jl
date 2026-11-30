@@ -528,6 +528,59 @@ end
     end
 end
 
+authored_plates(built) = [r.op for r in built.spec.graph.recipes if r.op isa RK._AuthoredPlateOp]
+
+@testset "a replay reuses a plate cell's preparation while its child is current" begin
+    data = (; lo=0., hi=2., g=[1, 2], y=[.2, .8])
+    mod = plate_child_module(quote
+        z::Float64 = 2 * x
+        return z
+    end)
+    cache = KernelBuildCache()
+    first_build = build_kernel(plate_child_plan(mod, data); cache)
+    # The program's other plates are cells too; this one reads the child.
+    child_memo(entry) = only(filter(m -> !isempty(m.operands), entry.constructor.memos))
+    memo = child_memo(cache.entry)
+    kept = memo.value
+    @test kept isa RK._AuthoredPlateOp
+    # A hit gives each build its own copy of the kept cell.
+    plan = plate_child_plan(mod, data)
+    second = build_kernel(plan; cache)
+    @test memo.value === kept
+    cell(built) = only(filter(op -> typeof(op) === typeof(kept), authored_plates(built)))
+    op = cell(second)
+    @test op !== kept && op !== cell(first_build)
+    @test op.kernel.plan.graph !== kept.kernel.plan.graph
+    doubled = check_plate_child(second, plan)
+    # An edit of one build's cell graph stays in that build.
+    third = build_kernel(plan; cache)
+    value!(op.kernel.plan.graph, :local_edit, Float64)
+    edited(x) = any(v -> v.name === :local_edit, values(x.kernel.plan.graph.values))
+    @test edited(op) && !edited(memo.value) && !edited(cell(third))
+
+    # Another child with the same boundary bound to the same name, then an
+    # edit of its graph: each makes the next replay prepare the cell from the
+    # current child. The program, and so the entry, stays the same.
+    body = quote
+        z::Float64 = x + 5
+        return z
+    end
+    Core.eval(mod, :(@kernel adjust(x::Float64) = $body))
+    plan = plate_child_plan(mod, data)
+    rebound = check_plate_child(build_kernel(plan; cache), plan)
+    @test child_memo(cache.entry) === memo
+    @test rebound != doubled
+    @test memo.value !== kept
+    after_rebind = memo.value
+    # A graph edit that keeps the child's boundary and result is another
+    # revision of it: the next replay prepares the cell again.
+    child = Base.invokelatest(getglobal, mod, :adjust)
+    value!(child.graph, :unused_extra, Float64)
+    @test check_plate_child(build_kernel(plan; cache), plan) == rebound
+    @test memo.value !== after_rebind
+    @test child_memo(cache.entry) === memo
+end
+
 @testset "a child in a lazy branch expands only its current operands" begin
     mod = plate_child_module(quote
         z::Float64 = x + 1
