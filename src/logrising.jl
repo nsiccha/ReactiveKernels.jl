@@ -38,62 +38,95 @@ const _LOGRISING_STIRLING_MIN = 256
     return value, slope
 end
 
+# The product runs over a fixed _LOGRISING_PRODUCT_MAX = 64 factors a + j:
+# a factor at or past the count m is one and leaves its recurrence unchanged.
+# Its state is four interleaved partial products, of the factors with
+# j ≡ 0, 1, 2, 3 (mod 4), and their derivatives in `a`. A vectorized backend
+# therefore runs every lane through the same straight-line arithmetic, where
+# a loop to each lane's own count runs all of them to the largest count in
+# the batch. Natively the lazy branches stop after the block of sixteen that
+# holds the count.
+@_record_source @inline _logrising_start(a) =
+    (one(a), one(a), one(a), one(a), zero(a), zero(a), zero(a), zero(a))
+
+# Factors a + j, ..., a + j + 3 of the first m into the four recurrences.
+@_record_source @inline function _logrising_four(a, j, m, s, partial::Bool)
+    P1, P2, P3, P4, d1, d2, d3, d4 = s
+    x1 = a + j
+    x2 = x1 + 1
+    x3 = x1 + 2
+    x4 = x1 + 3
+    l1 = j < m
+    l2 = j + 1 < m
+    l3 = j + 2 < m
+    l4 = j + 3 < m
+    if partial
+        d1 = ifelse(l1, d1 * x1 + P1, d1)
+        d2 = ifelse(l2, d2 * x2 + P2, d2)
+        d3 = ifelse(l3, d3 * x3 + P3, d3)
+        d4 = ifelse(l4, d4 * x4 + P4, d4)
+    end
+    P1 = ifelse(l1, P1 * x1, P1)
+    P2 = ifelse(l2, P2 * x2, P2)
+    P3 = ifelse(l3, P3 * x3, P3)
+    P4 = ifelse(l4, P4 * x4, P4)
+    return (P1, P2, P3, P4, d1, d2, d3, d4)
+end
+
+# Add a group's log(P1 P2 P3 P4) and P'/P to `total`. A group without
+# factors adds exact zeros.
+@_record_source @inline function _logrising_close(total, s, partial::Bool)
+    L, D = total
+    P1, P2, P3, P4, d1, d2, d3, d4 = s
+    P12 = P1 * P2
+    P34 = P3 * P4
+    L = L + log(P12 * P34)
+    if partial
+        d12 = d1 * P2 + d2 * P1
+        d34 = d3 * P4 + d4 * P3
+        D = D + (d12 * P34 + d34 * P12) / (P12 * P34)
+    end
+    return (L, D)
+end
+
+# Factors a + j, ..., a + j + 15, closing the group after every four when
+# `each`.
+@_record_source @inline function _logrising_sixteen(a, j, m, total, s, each::Bool, partial::Bool)
+    s = _logrising_four(a, j, m, s, partial)
+    total, s = each ? (_logrising_close(total, s, partial), _logrising_start(a)) : (total, s)
+    s = _logrising_four(a, j + 4, m, s, partial)
+    total, s = each ? (_logrising_close(total, s, partial), _logrising_start(a)) : (total, s)
+    s = _logrising_four(a, j + 8, m, s, partial)
+    total, s = each ? (_logrising_close(total, s, partial), _logrising_start(a)) : (total, s)
+    s = _logrising_four(a, j + 12, m, s, partial)
+    return total, s
+end
+
+# For a whole count 0 <= m <= _LOGRISING_PRODUCT_MAX.
 @_record_source @inline function _logrising_product(a, m, partial::Bool)
-    # Float64 can hold 32 factors below 2^30 + 64. For Float32, use at
-    # most 16 factors below 256, or four across the full shape range.
-    chunk = if floatmax(float(a)) > _LOGRISING_FLOAT32_MAX
-        32
-    else
-        a + m <= 256 ? 16 : 4
-    end
-    L = zero(a)
-    D = zero(a)
-    j = 0
-    while j < m
-        stop = min(m, j + chunk)
-        P1 = one(a)
-        P2 = one(a)
-        P3 = one(a)
-        P4 = one(a)
-        d1 = zero(a)
-        d2 = zero(a)
-        d3 = zero(a)
-        d4 = zero(a)
-        while j + 3 < stop
-            x1 = a + j
-            x2 = x1 + 1
-            x3 = x1 + 2
-            x4 = x1 + 3
-            if partial
-                d1 = d1 * x1 + P1
-                d2 = d2 * x2 + P2
-                d3 = d3 * x3 + P3
-                d4 = d4 * x4 + P4
+    # One logarithm per group of factors: Float64 can hold 32 factors below
+    # 2^30 + 64. For Float32, use at most 16 factors below 256, or four
+    # across the full shape range.
+    wide = floatmax(float(a)) > _LOGRISING_FLOAT32_MAX
+    half = !wide
+    each = wide ? false : a + m > 256
+    none = (zero(a), zero(a))
+    return m <= 0 ? none : begin
+        total, s = _logrising_sixteen(a, 0, m, none, _logrising_start(a), each, partial)
+        m <= 16 ? _logrising_close(total, s, partial) : begin
+            total, s = half ? (_logrising_close(total, s, partial), _logrising_start(a)) : (total, s)
+            total, s = _logrising_sixteen(a, 16, m, total, s, each, partial)
+            total = _logrising_close(total, s, partial)
+            m <= 32 ? total : begin
+                total, s = _logrising_sixteen(a, 32, m, total, _logrising_start(a), each, partial)
+                m <= 48 ? _logrising_close(total, s, partial) : begin
+                    total, s = half ? (_logrising_close(total, s, partial), _logrising_start(a)) : (total, s)
+                    total, s = _logrising_sixteen(a, 48, m, total, s, each, partial)
+                    _logrising_close(total, s, partial)
+                end
             end
-            P1 = P1 * x1
-            P2 = P2 * x2
-            P3 = P3 * x3
-            P4 = P4 * x4
-            j = j + 4
-        end
-        while j < stop
-            x1 = a + j
-            if partial
-                d1 = d1 * x1 + P1
-            end
-            P1 = P1 * x1
-            j = j + 1
-        end
-        P12 = P1 * P2
-        P34 = P3 * P4
-        L = L + log(P12 * P34)
-        if partial
-            d12 = d1 * P2 + d2 * P1
-            d34 = d3 * P4 + d4 * P3
-            D = D + (d12 * P34 + d34 * P12) / (P12 * P34)
         end
     end
-    return L, D
 end
 
 # SpecialFunctions supplies these methods through its optional extension.
@@ -113,8 +146,8 @@ end
         (m >= 0) & isfinite(zero(a) + m)
 end
 
-# The product runs over `count` factors, zero off its domain, so an
-# evaluation of both arms (a vectorized backend's select) stays bounded.
+# The product reads `count`, zero off its domain, so an evaluation of both
+# arms (a vectorized backend's select) multiplies no factor out of range.
 @_record_source @inline function _logrising_value(a, m)
     product = _logrising_product_domain(a, m)
     count = product ? m : zero(m)

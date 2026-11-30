@@ -16,6 +16,20 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.439
+
+The log rising factorial's product (the beta-binomial, negative binomial and
+Dirichlet-multinomial counts at most 64) runs over a fixed 64 factors, a
+factor at or past the count leaving the product unchanged. A `jax_source`
+module therefore emits it as straight-line arithmetic, without its nested
+`while_loop`s, which under `vmap` ran every row to the largest count of the
+batch (todo `0vemo2h`). Natively the product still stops after the block of
+sixteen factors that holds the count, at the same cost. Values agree with the
+previous product to rounding, at most 6.8e-16 against a BigFloat reference
+over counts 0 to 64. On one CPU core, a 45,000-row synthetic beta-binomial
+gradient took 108 ms instead of 128 ms, and eight chains under `vmap` 0.93 s
+instead of 2.88 s.
+
 ## 0.1.438
 
 A `NonAllocatingKernel` differentiated with plain Enzyme gives the derivative
