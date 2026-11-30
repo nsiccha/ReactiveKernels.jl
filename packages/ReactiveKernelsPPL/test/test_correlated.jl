@@ -1,5 +1,7 @@
 # Correlated outcomes: joint MvNormalCholesky responses over an LKJ
 # covariance factor with explicitly declared scale and LKJCholesky priors.
+# Each row of the outcome columns is one draw:
+# `eachrow(hcat(y1, y2)) .~ MvNormalCholesky.(eachrow(hcat(mu1, mu2)), Ref(L))`.
 
 using LinearAlgebra: Diagonal
 using Distributions: MvNormal, Normal, Exponential, logpdf
@@ -20,7 +22,7 @@ function _corr_plan2()
             L_scales[1:2] .~ Exponential.(1.0)
             L_L_corr ~ LKJCholesky(2, 2.0)
             L = L_scales .* L_L_corr
-            [y1, y2] ~ MvNormalCholesky([mu1, mu2], L)
+            eachrow(hcat(y1, y2)) .~ MvNormalCholesky.(eachrow(hcat(mu1, mu2)), Ref(L))
         end, (:y1, :y2, :x); conditioned = (:y1, :y2, :x))
 end
 
@@ -71,7 +73,7 @@ end
             L_scales[1:2] .~ Exponential.(tau)
             L_L_corr ~ LKJCholesky(2, 2.0)
             L = L_scales .* L_L_corr
-            [y1, y2] ~ MvNormalCholesky([mu1, mu2], L)
+            eachrow(hcat(y1, y2)) .~ MvNormalCholesky.(eachrow(hcat(mu1, mu2)), Ref(L))
         end, (:y1, :y2, :x); conditioned = (:y1, :y2, :x))
     @test hier.array_parameters[1].args == (arg1 = :tau,)
     # An assignment-valued scale survives absorption (param-arg edge).
@@ -87,7 +89,7 @@ end
             L_scales[1:2] .~ Exponential.(tau)
             L_L_corr ~ LKJCholesky(2, 2.0)
             L = L_scales .* L_L_corr
-            [y1, y2] ~ MvNormalCholesky([mu1, mu2], L)
+            eachrow(hcat(y1, y2)) .~ MvNormalCholesky.(eachrow(hcat(mu1, mu2)), Ref(L))
         end, (:y1, :y2, :x); conditioned = (:y1, :y2, :x))
     @test any(a -> a.name === :tau, det.assignments)
     # K=1 lowers uniformly (single outcome, no tail).
@@ -98,7 +100,7 @@ end
             L_scales[1:1] .~ Exponential.(1.0)
             L_L_corr ~ LKJCholesky(1, 2.0)
             L = L_scales .* L_L_corr
-            [y1] ~ MvNormalCholesky([mu1], L)
+            eachrow(hcat(y1)) .~ MvNormalCholesky.(eachrow(hcat(mu1)), Ref(L))
         end, (:y1, :x); conditioned = (:y1, :x))
     r1 = only(one.responses)
     @test r1.extra_responses == Symbol[] && r1.extra_predictors == Symbol[]
@@ -146,7 +148,7 @@ end
             L_scales[1:1] .~ Exponential.(1.0)
             L_L_corr ~ LKJCholesky(1, 2.0)
             L = L_scales .* L_L_corr
-            [y1] ~ MvNormalCholesky([mu1], L)
+            eachrow(hcat(y1)) .~ MvNormalCholesky.(eachrow(hcat(mu1)), Ref(L))
         end, (:y1, :x); conditioned = (:y1, :x))
     cols = Dict{Symbol,AbstractVector}(
         :y1 => [0.5, -0.2, 0.8, 0.1], :x => [0.5, -1.0, 1.5, 0.0])
@@ -182,7 +184,8 @@ end
             L_scales[1:3] .~ Exponential.(tau)
             L_L_corr ~ LKJCholesky(3, 1.0)
             L = L_scales .* L_L_corr
-            [y1, y2, y3] ~ MvNormalCholesky([mu1, mu2, mu3], L)
+            eachrow(hcat(y1, y2, y3)) .~
+                MvNormalCholesky.(eachrow(hcat(mu1, mu2, mu3)), Ref(L))
         end, (:y1, :y2, :y3, :x); conditioned = (:y1, :y2, :y3, :x))
     cols = Dict{Symbol,AbstractVector}(
         :y1 => [0.5, -0.2, 0.8, 0.1],
@@ -458,34 +461,73 @@ _corr_surface(extra...) =
         L_L_corr ~ LKJCholesky(2, 2.0)
         L = L_scales .* L_L_corr
     end
-    J2 = :([y1, y2] ~ MvNormalCholesky([mu1, mu2], L))
+    J2 = :(eachrow(hcat(y1, y2)) .~ MvNormalCholesky.(eachrow(hcat(mu1, mu2)), Ref(L)))
     # Joint form errors.
-    # refused: `.~` broadcasts; a joint multivariate observation is `~` (P3)
-    @test_throws SurfaceLoweringError lower_rkppl(
-        _corr_surface(F2.args...,
-            :([y1, y2] .~ MvNormalCholesky([mu1, mu2], L))), (:y1, :y2, :x); conditioned = (:y1, :y2, :x))
-    # refused: undeclared factor `L` (P6, 05oe96l)
-    @test_throws SurfaceLoweringError lower_rkppl(_corr_surface(J2),
-        (:y1, :y2, :x); conditioned = (:y1, :y2, :x))
+    # refused: each row is one draw, so rows of outcome columns broadcast (P3)
+    plain = try
+        lower_rkppl(_corr_surface(F2.args..., :(eachrow(hcat(y1, y2)) ~
+            MvNormalCholesky.(eachrow(hcat(mu1, mu2)), Ref(L)))),
+            (:y1, :y2, :x); conditioned = (:y1, :y2, :x))
+    catch e
+        e
+    end
+    @test plain isa SurfaceLoweringError
+    @test occursin("rows of outcome columns broadcast with `.~`",
+        sprint(showerror, plain))
+    # refused: undeclared factor `L` (P6, 05oe96l). Without its declarations
+    # the statement is a general row density, whose unknown name is refused
+    # when the kernel is built.
+    @test_throws ContractValidationError build_kernel(bind_data(lower_rkppl(
+        _corr_surface(J2), (:y1, :y2, :x); conditioned = (:y1, :y2, :x)),
+        _corr_data2()))
     # refused: mean width != outcome width (malformed distribution)
     @test_throws SurfaceLoweringError lower_rkppl(
-        _corr_surface(F2.args..., :([y1, y2] ~ MvNormalCholesky([mu1], L))),
+        _corr_surface(F2.args..., :(eachrow(hcat(y1, y2)) .~
+            MvNormalCholesky.(eachrow(hcat(mu1)), Ref(L)))),
         (:y1, :y2, :x); conditioned = (:y1, :y2, :x))
     # refused: `y3` is not data (missing data name / undeclared, P6)
-    @test_throws SurfaceLoweringError lower_rkppl(
-        _corr_surface(F2.args..., :([y1, y3] ~ MvNormalCholesky([mu1, mu2], L))),
-        (:y1, :y2, :x); conditioned = (:y1, :y2, :x))
+    unbound = try
+        lower_rkppl(_corr_surface(F2.args..., :(eachrow(hcat(y1, y3)) .~
+            MvNormalCholesky.(eachrow(hcat(mu1, mu2)), Ref(L)))),
+            (:y1, :y2, :x); conditioned = (:y1, :y2, :x))
+    catch e
+        e
+    end
+    @test unbound isa SurfaceLoweringError
+    @test occursin("joint outcome y3 is not data", sprint(showerror, unbound))
     # refused: outcome listed twice (single assignment)
     @test_throws SurfaceLoweringError lower_rkppl(
-        _corr_surface(F2.args..., :([y1, y1] ~ MvNormalCholesky([mu1, mu2], L))),
+        _corr_surface(F2.args..., :(eachrow(hcat(y1, y1)) .~
+            MvNormalCholesky.(eachrow(hcat(mu1, mu2)), Ref(L)))),
         (:y1, :y2, :x); conditioned = (:y1, :y2, :x))
-    # refused: `Normal` over a vector mean and matrix factor is a Julia MethodError (P3; malformed distribution)
+    # refused: `Normal` over a mean row and a matrix factor is a Julia MethodError (P3; malformed distribution)
     @test_throws SurfaceLoweringError lower_rkppl(
-        _corr_surface(F2.args..., :([y1, y2] ~ Normal([mu1, mu2], L))), (:y1, :y2, :x); conditioned = (:y1, :y2, :x))
-    # refused: broadcasting a multivariate over means for one outcome is malformed (P3)
-    @test_throws SurfaceLoweringError lower_rkppl(
+        _corr_surface(F2.args..., :(eachrow(hcat(y1, y2)) .~
+            Normal.(eachrow(hcat(mu1, mu2)), Ref(L)))),
+        (:y1, :y2, :x); conditioned = (:y1, :y2, :x))
+    # refused: `hcat` joins columns of one length, so a number beside a
+    # column is a Julia error; it is not broadcast down the rows (P3)
+    for number in (:a1, 0.2, :(2 * a1))
+        mixed = try
+            lower_rkppl(_corr_surface(F2.args..., :(eachrow(hcat(y1, y2)) .~
+                MvNormalCholesky.(eachrow(hcat($number, mu2)), Ref(L)))),
+                (:y1, :y2, :x); conditioned = (:y1, :y2, :x))
+        catch e
+            e
+        end
+        @test mixed isa SurfaceLoweringError
+        @test occursin("`hcat` joins columns of one length", sprint(showerror, mixed))
+    end
+    # refused: broadcasting a multivariate constructor over two mean vectors
+    # and an unshared factor for one outcome is Julia's broadcast error (P3).
+    # Since 0.1.291 the dotted constructor keeps its Julia meaning, so the
+    # error is raised when the density is evaluated.
+    unshared = bind_data(lower_rkppl(
         _corr_surface(F2.args..., :(y1 .~ MvNormalCholesky.([mu1, mu2], L))),
-        (:y1, :y2, :x); conditioned = (:y1, :y2, :x))
+        (:y1, :y2, :x); conditioned = (:y1, :y2, :x)), _corr_data2())
+    unshared_built = build_kernel(unshared)
+    @test_throws DimensionMismatch _query(unshared_built.spec, unshared,
+        :likelihood, [0.1 * i for i in 1:unshared_built.layout.total])
     # Factor-statement errors.
     # refused: LKJ dimension K = 0 (mathematically invalid)
     @test_throws SurfaceLoweringError lower_rkppl(
@@ -532,7 +574,7 @@ _corr_surface(extra...) =
     # An explicitly defined factor is also an ordinary value in its means.
     value_mean = lower_rkppl(_corr_surface(F2.args...,
         :(mu3 = L[1, 1] .+ b1 .* x),
-        :([y1, y2] ~ MvNormalCholesky([mu3, mu2], L))),
+        :(eachrow(hcat(y1, y2)) .~ MvNormalCholesky.(eachrow(hcat(mu3, mu2)), Ref(L)))),
         (:y1, :y2, :x); conditioned = (:y1, :y2, :x))
     @test validate_structure(bind_data(value_mean, _corr_data2())) === nothing
     # Refused: duplicate explicit declarations still violate single assignment.
@@ -549,6 +591,104 @@ end
     @test occursin("_ppl_mvn_Le_", src) # row-scaled L entries
     @test occursin("_ppl_prior_L_L_corr", src) # LKJ prior node
     @test occursin("plate", src) # the row-grouped plate
+end
+
+# The mean columns follow `hcat`: columns of one value per row, or one row of
+# numbers that broadcasts over the outcome rows. A filled column states a
+# shared mean beside a varying one.
+@testset "correlated mean columns follow hcat" begin
+    cols = _corr_data2()
+    factor = quote
+        L_scales[1:2] .~ Exponential.(1.0)
+        L_L_corr ~ LKJCholesky(2, 2.0)
+        L = L_scales .* L_L_corr
+    end
+    function likelihood(means...; definitions = ())
+        plan = lower_rkppl(Expr(:block, :(a1 ~ Normal(0, 1)), :(a2 ~ Normal(0, 1)),
+            :(b2 ~ Normal(0, 1)), definitions..., factor.args...,
+            :(eachrow(hcat(y1, y2)) .~
+                MvNormalCholesky.(eachrow(hcat($(means...))), Ref(L)))),
+            (:y1, :y2, :x); conditioned = (:y1, :y2, :x))
+        bound = bind_data(plan, cols)
+        built = build_kernel(bound)
+        u = [0.5, -0.25, 0.1, 0.3, -0.1, 0.7]
+        nt = constrain(built.layout, u)
+        @test only(plan.responses).family === MvNormalCholeskyFam
+        _check_gradient(built.spec, bound, u)
+        return _query(built.spec, bound, :likelihood, u), nt
+    end
+    function oracle(nt, m1, m2)
+        L = Diagonal(Vector(nt.L_scales)) * Matrix(nt.L_L_corr)
+        return sum(logpdf(MvNormal([m1(i), m2(i)], L * L'),
+            [cols[:y1][i], cols[:y2][i]]) for i in eachindex(cols[:x]))
+    end
+    # One row of numbers is the mean of every outcome row.
+    value, nt = likelihood(:a1, :(2 * a2))
+    @test value ≈ oracle(nt, _ -> nt.a1, _ -> 2 * nt.a2)
+    # A filled column beside a varying column, inline and as a definition.
+    varying(nt) = i -> nt.a2 + nt.b2 * cols[:x][i]
+    value, nt = likelihood(:(fill(a1, length(x))), :(a2 .+ b2 .* x))
+    @test value ≈ oracle(nt, _ -> nt.a1, varying(nt))
+    value, nt = likelihood(:mu1, :mu2; definitions = (
+        :(mu1 = fill(a1, length(x))), :(mu2 = a2 .+ b2 .* x)))
+    @test value ≈ oracle(nt, _ -> nt.a1, varying(nt))
+    # A filled column of another length fails as `hcat` does.
+    short = bind_data(lower_rkppl(Expr(:block, :(a1 ~ Normal(0, 1)),
+        :(a2 ~ Normal(0, 1)), :(b2 ~ Normal(0, 1)), :(mu1 = fill(a1, 3)),
+        :(mu2 = a2 .+ b2 .* x), factor.args...,
+        :(eachrow(hcat(y1, y2)) .~
+            MvNormalCholesky.(eachrow(hcat(mu1, mu2)), Ref(L)))),
+        (:y1, :y2, :x); conditioned = (:y1, :y2, :x)), cols)
+    short_built = build_kernel(short)
+    # refused: columns of 3 and 4 values (Julia DimensionMismatch)
+    @test_throws DimensionMismatch _query(short_built.spec, short, :likelihood,
+        [0.5, -0.25, 0.1, 0.3, -0.1, 0.7])
+end
+
+@testset "a docstring before joint rows documents each outcome column" begin
+    model = @rkppl begin
+        a ~ Normal(0, 1)
+        L_scales[1:2] .~ Exponential.(1)
+        L_L_corr ~ LKJCholesky(2, 2)
+        L = L_scales .* L_L_corr
+        "Correlated outcomes."
+        eachrow(hcat(y1, y2)) .~ MvNormalCholesky.(eachrow(hcat(a, a)), Ref(L))
+    end
+    documented = Dict(d.path => d.markdown for d in rkppl_documentation(model))
+    @test occursin("Correlated outcomes.", documented[(:y1,)])
+    @test occursin("Correlated outcomes.", documented[(:y2,)])
+    plan = model() | (; y1 = [0.2, 0.4], y2 = [0.1, -0.3])
+    @test only(plan.responses).family === MvNormalCholeskyFam
+end
+
+# The bracketed spelling remains for consumers that still generate it. It
+# states the same response, and reads each mean as a location that
+# broadcasts down the rows.
+@testset "bracketed joint compatibility form" begin
+    F2 = quote
+        L_scales[1:2] .~ Exponential.(1.0)
+        L_L_corr ~ LKJCholesky(2, 2.0)
+        L = L_scales .* L_L_corr
+    end
+    bracketed = lower_rkppl(_corr_surface(F2.args...,
+        :([y1, y2] ~ MvNormalCholesky([mu1, mu2], L))),
+        (:y1, :y2, :x); conditioned = (:y1, :y2, :x))
+    rows = _corr_plan2()
+    a, b = only(bracketed.responses), only(rows.responses)
+    @test (a.family, a.response, a.extra_responses, a.predictor, a.extra_predictors,
+        a.factor_scales, a.factor_corr, a.label) == (b.family, b.response,
+        b.extra_responses, b.predictor, b.extra_predictors, b.factor_scales,
+        b.factor_corr, b.label)
+    bound_a, bound_b = bind_data(bracketed, _corr_data2()), bind_data(rows, _corr_data2())
+    @test string(kernel_expr(bound_a, assign_layout(bound_a))) ==
+        string(kernel_expr(bound_b, assign_layout(bound_b)))
+    # refused: the bracketed form groups rows with `~`, never `.~` (P3)
+    @test_throws SurfaceLoweringError lower_rkppl(
+        _corr_surface(F2.args...,
+            :([y1, y2] .~ MvNormalCholesky([mu1, mu2], L))), (:y1, :y2, :x); conditioned = (:y1, :y2, :x))
+    # refused: `Normal` over a vector mean and matrix factor is a Julia MethodError (P3; malformed distribution)
+    @test_throws SurfaceLoweringError lower_rkppl(
+        _corr_surface(F2.args..., :([y1, y2] ~ Normal([mu1, mu2], L))), (:y1, :y2, :x); conditioned = (:y1, :y2, :x))
 end
 
 # Warm bytes of one gradient call, behind a function barrier so that the
@@ -573,7 +713,8 @@ end
         ys = [Symbol(:y, k) for k in 1:K]
         push!(body.args, :(L_scales[1:$K] .~ Exponential.(1.0)),
             :(L_L_corr ~ LKJCholesky($K, 2.0)), :(L = L_scales .* L_L_corr),
-            :([$(ys...)] ~ MvNormalCholesky([$((Symbol(:mu, k) for k in 1:K)...)], L)))
+            :(eachrow(hcat($(ys...))) .~ MvNormalCholesky.(
+                eachrow(hcat($((Symbol(:mu, k) for k in 1:K)...))), Ref(L))))
         data = Dict{Symbol,AbstractVector}(:x => [0.5, -1.0, 1.5, 0.0, 0.3])
         for k in 1:K
             data[ys[k]] = [0.1k * sin(i + k) for i in 1:5]

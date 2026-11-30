@@ -13,7 +13,7 @@ function _cv_joint_build(n; sampled = true)
         F = sd .* C
         mu1 = a .+ b .* x
         mu2 = b .- a .* x
-        [y1, y2] ~ MvNormalCholesky([mu1, mu2], F)
+        eachrow(hcat(y1, y2)) .~ MvNormalCholesky.(eachrow(hcat(mu1, mu2)), Ref(F))
     end
     data = Dict(:x => [0.1i for i in 1:n],
         :y1 => [0.2 * sin(i) for i in 1:n], :y2 => [0.3 * cos(i) for i in 1:n])
@@ -52,7 +52,7 @@ end
             $declaration
             C ~ LKJCholesky(2, 2.3)
             F = sd .* C
-            [y1, y2] ~ MvNormalCholesky([0.0, 0.0], F)
+            eachrow(hcat(y1, y2)) .~ MvNormalCholesky.(eachrow(hcat(0.0, 0.0)), Ref(F))
         end
         @test_throws ContractValidationError lower_rkppl(ast, (:y1, :y2);
             conditioned = (:y1, :y2))

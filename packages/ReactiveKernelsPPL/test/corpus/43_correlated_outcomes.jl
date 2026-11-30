@@ -10,5 +10,5 @@ begin
     L_scales[1:2] .~ Exponential.(1.0)
     L_L_corr ~ LKJCholesky(2, 2.0)
     L = L_scales .* L_L_corr
-    [y1, y2] ~ MvNormalCholesky([mu1, mu2], L)
+    eachrow(hcat(y1, y2)) .~ MvNormalCholesky.(eachrow(hcat(mu1, mu2)), Ref(L))
 end

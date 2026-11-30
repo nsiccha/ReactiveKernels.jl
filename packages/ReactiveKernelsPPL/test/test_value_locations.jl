@@ -141,9 +141,12 @@ end
     data = Dict{Symbol,Any}(:y => [0.1, 0.3, -0.2, 0.7],
         :z => [0.5, -0.2, 0.1, 0.3], :x => [0.5, -0.2, 0.1, 0.7])
     for loc in _VL_LOCATIONS
+        # `hcat` joins columns of one length: a number sits beside a number
+        # (one mean row, which broadcasts), a column beside a filled column.
+        other = loc == "x" ? "fill(0.2,length(x))" : "0.2"
         prog = _vl_program("a ~ Normal(0,1); m = exp(a); " *
             "L_scales[1:2] .~ Exponential.(1); L_L_corr ~ LKJCholesky(2,2); L = L_scales .* L_L_corr; " *
-            "[y,z] ~ MvNormalCholesky([$loc,0.2],L)")
+            "eachrow(hcat(y,z)) .~ MvNormalCholesky.(eachrow(hcat($loc,$other)),Ref(L))")
         bound, built, _, _ = _bare_query(prog, data)
         @test [p.name for p in bound.predictors] == [:y_joint_1, :z_joint_2]
         u = _vl_probe(built); nt = constrain(built.layout, u)
@@ -173,7 +176,7 @@ function _vl_increment2_programs(levels)
             "y .~ Ordinal.(StoppingRatio(),LogitLink(),a,Ref(c))",
             Dict{Symbol,Any}(:y => levels)),
         ("a ~ Normal(0,1); L_scales[1:2] .~ Exponential.(1); L_L_corr ~ LKJCholesky(2,2); L = L_scales .* L_L_corr; " *
-            "[y,z] ~ MvNormalCholesky([a,0.2],L)",
+            "eachrow(hcat(y,z)) .~ MvNormalCholesky.(eachrow(hcat(a,0.2)),Ref(L))",
             Dict{Symbol,Any}(:y => [0.1, -0.3, 0.7], :z => [0.4, 0.7, -0.2])),
     ]
 end

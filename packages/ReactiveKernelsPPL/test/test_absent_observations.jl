@@ -199,7 +199,7 @@ end
             L = sd .* C
             mu1 = a1 .+ x
             mu2 = a2 .- x
-            [y1, y2] ~ MvNormalCholesky([mu1, mu2], L)
+            eachrow(hcat(y1, y2)) .~ MvNormalCholesky.(eachrow(hcat(mu1, mu2)), Ref(L))
         end, fit = Dict{Symbol,Any}(:x => X, :y1 => sin.(X), :y2 => cos.(X)),
             design = Dict{Symbol,Any}(:x => X[1:3]), value = :mu2,
             oracle = (nt, d) -> nt.a2 .- d[:x]),
