@@ -14,10 +14,27 @@ _dm_concentrations(k::Integer) = ones(k)
     return coefficient
 end
 
+# Each cell is the log rising factorial loggamma(y + a) - loggamma(a). While
+# every concentration is below _LOGRISING_STIRLING_MIN, loggamma(a) is at most
+# about 1164, so the difference loses at most about 3e-13 to cancellation,
+# and it reuses the retained loggamma(a): one log-gamma per cell, which
+# `logrising` cannot reuse. From there on the difference loses its increment
+# (absolute error about eps * a * log a, all of it near a = 1e16), so every
+# cell takes `logrising`, which keeps it at every concentration. The choice is
+# made once per law, not per cell: a branch in each cell cost about 15 % of
+# the density at small concentrations.
 @kernel _dm_supported_density(counts, checked_alpha, alpha_loggamma,
         shared::Float64, coefficient::Float64) = begin
     cells = plate(counts, checked_alpha, alpha_loggamma) do y, a, lg
         loggamma(Float64(y) + a) - lg
+    end
+    return coefficient + shared + sum(cells)
+end
+
+@kernel _dm_supported_rising_density(counts, checked_alpha,
+        shared::Float64, coefficient::Float64) = begin
+    cells = plate(counts, checked_alpha) do y, a
+        logrising(a, y)
     end
     return coefficient + shared + sum(cells)
 end
@@ -42,7 +59,10 @@ Endpoints: `logpdf(observed)`.
     # Retaining this vector separates shared concentration terms from the
     # count-dependent inner plate when many events use the same alpha.
     alpha_loggamma = loggamma.(checked_alpha)
-    shared::Float64 = loggamma(alpha_sum) - loggamma(checked_n + alpha_sum)
+    # loggamma(alpha_sum) - loggamma(n + alpha_sum), which cancels the same
+    # way once alpha_sum is large; the law tends to the multinomial there.
+    shared::Float64 = -logrising(alpha_sum, checked_n)
+    literal::Bool = maximum(checked_alpha; init = 0.0) < _LOGRISING_STIRLING_MIN
 
     logpdf(observed)::Float64 = begin
         # Count-only work must not acquire a dependency on alpha through a
@@ -51,7 +71,9 @@ Endpoints: `logpdf(observed)`.
         valid::Bool = length(observed) == length(checked_alpha) ? coefficient != -Inf :
             throw(DimensionMismatch("counts and concentrations must have equal lengths"))
         if valid
-            _dm_supported_density(observed, checked_alpha, alpha_loggamma, shared, coefficient)
+            literal ?
+                _dm_supported_density(observed, checked_alpha, alpha_loggamma, shared, coefficient) :
+                _dm_supported_rising_density(observed, checked_alpha, shared, coefficient)
         else
             -Inf
         end

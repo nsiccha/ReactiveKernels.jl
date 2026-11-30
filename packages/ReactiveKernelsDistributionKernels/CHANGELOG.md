@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.1.19
+
+- `negative_binomial(r, p)` and `dirichlet_multinomial(n, alpha)` keep their
+  shape and concentration terms at a large shape. Both wrote the log rising
+  factorial as the difference `loggamma(y + a) - loggamma(a)`, which loses
+  its increment once `a` is large (absolute error about `eps * a * log a`):
+  `negative_binomial` was 1e-3 off at `r = 1e12` and 4 nats off at
+  `r = 1e15`, where the reverse pass also rounded the shape's slope to 0, and
+  `dirichlet_multinomial` was 73 nats off at a total concentration of 1e16,
+  with a positive log density. `negative_binomial` now calls `logrising`, as
+  `negative_binomial2` does, and tends to the Poisson. `dirichlet_multinomial`
+  takes `logrising` for its shared term, and for every cell once any
+  concentration reaches 256; while all are below 256 its cells keep the
+  difference with the retained `loggamma(alpha)`, which is accurate there. It
+  tends to the multinomial.
+
 ## 0.1.18
 
 - `beta_binomial`'s density keeps its dependence on the mean at a large

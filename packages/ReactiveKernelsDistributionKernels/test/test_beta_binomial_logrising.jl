@@ -1,6 +1,6 @@
 using ReactiveKernels, ReactiveKernelsDistributionKernels, Test
 using ReactiveKernelsDistributionKernels.DistributionKernelSources: beta_binomial,
-    negative_binomial2
+    negative_binomial2, negative_binomial
 using DifferentiationInterface: AutoEnzyme, gradient
 import Enzyme, SpecialFunctions
 
@@ -128,5 +128,43 @@ end
         @test abs(nb2(y, mu, phi) - poisson) <= bound
         slope = only(gradient(v -> nb2(y, mu, exp(v[1])), backend, [log_phi]))
         @test abs(slope) <= bound
+    end
+end
+
+@testset "negative_binomial(r, p) at a large shape" begin
+    # The shape term was loggamma(y + r) - loggamma(r), which cancels at a
+    # large r (4 nats at r = 1e15, y = 3), and the reverse pass summed
+    # digamma(y + r) + log(p) - digamma(r), which rounds the shape's slope to
+    # 0 there. The oracle is the lpmf at the exact Float64 inputs; its slope
+    # in log r is at fixed p. With p = r / (r + mu) the law tends to the
+    # Poisson of its mean.
+    backend = AutoEnzyme(; mode = Enzyme.Reverse)
+    nb1 = prepare(negative_binomial.logpdf; have = (:observed, :r, :p), want = :logpdf)
+    oracle(f) = setprecision(f, BigFloat, 1024)
+    lg, psi = SpecialFunctions.loggamma, SpecialFunctions.digamma
+    for (y, mu) in ((0, 2.5), (3, 2.5), (40, 30.0), (64, 60.0), (70, 60.0), (900, 1000.0)),
+            r in (255.0, 256.0, 1e6, 1e9, 2.0^30 + 1, 1e12, 1e15)
+        p = r / (r + mu)
+        expected, slope, mean = oracle() do
+            R, P = big(r), big(p)
+            (Float64(lg(y + R) - lg(R) - lg(big(y) + 1) + R * log(P) + y * log1p(-P)),
+             Float64(R * (psi(y + R) - psi(R) + log(P))),
+             Float64(R * (1 - P) / P))
+        end
+        tol = 64 * eps() * (y + 1 + mu) * log(r)
+        @test nb1(y, r, p) ≈ expected atol = tol
+        g = only(gradient(v -> nb1(y, v[1], p), backend, [r]))
+        @test r * g ≈ slope atol = tol
+        poisson = y * log(mean) - mean - lg(y + 1.0)
+        @test abs(nb1(y, r, p) - poisson) <= (y^2 + mean^2) / r + tol
+    end
+    # A shape beyond the product range at a probability away from 1.
+    for (y, r) in ((0, 3e9), (5, 3e9), (65, 1e7), (2000, 1e12))
+        p = 0.4
+        expected = oracle() do
+            R = big(r)
+            Float64(lg(y + R) - lg(R) - lg(big(y) + 1) + R * log(big(p)) + y * log1p(-big(p)))
+        end
+        @test nb1(y, r, p) ≈ expected rtol = 1e-14
     end
 end
