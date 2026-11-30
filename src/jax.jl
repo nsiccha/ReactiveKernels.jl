@@ -3661,8 +3661,15 @@ function _jax_authored_dtype_test(code, T)
     T === Integer && return "jnp.issubdtype(" * code * ", jnp.integer) or " * code * " == jnp.bool_"
     T === AbstractFloat && return "jnp.issubdtype(" * code * ", jnp.floating)"
     T <: Union{Bool,Integer,AbstractFloat} && isconcretetype(T) || return nothing
-    T === Float64 && _jax_float_type() === Float32 &&
-        return code * " == jnp.float64 or " * code * " == jnp.float32"
+    # A float32 module runs without JAX's 64-bit mode, which stores a 64-bit
+    # array at 32 bits; imported after a float64 module it keeps 64. Either
+    # representation satisfies a 64-bit declaration, named by its kind and
+    # width so the module names no 64-bit dtype.
+    if _jax_float_type() === Float32 && T !== Bool && sizeof(T) == 8
+        kind = T <: AbstractFloat ? "jnp.floating" : T <: Signed ? "jnp.signedinteger" :
+               "jnp.unsignedinteger"
+        return "jnp.issubdtype(" * code * ", " * kind * ") and " * code * ".itemsize >= 4"
+    end
     code * " == " * _jax_dtype(T)
 end
 function _jax_authored_argument(ctx, T, x::_PyVal; boundary = false)
@@ -4783,6 +4790,23 @@ package adds one for its own function with a method of this function.
 """
 _jax_elementwise_call(ctx::_JaxContext, f, args::Vector{_PyVal}) = nothing
 
+# The value of Python arithmetic on numeric literals and `pi` (`2 / jnp.pi`),
+# computed as Python does in float64, or `nothing` for any other code or a
+# value that is not finite.
+function _jax_constant_real(code::AbstractString)
+    value = _jax_constant_real(Meta.parse(code; raise = false))
+    value === nothing || isfinite(value) ? value : nothing
+end
+_jax_constant_real(x::Real) = x isa Bool ? nothing : Float64(x)
+function _jax_constant_real(ex)
+    (ex == :(jnp.pi) || ex == :(np.pi)) && return Float64(π)
+    ex isa Expr && ex.head === :call || return nothing
+    op, terms = ex.args[1], map(_jax_constant_real, ex.args[2:end])
+    any(isnothing, terms) && return nothing
+    op === :- && length(terms) == 1 && return -only(terms)
+    length(terms) == 2 && op in (:+, :-, :*, :/) || return nothing
+    op === :+ ? +(terms...) : op === :- ? -(terms...) : op === :* ? *(terms...) : /(terms...)
+end
 function _jax_real_sqrt(ctx::_JaxContext, x::_PyVal)
     # Julia rejects negative real inputs; NaN and signed zero are valid.
     # Padded broadcast storage contains no authored scalar invocations.
@@ -4790,8 +4814,15 @@ function _jax_real_sqrt(ctx::_JaxContext, x::_PyVal)
     valid = api * ".logical_not(" * _py_atom(x.code) * " < 0)"
     mask = _jax_padded_mask(x)
     mask === nothing || (valid = api * ".where(" * replace(mask, "jnp." => api * ".") * ", " * valid * ", True)")
-    _jax_call(ctx, _runtime_check, [_PyVal(api * ".all(" * valid * ")", Bool, x.static),
-        _PyVal(repr("DomainError: sqrt of a negative real value"), DomainError)])
+    # A constant operand (`sqrt(2.0)`, `sqrt(2 / π)`) is decided while
+    # emitting, so no raise is emitted where none can happen: a shared helper
+    # cannot mask one, and its callers under a data branch refuse its checks.
+    literal = x.static && mask === nothing ? _jax_constant_real(x.code) : nothing
+    if literal === nothing || literal < 0
+        _jax_call(ctx, _runtime_check, [_PyVal(literal === nothing ? api * ".all(" * valid * ")" : "False",
+                                               Bool, x.static),
+            _PyVal(repr("DomainError: sqrt of a negative real value"), DomainError)])
+    end
     _jax_result(sqrt, [x], "jnp.sqrt(" * x.code * ")")
 end
 function _jax_elementwise_call(ctx::_JaxContext, ::typeof(sqrt), args::Vector{_PyVal})
@@ -6919,7 +6950,9 @@ end
 _jax_call_positional(ctx::_JaxContext, ::typeof(promote_type), args::Vector{_PyVal}) =
     _jax_type_value(promote_type(map(_jax_type_of, args)...))
 function _jax_call_positional(ctx::_JaxContext, ::typeof(floatmax), args::Vector{_PyVal})
-    T = isempty(args) ? Float64 : _jax_type_of(only(args))
+    # `floatmax(T)` of a type, or `floatmax(x)` of a value's type.
+    T = isempty(args) ? Float64 :
+        something(_jax_type_of_value(only(args)), _jax_type_of(only(args)))
     T in (Float32, Float64) || _jax_error("`floatmax` of ", T, _jax_where(ctx))
     return _jax_literal(floatmax(T === Float32 ? Float32 : _jax_float_type()))
 end
@@ -7442,19 +7475,65 @@ function _jax_rule_primal(ctx::_JaxContext, rule, Primal, args::Vector{_PyVal})
     _PyVal(value.code, T)
 end
 
-function _jax_rule_body(ctx::_JaxContext, spec, ops, args::Vector{_PyVal})
+# The steps of a rule body that check its arguments before any operation
+# (`_lower_with_ops` runs a check reading only inputs at entry).
+function _jax_rule_entry_checks(spec)
+    signature, steps, _ = spec
+    entry = Int[]
+    for (k, (output, index, arguments)) in enumerate(steps)
+        index === :local && continue
+        output === nothing && all(a -> a isa Symbol && a in signature, arguments) || break
+        push!(entry, k)
+    end
+    entry
+end
+
+# A scalar rule's helpers are shared by every call site and translated without
+# the caller's branch guard, so its entry checks run at each call site instead:
+# a check that fails under a data-dependent branch then fails for the lanes
+# that take the call, as natively. Every cut checks the same arguments.
+function _jax_rule_call_checks!(ctx::_JaxContext, specs, args::Vector{_PyVal})
+    emitted = Set{Any}()
+    for spec in specs
+        env = Dict{Symbol,_PyVal}(zip(spec[1], args))
+        for k in _jax_rule_entry_checks(spec)
+            _, index, arguments = spec[2][k]
+            (index, arguments) in emitted && continue
+            push!(emitted, (index, arguments))
+            _jax_call(ctx, _rule_step_check(index), _PyVal[env[a] for a in arguments])
+        end
+    end
+end
+
+function _jax_rule_body(ctx::_JaxContext, spec, ops, args::Vector{_PyVal};
+                        entry_checks::Bool = true)
     signature, steps, ret = spec
     env = Dict{Symbol,_PyVal}(zip(signature, args))
-    for (output, index, arguments) in steps
-        op = ops[index]
+    # The rule's authored declarations (`_rule_step_declared_type`): a
+    # declared local converts its assignment, as a plan's declared local does.
+    declared = Dict{Symbol,Any}()
+    assign!(name, v) = env[name] = haskey(declared, name) ?
+        _jax_declared_conversion(ctx, declared[name], v) : v
+    skipped = entry_checks ? Int[] : _jax_rule_entry_checks(spec)
+    for (k, (output, index, arguments)) in enumerate(steps)
+        if index === :local
+            declared[output] = _rule_step_declared_type(arguments)
+            continue
+        end
+        k in skipped && continue
         inputs = _PyVal[a isa Symbol ? env[a] : _jax_literal(a) for a in arguments]
-        v = _jax_call(ctx, op, inputs)
+        if output === nothing
+            # An authored argument check, emitted as a plan's own checks are.
+            _jax_call(ctx, _rule_step_check(index), inputs)
+            continue
+        end
+        v = _jax_call(ctx, ops[index], inputs)
         if output isa Symbol
-            env[output] = v
+            assign!(output, v)
         else
             bound = _jax_bind!(ctx, :outputs, v)
             for (k, o) in enumerate(output)
-                env[o] = _jax_tuple_element(ctx, bound, _jax_literal(k))
+                assign!(o, _jax_tuple_element(ctx, bound, _jax_literal(k)))
             end
         end
     end
@@ -7477,7 +7556,9 @@ function _jax_rule_function(ctx, name, spec, ops, types; owner = name,
     function emit()
         arguments = layouts === nothing ? [_PyVal(p, T) for (p, T) in zip(params, types)] :
             [_jax_port_unpack(inner, p, T, layout) for (p, T, layout) in zip(params, types, layouts)]
-        _jax_rule_body(inner, spec, ops, arguments)
+        # A guarded helper masks its own checks with its caller's activity;
+        # an unguarded one's callers check its arguments (`_jax_rule_call_checks!`).
+        _jax_rule_body(inner, spec, ops, arguments; entry_checks = guarded)
     end
     result = guarded ? _jax_with_function_guard(emit, scope, guard) :
                        _jax_shared_function(emit, ctx, owner)
@@ -7526,6 +7607,7 @@ function _jax_scalar_rule(ctx::_JaxContext,
         ctx.mod.helper_names[(:scalar_cuts, name)] = calls
         _jax_scalar_jvp!(ctx, name, N, Cuts, calls)
     end
+    _jax_rule_call_checks!(ctx, (Primal, Cuts...), args)
     _jax_shared_guard_check(ctx, name)
     value = _PyVal(name * "(" * _jax_args(args) * ")", _jax_return_type(rule, collect(types)))
     shared = _jax_guarded_scalar(ctx, name, args, value, N, Cuts)
