@@ -54,6 +54,14 @@ end
     y = x
 end
 
+@kernel range_history(n::Int64, a::Float64) = begin
+    indices = 2:n
+    ys = scan(indices; init = 0.0, history = [a]) do carry, i, earlier
+        (carry, earlier[i - 1] + a)
+    end
+    total = sum(ys)
+end
+
 @testset "Portable C++ status and call-owned storage" begin
     sources = [
         cpp_source(aliases; want = :result, name = :portable_aliases, runtime = :portable),
@@ -62,6 +70,8 @@ end
         cpp_source(mutable_scan; want = :total, name = :portable_mutable_scan, runtime = :portable),
         cpp_source(trajectory; want = :ys, name = :portable_trajectory, runtime = :portable),
         cpp_source(input_vector; want = :y, name = :portable_input, runtime = :portable),
+        cpp_source(range_history; want = :total, name = :portable_range_history, runtime = :portable),
+        cpp_source(range_history; want = :indices, name = :portable_range, runtime = :portable),
     ]
     @test all(s -> !occursin("throw ", s) && !occursin("std::vector", s), sources)
     @test all(s -> !occursin("__RK_CPP_ERROR_RETURN__", s), sources)
@@ -83,6 +93,8 @@ end
                 scanptr = Libdl.dlsym(handle, :portable_mutable_scan)
                 trajectoryptr = Libdl.dlsym(handle, :portable_trajectory)
                 inputptr = Libdl.dlsym(handle, :portable_input)
+                rangehistptr = Libdl.dlsym(handle, :portable_range_history)
+                rangeptr = Libdl.dlsym(handle, :portable_range)
                 output = Ref(-99.0)
                 for n in (0, 1, 7), theta in (-1.0, 0.0, 2.0)
                     @test ccall(aliasptr, Cint, (Int64, Cdouble, Ref{Cdouble}), n, theta, output) == 0
@@ -123,6 +135,15 @@ end
                     end
                 end
                 @test ccall(aliasptr, Cint, (Int64, Cdouble, Ref{Cdouble}), -1, 1.0, output) == 2
+                for n in (0, 1, 7)
+                    @test ccall(rangehistptr, Cint, (Int64, Cdouble, Ref{Cdouble}), n, 0.5, output) == 0
+                    @test output[] == prepare(range_history; want = :total)(n, 0.5)
+                    result = zeros(Int64, max(0, n - 1))
+                    count = Ref(Int64(-1))
+                    @test ccall(rangeptr, Cint, (Int64, Cdouble, Ptr{Int64}, Int64, Ref{Int64}),
+                        n, 0.5, result, length(result), count) == 0
+                    @test result == collect(2:n)
+                end
             finally
                 Libdl.dlclose(handle)
             end

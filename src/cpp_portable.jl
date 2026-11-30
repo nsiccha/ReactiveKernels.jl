@@ -14,7 +14,8 @@ end
 function _cpp_wrap(ctx, lines, T; owned = true)
     body = join("  " .* lines, "\n")
     if _cpp_is_portable(ctx)
-        type = T <: AbstractVector && !owned ? "rk_cpp::view<$(_cpp_type(eltype(T)))>" : _cpp_backend_type(ctx, T)
+        type = T <: AbstractVector && !(T <: AbstractUnitRange) && !owned ?
+            "rk_cpp::view<$(_cpp_type(eltype(T)))>" : _cpp_backend_type(ctx, T)
         body = replace(body, "__RK_CPP_ERROR_RETURN__" => type * "{}")
         return "([&]() -> $type {\n  if (rk_context.error) return $type{};\n" * body * "\n}())"
     end
@@ -313,10 +314,11 @@ function _cpp_portable_export(ctx, args, result, name)
     if scalar
         push!(lines, "  *$output = rk_result_value;")
     else
-        push!(lines, "  const int64_t n = rk_result_value.n;")
-        push!(lines, "  if ($output == nullptr && $capacity == 0) *$count = n;")
+        push!(lines, "  const int64_t n = rk_cpp::length(rk_context, rk_result_value);")
+        push!(lines, "  if (rk_context.error) { /* no result is published */ }")
+        push!(lines, "  else if ($output == nullptr && $capacity == 0) *$count = n;")
         push!(lines, "  else if ($capacity < n || $output == nullptr) rk_context.error = 6;")
-        push!(lines, "  else { for (int64_t i = 0; i < n; ++i) $output[i] = rk_result_value.data[i]; *$count = n; }")
+        push!(lines, "  else { for (int64_t i = 0; i < n; ++i) $output[i] = rk_cpp::get(rk_context, rk_result_value, i + 1); *$count = n; }")
     end
     push!(lines, "}")
     push!(lines, "rk_cpp::release(rk_context);")
