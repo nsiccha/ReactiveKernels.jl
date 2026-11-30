@@ -408,7 +408,7 @@ Base.@nospecializeinfer function _shared_data_plate(
     shared = _position_cell_kernel(_partial_subplan(template, inner.have, inner.want, rewritten),
                                    readable)
     Recipe(recipe.id, recipe.inputs, recipe.outputs,
-           _AuthoredPlateOp{typeof(shared),atomic}(shared, op.axis_checks),
+           _authored_plate_op(shared, atomic, op.axis_checks),
            recipe.cost, nothing, recipe.effectful, recipe.source)
 end
 

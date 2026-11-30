@@ -14,6 +14,7 @@ about a current release.
 | Weak-component mixture inference | [Frozen SMC schedules and mode mass](smc_weak_component/README.md) |
 | Sibling models of the benchmark shapes | [Near-miss probes](near_miss/README.md) |
 | Documentation history | [Research separation](docs-history/README.md) |
+| Preparation compiled per model | [First view of a new model](first_view_tables/README.md) |
 
 Run a selected driver in the environment documented beside it. Write newly
 generated receipts and figures to a scratch or output directory rather than

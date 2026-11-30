@@ -76,6 +76,7 @@ const _MATRIX_CORE_TESTS = (
     "test_graph_constructors.jl",
     "test_source_world_age.jl",
     "test_execution_sources.jl",
+    "test_fresh_table_compilation.jl",
     "test_error_policy.jl",
     "test_docs_navigation.jl",
     "test_kernel_objects.jl",

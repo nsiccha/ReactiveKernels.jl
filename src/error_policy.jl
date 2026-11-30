@@ -128,7 +128,7 @@ Base.@nospecializeinfer _kernel_ignore_throw_op(@nospecialize(op::_KernelSourceO
     getfield(op, :ignored_throws) === nothing ? op : getfield(op, :ignored_throws)
 function _kernel_ignore_throw_op(op::_AuthoredPlateOp{K,A}) where {K,A}
     kernel = prepare(op.kernel.plan; on_error = :ignore)
-    _AuthoredPlateOp{typeof(kernel),A}(kernel, op.axis_checks)
+    _authored_plate_op(kernel, A, op.axis_checks)
 end
 _kernel_ignore_throw_op(op::_AuthoredPlateCellOp) =
     _AuthoredPlateCellOp(_kernel_ignore_throw_op(op.plate), op.locality, op.rows,

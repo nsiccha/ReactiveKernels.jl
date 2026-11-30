@@ -2568,8 +2568,7 @@ function _jax_cell_split(g::Graph, r::Recipe, dependent::Set{ValueId}, hoisted::
     shared = Tuple(k for (k, i) in enumerate(kept) if i in atomic_inputs)
     added = Tuple(length(kept) .+ shared_outputs)
     plate = Recipe(r.id, (Tuple(r.inputs[i] for i in kept)..., values...), r.outputs,
-                   _AuthoredPlateOp{typeof(kernel),(shared..., added...)}(
-                       kernel, op.axis_checks),
+                   _authored_plate_op(kernel, (shared..., added...), op.axis_checks),
                    r.cost, r.cse_key, r.effectful, r.source)
     (; prefix, plate)
 end

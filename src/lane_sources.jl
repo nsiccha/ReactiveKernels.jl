@@ -85,9 +85,22 @@ _LaneKernel{N}(f::F, constants::C, callables::O) where {N,F,C,O} =
 # rest of the table is singleton source operations, so the callable holding
 # it stays isbits. A body that reads the table other than by literal index
 # keeps the whole table.
-function _native_table(ast::Expr, ops::Tuple)
+#
+# One method instance for every table: the table's type is the type of a
+# model's whole operation tuple (about 980 source records for a composed
+# simulation graph, 338,752 characters), and a method or closure specialized
+# on it compiled again for every new model (0.97 s of LLVM optimization in a
+# web-simulator first view, todo 181xtys). The tuple built from the entries
+# has the entries' concrete types, so the prepared program still reads a
+# concretely typed table.
+Base.@nospecializeinfer function _native_table(ast::Expr, @nospecialize(ops::Tuple))
     reads = _callable_reads(ast.args[2])
-    reads === nothing ? ops : ntuple(i -> i in reads ? ops[i] : nothing, length(ops))
+    reads === nothing && return ops
+    entries = Vector{Any}(undef, length(ops))
+    for i in eachindex(entries)
+        entries[i] = i in reads ? getfield(ops, i) : nothing
+    end
+    (entries...,)
 end
 
 # The lane kernel of a plan with one WANT that a destination form produces,

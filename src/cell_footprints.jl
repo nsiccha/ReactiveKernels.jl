@@ -266,7 +266,7 @@ end
 # both for selected top-level cells and for a producer plate's row window.
 function _footprint_plate_reads!(body, runtime_ops, runtime_recipes,
                                  program, atomic, args, values)
-    readplate = _AuthoredPlateOp{typeof(program),atomic}(program)
+    readplate = _authored_plate_op(program, atomic)
     reads = gensym(:cell_reads)
     _lower_authored_plate_native!(body, runtime_ops, runtime_recipes,
         readplate, args, values, reads, nothing; element_type = Vector{Int})

@@ -331,7 +331,7 @@ function _jax_chain_epilogue(ctx, p, recipe, body, tail, ports, inputs, mapped)
     rest = _partial_subplan(body, ports, body.want, tail)
     kernel = (; plan = rest)
     shared = Tuple(findall(!, mapped))
-    plate = _AuthoredPlateOp{typeof(kernel),shared}(kernel, ())
+    plate = _authored_plate_op(kernel, shared, ())
     additional = [Value(port.name, Any) for port in ports[length(body.have)+1:end]]
     residual = Recipe(recipe.id, (recipe.inputs..., additional...), recipe.outputs, plate,
                       recipe.cost, recipe.cse_key, recipe.effectful, recipe.source)
@@ -443,7 +443,7 @@ function _jax_chain_prefix(ctx, p, body, r, args, mapped, domain, guards)
     end
     cut = _partial_subplan(body, ports, Value[r.outputs...], [r])
     kernel = (; plan = cut)
-    plate = _AuthoredPlateOp{typeof(kernel),Tuple(findall(!, ismapped))}(kernel, ())
+    plate = _authored_plate_op(kernel, Tuple(findall(!, ismapped)), ())
     synthetic = Recipe(r.id, Tuple(Value(v.name, Any) for v in ports), r.outputs, plate,
                        r.cost, r.cse_key, r.effectful, r.source)
     before = _JAX_EFFECTS[]

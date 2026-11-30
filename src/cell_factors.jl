@@ -262,7 +262,7 @@ function _cell_factor_graph(p::Plan, original_ports, original_order;
                 scalar = prepare(small; have = roots, want = roots[findfirst(==(i), projected)])
                 checks = Tuple(Tuple(findfirst(==(j), projected) for j in check if j in projected)
                                for check in retained_checks)
-                plate = _AuthoredPlateOp{typeof(scalar),()}(scalar, checks)
+                plate = _authored_plate_op(scalar, (), checks)
                 output = fresh(:input, valtype(v))
                 _add_recipe!(g, (first(r.inputs), Tuple(r.inputs[j + 1] for j in projected)...),
                     (output,), _AuthoredPlateCellOp(plate, r.op.locality), r.cost,
