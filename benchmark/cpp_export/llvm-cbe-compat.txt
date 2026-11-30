@@ -5,6 +5,9 @@ Apply llvm-cbe-compat.patch, then llvm-cbe-freeze.patch, then
 llvm-cbe-bit-counts.patch to a separate upstream checkout, rebuild its
 llvm-cbe executable, then run:
   bash check_cbe_compat.sh /path/to/llvm-cbe NEW_OUTPUT_DIR gcc clang-21 clang-22
+llvm-cbe-int-widths.patch (see llvm-cbe-int-widths.txt) may be applied as
+well; the patches after the compat patch apply in any order, and the script
+passes with and without it.
 The script regenerates C from cbe_compat.ll, cbe_freeze.ll and
 cbe_bit_counts.ll; it never rewrites emitted C. It compares the freeze results
 and the bit counts with LLVM's own code for the same module, built by clang-22
@@ -52,8 +55,10 @@ without the compatibility patch):
   emitted text. ISO C has no freeze of its own: the guarantee rests on the
   rule that a compiler performs every access to a volatile object.
 - Not lowered, refused with the instruction and function named: a scalable
-  vector, and an integer of 65 to 127 bits. CBE computes those integers
-  wrongly without any freeze (cbe_unsupported_freeze.ll has the reasons).
+  vector (cbe_unsupported_freeze.ll), and an integer of 65 to 127 bits. With
+  llvm-cbe-int-widths.patch a scalar integer of that width is frozen at 128
+  bits and reduced to its width; inside an aggregate or vector it stays
+  refused.
 - The lowering cannot repair what CBE already turned into undefined C before
   the freeze, for example a shift by the bit width or more, which is poison
   in LLVM and undefined in C.
@@ -81,7 +86,9 @@ upstream alone and to upstream with only the compatibility patch):
   unspecified value. The price is one conditional move where the processor
   has no instruction that is defined for zero.
 - Not changed: integers of any other width keep upstream's loop, and a vector
-  still calls the scalar helper once per element.
+  still calls the scalar helper once per element. With
+  llvm-cbe-int-widths.patch an odd width up to 64 bits is counted on the C
+  integer that holds it and so has no loop either.
 
 2026-11-30 evidence on x86_64 Linux:
 GCC 15.2, Clang 21.1.8 and Clang 22.1.2, each in C17 and C23 mode, compiled
