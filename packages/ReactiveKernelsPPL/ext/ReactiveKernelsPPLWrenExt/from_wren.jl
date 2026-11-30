@@ -147,40 +147,18 @@ function _range_axis(t::WrenTranslation, range)
     return nothing
 end
 
-# The length of a loop range or declared axis, when the arguments determine it.
-function _extent(t::WrenTranslation, range)
-    if Meta.isexpr(range, :call, 3) && range.args[1] === :(:) && range.args[2] === 1
-        n = range.args[3]
-        n isa Integer && return Int(n)
-        n isa Symbol && haskey(t.values, n) && t.values[n] isa Integer && return Int(t.values[n])
-        Meta.isexpr(n, :call, 2) && n.args[1] === :length && haskey(t.values, n.args[2]) &&
-            return length(t.values[n.args[2]])
-        Meta.isexpr(n, :call, 3) && n.args[1] === :size && haskey(t.values, n.args[2]) &&
-            n.args[3] isa Integer && return size(t.values[n.args[2]], n.args[3])
-    elseif Meta.isexpr(range, :call, 2) && range.args[1] === :eachindex &&
-            _is_vector(t, range.args[2])
-        return length(t.values[range.args[2]])
-    elseif Meta.isexpr(range, :call, 3) && range.args[1] === :axes &&
-            haskey(t.values, range.args[2]) && range.args[3] isa Integer
-        return size(t.values[range.args[2]], range.args[3])
-    end
-    return nothing
-end
-
-# Whether a loop over `range` visits every element of the vector `name` once.
+# Whether a loop over `range` visits every element of the vector `name` once,
+# whatever the model's arguments are. The range is compared as written, never
+# by a length the arguments happen to have: the translated program must mean
+# the same for other arguments.
 function _covers(t::WrenTranslation, range, name::Symbol)
     range in (:(eachindex($name)), :(axes($name, 1)), :(1:length($name))) && return true
-    n = _extent(t, range)
-    if haskey(t.parameters, name)
-        declaration = t.statements[t.parameters[name]]
-        declaration isa Declaration || return false
-        declared = declaration.axes
-        declared !== nothing && length(declared) == 1 || return false
-        axis = only(declared)
-        return axis == range || axis == _range_axis(t, range) ||
-            (n !== nothing && n == _extent(t, axis))
-    end
-    return n !== nothing && _is_vector(t, name) && n == length(t.values[name])
+    haskey(t.parameters, name) || return false
+    declaration = t.statements[t.parameters[name]]
+    declaration isa Declaration || return false
+    declared = declaration.axes
+    declared !== nothing && length(declared) == 1 || return false
+    return only(declared) == range || only(declared) == _range_axis(t, range)
 end
 
 # ── Declarations ───────────────────────────────────────────────────────────

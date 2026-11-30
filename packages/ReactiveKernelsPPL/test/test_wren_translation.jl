@@ -208,12 +208,12 @@ const SLOPES_POINT = (; a = [0.2, -0.1, 0.4], b = 0.7, sigma = 0.9)
     @test agrees(wren_logjoint(to_wren(from_wren(model)), SLOPES_POINT), reference)
 end
 
-# An array sized by a design matrix, a tracked quantity and a counted loop.
+# An array sized by a design matrix, and a tracked quantity.
 @wren function design(X, y)
     @iid beta ~ WD.Normal(0.0, 2.0) size=size(X, 2)
     sigma ~ WD.HalfCauchy(0.0, 2.5)
     @track mu = X * beta
-    for i in 1:size(X, 1)
+    for i in eachindex(y)
         @observe y[i] ~ WD.Normal(mu[i], sigma)
     end
 end
@@ -233,11 +233,24 @@ end
     @test agrees(wren_logjoint(to_wren(from_wren(model)), point), reference)
 end
 
-# Conditioning a Wren model observes the variable; without it the same
-# statement declares a parameter.
-@wren function draws(n)
-    x ~ WD.Normal()
-    @iid y ~ WD.Normal(x, 2.0) size=n
+# A loop counted by an argument is not written as a dotted statement, even
+# when the count equals the length of the observed array in these arguments:
+# the dotted statement would observe all of `y` whatever `n` is, and the
+# translated program has to mean the same for other arguments.
+@wren function counted(n, y)
+    m ~ WD.Normal()
+    for i in 1:n
+        @observe y[i] ~ WD.Normal(m, 1.0)
+    end
+end
+
+@testset "a counted loop keeps its count" begin
+    @test clean(rkppl_source(counted(3, [0.5, -0.1, 1.9]))) == clean(quote
+        m ~ Normal(0.0, 1.0)
+        @plate for i in 1:n
+            y[i] ~ Normal(m, 1.0)
+        end
+    end)
 end
 
 # The function forms of a repeated and of an elementwise draw.
@@ -256,6 +269,13 @@ end
     end)
     point = (; s = 0.7, z = [0.2, -0.5], w = [0.0, 0.4, -0.2, 1.0, 0.9])
     @test agrees(rkppl_logjoint(from_wren(model), point), wren_logjoint(model, point))
+end
+
+# Conditioning a Wren model observes the variable; without it the same
+# statement declares a parameter.
+@wren function draws(n)
+    x ~ WD.Normal()
+    @iid y ~ WD.Normal(x, 2.0) size=n
 end
 
 @testset "conditioned values are observations" begin
