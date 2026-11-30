@@ -921,13 +921,21 @@ end
         zi ~ Beta(1.0, 1.0)
         s .~ ZeroInflatedBinomial.(3, 0.5, zi)
     end, Ds; conditioned = Ds)).responses)
-    # An unbracketed head names the broadcast fix.
-    # refused: undotted ZeroInflatedBinomial head over per-obs args (P3)
-    @test_throws SurfaceLoweringError lower_rkppl(quote
+    # An undotted head with number arguments is one distribution for every
+    # element, the dotted statement's plan.
+    zib(law) = lower_rkppl(:(begin
         p ~ Beta(1.0, 1.0)
         zi ~ Beta(1.0, 1.0)
+        s .~ $law
+    end), Ds; conditioned = Ds)
+    @test repr(zib(:(ZeroInflatedBinomial(3, p, zi))).responses) ==
+        repr(zib(:(ZeroInflatedBinomial.(3, p, zi))).responses)
+    # refused: an undotted head is one distribution, with number arguments (P3)
+    @test_throws SurfaceLoweringError lower_rkppl(quote
+        zi ~ Beta(1.0, 1.0)
+        p = logistic.(x)
         s .~ ZeroInflatedBinomial(3, p, zi)
-    end, Ds; conditioned = Ds)
+    end, (:s, :x); conditioned = Ds)
 end
 
 # Inverse-Gaussian scalar log-density (Distributions.jl oracle; SB
@@ -3202,9 +3210,10 @@ end
             mu = a .+ b .* x
             y .~ BernoulliLogit.(mu; foo = 1)
         end, Dn; conditioned = Dn)))
-    # An unbracketed fused head names the broadcast fix.
-    # refused: fused constructor arity/keyword signature (P3)
-    @test occursin("broadcast the object",
+    # An undotted fused head is one distribution: over a vector argument it
+    # names the dotted head.
+    # refused: an undotted head is one distribution, with number arguments (P3)
+    @test occursin("BernoulliLogit.(mu)",
         _fused_errmsg(() -> lower_rkppl(quote
             mu = a .+ b .* x
             y .~ BernoulliLogit(mu)

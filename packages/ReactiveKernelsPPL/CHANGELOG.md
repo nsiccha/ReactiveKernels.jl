@@ -16,6 +16,49 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.1.289
+
+Under `.~`, a distribution constructor reads as Julia reads it, on a declared
+array and on an observed one alike. `D.(args...)` broadcasts the constructor
+over its arguments, as before. The undotted `D(args...)` is one distribution
+for every element, and its arguments are numbers. This holds at each level of
+a wrapper: `truncated.(Normal(m, s), lo, hi)` broadcasts `truncated` over one
+`Normal`, and `truncated(Normal(m, s), lo, hi)` is one truncated distribution.
+
+**Breaking:** an undotted constructor with an array argument is refused.
+`x[1:n] .~ Normal(mu0, s)` with a vector `mu0` used to lower and give each
+element its own mean. It is now refused with a message that names
+`Normal.(mu0, s)`; write the dotted constructor to read an argument per
+element. The same holds inside a wrapper (`truncated.(Normal(mu0, s), lo, hi)`,
+`truncated(Normal(mu0, s), lo, hi)`), for the thresholds of an ordinal
+response and for a density factor on a vector definition. The refusal comes
+at lowering where the argument's shape is known (a declared array, a literal
+vector, a per-observation column or definition), and from `bind_data` where
+only the data give it (a data input, whichever values the plan was lowered
+beside). An argument a module function returns is checked where the graph
+computes it. An undotted wrapper around a dotted distribution
+(`truncated(Normal.(mu, s), lo, hi)`) is refused too: the wrapper is one
+distribution, and `truncated.(…)` is named.
+
+An observed array takes the undotted constructor: `y .~ Normal(m, s)` with
+number arguments lowers, and it is the program `y .~ Normal.(m, s)` is. Before,
+it was refused with "broadcast the object". This covers the scalar response
+families, the fused heads (`BernoulliLogit(eta)`, `PoissonLog(eta)`, …) and
+the wrappers: `truncated`, `censored` and `interval_censored` undotted, and
+each of them and `weighted` dotted around an undotted distribution
+(`weighted.(Normal(m, s), w)`). An array argument is refused as on a declared
+array. The leveled families (`CategoricalLogit`,
+`OrderedLogistic`, `Ordinal`, `Multinomial`) and `MixtureModel` lower dotted
+only; undotted, their refusal now says that one distribution for every element
+is not built. A law over a whole vector is unchanged (`y .~ Categorical(w)`,
+`eachrow(B[…]) .~ MvNormal(mu, S)`, `b[1:K] ~ MvNormal(mu, S)`).
+
+With number arguments the undotted and the dotted statement lower to the same
+plan, so values, gradients and emitted programs of existing models are
+unchanged. `StructuralPlan` has a new last field, `number_arguments`: the data
+an undotted constructor reads as an argument, each with the message a binding
+raises for an array there. The shorter positional constructors leave it empty.
+
 ## 0.1.288
 
 Wren models translate to `@rkppl` programs and back. With WrenCore and

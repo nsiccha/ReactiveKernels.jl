@@ -314,6 +314,18 @@ end
 """Capture a model block, or define a reusable submodel
 (`@rkppl sm(args...) = begin ... end`; see [`RKPPLSubmodel`](@ref)).
 
+Under `.~` a constructor reads as Julia reads it. `D.(args...)` broadcasts
+the constructor over its arguments (`y .~ Normal.(mu, sigma)`: one
+distribution per element, a number argument shared by all). The undotted
+`D(args...)` is one distribution for every element, and its arguments are
+numbers (`x[1:n] .~ Normal(m, s)`, `y .~ Normal(m, s)`). An array argument
+there is refused with the dotted constructor named: at lowering where the
+argument's shape is known, at `bind_data` where only the data give it, and
+where the graph computes it for a function's result. The rule is the same
+for a declared array and an observed one, and at each level of a wrapper
+(`truncated.(Normal(m, s), lo, hi)` broadcasts `truncated` over one
+`Normal`). A law over a whole vector keeps its vector (`y .~ Categorical(w)`).
+
 Design-matrix vocabulary (standard-Julia value semantics throughout):
 bind the matrix once (`X = hcat(ones(length(x1)), x1, x2)` — the intercept `ones(length(x))` plus
 bare data/derived columns), use it only as a predictor matmul
@@ -1575,6 +1587,10 @@ function _plan_rkppl(ast, nested_broadcasts::Set{Symbol}, input_data::Set{Symbol
         plate_names, absorbed = Set{Symbol}(),
         synth = Ref(0), synth_derived = VectorAssignmentSpec[], taken,
         synth_assigns = AssignmentSpec[],
+        # Data an undotted constructor reads as an argument, with the
+        # refusal a binding raises for an array there
+        # (`_one_distribution_number`).
+        number_arguments = Pair{Symbol,String}[],
         # Definitions whose whole value one extracted column holds
         # (`_whole_value_terms`); lowering replans them as values.
         whole_values = Set{Symbol}(),
@@ -1956,6 +1972,8 @@ function _plan_rkppl(ast, nested_broadcasts::Set{Symbol}, input_data::Set{Symbol
         named_values, factors = factor_params, cell_priors, cell_latents,
         cell_geometries)
     isempty(nested_broadcasts) || (plan = _with(plan; nested_broadcasts))
+    isempty(ctx.number_arguments) ||
+        (plan = _with(plan; number_arguments = ctx.number_arguments))
     _confirm_whole_value_data(plan, rawdata; whole)
     validate_structure(plan)
     return plan
@@ -8614,7 +8632,7 @@ function _lower_response(lhs, rhs, range, ctx, predictors, pred_idx, coefuse;
         count_columns = nothing)
     dotted = _desugar_fused_head(lhs, rhs)
     _check_undotted_links(lhs, dotted, ctx)
-    call = _dot2call_response(lhs, dotted)
+    call = _dot2call_response(lhs, dotted, dotted, ctx)
     weights, call = _peel_weighted(lhs, call, ctx)
     evidence, call = _peel_evidence(lhs, call, ctx)
     count_columns === nothing || call.args[1] === :Multinomial ||
@@ -8847,7 +8865,8 @@ end
 # `_lower_mixture_component`.
 function _mixture_dot2call(lhs, rhs::Expr)
     rhs isa Expr && rhs.head === :. ||
-        return _dot2call_object_error(lhs, rhs)
+        _sfail("response $lhs: a mixture component lowers broadcast over " *
+            "its arguments (`Normal.(mu, sigma)`), got $(repr(rhs))")
     length(rhs.args) == 2 && rhs.args[1] isa Symbol &&
         rhs.args[2] isa Expr && rhs.args[2].head === :tuple ||
         _sfail("response $lhs: malformed dotted object $(repr(rhs)) " *
@@ -9465,9 +9484,11 @@ function _desugar_fused_head(lhs, rhs)
     return newrhs
 end
 
+const _FUSED_RESPONSE_HEADS = (:BernoulliLogit, :PoissonLog, :BinomialLogit,
+    :NegativeBinomial2Log, :GammaLog, :BetaLogit)
+
 function _desugar_fused_base(lhs, f, targs)
-    f in (:BernoulliLogit, :PoissonLog, :BinomialLogit,
-        :NegativeBinomial2Log, :GammaLog, :BetaLogit) || return nothing
+    f in _FUSED_RESPONSE_HEADS || return nothing
     any(a -> a isa Expr && a.head === :parameters, targs) && return nothing
     if f === :BernoulliLogit
         length(targs) == 1 ||
@@ -9507,9 +9528,17 @@ function _desugar_fused_base(lhs, f, targs)
     end
 end
 
-function _dot2call_response(lhs, rhs)
+# The distribution spine of a response in call form, each constructor read
+# as written. A dotted constructor broadcasts over its arguments, which stay
+# the values each row reads. An undotted one is one distribution for every
+# element, with number arguments (`_one_distribution_call`); with numbers its
+# density is the one the call form lowers with those shared values. `whole`
+# is the statement's right-hand side.
+function _dot2call_response(lhs, rhs, whole, ctx)
     rhs isa Expr && rhs.head === :call && !isempty(rhs.args) &&
         rhs.args[1] === :Categorical && return rhs
+    _is_one_distribution_response(rhs, ctx) &&
+        return _one_response_call(lhs, rhs, whole, ctx)
     rhs isa Expr && rhs.head === :. ||
         return _dot2call_object_error(lhs, rhs)
     _is_dotted_call(rhs) ||
@@ -9523,35 +9552,57 @@ function _dot2call_response(lhs, rhs)
     f === :Categorical && _sfail("response $lhs: `Categorical.(s)` " *
         "broadcasts over scalar probabilities; share the vector distribution " *
         "with `y .~ Categorical(s)`")
-    return Expr(:call, f, _dot2call_spine_args(lhs, f, targs)...)
+    return Expr(:call, f, _dot2call_spine_args(lhs, f, targs, whole, ctx)...)
 end
 
+# An undotted scalar family, fused head or wrapper: the constructors a
+# response lowers as one distribution. A law over a whole vector
+# (`Categorical(s)`) and the leveled families keep their own spellings.
+_is_one_distribution_response(rhs, ctx) = Meta.isexpr(rhs, :call) &&
+    !isempty(rhs.args) && rhs.args[1] isa Symbol &&
+    (rhs.args[1] in _DOT_WRAPPERS || rhs.args[1] in _FUSED_RESPONSE_HEADS ||
+     rhs.args[1] in _SCALAR_RESPONSE_HEADS ||
+     _location_scale_response(rhs.args[1], ctx.mod) !== nothing)
+
+# The undotted response constructor `call` in call form. A fused head reads
+# its decomposed spelling, as the dotted one does.
+function _one_response_call(lhs, call::Expr, whole, ctx)
+    checked = _one_distribution_call("response $lhs", call, whole, ctx;
+        named = false, object = a -> _is_one_distribution_response(a, ctx) ?
+            _one_response_call(lhs, a, whole, ctx) :
+            _dot2call_response(lhs, a, whole, ctx))
+    f, args = checked.args[1], checked.args[2:end]
+    f in _DOT_WRAPPERS && return checked
+    any(a -> Meta.isexpr(a, :parameters), args) && _sfail(
+        "response $lhs: `$f` takes positional arguments only (no keywords)")
+    fused = _desugar_fused_base(lhs, f, args)
+    fused === nothing || return _dot2call_response(lhs, fused, whole, ctx)
+    return Expr(:call, f, _dot2call_spine_args(lhs, f, args, whole, ctx)...)
+end
+
+# A leveled family or a mixture lowers broadcast over its arguments only.
 function _dot2call_object_error(lhs, rhs)
     if rhs isa Expr && rhs.head === :call && !isempty(rhs.args) &&
             rhs.args[1] isa Symbol && rhs.args[1] in
-            (:Normal, :Bernoulli, :Poisson, :Binomial, :NegativeBinomial2,
-                :Gamma, :Beta, :ZeroInflatedPoisson, :ZeroInflatedBinomial,
-                :BernoulliLogit,
-                :PoissonLog, :BinomialLogit,
-                :NegativeBinomial2Log, :GammaLog, :BetaLogit,
-                :CategoricalLogit, :OrderedLogistic, :Ordinal,
-                :Multinomial, :Categorical, :weighted, :truncated, :censored,
-                :interval_censored)
-        _sfail("response $lhs: broadcast the object " *
-               "(`$(rhs.args[1]).(...)` — `.~` is elementwise)")
+            (:CategoricalLogit, :OrderedLogistic, :Ordinal, :Multinomial,
+                :MixtureModel)
+        _sfail("response $lhs: `$(rhs.args[1])` lowers broadcast over its " *
+               "arguments, `$(rhs.args[1]).(...)`; the undotted " *
+               "`$(rhs.args[1])(...)`, one distribution for every element, " *
+               "is not built")
     end
-    return _sfail("response $lhs needs a dotted distribution object " *
-                  "(`Normal.(mu, sigma)`), got $(repr(rhs))")
+    return _sfail("response $lhs needs a distribution object " *
+                  "(`Normal.(mu, sigma)` or `Normal(m, s)`), got $(repr(rhs))")
 end
 
-function _dot2call_spine_args(lhs, f, targs)
-    return Any[_dot2call_spine_arg(lhs, f, i, a)
+function _dot2call_spine_args(lhs, f, targs, whole, ctx)
+    return Any[_dot2call_spine_arg(lhs, f, i, a, whole, ctx)
         for (i, a) in enumerate(targs)]
 end
 
-function _dot2call_spine_arg(lhs, f, i, a)
+function _dot2call_spine_arg(lhs, f, i, a, whole, ctx)
     if f in _DOT_WRAPPERS && i == 1
-        return _dot2call_nested_object(lhs, a)
+        return _dot2call_nested_object(lhs, a, whole, ctx)
     elseif get(_LINK_SLOTS, f, 0) == i
         return _dot2call_nested_link(lhs, a, f)
     end
@@ -9560,20 +9611,24 @@ function _dot2call_spine_arg(lhs, f, i, a)
     return a
 end
 
-function _dot2call_nested_object(lhs, a)
+# The distribution a broadcast wrapper wraps: one per element when dotted,
+# one for every element when undotted (`truncated.(Normal(m, s), lo, hi)`).
+function _dot2call_nested_object(lhs, a, whole, ctx)
     # A categorical distribution shares its whole simplex at every
     # wrapper level, just as it does directly under the dotted tilde.
     a isa Expr && !isempty(a.args) && a.args[1] === :Categorical &&
-        return _dot2call_response(lhs, a)
+        return _dot2call_response(lhs, a, whole, ctx)
+    _is_one_distribution_response(a, ctx) &&
+        return _one_response_call(lhs, a, whole, ctx)
     _is_dotted_call(a) ||
-        _sfail("response $lhs: broadcast the object " *
-               "(`Normal.(...)` — `.~` is elementwise at every level)")
+        _sfail("response $lhs: `$a` is not a distribution object " *
+               "(`Normal.(mu, sigma)` or `Normal(m, s)`)")
     targs = a.args[2].args
     any(x -> x isa Expr && x.head === :parameters, targs) && _sfail(
         "response $lhs: dotted objects take positional arguments " *
         "only (no keywords)")
     f = a.args[1]
-    return Expr(:call, f, _dot2call_spine_args(lhs, f, targs)...)
+    return Expr(:call, f, _dot2call_spine_args(lhs, f, targs, whole, ctx)...)
 end
 
 function _dot2call_nested_link(lhs, a, base)
@@ -9807,6 +9862,13 @@ _location_scale_response(head, mod) = nothing
 _external_observation_rhs(rhs, mod) = _external_rhs(rhs) &&
     !(_is_dotted_call(rhs) && _location_scale_response(rhs.args[1], mod) !== nothing)
 
+# The scalar response families `_lower_response_base` lowers by name, beside
+# the location-scale laws (`_location_scale_response`).
+const _SCALAR_RESPONSE_HEADS = (:Bernoulli, :Poisson, :Binomial,
+    :NegativeBinomial2, :NegativeBinomial, :Gamma, :Beta, :HurdlePoisson,
+    :ZeroInflatedPoisson, :ZeroInflatedBinomial, :InverseGaussian, :Exponential,
+    :BetaBinomial2, :VonMises, :CircularVonMises, :Weibull)
+
 function _lower_response_base(lhs, rhs::Expr, ctx)
     rhs.head === :call || _sfail("response $lhs: $_RESPONSE_BASE_MSG; " *
                                  "got $(repr(rhs))")
@@ -9827,10 +9889,7 @@ function _lower_response_base(lhs, rhs::Expr, ctx)
         return family, IdentityLink, IdentityLink, inputs.location, inputs.scale,
             nothing, nu, nothing, nothing, extras...
     end
-    fam in (:Bernoulli, :Poisson, :Binomial,
-        :NegativeBinomial2, :NegativeBinomial, :Gamma, :Beta, :HurdlePoisson,
-        :ZeroInflatedPoisson, :ZeroInflatedBinomial, :InverseGaussian, :Exponential,
-        :BetaBinomial2, :VonMises, :CircularVonMises, :Weibull) ||
+    fam in _SCALAR_RESPONSE_HEADS ||
         return _lower_response_base_error(lhs, rhs, fam)
     args = _distribution_args(fam, _plain_args(rhs, "`$fam`"))
     slot = get(_LINK_SLOTS, fam, 0)
@@ -13169,23 +13228,15 @@ const _VECTOR_PARAMETER_FAMILIES = (:Categorical,)
 # broadcast), so it lowers through the scalar parameter parser (family,
 # half/truncated support) with every non-literal argument passed through
 # as a value (a name or expression read per element; literal vectors per
-# element). Records the names the arguments read in `syms`.
+# element). The undotted `z[axes...] .~ Fam(args...)` is one distribution
+# for every element, with number arguments (`_one_distribution_call`).
+# Records the names the arguments read in `syms`.
 function _lower_array_parameter(lhs, dims::Vector{Any}, rhs, coefuse, ctx,
         syms::Set{Symbol})
     haskey(coefuse, lhs) && _sfail("array $lhs is used as a predictor " *
         "coefficient — read it as a value (`$lhs[g]` per observation, " *
         "`B * $lhs` through a data matrix)")
-    call = _undot_distribution(lhs, rhs)
-    if Meta.isexpr(rhs, :call)
-        for (j, a) in enumerate(call.args[2:end])
-            # A family whose parameter is itself a vector (`Categorical(w)`'s
-            # probabilities) shares that whole vector across the elements.
-            j == 1 && call.args[1] in _VECTOR_PARAMETER_FAMILIES && continue
-            _canon_shape(a, ctx) === :scalar || _sfail("array $lhs: " *
-                "a shared scalar distribution constructor requires scalar " *
-                "arguments; use `$(call.args[1]).(...)` to broadcast arguments")
-        end
-    end
+    call = _array_prior_call(lhs, rhs, rhs, ctx)
     held = Dict{Symbol,Any}()
     call = _hold_array_args(lhs, call, held)
     p = _lower_parameter(lhs, call, coefuse, ctx.matrices)
@@ -13424,22 +13475,243 @@ function _lower_array_slices(lhs, dims::Vector{Any}, slices::Symbol, rhs,
         fargs, dims, nothing, lhs)
 end
 
-# `Fam.(args...)` → `Fam(args...)`, recursively through the distribution
-# arguments of `truncated.(...)` / `restricted.(...)`
-# (`truncated.(Normal.(0, s), 0, Inf)`, `restricted.(Flat.(), 0, Inf)`).
-# A nested wrapper un-dots too, so its scalar refusal names the nesting.
-function _undot_distribution(lhs, rhs)
-    Meta.isexpr(rhs, :call) && return rhs
+# ── One distribution under `.~` ────────────────────────────────────────
+# An undotted constructor is one distribution, as in Julia: every element of
+# `x[1:n] .~ Normal(m, s)` or `y .~ Normal(m, s)` comes from that one object,
+# whose arguments are numbers. `Normal.(m, s)` broadcasts the constructor
+# over its arguments. Neither spelling takes the other's meaning, on a
+# declared array or an observed one, at any level of a wrapper
+# (`truncated.(Normal(m, s), lo, hi)` broadcasts `truncated` over one
+# `Normal`).
+#
+# So an undotted argument is a number wherever its shape is known. Lowering
+# refuses one it shapes as an array. One that is a number exactly when the
+# data it reads are numbers (`s`, `2 * s`, `m + t`) lowers as written, and
+# `plan.number_arguments` records those data for every binding to check. Any
+# other (a module call's result, a slice) reads through
+# `_one_distribution_argument`, which checks the value where the graph
+# computes it.
+
+# The wrappers, whose first argument is the distribution they wrap.
+const _DISTRIBUTION_WRAPPERS =
+    (:truncated, :restricted, :weighted, :censored, :interval_censored)
+
+# The head and arguments of a constructor call, dotted or not.
+function _constructor_parts(ex)
+    Meta.isexpr(ex, :call) && !isempty(ex.args) && ex.args[1] isa Symbol &&
+        return (head = ex.args[1], args = ex.args[2:end], dotted = false)
+    _is_dotted_call(ex) && ex.args[1] isa Symbol &&
+        return (head = ex.args[1], args = ex.args[2].args, dotted = true)
+    return nothing
+end
+
+# `rhs` with each constructor of its distribution spine broadcast: the
+# spelling a refusal names. A law over a whole vector keeps its own
+# (`Categorical(w)`).
+function _dotted_spelling(rhs)
+    parts = _constructor_parts(rhs)
+    parts === nothing && return rhs
+    f = parts.head
+    _builtin_rhs_head(f) && f ∉ _VECTOR_PARAMETER_FAMILIES || return rhs
+    args = Any[i == 1 && f in _DISTRIBUTION_WRAPPERS ? _dotted_spelling(a) : a
+        for (i, a) in enumerate(parts.args)]
+    return Expr(:., f, Expr(:tuple, args...))
+end
+
+# The undotted constructor `call` under `.~`, in call form: one distribution.
+# `what` names the statement and `whole` is its right-hand side, whose dotted
+# spelling a refusal names. A wrapper's distribution is one distribution too
+# (`object` lowers it); a dotted one there is one distribution per element,
+# which only a broadcast wrapper takes. `named` binds a checked argument to a
+# definition where the grammar reads names (`_one_distribution_number`).
+function _one_distribution_call(what, call::Expr, whole, ctx; named::Bool,
+        object = a -> _one_distribution_call(what, a, whole, ctx; named))
+    f = call.args[1]
+    out = Any[f]
+    position = 0
+    for a in call.args[2:end]
+        if Meta.isexpr(a, :parameters)
+            push!(out, a)
+            continue
+        end
+        position += 1
+        if position == 1 && f in _VECTOR_PARAMETER_FAMILIES
+            # `Categorical(w)` is one law over its own probability vector.
+            push!(out, a)
+        elseif position == 1 && f in _DISTRIBUTION_WRAPPERS
+            _is_dotted_call(a) && _sfail("$what: the undotted `$f` in " *
+                "`$call` wraps one distribution, and `$a` is one " *
+                "distribution per element; broadcast `$f` over them: " *
+                "`$(_dotted_spelling(whole))`")
+            push!(out, Meta.isexpr(a, :call) ? object(a) : a)
+        else
+            push!(out, _one_distribution_number(what, call, a, whole, ctx; named))
+        end
+    end
+    return Expr(:call, out...)
+end
+
+# One argument `a` of the undotted constructor `call`, as its statement
+# lowers it: `a` itself when it is a number given the data it reads, which
+# are recorded for binding to check; otherwise its value with each part only
+# Julia shapes read through `_one_distribution_argument`. Where the
+# argument's grammar reads names only (a declared array's prior), `named`
+# binds that value to a definition.
+function _one_distribution_number(what, call::Expr, a, whole, ctx; named::Bool)
+    (a isa Symbol || a isa Expr) || return a
+    where = "$what: argument `$a` of the undotted `$call`"
+    value = _resolve_module_calls(a, ctx.mod, ctx.taken, where)
+    value isa Number && return a
+    # As in Julia, an undotted combination over an array fails by name here.
+    value = _canonical_expr(value, ctx.data, ctx.detmap, ctx.detshape,
+        ctx.shape_env, where)
+    shape = _canon_shape(value, ctx)
+    refusal = _author_names("$what: the undotted `$call` is one " *
+        "distribution for every element, and its arguments are numbers; " *
+        "`$a` is not one. Write `$(_dotted_spelling(whole))` to broadcast " *
+        "the constructor over its arguments")
+    shape === :scalar || _sfail("$refusal (`$a` is $(_shape_phrase(shape)))")
+    leaves = Symbol[]
+    checked = _number_checked(value, ctx, leaves, QuoteNode(Symbol(refusal)))
+    for name in leaves
+        any(p -> first(p) === name, ctx.number_arguments) ||
+            push!(ctx.number_arguments, name => refusal)
+    end
+    checked == value && return a
+    return named ? _named_argument_value(_argument_value_calls(checked), ctx) :
+        checked
+end
+
+_shape_phrase(shape::Symbol) = shape === :vector ? "one value per observation" :
+    shape === :matrix ? "a matrix" : shape === :array ? "an array" :
+    "not a value Julia computes from these shapes"
+
+# The calls that give a number for number arguments: scalar arithmetic and
+# math, undotted or broadcast.
+_number_closed_call(fn) = fn isa Symbol && (fn in ASSIGNMENT_FNS ||
+    fn in ELEMENTWISE_OPS || fn === :ifelse || _is_plain_comparison(fn) ||
+    haskey(_AUXILIARY_LINKS, fn))
+_number_closed_broadcast(fn) = fn isa Symbol && (fn in ELEMENTWISE_FNS ||
+    fn === :ifelse || fn in _COMPOSED_UNARY)
+
+# A model-level value `ex` as an undotted constructor reads it. The data it
+# reads join `leaves` when it is a number exactly if they are (`s`, `2 * s`,
+# `exp(m) + t`); a reduction (`sum(v)`) and a position (`v[1]`) are numbers
+# whatever they read. A part only Julia shapes (a module call's result, a
+# slice, a construction) reads through `_one_distribution_argument`, and so
+# does a definition holding one, whose own value the other readers keep.
+function _number_checked(ex, ctx, leaves::Vector{Symbol}, refusal::QuoteNode)
+    guarded(x) = Expr(:call,
+        GlobalRef(@__MODULE__, :_one_distribution_argument), x, refusal)
+    ex isa Number && return ex
+    if ex isa Symbol
+        if haskey(ctx.detmap, ex)
+            _is_bound_value_call(ctx.detmap[ex]) && (push!(leaves, ex); return ex)
+            read = _number_data_leaves(ctx.detmap[ex], ctx, Symbol[], Set{Symbol}([ex]))
+            read === nothing && return guarded(ex)
+            append!(leaves, read)
+            return ex
+        end
+        ex in ctx.data && (push!(leaves, ex); return ex)
+        # Any other model name is a sampled scalar; a module's binding has
+        # the value Julia reads there.
+        ex in ctx.taken && return ex
+        return _module_number(ctx.mod, ex) ? ex : guarded(ex)
+    end
+    ex isa GlobalRef && return _module_number(ex.mod, ex.name) ? ex : guarded(ex)
+    ex isa Expr || return ex
+    check(a) = _number_checked(a, ctx, leaves, refusal)
+    if ex.head === :call && !isempty(ex.args)
+        fn = ex.args[1]
+        # A reduction is a number whatever it reduces; `dims` keeps an axis.
+        fn isa Symbol && fn in REDUCTION_FNS && return any(
+            a -> Meta.isexpr(a, (:parameters, :kw)), ex.args[2:end]) ?
+            guarded(ex) : ex
+        _number_closed_call(fn) || return guarded(ex)
+        return Expr(:call, fn, Any[check(a) for a in ex.args[2:end]]...)
+    elseif _is_dotted_call(ex)
+        _number_closed_broadcast(ex.args[1]) || return guarded(ex)
+        return Expr(:., ex.args[1],
+            Expr(:tuple, Any[check(a) for a in ex.args[2].args]...))
+    elseif ex.head === :ref
+        return ex.args[1] isa Symbol &&
+            all(_is_scalar_position, ex.args[2:end]) ? ex : guarded(ex)
+    end
+    return guarded(ex)
+end
+
+_module_number(mod::Module, name::Symbol) = isdefined(mod, name) &&
+    isconst(mod, name) && getfield(mod, name) isa Number
+
+# The data a definition reads, when its value is a number exactly if they
+# are; `nothing` when it holds a part only Julia shapes.
+function _number_data_leaves(ex, ctx, out::Vector{Symbol}, active::Set{Symbol})
+    ex isa Number && return out
+    if ex isa Symbol
+        if haskey(ctx.detmap, ex)
+            definition = ctx.detmap[ex]
+            _is_bound_value_call(definition) && return push!(out, ex)
+            ex in active && return nothing
+            push!(active, ex)
+            read = _number_data_leaves(definition, ctx, out, active)
+            delete!(active, ex)
+            return read
+        end
+        ex in ctx.data && return push!(out, ex)
+        (ex in ctx.shape_env.values || ex in ctx.shape_env.matrices) &&
+            return nothing
+        ex in ctx.taken && return out
+        return _module_number(ctx.mod, ex) ? out : nothing
+    end
+    ex isa GlobalRef && return _module_number(ex.mod, ex.name) ? out : nothing
+    ex isa Expr || return nothing
+    args = if ex.head === :call && !isempty(ex.args)
+        fn = ex.args[1]
+        fn isa Symbol && fn in REDUCTION_FNS && return any(
+            a -> Meta.isexpr(a, (:parameters, :kw)), ex.args[2:end]) ?
+            nothing : out
+        _number_closed_call(fn) || return nothing
+        ex.args[2:end]
+    elseif _is_dotted_call(ex)
+        _number_closed_broadcast(ex.args[1]) || return nothing
+        ex.args[2].args
+    elseif ex.head === :ref
+        return ex.args[1] isa Symbol &&
+            all(_is_scalar_position, ex.args[2:end]) ? out : nothing
+    else
+        return nothing
+    end
+    for a in args
+        _number_data_leaves(a, ctx, out, active) === nothing && return nothing
+    end
+    return out
+end
+
+_is_array_prior_object(a) = (parts = _constructor_parts(a)) !== nothing &&
+    (parts.head in _SCALAR_PRIOR_HEADS || parts.head in (:truncated, :restricted))
+
+# The prior of a declared array in call form, each constructor of its spine
+# read as written: `Fam.(args...)` broadcasts the constructor, so its
+# arguments are the values each element reads (`_hold_array_args`), and
+# `Fam(args...)` is one distribution with number arguments
+# (`_one_distribution_call`). A wrapper's distribution follows the same two
+# rules at its own level (`truncated.(Normal.(0, s), 0, Inf)`,
+# `restricted.(Normal(0, 1), 0, Inf)`, `restricted.(Flat.(), 0, Inf)`), and a
+# nested wrapper too, so its scalar refusal names the nesting. `whole` is the
+# statement's right-hand side.
+function _array_prior_call(lhs, rhs, whole, ctx)
+    if Meta.isexpr(rhs, :call)
+        _is_array_prior_object(rhs) || return rhs
+        return _one_distribution_call("array $lhs", rhs, whole, ctx; named = true)
+    end
     rhs isa Expr && rhs.head === :. && length(rhs.args) == 2 &&
         rhs.args[1] isa Symbol && rhs.args[2] isa Expr &&
         rhs.args[2].head === :tuple || _sfail("array $lhs takes an " *
             "elementwise prior `Fam.(args...)` (`$lhs[1:3] .~ " *
             "Normal.(0, 1)`), got $(repr(rhs))")
     f = rhs.args[1]
-    args = Any[a isa Expr && a.head === :. && length(a.args) == 2 &&
-            (a.args[1] in _SCALAR_PRIOR_HEADS ||
-             a.args[1] in (:truncated, :restricted)) ?
-            _undot_distribution(lhs, a) : a for a in rhs.args[2].args]
+    args = Any[_is_array_prior_object(a) ? _array_prior_call(lhs, a, whole, ctx) : a
+        for a in rhs.args[2].args]
     return Expr(:call, f, args...)
 end
 
@@ -13590,7 +13862,7 @@ function _lower_plain_thresholds(s, coefuse, ctx)
     lhs = s.lhs
     haskey(coefuse, lhs) && _sfail("$lhs is a predictor coefficient and " *
         "cannot also be thresholds")
-    rhs = _undot_distribution(lhs, s.rhs)
+    rhs = _array_prior_call(lhs, s.rhs, s.rhs, ctx)
     family, args = _ordered_element_prior(lhs, rhs, coefuse, ctx,
         "Threshold vector")
     family = Symbol(replace(String(family), "ordered_" => "vector_"))

@@ -869,6 +869,19 @@ ReactiveKernels._jax_function_call(ctx::ReactiveKernels._JaxContext,
         ::Union{typeof(_bound_value),typeof(_bound_array_value)},
         args::Vector{ReactiveKernels._PyVal}) = only(args)
 
+# An undotted constructor's argument is a number (`_one_distribution_argument`).
+# The emitter reads the argument's type, so an array is refused here, by the
+# message lowering wrote.
+function ReactiveKernels._jax_function_call(ctx::ReactiveKernels._JaxContext,
+        ::typeof(_one_distribution_argument), args::Vector{ReactiveKernels._PyVal})
+    value = first(args)
+    value.T isa Type && value.T <: AbstractArray && throw(ContractValidationError(
+        "an undotted distribution constructor is one distribution for every " *
+        "element, and its arguments are numbers; this one is a `$(value.T)`. " *
+        "Broadcast the constructor (`D.(args...)`) to read it per element"))
+    return value
+end
+
 ReactiveKernels._jax_elementwise(::typeof(PPLGeneratedModels._ppl_logistic)) = "jax.nn.sigmoid"
 ReactiveKernels._jax_elementwise(::typeof(PPLGeneratedModels._ppl_normcdf)) = "jsp.ndtr"
 

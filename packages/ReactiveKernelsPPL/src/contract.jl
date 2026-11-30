@@ -78,6 +78,20 @@ _author_names(msg::AbstractString) = replace(String(msg),
 _is_bound_value_call(ex) = ex isa Expr && ex.head === :call &&
     length(ex.args) == 2 && ex.args[1] in
         (GlobalRef(@__MODULE__, :_bound_value), GlobalRef(@__MODULE__, :_bound_array_value))
+
+# ── One distribution, number arguments ─────────────────────────────────
+# Under `.~` an undotted constructor is one distribution, as in Julia, and
+# every element is drawn from or observed under it (`x[1:n] .~ Normal(m, s)`,
+# `y .~ Normal(m, s)`); its arguments are numbers. Lowering refuses an
+# argument it shapes as an array and records the data an argument reads
+# (`StructuralPlan.number_arguments`), which every binding checks. An
+# argument holding a value only Julia shapes (a module call's result) reads
+# through this call instead, where the graph computes it: a number passes
+# unchanged and anything else raises `refusal`, the message lowering wrote
+# for the statement, which names the dotted constructor.
+_one_distribution_argument(x::Number, refusal::Symbol) = x
+@noinline _one_distribution_argument(x, refusal::Symbol) = throw(
+    ContractValidationError(string(refusal, " (it is ", summary(x), ")")))
 _is_bound_array_value_call(ex) = ex isa Expr && ex.head === :call &&
     length(ex.args) == 2 && ex.args[1] == GlobalRef(@__MODULE__, :_bound_array_value)
 
@@ -1148,6 +1162,10 @@ index under that name.
 cell latent with a caller-owned joint geometry (`c[i] ~ F(…)`) to its
 `CellGeometry`; draws show it as one
 constrained value per index under the authored name.
+`number_arguments` names the data an undotted constructor under `.~` reads
+as an argument (`x[1:n] .~ Normal(m, s)` with data `m`): the constructor is
+one distribution, so each binding requires a number there and raises the
+paired message, which names the dotted constructor, for an array.
 """
 struct StructuralPlan
     responses::Vector{LikelihoodSpec}
@@ -1189,9 +1207,24 @@ struct StructuralPlan
     # Dotted observations inside a second explicitly authored plate.
     nested_broadcasts::Set{Symbol}
     draw_source::Union{Nothing,_DrawSource}
+    # Data an undotted constructor reads as an argument => its refusal.
+    number_arguments::Vector{Pair{Symbol,String}}
 end
 
 # Full positional constructor used by existing programmatic plans.
+StructuralPlan(responses, predictors, population_priors, parameters, assignments,
+    derived, columns, n_obs, roles, levelmaps, plate_parameters, scans, vector_parameters,
+    matrices, array_parameters, submodel_scopes, conditioned, indexed_observations,
+    external_observations, cell_broadcasts, named_values, factors, cell_priors, frozen,
+    cell_latents, cell_geometries, data_values, documentation, marginalized_integers,
+    nested_broadcasts, draw_source::Union{Nothing,_DrawSource}) =
+    StructuralPlan(responses, predictors, population_priors,
+        parameters, assignments, derived, columns, n_obs, roles, levelmaps, plate_parameters,
+        scans, vector_parameters, matrices, array_parameters, submodel_scopes, conditioned,
+        indexed_observations, external_observations, cell_broadcasts, named_values, factors,
+        cell_priors, frozen, cell_latents, cell_geometries, data_values, documentation,
+        marginalized_integers, nested_broadcasts, draw_source, Pair{Symbol,String}[])
+
 StructuralPlan(responses, predictors, population_priors, parameters, assignments,
     derived, columns, n_obs, roles, levelmaps, plate_parameters, scans, vector_parameters,
     matrices, array_parameters, submodel_scopes, conditioned, indexed_observations,
@@ -1920,8 +1953,8 @@ end
 
 """Plan slots whose dimensions resolve from their authored inputs or uses.
 New slots must establish the same property before joining this list.
-`named_values`, `cell_priors`, `cell_latents` and `cell_geometries` only name
-existing nodes, so they have their dimensions.
+`named_values`, `cell_priors`, `cell_latents`, `cell_geometries` and
+`number_arguments` only name existing nodes, so they have their dimensions.
 Scalar density `factors` read their definitions and arguments, never an
 observation count, and contribute once irrespective of response axes."""
 const _MULTI_AXIS_SLOTS = (:responses, :predictors, :population_priors,
@@ -1931,7 +1964,8 @@ const _MULTI_AXIS_SLOTS = (:responses, :predictors, :population_priors,
     :matrices,
     :array_parameters, :indexed_observations, :external_observations,
     :cell_broadcasts, :named_values, :factors, :cell_priors, :frozen,
-    :cell_latents, :cell_geometries, :data_values, :draw_source, :documentation, :marginalized_integers, :nested_broadcasts)
+    :cell_latents, :cell_geometries, :data_values, :draw_source, :documentation, :marginalized_integers, :nested_broadcasts,
+    :number_arguments)
 
 # Observation-shaped values and their data dependencies. Parameters sized
 # by levels or coefficient width are shared values, so their priors do not
@@ -2306,7 +2340,8 @@ function _read_only_by_selection(plan::StructuralPlan, name::Symbol)
     end
     for f in fieldnames(StructuralPlan)
         f in (:columns, :roles, :n_obs, :submodel_scopes, :responses,
-            :indexed_observations, :cell_broadcasts, :frozen, :data_values, :draw_source, :documentation) && continue
+            :indexed_observations, :cell_broadcasts, :frozen, :data_values, :draw_source, :documentation,
+            :number_arguments) && continue
         visit(getfield(plan, f))
     end
     for r in plan.responses, f in fieldnames(LikelihoodSpec)
@@ -3169,7 +3204,8 @@ function _uncached_label_only_columns(plan::StructuralPlan)
     end
     for f in fieldnames(StructuralPlan)
         f in (:columns, :roles, :n_obs, :submodel_scopes, :cell_broadcasts,
-            :frozen, :data_values, :draw_source, :documentation) && continue
+            :frozen, :data_values, :draw_source, :documentation,
+            :number_arguments) && continue
         visit(getfield(plan, f))
     end
     return setdiff!(labels, numeric)
@@ -8074,7 +8110,8 @@ function _preparation_data_names(plan, nodes, raw, onlydata, names;
     free = Set{Symbol}(keys(nodes))
     for f in fieldnames(StructuralPlan)
         f in (:assignments, :derived, :columns, :submodel_scopes,
-            :cell_broadcasts, :factors, :conditioned, :frozen, :data_values, :draw_source, :documentation) && continue
+            :cell_broadcasts, :factors, :conditioned, :frozen, :data_values, :draw_source, :documentation,
+            :number_arguments) && continue
         _drop_held_names!(free, getfield(plan, f))
     end
     # Whole-value classification exempts `axes(M, d)` from observation
@@ -8131,7 +8168,8 @@ function _uncached_model_level_inputs(plan::StructuralPlan, raw::AbstractSet{Sym
     unused = Set{Symbol}(raw)
     for f in fieldnames(StructuralPlan)
         f in (:columns, :n_obs, :roles, :submodel_scopes, :cell_broadcasts,
-            :frozen, :data_values, :draw_source, :documentation) && continue
+            :frozen, :data_values, :draw_source, :documentation,
+            :number_arguments) && continue
         _drop_held_names!(unused, getfield(plan, f))
     end
     defs = Pair{Symbol,Any}[a.name => a.expr for a in plan.assignments]
@@ -8235,7 +8273,8 @@ function _uncached_model_level_inputs(plan::StructuralPlan, raw::AbstractSet{Sym
     named = copy(free)
     for f in fieldnames(StructuralPlan)
         f in (:assignments, :derived, :columns, :n_obs, :roles,
-            :submodel_scopes, :frozen, :data_values, :draw_source, :documentation) && continue
+            :submodel_scopes, :frozen, :data_values, :draw_source, :documentation,
+            :number_arguments) && continue
         if f === :parameters
             for p in plan.parameters
                 p.family === :external && p.name in plan.conditioned && continue
@@ -8570,7 +8609,8 @@ function _uncached_bound_value_inputs(plan::StructuralPlan)
     found = Set{Symbol}()
     seen = Base.IdSet{Any}()
     for f in fieldnames(StructuralPlan)
-        f in (:columns, :submodel_scopes, :frozen, :data_values, :draw_source, :documentation) && continue
+        f in (:columns, :submodel_scopes, :frozen, :data_values, :draw_source, :documentation,
+            :number_arguments) && continue
         _collect_bound_value_inputs!(found, getfield(plan, f), seen)
     end
     return found
@@ -8622,6 +8662,21 @@ function _route_bound_values!(plan::StructuralPlan,
         columns[input] = pop!(columns, name)
     end
     return columns
+end
+
+# Data an undotted constructor reads as an argument is a number at every
+# binding (`plan.number_arguments`): the constructor is one distribution,
+# whatever values the plan was lowered beside. A value lowering routed
+# through `_bound_value` is read at its input.
+function _check_number_arguments(plan::StructuralPlan, columns::AbstractDict{Symbol})
+    for (name, refusal) in plan.number_arguments
+        input = _bound_value_input(name)
+        value = haskey(columns, input) ? columns[input] :
+            haskey(columns, name) ? columns[name] : continue
+        value isa Number || throw(ContractValidationError(
+            "[bind] $refusal ($name is bound to $(summary(value)))"))
+    end
+    return nothing
 end
 
 # A response bound to a number is one observation (`y .~ Normal.(mu, s)`
@@ -9258,6 +9313,7 @@ Base.@nospecializeinfer function _bind_data_latest(input_plan::StructuralPlan,
     _absent_observations!(plan, columns)
     _route_conditioned_values!(plan, columns)
     _route_bound_values!(plan, columns)
+    _check_number_arguments(plan, columns)
     _absent_derived_responses!(plan, columns, frozen)
     _scalar_responses_as_observations!(plan, columns)
     plan = _split_data_definitions(plan, Set{Symbol}(keys(columns)))

@@ -218,6 +218,7 @@ const _PPL_TEST_FILES = (
     "test_array_data_values.jl",
     "test_whole_value_audit.jl",
     "test_array_prior_data.jl",
+    "test_dotted_tilde_constructors.jl",
     "test_multivariate_prior_values.jl",
     "test_shared_array_location.jl",
     "test_ordinal_explicit.jl",
