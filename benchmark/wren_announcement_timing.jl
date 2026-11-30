@@ -31,7 +31,7 @@ function timed_pair(calls::NamedTuple; rounds=16, repetitions=100)
             push!(allocated[index], trial.bytes / repetitions)
         end
     end
-    measurements = map(eachindex(calls)) do i
+    measurements = map(1:length(calls)) do i
         (; seconds=median(elapsed[i]), bytes=median(allocated[i]),
             minimum_seconds=minimum(elapsed[i]), maximum_seconds=maximum(elapsed[i]))
     end
