@@ -1,0 +1,48 @@
+LLVM-CBE compiler-compatibility experiment
+Upstream base: a13fcf3b27079f4989902594b7c72f81f75c5357
+
+Apply llvm-cbe-compat.patch to a separate upstream checkout, rebuild its
+llvm-cbe executable, then run:
+  bash check_cbe_compat.sh /path/to/llvm-cbe NEW_OUTPUT_DIR gcc clang-21 clang-22
+The script regenerates C from cbe_compat.ll; it never rewrites emitted C.
+It also checks that an unsupported freeze instruction reports its function
+and instruction in release builds, with a nonzero exit rather than a signal.
+
+Fixes and demonstrated failures:
+- LLVM allocsize parameter indices are zero based; GNU/Clang C alloc_size
+  parameters are one based. alloc_size(0) is a hard Clang error. Both the
+  single-index and two-index forms are corrected.
+- C23 reserves bool. A guard that merely omits the old typedef silently
+  breaks i1 truncation because current CBE emits ((bool)x & 1): native bool
+  normalizes x=2 to 1 before masking. The private unsigned-byte type
+  llvm_cbe_bool preserves the previous C17 representation and truncation
+  behavior in every standard. Generated type spellings and helpers agree.
+- Local always_inline functions need static inline declarations/definitions
+  to avoid GCC attribute diagnostics. External linkage is left unchanged;
+  blanket addition of inline would change external symbol emission in C.
+
+- Unsupported LLVM instructions reached llvm_unreachable after a diagnostic
+  guarded by NDEBUG, so release builds emitted an unexplained SIGILL. The
+  error path now prints the offending instruction and function in all builds
+  and uses report_fatal_error. This is an error-reporting fix: freeze remains
+  unsupported, and the patch does not erase it or change poison/undef behavior.
+  LLVM's ordinary post-AD default<O2> pipeline eliminated the two freezes in
+  the actual RK portable EpiNow2 model and then CBE exported that model. This
+  observed optimization is not a guarantee that every freeze can be removed.
+  LLVM freeze semantics: https://llvm.org/docs/LangRef.html#freeze-instruction
+
+2026-11-30 evidence on x86_64 Linux:
+GCC 15.2, Clang 21.1.8 and Clang 22.1.2, each in C17 and C23 mode, compiled
+and ran this regression with -Werror=attributes (six combinations, exit 0).
+A fresh export of the manual EpiNow2 primal and Enzyme derivative also built
+in each combination and passed five independent R oracle cases, repeated
+calls and unchanged-input checks. Those domain-specific artifacts remain in
+scratch/downstream rather than this general compiler experiment.
+
+All generated model C is exporter output without textual postprocessing.
+The isolated build did not replace the parent's existing cbe-build22.
+This is not macOS/Windows evidence or proof of general CBE target independence.
+Other Clang warnings (memset unsigned-int redeclaration and redundant equality
+parentheses) remain visible; they are outside this patch's demonstrated faults.
+The R smoke package retains USE_C17 pending broader platform validation.
+No upstream issue/message or publication was sent.
