@@ -16,6 +16,24 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.437
+
+A borrowed position reader (`vectorize(...; reuse = true)`) keeps a design
+argument a shared call reads in its lane buffer again. A call that equal plate
+cells share (one evaluation per distinct argument tuple) and that reads a
+dotted call or a slice of its cell directly, such as `t = column[r]` or
+`t = 2 .* column[r]` before `design(t)`, compares that argument by value alone
+and, for a new design, stores and calls an owned copy of it. Since 0.1.417
+such a value, and every value it was computed from, had an allocation of its
+own in every cell, so equal subjects each paid a gathered row: a read of 256
+subjects of 40 rows at 32 positions whose designs are all equal went from
+151,680 to 3,872 bytes per call, two designs from 152,480 to 5,072, and 256
+distinct designs from 491,136 to 456,080 (one owned copy each). Values are
+unchanged, and so is a call reading a plate, a scan or a value computed from
+such an argument (a view of it): those keep their own allocation as before.
+Owning and scheduled readers and `bound=` have no lane slots and are not
+affected.
+
 ## 0.1.436
 
 In a cell factor (`prepare_cell_factors`), `length(x[I])` and `size(x[I])` of

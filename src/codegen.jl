@@ -3960,16 +3960,18 @@ end
 function _lower_plate_recipe_native!(body, recipe, args, out, operation, slots;
                                      recycled = nothing, slot_inlines::Bool = false,
                                      shared::Union{Nothing,Symbol} = nothing,
+                                     borrowed::Union{Nothing,Vector{Bool}} = nothing,
                                      readonly_slice::Bool = false)
     # A slice whose readers only read it (`_readonly_cell_slices`). A position
     # residual keeps its lane slot.
     readonly_slice && shared === nothing && recycled === nothing &&
         return _readonly_slice_statements!(body, recipe, args, out)
     # A shared call with the cell loop's table for it (`shared`): the step
-    # returns the table and the cell's value.
+    # returns the table and the cell's value. `borrowed` marks the arguments
+    # it borrows (`_shared_borrowed_inputs`).
     if shared !== nothing
         push!(body.args, Expr(:(=), Expr(:tuple, shared, out),
-            Expr(:call, GlobalRef(@__MODULE__, :_shared_step), shared, operation, args...)))
+            _shared_step_expr(shared, operation, args, borrowed)))
         return body
     end
     if recipe.op isa _AuthoredScanOp
@@ -4170,14 +4172,16 @@ function _plate_nested_native!(runtime_ops, runtime_recipes, kernel, input_types
     if cell_slots !== nothing
         excluded = Set(canon_id(scalar.graph, v.id) for v in
                        (result_slot ? scalar.have : vcat(scalar.want, scalar.have)))
-        # What a shared call reads stays in its table for the whole plate, so
+        # What a shared call keeps stays in its table for the whole plate, so
         # it keeps its own allocation (`_shared_keyed_values`). A plate inside
         # the cell whose cells such a call reads keeps no per-cell table
         # either: a table's buffers are refilled when the next outer cell runs
         # that plate, while the stored cells are still a key. Without tables a
         # stored cell takes the buffer it holds out of its slot
-        # (`_lane_release!`).
-        keyed = _shared_keyed_values(scalar)
+        # (`_lane_release!`). An argument the call borrows keeps its slot:
+        # every borrowable argument outside `excluded` gets one below, and the
+        # call borrows exactly the arguments that have one (`_lower_with_ops`).
+        keyed = _shared_keyed_values(scalar; borrow = true, fixed = excluded)
         union!(excluded, keyed)
         any(r -> r.op isa _AuthoredPlateOp &&
                  any(v -> canon_id(scalar.graph, v.id) in keyed, r.outputs),
@@ -4634,12 +4638,21 @@ Base.@nospecializeinfer function _lower_authored_plate_loop_native!(
         reduction === nothing && cells && pointwise_lhs !== nothing &&
         total_lhs === nothing && cell_slots === nothing && !into && recycled === nothing
     slotted = Pair{Int,Symbol}[]
+    # The arguments each shared call borrows (shared_cell_calls.jl), by recipe id.
+    borrowed_inputs = Dict{Int,Vector{Bool}}()
     if cell_slots !== nothing
         emitted = Set(i for (_, indices) in groups for i in indices)
         excluded = Set(canon_id(inner.graph, v.id) for v in inner.have)
-        # What a shared call reads stays in its table for the whole plate, so
-        # it keeps its own allocation (`_shared_keyed_values`).
-        union!(excluded, _shared_keyed_values(inner))
+        # What a shared call keeps stays in its table for the whole plate, so
+        # it keeps its own allocation (`_shared_keyed_values`). What it
+        # borrows may keep a slot, and the call then keys an owned copy of it.
+        keyed = _shared_keyed_values(inner; borrow = true)
+        union!(excluded, keyed)
+        for r in inner.recipes
+            r.op isa _SharedCall || continue
+            borrowed = _shared_borrowed_inputs(inner, r, keyed)
+            borrowed === nothing || (borrowed_inputs[r.id] = borrowed)
+        end
         result_ids = Set(canon_id(inner.graph, v.id) for v in inner.want)
         for i in _lane_slot_recipes(inner, excluded)
             i in emitted && !haskey(lane_arms, i) && !(i in sliced_scans) &&
@@ -4697,6 +4710,7 @@ Base.@nospecializeinfer function _lower_authored_plate_loop_native!(
             get(getfield(c, :scan_offsets), recipe_index, nothing); recycled = slot_of(recipe_index),
             slot_inlines = _inline_sources_enabled(),
             shared = looped ? get(shares, inner.recipes[recipe_index].id, nothing) : nothing,
+            borrowed = get(borrowed_inputs, inner.recipes[recipe_index].id, nothing),
             readonly_slice = inner.recipes[recipe_index].id in getfield(c, :readonly_slices))
         scan_index, demand = getfield(c, :slices)[recipe_index]
         scan_recipe = inner.recipes[scan_index]
@@ -7039,12 +7053,14 @@ function _lower_with_ops_collecting(p::Plan;
                 push!(body.args, Expr(:(=), lhs, Expr(:ref, _CONSTANTS_ARG, length(runtime_ops))))
                 continue
             end
-            # A shared call with its plate loop's table (`shares`).
+            # A shared call with its plate loop's table (`shares`). It borrows
+            # the arguments that keep a lane slot (`_plate_nested_native!`).
             share = r.op isa _SharedCall ? _shared_table_param(shares, r.id) : nothing
             if share !== nothing
+                borrowed = Bool[recycled(canon_id(g, v.id)) !== nothing for v in r.inputs]
                 push!(body.args, Expr(:(=), Expr(:tuple, share, lhs),
-                    Expr(:call, GlobalRef(@__MODULE__, :_shared_step), share,
-                         Expr(:ref, _CALLABLES_ARG, length(runtime_ops)), callargs...)))
+                    _shared_step_expr(share, Expr(:ref, _CALLABLES_ARG, length(runtime_ops)),
+                                      callargs, any(borrowed) ? borrowed : nothing)))
                 continue
             end
             # A recycled dotted-call or slice result fills its lane buffer
