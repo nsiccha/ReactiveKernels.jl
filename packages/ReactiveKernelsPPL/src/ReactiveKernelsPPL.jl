@@ -135,6 +135,10 @@ export RKPPLDocumentation, rkppl_documentation
 export ScanSpec, ScanStep, ScanSetup, parse_scan_block
 export rk_expm
 export rk_symmetric_eigvals, rk_symmetric_eigvecs
+# Public but not exported: BayesianRegressionModels has its own `rkppl_model`
+# family of names, and short names such as `to_wren` belong to whoever loads
+# both languages.
+@compat public from_wren, to_wren, rkppl_source, wren_source, TranslationError
 
 include("documentation.jl")
 import ReactiveKernelsDistributionKernels: DistributionKernelSources
@@ -192,6 +196,7 @@ include("chains.jl")
 include("jax.jl")
 include("jax_partition.jl")
 include("mutating.jl")
+include("translation.jl")
 
 include("precompile.jl")
 
