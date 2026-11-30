@@ -591,7 +591,7 @@ Base.@nospecializeinfer function _build_memo_copy(@nospecialize(op::_AuthoredPla
     kernel = _executed_prepared_kernel(getfield(k, :f), getfield(k, :constants),
         getfield(k, :callables), getfield(k, :inputs), getfield(k, :outputs), plan,
         getfield(k, :ast), getfield(k, :lowered_recipes), _exact_signature(k),
-        getfield(k, :rebinding))
+        getfield(k, :rebinding), getfield(k, :simplify))
     _kernel_new_instance(typeof(op), (kernel, getfield(op, :axis_checks)))::_AuthoredPlateOp
 end
 
