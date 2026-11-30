@@ -16,6 +16,17 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.1.285
+
+Requires ReactiveKernels 0.1.440. A query that recovers conditional integer
+state (the joint states of an eliminated integer, its ragged pointwise terms,
+mixture latents conditional on it, a partially eliminated state) and its JAX
+module work again: since ReactiveKernels 0.1.393 they raised
+`MethodError: no method matching _batch_buffer!(::Base.RefValue{Any}, ::Int64)`,
+and `jax_source` of such a model `ArgumentError: Union{} does not have
+elements`. A sampler prepared under `RK_BATCHED_PLATES=0` after the default
+one of the same build now runs its plates cell by cell, as asked.
+
 ## 0.1.284
 
 `jax_source(built, plan; cells)` emits a module whose log density takes the

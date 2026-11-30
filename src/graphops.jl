@@ -252,10 +252,13 @@ function _prepare_bound!(cache::PreparationCache, g::Graph, @nospecialize(have),
     # another: its rebindings are not checked again. A partition's plan kernel
     # (`partition_plan_kernel`, lowered in plan mode) is another program of
     # the same graph and binding.
+    # With exemplars, lowering also runs eligible plates as matrix products
+    # unless `RK_BATCHED_PLATES=0` (`_plate_batching_enabled`).
     key = (:bound, graph_key, g.version, _sig(g, have), _sig(g, want),
            _sig(g, ports), Tuple(_pass_key(p) for p in passes), on_error,
            _type_stability(), _type_stability_level(), _plan_mode(), _simplify(), _branch_arms(),
-           _bound_statistics(), _plate_reverse_enabled(), _bound_exemplar_key(exemplars))
+           _bound_statistics(), _plate_reverse_enabled(), _bound_exemplar_key(exemplars),
+           exemplars !== nothing && _plate_batching_enabled())
     # The bound pre-pass reads the exemplars' types as the uncached
     # preparation's does (`_cell_group_numbers`); without exemplars it reads
     # none, not an enclosing preparation's.

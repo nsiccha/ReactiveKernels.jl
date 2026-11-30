@@ -1405,7 +1405,8 @@ end
     for line in filter(l -> startswith(l, "def "), split(text, "\n"))
         @test occursin(") -> ", line)
         params = match(r"\((.*)\)", line)[1]
-        @test all(p -> occursin(": ", p), split(params, ", "))
+        # A bare `*` marks the keyword-only parameters; it is not one.
+        @test all(p -> p == "*" || occursin(": ", p), split(params, ", "))
     end
     @test !occursin(r"^def rk_"m, text)
 end
