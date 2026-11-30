@@ -51,7 +51,10 @@ against native Julia was zero; the maximum gradient error against the
 independent expansion was `3.1086244689504383e-15`.
 
 Static-activity acceptance is recorded separately in
-`generic_static_acceptance.json`; the historical receipt is unchanged.
+`generic_static_acceptance.json`: 72 kernel/backend/input combinations pass
+with three repeated gradients each. Native LLVM and GCC/Clang C rebuilds
+match the native Julia values exactly, and the maximum gradient error is
+`3.1086244689504383e-15`. The historical receipt is unchanged.
 
 This establishes the tested Linux numerical and ownership behavior. It does
 not establish other platforms, arbitrary Julia source, active special-function
