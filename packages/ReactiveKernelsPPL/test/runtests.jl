@@ -8,6 +8,10 @@ using Test
 # Every test file, in execution order. Later files reuse helper functions,
 # constants and modules that earlier files define at top level.
 const _PPL_TEST_FILES = (
+    # These extension tests are self-contained modules and can run without
+    # loading the helper definitions of the other package tests.
+    "test_wren_broadcast.jl",
+    "test_wren_translation.jl",
     "test_changelog.jl",
     "test_parse_hygiene.jl",
     "test_macro_dependencies.jl",
@@ -380,7 +384,6 @@ const _PPL_TEST_FILES = (
     "test_cell_batch.jl",
     "test_logistic_values.jl",
     "test_plate_reverse.jl",
-    "test_wren_translation.jl",
 )
 
 include("sharding.jl")

@@ -22,11 +22,13 @@ wren_logjoint(model, values::NamedTuple) =
 
 # The joint density of a bound program at model-space values: the sampler's
 # density on unconstrained coordinates without its log-Jacobian.
-function rkppl_logjoint(plan, values::NamedTuple)
+function rkppl_logjoint(plan, values::NamedTuple; discrete::NamedTuple = (;))
     built = build_kernel(plan)
     query = prepare_query(built, plan, :sampler)
     u = unconstrain(built.layout, values)
-    return Base.invokelatest(query, u) - logjac(built.layout, u)
+    # Integer values travel beside the real coordinates and have no Jacobian.
+    isempty(discrete) && return Base.invokelatest(query, u) - logjac(built.layout, u)
+    return Base.invokelatest(query, u, discrete) - logjac(built.layout, u, discrete)
 end
 
 # An expression without its source lines, those of macro calls included.
@@ -161,7 +163,7 @@ const RADON_POINT = (; alpha = [0.1, -0.3, 0.5, 0.2], beta = 0.4, mu_alpha = 0.1
         mu_alpha ~ Normal(0.0, 10.0)
         sigma_alpha ~ HalfNormal(1.0)
         sigma_y ~ restricted(Normal(0.0, 1.0), 0, Inf)
-        alpha[1:J] .~ Normal.(mu_alpha, sigma_alpha)
+        alpha[1:J] .~ Normal(mu_alpha, sigma_alpha)
         mu = alpha[county] .+ beta .* floor_measure
         log_radon .~ Normal.(mu, sigma_y)
     end)
@@ -189,13 +191,13 @@ const SLOPES_POINT = (; a = [0.2, -0.1, 0.4], b = 0.7, sigma = 0.9)
     x, group, y = [0.1, 0.5, -0.3, 1.2, 0.8], [1, 3, 2, 3, 1], [0.4, 1.1, -0.2, 1.5, 0.3]
     model = varying_slopes(x, group, y, 3)
     @test clean(rkppl_source(model)) == clean(quote
-        a[1:G] .~ Normal.(0.0, 1.0)
+        a[1:G] .~ Normal(0.0, 1.0)
         b ~ Normal(0.0, 1.0)
         sigma ~ Exponential(1.0)
         y .~ Normal.(a[group] .+ b .* x, sigma)
     end)
     @test clean(rkppl_source(model; loops = :plate)) == clean(quote
-        a[1:G] .~ Normal.(0.0, 1.0)
+        a[1:G] .~ Normal(0.0, 1.0)
         b ~ Normal(0.0, 1.0)
         sigma ~ Exponential(1.0)
         @plate for i in eachindex(y)
@@ -222,7 +224,7 @@ end
     X = [1.0 0.2; 1.0 -0.4; 1.0 1.3]
     model = design(X, [0.5, -0.1, 1.9])
     @test clean(rkppl_source(model)) == clean(quote
-        beta[axes(X, 2)] .~ Normal.(0.0, 2.0)
+        beta[axes(X, 2)] .~ Normal(0.0, 2.0)
         sigma ~ HalfCauchy(2.5)
         mu = X * beta
         y .~ Normal.(mu, sigma)
@@ -264,7 +266,7 @@ end
     model = products(X_DATA, 2)
     @test clean(rkppl_source(model)) == clean(quote
         s ~ Exponential(1.0)
-        z[1:n] .~ Normal.(0.0, s)
+        z[1:n] .~ Normal(0.0, s)
         w[axes(x, 1)] .~ Normal.(x, s)
     end)
     point = (; s = 0.7, z = [0.2, -0.5], w = [0.0, 0.4, -0.2, 1.0, 0.9])
@@ -281,7 +283,7 @@ end
 @testset "conditioned values are observations" begin
     @test clean(rkppl_source(draws(3))) == clean(quote
         x ~ Normal(0.0, 1.0)
-        y[1:n] .~ Normal.(x, 2.0)
+        y[1:n] .~ Normal(x, 2.0)
     end)
     prior_point = (; x = 0.4, y = [0.3, -0.2, 1.1])
     @test from_wren(draws(3)) isa RKPPLBoundModel
@@ -350,6 +352,86 @@ end
 @wren function refused_missing(y)
     x ~ WD.Normal()
     @observe @iid y ~ WD.Normal(x, 1.0)
+end
+
+# The announcement post's model shape: a destructured size, repeated draws
+# over two axes, definitions over matrices, and a class observed per column.
+softmax_columns(logits) = exp.(logits .- log.(sum(exp, logits; dims = 1)))
+
+@wren function multinomial(X, y, C)
+    N, D = size(X)
+    @iid W ~ WD.Normal() size=(C-1, D)
+    @iid b ~ WD.Normal() size=(C-1)
+    nonref_logits = W * X' .+ b
+    ref_logits = zeros(eltype(nonref_logits), 1, N)
+    logits = vcat(ref_logits, nonref_logits)
+    probabilities = softmax_columns(logits)
+    for i in eachindex(y)
+        y[i] ~ WD.Categorical(probabilities[:, i])
+    end
+end
+
+@testset "destructuring, two-axis draws and a class per column" begin
+    X = [0.2 -0.4; 1.1 0.3; -0.7 0.9; 0.5 0.5]
+    classes = [1, 3, 2, 3]
+    model = multinomial(X, classes, 3) | (; y = classes)
+    @test clean(rkppl_source(model)) == clean(quote
+        (N, D) = size(X)
+        W[1:C - 1, 1:D] .~ Normal(0.0, 1.0)
+        b[1:C - 1] .~ Normal(0.0, 1.0)
+        nonref_logits = W * X' .+ b
+        ref_logits = zeros(eltype(nonref_logits), 1, N)
+        logits = vcat(ref_logits, nonref_logits)
+        probabilities = softmax_columns(logits)
+        @plate for i in eachindex(y)
+            y[i] ~ Categorical(probabilities[:, i])
+        end
+    end)
+    point = (; W = [0.3 -0.2; 0.1 0.4], b = [0.2, -0.1])
+    reference = wren_logjoint(model, point)
+    @test isfinite(reference)
+    @test agrees(rkppl_logjoint(from_wren(model), point), reference)
+end
+
+# One class probability vector shared by every observation.
+@wren function shared_classes(y, p)
+    a ~ WD.Normal()
+    @observe @iid y ~ WD.Categorical(p)
+end
+
+# `Categorical(p)` is one distribution over a whole vector, so it is written
+# undotted. RKPPL lowers that statement for a `p` declared with a Dirichlet
+# prior and not yet for a data vector, so only the source is compared here.
+@testset "a shared class probability vector stays undotted" begin
+    model = shared_classes([1, 3, 2, 3], [0.2, 0.3, 0.5])
+    @test clean(rkppl_source(model)) == clean(quote
+        a ~ Normal(0.0, 1.0)
+        y .~ Categorical(p)
+    end)
+end
+
+# Latent integers of finite support are latent state in both languages.
+@wren function counts(n, y)
+    p ~ WD.Beta(2.0, 3.0)
+    k ~ WD.Binomial(n, p)
+    flag ~ WD.BernoulliLogit(0.4)
+    @observe @iid y ~ WD.Normal(k + flag, 1.0)
+end
+
+@testset "latent integers of finite support" begin
+    model = counts(5, [1.2, 2.1])
+    @test clean(rkppl_source(model)) == clean(quote
+        p ~ Beta(2.0, 3.0)
+        k ~ Binomial(n, p)
+        flag ~ Bernoulli(logistic(0.4))
+        y .~ Normal.(k + flag, 1.0)
+    end)
+    point = (; p = 0.4, k = 2, flag = 1)
+    reference = wren_logjoint(model, point)
+    @test isfinite(reference)
+    plan = from_wren(model)
+    @test agrees(rkppl_logjoint(plan, point; discrete = (; k = 2, flag = 1)), reference)
+    @test agrees(wren_logjoint(to_wren(plan), point), reference)
 end
 
 @testset "statements without an @rkppl counterpart are refused" begin
@@ -434,7 +516,7 @@ end
         mu ~ Normal(0, 5)
         tau ~ restricted(Normal(0, 2), 0, Inf)
         scale ~ HalfNormal(1.5)
-        theta[axes(y, 1)] .~ Normal.(mu, tau)
+        theta[axes(y, 1)] .~ Normal(mu, tau)
         shift[axes(center, 1)] .~ Normal.(center, scale)
         eta = theta .+ shift[group]
         y .~ PoissonLog.(eta)
@@ -533,6 +615,20 @@ end
     for program in (labelled(; g = ["a", "b", "a"]), joint, truncated_prior)
         @test_throws TranslationError wren_source(program | (; y = [0.1, 0.2, 0.3]))
     end
+    # An undotted constructor is one distribution of numbers. With an array
+    # argument it is not a distribution, whatever the program's lowering makes
+    # of it, and the message names the dotted spelling.
+    per_element = @rkppl begin
+        x[1:3] .~ Normal(m, 1.0)
+    end
+    @test_throws TranslationError wren_source(per_element(; m = [0.0, 1.0, 2.0]))
+    message = sprint(showerror, try wren_source(per_element(; m = [0.0, 1.0, 2.0])) catch e; e end)
+    @test occursin("one distribution", message) && occursin("Normal.(", message)
+    @test clean(wren_source(per_element(; m = 0.5); name = :shared_mean)) ==
+        clean(:(@wren function shared_mean(m)
+            @iid x ~ WrenDists.Normal(m, 1.0) size = 3
+            return nothing
+        end))
     # An unobserved integer, and an observed array with missing entries.
     @test_throws TranslationError wren_source(@rkppl begin
         k ~ Poisson(3.0)

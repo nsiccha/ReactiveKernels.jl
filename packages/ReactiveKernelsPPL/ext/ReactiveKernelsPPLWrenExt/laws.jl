@@ -50,18 +50,51 @@ const _SHARED_LAWS = Tuple{Any,Symbol,Tuple}[
     (WrenDists.NegativeBinomial, :NegativeBinomial, (1.0, 0.5)),
     (WrenDists.Poisson, :Poisson, (1.0,)),
     (WrenDists.PoissonLog, :PoissonLog, (0.0,)),
+    (WrenDists.Categorical, :Categorical, (nothing,)),
 ]
 
-# The `@rkppl` names of distributions of integers. Observed, they translate.
-# As a parameter, an unobserved integer is handled by each language's own
-# machinery (RKPPL sums it out of the sampler's density), so a translation
-# refuses it instead of promising the same density.
+# Laws whose argument is a whole vector (class probabilities), not a number.
+# Every element of an array statement shares that vector, so the constructor
+# is never dotted over it.
+const _VECTOR_ARGUMENT_LAWS = Set{Symbol}((:Categorical,))
+_takes_vectors(law::Law) = law.head in _VECTOR_ARGUMENT_LAWS
+
+# The `@rkppl` names of distributions of integers.
 const _INTEGER_LAWS = union(
     Set{Symbol}(name for (wren, name, _) in _SHARED_LAWS if wren <: WrenDists.DiscreteUnivariateDist),
     Set{Symbol}((:Categorical, :DiscreteUniform, :Multinomial)))
 
-_refuse_integer_parameter(name, statement) = _refuse("`$(_shown(statement))`: `$name` is " *
-    "an unobserved integer, which is not translated; observe it, or sum it out in the model")
+# Those an `@rkppl` program holds as latent integer state: the values travel
+# beside the real vector and every prepared query takes them (guide "Finite
+# integer parameters"). The others have unbounded support, for which RKPPL
+# has no latent state.
+const _LATENT_INTEGER_LAWS = Set{Symbol}((:Bernoulli, :Binomial, :Categorical, :DiscreteUniform))
+
+"""
+The law of an unobserved variable as an `@rkppl` program declares it. A latent
+integer on the logit scale is declared on the probability scale, the same law;
+a latent integer of unbounded support is refused.
+"""
+function _latent_law(law::Law, name, statement)
+    law.head in _INTEGER_LAWS || return law
+    law.head === :BernoulliLogit &&
+        return Law(:Bernoulli, Any[Expr(:call, :logistic, law.args[1])])
+    law.head === :BinomialLogit &&
+        return Law(:Binomial, Any[law.args[1], Expr(:call, :logistic, law.args[2])])
+    law.head in _LATENT_INTEGER_LAWS && return law
+    _refuse_unbounded_integer(law, name, statement)
+end
+
+# The finite integer declarations of RKPPL's guide "Finite integer parameters".
+_refuse_unbounded_integer(law::Law, name, statement) = _refuse("`$(_shown(statement))`: " *
+    "`$name` is an unobserved integer under `$(law.head)`. An `@rkppl` program holds an " *
+    "unobserved integer under `Bernoulli`, `Binomial`, `Categorical` or `DiscreteUniform`; " *
+    "observe `$name`")
+
+# An `@rkppl` declaration of a parameter that the program can hold.
+_check_latent(law::Law, name, statement) =
+    law.head in _INTEGER_LAWS && !(law.head in _LATENT_INTEGER_LAWS) ?
+        _refuse_unbounded_integer(law, name, statement) : law
 
 # WrenDists' half distributions truncate a location-scale distribution at
 # zero: constructor => the `@rkppl` name of that distribution and the default

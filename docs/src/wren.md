@@ -91,24 +91,29 @@ The function's arguments are the inputs the program reads, in the order its stat
 | Wren | `@rkppl` |
 | --- | --- |
 | `x ~ D(a, b)` | `x ~ D(a, b)` |
-| `@iid x ~ D(a, b) size=n` | `x[1:n] .~ D.(a, b)` |
+| `@iid x ~ D(a, b) size=n` | `x[1:n] .~ D(a, b)` |
 | `@observe y ~ D(a, b)`, or `model \| (; y)` | `y ~ D(a, b)`, observed |
 | `@observe @iid y ~ D(a, b)` | `y .~ D.(a, b)`, observed |
 | `for i in R … end`, `@batch for i in R … end` | dotted statements, or `@plate for i in R … end` |
 | `name = value`, `@track name = value` | `name = value` |
 | flat prior on `x`, then `@observe x ~ D(a, b)` | `x ~ D(a, b)`, or `x ~ restricted(D(a, b), lo, hi)` on a bounded flat prior |
 | `x ~ independent(D.(a, b))` | `x[axes(a, 1)] .~ D.(a, b)`, a vector among `a`, `b` |
-| `x ~ iid(D(a, b), n)` | `x[1:n] .~ D.(a, b)` |
+| `x ~ iid(D(a, b), n)` | `x[1:n] .~ D(a, b)` |
+| `N, D = size(X)` | `(N, D) = size(X)` |
 
-A Distributions.jl constructor in a Wren model keeps its name where `@rkppl` spells a distribution of its own by it. The WrenDists constructors `Normal`, `LogNormal`, `Cauchy`, `Laplace`, `Logistic`, `Exponential`, `Gamma`, `InverseGamma`, `Weibull`, `Beta`, `Uniform`, `Flat`, `Bernoulli`, `BernoulliLogit`, `Binomial`, `BinomialLogit`, `NegativeBinomial`, `Poisson` and `PoissonLog` keep their names and arguments, with Wren's default arguments written out. `TDist(ν, μ, σ)` is `StudentT(ν, μ, σ)`. `HalfNormal(0, σ)` and `HalfCauchy(0, σ)` are `HalfNormal(σ)` and `HalfCauchy(σ)`; a half distribution with another location, and `HalfTDist`, is `truncated(D(…), 0, Inf)`. `PositiveFlat()` is `restricted(Flat(), 0, Inf)` and `TruncatedFlat(lo, hi)` is `restricted(Flat(), lo, hi)`. Towards Wren, a rate or probability written under a link (`Poisson.(exp.(eta))`, `Bernoulli.(logistic.(eta))`, `Binomial.(n, logistic.(eta))`) selects the WrenDists distribution on that scale.
+An undotted constructor denotes one distribution. Constructors such as `Normal(m, s)` take number arguments in both languages. `@iid x ~ D(a, b) size=n` and `x[1:n] .~ D(a, b)` put every element under one distribution. A dotted constructor `D.(a, b)` builds one distribution per element from its arguments, and `from_wren` writes it wherever an argument is read per element. `to_wren` refuses an undotted scalar distribution constructor whose argument is not known to be a number, including inside a dotted `truncated` or `restricted` wrapper. RKPPL 0.1.288 lowers an observed array under a dotted constructor only, so `@observe @iid y ~ D(a, b)` is written `y .~ D.(a, b)`, which means the same for numbers. `Categorical(p)` takes the whole vector `p` and stays undotted, shared or per column (`Categorical(P[:, i])` in a loop).
+
+A Distributions.jl constructor in a Wren model keeps its name where `@rkppl` spells a distribution of its own by it. The WrenDists constructors `Normal`, `LogNormal`, `Cauchy`, `Laplace`, `Logistic`, `Exponential`, `Gamma`, `InverseGamma`, `Weibull`, `Beta`, `Uniform`, `Flat`, `Bernoulli`, `BernoulliLogit`, `Binomial`, `BinomialLogit`, `Categorical`, `NegativeBinomial`, `Poisson` and `PoissonLog` keep their names and arguments, with Wren's default arguments written out. `TDist(ν, μ, σ)` is `StudentT(ν, μ, σ)`. `HalfNormal(0, σ)` and `HalfCauchy(0, σ)` are `HalfNormal(σ)` and `HalfCauchy(σ)`; a half distribution with another location, and `HalfTDist`, is `truncated(D(…), 0, Inf)`. `PositiveFlat()` is `restricted(Flat(), 0, Inf)` and `TruncatedFlat(lo, hi)` is `restricted(Flat(), lo, hi)`. Towards Wren, a rate or probability written under a link (`Poisson.(exp.(eta))`, `Bernoulli.(logistic.(eta))`, `Binomial.(n, logistic.(eta))`) selects the WrenDists distribution on that scale.
 
 ## What is refused
 
 A statement without a counterpart throws a `TranslationError` that names it. Nothing is dropped or approximated.
 
 - From Wren: `@addloglikelihood`, `if` and `while`, a return value other than `nothing`, submodels, distributions of arrays, a second density on a parameter whose prior is not flat, a loop inside a loop, and a parameter array that takes its size from its own argument.
-- To Wren: `@scan`, submodel calls, joint draws (`b[1:K] ~ MvNormal(…)`, slices), arrays indexed by labels (`c[levels(g)]`), a latent sampled in a `@plate`, truncations other than at zero from below, and models with marginalized arrays or scoped rewrites.
-- Both ways: an unobserved integer variable, which each language handles with its own machinery, and an observed array with `missing` entries, which an `@rkppl` program skips and a Wren model does not.
+- To Wren: `@scan`, submodel calls, joint draws (`b[1:K] ~ MvNormal(…)`, slices), arrays indexed by labels (`c[levels(g)]`), a latent sampled in a `@plate`, truncations other than at zero from below, an undotted constructor with an argument that is not a number, and models with marginalized arrays or scoped rewrites.
+- Both ways: an unobserved integer under a distribution other than `Bernoulli`, `Binomial` and `Categorical`, which an `@rkppl` program does not hold as integer state, and an observed array with `missing` entries, which an `@rkppl` program skips and a Wren model does not.
+
+An unobserved `Bernoulli`, `Binomial` or `Categorical` variable is latent integer state in both languages and translates as written. `BernoulliLogit(l)` and `BinomialLogit(n, l)` are declared on the probability scale, `Bernoulli(logistic(l))` and `Binomial(n, logistic(l))`. Evaluate such a plan with the integer values beside the real coordinates, as in [Finite integer parameters](integer-parameters.md).
 
 Wren's `@batch` takes sampling statements only, so a `@plate` whose cells bind locals becomes a plain `for` loop.
 

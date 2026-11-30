@@ -38,6 +38,17 @@ A statement without a counterpart throws a `TranslationError` that names it:
 joint draws and arrays indexed by labels among them. The guide "Wren models"
 lists the statement and distribution tables.
 
+Repeated Wren draws retain the distinction between a shared distribution and
+a broadcast constructor. Translation to Wren checks undotted scalar
+constructors even inside dotted `truncated` and `restricted` wrappers, so an
+array argument cannot silently become an elementwise constructor call.
+Destructuring assignments, `Categorical` observations, and finite-support
+latent `Bernoulli`, `Binomial`, and `Categorical` values also translate; logit
+parameterizations of latent Bernoulli and Binomial laws use the equivalent
+probability-scale declaration. Integer values travel beside the continuous
+coordinates. The self-contained Wren test modules run first in the suite so
+a focused extension check does not load unrelated test dependencies.
+
 ## 0.1.287
 
 `prepare_cell_factors` of a dotted observation of a gather,

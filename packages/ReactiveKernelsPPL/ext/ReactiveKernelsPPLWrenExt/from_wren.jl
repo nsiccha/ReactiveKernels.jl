@@ -3,16 +3,17 @@
 # | Wren statement                                 | `@rkppl` statement                    |
 # | ---------------------------------------------- | ------------------------------------- |
 # | `x ~ D(a, b)`                                  | `x ~ D(a, b)`                         |
-# | `@iid x ~ D(a, b) size=n`                      | `x[1:n] .~ D.(a, b)`                  |
+# | `@iid x ~ D(a, b) size=n`                      | `x[1:n] .~ D(a, b)`                   |
 # | `@observe y ~ D(a, b)`, `model \| (; y)`        | `y ~ D(a, b)`, observed               |
 # | `@observe @iid y ~ D(a, b)`                    | `y .~ D.(a, b)`, observed             |
 # | `for i in R … x[i] ~ D(a[i], b) … end`         | `x .~ D.(a, b)`, or the `@plate` loop |
 # | `@batch for …`                                 | as `for`                              |
 # | `name = value`, `@track name = value`          | `name = value`                        |
+# | `a, b = value`                                 | `(a, b) = value`                      |
 # | `return nothing`                               | (ends the program)                    |
 # | flat prior on `x`, then `@observe x ~ D(a, b)` | `x ~ D(a, b)` on the flat support     |
 # | `x ~ independent(D.(a, b))`                    | `x[axes(a, 1)] .~ D.(a, b)`           |
-# | `x ~ iid(D(a, b), n)`                          | `x[1:n] .~ D.(a, b)`                  |
+# | `x ~ iid(D(a, b), n)`                          | `x[1:n] .~ D(a, b)`                   |
 
 # One sampling statement of the program. `axes === nothing` is `name ~ law`;
 # an empty `axes` is `name .~ law.(…)` on a whole array; otherwise
@@ -23,10 +24,16 @@ struct Declaration
     law::Law
     observed::Bool
     source::Any
+    # Every element is drawn from the one distribution, as `@iid` states it;
+    # otherwise each element has its own arguments.
+    shared::Bool
 end
+Declaration(name, axes, law, observed, source) =
+    Declaration(name, axes, law, observed, source, false)
 
+# `target = value`: a name, or a tuple of names for a destructuring.
 struct Definition
-    name::Symbol
+    target::Any
     value::Any
 end
 
@@ -186,7 +193,7 @@ function _fold!(t::WrenTranslation, d::Declaration)
         law = _bounded(law, prior.law.wrapper, prior.law.bounds...)
     end
     t.statements[position] = nothing
-    push!(t.statements, Declaration(d.name, prior.axes, law, false, d.source))
+    push!(t.statements, Declaration(d.name, prior.axes, law, false, d.source, d.shared))
     t.parameters[d.name] = lastindex(t.statements)
     return t
 end
@@ -212,7 +219,8 @@ function _declare!(t::WrenTranslation, d::Declaration)
         push!(t.statements, d)
     else
         haskey(t.parameters, d.name) && _refuse("`$(d.source)`: `$(d.name)` is sampled twice")
-        d.law.head in _INTEGER_LAWS && _refuse_integer_parameter(d.name, string(d.source))
+        d = Declaration(d.name, d.axes, _latent_law(d.law, d.name, string(d.source)),
+            d.observed, d.source, d.shared)
         push!(t.statements, d)
         t.parameters[d.name] = lastindex(t.statements)
         delete!(t.scalars, d.name)
@@ -221,12 +229,22 @@ function _declare!(t::WrenTranslation, d::Declaration)
     return t
 end
 
-function _define!(t::WrenTranslation, name, value, source)
-    name isa Symbol || _refuse("`$source`: only `name = value` assigns at the top level " *
-        "of an `@rkppl` program")
-    delete!(t.scalars, name)
-    _is_scalar(value, t.scalars) && push!(t.scalars, name)
-    push!(t.statements, Definition(name, value))
+function _define!(t::WrenTranslation, target, value, source)
+    if Meta.isexpr(target, :tuple) && all(n -> n isa Symbol, target.args)
+        # `N, D = size(X)`: each extent is a number.
+        numbers = Meta.isexpr(value, :call, 2) && value.args[1] === :size
+        for name in target.args
+            delete!(t.scalars, name)
+            numbers && push!(t.scalars, name)
+        end
+        push!(t.statements, Definition(target, value))
+        return t
+    end
+    target isa Symbol || _refuse("`$source`: only `name = value` and `a, b = value` " *
+        "assign at the top level of an `@rkppl` program")
+    delete!(t.scalars, target)
+    _is_scalar(value, t.scalars) && push!(t.scalars, target)
+    push!(t.statements, Definition(target, value))
     return t
 end
 
@@ -262,11 +280,11 @@ function _product(t::WrenTranslation, rhs, stmt)
         inner = Expr(:call, constructor, args...)
         _is_univariate(inner, t.mod) || _refuse("`$stmt`: `independent` over " *
             "distributions of arrays is not translated")
-        return (_rkppl_law(inner, t.mod, stmt), () -> Any[_product_axis(t, args, stmt)])
+        return (_rkppl_law(inner, t.mod, stmt), () -> Any[_product_axis(t, args, stmt)], false)
     elseif f === WrenCore.iid && length(rhs.args) == 3
         _is_univariate(rhs.args[2], t.mod) || _refuse("`$stmt`: `iid` over a distribution " *
             "of arrays is not translated")
-        return (_rkppl_law(rhs.args[2], t.mod, stmt), () -> _size_axes(t, rhs.args[3]))
+        return (_rkppl_law(rhs.args[2], t.mod, stmt), () -> _size_axes(t, rhs.args[3]), true)
     end
     return nothing
 end
@@ -277,8 +295,8 @@ function _translate!(t::WrenTranslation, stmt::Union{Sample,Observe})
     observed = _is_observed(t, name, stmt)
     product = _product(t, rhs, stmt)
     if product !== nothing
-        law, axes = product
-        return _declare!(t, Declaration(name, observed ? Any[] : axes(), law, observed, stmt))
+        law, axes, shared = product
+        return _declare!(t, Declaration(name, observed ? Any[] : axes(), law, observed, stmt, shared))
     end
     _declare!(t, Declaration(name, nothing, _rkppl_law(rhs, t.mod, stmt), observed, stmt))
 end
@@ -291,12 +309,12 @@ function _translate!(t::WrenTranslation, stmt::IID)
     _is_univariate(rhs, t.mod) || _refuse("`$stmt`: `@iid` over a distribution of " *
         "arrays is not translated")
     if _is_observed(t, name, tilde)
-        return _declare!(t, Declaration(name, Any[], law, true, tilde))
+        return _declare!(t, Declaration(name, Any[], law, true, tilde, true))
     end
     stmt.size === nothing && _refuse("`$stmt`: the array takes its size from the argument " *
         "`$name`, which this statement makes a parameter. An `@rkppl` program sizes a " *
         "declared array from data: write `size=` from another argument")
-    _declare!(t, Declaration(name, _size_axes(t, _expr(stmt.size)), law, false, tilde))
+    _declare!(t, Declaration(name, _size_axes(t, _expr(stmt.size)), law, false, tilde, true))
 end
 
 function _translate!(t::WrenTranslation, stmt::TrackedQuantity)
@@ -388,22 +406,27 @@ function _dotted(t::WrenTranslation, index::Symbol, range, cells)
         _is_univariate(rhs, t.mod) || return nothing
         law = _rkppl_law(rhs, t.mod, cell)
         args = Any[]
-        # An argument the index does not reach is a number: the constructor
-        # of a distribution of numbers takes nothing else.
+        # An argument the index does not reach is shared by every element.
+        # For a distribution of numbers it is a number; a law over a whole
+        # vector shares that vector, and has no dotted form over a slice
+        # per element.
+        varies = false
         for a in law.args
             whole = _whole(a, index, t.scalars)
             whole === nothing && return nothing
+            varies |= last(whole)
             push!(args, first(whole))
         end
+        varies && _takes_vectors(law) && return nothing
         law = Law(law.head, args, law.wrapper, law.bounds)
         observed = _is_observed(t, name, cell)
         if observed || haskey(t.parameters, name)
             _covers(t, range, name) || return nothing
-            push!(declarations, Declaration(name, Any[], law, observed, cell))
+            push!(declarations, Declaration(name, Any[], law, observed, cell, !varies))
         else
             axis = _range_axis(t, range)
             axis === nothing && return nothing
-            push!(declarations, Declaration(name, Any[axis], law, false, cell))
+            push!(declarations, Declaration(name, Any[axis], law, false, cell, !varies))
         end
     end
     return declarations
@@ -419,7 +442,7 @@ function _plate_cell!(t::WrenTranslation, body::Vector{Any}, cell, index::Symbol
             _observe!(t, name, cell; once = false)
         else
             haskey(t.parameters, name) && _refuse("`$cell`: `$name` is sampled twice")
-            law.head in _INTEGER_LAWS && _refuse_integer_parameter(name, string(cell))
+            law = _latent_law(law, name, string(cell))
             # The plate itself is pushed next.
             t.parameters[name] = lastindex(t.statements) + 1
             delete!(t.scalars, name)
@@ -460,11 +483,16 @@ function _translation(model::WrenCore.Model; loops::Symbol = :broadcast)
 end
 
 _statement(stmt::LineNumberNode) = stmt
-_statement(stmt::Definition) = Expr(:(=), stmt.name, stmt.value)
+_statement(stmt::Definition) = Expr(:(=), stmt.target, stmt.value)
 function _statement(d::Declaration)
     d.axes === nothing && return Expr(:call, :~, d.name, _law_expr(d.law))
     lhs = isempty(d.axes) ? d.name : Expr(:ref, d.name, d.axes...)
-    return Expr(:call, :.~, lhs, _law_expr(d.law; dotted = true))
+    # A declared array drawn from one shared distribution states that
+    # distribution undotted, as `@iid` does. An observed array's statement is
+    # dotted even then, the only spelling `@rkppl` lowers for it, unless its
+    # law is over a whole vector, which every element shares undotted.
+    dotted = !d.shared || (d.observed && !_takes_vectors(d.law))
+    return Expr(:call, :.~, lhs, _law_expr(d.law; dotted))
 end
 _statement(p::Plate) = _macrocall(Symbol("@plate"),
     Expr(:for, Expr(:(=), p.index, p.range), Expr(:block, p.body...)))

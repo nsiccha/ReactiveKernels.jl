@@ -4,7 +4,7 @@
 # | ------------------------------------------ | ------------------------------------------------- |
 # | `x ~ D(a, b)`                              | `x ~ D(a, b)`                                     |
 # | `y ~ D(a, b)`, observed                    | `@observe y ~ D(a, b)`                            |
-# | `x[1:n] .~ D.(a, b)`, numbers `a`, `b`     | `@iid x ~ D(a, b) size=n`                         |
+# | `x[1:n] .~ D(a, b)`, numbers `a`, `b`      | `@iid x ~ D(a, b) size=n`                         |
 # | `x[1:n] .~ D.(a, b)`, an array among them  | `x ~ independent(D.(a, b))`                       |
 # | `y .~ D.(a, b)`, observed                  | `@batch for i in eachindex(y) @observe y[i] ~ D(a[i], b) end` |
 # | `y .~ D.(f.(a), b)`, observed              | `y_μ = f.(a)`, then the loop over `y_μ[i]`        |
@@ -334,7 +334,7 @@ function _scalar!(t::RKPPLTranslation, name::Symbol, rhs, statement)
             "`restricted` distribution is not translated")
         return push!(t.statements, _macro("@observe", _tilde(name, _wren_law(t, law, statement))))
     end
-    law.head in _INTEGER_LAWS && _refuse_integer_parameter(name, statement)
+    _check_latent(law, name, statement)
     if _is_restricted(law)
         push!(t.statements, _tilde(name, _support_law(t, law.bounds..., statement)))
         return push!(t.statements, _macro("@observe",
@@ -366,8 +366,17 @@ function _observe_loop!(t::RKPPLTranslation, name::Symbol, law::Law, statement)
 end
 
 # An observation of a whole array under `law`, its arguments broadcast.
-function _observe_array!(t::RKPPLTranslation, name::Symbol, law::Law, statement)
+# `dotted` says how the program wrote the constructor.
+function _observe_array!(t::RKPPLTranslation, name::Symbol, law::Law, statement;
+        dotted::Bool = true)
     shapes = Symbol[_shape(t, a) for a in law.args]
+    if _takes_vectors(law)
+        # Undotted, every element shares the vector: Wren's `@iid`.
+        dotted && _refuse("`$(_shown(statement))`: a dotted `$(law.head)` takes one " *
+            "argument per element, which is not translated; share the vector undotted")
+        return push!(t.statements, _macro("@observe",
+            _macro("@iid", _tilde(name, _wren_law(t, law, statement)))))
+    end
     if all(==(:scalar), shapes)
         return push!(t.statements, _macro("@observe",
             _macro("@iid", _tilde(name, _wren_law(t, law, statement)))))
@@ -380,23 +389,52 @@ function _observe_array!(t::RKPPLTranslation, name::Symbol, law::Law, statement)
     return push!(t.statements, _macro("@observe", _tilde(name, Expr(:call, t.independent, dotted))))
 end
 
+# An undotted constructor is one distribution, and a distribution of numbers
+# takes numbers: `Normal(m, s)` with an array for `m` is not a distribution in
+# Julia, whatever a lowering makes of it. Only a dotted constructor reads an
+# array argument per element.
+function _check_one_distribution(t::RKPPLTranslation, law::Law, rhs, statement)
+    head, args = _call_parts(rhs)
+    if head in (:truncated, :restricted)
+        # Broadcasting a wrapper does not broadcast the constructor it wraps.
+        # Check each call as written before `_parse_law` loses that distinction.
+        inner = first(a for a in args if !Meta.isexpr(a, (:kw, :parameters)))
+        _check_one_distribution(t, law, inner, statement)
+    end
+    (_is_dotted_call(rhs) || _takes_vectors(law)) && return nothing
+    for a in law.args
+        _shape(t, a) === :scalar || _refuse("`$(_shown(statement))`: `$(_shown(rhs))` is one " *
+            "distribution, and `$(_shown(a))` is not known to be a number. Write the " *
+            "constructor dotted, `$(law.head).(…)`, to give each element its own arguments")
+    end
+    return nothing
+end
+
 function _broadcast!(t::RKPPLTranslation, lhs, rhs, statement)
     name, axes = lhs isa Symbol ? (lhs, nothing) :
         Meta.isexpr(lhs, :ref) && lhs.args[1] isa Symbol ? (lhs.args[1], lhs.args[2:end]) :
         _refuse("`$(_shown(statement))`: `.~` declares or observes a named array; slices " *
             "(`eachrow`, `eachcol`) are not translated")
     law = _parse_law(rhs, statement)
+    _check_one_distribution(t, law, rhs, statement)
     observed = _is_observed(t, name)
     observed || axes !== nothing || _refuse("`$(_shown(statement))`: `$name` is neither " *
         "observed nor declared with its axes")
     if observed
         _is_restricted(law) && _refuse("`$(_shown(statement))`: an observation under a " *
             "`restricted` distribution is not translated")
-        return _observe_array!(t, name, law, statement)
+        return _observe_array!(t, name, law, statement; dotted = _is_dotted_call(rhs))
     end
-    law.head in _INTEGER_LAWS && _refuse_integer_parameter(name, statement)
+    _check_latent(law, name, statement)
     t.shapes[name] = length(axes) == 1 ? :vector : :array
     size = _axes_size(axes, statement)
+    if _takes_vectors(law)
+        # A law over a whole vector, shared by every element: `@iid`.
+        _is_dotted_call(rhs) && _refuse("`$(_shown(statement))`: a dotted `$(law.head)` " *
+            "takes one argument per element, which is not translated; share the vector undotted")
+        return push!(t.statements, _macro("@iid", _tilde(name, _wren_law(t, law, statement)),
+            Expr(:(=), :size, size)))
+    end
     if _is_restricted(law)
         push!(t.statements, _macro("@iid",
             _tilde(name, _support_law(t, law.bounds..., statement)), Expr(:(=), :size, size)))
@@ -457,6 +495,13 @@ function _translate!(t::RKPPLTranslation, statement)
         return _broadcast!(t, statement.args[2], statement.args[3], statement)
     elseif Meta.isexpr(statement, :(=), 2) && statement.args[1] isa Symbol
         t.shapes[statement.args[1]] = _shape(t, statement.args[2])
+        return push!(t.statements, statement)
+    elseif Meta.isexpr(statement, :(=), 2) && Meta.isexpr(statement.args[1], :tuple) &&
+            all(n -> n isa Symbol, statement.args[1].args)
+        # `N, D = size(X)`: each extent is a number; any other tuple is unknown.
+        target, value = statement.args
+        shape = Meta.isexpr(value, :call, 2) && value.args[1] === :size ? :scalar : :unknown
+        foreach(n -> t.shapes[n] = shape, target.args)
         return push!(t.statements, statement)
     elseif Meta.isexpr(statement, :macrocall) && statement.args[1] === Symbol("@plate") &&
             length(statement.args) == 3 && Meta.isexpr(statement.args[3], :for) &&
