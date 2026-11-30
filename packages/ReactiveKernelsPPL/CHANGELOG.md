@@ -16,6 +16,31 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.1.290
+
+Vector-law observations preserve their constructor's Julia broadcasting.
+Categorical probabilities may be bound data or computed values; a shared
+vector uses `Categorical(p)`, `Categorical.(Ref(p))`, or
+`Ref(Categorical(p))`, while `Categorical.(ps)` constructs one law per
+element. Declared categorical arrays follow the same constructor boundaries.
+
+Whole observed vectors support `y ~ MvNormal(mu, S)`. Matrix rows and explicit
+joint columns support `eachrow(Y) .~ MvNormal.(eachrow(M), Ref(S))` and
+`eachrow(hcat(y1, y2)) .~ MvNormalCholesky.(eachrow(hcat(mu1, mu2)), Ref(L))`.
+Shared RK-owned laws and explicit `Ref` work for observed and declared
+slices; a singleton mean slice broadcasts over multiple slices.
+
+**Breaking:** `Categorical.(p)` no longer silently treats a vector of scalar
+probabilities as one categorical law. It calls the constructor on each
+entry, including the ordinary integer category-count overload and scalar
+probability domain checks. Use one of the shared-vector forms above.
+Likewise, a dotted caller-owned constructor on the right of `~` no longer
+changes that operator to `.~`; an array of laws requires `.~` unless that
+array itself implements a whole-event sampling law.
+
+The bracketed joint-response compatibility form remains until its consumers
+adopt explicit row syntax.
+
 ## 0.1.289
 
 A `@scan` seed or step takes keyword arguments as Julia does. A keyword's
