@@ -131,3 +131,163 @@ end
     end
 end
 end
+
+module TypeAuditNonreturningReview
+using ReactiveKernels, Test
+const RK = ReactiveKernels
+always_throw(x::Float64) = throw(DomainError(x, "original unconditional failure"))
+opaque(x) = Base.inferencebarrier(x)
+@kernel dead_dependent(x::Float64) = begin
+    y::Float64 = always_throw(x)
+    z = opaque(y)
+    return z
+end
+@kernel dead_typed_chain(x::Float64) = begin
+    y::Float64 = always_throw(x)
+    z::Float64 = opaque(y)
+    out = opaque(z)
+    return out
+end
+@kernel reachable_opaque(take::Bool, x::Float64) = begin
+    y::Float64 = take ? always_throw(x) : x
+    z = opaque(y)
+    return z
+end
+@kernel inactive_child(take::Bool, x::Float64) = begin
+    result = take ? dead_dependent(x) : x
+    return result
+end
+@kernel unknown_plate(xs) = begin
+    cells = plate(xs) do x
+        1.0
+    end
+    return cells
+end
+
+@testset "a nonreturning producer has no converted output" begin
+    @test Base._return_type(always_throw, Tuple{Float64}) === Union{}
+    for spec in (dead_dependent, dead_typed_chain)
+        k = prepare(spec; type_stability = :error)
+        @test isempty(RK._uninferred_values(k, (Float64,)))
+        found = RK._UninferredValue[]
+        types = RK._uninferred_values!(found, k.plan, (Float64,), Symbol[], false)
+        @test types[RK.canon_id(k.plan.graph, only(k.plan.want).id)] === Union{}
+        @test isempty(RK._level_code_findings(:all, k, (Float64,)))
+        err = try k(2.0); nothing catch error; error end
+        @test err isa DomainError
+        @test err.val === 2.0
+        @test err.msg == "original unconditional failure"
+    end
+    # A branch that can return still exposes its reachable opaque result.
+    live = prepare(reachable_opaque; type_stability = :warn)
+    @test live(false, 2.0) === 2.0
+    @test !isempty(RK._uninferred_values(live, (Bool, Float64)))
+    @test_throws RK.TypeInstabilityError prepare(reachable_opaque; type_stability = :error)
+    conditional = prepare(inactive_child; type_stability = :error)
+    @test conditional(false, 2.0) === 2.0
+    @test_throws DomainError conditional(true, 2.0)
+    # An authored plate's unknown result remains unknown, not proven bottom.
+    op = only(r.op for r in plan(unknown_plate).recipes if r.op isa RK._AuthoredPlateOp)
+    found = RK._UninferredValue[]
+    @test RK._checked_recipe_type!(found, op, (Any,), Symbol[]) === nothing
+    @test RK._value_audit_recipe_type!(found, op, (Any,), Symbol[]) === nothing
+    rows = prepare(unknown_plate; type_stability = :warn)
+    @test isempty(rows(Float64[]))
+    @test rows([1.0, 2.0]) == [1.0, 1.0]
+end
+end
+
+module TypeAuditPreparedBottomReview
+using ReactiveKernels, Test
+const RK = ReactiveKernels
+always_throw(x::Float64) = throw(DomainError(x, "embedded unconditional failure"))
+opaque(x) = Base.inferencebarrier(x)
+@kernel dead_child(x::Float64) = begin
+    y::Float64 = always_throw(x)
+    return y
+end
+@kernel live_child(x::Float64) = begin
+    y::Float64 = x + 1.0
+    return y
+end
+@kernel unknown_child(x) = x
+@kernel empty_plate_child(xs::Vector{Float64}) = begin
+    ys = plate(xs) do x
+        y::Float64 = always_throw(x)
+        y
+    end
+    return ys
+end
+@kernel empty_scan_child(xs::Vector{Float64}) = begin
+    ys = scan(xs; init=0.0) do carry, x
+        y::Float64 = always_throw(x)
+        (y, y)
+    end
+    return ys
+end
+function dependent_plan(child)
+    g = Graph()
+    x = value!(g, :x, Float64)
+    y = value!(g, :child_result, Float64;
+        declaration=RK._AuthoredDeclaration(Float64, :local))
+    z = value!(g, :opaque_result, Any)
+    add!(g, x => y, child)
+    add!(g, y => z, opaque)
+    plan(g; have=(x,), want=(z,))
+end
+function multiwant_child()
+    g = Graph()
+    x = value!(g, :x, Float64)
+    y = value!(g, :dead_want, Float64;
+        declaration=RK._AuthoredDeclaration(Float64, :local))
+    live = value!(g, :live_want, Float64)
+    add!(g, x => y, always_throw)
+    add!(g, x => live, identity)
+    prepare(plan(g; have=(x,), want=(live, y)); type_stability=:warn)
+end
+checked(child, types) = RK._checked_recipe_type!(RK._UninferredValue[], child, types, Symbol[])
+audited(child, types) = RK._value_audit_recipe_type!(RK._UninferredValue[], child, types, Symbol[])
+@testset "embedded prepared result preserves proven bottom" begin
+    child = prepare(dead_child; type_stability=:error)
+    @test checked(child, (Float64,)) === nothing
+    @test audited(child, (Float64,)) === Union{}
+    p = dependent_plan(child)
+    @test count(r -> r.op isa RK.PreparedKernel, p.recipes) == 1
+    found = RK._UninferredValue[]
+    types = RK._uninferred_values!(found, p, (Float64,), Symbol[], false)
+    @test isempty(found)
+    @test types[RK.canon_id(p.graph, only(p.want).id)] === Union{}
+    k = prepare(p; type_stability=:error)
+    @test isempty(RK._level_code_findings(:all, k, (Float64,)))
+    err = try k(2.0); nothing catch error; error end
+    @test err isa DomainError
+    @test err.val === 2.0
+    @test err.msg == "embedded unconditional failure"
+    pair = multiwant_child()
+    @test checked(pair, (Float64,)) === nothing
+    @test audited(pair, (Float64,)) === Union{}
+    @test_throws DomainError pair(2.0)
+
+    # A returning child still exposes its downstream opaque value.
+    live = prepare(live_child; type_stability=:error)
+    @test audited(live, (Float64,)) === Float64
+    live_plan = dependent_plan(live)
+    live_kernel = prepare(live_plan; type_stability=:warn)
+    @test live_kernel(2.0) === 3.0
+    @test !isempty(RK._uninferred_values(live_kernel, (Float64,)))
+    @test_throws RK.TypeInstabilityError prepare(live_plan; type_stability=:error)
+
+    # Unknown WANT evidence is not bottom. Structured empty domains can
+    # return even when every cell or step would throw if it ran.
+    unknown = prepare(unknown_child; type_stability=:warn)
+    @test checked(unknown, (Any,)) === nothing
+    @test audited(unknown, (Any,)) === nothing
+    @test unknown(2.0) === 2.0
+    for spec in (empty_plate_child, empty_scan_child)
+        rows = prepare(spec; type_stability=:warn)
+        @test audited(rows, (Vector{Float64},)) !== Union{}
+        @test isempty(rows(Float64[]))
+        @test_throws DomainError rows([2.0])
+    end
+end
+end

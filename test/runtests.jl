@@ -163,6 +163,7 @@ const _MATRIX_CORE_TESTS = (
     "test_grouped_alias_declarations.jl",
     "test_plate_guard_type_proof.jl",
     "test_plate_guard_query_effects.jl",
+    "test_plate_guard_program_scope.jl",
     "test_guarded_bound_statistics.jl",
     "test_weighted_declaration_proof.jl",
     "test_type_stability_declarations.jl",

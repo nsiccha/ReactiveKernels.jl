@@ -119,14 +119,19 @@ end
 function _uninferred_values!(found::Vector{_UninferredValue}, p::Plan,
                              argument_types, path::Vector{Symbol}, declares::Bool)
     _plan_value_types(p, argument_types) do recipe, input_types
+        # No assignment happens when an operand's computation never returns.
+        # In particular, a concrete local declaration must not revive it.
+        any(T -> T === Union{}, input_types) &&
+            return map(_ -> Union{}, recipe.outputs)
         if !all(_concrete_value_type, input_types)
             return map(v -> _declared_value_type(declares, recipe, v), recipe.outputs)
         end
         # Bound data has its own runtime type; it is an input, not inferred.
         recipe.op isa _BoundConstant && return (typeof(recipe.op.value),)
         before = length(found)
-        T = _checked_recipe_type!(found, recipe.op, input_types,
-                                  [path; first(recipe.outputs).name])
+        T = _value_audit_recipe_type!(found, recipe.op, input_types,
+                                      [path; first(recipe.outputs).name])
+        T === Union{} && return map(_ -> Union{}, recipe.outputs)
         T === nothing &&
             return map(v -> _declared_value_type(declares, recipe, v), recipe.outputs)
         map(recipe.outputs, _recipe_output_types(recipe, T)) do value, inferred
@@ -149,6 +154,27 @@ end
 # leaves the result unknown.
 Base.@nospecializeinfer _checked_recipe_type!(found, @nospecialize(op), input_types, path) =
     _inferred_recipe_type(op, input_types)
+
+# Preserve proven nonreturning results for the value walk without changing the
+# result convention used by lowering analyses. The generic operation query's
+# `nothing` means inference proved bottom. The structured operations below
+# instead use `nothing` for unavailable lowering/type evidence; a plate or scan
+# can also return on an empty domain even when its cell or step never returns.
+Base.@nospecializeinfer function _value_audit_recipe_type!(
+        found, @nospecialize(op), input_types, path)
+    T = _checked_recipe_type!(found, op, input_types, path)
+    T === nothing ? Union{} : T
+end
+Base.@nospecializeinfer _value_audit_recipe_type!(found,
+        @nospecialize(op::Union{_AuthoredPlateOp,_AuthoredPlateCellOp,
+                               _AuthoredScanOp}), input_types, path) =
+    _checked_recipe_type!(found, op, input_types, path)
+# An embedded kernel must compute every WANT before returning. Preserve a
+# proven-bottom WANT for the value walk, while keeping an unknown WANT unknown
+# and retaining the existing result convention for other lowering queries.
+Base.@nospecializeinfer _value_audit_recipe_type!(found,
+        @nospecialize(op::PreparedKernel), input_types, path) =
+    _checked_recipe_type!(found, op, input_types, path; preserve_bottom = true)
 
 # The element type of a plate's result: the cell's inferred result, or its
 # declared type (`_plate_result_eltype`), as the generated body types the
@@ -214,11 +240,13 @@ end
 
 # An embedded kernel returns its single WANT, or a tuple of its WANTs.
 Base.@nospecializeinfer function _checked_recipe_type!(
-        found, @nospecialize(op::PreparedKernel), input_types, path)
+        found, @nospecialize(op::PreparedKernel), input_types, path;
+        preserve_bottom::Bool = false)
     p = getfield(op, :plan)
     types = _uninferred_values!(found, p, input_types, path,
                                 _owns_array_regions(p))
     wants = Any[get(types, canon_id(p.graph, v.id), Any) for v in p.want]
+    preserve_bottom && any(T -> T === Union{}, wants) && return Union{}
     all(_concrete_value_type, wants) || return nothing
     length(wants) == 1 ? only(wants) : Tuple{wants...}
 end

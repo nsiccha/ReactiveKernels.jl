@@ -4764,14 +4764,26 @@ Base.@nospecializeinfer function _lower_authored_plate_cells_native!(
             Dict(id => T for (id, T) in zip(keys(guard_condition),
                 _bind_native_type_exprs!(body, collect(values(guard_condition))))))
         fastlocals = Dict(id => gensym(name) for (id, name) in locals)
+        # Each extracted program owns its deferred preparation. Reusing the
+        # name in both arms makes extraction mistake the fallback's binding
+        # for a value already computed by the mutually exclusive fast arm.
+        prepared_renames = Dict{Symbol,Symbol}(
+            statement.args[1] => gensym(statement.args[1])
+            for statement in something(deferred, Any[])
+            if program && Meta.isexpr(statement, :(=), 2) &&
+               statement.args[1] in prepared_arguments)
+        fast_prepared = Any[_substitute_symbols(arg, prepared_renames)
+                            for arg in prepared_arguments]
+        fast_deferred = deferred === nothing ? nothing :
+            Any[_substitute_symbols(statement, prepared_renames) for statement in deferred]
         _lower_authored_plate_loop_native!(fast, inner, inner_kernel, atomic,
-            callargs, callvalues, raw_arguments, prepared_arguments, marker,
+            callargs, callvalues, raw_arguments, fast_prepared, marker,
             output_axes, pointwise_lhs, total_lhs, recycled, into, cells,
             plate_eltype, gensym(:plate_index), gensym(:plate_previous),
             gensym(:plate_first), root_positions,
             dependencies, fastlocals, op_offset, scan_offsets, plate_type_exprs,
             nothing, lane_arms; nonempty, total_fold, runtime_ops, runtime_recipes,
-            program, deferred = deferred === nothing ? nothing : copy(deferred),
+            program, deferred = fast_deferred,
             readonly_slices, batch = nothing, cell, one)
         _lower_authored_plate_loop_native!(fallback, inner, inner_kernel, atomic,
             callargs, callvalues, raw_arguments, prepared_arguments, marker,

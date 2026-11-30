@@ -27,7 +27,9 @@ conversions keep their Julia behavior.
 Native plate lowering can select a dimensional loop from runtime type evidence
 while retaining a checked fallback. This preserves argument evaluation order,
 empty domains and lazy branches without repeating bodies according to data
-length. Guard-only evidence adds no observable container type queries.
+length. Each runtime variant owns its deferred preparation bindings, including
+when several plates are extracted into separate programs. Guard-only evidence
+adds no observable container type queries.
 
 Declared-local type prediction follows Julia's typed assignment, including the
 case where a value already satisfies an abstract declaration and `convert` is
@@ -38,6 +40,9 @@ The value audit reads explicit source declarations and their actual assignment
 conversions in both scalar kernels and plate cells. Inferred graph metadata is
 not treated as a declaration. The full executable audit remains unchanged and
 continues to report non-concrete calls inside an otherwise typed assignment.
+A producer proved never to return has no assigned value; its dependent dead
+values no longer cause spurious instability findings, including across
+embedded prepared kernels.
 
 ## 0.1.446
 
