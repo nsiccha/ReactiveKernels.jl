@@ -396,14 +396,18 @@ end
 end
 
 # `Categorical(p)` is one distribution over a whole vector, so it is written
-# undotted. RKPPL lowers that statement for a `p` declared with a Dirichlet
-# prior and not yet for a data vector, so only the source is compared here.
+# undotted for both data probabilities and a sampled simplex.
 @testset "a shared class probability vector stays undotted" begin
     model = shared_classes([1, 3, 2, 3], [0.2, 0.3, 0.5])
     @test clean(rkppl_source(model)) == clean(quote
         a ~ Normal(0.0, 1.0)
         y .~ Categorical(p)
     end)
+    for y in ([1, 3, 2, 3], Int[])
+        observed = shared_classes(y, [0.2, 0.3, 0.5])
+        @test agrees(rkppl_logjoint(from_wren(observed), (; a = 0.4)),
+            wren_logjoint(observed, (; a = 0.4)))
+    end
 end
 
 # Latent integers of finite support are latent state in both languages.
