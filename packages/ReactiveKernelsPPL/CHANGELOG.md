@@ -16,6 +16,16 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.1.289
+
+Built-in location-scale observations accept integer and Float32 numerical
+arguments again after ReactiveKernels 0.1.443 began enforcing authored input
+declarations. For example, `k ~ Binomial(n, p); y .~ Normal.(k, 1.0)` keeps
+`k` as integer state and adapts its value at the distribution kernel's
+Float64 port. Density and evidence endpoints use the same boundary.
+Caller-authored distribution kernels retain their declared argument types,
+including literal scales and the values returned by observation queries.
+
 ## 0.1.288
 
 Wren models translate to `@rkppl` programs and back. With WrenCore and
