@@ -3403,7 +3403,7 @@ end
     @test err isa SurfaceLoweringError &&
         occursin("defined twice", err.message) &&
         occursin("first at line 11", err.message)
-    # Hand-built off-start ranges fail structural validation, not lowering.
+    # Hand-built ranges use the same authored selection as surface syntax.
     off = let p = bare
         rs = [LikelihoodSpec(r.family, r.link, r.response, r.predictor,
                 r.scale, r.weights, r.evidence, r.label, 2:6)
@@ -3411,8 +3411,10 @@ end
         StructuralPlan(rs, p.predictors, p.population_priors, p.parameters,
             p.assignments, p.columns, p.n_obs; derived = p.derived)
     end
-    # refused: response range must start at 1 (IR contract)
-    @test_throws ContractValidationError validate_structure(off)
+    @test validate_structure(off) === nothing
+    @test repr(only(off.responses).range) == repr(:(y[2:6]))
+    # The unchanged six-row mean still cannot broadcast with five entries.
+    @test_throws ContractValidationError bind_data(off, cols)
 end
 
 # Slice B: `@plate for i in R` desugar — observations + deterministic

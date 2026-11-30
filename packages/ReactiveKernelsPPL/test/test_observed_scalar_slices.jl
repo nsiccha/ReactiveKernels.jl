@@ -14,6 +14,94 @@ function _oss_model(index; dotted = true, broadcast = true)
     end
 end
 
+function _oss_direct_plan(seed, response, route)
+    responses = [response]
+    if route === :seven
+        return StructuralPlan(responses, seed.predictors, seed.population_priors,
+            seed.parameters, seed.assignments, seed.columns, seed.n_obs;
+            roles = seed.roles, derived = seed.derived)
+    elseif route === :nine
+        return StructuralPlan(responses, seed.predictors, seed.population_priors,
+            seed.parameters, seed.assignments, seed.derived, seed.columns,
+            seed.n_obs, seed.roles)
+    end
+    return ReactiveKernelsPPL._with(seed; responses)
+end
+
+@testset "direct IR response ranges select authored entries" begin
+    seed = lower_rkppl(quote
+        t ~ Normal(0, 1)
+        y .~ Normal.(t, 1)
+    end, (:y,); conditioned = (:y,))
+    data = (; y = [8.0, -0.3, 0.6, 9.0])
+    for route in (:seven, :nine, :copy), rows in (2:3, 1:0)
+        raw = ReactiveKernelsPPL._with(only(seed.responses); range = rows)
+        plan = _oss_direct_plan(seed, raw, route)
+        @test raw.range == rows
+        @test repr(only(plan.responses).range) == repr(:(y[$(first(rows)):$(last(rows))]))
+        @test validate_structure(plan) === nothing
+        bound = bind_data(plan, data)
+        built = build_kernel(bound)
+        u = [0.25]
+        expected = logpdf.(Normal(only(u), 1), data.y[rows])
+        @test Base.invokelatest(prepare_query(built, bound, :likelihood), u) ≈ sum(expected; init = 0.0)
+        @test Base.invokelatest(prepare_query(built, bound, :pointwise), u).y ≈ expected
+        @test bound.n_obs == length(rows)
+        # The direct plan and the same build retain their selection after
+        # unselected values change and the unselected tail grows.
+        changed = (; y = [81.0, -0.3, 0.6, collect(10.0:18.0)...])
+        rebound = bind_data(plan, changed)
+        @test Base.invokelatest(prepare_query(built, rebound, :likelihood), u) ≈ sum(expected; init = 0.0)
+        @test Base.remove_linenums!(kernel_expr(bound, built.layout)) ==
+            Base.remove_linenums!(kernel_expr(rebound, built.layout))
+        if route === :copy
+            sampler = prepare_sampler(built, bound, u;
+                backend = AutoEnzyme(; mode = Enzyme.Reverse))
+            value, gradient = sampler_value_and_gradient!(sampler, similar(u), u)
+            @test value ≈ logpdf(Normal(), only(u)) + sum(expected; init = 0.0)
+            @test only(gradient) ≈ -only(u) + sum(data.y[i] - only(u) for i in rows; init = 0.0)
+        end
+        # Automatic skipping still belongs to the selected entries only.
+        missing_data = (; y = Union{Missing,Float64}[missing, missing, 0.6, 9.0])
+        saved = deepcopy(missing_data)
+        missing_bound = bind_data(plan, missing_data)
+        missing_built = build_kernel(missing_bound)
+        expected_missing = [ismissing(missing_data.y[i]) ? 0.0 :
+            logpdf(Normal(only(u), 1), missing_data.y[i]) for i in rows]
+        @test Base.invokelatest(prepare_query(missing_built, missing_bound, :pointwise), u).y ≈ expected_missing
+        @test isequal(missing_data, saved)
+    end
+    for rows in (0:2, 2:5)
+        raw = ReactiveKernelsPPL._with(only(seed.responses); range = rows)
+        @test_throws BoundsError data.y[rows]
+        for route in (:seven, :nine, :copy)
+            @test_throws ContractValidationError bind_data(_oss_direct_plan(seed, raw, route), data)
+        end
+    end
+end
+
+@testset "direct mi ranges retain packed Jobs filtering" begin
+    seed = lower_rkppl(quote
+        t ~ Normal(0, 1)
+        y .~ Normal.(x .+ t, 1)
+    end, (:x, :y); conditioned = (:y,))
+    data = (; x = [-0.4, 0.2, 0.8, 1.1], y = [0.1, 0.6], Jobs = [1, 3])
+    # Assign mi metadata after the range, before entering the plan boundary.
+    ranged = ReactiveKernelsPPL._with(only(seed.responses); range = 2:4)
+    raw = ReactiveKernelsPPL._with(ranged; mi_jobs = :Jobs)
+    for route in (:seven, :nine, :copy)
+        plan = _oss_direct_plan(seed, raw, route)
+        @test only(plan.responses).range == 2:4
+        @test only(plan.responses).mi_jobs === :Jobs
+        bound = bind_data(plan, data)
+        built = build_kernel(bound)
+        u = [0.25]
+        @test Base.invokelatest(prepare_query(built, bound, :likelihood), u) ≈
+            logpdf(Normal(data.x[3] + only(u), 1), data.y[2])
+        @test_throws ContractValidationError bind_data(plan, merge(data, (; Jobs = [3, 1])))
+    end
+end
+
 function _oss_check(plan, data, rows; reuse = nothing)
     saved = deepcopy(data)
     bound = bind_data(plan, data)

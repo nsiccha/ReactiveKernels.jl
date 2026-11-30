@@ -1216,6 +1216,33 @@ struct StructuralPlan
     draw_source::Union{Nothing,_DrawSource}
     # Data an undotted constructor reads as an argument => its refusal.
     number_arguments::Vector{Pair{Symbol,String}}
+
+    # Every entry point, including the all-fields copy used by `_with`,
+    # sees complete response metadata before interpreting a range. A mi
+    # range filters packed Jobs and therefore keeps its distinct form.
+    function StructuralPlan(responses, predictors, population_priors, parameters,
+            assignments, derived, columns, n_obs, roles, levelmaps,
+            plate_parameters, scans, vector_parameters, matrices, array_parameters,
+            submodel_scopes, conditioned, indexed_observations, external_observations,
+            cell_broadcasts, named_values, factors, cell_priors, frozen, cell_latents,
+            cell_geometries, data_values, documentation, marginalized_integers,
+            nested_broadcasts, draw_source, number_arguments)
+        return new(_canonical_response_ranges(responses), predictors,
+            population_priors, parameters, assignments, derived, columns, n_obs,
+            roles, levelmaps, plate_parameters, scans, vector_parameters, matrices,
+            array_parameters, submodel_scopes, conditioned, indexed_observations,
+            external_observations, cell_broadcasts, named_values, factors, cell_priors,
+            frozen, cell_latents, cell_geometries, data_values, documentation,
+            marginalized_integers, nested_broadcasts, draw_source, number_arguments)
+    end
+end
+
+function _canonical_response_ranges(responses)
+    values = convert(Vector{LikelihoodSpec}, responses)
+    selected(r) = r.mi_jobs === nothing && r.range isa UnitRange
+    any(selected, values) || return values
+    return LikelihoodSpec[selected(r) ? _with(r; range = Expr(:ref, r.response,
+        Expr(:call, :(:), first(r.range), last(r.range)))) : r for r in values]
 end
 
 # Full positional constructor used by existing programmatic plans.
