@@ -183,11 +183,11 @@ Base.@nospecializeinfer function _replicated_split_plate(
     prefix_atomic = Tuple(i for (i, j) in enumerate(positions) if j in atomic)
     output = value!(g, Symbol(only(recipe.outputs).name, :_shared), Any)
     prefix_recipe = Recipe(fresh(), Tuple(recipe.inputs[j] for j in positions),
-        (output,), _AuthoredPlateOp{typeof(prefix_kernel),prefix_atomic}(
-            prefix_kernel, ()), recipe.cost, nothing, false)
+        (output,), _authored_plate_op(prefix_kernel, prefix_atomic, ()), recipe.cost,
+        nothing, false)
     position_recipe = Recipe(recipe.id, (recipe.inputs..., output), recipe.outputs,
-        _AuthoredPlateOp{typeof(position_kernel),atomic}(position_kernel,
-            op.axis_checks), recipe.cost, nothing, recipe.effectful, recipe.source)
+        _authored_plate_op(position_kernel, atomic, op.axis_checks), recipe.cost, nothing,
+        recipe.effectful, recipe.source)
     (; prefix = prefix_recipe, position = position_recipe)
 end
 

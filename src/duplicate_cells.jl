@@ -149,7 +149,7 @@ Base.@nospecializeinfer function _cell_group_kernel(@nospecialize(op::_AuthoredP
     kernel = _prepared_kernel(kernel.f, kernel.constants, kernel.callables,
         kernel.inputs, kernel.outputs, kernel.plan, kernel.ast,
         Tuple(readable[r.id] for r in recipes))
-    _AuthoredPlateOp{typeof(kernel),typeof(op).parameters[2]}(kernel, op.axis_checks)
+    _authored_plate_op(kernel, typeof(op).parameters[2], op.axis_checks)
 end
 
 # Whether recipe `r` gathers a live array through its second input: the plain

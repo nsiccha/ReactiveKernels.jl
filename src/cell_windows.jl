@@ -2738,7 +2738,7 @@ function _cell_expand_selected(p::Plan, blocked, types)
                 scalar = prepare(small; have = roots, want = roots[findfirst(==(i), batched)])
                 checks = Tuple(Tuple(findfirst(==(j), batched) for j in check)
                                for check in r.op.plate.axis_checks)
-                plate = _AuthoredPlateOp{typeof(scalar),()}(scalar, checks)
+                plate = _authored_plate_op(scalar, (), checks)
                 output = value!(g, Symbol(only(r.outputs).name, :_input_, i), valtype(v))
                 push!(recipes, Recipe(freshid(),
                     (first(r.inputs), Tuple(r.inputs[j + 1] for j in batched)...),
@@ -2814,7 +2814,7 @@ function _cell_index_op(locality)
     inner = Graph()
     x = value!(inner, :term, Any)
     scalar = prepare(inner; have = (x,), want = (x,))
-    plate = _AuthoredPlateOp{typeof(scalar),()}(scalar)
+    plate = _authored_plate_op(scalar, ())
     _AuthoredPlateCellOp(plate, locality)
 end
 
@@ -3079,7 +3079,7 @@ function _cell_scalar_plates(p::Plan; argument_types = nothing,
                 op = _partial_source_op(:cell_scalar, :index, [:i, :x], :(x[i]), @__MODULE__)
                 add!(inner, (i, x) => result, op; source = :(x[i]))
                 kernel = prepare(inner; have = (i, x), want = result)
-                plate = _AuthoredPlateOp{typeof(kernel),(2,)}(kernel)
+                plate = _authored_plate_op(kernel, (2,))
                 push!(recipes, Recipe(r.id, (index, inputs[2]), outputs, plate, r.cost, nothing, false, nothing))
             else
                 axis = value!(inner, :_scalar_axis, Int)
@@ -3089,14 +3089,14 @@ function _cell_scalar_plates(p::Plan; argument_types = nothing,
                 add!(inner, Tuple(roots) => result, r.op; source = r.source)
                 kernel = prepare(inner; have = (axis, roots...), want = result)
                 atomic = Tuple(j + 1 for j in eachindex(r.inputs) if !(cid(r.inputs[j]) in lifted))
-                plate = _AuthoredPlateOp{typeof(kernel),atomic}(kernel)
+                plate = _authored_plate_op(kernel, atomic)
                 push!(recipes, Recipe(r.id, (singleton, inputs...), outputs, plate, r.cost, nothing, false, nothing))
             end
         else
             op = r.op
             if op isa _AuthoredPlateCellOp
                 atomic = Tuple(j for j in _plate_atomic(op.plate) if !(cid(r.inputs[j + 1]) in lifted))
-                plate = _AuthoredPlateOp{typeof(op.plate.kernel),atomic}(op.plate.kernel, op.plate.axis_checks)
+                plate = _authored_plate_op(op.plate.kernel, atomic, op.plate.axis_checks)
                 op = _AuthoredPlateCellOp(plate, op.locality, op.rows, op.partitioned, op.plan, op.plan_constant)
             end
             push!(recipes, Recipe(r.id, inputs, outputs, op, r.cost, r.cse_key, r.effectful, r.source))

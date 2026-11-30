@@ -117,6 +117,18 @@ end
 _AuthoredPlateOp{K,A}(kernel::K) where {K,A} =
     _AuthoredPlateOp{K,A}(kernel, ())
 
+# Every plate cell's kernel has a type of its own (its operation table is
+# among its parameters), and a constructor call compiles once per concrete
+# type: the default constructors of five plates cost 0.45 s of LLVM
+# optimization in a web-simulator first view (todo 181xtys). Build the
+# operation from its parameters without specializing, as `_KernelSourceOp`
+# is built; lowering still reads the exact kernel type.
+Base.@nospecializeinfer function _authored_plate_op(@nospecialize(kernel), @nospecialize(atomic),
+                                                   @nospecialize(axis_checks::Tuple = ()))
+    T = _AuthoredPlateOp{typeof(kernel),atomic}
+    _kernel_new_instance(T, (kernel, axis_checks))::_AuthoredPlateOp
+end
+
 "The transparent scalar plan captured by an authored `plate(...) do` recipe."
 function plate_body(recipe::Recipe)
     recipe.op isa _AuthoredPlateOp || throw(ArgumentError(
@@ -905,13 +917,16 @@ end
 # scans recursing (`_body_types!`). A step that owns a plate, scan or embedded
 # kernel declares its typed locals (`_lower_with_ops`), so a concrete declared
 # type is the value's type there.
-_scan_step_output_type!(runtime_ops, runtime_recipes, step, input_types, base) =
+Base.@nospecializeinfer _scan_step_output_type!(runtime_ops, runtime_recipes, @nospecialize(step),
+                                                @nospecialize(input_types), base) =
     _scan_step_types!(runtime_ops, runtime_recipes, step, input_types, base)[2]
 
 # The same leaf-operation types of the step's carry (its first WANT) and
 # per-step output; the carry's is `nothing` when the chain does not reach it.
-function _scan_step_types!(runtime_ops, runtime_recipes, step, input_types, base)
-    p = step.plan
+Base.@nospecializeinfer function _scan_step_types!(runtime_ops, runtime_recipes,
+                                                   @nospecialize(step), @nospecialize(input_types),
+                                                   base)
+    p = getfield(step, :plan)::Plan
     types = _body_types!(runtime_ops, runtime_recipes, p,
         Any[recipe.op for recipe in p.recipes], p.recipes, input_types, base;
         declared = _owns_array_regions(p))
@@ -2141,7 +2156,7 @@ function _scan_hoisted_plate(step, index, lane_of, shared_of, hoisted_of)
     kernel = _prepare(cell_plan, _lower_with_ops(cell_plan; inline_embedded = false)...)
     kernel = _prepared_kernel(kernel.f, kernel.constants, kernel.callables, kernel.inputs,
         kernel.outputs, kernel.plan, kernel.ast, (step.lowered_recipes[index],))
-    (; op = _AuthoredPlateOp{typeof(kernel),Tuple(atomic)}(kernel, ()), callargs,
+    (; op = _authored_plate_op(kernel, Tuple(atomic), ()), callargs,
        callvalues)
 end
 
@@ -2322,7 +2337,7 @@ function _built_plate_op(draft::_AuthoredPlateDraft{A}) where {A}
     # names to the newly projected scalar arguments, including across chains.
     kernel = _prepared_kernel(kernel.f, kernel.constants, kernel.callables, kernel.inputs,
         kernel.outputs, kernel.plan, kernel.ast, draft.lowered_recipes)
-    _AuthoredPlateOp{typeof(kernel),A}(kernel, draft.axis_checks)
+    _authored_plate_op(kernel, A, draft.axis_checks)
 end
 _built_plate_op(draft::_AuthoredPlateCellDraft) =
     _AuthoredPlateCellOp(_built_plate_op(draft.plate), draft.locality, draft.rows,
@@ -4016,10 +4031,14 @@ end
 # both products; ordinary reverse AD removes slots unused by execution. `base`
 # is the table length before `runtime_ops`, so the same layout can be
 # re-derived over slots that are already in the table.
-function _plate_body_types!(runtime_ops, runtime_recipes, kernel, input_types;
-                            base = 0)
-    _body_types!(runtime_ops, runtime_recipes, kernel.plan, _kernel_ops(kernel),
-                 kernel.lowered_recipes, input_types, base)
+# These read a plate cell's kernel for its plan and tables only. The kernel's
+# type is the cell's own, so they compile once for every cell rather than once
+# per cell of every model (todo 181xtys).
+Base.@nospecializeinfer function _plate_body_types!(
+        runtime_ops, runtime_recipes, @nospecialize(kernel), @nospecialize(input_types);
+        base = 0)
+    _body_types!(runtime_ops, runtime_recipes, getfield(kernel, :plan)::Plan, _kernel_ops(kernel),
+                 getfield(kernel, :lowered_recipes), input_types, base)
 end
 
 # One slot per recipe of `p` (`ops`, `recipes`). A nested plate or scan is typed
@@ -4027,8 +4046,9 @@ end
 # its body's whole PreparedKernel and is never itself the subject of a type
 # query. Where the lowering declares typed locals (`declared`), a concrete
 # declared type is the value's type.
-function _body_types!(runtime_ops, runtime_recipes, p, ops, recipes, input_types,
-                      base; declared = false)
+Base.@nospecializeinfer function _body_types!(runtime_ops, runtime_recipes, p::Plan,
+                                              @nospecialize(ops), @nospecialize(recipes),
+                                              @nospecialize(input_types), base; declared = false)
     offset = base + length(runtime_ops)
     append!(runtime_ops, ops)
     append!(runtime_recipes, recipes)
@@ -4073,11 +4093,13 @@ _declared_body_type(declared, recipe, output, T) =
     declared && !(recipe.op isa _BoundConstant) &&
     isconcretetype(valtype(output)) ? valtype(output) : T
 
-function _plate_body_type!(runtime_ops, runtime_recipes, kernel, input_types;
-                           base = 0)
+Base.@nospecializeinfer function _plate_body_type!(
+        runtime_ops, runtime_recipes, @nospecialize(kernel), @nospecialize(input_types);
+        base = 0)
     types = _plate_body_types!(runtime_ops, runtime_recipes, kernel, input_types;
                                base)
-    Any[types[canon_id(kernel.plan.graph, v.id)] for v in kernel.plan.want]
+    plan = getfield(kernel, :plan)::Plan
+    Any[types[canon_id(plan.graph, v.id)] for v in plan.want]
 end
 
 @inline _plate_argument_type(::Type{T}, atomic) where {T} =
@@ -4132,18 +4154,25 @@ const _SHARED_CELL_PLANS = :ReactiveKernels_shared_cell_plans
 _sharing_cell_plans(f) = haskey(task_local_storage(), _SHARED_CELL_PLANS) ? f() :
     task_local_storage(f, _SHARED_CELL_PLANS, IdDict{Any,Any}())
 
-function _nested_cell_plan(kernel, atomic, callvalues)
-    function compose()
-        inner = kernel.plan
-        hoisted = _nested_plate_invariants(inner, atomic, callvalues)
-        scalar = hoisted === nothing ? inner : _partial_subplan(inner,
-            vcat(inner.have, hoisted.frontier), inner.want, hoisted.residual)
-        (hoisted, _fuse_authored_plate_chains(scalar))
-    end
+# Looked up and stored explicitly: a `get!` closure capturing the cell's
+# kernel would compile once per cell type (todo 181xtys).
+Base.@nospecializeinfer function _nested_cell_plan(@nospecialize(kernel), @nospecialize(atomic),
+                                                   @nospecialize(callvalues))
+    inner = getfield(kernel, :plan)::Plan
     shared = get(task_local_storage(), _SHARED_CELL_PLANS, nothing)
-    shared === nothing && return compose()
+    shared === nothing && return _composed_cell_plan(inner, atomic, callvalues)
     scalar_calls = Tuple(valtype(v) <: Number for v in callvalues)
-    get!(compose, shared, (kernel, atomic, scalar_calls))
+    key = (kernel, atomic, scalar_calls)
+    cached = get(shared, key, nothing)
+    cached === nothing || return cached
+    shared[key] = _composed_cell_plan(inner, atomic, callvalues)
+end
+Base.@nospecializeinfer function _composed_cell_plan(inner::Plan, @nospecialize(atomic),
+                                                     @nospecialize(callvalues))
+    hoisted = _nested_plate_invariants(inner, atomic, callvalues)
+    scalar = hoisted === nothing ? inner : _partial_subplan(inner,
+        vcat(inner.have, hoisted.frontier), inner.want, hoisted.residual)
+    (hoisted, _fuse_authored_plate_chains(scalar))
 end
 
 # A cell containing another plate is lowered by the same graph compiler as a
@@ -4160,11 +4189,13 @@ end
 # The plates of the cell's own lowering keep per-cell tables as well: `tables`
 # names them, which the collection gains for binding, and the outer cell's
 # result releases them (`_lane_tables_release!`).
-function _plate_nested_native!(runtime_ops, runtime_recipes, kernel, input_types,
-                                atomic, callvalues; result_slot::Bool = false)
+Base.@nospecializeinfer function _plate_nested_native!(
+        runtime_ops, runtime_recipes, @nospecialize(kernel), @nospecialize(input_types),
+        @nospecialize(atomic), @nospecialize(callvalues); result_slot::Bool = false)
     hoisted, scalar = _nested_cell_plan(kernel, atomic, callvalues)
     types = _plate_body_types!(runtime_ops, runtime_recipes, kernel, input_types)
-    hint_ids = _declaration_order(kernel.plan, keys(types))
+    inner = getfield(kernel, :plan)::Plan
+    hint_ids = _declaration_order(inner, keys(types))
     type_hints = Pair{ValueId,Symbol}[cid => gensym(:plate_input_type) for cid in hint_ids]
     cell_slots = get(task_local_storage(), _CELL_SLOTS, nothing)
     recycle = Pair{ValueId,Symbol}[]
@@ -4197,12 +4228,12 @@ function _plate_nested_native!(runtime_ops, runtime_recipes, kernel, input_types
                               for r in scalar.recipes if r.op isa _SharedCall]
     ast, constants, callables, recipes = _lower_with_ops(scalar; type_hints, recycle,
         cell_slots, cell_tables, shares,
-        cell_have_types = _nested_cell_have_types(kernel.plan, scalar, atomic, callvalues))
+        cell_have_types = _nested_cell_have_types(inner, scalar, atomic, callvalues))
     cell_tables === nothing || append!(cell_slots, cell_tables)
     offset = length(runtime_ops)
     append!(runtime_ops, _table_ops(constants, callables, recipes))
     append!(runtime_recipes, recipes)
-    T = types[canon_id(kernel.plan.graph, only(kernel.plan.want).id)]
+    T = types[canon_id(inner.graph, only(inner.want).id)]
     (; ast, offset, type = T, inputs = scalar.have,
        slots = Symbol[last(pair) for pair in recycle],
        shares = Int[first(pair) for pair in shares],
@@ -4248,7 +4279,7 @@ end
 # recompiles the transpiler; it does not improve the emitted callable.
 Base.@nospecializeinfer function _lower_authored_plate_native!(
         body, runtime_ops, runtime_recipes,
-        @nospecialize(op::_AuthoredPlateOp), callargs, callvalues,
+        @nospecialize(op::_AuthoredPlateOp), @nospecialize(callargs), @nospecialize(callvalues),
         pointwise_lhs, total_lhs; recycled = nothing,
         input_type_hints = nothing, element_type = nothing, into::Bool = false,
         total_fold = sum, program::Bool = false, readonly_slices = Set{Int}(),
@@ -9496,9 +9527,7 @@ Base.@nospecializeinfer function _replica_graph(@nospecialize(target::PreparedKe
     _kernel_new_instance(T, (target, native, constants, callables, plan, ast, boundary, wants))
 end
 
-function replica_graph(kernel::PreparedKernel; batched)
-    _replica_graph(kernel, batched)
-end
+replica_graph(@nospecialize(kernel::PreparedKernel); batched) = _replica_graph(kernel, batched)
 
 # Reuse only the final stacked buffers; the owning surface has no mutable
 # cache. Position intermediates use lane slots (`_lower_replicated_with_ops`).

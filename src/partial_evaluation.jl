@@ -392,17 +392,25 @@ end
 # another broadcast. Reinsert only those children into the residual source;
 # data-only children remain cache boundaries and ordinary calls remain eager.
 # As for gather-map interchange, closure-owned source keeps its original path.
-function _partial_fuse_broadcasts(part, op, native, nodes, dataonly, holds, ports)
+#
+# One method instance for every split: `op` and the split metadata `native`
+# (whose type holds every source of the split expression) are new types for
+# each split recipe of each model, and a closure is typed by its captures, so
+# `native` is read through a `Ref{Any}` cell (todo 181xtys).
+Base.@nospecializeinfer function _partial_fuse_broadcasts(@nospecialize(part), @nospecialize(op),
+                                                         @nospecialize(native), nodes, dataonly,
+                                                         holds, ports)
     record = getfield(op, :f)
     record isa _KernelSource && _source_native(record) === nothing &&
         isempty(_source_captures(record)) || return part, op
     indices = Dict(_kernel_split_placeholder(k) => k for k in eachindex(nodes))
     changed = Ref(false)
+    source = Ref{Any}(native)
     function fuse(ex, operand = false)
         if operand && ex isa Symbol && haskey(indices, ex)
             k = indices[ex]
             if !dataonly[k] && _cell_dotted(nodes[k].expr)
-                child = holds[k] ? native.splits[k] : native.wholes[k]
+                child = getfield(source[], holds[k] ? :splits : :wholes)[k]
                 child isa _KernelSource && _source_native(child) === nothing &&
                     isempty(_source_captures(child)) || return ex
                 changed[] = true
@@ -436,10 +444,14 @@ end
 # Replace recipe `r` by the recipes of its parts, appended to `recipes`, with
 # their readable recipes in `readable`. `dataonly[i]` is whether node `i`
 # reads bound data only.
-function _partial_emit_split!(recipes::Vector{Recipe}, readable, g::Graph,
-                              r::Recipe, parts, dataonly::Vector{Bool}, fresh;
+#
+# Like `_partial_fuse_broadcasts`, this compiles once for every split: the
+# closures below read the split metadata through a `Ref{Any}` cell.
+Base.@nospecializeinfer function _partial_emit_split!(recipes::Vector{Recipe}, readable, g::Graph,
+                              r::Recipe, @nospecialize(parts), dataonly::Vector{Bool}, fresh;
                               gather_maps::Bool = false)
-    (; native, split) = parts
+    native, split = parts.native, parts.split
+    source = Ref{Any}(native)
     nodes = split.nodes
     ports = collect(Symbol, first(_kernel_split_spec(native)))
     # A live part reading cached data-only nodes may apply an elementwise
@@ -460,7 +472,8 @@ function _partial_emit_split!(recipes::Vector{Recipe}, readable, g::Graph,
     label = first(r.outputs).name
     token = kernel_sourceop_token(r.op)
     mod = _kernel_endpoint_source_module(r.op)
-    ignored = native.ignored
+    # The throw-stripped twins of the parts, as `wholes` and `splits` are read.
+    ignored = Ref{Any}(getfield(native, :ignored))
     function operation(suffix, form, f, twin)
         name = Val(Symbol(token, suffix))
         ig = twin === nothing ? nothing : _KernelSourceOp(name, Val(form), twin,
@@ -470,15 +483,16 @@ function _partial_emit_split!(recipes::Vector{Recipe}, readable, g::Graph,
     function emit!(i)
         node = nodes[i]
         value = value!(g, Symbol(label, :_part, i), Any)
+        twins = ignored[]
         part = if dataonly[i] || !holds[i]
             Recipe(fresh(), Tuple(r.inputs[p] for p in node.own), (value,),
-                   operation(Symbol(:_part, i), :fused, native.wholes[i],
-                             ignored === nothing ? nothing : ignored.wholes[i]),
+                   operation(Symbol(:_part, i), :fused, getfield(source[], :wholes)[i],
+                             twins === nothing ? nothing : getfield(twins, :wholes)[i]),
                    r.cost, nothing, false, node.expr)
         else
-            op = operation(Symbol(:_split, i), :fused, native.splits[i],
-                           ignored === nothing ? nothing : ignored.splits[i])
-            node, op = _partial_fuse_broadcasts(node, op, native, nodes, dataonly, holds, ports)
+            op = operation(Symbol(:_split, i), :fused, getfield(source[], :splits)[i],
+                           twins === nothing ? nothing : getfield(twins, :splits)[i])
+            node, op = _partial_fuse_broadcasts(node, op, source[], nodes, dataonly, holds, ports)
             kids = Value[emit!(k) for k in node.kids]
             maps!(Recipe(fresh(), (Tuple(r.inputs[p] for p in node.direct)..., kids...),
                          (value,),
@@ -490,8 +504,9 @@ function _partial_emit_split!(recipes::Vector{Recipe}, readable, g::Graph,
         readable[part.id] = part
         value
     end
-    rootop = operation(:_root, kernel_sourceop_form(r.op), native.root,
-                       ignored === nothing ? nothing : ignored.root)
+    root_twin = getfield(native, :ignored)
+    rootop = operation(:_root, kernel_sourceop_form(r.op), getfield(native, :root),
+                       root_twin === nothing ? nothing : getfield(root_twin, :root))
     top, rootop = _partial_fuse_broadcasts(split.root, rootop, native, nodes, dataonly, holds, ports)
     kids = Value[emit!(k) for k in top.kids]
     root = Recipe(r.id, (Tuple(r.inputs[p] for p in top.direct)..., kids...),
@@ -973,7 +988,7 @@ function _partial_nested_shared_recipes(inner::Plan, bound, bound_types,
                 kernel = _prepare(scalar, _lower_with_ops(scalar; inline_embedded=false)...)
                 atomic = Tuple(i for (i, v) in enumerate(part_inputs)
                     if canon_id(ng, v.id) in nested.shared)
-                part_op = _AuthoredPlateOp{typeof(kernel),atomic}(kernel, ())
+                part_op = _authored_plate_op(kernel, atomic, ())
             end
             inputs = Tuple(available[canon_id(ng, v.id)] for v in part_inputs)
             T = _partial_prefix_type(part_op,
@@ -998,7 +1013,7 @@ function _partial_nested_shared_recipes(inner::Plan, bound, bound_types,
         atomic = Tuple([typeof(r.op).parameters[2]...;
             [length(r.inputs) + i for (i, v) in enumerate(nested.frontier)
                 if canon_id(ng, v.id) in nested.shared]])
-        op = _AuthoredPlateOp{typeof(kernel),atomic}(kernel, r.op.axis_checks)
+        op = _authored_plate_op(kernel, atomic, r.op.axis_checks)
         inputs = (r.inputs..., (available[canon_id(ng, v.id)] for v in nested.frontier)...)
         push!(recipes, Recipe(r.id, inputs, r.outputs, op, r.cost, nothing,
             r.effectful, r.source))
@@ -1512,8 +1527,7 @@ Base.@nospecializeinfer function _partial_plate_recipe(
             Tuple(readable[r.id] for r in cell_recipes))
         axis_checks = Tuple(Tuple(position[index] for index in group)
                             for group in op.axis_checks)
-        replacement = _AuthoredPlateOp{typeof(kernel),Tuple(atomic)}(
-            kernel, axis_checks)
+        replacement = _authored_plate_op(kernel, Tuple(atomic), axis_checks)
         cache_values = whole ? Value[] :
             Value[value!(g, Symbol(:bound_plate_, name), typeof(data))
                   for (name, data) in zip(cache_names, cache_data)]
@@ -1924,8 +1938,7 @@ Base.@nospecializeinfer function _partition_plate_recipe(
                 Tuple(get(readable, r.id, source) for (r, source) in
                       zip(prepared.plan.recipes, prepared.lowered_recipes)))
         end
-        arm_plate = _AuthoredPlateOp{typeof(kernel),atomic_inputs}(
-            kernel, op.axis_checks)
+        arm_plate = _authored_plate_op(kernel, atomic_inputs, op.axis_checks)
         if single
             arm = arm_key === nothing ? (; op = arm_plate, rewrites = nothing) :
                 _plate_rewrite!(rewrites, arm_key, (; op = arm_plate, rewrites = _PlateRewrites()))

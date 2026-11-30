@@ -370,7 +370,7 @@ Base.@nospecializeinfer function _nested_group_rebuild(@nospecialize(old::_Autho
     kernel = _prepared_kernel(kernel.f, kernel.constants, kernel.callables,
         kernel.inputs, kernel.outputs, kernel.plan, kernel.ast,
         Tuple(get(readable, r.id, r) for r in plan.recipes))
-    _AuthoredPlateOp{typeof(kernel),atomic}(kernel, old.axis_checks)
+    _authored_plate_op(kernel, atomic, old.axis_checks)
 end
 
 _nested_cell_group_recipe(g, recipe, known, cache_values, cache_data, rewrites) = nothing
@@ -567,8 +567,7 @@ Base.@nospecializeinfer function _nested_cell_group_path(
         axis_checks = Tuple(Tuple(position[index] for index in group if haskey(position, index))
                             for group in qop.axis_checks)
         axis_checks = Tuple(group for group in axis_checks if !isempty(group))
-        replacement_op = _AuthoredPlateOp{typeof(kernel),Tuple(1:length(kept))}(kernel,
-                                                                              axis_checks)
+        replacement_op = _authored_plate_op(kernel, Tuple(1:length(kept)), axis_checks)
         replaced = Recipe(plate.id, (plate.inputs[kept]..., held[depth]...),
                           plate.outputs, replacement_op, plate.cost, nothing, false,
                           plate.source)
