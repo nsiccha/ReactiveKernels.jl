@@ -683,9 +683,10 @@ function _external_density_statements(p; observation = p.name)
         end
         return Expr[:($node::Float64 = $density($(p.args.rhs), $(p.name)))]
     end
+    pre = Expr[]
     inputs = Any[observation]
     args = Any[]
-    for arg in _external_arguments(p.args)
+    for (i, arg) in enumerate(_external_arguments(p.args))
         # Function values and literal scalars are invariant; array/value
         # operands participate in Julia broadcasting through the RK plate.
         if arg isa Number || arg isa QuoteNode || arg isa GlobalRef
@@ -693,6 +694,14 @@ function _external_density_statements(p; observation = p.name)
         else
             input = p.args.constructor_broadcast ? arg :
                 Expr(:call, GlobalRef(Base, :Ref), arg)
+            if _is_shared_input(input) && input.args[2] isa Expr
+                # Evaluate an authored shared argument before the plate.
+                # Closing over its expression would skip construction and
+                # its validation when the observation collection is empty.
+                shared = Symbol(:_ppl_shared_rhs_, p.name, :_, i)
+                push!(pre, :($shared = $(input.args[2])))
+                input = Expr(:call, GlobalRef(Base, :Ref), shared)
+            end
             push!(inputs, input)
             push!(args, _dovar(length(inputs)))
         end
@@ -701,7 +710,7 @@ function _external_density_statements(p; observation = p.name)
     if graph_density !== nothing
         cell = _external_graph_density_call(graph_density,
             Any[_dovar(1), args[graph_density.first_argument:end]...], keywords)
-        return _plate_sum_stmts(Symbol(:_ppl_pw_prior_, p.name), node, inputs, cell)
+        return vcat(pre, _plate_sum_stmts(Symbol(:_ppl_pw_prior_, p.name), node, inputs, cell))
     end
     rhs = if _external_call(p.args)
         _external_endpoint_call(_external_constructor(p.args), args,
@@ -713,5 +722,5 @@ function _external_density_statements(p; observation = p.name)
         _dovar(length(inputs))
     end
     cell = Expr(:call, density, rhs, _dovar(1))
-    return _plate_sum_stmts(Symbol(:_ppl_pw_prior_, p.name), node, inputs, cell)
+    return vcat(pre, _plate_sum_stmts(Symbol(:_ppl_pw_prior_, p.name), node, inputs, cell))
 end

@@ -511,6 +511,7 @@ _ordinal_stage_idx(y::AbstractVector{<:Integer}, K) =
 # check covers values computed in the graph. The message is built out of
 # line, so the reshape itself stays inlinable.
 _array_prior_cells(a::Number, dims::Tuple{Vararg{Integer}}) = a
+_array_prior_cells(a::Ref, dims::Tuple{Vararg{Integer}}) = a
 @traceable function _array_prior_cells(a::AbstractArray, dims::Tuple{Vararg{Integer}})
     size(a) == dims || _array_prior_cells_mismatch(size(a), dims)
     return vec(a)
