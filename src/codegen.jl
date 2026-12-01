@@ -2392,6 +2392,12 @@ function _clone_selected_checks!(graph::Graph, source::Plan, mapped, have)
     cid(id::ValueId) = canon_id(source.graph, id)
     have_ids = Set(canon_id(graph, v.id) for v in have)
     source_have = Set(cid(v) for v in source.have)
+    # A call's body is what the selected plan computes inside the call. A body
+    # identity the plan takes as an input instead (the mean a law could also
+    # compute from its logarithm, supplied here) is no work of the call. Its
+    # clone may be a value the composition computes, which the call's own
+    # arguments read: ordered after them as body, it would wait for itself.
+    computed = Set(cid(v) for r in source.recipes for v in r.outputs)
     copied = InputCheck[]
     for check in source.checks
         haskey(mapped, cid(check.input)) || return false
@@ -2412,7 +2418,8 @@ function _clone_selected_checks!(graph::Graph, source::Plan, mapped, have)
         # its check or moving it before the value exists.
         check.f isa _AuthoredCallCheck || canon_id(graph, input.id) in have_ids || return false
         f = check.f isa _AuthoredCallCheck ? typeof(check.f)(Tuple(
-            mapped[cid(v)] for v in check.f.body if haskey(mapped, cid(v)))) : check.f
+            mapped[cid(v)] for v in check.f.body
+            if cid(v) in computed && haskey(mapped, cid(v)))) : check.f
         args = map(a -> a isa Value ? mapped[cid(a)] : a, check.args)
         push!(copied, InputCheck(input.id, f, args))
     end

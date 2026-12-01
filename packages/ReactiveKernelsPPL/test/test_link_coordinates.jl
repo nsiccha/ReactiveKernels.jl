@@ -693,6 +693,43 @@ end
     end
 end
 
+# The same composition into a law that is entered at its natural mean and
+# reads the mean's logarithm in its density. The inner call's recorded body
+# then names a value the response's cell takes as an input (the mean), which
+# the composed cell computes. Counted as body it was ordered after the call's
+# own argument, the logarithm that reads it, and planning stopped with
+# "authored call argument dependencies are cyclic".
+@testset "a product mean composes into a two-parameter count law's loop" begin
+    backend = AutoEnzyme(; mode = Enzyme.Reverse)
+    x = [0.5, 1.5, 2.0, 0.3, 1.1, 0.9, 2.5, 1.7]
+    w = [0, 2, 1, 0, 3, 1, 4, 2]
+    nb2(mu, phi) = D.NegativeBinomial(phi, phi / (phi + mu))
+    prior(u) = sum(D.logpdf.(D.Normal(), u))
+    for (dispersion, phi) in ((:(exp(s)), exp), (:(1.5 * exp(s)), t -> 1.5 * exp(t)))
+        model = ReactiveKernelsPPL.RKPPLModel(quote
+            d ~ Normal(0, 1)
+            o ~ Normal(0, 1)
+            s ~ Normal(0, 1)
+            w .~ NegativeBinomial2.(exp.(d) .* .+(exp.(o) .* x, 0.5 .* x), $dispersion)
+        end, @__MODULE__)
+        fit = model(; x) | (; w)
+        built = build_kernel(fit)
+        oracle(u) = prior(u) + sum(D.logpdf.(
+            nb2.(exp(u[1]) .* (exp(u[2]) .* x .+ 0.5 .* x), phi(u[3])), w))
+        for u in ([0.3, -0.4, 0.2], [-1.1, 0.6, -0.5])
+            sampler = prepare_sampler(built, fit, u; backend)
+            # The mean is computed in the response's loop: no value per row is stored.
+            @test isempty(calls_of(ReactiveKernels._lane_acquire, sampler.kernel))
+            g = similar(u)
+            value, _ = sampler_value_and_gradient!(sampler, g, u)
+            @test value ≈ oracle(u) rtol = 1e-12
+            h = cbrt(eps(Float64))
+            @test g ≈ [(oracle(u .+ h .* (eachindex(u) .== i)) -
+                        oracle(u .- h .* (eachindex(u) .== i))) / 2h for i in eachindex(u)] rtol = 2e-6
+        end
+    end
+end
+
 @kernel authored_spread(scale::Float64, location::Float64) = begin
     width_coordinate::Float64 = log(scale)
     logpdf(y::Float64)::Float64 =
