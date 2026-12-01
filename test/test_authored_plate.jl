@@ -398,6 +398,32 @@ function _authored_plate_head_count(node, head)
         sum(_authored_plate_head_count(child, head) for child in node.args)
 end
 
+# The `if` statements that select a plate's variant from its arguments' runtime
+# types: `isconcretetype(T) && T <: D` for each authored check of the cell.
+function _authored_plate_type_guards(node)
+    node isa ReactiveKernels._PlateProgram && return _authored_plate_type_guards(node.ast)
+    node isa Expr || return Expr[]
+    node.head === :if && length(node.args) == 3 &&
+        occursin("isconcretetype", string(node.args[1])) && return Expr[node]
+    reduce(vcat, (_authored_plate_type_guards(child) for child in node.args); init = Expr[])
+end
+
+# One cell loop per variant of the plate. A plate whose authored checks its
+# declared argument types prove runs one loop. Otherwise, since RK 0.1.448
+# (`62886a60c`, CHANGELOG 0.1.447: "Native plate lowering can select a
+# dimensional loop from runtime type evidence while retaining a checked
+# fallback"), its types select at run time between a loop without the checks
+# and the checked loop: one loop in each arm of that guard, and no other.
+function _authored_plate_one_loop_per_variant(ast)
+    guards = _authored_plate_type_guards(ast)
+    isempty(guards) && return _authored_plate_head_count(ast, :for) == 1
+    length(guards) == 1 || return false
+    _, fast, checked = only(guards).args
+    _authored_plate_head_count(fast, :for) == 1 &&
+        _authored_plate_head_count(checked, :for) == 1 &&
+        _authored_plate_head_count(ast, :for) == 2
+end
+
 @testset "authored plate block: implicit multi-statement result" begin
     values = [1.0, 2.0, 3.0]
     expected = values .^ 2
@@ -539,9 +565,9 @@ end
     total_ast = code_expr(total)
     pointwise_ast = code_expr(pointwise)
     both_ast = code_expr(both)
-    @test _authored_plate_head_count(total_ast, :for) == 1
-    @test _authored_plate_head_count(pointwise_ast, :for) == 1
-    @test _authored_plate_head_count(both_ast, :for) == 1
+    @test _authored_plate_one_loop_per_variant(total_ast)
+    @test _authored_plate_one_loop_per_variant(pointwise_ast)
+    @test _authored_plate_one_loop_per_variant(both_ast)
     @test !occursin("similar", string(total_ast))
     @test occursin("similar", string(pointwise_ast))
     @test occursin("similar", string(both_ast))
@@ -687,7 +713,7 @@ end
 
     generated = string(code_expr(total))
     @test occursin("_plate_dependency_changed", generated)
-    @test _authored_plate_head_count(code_expr(total), :for) == 1
+    @test _authored_plate_one_loop_per_variant(code_expr(total))
     @test !occursin("similar", generated)
 
     total(observations, locations, scales)
@@ -738,7 +764,7 @@ end
     @test total(observations, location) ≈ sum(reference)
     @test untyped_total(observations, location) ≈ sum(reference)
     @test untyped_total.f isa ReactiveKernels._ArrayFunction
-    @test _authored_plate_head_count(code_expr(total), :for) == 1
+    @test _authored_plate_one_loop_per_variant(code_expr(total))
     @test !occursin("similar", string(code_expr(total)))
 end
 
@@ -757,7 +783,7 @@ end
     @test count(recipe -> recipe.source == :(eachcol(matrix)),
                 authored_eachcol_sum.graph.recipes) == 1
     @test length(plan(authored_eachcol_sum).recipes) == 3
-    @test _authored_plate_head_count(code_expr(column_total), :for) == 1
+    @test _authored_plate_one_loop_per_variant(code_expr(column_total))
     @test !occursin("similar", string(code_expr(column_total)))
 
     row_offsets = [0.5, 1.5]
@@ -773,7 +799,7 @@ end
                 authored_eachrow_derived_sum.graph.recipes) == 1
     @test count(recipe -> recipe.source == :(offsets .+ 1.0),
                 authored_eachrow_derived_sum.graph.recipes) == 1
-    @test _authored_plate_head_count(code_expr(row_total), :for) == 1
+    @test _authored_plate_one_loop_per_variant(code_expr(row_total))
 
     values = [-1.0, 0.5, 2.0]
     atomic_offsets = [0.25, 0.75]
@@ -786,7 +812,7 @@ end
     @test atomic_pointwise(values, atomic_offsets) == atomic_reference
     @test count(recipe -> recipe.source == :(offsets .+ 1.0),
                 authored_ref_derived_sum.graph.recipes) == 1
-    @test _authored_plate_head_count(code_expr(atomic_total), :for) == 1
+    @test _authored_plate_one_loop_per_variant(code_expr(atomic_total))
     @test !occursin("similar", string(code_expr(atomic_total)))
 
     logits = [1.0 -0.5 0.25; 0.0 1.25 -0.75; -1.0 0.5 1.5]
@@ -802,7 +828,7 @@ end
     @test categorical_pointwise(logits, observed) ≈ categorical_reference
     @test count(recipe -> recipe.source == :(eachcol(logits)),
                 authored_eachcol_categorical.graph.recipes) == 1
-    @test _authored_plate_head_count(code_expr(categorical_total), :for) == 1
+    @test _authored_plate_one_loop_per_variant(code_expr(categorical_total))
     @test !occursin("similar", string(code_expr(categorical_total)))
 
     W = [0.25 -0.5; 0.75 1.0]
@@ -814,7 +840,7 @@ end
     @test normal_total(W, b) ≈ normal_reference
     @test count(recipe -> recipe.source == :(vcat(vec(W), b)),
                 authored_vcat_normal.graph.recipes) == 1
-    @test _authored_plate_head_count(code_expr(normal_total), :for) == 1
+    @test _authored_plate_one_loop_per_variant(code_expr(normal_total))
     @test !occursin("similar", string(code_expr(normal_total)))
 end
 
@@ -898,7 +924,7 @@ _authored_plate_log_recipe_count(cell) =
                  authored_plate_endpoint_keyword_untyped)
         total = prepare(spec)
         @test total(x, location, scale) ≈ reference
-        @test _authored_plate_head_count(code_expr(total), :for) == 1
+        @test _authored_plate_one_loop_per_variant(code_expr(total))
         @test !occursin("similar", string(code_expr(total)))
     end
 
