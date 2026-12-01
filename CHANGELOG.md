@@ -68,10 +68,11 @@ are recorded in the git history only.
 - A difference of log-gammas whose arguments differ by a small whole count,
   `loggamma(a + m) - loggamma(a)`, is evaluated as the logarithm of a rising
   factorial where that is faster for both the value and its derivative
-  (shapes below 256; `Float64` counts through 32, `Float32` through 8, or 16
-  when the shifted shape fits the longer product), also inside a branch arm
-  that binding compiles. For shapes of at least 256 a difference with a whole
-  count of any size goes through the shared rising factorial, which keeps
+  (`Float64` shapes below 256 with counts through 32), also inside a branch
+  arm that binding compiles. A shape of another number type keeps the
+  difference as written, with its result type. For shapes of at least 256 a
+  difference with a whole count of any size goes through the shared rising
+  factorial, which keeps
   the increment where the two log-gammas cancel (0.1.431): at shape 2^60 the
   subtraction returns zero for a count of one, and the new value agrees with
   a 256-bit reference to 2e-15. The shared rising factorial that the count

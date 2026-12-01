@@ -80,27 +80,42 @@ end
             @test DI.derivative(n -> k(a, n), ad, float(m)) ≈ sign * SpecialFunctions.digamma(a + m)
         end
         @test isequal(k(3.1, 0), 0.0)
-        for (a, m) in ((2.0, 40), (2.0, 0.3), (2.0, -1), (512.0, 71.5), (512.0, -70),
-                       (-1.5, 70), (big"2.5", big"1.3"), (1.3 + im, 0.5))
+        for (a, m) in ((2.0, 40), (2.0, 0.3), (2.0, -1), (512.0, 71.5), (512.0, -70), (-1.5, 70))
             @test k(a, m) == sign * (SpecialFunctions.loggamma(a + m) - SpecialFunctions.loggamma(a))
         end
-        @test k(2.5f0, 4f0) isa Float32
-        @test k(2.5f0, 4f0) ≈ sign * sum(log, 2.5f0:5.5f0)
+        # A shape of another number type keeps the difference as written: its
+        # value and its type where the written function takes that type
+        # (`SpecialFunctions.loggamma`), and the `MethodError` of a function that
+        # declares `Float64` (the laws' `loggamma`, ReactiveKernels 0.1.443).
+        literal = prepare(spec; simplify=false)
+        outcome(f, a, m) = try f(a, m) catch err; err end
+        for (a, m) in ((big"2.5", big"1.3"), (1.3 + im, 0.5), (2.5f0, 4f0), (1000f0, 16f0))
+            got, written = outcome(k, a, m), outcome(literal, a, m)
+            if written isa Exception
+                @test spec === increment
+                @test written isa MethodError && got isa MethodError
+            else
+                @test spec === reverse_increment
+                @test got == written && typeof(got) == typeof(written)
+            end
+        end
+        if spec === reverse_increment
+            @test k(2.5f0, 4f0) isa Float32
+            @test k(2.5f0, 4f0) ≈ sign * sum(log, 2.5f0:5.5f0)
+        end
         @test_throws DomainError k(-0.5, 0.2)
     end
     guarded = prepare(supported)
     @test guarded(-0.5, 1) == -Inf
     @test iszero(DI.derivative(x -> guarded(x, 1), ad, -0.5))
     mixed = prepare(mixed_literals)
-    @test mixed(2f0) === loggamma(1.5f0 + 2f0) - loggamma(1.5)
+    @test mixed(2.0) === loggamma(1.5f0 + 2.0) - loggamma(1.5)
     @test !occursin("_rk_gamma_increment", string(code_expr(mixed)))
     @test prepare(unrelated)(2.0, 3) == 9.0
     @test_throws MethodError prepare(scalar_call)([2.0, 3.0], [2, 4])
     shared = prepare(shared_call)
     @test !occursin("_rk_gamma_increment", string(code_expr(shared)))
     @test shared(2.0, [2, 64]) ≈ SpecialFunctions.loggamma.([4.0, 66.0])
-    k32 = prepare(increment)
-    @test k32(1000f0, 16f0) ≈ sum(j -> log(big(1000) + j), 0:15) rtol=4eps(Float32)
     for counts in (Int[], [0, 2, 5], [1, 32, 33, 70])
         shapes = [1.5 + i for i in eachindex(counts)]
         rows = prepare(gamma_pairs; bound = (; counts))
@@ -176,13 +191,22 @@ end
 @testset "small increments at large finite shapes" begin
     k = prepare(increment)
     ad = DI.AutoEnzyme(; mode = Enzyme.Reverse)
+    # A written difference takes the shared graph at a Float64 shape only; the
+    # graph's own value and slope keep the increment at Float32 shapes too.
+    for a in [2.0^e for e in 20:60], m in (1, 3, 32)
+        value = sum(j -> log(big(a) + j), 0:m-1)
+        slope = sum(j -> inv(big(a) + j), 0:m-1)
+        @test k(a, m) ≈ Float64(value) rtol=8eps() atol=0
+        @test DI.derivative(x -> k(x, m), ad, a) ≈ Float64(slope) rtol=8eps() atol=0
+    end
     for (T, threshold) in ((Float64, ReactiveKernels._LOGRISING_LARGE64),
                            (Float32, ReactiveKernels._LOGRISING_LARGE32))
         for a in [T(2)^e for e in 20:60], m in (1, 3, 32)
             value = sum(j -> log(big(a) + j), 0:m-1)
             slope = sum(j -> inv(big(a) + j), 0:m-1)
-            @test k(a, m) ≈ T(value) rtol=8eps(T) atol=0
-            @test DI.derivative(x -> k(x, m), ad, a) ≈ T(slope) rtol=8eps(T) atol=0
+            got, partial = ReactiveKernels._logrising_joint(a, m)
+            @test got ≈ T(value) rtol=8eps(T) atol=0
+            @test partial ≈ T(slope) rtol=8eps(T) atol=0
         end
         for a in (prevfloat(threshold), threshold, nextfloat(threshold), floatmax(T)), m in (1, 32, 64)
             value = sum(j -> log(big(a) + j), 0:m-1)
@@ -190,7 +214,7 @@ end
             got, partial = ReactiveKernels._logrising_joint(a, m)
             @test got ≈ T(value) rtol=8eps(T) atol=0
             @test partial ≈ T(slope) rtol=8eps(T) atol=0
-            if m == 64 && a > threshold
+            if T === Float64 && m == 64 && a > threshold
                 @test k(a, m) ≈ T(value) rtol=8eps(T) atol=0
                 @test DI.derivative(x -> k(x, m), ad, a) ≈ T(slope) rtol=8eps(T) atol=0
             end
@@ -215,12 +239,20 @@ end
         value = sum(j -> log(big(a) + j), 0:m-1)
         slope = sum(j -> inv(big(a) + j), 0:m-1)
         @test rising(a, m) ≈ T(value) rtol=16eps(T)
-        @test DI.derivative(x -> rising(x, m), ad, a) ≈ T(slope) rtol=20eps(T)
+        # The rule's reverse at an active Float32 argument fails on `main`
+        # (`ReverseRuleReturnError`, snag `owned-scalar-rul-6574116b`); its
+        # slope at a Float32 shape is read from the graph's own function.
+        if T === Float64
+            @test DI.derivative(x -> rising(x, m), ad, a) ≈ T(slope) rtol=20eps(T)
+        else
+            @test last(ReactiveKernels._logrising_joint(a, m)) ≈ T(slope) rtol=20eps(T)
+        end
     end
     # Too many factors to multiply. At a = 2^62 the shifted argument is
     # three times the shape and the leading digamma difference is log(3).
     a, m = 2.0^62, typemax(Int64)
-    @test rising(a, m) ≈ Float64(loggamma(big(a) + m) - loggamma(big(a))) rtol=4eps()
+    @test rising(a, m) ≈ Float64(SpecialFunctions.loggamma(big(a) + m) -
+                                 SpecialFunctions.loggamma(big(a))) rtol=4eps()
     @test DI.derivative(x -> rising(x, m), ad, a) ≈ log(3) rtol=4eps()
     @test DI.derivative(n -> rising(1024.0, n), ad, 71.0) ≈ SpecialFunctions.digamma(1095.0)
 

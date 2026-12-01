@@ -19,10 +19,12 @@
 @_record_source @inline _logrising_float32_max() = floatmax(Float32)
 @_record_source @inline _logrising_stirling_min() = 256
 # For all admitted counts, (m/a)^3 <= eps(T)/8 beyond these thresholds:
-# 2 * _logrising_product_max() / cbrt(eps(T)), written out as the literal
-# every backend reads.
+# 2 * _logrising_product_max() / cbrt(eps(T)) for Float64 and for Float32,
+# written out as the literals every backend reads. Both are Float64 (the
+# second is the Float32 threshold exactly), so the selection below has one
+# type in both arms; a Float32 shape compares with it exactly.
 @_record_source @inline _logrising_large64() = 2.113796759703306e7
-@_record_source @inline _logrising_large32() = 26007.979f0
+@_record_source @inline _logrising_large32() = 26007.978515625
 
 # Keep the existing native aliases for consumers of these internal names.
 const _LOGRISING_PRODUCT_MAX = _logrising_product_max()
@@ -30,7 +32,7 @@ const _LOGRISING_SHAPE_MAX = _logrising_shape_max()
 const _LOGRISING_FLOAT32_MAX = _logrising_float32_max()
 const _LOGRISING_STIRLING_MIN = _logrising_stirling_min()
 const _LOGRISING_LARGE64 = _logrising_large64()
-const _LOGRISING_LARGE32 = _logrising_large32()
+const _LOGRISING_LARGE32 = Float32(_logrising_large32())
 
 @_record_source @inline _logrising_product_limit(a) = _logrising_shape_max()
 @_record_source @inline _logrising_product_limit(a::Union{Float32, Float64}) =
@@ -257,11 +259,8 @@ end
 @_record_source @inline _rk_gamma_increment(f::F, a, m, count_first, reverse) where {F} =
     _gamma_increment_literal(f, a, m, count_first, reverse)
 
-# The cutoffs include the cost of chunking the product. Float32 needs
-# shorter chunks at large shapes to keep each product representable.
+# The cutoff includes the cost of chunking the product.
 @_record_source @inline _gamma_increment_affordable(a::Float64, m) = m <= 32
-@_record_source @inline _gamma_increment_affordable(a::Float32, m) =
-    m <= 8 || (m <= 16 && a + m <= 256)
 
 # A literal difference can lose the increment on either side of the product
 # cutoff. Go through the shared graph for these shapes, also on the reverse path.
@@ -273,8 +272,11 @@ end
     return _gamma_increment_literal(f, a, m, count_first, reverse)
 end
 
-@_record_source @inline function _rk_gamma_increment(f::F, a::T, m::Union{T,Base.BitInteger},
-        count_first, reverse) where {F,T<:Union{Float32,Float64}}
+# Only a Float64 shape takes the shared graph: it publishes Float64 values and
+# partials whatever the shape's type (0.1.444), so a shape of another number
+# type keeps the authored difference, with its result type and its errors.
+@_record_source @inline function _rk_gamma_increment(f::F, a::Float64,
+        m::Union{Float64,Base.BitInteger}, count_first, reverse) where {F}
     # Off support the reverse spelling evaluates the unshifted gamma first.
     _gamma_increment_affordable(a, m) && (!reverse || a > 0) ||
         return _gamma_increment_fallback(f, a, m, count_first, reverse)
