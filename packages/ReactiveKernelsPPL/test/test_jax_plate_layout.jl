@@ -122,6 +122,11 @@ end
     @test occursin(" = _rk_subject_scan(", src.text)
     @test occursin("def prepare_plate_layout(prepared: PreparedData, *, subject_walk: str = \"events\")",
                    src.text)
+    # More subjects with longer event rows emit the same module.
+    longer = model(; bases = [[-1.0, 0.5, 0.75], [2.0], Float64[], [0.5, -0.25]],
+                     types = [[3, 2, 3, 3, 2], [3], Int[], [2, 3, 3]],
+                     orders = [[1, -1, 1, 3, 0], [1], Int[], [9, 2, 1]]) | (; y = [0.25, -0.5, 0.1, 0.3])
+    @test jax_source(build_kernel(longer), longer; plate_layout = :padded).text == src.text
     if rk_jax_available()
         query = prepare_query(built, plan, :sampler)
         u = [0.35]
