@@ -1,14 +1,22 @@
 # A small residual needs expm1 for accuracy. Below exp(x) = 1/2,
 # subtracting one is well conditioned, whereas recovering the derivative
 # by adding one back can lose it entirely (for example at x = -40).
-@kernel _expm1_graph(x::Float64) = begin
-    (value::Float64, partial::Float64) = if x < -log(2.0)
+# The two regimes are one recorded function, so the rule's graph is a straight
+# line: a cut with a lazy branch of its own is compiled as one region with
+# its argument check inside (`_derivative_plan_lowering`), which a source
+# backend cannot run at the call site of a rule called under a condition that
+# depends on data.
+@_record_source @inline function _rk_expm1_joint(x)
+    if x < -log(2.0)
         e = exp(x)
-        (e - 1, e)
-    else
-        d = expm1(x)
-        (d, 1 + d)
+        return (e - 1, e)
     end
+    d = expm1(x)
+    return (d, 1 + d)
+end
+
+@kernel _expm1_graph(x::Float64) = begin
+    (value::Float64, partial::Float64) = _rk_expm1_joint(x)
     return value, partial
 end
 

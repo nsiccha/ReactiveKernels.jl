@@ -775,24 +775,29 @@ ReactiveKernels.@_record_source @inline function _log1mexp_negexp_value(t)
     return log(-expm1(-exp(t)))
 end
 
+# The value with its slope, sharing exp(t) and the one further exponential of
+# each regime. A recorded function, so the rule's graph below is a straight
+# line: a cut with a lazy branch of its own is compiled as one region with its
+# argument check inside, which a source backend cannot run at the call site
+# of a rule called under a condition that depends on data (an observed
+# Bernoulli's arm).
+ReactiveKernels.@_record_source @inline function _log1mexp_negexp_joint(t)
+    t < _LOG_HALF_EPS && return (t, 1.0)
+    t > _LOG_MAX_FLOAT && return (-0.0, 0.0)
+    x = exp(t)
+    if x < log(2.0)
+        p = -expm1(-x)
+        return (log(p), (x / p) * (1 - p))
+    end
+    q = exp(-x)
+    # x*q can still be representable after q becomes subnormal.
+    slope = q < floatmin(Float64) ? exp(t - x) : x * q
+    return (log1p(-q), slope / (1 - q))
+end
+
 @kernel _log1mexp_negexp_graph(t::Float64) = begin
     value::Float64 = _log1mexp_negexp_value(t)
-    (value, partial::Float64) = if t < _LOG_HALF_EPS
-        (t, 1.0)
-    elseif t > _LOG_MAX_FLOAT
-        (-0.0, 0.0)
-    else
-        x = exp(t)
-        if x < log(2.0)
-            p = -expm1(-x)
-            (log(p), (x / p) * (1 - p))
-        else
-            q = exp(-x)
-            # x*q can still be representable after q becomes subnormal.
-            slope = q < floatmin(Float64) ? exp(t - x) : x * q
-            (log1p(-q), slope / (1 - q))
-        end
-    end
+    (value, partial::Float64) = _log1mexp_negexp_joint(t)
     return value, partial
 end
 const _log1mexp_negexp = scalar_derivative_rule(_log1mexp_negexp_graph;
@@ -1135,23 +1140,39 @@ const _GAMMA_DIRECT_LOG_RATE_MAX = log(eps(floatmax(Float64)) / 2)
 # rule lets the ordinary arm's reverse pass omit its value when unused.
 # Use the natural logarithm here: converting from log2 can tip a finite
 # rate-observation product over the Float64 overflow boundary.
+# The rule's graph is a straight line over three recorded functions, which
+# hold the choices between the two forms of the product, of the density and
+# of the observation's slope. A cut with a lazy branch of its own is compiled
+# as one region with its argument checks inside, which a source backend cannot
+# run at the call site of a rule called under a condition that depends on
+# data, as this rule is.
+ReactiveKernels.@_record_source @inline function _gamma_beyond_product(x, log_rate, log_product)
+    return _representable_log_scale(log_rate) ? exp(log_rate) * x : exp(log_product)
+end
+ReactiveKernels.@_record_source @inline function _gamma_beyond_value(shape, log_rate,
+        log_shape_gamma, log_x, log_product, product)
+    return _representable_log_scale(log_rate) ?
+        shape * log_rate - log_shape_gamma + (shape - 1) * log_x - product :
+        shape * log_product - log_x - log_shape_gamma - product
+end
+# At small rates the product can underflow even while the rate is
+# representable. At large rates subtract in units of sqrt(rate). Even if
+# both terms of (shape - 1)/x - rate overflow, their difference can fit.
+ReactiveKernels.@_record_source @inline function _gamma_beyond_slope(x, shape, log_rate, product)
+    log_rate < 0 && return (shape - 1) / x - exp(log_rate)
+    log_rate <= 2 * _LOG_MAX_FLOAT || return (shape - 1 - product) / x
+    root_rate = exp(log_rate / 2)
+    return ((shape - 1) / (x * root_rate) - root_rate) * root_rate
+end
+
 @kernel _gamma_beyond_logpdf_graph(x::Float64, shape::Float64, log_rate::Float64,
         log_shape_gamma::Float64) = begin
     log_x::Float64 = log(x)
     log_product::Float64 = log_rate + log_x
-    finite_rate::Bool = _representable_log_scale(log_rate)
-    product::Float64 = finite_rate ? exp(log_rate) * x : exp(log_product)
-    value::Float64 = finite_rate ?
-        shape * log_rate - log_shape_gamma + (shape - 1) * log_x - product :
-        shape * log_product - log_x - log_shape_gamma - product
-    # At small rates the product can underflow even while the rate is
-    # representable. At large rates subtract in units of sqrt(rate). Even if
-    # both terms of (shape - 1)/x - rate overflow, their difference can fit.
-    root_rate::Float64 = exp(log_rate / 2)
-    d_x::Float64 = log_rate < 0 ? (shape - 1) / x - exp(log_rate) :
-        (log_rate <= 2 * _LOG_MAX_FLOAT ?
-         ((shape - 1) / (x * root_rate) - root_rate) * root_rate :
-         (shape - 1 - product) / x)
+    product::Float64 = _gamma_beyond_product(x, log_rate, log_product)
+    value::Float64 = _gamma_beyond_value(shape, log_rate, log_shape_gamma, log_x,
+        log_product, product)
+    d_x::Float64 = _gamma_beyond_slope(x, shape, log_rate, product)
     d_shape::Float64 = log_product
     d_log_rate::Float64 = shape - product
     d_log_shape_gamma::Float64 = -1.0
