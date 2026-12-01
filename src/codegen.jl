@@ -25,6 +25,17 @@ _generated_value_name(name::Symbol) =
     name === _KERNEL_RETURN_PORT || name === _KERNEL_PLATE_VALUE_PORT ||
     startswith(String(name), '#')
 
+# A generated name without the counters that differ between builds of one
+# program: a gensym's `#<n>` and a value id's long numeric suffix
+# (`scale_binding_641723669287000073`). The gensym counter is process-wide, so
+# the same model built in a fresh process and in a session that built other
+# kernels first numbers its `##checked_call#<n>` differently. Source emitters
+# (`jax_source`, `cpp_source`) spell their identifiers from this name, so a
+# program emits one text whatever ran before it, and the numbering of repeated
+# names (`cell_2`) follows the emission order (snag `cpp-source-names-73c294bc`).
+_stable_generated_name(hint) =
+    replace(replace(String(Symbol(hint)), r"#\d+" => ""), r"_\d{6,}(?=_|$)" => "")
+
 # The value whose name each alias class is shown by: its first-declared member
 # with an authored name. A kernel declares its ports before it clones a
 # composed child, so the caller's name for a child boundary (the argument it
@@ -832,7 +843,7 @@ function _embedded_statements(ast::Expr, callargs, lhs, op_offset::Int;
     for statement in bodyargs[1:(return_index - 1)]
         statement isa LineNumberNode && continue
         target = moved !== nothing && statement isa Expr && statement.head === :(=) &&
-            statement.args[1] isa Symbol && statement.args[1] in moved ?
+            statement.args[1] isa Symbol && _symbol_in(statement.args[1], moved) ?
             prefix : statements
         push!(target, _rewrite_embedded(statement, names, op_offset))
     end
@@ -1125,11 +1136,11 @@ function _authored_scan_invariant_locals(op::_AuthoredScanOp, ast::Expr)
         bindings[name] = get(bindings, name, 0) + 1
     end
     allowed = Set{Symbol}(params[i] for i in shared)
-    dynamic = union(Set(keys(bindings)), Set(params))
+    dynamic = union!(Set{Symbol}(keys(bindings)), params)
     for s in statements
         s isa Expr && s.head === :(=) && s.args[1] isa Symbol || continue
         name = s.args[1]
-        name in candidates && get(bindings, name, 0) == 1 || continue
+        _symbol_in(name, candidates) && _symbol_get(bindings, name, 0) == 1 || continue
         rhs = s.args[2]
         reads = setdiff(_kernel_loop_symbols!(Set{Symbol}(), rhs),
                         _local_symbols!(Set{Symbol}(), rhs))
@@ -1598,7 +1609,7 @@ end
 function _scan_hoisted_read(statement, strips, index)
     statement isa Expr && statement.head === :(=) && statement.args[1] isa Symbol ||
         return statement
-    buffer = get(strips.hoisted, statement.args[1], nothing)
+    buffer = _symbol_get(strips.hoisted, statement.args[1], nothing)
     buffer === nothing && return statement
     Expr(:(=), statement.args[1],
          _inbounds_value(:($buffer[$index - $(strips.lo) + 1])))
@@ -1794,7 +1805,7 @@ function _scan_terminal_scalar(ex, bindings, scan_names, sample, seed, mod)
     ex isa Symbol && return ex in scan_names ? sample : get(bindings, ex, nothing)
     ex isa Expr || return nothing
     if ex.head === :ref
-        return length(ex.args) == 2 && ex.args[1] in scan_names &&
+        return length(ex.args) == 2 && _symbol_in(ex.args[1], scan_names) &&
             ex.args[2] === 1 ? seed : nothing
     end
     name, operands = if ex.head === :call
@@ -1809,7 +1820,7 @@ function _scan_terminal_scalar(ex, bindings, scan_names, sample, seed, mod)
     else
         return nothing
     end
-    name in (:+, :-, :*, :/) || return nothing
+    _symbol_in(name, (:+, :-, :*, :/)) || return nothing
     isdefined(mod, name) && isconst(mod, name) || return nothing
     _kernel_resolve_binding(mod, name) === getglobal(Base, name) || return nothing
     args = Any[_scan_terminal_scalar(arg, bindings, scan_names, sample, seed, mod)
@@ -2260,13 +2271,13 @@ function _lower_authored_scan_strips!(body, scan_recipe::Recipe, records,
         atomic = typeof(record.op).parameters[2]
         for (i, arg) in enumerate(record.callargs)
             (i in atomic || valtype(record.callvalues[i]) <: Number ||
-             haskey(region_outputs, arg) || arg in outer) && continue
+             _symbol_haskey(region_outputs, arg) || arg in outer) && continue
             push!(outer, arg)
         end
     end
     scan_atomic = typeof(op).parameters[2]
     positions = Set(i for i in 2:length(callargs)
-                    if !(i in scan_atomic) && haskey(region_outputs, callargs[i]))
+                    if !(i in scan_atomic) && _symbol_haskey(region_outputs, callargs[i]))
     others = Any[callargs[i] for i in 2:length(callargs)
                  if !(i in scan_atomic) && !(i in positions)]
     function emit_plates!(block, strip::Bool, reuse::Bool; ordinary = false)
@@ -3696,7 +3707,7 @@ end
 # any already prepared residual plan stay intact.
 function _plate_arm_shared_plan(spec, shared)
     p = _plate_arm_plan(spec)
-    _partial_split_bound(p, Value[v for v in p.have if v.name in shared])
+    _partial_split_bound(p, Value[v for v in p.have if _symbol_in(v.name, shared)])
 end
 
 # A branch whose condition reads the cell takes its arm per cell, but an arm
@@ -3744,7 +3755,7 @@ end
 function _plate_arm_has_shared_work(armplan::Plan, shared::Set{Symbol})
     g = armplan.graph
     invariant = Set{ValueId}(canon_id(g, port.id) for port in armplan.have
-                         if port.name in shared)
+                         if _symbol_in(port.name, shared))
     found = false
     for q in armplan.recipes
         all(v -> canon_id(g, v.id) in invariant, q.inputs) || continue
@@ -4100,7 +4111,7 @@ Base.@nospecializeinfer function _plate_branch_arm_recipes!(
     end
     mapping = Dict{ValueId,Value}()
     for port in arm.have
-        target = get(inputs, port.name, nothing)
+        target = _symbol_get(inputs, port.name, nothing)
         target === nothing && return nothing
         mapping[canon_id(ag, port.id)] = target
     end
@@ -5450,12 +5461,12 @@ function _plate_direct_read_loop(cell_loop, raw_arguments, prepared_arguments,
                            output_axes, raw_arguments[position]))
     end
     isempty(checks) && return cell_loop
-    direct = Set{Symbol}(raw for (prepared, raw) in mapping if prepared in prepared_arguments)
+    direct = Set{Symbol}(raw for (prepared, raw) in mapping if any(a -> a === prepared, prepared_arguments))
     # One batched argument: the plate's axes are its own, so broadcasting never
     # extrudes it, and the one loop reads it directly with no check.
     if count(!isnothing, raw_arguments) == 1
         reads = Dict{Symbol,Symbol}(prepared => raw for (prepared, raw) in mapping
-                                    if prepared in prepared_arguments)
+                                    if any(a -> a === prepared, prepared_arguments))
         return _plate_direct_reads(_substitute_symbols(cell_loop, reads), direct)
     end
     copy || return cell_loop
@@ -5471,7 +5482,7 @@ function _plate_direct_reads(node, direct::Set{Symbol})
     node isa Expr && node.head !== :quote || return node
     if node.head === :call && length(node.args) == 3 &&
             node.args[1] == GlobalRef(Base.Broadcast, :_broadcast_getindex) &&
-            node.args[2] isa Symbol && node.args[2] in direct
+            node.args[2] isa Symbol && _symbol_in(node.args[2], direct)
         return Expr(:call, GlobalRef(@__MODULE__, :_plate_read), node.args[2], node.args[3])
     end
     Expr(node.head, Any[_plate_direct_reads(arg, direct) for arg in node.args]...)
@@ -5537,7 +5548,7 @@ Base.@nospecializeinfer function _lower_authored_plate_cells!(
                 via == 0 ? nothing : s.slices[via]; rows,
                 one = !rows && via == 0 && length(reads) == 1 &&
                     _cell_capture_one(d, s.plate, s.plate_values, position, batched))
-            capture_rows[(s.lhs, position)] = row
+            capture_rows[_untyped((s.lhs, position))] = row
         end
         member(f, id) = _cell_forced(f, windows, _cell_member_force(windows, id, false))
         for (id, s) in zip(ids, states)
@@ -5578,7 +5589,7 @@ Base.@nospecializeinfer function _lower_authored_plate_cells!(
                 for c in s.captures
                     position, value = c[1], c[2]
                     s.slices[position] = _cell_capture!(waits(s, c) ? later : windows, value,
-                        get(capture_rows, (s.lhs, position), nothing))
+                        get(capture_rows, _untyped((s.lhs, position)), nothing))
                 end
             end
         end
@@ -6954,11 +6965,43 @@ function _lower_with_ops_collecting(p::Plan;
     pending_checks = checking ? InputCheck[c for c in input_checks if !at_entry(c)] :
         InputCheck[]
     check_ready(c) = all(a -> !(a isa Value) || canon_id(g, a.id) in assigned, c.args)
+    # A partition member's region (`region_bodies`) is placed under the
+    # member's nonempty-row guard only when its group lowers, so a value it
+    # computes is not bound in the outer body before then, and not at all for
+    # an empty member. A check reading such a value runs in that region, right
+    # after the value (a constrained scalar's bijector argument read only by
+    # the member; snag `partition-footpr-0dfffb55`). Of several regions it
+    # runs in the one whose members every other region's members include;
+    # with none such, or once that region is placed, it runs before the
+    # return, under all their guards.
+    value_regions = Dict{ValueId,Int}()
+    for r in p.recipes
+        owner = get(regions, r.id, 0)
+        (owner == 0 || r.op isa _AuthoredPlateCellOp) && continue
+        foreach(v -> value_regions[canon_id(g, v.id)] = owner, r.outputs)
+    end
+    placed_regions = Set{Int}()
+    region_members(k) = k > 0 ? Int[k] : region_sets[k]
+    guarded_checks = Tuple{InputCheck,Vector{Int}}[]
+    function place_check!(c)
+        check_keys = unique!(Int[get(value_regions, canon_id(g, a.id), 0)
+                                 for a in c.args if a isa Value])
+        filter!(!=(0), check_keys)
+        isempty(check_keys) && return push!(outer_body.args, check_call(c))
+        innermost = findfirst(check_keys) do k
+            all(o -> issubset(region_members(k), region_members(o)), check_keys)
+        end
+        if innermost !== nothing && !(check_keys[innermost] in placed_regions)
+            push!(region_bodies[check_keys[innermost]].args, check_call(c))
+        else
+            push!(guarded_checks, (c, check_keys))
+        end
+    end
     outer_body = body
     for r in p.recipes
         if !isempty(pending_checks)
             for c in pending_checks
-                check_ready(c) && push!(outer_body.args, check_call(c))
+                check_ready(c) && place_check!(c)
             end
             filter!(!check_ready, pending_checks)
         end
@@ -7190,6 +7233,12 @@ function _lower_with_ops_collecting(p::Plan;
                     region_guards; sorted = r.op.rows,
                     constant = Set{Symbol}(names[canon_id(g, v.id)]
                         for v in p.have if v.name in r.op.plan_constant))
+                # Its regions are placed now; a later check reading their
+                # values runs under their guards (`place_check!`).
+                union!(placed_regions, guarded)
+                for (key, set) in region_sets
+                    issubset(set, guarded) && push!(placed_regions, key)
+                end
                 continue
             end
             # A partition's members run their rows batched where their plates
@@ -7428,8 +7477,11 @@ function _lower_with_ops_collecting(p::Plan;
     recording === nothing || (recording.guard = nothing)
     all(((group, pending),) -> length(pending) == length(group), cell_pending) ||
         error("internal: a group of plate cells was not lowered completely")
-    for c in pending_checks
-        push!(body.args, check_call(c))
+    foreach(place_check!, pending_checks)
+    for (c, check_keys) in guarded_checks
+        check_guard = foldl((a, b) -> Expr(:&&, a, b),
+                            (copy(region_guards[k]) for k in check_keys))
+        push!(body.args, Expr(:if, check_guard, Expr(:block, check_call(c))))
     end
     retval = length(p.want) == 1 ? nm(p.want[1]) :
              Expr(:tuple, (nm(w) for w in p.want)...)
@@ -10981,11 +11033,11 @@ Base.@nospecializeinfer function _spelled_parameter_names(names, spelled,
     result = Symbol[_spelled_parameter_name(name, spelled) for name in names]
     length(inputs) == length(names) || return result
     for (index, name) in enumerate(names)
-        result[index] === name && !(name in spelled) || continue
+        result[index] === name && !(_symbol_in(name, spelled)) || continue
         base = _gensym_base(name)
         base === nothing && continue
         input = inputs[index].name
-        input in spelled && _gensym_base(input) == base && (result[index] = input)
+        _symbol_in(input, spelled) && _gensym_base(input) == base && (result[index] = input)
     end
     result
 end

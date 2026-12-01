@@ -19,15 +19,17 @@
 # while the operation tables are the only fields. The callable therefore holds
 # no runtime-generated code object: with singleton source operations it is an
 # `isbits` value, so a closure capturing it stays a plain value for every AD
-# backend, and its call is generic over the scalar type.
+# backend, and its call accepts the argument types its graph declares (an
+# input declared `::Real` accepts any real scalar).
 
 """
     ScalarDerivativeRule{Name,N,Inputs}
 
 Callable produced by [`scalar_derivative_rule`](@ref). Calling it with `N`
 scalar arguments runs the primal cut of its graph (`want = primal`), so as a
-function it is exactly the authored primal formula, generic over the argument
-types. The activity-selected cuts are reached through
+function it is exactly the authored primal formula, and it accepts the argument
+types the graph's inputs declare: declare an input `::Real` to accept any real
+scalar. The activity-selected cuts are reached through
 [`derivative_cut`](@ref); backend extensions attach their rule protocols to
 `Const{<:ScalarDerivativeRule}` and read the partials from those cuts. The
 callable is an immutable value whose only fields are the cuts' operation
@@ -55,8 +57,22 @@ _rule_step_declared_type(::Tuple{Val{T}}) where {T} = T
 _rule_step_check(::Val{Check}) where {Check} =
     Check <: _AuthoredCallCheck ? Check(()) : Check()
 
-function _rule_body_expr(spec, ops_expr; tuple_return::Bool = false)
-    _rule_body_expr_mapped(spec, ops_expr; tuple_return)[1]
+function _rule_body_expr(spec, ops_expr; tuple_return::Bool = false,
+                         omitted::Tuple = ())
+    _rule_body_expr_mapped(spec, ops_expr; tuple_return, omitted)[1]
+end
+
+# The checks of one encoded check step that still apply when the inputs named
+# in `omitted` were not supplied. `reverse_cut` accepts `nothing` for an input
+# its cut does not read (`reverse_residuals`); there is no value to check. A
+# selected inlined call checks each argument separately, so its other
+# arguments keep their checks.
+function _rule_step_checks(check, arguments, omitted::Tuple)
+    any(a -> a in omitted, arguments) || return Any[(check, arguments)]
+    check isa _AuthoredCallCheck || return Any[]
+    Types, Names = typeof(check).parameters
+    Any[(_AuthoredInputCheck{Types.parameters[i],Names[i]}(), (arguments[i],))
+        for i in eachindex(arguments) if !(arguments[i] in omitted)]
 end
 
 # The emitted body with the graph-name → local map beside it. Graph ports and
@@ -65,7 +81,8 @@ end
 # calling generated function) refuses to compile, and one named `rule`,
 # `args`, or `__callables__` would shadow the call's own bindings. `stage_primal`
 # needs the map to address the primal output and residuals in its own return.
-function _rule_body_expr_mapped(spec, ops_expr; tuple_return::Bool = false)
+function _rule_body_expr_mapped(spec, ops_expr; tuple_return::Bool = false,
+                                omitted::Tuple = ())
     signature, body, ret = spec[1], spec[2], spec[3]
     localof = Dict{Symbol,Symbol}()
     localname(name::Symbol) = get!(localof, name) do
@@ -83,8 +100,10 @@ function _rule_body_expr_mapped(spec, ops_expr; tuple_return::Bool = false)
             push!(statements, Expr(:local, Expr(:(::), localname(output), T)))
             continue
         elseif output === nothing
-            push!(statements, Expr(:call, GlobalRef(@__MODULE__, :_input_check),
-                QuoteNode(_rule_step_check(op)), map(localname, arguments)...))
+            for (check, checked) in _rule_step_checks(_rule_step_check(op), arguments, omitted)
+                push!(statements, Expr(:call, GlobalRef(@__MODULE__, :_input_check),
+                    QuoteNode(check), map(localname, checked)...))
+            end
             continue
         end
         call_arguments = map(arguments) do argument
@@ -167,14 +186,14 @@ embedded kernel is compiled natively (see [`derivative_rule`](@ref)).
 """
 function scalar_derivative_rule(spec::KernelSpec; primal::Symbol,
         partials::NamedTuple, name::Symbol = :scalar_derivative_rule)
-    inputs = Tuple(spec.have_names)
+    inputs = Tuple(spec.have_names)::Tuple{Vararg{Symbol}}
     N = length(inputs)
     N >= 1 || throw(ArgumentError(
         "scalar_derivative_rule($(name)) needs at least one input port; the graph has none"))
-    keys(partials) == inputs || throw(ArgumentError(
+    keys(partials) === inputs || throw(ArgumentError(
         "scalar_derivative_rule($(name)): partials must name every input in " *
         "signature order $(inputs); got $(keys(partials))"))
-    wants = Tuple(spec.want_names)
+    wants = Tuple(spec.want_names)::Tuple{Vararg{Symbol}}
     primal in wants || throw(ArgumentError(
         "scalar_derivative_rule($(name)): primal port :$(primal) is not a WANT " *
         "port of the graph; WANT ports are $(wants)"))
@@ -190,7 +209,7 @@ function scalar_derivative_rule(spec::KernelSpec; primal::Symbol,
             ":$(input)) is the primal port"))
     end
     for port in (inputs..., primal, values(partials)...)
-        T = valtype(spec.ports[port])
+        T = valtype(spec.ports[port::Symbol])
         T <: Real || throw(ArgumentError(
             "scalar_derivative_rule($(name)) needs real scalar ports; :$(port) is " *
             "declared $(T)"))
@@ -220,7 +239,7 @@ end
 function _derivative_cut_lowering(spec::KernelSpec, name::Symbol, have, want;
                                   generator::Symbol)
     p = plan(spec; have = have, want = want)
-    Tuple(v.name for v in p.have) == have || throw(ArgumentError(
+    Tuple(v.name for v in p.have) === have || throw(ArgumentError(
         "$(generator)($(name)): the planned HAVE order " *
         "$(Tuple(v.name for v in p.have)) differs from the signature order $(have)"))
     _derivative_plan_lowering(p, name; generator)
@@ -560,7 +579,8 @@ end
         -> (cotangents of the active inputs, in input order)
 
 Run the graph's VJP branch for one activity pattern. Inputs the cut does not
-read (see [`reverse_residuals`](@ref)) may be passed as `nothing`. Always
+read (see [`reverse_residuals`](@ref)) may be passed as `nothing`; any other
+value is checked against the input's declaration. Always
 returns a tuple. Requires the rule to have a reverse branch and at least one
 active input. Bits retain their original input positions; selecting a
 data-only input is an error.
@@ -571,9 +591,17 @@ data-only input is an error.
     Reverse === nothing && return :(throw(ArgumentError(
         "reverse_cut: rule " * $(string(Name)) * " has no reverse branch")))
     error = _rule_activity_error(:reverse_cut, Name, Inputs, Reverse, M)
-    body = error === nothing ? _rule_body_expr(Reverse[M],
-        :(getfield(getfield(rule, :reverse_ops), $M)); tuple_return = true) :
+    body = if error === nothing
+        # An input the cut does not read, passed as `nothing`, is omitted: its
+        # authored check has no value to check. A supplied value is checked.
+        signature, residuals = Reverse[M][1], Reverse[M][4]
+        omitted = Tuple(signature[i] for i in 1:min(N, length(args))
+                        if !residuals[i] && args[i] === Nothing)
+        _rule_body_expr(Reverse[M], :(getfield(getfield(rule, :reverse_ops), $M));
+                        tuple_return = true, omitted)
+    else
         :(throw(ArgumentError($error)))
+    end
     _checked_reverse_body(body, N, "reverse_cut", "inputs")
 end
 
@@ -599,12 +627,37 @@ end
 
 # Where each staged residual comes from: an input index, `0` for the primal
 # output, `-1` for another graph intermediate (adapters decide what to copy).
-function _stage_residual_sources(rule::DerivativeRule{Name,N,Inputs,Primal},
-        mask::Val) where {Name,N,Inputs,Primal}
-    map(stage_residuals(rule, mask)) do name
-        index = findfirst(==(name), Inputs)
-        index !== nothing ? index : name === Primal[3] ? 0 : -1
+# The generator records them by value (`staged[4]`), not by name.
+function _stage_residual_sources(
+        rule::DerivativeRule{Name,N,Inputs,Primal,Forward,Reverse,Staged},
+        mask::Val{M}) where {Name,N,Inputs,Primal,Forward,Reverse,Staged,M}
+    stage_residuals(rule, mask) # refuses a rule or mask without a staging
+    Staged[M][4]
+end
+
+# The stage cut's own names for its primal output and residuals, in the order
+# `stage_primal` returns them. The stage cut is lowered from its own plan, so
+# it can name a value differently from the residual's graph name: a plate
+# region names an authored `y` whose spliced child also has a `y` as `y_4`.
+# The names follow from the sources: an input is that position of the cut's
+# signature, and the cut returns the primal, then the other residuals in order.
+function _stage_return(staged)
+    stage_spec, sources = staged[1], staged[4]
+    signature, ret = stage_spec[1], stage_spec[3]
+    outputs = ret isa Symbol ? (ret,) : ret
+    names = Symbol[outputs[1]]
+    extra = 1
+    for source in sources
+        if source > 0
+            push!(names, signature[source])
+        elseif source == 0
+            push!(names, outputs[1])
+        else
+            extra += 1
+            push!(names, outputs[extra])
+        end
     end
+    Tuple(names)
 end
 
 """
@@ -623,11 +676,13 @@ of the graph (shared intermediates are computed once).
         "stage_primal: expected " * $(string(N)) * " inputs, got " * $(string(K)))))
     error = _rule_activity_error(:stage_primal, Name, Inputs, Staged, M)
     error === nothing || return :(throw(ArgumentError($error)))
-    stage_spec, _, frontier = Staged[M]
+    stage_spec = Staged[M][1]
+    names = _stage_return(Staged[M])
+    primal, residuals = first(names), Base.tail(names)
     block, localof = _rule_body_expr_mapped(stage_spec,
         :(getfield(getfield(getfield(rule, :staged_ops), $M), 1)))
-    block.args[end] = Expr(:return, Expr(:tuple, localof[Primal[3]],
-        Expr(:tuple, map(name -> localof[name], frontier)...)))
+    block.args[end] = Expr(:return, Expr(:tuple, localof[primal],
+        Expr(:tuple, map(name -> localof[name], residuals)...)))
     block
 end
 
@@ -697,8 +752,8 @@ selected primal needs the covector, staging keeps the independent cuts.
 function derivative_rule(spec::KernelSpec; primal::Symbol,
         directions = nothing, tangent = nothing, covector = nothing,
         cotangents = nothing, name::Symbol = :derivative_rule)
-    haves = Tuple(spec.have_names)
-    wants = Tuple(spec.want_names)
+    haves = Tuple(spec.have_names)::Tuple{Vararg{Symbol}}
+    wants = Tuple(spec.want_names)::Tuple{Vararg{Symbol}}
     fail(msg) = throw(ArgumentError("derivative_rule($(name)): " * msg))
     primal in wants || fail("primal port :$(primal) is not a WANT port; WANT ports are $(wants)")
     has_forward = directions !== nothing || tangent !== nothing
@@ -709,39 +764,39 @@ function derivative_rule(spec::KernelSpec; primal::Symbol,
     if has_forward
         (directions isa NamedTuple && tangent isa Symbol) || fail(
             "a forward branch needs both `directions::NamedTuple` and `tangent::Symbol`")
-        tangent in wants || fail("tangent port :$(tangent) is not a WANT port; WANT ports are $(wants)")
+        _symbol_in(tangent, wants) || fail("tangent port :$(tangent) is not a WANT port; WANT ports are $(wants)")
         tangent === primal && fail("tangent port :$(tangent) is the primal port")
     end
     if has_reverse
         (covector isa Symbol && cotangents isa NamedTuple) || fail(
             "a reverse branch needs both `covector::Symbol` and `cotangents::NamedTuple`")
-        covector in haves || fail("covector port :$(covector) is not a HAVE port; HAVE ports are $(haves)")
+        _symbol_in(covector, haves) || fail("covector port :$(covector) is not a HAVE port; HAVE ports are $(haves)")
     end
     direction_names = has_forward ? Tuple(d for d in values(directions) if d !== nothing) : ()
-    inputs = Tuple(h for h in haves if !(h in direction_names) && h !== covector)
+    inputs = Tuple(h for h in haves if !any(d -> d === h, direction_names) && h !== covector)
     isempty(inputs) && fail("no input port remains once directions and the covector are removed from $(haves)")
     N = length(inputs)
     if has_forward
-        keys(directions) == inputs || fail(
+        keys(directions) === inputs || fail(
             "directions must name every input in signature order $(inputs); got $(keys(directions))")
         for (input, direction) in pairs(directions)
             direction === nothing && continue
             direction isa Symbol || fail("the direction for :$(input) must be a HAVE port name or nothing, got $(repr(direction))")
-            direction in haves || fail("direction port :$(direction) (for :$(input)) is not a HAVE port; HAVE ports are $(haves)")
+            _symbol_in(direction, haves) || fail("direction port :$(direction) (for :$(input)) is not a HAVE port; HAVE ports are $(haves)")
         end
-        length(unique(direction_names)) == length(direction_names) || fail("direction ports must be distinct; got $(direction_names)")
+        length(Set{Symbol}(direction_names)) == length(direction_names) || fail("direction ports must be distinct; got $(direction_names)")
     end
     if has_reverse
-        keys(cotangents) == inputs || fail(
+        keys(cotangents) === inputs || fail(
             "cotangents must name every input in signature order $(inputs); got $(keys(cotangents))")
         for (input, cotangent) in pairs(cotangents)
             cotangent === nothing && continue
             cotangent isa Symbol || fail("the cotangent for :$(input) must be a WANT port name or nothing, got $(repr(cotangent))")
-            cotangent in wants || fail("cotangent port :$(cotangent) (for :$(input)) is not a WANT port; WANT ports are $(wants)")
+            _symbol_in(cotangent, wants) || fail("cotangent port :$(cotangent) (for :$(input)) is not a WANT port; WANT ports are $(wants)")
             cotangent === primal && fail("cotangent port :$(cotangent) (for :$(input)) is the primal port")
         end
         cotangent_names = Tuple(c for c in values(cotangents) if c !== nothing)
-        length(unique(cotangent_names)) == length(cotangent_names) || fail("cotangent ports must be distinct; got $(cotangent_names)")
+        length(Set{Symbol}(cotangent_names)) == length(cotangent_names) || fail("cotangent ports must be distinct; got $(cotangent_names)")
     end
     if has_forward && has_reverse
         map(isnothing, values(directions)) == map(isnothing, values(cotangents)) ||
@@ -761,7 +816,8 @@ function derivative_rule(spec::KernelSpec; primal::Symbol,
             want = length(active) == 1 ? active[1] : active
             cut_spec, ops, structure = cut((inputs..., covector), want)
             used = _cut_referenced_names(cut_spec)
-            residuals = Tuple(input in used for input in inputs)
+            # By position: the cut names its inputs in its own signature.
+            residuals = Tuple(name in used for name in cut_spec[1][1:N])
             ((cut_spec[1], cut_spec[2], cut_spec[3], residuals), ops, structure)
         end
     else
@@ -785,7 +841,11 @@ function derivative_rule(spec::KernelSpec; primal::Symbol,
             stage_spec, stage_ops = cut(inputs, stage_want)
             want = length(active) == 1 ? active[1] : active
             back_spec, back_ops = cut((frontier..., covector), want)
-            ((stage_spec, back_spec, frontier), (stage_ops, back_ops))
+            sources = map(frontier) do n
+                index = findfirst(==(n), inputs)
+                index !== nothing ? index : n === primal ? 0 : -1
+            end
+            ((stage_spec, back_spec, frontier, sources), (stage_ops, back_ops))
         end
     else
         nothing
@@ -835,7 +895,14 @@ function _derivative_joint_stages(spec::KernelSpec, name::Symbol, inputs,
     stage_spec, stage_ops, _ = _derivative_plan_lowering(forward_plan, name; generator)
     back_spec, back_ops, _ = _derivative_plan_lowering(backward_plan, name; generator)
     residual_names = Tuple(v.name for v in frontier)
-    ((stage_spec, back_spec, residual_names), (stage_ops, back_ops))
+    # Identify each residual by value, not by name: the stage cut's lowering
+    # names its own values (`_stage_return`).
+    sources = Tuple(begin
+            id = canon_id(g, v.id)
+            index = findfirst(u -> canon_id(g, u.id) == id, forward_inputs)
+            index !== nothing ? index : id == canon_id(g, value.id) ? 0 : -1
+        end for v in frontier)
+    ((stage_spec, back_spec, residual_names, sources), (stage_ops, back_ops))
 end
 
 # `Tuple{Tuple{declared input types...}, inferred primal result type}`, or `nothing`
@@ -875,11 +942,14 @@ function _reverse_frontier(cut_spec, covector::Symbol, inputs)
      Tuple(n for n in read if !(n in inputs))...)
 end
 
-# Every name a lowered cut reads: call arguments and returned values.
+# Every name a lowered cut computes from: call arguments and returned values.
+# An authored check step reads its value's type only; an input the cut merely
+# checks is no residual, and `reverse_cut` omits its check for `nothing`.
 function _cut_referenced_names(spec)
     _, body, ret = spec[1], spec[2], spec[3]
     used = Set{Symbol}()
-    for (_, _, arguments) in body, argument in arguments
+    for (output, _, arguments) in body, argument in arguments
+        output === nothing && continue
         argument isa Symbol && push!(used, argument)
     end
     if ret isa Symbol

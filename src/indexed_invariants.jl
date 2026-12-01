@@ -335,7 +335,7 @@ function _indexed_loop(loop, available, definitions, statements, recipes, data_g
         keys = get!(gathers, argument) do
             (gather, Any[gensym(:indexed_coordinate) for _ in gather.args[2:end]])
         end
-        table = get!(caches, (root, formula)) do
+        table = get!(caches, _untyped((root, formula))) do
             table = gensym(:indexed_invariant)
             tag = Expr(:call, GlobalRef(Base, :Val), QuoteNode(formula))
             flags = Expr(:call, GlobalRef(Base, :Val),
@@ -457,7 +457,7 @@ function _lower_indexed_invariants(ast::Expr, recipes::Vector{Recipe}; lanes = n
     _index_run_visit(ast) do ex
         ex.head === :(=) && length(ex.args) == 2 && ex.args[1] isa Symbol || return
         lhs = ex.args[1]
-        haskey(definitions, lhs) && push!(repeated, lhs)
+        _symbol_haskey(definitions, lhs) && push!(repeated, lhs)
         definitions[lhs] = _indexed_source(ex.args[2], recipes)
         statements[lhs] = ex
     end

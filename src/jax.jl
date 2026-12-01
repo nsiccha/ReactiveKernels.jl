@@ -399,8 +399,17 @@ end
 # reading its padding as entries gives a wrong value.
 function _jax_padded_reduced(ctx, f, v::_PyVal, neutral::AbstractString)
     isempty(v.extent) && return v.code
-    (_jax_vector_like(v.T) || !_jax_is_array(v.T)) &&
+    if _jax_vector_like(v.T) || !_jax_is_array(v.T)
+        # A `:chains` cell's row can be a lazy `_RKChainRow` (an elementwise
+        # map of one, `sum(abs2, r .- m)`), which `jnp.where` does not take:
+        # read it into array storage first.
+        if ctx.host === nothing && ctx.mod.layout === :chains
+            _jax_helper!(ctx, "_RKChainRows", _JAX_CHAIN_ROWS)
+            v = _jax_bind!(ctx, :row, _PyVal("_rk_vcat_tail(" * v.code * ")", v.T, v.static,
+                v.extent, v.limit, v.padded, v.origin, v.field_extents))
+        end
         return "jnp.where(" * _jax_mask(v) * ", " * v.code * ", " * neutral * ")"
+    end
     _jax_padded_axes(v) == 0 && _jax_error("`", f, "` of a padded `", v.T,
         "` whose padded axes are not known", _jax_where(ctx))
     x = _jax_bind!(ctx, :padded, v)
@@ -517,6 +526,9 @@ mutable struct _JaxScope
     # Cell inputs that a guarded scalar expression may read before its branch.
     scalar_parameters::Union{Nothing,Set{Symbol}}
     conditional_arm::Bool
+    # The authored argument checks this scope has emitted, with the position
+    # and text of their lines (`_jax_check_once!`).
+    checked::Dict{String,Tuple{Int,Vector{String}}}
 end
 _JaxScope(parent::Union{Nothing,_JaxScope} = nothing; same_step::Bool = false) =
     _JaxScope(String[], 1, parent === nothing ? Set{String}() : copy(parent.used),
@@ -530,7 +542,8 @@ _JaxScope(parent::Union{Nothing,_JaxScope} = nothing; same_step::Bool = false) =
               Set{Symbol}(), Dict{ValueId,_JaxPlateCell}(),
               same_step ? parent.scan_reads : Dict{String,_JaxPlateCell}(),
               "", Tuple{String,String}[],
-              same_step ? parent.scan_rows : nothing, nothing, nothing, nothing, nothing, false)
+              same_step ? parent.scan_rows : nothing, nothing, nothing, nothing, nothing, false,
+              Dict{String,Tuple{Int,Vector{String}}}())
 # The `flat_positions` entry of the lengths of cells that each fill their stored
 # rows: a plate's cells returning vectors whose length the cell's own expression
 # fixes (`vcat(a, b)` of scalars), or matrices of a fixed shape. Every stored
@@ -616,13 +629,9 @@ _jax_emit!(ctx::_JaxContext, line::AbstractString) =
     push!(ctx.scope.lines, "    "^ctx.scope.indent * line)
 
 # A fresh Python identifier derived from `hint`.
-# A generated name without the counters that differ between builds of one
-# program: a gensym's `#<n>` and a value id's long numeric suffix
-# (`scale_binding_641723669287000073`). Names then follow the program's
-# structure alone, so one declaration emits one module text, and the
-# numbering of repeated names (`cell_2`) follows the emission order.
-_jax_stable_name(hint) =
-    replace(replace(String(Symbol(hint)), r"#\d+" => ""), r"_\d{6,}(?=_|$)" => "")
+# Names follow the program's structure alone (`_stable_generated_name`), so one
+# declaration emits one module text.
+_jax_stable_name(hint) = _stable_generated_name(hint)
 
 # A generated module-level helper's name: an identifier with one leading
 # underscore, so the module's public names are its documented functions
@@ -1368,6 +1377,15 @@ function _jax_record_axis(v::_PyVal)
     _PyVal(code, Array{Float64,ndims(v.T)}, false, v.origin.axis_extent, "", v.origin.padded_axes)
 end
 
+# `[a; b]` and `[a b]` are Julia's `vcat(a, b)` and `hcat(a, b)`; a literal
+# with rows (`[a b; c d]`, `hvcat`) is not translated.
+_jax_expr(ctx::_JaxContext, ::Val{:vcat}, ex) = _jax_concatenation_literal(ctx, vcat, ex)
+_jax_expr(ctx::_JaxContext, ::Val{:hcat}, ex) = _jax_concatenation_literal(ctx, hcat, ex)
+function _jax_concatenation_literal(ctx::_JaxContext, f, ex)
+    any(a -> Meta.isexpr(a, :row), ex.args) &&
+        _jax_error("the construct `hvcat` (`", ex, "`) has no JAX translation yet", _jax_where(ctx))
+    _jax_call(ctx, f, _PyVal[_jax_expr(ctx, a) for a in ex.args])
+end
 _jax_expr(ctx::_JaxContext, ::Val{:vect}, ex) =
     _jax_function_call(ctx, Base.vect, _PyVal[_jax_expr(ctx, a) for a in ex.args])
 function _jax_function_call(ctx::_JaxContext, ::typeof(Base.vect), values::Vector{_PyVal})
@@ -1587,22 +1605,39 @@ function _jax_index(ctx::_JaxContext, x::_PyVal, indices; target::Bool = false)
     end
     E = eltype(x.T)
     T = kept == 0 ? E : Array{E,kept}
+    if !_jax_numpy_placement(parts, values, keeps_dims)
+        # NumPy places these indices' axes otherwise than Julia does: index
+        # each axis on its own, as Julia's result has them.
+        isempty(x.extent) && !_jax_ragged(x.T) &&
+            all(v -> v === nothing || isempty(v.extent), values) ||
+            _jax_error("several index arrays, or an index array apart from an integer ",
+                       "index, into a padded or ragged array", _jax_where(ctx))
+        parts = _jax_orthogonal_parts(ctx, x, parts, values, keeps_dims)
+    end
     if ctx.host === nothing && ctx.mod.layout === :chains && !target && length(values) == 1 &&
        x.T <: AbstractVector{<:Number}
         i = only(values)
-        if i !== nothing && i.T <: AbstractVector{<:Integer} && !_jax_logical(i.T) &&
+        if i !== nothing && i.T <: AbstractArray{<:Integer} && !_jax_logical(i.T) &&
            (!isempty(i.extent) || !isempty(x.extent))
+            # A higher-rank index reads as its column-major vector, reshaped.
+            shape = ndims(i.T) > 1 ? _py_atom(i.code) * ".shape" : ""
+            isempty(shape) ||
+                (i = _PyVal("jnp.ravel(" * i.code * ", order=\"F\")", Vector{eltype(i.T)}, i.static))
             _jax_helper!(ctx, "_RKChainRows", _JAX_CHAIN_ROWS)
             row_length = isempty(x.extent) ? _py_atom(x.code) * ".shape[0]" : x.extent
             nindices = isempty(i.extent) ? _py_atom(i.code) * ".shape[0]" : i.extent
             valid = "_rk_valid_indices(" * join((i.code, nindices, row_length), ", ") * ")"
             _jax_prefix_index_guard!(ctx, x, i) ||
                 _jax_masked_check(ctx, _PyVal(valid, Bool), repr("BoundsError: index outside subject row"))
-            return _PyVal("_rk_row_gather(" * join((x.code, i.code, row_length), ", ") * ")", T, false, i.extent)
+            gather = "_rk_row_gather(" * join((x.code, i.code, row_length), ", ") * ")"
+            isempty(shape) && return _PyVal(gather, T, false, i.extent)
+            return _PyVal("jnp.reshape(" * gather * ", " * shape * ", order=\"F\")", T)
         end
     end
     if _jax_ragged(x.T) && !_jax_outer_rows(x)
         isempty(x.extent) && _jax_error("a ragged array without its lengths", _jax_where(ctx))
+        all(v -> v === nothing || _jax_rank(v.T) <= 1, values) ||
+            _jax_error("an index array of rank 2 or more into a ragged array", _jax_where(ctx))
         return _jax_ragged_index(ctx, x, parts, T, values, kept; target)
     end
     if !isempty(x.extent) && kept > 0
@@ -1792,8 +1827,63 @@ function _jax_whole_padded_slice(x::_PyVal, parts, keeps)
     result
 end
 
-# One index position: the Python index text, whether it keeps a dimension,
-# and the index's value (`nothing` for a literal colon or a written range).
+# Julia indexes each axis on its own: the result has the axes of each
+# non-scalar index in order, and an integer index drops its axis. NumPy pairs
+# its advanced indices (index arrays, and integers beside one) by broadcasting
+# them, and puts their axes first when a slice separates them. So `A[I, J]`
+# and `A[1, :, I]` read otherwise there; one index array whose integer
+# indices are its neighbours, or that no slice precedes, reads as Julia's.
+# The kind of an index part: `:scalar`, `:slice` (a Python slice, which NumPy
+# applies to its axis alone) or `:array`.
+function _jax_part_kind(part::AbstractString, value, keeps::Int)
+    keeps == 0 && return :scalar
+    (value === nothing || value.T === Colon || !_jax_is_array(value.T) ||
+     _py_top_level_colon(part)) && return :slice
+    :array
+end
+function _py_top_level_colon(code::AbstractString)
+    depth = 0
+    for c in code
+        c in "([{" && (depth += 1)
+        c in ")]}" && (depth -= 1)
+        c == ':' && depth == 0 && return true
+    end
+    false
+end
+function _jax_numpy_placement(parts, values, keeps)
+    kinds = map(_jax_part_kind, parts, values, keeps)
+    arrays = findall(==(:array), kinds)
+    isempty(arrays) && return true
+    length(arrays) == 1 || return false
+    advanced = findall(!=(:slice), kinds)
+    last(advanced) - first(advanced) + 1 == length(advanced) ||
+        !any(==(:slice), kinds[1:only(arrays)-1])
+end
+# Index parts that read each axis on its own: every non-scalar part becomes
+# an array of positions whose axes are where Julia's result has them, with
+# unit axes elsewhere, so the parts broadcast to Julia's result shape (in a
+# read and in a write through `.at[...]` alike).
+function _jax_orthogonal_parts(ctx::_JaxContext, x::_PyVal, parts, values, keeps)
+    np = ctx.host === nothing ? "jnp" : "np"
+    rank, offset = sum(keeps), 0
+    map(enumerate(parts)) do (d, part)
+        r = keeps[d]
+        r == 0 && return part
+        index = if _jax_part_kind(part, values[d], r) === :slice
+            np * ".arange(" * _jax_dim_code(ctx, x, d) * ")" * (part == ":" ? "" : "[" * part * "]")
+        else
+            part
+        end
+        axes = [0:offset-1; offset+r:rank-1]
+        offset += r
+        isempty(axes) && return index
+        np * ".expand_dims(" * index * ", (" * join(axes, ", ") * (length(axes) == 1 ? ",))" : "))")
+    end
+end
+
+# One index position: the Python index text, how many dimensions it keeps (an
+# index array keeps its own), and the index's value (`nothing` for a literal
+# colon or a written range).
 function _jax_index_part(ctx::_JaxContext, x::_PyVal, dim::Int, index; target::Bool = false)
     index === :(:) && return (":", 1, nothing)
     index == :(Colon()) && return (":", 1, nothing)
@@ -1850,9 +1940,14 @@ function _jax_index_part(ctx::_JaxContext, x::_PyVal, dim::Int, index; target::B
         return (ctx.host === nothing ? _jax_minus_one(i) : _host_position(ctx, i), 0, i)
     end
     if _jax_is_array(i.T) && eltype(i.T) <: Integer
-        ndims(i.T) == 1 || _jax_error("a gather by a rank-", ndims(i.T), " index array",
-                                      _jax_where(ctx))
-        return (ctx.host === nothing ? _py_infix("-", [i.code, "1"]) : _host_position(ctx, i), 1, i)
+        # An index array keeps its axes, as Julia's `V[I]` has `I`'s shape.
+        # `_jax_index` places them among the other indices' (`_jax_orthogonal_parts`).
+        # Padding marks the valid entries of a vector only.
+        r = ndims(i.T)
+        r >= 1 || _jax_error("a gather by a rank-0 index array", _jax_where(ctx))
+        r == 1 || isempty(i.extent) ||
+            _jax_error("a gather by a padded rank-", r, " index array", _jax_where(ctx))
+        return (ctx.host === nothing ? _py_infix("-", [i.code, "1"]) : _host_position(ctx, i), r, i)
     end
     if i.T isa Type && i.T <: AbstractUnitRange
         m = match(r"^jnp\.arange\((.*), (.*)\)$", i.code)
@@ -3683,7 +3778,7 @@ _jax_exception_message(e::_PyVal) =
 # JAX evaluates both arms of a vmapped condition, and a padded loop's padded
 # steps, so an unmasked check would fail for lanes that never take it.
 const _JAX_CHECK = """
-def _rk_check(valid, message):
+def _rk_check(valid: ArrayLike, message: str) -> None:
     # ReactiveKernels._runtime_check: raises when the program runs on values
     # that fail the check.
     def check(v):
@@ -3749,7 +3844,9 @@ function _jax_authored_argument(ctx, T, x::_PyVal; boundary = false)
         " depends on branch types ", alternatives, " erased by JAX promotion", _jax_where(ctx))
     message = repr("authored argument requires " * string(T))
     if S isa Type && typeintersect(S, T) === Union{}
-        _jax_call(ctx, _runtime_check, [_jax_literal(false), _PyVal(message, MethodError)])
+        _jax_check_once!(ctx, "False", message) do
+            _jax_call(ctx, _runtime_check, [_jax_literal(false), _PyVal(message, MethodError)])
+        end
         return _PyVal("None", Nothing, true)
     end
     T === Any && return _PyVal("None", Nothing, true)
@@ -3764,7 +3861,12 @@ function _jax_authored_argument(ctx, T, x::_PyVal; boundary = false)
         E = eltype(E)
     end
     api = ctx.host === nothing ? "jnp" : "np"
-    a = api * ".asarray(" * x.code * ")"
+    # A static scalar of a function may be a prepared `StaticInt`, an `int`
+    # that converts to the default integer: one of a `Bool` or a sized integer
+    # is read at the dtype it records. A host value is a raw input.
+    code = ctx.host === nothing && R == 0 && x.static && _jax_static_declared(E) ?
+        _jax_helper!(ctx, "_rk_static_array", _JAX_STATIC_ARRAY) * "(" * x.code * ")" : x.code
+    a = api * ".asarray(" * code * ")"
     dtype = _jax_authored_dtype_test(a * ".dtype", E)
     # Records and categorical objects keep their existing typed target ABI.
     # Their Julia storage identity cannot be recovered from that encoding.
@@ -3791,8 +3893,33 @@ function _jax_authored_argument(ctx, T, x::_PyVal; boundary = false)
         valid = _py_conditional("len(" * _py_atom(x.code) * ".shape) == " * string(R) *
             " and (" * row_dtype * ")", "isinstance(" * x.code * ", _RKChainRow)", valid)
     end
-    _jax_call(ctx, _runtime_check, [_PyVal(valid, Bool, true), _PyVal(message, MethodError)])
+    _jax_check_once!(ctx, valid, message) do
+        _jax_call(ctx, _runtime_check, [_PyVal(valid, Bool, true), _PyVal(message, MethodError)])
+    end
     _PyVal("None", Nothing, true)
+end
+# Emit a check with `emit` unless the current scope already holds the same
+# check under the same data-dependent guards. An inlined call checks its
+# arguments before each recipe of its body, and every plan that reads an
+# argument checks it: in one scope the first check holds for the rest. A
+# nested scope checks again, as a check inside a lazy arm does not run for
+# the code after it. The earlier check counts only while its lines are still
+# where it emitted them: a rolled back, captured or re-indented emission
+# (`_host_capture`, `_jax_unless_proven!`) is emitted again.
+function _jax_check_once!(emit, ctx::_JaxContext, valid::AbstractString, message::AbstractString)
+    key = join((last(g) for g in _JAX_GUARDS), " & ") * "\n" * valid * "\n" * message
+    scope = ctx.scope
+    lines = scope.lines
+    seen = get(scope.checked, key, nothing)
+    if seen !== nothing
+        from, text = seen
+        to = from + length(text) - 1
+        to <= length(lines) && view(lines, from:to) == text && return nothing
+    end
+    from = length(lines) + 1
+    emit()
+    scope.checked[key] = (from, lines[from:end])
+    nothing
 end
 _jax_call_positional(ctx::_JaxContext, ::_AuthoredInputCheck{T}, args::Vector{_PyVal}) where {T} =
     _jax_authored_argument(ctx, T, only(args))
@@ -3898,7 +4025,7 @@ def _rk_reject(valid, message):
 # solve's state (a solve continuing from it) then neither raises nor hides the
 # failure.
 const _JAX_CHECK_CHECKIFIED = """
-def _rk_check(valid, message):
+def _rk_check(valid: ArrayLike, message: str) -> None:
     # ReactiveKernels._runtime_check: raises when the program runs on values
     # that fail the check, unless a numerical failure came first.
     checkify.check(valid, _rk_checkify_message(message))
@@ -4354,6 +4481,8 @@ function _jax_call_keywords(ctx::_JaxContext,
     names = first.(kw)
     if names == [:dims]
         x, d = only(args), last(only(kw))
+        # A transposed vector reduces as the matrix of one row it is.
+        _jax_adjoint_vector(x.T) && (x = _jax_row_matrix(x))
         _jax_is_array(x.T) && _jax_known(ctx, d) && d.T isa Type && d.T <: Integer &&
             (isempty(x.extent) || _jax_padded_dims_reducible(ctx, x, d)) ||
             _jax_error("`", f, "` over `dims` of a `", x.T, "`", _jax_where(ctx))
@@ -4403,6 +4532,7 @@ function _jax_call_keywords(ctx::_JaxContext, ::typeof(dropdims), args::Vector{_
     length(kw) == 1 && first(only(kw)) === :dims ||
         _jax_error("`dropdims` without one `dims` keyword", _jax_where(ctx))
     d = last(only(kw))
+    _jax_adjoint_vector(x.T) && (x = _jax_row_matrix(x))
     _jax_is_array(x.T) && isempty(x.extent) && !_jax_ragged(x.T) && _jax_known(ctx, d) &&
         d.T isa Type && d.T <: Integer ||
         _jax_error("`dropdims` over `dims` of a `", x.T, "`", _jax_where(ctx))
@@ -4422,6 +4552,15 @@ function _jax_call_keywords(ctx::_JaxContext, ::typeof(cumsum), args::Vector{_Py
         d.T isa Type && d.T <: Integer ||
         _jax_error("`cumsum` over `dims` of a `", x.T, "`", _jax_where(ctx))
     np = ctx.host === nothing ? "jnp." : "np."
+    if _jax_adjoint_vector(x.T)
+        # Julia keeps a transposed vector transposed: along its row
+        # (`dims = 2`) the running sum of its entries, along any other axis,
+        # of length one, the entries themselves.
+        occursin(r"^[0-9]+$", d.code) ||
+            _jax_error("`cumsum` of a transposed vector over a computed `dims`", _jax_where(ctx))
+        d.code == "2" || return _PyVal(x.code, x.T, x.static)
+        return _PyVal(np * "cumsum(" * x.code * ")", x.T)
+    end
     _PyVal(np * "cumsum(" * x.code * ", axis=" * _py_infix("-", [d.code, "1"]) * ")", x.T)
 end
 
@@ -4435,6 +4574,7 @@ function _jax_call_keywords(ctx::_JaxContext, ::typeof(diff), args::Vector{_PyVa
     x, d = only(args), last(only(kw))
     _jax_known(ctx, d) && d.T isa Type && d.T <: Integer && occursin(r"^[0-9]+$", d.code) ||
         _jax_error("`diff` over a computed `dims`", _jax_where(ctx))
+    _jax_adjoint_vector(x.T) && (x = _jax_row_matrix(x))
     _jax_rank(x.T) == 1 && d.code == "1" && return _jax_function_call(ctx, diff, [x])
     _jax_is_array(x.T) && isempty(x.extent) && !_jax_ragged(x.T) ||
         _jax_error("`diff` over `dims` of a `", x.T, "`", _jax_where(ctx))
@@ -4892,7 +5032,11 @@ function _jax_real_sqrt(ctx::_JaxContext, x::_PyVal)
                                                Bool, x.static),
             _PyVal(repr("DomainError: sqrt of a negative real value"), DomainError)])
     end
-    _jax_result(sqrt, [x], "jnp.sqrt(" * x.code * ")")
+    code = "jnp.sqrt(" * x.code * ")"
+    # A broadcast hands its whole operand (`sqrt.(g.scale)`): the result is
+    # the array of its entries' square roots, not Julia's `sqrt` of an array.
+    _jax_is_array(x.T) || return _jax_result(sqrt, [x], code)
+    _jax_typed_result(Array{_jax_return_type(sqrt, Any[eltype(x.T)]),ndims(x.T)}, [x], code)
 end
 function _jax_elementwise_call(ctx::_JaxContext, ::typeof(sqrt), args::Vector{_PyVal})
     length(args) == 1 || return nothing
@@ -5303,6 +5447,11 @@ function _jax_function_call(ctx::_JaxContext, ::typeof(*), args::Vector{_PyVal})
             return _PyVal(v.code, v.T, v.static, v.extent, v.limit, _jax_padded_union(args))
         end
         (!isempty(a.extent) || !isempty(b.extent)) && return _jax_padded_matmul(ctx, args)
+        # Julia's vector times a matrix (of one row) is the vector as a
+        # one-column matrix times it, the outer product; NumPy's `@` would
+        # contract the vector instead.
+        ndims(a.T) == 1 && ndims(b.T) == 2 &&
+            return _jax_result(*, args, _py_infix("@", [_py_atom(a.code) * "[:, None]", b.code]))
         return _jax_result(*, args, _py_infix("@", [a.code, b.code]))
     end
     _jax_elementwise_result(*, args, _py_infix("*", [a.code, b.code]))
@@ -6493,6 +6642,8 @@ function _jax_function_call(ctx::_JaxContext, ::typeof(vcat), args::Vector{_PyVa
     args = _jax_row_matrices(args)
     parts = String[_jax_is_array(a.T) ? a.code : "jnp.atleast_1d(" * a.code * ")" for a in args]
     padded = findall(a -> !isempty(a.extent), args)
+    # The rows of ragged collections are a ragged collection.
+    _jax_vcat_of_rows(ctx, args) && return _jax_vcat_rows(ctx, args)
     # A padded vector last (a scan's steps after its seeds): the result's
     # length is the entries before it plus its own; padding elsewhere would
     # sit between valid entries.
@@ -6513,6 +6664,86 @@ function _jax_function_call(ctx::_JaxContext, ::typeof(vcat), args::Vector{_PyVa
         _jax_record_prefix!(ctx.scope, extent, length(before), tail)
     end
     _PyVal(v.code, v.T, v.static, extent)
+end
+# `vcat` of vectors of vectors: the rows of each argument in turn, Julia's
+# `vcat` of collections (`vcat(vcat.(x), rows)`, single-entry rows beside
+# longer ones; `vcat(rows, more)`). Under JAX a vector of vectors is stored as
+# a matrix, one padded row per vector, with the rows' lengths as its `extent`
+# when they differ (a ragged input, `pad_ragged`), and without when every row
+# fills it (`vcat.(x)`, of width one); a `plate_layout = :chains` module packs
+# prepared rows of different lengths one after another instead, read back here
+# as padded rows. The parts are widened to the widest one, each row repeating
+# its last entry as padding does, then stacked, and their lengths joined: a
+# part without lengths contributes its width for each row. Joining rows that
+# all fill their storage keeps the stacked matrix (`jnp.concatenate`, as for
+# vectors), so no lengths appear where none were: such parts need one width.
+# On the host a vector of vectors is a list of arrays, joined as lists.
+_jax_vcat_of_rows(ctx::_JaxContext, args::Vector{_PyVal}) =
+    any(a -> _jax_ragged(a.T) && (ctx.host !== nothing || !isempty(a.extent)), args)
+const _JAX_VCAT_ROWS = """
+def _rk_vcat_rows(parts, lengths, dtype):
+    # Collections of rows, each stored as a matrix of padded rows with the rows'
+    # lengths (`None`: every row fills its matrix), joined into one: narrower
+    # matrices are widened to the widest, each row repeating its last entry
+    # (an empty row zeros), and the lengths are joined in the same order.
+    parts = [_rk_rows_matrix(part, n, dtype) for part, n in zip(parts, lengths)]
+    width = max([1] + [part.shape[1] for part in parts])
+    rows, counts = [], []
+    for part, n in zip(parts, lengths):
+        n = jnp.full((part.shape[0],), part.shape[1]) if n is None else jnp.asarray(n)
+        if part.shape[1] == 0:
+            part = jnp.zeros((part.shape[0], width), dtype=dtype)
+        elif part.shape[1] < width:
+            last = jnp.maximum(n - 1, 0)[:, None]
+            part = jnp.take_along_axis(part, jnp.minimum(jnp.arange(width)[None, :], last), axis=1)
+        rows.append(part)
+        counts.append(n)
+    return jnp.concatenate(rows), jnp.concatenate(counts)
+
+def _rk_rows_matrix(part, n, dtype):
+    # Rows a `plate_layout="chains"` module packs one after another (their
+    # `values` and row `offsets`), as a matrix of padded rows at the longest
+    # length; any other part is already one.
+    if not hasattr(part, "offsets"):
+        return jnp.asarray(part, dtype=dtype)
+    offsets = jnp.asarray(part.offsets)
+    values = jnp.asarray(part.values, dtype=dtype)
+    width = max(part.max_length, 1)
+    if values.shape[0] == 0:
+        return jnp.zeros((offsets.shape[0] - 1, width), dtype=dtype)
+    n = offsets[1:] - offsets[:-1] if n is None else jnp.asarray(n)
+    at = jnp.minimum(jnp.arange(width)[None, :], jnp.maximum(n - 1, 0)[:, None])
+    read = values[jnp.minimum(offsets[:-1, None] + at, values.shape[0] - 1)]
+    return jnp.where(n[:, None] > 0, read, jnp.zeros((), dtype=dtype))
+"""
+function _jax_vcat_rows(ctx::_JaxContext, args::Vector{_PyVal})
+    T = _jax_return_type(vcat, Any[a.T for a in args])
+    T isa Type && T <: AbstractVector && eltype(T) isa Type &&
+        eltype(T) <: AbstractVector && eltype(eltype(T)) <: Number ||
+        _jax_error("`vcat` of a vector of vectors with values that are not vectors of ",
+                   "numbers (a `", T, "`; give each value its own one-entry vector, `vcat.(x)`)",
+                   _jax_where(ctx))
+    for a in args
+        a.T isa Type && a.T <: AbstractVector && eltype(a.T) isa Type &&
+            eltype(a.T) <: AbstractVector ||
+            _jax_error("`vcat` of a `", a.T, "` beside vectors of vectors", _jax_where(ctx))
+        _jax_group_rows(a) && _jax_error("`vcat` of the rows of a group in a plate cell ",
+            "(their number is padded, so padding would sit between valid rows)", _jax_where(ctx))
+    end
+    E = eltype(eltype(T))
+    if ctx.host !== nothing
+        parts = [isempty(a.extent) ? a.code : "[r[:n] for r, n in zip(" * a.code * ", " *
+                 a.extent * ")]" for a in args]
+        return _PyVal("[np.asarray(r, dtype=" * _host_dtype(E) * ") for part in (" *
+                      join(parts, ", ") * ",) for r in part]", T, all(a -> a.static, args))
+    end
+    helper = _jax_helper!(ctx, "_rk_vcat_rows", _JAX_VCAT_ROWS)
+    rows, lengths = _jax_fresh(ctx, :rows), _jax_fresh(ctx, :row_lengths)
+    _jax_emit!(ctx, rows * ", " * lengths * " = " * helper * "((" *
+        join((a.code for a in args), ", ") * ",), (" *
+        join((isempty(a.extent) ? "None" : a.extent for a in args), ", ") * ",), " *
+        _jax_dtype(E) * ")")
+    _PyVal(rows, T, false, lengths)
 end
 # `reduce(vcat, cells)`: the cells' entries in order. On the host, a list of
 # arrays concatenated; under JAX an equal-length vector of vectors is a matrix,
@@ -7340,11 +7571,21 @@ function _jax_broadcast_body(ctx::_JaxContext, f, args::Vector{_PyVal}, meta)
             ctx.scope = outer
             empty!(ctx.locals); merge!(ctx.locals, saved)
         end
+        # A number per row (`sum.(rows)`), or an array without padding, fills
+        # its entry of the result: the results have no lengths, since the rows
+        # are not padded along their own axis. An array of the row's length
+        # keeps the rows' lengths; a vector of another padded length
+        # (`row[2:end]`) returns that length beside it, one per row.
+        padded = _jax_is_array(v.T) && !isempty(v.extent)
+        own = padded && v.extent != n && v.T <: AbstractVector{<:Number}
         push!(outer.lines, "    "^outer.indent * "def " * fname * "(" * row * ", " * n * "):")
         append!(outer.lines, inner.lines)
-        push!(outer.lines, "    "^inner.indent * "return " * v.code)
-        return _PyVal(_jax_mapper(ctx) * "(" * fname * ")(" * x.code * ", " * x.extent * ")", Vector{v.T},
-                      false, x.extent)
+        push!(outer.lines, "    "^inner.indent * "return " * v.code * (own ? ", " * v.extent : ""))
+        mapped = _jax_mapper(ctx) * "(" * fname * ")(" * x.code * ", " * x.extent * ")"
+        own || return _PyVal(mapped, Vector{v.T}, false, padded ? x.extent : "")
+        values, lengths = _jax_fresh(ctx, :rows), _jax_fresh(ctx, :row_lengths)
+        _jax_emit!(ctx, values * ", " * lengths * " = " * mapped)
+        return _PyVal(values, Vector{v.T}, false, lengths)
     end
     # Any other scalar function: a module-level function translated once over
     # scalar arguments, vectorized over the operands.
@@ -8844,7 +9085,11 @@ end
 # A global read in lowered code: callables pass as themselves, data as values.
 _jax_global_value(ctx::_JaxContext, x, hint) = x isa Union{Function,Type,PreparedKernel,Module} ?
     _PyVal("<callable>", _JaxCallable{typeof(x)}(x)) : _jax_value(ctx, x, hint)
+# A function passed as a value carries its singleton in its type
+# (`_jax_value`), and lowered code may call it: `literal_pow(f, x, Val(p))` is
+# `f(x, p)` for an exponent without its own method, such as `10^4`.
 _jax_callable(v::_PyVal) = v.T isa _JaxCallable ? v.T.f :
+    v.T isa DataType && v.T <: Function && Base.issingletontype(v.T) ? v.T.instance :
     _jax_error("`", v.code, "` is called but is not a callable")
 
 # The calls Julia's lowering writes for ordinary syntax: dotted calls, literal
@@ -9049,6 +9294,13 @@ function _jax_call_positional(ctx::_JaxContext, ::typeof(Core.apply_type), args:
     T = Core.apply_type(map(a -> _jax_static_parameter(ctx, a), args)...)
     _PyVal("<type>", _JaxCallable(T))
 end
+# `x isa AbstractVector{<:Real}` lowers to `TypeVar(:T, Real)`, an
+# `apply_type` over it and a `UnionAll`: types built while emitting from
+# parameters known then, as `apply_type` builds one.
+_jax_call_positional(ctx::_JaxContext, ::Type{TypeVar}, args::Vector{_PyVal}) =
+    _PyVal("<type variable>", _JaxCallable(TypeVar(map(a -> _jax_static_parameter(ctx, a), args)...)))
+_jax_call_positional(ctx::_JaxContext, ::Type{UnionAll}, args::Vector{_PyVal}) =
+    _PyVal("<type>", _JaxCallable(UnionAll(map(a -> _jax_static_parameter(ctx, a), args)...)))
 # A type parameter known while emitting: a type, function or module, a symbol
 # (`Val{:name}`), a tuple of symbols (a keyword call's `NamedTuple{(:a, :b)}`)
 # or a Boolean/integer literal.
@@ -11615,9 +11867,13 @@ function _jax_function!(mod::_JaxModule, fname, p::Plan, types, w; reserve::Bool
             keyed ? names[k] : (push!(scope.used, names[k]); names[k])
         param = keyed ? _jax_param_name(scope.used, key; stable = false) : key
         push!(params, param); push!(inputs, key => T); push!(input_locals, param)
+        # A host input is a known value. A prepared integer is a `StaticInt`
+        # (`prepare_data`), an `int` under `jax.jit` too, so it is known while
+        # tracing (a shape test on it decides then).
+        static = host || names !== nothing && T isa Type && T <: Integer
         _jax_with_function_guard(scope, guard) do
             for declaration in _authored_boundary_declarations(p.graph, v)
-                _jax_authored_argument(ctx, declaration.type, _PyVal(param, T, host); boundary = true)
+                _jax_authored_argument(ctx, declaration.type, _PyVal(param, T, static); boundary = true)
             end
         end
         if host
@@ -11669,10 +11925,6 @@ function _jax_function!(mod::_JaxModule, fname, p::Plan, types, w; reserve::Bool
                 keyed && (scope.prepared_keys[extent] = extent_key)
             end
         end
-        # A prepared integer is a `StaticInt` (`prepare_data`), an `int` under
-        # `jax.jit` too, so it is known while tracing (a shape test on it
-        # decides then).
-        static = names !== nothing && T isa Type && T <: Integer
         # A prepared integer array: ranges over its entries have static
         # bounds that `prepare_data` computes (`_jax_trip_bound`).
         prepared = keyword_from !== nothing && k > keyword_from &&

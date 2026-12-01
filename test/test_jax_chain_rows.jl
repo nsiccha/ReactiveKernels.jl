@@ -146,6 +146,30 @@ end
     end
 end
 
+@kernel jax_mapped_row_reduction(m::Float64, b::Vector{Vector{Float64}}) = begin
+    lp = plate(b, Ref(m)) do r, ms
+        -0.5 * sum(abs2, r .- ms) - length(r)
+    end
+    total = sum(lp)
+    return total
+end
+
+# A reduction of an elementwise map of a row reads the lazy row the map makes
+# in a `:chains` cell (todo 1t6balu: `jnp.where` received an `_RKChainRow`).
+@testset "A masked reduction reads a mapped chain row" begin
+    have = (:m, :b)
+    src = jax_source(jax_mapped_row_reduction; have, want = :total, data = (:b,), plate_layout = :chains)
+    ref = prepare(jax_mapped_row_reduction; have, want = :total)
+    if rk_jax_available()
+        for b in ([[1.0, 2.0, 3.0], [4.0]], [[1.0, 2.0, 3.0], Float64[], [4.0]])
+            r = rk_jax_evaluate(src, "kernel", (0.3, b); prepare = true, grad = true)
+            @test r.value ≈ ref(0.3, b)
+            # d/dm of -0.5 * sum((r .- m).^2) is the sum of the residuals.
+            @test r.grad ≈ sum(sum(x .- 0.3; init = 0.0) for x in b)
+        end
+    end
+end
+
 @kernel function jax_subject_reads(a::Float64, events::Vector{Vector{Int}},
                                    visits::Vector{Vector{Int}})
     subjects = plate(events, visits, Ref(a)) do row, reads, scale

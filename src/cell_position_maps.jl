@@ -92,7 +92,7 @@ Base.hash(a::_PMValue, h::UInt) = hash(a.data, hash(a.kind, hash(:_PMValue, h)))
 
 # Iterator descriptors: `(:positions, j)`, `(:over, j)`, `(:enumerate, d)` and
 # `(:zip, ds)`. The sources are the arguments whose positions are iterated.
-_pm_sources(d) = d[1] in (:positions, :over) ? Int[d[2]] :
+_pm_sources(d) = _symbol_in(d[1], (:positions, :over)) ? Int[d[2]] :
     d[1] === :enumerate ? _pm_sources(d[2]) :
     unique!(reduce(vcat, map(_pm_sources, d[2]); init = Int[])::Vector{Int})
 _pm_element(d) = d[1] === :positions ? _PMValue(:pos) :

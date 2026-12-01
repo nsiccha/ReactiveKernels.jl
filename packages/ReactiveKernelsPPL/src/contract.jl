@@ -190,7 +190,7 @@ function _location_scale_law(ref::GlobalRef)
     law = getglobal(ref.mod, ref.name)
     applicable(ReactiveKernels.kernel_endpoint_names, law) || return nothing
     :logpdf in ReactiveKernels.kernel_endpoint_names(law) || return nothing
-    ports = Tuple(ReactiveKernels.kernel_spec(law).have_names)
+    ports = Tuple(ReactiveKernels.kernel_spec(law).have_names)::Tuple{Vararg{Symbol}}
     :location in ports && :scale in ports || return nothing
     # The plate calls logpdf with one observation. A factory still waiting
     # for a kernel (e.g. the standard law of location_scale) cannot do so.
@@ -703,7 +703,7 @@ const BoundOverride = Union{SupportOverride,
 
 _support_args(ov) = ov isa Tuple ? ov[2:end] : ()
 _has_interval_bounds(ov) = ov isa Tuple &&
-    ov[1] in (:truncated, :restricted, :restricted_half)
+    _symbol_in(ov[1], (:truncated, :restricted, :restricted_half))
 
 """
     SampledParameter(name, family, args, support_override, label)
@@ -1974,10 +1974,10 @@ function _uncached_axis_exempt_columns(plan::StructuralPlan)
     inputs, wholedefs = _bound_model_level_inputs(plan)
     # A derived response read only whole (a caller-owned law's observation)
     # carries no observation axis, exactly like the same value bound as data.
-    observed = intersect(Set{Symbol}(_derived_response_names(plan)), wholedefs)
+    observed = intersect(Set{Symbol}(_derived_response_names(plan)), wholedefs::Set{Symbol})
     modelvals = union(
         intersect(computed, Set{Symbol}(a.name for a in plan.assignments)),
-        intersect(computed, wholedefs), observed, inputs)
+        intersect(computed, wholedefs::Set{Symbol}), observed, inputs)
     union!(modelvals, (n for n in computed if plan.columns[n] isa Number))
     # The omitted data of an absent derived response: nothing reads it.
     union!(modelvals, (k for (k, v) in plan.columns if _is_absent_raw_source(plan, k, v)))
@@ -2103,10 +2103,10 @@ function _uncached_response_reads(plan::StructuralPlan, r,
     queue = collect(held(r isa LikelihoodSpec ? _observation_fields(r) : r))
     while !isempty(queue)
         s = pop!(queue)
-        s in seen && continue
+        _symbol_in(s, seen) && continue
         push!(seen, s)
-        s in perobs && push!(reads, s)
-        haskey(nodes, s) && !(s in stop) && append!(queue, held(nodes[s]))
+        _symbol_in(s, perobs) && push!(reads, s)
+        _symbol_haskey(nodes, s) && !(_symbol_in(s, stop)) && append!(queue, held(nodes[s]))
     end
     return reads
 end
@@ -2132,7 +2132,7 @@ function _structured_observation_axes(plan::StructuralPlan)
     modelvals, managed = _axis_exempt_columns(plan)
     # The vectors and matrices with an observation axis: once per structure
     # and column names and value types.
-    perobs = _structural(plan, (:observation_columns,); columns = :types) do
+    perobs = _structural_set(plan, (:observation_columns,); columns = :types) do
         mi_managed = _mi_managed_columns(plan)
         Set{Symbol}(k for (k, v) in plan.columns
             if k ∉ modelvals && k ∉ mi_managed &&
@@ -2161,7 +2161,7 @@ function _structured_observation_axes(plan::StructuralPlan)
     root(i) = link[i] == i ? i : (link[i] = root(link[i]))
     owner = Dict{Symbol,Int}()
     for (i, rd) in enumerate(reads), c in rd
-        link[root(i)] = root(get!(owner, c, i))
+        link[root(i)] = root(get!(owner, c::Symbol, i))
     end
     axisrows = Dict{Symbol,Int}()
     total = 0
@@ -2177,14 +2177,14 @@ function _structured_observation_axes(plan::StructuralPlan)
                 "observation statement reads beside it (one observation axis)")
         end
         for j in members, c in sort!(collect(reads[j]))
-            rows[c] == n || _fail(c, "column length $(rows[c]) ≠ the $n " *
+            rows[c::Symbol] == n || _fail(c, "column length $(rows[c::Symbol]) ≠ the $n " *
                 "rows of $resp, which an observation statement reads " *
                 "beside it (one observation axis)")
             axisrows[c] = n
         end
     end
     for c in sort!(collect(perobs))
-        haskey(axisrows, c) || _fail(c, "column $c has $(rows[c]) rows, " *
+        _symbol_haskey(axisrows, c) || _fail(c, "column $c has $(rows[c::Symbol]) rows, " *
             "but the responses observe $lens rows (several observation " *
             "axes) and no observation statement reads $c, so it has no axis")
     end
@@ -2243,8 +2243,8 @@ _response_range_indices(plan::StructuralPlan, r::LikelihoodSpec) =
 function _response_range_indices(columns::AbstractDict, r::LikelihoodSpec)
     _validate_response_range_expr(r)
     source = _response_range_source(r)
-    haskey(columns, source) || _fail(r.label, "response index source $source is not bound")
-    value = columns[source]
+    _symbol_haskey(columns, source) || _fail(r.label, "response index source $source is not bound")
+    value = columns[source::Symbol]
     value isa AbstractArray || _fail(r.label, "response index source $source must be an array")
     index = r.range.args[2]
     if index isa Expr && index.args[1] === :(:)
@@ -2369,8 +2369,8 @@ end
 
 const _SHAPE_READS = (:axes, :eachindex, :size, :length)
 _is_shape_read(ex) = Meta.isexpr(ex, :call) && !isempty(ex.args) &&
-    (ex.args[1] in _SHAPE_READS || (ex.args[1] isa GlobalRef &&
-        ex.args[1].mod === Base && ex.args[1].name in _SHAPE_READS))
+    (_symbol_in(ex.args[1], _SHAPE_READS) || (ex.args[1] isa GlobalRef &&
+        ex.args[1].mod === Base && _symbol_in(ex.args[1].name, _SHAPE_READS)))
 
 # A column read only through its own selections: no other plan value
 # names it. Shape reads (`axes(y, 1)` iterators, index sources) contribute
@@ -2574,7 +2574,7 @@ function _absent_derived_responses!(plan::StructuralPlan, columns::AbstractDict,
     omitted = Dict{Symbol,Vector{Symbol}}()
     for y in derived
         haskey(columns, y) && continue
-        sources = Symbol[s for s in orders[y] if s ∉ known && !haskey(columns, s) &&
+        sources = Symbol[s for s in orders[y] if !_symbol_in(s, known) && !_symbol_haskey(columns, s) &&
             Base.isidentifier(s) && !startswith(String(s), "_rkppl_")]
         isempty(sources) || (omitted[y] = sources)
     end
@@ -2803,18 +2803,18 @@ function _absent_cell_shapes(plan::StructuralPlan, columns, response::Symbol)
     operands = sort!([c for c in reads if c !== response &&
         _supplied(get(columns, c, nothing)) && _holds_arrays(get(columns, c, nothing))])
     isempty(operands) && return nothing
-    n = length(columns[first(operands)])
-    all(c -> length(columns[c]) == n, operands) || _fail(response, "the arrays " *
+    n = length(columns[first(operands)::Symbol])
+    all(c -> length(columns[c::Symbol]) == n, operands) || _fail(response, "the arrays " *
         "per index of $(join(operands, ", ")) have different counts, so the " *
         "absent response $response has no one number of cells")
     # With no cells, their array types still determine the broadcast rank.
     # Preserve it in the shape type rather than reading a nonexistent cell.
     if n == 0
-        N = maximum(c -> ndims(eltype(columns[c])), operands)
+        N = maximum(c -> ndims(eltype(columns[c::Symbol])), operands)
         return NTuple{N,Int}[]
     end
     return [map(length, foldl((s, c) -> Base.Broadcast.broadcast_shape(s,
-        axes(columns[c][i])), operands; init = ())) for i in 1:n]
+        axes(columns[c::Symbol][i])), operands; init = ())) for i in 1:n]
 end
 
 # Missing is a host-side representation. RK receives an owned concrete array
@@ -2948,7 +2948,7 @@ function _observation_axes(plan::StructuralPlan)
     isempty(resps) && return nothing
     reads = [_response_reads(plan, r, perobs) for r in plan.responses]
     designs = _observation_design_columns(plan)
-    colaxes = Dict(c => c in designs ? (axes(plan.columns[c], 1),) :
+    colaxes = Dict{Symbol,Tuple}(c => c in designs ? (axes(plan.columns[c], 1),) :
         axes(plan.columns[c]) for c in perobs)
     domains = Dict{Symbol,Tuple}()
     for (r, rd) in zip(plan.responses, reads)
@@ -3096,7 +3096,7 @@ function _observation_array_operand(plan, ex, seen = Set{Symbol}())
     ex isa Expr || return false
     if _is_dotted_call(ex)
         return any(x -> _observation_array_operand(plan, x, seen), ex.args[2].args)
-    elseif ex.head === :call && ex.args[1] in ELEMENTWISE_OPS
+    elseif ex.head === :call && _symbol_in(ex.args[1], ELEMENTWISE_OPS)
         return any(x -> _observation_array_operand(plan, x, seen), ex.args[2:end])
     end
     return false
@@ -3192,7 +3192,9 @@ end
 function _value_iterator_length(plan::StructuralPlan, label,
         iterator, active = Set{Symbol}(); required::Bool = true)
     source = iterator.args[2]
-    shape = _value_axes(plan, source, active; data_axes = true)
+    # The walk marks the names it is inside in a set of its own: `active`
+    # may be one a recorded data fact holds across bindings.
+    shape = _value_axes(plan, source, copy(active); data_axes = true)
     # A response cannot determine an unrelated value's extent. Resolve
     # data and declared axes without running sampled values; an opaque
     # live result whose shape is unavailable remains a capability gap.
@@ -3242,12 +3244,12 @@ function _uncached_label_only_columns(plan::StructuralPlan)
             if x.head === :call && !isempty(x.args)
                 fn = x.args[1]
                 if length(x.args) == 2 && x.args[2] isa Symbol &&
-                        (fn in (:levels, :unique, :_ppl_axis_values) ||
+                        (_symbol_in(fn, (:levels, :unique, :_ppl_axis_values)) ||
                          fn isa GlobalRef && isdefined(fn.mod, fn.name) &&
                             getfield(fn.mod, fn.name) in (Base.unique, DataAPI.levels))
                     push!(labels, x.args[2])
                     return nothing
-                elseif fn in (:_ppl_codes, :_ppl_axis_codes)
+                elseif _symbol_in(fn, (:_ppl_codes, :_ppl_axis_codes))
                     push!(labels, x.args[2])
                     fn === :_ppl_codes && push!(labels, x.args[3])
                     return nothing
@@ -3625,7 +3627,7 @@ end
 function _validate_vector_alias(d::VectorAssignmentSpec, plan, bound::Bool)
     d.expr isa Symbol || return nothing
     target = d.expr
-    any(s -> target in s.states, plan.scans) && return nothing
+    any(s -> _symbol_in(target, s.states), plan.scans) && return nothing
     _is_derived(plan, target) && return nothing
     target in _union_name_set(plan) && !_bind_checked_derived(plan, d.name) &&
         _fail(d.label, "alias target $target is a scalar name — aliases " *
@@ -3755,7 +3757,7 @@ function _collect_assignment_refs!(refs, ex, plan, label, bound::Bool)
         )
         fn isa Symbol && fn in ASSIGNMENT_FNS ||
             _fail(label, "function $fn not in the slice-1 assignment allowlist")
-        if fn in REDUCTION_FNS
+        if _symbol_in(fn, REDUCTION_FNS)
             length(ex.args) == 2 || _fail(
                 label,
                 "reduction $fn takes exactly one bare column or derived name",
@@ -4039,7 +4041,7 @@ function _collect_plate_column_refs!(refs, ex, plan, label, bound::Bool)
     for inp in ex.args[1].args[2:end]
         if Meta.isexpr(inp, :ref, 2) && inp.args[1] isa Expr &&
                 inp.args[1].head === :call &&
-                inp.args[1].args[1] in (:_ppl_codes, :_ppl_axis_codes)
+                _symbol_in(inp.args[1].args[1], (:_ppl_codes, :_ppl_axis_codes))
             _collect_opaque_refs!(refs, inp.args[2], plan, label, bound)
             inp = inp.args[1]
         end
@@ -4078,8 +4080,8 @@ function _collect_plate_column_refs!(refs, ex, plan, label, bound::Bool)
             end
         elseif inp isa Expr && inp.head === :call &&
                 ((length(inp.args) == 3 && inp.args[1] === :_ppl_codes) ||
-                 (length(inp.args) == 2 && inp.args[1] in
-                    (:_ppl_level_indices, :_ppl_level_values)))
+                 (length(inp.args) == 2 && _symbol_in(inp.args[1],
+                    (:_ppl_level_indices, :_ppl_level_values))))
             for c in inp.args[2:end]
                 c isa Symbol || _fail(label, "array plate column codes " *
                     "take data columns, got $(repr(c))")
@@ -4252,7 +4254,7 @@ function _collect_vector_dot!(refs, ex, plan, label, bound::Bool)
         end
         return nothing
     end
-    f in ELEMENTWISE_FNS || return _fail(
+    _symbol_in(f, ELEMENTWISE_FNS) || return _fail(
         label,
         "`$f.` is not in the slice-1 elementwise vocabulary — arbitrary " *
         "Julia functions are planned (no-@deffun-ceremony direction) but " *
@@ -4270,7 +4272,7 @@ end
 
 function _collect_vector_condition!(refs, ex, plan, label, bound::Bool)
     if ex isa Expr && ex.head === :call && !isempty(ex.args) &&
-            ex.args[1] in ELEMENTWISE_COMPARISONS
+            _symbol_in(ex.args[1], ELEMENTWISE_COMPARISONS)
         return _collect_vector_refs!(refs, ex, plan, label, bound)
     end
     ex isa Symbol || return _fail(label, "`ifelse` condition must be a " *
@@ -4305,7 +4307,7 @@ function _check_numeric_position!(args, plan, label, bound::Bool)
     for arg in args
         arg isa Symbol && haskey(plan.columns, arg) || continue
         _data_check(plan) do plan
-            col = plan.columns[arg]
+            col = plan.columns[arg::Symbol]
             _holds_arrays(col) && _fail(label, "column $arg holds one array per " *
                 "entry, which whole-column elementwise math cannot read. " *
                 _array_entry_lowering_hint(arg))
@@ -4360,7 +4362,7 @@ function _is_vector_valued(ex, plan::StructuralPlan)
             # column on its own.
             return true
         end
-        fn in REDUCTION_FNS && return false
+        _symbol_in(fn, REDUCTION_FNS) && return false
         fn isa Symbol && (fn in ELEMENTWISE_OPS || fn in ASSIGNMENT_FNS) &&
             return any(a -> _is_vector_valued(a, plan), ex.args[2:end])
         return false
@@ -4395,12 +4397,12 @@ function _is_matrix_value(ex, plan::StructuralPlan, active = Set{Symbol}())
     ex.head === :call && !isempty(ex.args) || return false
     fn = ex.args[1]
     fn === GlobalRef(Base, :hcat) && return length(ex.args) > 1
-    fn in (:+, :-, :*, :/, ELEMENTWISE_OPS...) || return false
+    _symbol_in(fn, (:+, :-, :*, :/, ELEMENTWISE_OPS...)) || return false
     return any(a -> _is_matrix_value(a, plan, active), ex.args[2:end])
 end
 
 _is_matrix_math(ex, plan) = ex isa Expr && ex.head === :call &&
-    !isempty(ex.args) && ex.args[1] in (:+, :-, :*, :/) &&
+    !isempty(ex.args) && _symbol_in(ex.args[1], (:+, :-, :*, :/)) &&
     any(a -> _is_matrix_value(a, plan), ex.args[2:end])
 
 # `A[:, j]`: every row of a per-observation value (a derived column such
@@ -4454,7 +4456,7 @@ function _validate_parameters(plan::StructuralPlan)
         )
         arity = observed_binomial ? 2 : SAMPLED_ARITY[p.family]
         expected_keys = ntuple(i -> Symbol(:arg, i), arity)
-        Tuple(keys(p.args)) == expected_keys || _fail(
+        Tuple(keys(p.args)) === expected_keys || _fail(
             p.label,
             "family $(p.family) takes positional keys $expected_keys, " *
             "got $(Tuple(keys(p.args)))",
@@ -4651,7 +4653,7 @@ function _validate_plate_parameters(plan::StructuralPlan)
             "($(join(sort!(collect(keys(SAMPLED_ARITY))), ", ")))")
         arity = SAMPLED_ARITY[p.family]
         expected_keys = ntuple(i -> Symbol(:arg, i), arity)
-        Tuple(keys(p.args)) == expected_keys || _fail(p.label,
+        Tuple(keys(p.args)) === expected_keys || _fail(p.label,
             "family $(p.family) takes positional keys $expected_keys, " *
             "got $(Tuple(keys(p.args)))")
         for (k, v) in pairs(p.args)
@@ -4776,7 +4778,7 @@ function _validate_vector_parameters(plan::StructuralPlan)
             "vector_normal, simplex_dirichlet, positive_exponential, " *
             "cholesky_corr_lkj)")
         expected = VECTOR_ARITY[p.family]
-        Tuple(keys(p.args)) == expected || _fail(p.label,
+        Tuple(keys(p.args)) === expected || _fail(p.label,
             "family $(p.family) takes positional keys $expected, got " *
             "$(Tuple(keys(p.args)))")
         if p.family === :simplex_dirichlet
@@ -5173,7 +5175,7 @@ end
 # `_validate_priors`, which expands the matrix.
 function _validate_matrix_term(t::TermSpec, pred::PredictorSpec, plan::StructuralPlan)
     o = t.options
-    Tuple(keys(o)) == (:matrix,) ||
+    Tuple(keys(o)) === (:matrix,) ||
         _fail(t.label, "matrix term options must be exactly " *
               "`(matrix,)`, got $(Tuple(keys(o)))")
     o.matrix isa Symbol ||
@@ -5196,7 +5198,7 @@ end
 
 function _validate_scan_term(t::TermSpec, pred::PredictorSpec, plan::StructuralPlan)
     o = t.options
-    Tuple(keys(o)) == (:scan_id, :coef) ||
+    Tuple(keys(o)) === (:scan_id, :coef) ||
         _fail(t.label, "scan summand options must be exactly " *
               "`(scan_id, coef)`, got $(Tuple(keys(o)))")
     o.scan_id isa Symbol ||
@@ -5211,11 +5213,11 @@ function _validate_scan_term(t::TermSpec, pred::PredictorSpec, plan::StructuralP
     t.addressee === t.label ||
         _fail(t.label, "scan summand addressee must be its own label " *
               "(self-addressed, no population prior), got $(t.addressee)")
-    any(s -> o.scan_id in s.states, plan.scans) ||
+    any(s -> _symbol_in(o.scan_id, s.states), plan.scans) ||
         _fail(t.label, "scan summand addresses unknown scan state " *
               ":$(o.scan_id) (no such `@scan` carried array)")
     o.coef === nothing && return nothing
-    o.coef in _union_name_set(plan) ||
+    _symbol_in(o.coef, _union_name_set(plan)) ||
         _fail(t.label, "scan summand coef :$(o.coef) must name a scalar " *
               "parameter or assignment")
     return nothing
@@ -5236,7 +5238,7 @@ const _COMPOSED_MORE_OPS = Tuple(op for op in ELEMENTWISE_OPS
 # function visible in the model module (a `GlobalRef` head after
 # resolution — functions as values: `hypot.(s1, mu .* s2)`).
 _composed_map_fn(f) = f isa GlobalRef || f === :ifelse ||
-    f in _COMPOSED_UNARY || f in ELEMENTWISE_FNS
+    _symbol_in(f, _COMPOSED_UNARY) || _symbol_in(f, ELEMENTWISE_FNS)
 # A data design-matrix product is affine in its coefficient vector, just
 # as its equivalent sum of intercept and continuous terms is.
 const _COMPOSED_AFFINE_KINDS =
@@ -5322,7 +5324,7 @@ end
 function _validate_composed_term(t::TermSpec, pred::PredictorSpec,
         plan::StructuralPlan)
     o = t.options
-    Tuple(keys(o)) == (:tree, :subs, :scalars) ||
+    Tuple(keys(o)) === (:tree, :subs, :scalars) ||
         _fail(t.label, "composed options must be exactly " *
               "`(tree, subs, scalars)`, got $(Tuple(keys(o)))")
     o.subs isa Vector{Symbol} && o.scalars isa Vector{Symbol} ||
@@ -5362,7 +5364,7 @@ function _validate_composed_term(t::TermSpec, pred::PredictorSpec,
     known = union(_union_names(plan), _array_names(plan),
         _vector_value_names(plan))
     for c in o.scalars
-        c in known ||
+        _symbol_in(c, known) ||
             _fail(t.label, "composed value leaf $c is neither a sampled " *
                   "parameter, a declared array nor an assignment")
     end
@@ -6885,19 +6887,26 @@ function _validate_cell_broadcast_data(plan::StructuralPlan, r::LikelihoodSpec)
         end
         current = _with(plan; columns = Dict{Symbol,ColumnData}(columns),
             responses = [checked], indexed_observations = setdiff(plan.indexed_observations, (r.response,)))
-        if r.response in plan.nested_broadcasts && _holds_arrays(columns[r.response])
-            _validate_cell_broadcast_data(current, checked)
-        else
-            _supplied(cell) && any(ismissing, cell) && _fail(r.label,
-                "missing entries inside the arrays of `$(r.response)` are not built yet; drop them from their array")
-            # Fixed actual argument values determine known broadcast axes.
-            # A raw dependency of a reduction is not itself an operand;
-            # unknown/query-dependent arguments keep their runtime checks.
-            domain = _cell_argument_domain(current, checked)
-            (_plain_gaussian_constructor(checked) || !any(isempty, domain)) &&
-                _validate_response_data(checked, current; cell = true)
-        end
+        # `current` is this index's alone (its `responses` and columns are
+        # new), so axes recorded for it would never be read again.
+        _without_data_facts(_validate_response_cell, plan, r, checked, current, cell)
     end
+    return nothing
+end
+
+# One index of a response holding arrays, on the plan narrowed to it.
+function _validate_response_cell(plan::StructuralPlan, r::LikelihoodSpec,
+        checked::LikelihoodSpec, current::StructuralPlan, cell)
+    r.response in plan.nested_broadcasts && _holds_arrays(current.columns[r.response]) &&
+        return _validate_cell_broadcast_data(current, checked)
+    _supplied(cell) && any(ismissing, cell) && _fail(r.label,
+        "missing entries inside the arrays of `$(r.response)` are not built yet; drop them from their array")
+    # Fixed actual argument values determine known broadcast axes.
+    # A raw dependency of a reduction is not itself an operand;
+    # unknown/query-dependent arguments keep their runtime checks.
+    domain = _cell_argument_domain(current, checked)
+    (_plain_gaussian_constructor(checked) || !any(isempty, domain)) &&
+        _validate_response_data(checked, current; cell = true)
     return nothing
 end
 
@@ -6984,7 +6993,7 @@ function _gaussian_argument_axes(plan, value::Symbol; cell::Bool)
             elseif term.kind === OffsetTerm
                 _gaussian_argument_axes(plan, only(term.columns); cell)
             elseif term.kind === ComposedTerm && !cell && isempty(term.options.subs)
-                _gaussian_expression_axes(plan, _composed_expr(plan, pred, term))
+                _gaussian_composition_axes(plan, pred, term)
             else
                 nothing
             end
@@ -6993,19 +7002,36 @@ function _gaussian_argument_axes(plan, value::Symbol; cell::Bool)
         end
         return domain
     end
-    _proven_scalar(plan, value) && return ()
+    # One read of the value's axes decides both a proven scalar
+    # (`_proven_scalar`) and an array's domain.
+    dims = _value_axes(plan, value; data_axes = true)
+    dims == Any[] && !_reads_rank0_data(plan, value) && return ()
     # An unmaterialized selected producer has its OUTER plate's axes in the
     # metadata. Those do not prove the shape of its current cell's result.
     cell && return nothing
-    return _gaussian_expression_axes(plan, value)
+    return _gaussian_dims_axes(dims)
 end
 _gaussian_argument_axes(plan, value; cell::Bool) = nothing
 
-function _gaussian_expression_axes(plan, ex)
-    dims = _value_axes(plan, ex; data_axes = true)
+_gaussian_expression_axes(plan, ex) =
+    _gaussian_dims_axes(_value_axes(plan, ex; data_axes = true))
+
+function _gaussian_dims_axes(dims)
     dims === nothing && return nothing
     all(d -> d isa Int, dims) || return nothing
     return Tuple(Base.OneTo(d) for d in dims)
+end
+
+# A composition's axes, once per structure and per value of the data facts
+# they follow from (`_data_facts`). Its rewritten expression is the first of
+# those facts: the rewrite reads which of its arguments this binding supplies.
+function _gaussian_composition_axes(plan::StructuralPlan, pred::PredictorSpec, term::TermSpec)
+    position = findfirst(t -> t === term, pred.terms)
+    return _data_facts(plan, (:gaussian_composition_axes, pred.name, position)) do
+        _gaussian_expression_axes(plan, _data_fact(plan, (:composed_expr, pred.name, position)) do plan
+            _composed_expr(plan, pred, term)
+        end)
+    end
 end
 
 function _cell_argument_domain(plan::StructuralPlan, r::LikelihoodSpec)
@@ -7897,7 +7923,7 @@ end
 function _split_data_definitions(plan::StructuralPlan, raw::Set{Symbol})
     split = _structural(plan, (:split_data_definitions, _names_id(plan, raw));
             columns = :none, fresh = false, same = _same_data_definition_split) do
-        definitions = Dict(d.name => d for d in _definitions(plan))
+        definitions = Dict{Symbol,Any}(d.name => d for d in _definitions(plan))
         dataonly = copy(raw)
         taken = union(raw, _all_names(plan))
         rewritten = Dict{Symbol,Any}()
@@ -7948,13 +7974,33 @@ function _plate_column_reads(ex)
     for st in body
         st isa LineNumberNode && continue
         if Meta.isexpr(st, :(=), 2) && st.args[1] isa Symbol
-            union!(reads, setdiff(_expr_value_symbols(st.args[2]), cell))
+            union!(reads, setdiff(_cell_statement_reads(st.args[2]), cell))
             push!(cell, st.args[1])
         else
-            union!(reads, setdiff(_expr_value_symbols(st), cell))
+            union!(reads, setdiff(_cell_statement_reads(st), cell))
         end
     end
     return reads
+end
+
+# The names a cell statement reads. A block a call takes in it (a `@scan`'s
+# step, `scan(…) do a_prev, k …`) binds its own formals and names: through it
+# the cell reads its call's arguments and its body's free names, as a plate
+# column's cell does.
+function _cell_statement_reads(st)
+    blocks = Expr[]
+    reads = _expr_value_symbols(_strip_do_blocks!(blocks, st))
+    foreach(b -> union!(reads, _plate_column_reads(b)), blocks)
+    reads
+end
+_strip_do_blocks!(blocks, ex) = ex
+function _strip_do_blocks!(blocks, ex::Expr)
+    if Meta.isexpr(ex, :do, 2) && Meta.isexpr(ex.args[1], :call) &&
+            Meta.isexpr(ex.args[2], :->) && !_is_plate_column_expr(ex)
+        push!(blocks, ex)
+        return nothing
+    end
+    Expr(ex.head, Any[_strip_do_blocks!(blocks, a) for a in ex.args]...)
 end
 
 # One lane value of a plate input at cell `k`: a `Ref` is shared by every cell.
@@ -7982,8 +8028,9 @@ function _eval_plate_cell(ex, cell, read, label)
     return _eval_value_expr(ex, read, label)
 end
 
-_contains_plate_column(ex) = ex isa Expr &&
-    (_is_plate_column_expr(ex) || any(_contains_plate_column, ex.args))
+# A block a call takes (a nested plate's cell, a `@scan`'s step): the
+# interpreter below evaluates no `do` block.
+_contains_do_block(ex) = ex isa Expr && (ex.head === :do || any(_contains_do_block, ex.args))
 
 _contains_endpoint_call(ex) = ex isa Expr &&
     (_constructed_endpoint_call(ex) || any(_contains_endpoint_call, ex.args))
@@ -8005,8 +8052,9 @@ function _eval_plate_column(ex, lookup, label)
     # below cannot infer the element type of an empty cell from its AST.
     # A cell that calls a constructed law's endpoint (`normal(0.0, 1.0).logpdf(x)`,
     # an observed scan's entry density whose law has only written numbers)
-    # is a kernel graph value, which the interpreter does not evaluate either.
-    if _contains_plate_column(ex.args[2]) || _contains_endpoint_call(ex.args[2])
+    # is a kernel graph value, which the interpreter does not evaluate either,
+    # and so is a cell holding a data-only `@scan` (`a[t] = 0.5a[t - 1] + x[t, j]`).
+    if _contains_do_block(ex.args[2]) || _contains_endpoint_call(ex.args[2])
         names = sort!(collect(_plate_column_reads(ex)))
         spec = _plate_column_kernel(ex, names)
         return Base.invokelatest(spec, map(lookup, names)...)
@@ -8241,7 +8289,7 @@ function _uncached_module_data_names(plan::StructuralPlan, raw::AbstractSet{Symb
         # An array plate column's level codes gather by the labels of
         # their first column (`_ppl_codes(g, h)`, `_ppl_axis_codes(g, z, j)`).
         if ex.head === :call && length(ex.args) >= 3 &&
-                ex.args[1] in (:_ppl_codes, :_ppl_axis_codes) &&
+                _symbol_in(ex.args[1], (:_ppl_codes, :_ppl_axis_codes)) &&
                 ex.args[2] isa Symbol
             push!(axes, ex.args[2])
         end
@@ -8355,7 +8403,7 @@ function _preparation_data_names(plan, nodes, raw, onlydata, names;
             end
         end
     end
-    prepared = intersect(names, wholedefs, runtime)
+    prepared = intersect(names, wholedefs::Set{Symbol}, runtime)
     isempty(prepared) && return prepared
 
     # Any other structural slot can require a value during binding (prior
@@ -8446,7 +8494,7 @@ function _uncached_model_level_inputs(plan::StructuralPlan, raw::AbstractSet{Sym
             plan.plate_parameters), p in ps
         push!(defs, Symbol(:_ppl_prior_input_, p.name) =>
             Expr(:tuple, values(p.args)..., _support_args(p.support_override)...))
-        p.family === :external && p.name in plan.conditioned && push!(defs,
+        p.family === :external && _symbol_in(p.name, plan.conditioned) && push!(defs,
             Symbol(:_ppl_external_value_, p.name) =>
                 Expr(:call, GlobalRef(Base, :identity), p.name))
     end
@@ -8762,7 +8810,7 @@ function _classify_reads!(whole::Set{Symbol}, per_obs::Set{Symbol}, ex,
         elseif ex.head === :call
             constructed = _constructed_endpoint_call(ex)
             inner = inside || (!isempty(ex.args) && (ex.args[1] isa GlobalRef ||
-                constructed || ex.args[1] in REDUCTION_FNS))
+                constructed || _symbol_in(ex.args[1], REDUCTION_FNS)))
             if constructed
                 for a in ex.args[1].args[1].args[2:end]
                     visit(a, true)
@@ -8803,7 +8851,7 @@ function _matrix_product_operand(ex::Expr, matrices::AbstractSet{Symbol})
     if ex.head === :call && length(ex.args) > 1
         fn = ex.args[1]
         (fn === :hcat || fn === GlobalRef(Base, :hcat)) && return true
-        fn in ELEMENTWISE_OPS || fn in (:+, :-, :*, :/) || return false
+        _symbol_in(fn, ELEMENTWISE_OPS) || _symbol_in(fn, (:+, :-, :*, :/)) || return false
         return any(a -> _matrix_product_operand(a, matrices), ex.args[2:end])
     elseif _is_dotted_call(ex)
         return any(a -> _matrix_product_operand(a, matrices), ex.args[2].args)
@@ -8823,7 +8871,7 @@ function _product_matrix_closure(defs, matrices::AbstractSet{Symbol})
     while changed
         changed = false
         for (nm, ex) in defs
-            nm in out && continue
+            _symbol_in(nm, out) && continue
             _matrix_product_operand(ex, out) || continue
             push!(out, nm)
             changed = true
@@ -9119,7 +9167,7 @@ function _absent_definition_sources(plan::StructuralPlan, columns::AbstractDict;
     absent = Set{Symbol}(k for (k, v) in columns if v isa _Absent)
     isempty(absent) && return sources
     for (nm, first_absent) in _first_absent_reads(plan, absent, _sorted_names(supplied))
-        sources[nm] = _absent_source(columns[first_absent])
+        sources[nm] = _absent_source(columns[first_absent::Symbol])
     end
     return sources
 end
@@ -9512,7 +9560,7 @@ function _eval_derived_node(ex, plan::StructuralPlan, det_exprs, columns,
                 "[bind] derived response $root: `$(repr(ex))` is not " *
                 "admitted in a derived response (single-argument " *
                 "elementwise math only)"))
-        return _DERIVED_MATH_FNS[f].(
+        return _DERIVED_MATH_FNS[f::Symbol].(
             _eval_derived_node(args[1], plan, det_exprs, columns, memo, root))
     end
     return throw(ContractValidationError(
@@ -9725,7 +9773,7 @@ function _plate_observation_extent(plan, p)
         any(r -> r.response === name, plan.responses)
     _plate_count_range(range) && return _reads_through_definitions(observed, plan, range)
     source = range isa Symbol ? range :
-        Meta.isexpr(range, :call) && range.args[1] in (:eachindex, :axes) ?
+        Meta.isexpr(range, :call) && _symbol_in(range.args[1], (:eachindex, :axes)) ?
             range.args[2] : nothing
     return source isa Symbol && observed(source)
 end
@@ -9764,7 +9812,7 @@ function _bind_plate_extents!(plan::StructuralPlan, columns)
     # caches the cells' data-only work at preparation.
     extents = Set{Symbol}()
     for (name, it) in _value_plate_iterators(plan)
-        haskey(columns, it.args[2]) && continue
+        _symbol_haskey(columns, it.args[2]) && continue
         input = _value_extent_input(it)
         input in extents && continue
         haskey(columns, input) && _fail(name, "internal input $input " *
@@ -9844,8 +9892,8 @@ function _validate_conditioned_values(plan::StructuralPlan)
                     "Binomial trials must be a nonnegative integer, got $(repr(n))")
             end
             probability = p.args.arg2
-            if probability isa Number || haskey(plan.columns,probability)
-                value = probability isa Number ? probability : plan.columns[probability]
+            if probability isa Number || _symbol_haskey(plan.columns, probability)
+                value = probability isa Number ? probability : plan.columns[probability::Symbol]
                 value isa Real && 0 <= value <= 1 || _fail(p.label,
                     "Binomial probability must be a scalar in [0,1], got $(repr(value))")
             end

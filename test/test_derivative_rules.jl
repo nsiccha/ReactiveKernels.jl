@@ -368,10 +368,12 @@ _two_input_reference(a, b) = (
     @test @inferred(cut_ab(rule, a, b)) == (ref.y, ref.dy_da, ref.dy_db)
     @test @inferred(rule(a, b)) == ref.y
 
-    # The callable is generic over the scalar type: the mathematics lives in
-    # the graph's operation table, not in a typed signature.
-    @test rule(0.3f0, 0.7f0) isa Float32
-    @test rule(0.3f0, 0.7f0) ≈ ref.y
+    # The callable keeps its graph's authored declarations (0.1.442): this
+    # graph declares `a::Float64, b::Float64`, so it refuses Float32 values
+    # as a `@kernel` with those arguments does. A graph declaring `::Real`
+    # accepts other real types (`test_derivative_rule_multioutput.jl`).
+    @test_throws MethodError rule(0.3f0, 0.7f0)
+    @test_throws MethodError derivative_cut(rule, (true, false), 0.3f0, 0.7f0)
 
     # Every cut prunes what it does not need: the primal cut has no partial
     # recipe, and the single-partial cuts do not compute the other partial.
@@ -459,6 +461,20 @@ end
                               BatchDuplicated(a, (1.0, 0.0)), BatchDuplicated(b, (0.0, 1.0)))
     @test collect(only(batched)) ≈ [ref.dy_da, ref.dy_db]
     @test collect(Enzyme.gradient(Forward, Const(rule), a, b)) ≈ [ref.dy_da, ref.dy_db]
+
+    # Batch reverse (width 2): Enzyme seeds the active scalar result with one
+    # Active per lane, and each lane's cotangent is its seed times the partial.
+    # Cells read from and stored to memory, through a one- and a two-input rule.
+    store1!(out, z) = (out[1] = rk_log1pexp(z[1]); nothing)
+    z1, d1 = [a], ([0.0], [0.0])
+    Enzyme.autodiff(Reverse, Const(store1!), Const,
+        BatchDuplicated([0.0], ([1.0], [2.0])), BatchDuplicated(z1, d1))
+    @test d1[1][1] ≈ 1 / (1 + exp(-a)) && d1[2][1] == 2 * d1[1][1]
+    store2!(out, z) = (out[1] = rule(z[1], z[2]); nothing)
+    z2, d2 = [a, b], ([0.0, 0.0], [0.0, 0.0])
+    Enzyme.autodiff(Reverse, Const(store2!), Const,
+        BatchDuplicated([0.0], ([1.0], [2.0])), BatchDuplicated(z2, d2))
+    @test d2[1] ≈ [ref.dy_da, ref.dy_db] && d2[2] == 2 .* d2[1]
 
     # Adjoint consistency of the two generated directions on the same cut:
     # ⟨ȳ, J ẋ⟩ = ⟨Jᵀ ȳ, ẋ⟩.
@@ -632,6 +648,15 @@ end
     @test only(Enzyme.gradient(Reverse, Const(outer), x)) ≈ 2 .* (transpose(A) * (A * x)) .+ 3.0
     # Array-valued result with a batched covector (Jacobian by reverse lanes).
     @test only(Enzyme.jacobian(Reverse, Const(xx -> matvec(A, xx)), x)) ≈ A
+    # Scalar result, batch width 2: one Active seed per lane.
+    lse = derivative_rule(_DRV.logsumexp_rule; primal = :y, covector = :y_bar,
+        cotangents = (a = :a_bar, x = :x_bar), name = :logsumexp)
+    store_lse!(out, aa, xx) = (out[1] = lse(aa, xx); nothing)
+    la = [0.4, -0.7]; da = (zero(la), zero(la))
+    Enzyme.autodiff(Reverse, Const(store_lse!), Const,
+        BatchDuplicated([0.0], ([1.0], [2.0])), BatchDuplicated(la, da), Const(x))
+    softmax_ax = exp.(la .* x) ./ sum(exp.(la .* x))
+    @test da[1] ≈ softmax_ax .* x && da[2] ≈ 2 .* da[1]
     # Forward: directions on both inputs, one input, and batch lanes.
     fwd = Enzyme.autodiff(Forward, Const(matvec), Duplicated, Duplicated(A, A_dot), Duplicated(x, x_dot))
     @test only(fwd) ≈ A_dot * x + A * x_dot
@@ -693,10 +718,12 @@ end
     y, residuals = stage_primal(sm, Val(1), x)
     @test y ≈ softmax(x) && residuals[1] === y
     @test stage_reverse(sm, Val(1), residuals, ȳ) == reverse_cut(sm, Val(1), x, ȳ)
-    # Cut sizes, read off the encoded bodies: the recompute form rebuilds e and y
+    # Cut sizes, read off the encoded bodies' computing steps (a declaration or
+    # an authored check computes nothing): the recompute form rebuilds e and y
     # from x (3 statements), the staged reverse stage is the VJP statement only.
     reverse_specs, staged_specs = typeof(sm).parameters[6], typeof(sm).parameters[7]
-    @test length(reverse_specs[1][2]) == 3 && length(staged_specs[1][2][2]) == 1
+    computing(body) = count(step -> step[1] !== nothing && step[2] isa Integer, body)
+    @test computing(reverse_specs[1][2]) == 3 && computing(staged_specs[1][2][2]) == 1
 
     lse = derivative_rule(_DRV.logsumexp_rule; primal = :y, covector = :y_bar,
         cotangents = (a = :a_bar, x = :x_bar), name = :logsumexp)
@@ -866,10 +893,84 @@ end
     @test ds ≈ only(fd(z -> oracle(A, x, only(z), b), [s])) rtol = 1e-6
     @test db ≈ fd(z -> oracle(A, x, s, z), b) rtol = 1e-6
 
+    # Batch width 2: one Active seed per lane, and the Active scalar input
+    # (a cell loaded from memory) takes one cotangent per lane.
+    store!(out, z, A, x, b) = (out[1] = lsq(A, x, z[1], b); nothing)
+    zs, dzs = [s], ([0.0], [0.0])
+    Enzyme.autodiff(Reverse, Const(store!), Const, BatchDuplicated([0.0], ([1.0], [2.0])),
+        BatchDuplicated(zs, dzs), Const(A), Const(x), Const(b))
+    @test dzs[1][1] ≈ ds && dzs[2][1] ≈ 2ds
+
     # A constant result still returns a numeric zero for an Active input.
     ((_, _, ds0, _),) = Enzyme.autodiff(Reverse, Const(lsq), Const,
         Const(A), Const(x), Active(s), Const(b))
     @test ds0 == 0.0
+end
+
+@testset "generated Enzyme adapters: each derivative has its annotation's type" begin
+    # A graph may accept any real input while declaring its partials Float64.
+    # Enzyme requires the cotangent of an Active input to have that input's
+    # type, and a forward tangent to have the primal's. The adapters compute
+    # in the partial's type and convert the result once.
+    @kernel narrow_graph(x::Real, b::Real) = begin
+        y::Real = x * x * b
+        dy_dx::Float64 = 2 * x * b
+        dy_db::Float64 = x * x
+        return y, dy_dx, dy_db
+    end
+    narrow = scalar_derivative_rule(narrow_graph; primal = :y,
+        partials = (x = :dy_dx, b = :dy_db), name = :narrow)
+    x, b = 1.5f0, 0.75f0
+    y, dy_dx, dy_db = derivative_cut(narrow, (true, true), x, b)
+    @test y isa Float32 && dy_dx isa Float64 && dy_db isa Float64
+
+    # Reverse: a Float32 result, Float32 inputs, Float64 partials.
+    @test Enzyme.autodiff(Reverse, Const(narrow), Active, Active(x), Const(b))[1] ===
+        (Float32(dy_dx), nothing)
+    @test Enzyme.autodiff(Reverse, Const(narrow), Active, Active(x), Active(b))[1] ===
+        (Float32(dy_dx), Float32(dy_db))
+    # Mixed inputs: the Float64 result's seed reaches each input in its type.
+    mixed = derivative_cut(narrow, (true, true), x, Float64(b))
+    @test Enzyme.autodiff(Reverse, Const(narrow), Active, Active(x),
+        Active(Float64(b)))[1] === (Float32(mixed[2]), mixed[3])
+    # Inside a function whose own argument is Float32.
+    @test only(Enzyme.gradient(Reverse, z -> narrow(z, b), x)) === Float32(dy_dx)
+    # A vector-protocol rule's Active Float32 input, Float64 cotangent port.
+    @kernel square_graph(s::Real, y_bar::Float64) = begin
+        y::Float64 = s * s
+        s_bar::Float64 = 2 * s * y_bar
+        return y, s_bar
+    end
+    square = derivative_rule(square_graph; primal = :y, covector = :y_bar,
+        cotangents = (s = :s_bar,), name = :square)
+    @test only(only(Enzyme.autodiff(Reverse, Const(square), Active, Active(x)))) ===
+        Float32(2 * x * 1.0)
+    @test only(only(Enzyme.autodiff(Reverse, Const(square), Active, Active(1.5)))) ===
+        2 * 1.5 * 1.0
+    # Batch reverse (width 2): a Float32 cell read from and stored to memory
+    # takes each lane's cotangent in its own type, through a scalar rule and
+    # through a vector rule's Float64 result.
+    store!(out, z) = (out[1] = narrow(z[1], b); nothing)
+    z, dz = [x], (Float32[0], Float32[0])
+    Enzyme.autodiff(Reverse, Const(store!), Const,
+        BatchDuplicated(Float32[0], (Float32[1], Float32[2])), BatchDuplicated(z, dz))
+    @test (dz[1][1], dz[2][1]) === (Float32(dy_dx), Float32(2dy_dx))
+    store_square!(out, z) = (out[1] = square(z[1]); nothing)
+    z, dz = [x], (Float32[0], Float32[0])
+    Enzyme.autodiff(Reverse, Const(store_square!), Const,
+        BatchDuplicated(Float32[0], (Float32[1], Float32[2])), BatchDuplicated(z, dz))
+    @test (dz[1][1], dz[2][1]) === (Float32(2 * x * 1.0), Float32(2 * x * 2.0))
+
+    # Forward: the tangent of a Float32 primal is Float32, alone, with the
+    # primal, and per lane of a batch.
+    @test only(Enzyme.autodiff(Forward, Const(narrow), Duplicated,
+        Duplicated(x, 1f0), Const(b))) === Float32(dy_dx)
+    @test Tuple(Enzyme.autodiff(ForwardWithPrimal, Const(narrow), Duplicated,
+        Duplicated(x, 1f0), Duplicated(b, 2f0))) ===
+        (Float32(dy_dx + 2dy_db), y)
+    batched = only(Enzyme.autodiff(Forward, Const(narrow), BatchDuplicated,
+        BatchDuplicated(x, (1f0, 0f0)), BatchDuplicated(b, (0f0, 1f0))))
+    @test Tuple(batched) === (Float32(dy_dx), Float32(dy_db))
 end
 
 module DerivativeRuleRegionGraphs
@@ -943,6 +1044,10 @@ end
     @test stage_residuals(decay, Val(3)) == (:ts, :q, :y)
     @test stage_residuals(decay, Val(2)) == (:ts, :q, :y)
     @test stage_residuals(recurrence, Val(2)) == (:q, :y)
+    # The plate region's stage cut names the authored `y` apart from the
+    # spliced child's own `y` (`y_4`); the residual is still found in that cut
+    # and identified as the primal output.
+    @test ReactiveKernels._stage_residual_sources(decay, Val(3)) == (1, 2, 0)
     for rule in (decay, recurrence), mask in 1:3
         _, residuals = stage_primal(rule, Val(mask), ts, q)
         @test stage_reverse(rule, Val(mask), residuals, ȳ) ==

@@ -363,7 +363,7 @@ end
 
 function _external_array_lhs(lhs, rhs, data, names)
     _external_rhs(rhs) && Meta.isexpr(lhs, :ref) && lhs.args[1] isa Symbol &&
-        lhs.args[1] ∉ data || return nothing
+        !_symbol_in(lhs.args[1], data) || return nothing
     target = lhs.args[1]
     dims = Any[]
     for axis in lhs.args[2:end]

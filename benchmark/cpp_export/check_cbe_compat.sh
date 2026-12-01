@@ -234,3 +234,83 @@ for detail in (b"freeze of a scalable vector is not supported",
     assert detail in result.stdout, result.stdout.decode()
 print("unsupported freeze: diagnosed export failure (exit %d)" % result.returncode)
 PYCODE
+# llvm.is.fpclass. The generated C must print what LLVM's own code for the
+# module prints, and the driver checks every result, LLVM's included, against
+# the class the language reference defines. The class is read from the
+# encoding, so the generated C must give the same results when compiled with
+# -ffast-math, which lets a compiler assume there is no NaN or infinity.
+"$cbe" "$source_root/cbe_fpclass.ll" -o "$output/fpclass.c"
+"$reference_clang" -O2 -c "$source_root/cbe_fpclass.ll" -o "$output/fpclass-reference.o" \
+  > "$output/fpclass-reference-build.log" 2>&1
+"$reference_clang" -std=c17 -O2 "$source_root/cbe_fpclass_driver.c" \
+  "$output/fpclass-reference.o" -o "$output/fpclass-reference" -lm \
+  >> "$output/fpclass-reference-build.log" 2>&1
+"$output/fpclass-reference" > "$output/fpclass-reference.out"
+for cc in "${compilers[@]}"; do
+  for standard in c17 c23; do
+    name="$(basename -- "$cc")-$standard-fpclass"
+    "$cc" "-std=$standard" -O2 -Werror=attributes "$output/fpclass.c" \
+      "$source_root/cbe_fpclass_driver.c" -o "$output/$name" -lm > "$output/$name-build.log" 2>&1
+    "$output/$name" > "$output/$name.out" 2> "$output/$name.err"
+    cmp "$output/fpclass-reference.out" "$output/$name.out" || {
+      echo "$name: output differs from the LLVM reference" >&2; exit 1; }
+    printf '%s: PASS, output equals the LLVM reference\n' "$name"
+  done
+  # Only the generated C is built with -ffast-math: the driver's own check
+  # needs NaN and subnormal values.
+  name="$(basename -- "$cc")-c17-fpclass-fast-math"
+  "$cc" -std=c17 -O2 -ffast-math -Werror=attributes -c "$output/fpclass.c" \
+    -o "$output/$name.o" > "$output/$name-build.log" 2>&1
+  "$cc" -std=c17 -O2 "$output/$name.o" "$source_root/cbe_fpclass_driver.c" \
+    -o "$output/$name" -lm >> "$output/$name-build.log" 2>&1
+  "$output/$name" > "$output/$name.out" 2> "$output/$name.err"
+  cmp "$output/fpclass-reference.out" "$output/$name.out" || {
+    echo "$name: output differs from the LLVM reference" >&2; exit 1; }
+  printf '%s: PASS, output equals the LLVM reference\n' "$name"
+done
+# llvm.is.fpclass of a scalable vector or of a type other than float and
+# double must be diagnosed, not exported.
+python3 - "$cbe" "$source_root" "$output" <<'PYCODE'
+from pathlib import Path
+import subprocess
+import sys
+cbe, source_root, output = sys.argv[1:]
+for module, details in (
+    ("cbe_unsupported_fpclass_scalable.ll",
+     (b"llvm.is.fpclass of a scalable vector is not supported",
+      b"in function unsupported_fpclass_scalable")),
+    ("cbe_unsupported_fpclass_fp80.ll",
+     (b"llvm.is.fpclass is only supported for float and double and fixed vectors of them",
+      b"@llvm.is.fpclass.f80", b"in function unsupported_fpclass_fp80"))):
+    stem = Path(module).stem
+    result = subprocess.run([cbe, str(Path(source_root) / module), "-o", str(Path(output) / (stem + ".c"))],
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    (Path(output) / (stem + ".log")).write_bytes(result.stdout)
+    assert result.returncode > 0, (module, result.returncode, result.stdout.decode())
+    for detail in details:
+        assert detail in result.stdout, (module, result.stdout.decode())
+    print("%s: diagnosed export failure (exit %d)" % (stem, result.returncode))
+PYCODE
+# Prototypes for lowered intrinsics. An erased intrinsic (llvm.lifetime.start)
+# directly before a call to an internal function must not give that function a
+# prototype without its static, which every C compiler rejects. The generated
+# C must build and print what LLVM's own code for the module prints.
+"$cbe" "$source_root/cbe_lowered_prototypes.ll" -o "$output/lowered-prototypes.c"
+"$reference_clang" -O2 -c "$source_root/cbe_lowered_prototypes.ll" \
+  -o "$output/lowered-prototypes-reference.o" > "$output/lowered-prototypes-reference-build.log" 2>&1
+"$reference_clang" -std=c17 -O2 "$source_root/cbe_lowered_prototypes_driver.c" \
+  "$output/lowered-prototypes-reference.o" -o "$output/lowered-prototypes-reference" \
+  >> "$output/lowered-prototypes-reference-build.log" 2>&1
+"$output/lowered-prototypes-reference" > "$output/lowered-prototypes-reference.out"
+for cc in "${compilers[@]}"; do
+  for standard in c17 c23; do
+    name="$(basename -- "$cc")-$standard-lowered-prototypes"
+    "$cc" "-std=$standard" -O2 -Werror=attributes "$output/lowered-prototypes.c" \
+      "$source_root/cbe_lowered_prototypes_driver.c" -o "$output/$name" > "$output/$name-build.log" 2>&1 || {
+      cat "$output/$name-build.log" >&2; echo "$name: the generated C does not build" >&2; exit 1; }
+    "$output/$name" > "$output/$name.out" 2> "$output/$name.err"
+    cmp "$output/lowered-prototypes-reference.out" "$output/$name.out" || {
+      echo "$name: output differs from the LLVM reference" >&2; exit 1; }
+    printf '%s: PASS, output equals the LLVM reference\n' "$name"
+  done
+done

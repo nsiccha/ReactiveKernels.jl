@@ -44,11 +44,15 @@ Backend compilation for a concrete shape is separate from model-source generatio
 
 ## Derivative authority
 
-Author a numerical primitive's derivatives once in a pure mathematical graph: a stable primal with named partials, or forward and reverse branches in one multi-output graph. Generate every backend adapter from activity-selected cuts of that graph and attach it to an owned callable.
+By default a derivative is the backend's ordinary reverse path over the authored primal, with no runtime activity, activity annotations or custom rules. That ordinary derivative is also the reference every derivative RK supplies is checked against, or an independent reference where the backend cannot yet differentiate the primal.
 
-Do not maintain separately authored backend JVP/VJP rules, hand-written EnzymeRules or ChainRules methods, activity annotations, or finite-difference substitutions as durable fixes. Never attach a rule to a foreign function. Acceptance differentiates the authored primal through the backend's ordinary reverse path.
+When RK supplies a numerical primitive's derivatives itself, author them once in a pure mathematical graph: a stable primal with named partials, or forward and reverse branches in one multi-output graph. Generate every backend adapter from activity-selected cuts of that graph and attach it to an owned callable. Derivative code that RK generates for a program region from the prepared program, such as the opt-in generated plate reverse, follows the same rule: it is generated, attached to an owned callable, and checked against the ordinary derivative.
 
-A backend failure remains a limitation until the backend supports the case or a generated rule on an owned callable covers it. Keep a backend-only reproducer under `benchmark/`. If it aborts the process, identify any temporarily skipped acceptance cases by name.
+Do not maintain separately authored backend JVP/VJP rules, hand-written EnzymeRules or ChainRules methods, activity annotations, or finite-difference substitutions as durable fixes. Never attach a rule in RK to a foreign function.
+
+Source-emission targets follow the same rule. `jax_source` translates a rule's primal and derivative branches from its graph into a JAX adapter, so JAX uses the rule's derivatives. `cpp_source` has no adapter generator yet and emits only a rule's primal, which static Enzyme then differentiates. That is a limitation to fix by generating the C++ adapter, not by writing a C++ rule.
+
+A backend failure on correct code is fixed in the backend, for Enzyme on our dogfood line, not routed around in RK. Reshaping RK's code so that the backend accepts it counts as routing around, and so does turning on runtime activity. Until the backend fix lands, keep a backend-only reproducer under `benchmark/`. If it aborts the process, identify any temporarily skipped acceptance cases by name.
 
 ## Acceptance evidence
 

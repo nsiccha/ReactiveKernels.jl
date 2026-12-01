@@ -172,8 +172,8 @@ function _jax_derivative_rule(ctx::_JaxContext,
                     push!(back_layouts, nothing)
                     continue
                 end
-                stage, back, frontier = Staged[mask]
-                stage = (stage[1], stage[2], (Primal[3], frontier...))
+                stage, back = Staged[mask]
+                stage = (stage[1], stage[2], _stage_return(Staged[mask]))
                 stage_name = _jax_private_identifier(ctx.mod.used, Symbol(name, "_stage_", mask))
                 back_name = _jax_private_identifier(ctx.mod.used, Symbol(name, "_back_", mask))
                 stage_text, result = _jax_rule_function(ctx, stage_name, stage,

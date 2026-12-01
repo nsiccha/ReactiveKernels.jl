@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.1.21
+
+- The lower series and upper continued fraction behind the gamma log tails
+  (`_gamma_log_lower_series`, `_gamma_log_upper_cf`) now live in
+  ReactiveKernels, which also uses them to emit `gamma_inc` as C++; this
+  package imports them and its results are unchanged. Requires ReactiveKernels
+  0.1.461, with which the `gamma` kernel's `cdf`, `ccdf`, `logcdf` and
+  `logccdf` emit through `cpp_source`.
+
 ## 0.1.20
 
 - `dirichlet_multinomial` reads the same recorded Stirling-threshold helper

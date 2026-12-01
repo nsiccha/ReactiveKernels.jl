@@ -79,6 +79,7 @@ function _jax_chain_broadcast(ctx, f, args; broadcast = true)
     E = _jax_return_type(f, Any[v.T for v in scalars])
     E isa Type && E <: Number || return nothing
     scalar_fn = false
+    mark, effects = length(ctx.scope.lines), _JAX_EFFECTS[]
     expr = if f === (*) || f === (^)
         _PyVal(_py_infix(f === (*) ? "*" : "**", names), E)
     elseif f isa Type && f <: Number && length(args) == 1
@@ -91,6 +92,17 @@ function _jax_chain_broadcast(ctx, f, args; broadcast = true)
         _PyVal(name * "(" * join(names, ", ") * ")", E)
     else
         return nothing
+    end
+    # A statement the expression emitted (`sqrt`'s domain check) would read
+    # the lambda's parameters outside it. A scalar function holds it in its
+    # body, on its own argument.
+    if length(ctx.scope.lines) > mark && !scalar_fn
+        resize!(ctx.scope.lines, mark)
+        _JAX_EFFECTS[] = effects
+        f isa Function || return nothing
+        scalar_fn = true
+        name = _jax_scalar_function!(ctx, f, Any[v.T for v in scalars])
+        expr = _PyVal(name * "(" * join(names, ", ") * ")", E)
     end
     _jax_helper!(ctx, "_RKChainRows", _JAX_CHAIN_ROWS)
     lengths = [a.T <: Number ? "None" : isempty(a.extent) ? _py_atom(a.code) * ".shape[0]" :

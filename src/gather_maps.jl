@@ -173,14 +173,14 @@ function _partial_gather_maps!(recipes::Vector{Recipe}, readable, g::Graph, part
         ex => Expr(:ref,
                    Expr(:., site.f, Expr(:tuple,
                         Expr(:call, GlobalRef(@__MODULE__, :_rk_gather_source),
-                             site.x isa Expr ? copy(site.x) : site.x, covers[site.k]))),
+                             site.x isa Expr ? copy(site.x) : site.x, covers[site.k::Symbol]))),
                    site.k)
         for (ex, site) in sites)
     interchanged = _kernel_split_replace(body, mapping)
-    tests = Any[Expr(:call, GlobalRef(Base, :>), covers[k], 0) for k in indices]
+    tests = Any[Expr(:call, GlobalRef(Base, :>), covers[k::Symbol], 0) for k in indices]
     condition = foldl((a, b) -> Expr(:&&, a, b), tests)
     source = Expr(:if, condition, interchanged, copy(body))
-    operation = _partial_source_op(token, :_gather, vcat(params, Symbol[covers[k] for k in indices]),
+    operation = _partial_source_op(token, :_gather, vcat(params, Symbol[covers[k::Symbol] for k in indices]),
                                source, mod)
     operation === nothing && return part
     operation = _KernelSourceOp(Val(kernel_sourceop_token(operation)),
@@ -188,7 +188,7 @@ function _partial_gather_maps!(recipes::Vector{Recipe}, readable, g::Graph, part
         operation.ignored_throws, operation.call_identity, operation.mod)
     cover_values = Value[]
     for (k, cop, cover) in cover_ops
-        input = part.inputs[findfirst(==(k), params)]
+        input = part.inputs[findfirst(p -> p === k, params)]
         value = value!(g, Symbol(stem, :_cover_, k), Any)
         q = Recipe(fresh(), (input,), (value,), cop, part.cost, nothing, false, cover)
         push!(recipes, q)

@@ -16,6 +16,194 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.464
+
+A kernel renamed with `ReactiveKernels.rename` has the recipes of the kernel
+it renames. `rename` cloned them with the structural keys a nested call's
+splice uses, and inside one graph those merged recipes the original keeps
+apart: an authored call whose argument types the caller does not prove keeps
+a checked boundary, and its merge with the inverse identity synthesized for
+it joined the caller's value to the unchecked result, so the call's argument
+checks were skipped. ReactiveKernelsPPL serves a model's cached build through
+`rename`, while the model object is alive, so whether a build checked its
+calls depended on garbage collection; `jax_source` of the same program
+differed from one process state to another.
+
+`jax_source` modules:
+
+- check an authored argument once per scope, not before every statement of an
+  inlined call's body;
+- define `_rk_check(valid: ArrayLike, message: str) -> None` with annotations,
+  as a documented module's functions are;
+- translate an integer literal power such as `10^4`, whose lowering calls a
+  function passed as a value;
+- reduce an elementwise map of a row in a `plate_layout = :chains` cell
+  (`sum(abs2, r .- m)`), which raised `TypeError` in Python;
+- read a transposed vector as its matrix of one row in `sum`, `prod`,
+  `maximum`, `minimum`, `diff` and `dropdims` over `dims`, keep it transposed
+  in `cumsum`, compute a vector times a one-row matrix as Julia's outer
+  product, and translate the `[a; b]` and `[a b]` literals;
+- keep a `:chains` row broadcast's `sqrt` domain check inside its function,
+  where it read the broadcast's element variable outside its lambda
+  (`NameError: name 'x1' is not defined`);
+- type a broadcast square root of an array in host preparation
+  (`sqrt.(g.scale)` raised `ArgumentError: Union{} does not have elements`);
+- translate `x isa AbstractVector{<:Real}`, building its `TypeVar` and
+  `UnionAll` while emitting.
+
+## 0.1.463
+
+`jax_source` translates a gather by an integer index array of any rank. On the
+device and in `prepare_data`, `V[I]` with `I::Matrix{Int}` has `I`'s shape, as
+Julia's does; before, an index array of rank 2 or more raised
+`JAXEmissionError: a gather by a rank-2 index array`. A number list that
+`prepare_data` builds reads at an index matrix the same way, and a padded plate
+row in the `:chains` layout reads the matrix's column-major vector, reshaped.
+
+Indices that NumPy places otherwise than Julia now index each axis on its own,
+as Julia does, in reads and in writes: several index arrays (`M[J, K]` reads
+the product of `J` and `K`, where the module paired them) and an index array
+that a slice separates from an integer index (`A[2, :, J]` keeps the slice's
+axis first, where the module put `J`'s first). A write `A[2, :, J] = V` takes
+`V` in Julia's shape. Both were wrong translations before, for index arrays of
+rank 1 too: a value of another shape, or a NumPy shape error.
+
+Still refused, by name: an index array of rank 2 or more into a ragged array,
+and indices NumPy would place otherwise into a padded or ragged array.
+
+## 0.1.462
+
+`cpp_source` emits a law, or any method-bearing kernel, constructed and called
+inside a lazy branch arm, such as
+`x <= 0 ? 0.0 : normal(location, scale).cdf(log(x))`. Before, such a kernel
+raised `CppEmissionError` ("branch result types differ", or "conditional arms
+have different types: Float64 and Tuple{}" inside an endpoint), because the
+emitter read the branch through records in which the callee's prepared child
+had lost its plan. A branch recipe is now lowered from its recipe source, as
+`jax_source` lowers it; the arms stay lazy. The emitted C++ text of a kernel
+with branch recipes changes, its results do not: the EpiNow2 observation model
+re-emitted with this version gives the same values and gradients, bit for bit.
+
+## 0.1.461
+
+`cpp_source` translates `SpecialFunctions.gamma_inc(a, z)` of two `Float64`
+operands, in both runtimes. Before, the call raised `CppEmissionError`. No C or
+C++ standard library function computes the regularized incomplete gamma
+functions, and a library routine switches to a finite sum at integer and
+half-integer shapes, which hides the shape from an AD compiler. The emitted
+code therefore computes the pair with ReactiveKernels' own lower series and
+upper continued fraction (`src/gamma_incomplete.jl`, moved here from
+ReactiveKernelsDistributionKernels), as ordinary runtime loops that ordinary
+Enzyme differentiates in the shape and the argument. The values agree with
+SpecialFunctions to about 4e-14 and match it exactly at the edges (a zero or
+infinite operand, NaN). A negative operand and the point (0, 0), where
+SpecialFunctions throws `DomainError`, are math domain errors (status 4 in the
+portable runtime). Near z = a the loops' trip count grows like sqrt(a). With
+it the `cdf`, `ccdf`, `logcdf` and `logccdf` of the `gamma` distribution
+kernel emit as C++. Native Julia, `jax_source` and `js_source` are unchanged.
+
+## 0.1.460
+
+The Enzyme adapters of rules made by `scalar_derivative_rule` and
+`derivative_rule` return the cotangent of an `Active` input in that input's
+type, and a `scalar_derivative_rule`'s forward tangent has the primal's type
+(a `derivative_rule`'s forward tangent is its graph's tangent port, as
+before). A graph may accept any real input while declaring its partials
+`Float64`, as the shared softplus (`rk_log1pexp`) and log-rising-factorial
+graphs do since 0.1.444. Reverse mode at an active `Float32` argument then
+returned the `Float64` partial as its cotangent, and Enzyme refused it
+(`ReverseRuleReturnError: Incorrect return type for reverse custom rule ...
+expected : Tuple{Float32}`). Forward mode refused a scalar rule whose primal
+keeps a `Float32` argument's type while its partials are `Float64`.
+The adapters still multiply and sum in the partials' type, then convert the
+result once. Derivatives whose types already match are returned unchanged.
+
+## 0.1.459
+
+`cpp_source` translates `SpecialFunctions.erf` and `SpecialFunctions.erfc` of a
+`Float64` or `Float32` operand to the C++ standard library's `std::erf` and
+`std::erfc`, in both runtimes. Before, either call raised `CppEmissionError`.
+With it the `cdf` and `ccdf` of the `normal` and `lognormal` distribution
+kernels emit as C++; ordinary Enzyme differentiates the emitted call with its
+own rule for the library function, and the code exports as portable C.
+`erfcx`, which the stable `logcdf` of those kernels uses, has no standard
+library function and is still refused, as is the incomplete gamma function
+`gamma_inc` behind the `gamma` CDF.
+
+## 0.1.458
+
+A pullback over an array, tuple or NamedTuple output, or over several WANT
+ports, again passes its seed, and the box holding the sweep's port values when
+it keeps them, after the wrapped call's own contexts, as it did before commit
+`6316fe45d`. That commit had moved them ahead of those contexts only so that
+static Enzyme `Reverse` accepted the layout on Julia 1.10. Enzyme's `dogfood`
+line now differentiates the original layout, and from `dogfood` `82a88405` it
+does so without a per-call copy of the `Constant` operands on Julia 1.10
+(Enzyme snag `several-port-pul-46c52840`).
+
+**Breaking:** with registered Enzyme (0.13.216 and 0.13.221 measured) on Julia
+1.10, such a pullback over constant operands, for example design matrices or a
+bound-operand pack, under plain `AutoEnzyme(; mode = Enzyme.Reverse)` raises
+`EnzymeRuntimeActivityError` again, as before `6316fe45d`. Use Enzyme's
+`dogfood` line from `82a88405`, or Julia 1.12, where registered Enzyme
+differentiates it.
+
+## 0.1.457
+
+`cpp_source` emits one text for one plan, whatever ran earlier in the Julia
+process. A name the program generates, such as the boundary of a composed call
+whose typed arguments the caller does not prove, comes from Julia's
+process-wide `gensym` counter, and the emitted C++ spelled that counter into
+its identifiers: one model emitted in a fresh process and in a session that
+had built other kernels first differed in such names
+(`rk___checked_call_1254` versus `rk___checked_call_5092`), so the two sources
+had different hashes. Generated names now drop the counter, as `jax_source`
+names already did, and a repeated name is numbered in emission order
+(`rk___checked_call`, `rk___checked_call_2`). The compiled functions are
+unchanged.
+
+## 0.1.456
+
+`jax_source` keeps the event-scheduled subject walk (`_rk_subject_scan`,
+`prepare_plate_layout(prepared, *, subject_walk="events")`) of a plate over
+subject positions whose data tables are declared by their interface, such as
+`AbstractVector{Vector{Int}}`, the declaration ReactiveKernelsPPL generates for
+array data since RKPPL 0.1.290. The type of a value read from such a table is
+now inferred from the concrete type of the bound data (`types`), which narrows
+the declaration, so `prepare_data` again computes each subject's rows and data-only
+index tables. Before, `eachindex` of the abstract declaration inferred `Any`,
+those rows stayed in the plate's cell, and the module scanned with a plain
+`jax.lax.scan` and defined no `prepare_plate_layout`.
+
+## 0.1.455
+
+`jax_source` translates `vcat` of vectors of vectors: the rows of every
+argument in turn, as Julia joins collections. Single-entry rows beside longer
+rows (`vcat(vcat.(x), rows)`) and two ragged collections (`vcat(rows, more)`)
+become one ragged collection, its rows widened to the widest and its row
+lengths joined, in every plate layout and on the host. Previously the first
+failed in Python with a shape error and the second was refused at emission.
+
+A function of each ragged row that gives a number (`sum.(rows)`,
+`length.(rows)`) now gives a plain vector, one entry per row. It carried the
+rows' lengths as if it were padded, so a reduction of it, such as
+`sum(sum.(rows))`, masked valid entries and returned a wrong value. A
+function giving each row a vector of another length (`row[2:end]`) keeps that
+length per row.
+
+## 0.1.454
+
+A `jax_source` module accepts a prepared `Bool` or sized integer (`Int32`,
+`UInt8`, ...) at a formal that declares that type, as the native kernel does.
+`prepare_data` passes such a value as `StaticInt(value, dtype)`, which
+converts it to the declared dtype as a prepared array is converted and keeps
+that dtype as `declared_dtype`; the functions' declared-argument checks read
+it. Before, every prepared integer scalar was a plain `StaticInt(value)`,
+which reads as the default integer, so `authored argument requires Bool` (or
+`Int32`, ...) was raised while JAX traced the function. A prepared `Int`
+is still `StaticInt(value)`. A `PreparedData` edited by hand passes a
+`Bool` or sized integer the same way, `StaticInt(True, "bool")`.
+
 ## 0.1.453
 
 A value that a cell or partition query computes at one row keeps that row when

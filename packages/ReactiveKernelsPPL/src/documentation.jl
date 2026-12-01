@@ -70,7 +70,7 @@ function _documentation_path(lhs)
         return parent === nothing ? nothing : (parent..., name)
     end
     if lhs.head === :call && length(lhs.args) == 2 &&
-            first(lhs.args) in (:eachrow, :eachcol)
+            _symbol_in(first(lhs.args), (:eachrow, :eachcol))
         return _documentation_path(lhs.args[2])
     end
     return nothing

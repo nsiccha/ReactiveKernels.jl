@@ -35,8 +35,11 @@ function _cpp_line!(ctx, s)
     end
     nothing
 end
+# A fresh C++ identifier for `name`. A generated name drops its process-wide
+# gensym counter (`_stable_generated_name`): one plan emits one source text in
+# any process, and a repeated name is numbered in emission order instead.
 function _cpp_name!(ctx, name)
-    base = replace(String(name), r"[^a-zA-Z0-9_]" => "_")
+    base = replace(_stable_generated_name(name), r"[^a-zA-Z0-9_]" => "_")
     base = "rk_" * base
     candidate, n = base, 1
     while candidate in ctx.taken
@@ -748,6 +751,38 @@ function _cpp_loggamma(ctx, args)
     _CppValue("rk_cpp::loggamma($(value.code))", value.T)
 end
 
+# SpecialFunctions.gamma_inc(a, z) returns (P, Q). No C or C++ standard
+# library function computes them, and a library routine would hide the shape
+# from AD, so the call emits RK's own recorded series and continued fraction.
+# SpecialFunctions rejects a negative operand and the point (0, 0); the guard
+# reports those as math domain errors before the recorded source runs.
+function _cpp_gamma_inc(ctx, args)
+    length(args) == 2 || _cpp_error(ctx, "gamma_inc with ", length(args),
+        " arguments is not translated yet; the two-argument form is")
+    values = _cpp_value.(Ref(ctx), args)
+    all(value -> value.T === Float64, values) || _cpp_error(ctx,
+        "gamma_inc requires two Float64 operands, got ", Any[value.T for value in values])
+    names = String[]
+    for value in values
+        name = _cpp_name!(ctx, :gamma_inc_operand)
+        _cpp_line!(ctx, "auto $name = $(value.code);")
+        push!(names, name)
+    end
+    a, z = names
+    _cpp_guard!(ctx, "$a < 0 || $z < 0 || ($a == 0 && $z == 0)", 4,
+                "std::domain_error(\"RK gamma_inc domain\")")
+    _cpp_call(ctx, _gamma_inc_pair, Any[_CppValue(a, Float64), _CppValue(z, Float64)])
+end
+
+# The C++ standard library's error functions are total: every finite or
+# infinite operand has a value and NaN propagates, so neither runtime mode
+# needs a domain guard or an error channel for them.
+function _cpp_error_function(ctx, name, args)
+    value = _cpp_value(ctx, only(args))
+    value.T <: AbstractFloat || _cpp_error(ctx, name, " requires a floating point operand")
+    _CppValue("std::$name($(value.code))", value.T)
+end
+
 function _cpp_branch(ctx, b::_KernelBranch{CI,TI,EI}, args) where {CI,TI,EI}
     condition = _cpp_value(ctx, _cpp_call(ctx, b.condition, args[collect(Int, CI)]))
     left = _cpp_value(ctx, _cpp_call(ctx, b.then_arm, args[collect(Int, TI)]))
@@ -755,6 +790,24 @@ function _cpp_branch(ctx, b::_KernelBranch{CI,TI,EI}, args) where {CI,TI,EI}
     left.T == right.T || _cpp_error(ctx, "branch result types differ")
     _CppValue("(" * condition.code * " ? " * left.code * " : " * right.code * ")", left.T,
                left.owned && right.owned)
+end
+
+# A lazy branch recipe is lowered from its recipe source, as `jax_source`
+# lowers it (`_jax_branch`). A composed call inside an arm, such as
+# `x <= 0 ? 0.0 : normal(a, b).cdf(log(x))`, is spliced into that source with
+# the callee's operations embedded as objects, among them a law's prepared
+# `standardized` child. The recipe source keeps those objects; the branch's
+# rebuilt arm records embed execution copies whose plans were discarded
+# (`_execution_copy_object`), from which nothing can be emitted. The arms stay
+# lazy: the source is an `if`, `&&` or `||`, each arm its own lambda.
+function _cpp_branch_recipe(ctx, recipe::Recipe, op::_KernelSourceOp, args)
+    source = recipe.source
+    names = _recipe_source_names(recipe)
+    source isa Expr && source.head in (:if, :&&, :||) && length(names) == length(args) ||
+        return _cpp_call(ctx, op.f, args)
+    _cpp_lambda(ctx, source; locals = Dict{Symbol,Any}(zip(names, args)),
+                mod = _kernel_endpoint_source_module(op), captures = _jax_captures(op.f.call),
+                arguments = names)
 end
 
 function _cpp_authored_check(ctx, ::_AuthoredInputCheck{T,Name}, args) where {T,Name}
@@ -797,7 +850,8 @@ function _cpp_plan_body!(ctx, plan::Plan, values)
         value = if op isa _BoundConstant
             _cpp_error(ctx, "bound numerical data must remain runtime HAVE inputs")
         elseif op isa _KernelSourceOp
-            _cpp_call(ctx, op.f, args)
+            op.f isa _KernelBranch ? _cpp_branch_recipe(ctx, recipe, op, args) :
+                _cpp_call(ctx, op.f, args)
         elseif op isa _AuthoredScanOp
             _cpp_scan!(ctx, op, args)
         elseif op isa _AuthoredPlateOp

@@ -25,12 +25,12 @@ function _cell_distribution_call(rhs, what; one = false, whole = rhs)
     parts = _constructor_parts(rhs)
     parts === nothing && return rhs
     f = parts.head
-    (_scalar_sampling_constructor(rhs) || f in _VECTOR_PARAMETER_FAMILIES) || return rhs
+    (_scalar_sampling_constructor(rhs) || _symbol_in(f, _VECTOR_PARAMETER_FAMILIES)) || return rhs
     if one || !parts.dotted
         return _one_distribution_call(what, rhs,
             whole, nothing; named = false)
     end
-    args = Any[i == 1 && f in _DISTRIBUTION_WRAPPERS ?
+    args = Any[i == 1 && _symbol_in(f, _DISTRIBUTION_WRAPPERS) ?
         _cell_distribution_call(a, what; whole) : a
         for (i, a) in enumerate(parts.args)]
     return Expr(:., f, Expr(:tuple, args...))
@@ -60,7 +60,7 @@ function _scalar_parameter_names(args)
     return out
 end
 _scalar_prior_object(ex) = Meta.isexpr(ex, :call) && !isempty(ex.args) &&
-    (ex.args[1] in _SCALAR_PRIOR_HEADS || ex.args[1] in (:truncated, :restricted) &&
+    (_symbol_in(ex.args[1], _SCALAR_PRIOR_HEADS) || _symbol_in(ex.args[1], (:truncated, :restricted)) &&
         length(ex.args) >= 2 && _scalar_prior_object(ex.args[2]))
 
 # Sampled model values that hold numbers, so that reading one at an index
@@ -73,19 +73,19 @@ function _number_value_names(args, data::Set{Symbol})
     add!(name) = name isa Symbol && !(name in data) && push!(out, name)
     for st in args
         st isa Expr || continue
-        if Meta.isexpr(st, :call, 3) && st.args[1] in (:~, :.~)
+        if Meta.isexpr(st, :call, 3) && _symbol_in(st.args[1], (:~, :.~))
             add!(_declared_value_name(st.args[2]))
         elseif Meta.isexpr(st, :macrocall, 3) && st.args[1] === Symbol("@plate") &&
                 Meta.isexpr(st.args[3], :for) && Meta.isexpr(st.args[3].args[1], :(=), 2)
             ivar = st.args[3].args[1].args[1]
             for c in st.args[3].args[2].args
-                Meta.isexpr(c, :call, 3) && c.args[1] in (:~, :.~) &&
+                Meta.isexpr(c, :call, 3) && _symbol_in(c.args[1], (:~, :.~)) &&
                     Meta.isexpr(c.args[2], :ref) && length(c.args[2].args) >= 2 &&
                     c.args[2].args[2] === ivar || continue
                 rhs = c.args[3]
                 _cell_row_lhs(c.args[2], ivar) && (add!(c.args[2].args[1]); continue)
                 (length(c.args[2].args) == 2 ? _scalar_prior_object(rhs) :
-                    Meta.isexpr(rhs, :call) && rhs.args[1] in (:MvNormal, :MvNormalCholesky)) ||
+                    Meta.isexpr(rhs, :call) && _symbol_in(rhs.args[1], (:MvNormal, :MvNormalCholesky))) ||
                     continue
                 add!(c.args[2].args[1])
             end
@@ -93,7 +93,7 @@ function _number_value_names(args, data::Set{Symbol})
                 Meta.isexpr(st.args[end], :block)
             for c in st.args[end].args
                 lhs = Meta.isexpr(c, :(=), 2) ? c.args[1] :
-                    Meta.isexpr(c, :call, 3) && c.args[1] in (:~, :.~) ? c.args[2] : nothing
+                    Meta.isexpr(c, :call, 3) && _symbol_in(c.args[1], (:~, :.~)) ? c.args[2] : nothing
                 Meta.isexpr(lhs, :ref) && add!(lhs.args[1])
             end
         end
@@ -104,7 +104,7 @@ end
 # The value a declaration's left-hand side names: `x`, `x[…]`, `eachrow(B[…])`.
 _declared_value_name(lhs::Symbol) = lhs
 _declared_value_name(lhs::Expr) = Meta.isexpr(lhs, :ref) ? _declared_value_name(lhs.args[1]) :
-    Meta.isexpr(lhs, :call, 2) && lhs.args[1] in (:eachrow, :eachcol) ?
+    Meta.isexpr(lhs, :call, 2) && _symbol_in(lhs.args[1], (:eachrow, :eachcol)) ?
         _declared_value_name(lhs.args[2]) : nothing
 _declared_value_name(lhs) = nothing
 
@@ -131,7 +131,7 @@ function _scope_sized_cell_latents(st, taken, data)
     for c in loop.args[2].args
         c isa Expr && _is_broadcast_sample(c) &&
             _cell_sized_lhs(c.args[2]) && c.args[2].args[1] isa Symbol &&
-            c.args[2].args[1] ∉ data || continue
+            !_symbol_in(c.args[2].args[1], data) || continue
         name = c.args[2].args[1]
         cellname = _cell_scan_fresh!(taken, Symbol(:_rkppl_cell_, name))
         body = _hsubst(body, Dict(name => Expr(:ref, cellname, ivar)))
@@ -144,10 +144,10 @@ function _is_cell_array_latent(c, ivar::Symbol, data::Set{Symbol})
     Meta.isexpr(c, :call, 3) && c.args[1] === :.~ && _is_cell_latent_object(c.args[3]) ||
         return false
     lhs = c.args[2]
-    _cell_row_lhs(lhs, ivar) && return lhs.args[1] ∉ data
+    _cell_row_lhs(lhs, ivar) && return !_symbol_in(lhs.args[1], data)
     cell = _cell_sized_lhs(lhs) ? lhs.args[1] : lhs
     return Meta.isexpr(cell, :ref, 2) && cell.args[1] isa Symbol &&
-        cell.args[2] === ivar && !(cell.args[1] in data)
+        cell.args[2] === ivar && !(_symbol_in(cell.args[1], data))
 end
 
 _is_cell_latent_object(ex) = _scalar_prior_object(ex) ||
@@ -383,7 +383,7 @@ function _expand_cell_array_latents(st, taken, scope::_CellLatentScope)
         "yet; iterate `eachindex`, `axes` or a range")
     fresh(base) = _cell_scan_fresh!(taken, base)
     iterator = deepcopy(domain)
-    if Meta.isexpr(iterator, :call) && iterator.args[1] in (:eachindex, :axes)
+    if Meta.isexpr(iterator, :call) && _symbol_in(iterator.args[1], (:eachindex, :axes))
         iterator.args[1] = GlobalRef(Base, iterator.args[1])
     end
     indices = Expr(:call, GlobalRef(Base, :collect), iterator)
@@ -408,7 +408,7 @@ function _expand_cell_array_latents(st, taken, scope::_CellLatentScope)
             cx.defined[c.args[1].args[1]] = c.args[2]
         elseif Meta.isexpr(c, :call, 3) && c.args[1] === :~ &&
                 Meta.isexpr(c.args[2], :ref, 2) && c.args[2].args[2] === ivar &&
-                c.args[2].args[1] isa Symbol && !(c.args[2].args[1] in scope.data)
+                c.args[2].args[1] isa Symbol && !_symbol_in(c.args[2].args[1], scope.data)
             push!(cx.scalars, c.args[2].args[1])
         end
         (cell_position ∉ observations && _is_cell_array_latent(c, ivar, scope.data)) ||
@@ -560,7 +560,7 @@ _is_cell_latent_block(c) = Meta.isexpr(c, :(=), 2) && Meta.isexpr(c.args[2], :ca
 # local names do.
 function _program_value_names!(out::Set{Symbol}, ex)
     ex isa Expr || return out
-    if Meta.isexpr(ex, :(=), 2) || Meta.isexpr(ex, :call, 3) && ex.args[1] in (:~, :.~)
+    if Meta.isexpr(ex, :(=), 2) || Meta.isexpr(ex, :call, 3) && _symbol_in(ex.args[1], (:~, :.~))
         lhs = Meta.isexpr(ex, :(=)) ? ex.args[1] : ex.args[2]
         name = _declared_value_name(lhs)
         name isa Symbol && push!(out, name)
@@ -577,7 +577,7 @@ end
 _is_cell_joint_candidate(c, ivar::Symbol, data::Set{Symbol}) =
     Meta.isexpr(c, :call, 3) && c.args[1] === :~ &&
     Meta.isexpr(c.args[2], :ref, 2) && c.args[2].args[1] isa Symbol &&
-    c.args[2].args[2] === ivar && !(c.args[2].args[1] in data) &&
+    c.args[2].args[2] === ivar && !(_symbol_in(c.args[2].args[1], data)) &&
     Meta.isexpr(c.args[3], :call) && _external_rhs(c.args[3])
 
 # The resolved RHS and its geometry, when that geometry is not one scalar
@@ -621,7 +621,7 @@ function _expand_cell_joint_latents(st, taken, data::Set{Symbol}, mod::Module,
     cellnames = _program_value_names!(union(names, Set([ivar])), loop)
     fresh(base) = _cell_scan_fresh!(taken, base)
     iterator = deepcopy(domain)
-    if Meta.isexpr(iterator, :call) && iterator.args[1] in (:eachindex, :axes)
+    if Meta.isexpr(iterator, :call) && _symbol_in(iterator.args[1], (:eachindex, :axes))
         iterator.args[1] = GlobalRef(Base, iterator.args[1])
     end
     indices = Expr(:call, GlobalRef(Base, :collect), iterator)

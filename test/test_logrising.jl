@@ -81,4 +81,23 @@ end
         (reference(2.5, 3.0)[2], SpecialFunctions.digamma(5.5))))
 end
 
+@testset "a Float32 shape has a Float32 cotangent of the Float64 partial" begin
+    # The graph declares its value and partials Float64 for every real input;
+    # the cotangent of an active Float32 shape is that partial in Float32.
+    for (a, m) in ((2.5f0, 3), (2.5f0, 17), (256f0, 65), (2.5f0, 3.5f0))
+        reverse = Enzyme.autodiff(Enzyme.ReverseWithPrimal, Enzyme.Const(rising),
+            Enzyme.Active, Enzyme.Active(a), Enzyme.Const(m))
+        @test reverse[2] === rising(a, m)
+        @test reverse[1][1] === Float32(shape_cut(a, m)[2])
+        @test reverse[1][1] ≈ reference(a, m)[2] rtol = 2e-6
+    end
+    reverse = Enzyme.autodiff(Enzyme.Reverse, Enzyme.Const(rising),
+        Enzyme.Active, Enzyme.Active(2.5f0), Enzyme.Active(3f0))
+    @test reverse[1] === Float32.(Base.tail(both_cut(2.5f0, 3f0)))
+    # A Float32 shape beside a Float64 count keeps each cotangent's own type.
+    reverse = Enzyme.autodiff(Enzyme.Reverse, Enzyme.Const(rising),
+        Enzyme.Active, Enzyme.Active(2.5f0), Enzyme.Active(3.0))
+    @test reverse[1] === (Float32(both_cut(2.5f0, 3.0)[2]), both_cut(2.5f0, 3.0)[3])
+end
+
 end

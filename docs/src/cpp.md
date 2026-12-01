@@ -42,6 +42,11 @@ Input annotations supply concrete types. For untyped ports, pass
 An existing `Plan` can also be passed to `cpp_source`. `name` selects the C-linkage
 function name and must be a valid C identifier.
 
+The source text depends only on the plan and these arguments: the same plan
+emits the same bytes in any Julia process, whatever was built there earlier, so
+a hash of the source identifies it. Names the program generates are numbered in
+the order they are emitted.
+
 Declared argument types remain contracts, including unused arguments of a
 selected child call. The emitter proves these checks from the concrete ABI
 and operation types; `types=` does not override an authored declaration.
@@ -130,6 +135,15 @@ raises an error. Scalar `float` preserves Julia's result type, including
 Scalar `zero`, `one` and `floatmax` use the operand's type while retaining
 evaluation of an instance argument. Recorded helpers can provide fixed
 algorithm literals; numerical model settings still belong in runtime HAVEs.
+
+With SpecialFunctions loaded, `loggamma`, `erf` and `erfc` of a floating-point
+operand translate to the C++ standard library's `lgamma`, `erf` and `erfc`.
+`gamma_inc(a, z)` of two `Float64` operands has no library counterpart; it
+emits ReactiveKernels' own lower series and upper continued fraction as
+runtime loops, so an AD compiler can differentiate it in the shape too. Its
+values agree with SpecialFunctions to rounding rather than bit for bit, and a
+negative operand or the point (0, 0) is a math domain error. Other
+SpecialFunctions functions, such as `erfcx`, are not translated yet.
 
 An external AD compiler can introduce additional math-library symbols. For
 example, ordinary Enzyme reverse differentiation of an active `loggamma`
