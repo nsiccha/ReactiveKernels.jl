@@ -16,6 +16,17 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.453
+
+A value that a cell or partition query computes at one row keeps that row when
+its entry is not a number. A gather from a vector holding one array per row
+(`cells[index]`, one subject's observations per entry) read at one row gave
+that entry's array itself, and the plate reading it took the array for its
+own rows: a one-cell plate over a subject's five observations stopped with
+`internal: a plate of one cell by construction has axes (Base.OneTo(5),)`.
+Such an entry is now held as one cell, as an authored plate's own cell at one
+row is. A value whose entries are numbers is computed as before.
+
 ## 0.1.452
 
 `jax_source` reads a vector's adjoint or transpose as the matrix of one row

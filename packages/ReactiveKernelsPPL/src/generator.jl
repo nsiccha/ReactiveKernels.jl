@@ -2770,6 +2770,12 @@ _mi_row_value(x::Number, i) = x
 _ppl_range_values(x::Number, indices) = x
 # Its source lets a non-allocating kernel gather into a buffer of its own.
 @traceable _ppl_range_values(x::AbstractArray, indices) = x[indices]
+# It reads `x` at `indices` only, so a cell or partition query computes `x` at
+# the selected rows (`ReactiveKernels._cell_gather_call`) and reads that window
+# as the gather reads the whole value: one row as its entry, several rows in
+# the order read. A number has no rows and stays shared.
+@inline _ppl_range_values(x::ReactiveKernels._CellWindow, indices) = x[indices]
+ReactiveKernels._cell_gather_call(::typeof(_ppl_range_values)) = true
 # The selected rows (columns) of a matrix holding one slice per observation.
 @traceable _ppl_range_rows(x::AbstractMatrix, indices) = x[indices, :]
 @traceable _ppl_range_cols(x::AbstractMatrix, indices) = x[:, indices]
