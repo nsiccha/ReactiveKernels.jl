@@ -25,8 +25,10 @@ called per cell. Before, the name `Inf` as a cell prior's bound became a
 value computed in every cell, which the layout took for a finite upper bound,
 so the parameter took a bounded transform and the density was NaN. Julia
 prints the number `Inf` as `Inf`, so a program printed as text and parsed
-back now evaluates as the original. A model name or a model-module binding
-of the same spelling still shadows the number.
+back now evaluates as the original. A keyword shorthand naming one in a
+cell, `f(x[i]; pi)`, passes the number, as Julia's `f(x[i]; pi = pi)` does. A
+model name or a model-module binding of the same spelling still shadows the
+number.
 
 ## 0.1.300
 

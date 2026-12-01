@@ -278,6 +278,22 @@ end
     @test transform_of(built, :v) === :floored
 end
 
+# Julia reads the keyword shorthand `f(x; pi)` as `f(x; pi = pi)`.
+keyed(v; pi = 1.0) = v * pi
+
+@testset "a keyword shorthand naming a Base number in a plate cell" begin
+    data = (; x, y)
+    ast = quote
+        b ~ Normal(0, 1)
+        @plate for i in eachindex(y)
+            t = keyed(x[i]; pi)
+            y[i] ~ Normal(b * t, 1)
+        end
+    end
+    check(lowered(ast, data), data, (p, d) -> logpdf(Normal(0, 1), p.b) +
+        sum(logpdf.(Normal.(p.b .* d.x .* pi, 1), d.y)))
+end
+
 @testset "a model name shadows Inf in a plate cell" begin
     data = (; x, y, s = scales)
     ast = quote
