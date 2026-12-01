@@ -85,7 +85,12 @@ function representable_names(prepared)
         tail(last(filter(a -> !(a isa LineNumberNode), ex.args))) : ex
     test(ex) = ex isa Expr && ex.head === :call && length(ex.args) == 2 &&
         operation(first(ex.args)) === Laws._representable_log_scale
-    named(ex) = (value = tail(ex); test(value) || value in names)
+    # An inlined call's result passes through `identity` on its way to the
+    # name the law gives it (the check of the call, RK 0.1.443): the value
+    # keeps being the test's.
+    passed(ex) = ex isa Expr && ex.head === :call && length(ex.args) == 2 &&
+        operation(first(ex.args)) === identity && ex.args[2] in names
+    named(ex) = (value = tail(ex); test(value) || value in names || passed(value))
     changed = true
     function visit(ex)
         ex isa RK._PlateProgram && return visit(ex.ast)

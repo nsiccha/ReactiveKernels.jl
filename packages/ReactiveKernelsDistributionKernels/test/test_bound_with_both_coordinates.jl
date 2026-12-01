@@ -64,7 +64,14 @@ const SETTINGS = Dict{Symbol,Any}(
     :student_t => ((nu = 4.0, location = 0.3), 0.7),
     :lognormal => ((location = 0.3,), 1.3),
     :gamma => ((shape = 2.5,), 1.3),
+    :inverse_gaussian => ((lambda = 2.0,), 1.3),
 )
+
+# The laws whose density from the coordinate multiplies by a reciprocal (a
+# reciprocal scale; the rate, for Gamma). The inverse Gaussian's density from
+# its log mean reads the log ratio of the observation and the mean
+# (`rk_expm1`): it takes no exponential of the coordinate and decides nothing.
+_has_reciprocal(name) = name !== :inverse_gaussian
 
 # How the ordinary density moves with a supplied logarithm that does not belong
 # to the supplied parameter. A scale's logarithm is the density's normalizer.
@@ -73,41 +80,63 @@ const SETTINGS = Dict{Symbol,Any}(
 # into the rate by one quotient, and the logarithm of that rate is one recipe
 # where reading the bound logarithm and adjusting it would be two.
 function _slope(name, parameter)
+    # The inverse Gaussian's ordinary density reads its mean alone.
+    name === :inverse_gaussian && return 0.0
     name === :gamma || return -1.0
     parameter === :rate ? SETTINGS[:gamma][1].shape : 0.0
 end
 
+# The kernels declare their arrays and hand them to the plate, so a cell's
+# arguments are the plate's own. A cell that reads its law's arguments by
+# index from undeclared arrays computes them itself, and such a cell is
+# evaluated whole, its checks first (RK 0.1.448): nothing is then shared among
+# the cells, whatever the law. `pv` carries the parameter and `cv` the
+# coordinate; the shared kernel takes one coordinate for every cell.
 _cell_name(name, parameter, tag) = Symbol(:_cells_, name, :_, parameter, :_, tag)
 for (name, parameter, coordinate) in CLASS
     haskey(SETTINGS, name) || continue
     alias = Symbol(:_law_, name)
     isdefined(@__MODULE__, alias) || @eval const $alias = Laws.$name
     others = Any[Expr(:kw, key, value) for (key, value) in pairs(SETTINGS[name][1])]
-    for (tag, bound) in ((:both, (parameter => :(p[i]), coordinate => :(c[i]))),
-                         (:parameter, (parameter => :(p[i]),)),
-                         (:coordinate, (coordinate => :(c[i]),)),
-                         (:shared, (coordinate => :c,)))
+    for (tag, c, arguments, cell, bound) in (
+            (:both, :(c::Vector{Float64}), (:x, :p, :c), (:xv, :pv, :cv),
+                (parameter => :pv, coordinate => :cv)),
+            (:parameter, :(c::Vector{Float64}), (:x, :p), (:xv, :pv), (parameter => :pv,)),
+            (:coordinate, :(c::Vector{Float64}), (:x, :c), (:xv, :cv), (coordinate => :cv,)),
+            (:shared, :(c::Float64), (:x,), (:xv,), (coordinate => :c,)))
         keywords = Any[Expr(:kw, key, value) for (key, value) in bound]
         call = Expr(:., Expr(:call, alias, Expr(:parameters, keywords..., others...)),
                     QuoteNode(:logpdf))
-        @eval @kernel $(_cell_name(name, parameter, tag))(x, p, c) = begin
-            cells = plate(1:length(x)) do i
-                $call(x[i])
-            end
+        body = Expr(:do, Expr(:call, :plate, arguments...),
+            Expr(:->, Expr(:tuple, cell...), Expr(:block, :($call(xv)))))
+        @eval @kernel $(_cell_name(name, parameter, tag))(x::Vector{Float64},
+                p::Vector{Float64}, $c) = begin
+            cells = $body
         end
     end
 end
 
 _prepared(name, parameter, tag) = prepare(extract(
     getfield(@__MODULE__, _cell_name(name, parameter, tag)); have = (:x, :p, :c), want = :cells))
-_program(prepared) = string(Base.remove_linenums!(RK.code_expr(prepared)))
-_reads(program, port) = occursin(string("##", port, "_binding#"), program)
 
-# The recipes of a prepared plate's cell.
-function _cell_recipes(prepared)
+# The selected plan of a prepared plate's cell, and its recipes.
+function _cell_plan(prepared)
     plate = only(r for r in prepared.plan.recipes if r.op isa RK._AuthoredPlateOp)
-    getfield(plate.op, :kernel).plan.recipes
+    getfield(plate.op, :kernel).plan
 end
+_cell_recipes(prepared) = _cell_plan(prepared).recipes
+# Whether a cell reads the argument `name` of its plate: its selected plan
+# consumes that input.
+function _reads(prepared, name::Symbol)
+    cell = _cell_plan(prepared)
+    have = Set(RK.canon_id(cell.graph, v.id) for v in cell.have)
+    any(v -> v.name === name, RK._needed_have(cell.graph, cell, have))
+end
+# Whether a cell binds the law's port `port` to a value it computes and reads
+# that binding: a selected recipe produces it.
+_binds(prepared, port::Symbol) = any(
+    r -> startswith(String(only(r.outputs).name), string("##", port, "_binding#")),
+    _cell_recipes(prepared))
 # Whether a cell converts a log coordinate: a recipe that is `exp` of one value,
 # whatever it costs.
 _converts(recipes) = any(r -> length(r.inputs) == 1 &&
@@ -120,11 +149,12 @@ using .PreparedProgramCalls: decides_representable as _decides_representable,
 _agrees(a, b) = isequal(a, b) || isapprox(a, b; rtol = 1e-13)
 
 @testset "the laws with a costed route for a log coordinate" begin
-    # Every law that standardizes by a scale, the exponential law, and Gamma
-    # in each of its three coordinates.
+    # Every law that standardizes by a scale, the exponential law, Gamma in
+    # each of its three coordinates, and the inverse Gaussian's mean.
     @test CLASS == sort!([(:cauchy, :scale, :log_scale), (:exponential, :scale, :log_scale),
         (:gamma, :mu, :log_mu), (:gamma, :rate, :log_rate), (:gamma, :scale, :log_scale),
-        (:laplace, :scale, :log_scale), (:logistic, :scale, :log_scale),
+        (:inverse_gaussian, :mu, :log_mu), (:laplace, :scale, :log_scale),
+        (:logistic, :scale, :log_scale),
         (:lognormal, :scale, :log_scale), (:normal, :scale, :log_scale),
         (:student_t, :scale, :log_scale)])
     @test issubset(first.(CLASS), keys(SETTINGS))
@@ -148,17 +178,17 @@ end
     # logarithm wherever the ordinary density has a use for it: a logarithm
     # that belongs to another number moves the density by its slope.
     slope = _slope(name, parameter)
-    @test _reads(_program(both), parameter)
-    @test _reads(_program(both), coordinate) == (slope != 0)
+    @test _reads(both, :pv)
+    @test _reads(both, :cv) == (slope != 0)
     @test !_converts(both)
     @test both(x, p, log.(other)) ≈ own(x, p, log.(p)) .+ slope .* (log.(other) .- log.(p)) rtol=1e-13
     slope == 0 || @test !isapprox(both(x, p, log.(other)), linked(x, p, log.(other)); rtol = 1e-3)
 
     # Each coordinate alone keeps its own route: the parameter alone takes no
     # exponential, and the log coordinate alone is never converted.
-    @test _reads(_program(own), parameter)
+    @test _reads(own, :pv)
     @test !_converts(own)
-    @test _reads(_program(linked), coordinate)
+    @test _reads(linked, :cv)
     @test !_converts(linked)
     @test linked(x, p, log.(p)) ≈ own(x, p, log.(p)) rtol=1e-13
     @test both(x, p, log.(p)) ≈ own(x, p, log.(p)) rtol=1e-13
@@ -167,7 +197,7 @@ end
     # (the rate, for Gamma), once per cell where the cells differ. The two
     # other bindings take none.
     parts = _reciprocals(linked)
-    @test !isempty(parts) && all(>(0), parts)
+    @test _has_reciprocal(name) ? !isempty(parts) && all(>(0), parts) : isempty(parts)
     @test isempty(_reciprocals(own))
     @test isempty(_reciprocals(both))
 
@@ -178,9 +208,9 @@ end
     # which a scale or a mean supplies through one more recipe.)
     shared = _prepared(name, parameter, :shared)
     parts = _reciprocals(shared)
-    @test !isempty(parts) && all(==(0), parts)
+    @test _has_reciprocal(name) ? !isempty(parts) && all(==(0), parts) : isempty(parts)
     decided = _decides_representable(shared)
-    @test !isempty(decided)
+    @test isempty(decided) != _has_reciprocal(name)
     name === :gamma && parameter !== :rate || @test all(==(0), decided)
     for c in (log(p[1]), -800.0, 800.0)
         @test all(_agrees.(shared(x, p, c), linked(x, p, fill(c, 5))))
@@ -273,9 +303,8 @@ end
 
 @testset "the exponential forward law's emission cells read the scales" begin
     emissions = prepare(Laws._exponential_hmm_log_emissions)
-    program = _program(emissions)
-    @test _reads(program, :scale)
-    @test _reads(program, :log_scale)
+    @test _binds(emissions, :scale)
+    @test _binds(emissions, :log_scale)
 
     observed = [0.4 1.1; 2.0 0.3; 0.9 0.8; 1.7 2.2; 0.2 0.6]
     scales = [2.0 0.5; 0.7 1.4]
