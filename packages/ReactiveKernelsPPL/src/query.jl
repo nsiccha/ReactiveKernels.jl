@@ -370,8 +370,12 @@ end
 _same_layout(a::LayoutTable, b::LayoutTable) = a.total == b.total &&
     length(a.entries) == length(b.entries) &&
     all(x.name === y.name && x.offset == y.offset && x.size == y.size && x.dims == y.dims &&
-        isequal(x.labels, y.labels) for (x, y) in zip(a.entries, b.entries)) &&
+        _same_labels(_held_labels(x), _held_labels(y)) for (x, y) in zip(a.entries, b.entries)) &&
     isequal(a.axis_labels, b.axis_labels)
+# Labels held as a name and a shape are the same when those are: comparing
+# two bindings' layouts builds none.
+_same_labels(x::_IndexedLabels, y::_IndexedLabels) = x.name === y.name && x.dims == y.dims
+_same_labels(x, y) = isequal(_entry_labels(x), _entry_labels(y))
 
 # A built graph evaluates the program its build generated. A binding that
 # generates the same program (other row counts, parameter extents, level labels

@@ -7,8 +7,9 @@ using ReactiveKernels, ReactiveKernelsPPL, Test
 # a 70-statement BRM program bound in about 8.5 ms whatever the data size).
 # The cache is internal; these tests pin that a cached binding equals an
 # uncached one, that rebinding adds no analyses, that keys are exact, that a
-# binding computes a value of a column once, and that the cache lives only
-# as long as its lowering.
+# binding computes a value of a column once, that the axes of a bound value
+# are walked once per structure and data facts, and that the cache lives
+# only as long as its lowering.
 
 const _SCACHE = ReactiveKernelsPPL
 
@@ -204,6 +205,244 @@ const _SCACHE_LEAVES = [
     end
 end
 
+# The axes of a value on a bound plan follow from the plan's expressions and,
+# at the leaves, from facts of the bound data (a column's axes, a level
+# count). Validation asks for a location's axes three times per binding, and
+# each time walked its whole expression (snag rkppl-bind-data-c8dac791: most
+# of a binding of a 13-term BRM program). A walk now runs once per structure
+# and per value of the facts it read; a later binding reads those facts again
+# and takes the recorded axes when they are equal.
+_scache_fact_memos(plan) =
+    [v for v in values(_scache_entries(plan)) if v isa _SCACHE._DataFactMemo]
+_scache_bound_axes(b, name) = _SCACHE._value_axes(b, name; data_axes = true)
+
+@testset "structural cache: bound axes once per structure and data facts" begin
+    unbound = _scache_lower(_scache_design(4))
+    bind_data(unbound, _scache_design(5))
+    memos = _scache_fact_memos(unbound)
+    @test !isempty(memos)
+    recorded() = [length(m.results) for m in memos]
+    first_design = recorded()
+    @test sum(first_design) > 0
+    # The same facts again: every analysis is read from its record.
+    bind_data(unbound, _scache_design(5))
+    @test recorded() == first_design
+    @test length(_scache_fact_memos(unbound)) == length(memos)
+    # Another row count is another value of a fact: one more record, kept
+    # beside the first, so designs of both sizes read theirs from then on.
+    bind_data(unbound, _scache_design(9))
+    two_designs = recorded()
+    @test all(two_designs .>= first_design) && sum(two_designs) > sum(first_design)
+    for n in (5, 9, 5, 9)
+        bind_data(unbound, _scache_design(n))
+    end
+    @test recorded() == two_designs
+    @test length(_scache_fact_memos(unbound)) == length(memos)
+    # Each analysis keeps a bounded number of records.
+    for n in 10:(12 + _SCACHE._DATA_FACT_RESULTS)
+        bind_data(unbound, _scache_design(n))
+    end
+    @test maximum(recorded()) == _SCACHE._DATA_FACT_RESULTS
+    # The recorded axes are the ones a walk computes, for every definition
+    # and for designs read from a record or not.
+    for n in (5, 9, 30, 9)
+        b = bind_data(unbound, _scache_design(n))
+        for d in _SCACHE._definitions(b)
+            walked = _scache_bound_axes(b, d.name)
+            cached = _SCACHE._with_structural_cache(() -> _scache_bound_axes(b, d.name))
+            @test isequal(cached, walked)
+            # A caller owns its result.
+            cached === nothing || @test cached !==
+                _SCACHE._with_structural_cache(() -> _scache_bound_axes(b, d.name))
+        end
+    end
+    # The location's rows are among the recorded axes.
+    bind_data(unbound, _scache_design(7))
+    @test any(m -> any(r -> last(r) == Any[7], m.results), _scache_fact_memos(unbound))
+end
+
+# A location that reads one definition through each of its terms
+# (`b[g, 1] .+ b[g, 2] .* x .+ …`, the shape of a varying-effects block)
+# walked that definition once per term. A recorded walk now keeps the
+# definitions it has walked, so a first binding of a row count walks each once.
+_scache_mentions(ex, name::Symbol) = ex === name ? 1 :
+    ex isa Expr ? sum(a -> _scache_mentions(a, name), ex.args; init = 0) : 0
+
+@testset "structural cache: a walk reads a definition's axes once" begin
+    model = @rkppl begin
+        s ~ Exponential(1)
+        z[levels(g), 1:3] .~ Normal.(0, 1)
+        b = 2 .* z
+        r = b[g, 1] .+ b[g, 2] .* x .+ b[g, 3] .* w
+        mu = exp.(r)
+        y .~ Normal.(mu, s)
+    end
+    data(n) = (; g = [isodd(i) ? "a" : "b" for i in 1:n], x = collect(1.0:n),
+        w = collect(2.0:(n + 1)), y = zeros(n))
+    unbound = lower_rkppl(model, data(4); conditioned = (:y,))
+    bound = bind_data(unbound, data(4))
+    definitions = collect(_SCACHE._definitions(bound))
+    walk(name) = _SCACHE._declared_dims(_SCACHE._value_metadata(bound, name,
+        Set{Symbol}(); data_axes = true))
+    # A recorded walk of `name`: its axes and the definitions it kept.
+    recorded(name) = _SCACHE._with_structural_cache() do
+        _SCACHE._data_facts(bound, (:walked_definitions_probe, name)) do
+            (walk(name), copy(_SCACHE._data_facts_scratch()[:walked_definitions]))
+        end
+    end
+    # A definition that reads another in three terms holds it once.
+    reads = [(d.name, inner.name) for d in definitions for inner in definitions
+        if _scache_mentions(d.expr, inner.name) >= 3]
+    @test !isempty(reads)
+    for (outer, inner) in reads
+        dims, walked = recorded(outer)
+        @test isequal(dims, walk(outer)) && dims == Any[4]
+        @test length(walked[(inner, true, false, false)]) == 1
+    end
+    # Recorded axes, kept definitions included, equal their recomputation.
+    _SCACHE._STRUCTURAL_CACHE_CHECK[] = true
+    try
+        for n in (4, 7)
+            @test bind_data(unbound, data(n)) isa _SCACHE.StructuralPlan
+        end
+    finally
+        _SCACHE._STRUCTURAL_CACHE_CHECK[] = false
+    end
+end
+
+@testset "structural cache: the check recomputes recorded axes" begin
+    unbound = _scache_lower(_scache_design(4))
+    bind_data(unbound, _scache_design(5))
+    _SCACHE._STRUCTURAL_CACHE_CHECK[] = true
+    try
+        for n in (5, 8, 5)
+            @test bind_data(unbound, _scache_design(n)) isa _SCACHE.StructuralPlan
+        end
+        # Positive control: a record whose result is stale fails the check.
+        memos = [m for m in _scache_fact_memos(unbound) if !isempty(m.results)]
+        @test !isempty(memos)
+        for m in memos
+            m.results = [(facts, Any[:stale]) for (facts, _) in m.results]
+        end
+        @test_throws ErrorException bind_data(unbound, _scache_design(5))
+        empty!(_scache_entries(unbound))
+        @test bind_data(unbound, _scache_design(5)) isa _SCACHE.StructuralPlan
+    finally
+        _SCACHE._STRUCTURAL_CACHE_CHECK[] = false
+    end
+end
+
+# A fact may fail to read (a declared axis the data cannot size) or differ so
+# that the axes no longer agree. Each model binds valid data first, so its
+# axes are recorded, then a design that breaks one: the warm binding fails
+# exactly as an uncached one, and the valid design still binds.
+const _SCACHE_FACTS = [
+    # A location whose rows do not broadcast with the response's.
+    (@rkppl(begin
+        a ~ Normal(0, 1)
+        lx = log.(x .+ 3)
+        mu = a .+ lx
+        y .~ Normal.(mu, 1.0)
+    end), (; x = [0.1, 0.2, 0.3], y = [0.1, 0.2, 0.3]),
+        [(; x = [0.1, 0.2], y = [0.1, 0.2, 0.3]) => "broadcast"]),
+    # A declared axis whose size the data make negative.
+    (@rkppl(begin
+        z[1:length(levels(g)) - 2] .~ Normal.(0, 1)
+        t = sum(z)
+        y .~ Normal.(t, 1.0)
+    end), (; g = ["a", "b", "c"], y = [0.1, 0.2]),
+        [(; g = ["a"], y = [0.1, 0.2]) => "negative size"]),
+    # A scale with the rows of another column than the location's.
+    (@rkppl(begin
+        a ~ Normal(0, 1)
+        mu = a .+ x
+        sd = exp.(w)
+        y .~ Normal.(mu, sd)
+    end), (; x = [0.1, 0.2, 0.3], w = [0.0, 0.1, 0.2], y = [0.1, 0.2, 0.3]),
+        [(; x = [0.1, 0.2, 0.3], w = [0.0, 0.1], y = [0.1, 0.2, 0.3]) => "broadcast"]),
+]
+
+@testset "structural cache: a rebinding reads every data fact" begin
+    for (model, good, bads) in _SCACHE_FACTS
+        unbound = lower_rkppl(model, good; conditioned = (:y,))
+        @test bind_data(unbound, good) isa _SCACHE.StructuralPlan
+        @test !isempty(_scache_fact_memos(unbound))
+        for (bad, fragment) in bads
+            warm = _scache_error(() -> bind_data(unbound, bad))
+            @test warm !== nothing && occursin(fragment, warm)
+            @test warm == _scache_error(() -> _scache_uncached(unbound, bad))
+            @test bind_data(unbound, good) isa _SCACHE.StructuralPlan
+        end
+    end
+end
+
+# A response that holds one array per index is checked on a plan narrowed to
+# each index. Nothing recorded for such a plan is read again, so its axes are
+# walked without a record: a rebinding adds no recorded analysis per index.
+# (The testset "an absent response's per-index operands validate" below pins
+# that a cell whose data do not fit still fails.)
+@testset "structural cache: a narrowed cell plan records no axes" begin
+    src = quote
+        a ~ Normal(0, 1)
+        s ~ Exponential(1)
+        @plate for i in eachindex(y)
+            y[i] .~ Normal.(a .+ x[i], s)
+        end
+    end
+    x = [collect(range(0.0, 1.0; length = 2 + i % 3)) for i in 1:12]
+    fit = Dict{Symbol,Any}(:x => x, :y => [zeros(length(v)) for v in x])
+    plan = lower_rkppl(src, fit; conditioned = (:y,), mod = @__MODULE__)
+    bound = bind_data(plan, fit)
+    recorded = length(_scache_fact_memos(plan))
+    for _ in 1:3
+        bind_data(plan, fit)
+    end
+    @test length(_scache_fact_memos(plan)) == recorded
+    @test recorded < length(x)
+    reference = _scache_uncached(plan, fit)
+    @test isequal(bound.columns, reference.columns)
+    @test _scache_program(bound) == _scache_program(reference)
+end
+
+# A layout holds one label per packed coordinate. Those of a declared array
+# or vector are made from its name and shape, so the layout keeps that
+# recipe and builds the labels when they are first read: reading parameter
+# shapes or generating the program builds none (snag rkppl-bind-data-c8dac791:
+# 42 of 58 layout samples on a 515-coordinate program built labels).
+@testset "layout labels are built when first read" begin
+    source = quote
+        s ~ Exponential(1)
+        v[1:4] .~ Normal.(0, 1)
+        B[1:2, 1:3] .~ Normal.(0, 1)
+        p ~ Dirichlet([1.0, 2.0, 3.0])
+        y .~ Normal.(sum(v) + sum(B) + p[1], s)
+    end
+    data = (; y = [0.1, 0.2])
+    bound = bind_data(lower_rkppl(source, data; conditioned = (:y,)), data)
+    layout = assign_layout(bound)
+    recipes = [getfield(e, :labels) for e in layout.entries
+        if getfield(e, :labels) isa _SCACHE._IndexedLabels]
+    @test length(recipes) == 3
+    built() = count(r -> (@atomic r.labels) !== nothing, recipes)
+    @test built() == 0
+    @test [r.shape for r in parameter_metadata(layout)] == [(), (3,), (4,), (2, 3)]
+    @test kernel_expr(bound, layout) isa Expr
+    @test constrain(layout, zeros(layout.total)) isa NamedTuple
+    @test built() == 0
+    entry(name) = only(e for e in layout.entries if e.name === name)
+    # To a reader they are the labels a layout always held.
+    @test entry(:v).labels == [Symbol("v.", i) for i in 1:4]
+    @test entry(:B).labels == [Symbol("B.", i, ".", j) for j in 1:3 for i in 1:2]
+    @test entry(:p).labels == [Symbol("p.1"), Symbol("p.2")]
+    @test entry(:v).labels isa Vector{Symbol}
+    @test entry(:v).labels === entry(:v).labels
+    @test built() == 3
+    @test coordinate_names(layout) == [:s; entry(:p).labels; entry(:v).labels; entry(:B).labels]
+    # A copy of the layout reads equal labels of its own.
+    copied = deepcopy(layout)
+    @test [e.labels for e in copied.entries] == [e.labels for e in layout.entries]
+end
+
 # Keys hold a column table's names (and value types) as an interned id, not
 # a sorted tuple built per key (snag bind-data-per-de-d92f13be).
 @testset "structural cache: signature ids are exact" begin
@@ -293,12 +532,13 @@ end
 end
 
 # The types Julia holds for the analysis `f` in the compiled and inferred
-# instances of the three helpers that take one, and of the keyword bodies it
+# instances of the four helpers that take one, and of the keyword bodies it
 # generates for two of them (named `#helper#N`).
 function _scache_analysis_types()
     types = Set{Any}()
     for name in names(_SCACHE; all = true)
-        occursin(r"^#?_(structural|structural_set|analysis)(#\d+)?$", string(name)) || continue
+        occursin(r"^#?_(structural|structural_set|analysis|data_facts)(#\d+)?$",
+            string(name)) || continue
         for m in methods(getfield(_SCACHE, name))
             position = findfirst(==(:f), Base.method_argnames(m))
             position === nothing && continue
