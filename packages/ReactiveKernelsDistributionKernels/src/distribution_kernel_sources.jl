@@ -37,7 +37,7 @@ const logbeta = scalar_derivative_rule(
 # General numerical machinery and its derivative graph live in RK proper.
 using ReactiveKernels: _rk_logrising as logrising, _rk_logrising_graph as logrising_graph,
     _LOGRISING_PRODUCT_MAX, _LOGRISING_SHAPE_MAX, _LOGRISING_STIRLING_MIN,
-    _logrising_stirling_min
+    _logrising_stirling_min, _gamma_log_lower_series, _gamma_log_upper_cf
 
 include("gamma_logtails.jl")
 

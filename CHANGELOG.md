@@ -16,6 +16,24 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.461
+
+`cpp_source` translates `SpecialFunctions.gamma_inc(a, z)` of two `Float64`
+operands, in both runtimes. Before, the call raised `CppEmissionError`. No C or
+C++ standard library function computes the regularized incomplete gamma
+functions, and a library routine switches to a finite sum at integer and
+half-integer shapes, which hides the shape from an AD compiler. The emitted
+code therefore computes the pair with ReactiveKernels' own lower series and
+upper continued fraction (`src/gamma_incomplete.jl`, moved here from
+ReactiveKernelsDistributionKernels), as ordinary runtime loops that ordinary
+Enzyme differentiates in the shape and the argument. The values agree with
+SpecialFunctions to about 4e-14 and match it exactly at the edges (a zero or
+infinite operand, NaN). A negative operand and the point (0, 0), where
+SpecialFunctions throws `DomainError`, are math domain errors (status 4 in the
+portable runtime). Near z = a the loops' trip count grows like sqrt(a). With
+it the `cdf`, `ccdf`, `logcdf` and `logccdf` of the `gamma` distribution
+kernel emit as C++. Native Julia, `jax_source` and `js_source` are unchanged.
+
 ## 0.1.460
 
 The Enzyme adapters of rules made by `scalar_derivative_rule` and

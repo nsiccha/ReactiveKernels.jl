@@ -15,6 +15,32 @@ ReactiveKernels._cpp_external_call(ctx, ::typeof(SpecialFunctions.erf), args) =
     ReactiveKernels._cpp_error_function(ctx, "erf", args)
 ReactiveKernels._cpp_external_call(ctx, ::typeof(SpecialFunctions.erfc), args) =
     ReactiveKernels._cpp_error_function(ctx, "erfc", args)
+ReactiveKernels._cpp_external_call(ctx, ::typeof(SpecialFunctions.gamma_inc), args) =
+    ReactiveKernels._cpp_gamma_inc(ctx, args)
+
+# Each arm computes only what it returns: a log-gamma evaluated outside the
+# taken arm would put its pole at a = 0 into the shape derivative.
+ReactiveKernels.@_record_source function ReactiveKernels._gamma_inc_pair(a, z)
+    lower = one(z)
+    upper = zero(z)
+    if isnan(a) | isnan(z)
+        lower = a * z
+        upper = a * z
+    elseif (a == 0) | (z == Inf)
+        lower = one(z)
+        upper = zero(z)
+    elseif (z == 0) | (a == Inf)
+        lower = zero(z)
+        upper = one(z)
+    elseif z < a + 1
+        lower = exp(ReactiveKernels._gamma_log_lower_series(a, z, SpecialFunctions.loggamma(a)))
+        upper = 1 - lower
+    else
+        upper = exp(ReactiveKernels._gamma_log_upper_cf(a, z, SpecialFunctions.loggamma(a)))
+        lower = 1 - upper
+    end
+    return lower, upper
+end
 
 ReactiveKernels.@_record_source ReactiveKernels._logrising_gamma_value(a, m) =
     SpecialFunctions.loggamma(a + m) - SpecialFunctions.loggamma(a)

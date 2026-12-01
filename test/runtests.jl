@@ -282,6 +282,7 @@ const _MATRIX_CORE_TESTS = (
     "test_cpp_declarations.jl",
     "test_cpp_stable_names.jl",
     "test_cpp_error_functions.jl",
+    "test_cpp_gamma_inc.jl",
     "test_logrising.jl",
     "test_js_source.jl",
     "test_js_run.jl",
