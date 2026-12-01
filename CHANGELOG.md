@@ -16,6 +16,20 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.457
+
+`cpp_source` emits one text for one plan, whatever ran earlier in the Julia
+process. A name the program generates, such as the boundary of a composed call
+whose typed arguments the caller does not prove, comes from Julia's
+process-wide `gensym` counter, and the emitted C++ spelled that counter into
+its identifiers: one model emitted in a fresh process and in a session that
+had built other kernels first differed in such names
+(`rk___checked_call_1254` versus `rk___checked_call_5092`), so the two sources
+had different hashes. Generated names now drop the counter, as `jax_source`
+names already did, and a repeated name is numbered in emission order
+(`rk___checked_call`, `rk___checked_call_2`). The compiled functions are
+unchanged.
+
 ## 0.1.456
 
 `jax_source` keeps the event-scheduled subject walk (`_rk_subject_scan`,

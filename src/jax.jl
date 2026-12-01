@@ -616,13 +616,9 @@ _jax_emit!(ctx::_JaxContext, line::AbstractString) =
     push!(ctx.scope.lines, "    "^ctx.scope.indent * line)
 
 # A fresh Python identifier derived from `hint`.
-# A generated name without the counters that differ between builds of one
-# program: a gensym's `#<n>` and a value id's long numeric suffix
-# (`scale_binding_641723669287000073`). Names then follow the program's
-# structure alone, so one declaration emits one module text, and the
-# numbering of repeated names (`cell_2`) follows the emission order.
-_jax_stable_name(hint) =
-    replace(replace(String(Symbol(hint)), r"#\d+" => ""), r"_\d{6,}(?=_|$)" => "")
+# Names follow the program's structure alone (`_stable_generated_name`), so one
+# declaration emits one module text.
+_jax_stable_name(hint) = _stable_generated_name(hint)
 
 # A generated module-level helper's name: an identifier with one leading
 # underscore, so the module's public names are its documented functions
