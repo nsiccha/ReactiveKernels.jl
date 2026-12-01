@@ -37,6 +37,75 @@ function _check_density_structure(built, plan, selected, u, support, reference)
         end
         @test gradient ≈ expected rtol = 1e-6 atol = 1e-8
     end
+    (; query = q, ad)
+end
+
+_density_structure_nodes(x::Expr) = 1 + sum(_density_structure_nodes, x.args; init = 0)
+_density_structure_nodes(x) = 0
+
+@testset "unselected scalar Jacobians read no coordinates" begin
+    model = RKPPLModel(quote
+        sd ~ Exponential(1.0)
+        a ~ Normal(0.0, 1.0)
+        tau ~ Exponential(1.0)
+        loc = a .+ x
+        r[1:R] .~ Normal.(loc, sd)
+        z[1:n] .~ Normal.(0.4, tau)
+    end, @__MODULE__)
+    types = Tuple{DataType,DataType}[]
+    sizes = Tuple{Int,Int}[]
+    for R in (1, 4, 103)
+        x = [0.1i for i in 1:R]
+        plan = bind_data(model(; R, x, n = 2R))
+        built = build_kernel(plan)
+        u = [0.2sin(i) for i in 1:built.layout.total]
+        catalogue = density_factors(built, plan)
+        entry(name) = only(e for e in built.layout.entries if e.name === name)
+        at(name, i = 1) = entry(name).offset + i - 1
+        i = min(R, 2)
+        r = select_factors(catalogue; kind = :prior, site = :r, entries = i)
+        z = select_factors(catalogue; kind = :prior, site = :z, entries = i)
+        # A query retains every catalogue plate, including the unselected
+        # one-cell Jacobian of the other positive scalar. Its empty partition
+        # must read nothing, just as an empty partition of a longer plate does.
+        rq = _check_density_structure(built, plan, r, u,
+            sort([at(:sd), at(:a), at(:r, i)]), point ->
+                Distributions.logpdf(Distributions.Normal(point[at(:a)] + x[i],
+                    exp(point[at(:sd)])), point[at(:r, i)]))
+        zq = _check_density_structure(built, plan, z, u,
+            sort([at(:tau), at(:z, i)]), point ->
+                Distributions.logpdf(Distributions.Normal(0.4, exp(point[at(:tau)])),
+                    point[at(:z, i)]))
+        @test typeof(rq.query) === typeof(zq.query)
+        @test typeof(rq.ad) === typeof(zq.ad)
+        push!(types, (typeof(rq.query), typeof(rq.ad)))
+        push!(sizes, (_density_structure_nodes(code_expr(rq.query)),
+            _density_structure_nodes(code_expr(rq.ad.prepared.kernel))))
+        if R == 4
+            for (selection, ordinary) in ((r, rq.ad), (z, zq.ad))
+                recording = DensityStructureReads(u, Int[])
+                # The public query normalizes its exemplar to a Vector. Type
+                # the same plan on a recorder at the operator-preparation seam
+                # so the ordinary reverse call can expose any base reads.
+                function recorded_prepare(kernel, backend, base, active, context...; kwargs...)
+                    args = (recording, active, context...)
+                    typed = prepare(kernel.plan; exemplars = args)
+                    prepare_ad(typed, backend, args...; kwargs...)
+                end
+                recorded = prepare_query_ad(recorded_prepare, built, plan, selection,
+                    _STRUCTURE_FACTOR_REVERSE, u; coordinates = :support)
+                active = u[recorded.coordinates]
+                expected_value, expected_gradient = ad_value_and_gradient(ordinary, u, active)
+                empty!(recording.reads)
+                value, gradient = ad_value_and_gradient(recorded, recording, active)
+                @test value ≈ expected_value
+                @test gradient ≈ expected_gradient
+                @test isempty(recording.reads)
+            end
+        end
+    end
+    @test all(==(first(types)), types)
+    @test all(==(first(sizes)), sizes)
 end
 
 @testset "independent multivariate draws retain local whole-event evaluation" begin

@@ -149,6 +149,7 @@ const _MATRIX_CORE_TESTS = (
     "test_product_cell_shapes.jl",
     "test_gather_column_shapes.jl",
     "test_scalar_cell_reads.jl",
+    "test_partition_scalar_checks.jl",
     "test_selected_producer_rows.jl",
     "test_view_footprints.jl",
     "test_sparse_product_cells.jl",
