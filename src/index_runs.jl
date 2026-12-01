@@ -326,7 +326,7 @@ function _lower_index_runs_native(body::Expr,ops)
         shared=Dict(s=>Symbol(s,:_index_run_value_,k) for s in selected)
         part,run,lo,hi,linear=(Symbol(metadata,:_,s,:_,k) for s in (:run_partial,:run,:run_lo,:run_hi,:run_linear))
         grouped_body=_index_run_replace(cellbody) do cell
-            if _index_run_read(cell) && cell.args[3]==index && _symbol_haskey(shared, cell.args[2])
+            if _index_run_read(cell) && cell.args[3]===index && _symbol_haskey(shared, cell.args[2])
                 return shared[cell.args[2]::Symbol]
             end
             cell
