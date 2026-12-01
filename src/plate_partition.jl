@@ -23,7 +23,10 @@
 # - `:shared` — computed whole because the evaluation genuinely needs it
 #   whole: a wanted value, or a value read whole by a reader that is itself
 #   at rows or legitimately whole (`sum(x)`, a simplex, the right operand of
-#   `A * w`, an index array);
+#   `A * w`, an index array). A number has no rows, so a value a number's
+#   producer reads whole (`s::Float64 = sum(B)`) is `:shared` even when a
+#   reader at rows reads the number (`eta = rb[g] .+ s`); one it reads at
+#   positions (`s::Float64 = a[1]`) is not: computed at rows, it serves them;
 # - `:whole` — a VIOLATION: a value a reader asked for at rows, computed
 #   whole. Its `reason` says why: `:no_form` (its producer has no row form),
 #   `:untyped` (no row form, and neither a declaration, bound data nor
@@ -111,6 +114,20 @@ end
 _locality_entry(; value, status, reason, reader, source, cell) =
     (; value, status, reason, reader, source, cell)
 
+# Whether `r` reads `cid` (its input `slots`) only at positions: literal ones,
+# however deep in its expression (`a[1]`, `A[1, 2]`, `exp(a[3])`), or one
+# scalar index (`v[i]`). With a row form, `cid` at rows serves such a read
+# (`_cell_scalar_reads`), so the read alone never needs `cid` whole.
+function _locality_position_read(r::Recipe, slots, cid, cidof, type_of)
+    literal = _footprint_literal_read(r)
+    literal === nothing || return first(literal) in slots
+    all(s -> _footprint_inline_positions(r, s) !== nothing, slots) && return true
+    analyzed = _cell_native(r)
+    analyzed === nothing && return false
+    read = _cell_scalar_index(analyzed..., r.inputs, type_of)
+    read !== nothing && cidof(read.array) == cid
+end
+
 """
     _cell_locality(p::Plan, d::_CellPushdowns) -> Vector{NamedTuple}
 
@@ -174,6 +191,15 @@ function _cell_locality(p::Plan, d::_CellPushdowns)
                 return any(s -> !_cell_row_role(f.roles[s]) ||
                                f.roles[s] === :sparse_operand && !(cid in d.pushed), slots)
             end
+            # A number has no rows, so a reader computing one needs what it
+            # reads whole (`s::Float64 = sum(B)` shares `B`), also when a
+            # reader at rows reads the number (`eta = rb[g] .+ s`). Not what
+            # it reads only at positions (`s::Float64 = a[1]`): with a row
+            # form, `cid` at rows serves those, so without one it stays a
+            # violation.
+            all(o -> static_type(o) <: Number, r.outputs) &&
+                !_locality_position_read(r, slots, cid, cidof, static_type) &&
+                return true
             all(whole_ok, outputs)
         end
         legit[cid] = ok
@@ -273,9 +299,10 @@ function _cell_locality(p::Plan, d::_CellPushdowns)
         # were that reader legitimately whole, the value would be `:shared`)
         # is a cascade of it, not a root of its own (snag
         # `partition-locali-a856f493`). Otherwise (a reader computed at rows,
-        # the cell itself, a number, or a reader outside this cell) a reader
-        # reads it in a row role but cannot take it there: its full shape is
-        # not known in that role, and it stays a root.
+        # the cell itself, or a reader outside this cell) a reader reads it in
+        # a row role but cannot take it there: its full shape is not known in
+        # that role, and it stays a root. A value dropped for a number that
+        # reads it whole does not get here: it is `:shared` (`whole_ok`).
         for (k, outputs) in dropped_entries
             any(o -> get(status_of, o, nothing) === :whole, outputs) && continue
             entries[k] = merge(entries[k], (; reason = :unshaped))

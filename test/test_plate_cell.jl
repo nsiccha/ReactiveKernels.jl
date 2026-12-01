@@ -1786,7 +1786,8 @@ end
     return total
 end
 
-# The same `B` read whole by a number: `s` is no violation, so `B` stays a root.
+# The same `B` read whole by a number that the row computation reads: every
+# cell reads all of `s`, so it needs `B` whole (todo `1adg55r`).
 @kernel _cell_dropped_scalar(u::AbstractVector{Float64}, C::AbstractMatrix{Float64},
                              g::AbstractVector{Int}, w::AbstractVector{Float64}) = begin
     zflat::AbstractVector{Float64} = view(u, 1:8)
@@ -1840,28 +1841,131 @@ end
     @test only(e for e in report if e.value === :Z).status === :rows
     full = prepare(_cell_dropped_rows; have = (:u, :C, :g, :w), want = :dens)(u, C, g, w)
     @test [rows(u, C, g, w, i) for i in eachindex(w)] ≈ full
+end
 
-    # A value dropped for a reader that is no violation stays a root: `B` is
-    # dropped for `s = sum(B)`, a number. As a cascade of `s`, the cell would
-    # have no root and `locality = :error` would let it compute `B` and `Z`
-    # whole without a word.
+# Without its declaration, `s` may be an array computed whole: refused as such.
+@kernel _cell_dropped_untyped(u::AbstractVector{Float64}, C::AbstractMatrix{Float64},
+                              g::AbstractVector{Int}, w::AbstractVector{Float64}) = begin
+    zflat::AbstractVector{Float64} = view(u, 1:8)
+    Z::AbstractMatrix{Float64} = reshape(zflat, 4, 2)
+    B = Z * C
+    rb = B[:, 2]
+    s = sum(B)
+    eta = rb[g] .+ s
+    dens = plate(eta, w) do ei, wi
+        -(wi - ei)^2 / 2
+    end
+    total = sum(dens)
+    return total
+end
+
+# A number that reads a value only at positions does not need it whole. `a`
+# has no row form (`cumsum`) and `ra = a[g]` asks for it at rows, so with a
+# literal (`a[1]`, also inside `exp(a[1])`) or a scalar-index (`a[k]`) read `a`
+# stays a violation; `sum(a)` needs all of it.
+@kernel _cell_number_literal(u::AbstractVector{Float64}, g::AbstractVector{Int},
+                             w::AbstractVector{Float64}) = begin
+    zflat::AbstractVector{Float64} = view(u, 1:4)
+    a::AbstractVector{Float64} = cumsum(zflat)
+    ra = a[g]
+    s::Float64 = a[1]
+    eta = ra .+ s
+    dens = plate(eta, w) do ei, wi
+        -(wi - ei)^2 / 2
+    end
+    return sum(dens)
+end
+@kernel _cell_number_inline(u::AbstractVector{Float64}, g::AbstractVector{Int},
+                            w::AbstractVector{Float64}) = begin
+    zflat::AbstractVector{Float64} = view(u, 1:4)
+    a::AbstractVector{Float64} = cumsum(zflat)
+    ra = a[g]
+    s::Float64 = exp(a[1])
+    eta = ra .+ s
+    dens = plate(eta, w) do ei, wi
+        -(wi - ei)^2 / 2
+    end
+    return sum(dens)
+end
+@kernel _cell_number_index(u::AbstractVector{Float64}, k::Int, g::AbstractVector{Int},
+                           w::AbstractVector{Float64}) = begin
+    zflat::AbstractVector{Float64} = view(u, 1:4)
+    a::AbstractVector{Float64} = cumsum(zflat)
+    ra = a[g]
+    s::Float64 = a[k]
+    eta = ra .+ s
+    dens = plate(eta, w) do ei, wi
+        -(wi - ei)^2 / 2
+    end
+    return sum(dens)
+end
+@kernel _cell_number_sum(u::AbstractVector{Float64}, g::AbstractVector{Int},
+                         w::AbstractVector{Float64}) = begin
+    zflat::AbstractVector{Float64} = view(u, 1:4)
+    a::AbstractVector{Float64} = cumsum(zflat)
+    ra = a[g]
+    s::Float64 = sum(a)
+    eta = ra .+ s
+    dens = plate(eta, w) do ei, wi
+        -(wi - ei)^2 / 2
+    end
+    return sum(dens)
+end
+
+@testset "plate_cell: locality — a value a number reads whole is shared, though a reader at rows reads the number" begin
+    have = (:u, :C, :g, :w, :i)
+    u = [0.1 * ((k * 7) % 5 - 1.5) + 0.02 * k for k in 1:8]
+    C = [1.0 0.0; 0.4 0.8]
+    g = [1, 3, 2, 4, 1, 3]
+    w = [0.2, -0.1, 0.4, 0.3, -0.2, 0.1]
+    # `B` is pushed for `rb` and dropped for `s = sum(B)`, a number that
+    # `eta = rb[g] .+ s` reads at every row. The evaluation needs `B` whole
+    # (as for `sum(x)` of an input): `:shared`, not a violation. Before, `B`
+    # was refused, "the value's full shape is not known at rows".
+    scalar = prepare(plate_cell(_cell_dropped_scalar, :dens; index = :i, locality = :error);
+                     have, want = :dens_cell)
+    report = partition_locality(scalar)
+    entry(name) = only(e for e in report if e.value === name)
+    @test all(e.status !== :whole for e in report)
+    @test entry(:s).status === :scalar
+    @test entry(:B).status === :shared && entry(:B).reason === :needed_whole
+    @test entry(:Z).status === :shared && entry(:Z).reason === :needed_whole
+    @test entry(:rb).status === :rows && entry(:eta).status === :rows
+    full = prepare(_cell_dropped_scalar; have = (:u, :C, :g, :w), want = :dens)(u, C, g, w)
+    @test [scalar(u, C, g, w, i) for i in eachindex(w)] ≈ full
+
+    # Control: the same `s` undeclared is refused, as `s` itself, `:untyped`.
     err = try
-        prepare(plate_cell(_cell_dropped_scalar, :dens; index = :i, locality = :error);
+        prepare(plate_cell(_cell_dropped_untyped, :dens; index = :i, locality = :error);
                 have, want = :dens_cell)
         nothing
     catch e
         e
     end
     @test err isa PartitionLocalityError
-    @test [v.value for v in err.violations] == [:B]
-    scalar = prepare(plate_cell(_cell_dropped_scalar, :dens; index = :i, locality = :ignore);
-                     have, want = :dens_cell)
-    report = partition_locality(scalar)
-    @test entry(:s).status === :scalar
-    @test entry(:B).status === :whole && entry(:B).reason === :unshaped && entry(:B).reader === :s
-    @test entry(:Z).status === :whole && entry(:Z).reason === :cascade && entry(:Z).reader === :B
-    full = prepare(_cell_dropped_scalar; have = (:u, :C, :g, :w), want = :dens)(u, C, g, w)
-    @test [scalar(u, C, g, w, i) for i in eachindex(w)] ≈ full
+    @test [(v.value, v.reason) for v in err.violations] == [(:s, :untyped)]
+
+    # A number reading `a` only at positions leaves `a`, which has no row
+    # form, a violation: with one, `a` at rows would serve the read.
+    refused(spec, have) = try
+        prepare(plate_cell(spec, :dens; index = :i, locality = :error); have, want = :dens_cell)
+        nothing
+    catch e
+        e
+    end
+    for (spec, have) in ((_cell_number_literal, (:u, :g, :w, :i)),
+                         (_cell_number_inline, (:u, :g, :w, :i)),
+                         (_cell_number_index, (:u, :k, :g, :w, :i)))
+        err = refused(spec, have)
+        @test err isa PartitionLocalityError
+        @test [(v.value, v.reason) for v in err.violations] == [(:a, :no_form)]
+    end
+    # `sum(a)` needs all of `a`: shared.
+    reduced = prepare(plate_cell(_cell_number_sum, :dens; index = :i, locality = :error);
+                      have = (:u, :g, :w, :i), want = :dens_cell)
+    @test only(e for e in partition_locality(reduced) if e.value === :a).status === :shared
+    full = prepare(_cell_number_sum; have = (:u, :g, :w), want = :dens)(u, g, w)
+    @test [reduced(u, g, w, i) for i in eachindex(w)] ≈ full
 end
 
 # The grouped field BRM emits for `hsgp(x; by = g)`: `vec(sum(PHI .* rows;
