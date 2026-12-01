@@ -679,9 +679,7 @@ function _cpp_call(ctx, f, args)
     elseif f === identity
         return only(args)
     elseif f isa _KernelSource
-        params, body, captures = _jax_op_body(f)
-        return _cpp_lambda(ctx, body; locals = Dict{Symbol,Any}(zip(params, args)),
-                           mod = _kernel_endpoint_source_module(f), captures, arguments = params)
+        return _cpp_source_call(ctx, f, args)
     elseif f isa _KernelSourceOp
         return _cpp_call(ctx, f.f, args)
     elseif f isa Union{_KernelSplit,_KernelReduction}
@@ -689,9 +687,9 @@ function _cpp_call(ctx, f, args)
     elseif f isa _KernelBranch
         return _cpp_branch(ctx, f, args)
     elseif f isa PreparedKernel
-        return _cpp_plan_call(ctx, f.plan, args)
+        return _cpp_prepared_call(ctx, f, args)
     elseif f isa _KernelPreparedChild
-        return _cpp_plan_call(ctx, f.kernel.plan, args)
+        return _cpp_prepared_call(ctx, f.kernel, args)
     elseif f isa KernelSpec
         return _cpp_plan_call(ctx, plan(f), args)
     elseif f isa ScalarDerivativeRule
@@ -829,6 +827,40 @@ function _cpp_branch_recipe(ctx, recipe::Recipe, op::_KernelSourceOp, args)
                 arguments = names)
 end
 
+# A source record is lowered from its generated body, the code native runs.
+# `source` is the recipe source that body was compiled from, when the record
+# is a recipe's own operation.
+function _cpp_source_call(ctx, f::_KernelSource, args, source = _NO_KERNEL_SOURCE)
+    params, body, captures = _jax_op_body(f)
+    source === _NO_KERNEL_SOURCE || (body = _embedded_originals(body, source))
+    _cpp_lambda(ctx, body; locals = Dict{Symbol,Any}(zip(params, args)),
+                mod = _kernel_endpoint_source_module(f), captures, arguments = params)
+end
+
+# A composed call inside a source recipe, such as `normal(a, b).cdf(x)` in an
+# authored loop, is spliced into the recipe with the callee's operations
+# embedded as objects. The generated body keeps execution copies of them, and
+# the copy of a prepared kernel, such as a law's `standardized` child inside
+# a lazy arm of its endpoint, has no plan (`_execution_copy_object`). The
+# recipe source keeps the objects themselves, so the body is lowered with each
+# copy replaced by its object (`_embedded_originals`). The lowered code is
+# otherwise the generated body's, as before.
+function _cpp_source_recipe(ctx, recipe::Recipe, op::_KernelSourceOp, args)
+    f = op.f isa Union{_KernelSplit,_KernelReduction} ? op.f.call : op.f
+    f isa _KernelSource && _has_source(recipe) || return _cpp_call(ctx, op.f, args)
+    _cpp_source_call(ctx, f, args, recipe.source)
+end
+
+# A prepared kernel called as a value is lowered from its plan. An execution
+# copy keeps the compiled body and discards the plan, so it has nothing to
+# lower: say so instead of emitting a call with no value.
+function _cpp_prepared_call(ctx, kernel::PreparedKernel, args)
+    kernel.plan === _EXECUTION_PLAN && _cpp_error(ctx, "the embedded prepared kernel for `",
+        join((v.name for v in outputs(kernel)), ", "),
+        "` is an execution copy whose plan was discarded, so it has no source to emit")
+    _cpp_plan_call(ctx, kernel.plan, args)
+end
+
 function _cpp_authored_check(ctx, ::_AuthoredInputCheck{T,Name}, args) where {T,Name}
     value = _cpp_value(ctx, only(args))
     # The numerical ABI and each emitted operation retain their concrete
@@ -870,7 +902,7 @@ function _cpp_plan_body!(ctx, plan::Plan, values)
             _cpp_error(ctx, "bound numerical data must remain runtime HAVE inputs")
         elseif op isa _KernelSourceOp
             op.f isa _KernelBranch ? _cpp_branch_recipe(ctx, recipe, op, args) :
-                _cpp_call(ctx, op.f, args)
+                _cpp_source_recipe(ctx, recipe, op, args)
         elseif op isa _AuthoredScanOp
             _cpp_scan!(ctx, op, args)
         elseif op isa _AuthoredPlateOp

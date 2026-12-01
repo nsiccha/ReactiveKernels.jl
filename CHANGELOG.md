@@ -16,6 +16,37 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.469
+
+`cpp_source` emits a law endpoint with lazy arms, such as a location-scale
+law's `cdf`, called inside an authored loop:
+
+```julia
+total = begin
+    acc = 0.0
+    for t in 1:n
+        acc += normal(mu, sigma).cdf(log(1.0 * t))
+    end
+    acc
+end
+```
+
+Before, such a kernel raised `CppEmissionError` ("conditional arms have
+different types: Float64 and Tuple{}"; "branch result types differ" with
+ReactiveKernelsDistributionKernels before 0.1.23), while the same call as a
+recipe of its own emitted and `jax_source` translated both. The call is
+spliced into the loop's recipe with the endpoint's operations embedded as
+objects, and the emitter read the recipe's generated body, in which a
+prepared kernel inside a lazy arm (the law's `standardized` child) has no
+plan. The body is now lowered with each such object taken from the recipe's
+source. The emitted C++ text of a kernel that emitted before is unchanged.
+
+One level deeper is not emitted yet: a kernel whose own loop makes such a
+call, called inside another kernel's loop. `cpp_source` now refuses it by
+name ("the embedded prepared kernel for `…` is an execution copy whose plan
+was discarded") instead of reporting mismatched arm types. Calling the inner
+kernel as a recipe of its own, outside the outer loop, emits.
+
 ## 0.1.468
 
 A position-batched reader (`vectorize`, `prepare_batched`, `replica`, and
