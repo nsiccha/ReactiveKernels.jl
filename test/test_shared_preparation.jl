@@ -584,6 +584,103 @@ end
     @test hoisted.value === nothing
 end
 
+module DeclaredBoundFixture
+using ReactiveKernels
+@kernel typed(x::Float64, weights::Vector{Float64}, shift::Float64) = begin
+    total = x * sum(weights) + shift
+    return total
+end
+end
+
+# Every binding checks its ports against their authored declarations, a cached
+# rebinding included. The declarations are read from the graph's values once
+# per graph version and kept with the cache's plans; before, every rebinding
+# read every value of the graph once per bound port (snag
+# rk-prepare-rebin-ce03e635).
+@testset "a rebinding checks declared ports against one index per graph version" begin
+    D = DeclaredBoundFixture
+    RK = ReactiveKernels
+    declared(T) = RK._AuthoredDeclaration(T, :input)
+    # The index holds, for every value, what the single lookup returns.
+    function index_agrees(g)
+        index = RK._authored_declarations(g)
+        all(RK._authored_boundary_declarations(index, g, v) ==
+            RK._authored_boundary_declarations(g, v) for v in values(g.values))
+    end
+    spec = D.typed
+    @test index_agrees(spec.graph)
+    @test length(RK._authored_declarations(spec.graph)) == 3
+
+    k1 = prepare(spec; bound = (; weights = [1.0, 2.0], shift = 0.5))
+    cache = RK._graph_preparations(spec.graph)
+    kept = only(values(cache.declarations))
+    @test kept == RK._authored_declarations(spec.graph)
+    k2 = prepare(spec; bound = (; weights = [3.0, 4.0], shift = 1.5))
+    @test only(values(cache.declarations)) === kept
+    @test k2.f === k1.f
+    @test k1(2.0) == 6.5 && k2(2.0) == 15.5
+    # The index is not a cache entry.
+    @test length(cache) == 1
+    # The checks themselves stay, on a first and on a repeated refusal, and a
+    # refused binding leaves the entry usable.
+    for _ in 1:2
+        @test_throws MethodError prepare(spec; bound = (; weights = [3, 4], shift = 1.5))
+        @test_throws MethodError prepare(spec; bound = (; weights = [3.0], shift = 1))
+    end
+    @test prepare(spec; bound = (; weights = [3.0], shift = 1.0))(2.0) == 7.0
+    @test only(values(cache.declarations)) === kept && length(cache) == 1
+
+    # Values that structural CSE made one class share their declarations: a
+    # binding of the undeclared one is checked against the other's.
+    a = Graph()
+    ax = value!(a, :x, Float64)
+    ay = value!(a, :y, Float64)
+    s1 = value!(a, :s1, Float64)
+    s2 = value!(a, :s2, Float64; declaration = declared(Float64))
+    out = value!(a, :out, Float64)
+    add!(a; inputs = (ax,), outputs = (s1,), op = abs, cse_key = :magnitude)
+    add!(a; inputs = (ax,), outputs = (s2,), op = abs, cse_key = :magnitude)
+    add!(a; inputs = (s1, ay), outputs = (out,), op = *)
+    @test RK.canon_id(a, s2.id) == s1.id
+    @test index_agrees(a)
+    @test RK._authored_boundary_declarations(RK._authored_declarations(a), a, s1) ==
+          [declared(Float64)]
+    for _ in 1:2
+        @test prepare(a; have = (s1, ay), want = (out,), bound = (s1 => 2.0,))(3.0) == 6.0
+        @test_throws MethodError prepare(a; have = (s1, ay), want = (out,), bound = (s1 => 2,))
+    end
+
+    # A caller-owned cache keeps one index per graph version, so a declaration
+    # added to the graph is enforced on the next binding.
+    g = Graph()
+    x = value!(g, :x, Float64)
+    d = value!(g, :d, Vector{Float64}; declaration = declared(Vector{Float64}))
+    s = value!(g, :s, Float64)
+    r = value!(g, :r, Float64)
+    add!(g; inputs = (d,), outputs = (s,), op = sum)
+    add!(g; inputs = (x, s), outputs = (r,), op = *)
+    owned = PreparationCache()
+    for cached in (false, true), _ in 1:2
+        bind(have, want, bound) = cached ? prepare!(owned, g; have, want, bound) :
+                                           prepare(g; have, want, bound)
+        @test bind((x, d), (r,), (d => [1.0, 2.0],))(2.0) == 6.0
+        @test_throws MethodError bind((x, d), (r,), (d => [1, 2],))
+    end
+    @test length(owned.declarations) == 1
+    e = value!(g, :e, Float64; declaration = declared(Float64))
+    r2 = value!(g, :r2, Float64)
+    add!(g; inputs = (r, e), outputs = (r2,), op = +)
+    for cached in (false, true), _ in 1:2
+        bind(bound) = cached ?
+            prepare!(owned, g; have = (x, d, e), want = (r2,), bound) :
+            prepare(g; have = (x, d, e), want = (r2,), bound)
+        @test bind((d => [1.0, 2.0], e => 0.5))(2.0) == 6.5
+        @test_throws MethodError bind((d => [1.0, 2.0], e => 1))
+        @test_throws MethodError bind((d => [1, 2], e => 0.5))
+    end
+    @test length(owned.declarations) == 2
+end
+
 @testset "cached bound preparation specializes a value-dependent residual per binding" begin
     F = CachedBoundFixture
     cache = PreparationCache()
