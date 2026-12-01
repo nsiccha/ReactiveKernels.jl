@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.1.23
+
+- The probability tail endpoints (`cdf`, `ccdf`, `logcdf`, `logccdf`) of
+  `lognormal`, `weibull`, `exponential` and the location-scale laws (`normal`,
+  `cauchy`, `laplace`, `logistic`) have a zero derivative in every argument
+  where they are constant: at an infinite `x`, and for the positive laws at
+  `x` outside the support. Ordinary reverse differentiation gave a NaN there,
+  although the value was right. `lognormal` passed `log(x) = -Inf` (and
+  `log(Inf)`) to the normal law, whose standardized value then has an infinite
+  slope in the scale, multiplied by the density's zero; the Weibull and
+  exponential `cdf`/`ccdf` at `x = Inf` did the same with `(x / theta)^k` and
+  `x / scale`. Each endpoint now returns its boundary value from a lazy arm
+  before that arithmetic: `lognormal` at `x <= 0`, `location_scale` at
+  `x = ±Inf` (which also covers the lognormal at `x = Inf`), and the Weibull
+  and exponential `cdf`/`ccdf` at `x = Inf`. A discretized lognormal delay
+  `cdf(d + 1) - cdf(d)` over `d = 0, 1, …` has a finite scale gradient. Values
+  are unchanged.
+- `weibull(k, theta).logcdf` and `exponential(scale).logcdf` keep their
+  relative accuracy once the CDF rounds to one. They were `log(-expm1(-u))`,
+  which returns `0.0` there (at `x = 400`, `k = 1`, `theta = 11`: `-1.11e-16`
+  against `-1.61e-16`); `LogExpFunctions.log1mexp(-u)` returns about
+  `-exp(-u)`. Requires ReactiveKernels 0.1.466, whose `cpp_source`
+  translates `log1mexp`, so both endpoints still emit C++.
+
 ## 0.1.22
 
 - The gamma log tails beyond the probability range (`gamma`, `chi` and

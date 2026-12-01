@@ -311,22 +311,19 @@ end
         # graph port. At zero scale only the point mass keeps log(scale).
         standard.logpdf(z) - (scale == 0 && x != location ? 0.0 : log_scale)
     end
-    cdf(x::Float64)::Float64 = begin
-        z::Float64 = scale == 0 && x == location ? inv(scale) : standardized(x)
-        standard.cdf(z)
-    end
-    ccdf(x::Float64)::Float64 = begin
-        z::Float64 = scale == 0 && x == location ? inv(scale) : standardized(x)
-        standard.ccdf(z)
-    end
-    logcdf(x::Float64)::Float64 = begin
-        z::Float64 = scale == 0 && x == location ? inv(scale) : standardized(x)
-        x == -Inf ? -Inf : (x == Inf ? 0.0 : standard.logcdf(z))
-    end
-    logccdf(x::Float64)::Float64 = begin
-        z::Float64 = scale == 0 && x == location ? inv(scale) : standardized(x)
-        x == Inf ? -Inf : (x == -Inf ? 0.0 : standard.logccdf(z))
-    end
+    # At an infinite x every tail endpoint is the same constant for every
+    # location and scale. Each returns it from a lazy arm and standardizes only
+    # in the finite arm: an infinite z has an infinite slope in the scale, which
+    # differentiating the standard endpoint multiplies by its zero density
+    # (0 * Inf = NaN).
+    cdf(x::Float64)::Float64 = x == -Inf ? 0.0 : (x == Inf ? 1.0 :
+        standard.cdf(scale == 0 && x == location ? inv(scale) : standardized(x)))
+    ccdf(x::Float64)::Float64 = x == Inf ? 0.0 : (x == -Inf ? 1.0 :
+        standard.ccdf(scale == 0 && x == location ? inv(scale) : standardized(x)))
+    logcdf(x::Float64)::Float64 = x == -Inf ? -Inf : (x == Inf ? 0.0 :
+        standard.logcdf(scale == 0 && x == location ? inv(scale) : standardized(x)))
+    logccdf(x::Float64)::Float64 = x == Inf ? -Inf : (x == -Inf ? 0.0 :
+        standard.logccdf(scale == 0 && x == location ? inv(scale) : standardized(x)))
     quantile(p::Float64)::Float64 = begin
         z::Float64 = standard.quantile(p)
         inv(standardized, z)
@@ -627,22 +624,16 @@ using ReactiveKernelsDistributionKernels.DistributionKernelSources: _normal_logc
         jacobian::Float64 = x <= 0 ? 0.0 : log_x
         normal(location, scale).logpdf(log_x) - jacobian
     end
-    cdf(x::Float64)::Float64 = begin
-        log_x::Float64 = x <= 0 ? -Inf : log(x)
-        normal(location, scale).cdf(log_x)
-    end
-    ccdf(x::Float64)::Float64 = begin
-        log_x::Float64 = x <= 0 ? -Inf : log(x)
-        normal(location, scale).ccdf(log_x)
-    end
-    logcdf(x::Float64)::Float64 = begin
-        log_x::Float64 = x <= 0 ? -Inf : log(x)
-        normal(location, scale).logcdf(log_x)
-    end
-    logccdf(x::Float64)::Float64 = begin
-        log_x::Float64 = x <= 0 ? -Inf : log(x)
-        normal(location, scale).logccdf(log_x)
-    end
+    # Off the support every tail endpoint is constant in the parameters; the
+    # lazy arm returns it before the normal endpoint sees log(x) = -Inf.
+    cdf(x::Float64)::Float64 =
+        x <= 0 ? 0.0 : normal(location, scale).cdf(log(x))
+    ccdf(x::Float64)::Float64 =
+        x <= 0 ? 1.0 : normal(location, scale).ccdf(log(x))
+    logcdf(x::Float64)::Float64 =
+        x <= 0 ? -Inf : normal(location, scale).logcdf(log(x))
+    logccdf(x::Float64)::Float64 =
+        x <= 0 ? 0.0 : normal(location, scale).logccdf(log(x))
     quantile(p::Float64)::Float64 = begin
         z::Float64 = standard_normal.quantile(p)
         inv(standardized_log, z)
@@ -651,15 +642,21 @@ end
 """
 
 const EXPONENTIAL_KERNEL_SOURCE = raw"""
+using LogExpFunctions: log1mexp
+
 @kernel exponential(scale::Float64) = begin
     log_scale::Float64 = log(scale)
 
     logpdf(x::Float64)::Float64 =
         x < 0 ? -Inf : -log_scale - x / scale
-    cdf(x::Float64)::Float64 = x < 0 ? 0.0 : -expm1(-x / scale)
-    ccdf(x::Float64)::Float64 = x < 0 ? 1.0 : exp(-x / scale)
+    # At x = Inf, x / scale has an infinite slope in the scale; the lazy arm
+    # keeps it from meeting exp's zero slope (0 * Inf = NaN).
+    cdf(x::Float64)::Float64 = x < 0 ? 0.0 : (x == Inf ? 1.0 : -expm1(-x / scale))
+    ccdf(x::Float64)::Float64 = x < 0 ? 1.0 : (x == Inf ? 0.0 : exp(-x / scale))
+    # log1mexp keeps the log CDF's relative accuracy once the CDF rounds to 1,
+    # where log(-expm1(-u)) returns 0.
     logcdf(x::Float64)::Float64 =
-        x <= 0 ? -Inf : (x == Inf ? 0.0 : log(-expm1(-x / scale)))
+        x <= 0 ? -Inf : (x == Inf ? 0.0 : log1mexp(-x / scale))
     logccdf(x::Float64)::Float64 = x < 0 ? 0.0 : (x == Inf ? -Inf : -x / scale)
     quantile(p::Float64)::Float64 = -scale * log1p(-p)
 end
@@ -1143,6 +1140,8 @@ end
 # evaluated on an invalid side (CONTRIBUTING.md). `cdf` and
 # `quantile` are closed-form (the exponential precedent).
 const WEIBULL_KERNEL_SOURCE = raw"""
+using LogExpFunctions: log1mexp
+
 @kernel weibull(k::Float64, theta::Float64) = begin
     log_theta::Float64 = log(theta)
     theta::Float64 = exp(log_theta)
@@ -1157,12 +1156,16 @@ const WEIBULL_KERNEL_SOURCE = raw"""
                  (x * inv_theta)^k))) :
             (isnan(x) ? NaN : -Inf)
     end
+    # At x = Inf, (x / theta)^k has an infinite slope in k; the lazy arm keeps
+    # it from meeting exp's zero slope (0 * Inf = NaN).
     cdf(x::Float64)::Float64 =
-        x <= 0 ? 0.0 : -expm1(-((x * inv_theta)^k))
+        x <= 0 ? 0.0 : (x == Inf ? 1.0 : -expm1(-((x * inv_theta)^k)))
     ccdf(x::Float64)::Float64 =
-        x <= 0 ? 1.0 : exp(-((x * inv_theta)^k))
+        x <= 0 ? 1.0 : (x == Inf ? 0.0 : exp(-((x * inv_theta)^k)))
+    # log1mexp keeps the log CDF's relative accuracy once the CDF rounds to 1,
+    # where log(-expm1(-u)) returns 0.
     logcdf(x::Float64)::Float64 =
-        x <= 0 ? -Inf : (x == Inf ? 0.0 : log(-expm1(-((x * inv_theta)^k))))
+        x <= 0 ? -Inf : (x == Inf ? 0.0 : log1mexp(-((x * inv_theta)^k)))
     logccdf(x::Float64)::Float64 =
         x <= 0 ? 0.0 : (x == Inf ? -Inf : -((x * inv_theta)^k))
     quantile(p::Float64)::Float64 = theta * (-log1p(-p))^(1 / k)
