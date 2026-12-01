@@ -582,6 +582,52 @@ end
     @test results[2][2] ≈ results[3][2] rtol = 1e-11
 end
 
+# The predictor lowering can take an argument whose leaf the contract then
+# refuses: a ranged read `(c .* z)[1:7]` is a leaf to the composition, and the
+# assignment rule does not take its range. The trial cannot ask the contract,
+# which reads the plan, so the plan's leaves are put to the contract's own
+# rule: an argument with a leaf it refuses is the value it is written as, as on
+# a tree without link coordinates (this model raised
+# "[_rkppl_leaf_1] function : not in the slice-1 assignment allowlist"). A
+# location, which no inverse link wraps, keeps that refusal.
+@testset "an argument whose leaf the contract refuses keeps its value route" begin
+    x = [-0.4, 0.3, 1.1, -0.9, 0.2, 0.7, -1.3]
+    z = [0.5, -1.2, 0.3, 0.8, -0.1, 1.4, 0.0]
+    y = [-0.2, 0.7, 0.9, -1.5, 0.4, 0.1, -0.6]
+    data = (; x, z, y)
+    lowered(location, scale) = lower_rkppl(quote
+        a ~ Normal(0, 1)
+        c ~ Normal(0, 1)
+        d ~ Normal(0, 1)
+        y .~ Normal.($location, $scale)
+    end, data; conditioned = (:y,))
+    plan = lowered(:(a .+ 0.5 .* x), :(exp.((c .* z)[1:7] .+ d .* x)))
+    @test only(plan.responses).scale isa Symbol
+    # Nothing of the refused attempt reaches the plan.
+    @test Set(p.name for p in plan.predictors) ==
+        Set(p.name for p in lowered(:(a .+ 0.5 .* x), 1.0).predictors)
+    @test !any(a -> startswith(String(a.name), "_rkppl_leaf"), plan.assignments)
+    bound = bind_data(plan, data)
+    built = build_kernel(bound)
+    names = coordinate_names(built.layout)
+    a, c, d = 0.3, -0.2, 0.45
+    u = [a, c, d][indexin(names, [:a, :c, :d])]
+    sampler = prepare_sampler(built, bound, u; backend = AutoEnzyme(; mode = Enzyme.Reverse))
+    expected(a, c, d) = sum(D.logpdf.(D.Normal(0, 1), (a, c, d))) +
+        sum(D.logpdf.(D.Normal.(a .+ 0.5 .* x, exp.((c .* z)[1:7] .+ d .* x)), y))
+    value, g = sampler_value_and_gradient!(sampler, similar(u), u)
+    @test value ≈ expected(a, c, d) rtol = 1e-13
+    h = 1e-6
+    @test g[indexin([:a, :c, :d], names)] ≈
+        [(expected(a + h, c, d) - expected(a - h, c, d)) / 2h,
+         (expected(a, c + h, d) - expected(a, c - h, d)) / 2h,
+         (expected(a, c, d + h) - expected(a, c, d - h)) / 2h] rtol = 1e-6
+    # The same argument without the ranged read is the law's predictor.
+    @test only(lowered(:(a .+ 0.5 .* x), :(exp.(c .* z .+ d .* x))).responses).scale isa ScalePredictorRef
+    # The ranged read where no link wraps it.
+    @test_throws ReactiveKernelsPPL.ContractValidationError lowered(:(a .+ (c .* z)[1:7]), 1.0)
+end
+
 # A definition the model names and a law consumes through its inverse link
 # keeps its name, and the law still reads its argument in link space. The
 # definition is split as its author could have written it: the argument is a

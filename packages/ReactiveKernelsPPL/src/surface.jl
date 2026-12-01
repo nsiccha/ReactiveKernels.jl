@@ -1536,7 +1536,8 @@ function _plan_rkppl(ast, nested_broadcasts::Set{Symbol}, input_data::Set{Symbol
         value_defs::Set{Symbol} = Set{Symbol}(),
         shared_defs::Set{Symbol} = Set{Symbol}(),
         array_entries::Set{Symbol} = Set{Symbol}(),
-        observing::Set{Symbol} = Set{Symbol}())
+        observing::Set{Symbol} = Set{Symbol}(),
+        value_slots::Set{Symbol} = Set{Symbol}())
     # `data` is reassigned below and captured by closures, so Julia boxes it;
     # declared, its uses stay typed (an untyped `union(data, …)` takes Base's
     # vector path, which a package adding `lastindex` invalidates).
@@ -1833,6 +1834,10 @@ function _plan_rkppl(ast, nested_broadcasts::Set{Symbol}, input_data::Set{Symbol
         # Definitions a law consumed through their inverse link while their
         # argument was still an expression (`_split_linked_definitions`).
         linked_defs = Set{Symbol}(),
+        # The leaves a linked argument's predictor made, by the argument's
+        # slot (`_linked_slot`), and the slots whose leaves the contract
+        # refused on an earlier pass: those keep the value route.
+        linked_leaves = Dict{Symbol,Symbol}(), value_slots,
         # Inline factor references inside compositions (`sg .* z[g]`)
         # intern as synthetic sub-predictors, one per `(base, index)`,
         # exactly like the named alias `zg = z[g]`.
@@ -2035,7 +2040,7 @@ function _plan_rkppl(ast, nested_broadcasts::Set{Symbol}, input_data::Set{Symbol
         split = _split_linked_definitions(ast, ctx.linked_defs, mod, data)
         split == ast || return _lower_rkppl_once(split, input_data, mod;
             submodel_scopes, conditioned, value_defs, shared_defs, array_entries,
-            observing)
+            observing, value_slots)
     end
     # Kernel LP definitions absorb exactly like response locations.
     skip = _absorbed_skip(det, canonmap, responses, paramsyms, ctx.absorbed,
@@ -2098,7 +2103,7 @@ function _plan_rkppl(ast, nested_broadcasts::Set{Symbol}, input_data::Set{Symbol
     if !isempty(retained)
         return _plan_rkppl(ast, nested_broadcasts, input_data, mod; observation_names,
             submodel_scopes, conditioned, value_defs = union(value_defs, retained),
-            shared_defs, array_entries, observing)
+            shared_defs, array_entries, observing, value_slots)
     end
     # A definition with no coefficient structure (`mu = base .* rise(base)`
     # over a retained `base`) is one value, not a predictor over a column
@@ -2112,7 +2117,7 @@ function _plan_rkppl(ast, nested_broadcasts::Set{Symbol}, input_data::Set{Symbol
     if !isempty(whole)
         return _plan_rkppl(ast, nested_broadcasts, input_data, mod; observation_names,
             submodel_scopes, conditioned, value_defs = union(value_defs, whole),
-            shared_defs, array_entries, observing)
+            shared_defs, array_entries, observing, value_slots)
     end
     # A predictor location inlines the definitions it reads. As in Julia,
     # a computed definition is instead one named value that its readers
@@ -2128,7 +2133,7 @@ function _plan_rkppl(ast, nested_broadcasts::Set{Symbol}, input_data::Set{Symbol
             submodel_scopes, conditioned,
             value_defs = union(value_defs, columns),
             shared_defs = union(shared_defs, setdiff(shared, columns)), array_entries,
-            observing)
+            observing, value_slots)
     end
     assigns = AssignmentSpec[]
     derived = VectorAssignmentSpec[]
@@ -2225,6 +2230,30 @@ function _plan_rkppl(ast, nested_broadcasts::Set{Symbol}, input_data::Set{Symbol
     isempty(ctx.number_arguments) ||
         (plan = _with(plan; number_arguments = ctx.number_arguments))
     _confirm_whole_value_data(plan, rawdata; whole)
+    # The predictor lowering takes fewer spellings than the value route, and
+    # its trial (`_lowering_admits`) cannot ask the contract, which reads the
+    # plan. So the contract's own assignment rule is asked here about each
+    # leaf a linked argument's predictor made: an argument with a leaf it
+    # refuses is lowered again as the value it is written as, which reads any
+    # expression Julia evaluates. The set only grows. A leaf another
+    # predictor asks for as well is refused on that pass too, by the
+    # validation below.
+    refused = Set{Symbol}()
+    for a in plan.assignments
+        slot = _symbol_get(ctx.linked_leaves, a.name, nothing)
+        slot === nothing && continue
+        try
+            _collect_assignment_refs!(Symbol[], a.expr, plan, a.label, false)
+        catch err
+            err isa ContractValidationError || rethrow()
+            push!(refused, slot)
+        end
+    end
+    if !isempty(refused)
+        return _plan_rkppl(ast, nested_broadcasts, input_data, mod; observation_names,
+            submodel_scopes, conditioned, value_defs, shared_defs, array_entries,
+            observing, value_slots = union(value_slots, refused))
+    end
     validate_structure(plan)
     return plan
 end
@@ -10993,6 +11022,10 @@ function _named_argument_value(rhs, ctx)
     end
 end
 
+# The name of one argument slot of one response, which is the name of the
+# predictor a linked argument there lowers as.
+_linked_slot(lhs, slot) = Symbol(lhs, :_, slot, :_eta)
+
 # The argument of an inverse link as a predictor in link space, or `nothing`
 # when it is not one (a data-only value, a scan state).
 function _lower_linked_argument!(lhs, slot, call, ctx, predictors, pred_idx,
@@ -11007,7 +11040,7 @@ function _lower_linked_argument!(lhs, slot, call, ctx, predictors, pred_idx,
     if _canon_shape(inner, ctx) in (:scalar, :vector, :array) &&
             !_data_only(inner, ctx.data, ctx.detmap)
         pname = _lower_argument_predictor!(lhs, inner, ctx, predictors,
-            pred_idx, coefuse, Symbol(lhs, :_, slot, :_eta))
+            pred_idx, coefuse, _linked_slot(lhs, slot))
         # Scan states are direct values rather than PredictorSpec entries.
         haskey(pred_idx, pname) && return ScalePredictorRef(pname, link)
     end
@@ -11121,7 +11154,7 @@ function _lower_argument_use(lhs, slot, value, ctx, predictors, pred_idx,
     target = value isa Symbol ? _alias_target(value, ctx) : nothing
     retained = call !== nothing && target !== nothing &&
         _symbol_in(target, ctx.value_defs) && !(call.arg isa Symbol)
-    if call !== nothing && !retained &&
+    if call !== nothing && !retained && !_symbol_in(_linked_slot(lhs, slot), ctx.value_slots) &&
             (call.dotted || _canon_shape(call.arg, ctx) === :scalar)
         # `exp.(eta)` written in the slot over a named predictor has always
         # been the link spelling: what the predictor refuses, it refuses.
@@ -11138,8 +11171,17 @@ function _lower_argument_use(lhs, slot, value, ctx, predictors, pred_idx,
                 _lower_linked_argument!(lhs, slot, call, c, p, i, u)
             end
         if admitted
+            made = length(ctx.synth_assigns)
             linked = _lower_linked_argument!(lhs, slot, call, ctx, predictors,
                 pred_idx, coefuse)
+            # The leaves this argument's predictor made are the argument's own
+            # until the contract has taken them (`_plan_rkppl`). The link
+            # spelling over a named predictor keeps the predictor's refusals.
+            if !established
+                for k in made+1:length(ctx.synth_assigns)
+                    ctx.linked_leaves[ctx.synth_assigns[k].name] = _linked_slot(lhs, slot)
+                end
+            end
             if linked !== nothing
                 target === nothing || call.arg isa Symbol ||
                     push!(ctx.linked_defs, target)
