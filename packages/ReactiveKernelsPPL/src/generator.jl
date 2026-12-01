@@ -618,7 +618,7 @@ function _pointwise_leaf(ex, values::Dict{Symbol,_PointwiseValue})
     ex isa Number && return _PointwiseValue(_OS.known_info(ex), false)
     if Meta.isexpr(ex, :ref, 2) && ex.args[1] isa Symbol &&
             ex.args[2] isa Integer
-        base = get(values, ex.args[1], _POINTWISE_UNKNOWN)
+        base = _symbol_get(values, ex.args[1], _POINTWISE_UNKNOWN)
         return _pointwise_call(ex,
             [base, _PointwiseValue(_OS.known_info(ex.args[2]), false)], keys(values))
     end
@@ -665,9 +665,9 @@ end
 function _pointwise_column_gather(ex, values, indices, bound_names)
     Meta.isexpr(ex, :ref, 3) && ex.args[1] isa Symbol && ex.args[2] isa Symbol &&
         ex.args[3] isa Integer || return nothing
-    base = get(values, ex.args[1], _POINTWISE_UNKNOWN)
+    base = _symbol_get(values, ex.args[1], _POINTWISE_UNKNOWN)
     _pointwise_known_matrix(base) || return nothing
-    idx = get(indices, ex.args[2], nothing)
+    idx = _symbol_get(indices, ex.args[2], nothing)
     idx === nothing && return nothing
     state = _pointwise_call(ex, [base, _PointwiseValue(idx, false),
         _PointwiseValue(_OS.known_info(ex.args[3]), false)], bound_names)
@@ -685,7 +685,7 @@ function _pointwise_gather_expr(ex, columns::Dict{Tuple{Symbol,Int},Symbol},
         bound_names)
     length(ex.args) == 2 && return :(ReactiveKernels._readonly_gather($(ex.args...)))
     base, idx, k = ex.args
-    column = get!(columns, (base, k)) do
+    column = get!(columns, (base::Symbol, k::Int)) do
         name = Symbol(:_ppl_column_, base, :_, k)
         while name in bound_names || name in values(columns)
             name = Symbol(name, :_)
@@ -729,7 +729,7 @@ function _pointwise_concat_part(ex, values, bound_names)
     if fn === :sum && :sum ∉ bound_names && length(ex.args) == 2
         part = _pointwise_concat_part(ex.args[2], values, bound_names)
         return _pointwise_call(ex, [part], bound_names)
-    elseif fn in (:+, :-) && length(ex.args) == 2
+    elseif _symbol_in(fn, (:+, :-)) && length(ex.args) == 2
         part = _pointwise_concat_part(ex.args[2], values, bound_names)
         return _pointwise_call(ex, [part], bound_names)
     end
@@ -761,8 +761,8 @@ function _pointwise_tree!(inputs, formals, ex, values, indices, gathers, bound_n
         return Expr(:call, :exp, term), result
     end
     if Meta.isexpr(ex, :call) && !isempty(ex.args) &&
-            haskey(_POINTWISE_ARITHMETIC, ex.args[1]) &&
-            (length(ex.args) in (2, 3) || ex.args[1] in _POINTWISE_NARY)
+            _symbol_haskey(_POINTWISE_ARITHMETIC, ex.args[1]) &&
+            (length(ex.args) in (2, 3) || _symbol_in(ex.args[1], _POINTWISE_NARY))
         terms = Any[]
         states = _PointwiseValue[]
         for a in ex.args[2:end]
@@ -774,15 +774,15 @@ function _pointwise_tree!(inputs, formals, ex, values, indices, gathers, bound_n
         end
         result = _pointwise_call(ex, states, bound_names)
         _pointwise_known(result) || return nothing, result
-        op = _POINTWISE_ARITHMETIC[ex.args[1]]
+        op = _POINTWISE_ARITHMETIC[ex.args[1]::Symbol]
         return foldl((acc, t) -> Expr(:call, op, acc, t), terms[3:end];
             init = Expr(:call, op, terms[1:min(end, 2)]...)), result
     end
     column = _pointwise_column_gather(ex, values, indices, bound_names)
     leaf, state = if Meta.isexpr(ex, :ref, 2) && ex.args[1] isa Symbol &&
             ex.args[2] isa Symbol
-        base = get(values, ex.args[1], _POINTWISE_UNKNOWN)
-        idx = get(indices, ex.args[2], nothing)
+        base = _symbol_get(values, ex.args[1], _POINTWISE_UNKNOWN)
+        idx = _symbol_get(indices, ex.args[2], nothing)
         if _pointwise_vector(base) && idx !== nothing
             # This arithmetic cell reads scalar entries from the borrowed view.
             _pointwise_gather_expr(ex, columns, bound_names),
@@ -797,7 +797,7 @@ function _pointwise_tree!(inputs, formals, ex, values, indices, gathers, bound_n
     end
     _pointwise_known(state) || return nothing, state
     leaf isa Number && return leaf, state
-    i = findfirst(x -> isequal(x, leaf), inputs)
+    i = findfirst(x -> x === leaf, inputs)
     if i === nothing
         push!(inputs, leaf)
         push!(formals, Symbol(:_ppl_c, length(formals) + 1))
@@ -815,16 +815,16 @@ function _pointwise_shape(ex, values, indices, gathers, bound_names)
         return _pointwise_call(ex, _PointwiseValue[shape(a) for a in ex.args[2].args],
             bound_names)
     elseif Meta.isexpr(ex, :call) && !isempty(ex.args) &&
-            haskey(_POINTWISE_ARITHMETIC, ex.args[1])
+            _symbol_haskey(_POINTWISE_ARITHMETIC, ex.args[1])
         return _pointwise_call(ex, _PointwiseValue[shape(a) for a in ex.args[2:end]],
             bound_names)
     end
     column = _pointwise_column_gather(ex, values, indices, bound_names)
     column === nothing || return column
     if Meta.isexpr(ex, :ref, 2) && ex.args[1] isa Symbol && ex.args[2] isa Symbol &&
-            haskey(indices, ex.args[2])
+            _symbol_haskey(indices, ex.args[2])
         return _pointwise_call(ex, [_pointwise_leaf(ex.args[1], values),
-            _PointwiseValue(indices[ex.args[2]], false)], bound_names)
+            _PointwiseValue(indices[ex.args[2]::Symbol], false)], bound_names)
     end
     return _pointwise_call_leaf(ex, values, bound_names)
 end
@@ -948,7 +948,7 @@ function _pointwise_index_infos(plan::StructuralPlan, stmts, bound_names)
         startswith(String(name), "_ppl_lvx_") || continue
         Meta.isexpr(rhs, :call) && length(rhs.args) in (3, 4) &&
             rhs.args[1] === :_declared_codes &&
-            rhs.args[1] ∉ bound_names && rhs.args[2] isa Symbol || continue
+            !_symbol_in(rhs.args[1], bound_names) && rhs.args[2] isa Symbol || continue
         column = get(plan.columns, rhs.args[2], nothing)
         column isa AbstractVector || continue
         indices[name] = _OS.vector_info(Int, length(column))
@@ -1006,8 +1006,8 @@ function _pointwise_arithmetic_plates(plan::StructuralPlan, def::Expr)
         end
         if Meta.isexpr(rhs, :ref, 2) &&
                 rhs.args[1] isa Symbol && rhs.args[2] isa Symbol
-            base = get(values, rhs.args[1], _POINTWISE_UNKNOWN)
-            idx = get(indices, rhs.args[2], nothing)
+            base = _symbol_get(values, rhs.args[1], _POINTWISE_UNKNOWN)
+            idx = _symbol_get(indices, rhs.args[2], nothing)
             # A linear gather of a vector only: `_readonly_gather` borrows a
             # vector, and a matrix's linear read keeps its authored indexing.
             state = idx === nothing || !_pointwise_vector(base) ? _POINTWISE_UNKNOWN :
@@ -1034,7 +1034,7 @@ function _pointwise_arithmetic_plates(plan::StructuralPlan, def::Expr)
             continue
         end
         if Meta.isexpr(rhs, :call) && !isempty(rhs.args) &&
-                haskey(_POINTWISE_ARITHMETIC, rhs.args[1])
+                _symbol_haskey(_POINTWISE_ARITHMETIC, rhs.args[1])
             candidate, state = _pointwise_rhs(rhs, values, indices, gathers, bound_names,
                 columns)
             values[name] = state
@@ -1193,7 +1193,7 @@ _with_unviewed_coordinates(f, names::Tuple) =
 
 function _parameter_coordinate_view(reads, layout)
     unviewed = _unviewed_coordinates()
-    any(r -> first(r) in unviewed, reads) && return nothing
+    any(r -> any(u -> u === first(r), unviewed), reads) && return nothing
     start = nothing
     stop = nothing
     for (name, width) in reads
@@ -1381,10 +1381,10 @@ function _selected_elementwise_plate(ex, plan)
     for st in body.args
         if Meta.isexpr(st, :(=), 2) && st.args[1] isa Symbol
             name, rhs = st.args
-            (name === index || name in locals || haskey(sources, name)) && return ex
+            (name === index || _symbol_in(name, locals) || _symbol_haskey(sources, name)) && return ex
             if Meta.isexpr(rhs, :call, 2) && rhs.args[1] == GlobalRef(Base, :vec) &&
                     rhs.args[2] isa Symbol
-                rhs.args[2] in locals && return ex
+                _symbol_in(rhs.args[2], locals) && return ex
                 sources[name] = rhs.args[2]
                 continue
             end
@@ -1477,7 +1477,7 @@ function _observation_slice_views(ex, plan::StructuralPlan, dataonly::Set{Symbol
     ex isa Expr || return ex
     ex.head in (:quote, :inert) && return ex
     _is_plate_column_expr(ex) && return ex
-    if ex.head === :ref && ex.args[1] isa Symbol && ex.args[1] ∉ dataonly &&
+    if ex.head === :ref && ex.args[1] isa Symbol && !_symbol_in(ex.args[1], dataonly) &&
             _is_observation_slice(plan, ex)
         base = ex.args[1]
         indices = (_slice_view_index(i, base, k) for (k, i) in enumerate(ex.args[2:end]))
@@ -1567,7 +1567,7 @@ function _bound_extent_indices(name::Symbol, ex, plan::StructuralPlan)
     it = _value_plate_iterator(name, ex)
     it === nothing && return ex
     input = _value_extent_input(it)
-    haskey(plan.columns, input) && !haskey(plan.columns, it.args[2]) || return ex
+    _symbol_haskey(plan.columns, input) && !_symbol_haskey(plan.columns, it.args[2]) || return ex
     call = ex.args[1]
     domain = Expr(:call, :(:), 1, input)
     indices = Expr(:call, GlobalRef(Base, :collect), domain)
@@ -1930,11 +1930,11 @@ end
 
 function _scan_summand_expr(plan::StructuralPlan, pred::PredictorSpec, t::TermSpec)
     o = t.options
-    any(s -> o.scan_id in s.states, plan.scans) || throw(ContractValidationError(
+    any(s -> _symbol_in(o.scan_id, s.states), plan.scans) || throw(ContractValidationError(
         "[generator] scan summand in predictor $(pred.name) addresses " *
         "unknown scan :$(o.scan_id)"))
     o.coef === nothing && return o.scan_id
-    o.coef in _union_names(plan) || throw(ContractValidationError(
+    _symbol_in(o.coef, _union_names(plan)) || throw(ContractValidationError(
         "[generator] scan summand coef :$(o.coef) is not a scalar name"))
     return Expr(:call, :.*, o.scan_id, o.coef)
 end
@@ -1960,7 +1960,7 @@ function _composed_rewrite(node, subs::Vector{Symbol}, plan::StructuralPlan,
             _concrete_guarded_argument(value) : value
     end
     if node isa Symbol
-        node in subs || return node
+        _symbol_in(node, subs) || return node
         any(p -> p.name === node, plan.predictors) || throw(ContractValidationError(
             "[generator] composed term in predictor $pred addresses " *
             "unknown sub-predictor $node"))
@@ -2586,7 +2586,7 @@ function _cell_broadcast_group(plan::StructuralPlan, response::Symbol, node::Sym
     group = Symbol(pw, :_group)
     aliases[pw] = group
     cell = Expr[_hsubst(st, aliases) for st in body]
-    _cell_value_types!(cell, Set{Symbol}(aliases[v] for v in lanes))
+    _cell_value_types!(cell, Set{Symbol}(aliases[v::Symbol] for v in lanes))
     # Densities are Float64; declaring the observation cell's result also
     # types an empty index's densities (RK's empty-domain result evidence).
     for st in cell
@@ -2628,7 +2628,7 @@ function _cell_broadcast_group(plan::StructuralPlan, response::Symbol, node::Sym
         # and here capture, would box it.
         lawreads = _statement_value_reads!(Set{Symbol}(), value)
         foreach(st -> _statement_value_reads!(lawreads, st.args[2]), statements)
-        sub = Symbol[v for v in lanes if aliases[v] in lawreads]
+        sub = Symbol[v for v in lanes if aliases[v::Symbol] in lawreads]
         return isempty(sub) ? lanes : sub
     end
     totals = Symbol(pw, :_totals)
@@ -2646,7 +2646,7 @@ function _cell_broadcast_group(plan::StructuralPlan, response::Symbol, node::Sym
             Expr[(_hsubst(st, la) for st in body)..., _hsubst(lawstmt, la)])
         lawvalue = Expr(:call, GlobalRef(Base, :identity), lawgroup)
         sub = readlanes(lawcell, lawvalue)
-        _cell_value_types!(lawcell, Set{Symbol}(aliases[v] for v in sub))
+        _cell_value_types!(lawcell, Set{Symbol}(aliases[v::Symbol] for v in sub))
         push!(result, :($law = $(groupplate_on(sub, lawcell, lawvalue))))
     end
     if arguments !== nothing
@@ -2663,7 +2663,7 @@ function _cell_broadcast_group(plan::StructuralPlan, response::Symbol, node::Sym
             groupvalue = Symbol(argument_node, :_value)
             argument_cell, _ = _needed_statements(Expr[argument_cell..., :($groupvalue = $value)])
             sub = readlanes(argument_cell, groupvalue)
-            _cell_value_types!(argument_cell, Set{Symbol}(aliases[v] for v in sub))
+            _cell_value_types!(argument_cell, Set{Symbol}(aliases[v::Symbol] for v in sub))
             grouped_node = Symbol(argument_node, :_groups)
             push!(result, :($grouped_node = $(groupplate_on(sub, argument_cell, groupvalue))))
             project(field) = nested ? :(plate($grouped_node) do group
@@ -3371,7 +3371,7 @@ function _mixture_graph_component_call(component, inputs, y)
         ports = _float64_port.(ports)
         y = _float64_port(y)
         head = component.builtin
-        if head in (:Normal, :Cauchy)
+        if _symbol_in(head, (:Normal, :Cauchy))
             length(ports) <= 2 || throw(ContractValidationError("$head takes at most two arguments"))
             mu = isempty(ports) ? 0.0 : ports[1]
             sigma = length(ports) < 2 ? 1.0 : ports[2]
@@ -4013,7 +4013,7 @@ function _location_value_aliases(plan::StructuralPlan, def::Expr)
         length(p.terms) == 1 || continue
         t = only(p.terms)
         t.kind === ComposedTerm && t.options.tree isa Symbol &&
-            t.options.tree in t.columns && (values[p.name] = t.options.tree)
+            _symbol_in(t.options.tree, t.columns) && (values[p.name] = t.options.tree)
     end
     aliases = Dict{Symbol,Symbol}()
     !isempty(values) && Meta.isexpr(def, :(=), 2) &&
@@ -4032,7 +4032,8 @@ function _name_plate_cell(ex::Expr, choose)
     call, (params, body) = ex.args[1], ex.args[2].args
     inputs = call.args[2:end]
     length(params.args) == length(inputs) || return ex
-    used = union!(setdiff!(_all_symbols!(Set{Symbol}(), body), params.args),
+    used = union!(setdiff!(_all_symbols!(Set{Symbol}(), body),
+            Symbol[a for a in params.args if a isa Symbol]),
         filter(!_is_dovar, params.args))
     names = Dict{Symbol,Symbol}()
     for (p, input) in zip(params.args, inputs)
@@ -5529,7 +5530,8 @@ function _parameter_prior_input(ps, plan, layout)
             matrices = plan.matrices)
         terms = [t for (t, b) in zip(pred.terms, shape.blocks) if b.width > 0]
         all(t -> _parameter_term(t) && t.options.sign == 1, terms) || continue
-        [t.options.parameter for t in terms] == names || continue
+        length(terms) == length(names) &&
+            all(i -> terms[i].options.parameter === names[i], eachindex(terms, names)) || continue
         all(b -> b.width <= 1, shape.blocks) || continue
         return _affine_block_name(pred)
     end
@@ -5840,7 +5842,7 @@ function _vector_prior_stmts!(stmts::Vector{Expr}, terms::Vector{Any},
             isempty(pre) ? cell : Expr(:block, pre..., cell))
         empty!(pre)
     end
-    names = Dict{Symbol,Symbol}(t => cell_names[v] for (v, t) in zip(values(args), argvals)
+    names = Dict{Symbol,Symbol}(t => cell_names[v::Symbol] for (v, t) in zip(values(args), argvals)
         if v isa Symbol && haskey(cell_names, v))
     plate = _plate_sum_stmts(pw, node, inputs, Expr[pre..., cell]; names)
     # Keep the ordinary scalar plate for the sum as well as pointwise values.
@@ -5926,7 +5928,7 @@ function _family_logpdf_expr(family::Symbol, a, x; float64_variate::Bool = false
     family === :binomial && return :((isfinite($x) && floor($x) == $x &&
         isfinite($(a[1])) && isinteger($(a[1])) && $(a[1]) >= 0 &&
         isfinite($(a[2])) && 0 <= $(a[2]) && $(a[2]) <= 1) ?
-        binomial(Int($(a[1])), $(a[2] in float64_args ? a[2] : _float64_port(a[2]))).logpdf(Int($x)) : -Inf)
+        binomial(Int($(a[1])), $(_symbol_in(a[2], float64_args) ? a[2] : _float64_port(a[2]))).logpdf(Int($x)) : -Inf)
     return _prior_endpoint_expr(family, a, :logpdf, x; float64_variate, float64_args)
 end
 
@@ -5993,7 +5995,7 @@ function _sampled_prior_expr(p::SampledParameter; pre::Vector{Expr} = Expr[], co
         call = p.family === :normal ? :_half_normal_logpdf_on_support :
             :_half_cauchy_logpdf_on_support
         x = conditioned ? _float64_port(p.name) : p.name
-        scale = argvals[2] in float64_args ? argvals[2] : _float64_port(argvals[2])
+        scale = _symbol_in(argvals[2], float64_args) ? argvals[2] : _float64_port(argvals[2])
         density = Expr(:call, call, x, scale)
         return conditioned ? _conditioned_support_guard(p.name, p.support_override,
             density) : density
@@ -6241,7 +6243,7 @@ function _scan_translate_seed(ex, s::ScanSpec, scalars)
         return ex
     end
     ex isa Expr || return ex
-    if ex.head === :ref && length(ex.args) == 2 && ex.args[1] in s.states &&
+    if ex.head === :ref && length(ex.args) == 2 && _symbol_in(ex.args[1], s.states) &&
             ex.args[2] isa Int
         return _scan_init_name(ex.args[1], ex.args[2])
     end
@@ -6312,18 +6314,18 @@ function _scan_translate_step(ex, s::ScanSpec, env, scalars)
         return ReactiveKernels._history_map_generator(sub, sub, ex, s.loopvar,
             env.binders)
     end
-    if ex.head === :ref && length(ex.args) == 2 && ex.args[1] in s.states
+    if ex.head === :ref && length(ex.args) == 2 && _symbol_in(ex.args[1], s.states)
         a, idx = ex.args[1], ex.args[2]
         if idx === s.loopvar
-            a in env.completed && return :($a[_ppl_scan_index])
-            haskey(env.current, a) || throw(ContractValidationError(
+            _symbol_in(a, env.completed) && return :($a[_ppl_scan_index])
+            _symbol_haskey(env.current, a) || throw(ContractValidationError(
                 "$where: `$(a)[$(s.loopvar)]` is read before the step that " *
                 "writes it"))
-            return env.current[a]
+            return env.current[a::Symbol]
         end
         tidx = _scan_translate_step(idx, s, env, scalars)
         if _history_lag_form(idx, s.loopvar, env.binders) !== nothing
-            a in env.completed && return Expr(:ref, a, tidx)
+            _symbol_in(a, env.completed) && return Expr(:ref, a, tidx)
             k = _scan_lag_of(idx, a, s.loopvar)
             k isa Int || throw(ContractValidationError(
                 "$where: lag `$(idx)` of `$(a)` is not resolved to an integer"))
@@ -6333,13 +6335,13 @@ function _scan_translate_step(ex, s::ScanSpec, env, scalars)
         _history_is_earlier(idx, s.loopvar, s.lo, env.binders) ||
             throw(ContractValidationError("$where: `$(a)[$(idx)]` is not a " *
                 "lag, a current read or an entry provably before the loop index"))
-        available = env.hist isa AbstractVector ? a in env.hist : a === env.hist
-        a in env.completed || available || throw(ContractValidationError(
+        available = env.hist isa AbstractVector ? _symbol_in(a, env.hist) : a === env.hist
+        _symbol_in(a, env.completed) || available || throw(ContractValidationError(
             "$where: the history of `$(a)` is not available in the fold for " *
             "`$(something(env.hist, :density))`"))
         # A finished trajectory, or the fold's own `history`: the whole
         # trajectory `[seeds; outputs so far]`.
-        source = a in env.completed ? a : env.hist isa AbstractVector ?
+        source = _symbol_in(a, env.completed) ? a : env.hist isa AbstractVector ?
             Expr(:., :_ppl_hist, QuoteNode(a)) : :_ppl_hist
         return slice ? Expr(:call, GlobalRef(Base, :view), source, tidx) :
             Expr(:ref, source, tidx)
@@ -6568,7 +6570,7 @@ function _scan_noncentered_prior!(stmts::Vector{Expr}, nodes::Vector{Symbol},
 end
 
 _scan_reads_carried(ex, s::ScanSpec) = ex isa Expr &&
-    ((ex.head === :ref && !isempty(ex.args) && ex.args[1] in s.states) ||
+    ((ex.head === :ref && !isempty(ex.args) && _symbol_in(ex.args[1], s.states)) ||
      any(a -> _scan_reads_carried(a, s), ex.args))
 
 # Prior-density statements for every scan plus the total-node names to add to

@@ -462,7 +462,7 @@ function _scan_seed_names(block)
         lhs = Meta.isexpr(st, :call, 3) && st.args[1] === :~ ? st.args[2] :
             Meta.isexpr(st, :(=), 2) ? st.args[1] : nothing
         Meta.isexpr(lhs, :ref) && lhs.args[1] isa Symbol &&
-            !(lhs.args[1] in names) && push!(names, lhs.args[1])
+            !(_symbol_in(lhs.args[1], names)) && push!(names, lhs.args[1])
     end
     return names
 end
@@ -527,7 +527,7 @@ function _gaussian_transition(spec::ScanSpec, x::Symbol, hi = spec.hi)
     lag = Expr(:ref, x, Expr(:call, :-, t, 1))
     random = Dict{Symbol,_Affine}()
     reads(ex) = _mentions_symbol(ex, x) || any(k -> _mentions_symbol(ex, k), keys(random))
-    leaf(ex) = ex == lag ? _Affine(nothing, Dict{Any,Any}(:__lag => 1)) :
+    leaf(ex) = ex == lag ? _Affine(nothing, Dict{Any,Any}(_untyped(:__lag) => 1)) :
         ex isa Symbol && haskey(random, ex) ? random[ex] : nothing
     locals = Any[]
     write = nothing
@@ -544,7 +544,7 @@ function _gaussian_transition(spec::ScanSpec, x::Symbol, hi = spec.hi)
             (reads(mu) || reads(sigma)) && _marginal_fail(x, "the innovation " *
                 "$(statement(st)) reads `$x` or another innovation in its arguments")
             nz += 1
-            random[st.target] = _Affine(mu, Dict{Any,Any}(Symbol(:__z, nz) => sigma))
+            random[st.target] = _Affine(mu, Dict{Any,Any}(_untyped(Symbol(:__z, nz)) => sigma))
         elseif st.kind === :sample
             mu, sigma = _marginal_normal(x, st, "the step $(statement(st))")
             reads(sigma) && _marginal_fail(x, "the scale of the step " *
@@ -552,7 +552,7 @@ function _gaussian_transition(spec::ScanSpec, x::Symbol, hi = spec.hi)
             a = _affine(mu, leaf, reads, false)
             a === nothing && nonlinear(st)
             nz += 1
-            write = _aff_add(a, _Affine(nothing, Dict{Any,Any}(Symbol(:__z, nz) => sigma)), false)
+            write = _aff_add(a, _Affine(nothing, Dict{Any,Any}(_untyped(Symbol(:__z, nz)) => sigma)), false)
         elseif st.indexed
             a = _affine(st.expr, leaf, reads, false)
             a === nothing && nonlinear(st)
@@ -570,7 +570,7 @@ function _gaussian_transition(spec::ScanSpec, x::Symbol, hi = spec.hi)
     # squared): a step local computes it once.
     named(ex, role) = ex isa Expr ?
         (push!(locals, Expr(:(=), _marginal_name(x, role), ex)); _marginal_name(x, role)) : ex
-    coef = named(get(write.coefs, :__lag, nothing), :step_coef)
+    coef = named(get(write.coefs, _untyped(:__lag), nothing), :step_coef)
     innovation_var = nothing
     scales = sort!([k for k in keys(write.coefs) if k !== :__lag]; by = String)
     for (i, k) in enumerate(scales)
@@ -624,7 +624,7 @@ end
 
 function _plate_written_arrays!(arrays, ex)
     ex isa Expr || return arrays
-    if (Meta.isexpr(ex, :(=), 2) || (Meta.isexpr(ex, :call, 3) && ex.args[1] in (:~, :.~)))
+    if (Meta.isexpr(ex, :(=), 2) || (Meta.isexpr(ex, :call, 3) && _symbol_in(ex.args[1], (:~, :.~))))
         lhs = ex.head === :(=) ? ex.args[1] : ex.args[2]
         Meta.isexpr(lhs, :ref) && lhs.args[1] isa Symbol && push!(arrays, lhs.args[1])
     end
@@ -963,7 +963,7 @@ function _event_pieces!(defs, x, y, form, scale, leaf, G)
         return (at, Expr(:call, :*, at, at))
     end
     O, _ = piece(form.constant, :offset)
-    L, LL = piece(form.coefs[x], :loading; square = true)
+    L, LL = piece(form.coefs[_untyped(x)], :loading; square = true)
     _, SS = piece(scale, :scale; square = true)
     return (O, L, LL, SS)
 end
@@ -1055,7 +1055,7 @@ function _marginalize_latent(ast, k, x, law, values, observing, req)
         _marginal_fail(x, "its observation `$y` is neither observed data nor a " *
             "definition; marginalize a recurrence observed through bound data " *
             "(`| (; $y)`) or through a vector the model defines (`$y = …`)")
-    bound || !(law.hi isa Symbol) || haskey(values, law.hi) ||
+    bound || !(law.hi isa Symbol) || _symbol_haskey(values, law.hi) ||
         _marginal_fail(x, "the length `$(law.hi)` of its `@scan` is not supplied; " *
             "when the observed vector `$y` is a definition, supply it " *
             "(`model(; $(law.hi) = …)`)")
@@ -1131,10 +1131,10 @@ function _marginal_observation(x, obs, response, spelled)
         gathered = Meta.isexpr(ex, :ref, 2) && ex.args[1] === x && ex.args[2] isa Symbol
         (whole || gathered) || return nothing
         push!(gathers, whole ? nothing : ex.args[2])
-        return _Affine(nothing, Dict{Any,Any}(x => 1))
+        return _Affine(nothing, Dict{Any,Any}(_untyped(x) => 1))
     end
     form = _affine(loc, leafx, readsx, true)
-    (form === nothing || !haskey(form.coefs, x) || length(gathers) != 1) && wrong()
+    (form === nothing || !haskey(form.coefs, _untyped(x)) || length(gathers) != 1) && wrong()
     return y, loc, scale, form, only(gathers)
 end
 
@@ -1152,7 +1152,7 @@ end
 # The observation's offset, loading and scale at the seed and at step `t`.
 function _marginal_pieces!(defs, x, y, form, scale, leaf, t)
     O1, Ot = _marginal_piece!(defs, form.constant, :offset, x, y, leaf, t)
-    L1, Lt, LL1, LLt = _marginal_piece!(defs, form.coefs[x], :loading, x, y, leaf, t;
+    L1, Lt, LL1, LLt = _marginal_piece!(defs, form.coefs[_untyped(x)], :loading, x, y, leaf, t;
         square = true)
     _, _, SS1, SSt = _marginal_piece!(defs, scale, :scale, x, y, leaf, t; square = true)
     return (O1, L1, LL1, SS1), (Ot, Lt, LLt, SSt)
@@ -1211,7 +1211,7 @@ function _marginalize_cell_latent(ast, p, x, marginalized, values, observing, re
         Meta.isexpr(lhs.args[1], :ref, 2) && lhs.args[1].args[2] === ivar)
     for ref in indexed
         name = ref.args[1]
-        name in observing && _marginal_fail(x, "`$name` is observed data, not a latent array")
+        _symbol_in(name, observing) && _marginal_fail(x, "`$name` is observed data, not a latent array")
         any(c -> _mentions_symbol(c, name), others) && _marginal_fail(x,
             "its carried array `$name` is read outside the plate")
         # Other indices or the whole column cannot be integrated independently.
@@ -1246,7 +1246,7 @@ function _marginalize_cell_latent(ast, p, x, marginalized, values, observing, re
         _marginal_fail(x, "its observation `$y` admits `missing` entries; a missing " *
             "entry in a `@plate` cell's series is not marginalized yet (at top level it " *
             "is a step that only predicts)")
-    (yname in observing && _entry_shape(yvalue) === :vector) ||
+    (_symbol_in(yname, observing) && _entry_shape(yvalue) === :vector) ||
         _marginal_fail(x, "its observation `$y` is not observed data holding one " *
             "vector per index; marginalize a recurrence observed through bound data " *
             "(`| (; $yname)`, one vector per `$ivar`)")
@@ -1352,7 +1352,7 @@ function _cell_side_plate(refuse, head, cell, skip, observing, body, outputs)
     sampled = Set{Symbol}()
     for (i, c) in enumerate(cell)
         i in skip && continue
-        Meta.isexpr(c, :call, 3) && c.args[1] in (:~, :.~) || continue
+        Meta.isexpr(c, :call, 3) && _symbol_in(c.args[1], (:~, :.~)) || continue
         lhs = c.args[2]
         base = Meta.isexpr(lhs, :ref) ? lhs.args[1] : lhs
         # An observation of bound data is data to this plate.
@@ -1364,7 +1364,7 @@ function _cell_side_plate(refuse, head, cell, skip, observing, body, outputs)
         changed = false
         for (i, c) in enumerate(cell)
             (i in skip || i in kept) && continue
-            (Meta.isexpr(c, :(=), 2) && c.args[1] isa Symbol && c.args[1] in needed) ||
+            (Meta.isexpr(c, :(=), 2) && c.args[1] isa Symbol && _symbol_in(c.args[1], needed)) ||
                 continue
             push!(kept, i)
             _all_symbols!(needed, c.args[2])

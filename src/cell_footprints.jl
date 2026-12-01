@@ -79,12 +79,12 @@ const _FOOTPRINT_SHAPE_CALLS = (Base.length, Base.size, Base.axes, Base.firstind
 # Whether the index arguments of an access read its source only through shape
 # calls, so evaluating them with the source's index map gives the same indices.
 function _footprint_indices_free(access)
-    source = Set([access.params[access.slot]])
+    source = Set{Symbol}((access.params[access.slot],))
     all(ex -> _footprint_index_free(ex, source, access.params, access.mod),
         access.native.args[3:end])
 end
 function _footprint_index_free(ex, source, params, mod)
-    ex isa Symbol && return !(ex in source)
+    ex isa Symbol && return !_symbol_in(ex, source)
     ex isa Expr || return true
     ex.head in _CELL_PLAIN_HEADS || return false
     if ex.head === :call && !_native_callee_shadowed(ex.args[1], params) &&

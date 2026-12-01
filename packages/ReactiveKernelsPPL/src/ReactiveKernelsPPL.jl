@@ -20,6 +20,7 @@ using ReactiveKernels: _history_generator_env, _history_interval,
     _history_range_interval, _history_proves_earlier, _history_is_earlier,
     _history_is_slice, _history_lag_form, _history_foreach_read,
     _history_statement_reads, _history_has_reads, _history_fold_closure
+using ReactiveKernels: _symbol_in, _symbol_haskey, _symbol_get, _untyped, _symbol_dict
 using Compat: @compat
 import DataAPI
 import SpecialFunctions

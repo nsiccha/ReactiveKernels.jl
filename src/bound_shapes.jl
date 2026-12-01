@@ -131,7 +131,7 @@ end
 
 # A number written in the source: a literal, a named constant such as `Inf`,
 # or its negation.
-function _bound_shape_literal(x, names, mod)
+function _bound_shape_literal(x, names::Dict{Symbol,Value}, mod)
     x isa Number && return true
     x isa Symbol && return !haskey(names, x) && _bound_shape_callee(x, mod) isa Number
     x isa Expr && x.head === :call && length(x.args) == 2 &&
@@ -178,16 +178,21 @@ _bound_shape_context(p::Plan, types) =
                                         for r in p.recipes for o in r.outputs))
 
 # The type of value `v`, as declared, recorded or inferred from its producer
-# over its inputs' types (`Any` when unknown).
+# over its inputs' types (`Any` when unknown). A concrete declaration is the
+# type. An abstract one, such as a generated data argument's
+# `AbstractVector{T}`, is narrowed to a recorded or inferred subtype: the
+# context records the concrete type of the data bound to a HAVE port, and
+# inference over an abstract array type gives up (`eachindex` of an
+# `AbstractVector` is `Any`).
 function _bound_shape_type(ctx, v::Value, depth = 0)
-    T = valtype(v)
-    T === Any || return T
-    ctx === nothing && return Any
+    D = valtype(v)
+    D !== Any && isconcretetype(D) && return D
+    ctx === nothing && return D
     cid = canon_id(ctx.g, v.id)
-    haskey(ctx.types, cid) && return ctx.types[cid]
-    depth > 16 && return Any
+    haskey(ctx.types, cid) && return _bound_shape_narrow(D, ctx.types[cid])
+    depth > 16 && return D
     r = get(ctx.producers, cid, nothing)
-    (r === nothing || length(r.outputs) != 1) && return Any
+    (r === nothing || length(r.outputs) != 1) && return D
     argtypes = Any[_bound_shape_type(ctx, w, depth + 1) for w in r.inputs]
     T = any(U -> U === Any, argtypes) ? Any :
         try
@@ -206,15 +211,18 @@ function _bound_shape_type(ctx, v::Value, depth = 0)
             S isa Type && S !== Union{} && isconcretetype(S) && (T = S)
         end
     end
+    T = _bound_shape_narrow(D, T)
     ctx.types[cid] = T
     T
 end
+# The declared type `D`, or `T` where that is one of its subtypes.
+_bound_shape_narrow(D, T) = D === Any ? T : T isa Type && T !== Union{} && T <: D ? T : D
 _bound_shape_number(ctx, v::Value) = (T = _bound_shape_type(ctx, v); T isa Type && T <: Number)
 
 # The type of expression `x` of a recipe's source over `names`: a name's, a
 # number written in the source, or a call's inferred over its arguments'
 # types (`Any` when unknown).
-function _bound_shape_expr_type(x, names, mod, ctx, depth = 0)
+function _bound_shape_expr_type(x, names::Dict{Symbol,Value}, mod, ctx, depth = 0)
     depth > 16 && return Any
     x = _bound_shape_unblock(x)
     x isa Symbol && haskey(names, x) && return _bound_shape_type(ctx, names[x])
@@ -348,7 +356,7 @@ function _bound_shape_consumer(g::Graph, r::Recipe, shapes, dataonly)
     args = source.args[2:end]
     (f === size && length(args) == 2 && args[2] isa Int && args[2] >= 1) ||
         (f === length && length(args) == 1) || return nothing
-    v = args[1] isa Symbol ? get(names, args[1], nothing) : nothing
+    v = args[1] isa Symbol ? _symbol_get(names, args[1], nothing) : nothing
     v === nothing && return nothing
     cid = canon_id(g, v.id)
     cid in dataonly && return nothing

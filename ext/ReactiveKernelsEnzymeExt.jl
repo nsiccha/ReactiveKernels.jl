@@ -24,6 +24,17 @@ using Enzyme.EnzymeRules: FwdConfig, RevConfig, AugmentedReturn, needs_primal,
 
 @inline _values(args::Tuple) = map(arg -> arg.val, args)
 
+# A derivative takes the type its annotation dictates: the cotangent of an
+# Active input has that input's type, and a forward tangent has the primal's.
+# A graph may declare its partials (and result) Float64 while accepting a
+# Float32 argument, and Enzyme refuses a rule return of any other type.
+@inline _in_type_of(x::T, derivative::T) where {T} = derivative
+@inline _in_type_of(x, derivative) = convert(typeof(x), derivative)
+# Batch width W > 1: one derivative per lane.
+@inline _lanes_in_type_of(::Val{1}, x, derivative) = _in_type_of(x, derivative)
+@inline _lanes_in_type_of(::Val, x, lanes::Tuple) =
+    map(lane -> _in_type_of(x, lane), lanes)
+
 # ---------------------------------------------------------------- reverse ----
 
 # The activity pattern as a TYPE: the mask of the cut, bit `i` set when
@@ -82,15 +93,17 @@ end
 @inline function _reverse_shadows(ȳ, tape::Tuple, args::Tuple)
     arg = first(args)
     if arg isa Active
-        (_reverse_shadow(ȳ, first(tape)),
+        (_reverse_shadow(ȳ, first(tape), arg.val),
          _reverse_shadows(ȳ, Base.tail(tape), Base.tail(args))...)
     else
         (nothing, _reverse_shadows(ȳ, tape, Base.tail(args))...)
     end
 end
-@inline _reverse_shadow(ȳ::Number, partial) = ȳ * partial
+# The product runs in the partial's type; the cotangent is then the input's.
+@inline _reverse_shadow(ȳ::Number, partial, x) = _in_type_of(x, ȳ * partial)
 # Batch width > 1: one covector per lane.
-@inline _reverse_shadow(ȳ::Tuple, partial) = map(lane -> lane * partial, ȳ)
+@inline _reverse_shadow(ȳ::Tuple, partial, x) =
+    map(lane -> _in_type_of(x, lane * partial), ȳ)
 
 # ---------------------------------------------------------------- forward ----
 
@@ -109,8 +122,9 @@ function EnzymeRules.forward(
     if any(active)
         cut = derivative_cut(rule.val, active, values...)
         primal = first(cut)
-        tangent = _forward_accumulate(
-            _zero_tangent(Val(width(config)), primal), Base.tail(cut), args)
+        # Accumulate in the promoted type, then round once to the primal's.
+        tangent = _lanes_in_type_of(Val(width(config)), primal, _forward_accumulate(
+            _zero_tangent(Val(width(config)), primal), Base.tail(cut), args))
     else
         primal = rule.val(values...)
         tangent = _zero_tangent(Val(width(config)), primal)
@@ -431,7 +445,8 @@ end
 @inline function _apply_cotangents(args::Tuple, cotangents::Tuple)
     arg = first(args)
     if arg isa Active
-        (first(cotangents), _apply_cotangents(Base.tail(args), Base.tail(cotangents))...)
+        (_in_type_of(arg.val, first(cotangents)),
+         _apply_cotangents(Base.tail(args), Base.tail(cotangents))...)
     elseif arg isa Duplicated
         _accumulate!(arg.dval, first(cotangents))
         (nothing, _apply_cotangents(Base.tail(args), Base.tail(cotangents))...)
@@ -443,7 +458,7 @@ end
 @inline function _apply_cotangent_lanes(args::Tuple, lanes::Tuple, ::Val{W}) where {W}
     arg = first(args)
     if arg isa Active
-        value = ntuple(w -> first(lanes[w]), Val(W))
+        value = ntuple(w -> _in_type_of(arg.val, first(lanes[w])), Val(W))
         (value, _apply_cotangent_lanes(Base.tail(args), map(Base.tail, lanes), Val(W))...)
     elseif arg isa BatchDuplicated
         for w in 1:W

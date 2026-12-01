@@ -303,11 +303,11 @@ function _prepare_bound_entry!(cache::PreparationCache, g::Graph, @nospecialize(
     # types it captures (here the signatures in `key`, and below the hoisted
     # values), so it compiled once per program and width.
     entry = @lock cache.lock begin
-        existing = get(cache.bound, key, nothing)
+        existing = get(cache.bound, _untyped(key), nothing)
         if existing === nothing
             existing = _bound_entry(
                 _kernel_error_policy(plan(g; have = have, want = want), on_error), ports)
-            cache.bound[key] = existing
+            cache.bound[_untyped(key)] = existing
         end
         existing
     end

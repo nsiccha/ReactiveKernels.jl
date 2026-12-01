@@ -531,13 +531,13 @@ function _partition_by_map(by, names; what = "plate",
             name, key = Symbol(first(entry)), Symbol(last(entry))
             # Two keys are two different partitions of one name's cells, so
             # neither entry can silently win.
-            get(keys_by_name, name, key) === key || throw(refuse(
+            _symbol_get(keys_by_name, name, key) === key || throw(refuse(
                 "`by` gives $what :$name two keys, :$(keys_by_name[name]) and :$key"))
             keys_by_name[name] = key
         end
     end
     for name in names
-        haskey(keys_by_name, name) || throw(refuse(
+        _symbol_haskey(keys_by_name, name) || throw(refuse(
             "`by` gives no key for $what :$name; it names " *
             "$(isempty(keys_by_name) ? "nothing" : join(repr.(sort!(collect(keys(keys_by_name)))), ", ")). " *
             "Give $forms"))
@@ -662,7 +662,7 @@ function plate_partition(spec::KernelSpec, plates; by,
         length(producers) == 1 || throw(ArgumentError(
             "plate_partition: :$plate has $(length(producers)) authored plate producers"))
         push!(recipes, only(producers))
-        key = spec[keys_by_plate[plate]]
+        key = spec[keys_by_plate[plate::Symbol]]
         table = value!(copied, Symbol(:_partition_table_, plate), Any)
         _add_recipe!(copied, (key,), (table,), _PartitionTable(), 0.0, nothing, false, nothing)
         push!(tables, table)
@@ -677,7 +677,7 @@ function plate_partition(spec::KernelSpec, plates; by,
     for (plate, recipe, table, counted) in zip(names, recipes, tables, cell_counts)
         lanes = value!(copied, Symbol(:_partition_rows_, plate), Vector{Int})
         _add_recipe!(copied, (table, checked, counted), (lanes,),
-                     (single ? _PartitionLane : _PartitionLanes)(keys_by_plate[plate]),
+                     (single ? _PartitionLane : _PartitionLanes)(keys_by_plate[plate::Symbol]),
                      0.0, nothing, false, nothing)
         T = valtype(only(recipe.op.kernel.plan.want))
         total = length(names) == 1 ? _kernel_declare!(copied, ports, order, name, T) :
@@ -780,7 +780,7 @@ function _footprint_return(p::Plan, cells, names, declared = nothing, body = not
     wants = Set(cidof(v) for v in p.want)
     selection = recording.selection
     selected_port = selection === nothing ? nothing :
-        findfirst(port -> port.name == first(selection), p.have)
+        findfirst(port -> port.name === first(selection), p.have)
     selected_cid = selected_port === nothing ? nothing : cidof(p.have[selected_port])
     # A selection is itself one query's data in this body (`QuoteNode(selected)`
     # below), and its constant reads are projected onto it here, once, so a
@@ -855,7 +855,7 @@ function _footprint_return(p::Plan, cells, names, declared = nothing, body = not
     end
     entries = Any[]
     for port in p.have
-        selection === nothing || port.name == first(selection) || continue
+        selection === nothing || port.name === first(selection) || continue
         selected = selection === nothing ? nothing : last(selection)
         cid = cidof(port)
         records = Any[_footprint_entry(kind, expr)
@@ -927,7 +927,7 @@ function _footprint_literal_read(r::Recipe)
     native isa Expr && native.head === :ref && length(native.args) >= 2 || return nothing
     source = native.args[1]
     source isa Symbol && all(i -> i isa Int, native.args[2:end]) || return nothing
-    j = findfirst(==(source), params)
+    j = findfirst(p -> p === source, params)
     j === nothing && return nothing
     (j, Tuple(Int.(native.args[2:end])))
 end
@@ -1511,7 +1511,7 @@ end
 function _partition_separate_statement(@nospecialize(s))
     s isa Expr && !_partition_has_loop(s) || return s
     s.head === :(=) && return Expr(:(=), s.args[1], _partition_separate_call(s.args[2]))
-    s.head in (:call, :let, :block) ? _partition_separate_call(s) : s
+    _symbol_in(s.head, (:call, :let, :block)) ? _partition_separate_call(s) : s
 end
 
 # The wrapper above buys compile time on wide bodies and costs warm time on
@@ -1618,7 +1618,7 @@ function _plan_eligible(ex, data::Set{Symbol}, ops)
         # port it would be a run-time `DataType`, every use of it a dynamic
         # dispatch, and native Reverse would meet the operation table's untyped
         # metadata in a run-time `return_type` call.
-        _plan_call_name(ex.args[1]) in _PLAN_TYPE_CALLS && return false
+        _symbol_in(_plan_call_name(ex.args[1]), _PLAN_TYPE_CALLS) && return false
         slot = _callable_slot(ex.args[1])
         if slot !== nothing
             _plan_eligible_op(ops[slot]) || return false
@@ -1673,7 +1673,7 @@ function _plan_shape_eligible(ex, data::Set{Symbol}, ops)
     ex isa Expr || return false
     if ex.head === :call
         name = _plan_call_name(ex.args[1])
-        name in _PLAN_SHAPE_HELPERS || return false
+        _symbol_in(name, _PLAN_SHAPE_HELPERS) || return false
         return all(a -> _plan_shape_eligible(a, data, ops), ex.args[2:end])
     end
     ex.head === :tuple && return all(a -> _plan_shape_eligible(a, data, ops), ex.args)
@@ -1914,7 +1914,7 @@ function _partition_plan_classify(body::Expr, data_names, ops, forced::Set{Symbo
             end
         end
         kind = if st isa Expr && st.head === :(=) && st.args[1] isa Symbol &&
-                  (_plan_type_local(st.args[1]) || st.args[1] in forced)
+                  (_plan_type_local(st.args[1]) || _symbol_in(st.args[1], forced))
             :main
         elseif st isa Expr && st.head === :(=) && st.args[1] isa Symbol &&
                   _plan_eligible(st.args[2], data, ops)
@@ -1949,7 +1949,7 @@ function _partition_plan_classify(body::Expr, data_names, ops, forced::Set{Symbo
     while !isempty(pending_shapes)
         name = pop!(pending_shapes)
         for ref in _symbol_refs!(Set{Symbol}(), shapes[name])
-            haskey(shapes, ref) && !(ref in needed_shapes) || continue
+            haskey(shapes, _untyped(ref)) && !(ref in needed_shapes) || continue
             push!(needed_shapes, ref)
             push!(pending_shapes, ref)
         end

@@ -142,7 +142,7 @@ end
 # plate's cell plan `p`, is the same in every row for the bound plate's lane
 # `lane` (`argument(position, lane)` is the bind-time value of HAVE port
 # `position` as `Some`, or `nothing` for a live port).
-function _nested_rows_constant_expr(p::Plan, x, names, mod, argument, lane, ctx, depth)
+function _nested_rows_constant_expr(p::Plan, x, names::Dict{Symbol,Value}, mod, argument, lane, ctx, depth)
     depth > 32 && return false
     x = _bound_shape_unblock(x)
     x isa Symbol && haskey(names, x) &&
@@ -233,9 +233,9 @@ function _nested_index_reads(cell::Plan, h::Value, atomic)
             canon_id(g, names[row].id) == hid || return nothing
         a isa Symbol && haskey(names, a) || return nothing
         _cell_array_has(column, Set([row])) && return nothing
-        position = _nested_group_have(cell, names[a])
+        position = _nested_group_have(cell, names[a::Symbol])
         (position === nothing || !(position in atomic)) && return nothing
-        push!(arrays, names[a])
+        push!(arrays, names[a::Symbol])
     end
     isempty(arrays) ? nothing : arrays
 end

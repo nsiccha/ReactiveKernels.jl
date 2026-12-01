@@ -58,7 +58,7 @@ end
 function _declared_extents(ast::Expr)
     out = Dict{Symbol,Any}()
     for st in ast.args
-        Meta.isexpr(st, :call, 3) && st.args[1] in (:~, :.~) || continue
+        Meta.isexpr(st, :call, 3) && _symbol_in(st.args[1], (:~, :.~)) || continue
         lhs = st.args[2]
         Meta.isexpr(lhs, :ref, 2) && lhs.args[1] isa Symbol && (out[lhs.args[1]] = lhs.args[2])
     end
@@ -124,7 +124,7 @@ function _merged_observations(ast::Expr, values, observing)
     for st in ast.args
         if Meta.isexpr(st, :(=), 2) && st.args[1] isa Symbol
             defs[st.args[1]] = st.args[2]
-        elseif Meta.isexpr(st, :call, 3) && st.args[1] in (:~, :.~)
+        elseif Meta.isexpr(st, :call, 3) && _symbol_in(st.args[1], (:~, :.~))
             lhs = st.args[2]
             base = Meta.isexpr(lhs, :ref) ? lhs.args[1] : lhs
             base isa Symbol && push!(stated, base)
@@ -159,11 +159,11 @@ function _split_merged_observation(v, parts, order, family, args, values, observ
     for j in responses
         r = parts[j]
         count(==(r), parts) == 1 || fail("`$r` is merged twice; each entry is observed once")
-        r in stated && fail("`$r` is observed by a sampling statement of its own too; " *
+        _symbol_in(r, stated) && fail("`$r` is observed by a sampling statement of its own too; " *
             "each entry is observed once")
-        haskey(merged, r) && fail("`$r` is merged into `$(merged[r])` too; each entry " *
+        _symbol_haskey(merged, r) && fail("`$r` is merged into `$(merged[r::Symbol])` too; each entry " *
             "is observed once")
-        Missing <: eltype(values[r]) && fail("`$r` holds `missing`; missing entries of " *
+        Missing <: eltype(values[r::Symbol]) && fail("`$r` holds `missing`; missing entries of " *
             "a merged observed vector are not built yet")
         merged[r] = v
     end

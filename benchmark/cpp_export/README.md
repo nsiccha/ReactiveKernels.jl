@@ -60,14 +60,29 @@ stack, while LLVM's own code for the same IR did not.
 `llvm-cbe-aggregate-chains.patch` lets such a chain update one variable in
 place.
 
+Clang `-O2` folds ordinary comparisons into `llvm.is.fpclass`, a test of a
+floating-point value's class (NaN, infinity, normal, subnormal or zero, by
+sign) against a mask: the guard `x < 0 || isinf(x) && x > 0` of the RK gamma
+log density becomes one such test. Upstream llvm-cbe aborts on it.
+`llvm-cbe-fpclass.patch` exports it for `float` and `double` and fixed
+vectors of them, reading the class from the IEEE encoding so that the result
+does not depend on the floating-point environment or on `-ffast-math`.
+Exporting the EpiNow2 observation gradient then met a second upstream defect:
+a prototype without `static` for an internal function that is called directly
+after an intrinsic LLVM erases, such as `llvm.lifetime.start`, which every C
+compiler rejects. `llvm-cbe-lowered-prototypes.patch` prints prototypes only
+for the calls an intrinsic is lowered to.
+
 For Clang C compilation or C23, apply the accompanying
 `llvm-cbe-compat.patch` to that CBE revision, then `llvm-cbe-freeze.patch`,
 `llvm-cbe-bit-counts.patch`, `llvm-cbe-int-widths.patch`,
-`llvm-cbe-bool-vectors.patch` and `llvm-cbe-aggregate-chains.patch` in any
+`llvm-cbe-bool-vectors.patch`, `llvm-cbe-aggregate-chains.patch`,
+`llvm-cbe-fpclass.patch` and `llvm-cbe-lowered-prototypes.patch` in any
 order, and rebuild. The reduced regression `check_cbe_compat.sh` checks
 allocation attributes, local inline linkage, integer-to-boolean truncation,
-`freeze`, the bit counts, vectors of `i1` and `insertvalue` chains against
-LLVM's own code, and the stack frame of a chain. Details, limits and tested
+`freeze`, the bit counts, vectors of `i1`, `insertvalue` chains,
+floating-point class tests and calls after lowered intrinsics against LLVM's
+own code, and the stack frame of a chain. Details, limits and tested
 compilers are recorded in `llvm-cbe-compat.txt`.
 
 Generated C must be compiled and numerically tested independently. CBE erases

@@ -165,7 +165,7 @@ function _law_statement(r::LikelihoodSpec, stmts::Vector{Expr})
     value = Expr(:tuple, fields...)
     keep, needed = _needed_statements(Expr[locals..., :(_ppl_law_cell = $value)])
     response in needed && return nothing
-    used = [k for k in eachindex(params) if params[k] in needed]
+    used = [k for k in eachindex(params) if _symbol_in(params[k], needed)]
     cell = Expr(:block, LineNumberNode(0, :generator), keep[1:end-1]..., value)
     # The response's input is gone, and the arguments left may all be numbers
     # shared by every entry. A one-entry anchor keeps the plate batched; the

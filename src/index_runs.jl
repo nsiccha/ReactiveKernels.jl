@@ -280,9 +280,9 @@ function _lower_index_runs_native(body::Expr,ops)
         elseif _index_run_call(rhs,GlobalRef(Base,:broadcastable),1)
             # A cell loop reading the gather in place reads this value itself
             # (`_plate_direct_read_loop`), so it is a projection too.
-            m=get(gathers,rhs.args[2],nothing);m===nothing || (raw[lhs]=m; projections[lhs]=m)
+            m=_symbol_get(gathers, rhs.args[2], nothing);m===nothing || (raw[lhs]=m; projections[lhs]=m)
         elseif _index_run_call(rhs,GlobalRef(Base.Broadcast,:preprocess),2)
-            m=get(raw,rhs.args[3],nothing);m===nothing || (projections[lhs]=m)
+            m=_symbol_get(raw, rhs.args[3], nothing);m===nothing || (projections[lhs]=m)
         end
     end
     isempty(projections) && return body
@@ -300,8 +300,8 @@ function _lower_index_runs_native(body::Expr,ops)
         axes,index,cellbody=plate
         selected=Symbol[];additions=Expr[]
         _index_run_visit(cellbody) do cell
-            if _index_run_read(cell) && cell.args[3]==index && haskey(projections,cell.args[2])
-                cell.args[2] in selected || push!(selected,cell.args[2])
+            if _index_run_read(cell) && cell.args[3] === index && _symbol_haskey(projections, cell.args[2])
+                _symbol_in(cell.args[2], selected) || push!(selected,cell.args[2])
             end
             cell.head===:(=) && length(cell.args)==2 &&
                 _index_run_call(cell.args[2],GlobalRef(@__MODULE__,:_plate_total_add),2) &&
@@ -326,13 +326,13 @@ function _lower_index_runs_native(body::Expr,ops)
         shared=Dict(s=>Symbol(s,:_index_run_value_,k) for s in selected)
         part,run,lo,hi,linear=(Symbol(metadata,:_,s,:_,k) for s in (:run_partial,:run,:run_lo,:run_hi,:run_linear))
         grouped_body=_index_run_replace(cellbody) do cell
-            if _index_run_read(cell) && cell.args[3]==index && haskey(shared,cell.args[2])
-                return shared[cell.args[2]]
+            if _index_run_read(cell) && cell.args[3]==index && _symbol_haskey(shared, cell.args[2])
+                return shared[cell.args[2]::Symbol]
             end
             cell
         end
         grouped_body=_index_run_replace(grouped_body) do cell
-            cell.head===:(=) && cell.args[1]==accumulator &&
+            cell.head===:(=) && cell.args[1] === accumulator &&
                 _index_run_call(cell.args[2],GlobalRef(@__MODULE__,:_plate_total_add),2) ?
                 :($part=$(GlobalRef(@__MODULE__,:_plate_total_add))($part,$(cell.args[2].args[3]))) : cell
         end

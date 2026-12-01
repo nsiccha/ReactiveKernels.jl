@@ -86,8 +86,8 @@ PrecompileTools = "1.2"
 # `loggamma` in the multivariate t slices' density (0.1.447).
 # A cell or partition query holds a row that is itself an array as one cell,
 # as a selected array-cell argument read at one row is (0.1.453).
-ReactiveKernels = "0.1.455"
-ReactiveKernelsDistributionKernels = "0.1.21"
+ReactiveKernels = "0.1.462"
+ReactiveKernelsDistributionKernels = "0.1.22"
 SpecialFunctions = "2"
 StaticArrays = "1"
 StatsFuns = "1, 2"

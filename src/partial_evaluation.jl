@@ -629,8 +629,8 @@ function _partial_rebuild_branch(native::_KernelBranch, path, plans, count, adde
         if n isa _KernelBranch
             (_partial_rebuild_branch(n, key, plans, count, added, names),
              all_positions, nothing)
-        elseif haskey(plans, key)
-            plan = plans[key]
+        elseif haskey(plans, _untyped(key))
+            plan = plans[_untyped(key)]
             # Base's `hasproperty(x, s)` spelled out: `plan` is untyped, and a
             # `hasproperty` call on it is invalidated by any package adding a
             # `hasproperty` method (StructUtils; snag downstream-workl-75f8cba4).
@@ -838,26 +838,26 @@ Base.@nospecializeinfer function _partial_speculate_graph_arm!(nodes, plans, nam
              _embedded_kernel(q.op) !== nothing, arm.recipes) && return
     original_names = _recipe_source_names(r)
     positions = Dict(name => i for (i, name) in enumerate(original_names))
-    all(v -> haskey(positions, v.name), arm.have) || return
+    all(v -> _symbol_haskey(positions, v.name), arm.have) || return
     g = arm.graph
     # Typed sets: an empty filtered generator over an arm the caller holds
     # untyped would otherwise build a `Set{Union{}}`, which the typed
     # helpers below do not accept.
-    bound = Set{ValueId}(canon_id(g, v.id) for v in arm.have if reads[positions[v.name]])
+    bound = Set{ValueId}(canon_id(g, v.id) for v in arm.have if reads[positions[v.name::Symbol]])
     isempty(bound) && return
     # As for expression arms, split mixed computations only. Returning a
     # cached array as the whole arm would publish shared bind-time storage.
     all(v -> canon_id(g, v.id) in bound, arm.have) && return
     prefix_key = (:arm_recipe, r.id, getfield(leaf, :path))
     node_key = (:arm_node, r.id, getfield(leaf, :path))
-    excluded = Set{Int}(q.id for q in arm.recipes if (prefix_key..., q.id) in refused)
+    excluded = Set{Int}(q.id for q in arm.recipes if _untyped((prefix_key..., q.id)) in refused)
     # A nested refusal key is the inner arm's own key, not a recipe id.
     nested_refused = Set{Any}(key[4] for key in refused
                               if length(key) == 4 && key[1:3] == node_key)
     readable = Dict{Int,Any}()
     arm = _partial_split_recipes(arm, bound, excluded, readable)
     # Split-created ids are deterministic too and may have been refused.
-    union!(excluded, (q.id for q in arm.recipes if (prefix_key..., q.id) in refused))
+    union!(excluded, (q.id for q in arm.recipes if _untyped((prefix_key..., q.id)) in refused))
     arm, speculative = _partial_speculate_recipes(arm, bound, excluded, readable,
                                                   nested_refused; bound_guards = true)
     prefix, residual, owned = _partial_split(arm, bound, excluded)
@@ -875,7 +875,7 @@ Base.@nospecializeinfer function _partial_speculate_graph_arm!(nodes, plans, nam
     filter!(v -> !haskey(literals, canon_id(arm.graph, v.id)), frontier)
     isempty(frontier) && return
     selected = _partial_frontier_prefix(arm, prefix, frontier)
-    available = Dict(canon_id(arm.graph, v.id) => positions[v.name] for v in arm.have)
+    available = Dict(canon_id(arm.graph, v.id) => positions[v.name::Symbol] for v in arm.have)
     count = length(r.inputs)
     for q in selected
         slot = count + length(nodes) + 1
@@ -900,7 +900,7 @@ Base.@nospecializeinfer function _partial_speculate_graph_arm!(nodes, plans, nam
     cut = _partial_subplan(template, Value[arm.have..., mapped.(frontier)...],
                           Value[mapped(v) for v in arm.want], recipes)
     native = _partial_arm_function(cut)
-    indices = Tuple(vcat([positions[v.name] for v in arm.have],
+    indices = Tuple(vcat([positions[v.name::Symbol] for v in arm.have],
                          [available[canon_id(ag, v.id)] for v in frontier]))
     plans[getfield(leaf, :path)] = (; native, positions = indices, spec = cut)
     mapping[getfield(leaf, :source)] = Expr(:call, QuoteNode(native), (names[i] for i in indices)...)
@@ -1096,13 +1096,13 @@ function _partial_nested_shared_recipe(g, r, dataonly, outer_types, refused)
     isempty(bound) && return nothing
     prefix_key = (:nested_recipe, r.id)
     node_key = (:nested_node, r.id)
-    union!(excluded, (q.id for q in original.recipes if (prefix_key..., q.id) in refused))
+    union!(excluded, (q.id for q in original.recipes if _untyped((prefix_key..., q.id)) in refused))
     readable = _dict_from(Dict{Int,Any}, (q.id => source for (q, source) in
         zip(original.recipes, op.kernel.lowered_recipes)))
     inner = _partial_split_recipes(original, bound, excluded, readable)
     inner = _partial_shape_recipes(inner, bound, excluded, readable,
         _partial_shape_types(inner, r, op, types, outer_types, g))
-    union!(excluded, (q.id for q in inner.recipes if (prefix_key..., q.id) in refused))
+    union!(excluded, (q.id for q in inner.recipes if _untyped((prefix_key..., q.id)) in refused))
     nested_refused = Set(key[3] for key in refused
         if length(key) == 3 && key[1:2] == node_key)
     inner, nested_speculative = _partial_nested_shared_recipes(inner, bound,
@@ -1472,7 +1472,7 @@ Base.@nospecializeinfer function _partial_plate_recipe(
             # a speculative evaluation that throws, this only declines the
             # new lift; it does not reject or change the authored arithmetic.
             key = empty_domain ? nothing : get(analysis.speculative, current, nothing)
-            if key !== nothing && first(key) in (:nested_recipe, :nested_node)
+            if key !== nothing && _symbol_in(first(key), (:nested_recipe, :nested_node))
                 data = arguments[cid]
                 if !_partial_nested_finite(data isa Ref ? data[] : data)
                     push!(refused, key)
@@ -2028,7 +2028,7 @@ Base.@nospecializeinfer function _partition_plate_recipe(
                     push!(arguments, outer)
                 end
             else
-                idx = get!(lanes_value, side) do
+                idx = get!(lanes_value, side::Symbol) do
                     v = value!(g, Symbol(:plate_lanes_, side), Vector{Int})
                     push!(expansion, Recipe(fresh(), (), (v,),
                         _BoundConstant(lanes), 0.0, nothing, false))
@@ -2634,9 +2634,9 @@ end
 _PlateRewrites() = _PlateRewrites(Dict{Any,Any}(), Dict{Int,Any}(),
                                   Dict{_PlateAnalysisKey,Any}(), ReentrantLock())
 _plate_rewrite(r::_PlateRewrites, @nospecialize(key)) =
-    lock(() -> get(r.rewrites, key, nothing), r.lock)
+    lock(() -> get(r.rewrites, _untyped(key), nothing), r.lock)
 _plate_rewrite!(r::_PlateRewrites, @nospecialize(key), @nospecialize(rewrite)) =
-    lock(() -> get!(r.rewrites, key, rewrite), r.lock)
+    lock(() -> get!(r.rewrites, _untyped(key), rewrite), r.lock)
 
 # A plate's value-independent decisions, its cell's exclusions and its
 # `_partial_plate_analysis`, are computed once per key of a cached entry: the

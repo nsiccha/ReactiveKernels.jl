@@ -16,7 +16,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.1.455
+## 0.1.462
 
 - When several requested outputs share only supplied inputs, the planner
   searches their independent recipe graphs separately. Preparing a density
@@ -203,6 +203,113 @@ are recorded in the git history only.
   plate reads was stored first: one more pass and one buffer per call. They
   are counted as the shape queries they are, and both shapes of a Beta with a
   logit mean stay entries the plate computes, as in the allocating program.
+
+## 0.1.461
+
+`cpp_source` translates `SpecialFunctions.gamma_inc(a, z)` of two `Float64`
+operands, in both runtimes. Before, the call raised `CppEmissionError`. No C or
+C++ standard library function computes the regularized incomplete gamma
+functions, and a library routine switches to a finite sum at integer and
+half-integer shapes, which hides the shape from an AD compiler. The emitted
+code therefore computes the pair with ReactiveKernels' own lower series and
+upper continued fraction (`src/gamma_incomplete.jl`, moved here from
+ReactiveKernelsDistributionKernels), as ordinary runtime loops that ordinary
+Enzyme differentiates in the shape and the argument. The values agree with
+SpecialFunctions to about 4e-14 and match it exactly at the edges (a zero or
+infinite operand, NaN). A negative operand and the point (0, 0), where
+SpecialFunctions throws `DomainError`, are math domain errors (status 4 in the
+portable runtime). Near z = a the loops' trip count grows like sqrt(a). With
+it the `cdf`, `ccdf`, `logcdf` and `logccdf` of the `gamma` distribution
+kernel emit as C++. Native Julia, `jax_source` and `js_source` are unchanged.
+
+## 0.1.460
+
+The Enzyme adapters of rules made by `scalar_derivative_rule` and
+`derivative_rule` return the cotangent of an `Active` input in that input's
+type, and a `scalar_derivative_rule`'s forward tangent has the primal's type
+(a `derivative_rule`'s forward tangent is its graph's tangent port, as
+before). A graph may accept any real input while declaring its partials
+`Float64`, as the shared softplus (`rk_log1pexp`) and log-rising-factorial
+graphs do since 0.1.444. Reverse mode at an active `Float32` argument then
+returned the `Float64` partial as its cotangent, and Enzyme refused it
+(`ReverseRuleReturnError: Incorrect return type for reverse custom rule ...
+expected : Tuple{Float32}`). Forward mode refused a scalar rule whose primal
+keeps a `Float32` argument's type while its partials are `Float64`.
+The adapters still multiply and sum in the partials' type, then convert the
+result once. Derivatives whose types already match are returned unchanged.
+
+## 0.1.459
+
+`cpp_source` translates `SpecialFunctions.erf` and `SpecialFunctions.erfc` of a
+`Float64` or `Float32` operand to the C++ standard library's `std::erf` and
+`std::erfc`, in both runtimes. Before, either call raised `CppEmissionError`.
+With it the `cdf` and `ccdf` of the `normal` and `lognormal` distribution
+kernels emit as C++; ordinary Enzyme differentiates the emitted call with its
+own rule for the library function, and the code exports as portable C.
+`erfcx`, which the stable `logcdf` of those kernels uses, has no standard
+library function and is still refused, as is the incomplete gamma function
+`gamma_inc` behind the `gamma` CDF.
+
+## 0.1.458
+
+A pullback over an array, tuple or NamedTuple output, or over several WANT
+ports, again passes its seed, and the box holding the sweep's port values when
+it keeps them, after the wrapped call's own contexts, as it did before commit
+`6316fe45d`. That commit had moved them ahead of those contexts only so that
+static Enzyme `Reverse` accepted the layout on Julia 1.10. Enzyme's `dogfood`
+line now differentiates the original layout, and from `dogfood` `82a88405` it
+does so without a per-call copy of the `Constant` operands on Julia 1.10
+(Enzyme snag `several-port-pul-46c52840`).
+
+**Breaking:** with registered Enzyme (0.13.216 and 0.13.221 measured) on Julia
+1.10, such a pullback over constant operands, for example design matrices or a
+bound-operand pack, under plain `AutoEnzyme(; mode = Enzyme.Reverse)` raises
+`EnzymeRuntimeActivityError` again, as before `6316fe45d`. Use Enzyme's
+`dogfood` line from `82a88405`, or Julia 1.12, where registered Enzyme
+differentiates it.
+
+## 0.1.457
+
+`cpp_source` emits one text for one plan, whatever ran earlier in the Julia
+process. A name the program generates, such as the boundary of a composed call
+whose typed arguments the caller does not prove, comes from Julia's
+process-wide `gensym` counter, and the emitted C++ spelled that counter into
+its identifiers: one model emitted in a fresh process and in a session that
+had built other kernels first differed in such names
+(`rk___checked_call_1254` versus `rk___checked_call_5092`), so the two sources
+had different hashes. Generated names now drop the counter, as `jax_source`
+names already did, and a repeated name is numbered in emission order
+(`rk___checked_call`, `rk___checked_call_2`). The compiled functions are
+unchanged.
+
+## 0.1.456
+
+`jax_source` keeps the event-scheduled subject walk (`_rk_subject_scan`,
+`prepare_plate_layout(prepared, *, subject_walk="events")`) of a plate over
+subject positions whose data tables are declared by their interface, such as
+`AbstractVector{Vector{Int}}`, the declaration ReactiveKernelsPPL generates for
+array data since RKPPL 0.1.290. The type of a value read from such a table is
+now inferred from the concrete type of the bound data (`types`), which narrows
+the declaration, so `prepare_data` again computes each subject's rows and data-only
+index tables. Before, `eachindex` of the abstract declaration inferred `Any`,
+those rows stayed in the plate's cell, and the module scanned with a plain
+`jax.lax.scan` and defined no `prepare_plate_layout`.
+
+## 0.1.455
+
+`jax_source` translates `vcat` of vectors of vectors: the rows of every
+argument in turn, as Julia joins collections. Single-entry rows beside longer
+rows (`vcat(vcat.(x), rows)`) and two ragged collections (`vcat(rows, more)`)
+become one ragged collection, its rows widened to the widest and its row
+lengths joined, in every plate layout and on the host. Previously the first
+failed in Python with a shape error and the second was refused at emission.
+
+A function of each ragged row that gives a number (`sum.(rows)`,
+`length.(rows)`) now gives a plain vector, one entry per row. It carried the
+rows' lengths as if it were padded, so a reduction of it, such as
+`sum(sum.(rows))`, masked valid entries and returned a wrong value. A
+function giving each row a vector of another length (`row[2:end]`) keeps that
+length per row.
 
 ## 0.1.454
 

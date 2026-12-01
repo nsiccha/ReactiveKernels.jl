@@ -552,8 +552,8 @@ function _spf_factor(cellbody::Expr, index::Symbol, ops, recipes = nothing)
         err isa _SPFAbort && return nothing
         rethrow()
     end
-    haskey(env, value) || return nothing
-    result = env[value]
+    _symbol_haskey(env, value) || return nothing
+    result = env[value::Symbol]
     _spf_isshared(result) && return nothing
     a, c, t = result.a, result.c, result.t
     isempty(ctx.atoms) && !_spf_reads_value(a) && !_spf_reads_value(c) && return nothing

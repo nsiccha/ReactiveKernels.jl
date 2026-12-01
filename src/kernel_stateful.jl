@@ -400,7 +400,7 @@ function _kernel_endpoint_owner_names(signature_inputs, recipe_stmts)
         items = lhs isa Expr && lhs.head === :tuple ? lhs.args : Any[lhs]
         for item in items
             name, _ = _kernel_port_decl(item)
-            name in names || push!(names, name)
+            _symbol_in(name, names) || push!(names, name)
         end
     end
     names
@@ -509,7 +509,7 @@ function _kernel_endpoint_assignment_names(statements)
         items = lhs isa Expr && lhs.head === :tuple ? lhs.args : Any[lhs]
         for item in items
             name, _ = _kernel_port_decl(item)
-            name in names || push!(names, name)
+            _symbol_in(name, names) || push!(names, name)
         end
     end
     names
@@ -647,19 +647,19 @@ function _kernel_endpoint_lift!(st::_KernelEndpointBuildState, x, lifted::Vector
             push!(lifted, Expr(:(=), Expr(:(::), out, out_type),
                                Expr(:call, placeholder, actuals...)))
             return out
-        elseif callee === :inv && !(callee in scoped) && length(args) == 2 &&
-               args[1] isa Symbol && !(args[1] in scoped) &&
-               haskey(st.inverse_targets, args[1])
+        elseif callee === :inv && !(_symbol_in(callee, scoped)) && length(args) == 2 &&
+               args[1] isa Symbol && !_symbol_in(args[1], scoped) &&
+               _symbol_haskey(st.inverse_targets, args[1])
             target = args[1]
             value = args[2]
-            input_name, input_type = st.inverse_targets[target]
+            input_name, input_type = st.inverse_targets[target::Symbol]
             inverse_spec() = Expr(:call, GlobalRef(@__MODULE__, :extract),
                 Expr(:parameters,
                      Expr(:kw, :have, Expr(:tuple,
                          (QuoteNode(n) for n in st.residual_owner_names)...,
                          QuoteNode(target))),
                      Expr(:kw, :want, QuoteNode(input_name))),
-                st.endpoint_vars[target])
+                st.endpoint_vars[target::Symbol])
             in_place && return _kernel_endpoint_in_place_call!(
                 st, (:inv, target), Symbol("inv(", target, ")"), inverse_spec,
                 Any[st.residual_owner_names...; value], scoped)
@@ -674,7 +674,7 @@ function _kernel_endpoint_lift!(st::_KernelEndpointBuildState, x, lifted::Vector
             return out
         end
         target = _kernel_endpoint_property_target(callee, st.owner_set)
-        if target !== nothing && !(target[1] in scoped)
+        if target !== nothing && !(_symbol_in(target[1], scoped))
             root, method = target
             spec = _kernel_endpoint_binding_spec!(st, root, method)
             in_place && return _kernel_endpoint_in_place_call!(
@@ -729,10 +729,10 @@ function _kernel_endpoint_in_place_call!(st::_KernelEndpointBuildState, key, nam
             "binds :$owner, but :$name reads the owner port :$owner; rename the " *
             "`let` binding"))
     end
-    child = get!(st.arm_children, key) do
+    child = get!(st.arm_children, _untyped(key)) do
         (Symbol("prepared ", name), spec_expr(), length(actuals), name)
     end
-    key in st.method_arm_keys || push!(st.method_arm_keys, key)
+    _untyped(key) in st.method_arm_keys || push!(st.method_arm_keys, key)
     Expr(:call, child[1], actuals...)
 end
 
@@ -1089,7 +1089,7 @@ Base.@nospecializeinfer function _kernel_object_default_have(@nospecialize(objec
     for wanted_name in wanted_items
         wanted_name isa Symbol || continue
         for arg in get(argmap, wanted_name, ())
-            arg in names || push!(names, arg)
+            _symbol_in(arg, names) || push!(names, arg)
         end
     end
     names

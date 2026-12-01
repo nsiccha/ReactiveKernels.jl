@@ -18,8 +18,8 @@ are recorded in the git history only.
 
 ## 0.1.298
 
-Requires ReactiveKernels 0.1.455 and ReactiveKernelsDistributionKernels
-0.1.21.
+Requires ReactiveKernels 0.1.462 and ReactiveKernelsDistributionKernels
+0.1.22.
 
 - An inverse link written in a parameter slot reaches the law in the
   coordinate the law declares for it, through one mechanism for every law and

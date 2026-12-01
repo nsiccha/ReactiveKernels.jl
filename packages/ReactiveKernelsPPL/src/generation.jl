@@ -206,7 +206,7 @@ function _draw_plate_columns(loop)
         end
         for lhs in targets
             lhs isa Symbol && continue
-            target = Meta.isexpr(lhs, :call, 2) && first(lhs.args) in (:eachrow, :eachcol) ?
+            target = Meta.isexpr(lhs, :call, 2) && _symbol_in(first(lhs.args), (:eachrow, :eachcol)) ?
                 lhs.args[2] : lhs
             while Meta.isexpr(target, :ref) && !(length(target.args) == 2 && target.args[2] === index)
                 target = target.args[1]

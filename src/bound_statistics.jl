@@ -640,12 +640,12 @@ function _ls_resolved_source(ex, mod, params::Set{Symbol})
     ex isa Expr || return ex
     ex.head in (:quote, :inert) && return ex
     args = Any[_ls_resolved_source(a, mod, params) for a in ex.args]
-    if ex.head in (:call, :.) && ex.args[1] isa Symbol && !(ex.args[1] in params)
+    if ex.head in (:call, :.) && ex.args[1] isa Symbol && !_symbol_in(ex.args[1], params)
         name = ex.args[1]
         dotted = String(name)
         if ex.head === :call && startswith(dotted, ".") && length(dotted) > 1
             op = Symbol(dotted[2:end])
-            callee = op in params ? op : GlobalRef(mod, op)
+            callee = _symbol_in(op, params) ? op : GlobalRef(mod, op)
             return Expr(:., callee, Expr(:tuple, args[2:end]...))
         end
         args[1] = GlobalRef(mod, name)
@@ -866,7 +866,7 @@ function _ls_tuple_entry(p, v, i, dataonly, guarded, depth)
     names, rhs = source
     Meta.isexpr(rhs, :tuple) && all(x -> x isa Symbol && x in names, rhs.args) || return nothing
     1 <= i <= length(rhs.args) || return nothing
-    _ls_operand(p, r.inputs[findfirst(==(rhs.args[i]), names)], dataonly, guarded, depth + 1)
+    _ls_operand(p, r.inputs[findfirst(n -> n === rhs.args[i], names)], dataonly, guarded, depth + 1)
 end
 
 # `elementwise`: the expression is a plate cell's, whose arithmetic is per
@@ -886,7 +886,7 @@ function _ls_expr(p::Plan, ex, env::Dict{Symbol,Any}, dataonly, guarded, depth, 
     end
     # Dotted calls `a .+ b` and calls `+(a, b)` read alike here: the plate
     # reads the result row by row in either case.
-    ex.head in (:call, :.) && first(ex.args) isa Symbol && haskey(env, first(ex.args)) &&
+    ex.head in (:call, :.) && first(ex.args) isa Symbol && _symbol_haskey(env, first(ex.args)) &&
         return nothing
     f, args = if ex.head === :call && ex.args[1] isa Union{Symbol,GlobalRef}
         name = ex.args[1] isa GlobalRef ? ex.args[1].name : ex.args[1]
@@ -1516,8 +1516,8 @@ function _ls_factored_pair(cellbody::Expr, index::Symbol, partial::Symbol, root)
         arg = _ls_read_arg(s.args[2], index)
         if arg !== nothing
             reads[s.args[1]] = root(arg)
-        elseif s.args[2] isa Symbol && haskey(reads, s.args[2])
-            reads[s.args[1]] = reads[s.args[2]]
+        elseif s.args[2] isa Symbol && _symbol_haskey(reads, s.args[2])
+            reads[s.args[1]] = reads[s.args[2]::Symbol]
         else
             defs[s.args[1]] = s.args[2]
         end

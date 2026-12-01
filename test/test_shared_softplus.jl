@@ -1,6 +1,7 @@
 module SharedSoftplusTests
 using Test, ReactiveKernels, MutatingFunctions
 using DifferentiationInterface: AutoEnzyme
+import DifferentiationInterface
 using LogExpFunctions: log1pexp, logistic, loglogistic, log1mlogistic
 using LinearAlgebra: dot
 using InteractiveUtils: code_llvm
@@ -12,6 +13,11 @@ import Enzyme
     end
     total::Float64 = seed * sum(cells)
     return total
+end
+
+@kernel softplus_of(x) = begin
+    y = rk_log1pexp(x)
+    return y
 end
 
 @testset "shared stable softplus value and partial" begin
@@ -71,6 +77,29 @@ end
             @test gradient === g
             @test x == saved
         end
+    end
+end
+
+@testset "a Float32 argument has a Float32 cotangent of the Float64 partial" begin
+    # The result and partial are declared Float64 for every real input. In
+    # reverse mode the cotangent of an active Float32 argument is that partial
+    # in Float32; a forward tangent has the Float64 result's type.
+    f = rk_log1pexp
+    soft = prepare(softplus_of)
+    reverse_backend = AutoEnzyme(; mode = Enzyme.Reverse)
+    for x in Float32[-40, -2, -0.5, 0, 0.3, 2, 40]
+        value, partial = derivative_cut(f, (true,), x)
+        reverse = Enzyme.autodiff(Enzyme.ReverseWithPrimal, Enzyme.Const(f),
+            Enzyme.Active, Enzyme.Active(x))
+        @test reverse[2] === value
+        @test reverse[1][1] === Float32(partial)
+        forward = Enzyme.autodiff(Enzyme.Forward, Enzyme.Const(f),
+            Enzyme.Duplicated, Enzyme.Duplicated(x, 1f0))
+        @test only(forward) === partial
+        # Through a prepared kernel and DifferentiationInterface.
+        d = DifferentiationInterface.derivative(soft, reverse_backend, x)
+        @test d isa Float32
+        @test d == Float32(partial)
     end
 end
 

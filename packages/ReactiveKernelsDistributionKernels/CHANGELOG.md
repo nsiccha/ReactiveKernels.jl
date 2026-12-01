@@ -1,8 +1,8 @@
 # Changelog
 
-## 0.1.21
+## 0.1.22
 
-Requires ReactiveKernels 0.1.455.
+Requires ReactiveKernels 0.1.462.
 
 - More laws take a parameter in link space, each as a recipe from a named
   port that `ReactiveKernels.kernel_input_port` finds: `gamma` gains `log_mu`
@@ -58,6 +58,15 @@ Requires ReactiveKernels 0.1.455.
   as it does given `r` (0.1.19). It shifts the shape by one only where the
   shape is below the smallest normal number, so an ordinary shape costs the
   two log-gammas of a long count and no more.
+
+## 0.1.21
+
+- The lower series and upper continued fraction behind the gamma log tails
+  (`_gamma_log_lower_series`, `_gamma_log_upper_cf`) now live in
+  ReactiveKernels, which also uses them to emit `gamma_inc` as C++; this
+  package imports them and its results are unchanged. Requires ReactiveKernels
+  0.1.461, with which the `gamma` kernel's `cdf`, `ccdf`, `logcdf` and
+  `logccdf` emit through `cpp_source`.
 
 ## 0.1.20
 

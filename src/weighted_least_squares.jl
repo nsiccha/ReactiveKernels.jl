@@ -7,12 +7,12 @@ _ls_unknown() = throw(_LSUnsupported())
 const _LSCellForm = Dict{Symbol,Float64}
 _ls_monomial(p) = _LSCellForm(p => 1.0)
 _ls_prune!(p) = filter!(kv -> !iszero(last(kv)), p)
-function _ls_polyadd(a, b)
+function _ls_polyadd(a::_LSCellForm, b::_LSCellForm)
     # Never prove independence of an input by cancelling approximate coefficients.
-    any(p -> p != :constant && haskey(b, p), keys(a)) && _ls_unknown()
+    any(p -> p !== :constant && _symbol_haskey(b, p), keys(a)) && _ls_unknown()
     _ls_prune!(mergewith(+, a, b))
 end
-function _ls_polymul(a, b)
+function _ls_polymul(a::_LSCellForm, b::_LSCellForm)
     # Do not cancel scale powers or chains of large and small coefficients
     # across floating-point operations. The only product of varying terms
     # needed here squares the standardized residual.
@@ -26,18 +26,18 @@ function _ls_polymul(a, b)
     all(==(:constant), keys(a)) || _ls_unknown()
     multiplier = _ls_number(a)
     if abs(multiplier) != 1 && any(!=(:constant), keys(b))
-        !iszero(multiplier) && all(kv -> first(kv) == :constant ||
+        !iszero(multiplier) && all(kv -> first(kv) === :constant ||
             (first(kv) in (:logscale, :square) && abs(last(kv)) == 1), b) || _ls_unknown()
     end
     _ls_prune!(_LSCellForm(k => multiplier * x for (k, x) in b))
 end
 _ls_scalar(x) = _LSCellForm(:constant => Float64(x))
-_ls_number(p) = all(==(:constant), keys(p)) ? get(p, :constant, 0.0) : _ls_unknown()
+_ls_number(p::_LSCellForm) = all(==(:constant), keys(p)) ? get(p, :constant, 0.0) : _ls_unknown()
 
 # Local type declarations govern every assignment in their lexical scope,
 # including assignments textually before the declaration. A nested let owns
 # a separate scope, which its recursive interpretation collects separately.
-function _ls_poly_declarations!(declarations, ex, mod)
+function _ls_poly_declarations!(declarations::Dict{Symbol,Any}, ex, mod)
     ex isa Expr && !(ex.head in (:let, :function, :->, :quote, :inert)) || return
     if ex.head === :local
         for declaration in ex.args
@@ -45,13 +45,15 @@ function _ls_poly_declarations!(declarations, ex, mod)
             annotation = declaration.args[2]
             T = annotation isa Type ? annotation : _rw_resolve(annotation, mod)
             T isa Type || _ls_unknown()
-            name = declaration.args[1]
-            haskey(declarations, name) && declarations[name] !== T && _ls_unknown()
+            name = declaration.args[1]::Symbol
+            _symbol_haskey(declarations, name) && declarations[name] !== T && _ls_unknown()
             declarations[name] = T
         end
         return
     end
-    foreach(a -> _ls_poly_declarations!(declarations, a, mod), ex.args)
+    for a in (ex::Expr).args
+        _ls_poly_declarations!(declarations, a, mod)
+    end
 end
 
 # Interpret only pure, supported operations. A guard must be decidable under
@@ -60,7 +62,8 @@ end
 # actual inferred type beside its algebra: source checks require a proven
 # compatible value, and local declarations require a proven identity assignment.
 # These proofs do not remove anything from the authored fallback program.
-function _ls_poly(ex, env, mod, depth, types, declarations)
+function _ls_poly(ex, env::Dict{Symbol,Any}, mod, depth, types::Dict{Symbol,Any},
+        declarations::Dict{Symbol,Any})
     depth < 100 || _ls_unknown()
     sub(a) = _ls_poly(a, env, mod, depth + 1, types, declarations)
     ex isa Symbol && haskey(env, ex) && return (env[ex], get(types, ex, Any))
@@ -73,7 +76,7 @@ function _ls_poly(ex, env, mod, depth, types, declarations)
     if ex.head === :(=) && first(ex.args) isa Symbol
         name = first(ex.args)
         form, T = sub(last(ex.args))
-        if haskey(declarations, name)
+        if _symbol_haskey(declarations, name)
             isconcretetype(T) && T <: declarations[name] || _ls_unknown()
         end
         env[name], types[name] = form, T
@@ -154,10 +157,10 @@ function _ls_poly(ex, env, mod, depth, types, declarations)
         p, x = only(args[2])
         if p === :scale && x == 1 && length(args[1]) == 1
             degree, sign = only(args[1])
-            degree == :residual && abs(sign) == 1 || _ls_unknown()
+            degree === :residual && abs(sign) == 1 || _ls_unknown()
             return result(_LSCellForm(:standardized => sign))
         end
-        p == :constant && isfinite(inv(x)) || _ls_unknown()
+        p === :constant && isfinite(inv(x)) || _ls_unknown()
         return result(_ls_polymul(_ls_scalar(inv(x)), args[1]))
     elseif f === (^) && length(args) == 2 && _ls_number(args[2]) == 2
         return result(_ls_polymul(args[1], args[1]))
