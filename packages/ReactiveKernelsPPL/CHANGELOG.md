@@ -16,6 +16,40 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.1.293
+
+A latent `@plate` takes its cell count from data:
+
+```julia
+@plate for i in 1:N
+    z[i] ~ Normal(0, 1)
+    y[i] ~ Normal(z[i], 1)
+end
+```
+
+declares `N` cells of `z`. `N` is a bound number or any Julia expression of
+data: `1:length(y)`, `1:size(X, 1) - 1`, or `N` from `N, D = size(X)`.
+Before, lowering this loop failed with `MethodError: no method matching
+iterate(::Expr)`; only a literal range, `eachindex(v)` and `axes(v, d)` sized
+a latent. Binding evaluates the authored range as Julia, so a count below one
+is an empty loop. The generated program reads the count as an input: bindings
+with different counts, zero included, share one program, and coordinates
+packed after the latent move with the count. Per-cell prior inputs
+(`z[i] ~ Normal(mu[i], scale[index[i]])`) select the visited indices and obey
+Julia bounds, as for the other latent iterators. A count that reads the
+observed array itself (`1:length(y)`) binds as the latent's cell count, as
+`eachindex(y)` does. `jax_source` reads the count too: at 0, 1 and 3 cells the
+JAX log density equals the native one to `rtol = 1e-10` and its gradient
+agrees with central differences to `1e-5`. A count that is not an integer, or
+that reads a sampled value, is refused at binding.
+
+Not built yet: a latent range whose first index is not the literal `1`
+(`2:N`, `lo:N`), refused at lowering as before. Two limits of every loop over
+an authored range, a literal one included, apply here as well: a binding
+without the observed array fails where `eachindex(x)` sizes the absent
+response, and `marginalize` refuses an integer latent sampled in such a loop.
+Tests: `test_runtime_latent_plates.jl`.
+
 ## 0.1.292
 
 `jax_source` translates models with multivariate Student-t slices

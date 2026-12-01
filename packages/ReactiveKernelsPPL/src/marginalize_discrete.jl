@@ -223,6 +223,7 @@ function _integer_array_axes(plan, p::PlateParameter)
     range = p.range
     range isa UnitRange && return (length(range),)
     range isa Symbol && return (:($(GlobalRef(Base, :length))($range)),)
+    _plate_count_range(range) && return (_read_length(_property_read(range)),)
     range isa Expr && return (_read_length(range),)
     return (_rows_source(_value_rows(plan, p.name), _value_rows_anchors(plan, p.name)),)
 end

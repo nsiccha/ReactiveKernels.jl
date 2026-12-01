@@ -70,6 +70,10 @@ _bound_value_input(name::Symbol) = Symbol("_rkppl_value_", name)
 # inputs at `1:n`, where `n` is the latent's own cell count. Binding
 # supplies `n` under this internal input (`_bind_plate_extents!`).
 _plate_extent_input(name::Symbol) = Symbol("_rkppl_cells_", name)
+# A latent plate over `1:N` whose count is read from data keeps the authored
+# range: binding evaluates it (`_plate_rows`) and the program reads it
+# (`_plate_rows_read`). The count is never written into the program.
+_plate_count_range(range) = Meta.isexpr(range, :call, 3) && range.args[1] === :(:)
 # Messages name a data value as its author wrote it, never its internal
 # input (`ReactiveKernelsPPL._bound_value(_rkppl_value_s)` reads `s`).
 _author_names(msg::AbstractString) = replace(String(msg),
@@ -728,7 +732,8 @@ Distributions.jl semantics). Arguments may be shared scalars or per-cell
 data/derived columns. `range` is the plate's index set: the `Symbol` of the column `v`
 of an `eachindex(v)` / `axes(v, 1)` plate (one cell per entry of bound or
 defined `v`), a literal `UnitRange{Int}` defining its own cells (the `1:N`
-case), or `nothing` (the consuming response establishes the
+case), the expression `1:N` whose count `N` binding reads from data, or
+`nothing` (the consuming response establishes the
 axis in hand-built plans). A
 real-support prior (`normal`/`cauchy`/half-versions) lays out identity (an
 unconstrained block); positive/unit support constrains per element.
@@ -3135,12 +3140,24 @@ end
 function _plate_rows(plan::StructuralPlan, p::PlateParameter;
         active = Set{Symbol}())
     p.range isa UnitRange && return length(p.range)
+    _plate_count_range(p.range) && return _plate_count_rows(plan, p)
     if p.range isa Expr
         return _value_iterator_length(plan, p.label, p.range, active)
     end
     p.range isa Symbol && return _value_iterator_length(plan, p.label,
         Expr(:call, :eachindex, p.range), active)
     return _value_rows(plan, p.name)
+end
+
+# The cells of a latent plate over `1:N`, with `N` read from bound data: the
+# authored range evaluated as Julia, so an endpoint below 1 is an empty loop.
+# Only data can size the latent, and its cells are integer positions.
+function _plate_count_rows(plan::StructuralPlan, p::PlateParameter)
+    what = "latent plate range `$(p.range)`"
+    cells = _bound_data_value(plan, p.range, p.label, what)
+    cells isa AbstractUnitRange{<:Integer} ||
+        _fail(p.label, "$what must be a range of integer positions, got $(repr(cells))")
+    return length(cells)
 end
 
 # The length of `eachindex(v)` / `axes(v, d)` from bound data and declared
@@ -4633,8 +4650,9 @@ function _validate_plate_parameters(plan::StructuralPlan)
             r = p.range
             valid = (Meta.isexpr(r, :call, 2) && r.args[1] === :eachindex && r.args[2] isa Symbol) ||
                 (Meta.isexpr(r, :call, 3) && r.args[1] === :axes && r.args[2] isa Symbol &&
-                    r.args[3] isa Int && r.args[3] >= 1)
-            valid || _fail(p.label, "plate iterator must be eachindex(v) or axes(v, d)")
+                    r.args[3] isa Int && r.args[3] >= 1) ||
+                (_plate_count_range(r) && r.args[2] === 1)
+            valid || _fail(p.label, "plate iterator must be 1:N, eachindex(v) or axes(v, d)")
         end
     end
     return nothing
@@ -8139,8 +8157,14 @@ function _uncached_module_data_names(plan::StructuralPlan, raw::AbstractSet{Symb
         p.extent_expr === nothing || union!(required, _expr_value_symbols(p.extent_expr))
     end
     for p in plan.plate_parameters
-        p.range isa Symbol && push!(required, p.range)
-        p.range isa Expr && push!(required, p.range.args[2])
+        if p.range isa Symbol
+            push!(required, p.range)
+        elseif _plate_count_range(p.range)
+            # Binding evaluates the count, so its definitions bind as data.
+            union!(required, _expr_value_symbols(p.range))
+        elseif p.range isa Expr
+            push!(required, p.range.args[2])
+        end
     end
     for s in plan.scans
         s.hi isa Symbol && push!(required, s.hi)
@@ -8424,7 +8448,9 @@ function _uncached_model_level_inputs(plan::StructuralPlan, raw::AbstractSet{Sym
     # whole array. It sizes that latent block, independently of responses.
     for p in plan.plate_parameters
         p.range isa Union{Symbol,Expr} || continue
-        push!(defs, Symbol(:_ppl_axis_input_, p.name) => p.range)
+        # A data count is read whole too, as a declared array's extent is.
+        push!(defs, Symbol(:_ppl_axis_input_, p.name) =>
+            (_plate_count_range(p.range) ? Expr(:tuple, p.range.args[3]) : p.range))
     end
     # A level axis reads its source as one pool of values, whether keyed by
     # label (`levels(g)`) or by position (`1:length(levels(g)) - k`): `g`
@@ -9668,11 +9694,29 @@ end
 # once so the parameter unpacker can still read the size at run time.
 function _plate_observation_extent(plan, p)
     range = p.range
+    observed(name) = name in plan.conditioned ||
+        any(r -> r.response === name, plan.responses)
+    _plate_count_range(range) && return _reads_through_definitions(observed, plan, range)
     source = range isa Symbol ? range :
         Meta.isexpr(range, :call) && range.args[1] in (:eachindex, :axes) ?
             range.args[2] : nothing
-    return source isa Symbol && (source in plan.conditioned ||
-        any(r -> r.response === source, plan.responses))
+    return source isa Symbol && observed(source)
+end
+
+# Does `ex` read a name that satisfies `found`, directly or through the
+# definitions it names (`1:N` with `N = length(y)` reads `y`)?
+function _reads_through_definitions(found, plan::StructuralPlan, ex)
+    exprs = Dict{Symbol,Any}(d.name => d.expr for d in _definitions(plan))
+    seen = Set{Symbol}()
+    pending = collect(_expr_value_symbols(ex))
+    while !isempty(pending)
+        name = pop!(pending)
+        name in seen && continue
+        push!(seen, name)
+        found(name) && return true
+        haskey(exprs, name) && append!(pending, _expr_value_symbols(exprs[name]))
+    end
+    return false
 end
 
 # Supply the size used by the packed coordinates and by per-cell prior inputs.
