@@ -4955,7 +4955,11 @@ function _jax_real_sqrt(ctx::_JaxContext, x::_PyVal)
                                                Bool, x.static),
             _PyVal(repr("DomainError: sqrt of a negative real value"), DomainError)])
     end
-    _jax_result(sqrt, [x], "jnp.sqrt(" * x.code * ")")
+    code = "jnp.sqrt(" * x.code * ")"
+    # A broadcast hands its whole operand (`sqrt.(g.scale)`): the result is
+    # the array of its entries' square roots, not Julia's `sqrt` of an array.
+    _jax_is_array(x.T) || return _jax_result(sqrt, [x], code)
+    _jax_typed_result(Array{_jax_return_type(sqrt, Any[eltype(x.T)]),ndims(x.T)}, [x], code)
 end
 function _jax_elementwise_call(ctx::_JaxContext, ::typeof(sqrt), args::Vector{_PyVal})
     length(args) == 1 || return nothing
