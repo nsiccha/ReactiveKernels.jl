@@ -336,4 +336,32 @@ end
         @test counts[1] == counts[2]
     end
 end
+
+# A constrained weight read only by the observation cells is computed in their
+# partition's guarded region. The check on its bijector's argument (`w.u`)
+# runs there too: emitted before the region, it read a name the body had not
+# bound, and preparing the partition threw `UndefVarError: w.u` (snag
+# partition-footpr-0dfffb55, RKPPLBench's butterfly occupancy port).
+@testset "a partition reads a constrained weight its cells read as a vector" begin
+    events = [Bool[true, false], Bool[false, false, true], Bool[true]]
+    offsets = [0.1, -0.3, 0.2]
+    data = (; events, offsets)
+    bound = bind_data(lower_rkppl(quote
+        a ~ Normal(0, 1)
+        w ~ Beta(2, 2)
+        @plate for i in eachindex(events)
+            events[i] ~ LogDensity(bernoulli_product_mixture_logdensity,
+                hcat(fill(1 / (1 + exp(-(a + offsets[i]))), length(events[i])),
+                    fill(0.35, length(events[i]))),
+                [w, 1 - w])
+        end
+    end, data; mod=@__MODULE__, conditioned=(:events,)), data)
+    built = build_kernel(bound)
+    q = prepare_partition(built, bound, :events; by = (; events = [1, 2, 3]))
+    footprint = partition_footprint_kernel(q.kernel)
+    u = [0.2, -0.4]
+    for label in 1:3
+        @test collect(Base.invokelatest(footprint, u, label, nothing).unconstrained) == [1, 2]
+    end
+end
 end
