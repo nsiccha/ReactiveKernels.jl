@@ -324,7 +324,7 @@ function _scan_layout_entry(plan, s, name, offset, T)
         width = st isa ScanSetup ? 1 : T - (s.lo - 1)
         width == 0 && continue
         args = NamedTuple{Tuple(Symbol(:arg, i) for i in eachindex(st.args))}(Tuple(st.args))
-        transform, lo, hi = _entry_transform(st.family, st.support, args)
+        transform, lo, hi = _entry_transform(st.family, _scan_layout_support(st.support), args)
         bound_reads = (nothing, nothing)
         if transform in (:interval, :floored, :upper)
             # One block transforms every step with the same bounds.
