@@ -6382,7 +6382,14 @@ _has_plate_block(node) = _is_plate_block(node) ||
 # The children of `node` that evaluate. A named-tuple field's or a keyword's name
 # is a label, neither read nor bound: a cell's `(location = m, scale = s)` assigns
 # no `location`, so no program may return one (todo `0xiwc52`).
+# Marker expressions evaluate none of their arguments: `Expr(:inbounds, :pop)`
+# ends an `@inbounds` block and reads no `pop`, nor does `Expr(:meta, :inline)`
+# read `inline`. Counted as reads, a model value of that name became a
+# parameter of an earlier plate program, read before it was bound (todo 0v70ahy).
+const _PROGRAM_MARKER_HEADS = (:inbounds, :meta, :loopinfo, :boundscheck, :line,
+    :inert, :aliasscope, :popaliasscope, :code_coverage_effect)
 function _program_evaluated(node::Expr)
+    node.head in _PROGRAM_MARKER_HEADS && return ()
     node.head === :kw && return node.args[2:end]
     node.head === :tuple || return node.args
     Any[arg isa Expr && arg.head === :(=) ? arg.args[2] : arg for arg in node.args]

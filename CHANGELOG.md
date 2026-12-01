@@ -718,6 +718,12 @@ the selected producer cells before assembling them. Empty collections retain
 their declared width. RKPPL uses this operation for matrix-valued definitions
 written one row per plate cell.
 
+A kernel value named `pop` or `inline` that depends on an earlier plate no
+longer throws `UndefVarError: pop not defined`: the names a plate loop's
+`@inbounds` and `:meta` markers spell were taken for reads of that plate,
+which then ran before the value was bound. RKPPL models that draw
+`pop ~ design_effects(Xm, 2)` met it.
+
 ## 0.1.486
 
 `cpp_source` now emits a kernel whose loop calls another looping kernel,
