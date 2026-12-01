@@ -447,6 +447,13 @@ function _data_fact_result(memo::_DataFactMemo, plan::StructuralPlan)
     end
 end
 
+# Binding checks a response that holds one array per index on a plan narrowed
+# to each index in turn. Such a plan shares its structure with no other plan,
+# so a result recorded for it is never read again and only fills the cache:
+# `f(args...)` runs with no analysis recorded.
+const _NO_DATA_FACTS = :rkppl_no_data_facts
+_without_data_facts(f, args...) = task_local_storage(() -> f(args...), _NO_DATA_FACTS, true)
+
 """
     _data_facts(f, plan, tag)
 
@@ -459,7 +466,8 @@ share the result and only read it. `f` is not specialized on, as in
 `_structural`.
 """
 Base.@nospecializeinfer function _data_facts(@nospecialize(f), plan::StructuralPlan, tag::Tuple)
-    _structural_enabled() || return f()
+    (_structural_enabled() && !get(task_local_storage(), _NO_DATA_FACTS, false)::Bool) ||
+        return f()
     memo = _structural(() -> _DataFactMemo(), plan, tag; fresh = false,
         same = (a, b) -> true)::_DataFactMemo
     recorded = _data_fact_result(memo, plan)

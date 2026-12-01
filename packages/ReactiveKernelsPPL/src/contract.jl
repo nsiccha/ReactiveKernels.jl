@@ -6844,19 +6844,26 @@ function _validate_cell_broadcast_data(plan::StructuralPlan, r::LikelihoodSpec)
         end
         current = _with(plan; columns = Dict{Symbol,ColumnData}(columns),
             responses = [checked], indexed_observations = setdiff(plan.indexed_observations, (r.response,)))
-        if r.response in plan.nested_broadcasts && _holds_arrays(columns[r.response])
-            _validate_cell_broadcast_data(current, checked)
-        else
-            _supplied(cell) && any(ismissing, cell) && _fail(r.label,
-                "missing entries inside the arrays of `$(r.response)` are not built yet; drop them from their array")
-            # Fixed actual argument values determine known broadcast axes.
-            # A raw dependency of a reduction is not itself an operand;
-            # unknown/query-dependent arguments keep their runtime checks.
-            domain = _cell_argument_domain(current, checked)
-            (_plain_gaussian_constructor(checked) || !any(isempty, domain)) &&
-                _validate_response_data(checked, current; cell = true)
-        end
+        # `current` is this index's alone (its `responses` and columns are
+        # new), so axes recorded for it would never be read again.
+        _without_data_facts(_validate_response_cell, plan, r, checked, current, cell)
     end
+    return nothing
+end
+
+# One index of a response holding arrays, on the plan narrowed to it.
+function _validate_response_cell(plan::StructuralPlan, r::LikelihoodSpec,
+        checked::LikelihoodSpec, current::StructuralPlan, cell)
+    r.response in plan.nested_broadcasts && _holds_arrays(current.columns[r.response]) &&
+        return _validate_cell_broadcast_data(current, checked)
+    _supplied(cell) && any(ismissing, cell) && _fail(r.label,
+        "missing entries inside the arrays of `$(r.response)` are not built yet; drop them from their array")
+    # Fixed actual argument values determine known broadcast axes.
+    # A raw dependency of a reduction is not itself an operand;
+    # unknown/query-dependent arguments keep their runtime checks.
+    domain = _cell_argument_domain(current, checked)
+    (_plain_gaussian_constructor(checked) || !any(isempty, domain)) &&
+        _validate_response_data(checked, current; cell = true)
     return nothing
 end
 

@@ -376,6 +376,34 @@ const _SCACHE_FACTS = [
     end
 end
 
+# A response that holds one array per index is checked on a plan narrowed to
+# each index. Nothing recorded for such a plan is read again, so its axes are
+# walked without a record: a rebinding adds no recorded analysis per index.
+# (The testset "an absent response's per-index operands validate" below pins
+# that a cell whose data do not fit still fails.)
+@testset "structural cache: a narrowed cell plan records no axes" begin
+    src = quote
+        a ~ Normal(0, 1)
+        s ~ Exponential(1)
+        @plate for i in eachindex(y)
+            y[i] .~ Normal.(a .+ x[i], s)
+        end
+    end
+    x = [collect(range(0.0, 1.0; length = 2 + i % 3)) for i in 1:12]
+    fit = Dict{Symbol,Any}(:x => x, :y => [zeros(length(v)) for v in x])
+    plan = lower_rkppl(src, fit; conditioned = (:y,), mod = @__MODULE__)
+    bound = bind_data(plan, fit)
+    recorded = length(_scache_fact_memos(plan))
+    for _ in 1:3
+        bind_data(plan, fit)
+    end
+    @test length(_scache_fact_memos(plan)) == recorded
+    @test recorded < length(x)
+    reference = _scache_uncached(plan, fit)
+    @test isequal(bound.columns, reference.columns)
+    @test _scache_program(bound) == _scache_program(reference)
+end
+
 # A layout holds one label per packed coordinate. Those of a declared array
 # or vector are made from its name and shape, so the layout keeps that
 # recipe and builds the labels when they are first read: reading parameter
