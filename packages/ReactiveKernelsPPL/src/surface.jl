@@ -3519,6 +3519,9 @@ function _base_number_literals(ex, mod::Module, model_names::AbstractSet)
     end
     ex.head === :kw && length(ex.args) == 2 && return Expr(:kw, ex.args[1],
         _base_number_literals(ex.args[2], mod, model_names))
+    # The shorthand `f(x; s)` for `s = s` names its keyword too.
+    ex.head === :parameters && return Expr(:parameters, Any[a isa Symbol ? a :
+        _base_number_literals(a, mod, model_names) for a in ex.args]...)
     # A call's head is a function, never a number.
     from = ex.head === :call ? 2 : 1
     return Expr(ex.head, ex.args[1:from-1]...,
@@ -5031,6 +5034,12 @@ function _expand_plates(args, data::Set{Symbol};
             if length(arg.args) >= 2 && arg.args[2] isa LineNumberNode
                 pl = arg.args[2].line
             end
+            # Base's named numbers are numbers in a cell, as at model level
+            # (`_base_number_literals`): `Inf` as a cell prior's bound reads
+            # like `0.5`, before the constructor check takes a name for a
+            # value to compute and check in every cell. The program's value
+            # names shadow them.
+            arg = _base_number_literals(arg, mod, value_names)
             arg = _check_cell_distributions(arg)
             arg = _scope_sized_cell_latents(arg, taken, plate_data)
             joint, arg, geometries, jointpriors, jointsums = _expand_cell_joint_latents(

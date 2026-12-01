@@ -227,6 +227,73 @@ end
     end
 end
 
+# A latent plate cell's prior reads `Inf` as the number too: an infinite
+# bound leaves that side open, as the Float64 does. Snag
+# `rkppl-plate-cell-85932be5`: the name became a value computed in every
+# cell, which the layout took for a finite upper bound, and the density was
+# NaN.
+const scales = [0.8, 1.3, 0.6, 1.1, 0.9]
+
+cell_prior_oracle(law, w) = (p, d) -> logpdf(Normal(0, 1), p.b) +
+    sum(logpdf.(law.(d.s), w(p))) +
+    sum(logpdf.(Normal.(p.b .* d.x .+ w(p), 1), d.y))
+
+transform_of(built, name) = only(e for e in built.layout.entries if e.name === name).transform
+
+@testset "Inf as a plate cell prior's bound" begin
+    data = (; x, y, s = scales)
+    # `restricted` keeps the family's density; `truncated` renormalizes it.
+    for (prior, law, transform) in (
+            (:(restricted(Normal(0, s[i]), 0.0, Inf)), s -> Normal(0, s), :floored),
+            (:(truncated(Normal(0, s[i]), 0.0, Inf)), s -> truncated(Normal(0, s), 0.0, Inf), :floored),
+            (:(truncated(Normal(0, s[i]), -Inf, 0.5)), s -> truncated(Normal(0, s), -Inf, 0.5), :upper))
+        ast = quote
+            b ~ Normal(0, 1)
+            @plate for i in eachindex(s)
+                w[i] ~ $prior
+            end
+            y .~ Normal.(b .* x .+ w, 1)
+        end
+        built = check(lowered(ast, data), data, cell_prior_oracle(law, p -> p.w))
+        @test transform_of(built, :w) === transform
+    end
+end
+
+@rkppl positive_scale(s) = begin
+    sigma ~ restricted(Normal(0, s), 0.0, Inf)
+    return sigma
+end
+
+@testset "Inf as a bound in a submodel called per plate cell" begin
+    data = (; x, y, s = scales)
+    ast = quote
+        b ~ Normal(0, 1)
+        @plate for i in eachindex(s)
+            v[i] ~ positive_scale(s[i])
+        end
+        y .~ Normal.(b .* x .+ v, 1)
+    end
+    built = check(lowered(ast, data), data,
+        cell_prior_oracle(s -> Normal(0, s), p -> p.v.sigma))
+    @test transform_of(built, :v) === :floored
+end
+
+@testset "a model name shadows Inf in a plate cell" begin
+    data = (; x, y, s = scales)
+    ast = quote
+        b ~ Normal(0, 1)
+        Inf = 2.0
+        @plate for i in eachindex(s)
+            w[i] ~ restricted(Normal(0, s[i]), 0.0, Inf)
+        end
+        y .~ Normal.(b .* x .+ w, 1)
+    end
+    built = check(lowered(ast, data), data,
+        cell_prior_oracle(s -> Normal(0, s), p -> p.w))
+    @test transform_of(built, :w) === :interval
+    @test all(w -> 0 < w < 2, constrain(built.layout, fill(3.0, built.layout.total)).w)
+end
+
 @testset "NaN, pi, ℯ and typed infinities read as Base's numbers" begin
     data = (; x, y)
     ast = quote
