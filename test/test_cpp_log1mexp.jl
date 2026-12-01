@@ -14,6 +14,13 @@ function operands(T)
       -floatmin(T), -nextfloat(zero(T)), -zero(T), zero(T), NaN]
 end
 
+# ccall's types must be literal: a loop variable of the top-level testset below
+# cannot name them, and neither can a static parameter, so each type has its own method.
+call_portable(fn, x::Float64, out) = ccall(fn, Cint, (Float64, Ref{Float64}), x, out)
+call_portable(fn, x::Float32, out) = ccall(fn, Cint, (Float32, Ref{Float32}), x, out)
+call_throwing(fn, x::Float64) = ccall(fn, Float64, (Float64,), x)
+call_throwing(fn, x::Float32) = ccall(fn, Float32, (Float32,), x)
+
 @testset "C++ log1mexp keeps LogExpFunctions' two accurate forms" begin
     compiler = Sys.which("c++")
     if compiler === nothing
@@ -43,10 +50,10 @@ end
                         out = Ref(zero(T))
                         for x in operands(T)
                             actual = if runtime === :portable
-                                @test ccall(fn, Cint, (T, Ref{T}), x, out) == 0
+                                @test call_portable(fn, x, out) == 0
                                 out[]
                             else
-                                ccall(fn, T, (T,), x)
+                                call_throwing(fn, x)
                             end
                             expected = log1mexp(x)
                             if isfinite(expected) && !iszero(expected)
