@@ -31,6 +31,24 @@ function operations(prepared)
     callee -> something(entry(callee), get(named, callee, nothing), RK._rw_resolve(callee, RK), Some(nothing))
 end
 
+# The parts of an expression the readers below report on. When the declared
+# types of a cell's checked arguments are not proven before the program runs,
+# the lowering keeps two copies of the plate's loop (RK 0.1.448):
+# `if guard; fast; else; checked; end`, with `guard` the test that every
+# checked argument has a concrete type its declaration admits. The checked
+# copy runs for arguments of any other type and evaluates each cell whole,
+# its checks first, so its rows share nothing. The readers describe the
+# program for arguments of the declared types: of such an `if` they read the
+# guard and the first copy.
+function read_parts(ex::Expr)
+    ex.head === :if && length(ex.args) == 3 && type_guard(ex.args[1]) ?
+        ex.args[1:2] : ex.args
+end
+type_guard(ex) = ex isa Expr && (
+    (ex.head === :&& && all(type_guard, ex.args)) ||
+    (ex.head === :call && length(ex.args) >= 2 &&
+     RK._rw_resolve(first(ex.args), RK) in (isconcretetype, <:)))
+
 # Calls of `f` in a prepared program, written by name or made through its
 # table of operations, as (loop depth, number of arguments).
 function calls_of(f, prepared)
@@ -42,7 +60,7 @@ function calls_of(f, prepared)
         ex.head in (:quote, :inert, :meta, :line) && return
         ex.head === :call && operation(first(ex.args)) === f &&
             push!(found, (depth, length(ex.args) - 1))
-        foreach(a -> visit(a, depth + (ex.head in (:for, :while))), ex.args)
+        foreach(a -> visit(a, depth + (ex.head in (:for, :while))), read_parts(ex))
     end
     visit(code_expr(prepared), 0)
     found
@@ -111,7 +129,7 @@ function reciprocals(prepared)
         ex.head === :call && length(ex.args) == 2 &&
             operation(first(ex.args)) in EXPONENTIALS && guarded(ex.args[2]) &&
             push!(found, depth)
-        foreach(a -> visit(a, depth + (ex.head in (:for, :while))), ex.args)
+        foreach(a -> visit(a, depth + (ex.head in (:for, :while))), read_parts(ex))
     end
     visit(code_expr(prepared), 0)
     found
@@ -144,7 +162,7 @@ function decides_representable(prepared)
                     push!(found, depth)
             end
         end
-        foreach(a -> visit(a, depth + (ex.head in (:for, :while))), ex.args)
+        foreach(a -> visit(a, depth + (ex.head in (:for, :while))), read_parts(ex))
     end
     visit(code_expr(prepared), 0)
     found

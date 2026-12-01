@@ -528,10 +528,12 @@ end
 
 # An argument written through an inverse link is an ordinary value, and the
 # value route takes any expression Julia evaluates. The predictor lowering
-# takes fewer: a composition admits dotted operators only, so Julia's own
-# sum of two vectors is refused there. Such a spelling keeps the value route
-# it had before a link coordinate existed, with the same density as its
-# dotted twin, and nothing of the refused attempt reaches its plan.
+# takes fewer: a composition admits the elementwise functions it knows, and
+# `tanh.` is not one. Such a spelling keeps the value route it had before a
+# link coordinate existed, with the density of the written model, and nothing
+# of the refused attempt reaches its plan. Julia's own sum of two vectors is a
+# value a composition reads whole, so it reaches the law in link space as its
+# dotted twin does, with the same density.
 @testset "an argument the predictor lowering refuses keeps its value route" begin
     x = [-0.4, 0.3, 1.1, -0.9, 0.2, 0.7, -1.3]
     z = [0.5, -1.2, 0.3, 0.8, -0.1, 1.4, 0.0]
@@ -543,31 +545,41 @@ end
         d ~ Normal(0, 1)
         y .~ Normal.(a .+ 0.5 .* x, $scale)
     end, data; conditioned = (:y,))
+    refused = lowered(:(exp.(tanh.(c .* z))))
     undotted = lowered(:(exp.(c .* z + d .* x)))
     dotted = lowered(:(exp.(c .* z .+ d .* x)))
-    linked = only(dotted.responses).scale
-    @test linked isa ScalePredictorRef && linked.link == ReactiveKernelsPPL.LogLink
-    @test only(undotted.responses).scale isa Symbol
-    @test Set(p.name for p in undotted.predictors) ==
-        setdiff(Set(p.name for p in dotted.predictors), [linked.predictor])
+    @test only(refused.responses).scale isa Symbol
+    @test Set(p.name for p in refused.predictors) == Set(p.name for p in lowered(1.0).predictors)
+    for plan in (undotted, dotted)
+        linked = only(plan.responses).scale
+        @test linked isa ScalePredictorRef && linked.link == ReactiveKernelsPPL.LogLink
+        @test Set(p.name for p in plan.predictors) ==
+            union(Set(p.name for p in refused.predictors), [linked.predictor])
+    end
     backend = AutoEnzyme(; mode = Enzyme.Reverse)
-    results = map((undotted, dotted)) do plan
+    a, c, d = 0.3, -0.2, 0.45
+    priors(a, c, d) = sum(D.logpdf.(D.Normal(0, 1), (a, c, d)))
+    density(scale) = (a, c, d) -> priors(a, c, d) +
+        sum(D.logpdf.(D.Normal.(a .+ 0.5 .* x, scale(c, d)), y))
+    results = map((refused, undotted, dotted)) do plan
         bound = bind_data(plan, data)
         built = build_kernel(bound)
         names = coordinate_names(built.layout)
         @test Set(names) == Set([:a, :c, :d])
-        u = [0.3, -0.2, 0.45][indexin(names, [:a, :c, :d])]
+        u = [a, c, d][indexin(names, [:a, :c, :d])]
         sampler = prepare_sampler(built, bound, u; backend)
         value, g = sampler_value_and_gradient!(sampler, similar(u), u)
         value, g[indexin([:a, :c, :d], names)]
     end
-    a, c, d = 0.3, -0.2, 0.45
-    expected = sum(D.logpdf.(D.Normal(0, 1), (a, c, d))) +
-        sum(D.logpdf.(D.Normal.(a .+ 0.5 .* x, exp.(c .* z .+ d .* x)), y))
-    for (value, g) in results
-        @test value ≈ expected rtol = 1e-13
-        @test g ≈ results[2][2] rtol = 1e-11
+    h = 1e-6
+    for ((value, g), expected) in zip(results, (density((c, d) -> exp.(tanh.(c .* z))),
+            density((c, d) -> exp.(c .* z .+ d .* x)), density((c, d) -> exp.(c .* z .+ d .* x))))
+        @test value ≈ expected(a, c, d) rtol = 1e-13
+        @test g ≈ [(expected(a + h, c, d) - expected(a - h, c, d)) / 2h,
+                   (expected(a, c + h, d) - expected(a, c - h, d)) / 2h,
+                   (expected(a, c, d + h) - expected(a, c, d - h)) / 2h] rtol = 1e-6
     end
+    @test results[2][2] ≈ results[3][2] rtol = 1e-11
 end
 
 # A definition the model names and a law consumes through its inverse link
