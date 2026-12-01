@@ -105,7 +105,7 @@ end
 # bound stays a value expression, which the layout requires to be fixed
 # across steps.
 _scan_bound(b) = b === :Inf ? Inf : b isa Real ? Float64(b) :
-    Meta.isexpr(b, :call, 2) && b.args[2] === :Inf && b.args[1] in (:-, :+) ?
+    Meta.isexpr(b, :call, 2) && b.args[2] === :Inf && _symbol_in(b.args[1], (:-, :+)) ?
         (b.args[1] === :- ? -Inf : Inf) : b
 
 """
@@ -230,9 +230,9 @@ function _scan_check_seed_reads(ex, states, next, what)
         return nothing
     end
     ex isa Expr || return nothing
-    if ex.head === :ref && length(ex.args) == 2 && ex.args[1] in states
+    if ex.head === :ref && length(ex.args) == 2 && _symbol_in(ex.args[1], states)
         j = ex.args[2]
-        (j isa Int && 1 <= j < get(next, ex.args[1], 1)) || _scan_fail(
+        (j isa Int && 1 <= j < _symbol_get(next, ex.args[1], 1)) || _scan_fail(
             "$what reads `$(ex)`, which is not seeded above it (a seed reads " *
             "scalars and earlier seeds by literal index)")
         return nothing
@@ -300,7 +300,7 @@ function _scan_step_lhs(lhs, states, loopvar, what)
         return lhs, false                      # a fresh per-step local
     elseif lhs isa Expr && lhs.head === :ref && length(lhs.args) == 2
         nm, idx = lhs.args[1], lhs.args[2]
-        nm in states || _scan_fail(
+        _symbol_in(nm, states) || _scan_fail(
             "$(what) writes `$(nm)[…]`, which no setup fill seeds; seed every " *
             "carried array before the loop (`$(nm)[1] = …` or " *
             "`$(nm)[1] ~ Dist(…)`)")
@@ -402,7 +402,7 @@ function _scan_check_reads(ex, states, loopvar, lo, env = Dict{Symbol,Any}())
         end
         return nothing
     end
-    if ex.head === :ref && length(ex.args) == 2 && ex.args[1] in states
+    if ex.head === :ref && length(ex.args) == 2 && _symbol_in(ex.args[1], states)
         _scan_check_reads(ex.args[2], states, loopvar, lo, env)
         _scan_read_kind(ex.args[2], ex.args[1], loopvar, lo, env)   # validates
         return nothing
@@ -471,8 +471,8 @@ function _scan_check_defined(ex, states, loopvar, locals, defined, written)
         return nothing
     end
     ex isa Expr || return nothing
-    if ex.head === :ref && length(ex.args) == 2 && ex.args[1] in states
-        (ex.args[2] === loopvar && !(ex.args[1] in written)) && _scan_fail(
+    if ex.head === :ref && length(ex.args) == 2 && _symbol_in(ex.args[1], states)
+        (ex.args[2] === loopvar && !(_symbol_in(ex.args[1], written))) && _scan_fail(
             "`$(ex.args[1])[$(loopvar)]` reads the value being written this " *
             "step before it is written; read a backward lag " *
             "`$(ex.args[1])[$(loopvar)-1]`, or write `$(ex.args[1])[$(loopvar)]` " *
@@ -501,7 +501,7 @@ function _scan_lags(step, states, loopvar)
     for st in step, r in _scan_reads(st)
         _history_foreach_read(r, states, loopvar) do a, idx, env
             k = _history_lag_form(idx, loopvar, env)
-            k === nothing || push!(lags[a], k)
+            k === nothing || push!(lags[a::Symbol], k)
         end
     end
     return lags
@@ -566,7 +566,7 @@ function _resolve_scan(plan::StructuralPlan, s::ScanSpec)
                 s.loopvar, s.lo - 1)
             expanded === nothing || return expanded
         end
-        if ex.head === :ref && length(ex.args) == 2 && ex.args[1] in s.states
+        if ex.head === :ref && length(ex.args) == 2 && _symbol_in(ex.args[1], s.states)
             env = Dict{Symbol,Any}(b => nothing for b in bound)
             k = _history_lag_form(ex.args[2], s.loopvar, env)
             if k isa Symbol

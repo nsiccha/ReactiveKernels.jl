@@ -3,7 +3,7 @@
 _integer_parameter(p) = get(SAMPLED_SUPPORT, p.family, nothing) === :integer
 _integer_parameters(plan) = [p for group in (plan.parameters, plan.plate_parameters, plan.array_parameters)
     for p in group if _integer_parameter(p) && p.name ∉ plan.conditioned]
-_has_integer_parameters(plan) = any(p -> p.name ∉ plan.marginalized_integers,
+_has_integer_parameters(plan) = any(p -> !_symbol_in(p.name, plan.marginalized_integers),
     _integer_parameters(plan))
 
 # The first integer-parameter increment is explicitly data-bounded:

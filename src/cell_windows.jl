@@ -953,7 +953,7 @@ _CellForm(kind, roles, gather_index, leaves, operand, indices, parts, vias,
     _CellForm(kind, roles, gather_index, leaves, operand, indices, parts, vias,
               literal, tails, reduction, nothing)
 _CellForm(kind, roles, gather_index, leaves, operand, indices = Vector{Int}[
-        role in (:gather, :linear_gather) ? [gather_index[j]] : Int[]
+        _symbol_in(role, (:gather, :linear_gather)) ? [gather_index[j]] : Int[]
         for (j, role) in enumerate(roles)], parts = Any[]) =
     _CellForm(kind, roles, gather_index, leaves, operand, indices, parts,
         _cell_direct_reads(indices), nothing)
@@ -1179,22 +1179,23 @@ function _cell_form(r::Recipe; outlined::Bool = false)
     function gather!(ex)
         length(ex.args) >= 2 || return false
         source, index = ex.args[1], ex.args[2]
-        haskey(position, source) && haskey(position, index) || return false
+        source isa Symbol && index isa Symbol &&
+            _symbol_haskey(position, source) && _symbol_haskey(position, index) || return false
         tail = _cell_gather_tail(ex.args[3:end], mod)
         tail === nothing && return false
         linear = length(ex.args) == 2
-        found, linear_reads = get!(() -> (Int[], linear), gathers, position[source])
+        found, linear_reads = get!(() -> (Int[], linear), gathers, position[source::Symbol])
         linear_reads == linear || return false
         # Every gather contributes its own kept axes. Different integer
         # columns have identical shapes; their values stay in the source.
         pattern = map(t -> t isa Colon ? t : 1, tail)
-        patterns = get!(Vector{Tuple{Int,Tuple}}, tails, position[source])
-        part = (position[index], pattern)
+        patterns = get!(Vector{Tuple{Int,Tuple}}, tails, position[source::Symbol])
+        part = (position[index::Symbol], pattern)
         part in patterns || push!(patterns, part)
-        position[index] in found || push!(found, position[index])
-        push!(uses[position[source]], linear ? :linear_gather : :gather)
-        push!(uses[position[index]], :index)
-        push!(leaves, position[index])
+        position[index::Symbol] in found || push!(found, position[index::Symbol])
+        push!(uses[position[source::Symbol]], linear ? :linear_gather : :gather)
+        push!(uses[position[index::Symbol]], :index)
+        push!(leaves, position[index::Symbol])
         true
     end
     function operand!(ex)
@@ -1262,11 +1263,11 @@ function _cell_form(r::Recipe; outlined::Bool = false)
         _cell_broadcasted(lazy) && lazy!(lazy) || return nothing
     elseif native isa Expr && native.head === :ref && length(native.args) >= 3 &&
            native.args[2] === :(:) && native.args[1] isa Symbol &&
-           haskey(position, native.args[1]) && all(i -> i isa Int, native.args[3:end])
+           _symbol_haskey(position, native.args[1]) && all(i -> i isa Int, native.args[3:end])
         # A column read `A[:, j...]`: row `r` is `A[r, j...]`.
         kind = :columns
-        push!(uses[position[native.args[1]]], :leaf)
-        push!(leaves, position[native.args[1]])
+        push!(uses[position[native.args[1]::Symbol]], :leaf)
+        push!(leaves, position[native.args[1]::Symbol])
     elseif native isa Expr && native.head === :ref &&
            (range_view = _cell_range_view(native, position, mod)) !== nothing
         # `A[lo:hi]` with literal or scalar-input bounds: a range view.
@@ -1286,8 +1287,8 @@ function _cell_form(r::Recipe; outlined::Bool = false)
         # `leaves` keeps every operand in order, repeats included.
         kind = :hcat
         for arg in native.args[2:end]
-            push!(uses[position[arg]], :leaf)
-            push!(leaves, position[arg])
+            push!(uses[position[arg::Symbol]], :leaf)
+            push!(leaves, position[arg::Symbol])
         end
     elseif native isa Expr && native.head === :call && length(native.args) >= 2 &&
            native.args[1] == GlobalRef(@__MODULE__, :_native_vcat) &&
@@ -1306,11 +1307,11 @@ function _cell_form(r::Recipe; outlined::Bool = false)
                     for arg in native.args[2:end]]
     elseif native isa Expr && native.head === :call && length(native.args) >= 3 &&
            _cell_base_product(native.args[1], mod, params) &&
-           native.args[2] isa Symbol && haskey(position, native.args[2])
+           native.args[2] isa Symbol && _symbol_haskey(position, native.args[2])
         kind = :product
-        push!(uses[position[native.args[2]]], :factor)
+        push!(uses[position[native.args[2]::Symbol]], :factor)
         length(native.args) == 3 && native.args[3] isa Symbol &&
-            haskey(position, native.args[3]) && (operand = position[native.args[3]])
+            _symbol_haskey(position, native.args[3]) && (operand = position[native.args[3]::Symbol])
         all(arg -> _cell_whole_uses!(uses, arg, position, :whole), native.args[3:end]) ||
             return nothing
     elseif (range_view = _cell_range_view(native, position, mod)) !== nothing
@@ -1390,7 +1391,7 @@ function _cell_range_view(native, position, mod)
         length(range.args) in (3, 4) || return nothing
     parts = _cell_literal_parts(range.args[2:end], position, source)
     parts === nothing && return nothing
-    (position[source], parts)
+    (position[source::Symbol], parts)
 end
 
 # Whether a `:range_view` recipe is the `view` call, not the copying `A[lo:hi]`.
@@ -1410,7 +1411,7 @@ function _cell_reshape(native, position, mod)
     source isa Symbol && haskey(position, source) || return nothing
     parts = _cell_literal_parts(native.args[3:end], position, source)
     parts === nothing && return nothing
-    (position[source], parts)
+    (position[source::Symbol], parts)
 end
 
 # Each of `exs` as an `Int` literal or the input it names (not `source`).
@@ -1517,7 +1518,7 @@ function _cell_call_parts(ex::Expr)
     positional = Any[]
     keywords = Dict{Symbol,Any}()
     function keyword!(kw)
-        Meta.isexpr(kw, :kw, 2) && kw.args[1] isa Symbol && !haskey(keywords, kw.args[1]) ||
+        Meta.isexpr(kw, :kw, 2) && kw.args[1] isa Symbol && !_symbol_haskey(keywords, kw.args[1]) ||
             return false
         keywords[kw.args[1]] = kw.args[2]
         true
@@ -1625,7 +1626,7 @@ function _cell_checked_form(r::Recipe, native, params, mod)
     arguments = native.args[2:end]
     length(arguments) >= k && all(a -> a isa Symbol && a in params, arguments) ||
         return nothing
-    slots = Int[findfirst(==(a), params) for a in arguments]
+    slots = Int[findfirst(p -> p === a, params) for a in arguments]
     alias = slots[k]
     count(==(alias), slots) == 1 || return nothing
     n = length(r.inputs)
@@ -1650,7 +1651,7 @@ function _cell_identity_form(r::Recipe)
     params === nothing && return nothing
     name = only(params)
     # A gensym parameter is stored without its `##` prefix (`_lane_source_arguments`).
-    r.source in (name, Symbol("##", name)) || return nothing
+    _symbol_in(r.source, (name, Symbol("##", name))) || return nothing
     T = valtype(only(r.outputs))
     T === Any || T isa Type && T <: AbstractArray && eltype(T) === Any || return nothing
     _CellForm(:identity, [:leaf], [0], [1], 0)
@@ -1987,7 +1988,7 @@ function _cell_capture_reader(inner::Plan, roots, atomic, cid;
     ig = inner.graph
     any(v -> canon_id(ig, v.id) == cid, inner.want) && return nothing
     found = Tuple{Int,Int}[]
-    root(params, recipe, name) = let j = findfirst(==(name), params)
+    root(params, recipe, name) = let j = findfirst(p -> p === name, params)
         j === nothing ? nothing : findfirst(==(canon_id(ig, recipe.inputs[j].id)), roots)
     end
     # The shared argument an index array is: itself, or `vec` of it, which
@@ -1995,7 +1996,7 @@ function _cell_capture_reader(inner::Plan, roots, atomic, cid;
     function via_root(params, recipe, name)
         k = root(params, recipe, name)
         k === nothing || return k
-        j = findfirst(==(name), params)
+        j = findfirst(p -> p === name, params)
         j === nothing && return nothing
         _cell_capture_root(inner, roots, recipe.inputs[j])
     end
@@ -2031,7 +2032,7 @@ function _cell_capture_reader(inner::Plan, roots, atomic, cid;
         native, params, mod = analyzed
         reads = Any[]
         tails = Any[]
-        _cell_capture_reads!(reads, native, Set(params[slots]), mod;
+        _cell_capture_reads!(reads, native, Set{Symbol}(params[slots]), mod;
             tails = branch || guarded ? tails : nothing) || return nothing
         for (j, read) in enumerate(reads)
             q, via = read isa Symbol ? (read, nothing) : (read.args[2], read.args[1])
@@ -2057,15 +2058,15 @@ end
 # `f(v, w[q])` (`_cell_gather_call`) is the read `v[q]` or `v[w[q]]`; its callee
 # is a `GlobalRef`, which no name of the body can shadow.
 function _cell_capture_reads!(reads, ex, captured, mod; tails = nothing)
-    ex isa Symbol && return !(ex in captured)
+    ex isa Symbol && return !_symbol_in(ex, captured)
     ex isa Expr || return true
     ex.head in _CELL_PLAIN_HEADS || return false
     read = ex.head === :ref && length(ex.args) >= 2 ? ex.args :
         ex.head === :call && length(ex.args) == 3 && ex.args[1] isa GlobalRef &&
             _cell_gather_call(_cell_binding(ex.args[1], mod)) ? ex.args[2:3] : nothing
-    if read !== nothing && read[1] isa Symbol && read[1] in captured
+    if read !== nothing && read[1] isa Symbol && _symbol_in(read[1], captured)
         index = read[2]
-        name(x) = x isa Symbol && !(x in captured)
+        name(x) = x isa Symbol && !_symbol_in(x, captured)
         name(index) || Meta.isexpr(index, :ref, 2) && all(name, index.args) ||
             return false
         all(arg -> _cell_colon(arg, mod) || arg isa Int, read[3:end]) || return false
@@ -2347,7 +2348,7 @@ function _native_field_read(native, params, mod)
         !_native_callee_shadowed(native.args[1], params) &&
         _cell_binding(native.args[1], mod) === Base.getproperty ?
         native.args[2:3] : nothing
-    field !== nothing && first(field) == only(params) &&
+    field !== nothing && first(field) === only(params) &&
         last(field) isa QuoteNode && last(field).value isa Symbol
 end
 
@@ -2394,7 +2395,7 @@ function _cell_input_views(p::Plan; types = nothing)
                 projection = Meta.isexpr(native, :call, 2) &&
                     !_native_callee_shadowed(native.args[1], params) &&
                     _cell_binding(native.args[1], mod) === Base.vec &&
-                    native.args[2] == only(params)
+                    native.args[2] === only(params)
                 # A field of existing storage is existing storage: a cell's
                 # NamedTuple of row vectors (`rows[i].weight1`) is read at rows.
                 projection |= _native_field_read(native, params, mod) &&
@@ -2411,9 +2412,9 @@ end
 
 # Whether a producer reads an input in `role` at its own rows.
 _cell_row_role(role) =
-    role in (:leaf, :gather, :linear_gather, :column, :factor_leaf, :factor, :part,
+    _symbol_in(role, (:leaf, :gather, :linear_gather, :column, :factor_leaf, :factor, :part,
              :range_source, :reshape_source, :row, :vec_source, :sparse_operand,
-             :program_gather)
+             :program_gather))
 
 # `outlined` are the ids of the recipes a cell lowering outlined (`_cell_outline`);
 # `blocked`, when given, collects the ids of the producers whose values a reader
@@ -2460,7 +2461,7 @@ function _cell_pushdowns(p::Plan; outlined::Set{Int} = Set{Int}(),
     # A read needs the value's full shape unless it reads rows `v[I, j...]`,
     # takes rows of a product's left factor, or reads positions of a range
     # view's or a reshape's source.
-    needs_shape(role) = !(role in (:gather, :factor, :range_source, :reshape_source))
+    needs_shape(role) = !(_symbol_in(role, (:gather, :factor, :range_source, :reshape_source)))
     # Full axes are known for pointwise values, identities, column reads,
     # `hcat`s, `vcat`s, range views and reshapes, and for a product of two
     # operands whose right operand is an array or a number
@@ -2486,7 +2487,7 @@ function _cell_pushdowns(p::Plan; outlined::Set{Int} = Set{Int}(),
     # operand's product (`_cell_product_shape`), arrays of numbers read at
     # literal positions.
     array_form(v) = let f = form(cidof(v))
-        f !== nothing && f.kind in (:columns, :hcat)
+        f !== nothing && _symbol_in(f.kind, (:columns, :hcat))
     end
     function operands_fit(cid)
         r = only(producers[cid])
@@ -2644,11 +2645,11 @@ function _cell_named_operand(parent::Expr, child)
     parent.args[1] isa GlobalRef &&
         _cell_row_method(_cell_binding(parent.args[1], nothing)) !== nothing && return true
     name = _kernel_split_callee_name(parent.args[1])
-    name in (:vcat, :hcat, :*, :vec, :dropdims, :transpose, :adjoint) &&
+    _symbol_in(name, (:vcat, :hcat, :*, :vec, :dropdims, :transpose, :adjoint)) &&
         return !(child isa Expr && child.head in (:parameters, :kw))
     # The operand of a reduction over axes (`sum(x; dims = 2)`): the row forms
     # read it by name; a keyword is not an operand.
-    name in (:sum, :prod, :maximum, :minimum) || return false
+    _symbol_in(name, (:sum, :prod, :maximum, :minimum)) || return false
     parts = _cell_call_parts(parent)
     parts !== nothing && haskey(parts[2], :dims) && any(===(child), parts[1])
 end
@@ -2797,13 +2798,13 @@ function _cell_scalar_index(native, params, mod, inputs, type_of)
        _cell_binding(native.args[1], mod) === Base.getindex
         native = Expr(:ref, native.args[2:end]...)
     end
-    Meta.isexpr(native, :ref) && length(native.args) >= 2 && native.args[1] in params ||
+    Meta.isexpr(native, :ref) && length(native.args) >= 2 && _symbol_in(native.args[1], params) ||
         return nothing
     tail = native.args[3:end]
     all(j -> j isa Int, tail) || return nothing
-    a = inputs[findfirst(==(native.args[1]), params)]
+    a = inputs[findfirst(p -> p === native.args[1], params)]
     index = native.args[2]
-    position = findfirst(==(index), params)
+    position = findfirst(p -> p === index, params)
     i = position === nothing ? nothing : inputs[position]
     A = type_of(a)
     I = i === nothing ? typeof(index) : type_of(i)
@@ -2868,7 +2869,7 @@ function _cell_part_reads(r::Recipe, params, mod, read_of)
     # One argument per distinct read: `a[p]` read twice is one element.
     distinct = unique(first.(reads))
     names = Symbol[Symbol("__rk_read_", k) for k in eachindex(distinct)]
-    any(n -> n in spelled, names) && return nothing
+    any(n -> _symbol_in(n, spelled), names) && return nothing
     mapping = IdDict{Any,Any}(ex => names[findfirst(isequal(ex), distinct)] for (ex, _) in reads)
     source = _kernel_split_replace(body, mapping)
     used = _kernel_collect_symbols!(Set{Symbol}(), source)
@@ -3046,7 +3047,7 @@ function _cell_scalar_plates(p::Plan; argument_types = nothing,
         end
         length(r.outputs) == 1 && cid(only(r.outputs)) in cells.pushed || return false
         f = get(cells.forms, r.id, nothing)
-        f !== nothing && f.kind in (:pointwise, :rows) &&
+        f !== nothing && _symbol_in(f.kind, (:pointwise, :rows)) &&
             all(j -> f.roles[j] === :leaf, slots)
     end
     for r in reverse(p.recipes)

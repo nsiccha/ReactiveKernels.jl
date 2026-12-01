@@ -196,7 +196,7 @@ function _cell_helper_form(r::Recipe, input_types; outlined = false)
         end
         isempty(reads) && continue
         j == iterator && return nothing
-        all(==(index), reads) || return nothing
+        all(r -> r === index, reads) || return nothing
         # Linear indexing has the iterator's vector shape. Other axes need
         # a separate shape proof; keep the ordinary whole-value path for now.
         all(isempty, suffixes) || return nothing

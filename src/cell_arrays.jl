@@ -462,14 +462,14 @@ function _cell_array_reads(x, names; alias=false, internal=false)
     _cell_array_has(x, names) || return true
     x isa Symbol && return alias
     x isa Expr || return true
-    if x.head === :ref && first(x.args) isa Symbol && first(x.args) in names
+    if x.head === :ref && first(x.args) isa Symbol && _symbol_in(first(x.args), names)
         return all(a -> !_cell_array_has(a, names), x.args[2:end])
     elseif x.head === :call
         fn = _cell_array_function(first(x.args))
         if fn in (size, axes, length, ndims, eltype, firstindex, lastindex) ||
                 (internal && fn === typeof)
             return length(x.args) >= 2 && x.args[2] isa Symbol &&
-                x.args[2] in names && all(a -> !_cell_array_has(a, names), x.args[3:end])
+                _symbol_in(x.args[2], names) && all(a -> !_cell_array_has(a, names), x.args[3:end])
         elseif fn === _cell_array_hcat
             return all(a -> a isa Symbol && a in names ||
                 _cell_array_reads(a, names; internal), x.args[2:end])
@@ -534,7 +534,7 @@ function _cell_array_statement_producer(x)
     # A literal first position is one entry or one row, and the program's
     # tables are read whole.
     first(indices) isa Integer && return nothing
-    x.args[1] in (:__constants__, :__callables__) && return nothing
+    _symbol_in(x.args[1], (:__constants__, :__callables__)) && return nothing
     Expr(:call, _cell_array_ref(:_cell_array_gather), x.args[1], indices...)
 end
 function _cell_array_producer(x)
@@ -597,7 +597,7 @@ function _lower_cell_arrays_native(body::Expr, recipes)
         if ex.head === :(=) && length(ex.args) == 2 && ex.args[1] isa Symbol
             name = ex.args[1]
             push!(ordered, name)
-            haskey(statements, name) && push!(repeated, name)
+            _symbol_haskey(statements, name) && push!(repeated, name)
             statements[name] = ex
             sources[name] = _cell_array_expand_call(ex.args[2], recipes)
         elseif ex.head === :call
@@ -649,8 +649,8 @@ function _lower_cell_arrays_native(body::Expr, recipes)
                     lhs = ex.args[1]
                     # `sources` holds a name's last assignment; a name assigned
                     # more than once (a plate's running total) is read here.
-                    rhs = lhs in repeated ? ex.args[2] : get(sources, lhs, ex.args[2])
-                    valid[] = _cell_array_reads(rhs, aliases; alias=lhs in aliases,
+                    rhs = _symbol_in(lhs, repeated) ? ex.args[2] : get(sources, lhs, ex.args[2])
+                    valid[] = _cell_array_reads(rhs, aliases; alias=_symbol_in(lhs, aliases),
                         internal=rhs === ex.args[2])
                 elseif ex.head === :local && length(ex.args) == 1 &&
                         ex.args[1] isa Expr && ex.args[1].head === :(::)
@@ -673,7 +673,7 @@ function _lower_cell_arrays_native(body::Expr, recipes)
     _index_run_replace(body) do ex
         if ex.head === :local && length(ex.args) == 1
             typed = only(ex.args)
-            typed isa Expr && typed.head === :(::) && typed.args[1] in changed &&
+            typed isa Expr && typed.head === :(::) && _symbol_in(typed.args[1], changed) &&
                 return Expr(:local, typed.args[1])
         elseif ex.head === :(=) && length(ex.args) == 2 && ex.args[1] isa Symbol
             lhs = ex.args[1]
@@ -681,10 +681,10 @@ function _lower_cell_arrays_native(body::Expr, recipes)
             # Inline the verified source of descriptor consumers. Their original
             # source closures can carry concrete array argument annotations.
             # (Only a name assigned once: `sources` holds its statement.)
-            if !(lhs in repeated) && _cell_array_has(get(sources, lhs, rhs), changed)
+            if !(_symbol_in(lhs, repeated)) && _cell_array_has(get(sources, lhs, rhs), changed)
                 rhs = sources[lhs]
             end
-            if lhs in changed && haskey(declarations, lhs)
+            if _symbol_in(lhs, changed) && _symbol_haskey(declarations, lhs)
                 rhs = Expr(:call, _cell_array_ref(:_cell_array_as), declarations[lhs], rhs)
             end
             rhs === ex.args[2] || return Expr(:(=), lhs, rhs)

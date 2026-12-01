@@ -167,14 +167,14 @@ embedded kernel is compiled natively (see [`derivative_rule`](@ref)).
 """
 function scalar_derivative_rule(spec::KernelSpec; primal::Symbol,
         partials::NamedTuple, name::Symbol = :scalar_derivative_rule)
-    inputs = Tuple(spec.have_names)
+    inputs = Tuple(spec.have_names)::Tuple{Vararg{Symbol}}
     N = length(inputs)
     N >= 1 || throw(ArgumentError(
         "scalar_derivative_rule($(name)) needs at least one input port; the graph has none"))
-    keys(partials) == inputs || throw(ArgumentError(
+    keys(partials) === inputs || throw(ArgumentError(
         "scalar_derivative_rule($(name)): partials must name every input in " *
         "signature order $(inputs); got $(keys(partials))"))
-    wants = Tuple(spec.want_names)
+    wants = Tuple(spec.want_names)::Tuple{Vararg{Symbol}}
     primal in wants || throw(ArgumentError(
         "scalar_derivative_rule($(name)): primal port :$(primal) is not a WANT " *
         "port of the graph; WANT ports are $(wants)"))
@@ -190,7 +190,7 @@ function scalar_derivative_rule(spec::KernelSpec; primal::Symbol,
             ":$(input)) is the primal port"))
     end
     for port in (inputs..., primal, values(partials)...)
-        T = valtype(spec.ports[port])
+        T = valtype(spec.ports[port::Symbol])
         T <: Real || throw(ArgumentError(
             "scalar_derivative_rule($(name)) needs real scalar ports; :$(port) is " *
             "declared $(T)"))
@@ -220,7 +220,7 @@ end
 function _derivative_cut_lowering(spec::KernelSpec, name::Symbol, have, want;
                                   generator::Symbol)
     p = plan(spec; have = have, want = want)
-    Tuple(v.name for v in p.have) == have || throw(ArgumentError(
+    Tuple(v.name for v in p.have) === have || throw(ArgumentError(
         "$(generator)($(name)): the planned HAVE order " *
         "$(Tuple(v.name for v in p.have)) differs from the signature order $(have)"))
     _derivative_plan_lowering(p, name; generator)
@@ -697,8 +697,8 @@ selected primal needs the covector, staging keeps the independent cuts.
 function derivative_rule(spec::KernelSpec; primal::Symbol,
         directions = nothing, tangent = nothing, covector = nothing,
         cotangents = nothing, name::Symbol = :derivative_rule)
-    haves = Tuple(spec.have_names)
-    wants = Tuple(spec.want_names)
+    haves = Tuple(spec.have_names)::Tuple{Vararg{Symbol}}
+    wants = Tuple(spec.want_names)::Tuple{Vararg{Symbol}}
     fail(msg) = throw(ArgumentError("derivative_rule($(name)): " * msg))
     primal in wants || fail("primal port :$(primal) is not a WANT port; WANT ports are $(wants)")
     has_forward = directions !== nothing || tangent !== nothing
@@ -709,39 +709,39 @@ function derivative_rule(spec::KernelSpec; primal::Symbol,
     if has_forward
         (directions isa NamedTuple && tangent isa Symbol) || fail(
             "a forward branch needs both `directions::NamedTuple` and `tangent::Symbol`")
-        tangent in wants || fail("tangent port :$(tangent) is not a WANT port; WANT ports are $(wants)")
+        _symbol_in(tangent, wants) || fail("tangent port :$(tangent) is not a WANT port; WANT ports are $(wants)")
         tangent === primal && fail("tangent port :$(tangent) is the primal port")
     end
     if has_reverse
         (covector isa Symbol && cotangents isa NamedTuple) || fail(
             "a reverse branch needs both `covector::Symbol` and `cotangents::NamedTuple`")
-        covector in haves || fail("covector port :$(covector) is not a HAVE port; HAVE ports are $(haves)")
+        _symbol_in(covector, haves) || fail("covector port :$(covector) is not a HAVE port; HAVE ports are $(haves)")
     end
     direction_names = has_forward ? Tuple(d for d in values(directions) if d !== nothing) : ()
-    inputs = Tuple(h for h in haves if !(h in direction_names) && h !== covector)
+    inputs = Tuple(h for h in haves if !any(d -> d === h, direction_names) && h !== covector)
     isempty(inputs) && fail("no input port remains once directions and the covector are removed from $(haves)")
     N = length(inputs)
     if has_forward
-        keys(directions) == inputs || fail(
+        keys(directions) === inputs || fail(
             "directions must name every input in signature order $(inputs); got $(keys(directions))")
         for (input, direction) in pairs(directions)
             direction === nothing && continue
             direction isa Symbol || fail("the direction for :$(input) must be a HAVE port name or nothing, got $(repr(direction))")
-            direction in haves || fail("direction port :$(direction) (for :$(input)) is not a HAVE port; HAVE ports are $(haves)")
+            _symbol_in(direction, haves) || fail("direction port :$(direction) (for :$(input)) is not a HAVE port; HAVE ports are $(haves)")
         end
-        length(unique(direction_names)) == length(direction_names) || fail("direction ports must be distinct; got $(direction_names)")
+        length(Set{Symbol}(direction_names)) == length(direction_names) || fail("direction ports must be distinct; got $(direction_names)")
     end
     if has_reverse
-        keys(cotangents) == inputs || fail(
+        keys(cotangents) === inputs || fail(
             "cotangents must name every input in signature order $(inputs); got $(keys(cotangents))")
         for (input, cotangent) in pairs(cotangents)
             cotangent === nothing && continue
             cotangent isa Symbol || fail("the cotangent for :$(input) must be a WANT port name or nothing, got $(repr(cotangent))")
-            cotangent in wants || fail("cotangent port :$(cotangent) (for :$(input)) is not a WANT port; WANT ports are $(wants)")
+            _symbol_in(cotangent, wants) || fail("cotangent port :$(cotangent) (for :$(input)) is not a WANT port; WANT ports are $(wants)")
             cotangent === primal && fail("cotangent port :$(cotangent) (for :$(input)) is the primal port")
         end
         cotangent_names = Tuple(c for c in values(cotangents) if c !== nothing)
-        length(unique(cotangent_names)) == length(cotangent_names) || fail("cotangent ports must be distinct; got $(cotangent_names)")
+        length(Set{Symbol}(cotangent_names)) == length(cotangent_names) || fail("cotangent ports must be distinct; got $(cotangent_names)")
     end
     if has_forward && has_reverse
         map(isnothing, values(directions)) == map(isnothing, values(cotangents)) ||

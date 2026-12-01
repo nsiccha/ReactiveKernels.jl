@@ -12,7 +12,7 @@ function _scope_cell_plate(st, taken, scoped)
     rename = Dict(name => _cell_scan_fresh!(taken, name) for name in sort!(collect(names)))
     union!(scoped, values(rename))
     return Expr(:macrocall, st.args[1:2]..., Expr(:for,
-        Expr(:(=), rename[index], domain), _hsubst(loop.args[2], rename)))
+        Expr(:(=), rename[index::Symbol], domain), _hsubst(loop.args[2], rename)))
 end
 
 # Preserve the inner iterator when a plate cell builds an indexed column.
@@ -73,7 +73,7 @@ function _expand_nested_cells!(cells, nested, observation_names, loop, outer, da
             lhs, law = st.args[2:3]
             (Meta.isexpr(lhs, :ref, 2) && lhs.args[2] === index &&
                 Meta.isexpr(lhs.args[1], :ref, 2) && lhs.args[1].args[2] === outer &&
-                lhs.args[1].args[1] in data) || _sfail(
+                _symbol_in(lhs.args[1].args[1], data)) || _sfail(
                     "nested plate draw $(repr(lhs)) has no packed parameter layout")
             group = lhs.args[1]
             # The whole subject axis can retain its existing response column.

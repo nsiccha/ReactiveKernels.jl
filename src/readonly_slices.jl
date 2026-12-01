@@ -233,8 +233,8 @@ function _reads_only_statement!(memo, code::Core.CodeInfo, i::Int, statement, de
             uses = [k for k in 2:length(args) if is_derived(args[k])]
             isempty(uses) && return :clean
             verdicts = [_reads_only!(memo, mi.specTypes, k - 1) for k in uses]
-            any(==(:refuse), verdicts) && return :refuse
-            return result(any(==(:returns), verdicts))
+            any(v -> v === :refuse, verdicts) && return :refuse
+            return result(any(v -> v === :returns, verdicts))
         elseif statement.head === :call
             any(is_derived, @view args[2:end]) || return :clean
             f = _readonly_callee(args[1])
@@ -538,8 +538,8 @@ function _readonly_reader(reader::Recipe, input_types, slice, cell_graph,
     signature = Tuple{typeof(f), over(viewed).parameters...}
     memo = _ReadOnlyMemo()
     verdicts = [_reads_only!(memo, signature, k + 1) for k in positions]
-    all(==(:reads), verdicts) && return nothing
-    any(==(:refuse), verdicts) || return refuse("its reader may return the slice, or a " *
+    all(v -> v === :reads, verdicts) && return nothing
+    any(v -> v === :refuse, verdicts) || return refuse("its reader may return the slice, or a " *
         "value that holds it")
     (; why = "its reader is not proved to only read it (`_reads_only`)", frames = memo.refusals)
 end

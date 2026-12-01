@@ -12,10 +12,10 @@ function _shared_vector_constructor(rhs; broadcast::Bool=false)
     if broadcast && _is_ref_call(rhs)
         inner = _shared_vector_constructor(rhs.args[2])
         Meta.isexpr(inner, :call) && !isempty(inner.args) &&
-            inner.args[1] in heads && return inner
+            _symbol_in(inner.args[1], heads) && return inner
         return rhs
     end
-    _is_dotted_call(rhs) && rhs.args[1] in heads || return rhs
+    _is_dotted_call(rhs) && _symbol_in(rhs.args[1], heads) || return rhs
     args = rhs.args[2].args
     all(a -> a isa Number || _is_ref_call(a), args) || return rhs
     return Expr(:call, rhs.args[1],
@@ -33,10 +33,10 @@ function _vector_observation_rhs(rhs; broadcast::Bool, simplex_parameters=Set{Sy
     dotted = _is_dotted_call(rhs)
     (dotted || Meta.isexpr(rhs, :call)) && !isempty(rhs.args) || return nothing
     head = rhs.args[1]
-    head in (:Categorical, :MvNormal, :MvNormalCholesky) || return nothing
+    _symbol_in(head, (:Categorical, :MvNormal, :MvNormalCholesky)) || return nothing
     args = dotted ? rhs.args[2].args : rhs.args[2:end]
     law = GlobalRef(@__MODULE__, :LogDensity)
-    if head in (:MvNormal, :MvNormalCholesky) && !dotted
+    if _symbol_in(head, (:MvNormal, :MvNormalCholesky)) && !dotted
         constructor = head === :MvNormal ? :_ppl_mvnormal_observation :
             :_ppl_mvnormal_cholesky_observation
         # This constructor is a shared argument to the outer density, so it

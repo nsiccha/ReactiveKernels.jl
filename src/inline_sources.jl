@@ -163,7 +163,7 @@ function _inline_source_form(r::Recipe, callargs, slot::Int)
     end
     renamed = Dict{Symbol,Symbol}()
     for name in Iterators.flatten((params, names, bound))
-        haskey(renamed, name) || (renamed[name] = _inline_local_name(name, slot))
+        _symbol_haskey(renamed, name) || (renamed[name] = _inline_local_name(name, slot))
     end
     rewritten = _inline_qualify(body, mod, renamed)
     rewritten === nothing && return nothing
@@ -174,7 +174,7 @@ function _inline_source_form(r::Recipe, callargs, slot::Int)
     # `_rewrite_embedded` cannot shift).
     bindings = Any[Expr(:(=), renamed[name], arg) for (name, arg) in zip(params, callargs)]
     for name in names
-        push!(bindings, Expr(:(=), renamed[name], _inline_capture_expr(slot, name)))
+        push!(bindings, Expr(:(=), renamed[name::Symbol], _inline_capture_expr(slot, name)))
     end
     isempty(bindings) && return rewritten, entry
     Expr(:let, Expr(:block, bindings...), rewritten), entry
@@ -363,7 +363,7 @@ function _inline_qualify(ex, mod::Module, renamed::Dict{Symbol,Symbol})
         body === nothing && return nothing
         return Expr(head, signature, body)
     elseif head === :(=) && length(ex.args) == 2 && ex.args[1] isa Expr &&
-           ex.args[1].head in (:call, :where)
+           _symbol_in(ex.args[1].head, (:call, :where))
         signature = _inline_qualify_signature(ex.args[1], mod, renamed)
         signature === nothing && return nothing
         body = _inline_qualify(ex.args[2], mod, renamed)

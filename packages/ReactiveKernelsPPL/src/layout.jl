@@ -1268,11 +1268,11 @@ function _scope_namedtuple(items)
     groups = Dict{Symbol,Vector{Any}}()
     for (path, value) in items
         name = first(path)
-        if !haskey(groups, name)
+        if !_symbol_haskey(groups, name)
             push!(names, name)
             groups[name] = Any[]
         end
-        push!(groups[name], (Base.tail(path), value))
+        push!(groups[name::Symbol], (Base.tail(path), value))
     end
     values = map(names) do name
         group = groups[name]
@@ -2009,7 +2009,7 @@ function _plate_rows_read(plan::StructuralPlan, tests, p::PlateParameter, value:
     iterator = r isa Symbol ? Expr(:call, :eachindex, r) : r
     if iterator isa Expr
         Meta.isexpr(iterator, :call) && !isempty(iterator.args) &&
-            iterator.args[1] in (:eachindex, :axes) || return value
+            _symbol_in(iterator.args[1], (:eachindex, :axes)) || return value
         return _checked_read(tests, _read_length(iterator), value)
     end
     # No authored range: the rows of the data the latent reads (`_value_rows`).

@@ -95,7 +95,7 @@ function _observation_parameter_stmts(r::LikelihoodSpec, stmts::Vector{Expr})
     fields === nothing && return Expr[]
     ctor = endpoint.args[1]
     name = ctor isa GlobalRef ? ctor.name : ctor
-    schema = get(_OBSERVATION_PARAMETERS, name, nothing)
+    schema = _symbol_get(_OBSERVATION_PARAMETERS, name, nothing)
     schema === nothing && return Expr[]
     positional, public = schema
     bindings = Dict{Symbol,Any}()

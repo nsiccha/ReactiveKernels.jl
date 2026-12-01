@@ -258,7 +258,7 @@ function _plate_batch_step(q::Recipe, index::Int, output::ValueId, ins, kinds)
     renamed = Dict{Symbol,Symbol}(name => gensym(Symbol(:batch_, name)) for name in params)
     qualified = _inline_qualify(body, mod, renamed)
     qualified === nothing && return nothing
-    _PlateBatchStep(index, output, kind, Symbol[renamed[name] for name in params], qualified,
+    _PlateBatchStep(index, output, kind, Symbol[renamed[name::Symbol] for name in params], qualified,
                     context.products)
 end
 
@@ -382,10 +382,10 @@ function _batch_broadcast(c::_BatchContext, f, args, rebuild)
     for (kind, ex, _) in parts
         # A shared matrix, or any other shared value, in a cell's broadcast has
         # no row of its own to read.
-        kind in (:invmat, :inv) && return nothing
+        _symbol_in(kind, (:invmat, :inv)) && return nothing
         push!(batched, kind === :invvec ? _batch_transpose(ex) : ex)
     end
-    vector = any(part -> first(part) in (:vector, :invvec), parts)
+    vector = any(part -> _symbol_in(first(part), (:vector, :invvec)), parts)
     E = _batch_result(f, Any[_batch_eltype(first(part), last(part)) for part in parts])
     (vector ? :vector : :scalar, rebuild(batched), vector ? _batch_vector_type(E) : E)
 end
@@ -423,7 +423,7 @@ function _batch_call(c::_BatchContext, callee, f, args)
     any(part -> first(part) === :vector, parts) && return nothing
     R = _batch_result(f, Any[last(part) for part in parts])
     R !== nothing && R <: Number || return nothing
-    batched = Any[first(part) in (:invvec, :invmat, :inv) ?
+    batched = Any[_symbol_in(first(part), (:invvec, :invmat, :inv)) ?
                   Expr(:call, GlobalRef(Base, :Ref), part[2]) : part[2] for part in parts]
     (:scalar, Expr(:., callee, Expr(:tuple, batched...)), R)
 end
@@ -522,9 +522,9 @@ function _batch_ref(c::_BatchContext, array, indices)
     a === nothing && return nothing
     integer(part) = part !== nothing && last(part) isa Type && last(part) <: Integer
     colon(ex) = ex === :(:)
-    if first(a) in (:invmat, :invvec)
+    if _symbol_in(first(a), (:invmat, :invvec))
         length(indices) in (1, 2) || return nothing
-        i = indices[1] isa Symbol && haskey(c.env, indices[1]) ? _batch_expr(c, indices[1]) : nothing
+        i = indices[1] isa Symbol && _symbol_haskey(c.env, indices[1]) ? _batch_expr(c, indices[1]) : nothing
         i !== nothing && first(i) === :scalar && integer(i) || return nothing
         E = a[3] isa Type ? eltype(a[3]) : nothing
         if length(indices) == 1
