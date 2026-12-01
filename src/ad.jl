@@ -1930,34 +1930,28 @@ end
 # extension adds the seed into the output shadow with `.+=`). A returned view
 # can have a read-only parent even when its elements depend on active inputs.
 # The inner product reads that view without requiring a writable shadow for
-# its array wrapper, so the seed crosses as a
-# `Constant` context of a gradient instead. When `V`, the port values of the
-# sweep are stored in an AD-owned box, a `Cache` context, as `_ADRetainingCall`
+# its array wrapper, so the seed crosses as the trailing `Constant` context of
+# a gradient instead. When `V`, the port values of the sweep are stored in an
+# AD-owned box, the `Cache` context before the seed, as `_ADRetainingCall`
 # stores its retained values.
 #
-# The seed and the box are the callable's own leading arguments, ahead of the
-# wrapped call's contexts. Inside the `Vararg` tuple, the seed tuple is passed
-# to `_ad_seed_dot` by reference, so Julia builds that whole tuple in memory;
-# with the duplicated box beside the `Constant` operands in it, Enzyme's static
-# activity analysis rejects the constant stores, and plain `Reverse` raised
-# `EnzymeRuntimeActivityError` (snag several-port-pul-e6344d44).
+# On Julia 1.10 the box and the seed sit beside the `Constant` operands in one
+# `Vararg` tuple in memory. Plain Enzyme `Reverse` differentiates that on
+# Enzyme's `dogfood` line, without a per-call copy of the `Constant` operands
+# from `dogfood` 82a88405; registered Enzyme raises
+# `EnzymeRuntimeActivityError` there (Enzyme snag several-port-pul-46c52840).
 struct _ADSeededCall{V,F}
     call::F
 end
 
-@generated function (seeded::_ADSeededCall{false})(
-        active, seed, contexts::Vararg{Any,C}) where {C}
-    inner = [:(getfield(contexts, $index)) for index in 1:C]
-    :(_ad_seed_dot(seed, Base.@inline seeded.call(active, $(inner...))))
-end
-
-@generated function (seeded::_ADSeededCall{true})(
-        active, seed, box, contexts::Vararg{Any,C}) where {C}
-    inner = [:(getfield(contexts, $index)) for index in 1:C]
+@generated function (seeded::_ADSeededCall{V})(
+        active, contexts::Vararg{Any,C}) where {V,C}
+    inner = [:(getfield(contexts, $index)) for index in 1:(C - (V ? 2 : 1))]
+    store = V ? :(getfield(contexts, $(C - 1))[] = values) : nothing
     quote
         values = Base.@inline seeded.call(active, $(inner...))
-        box[] = values
-        _ad_seed_dot(seed, values)
+        $store
+        _ad_seed_dot(getfield(contexts, $C), values)
     end
 end
 
@@ -1997,13 +1991,8 @@ function _ad_check_seed(kernel::_ADKernel, seed, values)
         "($(_ad_tangent_shape(values))); got " * _ad_tangent_shape(seed)))
 end
 
-# The seed leads the differentiated call's contexts, followed by the box, the
-# last prepared context, when the call keeps the port values.
-_ad_seeded_contexts(::_ADSeededCall{false}, contexts::Tuple, seed) =
-    (DifferentiationInterface.Constant(seed), contexts...)
-_ad_seeded_contexts(::_ADSeededCall{true}, contexts::Tuple, seed) =
-    (DifferentiationInterface.Constant(seed), last(contexts),
-     Base.front(contexts)...)
+_ad_seeded_contexts(contexts::Tuple, seed) =
+    (contexts..., DifferentiationInterface.Constant(seed))
 
 # The port values of the differentiated sweep: stored in the box when the
 # backend kept the sweep, otherwise one separate primal evaluation.
@@ -2176,7 +2165,7 @@ _ad_operator_preparation(::Val{:pullback}, call, backend, point, seeds, contexts
 _ad_operator_preparation(::Val{:pullback}, call::_ADSeededCall, backend, point,
                          seeds, contexts) =
     DifferentiationInterface.prepare_gradient(
-        call, backend, point, _ad_seeded_contexts(call, contexts, only(seeds))...)
+        call, backend, point, _ad_seeded_contexts(contexts, only(seeds))...)
 # Every selected WANT port is constant: nothing is differentiated.
 _ad_operator_preparation(::Val{:pullback}, ::_ADConstantCall, backend, point,
                          seeds, contexts) = nothing
@@ -3190,7 +3179,7 @@ _ad_unprepared_pullback_call(call, backend, point, seed, contexts) =
 _ad_unprepared_pullback_call(call::_ADSeededCall, backend, point, seed,
                              contexts) =
     DifferentiationInterface.gradient(
-        call, backend, point, _ad_seeded_contexts(call, contexts, seed)...)
+        call, backend, point, _ad_seeded_contexts(contexts, seed)...)
 _ad_unprepared_pullback_call(::_ADConstantCall, backend, point, seed, contexts) =
     _ad_zero_cotangent(point)
 
@@ -3298,7 +3287,7 @@ _ad_prepared_pullback(call, prepared, point, seed, contexts) =
 _ad_prepared_pullback(call::_ADSeededCall, prepared, point, seed, contexts) =
     DifferentiationInterface.gradient(
         call, prepared.preparation, prepared.backend,
-        point, _ad_seeded_contexts(call, contexts, seed)...)
+        point, _ad_seeded_contexts(contexts, seed)...)
 _ad_prepared_pullback(::_ADConstantCall, prepared, point, seed, contexts) =
     _ad_zero_cotangent(point)
 
@@ -3408,7 +3397,7 @@ function _ad_prepared_value_and_pullback_into!(
         call::_ADSeededCall, prepared, cotangent, seed, point, contexts)
     DifferentiationInterface.gradient!(
         call, cotangent, prepared.preparation, prepared.backend,
-        point, _ad_seeded_contexts(call, contexts, seed)...)
+        point, _ad_seeded_contexts(contexts, seed)...)
     _ad_seeded_values(prepared, call, point, contexts), cotangent
 end
 
