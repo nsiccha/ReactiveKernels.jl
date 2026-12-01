@@ -11,6 +11,10 @@ import SpecialFunctions
 
 ReactiveKernels._cpp_external_call(ctx, ::typeof(SpecialFunctions.loggamma), args) =
     ReactiveKernels._cpp_loggamma(ctx, args)
+ReactiveKernels._cpp_external_call(ctx, ::typeof(SpecialFunctions.erf), args) =
+    ReactiveKernels._cpp_error_function(ctx, "erf", args)
+ReactiveKernels._cpp_external_call(ctx, ::typeof(SpecialFunctions.erfc), args) =
+    ReactiveKernels._cpp_error_function(ctx, "erfc", args)
 
 ReactiveKernels.@_record_source ReactiveKernels._logrising_gamma_value(a, m) =
     SpecialFunctions.loggamma(a + m) - SpecialFunctions.loggamma(a)

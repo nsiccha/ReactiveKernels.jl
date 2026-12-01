@@ -751,6 +751,15 @@ function _cpp_loggamma(ctx, args)
     _CppValue("rk_cpp::loggamma($(value.code))", value.T)
 end
 
+# The C++ standard library's error functions are total: every finite or
+# infinite operand has a value and NaN propagates, so neither runtime mode
+# needs a domain guard or an error channel for them.
+function _cpp_error_function(ctx, name, args)
+    value = _cpp_value(ctx, only(args))
+    value.T <: AbstractFloat || _cpp_error(ctx, name, " requires a floating point operand")
+    _CppValue("std::$name($(value.code))", value.T)
+end
+
 function _cpp_branch(ctx, b::_KernelBranch{CI,TI,EI}, args) where {CI,TI,EI}
     condition = _cpp_value(ctx, _cpp_call(ctx, b.condition, args[collect(Int, CI)]))
     left = _cpp_value(ctx, _cpp_call(ctx, b.then_arm, args[collect(Int, TI)]))
