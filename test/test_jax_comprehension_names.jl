@@ -37,7 +37,9 @@ const MIX = (have = (:w, :trans, :b), want = :total,
     @test !occursin(generated, mix)
     @test !occursin(r"(?m)^\s*c = values", mix)
     block = string(jax_source(jax_comprehension_block; have = (:w, :b), want = :total))
-    @test occursin(r"(?m)^    def d_element\(k\):\n        t = w\[k - 1\] \*\* 2\n", block)
+    # `w[k]^2` is Julia's `literal_pow(^, x, Val(2))`, which is `x * x`
+    # (RK 0.1.443 lowers literal powers as Julia does).
+    @test occursin(r"(?m)^    def d_element\(k\):\n        t = w\[k - 1\] \* w\[k - 1\]\n", block)
     @test occursin("    d = jax.vmap(d_element)(jnp.arange(1, ", block)
     @test !occursin(generated, block)
     if !rk_jax_available()

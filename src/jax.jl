@@ -399,8 +399,17 @@ end
 # reading its padding as entries gives a wrong value.
 function _jax_padded_reduced(ctx, f, v::_PyVal, neutral::AbstractString)
     isempty(v.extent) && return v.code
-    (_jax_vector_like(v.T) || !_jax_is_array(v.T)) &&
+    if _jax_vector_like(v.T) || !_jax_is_array(v.T)
+        # A `:chains` cell's row can be a lazy `_RKChainRow` (an elementwise
+        # map of one, `sum(abs2, r .- m)`), which `jnp.where` does not take:
+        # read it into array storage first.
+        if ctx.host === nothing && ctx.mod.layout === :chains
+            _jax_helper!(ctx, "_RKChainRows", _JAX_CHAIN_ROWS)
+            v = _jax_bind!(ctx, :row, _PyVal("_rk_vcat_tail(" * v.code * ")", v.T, v.static,
+                v.extent, v.limit, v.padded, v.origin, v.field_extents))
+        end
         return "jnp.where(" * _jax_mask(v) * ", " * v.code * ", " * neutral * ")"
+    end
     _jax_padded_axes(v) == 0 && _jax_error("`", f, "` of a padded `", v.T,
         "` whose padded axes are not known", _jax_where(ctx))
     x = _jax_bind!(ctx, :padded, v)
@@ -517,6 +526,9 @@ mutable struct _JaxScope
     # Cell inputs that a guarded scalar expression may read before its branch.
     scalar_parameters::Union{Nothing,Set{Symbol}}
     conditional_arm::Bool
+    # The authored argument checks this scope has emitted, with the position
+    # and text of their lines (`_jax_check_once!`).
+    checked::Dict{String,Tuple{Int,Vector{String}}}
 end
 _JaxScope(parent::Union{Nothing,_JaxScope} = nothing; same_step::Bool = false) =
     _JaxScope(String[], 1, parent === nothing ? Set{String}() : copy(parent.used),
@@ -530,7 +542,8 @@ _JaxScope(parent::Union{Nothing,_JaxScope} = nothing; same_step::Bool = false) =
               Set{Symbol}(), Dict{ValueId,_JaxPlateCell}(),
               same_step ? parent.scan_reads : Dict{String,_JaxPlateCell}(),
               "", Tuple{String,String}[],
-              same_step ? parent.scan_rows : nothing, nothing, nothing, nothing, nothing, false)
+              same_step ? parent.scan_rows : nothing, nothing, nothing, nothing, nothing, false,
+              Dict{String,Tuple{Int,Vector{String}}}())
 # The `flat_positions` entry of the lengths of cells that each fill their stored
 # rows: a plate's cells returning vectors whose length the cell's own expression
 # fixes (`vcat(a, b)` of scalars), or matrices of a fixed shape. Every stored
@@ -1364,6 +1377,15 @@ function _jax_record_axis(v::_PyVal)
     _PyVal(code, Array{Float64,ndims(v.T)}, false, v.origin.axis_extent, "", v.origin.padded_axes)
 end
 
+# `[a; b]` and `[a b]` are Julia's `vcat(a, b)` and `hcat(a, b)`; a literal
+# with rows (`[a b; c d]`, `hvcat`) is not translated.
+_jax_expr(ctx::_JaxContext, ::Val{:vcat}, ex) = _jax_concatenation_literal(ctx, vcat, ex)
+_jax_expr(ctx::_JaxContext, ::Val{:hcat}, ex) = _jax_concatenation_literal(ctx, hcat, ex)
+function _jax_concatenation_literal(ctx::_JaxContext, f, ex)
+    any(a -> Meta.isexpr(a, :row), ex.args) &&
+        _jax_error("the construct `hvcat` (`", ex, "`) has no JAX translation yet", _jax_where(ctx))
+    _jax_call(ctx, f, _PyVal[_jax_expr(ctx, a) for a in ex.args])
+end
 _jax_expr(ctx::_JaxContext, ::Val{:vect}, ex) =
     _jax_function_call(ctx, Base.vect, _PyVal[_jax_expr(ctx, a) for a in ex.args])
 function _jax_function_call(ctx::_JaxContext, ::typeof(Base.vect), values::Vector{_PyVal})
@@ -3756,7 +3778,7 @@ _jax_exception_message(e::_PyVal) =
 # JAX evaluates both arms of a vmapped condition, and a padded loop's padded
 # steps, so an unmasked check would fail for lanes that never take it.
 const _JAX_CHECK = """
-def _rk_check(valid, message):
+def _rk_check(valid: ArrayLike, message: str) -> None:
     # ReactiveKernels._runtime_check: raises when the program runs on values
     # that fail the check.
     def check(v):
@@ -3822,7 +3844,9 @@ function _jax_authored_argument(ctx, T, x::_PyVal; boundary = false)
         " depends on branch types ", alternatives, " erased by JAX promotion", _jax_where(ctx))
     message = repr("authored argument requires " * string(T))
     if S isa Type && typeintersect(S, T) === Union{}
-        _jax_call(ctx, _runtime_check, [_jax_literal(false), _PyVal(message, MethodError)])
+        _jax_check_once!(ctx, "False", message) do
+            _jax_call(ctx, _runtime_check, [_jax_literal(false), _PyVal(message, MethodError)])
+        end
         return _PyVal("None", Nothing, true)
     end
     T === Any && return _PyVal("None", Nothing, true)
@@ -3869,8 +3893,33 @@ function _jax_authored_argument(ctx, T, x::_PyVal; boundary = false)
         valid = _py_conditional("len(" * _py_atom(x.code) * ".shape) == " * string(R) *
             " and (" * row_dtype * ")", "isinstance(" * x.code * ", _RKChainRow)", valid)
     end
-    _jax_call(ctx, _runtime_check, [_PyVal(valid, Bool, true), _PyVal(message, MethodError)])
+    _jax_check_once!(ctx, valid, message) do
+        _jax_call(ctx, _runtime_check, [_PyVal(valid, Bool, true), _PyVal(message, MethodError)])
+    end
     _PyVal("None", Nothing, true)
+end
+# Emit a check with `emit` unless the current scope already holds the same
+# check under the same data-dependent guards. An inlined call checks its
+# arguments before each recipe of its body, and every plan that reads an
+# argument checks it: in one scope the first check holds for the rest. A
+# nested scope checks again, as a check inside a lazy arm does not run for
+# the code after it. The earlier check counts only while its lines are still
+# where it emitted them: a rolled back, captured or re-indented emission
+# (`_host_capture`, `_jax_unless_proven!`) is emitted again.
+function _jax_check_once!(emit, ctx::_JaxContext, valid::AbstractString, message::AbstractString)
+    key = join((last(g) for g in _JAX_GUARDS), " & ") * "\n" * valid * "\n" * message
+    scope = ctx.scope
+    lines = scope.lines
+    seen = get(scope.checked, key, nothing)
+    if seen !== nothing
+        from, text = seen
+        to = from + length(text) - 1
+        to <= length(lines) && view(lines, from:to) == text && return nothing
+    end
+    from = length(lines) + 1
+    emit()
+    scope.checked[key] = (from, lines[from:end])
+    nothing
 end
 _jax_call_positional(ctx::_JaxContext, ::_AuthoredInputCheck{T}, args::Vector{_PyVal}) where {T} =
     _jax_authored_argument(ctx, T, only(args))
@@ -3976,7 +4025,7 @@ def _rk_reject(valid, message):
 # solve's state (a solve continuing from it) then neither raises nor hides the
 # failure.
 const _JAX_CHECK_CHECKIFIED = """
-def _rk_check(valid, message):
+def _rk_check(valid: ArrayLike, message: str) -> None:
     # ReactiveKernels._runtime_check: raises when the program runs on values
     # that fail the check, unless a numerical failure came first.
     checkify.check(valid, _rk_checkify_message(message))
@@ -4432,6 +4481,8 @@ function _jax_call_keywords(ctx::_JaxContext,
     names = first.(kw)
     if names == [:dims]
         x, d = only(args), last(only(kw))
+        # A transposed vector reduces as the matrix of one row it is.
+        _jax_adjoint_vector(x.T) && (x = _jax_row_matrix(x))
         _jax_is_array(x.T) && _jax_known(ctx, d) && d.T isa Type && d.T <: Integer &&
             (isempty(x.extent) || _jax_padded_dims_reducible(ctx, x, d)) ||
             _jax_error("`", f, "` over `dims` of a `", x.T, "`", _jax_where(ctx))
@@ -4481,6 +4532,7 @@ function _jax_call_keywords(ctx::_JaxContext, ::typeof(dropdims), args::Vector{_
     length(kw) == 1 && first(only(kw)) === :dims ||
         _jax_error("`dropdims` without one `dims` keyword", _jax_where(ctx))
     d = last(only(kw))
+    _jax_adjoint_vector(x.T) && (x = _jax_row_matrix(x))
     _jax_is_array(x.T) && isempty(x.extent) && !_jax_ragged(x.T) && _jax_known(ctx, d) &&
         d.T isa Type && d.T <: Integer ||
         _jax_error("`dropdims` over `dims` of a `", x.T, "`", _jax_where(ctx))
@@ -4500,6 +4552,15 @@ function _jax_call_keywords(ctx::_JaxContext, ::typeof(cumsum), args::Vector{_Py
         d.T isa Type && d.T <: Integer ||
         _jax_error("`cumsum` over `dims` of a `", x.T, "`", _jax_where(ctx))
     np = ctx.host === nothing ? "jnp." : "np."
+    if _jax_adjoint_vector(x.T)
+        # Julia keeps a transposed vector transposed: along its row
+        # (`dims = 2`) the running sum of its entries, along any other axis,
+        # of length one, the entries themselves.
+        occursin(r"^[0-9]+$", d.code) ||
+            _jax_error("`cumsum` of a transposed vector over a computed `dims`", _jax_where(ctx))
+        d.code == "2" || return _PyVal(x.code, x.T, x.static)
+        return _PyVal(np * "cumsum(" * x.code * ")", x.T)
+    end
     _PyVal(np * "cumsum(" * x.code * ", axis=" * _py_infix("-", [d.code, "1"]) * ")", x.T)
 end
 
@@ -4513,6 +4574,7 @@ function _jax_call_keywords(ctx::_JaxContext, ::typeof(diff), args::Vector{_PyVa
     x, d = only(args), last(only(kw))
     _jax_known(ctx, d) && d.T isa Type && d.T <: Integer && occursin(r"^[0-9]+$", d.code) ||
         _jax_error("`diff` over a computed `dims`", _jax_where(ctx))
+    _jax_adjoint_vector(x.T) && (x = _jax_row_matrix(x))
     _jax_rank(x.T) == 1 && d.code == "1" && return _jax_function_call(ctx, diff, [x])
     _jax_is_array(x.T) && isempty(x.extent) && !_jax_ragged(x.T) ||
         _jax_error("`diff` over `dims` of a `", x.T, "`", _jax_where(ctx))
@@ -4970,7 +5032,11 @@ function _jax_real_sqrt(ctx::_JaxContext, x::_PyVal)
                                                Bool, x.static),
             _PyVal(repr("DomainError: sqrt of a negative real value"), DomainError)])
     end
-    _jax_result(sqrt, [x], "jnp.sqrt(" * x.code * ")")
+    code = "jnp.sqrt(" * x.code * ")"
+    # A broadcast hands its whole operand (`sqrt.(g.scale)`): the result is
+    # the array of its entries' square roots, not Julia's `sqrt` of an array.
+    _jax_is_array(x.T) || return _jax_result(sqrt, [x], code)
+    _jax_typed_result(Array{_jax_return_type(sqrt, Any[eltype(x.T)]),ndims(x.T)}, [x], code)
 end
 function _jax_elementwise_call(ctx::_JaxContext, ::typeof(sqrt), args::Vector{_PyVal})
     length(args) == 1 || return nothing
@@ -5381,6 +5447,11 @@ function _jax_function_call(ctx::_JaxContext, ::typeof(*), args::Vector{_PyVal})
             return _PyVal(v.code, v.T, v.static, v.extent, v.limit, _jax_padded_union(args))
         end
         (!isempty(a.extent) || !isempty(b.extent)) && return _jax_padded_matmul(ctx, args)
+        # Julia's vector times a matrix (of one row) is the vector as a
+        # one-column matrix times it, the outer product; NumPy's `@` would
+        # contract the vector instead.
+        ndims(a.T) == 1 && ndims(b.T) == 2 &&
+            return _jax_result(*, args, _py_infix("@", [_py_atom(a.code) * "[:, None]", b.code]))
         return _jax_result(*, args, _py_infix("@", [a.code, b.code]))
     end
     _jax_elementwise_result(*, args, _py_infix("*", [a.code, b.code]))
@@ -9014,7 +9085,11 @@ end
 # A global read in lowered code: callables pass as themselves, data as values.
 _jax_global_value(ctx::_JaxContext, x, hint) = x isa Union{Function,Type,PreparedKernel,Module} ?
     _PyVal("<callable>", _JaxCallable{typeof(x)}(x)) : _jax_value(ctx, x, hint)
+# A function passed as a value carries its singleton in its type
+# (`_jax_value`), and lowered code may call it: `literal_pow(f, x, Val(p))` is
+# `f(x, p)` for an exponent without its own method, such as `10^4`.
 _jax_callable(v::_PyVal) = v.T isa _JaxCallable ? v.T.f :
+    v.T isa DataType && v.T <: Function && Base.issingletontype(v.T) ? v.T.instance :
     _jax_error("`", v.code, "` is called but is not a callable")
 
 # The calls Julia's lowering writes for ordinary syntax: dotted calls, literal
@@ -9219,6 +9294,13 @@ function _jax_call_positional(ctx::_JaxContext, ::typeof(Core.apply_type), args:
     T = Core.apply_type(map(a -> _jax_static_parameter(ctx, a), args)...)
     _PyVal("<type>", _JaxCallable(T))
 end
+# `x isa AbstractVector{<:Real}` lowers to `TypeVar(:T, Real)`, an
+# `apply_type` over it and a `UnionAll`: types built while emitting from
+# parameters known then, as `apply_type` builds one.
+_jax_call_positional(ctx::_JaxContext, ::Type{TypeVar}, args::Vector{_PyVal}) =
+    _PyVal("<type variable>", _JaxCallable(TypeVar(map(a -> _jax_static_parameter(ctx, a), args)...)))
+_jax_call_positional(ctx::_JaxContext, ::Type{UnionAll}, args::Vector{_PyVal}) =
+    _PyVal("<type>", _JaxCallable(UnionAll(map(a -> _jax_static_parameter(ctx, a), args)...)))
 # A type parameter known while emitting: a type, function or module, a symbol
 # (`Val{:name}`), a tuple of symbols (a keyword call's `NamedTuple{(:a, :b)}`)
 # or a Boolean/integer literal.

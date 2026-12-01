@@ -183,3 +183,61 @@ end
         @test_skip false
     end
 end
+
+# The readers that still took a transposed vector by its one stored axis
+# (todo 0n1xlec): reductions, `cumsum`, `diff` and `dropdims` over `dims`,
+# the `[w'; v']` literal, and a vector times a matrix of one row, which is
+# Julia's outer product and involves no transposed vector.
+@kernel jax_row_dims(a::Float64, w::Vector{Float64}) = begin
+    T = w'
+    s = sum(T; dims = 2)
+    c = sum(T; dims = 1)
+    p = prod(T; dims = 2)
+    hi = maximum(T; dims = 2)
+    lo = minimum(T; dims = 1)
+    total = a * (s[1, 1] + c[1, 2] + 10 * size(c, 2) + p[1, 1] + hi[1, 1] + lo[1, 3] +
+                 100 * size(lo, 1))
+    return total
+end
+@kernel jax_row_cumulative(a::Float64, w::Vector{Float64}) = begin
+    T = w'
+    c = cumsum(T; dims = 2)
+    k = cumsum(T; dims = 1)
+    d = diff(T; dims = 2)
+    v = dropdims(T; dims = 1)
+    total = a * (c[1, 3] + 10 * k[1, 2] + 100 * d[1, 2] + 1000 * size(d, 2) + v[3])
+    return total
+end
+@kernel jax_vector_times_row(a::Float64, w::Vector{Float64}, x::Vector{Float64}) = begin
+    Y = permutedims(w)
+    M = x * Y
+    total = a * (sum(M) + M[2, 3] + 10 * size(M, 1))
+    return total
+end
+@kernel jax_row_literal(a::Float64, w::Vector{Float64}, v::Vector{Float64}) = begin
+    M = [w'; v']
+    H = [w' v']
+    total = a * (M[2, 3] + 10 * size(M, 1) + H[1, 5] + 100 * size(H, 2))
+    return total
+end
+
+@testset "jax_source: readers of a transposed vector over dims, outer product and literals" begin
+    w, v, x = [0.3, 1.4, 2.5], [0.5, -0.25, 1.5], [1.0, 2.0]
+    for (spec, have, data) in ((jax_row_dims, (:a, :w), (w,)),
+                               (jax_row_cumulative, (:a, :w), (w,)),
+                               (jax_vector_times_row, (:a, :w, :x), (w, x)),
+                               (jax_row_literal, (:a, :w, :v), (w, v)))
+        native = prepare(spec; have, want = :total)(1.7, data...)
+        # On the host (`prepare_data` reads the data) and traced by JAX.
+        for (names, prepared) in ((Base.tail(have), true), ((), false))
+            src = jax_source(spec; have, want = :total, data = names)
+            if rk_jax_available()
+                r = rk_jax_evaluate(src, :kernel, (1.7, data...); prepare = prepared, grad = true)
+                @test r.value ≈ native rtol = 1e-13
+                @test only(r.grad) ≈ native / 1.7 rtol = 1e-13
+            else
+                @test_skip false
+            end
+        end
+    end
+end

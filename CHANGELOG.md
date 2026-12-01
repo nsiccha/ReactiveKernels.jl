@@ -16,6 +16,41 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.464
+
+A kernel renamed with `ReactiveKernels.rename` has the recipes of the kernel
+it renames. `rename` cloned them with the structural keys a nested call's
+splice uses, and inside one graph those merged recipes the original keeps
+apart: an authored call whose argument types the caller does not prove keeps
+a checked boundary, and its merge with the inverse identity synthesized for
+it joined the caller's value to the unchecked result, so the call's argument
+checks were skipped. ReactiveKernelsPPL serves a model's cached build through
+`rename`, while the model object is alive, so whether a build checked its
+calls depended on garbage collection; `jax_source` of the same program
+differed from one process state to another.
+
+`jax_source` modules:
+
+- check an authored argument once per scope, not before every statement of an
+  inlined call's body;
+- define `_rk_check(valid: ArrayLike, message: str) -> None` with annotations,
+  as a documented module's functions are;
+- translate an integer literal power such as `10^4`, whose lowering calls a
+  function passed as a value;
+- reduce an elementwise map of a row in a `plate_layout = :chains` cell
+  (`sum(abs2, r .- m)`), which raised `TypeError` in Python;
+- read a transposed vector as its matrix of one row in `sum`, `prod`,
+  `maximum`, `minimum`, `diff` and `dropdims` over `dims`, keep it transposed
+  in `cumsum`, compute a vector times a one-row matrix as Julia's outer
+  product, and translate the `[a; b]` and `[a b]` literals;
+- keep a `:chains` row broadcast's `sqrt` domain check inside its function,
+  where it read the broadcast's element variable outside its lambda
+  (`NameError: name 'x1' is not defined`);
+- type a broadcast square root of an array in host preparation
+  (`sqrt.(g.scale)` raised `ArgumentError: Union{} does not have elements`);
+- translate `x isa AbstractVector{<:Real}`, building its `TypeVar` and
+  `UnionAll` while emitting.
+
 ## 0.1.463
 
 `jax_source` translates a gather by an integer index array of any rank. On the
