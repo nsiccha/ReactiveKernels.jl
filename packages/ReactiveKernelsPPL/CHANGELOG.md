@@ -16,6 +16,32 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.1.303
+
+`jax_source(built, plan; structure = true)` adds the model's structure
+read-out to the module, for any bound model, hand-written or BRM-emitted. The
+constant `STRUCTURE` lists each observed statement with its family, link and
+roles (`location`, `scale`, `trials`, ...), what feeds each role (a parameter,
+data, a constant or a computed value with the parameters it reads and is
+linear in), and for each parameter array the form of each read term; and each
+named value that is linear in some parameter. `observation_reads(prepared)`
+returns which elements each observation reads, as `index` (an element per
+observation with its weight), `shared` (every element, with rank-one weights:
+a scalar parameter, a sum over an array), `matrix` (a data matrix) or
+`everything` (not followed); a weight that is not data is `None`. The tables
+are data-only definitions of the program, so `prepare_data` computes them from
+the data and one module serves every data set. `structure_values(u,
+**prepared)` (with `cells`, `(q, chart, **prepared)`) returns the role values
+and the linear named values at a point. Without `structure` the module is
+unchanged. Guide: "JAX structure read-out".
+
+Cells of `adaptive_centering_problem` and `jax_source(…; cells)` now accept a
+latent whose support transform acts on each coordinate alone (positive or
+bounded, besides identity). The map acts on its packed coordinates, so its
+location and log-scale are on that scale: for `level .~ LogNormal.(mu, sd)`,
+`mu` and `log(sd)`. A transform that mixes coordinates (simplex, ordered,
+Cholesky factors) is still refused, with a message saying so.
+
 ## 0.1.302
 
 Data-only definitions retain their producers in the built model graph after

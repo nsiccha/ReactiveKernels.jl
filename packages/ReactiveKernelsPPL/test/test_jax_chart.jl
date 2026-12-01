@@ -277,4 +277,64 @@ chart_points(layout) = [0.1 .* sin.(1:layout.total), 0.2 .* cos.(1:layout.total)
     end
 end
 
+
+# A cell on a latent whose support transform acts elementwise (decision
+# 103ymqi): its location and log-scale are on the packed scale. The model
+# written on that scale (`log_level` normal, `level = exp.(log_level)`) has the
+# same packed coordinates and density, so the two charted modules agree.
+const POSITIVE = @rkppl begin
+    mu ~ Normal(0, 1)
+    sd ~ HalfNormal(1)
+    level[1:J] .~ LogNormal.(mu, sd)
+    w ~ Gamma(2, 1)
+    s ~ HalfNormal(1)
+    log_sd = log(sd)
+    y .~ Normal.(level[g] .* x .+ w, s)
+end
+const POSITIVE_LOG_SCALE = @rkppl begin
+    mu ~ Normal(0, 1)
+    sd ~ HalfNormal(1)
+    log_level[1:J] .~ Normal.(mu, sd)
+    level = exp.(log_level)
+    w ~ Gamma(2, 1)
+    s ~ HalfNormal(1)
+    log_sd = log(sd)
+    y .~ Normal.(level[g] .* x .+ w, s)
+end
+
+@testset "jax_source with a cell on a positive latent equals its log-scale rewrite" begin
+    data, obs = (; J = 4, g = [mod1(3i, 4) for i in 1:25], x = cos.(1:25)), (; y = sin.(1:25))
+    pa, pb = POSITIVE(; data...) | obs, POSITIVE_LOG_SCALE(; data...) | obs
+    ba, bb = build_kernel(pa), build_kernel(pb)
+    @test [e.transform for e in ba.layout.entries if e.name === :level] == [:exp]
+    @test [(e.offset, e.size) for e in ba.layout.entries] == [(e.offset, e.size) for e in bb.layout.entries]
+    ca = (level = (location = :mu, log_scale = :log_sd, target = 1.0),)
+    cb = (log_level = (location = :mu, log_scale = :log_sd, target = 1.0),)
+    qs = chart_points(ba.layout)
+    charts = [0.0, 0.3, 1.0]
+    na, nb = native_chart(ba, pa, ca), native_chart(bb, pb, cb)
+    for q in qs, c in charts
+        @test native_chart_value(na, :log_density, q, (level = c,)) ≈
+            native_chart_value(nb, :log_density, q, (log_level = c,)) rtol = 1e-12
+        @test native_chart_value(na, :to_model, q, (level = c,)) ≈
+            native_chart_value(nb, :to_model, q, (log_level = c,)) rtol = 1e-12
+    end
+    if !rk_jax_available()
+        @test_skip false
+    else
+        ra = rk_jax_chart(jax_source(ba, pa; cells = ca), jax_source(ba, pa), pa, qs, [(level = c,) for c in charts])
+        rb = rk_jax_chart(jax_source(bb, pb; cells = cb), jax_source(bb, pb), pb, qs, [(log_level = c,) for c in charts])
+        for (a, b) in zip(ra.results, rb.results)
+            @test relative(a["value"], b["value"]) < 1e-12
+            @test a["grad"] ≈ b["grad"] rtol = 1e-10
+            @test a["to_model"] ≈ b["to_model"] rtol = 1e-12
+            @test a["from_model_gap"] < 1e-12
+            for role in ("location", "log_scale")
+                @test a["endpoints"]["level"][role] ≈ b["endpoints"]["log_level"][role] rtol = 1e-12
+            end
+        end
+        @test ra.traces == 1
+    end
+end
+
 end
