@@ -16,6 +16,19 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.456
+
+`jax_source` keeps the event-scheduled subject walk (`_rk_subject_scan`,
+`prepare_plate_layout(prepared, *, subject_walk="events")`) of a plate over
+subject positions whose data tables are declared by their interface, such as
+`AbstractVector{Vector{Int}}`, the declaration ReactiveKernelsPPL generates for
+array data since RKPPL 0.1.290. The type of a value read from such a table is
+now inferred from the concrete type of the bound data (`types`), which narrows
+the declaration, so `prepare_data` again computes each subject's rows and data-only
+index tables. Before, `eachindex` of the abstract declaration inferred `Any`,
+those rows stayed in the plate's cell, and the module scanned with a plain
+`jax.lax.scan` and defined no `prepare_plate_layout`.
+
 ## 0.1.455
 
 `jax_source` translates `vcat` of vectors of vectors: the rows of every
