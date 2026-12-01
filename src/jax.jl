@@ -1377,6 +1377,15 @@ function _jax_record_axis(v::_PyVal)
     _PyVal(code, Array{Float64,ndims(v.T)}, false, v.origin.axis_extent, "", v.origin.padded_axes)
 end
 
+# `[a; b]` and `[a b]` are Julia's `vcat(a, b)` and `hcat(a, b)`; a literal
+# with rows (`[a b; c d]`, `hvcat`) is not translated.
+_jax_expr(ctx::_JaxContext, ::Val{:vcat}, ex) = _jax_concatenation_literal(ctx, vcat, ex)
+_jax_expr(ctx::_JaxContext, ::Val{:hcat}, ex) = _jax_concatenation_literal(ctx, hcat, ex)
+function _jax_concatenation_literal(ctx::_JaxContext, f, ex)
+    any(a -> Meta.isexpr(a, :row), ex.args) &&
+        _jax_error("the construct `hvcat` (`", ex, "`) has no JAX translation yet", _jax_where(ctx))
+    _jax_call(ctx, f, _PyVal[_jax_expr(ctx, a) for a in ex.args])
+end
 _jax_expr(ctx::_JaxContext, ::Val{:vect}, ex) =
     _jax_function_call(ctx, Base.vect, _PyVal[_jax_expr(ctx, a) for a in ex.args])
 function _jax_function_call(ctx::_JaxContext, ::typeof(Base.vect), values::Vector{_PyVal})
@@ -4395,6 +4404,8 @@ function _jax_call_keywords(ctx::_JaxContext,
     names = first.(kw)
     if names == [:dims]
         x, d = only(args), last(only(kw))
+        # A transposed vector reduces as the matrix of one row it is.
+        _jax_adjoint_vector(x.T) && (x = _jax_row_matrix(x))
         _jax_is_array(x.T) && _jax_known(ctx, d) && d.T isa Type && d.T <: Integer &&
             (isempty(x.extent) || _jax_padded_dims_reducible(ctx, x, d)) ||
             _jax_error("`", f, "` over `dims` of a `", x.T, "`", _jax_where(ctx))
@@ -4444,6 +4455,7 @@ function _jax_call_keywords(ctx::_JaxContext, ::typeof(dropdims), args::Vector{_
     length(kw) == 1 && first(only(kw)) === :dims ||
         _jax_error("`dropdims` without one `dims` keyword", _jax_where(ctx))
     d = last(only(kw))
+    _jax_adjoint_vector(x.T) && (x = _jax_row_matrix(x))
     _jax_is_array(x.T) && isempty(x.extent) && !_jax_ragged(x.T) && _jax_known(ctx, d) &&
         d.T isa Type && d.T <: Integer ||
         _jax_error("`dropdims` over `dims` of a `", x.T, "`", _jax_where(ctx))
@@ -4463,6 +4475,15 @@ function _jax_call_keywords(ctx::_JaxContext, ::typeof(cumsum), args::Vector{_Py
         d.T isa Type && d.T <: Integer ||
         _jax_error("`cumsum` over `dims` of a `", x.T, "`", _jax_where(ctx))
     np = ctx.host === nothing ? "jnp." : "np."
+    if _jax_adjoint_vector(x.T)
+        # Julia keeps a transposed vector transposed: along its row
+        # (`dims = 2`) the running sum of its entries, along any other axis,
+        # of length one, the entries themselves.
+        occursin(r"^[0-9]+$", d.code) ||
+            _jax_error("`cumsum` of a transposed vector over a computed `dims`", _jax_where(ctx))
+        d.code == "2" || return _PyVal(x.code, x.T, x.static)
+        return _PyVal(np * "cumsum(" * x.code * ")", x.T)
+    end
     _PyVal(np * "cumsum(" * x.code * ", axis=" * _py_infix("-", [d.code, "1"]) * ")", x.T)
 end
 
@@ -4476,6 +4497,7 @@ function _jax_call_keywords(ctx::_JaxContext, ::typeof(diff), args::Vector{_PyVa
     x, d = only(args), last(only(kw))
     _jax_known(ctx, d) && d.T isa Type && d.T <: Integer && occursin(r"^[0-9]+$", d.code) ||
         _jax_error("`diff` over a computed `dims`", _jax_where(ctx))
+    _jax_adjoint_vector(x.T) && (x = _jax_row_matrix(x))
     _jax_rank(x.T) == 1 && d.code == "1" && return _jax_function_call(ctx, diff, [x])
     _jax_is_array(x.T) && isempty(x.extent) && !_jax_ragged(x.T) ||
         _jax_error("`diff` over `dims` of a `", x.T, "`", _jax_where(ctx))
@@ -5344,6 +5366,11 @@ function _jax_function_call(ctx::_JaxContext, ::typeof(*), args::Vector{_PyVal})
             return _PyVal(v.code, v.T, v.static, v.extent, v.limit, _jax_padded_union(args))
         end
         (!isempty(a.extent) || !isempty(b.extent)) && return _jax_padded_matmul(ctx, args)
+        # Julia's vector times a matrix (of one row) is the vector as a
+        # one-column matrix times it, the outer product; NumPy's `@` would
+        # contract the vector instead.
+        ndims(a.T) == 1 && ndims(b.T) == 2 &&
+            return _jax_result(*, args, _py_infix("@", [_py_atom(a.code) * "[:, None]", b.code]))
         return _jax_result(*, args, _py_infix("@", [a.code, b.code]))
     end
     _jax_elementwise_result(*, args, _py_infix("*", [a.code, b.code]))
