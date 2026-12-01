@@ -2426,6 +2426,13 @@ function _plate_cell_always_number(op)
     r === nothing ? false : _source_call_returns_number(r)
 end
 
+# A loop's index vector, `collect(a:b)`, `collect(axes(v, d))` or
+# `collect(eachindex(v))`, as RKPPL lowers a `@plate for` iterator
+# (`_plate_index_values`). The first two always have one axis. The third has
+# at least one unless `eachindex(v)` is itself zero-dimensional, which only a
+# zero-dimensional Cartesian-indexed array (or a custom `eachindex` method)
+# gives; a plate over it would return its cell value itself (decision on
+# todo 0i0i8dg).
 function _index_vector_value(g::Graph, value::Value)
     ids = producers_of(g, value.id)
     length(ids) == 1 || return false
