@@ -1,3 +1,4 @@
+using ReactiveKernels, Test
 isdefined(@__MODULE__, :rk_jax_evaluate) || include("jax_python.jl")
 
 module GammaIncompleteRuleTests
