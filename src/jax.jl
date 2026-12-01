@@ -517,6 +517,9 @@ mutable struct _JaxScope
     # Cell inputs that a guarded scalar expression may read before its branch.
     scalar_parameters::Union{Nothing,Set{Symbol}}
     conditional_arm::Bool
+    # The authored argument checks this scope has emitted, with the position
+    # and text of their lines (`_jax_check_once!`).
+    checked::Dict{String,Tuple{Int,Vector{String}}}
 end
 _JaxScope(parent::Union{Nothing,_JaxScope} = nothing; same_step::Bool = false) =
     _JaxScope(String[], 1, parent === nothing ? Set{String}() : copy(parent.used),
@@ -530,7 +533,8 @@ _JaxScope(parent::Union{Nothing,_JaxScope} = nothing; same_step::Bool = false) =
               Set{Symbol}(), Dict{ValueId,_JaxPlateCell}(),
               same_step ? parent.scan_reads : Dict{String,_JaxPlateCell}(),
               "", Tuple{String,String}[],
-              same_step ? parent.scan_rows : nothing, nothing, nothing, nothing, nothing, false)
+              same_step ? parent.scan_rows : nothing, nothing, nothing, nothing, nothing, false,
+              Dict{String,Tuple{Int,Vector{String}}}())
 # The `flat_positions` entry of the lengths of cells that each fill their stored
 # rows: a plate's cells returning vectors whose length the cell's own expression
 # fixes (`vcat(a, b)` of scalars), or matrices of a fixed shape. Every stored
@@ -3679,7 +3683,7 @@ _jax_exception_message(e::_PyVal) =
 # JAX evaluates both arms of a vmapped condition, and a padded loop's padded
 # steps, so an unmasked check would fail for lanes that never take it.
 const _JAX_CHECK = """
-def _rk_check(valid, message):
+def _rk_check(valid: ArrayLike, message: str) -> None:
     # ReactiveKernels._runtime_check: raises when the program runs on values
     # that fail the check.
     def check(v):
@@ -3745,7 +3749,9 @@ function _jax_authored_argument(ctx, T, x::_PyVal; boundary = false)
         " depends on branch types ", alternatives, " erased by JAX promotion", _jax_where(ctx))
     message = repr("authored argument requires " * string(T))
     if S isa Type && typeintersect(S, T) === Union{}
-        _jax_call(ctx, _runtime_check, [_jax_literal(false), _PyVal(message, MethodError)])
+        _jax_check_once!(ctx, "False", message) do
+            _jax_call(ctx, _runtime_check, [_jax_literal(false), _PyVal(message, MethodError)])
+        end
         return _PyVal("None", Nothing, true)
     end
     T === Any && return _PyVal("None", Nothing, true)
@@ -3792,8 +3798,33 @@ function _jax_authored_argument(ctx, T, x::_PyVal; boundary = false)
         valid = _py_conditional("len(" * _py_atom(x.code) * ".shape) == " * string(R) *
             " and (" * row_dtype * ")", "isinstance(" * x.code * ", _RKChainRow)", valid)
     end
-    _jax_call(ctx, _runtime_check, [_PyVal(valid, Bool, true), _PyVal(message, MethodError)])
+    _jax_check_once!(ctx, valid, message) do
+        _jax_call(ctx, _runtime_check, [_PyVal(valid, Bool, true), _PyVal(message, MethodError)])
+    end
     _PyVal("None", Nothing, true)
+end
+# Emit a check with `emit` unless the current scope already holds the same
+# check under the same data-dependent guards. An inlined call checks its
+# arguments before each recipe of its body, and every plan that reads an
+# argument checks it: in one scope the first check holds for the rest. A
+# nested scope checks again, as a check inside a lazy arm does not run for
+# the code after it. The earlier check counts only while its lines are still
+# where it emitted them: a rolled back, captured or re-indented emission
+# (`_host_capture`, `_jax_unless_proven!`) is emitted again.
+function _jax_check_once!(emit, ctx::_JaxContext, valid::AbstractString, message::AbstractString)
+    key = join((last(g) for g in _JAX_GUARDS), " & ") * "\n" * valid * "\n" * message
+    scope = ctx.scope
+    lines = scope.lines
+    seen = get(scope.checked, key, nothing)
+    if seen !== nothing
+        from, text = seen
+        to = from + length(text) - 1
+        to <= length(lines) && view(lines, from:to) == text && return nothing
+    end
+    from = length(lines) + 1
+    emit()
+    scope.checked[key] = (from, lines[from:end])
+    nothing
 end
 _jax_call_positional(ctx::_JaxContext, ::_AuthoredInputCheck{T}, args::Vector{_PyVal}) where {T} =
     _jax_authored_argument(ctx, T, only(args))
@@ -3899,7 +3930,7 @@ def _rk_reject(valid, message):
 # solve's state (a solve continuing from it) then neither raises nor hides the
 # failure.
 const _JAX_CHECK_CHECKIFIED = """
-def _rk_check(valid, message):
+def _rk_check(valid: ArrayLike, message: str) -> None:
     # ReactiveKernels._runtime_check: raises when the program runs on values
     # that fail the check, unless a numerical failure came first.
     checkify.check(valid, _rk_checkify_message(message))

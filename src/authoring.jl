@@ -6743,7 +6743,15 @@ Base.@nospecializeinfer function rename(@nospecialize(spec::KernelSpec),
     end
     values = _kernel_clone_value_map!(graph, new_ports, spec, port_name)
     _kernel_clone_aliases!(graph, values, spec)
-    _kernel_clone_recipes!(graph, values, spec, _KeyedRecipes())
+    # The same recipes, each with its own `cse_key`. The provenance keys that a
+    # splice assigns (`_kernel_clone_recipes!`) would merge recipes this graph
+    # keeps apart: an authored call's checked boundary with its synthesized
+    # inverse, which joined the caller's value to the unchecked child result.
+    for recipe in spec.graph.recipes
+        _push_recipe!(graph, Tuple(values[v.id] for v in recipe.inputs),
+                      Tuple(values[v.id] for v in recipe.outputs), recipe.op,
+                      recipe.cost, recipe.cse_key, recipe.effectful, recipe.source)
+    end
     _kernel_clone_checks!(graph, values, spec.graph)
     _kernel_reindex_producers!(graph)
     KernelSpec(graph, new_ports, new_order,

@@ -2634,9 +2634,19 @@ Base.@nospecializeinfer function _add_recipe!(g::Graph,
         end
     end
 
+    _push_recipe!(g, ins, outs, op, recipe_cost, cse_key, effectful, source)
+end
+
+# Append a recipe as given, with no structural CSE lookup. A copy of a whole
+# graph (`rename`) keeps apart the recipes its source keeps apart: its aliases
+# are copied first, so a lookup could join two recipes that the source added
+# before an alias made their inputs one class.
+Base.@nospecializeinfer function _push_recipe!(g::Graph, ins::Tuple, outs::Tuple,
+        @nospecialize(op), cost::Float64, @nospecialize(cse_key), effectful::Bool,
+        @nospecialize(source))
     for v in ins; _register!(g, v); end
     for v in outs; _register!(g, v); end
-    r = Recipe(length(g.recipes) + 1, ins, outs, op, recipe_cost, cse_key,
+    r = Recipe(length(g.recipes) + 1, ins, outs, op, cost, cse_key,
                effectful, source)
     push!(g.recipes, r)
     _index_producers!(g, r)
