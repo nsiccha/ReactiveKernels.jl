@@ -39,6 +39,47 @@ end
     result = x <= 0 ? 0.0 : shifted(a, b).squared(log(x))
 end
 
+# The same law called inside an authored loop: the endpoint is spliced into the
+# loop's block, and the block's generated body embeds execution copies of the
+# endpoint's branch and of the prepared child in its arm. The second kernel
+# also puts the call in a lazy arm of its own inside the loop.
+@kernel looped_law(a::Float64, b::Float64, n::Int64) = begin
+    result = begin
+        total = 0.0
+        for t in 1:n
+            total += shifted(a, b).squared(log(1.0 * t))
+        end
+        total
+    end
+end
+@kernel guarded_looped_law(a::Float64, b::Float64, n::Int64) = begin
+    result = begin
+        total = 0.0
+        for t in 1:n
+            # The else arm takes log(a - t): running it for t >= a would be a
+            # domain error.
+            total += t >= a ? 0.25 : shifted(a, b).squared(log(a - t))
+        end
+        total
+    end
+end
+# The looping kernel called as a recipe: its block becomes a recipe of the
+# caller's plan, with its source.
+@kernel called_looped_law(a::Float64, b::Float64, n::Int64) = begin
+    result = 2 * looped_law(a, b, n)
+end
+# The looping kernel called inside another loop: its block is embedded as one
+# operation, and its generated body is all the emitter has of it.
+@kernel nested_looped_law(a::Float64, b::Float64, n::Int64) = begin
+    result = begin
+        total = 0.0
+        for k in 1:n
+            total += looped_law(a, b, k)
+        end
+        total
+    end
+end
+
 @testset "C++ emission of a law endpoint called inside a lazy branch arm" begin
     compiler = Sys.which("c++")
     if compiler === nothing
@@ -117,6 +158,58 @@ end
                 end
             end
         end
+    end
+end
+
+@testset "C++ emission of a law endpoint called inside an authored loop" begin
+    compiler = Sys.which("c++")
+    if compiler === nothing
+        @test_skip "a C++17 compiler is needed for numerical ABI checks"
+    else
+        specs = ((looped_law, :looped_law), (guarded_looped_law, :guarded_looped_law),
+                 (called_looped_law, :called_looped_law))
+        native = Dict(name => prepare(spec; want = :result) for (spec, name) in specs)
+        for runtime in (:exceptions, :portable)
+            source = join(cpp_source(spec; want = :result, name, runtime) for (spec, name) in specs)
+            mktempdir() do dir
+                file = joinpath(dir, "loops.cpp"); library = joinpath(dir, "loops." * Libdl.dlext)
+                write(file, source)
+                flags = runtime === :portable ? ["-fno-exceptions"] : String[]
+                run(`$compiler -std=c++17 -O1 -fPIC -shared $flags $file -o $library`)
+                handle = Libdl.dlopen(library)
+                try
+                    call = runtime === :portable ?
+                        (fn, a, b, n) -> (out = Ref(-7.0); (ccall(fn, Cint, (Cdouble, Cdouble, Int64, Ref{Cdouble}), a, b, n, out), out[])) :
+                        (fn, a, b, n) -> (Cint(0), ccall(fn, Cdouble, (Cdouble, Cdouble, Int64), a, b, n))
+                    for (_, name) in specs
+                        fn = Libdl.dlsym(handle, name)
+                        # A zero scale takes the endpoint's guarded arm, not its
+                        # prepared child. For n > a the guarded kernel reaches
+                        # t >= a: a status of 0 there shows the arm with
+                        # log(a - t) did not run.
+                        for a in (0.5, 2.5, 4.0), b in (0.0, 0.4, 3.0), n in (0, 1, 6)
+                            status, value = call(fn, a, b, n)
+                            @test status == 0
+                            @test value === native[name](a, b, n)
+                        end
+                    end
+                finally
+                    Libdl.dlclose(handle)
+                end
+            end
+        end
+    end
+end
+
+# An embedded block's generated body keeps only an execution copy of the law's
+# prepared child, without a plan. The emitter used to lower such a copy as a
+# call with no value, which surfaced as a type mismatch between the arms; it
+# now names what is missing.
+@testset "C++ emission names an embedded prepared kernel without a plan" begin
+    @test prepare(nested_looped_law; want = :result)(2.5, 0.4, 3) isa Float64
+    for runtime in (:exceptions, :portable)
+        @test_throws "is an execution copy whose plan was discarded" cpp_source(
+            nested_looped_law; want = :result, name = :nested_looped_law, runtime)
     end
 end
 

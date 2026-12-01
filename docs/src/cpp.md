@@ -127,6 +127,12 @@ fresh vector storage, explicit copies, reductions, plates and scans. Scans suppo
 carries and numerical history storage. Empty sequences execute no cell or step.
 See [Sequential recurrences](scan.md) for the authored scan contract.
 
+A law or other method-bearing kernel can be constructed and called inside a
+lazy branch arm or inside an authored loop, for example
+`acc += normal(mu, sigma).cdf(x[i])` in a `for` loop. A kernel whose own loop
+makes such a call cannot yet be called inside another kernel's loop; call it
+as a recipe of its own, outside that loop, instead.
+
 `LogExpFunctions.log1mexp(x)`, `log(1 - exp(x))`, translates to the library's
 own lazy choice between `log1p(-exp(x))` below `x = log(1/2)` and
 `log(-expm1(x))` from there on, so it keeps its relative accuracy near

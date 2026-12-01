@@ -8861,6 +8861,46 @@ function _canonical_embedded(ast::Expr)
     walk(ast)
 end
 
+# `ast`, a body compiled from `source`, with each execution copy it embeds
+# replaced by the object `source` embeds that it stands for. A source
+# translator needs this where it reads the compiled body: a prepared kernel's
+# copy has no plan to translate, and the recipe source a body was compiled
+# from keeps the kernel itself. A copy is matched by the id that decides
+# whether two builds share one compiled body, so a body cached from an earlier
+# build of the same source finds this build's objects. An object `source`
+# does not embed stays as it is.
+function _embedded_originals(ast, source)
+    plain(value) = value isa Union{Symbol,LineNumberNode,GlobalRef,Number,String,Nothing}
+    originals = Dict{Any,Any}()
+    function record!(node)
+        if node isa Expr
+            node.head === :quote || foreach(record!, node.args)
+            return
+        end
+        value = node isa QuoteNode ? node.value : node
+        plain(value) && return
+        c = _ExecutionCopier()
+        copy = _execution_copy(c, value)
+        c.stateful || copy === value ||
+            (originals[RuntimeGeneratedFunctions.expr_to_id(copy)] = value)
+        nothing
+    end
+    record!(source)
+    isempty(originals) && return ast
+    original(value) = plain(value) ? value :
+        get(originals, RuntimeGeneratedFunctions.expr_to_id(value), value)
+    function walk(node)
+        if node isa QuoteNode
+            value = original(node.value)
+            return value === node.value ? node : QuoteNode(value)
+        end
+        node isa Expr || return original(node)
+        node.head === :quote && return node
+        Expr(node.head, Any[walk(arg) for arg in node.args]...)
+    end
+    walk(ast)
+end
+
 # A program generator evaluates each lowering in a module of its own (BRM's
 # `##RKEmittedModels#N`; RKPPL's `PPLGeneratedModels`, or while an image is
 # generated a scope module standing in for it), and hygiene qualifies every
