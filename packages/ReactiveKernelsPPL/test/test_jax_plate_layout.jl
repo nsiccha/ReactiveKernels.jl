@@ -88,4 +88,52 @@ end
     end
 end
 
+# One subject's walk (the cell of `jax_guarded_scan_rows`) as its own kernel.
+@kernel function jax_layout_subject(a::Float64, base::Vector{Float64}, kinds::Vector{Int},
+                                    visits::Vector{Int})
+    offsets = plate(base) do x
+        (a * x, 2a * x)
+    end
+    path = scan(kinds, visits, Ref(offsets); init = 0.5) do carry, kind, j, table
+        moved = 0.75 * carry + a
+        next = kind == 3 ? moved + table[j][1] : moved
+        (next, next)
+    end
+    s = sum(path)
+    return s
+end
+
+@testset "A plate over subjects keeps a called kernel's selectable subject walk" begin
+    # The generated program declares its tables by their interface
+    # (`AbstractVector{Vector{Int}}`); the plate over their positions still
+    # walks each subject's events on the prepared schedule.
+    model = @rkppl begin
+        a ~ Normal(0, 1)
+        @plate for i in eachindex(types)
+            mu = jax_layout_subject(a, bases[i], types[i], orders[i])
+            y[i] ~ Normal(mu, 1)
+        end
+    end
+    plan = model(; bases = [[-1.0, 0.5], [2.0], Float64[]],
+                   types = [[3, 2, 3], [3], Int[]],
+                   orders = [[1, -1, 1], [1], Int[]]) | (; y = [0.25, -0.5, 0.1])
+    built = build_kernel(plan)
+    src = jax_source(built, plan; plate_layout = :padded)
+    @test occursin(" = _rk_subject_scan(", src.text)
+    @test occursin("def prepare_plate_layout(prepared: PreparedData, *, subject_walk: str = \"events\")",
+                   src.text)
+    if rk_jax_available()
+        query = prepare_query(built, plan, :sampler)
+        u = [0.35]
+        inputs = (u, jax_raw_data(plan, src)...)
+        for walk in ("padded", "events")
+            result = withenv("RK_JAX_SUBJECT_WALK" => walk) do
+                rk_jax_evaluate(src, "log_density", inputs; grad = :joint, prepare = :arguments)
+            end
+            @test result.joint_value ≈ query(u) rtol = 1e-11
+            @test result.grad ≈ rk_fd_gradient(query, u) rtol = 1e-6
+        end
+    end
+end
+
 end # module
