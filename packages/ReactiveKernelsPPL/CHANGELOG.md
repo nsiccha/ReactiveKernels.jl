@@ -16,6 +16,24 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.1.307
+
+`jax_source(built, plan)` takes a data-only value the program computes with
+a helper neither `prepare_data` nor the functions translate as an input of
+`prepare_data`, named in `UNTRANSLATED`, also when nothing has run on the
+binding before. Binding leaves such a value to a query's preparation when a
+parameter-dependent call reads it, as BRM's program for
+`calibration = constant(opaque_scale(x))` does: `calibration` feeds the design
+`X_mu`, which `pop_mu ~ brm_population_effects(X_mu, …)` reads. Before,
+`jax_source` on a fresh binding raised `JAXEmissionError: … The recipe reads
+data alone, and prepare_data does not compute it on the host either`, and
+the same call after `prepare_query` or `frozen_values` on that binding
+emitted the module. Now `jax_source` evaluates each data-only definition the
+program computes that the binding does not hold yet, from the binding's data
+as `frozen_values` does, and the binding keeps the value: the module is the
+same whichever queries ran on the binding before. A definition that fails to
+evaluate raises `ContractValidationError`, naming it.
+
 ## 0.1.306
 
 `jax_source(built, plan; structure = true)` adds the model's structure

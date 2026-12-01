@@ -212,6 +212,10 @@ function _jax_module_of(built, plan; values, doc, float_type, plate_layout = not
     chart === nothing || (constants = merge(constants, (CELLS = [
         (name = String(c.name), target = c.target, level = c.level) for c in chart.cells],)))
     readout === nothing || (constants = merge(constants, (STRUCTURE = readout.constant,)))
+    # The binding's values of the data-only definitions the program computes,
+    # so the definitions below and the values typing them are this binding's,
+    # whichever queries ran on it before.
+    _hold_data_definitions!(plan, spec, keys(data))
     definitions = _jax_data_definitions(plan, keys(data))
     # The authored value behind a bound copy only the program reads
     # (`_rkppl_value_r => :r`): the caller passes it, and `jax_source` types
@@ -608,6 +612,41 @@ def parameters(prepared: dict) -> dict:
          ReactiveKernels.JAXFunction("dimension", ["prepared" => Dict], ["dimension" => Int]);
          ReactiveKernels.JAXFunction("parameters", ["prepared" => Dict], ["parameters" => Dict])],
         src.prepared)
+end
+
+# Each data-only definition the program `spec` computes that the binding does
+# not hold yet, evaluated from the binding's data as `frozen_values` evaluates
+# it; the binding then holds its value. `bind_data` leaves a definition a
+# parameter-dependent call reads to a query's preparation
+# (`_preparation_data_names`; BRM's `calibration = opaque(x_fit)` read through
+# `X_mu` by `pop_mu ~ brm_population_effects(X_mu, …)`), so without this it was
+# one of `jax_source`'s definitions after a query but not before one: a recipe
+# of it neither side translates then raised instead of becoming a
+# `prepare_data` input (snag jax-source-raise-32cad379). A definition reading
+# an input this binding leaves absent (a rebinding's frozen fit data) has no
+# value here.
+function _hold_data_definitions!(plan::StructuralPlan, spec, names)
+    plan.data_values === nothing && return nothing
+    exprs, vector_defs = _definition_exprs(plan)
+    known = _all_name_set(plan)
+    absent = _absent_definition_sources(plan, plan.columns;
+        supplied = keys(plan.frozen.values))
+    pending = Symbol[nm for nm in sort!(collect(keys(exprs)))
+        if _symbol_haskey(spec.ports, nm) && !(nm in names) && !haskey(absent, nm) &&
+            !_is_bound_value_call(exprs[nm]) && !_holds_bound_value(plan, plan.columns, nm) &&
+            _reads_data_only(plan, nm, known, Set{Symbol}())]
+    isempty(pending) && return nothing
+    lookup = _definition_lookup(plan, plan.columns, exprs, vector_defs)
+    for nm in pending
+        try
+            lookup(nm)
+        catch e
+            e isa ContractValidationError && rethrow()
+            throw(ContractValidationError("[jax] data definition $nm failed to " *
+                "evaluate: " * sprint(showerror, e)))
+        end
+    end
+    return nothing
 end
 
 # The data-only definitions `bind_data` evaluated, as `prepare_data`
