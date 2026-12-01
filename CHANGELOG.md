@@ -16,6 +16,19 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.475
+
+A product whose right operand is written inline keeps a cell's locality: a
+column of `b = z * transpose(tau .* L)` read at a cell's rows computes `b` at
+those rows only, as `Lt = transpose(tau .* L); b = z * Lt` always did. The
+product reads its right operand whole, so the cell lowering outlines that
+operand into a value of its own, and the product's row form then knows its
+shape. Before, the inline operand left the product's shape unknown at rows:
+`b` was computed whole, and `locality = :error` refused the cell
+(`PartitionLocalityError`: "has a row form, but the value's full shape is not
+known at rows"). A model with the product in a `@plate` cell, such as BRM's
+correlated non-centred group effects, no longer has to name the factor.
+
 ## 0.1.474
 
 A cell or partition computes Base's undotted elementwise array arithmetic at
