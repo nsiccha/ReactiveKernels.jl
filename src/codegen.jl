@@ -2390,23 +2390,42 @@ function _clone_selected_checks!(graph::Graph, source::Plan, mapped, have)
     true
 end
 
+# Whether the declaration-only type of `value` (see `_compose_authored_plates`)
+# is a concrete type with at least one axis.
+_contract_axis_value(::Nothing, g::Graph, value::Value) = false
+function _contract_axis_value(value_types, g::Graph, value::Value)
+    T = get(value_types(), canon_id(g, value.id), Any)
+    T isa Type && isconcretetype(T) && _static_plate_axis_class(T) === :axis
+end
+
 # Compose selected scalar DAGs only at code generation. The public graph and
 # Plan retain every named array node, so another WANT/HAVE query can still
 # materialize it or cut the graph there. A whole-array/Ref use is a boundary,
 # as is any additional selected consumer; no source expression is rewritten.
-function _compose_authored_plates(g::Graph, producer::Recipe, consumer::Recipe)
+#
+# `value_types`, when given, returns the plan's declaration-only value types
+# (`_plate_contract_value_types`): what Julia infers for each value from the
+# enforced HAVE declarations and declared locals, never from metadata or
+# exemplars. Like a declaration it holds for every binding, so a batched
+# operand such as `1:length(weights)` with `weights::Vector{Float64}` proves
+# the producer's axis although the range itself declares nothing.
+function _compose_authored_plates(g::Graph, producer::Recipe, consumer::Recipe;
+                                  value_types = nothing)
     # With a zero-axis producer Julia returns its cell value directly. If that
     # value is a collection, the next broadcast reads its elements rather than
     # receiving the collection as one cell. Keep that binding boundary unless
-    # an enforced source declaration proves a nonzero producer axis or a
-    # numeric cell result. Metadata/exemplars alone do not constrain rebinding.
+    # an enforced source declaration, or a type inferred from enforced
+    # declarations alone, proves a nonzero producer axis, or a declaration
+    # proves a numeric cell result. Metadata/exemplars alone do not constrain
+    # rebinding.
     producer_atomic = _plate_atomic(producer.op)
     constrained_axis = any(enumerate(producer.inputs)) do (index, input)
         # Aliases share declarations enforced at their HAVE or bound boundary.
         # Metadata and exemplars alone still do not constrain rebinding.
-        !(index in producer_atomic) && any(
+        !(index in producer_atomic) && (any(
             declaration -> _static_plate_axis_class(declaration.type) === :axis,
-            _authored_boundary_declarations(g, input))
+            _authored_boundary_declarations(g, input)) ||
+            _contract_axis_value(value_types, g, input))
     end
     result_declaration = only(_plate_body(producer.op).plan.want).declaration
     numeric_cell = result_declaration !== nothing &&
@@ -2749,11 +2768,37 @@ end
 # each of them (`true`), left for the cell lowering when `_shared_cell_producer`
 # admits it (`false`), or copied only when its output is in the given set.
 function _fuse_authored_plate_chains(original::Plan; cells_only = false,
-                                     compose_shared::Union{Bool,Set{ValueId}} = false)
+                                     compose_shared::Union{Bool,Set{ValueId}} = false,
+                                     have_types = nothing)
     p = _drop_unread_plate_entries(original)
     recipes = Union{Nothing,Recipe}[p.recipes...]
     boundary = Set(canon_id(p.graph, v.id) for v in vcat(p.have, p.want))
     changed = p !== original
+    # Declaration-only value types of the selected plan, inferred on the first
+    # composition that needs them. Composition rewrites recipes but keeps every
+    # outer value and its type. `have_types` supplies the types of HAVE values
+    # that carry no declaration of their own (`_composed_cell_plan`).
+    contract_types = Ref{Any}(nothing)
+    function value_types()
+        contract_types[] === nothing &&
+            (contract_types[] = _plate_contract_value_types(p; have_types))
+        contract_types[]
+    end
+    # The checks that read each value, as an argument or as the call result
+    # they check. A composed plate's output is no longer computed, and a plan
+    # runs only the checks whose values it computes (`_plan_checks`), so an
+    # output composes only when each of its checks cannot fail.
+    checked = Dict{ValueId,Vector{InputCheck}}()
+    for c in p.checks
+        push!(get!(Vector{InputCheck}, checked, canon_id(p.graph, c.input)), c)
+        for a in c.args
+            a isa Value || continue
+            list = get!(Vector{InputCheck}, checked, canon_id(p.graph, a.id))
+            c in list || push!(list, c)
+        end
+    end
+    unchecked(cid) = all(c -> _check_proven(p.graph, c, value_types()),
+                         get(checked, cid, InputCheck[]))
     readers = _recipe_readers_if_plates(p.graph, recipes)
     function set_recipe!(index, recipe)
         old = recipes[index]
@@ -2770,6 +2815,7 @@ function _fuse_authored_plate_chains(original::Plan; cells_only = false,
         length(producer.outputs) == 1 || return nothing
         cid = canon_id(p.graph, only(producer.outputs).id)
         cid in boundary && return nothing
+        unchecked(cid) || return nothing
         consumers = _readers_of(readers, cid)
         all(>(index), consumers) || return nothing
         return cid, consumers
@@ -2788,7 +2834,8 @@ function _fuse_authored_plate_chains(original::Plan; cells_only = false,
             cid, consumers = found
             length(consumers) == 1 || continue
             cells_only && !(recipes[only(consumers)].op isa _AuthoredPlateCellLike) && continue
-            composed = _compose_plate_into(p.graph, recipes[index], recipes[only(consumers)], cid)
+            composed = _compose_plate_into(p.graph, recipes[index], recipes[only(consumers)], cid;
+                value_types)
             composed === nothing && continue
             set_recipe!(only(consumers), composed)
             set_recipe!(index, nothing)
@@ -2808,7 +2855,8 @@ function _fuse_authored_plate_chains(original::Plan; cells_only = false,
             compose = compose_shared isa Bool ? compose_shared : cid in compose_shared
             compose || !_shared_cell_producer(p.graph, recipes[index],
                 Recipe[recipes[c] for c in consumers]) || continue
-            composed = [_compose_plate_into(p.graph, recipes[index], recipes[c], cid)
+            composed = [_compose_plate_into(p.graph, recipes[index], recipes[c], cid;
+                                            value_types)
                 for c in consumers]
             any(isnothing, composed) && continue
             foreach(set_recipe!, consumers, composed)
@@ -2831,7 +2879,9 @@ _lowering_plan(p::Plan) = _fuse_authored_plate_chains(p)
 # Shared recipes of a cell that contains another plate. The native lowering
 # emits them once inside the outer plate's nonempty guard; their frontier is
 # passed to the residual cell without crossing the plate's evaluation boundary.
-function _nested_plate_invariants(inner::Plan, atomic, callvalues)
+# `proven` (`_cell_inputs_proven`) leaves out of the shared work the inputs
+# whose checks could fail.
+function _nested_plate_invariants(inner::Plan, atomic, callvalues; proven = nothing)
     ig = inner.graph
     loop(q) = q.op isa Union{_AuthoredPlateOp,_AuthoredScanOp,_AuthoredPlateCellOp}
     # The cells `_lower_authored_plate_loop_native!` lowers whole (`nested`);
@@ -2839,6 +2889,7 @@ function _nested_plate_invariants(inner::Plan, atomic, callvalues)
     any(q -> q.op isa _AuthoredPlateOp, inner.recipes) || return nothing
     shared = Set{ValueId}()
     for (position, input) in enumerate(inner.have)
+        proven === nothing || proven[position] || continue
         (position in atomic || valtype(callvalues[position]) <: Number) &&
             push!(shared, canon_id(ig, input.id))
     end
@@ -2870,7 +2921,8 @@ end
 # `producer` (an authored plate with output `cid`) composed into `consumer`, an
 # authored plate or one cell of one, or `nothing` when the consumer reads that
 # output other than per cell.
-function _compose_plate_into(g::Graph, producer::Recipe, consumer::Recipe, cid)
+function _compose_plate_into(g::Graph, producer::Recipe, consumer::Recipe, cid;
+                             value_types = nothing)
     # A plate cell composes its producer as its plate does; its first input is
     # the cell index, which the producer never is.
     cell = consumer.op isa _AuthoredPlateCellLike
@@ -2881,7 +2933,7 @@ function _compose_plate_into(g::Graph, producer::Recipe, consumer::Recipe, cid)
     atomic = _plate_atomic(plate.op)
     any(position -> position in atomic && canon_id(g, plate.inputs[position].id) == cid,
         eachindex(plate.inputs)) && return nothing
-    composed = _compose_authored_plates(g, producer, plate)
+    composed = _compose_authored_plates(g, producer, plate; value_types)
     composed === nothing && return nothing
     cell || return composed
     Recipe(composed.id, (first(consumer.inputs), composed.inputs...), composed.outputs,
@@ -3895,9 +3947,20 @@ function _plate_contract_argument_type(T, atomic::Bool)
     atomic && return T
     T isa Type || return Any
     element = _plate_guard_argument_type(T)
+    element === Any && (element = _plate_contract_range_element(T))
     element === Any && return Any
     _promote_op(Base.broadcastable, T) === T ? element : Any
 end
+
+# Base's integer-indexed ranges are covered explicitly by static evidence: a
+# cell reads one element of the range's element type, read from the type's
+# parameter rather than an eltype method, and the plate allocates an Array
+# (`_plate_array_type`), as for `plate(1:length(weights))`.
+_plate_contract_range_element(::Type) = Any
+_plate_contract_range_element(::Type{UnitRange{T}}) where {T} = _plate_range_element(T)
+_plate_contract_range_element(::Type{Base.OneTo{T}}) where {T} = _plate_range_element(T)
+_plate_contract_range_element(::Type{StepRange{T,S}}) where {T,S} = _plate_range_element(T)
+_plate_range_element(T) = _plate_guard_primitive(T) ? T : Any
 
 # Type evidence for omitting a type-only check, distinct from optimization
 # metadata. HAVE declarations are checked by the enclosing plan; supplied
@@ -3940,7 +4003,8 @@ function _plate_contract_output_type(op::_AuthoredPlateOp, inputs)
     all(_concrete_value_type, inputs) || return Any
     atomic = typeof(op).parameters[2]
     all(enumerate(inputs)) do (i, T)
-        i in atomic || (T <: Union{Number,Array,Base.RefValue,Tuple} &&
+        i in atomic || ((T <: Union{Number,Array,Base.RefValue,Tuple} ||
+                         _plate_contract_range_element(T) !== Any) &&
             _promote_op(Base.broadcastable, T) === T)
     end || return Any
     celltypes = Any[_plate_contract_argument_type(T, i in atomic)
@@ -4012,14 +4076,22 @@ function _plate_guards_proven(inner::Plan, argument_types)
     g = inner.graph
     actual = Dict(canon_id(g, v.id) => T for (v, T) in zip(inner.have, argument_types))
     types = _plate_contract_value_types(inner; have_types = actual)
-    all(inner.checks) do check
-        required = _plate_check_signature(check.f)
-        length(required) == length(check.args) && all(zip(check.args, required)) do (a, D)
-            T = a isa Value ? get(types, canon_id(g, a.id), Any) : typeof(a)
-            T isa Type && T !== Union{} && isconcretetype(T) && T <: D
-        end
+    all(check -> _check_proven(g, check, types), inner.checks)
+end
+
+# Whether an authored `check` cannot fail for values of `types` (value types
+# from `_plate_contract_value_types`): every argument's type is concrete and
+# within the checked signature. Such a check has no effect.
+function _check_proven(g::Graph, check::InputCheck, types)
+    _authored_check(check.f) || return false
+    required = _plate_check_signature(check.f)
+    length(required) == length(check.args) || return false
+    all(zip(check.args, required)) do (a, D)
+        T = a isa Value ? get(types, canon_id(g, a.id), Any) : typeof(a)
+        _check_type_proven(T, D)
     end
 end
+_check_type_proven(T, D) = T isa Type && T !== Union{} && isconcretetype(T) && T <: D
 
 # Actual type queries select the fast loop; the original checked loop handles
 # all other types, including an empty domain whose checks must never run.
@@ -4412,8 +4484,9 @@ end
 # composed values fresh identities (`_compose_authored_plates`). One preparation
 # can lower a cell more than once, so within a preparation (`_sharing_cell_plans`) every
 # lowering of a cell reuses one plan: they name the same values and compose once.
-# The plan depends only on the cell kernel, the atomic positions and which call
-# values are scalars.
+# The plan depends only on the cell kernel, the atomic positions, which call
+# values are scalars and the enclosing plan's type evidence for the values the
+# cell receives (`_composed_cell_plan`).
 const _SHARED_CELL_PLANS = :ReactiveKernels_shared_cell_plans
 
 _sharing_cell_plans(f) = haskey(task_local_storage(), _SHARED_CELL_PLANS) ? f() :
@@ -4422,23 +4495,73 @@ _sharing_cell_plans(f) = haskey(task_local_storage(), _SHARED_CELL_PLANS) ? f() 
 # Looked up and stored explicitly: a `get!` closure capturing the cell's
 # kernel would compile once per cell type (todo 181xtys).
 Base.@nospecializeinfer function _nested_cell_plan(@nospecialize(kernel), @nospecialize(atomic),
-                                                   @nospecialize(callvalues))
+                                                   @nospecialize(callvalues),
+                                                   @nospecialize(arguments))
     inner = getfield(kernel, :plan)::Plan
+    evidence = arguments !== nothing && length(arguments) == length(inner.have) ?
+        Tuple(arguments) : nothing
     shared = get(task_local_storage(), _SHARED_CELL_PLANS, nothing)
-    shared === nothing && return _composed_cell_plan(inner, atomic, callvalues)
+    shared === nothing && return _composed_cell_plan(inner, atomic, callvalues, evidence)
     scalar_calls = Tuple(valtype(v) <: Number for v in callvalues)
-    key = (kernel, atomic, scalar_calls)
+    key = (kernel, atomic, scalar_calls, evidence)
     cached = get(shared, key, nothing)
     cached === nothing || return cached
-    shared[key] = _composed_cell_plan(inner, atomic, callvalues)
+    shared[key] = _composed_cell_plan(inner, atomic, callvalues, evidence)
 end
+# `evidence`: the enclosing plan's declaration-only types of the values the
+# cell receives (`_plate_contract_argument_type`), or `nothing`.
+# Checks keep their effect in a composed cell. Shared work moves out of the
+# cell only when it reads inputs whose checks accept that evidence
+# (`_cell_inputs_proven`), so it never runs on a value a check would refuse,
+# and a move that would leave a check out of the residual cell (a call whose
+# result the move computes) is not made. Composition keeps every check it
+# cannot prove (`_fuse_authored_plate_chains`). The evidence, and the types it
+# infers for the moved values, which carry no declarations, type the cell's
+# inputs for composition.
 Base.@nospecializeinfer function _composed_cell_plan(inner::Plan, @nospecialize(atomic),
-                                                     @nospecialize(callvalues))
-    isempty(inner.checks) || return (nothing, inner)
-    hoisted = _nested_plate_invariants(inner, atomic, callvalues)
-    scalar = hoisted === nothing ? inner : _partial_subplan(inner,
-        vcat(inner.have, hoisted.frontier), inner.want, hoisted.residual)
-    (hoisted, _fuse_authored_plate_chains(scalar))
+                                                     @nospecialize(callvalues),
+                                                     @nospecialize(evidence))
+    g = inner.graph
+    have_types = Dict{ValueId,Any}()
+    if evidence !== nothing
+        for (v, T) in zip(inner.have, evidence)
+            _concrete_value_type(T) && (have_types[canon_id(g, v.id)] = T)
+        end
+    end
+    proven = _cell_inputs_proven(inner, evidence)
+    hoisted = _nested_plate_invariants(inner, atomic, callvalues; proven)
+    hoisted === nothing && return (nothing, _fuse_authored_plate_chains(inner; have_types))
+    scalar = _partial_subplan(inner, vcat(inner.have, hoisted.frontier), inner.want,
+                              hoisted.residual)
+    isempty(inner.checks) || all(c -> c in scalar.checks, inner.checks) ||
+        return (nothing, _fuse_authored_plate_chains(inner; have_types))
+    types = _plate_contract_value_types(inner; have_types)
+    for v in hoisted.frontier
+        have_types[canon_id(g, v.id)] = get(types, canon_id(g, v.id), Any)
+    end
+    (hoisted, _fuse_authored_plate_chains(scalar; have_types))
+end
+
+# Per input of cell plan `inner`, whether each check reading it accepts the
+# enclosing plan's evidence for it (`arguments`, declaration-only types of the
+# values the cell receives); `nothing` for a cell without checks.
+Base.@nospecializeinfer function _cell_inputs_proven(inner::Plan, @nospecialize(arguments))
+    isempty(inner.checks) && return nothing
+    g = inner.graph
+    known = arguments !== nothing && length(arguments) == length(inner.have)
+    Tuple(map(enumerate(inner.have)) do (position, input)
+        cid = canon_id(g, input.id)
+        all(inner.checks) do check
+            any(a -> a isa Value && canon_id(g, a.id) == cid, check.args) || return true
+            known && _authored_check(check.f) || return false
+            required = _plate_check_signature(check.f)
+            length(required) == length(check.args) || return false
+            all(zip(check.args, required)) do (a, D)
+                !(a isa Value && canon_id(g, a.id) == cid) ||
+                    _check_type_proven(arguments[position], D)
+            end
+        end
+    end)
 end
 
 # A cell containing another plate is lowered by the same graph compiler as a
@@ -4457,8 +4580,9 @@ end
 # result releases them (`_lane_tables_release!`).
 Base.@nospecializeinfer function _plate_nested_native!(
         runtime_ops, runtime_recipes, @nospecialize(kernel), @nospecialize(input_types),
-        @nospecialize(atomic), @nospecialize(callvalues); result_slot::Bool = false)
-    hoisted, scalar = _nested_cell_plan(kernel, atomic, callvalues)
+        @nospecialize(atomic), @nospecialize(callvalues); result_slot::Bool = false,
+        arguments = nothing)
+    hoisted, scalar = _nested_cell_plan(kernel, atomic, callvalues, arguments)
     types = _plate_body_types!(runtime_ops, runtime_recipes, kernel, input_types)
     inner = getfield(kernel, :plan)::Plan
     hint_ids = _declaration_order(inner, keys(types))
@@ -4872,7 +4996,7 @@ Base.@nospecializeinfer function _plate_cell_types!(
               any(r -> r.op isa _AuthoredPlateOp, inner.recipes)) ?
         _plate_nested_native!(runtime_ops, runtime_recipes, inner_kernel,
             Any[plate_type_exprs[canon_id(inner.graph, v.id)] for v in inner.have],
-            atomic, callvalues; result_slot) :
+            atomic, callvalues; result_slot, arguments) :
         nothing
     runtime_guard = nested !== nothing && !isempty(inner.checks) &&
         _plate_guards_ordered(inner) && !_owns_array_regions(inner) &&

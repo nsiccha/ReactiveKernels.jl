@@ -16,6 +16,32 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.470
+
+A plate whose whole output is passed to a declared `@kernel` argument keeps
+that argument's check. Composing the plate into the callee's plate used to
+drop the check, so a call such as `f(plate(xs) do x; 2x end)` with
+`f(scores::Vector{Int})` returned a value for `xs::Vector{Float64}` where it
+now throws `MethodError`, as it does without composition. The plate still
+composes when the types its inputs' declarations infer prove the check passes.
+
+Those inferred types also prove a producer plate's axis when the batched
+operand has no declaration of its own, as `1:length(weights)` with
+`weights::Vector{Float64}` (0.1.442 required a declaration on the operand
+itself). Base's `UnitRange`, `Base.OneTo` and `StepRange` operands of a
+primitive element type count as such evidence. A whole-event mixture law
+(`bernoulli_product_mixture_logdensity` and its binomial and logit forms)
+streams its component scores into `logsumexp` again instead of filling a
+vector per event.
+
+A plate cell that contains another plate and makes a declared call again
+computes its shared work, such as the weights' logs of a mixture over events,
+once before the cell loop rather than once per cell (0.1.442 had stopped this
+for every cell with a check). Work moves out of the loop only when the
+enclosing kernel's declarations prove the checks on the values it reads;
+otherwise it stays in the cell, after the checks, and an argument a check
+refuses still throws `MethodError` first.
+
 ## 0.1.469
 
 `cpp_source` emits a law endpoint with lazy arms, such as a location-scale
