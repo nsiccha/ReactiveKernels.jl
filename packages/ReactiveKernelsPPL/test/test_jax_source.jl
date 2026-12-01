@@ -1619,7 +1619,12 @@ end
         @test r.grad ≈ rk_fd_gradient(query, [1.0]) rtol = 1e-6
         r = rk_jax_evaluate(src, "log_density", ([800.0], jax_raw_data(plan, src)...);
                             grad = true, prepare = true)
-        @test_broken r.value ≈ query([800.0]) rtol = 1e-12
+        # Where `exp(a)` overflows, native reading `a` for `log(s)` stays
+        # finite. Since RKPPL 0.1.289 the law sits in a guarded plate cell and
+        # native is -Inf too, so comparing the two passed vacuously (todo
+        # 0y7sma9): each side's finiteness is the assertion.
+        @test_broken isfinite(query([800.0]))
+        @test_broken isfinite(r.value)
     end
 end
 

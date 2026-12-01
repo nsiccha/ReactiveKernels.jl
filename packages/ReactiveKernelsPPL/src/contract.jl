@@ -7949,13 +7949,33 @@ function _plate_column_reads(ex)
     for st in body
         st isa LineNumberNode && continue
         if Meta.isexpr(st, :(=), 2) && st.args[1] isa Symbol
-            union!(reads, setdiff(_expr_value_symbols(st.args[2]), cell))
+            union!(reads, setdiff(_cell_statement_reads(st.args[2]), cell))
             push!(cell, st.args[1])
         else
-            union!(reads, setdiff(_expr_value_symbols(st), cell))
+            union!(reads, setdiff(_cell_statement_reads(st), cell))
         end
     end
     return reads
+end
+
+# The names a cell statement reads. A block a call takes in it (a `@scan`'s
+# step, `scan(…) do a_prev, k …`) binds its own formals and names: through it
+# the cell reads its call's arguments and its body's free names, as a plate
+# column's cell does.
+function _cell_statement_reads(st)
+    blocks = Expr[]
+    reads = _expr_value_symbols(_strip_do_blocks!(blocks, st))
+    foreach(b -> union!(reads, _plate_column_reads(b)), blocks)
+    reads
+end
+_strip_do_blocks!(blocks, ex) = ex
+function _strip_do_blocks!(blocks, ex::Expr)
+    if Meta.isexpr(ex, :do, 2) && Meta.isexpr(ex.args[1], :call) &&
+            Meta.isexpr(ex.args[2], :->) && !_is_plate_column_expr(ex)
+        push!(blocks, ex)
+        return nothing
+    end
+    Expr(ex.head, Any[_strip_do_blocks!(blocks, a) for a in ex.args]...)
 end
 
 # One lane value of a plate input at cell `k`: a `Ref` is shared by every cell.
@@ -7983,8 +8003,9 @@ function _eval_plate_cell(ex, cell, read, label)
     return _eval_value_expr(ex, read, label)
 end
 
-_contains_plate_column(ex) = ex isa Expr &&
-    (_is_plate_column_expr(ex) || any(_contains_plate_column, ex.args))
+# A block a call takes (a nested plate's cell, a `@scan`'s step): the
+# interpreter below evaluates no `do` block.
+_contains_do_block(ex) = ex isa Expr && (ex.head === :do || any(_contains_do_block, ex.args))
 
 _contains_endpoint_call(ex) = ex isa Expr &&
     (_constructed_endpoint_call(ex) || any(_contains_endpoint_call, ex.args))
@@ -8006,8 +8027,9 @@ function _eval_plate_column(ex, lookup, label)
     # below cannot infer the element type of an empty cell from its AST.
     # A cell that calls a constructed law's endpoint (`normal(0.0, 1.0).logpdf(x)`,
     # an observed scan's entry density whose law has only written numbers)
-    # is a kernel graph value, which the interpreter does not evaluate either.
-    if _contains_plate_column(ex.args[2]) || _contains_endpoint_call(ex.args[2])
+    # is a kernel graph value, which the interpreter does not evaluate either,
+    # and so is a cell holding a data-only `@scan` (`a[t] = 0.5a[t - 1] + x[t, j]`).
+    if _contains_do_block(ex.args[2]) || _contains_endpoint_call(ex.args[2])
         names = sort!(collect(_plate_column_reads(ex)))
         spec = _plate_column_kernel(ex, names)
         return Base.invokelatest(spec, map(lookup, names)...)
