@@ -4249,6 +4249,28 @@ function _plate_guards_ordered(inner::Plan)
     true
 end
 
+# Whether lowering a cell can meet an authored check: one of the cell's own
+# plan, or one of a branch arm's graph, which a decision on that branch
+# splices into the cell with its checks (`_plate_branch_arm_recipes!`). An
+# arm cut at cached values is its selected plan; any other arm is asked for
+# the checks its graph declares, without planning it.
+function _plate_checks_authored(p::Plan)
+    isempty(p.checks) || return true
+    any(q -> _plate_branch_operation(q.op) && _plate_branch_checks(getfield(q.op, :f)),
+        p.recipes)
+end
+Base.@nospecializeinfer function _plate_branch_checks(@nospecialize(arm))
+    arm isa _KernelBranch || return false
+    for field in (:then_spec, :else_spec)
+        spec = getfield(arm, field)
+        spec === nothing && continue
+        (spec isa Plan ? _plate_checks_authored(spec) :
+         !isempty(kernel_graph(spec).checks)) && return true
+    end
+    _plate_branch_checks(getfield(arm, :then_arm)) ||
+        _plate_branch_checks(getfield(arm, :else_arm))
+end
+
 function _plate_guards_proven(inner::Plan, argument_types)
     isempty(inner.checks) && return true
     argument_types === nothing && return false
@@ -7375,7 +7397,7 @@ function _lower_with_ops_collecting(p::Plan;
         if inline_embedded && r.op isa _AuthoredPlateOp
             callvalues = r.inputs
             contract_types = nothing
-            if !isempty(r.op.kernel.plan.checks)
+            if _plate_checks_authored(r.op.kernel.plan)
                 contract_value_types === nothing && (contract_value_types =
                     _plate_contract_value_types(p; have_types = contract_have_types))
                 contract_types = Any[get(contract_value_types, canon_id(g, v.id), Any)
