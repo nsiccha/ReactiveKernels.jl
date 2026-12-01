@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.1.22
+
+- The gamma log tails beyond the probability range (`gamma`, `chi` and
+  `inverse_gamma` `logcdf` and `logccdf`) call ReactiveKernels' derivative
+  rules for the lower series and the upper continued fraction. Values are
+  unchanged to the bit; their derivatives come from the rule's own pass, which
+  is faster under Enzyme reverse and exact to rounding at integer shapes.
+  Requires ReactiveKernels 0.1.465.
+
 ## 0.1.21
 
 - The lower series and upper continued fraction behind the gamma log tails

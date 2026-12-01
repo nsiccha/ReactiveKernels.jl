@@ -16,6 +16,29 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.465
+
+The two loops behind the incomplete gamma function are derivative rules:
+`_rk_gamma_log_lower` (log P(a, z) by the series, for `z < a + 1`) and
+`_rk_gamma_log_upper` (log Q(a, z) by the continued fraction, from there on),
+each over the shape, the argument and the log-gamma normalization. A rule
+returns its partials from the same pass as its value: the shape partial is
+carried through the loop, and the partial in the argument is the gamma density
+in closed form. Values are unchanged to the bit; the value cut is the loop that
+was there.
+
+Native Enzyme reverse through a rule takes 49 to 238 ns where differentiating
+the loop took 507 to 1974 ns, and its shape partial is within 1e-14 of a
+60-digit reference at integer shapes too, where reverse through the continued
+fraction reached 6e-8. `jax_source` generates its `custom_jvp` adapter from
+the same graph. `cpp_source` still emits a rule's value loop, which Enzyme
+differentiates as before; the joint pass it will call once it generates rule
+adapters takes 34 to 239 ns as emitted C++, against 133 to 1064 ns for static
+Enzyme's reverse over the loop.
+
+The C++ translation of `SpecialFunctions.gamma_inc` calls the two rules, with
+unchanged results.
+
 ## 0.1.464
 
 A kernel renamed with `ReactiveKernels.rename` has the recipes of the kernel

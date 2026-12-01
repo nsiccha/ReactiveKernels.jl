@@ -33,10 +33,10 @@ ReactiveKernels.@_record_source function ReactiveKernels._gamma_inc_pair(a, z)
         lower = zero(z)
         upper = one(z)
     elseif z < a + 1
-        lower = exp(ReactiveKernels._gamma_log_lower_series(a, z, SpecialFunctions.loggamma(a)))
+        lower = exp(ReactiveKernels._rk_gamma_log_lower(a, z, SpecialFunctions.loggamma(a)))
         upper = 1 - lower
     else
-        upper = exp(ReactiveKernels._gamma_log_upper_cf(a, z, SpecialFunctions.loggamma(a)))
+        upper = exp(ReactiveKernels._rk_gamma_log_upper(a, z, SpecialFunctions.loggamma(a)))
         lower = 1 - upper
     end
     return lower, upper

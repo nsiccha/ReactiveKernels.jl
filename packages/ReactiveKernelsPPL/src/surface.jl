@@ -529,8 +529,8 @@ path must exist, and a pin must name a statement. `merge(submodel, …)`
 derives a reusable variant, including replacements and pins in nested calls.
 Partial array writes, duplicate matches, and unknown pins fail explicitly;
 an indexed assignment (`c[1] = 2`) writes an element and never declares one.
-Joint responses match their whole vector left-hand side; pins must supply
-every member. Members cannot be rewritten separately;
+Joint responses match their complete rows of outcome columns; pins must
+supply every member. Members cannot be rewritten separately;
 `@plate` / `@scan` cells are invisible to the top-level matcher, so an
 appended block or statement that binds a name the other already binds fails
 at lowering through the single-assignment gate, as in a hand-written model.
@@ -545,6 +545,7 @@ function Base.merge(m::RKPPLModel, override::Expr)
         _is_block_macro(raw) && (push!(out, raw); continue)
         idx, dups, blocked = _merge_base_index(out)
         st = _merge_unwrap_override(raw)
+        (_is_sample(st) || _is_broadcast_sample(st)) && _refuse_vector_target(st)
         members = _joint_statement_members(st)::Union{Nothing,Vector{Symbol}}
         if members !== nothing
             matches = findall(out) do a
@@ -667,7 +668,7 @@ function _merge_base_index(args)
         if members !== nothing
             union!(blocked, members)
         elseif _is_sample(st) || _is_broadcast_sample(st)
-            _merge_index_lhs!(idx, dups, blocked, st.args[2], i)
+            _merge_index_lhs!(idx, dups, st.args[2], i)
         elseif st.head === :(=) && length(st.args) == 2 &&
                 st.args[1] isa Symbol
             _merge_claim!(idx, dups, st.args[1], i)
@@ -677,36 +678,25 @@ function _merge_base_index(args)
 end
 
 # The outcome columns a joint statement observes together: the columns of
-# `eachrow(hcat(y1, y2))` under `MvNormalCholesky`, or the members of the
-# bracketed `[y1, y2]`. `nothing` for any other statement.
+# `eachrow(hcat(y1, y2))` under `MvNormalCholesky`. `nothing` for any other
+# statement.
 function _joint_statement_members(st::Expr)
-    (_is_sample(st) || _is_broadcast_sample(st)) || return nothing
+    _is_broadcast_sample(st) || return nothing
     lhs, rhs = st.args[2], st.args[3]
-    members = if Meta.isexpr(lhs, :vect)
-        lhs.args
-    elseif _is_broadcast_sample(st) && _is_row_columns(lhs) &&
-            _is_dotted_call(rhs) && rhs.args[1] === :MvNormalCholesky
-        lhs.args[2].args[2:end]
-    else
-        return nothing
-    end
+    _is_row_columns(lhs) && _is_dotted_call(rhs) &&
+        rhs.args[1] === :MvNormalCholesky || return nothing
+    members = lhs.args[2].args[2:end]
     return all(a -> a isa Symbol, members) ? Vector{Symbol}(members) : nothing
 end
 
 _merge_claim!(idx::Dict{Symbol,Int}, dups::Set{Symbol}, nm::Symbol, i::Int) =
     haskey(idx, nm) ? push!(dups, nm) : (idx[nm] = i)
 
-function _merge_index_lhs!(idx, dups, blocked, lhs, i::Int)
+function _merge_index_lhs!(idx, dups, lhs, i::Int)
     lhs isa Symbol && return _merge_claim!(idx, dups, lhs, i)
     lhs isa Expr || return nothing
     stem = _merge_stem(lhs)
-    if stem isa Symbol
-        _merge_claim!(idx, dups, stem, i)
-    elseif lhs.head === :vect
-        for o in lhs.args
-            o isa Symbol && push!(blocked, o)
-        end
-    end
+    stem isa Symbol && _merge_claim!(idx, dups, stem, i)
     return nothing
 end
 
@@ -945,16 +935,14 @@ end
 # it lowers reading the observed name as data, and `bind_data` leaves that
 # value absent. Two spellings omit a value: a name `conditioned` names that
 # the data do not supply, and, in a model call, a response statement over a
-# name nothing supplies (`y .~ D.(…)`, `[y1, y2] ~ D(…)`). A declaration
-# conditioned without its value keeps its parameter reading; its observed
-# value is absent instead.
+# name nothing supplies (`y .~ D.(…)`, `eachrow(hcat(y1, y2)) .~ D.(…)`). A
+# declaration conditioned without its value keeps its parameter reading; its
+# observed value is absent instead.
 function _sampling_stems!(out::Set{Symbol}, ex)
     ex isa Expr || return out
     if _is_sample(ex) || _is_broadcast_sample(ex)
         lhs = _stmt_lhs(ex)
-        if Meta.isexpr(lhs, :vect)
-            foreach(a -> a isa Symbol && push!(out, a), lhs.args)
-        elseif _is_slice_iterator(lhs)
+        if _is_slice_iterator(lhs)
             _sampled_lhs_names!(out, lhs)
         else
             stem = _merge_stem(lhs)
@@ -996,8 +984,6 @@ function _unsupplied_responses(ast, data)
         elseif _is_broadcast_sample(st) && _is_slice_iterator(lhs) &&
                 !Meta.isexpr(lhs.args[2], :ref)
             _sampled_lhs_names!(out, lhs)
-        elseif _is_sample(st) && Meta.isexpr(lhs, :vect) && all(a -> a isa Symbol, lhs.args)
-            union!(out, lhs.args)
         end
     end
     return setdiff(out, data, _top_level_definitions(ast))
@@ -1067,7 +1053,7 @@ function _lhs_base_names!(out::Set{Symbol}, lhs)
         push!(out, lhs)
     elseif lhs isa Expr && lhs.head === :ref && !isempty(lhs.args)
         _lhs_base_names!(out, lhs.args[1])
-    elseif lhs isa Expr && lhs.head in (:vect, :tuple)
+    elseif lhs isa Expr && lhs.head === :tuple
         foreach(a -> _lhs_base_names!(out, a), lhs.args)
     end
     return out
@@ -1919,8 +1905,8 @@ function _plan_rkppl(ast, nested_broadcasts::Set{Symbol}, input_data::Set{Symbol
     # Joint correlated-outcomes responses lower after the broadcast
     # responses (same predictor interning/coefficient recording, before
     # coefficient priors resolve).
-    for (j, rows) in joints
-        rows && _check_joint_mean_columns(j, ctx)
+    for j in joints
+        _check_joint_mean_columns(j, ctx)
         push!(responses,
             _lower_joint_response(j, ctx, predictors, pred_idx,
                 coefuse))
@@ -3861,8 +3847,7 @@ function _observation_call_definitions(ast::Expr, data::Set{Symbol},
         end
         st isa Expr && (_is_sample(st) || _is_broadcast_sample(st)) &&
             _refuse_malformed_joint_rows(st, data, defined)
-        if st isa Expr && (_is_sample(st) || _is_broadcast_sample(st)) &&
-                !Meta.isexpr(st.args[2], :vect)
+        if st isa Expr && (_is_sample(st) || _is_broadcast_sample(st))
             observed = _sampled_lhs_names!(Set{Symbol}(), st.args[2])
             if any(in(data), observed) || st.args[2] isa Symbol && _symbol_in(st.args[2], conditioned) ||
                     any(n -> haskey(definitions, n) &&
@@ -4303,8 +4288,7 @@ function _partition_statements(ast::Expr, data::Set{Symbol};
     factors = SampleStmt[]
     det = Pair{Symbol,Any}[]
     scans = ScanSpec[]
-    # Each joint response with whether it is written as rows of columns.
-    joints = Pair{JointSampleStmt,Bool}[]
+    joints = JointSampleStmt[]
     level_bindings = Dict{Symbol,Tuple{Symbol,Any}}()
     seen = Set{Symbol}()
     seelines = Dict{Symbol,Int}()
@@ -4420,22 +4404,10 @@ function _partition_statements(ast::Expr, data::Set{Symbol};
                 for o in j.outcomes
                     _claim!(seen, seelines, o, line)
                 end
-                push!(joints, j => true)
+                push!(joints, j)
                 continue
             end
-            # A vector LHS is the bracketed compatibility form of the same
-            # response (plain `~` only).
-            if st.args[2] isa Expr && st.args[2].head === :vect
-                bc && _sfail("joint responses use `~`, not `.~` " *
-                             "(`[y1, y2] ~ MvNormalCholesky([mu1, mu2], L)` " *
-                             "— row-grouped, never broadcast)")
-                j = _parse_joint_stmt(st, line, data)
-                for o in j.outcomes
-                    _claim!(seen, seelines, o, line)
-                end
-                push!(joints, j => false)
-                continue
-            end
+            _refuse_vector_target(st)
             _refuse_fused_glm_statement(st.args[2], st.args[3])
             counts = _multinomial_rows_lhs(st.args[2], bc, data)
             if counts !== nothing
@@ -7404,51 +7376,7 @@ function _array_axis(target::Symbol, a, data::Set{Symbol},
                   "selected), or `axes(M, d)` of a matrix `M`")
 end
 
-# Joint-response statement: `[y1, y2] ~ MvNormalCholesky([mu1, mu2], L)`
-# (SB's joint form). Outcomes are bare distinct data symbols; means are
-# one location expression per outcome; the factor names an explicitly
-# defined scale-vector times Cholesky-factor value. Width/linkage checks belong
-# to `_lower_joint_response` + contract validation.
-function _parse_joint_stmt(st::Expr, line::Int, data::Set{Symbol})
-    outs = st.args[2].args
-    isempty(outs) && _sfail("joint response `[]` is empty — name the " *
-                            "outcome data columns " *
-                            "(`[y1, y2] ~ MvNormalCholesky([mu1, mu2], L)`)")
-    for o in outs
-        o isa Symbol || _sfail("joint outcomes are bare data columns, " *
-                               "got $(repr(o))")
-        o in data || _sfail("joint outcome $o is not data (joint " *
-                            "responses observe data columns — $o is not " *
-                            "among the bound data names)")
-    end
-    length(unique(outs)) == length(outs) ||
-        _sfail("joint outcomes repeat a column " *
-               "($(join(outs, ", ")))")
-    rhs = st.args[3]
-    rhs isa Expr && rhs.head === :call && !isempty(rhs.args) &&
-        rhs.args[1] === :MvNormalCholesky ||
-        _sfail("a `[y1, y2]` response takes " *
-               "`MvNormalCholesky([mu1, mu2], L)`, got $(repr(rhs))")
-    args = _plain_args(rhs, "`MvNormalCholesky`")
-    length(args) == 2 || _sfail("`MvNormalCholesky` takes ([means], " *
-                                "factor) " *
-                                "(`[y1, y2] ~ MvNormalCholesky([mu1, mu2], L)`), " *
-                                "got $(length(args)) arguments")
-    means, factor = args
-    means isa Expr && means.head === :vect &&
-        length(means.args) == length(outs) ||
-        _sfail("joint response [$(join(outs, ", "))] has " *
-               "$(length(outs)) outcomes but $(repr(means)) means " *
-               "(one mean per outcome: `[mu1, mu2]`)")
-    factor isa Symbol || _sfail("joint factor $(repr(factor)) must name " *
-                                "an explicit factor value (`L = sd .* C` " *
-                                "over declared scale and LKJCholesky priors)")
-    _reject_target(rhs, Symbol(join(outs, "_")))
-    return JointSampleStmt(Vector{Symbol}(outs), Vector{Any}(means.args),
-        factor, line)
-end
-
-# The Julia spelling of the same joint response:
+# The joint response over correlated outcome columns:
 # `eachrow(hcat(y1, y2)) .~ MvNormalCholesky.(eachrow(hcat(mu1, mu2)), Ref(L))`.
 # Each row of the outcome columns is one draw, the matching row of the mean
 # columns is its mean, and `Ref(L)` shares the factor. It lowers as the
@@ -7458,6 +7386,30 @@ end
 # keeps the general density of `_vector_observation_rhs`.
 _is_row_columns(ex) = Meta.isexpr(ex, :call, 2) && ex.args[1] === :eachrow &&
     _is_hcat_def(ex.args[2]) && length(ex.args[2].args) > 1
+
+# RKPPL once read a vector of outcome columns under an undotted law,
+# `[y1, y2] ~ MvNormalCholesky([mu1, mu2], L)`, as one joint draw per row. In
+# Julia that left-hand side is a vector of two columns and `[mu1, mu2]` is a
+# vector of mean columns, which `MvNormalCholesky` does not accept. The
+# statement is refused: model code states the rows it draws (user direction
+# `julian-model-syntax`,
+# `Portfolio:vortest/decisions/2026-11-21T14-32-22-844-0jqnomb`).
+function _refuse_vector_target(st::Expr)
+    lhs, rhs = st.args[2], st.args[3]
+    Meta.isexpr(lhs, :vect) || return nothing
+    outcomes = lhs.args
+    former = _is_sample(st) && !isempty(outcomes) &&
+        Meta.isexpr(rhs, :call, 3) && rhs.args[1] === :MvNormalCholesky &&
+        Meta.isexpr(rhs.args[2], :vect) &&
+        length(rhs.args[2].args) == length(outcomes)
+    rows = former ? _joint_rows_expr(outcomes, rhs.args[2].args, rhs.args[3]) :
+        _joint_rows_expr((:y1, :y2), (:mu1, :mu2), :L)
+    _sfail("`$st`: a vector literal left of `~` is not a sampling target. " *
+        "Rows of outcome columns are one joint draw each, written `$rows`. " *
+        "`hcat` joins columns of one length, so a mean that is one number " *
+        "is written as a column, for example `fill(m, n)` with `n` the " *
+        "number of rows")
+end
 
 # The definitions and the factor declarations a program states, read from its
 # statements before they are partitioned.
@@ -7517,7 +7469,7 @@ function _joint_rows_parts(st, data::Set{Symbol},
         means = Vector{Any}(args[1].args[2].args[2:end]), factor = factor)
 end
 
-_joint_rows_expr(outcomes, means, factor::Symbol) = Expr(:call, :.~,
+_joint_rows_expr(outcomes, means, factor) = Expr(:call, :.~,
     :(eachrow(hcat($(outcomes...)))),
     Expr(:., :MvNormalCholesky, Expr(:tuple, :(eachrow(hcat($(means...)))),
         :(Ref($factor)))))
@@ -7556,8 +7508,7 @@ end
 
 # `hcat` joins columns of one length. The mean columns are therefore one
 # value per row each, or one number each: a single mean row, which
-# broadcasts over the outcome rows. Julia refuses a number beside a column,
-# where the bracketed form reads every mean as a location that broadcasts.
+# broadcasts over the outcome rows. Julia refuses a number beside a column.
 function _check_joint_mean_columns(j, ctx)
     column(m) = _obs_axis(m, ctx.data, ctx.detmap, ctx.detshape,
         Set{Symbol}(), ctx.shape_env)
@@ -7766,9 +7717,8 @@ SampleStmt(lhs::Symbol, rhs, broadcast::Bool) =
 
 """One joint response: K outcome columns, K mean expressions, and an
 explicitly defined factor value. It is written
-`eachrow(hcat(y1, y2)) .~ MvNormalCholesky.(eachrow(hcat(mu1, mu2)), Ref(L))`,
-or in the bracketed compatibility form
-`[y1, y2] ~ MvNormalCholesky([mu1, mu2], L)`. The likelihood groups rows."""
+`eachrow(hcat(y1, y2)) .~ MvNormalCholesky.(eachrow(hcat(mu1, mu2)), Ref(L))`.
+The likelihood groups rows."""
 struct JointSampleStmt
     outcomes::Vector{Symbol}
     means::Vector{Any}
@@ -8335,7 +8285,7 @@ _stmt_lhs(st::Expr) =
 
 # ── Binders ──────────────────────────────────────────────────────────────
 # Every name a statement binds, at any depth: `~` / `.~` / `=` LHSs (the base
-# name of an indexed LHS, each name of a `[a, b]` LHS), `@plate` results,
+# name of an indexed LHS, each name of an `(a, b)` LHS), `@plate` results,
 # cells and loop variables, `@scan` states, step locals and loop variables,
 # and `do`-block arguments. Nested submodel calls contribute only their
 # use-site LHS (their bodies bind under it when they expand). With `sampled = false` a
@@ -8376,7 +8326,7 @@ function _collect_lhs_binders!(out::Set{Symbol}, lhs::Expr)
             _symbol_in(lhs.args[1], (:eachrow, :eachcol))
         # A slice declaration (`eachrow(B[levels(g), 1:K]) .~ D`) binds `B`.
         _collect_lhs_binders!(out, lhs.args[2])
-    elseif lhs.head in (:vect, :tuple)
+    elseif lhs.head === :tuple
         for a in lhs.args
             _collect_lhs_binders!(out, a)
         end
@@ -10020,18 +9970,18 @@ function _lower_categorical_response(lhs, call, range, weights, evidence,
 end
 
 # Joint correlated-outcomes response:
-# `[y1, y2] ~ MvNormalCholesky([mu1, mu2], L)`. Each mean lowers as an
-# ordinary identity-link location (own predictor per outcome, named
-# definitions interned by name, inline means synthesized per outcome);
-# the factor value reads its declared scales and Cholesky factor.
+# `eachrow(hcat(y1, y2)) .~ MvNormalCholesky.(eachrow(hcat(mu1, mu2)), Ref(L))`.
+# Each mean lowers as an ordinary identity-link location (own predictor per
+# outcome, named definitions interned by name, inline means synthesized per
+# outcome); the factor value reads its declared scales and Cholesky factor.
 function _lower_joint_response(j::JointSampleStmt, ctx, predictors, pred_idx,
         coefuse)
-    tag = "[$(join(j.outcomes, ", "))]"
+    tag = "eachrow(hcat($(join(j.outcomes, ", "))))"
     rhs = get(ctx.detmap, j.factor, nothing)
     rhs isa Expr && rhs.head === :call && length(rhs.args) == 3 &&
         rhs.args[1] === :.* && all(a -> a isa Symbol &&
             a in ctx.array_decls, rhs.args[2:end]) || _sfail(
-        "joint response $tag factor $(j.factor) must name an explicit " *
+        "joint rows $tag factor $(j.factor) must name an explicit " *
         "`$(j.factor) = sd .* C` over a declared scale vector " *
         "and LKJCholesky factor")
     scales, corr = rhs.args[2], rhs.args[3]
@@ -10798,9 +10748,10 @@ function _lower_response_base_error(lhs, rhs, fam)
                                     "`OrderedLogistic.(eta)`)")
     fam === :MvNormalCholesky && _sfail(
         "response $lhs: `MvNormalCholesky` observes whole vectors " *
-        "(`[y1, y2] ~ MvNormalCholesky([mu1, mu2], L)` with plain `~` — " *
-        "row-grouped, never broadcast — or one vector per index, " *
-        "`$lhs[i] ~ MvNormalCholesky(mu, L)` in a `@plate` cell)")
+        "(one per row of outcome columns, `eachrow(hcat(y1, y2)) .~ " *
+        "MvNormalCholesky.(eachrow(hcat(mu1, mu2)), Ref(L))`, or one " *
+        "vector per index, `$lhs[i] ~ MvNormalCholesky(mu, L)` in a " *
+        "`@plate` cell)")
     fam === :MvNormal && _sfail(
         "response $lhs: `MvNormal` observes whole vectors, never one draw " *
         "per entry: one vector with `$lhs[axes(...)] ~ MvNormal(mu, Sigma)`, " *

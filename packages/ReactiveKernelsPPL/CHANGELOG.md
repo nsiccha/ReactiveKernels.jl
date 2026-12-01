@@ -16,7 +16,7 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
-## 0.1.301
+## 0.1.302
 
 A binding without the observed array (a design binding for prediction, or a
 fit rebound without `y`) works when the observation loop runs over an
@@ -30,7 +30,7 @@ bounds are source literals or data: `predictive_targets(...).y.dims ==
 seed and parameters. One program still serves the fitted and the absent
 binding.
 
-## 0.1.300
+## 0.1.301
 
 Three repairs to behaviour since 0.1.291 (`7d0f69c2d`, `919894f09`), each restoring what the
 tests and `rkppl-use` describe:
@@ -55,6 +55,25 @@ tests and `rkppl-use` describe:
   `BoundsError`. Binding now refuses it ("… holds indices outside 1:2"), naming the
   latent. Entries no cell selects are still not read. Cells chosen by sampled values keep
   Julia's bounds check at evaluation.
+
+## 0.1.300
+
+**Breaking:** the bracketed joint-response form is removed.
+`[y1, y2] ~ MvNormalCholesky([mu1, mu2], L)` is refused at lowering, and so
+is every other `~` or `.~` statement whose left-hand side is a vector
+literal. Write the rows the statement draws:
+`eachrow(hcat(y1, y2)) .~ MvNormalCholesky.(eachrow(hcat(mu1, mu2)), Ref(L))`.
+Since 0.1.293 that statement lowers to the same joint response and generates
+the same kernel. The refusal prints the refused statement respelled as rows.
+
+One model needs more than the respelling. `hcat` joins columns of one
+length, so a mean that is one number beside a mean with one value per row is
+written as a column, for example `fill(a, length(x))`. The bracketed form
+read each mean as a location that broadcast down the rows.
+
+`merge` refuses an override written in the bracketed form with the same
+message. A joint response is still replaced and pinned by its outcome
+columns, through its row statement.
 
 ## 0.1.299
 

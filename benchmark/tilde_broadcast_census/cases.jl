@@ -767,6 +767,8 @@ case("J02", "valid: one bivariate normal per row", :(begin
 # refused for their data `L` before the question is reached. J03 and J04 are
 # the same two statements over a declared factor. Their Julia reading is that
 # of J01 and J02: the last statement is what differs, and it is the same.
+# From ReactiveKernelsPPL 0.1.300 the vector target of J01 and J03 is itself
+# refused, and J02 lowers as a general row density (`evaluation.md`).
 jdecl = (:(t ~ Normal(0, 1)), :(m1 = mu1 .+ t), :(L_scales[1:2] .~ Exponential.(1.0)),
     :(L_L_corr ~ LKJCholesky(2, 2.0)), :(L = L_scales .* L_L_corr))
 case("J03", "as J01: MethodError, an MvNormal's mean is a vector of numbers",
