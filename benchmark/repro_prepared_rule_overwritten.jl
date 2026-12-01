@@ -50,8 +50,8 @@
 #   `stored` still copy there.
 # - With Enzyme's reverse mode a prepared pullback keeps the port's value for
 #   `ad_value_and_pullback`: `_ADSeededCall{true}` stores it into a `Ref` the
-#   preparation passes in (`box[] = values`, src/ad.jl). That store is the
-#   only write after the rule call, and it stores a pointer.
+#   preparation passes in (the `Cache` context before the seed, src/ad.jl).
+#   That store is the only write after the rule call, and it stores a pointer.
 #   `later_pointer_stores` (dogfood `484b27a4`, Enzyme snag
 #   `rule-overwritten-53a3ec5c`) keeps the flag `false` after stores of
 #   pointers alone, on Julia 1.10, unless the struct leads to mutable memory
