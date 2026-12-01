@@ -162,7 +162,7 @@ end
         @test all(r -> !(r.op isa ReactiveKernels._AuthoredPlateOp),
                   plate_body(inner).recipes)
         @test any(r -> occursin("log(", string(r.source)), plate_body(inner).recipes)
-        @test N.head_count(code_expr(k), :for) == 2
+        @test N.checked_arm_loops(code_expr(k)) == 2
         @test !occursin("similar", string(code_expr(k)))
         ast = deepcopy(code_expr(k))
         for groups in ([[0.25, 0.9], Float64[], [0.7]],
@@ -240,7 +240,7 @@ end
             @test value === 0.0
             @test all(iszero, gradient)
         end
-        @test N.head_count(code_expr(reader), :for) == 2
+        @test N.checked_arm_loops(code_expr(reader)) == 2
     end
 end
 

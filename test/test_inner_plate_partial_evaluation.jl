@@ -231,7 +231,10 @@ isdefined(@__MODULE__, :InnerPlatePartialEvaluation) ||
         @test eltype(only(caches(boolean.plan)).op.value) === Bool
         @test only(caches(boolean.plan)).op.value == Bool[false, true, true]
         @test boolean([2.0]) == prepare(C.boolean)([2.0], bool_data)
-        @test_throws ArgumentError prepare(C.counted; bound = (; data=2.0))(3.0)
+        # A scalar operand: since 0.1.443 the plate evaluates the single cell
+        # of Julia's zero-axis broadcast domain (CHANGELOG 0.1.443), bound or not.
+        @test prepare(C.counted; bound = (; data=2.0))(3.0) ==
+              prepare(C.counted)(3.0, 2.0) == sum((d -> log(d) * 3.0).(2.0))
     end
 
     @testset "array-valued cell values: ragged index lists" begin
