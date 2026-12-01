@@ -1,0 +1,36 @@
+diff --git a/lib/Target/CBackend/CBackend.cpp b/lib/Target/CBackend/CBackend.cpp
+index 7280ff1..60aeb48 100644
+--- a/lib/Target/CBackend/CBackend.cpp
++++ b/lib/Target/CBackend/CBackend.cpp
+@@ -5375,6 +5375,9 @@ bool CWriter::lowerIntrinsics(Function &F) {
+             Instruction *Before = (CI == &BB.front())
+                                       ? nullptr
+                                       : &*std::prev(BasicBlock::iterator(CI));
++            // A call is never a terminator, so the call has a successor, and
++            // the lowering replaces the call with what it inserts before it.
++            Instruction *After = CI->getNextNode();
+ 
+             IL->LowerIntrinsicCall(CI);
+             if (Before) { // Move iterator to instruction after call
+@@ -5386,11 +5389,16 @@ bool CWriter::lowerIntrinsics(Function &F) {
+ 
+             // If the intrinsic got lowered to another call, and that call has
+             // a definition, then we need to make sure its prototype is emitted
+-            // before any calls to it.
+-            if (CallInst *Call = dyn_cast<CallInst>(I))
+-              if (Function *NewF = Call->getCalledFunction())
+-                if (!NewF->isDeclaration())
+-                  prototypesToGen.push_back(NewF);
++            // before any calls to it. The lowering is the instructions from I
++            // up to After, none when it erased the call (llvm.lifetime.start,
++            // for example). The instruction after an erased call is not part
++            // of it: a prototype printed for such a call to an internal
++            // function lacks its static and contradicts its declaration.
++            for (BasicBlock::iterator J = I; &*J != After; ++J)
++              if (CallInst *Call = dyn_cast<CallInst>(&*J))
++                if (Function *NewF = Call->getCalledFunction())
++                  if (!NewF->isDeclaration())
++                    prototypesToGen.push_back(NewF);
+ 
+             break;
+           }

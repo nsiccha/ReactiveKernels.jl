@@ -1,0 +1,104 @@
+diff --git a/lib/Target/CBackend/CBackend.cpp b/lib/Target/CBackend/CBackend.cpp
+index f92f678..7280ff1 100644
+--- a/lib/Target/CBackend/CBackend.cpp
++++ b/lib/Target/CBackend/CBackend.cpp
+@@ -2673,6 +2673,7 @@ void CWriter::generateHeader(Module &M) {
+       case Intrinsic::ctpop:
+       case Intrinsic::cttz:
+       case Intrinsic::fabs:
++      case Intrinsic::is_fpclass:
+       case Intrinsic::floor:
+       case Intrinsic::fma:
+       case Intrinsic::fmuladd:
+@@ -4936,6 +4937,7 @@ void CWriter::printIntrinsicDefinition(FunctionType *funT, unsigned Opcode,
+     case Intrinsic::ctlz:
+     case Intrinsic::cttz:
+     case Intrinsic::powi:
++    case Intrinsic::is_fpclass:
+       break;
+     }
+     printTypeName(Out, funT->getParamType(i), isSigned);
+@@ -5140,6 +5142,53 @@ void CWriter::printIntrinsicDefinition(FunctionType *funT, unsigned Opcode,
+       Out << "  r = 0 /* llvm.is.constant */;\n";
+       break;
+     }
++  } else if (Opcode == Intrinsic::is_fpclass) {
++    // llvm.is.fpclass, https://llvm.org/docs/LangRef.html#llvm-is-fpclass:
++    // r is bit k of the test mask b, where k is the class of a:
++    //   0 signaling NaN, 1 quiet NaN, 2 -infinity, 3 -normal, 4 -subnormal,
++    //   5 -0, 6 +0, 7 +subnormal, 8 +normal, 9 +infinity.
++    // The class is read from the IEEE encoding, an unsigned integer of the
++    // same width shared through a union, as in every other bitcast here: no
++    // floating-point operation touches a, so neither the floating-point
++    // environment, a flush of subnormals to zero, nor -ffast-math can change
++    // the result, as LLVM requires. A NaN is quiet when the most significant
++    // bit of its significand is set. visitBuiltinCall refuses every type but
++    // float and double, and a vector of them reaches this as its elements.
++    cwriter_assert(elemT->isFloatTy() || elemT->isDoubleTy());
++    unsigned Width = elemT->getPrimitiveSizeInBits();
++    unsigned Fraction = elemT->getFPMantissaWidth() - 1;
++    const char *Bits = Width == 32 ? "uint32_t" : "uint64_t";
++    const char *Constant = Width == 32 ? "UINT32_C" : "UINT64_C";
++    auto hex = [&](uint64_t Value) {
++      Out << Constant << "(0x";
++      Out.write_hex(Value);
++      Out << ")";
++    };
++    uint64_t Sign = uint64_t(1) << (Width - 1);
++    uint64_t Infinity = (Sign - 1) & ~((uint64_t(1) << Fraction) - 1);
++    Out << "  union {\n    ";
++    printTypeName(Out, elemT);
++    Out << " value;\n    " << Bits << " bits;\n  } encoding;\n";
++    Out << "  " << Bits << " magnitude;\n";
++    Out << "  unsigned k;\n";
++    Out << "  encoding.value = a;\n";
++    Out << "  magnitude = encoding.bits & ";
++    hex(Sign - 1);
++    Out << ";\n";
++    // A NaN's class is its quiet bit. Otherwise k counts from the zero of the
++    // sign outwards: 0, subnormal, normal, infinity.
++    Out << "  if (magnitude > ";
++    hex(Infinity);
++    Out << ")\n    k = (unsigned)(magnitude >> " << Fraction - 1 << ") & 1;\n";
++    Out << "  else {\n";
++    Out << "    k = magnitude == 0 ? 0 : magnitude < ";
++    hex(uint64_t(1) << Fraction);
++    Out << " ? 1 : magnitude < ";
++    hex(Infinity);
++    Out << " ? 2 : 3;\n";
++    Out << "    k = (encoding.bits >> " << Width - 1 << ") ? 5 - k : 6 + k;\n";
++    Out << "  }\n";
++    Out << "  r = (b >> k) & 1;\n";
+   } else {
+     // handle FP ops
+     const char *suffix;
+@@ -5295,6 +5344,7 @@ bool CWriter::lowerIntrinsics(Function &F) {
+           case Intrinsic::ctpop:
+           case Intrinsic::cttz:
+           case Intrinsic::fabs:
++          case Intrinsic::is_fpclass:
+           case Intrinsic::floor:
+           case Intrinsic::fma:
+           case Intrinsic::fmuladd:
+@@ -5609,6 +5659,21 @@ bool CWriter::visitBuiltinCall(CallInst &I, Intrinsic::ID ID) {
+     Out << "__builtin_trap()";
+     return true;
+ 
++  case Intrinsic::is_fpclass: {
++    // printIntrinsicDefinition reads the IEEE encoding of a float or a double,
++    // or of each element of a fixed vector of them. C has no type for a
++    // vector whose length is only known at run time, and the other encodings
++    // (half, bfloat, x86_fp80, fp128, ppc_fp128) are not lowered.
++    Type *OpTy = I.getArgOperand(0)->getType();
++    if (isa<ScalableVectorType>(OpTy))
++      errorWithMessage("llvm.is.fpclass of a scalable vector is not supported");
++    if (!OpTy->getScalarType()->isFloatTy() &&
++        !OpTy->getScalarType()->isDoubleTy())
++      errorWithMessage("llvm.is.fpclass is only supported for float and "
++                       "double and fixed vectors of them");
++    return false; // the normal function call emission
++  }
++
+   // these use the normal function call emission
+   case Intrinsic::sadd_with_overflow:
+   case Intrinsic::ssub_with_overflow:
