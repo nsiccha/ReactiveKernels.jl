@@ -9217,6 +9217,13 @@ function _jax_call_positional(ctx::_JaxContext, ::typeof(Core.apply_type), args:
     T = Core.apply_type(map(a -> _jax_static_parameter(ctx, a), args)...)
     _PyVal("<type>", _JaxCallable(T))
 end
+# `x isa AbstractVector{<:Real}` lowers to `TypeVar(:T, Real)`, an
+# `apply_type` over it and a `UnionAll`: types built while emitting from
+# parameters known then, as `apply_type` builds one.
+_jax_call_positional(ctx::_JaxContext, ::Type{TypeVar}, args::Vector{_PyVal}) =
+    _PyVal("<type variable>", _JaxCallable(TypeVar(map(a -> _jax_static_parameter(ctx, a), args)...)))
+_jax_call_positional(ctx::_JaxContext, ::Type{UnionAll}, args::Vector{_PyVal}) =
+    _PyVal("<type>", _JaxCallable(UnionAll(map(a -> _jax_static_parameter(ctx, a), args)...)))
 # A type parameter known while emitting: a type, function or module, a symbol
 # (`Val{:name}`), a tuple of symbols (a keyword call's `NamedTuple{(:a, :b)}`)
 # or a Boolean/integer literal.
