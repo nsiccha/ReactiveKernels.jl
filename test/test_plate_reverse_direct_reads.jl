@@ -495,13 +495,18 @@ end
     end
 end
 
+# A function the generator has no derivative for. `exp` itself no longer
+# serves: a kernel body spells it `_native_exp`, which the generator
+# differentiates as `exp`.
+late_unruled_exp(x) = exp(x)
+
 @kernel late_factored(x::Vector{Float64}, s::Float64) = begin
     first_cells = plate(x) do xi
         sin(xi)
     end
     middle::Float64 = sum(first_cells)
     second_cells = plate(x) do xi
-        exp(xi) * s
+        late_unruled_exp(xi) * s
     end
     total::Float64 = middle + sum(second_cells)
     return total
@@ -517,6 +522,7 @@ end
     # The generator reads the loop the factoring pass preserves, so a factored
     # total is no fallback. A cell it cannot differentiate still names why.
     @test count(r -> last(r) != "rule", report) == 1
+    @test any(r -> occursin("late_unruled_exp", last(r)), report)
     x, s = [0.2, -0.3, 0.5], 0.7
     ad = with_plate_reverse(true) do
         prepare_ad(kernel, AutoEnzyme(; mode = Enzyme.Reverse), x, s; active = (:x, :s))
