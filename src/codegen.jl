@@ -2406,6 +2406,13 @@ end
 
 _proven_number(T) = T isa Type && T !== Union{} && T <: Number
 
+# Whether a plate's cell returns a number whatever its arguments hold: Julia's
+# inference of the cell graph with every input `Any`, the declared locals'
+# conversions included. Like an enforced declaration, this holds for every
+# binding, since no metadata or exemplar takes part. A cell that returns a
+# checked value, `_one_distribution_argument(x, refusal)` in an RKPPL
+# constructor argument (a number or a throw), is one. A cell that never
+# returns (`Union{}`) proves nothing.
 function _plate_cell_always_number(op)
     inner = _plate_body(op).plan
     g = inner.graph
@@ -2447,6 +2454,8 @@ function _gather_axis_value(g::Graph, value::Value)
         _authored_boundary_declarations(g, indices)) || _index_vector_value(g, indices)
 end
 
+# Whether a source recipe's value is a call whose function returns a number for
+# arguments of any type (`Base._return_type` with every argument `Any`).
 function _source_call_returns_number(r::Recipe)
     length(r.outputs) == 1 || return false
     analyzed = _cell_native(r; outlined = true)

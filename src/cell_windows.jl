@@ -1070,6 +1070,20 @@ function _cell_native(r::Recipe; outlined::Bool = false, branches::Bool = false)
     (native, params, mod)
 end
 
+# `broadcasted(Base.literal_pow, ^, x, Val(n))`, the lazy form of a dotted
+# literal integer power `x .^ n` (`_kernel_literal_power`), with `^` not
+# shadowed by a parameter.
+function _cell_literal_power(ex, params, mod)
+    _cell_broadcasted(ex) && length(ex.args) == 5 || return false
+    _cell_binding(ex.args[2], mod) === Base.literal_pow || return false
+    power = ex.args[3]
+    !_native_callee_shadowed(power, params) && _cell_binding(power, mod) === Base.:^ ||
+        return false
+    n = ex.args[5]
+    Meta.isexpr(n, :call, 2) && _cell_binding(n.args[1], mod) === Base.Val &&
+        n.args[2] isa Int
+end
+
 _cell_materialize(ex) = ex isa Expr && ex.head === :call && length(ex.args) == 2 &&
     ex.args[1] == GlobalRef(@__MODULE__, :_native_broadcast_materialize)
 _cell_broadcasted(ex) = ex isa Expr && ex.head === :call && length(ex.args) >= 2 &&
@@ -1251,7 +1265,12 @@ function _cell_form(r::Recipe; outlined::Bool = false)
         push!(leaves, factor)
         true
     end
-    lazy!(ex) = _cell_free_of(ex.args[2], params) && all(operand!, ex.args[3:end])
+    # A dotted literal power `x .^ n` keeps Julia's lowering since RK 0.1.443,
+    # `broadcasted(literal_pow, ^, x, Val(n))` (`_kernel_native_broadcasts`):
+    # `^` and `Val(n)` are fixed arguments, and only `x` is read by row.
+    lazy!(ex) = _cell_free_of(ex.args[2], params) &&
+        (_cell_literal_power(ex, params, mod) ? operand!(ex.args[4]) :
+         all(operand!, ex.args[3:end]))
     kind = :pointwise
     operand = 0
     parts = Any[]
