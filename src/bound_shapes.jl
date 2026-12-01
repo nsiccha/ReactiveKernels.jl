@@ -131,7 +131,7 @@ end
 
 # A number written in the source: a literal, a named constant such as `Inf`,
 # or its negation.
-function _bound_shape_literal(x, names, mod)
+function _bound_shape_literal(x, names::Dict{Symbol,Value}, mod)
     x isa Number && return true
     x isa Symbol && return !haskey(names, x) && _bound_shape_callee(x, mod) isa Number
     x isa Expr && x.head === :call && length(x.args) == 2 &&
@@ -222,7 +222,7 @@ _bound_shape_number(ctx, v::Value) = (T = _bound_shape_type(ctx, v); T isa Type 
 # The type of expression `x` of a recipe's source over `names`: a name's, a
 # number written in the source, or a call's inferred over its arguments'
 # types (`Any` when unknown).
-function _bound_shape_expr_type(x, names, mod, ctx, depth = 0)
+function _bound_shape_expr_type(x, names::Dict{Symbol,Value}, mod, ctx, depth = 0)
     depth > 16 && return Any
     x = _bound_shape_unblock(x)
     x isa Symbol && haskey(names, x) && return _bound_shape_type(ctx, names[x])
@@ -356,7 +356,7 @@ function _bound_shape_consumer(g::Graph, r::Recipe, shapes, dataonly)
     args = source.args[2:end]
     (f === size && length(args) == 2 && args[2] isa Int && args[2] >= 1) ||
         (f === length && length(args) == 1) || return nothing
-    v = args[1] isa Symbol ? get(names, args[1], nothing) : nothing
+    v = args[1] isa Symbol ? _symbol_get(names, args[1], nothing) : nothing
     v === nothing && return nothing
     cid = canon_id(g, v.id)
     cid in dataonly && return nothing

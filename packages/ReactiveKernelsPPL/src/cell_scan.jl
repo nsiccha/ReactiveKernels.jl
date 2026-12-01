@@ -94,7 +94,7 @@ function _stochastic_cell_scan(c, ivar, domain, locals, taken)
     lp = fresh(Symbol(prefix, :_density))
     count = Expr(:call, GlobalRef(@__MODULE__, :_ppl_cell_scan_nsteps), hi, m)
     iterator = deepcopy(domain)
-    if Meta.isexpr(iterator, :call) && iterator.args[1] in (:eachindex, :axes)
+    if Meta.isexpr(iterator, :call) && _symbol_in(iterator.args[1], (:eachindex, :axes))
         iterator.args[1] = GlobalRef(Base, iterator.args[1])
     end
     indices = Expr(:call, GlobalRef(Base, :collect), iterator)

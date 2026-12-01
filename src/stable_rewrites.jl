@@ -521,7 +521,7 @@ function _rw_arm_view(ctx::_RwContext, callee, args::Vector{Any}, env)
     k = _callable_slot(callee.args[2])
     k === nothing && return nothing
     which = callee.args[3]
-    which isa QuoteNode && which.value in (:then_arm, :else_arm) || return nothing
+    which isa QuoteNode && _symbol_in(which.value, (:then_arm, :else_arm)) || return nothing
     1 <= k <= length(ctx.recipes) || return nothing
     r = ctx.recipes[k]
     r isa Recipe && r.op isa _KernelSourceOp || return nothing
@@ -974,7 +974,7 @@ function _rw_loop_scale(ctx::_RwContext, env, f, x)
     end
     for loop in Iterators.take(Iterators.reverse(ctx.loops), 1)
         loop.hoist || continue
-        (x isa Number || (x isa Symbol && x in loop.available)) || continue
+        (x isa Number || (x isa Symbol && _symbol_in(x, loop.available))) || continue
         key = (f, x)
         return get!(loop.scales, key) do
             name = Symbol("#stable_scale#", ctx.reads[] += 1)
@@ -1285,7 +1285,7 @@ function _rw_count!(counts::Dict{Symbol,Int}, ex)
         spec = ex.args[1]
         for s in (spec isa Expr && spec.head === :block ? spec.args : Any[spec])
             s isa Expr && s.head === :(=) && s.args[1] isa Symbol &&
-                (counts[s.args[1]] = get(counts, s.args[1], 0) + 2)
+                (counts[s.args[1]] = _symbol_get(counts, s.args[1], 0) + 2)
         end
         foreach(a -> _rw_count!(counts, a), ex.args[2:end])
         return counts
@@ -1297,9 +1297,9 @@ function _rw_count!(counts::Dict{Symbol,Int}, ex)
         return counts
     end
     if ex.head === :(=) && ex.args[1] isa Symbol
-        counts[ex.args[1]] = get(counts, ex.args[1], 0) + 1
+        counts[ex.args[1]] = _symbol_get(counts, ex.args[1], 0) + 1
     elseif ex.head in (:(+=), :(-=), :(*=), :(/=), :(.=)) && ex.args[1] isa Symbol
-        counts[ex.args[1]] = get(counts, ex.args[1], 0) + 2
+        counts[ex.args[1]] = _symbol_get(counts, ex.args[1], 0) + 2
     end
     # A name whose value is written in place (`x[i] = v`, `x .= v`, a mutating
     # `f!(x, …)` call) no longer holds what its assignment computed: never a
@@ -1311,7 +1311,7 @@ end
 
 function _rw_mutated!(counts::Dict{Symbol,Int}, ex::Expr)
     target = nothing
-    if ex.head === :(=) && ex.args[1] isa Expr && ex.args[1].head in (:ref, :., :curly)
+    if ex.head === :(=) && ex.args[1] isa Expr && _symbol_in(ex.args[1].head, (:ref, :., :curly))
         target = ex.args[1].args[1]
     elseif ex.head === :(.=)
         target = ex.args[1] isa Expr && ex.args[1].head === :ref ? ex.args[1].args[1] : ex.args[1]
@@ -1330,7 +1330,7 @@ function _rw_closure_assigned!(counts::Dict{Symbol,Int}, ex)
     ex isa Expr || return counts
     ex.head in (:quote, :inert) && return counts
     if ex.head in (:(=), :(+=), :(-=), :(*=), :(/=)) && ex.args[1] isa Symbol
-        counts[ex.args[1]] = get(counts, ex.args[1], 0) + 2
+        counts[ex.args[1]] = _symbol_get(counts, ex.args[1], 0) + 2
     end
     foreach(a -> _rw_closure_assigned!(counts, a), ex.args)
     counts
@@ -1413,7 +1413,7 @@ function _rw_block(ex::Expr, ctx::_RwContext, env::Dict{Symbol,Any})
         new = _rw_expr(st, ctx, env)
         push!(out.args, new)
         a = _rw_assignment(new)
-        a === nothing || get(ctx.counts, a[1], 0) == 1 && (env[a[1]] = a[2])
+        a === nothing || _symbol_get(ctx.counts, a[1], 0) == 1 && (env[a[1]] = a[2])
     end
     out
 end
@@ -1496,7 +1496,7 @@ function _rw_drop_dead!(ex, ctx::_RwContext, reads::Dict{Symbol,Int})
     if ex.head === :let && length(ex.args) == 2
         bindings = ex.args[1]
         unread(b) = b isa Expr && b.head === :(=) && length(b.args) == 2 &&
-            b.args[1] isa Symbol && get(reads, b.args[1], 0) == 0 &&
+            b.args[1] isa Symbol && _symbol_get(reads, b.args[1], 0) == 0 &&
             (b.args[2] isa Symbol || b.args[2] isa Number ||
              _rw_read_parts(b.args[2]) !== nothing)
         if bindings isa Expr && bindings.head === :block
@@ -1511,7 +1511,7 @@ function _rw_drop_dead!(ex, ctx::_RwContext, reads::Dict{Symbol,Int})
         keep = Any[]
         for st in ex.args
             a = st isa Expr && st.head === :(=) ? _rw_assignment(st) : nothing
-            if a !== nothing && get(ctx.counts, a[1], 0) == 1 && get(reads, a[1], 0) == 0 &&
+            if a !== nothing && _symbol_get(ctx.counts, a[1], 0) == 1 && _symbol_get(reads, a[1], 0) == 0 &&
                _rw_pure(a[2], ctx)
                 changed = true
                 continue
@@ -1555,7 +1555,7 @@ function _stable_rewrites(ast::Expr, recipes::Tuple,
     for arg in ast.args[1].args
         name = arg isa Symbol ? arg :
                arg isa Expr && arg.head === :(::) && arg.args[1] isa Symbol ? arg.args[1] : nothing
-        name === nothing || get(counts, name, 0) == 0 && push!(params, name)
+        name === nothing || _symbol_get(counts, name, 0) == 0 && push!(params, name)
     end
     ctx = _RwContext(recipes, counts, params, Ref(0), hoisted, _RwLoop[], parts, vectorize_cells)
     body = _rw_expr(ast.args[2], ctx, copy(definitions))

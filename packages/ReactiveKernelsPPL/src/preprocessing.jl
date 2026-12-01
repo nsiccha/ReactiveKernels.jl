@@ -81,7 +81,7 @@ function offset_recipe(shape::DesignShape; scalars = Set{Symbol}(), n_rows = 0,
     isempty(cols) && return nothing
     total = foldl((a, c) -> :($a .+ $c), cols)
     name = offset_name(shape.predictor)
-    !broadcast && any(in(scalars), cols) || return :($name = $total)
+    !broadcast && any(c -> _symbol_in(c, scalars), cols) || return :($name = $total)
     rows(x) = :($name = $(Expr(:call, GlobalRef(@__MODULE__, :_ppl_rows), x, n_rows)))
     total isa Expr || return rows(total)
     summed = Symbol(:_ppl_summed_, name)
@@ -140,9 +140,9 @@ const _FUSABLE_DOT_OPS = Dict(Symbol(".+") => :+, Symbol(".-") => :-,
 
 function _dotted_numeric_parts(ex)
     if Meta.isexpr(ex, :call, 3)
-        op = get(_FUSABLE_DOT_OPS, ex.args[1], nothing)
+        op = _symbol_get(_FUSABLE_DOT_OPS, ex.args[1], nothing)
         op === nothing || return (op, ex.args[2:3])
-    elseif Meta.isexpr(ex, :., 2) && ex.args[1] in values(_FUSABLE_DOT_OPS) &&
+    elseif Meta.isexpr(ex, :., 2) && any(op -> op === ex.args[1], values(_FUSABLE_DOT_OPS)) &&
             Meta.isexpr(ex.args[2], :tuple, 2)
         return (ex.args[1], ex.args[2].args)
     end

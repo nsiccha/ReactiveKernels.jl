@@ -146,7 +146,7 @@ function _coordinate_products(statements, views)
         Meta.isexpr(rhs, :call, 3) && rhs.args[1] === :* || continue
         A, w = rhs.args[2], rhs.args[3]
         A isa Symbol && w isa Symbol && haskey(views, w) && A ∉ dependent || continue
-        lo, hi = views[w]
+        lo, hi = views[w::Symbol]
         push!(nodes, (; position, name, matrix=A, vector=w, first=lo, last=hi))
     end
     return nodes
@@ -217,7 +217,7 @@ function _coordinate_term_plate(statements, term, roots, plates, reached, moving
     rhs = total.args[2]
     Meta.isexpr(rhs, :call, 2) && rhs.args[1] === :sum && rhs.args[2] isa Symbol || return nothing
     summed = rhs.args[2]
-    summed in roots && return summed in plates ? (summed, _CoordinateCell(), true) : nothing
+    _symbol_in(summed, roots) && return _symbol_in(summed, plates) ? (summed, _CoordinateCell(), true) : nothing
     producer = _named_statement(statements, summed)
     producer === nothing && return nothing
     source = producer.args[2]
@@ -464,7 +464,7 @@ function prepare_coordinate_conditional(built, plan::StructuralPlan, u0::Abstrac
         own = copy(statements)
         for (node, port) in zip(nodes, ports)
             m = :(_ppl_cg_index - ($(node.first) - 1))
-            own[node.position] = (node.first, node.last) == block.bounds ?
+            own[node.position] = node.first == block.bounds[1] && node.last === block.bounds[2] ?
                 :($(node.name)::Vector{Float64} = $port .+
                     ($(node.vector)[$m] - _ppl_cg_previous) .*
                     Base.view($(node.matrix), Base.Colon(), $m)) :
@@ -516,7 +516,7 @@ function prepare_coordinate_conditional(built, plan::StructuralPlan, u0::Abstrac
             # The block names the plates read at the element's rows: its
             # aligned plates, and the gathered ones read through the partition.
             CoordinateBlock(block.span, kernel, Tuple(block.cells),
-                Tuple(member.plate for member in members if member.plate ∉ block.cells))
+                Tuple(member.plate for member in members if !_symbol_in(member.plate, block.cells)))
         end
         # A partition that would compute a value it reads at rows whole costs
         # as much as reading the term whole: read the aligned plates as cells

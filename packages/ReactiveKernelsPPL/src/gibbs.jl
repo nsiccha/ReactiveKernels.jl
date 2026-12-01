@@ -116,7 +116,7 @@ function prepare_gibbs(built, plan::StructuralPlan, u0::AbstractVector;
         for ex in (selected_terms..., supports...)
             _statement_value_reads!(needed, ex)
         end
-        _gibbs_ancestors!(needed, statements; stop=Set(names))
+        _gibbs_ancestors!(needed, statements; stop=Set{Symbol}(names))
         outer, cell = Expr[], Expr[]
         for st in statements
             name = _assigned_name(st)
@@ -186,7 +186,7 @@ function _gibbs_elementwise(statements, root, dependent)
     positions = _gibbs_position_names(statements)
     for st in statements
         name = _assigned_name(st)
-        (name === nothing || name in roots || name ∉ dependent) && continue
+        (name === nothing || _symbol_in(name, roots) || !_symbol_in(name, dependent)) && continue
         _gibbs_elementwise_expr(st.args[2], elementwise, dependent, positions) &&
             push!(elementwise, name)
     end
@@ -202,7 +202,7 @@ function _gibbs_elementwise_expr(ex, elementwise, dependent, positions=Set{Symbo
     item(a) = free(a) || _gibbs_elementwise_expr(a, elementwise, dependent, positions)
     all_positions(a) = a isa Symbol ? a in positions : _gibbs_all_positions(a)
     if ex.head === :ref && length(ex.args) == 2
-        return free(ex.args[1]) && ex.args[2] isa Symbol && ex.args[2] in elementwise
+        return free(ex.args[1]) && ex.args[2] isa Symbol && _symbol_in(ex.args[2], elementwise)
     elseif ex.head === :. && length(ex.args) == 2 && Meta.isexpr(ex.args[2], :tuple)
         return free(ex.args[1]) && all(item, ex.args[2].args)
     elseif ex.head === :call && !isempty(ex.args) && ex.args[1] isa Symbol &&
@@ -248,8 +248,8 @@ function _gibbs_reads_own(ex, param, elementwise, dependent)
     ex isa Symbol && return ex ∉ dependent
     ex isa Expr || return true
     if ex.head === :ref && length(ex.args) == 2 && ex.args[1] isa Symbol &&
-            ex.args[1] in dependent
-        return ex.args[1] in elementwise && ex.args[2] === param
+            _symbol_in(ex.args[1], dependent)
+        return _symbol_in(ex.args[1], elementwise) && ex.args[2] === param
     end
     return all(a -> _gibbs_reads_own(a, param, elementwise, dependent), ex.args)
 end
@@ -459,7 +459,8 @@ end
 # A distribution's own internals remain an indivisible density term.
 _gibbs_sum_terms(x) = Meta.isexpr(x, :call) && x.args[1] === :+ ?
     reduce(vcat, _gibbs_sum_terms.(x.args[2:end]); init=Any[]) : Any[x]
-_gibbs_reads(x, names) = !isempty(intersect(_statement_value_reads!(Set{Symbol}(), x), names))
+_gibbs_reads(x, names) =
+    (reads = _statement_value_reads!(Set{Symbol}(), x); any(n -> _symbol_in(n, reads), names))
 function _gibbs_dependents(statements, roots)
     dependent = Set{Symbol}(roots)
     while true
@@ -476,7 +477,7 @@ function _gibbs_ancestors!(needed, statements; stop=Set{Symbol}())
         before = length(needed)
         for st in statements
             name = _assigned_name(st)
-            name in needed && name ∉ stop && _statement_value_reads!(needed, st.args[2])
+            _symbol_in(name, needed) && !_symbol_in(name, stop) && _statement_value_reads!(needed, st.args[2])
         end
         length(needed) == before && return needed
     end

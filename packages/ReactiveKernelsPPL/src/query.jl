@@ -137,14 +137,14 @@ function _with_query_data(f, plan::StructuralPlan, spec, on_error)
         empty!(cache.supplied)
         if on_error === nothing
             for (nm, value) in data.values
-                haskey(exprs, nm) && haskey(spec.ports, nm) && _supplied(value) || continue
+                haskey(exprs, nm) && _symbol_haskey(spec.ports, nm) && _supplied(value) || continue
                 cache.supplied[ReactiveKernels.canon_id(spec.graph, spec[nm].id)] = value
             end
         end
         result = f(cache)
         if on_error === nothing
             for nm in keys(exprs)
-                haskey(spec.ports, nm) || continue
+                _symbol_haskey(spec.ports, nm) || continue
                 key = ReactiveKernels.canon_id(spec.graph, spec[nm].id)
                 haskey(cache.values, key) && (data.values[nm] = cache.values[key])
             end
