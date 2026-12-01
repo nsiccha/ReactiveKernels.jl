@@ -12,7 +12,7 @@ using ReactiveKernels: cpp_source
 # (snag `cpp-source-names-73c294bc`). The emitted text now follows the
 # program's structure alone.
 @kernel checked_child(y::Float64, mu::Float64) = begin
-    lp = -abs2(y - mu)
+    lp = (mu - y) * (y - mu)
 end
 
 @kernel checked_caller(y, mu) = begin
