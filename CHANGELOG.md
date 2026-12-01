@@ -16,6 +16,30 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.472
+
+`cpp_source` translates `SpecialFunctions.besselix(nu, x)`, the scaled
+modified Bessel function of the first kind `exp(-x) I_nu(x)`, for a `Float64`
+argument and a `Float64` or integer order, in both runtimes. It emits
+ReactiveKernels' own algorithm, the one `jax_source` already uses: the power
+series below order 25 up to an argument of 30, Debye's uniform expansion from
+order 25, and that expansion followed by the downward recurrence otherwise.
+The harmonics of a periodic Gaussian process basis need it.
+
+The C++ standard library's `std::cyl_bessel_i` was measured first and does
+not serve: it has no scaled form, so its value is infinite above an argument
+of about 713; only libstdc++ provides it; and C generated from it needs the
+C++ runtime.
+
+Differentiated by Enzyme, the emitted code is within 1.1e-13 (value) and
+1.8e-13 (slope in the argument) of 60-digit references at 252 points with
+orders up to 250 and arguments from 0.001 to 100000, bit for bit the same as
+a native LLVM library and as C built with GCC and Clang. The order is treated
+as data. A negative or infinite order or argument is a math domain error, and
+a NaN operand gives NaN (SpecialFunctions 2.9.2 returns 0.0 for a NaN
+argument). `besseli` is refused with a message naming `besselix`. Native
+execution and `jax_source` are unchanged.
+
 ## 0.1.471
 
 A cell's locality report no longer names a value as a root of its own when it

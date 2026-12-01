@@ -17,6 +17,13 @@ ReactiveKernels._cpp_external_call(ctx, ::typeof(SpecialFunctions.erfc), args) =
     ReactiveKernels._cpp_error_function(ctx, "erfc", args)
 ReactiveKernels._cpp_external_call(ctx, ::typeof(SpecialFunctions.gamma_inc), args) =
     ReactiveKernels._cpp_gamma_inc(ctx, args)
+ReactiveKernels._cpp_external_call(ctx, ::typeof(SpecialFunctions.besselix), args) =
+    ReactiveKernels._cpp_besselix(ctx, args)
+# The unscaled function overflows above an argument of about 713, where the
+# scaled one stays finite, so only the scaled one is translated.
+ReactiveKernels._cpp_external_call(ctx, ::typeof(SpecialFunctions.besseli), args) =
+    ReactiveKernels._cpp_error(ctx, "`besseli` is not translated to C++; ",
+        "`besselix(nu, x)`, its exponentially scaled form exp(-x) besseli(nu, x), is")
 
 # Each arm computes only what it returns: a log-gamma evaluated outside the
 # taken arm would put its pole at a = 0 into the shape derivative.
@@ -40,6 +47,25 @@ ReactiveKernels.@_record_source function ReactiveKernels._gamma_inc_pair(a, z)
         lower = 1 - upper
     end
     return lower, upper
+end
+
+# Each arm computes only what it returns. Infinity and, for an order of at
+# least 25, zero are outside the expansion's domain; exp(-x) I_nu(x) is 0 at
+# both.
+ReactiveKernels.@_record_source function ReactiveKernels._besselix_nonnegative(nu, x)
+    value = zero(x)
+    if isnan(nu) | isnan(x)
+        value = nu * x
+    elseif (x == Inf) | ((x == 0) & (nu >= 25))
+        value = zero(x)
+    elseif nu >= 25
+        value = ReactiveKernels._besselix_debye(nu, x)
+    elseif x <= 30
+        value = ReactiveKernels._besselix_series(nu, x, SpecialFunctions.loggamma(nu + 1))
+    else
+        value = ReactiveKernels._besselix_shifted(nu, x)
+    end
+    return value
 end
 
 ReactiveKernels.@_record_source ReactiveKernels._logrising_gamma_value(a, m) =
@@ -127,30 +153,7 @@ _jax_elementwise(::typeof(SpecialFunctions.logerfcx)) = "_rk_logerfcx" => _HELPE
 # (0.25.0) does not import under it. Host code (`prepare_data`) and values
 # known while emitting use SciPy's `ive` and `iv`.
 
-# Debye's polynomials U_k(p) of the uniform expansion of I in large order
-# (DLMF 10.41.10), exact from their recurrence U_{k+1}(p) = p^2 (1 - p^2)
-# U_k'(p) / 2 + (1/8) int_0^p (1 - 5 t^2) U_k(t) dt; coefficient j + 1 of
-# U_k is that of p^j.
-function _debye_polynomials(n::Int)
-    U = [Rational{BigInt}[1]]
-    for _ in 1:n
-        u = U[end]
-        next = zeros(Rational{BigInt}, length(u) + 3)
-        for j in 1:length(u)-1      # the derivative's p^(j-1) term, times p^2 (1 - p^2) / 2
-            next[j+2] += j * u[j+1] / 2
-            next[j+4] -= j * u[j+1] / 2
-        end
-        for j in 0:length(u)-1      # (1 - 5 t^2) t^j integrated from 0 to p, over 8
-            next[j+2] += u[j+1] / (8 * (j + 1))
-            next[j+4] -= 5 * u[j+1] / (8 * (j + 3))
-        end
-        while iszero(next[end])
-            pop!(next)
-        end
-        push!(U, next)
-    end
-    U
-end
+# Debye's polynomials are `ReactiveKernels._debye_polynomials` (`src/bessel_modified.jl`).
 _python_float_tuple(u) = "(" * join((repr(Float64(c)) for c in u), ", ") * (length(u) == 1 ? ",)" : ")")
 
 # The expansion runs from order 25 through U_12, the series below that order
@@ -158,7 +161,7 @@ _python_float_tuple(u) = "(" * join((repr(Float64(c)) for c in u), ", ") * (leng
 # SciPy over orders 0 to 1000 and x from 1e-8 to 1e7.
 _HELPERS["_rk_besselix"] = """
 _RK_DEBYE_U = (
-""" * join(("    " * _python_float_tuple(u) * "," for u in _debye_polynomials(12)), "\n") * """
+""" * join(("    " * _python_float_tuple(u) * "," for u in ReactiveKernels._debye_polynomials(12)), "\n") * """
 
 )
 

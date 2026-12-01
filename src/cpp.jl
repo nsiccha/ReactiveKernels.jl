@@ -791,6 +791,30 @@ function _cpp_gamma_inc(ctx, args)
     _cpp_call(ctx, _gamma_inc_pair, Any[_CppValue(a, Float64), _CppValue(z, Float64)])
 end
 
+# SpecialFunctions.besselix(nu, x) = exp(-x) I_nu(x) for a non-negative order
+# and a non-negative argument. The C++ standard library's `std::cyl_bessel_i`
+# has no scaled form and is not portable (see `bessel_modified.jl`), so the
+# call emits RK's own recorded algorithm, which an AD compiler differentiates
+# in the argument. The order is data: a derivative in it is not provided. The
+# guard reports a negative or infinite order or argument as a math domain
+# error before the recorded source runs; SpecialFunctions throws at an
+# infinite argument too. A NaN operand gives NaN.
+function _cpp_besselix(ctx, args)
+    length(args) == 2 || _cpp_error(ctx, "besselix with ", length(args),
+        " arguments is not translated yet; the two-argument form is")
+    order, argument = _cpp_value.(Ref(ctx), args)
+    order.T in (Float64, Int64, Int32) && argument.T === Float64 || _cpp_error(ctx,
+        "besselix requires a Float64 argument and a Float64 or integer order, got ",
+        Any[order.T, argument.T])
+    nu = _cpp_name!(ctx, :bessel_order)
+    _cpp_line!(ctx, "auto $nu = static_cast<double>($(order.code));")
+    x = _cpp_name!(ctx, :bessel_argument)
+    _cpp_line!(ctx, "auto $x = $(argument.code);")
+    _cpp_guard!(ctx, "$nu < 0 || $x < 0 || std::isinf($nu) || std::isinf($x)", 4,
+                "std::domain_error(\"RK besselix domain\")")
+    _cpp_call(ctx, _besselix_nonnegative, Any[_CppValue(nu, Float64), _CppValue(x, Float64)])
+end
+
 # The C++ standard library's error functions are total: every finite or
 # infinite operand has a value and NaN propagates, so neither runtime mode
 # needs a domain guard or an error channel for them.
