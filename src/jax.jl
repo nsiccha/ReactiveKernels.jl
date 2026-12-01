@@ -335,16 +335,32 @@ function _jax_common_extent(ctx, args::Vector{_PyVal})
                                     a.padded, a.origin, a.field_extents)
      for a in args]
 end
+# A vector's adjoint or transpose, stored as the vector's one axis.
+_jax_adjoint_vector(@nospecialize(T)) = _jax_vector_like(T) && !(T <: AbstractVector)
+# An adjoint vector as the matrix of one row it is, stored with both axes and
+# padded along its second, as the vector is along its one. What reads it as a
+# matrix (an entry `x'[1, j]`, a size, a concatenation, a broadcast of adjoint
+# vectors alone) takes this form; beside another array in a broadcast the one
+# stored axis already aligns as the row (NumPy aligns trailing axes).
+_jax_row_matrix(x::_PyVal) = _PyVal(_py_atom(x.code) * "[None, :]", Matrix{eltype(x.T)},
+    x.static, x.extent, x.limit, isempty(x.extent) ? 0 : 2)
+_jax_row_matrices(args::Vector{_PyVal}) =
+    _PyVal[_jax_adjoint_vector(a.T) ? _jax_row_matrix(a) : a for a in args]
+# A broadcast's operands, when its arrays are adjoint vectors alone
+# (`f.(x')`, `clamp.(x', lo', hi')`, `2 .* x'`): Julia's result is a matrix
+# of one row, and NumPy's over their stored axes would be a vector, so each
+# broadcasts as its row.
+_jax_row_operands(args::Vector{_PyVal}) =
+    any(a -> _jax_adjoint_vector(a.T), args) &&
+    !any(a -> _jax_rank(a.T) > 0 && !_jax_adjoint_vector(a.T), args) ?
+    _jax_row_matrices(args) : args
 # The padded axes an elementwise function of `x` keeps: `x`'s, unless `x` is
 # an adjoint vector, whose result (typed a matrix) is stored with one axis.
-_jax_adjoint_vector(@nospecialize(T)) = _jax_vector_like(T) && !(T <: AbstractVector)
 _jax_padded_like(x::_PyVal) = _jax_adjoint_vector(x.T) ? 0 : _jax_padded_axes(x)
-# The padded axes of a broadcast of rank `R` over `args`, when its stored
-# array has all `R` axes: an operand other than an adjoint vector gives it
-# them (an adjoint vector alone keeps its one stored axis).
-_jax_broadcast_padded(args, R::Int) =
-    R >= 2 && any(a -> _jax_rank(a.T) > 0 && !_jax_adjoint_vector(a.T), args) ?
-    _jax_padded_union(args) : 0
+# The padded axes of a broadcast of rank `R` over `args`. Its stored array
+# has all `R` axes: adjoint vectors alone broadcast as rows
+# (`_jax_row_operands`), and beside another array that array has them.
+_jax_broadcast_padded(args, R::Int) = R >= 2 ? _jax_padded_union(args) : 0
 # An elementwise result over arrays of one shape (`A + B`, `-A`, `c * A`)
 # keeps their padded axes.
 function _jax_elementwise_result(f, args::Vector{_PyVal}, code::AbstractString)
@@ -1488,6 +1504,9 @@ function _jax_index(ctx::_JaxContext, x::_PyVal, indices; target::Bool = false)
         return x
     end
     _jax_is_array(x.T) || _jax_error("indexing a value of type `", x.T, "`", _jax_where(ctx))
+    # An adjoint vector is read as the matrix of one row it is (`x'[1, j]`,
+    # `x'[:, j]`, `x'[k]`), not by its one stored axis.
+    !target && _jax_adjoint_vector(x.T) && (x = _jax_row_matrix(x))
     prefix = target ? nothing : _jax_prefix(ctx, x, indices)
     prefix === nothing || return prefix
     # Tuple arrays cross to JAX as columns. Host arrays retain their rows,
@@ -4977,10 +4996,7 @@ function _jax_array_arithmetic(ctx::_JaxContext, f, args::Vector{_PyVal})
     end
     # Adjoint vectors are stored with their sole non-singleton axis. Give
     # broadcasting their logical matrix rank before aligning trailing axes.
-    values = [_jax_adjoint_vector(a.T) ?
-        _PyVal(_py_atom(a.code) * "[None, :]", Matrix{eltype(a.T)}, a.static,
-               a.extent, a.limit, isempty(a.extent) ? 0 : 2) : a for a in args]
-    v = _jax_broadcast(ctx, f, values)
+    v = _jax_broadcast(ctx, f, _jax_row_matrices(args))
     T = _jax_return_type(f, Any[a.T for a in args])
     _PyVal(v.code, T, v.static, v.extent, v.limit, v.padded, v.origin, v.field_extents)
 end
@@ -6292,6 +6308,8 @@ function _jax_function_call(ctx::_JaxContext, ::typeof(size), args::Vector{_PyVa
         return _jax_function_call(ctx, size, [_jax_column(x, 1); args[2:end]])
     ctx.host === nothing && !isempty(x.extent) && _jax_is_array(x.T) && !_jax_ragged(x.T) &&
         return _jax_padded_size(ctx, x, args[2:end])
+    # An adjoint vector's sizes are its one-row matrix's, not its stored axis's.
+    _jax_adjoint_vector(x.T) && (args = _PyVal[_jax_row_matrix(x); args[2:end]])
     shape = ctx.host === nothing ? _py_atom(args[1].code) * ".shape" : "np.shape(" * args[1].code * ")"
     length(args) == 2 || return _PyVal(shape, NTuple{_jax_rank(args[1].T),Int}, true)
     d = args[2]
@@ -6471,6 +6489,8 @@ function _jax_record_prefix!(scope, extent, count, tail)
     scope.prefixed_extents[extent] = (count + prefix, core)
 end
 function _jax_function_call(ctx::_JaxContext, ::typeof(vcat), args::Vector{_PyVal})
+    # An adjoint vector is a row of the result (`[x'; y']`).
+    args = _jax_row_matrices(args)
     parts = String[_jax_is_array(a.T) ? a.code : "jnp.atleast_1d(" * a.code * ")" for a in args]
     padded = findall(a -> !isempty(a.extent), args)
     # A padded vector last (a scan's steps after its seeds): the result's
@@ -6756,8 +6776,10 @@ function _jax_repeat(ctx::_JaxContext, x::_PyVal, inner::Union{Nothing,Vector{_P
         (code = "jnp.tile(" * code * ", (" * join(reps, ", ") * (r == 1 ? ",))" : "))"))
     _jax_typed_result(Array{eltype(x.T),r}, [x; counts], code)
 end
-# `hcat` of scalars, vectors (columns) and matrices.
+# `hcat` of scalars, vectors (columns) and matrices; an adjoint vector is its
+# matrix of one row.
 function _jax_function_call(ctx::_JaxContext, ::typeof(hcat), args::Vector{_PyVal})
+    args = _jax_row_matrices(args)
     columns = map(args) do a
         r = _jax_rank(a.T)
         r == 0 ? "jnp.reshape(" * a.code * ", (1, 1))" :
@@ -6951,6 +6973,8 @@ function _jax_function_call(ctx::_JaxContext, ::typeof(collect), args::Vector{_P
     x.T isa Type && x.T <: AbstractRange &&
         return _PyVal(x.code, Vector{eltype(x.T)}, x.static, x.extent)
     _jax_is_array(x.T) || _jax_error("`collect` of `", x.T, "`", _jax_where(ctx))
+    # An adjoint vector collects to its matrix of one row.
+    _jax_adjoint_vector(x.T) && return _jax_row_matrix(x)
     _PyVal(x.code, Array{eltype(x.T),ndims(x.T)})
 end
 _jax_function_call(ctx::_JaxContext, ::typeof(cumsum), args::Vector{_PyVal}) =
@@ -7210,6 +7234,7 @@ function _jax_broadcast(ctx::_JaxContext, f, args::Vector{_PyVal})
         fixed = Tuple(_jax_dataless(a) ? a.T.instance : nothing for a in args)
         return _jax_broadcast(ctx, _JaxStableForm(f, fixed), args[.!_jax_dataless.(args)])
     end
+    args = _jax_row_operands(args)
     # A packed row computes each element only when a consumer visits it.
     if ctx.host === nothing && ctx.mod.layout === :chains &&
        any(a -> a.T isa Type && a.T <: AbstractVector && !isempty(a.extent), args) && all(a -> a.T isa Type &&
