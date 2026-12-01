@@ -661,34 +661,68 @@ end
     @test only(plan.responses).family === MvNormalCholeskyFam
 end
 
-# The bracketed spelling remains for consumers that still generate it. It
-# states the same response, and reads each mean as a location that
-# broadcasts down the rows.
-@testset "bracketed joint compatibility form" begin
+# Model code states the rows it draws. RKPPL once also read a vector of
+# outcome columns under an undotted law as one joint draw per row; in Julia
+# `[mu1, mu2]` is a vector of columns, which `MvNormalCholesky` does not
+# accept. That spelling is refused. Requirement: the user direction
+# `julian-model-syntax` (the explicit Julia spelling "becomes the only way"),
+# `Portfolio:vortest/decisions/2026-11-21T14-32-22-844-0jqnomb`.
+@testset "a vector of outcome columns is refused" begin
     F2 = quote
         L_scales[1:2] .~ Exponential.(1.0)
         L_L_corr ~ LKJCholesky(2, 2.0)
         L = L_scales .* L_L_corr
     end
-    bracketed = lower_rkppl(_corr_surface(F2.args...,
-        :([y1, y2] ~ MvNormalCholesky([mu1, mu2], L))),
-        (:y1, :y2, :x); conditioned = (:y1, :y2, :x))
-    rows = _corr_plan2()
-    a, b = only(bracketed.responses), only(rows.responses)
-    @test (a.family, a.response, a.extra_responses, a.predictor, a.extra_predictors,
-        a.factor_scales, a.factor_corr, a.label) == (b.family, b.response,
-        b.extra_responses, b.predictor, b.extra_predictors, b.factor_scales,
-        b.factor_corr, b.label)
-    bound_a, bound_b = bind_data(bracketed, _corr_data2()), bind_data(rows, _corr_data2())
-    @test string(kernel_expr(bound_a, assign_layout(bound_a))) ==
-        string(kernel_expr(bound_b, assign_layout(bound_b)))
-    # refused: the bracketed form groups rows with `~`, never `.~` (P3)
-    @test_throws SurfaceLoweringError lower_rkppl(
-        _corr_surface(F2.args...,
-            :([y1, y2] .~ MvNormalCholesky([mu1, mu2], L))), (:y1, :y2, :x); conditioned = (:y1, :y2, :x))
-    # refused: `Normal` over a vector mean and matrix factor is a Julia MethodError (P3; malformed distribution)
-    @test_throws SurfaceLoweringError lower_rkppl(
-        _corr_surface(F2.args..., :([y1, y2] ~ Normal([mu1, mu2], L))), (:y1, :y2, :x); conditioned = (:y1, :y2, :x))
+    names = (:y1, :y2, :x)
+    refusal(statement; kwargs...) = try
+        lower_rkppl(_corr_surface(F2.args..., statement), names; kwargs...)
+        nothing
+    catch e
+        e
+    end
+    former = :([y1, y2] ~ MvNormalCholesky([mu1, mu2], L))
+    # refused: the former joint statement, with its own rows in the message
+    e = refusal(former; conditioned = names)
+    @test e isa SurfaceLoweringError
+    @test occursin("`[y1, y2] ~ MvNormalCholesky([mu1, mu2], L)`: a vector " *
+        "literal left of `~` is not a sampling target", e.message)
+    @test occursin("`eachrow(hcat(y1, y2)) .~ MvNormalCholesky.(" *
+        "eachrow(hcat(mu1, mu2)), Ref(L))`", e.message)
+    # refused: the same statement over names that are bound but not conditioned
+    e = refusal(former)
+    @test e isa SurfaceLoweringError
+    @test occursin("is not a sampling target", e.message)
+    # refused: every other statement with a vector target
+    for statement in (:([y1, y2] .~ MvNormalCholesky([mu1, mu2], L)),
+            :([y1, y2] ~ Normal([mu1, mu2], L)),
+            :([y1, y2] ~ MvNormalCholesky([mu1], L)),
+            :([y1] ~ MvNormalCholesky([mu1], L)),
+            :([] ~ MvNormalCholesky([], L)))
+        e = refusal(statement; conditioned = names)
+        @test e isa SurfaceLoweringError
+        @test occursin("is not a sampling target", e.message)
+    end
+    # refused: a model call that supplies the outcome values
+    model = RKPPLModel(_corr_surface(F2.args..., former), @__MODULE__)
+    e = try
+        model() | (; y1 = [0.5, -0.2], y2 = [0.1, 0.4], x = [0.5, -1.0])
+        nothing
+    catch e
+        e
+    end
+    @test e isa SurfaceLoweringError
+    @test occursin("is not a sampling target", e.message)
+    # refused: a merge override in the former spelling
+    rows = RKPPLModel(_corr_surface(F2.args..., :(eachrow(hcat(y1, y2)) .~
+        MvNormalCholesky.(eachrow(hcat(mu1, mu2)), Ref(L)))), @__MODULE__)
+    e = try
+        merge(rows, former)
+        nothing
+    catch e
+        e
+    end
+    @test e isa SurfaceLoweringError
+    @test occursin("is not a sampling target", e.message)
 end
 
 # Warm bytes of one gradient call, behind a function barrier so that the

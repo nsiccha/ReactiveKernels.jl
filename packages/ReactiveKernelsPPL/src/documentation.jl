@@ -113,7 +113,7 @@ function _documentation_statement(ex, docs, file, line, definition)
         end
         lhs = _documentation_lhs(st)
         # A docstring before rows of columns documents each column.
-        names = lhs isa Expr && lhs.head in (:vect, :tuple) ? lhs.args :
+        names = Meta.isexpr(lhs, :tuple) ? lhs.args :
             _is_row_columns(lhs) ? lhs.args[2].args[2:end] : (lhs,)
         for name in names
             path = _documentation_path(name)

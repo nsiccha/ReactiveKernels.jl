@@ -417,9 +417,9 @@ scan-state precedent). A Gaussian-identity response may likewise name a
 mirror).
 
 
-Joint correlated-outcomes responses (`MvNormalCholeskyFam`, SB
-`[y1..yK] ~ MvNormalCholesky([mu1..muK], L)`) use the trailing joint
-fields, built with keywords (`extra_responses=`, `factor_scales=`,
+Joint correlated-outcomes responses (`MvNormalCholeskyFam`,
+`eachrow(hcat(y1, …, yK)) .~ MvNormalCholesky.(eachrow(hcat(mu1, …, muK)), Ref(L))`)
+use the trailing joint fields, built with keywords (`extra_responses=`, `factor_scales=`,
 `factor_corr=`); every other family leaves them at their defaults:
 
 - `extra_responses`: joint outcome columns after `response`
@@ -6065,8 +6065,8 @@ function _validate_zib_response(r::LikelihoodSpec, plan::StructuralPlan)
     return nothing
 end
 
-# Joint correlated-outcomes responses (SB
-# `[y1..yK] ~ MvNormalCholesky([mu1..muK], L)`): K outcome columns (lead +
+# Joint correlated-outcomes responses (`eachrow(hcat(y1, …, yK)) .~
+# MvNormalCholesky.(eachrow(hcat(mu1, …, muK)), Ref(L))`): K outcome columns (lead +
 # tail) with K identity-link mean predictors (lead + `extra_predictors`,
 # reused from the CategoricalLogit shape) and one LKJ factor (scales +
 # Cholesky pieces linked explicitly). Widths are structural (K =

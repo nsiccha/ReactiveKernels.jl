@@ -64,6 +64,16 @@ of reporting that adapter failure as rejection of the joint response.
 | `remaining_evaluation.log`, `remaining_reference.tsv` | Other 37 accepted by RKPPL | Executed meanings and failures beyond the agreement subset |
 | `followup_evaluation.log`, `followup_reference.tsv` | A30, A15c, C04b, C07b | Explicit integer state and supplied observations; all four agree |
 | `power_evaluation.log`, `power_reference.tsv` | P01–P08 | Literal versus dynamic, scalar versus dotted powers |
+| `joint_refusal_evaluation.log` | J01–J04, lowering only, at ReactiveKernelsPPL 0.1.299 | Later change, not baseline: a vector sampling target is refused |
+
+From ReactiveKernelsPPL 0.1.299 a `~` or `.~` statement whose left-hand side
+is a vector literal is refused at lowering. J01 and J03 are then refused for
+that reason, which agrees with Julia's error for both. The baseline tables
+are unchanged: at 0.1.287, J01 was refused for its data factor and J03
+lowered. `joint_refusal_evaluation.log` records the four J cases at 0.1.299
+with `CENSUS_CASES=J01,J02,J03,J04 CENSUS_LOWER_ONLY=1`, run in a session
+that had loaded that source, so it carries no wrapper receipt. J02 lowers as
+a general row density and J04 as the structural joint response.
 
 The raw logs contain constrained values and separate prior/likelihood
 totals. The TSVs contain complete errors and named hand-written-density

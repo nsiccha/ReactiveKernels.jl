@@ -16,6 +16,25 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.1.299
+
+**Breaking:** the bracketed joint-response form is removed.
+`[y1, y2] ~ MvNormalCholesky([mu1, mu2], L)` is refused at lowering, and so
+is every other `~` or `.~` statement whose left-hand side is a vector
+literal. Write the rows the statement draws:
+`eachrow(hcat(y1, y2)) .~ MvNormalCholesky.(eachrow(hcat(mu1, mu2)), Ref(L))`.
+Since 0.1.293 that statement lowers to the same joint response and generates
+the same kernel. The refusal prints the refused statement respelled as rows.
+
+One model needs more than the respelling. `hcat` joins columns of one
+length, so a mean that is one number beside a mean with one value per row is
+written as a column, for example `fill(a, length(x))`. The bracketed form
+read each mean as a location that broadcast down the rows.
+
+`merge` refuses an override written in the bracketed form with the same
+message. A joint response is still replaced and pinned by its outcome
+columns, through its row statement.
+
 ## 0.1.298
 
 A dotted `@plate` cell accepts a caller-owned law again:

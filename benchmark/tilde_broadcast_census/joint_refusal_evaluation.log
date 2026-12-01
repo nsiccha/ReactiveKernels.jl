@@ -1,0 +1,29 @@
+RKPPL 0.1.299 at /home/niko/.local/state/kb-agents-worktrees/ReactiveKernels-wren-vector-broadcast/packages/ReactiveKernelsPPL
+RK    0.1.462 at /home/niko/.local/state/kb-agents-worktrees/ReactiveKernels-wren-vector-broadcast
+Julia 1.10.12
+
+### J01 | begin ; t ~ Normal(0, 1) ; m1 = mu1 .+ t ; [y1, y2] ~ MvNormalCholesky([m1, mu2], L) ; end
+    julia: MethodError: an MvNormal's mean is a vector of numbers, not of vectors
+    REFUSED (lowering) SurfaceLoweringError: SurfaceLoweringError: `[y1, y2] ~ MvNormalCholesky([m1, mu2], L)`: a vector literal left of `~` is not a sampling target. Rows of outcome columns are one joint draw each, written `eachrow(hcat(y1, y2)) .~ MvNormalCholesky.(eachrow(hcat(m1, mu2)), Ref(L))`. `hcat` joins columns of one length, so a mean that is one number is written as a column, for example `fill(m, n)` with `n` the number of rows
+
+### J02 | begin ; t ~ Normal(0, 1) ; m1 = mu1 .+ t ; eachrow(hcat(y1, y2)) .~ MvNormalCholesky.(eachrow(hcat(m1, mu2)), Ref(L)) ; end
+    julia: valid: one bivariate normal per row
+    LOWERED (validated; no kernel built)
+      parameters: SampledParameter(:t, :normal, (arg1 = 0, arg2 = 1), nothing, :t)
+      external_observations: SampledParameter(:y1, :external, (rhs = :(ReactiveKernelsPPL.LogDensity(ReactiveKernelsPPL._ppl_mvnormal_cholesky_logdensity, Main.Probe.eachrow(Base.hcat(m1, mu2)), Main.Probe.Ref(L))), geometry = nothing, broadcast = true, constructor_broadcast = true, observation = :(eachrow(hcat(y1, y2)))), nothing, :y1)
+
+### J03 | begin ; t ~ Normal(0, 1) ; m1 = mu1 .+ t ; L_scales[1:2] .~ Exponential.(1.0) ; L_L_corr ~ LKJCholesky(2, 2.0) ; L = L_scales .* L_L_corr ; [y1, y2] ~ MvNormalCholesky([m1, mu2], L) ; end
+    julia: as J01: MethodError, an MvNormal's mean is a vector of numbers
+    REFUSED (lowering) SurfaceLoweringError: SurfaceLoweringError: `[y1, y2] ~ MvNormalCholesky([m1, mu2], L)`: a vector literal left of `~` is not a sampling target. Rows of outcome columns are one joint draw each, written `eachrow(hcat(y1, y2)) .~ MvNormalCholesky.(eachrow(hcat(m1, mu2)), Ref(L))`. `hcat` joins columns of one length, so a mean that is one number is written as a column, for example `fill(m, n)` with `n` the number of rows
+
+### J04 | begin ; t ~ Normal(0, 1) ; m1 = mu1 .+ t ; L_scales[1:2] .~ Exponential.(1.0) ; L_L_corr ~ LKJCholesky(2, 2.0) ; L = L_scales .* L_L_corr ; eachrow(hcat(y1, y2)) .~ MvNormalCholesky.(eachrow(hcat(m1, mu2)), Ref(L)) ; end
+    julia: as J02: valid, one bivariate normal per row
+    LOWERED (validated; no kernel built)
+      array_parameters: ArrayParameter(:L_scales, :exponential, (arg1 = 1.0,), Any[2], nothing, :L_scales)
+      array_parameters: ArrayParameter(:L_L_corr, :lkj_cholesky, (arg1 = 2.0,), Any[2, 2], nothing, :L_L_corr)
+      parameters: SampledParameter(:t, :normal, (arg1 = 0, arg2 = 1), nothing, :t)
+      responses: LikelihoodSpec(MvNormalCholeskyFam, IdentityLink, :y1, :m1, nothing, nothing, ResponseEvidence(:none, nothing, nothing), :y1_y2_resp, nothing, nothing, nothing, nothing, [:y2_joint_2], Symbol[], nothing, nothing, Symbol[], nothing, [:y2], :L_scales, :L_L_corr, nothing, Union{Real, Symbol}[], Union{Nothing, Real, Symbol, ScalePredictorRef}[], nothing, Union{Int64, Symbol}[], nothing, nothing, nothing, nothing, nothing, NamedTuple[], nothing)
+
+RAN 4 of 219 cases
+
+DONE 219 cases defined
