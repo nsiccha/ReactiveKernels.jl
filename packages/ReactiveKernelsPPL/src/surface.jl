@@ -11047,8 +11047,14 @@ end
 # step that is refused leaves nothing behind: no interned name, definition or
 # predictor of the attempt reaches the plan.
 function _lowering_admits(step, ctx, predictors, pred_idx, coefuse)
-    trial = _lowering_state_copy((; ctx, predictors, pred_idx, coefuse),
-        IdDict{Any,Any}())
+    state = (; ctx, predictors, pred_idx, coefuse)
+    # A container is copied as its own type, so the copy has the state's type.
+    # Stating it keeps the trial on the lowering compiled for that state: read
+    # through the untyped table of copies, inference took the copied context
+    # for an unknown one and compiled the lowering a second time, where every
+    # shape test compares an unknown value with Symbols
+    # (`ReactiveKernels._symbol_in`, construction_iteration.jl).
+    trial = _lowering_state_copy(state, IdDict{Any,Any}())::typeof(state)
     try
         step(trial.ctx, trial.predictors, trial.pred_idx, trial.coefuse)
         return true
@@ -11075,7 +11081,7 @@ function _split_linked_definitions(ast::Expr, names::Set{Symbol}, mod::Module,
     taken = union(data, _expr_names(ast))
     out = Any[]
     for st in ast.args
-        call = Meta.isexpr(st, :(=), 2) && st.args[1] in names ?
+        call = Meta.isexpr(st, :(=), 2) && _symbol_in(st.args[1], names) ?
             _inverse_link_call(st.args[2], mod) : nothing
         if call === nothing || call.arg isa Symbol
             push!(out, st)
@@ -11104,7 +11110,8 @@ function _lower_argument_use(lhs, slot, value, ctx, predictors, pred_idx,
     # A definition the model names is read through what it is: an inverse link
     # over an argument reaches the law in link space, as the same link written
     # in the slot does, so naming a value does not change the density code.
-    argument = value isa Symbol ? get(ctx.detmap, _alias_target(value, ctx), nothing) : value
+    argument = value isa Symbol ?
+        _symbol_get(ctx.detmap, _alias_target(value, ctx), nothing) : value
     call = _inverse_link_call(argument, ctx.mod)
     # A named definition whose argument is an expression is split, so the
     # argument is computed once (`_split_linked_definitions`). Where it could
@@ -11113,7 +11120,7 @@ function _lower_argument_use(lhs, slot, value, ctx, predictors, pred_idx,
     # would compute it a second time.
     target = value isa Symbol ? _alias_target(value, ctx) : nothing
     retained = call !== nothing && target !== nothing &&
-        target in ctx.value_defs && !(call.arg isa Symbol)
+        _symbol_in(target, ctx.value_defs) && !(call.arg isa Symbol)
     if call !== nothing && !retained &&
             (call.dotted || _canon_shape(call.arg, ctx) === :scalar)
         # `exp.(eta)` written in the slot over a named predictor has always

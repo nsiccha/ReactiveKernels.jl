@@ -54,7 +54,8 @@ function _plate_fold_binding(op::_KernelSourceOp, ex, names)
     mod = op.mod
     _kernel_constant_callable(mod, ex) || return nothing
     root = ex isa Expr ? first(ex.args) : ex
-    (root in names || root in _source_capture_names(op.f)) && return nothing
+    root isa Symbol && (root in names || root in _source_capture_names(op.f)) &&
+        return nothing
     ex isa GlobalRef ? getglobal(ex.mod, ex.name) : _kernel_resolve_binding(mod, ex)
 end
 

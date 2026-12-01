@@ -181,7 +181,10 @@ end
 # finite. A literal factor stays as written.
 function _spf_folded!(ctx::_SPFCtx, c)
     _spf_reads_value(c) || return c
-    k = findfirst(p -> first(p) == c, ctx.factors)
+    # A factor is an expression or a name; its type stays hidden from the
+    # comparison (`_untyped`, construction_iteration.jl).
+    factor = _untyped(c)
+    k = findfirst(p -> first(p) == factor, ctx.factors)
     k === nothing || return last(ctx.factors[k])
     name = Symbol(ctx.prefix, "_factor_", length(ctx.factors) + 1)
     push!(ctx.factors, c => name)

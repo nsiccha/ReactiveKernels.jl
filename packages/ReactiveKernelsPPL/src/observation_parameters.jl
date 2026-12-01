@@ -59,7 +59,7 @@ function _observation_port(name::Symbol, bindings, port::Symbol)
     cid(v) = ReactiveKernels.canon_id(graph, v.id)
     needed = ReactiveKernels._needed_have(graph, selected, Set(cid.(selected.have)))
     ids = Set(cid.(needed))
-    names = [v.name for v in selected.have if cid(v) in ids]
+    names = Symbol[v.name for v in selected.have if cid(v) in ids]
     callee = Expr(:call, GlobalRef(@__MODULE__, :_observation_parameter_graph),
         QuoteNode(name), Expr(:tuple, QuoteNode.(names)...), QuoteNode(port))
     return Expr(:call, callee, (deepcopy(bindings[n]) for n in names)...)
@@ -83,7 +83,7 @@ function _predictive_fields(endpoint)
     fields === nothing && return nothing
     ctor = endpoint.args[1]
     name = ctor isa GlobalRef ? ctor.name : ctor
-    schema = get(_OBSERVATION_PARAMETERS, name, nothing)
+    schema = _symbol_get(_OBSERVATION_PARAMETERS, name, nothing)
     positional = if schema === nothing
         # Location-scale laws may use their own parameter names and order.
         any(a -> Meta.isexpr(a, :parameters), endpoint.args) || return fields

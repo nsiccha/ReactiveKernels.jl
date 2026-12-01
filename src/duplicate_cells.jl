@@ -152,7 +152,8 @@ function _cell_row_use(x, name::Set{Symbol}, params, names, mod, ctx)
     elseif x.head === :comparison
         carried = parts(x.args[1:2:end])
         carried === nothing && return nothing
-        carried && any(op -> op in (:(===), :(!==), :≡, :≢), x.args[2:2:end]) && return nothing
+        carried && any(op -> _symbol_in(op, (:(===), :(!==), :≡, :≢)), x.args[2:2:end]) &&
+            return nothing
         return :none
     elseif x.head === :(=) && first(x.args) isa Symbol
         u = use(last(x.args))

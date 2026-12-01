@@ -3833,7 +3833,8 @@ _swap_expr(ex, old, new) = ex == old ? new :
 # (`_link_space_arms`).
 function _with_converted_arm(cell, law, bindings, converted)
     isempty(converted) && return cell
-    own = Pair[haskey(converted, port) ? converted[port].port => converted[port].value :
+    own = Pair[_symbol_haskey(converted, port) ?
+        converted[port::Symbol].port => converted[port::Symbol].value :
         port => value for (port, value) in bindings]
     usable = foldl((a, b) -> :($a & $b), Any[c.usable for c in values(converted)])
     arm = _swap_expr(cell, _law_object(law, bindings...), _law_object(law, own...))
