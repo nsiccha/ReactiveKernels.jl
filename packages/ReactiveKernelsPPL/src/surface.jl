@@ -5081,7 +5081,8 @@ function _expand_plates(args, data::Set{Symbol};
             end
             arg = _expand_cell_scans(arg)
             arg, locals = _scope_plate_locals(arg, plate_locals, taken)
-            stmts, stx, prm = _desugar_plate(arg, pl, plate_data; broadcasts, arrays, mod)
+            stmts, stx, prm = _desugar_plate(arg, pl, plate_data; broadcasts, arrays, mod,
+                names = value_names)
             _array_entry_values!(arrays, definitions)
             for st in stmts
                 pl > 0 && push!(expanded, LineNumberNode(pl))
@@ -5202,7 +5203,7 @@ end
 
 function _desugar_plate(st::Expr, line::Int, data::Set{Symbol}; mod::Module = Main,
         broadcasts::Dict{Symbol,Vector{Symbol}} = Dict{Symbol,Vector{Symbol}}(),
-        arrays::Set{Symbol} = Set{Symbol}())
+        arrays::Set{Symbol} = Set{Symbol}(), names::Set{Symbol} = data)
     (length(st.args) == 3 && st.args[3] isa Expr &&
         st.args[3].head === :for) ||
         _sfail("`@plate` takes `@plate for i in R ... end` exactly")
@@ -5261,13 +5262,13 @@ function _desugar_plate(st::Expr, line::Int, data::Set{Symbol}; mod::Module = Ma
         !isempty(_data_only_cell_observations(cells, ivar, data)))
     (selected || scanned) &&
         return _desugar_selected_plate(cells, ivar, rkind, line, data, plate_defs;
-            broadcasts, arrays, mod)
+            broadcasts, arrays, mod, names)
     (rkind[1] === :levels || _plate_has_array_cells(cells)) &&
         return _desugar_array_plate(cells, ivar, rkind, line, data,
             plate_defs)
     (reads_arrays || _plate_needs_retained_cells(cells, ivar)) &&
         return _desugar_selected_plate(cells, ivar, rkind, line, data, plate_defs;
-            broadcasts, arrays, mod)
+            broadcasts, arrays, mod, names)
     # Cell locals bound from a per-index value (they vary with the loop
     # variable, so arithmetic over them vectorizes in the desugar).
     pidx = Set{Symbol}()
@@ -5437,7 +5438,7 @@ end
 # Slicing a fully computed vector would evaluate arithmetic in unselected cells.
 function _desugar_selected_plate(cells, ivar, rkind, line, data, plate_defs; mod::Module = Main,
         broadcasts::Dict{Symbol,Vector{Symbol}} = Dict{Symbol,Vector{Symbol}}(),
-        arrays::Set{Symbol} = Set{Symbol}())
+        arrays::Set{Symbol} = Set{Symbol}(), names::Set{Symbol} = data)
     indices = _plate_index_values(rkind)
     locals = Pair{Symbol,Any}[]
     out = Expr[]
@@ -5574,7 +5575,8 @@ function _desugar_selected_plate(cells, ivar, rkind, line, data, plate_defs; mod
             end
             if _expr_has_sym(ex, ivar) || any(n -> _expr_has_sym(ex, n), lnames) ||
                     _retained_cell_expr(ex, ivar, Set{Symbol}()) ||
-                    (_is_broadcast_sample(c) && ex isa Union{Symbol,Expr})
+                    (_is_broadcast_sample(c) && ex isa Union{Symbol,Expr} &&
+                     !_cell_module_binding(ex, mod, names))
                 nm = ReactiveKernels._kernel_gensym(:_rkppl_selected)
                 _is_broadcast_sample(c) &&
                     (ex = _cell_index_vector_gather(ex, ivar, data, locals, arrays))
@@ -5610,6 +5612,28 @@ function _desugar_selected_plate(cells, ivar, rkind, line, data, plate_defs; mod
     end
     _emit_cell_values!(out, values, plate_defs)
     return out, ctx, params
+end
+
+# A dotted cell's argument that names a binding of the model module, not a
+# model value, is that one object in every cell: a function or kernel
+# (`LogDensity.(score, loc[i], sigma)`), a type, or another constant that is
+# neither a number nor an array, written bare or through a module path
+# (`Laws.score`). A flat response reads such a name the same way
+# (`y .~ LogDensity.(score, loc, sigma)`), as a Julia loop body reads its
+# module's global. It has no value per index, so it gets no column of its
+# own. The names are the ones a call's arguments resolve
+# (`_resolve_value_name`, `_resolve_function_arg`): a model name shadows the
+# binding, and a constant number or array stays an input name.
+function _cell_module_binding(ex, mod::Module, names::Set{Symbol})
+    if ex isa Symbol
+        return _resolve_value_name(ex, mod, names) isa GlobalRef ||
+            _resolve_function_arg(ex, mod, names, "cell argument") isa GlobalRef
+    end
+    Meta.isexpr(ex, :., 2) && ex.args[2] isa QuoteNode &&
+        ex.args[2].value isa Symbol || return false
+    m = _value_path_module(ex.args[1], mod, names)
+    m !== nothing && isdefined(m, ex.args[2].value) || return false
+    return !(getfield(m, ex.args[2].value) isa Union{Number,AbstractArray,Module})
 end
 
 # A dotted observation cell broadcasts over each argument's entries, so an

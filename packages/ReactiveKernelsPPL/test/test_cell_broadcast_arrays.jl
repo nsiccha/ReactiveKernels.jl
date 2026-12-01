@@ -18,6 +18,19 @@ ReactiveKernels.@kernel _cba_score(value, mu, sigma) = begin
     return -0.5 * log(2pi) - log(sigma) - 0.5 * r * r
 end
 _cba_normal_lpdf(value, mu, sigma) = -0.5 * log(2pi) - log(sigma) - 0.5 * ((value - mu) / sigma)^2
+# The same law reached through a module path, a law that takes a constant
+# object among its arguments, and a module function whose name a model
+# definition reuses.
+module CellBroadcastLaws
+normal_lpdf(value, mu, sigma) = -0.5 * log(2pi) - log(sigma) - 0.5 * ((value - mu) / sigma)^2
+end
+struct _CbaShift
+    by::Float64
+end
+const _CBA_SHIFT = _CbaShift(0.125)
+_cba_shifted_lpdf(value, shift::_CbaShift, mu, sigma) =
+    _cba_normal_lpdf(value, mu + shift.by, sigma)
+_cba_shadowed(value) = value
 _cba_gather(raw, rows) = [raw[r] for r in rows]
 _cba_reader_value(d, q, i) = d.dose[i] .* exp.(-exp(q.a) .* d.x[i])
 
@@ -79,6 +92,19 @@ function _cba_case(kind)
     kind === :sampling_function && return (nothing,
         :(y[i] .~ LogDensity.(_cba_normal_lpdf, a .+ b .* x[i], sigma)),
         (d, q, i) -> logpdf.(Normal.(q.a .+ q.b .* d.x[i], q.sigma), d.y[i]))
+    # The law and its arguments may name module bindings: each is one object
+    # for every index, not a value per index. A model name shadows a module
+    # function of the same name and stays a model value.
+    kind === :sampling_path && return (nothing,
+        :(y[i] .~ LogDensity.(CellBroadcastLaws.normal_lpdf, a .+ b .* x[i], sigma)),
+        (d, q, i) -> logpdf.(Normal.(q.a .+ q.b .* d.x[i], q.sigma), d.y[i]))
+    kind === :sampling_constant && return (nothing,
+        :(y[i] .~ LogDensity.(_cba_shifted_lpdf, _CBA_SHIFT, a .+ b .* x[i], sigma)),
+        (d, q, i) -> logpdf.(Normal.(q.a .+ q.b .* d.x[i] .+ 0.125, q.sigma), d.y[i]))
+    kind === :shadowed && return (
+        :(_cba_shadowed = a + b),
+        :(y[i] .~ Normal.(_cba_shadowed, sigma)),
+        (d, q, i) -> logpdf.(Normal(q.a + q.b, q.sigma), d.y[i]))
     # Link families located by a composed reader's cells.
     kind === :bernoulli_reader && return (
         :(eta = _cba_reader(x, dose, a)),
@@ -196,8 +222,9 @@ end
 # function), link families over a composed reader, per-index scalar and
 # array arguments, and a data-only definition as the response.
 @testset "dotted plate cells over arrays: sampling laws, links, per-index arguments, derived responses" begin
-    for kind in (:sampling_kernel, :sampling_function, :bernoulli_reader,
-            :poisson_reader, :scaled, :scaled_named, :array_scale, :nb2_scaled, :derived),
+    for kind in (:sampling_kernel, :sampling_function, :sampling_path,
+            :sampling_constant, :shadowed, :bernoulli_reader, :poisson_reader, :scaled,
+            :scaled_named, :array_scale, :nb2_scaled, :derived),
             sizes in _CBA_SIZES
         _cba_check(kind, sizes)
     end
