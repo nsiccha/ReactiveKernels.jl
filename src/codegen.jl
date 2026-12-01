@@ -4489,6 +4489,10 @@ Base.@nospecializeinfer function _plate_shared_invariants(
     held = bound === nothing ? Dict{ValueId,Symbol}() : copy(bound)
     last = canon_id(g, value.id)
     statements = Expr(:block)
+    # A source-typed invariant is a typed local here, where it is computed:
+    # every copy of the cells reads it, and none declares it again
+    # (`_lower_authored_plate_loop_native!`).
+    declared = Set{Symbol}()
     for (recipe_index, recipe) in enumerate(inner.recipes)
         output = only(recipe.outputs)
         cid = canon_id(g, output.id)
@@ -4500,6 +4504,8 @@ Base.@nospecializeinfer function _plate_shared_invariants(
                        for input in recipe.inputs]
             out = gensym(Symbol(:plate_, output.name))
             held[cid] = out
+            recipe.op isa _BoundConstant ||
+                _declare_typed_output!(statements, output, out, declared)
             _lower_plate_recipe_native!(statements, recipe, args, out,
                 Expr(:ref, _CALLABLES_ARG, op_offset + recipe_index), nothing;
                 slot_inlines = _inline_sources_enabled())
@@ -5449,6 +5455,9 @@ Base.@nospecializeinfer function _lower_authored_plate_loop_native!(
         declared = Set{Symbol}()
         for recipe in inner.recipes, output in recipe.outputs
             recipe.op isa _BoundConstant && continue
+            # An enclosing decision declared the invariants it holds (`bound`).
+            bound !== nothing && haskey(bound, canon_id(inner.graph, output.id)) &&
+                continue
             _declare_typed_output!(typed, output,
                 locals[canon_id(inner.graph, output.id)], declared)
         end

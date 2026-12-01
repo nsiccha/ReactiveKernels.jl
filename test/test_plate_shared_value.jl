@@ -17,8 +17,9 @@
 # condition written as a call on the value (`positive == true`), which no
 # plate decides. Results, exceptions and the order of every call agree, for
 # both arms, for a plate without cells, and with any one statement throwing.
-# A value that is not a `Bool` when the plate runs raises where the cell's
-# branch raises. A summed plate takes the seed of its total ahead of the named
+# A value declared a `Bool` is converted where it is assigned (ReactiveKernels
+# 0.1.443), so the decision reads the converted value, and a number that is no
+# `Bool` raises there, above the cells. A summed plate takes the seed of its total ahead of the named
 # value, and also when it has no cells, as the undecided plate does.
 module PlateSharedValueTests
 using ReactiveKernels, DifferentiationInterface, Test
@@ -42,6 +43,7 @@ test(c) = note(:test, c > 0)
 after(c) = note(:after, c * c)
 ahead(x) = note(:ahead, x)
 integer(c) = note(:integer, 1)
+integer_two(c) = note(:integer, 2)
 arm_log(s) = note(:arm, log(abs(s)))
 arm_cell(x) = note(:cell, 3x)
 pair_cell(x, m) = note(:cell, x * m)
@@ -410,12 +412,56 @@ end
     return total
 end
 
-# A value declared a `Bool` that is none when the plate runs.
+# A value declared a `Bool` that is another number when the plate runs: one
+# that converts (`1`), and one that does not (`2`). The twins compare the
+# value, so the plate does not decide their branch.
 @kernel mistyped(xs::Vector{Float64}, scale::Float64) = begin
     cells = plate(xs, scale) do xi, si
         ahead_value = ahead(xi)
         positive::Bool = integer(si)
         value = if positive
+            v = moved(xi, si)
+            v + si
+        else
+            -xi
+        end
+        value + ahead_value
+    end
+    return cells
+end
+@kernel mistyped_undecided(xs::Vector{Float64}, scale::Float64) = begin
+    cells = plate(xs, scale) do xi, si
+        ahead_value = ahead(xi)
+        positive::Bool = integer(si)
+        value = if positive == true
+            v = moved(xi, si)
+            v + si
+        else
+            -xi
+        end
+        value + ahead_value
+    end
+    return cells
+end
+@kernel unconvertible(xs::Vector{Float64}, scale::Float64) = begin
+    cells = plate(xs, scale) do xi, si
+        ahead_value = ahead(xi)
+        positive::Bool = integer_two(si)
+        value = if positive
+            v = moved(xi, si)
+            v + si
+        else
+            -xi
+        end
+        value + ahead_value
+    end
+    return cells
+end
+@kernel unconvertible_undecided(xs::Vector{Float64}, scale::Float64) = begin
+    cells = plate(xs, scale) do xi, si
+        ahead_value = ahead(xi)
+        positive::Bool = integer_two(si)
+        value = if positive == true
             v = moved(xi, si)
             v + si
         else
@@ -924,14 +970,28 @@ end
     end
 end
 
-@testset "a value that is not a Bool raises where the cell's branch raises" begin
+@testset "a value declared a Bool is decided as its assignment converts it" begin
+    rows = [0.25, 0.5, 1.5]
+    # `1` is `true` for every scale: the decision takes the arm the cells as
+    # written take, after the same calls.
     k = prepare(mistyped; have = (:xs, :scale), want = :cells)
+    written = prepare(mistyped_undecided; have = (:xs, :scale), want = :cells)
     @test loops(k) == 3
     for scale in (2.0, -2.0)
-        run = observed(k, [0.25, 0.5, 1.5], scale)
-        @test run.result isa TypeError
-        # The first cell's own statement ahead of the branch has run.
-        @test run.seen == [:integer, :ahead]
+        run = observed(k, rows, scale)
+        @test run.result isa Vector{Float64}
+        @test agree(run, observed(written, rows, scale))
+        @test agree(observed(k, Float64[], scale), observed(written, Float64[], scale))
+        @test isempty(observed(k, Float64[], scale).seen)
+    end
+    # `2` is no `Bool`: the assignment raises above the cells, before any
+    # cell's own statement, in the decided plate as in the one as written.
+    k = prepare(unconvertible; have = (:xs, :scale), want = :cells)
+    written = prepare(unconvertible_undecided; have = (:xs, :scale), want = :cells)
+    for scale in (2.0, -2.0)
+        run = observed(k, rows, scale)
+        @test run.result isa InexactError
+        @test agree(run, observed(written, rows, scale))
         @test isempty(observed(k, Float64[], scale).seen)
     end
 end
