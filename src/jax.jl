@@ -399,8 +399,17 @@ end
 # reading its padding as entries gives a wrong value.
 function _jax_padded_reduced(ctx, f, v::_PyVal, neutral::AbstractString)
     isempty(v.extent) && return v.code
-    (_jax_vector_like(v.T) || !_jax_is_array(v.T)) &&
+    if _jax_vector_like(v.T) || !_jax_is_array(v.T)
+        # A `:chains` cell's row can be a lazy `_RKChainRow` (an elementwise
+        # map of one, `sum(abs2, r .- m)`), which `jnp.where` does not take:
+        # read it into array storage first.
+        if ctx.host === nothing && ctx.mod.layout === :chains
+            _jax_helper!(ctx, "_RKChainRows", _JAX_CHAIN_ROWS)
+            v = _jax_bind!(ctx, :row, _PyVal("_rk_vcat_tail(" * v.code * ")", v.T, v.static,
+                v.extent, v.limit, v.padded, v.origin, v.field_extents))
+        end
         return "jnp.where(" * _jax_mask(v) * ", " * v.code * ", " * neutral * ")"
+    end
     _jax_padded_axes(v) == 0 && _jax_error("`", f, "` of a padded `", v.T,
         "` whose padded axes are not known", _jax_where(ctx))
     x = _jax_bind!(ctx, :padded, v)
