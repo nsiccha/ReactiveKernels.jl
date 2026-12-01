@@ -16,6 +16,26 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.463
+
+`jax_source` translates a gather by an integer index array of any rank. On the
+device and in `prepare_data`, `V[I]` with `I::Matrix{Int}` has `I`'s shape, as
+Julia's does; before, an index array of rank 2 or more raised
+`JAXEmissionError: a gather by a rank-2 index array`. A number list that
+`prepare_data` builds reads at an index matrix the same way, and a padded plate
+row in the `:chains` layout reads the matrix's column-major vector, reshaped.
+
+Indices that NumPy places otherwise than Julia now index each axis on its own,
+as Julia does, in reads and in writes: several index arrays (`M[J, K]` reads
+the product of `J` and `K`, where the module paired them) and an index array
+that a slice separates from an integer index (`A[2, :, J]` keeps the slice's
+axis first, where the module put `J`'s first). A write `A[2, :, J] = V` takes
+`V` in Julia's shape. Both were wrong translations before, for index arrays of
+rank 1 too: a value of another shape, or a NumPy shape error.
+
+Still refused, by name: an index array of rank 2 or more into a ragged array,
+and indices NumPy would place otherwise into a padded or ragged array.
+
 ## 0.1.462
 
 `cpp_source` emits a law, or any method-bearing kernel, constructed and called

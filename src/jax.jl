@@ -1583,22 +1583,39 @@ function _jax_index(ctx::_JaxContext, x::_PyVal, indices; target::Bool = false)
     end
     E = eltype(x.T)
     T = kept == 0 ? E : Array{E,kept}
+    if !_jax_numpy_placement(parts, values, keeps_dims)
+        # NumPy places these indices' axes otherwise than Julia does: index
+        # each axis on its own, as Julia's result has them.
+        isempty(x.extent) && !_jax_ragged(x.T) &&
+            all(v -> v === nothing || isempty(v.extent), values) ||
+            _jax_error("several index arrays, or an index array apart from an integer ",
+                       "index, into a padded or ragged array", _jax_where(ctx))
+        parts = _jax_orthogonal_parts(ctx, x, parts, values, keeps_dims)
+    end
     if ctx.host === nothing && ctx.mod.layout === :chains && !target && length(values) == 1 &&
        x.T <: AbstractVector{<:Number}
         i = only(values)
-        if i !== nothing && i.T <: AbstractVector{<:Integer} && !_jax_logical(i.T) &&
+        if i !== nothing && i.T <: AbstractArray{<:Integer} && !_jax_logical(i.T) &&
            (!isempty(i.extent) || !isempty(x.extent))
+            # A higher-rank index reads as its column-major vector, reshaped.
+            shape = ndims(i.T) > 1 ? _py_atom(i.code) * ".shape" : ""
+            isempty(shape) ||
+                (i = _PyVal("jnp.ravel(" * i.code * ", order=\"F\")", Vector{eltype(i.T)}, i.static))
             _jax_helper!(ctx, "_RKChainRows", _JAX_CHAIN_ROWS)
             row_length = isempty(x.extent) ? _py_atom(x.code) * ".shape[0]" : x.extent
             nindices = isempty(i.extent) ? _py_atom(i.code) * ".shape[0]" : i.extent
             valid = "_rk_valid_indices(" * join((i.code, nindices, row_length), ", ") * ")"
             _jax_prefix_index_guard!(ctx, x, i) ||
                 _jax_masked_check(ctx, _PyVal(valid, Bool), repr("BoundsError: index outside subject row"))
-            return _PyVal("_rk_row_gather(" * join((x.code, i.code, row_length), ", ") * ")", T, false, i.extent)
+            gather = "_rk_row_gather(" * join((x.code, i.code, row_length), ", ") * ")"
+            isempty(shape) && return _PyVal(gather, T, false, i.extent)
+            return _PyVal("jnp.reshape(" * gather * ", " * shape * ", order=\"F\")", T)
         end
     end
     if _jax_ragged(x.T) && !_jax_outer_rows(x)
         isempty(x.extent) && _jax_error("a ragged array without its lengths", _jax_where(ctx))
+        all(v -> v === nothing || _jax_rank(v.T) <= 1, values) ||
+            _jax_error("an index array of rank 2 or more into a ragged array", _jax_where(ctx))
         return _jax_ragged_index(ctx, x, parts, T, values, kept; target)
     end
     if !isempty(x.extent) && kept > 0
@@ -1788,8 +1805,63 @@ function _jax_whole_padded_slice(x::_PyVal, parts, keeps)
     result
 end
 
-# One index position: the Python index text, whether it keeps a dimension,
-# and the index's value (`nothing` for a literal colon or a written range).
+# Julia indexes each axis on its own: the result has the axes of each
+# non-scalar index in order, and an integer index drops its axis. NumPy pairs
+# its advanced indices (index arrays, and integers beside one) by broadcasting
+# them, and puts their axes first when a slice separates them. So `A[I, J]`
+# and `A[1, :, I]` read otherwise there; one index array whose integer
+# indices are its neighbours, or that no slice precedes, reads as Julia's.
+# The kind of an index part: `:scalar`, `:slice` (a Python slice, which NumPy
+# applies to its axis alone) or `:array`.
+function _jax_part_kind(part::AbstractString, value, keeps::Int)
+    keeps == 0 && return :scalar
+    (value === nothing || value.T === Colon || !_jax_is_array(value.T) ||
+     _py_top_level_colon(part)) && return :slice
+    :array
+end
+function _py_top_level_colon(code::AbstractString)
+    depth = 0
+    for c in code
+        c in "([{" && (depth += 1)
+        c in ")]}" && (depth -= 1)
+        c == ':' && depth == 0 && return true
+    end
+    false
+end
+function _jax_numpy_placement(parts, values, keeps)
+    kinds = map(_jax_part_kind, parts, values, keeps)
+    arrays = findall(==(:array), kinds)
+    isempty(arrays) && return true
+    length(arrays) == 1 || return false
+    advanced = findall(!=(:slice), kinds)
+    last(advanced) - first(advanced) + 1 == length(advanced) ||
+        !any(==(:slice), kinds[1:only(arrays)-1])
+end
+# Index parts that read each axis on its own: every non-scalar part becomes
+# an array of positions whose axes are where Julia's result has them, with
+# unit axes elsewhere, so the parts broadcast to Julia's result shape (in a
+# read and in a write through `.at[...]` alike).
+function _jax_orthogonal_parts(ctx::_JaxContext, x::_PyVal, parts, values, keeps)
+    np = ctx.host === nothing ? "jnp" : "np"
+    rank, offset = sum(keeps), 0
+    map(enumerate(parts)) do (d, part)
+        r = keeps[d]
+        r == 0 && return part
+        index = if _jax_part_kind(part, values[d], r) === :slice
+            np * ".arange(" * _jax_dim_code(ctx, x, d) * ")" * (part == ":" ? "" : "[" * part * "]")
+        else
+            part
+        end
+        axes = [0:offset-1; offset+r:rank-1]
+        offset += r
+        isempty(axes) && return index
+        np * ".expand_dims(" * index * ", (" * join(axes, ", ") * (length(axes) == 1 ? ",))" : "))")
+    end
+end
+
+# One index position: the Python index text, how many dimensions it keeps (an
+# index array keeps its own), and the index's value (`nothing` for a literal
+# colon or a written range).
 function _jax_index_part(ctx::_JaxContext, x::_PyVal, dim::Int, index; target::Bool = false)
     index === :(:) && return (":", 1, nothing)
     index == :(Colon()) && return (":", 1, nothing)
@@ -1846,9 +1918,14 @@ function _jax_index_part(ctx::_JaxContext, x::_PyVal, dim::Int, index; target::B
         return (ctx.host === nothing ? _jax_minus_one(i) : _host_position(ctx, i), 0, i)
     end
     if _jax_is_array(i.T) && eltype(i.T) <: Integer
-        ndims(i.T) == 1 || _jax_error("a gather by a rank-", ndims(i.T), " index array",
-                                      _jax_where(ctx))
-        return (ctx.host === nothing ? _py_infix("-", [i.code, "1"]) : _host_position(ctx, i), 1, i)
+        # An index array keeps its axes, as Julia's `V[I]` has `I`'s shape.
+        # `_jax_index` places them among the other indices' (`_jax_orthogonal_parts`).
+        # Padding marks the valid entries of a vector only.
+        r = ndims(i.T)
+        r >= 1 || _jax_error("a gather by a rank-0 index array", _jax_where(ctx))
+        r == 1 || isempty(i.extent) ||
+            _jax_error("a gather by a padded rank-", r, " index array", _jax_where(ctx))
+        return (ctx.host === nothing ? _py_infix("-", [i.code, "1"]) : _host_position(ctx, i), r, i)
     end
     if i.T isa Type && i.T <: AbstractUnitRange
         m = match(r"^jnp\.arange\((.*), (.*)\)$", i.code)

@@ -1315,6 +1315,14 @@ function _host_index(ctx::_JaxContext, x::_PyVal, indices)
         return _host_collected("[" * v * " for " * v * ", " * keep * " in zip(" * x.code * ", " *
                                i.code * ", strict=True) if " * keep * "]", E)
     end
+    r = _jax_rank(i.T)
+    if r > 1
+        # Julia's `V[I]` has `I`'s shape: a number list reads as its array.
+        (_jax_ragged(T) || !(E isa Type && E <: Number)) &&
+            _jax_error("a rank-", r, " index array into a list of `", E, "`", _jax_where(ctx))
+        return _PyVal(_host_collected(x.code, E).code * "[" * _host_position(ctx, i) * "]",
+                      Array{E,r}, true)
+    end
     k = _jax_fresh(ctx, :k)
     _host_collected("[" * _py_atom(x.code) * "[" * k * "] for " * k * " in " *
                     _host_position(ctx, i) * "]", E)
