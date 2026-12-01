@@ -1,7 +1,7 @@
 name = "ReactiveKernelsPPL"
 uuid = "e266ea2a-6817-46cd-8bec-6238f0035f44"
 authors = ["Nikolas Siccha <nikolassiccha@gmail.com>"]
-version = "0.1.303"
+version = "0.1.304"
 
 [deps]
 Compat = "34da2185-b29b-5c13-b0c7-acf172513d20"
@@ -86,7 +86,8 @@ PrecompileTools = "1.2"
 # `loggamma` in the multivariate t slices' density (0.1.447).
 # A cell or partition query holds a row that is itself an array as one cell,
 # as a selected array-cell argument read at one row is (0.1.453).
-ReactiveKernels = "0.1.453"
+# A partition whose body has nothing to plan has the plan `nothing` (0.1.475).
+ReactiveKernels = "0.1.475"
 ReactiveKernelsDistributionKernels = "0.1.14"
 SpecialFunctions = "2"
 StaticArrays = "1"

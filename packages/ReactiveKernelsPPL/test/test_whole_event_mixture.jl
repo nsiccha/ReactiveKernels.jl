@@ -362,6 +362,51 @@ end
     u = [0.2, -0.4]
     for label in 1:3
         @test collect(Base.invokelatest(footprint, u, label, nothing).unconstrained) == [1, 2]
+        @test q(u, label) ≈
+            independent_logdensity(u, events[label:label], offsets[label:label]).likelihood rtol=1e-12
     end
+end
+
+# The cells fill a component buffer, which keeps every statement of the body
+# there, the label's own lookup too, so the body has nothing to plan and its
+# plan is `nothing`. Plan mode returned the body's density as the plan instead,
+# and each value call refused that `Float64` at the port its exemplar typed
+# `Nothing` (todo 0fadwhc).
+@testset "a partition with nothing to plan evaluates each label" begin
+    events = [Bool[true, false], Bool[false, false, true], Bool[true]]
+    offsets = [0.1, -0.3, 0.2]
+    data = (; events, offsets)
+    bound = bind_data(lower_rkppl(quote
+        a ~ Normal(0, 1)
+        b ~ Normal(0, 1)
+        @plate for i in eachindex(events)
+            events[i] ~ LogDensity(bernoulli_product_mixture_logdensity,
+                hcat(fill(1 / (1 + exp(-(a + offsets[i]))), length(events[i])),
+                    fill(0.35, length(events[i]))),
+                [1 / (1 + exp(-b)), 1 - 1 / (1 + exp(-b))])
+        end
+    end, data; mod=@__MODULE__, conditioned=(:events,)), data)
+    built = build_kernel(bound)
+    by = (; events = [1, 2, 3])
+    q = prepare_partition(built, bound, :events; by)
+    @test ReactiveKernels.partition_plan(q.kernel, [0.2, -0.4], 2, nothing) === nothing
+    sampler = prepare_partition_sampler(built, bound, :events, [0.2, -0.4]; by,
+        backend=DI.AutoEnzyme(; mode=Enzyme.Reverse))
+    # `b` is the weight's logit, as `independent_logdensity`'s second coordinate.
+    event(u, i) = independent_logdensity(u, events[i:i], offsets[i:i]).likelihood
+    for u in ([0.2, -0.4], [-0.3, 0.5]), label in 1:3
+        @test q(u, label) ≈ event(u, label) rtol=1e-12
+        @test partition_footprint(sampler, label) == [1, 2]
+        value, gradient = partition_value_and_gradient!(sampler, zeros(2), u, label)
+        @test value ≈ event(u, label) rtol=1e-12
+        step = 1e-5
+        for k in 1:2
+            plus, minus = copy(u), copy(u)
+            plus[k] += step
+            minus[k] -= step
+            @test gradient[k] ≈ (event(plus, label) - event(minus, label)) / (2step) atol=2e-7 rtol=2e-6
+        end
+    end
+    @test_throws ArgumentError q([0.2, -0.4], 4)
 end
 end

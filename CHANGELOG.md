@@ -16,6 +16,22 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.475
+
+`partition_plan` and `partition_plan_kernel` return `nothing` for a partition
+kernel whose body has nothing to plan: no statement varies with the label
+alone, or none that the rest of the body reads. Such a body reads no plan,
+and a caller that prepared it from exemplars typed its plan port `Nothing`.
+Plan mode used to return the body itself, so the plan was the partition's
+value. A call that then passed that plan to the kernel was refused with
+`ArgumentError: this kernel was prepared from exemplar argument types (…,
+Nothing) and was called with (…, Float64)`. A label no cell has is still
+refused, by the kernel's own call, with the same `ArgumentError` naming
+the keys.
+
+A differentiated call takes a `nothing` plan as it is, not boxed in a
+reference, as its preparation did.
+
 ## 0.1.474
 
 A cell or partition computes Base's undotted elementwise array arithmetic at
