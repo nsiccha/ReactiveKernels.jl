@@ -16,6 +16,19 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.462
+
+`cpp_source` emits a law, or any method-bearing kernel, constructed and called
+inside a lazy branch arm, such as
+`x <= 0 ? 0.0 : normal(location, scale).cdf(log(x))`. Before, such a kernel
+raised `CppEmissionError` ("branch result types differ", or "conditional arms
+have different types: Float64 and Tuple{}" inside an endpoint), because the
+emitter read the branch through records in which the callee's prepared child
+had lost its plan. A branch recipe is now lowered from its recipe source, as
+`jax_source` lowers it; the arms stay lazy. The emitted C++ text of a kernel
+with branch recipes changes, its results do not: the EpiNow2 observation model
+re-emitted with this version gives the same values and gradients, bit for bit.
+
 ## 0.1.461
 
 `cpp_source` translates `SpecialFunctions.gamma_inc(a, z)` of two `Float64`
