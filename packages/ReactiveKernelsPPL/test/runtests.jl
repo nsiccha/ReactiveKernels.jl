@@ -372,6 +372,7 @@ const _PPL_TEST_FILES = (
     "test_partition_prefix.jl",
     "test_partition_prefix_strict.jl",
     "test_partition_prefix_branches.jl",
+    "test_partition_prefix_checked_calls.jl",
     "test_readonly_cell_slices.jl",
     "test_batched_field_plates.jl",
     "test_partition_batch.jl",

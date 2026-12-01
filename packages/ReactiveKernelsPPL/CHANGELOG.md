@@ -16,6 +16,22 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.1.297
+
+`prepare_partition_sampler` with `partitioned` (a shared prefix) no longer
+throws `PlanningError: authored call argument dependencies are cyclic` when
+its residual keeps a checked call, such as the transform of a positive scalar
+that only some partitions read (BRM's minibatch SVI of a panel with
+district-year totals). Since RK 0.1.446 a plan orders each checked call after
+its arguments by its producer map. The conditional residual renumbers its
+recipes and kept the original map; the map now follows the renumbering.
+`test/test_partition_prefix_checked_calls.jl` checks the value and gradient of
+every partition, compact and dense, with and without the shared coordinates,
+against the likelihood written out. `prepare_compact_cell_ad` with
+partitioned coordinates and a cell query's local footprint
+(`partition_footprint_kernel(q; shared = false)`) build the same conditional
+residual; no test exercises them with a checked call yet.
+
 ## 0.1.296
 
 A latent `@plate` takes its cell count from data:
