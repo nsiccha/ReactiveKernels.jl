@@ -2126,12 +2126,19 @@ function _plan_rkppl(ast, nested_broadcasts::Set{Symbol}, input_data::Set{Symbol
     # A data-only definition holds labels as data does (`g = glab[pos]`).
     labels = union(data, Set{Symbol}(nm for (nm, rhs) in det
         if _data_only(rhs, data, canonmap)))
+    # A cell reads a definition's array by the axes its value has
+    # (`c = tau[sg, 1] .* z` keeps z's `levels(g)`), which only the
+    # structural plan infers (`_plate_column_expr`). Axes come from
+    # declarations, so only a definition whose value reads a level axis,
+    # directly or through other definitions, can have one; a cell reads any
+    # other by positions, as Julia indexes.
+    defs = _level_reading_definitions(det, pc_dims)
     for (i, p) in enumerate(predictors)
         terms = TermSpec[if t.kind === ComposedTerm &&
                 _is_plate_column_call(t.options.tree)
             TermSpec(t.kind, t.columns, merge(t.options,
                 (; tree = _plate_column_expr(p.name, t.options.tree, pc_dims, data;
-                    labels))),
+                    labels, defs))),
                 t.addressee, t.label)
         else
             t
@@ -2142,7 +2149,7 @@ function _plan_rkppl(ast, nested_broadcasts::Set{Symbol}, input_data::Set{Symbol
         _symbol_in(nm, skip) && continue
         rhs = canonmap[nm]
         _is_plate_column_call(rhs) &&
-            (rhs = _plate_column_expr(nm, rhs, pc_dims, data; labels))
+            (rhs = _plate_column_expr(nm, rhs, pc_dims, data; labels, defs))
         if detshape[nm::Symbol] === :vector
             push!(derived, _lower_vector_assignment(nm, rhs, coefuse))
         else
@@ -2154,7 +2161,7 @@ function _plan_rkppl(ast, nested_broadcasts::Set{Symbol}, input_data::Set{Symbol
     end
     for d in ctx.synth_derived
         rhs = _is_plate_column_call(d.expr) ?
-            _plate_column_expr(d.name, d.expr, pc_dims, data; labels) : d.expr
+            _plate_column_expr(d.name, d.expr, pc_dims, data; labels, defs) : d.expr
         push!(derived, VectorAssignmentSpec(d.name, rhs, d.label))
     end
     append!(assigns, ctx.synth_assigns)
@@ -6450,12 +6457,47 @@ end
 # `labels` are the names whose values are data at bind: the data and the
 # data-only definitions (`g = glab[pos]`). A read `z[g[i], :]` along a
 # levels axis looks `g[i]` up among the axis labels whichever `g` is.
+# The definitions of `det` whose values read an array with a `levels` axis
+# (`dims`), directly or through other definitions: the only ones that can
+# carry a level axis a cell reads labels on. One walk per definition.
+function _level_reading_definitions(det, dims::Dict{Symbol,Vector{Any}})
+    leveled = Set{Symbol}()
+    for (nm, d) in dims
+        any(_is_levels_dim, d) && push!(leveled, nm)
+    end
+    rhs = Dict{Symbol,Any}()
+    for (nm, r) in det
+        rhs[nm::Symbol] = r
+    end
+    memo = Dict{Symbol,Bool}()
+    function reads_level(nm::Symbol)
+        haskey(memo, nm) && return memo[nm]
+        memo[nm] = false # a cycle reads nothing new
+        found = false
+        for s in _expr_value_symbols(rhs[nm])
+            if _symbol_in(s, leveled) || (_symbol_haskey(rhs, s) && reads_level(s))
+                found = true
+                break
+            end
+        end
+        return memo[nm] = found
+    end
+    defs = Set{Symbol}()
+    for nm in keys(rhs)
+        reads_level(nm) && push!(defs, nm)
+    end
+    return defs
+end
+
 function _plate_column_expr(nm::Symbol, call::Expr,
         dims::Dict{Symbol,Vector{Any}}, data::Set{Symbol};
-        labels::Set{Symbol} = data)
+        labels::Set{Symbol} = data, defs::Set{Symbol} = Set{Symbol}())
     spec = call.args[2]
     ivar = spec.args[1].value
     body = spec.args[2].value
+    # Names the cell assigns are its own; a definition of the same name
+    # outside is not what it reads.
+    celllocals = _cell_locals!(Set{Symbol}(), body)
     out = spec.args[3].value
     axis = length(spec.args) >= 4 ? spec.args[4].value : nothing
     indices = length(spec.args) >= 5 ? spec.args[5].value : nothing
@@ -6536,6 +6578,22 @@ function _plate_column_expr(nm::Symbol, call::Expr,
                 return Expr(:ref, X, codevar, map(rw, idx[2:end])...)
             end
             isidx(ex) && return lane(X, Symbol(:_ppl_pv_, X))
+            if d === nothing && _symbol_in(X, defs) && !_symbol_in(X, celllocals) &&
+                    !_symbol_in(X, data) &&
+                    any(islabelidx, idx)
+                # A model definition's axes follow from its value, which the
+                # structural plan infers (`c = tau[sg, 1] .* z` has z's
+                # `levels(g)`). Each label index reads its codes on that axis
+                # (`_ppl_axis_codes(g, X, j, n)`, `n` indices), resolved with
+                # the plan: a level axis looks the labels up, as a model-level
+                # gather `X[g, :]` does; any other axis reads positions, as
+                # Julia indexes.
+                n = length(idx)
+                return Expr(:ref, X, (islabelidx(a) ?
+                    lane(Expr(:call, :_ppl_axis_codes, a.args[1], X, j, n),
+                        Symbol(:_ppl_vc_, a.args[1], :_, X, :_, j)) :
+                    rw(a) for (j, a) in enumerate(idx))...)
+            end
             if d !== nothing && !isempty(idx) && any(islabelidx, idx)
                 if length(d) == 3 && length(idx) == 1
                     return Expr(:ref, X, :(:), :(:), code(idx[1], d[3], X, 3))

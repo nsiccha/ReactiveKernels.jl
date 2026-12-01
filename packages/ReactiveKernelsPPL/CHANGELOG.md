@@ -16,6 +16,31 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.1.307
+
+A model definition keeps the level axis of its value where its other operands
+are one entry per level read through a data-only helper, and a `@plate` cell
+reads it by label as a model-level gather does. With the data-only stratum of
+each level, `sg = s[indexin(levels(g), g)]`, a gather `tau[sg, 1]` has `sg`'s
+own axis, so `c = tau[sg, 1] .* z` keeps `z`'s `levels(g)` axis (as
+`c = 2 .* z` already did), and `c[g, :]` at model level and `c[g[i], :]` in a
+cell both look the labels up. Before, `c` had no axes: the model-level gather
+was refused as positional, and the cell read the label as a Julia position
+(`ArgumentError: invalid index: "a" of type String`). So a law stated per
+level, `c[levels(g), 1:1] .~ Normal.(0, tau[sg, 1])`, merged with the overlay
+`z[levels(g), 1:1] .~ Normal.(0, 1); c = tau[sg, 1] .* z`, lowers, and its
+values equal the per-observation non-centred body's (`b[i, 1:1] = tau[s[i], :]
+.* z[g[i], :]`). Its gradient sums each level's adjoints in another order, so it
+agrees to rounding, not bit for bit. A cell read of a definition whose axes are
+not inferred, or with one linear index into a two-axis value, still reads
+positions, as Julia does. A selected level subset reads zero at the omitted
+levels, in a cell as at model level. A `:` index in a prior argument
+(`Normal.(0, tau[sg, :])`) is no longer reported as an unknown name `:`.
+`test/test_definition_level_reads.jl` checks densities against Distributions
+and native Enzyme Reverse gradients against finite differences, with string
+labels and integer labels other than `1:G`, and that more rows, levels and
+strata leave the emitted kernel unchanged (snag `rkppl-stratified-c6ac425d`).
+
 ## 0.1.306
 
 `jax_source(built, plan; structure = true)` adds the model's structure
