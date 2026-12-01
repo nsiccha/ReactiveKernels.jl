@@ -6965,11 +6965,43 @@ function _lower_with_ops_collecting(p::Plan;
     pending_checks = checking ? InputCheck[c for c in input_checks if !at_entry(c)] :
         InputCheck[]
     check_ready(c) = all(a -> !(a isa Value) || canon_id(g, a.id) in assigned, c.args)
+    # A partition member's region (`region_bodies`) is placed under the
+    # member's nonempty-row guard only when its group lowers, so a value it
+    # computes is not bound in the outer body before then, and not at all for
+    # an empty member. A check reading such a value runs in that region, right
+    # after the value (a constrained scalar's bijector argument read only by
+    # the member; snag `partition-footpr-0dfffb55`). Of several regions it
+    # runs in the one whose members every other region's members include;
+    # with none such, or once that region is placed, it runs before the
+    # return, under all their guards.
+    value_regions = Dict{ValueId,Int}()
+    for r in p.recipes
+        owner = get(regions, r.id, 0)
+        (owner == 0 || r.op isa _AuthoredPlateCellOp) && continue
+        foreach(v -> value_regions[canon_id(g, v.id)] = owner, r.outputs)
+    end
+    placed_regions = Set{Int}()
+    region_members(k) = k > 0 ? Int[k] : region_sets[k]
+    guarded_checks = Tuple{InputCheck,Vector{Int}}[]
+    function place_check!(c)
+        check_keys = unique!(Int[get(value_regions, canon_id(g, a.id), 0)
+                                 for a in c.args if a isa Value])
+        filter!(!=(0), check_keys)
+        isempty(check_keys) && return push!(outer_body.args, check_call(c))
+        innermost = findfirst(check_keys) do k
+            all(o -> issubset(region_members(k), region_members(o)), check_keys)
+        end
+        if innermost !== nothing && !(check_keys[innermost] in placed_regions)
+            push!(region_bodies[check_keys[innermost]].args, check_call(c))
+        else
+            push!(guarded_checks, (c, check_keys))
+        end
+    end
     outer_body = body
     for r in p.recipes
         if !isempty(pending_checks)
             for c in pending_checks
-                check_ready(c) && push!(outer_body.args, check_call(c))
+                check_ready(c) && place_check!(c)
             end
             filter!(!check_ready, pending_checks)
         end
@@ -7201,6 +7233,12 @@ function _lower_with_ops_collecting(p::Plan;
                     region_guards; sorted = r.op.rows,
                     constant = Set{Symbol}(names[canon_id(g, v.id)]
                         for v in p.have if v.name in r.op.plan_constant))
+                # Its regions are placed now; a later check reading their
+                # values runs under their guards (`place_check!`).
+                union!(placed_regions, guarded)
+                for (key, set) in region_sets
+                    issubset(set, guarded) && push!(placed_regions, key)
+                end
                 continue
             end
             # A partition's members run their rows batched where their plates
@@ -7439,8 +7477,11 @@ function _lower_with_ops_collecting(p::Plan;
     recording === nothing || (recording.guard = nothing)
     all(((group, pending),) -> length(pending) == length(group), cell_pending) ||
         error("internal: a group of plate cells was not lowered completely")
-    for c in pending_checks
-        push!(body.args, check_call(c))
+    foreach(place_check!, pending_checks)
+    for (c, check_keys) in guarded_checks
+        check_guard = foldl((a, b) -> Expr(:&&, a, b),
+                            (copy(region_guards[k]) for k in check_keys))
+        push!(body.args, Expr(:if, check_guard, Expr(:block, check_call(c))))
     end
     retval = length(p.want) == 1 ? nm(p.want[1]) :
              Expr(:tuple, (nm(w) for w in p.want)...)
