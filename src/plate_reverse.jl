@@ -329,7 +329,12 @@ const _PR_NONDIFF = Set{Any}(Any[Base.:<, Base.:>, Base.:<=, Base.:>=, Base.:(==
 # Calls whose partials are better spelled through their own result `y` than by
 # DiffRules' recomputation (`exp′(x) = exp(x)` would call `exp` twice).
 function _pr_result_partials(f, y, args)
-    (f === Base.exp || f === _native_scalar_exp) && return Any[y]
+    # `_native_exp` of one cell value is `exp` of a number here, as every cell
+    # value is a real scalar to this generator (`_pr_operand_type`). An inlined
+    # source keeps that spelling when its recipe's types do not prove a real
+    # scalar (`_inline_source_form`), as for unannotated sources since RK 0.1.443.
+    (f === Base.exp || f === _native_scalar_exp ||
+     f === _native_exp && length(args) == 1) && return Any[y]
     f === Base.expm1 && return Any[:($y + 1.0)]
     f === Base.sqrt && return Any[:(0.5 / $y)]
     f === Base.:- && length(args) == 1 && return Any[-1.0]
