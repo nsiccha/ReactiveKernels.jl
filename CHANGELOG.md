@@ -16,6 +16,23 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.468
+
+`jax_source` no longer emits a runtime check that cannot fail, and a check no
+longer costs a scan, map or replayed step the structure Julia's failure order
+allows. A `sqrt` emits no domain check where its operand is nonnegative by
+its form (an even literal power, `abs2` or `abs` of floating-point values,
+`exp`, `sqrt`, and their sums, products, `max` and quotients by a positive
+literal, as in `sqrt.(ks' .^ 2 .+ s .^ 2)`), or where a data-dependent branch
+bounds it (`x > 0 ? sqrt(x) : …`, `sqrt(-x)` under `x < 0`), including the
+sign groups of an independent loop, which emit as `_rk_sign_groups` again. A
+scan step that runs other checks now also takes its guarded table reads as
+scanned row inputs, checking each read's index where the step makes it, so
+an earlier step's check still fails first; such a step no longer raises
+`IndexError` on an empty table while JAX traces. A table scan step whose only
+checks are array shape checks keeps its reverse-mode replay
+(`_rk_table_scan_step`); a step with a check on data still does not.
+
 ## 0.1.467
 
 `jax_source` emits a scalar derivative rule called under a condition that

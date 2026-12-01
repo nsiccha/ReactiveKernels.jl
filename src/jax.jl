@@ -8080,11 +8080,12 @@ function _jax_scratch_effects(f, ctx::_JaxContext)
                         Dict{Symbol,_PyVal}(), nothing)
     probe.traced_branches = ctx.traced_branches
     effects, positions = _JAX_EFFECTS[], _JAX_CELL_POSITIONS[]
+    effects_mark = _jax_effects_mark()
     try
         f(probe)
         return _JAX_EFFECTS[] - effects
     finally
-        _JAX_EFFECTS[] = effects
+        _jax_restore_effects!(effects_mark)
         _JAX_CELL_POSITIONS[] = positions
     end
 end
