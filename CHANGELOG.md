@@ -16,6 +16,24 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.458
+
+A pullback over an array, tuple or NamedTuple output, or over several WANT
+ports, again passes its seed, and the box holding the sweep's port values when
+it keeps them, after the wrapped call's own contexts, as it did before commit
+`6316fe45d`. That commit had moved them ahead of those contexts only so that
+static Enzyme `Reverse` accepted the layout on Julia 1.10. Enzyme's `dogfood`
+line now differentiates the original layout, and from `dogfood` `82a88405` it
+does so without a per-call copy of the `Constant` operands on Julia 1.10
+(Enzyme snag `several-port-pul-46c52840`).
+
+**Breaking:** with registered Enzyme (0.13.216 and 0.13.221 measured) on Julia
+1.10, such a pullback over constant operands, for example design matrices or a
+bound-operand pack, under plain `AutoEnzyme(; mode = Enzyme.Reverse)` raises
+`EnzymeRuntimeActivityError` again, as before `6316fe45d`. Use Enzyme's
+`dogfood` line from `82a88405`, or Julia 1.12, where registered Enzyme
+differentiates it.
+
 ## 0.1.457
 
 `cpp_source` emits one text for one plan, whatever ran earlier in the Julia
