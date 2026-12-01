@@ -138,8 +138,12 @@ algorithm literals; numerical model settings still belong in runtime HAVEs.
 
 With SpecialFunctions loaded, `loggamma`, `erf` and `erfc` of a floating-point
 operand translate to the C++ standard library's `lgamma`, `erf` and `erfc`.
-Other SpecialFunctions functions, such as `erfcx` and `gamma_inc`, are not
-translated yet.
+`gamma_inc(a, z)` of two `Float64` operands has no library counterpart; it
+emits ReactiveKernels' own lower series and upper continued fraction as
+runtime loops, so an AD compiler can differentiate it in the shape too. Its
+values agree with SpecialFunctions to rounding rather than bit for bit, and a
+negative operand or the point (0, 0) is a math domain error. Other
+SpecialFunctions functions, such as `erfcx`, are not translated yet.
 
 An external AD compiler can introduce additional math-library symbols. For
 example, ordinary Enzyme reverse differentiation of an active `loggamma`
