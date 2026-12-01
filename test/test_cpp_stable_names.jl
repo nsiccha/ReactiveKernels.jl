@@ -11,22 +11,24 @@ using ReactiveKernels: cpp_source
 # `rk___checked_call_1254`): one model gave two source texts and two hashes
 # (snag `cpp-source-names-73c294bc`). The emitted text now follows the
 # program's structure alone.
-const DEFINITIONS = (
-    :(using ReactiveKernels),
-    :(@kernel checked_child(y::Float64, mu::Float64) = begin
-        lp = -abs2(y - mu)
-    end),
-    :(@kernel checked_caller(y, mu) = begin
-        near = checked_child(y, mu)
-        far = checked_child(y, 2.0 * mu)
-        total = near + far
-    end),
-)
+@kernel checked_child(y::Float64, mu::Float64) = begin
+    lp = -abs2(y - mu)
+end
 
-function build_caller()
-    m = Module()
-    foreach(ex -> Core.eval(m, ex), DEFINITIONS)
-    Base.invokelatest(getfield, m, :checked_caller)
+@kernel checked_caller(y, mu) = begin
+    near = checked_child(y, mu)
+    far = checked_child(y, 2.0 * mu)
+    total = near + far
+end
+
+# Each top-level statement is expanded when it runs, so the same program
+# defined again after this one mints its boundaries from a later counter.
+foreach(_ -> gensym(:unrelated), 1:20_000)
+
+@kernel checked_caller_again(y, mu) = begin
+    near = checked_child(y, mu)
+    far = checked_child(y, 2.0 * mu)
+    total = near + far
 end
 
 checked_names(spec) = sort!([String(v.name) for v in values(getfield(spec, :graph).values)
@@ -36,17 +38,14 @@ emit(spec, runtime) = cpp_source(spec; want = :total, name = :checked_total, run
                                  types = (; y = Float64, mu = Float64))
 
 @testset "cpp_source emits one text for one program whatever ran before it" begin
-    first_build = build_caller()
-    foreach(_ -> gensym(:unrelated), 1:20_000)
-    second_build = build_caller()
-    # Positive control: the two builds carry differently numbered boundaries,
-    # with a different number of digits.
-    first_names, second_names = checked_names(first_build), checked_names(second_build)
+    # Positive control: the two definitions carry differently numbered
+    # boundaries.
+    first_names, second_names = checked_names(checked_caller), checked_names(checked_caller_again)
     @test length(first_names) == length(second_names) == 2
     @test isdisjoint(first_names, second_names)
     for runtime in (:exceptions, :portable)
-        first_source, second_source = emit(first_build, runtime), emit(second_build, runtime)
-        @test first_source == second_source
+        first_source = emit(checked_caller, runtime)
+        @test emit(checked_caller_again, runtime) == first_source
         # Both boundaries are emitted, numbered in emission order.
         @test occursin("auto rk___checked_call = ", first_source)
         @test occursin("auto rk___checked_call_2 = ", first_source)
