@@ -368,10 +368,12 @@ _two_input_reference(a, b) = (
     @test @inferred(cut_ab(rule, a, b)) == (ref.y, ref.dy_da, ref.dy_db)
     @test @inferred(rule(a, b)) == ref.y
 
-    # The callable is generic over the scalar type: the mathematics lives in
-    # the graph's operation table, not in a typed signature.
-    @test rule(0.3f0, 0.7f0) isa Float32
-    @test rule(0.3f0, 0.7f0) ≈ ref.y
+    # The callable keeps its graph's authored declarations (0.1.442): this
+    # graph declares `a::Float64, b::Float64`, so it refuses Float32 values
+    # as a `@kernel` with those arguments does. A graph declaring `::Real`
+    # accepts other real types (`test_derivative_rule_multioutput.jl`).
+    @test_throws MethodError rule(0.3f0, 0.7f0)
+    @test_throws MethodError derivative_cut(rule, (true, false), 0.3f0, 0.7f0)
 
     # Every cut prunes what it does not need: the primal cut has no partial
     # recipe, and the single-partial cuts do not compute the other partial.
@@ -693,10 +695,12 @@ end
     y, residuals = stage_primal(sm, Val(1), x)
     @test y ≈ softmax(x) && residuals[1] === y
     @test stage_reverse(sm, Val(1), residuals, ȳ) == reverse_cut(sm, Val(1), x, ȳ)
-    # Cut sizes, read off the encoded bodies: the recompute form rebuilds e and y
+    # Cut sizes, read off the encoded bodies' computing steps (a declaration or
+    # an authored check computes nothing): the recompute form rebuilds e and y
     # from x (3 statements), the staged reverse stage is the VJP statement only.
     reverse_specs, staged_specs = typeof(sm).parameters[6], typeof(sm).parameters[7]
-    @test length(reverse_specs[1][2]) == 3 && length(staged_specs[1][2][2]) == 1
+    computing(body) = count(step -> step[1] !== nothing && step[2] isa Integer, body)
+    @test computing(reverse_specs[1][2]) == 3 && computing(staged_specs[1][2][2]) == 1
 
     lse = derivative_rule(_DRV.logsumexp_rule; primal = :y, covector = :y_bar,
         cotangents = (a = :a_bar, x = :x_bar), name = :logsumexp)
@@ -996,6 +1000,10 @@ end
     @test stage_residuals(decay, Val(3)) == (:ts, :q, :y)
     @test stage_residuals(decay, Val(2)) == (:ts, :q, :y)
     @test stage_residuals(recurrence, Val(2)) == (:q, :y)
+    # The plate region's stage cut names the authored `y` apart from the
+    # spliced child's own `y` (`y_4`); the residual is still found in that cut
+    # and identified as the primal output.
+    @test ReactiveKernels._stage_residual_sources(decay, Val(3)) == (1, 2, 0)
     for rule in (decay, recurrence), mask in 1:3
         _, residuals = stage_primal(rule, Val(mask), ts, q)
         @test stage_reverse(rule, Val(mask), residuals, ȳ) ==
