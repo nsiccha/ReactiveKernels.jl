@@ -16,6 +16,20 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.1.301
+
+A `@plate` cell reads Base's named numbers as the numbers they name, as the
+model level does: `w[i] ~ restricted(Normal(0, s[i]), 0.0, Inf)` leaves the
+upper side open, exactly as the Float64 `Inf` does, inline or in a submodel
+called per cell. Before, the name `Inf` as a cell prior's bound became a
+value computed in every cell, which the layout took for a finite upper bound,
+so the parameter took a bounded transform and the density was NaN. Julia
+prints the number `Inf` as `Inf`, so a program printed as text and parsed
+back now evaluates as the original. A keyword shorthand naming one in a
+cell, `f(x[i]; pi)`, passes the number, as Julia's `f(x[i]; pi = pi)` does. A
+model name or a model-module binding of the same spelling still shadows the
+number.
+
 ## 0.1.300
 
 **Breaking:** the bracketed joint-response form is removed.
