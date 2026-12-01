@@ -462,6 +462,20 @@ end
     @test collect(only(batched)) ≈ [ref.dy_da, ref.dy_db]
     @test collect(Enzyme.gradient(Forward, Const(rule), a, b)) ≈ [ref.dy_da, ref.dy_db]
 
+    # Batch reverse (width 2): Enzyme seeds the active scalar result with one
+    # Active per lane, and each lane's cotangent is its seed times the partial.
+    # Cells read from and stored to memory, through a one- and a two-input rule.
+    store1!(out, z) = (out[1] = rk_log1pexp(z[1]); nothing)
+    z1, d1 = [a], ([0.0], [0.0])
+    Enzyme.autodiff(Reverse, Const(store1!), Const,
+        BatchDuplicated([0.0], ([1.0], [2.0])), BatchDuplicated(z1, d1))
+    @test d1[1][1] ≈ 1 / (1 + exp(-a)) && d1[2][1] == 2 * d1[1][1]
+    store2!(out, z) = (out[1] = rule(z[1], z[2]); nothing)
+    z2, d2 = [a, b], ([0.0, 0.0], [0.0, 0.0])
+    Enzyme.autodiff(Reverse, Const(store2!), Const,
+        BatchDuplicated([0.0], ([1.0], [2.0])), BatchDuplicated(z2, d2))
+    @test d2[1] ≈ [ref.dy_da, ref.dy_db] && d2[2] == 2 .* d2[1]
+
     # Adjoint consistency of the two generated directions on the same cut:
     # ⟨ȳ, J ẋ⟩ = ⟨Jᵀ ȳ, ẋ⟩.
     ẋ = (1.0, 2.0)
@@ -634,6 +648,15 @@ end
     @test only(Enzyme.gradient(Reverse, Const(outer), x)) ≈ 2 .* (transpose(A) * (A * x)) .+ 3.0
     # Array-valued result with a batched covector (Jacobian by reverse lanes).
     @test only(Enzyme.jacobian(Reverse, Const(xx -> matvec(A, xx)), x)) ≈ A
+    # Scalar result, batch width 2: one Active seed per lane.
+    lse = derivative_rule(_DRV.logsumexp_rule; primal = :y, covector = :y_bar,
+        cotangents = (a = :a_bar, x = :x_bar), name = :logsumexp)
+    store_lse!(out, aa, xx) = (out[1] = lse(aa, xx); nothing)
+    la = [0.4, -0.7]; da = (zero(la), zero(la))
+    Enzyme.autodiff(Reverse, Const(store_lse!), Const,
+        BatchDuplicated([0.0], ([1.0], [2.0])), BatchDuplicated(la, da), Const(x))
+    softmax_ax = exp.(la .* x) ./ sum(exp.(la .* x))
+    @test da[1] ≈ softmax_ax .* x && da[2] ≈ 2 .* da[1]
     # Forward: directions on both inputs, one input, and batch lanes.
     fwd = Enzyme.autodiff(Forward, Const(matvec), Duplicated, Duplicated(A, A_dot), Duplicated(x, x_dot))
     @test only(fwd) ≈ A_dot * x + A * x_dot
@@ -869,6 +892,14 @@ end
     @test dx ≈ fd(z -> oracle(A, z, s, b), x) rtol = 1e-6
     @test ds ≈ only(fd(z -> oracle(A, x, only(z), b), [s])) rtol = 1e-6
     @test db ≈ fd(z -> oracle(A, x, s, z), b) rtol = 1e-6
+
+    # Batch width 2: one Active seed per lane, and the Active scalar input
+    # (a cell loaded from memory) takes one cotangent per lane.
+    store!(out, z, A, x, b) = (out[1] = lsq(A, x, z[1], b); nothing)
+    zs, dzs = [s], ([0.0], [0.0])
+    Enzyme.autodiff(Reverse, Const(store!), Const, BatchDuplicated([0.0], ([1.0], [2.0])),
+        BatchDuplicated(zs, dzs), Const(A), Const(x), Const(b))
+    @test dzs[1][1] ≈ ds && dzs[2][1] ≈ 2ds
 
     # A constant result still returns a numeric zero for an Active input.
     ((_, _, ds0, _),) = Enzyme.autodiff(Reverse, Const(lsq), Const,
