@@ -46,12 +46,16 @@ Endpoints: `logpdf(x)`, `cdf(x)`, `ccdf(x)`, `logcdf(x)`, `logccdf(x)`,
         z::Float64 = standardized(x)
         isinf(x) ? -Inf : -log_scale - z - exp(-z)
     end
+    # An infinite x is the same infinite z for every location and scale; the
+    # lazy arms return it as a constant, without the arithmetic whose slope in
+    # the scale is infinite (0 * Inf = NaN, or an infinite slope of a
+    # constant tail).
     logcdf(x::Float64)::Float64 = begin
-        z::Float64 = standardized(x)
+        z::Float64 = x == Inf ? Inf : (x == -Inf ? -Inf : standardized(x))
         -exp(-z)
     end
     logccdf(x::Float64)::Float64 = begin
-        z::Float64 = standardized(x)
+        z::Float64 = x == Inf ? Inf : (x == -Inf ? -Inf : standardized(x))
         _log1mexp_negexp(-z)
     end
     cdf(x::Float64)::Float64 = exp(logcdf(x))
@@ -74,7 +78,9 @@ Endpoints: `logpdf(x)`, `cdf(x)`, `ccdf(x)`, `logcdf(x)`, `logccdf(x)`,
     log_scale::Float64 = log(scale)
     logpdf(x::Float64)::Float64 =
         x > 0 ? (x == Inf ? -Inf : log(x) - 2log_scale - 0.5(x / scale)^2) : -Inf
-    logccdf(x::Float64)::Float64 = x <= 0 ? 0.0 : -0.5(x / scale)^2
+    # x = Inf returns the constant tail before (x / scale)^2, whose slopes
+    # there are infinite.
+    logccdf(x::Float64)::Float64 = x <= 0 ? 0.0 : (x == Inf ? -Inf : -0.5(x / scale)^2)
     logcdf(x::Float64)::Float64 = LogExpFunctions.log1mexp(logccdf(x))
     cdf(x::Float64)::Float64 = -expm1(logccdf(x))
     ccdf(x::Float64)::Float64 = exp(logccdf(x))
@@ -118,10 +124,12 @@ Endpoints: `logpdf(x)`, `cdf(x)`, `ccdf(x)`, `logcdf(x)`, `logccdf(x)`,
         x < 0 ? -Inf : (x == Inf ? -Inf : (x == 0 ?
             (nu == 1 ? log_normalizer : (nu < 1 ? Inf : -Inf)) :
             log_normalizer + (nu - 1) * log(x) - 0.5x^2))
-    logcdf(x::Float64)::Float64 =
-        x <= 0 ? -Inf : _gamma_log_tail(shape, 0.5x^2, log_gamma_shape, false)
-    logccdf(x::Float64)::Float64 =
-        x <= 0 ? 0.0 : _gamma_log_tail(shape, 0.5x^2, log_gamma_shape, true)
+    # x = Inf returns the constant tail before 0.5x^2, whose slope in x is
+    # infinite there.
+    logcdf(x::Float64)::Float64 = x <= 0 ? -Inf : (x == Inf ? 0.0 :
+        _gamma_log_tail(shape, 0.5x^2, log_gamma_shape, false))
+    logccdf(x::Float64)::Float64 = x <= 0 ? 0.0 : (x == Inf ? -Inf :
+        _gamma_log_tail(shape, 0.5x^2, log_gamma_shape, true))
     cdf(x::Float64)::Float64 = exp(logcdf(x))
     ccdf(x::Float64)::Float64 = exp(logccdf(x))
     quantile(p::Float64)::Float64 = sqrt(chi_squared(nu).quantile(p))
