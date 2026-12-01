@@ -16,6 +16,36 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.450
+
+A statement that is one whole column of a matrix, `r = P[:, t]`, costs no more
+than the same read written inline. BRM names such a statement for each
+predictor of a design matrix that several predictors share
+(`pop_<target> = pop_<columns>[:, t]`). Through 0.1.441 Julia's indexing copied
+the named column at each call, and native Enzyme Reverse kept a second vector
+for the copy's cotangent: with two columns of one product named, a
+non-allocating gradient at 80 rows allocated 2,976 B, against 32 B with the
+columns read inline. Both spellings now allocate 32 B, whatever the number of
+rows, with the same values and gradients.
+
+- A statement that is one gather of a dense `Float32` or `Float64` array, with
+  one index per dimension, each a position, a whole axis (`:`), a
+  `UnitRange{Int}` or a `Vector{Int}`, and that is read only entry by entry,
+  reads its source in place: `P[:, t]`, `A[i, :]`, `x[a:b]`, `A[a:b, k]` and
+  `A[I, 1:2]`, beside the `x[I]` and `A[I, k]` of 0.1.430. It checks its
+  bounds as Julia's indexing does. A gather that escapes keeps Julia's copy,
+  and so does every other source or index: a mask, a stepped range, one index
+  into a matrix, integers of another width, a view.
+- From 0.1.442 to 0.1.449 a value read as an argument of a plate was stored
+  again, instead of being read in place or computed entry by entry: the
+  statements that finish the plate's loop read its axis marker through calls
+  the composition did not know. The two-column kernel above allocated 4,336 B
+  per value call at 80 rows, named or inline, and allocates the product's
+  1,392 B again. The named gather of 0.1.430
+  (`r = B[I, 2]; eta = .+(a, r, h)`, summed by a plate) allocated 1,504 B per
+  value call and 4,400 B per Enzyme Reverse gradient at 80 rows, and allocates
+  32 B and 1,456 B again, whatever the number of rows.
+
 ## 0.1.449
 
 An emitted JAX module's `bind_gradient` accepts `compiler_options`, snapshots
