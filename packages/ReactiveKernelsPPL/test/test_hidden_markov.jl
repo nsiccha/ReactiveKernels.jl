@@ -239,8 +239,12 @@ end
     built = build_kernel(bound)
     likelihood = prepare_query(built, bound, :likelihood)
     program = string(Base.remove_linenums!(ReactiveKernels.code_expr(likelihood)))
-    @test occursin("##scale_binding#", program)
-    @test occursin("##log_scale_binding#", program)
+    # Each cell reads one entry of the law's prepared scales and one of their
+    # logarithms (the values it binds have other names where the program
+    # evaluates the cell inline).
+    entry(prepared) = occursin(Regex("_hmm_at\\(var\"[^\"]*\\.log_emissions\\.$prepared\","), program)
+    @test entry("checked_scales")
+    @test entry("log_scales")
     u = [0.3, -0.4, 0.1, 0.5, -0.2, 0.3]
     c = constrain(built.layout, u)
     @test Base.invokelatest(likelihood, u) ≈ path_sum((t, k) ->
