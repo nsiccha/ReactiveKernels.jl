@@ -16,6 +16,24 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.467
+
+A cell or partition computes Base's undotted elementwise array arithmetic at
+its rows: `-a`, `+a`, `s * a`, `a / s`, `s \ a` and `a + b + c`, beside the
+`a + b` and `a - b` it already read that way, with `a` a dense standard array
+(`Array`, or a `SubArray` of one) and `s` a standard number. An operand that
+is a broadcast or another such call is computed at the rows too, so
+`growth = 1 .- exp.(-((t ./ theta) .^ omega))` (PosteriorDB's loss-curve
+model) prepares its per-observation partition with `locality = :error`.
+Before, it was refused with `PartitionLocalityError: … its producer
+-((t ./ theta) .^ omega) has no row form`, and `locality = :warn` computed the
+whole curve for every partition: one label of a 100,000-point series cost
+1.6 ms and 1.6 MB, against 0.13 µs and 160 bytes now at every length. As for
+`a ± b`, the call must dispatch to Base's own method: a custom array or
+number with its own arithmetic keeps no row form, and an abstractly typed
+operand is checked at run time (`ArgumentError` when it is not dense). The
+locality error now lists these forms.
+
 ## 0.1.466
 
 `cpp_source` translates `LogExpFunctions.log1mexp(x)`, `log(1 - exp(x))`, of a

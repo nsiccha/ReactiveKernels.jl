@@ -61,7 +61,9 @@ function Base.showerror(io::IO, err::PartitionLocalityError)
     end
     print(io, "\n  A value is computed at a cell's rows only when its producer has a row ",
           "form (a dotted expression, a gather, a column read, hcat/vcat, a product ",
-          "with an array left factor, a literal range view or reshape, a reduction over ",
+          "with an array left factor, Base's undotted arithmetic of dense arrays and ",
+          "numbers (`a + b`, `a - b`, `-a`, `s * a`, `a / s`), a literal range view or ",
+          "reshape, a reduction over ",
           "the axes other than the first such as `vec(sum(x; dims = 2))`, a transposed ",
           "vector, an authored plate, a proved per-index helper comprehension or ",
           "per-position loop over vector or matrix rows, `vec` of a value with rows, a ",
