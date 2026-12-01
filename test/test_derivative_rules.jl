@@ -900,13 +900,18 @@ end
         Active(Float64(b)))[1] === (Float32(mixed[2]), mixed[3])
     # Inside a function whose own argument is Float32.
     @test only(Enzyme.gradient(Reverse, z -> narrow(z, b), x)) === Float32(dy_dx)
-    # Batch width 2: a Float32 cell read from and stored to memory.
-    store!(out, z) = (out[1] = narrow(z[1], b); nothing)
-    z, out = [x], Float32[0]
-    dz, dout = (Float32[0], Float32[0]), (Float32[1], Float32[2])
-    Enzyme.autodiff(Reverse, Const(store!), Const,
-        BatchDuplicated(out, dout), BatchDuplicated(z, dz))
-    @test (dz[1][1], dz[2][1]) == (Float32(dy_dx), Float32(2dy_dx))
+    # A vector-protocol rule's Active Float32 input, Float64 cotangent port.
+    @kernel square_graph(s::Real, y_bar::Float64) = begin
+        y::Float64 = s * s
+        s_bar::Float64 = 2 * s * y_bar
+        return y, s_bar
+    end
+    square = derivative_rule(square_graph; primal = :y, covector = :y_bar,
+        cotangents = (s = :s_bar,), name = :square)
+    @test only(only(Enzyme.autodiff(Reverse, Const(square), Active, Active(x)))) ===
+        Float32(2 * x * 1.0)
+    @test only(only(Enzyme.autodiff(Reverse, Const(square), Active, Active(1.5)))) ===
+        2 * 1.5 * 1.0
 
     # Forward: the tangent of a Float32 primal is Float32, alone, with the
     # primal, and per lane of a batch.

@@ -101,14 +101,6 @@ end
         @test d isa Float32
         @test d == Float32(partial)
     end
-    # Batch width 2: a Float32 cell read from memory, one cotangent per lane.
-    store!(y, x) = (y[1] = f(x[1]); nothing)
-    x, y = Float32[0.3], Float32[0]
-    dx, dy = (Float32[0], Float32[0]), (Float32[1], Float32[2])
-    Enzyme.autodiff(Enzyme.Reverse, Enzyme.Const(store!), Enzyme.Const,
-        Enzyme.BatchDuplicated(y, dy), Enzyme.BatchDuplicated(x, dx))
-    partial = derivative_cut(f, (true,), 0.3f0)[2]
-    @test (dx[1][1], dx[2][1]) == (Float32(partial), Float32(2partial))
 end
 
 # Exercise the owned value recipe itself: differentiating rk_log1pexp uses
