@@ -16,6 +16,19 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.468
+
+A position-batched reader (`vectorize`, `prepare_batched`, `replica`, and
+`replica` of a prepared derivative) hands a port declared as a concrete
+non-`Array` array type that a slice of the stack is not, such as
+`SVector{3,Float64}`, each slice through Julia's `convert(T, slice)`. From
+0.1.442 the port's declaration refused every position, since a slice is an
+`Array` or a view. Element types are never converted: a `Matrix{Int}` stack
+for a `Vector{Float64}` port, or a `Float64` stack for an `SVector{3,Float32}`
+port, stays refused, as the scalar kernel refuses such a vector. Tuple and
+named-tuple ports convert their leaves the same way. Abstract, `Array` and
+untyped ports read the same code as before.
+
 ## 0.1.467
 
 `jax_source` emits a scalar derivative rule called under a condition that

@@ -7751,6 +7751,48 @@ end
         :(map(value -> _replicated_project(value, index), arg))
 end
 
+# A position reaches its port as a slice of the caller's stack: a dense copy,
+# or a read-only view where the port's type admits one (`_replicated_lane`).
+# A port of a concrete non-`Array` array type that the slice is not (an
+# `SVector{3,Float64}`, say), of the slice's rank and with an element type the
+# slice's elements already have, receives the slice through Julia's `convert`,
+# as a typed WANT does: the reader chooses the container, never an element's
+# type or value. Tuple and named-tuple ports apply this to their leaves. Any
+# other position passes unchanged, and the port's authored check refuses what
+# its declaration does not admit (a `Float64` stack for a `Vector{Float32}`
+# port, or for an `SVector{3,Float32}` one).
+_replicated_converts(::Type, ::Type) = false
+_replicated_converts(::Type{V}, ::Type{X}) where
+        {T,N,V<:AbstractArray{T,N},S,X<:AbstractArray{S,N}} =
+    isconcretetype(V) && !(V <: Array) && !(X <: V) && S <: T
+function _replicated_converts(::Type{V}, ::Type{X}) where
+        {V<:Union{Tuple,NamedTuple},X<:Union{Tuple,NamedTuple}}
+    isconcretetype(V) && isconcretetype(X) && !(X <: V) || return false
+    if V <: NamedTuple
+        X <: NamedTuple && fieldnames(V) == fieldnames(X) || return false
+    else
+        X <: Tuple && fieldcount(V) == fieldcount(X) || return false
+    end
+    any(i -> _replicated_converts(fieldtype(V, i), fieldtype(X, i)), 1:fieldcount(V))
+end
+# Whether a port's type can convert any slice: lowering wraps only such ports'
+# projections in `_replicated_admit`, so abstract, `Array` and untyped ports
+# keep the code they had.
+_replicated_may_convert(::Type) = false
+_replicated_may_convert(::Type{V}) where {V<:AbstractArray} =
+    isconcretetype(V) && !(V <: Array)
+_replicated_may_convert(::Type{V}) where {V<:Union{Tuple,NamedTuple}} =
+    isconcretetype(V) && any(_replicated_may_convert, fieldtypes(V))
+@inline _replicated_admit(::Type{V}, x::V) where {V} = x
+@inline @generated function _replicated_admit(::Type{V}, x::X) where {V,X}
+    _replicated_converts(V, X) || return :x
+    V <: AbstractArray && return :(convert($V, x)::$V)
+    fields = Any[:(_replicated_admit($(fieldtype(V, i)), getfield(x, $i)))
+                 for i in 1:fieldcount(V)]
+    V <: NamedTuple ? :(NamedTuple{$(QuoteNode(fieldnames(V)))}(($(fields...),))) :
+        Expr(:tuple, fields...)
+end
+
 # A batched dense numeric array port projects every position into one lane
 # buffer of the projection's own type (`Array{T,N-1}`), so the scalar residual
 # sees exactly what `_replicated_project` gives it without allocating per
@@ -8090,9 +8132,12 @@ function _lower_replicated_with_ops(p::Plan; batched, reuse = false)
         for v in parts.residual.have
             if mapped(canon_id(g, v.id))
                 projected = gensym(Symbol(v.name, :_position))
-                push!(destination.args, :($projected = $(GlobalRef(@__MODULE__,
+                projection = :($(GlobalRef(@__MODULE__,
                     :_replicated_project!))($(lane_vars[canon_id(g, v.id)]),
-                    $(nm(v)), $replica_index)))
+                    $(nm(v)), $replica_index))
+                _replicated_may_convert(valtype(v)) && (projection = :($(GlobalRef(
+                    @__MODULE__, :_replicated_admit))($(valtype(v)), $projection)))
+                push!(destination.args, :($projected = $projection))
                 push!(callargs, projected)
             else
                 push!(callargs, nm(v))
@@ -10070,9 +10115,9 @@ code_expr(kernel::BorrowedBatchedKernel) = kernel.ast
 @inline _replica_native_arg(arg, ::Type{T}, replica_index) where {T<:Number} =
     arg[replica_index]
 @inline _replica_native_arg(arg, ::Type{T}, replica_index) where {T<:AbstractArray} =
-    copy(selectdim(arg, ndims(arg), replica_index))
+    _replicated_admit(T, copy(selectdim(arg, ndims(arg), replica_index)))
 @inline _replica_native_arg(arg, ::Type{T}, index) where {T} =
-    _replicated_project(arg, index)
+    _replicated_admit(T, _replicated_project(arg, index))
 
 @generated function _replica_native_inputs(
         ::Val{B}, ::Type{BT}, args::A, replica_index) where {B,BT,A}
