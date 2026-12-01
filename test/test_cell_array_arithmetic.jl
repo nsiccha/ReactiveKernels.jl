@@ -139,4 +139,89 @@ end
     @test effectful_whole(fill(1.0, 2, 2), fill(2.0, 2, 2)) == fill(9.0, 2, 2)
     @test helper_calls[] == 1
 end
+
+# Base's other elementwise arithmetic keeps its rows too (snag
+# `partition-locali-68148d3c`): `-x`, `+x`, `s * x`, `x / s` and `s \ x`, alone,
+# composed, or of a broadcast, as in a loss curve's growth law.
+@kernel growth_law(t::Vector{Float64}, theta::Float64, omega::Float64,
+                   selections::Vector{Vector{Int}}) = begin
+    growth = 1 .- exp.(-((t ./ theta) .^ omega))
+    density = plate(selections) do rows
+        sum(abs2, growth[rows])
+    end
+end
+@kernel scaled_terms(a::Vector{Float64}, s::Float64,
+                     selections::Vector{Vector{Int}}) = begin
+    c = s * (a .+ 1) - a / s + s \ a + (+a)
+    density = plate(selections) do rows
+        sum(abs2, c[rows])
+    end
+end
+negate(a) = -a
+@kernel negated(a::AbstractMatrix{Float64}) = begin
+    c = negate(a)
+    density = plate(c) do x
+        x^3
+    end
+end
+Base.:-(a::ShiftedMatrix) = -a.values .- 10
+
+@testset "undotted elementwise arithmetic is computed at the cell's rows" begin
+    growth(t, theta, omega) = 1 .- exp.(-((t ./ theta) .^ omega))
+    scaled(a, s) = s * (a .+ 1) - a / s + s \ a + (+a)
+    nodes(x) = x isa Expr ? 1 + sum(nodes, x.args; init=0) : 1
+    for (kernel, inputs, value, active) in (
+            (growth_law, n -> (collect(range(0.5, 9.0; length=n)), 2.1, 1.3),
+             (t, theta, omega) -> growth(t, theta, omega), 2),
+            (scaled_terms, n -> (collect(range(-0.4, 0.7; length=n)), 1.7),
+             (a, s) -> scaled(a, s), 2))
+        spec = plate_cell(kernel, :density; index=:cell, locality=:error)
+        names = kernel === growth_law ? (:t, :theta, :omega) : (:a, :s)
+        k = prepare(spec; have=(names..., :selections, :cell), want=:density_cell)
+        sizes = Int[]
+        for n in (4, 80)
+            x = inputs(n)
+            whole = value(x...)
+            selections = [[n, 2, n], Int[], [1], collect(1:n)]
+            for cell in eachindex(selections)
+                rows = selections[cell]
+                expected = sum(abs2, whole[rows])
+                @test k(x..., selections, cell) ≈ expected
+                # Ordinary reverse AD with respect to the scalar parameter.
+                f(p) = k(Base.setindex(x, p, active)..., selections, cell)
+                shadow = Any[Enzyme.Const(v) for v in x]
+                shadow[active] = Enzyme.Active(x[active])
+                derivative = only(Enzyme.autodiff(Enzyme.Reverse, k, Enzyme.Active,
+                    shadow..., Enzyme.Const(selections), Enzyme.Const(cell))[1][active:active])
+                h = 1e-6
+                central = (f(x[active] + h) - f(x[active] - h)) / 2h
+                @test derivative ≈ central rtol=1e-5 atol=1e-8
+            end
+            @test isempty(ReactiveKernels._code_findings(k,
+                (map(typeof, x)..., typeof(selections), Int);
+                recurse=ReactiveKernels._rk_or_generated(@__MODULE__)))
+            bound = prepare(spec; have=(names..., :selections, :cell), want=:density_cell,
+                            bound=(; selections))
+            @test bound(x..., 1) ≈ k(x..., selections, 1)
+            push!(sizes, nodes(code_expr(bound)))
+        end
+        @test allequal(sizes)
+    end
+    # The partition reads no row it does not need: its cost does not grow
+    # with the length of the series.
+    k = prepare(plate_cell(growth_law, :density; index=:cell, locality=:error);
+        have=(:t, :theta, :omega, :selections, :cell), want=:density_cell)
+    allocated(n) = let t = collect(range(0.5, 9.0; length=n)), sel = [[2]]
+        k(t, 2.1, 1.3, sel, 1); @allocated k(t, 2.1, 1.3, sel, 1)
+    end
+    @test allocated(20) == allocated(20_000)
+    # A custom array with its own unary minus is not read by Base's row law.
+    a = ShiftedMatrix(fill(1.0, 2, 2))
+    whole = prepare(negated; want=:density)
+    @test whole(a) == fill(-1331.0, 2, 2)
+    localcell = prepare(plate_cell(negated, :density; index=:cell, locality=:error);
+        have=(:a, :cell), want=:density_cell)
+    @test_throws ArgumentError localcell(a, 1)
+    @test localcell(fill(2.0, 2, 2), 3) == -8.0
+end
 end

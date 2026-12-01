@@ -1806,6 +1806,16 @@ function _cell_value_types(p::Plan; argument_types = nothing,
                      !(canon_id(p.graph, v.id) in bound) ?
                      valtype(v) : T for (v, T) in zip(r.inputs, input_types)]
         form = get!(() -> _cell_form(r; outlined = r.id in outlined), known, r)
+        # `s * a` with a number `s` scales `a` (Base's elementwise method,
+        # `_cell_elementwise_arithmetic`); the product form's left factor must
+        # be an array, so it has no rows of `s` to read.
+        if form !== nothing && form.kind === :product
+            factor = findfirst(==(:factor), form.roles)
+            if factor !== nothing && inputs[factor] isa Type && inputs[factor] <: Number
+                scaled = _cell_arithmetic_form(r, inputs; outlined = r.id in outlined)
+                scaled === nothing || (known[r] = form = scaled)
+            end
+        end
         if form === nothing
             form = _cell_arithmetic_form(r, inputs; outlined = r.id in outlined)
             form === nothing &&
@@ -2238,7 +2248,10 @@ function _cell_bound_capture_check(p::Plan, producers, static_type, known, outli
                 _cell_position_extents(rows, Tuple(extents))
         end
         f.kind === :hcat && return shapes[cid] = _cell_hcat_shape(Tuple(parts))
-        f.kind === :array_arithmetic && return shapes[cid] = Base.promote_shape(parts...)
+        # One array operand (`-a`, `s * a`) has its own shape; `a ± b` (and
+        # `a + b + c`) checks them as Base's `promote_shape` does, pairwise.
+        f.kind === :array_arithmetic && return shapes[cid] =
+            foldl(Base.promote_shape, parts)
         full = _plate_broadcast_shape(Tuple(parts))
         f.kind === :reduce || return shapes[cid] = full
         (; dims, drop) = f.reduction
@@ -2645,7 +2658,10 @@ function _cell_named_operand(parent::Expr, child)
     parent.args[1] isa GlobalRef &&
         _cell_row_method(_cell_binding(parent.args[1], nothing)) !== nothing && return true
     name = _kernel_split_callee_name(parent.args[1])
-    _symbol_in(name, (:vcat, :hcat, :*, :vec, :dropdims, :transpose, :adjoint)) &&
+    # Undotted `+`, `-`, `/` and `\` read their operands by name too: Base's
+    # array arithmetic (`_cell_arithmetic_form`), as in `-((t ./ theta) .^ omega)`.
+    _symbol_in(name, (:vcat, :hcat, :*, :+, :-, :/, :\, :vec, :dropdims, :transpose,
+                      :adjoint)) &&
         return !(child isa Expr && child.head in (:parameters, :kw))
     # The operand of a reduction over axes (`sum(x; dims = 2)`): the row forms
     # read it by name; a keyword is not an operand.
@@ -2659,15 +2675,25 @@ end
 # that holds no such node itself. A node holding a marked one is split around
 # it (`_partial_emit_split!`).
 function _cell_outline_nodes(r::Recipe)
-    length(r.outputs) == 1 && !r.effectful || return nothing
-    # The strict boundaries also separate an undotted scalar argument of a
-    # broadcast (`sd .* (z .- total / n)`), which runs once before it either way.
+    found = _cell_outline_alternatives(r)
+    isempty(found) ? nothing : first(found)
+end
+# Every decomposition of `r` that marks a node, the ordinary split boundaries
+# first. The strict boundaries also separate an undotted scalar argument of a
+# broadcast (`sd .* (z .- total / n)`), which runs once before it either way,
+# and an undotted operand such as `-cl` in `exp.(-cl .* t) ./ exp(lv)`, where
+# the ordinary boundaries outline only `exp(lv)`: a cell lowering tries the
+# next one when an outline leaves its recipe without rows
+# (`_cell_outlined_pushdowns`).
+function _cell_outline_alternatives(r::Recipe)
+    found = Any[]
+    length(r.outputs) == 1 && !r.effectful || return found
     for factors in (false, true)
         parts = _partial_split_parts(r; factors)
-        found = parts === nothing ? nothing : _cell_marked_nodes(r, parts)
-        found === nothing || return found
+        marked = parts === nothing ? nothing : _cell_marked_nodes(r, parts)
+        marked === nothing || push!(found, marked)
     end
-    nothing
+    found
 end
 function _cell_marked_nodes(r::Recipe, parts)
     nodes = parts.split.nodes
@@ -3395,9 +3421,11 @@ function _cell_outlined_pushdowns(p::Plan; argument_types = nothing)
     p = _fuse_authored_plate_chains(p; cells_only = true)
     known = IdDict{Recipe,Any}()
     byid = Dict(r.id => r for r in p.recipes)
-    candidates = Dict{Int,Any}()
+    candidates = Dict{Int,Vector{Any}}()
     candidate(id) = haskey(byid, id) ?
-        get!(() -> _cell_outline_nodes(byid[id]), candidates, id) : nothing
+        get!(() -> _cell_outline_alternatives(byid[id]), candidates, id) : Any[]
+    # The outline of each kept recipe, by its position in `candidates`.
+    attempt = Dict{Int,Int}()
     kept = Dict{Int,Any}()
     refused = Set{Int}()
     while true
@@ -3412,16 +3440,24 @@ function _cell_outlined_pushdowns(p::Plan; argument_types = nothing)
         expanded === q || return _cell_outlined_pushdowns(expanded; argument_types)
         lost = Int[id for id in keys(kept) if cells === nothing || !(id in cells.recipes)]
         if !isempty(lost)
-            union!(refused, lost)
-            foreach(id -> delete!(kept, id), lost)
+            # A recipe whose outline left it without rows tries its next one.
+            for id in lost
+                attempt[id] += 1
+                if attempt[id] <= length(candidates[id])
+                    kept[id] = candidates[id][attempt[id]]
+                else
+                    push!(refused, id)
+                    delete!(kept, id)
+                end
+            end
             continue
         end
         new = Int[id for id in blocked if !haskey(kept, id) && !(id in refused) &&
-                  candidate(id) !== nothing]
+                  !isempty(candidate(id))]
         isempty(new) && return _cell_compose_unpushed(q, cells) do composed
             _cell_outlined_pushdowns(composed; argument_types)
         end
-        foreach(id -> kept[id] = candidates[id], new)
+        foreach(id -> (attempt[id] = 1; kept[id] = first(candidates[id])), new)
     end
 end
 
@@ -3942,7 +3978,9 @@ function _cell_compute_shape!(e::_CellEmitter, cid::ValueId)
         Expr(:call, _cell_ref(:_cell_column_shape), only(parts)) :
         f.kind === :position_map ? _cell_position_shape_expr!(e, r, f, parts, input_shape) :
         f.kind === :hcat ? Expr(:call, _cell_ref(:_cell_hcat_shape), Expr(:tuple, parts...)) :
-        f.kind === :array_arithmetic ? Expr(:call, GlobalRef(Base, :promote_shape), parts...) :
+        f.kind === :array_arithmetic ? foldl(parts) do x, y
+            Expr(:call, GlobalRef(Base, :promote_shape), x, y)
+        end :
         Expr(:call, _cell_ref(:_plate_broadcast_shape), Expr(:tuple, parts...))
     f.kind === :reduce && (shape = Expr(:call, _cell_ref(:_cell_reduce_shape), shape,
         Val(f.reduction.dims), Val(f.reduction.vec), Val(f.reduction.drop)))

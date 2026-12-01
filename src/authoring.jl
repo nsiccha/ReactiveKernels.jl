@@ -4382,8 +4382,8 @@ end
 # or index, as `_kernel_hoist_cell_invariants` lifts) that reads some but
 # fewer of the expression's arguments than its nearest enclosing such
 # subexpression, and does work worth caching. A separate decomposition with
-# `factors=true` retains sums, indexed reads and eager broadcast operands
-# for cell factor queries. For any bound set, the maximal
+# `factors=true` retains sums, indexed reads, eager broadcast operands and the
+# broadcast operands of undotted array arithmetic for cell factor queries. For any bound set, the maximal
 # data-only subexpressions are exactly the split nodes whose arguments are all
 # bound and whose enclosing split node (or root) reads a live one.
 #
@@ -4505,6 +4505,17 @@ _cell_sum_source(ex) = ex isa Expr && ex.head === :call && length(ex.args) == 2 
 _cell_index_source(ex) = ex isa Expr && (ex.head === :ref ||
     ex.head === :call && _kernel_split_callee_name(ex.args[1]) === :getindex)
 
+# An operand of an undotted `+`, `-`, `*`, `/` or `\` that is a broadcast
+# (`-((t ./ theta) .^ omega)`, `s * (a .+ b)`) or another such call
+# (`s * a - a / s`): Base's elementwise array arithmetic reads it by name
+# (`_cell_arithmetic_form`), so a cell computes it at its rows once it is
+# outlined (`_cell_outline_nodes`). The call materializes a broadcast operand
+# either way, so no fusion is lost.
+_cell_arithmetic_call(ex) = ex isa Expr && ex.head === :call && !isempty(ex.args) &&
+    _symbol_in(_kernel_split_callee_name(ex.args[1]), (:+, :-, :*, :/, :\))
+_cell_arithmetic_operand(parent, child) = _cell_arithmetic_call(parent) &&
+    (_cell_dotted(child) || _cell_arithmetic_call(child))
+
 """
     _kernel_split_nodes(ex, ports; factors = false) -> nothing | (; root, nodes)
 
@@ -4550,6 +4561,7 @@ function _kernel_split_nodes(ex, ports::Vector{Symbol}; factors::Bool = false)
                 reduction = factors && (_cell_sum_source(e) || _cell_sum_source(child) ||
                     (in_sum && _cell_named_operand(e, child)) ||
                     (_cell_dotted(e) && !_cell_dotted(child)) ||
+                    _cell_arithmetic_operand(e, child) ||
                     _cell_index_source(e) || _cell_index_source(child))
                 fused_child = factors && _cell_dotted(e) && _cell_dotted(child)
                 if !fused_child && !isempty(reads) && issubset(reads, enclosing) &&
