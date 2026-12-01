@@ -8968,7 +8968,11 @@ end
 # A global read in lowered code: callables pass as themselves, data as values.
 _jax_global_value(ctx::_JaxContext, x, hint) = x isa Union{Function,Type,PreparedKernel,Module} ?
     _PyVal("<callable>", _JaxCallable{typeof(x)}(x)) : _jax_value(ctx, x, hint)
+# A function passed as a value carries its singleton in its type
+# (`_jax_value`), and lowered code may call it: `literal_pow(f, x, Val(p))` is
+# `f(x, p)` for an exponent without its own method, such as `10^4`.
 _jax_callable(v::_PyVal) = v.T isa _JaxCallable ? v.T.f :
+    v.T isa DataType && v.T <: Function && Base.issingletontype(v.T) ? v.T.instance :
     _jax_error("`", v.code, "` is called but is not a callable")
 
 # The calls Julia's lowering writes for ordinary syntax: dotted calls, literal
