@@ -1973,6 +1973,8 @@ function _plate_rows_read(plan::StructuralPlan, tests, p::PlateParameter, value:
     end
     r = p.range
     r isa UnitRange && return value
+    _plate_count_range(r) &&
+        return _checked_read(tests, _read_length(_property_read(r)), value)
     iterator = r isa Symbol ? Expr(:call, :eachindex, r) : r
     if iterator isa Expr
         Meta.isexpr(iterator, :call) && !isempty(iterator.args) &&

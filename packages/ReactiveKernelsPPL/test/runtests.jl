@@ -13,6 +13,7 @@ const _PPL_TEST_FILES = (
     "test_wren_broadcast.jl",
     "test_wren_likelihood_terms.jl",
     "test_runtime_observation_ranges.jl",
+    "test_runtime_latent_plates.jl",
     "test_wren_followup_ad.jl",
     "test_wren_translation.jl",
     # These scalar-broadcast regressions have their own fixtures and helpers.

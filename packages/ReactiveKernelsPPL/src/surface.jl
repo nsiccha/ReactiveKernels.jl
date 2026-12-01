@@ -6743,12 +6743,20 @@ function _undot_cell_object(ex::Expr)
 end
 
 # The per-cell latent's size follows the plate range: a literal `1:N` rides as
-# a UnitRange defining its own cells; `eachindex(v)` / `axes(v,
-# 1)` over a data column ride as the column `v` (one cell per entry, proved
-# at bind); over a definition ⇒ the definition's own observation axis.
+# a UnitRange defining its own cells; `1:N` with a count read from data keeps
+# that endpoint as written, for binding and the program to read; `eachindex(v)`
+# / `axes(v, 1)` over a data column ride as the column `v` (one cell per
+# entry, proved at bind); over a definition ⇒ the definition's own
+# observation axis.
 function _plate_param_range(name::Symbol, rkind, data::Set{Symbol})
     if rkind[1] === :coloncall
         range = _lower_lhs_range(name, rkind[2])
+        if range isa Expr
+            lo, hi = rkind[2].args[2], rkind[2].args[3]
+            _static_count(lo) == 1 || _sfail("per-cell latent $name over " *
+                "$(repr(rkind[2])) is not built yet: latent plate cells are `1:N`")
+            return Expr(:call, :(:), 1, hi)
+        end
         isempty(range) && return 1:0
         first(range) == 1 || _sfail("per-cell latent $name over " *
             "$(repr(rkind[2])) is not built yet: latent plate cells are `1:N`")
