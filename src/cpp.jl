@@ -35,8 +35,11 @@ function _cpp_line!(ctx, s)
     end
     nothing
 end
+# A fresh C++ identifier for `name`. A generated name drops its process-wide
+# gensym counter (`_stable_generated_name`): one plan emits one source text in
+# any process, and a repeated name is numbered in emission order instead.
 function _cpp_name!(ctx, name)
-    base = replace(String(name), r"[^a-zA-Z0-9_]" => "_")
+    base = replace(_stable_generated_name(name), r"[^a-zA-Z0-9_]" => "_")
     base = "rk_" * base
     candidate, n = base, 1
     while candidate in ctx.taken

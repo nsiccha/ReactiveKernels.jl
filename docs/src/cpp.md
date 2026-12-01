@@ -42,6 +42,11 @@ Input annotations supply concrete types. For untyped ports, pass
 An existing `Plan` can also be passed to `cpp_source`. `name` selects the C-linkage
 function name and must be a valid C identifier.
 
+The source text depends only on the plan and these arguments: the same plan
+emits the same bytes in any Julia process, whatever was built there earlier, so
+a hash of the source identifies it. Names the program generates are numbered in
+the order they are emitted.
+
 Declared argument types remain contracts, including unused arguments of a
 selected child call. The emitter proves these checks from the concrete ABI
 and operation types; `types=` does not override an authored declaration.

@@ -25,6 +25,17 @@ _generated_value_name(name::Symbol) =
     name === _KERNEL_RETURN_PORT || name === _KERNEL_PLATE_VALUE_PORT ||
     startswith(String(name), '#')
 
+# A generated name without the counters that differ between builds of one
+# program: a gensym's `#<n>` and a value id's long numeric suffix
+# (`scale_binding_641723669287000073`). The gensym counter is process-wide, so
+# the same model built in a fresh process and in a session that built other
+# kernels first numbers its `##checked_call#<n>` differently. Source emitters
+# (`jax_source`, `cpp_source`) spell their identifiers from this name, so a
+# program emits one text whatever ran before it, and the numbering of repeated
+# names (`cell_2`) follows the emission order (snag `cpp-source-names-73c294bc`).
+_stable_generated_name(hint) =
+    replace(replace(String(Symbol(hint)), r"#\d+" => ""), r"_\d{6,}(?=_|$)" => "")
+
 # The value whose name each alias class is shown by: its first-declared member
 # with an authored name. A kernel declares its ports before it clones a
 # composed child, so the caller's name for a child boundary (the argument it
