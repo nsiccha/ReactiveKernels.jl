@@ -129,7 +129,11 @@ from the rule's mathematical graph. It selects the primal and named partials
 for the active arguments, then applies the scalar chain rule. An inactive
 argument's partial is not contracted with a numeric zero. Calls share their
 generated helpers, including a joint recipe that serves several activity
-patterns. Host data preparation uses the primal cut.
+patterns. A call under a condition that depends on data, whose rule runs a
+runtime check (a square root's domain, another rule's declared argument),
+calls a variant of the helpers that takes the call's activity last: the check
+fails only where the call runs, as natively. Host data preparation uses the
+primal cut.
 
 General `derivative_rule` adapters use the authored forward and activity-selected
 reverse branches. `jax.grad` and `jax.value_and_grad` compute the joint primal

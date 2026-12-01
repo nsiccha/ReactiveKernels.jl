@@ -7861,7 +7861,8 @@ end
 _jax_rule_function!(ctx, name, spec, ops, types; owner = name) =
     first(_jax_rule_function(ctx, name, spec, ops, types; owner))
 function _jax_rule_function(ctx, name, spec, ops, types; owner = name,
-                            layouts = nothing, pack = false, guarded = false)
+                            layouts = nothing, pack = false, guarded = false,
+                            entry_checks = guarded)
     scope = _JaxScope()
     params = [_jax_identifier(scope.used, Symbol(:x, i)) for i in eachindex(types)]
     guard = guarded ? _jax_identifier(scope.used, :active) : nothing
@@ -7872,9 +7873,10 @@ function _jax_rule_function(ctx, name, spec, ops, types; owner = name,
     function emit()
         arguments = layouts === nothing ? [_PyVal(p, T) for (p, T) in zip(params, types)] :
             [_jax_port_unpack(inner, p, T, layout) for (p, T, layout) in zip(params, types, layouts)]
-        # A guarded helper masks its own checks with its caller's activity;
-        # an unguarded one's callers check its arguments (`_jax_rule_call_checks!`).
-        _jax_rule_body(inner, spec, ops, arguments; entry_checks = guarded)
+        # A guarded helper masks its own checks with its caller's activity.
+        # A scalar rule's callers check its arguments (`_jax_rule_call_checks!`),
+        # guarded or not; a derivative rule's helpers check them themselves.
+        _jax_rule_body(inner, spec, ops, arguments; entry_checks)
     end
     result = guarded ? _jax_with_function_guard(emit, scope, guard) :
                        _jax_shared_function(emit, ctx, owner)
@@ -7891,50 +7893,119 @@ function _jax_scalar_rule(ctx::_JaxContext,
     (ctx.host !== nothing || all(a -> a.static, args)) &&
         return _jax_rule_primal(ctx, rule, Primal, args)
     types = Tuple(a.T for a in args)
-    key = (:scalar_rule, objectid(rule), types)
-    name = get(ctx.mod.helper_names, key, nothing)
-    if name === nothing
-        name = _jax_private_identifier(ctx.mod.used, Symbol("_rk_", Name))
-        ctx.mod.helper_names[key] = name
-        primal = _jax_rule_function!(ctx, name, Primal, rule.primal_ops, types)
-        push!(ctx.mod.helpers, "@jax.custom_jvp\n" * primal)
-
-        # Joint recipes often serve several activity masks. Emit their body
-        # once, with the union of its requested outputs; each mask selects
-        # only its own partials. No numerical algorithm lives in this adapter.
-        groups = Dict{Any,Vector{Int}}()
-        for mask in eachindex(Cuts)
-            signature, steps, _ = Cuts[mask]
-            push!(get!(() -> Int[], groups,
-                       (signature, steps, rule.cut_ops[mask])), mask)
-        end
-        calls = Dict{Int,Tuple{String,Vector{Symbol}}}()
-        for masks in sort!(collect(values(groups)); by = first)
-            mask = first(masks)
-            outputs = unique(Symbol[r for m in masks for r in Cuts[m][3]])
-            signature, steps, _ = Cuts[mask]
-            cutname = _jax_private_identifier(ctx.mod.used, Symbol(name, "_partials_", mask))
-            push!(ctx.mod.helpers, _jax_rule_function!(ctx, cutname,
-                (signature, steps, Tuple(outputs)), rule.cut_ops[mask], types; owner = name))
-            for m in masks
-                calls[m] = (cutname, outputs)
-            end
-        end
-        ctx.mod.helper_names[(:scalar_cuts, name)] = calls
-        _jax_scalar_jvp!(ctx, name, N, Cuts, calls)
-    end
+    masked = _jax_scalar_rule_masked(ctx, rule, types)
+    name = _jax_scalar_rule_helpers!(ctx, rule, types, masked)
     _jax_rule_call_checks!(ctx, (Primal, Cuts...), args)
-    _jax_shared_guard_check(ctx, name)
     value = _PyVal(name * "(" * _jax_args(args) * ")", _jax_return_type(rule, collect(types)))
-    shared = _jax_guarded_scalar(ctx, name, args, value, N, Cuts)
-    shared === nothing ? _jax_bind!(ctx, :value, value) : shared
+    shared = _jax_guarded_scalar(ctx, name, args, value, N, Cuts; masked)
+    shared === nothing || return shared
+    masked && (value = _PyVal(name * "(" * _jax_args([args; _PyVal(_jax_active_condition(ctx), Bool)]) * ")",
+                              value.T))
+    _jax_bind!(ctx, :value, value)
 end
 
-function _jax_scalar_jvp!(ctx, name, N, Cuts, calls; guarded = false)
+# A scalar rule's helpers are shared by its call sites and translated without
+# their branch guards. Where a call site runs under a data-dependent condition
+# and those helpers run a runtime check (a nested rule's, an authored
+# argument's, a domain check such as `sqrt`'s), the site calls a masked
+# variant instead: each helper takes the site's activity as a last argument,
+# `active`, and its checks hold where that is false, as a guarded authored
+# function's do (`_jax_function_guard!`). Native code checks only where the
+# call runs. Helpers without checks are shared by every site, guarded or not.
+function _jax_scalar_rule_masked(ctx, rule, types)
+    isempty(_JAX_GUARDS) && return false
+    name = get(ctx.mod.helper_names, (:scalar_rule, objectid(rule), types), nothing)
+    name === nothing || return get(ctx.mod.helper_names, (:shared_effects, name), 0) != 0
+    # Whether the helpers check is known once they are translated. Translate
+    # the masked variant into a copy of the module to find out, so a site
+    # whose rule checks nothing emits the shared helpers alone.
+    get!(ctx.mod.helper_names,
+         (:scalar_rule_checks, objectid(rule), types, ctx.traced_branches > 0)) do
+        _jax_scratch_effects(probe -> _jax_scalar_rule_helpers!(probe, rule, types, true), ctx) != 0
+    end
+end
+
+# The runtime checks `f(probe)` emits, where `probe` translates into a copy
+# of `ctx`'s module that is then discarded: what a translation would emit,
+# without emitting it.
+function _jax_scratch_effects(f, ctx::_JaxContext)
+    mod = ctx.mod
+    scratch = _JaxModule((let v = getfield(mod, k)
+        v isa Union{AbstractVector,AbstractDict,AbstractSet} ? copy(v) : v
+    end for k in fieldnames(_JaxModule))...)
+    probe = _JaxContext(scratch, _JaxScope(), ctx.recipe, ctx.source_module,
+                        Dict{Symbol,_PyVal}(), nothing)
+    probe.traced_branches = ctx.traced_branches
+    effects, positions = _JAX_EFFECTS[], _JAX_CELL_POSITIONS[]
+    try
+        f(probe)
+        return _JAX_EFFECTS[] - effects
+    finally
+        _JAX_EFFECTS[] = effects
+        _JAX_CELL_POSITIONS[] = positions
+    end
+end
+
+# A scalar rule's module-level helpers for arguments of `types`: its primal, a
+# function per group of activity masks computing their partials, and the
+# `custom_jvp` rule joining them. A masked variant's helpers take `active`
+# last (`_jax_scalar_rule_masked`). The primal's name.
+function _jax_scalar_rule_helpers!(ctx, rule::ScalarDerivativeRule{Name,N,Inputs,Primal,Cuts},
+                                   types, masked::Bool) where {Name,N,Inputs,Primal,Cuts}
+    key = (:scalar_rule, objectid(rule), types)
+    masked && (key = (key..., :masked, ctx.traced_branches > 0))
+    name = get(ctx.mod.helper_names, key, nothing)
+    if name !== nothing
+        # Translating them counted their checks; every later call runs them too.
+        masked && (_JAX_EFFECTS[] += ctx.mod.helper_names[(:masked_effects, name)])
+        return name
+    end
+    before = _JAX_EFFECTS[]
+    name = _jax_private_identifier(ctx.mod.used, Symbol("_rk_", Name, masked ? "_masked" : ""))
+    ctx.mod.helper_names[key] = name
+    helper(f, spec, ops) = masked ?
+        first(_jax_rule_function(ctx, f, spec, ops, types; guarded = true, entry_checks = false)) :
+        _jax_rule_function!(ctx, f, spec, ops, types; owner = name)
+    push!(ctx.mod.helpers, "@jax.custom_jvp\n" * helper(name, Primal, rule.primal_ops))
+
+    # Joint recipes often serve several activity masks. Emit their body
+    # once, with the union of its requested outputs; each mask selects
+    # only its own partials. No numerical algorithm lives in this adapter.
+    groups = Dict{Any,Vector{Int}}()
+    for mask in eachindex(Cuts)
+        signature, steps, _ = Cuts[mask]
+        push!(get!(() -> Int[], groups,
+                   (signature, steps, rule.cut_ops[mask])), mask)
+    end
+    calls = Dict{Int,Tuple{String,Vector{Symbol}}}()
+    for masks in sort!(collect(values(groups)); by = first)
+        mask = first(masks)
+        outputs = unique(Symbol[r for m in masks for r in Cuts[m][3]])
+        signature, steps, _ = Cuts[mask]
+        cutname = _jax_private_identifier(ctx.mod.used, Symbol(name, "_partials_", mask))
+        push!(ctx.mod.helpers, helper(cutname, (signature, steps, Tuple(outputs)), rule.cut_ops[mask]))
+        for m in masks
+            calls[m] = (cutname, outputs)
+        end
+    end
+    ctx.mod.helper_names[(:scalar_cuts, name)] = calls
+    _jax_scalar_jvp!(ctx, name, N, Cuts, calls; masked)
+    masked && (ctx.mod.helper_names[(:masked_effects, name)] = _JAX_EFFECTS[] - before)
+    name
+end
+
+# A scalar rule's `custom_jvp`: each set of active arguments calls the cut
+# computing their partials. `guarded` is the call of a conditional cell's
+# shared scalar (`_jax_guarded_scalar`), whose first arguments select the
+# cells and the demand; `masked`, a rule whose helpers take `active` last,
+# which no tangent reaches.
+function _jax_scalar_jvp!(ctx, name, N, Cuts, calls; guarded = false, masked = false)
     jvp = _jax_private_identifier(ctx.mod.used, Symbol(name, "_jvp"))
     lines = ["def " * jvp * "(primals, tangents):"]
     if guarded
         push!(lines, "    selected, demand, *args = primals", "    tangents = tangents[2:]")
+    elseif masked
+        push!(lines, "    tangents = tangents[:-1]")
     end
     append!(lines, [
         "    active = tuple(not isinstance(t, jax.custom_derivatives.SymbolicZero) for t in tangents)",
@@ -7951,7 +8022,7 @@ function _jax_scalar_jvp!(ctx, name, N, Cuts, calls; guarded = false)
             "tangents[" * string(i - 1) * "]"
         terms = ["values[" * string(findfirst(==(ret[k + 1]), outputs) - 1) *
                  "] * " * tangent(i) for (k, i) in enumerate(indices)]
-        call = guarded ? _jax_selected_cut!(ctx, cutname) * "(selected, demand, *args)" :
+        call = guarded ? _jax_selected_cut!(ctx, cutname; masked) * "(selected, demand, *args)" :
                          cutname * "(*primals)"
         append!(lines, ["    if mask == " * string(mask) * ":",
             "        values = " * call,

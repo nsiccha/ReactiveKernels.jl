@@ -16,6 +16,23 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.465
+
+`jax_source` emits a scalar derivative rule called under a condition that
+depends on data, also when the rule's helpers run a runtime check: a square
+root's domain check, a declared argument of another rule it calls, or a
+prepared kernel's argument check such as the normal interval-mass rule's
+`location::Float64`. Such a call raised `JAXEmissionError` ("a throw that
+depends on data has no JAX translation", or "a runtime check in a helper
+called under a condition that depends on data"), as did RKPPL's censored and
+truncated laws with bounds from data (`truncated.(Normal.(mu, s), lo, hi)`,
+`interval_censored.(Normal.(mu, s), hi)`). The call now uses a variant of the
+rule's helpers that takes the call's activity as a last argument, `active`;
+its checks fail only where the call runs, as natively, and a lane the
+condition skips raises nothing. A rule whose helpers check nothing keeps the
+helpers every call site shares, so a module that emitted before keeps its
+text.
+
 ## 0.1.464
 
 A kernel renamed with `ReactiveKernels.rename` has the recipes of the kernel
