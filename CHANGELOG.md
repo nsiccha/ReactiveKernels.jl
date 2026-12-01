@@ -16,6 +16,21 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.450
+
+`jax_source` reads a vector's adjoint or transpose as the matrix of one row
+that Julia makes of it. A broadcast whose arrays are adjoint vectors alone
+(`clamp.(transpose(x), transpose(lo), transpose(hi))`, `exp.(x')`, `2 .* x'`)
+is stored with both axes, so its entries `X[i, j]`, `size(X)`, matrix products
+and reductions over `dims` match Julia's. Before, the module typed it a matrix
+and stored a vector, and those reads failed in Python (`IndexError: too many
+indices`), in `prepare_data` and while JAX traced. An adjoint vector's own
+entries (`x'[1, j]`, `x'[:, j]`), `size(x')`, `collect(x')` and `vcat` or
+`hcat` of adjoint vectors read it the same way. A ragged row's adjoint alone
+in a broadcast (`exp.(a .* row')` in a plate cell), refused before because
+its padded axes were not recorded, is padded along its second axis. A
+broadcast of an adjoint vector beside another array is emitted as before.
+
 ## 0.1.449
 
 An emitted JAX module's `bind_gradient` accepts `compiler_options`, snapshots
