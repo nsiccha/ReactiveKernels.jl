@@ -2366,17 +2366,36 @@ _built_plate_recipe(r::Recipe) =
     Recipe(r.id, r.inputs, r.outputs, _built_plate_op(r.op), r.cost, r.cse_key,
            r.effectful, r.source) : r
 
+# Whether a cloned value carries the input declaration `_plan_checks` derives
+# `check` from when a plan produces that value.
+function _clone_keeps_declared_check(value::Value, ::_AuthoredInputCheck{T,Name}) where {T,Name}
+    declaration = value.declaration
+    declaration !== nothing && declaration.role === :input &&
+        declaration.type === T && value.name === Name
+end
+
 # Copy a selected scalar plan's checks with its cloned values. Scheduling-only
 # body identities outside this selected plan do not participate in the clone.
 function _clone_selected_checks!(graph::Graph, source::Plan, mapped, have)
     cid(v::Value) = canon_id(source.graph, v.id)
     cid(id::ValueId) = canon_id(source.graph, id)
     have_ids = Set(canon_id(graph, v.id) for v in have)
+    source_have = Set(cid(v) for v in source.have)
     copied = InputCheck[]
     for check in source.checks
         haskey(mapped, cid(check.input)) || return false
         all(a -> !(a isa Value) || haskey(mapped, cid(a)), check.args) || return false
         input = mapped[cid(check.input)]
+        # A declared formal the selected plan computes itself: a law entered at
+        # a link-space port computes its natural formal, and `_plan_checks`
+        # checks the produced value. Composition leaves it computed and its
+        # clone keeps the declaration, so the composed plan derives the same
+        # check again. A clone without that declaration would lose the check:
+        # the cell stays as it was.
+        if check.f isa _AuthoredInputCheck && !(cid(check.input) in source_have)
+            _clone_keeps_declared_check(input, check.f) || return false
+            continue
+        end
         # Ordinary input checks are attached to a HAVE boundary. If composition
         # makes that input computed, keep the original cell instead of dropping
         # its check or moving it before the value exists.

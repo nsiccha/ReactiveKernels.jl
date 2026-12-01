@@ -642,6 +642,45 @@ end
     @test occursin("scale = v", string(kernel_expr(bound, build_kernel(bound).layout)))
 end
 
+# A predictor with a name that a law reads through its link (`eta`, with the
+# law's mean `exp.(eta)`) reaches the law as its log mean, so the law computes
+# its declared natural formal inside the cell and the plan checks that computed
+# formal. The predictor's plate still composes into the response's loop: the
+# program keeps no value per row (it takes no buffer), where it computed the
+# predictor for every row in a loop of its own and stored it. The inline
+# spelling is the same model and has the same program shape and values.
+@testset "a named predictor a law reads through its link stays in the response's loop" begin
+    backend = AutoEnzyme(; mode = Enzyme.Reverse)
+    stored(prepared) = calls_of(ReactiveKernels._lane_acquire, prepared)
+    function sampler(body, data, y)
+        model = ReactiveKernelsPPL.RKPPLModel(body, @__MODULE__)
+        fit = model(; data...) | (; y)
+        built = build_kernel(fit)
+        u = [0.3 * sin(i) for i in 1:built.layout.total]
+        prepare_sampler(built, fit, u; backend), u
+    end
+    counts = [0, 2, 1, 4, 0, 3, 1, 2, 0, 1]
+    covariates = ("distinct rows" => [-0.4, 0.3, 1.1, -0.9, 0.2, 0.7, -1.3, 0.5, -0.1, 0.9],
+                  "repeated rows" => [1.0, 2.0, 1.0, 3.0, 2.0, 1.0, 3.0, 2.0, 1.0, 3.0])
+    laws = ("Poisson" => (:(Poisson.(exp.(eta))), ()),
+            "HurdlePoisson" => (:(HurdlePoisson.(exp.(eta), p)), (:(p ~ Beta(2, 2)),)))
+    @testset "$law, $rows" for (law, (response, priors)) in laws, (rows, x) in covariates
+        written(e) = e === :eta ? :(a .+ b .* x) :
+            e isa Expr ? Expr(e.head, map(written, e.args)...) : e
+        spelled(statements...) = Expr(:block, :(a ~ Normal(0, 1)), :(b ~ Normal(0, 2)),
+            priors..., statements...)
+        named, u = sampler(spelled(:(eta = a .+ b .* x), :(y .~ $response)), (; x), counts)
+        inline, _ = sampler(spelled(:(y .~ $(written(response)))), (; x), counts)
+        @test isempty(stored(named.kernel))
+        @test isempty(stored(inline.kernel))
+        g, gi = similar(u), similar(u)
+        @test first(sampler_value_and_gradient!(named, g, u)) ≈
+            first(sampler_value_and_gradient!(inline, gi, u)) rtol = 1e-13
+        @test g ≈ gi rtol = 1e-12
+        @test named(u) ≈ inline(u) rtol = 1e-13
+    end
+end
+
 @kernel authored_spread(scale::Float64, location::Float64) = begin
     width_coordinate::Float64 = log(scale)
     logpdf(y::Float64)::Float64 =
