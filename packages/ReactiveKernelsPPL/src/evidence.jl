@@ -50,7 +50,7 @@ function _evidence_normal_logmass(lower_tail, lo, hi, fallback)
     head, location, scale = dist.args
     _evidence_object(head) === DistributionKernelSources.normal || return fallback
     lower = lower_tail.args[2]
-    upper = if isequal(lower, lo)
+    upper = if (lo isa Symbol ? lower === lo : isequal(lower, lo))
         hi
     elseif isequal(lower, _float64_port(lo))
         # The owned law's numeric port adapts both endpoints alike. An
@@ -155,7 +155,7 @@ function _evidence_endpoint(cell::Expr)
     return cell.args[1].args[1]
 end
 
-_evidence_integer_index(ex, y) = ex == y ? :(Base.trunc(Int, $y)) : ex isa Expr ?
+_evidence_integer_index(ex, y) = ex === y ? :(Base.trunc(Int, $y)) : ex isa Expr ?
     Expr(ex.head, (_evidence_integer_index(a, y) for a in ex.args)...) : ex
 
 function _evidence_integer_observation(ex, y)

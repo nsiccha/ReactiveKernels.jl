@@ -240,7 +240,7 @@ Base.@nospecializeinfer function _structural(@nospecialize(f), plan::StructuralP
     key = (tag, _structural_key(cache, plan; columns, n_obs))
     hit = lock(() -> get(cache.entries, key, _UNCACHED), cache.lock)
     if hit !== _UNCACHED
-        _STRUCTURAL_CACHE_CHECK[] && !same(_analysis(f, columns), hit) && error(
+        _STRUCTURAL_CACHE_CHECK[] && !same(_untyped(_analysis(f, columns)), hit) && error(
             "structural cache: $(first(tag)) of this plan differs from the " *
             "value cached for its key")
         return fresh ? _fresh(hit) : hit

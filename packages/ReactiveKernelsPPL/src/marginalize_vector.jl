@@ -41,7 +41,7 @@ _vname(g::Symbol, parts...) = Symbol(_MARGINAL_PREFIX, g, "__", join(parts, "__"
 
 # Each column is one shared innovation, even when several state rows read it.
 function _noise_factor(rows, draws)
-    return Any[get(row.coefs, (:noise, n), nothing) for row in rows, n in draws]
+    return Any[get(row.coefs, _untyped((:noise, n)), nothing) for row in rows, n in draws]
 end
 
 # Inner products of rows of symbolic factors. `nothing` denotes a structural zero.
@@ -74,13 +74,13 @@ function _vector_transition(spec::ScanSpec, arrays::Vector{Symbol}, hi = spec.hi
     comps = [(a, j) for a in arrays for j in 0:(p - 1)]
     index = Dict(c => i for (i, c) in enumerate(comps))
     nz = Ref(0)
-    noise(scale) = (nz[] += 1; Dict{Any,Any}((:noise, nz[]) => scale))
+    noise(scale) = (nz[] += 1; Dict{Any,Any}(_untyped((:noise, nz[])) => scale))
 
     # Seeds: each an affine form over earlier seeds and its own draw.
     seeds = Dict{Tuple{Symbol,Int},_Affine}()
     seed_reads(ex) = any(a -> _mentions_symbol(ex, a), arrays)
-    seed_leaf(ex) = Meta.isexpr(ex, :ref, 2) && ex.args[1] in arrays &&
-        ex.args[2] isa Integer ? get(seeds, (ex.args[1], ex.args[2]), nothing) : nothing
+    seed_leaf(ex) = Meta.isexpr(ex, :ref, 2) && _symbol_in(ex.args[1], arrays) &&
+        ex.args[2] isa Integer ? get(seeds, (ex.args[1]::Symbol, Int(ex.args[2])), nothing) : nothing
     seed_defs = Any[]
     for st in spec.setup
         what = "the seed `$(st.target)[$(st.index)]`"
@@ -120,12 +120,12 @@ function _vector_transition(spec::ScanSpec, arrays::Vector{Symbol}, hi = spec.hi
     reads(ex) = any(a -> _mentions_symbol(ex, a), arrays) ||
         any(k -> _mentions_symbol(ex, k), keys(random))
     function leaf(ex)
-        if Meta.isexpr(ex, :ref, 2) && ex.args[1] in arrays
+        if Meta.isexpr(ex, :ref, 2) && _symbol_in(ex.args[1], arrays)
             a, i = ex.args
-            i === t && return get(write, a, nothing)
+            i === t && return _symbol_get(write, a, nothing)
             Meta.isexpr(i, :call, 3) && i.args[1] === :- && i.args[2] === t &&
                 i.args[3] isa Integer && 1 <= i.args[3] <= p || return nothing
-            return _Affine(nothing, Dict{Any,Any}((:state, index[(a, i.args[3] - 1)]) => 1))
+            return _Affine(nothing, Dict{Any,Any}(_untyped((:state, index[(a::Symbol, Int(i.args[3] - 1))])) => 1))
         end
         return ex isa Symbol && haskey(random, ex) ? random[ex] : nothing
     end
@@ -401,10 +401,10 @@ function _marginalize_vector_latent(ast, k, law, values, observing, req)
         stmts, k = _inline_latent_definitions(stmts, k, a)
     end
     j, y, form, scale = _vector_reader(stmts, k, arrays, y -> y isa Symbol, "y")
-    (y in observing && get(values, y, nothing) isa AbstractVector) ||
+    (_symbol_in(y, observing) && get(values, y, nothing) isa AbstractVector) ||
         _marginal_fail(g, "its observation `$y` is not bound data; a vector state is " *
             "marginalized when observed through bound data (`| (; $y)`)")
-    Missing <: eltype(values[y]) && _marginal_fail(g, "its observation `$y` admits " *
+    Missing <: eltype(values[y::Symbol]) && _marginal_fail(g, "its observation `$y` admits " *
         "`missing` entries; a vector state is marginalized without them yet")
     leaf = _toplevel_shape_leaf(_marginal_names(ast), values)
     filter = _vector_filter_statements(law, y, form, scale, leaf, req)
@@ -439,7 +439,7 @@ function _vector_filter_statements(law, y, form, scale, leaf, req; ivar = nothin
     g, arrays = law.group, law.arrays
     defs = Any[law.seed_defs...]
     offset = _vector_piece!(defs, form.constant, :offset, g, y, leaf)
-    loadings = Dict(a => _vector_piece!(defs, get(form.coefs, a, nothing),
+    loadings = Dict(a => _vector_piece!(defs, get(form.coefs, _untyped(a), nothing),
         Symbol(:loading_, i), g, y, leaf) for (i, a) in enumerate(arrays))
     noise = _vector_piece!(defs, scale, :scale, g, y, leaf)
     stored = req === nothing ? Symbol[] : unique(Symbol[a for (a, _, _) in req.filtered])
@@ -483,15 +483,15 @@ function _vector_observation(g, arrays, obs, spelled, response)
     reads(scale) && wrong()
     gathered = Ref(false)
     function leaf(ex)
-        ex isa Symbol && ex in arrays && return _Affine(nothing, Dict{Any,Any}(ex => 1))
-        Meta.isexpr(ex, :ref) && ex.args[1] in arrays && (gathered[] = true)
+        ex isa Symbol && ex in arrays && return _Affine(nothing, Dict{Any,Any}(_untyped(ex) => 1))
+        Meta.isexpr(ex, :ref) && _symbol_in(ex.args[1], arrays) && (gathered[] = true)
         return nothing
     end
     form = _affine(loc, leaf, reads, true)
     gathered[] && _marginal_fail(g, "its observation `$obs` gathers entries of a " *
         "carried array; rows observing a vector state at their steps are not " *
         "marginalized yet")
-    (form === nothing || !any(a -> haskey(form.coefs, a), arrays)) && wrong()
+    (form === nothing || !any(a -> haskey(form.coefs, _untyped(a)), arrays)) && wrong()
     return y, form, scale
 end
 

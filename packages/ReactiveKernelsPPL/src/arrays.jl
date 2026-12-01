@@ -62,7 +62,7 @@ _array_flat_source(name::Symbol) = startswith(String(name), "_ppl_arrflat_") ?
 # ── dims: forms and bind-time sizes ──────────────────────────────────
 
 _is_levels_dim(d) = d isa Expr && d.head === :call &&
-    length(d.args) in (2, 3) && d.args[1] in (:levels, :unique, :_ppl_axis_values) &&
+    length(d.args) in (2, 3) && _symbol_in(d.args[1], (:levels, :unique, :_ppl_axis_values)) &&
     d.args[2] isa Symbol && (length(d.args) == 2 || d.args[3] isa QuoteNode)
 _levels_subset(d) = length(d.args) == 2 ? Colon() : d.args[3].value
 # The level source `g` an axis enumerates whole: a label axis
@@ -115,7 +115,7 @@ _array_axis_levels(plan::StructuralPlan, p::ArrayParameter, g::Symbol) =
 function _array_axis_levels(plan::StructuralPlan, name::Symbol, label, d::Expr)
     d.args[1] === :levels && return _array_axis_levels(plan, name, label, d.args[2])
     g = d.args[2]
-    haskey(plan.columns, g) || _fail(label, "array $name axis needs bound data $g")
+    _symbol_haskey(plan.columns, g) || _fail(label, "array $name axis needs bound data $g")
     values = _vector_column(plan.columns, g, label, "array level values")
     return d.args[1] === :unique ? unique(values) : collect(values)
 end
@@ -143,7 +143,7 @@ function _array_dim_size(plan::StructuralPlan, name::Symbol, label, d;
     if m !== nothing
         return k == 2 ? length(m.columns) : _value_rows(plan, M)
     end
-    if !haskey(plan.columns, M)
+    if !_symbol_haskey(plan.columns, M)
         # Sizing a declared axis needs the shape: a proved conflict in the
         # definition of M is Julia's dimension error, not a missing matrix.
         # The walk marks the names it is inside in a set of its own: `active`
@@ -153,9 +153,9 @@ function _array_dim_size(plan::StructuralPlan, name::Symbol, label, d;
         # Julia supplies singleton dimensions beyond an array's rank.
         shape === nothing || return k <= length(shape) ? shape[k] : 1
     end
-    haskey(plan.columns, M) || _fail(label, "array $name axis " *
+    _symbol_haskey(plan.columns, M) || _fail(label, "array $name axis " *
         "`$fn($M, $k)` needs a bound matrix $M")
-    col = plan.columns[M]
+    col = plan.columns[M::Symbol]
     col isa AbstractArray || _fail(label, "array $name axis " *
         "`$fn($M, $k)` needs an array, got $(summary(col))")
     return size(col, k)
@@ -277,7 +277,7 @@ function _validate_elementwise_array(p::ArrayParameter)
         "$(join(sort!(collect(keys(SAMPLED_ARITY))), ", ")), " *
         "lkj_cholesky)")
     want = ntuple(i -> Symbol(:arg, i), SAMPLED_ARITY[p.family])
-    Tuple(keys(p.args)) == want || _fail(p.label,
+    Tuple(keys(p.args)) === want || _fail(p.label,
         "array $(p.name) family $(p.family) takes positional keys " *
         "$want, got $(Tuple(keys(p.args)))")
     try
@@ -1186,7 +1186,7 @@ const _ENDPOINT_OPS = (:+, :-, :*, :÷)
 function _is_endpoint_position(i)
     _is_endpoint(i) && return true
     Meta.isexpr(i, :call) && length(i.args) >= 2 &&
-        i.args[1] in _ENDPOINT_OPS || return false
+        _symbol_in(i.args[1], _ENDPOINT_OPS) || return false
     args = i.args[2:end]
     return all(a -> a isa Int || _is_endpoint_position(a), args) &&
         any(_is_endpoint_position, args)
@@ -1199,7 +1199,7 @@ end
 # before reading it (`_fold_literal_positions`), so each reader sees the
 # literal.
 _is_literal_arithmetic(i) = i isa Int || Meta.isexpr(i, :call) &&
-    length(i.args) >= 2 && i.args[1] in _ENDPOINT_OPS &&
+    length(i.args) >= 2 && _symbol_in(i.args[1], _ENDPOINT_OPS) &&
     all(_is_literal_arithmetic, i.args[2:end])
 
 function _fold_index(i)
@@ -1294,7 +1294,7 @@ function _is_position_term(plan::StructuralPlan, i, seen::Set{Symbol})
         return r
     end
     return Meta.isexpr(i, :call) && length(i.args) >= 2 &&
-        i.args[1] in _ENDPOINT_OPS &&
+        _symbol_in(i.args[1], _ENDPOINT_OPS) &&
         all(a -> _is_position_term(plan, a, seen), i.args[2:end])
 end
 
@@ -1603,7 +1603,7 @@ function _collect_array_value_refs!(refs, ex, plan::StructuralPlan, label,
         length(ex.args) == 2 && ex.args[1] isa Union{Symbol,GlobalRef} &&
             ex.args[2] isa Expr && ex.args[2].head === :tuple || _fail(label,
             "field access does not lower in array expressions")
-        (ex.args[1] isa GlobalRef || ex.args[1] in ELEMENTWISE_FNS) ||
+        (ex.args[1] isa GlobalRef || _symbol_in(ex.args[1], ELEMENTWISE_FNS)) ||
             _fail(label, "`$(ex.args[1]).` " *
             "is not in the elementwise vocabulary")
         for a in ex.args[2].args
@@ -1712,7 +1712,7 @@ function _may_hold_matrix(ex, plan::StructuralPlan, active = Set{Symbol}())
         ex.args[1] isa GlobalRef && return true
         return any(a -> _may_hold_matrix(a, plan, active), ex.args[2].args)
     elseif ex.head === :call && !isempty(ex.args) && ex.args[1] isa Symbol &&
-            (ex.args[1] in ELEMENTWISE_OPS || ex.args[1] in (:+, :-))
+            (_symbol_in(ex.args[1], ELEMENTWISE_OPS) || _symbol_in(ex.args[1], (:+, :-)))
         return any(a -> _may_hold_matrix(a, plan, active), ex.args[2:end])
     end
     return true
@@ -1753,10 +1753,10 @@ function _collect_data_matvec!(refs, ex::Expr, plan::StructuralPlan, label,
         return nothing
     end
     bound || return nothing
-    haskey(plan.columns, B) || _fail(label, "`$(repr(ex))`: $B is not a " *
+    _symbol_haskey(plan.columns, B) || _fail(label, "`$(repr(ex))`: $B is not a " *
         "bound column")
     _data_check(plan) do plan
-        col = plan.columns[B]
+        col = plan.columns[B::Symbol]
         col isa AbstractMatrix || _fail(label, "`$(repr(ex))` multiplies $B by " *
             "an array — $B must be a bound matrix (a vector times a vector is " *
             "not a product in Julia; write elementwise math dotted)")
@@ -2381,7 +2381,7 @@ function _array_gather_rewrite(ex, plan::StructuralPlan,
         return :(eachcol(reshape($aligned, size($name, 1) * size($name, 2), :)))
     end
     if ex.head === :call && !isempty(ex.args) &&
-            ex.args[1] in (:_ppl_level_indices, :_ppl_level_values)
+            _symbol_in(ex.args[1], (:_ppl_level_indices, :_ppl_level_values))
         g = ex.args[2]
         if ex.args[1] === :_ppl_level_indices
             lv = _array_axis_levels(plan, g, :plan, g)

@@ -11,7 +11,7 @@ function _integer_marginal_names(ast, requested)
 end
 function _integer_declarations!(names, ex)
     ex isa Expr || return names
-    if Meta.isexpr(ex, :call, 3) && ex.args[1] in (:~, :.~)
+    if Meta.isexpr(ex, :call, 3) && _symbol_in(ex.args[1], (:~, :.~))
         lhs, rhs = ex.args[2:3]
         name = lhs isa Symbol && ex.args[1] === :~ ? lhs :
             Meta.isexpr(lhs, :ref) && lhs.args[1] isa Symbol ? lhs.args[1] : nothing
@@ -29,12 +29,12 @@ function _integer_law(rhs)
     call = _law_call(rhs)
     call === nothing && return false
     head, args = call
-    if head in (:restricted, :truncated) && !isempty(args)
+    if _symbol_in(head, (:restricted, :truncated)) && !isempty(args)
         call = _law_call(first(args))
         call === nothing && return false
         head = first(call)
     end
-    family = get(_PARAM_FAMILIES, head, nothing)
+    family = _symbol_get(_PARAM_FAMILIES, head, nothing)
     return get(SAMPLED_SUPPORT, family, nothing) === :integer
 end
 
@@ -288,7 +288,7 @@ function _integer_score_plate(plan, added, table, x, roots, statements, prior, l
         dependent, elementwise, dims, support, values, value, shared; probabilities = false)
     shared = shared && !probabilities
     terms = [prior; likelihood]
-    needed = _gibbs_ancestors!(Set(terms), statements; stop = Set(roots))
+    needed = _gibbs_ancestors!(Set{Symbol}(terms), statements; stop = Set{Symbol}(roots))
     index = Symbol(:_ppl_element_index_, x)
     lanes = Any[shared ? :(fill(false, $dims)) :
         :(reshape(1:$(foldl(_read_mul, dims.args)), $(dims.args...)))]
@@ -304,11 +304,11 @@ function _integer_score_plate(plan, added, table, x, roots, statements, prior, l
         end
         return params[i]
     end
-    localvalue(n) = n in roots ? value : Symbol(:_ppl_element_, x, :_, n)
+    localvalue(n) = _symbol_in(n, roots) ? value : Symbol(:_ppl_element_, x, :_, n)
     scores = Expr[]
     for st in statements
         n = _assigned_name(st)
-        n in needed && n in dependent && n ∉ roots || continue
+        _symbol_in(n, needed) && _symbol_in(n, dependent) && !_symbol_in(n, roots) || continue
         flat = length(roots) > 1 && _gibbs_reads(st.args[2], Set(roots[2:end]))
         lane(a) = operand(flat && !(a isa Number) ?
             :($(GlobalRef(@__MODULE__, :_integer_shaped_operand))($a, $dims)) : a)
@@ -543,9 +543,9 @@ function _integer_array_predictive!(out, statements, dependent, roots, candidate
     selected = filter(field -> _gibbs_reads(field.args[2], dependent), fields)
     needed = Set{Symbol}()
     foreach(f -> _statement_value_reads!(needed, f.args[2]), selected)
-    _gibbs_ancestors!(needed, statements; stop = Set(roots))
-    cells = [st for st in statements if _assigned_name(st) in needed &&
-        _assigned_name(st) in dependent && _assigned_name(st) ∉ roots]
+    _gibbs_ancestors!(needed, statements; stop = Set{Symbol}(roots))
+    cells = [st for st in statements if _symbol_in(_assigned_name(st), needed) &&
+        _symbol_in(_assigned_name(st), dependent) && !_symbol_in(_assigned_name(st), roots)]
     conditional = Symbol(:_ppl_array_laws_, x)
     body = Expr(:block, LineNumberNode(0, :generator), candidate..., cells...,
         Expr(:tuple, selected...))
@@ -589,7 +589,7 @@ end
 function _integer_elements_record(plan, arrays, def)
     paths = _scope_name_paths(plan.submodel_scopes)
     record = _integer_columns_expr(_scope_namedtuple(Any[
-        (get(paths, p.name, (p.name,)), Symbol(:_ppl_integer_element_, p.name)) for p in arrays]))
+        (_symbol_get(paths, p.name, (p.name,)), Symbol(:_ppl_integer_element_, p.name)) for p in arrays]))
     statements = def.args[2].args
     at = findlast(st -> Meta.isexpr(st, :return), statements)
     insert!(statements, at, :(_ppl_integer_elements = $record))

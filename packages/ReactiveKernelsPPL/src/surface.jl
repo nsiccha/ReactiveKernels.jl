@@ -248,8 +248,8 @@ function _model_call_dependencies!(out::Vector{Any}, seen::Set{Any}, ex,
             _rhs_spelling_head(head, dotted))
         if !builtin && (_model_dependency_path(head) ||
                 Meta.isexpr(head, :curly))
-            if !(head in seen)
-                push!(seen, head)
+            if !(_untyped(head) in seen)
+                push!(seen, _untyped(head))
                 push!(out, head)
             end
         end
@@ -387,7 +387,7 @@ Base.:|(m::Union{RKPPLModel,RKPPLBoundModel}, data::NamedTuple) = condition(m; d
 function condition(plan::StructuralPlan; kwargs...)
     aliases = Dict(Symbol(join(path, ".")) => nm for (nm, path) in
         _scope_name_paths(plan.submodel_scopes))
-    names = Set(p.name for ps in (plan.parameters, plan.array_parameters,
+    names = Set{Symbol}(p.name for ps in (plan.parameters, plan.array_parameters,
         plan.vector_parameters, plan.plate_parameters) for p in ps)
     computed = _bound_module_data_names(plan)
     union!(computed, _derived_response_names(plan))
@@ -545,7 +545,7 @@ function Base.merge(m::RKPPLModel, override::Expr)
         _is_block_macro(raw) && (push!(out, raw); continue)
         idx, dups, blocked = _merge_base_index(out)
         st = _merge_unwrap_override(raw)
-        members = _joint_statement_members(st)
+        members = _joint_statement_members(st)::Union{Nothing,Vector{Symbol}}
         if members !== nothing
             matches = findall(out) do a
                 a isa Expr && !_is_block_macro(a) || return false
@@ -741,7 +741,7 @@ _merge_stem(lhs::Symbol) = lhs
 function _merge_stem(lhs::Expr)
     lhs.head === :ref && return _merge_stem(first(lhs.args))
     lhs.head === :call && length(lhs.args) == 2 &&
-        first(lhs.args) in (:eachrow, :eachcol) && return _merge_stem(lhs.args[2])
+        _symbol_in(first(lhs.args), (:eachrow, :eachcol)) && return _merge_stem(lhs.args[2])
     return nothing
 end
 _merge_stem(lhs) = nothing
@@ -749,7 +749,7 @@ _merge_path(lhs::Symbol) = nothing
 function _merge_path(lhs::Expr)
     lhs.head === :ref && return _merge_path(first(lhs.args))
     lhs.head === :call && length(lhs.args) == 2 &&
-        first(lhs.args) in (:eachrow, :eachcol) && return _merge_path(lhs.args[2])
+        _symbol_in(first(lhs.args), (:eachrow, :eachcol)) && return _merge_path(lhs.args[2])
     if lhs.head === :. && length(lhs.args) == 2 && lhs.args[2] isa QuoteNode
         parent = first(lhs.args)
         path = parent isa Symbol ? (parent,) : _merge_path(parent)
@@ -810,10 +810,10 @@ function _lower_model_latest(m::RKPPLModel, supplied; conditioned = keys(m.condi
         (values = Dict{Symbol,ColumnData}(_with_frozen_inputs(values, frozen)))
     observing = Set{Symbol}(_conditioned_names(conditioned))
     scoped = Dict(k => pop!(values, k) for k in collect(keys(values))
-        if occursin('.', String(k)) && k ∉ observing)
+        if occursin('.', String(k)) && !_symbol_in(k, observing))
     scoped_observed = Dict(k => pop!(values, k) for k in collect(keys(values))
-        if occursin('.', String(k)) && k in observing)
-    data = Set(keys(values))
+        if occursin('.', String(k)) && _symbol_in(k, observing))
+    data = Set{Symbol}(keys(values))
     source, _ = _documentation_source(m.ast)
     documentation = copy(m.documentation)
     ast = Expr(:block, _desugar_destructuring(source.args)...)
@@ -861,9 +861,9 @@ function _lower_model_latest(m::RKPPLModel, supplied; conditioned = keys(m.condi
     _marginalized_lengths!(values, data, expanded.ast, marginalized)
     array_entries = _value_array_entries(expanded.ast, data, values, m.mod)
     ast, data = _scalar_value_definitions(expanded.ast, data,
-        Set{Symbol}(k for (k, v) in values if v isa Number && k ∉ observed_parameters);
+        Set{Symbol}(k for (k, v) in values if v isa Number && !_symbol_in(k, observed_parameters));
         arrays = Set{Symbol}(k for (k, v) in values if v isa AbstractArray &&
-            (haskey(m.fixed, k) || haskey(scoped_values, k))))
+            (_symbol_haskey(m.fixed, k) || _symbol_haskey(scoped_values, k))))
     ast = _indexed_observation_definitions(ast, data)
     # Latent recurrences the author integrates out become their Kalman filter.
     ast = _marginalize_latents(ast, marginalized, values, observing, marginal_requests)
@@ -923,7 +923,7 @@ function _conditioned_declarations(ast, names)
         # Sized level/matrix axes and matrix declarations retain array metadata.
         array = lhs isa Expr && ((lhs.head === :ref &&
             (length(lhs.args) > 2 || _is_levels_call(lhs.args[2]) ||
-                (lhs.args[2] isa Symbol && haskey(definitions, lhs.args[2]) &&
+                (lhs.args[2] isa Symbol && _symbol_haskey(definitions, lhs.args[2]) &&
                     _is_levels_call(definitions[lhs.args[2]])) ||
                 any(ast.args) do other
                     other isa Expr && !_is_block_macro(other) || return false
@@ -933,7 +933,7 @@ function _conditioned_declarations(ast, names)
                     return other !== st && _mentions_symbol(last(other.args), name)
                 end ||
                 (_is_axes2_call(lhs.args[2]) && lhs.args[2].args[2] !== name))) ||
-            (lhs.head === :call && first(lhs.args) in (:eachrow, :eachcol) &&
+            (lhs.head === :call && _symbol_in(first(lhs.args), (:eachrow, :eachcol)) &&
                 length(lhs.args) == 2 && Meta.isexpr(lhs.args[2], :ref)))
         (_is_sample(st) || array) && push!(out, name)
     end
@@ -1051,7 +1051,7 @@ end
 function _statement_lhs_names!(out::Set{Symbol}, ex)
     ex isa Expr || return out
     if ex.head === :call && length(ex.args) == 3 &&
-            ex.args[1] in (:~, :.~)
+            _symbol_in(ex.args[1], (:~, :.~))
         _lhs_base_names!(out, ex.args[2])
     elseif ex.head === :(=) && length(ex.args) == 2
         _lhs_base_names!(out, ex.args[1])
@@ -1287,8 +1287,8 @@ function _indexed_observation_definitions(ast::Expr, data::Set{Symbol})
         if st isa Expr && _is_broadcast_sample(st)
             lhs = st.args[2]
             if lhs isa Expr && lhs.head === :ref && length(lhs.args) == 2 &&
-                    lhs.args[1] in data &&
-                    ((lhs.args[2] isa Symbol && lhs.args[2] in data) ||
+                    _symbol_in(lhs.args[1], data) &&
+                    ((lhs.args[2] isa Symbol && _symbol_in(lhs.args[2], data)) ||
                      (_mentions_symbol(st.args[3], :MixtureModel) &&
                       _literal_row_range(lhs.args[2])))
                 k = 1
@@ -1330,8 +1330,8 @@ function _ordinary_sampling(s)
     s.broadcast && return false
     rhs = s.rhs
     return rhs isa Expr && rhs.head === :call &&
-        (rhs.args[1] in _SCALAR_PRIOR_HEADS ||
-         rhs.args[1] in (:truncated, :restricted)) || _external_rhs(rhs)
+        (_symbol_in(rhs.args[1], _SCALAR_PRIOR_HEADS) ||
+         _symbol_in(rhs.args[1], (:truncated, :restricted))) || _external_rhs(rhs)
 end
 
 # Decide scalar broadcasting from the surrounding program, before response
@@ -1339,9 +1339,9 @@ end
 # produces one scalar law (or throws); a dotted call does so only when its
 # arguments are known numbers. Opaque results remain on their existing path.
 _scalar_sampling_constructor(ex) = (p = _constructor_parts(ex)) !== nothing &&
-    p.head ∉ _VECTOR_PARAMETER_FAMILIES &&
-    (p.head in _SCALAR_PRIOR_HEADS || p.head in _DISTRIBUTION_WRAPPERS ||
-     p.head in _SCALAR_RESPONSE_HEADS || p.head in _FUSED_RESPONSE_HEADS)
+    !_symbol_in(p.head, _VECTOR_PARAMETER_FAMILIES) &&
+    (_symbol_in(p.head, _SCALAR_PRIOR_HEADS) || _symbol_in(p.head, _DISTRIBUTION_WRAPPERS) ||
+     _symbol_in(p.head, _SCALAR_RESPONSE_HEADS) || _symbol_in(p.head, _FUSED_RESPONSE_HEADS))
 
 # At a dotted constructor, Ref shares its value as one broadcast argument.
 # Erase it only while converting that dotted constructor to a scalar call;
@@ -1383,17 +1383,17 @@ function _sampling_number(ex, scalars, arrays, definitions, data, mod,
         return number(ex.args[2]) && number(ex.args[3])
     if Meta.isexpr(ex, :call) && !isempty(ex.args)
         fn, args = ex.args[1], ex.args[2:end]
-        fn in (:length, :ndims) && return true
-        fn in (:(==), :(!=), :(===), :(!==), :(<), :(>), :(<=), :(>=)) &&
+        _symbol_in(fn, (:length, :ndims)) && return true
+        _symbol_in(fn, (:(==), :(!=), :(===), :(!==), :(<), :(>), :(<=), :(>=))) &&
             return true
         fn === :ifelse && length(args) == 3 &&
             return number(args[2]) && number(args[3])
-        (fn in (:+, :-, :*, :/, :^, :%, :abs2) ||
-         fn in ELEMENTWISE_OPS || fn in ELEMENTWISE_FNS) &&
+        (_symbol_in(fn, (:+, :-, :*, :/, :^, :%, :abs2)) ||
+         _symbol_in(fn, ELEMENTWISE_OPS) || _symbol_in(fn, ELEMENTWISE_FNS)) &&
             return all(number, args)
     elseif _is_dotted_call(ex)
         fn = ex.args[1]
-        (fn in ELEMENTWISE_FNS || fn === :ifelse) &&
+        (_symbol_in(fn, ELEMENTWISE_FNS) || fn === :ifelse) &&
             return all(number, ex.args[2].args)
     end
     return false
@@ -1405,7 +1405,7 @@ function _sampling_scalar_law(rhs, scalars, arrays, definitions, data, mod)
     args = filter(a -> !Meta.isexpr(a, :parameters), p.args)
     # A dotted wrapper broadcasts Ref's value, including a shared law.
     # An undotted wrapper still receives the Ref itself, which is not a law.
-    if p.head in _DISTRIBUTION_WRAPPERS
+    if _symbol_in(p.head, _DISTRIBUTION_WRAPPERS)
         isempty(args) && return false
         inner = p.dotted ? _scalar_broadcast_argument(first(args)) : first(args)
         _scalar_sampling_constructor(inner) || return false
@@ -1413,7 +1413,7 @@ function _sampling_scalar_law(rhs, scalars, arrays, definitions, data, mod)
     p.dotted || return true
     return all(enumerate(args)) do (i, arg)
         arg = _scalar_broadcast_argument(arg)
-        if i == 1 && p.head in _DISTRIBUTION_WRAPPERS
+        if i == 1 && _symbol_in(p.head, _DISTRIBUTION_WRAPPERS)
             _sampling_scalar_law(arg, scalars, arrays, definitions, data, mod)
         else
             _sampling_number(arg, scalars, arrays, definitions, data, mod)
@@ -1451,11 +1451,11 @@ function _normalize_scalar_sampling(ast::Expr, data::Set{Symbol}, mod::Module;
         ex in arrays || (haskey(definitions, ex) && ex ∉ active &&
             reads_array(definitions[ex], union(active, Set([ex]))))
     elseif ex isa Expr
-        ex.head in (:vect, :vcat, :hcat) ||
+        _symbol_in(ex.head, (:vect, :vcat, :hcat)) ||
             (_is_bound_value_call(ex) &&
              ex.args[1] === GlobalRef(@__MODULE__, :_bound_array_value)) ||
             (Meta.isexpr(ex, :call) && !isempty(ex.args) &&
-             ex.args[1] in (:zeros, :ones, :fill, :collect, :reshape, :hcat, :vcat)) ||
+             _symbol_in(ex.args[1], (:zeros, :ones, :fill, :collect, :reshape, :hcat, :vcat))) ||
             any(a -> reads_array(a, active), ex.args)
     else
         false
@@ -1596,7 +1596,7 @@ function _plan_rkppl(ast, nested_broadcasts::Set{Symbol}, input_data::Set{Symbol
     # when names-only lowering cannot yet know whether an input is a number
     # or an array. Resolve its operator calls before shape canonicalization;
     # implicit coefficient expressions retain their predictor grammar.
-    arithmetic_defs = Dict{Symbol,Any}(det)
+    arithmetic_defs = _symbol_dict(Any, det)
     arithmetic_parameters = Set{Symbol}(s.lhs for s in sample if s.lhs ∉ data)
     arithmetic_numbers = Set{Symbol}(s.lhs for s in sample if s.lhs ∉ data &&
         !s.broadcast && s.dims === nothing && _scalar_sampling_constructor(s.rhs))
@@ -1616,10 +1616,10 @@ function _plan_rkppl(ast, nested_broadcasts::Set{Symbol}, input_data::Set{Symbol
     sample, det, matrix_values = _route_hcat_values(sample, det, data;
         resolve = a -> _resolve_module_calls(a, mod, model_names, "matrix value"))
     aligned = _aligned_module_data(sample, det, data)
-    aligned_defs = Pair{Symbol,Any}[p for p in det if first(p) in aligned]
+    aligned_defs = Pair{Symbol,Any}[p for p in det if _symbol_in(first(p), aligned)]
     if !isempty(aligned)
         data = union(data, aligned)
-        det = Pair{Symbol,Any}[p for p in det if first(p) ∉ aligned]
+        det = Pair{Symbol,Any}[p for p in det if !_symbol_in(first(p), aligned)]
     end
     plate_names = Set{Symbol}(nm for (nm, _, _, _) in plate_specs)
     detmap = Dict{Symbol,Any}(nm => rhs for (nm, rhs) in det)
@@ -1664,9 +1664,9 @@ function _plan_rkppl(ast, nested_broadcasts::Set{Symbol}, input_data::Set{Symbol
     value_mats = _hcat_value_reads(det, detmap, sample, data,
         union(dirichlet_names, ordered_names),
         union(plate_names, Set{Symbol}(st for s in scans for st in s.states)))
-    value_mat_defs = Pair{Symbol,Any}[p for p in det if first(p) in value_mats]
+    value_mat_defs = Pair{Symbol,Any}[p for p in det if _symbol_in(first(p), value_mats)]
     if !isempty(value_mats)
-        det = Pair{Symbol,Any}[p for p in det if first(p) ∉ value_mats]
+        det = Pair{Symbol,Any}[p for p in det if !_symbol_in(first(p), value_mats)]
         for nm in value_mats
             delete!(detmap, nm)
         end
@@ -1799,7 +1799,7 @@ function _plan_rkppl(ast, nested_broadcasts::Set{Symbol}, input_data::Set{Symbol
     structural = _structural_defs(det, data, canonmap, coef_priors,
         prior_names, plate_names)
     setdiff!(structural, value_defs)
-    vecdefs = Set{Symbol}(nm for (nm, _) in det if detshape[nm] === :vector)
+    vecdefs = Set{Symbol}(nm for (nm, _) in det if detshape[nm::Symbol] === :vector)
     # Model names: a scan's carried arrays are values like any definition,
     # so every distribution argument reads them (`Normal.(mu, sigma)` over a
     # scan-carried `sigma`), they shadow module bindings and synthesized
@@ -1942,7 +1942,7 @@ function _plan_rkppl(ast, nested_broadcasts::Set{Symbol}, input_data::Set{Symbol
     # spelling error — the contract refines roles (location vs scale
     # support) for the admitted names.
     hyper_names = union(prior_names,
-        Set{Symbol}(nm for (nm, _) in det if detshape[nm] === :scalar))
+        Set{Symbol}(nm for (nm, _) in det if detshape[nm::Symbol] === :scalar))
     priors, levelmaps = _lower_coefficient_priors(sample, coefuse, predictors,
         ctx.matrices, hyper_names, ctx)
     params, paramsyms, dirichlets, arrays =
@@ -2065,7 +2065,7 @@ function _plan_rkppl(ast, nested_broadcasts::Set{Symbol}, input_data::Set{Symbol
         union!(needed, _value_symbols(a.expr))
     end
     for (nm, _) in det
-        nm in skip || union!(needed, _value_symbols(canonmap[nm]))
+        _symbol_in(nm, skip) || union!(needed, _value_symbols(canonmap[nm]))
     end
     for s in scans, st in (s.setup..., s.step...), ex in _scan_reads(st)
         union!(needed, _value_symbols(ex))
@@ -2153,11 +2153,11 @@ function _plan_rkppl(ast, nested_broadcasts::Set{Symbol}, input_data::Set{Symbol
         predictors[i] = PredictorSpec(p.name, p.link, terms, p.label)
     end
     for (nm, _) in det
-        nm in skip && continue
+        _symbol_in(nm, skip) && continue
         rhs = canonmap[nm]
         _is_plate_column_call(rhs) &&
             (rhs = _plate_column_expr(nm, rhs, pc_dims, data; labels))
-        if detshape[nm] === :vector
+        if detshape[nm::Symbol] === :vector
             push!(derived, _lower_vector_assignment(nm, rhs, coefuse))
         else
             push!(assigns, _lower_assignment(nm, rhs, coefuse))
@@ -2226,18 +2226,18 @@ end
 # `0fbe312`; "all intermediate quantities" are part of the RK graph).
 function _absorbed_named_values(det, canonmap, skip, predictors)
     pnames = Set{Symbol}(p.name for p in predictors)
-    absorbed(nm) = nm in skip && haskey(canonmap, nm)
+    absorbed(nm) = _symbol_in(nm, skip) && _symbol_haskey(canonmap, nm)
     named = Pair{Symbol,Symbol}[]
     for (nm, _) in det
-        absorbed(nm) && nm ∉ pnames || continue
+        absorbed(nm) && !_symbol_in(nm, pnames) || continue
         target = nm
         seen = Set{Symbol}()
-        while target ∉ pnames && absorbed(target) && target ∉ seen &&
+        while !_symbol_in(target, pnames) && absorbed(target) && !_symbol_in(target, seen) &&
                 canonmap[target] isa Symbol
             push!(seen, target)
             target = canonmap[target]
         end
-        (target in pnames || !absorbed(target)) && push!(named, nm => target)
+        (_symbol_in(target, pnames) || !absorbed(target)) && push!(named, nm => target)
     end
     return named
 end
@@ -2321,7 +2321,7 @@ end
 # data product are whole reads. A number bound as data (`_bound_value`)
 # is known at lowering and never needs a column.
 function _aligned_module_data(sample, det, data)
-    detmap = Dict{Symbol,Any}(det)
+    detmap = _symbol_dict(Any, det)
     cands = Set{Symbol}(nm for (nm, rhs) in det
         if _is_module_value_call(rhs) && !_constructed_endpoint_call(rhs) &&
             !_is_bound_value_call(rhs) &&
@@ -2358,7 +2358,7 @@ const _ADDITIVE_OPS = (:+, :-, :.+, :.-)
 # Only ordinary value compositions are visited: a lazy arm or loop keeps
 # its authored evaluation context, just as in `_split_data_calls!`.
 function _hoist_data_gather_indices!(sample, det, data, taken; resolve = identity)
-    detmap = Dict{Symbol,Any}(det)
+    detmap = _symbol_dict(Any, det)
     extra = Pair{Symbol,Any}[]
     names = Dict{Any,Symbol}()
     function index_name(ex)
@@ -2468,7 +2468,7 @@ function _column_reads!(aligned, ex, cands, detmap, visited, data,
         return nothing
     end
     # Each term of a sum carries the observations itself.
-    fn in _ADDITIVE_OPS && return foreach(a -> walk(a, true), args)
+    _symbol_in(fn, _ADDITIVE_OPS) && return foreach(a -> walk(a, true), args)
     # A product (or other elementwise call) carries them when any operand
     # does; then the others may be model-level and broadcast.
     any(a -> _reads_obs(a, data, detmap, Set{Symbol}()), args) &&
@@ -2600,7 +2600,7 @@ function _shape_of_expr(ex, data, detmap, memo, active,
     end
     if head === :ref
         base = ex.args[1]
-        base in data && length(ex.args) == 2 &&
+        _symbol_in(base, data) && length(ex.args) == 2 &&
             _literal_row_range(ex.args[2]) && return :vector
         slice = _observation_slice_shape(ex, data, detmap, memo, active, env)
         slice === nothing || return slice
@@ -2610,7 +2610,7 @@ function _shape_of_expr(ex, data, detmap, memo, active,
         return _obs_axis(ex, data, detmap, memo, active, env) ?
             :vector : :scalar
     end
-    head === Symbol("'") && return shape(ex.args[1]) in (:array, :matrix) ?
+    head === Symbol("'") && return _symbol_in(shape(ex.args[1]), (:array, :matrix)) ?
         shape(ex.args[1]) : :scalar
     head === :call || return :scalar  # exotic heads: downstream rejects
     isempty(ex.args) && return :scalar
@@ -2621,7 +2621,7 @@ function _shape_of_expr(ex, data, detmap, memo, active,
     if fn === GlobalRef(Base, :collect) && length(ex.args) == 2 &&
             Meta.isexpr(ex.args[2], :call)
         iterator = ex.args[2].args[1]
-        index_iterator = iterator in (:eachindex, :axes, :(:)) ||
+        index_iterator = _symbol_in(iterator, (:eachindex, :axes, :(:))) ||
             (iterator isa GlobalRef && getfield(iterator.mod, iterator.name) in
                 (Base.eachindex, Base.axes, getfield(Base, :(:))))
         index_iterator && return :vector
@@ -2734,9 +2734,9 @@ end
 # decided separately (`z[g]` may be a factor coefficient there).
 _is_gather(ex::Expr, data, detmap, env::_ShapeEnv) =
     ex.head === :ref && length(ex.args) == 2 &&
-    (ex.args[1] isa Expr || ex.args[1] in data ||
-        haskey(detmap, ex.args[1]) || ex.args[1] in env.values ||
-        ex.args[1] in env.aligned)
+    (ex.args[1] isa Expr || _symbol_in(ex.args[1], data) ||
+        _symbol_haskey(detmap, ex.args[1]) || _symbol_in(ex.args[1], env.values) ||
+        _symbol_in(ex.args[1], env.aligned))
 
 # Does `ex` carry the observation axis? Undotted module calls and
 # reductions take whole values and return model-level ones; a gather
@@ -2746,8 +2746,7 @@ function _obs_axis(ex, data, detmap, memo, active, env)
         ex in data && return !(ex in env.values)
         ex in env.aligned && return true
         haskey(detmap, ex) || return false
-        return _shape_of(ex, data, detmap, memo, active, env) in
-            (:vector, :matrix)
+        return _symbol_in(_shape_of(ex, data, detmap, memo, active, env), (:vector, :matrix))
     end
     ex isa Expr || return false
     if ex.head === :call && !isempty(ex.args)
@@ -3006,7 +3005,7 @@ function _maybe_array_operand(ex, detmap, env::_ShapeEnv,
         fn = ex.args[1]
         fn isa GlobalRef && return true
         # `sum(v)` is a number; `sum(v; dims = 2)` keeps an axis.
-        fn in REDUCTION_FNS && return any(a -> Meta.isexpr(a, (:parameters, :kw)),
+        _symbol_in(fn, REDUCTION_FNS) && return any(a -> Meta.isexpr(a, (:parameters, :kw)),
             ex.args[2:end])
         return any_arg(ex.args[2:end])
     elseif ex.head === :ref
@@ -3136,7 +3135,7 @@ function _structural_defs(det, data, canonmap, coef_priors, prior_names,
     while changed
         changed = false
         for (nm, _) in det
-            nm in structural && continue
+            _symbol_in(nm, structural) && continue
             if any(s -> s in structural, _value_symbols(canonmap[nm]))
                 push!(structural, nm)
                 changed = true
@@ -3217,9 +3216,9 @@ function _reject_unknown_calls(where, rhs; composed_maps::Bool = false)
             rhs.args[2] isa Expr && rhs.args[2].head === :tuple ||
             return nothing  # malformed dotted: downstream rejects
         f = rhs.args[1]
-        if !(f === :ifelse || f in ELEMENTWISE_FNS ||
-                (composed_maps && f in _COMPOSED_UNARY))
-            f in _COMPOSED_UNARY && _sfail("$where calls `$f.`, which " *
+        if !(f === :ifelse || _symbol_in(f, ELEMENTWISE_FNS) ||
+                (composed_maps && _symbol_in(f, _COMPOSED_UNARY)))
+            _symbol_in(f, _COMPOSED_UNARY) && _sfail("$where calls `$f.`, which " *
                 "is not in the slice-1 value vocabulary")
             _sfail("$where calls `$f.`, which is neither a built-in " *
                 "value function nor defined in the model module — " *
@@ -3472,7 +3471,7 @@ function _resolve_function_arg(a, mod::Module, names::Set{Symbol}, where)
             where) for p in a.args]...)
     elseif a isa Expr && a.head === :. && length(a.args) == 2 &&
             a.args[2] isa QuoteNode && a.args[2].value isa Symbol
-        a.args[1] isa Symbol && a.args[1] in names && return a
+        a.args[1] isa Symbol && _symbol_in(a.args[1], names) && return a
         m = _resolve_module_path(a.args[1], mod, where)
         return _module_binding(m, a.args[2].value, where, repr(a))
     end
@@ -3527,7 +3526,7 @@ function _base_number_literals(ex, mod::Module, model_names::AbstractSet)
         return number === nothing ? ex : number
     end
     ex isa Expr && ex.head !== :quote || return ex
-    if ex.head === :call && length(ex.args) == 2 && ex.args[1] in (:-, :+) &&
+    if ex.head === :call && length(ex.args) == 2 && _symbol_in(ex.args[1], (:-, :+)) &&
             ex.args[2] isa Symbol
         number = _base_number(ex.args[2], mod, model_names)
         number === nothing || return ex.args[1] === :- ? -number : number
@@ -3583,24 +3582,24 @@ function _resolve_module_calls(ex, mod::Module, names::Set{Symbol}, where;
     if ex isa Symbol
         number = _base_number(ex, mod, names)
         number === nothing || return number
-        ex in (:nothing, :missing) && ex ∉ names && return GlobalRef(Base, ex)
+        _symbol_in(ex, (:nothing, :missing)) && !_symbol_in(ex, names) && return GlobalRef(Base, ex)
         return values ? _resolve_value_name(ex, mod, names) : ex
     end
     ex isa Expr || return ex
     ex.head === :quote && return ex
     # A signed Base number is its literal, as Julia reads `-1.0`: `-Inf` stays
     # a literal wherever one is read (a truncation or censoring bound).
-    if ex.head === :call && length(ex.args) == 2 && ex.args[1] in (:-, :+) &&
+    if ex.head === :call && length(ex.args) == 2 && _symbol_in(ex.args[1], (:-, :+)) &&
             ex.args[2] isa Symbol
         number = _base_number(ex.args[2], mod, names)
         number === nothing || return ex.args[1] === :- ? -number : number
     end
     ex = ReactiveKernels._array_literal_call(ex)
     # `a <: b` and `a >: b` are the calls Julia lowers them to.
-    ex.head in (:<:, :>:) && length(ex.args) == 2 &&
+    _symbol_in(ex.head, (:<:, :>:)) && length(ex.args) == 2 &&
         (ex = Expr(:call, ex.head, ex.args...))
     recur(a) = _resolve_module_calls(a, mod, names, where;
-        values = values && !(ex.head in _BINDING_VALUE_HEADS))
+        values = values && !(_symbol_in(ex.head, _BINDING_VALUE_HEADS)))
     # A keyword's name, and the shorthand `f(x; s)` for `s = s`, stay names.
     ex.head === :kw && length(ex.args) == 2 &&
         return Expr(:kw, ex.args[1], recur(ex.args[2]))
@@ -3697,7 +3696,7 @@ const _RHS_SPELLING_HEADS = (:Ref, :eachrow, :eachcol, :Cumulative,
 _rhs_spelling_head(fn, dotted::Bool) = _builtin_rhs_head(fn) ||
     (fn isa Symbol && (haskey(_BERNOULLI_LINKS, fn) ||
         haskey(_LEGACY_INVERSE_LINKS, fn) || haskey(_ORDINAL_LINKS, fn))) ||
-    (dotted ? fn === :vcat : fn in _RHS_SPELLING_HEADS)
+    (dotted ? fn === :vcat : _symbol_in(fn, _RHS_SPELLING_HEADS))
 
 # Apply `f` to each value argument of a built-in sampling RHS.
 _map_rhs_values(f, ex; mod = nothing) = _map_rhs_arguments((value, _, _, _) -> f(value), ex; mod)
@@ -3725,7 +3724,7 @@ function _map_rhs_arguments(f, ex, head = nothing, position = 0, nargs = 0; mod 
         return Expr(:call, ex.args[1],
             _map_rhs_positions(f, ex.args[2:end], _rhs_head_symbol(ex.args[1]); mod)...)
     elseif _is_dotted_call(ex) && (_rhs_spelling_head(ex.args[1], true) ||
-            (mod !== nothing && (head === nothing || head in _DOT_WRAPPERS && position == 1) &&
+            (mod !== nothing && (head === nothing || _symbol_in(head, _DOT_WRAPPERS) && position == 1) &&
                 _location_scale_response(ex.args[1], mod) !== nothing))
         return Expr(:., ex.args[1], Expr(:tuple,
             _map_rhs_positions(f, ex.args[2].args, _rhs_head_symbol(ex.args[1]); mod)...))
@@ -3790,7 +3789,7 @@ function _bind_module_calls(bind, ex)
     _has_module_call(ex) || return ex
     if !_mentions_symbol(ex, :end) && !_mentions_symbol(ex, :begin)
         _module_call(ex) && return bind(ex)
-        ex.head in _DEFERRED_VALUE_HEADS && return bind(ex)
+        _symbol_in(ex.head, _DEFERRED_VALUE_HEADS) && return bind(ex)
     end
     return Expr(ex.head, Any[_bind_module_calls(bind, a) for a in ex.args]...)
 end
@@ -3799,7 +3798,7 @@ end
 # the count columns of `eachrow(hcat(c1, c2))`.
 function _sampled_lhs_names!(out::Set{Symbol}, lhs)
     Meta.isexpr(lhs, :call) && !isempty(lhs.args) &&
-        lhs.args[1] in (:eachrow, :eachcol, :hcat) ||
+        _symbol_in(lhs.args[1], (:eachrow, :eachcol, :hcat)) ||
         return _lhs_base_names!(out, lhs)
     for a in lhs.args[2:end]
         _sampled_lhs_names!(out, a)
@@ -3819,8 +3818,8 @@ end
 # themselves.
 function _observation_call_definitions(ast::Expr, data::Set{Symbol},
         mod::Module; conditioned::Set{Symbol}=Set{Symbol}())
-    definitions = Dict(st.args[1] => st.args[2] for st in ast.args
-        if Meta.isexpr(st, :(=), 2) && st.args[1] isa Symbol)
+    definitions = _symbol_dict(Any, (st.args[1] => st.args[2] for st in ast.args
+        if Meta.isexpr(st, :(=), 2) && st.args[1] isa Symbol))
     simplex_parameters = Set(st.args[2] for st in ast.args
         if st isa Expr && _is_sample(st) && st.args[2] isa Symbol &&
             Meta.isexpr(st.args[3], :call) && st.args[3].args[1] === :Dirichlet)
@@ -3865,7 +3864,7 @@ function _observation_call_definitions(ast::Expr, data::Set{Symbol},
         if st isa Expr && (_is_sample(st) || _is_broadcast_sample(st)) &&
                 !Meta.isexpr(st.args[2], :vect)
             observed = _sampled_lhs_names!(Set{Symbol}(), st.args[2])
-            if any(in(data), observed) || st.args[2] isa Symbol && st.args[2] in conditioned ||
+            if any(in(data), observed) || st.args[2] isa Symbol && _symbol_in(st.args[2], conditioned) ||
                     any(n -> haskey(definitions, n) &&
                     _data_only(definitions[n], data, definitions), observed)
                 rhs = _vector_observation_rhs(st.args[3]; broadcast=_is_broadcast_sample(st),
@@ -3913,7 +3912,7 @@ function _categorical_logit_slice_names(name, rhs)
     args = dotted ? rhs.args[2].args : rhs.args[2:end]
     rebuild(new) = dotted ? Expr(:., rhs.args[1], Expr(:tuple, new...)) :
         Expr(:call, rhs.args[1], new...)
-    if head in (:weighted, :truncated, :censored, :interval_censored) &&
+    if _symbol_in(head, (:weighted, :truncated, :censored, :interval_censored)) &&
             !isempty(args)
         return rebuild(Any[_categorical_logit_slice_names(name, args[1]),
             args[2:end]...])
@@ -3959,8 +3958,8 @@ _synthesized_response_names(stem::Symbol) =
 # `_observation_call_definitions`, so a module call in a response argument
 # is already a name here.
 function _gathered_value_definitions(ast::Expr, data::Set{Symbol}, mod::Module)
-    detmap = Dict{Symbol,Any}(st.args[1] => st.args[2] for st in ast.args
-        if Meta.isexpr(st, :(=), 2) && st.args[1] isa Symbol)
+    detmap = _symbol_dict(Any, (st.args[1] => st.args[2] for st in ast.args
+        if Meta.isexpr(st, :(=), 2) && st.args[1] isa Symbol))
     taken = union(data, _expr_names(ast))
     reserved = Set{Symbol}()
     for st in ast.args
@@ -4098,7 +4097,7 @@ _without_shape_reads(ex) = !(ex isa Expr) ? ex : _is_shape_read(ex) ? 0 :
 
 # Data-only: every value the expression reads is data or a data-only
 # definition (literals and function values aside).
-function _data_only(ex, data, detmap, active::Set{Symbol} = Set{Symbol}(),
+function _data_only(ex, data, detmap::Dict{Symbol,Any}, active::Set{Symbol} = Set{Symbol}(),
         checked::Dict{Symbol,Bool} = Dict{Symbol,Bool}())
     for s in _value_symbols(ex)
         s in data && continue
@@ -4255,7 +4254,7 @@ function _confirm_whole_value_data(plan::StructuralPlan, data::Set{Symbol};
         whole::Set{Symbol} = Set{Symbol}())
     isempty(whole) && return nothing
     inputs, definitions = _model_level_inputs(plan, data)
-    values = union(inputs, definitions)
+    values = union!(Set{Symbol}(), inputs, definitions)
     whole ⊆ values || _sfail("whole-value data also read per observation: " *
         join(sort!(collect(setdiff(whole, values))), ", "))
     return nothing
@@ -4279,11 +4278,11 @@ function _absorbed_skip(det, canonmap, responses, paramsyms, absorbed,
             end
         end
         for (nm, _) in det
-            nm in skip && continue
+            _symbol_in(nm, skip) && continue
             union!(refs, _value_symbols(canonmap[nm]))
         end
         newskip = union(skip, Set{Symbol}(nm for (nm, _) in det
-            if nm in absorbed && nm ∉ refs))
+            if _symbol_in(nm, absorbed) && !_symbol_in(nm, refs)))
         newskip == skip && return skip
         skip = newskip
     end
@@ -4377,7 +4376,7 @@ function _partition_statements(ast::Expr, data::Set{Symbol};
             _sfail("nested `begin` blocks do not lower — flatten the block")
         st = _unwrap_trivia(arg)
         if Meta.isexpr(st, :call) && !isempty(st.args) &&
-                first(st.args) in (:spline_basis, :hsgp_basis)
+                _symbol_in(first(st.args), (:spline_basis, :hsgp_basis))
             _sfail("the implicit `$(first(st.args))(:id, ...)` declaration is retired; " *
                 "use BRM-owned statistical preparation and an ordinary " *
                 "`BayesianRegressionModels.rkppl_model` body with explicit priors")
@@ -4487,23 +4486,23 @@ function _partition_statements(ast::Expr, data::Set{Symbol};
             lhs, rng, levs, mat = _sample_lhs(st.args[2], bc, tilde,
                 derived_range ? union(data, (st.args[2].args[1],)) : data,
                 level_bindings)
-            if !bc && st.args[2] isa Symbol && lhs in detnames && lhs ∉ data &&
+            if !bc && st.args[2] isa Symbol && _symbol_in(lhs, detnames) && !_symbol_in(lhs, data) &&
                     _external_rhs(st.args[3])
                 # A caller-owned law observes a definition as one whole
                 # event (`ys = log.(raw); ys ~ LogDensity(f, m)`), exactly as
                 # it observes the same value bound as data; `.~` broadcasts
                 # the same law over the value's entries instead.
-                (lhs in derived_observed || lhs in factored) && _sfail(
+                (_symbol_in(lhs, derived_observed) || _symbol_in(lhs, factored)) && _sfail(
                     "$lhs is already observed (one observation per definition)")
-                lhs in seen || _claim!(seen, seelines, lhs, line)
+                _symbol_in(lhs, seen) || _claim!(seen, seelines, lhs, line)
                 push!(derived_observed, lhs)
                 push!(whole_observed, lhs)
                 _reject_target(st.args[3], lhs)
                 push!(sample, SampleStmt(lhs, st.args[3], false))
                 continue
             end
-            if !bc && st.args[2] isa Symbol && lhs in detnames && lhs ∉ data
-                (lhs in factored || lhs in whole_observed) && _sfail(
+            if !bc && st.args[2] isa Symbol && _symbol_in(lhs, detnames) && !_symbol_in(lhs, data)
+                (_symbol_in(lhs, factored) || _symbol_in(lhs, whole_observed)) && _sfail(
                     "deterministic density factor $lhs is stated twice")
                 push!(factored, lhs)
                 _reject_target(st.args[3], lhs)
@@ -4516,10 +4515,10 @@ function _partition_statements(ast::Expr, data::Set{Symbol};
                 # of claiming a fresh name; either order lowers (the
                 # varying forward-reference precedent). A second `.~`
                 # over the same name stays a double definition.
-                if lhs in seen
-                    if lhs in detnames && lhs ∉ derived_observed
+                if _symbol_in(lhs, seen)
+                    if _symbol_in(lhs, detnames) && !_symbol_in(lhs, derived_observed)
                         push!(derived_observed, lhs)
-                    elseif lhs in derived_observed
+                    elseif _symbol_in(lhs, derived_observed)
                         _sfail("$lhs is already observed by a `.~` " *
                                 "response (one response per column)")
                     else
@@ -4527,7 +4526,7 @@ function _partition_statements(ast::Expr, data::Set{Symbol};
                     end
                 else
                     _claim!(seen, seelines, lhs, line)
-                    lhs in detnames && push!(derived_observed, lhs)
+                    _symbol_in(lhs, detnames) && push!(derived_observed, lhs)
                 end
             else
                 _claim!(seen, seelines, lhs, line)
@@ -4538,10 +4537,10 @@ function _partition_statements(ast::Expr, data::Set{Symbol};
             lhs = st.args[1]
             lhs === :target && _sfail("no `target` in rkppl models " *
                                       "(density comes only from `~`)")
-            lhs in data && _sfail("$lhs is bound data and cannot be redefined")
+            _symbol_in(lhs, data) && _sfail("$lhs is bound data and cannot be redefined")
             # Forward `.~`: the observation claimed first — this first
             # definition completes it (a second definition still throws).
-            forward_response = lhs in seen && lhs in derived_observed &&
+            forward_response = _symbol_in(lhs, seen) && _symbol_in(lhs, derived_observed) &&
                 !any(p -> p.first === lhs, det)
             forward_response || _claim!(seen, seelines, lhs, line)
             if _is_levels_binding_rhs(st.args[2])
@@ -4646,8 +4645,8 @@ function _find_matrix_use(ex, matrices)
     ex isa Symbol && return ex in matrices ? ex : nothing
     ex isa Expr || return nothing
     if ex.head === :call && length(ex.args) == 3 && ex.args[1] === :* &&
-            ex.args[2] isa Symbol && ex.args[2] in matrices &&
-            ex.args[3] isa Symbol && ex.args[3] ∉ matrices
+            ex.args[2] isa Symbol && _symbol_in(ex.args[2], matrices) &&
+            ex.args[3] isa Symbol && !_symbol_in(ex.args[3], matrices)
         return nothing
     end
     for a in ex.args
@@ -4663,7 +4662,7 @@ end
 function _contains_matmul(ex, matrices)
     ex isa Expr || return false
     if ex.head === :call && length(ex.args) == 3 && ex.args[1] === :* &&
-            ex.args[2] isa Symbol && ex.args[2] in matrices
+            ex.args[2] isa Symbol && _symbol_in(ex.args[2], matrices)
         return true
     end
     return any(a -> _contains_matmul(a, matrices), ex.args)
@@ -4748,7 +4747,7 @@ end
 # Keep the affine column-table recipe only for its supported construction
 # and consumers. Every other hcat keeps Base's ordinary value semantics.
 function _ordinary_hcat_values(sample, det, data)
-    detmap = Dict{Symbol,Any}(det)
+    detmap = _symbol_dict(Any, det)
     mats = Set{Symbol}(nm for (nm, rhs) in det if _is_hcat_call(rhs))
     params = Set{Symbol}(s.lhs for s in sample if s.lhs ∉ data)
     generic = Set{Symbol}()
@@ -4817,7 +4816,7 @@ function _ordinary_hcat_values(sample, det, data)
         return nothing
     end
     for (nm, rhs) in det
-        nm in mats && continue
+        _symbol_in(nm, mats) && continue
         walk(rhs)
     end
     for s in sample
@@ -4846,11 +4845,11 @@ end
 function _route_hcat_values(sample, det, data; resolve = identity)
     generic = _ordinary_hcat_values(sample, det, data)
     det = Pair{Symbol,Any}[nm => _resolve_hcat_values(rhs;
-        keep = _is_hcat_call(rhs) && nm ∉ generic, resolve) for (nm, rhs) in det]
+        keep = _is_hcat_call(rhs) && !_symbol_in(nm, generic), resolve) for (nm, rhs) in det]
     sample = SampleStmt[SampleStmt(s.lhs, _resolve_hcat_values(s.rhs; resolve),
         s.broadcast, s.range, s.levels, s.matrix, s.dims, s.slices,
         s.count_columns) for s in sample]
-    matrices = Set{Symbol}(nm for (nm, rhs) in det if nm in generic &&
+    matrices = Set{Symbol}(nm for (nm, rhs) in det if _symbol_in(nm, generic) &&
         rhs isa Expr && rhs.head === :call && length(rhs.args) > 1 &&
         rhs.args[1] === GlobalRef(Base, :hcat))
     return sample, det, matrices
@@ -4907,7 +4906,7 @@ function _hcat_value_reads(det, detmap, sample, data,
     # context until no further definition is reached.
     composed_defs = Set{Symbol}()
     for (nm, rhs) in det
-        nm in mats && continue
+        _symbol_in(nm, mats) && continue
         _matrix_value_reads!(out, rhs, mats, valued, true;
             defs = detmap, composed_defs)
     end
@@ -4948,7 +4947,7 @@ function _matrix_value_reads!(out::Set{Symbol}, ex, mats, valued, indef::Bool;
     ex isa Expr || return out
     a = ex.args
     if ex.head === :call && length(a) == 3 && a[1] === :* &&
-            a[2] isa Symbol && a[2] in mats
+            a[2] isa Symbol && _symbol_in(a[2], mats)
         valued(a[2], a[3], !affine) && push!(out, a[2])
         return _matrix_value_reads!(out, a[3], mats, valued, indef;
             affine = false, defs, composed_defs)
@@ -4956,7 +4955,7 @@ function _matrix_value_reads!(out::Set{Symbol}, ex, mats, valued, indef::Bool;
     if indef
         isarg(x) = x isa Symbol && x in mats
         if ex.head === :call && !isempty(a) &&
-                !(a[1] isa Symbol && a[1] in _MATRIX_OPERAND_HEADS)
+                !(a[1] isa Symbol && _symbol_in(a[1], _MATRIX_OPERAND_HEADS))
             union!(out, Iterators.filter(isarg, a[2:end]))
         elseif (ex.head === :ref || ex.head === Symbol("'")) && isarg(a[1])
             push!(out, a[1])
@@ -4966,10 +4965,10 @@ function _matrix_value_reads!(out::Set{Symbol}, ex, mats, valued, indef::Bool;
     # affine context. Only a mathematical composition requires a declared
     # array operand to take the ordinary matrix-value route.
     fn = (ex.head === :call || _is_dotted_call(ex)) && !isempty(a) ? a[1] : nothing
-    composed = fn in _MATRIX_OPERAND_HEADS || fn in ELEMENTWISE_FNS ||
-        fn in ASSIGNMENT_FNS || fn isa GlobalRef ||
+    composed = _symbol_in(fn, _MATRIX_OPERAND_HEADS) || _symbol_in(fn, ELEMENTWISE_FNS) ||
+        _symbol_in(fn, ASSIGNMENT_FNS) || fn isa GlobalRef ||
         (fn isa Expr && fn.head === :.)
-    child_affine = affine && !(composed && fn ∉ (:+, :.+, :-, :.-))
+    child_affine = affine && !(composed && !_symbol_in(fn, (:+, :.+, :-, :.-)))
     for x in a
         _matrix_value_reads!(out, x, mats, valued, indef;
             affine = child_affine, defs, composed_defs)
@@ -4987,7 +4986,7 @@ function _matrix_term_prior(rhs, scalar)
     rhs isa Expr && rhs.head === :. && length(rhs.args) == 2 &&
         rhs.args[1] isa Symbol && rhs.args[2] isa Expr &&
         rhs.args[2].head === :tuple || return true
-    haskey(_COEF_FAMILIES, rhs.args[1]) || return false
+    _symbol_haskey(_COEF_FAMILIES, rhs.args[1]) || return false
     elt(x) = x isa Real || x === :Inf || (x isa Symbol && scalar(x))
     return all(a -> elt(a) ||
         (a isa Expr && a.head === :vect && all(elt, a.args)),
@@ -5087,8 +5086,8 @@ function _expand_plates(args, data::Set{Symbol};
             for st in stmts
                 pl > 0 && push!(expanded, LineNumberNode(pl))
                 push!(expanded, st)
-                Meta.isexpr(st, :(=), 2) && haskey(locals, st.args[1]) &&
-                    (spliced[st.args[1]] = (locals[st.args[1]], pl))
+                Meta.isexpr(st, :(=), 2) && _symbol_haskey(locals, st.args[1]) &&
+                    (spliced[st.args[1]] = (locals[st.args[1]::Symbol], pl))
             end
             append!(ctx, stx)
             append!(params, prm)
@@ -5163,7 +5162,7 @@ function _scope_plate_locals(st::Expr, plate_locals::Set{Symbol}, taken::Set{Sym
     names = Symbol[]
     for c in loop.args[2].args
         Meta.isexpr(c, :(=), 2) && c.args[1] isa Symbol &&
-            !(c.args[1] in names) && push!(names, c.args[1])
+            !(_symbol_in(c.args[1], names)) && push!(names, c.args[1])
     end
     locals = Dict{Symbol,Symbol}()
     body = loop.args[2]
@@ -5258,7 +5257,7 @@ function _desugar_plate(st::Expr, line::Int, data::Set{Symbol}; mod::Module = Ma
     params = Tuple{Symbol,Any,Union{Nothing,UnitRange{Int},Symbol,Expr},Int}[]
     selected = rkind[1] !== :levels && (any(c -> c isa Expr &&
         (_is_sample(c) || _is_broadcast_sample(c)) &&
-        Meta.isexpr(c.args[2], :ref) && c.args[2].args[1] in data, cells) ||
+        Meta.isexpr(c.args[2], :ref) && _symbol_in(c.args[2].args[1], data), cells) ||
         !isempty(_data_only_cell_observations(cells, ivar, data)))
     (selected || scanned) &&
         return _desugar_selected_plate(cells, ivar, rkind, line, data, plate_defs;
@@ -5304,11 +5303,11 @@ end
 function _categorical_plate_cell(c, plate_defs::Set{Symbol}, data::Set{Symbol})
     c isa Expr && (_is_sample(c) || _is_broadcast_sample(c)) || return c
     lhs = c.args[2]
-    Meta.isexpr(lhs, :ref) && lhs.args[1] in data || return c
+    Meta.isexpr(lhs, :ref) && _symbol_in(lhs.args[1], data) || return c
     rhs = c.args[3]
     Meta.isexpr(rhs, :call, 2) && rhs.args[1] === :Categorical &&
-        rhs.args[2] isa Symbol && rhs.args[2] ∉ plate_defs &&
-        rhs.args[2] ∉ data && return c
+        rhs.args[2] isa Symbol && !_symbol_in(rhs.args[2], plate_defs) &&
+        !_symbol_in(rhs.args[2], data) && return c
     Meta.isexpr(rhs, :call, 2) && rhs.args[1] === :Categorical || return c
     p = rhs.args[2]
     if Meta.isexpr(p, :ref, 3) && p.args[1] isa Symbol && p.args[2] === :(:)
@@ -5350,7 +5349,7 @@ function _categorical_logit_plate_cell(c, slice_locals::Dict{Symbol,Any},
         data::Set{Symbol})
     c isa Expr && (_is_sample(c) || _is_broadcast_sample(c)) || return c
     lhs, rhs = c.args[2], c.args[3]
-    Meta.isexpr(lhs, :ref) && lhs.args[1] in data || return c
+    Meta.isexpr(lhs, :ref) && _symbol_in(lhs.args[1], data) || return c
     head = _is_dotted_call(rhs) ? rhs.args[1] :
         Meta.isexpr(rhs, :call) && !isempty(rhs.args) ? rhs.args[1] : nothing
     head === :CategoricalLogit || return c
@@ -5386,7 +5385,7 @@ const _CELL_MVNORMAL_LAWS = (MvNormal = :_ppl_mvnormal_logdensity,
 function _mvnormal_plate_cell(c, data::Set{Symbol})
     c isa Expr && (_is_sample(c) || _is_broadcast_sample(c)) || return c
     lhs, rhs = c.args[2], c.args[3]
-    Meta.isexpr(lhs, :ref) && lhs.args[1] in data || return c
+    Meta.isexpr(lhs, :ref) && _symbol_in(lhs.args[1], data) || return c
     dotted = _is_dotted_call(rhs)
     (Meta.isexpr(rhs, :call) || dotted) && !isempty(rhs.args) || return c
     head = rhs.args[1]
@@ -5425,7 +5424,7 @@ function _data_only_cell_observations(cells, ivar, data)
             lhs isa Expr && push!(indexed, name)
         elseif _is_broadcast_sample(c)
             lhs = c.args[2]
-            Meta.isexpr(lhs, :ref, 2) && lhs.args[1] in indexed &&
+            Meta.isexpr(lhs, :ref, 2) && _symbol_in(lhs.args[1], indexed) &&
                 lhs.args[2] === ivar || continue
             issubset(first(_cell_value_reads(lhs.args[1], locals, ivar)), data) &&
                 push!(observed, position)
@@ -5458,7 +5457,7 @@ function _desugar_selected_plate(cells, ivar, rkind, line, data, plate_defs; mod
     # (`t[i][k[i]]`, `p[sel]`) is ordinary Julia inside the retained cell.
     cell_latents = Set{Symbol}(c.args[2].args[1] for c in cells
         if c isa Expr && _is_sample(c) && Meta.isexpr(c.args[2], :ref, 2) &&
-            c.args[2].args[1] isa Symbol && c.args[2].args[1] ∉ data &&
+            c.args[2].args[1] isa Symbol && !_symbol_in(c.args[2].args[1], data) &&
             c.args[2].args[2] === ivar)
     function checkrefs(ex)
         ex isa Expr || return
@@ -5505,7 +5504,7 @@ function _desugar_selected_plate(cells, ivar, rkind, line, data, plate_defs; mod
         # role. Use the cell's scoped read analysis (including nested lambdas)
         # rather than treating a nested plate's binder as an input name.
         observed_local = _is_broadcast_sample(c) && Meta.isexpr(lhs, :ref, 2) &&
-            lhs.args[1] in indexedlocals && lhs.args[2] === ivar &&
+            _symbol_in(lhs.args[1], indexedlocals) && lhs.args[2] === ivar &&
             issubset(first(_cell_value_reads(lhs.args[1], locals, ivar)), data)
         observation_data = observed_local ? union(data, (lhs.args[1],)) : data
         latent = Meta.isexpr(lhs, :ref, 2) && lhs.args[1] ∉ observation_data
@@ -5918,7 +5917,7 @@ function _desugar_array_plate(cells, ivar::Symbol, rkind, line, data,
         elseif lc isa Expr && lc.head === :ref && length(lc.args) == 2 &&
                 lc.args[1] isa Symbol && lc.args[2] === ivar
             col = lc.args[1]
-            col in data && _sfail("cell assignment `$col[$ivar] = ...` " *
+            _symbol_in(col, data) && _sfail("cell assignment `$col[$ivar] = ...` " *
                 "redefines bound data")
             _cell_value!(out, values, col, locals, rhs; output = true)
         elseif lc isa Expr && lc.head === :ref && length(lc.args) == 3 &&
@@ -5926,7 +5925,7 @@ function _desugar_array_plate(cells, ivar::Symbol, rkind, line, data,
             # A row per index (`b[i, 1:K] = row`): one plate column per
             # component, read back as the columns of `b` (`b[:, k]`).
             col = lc.args[1]
-            col in data && _sfail("cell assignment `$(repr(lc)) = ...` " *
+            _symbol_in(col, data) && _sfail("cell assignment `$(repr(lc)) = ...` " *
                 "redefines bound data")
             K = _literal_range_len(lc.args[3])
             K === nothing && _sfail("cell `$(repr(c))`: a row per index " *
@@ -5961,7 +5960,7 @@ function _desugar_array_plate(cells, ivar::Symbol, rkind, line, data,
                 # column; the ordinary array prior pairs its elements
                 # with the draw. Shared arguments retain their spelling.
                 (obj isa Expr && obj.head === :call &&
-                    obj.args[1] in _HOIST_FAMILIES) || _sfail("per-level " *
+                    _symbol_in(obj.args[1], _HOIST_FAMILIES)) || _sfail("per-level " *
                     "varying arguments currently take an elementwise prior")
                 args = Any[]
                 for (i, arg) in enumerate(obj.args[2:end])
@@ -6080,7 +6079,7 @@ function _shared_cell_groups(values::_CellValues)
     (; ivar, data, statements, entries) = values
     names = first.(statements)
     allunique(names) && isempty(intersect(Set(names),
-        Set(e.name for e in entries if !e.holds))) || return Vector{Int}[]
+        Set{Symbol}(e.name for e in entries if !e.holds))) || return Vector{Int}[]
     outputs = Set{Symbol}()
     for e in entries
         e.output && push!(outputs, e.name)
@@ -6099,7 +6098,7 @@ function _shared_cell_groups(values::_CellValues)
     group = Dict(k => k for k in candidates)
     root(k) = group[k] == k ? k : root(group[k])
     for (j, a) in enumerate(candidates), b in candidates[j+1:end]
-        shares = !isempty(intersect(work[a], work[b])) || entries[a].name in work[b]
+        shares = !isempty(intersect(work[a], work[b])) || _symbol_in(entries[a].name, work[b])
         shares && (group[root(b)] = root(a))
     end
     groups = Dict{Int,Vector{Int}}()
@@ -6118,7 +6117,7 @@ function _needed_cell_locals(locals, rhs)
     keep = falses(length(locals))
     for k in reverse(eachindex(locals))
         name, ex = locals[k]
-        name in needed || continue
+        _symbol_in(name, needed) || continue
         keep[k] = true
         _cell_free_syms!(needed, ex)
     end
@@ -6131,7 +6130,7 @@ function _cell_value_reads(rhs, locals, ivar)
     reads = _cell_free_syms!(Set{Symbol}(), rhs)
     used = Set{Symbol}()
     for (name, ex) in Iterators.reverse(locals)
-        name in reads || continue
+        _symbol_in(name, reads) || continue
         delete!(reads, name)
         push!(used, name)
         _cell_free_syms!(reads, ex)
@@ -6337,7 +6336,7 @@ function _desugar_cell(c, ivar, rkind, line, data, plate_defs, ctx, params,
                    "`$ivar`-indexed column (`theta[$ivar] = ...`), got " *
                    "$(repr(lc))")
         end
-        col in data && _sfail("cell assignment `$col = ...` redefines " *
+        _symbol_in(col, data) && _sfail("cell assignment `$col = ...` redefines " *
                               "bound data")
         bares = _cell_bares(c.args[2], ivar, data)
         setdiff!(bares, plate_defs)
@@ -6376,7 +6375,7 @@ function _desugar_levels_cell(c, ivar::Symbol, g::Symbol, data)
         lhs.args[1] isa Symbol && lhs.args[2] === ivar) || _sfail("$where: " *
         "a per-level cell declares `name[$ivar]` or a row `name[$ivar, :]`")
     col = lhs.args[1]
-    col in data && _sfail("$where: $col is data; per-level observations " *
+    _symbol_in(col, data) && _sfail("$where: $col is data; per-level observations " *
         "are not supported yet")
     _expr_has_sym(obj, ivar) && _sfail("$where: per-level distribution " *
         "arguments are not supported yet; the arguments are shared across " *
@@ -6416,8 +6415,8 @@ function _mv_slice_len(obj)
     h = _mv_head(obj)
     (h === nothing || obj.head !== :call || length(obj.args) < 2) &&
         return nothing
-    h in (:MvTDist, :MvTDistCholesky) && length(obj.args) < 3 && return nothing
-    a = obj.args[h in (:MvTDist, :MvTDistCholesky) ? 3 : 2]
+    _symbol_in(h, (:MvTDist, :MvTDistCholesky)) && length(obj.args) < 3 && return nothing
+    a = obj.args[_symbol_in(h, (:MvTDist, :MvTDistCholesky)) ? 3 : 2]
     lit(x) = x isa Int && x >= 1 ? x : nothing
     if h === :Ordered
         return length(obj.args) == 3 ? lit(obj.args[3]) : nothing
@@ -6426,7 +6425,7 @@ function _mv_slice_len(obj)
     end
     a isa Expr && a.head === :vect && return length(a.args)
     a isa Expr && a.head === :call && length(a.args) == 2 &&
-        a.args[1] in (:zeros, :ones) && return lit(a.args[2])
+        _symbol_in(a.args[1], (:zeros, :ones)) && return lit(a.args[2])
     return nothing
 end
 
@@ -6558,7 +6557,7 @@ function _plate_column_expr(nm::Symbol, call::Expr,
     outx = rw(out)
     isempty(lanevars) && _sfail("$where reads no per-index input " *
         "(`x[$ivar]`, `z[g[$ivar], :]`): it does not vary with $ivar")
-    ivar in _plate_cell_captures(stmts, outx, lanevars) && _sfail("$where " *
+    _symbol_in(ivar, _plate_cell_captures(stmts, outx, lanevars)) && _sfail("$where " *
         "reads the loop index $ivar other than through a data column " *
         "(`x[$ivar]`) or a levels gather (`z[g[$ivar], :]`)")
     # A shared source is a cell statement over shared names only, which RK
@@ -6651,7 +6650,7 @@ function _desugar_cell_sample(c, ivar, rkind, line, data, plate_defs, ctx,
         _cell_lhs_error(lhs, ivar)
     col = lhs.args[1]
     obj = c.args[3]
-    if col ∉ data
+    if !_symbol_in(col, data)
         length(lhs.args) == 2 || _cell_lhs_error(lhs, ivar)
         # Per-cell latent PARAMETER: a scalar (undotted) distribution. Its args
         # are shared across cells (a captured scalar) or per-cell (`eta[$ivar]`,
@@ -6670,7 +6669,7 @@ function _desugar_cell_sample(c, ivar, rkind, line, data, plate_defs, ctx,
         # array or a stream's location) is its extent `1:n`, bound with the
         # latent's own cell count (`_plate_extent_input`).
         indices = rkind[1] === :coloncall ? rkind[2] :
-            !(rkind[2] in data) ?
+            !(_symbol_in(rkind[2], data)) ?
                 Expr(:call, :(:), 1, _plate_extent_input(col)) :
             rkind[1] === :eachindex ? Expr(:call, :eachindex, rkind[2]) :
             Expr(:call, :axes, rkind[2], rkind[3])
@@ -6822,7 +6821,7 @@ function _cell_bares!(ex::Expr, ivar, bares, data)
             ex.args[2] === ivar && return nothing
         g = _cell_gather_index(ex, ivar)
         g === nothing && _cell_lhs_error(ex, ivar)
-        g in data || _sfail("cell gather `$(repr(ex))` indexes through " *
+        _symbol_in(g, data) || _sfail("cell gather `$(repr(ex))` indexes through " *
                             "`$g`, which is not bound data (index columns " *
                             "are integer data columns)")
         return nothing
@@ -7035,7 +7034,7 @@ _is_broadcast_sample(st::Expr) =
 # data does. Levels, matrix and subset indices size coefficient priors.
 function _derived_response_range(lhs, bc::Bool, response_defs::Set{Symbol})
     bc && Meta.isexpr(lhs, :ref) && length(lhs.args) >= 2 &&
-        lhs.args[1] isa Symbol && lhs.args[1] in response_defs || return false
+        lhs.args[1] isa Symbol && _symbol_in(lhs.args[1], response_defs) || return false
     index = lhs.args[2]
     return !(_is_levels_call(index) || _is_axes2_call(index) || Meta.isexpr(index, :ref))
 end
@@ -7047,7 +7046,7 @@ end
 # position, not the fallout.
 function _reject_derived_ref_lhs(lhs, detnames::Set{Symbol})
     lhs isa Expr && lhs.head === :ref && length(lhs.args) == 2 &&
-        lhs.args[1] isa Symbol && lhs.args[1] in detnames || return nothing
+        lhs.args[1] isa Symbol && _symbol_in(lhs.args[1], detnames) || return nothing
     target = lhs.args[1]
     index = lhs.args[2]
     if _is_levels_call(index) || _is_axes2_call(index) ||
@@ -7078,7 +7077,7 @@ function _multinomial_rows_lhs(lhs, bc, data)
     bc || _sfail("multinomial rows broadcast with `.~`: " *
         "`eachrow(hcat(c1, c2, ...)) .~ Multinomial.(N, Ref(s))`")
     cols = lhs.args[2].args[2:end]
-    !isempty(cols) && all(c -> c isa Symbol && c in data, cols) ||
+    !isempty(cols) && all(c -> _symbol_in(c, data), cols) ||
         _sfail("multinomial rows take bare count data columns: " *
             "`eachrow(hcat(c1, c2, ...))`, got $(repr(lhs))")
     return Vector{Symbol}(cols)
@@ -7091,7 +7090,7 @@ function _sample_lhs(lhs, bc, tilde, data, level_bindings)
                            "(`b[axes(X, 2)]`), got $(repr(lhs))")
     lhs.head === :. && _sfail("dotted left-hand side $(repr(lhs)) does " *
                               "not lower (nested targets are out of scope)")
-    if lhs.head === :ref && length(lhs.args) > 2 && lhs.args[1] isa Symbol && lhs.args[1] in data
+    if lhs.head === :ref && length(lhs.args) > 2 && lhs.args[1] isa Symbol && _symbol_in(lhs.args[1], data)
         bc || _sfail("a response slice broadcasts with `.~`")
         all(a -> a isa Integer && !(a isa Bool) && a >= 1, lhs.args[3:end]) ||
             _sfail("response trailing indices must be positive literal integers")
@@ -7120,13 +7119,13 @@ function _sample_lhs(lhs, bc, tilde, data, level_bindings)
     if _is_axes2_call(index)
         bc || _sfail("sized prior `$(target)[axes(...)]` is a vector — " *
                      "use `.~`, not `~`")
-        target in data && return target, _lower_lhs_range(target, index), nothing, nothing
+        _symbol_in(target, data) && return target, _lower_lhs_range(target, index), nothing, nothing
         return target, nothing, nothing, index.args[2]
     end
     if index isa Expr && index.head === :call && !isempty(index.args) &&
             index.args[1] === :axes &&
             !(length(index.args) == 3 && index.args[2] === target &&
-                index.args[3] == 1) && target ∉ data
+                index.args[3] == 1) && !_symbol_in(target, data)
         _sfail("coefficient vector $target takes `axes(X, 2)` over its " *
                "design matrix — got $(repr(index)) (response ranges take " *
                "`axes($target, 1)`; `size` is not a sizing form)")
@@ -7135,7 +7134,7 @@ function _sample_lhs(lhs, bc, tilde, data, level_bindings)
     if index isa Expr && index.head === :ref
         bc || _sfail("sized prior `$(target)[levels(...)[...]]` is a " *
                      "vector — use `.~`, not `~`")
-        target in data && _sfail("`levels` sizes coefficient priors, not " *
+        _symbol_in(target, data) && _sfail("`levels` sizes coefficient priors, not " *
                                  "responses ($target is data)")
         gcol, sub = _levels_subset_index(target, index, data)
         return target, nothing, (gcol, sub), nothing
@@ -7143,7 +7142,7 @@ function _sample_lhs(lhs, bc, tilde, data, level_bindings)
     if _is_levels_call(index)
         bc || _sfail("sized prior `$(target)[levels(...)]` is a vector — " *
                      "use `.~`, not `~`")
-        target in data && _sfail("`levels` sizes coefficient priors, not " *
+        _symbol_in(target, data) && _sfail("`levels` sizes coefficient priors, not " *
                                  "responses ($target is data)")
         gcol = _levels_column(target, index, data)
         return target, nothing, (gcol, Colon()), nothing
@@ -7151,7 +7150,7 @@ function _sample_lhs(lhs, bc, tilde, data, level_bindings)
     if index isa Symbol
         # Data targets keep the pre-levels path verbatim (per-cell refs
         # belong in `@plate`; only coefficient targets see levels logic).
-        target in data &&
+        _symbol_in(target, data) &&
             return target, _lower_lhs_range(target, index), nothing, nothing
         bc || _sfail("sized prior `$(target)[$(index)]` is a vector — " *
                      "use `.~`, not `~`")
@@ -7190,7 +7189,7 @@ function _array_sample_lhs(lhs, bc::Bool, tilde, data::Set{Symbol},
             idx[1].args[3] == 1 && idx[1].args[2] !== target
         _is_literal_range(idx[1]) || _is_def_levels_call(idx[1], data,
             detnames) || row_axis || _is_unique_axis(idx[1]) ||
-            (idx[1] isa Symbol && idx[1] in union(data, detnames)) || return nothing
+            (idx[1] isa Symbol && _symbol_in(idx[1], union(data, detnames))) || return nothing
     elseif length(idx) != 2
         _sfail("array $target takes one or two axes, got $(repr(lhs))")
     end
@@ -7202,20 +7201,20 @@ end
 # `levels(gg)` over a definition name (not data).
 _is_def_levels_call(a, data::Set{Symbol}, detnames::Set{Symbol}) =
     _is_levels_call(a) && length(a.args) == 2 && a.args[2] isa Symbol &&
-    a.args[2] ∉ data && a.args[2] in detnames
+    !_symbol_in(a.args[2], data) && _symbol_in(a.args[2], detnames)
 
 # A `levels(gg)` axis over a definition needs `gg` to be data that
 # `bind_data` computes: a definition calling a module function on data
 # only (`gg = vcat(g1, g2)`), whose distinct values the axis enumerates.
 # Runs on resolved definitions (module calls are `GlobalRef`s).
 function _check_definition_levels_axes(sample, det, data::Set{Symbol})
-    detmap = Dict{Symbol,Any}(det)
+    detmap = _symbol_dict(Any, det)
     for s in sample
         s.dims === nothing && continue
         for d in s.dims
             # `levels(gg)` and its positional twin `length(levels(gg)) - k`
             gg = _level_pool_source(d)
-            (gg === nothing || gg in data) && continue
+            (gg === nothing || _symbol_in(gg, data)) && continue
             _is_bind_data_definition(gg, detmap, data, Set{Symbol}()) ||
                 _sfail("array $(s.lhs) axis `levels($gg)`: $gg must be " *
                     "data — a raw column, or a definition that calls a " *
@@ -7293,7 +7292,7 @@ end
 function _array_slices_lhs(lhs, rhs, bc::Bool, tilde, data::Set{Symbol},
         detnames::Set{Symbol} = Set{Symbol}())
     if lhs isa Expr && lhs.head === :call && length(lhs.args) >= 1 &&
-            lhs.args[1] in (:eachrow, :eachcol)
+            _symbol_in(lhs.args[1], (:eachrow, :eachcol))
         it = lhs.args[1]
         length(lhs.args) == 2 && lhs.args[2] isa Expr &&
             lhs.args[2].head === :ref && length(lhs.args[2].args) == 3 &&
@@ -7301,7 +7300,7 @@ function _array_slices_lhs(lhs, rhs, bc::Bool, tilde, data::Set{Symbol},
                 "`$(repr(lhs))` takes one two-axis array " *
                 "(`$it(B[levels(g), 1:K]) .~ MvNormalCholesky(mu, F)`)")
         target = lhs.args[2].args[1]
-        target in data && _sfail("`$(repr(lhs))`: $target is data — a " *
+        _symbol_in(target, data) && _sfail("`$(repr(lhs))`: $target is data — a " *
             "slice declaration declares a parameter array")
         bc || _sfail("`$(repr(lhs))` broadcasts over the slices — use " *
             "`.~`, not $tilde (`$(repr(lhs)) .~ MvNormalCholesky(mu, F)`)")
@@ -7311,7 +7310,7 @@ function _array_slices_lhs(lhs, rhs, bc::Bool, tilde, data::Set{Symbol},
     # `b[ax] ~ MvNormal(...)`: one draw of a multivariate normal.
     _mv_vector_head(rhs) || return nothing
     lhs isa Expr && lhs.head === :ref && lhs.args[1] isa Symbol &&
-        lhs.args[1] ∉ data || return nothing
+        !_symbol_in(lhs.args[1], data) || return nothing
     target = lhs.args[1]
     head = _mv_head(rhs)
     length(lhs.args) == 2 || _sfail("`$(repr(lhs)) ~ $head(...)` draws " *
@@ -7329,7 +7328,7 @@ function _array_axis(target::Symbol, a, data::Set{Symbol},
     elseif _is_unique_axis(a)
         call = a.head === :ref ? a.args[1] : a
         length(call.args) == 2 && call.args[2] isa Symbol &&
-            call.args[2] in union(data, detnames) || _sfail("array $target: " *
+            _symbol_in(call.args[2], union(data, detnames)) || _sfail("array $target: " *
                 "`unique` enumerates a bound data column")
         d = Expr(:call, :unique, call.args[2])
         a.head === :ref && push!(d.args, QuoteNode(
@@ -7348,7 +7347,7 @@ function _array_axis(target::Symbol, a, data::Set{Symbol},
             # axis: data, or a definition computed at bind
             # (`_check_definition_levels_axes`).
             g, k = cnt
-            g in union(data, detnames) || _sfail("array $target axis " *
+            _symbol_in(g, union(data, detnames)) || _sfail("array $target axis " *
                 "$(repr(a)): `levels($g)` needs a data grouping column " *
                 "or a definition computed from data — $g is neither")
             n = Expr(:call, :length, Expr(:call, :levels, g))
@@ -7458,7 +7457,7 @@ function _joint_factor_declarations(statements, data::Set{Symbol})
                 lhs ∉ data && _is_sample(st) && _is_lkj_cholesky_call(st.args[3]) &&
                     push!(declared.correlations, lhs)
             elseif Meta.isexpr(lhs, :ref, 2) && lhs.args[1] isa Symbol &&
-                    lhs.args[1] ∉ data && _literal_row_range(lhs.args[2])
+                    !_symbol_in(lhs.args[1], data) && _literal_row_range(lhs.args[2])
                 push!(declared.scales, lhs.args[1])
             end
         end
@@ -7488,8 +7487,8 @@ function _joint_rows_parts(st, data::Set{Symbol},
     factor isa Symbol || return nothing
     product = get(declared.definitions, factor, nothing)
     Meta.isexpr(product, :call, 3) && product.args[1] === :.* &&
-        product.args[2] in declared.scales &&
-        product.args[3] in declared.correlations || return nothing
+        _symbol_in(product.args[2], declared.scales) &&
+        _symbol_in(product.args[3], declared.correlations) || return nothing
     return (outcomes = Vector{Symbol}(outcomes),
         means = Vector{Any}(args[1].args[2].args[2:end]), factor = factor)
 end
@@ -7570,7 +7569,7 @@ function _certain_number(m, ctx, active::Set{Symbol} = Set{Symbol}())
         fn, args = m.args[1], m.args[2].args
     elseif m.head === :call && !isempty(m.args)
         fn, args = m.args[1], m.args[2:end]
-        fn in REDUCTION_FNS && length(args) == 1 && return true
+        _symbol_in(fn, REDUCTION_FNS) && length(args) == 1 && return true
     else
         return false
     end
@@ -7615,7 +7614,7 @@ end
 
 _is_levels_call(x) =
     x isa Expr && x.head === :call && !isempty(x.args) &&
-    x.args[1] isa Symbol && x.args[1] in (:levels, :unique, :sort)
+    x.args[1] isa Symbol && _symbol_in(x.args[1], (:levels, :unique, :sort))
 
 function _levels_column(col::Symbol, call::Expr, data::Set{Symbol},
         where::AbstractString = "coefficient $col")
@@ -7770,8 +7769,8 @@ function _removed_glm_call(rhs, wrapper = nothing)
     head = _rhs_head_symbol(rhs.args[1])
     args = Any[a for a in (dotted ? rhs.args[2].args : rhs.args[2:end])
         if !Meta.isexpr(a, :parameters)]
-    head in _REMOVED_GLM_HEADS && return (; head, args, wrapper)
-    head in (:weighted, :truncated, :censored, :interval_censored) &&
+    _symbol_in(head, _REMOVED_GLM_HEADS) && return (; head, args, wrapper)
+    _symbol_in(head, (:weighted, :truncated, :censored, :interval_censored)) &&
         !isempty(args) || return nothing
     return _removed_glm_call(args[1], head)
 end
@@ -7795,7 +7794,7 @@ end
 
 _is_doc_macro(m) =
     m === Symbol("@doc") || (m isa GlobalRef && m.name === Symbol("@doc")) ||
-    (Meta.isexpr(m, :., 2) && first(m.args) in (:Core, :Base) &&
+    (Meta.isexpr(m, :., 2) && _symbol_in(first(m.args), (:Core, :Base)) &&
         last(m.args) isa QuoteNode && last(m.args).value === Symbol("@doc"))
 
 # A docstring documents a declaration. `@plate` and `@scan` blocks are loops
@@ -7840,7 +7839,7 @@ function _unwrap_trivia(st::Expr)
         m === Symbol("@.") && _sfail("explicit broadcast (`@.`) does not " *
                                      "lower — write the dots out " *
                                      "(`mu = a .+ b .* x`)")
-        (m in (Symbol("@views"), Symbol("@inbounds"), Symbol("@simd"),
+        _symbol_in(m, (Symbol("@views"), Symbol("@inbounds"), Symbol("@simd"),
             Symbol("@fastmath"))) || _sfail("cannot expand macro $m at " *
                                             "lowering (user-macro transparency is a planned gap)")
         length(st.args) == 3 && st.args[3] isa Expr ||
@@ -7990,7 +7989,7 @@ end
 # `@plate` / `@scan` block statements: kept raw (never trivia-unwrapped) on
 # every submodel path — their own desugar owns them.
 _is_block_macro(st) = st isa Expr && st.head === :macrocall &&
-    !isempty(st.args) && st.args[1] in (Symbol("@plate"), Symbol("@scan"), Symbol("@generate"))
+    !isempty(st.args) && _symbol_in(st.args[1], (Symbol("@plate"), Symbol("@scan"), Symbol("@generate")))
 
 mutable struct _ScopeExpansion
     scopes::Vector{SubmodelScope}
@@ -8013,7 +8012,7 @@ function _instantiate_documentation!(ctx::_ScopeExpansion, scope, sm)
         d.path == scope.path && d.owner === :declaration || continue
         ctx.documentation[i] = _doc_record(d; owner=:instance)
     end
-    overrides = Set(d.path for d in ctx.documentation if d.owner !== :definition)
+    overrides = Set{Tuple{Vararg{Symbol}}}(d.path for d in ctx.documentation if d.owner !== :definition)
     for d in sm.documentation
         path = (scope.path..., d.path...)
         # A caller's annotated scoped replacement takes precedence over the
@@ -8082,9 +8081,9 @@ function _resolve_scope_properties(ex::Expr, ctx::_ScopeExpansion)
         binding = parent isa Symbol ? parent :
             Meta.isexpr(parent, :ref) && parent.args[1] isa Symbol ?
             parent.args[1] : nothing
-        scope = binding === nothing ? nothing : get(ctx.by_binding, binding, nothing)
-        if scope !== nothing && haskey(scope.locals, field)
-            local_name = scope.locals[field]
+        scope = binding === nothing ? nothing : _symbol_get(ctx.by_binding, binding, nothing)
+        if scope !== nothing && _symbol_haskey(scope.locals, field)
+            local_name = scope.locals[field::Symbol]
             if Meta.isexpr(parent, :ref) && scope.per_cell
                 return Expr(:ref, local_name, parent.args[2:end]...)
             elseif parent isa Symbol
@@ -8179,7 +8178,7 @@ _replace_statement(st, lhs, rhs) = _is_sample(st) || _is_broadcast_sample(st) ?
 function _replace_scope_path(lhs, path)
     if lhs isa Expr && lhs.head === :ref
         return Expr(:ref, _path_property(path), lhs.args[2:end]...)
-    elseif lhs isa Expr && lhs.head === :call && first(lhs.args) in (:eachrow, :eachcol)
+    elseif lhs isa Expr && lhs.head === :call && _symbol_in(first(lhs.args), (:eachrow, :eachcol))
         return Expr(:call, first(lhs.args), _replace_scope_path(lhs.args[2], path))
     end
     return _path_property(path)
@@ -8189,7 +8188,7 @@ end
 # a submodel use site therefore removes the entire former child program.
 # `returns` says that `gen` ends in the call's return binding.
 function _scope_program_edits(sm, gen, call, ctx, data, returns::Bool)
-    scope = ctx.by_binding[call.args[2]]
+    scope = ctx.by_binding[call.args[2]::Symbol]
     args = _bind_submodel_arguments(call.args[3], sm)
     substitutions = merge(Dict{Symbol,Any}(zip(_submodel_args(sm), args)), scope.locals)
     variant_edits = Tuple{Expr,Module}[]
@@ -8205,7 +8204,7 @@ function _scope_program_edits(sm, gen, call, ctx, data, returns::Bool)
         haskey(ctx.fixes, path) || (ctx.fixes[path] = value)
     end
     direct(path) = path !== nothing && length(path) == length(scope.path) + 1 &&
-        path[1:end-1] == scope.path
+        path[1:end-1] === scope.path
     program = RKPPLModel(Expr(:block, gen...), sm.mod)
     # A statement that declares a fresh local joins the end of the call's
     # body, before its return binding, where `merge(submodel, …)` appends it.
@@ -8222,8 +8221,8 @@ function _scope_program_edits(sm, gen, call, ctx, data, returns::Bool)
         # A path that names no local of this call declares one, as a fresh
         # name does at model scope. A body cannot bind one of its arguments
         # (`_submodel_substitution`), so neither can a statement added to it.
-        fresh = !haskey(scope.locals, local_name)
-        fresh && local_name in _submodel_args(sm) && _sfail(
+        fresh = !_symbol_haskey(scope.locals, local_name)
+        fresh && _symbol_in(local_name, _submodel_args(sm)) && _sfail(
             "merge scoped target `$(join(path, '.'))` names an argument of " *
             "submodel `$(sm.name)`: an argument is the call's input, not one " *
             "of its locals (give the new local another name)")
@@ -8335,7 +8334,7 @@ function _collect_binders!(out::Set{Symbol}, st, sampled::Bool = true)
     elseif h === :for && length(st.args) == 2
         _collect_iter_binders!(out, st.args[1])
         _collect_binders!(out, st.args[2], sampled)
-    elseif h === :call && length(st.args) == 3 && st.args[1] in (:~, :.~)
+    elseif h === :call && length(st.args) == 3 && _symbol_in(st.args[1], (:~, :.~))
         sampled && _collect_lhs_binders!(out, st.args[2])
         _collect_do_binders!(out, st.args[3], sampled)
     elseif h === :(=) && length(st.args) == 2
@@ -8350,7 +8349,7 @@ function _collect_lhs_binders!(out::Set{Symbol}, lhs::Expr)
     if lhs.head === :ref && !isempty(lhs.args)
         _collect_lhs_binders!(out, lhs.args[1])
     elseif lhs.head === :call && length(lhs.args) == 2 &&
-            lhs.args[1] in (:eachrow, :eachcol)
+            _symbol_in(lhs.args[1], (:eachrow, :eachcol))
         # A slice declaration (`eachrow(B[levels(g), 1:K]) .~ D`) binds `B`.
         _collect_lhs_binders!(out, lhs.args[2])
     elseif lhs.head in (:vect, :tuple)
@@ -8404,8 +8403,15 @@ end
 # puts the body's own binders in `map`. With `shadow = true` the map names
 # outer values instead: a parameter keeps its name and hides its entry in the
 # body, and a value that would land under a parameter it mentions fails closed.
-_hsubst(ex::Symbol, map::AbstractDict; shadow::Bool = false) = get(map, ex, ex)
+_hsubst(ex::Symbol, map::AbstractDict{Symbol}; shadow::Bool = false) = get(map, ex, ex)
+_hsubst(ex::Symbol, map::AbstractDict; shadow::Bool = false) = get(map, _untyped(ex), ex)
 _hsubst(ex, ::AbstractDict; shadow::Bool = false) = ex
+# `haskey(map, a)` and `map[a]` for a Symbol `a`: a map keyed by values of
+# several types takes `a` untyped (`_untyped`).
+_hsubst_haskey(map::AbstractDict{Symbol}, a::Symbol) = haskey(map, a)
+_hsubst_haskey(map::AbstractDict, a::Symbol) = haskey(map, _untyped(a))
+_hsubst_getindex(map::AbstractDict{Symbol}, a::Symbol) = map[a]
+_hsubst_getindex(map::AbstractDict, a::Symbol) = map[_untyped(a)]
 function _hsubst(ex::Expr, map::AbstractDict; shadow::Bool = false)
     h = ex.head
     sub(a) = _hsubst(a, map; shadow)
@@ -8414,8 +8420,8 @@ function _hsubst(ex::Expr, map::AbstractDict; shadow::Bool = false)
         return Expr(:->, ex.args[1], _hsubst(ex.args[2], inner; shadow))
     elseif h === :call && !isempty(ex.args)
         f = ex.args[1]
-        if f isa Symbol && get(map, f, nothing) isa GlobalRef
-            f = map[f]
+        if f isa Symbol && _hsubst(f, map) isa GlobalRef
+            f = _hsubst(f, map)
         end
         args = Any[f]
         for (k, a) in enumerate(ex.args)
@@ -8426,7 +8432,7 @@ function _hsubst(ex::Expr, map::AbstractDict; shadow::Bool = false)
     elseif h === :. && length(ex.args) == 2 && ex.args[2] isa Expr &&
             ex.args[2].head === :tuple
         f = ex.args[1]
-        f isa Symbol && get(map, f, nothing) isa GlobalRef && (f = map[f])
+        f isa Symbol && (g = _hsubst(f, map)) isa GlobalRef && (f = g)
         return Expr(:., f, sub(ex.args[2]))
     elseif h === :kw && length(ex.args) == 2
         return Expr(:kw, ex.args[1], sub(ex.args[2]))
@@ -8437,8 +8443,8 @@ function _hsubst(ex::Expr, map::AbstractDict; shadow::Bool = false)
             Expr(:(=), a.args[1], sub(a.args[2])) : sub(a)
             for a in ex.args]...)
     elseif h === :parameters
-        return Expr(:parameters, Any[(a isa Symbol && haskey(map, a)) ?
-            Expr(:kw, a, map[a]) : sub(a) for a in ex.args]...)
+        return Expr(:parameters, Any[(a isa Symbol && _hsubst_haskey(map, a)) ?
+            Expr(:kw, a, _hsubst_getindex(map, a)) : sub(a) for a in ex.args]...)
     elseif h === :macrocall
         return Expr(:macrocall, ex.args[1],
             Any[a isa LineNumberNode ? a : sub(a) for a in ex.args[2:end]]...)
@@ -8449,10 +8455,10 @@ end
 # The map inside the body of `lambda` under `shadow = true`.
 function _shadowed_map(map::AbstractDict, lambda::Expr)
     params = _param_names!(Set{Symbol}(), lambda.args[1])
-    inner = filter(kv -> !(first(kv) in params), map)
+    inner = filter(kv -> !(_symbol_in(first(kv), params)), map)
     read = _all_symbols!(Set{Symbol}(), lambda.args[2])
     for (k, v) in inner
-        k in read || continue
+        _symbol_in(k, read) || continue
         captured = intersect(_all_symbols!(Set{Symbol}(), v), params)
         isempty(captured) || throw(ArgumentError(
             "substituting `$k` → `$v` into `$lambda` would capture its " *
@@ -8570,7 +8576,7 @@ function _bind_submodel_arguments(callexpr::Expr, sm::RKPPLSubmodel)
                            "$(repr(a)) (expected `name = value`)")
                 k = kw.args[1]
                 if any(p -> first(p) === k, sm.kwdefaults)
-                    haskey(keywords, k) && _sfail("submodel `$(sm.name)`: duplicate keyword `$k`")
+                    _symbol_haskey(keywords, k) && _sfail("submodel `$(sm.name)`: duplicate keyword `$k`")
                     keywords[k] = kw.args[2]
                     continue
                 end
@@ -8621,8 +8627,8 @@ function _submodel_substitution(sm::RKPPLSubmodel, stmts, ret, callargs,
             v = submap[nm]
             observed = !(nm in defined)
             indexed_data = ns.indexed !== nothing && Meta.isexpr(v, :ref, 2) &&
-                v.args[1] in data && v.args[2] === ns.indexed
-            (observed && (v in data || indexed_data)) || _sfail(
+                _symbol_in(v.args[1], data) && v.args[2] === ns.indexed
+            (observed && (_symbol_in(v, data) || indexed_data)) || _sfail(
                 "submodel `$(sm.name)`: `$nm` is both an argument and a " *
                 "local — rename the local" *
                 (observed ? " (a body may observe an argument with `~`/`.~` " *
@@ -8689,14 +8695,14 @@ function _expand_one_submodel(lhs::Symbol, callexpr::Expr, mod::Module,
             "`slot .~ family.(...)` response, or a carried array of an " *
             "internal `@scan`. `$(sm.name)` returns a value (latent) — use a " *
             "non-data LHS.")
-        ret in _submodel_args(sm) && _sfail("stream submodel `$(sm.name)`: the " *
+        _symbol_in(ret, _submodel_args(sm)) && _sfail("stream submodel `$(sm.name)`: the " *
             "response slot `$ret` is an argument — the slot is a local name " *
             "the use-site data column replaces")
     end
     observed = (stream || scan_return) && lhs in data
     # An observed slot binds to the data LHS. A generative slot retains
     # its private name beside every other binder in the call's namespace.
-    keep = observed ? Dict{Symbol,Any}(ret => lhs) : Dict{Symbol,Any}()
+    keep = observed ? Dict{Symbol,Any}(ret::Symbol => lhs) : Dict{Symbol,Any}()
     scope = _new_submodel_scope!(used, lhs; source =
         (definition = sm, arguments = Dict{Symbol,Any}(zip(_submodel_args(sm), callargs))))
     _instantiate_documentation!(used, scope, sm)
@@ -8711,7 +8717,7 @@ function _expand_one_submodel(lhs::Symbol, callexpr::Expr, mod::Module,
         getglobal(v.mod, v.name) isa Function)
     # Observations: arguments bound to data columns, and an observed slot.
     observes = Set{Symbol}(a for a in _submodel_args(sm)
-        if get(submap, a, nothing) isa Symbol && submap[a] in data)
+        if get(submap, a, nothing) isa Symbol && _symbol_in(submap[a], data))
     observed && ret isa Symbol && push!(observes, ret)
     out = Any[_hsubst(_resolve_submodel_stmt(_hsubst(st, functions),
         sm, bodynames; observes), submap)
@@ -8737,7 +8743,7 @@ function _resolve_submodel_stmt(st, sm::RKPPLSubmodel, names::Set{Symbol};
         return Expr(:block, (_resolve_submodel_stmt(a, sm, names; observes, generated)
             for a in st.args)...)
     elseif st.head === :macrocall && !isempty(st.args) &&
-            st.args[1] in (Symbol("@plate"), Symbol("@generate"))
+            _symbol_in(st.args[1], (Symbol("@plate"), Symbol("@generate")))
         return Expr(:macrocall, st.args[1:end-1]...,
             _resolve_submodel_stmt(st.args[end], sm, names; observes, generated))
     elseif st.head === :for && length(st.args) == 2
@@ -8966,9 +8972,9 @@ function _expand_cell_submodel(colref::Expr, callexpr::Expr, ivar::Symbol,
     end
     # Build the substitution: args → call args; each internal name → its indexed
     # namespaced ref, except the direct-bound slot → `col[i]`.
-    keep = scan_return ? Dict{Symbol,Any}(ret => colref) :
+    keep = scan_return ? Dict{Symbol,Any}(ret::Symbol => colref) :
         slot === nothing || latent_stream ? Dict{Symbol,Any}() :
-        Dict{Symbol,Any}(_stmt_lhs(lines[slot]) => colref)
+        Dict{Symbol,Any}(_stmt_lhs(lines[slot])::Symbol => colref)
     scope = _new_submodel_scope!(used, col; per_cell = true, source =
         (definition = sm, arguments = Dict{Symbol,Any}(zip(_submodel_args(sm), callargs))))
     _instantiate_documentation!(used, scope, sm)
@@ -9177,13 +9183,13 @@ const _LINK_SLOTS = Dict{Symbol,Int}(:Bernoulli => 1, :Binomial => 2,
 function _check_undotted_links(lhs, ex, ctx)
     ex isa Expr || return nothing
     if ex.head === :. && length(ex.args) == 2 &&
-            haskey(_LINK_SLOTS, ex.args[1]) && ex.args[2] isa Expr &&
+            _symbol_haskey(_LINK_SLOTS, ex.args[1]) && ex.args[2] isa Expr &&
             ex.args[2].head === :tuple
         targs = ex.args[2].args
-        slot = _LINK_SLOTS[ex.args[1]]
+        slot = _LINK_SLOTS[ex.args[1]::Symbol]
         p = length(targs) >= slot ? targs[slot] : nothing
         if p isa Expr && p.head === :call && length(p.args) == 2 &&
-                p.args[1] isa Symbol && haskey(_AUXILIARY_LINKS, p.args[1])
+                p.args[1] isa Symbol && _symbol_haskey(_AUXILIARY_LINKS, p.args[1])
             shape = _canon_shape(p.args[2], ctx)
             shape in (:vector, :array, :matrix) && _sfail(_julia_mismatch_msg(
                 p.args[1], "response $lhs", p, [shape]))
@@ -9206,8 +9212,8 @@ function _lower_response(lhs, rhs, range, ctx, predictors, pred_idx, coefuse;
         _sfail("response $lhs: count rows use `Multinomial.(N, Ref(s))`")
     call.args[1] === :MixtureModel && return _lower_mixture_response(lhs,
         call, range, weights, evidence, ctx, predictors, pred_idx, coefuse)
-    if call.args[1] in (:CategoricalLogit, :OrderedLogistic, :Ordinal,
-            :Multinomial, :Categorical)
+    if _symbol_in(call.args[1], (:CategoricalLogit, :OrderedLogistic, :Ordinal,
+            :Multinomial, :Categorical))
         return _lower_leveled_response(lhs, call, range, weights, evidence,
             ctx, predictors, pred_idx, coefuse; count_columns)
     end
@@ -9881,7 +9887,7 @@ end
 # `LogitLink()`/`ProbitLink()`/`CloglogLink()` — nullary calls.
 function _ordinal_tag(lhs, arg, kinds::Tuple{Vararg{Symbol}}, what::String)
     arg isa Expr && arg.head === :call && length(arg.args) == 1 &&
-        arg.args[1] isa Symbol && arg.args[1] in kinds ||
+        arg.args[1] isa Symbol && _symbol_in(arg.args[1], kinds) ||
         _sfail("response $lhs: ordinal $what is " *
                join(("`$k()`" for k in kinds), "/") * ", got $(repr(arg))")
     return arg.args[1]
@@ -9917,7 +9923,7 @@ function _lower_ordinal_response(lhs, call, range, weights, evidence,
     structure_sym = structure === :Cumulative ? :cumulative : :stopping
     disc = if length(args) < 5
         nothing
-    elseif args[5] isa Real || args[5] isa Symbol && args[5] in ctx.data
+    elseif args[5] isa Real || args[5] isa Symbol && _symbol_in(args[5], ctx.data)
         args[5]
     else
         name = _lower_location(lhs, args[5], IdentityLink, ctx, predictors,
@@ -9926,7 +9932,7 @@ function _lower_ordinal_response(lhs, call, range, weights, evidence,
     end
     effects = length(args) == 6 ? _ordinal_effects_source(lhs, args[6], ctx) :
         nothing
-    return LikelihoodSpec(OrdinalFam, _ORDINAL_LINKS[linktag], lhs, pname,
+    return LikelihoodSpec(OrdinalFam, _ORDINAL_LINKS[linktag::Symbol], lhs, pname,
         nothing, weights, evidence, label, nothing, range;
         thresholds = thresh, ordinal_structure = structure_sym,
         discrimination = disc, threshold_effects = effects)
@@ -9938,8 +9944,8 @@ function _ordinal_effects_source(lhs, arg, ctx)
         _sfail("response $lhs: threshold effects broadcast as `eachrow(E)`, " *
             "where `E = X * delta` is an ordinary matrix value")
     name = arg.args[2]
-    name in ctx.data || haskey(ctx.detmap, name) ||
-        haskey(ctx.array_dims, name) || _sfail("response $lhs: threshold " *
+    _symbol_in(name, ctx.data) || _symbol_haskey(ctx.detmap, name) ||
+        _symbol_haskey(ctx.array_dims, name) || _sfail("response $lhs: threshold " *
             "effects $name are undeclared — define the matrix value first")
     return name
 end
@@ -10044,7 +10050,7 @@ function _desugar_fused_head(lhs, rhs)
         rhs.args[2] isa Expr && rhs.args[2].head === :tuple || return rhs
     f = rhs.args[1]
     targs = rhs.args[2].args
-    if f in _DOT_WRAPPERS
+    if _symbol_in(f, _DOT_WRAPPERS)
         isempty(targs) && return rhs
         newfirst = _desugar_fused_head(lhs, targs[1])
         newfirst === targs[1] && return rhs
@@ -10059,7 +10065,7 @@ const _FUSED_RESPONSE_HEADS = (:BernoulliLogit, :PoissonLog, :BinomialLogit,
     :NegativeBinomial2Log, :GammaLog, :BetaLogit)
 
 function _desugar_fused_base(lhs, f, targs)
-    f in _FUSED_RESPONSE_HEADS || return nothing
+    _symbol_in(f, _FUSED_RESPONSE_HEADS) || return nothing
     any(a -> a isa Expr && a.head === :parameters, targs) && return nothing
     if f === :BernoulliLogit
         length(targs) == 1 ||
@@ -10131,8 +10137,8 @@ end
 # (`Categorical(s)`) and the leveled families keep their own spellings.
 _is_one_distribution_response(rhs, ctx) = Meta.isexpr(rhs, :call) &&
     !isempty(rhs.args) && rhs.args[1] isa Symbol &&
-    (rhs.args[1] in _DOT_WRAPPERS || rhs.args[1] in _FUSED_RESPONSE_HEADS ||
-     rhs.args[1] in _SCALAR_RESPONSE_HEADS ||
+    (_symbol_in(rhs.args[1], _DOT_WRAPPERS) || _symbol_in(rhs.args[1], _FUSED_RESPONSE_HEADS) ||
+     _symbol_in(rhs.args[1], _SCALAR_RESPONSE_HEADS) ||
      _location_scale_response(rhs.args[1], ctx.mod) !== nothing)
 
 # The undotted response constructor `call` in call form. A fused head reads
@@ -10143,7 +10149,7 @@ function _one_response_call(lhs, call::Expr, whole, ctx)
             _one_response_call(lhs, a, whole, ctx) :
             _dot2call_response(lhs, a, whole, ctx))
     f, args = checked.args[1], checked.args[2:end]
-    f in _DOT_WRAPPERS && return checked
+    _symbol_in(f, _DOT_WRAPPERS) && return checked
     any(a -> Meta.isexpr(a, :parameters), args) && _sfail(
         "response $lhs: `$f` takes positional arguments only (no keywords)")
     fused = _desugar_fused_base(lhs, f, args)
@@ -10154,9 +10160,8 @@ end
 # A leveled family or a mixture lowers broadcast over its arguments only.
 function _dot2call_object_error(lhs, rhs)
     if rhs isa Expr && rhs.head === :call && !isempty(rhs.args) &&
-            rhs.args[1] isa Symbol && rhs.args[1] in
-            (:CategoricalLogit, :OrderedLogistic, :Ordinal, :Multinomial,
-                :MixtureModel)
+            rhs.args[1] isa Symbol && _symbol_in(rhs.args[1], (:CategoricalLogit, :OrderedLogistic, :Ordinal, :Multinomial,
+                :MixtureModel))
         _sfail("response $lhs: `$(rhs.args[1])` lowers broadcast over its " *
                "arguments, `$(rhs.args[1]).(...)`; the undotted " *
                "`$(rhs.args[1])(...)`, one distribution for every element, " *
@@ -10172,11 +10177,11 @@ function _dot2call_spine_args(lhs, f, targs, whole, ctx)
 end
 
 function _dot2call_spine_arg(lhs, f, i, a, whole, ctx)
-    if f in _DOT_WRAPPERS && i == 1
+    if _symbol_in(f, _DOT_WRAPPERS) && i == 1
         return _dot2call_nested_object(lhs, a, whole, ctx)
     end
     a = _broadcast_argument_arithmetic(a, ctx)
-    if get(_LINK_SLOTS, f, 0) == i
+    if _symbol_get(_LINK_SLOTS, f, 0) == i
         return _dot2call_nested_link(lhs, a, f)
     end
     # Gamma position 2 (`exp.(eta) ./ alpha`) passes through; the
@@ -10200,7 +10205,7 @@ function _whole_arithmetic_calls(ex)
     ex isa Expr || return ex
     args = Any[_whole_arithmetic_calls(a) for a in ex.args]
     if ex.head === :call && !isempty(args) &&
-            args[1] in (:+, :-, :*, :/, :^, :%, :abs2)
+            _symbol_in(args[1], (:+, :-, :*, :/, :^, :%, :abs2))
         args[1] = GlobalRef(Base, args[1])
     end
     return Expr(ex.head, args...)
@@ -10232,8 +10237,8 @@ function _dot2call_nested_link(lhs, a, base)
     # expression means what its named definition does. Preserve the
     # broadcast tree unless this is a recognized inverse-link spelling.
     _is_dotted_call(a) && a.args[1] isa Symbol &&
-        (haskey(_link_names(base), a.args[1]) ||
-         haskey(_LEGACY_INVERSE_LINKS, a.args[1])) || return a
+        (_symbol_haskey(_link_names(base), a.args[1]) ||
+         _symbol_haskey(_LEGACY_INVERSE_LINKS, a.args[1])) || return a
     targs = a.args[2].args
     any(x -> x isa Expr && x.head === :parameters, targs) && _sfail(
         "response $lhs: dotted objects take positional arguments " *
@@ -10398,12 +10403,12 @@ function _inverse_link_call(ex, mod)
     length(args) == 1 || return nothing
     head = ex.args[1]
     if Meta.isexpr(head, :., 2) && head.args[2] isa QuoteNode &&
-            haskey(_AUXILIARY_LINKS, head.args[2].value)
+            _symbol_haskey(_AUXILIARY_LINKS, head.args[2].value)
         qualifier = _resolve_module_path(head.args[1], mod, "inverse link")
         head = _module_binding(qualifier, head.args[2].value, "inverse link", head)
     end
     head isa GlobalRef && (head = _inverse_link_head(head))
-    haskey(_AUXILIARY_LINKS, head) || return nothing
+    _symbol_haskey(_AUXILIARY_LINKS, head) || return nothing
     return (; head, arg = only(args), dotted)
 end
 
@@ -10484,10 +10489,10 @@ function _lower_response_base(lhs, rhs::Expr, ctx)
         return family, IdentityLink, IdentityLink, inputs.location, inputs.scale,
             nothing, nu, nothing, nothing, extras...
     end
-    fam in _SCALAR_RESPONSE_HEADS ||
+    _symbol_in(fam, _SCALAR_RESPONSE_HEADS) ||
         return _lower_response_base_error(lhs, rhs, fam)
     args = _distribution_args(fam, _plain_args(rhs, "`$fam`"))
-    slot = get(_LINK_SLOTS, fam, 0)
+    slot = _symbol_get(_LINK_SLOTS, fam, 0)
     if 1 <= slot <= length(args)
         args[slot] = _definition_link(args[slot], fam, ctx)
     end
@@ -10542,7 +10547,7 @@ function _lower_response_base(lhs, rhs::Expr, ctx)
         value = args[2]
         _reject_legacy_inverse_link(lhs, value)
         if Meta.isexpr(value, :call) && !isempty(value.args) &&
-                haskey(_AUXILIARY_LINKS, value.args[1])
+                _symbol_haskey(_AUXILIARY_LINKS, value.args[1])
             link, loc = _lower_slot_link(lhs, value)
             return WeibullFam, link, link, loc, args[1], nothing, nothing,
             nothing, nothing
@@ -10591,7 +10596,7 @@ function _lower_response_base(lhs, rhs::Expr, ctx)
                                     "`ZeroInflatedBinomial.(n, p, zi)`")
         link, loc = _lower_slot_link(lhs,
             _dot2call_nested_link(lhs, args[2], :Binomial))
-        args[2] isa Symbol && loc in ctx.prior_names &&
+        args[2] isa Symbol && _symbol_in(loc, ctx.prior_names) &&
             !_is_declared_array(loc, ctx) && (loc = _BareSlot(loc))
         return ZeroInflatedBinomialFam, link, IdentityLink, loc,
         nothing, _lower_trials(lhs, args[1], ctx), nothing, args[3], nothing
@@ -10701,7 +10706,7 @@ function _lower_beta_args(lhs, args, ctx)
                     a1.args[2] == c.args[3] && _same_aux(a1.args[3], a2.args[3])
                 mu = a1.args[2]
                 if mu isa Symbol || mu isa Real ||
-                        (_is_dotted_call(mu) && haskey(_AUXILIARY_LINKS, mu.args[1]) &&
+                        (_is_dotted_call(mu) && _symbol_haskey(_AUXILIARY_LINKS, mu.args[1]) &&
                             length(mu.args[2].args) == 1)
                     link, loc = _lower_slot_link(lhs,
                         _dot2call_nested_link(lhs, mu, :Beta))
@@ -10722,7 +10727,7 @@ function _lower_beta_args(lhs, args, ctx)
 end
 
 function _lower_response_base_error(lhs, rhs, fam)
-    fam in (:normal, :bernoulli, :poisson, :binomial, :gamma, :beta) && _sfail(
+    _symbol_in(fam, (:normal, :bernoulli, :poisson, :binomial, :gamma, :beta)) && _sfail(
         "response $lhs: use Distributions.jl constructors " *
         "(`Normal`, not `normal`)")
     fam === :negative_binomial2 && _sfail("response $lhs: use " *
@@ -10834,22 +10839,22 @@ _inverse_link_spelling(::Val{CloglogLink}, value) = _dotted_obj(:cexpexp, value)
 function _lower_slot_link(lhs, arg)
     _reject_legacy_inverse_link(lhs, arg)
     if arg isa Expr && arg.head === :call && length(arg.args) == 2 &&
-            haskey(_AUXILIARY_LINKS, arg.args[1])
-        return _AUXILIARY_LINKS[arg.args[1]], arg.args[2]
+            _symbol_haskey(_AUXILIARY_LINKS, arg.args[1])
+        return _AUXILIARY_LINKS[arg.args[1]::Symbol], arg.args[2]
     end
     # Any other value is the rate or mean itself, as its named twin is.
     return IdentityLink, arg
 end
 
 # The inverse links a response slot recognizes (`_dot2call_spine_arg`).
-_link_names(base) = base in (:Bernoulli, :Binomial) ? _BERNOULLI_LINKS :
+_link_names(base) = _symbol_in(base, (:Bernoulli, :Binomial)) ? _BERNOULLI_LINKS :
     _AUXILIARY_LINKS
 
 function _lower_bernoulli_link(lhs, arg)
     _reject_legacy_inverse_link(lhs, arg)
     if arg isa Expr && arg.head === :call && !isempty(arg.args) &&
-            haskey(_BERNOULLI_LINKS, arg.args[1])
-        fam, link = _BERNOULLI_LINKS[arg.args[1]]
+            _symbol_haskey(_BERNOULLI_LINKS, arg.args[1])
+        fam, link = _BERNOULLI_LINKS[arg.args[1]::Symbol]
         return fam, link, _lower_link_arg(lhs, arg, arg.args[1])
     end
     return BernoulliLogitFam, IdentityLink, arg
@@ -10858,8 +10863,8 @@ end
 function _lower_binomial_link(lhs, arg)
     _reject_legacy_inverse_link(lhs, arg)
     if arg isa Expr && arg.head === :call && !isempty(arg.args) &&
-            haskey(_BINOMIAL_LINKS, arg.args[1])
-        fam, link = _BINOMIAL_LINKS[arg.args[1]]
+            _symbol_haskey(_BINOMIAL_LINKS, arg.args[1])
+        fam, link = _BINOMIAL_LINKS[arg.args[1]::Symbol]
         return fam, link, _lower_link_arg(lhs, arg, arg.args[1])
     end
     return BinomialLogitFam, IdentityLink, arg
@@ -10872,7 +10877,7 @@ const _LEGACY_INVERSE_LINKS = Dict(
 
 function _reject_legacy_inverse_link(lhs, arg)
     arg isa Expr && arg.head === :call && !isempty(arg.args) || return nothing
-    replacement = get(_LEGACY_INVERSE_LINKS, arg.args[1], nothing)
+    replacement = _symbol_get(_LEGACY_INVERSE_LINKS, arg.args[1], nothing)
     replacement === nothing && return nothing
     inverse, reason = replacement
     _sfail("response $lhs: $reason; use `$inverse.(eta)`")
@@ -10974,11 +10979,11 @@ function _lower_argument_use(lhs, slot, value, ctx, predictors, pred_idx,
             predictors, pred_idx, coefuse)
         return ScalePredictorRef(pname, IdentityLink)
     end
-    if _is_dotted_call(value) && haskey(_AUXILIARY_LINKS, value.args[1]) &&
+    if _is_dotted_call(value) && _symbol_haskey(_AUXILIARY_LINKS, value.args[1]) &&
             length(value.args[2].args) == 1
         inner = only(value.args[2].args)
         if inner isa Symbol && _is_scale_predictor_def(inner, ctx, true)
-            link = _AUXILIARY_LINKS[value.args[1]]
+            link = _AUXILIARY_LINKS[value.args[1]::Symbol]
             pname = _lower_scale_predictor(lhs, inner, link, ctx,
                 predictors, pred_idx, coefuse)
             return ScalePredictorRef(pname, link)
@@ -11084,7 +11089,7 @@ function _is_factor_coefficient_alias(s::Symbol, ctx, seen::Set{Symbol})
     return _is_factor_coefficient_alias(ctx.detmap[s], ctx, seen)
 end
 _is_factor_coefficient_alias(ex::Expr, ctx, seen::Set{Symbol}) =
-    _is_factor_index_def(ex, ctx) && ex.args[1] in ctx.factor_decls
+    _is_factor_index_def(ex, ctx) && _symbol_in(ex.args[1], ctx.factor_decls)
 _is_factor_coefficient_alias(ex, ctx, seen::Set{Symbol}) = false
 
 # Intern the raw predictor once; each auxiliary reference carries its link.
@@ -11327,7 +11332,7 @@ function _latent_predictor!(lhs, col, pred_link, ctx, predictors, pred_idx;
         push!(seen, source)
         source = ctx.detmap[source]
     end
-    if source in ctx.plate_names
+    if _symbol_in(source, ctx.plate_names)
         union!(ctx.absorbed, seen)
         col = source
     end
@@ -11379,13 +11384,13 @@ function _scalar_location_reads(loc, ctx,
     _is_bound_value_call(loc) && return true
     loc.head === :ref && return false
     loc.head === :call && !isempty(loc.args) &&
-        loc.args[1] in _CONSTRUCT_VALUE_HEADS && return false
+        _symbol_in(loc.args[1], _CONSTRUCT_VALUE_HEADS) && return false
     args = loc.head === :call ? loc.args[2:end] :
         _is_dotted_call(loc) ? loc.args[2].args : loc.args
     # Reductions and module functions take whole column arguments. A
     # function's actual scalar/vector result is checked when evaluated.
     whole = allow_data || (loc.head === :call && !isempty(loc.args) &&
-        (loc.args[1] isa GlobalRef || loc.args[1] in REDUCTION_FNS))
+        (loc.args[1] isa GlobalRef || _symbol_in(loc.args[1], REDUCTION_FNS)))
     return all(a -> _scalar_location_reads(a, ctx, seen; allow_data = whole), args)
 end
 
@@ -11398,7 +11403,7 @@ end
 function _scalar_sum_location(loc::Expr, ctx,
         seen::Set{Symbol} = Set{Symbol}())
     return loc.head === :call && length(loc.args) >= 3 &&
-        loc.args[1] in (:+, :-, :.+, :.-) &&
+        _symbol_in(loc.args[1], (:+, :-, :.+, :.-)) &&
         _canon_shape(loc, ctx) in (:scalar, :vector) &&
         !_obs_axis(loc, ctx.data, ctx.detmap, ctx.detshape, Set{Symbol}(),
             ctx.shape_env)
@@ -11418,7 +11423,7 @@ end
 function _scalar_intercept_location(loc::Expr, ctx,
         seen::Set{Symbol} = Set{Symbol}())
     return loc.head === :call && length(loc.args) == 2 &&
-        loc.args[1] in (:+, :-, :.+, :.-) &&
+        _symbol_in(loc.args[1], (:+, :-, :.+, :.-)) &&
         _scalar_intercept_location(loc.args[2], ctx, seen)
 end
 _scalar_intercept_location(loc, ctx, seen::Set{Symbol} = Set{Symbol}()) = false
@@ -11435,7 +11440,7 @@ function _value_location!(lhs, loc, pred_link, ctx, predictors,
     # ordinary scalar definitions, rather than observation columns.
     source = loc
     seen = Set{Symbol}()
-    while loc ∉ ctx.value_defs && source isa Symbol &&
+    while !_symbol_in(loc, ctx.value_defs) && source isa Symbol &&
             haskey(ctx.detmap, source) && source ∉ seen
         push!(seen, source)
         ctx.detshape[source] = :scalar
@@ -11760,7 +11765,7 @@ function _param_offset_expr(ex, ctx, seen::Set{Symbol})
         _composed_data_only(l, ctx, Set{Symbol}())), _value_symbols(ex)) &&
         return (true, false)
     ex.head === :call && !isempty(ex.args) &&
-        ex.args[1] in _PARAM_OFFSET_OPS || return (false, false)
+        _symbol_in(ex.args[1], _PARAM_OFFSET_OPS) || return (false, false)
     reads = false
     for a in ex.args[2:end]
         ok, r = _param_offset_expr(a, ctx, seen)
@@ -11830,7 +11835,7 @@ function _reads_array_value(ex, ctx, seen::Set{Symbol} = Set{Symbol}();
     end
     ex isa Expr || return false
     ex.head === :ref && ex.args[1] isa Symbol &&
-        (ex.args[1] in ctx.sized_decls || _is_array_def(ex.args[1], ctx)) &&
+        (_symbol_in(ex.args[1], ctx.sized_decls) || _is_array_def(ex.args[1], ctx)) &&
         return true
     return any(a -> _reads_array_value(a, ctx, seen; follow), ex.args)
 end
@@ -11924,7 +11929,7 @@ function _composed_trigger(rhs, ctx)
     _is_plate_column_call(rhs) && return false
     # An admitted elementwise map over a subtree reaching a sub-predictor
     # (`resp = logistic.((log_dose .- dl) .* exp.(dls))`) is a composition.
-    _is_composed_map(rhs) && rhs.args[1] in _COMPOSED_UNARY &&
+    _is_composed_map(rhs) && _symbol_in(rhs.args[1], _COMPOSED_UNARY) &&
         return _composed_has_sub(rhs, ctx, true)
     # Any other elementwise map (`hypot.(s1, mu .* s2)`, `sqrt.(mu)`) or
     # dotted operator (`mu ./ s`, `mu .^ 2`) reading a sub-predictor whose
@@ -11977,7 +11982,7 @@ function _is_bare_sub_map(rhs, ctx)
         haskey(ctx.detmap, rhs) && ctx.detmap[rhs] !== rhs || return false
         return _is_bare_sub_map(ctx.detmap[rhs], ctx)
     end
-    _is_composed_map(rhs) && rhs.args[1] in _COMPOSED_UNARY || return false
+    _is_composed_map(rhs) && _symbol_in(rhs.args[1], _COMPOSED_UNARY) || return false
     # Multi-operand maps are not bare-sub link spellings; returning false
     # routes them to `_extract_composed_tree`, which fails closed with the
     # one-operand guidance instead of a raw `only` ArgumentError.
@@ -12003,8 +12008,8 @@ function _extract_composed_tree(pname, node, ctx, subs::Vector{Symbol},
         # A retained value is read by name, also through a pure alias
         # (a submodel returning another call's value).
         target = _alias_target(node, ctx)
-        if target in ctx.value_defs
-            target in datas || push!(datas, target)
+        if _symbol_in(target, ctx.value_defs)
+            _symbol_in(target, datas) || push!(datas, target)
             return target
         end
         # A name bound to a composition inlines its tree (the definition
@@ -12181,19 +12186,19 @@ function _is_composed_scalar_expr(node, ctx)
     node isa Number && return true
     node isa Expr || return false
     Meta.isexpr(node, :call) && !isempty(node.args) &&
-        node.args[1] in REDUCTION_FNS && return true
+        _symbol_in(node.args[1], REDUCTION_FNS) && return true
     _composed_has_sub(node, ctx, true) && return false
     _reads_column(node, ctx) && _canon_shape(node, ctx) !== :scalar &&
         return false
     _is_composed_map(node) && return false
     node.head === :call && !isempty(node.args) &&
-        node.args[1] in (:.*, :.+, :.-, :*) && return false
+        _symbol_in(node.args[1], (:.*, :.+, :.-, :*)) && return false
     return true
 end
 
 function _composed_scalar_leaf!(pname, node, ctx, scalars)
     _reject_unknown_calls("predictor $pname", node)
-    nm = get!(ctx.leaf_exprs, node) do
+    nm = get!(ctx.leaf_exprs, _untyped(node)) do
         k = length(ctx.leaf_exprs) + 1
         n = Symbol(:_rkppl_leaf_, k)
         while n in ctx.taken
@@ -12279,9 +12284,9 @@ function _analyze_predictor(pname, rhs, ctx, lhs; composed_sub::Bool = false)
     for (sign, core) in out
         term, use = _classify_summand(pname, core, sign, ctx)
         if term.kind === FactorTerm && use !== nothing &&
-                use[1] in ctx.ordinary_parameters && haskey(ctx.factor_axes, use[1]) &&
+                _symbol_in(use[1], ctx.ordinary_parameters) && _symbol_haskey(ctx.factor_axes, use[1]) &&
                 any(t -> t.kind === FactorTerm && _parameter_term(t) &&
-                    t.columns == term.columns && haskey(ctx.factor_axes, t.options.parameter) &&
+                    t.columns == term.columns && _symbol_haskey(ctx.factor_axes, t.options.parameter) &&
                     ctx.factor_axes[t.options.parameter] != ctx.factor_axes[use[1]],
                     terms)
             # LevelMaps describe one design block per predictor/column.
@@ -12292,22 +12297,22 @@ function _analyze_predictor(pname, rhs, ctx, lhs; composed_sub::Bool = false)
             name, addr, use_sign = use
             # Matrix uses claim every element addressee (one coefficient
             # per column, across matrix and affine terms alike).
-            addrs = addr in keys(ctx.matrices) ?
-                _matrix_element_addressees(ctx.matrices[addr]) : (addr,)
+            addrs = _symbol_in(addr, keys(ctx.matrices)) ?
+                _matrix_element_addressees(ctx.matrices[addr::Symbol]) : (addr,)
             # Ordinary parameters can share columns and have multiple readers.
             # Legacy construct-owned coefficients retain one-owner checks.
             any(u -> u[1] === name, uses) && _check_owned_coefficient(name, ctx,
                 "predictor $pname: coefficient $name is used twice")
             for a in addrs
-                haskey(addr_owner, a) && addr_owner[a] !== name &&
-                    !(name in ctx.ordinary_parameters ||
+                _symbol_haskey(addr_owner, a) && addr_owner[a::Symbol] !== name &&
+                    !(_symbol_in(name, ctx.ordinary_parameters) ||
                         addr_owner[a] in ctx.ordinary_parameters) && _sfail(
                     "predictor $pname: column $a has two coefficients " *
                     "$(addr_owner[a]) and $name — one coefficient per column")
                 addr_owner[a] = name
             end
             push!(uses, use)
-            if name in ctx.ordinary_parameters && term.kind in
+            if _symbol_in(name, ctx.ordinary_parameters) && term.kind in
                     (InterceptTerm, ContinuousTerm, FactorTerm,
                      MatrixTerm)
                 # Record the exact use here: an addressee lookup loses identity
@@ -12383,7 +12388,7 @@ end
 # The definition a pure alias chain (`z = q`, `q = v`) names.
 function _alias_target(node::Symbol, ctx)
     seen = Set{Symbol}()
-    while haskey(ctx.detmap, node) && ctx.detmap[node] isa Symbol && node ∉ seen
+    while _symbol_haskey(ctx.detmap, node) && ctx.detmap[node] isa Symbol && !_symbol_in(node, seen)
         push!(seen, node)
         node = ctx.detmap[node]
     end
@@ -12447,7 +12452,7 @@ function _computed_value_def(nm, ctx, canonmap, data)
 end
 
 _is_signed_alias(rhs) = Meta.isexpr(rhs, :call) && length(rhs.args) == 2 &&
-    rhs.args[1] in (:-, :.-, :+, :.+) &&
+    _symbol_in(rhs.args[1], (:-, :.-, :+, :.+)) &&
     (rhs.args[2] isa Symbol || _is_signed_alias(rhs.args[2]))
 
 function _collect_signed!(out, ex, sign::Int, pname)
@@ -12491,7 +12496,7 @@ function _classify_summand(pname, core, sign::Int, ctx)
     # always a stray).
     if core isa Expr && core.head === :call && length(core.args) == 3 &&
             core.args[1] === :* && core.args[2] isa Symbol &&
-            core.args[2] in keys(ctx.matrices)
+            _symbol_in(core.args[2], keys(ctx.matrices))
         return _classify_matmul(pname, core, sign, ctx)
     end
     hit = _find_matrix_use(core, keys(ctx.matrices))
@@ -12507,9 +12512,9 @@ function _classify_summand(pname, core, sign::Int, ctx)
     end
     head = core.head
     if head === :ref && length(core.args) == 2 &&
-            (core.args[1] isa Expr || core.args[1] in ctx.data ||
-                haskey(ctx.detmap, core.args[1]) ||
-                core.args[1] in ctx.dirichlet_names) &&
+            (core.args[1] isa Expr || _symbol_in(core.args[1], ctx.data) ||
+                _symbol_haskey(ctx.detmap, core.args[1]) ||
+                _symbol_in(core.args[1], ctx.dirichlet_names)) &&
             _canon_shape(core.args[2], ctx) === :vector
         # A gather of a value (`cum[c]`) is an observation column, exactly
         # as its named form `m = cum[c]`; a levels coefficient indexed by
@@ -12566,7 +12571,7 @@ _scalar_summand_error(pname, core) = _sfail(
 # column.
 function _classify_matmul(pname, core::Expr, sign::Int, ctx)
     X, r = core.args[2], core.args[3]
-    m = ctx.matrices[X]
+    m = ctx.matrices[X::Symbol]
     K = length(m.columns)
     need = "`$X * $r` needs a bare $K-element coefficient vector " *
         "(`mu = $X * b` with `b[axes($X, 2)] .~ ...`)"
@@ -12747,9 +12752,9 @@ end
 function _anonymous_array_broadcast(ex, ctx)
     ex isa Expr && ex.head === :call && !isempty(ex.args) || return false
     op, n = ex.args[1], length(ex.args) - 1
-    ((op in (:.*, :.+) && n >= 1) ||
+    ((_symbol_in(op, (:.*, :.+)) && n >= 1) ||
      (op === :.- && n in (1, 2)) ||
-     (op in (:./, :.^) && n == 2)) || return false
+     (_symbol_in(op, (:./, :.^)) && n == 2)) || return false
     return all(ex.args[2:end]) do arg
         arg isa Number || (arg isa Symbol && _is_composed_scalar(arg, ctx)) ||
             _anonymous_array_broadcast(arg, ctx)
@@ -12803,7 +12808,7 @@ function _whole_value_terms(terms, ctx)
     length(terms) == 1 || return false
     term = only(terms)
     term.kind === ComposedTerm && return term.options.tree isa Symbol &&
-        term.options.tree in values(ctx.leaf_exprs)
+        any(v -> v === term.options.tree, values(ctx.leaf_exprs))
     term.kind === OffsetTerm || return false
     columns = term.columns
     length(columns) == 1 || return false
@@ -12925,7 +12930,7 @@ function _summand_kind(_, _)
 end
 
 function _classify_ref(pname, core::Expr, sign::Int, ctx)
-    if core.args[1] in ctx.prior_names && core.args[1] ∉ ctx.sized_decls
+    if _symbol_in(core.args[1], ctx.prior_names) && !_symbol_in(core.args[1], ctx.sized_decls)
         # Base owns scalar indexing too: index 1 returns the value; other
         # integer or vector indices keep their ordinary Julia failures.
         # Out of index syntax, `end` / `begin` take Julia's lowering.
@@ -12938,9 +12943,9 @@ function _classify_ref(pname, core::Expr, sign::Int, ctx)
     # `Ordered` vector) or of an array-valued definition (`b[g, 1]`,
     # `b = z * (sd .* L)'`) are values, not factor coefficients: scalar
     # values by position, per-observation columns when gathered.
-    (core.args[1] in ctx.value_arrays ||
-        core.args[1] in ctx.dirichlet_names ||
-        core.args[1] in ctx.ordered_names ||
+    (_symbol_in(core.args[1], ctx.value_arrays) ||
+        _symbol_in(core.args[1], ctx.dirichlet_names) ||
+        _symbol_in(core.args[1], ctx.ordered_names) ||
         _is_array_def(core.args[1], ctx) ||
         _is_model_value_def(core.args[1], ctx)) &&
         return _extract_summand(pname, core, sign, ctx)
@@ -12950,7 +12955,7 @@ function _classify_ref(pname, core::Expr, sign::Int, ctx)
     # An endpoint (`s[end]`) is one literal position: a value, as in Julia.
     _is_endpoint_position(idx) &&
         return _extract_summand(pname, core, sign, ctx)
-    if haskey(ctx.factor_axes, base) &&
+    if _symbol_haskey(ctx.factor_axes, base) &&
             idx !== ctx.factor_axes[base][1]
         return _extract_summand(pname, core, sign, ctx)
     end
@@ -13121,7 +13126,7 @@ end
 function _lower_matrix_priors(pred, t, coefuse, stated, matrices,
         hyper_names::Set{Symbol}, ctx)
     X = t.options.matrix
-    m = get(matrices, X, nothing)
+    m = _symbol_get(matrices, X, nothing)
     m === nothing && _sfail("internal: matrix term over unknown matrix $X")
     use = _find_use(coefuse, pred.name, X)
     use === nothing && _sfail("internal: no coefficient use for " *
@@ -13155,12 +13160,12 @@ end
 function _coefficient_matrix_prior(name, rhs, pname, K,
         hyper_names::Set{Symbol})
     rhs isa Expr && rhs.head === :. && length(rhs.args) == 2 &&
-        rhs.args[1] isa Symbol && haskey(_COEF_FAMILIES, rhs.args[1]) &&
+        rhs.args[1] isa Symbol && _symbol_haskey(_COEF_FAMILIES, rhs.args[1]) &&
         rhs.args[2] isa Expr && rhs.args[2].head === :tuple || _sfail(
             "coefficient $name of predictor $pname needs a broadcast " *
             "prior (one of $_COEF_FAMILY_MSG, dotted), got $(repr(rhs))")
     head = rhs.args[1]
-    fam = _COEF_FAMILIES[head]
+    fam = _COEF_FAMILIES[head::Symbol]
     args = rhs.args[2].args
     if fam === :flat
         isempty(args) || _sfail("coefficient $name of predictor $pname: " *
@@ -13230,12 +13235,12 @@ end
 function _coefficient_broadcast_prior(name, rhs, pname, col,
         hyper_names::Set{Symbol})
     rhs isa Expr && rhs.head === :. && length(rhs.args) == 2 &&
-        rhs.args[1] isa Symbol && haskey(_COEF_FAMILIES, rhs.args[1]) &&
+        rhs.args[1] isa Symbol && _symbol_haskey(_COEF_FAMILIES, rhs.args[1]) &&
         rhs.args[2] isa Expr && rhs.args[2].head === :tuple || _sfail(
             "coefficient $name of predictor $pname needs a broadcast " *
             "prior (one of $_COEF_FAMILY_MSG, dotted), got $(repr(rhs))")
     head = rhs.args[1]
-    fam = _COEF_FAMILIES[head]
+    fam = _COEF_FAMILIES[head::Symbol]
     args = rhs.args[2].args
     if fam === :flat
         isempty(args) || _sfail("coefficient $name of predictor $pname: " *
@@ -13318,11 +13323,11 @@ const _COEF_SHAPES = Dict{Symbol,NTuple{4,Int}}(
 # conventional `(0.0, 1.0, NaN)`, ignored downstream.
 function _coefficient_prior(name, rhs, pname, addr)
     rhs isa Expr && rhs.head === :call && !isempty(rhs.args) &&
-        rhs.args[1] isa Symbol && haskey(_COEF_FAMILIES, rhs.args[1]) ||
+        rhs.args[1] isa Symbol && _symbol_haskey(_COEF_FAMILIES, rhs.args[1]) ||
         _sfail("coefficient $name of predictor $pname needs a " *
                "scalar prior (one of $_COEF_FAMILY_MSG), got $(repr(rhs))")
     head = rhs.args[1]
-    fam = _COEF_FAMILIES[head]
+    fam = _COEF_FAMILIES[head::Symbol]
     args = _plain_args(rhs, "coefficient prior")
     if fam === :flat
         isempty(args) || _sfail("coefficient $name of predictor $pname: " *
@@ -13354,7 +13359,7 @@ function _signed_prior(fam, loc, scale, sign::Int, ctx)
     fam === :uniform && return -scale, -loc
     fam === :flat && return loc, scale
     loc isa Real && return -loc, scale
-    nm = get!(ctx.negated, loc) do
+    nm = get!(ctx.negated, loc::Symbol) do
         n = Symbol(:_rkppl_neg_, loc)
         k = 1
         while n in ctx.taken
@@ -13401,7 +13406,7 @@ const _FOLD_FNS = (:+, :-, :*, :/, :^, :sqrt, :log, :log10, :log1p, :exp,
 function _fold_literal(a)
     a isa Real && return Float64(a)
     a isa Expr && a.head === :call && !isempty(a.args) &&
-        a.args[1] in _FOLD_FNS || return nothing
+        _symbol_in(a.args[1], _FOLD_FNS) || return nothing
     vals = Float64[]
     for x in a.args[2:end]
         v = _fold_literal(x)
@@ -13568,14 +13573,14 @@ function _hoist_prior_args!(sample::Vector{SampleStmt}, det, data::Set{Symbol},
             inner = hoist_call(lhs, rhs.args[2]; scalar_only)
             return Expr(:call, :Ordered, inner, rhs.args[3])
         end
-        if rhs.args[1] in (:truncated, :restricted) && length(rhs.args) == 4
+        if _symbol_in(rhs.args[1], (:truncated, :restricted)) && length(rhs.args) == 4
             inner = hoist_call(lhs, rhs.args[2]; scalar_only)
             bounds = hoist_args(lhs, rhs.args[3:end]; scalar_only,
                 role = (i, n) -> (:lower, :upper)[i])
             inner === rhs.args[2] && bounds == rhs.args[3:end] && return rhs
             return Expr(:call, rhs.args[1], inner, bounds...)
         end
-        rhs.args[1] in _HOIST_FAMILIES || return rhs
+        _symbol_in(rhs.args[1], _HOIST_FAMILIES) || return rhs
         args = rhs.args[2:end]
         new = hoist_args(lhs, args; scalar_only, role = family_role(rhs.args[1]))
         new === args && return rhs
@@ -13595,7 +13600,7 @@ function _hoist_prior_args!(sample::Vector{SampleStmt}, det, data::Set{Symbol},
             factor || s.levels !== nothing || s.matrix !== nothing || continue
             rhs isa Expr && rhs.head === :. && length(rhs.args) == 2 &&
                 rhs.args[2] isa Expr && rhs.args[2].head === :tuple &&
-                rhs.args[1] in _HOIST_FAMILIES || continue
+                _symbol_in(rhs.args[1], _HOIST_FAMILIES) || continue
             args = rhs.args[2].args
             new = hoist_args(s.lhs, args; scalar_only = !factor,
                 role = family_role(rhs.args[1]))
@@ -13884,16 +13889,14 @@ end
 # vector (`b[1:K] ~ MvNormal(...)`, `b[1:K] ~ MvTDist(...)`,
 # `phi[1:N] ~ ICAR(node1, node2)`); a simplex and an ordered vector keep their
 # unsized declarations (`phi ~ Dirichlet(alpha)`, `c ~ Ordered(Normal(0, 1), K)`).
-_mv_vector_head(rhs) = _mv_head(rhs) in
-    (:MvNormalCholesky, :MvNormal, :MvTDistCholesky, :MvTDist, :ICAR)
+_mv_vector_head(rhs) = _symbol_in(_mv_head(rhs), (:MvNormalCholesky, :MvNormal, :MvTDistCholesky, :MvTDist, :ICAR))
 
 # The joint vector laws a density factor on a vector definition may state
 # (`d ~ MvNormal(m, S)`); an ICAR field is a declaration only.
-_mv_joint_head(rhs) = _mv_head(rhs) in
-    (:MvNormal, :MvNormalCholesky, :MvTDist, :MvTDistCholesky)
+_mv_joint_head(rhs) = _symbol_in(_mv_head(rhs), (:MvNormal, :MvNormalCholesky, :MvTDist, :MvTDistCholesky))
 
 _is_slice_iterator(a) = a isa Expr && a.head === :call &&
-    length(a.args) == 2 && a.args[1] in (:eachrow, :eachcol)
+    length(a.args) == 2 && _symbol_in(a.args[1], (:eachrow, :eachcol))
 _is_ref_call(a) = a isa Expr && a.head === :call && length(a.args) == 2 &&
     a.args[1] === :Ref
 
@@ -14156,7 +14159,7 @@ function _dotted_spelling(rhs)
     parts === nothing && return rhs
     f = parts.head
     _builtin_rhs_head(f) && f ∉ _VECTOR_PARAMETER_FAMILIES || return rhs
-    args = Any[i == 1 && f in _DISTRIBUTION_WRAPPERS ? _dotted_spelling(a) : a
+    args = Any[i == 1 && _symbol_in(f, _DISTRIBUTION_WRAPPERS) ? _dotted_spelling(a) : a
         for (i, a) in enumerate(parts.args)]
     return Expr(:., f, Expr(:tuple, args...))
 end
@@ -14178,8 +14181,8 @@ function _one_distribution_call(what, call::Expr, whole, ctx; named::Bool,
         if Meta.isexpr(a, :parameters)
             keywords = Any[]
             for kw in a.args
-                if f in (:truncated, :censored) && Meta.isexpr(kw, :kw, 2) &&
-                        kw.args[1] in (:lower, :upper)
+                if _symbol_in(f, (:truncated, :censored)) && Meta.isexpr(kw, :kw, 2) &&
+                        _symbol_in(kw.args[1], (:lower, :upper))
                     key, value = kw.args
                     checked = _one_distribution_bound_keyword(what, call,
                         value, key, whole, ctx; named)
@@ -14192,10 +14195,10 @@ function _one_distribution_call(what, call::Expr, whole, ctx; named::Bool,
             continue
         end
         position += 1
-        if position == 1 && f in _VECTOR_PARAMETER_FAMILIES
+        if position == 1 && _symbol_in(f, _VECTOR_PARAMETER_FAMILIES)
             # `Categorical(w)` is one law over its own probability vector.
             push!(out, a)
-        elseif position == 1 && f in _DISTRIBUTION_WRAPPERS
+        elseif position == 1 && _symbol_in(f, _DISTRIBUTION_WRAPPERS)
             parts = _constructor_parts(a)
             if parts !== nothing && parts.dotted
                 inner = _scalar_constructor_call(a)
@@ -14204,7 +14207,7 @@ function _one_distribution_call(what, call::Expr, whole, ctx; named::Bool,
                 # this boundary, including at later data bindings, before
                 # using the scalar call form. Whole-vector laws keep their
                 # existing paths and are not scalar constructors.
-                parts.head ∉ _VECTOR_PARAMETER_FAMILIES &&
+                !_symbol_in(parts.head, _VECTOR_PARAMETER_FAMILIES) &&
                     (_is_array_prior_object(inner) ||
                      (ctx === nothing ? _scalar_sampling_constructor(inner) :
                       _is_one_distribution_response(inner, ctx))) ||
@@ -14251,7 +14254,7 @@ end
 # authored for Julia or the existing family grammar to handle.
 function _positional_bound_keywords(rhs)
     Meta.isexpr(rhs, :call) && !isempty(rhs.args) &&
-        rhs.args[1] in (:truncated, :censored) || return rhs
+        _symbol_in(rhs.args[1], (:truncated, :censored)) || return rhs
     params = filter(a -> Meta.isexpr(a, :parameters), rhs.args[2:end])
     length(params) == 1 || return rhs
     positional = filter(a -> !Meta.isexpr(a, :parameters), rhs.args[2:end])
@@ -14424,7 +14427,7 @@ function _scalar_prior_call(lhs, rhs, ctx)
 end
 
 _is_array_prior_object(a) = (parts = _constructor_parts(a)) !== nothing &&
-    (parts.head in _SCALAR_PRIOR_HEADS || parts.head in (:truncated, :restricted))
+    (_symbol_in(parts.head, _SCALAR_PRIOR_HEADS) || _symbol_in(parts.head, (:truncated, :restricted)))
 
 # The prior of a declared array in call form, each constructor of its spine
 # read as written: `Fam.(args...)` broadcasts the constructor, so its
@@ -14458,9 +14461,9 @@ function _hold_array_args(lhs, call::Expr, held::Dict{Symbol,Any})
     out = Any[call.args[1]]
     for a in call.args[2:end]
         if a isa Expr && a.head === :call && !isempty(a.args) &&
-                a.args[1] in _SCALAR_PRIOR_HEADS
+                _symbol_in(a.args[1], _SCALAR_PRIOR_HEADS)
             push!(out, _hold_array_args(lhs, a, held))
-        elseif call.args[1] in (:truncated, :restricted)
+        elseif _symbol_in(call.args[1], (:truncated, :restricted))
             push!(out, a)  # support bounds keep the shared scalar grammar
         elseif a isa Expr && a.head !== :parameters
             ph = Symbol("#arrayarg#", length(held) + 1)
@@ -14523,7 +14526,7 @@ function _threshold_size(lhs::Symbol, n, response::Union{Nothing,Symbol})
     n isa Base.BitInteger && n >= 0 && return Int(n)
     # Retain the historical inferred representation for the exact linked
     # default; bind resolves it from DataAPI levels, including unused levels.
-    response !== nothing && _levels_count(n) == (response, 1) && return nothing
+    response !== nothing && _levels_count(n) === (response, 1) && return nothing
     n isa Union{Symbol,Expr} && return n
     _sfail("vector $lhs length must be a nonnegative integer, a bound name or a data-only expression, got $(repr(n))")
 end
@@ -14638,22 +14641,22 @@ function _parse_prior(lhs, rhs, who, arg, bound, unknown)
     fam === :Flat && return _lower_flat(lhs, rhs, who)
     fam === :flat && _sfail("$who: use `Flat()` (Turing-style " *
                             "improper uniform), not Stan-style `flat()`")
-    fam in (:truncated, :restricted) &&
+    _symbol_in(fam, (:truncated, :restricted)) &&
         return _lower_bounded_param(lhs, rhs, who, arg, bound, unknown, fam)
-    fam in (:HalfNormal, :HalfCauchy) &&
+    _symbol_in(fam, (:HalfNormal, :HalfCauchy)) &&
         return _lower_half_param(lhs, rhs, fam, who, arg)
     fam === :positive && _sfail("$who: write `HalfNormal(s)` " *
                                 "or `truncated(Normal(0, s), 0, Inf)`")
-    fam in (:weighted, :censored, :interval_censored) &&
+    _symbol_in(fam, (:weighted, :censored, :interval_censored)) &&
         _sfail("`$fam` applies to responses only ($who)")
     fam === :ICAR && _sfail("$who: an `ICAR` field has one value per " *
         "node; declare the nodes, `phi[1:N] ~ ICAR(node1, node2)`")
-    fam in (:normal, :cauchy, :exponential, :gamma, :lognormal, :beta,
+    _symbol_in(fam, (:normal, :cauchy, :exponential, :gamma, :lognormal, :beta,
         :inverse_gamma, :student_t, :laplace, :logistic, :uniform,
-        :halfnormal, :halfcauchy) &&
+        :halfnormal, :halfcauchy)) &&
         _sfail("$who: use Distributions.jl constructors " *
                "(`Normal`, not `normal`)")
-    haskey(_PARAM_FAMILIES, fam) || unknown(fam)
+    _symbol_haskey(_PARAM_FAMILIES, fam) || unknown(fam)
     any(a -> a isa Expr && a.head === :parameters, rhs.args[2:end]) &&
         _sfail("$who: `$fam` does not take support keywords; " *
             "use `truncated($fam(args...), lo, hi)`, `HalfNormal(s)`, " *
@@ -14661,7 +14664,7 @@ function _parse_prior(lhs, rhs, who, arg, bound, unknown)
     args = _distribution_args(fam, _plain_args(rhs, "`$fam`"))
     vals = [arg(a) for a in args]
     argkeys = ntuple(i -> Symbol(:arg, i), length(vals))
-    return SampledParameter(lhs, _PARAM_FAMILIES[fam],
+    return SampledParameter(lhs, _PARAM_FAMILIES[fam::Symbol],
         NamedTuple{argkeys}(Tuple(vals)), nothing, lhs)
 end
 

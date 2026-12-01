@@ -156,10 +156,10 @@ end
 _observed_scan_setups(block) = [s for s in block.args
     if !(s isa LineNumberNode) && !Meta.isexpr(s, :for)]
 
-_observed_scan_lhs(s) = Meta.isexpr(s, :call, 3) && s.args[1] in (:~, :.~) ? s.args[2] :
+_observed_scan_lhs(s) = Meta.isexpr(s, :call, 3) && _symbol_in(s.args[1], (:~, :.~)) ? s.args[2] :
     Meta.isexpr(s, :(=), 2) ? s.args[1] : nothing
 
-_observed_scan_sample(s) = Meta.isexpr(s, :call, 3) && s.args[1] in (:~, :.~)
+_observed_scan_sample(s) = Meta.isexpr(s, :call, 3) && _symbol_in(s.args[1], (:~, :.~))
 
 # Every statement writing an observed carried array is a `~` statement: an
 # assignment would replace an observed value.
@@ -182,10 +182,10 @@ function _observed_scan_rewrite(block, observed, lps, value, translate, hi)
         lhs = _observed_scan_lhs(s)
         if _observed_scan_sample(s) && Meta.isexpr(lhs, :ref, 2)
             a = _observed_scan_target(lhs)
-            if a !== nothing && a in observed
+            if a !== nothing && _symbol_in(a, observed)
                 idx = lhs.args[2]
                 x = value(a, idx)
-                return Expr(:(=), Expr(:ref, lps[a], idx),
+                return Expr(:(=), Expr(:ref, lps[a::Symbol], idx),
                     _observed_scan_density(s.args[3], x,
                         "observation `$(repr(lhs))`", translate))
             end
@@ -215,8 +215,8 @@ _observed_scan_target(lhs) = lhs.args[1] isa Symbol ? lhs.args[1] : nothing
 # Replace reads `a[idx]` of observed arrays by `source(a)[idx]`.
 _observed_scan_reads(ex, sources) = ex isa Expr ?
     (Meta.isexpr(ex, :ref) && length(ex.args) >= 2 && ex.args[1] isa Symbol &&
-        haskey(sources, ex.args[1]) ?
-        Expr(:ref, sources[ex.args[1]], (_observed_scan_reads(a, sources) for a in ex.args[2:end])...) :
+        _symbol_haskey(sources, ex.args[1]) ?
+        Expr(:ref, sources[ex.args[1]::Symbol], (_observed_scan_reads(a, sources) for a in ex.args[2:end])...) :
         Expr(ex.head, (_observed_scan_reads(a, sources) for a in ex.args)...)) : ex
 
 _observed_scan_statement(lhs, lp) = Expr(:call, :.~, lhs,
@@ -384,7 +384,7 @@ function _observed_scan_statements(arg::Expr, data, defined, taken)
     if plates === nothing
         translate(ex) = _observed_scan_reads(ex, values)
         rewritten = _observed_scan_rewrite(block, Set(observed), lps,
-            (a, idx) -> Expr(:ref, values[a], idx), translate, hi === spec.hi ? nothing : hi)
+            (a, idx) -> Expr(:ref, values[a::Symbol], idx), translate, hi === spec.hi ? nothing : hi)
         push!(out, Expr(:macrocall, arg.args[1:end-1]..., rewritten))
         append!(out, (_observed_scan_statement(a, lps[a]) for a in observed))
     else
@@ -405,7 +405,7 @@ function _observed_cell_scan(c, ivar, data, taken)
         lhs = _observed_scan_lhs(s)
         Meta.isexpr(lhs, :ref, 2) && Meta.isexpr(lhs.args[1], :ref, 2) &&
             lhs.args[1].args[1] isa Symbol && lhs.args[1].args[2] === ivar &&
-            !(lhs.args[1].args[1] in names) && push!(names, lhs.args[1].args[1])
+            !(_symbol_in(lhs.args[1].args[1], names)) && push!(names, lhs.args[1].args[1])
     end
     isempty(names) && return nothing
     fresh(base) = _cell_scan_fresh!(taken, base)

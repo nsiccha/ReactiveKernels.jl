@@ -7,7 +7,9 @@ using ReactiveKernelsPPL, Test
 # `downstream-workl-75f8cba4`: JSON 1.x's `lastindex` and `foreach` on its
 # lazy values and StructUtils' `hasproperty` invalidated 3,882 RK/RKPPL
 # instances, about 30 s per process; LibGit2's `IteratorSize` for its
-# `GitBranchIter`, loaded with Pkg or Enzyme, about 12,000). A fresh child
+# `GitBranchIter`, loaded with Pkg or Enzyme, about 12,000; snag
+# `construction-inv-d4b01a5e`: NLopt's `==` between its `Result` and a
+# Symbol, about 17 s of a cold RK build in Bruno's environment). A fresh child
 # loads both images, builds a model the workload does not build, defines
 # methods of those shapes on its own types, and counts the RK/RKPPL instances
 # they invalidate.
@@ -39,19 +41,26 @@ using ReactiveKernelsPPL, Test
             struct Selector end
             struct FakeIter end
             Base.iterate(::FakeIter, s = 1) = s > 2 ? nothing : (s, s + 1)
+            struct Status end
         end)
         counts = (
             lastindex = invalidated(:(Base.lastindex(::LazyVec) = 0)),
             foreach = invalidated(:(Base.foreach(f, ::LazyVal) = nothing)),
             hasproperty = invalidated(:(Base.hasproperty(::Selector, ::Symbol) = false)),
             iteratorsize = invalidated(:(Base.IteratorSize(::Type{FakeIter}) = Base.SizeUnknown())),
+            # NLopt's `Result` compares with a Symbol in both orders.
+            eq_symbol = invalidated(:(Base.:(==)(::Status, ::Symbol) = false)) +
+                invalidated(:(Base.:(==)(::Symbol, ::Status) = false)),
+            isequal_symbol = invalidated(:(Base.isequal(::Status, ::Symbol) = false)) +
+                invalidated(:(Base.isequal(::Symbol, ::Status) = false)),
         )
         print(counts.lastindex, " ", counts.foreach, " ", counts.hasproperty, " ",
-              counts.iteratorsize)
+              counts.iteratorsize, " ", counts.eq_symbol, " ", counts.isequal_symbol)
         """
     out = read(`$(Base.julia_cmd()) --startup-file=no
                --project=$(Base.active_project()) -e $fixture`, String)
-    lastindex_n, foreach_n, hasproperty_n, iteratorsize_n = parse.(Int, split(out))
+    lastindex_n, foreach_n, hasproperty_n, iteratorsize_n, eq_symbol_n, isequal_symbol_n =
+        parse.(Int, split(out))
     # Measured in session on RK main 9eb56917 (Julia 1.13.1): JSON's own
     # methods invalidated 1,906 (`lastindex`), 651 (`foreach`) and 1,325
     # (`hasproperty`) RK/RKPPL instances.
@@ -61,9 +70,16 @@ using ReactiveKernelsPPL, Test
     # Measured in session after RK's construction workload and two Wren ports
     # on RK 5a2342956: 11,816 (`IteratorSize(::Type{FakeIter})`).
     @test iteratorsize_n == 0
+    # Measured on RK main 4db7f960f (Julia 1.10.12), each method alone in a
+    # fresh process: `==(::Status, ::Symbol)` invalidated 5,707 RK/RKPPL
+    # instances, `==(::Symbol, ::Status)` 6,233 and `isequal(::Symbol, ::Status)`
+    # 6,230, through Symbol-keyed lookups of untyped keys (snag
+    # construction-inv-d4b01a5e: NLopt's `Result`, loaded with NLMEEstimation).
+    @test eq_symbol_n == 0
+    @test isequal_symbol_n == 0
 end
 
-# The same methods defined BEFORE the images load (JSON, Pkg or Enzyme
+# The same methods defined BEFORE the images load (JSON, Pkg, Enzyme or NLopt
 # imported first) reach construction another way: an image edge to a Base
 # function whose matching methods changed fails verification when the image
 # loads, and everything compiled on it is compiled again. Loading JSON first
@@ -89,6 +105,7 @@ end
             struct FakeIter end
             Base.iterate(::FakeIter, s = 1) = s > 2 ? nothing : (s, s + 1)
             struct Walker end
+            struct Status end
             """
         methods_like_json = raw"""
             Base.lastindex(::LazyVec) = 0
@@ -96,6 +113,10 @@ end
             Base.hasproperty(::Selector, ::Symbol) = false
             Base.IteratorSize(::Type{FakeIter}) = Base.SizeUnknown()
             Base.sort!(w::Walker; kws...) = w
+            Base.:(==)(::Status, ::Symbol) = false
+            Base.:(==)(::Symbol, ::Status) = false
+            Base.isequal(::Status, ::Symbol) = false
+            Base.isequal(::Symbol, ::Status) = false
             """
         load = raw"""
             R = Base.Compiler.ReinferUtils

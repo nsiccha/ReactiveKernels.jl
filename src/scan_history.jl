@@ -100,7 +100,7 @@ end
 function _history_window_sum(ex, states, loopvar, depth)
     Meta.isexpr(ex, :call, 2) || return nothing
     slice = ex.args[2]
-    (Meta.isexpr(slice, :ref, 2) && slice.args[1] in states) || return nothing
+    (Meta.isexpr(slice, :ref, 2) && _symbol_in(slice.args[1], states)) || return nothing
     range = slice.args[2]
     _history_is_slice(range) || return nothing
     env = Dict{Symbol,Any}()
@@ -144,7 +144,7 @@ function _history_foreach_read(f, ex, states, loopvar, env = Dict{Symbol,Any}())
             return nothing
         end
     end
-    if ex.head === :ref && length(ex.args) == 2 && ex.args[1] in states
+    if ex.head === :ref && length(ex.args) == 2 && _symbol_in(ex.args[1], states)
         f(ex.args[1], ex.args[2], env)
         _history_foreach_read(f, ex.args[2], states, loopvar, env)
         return nothing
@@ -252,13 +252,13 @@ function _history_fold_closure(statements, reads, output, completed)
         push!(exec, i)
         r = reads[i]
         for l in r.locals
-            haskey(writer, l) && push!(work, writer[l])
+            _symbol_haskey(writer, l) && push!(work, writer[l::Symbol])
         end
         for a in union(r.current::Set{Symbol}, r.lagged::Set{Symbol})
             a in completed || push!(work, writer[a])
         end
         for a in r.history
-            a in completed && continue
+            _symbol_in(a, completed) && continue
             a === output || return nothing
             push!(work, writer[a])
         end

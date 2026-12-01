@@ -7,7 +7,7 @@ function _metadata_callable(callee, mod::Module, shadowed)
         getglobal(callee.mod, callee.name) : nothing
     callee isa Symbol && callee in shadowed && return nothing
     if Meta.isexpr(callee, :., 2) && callee.args[1] isa Symbol
-        callee.args[1] in shadowed && return nothing
+        _symbol_in(callee.args[1], shadowed) && return nothing
     end
     return _kernel_resolve_binding(mod, callee)
 end

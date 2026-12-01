@@ -511,7 +511,7 @@ Base.@nospecializeinfer function _kernel_inline_call_inputs(ins, source,
                                                           @nospecialize(signature = nothing))
     signature isa _KernelEndpointCallSignature && return Tuple(ins)
     source isa Expr && source.head === :call || return Tuple(ins)
-    available = Dict(value.name => value for value in ins)
+    available = Dict{Symbol,Any}(value.name => value for value in ins)
     args = source.args[2:end]
     all(arg -> arg isa Symbol && haskey(available, arg), args) || return Tuple(ins)
     Tuple(available[arg] for arg in args)
@@ -970,7 +970,7 @@ function _kernel_explicit_locals!(names::Set{Symbol}, ex)
         _kernel_function_name!(names, ex.args[1])
         return names
     elseif ex.head === :(=) && ex.args[1] isa Expr &&
-           ex.args[1].head in (:call, :where)
+           _symbol_in(ex.args[1].head, (:call, :where))
         _kernel_function_name!(names, ex.args[1])
         return names
     elseif ex.head in (:local, :global)
@@ -1199,7 +1199,7 @@ function _kernel_free_ports_flow!(out::Vector{Symbol}, seen::Set{Symbol}, ex,
             _kernel_free_ports_flow!(out, seen, ex.args[2], known, assigned, hidden)
         end
     elseif ex.head === :(=) && ex.args[1] isa Expr &&
-           ex.args[1].head in (:call, :where)
+           _symbol_in(ex.args[1].head, (:call, :where))
         _kernel_validate_function_signature!(
             ex.args[1], known, assigned, hidden,
         )
@@ -1408,7 +1408,7 @@ function _kernel_hygienic_catches(ex, known::Set{Symbol})
     ex.head === :quote && return ex
     if ex.head === :try
         args = Any[_kernel_hygienic_catches(arg, known) for arg in ex.args]
-        if length(args) >= 3 && args[2] isa Symbol && args[2] in known &&
+        if length(args) >= 3 && args[2] isa Symbol && _symbol_in(args[2], known) &&
            args[3] !== false
             original = args[2]
             fresh = _kernel_gensym(original)
@@ -1436,9 +1436,9 @@ function _kernel_recipe(ex)
             throw(ArgumentError(
                 "@recipe metadata must use name=value entries before the assignment"))
         name = arg.args[1]
-        name in (:cost, :cse_key, :effectful) || throw(ArgumentError(
+        _symbol_in(name, (:cost, :cse_key, :effectful)) || throw(ArgumentError(
             "unknown @recipe option :$name; expected cost, cse_key, or effectful"))
-        haskey(metadata, name) && throw(ArgumentError("duplicate @recipe option :$name"))
+        _symbol_haskey(metadata, name) && throw(ArgumentError("duplicate @recipe option :$name"))
         metadata[name] = arg.args[2]
     end
     assignment, metadata
@@ -1568,8 +1568,8 @@ end
 # recipe hoisted out of it would run with a different count or read the
 # names unbound (snag `rk-endpoint-call-d125dbaf`).
 function _kernel_straight_child(ex, i)
-    ex.head in (:if, :elseif) && return i == 1
-    ex.head in (:(&&), :(||)) && return i == 1
+    _symbol_in(ex.head, (:if, :elseif)) && return i == 1
+    _symbol_in(ex.head, (:(&&), :(||))) && return i == 1
     return !_kernel_is_scope_expr(ex)
 end
 
@@ -1781,7 +1781,7 @@ function _kernel_inline_endpoint_call(endpoint::KernelSpec, endpoint_name,
     have_names = Tuple(endpoint.have_names)
     have_source = Dict{ValueId,Any}()
     for v in p.have
-        position = findfirst(==(v.name), have_names)
+        position = findfirst(n -> n === v.name, have_names)
         position === nothing && _kernel_inline_reject(
             endpoint_name, context,
             "plan input :$(v.name) is not a caller boundary port")
@@ -2107,7 +2107,7 @@ Base.@nospecializeinfer function _kernel_cached_object_extract!(cache, @nospecia
         Dict{Any,KernelSpec}()
     end
     # Do not capture the object's complete template type in a cache closure.
-    key = (:extract, have, want)
+    key = _untyped((:extract, have, want))
     haskey(views, key) && return views[key]
     views[key] = extract(object; have, want)
 end
@@ -2116,7 +2116,7 @@ Base.@nospecializeinfer function _kernel_cached_object_full!(cache, @nospecializ
     views = get!(cache, object) do
         Dict{Any,KernelSpec}()
     end
-    key = (:full,)
+    key = _untyped((:full,))
     haskey(views, key) && return views[key]
     views[key] = _kernel_object_full_spec(object)
 end
@@ -2143,7 +2143,7 @@ end
 function _kernel_constructed_endpoint(ex::Expr, mod, locals, nested_specs, local_types,
                                       context, materialized, cell_locals, straight,
                                       scoped, endpoint_cache, lift_scope, boundary_types)
-    ex.head in (:quote, :inert) && return ex, nothing
+    _symbol_in(ex.head, (:quote, :inert)) && return ex, nothing
     # A nested plate/scan owns a different scalar caller scope. Its authoring
     # pass rewrites the do-block after registering that region's formals and
     # locals. Descending here would bind its endpoints against the enclosing
@@ -2164,7 +2164,7 @@ function _kernel_constructed_endpoint(ex::Expr, mod, locals, nested_specs, local
         callee = ex.args[1]
         if callee isa Expr && callee.head === :. && length(callee.args) == 2 &&
                 callee.args[2] isa QuoteNode && !(callee.args[1] isa Expr &&
-                callee.args[1].head === :call) && !(callee.args[1] in scoped)
+                callee.args[1].head === :call) && !(_symbol_in(callee.args[1], scoped))
             object = _kernel_resolve_binding(mod, callee.args[1])
             name = callee.args[2].value
             if object isa Union{KernelObjectSpec,_KernelObjectSkeleton} &&
@@ -2183,7 +2183,7 @@ function _kernel_constructed_endpoint(ex::Expr, mod, locals, nested_specs, local
         end
         if callee isa Expr && callee.head === :(.) && length(callee.args) == 2 &&
            callee.args[1] isa Expr && callee.args[1].head === :call &&
-           callee.args[2] isa QuoteNode && !(callee.args[1].args[1] in scoped)
+           callee.args[2] isa QuoteNode && !(_symbol_in(callee.args[1].args[1], scoped))
             constructor = callee.args[1]
             object = _kernel_resolve_binding(mod, constructor.args[1])
             endpoint_name = callee.args[2].value
@@ -2226,7 +2226,7 @@ function _kernel_constructed_endpoint(ex::Expr, mod, locals, nested_specs, local
                                 "kernel object constructor for :$endpoint_name requires named " *
                                 "bindings such as `location = caller_port`"))
                         end
-                        name in owner_formals && throw(ArgumentError(
+                        _symbol_in(name, owner_formals) && throw(ArgumentError(
                             "duplicate kernel object binding :$name for endpoint :$endpoint_name"))
                         name in explicit && throw(ArgumentError(
                             "kernel object binding :$name duplicates an explicit " *
@@ -2526,7 +2526,7 @@ function _kernel_hoist_cell_invariants(body, varying::Set{Symbol},
                                        shared::Set{Symbol})
     body isa Expr && body.head === :block || return body
     plain(statement) = statement isa Expr && statement.head === :(=) &&
-        !(statement.args[1] isa Expr && statement.args[1].head in (:call, :where))
+        !(statement.args[1] isa Expr && _symbol_in(statement.args[1].head, (:call, :where)))
     locals = Set{Symbol}()
     opaque = Set{Symbol}()
     for statement in body.args
@@ -2680,7 +2680,7 @@ function _kernel_scalar_ports(declarations, mod)
     scalar = Dict{Symbol,Bool}()
     for (name, type_expr) in declarations
         T = type_expr === nothing ? nothing : _kernel_resolve_binding(mod, type_expr)
-        scalar[name] = get(scalar, name, true) && T isa Type && T <: Number
+        scalar[name] = _symbol_get(scalar, name, true) && T isa Type && T <: Number
     end
     Set{Symbol}(name for (name, known) in scalar if known)
 end
@@ -2739,9 +2739,10 @@ function _kernel_authored_plate_expr(rhs, mod,
     # atomic operand, like an explicit `Ref(name)`, so only the plate's explicit
     # non-`Ref` arguments define the zipped axes. A captured scalar is shared, as
     # before; a captured array, tuple or struct is no longer broadcast per cell.
+    caller_names = Set{Symbol}(caller_locals)
     caller_free = filter!(
-        name -> name in caller_locals && !(name in formals),
-        _kernel_free_ports(scalar_body, Set(caller_locals)),
+        name -> name in caller_names && !(name in formals),
+        _kernel_free_ports(scalar_body, Set(caller_names)),
     )
     for name in caller_free
         push!(formals, name)
@@ -2754,7 +2755,7 @@ function _kernel_authored_plate_expr(rhs, mod,
     # cell's subexpressions of it are lifted as for a `Ref` operand. It stays a
     # zipped operand: the prepared plate runs a lifted recipe once because its
     # root has no plate dimension.
-    shared = Set(formals[i] for i in eachindex(formals)
+    shared = Set{Symbol}(formals[i] for i in eachindex(formals)
                  if i in atomic || arguments[i] in scalar_ports)
     varying = setdiff(Set(formals), shared)
     branch_arm_specs = _kernel_plate_branch_arms(
@@ -3023,9 +3024,9 @@ function _kernel_authored_scan_expr(rhs, mod,
     keywords = Dict{Symbol,Any}()
     _scan_keyword!(kw) = begin
         (kw isa Expr && kw.head === :kw &&
-         kw.args[1] in (:init, :include_init, :history)) || throw(ArgumentError(
+         _symbol_in(kw.args[1], (:init, :include_init, :history))) || throw(ArgumentError(
             "scan accepts only the `init =`, `include_init =` and `history =` keywords"))
-        haskey(keywords, kw.args[1]) && throw(ArgumentError(
+        _symbol_haskey(keywords, kw.args[1]) && throw(ArgumentError(
             "scan received the `$(kw.args[1]) =` keyword twice"))
         keywords[kw.args[1]] = kw.args[2]
     end
@@ -3108,9 +3109,10 @@ function _kernel_authored_scan_expr(rhs, mod,
     # in a plate cell: it enters whole as one more shared (atomic) operand, after
     # the explicit `Ref(...)` operands and before the history fill, so the
     # iterated sequences stay the only per-step operands.
+    caller_names = Set{Symbol}(caller_locals)
     captured = filter!(
-        name -> name in caller_locals && !(name in formals),
-        _kernel_free_ports(scalar_body, Set(caller_locals)),
+        name -> name in caller_names && !(name in formals),
+        _kernel_free_ports(scalar_body, Set(caller_names)),
     )
     foreach(name -> _push_operand!(name, true), captured)
     formals = history ? Symbol[formals[1:(end - 1)]..., captured..., formals[end]] :
@@ -3235,10 +3237,10 @@ end
 _kernel_range_iterator(iter) =
     iter isa Expr && iter.head === :call && !isempty(iter.args) && (
         iter.args[1] === :(:) ||
-        iter.args[1] in (:eachindex, :axes, :range) ||
+        _symbol_in(iter.args[1], (:eachindex, :axes, :range)) ||
         (iter.args[1] isa Expr && iter.args[1].head === :. &&
          iter.args[1].args[end] isa QuoteNode &&
-         iter.args[1].args[end].value in (:OneTo, :eachindex, :axes, :range)))
+         _symbol_in(iter.args[1].args[end].value, (:OneTo, :eachindex, :axes, :range))))
 
 # The parts `(; term, condition, variable, iterator, init)` of a generator
 # reduction `sum(term for i in iter [if condition]; init = x)`, or `nothing`.
@@ -3387,7 +3389,7 @@ function _kernel_native_calls(ex, mod, shadowed::Set{Symbol})
 end
 
 _native_callee_shadowed(callee, shadowed) = false
-_native_callee_shadowed(callee::Symbol, shadowed) = callee in shadowed
+_native_callee_shadowed(callee::Symbol, shadowed) = any(s -> s === callee, shadowed)
 _native_callee_shadowed(callee::Expr, shadowed) =
     callee.head === :. && !isempty(callee.args) &&
     _native_callee_shadowed(callee.args[1], shadowed)
@@ -3766,7 +3768,7 @@ function _traceable_arguments(source, args, group)
 end
 
 _traceable_is_vararg(x) = x === :Vararg || x == GlobalRef(Core, :Vararg) ||
-    (x isa Expr && x.head === :. && x.args[1] in (:Core, :Base) && x.args[2] == QuoteNode(:Vararg))
+    (x isa Expr && x.head === :. && _symbol_in(x.args[1], (:Core, :Base)) && x.args[2] == QuoteNode(:Vararg))
 
 # A Vararg formal (`args...`, `args::T...`, `args::Vararg{T}`,
 # `args::Vararg{T,N}`, or one of them unnamed) as `(name, element type, count)`,
@@ -4137,7 +4139,7 @@ Base.@nospecializeinfer function _kernel_shared_closure(@nospecialize(f), source
     entry = _image_shared_closure(key, home, names)
     if entry === nothing
         entry = @lock _SHARED_CLOSURES_LOCK begin
-            entries = get!(() -> Any[], _SHARED_CLOSURES, key)
+            entries = get!(() -> Any[], _SHARED_CLOSURES, _untyped(key))
             index = findfirst(e -> _kernel_same_scope(first(e), home, names), entries)
             index === nothing ? (push!(entries, (home, T.name.wrapper)); last(entries)) :
                 entries[index]
@@ -4204,7 +4206,7 @@ end
 function _kernel_operation_body(rhs, deps::Vector{Symbol}, known::Set{Symbol};
                            pure::Bool = true,
                            mod::Union{Module,Nothing} = nothing,
-                           nested_specs = Dict{Symbol,Any}(),
+                           nested_specs::Dict{Symbol,Any} = Dict{Symbol,Any}(),
                            branch_arms = nothing,
                            split::Bool = true)
     form = :fused
@@ -4434,12 +4436,12 @@ function _kernel_split_worthwhile(ex)
         else
             text = String(name)
             base = startswith(text, ".") && length(text) > 1 ? Symbol(text[2:end]) : name
-            base in _KERNEL_SPLIT_CHEAP || return true
+            _symbol_in(base, _KERNEL_SPLIT_CHEAP) || return true
         end
         return any(_kernel_split_worthwhile, ex.args[2:end])
     elseif ex.head === :. && length(ex.args) == 2 && Meta.isexpr(ex.args[2], :tuple)
         name = _kernel_split_callee_name(ex.args[1])
-        (name === nothing || !(name in _KERNEL_SPLIT_CHEAP)) && return true
+        (name === nothing || !(_symbol_in(name, _KERNEL_SPLIT_CHEAP))) && return true
         return any(_kernel_split_worthwhile, ex.args[2].args)
     end
     any(_kernel_split_worthwhile, ex.args)
@@ -4773,7 +4775,7 @@ function _kernel_replace_at(ex, path::Tuple, replacement)
 end
 
 function _kernel_nested_endpoint_deps(rhs, deps::Vector{Symbol}, known::Set{Symbol},
-                                      mod, nested_specs)
+                                      mod, nested_specs::Dict{Symbol,Any})
     rhs isa Expr && rhs.head === :call && !isempty(rhs.args) || return deps
     callee = rhs.args[1]
     generated = callee isa Symbol ? get(nested_specs, callee, nothing) : nothing
@@ -4790,7 +4792,7 @@ function _kernel_nested_endpoint_deps(rhs, deps::Vector{Symbol}, known::Set{Symb
     all(arg -> arg isa Symbol && arg in known, args) || throw(ArgumentError(
         "endpoint application arguments must be named caller ports"))
     for name in implicit
-        name in known || throw(ArgumentError(
+        _symbol_in(name, known) || throw(ArgumentError(
             "endpoint application needs implicit owner port :$name in the caller graph"))
     end
     Symbol[implicit...; args...]
@@ -4969,7 +4971,7 @@ function _kernel_lift_plate_folds(statements, mod)
     isempty(plates) && return statements
     # The fold function of `f(p)` for a plate `p`, or `nothing`.
     function fold_function(ex)
-        Meta.isexpr(ex, :call, 2) && ex.args[2] isa Symbol && ex.args[2] in plates ||
+        Meta.isexpr(ex, :call, 2) && ex.args[2] isa Symbol && _symbol_in(ex.args[2], plates) ||
             return nothing
         f = _kernel_resolve_binding(mod, ex.args[1])
         f === sum || f === LogExpFunctions.logsumexp ? f : nothing
@@ -4981,7 +4983,7 @@ function _kernel_lift_plate_folds(statements, mod)
     function collect!(ex)
         ex isa Expr || return
         f = fold_function(ex)
-        f === nothing || push!(get!(Set{Any}, folds, ex.args[2]), f)
+        f === nothing || push!(get!(Set{Any}, folds, ex.args[2]::Symbol), f)
         _kernel_is_nonstraight_head(ex.head) && return
         foreach(collect!, ex.args)
     end
@@ -5040,7 +5042,7 @@ function _kernel_expand(block, signature_inputs = Tuple{Symbol,Any}[],
     statements = _kernel_lift_plate_folds(_kernel_lift_plate_expressions(
         _kernel_normalize_return_expressions(raw_statements), mod), mod)
     declarations = _kernel_enclosing_declarations(statements, signature_inputs)
-    authored_types = Dict(name => T for (name, T) in authored_declarations if T !== nothing)
+    authored_types = Dict{Symbol,Any}(name => T for (name, T) in authored_declarations if T !== nothing)
     enclosing_ports = Set{Symbol}(name for (name, _) in declarations)
     scalar_ports = _kernel_scalar_ports(declarations, mod)
     graph_var = _kernel_gensym(:kernel_graph)
@@ -5149,7 +5151,7 @@ function _kernel_expand(block, signature_inputs = Tuple{Symbol,Any}[],
                    outputs[1][1] === _KERNEL_RETURN_PORT &&
                    rhs isa Expr && rhs.head === :call && length(rhs.args) == 2 &&
                    (rhs.args[1] === :sum || rhs.args[1] === GlobalRef(Base, :sum)) &&
-                   rhs.args[2] isa Symbol && haskey(inferred_port_types, rhs.args[2])
+                   rhs.args[2] isa Symbol && _symbol_haskey(inferred_port_types, rhs.args[2])
                 push!(annotations[outputs[1][1]], inferred_port_types[rhs.args[2]])
             end
             push!(entries, (:recipe, outputs, rhs, metadata, plate_expr, destructured))
@@ -5197,7 +5199,7 @@ function _kernel_expand(block, signature_inputs = Tuple{Symbol,Any}[],
             _, outputs, authored_rhs, metadata, plate_expr, destructured = entry
             arms = length(outputs) == 1 && !get(metadata, :effectful, false) &&
                 (branch_arm_specs === nothing ||
-                 !haskey(branch_arm_specs, outputs[1][1])) ?
+                 !_symbol_haskey(branch_arm_specs, outputs[1][1])) ?
                 _kernel_plate_arm_entries(authored_rhs, known, Set{Symbol}(),
                     mod, known; endpoint_cache) : nothing
             local_types = Dict{Symbol,Any}()
@@ -5225,7 +5227,7 @@ function _kernel_expand(block, signature_inputs = Tuple{Symbol,Any}[],
             # an element of it, so only a plain one-name target takes it.
             if !destructured && length(outputs) == 1 && outputs[1][2] === nothing &&
                inferred !== nothing
-                push!(annotations[outputs[1][1]], inferred)
+                push!(annotations[outputs[1][1]::Symbol], inferred)
             end
             push!(rewritten_entries,
                   (:recipe, outputs, rewritten, metadata, plate_expr, destructured))
@@ -5248,7 +5250,7 @@ function _kernel_expand(block, signature_inputs = Tuple{Symbol,Any}[],
     aliased = Set{Symbol}()
     for entry in entries
         entry[1] === :recipe && length(entry[2]) == 1 && entry[3] isa Symbol &&
-            entry[3] in known && push!(aliased, entry[2][1][1])
+            _symbol_in(entry[3], known) && push!(aliased, entry[2][1][1])
     end
     for (name, types) in boundary_types
         (name in have_names || name in want_names || name in aliased) && continue
@@ -5286,7 +5288,7 @@ function _kernel_expand(block, signature_inputs = Tuple{Symbol,Any}[],
     for entry in entries
         entry[1] === :recipe || continue
         for (name, _) in entry[2]
-            def_count[name] = get(def_count, name, 0) + 1
+            def_count[name] = _symbol_get(def_count, name, 0) + 1
         end
     end
 
@@ -5299,10 +5301,10 @@ function _kernel_expand(block, signature_inputs = Tuple{Symbol,Any}[],
         # `(b,) = a` over a declared port reads `a`'s first element: one recipe
         # from `a` itself, never an alias of the whole value.
         if destructured && length(outputs) == 1 && authored_rhs isa Symbol &&
-           authored_rhs in known && authored_rhs != outputs[1][1] && isempty(metadata)
+           authored_rhs in known && authored_rhs !== outputs[1][1] && isempty(metadata)
             push!(recipe_statements, :($first_ref($graph_var,
                                      $port_values_var[$(port_indices[authored_rhs])],
-                                     $port_values_var[$(port_indices[outputs[1][1]])])))
+                                     $port_values_var[$(port_indices[outputs[1][1]::Symbol])])))
             _kernel_push_unique!(produced_names, outputs[1][1])
             push!(consumed_names, authored_rhs)
             continue
@@ -5313,12 +5315,12 @@ function _kernel_expand(block, signature_inputs = Tuple{Symbol,Any}[],
         # emitted as a canonical alias (proven same-type; typed conversions keep their recipe).
         # No identity recipe is emitted for the collapsed pair; both labels stay for reporting.
         if !destructured && length(outputs) == 1 && authored_rhs isa Symbol &&
-           authored_rhs in known && authored_rhs != outputs[1][1] && isempty(metadata) &&
-           def_count[outputs[1][1]] == 1
+           authored_rhs in known && authored_rhs !== outputs[1][1] && isempty(metadata) &&
+           def_count[outputs[1][1]::Symbol] == 1
             op = _kernel_operation(authored_rhs, Symbol[authored_rhs], known; mod = mod)
             cost = 1.0
             push!(recipe_statements, :($alias_ref($graph_var,
-                                     $port_values_var[$(port_indices[outputs[1][1]])],
+                                     $port_values_var[$(port_indices[outputs[1][1]::Symbol])],
                                      $port_values_var[$(port_indices[authored_rhs])],
                                      $op, $cost,
                                      $(QuoteNode(authored_rhs)))))
@@ -5331,15 +5333,15 @@ function _kernel_expand(block, signature_inputs = Tuple{Symbol,Any}[],
                collect(plate_expr.arguments)::Vector{Symbol}
         deps = plate_expr === nothing ? _kernel_nested_endpoint_deps(
             rhs, deps, known, mod, nested_specs) : deps
-        all(name -> name in known, deps) || throw(ArgumentError(
+        all(name -> _symbol_in(name, known), deps) || throw(ArgumentError(
             "authored plate arguments must be declared graph ports"))
         union!(consumed_names, deps)
         for (name, _) in outputs
             _kernel_push_unique!(produced_names, name)
         end
-        dep_values = Expr(:tuple, (:($port_values_var[$(port_indices[name])])
+        dep_values = Expr(:tuple, (:($port_values_var[$(port_indices[name::Symbol])])
                                    for name in deps)...)
-        out_values = Expr(:tuple, (:($port_values_var[$(port_indices[name])])
+        out_values = Expr(:tuple, (:($port_values_var[$(port_indices[name::Symbol])])
                                    for (name, _) in outputs)...)
         cost = get(metadata, :cost, 1.0)
         cse_key = get(metadata, :cse_key, nothing)
@@ -5480,7 +5482,7 @@ function _kernel_named_signature(signature)
 
     seen = Set{Symbol}()
     for argument in (positional..., keywords...)
-        argument.name in seen && throw(ArgumentError(
+        _symbol_in(argument.name, seen) && throw(ArgumentError(
             "@kernel signature repeats port :$(argument.name)"))
         push!(seen, argument.name)
     end

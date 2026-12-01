@@ -214,7 +214,7 @@ function _kernel_plate_loop_plate(own, index, domain, name, local_name, mapping,
         else
             written, T, rhs = target
             rewritten = _kernel_loop_rewrite(rhs, index, mapping, zipped, locals, fresh)
-            lhs = T === nothing ? mapping[written] : Expr(:(::), mapping[written], T)
+            lhs = T === nothing ? mapping[written::Symbol] : Expr(:(::), mapping[written::Symbol], T)
             push!(cell, Expr(:(=), lhs, rewritten))
         end
     end
@@ -271,11 +271,11 @@ function _kernel_loop_rewrite(ex, index, mapping, zipped, locals, fresh)
     if ex.head === :ref && length(ex.args) == 2 && ex.args[2] === index &&
        ex.args[1] isa Symbol
         array = ex.args[1]
-        haskey(mapping, array) && return mapping[array]
-        if !(array in locals) && array !== index
+        _symbol_haskey(mapping, array) && return mapping[array::Symbol]
+        if !(_symbol_in(array, locals)) && array !== index
             mapping[array] = fresh(array)
             push!(zipped, array)
-            return mapping[array]
+            return mapping[array::Symbol]
         end
         return ex
     end
@@ -321,7 +321,7 @@ function _kernel_loop_rebinds(ex::Expr, index)
            ex.args[end].head === :for
         return _kernel_loop_rebinds(ex.args[end], index)
     end
-    index in names
+    _symbol_in(index, names)
 end
 
 # Whether the loop variable is still read after the rewrite.
@@ -373,7 +373,7 @@ _kernel_is_eachindex_of(domain, array) =
 # checks every zipped array it names.
 _kernel_eachindex_covers(domain, zipped) =
     domain isa Expr && domain.head === :call && length(domain.args) >= 2 &&
-    domain.args[1] === :eachindex && all(x -> x in domain.args[2:end], zipped)
+    domain.args[1] === :eachindex && all(x -> any(a -> a === x, domain.args[2:end]), zipped)
 
 """
     _plate_loop_axes(Val(names), domain, arrays...)
@@ -448,9 +448,9 @@ function _kernel_scan_loop_statements(statement::Expr, mod, line)
         target === nothing && throw(ArgumentError(
             "`@scan` takes only seeds `a[k] = …` (a literal index) before its loop; got `$st`"))
         name, k, rhs = target
-        haskey(seeds, name) || (seeds[name] = Dict{Int,Any}(); push!(carried, name))
-        haskey(seeds[name], k) && throw(ArgumentError("`@scan` seeds `$name[$k]` twice"))
-        seeds[name][k] = rhs
+        _symbol_haskey(seeds, name) || (seeds[name] = Dict{Int,Any}(); push!(carried, name))
+        haskey(seeds[name::Symbol], k) && throw(ArgumentError("`@scan` seeds `$name[$k]` twice"))
+        seeds[name::Symbol][k] = rhs
     end
     isempty(carried) && throw(ArgumentError(
         "`@scan` needs at least one seeded array `a[1] = …` before its loop"))
@@ -465,7 +465,7 @@ function _kernel_scan_loop_statements(statement::Expr, mod, line)
     _kernel_loop_symbols!(taken, statement)
     fresh(base) = begin
         name = base
-        while name in taken
+        while _symbol_in(name, taken)
             name = Symbol(name, :_)
         end
         push!(taken, name)
@@ -489,9 +489,9 @@ function _kernel_scan_loop_statements(statement::Expr, mod, line)
         target = _kernel_scan_write(st, index)
         target === nothing && continue
         name = target[1]
-        name in carried || throw(ArgumentError(
+        _symbol_in(name, carried) || throw(ArgumentError(
             "`@scan` writes `$name[$index]`, which has no seed before the loop"))
-        name in writes && throw(ArgumentError("`@scan` writes `$name[$index]` twice"))
+        _symbol_in(name, writes) && throw(ArgumentError("`@scan` writes `$name[$index]` twice"))
         push!(writes, name)
     end
     for name in carried
@@ -520,7 +520,7 @@ function _kernel_scan_loop_statements(statement::Expr, mod, line)
             name, T, rhs = target
             rewritten = _kernel_scan_rewrite(rhs, index, carried, depth, lag, step_locals, written)
             push!(written, name)
-            lhs = T === nothing ? step_locals[name] : Expr(:(::), step_locals[name], T)
+            lhs = T === nothing ? step_locals[name::Symbol] : Expr(:(::), step_locals[name::Symbol], T)
             push!(step, Expr(:(=), lhs, rewritten))
         end
     end
@@ -530,11 +530,11 @@ function _kernel_scan_loop_statements(statement::Expr, mod, line)
     if scalar
         name = only(carried)
         call = Expr(:call, scan_ref,
-                    Expr(:parameters, Expr(:kw, :init, seed_names[(name, 1)]),
+                    Expr(:parameters, Expr(:kw, :init, seed_names[(name::Symbol, 1)]),
                          Expr(:kw, :include_init, true)),
                     domain)
         step_body = Expr(:block, lines..., step...,
-                         Expr(:tuple, step_locals[name], step_locals[name]))
+                         Expr(:tuple, step_locals[name::Symbol], step_locals[name::Symbol]))
         push!(result, Expr(:(=), name,
                            Expr(:do, call, Expr(:(->), Expr(:tuple, carry, index), step_body))))
         return result
@@ -576,7 +576,7 @@ function _kernel_scan_seed_reads(ex, seed_names, k)
     ex isa Expr || return ex
     ex.head === :quote && return ex
     if ex.head === :ref && length(ex.args) == 2 && ex.args[1] isa Symbol && ex.args[2] isa Int
-        key = (ex.args[1], ex.args[2])
+        key = (ex.args[1]::Symbol, ex.args[2]::Int)
         if haskey(seed_names, key)
             key[2] < k || throw(ArgumentError(
                 "`@scan`'s seed $k reads `$(ex.args[1])[$(ex.args[2])]`, which is not an earlier seed"))
@@ -607,15 +607,15 @@ function _kernel_scan_rewrite(ex, index, carried, depth, lag, step_locals, writt
     ex.head === :quote && return ex
     rewrite(x, e = env) = _kernel_scan_rewrite(x, index, carried, depth, lag,
         step_locals, written; ctx, env = e)
-    if ex.head === :ref && ex.args[1] isa Symbol && ex.args[1] in carried
+    if ex.head === :ref && ex.args[1] isa Symbol && _symbol_in(ex.args[1], carried)
         name = ex.args[1]
         length(ex.args) == 2 || throw(ArgumentError(
             "`@scan` reads its carried array `$name` with one index"))
         position = ex.args[2]
         if position === index
-            name in written || throw(ArgumentError(
+            _symbol_in(name, written) || throw(ArgumentError(
                 "`@scan` reads `$name[$index]` before the step writes it"))
-            return step_locals[name]
+            return step_locals[name::Symbol]
         elseif position isa Expr && position.head === :call && length(position.args) == 3 &&
                position.args[1] === :- && position.args[2] === index &&
                position.args[3] isa Int && 1 <= position.args[3] <= depth
