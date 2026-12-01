@@ -1603,6 +1603,21 @@ function _nonalloc_statement!(prog::_StepProgram, recipes::Vector{Recipe},
     call.args[1] == GlobalRef(@__MODULE__, :_cell_array_broadcast) &&
         length(call.args) == 2 &&
         return _nonalloc_cell_broadcast!(prog, types, stmt.args[1], call.args[2])
+    # The same broadcast under its name's declaration
+    # (`mu::AbstractVector = …`, kept as `_cell_array_as(D, …)` by
+    # `_lower_cell_arrays_native`): the broadcast takes the destination it
+    # takes undeclared, and the declaration converts that value as authored.
+    if call.args[1] == GlobalRef(@__MODULE__, :_cell_array_as) && length(call.args) == 3 &&
+            Meta.isexpr(call.args[3], :call, 2) &&
+            call.args[3].args[1] == GlobalRef(@__MODULE__, :_cell_array_broadcast)
+        lhs = stmt.args[1]
+        stmts = _nonalloc_cell_broadcast!(prog, types, lhs, call.args[3].args[2])
+        value = pop!(stmts)::Expr
+        D, T = call.args[2], get(types, lhs, Any)
+        types[lhs] = D isa Type && T isa Type ? _static_type(_cell_array_as, Type{D}, T) : Any
+        push!(stmts, Expr(:(=), lhs, Expr(:call, call.args[1], D, value.args[2])))
+        return stmts
+    end
     i = _callable_slot(call.args[1])
     i !== nothing && 1 <= i <= length(recipes) &&
         length(recipes[i].outputs) == 1 || return Any[stmt]

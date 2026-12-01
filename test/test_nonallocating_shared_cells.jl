@@ -43,6 +43,27 @@ const beta_law = ReactiveKernelsDistributionKernels.DistributionKernelSources.be
     total = sum(lp)
     return total
 end
+# A stored broadcast under a declaration of its name, as RKPPL writes a
+# response's mean (`mu::AbstractVector = 0.5 .* erfc.(.-eta ./ sqrt(2))`), and
+# the same statement without one.
+@kernel declared_stored(x::Vector{Float64}, y::Vector{Float64}, a::Float64) = begin
+    eta = a .+ 2.0 .* x
+    mu::AbstractVector = shared_link.(eta)
+    terms = plate(y, mu) do yi, mi
+        yi * log(mi)
+    end
+    total = sum(terms)
+    return total
+end
+@kernel undeclared_stored(x::Vector{Float64}, y::Vector{Float64}, a::Float64) = begin
+    eta = a .+ 2.0 .* x
+    mu = shared_link.(eta)
+    terms = plate(y, mu) do yi, mi
+        yi * log(mi)
+    end
+    total = sum(terms)
+    return total
+end
 # A composed value that is a plate's only lane is also its axis marker, which
 # gives the plate's buffer its container type and shape and reads no entry.
 @kernel single_lane(B::Matrix{Float64}, I::Vector{Int}, h::Vector{Float64},
@@ -185,6 +206,40 @@ end
         da = prepare_ad(allocating, backend, u, x, y, kappa; active=:u)
         @test ad_gradient(dk, u, x, y, kappa) ≈ ad_gradient(da, u, x, y, kappa) rtol=1e-12
     end
+end
+
+# A broadcast the composition stores takes its buffer under a declaration of
+# its name too. Since declarations are kept in the program (RK 0.1.443) the
+# declared statement is the conversion of that broadcast, which the step
+# program left as it was: a fresh array at every call and one more for its
+# cotangent (RKPPL's probit mean, 1,088 B per gradient at 60 rows).
+@testset "a stored broadcast keeps its buffer under a declaration" begin
+    F = SharedCellFixture
+    backend = AutoEnzyme(; mode=Enzyme.Reverse)
+    stored_value(x, y, a) = sum(y .* log.(F.shared_link.(a .+ 2.0 .* x)); init=0.0)
+    bytes = Dict{Symbol,Vector{Tuple{Int,Int}}}()
+    for (name, spec) in ((:declared, F.declared_stored), (:undeclared, F.undeclared_stored)),
+            n in (9, 40)
+        x, y = [0.1 * sin(i) for i in 1:n], [0.2 * cos(i) for i in 1:n]
+        args = (x, y, 0.3)
+        k = prepare_nonallocating(spec, args...; have=(:x, :y, :a), want=:total)
+        code = string(code_expr(k))
+        # `mu` is one step's buffer in both spellings.
+        @test occursin(name === :declared ?
+            r"\bmu = ReactiveKernels\._cell_array_as\(AbstractVector, __cache_apply__\(" :
+            r"\bmu = __cache_apply__\(", code)
+        @test k(args...) ≈ stored_value(args...) atol=1e-12
+        @test k(args...) ≈ prepare(spec)(args...) atol=1e-12
+        da = prepare_ad(k, backend, args...; active=:a)
+        @test ad_gradient(da, args...) ≈
+            sum(y .* (1 .- F.logistic.(args[3] .+ 2.0 .* x)); init=0.0) atol=1e-12
+        k(args...); ad_gradient(da, args...)
+        push!(get!(bytes, name, Tuple{Int,Int}[]),
+            ((@allocated k(args...)), (@allocated ad_gradient(da, args...))))
+    end
+    # Nothing more for more rows, and the declaration costs nothing.
+    @test bytes[:declared][1] == bytes[:declared][2]
+    @test bytes[:declared] == bytes[:undeclared]
 end
 
 # A whole column of a product read as its own statement is read in place, as

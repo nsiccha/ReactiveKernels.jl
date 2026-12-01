@@ -209,6 +209,11 @@ are recorded in the git history only.
   its elementwise negation). The negation of a view, of a structured array
   and of an array whose negation has another element type (`Bool`) is
   Julia's call, as before.
+- A non-allocating program gives a broadcast it stores (one over a call the
+  composition does not take as total arithmetic, such as `erfc`) its buffer
+  under a declaration of its name too (`mu::AbstractVector = …`). Since
+  0.1.443, which keeps declarations in the program, the declared statement
+  allocated its array on every call.
 
 ## 0.1.461
 
