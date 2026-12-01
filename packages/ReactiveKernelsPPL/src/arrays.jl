@@ -926,7 +926,7 @@ const _WalkedDefinitions =
 function _walked_definitions()
     scratch = _data_facts_scratch()
     return scratch === nothing ? nothing :
-        get!(_WalkedDefinitions, scratch, :walked_definitions)::_WalkedDefinitions
+        get!(_WalkedDefinitions, scratch, _untyped(:walked_definitions))::_WalkedDefinitions
 end
 
 function _walked_definition(walked::_WalkedDefinitions, key, seen::Set{Symbol})
