@@ -2212,6 +2212,31 @@ end
 _response_range_source(r::LikelihoodSpec) = r.range.args[2] === :(:) ?
     r.response : r.range.args[2].args[1] === :(:) ? r.response : r.range.args[2].args[2]
 
+# A loop over the response's own indices (`@plate for i in eachindex(y)`,
+# `axes(y, 1)`, `y[:]`) selects them at binding, from `y` when it is supplied
+# and from its sized stand-in when it is absent. The program then reads no
+# response to select its other operands, so one program serves a fitted
+# binding and a predictive one without `y`.
+_response_range_input(label::Symbol) = Symbol("_rkppl_range_", label)
+function _response_indexed_range(r::LikelihoodSpec)
+    r.range isa Expr || return false
+    index = r.range.args[2]
+    index === :(:) && return true
+    return Meta.isexpr(index, :call) && index.args[1] in (:eachindex, :axes) &&
+        index.args[2] === r.response
+end
+
+function _bind_response_range_indices!(plan::StructuralPlan, columns)
+    for r in plan.responses
+        _response_indexed_range(r) && haskey(columns, r.response) || continue
+        input = _response_range_input(r.label)
+        haskey(columns, input) && _fail(r.label, "internal input $input " *
+            "holds the observation loop's indices — drop it from bind_data")
+        columns[input] = collect(Int, _response_range_indices(columns, r))
+    end
+    return columns
+end
+
 _response_range_indices(plan::StructuralPlan, r::LikelihoodSpec) =
     _response_range_indices(plan.columns, r)
 
@@ -9672,6 +9697,7 @@ Base.@nospecializeinfer function _bind_data_latest(input_plan::StructuralPlan,
     isempty(_bind_plate_extents!(_with(axis_plan; n_obs = n), columns)) ||
         _materialize_module_data!(plan, columns; already = computed,
             frozen = frozen.values)
+    _bind_response_range_indices!(plan, columns)
     maps = _eval_levelmaps(plan.levelmaps, columns)
     map_key = map(m -> (m.predictor, m.column, _sequence_id(plan, :level_values, m.values),
         m.source, m.subset), maps)
