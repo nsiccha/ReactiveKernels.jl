@@ -730,6 +730,44 @@ end
     end
 end
 
+# A law entered at its log rate computes its declared rate in the cell, and the
+# plan checks that computed formal. The check stands inside the law's call, so
+# the cell keeps the loop that runs without checks when the types are proven.
+# In the checked loop the hurdle's lazy branch was called through its table
+# entry, with every number in a box: 24 allocations for each cell.
+@testset "a law that computes its rate in the cell allocates nothing per cell" begin
+    backend = AutoEnzyme(; mode = Enzyme.Reverse)
+    density(sampler, u) = sampler(u)
+    bytes(sampler, u) = (density(sampler, u); @allocated density(sampler, u))
+    function prepared(levels)
+        x = Float64[mod1(7i, levels) for i in 1:200]
+        y = [mod(3i, 4) for i in 1:200]
+        model = ReactiveKernelsPPL.RKPPLModel(quote
+            a ~ Normal(0, 1)
+            b ~ Normal(0, 2)
+            p ~ Beta(2, 2)
+            eta = a .+ b .* x
+            y .~ HurdlePoisson.(exp.(eta), p)
+        end, @__MODULE__)
+        fit = model(; x) | (; y)
+        built = build_kernel(fit)
+        u = [0.1, -0.05, 0.2]
+        prepare_sampler(built, fit, u; backend), u, x, y
+    end
+    few, u, _, _ = prepared(5)
+    many, _, x, y = prepared(50)
+    @test bytes(few, u) == bytes(many, u)
+    # The value against the density written out.
+    a, b = u[1], u[2]
+    p = 1 / (1 + exp(-u[3]))
+    rate = exp.(a .+ b .* x)
+    cells = [yi == 0 ? log(p) : log1p(-p) + D.logpdf(D.Poisson(r), yi) - log(-expm1(-r))
+             for (yi, r) in zip(y, rate)]
+    prior = D.logpdf(D.Normal(0, 1), a) + D.logpdf(D.Normal(0, 2), b) +
+        D.logpdf(D.Beta(2, 2), p) + log(p) + log1p(-p)
+    @test many(u) ≈ prior + sum(cells) rtol = 1e-12
+end
+
 @kernel authored_spread(scale::Float64, location::Float64) = begin
     width_coordinate::Float64 = log(scale)
     logpdf(y::Float64)::Float64 =

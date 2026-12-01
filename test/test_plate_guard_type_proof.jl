@@ -46,6 +46,43 @@ throwing_shared(x::Float64) = x < 0 ? error("shared second") : x
     return cells
 end
 
+# A kernel with two ports for one quantity, as a law has its rate and the
+# rate's logarithm. Entered at the logarithm it assigns its declared formal.
+@kernel twin_ports(rate::Float64) = begin
+    log_rate::Float64 = log(rate)
+    rate::Float64 = exp(log_rate)
+    logpdf(y::Float64)::Float64 = y * log_rate - rate
+end
+@kernel twin_rows(xs::Vector{Float64}, shift::Float64) = begin
+    cells = plate(xs) do x
+        linked = x + shift
+        twin_ports(; log_rate = linked).logpdf(x)
+    end
+    return cells
+end
+@kernel twin_throwing_rows(xs::Vector{Float64}) = begin
+    cells = plate(xs) do x
+        argument = throwing_argument(x)
+        twin_ports(; log_rate = argument).logpdf(x)
+    end
+    return cells
+end
+# The same kernel with a second formal that one statement of its body reads
+# alone: that statement does not wait for the other argument.
+@kernel twin_and_root(rate::Float64, other::Float64) = begin
+    log_rate::Float64 = log(rate)
+    rate::Float64 = exp(log_rate)
+    logpdf(y::Float64)::Float64 = y * log_rate - rate + sqrt(other)
+end
+@kernel twin_root_rows(xs::Vector{Float64}, shared::Float64) = begin
+    cells = plate(xs) do x
+        first = throwing_argument(x)
+        second = throwing_shared(shared)
+        twin_and_root(; log_rate = first, other = second).logpdf(x)
+    end
+    return cells
+end
+
 cell(spec) = only(r.op.kernel.plan for r in plan(spec).recipes if r.op isa RK._AuthoredPlateOp)
 nodes(ex::Expr) = 1 + sum(nodes, ex.args; init = 0)
 nodes(ex) = 1
@@ -117,5 +154,38 @@ struct CustomProofVector <: AbstractVector{Float64} end
     @test occursin("argument first", error_text(() -> arguments([-1.0], -1.0)))
     @test occursin("shared second", error_text(() -> arguments([1.0], -1.0)))
     @test isempty(arguments(Float64[], -1.0))
+end
+
+# A formal the called kernel computes itself is checked inside the call. It is
+# no argument of the call, so it does not keep the checked loop: the call's
+# own check orders the recipe that produces it behind the call's arguments.
+@testset "a formal its own kernel computes leaves the argument order to the call" begin
+    inner = cell(twin_rows)
+    produced = [c for c in inner.checks if c.f isa RK._AuthoredInputCheck &&
+        !(RK.canon_id(inner.graph, c.input) in Set(RK.canon_id(inner.graph, v.id) for v in inner.have))]
+    # The plan does check the formal it computes.
+    @test !isempty(produced)
+    @test RK._plate_guards_ordered(inner)
+    @test RK._plate_guards_proven(inner, [Float64 for _ in inner.have])
+    k = prepare(twin_rows)
+    @test !occursin("_AuthoredCallCheck", string(code_expr(k)))
+    xs = [-0.5, 0.0, 0.75]
+    @test k(xs, 0.25) ≈ [x * (x + 0.25) - exp(x + 0.25) for x in xs] rtol = 1e-15
+    @test isempty(k(Float64[], 0.25))
+
+    # A call argument that can throw still comes before the body: every
+    # statement of the body reads it, the assignment of the formal among them.
+    @test RK._plate_guards_ordered(cell(twin_throwing_rows))
+    throwing = prepare(twin_throwing_rows)
+    @test occursin("argument first", error_text(() -> throwing([-1.0])))
+    @test throwing([0.5]) ≈ [0.25 - exp(0.5)]
+    # Two independent arguments that can throw, and a statement of the body
+    # that reads one of them alone: the call keeps its checked order, with or
+    # without a formal the kernel computes.
+    @test !RK._plate_guards_ordered(cell(twin_root_rows))
+    root = prepare(twin_root_rows)
+    @test occursin("argument first", error_text(() -> root([-1.0], -1.0)))
+    @test occursin("shared second", error_text(() -> root([1.0], -1.0)))
+    @test root([0.5], 4.0) ≈ [0.25 - exp(0.5) + 2.0]
 end
 end

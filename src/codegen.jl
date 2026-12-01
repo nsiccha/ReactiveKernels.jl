@@ -4228,6 +4228,13 @@ function _plate_guards_ordered(inner::Plan)
     # (`_partial_written_literal`, `_partial_plate_analysis`).
     written = Set(canon_id(g, only(r.outputs).id) for r in inner.recipes
                   if length(r.outputs) == 1 && _partial_written_literal(r))
+    # A declared formal that the called kernel computes itself is checked
+    # where it is produced, inside that call (`_plan_checks`): a law entered
+    # at its log rate assigns its rate. That is no argument evaluated before
+    # a call. The recipe that produces it is one of the call's body, and the
+    # call's own check holds it behind the call's computed arguments below.
+    called = Set(canon_id(g, v.id) for check in inner.checks
+                 if check.f isa _AuthoredCallCheck for v in check.f.body)
     for check in inner.checks
         _authored_check(check.f) || return false
         computed = unique(ValueId[canon_id(g, a.id) for a in check.args
@@ -4244,7 +4251,10 @@ function _plate_guards_ordered(inner::Plan)
             a isa Value || continue
             cid = canon_id(g, a.id)
             (cid in have || cid in written) && continue
-            check.f isa _AuthoredCallCheck || return false
+            if !(check.f isa _AuthoredCallCheck)
+                cid in called || return false
+                continue
+            end
             body = Set(canon_id(g, v.id) for v in check.f.body)
             for r in inner.recipes
                 any(v -> canon_id(g, v.id) in body, r.outputs) || continue
