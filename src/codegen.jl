@@ -4156,7 +4156,16 @@ end
 # exception a cell raises first, so `_plate_guards_ordered` lets it move, and
 # the runtime guard requires its inputs to have those types
 # (`_plate_movable_guard`; user decision on todo 0epewms).
+#
+# Only for a plate outside another plate's cell. Inside one (`_PLATE_IN_CELL`,
+# set while `_plate_nested_native!` lowers a cell), the plate's arguments may be
+# computed in an outer cell whose types vary at run time (`Tuple{Vararg{Float64}}`
+# groups), and native Enzyme's static activity analysis then refuses the guard's
+# type values (`EnzymeRuntimeActivityError`, test_nested_plate.jl's
+# `computed_observations`). Such a plate keeps 0.1.448's ordered rule.
+const _PLATE_IN_CELL = :ReactiveKernels_plate_in_cell
 function _plate_movable_args(inner::Plan)
+    get(task_local_storage(), _PLATE_IN_CELL, false) && return Dict{ValueId,Recipe}()
     g = inner.graph
     have = Set(canon_id(g, v.id) for v in inner.have)
     movable = Dict{ValueId,Recipe}()
@@ -4824,9 +4833,12 @@ Base.@nospecializeinfer function _plate_nested_native!(
     # after the lane slots.
     shares = Pair{Int,Symbol}[r.id => gensym(:shared_call_table)
                               for r in scalar.recipes if r.op isa _SharedCall]
-    ast, constants, callables, recipes = _lower_with_ops(scalar; type_hints, recycle,
-        cell_slots, cell_tables, shares,
-        cell_have_types = _nested_cell_have_types(inner, scalar, atomic, callvalues))
+    # Plates inside the cell keep the ordered check rule (`_plate_movable_args`).
+    ast, constants, callables, recipes = task_local_storage(_PLATE_IN_CELL, true) do
+        _lower_with_ops(scalar; type_hints, recycle,
+            cell_slots, cell_tables, shares,
+            cell_have_types = _nested_cell_have_types(inner, scalar, atomic, callvalues))
+    end
     cell_tables === nothing || append!(cell_slots, cell_tables)
     offset = length(runtime_ops)
     append!(runtime_ops, _table_ops(constants, callables, recipes))
