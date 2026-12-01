@@ -1062,6 +1062,22 @@ function _pr_is_ref(x, mod, name)
     isdefined(mod, name) && x === getglobal(mod, name)
 end
 
+# The running total a summed plate's result reads: `_plate_finish_total(marker,
+# total, sum)`, which ends an authored plate loop since RK 0.1.442, or
+# `_plate_total_value(total)`, which the scan/column lowering still emits.
+# The reverse seeds that total with the result's adjoint, so the fold must be
+# `sum`: a plate over no axis finishes with `fold(total)`, and `sum` of a
+# scalar total is the total. `nothing` for any other statement.
+function _pr_finished_total(rhs)
+    Meta.isexpr(rhs, :call) || return nothing
+    f = rhs.args[1]
+    length(rhs.args) == 2 && _pr_is_ref(f, @__MODULE__, :_plate_total_value) &&
+        return rhs.args[2]
+    length(rhs.args) == 4 && _pr_is_ref(f, @__MODULE__, :_plate_finish_total) &&
+        _pr_is_ref(rhs.args[4], Base, :sum) && return rhs.args[3]
+    nothing
+end
+
 # The one binding of a `let`: `let r = x` (`@simd` on Julia 1.10–1.12), or the
 # same binding inside a block (1.13's hygienic `@simd`, `let; r = x; end`).
 function _pr_let_binding(binding)
@@ -2919,9 +2935,9 @@ function _pr_program_block(stmts, st::_PRProgramState, indexed_cells; group_inde
                     continue
                 end
                 if lhs === st.output
-                    # `output = _plate_total_value(total)`: the total's adjoint
-                    # is the seed, set before the body.
-                    Meta.isexpr(rhs, :call, 2) && rhs.args[2] in st.totals ||
+                    # `output = _plate_finish_total(marker, total, sum)`: the
+                    # total's adjoint is the seed, set before the body.
+                    _pr_finished_total(rhs) in st.totals ||
                         _pr_fail("unsupported program result `$rhs`")
                     continue
                 end
@@ -3073,9 +3089,9 @@ function _pr_program_reverse(ast::Expr, active_params, mod::Module, values::Dict
     isempty(totals) && _pr_fail("no plate total")
     terminal_totals = Set{Symbol}(t for t in totals if t === output)
     for (lhs, rhs) in assignments
-        lhs === output && Meta.isexpr(rhs, :call, 2) &&
-            _pr_is_ref(rhs.args[1], @__MODULE__, :_plate_total_value) &&
-            rhs.args[2] in totals && push!(terminal_totals, rhs.args[2])
+        lhs === output || continue
+        total = _pr_finished_total(rhs)
+        total in totals && push!(terminal_totals, total)
     end
     isempty(terminal_totals) && _pr_fail("the program's result is not its plate total")
     # A factored reduction also has a partial total whose adjoint is scaled
