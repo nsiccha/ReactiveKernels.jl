@@ -16,6 +16,15 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.1.298
+
+Binding a model whose `@plate for` holds a data-only `@scan` (a recurrence
+over data within each subject) no longer raises
+`ContractValidationError: [bind] … unsupported expression head do in a data
+definition`. Such a column is evaluated as its kernel graph, as a column with
+a nested plate is, and the names its cell reads exclude the scan step's own
+formals and names.
+
 ## 0.1.297
 
 `prepare_partition_sampler` with `partitioned` (a shared prefix) no longer
