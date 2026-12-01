@@ -16,6 +16,26 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.1.301
+
+A `truncated` or `restricted` bound of a draw in a `@scan` lowers again when it
+is written as a name or as `Inf`. Since 0.1.291, `@scan` checks every argument
+of a draw's constructor as a number where the graph computes it, and the layout
+read that check in place of the bound:
+
+- in a `@plate` cell's `@scan`, a bound named by data or by a parameter
+  (`innovation ~ restricted(Normal(0.2 * h[t - 1], s), lo, hi)`,
+  `h[2] ~ restricted(Flat(), 0, ub)`) or a literal `Inf` was refused at
+  lowering: `truncation bounds must be literals (a finite Real or ±Inf)`;
+- in a model-level `@scan`, a literal infinite bound
+  (`e ~ truncated(Normal(0, sd), lo, Inf)`) failed in generation with
+  `unknown captured value Inf`, and adjacent seeds with the same named bounds
+  took one layout block each instead of sharing one.
+
+The layout reads each bound as written. The draw's density still checks it, so
+a bound that is not a number is refused where the graph computes it, as Julia's
+undotted constructor refuses it.
+
 ## 0.1.300
 
 **Breaking:** the bracketed joint-response form is removed.
