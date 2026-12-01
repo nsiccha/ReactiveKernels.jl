@@ -3882,6 +3882,22 @@ end
 # which its preparation reads after one evaluation. A plate whose call cannot
 # carry one (no preparation collects marks, or the call is at the operand
 # limit) stays inline.
+# A plate whose authored checks its declared argument types cannot prove lowers
+# to two arms (`_plate_runtime_guard`): one without the checks, taken when the
+# argument types prove them, and the checked one. `plate_reverse_report` names
+# the checked arm's program with this reason.
+const _PR_CHECKED_ARM =
+    "the checked arm of a type-guarded plate, run only for argument types its checks do not prove"
+
+# The condition `_plate_runtime_guard` emits: a conjunction of
+# `isconcretetype(T)` and `T <: D` tests, and nothing else.
+function _pr_type_guard(c)
+    Meta.isexpr(c, :&&) && return all(_pr_type_guard, c.args)
+    Meta.isexpr(c, :call, 2) && return _pr_is_ref(c.args[1], Base, :isconcretetype)
+    Meta.isexpr(c, :call, 3) && return c.args[1] == GlobalRef(Core, :(<:))
+    false
+end
+
 function _pr_inline_plate_programs(ast::Expr, kernel, active_ports; tape_slot = nothing)
     outer_active = _pr_body_activity(ast.args[2], Set{Symbol}(active_ports))
     lazy = _pr_lazy_cell_arrays(ast.args[2])
@@ -3891,13 +3907,16 @@ function _pr_inline_plate_programs(ast::Expr, kernel, active_ports; tape_slot = 
     # A tape slot belongs to one preparation and can keep what a rule measures
     # of its constants; a mark cannot (`_pr_cached_exponents`).
     constants = tape_slot === nothing ? nothing : _pr_constant_names(ast.args[2])
-    function replace(node)
+    function replace(node, checked::Bool = false)
         if node isa Expr && node.head === :(=) && node.args[2] isa Expr &&
                 node.args[2].head === :call && first(node.args[2].args) isa _PlateProgram
             ordinal[] += 1
             if sites !== nothing && sites.selected !== nothing
                 push!(sites.selected, Union{})
             end
+            # The checked arm runs only for argument types its checks do not
+            # prove, where a rule's `Float64` schedule never applies.
+            checked && (push!(report, (node.args[1], _PR_CHECKED_ARM)); return node)
             rule, info = _pr_rule_for(node.args[2], outer_active, kernel, lazy, constants)
             push!(report, (node.args[1], rule === nothing ? info : "rule"))
             rule === nothing && return node
@@ -3918,8 +3937,14 @@ function _pr_inline_plate_programs(ast::Expr, kernel, active_ports; tape_slot = 
             condition = Expr(:call, GlobalRef(@__MODULE__, :_pr_rule_applies), rule,
                              Expr(:tuple, operands...), check)
             return Expr(:if, condition, called, node)
+        elseif node isa Expr && node.head === :if && length(node.args) == 3 &&
+                _pr_type_guard(node.args[1])
+            # `if <runtime types prove the checks> fast else checked end`
+            # (`_plate_runtime_guard`, RK 0.1.448).
+            return Expr(:if, node.args[1], replace(node.args[2], checked),
+                        replace(node.args[3], true))
         elseif node isa Expr && node.head !== :quote
-            return Expr(node.head, Any[replace(a) for a in node.args]...)
+            return Expr(node.head, Any[replace(a, checked) for a in node.args]...)
         end
         node
     end

@@ -369,8 +369,13 @@ end
         if name in ("NegativeBinomial2", "truncated Normal", "interval censored Normal",
                     "censored counts")
             # Check every total, including each partition of the censored counts.
-            @test !isempty(report)
-            @test all(r -> last(r) == "rule", report)
+            # A plate whose authored checks its argument types cannot prove has
+            # a second, checked arm (RK 0.1.448), taken only for types the
+            # rule's schedule does not cover; the arm the test's `Float64`
+            # values take is the rule.
+            @test any(r -> last(r) == "rule", report)
+            @test all(r -> last(r) == "rule" ||
+                           last(r) == ReactiveKernels._PR_CHECKED_ARM, report)
         end
     end
 
