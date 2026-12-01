@@ -14,9 +14,12 @@ const ExtremeValue = Laws.gumbel
     logpdf(y::Float64)::Float64 = student_t(exp(logdf), location, scale).logpdf(y)
 end
 
+# `y::Real`: a declared argument type constrains its value without conversion
+# (ReactiveKernels 0.1.443), and the test below binds Float32 observations too.
+# The owned Normal takes a Float64.
 ReactiveKernels.@additive_endpoints logpdf (logkernel, lognormalizer) (y,) @kernel transformed_normal(location::Float64, scale::Float64) = begin
-    logpdf(y::Float64)::Float64 =
-        Laws.normal(location, scale).logpdf(asinh(y)) - log(hypot(1.0, y))
+    logpdf(y::Real)::Float64 =
+        Laws.normal(location, scale).logpdf(1.0 * asinh(y)) - log(hypot(1.0, y))
 end
 ReactiveKernelsPPL.observation_logdensity_split(law::typeof(transformed_normal), ::Type{Float64}) =
     law === transformed_normal
