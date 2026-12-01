@@ -16,6 +16,23 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.1.298
+
+A dotted `@plate` cell accepts a caller-owned law again:
+`y[i] .~ LogDensity.(score, loc[i], sigma)`, where `score` is a function or
+a `@kernel` of the model module. From 0.1.290 on, binding such a model
+failed with `array plate column reads unknown name score`, because the cell
+collected the law's name into a column of its own, as it does a model value.
+
+A dotted cell's argument that names a binding of the model module is one
+object for every index, as it is for a flat response
+(`y .~ LogDensity.(score, loc, sigma)`). This covers a function or kernel
+and any other constant that is neither a number nor an array (a type, a
+constant object), written bare or through a module path (`Laws.score`), in
+any argument position (`LogDensity.(score, SHIFT, loc[i], sigma)`). A model
+name still shadows a module binding of the same name, and a constant number
+or array is still read as an input.
+
 ## 0.1.297
 
 `prepare_partition_sampler` with `partitioned` (a shared prefix) no longer
