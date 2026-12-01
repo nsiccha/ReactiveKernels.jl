@@ -16,6 +16,32 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.1.298
+
+Three repairs to behaviour since 0.1.291 (`7d0f69c2d`, `919894f09`), each restoring what the
+tests and `rkppl-use` describe:
+
+- **A response loop over its own indices binds without the response.** In
+  `@plate for i in eachindex(y); y[i] .~ D.(…); end` (also `axes(y, d)` and `y[:]`) the
+  program read `y` to select the loop's other operands, so a binding without `y` refused
+  predictive queries ("this binding leaves `y` absent …, and this query reads it"). Binding
+  now supplies those indices as the internal input `_rkppl_range_<label>`, from `y` or
+  from its sized stand-in when `y` is absent. One program still serves both bindings.
+- **A dotted cell observed as one value per index draws one value per index.**
+  `predictive_targets` reported `kind = :cells` for every dotted cell, so `y[i] .~
+  Normal.(a + sum(times[rows[i]]), s)` with `y` absent drew one-entry vectors. A dotted
+  cell now draws arrays per index only when its response holds arrays (the bound value, or
+  the type the built program gives an absent one). When an opaque helper hides an array
+  location, drawing and the raw predictive cut again refuse with the error naming
+  `response_cell_ranks`, instead of drawing as if each index held one value. Densities keep
+  Julia's broadcasting.
+- **A latent prior's gathered argument is checked at binding again.**
+  `@plate for j in eachindex(index); z[j] ~ Normal(0, scale[index[j]]); end` with an
+  `index` entry outside `scale`'s declared positions bound silently and failed later with
+  `BoundsError`. Binding now refuses it ("… holds indices outside 1:2"), naming the
+  latent. Entries no cell selects are still not read. Cells chosen by sampled values keep
+  Julia's bounds check at evaluation.
+
 ## 0.1.297
 
 `prepare_partition_sampler` with `partitioned` (a shared prefix) no longer
