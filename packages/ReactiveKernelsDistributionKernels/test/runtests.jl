@@ -792,4 +792,5 @@ include("test_law_docs.jl")
 
 include("test_beta_binomial_logrising.jl")
 include("test_cpp_nb2.jl")
+include("test_cpp_cdfs.jl")
 include("test_beta_binomial_jax.jl")

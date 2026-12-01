@@ -136,6 +136,11 @@ Scalar `zero`, `one` and `floatmax` use the operand's type while retaining
 evaluation of an instance argument. Recorded helpers can provide fixed
 algorithm literals; numerical model settings still belong in runtime HAVEs.
 
+With SpecialFunctions loaded, `loggamma`, `erf` and `erfc` of a floating-point
+operand translate to the C++ standard library's `lgamma`, `erf` and `erfc`.
+Other SpecialFunctions functions, such as `erfcx` and `gamma_inc`, are not
+translated yet.
+
 An external AD compiler can introduce additional math-library symbols. For
 example, ordinary Enzyme reverse differentiation of an active `loggamma`
 call emits `digamma`; an R host can bind it to Rmath's `Rf_digamma`. Source

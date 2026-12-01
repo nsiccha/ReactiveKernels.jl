@@ -16,6 +16,18 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.459
+
+`cpp_source` translates `SpecialFunctions.erf` and `SpecialFunctions.erfc` of a
+`Float64` or `Float32` operand to the C++ standard library's `std::erf` and
+`std::erfc`, in both runtimes. Before, either call raised `CppEmissionError`.
+With it the `cdf` and `ccdf` of the `normal` and `lognormal` distribution
+kernels emit as C++; ordinary Enzyme differentiates the emitted call with its
+own rule for the library function, and the code exports as portable C.
+`erfcx`, which the stable `logcdf` of those kernels uses, has no standard
+library function and is still refused, as is the incomplete gamma function
+`gamma_inc` behind the `gamma` CDF.
+
 ## 0.1.458
 
 A pullback over an array, tuple or NamedTuple output, or over several WANT
