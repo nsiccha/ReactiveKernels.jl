@@ -11016,7 +11016,12 @@ Selected authored plates with a single plate consumer are composed during
 lowering, eliminating the intermediate array. Named ports remain in `p`: asking
 for an intermediate, supplying it as HAVE, or selecting another consumer keeps
 that boundary. Whole-array (`Ref`) consumers and opaque intervening recipes
-also retain their materialization boundary.
+also retain their materialization boundary. So does a plate that is not proven
+to have an array axis or a numeric cell (an argument declared as an array, a
+loop's index vector such as `collect(eachindex(v))`, or a cell that Julia's
+inference shows returns a number): over scalars only, Julia's broadcast returns
+the cell value itself, and a following broadcast reads a collection-valued cell
+by element.
 
 Preparation checks that the program is type stable, from the declared types of
 the HAVE ports where those are concrete and from the bound data. How far it

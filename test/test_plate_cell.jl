@@ -15,8 +15,11 @@ using ReactiveKernels, DifferentiationInterface, Enzyme, Test
 end
 
 # A location plate feeding a density plate, the shape RKPPL emits for an
-# `@plate for` loop with a cell local and an observation.
-@kernel _cell_chain(x, y, s::Float64) = begin
+# `@plate for` loop with a cell local and an observation. `x` is declared a
+# vector: an undeclared `x` might be a scalar, and a plate over scalars returns
+# its cell value itself, so `loc` would not be composed into a `dens` cell
+# (RK 0.1.442, `_compose_authored_plates`).
+@kernel _cell_chain(x::AbstractVector{Float64}, y, s::Float64) = begin
     loc = plate(x) do xi
         exp(xi * s)
     end
@@ -566,7 +569,9 @@ end
 const _CELL_GUARD_CALLS = Ref(0)
 _cell_guard_value(x, scale) = (_CELL_GUARD_CALLS[] += 1; x * scale)
 
-@kernel _cell_guarded_chain(x, present, y, scale::Float64) = begin
+# `x` is declared a vector so that `loc` is composed into the queried cell
+# (see `_cell_chain`).
+@kernel _cell_guarded_chain(x::AbstractVector{Float64}, present, y, scale::Float64) = begin
     loc = plate(x, present) do xi, keep
         keep ? _cell_guard_value(xi, scale) : 0.0
     end
