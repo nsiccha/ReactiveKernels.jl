@@ -947,6 +947,19 @@ end
         Float32(2 * x * 1.0)
     @test only(only(Enzyme.autodiff(Reverse, Const(square), Active, Active(1.5)))) ===
         2 * 1.5 * 1.0
+    # Batch reverse (width 2): a Float32 cell read from and stored to memory
+    # takes each lane's cotangent in its own type, through a scalar rule and
+    # through a vector rule's Float64 result.
+    store!(out, z) = (out[1] = narrow(z[1], b); nothing)
+    z, dz = [x], (Float32[0], Float32[0])
+    Enzyme.autodiff(Reverse, Const(store!), Const,
+        BatchDuplicated(Float32[0], (Float32[1], Float32[2])), BatchDuplicated(z, dz))
+    @test (dz[1][1], dz[2][1]) === (Float32(dy_dx), Float32(2dy_dx))
+    store_square!(out, z) = (out[1] = square(z[1]); nothing)
+    z, dz = [x], (Float32[0], Float32[0])
+    Enzyme.autodiff(Reverse, Const(store_square!), Const,
+        BatchDuplicated(Float32[0], (Float32[1], Float32[2])), BatchDuplicated(z, dz))
+    @test (dz[1][1], dz[2][1]) === (Float32(2 * x * 1.0), Float32(2 * x * 2.0))
 
     # Forward: the tangent of a Float32 primal is Float32, alone, with the
     # primal, and per lane of a batch.
