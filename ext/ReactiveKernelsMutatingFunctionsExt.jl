@@ -473,6 +473,19 @@ end
     cache
 end
 
+# The unary minus of a dense array is its elementwise negation
+# (`broadcast_preserving_zero_d(-, A)`, `abstractarraymath.jl`), so into a
+# cache of the operand's own type and shape `broadcast!` computes the same
+# values with no temporary. An operand whose negation has another element
+# type (`Bool`) never meets such a cache, and a structured array or a view
+# keeps the allocating call, as for the two-operand forms above.
+@inline function MutatingFunctions.apply!!(
+        cache::Array{T,N}, ::typeof(-), a::Array{T,N}) where {T,N}
+    isconcretetype(T) && axes(cache) == axes(a) || return -a
+    Base.Broadcast.broadcast!(-, cache, a)
+    cache
+end
+
 @inline function MutatingFunctions.apply!!(
         cache::Array{T,N}, op::ReactiveKernels._ConcatenateStep{typeof(vcat)},
         args...) where {T,N}

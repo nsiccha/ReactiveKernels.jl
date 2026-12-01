@@ -203,6 +203,12 @@ are recorded in the git history only.
   plate reads was stored first: one more pass and one buffer per call. They
   are counted as the shape queries they are, and both shapes of a Beta with a
   logit mean stay entries the plate computes, as in the allocating program.
+- A non-allocating program negates a dense array into a buffer of its own:
+  `-x`, `-A` and `-(X * b)` no longer allocate the negated copy on every
+  call, with the same values (Julia defines the unary minus of an array as
+  its elementwise negation). The negation of a view, of a structured array
+  and of an array whose negation has another element type (`Bool`) is
+  Julia's call, as before.
 
 ## 0.1.461
 
