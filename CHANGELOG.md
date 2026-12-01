@@ -16,6 +16,22 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.460
+
+The Enzyme adapters of rules made by `scalar_derivative_rule` and
+`derivative_rule` return the cotangent of an `Active` input in that input's
+type, and a `scalar_derivative_rule`'s forward tangent has the primal's type
+(a `derivative_rule`'s forward tangent is its graph's tangent port, as
+before). A graph may accept any real input while declaring its partials
+`Float64`, as the shared softplus (`rk_log1pexp`) and log-rising-factorial
+graphs do since 0.1.444. Reverse mode at an active `Float32` argument then
+returned the `Float64` partial as its cotangent, and Enzyme refused it
+(`ReverseRuleReturnError: Incorrect return type for reverse custom rule ...
+expected : Tuple{Float32}`). Forward mode refused a scalar rule whose primal
+keeps a `Float32` argument's type while its partials are `Float64`.
+The adapters still multiply and sum in the partials' type, then convert the
+result once. Derivatives whose types already match are returned unchanged.
+
 ## 0.1.459
 
 `cpp_source` translates `SpecialFunctions.erf` and `SpecialFunctions.erfc` of a
