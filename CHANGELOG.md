@@ -16,6 +16,19 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.454
+
+A `jax_source` module accepts a prepared `Bool` or sized integer (`Int32`,
+`UInt8`, ...) at a formal that declares that type, as the native kernel does.
+`prepare_data` passes such a value as `StaticInt(value, dtype)`, which
+converts it to the declared dtype as a prepared array is converted and keeps
+that dtype as `declared_dtype`; the functions' declared-argument checks read
+it. Before, every prepared integer scalar was a plain `StaticInt(value)`,
+which reads as the default integer, so `authored argument requires Bool` (or
+`Int32`, ...) was raised while JAX traced the function. A prepared `Int`
+is still `StaticInt(value)`. A `PreparedData` edited by hand passes a
+`Bool` or sized integer the same way, `StaticInt(True, "bool")`.
+
 ## 0.1.453
 
 A value that a cell or partition query computes at one row keeps that row when

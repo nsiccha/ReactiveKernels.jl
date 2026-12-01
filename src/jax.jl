@@ -3764,7 +3764,12 @@ function _jax_authored_argument(ctx, T, x::_PyVal; boundary = false)
         E = eltype(E)
     end
     api = ctx.host === nothing ? "jnp" : "np"
-    a = api * ".asarray(" * x.code * ")"
+    # A static scalar of a function may be a prepared `StaticInt`, an `int`
+    # that converts to the default integer: one of a `Bool` or a sized integer
+    # is read at the dtype it records. A host value is a raw input.
+    code = ctx.host === nothing && R == 0 && x.static && _jax_static_declared(E) ?
+        _jax_helper!(ctx, "_rk_static_array", _JAX_STATIC_ARRAY) * "(" * x.code * ")" : x.code
+    a = api * ".asarray(" * code * ")"
     dtype = _jax_authored_dtype_test(a * ".dtype", E)
     # Records and categorical objects keep their existing typed target ABI.
     # Their Julia storage identity cannot be recovered from that encoding.
@@ -11615,9 +11620,13 @@ function _jax_function!(mod::_JaxModule, fname, p::Plan, types, w; reserve::Bool
             keyed ? names[k] : (push!(scope.used, names[k]); names[k])
         param = keyed ? _jax_param_name(scope.used, key; stable = false) : key
         push!(params, param); push!(inputs, key => T); push!(input_locals, param)
+        # A host input is a known value. A prepared integer is a `StaticInt`
+        # (`prepare_data`), an `int` under `jax.jit` too, so it is known while
+        # tracing (a shape test on it decides then).
+        static = host || names !== nothing && T isa Type && T <: Integer
         _jax_with_function_guard(scope, guard) do
             for declaration in _authored_boundary_declarations(p.graph, v)
-                _jax_authored_argument(ctx, declaration.type, _PyVal(param, T, host); boundary = true)
+                _jax_authored_argument(ctx, declaration.type, _PyVal(param, T, static); boundary = true)
             end
         end
         if host
@@ -11669,10 +11678,6 @@ function _jax_function!(mod::_JaxModule, fname, p::Plan, types, w; reserve::Bool
                 keyed && (scope.prepared_keys[extent] = extent_key)
             end
         end
-        # A prepared integer is a `StaticInt` (`prepare_data`), an `int` under
-        # `jax.jit` too, so it is known while tracing (a shape test on it
-        # decides then).
-        static = names !== nothing && T isa Type && T <: Integer
         # A prepared integer array: ranges over its entries have static
         # bounds that `prepare_data` computes (`_jax_trip_bound`).
         prepared = keyword_from !== nothing && k > keyword_from &&
