@@ -122,9 +122,11 @@ end
 
 # The density given the logarithm of the mean. expm1 retains small deviations
 # when the observation nearly equals the mean. Its reverse rule reuses the
-# exponential of the log ratio.
-@kernel _inverse_gaussian_linked_logpdf(x::Float64, log_mu::Float64, lambda::Float64,
-        log_normalizer::Float64) = begin
+# exponential of the log ratio. The kernel declares no argument types, as
+# Gamma's density kernels do not: its arguments are the law's own declared
+# values, and its call would otherwise be checked on a value the cell computes
+# (the normalizer), which evaluates each cell whole.
+@kernel _inverse_gaussian_linked_logpdf(x, log_mu, lambda, log_normalizer) = begin
     residual::Float64 = if x > 0 && isfinite(x)
         t = log(x) - log_mu
         rk_expm1(t) / sqrt(x)

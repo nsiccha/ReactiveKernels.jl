@@ -1125,8 +1125,14 @@ end
 # while both recipes share the observation logarithm and shape normalizer.
 # The density of a supplied rate reads the law's `rate` and `log_rate`: a cell
 # bound with both takes neither a logarithm nor an exponential.
-@kernel _gamma_rate_logpdf(x::Float64, shape::Float64, rate::Float64, log_rate::Float64,
-        log_shape_gamma::Float64, log_x::Float64) = begin
+# The two density kernels declare no argument types. Every argument is a
+# declared formal or a typed local of the law that calls them, so a
+# declaration here would only check those values again; and a call whose check
+# reads several values a cell computes independently (the observation's
+# logarithm, the log rate, the shape's log gamma) is evaluated whole in every
+# cell, checks first (RK 0.1.448), where a log coordinate that every cell
+# shares would be converted in every cell.
+@kernel _gamma_rate_logpdf(x, shape, rate, log_rate, log_shape_gamma, log_x) = begin
     value::Float64 = (x >= 0 || isnan(x)) & (shape > 0) & (log_rate > -Inf) ?
         (x == Inf ? -Inf : shape * log_rate - log_shape_gamma +
          (x == 0 && shape == 1 ? 0.0 : (shape - 1) * log_x) - rate * x) : -Inf
@@ -1184,8 +1190,7 @@ const _gamma_beyond_logpdf = scalar_derivative_rule(_gamma_beyond_logpdf_graph;
                 log_shape_gamma = :d_log_shape_gamma),
     name = :_gamma_beyond_logpdf)
 
-@kernel _gamma_linked_logpdf(x::Float64, shape::Float64, log_rate::Float64,
-        log_shape_gamma::Float64, log_x::Float64) = begin
+@kernel _gamma_linked_logpdf(x, shape, log_rate, log_shape_gamma, log_x) = begin
     # The rate where it is representable: the reciprocal scale of `-log_rate`,
     # stated, read and costed as a density's reciprocal is (see
     # `_reciprocal_link`). Select the ordinary density where its observation
