@@ -16,6 +16,25 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.451
+
+`jax_source` emits two reads differently; values and gradients are unchanged.
+
+A scan step that reads one row of a record table whose fields share a type
+reads it from the table's columns stacked into one array before the scan. Each
+round then has one gather for the table and, in reverse, one scatter of
+adjacent fields. Read column by column, as before, every field had a gather
+and a reverse scatter of its own in every round, and under `vmap` each of
+them touched one entry per lane of a separate array. A read that already
+becomes a scanned input (a scan with a guarded read) is emitted as before.
+
+An arm of a run-time branch that reads fixed entries of an array defined
+before the branch (`k[1]`, `P[2, 1]`) reads them before it. Under `vmap`,
+`jax.lax.cond` selects every value its arms capture once per lane, so an arm
+that captured the array made each such read, and its reverse, as wide as the
+array for every lane. The arms now capture the numbers. An array that an arm
+itself builds or writes is read inside that arm.
+
 ## 0.1.450
 
 A statement that is one whole column of a matrix, `r = P[:, t]`, costs no more
