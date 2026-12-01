@@ -350,20 +350,23 @@ end
         z::Float64 = standardized(x)
         standard_student_t(nu).logpdf(z) - log_scale
     end
+    # An infinite x is the same infinite z for every location and scale; the
+    # lazy arms return it as a constant, without the arithmetic whose slope in
+    # the scale is infinite where the standard tail's is zero (0 * Inf = NaN).
     cdf(x::Float64)::Float64 = begin
-        z::Float64 = standardized(x)
+        z::Float64 = x == Inf ? Inf : (x == -Inf ? -Inf : standardized(x))
         standard_student_t(nu).cdf(z)
     end
     ccdf(x::Float64)::Float64 = begin
-        z::Float64 = standardized(x)
+        z::Float64 = x == Inf ? Inf : (x == -Inf ? -Inf : standardized(x))
         standard_student_t(nu).ccdf(z)
     end
     logcdf(x::Float64)::Float64 = begin
-        z::Float64 = standardized(x)
+        z::Float64 = x == Inf ? Inf : (x == -Inf ? -Inf : standardized(x))
         standard_student_t(nu).logcdf(z)
     end
     logccdf(x::Float64)::Float64 = begin
-        z::Float64 = standardized(x)
+        z::Float64 = x == Inf ? Inf : (x == -Inf ? -Inf : standardized(x))
         standard_student_t(nu).logccdf(z)
     end
     quantile(p::Float64)::Float64 = begin
@@ -624,16 +627,22 @@ using ReactiveKernelsDistributionKernels.DistributionKernelSources: _normal_logc
         jacobian::Float64 = x <= 0 ? 0.0 : log_x
         normal(location, scale).logpdf(log_x) - jacobian
     end
-    # Off the support every tail endpoint is constant in the parameters; the
-    # lazy arm returns it before the normal endpoint sees log(x) = -Inf.
-    cdf(x::Float64)::Float64 =
-        x <= 0 ? 0.0 : normal(location, scale).cdf(log(x))
-    ccdf(x::Float64)::Float64 =
-        x <= 0 ? 1.0 : normal(location, scale).ccdf(log(x))
-    logcdf(x::Float64)::Float64 =
-        x <= 0 ? -Inf : normal(location, scale).logcdf(log(x))
-    logccdf(x::Float64)::Float64 =
-        x <= 0 ? 0.0 : normal(location, scale).logccdf(log(x))
+    cdf(x::Float64)::Float64 = begin
+        log_x::Float64 = x <= 0 ? -Inf : log(x)
+        normal(location, scale).cdf(log_x)
+    end
+    ccdf(x::Float64)::Float64 = begin
+        log_x::Float64 = x <= 0 ? -Inf : log(x)
+        normal(location, scale).ccdf(log_x)
+    end
+    logcdf(x::Float64)::Float64 = begin
+        log_x::Float64 = x <= 0 ? -Inf : log(x)
+        normal(location, scale).logcdf(log_x)
+    end
+    logccdf(x::Float64)::Float64 = begin
+        log_x::Float64 = x <= 0 ? -Inf : log(x)
+        normal(location, scale).logccdf(log_x)
+    end
     quantile(p::Float64)::Float64 = begin
         z::Float64 = standard_normal.quantile(p)
         inv(standardized_log, z)
@@ -922,12 +931,16 @@ using SpecialFunctions: gamma_inc, gamma_inc_inv
              (x == 0 && shape == 1 ? 0.0 : (shape - 1) * log_x) - rate * x) :
             -Inf
     end
+    # Off the support and at x = Inf the tails are constant; the lazy arms
+    # return them before rate * x, whose slope in the rate is infinite there.
     cdf(x::Float64)::Float64 =
-        x <= 0 ? 0.0 : first(gamma_inc(shape, rate * x))
+        x <= 0 ? 0.0 : (x == Inf ? 1.0 : first(gamma_inc(shape, rate * x)))
     ccdf(x::Float64)::Float64 =
-        x <= 0 ? 1.0 : last(gamma_inc(shape, rate * x))
-    logcdf(x::Float64)::Float64 = _gamma_log_tail(shape, rate * x, log_shape_gamma, false)
-    logccdf(x::Float64)::Float64 = _gamma_log_tail(shape, rate * x, log_shape_gamma, true)
+        x <= 0 ? 1.0 : (x == Inf ? 0.0 : last(gamma_inc(shape, rate * x)))
+    logcdf(x::Float64)::Float64 = x <= 0 ? -Inf : (x == Inf ? 0.0 :
+        _gamma_log_tail(shape, rate * x, log_shape_gamma, false))
+    logccdf(x::Float64)::Float64 = x <= 0 ? 0.0 : (x == Inf ? -Inf :
+        _gamma_log_tail(shape, rate * x, log_shape_gamma, true))
     quantile(p::Float64)::Float64 = gamma_inc_inv(shape, p, 1 - p) / rate
 end
 """
