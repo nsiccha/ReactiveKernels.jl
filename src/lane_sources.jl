@@ -112,13 +112,12 @@ function _lane_kernel(p::Plan)
     length(p.want) == 1 || return nothing
     p = _lane_fuse_gathered_sums(p)
     g = p.graph
-    cid = canon_id(g, only(p.want).id)
-    any(v -> canon_id(g, v.id) == cid, p.have) && return nothing
-    producer = get(p.producer, cid, nothing)
-    producer isa Recipe && _replicated_lane_producer(producer) || return nothing
+    cid = _lane_filled_value(p, canon_id(g, only(p.want).id))
+    cid === nothing && return nothing
     output = gensym(:lane_output)
     recycle = Pair{ValueId,Symbol}[cid => output]
     excluded = Set(canon_id(g, v.id) for v in vcat(p.want, p.have))
+    push!(excluded, cid)
     scratch = Symbol[]
     for v in _lane_slot_values(p, excluded)
         slot = gensym(Symbol(v.name, :_lane_slot))
@@ -141,6 +140,28 @@ function _lane_kernel(p::Plan)
         Expr(:tuple, _CONSTANTS_ARG, _CALLABLES_ARG, output, slots, inputs...), body)
     _LaneKernel{length(scratch) + length(cell_slots)}(
         compile(wrapper), Tuple(constants), _native_table(wrapper, Tuple(callables)))
+end
+
+# The id of the value whose destination form fills a lane kernel's output:
+# the WANT `cid`, or the value the WANT is assigned from, or `nothing`. An
+# assignment between values of different type annotations keeps an identity
+# recipe (`_kernel_alias!`): a rule graph's `y::Vector{Float64} = child(ts, q)`
+# over the child's untyped result, where the native body declares `y` and so
+# converts (RK 0.1.442), or an untyped `y = child(ts, q)` over a child whose
+# own result is annotated. The destination form fills the assigned value; the
+# identity, kept in the body, returns that buffer itself, or converts it into
+# a fresh value where the declared type differs, as the ordinary call does.
+function _lane_filled_value(p::Plan, cid::ValueId)
+    g = p.graph
+    while true
+        any(v -> canon_id(g, v.id) == cid, p.have) && return nothing
+        producer = get(p.producer, cid, nothing)
+        producer isa Recipe || return nothing
+        _replicated_lane_producer(producer) && return cid
+        producer.op === identity && length(producer.inputs) == 1 &&
+            length(producer.outputs) == 1 || return nothing
+        cid = canon_id(g, only(producer.inputs).id)
+    end
 end
 
 # The lane kernel of an RK-owned callee, or `nothing`: a rule's

@@ -50,6 +50,65 @@ end
 const choice_rule = derivative_rule(choice_graph; primal = :y, covector = :y_bar,
     cotangents = (ts = :ts_bar, q = :q_bar, flag = :flag_bar), name = :choice_rule)
 
+# The primal assigns an integer plate's result to a Float64 typed local, so
+# the assignment's conversion is not the identity: the lane kernel fills the
+# plate's buffer, then converts it into a fresh vector, as the ordinary call
+# does (snag ran-test-test-po-f82ded21).
+@kernel counts(ts, q) = begin
+    y = plate(ts, Ref(q)) do t, q
+        round(Int, q[1] * t)
+    end
+    return y
+end
+
+@kernel counts_graph(ts::Vector{Float64}, q::Vector{Float64}, y_bar::Vector{Float64}) = begin
+    y::Vector{Float64} = counts(ts, q)
+    ts_bar::Vector{Float64} = 0.0 .* y_bar
+    q_bar::Vector{Float64} = [sum(y_bar .* y) / q[1], 0.0]
+    return y, ts_bar, q_bar
+end
+const counts_rule = derivative_rule(counts_graph; primal = :y, covector = :y_bar,
+    cotangents = (ts = :ts_bar, q = :q_bar), name = :counts_rule)
+
+@kernel counts_top(theta, q, ts) = begin
+    p = q .* theta
+    u = counts_rule(ts, p)
+    return u
+end
+
+# The child annotates its own result and the primal does not; the assignment
+# between the two annotations keeps an identity recipe too.
+@kernel decay_typed(ts, q) = begin
+    y::Vector{Float64} = plate(ts, Ref(q)) do t, q
+        q[1] * exp(-q[2] * t)
+    end
+    return y
+end
+
+@kernel typed_child_graph(ts::Vector{Float64}, q::Vector{Float64},
+        y_bar::Vector{Float64}) = begin
+    y = decay_typed(ts, q)
+    ts_bar::Vector{Float64} = -q[2] .* y_bar .* y
+    q_bar::Vector{Float64} = [sum(y_bar .* y) / q[1], -sum(y_bar .* ts .* y)]
+    return y, ts_bar, q_bar
+end
+const typed_child_rule = derivative_rule(typed_child_graph; primal = :y,
+    covector = :y_bar, cotangents = (ts = :ts_bar, q = :q_bar), name = :typed_child_rule)
+
+@kernel typed_child_cells(theta, subjects, ts) = begin
+    totals = plate(subjects) do treatments
+        units = plate(treatments) do gp
+            p = gp .* theta
+            typed_child_rule(ts, p)
+        end
+        sums = plate(units) do u
+            sum(u)
+        end
+        sum(sums)
+    end
+    return totals
+end
+
 # A subject plate whose cell runs a plate over treatments; each treatment's
 # unit vector comes from one of the callees.
 @kernel rule_cells(theta, subjects, ts) = begin
@@ -178,6 +237,7 @@ readers_of(spec, schedule) =
     theta, subjects = subjects_input(5, 3, 4)
     ts = times(40)
     cases = ((rule_cells, (theta, subjects, ts)),
+             (typed_child_cells, (theta, subjects, ts)),
              (arm_cells, (theta, subjects, ts, true)),
              (arm_cells, (theta, subjects, ts, false)),
              (choice_cells, (theta, subjects, ts, true)),
@@ -206,14 +266,29 @@ readers_of(spec, schedule) =
     for r in readers_of(qualified_top, schedule), call in 1:2
         @test isequal(r(theta, q, ts), expected)
     end
+    expected = reference(counts_top, theta, q, ts)
+    @test eltype(expected) === Float64
+    for r in readers_of(counts_top, schedule), call in 1:2
+        out = r(theta, q, ts)
+        @test isequal(out, expected)
+        @test eltype(out) === Float64
+    end
 end
 
 @testset "callee lanes: lowering" begin
-    for spec in (rule_cells, arm_cells, choice_cells, qualified_cells, qualified_top)
+    for spec in (rule_cells, typed_child_cells, arm_cells, choice_cells, qualified_cells,
+                 qualified_top, counts_top)
         @test occursin("_lane_call", string(code_expr(vectorize(spec; batched = :theta, reuse = true))))
         # Outside a position residual the callee keeps its ordinary call.
         @test !occursin("_lane_call", string(code_expr(prepare(spec))))
     end
+    # Each rule's primal is assigned a child's result across two type
+    # annotations (`y::Vector{Float64} = decay(ts, q)`, or `y = decay_typed(ts,
+    # q)`), which keeps an identity recipe (RK 0.1.442). Its lane kernel fills
+    # the child's plate and keeps the identity (snag ran-test-test-po-f82ded21).
+    @test getfield(decay_rule, :lane) !== nothing
+    @test getfield(counts_rule, :lane) !== nothing
+    @test getfield(typed_child_rule, :lane) !== nothing
     # A rule whose graph holds a plate keeps that cut's source plan for source
     # backends, so it is not an isbits value as a whole (RK 0.1.293). The
     # tables its native calls read are, its call is inferred, and its primal
@@ -230,7 +305,8 @@ end
 @testset "callee lanes: borrowed reads reuse the callees' buffers" begin
     ts = times(500)
     unit = sizeof(Float64) * length(ts)
-    for (spec, extra) in ((rule_cells, ()), (arm_cells, (true,)), (arm_cells, (false,)),
+    for (spec, extra) in ((rule_cells, ()), (typed_child_cells, ()),
+                          (arm_cells, (true,)), (arm_cells, (false,)),
                           (choice_cells, (true,)), (choice_cells, (false,)),
                           (qualified_cells, (true,)), (qualified_cells, (false,)))
         r = copy(vectorize(spec; batched = :theta, reuse = true))
