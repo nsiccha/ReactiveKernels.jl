@@ -2,21 +2,24 @@ LLVM-CBE compiler-compatibility experiment
 Upstream base: a13fcf3b27079f4989902594b7c72f81f75c5357
 
 Apply llvm-cbe-compat.patch, then llvm-cbe-freeze.patch,
-llvm-cbe-bit-counts.patch, llvm-cbe-bool-vectors.patch and
-llvm-cbe-aggregate-chains.patch to a separate upstream checkout, rebuild its
+llvm-cbe-bit-counts.patch, llvm-cbe-bool-vectors.patch,
+llvm-cbe-aggregate-chains.patch, llvm-cbe-fpclass.patch and
+llvm-cbe-lowered-prototypes.patch to a separate upstream checkout, rebuild its
 llvm-cbe executable, then run:
   bash check_cbe_compat.sh /path/to/llvm-cbe NEW_OUTPUT_DIR gcc clang-21 clang-22
 llvm-cbe-int-widths.patch (see llvm-cbe-int-widths.txt) may be applied as
 well; the patches after the compat patch apply in any order, each order gives
 the same source, and the script passes with and without it.
 The script regenerates C from cbe_compat.ll, cbe_freeze.ll, cbe_bit_counts.ll,
-cbe_bool_vectors.ll and cbe_aggregate_chains.ll; it never rewrites emitted C.
-It compares the freeze results, the bit counts, the vectors of i1 and the
-insertvalue chains with LLVM's own code for the same module, built by clang-22
+cbe_bool_vectors.ll, cbe_aggregate_chains.ll, cbe_fpclass.ll and
+cbe_lowered_prototypes.ll; it never rewrites emitted C.
+It compares the freeze results, the bit counts, the vectors of i1, the
+insertvalue chains, the floating-point class tests and the calls after
+lowered intrinsics with LLVM's own code for the same module, built by clang-22
 (LLVM_REFERENCE_CLANG names another Clang). It also checks that a freeze, a
-llvm.experimental.cttz.elts or a bitcast of a vector of i1 that the exporter
-cannot lower reports its function and instruction in release builds, with a
-nonzero exit rather than a signal.
+llvm.experimental.cttz.elts, a bitcast of a vector of i1 or a llvm.is.fpclass
+that the exporter cannot lower reports its function and instruction in release
+builds, with a nonzero exit rather than a signal.
 
 Fixes and demonstrated failures:
 - LLVM allocsize parameter indices are zero based; GNU/Clang C alloc_size
@@ -285,6 +288,89 @@ standards, the exporter built with all six patches:
   killed by the host's out-of-memory guard. The model's sanitizer harness
   then passed with the new C: 42 points, 20 repetitions each, inputs bitwise
   preserved and repeats identical.
+
+floating-point class tests (llvm-cbe-fpclass.patch; it also applies to
+upstream alone and to upstream with only the compatibility patch):
+- Clang -O2 folds ordinary comparisons into llvm.is.fpclass, for example
+  `x < 0 || isinf(x) && x > 0` into a test with mask 540. The RK gamma log
+  density has that guard. Upstream CBE hands the intrinsic to LLVM's
+  IntrinsicLowering, which aborts ("Code generator does not support intrinsic
+  function 'llvm.is.fpclass.f64'", exit 134).
+- Semantics, https://llvm.org/docs/LangRef.html#llvm-is-fpclass: true if the
+  operand is in one of the classes the immediate mask names, bit k for class
+  k: 0 signaling NaN, 1 quiet NaN, 2 -infinity, 3 -normal, 4 -subnormal,
+  5 -0, 6 +0, 7 +subnormal, 8 +normal, 9 +infinity. The test raises no
+  floating-point exception and does not depend on the floating-point
+  environment; a subnormal operand is subnormal even where subnormals are
+  flushed to zero.
+- The helper, one per type, takes the mask as its second argument and returns
+  its bit for the operand's class. It reads the class from the IEEE encoding
+  through a union with the unsigned integer of the same width, as every other
+  bitcast here does, so no floating-point operation touches the operand. A
+  NaN is quiet when the most significant bit of its significand is set. C's
+  isnan, isinf and fpclassify would not do: under -ffast-math a compiler may
+  assume there is no NaN or infinity. float and double and fixed vectors of
+  them are exported; a vector calls the scalar helper once per element.
+- Not lowered, refused with the instruction and function named: a scalable
+  vector (cbe_unsupported_fpclass_scalable.ll), and half, bfloat, x86_fp80
+  (cbe_unsupported_fpclass_fp80.ll), fp128 and ppc_fp128. x86_fp80 has an
+  explicit integer bit and encodings that are in none of the IEEE classes.
+  CBE prints no C type for half or bfloat in any case.
+
+2026-12-01 floating-point class evidence on x86_64 Linux, same compilers and
+standards, the exporter built with all eight patches:
+- check_cbe_compat.sh: cbe_fpclass.ll tests float and double with 22 masks
+  (none, each class alone, the unions NaN, infinity, normal, subnormal, zero,
+  finite, positive, negative, not NaN, every class, and 540), and <2 x double>
+  and <4 x float> with five of them. The driver gives each function 4,032
+  encodings per type: both signs of 16 boundary encodings (the smallest and
+  largest subnormals and normals, the quiet bit alone, signaling NaNs with
+  the lowest and highest payloads) and 4,000 random ones spread over the
+  classes. It compares every result, LLVM's included, with the class from
+  isnan, fpclassify and signbit and the quiet bit. All six builds print
+  exactly what LLVM's own code prints (56 lines), and so does the generated C
+  built with -ffast-math by each compiler.
+- Controls: the exporter without this patch aborts on the module. Three
+  wrong variants of the generated C (quiet bit inverted, the boundary between
+  subnormal and normal one off, signs swapped) fail the driver with 9,392, 52
+  and 48,856 wrong results. A helper written with isnan, fpclassify and
+  signbit passes at -O2 but gives 12,870 (GCC) and 12,168 (Clang 22) wrong
+  results with -ffast-math.
+- The unchanged static-activity EpiNow2 observation gradient with estimated
+  parameter priors (optimized.ll, SHA-256 c0d4a4f4...734a, three
+  llvm.is.fpclass.f64 calls with mask 540) exports, and so does its 57-point
+  stage (8976a334...ded1). Built as the model builds it (GCC 15.2 and Clang
+  21, -std=gnu17 -O2), its C passes the model's compiled check: 24 and 57
+  points against an independent R oracle, finite differences and Stan, and
+  the 30 accepted combined-model points. Every value and gradient entry is
+  bit-identical to LLVM 21's own code for the same IR: 24 values and 330
+  gradient entries, and 57 and 870. Not timed.
+
+prototypes of lowered intrinsics (llvm-cbe-lowered-prototypes.patch; it also
+applies to upstream alone and to upstream with only the compatibility patch):
+- After LLVM's IntrinsicLowering replaces an intrinsic call, upstream CBE
+  prints a prototype for the function called by the instruction now in the
+  call's place, if the module defines it. When the lowering erased the call,
+  as it does llvm.lifetime.start and llvm.lifetime.end, that is the next,
+  unrelated instruction. The prototype has no static, so for an internal
+  function it contradicts the function's declaration and GCC 15.2, Clang 21
+  and Clang 22 reject the C ("static declaration of ... follows non-static
+  declaration"). In the EpiNow2 observation gradient two llvm.lifetime.start
+  calls directly precede the call to its internal augmented forward pass.
+- The patch notes the instruction after the intrinsic before lowering it and
+  prints prototypes only for calls between the lowering's first instruction
+  and that one: none when the call was erased, and every call the lowering
+  inserted, not only the first.
+
+2026-12-01 lowered-intrinsic evidence on x86_64 Linux, same compilers and
+standards:
+- check_cbe_compat.sh: cbe_lowered_prototypes.ll calls an internal function
+  directly after llvm.lifetime.start, the same at the start of a block, and
+  directly after llvm.memset, which is lowered to a call. All six builds print
+  exactly what LLVM's own code prints (24 lines).
+- Control: from the exporter without this patch the module's C does not build
+  with any of the three compilers. Neither did the EpiNow2 observation
+  gradient's C before this patch; the results above are with it.
 
 All generated model C is exporter output without textual postprocessing.
 The isolated build did not replace the parent's existing cbe-build22.
