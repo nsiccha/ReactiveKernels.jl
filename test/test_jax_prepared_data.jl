@@ -65,6 +65,15 @@ for data in (prepared, plain, jax.device_put(prepared), jax.tree_util.tree_map(n
 for name in names:
     for a, b in zip(jax.tree_util.tree_leaves(prepared[name]), jax.tree_util.tree_leaves(plain[name])):
         assert np.array_equal(a, b) and np.asarray(a).dtype == np.asarray(b).dtype, name
+# Inside a trace, a packed value of two or more dimensions is read with the row-major
+# layout an argument has, not left to XLA (snag `packed-preparedd-20adb5a4`); a scalar
+# or vector needs no pin. The traced reads equal the dict's values.
+wide = sum(np.ndim(l) >= 2 for l in jax.tree_util.tree_leaves(plain) if isinstance(l, np.ndarray))
+assert wide >= 1, "the toy's prepared data should hold an array of two or more dimensions"
+lowered = jax.jit(lambda d: dict(d)).lower(prepared)
+assert lowered.as_text().count("@LayoutConstraint") == wide, (lowered.as_text().count("@LayoutConstraint"), wide)
+for a, b in zip(jax.tree_util.tree_leaves(jax.jit(lambda d: dict(d))(prepared)), jax.tree_util.tree_leaves(plain)):
+    assert np.array_equal(np.asarray(a), np.asarray(b)), (a, b)
 np.testing.assert_allclose(jax.jit(rows.score)(0.3, **prepared), expected, rtol=1e-12)
 try:
     prepared[names[0]] = 1

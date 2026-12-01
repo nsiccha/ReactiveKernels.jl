@@ -1,8 +1,8 @@
 # Changelog
 
-## 0.1.20
+## 0.1.21
 
-Requires ReactiveKernels 0.1.444.
+Requires ReactiveKernels 0.1.455.
 
 - More laws take a parameter in link space, each as a recipe from a named
   port that `ReactiveKernels.kernel_input_port` finds: `gamma` gains `log_mu`
@@ -58,6 +58,19 @@ Requires ReactiveKernels 0.1.444.
   as it does given `r` (0.1.19). It shifts the shape by one only where the
   shape is below the smallest normal number, so an ordinary shape costs the
   two log-gammas of a long count and no more.
+
+## 0.1.20
+
+- `dirichlet_multinomial` reads the same recorded Stirling-threshold helper
+  as the owned log-rising-factorial source. Its numerical threshold is
+  unchanged. Requires ReactiveKernels 0.1.444, which also supports C++
+  emission of the composed `negative_binomial2` density with runtime counts,
+  means and precisions. Ordinary Enzyme differentiation of an active
+  log-gamma call needs a `digamma` math-library symbol; an R host can bind
+  that emitted symbol to Rmath's `Rf_digamma`. Primal acceptance is verified;
+  the tested ordinary-Enzyme21 builds still fail NB2 precision-gradient
+  acceptance. The backend-only reproducer is retained under
+  `benchmark/cpp_export/nb2_reverse.txt` in the repository root.
 
 ## 0.1.19
 

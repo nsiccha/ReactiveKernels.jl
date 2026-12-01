@@ -1,0 +1,202 @@
+diff --git a/lib/Target/CBackend/CBackend.cpp b/lib/Target/CBackend/CBackend.cpp
+index 560c4b2..e195a03 100644
+--- a/lib/Target/CBackend/CBackend.cpp
++++ b/lib/Target/CBackend/CBackend.cpp
+@@ -144,6 +144,13 @@ static bool isConstantNull(Value *V) {
+   return false;
+ }
+ 
++// A vector of i1. Each element is an llvm_cbe_bool, one byte holding 0 or 1,
++// while LLVM packs such a vector into one bit per element.
++static bool isBoolVector(Type *Ty) {
++  auto *VTy = dyn_cast<VectorType>(Ty);
++  return VTy && VTy->getElementType()->isIntegerTy(1);
++}
++
+ static bool isEmptyType(Type *Ty) {
+   if (StructType *STy = dyn_cast<StructType>(Ty))
+     return STy->getNumElements() == 0 ||
+@@ -2640,6 +2647,7 @@ void CWriter::generateHeader(Module &M) {
+       switch (I->getIntrinsicID()) {
+       default:
+         continue;
++      case Intrinsic::experimental_cttz_elts:
+       case Intrinsic::uadd_with_overflow:
+       case Intrinsic::sadd_with_overflow:
+       case Intrinsic::usub_with_overflow:
+@@ -3005,7 +3013,10 @@ void CWriter::generateHeader(Module &M) {
+     Out << "(";
+     printTypeName(Out, SrcTy, SrcSigned);
+     Out << " in) {\n";
+-    if (opcode == Instruction::BitCast) {
++    if (opcode == Instruction::BitCast &&
++        (isBoolVector(SrcTy) || isBoolVector(DstTy))) {
++      printBoolVectorBitCast(Out, SrcTy, DstTy, SrcSigned, DstSigned);
++    } else if (opcode == Instruction::BitCast) {
+       Out << "  union {\n    ";
+       printTypeName(Out, SrcTy, SrcSigned);
+       Out << " in;\n    ";
+@@ -3018,8 +3029,22 @@ void CWriter::generateHeader(Module &M) {
+       Out << " out;\n";
+       unsigned n, l = NumberOfElements(cast<VectorType>(DstTy));
+       cwriter_assert(cast<FixedVectorType>(SrcTy)->getNumElements() == l);
++      // The scalar casts' rules for i1, an unsigned char holding 0 or 1: a
++      // sext out of it makes true all ones, and a trunc into it keeps bit 0.
++      Type *DstEltTy = cast<VectorType>(DstTy)->getElementType();
++      bool SExtBool = opcode == Instruction::SExt && isBoolVector(SrcTy);
++      bool TruncBool = opcode == Instruction::Trunc && isBoolVector(DstTy);
+       for (n = 0; n < l; n++) {
+-        Out << "  out.vector[" << n << "] = in.vector[" << n << "];\n";
++        Out << "  out.vector[" << n << "] = ";
++        if (SExtBool) {
++          Out << "-(";
++          printTypeName(Out, DstEltTy, false);
++          Out << ")";
++        }
++        Out << "in.vector[" << n << "]";
++        if (TruncBool)
++          Out << " & 1";
++        Out << ";\n";
+       }
+       Out << "  return out;\n}\n";
+     } else {
+@@ -4529,6 +4554,15 @@ void CWriter::visitCastInst(CastInst &I) {
+   Type *DstTy = I.getType();
+   Type *SrcTy = I.getOperand(0)->getType();
+ 
++  if (I.getOpcode() == Instruction::BitCast &&
++      (isBoolVector(SrcTy) || isBoolVector(DstTy))) {
++    if (isa<ScalableVectorType>(SrcTy) || isa<ScalableVectorType>(DstTy))
++      errorWithMessage("a bitcast of a scalable vector is not supported");
++    if (TD->getTypeSizeInBits(SrcTy).getFixedValue() % 8 != 0)
++      errorWithMessage("a bitcast of a vector of i1 that is not a whole "
++                       "number of bytes is not supported");
++  }
++
+   if (DstTy->isVectorTy() || SrcTy->isVectorTy() ||
+       DstTy->getPrimitiveSizeInBits() > 64 ||
+       SrcTy->getPrimitiveSizeInBits() > 64) {
+@@ -4778,6 +4812,39 @@ void CWriter::printIntrinsicDefinition(FunctionType *funT, unsigned Opcode,
+   }
+   cwriter_assert(numParams > 0 && numParams < 26);
+ 
++  if (Opcode == Intrinsic::experimental_cttz_elts) {
++    // r is the index of the first element, counting from element 0, that is
++    // not zero, and the element count when every element is zero. LLVM makes
++    // that last result poison when b, is_zero_poison, is true; returning the
++    // count then too is one of its allowed values. Element 0 is the trailing
++    // element whatever the endianness. The lanes are tested from the last to
++    // the first, so the first nonzero lane is the one assigned last.
++    // visitBuiltinCall refuses a scalable vector at each call.
++    auto *VecT = dyn_cast<FixedVectorType>(elemT);
++    if (!VecT)
++      errorWithMessage(
++          "llvm.experimental.cttz.elts of a scalable vector is not supported");
++    unsigned NumElts = VecT->getNumElements();
++    Type *EltT = VecT->getElementType();
++    Out << "static __forceinline ";
++    printTypeName(Out, retT);
++    Out << " " << OpName << "(";
++    printTypeName(Out, elemT);
++    Out << " a, ";
++    printTypeName(Out, funT->getParamType(1));
++    Out << " b) {\n  ";
++    printTypeName(Out, retT);
++    Out << " r = " << NumElts << ";\n";
++    for (unsigned n = NumElts; n-- > 0;) {
++      // An i1 element is its bit 0; a wider element is nonzero if any bit is.
++      Out << "  if (a.vector[" << n << "]"
++          << (EltT->isIntegerTy(1) ? " & 1" : " != 0") << ") r = " << n
++          << ";\n";
++    }
++    Out << "  return r;\n}\n";
++    return;
++  }
++
+   if (isa<VectorType>(retT)) {
+     // this looks general, but is only actually used for ctpop, ctlz, cttz
+     Type **devecFunParams = (Type **)alloca(sizeof(Type *) * numParams);
+@@ -5085,6 +5152,50 @@ void CWriter::printIntrinsicDefinition(Function &F, raw_ostream &Out) {
+   printIntrinsicDefinition(funT, Opcode, OpName, Out);
+ }
+ 
++// The body of the helper for a bitcast from or to a vector of i1. LLVM defines
++// the bitcast through its integer of one bit per element: element 0 is its
++// least significant bit on a little-endian target and its most significant on
++// a big-endian one, and that integer is stored like any other. So element i is
++// bit i % 8 of byte i / 8 of the stored value in little-endian order, and bit
++// 7 - i % 8 in big-endian order. The other type shares those bytes through a
++// union, as in every other bitcast here.
++void CWriter::printBoolVectorBitCast(raw_ostream &Out, Type *SrcTy,
++                                     Type *DstTy, bool SrcSigned,
++                                     bool DstSigned) {
++  if (isBoolVector(SrcTy) && isBoolVector(DstTy)) {
++    Out << "  return in;\n}\n";
++    return;
++  }
++  bool FromBools = isBoolVector(SrcTy);
++  Type *Bools = FromBools ? SrcTy : DstTy;
++  Type *Other = FromBools ? DstTy : SrcTy;
++  unsigned NumElts = cast<FixedVectorType>(Bools)->getNumElements();
++  bool BigEndian = TD->isBigEndian();
++  Out << "  union {\n    unsigned char bits[" << NumElts / 8 << "];\n    ";
++  printTypeName(Out, Other, FromBools ? DstSigned : SrcSigned);
++  Out << " value;\n  } cast;\n";
++  if (FromBools) {
++    for (unsigned Byte = 0; Byte < NumElts / 8; ++Byte) {
++      Out << "  cast.bits[" << Byte << "] = (unsigned char)(";
++      for (unsigned Bit = 0; Bit < 8; ++Bit) {
++        unsigned Elt = 8 * Byte + Bit;
++        Out << (Bit ? " | " : "") << "((in.vector[" << Elt << "] & 1) << "
++            << (BigEndian ? 7 - Bit : Bit) << ")";
++      }
++      Out << ");\n";
++    }
++    Out << "  return cast.value;\n}\n";
++    return;
++  }
++  Out << "  ";
++  printTypeName(Out, DstTy, DstSigned);
++  Out << " out;\n  cast.value = in;\n";
++  for (unsigned Elt = 0; Elt < NumElts; ++Elt)
++    Out << "  out.vector[" << Elt << "] = (cast.bits[" << Elt / 8 << "] >> "
++        << (BigEndian ? 7 - Elt % 8 : Elt % 8) << ") & 1;\n";
++  Out << "  return out;\n}\n";
++}
++
+ bool CWriter::lowerIntrinsics(Function &F) {
+   bool LoweredAny = false;
+ 
+@@ -5144,6 +5255,7 @@ bool CWriter::lowerIntrinsics(Function &F) {
+           case Intrinsic::smax:
+           case Intrinsic::abs:
+           case Intrinsic::is_constant:
++          case Intrinsic::experimental_cttz_elts:
+             // We directly implement these intrinsics
+             break;
+ 
+@@ -5476,6 +5588,11 @@ bool CWriter::visitBuiltinCall(CallInst &I, Intrinsic::ID ID) {
+   case Intrinsic::abs:
+   case Intrinsic::is_constant:
+     return false; // these use the normal function call emission
++  case Intrinsic::experimental_cttz_elts:
++    if (isa<ScalableVectorType>(I.getArgOperand(0)->getType()))
++      errorWithMessage(
++          "llvm.experimental.cttz.elts of a scalable vector is not supported");
++    return false; // the normal function call emission
+   }
+ }
+ 
+diff --git a/lib/Target/CBackend/CBackend.h b/lib/Target/CBackend/CBackend.h
+index ef87f8b..abe5b7b 100644
+--- a/lib/Target/CBackend/CBackend.h
++++ b/lib/Target/CBackend/CBackend.h
+@@ -272,6 +272,8 @@ private:
+   void printLoop(Loop *L);
+ 
+   void printCast(unsigned opcode, Type *SrcTy, Type *DstTy);
++  void printBoolVectorBitCast(raw_ostream &Out, Type *SrcTy, Type *DstTy,
++                              bool SrcSigned, bool DstSigned);
+   void printConstant(Constant *CPV, enum OperandContext Context);
+   void printConstantWithCast(Constant *CPV, unsigned Opcode);
+   bool printConstExprCast(ConstantExpr *CE);

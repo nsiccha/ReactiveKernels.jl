@@ -590,7 +590,7 @@ end
     w = [collect(0.1:0.1:1.0), collect(-0.5:0.1:0.4)]
     traj = [1, 2, 1]; off = [0.1, -0.2, 0.3]
     for (rows, y) in (([[1, 3, 3, 7], [10, 2], Int[]], [[0.1, 0.4, -0.3, 0.2], [0.5, -0.1], Float64[]]),
-                      # A range index keeps Julia's copying gather; the values agree.
+                      # A range index borrows as an integer vector does; the values agree.
                       ([2:4, 1:2, 5:5], [[0.1, 0.4, -0.3], [0.5, -0.1], [0.2]]))
         @test k(w, traj, rows, y, 0.3, off) ≈ lane_gather_value(w, traj, rows, y, 0.3, off)
         ad = prepare_ad(k, AutoEnzyme(; mode=Enzyme.Reverse), w, traj, rows, y, 0.3, off; active=:k)
@@ -670,12 +670,14 @@ end
     @test_throws BoundsError ReactiveKernels._cell_array_gather(B, [1, 7], 2)
     @test_throws BoundsError ReactiveKernels._cell_array_gather(B, [0], 1)
     @test_throws BoundsError ReactiveKernels._cell_array_gather(B, rows, 3)
-    # Every other pair of indices is Julia's indexing, a fresh array.
+    # Unit ranges and whole axes borrow the same way (the next testset); a
+    # mask is Julia's indexing, a fresh array.
     @test ReactiveKernels._cell_array_gather(B, 2:3, 1) == B[2:3, 1]
-    @test ReactiveKernels._cell_array_gather(B, 2:3, 1) isa Vector{Float64}
     @test ReactiveKernels._cell_array_gather(B, rows, 1:2) == B[rows, 1:2]
     @test ReactiveKernels._cell_array_gather(B, [true, false, true, false, false, true], 2) ==
         [B[1, 2], B[3, 2], B[6, 2]]
+    @test ReactiveKernels._cell_array_gather(B, [true, false, true, false, false, true], 2) isa
+        Vector{Float64}
 
     named = prepare(column_gather_named)
     inline = prepare(column_gather_inline)
@@ -707,6 +709,184 @@ end
     @test !occursin("_cell_array_gather", string(code_expr(escapes)))
     @test escapes(B, [2, 2, 5]) == B[[2, 2, 5], 2]
     @test escapes(B, [2, 2, 5]) isa Vector{Float64}
+end
+
+# A whole column of a matrix, `P[:, t]`: one predictor's column of a product
+# several predictors share, the statement BRM names
+# (`pop_<target> = pop_<columns>[:, t]`). Read by a dotted sum it borrows the
+# column like every gather of a dense floating array whose indices are
+# positions, whole axes, unit ranges or integer vectors, so naming it allocates
+# what the inline `a .+ P[:, t] .+ h` allocates (snag
+# cell-array-gathe-9104f7a5: Julia's `P[:, t]` copied the column, and native
+# Enzyme's reverse kept a second vector for the copy's cotangent).
+@kernel whole_column_named(X::Matrix{Float64}, W::Matrix{Float64}, h::Vector{Float64},
+                           y::Vector{Float64}, a::Float64) = begin
+    P = X * W
+    left = P[:, 1]
+    right = P[:, 2]
+    eta = .+(a, left, h)
+    zeta = .+(a, right, h)
+    terms = plate(eta, zeta, y) do e, z, yi
+        abs2(yi - e) + abs2(yi - z)
+    end
+    total = sum(terms)
+    return total
+end
+@kernel whole_column_inline(X::Matrix{Float64}, W::Matrix{Float64}, h::Vector{Float64},
+                            y::Vector{Float64}, a::Float64) = begin
+    P = X * W
+    eta = .+(a, P[:, 1], h)
+    zeta = .+(a, P[:, 2], h)
+    terms = plate(eta, zeta, y) do e, z, yi
+        abs2(yi - e) + abs2(yi - z)
+    end
+    total = sum(terms)
+    return total
+end
+# A block of rows of one column, and one row, are gathers of the same kind.
+@kernel column_block_named(B::Matrix{Float64}, rows::UnitRange{Int}, h::Vector{Float64},
+                           y::Vector{Float64}, a::Float64) = begin
+    r = B[rows, 2]
+    eta = .+(a, r, h)
+    terms = plate(eta, y) do e, yi
+        abs2(yi - e)
+    end
+    total = sum(terms)
+    return total
+end
+@kernel matrix_row_named(B::Matrix{Float64}, row::Int, h::Vector{Float64},
+                         y::Vector{Float64}, a::Float64) = begin
+    r = B[row, :]
+    eta = .+(a, r, h)
+    terms = plate(eta, y) do e, yi
+        abs2(yi - e)
+    end
+    total = sum(terms)
+    return total
+end
+# A whole column returned as the result stays the owned copy that was authored.
+@kernel whole_column_escapes(B::Matrix{Float64}) = begin
+    r = B[:, 2]
+    return r
+end
+whole_column_data(n) = (reshape(collect(range(-1.0, 1.0; length=3n)), n, 3),
+    reshape(collect(range(0.2, 0.9; length=6)), 3, 2),
+    [0.1 * sin(i) for i in 1:n], [0.2 * cos(i) for i in 1:n])
+whole_column_residuals(X, W, h, y, a) = y .- (a .+ X * W .+ h)
+whole_column_value(X, W, h, y, a) = sum(abs2, whole_column_residuals(X, W, h, y, a); init=0.0)
+whole_column_a(X, W, h, y, a) = -2sum(whole_column_residuals(X, W, h, y, a); init=0.0)
+whole_column_W(X, W, h, y, a) = -2 .* (X' * whole_column_residuals(X, W, h, y, a))
+function whole_column_bytes(kernel, n)
+    X, W, h, y = whole_column_data(n)
+    k = prepare(kernel)
+    ad = prepare_ad(k, AutoEnzyme(; mode=Enzyme.Reverse), X, W, h, y, 0.3; active=:W)
+    k(X, W, h, y, 0.3), ad_gradient(ad, X, W, h, y, 0.3)
+    ((@allocated k(X, W, h, y, 0.3)), (@allocated ad_gradient(ad, X, W, h, y, 0.3)))
+end
+
+@testset "a gather of whole axes and unit ranges borrows its source" begin
+    gather = ReactiveKernels._cell_array_gather
+    B = reshape(collect(range(-1.0, 1.0; length=12)), 6, 2)
+    v = collect(0.5:0.5:3.0)
+    rows = [6, 1, 1, 4]
+    column = gather(B, :, 2)
+    @test column isa SubArray{Float64,1,Matrix{Float64},
+                              Tuple{Base.Slice{Base.OneTo{Int}},Int},true}
+    @test column == B[:, 2] && parent(column) === B
+    block = gather(B, 2:3, 1)
+    @test block isa SubArray{Float64,1,Matrix{Float64},Tuple{UnitRange{Int},Int},true}
+    @test block == B[2:3, 1] && parent(block) === B
+    row = gather(B, 5, :)
+    @test row isa SubArray{Float64,1,Matrix{Float64},
+                           Tuple{Int,Base.Slice{Base.OneTo{Int}}},true}
+    @test row == B[5, :] && parent(row) === B
+    @test gather(v, :) == v && parent(gather(v, :)) === v
+    @test gather(v, 2:4) == v[2:4] && parent(gather(v, 2:4)) === v
+    @test isempty(gather(v, 3:2)) && isempty(gather(B, 3:2, 1))
+    # A gather with several array indices has Julia's shape.
+    for indices in ((rows, 1:2), (:, :), (2:3, :), (rows, [2, 1, 2]))
+        table = gather(B, indices...)
+        @test table isa SubArray{Float64,2,Matrix{Float64}} && parent(table) === B
+        @test table == B[indices...]
+    end
+    # Positions alone read one entry.
+    @test gather(B, 5, 2) === B[5, 2]
+    @test gather(v, 3) === v[3]
+    # Single precision borrows as double precision does.
+    @test gather(Float32.(B), :, 1) isa SubArray{Float32,1,Matrix{Float32}}
+    # Every index is checked at the gather, as Julia's indexing checks it.
+    @test_throws BoundsError gather(B, :, 3)
+    @test_throws BoundsError gather(B, :, 0)
+    @test_throws BoundsError gather(B, 0:2, 1)
+    @test_throws BoundsError gather(B, 5:7, 1)
+    @test_throws BoundsError gather(B, 7, :)
+    @test_throws BoundsError gather(v, 2:7)
+    @test_throws BoundsError gather(B, 7, 1)
+    # Every other source or index is Julia's indexing, a fresh array: a mask,
+    # a stepped range, one index into a matrix, integers of another width, an
+    # integer matrix and a view.
+    for (source, indices) in ((B, ([true, false, true, false, false, true], 2)),
+                              (B, (1:2:5, 1)), (B, (rows,)), (B, (:,)),
+                              (B, (Int32[2, 3], 1)), (B, (0x02:0x03, 1)),
+                              (collect(reshape(1:12, 6, 2)), (:, 2)),
+                              (view(B, :, 1:2), (:, 2)), (view(v, 1:4), (2:3,)))
+        copied = gather(source, indices...)
+        @test copied == source[indices...]
+        @test copied isa Array
+    end
+
+    named = prepare(whole_column_named)
+    inline = prepare(whole_column_inline)
+    @test count("_cell_array_gather", string(code_expr(named))) == 2
+    for n in (0, 1, 9)
+        X, W, h, y = whole_column_data(n)
+        saved = deepcopy((X, W, h, y))
+        @test named(X, W, h, y, 0.3) ≈ whole_column_value(X, W, h, y, 0.3)
+        @test named(X, W, h, y, 0.3) == inline(X, W, h, y, 0.3)
+        for k in (named, inline)
+            ad = prepare_ad(k, AutoEnzyme(; mode=Enzyme.Reverse), X, W, h, y, 0.3; active=:a)
+            @test ad_gradient(ad, X, W, h, y, 0.3) ≈ whole_column_a(X, W, h, y, 0.3)
+            # Each borrowed column's cotangent reaches the product it reads.
+            ad = prepare_ad(k, AutoEnzyme(; mode=Enzyme.Reverse), X, W, h, y, 0.3; active=:W)
+            @test ad_gradient(ad, X, W, h, y, 0.3) ≈ whole_column_W(X, W, h, y, 0.3)
+        end
+        @test (X, W, h, y) == saved
+    end
+    X, W, h, y = whole_column_data(4)
+    # A product with one column has no second column to read.
+    @test_throws BoundsError named(X, W[:, 1:1], h, y, 0.3)
+    # A value call allocates what the inline spelling allocates, and neither
+    # the value nor its gradient allocates more per row than the inline one:
+    # the product is the only array either of them makes.
+    named_bytes = [whole_column_bytes(whole_column_named, n) for n in (8, 80)]
+    inline_bytes = [whole_column_bytes(whole_column_inline, n) for n in (8, 80)]
+    @test first.(named_bytes) == first.(inline_bytes)
+    @test named_bytes[2] .- named_bytes[1] == inline_bytes[2] .- inline_bytes[1]
+
+    # A block of rows and one row borrow the same way.
+    B = reshape(collect(range(-1.0, 1.0; length=24)), 6, 4)
+    h = [0.1, -0.2, 0.3, 0.05]; y = [0.4, 0.1, -0.3, 0.2]
+    block = prepare(column_block_named)
+    @test occursin("_cell_array_gather", string(code_expr(block)))
+    @test block(B, 2:5, h, y, 0.3) ≈ sum(abs2, y .- (0.3 .+ B[2:5, 2] .+ h))
+    ad = prepare_ad(block, AutoEnzyme(; mode=Enzyme.Reverse), B, 2:5, h, y, 0.3; active=:B)
+    expected = zero(B); expected[2:5, 2] .= -2 .* (y .- (0.3 .+ B[2:5, 2] .+ h))
+    @test ad_gradient(ad, B, 2:5, h, y, 0.3) ≈ expected
+    @test_throws BoundsError block(B, 4:7, h, y, 0.3)
+    row = prepare(matrix_row_named)
+    @test occursin("_cell_array_gather", string(code_expr(row)))
+    @test row(B, 3, h, y, 0.3) ≈ sum(abs2, y .- (0.3 .+ B[3, :] .+ h))
+    ad = prepare_ad(row, AutoEnzyme(; mode=Enzyme.Reverse), B, 3, h, y, 0.3; active=:B)
+    expected = zero(B); expected[3, :] .= -2 .* (y .- (0.3 .+ B[3, :] .+ h))
+    @test ad_gradient(ad, B, 3, h, y, 0.3) ≈ expected
+    @test_throws BoundsError row(B, 7, h, y, 0.3)
+
+    escapes = prepare(whole_column_escapes)
+    @test !occursin("_cell_array_gather", string(code_expr(escapes)))
+    owned = escapes(B)
+    @test owned == B[:, 2] && owned isa Vector{Float64}
+    owned[1] = 99.0
+    @test B[1, 2] != 99.0
 end
 
 # A mean-precision pair over a composed predictor, the shapes a logit-mean Beta

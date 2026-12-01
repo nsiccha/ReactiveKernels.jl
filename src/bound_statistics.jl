@@ -1033,7 +1033,11 @@ function _ls_squared_ports(p::Plan, r::Recipe, total::Recipe)
     plate = Recipe(r.id, Tuple(inputs), r.outputs, r.op, r.cost, r.cse_key, r.effectful, r.source)
     have = unique(v -> canon_id(g, v.id), inputs)
     alone = _partial_subplan(p, have, Value[only(total.outputs)], Recipe[plate, total])
-    ast = first(_lower_with_ops(alone))
+    # The isolated cut's computed inputs keep the full parent's proved types.
+    # Narrowed vector metadata above is only a pattern-analysis hint and must
+    # not serve as evidence that an authored call check always passes.
+    proof = _plate_contract_value_types(p)
+    ast = first(_lower_with_ops(alone; contract_have_types = proof))
     signature = ast.args[1]
     params = Any[a isa Expr && a.head === :(::) ? a.args[1] : a for a in signature.args[3:end]]
     length(params) == length(have) || return nothing
@@ -1548,3 +1552,13 @@ function _ls_unread_statistics(g::Graph, recipes::Vector{Recipe})
 end
 
 include("weighted_least_squares.jl")
+
+# A bound location is RK's own lazy vector, so the plate guards
+# (`_plate_guard_argument_type`, codegen.jl) may read its row type: the `T`
+# its `getindex` infers for every row. Without it a guard reads `Any`, and a
+# cell whose law declares `location::Float64` runs the checked loop over every
+# row instead of the collapsed residual (`_ls_rss`).
+function _plate_guard_argument_type(::Type{L}, atomic::Bool = false) where {S,T,L<:_LSLocation{S,T}}
+    atomic && return L
+    isconcretetype(L) && _promote_op(getindex, L, Int) === T && _plate_guard_primitive(T) ? T : Any
+end

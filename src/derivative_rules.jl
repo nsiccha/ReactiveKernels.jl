@@ -46,6 +46,15 @@ end
 # A cut body is `(signature_names, ((output, op_index, (arguments...)), ...),
 # return_spec)`; an output is a Symbol or a tuple of Symbols for a joint
 # recipe. Every element is type-parameter-safe data, including destructuring.
+# Two further step kinds keep the graph's authored declarations
+# (`_encode_cut_body`): `(name, :local, (Val(T),))` declares `local name::T`,
+# so the later assignment to `name` converts to `T`, and
+# `(nothing, Val(typeof(check)), (arguments...))` runs an authored argument
+# check. The native body and every source backend decode them with these.
+_rule_step_declared_type(::Tuple{Val{T}}) where {T} = T
+_rule_step_check(::Val{Check}) where {Check} =
+    Check <: _AuthoredCallCheck ? Check(()) : Check()
+
 function _rule_body_expr(spec, ops_expr; tuple_return::Bool = false)
     _rule_body_expr_mapped(spec, ops_expr; tuple_return)[1]
 end
@@ -70,14 +79,12 @@ function _rule_body_expr_mapped(spec, ops_expr; tuple_return::Bool = false)
     end
     for (output, op, arguments) in body
         if op === :local
-            T = typeof(only(arguments)).parameters[1]
+            T = _rule_step_declared_type(arguments)
             push!(statements, Expr(:local, Expr(:(::), localname(output), T)))
             continue
         elseif output === nothing
-            Check = typeof(op).parameters[1]
-            check = Check <: _AuthoredCallCheck ? Check(()) : Check()
             push!(statements, Expr(:call, GlobalRef(@__MODULE__, :_input_check),
-                QuoteNode(check), map(localname, arguments)...))
+                QuoteNode(_rule_step_check(op)), map(localname, arguments)...))
             continue
         end
         call_arguments = map(arguments) do argument
@@ -103,7 +110,9 @@ end
     body = _rule_body_expr(Primal, :(getfield(rule, :primal_ops)))
     # A single-recipe primal just forwards to its operation. Let the caller
     # see that operation even when its inlined arithmetic contains branches.
-    if length(Primal[2]) == 1
+    # Declarations and argument checks are retained in the body, but do not
+    # add another numerical recipe to the primal's operation table.
+    if count(step -> step[1] !== nothing && step[2] isa Integer, Primal[2]) == 1
         pushfirst!(body.args, Expr(:meta, :inline))
     end
     body

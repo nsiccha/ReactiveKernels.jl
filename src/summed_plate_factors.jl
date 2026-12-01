@@ -444,7 +444,10 @@ function _spf_callterm(e::Expr, env, ctx::_SPFCtx)
         push!(ctx.effects, terms[value ? 3 : 2].orig)
         return terms[value ? 2 : 3]
     end
-    if f === Base.:+
+    if f === Base.identity && length(terms) == 1
+        x = only(terms)
+        return _SPFTerm(x.a, x.c, x.t, orig)
+    elseif f === Base.:+
         result = terms[1]
         for k in 2:length(terms)
             result = _spf_add(result, terms[k], k == length(terms) ? orig : nothing, ctx)

@@ -114,7 +114,9 @@ end
 @kernel typed_location(X::Matrix{Float64}, y::Vector{Float64}, beta::Vector{Float64}) = begin
     mu::Vector{Float32} = X * beta
     lp = plate(y, mu) do yi, mi
-        normal(mi, 0.7).logpdf(yi)
+        # Keep the producer's Float32 rounding, then meet the owned kernel's
+        # explicitly authored Float64 location port.
+        normal(Float64(mi), 0.7).logpdf(yi)
     end
     total::Float64 = sum(lp)
     return total

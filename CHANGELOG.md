@@ -16,7 +16,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.1.444
+## 0.1.455
 
 - When several requested outputs share only supplied inputs, the planner
   searches their independent recipe graphs separately. Preparing a density
@@ -202,6 +202,201 @@ are recorded in the git history only.
   plate reads was stored first: one more pass and one buffer per call. They
   are counted as the shape queries they are, and both shapes of a Beta with a
   logit mean stay entries the plate computes, as in the allocating program.
+
+## 0.1.454
+
+A `jax_source` module accepts a prepared `Bool` or sized integer (`Int32`,
+`UInt8`, ...) at a formal that declares that type, as the native kernel does.
+`prepare_data` passes such a value as `StaticInt(value, dtype)`, which
+converts it to the declared dtype as a prepared array is converted and keeps
+that dtype as `declared_dtype`; the functions' declared-argument checks read
+it. Before, every prepared integer scalar was a plain `StaticInt(value)`,
+which reads as the default integer, so `authored argument requires Bool` (or
+`Int32`, ...) was raised while JAX traced the function. A prepared `Int`
+is still `StaticInt(value)`. A `PreparedData` edited by hand passes a
+`Bool` or sized integer the same way, `StaticInt(True, "bool")`.
+
+## 0.1.453
+
+A value that a cell or partition query computes at one row keeps that row when
+its entry is not a number. A gather from a vector holding one array per row
+(`cells[index]`, one subject's observations per entry) read at one row gave
+that entry's array itself, and the plate reading it took the array for its
+own rows: a one-cell plate over a subject's five observations stopped with
+`internal: a plate of one cell by construction has axes (Base.OneTo(5),)`.
+Such an entry is now held as one cell, as an authored plate's own cell at one
+row is. A value whose entries are numbers is computed as before.
+
+## 0.1.452
+
+`jax_source` reads a vector's adjoint or transpose as the matrix of one row
+that Julia makes of it. A broadcast whose arrays are adjoint vectors alone
+(`clamp.(transpose(x), transpose(lo), transpose(hi))`, `exp.(x')`, `2 .* x'`)
+is stored with both axes, so its entries `X[i, j]`, `size(X)`, matrix products
+and reductions over `dims` match Julia's. Before, the module typed it a matrix
+and stored a vector, and those reads failed in Python (`IndexError: too many
+indices`), in `prepare_data` and while JAX traced. An adjoint vector's own
+entries (`x'[1, j]`, `x'[:, j]`), `size(x')`, `collect(x')` and `vcat` or
+`hcat` of adjoint vectors read it the same way. A ragged row's adjoint alone
+in a broadcast (`exp.(a .* row')` in a plate cell), refused before because
+its padded axes were not recorded, is padded along its second axis. A
+broadcast of an adjoint vector beside another array is emitted as before.
+
+## 0.1.451
+
+`jax_source` emits two reads differently; values and gradients are unchanged.
+
+A scan step that reads one row of a record table whose fields share a type
+reads it from the table's columns stacked into one array before the scan. Each
+round then has one gather for the table and, in reverse, one scatter of
+adjacent fields. Read column by column, as before, every field had a gather
+and a reverse scatter of its own in every round, and under `vmap` each of
+them touched one entry per lane of a separate array. A read that already
+becomes a scanned input (a scan with a guarded read) is emitted as before.
+
+An arm of a run-time branch that reads fixed entries of an array defined
+before the branch (`k[1]`, `P[2, 1]`) reads them before it. Under `vmap`,
+`jax.lax.cond` selects every value its arms capture once per lane, so an arm
+that captured the array made each such read, and its reverse, as wide as the
+array for every lane. The arms now capture the numbers. An array that an arm
+itself builds or writes is read inside that arm.
+
+## 0.1.450
+
+A statement that is one whole column of a matrix, `r = P[:, t]`, costs no more
+than the same read written inline. BRM names such a statement for each
+predictor of a design matrix that several predictors share
+(`pop_<target> = pop_<columns>[:, t]`). Through 0.1.441 Julia's indexing copied
+the named column at each call, and native Enzyme Reverse kept a second vector
+for the copy's cotangent: with two columns of one product named, a
+non-allocating gradient at 80 rows allocated 2,976 B, against 32 B with the
+columns read inline. Both spellings now allocate 32 B, whatever the number of
+rows, with the same values and gradients.
+
+- A statement that is one gather of a dense `Float32` or `Float64` array, with
+  one index per dimension, each a position, a whole axis (`:`), a
+  `UnitRange{Int}` or a `Vector{Int}`, and that is read only entry by entry,
+  reads its source in place: `P[:, t]`, `A[i, :]`, `x[a:b]`, `A[a:b, k]` and
+  `A[I, 1:2]`, beside the `x[I]` and `A[I, k]` of 0.1.430. It checks its
+  bounds as Julia's indexing does. A gather that escapes keeps Julia's copy,
+  and so does every other source or index: a mask, a stepped range, one index
+  into a matrix, integers of another width, a view.
+- From 0.1.442 to 0.1.449 a value read as an argument of a plate was stored
+  again, instead of being read in place or computed entry by entry: the
+  statements that finish the plate's loop read its axis marker through calls
+  the composition did not know. The two-column kernel above allocated 4,336 B
+  per value call at 80 rows, named or inline, and allocates the product's
+  1,392 B again. The named gather of 0.1.430
+  (`r = B[I, 2]; eta = .+(a, r, h)`, summed by a plate) allocated 1,504 B per
+  value call and 4,400 B per Enzyme Reverse gradient at 80 rows, and allocates
+  32 B and 1,456 B again, whatever the number of rows.
+
+## 0.1.449
+
+An emitted JAX module's `bind_gradient` accepts `compiler_options`, snapshots
+them with the binding, and passes them to its outer `jax.jit` for each shape
+and calibration candidate. Callers can opt into backend settings such as GPU
+loop capture while ordinary bindings keep JAX's defaults.
+
+## 0.1.448
+
+Grouped plate sums and bound least-squares statistics remain available after
+authored declaration checks. Their type proofs use enforced declarations and
+actual operation results, including aliases and producer plates. An uncertain
+proof retains the original checked computation; custom broadcasting and local
+conversions keep their Julia behavior.
+
+Native plate lowering can select a dimensional loop from runtime type evidence
+while retaining a checked fallback. This preserves argument evaluation order,
+empty domains and lazy branches without repeating bodies according to data
+length. Each runtime variant owns its deferred preparation bindings, including
+when several plates are extracted into separate programs. Guard-only evidence
+adds no observable container type queries.
+
+Declared-local type prediction follows Julia's typed assignment, including the
+case where a value already satisfies an abstract declaration and `convert` is
+not called. Such plate cells retain their concrete output element type instead
+of unnecessarily allocating abstract-element arrays.
+
+The value audit reads explicit source declarations and their actual assignment
+conversions in both scalar kernels and plate cells. Inferred graph metadata is
+not treated as a declaration. The full executable audit remains unchanged and
+continues to report non-concrete calls inside an otherwise typed assignment.
+A producer proved never to return has no assigned value; its dependent dead
+values no longer cause spurious instability findings, including across
+embedded prepared kernels.
+
+## 0.1.447
+
+`jax_source` emits owned scalar and vector derivative rules whose graphs
+declare their inputs or locals, as every built-in law's rule (`log1pexp`,
+`loggamma`, the log rising factorial) has since 0.1.443. Before, any program
+calling such a rule failed with a `MethodError` from `getindex` while
+emitting. A rule's declared inputs are checked where the module calls it,
+as the native rule checks them, so an argument of another type raises in
+Python where the native call raises `MethodError`; under a condition that
+depends on data, only for the values that take the call. A declared local
+converts its value as Julia's `local name::T` does. `floatmax(T)` of a type
+(the log rising factorial's Float32 threshold) is translated as `floatmax(x)`
+of a value was. The square root of a constant (`sqrt(2.0)`, `sqrt(2 / π)` in
+the standard normal log-CDF) is checked while emitting rather than in the
+module, so a rule using it can be called under a condition that depends on
+data.
+
+In a `float_type = Float32` module, a declared `Float64`, `Int64` or `UInt64`
+argument accepts its 32-bit or its 64-bit array, as JAX stores it with 64-bit
+mode off or on; an `Int64` count array was refused with 64-bit mode off. The
+check no longer names a 64-bit dtype.
+
+## 0.1.446
+
+Cell-locality diagnostics preserve the block structure of authored source when
+removing line numbers for display. Nested `do` expressions no longer prevent
+`prepare_cell_query` from checking locality, and displaying a recipe leaves its
+original source unchanged.
+
+## 0.1.445
+
+Inside a traced function, a `jax_source` module's `PreparedData` reads each
+packed value of two or more dimensions with the row-major layout a jitted
+function's argument has (`jax.experimental.layout.with_layout_constraint`).
+Read as the reshape of a slice of its packed array, such a value's layout
+was XLA's to choose, and under `vmap` over many chains XLA could choose
+layouts for the computations reading it that made a batched gradient slower
+than with the same data passed as a `dict`. Values, gradients and the
+pytree's leaves are unchanged.
+
+## 0.1.444
+
+`cpp_source` verifies authored input and inlined-call declarations against its
+concrete operand types, including unused formals and produced child arguments.
+Compatible declarations no longer block emission after the native declaration
+checks added in 0.1.443. Mismatches are refused without conversion; arbitrary
+shape-check callbacks remain unsupported.
+Source-local declarations convert assigned values as Julia does, including
+typed `let` and loop bindings. Lexical shadowing, assignment-expression values,
+and conversion errors retain their source semantics. A local that is not
+definitely bound in the emitted scope, or is declared in a `while` condition,
+is still refused rather than read from uninitialized C++ storage.
+Primal cuts of owned derivative graphs retain their local declarations and
+argument checks without losing the single-recipe inlining hint. The shared
+softplus and log-rising-factorial graphs accept
+their existing real inputs, including Float32 values and integer counts,
+while keeping their Float64 result declarations and numerical helpers.
+
+`cpp_source` preserves eager scalar `ifelse`, lazy `elseif` branches, typed
+`float`, scalar `zero`, `one`, `floatmax` and `inv`, and numerical tuple
+`first`/`last`. Tuple indexing no longer collides with an internal method
+lookup variable. The owned log-rising-factorial algorithm records its
+threshold literals in zero-argument source helpers, shared with the native
+compatibility aliases, so source emission can read its existing numerical
+algorithm without capturing model configuration. Runtime data and numerical
+globals retain their existing input requirements.
+
+The owned Float64 softplus primal uses smooth sign-specific expressions at
+signed zero. Ordinary differentiation of emitted code now returns the correct
+midpoint derivative while preserving its Float64 primal values; the generic
+fallback and generated derivative adapters are unchanged.
 
 ## 0.1.443
 

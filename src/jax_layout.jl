@@ -534,7 +534,8 @@ function _jax_gradient_binding!(mod, bodies, functions, layout)
         "_LAYOUT_VARIANTS" => (isnothing(layout) ? "None" : layout.variants))))
     push!(functions, JAXFunction(name,
         Pair{String,Any}["density" => Any, "prepared" => Dict, "device" => Any,
-                         "memory_budget_bytes" => Int], Pair{String,Any}["gradient" => Any]))
+                         "memory_budget_bytes" => Int, "compiler_options" => Dict],
+        Pair{String,Any}["gradient" => Any]))
 end
 
 # The plate arguments whose rows a group cuts to its width: each mapped ragged

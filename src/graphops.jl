@@ -68,9 +68,13 @@ struct PreparationCache
     kernels::Dict{Any,PreparedKernel}
     bound::Dict{Any,_BoundEntry}
     lock::ReentrantLock
+    # Per graph and version, its authored declarations by value class
+    # (`_bound_declarations!`). Not an entry: `length` does not count it.
+    declarations::Dict{Any,_AuthoredDeclarationIndex}
 end
 PreparationCache() = PreparationCache(Dict{Any,PreparedKernel}(),
-                                      Dict{Any,_BoundEntry}(), ReentrantLock())
+                                      Dict{Any,_BoundEntry}(), ReentrantLock(),
+                                      Dict{Any,_AuthoredDeclarationIndex}())
 
 Base.length(c::PreparationCache) = length(c.kernels) + length(c.bound)
 
@@ -239,6 +243,26 @@ _bound_exemplar_key(@nospecialize(exemplars::Tuple)) = Tuple{map(typeof, exempla
 _bound_exemplar_key(@nospecialize(exemplars)) = throw(ArgumentError(
     "prepare exemplars must be a tuple in positional HAVE order"))
 
+# The authored declarations every binding of `g` is checked against
+# (`_check_authored_bound`), read from the graph's values at the first bound
+# preparation of this graph version through `cache` and kept beside its plans:
+# a rebinding then checks each bound port in one lookup. Reading every value
+# of the graph once per bound port instead took 1.6 of the 2.2 ms of a
+# rebinding of 40 declared ports on a graph of 881 values, and 7.8 of 8.9 ms
+# with 160 ports and 1121 values (snag rk-prepare-rebin-ce03e635). `graph_key`
+# as for `_prepare_bound!`.
+function _bound_declarations!(cache::PreparationCache, g::Graph, graph_key)
+    key = (graph_key, g.version)
+    @lock cache.lock begin
+        declarations = get(cache.declarations, key, nothing)
+        if declarations === nothing
+            declarations = _authored_declarations(g)
+            cache.declarations[key] = declarations
+        end
+        declarations
+    end
+end
+
 # `graph_key` names the graph in a caller-owned cache (its `objectid`), and is
 # `nothing` in the graph's own cache. `exemplars`, one value per remaining
 # HAVE port, type the residual as an uncached `prepare(…; exemplars)` types it.
@@ -247,9 +271,9 @@ function _prepare_bound!(cache::PreparationCache, g::Graph, @nospecialize(have),
                          graph_key; on_error = nothing, _data_cache = nothing,
                          exemplars = nothing)
     ports, data = _partial_bound_pairs(bound)
-    _check_authored_bound(g, ports, data)
     isempty(ports) && return prepare!(cache, g; have = have, want = want,
                                      passes = passes, on_error = on_error)
+    _check_authored_bound(g, ports, data, _bound_declarations!(cache, g, graph_key))
     # A binding checked under one set of type-stability settings never serves
     # another: its rebindings are not checked again. A partition's plan kernel
     # (`partition_plan_kernel`, lowered in plan mode) is another program of
@@ -348,6 +372,16 @@ for on_error in (Nothing, Symbol)
         precompile(isequal, (K, K)) || error("no isequal method for cache key $K")
     end
 end
+# The declaration index of a graph version is looked up under its own key, and
+# the check against it is one body for every tuple of bound values.
+for graph_key in (Nothing, UInt64)
+    K = Tuple{graph_key,Int}
+    precompile(_bound_declarations!, (PreparationCache, Graph, graph_key)) ||
+        error("no _bound_declarations! method for a $graph_key graph key")
+    precompile(isequal, (K, K)) || error("no isequal method for declaration key $K")
+end
+precompile(_check_authored_bound, (Graph, Vector{Value}, Tuple, _AuthoredDeclarationIndex)) ||
+    error("no _check_authored_bound method for an indexed binding")
 for template in (_BoundTemplate, PreparedKernel, Nothing)
     precompile(_bound_rebind, (_BoundEntry, template, Any, Any, Any, Any)) ||
         error("no _bound_rebind method for a $template template")

@@ -51,6 +51,24 @@ const _MVR_D = [(a - b)^2 for a in (0.1, 0.5, 0.8, 1.6), b in (0.1, 0.5, 0.8, 1.
                 y[i] ~ Normal(B[g[i], 1] + B[g[i], 2] * x[i], 1.0)
             end
         end, (; g = _MVR_G, x = _MVR_X, y = _MVR_Y), (:y,)),
+        # A correlated Student-t block: sampled factor and degrees of freedom.
+        ("MvTDistCholesky rows with a sampled factor and nu", quote
+            sd[1:2] .~ Exponential.(1.0)
+            L ~ LKJCholesky(2, 2.0)
+            nu ~ Gamma(2.0, 10.0)
+            eachrow(B[levels(g), 1:2]) .~ MvTDistCholesky(nu, zeros(2), sd .* L)
+            sigma ~ Exponential(1.0)
+            @plate for i in eachindex(y)
+                y[i] ~ Normal(B[g[i], 1] + B[g[i], 2] * x[i], sigma)
+            end
+        end, (; g = _MVR_G, x = _MVR_X, y = _MVR_Y), (:y,)),
+        ("MvTDist rows with a sampled scale matrix", quote
+            s ~ Exponential(1.0)
+            eachrow(B[levels(g), 1:2]) .~ MvTDist(4.0, zeros(2), s .* [1.0 0.5; 0.5 2.0])
+            @plate for i in eachindex(y)
+                y[i] ~ Normal(B[g[i], 1] + B[g[i], 2] * x[i], 1.0)
+            end
+        end, (; g = _MVR_G, x = _MVR_X, y = _MVR_Y), (:y,)),
         ("observed vectors with a sampled covariance in a plate", quote
             m[1:2] .~ Normal.(0, 1)
             s ~ Exponential(1.0)

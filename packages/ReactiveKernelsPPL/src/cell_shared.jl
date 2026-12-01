@@ -81,7 +81,12 @@ function _conditional_cell_plan(p::ReactiveKernels.Plan)
     graph = Graph(copy(old.values), recipes, Dict{RK.ValueId,Vector{Int}}(),
                   copy(old.aliases), old.version, nothing, copy(old.checks))
     RK._reindex_producers!(graph)
-    template = RK.Plan(graph, p.have, p.want, recipes, p.producer, p.cost, recipes)
+    # `RK.Plan` orders authored calls by the producer map, so it must name the
+    # renumbered recipes, not the original plan's.
+    position = Dict(r.id => i for (i, r) in enumerate(p.recipes))
+    producer = Dict{RK.ValueId,RK.Recipe}(id => recipes[position[r.id]]
+        for (id, r) in p.producer if haskey(position, r.id))
+    template = RK.Plan(graph, p.have, p.want, recipes, producer, p.cost, recipes)
     RK._partial_subplan(template, p.have, p.want, recipes)
 end
 

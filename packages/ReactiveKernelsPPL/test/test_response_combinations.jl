@@ -157,7 +157,7 @@ end
         y[1:2] .~ MixtureModel.(vcat.(Normal.(m, 0.5), Normal.(1.0, 0.5)),
             Ref([0.4, 0.6]))
     end
-    # Complete literal selection; partial coverage is refused at binding (1uhcm3b).
+    # The literal selection contributes exactly its two authored entries.
     data = (; y = [0.2, -0.4])
     _rc_check(ast, data, nt -> sum(logpdf.(
         MixtureModel([Normal(nt.m, 0.5), Normal(1, 0.5)], [0.4, 0.6]),

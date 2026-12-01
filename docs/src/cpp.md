@@ -4,6 +4,11 @@ Use `cpp_source` to emit a complete C++17 translation unit for one scalar or
 vector query. Julia generates the source; a C++ compiler builds the resulting
 numerical function. The source string includes its runtime helpers.
 
+Immediate recipe closures carry an inlining attribute on GCC, Clang and
+compatible frontends so their numerical bodies are visible together before
+ordinary Enzyme differentiation. On other frontends the hint expands to nothing.
+The exported ABI, runtime loops, bounds checks and error handling are preserved.
+
 ## Emit a recurrence
 
 This graph produces a trajectory and its sum. The scan length comes from the
@@ -36,6 +41,17 @@ Input annotations supply concrete types. For untyped ports, pass
 `types=(; x=Vector{Float64}, decay=Float64)`, or a tuple of types in HAVE order.
 An existing `Plan` can also be passed to `cpp_source`. `name` selects the C-linkage
 function name and must be a valid C identifier.
+
+Declared argument types remain contracts, including unused arguments of a
+selected child call. The emitter proves these checks from the concrete ABI
+and operation types; `types=` does not override an authored declaration.
+A mismatching type raises `CppEmissionError` rather than inserting a conversion.
+Runtime-failing authored type checks and arbitrary `input_check!` callbacks
+are not translated yet.
+Typed local assignments perform the declared conversion. `let` and loop-local
+bindings keep their scopes; an assignment expression returns its original right
+hand side. Locals bound only inside separate statement branches, and declarations
+in a `while` condition, remain unsupported.
 
 ## Call the compiled function
 
@@ -105,6 +121,20 @@ math, unit-range `for` loops, `while` loops, lazy branches, numerical tuples,
 fresh vector storage, explicit copies, reductions, plates and scans. Scans support scalar or numerical-tuple
 carries and numerical history storage. Empty sequences execute no cell or step.
 See [Sequential recurrences](scan.md) for the authored scan contract.
+
+Scalar `ifelse` evaluates its condition and both value operands in source order
+before selecting a result. Its value operands must have the same supported
+scalar numerical type. Unlike a lazy `if`, an invalid unused operand still
+raises an error. Scalar `float` preserves Julia's result type, including
+`Float32` inputs and integer-to-`Float64` conversion.
+Scalar `zero`, `one` and `floatmax` use the operand's type while retaining
+evaluation of an instance argument. Recorded helpers can provide fixed
+algorithm literals; numerical model settings still belong in runtime HAVEs.
+
+An external AD compiler can introduce additional math-library symbols. For
+example, ordinary Enzyme reverse differentiation of an active `loggamma`
+call emits `digamma`; an R host can bind it to Rmath's `Rf_digamma`. Source
+emission does not provide a separate derivative implementation.
 
 Default runtime checks throw C++ exceptions for invalid input shapes, indices,
 domains or result capacities. Catch these in a C++ host wrapper before crossing

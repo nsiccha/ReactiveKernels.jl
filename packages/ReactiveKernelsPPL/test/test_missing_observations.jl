@@ -306,8 +306,8 @@ end
     @test gradient ≈ _missing_fd(oracle, u) rtol=1e-5
     @test length(constrain(built.layout, u).r) == 2
     @test bound.n_obs == 4
-    # A full permutation remains an ordinary authored gather; it is not a
-    # hand-selected missing-data subset.
+    # The authored gather keeps its order; missing selected entries are
+    # masked automatically within that selection.
     gathered = quote
         a ~ Normal(0, 1)
         y[rows] .~ Normal.(a, 0.7)
@@ -319,8 +319,28 @@ end
     @test all(v -> v isa Number || isconcretetype(eltype(v)), values(gb.columns))
 end
 
-@testset "missing entries do not authorize partial observation" begin
-    for y in ([0.1, 0.2, 0.3], Union{Missing,Float64}[missing, 0.2, 0.3], fill(missing, 3))
+@testset "authored selections mask only their selected missing entries" begin
+    # USER 1stmpbw: subset and empty selections score exactly their entries.
+    function check_selection(ast, data, rows)
+        original = deepcopy(data)
+        bound = bind_data(lower_rkppl(ast, data; conditioned=keys(data)), data)
+        built = build_kernel(bound)
+        u = unconstrain(built.layout, (; a = 0.2))
+        points(a) = [ismissing(data.y[i]) ? 0.0 : logpdf(Normal(a, 0.7), data.y[i])
+            for i in rows]
+        oracle(v) = let a = constrain(built.layout, v).a
+            logpdf(Normal(), a) + sum(points(a); init = 0.0)
+        end
+        sampler = prepare_sampler(built, bound, u;
+            backend=AutoEnzyme(; mode=Enzyme.Reverse))
+        value, gradient = sampler_value_and_gradient!(sampler, similar(u), u)
+        @test value ≈ oracle(u)
+        @test gradient ≈ _missing_fd(oracle, u) rtol=1e-5 atol=1e-7
+        pointwise = Base.invokelatest(prepare_query(built, bound, :pointwise), u)
+        @test only(values(pointwise)) ≈ points(0.2)
+        @test isequal(data, original)
+    end
+    for y in ([0.1, 0.2, 0.3], Union{Missing,Float64}[missing, missing, 0.3], fill(missing, 3))
         for range in (:(2:3), :(1:0))
             ast = quote
                 a ~ Normal(0, 1)
@@ -329,14 +349,14 @@ end
                 end
             end
             data = (; y)
-            plan = lower_rkppl(ast, data; conditioned=keys(data))
-            @test_throws ContractValidationError bind_data(plan, data)
+            rows = range == :(2:3) ? (2:3) : (1:0)
+            check_selection(ast, data, rows)
         end
         data = (; y, rows=[2, 3])
         ast = quote
             a ~ Normal(0, 1)
             y[rows] .~ Normal.(a, 0.7)
         end
-        @test_throws ContractValidationError bind_data(lower_rkppl(ast, data; conditioned=keys(data)), data)
+        check_selection(ast, data, data.rows)
     end
 end

@@ -1926,25 +1926,61 @@ end
 # The host-side helper that pads a ragged value (a list of arrays) for the
 # JAX functions.
 # A prepared integer scalar (a parameter block's end, a scan length, a level
-# count) sets shapes in the functions, so JAX must know it while it traces,
-# also when the prepared data are `jax.jit` arguments. `prepare_data` returns
-# it as a `StaticInt`: an `int` that `jax.jit` treats as static (a pytree
-# node without leaves), retracing only for a new value.
+# count, a `Bool` that decides a branch) sets shapes or control flow in the
+# functions, so JAX must know it while it traces, also when the prepared data
+# are `jax.jit` arguments. `prepare_data` returns it as a `StaticInt`: an
+# `int` that `jax.jit` treats as static (a pytree node without leaves),
+# retracing only for a new value. An `int` reads as the default integer, so a
+# `Bool` or a sized integer (`Int32`, `UInt8`) also records its declared
+# dtype, which a declared-argument check reads (`_rk_static_array`).
 const _JAX_STATIC_INT = """
 class StaticInt(int):
-    \"\"\"An integer of the prepared data that sets a shape.
+    \"\"\"An integer of the prepared data that sets a shape or decides a branch.
 
     It is an `int` everywhere, and `jax.jit` treats it as static, so the
     functions jit with the prepared data as arguments; a new value traces
-    them again.
+    them again. `declared_dtype` is the dtype of the Bool or sized integer it
+    was prepared from, converted to that dtype as a prepared array is, or
+    None for the default integer.
     \"\"\"
 
+    def __new__(cls, value, dtype=None):
+        if dtype is not None:
+            dtype = np.dtype(dtype)
+            value = np.asarray(value, dtype=dtype).item()
+        self = super().__new__(cls, value)
+        self.declared_dtype = dtype
+        return self
+
     def __repr__(self):
-        return "StaticInt(%d)" % int(self)
+        if self.declared_dtype is None:
+            return "StaticInt(%d)" % int(self)
+        return "StaticInt(%d, %r)" % (int(self), self.declared_dtype.name)
 
 
-jax.tree_util.register_pytree_node(StaticInt, lambda s: ((), int(s)), lambda v, _: StaticInt(v))
+jax.tree_util.register_pytree_node(StaticInt, lambda s: ((), (int(s), s.declared_dtype)),
+                                   lambda aux, _: StaticInt(*aux))
 """
+
+# A value as a declared-argument check reads it: a `StaticInt` of a `Bool` or
+# a sized integer is an array of its declared dtype, which `jnp.asarray` of an
+# `int` subclass cannot give (it reads the default integer and ignores
+# `__array__`); any other value is returned as it is.
+const _JAX_STATIC_ARRAY = """
+def _rk_static_array(value):
+    # A prepared StaticInt as an array of the dtype it was declared with;
+    # any other value unchanged.
+    dtype = getattr(value, "declared_dtype", None)
+    return value if dtype is None else np.asarray(int(value), dtype=dtype)
+"""
+
+# A prepared integer type whose `StaticInt` records its dtype: a `Bool` or a
+# sized integer, not the default `Int`, which an `int` already reads as.
+_jax_static_declared(@nospecialize(T)) =
+    T isa Type && T !== Int && (T === Bool || haskey(_JAX_INTEGER_DTYPES, T))
+# `StaticInt`'s dtype argument in `prepare_data` for a prepared integer of type `T`.
+_jax_static_dtype_argument(@nospecialize(T)) =
+    _jax_static_declared(T) ? ", " * repr(_jax_dtype_name(T)) : ""
 
 # What `prepare_data` and the layout functions return: a read-only mapping
 # whose JAX pytree is one flat array per dtype (`jax_prepared_data.py`). Passed
@@ -3173,7 +3209,7 @@ function _jax_prepare_function!(mod::_JaxModule, split, raw_types, names, types;
                 push!(mod.used, "StaticInt")
                 push!(mod.helpers, rstrip(_JAX_STATIC_INT))
             end
-            push!(entries, "\"" * name * "\": StaticInt(" * v.code * ")")
+            push!(entries, "\"" * name * "\": StaticInt(" * v.code * _jax_static_dtype_argument(T) * ")")
         elseif _jax_record_lengths(T)
             # Vector fields of one length per record: padded columns and the
             # tuple of their lengths (`_jax_record_lengths`).

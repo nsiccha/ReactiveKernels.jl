@@ -1,0 +1,42 @@
+Ordinary-Enzyme regression: owned softplus at signed zero
+
+The actual portable source for
+    log(upper-lower)-rk_log1pexp(-u)-rk_log1pexp(u)
+matched native Julia values before the repair, but ordinary Enzyme21 returned
++1 at u=+0 (the exact derivative and native-primal central difference are 0).
+The Float64 value recipe split its near-zero value into a positive part and
+abs(x), introducing nonsmooth intermediates into a smooth function. The
+shared primitive now uses the sign-specific lazy expressions
+    x > 0 ? x + log1p(exp(-x)) : log1p(exp(x))
+throughout its middle region. Both branches have derivative 1/2 at zero.
+Tail shortcuts, Float64 primal values and the joint value/partial recipe are
+unchanged. No production derivative substitution is added.
+
+Generate from a consumer environment resolving this checkout:
+  julia --project=/path/to/env benchmark/cpp_export/softplus_zero.jl \
+    /scratch/repro/softplus-zero-generated.cpp
+  cp benchmark/cpp_export/softplus_zero.cpp /scratch/repro/
+  cd /scratch/repro
+  clang++-21 -std=c++17 -O2 -fno-exceptions -fno-vectorize -fno-slp-vectorize \
+    -fno-unroll-loops -fno-builtin-fmax -fno-builtin-fmin \
+    -S -emit-llvm softplus_zero.cpp -o primal.ll
+  opt-21 -load-pass-plugin=/path/to/LLVMEnzyme-21.so -passes=enzyme \
+    -S primal.ll -o enzyme.ll
+  opt-21 '-passes=default<O2>' -S enzyme.ll -o optimized.ll
+  clang++-21 -O2 optimized.ll -lm -o softplus-zero
+  ./softplus-zero
+
+Run heavy commands through the site's compute-token wrapper where required.
+The test differentiates actual cpp_source output, with no source rewriting,
+handwritten AD rule or activity rule. It checks both signed zeros, nonzero
+middle values and both tails against -tanh(u/2), with central differences as
+a second diagnostic, and preserves the input bytes. The analytic expression
+is a test oracle only. Failure exits nonzero.
+
+The native Julia regression in test/test_shared_softplus.jl differentiates
+_rk_log1pexp_value directly, bypassing the owned callable's generated joint
+adapter. Existing value/joint tests cover the threshold neighbours and a
+40,001-point Float64 grid. Performance can change for scalar inputs near
+zero: the value recipe now selects a sign-specific lazy branch instead of
+the former abs/ifelse decomposition. This fix makes no speed claim; the
+separate vector-loop softplus recipe and the joint recipe are unchanged.

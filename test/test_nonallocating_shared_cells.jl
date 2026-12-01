@@ -67,6 +67,32 @@ end
     total = sum(terms)
     return total
 end
+# Whole columns of one product, each a statement of its own (BRM's
+# `pop_<target> = pop_<columns>[:, t]`), and the same columns read inline.
+@kernel named_columns(X::Matrix{Float64}, W::Matrix{Float64}, h::Vector{Float64},
+                      y::Vector{Float64}, a::Float64) = begin
+    P = X * W
+    left = P[:, 1]
+    right = P[:, 2]
+    eta = .+(a, left, h)
+    zeta = .+(a, right, h)
+    terms = plate(eta, zeta, y) do e, z, yi
+        abs2(yi - e) + abs2(yi - z)
+    end
+    total = sum(terms)
+    return total
+end
+@kernel inline_columns(X::Matrix{Float64}, W::Matrix{Float64}, h::Vector{Float64},
+                       y::Vector{Float64}, a::Float64) = begin
+    P = X * W
+    eta = .+(a, P[:, 1], h)
+    zeta = .+(a, P[:, 2], h)
+    terms = plate(eta, zeta, y) do e, z, yi
+        abs2(yi - e) + abs2(yi - z)
+    end
+    total = sum(terms)
+    return total
+end
 end
 
 shared_cell_data(n) = (reshape(collect(range(-1.0, 1.0; length=12)), 6, 2),
@@ -159,4 +185,36 @@ end
         da = prepare_ad(allocating, backend, u, x, y, kappa; active=:u)
         @test ad_gradient(dk, u, x, y, kappa) ≈ ad_gradient(da, u, x, y, kappa) rtol=1e-12
     end
+end
+
+# A whole column of a product read as its own statement is read in place, as
+# the inline read is: the step program's gradient allocates the same for both
+# spellings and nothing more for more rows (snag cell-array-gathe-9104f7a5:
+# each named column was copied at every call, with a second vector for the
+# copy's cotangent, 2,976 B per gradient at 80 rows against 32 B inline).
+column_data(n) = (reshape(collect(range(-1.0, 1.0; length=3n)), n, 3),
+    reshape(collect(range(0.2, 0.9; length=6)), 3, 2),
+    [0.1 * sin(i) for i in 1:n], [0.2 * cos(i) for i in 1:n])
+column_residuals(X, W, h, y, a) = y .- (a .+ X * W .+ h)
+
+@testset "a named whole column is read in place by a non-allocating gradient" begin
+    F = SharedCellFixture
+    backend = AutoEnzyme(; mode=Enzyme.Reverse)
+    bytes = Dict{Tuple{Symbol,Int},Int}()
+    for (label, spec) in ((:named, F.named_columns), (:inline, F.inline_columns)), n in (8, 80)
+        X, W, h, y = column_data(n)
+        args = (X, W, h, y, 0.3)
+        saved = deepcopy(args)
+        k = prepare_nonallocating(spec, args...; have=(:X, :W, :h, :y, :a), want=:total)
+        @test k(args...) ≈ sum(abs2, column_residuals(args...)) atol=1e-12
+        dW = prepare_ad(k, backend, args...; active=:W)
+        gradient = similar(W)
+        ad_value_and_gradient!(dW, gradient, args...)
+        @test gradient ≈ -2 .* (X' * column_residuals(args...)) atol=1e-12
+        @test args == saved
+        ad_value_and_gradient!(dW, gradient, args...)
+        bytes[(label, n)] = @allocated ad_value_and_gradient!(dW, gradient, args...)
+    end
+    @test bytes[(:named, 8)] == bytes[(:named, 80)]
+    @test bytes[(:named, 80)] == bytes[(:inline, 80)]
 end

@@ -50,7 +50,8 @@ function _plan_checks(g::Graph, have, recipes, producer, want = ())
     have_ids = Set(canon_id(g, v.id) for v in have)
     available(a) = !(a isa Value) || (cid = canon_id(g, a.id); cid in have_ids || haskey(producer, cid))
     checks = InputCheck[c for c in g.checks if _check_reads(g, c, have_ids, recipes, want) && all(available, c.args)]
-    for v in have, declaration in _authored_boundary_declarations(g, v)
+    declarations = isempty(have) ? _NO_AUTHORED_DECLARATION_INDEX : _authored_declarations(g)
+    for v in have, declaration in _authored_boundary_declarations(declarations, g, v)
         push!(checks, InputCheck(v.id, _AuthoredInputCheck{declaration.type,v.name}(), (v,)))
     end
     for v in values(g.values)
@@ -71,12 +72,51 @@ function _authored_boundary_declarations(g::Graph, value::Value)
     unique(_AuthoredDeclaration[v.declaration for v in values(g.values)
         if v.declaration !== nothing && canon_id(g, v.id) == id])
 end
-function _check_authored_bound(g::Graph, ports, data)
-    for (v, x) in zip(ports, data), declaration in _authored_boundary_declarations(g, v)
-        _AuthoredInputCheck{declaration.type,v.name}()(x)
+# The same declarations for every value class of `g` at once, by canonical id:
+# one read of the graph's values instead of one per value asked for. A class
+# keeps its distinct declarations in the order the single lookup above returns
+# them, and a class without declarations has no entry. A caller that asks for
+# several values of one graph builds this once (`_plan_checks`), and a
+# preparation cache keeps it per graph version (`_bound_declarations!`).
+const _AuthoredDeclarationIndex = Dict{ValueId,Vector{_AuthoredDeclaration}}
+function _authored_declarations(g::Graph)
+    index = _AuthoredDeclarationIndex()
+    for v in values(g.values)
+        declaration = v.declaration
+        declaration === nothing && continue
+        declarations = get!(() -> _AuthoredDeclaration[], index, canon_id(g, v.id))
+        declaration in declarations || push!(declarations, declaration)
+    end
+    index
+end
+const _NO_AUTHORED_DECLARATION_INDEX = _AuthoredDeclarationIndex()
+const _NO_AUTHORED_DECLARATIONS = _AuthoredDeclaration[]
+_authored_boundary_declarations(index::_AuthoredDeclarationIndex, g::Graph, value::Value) =
+    get(index, canon_id(g, value.id), _NO_AUTHORED_DECLARATIONS)
+# Check each bound value against its port's authored declarations.
+# `declarations` is the graph's index when the caller holds one (a cached
+# bound preparation); without it the check reads the graph's values once.
+# Not specialized on the tuple of bound values, whose type differs for every
+# set of ports and of value types: one compiled body serves every binding. A
+# value of the declared type passes without a call of the check, which would
+# be compiled for every port name and value type; any other value is handed
+# to the check, which refuses it as at a kernel's entry.
+Base.@nospecializeinfer function _check_authored_bound(g::Graph, ports::Vector{Value},
+        @nospecialize(data::Tuple), declarations::_AuthoredDeclarationIndex)
+    for position in 1:min(length(ports), nfields(data))
+        v = ports[position]
+        declared = _authored_boundary_declarations(declarations, g, v)
+        isempty(declared) && continue
+        x = getfield(data, position)
+        for declaration in declared
+            x isa declaration.type || _AuthoredInputCheck{declaration.type,v.name}()(x)
+        end
     end
     nothing
 end
+Base.@nospecializeinfer _check_authored_bound(g::Graph, ports::Vector{Value},
+                                              @nospecialize(data::Tuple)) =
+    _check_authored_bound(g, ports, data, _authored_declarations(g))
 function _check_reads(g::Graph, c::InputCheck, have_ids, recipes, want = ())
     input = canon_id(g, c.input)
     c.f isa _AuthoredInputCheck && return input in have_ids

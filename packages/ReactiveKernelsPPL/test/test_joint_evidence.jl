@@ -12,7 +12,7 @@ using Test
         F = sd .* C
         mu1 = a .+ x
         mu2 = b .- x
-        [y1, y2] ~ MvNormalCholesky([mu1, mu2], F)
+        eachrow(hcat(y1, y2)) .~ MvNormalCholesky.(eachrow(hcat(mu1, mu2)), Ref(F))
     end, (:x, :y1, :y2); conditioned = (:y1, :y2))
     @test validate_structure(plan) === nothing
     @test isempty(plan.vector_parameters)

@@ -272,6 +272,19 @@ const _JAX_CASES = (
         s ~ Exponential(1)
         y .~ Normal.(B[1, g] .+ B[2, g] .* x, s)
     end))(; x = _JAX_X, g = _JAX_G) | (; y = _JAX_Y),
+    # Multivariate Student-t slices: a sampled degrees of freedom and its
+    # runtime check, the factor form over columns and a scale matrix over rows.
+    # The scale matrix is data: a literal matrix argument of a slice law, normal
+    # or t, has no JAX translation yet (`typed_vcat`, todo 1uy62n0).
+    mvt_slices = () -> (@rkppl(begin
+        L ~ LKJCholesky(3, 2.0)
+        tau[1:3] .~ Exponential.(1)
+        nu ~ Gamma(2.0, 10.0)
+        eachcol(B[1:3, 1:4]) .~ MvTDistCholesky(nu, zeros(3), tau .* L)
+        eachrow(C[1:4, 1:2]) .~ MvTDist(5.0, [0.5, -0.5], S)
+        s ~ Exponential(1)
+        y .~ Normal.(B[1, g] .+ B[2, g] .* x .+ C[g, 1], s)
+    end))(; x = _JAX_X, g = _JAX_G, S = [1.0 0.3; 0.3 2.0]) | (; y = _JAX_Y),
     # Simplex slices (stick-breaking per column or row, a data concentration)
     # and ordered slices: RKPPL's slice transforms and their log-Jacobians.
     simplex_slices = () -> (@rkppl(begin

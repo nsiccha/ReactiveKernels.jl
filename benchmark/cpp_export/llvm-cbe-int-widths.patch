@@ -1,0 +1,1271 @@
+diff --git a/lib/Target/CBackend/CBackend.cpp b/lib/Target/CBackend/CBackend.cpp
+index 1a747cd..3b51b7f 100644
+--- a/lib/Target/CBackend/CBackend.cpp
++++ b/lib/Target/CBackend/CBackend.cpp
+@@ -13,6 +13,7 @@
+ //===----------------------------------------------------------------------===//
+ 
+ #include "CBackend.h"
++#include "IntegerLegalize.h"
+ #include "llvm/Analysis/ValueTracking.h"
+ #include "llvm/CodeGen/TargetLowering.h"
+ #include "llvm/IR/DebugInfoMetadata.h"
+@@ -245,8 +246,13 @@ bool CWriter::runOnFunction(Function &F) {
+ 
+   LI = &getAnalysis<LoopInfoWrapperPass>().getLoopInfo();
+ 
++  // Move every computation on an integer that has no C integer of its own
++  // width to its C width, and expand the integer intrinsics that have no
++  // correct lowering below.
++  bool Modified = legalizeIntegers(F, *TD);
++
+   // Get rid of intrinsics we can't handle.
+-  bool Modified = lowerIntrinsics(F);
++  Modified |= lowerIntrinsics(F);
+ 
+   // Output all floating point constants that cannot be printed accurately.
+   printFloatingPointConstants(F);
+@@ -364,6 +370,10 @@ std::string CWriter::getArrayName(ArrayType *AT) {
+   // value semantics (avoiding the array "decay").
+   cwriter_assert(!isEmptyType(AT));
+   printTypeName(ArrayInnards, AT->getElementType(), false);
++  // Integers of several widths share one C type; their array types must not
++  // share one struct name.
++  if (isOddInteger(AT->getElementType()))
++    ArrayInnards << "_i" << AT->getElementType()->getIntegerBitWidth();
+   return "struct l_array_" + utostr(AT->getNumElements()) + '_' +
+          CBEMangle(ArrayInnards.str());
+ }
+@@ -525,7 +535,10 @@ raw_ostream &CWriter::printSimpleType(raw_ostream &Out, Type *Ty,
+     else if (NumBits <= 64)
+       return Out << (isSigned ? "int64_t" : "uint64_t");
+     else {
+-      cwriter_assert(NumBits <= 128 && "Bit widths > 128 not implemented yet");
++      if (NumBits > 128)
++        errorWithMessage("integers wider than 128 bits are not supported");
++      // The typedefs used to be requested by 128-bit constants only.
++      headerUseInt128();
+       return Out << (isSigned ? "int128_t" : "uint128_t");
+     }
+   }
+@@ -1129,6 +1142,13 @@ void CWriter::printCast(unsigned opc, Type *SrcTy, Type *DstTy) {
+ // printConstant - The LLVM Constant to C Constant converter.
+ void CWriter::printConstant(Constant *CPV, enum OperandContext Context) {
+   if (ConstantExpr *CE = dyn_cast<ConstantExpr>(CPV)) {
++    // Constant expressions are printed as they are; there is no twin of the
++    // C width to compute on, as there is for instructions.
++    if (isOddInteger(CE->getType()) ||
++        any_of(CE->operands(),
++               [](const Use &U) { return isOddInteger(U->getType()); }))
++      errorWithMessage("constant expressions of an integer that is not 8, 16, "
++                       "32, 64 or 128 bits wide are not supported");
+     // TODO: VectorType are valid here, but not supported
+     if (!CE->getType()->isIntegerTy() && !CE->getType()->isFloatingPointTy() &&
+         !CE->getType()->isPointerTy()) {
+@@ -1336,16 +1356,21 @@ void CWriter::printConstant(Constant *CPV, enum OperandContext Context) {
+   if (ConstantInt *CI = dyn_cast<ConstantInt>(CPV)) {
+     Type *Ty = CI->getType();
+     unsigned ActiveBits = CI->getValue().getSignificantBits();
++    // An integer with no C integer of its own width is always printed
++    // zero-extended; the signed short forms below would set its spare bits.
++    bool Odd = isOddInteger(Ty);
+     if (Ty == Type::getInt1Ty(CPV->getContext())) {
+       Out << (CI->getZExtValue() ? '1' : '0');
+-    } else if (Context != ContextNormal && Ty->getPrimitiveSizeInBits() <= 64 &&
++    } else if (!Odd && Context != ContextNormal &&
++               Ty->getPrimitiveSizeInBits() <= 64 &&
+                ActiveBits < Ty->getPrimitiveSizeInBits()) {
+       if (ActiveBits >= 32)
+         Out << "INT64_C(";
+       Out << CI->getSExtValue(); // most likely a shorter representation
+       if (ActiveBits >= 32)
+         Out << ")";
+-    } else if (Ty->getPrimitiveSizeInBits() < 32 && Context == ContextNormal) {
++    } else if (!Odd && Ty->getPrimitiveSizeInBits() < 32 &&
++               Context == ContextNormal) {
+       Out << "((";
+       printSimpleType(Out, Ty, false) << ')';
+       if (CI->isMinValue(true))
+@@ -1359,7 +1384,9 @@ void CWriter::printConstant(Constant *CPV, enum OperandContext Context) {
+       Out << "UINT64_C(" << CI->getZExtValue() << ")";
+     } else if (Ty->getPrimitiveSizeInBits() <= 128) {
+       headerUseInt128();
+-      const APInt &V = CI->getValue();
++      // getHiBits counts from the top of the value, which is bit 127 only
++      // for a 128-bit integer.
++      const APInt V = CI->getValue().zext(128);
+       const APInt &Vlo = V.getLoBits(64);
+       const APInt &Vhi = V.getHiBits(64);
+       Out << (Context == ContextStatic ? "UINT128_C" : "llvm_ctor_u128");
+@@ -1705,26 +1732,63 @@ std::string CWriter::GetValueName(const Value *Operand) {
+ /// writeInstComputationInline - Emit the computation for the specified
+ /// instruction inline, with no destination provided.
+ void CWriter::writeInstComputationInline(Instruction &I) {
+-  // C can't handle non-power-of-two integer types
+-  unsigned mask = 0;
+-  Type *Ty = I.getType();
+-  if (Ty->isIntegerTy()) {
+-    IntegerType *ITy = static_cast<IntegerType *>(Ty);
+-    if (!isPowerOf2_32(ITy->getBitWidth()))
+-      mask = ITy->getBitMask();
++  if (const char *Unsupported = unlegalizedIntegerUse(I)) {
++    CurInstr = &I;
++    errorWithMessage(Unsupported);
+   }
+ 
+-  // If this is a non-trivial bool computation, make sure to truncate down to
+-  // a 1 bit value.  This is important because we want "add i1 x, y" to return
+-  // "0" when x and y are true, not "2" for example.
+-  // Also truncate odd bit sizes
+-  if (mask)
++  // An integer with no C integer of its own width lives zero-extended in the
++  // next C integer. legalizeIntegers leaves only calls, extracted fields and
++  // truncations with such a type; reduce them to the width.
++  Type *Ty = I.getType();
++  bool Reduce = isOddInteger(Ty);
++  if (Reduce)
+     Out << "((";
+ 
+   visit(&I);
+ 
+-  if (mask)
+-    Out << ")&" << mask << ")";
++  if (Reduce) {
++    Out << ")&";
++    printLowBitsMask(Ty->getIntegerBitWidth());
++    Out << ")";
++  }
++}
++
++/// printUnsignedConstant - Value (of 128 bits) as a constant of the C type
++/// that holds an integer of Width bits.
++void CWriter::printUnsignedConstant(const APInt &Value, unsigned Width) {
++  if (Width <= 32) {
++    Out << Value.getZExtValue() << 'u';
++  } else if (Width <= 64) {
++    Out << "UINT64_C(" << Value.getZExtValue() << ")";
++  } else {
++    headerUseInt128();
++    Out << "llvm_ctor_u128(UINT64_C(" << Value.lshr(64).getZExtValue()
++        << "), UINT64_C(" << Value.trunc(64).getZExtValue() << "))";
++  }
++}
++
++/// printLowBitsMask - The constant with the low Width bits set.
++void CWriter::printLowBitsMask(unsigned Width) {
++  printUnsignedConstant(APInt::getLowBitsSet(128, Width), Width);
++}
++
++/// writeSignExtendedOdd - An integer with no C integer of its own width, sign
++/// extended into the spare bits of its C integer. LLVM's ABI promises that for
++/// a signext parameter or result; everywhere else such a value is kept
++/// zero-extended. (x ^ sign) - sign is exact in unsigned arithmetic.
++void CWriter::writeSignExtendedOdd(Value *Operand) {
++  unsigned Width = Operand->getType()->getIntegerBitWidth();
++  APInt Sign = APInt::getOneBitSet(128, Width - 1);
++  Out << "((";
++  printSimpleType(Out, Operand->getType(), false);
++  Out << ")(((";
++  writeOperand(Operand, ContextCasted);
++  Out << ") ^ ";
++  printUnsignedConstant(Sign, Width);
++  Out << ") - ";
++  printUnsignedConstant(Sign, Width);
++  Out << "))";
+ }
+ 
+ void CWriter::writeOperandInternal(Value *Operand,
+@@ -1839,10 +1903,10 @@ void CWriter::opcodeNeedsCast(
+   case Instruction::LShr:
+   case Instruction::UDiv:
+   case Instruction::URem: // Cast to unsigned first
++  case UnaryOps::BinaryNeg: // negating the signed minimum is undefined in C
+     shouldCast = true;
+     castIsSigned = false;
+     break;
+-  case UnaryOps::BinaryNeg:
+   case Instruction::GetElementPtr:
+   case Instruction::AShr:
+   case Instruction::SDiv:
+@@ -2341,7 +2405,7 @@ void CWriter::generateCompilerSpecificCode(raw_ostream &Out,
+     defineUnreachable(Out);
+   if (headerIncNoReturn())
+     defineNoReturn(Out);
+-  if (headerIncForceInline())
++  if (headerIncForceInline() || headerIncInt128())
+     defineForceInline(Out);
+   if (headerIncExternalWeak())
+     defineExternalWeak(Out);
+@@ -2607,7 +2671,10 @@ void CWriter::generateHeader(Module &M) {
+       case Intrinsic::smax:
+       case Intrinsic::abs:
+       case Intrinsic::is_constant:
+-        intrinsicsToDefine.push_back(&*I);
++        // legalizeIntegers may have expanded every call, and the bodies of
++        // some of these do not compile.
++        if (!I->use_empty())
++          intrinsicsToDefine.push_back(&*I);
+         continue;
+       }
+     }
+@@ -2957,7 +3024,17 @@ void CWriter::generateHeader(Module &M) {
+     } else {
+       Out << "#ifndef __emulate_i128\n";
+       // easy case first: compiler supports i128 natively
+-      Out << "  return in;\n";
++      if (opcode == Instruction::Trunc && DstTy->isIntegerTy(1)) {
++        // i1 is an unsigned char: keep bit 0 only.
++        Out << "  return in & 1;\n";
++      } else if (opcode == Instruction::SExt && SrcTy->isIntegerTy(1)) {
++        // i1 is an unsigned char: true must become all ones.
++        Out << "  return -(";
++        printTypeName(Out, DstTy, DstSigned);
++        Out << ")in;\n";
++      } else {
++        Out << "  return in;\n";
++      }
+       Out << "#else\n";
+       Out << "  ";
+       printTypeName(Out, DstTy, DstSigned);
+@@ -3081,6 +3158,9 @@ void CWriter::generateHeader(Module &M) {
+           else // all 3 flavors of long double
+             Out << "fmodl(a.vector[" << n << "], b.vector[" << n << "])";
+         } else {
++          if (opcode == Instruction::Mul && ElemTy->isIntegerTy() &&
++              ElemTy->getIntegerBitWidth() <= 16)
++            Out << "(unsigned)"; // int cannot hold 65535 * 65535
+           Out << "a.vector[" << n << "]";
+           switch (opcode) {
+           case Instruction::Add:
+@@ -3289,6 +3369,9 @@ void CWriter::generateHeader(Module &M) {
+         else // all 3 flavors of long double
+           Out << "fmodl(a, b)";
+       } else {
++        if (opcode == Instruction::Mul && ElemTy->isIntegerTy() &&
++            ElemTy->getIntegerBitWidth() <= 16)
++          Out << "(unsigned)"; // int cannot hold 65535 * 65535
+         Out << "a";
+         switch (opcode) {
+         case Instruction::Add:
+@@ -3920,6 +4003,10 @@ void CWriter::printBasicBlock(BasicBlock *BB) {
+   }
+ 
+   // Don't emit prefix or suffix for the terminator.
++  if (const char *Unsupported = unlegalizedIntegerUse(*BB->getTerminator())) {
++    CurInstr = BB->getTerminator();
++    errorWithMessage(Unsupported);
++  }
+   visit(*BB->getTerminator());
+ }
+ 
+@@ -3947,7 +4034,11 @@ void CWriter::visitReturnInst(ReturnInst &I) {
+   Out << "  return";
+   if (I.getNumOperands()) {
+     Out << ' ';
+-    writeOperand(I.getOperand(0), ContextCasted);
++    if (isOddInteger(I.getOperand(0)->getType()) &&
++        I.getFunction()->getAttributes().hasRetAttr(Attribute::SExt))
++      writeSignExtendedOdd(I.getOperand(0));
++    else
++      writeOperand(I.getOperand(0), ContextCasted);
+   }
+   Out << ";\n";
+ }
+@@ -3991,9 +4082,15 @@ void CWriter::visitSwitchInst(SwitchInst &SI) {
+       Out << "if (";
+       ConstantInt *CaseVal = i->getCaseValue();
+       BasicBlock *Succ = i->getCaseSuccessor();
+-      ICmpInst *icmp = new ICmpInst(CmpInst::ICMP_EQ, Cond, CaseVal);
+-      visitICmpInst(*icmp);
+-      delete icmp;
++      // A temporary icmp instruction would be a second use of the condition,
++      // which then prints as a variable that was never declared.
++      Out << "llvm_icmp_eq_";
++      printTypeString(Out, Cond->getType(), false);
++      Out << "(";
++      writeOperand(Cond, ContextCasted);
++      Out << ", ";
++      writeOperand(CaseVal, ContextCasted);
++      Out << ")";
+       Out << ") {\n";
+       printPHICopiesForSuccessor(SI.getParent(), Succ, 2);
+       printBranchToBlock(SI.getParent(), Succ, 2);
+@@ -4404,6 +4501,22 @@ static const char *getFloatBitCastField(Type *Ty) {
+   }
+ }
+ 
++/// writeCastSource - The operand of a cast. A zext out of an integer with no
++/// C integer of its own width is where such a value enters a computation: its
++/// spare bits may be set (a parameter, a field read from memory), so reduce it.
++void CWriter::writeCastSource(CastInst &I) {
++  Type *SrcTy = I.getOperand(0)->getType();
++  if (I.getOpcode() != Instruction::ZExt || !isOddInteger(SrcTy)) {
++    writeOperand(I.getOperand(0), ContextCasted);
++    return;
++  }
++  Out << "((";
++  writeOperand(I.getOperand(0), ContextCasted);
++  Out << ")&";
++  printLowBitsMask(SrcTy->getIntegerBitWidth());
++  Out << ")";
++}
++
+ void CWriter::visitCastInst(CastInst &I) {
+   CurInstr = &I;
+ 
+@@ -4418,7 +4531,7 @@ void CWriter::visitCastInst(CastInst &I) {
+     Out << "_";
+     printTypeString(Out, DstTy, false);
+     Out << "(";
+-    writeOperand(I.getOperand(0), ContextCasted);
++    writeCastSource(I);
+     Out << ")";
+     CastOpDeclTypes.insert(
+         std::pair<Instruction::CastOps, std::pair<Type *, Type *>>(
+@@ -4439,6 +4552,16 @@ void CWriter::visitCastInst(CastInst &I) {
+   }
+ 
+   Out << '(';
++  // A signed result narrower than int must not stay signed: printed inside an
++  // == or != it would be promoted to a negative int, the other operand to a
++  // positive one, and equal bit patterns would compare unequal.
++  if ((I.getOpcode() == Instruction::SExt ||
++       I.getOpcode() == Instruction::FPToSI) &&
++      (DstTy->isIntegerTy(8) || DstTy->isIntegerTy(16))) {
++    Out << '(';
++    printSimpleType(Out, DstTy, false);
++    Out << ')';
++  }
+   printCast(I.getOpcode(), SrcTy, DstTy);
+ 
+   // Make a sext from i1 work by subtracting the i1 from 0 (an int).
+@@ -4446,7 +4569,7 @@ void CWriter::visitCastInst(CastInst &I) {
+       I.getOpcode() == Instruction::SExt)
+     Out << "0-";
+ 
+-  writeOperand(I.getOperand(0), ContextCasted);
++  writeCastSource(I);
+ 
+   if (DstTy == Type::getInt1Ty(I.getContext()) &&
+       (I.getOpcode() == Instruction::Trunc ||
+@@ -5072,6 +5195,9 @@ void CWriter::visitCallInst(CallInst &I) {
+     // Check if the argument is expected to be passed by value.
+     if (I.getAttributes().hasAttributeAtIndex(ArgNo + 1, Attribute::ByVal))
+       writeOperandDeref(*AI);
++    else if (isOddInteger((*AI)->getType()) &&
++             I.paramHasAttr(ArgNo, Attribute::SExt))
++      writeSignExtendedOdd(*AI);
+     else
+       writeOperand(*AI, ContextCasted);
+     PrintedArg = true;
+diff --git a/lib/Target/CBackend/CBackend.h b/lib/Target/CBackend/CBackend.h
+index 2468501..b3a7384 100644
+--- a/lib/Target/CBackend/CBackend.h
++++ b/lib/Target/CBackend/CBackend.h
+@@ -251,6 +251,10 @@ private:
+   std::string InterpretASMConstraint(InlineAsm::ConstraintInfo &c);
+ 
+   bool lowerIntrinsics(Function &F);
++  void printUnsignedConstant(const APInt &Value, unsigned Width);
++  void printLowBitsMask(unsigned Width);
++  void writeSignExtendedOdd(Value *Operand);
++  void writeCastSource(CastInst &I);
+   /// Prints the definition of the intrinsic function F. Supports the
+   /// intrinsics which need to be explicitly defined in the CBackend.
+   void printIntrinsicDefinition(Function &F, raw_ostream &Out);
+diff --git a/lib/Target/CBackend/CMakeLists.txt b/lib/Target/CBackend/CMakeLists.txt
+index 5f01749..4611e9a 100644
+--- a/lib/Target/CBackend/CMakeLists.txt
++++ b/lib/Target/CBackend/CMakeLists.txt
+@@ -5,6 +5,7 @@ add_subdirectory(TargetInfo)
+ add_llvm_target(CBackendCodeGen
+   CBackend.cpp
+   CTargetMachine.cpp
++  IntegerLegalize.cpp
+ 
+   LINK_COMPONENTS
+   Analysis
+diff --git a/lib/Target/CBackend/IntegerLegalize.cpp b/lib/Target/CBackend/IntegerLegalize.cpp
+new file mode 100644
+index 0000000..a9868e5
+--- /dev/null
++++ b/lib/Target/CBackend/IntegerLegalize.cpp
+@@ -0,0 +1,825 @@
++//===-- IntegerLegalize.cpp - Integers the C writer can print -------------===//
++//
++// The C writer holds an LLVM integer in the C integer of 8, 16, 32, 64 or 128
++// bits that fits it. For a width with no C integer of its own (an "odd"
++// width such as i24, i48 or i100) it used to compute on that C integer and
++// reduce some results to the width afterwards. Signed operations, sign
++// extension, stores, constants and most intrinsics did not account for the
++// spare bits, and the reduction itself was wrong above 32 bits.
++//
++// This file removes those computations before the writer runs. Each odd
++// value gets a twin of its C width that holds it zero-extended, and every
++// instruction is rebuilt on the twins:
++//
++//   %s = add i48 %a, %b      ->   %s' = and i64 (add i64 %a', %b'), 0xFFFFFFFFFFFF
++//   %q = sdiv i48 %a, %b     ->   both operands sign-extended in i64 first
++//   store i48 %a, ptr %p     ->   store i32 at %p and i16 at %p + 4
++//
++// An odd type survives only where a value crosses a function boundary or sits
++// in an aggregate: as a parameter, a call result, a returned value or a field.
++// There a zext brings it into its C width and a trunc takes it back, and the
++// writer reduces at the zext. Integer intrinsics the writer has no correct
++// lowering for are expanded into ordinary instructions first, at any width.
++//
++//===----------------------------------------------------------------------===//
++
++#include "IntegerLegalize.h"
++
++#include "llvm/ADT/APInt.h"
++#include "llvm/ADT/DenseMap.h"
++#include "llvm/ADT/STLExtras.h"
++#include "llvm/ADT/SmallPtrSet.h"
++#include "llvm/ADT/SmallVector.h"
++#include "llvm/IR/DataLayout.h"
++#include "llvm/IR/Function.h"
++#include "llvm/IR/IRBuilder.h"
++#include "llvm/IR/InstIterator.h"
++#include "llvm/IR/Instructions.h"
++#include "llvm/IR/IntrinsicInst.h"
++#include "llvm/IR/Intrinsics.h"
++#include "llvm/Support/ErrorHandling.h"
++#include "llvm/Support/raw_ostream.h"
++
++using namespace llvm;
++
++namespace llvm_cbe {
++
++unsigned cIntegerWidth(unsigned Width) {
++  for (unsigned CWidth : {8u, 16u, 32u, 64u, 128u})
++    if (Width <= CWidth)
++      return CWidth;
++  return 0;
++}
++
++bool isOddInteger(const Type *Ty) {
++  const auto *IntTy = dyn_cast<IntegerType>(Ty);
++  return IntTy && IntTy->getBitWidth() != 1 &&
++         IntTy->getBitWidth() != cIntegerWidth(IntTy->getBitWidth());
++}
++
++static bool isOddVector(const Type *Ty) {
++  const auto *VecTy = dyn_cast<VectorType>(Ty);
++  return VecTy && isOddInteger(VecTy->getElementType());
++}
++
++static bool isTooWide(const Type *Ty) {
++  return Ty->isIntOrIntVectorTy() && Ty->getScalarSizeInBits() > 128;
++}
++
++const char *unlegalizedIntegerUse(const Instruction &I) {
++  bool Odd = isOddInteger(I.getType());
++  bool Vector = isOddVector(I.getType());
++  bool TooWide = isTooWide(I.getType());
++  for (const Use &Operand : I.operands()) {
++    Odd |= isOddInteger(Operand->getType());
++    Vector |= isOddVector(Operand->getType());
++    TooWide |= isTooWide(Operand->getType());
++  }
++  if (TooWide)
++    return "integers wider than 128 bits are not supported";
++  if (Vector)
++    return "vectors of integers that are not 8, 16, 32, 64 or 128 bits wide "
++           "are not supported";
++  if (!Odd)
++    return nullptr;
++  switch (I.getOpcode()) {
++  case Instruction::ZExt: // an odd value entering its C width
++    if (isOddInteger(I.getOperand(0)->getType()) &&
++        I.getType()->getIntegerBitWidth() ==
++            cIntegerWidth(I.getOperand(0)->getType()->getIntegerBitWidth()))
++      return nullptr;
++    break;
++  case Instruction::Trunc: // a C-width value leaving as an odd one
++    if (isOddInteger(I.getType()) &&
++        I.getOperand(0)->getType()->getIntegerBitWidth() ==
++            cIntegerWidth(I.getType()->getIntegerBitWidth()))
++      return nullptr;
++    break;
++  case Instruction::Call:
++  case Instruction::Invoke:
++    if (!isa<IntrinsicInst>(I))
++      return nullptr;
++    break;
++  case Instruction::Ret:
++  case Instruction::ExtractValue:
++  case Instruction::InsertValue:
++    return nullptr;
++  default:
++    break;
++  }
++  return "an integer that is not 8, 16, 32, 64 or 128 bits wide was not "
++         "legalized";
++}
++
++[[noreturn]] static void refuse(const Instruction &I, const Twine &Why) {
++  errs() << "llvm-cbe: " << Why << " in: " << I << " in function "
++         << I.getFunction()->getName() << "\n";
++  report_fatal_error(Why, false);
++}
++
++namespace {
++
++class Legalizer {
++  Function &F;
++  const DataLayout &DL;
++  /// An odd value and the C-width value that holds it zero-extended.
++  DenseMap<Value *, Value *> Wide;
++  /// Stand-ins for twins that are used before their instruction is rebuilt.
++  DenseMap<Instruction *, PHINode *> Pending;
++  SmallVector<Instruction *, 32> Dead;
++  SmallPtrSet<Instruction *, 32> DeadSet;
++
++public:
++  Legalizer(Function &F, const DataLayout &DL) : F(F), DL(DL) {}
++  bool run();
++
++private:
++  // Intrinsics.
++  bool expand(IntrinsicInst &II);
++  void replaceWithOverflow(IntrinsicInst &II, IRBuilder<> &B, Value *Result,
++                           Value *Overflow);
++
++  // Odd integers.
++  static IntegerType *wideType(Type *Odd) {
++    return IntegerType::get(Odd->getContext(),
++                            cIntegerWidth(Odd->getIntegerBitWidth()));
++  }
++  Value *wide(Value *V);
++  Value *wideOrSame(Value *V) {
++    return isOddInteger(V->getType()) ? wide(V) : V;
++  }
++  Value *signedWide(IRBuilder<> &B, Value *V);
++  Instruction *enter(Value *Odd, BasicBlock::iterator Where);
++  Value *leave(Value *Odd, BasicBlock::iterator Where);
++  void define(Instruction &Old, Value *New, bool Keep = false);
++  void replace(Instruction &Old, Value *New);
++  void kill(Instruction &Old);
++  void legalize(Instruction &I);
++  void legalizeBinary(BinaryOperator &I);
++  void legalizeCast(CastInst &I);
++  void legalizeLoad(LoadInst &I);
++  void legalizeStore(StoreInst &I);
++
++  struct Chunk {
++    unsigned Offset, Bytes, Shift;
++  };
++  SmallVector<Chunk, 4> chunks(unsigned StoreBytes) const;
++};
++
++/// X reduced to its low Width bits.
++Value *lowBits(IRBuilder<> &B, Value *X, unsigned Width) {
++  unsigned Bits = X->getType()->getIntegerBitWidth();
++  return Width == Bits ? X : B.CreateAnd(X, APInt::getLowBitsSet(Bits, Width));
++}
++
++/// X with bit Width - 1 copied into every higher bit.
++Value *signExtendInPlace(IRBuilder<> &B, Value *X, unsigned Width) {
++  unsigned Bits = X->getType()->getIntegerBitWidth();
++  if (Width == Bits)
++    return X;
++  return B.CreateAShr(B.CreateShl(X, Bits - Width), Bits - Width);
++}
++
++/// The sign-overflow test shared by addition and subtraction: true when both
++/// L and R are negative.
++Value *bothNegative(IRBuilder<> &B, Value *L, Value *R) {
++  return B.CreateICmpSLT(B.CreateAnd(L, R),
++                         Constant::getNullValue(L->getType()));
++}
++
++} // namespace
++
++//===----------------------------------------------------------------------===//
++// Intrinsics
++//===----------------------------------------------------------------------===//
++
++void Legalizer::replaceWithOverflow(IntrinsicInst &II, IRBuilder<> &B,
++                                    Value *Result, Value *Overflow) {
++  for (User *U : make_early_inc_range(II.users())) {
++    auto *Field = dyn_cast<ExtractValueInst>(U);
++    if (!Field || Field->getNumIndices() != 1)
++      continue;
++    Field->replaceAllUsesWith(Field->getIndices()[0] == 0 ? Result : Overflow);
++    Field->eraseFromParent();
++  }
++  if (!II.use_empty()) {
++    Value *Both = B.CreateInsertValue(PoisonValue::get(II.getType()), Result, 0);
++    II.replaceAllUsesWith(B.CreateInsertValue(Both, Overflow, 1));
++  }
++  II.eraseFromParent();
++}
++
++bool Legalizer::expand(IntrinsicInst &II) {
++  if (II.arg_size() == 0)
++    return false;
++  auto *Ty = dyn_cast<IntegerType>(II.getArgOperand(0)->getType());
++  if (!Ty)
++    return false;
++  unsigned Width = Ty->getBitWidth();
++  bool Odd = isOddInteger(Ty);
++
++  Intrinsic::ID ID = II.getIntrinsicID();
++  switch (ID) {
++  // The C writer has no lowering for these, or one that is wrong, overflows
++  // a signed C integer or does not compile, at every width.
++  case Intrinsic::abs:
++  case Intrinsic::usub_sat:
++  case Intrinsic::sadd_sat:
++  case Intrinsic::ssub_sat:
++  case Intrinsic::sadd_with_overflow:
++  case Intrinsic::ssub_with_overflow:
++  case Intrinsic::umul_with_overflow:
++  case Intrinsic::smul_with_overflow:
++  case Intrinsic::bitreverse:
++  case Intrinsic::fshl:
++  case Intrinsic::fshr:
++    break;
++  // Its lowering of this needs the limit of a C type of at most 64 bits.
++  case Intrinsic::uadd_sat:
++    if (!Odd && Width <= 64)
++      return false;
++    break;
++  // Its lowering of these is right only for a C width.
++  case Intrinsic::smax:
++  case Intrinsic::smin:
++  case Intrinsic::umax:
++  case Intrinsic::umin:
++  case Intrinsic::ctpop:
++  case Intrinsic::ctlz:
++  case Intrinsic::cttz:
++  case Intrinsic::bswap:
++  case Intrinsic::uadd_with_overflow:
++  case Intrinsic::usub_with_overflow:
++  case Intrinsic::expect:
++  case Intrinsic::expect_with_probability:
++    if (!Odd)
++      return false;
++    break;
++  default:
++    return false;
++  }
++  if (Width > 128)
++    refuse(II, "integers wider than 128 bits are not supported");
++
++  IRBuilder<> B(&II);
++  Value *A = II.getArgOperand(0);
++  Value *Second = II.arg_size() > 1 ? II.getArgOperand(1) : nullptr;
++  Constant *Zero = ConstantInt::get(Ty, 0);
++  unsigned CWidth = cIntegerWidth(Width);
++  IntegerType *CTy = IntegerType::get(Ty->getContext(), CWidth);
++  Value *Result = nullptr;
++
++  switch (ID) {
++  case Intrinsic::expect:
++  case Intrinsic::expect_with_probability:
++    Result = A;
++    break;
++  case Intrinsic::smax:
++    Result = B.CreateSelect(B.CreateICmpSGT(A, Second), A, Second);
++    break;
++  case Intrinsic::smin:
++    Result = B.CreateSelect(B.CreateICmpSLT(A, Second), A, Second);
++    break;
++  case Intrinsic::umax:
++    Result = B.CreateSelect(B.CreateICmpUGT(A, Second), A, Second);
++    break;
++  case Intrinsic::umin:
++    Result = B.CreateSelect(B.CreateICmpULT(A, Second), A, Second);
++    break;
++  case Intrinsic::abs:
++    Result = B.CreateSelect(B.CreateICmpSLT(A, Zero), B.CreateNeg(A), A);
++    break;
++  case Intrinsic::ctpop:
++    Result = B.CreateTrunc(
++        B.CreateUnaryIntrinsic(Intrinsic::ctpop, B.CreateZExt(A, CTy)), Ty);
++    break;
++  case Intrinsic::ctlz: {
++    // The C-width count sees CWidth - Width more leading zeros.
++    Value *Count = B.CreateBinaryIntrinsic(Intrinsic::ctlz,
++                                           B.CreateZExt(A, CTy), B.getFalse());
++    Result = B.CreateTrunc(
++        B.CreateSub(Count, ConstantInt::get(CTy, CWidth - Width)), Ty);
++    break;
++  }
++  case Intrinsic::cttz: {
++    // A set bit just above the value makes the count of zero equal Width.
++    Value *Guarded = B.CreateOr(B.CreateZExt(A, CTy),
++                                APInt::getOneBitSet(CWidth, Width));
++    Result = B.CreateTrunc(
++        B.CreateBinaryIntrinsic(Intrinsic::cttz, Guarded, B.getFalse()), Ty);
++    break;
++  }
++  case Intrinsic::bswap: {
++    Value *Swapped =
++        B.CreateUnaryIntrinsic(Intrinsic::bswap, B.CreateZExt(A, CTy));
++    Result = B.CreateTrunc(B.CreateLShr(Swapped, CWidth - Width), Ty);
++    break;
++  }
++  case Intrinsic::bitreverse: {
++    if (Width == 1) {
++      Result = A;
++      break;
++    }
++    // Swap neighbouring bits, then pairs, nibbles, bytes and so on. The
++    // reversed value ends in the top bits of the C integer.
++    Value *X = B.CreateZExtOrTrunc(A, CTy);
++    for (unsigned Half = 1; Half < CWidth; Half *= 2) {
++      APInt Low = APInt::getSplat(CWidth, APInt::getLowBitsSet(2 * Half, Half));
++      X = B.CreateOr(B.CreateAnd(B.CreateLShr(X, Half), Low),
++                     B.CreateShl(B.CreateAnd(X, Low), Half));
++    }
++    Result = Odd ? B.CreateTrunc(B.CreateLShr(X, CWidth - Width), Ty) : X;
++    break;
++  }
++  case Intrinsic::fshl:
++  case Intrinsic::fshr: {
++    if (Width == 1) { // the amount is always zero
++      Result = ID == Intrinsic::fshl ? A : Second;
++      break;
++    }
++    // The amount counts modulo the width. The opposite shift is split in two
++    // so that an amount of zero does not shift by the whole width.
++    Value *Amount = B.CreateURem(II.getArgOperand(2), ConstantInt::get(Ty, Width));
++    Value *Rest = B.CreateSub(ConstantInt::get(Ty, Width - 1), Amount);
++    Constant *One = ConstantInt::get(Ty, 1);
++    if (ID == Intrinsic::fshl)
++      Result = B.CreateOr(B.CreateShl(A, Amount),
++                          B.CreateLShr(B.CreateLShr(Second, One), Rest));
++    else
++      Result = B.CreateOr(B.CreateLShr(Second, Amount),
++                          B.CreateShl(B.CreateShl(A, One), Rest));
++    break;
++  }
++  case Intrinsic::uadd_sat: {
++    Value *Sum = B.CreateAdd(A, Second);
++    Result = B.CreateSelect(B.CreateICmpULT(Sum, A),
++                            Constant::getAllOnesValue(Ty), Sum);
++    break;
++  }
++  case Intrinsic::usub_sat:
++    Result = B.CreateSelect(B.CreateICmpULT(A, Second), Zero,
++                            B.CreateSub(A, Second));
++    break;
++  case Intrinsic::sadd_sat:
++  case Intrinsic::ssub_sat: {
++    bool Add = ID == Intrinsic::sadd_sat;
++    Value *Wrapped = Add ? B.CreateAdd(A, Second) : B.CreateSub(A, Second);
++    // A sum overflows when it differs in sign from both operands, a
++    // difference when the operands differ in sign and so do A and the result.
++    Value *Overflow =
++        bothNegative(B, B.CreateXor(A, Add ? Wrapped : Second),
++                     Add ? B.CreateXor(Second, Wrapped) : B.CreateXor(A, Wrapped));
++    Value *Limit = B.CreateSelect(
++        B.CreateICmpSLT(A, Zero),
++        ConstantInt::get(Ty, APInt::getSignedMinValue(Width)),
++        ConstantInt::get(Ty, APInt::getSignedMaxValue(Width)));
++    Result = B.CreateSelect(Overflow, Limit, Wrapped);
++    break;
++  }
++  case Intrinsic::uadd_with_overflow: {
++    Value *Sum = B.CreateAdd(A, Second);
++    replaceWithOverflow(II, B, Sum, B.CreateICmpULT(Sum, A));
++    return true;
++  }
++  case Intrinsic::usub_with_overflow:
++    replaceWithOverflow(II, B, B.CreateSub(A, Second),
++                        B.CreateICmpULT(A, Second));
++    return true;
++  case Intrinsic::sadd_with_overflow: {
++    Value *Sum = B.CreateAdd(A, Second);
++    replaceWithOverflow(
++        II, B, Sum,
++        bothNegative(B, B.CreateXor(A, Sum), B.CreateXor(Second, Sum)));
++    return true;
++  }
++  case Intrinsic::ssub_with_overflow: {
++    Value *Difference = B.CreateSub(A, Second);
++    replaceWithOverflow(
++        II, B, Difference,
++        bothNegative(B, B.CreateXor(A, Second), B.CreateXor(A, Difference)));
++    return true;
++  }
++  case Intrinsic::umul_with_overflow:
++  case Intrinsic::smul_with_overflow: {
++    bool Signed = ID == Intrinsic::smul_with_overflow;
++    Value *Product, *Overflow;
++    if (2 * Width <= 128) {
++      // Multiply at twice the width and see whether the product fits.
++      IntegerType *Twice = IntegerType::get(Ty->getContext(), 2 * Width);
++      Value *Full = Signed ? B.CreateMul(B.CreateSExt(A, Twice),
++                                         B.CreateSExt(Second, Twice))
++                           : B.CreateMul(B.CreateZExt(A, Twice),
++                                         B.CreateZExt(Second, Twice));
++      Product = B.CreateTrunc(Full, Ty);
++      Overflow = Signed ? B.CreateICmpNE(Full, B.CreateSExt(Product, Twice))
++                        : B.CreateICmpNE(B.CreateLShr(Full, Width),
++                                         ConstantInt::get(Twice, 0));
++    } else {
++      // No C integer holds twice the width. The wrapped product divided by a
++      // nonzero A gives Second back exactly when nothing was lost. The signed
++      // division itself must avoid A = 0 and A = -1; -1 times Second loses
++      // only the minimum.
++      Product = B.CreateMul(A, Second);
++      Constant *One = ConstantInt::get(Ty, 1);
++      Constant *MinusOne = Constant::getAllOnesValue(Ty);
++      Value *IsZero = B.CreateICmpEQ(A, Zero);
++      if (Signed) {
++        Value *IsMinusOne = B.CreateICmpEQ(A, MinusOne);
++        Value *Divisor = B.CreateSelect(B.CreateOr(IsZero, IsMinusOne), One, A);
++        Value *Lost = B.CreateICmpNE(B.CreateSDiv(Product, Divisor), Second);
++        Value *General = B.CreateAnd(B.CreateNot(B.CreateOr(IsZero, IsMinusOne)), Lost);
++        Value *Minimum = B.CreateICmpEQ(
++            Second, ConstantInt::get(Ty, APInt::getSignedMinValue(Width)));
++        Overflow = B.CreateOr(General, B.CreateAnd(IsMinusOne, Minimum));
++      } else {
++        Value *Divisor = B.CreateSelect(IsZero, One, A);
++        Value *Lost = B.CreateICmpNE(B.CreateUDiv(Product, Divisor), Second);
++        Overflow = B.CreateAnd(B.CreateNot(IsZero), Lost);
++      }
++    }
++    replaceWithOverflow(II, B, Product, Overflow);
++    return true;
++  }
++  default:
++    llvm_unreachable("intrinsic selected for expansion has none");
++  }
++  II.replaceAllUsesWith(Result);
++  II.eraseFromParent();
++  return true;
++}
++
++//===----------------------------------------------------------------------===//
++// Odd integers
++//===----------------------------------------------------------------------===//
++
++Instruction *Legalizer::enter(Value *Odd, BasicBlock::iterator Where) {
++  return CastInst::Create(Instruction::ZExt, Odd, wideType(Odd->getType()), "",
++                          Where);
++}
++
++Value *Legalizer::leave(Value *Odd, BasicBlock::iterator Where) {
++  if (isa<Constant>(Odd)) // the writer prints an odd constant zero-extended
++    return Odd;
++  return CastInst::Create(Instruction::Trunc, wide(Odd), Odd->getType(), "",
++                          Where);
++}
++
++Value *Legalizer::wide(Value *V) {
++  assert(isOddInteger(V->getType()) && "only odd integers have a wide twin");
++  auto Known = Wide.find(V);
++  if (Known != Wide.end())
++    return Known->second;
++  IntegerType *Ty = wideType(V->getType());
++  Value *Twin;
++  if (auto *CI = dyn_cast<ConstantInt>(V)) {
++    Twin = ConstantInt::get(Ty, CI->getValue().zext(Ty->getBitWidth()));
++  } else if (isa<UndefValue>(V)) { // undef and poison: any value will do
++    Twin = ConstantInt::get(Ty, 0);
++  } else if (isa<Argument>(V)) {
++    Twin = enter(V, F.getEntryBlock().getFirstInsertionPt());
++  } else if (auto *I = dyn_cast<Instruction>(V)) {
++    PHINode *StandIn = PHINode::Create(Ty, 0);
++    Pending[I] = StandIn;
++    Twin = StandIn;
++  } else {
++    errs() << "llvm-cbe: constant expression " << *V << " in function "
++           << F.getName() << "\n";
++    report_fatal_error("constant expressions of an integer that is not 8, 16, "
++                       "32, 64 or 128 bits wide are not supported",
++                       false);
++  }
++  Wide[V] = Twin;
++  return Twin;
++}
++
++Value *Legalizer::signedWide(IRBuilder<> &B, Value *V) {
++  return signExtendInPlace(B, wide(V), V->getType()->getIntegerBitWidth());
++}
++
++void Legalizer::define(Instruction &Old, Value *New, bool Keep) {
++  auto StandIn = Pending.find(&Old);
++  if (StandIn != Pending.end()) {
++    StandIn->second->replaceAllUsesWith(New);
++    StandIn->second->deleteValue();
++    Pending.erase(StandIn);
++  }
++  Wide[&Old] = New;
++  if (!Keep)
++    kill(Old);
++}
++
++void Legalizer::replace(Instruction &Old, Value *New) {
++  Old.replaceAllUsesWith(New);
++  kill(Old);
++}
++
++void Legalizer::kill(Instruction &Old) {
++  if (DeadSet.insert(&Old).second)
++    Dead.push_back(&Old);
++}
++
++SmallVector<Legalizer::Chunk, 4> Legalizer::chunks(unsigned StoreBytes) const {
++  // Pieces of 8, 4, 2 and 1 bytes at rising addresses; on a big-endian target
++  // the first piece holds the most significant bits.
++  SmallVector<Chunk, 4> Result;
++  unsigned Offset = 0;
++  for (unsigned Bytes : {8u, 4u, 2u, 1u})
++    while (StoreBytes - Offset >= Bytes) {
++      unsigned Shift = DL.isLittleEndian() ? 8 * Offset
++                                           : 8 * (StoreBytes - Offset - Bytes);
++      Result.push_back({Offset, Bytes, Shift});
++      Offset += Bytes;
++    }
++  return Result;
++}
++
++void Legalizer::legalizeLoad(LoadInst &I) {
++  if (!I.isSimple())
++    refuse(I, "volatile and atomic loads of an integer that is not 8, 16, 32, "
++              "64 or 128 bits wide are not supported");
++  IRBuilder<> B(&I);
++  unsigned Width = I.getType()->getIntegerBitWidth();
++  IntegerType *Ty = wideType(I.getType());
++  unsigned StoreBytes = (Width + 7) / 8;
++  Value *Loaded;
++  if (8 * StoreBytes == Ty->getBitWidth()) {
++    Loaded = B.CreateAlignedLoad(Ty, I.getPointerOperand(), I.getAlign());
++  } else {
++    // LLVM reads StoreBytes bytes; the C integer is larger, so read pieces.
++    Loaded = ConstantInt::get(Ty, 0);
++    for (const Chunk &Piece : chunks(StoreBytes)) {
++      Value *Address = B.CreateConstGEP1_64(B.getInt8Ty(), I.getPointerOperand(),
++                                            Piece.Offset);
++      Value *Part = B.CreateAlignedLoad(B.getIntNTy(8 * Piece.Bytes), Address,
++                                        commonAlignment(I.getAlign(), Piece.Offset));
++      Loaded = B.CreateOr(Loaded, B.CreateShl(B.CreateZExt(Part, Ty), Piece.Shift));
++    }
++  }
++  define(I, lowBits(B, Loaded, Width));
++}
++
++void Legalizer::legalizeStore(StoreInst &I) {
++  if (!I.isSimple())
++    refuse(I, "volatile and atomic stores of an integer that is not 8, 16, 32, "
++              "64 or 128 bits wide are not supported");
++  IRBuilder<> B(&I);
++  Value *Stored = wide(I.getValueOperand());
++  unsigned Width = I.getValueOperand()->getType()->getIntegerBitWidth();
++  unsigned StoreBytes = (Width + 7) / 8;
++  if (8 * StoreBytes == Stored->getType()->getIntegerBitWidth()) {
++    B.CreateAlignedStore(Stored, I.getPointerOperand(), I.getAlign());
++  } else {
++    // LLVM writes StoreBytes bytes; the bytes after them belong to others.
++    for (const Chunk &Piece : chunks(StoreBytes)) {
++      Value *Address = B.CreateConstGEP1_64(B.getInt8Ty(), I.getPointerOperand(),
++                                            Piece.Offset);
++      Value *Part = B.CreateTrunc(B.CreateLShr(Stored, Piece.Shift),
++                                  B.getIntNTy(8 * Piece.Bytes));
++      B.CreateAlignedStore(Part, Address,
++                           commonAlignment(I.getAlign(), Piece.Offset));
++    }
++  }
++  kill(I);
++}
++
++void Legalizer::legalizeBinary(BinaryOperator &I) {
++  IRBuilder<> B(&I);
++  unsigned Width = I.getType()->getIntegerBitWidth();
++  Value *L = I.getOperand(0), *R = I.getOperand(1);
++  Value *Result;
++  switch (I.getOpcode()) {
++  case Instruction::Add:
++  case Instruction::Sub:
++  case Instruction::Mul:
++  case Instruction::Shl: // these can set bits above the width
++    Result = lowBits(B, B.CreateBinOp(I.getOpcode(), wide(L), wide(R)), Width);
++    break;
++  case Instruction::And:
++  case Instruction::Or:
++  case Instruction::Xor:
++  case Instruction::UDiv:
++  case Instruction::URem:
++  case Instruction::LShr: // zero-extended operands give a zero-extended result
++    Result = B.CreateBinOp(I.getOpcode(), wide(L), wide(R));
++    break;
++  case Instruction::SDiv:
++  case Instruction::SRem:
++    Result = lowBits(
++        B, B.CreateBinOp(I.getOpcode(), signedWide(B, L), signedWide(B, R)),
++        Width);
++    break;
++  case Instruction::AShr:
++    Result = lowBits(B, B.CreateAShr(signedWide(B, L), wide(R)), Width);
++    break;
++  default:
++    refuse(I, "this operation on an integer that is not 8, 16, 32, 64 or 128 "
++              "bits wide is not supported");
++  }
++  define(I, Result);
++}
++
++void Legalizer::legalizeCast(CastInst &I) {
++  IRBuilder<> B(&I);
++  Value *Source = I.getOperand(0);
++  Type *SourceTy = Source->getType(), *Ty = I.getType();
++  bool OddSource = isOddInteger(SourceTy), OddResult = isOddInteger(Ty);
++  // The type the result is computed in, and its width if it is an integer.
++  Type *ResultTy = OddResult ? wideType(Ty) : Ty;
++  unsigned Width = Ty->isIntegerTy() ? Ty->getIntegerBitWidth() : 0;
++  Value *Result;
++  switch (I.getOpcode()) {
++  case Instruction::Trunc:
++    Result = lowBits(B, B.CreateZExtOrTrunc(wideOrSame(Source), ResultTy), Width);
++    break;
++  case Instruction::ZExt:
++    Result = B.CreateZExtOrTrunc(wideOrSame(Source), ResultTy);
++    break;
++  case Instruction::SExt:
++    Result = lowBits(B,
++                     B.CreateSExtOrTrunc(OddSource ? signedWide(B, Source) : Source,
++                                         ResultTy),
++                     Width);
++    break;
++  case Instruction::UIToFP:
++    Result = B.CreateUIToFP(wide(Source), Ty);
++    break;
++  case Instruction::SIToFP:
++    Result = B.CreateSIToFP(signedWide(B, Source), Ty);
++    break;
++  case Instruction::FPToUI:
++    Result = lowBits(B, B.CreateFPToUI(Source, ResultTy), Width);
++    break;
++  case Instruction::FPToSI:
++    Result = lowBits(B, B.CreateFPToSI(Source, ResultTy), Width);
++    break;
++  case Instruction::PtrToInt:
++    // Through the pointer-sized integer: the writer has no conversion between
++    // a pointer and a 128-bit integer.
++    Result = lowBits(B,
++                     B.CreateZExtOrTrunc(
++                         B.CreatePtrToInt(Source, DL.getIntPtrType(SourceTy)),
++                         ResultTy),
++                     Width);
++    break;
++  case Instruction::IntToPtr:
++    Result = B.CreateIntToPtr(
++        B.CreateZExtOrTrunc(wideOrSame(Source), DL.getIntPtrType(Ty)), Ty);
++    break;
++  default:
++    refuse(I, "this conversion of an integer that is not 8, 16, 32, 64 or 128 "
++              "bits wide is not supported");
++  }
++  if (OddResult)
++    define(I, Result);
++  else
++    replace(I, Result);
++}
++
++void Legalizer::legalize(Instruction &I) {
++  if (isTooWide(I.getType()) ||
++      any_of(I.operands(), [](const Use &U) { return isTooWide(U->getType()); }))
++    refuse(I, "integers wider than 128 bits are not supported");
++  if (isOddVector(I.getType()) ||
++      any_of(I.operands(), [](const Use &U) { return isOddVector(U->getType()); }))
++    refuse(I, "vectors of integers that are not 8, 16, 32, 64 or 128 bits wide "
++              "are not supported");
++
++  if (auto *Binary = dyn_cast<BinaryOperator>(&I))
++    return legalizeBinary(*Binary);
++  if (auto *Cast = dyn_cast<CastInst>(&I))
++    return legalizeCast(*Cast);
++
++  IRBuilder<> B(&I);
++  switch (I.getOpcode()) {
++  case Instruction::ICmp: {
++    auto &Compare = cast<ICmpInst>(I);
++    Value *L = I.getOperand(0), *R = I.getOperand(1);
++    replace(I, Compare.isSigned()
++                   ? B.CreateICmp(Compare.getPredicate(), signedWide(B, L),
++                                  signedWide(B, R))
++                   : B.CreateICmp(Compare.getPredicate(), wide(L), wide(R)));
++    return;
++  }
++  case Instruction::Select:
++    define(I, B.CreateSelect(I.getOperand(0), wide(I.getOperand(1)),
++                             wide(I.getOperand(2))));
++    return;
++  case Instruction::PHI: {
++    auto &Old = cast<PHINode>(I);
++    PHINode *New = PHINode::Create(wideType(I.getType()),
++                                   Old.getNumIncomingValues(), "", I.getIterator());
++    for (unsigned K = 0; K != Old.getNumIncomingValues(); ++K)
++      New->addIncoming(wide(Old.getIncomingValue(K)), Old.getIncomingBlock(K));
++    define(I, New);
++    return;
++  }
++  case Instruction::Freeze:
++    // Freeze the twin. Whatever value an undefined operand settles on, the
++    // result must stay inside the width.
++    define(I, lowBits(B, B.CreateFreeze(wide(I.getOperand(0))),
++                      I.getType()->getIntegerBitWidth()));
++    return;
++  case Instruction::Load:
++    return legalizeLoad(cast<LoadInst>(I));
++  case Instruction::Store:
++    return legalizeStore(cast<StoreInst>(I));
++  case Instruction::GetElementPtr:
++  case Instruction::Alloca:
++    // An index or element count is signed in a GEP and unsigned in an alloca.
++    for (Use &Operand : I.operands())
++      if (isOddInteger(Operand->getType()))
++        Operand.set(isa<AllocaInst>(I) ? wide(Operand) : signedWide(B, Operand));
++    return;
++  case Instruction::Switch: {
++    auto &Old = cast<SwitchInst>(I);
++    SwitchInst *New = SwitchInst::Create(wide(Old.getCondition()),
++                                         Old.getDefaultDest(), Old.getNumCases(),
++                                         I.getIterator());
++    for (auto &Case : Old.cases())
++      New->addCase(cast<ConstantInt>(wide(Case.getCaseValue())),
++                   Case.getCaseSuccessor());
++    New->copyMetadata(Old);
++    kill(I);
++    return;
++  }
++  case Instruction::Call:
++  case Instruction::Invoke: {
++    auto &Call = cast<CallBase>(I);
++    if (isa<IntrinsicInst>(I) || Call.isInlineAsm())
++      refuse(I, "this intrinsic or inline assembly on an integer that is not "
++                "8, 16, 32, 64 or 128 bits wide is not supported");
++    for (Use &Passed : Call.args())
++      if (isOddInteger(Passed->getType()))
++        Passed.set(leave(Passed, I.getIterator()));
++    if (isOddInteger(I.getType())) {
++      if (isa<InvokeInst>(I))
++        refuse(I, "an invoke that returns an integer that is not 8, 16, 32, 64 "
++                  "or 128 bits wide is not supported");
++      define(I, enter(&I, std::next(I.getIterator())), /*Keep=*/true);
++    }
++    return;
++  }
++  case Instruction::ExtractValue:
++    define(I, enter(&I, std::next(I.getIterator())), /*Keep=*/true);
++    return;
++  case Instruction::InsertValue:
++  case Instruction::Ret:
++    for (Use &Operand : I.operands())
++      if (isOddInteger(Operand->getType()))
++        Operand.set(leave(Operand, I.getIterator()));
++    return;
++  default:
++    refuse(I, "this instruction on an integer that is not 8, 16, 32, 64 or 128 "
++              "bits wide is not supported");
++  }
++}
++
++bool Legalizer::run() {
++  bool Changed = false;
++  SmallVector<IntrinsicInst *, 16> Intrinsics;
++  for (Instruction &I : instructions(F))
++    if (auto *II = dyn_cast<IntrinsicInst>(&I))
++      Intrinsics.push_back(II);
++  for (IntrinsicInst *II : Intrinsics)
++    Changed |= expand(*II);
++
++  auto Touched = [](const Type *Ty) {
++    return isOddInteger(Ty) || isOddVector(Ty) || isTooWide(Ty);
++  };
++  // A pointer converted to or from a 128-bit integer goes the same way as one
++  // converted to or from an odd integer.
++  auto WidePointerCast = [](const Instruction &I) {
++    return (isa<PtrToIntInst>(I) && I.getType()->isIntegerTy(128)) ||
++           (isa<IntToPtrInst>(I) && I.getOperand(0)->getType()->isIntegerTy(128));
++  };
++  SmallVector<Instruction *, 64> Work;
++  for (Instruction &I : instructions(F))
++    if (Touched(I.getType()) || WidePointerCast(I) ||
++        any_of(I.operands(), [&](const Use &U) { return Touched(U->getType()); }))
++      Work.push_back(&I);
++  if (Work.empty())
++    return Changed;
++  for (Instruction *I : Work)
++    legalize(*I);
++
++  // Every twin now exists, and nothing that stays may read a value that goes.
++  for (auto &StandIn : Pending)
++    refuse(*StandIn.first, "an integer that is not 8, 16, 32, 64 or 128 bits "
++                           "wide was not legalized");
++  for (Instruction *I : Dead)
++    for (User *U : I->users())
++      if (!DeadSet.count(cast<Instruction>(U)))
++        refuse(*cast<Instruction>(U), "an integer that is not 8, 16, 32, 64 or "
++                                      "128 bits wide was not legalized");
++  for (Instruction *I : Dead)
++    I->dropAllReferences();
++  for (Instruction *I : Dead)
++    I->eraseFromParent();
++  return true;
++}
++
++bool legalizeIntegers(Function &F, const DataLayout &DL) {
++  return Legalizer(F, DL).run();
++}
++
++} // namespace llvm_cbe
+diff --git a/lib/Target/CBackend/IntegerLegalize.h b/lib/Target/CBackend/IntegerLegalize.h
+new file mode 100644
+index 0000000..2d91caf
+--- /dev/null
++++ b/lib/Target/CBackend/IntegerLegalize.h
+@@ -0,0 +1,47 @@
++//===-- IntegerLegalize.h - Integers the C writer can print -----*- C++ -*-===//
++//
++// The C writer prints an LLVM integer as the C integer of 8, 16, 32, 64 or
++// 128 bits that holds it. legalizeIntegers rewrites a function so that every
++// computation on an integer of another width happens on that C width, and the
++// writer refuses whatever such use is left.
++//
++//===----------------------------------------------------------------------===//
++
++#ifndef LLVM_CBE_INTEGERLEGALIZE_H
++#define LLVM_CBE_INTEGERLEGALIZE_H
++
++namespace llvm {
++class DataLayout;
++class Function;
++class Instruction;
++class Type;
++} // namespace llvm
++
++namespace llvm_cbe {
++
++/// The width of the C integer that holds an LLVM integer of Width bits, or 0
++/// when Width exceeds 128.
++unsigned cIntegerWidth(unsigned Width);
++
++/// True for a scalar integer type that has no C integer of its own width:
++/// every width other than 1, 8, 16, 32, 64 and 128.
++bool isOddInteger(const llvm::Type *Ty);
++
++/// Rewrite F for the C writer and return whether it changed.
++///
++/// Integer intrinsics the writer cannot print correctly become ordinary
++/// instructions. Every computation on an odd integer then moves to its C
++/// width, where the value is kept zero-extended; loads and stores of an odd
++/// integer touch exactly the bytes LLVM touches. The control flow graph is
++/// not changed. A construct that cannot be rewritten is a fatal error that
++/// names the instruction and the function.
++bool legalizeIntegers(llvm::Function &F, const llvm::DataLayout &DL);
++
++/// Null when the C writer may print I. Otherwise the reason it may not: I
++/// still computes on an odd integer, which legalizeIntegers would have
++/// rewritten or refused.
++const char *unlegalizedIntegerUse(const llvm::Instruction &I);
++
++} // namespace llvm_cbe
++
++#endif

@@ -93,15 +93,15 @@ end
 
 # WrenDists observation law of `theta` => the `@rkppl` law, and observed counts.
 const RESPONSES = [
-    :(WD.Normal(theta, 1.5)) => (:(Normal.(theta, 1.5)), [0.3, -1.2, 2.0]),
-    :(WD.Bernoulli(logistic(theta))) => (:(Bernoulli.(logistic(theta))), [1, 0, 1]),
-    :(WD.BernoulliLogit(theta)) => (:(BernoulliLogit.(theta)), [1, 0, 1]),
-    :(WD.Binomial(10, logistic(theta))) => (:(Binomial.(10, logistic(theta))), [3, 7, 10]),
-    :(WD.BinomialLogit(10, theta)) => (:(BinomialLogit.(10, theta)), [3, 7, 10]),
-    :(WD.Poisson(exp(theta))) => (:(Poisson.(exp(theta))), [0, 2, 5]),
-    :(WD.PoissonLog(theta)) => (:(PoissonLog.(theta)), [0, 2, 5]),
+    :(WD.Normal(theta, 1.5)) => (:(Normal(theta, 1.5)), [0.3, -1.2, 2.0]),
+    :(WD.Bernoulli(logistic(theta))) => (:(Bernoulli(logistic(theta))), [1, 0, 1]),
+    :(WD.BernoulliLogit(theta)) => (:(BernoulliLogit(theta)), [1, 0, 1]),
+    :(WD.Binomial(10, logistic(theta))) => (:(Binomial(10, logistic(theta))), [3, 7, 10]),
+    :(WD.BinomialLogit(10, theta)) => (:(BinomialLogit(10, theta)), [3, 7, 10]),
+    :(WD.Poisson(exp(theta))) => (:(Poisson(exp(theta))), [0, 2, 5]),
+    :(WD.PoissonLog(theta)) => (:(PoissonLog(theta)), [0, 2, 5]),
     :(WD.NegativeBinomial(2.5, logistic(theta))) =>
-        (:(NegativeBinomial.(2.5, logistic(theta))), [0, 2, 5]),
+        (:(NegativeBinomial(2.5, logistic(theta))), [0, 2, 5]),
 ]
 
 for (i, (wren, _)) in enumerate(RESPONSES)
@@ -292,7 +292,7 @@ end
     model = draws(3) | (; y = [0.3, -0.2, 1.1])
     @test clean(rkppl_source(model)) == clean(quote
         x ~ Normal(0.0, 1.0)
-        y .~ Normal.(x, 2.0)
+        y .~ Normal(x, 2.0)
     end)
     @test agrees(rkppl_logjoint(from_wren(model), (; x = 0.4)), wren_logjoint(model, (; x = 0.4)))
 end
@@ -322,10 +322,6 @@ end
     @test agrees(rkppl_logjoint(from_wren(model), point), wren_logjoint(model, point))
 end
 
-@wren function refused_term(y)
-    x ~ WD.Normal()
-    @addloglikelihood -abs2(x - y)
-end
 @wren function refused_branch(y, flag)
     x ~ WD.Normal()
     if flag
@@ -400,14 +396,18 @@ end
 end
 
 # `Categorical(p)` is one distribution over a whole vector, so it is written
-# undotted. RKPPL lowers that statement for a `p` declared with a Dirichlet
-# prior and not yet for a data vector, so only the source is compared here.
+# undotted for both data probabilities and a sampled simplex.
 @testset "a shared class probability vector stays undotted" begin
     model = shared_classes([1, 3, 2, 3], [0.2, 0.3, 0.5])
     @test clean(rkppl_source(model)) == clean(quote
         a ~ Normal(0.0, 1.0)
         y .~ Categorical(p)
     end)
+    for y in ([1, 3, 2, 3], Int[])
+        observed = shared_classes(y, [0.2, 0.3, 0.5])
+        @test agrees(rkppl_logjoint(from_wren(observed), (; a = 0.4)),
+            wren_logjoint(observed, (; a = 0.4)))
+    end
 end
 
 # Latent integers of finite support are latent state in both languages.
@@ -424,7 +424,7 @@ end
         p ~ Beta(2.0, 3.0)
         k ~ Binomial(n, p)
         flag ~ Bernoulli(logistic(0.4))
-        y .~ Normal.(k + flag, 1.0)
+        y .~ Normal(k + flag, 1.0)
     end)
     point = (; p = 0.4, k = 2, flag = 1)
     reference = wren_logjoint(model, point)
@@ -435,7 +435,7 @@ end
 end
 
 @testset "statements without an @rkppl counterpart are refused" begin
-    for model in (refused_term(1.0), refused_branch(1.0, true), refused_return(),
+    for model in (refused_branch(1.0, true), refused_return(),
             refused_two_densities(), refused_own_size(zeros(3)), refused_multivariate(),
             refused_integer(), refused_missing([0.1, missing, 0.3]))
         @test_throws TranslationError rkppl_source(model)

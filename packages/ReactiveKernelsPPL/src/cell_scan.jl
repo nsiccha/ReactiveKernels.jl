@@ -38,7 +38,7 @@ function _cell_scan_geometry(st)
 end
 
 _cell_scan_has_sample(ex) = ex isa Expr &&
-    (Meta.isexpr(ex, :call, 3) && ex.args[1] === :~ ||
+    ((_is_sample(ex) || _is_broadcast_sample(ex)) ||
         any(_cell_scan_has_sample, ex.args))
 
 function _expand_stochastic_cell_scans(st, taken)

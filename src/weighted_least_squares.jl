@@ -34,47 +34,98 @@ end
 _ls_scalar(x) = _LSCellForm(:constant => Float64(x))
 _ls_number(p) = all(==(:constant), keys(p)) ? get(p, :constant, 0.0) : _ls_unknown()
 
+# Local type declarations govern every assignment in their lexical scope,
+# including assignments textually before the declaration. A nested let owns
+# a separate scope, which its recursive interpretation collects separately.
+function _ls_poly_declarations!(declarations, ex, mod)
+    ex isa Expr && !(ex.head in (:let, :function, :->, :quote, :inert)) || return
+    if ex.head === :local
+        for declaration in ex.args
+            Meta.isexpr(declaration, :(::), 2) && declaration.args[1] isa Symbol || _ls_unknown()
+            annotation = declaration.args[2]
+            T = annotation isa Type ? annotation : _rw_resolve(annotation, mod)
+            T isa Type || _ls_unknown()
+            name = declaration.args[1]
+            haskey(declarations, name) && declarations[name] !== T && _ls_unknown()
+            declarations[name] = T
+        end
+        return
+    end
+    foreach(a -> _ls_poly_declarations!(declarations, a, mod), ex.args)
+end
+
 # Interpret only pure, supported operations. A guard must be decidable under
 # the same positive-scale assumption used at evaluation. Never enter its
-# inactive arm, even while analyzing the program.
-function _ls_poly(ex, env, mod, depth)
+# inactive arm, even while analyzing the program. Carry each expression's
+# actual inferred type beside its algebra: source checks require a proven
+# compatible value, and local declarations require a proven identity assignment.
+# These proofs do not remove anything from the authored fallback program.
+function _ls_poly(ex, env, mod, depth, types, declarations)
     depth < 100 || _ls_unknown()
-    sub(a) = _ls_poly(a, env, mod, depth + 1)
-    ex isa Symbol && haskey(env, ex) && return env[ex]
+    sub(a) = _ls_poly(a, env, mod, depth + 1, types, declarations)
+    ex isa Symbol && haskey(env, ex) && return (env[ex], get(types, ex, Any))
     if ex isa Union{GlobalRef,Symbol,Real}
         x = ex isa Real ? ex : _rw_resolve(ex, mod)
         x isa Union{Int,Float64,Irrational} && isfinite(x) || _ls_unknown()
-        return _ls_scalar(x)
+        return (_ls_scalar(x), typeof(x))
     end
     ex isa Expr || _ls_unknown()
     if ex.head === :(=) && first(ex.args) isa Symbol
-        return env[first(ex.args)] = sub(last(ex.args))
+        name = first(ex.args)
+        form, T = sub(last(ex.args))
+        if haskey(declarations, name)
+            isconcretetype(T) && T <: declarations[name] || _ls_unknown()
+        end
+        env[name], types[name] = form, T
+        return (form, T)
+    elseif ex.head === :local
+        _ls_poly_declarations!(declarations, ex, mod)
+        return (nothing, Nothing)
     elseif ex.head === :block
-        value = nothing
+        _ls_poly_declarations!(declarations, ex, mod)
+        value = (nothing, Nothing)
         for a in ex.args
             a isa LineNumberNode || (value = sub(a))
         end
         return value
     elseif ex.head === :let
-        inner = copy(env)
-        _ls_poly(ex.args[1], inner, mod, depth + 1)
-        return _ls_poly(ex.args[2], inner, mod, depth + 1)
+        inner, inner_types, inner_declarations = copy(env), copy(types), copy(declarations)
+        _ls_poly(ex.args[1], inner, mod, depth + 1, inner_types, inner_declarations)
+        return _ls_poly(ex.args[2], inner, mod, depth + 1, inner_types, inner_declarations)
     elseif ex.head === :if
-        flag = sub(ex.args[1])
+        flag, _ = sub(ex.args[1])
         flag isa Bool || _ls_unknown()
         return sub(ex.args[flag ? 2 : 3])
     elseif ex.head === :&& || ex.head === :||
-        flag = sub(ex.args[1])
+        flag, _ = sub(ex.args[1])
         flag isa Bool || _ls_unknown()
-        return flag == (ex.head === :||) ? flag : sub(ex.args[2])
+        return flag == (ex.head === :||) ? (flag, Bool) : sub(ex.args[2])
     elseif ex.head === :return
         return sub(only(ex.args))
     end
     Meta.isexpr(ex, :call) || _ls_unknown()
     head = first(ex.args)
     f = head isa QuoteNode ? head.value : _rw_resolve(head, mod)
-    args = [sub(a) for a in ex.args[2:end]]
-    isempty(args) && _ls_unknown()
+    if f === _input_check
+        length(ex.args) >= 3 && ex.args[2] isa QuoteNode || _ls_unknown()
+        check = ex.args[2].value
+        _authored_check(check) || _ls_unknown()
+        required = _plate_check_signature(check)
+        actuals = ex.args[3:end]
+        length(required) == length(actuals) || _ls_unknown()
+        # Only already evaluated bindings/literals: the proof must not erase
+        # evaluation of an unused computed argument before the endpoint body.
+        for (a, D) in zip(actuals, required)
+            T = a isa Symbol ? get(types, a, Any) : a isa Number ? typeof(a) : Any
+            isconcretetype(T) && T <: D || _ls_unknown()
+        end
+        return (nothing, Nothing)
+    end
+    arguments = [sub(a) for a in ex.args[2:end]]
+    isempty(arguments) && _ls_unknown()
+    args, argument_types = first.(arguments), last.(arguments)
+    f === identity && length(arguments) == 1 && return only(arguments)
+    result(form) = (form, _promote_op(f, argument_types...))
     if f isa _KernelSourceOp
         rec = _source_record(f.f)
         rec isa _KernelSource && _source_native(rec) === nothing &&
@@ -85,59 +136,66 @@ function _ls_poly(ex, env, mod, depth)
         body = _pr_tail_value(prog.args[2])
         _inline_contains_return(body) && _ls_unknown()
         return _ls_poly(body, Dict{Symbol,Any}(zip(names, args)),
-            _kernel_endpoint_source_module(f), depth + 1)
+            _kernel_endpoint_source_module(f), depth + 1,
+            Dict{Symbol,Any}(zip(names, argument_types)), Dict{Symbol,Any}())
     end
     if f === (-) && length(args) == 2
-        args == [:observation, :location] && return _ls_monomial(:residual)
-        args == [:location, :observation] && return _LSCellForm(:residual => -1.0)
+        args == [:observation, :location] && return result(_ls_monomial(:residual))
+        args == [:location, :observation] && return result(_LSCellForm(:residual => -1.0))
     end
     all(a -> a isa _LSCellForm, args) || _ls_unknown()
-    f === (+) && return reduce(_ls_polyadd, args)
+    f === (+) && return result(reduce(_ls_polyadd, args))
     if f === (-) && length(args) in (1, 2)
         neg = _ls_polymul(_ls_scalar(-1), last(args))
-        return length(args) == 1 ? neg : _ls_polyadd(first(args), neg)
+        return result(length(args) == 1 ? neg : _ls_polyadd(first(args), neg))
     end
-    f in ((*), _native_mul) && return reduce(_ls_polymul, args)
+    f in ((*), _native_mul) && return result(reduce(_ls_polymul, args))
     if f === (/) && length(args) == 2 && length(args[2]) == 1
         p, x = only(args[2])
         if p === :scale && x == 1 && length(args[1]) == 1
             degree, sign = only(args[1])
             degree == :residual && abs(sign) == 1 || _ls_unknown()
-            return _LSCellForm(:standardized => sign)
+            return result(_LSCellForm(:standardized => sign))
         end
         p == :constant && isfinite(inv(x)) || _ls_unknown()
-        return _ls_polymul(_ls_scalar(inv(x)), args[1])
+        return result(_ls_polymul(_ls_scalar(inv(x)), args[1]))
     elseif f === (^) && length(args) == 2 && _ls_number(args[2]) == 2
-        return _ls_polymul(args[1], args[1])
+        return result(_ls_polymul(args[1], args[1]))
     elseif f === log && length(args) == 1
-        only(args) == _ls_monomial(:scale) && return _ls_monomial(:logscale)
+        only(args) == _ls_monomial(:scale) && return result(_ls_monomial(:logscale))
         x = _ls_number(only(args))
         x > 0 || _ls_unknown()
-        return _ls_scalar(log(x))
+        return result(_ls_scalar(log(x)))
     elseif f in ((==), (!=), (>), (<), (>=), (<=)) && length(args) == 2
         # Only comparisons whose truth is fixed for every positive scale.
         a, b = args
         scale = _ls_monomial(:scale)
-        a == scale && iszero(_ls_number(b)) && return f(1.0, 0.0)
-        b == scale && iszero(_ls_number(a)) && return f(0.0, 1.0)
+        a == scale && iszero(_ls_number(b)) && return result(f(1.0, 0.0))
+        b == scale && iszero(_ls_number(a)) && return result(f(0.0, 1.0))
     end
     _ls_unknown()
 end
 
-function _ls_scale_law(r::Recipe, y, m, s)
+function _ls_scale_law(parent::Plan, r::Recipe, y, m, s)
     inner = r.op.kernel
     ast = code_expr(inner)
     length(r.inputs) == 3 && isempty(r.op.axis_checks) || return nothing
     any(q -> q.effectful, inner.plan.recipes) && return nothing
     names = [_pr_param_name(a) for a in ast.args[1].args[3:end]]
     all(a -> a isa Symbol, names) && length(names) == 3 || return nothing
-    all(v -> valtype(v) in (Any, Float64), inner.plan.have) || return nothing
+    evidence = _plate_contract_value_types(parent)
+    atomic = typeof(r.op).parameters[2]
+    cell_types = Any[_plate_contract_argument_type(get(evidence, canon_id(parent.graph, v.id), Any),
+        i in atomic) for (i, v) in enumerate(r.inputs)]
+    all(==(Float64), cell_types) || return nothing
+    _plate_guards_proven(inner.plan, cell_types) || return nothing
     env = Dict{Symbol,Any}(names[y] => :observation, names[m] => :location,
                            names[s] => _ls_monomial(:scale))
     body = _pr_tail_value(ast.args[2])
     _inline_contains_return(body) && return nothing
     poly = try
-        _ls_poly(body, env, @__MODULE__, 0)
+        first(_ls_poly(body, env, @__MODULE__, 0,
+            Dict{Symbol,Any}(zip(names, cell_types)), Dict{Symbol,Any}()))
     catch err
         err isa _LSUnsupported || rethrow()
         return nothing
@@ -255,7 +313,7 @@ function _ls_weighted_rewrite(p, plate, total, dataonly, wanted, next_start)
         loc = _ls_location(p, plate.inputs[m], dataonly, true)
         loc === nothing && continue
         _ls_consistent(loc) || continue
-        law = _ls_scale_law(plate, y, m, s)
+        law = _ls_scale_law(p, plate, y, m, s)
         law === nothing && continue
         data, live = _ls_inputs(loc)
         append!(data, _ls_data_ids(c))
