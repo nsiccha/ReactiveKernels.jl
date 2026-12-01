@@ -4143,6 +4143,13 @@ catch
     false
 end
 
+# Check arguments computed in the cell that cannot throw: one recipe reading
+# only cell arguments, which Julia's effect analysis proves `nothrow` for each
+# combination of `_PLATE_MOVABLE_INPUT_TYPES` (RKPPL's `1.0 * v` port adapter
+# is one; `log(s)` is not). Moving such a computation cannot change which
+# exception a cell raises first, so `_plate_guards_ordered` lets it move, and
+# the runtime guard requires its inputs to have those types
+# (`_plate_movable_guard`; user decision on todo 0epewms).
 function _plate_movable_args(inner::Plan)
     g = inner.graph
     have = Set(canon_id(g, v.id) for v in inner.have)
@@ -4163,6 +4170,8 @@ function _plate_movable_args(inner::Plan)
     movable
 end
 
+# The guard terms a movable argument needs: each of its inputs has one of
+# `_PLATE_MOVABLE_INPUT_TYPES`. None when the plan is ordered without them.
 function _plate_movable_guard(inner::Plan, type_of)
     _plate_guards_ordered(inner; movable = Dict{ValueId,Recipe}()) && return Any[]
     g = inner.graph

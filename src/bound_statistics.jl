@@ -1460,10 +1460,37 @@ function _ls_factored_pair(cellbody::Expr, index::Symbol, partial::Symbol, root)
     t = value(term.args[2])
     _ls_is_call(t, Base.:^, 2) && t.args[3] == 2 || return nothing
     d = value(t.args[2])
-    _ls_is_call(d, Base.:-, 2) || return nothing
-    a, b = (x isa Symbol ? get(reads, x, nothing) : nothing for x in d.args[2:3])
-    a === nothing || b === nothing || a === b ? nothing : (a, b)
+    # `a - b`, or the same difference as two signed reads with unit
+    # coefficients, `1.0 * a + -1.0 * b` (RKPPL's `Float64` port adapters,
+    # `_float64_port`): each product by 1.0 or -1.0 and each `a + (-b)` is
+    # exact, so the square is `(a - b)^2` bit for bit.
+    terms = _ls_is_call(d, Base.:-, 2) ? ((d.args[2], 1), (d.args[3], -1)) :
+            _ls_is_call(d, Base.:+, 2) ? ((d.args[2], 1), (d.args[3], 1)) : nothing
+    terms === nothing && return nothing
+    signed = map(terms) do (x, s)
+        y, u = _ls_unit_signed(value(x), value)
+        (y isa Symbol ? get(reads, y, nothing) : nothing, s * u)
+    end
+    (a, sa), (b, sb) = signed
+    a === nothing || b === nothing || a === b || sa == sb ? nothing :
+        sa > 0 ? (a, b) : (b, a)
 end
+
+# `x` with the sign of a unit coefficient: `-x`, `c * x` or `x * c` with `c`
+# a literal 1 or -1 (or its negation) give `(x, ±1)`; anything else `(x, 1)`.
+function _ls_unit_signed(x, value)
+    _ls_is_call(x, Base.:-, 1) && return (value(x.args[2]), -1)
+    if _ls_is_call(x, Base.:*, 2)
+        for (c, y) in ((x.args[2], x.args[3]), (x.args[3], x.args[2]))
+            u = _ls_unit_sign(c)
+            u === nothing || return (value(y), u)
+        end
+    end
+    (x, 1)
+end
+_ls_unit_sign(c::Real) = isone(c) ? 1 : isone(-c) ? -1 : nothing
+_ls_unit_sign(c) = _ls_is_call(c, Base.:-, 1) ?
+    (u = _ls_unit_sign(c.args[2]); u === nothing ? nothing : -u) : nothing
 
 # The residual recipes without the constants that only a rewritten location
 # read: statistics an unusable binding's residual does not read, and the index
