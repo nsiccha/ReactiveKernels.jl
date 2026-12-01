@@ -181,7 +181,11 @@ end
     @test occursin(" = _rk_scan_events(", string(packed))
     checked_have = (:a, :kinds, :visits, :table)
     checked = jax_source(jax_scan_row_order; have = checked_have, want = :total)
-    @test !occursin("_rk_scan_rows(", string(checked))
+    # A step that checks something else still takes its requested rows as
+    # inputs, but checks each read's index where the read is, so an earlier
+    # step's own check fails first, as in Julia (evaluated below; todo 0yvz74f).
+    @test occursin(" = _rk_scan_rows(", string(checked))
+    @test occursin("\"BoundsError: active scan table index\"), ", string(checked))
     captured_have = (:a, :xs, :kinds, :steps, :spans, :visits)
     captured = jax_source(jax_scan_two_tables; have = captured_have, want = :total)
     @test count(" = _rk_scan_record_rows(", string(captured)) == 2
@@ -221,6 +225,12 @@ end
             @test_throws "BoundsError" rk_jax_evaluate(packed, "kernel", (0.5, data...); prepare = :arguments)
         end
         @test_throws "checked scan operation" rk_jax_evaluate(checked, "kernel", (0.5, [-1, 3], [1, 2], [1.0]))
+        # Where the step's own check passes, the read's check still raises.
+        order_native = prepare(jax_scan_row_order; have = checked_have, want = :total)
+        @test_throws BoundsError order_native(0.5, [1, 3], [1, 2], [1.0])
+        @test_throws "BoundsError" rk_jax_evaluate(checked, "kernel", (0.5, [1, 3], [1, 2], [1.0]))
+        order_args = ([1, 3, 2, 3], [7, 2, -4, 1], [1.5, -2.0])
+        @test rk_jax_evaluate(checked, "kernel", (0.5, order_args...)).value ≈ order_native(0.5, order_args...)
         args = ([0.5, -0.3], [2, 3, 2], [1, 2, 1], [99, 1, 0], [99, 2, -1])
         for a in (-0.3, 0.7)
             result = rk_jax_evaluate(captured, "kernel", (a, args...); grad = true)

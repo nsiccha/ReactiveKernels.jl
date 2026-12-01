@@ -341,6 +341,7 @@ function _jax_ragged_lane_sum(ctx, p, op, inputs)
         "$a[$r, $c]"
     end
     mark, effects = length(ctx.scope.lines), _JAX_EFFECTS[]
+    effects_mark = _jax_effects_mark()
     cells = String[]
     E = Union{}
     for pattern in op.patterns
@@ -351,7 +352,7 @@ function _jax_ragged_lane_sum(ctx, p, op, inputs)
         v = only(wants)
         if !(v.T isa Type && v.T <: Union{Float32,Float64}) || !isempty(v.extent)
             resize!(ctx.scope.lines, mark)
-            _JAX_EFFECTS[] = effects
+            _jax_restore_effects!(effects_mark)
             return whole()
         end
         E = E === Union{} ? v.T : promote_type(E, v.T)
@@ -361,7 +362,7 @@ function _jax_ragged_lane_sum(ctx, p, op, inputs)
     # must keep its position relative to errors in other rows.
     if effects != _JAX_EFFECTS[]
         resize!(ctx.scope.lines, mark)
-        _JAX_EFFECTS[] = effects
+        _jax_restore_effects!(effects_mark)
         return whole()
     end
     entries = _jax_fresh(ctx, :lane_inputs)

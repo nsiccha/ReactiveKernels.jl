@@ -172,6 +172,15 @@ function _jax_scan_row_guard(scope, table, index)
     guard
 end
 
+# The number of rows a step may read from a shared scan table, and whether a
+# one-based `index` reads one of them, as `_rk_scan_rows` decides.
+function _jax_scan_table_limit(table)
+    axis = table.origin isa _JaxRecordLayout ? table.origin.axis_extent : table.extent
+    isempty(axis) ? _py_atom(_jax_mapped_array(table)) * ".shape[0]" : axis
+end
+_jax_scan_index_valid(index, limit) =
+    "((" * _py_atom(index) * " >= 1) & (" * _py_atom(index) * " <= " * _py_atom(limit) * "))"
+
 const _JAX_SCAN_INDEX = raw"""
 def _rk_scan_index(table, index, requested, length):
     size = jax.tree.leaves(table)[0].shape[0]
@@ -346,7 +355,7 @@ end
 
 function _jax_scan_row_inputs!(ctx, inner, rows, unpack, seqs, width, extent, pure;
                                sequence = v -> _jax_scan_sequence(v, width), gather_rows = nothing,
-                               subject_rows = nothing)
+                               subject_rows = nothing, position = "")
     isempty(rows.reads) && return false
     body = join(inner.lines, "\n")
     tokens = Set(m.match for m in eachmatch(_JAX_HISTORY_TOKENS, body))
@@ -358,10 +367,17 @@ function _jax_scan_row_inputs!(ctx, inner, rows, unpack, seqs, width, extent, pu
     # a proof).
     proofs = ctx.host === nothing && ctx.mod.layout === :padded ? String[] : nothing
     guarded = any(r -> r.guard != "True", reads)
+    in_step = 0
     for group in unique((r.table.code, r.index) for r in reads)
         sites = filter(r -> (r.table.code, r.index) == group, reads)
         r = first(sites)
-        pure && guarded || continue
+        # In a step that checks something else, one check of every row before
+        # the scan could fail ahead of an earlier step's check. Gather the
+        # rows all the same (an invalid index is filled, not read), and check
+        # each read's index where it is made, as Julia does.
+        checked_step = !pure && gather_rows === nothing &&
+            all(s -> s.step_held !== nothing && !s.checked_fallback, sites)
+        (pure || checked_step) && guarded || continue
         index = sequence(rows.sequences[r.index])
         guards = unique(s.guard for s in sites)
         # A pure plate cell used by both arms already has a pointwise
@@ -376,8 +392,7 @@ function _jax_scan_row_inputs!(ctx, inner, rows, unpack, seqs, width, extent, pu
             guard = "jnp.logical_and(" * guard * ", jnp.arange(" * _py_atom(index) *
                     ".shape[0]) < " * extent * ")"
         end
-        axis = r.table.origin isa _JaxRecordLayout ? r.table.origin.axis_extent : r.table.extent
-        limit = isempty(axis) ? _py_atom(_jax_mapped_array(r.table)) * ".shape[0]" : axis
+        limit = _jax_scan_table_limit(r.table)
         gather = _jax_helper!(ctx, "_rk_scan_rows", _JAX_SCAN_ROWS)
         E = eltype(r.table.T)
         packed = _jax_uniform_record(E)
@@ -389,8 +404,9 @@ function _jax_scan_row_inputs!(ctx, inner, rows, unpack, seqs, width, extent, pu
         call = if gather_rows !== nothing
             gather_rows(gather, r.table, index, guard, limit)
         else
-            compact = packed ? _jax_compact_cell_rows(ctx, inner, rows, r, guards, extent,
-                                                      index, guard, limit) : nothing
+            compact = packed && !checked_step ?
+                _jax_compact_cell_rows(ctx, inner, rows, r, guards, extent, index, guard, limit) :
+                nothing
             args = "(" * join((r.table.code, index, guard, limit), ", ") * ")"
             if subject_rows !== nothing && compact === nothing && packed
                 push!(subject_rows.reads, (length(seqs), r.table.code))
@@ -402,10 +418,14 @@ function _jax_scan_row_inputs!(ctx, inner, rows, unpack, seqs, width, extent, pu
             end
         end
         _jax_emit!(ctx, values * ", " * valid * " = " * call)
-        push!(checks, valid)
-        if proofs !== nothing
-            proof = _jax_scan_index_proof(ctx, rows, r, guards, extent, limit)
-            proofs = proof === nothing ? nothing : push!(proofs, proof)
+        if checked_step
+            in_step += 1
+        else
+            push!(checks, valid)
+            if proofs !== nothing
+                proof = _jax_scan_index_proof(ctx, rows, r, guards, extent, limit)
+                proofs = proof === nothing ? nothing : push!(proofs, proof)
+            end
         end
         push!(seqs, values)
         input = r.token
@@ -413,7 +433,16 @@ function _jax_scan_row_inputs!(ctx, inner, rows, unpack, seqs, width, extent, pu
         for site in sites
             # Keep one array through the gather and scan. Expose the original
             # tuple structure only once the step receives its single row.
-            replacements[site.token] = packed ? "tuple(" * input * ")" : input
+            row = packed ? "tuple(" * input * ")" : input
+            if checked_step
+                # A padded round past the sequence's length reads nothing.
+                held = isempty(position) ? site.step_held :
+                    "jnp.logical_or(" * site.step_held * ", " * position * " >= " * extent * ")"
+                check = _jax_helper!(ctx, "_rk_check", _JAX_CHECK) * "(" * held * ", " *
+                        repr("BoundsError: active scan table index") * ")"
+                row = "(" * check * ", " * row * ")[1]"
+            end
+            replacements[site.token] = row
         end
     end
     if !isempty(checks)
@@ -426,6 +455,6 @@ function _jax_scan_row_inputs!(ctx, inner, rows, unpack, seqs, width, extent, pu
                     for line in inner.lines]
     # A retained checked read (`_jax_scan_plate_read`) can raise in its step.
     retained = count(r -> r.checked_fallback && replacements[r.token] == r.fallback, reads)
-    _JAX_EFFECTS[] += retained
-    retained > 0 || !isempty(checks)
+    _JAX_EFFECTS[] += retained + in_step
+    retained > 0 || in_step > 0 || !isempty(checks)
 end
