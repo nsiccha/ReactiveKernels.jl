@@ -241,6 +241,7 @@ const _MATRIX_CORE_TESTS = (
     "test_jax_chain_rows.jl",
     "test_jax_event_rounds.jl",
     "test_jax_prepared_indices.jl",
+    "test_jax_index_arrays.jl",
     "test_jax_prepared_data.jl",
     "test_jax_shared_record_reads.jl",
     "test_jax_scan_row_inputs.jl",
