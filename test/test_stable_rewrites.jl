@@ -521,6 +521,42 @@ end
     @test RK._rk_pow_of(exp, A, Val(2)) == exp(A)^2
 end
 
+# A law's argument behind RKPPL's Float64 port, `1.0 * s` (todo 0y7sma9):
+# `log(1.0 * exp(u))` reads `u`, and `log(1.0 * logistic(u))` is its
+# log-logistic, each converted as the product would be.
+@kernel stable_unit_log_exp(u::Float64) = begin
+    s = exp(u)
+    scale = 1.0 * s
+    out = log(scale)
+    return out
+end
+@kernel stable_unit_log_logistic(u::Float64) = begin
+    p = logistic(u)
+    out = log(1.0 * p)
+    return out
+end
+
+@testset "log of a unit product reads what the product converts" begin
+    k = prepare(stable_unit_log_exp)
+    @test occursin("_rk_log_unit_of", _code(k))
+    @test occursin("Base.log(", _code(prepare(stable_unit_log_exp; simplify = false)))
+    for u in (-800.0, -1.5, 0.0, 709.0, 800.0)
+        @test k(u) == u
+        @test _reverse(k, u)[1] == 1.0
+    end
+    k = prepare(stable_unit_log_logistic)
+    @test occursin("_rk_log_unit_of", _code(k))
+    for x in (-800.0, -40.0, 0.0, 40.0)
+        X = big(x)
+        @test _close(k(x), -log1p(exp(-X)))
+        @test _close(_reverse(k, x)[1], 1 / (1 + exp(X)); atol = 1e-300)
+    end
+    @test RK._rk_log_unit_of(1.0, exp, 2.5f0) === 2.5
+    @test RK._rk_log_unit_of(1, exp, 2.5f0) === 2.5f0
+    A = [0.2 0.1; 0.1 0.3]
+    @test RK._rk_log_unit_of(1.0, exp, A) == log(1.0 * exp(A))
+end
+
 # The complement of a logistic and of an exponential (snag
 # `rk-stable-rewrit-f6a60366`). A mean-precision Beta's second shape
 # `(1 - logistic(eta)) * kappa` cancels to zero from eta ≈ 37, so its log

@@ -110,6 +110,14 @@ _cell_array_plain_operand(::_RwFn) = true
 @_record_source @inline _rk_log_of(::typeof(LogExpFunctions.logistic), x::Real) =
     LogExpFunctions.loglogistic(x)
 
+# `log(c * f(x))` with `c` a literal one: RKPPL's `Float64` port of a law's
+# argument (`_float64_port`, `1.0 * s` for `s = exp(a)`), which converts the
+# value without changing it. The stable methods convert as the product would.
+@_record_source @inline _rk_log_unit_of(c, f::F, x) where {F} = log(c * f(x))
+@_record_source @inline _rk_log_unit_of(c::Real, ::_RwExp, x::Real) = convert(_rw_float(c, x), x)
+@_record_source @inline _rk_log_unit_of(c::Real, ::typeof(LogExpFunctions.logistic), x::Real) =
+    convert(_rw_float(c, x), LogExpFunctions.loglogistic(x))
+
 # `log1p(f(x))`.
 @_record_source @inline _rk_log1p_of(f::F, x) where {F} = log1p(f(x))
 @_record_source @inline _rk_log1p_of(::_RwExp, x::Real) = LogExpFunctions.log1pexp(float(x))
@@ -301,7 +309,7 @@ function _rk_log_abs_apply end
 # LOCKSTEP: each `_rw_emit(…, :_rk_…)` helper name below.
 # The helpers record their sources (`@_record_source`), so `jax_source`
 # translates the same stable forms native execution runs.
-const _RK_STABLE_HELPERS = (_rk_log_of, _rk_log1p_of, _rk_log1p_neg_of, _rk_log_one_minus_of,
+const _RK_STABLE_HELPERS = (_rk_log_of, _rk_log_unit_of, _rk_log1p_of, _rk_log1p_neg_of, _rk_log_one_minus_of,
     _rk_one_minus_of, _rk_log_one_plus, _rk_log_one_plus_of, _rk_log_add_of, _rk_log_sum_of, _rk_logit_of,
     _rk_log_odds_of, _rk_exp_log_of, _rk_minus_one_of, _rk_inv_of, _rk_div_by_of, _rk_div_by_scale, _rk_pow_of,
     _rk_sqrt_of, _rk_log_sigmoid, _rk_log1m_sigmoid, _rk_at_exp1, _rk_at_exp_std1, _rk_at_exp,
@@ -873,6 +881,14 @@ function _rw_rule_log(outer::_RwView, ctx, env)
         s = _rw_sigmoid(a, ctx, env, outer)
         s === nothing && return nothing
         return _rw_emit(ctx, outer, :_rk_log_sigmoid, s[2], s[3], _rw_ref(s[1]), s[4])
+    elseif (inner.f === (*) || inner.f === _native_mul) && length(inner.args) == 2 &&
+           any(_rw_one, inner.args)
+        # log(1.0 * exp(x)), log(1.0 * logistic(x)): a law's argument behind
+        # RKPPL's Float64 port (todo 0y7sma9).
+        c, y = _rw_one(inner.args[1]) ? (inner.args[1], inner.args[2]) : (inner.args[2], inner.args[1])
+        hy = _rw_unary(y, ctx, env, outer, _rw_exp_or_logistic)
+        hy !== nothing && _rw_movable(hy[2], def, ctx, env) || return nothing
+        return _rw_emit(ctx, outer, :_rk_log_unit_of, c, _rw_ref(hy[1].f), hy[2])
     elseif length(inner.args) == 1 && _rw_exp_or_logistic(inner.f)
         x = only(inner.args)
         _rw_movable(x, def, ctx, env) || return nothing

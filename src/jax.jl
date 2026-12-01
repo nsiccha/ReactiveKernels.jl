@@ -6137,7 +6137,7 @@ nameof_or(g::_JaxStableForm) = nameof(g.helper)
 # functions (`stable_rewrites.jl`): every helper but a kernel of a
 # log-magnitude, whose declared form may branch, and the log-sum-exp of a
 # whole array.
-const _JaxElementwiseStableForm = Union{typeof(_rk_log_of),typeof(_rk_log1p_of),
+const _JaxElementwiseStableForm = Union{typeof(_rk_log_of),typeof(_rk_log_unit_of),typeof(_rk_log1p_of),
     typeof(_rk_log1p_neg_of),typeof(_rk_log_one_minus_of),typeof(_rk_one_minus_of),
     typeof(_rk_log_one_plus),typeof(_rk_log_one_plus_of),typeof(_rk_log_add_of),
     typeof(_rk_logit_of),typeof(_rk_log_odds_of),typeof(_rk_exp_log_of),
