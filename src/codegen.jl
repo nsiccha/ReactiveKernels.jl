@@ -4185,10 +4185,17 @@ function _plate_guards_ordered(inner::Plan)
             get!(ancestors, canon_id(g, v.id), dependencies)
         end
     end
+    # A number written in the source is no computation: it cannot throw, so
+    # where it stands among a call's arguments changes no exception. Binding
+    # keeps such a literal in the cell instead of a cache slot
+    # (`_partial_written_literal`, `_partial_plate_analysis`).
+    written = Set(canon_id(g, only(r.outputs).id) for r in inner.recipes
+                  if length(r.outputs) == 1 && _partial_written_literal(r))
     for check in inner.checks
         _authored_check(check.f) || return false
         computed = unique(ValueId[canon_id(g, a.id) for a in check.args
-                                  if a isa Value && !(canon_id(g, a.id) in have)])
+                                  if a isa Value && !(canon_id(g, a.id) in have) &&
+                                     !(canon_id(g, a.id) in written)])
         # A shared later argument must not move before an earlier per-cell
         # argument that can throw. Independent argument computations keep
         # the original call scheduler, even when both infer passing types.
@@ -4199,7 +4206,7 @@ function _plate_guards_ordered(inner::Plan)
         for a in check.args
             a isa Value || continue
             cid = canon_id(g, a.id)
-            cid in have && continue
+            (cid in have || cid in written) && continue
             check.f isa _AuthoredCallCheck || return false
             body = Set(canon_id(g, v.id) for v in check.f.body)
             for r in inner.recipes
