@@ -16,6 +16,20 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.1.301
+
+A binding without the observed array (a design binding for prediction, or a
+fit rebound without `y`) works when the observation loop runs over an
+authored range, `@plate for i in 1:N` or `1:3`, as it does over
+`eachindex(x)`. Before, when the observation's location read no per-index
+data (`y[i] ~ Normal(z[i], 0.5)` with a latent `z`), binding refused with
+`ContractValidationError: [y_resp] response slice :(y[1:N]) indexes outside
+(1,)`. The absent response now covers the range's selected entries, whose
+bounds are source literals or data: `predictive_targets(...).y.dims ==
+(N,)`, and predictive draws equal those of the fitted binding at the same
+seed and parameters. One program still serves the fitted and the absent
+binding.
+
 ## 0.1.300
 
 Three repairs to behaviour since 0.1.291 (`7d0f69c2d`, `919894f09`), each restoring what the

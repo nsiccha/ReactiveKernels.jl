@@ -2212,6 +2212,11 @@ end
 _response_range_source(r::LikelihoodSpec) = r.range.args[2] === :(:) ?
     r.response : r.range.args[2].args[1] === :(:) ? r.response : r.range.args[2].args[2]
 
+# `@plate for i in a:b` (`1:3`, `1:N`): the selected indices are written in
+# the source or read from data, never from the response.
+_authored_response_range(r::LikelihoodSpec) = r.range isa Expr &&
+    Meta.isexpr(r.range.args[2], :call, 3) && r.range.args[2].args[1] === :(:)
+
 # A loop over the response's own indices (`@plate for i in eachindex(y)`,
 # `axes(y, 1)`, `y[:]`) selects them at binding, from `y` when it is supplied
 # and from its sized stand-in when it is absent. The program then reads no
@@ -2694,10 +2699,13 @@ function _size_absent_responses!(plan::StructuralPlan, columns::AbstractDict)
             end
         end
         dims = isempty(shape) ? (1,) : map(length, shape)
-        # An `@plate` loop over another array (`y[eachindex(x)]`) selects
-        # its cells from the response: the stand-in covers them.
-        if r.range isa Expr && _response_range_source(r) !== r.response &&
-                get(columns, _response_range_source(r), nothing) isa AbstractArray
+        # An `@plate` loop over another array (`y[eachindex(x)]`) or over an
+        # authored range (`1:N`, `2:4`) selects its cells from the response:
+        # the stand-in covers them. The range's bounds are source literals or
+        # bound data, so they are known without the response.
+        if r.range isa Expr && (_authored_response_range(r) ||
+                _response_range_source(r) !== r.response &&
+                get(columns, _response_range_source(r), nothing) isa AbstractArray)
             rows = _response_range_indices(columns, r)
             # An empty selection supplies zero indices when no independent
             # operand sets an outer extent. The singleton is only a fallback.
