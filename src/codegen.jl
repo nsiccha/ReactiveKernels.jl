@@ -2450,6 +2450,12 @@ function _index_vector_value(g::Graph, value::Value)
         f === Base.:(:) && length(inner.args) == 3
 end
 
+# A gather of an array's entries at a vector of indices (`_readonly_gather`,
+# or `_readonly_gather_runs` once bound indices carry their runs), as RKPPL
+# reads `z[group]`. Every method taking `indices::AbstractVector{<:Integer}`
+# returns a vector along the indices' one axis (a view, or a cell window's
+# rows), so indices declared as a vector, or a loop's index vector, prove that
+# axis. Without such indices the scalar method may apply (`array[index]`).
 function _gather_axis_value(g::Graph, value::Value)
     ids = producers_of(g, value.id)
     length(ids) == 1 || return false
@@ -11027,8 +11033,9 @@ for an intermediate, supplying it as HAVE, or selecting another consumer keeps
 that boundary. Whole-array (`Ref`) consumers and opaque intervening recipes
 also retain their materialization boundary. So does a plate that is not proven
 to have an array axis or a numeric cell (an argument declared as an array, a
-loop's index vector such as `collect(eachindex(v))`, or a cell that Julia's
-inference shows returns a number): over scalars only, Julia's broadcast returns
+loop's index vector such as `collect(eachindex(v))`, an array's entries at
+indices declared as a vector, or a cell that Julia's inference shows returns a
+number): over scalars only, Julia's broadcast returns
 the cell value itself, and a following broadcast reads a collection-valued cell
 by element.
 

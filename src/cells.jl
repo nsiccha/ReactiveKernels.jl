@@ -18,7 +18,9 @@ into the cell, as plate chains are composed (see [`prepare`](@ref)), and so
 also runs at that cell only, when it provably has an array axis or a numeric
 cell: an argument declared as an array (`x::AbstractVector{Float64}`), a
 loop's index vector (`collect(eachindex(v))`, `collect(axes(v, d))`,
-`collect(a:b)`), or a cell that Julia's inference shows returns a number. A
+`collect(a:b)`), an array's entries at indices declared as a vector (RKPPL's
+`z[group]` with `group::AbstractVector{Int}`), or a cell that Julia's
+inference shows returns a number. A
 plate over undeclared arguments only might be a plate over scalars, which
 returns its cell value itself, so it is computed whole. So is a plate read only by cells at the same
 position (several `plate_cell` values sharing `index`): each of those cells
