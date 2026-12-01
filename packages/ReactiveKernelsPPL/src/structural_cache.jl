@@ -363,12 +363,27 @@ struct _DataFact
     value::Any
 end
 
-# The facts an analysis has read so far, in order.
+# The facts an analysis has read so far, in order, and a table for what the
+# analysis computes on its way and may meet again (`_data_facts_scratch`).
 struct _DataFactSink
     facts::Vector{_DataFact}
     keyed::Dict{Any,Any}
+    scratch::Dict{Any,Any}
 end
-_DataFactSink() = _DataFactSink(_DataFact[], Dict{Any,Any}())
+_DataFactSink() = _DataFactSink(_DataFact[], Dict{Any,Any}(), Dict{Any,Any}())
+
+"""
+    _data_facts_scratch()
+
+A table that lives for one run of an analysis [`_data_facts`](@ref) records,
+for values the analysis computes on its way and may meet again (the axes of
+a definition that a location reads through each of its terms); `nothing`
+when no analysis is being recorded, a fact reader's run included.
+"""
+function _data_facts_scratch()
+    sink = get(task_local_storage(), _DATA_FACTS, nothing)
+    return sink === nothing ? nothing : (sink::_DataFactSink).scratch
+end
 
 function _record_data_fact!(sink::_DataFactSink, fact::_DataFact)
     if fact.key !== nothing
@@ -448,15 +463,13 @@ Base.@nospecializeinfer function _data_facts(@nospecialize(f), plan::StructuralP
     memo = _structural(() -> _DataFactMemo(), plan, tag; fresh = false,
         same = (a, b) -> true)::_DataFactMemo
     recorded = _data_fact_result(memo, plan)
-    facts, result = if recorded === nothing
-        _record_data_facts!(memo, f)
-    else
-        _STRUCTURAL_CACHE_CHECK[] &&
-            !isequal(task_local_storage(f, _DATA_FACTS, nothing), last(recorded)) && error(
-                "structural cache: $(first(tag)) of this plan differs from the " *
-                "result recorded for its data facts")
-        recorded
-    end
+    facts, result = recorded === nothing ? _record_data_facts!(memo, f) : recorded
+    # The check computes the analysis again, with nothing recorded or kept on
+    # its way, for a result just recorded as for one read from a record.
+    _STRUCTURAL_CACHE_CHECK[] &&
+        !isequal(task_local_storage(f, _DATA_FACTS, nothing), result) && error(
+            "structural cache: $(first(tag)) of this plan differs from the " *
+            "result recorded for its data facts")
     # An analysis that reads this one reads its facts.
     outer = get(task_local_storage(), _DATA_FACTS, nothing)
     outer === nothing || foreach(fact -> _record_data_fact!(outer::_DataFactSink, fact), facts)

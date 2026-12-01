@@ -261,6 +261,55 @@ _scache_bound_axes(b, name) = _SCACHE._value_axes(b, name; data_axes = true)
     @test any(m -> any(r -> last(r) == Any[7], m.results), _scache_fact_memos(unbound))
 end
 
+# A location that reads one definition through each of its terms
+# (`b[g, 1] .+ b[g, 2] .* x .+ …`, the shape of a varying-effects block)
+# walked that definition once per term. A recorded walk now keeps the
+# definitions it has walked, so a first binding of a row count walks each once.
+_scache_mentions(ex, name::Symbol) = ex === name ? 1 :
+    ex isa Expr ? sum(a -> _scache_mentions(a, name), ex.args; init = 0) : 0
+
+@testset "structural cache: a walk reads a definition's axes once" begin
+    model = @rkppl begin
+        s ~ Exponential(1)
+        z[levels(g), 1:3] .~ Normal.(0, 1)
+        b = 2 .* z
+        r = b[g, 1] .+ b[g, 2] .* x .+ b[g, 3] .* w
+        mu = exp.(r)
+        y .~ Normal.(mu, s)
+    end
+    data(n) = (; g = [isodd(i) ? "a" : "b" for i in 1:n], x = collect(1.0:n),
+        w = collect(2.0:(n + 1)), y = zeros(n))
+    unbound = lower_rkppl(model, data(4); conditioned = (:y,))
+    bound = bind_data(unbound, data(4))
+    definitions = collect(_SCACHE._definitions(bound))
+    walk(name) = _SCACHE._declared_dims(_SCACHE._value_metadata(bound, name,
+        Set{Symbol}(); data_axes = true))
+    # A recorded walk of `name`: its axes and the definitions it kept.
+    recorded(name) = _SCACHE._with_structural_cache() do
+        _SCACHE._data_facts(bound, (:walked_definitions_probe, name)) do
+            (walk(name), copy(_SCACHE._data_facts_scratch()[:walked_definitions]))
+        end
+    end
+    # A definition that reads another in three terms holds it once.
+    reads = [(d.name, inner.name) for d in definitions for inner in definitions
+        if _scache_mentions(d.expr, inner.name) >= 3]
+    @test !isempty(reads)
+    for (outer, inner) in reads
+        dims, walked = recorded(outer)
+        @test isequal(dims, walk(outer)) && dims == Any[4]
+        @test length(walked[(inner, true, false, false)]) == 1
+    end
+    # Recorded axes, kept definitions included, equal their recomputation.
+    _SCACHE._STRUCTURAL_CACHE_CHECK[] = true
+    try
+        for n in (4, 7)
+            @test bind_data(unbound, data(n)) isa _SCACHE.StructuralPlan
+        end
+    finally
+        _SCACHE._STRUCTURAL_CACHE_CHECK[] = false
+    end
+end
+
 @testset "structural cache: the check recomputes recorded axes" begin
     unbound = _scache_lower(_scache_design(4))
     bind_data(unbound, _scache_design(5))

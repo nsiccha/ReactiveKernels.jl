@@ -916,6 +916,26 @@ function _value_metadata(plan::StructuralPlan, ex, seen::Set{Symbol};
         plan, ex, seen, data_axes, symbolic_data, throw_conflicts)::_OS.ValueInfo
 end
 
+# The definitions one recorded walk has walked: by name and the walk's
+# settings, the names the walk was inside (they decide where it stops) with
+# the definition's metadata. A location that reads one definition through
+# each of its terms (`b[g, 1] .+ b[g, 2] .* x1 .+ …`) walks it once.
+const _WalkedDefinitions =
+    Dict{Tuple{Symbol,Bool,Bool,Bool},Vector{Tuple{Set{Symbol},_OS.ValueInfo}}}
+
+function _walked_definitions()
+    scratch = _data_facts_scratch()
+    return scratch === nothing ? nothing :
+        get!(_WalkedDefinitions, scratch, :walked_definitions)::_WalkedDefinitions
+end
+
+function _walked_definition(walked::_WalkedDefinitions, key, seen::Set{Symbol})
+    for (inside, info) in get(walked, key, ())
+        inside == seen && return info
+    end
+    return nothing
+end
+
 # Every read of bound data below (a column's value, `n_obs`, a size the data
 # decide) is a `_data_fact`, so `_value_axes` keeps a name's axes with the
 # facts they follow from.
@@ -969,10 +989,19 @@ function _value_metadata(plan::StructuralPlan, ex, seen::Set{Symbol},
         i === nothing || return _parameter_metadata(plan.parameters[i], Any[])
         d = _find_definition(plan, ex; derived = data_axes || symbolic_data)
         d === nothing && return _OS.ValueInfo()
+        walked = _walked_definitions()
+        key = (ex, data_axes, symbolic_data, throw_conflicts)
+        if walked !== nothing
+            known = _walked_definition(walked, key, seen)
+            known === nothing || return known
+        end
+        inside = walked === nothing ? seen : copy(seen)
         push!(seen, ex)
         r = _value_metadata(plan, d.expr, seen; data_axes, symbolic_data,
             throw_conflicts)
         delete!(seen, ex)
+        walked === nothing ||
+            push!(get!(() -> Tuple{Set{Symbol},_OS.ValueInfo}[], walked, key), (inside, r))
         return r
     end
     ex isa Expr || return _OS.ValueInfo()
