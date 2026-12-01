@@ -49,7 +49,10 @@ end
 function _plan_checks(g::Graph, have, recipes, producer, want = ())
     have_ids = Set(canon_id(g, v.id) for v in have)
     available(a) = !(a isa Value) || (cid = canon_id(g, a.id); cid in have_ids || haskey(producer, cid))
-    checks = InputCheck[c for c in g.checks if _check_reads(g, c, have_ids, recipes, want) && all(available, c.args)]
+    alternatives = _authored_call_alternatives(g)
+    checks = InputCheck[c for c in g.checks
+                        if _check_reads(g, c, have_ids, recipes, want, alternatives) &&
+                           all(available, c.args)]
     declarations = isempty(have) ? _NO_AUTHORED_DECLARATION_INDEX : _authored_declarations(g)
     for v in have, declaration in _authored_boundary_declarations(declarations, g, v)
         push!(checks, InputCheck(v.id, _AuthoredInputCheck{declaration.type,v.name}(), (v,)))
@@ -117,23 +120,59 @@ end
 Base.@nospecializeinfer _check_authored_bound(g::Graph, ports::Vector{Value},
                                               @nospecialize(data::Tuple)) =
     _check_authored_bound(g, ports, data, _authored_declarations(g))
-function _check_reads(g::Graph, c::InputCheck, have_ids, recipes, want = ())
+function _check_reads(g::Graph, c::InputCheck, have_ids, recipes, want = (),
+                      alternatives = nothing)
     input = canon_id(g, c.input)
     c.f isa _AuthoredInputCheck && return input in have_ids
     if c.f isa _AuthoredCallCheck
         input in have_ids && return false # a supplied result bypasses the call
-        return any(v -> canon_id(g, v.id) == input, want) ||
-            any(r -> any(v -> canon_id(g, v.id) == input, (r.inputs..., r.outputs...)), recipes)
+        (any(v -> canon_id(g, v.id) == input, want) ||
+         any(r -> any(v -> canon_id(g, v.id) == input, (r.inputs..., r.outputs...)), recipes)) ||
+            return false
+        group = alternatives === nothing ? nothing : get(alternatives, input, nothing)
+        return group === nothing || _authored_call_selected(g, c, group, recipes)
     end
     input in have_ids && any(r -> any(v -> canon_id(g, v.id) == input, r.inputs), recipes)
+end
+
+# Inlined calls that produce the same result: alternative recipes of one value,
+# each written as a call (`lp = f(a, b)` beside `lp = h(a, c)`). By the
+# result's value, and only where there is more than one such call; one read of
+# the graph's checks.
+function _authored_call_alternatives(g::Graph)
+    groups = Dict{ValueId,Vector{InputCheck}}()
+    for c in g.checks
+        c.f isa _AuthoredCallCheck || continue
+        push!(get!(Vector{InputCheck}, groups, canon_id(g, c.input)), c)
+    end
+    filter!(entry -> length(last(entry)) > 1, groups)
+end
+
+# Whether a selection makes this one of several alternative calls. The calls
+# share their result, so the result being computed says nothing: the call that
+# is made is the one a selected recipe computes a body value of that no
+# alternative's body holds. An alternative the selection passed over is not
+# called, and none of its arguments is evaluated for it, like the call a
+# supplied result bypasses. A call recorded twice has no value of its own and
+# stays live with its result.
+function _authored_call_selected(g::Graph, c::InputCheck, group, recipes)
+    others = Set{ValueId}()
+    for d in group
+        d === c && continue
+        union!(others, (canon_id(g, v.id) for v in d.f.body))
+    end
+    own = Set{ValueId}(id for id in (canon_id(g, v.id) for v in c.f.body) if !(id in others))
+    isempty(own) && return true
+    any(r -> any(v -> canon_id(g, v.id) in own, r.outputs), recipes)
 end
 # The arguments of the checks a selection would run that it does not compute.
 function _check_arguments(g::Graph, have_ids::Set{ValueId}, recipes, producer, want = ();
                           authored = false)
     missing_ids = ValueId[]
+    alternatives = authored ? _authored_call_alternatives(g) : nothing
     for c in g.checks
         (c.f isa _AuthoredCallCheck) == authored || continue
-        _check_reads(g, c, have_ids, recipes, want) || continue
+        _check_reads(g, c, have_ids, recipes, want, alternatives) || continue
         for a in c.args
             a isa Value || continue
             cid = canon_id(g, a.id)
