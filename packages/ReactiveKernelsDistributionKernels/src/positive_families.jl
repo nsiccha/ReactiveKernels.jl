@@ -147,6 +147,12 @@ Endpoints: `logpdf(x)`, `cdf(x)`, `ccdf(x)`, `logcdf(x)`, `logccdf(x)`.
 """
 @kernel inverse_gaussian(mu::Float64, lambda::Float64) = begin
     log_mu::Float64 = log(mu)
+    # The mean from its logarithm at the cost the other laws' exponential
+    # links have (`_exp_link`): a supplied `log_mu` then selects the linked
+    # density below by cost. With the logarithm's own inverse at the cost of
+    # an ordinary recipe the two densities cost the same from `log_mu`, and
+    # which one a program took depended on how many recipes each route counts.
+    mu::Float64 = _exp_link(log_mu)
     log_normalizer::Float64 = 0.5 * (log(lambda) - log(2pi))
     logpdf(x::Float64)::Float64 = begin
         # Each coordinate has its density, as the Gamma law's have. A supplied
