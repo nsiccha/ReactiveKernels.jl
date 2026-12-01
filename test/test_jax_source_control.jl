@@ -72,4 +72,46 @@ checked_log(x) = x > 0 ? log(x) : throw(DomainError(x, "log visited"))
         @test_skip "RK_JAX_PYTHON not set"
     end
 end
+
+# A square root under a data branch that bounds its operand (`x > 0` for
+# `sqrt(x)`, `x < 0` or the else arm of `x >= 0` for `sqrt(-x)`) cannot fail,
+# so it emits no check, which would make its scan or map effectful (todo
+# 0yvz74f). A branch that does not bound it keeps the check.
+@traceable signed_root(x) = x > 0 ? sqrt(x) : x < 0 ? -sqrt(-x) : 0.0
+@traceable shifted_root(x) = x > -1 ? sqrt(x) : 0.0
+@kernel signed_roots(x::Float64) = begin y = signed_root(x); return y end
+@kernel shifted_roots(x::Float64) = begin y = shifted_root(x); return y end
+@kernel root_plate(xs::Vector{Float64}) = begin
+    ys = plate(xs) do x
+        x >= 0 ? sqrt(x) : -sqrt(-x)
+    end
+    y = sum(ys)
+    return y
+end
+
+@testset "a square root its branch bounds emits no check" begin
+    signed = jax_source(signed_roots; have=(:x,), want=:y)
+    plated = jax_source(root_plate; have=(:xs,), want=:y)
+    shifted = jax_source(shifted_roots; have=(:x,), want=:y)
+    @test !occursin("_rk_check(", string(signed))
+    @test !occursin("_rk_check(", string(plated))
+    @test occursin("_rk_check(", string(shifted))
+    if rk_jax_available()
+        for x in (-2.25, -0.0, 0.0, 4.0, NaN)
+            @test isequal(rk_jax_evaluate(signed, :kernel, (x,)).value, signed_root(x))
+        end
+        root(x) = x >= 0 ? sqrt(x) : -sqrt(-x)
+        @test rk_jax_evaluate(plated, :kernel, ([4.0, -2.25, 0.0, -0.0],)).value ≈ 0.5
+        xs = [4.0, -2.25, 0.5]
+        got = rk_jax_evaluate(plated, :kernel, (xs,); grad=true)
+        @test got.value ≈ sum(root, xs)
+        @test got.grad ≈ [0.5 / sqrt(abs(x)) for x in xs]
+        @test rk_jax_evaluate(shifted, :kernel, (2.25,)).value ≈ 1.5
+        @test_throws DomainError shifted_root(-0.5)
+        @test_throws "DomainError: sqrt of a negative real value" rk_jax_evaluate(
+            shifted, :kernel, (-0.5,))
+    else
+        @test_skip "RK_JAX_PYTHON not set"
+    end
+end
 end
