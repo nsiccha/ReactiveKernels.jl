@@ -1394,6 +1394,22 @@ end
     end
 end
 
+# The parameters of a Python signature, split at its top-level commas (a
+# type such as `dict[str, Any]` holds commas of its own).
+function jax_top_level_parameters(params::AbstractString)
+    parts, depth, start = String[], 0, firstindex(params)
+    for (i, c) in pairs(params)
+        c in "([{" && (depth += 1)
+        c in ")]}" && (depth -= 1)
+        if c == ',' && depth == 0
+            push!(parts, strip(params[start:prevind(params, i)]))
+            start = nextind(params, i)
+        end
+    end
+    push!(parts, strip(params[start:end]))
+    filter(!isempty, parts)
+end
+
 # The module is a documented API: every public function states what it
 # computes and annotates its parameters and result, and the model's own
 # docstrings reach the module and `constrain` (downstream readability requirement).
@@ -1415,11 +1431,16 @@ end
     constrain_doc = split(split(text, "def constrain(")[2], "\"\"\"")[2]
     @test occursin("- `sigma`: Observation noise scale (unit: metre).", constrain_doc)
     @test occursin("- `shifted`: Shifted mean, an authored definition.", constrain_doc)
-    for line in filter(l -> startswith(l, "def "), split(text, "\n"))
-        @test occursin(") -> ", line)
-        params = match(r"\((.*)\)", line)[1]
+    lines = split(text, "\n")
+    for (k, line) in enumerate(lines)
+        startswith(line, "def ") || continue
+        # A long signature wraps (`bind_gradient`): read it to its colon.
+        stop = k - 1 + findfirst(l -> endswith(rstrip(l), ":"), lines[k:end])
+        signature = join(strip.(lines[k:stop]), " ")
+        @test occursin(") -> ", signature)
+        params = match(r"^def \w+\((.*)\)\s*->", signature)[1]
         # A bare `*` marks the keyword-only parameters; it is not one.
-        @test all(p -> p == "*" || occursin(": ", p), split(params, ", "))
+        @test all(p -> p == "*" || occursin(": ", p), jax_top_level_parameters(params))
     end
     @test !occursin(r"^def rk_"m, text)
 end
