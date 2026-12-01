@@ -16,6 +16,22 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.450
+
+`jax_source` translates `vcat` of vectors of vectors: the rows of every
+argument in turn, as Julia joins collections. Single-entry rows beside longer
+rows (`vcat(vcat.(x), rows)`) and two ragged collections (`vcat(rows, more)`)
+become one ragged collection, its rows widened to the widest and its row
+lengths joined, in every plate layout and on the host. Previously the first
+failed in Python with a shape error and the second was refused at emission.
+
+A function of each ragged row that gives a number (`sum.(rows)`,
+`length.(rows)`) now gives a plain vector, one entry per row. It carried the
+rows' lengths as if it were padded, so a reduction of it, such as
+`sum(sum.(rows))`, masked valid entries and returned a wrong value. A
+function giving each row a vector of another length (`row[2:end]`) keeps that
+length per row.
+
 ## 0.1.449
 
 An emitted JAX module's `bind_gradient` accepts `compiler_options`, snapshots

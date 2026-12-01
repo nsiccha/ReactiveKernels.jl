@@ -6423,6 +6423,8 @@ end
 function _jax_function_call(ctx::_JaxContext, ::typeof(vcat), args::Vector{_PyVal})
     parts = String[_jax_is_array(a.T) ? a.code : "jnp.atleast_1d(" * a.code * ")" for a in args]
     padded = findall(a -> !isempty(a.extent), args)
+    # The rows of ragged collections are a ragged collection.
+    _jax_vcat_of_rows(ctx, args) && return _jax_vcat_rows(ctx, args)
     # A padded vector last (a scan's steps after its seeds): the result's
     # length is the entries before it plus its own; padding elsewhere would
     # sit between valid entries.
@@ -6443,6 +6445,86 @@ function _jax_function_call(ctx::_JaxContext, ::typeof(vcat), args::Vector{_PyVa
         _jax_record_prefix!(ctx.scope, extent, length(before), tail)
     end
     _PyVal(v.code, v.T, v.static, extent)
+end
+# `vcat` of vectors of vectors: the rows of each argument in turn, Julia's
+# `vcat` of collections (`vcat(vcat.(x), rows)`, single-entry rows beside
+# longer ones; `vcat(rows, more)`). Under JAX a vector of vectors is stored as
+# a matrix, one padded row per vector, with the rows' lengths as its `extent`
+# when they differ (a ragged input, `pad_ragged`), and without when every row
+# fills it (`vcat.(x)`, of width one); a `plate_layout = :chains` module packs
+# prepared rows of different lengths one after another instead, read back here
+# as padded rows. The parts are widened to the widest one, each row repeating
+# its last entry as padding does, then stacked, and their lengths joined: a
+# part without lengths contributes its width for each row. Joining rows that
+# all fill their storage keeps the stacked matrix (`jnp.concatenate`, as for
+# vectors), so no lengths appear where none were: such parts need one width.
+# On the host a vector of vectors is a list of arrays, joined as lists.
+_jax_vcat_of_rows(ctx::_JaxContext, args::Vector{_PyVal}) =
+    any(a -> _jax_ragged(a.T) && (ctx.host !== nothing || !isempty(a.extent)), args)
+const _JAX_VCAT_ROWS = """
+def _rk_vcat_rows(parts, lengths, dtype):
+    # Collections of rows, each stored as a matrix of padded rows with the rows'
+    # lengths (`None`: every row fills its matrix), joined into one: narrower
+    # matrices are widened to the widest, each row repeating its last entry
+    # (an empty row zeros), and the lengths are joined in the same order.
+    parts = [_rk_rows_matrix(part, n, dtype) for part, n in zip(parts, lengths)]
+    width = max([1] + [part.shape[1] for part in parts])
+    rows, counts = [], []
+    for part, n in zip(parts, lengths):
+        n = jnp.full((part.shape[0],), part.shape[1]) if n is None else jnp.asarray(n)
+        if part.shape[1] == 0:
+            part = jnp.zeros((part.shape[0], width), dtype=dtype)
+        elif part.shape[1] < width:
+            last = jnp.maximum(n - 1, 0)[:, None]
+            part = jnp.take_along_axis(part, jnp.minimum(jnp.arange(width)[None, :], last), axis=1)
+        rows.append(part)
+        counts.append(n)
+    return jnp.concatenate(rows), jnp.concatenate(counts)
+
+def _rk_rows_matrix(part, n, dtype):
+    # Rows a `plate_layout="chains"` module packs one after another (their
+    # `values` and row `offsets`), as a matrix of padded rows at the longest
+    # length; any other part is already one.
+    if not hasattr(part, "offsets"):
+        return jnp.asarray(part, dtype=dtype)
+    offsets = jnp.asarray(part.offsets)
+    values = jnp.asarray(part.values, dtype=dtype)
+    width = max(part.max_length, 1)
+    if values.shape[0] == 0:
+        return jnp.zeros((offsets.shape[0] - 1, width), dtype=dtype)
+    n = offsets[1:] - offsets[:-1] if n is None else jnp.asarray(n)
+    at = jnp.minimum(jnp.arange(width)[None, :], jnp.maximum(n - 1, 0)[:, None])
+    read = values[jnp.minimum(offsets[:-1, None] + at, values.shape[0] - 1)]
+    return jnp.where(n[:, None] > 0, read, jnp.zeros((), dtype=dtype))
+"""
+function _jax_vcat_rows(ctx::_JaxContext, args::Vector{_PyVal})
+    T = _jax_return_type(vcat, Any[a.T for a in args])
+    T isa Type && T <: AbstractVector && eltype(T) isa Type &&
+        eltype(T) <: AbstractVector && eltype(eltype(T)) <: Number ||
+        _jax_error("`vcat` of a vector of vectors with values that are not vectors of ",
+                   "numbers (a `", T, "`; give each value its own one-entry vector, `vcat.(x)`)",
+                   _jax_where(ctx))
+    for a in args
+        a.T isa Type && a.T <: AbstractVector && eltype(a.T) isa Type &&
+            eltype(a.T) <: AbstractVector ||
+            _jax_error("`vcat` of a `", a.T, "` beside vectors of vectors", _jax_where(ctx))
+        _jax_group_rows(a) && _jax_error("`vcat` of the rows of a group in a plate cell ",
+            "(their number is padded, so padding would sit between valid rows)", _jax_where(ctx))
+    end
+    E = eltype(eltype(T))
+    if ctx.host !== nothing
+        parts = [isempty(a.extent) ? a.code : "[r[:n] for r, n in zip(" * a.code * ", " *
+                 a.extent * ")]" for a in args]
+        return _PyVal("[np.asarray(r, dtype=" * _host_dtype(E) * ") for part in (" *
+                      join(parts, ", ") * ",) for r in part]", T, all(a -> a.static, args))
+    end
+    helper = _jax_helper!(ctx, "_rk_vcat_rows", _JAX_VCAT_ROWS)
+    rows, lengths = _jax_fresh(ctx, :rows), _jax_fresh(ctx, :row_lengths)
+    _jax_emit!(ctx, rows * ", " * lengths * " = " * helper * "((" *
+        join((a.code for a in args), ", ") * ",), (" *
+        join((isempty(a.extent) ? "None" : a.extent for a in args), ", ") * ",), " *
+        _jax_dtype(E) * ")")
+    _PyVal(rows, T, false, lengths)
 end
 # `reduce(vcat, cells)`: the cells' entries in order. On the host, a list of
 # arrays concatenated; under JAX an equal-length vector of vectors is a matrix,
@@ -7265,11 +7347,21 @@ function _jax_broadcast_body(ctx::_JaxContext, f, args::Vector{_PyVal}, meta)
             ctx.scope = outer
             empty!(ctx.locals); merge!(ctx.locals, saved)
         end
+        # A number per row (`sum.(rows)`), or an array without padding, fills
+        # its entry of the result: the results have no lengths, since the rows
+        # are not padded along their own axis. An array of the row's length
+        # keeps the rows' lengths; a vector of another padded length
+        # (`row[2:end]`) returns that length beside it, one per row.
+        padded = _jax_is_array(v.T) && !isempty(v.extent)
+        own = padded && v.extent != n && v.T <: AbstractVector{<:Number}
         push!(outer.lines, "    "^outer.indent * "def " * fname * "(" * row * ", " * n * "):")
         append!(outer.lines, inner.lines)
-        push!(outer.lines, "    "^inner.indent * "return " * v.code)
-        return _PyVal(_jax_mapper(ctx) * "(" * fname * ")(" * x.code * ", " * x.extent * ")", Vector{v.T},
-                      false, x.extent)
+        push!(outer.lines, "    "^inner.indent * "return " * v.code * (own ? ", " * v.extent : ""))
+        mapped = _jax_mapper(ctx) * "(" * fname * ")(" * x.code * ", " * x.extent * ")"
+        own || return _PyVal(mapped, Vector{v.T}, false, padded ? x.extent : "")
+        values, lengths = _jax_fresh(ctx, :rows), _jax_fresh(ctx, :row_lengths)
+        _jax_emit!(ctx, values * ", " * lengths * " = " * mapped)
+        return _PyVal(values, Vector{v.T}, false, lengths)
     end
     # Any other scalar function: a module-level function translated once over
     # scalar arguments, vectorized over the operands.
