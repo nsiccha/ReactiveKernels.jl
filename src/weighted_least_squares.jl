@@ -146,6 +146,14 @@ function _ls_poly(ex, env::Dict{Symbol,Any}, mod, depth, types::Dict{Symbol,Any}
         args == [:observation, :location] && return result(_ls_monomial(:residual))
         args == [:location, :observation] && return result(_LSCellForm(:residual => -1.0))
     end
+    # RKPPL's `1.0 * v` port adapters: a unit coefficient keeps the observation
+    # or the location, as `1.0 * v === v` for every `Float64`, the only cell
+    # type the law reads.
+    if f in ((*), _native_mul) && length(args) == 2
+        a, b = args
+        a == _ls_scalar(1.0) && b isa Symbol && return result(b)
+        b == _ls_scalar(1.0) && a isa Symbol && return result(a)
+    end
     all(a -> a isa _LSCellForm, args) || _ls_unknown()
     f === (+) && return result(reduce(_ls_polyadd, args))
     if f === (-) && length(args) in (1, 2)
@@ -179,6 +187,17 @@ function _ls_poly(ex, env::Dict{Symbol,Any}, mod, depth, types::Dict{Symbol,Any}
     _ls_unknown()
 end
 
+# The cell form of a summed location-scale plate, as `(law, runtime)`, or
+# `nothing`. Its authored checks must pass for the cells it reads, so the law
+# needs their types: `Float64` throughout. A cell of unknown static type whose
+# value has no declaration, or only abstract ones (RKPPL's undeclared ports,
+# its `y::AbstractVector{Float64}` responses, and the values computed from
+# them), is read as `Float64` with `runtime = true`: the binding and the guard
+# then take the statistics arm only when the actual response, bound columns and
+# live values make every cell a `Float64` (`_ls_runtime_cells`,
+# `_ls_runtime_live`, which read native arrays only), and otherwise the
+# authored rows run with their checks. A concretely declared container whose
+# cells only its broadcast protocol knows keeps the static refusal.
 function _ls_scale_law(parent::Plan, r::Recipe, y, m, s)
     inner = r.op.kernel
     ast = code_expr(inner)
@@ -190,7 +209,17 @@ function _ls_scale_law(parent::Plan, r::Recipe, y, m, s)
     atomic = typeof(r.op).parameters[2]
     cell_types = Any[_plate_contract_argument_type(get(evidence, canon_id(parent.graph, v.id), Any),
         i in atomic) for (i, v) in enumerate(r.inputs)]
-    all(==(Float64), cell_types) || return nothing
+    runtime = false
+    if !all(==(Float64), cell_types)
+        declared = _authored_declarations(parent.graph)
+        isempty(atomic) && all(eachindex(cell_types)) do i
+            cell_types[i] === Float64 || cell_types[i] === Any &&
+                all(d -> !isconcretetype(d.type),
+                    get(declared, canon_id(parent.graph, r.inputs[i].id), ()))
+        end || return nothing
+        cell_types = Any[Float64 for _ in cell_types]
+        runtime = true
+    end
     _plate_guards_proven(inner.plan, cell_types) || return nothing
     env = Dict{Symbol,Any}(names[y] => :observation, names[m] => :location,
                            names[s] => _ls_monomial(:scale))
@@ -205,9 +234,26 @@ function _ls_scale_law(parent::Plan, r::Recipe, y, m, s)
     end
     poly isa _LSCellForm && haskey(poly, :square) && all(isfinite, values(poly)) &&
         all(p -> p in (:constant, :logscale, :square), keys(poly)) || return nothing
-    (; constant = get(poly, :constant, 0.0), logscale = get(poly, :logscale, 0.0),
-       square = poly[:square])
+    law = (; constant = get(poly, :constant, 0.0), logscale = get(poly, :logscale, 0.0),
+           square = poly[:square])
+    (law, runtime)
 end
+
+# The actual values a runtime-typed law (`_ls_scale_law`) needs: a response of
+# `Float64` cells, and bound columns of `Float64` values or `Int` indices, read
+# as the plate guards read a container (`_plate_guard_argument_type`: native
+# arrays only, never a broadcast protocol). With `Float64` live values
+# (`_ls_runtime_live`) every location and scale row is then a `Float64`.
+@inline _ls_runtime_cells(response, data::Tuple) =
+    _plate_guard_argument_type(typeof(response)) === Float64 && _ls_runtime_columns(data)
+@inline _ls_runtime_columns(::Tuple{}) = true
+@inline function _ls_runtime_columns(data::Tuple)
+    T = _plate_guard_argument_type(typeof(first(data)))
+    (T === Float64 || T === Int) && _ls_runtime_columns(Base.tail(data))
+end
+@inline _ls_runtime_live(::Tuple{}) = true
+@inline _ls_runtime_live(live::Tuple) =
+    _plate_guard_argument_type(typeof(first(live))) === Float64 && _ls_runtime_live(Base.tail(live))
 
 struct _LSWeightedStatistics{F}
     fit::F
@@ -218,12 +264,17 @@ struct _LSWeightedStatistics{F}
     factor_norm::Float64
     centre::Float64
 end
-struct _LSWeightedBind{S,W} end
-@generated function (::_LSWeightedBind{S,W})(response, args...) where {S,W}
+# `R`: the law assumed `Float64` cells (`_ls_scale_law`), so a binding whose
+# values do not give them binds no usable fit.
+struct _LSWeightedBind{S,W,R} end
+@generated function (::_LSWeightedBind{S,W,R})(response, args...) where {S,W,R}
     missing = _ls_mixed(S) ? :(_ls_mixed_unusable(n)) : :(_ls_unusable(0, 0, Int[], n))
     quote
         data = args
         n = response isa AbstractVector ? length(response) : 0
+        if $R && !_ls_runtime_cells(response, data)
+            return _LSWeightedStatistics($missing, NaN, NaN, NaN, NaN, NaN)
+        end
         scales = $(_ls_column_expr(W))
         if scales === nothing || isempty(scales) || !all(_ls_positive_scale, scales)
             return _LSWeightedStatistics($missing, NaN, NaN, NaN, NaN, NaN)
@@ -263,14 +314,17 @@ _ls_product_argument(x::AbstractVector{Float64}) = all(_ls_product_range, x)
 @generated function _ls_product_arguments(::Val{P}, args::Tuple) where {P}
     foldr((i, tail) -> :(_ls_product_argument(args[$i]) && $tail), P; init = true)
 end
-struct _LSScaleGuard{I,P}
+# `R`: the law assumed `Float64` cells (`_ls_scale_law`), so every live value
+# must be a `Float64` or a native array of them (`_ls_runtime_live`).
+struct _LSScaleGuard{I,P,R}
     maxnorm::Float64
     maxrows::Float64
 end
 # Inlined: as a call, ordinary reverse paid for the guard's active arguments on
 # every evaluation (about 5 ns of a 40 ns gradient), although it returns a Bool.
-@inline function (guard::_LSScaleGuard{I,P})(w::_LSWeightedStatistics, sigma::Float64, live::Vararg{Any,N}) where {I,P,N}
+@inline function (guard::_LSScaleGuard{I,P,R})(w::_LSWeightedStatistics, sigma::Float64, live::Vararg{Any,N}) where {I,P,R,N}
     w.fit.usable && sigma > 0 && _ls_scalar_slots(Val(I), live) || return false
+    R && !_ls_runtime_live(live) && return false
     _ls_product_arguments(Val(P), (sigma, live...)) || return false
     w.fit.rows <= guard.maxrows || return false
     small, large = sigma*w.smallest, sigma*w.largest
@@ -312,8 +366,9 @@ function _ls_weighted_rewrite(p, plate, total, dataonly, wanted, next_start)
         loc = _ls_location(p, plate.inputs[m], dataonly, true)
         loc === nothing && continue
         _ls_consistent(loc) || continue
-        law = _ls_scale_law(p, plate, y, m, s)
-        law === nothing && continue
+        scaled = _ls_scale_law(p, plate, y, m, s)
+        scaled === nothing && continue
+        law, runtime = scaled
         data, live = _ls_inputs(loc)
         append!(data, _ls_data_ids(c))
         unique!(data)
@@ -347,7 +402,7 @@ function _ls_weighted_rewrite(p, plate, total, dataonly, wanted, next_start)
         products = Tuple(product_slots)
         factor = _ls_row_factor(isempty(_ls_data_ids(c)),
             all(t -> t[3] === nothing && t[4] === nothing, loc.terms))
-        return (; plate, total, selected, response, sigma, law, data, live, scalars, products,
+        return (; plate, total, selected, response, sigma, law, runtime, data, live, scalars, products,
             factor, S = _ls_structure(loc, data, live), W = _ls_slots(c.tree, data))
     end
     nothing
@@ -389,11 +444,11 @@ function _ls_weighted_recipes(g, w, id)
     usable = value!(g, Symbol(output.name, :_weighted_usable), Bool)
     data = [g.values[i] for i in w.data]
     live = [g.values[i] for i in w.live]
-    a = Recipe(id, (w.response, data...), (stats,), _LSWeightedBind{w.S,w.W}(), 0.0, nothing, false)
+    a = Recipe(id, (w.response, data...), (stats,), _LSWeightedBind{w.S,w.W,w.runtime}(), 0.0, nothing, false)
     headroom = floatmax(Float64) / 4
     # |log(s)| is at most about 745 on positive finite Float64 scales,
     # including subnormals. Budget this much log-scale contribution per row.
-    guard = _LSScaleGuard{w.scalars,w.products}(sqrt(headroom / max(1.0, abs(w.law.square))),
+    guard = _LSScaleGuard{w.scalars,w.products,w.runtime}(sqrt(headroom / max(1.0, abs(w.law.square))),
         headroom / max(1.0, abs(w.law.constant), 750 * abs(w.law.logscale)))
     check = Recipe(id-1, (stats, w.sigma, live...), (usable,), guard, 0.0, nothing, false)
     fast = Recipe(id-2, (stats, w.sigma, w.response, data..., live...), (output,),

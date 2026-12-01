@@ -178,6 +178,7 @@ const _MATRIX_CORE_TESTS = (
     "test_plate_guard_program_scope.jl",
     "test_guarded_bound_statistics.jl",
     "test_weighted_declaration_proof.jl",
+    "test_weighted_runtime_types.jl",
     "test_type_stability_declarations.jl",
     "test_partition_guarded_plan.jl",
     "test_partition_prefix.jl",
