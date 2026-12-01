@@ -40,7 +40,7 @@ agreement = [
 agreement
 ```
 
-Several ports can be batched together when their positions advance in lockstep. Their trailing lengths must agree. Shared arguments have no added batch axis. A scalar type annotation fixes the expected rank; an untyped numeric port derives its layout from the supplied value.
+Several ports can be batched together when their positions advance in lockstep. Their trailing lengths must agree. Shared arguments have no added batch axis. A scalar type annotation fixes the expected rank; an untyped numeric port derives its layout from the supplied value. A port declared as a concrete array type other than `Array` that a slice of the stack is not, such as a static vector, receives each slice through `convert`; element types are never converted, so an integer stack for a `Float64` declaration is refused as the scalar kernel would refuse it.
 
 ## Prepared boundaries
 

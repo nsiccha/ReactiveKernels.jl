@@ -2912,7 +2912,7 @@ end
 @inline _replica_ad_native_arg(arg, ::Type{T}, replica_index) where {T<:Number} =
     arg[replica_index]
 @inline _replica_ad_native_arg(arg, ::Type{T}, replica_index) where {T<:AbstractArray} =
-    copy(selectdim(arg, ndims(arg), replica_index))
+    _replicated_admit(T, copy(selectdim(arg, ndims(arg), replica_index)))
 
 function _replica_ad_scalar_args(
         ::_ReplicatedADKernel{B,BT}, args, replica_index) where {B,BT}
