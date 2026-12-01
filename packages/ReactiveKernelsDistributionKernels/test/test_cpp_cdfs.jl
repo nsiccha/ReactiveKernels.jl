@@ -15,6 +15,11 @@ end
     gamma_logcdf = gamma(a, b).logcdf(x)
     gamma_logccdf = gamma(a, b).logccdf(x)
 end
+# A law constructed and called inside a lazy arm. The guard keeps the arm, and
+# with it the law's prepared `standardized` child, from running at x <= 0.
+@kernel guarded_cdf(x::Float64, a::Float64, b::Float64) = begin
+    result = x <= 0 ? 0.0 : normal(a, b).cdf(log(x))
+end
 @kernel discretised(edges::Vector{Float64}, a::Float64, b::Float64) = begin
     masses = plate(edges) do edge
         lognormal(a, b).cdf(edge + 1) - lognormal(a, b).cdf(edge)
@@ -35,6 +40,7 @@ end
         for runtime in (:exceptions, :portable)
             source = join(cpp_source(cdfs; want, name = Symbol(:cdf_, want), runtime) for want in wants) *
                 join(cpp_source(gamma_cdfs; want, name = Symbol(:cdf_, want), runtime) for want in gamma_wants) *
+                cpp_source(guarded_cdf; want = :result, name = :cdf_guarded, runtime) *
                 cpp_source(discretised; want = :result, name = :cdf_discretised, runtime)
             # The plate over a runtime vector stays one loop.
             @test occursin("for (", source)
@@ -80,6 +86,17 @@ end
                         end
                         for x in (0.0, -1.0, Inf)
                             @test isequal(scalar(x, 2.5, 0.39), gamma_native[want](x, 2.5, 0.39))
+                        end
+                    end
+                    let fn = Libdl.dlsym(handle, :cdf_guarded), guarded = prepare(guarded_cdf; want = :result)
+                        for x in (-1.0, 0.0, 1e-3, 1.0, 30.0), a in (0.3, 1.6), b in (0.2, 2.0)
+                            actual = if runtime === :portable
+                                @test ccall(fn, Cint, (Cdouble, Cdouble, Cdouble, Ref{Cdouble}), x, a, b, out) == 0
+                                out[]
+                            else
+                                ccall(fn, Cdouble, (Cdouble, Cdouble, Cdouble), x, a, b)
+                            end
+                            @test actual ≈ guarded(x, a, b) rtol = 1e-14 atol = 0
                         end
                     end
                     fn = Libdl.dlsym(handle, :cdf_discretised)

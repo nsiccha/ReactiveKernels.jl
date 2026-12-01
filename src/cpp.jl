@@ -792,6 +792,24 @@ function _cpp_branch(ctx, b::_KernelBranch{CI,TI,EI}, args) where {CI,TI,EI}
                left.owned && right.owned)
 end
 
+# A lazy branch recipe is lowered from its recipe source, as `jax_source`
+# lowers it (`_jax_branch`). A composed call inside an arm, such as
+# `x <= 0 ? 0.0 : normal(a, b).cdf(log(x))`, is spliced into that source with
+# the callee's operations embedded as objects, among them a law's prepared
+# `standardized` child. The recipe source keeps those objects; the branch's
+# rebuilt arm records embed execution copies whose plans were discarded
+# (`_execution_copy_object`), from which nothing can be emitted. The arms stay
+# lazy: the source is an `if`, `&&` or `||`, each arm its own lambda.
+function _cpp_branch_recipe(ctx, recipe::Recipe, op::_KernelSourceOp, args)
+    source = recipe.source
+    names = _recipe_source_names(recipe)
+    source isa Expr && source.head in (:if, :&&, :||) && length(names) == length(args) ||
+        return _cpp_call(ctx, op.f, args)
+    _cpp_lambda(ctx, source; locals = Dict{Symbol,Any}(zip(names, args)),
+                mod = _kernel_endpoint_source_module(op), captures = _jax_captures(op.f.call),
+                arguments = names)
+end
+
 function _cpp_authored_check(ctx, ::_AuthoredInputCheck{T,Name}, args) where {T,Name}
     value = _cpp_value(ctx, only(args))
     # The numerical ABI and each emitted operation retain their concrete
@@ -832,7 +850,8 @@ function _cpp_plan_body!(ctx, plan::Plan, values)
         value = if op isa _BoundConstant
             _cpp_error(ctx, "bound numerical data must remain runtime HAVE inputs")
         elseif op isa _KernelSourceOp
-            _cpp_call(ctx, op.f, args)
+            op.f isa _KernelBranch ? _cpp_branch_recipe(ctx, recipe, op, args) :
+                _cpp_call(ctx, op.f, args)
         elseif op isa _AuthoredScanOp
             _cpp_scan!(ctx, op, args)
         elseif op isa _AuthoredPlateOp
