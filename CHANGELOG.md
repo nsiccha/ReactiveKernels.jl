@@ -16,6 +16,28 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.475
+
+A value that a number's producer reads whole is `:shared` in a cell's
+locality report, also when a computation at the cell's rows reads that
+number. In `s::Float64 = sum(B); eta = rb[g] .+ s` every cell reads all of
+`s`, so the evaluation needs `B` whole, as the documented rule for `sum(x)`
+says. Before, the number counted as legitimately whole only when it was
+wanted or read in a non-row role, so `B` (and the values it reads) was
+reported `:whole`, `:unshaped`, "the value's full shape is not known at rows",
+and `locality = :error` refused the cell. Such a cell now prepares under
+`:error`, and `:warn` names nothing. This includes a copy that a row
+computation also reads: in `z = u[2:5]; total = sum(z); pool = z .- total / 4`,
+`z` is now `:shared`, where it was refused.
+
+A number that reads a value only at positions (`s::Float64 = a[1]`,
+`exp(a[1])`, or `a[k]` with an integer `k`) does not need the value whole:
+computed at rows, the value serves such a read. So a value with no row form
+that is read that way, and at rows by another reader, is still refused, as
+before. The number's type must be known, declared or inferred: an undeclared
+`s = sum(B)` whose type is not known is still refused, as `s` `:untyped`.
+What the cell computes is unchanged.
+
 ## 0.1.474
 
 A cell or partition computes Base's undotted elementwise array arithmetic at

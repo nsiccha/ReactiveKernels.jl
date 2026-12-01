@@ -602,8 +602,10 @@ end
 end
 
 # A view of an input builds no elements, so one reader may read it whole (its
-# sum) while another reads it at rows. `u[2:5]` has the same row form but
-# copies its elements, so it stays a whole computation asked for at rows.
+# sum) while another reads it at rows: an input. `u[2:5]` has the same row
+# form but copies its elements. Its sum, a number every row reads, needs all
+# of them, so the copy is computed whole as `:shared` (RK 0.1.475; before, it
+# was refused as a whole computation asked for at rows).
 @kernel view_read_whole(u::Vector{Float64}, label::Vector{Int}, y::Vector{Float64}) = begin
     z = view(u, 2:5)
     total = sum(z)
@@ -638,7 +640,11 @@ end
         @test gradient ≈ [finite(x -> whole(x)[cell], u, j) for j in eachindex(u)] rtol = 1e-6 atol = 1e-8
     end
     copied = plate_cell(copy_read_whole, :density; index = :cell, locality = :error)
-    @test_throws PartitionLocalityError prepare(copied; have = (ports..., :cell),
-                                                want = :density_cell, bound)
+    kc = prepare(copied; have = (ports..., :cell), want = :density_cell, bound)
+    entries = partition_locality(kc)
+    @test all(e -> e.status !== :whole, entries)
+    @test any(e -> e.value === :z && e.status === :shared, entries)
+    wc = prepare(copy_read_whole; have = ports, want = :density, bound)
+    @test [kc(u, cell) for cell in eachindex(y)] ≈ wc(u)
 end
 end
