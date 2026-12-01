@@ -289,6 +289,7 @@ const _PPL_TEST_FILES = (
     "test_observed_scan.jl",
     "test_observed_scan_factors.jl",
     "test_marginalized_scan.jl",
+    "test_marginalized_constructor_guards.jl",
     "test_merged_observations.jl",
     "test_merge.jl",
     "test_rewrites.jl",

@@ -4098,13 +4098,22 @@ _without_shape_reads(ex) = !(ex isa Expr) ? ex : _is_shape_read(ex) ? 0 :
 
 # Data-only: every value the expression reads is data or a data-only
 # definition (literals and function values aside).
-function _data_only(ex, data, detmap, active::Set{Symbol} = Set{Symbol}())
+function _data_only(ex, data, detmap, active::Set{Symbol} = Set{Symbol}(),
+        checked::Dict{Symbol,Bool} = Dict{Symbol,Bool}())
     for s in _value_symbols(ex)
         s in data && continue
         (haskey(detmap, s) && !(s in active)) || return false
+        if haskey(checked, s)
+            checked[s] || return false
+            continue
+        end
         push!(active, s)
-        ok = _data_only(detmap[s], data, detmap, active)
+        ok = _data_only(detmap[s], data, detmap, active, checked)
         delete!(active, s)
+        # A generated affine graph shares many definitions. Revisit neither
+        # their transitive inputs nor their result within this analysis.
+        # The memo is local to this call's data/definition environment.
+        checked[s] = ok
         ok || return false
     end
     return true
