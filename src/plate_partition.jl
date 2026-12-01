@@ -2124,10 +2124,12 @@ function _partition_plan_lowering(p::Plan, body::Expr, argexprs, runtime_ops, nm
     # No statement of the body varies with the label alone, or none the rest
     # reads. The body then reads no plan: it is the value kernel as emitted,
     # whose port the caller types from the `nothing` it passes there. In plan
-    # mode that body would compute the partition's value and return it as the
-    # plan, a value of the wrong type for the port (a whole-event mixture's
-    # cells, whose component buffer keeps every statement in the body).
-    split === nothing && return plan_mode ? Expr(:block, Expr(:return, nothing)) : nothing
+    # mode the body still runs, so its checks refuse a label no plate has or a
+    # key whose length is not its plate's when the plan is computed, as they do
+    # when a plan has fields; it returns the plan `nothing` in place of the
+    # partition's value, a value of the wrong type for the port (a whole-event
+    # mixture's cells, whose component buffer keeps every statement in the body).
+    split === nothing && return plan_mode ? _partition_plan_nothing(body) : nothing
     plan, main, needed, fields = split
     # A plan belongs to its label. The label's table lookup is planned too,
     # so the body checks the caller's label before reading cached rows. Keep
@@ -2170,6 +2172,14 @@ function _partition_plan_lowering(p::Plan, body::Expr, argexprs, runtime_ops, nm
     end
     Expr(:block, reads..., _partition_separate_body(main)...)
 end
+
+# A body with nothing to plan, in plan mode: every statement runs, and each
+# `return value` returns the plan `nothing` after computing `value`. A nested
+# function's own returns are its own.
+_partition_plan_nothing(ex) = !(ex isa Expr) || ex.head in (:function, :->, :quote, :inert) ?
+    ex : ex.head === :return ?
+    Expr(:block, map(_partition_plan_nothing, ex.args)..., Expr(:return, nothing)) :
+    Expr(ex.head, map(_partition_plan_nothing, ex.args)...)
 
 _partition_plan_label(label, tables::Tuple) =
     (tables, map(table -> get(table, label, _PARTITION_NO_ROWS), tables))
@@ -2316,8 +2326,9 @@ instead of recomputing it per call, and a derivative carries none of it:
 `kernel(args..., label, partition_plan(kernel, args..., label, nothing))`.
 Compute it once per label and keep it; a label no plate has throws
 `ArgumentError` naming the keys. A body with nothing to plan (no statement
-that varies with the label alone) reads no plan: its plan is `nothing`, and
-the kernel's own call checks the label.
+that varies with the label alone) reads no plan: its plan is `nothing`. It is
+computed by running the body, so a label no plate has, or a key whose length is
+not its plate's, is refused here as for any other plan.
 """
 function partition_plan(kernel::PreparedKernel, args...)
     planner = lock(_PLAN_LOCK) do

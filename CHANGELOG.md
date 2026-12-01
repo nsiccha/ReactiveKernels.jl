@@ -25,9 +25,11 @@ and a caller that prepared it from exemplars typed its plan port `Nothing`.
 Plan mode used to return the body itself, so the plan was the partition's
 value. A call that then passed that plan to the kernel was refused with
 `ArgumentError: this kernel was prepared from exemplar argument types (…,
-Nothing) and was called with (…, Float64)`. A label no cell has is still
-refused, by the kernel's own call, with the same `ArgumentError` naming
-the keys.
+Nothing) and was called with (…, Float64)`. Plan mode still runs the body and
+returns `nothing` in place of its value, so computing the plan refuses a label
+no cell has, or a key whose length is not its plate's, as before: in
+`partition_plan`, and in ReactiveKernelsPPL's `prepare_partition`, which
+computes every label's plan.
 
 A differentiated call takes a `nothing` plan as it is, not boxed in a
 reference, as its preparation did.

@@ -408,5 +408,10 @@ end
         end
     end
     @test_throws ArgumentError q([0.2, -0.4], 4)
+    # Computing a `nothing` plan still runs the body's checks: a label no event
+    # has, and a key of the wrong length, are refused when the plans are made.
+    @test_throws ArgumentError ReactiveKernels.partition_plan(q.kernel, [0.2, -0.4], 4, nothing)
+    @test_throws "has 2 entries, but its plate has 3 cells" prepare_partition(
+        built, bound, :events; by = (; events = [1, 2]))
 end
 end
