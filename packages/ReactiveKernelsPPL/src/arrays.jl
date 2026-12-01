@@ -1465,6 +1465,75 @@ function _validate_positional_gather(plan::StructuralPlan, name::Symbol,
     return nothing
 end
 
+# A latent prior's gathered argument (`scale[index[j]]` in a `@plate` cell)
+# is lowered as a retained plate over the loop's cells, each reading
+# `scale[vec(index)[i]]`. The index every selected cell reads must be a
+# position of `scale` (Julia's bounds), checked at binding as the whole-column
+# gather `scale[index]` is; entries no cell selects are never read.
+function _validate_cell_gathers(plan::StructuralPlan)
+    for d in _definitions(plan)
+        it = _selected_plate_indices(d.expr)
+        it === nothing && continue
+        # Cells chosen by sampled values are not known at binding: Julia's
+        # bounds check at evaluation applies to them.
+        names = _all_name_set(plan)
+        all(n -> _reads_data_only(plan, n, names, Set{Symbol}()),
+            _expr_value_symbols(it)) || continue
+        lambda = d.expr.args[2]
+        Meta.isexpr(lambda, :->) && Meta.isexpr(lambda.args[1], :tuple) &&
+            length(lambda.args[1].args) == 1 || continue
+        gathers = Tuple{Symbol,Symbol}[]
+        _cell_gathers!(gathers, Dict{Symbol,Symbol}(), lambda.args[2],
+            only(lambda.args[1].args), plan)
+        cells = nothing
+        for (name, g) in unique!(gathers)
+            axs = _value_axes(plan, name)
+            axs === nothing && continue
+            col = plan.columns[g]
+            _holds_integers(col) || continue
+            K = prod(_array_dim_size(plan, name, d.label, a) for a in axs)
+            cells === nothing && (cells = _bound_data_value(plan, it, d.label,
+                "the cells of $(d.label)"))
+            linear = vec(col)
+            selected = [linear[c] for c in cells if checkbounds(Bool, linear, c)]
+            _within_positions(selected, K) || _fail(_cell_gather_owner(plan, d),
+                "the prior argument `$name[$g[…]]` reads $g at the loop's cells, " *
+                "and $g holds indices outside 1:$K there")
+        end
+    end
+    return nothing
+end
+
+# The latent whose prior reads the retained cell definition `d`, for messages.
+function _cell_gather_owner(plan::StructuralPlan, d)
+    for p in plan.plate_parameters
+        any(a -> a === d.name, values(p.args)) && return p.label
+    end
+    return d.label
+end
+
+# `(array, column)` for each `array[column[i]]` the cell `i` reads, through a
+# local that linearizes the column (`l = vec(column)`).
+function _cell_gathers!(gathers, locals, ex, i::Symbol, plan::StructuralPlan)
+    ex isa Expr || return gathers
+    if Meta.isexpr(ex, :(=), 2) && ex.args[1] isa Symbol
+        rhs = ex.args[2]
+        source = rhs isa Symbol ? rhs : Meta.isexpr(rhs, :call, 2) &&
+            rhs.args[1] in (:vec, GlobalRef(Base, :vec)) && rhs.args[2] isa Symbol ?
+            rhs.args[2] : nothing
+        source !== nothing && haskey(plan.columns, source) &&
+            (locals[ex.args[1]] = source)
+    end
+    if Meta.isexpr(ex, :ref, 2) && ex.args[1] isa Symbol &&
+            Meta.isexpr(ex.args[2], :ref, 2) && ex.args[2].args[2] === i
+        l = ex.args[2].args[1]
+        g = l isa Symbol ? get(locals, l, haskey(plan.columns, l) ? l : nothing) : nothing
+        g === nothing || push!(gathers, (ex.args[1], g))
+    end
+    foreach(a -> _cell_gathers!(gathers, locals, a, i, plan), ex.args)
+    return gathers
+end
+
 # Function barriers: one dispatch on the column's type, not one per test.
 _holds_integers(col::AbstractArray{T}) where {T} = T <: Integer && T !== Bool
 _within_positions(col::AbstractArray, K::Union{Int,Nothing}) =

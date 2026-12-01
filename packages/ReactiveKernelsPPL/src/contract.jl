@@ -9713,6 +9713,7 @@ Base.@nospecializeinfer function _bind_data_latest(input_plan::StructuralPlan,
     _size_absent_conditioned_arrays!(bound)
     _validate_conditioned_values(bound)
     validate_data(bound)
+    _validate_cell_gathers(bound)
     return bound
 end
 
