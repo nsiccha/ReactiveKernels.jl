@@ -211,6 +211,10 @@ function _cell_locality(p::Plan, d::_CellPushdowns)
         for v in p.have
             cidof(v) in cone && pushfirst!(ordered, cidof(v))
         end
+        # Each value's status in this cell, and the entries of dropped values
+        # (with the outputs of the reader each was dropped for) settled below.
+        status_of = Dict{ValueId,Symbol}()
+        dropped_entries = Tuple{Int,Vector{ValueId}}[]
         for cid in unique!(ordered)
             r = producer(cid)
             requested = get(d.requests, cid, Tuple{Int,Symbol}[])
@@ -249,15 +253,32 @@ function _cell_locality(p::Plan, d::_CellPushdowns)
                 (:whole, untyped ? :untyped : d.refused[cid],
                  isempty(requested) ? cellname : asker(first(requested)[1]))
             elseif haskey(d.dropped, cid)
-                # Pushed, then dropped: a reader computed at rows reads it in a
-                # row role but cannot take it there (its full shape is not
-                # known in that role).
-                (:whole, :unshaped, asker(d.dropped[cid]))
+                # Pushed, then dropped for a reader. Settled once the cell's
+                # values are classified (below): a cascade of that reader when
+                # the reader is itself a violation of this cell.
+                dropper = d.dropped[cid]
+                q = findfirst(q -> q.id == dropper, p.recipes)
+                q === nothing ||
+                    push!(dropped_entries,
+                          (length(entries) + 1, ValueId[cidof(o) for o in p.recipes[q].outputs]))
+                (:whole, q === nothing ? :unshaped : :cascade, asker(dropper))
             else
                 (:whole, :cascade, cascade_reader())
             end
+            status_of[cid] = status
             push!(entries, _locality_entry(; value = name(cid), status, reason, reader,
                 source = r === nothing ? nothing : _locality_source(r), cell = cellname))
+        end
+        # A value dropped for a reader this cell computes whole (a violation:
+        # were that reader legitimately whole, the value would be `:shared`)
+        # is a cascade of it, not a root of its own (snag
+        # `partition-locali-a856f493`). Otherwise (a reader computed at rows,
+        # the cell itself, a number, or a reader outside this cell) a reader
+        # reads it in a row role but cannot take it there: its full shape is
+        # not known in that role, and it stays a root.
+        for (k, outputs) in dropped_entries
+            any(o -> get(status_of, o, nothing) === :whole, outputs) && continue
+            entries[k] = merge(entries[k], (; reason = :unshaped))
         end
     end
     entries
