@@ -16,6 +16,23 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.471
+
+A cell's locality report no longer names a value as a root of its own when it
+is computed whole only because a reader of it is. The row analysis can first
+place a value at rows for one reader (`b` for `rV = b[:, 2]`) and then drop it
+because another reader (`rCL = b[:, 1]`) is computed whole behind a value with
+no row form. Such a value, and everything dropped behind it, is now a
+`:cascade` of that reader in `partition_locality`, and `PartitionLocalityError`
+lists only the root. Before, each was reported as `:unshaped`, "has a row
+form, but the value's full shape is not known at rows", although its shape was
+known: a correlated group effect `b = z * M` read by two predictors produced
+two such false roots beside the one real one (snag `partition-locali-a856f493`).
+A value becomes a cascade only of a reader the same cell reports as computed
+whole. A value dropped for any other reader (one at rows, the cell itself, a
+number such as `s::Float64 = sum(B)`, or a reader outside the cell) stays
+`:unshaped`, a root, so whether preparation succeeds is unchanged.
+
 ## 0.1.470
 
 A plate whose whole output is passed to a declared `@kernel` argument keeps

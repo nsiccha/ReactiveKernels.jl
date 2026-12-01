@@ -1746,6 +1746,124 @@ end
     @test occursin("its type is not known to be a number", sprint(showerror, err))
 end
 
+# A non-centred group effect `B = Z * C` read by two columns, one of them only
+# behind a value with no row form (snag `partition-locali-a856f493`: BRM's
+# correlated subject effect read by CL and V, CL behind an undotted `-CL`).
+# `rb` asks for `B` at rows, so `B` and `Z` are pushed; `ra` is computed whole
+# behind `walk`, so the fixpoint drops `B`, then `Z`. Both are cascades of
+# `walk`, not roots of their own: their shapes are known.
+@kernel _cell_dropped_cascade(u::AbstractVector{Float64}, C::AbstractMatrix{Float64},
+                              g::AbstractVector{Int}, w::AbstractVector{Float64}) = begin
+    zflat::AbstractVector{Float64} = view(u, 1:8)
+    Z::AbstractMatrix{Float64} = reshape(zflat, 4, 2)
+    B = Z * C
+    ra = B[:, 1]
+    rb = B[:, 2]
+    a = exp.(ra[g])
+    walk::Vector{Float64} = _cell_opaque_walk(a)
+    eta = walk .+ rb[g]
+    dens = plate(eta, w) do ei, wi
+        -(wi - ei)^2 / 2
+    end
+    total = sum(dens)
+    return total
+end
+# The same with the root given a row form (a dotted negation): every value
+# above runs at the cell's rows.
+@kernel _cell_dropped_rows(u::AbstractVector{Float64}, C::AbstractMatrix{Float64},
+                           g::AbstractVector{Int}, w::AbstractVector{Float64}) = begin
+    zflat::AbstractVector{Float64} = view(u, 1:8)
+    Z::AbstractMatrix{Float64} = reshape(zflat, 4, 2)
+    B = Z * C
+    ra = B[:, 1]
+    rb = B[:, 2]
+    a = exp.(ra[g])
+    eta = .-a .+ rb[g]
+    dens = plate(eta, w) do ei, wi
+        -(wi - ei)^2 / 2
+    end
+    total = sum(dens)
+    return total
+end
+
+# The same `B` read whole by a number: `s` is no violation, so `B` stays a root.
+@kernel _cell_dropped_scalar(u::AbstractVector{Float64}, C::AbstractMatrix{Float64},
+                             g::AbstractVector{Int}, w::AbstractVector{Float64}) = begin
+    zflat::AbstractVector{Float64} = view(u, 1:8)
+    Z::AbstractMatrix{Float64} = reshape(zflat, 4, 2)
+    B = Z * C
+    rb = B[:, 2]
+    s::Float64 = sum(B)
+    eta = rb[g] .+ s
+    dens = plate(eta, w) do ei, wi
+        -(wi - ei)^2 / 2
+    end
+    total = sum(dens)
+    return total
+end
+
+@testset "plate_cell: locality — a value dropped behind a whole reader is that reader's cascade" begin
+    have = (:u, :C, :g, :w, :i)
+    u = [0.1 * ((k * 7) % 5 - 1.5) + 0.02 * k for k in 1:8]
+    C = [1.0 0.0; 0.4 0.8]
+    g = [1, 3, 2, 4, 1, 3]
+    w = [0.2, -0.1, 0.4, 0.3, -0.2, 0.1]
+    err = try
+        prepare(plate_cell(_cell_dropped_cascade, :dens; index = :i, locality = :error);
+                have, want = :dens_cell)
+        nothing
+    catch e
+        e
+    end
+    @test err isa PartitionLocalityError
+    # Only the root is refused: before, `B` and `Z` were named as roots too,
+    # "the value's full shape is not known at rows".
+    @test [v.value for v in err.violations] == [:walk]
+    @test !occursin("full shape is not known", sprint(showerror, err))
+    k = prepare(plate_cell(_cell_dropped_cascade, :dens; index = :i, locality = :ignore);
+                have, want = :dens_cell)
+    report = partition_locality(k)
+    entry(name) = only(e for e in report if e.value === name)
+    @test entry(:walk).status === :whole && entry(:walk).reason === :no_form
+    @test entry(:B).status === :whole && entry(:B).reason === :cascade && entry(:B).reader === :ra
+    @test entry(:Z).status === :whole && entry(:Z).reason === :cascade && entry(:Z).reader === :B
+    @test entry(:ra).status === :whole && entry(:ra).reason === :cascade
+    full = prepare(_cell_dropped_cascade; have = (:u, :C, :g, :w), want = :dens)(u, C, g, w)
+    @test [k(u, C, g, w, i) for i in eachindex(w)] ≈ full
+
+    # Control: with a row form for the root, `B` and `Z` run at rows.
+    rows = prepare(plate_cell(_cell_dropped_rows, :dens; index = :i, locality = :error);
+                   have, want = :dens_cell)
+    report = partition_locality(rows)
+    @test all(e.status !== :whole for e in report)
+    @test only(e for e in report if e.value === :B).status === :rows
+    @test only(e for e in report if e.value === :Z).status === :rows
+    full = prepare(_cell_dropped_rows; have = (:u, :C, :g, :w), want = :dens)(u, C, g, w)
+    @test [rows(u, C, g, w, i) for i in eachindex(w)] ≈ full
+
+    # A value dropped for a reader that is no violation stays a root: `B` is
+    # dropped for `s = sum(B)`, a number. As a cascade of `s`, the cell would
+    # have no root and `locality = :error` would let it compute `B` and `Z`
+    # whole without a word.
+    err = try
+        prepare(plate_cell(_cell_dropped_scalar, :dens; index = :i, locality = :error);
+                have, want = :dens_cell)
+        nothing
+    catch e
+        e
+    end
+    @test err isa PartitionLocalityError
+    @test [v.value for v in err.violations] == [:B]
+    scalar = prepare(plate_cell(_cell_dropped_scalar, :dens; index = :i, locality = :ignore);
+                     have, want = :dens_cell)
+    report = partition_locality(scalar)
+    @test entry(:s).status === :scalar
+    @test entry(:B).status === :whole && entry(:B).reason === :unshaped && entry(:B).reader === :s
+    @test entry(:Z).status === :whole && entry(:Z).reason === :cascade && entry(:Z).reader === :B
+    full = prepare(_cell_dropped_scalar; have = (:u, :C, :g, :w), want = :dens)(u, C, g, w)
+    @test [scalar(u, C, g, w, i) for i in eachindex(w)] ≈ full
+end
+
 # The grouped field BRM emits for `hsgp(x; by = g)`: `vec(sum(PHI .* rows;
 # dims = 2))` over the whole rows `scaled_z[g, :]` of `scaled_z = z .*
 # transpose(weights)` (snag `run-brm-s-full-g-2dc0667a`). Three producers run
