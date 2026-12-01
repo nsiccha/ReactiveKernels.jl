@@ -96,8 +96,9 @@ end
                     out = Ref(0.0)
                     for x in (TAIL_POINTS..., 0.0, -1.0, Inf)
                         status = length(params) == 1 ?
-                            ccall(fn, Cint, (Cdouble, Cdouble, Ref{Cdouble}), x, params..., out) :
-                            ccall(fn, Cint, (Cdouble, Cdouble, Cdouble, Ref{Cdouble}), x, params..., out)
+                            ccall(fn, Cint, (Cdouble, Cdouble, Ref{Cdouble}), x, params[1], out) :
+                            ccall(fn, Cint, (Cdouble, Cdouble, Cdouble, Ref{Cdouble}),
+                                  x, params[1], params[2], out)
                         @test status == 0
                         if x <= 0
                             @test out[] === -Inf
