@@ -149,9 +149,10 @@ const _rewrite_pinned_coefficients = merge(_rewrite_coefficients, (; b = [0.2, -
         L_scales[1:2] .~ Exponential.(1)
         L_L_corr ~ LKJCholesky(2, 2)
         L = L_scales .* L_L_corr
-        [y1, y2] ~ MvNormalCholesky([a, a], L)
+        eachrow(hcat(y1, y2)) .~ MvNormalCholesky.(eachrow(hcat(a, a)), Ref(L))
     end
-    changed = merge(joint, :([y1, y2] ~ MvNormalCholesky([a, 2a], L)))
+    changed = merge(joint, :(eachrow(hcat(y1, y2)) .~
+        MvNormalCholesky.(eachrow(hcat(a, 2a)), Ref(L))))
     @test changed.ast != joint.ast
     @test length((changed() | (; y1 = [0.2], y2 = [0.1])).responses) == 1
     @test_throws SurfaceLoweringError merge(joint, (; y1 = [0.2]))

@@ -16,6 +16,42 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.1.293
+
+Explicit joint rows take the structural joint response.
+`eachrow(hcat(y1, y2)) .~ MvNormalCholesky.(eachrow(hcat(mu1, mu2)), Ref(L))`
+lowers like the bracketed form when its outcomes are bare data columns and
+`L = sd .* C` multiplies a literally sized scale declaration
+(`sd[1:K] .~ Exponential.(1)`) by an `LKJCholesky` declaration: one entry in
+`plan.responses`, the joint contract checks at lowering, one plate without
+matrices, and a sampler gradient that allocates nothing. In 0.1.291 this
+spelling was evaluated as a general density that built its `hcat` matrices
+at every evaluation. For two outcomes and 400 rows, one value-and-gradient
+call took 922 µs and allocated 211 kB there, against 0.4 µs and no
+allocation now; both give the same density and gradient. Every other row
+statement (a data factor, `eachrow(Y)`, a scale vector sized by data, a
+derived outcome) keeps the general density.
+
+The mean columns follow `hcat`. Columns of one value per row give each
+outcome row its own mean. One row of numbers (`hcat(a, 2a)`) is the mean of
+every outcome row. A shared mean beside a varying one is a filled column
+(`fill(a, length(x))`), which costs no allocation.
+
+**Breaking:** inside that statement class, a number beside a column
+(`hcat(a, mu2)`) is refused at lowering with the `hcat` rule; 0.1.291 raised
+Julia's error at evaluation. The scale declaration must have positive
+support and one entry per outcome, as for the bracketed form; 0.1.291
+accepted such a model until it was evaluated.
+
+`merge` replaces and pins a joint-row statement by its outcome columns, as
+it does for the bracketed form: an override names the complete statement, a
+pin supplies every outcome, and a statement for one member is refused. A
+docstring before rows of columns documents each column. Rows of outcome
+columns under `MvNormalCholesky` that use `~`, or name an outcome nothing
+binds, are refused in those terms.
+
+The bracketed joint-response compatibility form remains.
+
 ## 0.1.292
 
 `jax_source` translates models with multivariate Student-t slices

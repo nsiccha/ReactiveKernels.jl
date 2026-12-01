@@ -92,17 +92,23 @@ end
         @test err isa SurfaceLoweringError
         @test occursin(hint, sprint(showerror, err))
     end
-    for (ast, values, hint) in ((quote
-            s ~ Dirichlet([1.0, 2.0, 3.0])
-            y .~ Categorical.(s)
-        end, cats, "Categorical(s)"), (quote
-            s ~ Dirichlet([1.0, 2.0, 3.0])
-            c1 .~ Multinomial.(N, s, c2, c3)
-        end, counts, "eachrow(hcat"))
-        err = try lower_rkppl(ast, values; conditioned = values); nothing catch e; e end
-        @test err isa SurfaceLoweringError
-        @test occursin(hint, sprint(showerror, err))
-    end
+    err = try lower_rkppl(quote
+        s ~ Dirichlet([1.0, 2.0, 3.0])
+        c1 .~ Multinomial.(N, s, c2, c3)
+    end, counts; conditioned = counts); nothing catch e; e end
+    @test err isa SurfaceLoweringError
+    @test occursin("eachrow(hcat", sprint(showerror, err))
+    # refused: a dotted `Categorical` constructs one law per simplex entry, as
+    # in Julia, and a lone probability below one is no distribution (0.1.291).
+    # The shared law is `Categorical(s)`.
+    elementwise = bind_data(lower_rkppl(quote
+        s ~ Dirichlet([1.0, 2.0, 3.0])
+        y .~ Categorical.(s)
+    end, cats; conditioned = cats), cats)
+    elementwise_built = build_kernel(elementwise)
+    @test_throws DomainError Base.invokelatest(
+        prepare_query(elementwise_built, elementwise, :likelihood),
+        zeros(elementwise_built.layout.total))
 end
 
 @testset "Julia matrix intercept columns" begin

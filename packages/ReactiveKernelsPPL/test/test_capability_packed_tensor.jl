@@ -27,7 +27,7 @@ function _cap_packed_tensor(kind, n; selected_range=nothing)
             L_scales[1:2] .~ Exponential.(1)
             L_L_corr ~ LKJCholesky(2, 2)
             L = L_scales .* L_L_corr
-            [y1, y2] ~ MvNormalCholesky([mu1, mu2], L)
+            eachrow(hcat(y1, y2)) .~ MvNormalCholesky.(eachrow(hcat(mu1, mu2)), Ref(L))
         end
     elseif kind in (:normal_design, :bernoulli_design, :poisson_design)
         data[:y] = kind === :normal_design ? 0.2 .+ 0.3 .* x1[jobs] :
