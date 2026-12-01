@@ -16,6 +16,28 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.1.303
+
+A density-factor query (`prepare_query` or `prepare_query_ad` of a
+`select_factors` selection) of a model with an elementwise two-axis array prior,
+such as the group block `z[levels(g), 1:K] .~ Normal.(0, 1)` that BRM emits,
+no longer throws `ArgumentError: plate_partition: a partition runs over a
+one-dimensional plate domain; this plate's domain has 2 dimensions`. Since
+0.1.291 such a prior's densities keep the array's axes, and the catalogue's
+plate of those events had the array's two-dimensional domain. Every selection
+reads each plate site of its catalogue, so every query of the model failed,
+whichever events it selected (BRM's learned SVI centring of a model with an
+authored vector the units own). The events' plate now runs over their linear
+(column-major) positions, as their entries are numbered, and reads each
+density there. Event identities and the sampler's program are unchanged.
+
+A query computes such a site's densities a whole first-axis row at a time, so
+a selection reads the rows its events lie in, and `factor_support` covers
+those rows. A selection of whole rows, as a BRM unit owns its level's row of a
+group block, is supported by exactly its own coordinates; one element of a
+row is supported by the whole row, where RKPPL 0.1.281, which flattened the
+array, gave the element alone. Its value and gradient are the element's own.
+
 ## 0.1.302
 
 Data-only definitions retain their producers in the built model graph after

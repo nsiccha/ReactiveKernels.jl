@@ -71,6 +71,76 @@ end
     end
 end
 
+# Snag rkppl-plate-part-f3c55765: the elementwise densities of a two-axis array
+# keep its axes, as BRM's group blocks (`z[levels(g), 1:K]`) have, and every
+# selection reads each plate site of its catalogue by cells. Their catalogue
+# plate had the array's two-dimensional domain, so every query of such a model
+# threw `plate_partition: a partition runs over a one-dimensional plate domain`.
+# The events run at their linear positions. A query computes such a site's
+# densities a whole row at a time (RK computes a captured value at its
+# first-axis rows), so a selection reads, and is supported by, the rows its
+# events lie in: a unit that owns whole rows, as a BRM level owns its row of the
+# group block, reads exactly its own coordinates, and one element is supported
+# by its row. A per-element argument computed from a parameter and a row
+# argument read only the rows they need.
+@testset "a two-axis array's elementwise events run at their linear positions" begin
+    model = RKPPLModel(quote
+        sd ~ Exponential(1.0)
+        a ~ Normal(0.0, 1.0)
+        loc = a .+ X
+        r[1:R, 1:K] .~ Normal.(loc, sd)
+        w[1:R, 1:K] .~ Normal.(row, 1.3)
+        z[1:n] .~ Normal.(0.4, sd)
+    end, @__MODULE__)
+    for (R, K) in ((6, 1), (4, 3))
+        X = [0.1i - 0.2j for i in 1:R, j in 1:K]
+        row = reshape([0.3j - 0.4 for j in 1:K], 1, K)
+        n = 2R
+        plan = bind_data(model(; R, K, X, row, n))
+        built = build_kernel(plan)
+        u = [0.2sin(i) for i in 1:built.layout.total]
+        catalogue = density_factors(built, plan)
+        @test length(select_factors(catalogue; site = :r)) == R * K
+        entry(name) = only(e for e in built.layout.entries if e.name === name)
+        at(name) = entry(name).offset .+ (1:entry(name).size) .- 1
+        scalar(name) = only(at(name))
+        normal(x, m, s) = -0.5log(2pi) - log(s) - 0.5 * ((x - m) / s)^2
+        for i in (1, R)
+            # Row `i` of `r` and of `w` and the unit's own two elements of `z`,
+            # as a BRM unit owns its level's row and its authored coefficients.
+            linear = [i + R * (k - 1) for k in 1:K]
+            selected = select_factors(catalogue, vcat(
+                collect(select_factors(catalogue; kind = :prior, site = :r, entries = linear)),
+                collect(select_factors(catalogue; kind = :prior, site = :w, entries = linear)),
+                collect(select_factors(catalogue; kind = :prior, site = :z,
+                    entries = (2i - 1):2i))))
+            support = sort!(vcat(scalar(:sd), scalar(:a), at(:r)[linear],
+                at(:w)[linear], at(:z)[(2i - 1):2i]))
+            reference = point -> begin
+                nt = constrain(built.layout, point)
+                sum(normal(nt.r[i, k], nt.a + X[i, k], nt.sd) +
+                    normal(nt.w[i, k], row[k], 1.3) for k in 1:K) +
+                    sum(normal(nt.z[j], 0.4, nt.sd) for j in (2i - 1):2i)
+            end
+            _check_density_structure(built, plan, selected, u, support, reference)
+        end
+        # One element, the last column's entry of the second row: its value
+        # and gradient are its own, and its support is its row.
+        selected = select_factors(catalogue; kind = :prior, site = :r,
+            entries = 2 + R * (K - 1))
+        reference = point -> begin
+            nt = constrain(built.layout, point)
+            normal(nt.r[2, K], nt.a + X[2, K], nt.sd)
+        end
+        _check_density_structure(built, plan, selected, u,
+            sort!(vcat(scalar(:sd), scalar(:a), at(:r)[[2 + R * (k - 1) for k in 1:K]])),
+            reference)
+        # Every event sums to the model's density (it observes nothing).
+        @test prepare_query(built, plan, select_factors(catalogue); u0 = u)(u) ≈
+            prepare_query(built, plan, :sampler)(u)
+    end
+end
+
 @testset "independent coupled transforms retain local whole-event evaluation" begin
     model = RKPPLModel(quote
         unrelated ~ Normal(0.0, 1.0)

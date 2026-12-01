@@ -12,7 +12,7 @@ end
 
 _record_density!(::Nothing, args...; kwargs...) = nothing
 function _record_density!(sites::Vector{_DensitySite}, stmts, kind, site, total;
-        pointwise = nothing, count = 1, owner = site)
+        pointwise = nothing, count = 1, owner = site, positions = nothing)
     # A site of elementwise events is a plate site whatever its event count: a
     # binding with no events there (a plate over no rows) keeps the plate, so
     # the catalogue, and the query structures of its selections, are the same
@@ -24,8 +24,15 @@ function _record_density!(sites::Vector{_DensitySite}, stmts, kind, site, total;
         value = _dovar(1)
         # An identity plate exposes each atomic density to RK's cell/partition
         # lowering without duplicating any distribution or transform formula.
+        # Densities of a multi-axis array keep its axes (`_array_prior_stmts!`),
+        # but a partition runs over a one-dimensional plate domain. So their
+        # plate runs over `positions`, the events' linear positions, and reads
+        # each density there: RK computes the values a partition reads at the
+        # rows holding its positions (snag rkppl-plate-part-f3c55765).
+        inputs, cell = positions === nothing ? (Any[pointwise], value) :
+            (Any[positions, :(Ref($pointwise))], :($(_dovar(2))[$value]))
         append!(stmts, _plate_sum_stmts(name, Symbol(name, :_sum),
-            Any[pointwise], Expr(:block, value)))
+            inputs, Expr(:block, cell)))
         name
     end
     push!(sites, _DensitySite(kind, site, total, plate, count, 0, owner))
