@@ -16,6 +16,15 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.1.301
+
+Data-only definitions retain their producers in the built model graph after
+binding. For example, a model with `groups = vcat(g1, g2)` now supports
+`prepare(built.spec; have = (:g1, :g2), want = :groups)` directly, including
+cuts through dependent definitions. These cuts accept changed inputs without
+rebinding the model and can partially evaluate definitions with `bound=`.
+Ordinary bound model queries continue to use their cached values.
+
 ## 0.1.300
 
 **Breaking:** the bracketed joint-response form is removed.
