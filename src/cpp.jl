@@ -588,6 +588,8 @@ function _cpp_call(ctx, f, args)
         f === abs && value.T <: Integer && return _CppValue("rk_cpp::absolute<$(_cpp_type(value.T))>($(value.code))", value.T)
         prefix = f in (log, log1p, sqrt, sin, cos, tan) ? "rk_cpp::" : "std::"
         return _CppValue(prefix * name * "(" * value.code * ")", T)
+    elseif f === LogExpFunctions.log1mexp
+        return _cpp_log1mexp(ctx, args)
     elseif f === ^
         values = _cpp_value.(Ref(ctx), args)
         values[1].T <: AbstractFloat || _cpp_error(ctx, "integer exponentiation is not translated yet")
@@ -718,6 +720,23 @@ end
 # Package extensions register primitive source spellings here. Derivative
 # adapters, when needed, must be generated from the owned rule graph.
 _cpp_external_call(ctx, f, args) = nothing
+
+# `LogExpFunctions.log1mexp(x)`, `log(1 - exp(x))`, written as the library's
+# own choice between its two accurate forms: `log1p(-exp(x))` below
+# `x = log(1/2)` (the library rounds that threshold to the operand's type) and
+# `log(-expm1(x))` from there on, as jax_source's `_rk_log1mexp` also does.
+# The C++ conditional is lazy, so differentiating the emitted code
+# differentiates only the selected form, and `log`'s domain check still
+# reports a positive `x` as Julia's `log` does.
+function _cpp_log1mexp(ctx, args)
+    value = _cpp_value(ctx, only(args))
+    value.T <: AbstractFloat || _cpp_error(ctx, "log1mexp requires a floating point operand")
+    name = _cpp_name!(ctx, :log1mexp_operand)
+    _cpp_line!(ctx, "auto $name = $(value.code);")
+    threshold = _cpp_literal(ctx, value.T(-log(big(2)))).code
+    _CppValue("($name < $threshold ? rk_cpp::log1p(-std::exp($name)) : " *
+              "rk_cpp::log(-std::expm1($name)))", value.T)
+end
 
 function _cpp_rule_primal(ctx, rule::ScalarDerivativeRule{Name,N,Inputs,Primal}, args) where {Name,N,Inputs,Primal}
     names, steps, returned = Primal

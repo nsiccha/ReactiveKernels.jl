@@ -127,6 +127,12 @@ fresh vector storage, explicit copies, reductions, plates and scans. Scans suppo
 carries and numerical history storage. Empty sequences execute no cell or step.
 See [Sequential recurrences](scan.md) for the authored scan contract.
 
+`LogExpFunctions.log1mexp(x)`, `log(1 - exp(x))`, translates to the library's
+own lazy choice between `log1p(-exp(x))` below `x = log(1/2)` and
+`log(-expm1(x))` from there on, so it keeps its relative accuracy near
+`x = 0` and far below it. Differentiating the emitted code differentiates only
+the selected form.
+
 Scalar `ifelse` evaluates its condition and both value operands in source order
 before selecting a result. Its value operands must have the same supported
 scalar numerical type. Unlike a lazy `if`, an invalid unused operand still

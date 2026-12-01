@@ -16,6 +16,16 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.466
+
+`cpp_source` translates `LogExpFunctions.log1mexp(x)`, `log(1 - exp(x))`, of a
+`Float64` or `Float32` operand, in both runtimes. It emits the library's own
+lazy choice between `log1p(-exp(x))` below `x = log(1/2)` and
+`log(-expm1(x))` from there on, so differentiating the emitted code with
+Enzyme differentiates only the selected form, and a positive operand reports
+a domain error as Julia's `log` does. ReactiveKernelsDistributionKernels'
+Weibull and exponential log CDFs call it from 0.1.23.
+
 ## 0.1.465
 
 The two loops behind the incomplete gamma function are derivative rules:
