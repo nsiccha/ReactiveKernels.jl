@@ -872,6 +872,54 @@ end
     @test ds0 == 0.0
 end
 
+@testset "generated Enzyme adapters: each derivative has its annotation's type" begin
+    # A graph may accept any real input while declaring its partials Float64.
+    # Enzyme requires the cotangent of an Active input to have that input's
+    # type, and a forward tangent to have the primal's. The adapters compute
+    # in the partial's type and convert the result once.
+    @kernel narrow_graph(x::Real, b::Real) = begin
+        y::Real = x * x * b
+        dy_dx::Float64 = 2 * x * b
+        dy_db::Float64 = x * x
+        return y, dy_dx, dy_db
+    end
+    narrow = scalar_derivative_rule(narrow_graph; primal = :y,
+        partials = (x = :dy_dx, b = :dy_db), name = :narrow)
+    x, b = 1.5f0, 0.75f0
+    y, dy_dx, dy_db = derivative_cut(narrow, (true, true), x, b)
+    @test y isa Float32 && dy_dx isa Float64 && dy_db isa Float64
+
+    # Reverse: a Float32 result, Float32 inputs, Float64 partials.
+    @test Enzyme.autodiff(Reverse, Const(narrow), Active, Active(x), Const(b))[1] ===
+        (Float32(dy_dx), nothing)
+    @test Enzyme.autodiff(Reverse, Const(narrow), Active, Active(x), Active(b))[1] ===
+        (Float32(dy_dx), Float32(dy_db))
+    # Mixed inputs: the Float64 result's seed reaches each input in its type.
+    mixed = derivative_cut(narrow, (true, true), x, Float64(b))
+    @test Enzyme.autodiff(Reverse, Const(narrow), Active, Active(x),
+        Active(Float64(b)))[1] === (Float32(mixed[2]), mixed[3])
+    # Inside a function whose own argument is Float32.
+    @test only(Enzyme.gradient(Reverse, z -> narrow(z, b), x)) === Float32(dy_dx)
+    # Batch width 2: a Float32 cell read from and stored to memory.
+    store!(out, z) = (out[1] = narrow(z[1], b); nothing)
+    z, out = [x], Float32[0]
+    dz, dout = (Float32[0], Float32[0]), (Float32[1], Float32[2])
+    Enzyme.autodiff(Reverse, Const(store!), Const,
+        BatchDuplicated(out, dout), BatchDuplicated(z, dz))
+    @test (dz[1][1], dz[2][1]) == (Float32(dy_dx), Float32(2dy_dx))
+
+    # Forward: the tangent of a Float32 primal is Float32, alone, with the
+    # primal, and per lane of a batch.
+    @test only(Enzyme.autodiff(Forward, Const(narrow), Duplicated,
+        Duplicated(x, 1f0), Const(b))) === Float32(dy_dx)
+    @test Tuple(Enzyme.autodiff(ForwardWithPrimal, Const(narrow), Duplicated,
+        Duplicated(x, 1f0), Duplicated(b, 2f0))) ===
+        (Float32(dy_dx + 2dy_db), y)
+    batched = only(Enzyme.autodiff(Forward, Const(narrow), BatchDuplicated,
+        BatchDuplicated(x, (1f0, 0f0)), BatchDuplicated(b, (0f0, 1f0))))
+    @test Tuple(batched) === (Float32(dy_dx), Float32(dy_db))
+end
+
 module DerivativeRuleRegionGraphs
 using ReactiveKernels
 using ReactiveKernels: plate, scan
