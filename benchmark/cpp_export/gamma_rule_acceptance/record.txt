@@ -107,6 +107,6 @@ source diff confirms the ordinary baseline's unchanged primal functions.
 Environments and final session output are retained alongside these receipts.
 
 Candidate source before the canonical rebase: a1b1c1731770813acfb32de87d89c1bce1b5fc97.
-Rebased feature floor: RK 0.1.486. Gamma model performance is independent of
+Rebased feature floor: RK 0.1.488. Gamma model performance is independent of
 the still-blocked default-runtime ODE reverse and the user-paused Enzyme
 unbounded-loop cache work. Neither is claimed complete here.

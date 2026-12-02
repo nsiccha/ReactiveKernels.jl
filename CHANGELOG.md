@@ -16,7 +16,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.1.486
+## 0.1.488
 
 `cpp_source` generates static Enzyme reverse adapters for owned
 `scalar_derivative_rule` and `derivative_rule` calls with scalar results.
