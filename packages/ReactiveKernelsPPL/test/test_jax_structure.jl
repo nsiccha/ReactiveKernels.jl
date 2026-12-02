@@ -4,7 +4,10 @@
 # against the Jacobian of each role value in the packed coordinates (its
 # nonzero pattern is what each observation reads, and its entries are the data
 # weights), the values against the native program, and the module without
-# `structure` is left unchanged. jax_structure.py evaluates the modules.
+# `structure` is left unchanged. Every observed statement is listed, and its
+# roles read every parameter its densities depend on (snag
+# `structure-read-o-a4c97b5f`): the native pointwise densities are perturbed
+# one parameter at a time. jax_structure.py evaluates the modules.
 module JAXStructureTests
 
 using Test, ReactiveKernels, ReactiveKernelsPPL
@@ -149,6 +152,52 @@ const DESIGN = @rkppl begin
 end
 design(n = 10) = DESIGN(; K = 3, X = [sin(i + 2j) for i in 1:n, j in 1:3]) | (; y = cos.(1:n))
 
+# A caller-owned law: the density is the caller's function of the observation
+# and the law's arguments.
+owned_lpdf(y, mu, sigma) = -log(sigma) - (y - mu)^2 / (2 * sigma^2)
+const OWNED_LAW = @rkppl begin
+    mu_a ~ Normal(0, 1)
+    beta ~ Normal(0, 1)
+    sigma_y ~ HalfNormal(1)
+    a[1:J] .~ Normal.(mu_a, 1)
+    y .~ LogDensity.(owned_lpdf, a[g] .+ x .* beta, sigma_y)
+end
+owned_law(n = 12) = OWNED_LAW(; J = 3, g = [mod1(2i, 3) for i in 1:n], x = cos.(1:n)) |
+    (; y = sin.(1:n))
+
+# The same law, one observation per `@plate` cell.
+const OWNED_PLATE = @rkppl begin
+    mu_a ~ Normal(0, 1)
+    sigma_y ~ HalfNormal(1)
+    a[1:J] .~ Normal.(mu_a, 1)
+    @plate for i in eachindex(y)
+        y[i] ~ LogDensity(owned_lpdf, a[g[i]], sigma_y)
+    end
+end
+owned_plate(n = 9) = OWNED_PLATE(; J = 3, g = [mod1(2i, 3) for i in 1:n]) | (; y = sin.(1:n))
+
+# One law scoring the whole observed vector, beside a declaration given an
+# observed value.
+owned_whole_lpdf(y, mu) = -sum(abs2, y .- mu) / 2
+const OWNED_WHOLE = @rkppl begin
+    mu_a ~ Normal(0, 1)
+    a[1:J] .~ Normal.(mu_a, 1)
+    level ~ Normal(mu_a, 1)
+    y ~ LogDensity(owned_whole_lpdf, a)
+end
+owned_whole() = OWNED_WHOLE(; J = 4) | (; y = sin.(1:4), level = 0.3)
+
+# A built-in family reading a parameter that feeds none of its roles: the
+# zero-inflation probability.
+const ZERO_INFLATED = @rkppl begin
+    a ~ Normal(0, 1)
+    b ~ Normal(0, 2)
+    zi ~ Beta(2, 2)
+    eta = a .+ b .* x
+    y .~ ZeroInflatedPoisson.(exp.(eta), zi)
+end
+zero_inflated(n = 8) = ZERO_INFLATED(; x = cos.(1:n)) | (; y = [mod(3i, 4) for i in 1:n])
+
 # Each case: its plan builder and, per (statement, role, array), the forms of
 # its read terms, with each `index` term's weight kind.
 const CASES = (
@@ -176,6 +225,16 @@ const CASES = (
                                  ("y", "location", "b_v") => ["index data"],
                                  ("y", "location", "alpha_visit") => ["shared"])),
     design = (design, Dict(("y", "location", "beta") => ["matrix"])),
+    owned_law = (owned_law, Dict(("y", "argument_2", "a") => ["index data"],
+                                 ("y", "argument_2", "beta") => ["shared"],
+                                 ("y", "argument_3", "sigma_y") => ["shared"])),
+    owned_plate = (owned_plate, Dict(("y", "argument_2", "a") => ["everything"],
+                                     ("y", "argument_3", "sigma_y") => ["shared"])),
+    owned_whole = (owned_whole, Dict(("y", "argument_2", "a") => ["everything"],
+                                     ("level", "other", "mu_a") => ["shared"])),
+    zero_inflated = (zero_inflated, Dict(("y", "location", "a") => ["shared"],
+                                         ("y", "location", "b") => ["shared"],
+                                         ("y", "other", "zi") => ["shared"])),
 )
 
 # Data the program computes: a data-only definition is the data value it
@@ -478,6 +537,10 @@ end
 from_py(x::NamedTuple{(:shape, :values)}) = reshape(x.values, x.shape...)
 from_py(x) = x
 
+# The densities of one observed statement, as one vector.
+flat(x::Number) = Float64[x]
+flat(x) = reduce(vcat, map(flat, x); init = Float64[])
+
 function rk_jax_structure(src, plain_src, plan, points; charts = nothing)
     dir = mktempdir()
     paths = Dict(name => joinpath(dir, name) for name in
@@ -538,6 +601,23 @@ points(layout) = [0.3 .* sin.(1:layout.total), 0.4 .* cos.(2:layout.total+1)]
         info = statements[stmt]["roles"][role]
         @test map(term_kind, info["arrays"][array]) == kinds
     end
+    # Every observed statement is listed, and its roles read every parameter
+    # its densities depend on: perturbing a parameter no role of a statement
+    # reads leaves that statement's densities as they are.
+    pointwise = prepare_query(built, plan, :pointwise)
+    densities(q) = map(flat, Base.invokelatest(pointwise, q))
+    base = densities(qs[1])
+    @test Set(keys(statements)) == Set(String.(keys(base)))
+    for e in layout.entries, stmt in keys(base)
+        e.kind === :integer && continue
+        stated = union(Set{String}(), (get(role, "reads", String[]) for role in values(statements[String(stmt)]["roles"]))...)
+        String(e.name) in stated && continue
+        for j in e.offset:(e.offset + e.size - 1)
+            q = copy(qs[1])
+            q[j] += 1e-3
+            @test densities(q)[stmt] == base[stmt]
+        end
+    end
     for (k, q) in enumerate(qs)
         row = r.results[k]
         # The read-out leaves the density as it is; sharing a data gather with
@@ -597,6 +677,41 @@ end
         else
             @test_skip false
         end
+    end
+end
+
+# The module's own text lists the statements (it is checked where no Python
+# runs): a caller-owned law by its name, with the read of each argument; a
+# statement the read-out does not describe without a family.
+@testset "every observed statement is listed" begin
+    structure(p) = only(l for l in split(jax_source(build_kernel(p), p; structure = true).text, '\n')
+                        if startswith(l, "STRUCTURE = "))
+    law = structure(owned_law())
+    @test occursin("\"y\": {\"family\": \"LogDensity\", \"link\": None, \"observations\": \"y\"", law)
+    @test occursin("\"argument_2\": {\"feeds\": \"computed\", \"value\": \"a[g] .+ x .* beta\", " *
+                   "\"reads\": [\"a\", \"beta\"], \"linear_in\": [\"a\", \"beta\"], " *
+                   "\"arrays\": {\"a\": [{\"form\": \"index\", \"weight\": \"data\"}]", law)
+    @test occursin("\"argument_3\": {\"feeds\": \"parameter\", \"value\": \"sigma_y\"", law)
+    plate = structure(owned_plate())
+    @test occursin("\"y\": {\"family\": \"LogDensity\"", plate)
+    @test occursin("\"argument_2\": {\"feeds\": \"computed\", \"reads\": [\"a\"], \"linear_in\": [], " *
+                   "\"arrays\": {\"a\": [{\"form\": \"everything\"}]}}", plate)
+    # No name of the lowering's own reaches the module.
+    @test !occursin("#", plate)
+    whole = structure(owned_whole())
+    @test occursin("\"y\": {\"family\": \"LogDensity\"", whole)
+    @test occursin("\"level\": {\"family\": None, \"link\": None, \"observations\": \"level\", " *
+                   "\"roles\": {\"other\": {\"feeds\": \"computed\", \"reads\": [\"mu_a\"]", whole)
+    @test occursin("\"other\": {\"feeds\": \"computed\", \"reads\": [\"zi\"], \"linear_in\": []",
+                   structure(zero_inflated()))
+    # A statement whose roles read every parameter has no `other` role.
+    @test !occursin("\"other\"", structure(crossed()))
+    # Caller-owned and fallback-role models also share source across bindings.
+    for builder in (owned_law, owned_plate, zero_inflated)
+        small, large = builder(), builder(40)
+        text(p) = jax_source(build_kernel(p), p; structure = true).text
+        plaintext(p) = jax_source(build_kernel(p), p).text
+        plaintext(small) == plaintext(large) && @test text(small) == text(large)
     end
 end
 

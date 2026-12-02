@@ -3,6 +3,11 @@
 # value feeding each distribution parameter (its role) and, for each parameter
 # array that value depends on, which elements each observation reads.
 #
+# Every observed statement is listed: the statements are the fields of the
+# generated program's `pointwise` value, and a statement's roles together read
+# every parameter its densities depend on in that program. What no described
+# role reads is the statement's `other` role, not followed.
+#
 # The read-out is an abstract evaluation of the plan's definitions: each value
 # is either data (an expression over bound data and literals) or a sum of read
 # terms, one per parameter array it depends on. A term records how the value's
@@ -306,7 +311,7 @@ function _structure_context(built, plan::StructuralPlan, def)
         entries[e.name] = e
         isempty(e.dims) && e.size == 1 && push!(scalars, e.name)
     end
-    deps = _structure_dependencies(def, Set(keys(entries)))
+    deps = _structure_dependencies(def, layout, Set(keys(entries)))
     lookup = _definition_lookup(plan, plan.columns, _definition_exprs(plan)...)
     _SRContext(plan, layout, exprs, predictors, entries, scalars, deps,
                Dict{Symbol,_SRValue}(), Symbol[], Set{Symbol}(),
@@ -356,23 +361,56 @@ function _sr_expr_rank(ctx::_SRContext, ex)
     _sr_value_rank(v)
 end
 
+# `unconstrained[i]` or `view(unconstrained, i)`: the index `i` of a direct
+# read of the packed vector, else `nothing`.
+function _sr_packed_index(ex::Expr)
+    ex.head === :ref && length(ex.args) == 2 && ex.args[1] === :unconstrained && return ex.args[2]
+    ex.head === :call && length(ex.args) == 3 && ex.args[2] === :unconstrained || return nothing
+    f = ex.args[1]
+    f === :view || f == :(Base.view) || (f isa GlobalRef && f.name === :view) ? ex.args[3] : nothing
+end
+
+# The packed latents the direct reads of the packed vector in `ex` read. A
+# read at literal positions reads the latents packed there, and a read of the
+# range a latent's positions name (`_entry_range`) that latent. Another use of
+# the packed vector is not placed: it reads every latent.
+function _sr_packed_reads!(reads::Set{Symbol}, ex, entries)
+    ex === :unconstrained && return union!(reads, (e.name for e in entries))
+    ex isa Expr || return reads
+    index = _sr_packed_index(ex)
+    index === nothing && return foldl((r, a) -> _sr_packed_reads!(r, a, entries), ex.args; init = reads)
+    range = Meta.isexpr(index, :call) && index.args[1] === :(:) && length(index.args) in (3, 4)
+    lo, hi = range ? (index.args[2], index.args[end]) : (index, index)
+    if lo isa Integer && hi isa Integer
+        for e in entries
+            e.size > 0 && e.offset <= hi && lo <= e.offset + e.size - 1 && push!(reads, e.name)
+        end
+        return reads
+    end
+    named = findfirst(e -> e.positions == (lo, hi), entries)
+    named === nothing && return union!(reads, (e.name for e in entries))
+    push!(reads, entries[named].name)
+end
+
 # Per top-level statement of the generated program, the packed latents its
-# value reads, through the statements before it.
-function _structure_dependencies(def, params::Set{Symbol})
+# value reads, through the statements before it and its own reads of the
+# packed vector.
+function _structure_dependencies(def, layout::LayoutTable, params::Set{Symbol})
+    entries = [e for e in layout.entries if e.name in params]
     deps = Dict{Symbol,Set{Symbol}}()
-    body = def.args[2]
-    for st in body.args
+    for st in def.args[2].args
         Meta.isexpr(st, :(=), 2) || continue
-        lhs = st.args[1]
-        name = Meta.isexpr(lhs, :(::), 2) ? lhs.args[1] : lhs
-        name isa Symbol || continue
-        reads = Set{Symbol}()
+        names = _assigned_names(st)
+        isempty(names) && continue
+        reads = _sr_packed_reads!(Set{Symbol}(), st.args[2], entries)
         for s in _expr_symbols(st.args[2])
             s in params && push!(reads, s)
             haskey(deps, s) && union!(reads, deps[s])
         end
-        name in params && push!(reads, name)
-        deps[name] = reads
+        for name in names
+            name in params && push!(reads, name)
+            deps[name] = reads
+        end
     end
     deps
 end
@@ -830,15 +868,15 @@ end
 struct _SRRole
     role::Symbol
     feeds::Symbol            # :parameter, :data, :constant, :computed
-    value::Any               # the value's name, a constant, or an expression
+    value::Any               # the value's name, a constant, an expression, or `nothing`
     analysis::Union{Nothing,_SRValue}
 end
 
 struct _SRStatement
     name::Symbol             # the observed name
     response::Symbol         # its data value
-    family::String
-    link::String
+    family::Union{Nothing,String}
+    link::Union{Nothing,String}
     roles::Vector{_SRRole}
 end
 
@@ -857,26 +895,177 @@ function _structure_role(ctx::_SRContext, role::Symbol, value)
     _SRRole(role, feeds, value, a)
 end
 
-function _structure_statements(ctx::_SRContext)
-    out = _SRStatement[]
-    for r in ctx.plan.responses
-        roles = _SRRole[]
-        loc = _structure_role(ctx, :location, r.predictor)
-        loc === nothing || push!(roles, loc)
-        sc = _structure_role(ctx, :scale, r.scale)
-        sc === nothing || push!(roles, sc)
-        tr = r.trials isa Int ? _SRRole(:trials, :constant, r.trials, nothing) :
-            _structure_role(ctx, :trials, r.trials)
-        tr === nothing || push!(roles, tr)
-        r.nu === nothing || (nu = _structure_role(ctx, :nu, r.nu); nu === nothing || push!(roles, nu))
-        for (k, p) in enumerate(r.extra_predictors)
-            x = _structure_role(ctx, Symbol(:predictor_, k + 1), p)
-            x === nothing || push!(roles, x)
-        end
-        push!(out, _SRStatement(_observation_name(ctx.plan, r.response), r.response,
-                                _sr_family_name(r.family), _sr_link_name(r.link), roles))
+# The role that reads what a statement's densities depend on in the generated
+# program and no other role of it reads.
+const _SR_OTHER = :other
+
+# A statement of a built-in family: its distribution parameters.
+function _structure_response(ctx::_SRContext, name::Symbol, r::LikelihoodSpec)
+    roles = _SRRole[]
+    loc = _structure_role(ctx, :location, r.predictor)
+    loc === nothing || push!(roles, loc)
+    sc = _structure_role(ctx, :scale, r.scale)
+    sc === nothing || push!(roles, sc)
+    tr = r.trials isa Int ? _SRRole(:trials, :constant, r.trials, nothing) :
+        _structure_role(ctx, :trials, r.trials)
+    tr === nothing || push!(roles, tr)
+    r.nu === nothing || (nu = _structure_role(ctx, :nu, r.nu); nu === nothing || push!(roles, nu))
+    for (k, p) in enumerate(r.extra_predictors)
+        x = _structure_role(ctx, Symbol(:predictor_, k + 1), p)
+        x === nothing || push!(roles, x)
+    end
+    _SRStatement(name, r.response, _sr_family_name(r.family), _sr_link_name(r.link), roles)
+end
+
+# A caller-owned law's declaration (`y .~ LogDensity.(f, x)`, a caller's own
+# distribution type) observed under `name`, or `nothing`.
+function _structure_law(plan::StructuralPlan, name::Symbol)
+    for p in plan.external_observations
+        _observation_name(plan, p.name) === name && return p
+    end
+    for p in Iterators.flatten((plan.parameters, plan.plate_parameters))
+        p.name === name && p.family === :external && return p
+    end
+    nothing
+end
+
+# The law as written: its call, or the bare value a statement scores.
+_sr_law_call(rhs) = Meta.isexpr(rhs, :call) ? rhs :
+    Meta.isexpr(rhs, :., 2) && Meta.isexpr(rhs.args[2], :tuple) ?
+        Expr(:call, rhs.args[1], rhs.args[2].args...) : nothing
+_sr_law_name(head::Symbol) = Base.isgensym(head) ? nothing : String(head)
+_sr_law_name(head::GlobalRef) = _sr_law_name(head.name)
+_sr_law_name(head) = Meta.isexpr(head, :., 2) && head.args[2] isa QuoteNode ?
+    _sr_law_name(head.args[2].value) : nothing
+
+# One argument of a caller-owned law, as a role: a number, a named data value,
+# or a value reading parameters. `aligned` holds when entry `i` of an argument
+# of rank 1 is the one observation `i` receives; the argument's reads are then
+# followed as a built-in role's are. A function or another argument that is no
+# value of the model is no role.
+function _structure_argument(ctx::_SRContext, role::Symbol, value, aligned::Bool)
+    _sr_literal(value) && return _SRRole(role, :constant, value, nothing)
+    named = !any(Base.isgensym, _expr_symbols(value))
+    a = _sr_expr(ctx, value)
+    if _sr_isdata(a)
+        return value isa Symbol && named && aligned && a.rank in (0, 1) ?
+            _SRRole(role, :data, value, a) : nothing
+    end
+    isempty(a.reads) && return nothing
+    feeds = value isa Symbol && haskey(ctx.entries, value) ? :parameter : :computed
+    aligned && named && a.rank in (0, 1) && return _SRRole(role, feeds, value, a)
+    _SRRole(role, feeds, nothing, _sr_opaque(a.reads, ctx.scalars))
+end
+
+# A statement of a caller-owned law: the law's name as written and its
+# arguments, by position as written (`argument_2` of `LogDensity.(f, x)` is
+# `x`) or by keyword.
+function _structure_law_statement(ctx::_SRContext, name::Symbol, p)
+    plan = ctx.plan
+    call = _sr_law_call(p.args.rhs)
+    family = _sr_law_name(call === nothing ? p.args.rhs : call.args[1])
+    roles = _SRRole[]
+    call === nothing && return _SRStatement(name, p.name, family, nothing, roles)
+    # `y .~ law.(arguments...)` over a bound vector scores observation `i`
+    # with entry `i` of each argument.
+    column = get(plan.columns, p.name, nothing)
+    aligned = any(q -> q === p, plan.external_observations) && p.args.broadcast &&
+        get(p.args, :observation, p.name) === p.name && column isa AbstractVector &&
+        !_cell_broadcast_observation(plan, p.name) && !(p.name in plan.indexed_observations)
+    args = (; rhs = call)
+    for (k, x) in enumerate(_external_arguments(args))
+        keyword = Meta.isexpr(x, :kw, 2) && x.args[1] isa Symbol
+        role = _structure_argument(ctx, keyword ? x.args[1] : Symbol(:argument_, k),
+                                   keyword ? x.args[2] : x, aligned)
+        role === nothing || push!(roles, role)
+    end
+    for x in _external_keywords(args)
+        key, value = Meta.isexpr(x, :kw, 2) ? (x.args[1], x.args[2]) : (x, x)
+        key isa Symbol || continue
+        role = _structure_argument(ctx, key, value, aligned)
+        role === nothing || push!(roles, role)
+    end
+    # One role per name: the reads of a repeated or reserved name stay with
+    # the statement's `other` role.
+    names = [r.role for r in roles]
+    filter!(r -> r.role !== _SR_OTHER && count(==(r.role), names) == 1, roles)
+    _SRStatement(name, p.name, family, nothing, roles)
+end
+
+# The parameters the roles of a statement read.
+function _sr_role_reads(roles)
+    out = Set{Symbol}()
+    for r in roles
+        a = r.analysis
+        a === nothing || _sr_isdata(a) || a.unknown || union!(out, a.reads)
     end
     out
+end
+
+# One record per observed statement: per field `name => reads` of the
+# program's `pointwise` value, its description, completed by the `other` role
+# so that its roles read every parameter in `reads`.
+function _structure_statements(ctx::_SRContext, terms)
+    plan = ctx.plan
+    responses = Dict(_observation_name(plan, r.response) => r for r in plan.responses)
+    out = _SRStatement[]
+    for (name, reads) in terms
+        law = haskey(responses, name) ? nothing : _structure_law(plan, name)
+        s = haskey(responses, name) ? _structure_response(ctx, name, responses[name]) :
+            law !== nothing ? _structure_law_statement(ctx, name, law) :
+            _SRStatement(name, name, nothing, nothing, _SRRole[])
+        rest = setdiff(reads, _sr_role_reads(s.roles))
+        isempty(rest) || push!(s.roles, _SRRole(_SR_OTHER, :computed, nothing,
+                                                _sr_opaque(rest, ctx.scalars)))
+        push!(out, s)
+    end
+    out
+end
+
+# The first `pointwise = (name = value, ...)` in `ex`, searched through nested
+# cells, else `nothing`.
+function _sr_pointwise_fields(ex)
+    ex isa Expr || return nothing
+    if Meta.isexpr(ex, :(=), 2) && ex.args[1] === :pointwise
+        value = ex.args[2]
+        Meta.isexpr(value, :tuple) && !isempty(value.args) &&
+            all(a -> Meta.isexpr(a, :(=), 2) && a.args[1] isa Symbol, value.args) && return value
+    end
+    for a in ex.args
+        found = _sr_pointwise_fields(a)
+        found === nothing || return found
+    end
+    nothing
+end
+
+# The observation terms of the generated program `def`: the fields of its
+# `pointwise` value, in order, each with the packed latents its densities
+# read. The program of a marginalized integer parameter computes that value
+# over the parameter's states: its fields are those of the cell's own
+# `pointwise`, and each reads what the whole value reads.
+function _structure_terms(ctx::_SRContext, def)
+    reads(ex) = reduce(union, (get(ctx.deps, s, Set{Symbol}()) ∪
+                               (haskey(ctx.entries, s) ? Set([s]) : Set{Symbol}())
+                               for s in _expr_symbols(ex)); init = Set{Symbol}())
+    body = def.args[2].args
+    i = findlast(st -> _assigned_name(st) === :pointwise, body)
+    i === nothing && return Pair{Symbol,Set{Symbol}}[]
+    value = body[i].args[2]
+    fields = _sr_pointwise_fields(body[i])
+    fields === nothing ||
+        return Pair{Symbol,Set{Symbol}}[a.args[1] => reads(a.args[2]) for a in fields.args]
+    fields = _sr_pointwise_fields(def)
+    if fields === nothing
+        # No observed statement, or a value whose fields this pass cannot
+        # name: a list that left statements out would read as "nothing reads
+        # these parameters".
+        value == :(NamedTuple()) || throw(ContractValidationError(
+            "[jax] the structure read-out cannot name the observed statements of this " *
+            "program: its `pointwise` value is `$value`"))
+        return Pair{Symbol,Set{Symbol}}[]
+    end
+    whole = reads(value)
+    Pair{Symbol,Set{Symbol}}[a.args[1] => copy(whole) for a in fields.args]
 end
 
 # The named values the read-out followed that are linear in some parameter
@@ -1000,7 +1189,7 @@ values appended (`spec`), the names `prepare_data` keeps (`tables`), the
 function _structure_readout(built, plan::StructuralPlan, model)
     def = _kernel_expr(plan, built.layout; validated = true)
     ctx = _structure_context(built, plan, def)
-    statements = _structure_statements(ctx)
+    statements = _structure_statements(ctx, _structure_terms(ctx, def))
     curves = _structure_curves(ctx)
     port_type(n) = ReactiveKernels.valtype(model.ports[n])
     inputs = Dict{Symbol,Any}()
@@ -1026,7 +1215,7 @@ function _structure_readout(built, plan::StructuralPlan, model)
             entry = Pair{String,Any}["feeds" => String(r.feeds)]
             if r.feeds === :constant
                 push!(entry, "value" => r.value)
-            else
+            elseif r.value !== nothing
                 push!(entry, "value" => r.value isa Symbol ? String(r.value) : string(r.value))
                 ex = r.value isa Symbol ? _sr_value_expr(ctx, model, r.value) : r.value
                 if ex !== nothing
@@ -1109,7 +1298,9 @@ def observation_reads(prepared: dict) -> dict:
     array's column-major order, with weight `weight[i]`, `None` when the weight is not data),
     `shared` (observation i reads every element j with weight `rows[i] * columns[j]`), `matrix`
     (observation i reads element j with weight `matrix[i, j]`) and `everything` (the program's
-    dependence was not followed: every element may be read).\"\"\"
+    dependence was not followed: every element may be read). Every observed statement is listed,
+    and its roles together read every parameter its density depends on: the role `other` reads
+    those no other role of the statement reads.\"\"\"
     return $(py(reads))
 """
     ReactiveKernels.JAXSource(src.text * text,

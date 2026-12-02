@@ -58,6 +58,17 @@ computes from the data: `index` (observation `i` reads element `index[i]`,
 scalar parameter, or a sum over an array), `matrix` (weight `matrix[i, j]`) and
 `everything` (a dependence the read-out did not follow). A weight that is not
 data is `None`, and `STRUCTURE` names the parameters it reads.
+Every observed statement is listed, and its roles together read every
+parameter its density depends on. A statement of a caller-owned law
+(`y .~ LogDensity.(f, x)`, a caller's own distribution type) has the law's
+name as its family, no link (`None`) and one role per argument that is a
+value of the model, named by its position as written (`argument_2` is `x`
+above) or by its keyword. A parameter the density reads through no such role
+(the cutpoints of an ordinal family, a zero-inflation probability) is read by
+the statement's role `other`, which has no value and is not followed
+(`everything` for an array, `shared` without weights for a scalar); a
+statement the read-out does not describe (a declaration given an observed
+value) has no family (`None`) and that role alone.
 `structure_values(u, **prepared)` (with `cells`, `(q, chart, **prepared)`)
 returns the role values at a point under `statements`, and the linear named
 values under `values`. The read-out follows broadcast arithmetic, gathers by a
