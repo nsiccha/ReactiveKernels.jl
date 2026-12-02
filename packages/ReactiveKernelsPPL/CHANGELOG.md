@@ -16,6 +16,14 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.1.322
+
+JAX `prepare_data` reconstructs a response's observation indices from the
+raw response when its plate uses `eachindex`, `axes`, or `:`. Python callers
+no longer need to supply an internal `_rkppl_range_*` binding column. The
+same generated module accepts changed data lengths, including empty and
+ragged latent cells.
+
 ## 0.1.321
 
 The structure read-out of `jax_source(built, plan; structure = true)` lists

@@ -692,6 +692,15 @@ function _jax_data_definitions(plan::StructuralPlan, names)
         found[input] = length(iterator.args) == 2 ? foldl(_read_mul, sizes; init = 1) :
             iterator.args[3] <= length(sizes) ? sizes[iterator.args[3]] : 1
     end
+    # Binding holds a response's own indices so native queries can reuse the
+    # selected range. A Python caller supplies the raw response; reconstruct
+    # those indices on the host instead of exposing the internal column.
+    for r in plan.responses
+        _response_indexed_range(r) || continue
+        input = _response_range_input(r.label)
+        input in available || continue
+        found[input] = :(collect($(_range_index_expr(r))))
+    end
     # Each response with a presence mask: its mask from the raw value, then
     # its stored values, ahead of every definition that reads them.
     missing_responses = Pair{Symbol,Any}[]
