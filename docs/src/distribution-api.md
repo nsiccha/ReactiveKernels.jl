@@ -32,6 +32,29 @@ The [graph guide](graphs.md) explains that selection. The
 [conditional-latent example](discrete-latents.md) uses a hidden Markov density
 and its corresponding latent query.
 
+A `@traceable` method calls an endpoint in the same way (RK 0.1.483). The call
+is evaluated where it is written, each time the method reaches it, and the
+method's recorded source carries the same math to `cpp_source`, `jax_source`
+and `js_source`. The law is the one the module binds when the method is
+defined, and each argument value must have its port's declared type.
+
+```@example distribution_reference
+using ReactiveKernelsDistributionKernels.DistributionKernelSources: lognormal
+using Distributions: LogNormal
+
+@traceable lognormal_density(x, location, scale) =
+    lognormal(location, scale).logpdf(x)
+@kernel helper_density(x::Float64, location::Float64, scale::Float64) = begin
+    density = lognormal_density(x, location, scale)
+    return density
+end
+helper = prepare(helper_density)(1.2, 0.1, 0.4)
+method = lognormal_density(1.2, 0.1, 0.4)
+reference = logpdf(LogNormal(0.1, 0.4), 1.2)
+@assert helper == method ≈ reference
+(; helper, method, reference)
+```
+
 ## Law parameters
 
 Each law's docstring, listed under "Law reference" below, opens with its call

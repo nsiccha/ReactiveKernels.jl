@@ -16,6 +16,26 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.483
+
+A `@traceable` method can call a kernel-object endpoint, such as
+`lognormal(a, b).logpdf(x)` or `standard_normal.logpdf(z)`, and a kernel its
+module binds. The call is lowered where it is written, as in a lazy arm or a
+loop of an `@kernel` body: the endpoint's recipes run at that position each
+time the method reaches it. The native method, its `on_error = :ignore` twin
+and the source recorded for `cpp_source`, `jax_source` and `js_source` all
+carry that lowering. Before, the native method raised `ArgumentError: kernel
+object :lognormal has 0 unbound kernel port(s), but received 2`, and the
+source compilers reported a call without a translation. The object or kernel
+is the one the module binds when the method is defined. Owner and endpoint
+argument counts are checked at the definition, and each argument value must
+have its port's declared type. A name the method binds keeps its own meaning.
+
+Inside an `@kernel` body, a loop variable, generator variable, closure
+parameter or `let` binding named as a kernel of the module is now that value.
+`sum(square(x) for square in (sin, cos))` used to call the module's kernel
+`square` on every iteration.
+
 ## 0.1.482
 
 A positive scale with a restricted Student prior and a Normal likelihood now

@@ -19,7 +19,9 @@ nlp(x, mu, sigma) = -0.5 * ((x - mu) / sigma)^2 - log(sigma) - 0.5 * log(2pi)
 end
 
 @kernel bare_variable(x, m) = begin
-    total = sum(normal(m[s], s).logpdf(x[1]) for s in eachindex(m); init = 0.0)
+    # A value must have its port's declared type, so the bare loop variable is
+    # a `Float64` element, not an integer index.
+    total = sum(normal(s, 2.0).logpdf(x[1]) for s in m; init = 0.0)
     return total
 end
 
@@ -137,6 +139,31 @@ end
     return total
 end
 
+# A name a scope binds is that value even when the module binds a kernel of
+# the same name: the generator's `square` is `sin`, then `cos`. The call used
+# to be lowered as the module's kernel on every iteration.
+@kernel square(v::Float64) = begin
+    y = v * v
+end
+@kernel generator_named_as_kernel(x::Float64) = begin
+    total = sum(square(x) for square in (sin, cos))
+    return total
+end
+@kernel parameter_named_as_kernel(x::Float64) = begin
+    total = (square -> square(x))(sin)
+    return total
+end
+@kernel let_named_as_kernel(x::Float64) = begin
+    total = let square = cos
+        square(x)
+    end
+    return total
+end
+@kernel kernel_in_generator(x::Float64) = begin
+    total = sum(square(x + i) for i in 1:2)
+    return total
+end
+
 const X = [0.3, 1.2, -0.4]
 const M = [0.0, 1.0]
 first_point(m) = sum(nlp(X[1], mu, 1.0) for mu in m)
@@ -146,7 +173,7 @@ every_point(m) = sum(nlp(xi, mu, 1.0) for xi in X, mu in m)
     x1 = X[1:1]
     cases = (
         (generator_sum, x1, first_point(M)),
-        (bare_variable, x1, nlp(X[1], M[1], 1.0) + nlp(X[1], M[2], 2.0)),
+        (bare_variable, x1, nlp(X[1], M[1], 2.0) + nlp(X[1], M[2], 2.0)),
         (filtered, x1, nlp(X[1], M[2], 1.0)),
         (nested_generator, X, every_point(M)),
         (shadowing, X, sum(nlp(mu, 0.0, 1.0) for mu in M)),
@@ -174,6 +201,14 @@ every_point(m) = sum(nlp(xi, mu, 1.0) for xi in X, mu in m)
     g = kernel_graph(generator_sum)
     @test length(g.recipes) == 1
     @test occursin("m[s]", sprint(show, MIME"text/plain"(), g))
+end
+
+@testset "a name a scope binds is not the module's kernel of that name" begin
+    @test prepare(generator_named_as_kernel)(0.5) === sin(0.5) + cos(0.5)
+    @test prepare(parameter_named_as_kernel)(0.5) === sin(0.5)
+    @test prepare(let_named_as_kernel)(0.5) === cos(0.5)
+    # Unshadowed, the module's kernel is still the callee.
+    @test prepare(kernel_in_generator)(0.5) === 1.5^2 + 2.5^2
 end
 
 @testset "endpoint calls in scopes keep ordinary native reverse" begin
