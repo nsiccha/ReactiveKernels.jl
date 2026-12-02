@@ -16,6 +16,16 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.484
+
+JAX plates broadcast singleton axes of matching-rank mapped operands before
+calling their cell with `vmap`. A one-element parameter vector multiplied by
+an observation-length vector, such as `tau .* z[g]`, now repeats its element
+as Julia does instead of failing with inconsistent mapped lengths. The same
+mapping applies to matrix axes and record fields, and a scan reading a plate
+cell uses those broadcast operands too. Empty broadcast domains retain their
+shape without evaluating the cell; incompatible dimensions still raise.
+
 ## 0.1.483
 
 A `@traceable` method can call a kernel-object endpoint, such as

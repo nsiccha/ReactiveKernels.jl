@@ -282,7 +282,8 @@ def _rk_broadcast_length(*lengths):
 const _JAX_BROADCAST_CELL_AXIS = """
 def _rk_broadcast_cell_axis(value, shape):
     def widen(x):
-        return x if x.shape[:1] == shape else jnp.broadcast_to(x, shape + x.shape[1:])
+        rank = len(shape)
+        return x if x.shape[:rank] == shape else jnp.broadcast_to(x, shape + x.shape[rank:])
     return jax.tree.map(widen, value)
 """
 const _JAX_SAME_WIDTH = """
@@ -10224,8 +10225,28 @@ function _jax_recipe(ctx::_JaxContext, p::Plan, recipe::Recipe,
         push!(axes, "0")
         push!(args, foldl((a, b) -> "jnp.logical_and(" * a * ", " * b * ")", masks))
     end
+    axes_text = "(" * join(axes, ", ") * (length(axes) == 1 ? ",)" : ")")
+    # A plate over prepared ragged rows can run in the layout the prepared
+    # data choose (`jax_layout.jl`); without one it is this `jax.vmap`.
+    shapes = [_py_atom(_jax_mapped_array(v)) * ".shape[:" * string(R) * "]"
+              for (i, v) in enumerate(inputs) if mapped[i]]
+    call_args = args
+    if length(shapes) > 1
+        # Every authored plate uses Julia's broadcast domain. A mapped
+        # singleton repeats on that domain, including an empty one. Broadcast
+        # only the mapped axes; a cell's stored trailing dimensions stay put.
+        shape = _jax_fresh(ctx, :cell_shape)
+        _jax_emit!(ctx, shape * " = np.broadcast_shapes(" * join(shapes, ", ") * ")")
+        if ctx.mod.layout !== :chains
+            widen = _jax_helper!(ctx, "_rk_broadcast_cell_axis", _JAX_BROADCAST_CELL_AXIS)
+            call_args = [axis == "0" ? widen * "(" * arg * ", " * shape * ")" : arg
+                         for (arg, axis) in zip(args, axes)]
+        end
+        shapes = [shape]
+    end
     # Keep the ordinary mapped value available for slices and whole-array
     # consumers. Only a scalar read by a scan on a common axis uses the cell.
+    # Its operands must have the same broadcast domain as the mapped call.
     # A partitioned plate emits the same cell recipe on several subsets.
     # Its assembled result uses the original indices, not a subset's indices.
     if ctx.recipe === recipe && R == 1 &&
@@ -10237,26 +10258,7 @@ function _jax_recipe(ctx::_JaxContext, p::Plan, recipe::Recipe,
         reads = record_reads === nothing ? Tuple{Int,Int}[] :
             [(table, selector) for (_, table, selector) in record_reads.reads]
         ctx.scope.plates[canon_id(p.graph, only(recipe.outputs).id)] =
-            _JaxPlateCell(cell, args, axes .== "0", axis_ids, reads)
-    end
-    axes_text = "(" * join(axes, ", ") * (length(axes) == 1 ? ",)" : ")")
-    # A plate over prepared ragged rows can run in the layout the prepared
-    # data choose (`jax_layout.jl`); without one it is this `jax.vmap`.
-    shapes = [_py_atom(_jax_mapped_array(v)) * ".shape[:" * string(R) * "]"
-              for (i, v) in enumerate(inputs) if mapped[i]]
-    call_args = args
-    if R == 1 && length(shapes) > 1 &&
-       hasproperty(op.kernel, :host_domain) && op.kernel.host_domain
-        # A prepared table spans the complete broadcast domain. Other inputs
-        # can still be singletons, including when that domain is empty.
-        shape = _jax_fresh(ctx, :cell_shape)
-        _jax_emit!(ctx, shape * " = np.broadcast_shapes(" * join(shapes, ", ") * ")")
-        if ctx.mod.layout !== :chains
-            widen = _jax_helper!(ctx, "_rk_broadcast_cell_axis", _JAX_BROADCAST_CELL_AXIS)
-            call_args = [axis == "0" ? widen * "(" * arg * ", " * shape * ")" : arg
-                         for (arg, axis) in zip(args, axes)]
-        end
-        shapes = [shape]
+            _JaxPlateCell(cell, call_args, axes .== "0", axis_ids, reads)
     end
     call = R == 1 ? _jax_layout_call(ctx, cell, axes_text, call_args,
                                      _jax_layout_arguments(ctx, inputs, mapped, ragged),
@@ -10312,8 +10314,8 @@ function _jax_recipe(ctx::_JaxContext, p::Plan, recipe::Recipe,
     # vmap traces its cell even with no mapped entries. An indexed read in
     # that body can then fail on an empty shared array although Julia runs
     # no cells. Shape tests are known to the backend while tracing; branch
-    # before calling vmap, without reading or evaluating a cell. Only equal
-    # mapped shapes take this path, preserving existing mismatch checks.
+    # before calling vmap, without reading or evaluating a cell. The common
+    # broadcast shape above validates the mapped operands first.
     # Scan outputs with tuple-valued cells are stored column by column, and
     # a tuple-valued plate's values field by field; their first column (or
     # field) carries the mapped shape.
