@@ -6282,7 +6282,7 @@ const _JaxElementwiseStableForm = Union{typeof(_rk_log_of),typeof(_rk_log_unit_o
     typeof(_rk_log1p_neg_of),typeof(_rk_log_one_minus_of),typeof(_rk_one_minus_of),
     typeof(_rk_log_one_plus),typeof(_rk_log_one_plus_of),typeof(_rk_log_add_of),
     typeof(_rk_logit_of),typeof(_rk_log_odds_of),typeof(_rk_exp_log_of),
-    typeof(_rk_minus_one_of),typeof(_rk_inv_of),typeof(_rk_div_by_of),typeof(_rk_pow_of),
+    typeof(_rk_minus_one_of),typeof(_rk_inv_of),typeof(_rk_div_by_of),typeof(_rk_div_by_unit_of),typeof(_rk_pow_of),
     typeof(_rk_sqrt_of),typeof(_rk_log_sigmoid),typeof(_rk_log1m_sigmoid)}
 # Over real numbers, with the functions the rules name (`_rw_ref`), such a
 # form runs its stable method, whose translation over the operands themselves

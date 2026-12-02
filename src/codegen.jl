@@ -3825,17 +3825,27 @@ Base.@nospecializeinfer function _plate_lane_branch_slots!(
         nothing
     else
         armplan = _plate_arm_shared_plan(spec, shared)
-        fits = !_authored_cell_contract(armplan) &&
-            all(port -> port.name in names, armplan.have) &&
+        fits = all(port -> port.name in names, armplan.have) &&
             !any(port -> canon_id(armplan.graph, port.id) ==
                          canon_id(armplan.graph, only(armplan.want).id),
                  armplan.have) &&
             all(q -> !q.effectful && length(q.outputs) == 1 &&
                      !(q.op isa Union{_AuthoredPlateOp,_AuthoredScanOp}) &&
-                     _embedded_kernel(q.op) === nothing, armplan.recipes) &&
-            _plate_arm_has_shared_work(armplan, shared)
+                     _embedded_kernel(q.op) === nothing, armplan.recipes)
         fits || return nothing
         offset = length(runtime_ops)
+        # A residual arm can still contain a composition with a producer
+        # outside the cell, even when binding has already cached all its
+        # shared work. Keep its ordinary checked body visible to the stable
+        # rewrites. Embedding this body also retains local declarations;
+        # the first-use factoring below does not emit those contracts.
+        if _authored_cell_contract(armplan) || !_plate_arm_has_shared_work(armplan, shared)
+            ast, _, _, recipes = _lower_with_ops(armplan; inline_embedded = false,
+                                                declare = true)
+            append!(runtime_ops, Any[q.op for q in recipes])
+            append!(runtime_recipes, recipes)
+            return (; offset, plan = armplan, ast)
+        end
         for q in armplan.recipes
             push!(runtime_ops, q.op)
             push!(runtime_recipes, q)
@@ -3877,6 +3887,12 @@ end
 
 function _native_plate_inline_arm(entry, by_name, declarations)
     armplan = entry.plan
+    if hasproperty(entry, :ast)
+        result = gensym(:arm_result)
+        args = Any[first(by_name[port.name]) for port in armplan.have]
+        return Expr(:block, _embedded_statements(entry.ast, args, result, entry.offset)...,
+                    result)
+    end
     g = armplan.graph
     values = Dict{ValueId,Any}()
     invariant = Set{ValueId}()

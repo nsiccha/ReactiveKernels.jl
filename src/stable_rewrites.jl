@@ -212,6 +212,13 @@ end
 @_record_source @inline _rk_div_by_of(y, f::F, x) where {F} = y / f(x)
 @_record_source @inline _rk_div_by_of(y::Real, ::_RwExp, x::Real) = y * exp(-float(x))
 
+# The same denominator behind a literal unit product (a declared Float64
+# port). Keep the product's promotion, and the literal operation for other
+# types, as `_rk_log_unit_of` does.
+@_record_source @inline _rk_div_by_unit_of(y, c, f::F, x) where {F} = y / (c * f(x))
+@_record_source @inline _rk_div_by_unit_of(y::Real, c::Real, ::_RwExp, x::Real) =
+    y * exp(-convert(_rw_float(c, x), x)) / c
+
 # The parameter-only part of a rewritten division can run before a loop.
 # Only built-in floats have a pure, total reciprocal exponential: the generic
 # method does no work, so a matrix or a user number keeps the original helper
@@ -428,12 +435,16 @@ function _rw_pure_read(x, ctx::_RwContext, env)
         all(a -> _rw_read_operand(a, ctx, env), call.args[2:end])
 end
 # An operand of such a read: a literal, a name the site can read, or the
-# broadcastable form of one (`_rw_read_view`'s read of a lazy array's operand).
+# broadcastable form of one (`_rw_read_view`'s read of a lazy array's
+# operand), also as Base's broadcast prepares it (`preprocess(nothing, ·)`).
 _rw_read_operand(a, ctx::_RwContext, env) = a isa Number ||
     (a isa Symbol && (haskey(env, a) || a in ctx.params)) ||
     (a isa Expr && a.head === :call && length(a.args) == 2 && a.args[2] isa Symbol &&
      _rw_resolve(a.args[1], @__MODULE__) === Base.broadcastable &&
-     _rw_read_operand(a.args[2], ctx, env))
+     _rw_read_operand(a.args[2], ctx, env)) ||
+    (a isa Expr && a.head === :call && length(a.args) == 3 && a.args[2] === nothing &&
+     _rw_resolve(a.args[1], @__MODULE__) === Base.Broadcast.preprocess &&
+     a.args[3] isa Expr && _rw_read_operand(a.args[3], ctx, env))
 # An operand as the rewritten call spells it: a read moved out of its statement
 # declares a local of its own, never one its statement still declares. The
 # local is numbered in the walk's order, never minted with `gensym`, so one
@@ -572,11 +583,25 @@ end
 # plate's axes are `w`'s, which are `y`'s. A materialized array keeps its
 # reads: its buffer is computed whether or not a cell reads it, and a cell
 # computing `f(y[i])` again would only add work.
+# A plate that keeps Base's broadcast read of its arguments
+# (`_broadcast_getindex` of `Broadcast.preprocess(nothing, broadcastable(w))`,
+# where `_plate_direct_read_loop` does not read them directly) reads the
+# operand the same way: `y` has `w`'s axes, so it extrudes as `w` would.
 function _rw_read_view(call::Expr, ctx::_RwContext, env)
-    length(call.args) == 3 && _rw_resolve(call.args[1], @__MODULE__) === _plate_read ||
-        return nothing
+    length(call.args) == 3 || return nothing
+    reader = _rw_resolve(call.args[1], @__MODULE__)
     arg, index = call.args[2], call.args[3]
     arg isa Symbol && index isa Symbol || return nothing
+    extruded = reader === Base.Broadcast._broadcast_getindex
+    if extruded
+        pre = get(env, arg, nothing)
+        pre isa Expr && pre.head === :call && length(pre.args) == 3 &&
+            _rw_resolve(pre.args[1], @__MODULE__) === Base.Broadcast.preprocess &&
+            pre.args[2] === nothing && pre.args[3] isa Symbol || return nothing
+        arg = pre.args[3]
+    else
+        reader === _plate_read || return nothing
+    end
     prepared = get(env, arg, nothing)
     prepared isa Expr && prepared.head === :call && length(prepared.args) == 2 &&
         _rw_resolve(prepared.args[1], @__MODULE__) === Base.broadcastable || return nothing
@@ -588,9 +613,12 @@ function _rw_read_view(call::Expr, ctx::_RwContext, env)
     y isa Symbol && _rw_available(y, ctx, env) || return nothing
     # A placeholder local: an emitted read declares a fresh one (`_rw_fresh`).
     name = Symbol("#stable_read#")
-    read = Expr(:block, Expr(:inbounds, true),
-        Expr(:local, Expr(:(=), name, Expr(:call, GlobalRef(@__MODULE__, :_plate_read),
-            Expr(:call, GlobalRef(Base, :broadcastable), y), index))),
+    operand = Expr(:call, GlobalRef(Base, :broadcastable), y)
+    entry = extruded ?
+        Expr(:call, GlobalRef(Base.Broadcast, :_broadcast_getindex),
+             Expr(:call, GlobalRef(Base.Broadcast, :preprocess), nothing, operand), index) :
+        Expr(:call, GlobalRef(@__MODULE__, :_plate_read), operand, index)
+    read = Expr(:block, Expr(:inbounds, true), Expr(:local, Expr(:(=), name, entry)),
         Expr(:inbounds, :pop), name)
     _RwView(inner.f, Any[read], false)
 end
@@ -971,12 +999,54 @@ function _rw_rule_inv(outer::_RwView, ctx, env)
 end
 function _rw_rule_div(outer::_RwView, ctx, env)
     length(outer.args) == 2 || return nothing
+    conditional = _rw_div_conditional(outer, ctx, env)
+    conditional === nothing || return conditional
     hit = _rw_unary(outer.args[2], ctx, env, outer, _rw_is_exp)
-    hit === nothing && return nothing
+    if hit === nothing
+        inner, def = _rw_operand(outer.args[2], ctx, env)
+        inner !== nothing && _rw_fits(outer, inner) &&
+            (inner.f === (*) || inner.f === _native_mul) && length(inner.args) == 2 &&
+            any(_rw_one, inner.args) || return nothing
+        c, y = _rw_one(inner.args[1]) ? (inner.args[1], inner.args[2]) :
+                                      (inner.args[2], inner.args[1])
+        unit = _rw_unary(y, ctx, env, outer, _rw_is_exp)
+        unit !== nothing && _rw_movable(unit[2], def, ctx, env) || return nothing
+        return _rw_emit(ctx, outer, :_rk_div_by_unit_of, outer.args[1], c,
+                        _rw_ref(unit[1].f), unit[2])
+    end
     f, x = _rw_ref(hit[1].f), hit[2]
     scale = outer.broadcast ? nothing : _rw_loop_scale(ctx, env, f, x)
     scale === nothing ? _rw_emit(ctx, outer, :_rk_div_by_of, outer.args[1], f, x) :
         _rw_emit(ctx, outer, :_rk_div_by_of, outer.args[1], f, x, scale)
+end
+
+# Distribute a division over its inline lazy denominator only when an arm
+# has a stable rewrite. Evaluate the numerator first and once, as the call
+# did, and retain the condition and each denominator inside its own arm.
+# No arm's reciprocal may move before this choice.
+function _rw_div_conditional(outer::_RwView, ctx, env)
+    outer.broadcast && return nothing
+    denominator = outer.args[2]
+    denominator isa Expr && denominator.head === :if && length(denominator.args) == 3 ||
+        return nothing
+    arms = Any[]
+    for arm in denominator.args[2:3]
+        statements = arm isa Expr && arm.head === :block ?
+            Any[a for a in arm.args if !(a isa LineNumberNode)] : Any[arm]
+        length(statements) == 1 || return nothing
+        push!(arms, only(statements))
+    end
+    name = Symbol("#stable_numerator#", ctx.reads[] += 1)
+    localctx = _RwContext(ctx.recipes, ctx.counts, ctx.params, ctx.reads,
+                          ctx.hoisted, _RwLoop[_rw_barrier()], ctx.parts,
+                          ctx.vectorize_cells)
+    rewritten = Any[_rw_rule_div(_RwView(/, Any[name, arm], false), localctx, env)
+                    for arm in arms]
+    all(isnothing, rewritten) && return nothing
+    results = Any[r === nothing ? Expr(:call, GlobalRef(Base, :/), name, arm) : r
+                  for (r, arm) in zip(rewritten, arms)]
+    Expr(:let, Expr(:block, Expr(:(=), name, outer.args[1])),
+         Expr(:if, denominator.args[1], results...))
 end
 
 # Use the nearest plate whose entry can read the coordinate. No cell
@@ -1061,19 +1131,45 @@ function _rw_cell_counts(body, counts::Dict{Symbol,Int})
     isempty(cell) && return counts
     carried = Set{Symbol}()
     seen = Set{Symbol}()
-    statements = body isa Expr && body.head === :block ? body.args : Any[body]
-    for st in statements
-        st isa LineNumberNode && continue
-        for name in keys(_rw_reads!(Dict{Symbol,Int}(), st))
-            haskey(cell, name) && !(name in seen) && push!(carried, name)
-        end
-        union!(seen, keys(_rw_count!(Dict{Symbol,Int}(), st)))
-    end
+    _rw_cell_carried!(carried, seen, cell, body)
     merged = copy(counts)
     for (name, k) in cell
         merged[name] = k == 1 && !(name in carried) ? 1 : max(k, 2)
     end
     merged
+end
+
+# Reads before assignment in execution order. An embedded branch arm is one
+# expression in the cell, but its local definitions still precede their uses.
+# Only definitions reached on both arms are available after a conditional.
+function _rw_cell_carried!(carried, seen, cell, ex)
+    if ex isa Expr && ex.head === :block
+        for st in ex.args
+            _rw_cell_carried!(carried, seen, cell, st)
+        end
+        return
+    elseif ex isa Expr && ex.head === :(=) && ex.args[1] isa Symbol
+        _rw_cell_carried!(carried, seen, cell, ex.args[2])
+        push!(seen, ex.args[1])
+        return
+    elseif ex isa Expr && ex.head in (:if, :elseif) && length(ex.args) in (2, 3)
+        _rw_cell_carried!(carried, seen, cell, ex.args[1])
+        yes, no = copy(seen), copy(seen)
+        _rw_cell_carried!(carried, yes, cell, ex.args[2])
+        length(ex.args) == 2 || _rw_cell_carried!(carried, no, cell, ex.args[3])
+        union!(seen, intersect(yes, no))
+        return
+    elseif ex isa Expr && ex.head === :let && length(ex.args) == 2
+        inner = copy(seen)
+        _rw_cell_carried!(carried, inner, cell, ex.args[1])
+        _rw_cell_carried!(carried, inner, cell, ex.args[2])
+        return
+    end
+    for name in keys(_rw_reads!(Dict{Symbol,Int}(), ex))
+        haskey(cell, name) && !(name in seen) && push!(carried, name)
+    end
+    union!(seen, keys(_rw_count!(Dict{Symbol,Int}(), ex)))
+    nothing
 end
 
 function _rw_plate_expr(ex, plate, ctx, env)
@@ -1155,13 +1251,9 @@ function _rw_loop_part(ctx::_RwContext, env, helper::Symbol, operands)
     loop.hoist || return nothing
     resolved = Any[]
     for a in operands
-        for _ in 1:64
-            a isa Symbol && get(env, a, nothing) isa Symbol || break
-            a = env[a]
-        end
-        a isa Union{Number,GlobalRef} || (a isa Symbol && a in loop.available) ||
-            return nothing
-        push!(resolved, a)
+        r = _rw_loop_operand(a, env, loop)
+        r === nothing && return nothing
+        push!(resolved, r)
     end
     call = Expr(:call, _rw_helper(helper), resolved...)
     get!(loop.scales, call) do
@@ -1169,6 +1261,30 @@ function _rw_loop_part(ctx::_RwContext, env, helper::Symbol, operands)
         push!(loop.prelude, Expr(:(=), name, call))
         name
     end
+end
+
+# An operand of such a part as the prelude reads it: a literal, a constant, a
+# name the loop never assigns, or a name the cell binds to one of these, to an
+# inlined source over them, or to its product with a literal one (RKPPL's
+# Float64 port of a law's argument, `1.0 * nu`, which a law embedded in a
+# plate cell computes in each cell; todo 0tzozvy). Else `nothing`.
+function _rw_loop_operand(a, env, loop::_RwLoop, depth::Int = 0)
+    a isa Union{Number,GlobalRef} && return a
+    a isa Symbol && a in loop.available && return a
+    depth < 16 && a isa Symbol || return nothing
+    d = get(env, a, nothing)
+    if d isa Expr && d.head === :let
+        d = _rw_peel_let(d, x -> _rw_loop_operand(x, env, loop, depth + 1) !== nothing)
+    end
+    d isa Union{Symbol,Number} && return _rw_loop_operand(d, env, loop, depth + 1)
+    d isa Expr && d.head === :call && length(d.args) == 3 || return nothing
+    f = _rw_resolve(d.args[1], @__MODULE__)
+    f === (*) || f === _native_mul || return nothing
+    c, y = _rw_one(d.args[2]) ? (d.args[2], d.args[3]) :
+           _rw_one(d.args[3]) ? (d.args[3], d.args[2]) : (nothing, nothing)
+    c === nothing && return nothing
+    y = _rw_loop_operand(y, env, loop, depth + 1)
+    y === nothing ? nothing : Expr(:call, d.args[1], c, y)
 end
 
 # `f(params..., e(x))` (`mid` empty) or `f(params..., (e(x) - c) / s)` (`mid`
@@ -1413,7 +1529,10 @@ function _rw_expr(ex, ctx::_RwContext, env::Dict{Symbol,Any})
         rewritten = arm !== nothing ? _rw_resolve_view_rule(arm, ctx, env) :
                     _callable_slot(ex.args[1]) === nothing ? _rw_rules(ex, ctx, env) :
                     _rw_table_rules(ex, ctx, env)
-        rewritten === nothing || (ex = rewritten)
+        if rewritten !== nothing
+            rewritten.head === :call || return _rw_expr(rewritten, ctx, env)
+            ex = rewritten
+        end
         return Expr(ex.head, ex.args[1], Any[_rw_expr(a, ctx, env) for a in ex.args[2:end]]...)
     end
     Expr(head, Any[_rw_expr(a, ctx, env) for a in ex.args]...)
