@@ -718,6 +718,18 @@ the selected producer cells before assembling them. Empty collections retain
 their declared width. RKPPL uses this operation for matrix-valued definitions
 written one row per plate cell.
 
+The rows a bound-statistics region keeps, the arm that answers when a
+binding's statistics are not usable or a call's scale is refused, are prepared
+at binding like a plate outside a region: a cell value computed from bound
+data alone, such as RKPPL's `1.0 * y`, is cached per row and its checks are
+decided once instead of on every call. Every binding gets the cache, so the
+prepared type still does not follow the bound values (0.1.223). A
+varying-intercept regression with a global intercept
+(`y .~ Normal.(a .+ b .* x .+ z[group], sigma)`), whose statistics are refused
+as rank-deficient, runs its rows as it does without statistics: about 600 ns
+per density call at 2,000 rows and 8 groups, where the region's rows as
+written took about 7,200.
+
 A kernel value named `pop` or `inline` that depends on an earlier plate no
 longer throws `UndefVarError: pop not defined`: the names a plate loop's
 `@inbounds` and `:meta` markers spell were taken for reads of that plate,

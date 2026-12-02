@@ -2056,7 +2056,7 @@ _partial_inner_plates(p::Plan, known, one_object::Set{ValueId}) =
 # `rewrites` (every later binding with the same signature then has the same
 # plan up to its `_BoundConstant` values), and `nothing` otherwise.
 function _partial_inner_plates(p::Plan, known, rewrites, one_object::Set{ValueId})
-    any(r -> r.op isa Union{_AuthoredPlateOp,_LSPendingStatistics}, p.recipes) || return p, ()
+    any(r -> r.op isa Union{_AuthoredPlateOp,_LSPendingStatistics,_LSRegion}, p.recipes) || return p, ()
     # A shallow structural copy preserves public Value identities and recipe
     # operations. Only its value registry is extended; no shared graph changes.
     g = p.graph
@@ -2085,6 +2085,24 @@ function _partial_inner_plates(p::Plan, known, rewrites, one_object::Set{ValueId
     marker_signature = 0
     while !isempty(pending)
         r = popfirst!(pending)
+        # A statistics region keeps its authored plates in an arm of its own,
+        # where the worklist does not reach them. They are prepared here as
+        # the same plates are outside a region, for every binding alike: the
+        # region is one program whether its statistics are usable or not.
+        if r.op isa _LSRegion
+            prepared = _ls_region_prepared(copied, r, known, keyed ? rewrites : nothing,
+                                           one_object)
+            if prepared !== nothing
+                changed = true
+                push!(signature, prepared.key)
+                for (value, data) in zip(prepared.cache_values, prepared.cache_data)
+                    push!(recipes, Recipe(fresh(), (), (value,), _BoundConstant(data),
+                                          0.0, nothing, false))
+                    known[canon_id(copied, value.id)] = data
+                end
+                r = prepared.recipe
+            end
+        end
         # Both passes below leave every other recipe as it is. Testing here
         # spares a dynamic call per recipe of the residual and binding.
         if !(r.op isa _AuthoredPlateOp)

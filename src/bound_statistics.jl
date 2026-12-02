@@ -1165,6 +1165,49 @@ end
 (r::_LSRegion)(args...) = r.kernel(args...)
 _embedded_kernel(r::_LSRegion) = r.kernel
 
+# The region of recipe `r` with the plates of its kept arm prepared at binding
+# (`_partial_plate_recipe`, as the inner-plate pass prepares a plate outside a
+# region): each reads its bound-only cell values from caches, which become
+# inputs of the region, bound in front of it by the caller. Without this the
+# kept arm ran every cell as written, checks included, while the same plate
+# outside a region had them decided at binding. Both arms take the caches, so
+# the region stays one program for a usable and a refused binding; the arm
+# with the statistics does not read them. The rebuilt region follows from the
+# plates' keys, never from the cached data, and is kept with them
+# (`_PlateRewrites`), as a closed marker's region is (`_ls_pending_close!`).
+# `nothing` when no plate of the kept arm has anything bound to prepare.
+function _ls_region_prepared(g::Graph, r::Recipe, known, rewrites, one_object::Set{ValueId})
+    region = r.op::_LSRegion
+    kept = Recipe[]
+    cache_values, cache_data, keys = Value[], Any[], Any[]
+    for q in region.literal.recipes
+        if q.op isa _AuthoredPlateOp
+            specialized = _partial_plate_recipe(g, q, known, q.op, rewrites, one_object)
+            # A plate whose whole result is a bind-time value stays as it is.
+            if specialized !== nothing && specialized.recipe !== nothing
+                push!(kept, specialized.recipe)
+                append!(cache_values, specialized.cache_values)
+                append!(cache_data, specialized.cache_data)
+                push!(keys, specialized.key)
+                continue
+            end
+        end
+        push!(kept, q)
+    end
+    isempty(keys) && return nothing
+    key = (:least_squares_region, r.id, Tuple(keys))
+    recipe = rewrites === nothing ? nothing : _plate_rewrite(rewrites, key)
+    if recipe === nothing
+        arm(q, recipes) = _partial_subplan(
+            Plan(g, q.have, q.want, q.recipes, q.producer, q.cost, q.candidates),
+            vcat(q.have, cache_values), q.want, recipes)
+        recipe = _ls_make_region(r.id, arm(region.fast, region.fast.recipes),
+            arm(region.literal, kept), region.statistics, r.cost, r.effectful)
+        rewrites === nothing || (recipe = _plate_rewrite!(rewrites, key, recipe))
+    end
+    (; recipe, cache_values, cache_data, key)
+end
+
 # Build one arm: usable locations replace their exclusive authored producers;
 # the literal arm drops the statistics calls and restores authored locations.
 function _ls_select_residual(g::Graph, residual::Vector{Recipe}, usable::Bool)
