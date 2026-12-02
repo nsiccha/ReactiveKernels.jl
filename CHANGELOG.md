@@ -16,6 +16,19 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.478
+
+The stable rewrites read a logarithm through a product with a literal one:
+`log(1.0 * exp(u))` is computed as `u` and `log(1.0 * logistic(u))` as
+`loglogistic(u)`, converted as the product converts (`_rk_log_unit_of`). This
+is the form RKPPL gives a law's argument it does not know to be `Float64`
+(`Normal.(0, s)` reads `1.0 * s`). Since RKPPL 0.1.289, which lowers a law
+under `.~` to a guarded plate cell, that port hid `s = exp(a)` from the
+`log(exp(u))` rule, and the native log density of `s = exp(a); y .~
+Normal.(0, s)` was `-Inf` where `exp(a)` overflows, as at `a = 800`. It is
+finite again. `jax_source` still translates such a law's term as written
+(`docs/src/jax-runtime.md`, "Stable rewrites").
+
 ## 0.1.477
 
 `partition_plan` and `partition_plan_kernel` return `nothing` for a partition
