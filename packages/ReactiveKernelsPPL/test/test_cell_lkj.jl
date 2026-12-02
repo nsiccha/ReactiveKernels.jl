@@ -1,6 +1,7 @@
 module CellLKJTests
 using Test, LinearAlgebra, Distributions, ReactiveKernels, ReactiveKernelsPPL
 using DifferentiationInterface: AutoEnzyme
+using CategoricalArrays: levels
 import Enzyme
 
 const REVERSE = AutoEnzyme(; mode=Enzyme.Reverse)
@@ -132,6 +133,42 @@ end
         check(model, inputs, [3,3], [1.3,1.3])
     end
     check(LITERAL, (;), [2,2], [2.0,2.0])
+end
+
+@testset "labelled LKJ stacks coexist with indexed LKJ cells" begin
+    model = @rkppl begin
+        @plate for k in levels(g)
+            A[k] ~ LKJCholesky(K, eta)
+        end
+        @plate for i in eachindex(y)
+            B[i] ~ LKJCholesky(K, eta)
+            y[i] ~ Normal(sum(A[g[i]]) + sum(B[i]), 1)
+        end
+    end
+    for (K, g) in ((2, ["b", "a", "b"]), (3, ["only"]))
+        eta = 1.7
+        y = 0.2 .* collect(eachindex(g))
+        labels = levels(g)
+        bound = model(; K, eta, g) | (; y)
+        built = build_kernel(bound)
+        @test built.layout.total == (length(labels) + length(g)) * K * (K - 1) ÷ 2
+        u = 0.1 .* sin.(collect(1:built.layout.total))
+        function reference(v)
+            draw = constrain(built.layout, v)
+            prior = sum(logpdf(LKJCholesky(K, eta),
+                Cholesky(LowerTriangular(draw.A[:, :, k]))) for k in eachindex(labels))
+            prior += sum(logpdf(LKJCholesky(K, eta),
+                Cholesky(LowerTriangular(B))) for B in draw.B)
+            likelihood = sum(logpdf(Normal(sum(draw.A[:, :, findfirst(==(g[i]), labels)]) +
+                sum(draw.B[i]), 1), y[i]) for i in eachindex(g))
+            return prior + likelihood + logjac(built.layout, v)
+        end
+        @test prepare_query(built, bound, :sampler)(u) ≈ reference(u)
+        sampler = prepare_sampler(built, bound, u; backend=REVERSE)
+        value, gradient = sampler_value_and_gradient!(sampler, similar(u), u)
+        @test value ≈ reference(u)
+        @test gradient ≈ finite_gradient(reference, u) rtol=2e-6 atol=2e-7
+    end
 end
 
 @testset "runtime per-cell LKJ sizes, values, orientation and nesting" begin
