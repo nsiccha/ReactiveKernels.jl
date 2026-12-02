@@ -28,7 +28,9 @@ called per cell (`v[i] ~ law(n[i], K, L)`) may declare
 vector forms) in its body, and a cell may declare its own bare local
 `eachrow(b[1:n[i], 1:K]) .~ …`. The law's arguments are that index's values,
 so a factor may come from the cell's own draws, `MvNormalCholesky(zeros(K),
-tau .* L)` with `tau[1:K] .~ Exponential.(1)` in the same body. Extents come
+tau .* L)` with `tau[1:K] .~ Exponential.(1)` in the same body, and per-slice
+arguments broadcast as at model level (`MvNormalCholesky.(eachrow(M), Ref(L))`
+gives row `r` the mean `M[r, :]`). Extents come
 from data per index; empty indices hold `0 × K` arrays. Coordinates are
 `v.b.<i>.<row>.<col>`, and `constrain(layout, u).v.b` holds one matrix per
 index.
@@ -44,8 +46,8 @@ Before, the submodel was refused, with and without the overlay: "submodel
 `law` is called per cell (…), so its body holds what a cell holds: … unsupported
 statement: `eachrow(b[1:n, 1:K]) .~ MvNormalCholesky(zeros(K), L)`". The
 hand-written cell was refused too: "cell responses sample `name[i]` exactly".
-Refused with what is supported: `Dirichlet`, `Ordered` and the other slice
-laws per index, cells over `levels(…)`, and axes other than `1:n`.
+Refused with what is supported: `Dirichlet`, `Ordered` and `ICAR` slices per
+index, cells over `levels(…)`, and axes other than `1:n`.
 
 ## 0.1.320
 
