@@ -722,13 +722,11 @@ function _cpp_call(ctx, f, args)
         return _cpp_prepared_call(ctx, f.kernel, args)
     elseif f isa KernelSpec
         return _cpp_plan_call(ctx, plan(f), args)
-    elseif f isa ScalarDerivativeRule
-        return _cpp_rule_primal(ctx, f, args)
     elseif f === rk_ode_rk45_tol
         return _cpp_ode_rk45(ctx, args)
     elseif f === rk_ode_bdf_tol
         _cpp_error(ctx, "`rk_ode_bdf_tol` (FBDF) has no C++ translation yet; `rk_ode_rk45_tol` has one")
-    elseif f isa DerivativeRule
+    elseif f isa Union{ScalarDerivativeRule,DerivativeRule}
         return _cpp_derivative_rule_call(ctx, f, args)
     end
     external = _cpp_external_call(ctx, f, args)

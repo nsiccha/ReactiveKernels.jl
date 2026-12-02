@@ -1,0 +1,101 @@
+module CppScalarRuleAdapterTests
+using ReactiveKernels, Test
+
+@kernel scalar_graph(x::Real, s::Real) = begin
+    y::Real = s * x * x
+    dx::Real = 2 * s * x
+    ds::Real = x * x
+end
+const scalar_rule = scalar_derivative_rule(scalar_graph; primal=:y,
+    partials=(x=:dx, s=:ds), name=:scalar_square)
+
+@kernel scalar_model(q::Vector{Float64}, s::Float64) = begin
+    y = begin
+        v = 0.0
+        for i in 1:length(q)
+            v += scalar_rule(q[i], s)
+        end
+        v
+    end
+end
+@kernel scalar_model32(q::Vector{Float32}, s::Float32) = begin
+    y = begin
+        v = 0.0f0
+        for i in 1:length(q)
+            v += scalar_rule(q[i], s)
+        end
+        v
+    end
+end
+
+@testset "C++ scalar rule graph adapters" begin
+    plugin = get(ENV, "RK_CPP_ENZYME_PLUGIN", "")
+    clang = Sys.which(get(ENV, "RK_CPP_ENZYME_CLANG", "clang++-21"))
+    opt = Sys.which(get(ENV, "RK_CPP_ENZYME_OPT", "opt-21"))
+    for runtime in (:exceptions, :portable)
+        source = cpp_source(scalar_model; want=:y, name=:scalar64, runtime)
+        source32 = cpp_source(scalar_model32; want=:y, name=:scalar32, runtime)
+        @test occursin("__enzyme_register_gradient_", source)
+        @test occursin("_rule_scalar_square_augment", source)
+        @test occursin("_rule_scalar_square_reverse", source)
+        @test !occursin("__RK_CPP_ERROR_RETURN__", source)
+        @test source == cpp_source(scalar_model; want=:y, name=:scalar64, runtime)
+        if isempty(plugin) || clang === nothing || opt === nothing
+            @test_skip "static Enzyme needs RK_CPP_ENZYME_PLUGIN and LLVM 21 tools"
+            continue
+        end
+        call64 = runtime === :portable ?
+            "double v=0; if (scalar64(q,n,s,&v)) return 1e300; return v;" : "return scalar64(q,n,s);"
+        call32 = runtime === :portable ?
+            "float v=0; if (scalar32(q,n,s,&v)) return 1e30f; return v;" : "return scalar32(q,n,s);"
+        driver = """
+        #include <cstdio>
+        extern "C" { extern int enzyme_dup, enzyme_const;
+          double __enzyme_autodiff(void*, ...);
+          float __enzyme_autodiff_f32(void*, ...); }
+        static double f(const double* q, int64_t n, double s) { $call64 }
+        static float g(const float* q, int64_t n, float s) { $call32 }
+        int main() {
+          double q[5]={1,-2,0.5,3,-4}; float p[5]={1,-2,0.5,3,-4};
+          for(int64_t n : {0,1,5}) {
+            double dq[5]={}; float dp[5]={};
+            double ds=__enzyme_autodiff((void*)f,enzyme_dup,q,dq,enzyme_const,n,1.3);
+            float dt=__enzyme_autodiff_f32((void*)g,enzyme_dup,p,dp,enzyme_const,n,1.3f);
+            std::printf("%lld %.17g %.17g",(long long)n,f(q,n,1.3),ds);
+            for(int i=0;i<5;++i) std::printf(" %.17g",dq[i]);
+            std::printf(" %.9g %.9g",(double)g(p,n,1.3f),(double)dt);
+            for(int i=0;i<5;++i) std::printf(" %.9g",(double)dp[i]);
+            std::puts("");
+          }
+          double dq[5]={};
+          __enzyme_autodiff((void*)f,enzyme_dup,q,dq,enzyme_const,(int64_t)5,enzyme_const,1.3);
+          for(int i=0;i<5;++i) std::printf("%.17g ",dq[i]);
+          std::puts("");
+        }
+        """
+        mktempdir() do dir
+            write(joinpath(dir,"driver.cpp"), source * source32 * driver)
+            run(`$clang -std=c++17 -O2 -S -emit-llvm $(joinpath(dir,"driver.cpp")) -o $(joinpath(dir,"p.ll"))`)
+            run(pipeline(`$opt -load-pass-plugin=$plugin -passes=preserve-nvvm,enzyme -S $(joinpath(dir,"p.ll")) -o $(joinpath(dir,"e.ll"))`;
+                stderr=joinpath(dir,"enzyme.log")))
+            ir=read(joinpath(dir,"e.ll"),String)
+            @test occursin(r"call [^\n]*scalar_square_augment",ir)
+            @test occursin(r"call [^\n]*scalar_square_reverse",ir)
+            run(`$opt -passes=default\<O2\> $(joinpath(dir,"e.ll")) -o $(joinpath(dir,"o.bc"))`)
+            run(`$clang $(joinpath(dir,"o.bc")) -o $(joinpath(dir,"a.out"))`)
+            lines=readlines(`$(joinpath(dir,"a.out"))`)
+            @test length(lines)==4
+            q=[1.0,-2.0,0.5,3.0,-4.0]
+            for (line,n) in zip(lines[1:3],(0,1,5))
+                v=parse.(Float64,split(line))
+                expected=[1.3*sum(abs2,q[1:n]),sum(abs2,q[1:n]),
+                    [i<=n ? 2*1.3*q[i] : 0.0 for i in 1:5]...]
+                @test v[1]==n
+                @test v[2:8] ≈ expected
+                @test v[9:15] ≈ expected rtol=2e-6
+            end
+            @test parse.(Float64,split(lines[4])) ≈ 2*1.3 .* q
+        end
+    end
+end
+end

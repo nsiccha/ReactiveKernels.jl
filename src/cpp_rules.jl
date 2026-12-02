@@ -14,15 +14,16 @@
 # its shadow, and a constant pointer argument gets the primal pointer itself as
 # its shadow, so the reverse accumulates a cotangent only where the shadow is a
 # different address. A floating-point scalar input is passed by pointer to a
-# copy, and the scalar result is written through a pointer. (Floating-point
-# arguments by value hit three static-Enzyme defects in the reverse's returned
-# gradients, Enzyme snag `static-enzyme-c-80a1b07f`; scalar rules wait for it.)
+# copy, and the scalar result is written through a pointer. This is the same
+# shadow accumulation convention for scalar and vector inputs.
 #
 # Lifetimes. Enzyme gives a custom rule no protection for memory its pointer
 # arguments reach, so the augmented forward copies every residual the reverse
 # cut reads (the rule's `stage_residuals`: inputs, the result or intermediates)
 # into one heap tape, which the reverse reads and frees. The reverse takes the
-# result's cotangent from its shadow and zeroes the shadow.
+# result's cotangent from its shadow and zeroes the shadow. Scalar rules retain
+# the partials from their joint value/partials cut; reverse contracts these
+# with the output cotangent, as the native scalar-rule adapter does.
 #
 # Coverage. The result is one Float64 or Float32 scalar; inputs are such scalars,
 # Int64/Int32/Bool scalars, or vectors of Float64/Float32/Int64/Int32. A vector
@@ -52,9 +53,39 @@ _cpp_rule_differentiable(::DerivativeRule{Name,N,Inputs,Primal,Forward,Reverse,S
         PO,FO,RO,SO,LO,Result,D}) where
         {Name,N,Inputs,Primal,Forward,Reverse,Staged,PO,FO,RO,SO,LO,Result,D} = D
 
-function _cpp_derivative_rule_call(ctx,
-        rule::DerivativeRule{Name,N,Inputs,Primal,Forward,Reverse,Staged}, args) where
-        {Name,N,Inputs,Primal,Forward,Reverse,Staged}
+_cpp_rule_name(::Union{ScalarDerivativeRule{Name},DerivativeRule{Name}}) where {Name} = Name
+_cpp_rule_primal_spec(::Union{ScalarDerivativeRule{Name,N,Inputs,Primal},
+        DerivativeRule{Name,N,Inputs,Primal}}) where {Name,N,Inputs,Primal} = Primal
+_cpp_rule_has_reverse(::ScalarDerivativeRule) = true
+_cpp_rule_has_reverse(rule::DerivativeRule) = has_reverse_branch(rule)
+_cpp_rule_mask(rule::DerivativeRule, types) = _cpp_rule_differentiable(rule)
+_cpp_rule_mask(::ScalarDerivativeRule, types) =
+    sum((T in _CPP_RULE_SCALAR ? 1 << (i - 1) : 0) for (i, T) in enumerate(types))
+
+function _cpp_rule_stage(rule::DerivativeRule{Name,N,Inputs,Primal,Forward,Reverse,Staged},
+        mask) where {Name,N,Inputs,Primal,Forward,Reverse,Staged}
+    stage, back, _, _ = Staged[mask]
+    stage_ops, back_ops = rule.staged_ops[mask]
+    (stage, back, stage_ops, back_ops, _stage_return(Staged[mask]))
+end
+
+function _cpp_rule_stage(rule::ScalarDerivativeRule{Name,N,Inputs,Primal,Cuts},
+        mask) where {Name,N,Inputs,Primal,Cuts}
+    stage = Cuts[mask]
+    # The graph supplies every partial. This only generates the scalar chain
+    # rule contraction, using the same cut encoding as authored reverse rules.
+    n = count_ones(mask)
+    partials = ntuple(i -> Symbol(:rk_partial_, i), n)
+    cotangents = ntuple(i -> Symbol(:rk_cotangent_, i), n)
+    seed = :rk_output_cotangent
+    steps = ntuple(i -> (cotangents[i], 1, (partials[i], seed)), n)
+    back = ((partials..., seed), steps, cotangents)
+    (stage, back, rule.cut_ops[mask], (*,), stage[3])
+end
+
+function _cpp_derivative_rule_call(ctx, rule, args)
+    Name, Inputs = _cpp_rule_name(rule), rule_inputs(rule)
+    N = length(Inputs)
     length(args) == N || _cpp_error(ctx, "derivative_rule `", Name, "` takes ", N,
                                     " inputs, got ", length(args))
     values = _CppValue[_cpp_operand(ctx, a) for a in args]
@@ -65,7 +96,7 @@ function _cpp_derivative_rule_call(ctx,
             "Float32, Int64, Int32 or Bool scalars and vectors of Float64, Float32, ",
             "Int64 or Int32")
     end
-    Staged === nothing && _cpp_error(ctx, "derivative_rule `", Name, "` has no reverse ",
+    !_cpp_rule_has_reverse(rule) && _cpp_error(ctx, "derivative_rule `", Name, "` has no reverse ",
         "branch; cpp_source registers the rule's reverse pass with static Enzyme")
     key = (typeof(rule), Tuple(types), _cpp_is_portable(ctx))
     fname, T = get!(() -> _cpp_rule_functions!(ctx, rule, types), ctx.helpers.cache, key)
@@ -92,11 +123,11 @@ end
 
 # The three functions and the registration of one rule at one set of argument
 # types. Returns the primal function's name and the result type.
-function _cpp_rule_functions!(ctx,
-        rule::DerivativeRule{Name,N,Inputs,Primal,Forward,Reverse,Staged}, types) where
-        {Name,N,Inputs,Primal,Forward,Reverse,Staged}
+function _cpp_rule_functions!(ctx, rule, types)
+    Name, Inputs, Primal = _cpp_rule_name(rule), rule_inputs(rule), _cpp_rule_primal_spec(rule)
+    N = length(Inputs)
     portable = _cpp_is_portable(ctx)
-    D = _cpp_rule_differentiable(rule)
+    D = _cpp_rule_mask(rule, types)
     # Prefixed by the exported function's name: several emitted sources may
     # share one translation unit (their runtimes are include-guarded).
     fname = _cpp_name!(ctx, Symbol(ctx.helpers.prefix, :_rule_, Name))
@@ -165,8 +196,7 @@ function _cpp_rule_functions!(ctx,
     definitions = String[definition(
         "RK_CPP_NOINLINE static void $fname($(join(params, ", ")))", primal.lines, "")]
     if D != 0
-        stage_spec, back_spec, frontier, _ = Staged[D]
-        stage_ops, back_ops = getfield(rule, :staged_ops)[D]
+        stage_spec, back_spec, stage_ops, back_ops, names = _cpp_rule_stage(rule, D)
         # Augmented forward: the staged primal cut, the result, and a tape holding
         # every residual the reverse cut reads.
         augment = bound(stage_spec[1])
@@ -182,7 +212,6 @@ function _cpp_rule_functions!(ctx,
                 "std::invalid_argument(\"RK rule $(Name): data-only input $(Inputs[i]) is active\")")
         end
         _cpp_cut_steps!(augment, stage_spec[2], stage_ops)
-        names = _stage_return(Staged[D])
         value = _cpp_operand(augment, augment.locals[first(names)])
         value.T == T || _cpp_error(ctx, "derivative_rule `", Name, "`: the staged primal ",
             "returns ", value.T, " where the primal returns ", T)

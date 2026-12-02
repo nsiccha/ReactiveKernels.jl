@@ -237,24 +237,35 @@ emit(runtime, name) = cpp_source(adapter_model; have = (:q, :w, :s), want = :lp,
             @test occursin("RK rule adapter_wss: data-only input w is active", read(log, String))
         end
         # RK's portable export (an int status, the result through a pointer)
-        # is differentiated in split mode, where a custom rule with a constant
-        # argument aborts libEnzyme 6290f193 (AdjointGenerator.h
-        # `argsInverted[i] == DUP_NONEED`): Enzyme snag static-enzyme-c-80a1b07f,
-        # reproducer benchmark/cpp_export/enzyme_custom_rules/arr_status.cpp.
+        # is differentiated in split mode. There a custom rule with a constant
+        # argument aborted libEnzyme 6290f193 (AdjointGenerator.h
+        # `argsInverted[i] == DUP_NONEED`); libEnzyme 1150858c accepts it
+        # (Enzyme snag static-enzyme-c-80a1b07f, reproducer
+        # benchmark/cpp_export/enzyme_custom_rules/arr_status.cpp).
         portable_driver = """
+        #include <cstdio>
         extern "C" { extern int enzyme_dup, enzyme_const; void __enzyme_autodiff(void*, ...); }
         static double f(const double* q, int64_t n, const double* w, double s) { double out = 0; int st = rule_por(q, n, w, n, s, &out); return st ? 1e300 : out; }
         int main() {
           double q[3] = {$(join(Q, ", "))}, w[3] = {$(join(W, ", "))}, dq[3] = {0, 0, 0};
           __enzyme_autodiff((void*)f, enzyme_dup, q, dq, enzyme_const, (int64_t)3, enzyme_const, w, enzyme_const, $S);
+          std::printf("%.17g %.17g %.17g\\n", dq[0], dq[1], dq[2]);
         }
         """
         mktempdir() do dir
             write(joinpath(dir, "driver.cpp"), sources[2] * "\n" * portable_driver)
             run(`$clang -std=c++17 -O2 -S -emit-llvm $(joinpath(dir, "driver.cpp")) -o $(joinpath(dir, "p.ll"))`)
             step = pipeline(`$opt -load-pass-plugin=$plugin -passes=preserve-nvvm,enzyme -S $(joinpath(dir, "p.ll")) -o $(joinpath(dir, "e.ll"))`;
-                            stderr = devnull)
-            @test_broken success(step)
+                            stderr = joinpath(dir, "enzyme.log"))
+            ok = success(step)
+            @test ok
+            if ok
+                @test occursin(r"call [^\n]*rk_rule_por_rule_adapter_wss_reverse",
+                               read(joinpath(dir, "e.ll"), String))
+                run(`$opt -passes=default\<O2\> $(joinpath(dir, "e.ll")) -o $(joinpath(dir, "o.bc"))`)
+                run(`$clang $(joinpath(dir, "o.bc")) -o $(joinpath(dir, "a.out"))`)
+                @test parse.(Float64, split(readchomp(`$(joinpath(dir, "a.out"))`))) ≈ expected[1:3]
+            end
         end
     end
 end
