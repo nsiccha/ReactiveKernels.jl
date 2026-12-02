@@ -31,6 +31,11 @@ end
     eachcol(b[1:K, 1:n]) .~ MvNormalCholesky(zeros(K), L)
     return b
 end
+# Per-slice arguments broadcast as for a declared array: row `r` has mean `M[r, :]`.
+@rkppl _csl_row_means(n, K, M, L) = begin
+    eachrow(b[1:n, 1:K]) .~ MvNormalCholesky.(eachrow(M), Ref(L))
+    return b
+end
 @rkppl _csl_vector(K, S) = begin
     c[1:K] ~ MvNormal(zeros(K), S)
     return c
@@ -166,6 +171,24 @@ end
     @test coordinate_names(built.layout) == Symbol.(["v.c.1.1", "v.c.1.2", "v.c.2.1", "v.c.2.2"])
     @test _csl_value(built, bound, w) ≈ logpdf(MvNormal(zeros(2), Symmetric(S)), w[1:2]) +
         logpdf(MvNormal(zeros(2), Symmetric(S)), w[3:4]) rtol = 1e-14
+
+    # Per-slice arguments: each row's own mean, through a submodel and in the cell.
+    M = [[0.5 -0.2; 0.1 0.3], [1.0 0.0; -0.4 0.2; 0.3 0.7]]
+    means = (; n = [2, 3], L = _CSL_L, M)
+    means_oracle = w -> sum(sum(logpdf(MvNormal(M[c][r, :], Symmetric(S)), collect(B[r, :]))
+        for r in axes(B, 1)) for (c, B) in enumerate(_csl_blocks(w, means.n, 2)))
+    for ast in (quote
+            @plate for i in eachindex(n)
+                v[i] ~ _csl_row_means(n[i], 2, M[i], L)
+            end
+        end, quote
+            @plate for i in eachindex(n)
+                eachrow(v[i][1:n[i], 1:2]) .~ MvNormalCholesky.(eachrow(M[i]), Ref(L))
+            end
+        end)
+        bound, built = _csl_build(RKPPLModel(ast, @__MODULE__), means)
+        @test _csl_value(built, bound, u) ≈ means_oracle(u) rtol = 1e-14
+    end
 
     # A later dotted latent of the cell reads the rows' shape at the index.
     shaped = RKPPLModel(quote
