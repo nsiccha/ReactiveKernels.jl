@@ -16,6 +16,27 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.479
+
+`jax_source` with `plate_layout = :padded` sums an observation plate over
+per-subject rows as one map over the observed entries
+(`_rk_padded_row_sums`), or one map per data branch pattern
+(`_rk_ragged_lane_sum`), again in three cases that ran it as a map over every
+subject's padded row instead since 0.1.443:
+
+- a law call's authored-argument checks (`StudentT.(nu, loc, s)`). A static
+  check (one decided while JAX traces, such as an argument's dtype) raises the
+  same error in every row that reaches it, so it no longer keeps a plate in
+  subject order; a check on the values still does;
+- a scalar parameter in a dotted cell (`nu`), which ReactiveKernelsPPL passes
+  as one value per row: each entry reads its row's;
+- a plate over another column's indices (`for i in eachindex(Vc)`) that reads
+  a ragged data column at them (`pk_lloq[i]`). `prepare_data` now gathers
+  those rows, as `x[i]` does, where the functions gathered them before, so a
+  censored term's branches are decided from data again.
+
+The emitted values and gradients are unchanged.
+
 ## 0.1.478
 
 The stable rewrites read a logarithm through a product with a literal one:
