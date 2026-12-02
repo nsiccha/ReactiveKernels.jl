@@ -12,6 +12,7 @@ LinearAlgebra = "37e2e46d-f89d-539d-b4ee-838fcccc9c8e"
 LogDensityProblems = "6fdf6af0-433a-55f7-b3ed-c6c6e0b8df7c"
 Markdown = "d6f4376e-aef5-505a-96c1-9c027394607a"
 MutatingFunctions = "8a4c2d94-4b3b-4f9e-be63-a3c0cd816e3a"
+NodeJS = "2bd173c7-0d6d-553b-b6af-13a54713934c"
 OutputSignatures = "86cfaae4-1704-4c69-ba62-d919d81ae5f8"
 Random = "9a3f8284-a2c9-5f02-9a11-845980a1fd5c"
 ReactiveKernels = "78e9f072-d36b-4c73-b7a3-751b0eb26cf9"
@@ -29,7 +30,8 @@ WrenDists = "2ad4af40-d7c9-42b2-92b0-e09d37d1e75a"
 [compat]
 AlgebraOfVega = "0.2.29"
 Documenter = "1"
-DocumenterVitepress = "0.3.9"
+DocumenterVitepress = "0.3.11"
+NodeJS = "2.0.1"
 LogDensityProblems = "2"
 ReactiveKernelsPPL = "0.1.288"
 WarmupHMC = "0.2.21, 0.3"
@@ -38,6 +40,14 @@ WrenDists = "0.1"
 
 [sources.ReactiveKernels]
 path = ".."
+
+[sources.DocumenterVitepress]
+url = "https://github.com/nsiccha/DocumenterVitepress.jl.git"
+rev = "2a150d0fa05e8803431791c6d21354ee031a839c"
+
+[sources.NodeJS]
+url = "https://github.com/nsiccha/NodeJS.jl.git"
+rev = "4a4e114422587ae10bd301c019ed59cdb446397c"
 
 [sources.ReactiveKernelsDistributionKernels]
 path = "../packages/ReactiveKernelsDistributionKernels"
