@@ -5301,8 +5301,14 @@ function _expand_plates(args, data::Set{Symbol};
             arg = _base_number_literals(arg, mod, value_names)
             arg = _check_cell_distributions(arg)
             arg = _scope_sized_cell_latents(arg, taken, plate_data)
+            slices, arg, slicesites, slicepriors, slicesums =
+                _expand_cell_slice_latents(arg, taken, plate_data)
+            merge!(cell_latents, slicesites)
             joint, arg, geometries, jointpriors, jointsums = _expand_cell_joint_latents(
                 arg, taken, plate_data, mod, value_names)
+            joint = vcat(slices, joint)
+            append!(jointpriors, slicepriors)
+            append!(jointsums, slicesums)
             merge!(cell_geometries, geometries)
             latents, arg, sites = _expand_cell_array_latents(arg, taken,
                 _CellLatentScope(plate_data, definitions, _scalar_parameter_names(args),
@@ -9294,6 +9300,17 @@ _is_dotted_obj(st::Expr) =
     (_is_sample(st) || _is_broadcast_sample(st)) &&
         st.args[3] isa Expr && st.args[3].head === :.
 
+# A per-cell body's multivariate slice declaration over a local with `1:n`
+# axes: `eachrow(b[1:n, 1:K]) .~ D(…)`, `eachcol(b[1:K, 1:n]) .~ D(…)` or
+# `b[1:K] ~ D(…)`. Substitution gives `b` the cell's indexed binding, and the
+# cell lowers it as one array per index (`_expand_cell_slice_latents`).
+function _cell_slice_body_statement(st)
+    sized = _cell_sized_declaration(st)
+    sized isa Expr && sized.args[1] isa Symbol || return false
+    lhs = _stmt_lhs(st)
+    return Meta.isexpr(lhs, :call, 2) || _is_sample(st)
+end
+
 # Inline one per-cell submodel call `col[i] ~ sm(callargs…)` into a sequence of
 # `i`-indexed cell statements. The submodel's own `~`/`=` names are namespaced
 # under `col` with private identifiers indexed per cell; positional args bind to
@@ -9331,13 +9348,17 @@ function _expand_cell_submodel(colref::Expr, callexpr::Expr, ivar::Symbol,
         (st isa Expr && (_is_cell_scan_block(st) || _plate_loop(st) !== nothing ||
             (_is_broadcast_sample(st) && _cell_sized_lhs(_stmt_lhs(st)) &&
                 _stmt_lhs(st).args[1] isa Symbol && _is_cell_latent_object(st.args[3])) ||
+            _cell_slice_body_statement(st) ||
             (_is_sample(st) || _is_broadcast_sample(st) ||
                 (st.head === :(=) && length(st.args) == 2)) &&
             _stmt_lhs(st) isa Symbol)) || _sfail(
             "submodel `$(sm.name)` is called per cell (`$col[$ivar] ~ " *
             "$(sm.name)(...)`), so its body holds what a cell holds: `~`/`=` " *
             "statements over bare names, elementwise priors with `1:n` axes, " *
-            "and `@scan` or `@plate` blocks; unsupported statement: `$(repr(st))`")
+            "multivariate slices of a local with `1:n` axes " *
+            "(`eachrow(b[1:n, 1:K]) .~ MvNormalCholesky(mu, F)`, `b[1:K] ~ " *
+            "MvNormal(mu, Sigma)`), and `@scan` or `@plate` blocks; " *
+            "unsupported statement: `$(repr(st))`")
     end
     scans = filter(_is_cell_scan_block, stmts)
     plate_scoped = Set{Symbol}()

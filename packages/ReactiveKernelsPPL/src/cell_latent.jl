@@ -129,15 +129,191 @@ function _scope_sized_cell_latents(st, taken, data)
     ivar isa Symbol || return st
     body = loop.args[2]
     for c in loop.args[2].args
-        c isa Expr && _is_broadcast_sample(c) &&
-            _cell_sized_lhs(c.args[2]) && c.args[2].args[1] isa Symbol &&
-            !_symbol_in(c.args[2].args[1], data) || continue
-        name = c.args[2].args[1]
+        sized = _cell_sized_declaration(c)
+        sized isa Expr && sized.args[1] isa Symbol &&
+            !_symbol_in(sized.args[1], data) || continue
+        name = sized.args[1]
         cellname = _cell_scan_fresh!(taken, Symbol(:_rkppl_cell_, name))
         body = _hsubst(body, Dict(name => Expr(:ref, cellname, ivar)))
     end
     return Expr(st.head, st.args[1:2]...,
         Expr(:for, loop.args[1], body))
+end
+
+# The sized array a cell statement declares: `w[1:n] .~ D.(…)`, and the
+# multivariate slice declarations `eachrow(B[1:n, 1:K]) .~ D(…)`,
+# `eachcol(B[1:K, 1:n]) .~ D(…)` and `b[1:K] ~ D(…)` (below). `nothing` for
+# any other statement.
+function _cell_sized_declaration(c)
+    c isa Expr || return nothing
+    if _is_broadcast_sample(c)
+        lhs = c.args[2]
+        if Meta.isexpr(lhs, :call, 2) && _symbol_in(lhs.args[1], (:eachrow, :eachcol))
+            lhs = lhs.args[2]
+            Meta.isexpr(lhs, :ref, 3) || return nothing
+        end
+        return _cell_sized_lhs(lhs) ? lhs : nothing
+    end
+    _is_sample(c) && _mv_head(c.args[3]) !== nothing || return nothing
+    lhs = c.args[2]
+    return Meta.isexpr(lhs, :ref, 2) && _cell_sized_lhs(lhs) ? lhs : nothing
+end
+
+# --- Multivariate slices per index ----------------------------------------
+#
+# A cell draws a multivariate law per slice of an array it owns, as a model
+# states it for a declared array (§3): `eachrow(v[i][1:n, 1:K]) .~
+# MvNormalCholesky(mu, F)` draws each of the n rows of `v[i]`,
+# `eachcol(v[i][1:K, 1:n]) .~ D(…)` each column and `v[i][1:K] ~ D(…)` the
+# one vector. A per-cell submodel's `eachrow(b[1:n, 1:K]) .~ D(…)` reaches
+# the cell in this form, and so does a cell's own local `eachrow(b[1:n,
+# 1:K])` (`_scope_sized_cell_latents`). The arguments are that index's
+# values (a cell local, another draw of the same cell), so each index has its
+# own law. The extents come from data at each index. The coordinates of every
+# index are one flat array parameter in plate order, as for a dotted cell
+# latent; the normal and Student-t laws have real support, so the
+# coordinates are the values. Each cell reads its block in place and adds
+# the slice array's density there (`mv_slices.jl`, the density of the same
+# declaration at model level) to the prior, so the iteration over indices
+# stays in the retained plate and the slices of one index stay in the
+# vectorized density.
+
+# `(; cell, axes, slices, rhs)` of a cell's multivariate slice declaration
+# over a cell value `cell = v[i]`, or `nothing`.
+function _cell_slice_declaration(c, ivar::Symbol, data::Set{Symbol})
+    c isa Expr || return nothing
+    if _is_broadcast_sample(c)
+        lhs = c.args[2]
+        Meta.isexpr(lhs, :call, 2) && _symbol_in(lhs.args[1], (:eachrow, :eachcol)) &&
+            Meta.isexpr(lhs.args[2], :ref, 3) || return nothing
+        slices = _symbol_in(lhs.args[1], (:eachrow,)) ? :rows : :cols
+        array = lhs.args[2]
+    elseif _is_sample(c) && _mv_head(c.args[3]) !== nothing
+        array = c.args[2]
+        Meta.isexpr(array, :ref, 2) || return nothing
+        slices = :vector
+    else
+        return nothing
+    end
+    cell = array.args[1]
+    Meta.isexpr(cell, :ref, 2) && cell.args[1] isa Symbol && cell.args[2] === ivar &&
+        !_symbol_in(cell.args[1], data) || return nothing
+    return (; cell, axes = array.args[2:end], slices, rhs = c.args[3])
+end
+
+# The density call of one index's slices: the declared array's slice
+# density (`_slice_prior_call!`) over the cell's value and that index's
+# arguments.
+function _cell_slice_density(what, slices::Symbol, rhs, value)
+    if slices !== :vector && _is_ref_call(rhs) && Meta.isexpr(rhs.args[2], :call) &&
+            _mv_head(rhs.args[2]) !== nothing
+        rhs = rhs.args[2]
+    end
+    head = _mv_head(rhs)
+    head === nothing && _sfail("$what: each slice is a vector, drawn by a " *
+        "multivariate distribution — `MvNormalCholesky(mu, F)`, `MvNormal(mu, " *
+        "Sigma)`, `MvTDistCholesky(nu, mu, F)` or `MvTDist(nu, mu, Sigma)` — " *
+        "got $(repr(rhs))")
+    _symbol_in(head, (:MvNormal, :MvNormalCholesky, :MvTDist, :MvTDistCholesky)) ||
+        _sfail("$what: `$head` slices of an array per index are not built yet; " *
+            "a cell draws `MvNormalCholesky`, `MvNormal`, `MvTDistCholesky` or " *
+            "`MvTDist` slices")
+    dotted = rhs.head === :.
+    dotted && !Meta.isexpr(rhs.args[2], :tuple) &&
+        _sfail("$what: malformed broadcast $(repr(rhs))")
+    raw = dotted ? rhs.args[2].args : _plain_args(rhs, "`$head`")
+    args = Any[_slice_prior_arg(what, head, a, dotted) for a in raw]
+    ref(f) = GlobalRef(@__MODULE__, f)
+    orientation(o::Symbol) = Expr(:call, ref(o === :rows ? :_SliceRows :
+        o === :cols ? :_SliceCols : :_SliceWhole))
+    arguments = Any[]
+    for a in values(_mv_slice_args(Val(head), what, args))
+        if _is_slice_iterator(a)
+            push!(arguments, Expr(:call, ref(:_PerSlice),
+                orientation(_symbol_in(a.args[1], (:eachrow,)) ? :rows : :cols),
+                _slice_value_expr(a.args[2])))
+        else
+            push!(arguments, a isa Real ? Float64(a) : _slice_value_expr(a))
+        end
+    end
+    return Expr(:call, ref(_slice_density(Val(_MV_SLICE_STEMS[head]))),
+        orientation(slices), value, arguments...)
+end
+
+# Rewrite one plate's multivariate slice declarations. Returns the
+# model-level statements before the plate, the plate, the packed array of
+# each declaration, the cells' prior sums and the statements after the plate
+# that sum the cells.
+function _expand_cell_slice_latents(st, taken, data::Set{Symbol})
+    sites = Dict{Symbol,Tuple{Symbol,Symbol}}()
+    loop = st.args[3]
+    (Meta.isexpr(loop, :for) && Meta.isexpr(loop.args[1], :(=), 2) &&
+        Meta.isexpr(loop.args[2], :block)) || return Any[], st, sites, Symbol[], Any[]
+    ivar, domain = loop.args[1].args
+    ivar isa Symbol || return Any[], st, sites, Symbol[], Any[]
+    any(c -> _cell_slice_declaration(c, ivar, data) !== nothing, loop.args[2].args) ||
+        return Any[], st, sites, Symbol[], Any[]
+    fresh(base) = _cell_scan_fresh!(taken, base)
+    ref(f) = GlobalRef(@__MODULE__, f)
+    iterator = deepcopy(domain)
+    if Meta.isexpr(iterator, :call) && _symbol_in(iterator.args[1], (:eachindex, :axes))
+        iterator.args[1] = GlobalRef(Base, iterator.args[1])
+    end
+    indices = Expr(:call, GlobalRef(Base, :collect), iterator)
+    position = Expr(:call, ref(:_ppl_cell_scan_position), iterator, ivar)
+    locals = Pair{Symbol,Any}[]
+    column(rhs) = _plate_column_call(ivar, _needed_cell_locals(locals, rhs), rhs,
+        nothing; indices)
+    prelude, cells, priors, post = Any[], Any[], Symbol[], Any[]
+    for c in loop.args[2].args
+        Meta.isexpr(c, :(=), 2) && c.args[1] isa Symbol && push!(locals, c.args[1] => c.args[2])
+        decl = _cell_slice_declaration(c, ivar, data)
+        decl === nothing && (push!(cells, c); continue)
+        name = decl.cell.args[1]
+        what = "cell latent `$(repr(c.args[2]))`"
+        Meta.isexpr(domain, :call) && domain.args[1] === :levels && _sfail("$what: " *
+            "multivariate slices of an array per index over `levels(…)` are not " *
+            "built yet; iterate `eachindex`, `axes` or a range")
+        all(_is_literal_range, decl.axes) || _sfail("$what: the array an index " *
+            "owns is declared with `1:n` axes whose extents come from data " *
+            "(`eachrow($name[$ivar][1:n, 1:K]) .~ MvNormalCholesky(mu, F)`), " *
+            "got $(join(map(repr, decl.axes), ", "))")
+        prefix = Symbol(:_rkppl_latent_, name)
+        site, dims = fresh(prefix), fresh(Symbol(prefix, :_dims))
+        offsets, count = fresh(Symbol(prefix, :_offsets)), fresh(Symbol(prefix, :_size))
+        blocks, dimscells = fresh(Symbol(prefix, :_blocks)), fresh(Symbol(prefix, :_shapes))
+        pos, block = fresh(Symbol(prefix, :_cell)), fresh(Symbol(prefix, :_block))
+        prior = fresh(Symbol(prefix, :_prior))
+        Symbol(prior, :_cells) in taken && _sfail("$what: internal name " *
+            "`$(Symbol(prior, :_cells))` is already used by the model")
+        push!(taken, Symbol(prior, :_cells))
+        density = _cell_slice_density(what, decl.slices, decl.rhs, decl.cell)
+        celldims = Expr(:tuple, (Expr(:call, ref(:_ppl_cell_extent),
+            _array_axis(name, axis, data)) for axis in decl.axes)...)
+        push!(prelude, Expr(:(=), dimscells, column(celldims)))
+        push!(prelude, Expr(:(=), dims, Expr(:call, ref(:_ppl_cell_latent_shapes),
+            QuoteNode(name), dimscells, length(decl.axes))))
+        push!(prelude, Expr(:(=), offsets,
+            Expr(:call, ref(:_ppl_cell_latent_offsets), dims)))
+        push!(prelude, Expr(:(=), blocks, Expr(:call, ref(:_ppl_cell_blocks), offsets)))
+        push!(prelude, Expr(:(=), count, Expr(:call, ref(:_ppl_cell_latent_size), offsets)))
+        push!(prelude, Expr(:call, :.~, Expr(:ref, site, Expr(:call, :(:), 1, count)),
+            :(Flat.())))
+        push!(cells, Expr(:(=), pos, position))
+        push!(locals, pos => position)
+        # The block as a view in a statement of its own, as for a dotted cell
+        # latent: the cell's footprint is this index's block.
+        push!(cells, Expr(:(=), block,
+            Expr(:call, GlobalRef(Base, :view), site, :($blocks[$pos]))))
+        push!(cells, Expr(:(=), decl.cell,
+            Expr(:call, ref(:_ppl_cell_latent_block), block, :($dims[$pos]))))
+        push!(cells, Expr(:(=), Expr(:ref, Symbol(prior, :_cells), ivar), density))
+        push!(priors, prior)
+        push!(post, :($prior = sum($(Symbol(prior, :_cells)))))
+        sites[site] = (name, dims)
+    end
+    return prelude, Expr(st.head, st.args[1:2]...,
+        Expr(:for, loop.args[1], Expr(:block, cells...))), sites, priors, post
 end
 
 function _is_cell_array_latent(c, ivar::Symbol, data::Set{Symbol})
@@ -402,6 +578,12 @@ function _expand_cell_array_latents(st, taken, scope::_CellLatentScope)
             # A joint latent's value has its geometry's shape at the index.
             _, _, shape, pos = filter(a -> !Meta.isexpr(a, :parameters), c.args[2].args[2:end])
             cx.arrays[c.args[1].args[1]] = (shape.args[1], pos)
+        elseif _is_cell_latent_block(c) && Meta.isexpr(c.args[1], :ref, 2) &&
+                c.args[1].args[2] === ivar && Meta.isexpr(c.args[2].args[3], :ref, 2)
+            # An array of multivariate slices (`_expand_cell_slice_latents`)
+            # has its declared dimensions at the index.
+            shape = c.args[2].args[3]
+            cx.arrays[c.args[1].args[1]] = (shape.args[1], shape.args[2])
         elseif Meta.isexpr(c, :(=), 2) && Meta.isexpr(c.args[1], :ref, 2) &&
                 c.args[1].args[2] === ivar && c.args[1].args[1] isa Symbol &&
                 !_is_cell_latent_block(c)
