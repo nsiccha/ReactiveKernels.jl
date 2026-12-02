@@ -503,10 +503,13 @@ unchanged.
 
 Statement splice: `override` is one `~` / `.~` / `name = ...` statement, a
 top-level `@plate` / `@scan` block, or a `quote ... end` block of them. An
-override whose LHS names a base top-level statement replaces it in place; a
+override whose LHS names a base declaration replaces it; a
 statement whose LHS names no base statement appends (completing or extending
-the base), bare or sized alike (`z[1:N] .~ Normal.(0, 1)`). A `@plate` /
-`@scan` block always appends. A submodel use-site is a statement, so merge rewrites which
+the base), bare or sized alike (`z[1:N] .~ Normal.(0, 1)`). Indexed outputs
+inside `@plate` match their complete declarations too: replacing `c` removes
+its former law while preserving other statements in that plate. A replacement
+plate can define that same output deterministically. `@scan` blocks append.
+A submodel use-site is a statement, so merge rewrites which
 shared block a program calls (`y ~ stream_a(...)` to `y ~ stream_b(...)`)
 without forking the shared def. Multi-part calls fold left, so fix-vs-splice
 conflicts resolve to the LATER part (write the fix last).
@@ -546,16 +549,18 @@ Partial array writes, duplicate matches, and unknown pins fail explicitly;
 an indexed assignment (`c[1] = 2`) writes an element and never declares one.
 Joint responses match their complete rows of outcome columns; pins must
 supply every member. Members cannot be rewritten separately;
-`@plate` / `@scan` cells are invisible to the top-level matcher, so an
-appended block or statement that binds a name the other already binds fails
-at lowering through the single-assignment gate, as in a hand-written model.
+Plate cell locals remain lexical bindings. Duplicate complete declarations
+fail the same single-assignment check as a hand-written model.
 """
 function Base.merge(m::RKPPLModel, override::Expr)
     out = Any[a for a in m.ast.args]
     rewrites = copy(m.rewrites)
     fixed = copy(m.fixed)
     for raw in _merge_override_stmts(override)
-        # A top-level block binds its own names; lowering owns its gates.
+        if _plate_loop(raw) !== nothing
+            _merge_plate_override!(out, raw, fixed)
+            continue
+        end
         _is_block_macro(raw) && (push!(out, raw); continue)
         idx, dups, blocked = _merge_base_index(out)
         st = _merge_unwrap_override(raw)
@@ -583,6 +588,25 @@ function Base.merge(m::RKPPLModel, override::Expr)
                               "base-model statements of the same kind")
         nm in blocked && _sfail("merge override `$lhs` names one member of a joint " *
                                  "statement; replace its complete left-hand side")
+        if !isempty(_merge_plate_declarations(out, nm))
+            matches = _merge_complete_declarations(out, nm)
+            remove = _is_remove_factor(st)
+            remove && length(matches) != 2 && _sfail(
+                "merge `@remove_factor $lhs` must name an existing density " *
+                "factor on a defined value")
+            match = _merge_declaration_for(matches, !remove && st.head === :(=))
+            _merge_check_lhs(_merge_array_lhs(lhs), match.lhs)
+            if match.position == 0
+                out = _merge_remove_declarations(out, Set((nm,)); definition=match.definition)
+                remove || push!(out, raw)
+            elseif remove
+                deleteat!(out, match.position)
+            else
+                out[match.position] = raw
+            end
+            remove || delete!(fixed, nm)
+            continue
+        end
         if _is_remove_factor(st)
             match = get(idx, nm, _MergeStatements(0, 0))
             match.definition != 0 && match.probability != 0 || _sfail(
@@ -616,6 +640,117 @@ function Base.merge(m::RKPPLModel, override::Expr)
         copy(m.marginalized), copy(m.chains), copy(m.marginal_values))
 end
 
+# Indexed plate outputs are whole declarations. Project their loop indices
+# onto the authored domains before comparing them with a replacement's axes.
+# Bare cell locals are lexical bindings, not independently replaceable outputs.
+_merge_array_lhs(lhs) = Meta.isexpr(lhs, :call, 2) &&
+    _symbol_in(first(lhs.args), (:eachrow, :eachcol)) ? lhs.args[2] : lhs
+
+function _merge_plate_declarations(args, name = nothing, domains = Pair{Symbol,Any}[])
+    found = Any[]
+    for raw in args
+        loop = _plate_loop(raw)
+        if loop !== nothing
+            spec, body = loop.args
+            Meta.isexpr(spec, :(=), 2) && spec.args[1] isa Symbol || continue
+            append!(found, _merge_plate_declarations(body.args, name,
+                [domains; spec.args[1] => spec.args[2]]))
+            continue
+        end
+        isempty(domains) && continue
+        raw isa Expr && !_is_block_macro(raw) || continue
+        st = _unwrap_trivia(raw)
+        (_is_sample(st) || _is_broadcast_sample(st) || Meta.isexpr(st, :(=), 2)) || continue
+        lhs = _merge_array_lhs(_stmt_lhs(st))
+        Meta.isexpr(lhs, :ref) && lhs.args[1] isa Symbol || continue
+        name === nothing || lhs.args[1] === name || continue
+        # A loop index selects the entries this statement defines. Literal
+        # element writes are not promoted to whole-array declarations.
+        all(p -> any(isequal(first(p)), lhs.args[2:end]), domains) || continue
+        axes = Any[get(Dict(domains), a, a) for a in lhs.args[2:end]]
+        push!(found, (; lhs=Expr(:ref, lhs.args[1], axes...),
+            definition=st.head === :(=), position=0))
+    end
+    return found
+end
+
+function _merge_complete_declarations(args, name)
+    found = _merge_plate_declarations(args, name)
+    idx, dups, blocked = _merge_base_index(args)
+    name in blocked && _sfail("merge override names one member of a joint statement; " *
+        "replace its complete left-hand side")
+    if haskey(idx, name)
+        match = idx[name]
+        for (definition, position) in ((true, match.definition), (false, match.probability))
+            position == 0 && continue
+            lhs = _merge_array_lhs(_stmt_lhs(_merge_unwrap_override(args[position])))
+            push!(found, (; lhs, definition, position))
+        end
+    end
+    name ∉ dups && all(role -> count(m -> m.definition == role, found) <= 1,
+        (false, true)) || _sfail("merge override `$name` matches multiple " *
+            "base-model statements of the same kind")
+    found
+end
+
+function _merge_declaration_for(matches, definition)
+    same = findfirst(m -> m.definition == definition, matches)
+    same === nothing ? only(matches) : matches[same]
+end
+
+function _merge_remove_declarations(args, names; inplate = false, definition = nothing)
+    out = Any[]
+    for raw in args
+        loop = _plate_loop(raw)
+        if loop !== nothing
+            body = _merge_remove_declarations(loop.args[2].args, names;
+                inplate = true, definition)
+            any(a -> !(a isa LineNumberNode), body) || continue
+            push!(out, Expr(:macrocall, raw.args[1:end-1]...,
+                Expr(:for, loop.args[1], Expr(:block, body...))))
+            continue
+        end
+        if raw isa Expr && !_is_block_macro(raw)
+            st = _unwrap_trivia(raw)
+            if _is_sample(st) || _is_broadcast_sample(st) || Meta.isexpr(st, :(=), 2)
+                lhs = _merge_array_lhs(_stmt_lhs(st))
+                if (!inplate || Meta.isexpr(lhs, :ref)) && _merge_stem(lhs) in names &&
+                        (definition === nothing || (st.head === :(=)) == definition)
+                    continue
+                end
+            end
+        end
+        push!(out, raw)
+    end
+    return out
+end
+
+function _merge_plate_override!(out, raw, fixed)
+    declarations = _merge_plate_declarations(Any[raw])
+    names = [_merge_stem(d.lhs) for d in declarations]
+    roles = [(name, d.definition) for (name, d) in zip(names, declarations)]
+    length(unique(roles)) == length(roles) ||
+        _sfail("merge plate override repeats an output statement of the same kind")
+    for d in declarations
+        lhs = d.lhs
+        nm = _merge_stem(lhs)
+        matches = _merge_complete_declarations(out, nm)
+        isempty(matches) && continue
+        match = _merge_declaration_for(matches, d.definition)
+        _merge_check_lhs(lhs, match.lhs)
+        if match.position == 0
+            kept = _merge_remove_declarations(out, Set((nm,)); definition=match.definition)
+            empty!(out)
+            append!(out, kept)
+        else
+            deleteat!(out, match.position)
+        end
+    end
+    push!(out, raw)
+    foreach(nm -> delete!(fixed, nm), names)
+    return out
+end
+
 Base.merge(m::RKPPLModel, fix::NamedTuple) = _merge_fixes(m, fix)
 
 # An author's dotted key names a scoped declaration (`var"z.w.tau"`) and waits
@@ -629,6 +764,7 @@ function _merge_fixes(m::RKPPLModel, fix::NamedTuple; scoped_keys::Bool = true,
     new_fixed = copy(m.fixed)
     observations = copy(m.conditioned)
     drop = Set{Int}()
+    plate_drop = Set{Symbol}()
     for (nm, val) in pairs(fix)
         delete!(observations, nm)
         if scoped_keys && occursin('.', String(nm))
@@ -651,7 +787,9 @@ function _merge_fixes(m::RKPPLModel, fix::NamedTuple; scoped_keys::Bool = true,
             new_fixed[nm] = _check_col(nm, val)
             continue
         end
-        (haskey(idx, nm) || haskey(new_fixed, nm)) || _sfail("merge fix `$nm` matches no base-model " *
+        plate_matches = _merge_plate_declarations(out, nm)
+        isempty(plate_matches) || _merge_complete_declarations(out, nm)
+        (haskey(idx, nm) || haskey(new_fixed, nm) || !isempty(plate_matches)) || _sfail("merge fix `$nm` matches no base-model " *
                                   "statement (a fixed name must name a " *
                                   "`~` / `.~` / `=` statement to remove)")
         val isa _SuppliedColumn || _sfail("merge fix `$nm` must be a " *
@@ -661,9 +799,11 @@ function _merge_fixes(m::RKPPLModel, fix::NamedTuple; scoped_keys::Bool = true,
             match.definition != 0 && push!(drop, match.definition)
             match.probability != 0 && push!(drop, match.probability)
         end
+        isempty(plate_matches) || push!(plate_drop, nm)
         new_fixed[nm] = val
     end
     kept = Any[a for (i, a) in enumerate(out) if i ∉ drop]
+    isempty(plate_drop) || (kept = _merge_remove_declarations(kept, plate_drop))
     return RKPPLModel(Expr(:block, kept...), m.mod, new_fixed, copy(m.rewrites), observations,
         copy(m.documentation), copy(m.marginalized), copy(m.chains), copy(m.marginal_values), builds)
 end
@@ -1624,7 +1764,6 @@ function _plan_rkppl(ast, nested_broadcasts::Set{Symbol}, input_data::Set{Symbol
     # undotted `~` (`_partition_statements`): observations, never parameters.
     whole_observed = Set{Symbol}(s.lhs for s in sample if !s.broadcast &&
         s.dims === nothing && any(p -> first(p) === s.lhs, det))
-    sample, det = _rewrite_plate_rows(sample, det)
     # Latent plates over values read their cell count as bound data.
     extents = Set{Symbol}(_plate_extent_input(nm) for (nm, rhs, _, _) in plate_specs
         if _mentions_symbol(rhs, _plate_extent_input(nm)))
@@ -5963,10 +6102,12 @@ end
 # An authored row output states that the cell holds an array even when
 # its value comes from an opaque Julia callable. Whole-axis and crossed
 # reads also require the retained RK cell rather than scalar broadcasting.
-_plate_has_array_cells(cells) = any(c -> c isa Expr && c.head === :(=) &&
-    length(c.args) == 2 &&
-    ((Meta.isexpr(c.args[1], :ref) && length(c.args[1].args) > 2) ||
-     _has_colon_index(c.args[2]) || _has_crossed_cell_index(c.args[2])), cells)
+_plate_has_array_cells(cells) = any(c -> c isa Expr &&
+    ((_is_sample(c) && _mv_head(c.args[3]) !== nothing &&
+      Meta.isexpr(c.args[2], :ref, 3)) ||
+     (c.head === :(=) && length(c.args) == 2 &&
+      ((Meta.isexpr(c.args[1], :ref) && length(c.args[1].args) > 2) ||
+       _has_colon_index(c.args[2]) || _has_crossed_cell_index(c.args[2])))), cells)
 _has_colon_index(ex) = ex isa Expr && ((ex.head === :ref &&
     any(a -> a === :(:), ex.args[2:end])) || any(_has_colon_index, ex.args))
 _has_crossed_cell_index(ex) = ex isa Expr &&
@@ -6014,24 +6155,22 @@ function _desugar_array_plate(cells, ivar::Symbol, rkind, line, data,
             _cell_value!(out, values, col, locals, rhs; output = true)
         elseif lc isa Expr && lc.head === :ref && length(lc.args) == 3 &&
                 lc.args[1] isa Symbol && lc.args[2] === ivar
-            # A row per index (`b[i, 1:K] = row`): one plate column per
-            # component, read back as the columns of `b` (`b[:, k]`).
+            # One vector per cell, assembled along runtime axes. Keeping
+            # the row intact also lets a partition select its producer cell.
             col = lc.args[1]
             _symbol_in(col, data) && _sfail("cell assignment `$(repr(lc)) = ...` " *
                 "redefines bound data")
-            K = _literal_range_len(lc.args[3])
-            K === nothing && _sfail("cell `$(repr(c))`: a row per index " *
-                "states its length, `$col[$ivar, 1:K] = ...` with a literal K")
+            width_axis = lc.args[3]
+            Meta.isexpr(width_axis, :call, 3) && width_axis.args[1] === :(:) &&
+                width_axis.args[2] == 1 || _sfail("cell `$(repr(c))`: a row output " *
+                    "states its complete one-based axis as `$col[$ivar, 1:K] = ...`")
+            K = width_axis.args[3]
             rowv = Symbol(:_rkppl_rowv_, col)
-            rowlocals = [locals; rowv => rhs]
-            _cell_statement!(values, rowv => rhs)
-            parts = Symbol[]
-            for k in 1:K
-                pk = Symbol(:_rkppl_row_, col, :_, k)
-                push!(parts, pk)
-                _cell_value!(out, values, pk, rowlocals, :($rowv[$k]); part_of = col)
-            end
-            push!(out, Expr(:(=), col, Expr(:call, :_ppl_rows, parts...)))
+            _cell_value!(out, values, rowv, locals, rhs; part_of = col)
+            value = Expr(:call, GlobalRef(ReactiveKernels, :_stack_rows), rowv, K,
+                Expr(:call, GlobalRef(Base, :length),
+                    axis === nothing ? indices : Expr(:call, :levels, axis)))
+            push!(out, Expr(:(=), col, value))
         elseif lc isa Expr && lc.head === :ref
             _sfail("cell `$(repr(c))`: a per-index output is a value " *
                 "(`$(lc.args[1])[$ivar] = ...`) or a row " *
@@ -6044,6 +6183,10 @@ function _desugar_array_plate(cells, ivar::Symbol, rkind, line, data,
     lnames = Set{Symbol}(first.(locals))
     pidx = Set{Symbol}()
     for c in samples
+        if _mv_head(c.args[3]) !== nothing && Meta.isexpr(c.args[2], :ref, 3)
+            _desugar_multivariate_cell!(out, values, c, locals, ivar, rkind)
+            continue
+        end
         if axis !== nothing
             obj = c.args[3]
             if _expr_has_sym(obj, ivar) || any(nm -> _expr_has_sym(obj, nm), lnames) ||
@@ -6088,6 +6231,44 @@ function _desugar_array_plate(cells, ivar::Symbol, rkind, line, data,
     end
     _emit_cell_values!(out, values, plate_defs)
     return out, ctx, params
+end
+
+# A row law is one draw per cell. Its varying constructor arguments are
+# ordinary plate outputs (vectors/matrices stay whole), paired by the dotted
+# slice constructor. Shared arguments retain Ref's broadcast meaning.
+function _desugar_multivariate_cell!(out, values, c, locals, ivar, rkind)
+    lhs, rhs = c.args[2:3]
+    lhs.args[1] isa Symbol && lhs.args[2] === ivar || _cell_lhs_error(lhs, ivar)
+    rhs.head === :call || _sfail("a plate row is one multivariate draw; " *
+        "write its distribution undotted")
+    name, columns = lhs.args[1], lhs.args[3]
+    if columns === :(:)
+        K = _mv_slice_len(rhs)
+        K === nothing && _sfail("the row length is not readable from $rhs; " *
+            "write `$name[$ivar, 1:K]`")
+        columns = :(1:$K)
+    end
+    rows = if rkind[1] === :levels
+        :(levels($(rkind[2])))
+    else
+        axis_name = Symbol(:_rkppl_slice_, name, :_axis)
+        push!(out, Expr(:(=), axis_name, _plate_index_values(rkind)))
+        axis_name
+    end
+    local_names = Set(first.(locals))
+    args = Any[]
+    for (i, arg) in enumerate(rhs.args[2:end])
+        if _expr_has_sym(arg, ivar) || any(n -> _expr_has_sym(arg, n), local_names)
+            nm = Symbol(:_rkppl_slice_, name, :_arg_, i)
+            _cell_value!(out, values, nm, locals, arg)
+            push!(args, nm)
+        else
+            push!(args, Expr(:call, :Ref, arg))
+        end
+    end
+    push!(out, Expr(:call, :.~, Expr(:call, :eachrow,
+        Expr(:ref, name, rows, columns)), Expr(:., first(rhs.args), Expr(:tuple, args...))))
+    return out
 end
 
 # A cell states one iteration of its Julia loop, so it runs once per index
@@ -6761,24 +6942,6 @@ function _plate_column_captures(ex::Expr)
     lanes = Meta.isexpr(params, :tuple) ? params.args : Any[params]
     body = Any[a for a in lam.args[2].args if !(a isa LineNumberNode)]
     return _plate_cell_captures(body[1:end-1], body[end], lanes)
-end
-
-_literal_range_len(r) = (r isa Expr && r.head === :call && length(r.args) == 3 &&
-    r.args[1] === :(:) && _static_count(r.args[2]) == 1 &&
-    _static_count(r.args[3]) !== nothing && _static_count(r.args[3]) >= 1) ?
-    _static_count(r.args[3]) : nothing
-
-# Rows per index (`b[i, 1:K] = row` in an array plate): `b` stands for the
-# matrix whose column k is the plate column `_rkppl_row_b_k`. Materialize
-# that matrix as an ordinary Julia value, so aliases, indexing and whole
-# consumers share one shape and the normal value-lowering machinery.
-function _rewrite_plate_rows(sample, det)
-    newdet = Pair{Symbol,Any}[nm =>
-        (rhs isa Expr && rhs.head === :call && !isempty(rhs.args) &&
-         rhs.args[1] === :_ppl_rows ?
-            Expr(:call, GlobalRef(Base, :hcat), rhs.args[2:end]...) : rhs)
-        for (nm, rhs) in det]
-    return sample, newdet
 end
 
 _is_plate_column_call(ex) = ex isa Expr && ex.head === :call &&
@@ -14148,12 +14311,10 @@ end
 
 # One LKJ correlation factor per level of `g` (a per-level `@plate` cell):
 # the stacked array `:lkj_cholesky_stack` with dims `[K, K, levels(g)]`.
-# K is a literal ≥ 2 (a 1×1 factor is the constant 1).
+# Each factor has the same authored dimension as a standalone LKJ factor.
 function _lower_lkj_stack(lhs, dims::Vector{Any}, rhs)
     one = _lower_lkj_cholesky(lhs, rhs)
     K = one.dims[1]
-    K isa Int && K >= 2 || _sfail("per-level `$lhs[k] ~ LKJCholesky(K, " *
-        "eta)`: K is a literal ≥ 2, got $(repr(K))")
     return ArrayParameter(lhs, :lkj_cholesky_stack, one.args,
         Any[K, K, dims[3]], nothing, lhs)
 end
@@ -14235,6 +14396,8 @@ _is_slice_iterator(a) = a isa Expr && a.head === :call &&
     length(a.args) == 2 && _symbol_in(a.args[1], (:eachrow, :eachcol))
 _is_ref_call(a) = a isa Expr && a.head === :call && length(a.args) == 2 &&
     a.args[1] === :Ref
+_is_slice_elements(a) = Meta.isexpr(a, :call, 2) &&
+    a.args[1] === :_ppl_slice_elements
 
 # One argument of a slice prior, as written: shared (`Ref(x)` in a dotted
 # call, any value in an undotted one) or per slice (`eachrow(M)` /
@@ -14248,12 +14411,10 @@ function _slice_prior_arg(what, head, a, dotted::Bool)
         _is_ref_call(a) && return a.args[2]
         _is_slice_iterator(a) && return a
         a isa Real && !(a isa Bool) && return a
-        per = _slice_elements_arg(a)
-        per === nothing || return per
-        _sfail("$what: in the dotted `$head.(…)` every argument is shared " *
-            "(`Ref(x)`), iterates slices (`eachrow(M)` / `eachcol(M)`) or " *
-            "lists one vector per slice (`[v1, v2, …]`), got $(repr(a)) — " *
-            "a bare array would broadcast over its elements, as in Julia")
+        # A named vector of vectors/matrices broadcasts its elements just
+        # like a literal one. Preserve that iteration until binding/runtime
+        # can check each element against its distribution argument's role.
+        return Expr(:call, :_ppl_slice_elements, a)
     end
     _is_slice_iterator(a) && _sfail("$what: `$(repr(a))` gives one " *
         "argument per slice, which pairs slices only in a broadcast — " *
@@ -14264,26 +14425,17 @@ function _slice_prior_arg(what, head, a, dotted::Bool)
     return a
 end
 
-# A vector literal of vector values in a dotted slice prior,
-# `D.([v1, v2, …])`: broadcasting iterates its elements, so slice `g` takes
-# `v_g`, exactly as `D.(eachcol(hcat(v1, v2, …)))` pairs them. Literal
-# vectors of numbers become that matrix's literal columns; other entries are
-# values whose lengths Julia checks. Numbers are not vectors (`nothing`).
-function _slice_elements_arg(a)
-    a isa Expr && a.head === :vect && !isempty(a.args) &&
-        !any(x -> x isa Real, a.args) || return nothing
-    lits = all(x -> x isa Expr && x.head === :vect &&
-        all(y -> y isa Real, x.args), a.args)
-    if lits && length(unique!(Int[length(x.args) for x in a.args]::Vector{Int})) == 1
-        K = length(first(a.args).args)
-        return Expr(:call, :eachcol, Expr(:vcat,
-            (Expr(:row, (x.args[i] for x in a.args)...) for i in 1:K)...))
-    end
-    return Expr(:call, :eachcol, Expr(:call, GlobalRef(Base, :hcat), a.args...))
-end
-
 # A vector-valued argument (a mean, a concentration): never a scalar.
 function _slice_vector_arg(what, head, role, a)
+    if _is_slice_elements(a)
+        value = a.args[2]
+        numbers = Meta.isexpr(value, :vect) && any(x -> x isa Number, value.args)
+        numeric_fill = Meta.isexpr(value, :call) && !isempty(value.args) &&
+            _symbol_in(value.args[1], (:zeros, :ones)) && all(x -> x isa Integer, value.args[2:end])
+        (numbers || numeric_fill) && _sfail("$what: the broadcast $head $role " *
+            "must be a vector per element; this argument supplies numbers " *
+            "(use `Ref($(repr(value)))` to share one vector)")
+    end
     (a isa Real || a isa Bool) && _sfail("$what: the `$head` $role is a " *
         "vector, got the scalar $(repr(a))" *
         (role === "mean" ? " (a zero mean is `zeros(K)`)" : ""))
@@ -14294,8 +14446,9 @@ end
 
 # A matrix argument shared by every slice (a factor, a covariance).
 function _slice_matrix_arg(what, head, role, a)
-    _is_slice_iterator(a) && _sfail("$what: the `$head` $role is one " *
-        "matrix shared by every slice — write `Ref($(repr(a.args[2])))`")
+    _is_slice_elements(a) && return a
+    _is_slice_iterator(a) && _sfail("$what: the `$head` $role must be a matrix; " *
+        "eachrow/eachcol supplies vectors (use `Ref($(repr(a.args[2])))` to share the matrix)")
     (a isa Real || a isa Bool) && _sfail("$what: the `$head` $role is a " *
         "matrix, got the scalar $(repr(a))")
     a isa Expr && a.head === :vect && _sfail("$what: the `$head` $role " *
@@ -14447,7 +14600,7 @@ function _lower_array_slices(lhs, dims::Vector{Any}, slices::Symbol, rhs,
     fargs = _mv_slice_args(Val(head), what, args)
     for v in values(fargs)
         v isa Symbol || v isa Expr || continue
-        for r in _value_symbols(_is_slice_iterator(v) ? v.args[2] : v)
+        for r in _value_symbols((_is_slice_iterator(v) || _is_slice_elements(v)) ? v.args[2] : v)
             haskey(coefuse, r) && _sfail("$r is a predictor coefficient " *
                 "and cannot also be a prior argument (array $lhs)")
             push!(syms, r)

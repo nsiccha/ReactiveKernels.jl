@@ -16,6 +16,15 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.484
+
+Rectangular collections of row values can be assembled with runtime width
+and row count while retaining partition locality. The internal `_stack_rows`
+operation exposes its numerical loop and a row method, so a partition reads
+the selected producer cells before assembling them. Empty collections retain
+their declared width. RKPPL uses this operation for matrix-valued definitions
+written one row per plate cell.
+
 ## 0.1.483
 
 A `@traceable` method can call a kernel-object endpoint, such as

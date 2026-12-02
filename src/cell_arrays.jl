@@ -3,6 +3,26 @@
 # their native representation changes, after nested regions have been spliced.
 abstract type _CellArray{T,N} <: AbstractArray{T,N} end
 
+# Rectangular row values, including an empty collection whose width the
+# caller knows. Both dimensions are runtime values; selecting rows of this
+# assembly selects the corresponding producer cells before assembling them.
+@_record_source function _stack_rows(rows, width, nrows)
+    length(rows) == nrows || throw(DimensionMismatch("row count differs from the declared axis"))
+    out = Matrix{eltype(eltype(rows))}(undef, nrows, width)
+    for i in eachindex(rows)
+        row = rows[i]
+        length(row) == width || throw(DimensionMismatch("row width differs from the declared axis"))
+        for j in 1:width
+            out[i, j] = row[j]
+        end
+    end
+    out
+end
+
+_stack_rows_at(selected, rows, width, nrows) = _stack_rows(rows, width, length(rows))
+_cell_row_method(::typeof(_stack_rows)) =
+    (; at = _stack_rows_at, rows = (1,), dims = (3, 2))
+
 # Index types can remain unknown until specialization. Scalar readers below
 # select their entries directly. A nonscalar reader (an integer vector, a
 # range, a colon or a mask) selects its entries the same way, into a fresh

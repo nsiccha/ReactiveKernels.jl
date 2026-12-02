@@ -461,12 +461,12 @@ end
     # broadcasting, principle 3); shared arguments are `Ref(mu)`.
     _sl_refuses(SurfaceLoweringError, () -> lowerm(prog(:(eachrow(B[levels(k),
         1:2]) .~ MvNormalCholesky.(zeros(2), Ref(F))))),
-        "every argument is shared (`Ref(x)`)")
+        "must be a vector per element")
     # refused: a literal vector of numbers iterates its NUMBERS in a
     # broadcast (principle 3); one vector per slice is a vector of vectors.
     _sl_refuses(SurfaceLoweringError, () -> lowerm(prog(:(eachrow(B[levels(k),
         1:2]) .~ MvNormalCholesky.([0.0, 0.0], Ref(F))))),
-        "every argument is shared (`Ref(x)`)")
+        "must be a vector per element")
     # refused: `eachrow(M)` gives one value per slice, which only a
     # broadcast pairs with the slices (principle 3).
     _sl_refuses(SurfaceLoweringError, () -> lowerm(prog(:(eachrow(B[levels(k),
@@ -481,7 +481,7 @@ end
     # (principle 3).
     _sl_refuses(SurfaceLoweringError, () -> lowerm(prog(:(eachrow(B[levels(k),
         1:2]) .~ MvNormalCholesky.(eachrow(M), eachrow(F))))),
-        "is one matrix shared by every slice")
+        "must be a matrix")
     # refused: a slice is a vector, which a univariate family cannot draw
     # (principle 3); elementwise priors are `B[a, b] .~ Normal.(…)`.
     _sl_refuses(SurfaceLoweringError, () -> lowerm(prog(:(eachrow(B[levels(k),

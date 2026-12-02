@@ -16,6 +16,32 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.1.316
+
+`merge` replaces complete indexed declarations inside anonymous `@plate`
+blocks. A whole-name replacement or pin removes the old declaration, and a
+replacement plate matches its complete axes, even when its loop binder has
+a different name. Definitions and attached factors keep their separate roles
+introduced in 0.1.315; a pin removes both. Other statements survive. This lets a centered group law,
+`c[j, 1:K] ~ MvNormalCholesky(zeros(K), F[j])`, be replaced by the
+non-centred row definition `c[j, 1:K] = F[j] * z[j, :]` and a standard-normal
+law for `z`. The original coordinates and prior disappear. Existing scoped
+whole-name edits also reach these declarations.
+
+Multivariate row laws inside plates accept varying arguments. Dotted normal
+and Student-t slice constructors accept collections of mean vectors and
+factor or covariance matrices, with ordinary Julia broadcast pairing;
+`Ref` still marks a shared argument. Plate row definitions retain their row
+and width loops, and per-level LKJ stacks accept a bound positive `K`,
+including `K=1`. Their transforms and densities retain runtime iteration.
+Selected likelihood partitions read the selected groups and strata through
+these definitions. Independent LKJ density selections likewise read only
+the selected factors. The stratified-law tests compare densities and ordinary
+Enzyme gradients with independent references, including lower and upper LKJ
+factors, and check runtime dimensions and partition locality.
+
+Requires ReactiveKernels 0.1.484 for its row assembly operation.
+
 ## 0.1.315
 
 `merge` distinguishes a computed definition from its attached density factor.

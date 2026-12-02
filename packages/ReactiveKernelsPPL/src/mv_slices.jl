@@ -60,6 +60,54 @@ struct _PerSlice{O,A}
     value::A
 end
 
+# The elements of an ordinary broadcast argument. Ref-marked arguments
+# remain unwrapped, and eachrow/eachcol retain _PerSlice's orientation.
+struct _SliceElements{A}
+    value::A
+end
+_slice_vector(::_SliceRows, B, g) = B[g, :]
+_slice_vector(::_SliceCols, B, g) = B[:, g]
+_slice_vector(::_SliceWhole, B, g) = B
+_slice_argument(a, g, n) = a
+_slice_argument(a::_PerSlice, g, n) =
+    _slice_vector(a.orientation, a.value, _arg_count(a) == 1 ? 1 : g)
+_slice_argument(a::_SliceElements{<:Number}, g, n) = a.value
+function _slice_argument(a::_SliceElements, g, n)
+    values = a.value
+    Base.Broadcast.check_broadcast_axes((Base.OneTo(n),), values)
+    return values[length(values) == 1 ? firstindex(values) : g]
+end
+_slice_scalar_type(::Type{T}) where {T<:Number} = T
+_slice_scalar_type(::Type{<:AbstractArray{T}}) where {T} = _slice_scalar_type(T)
+_slice_scalar_type(::Type{_SliceElements{A}}) where {A} = _slice_scalar_type(A)
+_slice_scalar_type(::Type{_PerSlice{O,A}}) where {O,A} = _slice_scalar_type(A)
+
+# Each varying law is the existing one-vector law in a retained runtime loop.
+# This is a fixed family expansion, independent of all model dimensions.
+for (stem, args) in ((:mvnormal_cholesky, (:mu, :F)), (:mvnormal, (:mu, :Sigma)),
+        (:mvt_cholesky, (:nu, :mu, :F)), (:mvt, (:nu, :mu, :Sigma)),
+        (:dirichlet, (:alpha,)))
+    pointwise = Symbol(:_, stem, :_varying_slices_pointwise)
+    total = Symbol(:_, stem, :_varying_slices_logpdf)
+    density = Symbol(:_, stem, :_slices_logpdf)
+    selected = [:( _slice_argument($a, g, n) ) for a in args]
+    types = [:( _slice_scalar_type(typeof($a)) ) for a in args]
+    @eval begin
+        @traceable function $pointwise(o, B, $(args...))
+            n = _slice_count(o, B)
+            T = promote_type(Float64, eltype(B), $(types...))
+            out = Vector{T}(undef, n)
+            for g in 1:n
+                out[g] = $density(_SliceWhole(), _slice_vector(o, B, g), $(selected...))
+            end
+            return out
+        end
+        @traceable function $total(o, B, $(args...))
+            return sum($pointwise(o, B, $(args...)))
+        end
+    end
+end
+
 @inline _arg_entry(v::AbstractVector, g, i) = v[i]
 @inline _arg_entry(a::_PerSlice, g, i) =
     _slice_entry(a.orientation, a.value, _arg_count(a) == 1 ? 1 : g, i)
