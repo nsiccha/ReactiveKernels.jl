@@ -30,7 +30,8 @@ vector forms) in its body, and a cell may declare its own bare local
 so a factor may come from the cell's own draws, `MvNormalCholesky(zeros(K),
 tau .* L)` with `tau[1:K] .~ Exponential.(1)` in the same body, and per-slice
 arguments broadcast as at model level (`MvNormalCholesky.(eachrow(M), Ref(L))`
-gives row `r` the mean `M[r, :]`). Extents come
+gives row `r` the mean `M[r, :]`, `MvNormalCholesky.(mus, Ref(L))` the mean
+`mus[r]`). Extents come
 from data per index; empty indices hold `0 × K` arrays. Coordinates are
 `v.b.<i>.<row>.<col>`, and `constrain(layout, u).v.b` holds one matrix per
 index.

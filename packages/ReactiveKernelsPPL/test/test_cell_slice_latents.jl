@@ -36,6 +36,11 @@ end
     eachrow(b[1:n, 1:K]) .~ MvNormalCholesky.(eachrow(M), Ref(L))
     return b
 end
+# A collection of means broadcasts element by element: row `r` has mean `mus[r]`.
+@rkppl _csl_listed_means(n, K, mus, L) = begin
+    eachrow(b[1:n, 1:K]) .~ MvNormalCholesky.(mus, Ref(L))
+    return b
+end
 @rkppl _csl_vector(K, S) = begin
     c[1:K] ~ MvNormal(zeros(K), S)
     return c
@@ -188,6 +193,23 @@ end
         end)
         bound, built = _csl_build(RKPPLModel(ast, @__MODULE__), means)
         @test _csl_value(built, bound, u) ≈ means_oracle(u) rtol = 1e-14
+    end
+    # The same means as a vector of vectors per index.
+    listed = (; n = [2, 3], L = _CSL_L, mus = [collect.(eachrow(m)) for m in M])
+    for ast in (quote
+            @plate for i in eachindex(n)
+                v[i] ~ _csl_listed_means(n[i], 2, mus[i], L)
+            end
+        end, quote
+            @plate for i in eachindex(n)
+                eachrow(v[i][1:n[i], 1:2]) .~ MvNormalCholesky.(mus[i], Ref(L))
+            end
+        end)
+        bound, built = _csl_build(RKPPLModel(ast, @__MODULE__), listed)
+        @test _csl_value(built, bound, u) ≈ means_oracle(u) rtol = 1e-14
+        sampler = prepare_sampler(built, bound, u; backend = _CSL_AD)
+        @test last(sampler_value_and_gradient!(sampler, similar(u), u)) ≈
+            _csl_fd(means_oracle, u) rtol = 1e-7 atol = 1e-9
     end
 
     # A later dotted latent of the cell reads the rows' shape at the index.

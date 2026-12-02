@@ -227,8 +227,14 @@ function _cell_slice_density(what, slices::Symbol, rhs, value)
     orientation(o::Symbol) = Expr(:call, ref(o === :rows ? :_SliceRows :
         o === :cols ? :_SliceCols : :_SliceWhole))
     arguments = Any[]
+    elements = false
     for a in values(_mv_slice_args(Val(head), what, args))
-        if _is_slice_iterator(a)
+        if _is_slice_elements(a)
+            # A collection broadcast element by element (`D.(mus, Ref(F))`):
+            # slice `g` takes element `g`, as in `_slice_prior_call!`.
+            elements = true
+            push!(arguments, Expr(:call, ref(:_SliceElements), a.args[2]))
+        elseif _is_slice_iterator(a)
             push!(arguments, Expr(:call, ref(:_PerSlice),
                 orientation(_symbol_in(a.args[1], (:eachrow,)) ? :rows : :cols),
                 _slice_value_expr(a.args[2])))
@@ -236,8 +242,9 @@ function _cell_slice_density(what, slices::Symbol, rhs, value)
             push!(arguments, a isa Real ? Float64(a) : _slice_value_expr(a))
         end
     end
-    return Expr(:call, ref(_slice_density(Val(_MV_SLICE_STEMS[head]))),
-        orientation(slices), value, arguments...)
+    stem = _MV_SLICE_STEMS[head]
+    density = elements ? Symbol(:_, stem, :_varying_slices_logpdf) : _slice_density(Val(stem))
+    return Expr(:call, ref(density), orientation(slices), value, arguments...)
 end
 
 # Rewrite one plate's multivariate slice declarations. Returns the
