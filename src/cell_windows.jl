@@ -3566,9 +3566,10 @@ function _cell_partition_regions(p::Plan, cells, groups)
     members(key) = key > 0 ? Int[key] : sets[key]
     # Do not add guards where row demand already accounts for all numerical
     # work. In particular a source view is only metadata, not a whole read.
-    # A region that reads a port of its sum's separability rule directly (a
-    # scalar coordinate `u[7]`) is kept even without array work: unguarded, an
-    # empty partition would read another partition's coordinates.
+    # A scalar calculation that reads an array (for example `u[7]`) also
+    # needs the guard. An authored argument check can keep that scalar out of
+    # the row representation above; an empty partition must still skip both
+    # the read and its check. This does not depend on a separability rule.
     views = _cell_input_views(p; types = cells.types)
     ruled = Dict{Int,Set{ValueId}}()
     for r in p.recipes
@@ -3586,6 +3587,8 @@ function _cell_partition_regions(p::Plan, cells, groups)
         r.op isa _AuthoredPlateCellOp && continue
         (any(v -> !(cid(v) in views) && get(cells.types, cid(v), Any) <: AbstractArray,
              r.outputs) ||
+         (any(v -> get(cells.types, cid(v), Any) <: Number, r.outputs) &&
+          any(v -> get(cells.types, cid(v), Any) <: AbstractArray, r.inputs)) ||
          any(v -> cid(v) in ruled_by(owner), r.inputs)) && push!(needed, owner)
     end
     # Shared work's guard is its sums' guards, so each of them is guarded too.
