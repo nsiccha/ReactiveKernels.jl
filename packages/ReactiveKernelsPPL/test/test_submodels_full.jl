@@ -7,14 +7,37 @@ using Test
 # data / vector arguments inside bodies. Expansion
 # is transparent: submodels and their hand-inlined twins retain the same
 # authored math. Matching plan forms compare canonical serialization
-# (`_canon`, test_corpus.jl); retained per-cell values compare densities and
-# gradients. Helpers from earlier includes: `_canon`
+# (`_corpus_canon`, test_corpus.jl); retained per-cell values compare densities and
+# gradients. Helpers from earlier includes: `_corpus_canon`
 # (test_corpus.jl), `_plans_equal` (test_surface.jl), `_gen_columns`,
 # `_query`, `_check_gradient` (test_generator.jl). Toy data only.
 
 const _SMF = @__MODULE__
 
-_smf_canon(plan) = sprint(_canon, _test_scope_math(plan))
+function _smf_canon(plan)
+    plain = _test_scope_math(plan)
+    # Private selected-plate binders depend on the source spelling. Use the
+    # corpus serializer's alpha equivalence, retaining authored lookalikes.
+    source = plain.draw_source
+    return sprint(_corpus_canon, plain, source === nothing ? nothing : source.model)
+end
+
+@testset "submodel plan comparisons retain diagnostic meaning" begin
+    names = Dict(Symbol("t.theta") => :t_theta, Symbol("t.i") => :t_i,
+        Symbol("t.tau") => :t_tau)
+    scoped = :(Normal(var"t.theta"[var"t.i"], var"t.tau"))
+    inlined = :(Normal(t_theta[t_i], t_tau))
+    message(ex) = "cell: the constructor `$ex` requires numbers"
+    diagnostic = QuoteNode(Symbol(message(scoped)))
+    @test _test_scope_alpha(diagnostic, names) == QuoteNode(Symbol(message(inlined)))
+    @test _test_scope_alpha(message(scoped), names) == message(inlined)
+    @test _test_scope_alpha(scoped, names) == inlined
+    @test diagnostic.value == Symbol(message(scoped))
+    @test _test_scope_alpha(message(scoped) * "; different condition", names) !=
+        message(inlined)
+    @test _test_scope_alpha("unrelated `var\"keep.this\"`", names) ==
+        "unrelated `var\"keep.this\"`"
+end
 
 # The lowering outcome: the canonical plan, or the error text when lowering
 # refuses. A twin pair is transparent when both outcomes are equal — the

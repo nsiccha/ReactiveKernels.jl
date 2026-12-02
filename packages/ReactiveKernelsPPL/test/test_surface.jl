@@ -36,7 +36,12 @@ function _test_scope_alpha(x, names)
     if x isa Union{Symbol,AbstractString}
         text = string(x)
         for id in sort!(collect(keys(names)); by = id -> -length(string(id)))
-            text = replace(text, string(id) => string(names[id]))
+            # Diagnostics interpolate Exprs, whose scoped names print as
+            # `var"t.theta"`. Rename that complete spelling too, so it
+            # becomes `t_theta`, just like the hand-inlined expression.
+            text = replace(text,
+                sprint(Base.show_unquoted, id) => sprint(Base.show_unquoted, names[id]),
+                string(id) => string(names[id]))
         end
         return x isa Symbol ? Symbol(text) : text
     elseif x isa Expr
