@@ -5119,9 +5119,16 @@ Base.@nospecializeinfer function _lower_authored_plate_cells_native!(
         # Separate local bindings keep the two constant-sized variants
         # independent for the following source/factor passes.
         fast, fallback = Expr(:block), Expr(:block)
+        # Value IDs differ across builds. Bind type queries in plan order,
+        # so a dictionary's iteration order cannot change the compiled body.
+        guard_ids = ValueId[canon_id(inner.graph, v.id) for v in inner.have]
+        for recipe in inner.recipes
+            append!(guard_ids, (canon_id(inner.graph, v.id) for v in recipe.outputs))
+        end
+        unique!(guard_ids)
         guard = _plate_runtime_guard(inner,
-            Dict(id => T for (id, T) in zip(keys(guard_condition),
-                _bind_native_type_exprs!(body, collect(values(guard_condition))))))
+            Dict(id => T for (id, T) in zip(guard_ids,
+                _bind_native_type_exprs!(body, Any[guard_condition[id] for id in guard_ids]))))
         fastlocals = Dict(id => gensym(name) for (id, name) in locals)
         # Each extracted program owns its deferred preparation. Reusing the
         # name in both arms makes extraction mistake the fallback's binding

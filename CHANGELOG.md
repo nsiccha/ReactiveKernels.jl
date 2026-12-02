@@ -745,6 +745,10 @@ longer throws `UndefVarError: pop not defined`: the names a plate loop's
 which then ran before the value was bound. RKPPL models that draw
 `pop ~ design_effects(Xm, 2)` met it.
 
+A plate's runtime type queries are emitted in plan order. Their order no
+longer depends on value-ID hashes, so rebuilding one program does not compile
+another query solely because its guard's type queries were reordered.
+
 ## 0.1.486
 
 `cpp_source` now emits a kernel whose loop calls another looping kernel,
