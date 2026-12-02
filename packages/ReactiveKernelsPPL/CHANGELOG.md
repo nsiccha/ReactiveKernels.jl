@@ -16,6 +16,21 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.1.315
+
+`merge` distinguishes a computed definition from its attached density factor.
+For `t = sum(x); t ~ Normal(0, s)`, overriding `t ~ ...` replaces only the
+factor, and overriding `t = ...` replaces only the definition. The quoted
+directive `merge(model, :(@remove_factor t))` removes the factor and keeps
+the computation. These edits support scalar and dotted factors, scoped paths
+such as `f.t`, and reusable submodel variants. For a call made in a plate
+cell, the removal names the factor as the cell reads the call:
+`merge(model, :(@remove_factor v[i].t))`. A NamedTuple pin removes both
+statements and binds the supplied value without density. Previously a valid
+definition-plus-factor pair was incorrectly rejected as a broken base.
+A returned computed vector with a dotted factor also remains a computed
+value when a submodel expands, rather than becoming a sampled output stream.
+
 ## 0.1.314
 
 The structure read-out of `jax_source(built, plan; structure = true)` follows

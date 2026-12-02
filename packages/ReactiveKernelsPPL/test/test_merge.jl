@@ -784,3 +784,296 @@ end
     @test Base.invokelatest(prepare_query(built, bound, :likelihood), u) ≈
         sum(logpdf.(Normal.(a .+ b .* X, 2.0), Y))
 end
+
+# A definition and a density factor can share a name without declaring it
+# twice (snag rkppl-merge-cann-543a7774). Handwritten twins check the resulting
+# probability law, including ordinary reverse gradients, rather than only ASTs.
+@rkppl merge_factor_law(n, width) = begin
+    s ~ Exponential(1)
+    x[1:n] .~ Normal.(0, s)
+    t = sum(x)
+    t ~ Normal(0, width)
+    return t
+end
+@rkppl merge_factor_broad(n, width) = begin
+    s ~ Exponential(1)
+    x[1:n] .~ Normal.(0, s)
+    t = sum(x)
+    t ~ Normal(0, 2 * width)
+    return t
+end
+@rkppl merge_factor_doubled(n, width) = begin
+    s ~ Exponential(1)
+    x[1:n] .~ Normal.(0, s)
+    t = 2 * sum(x)
+    t ~ Normal(0, width)
+    return t
+end
+@rkppl merge_factor_removed(n, width) = begin
+    s ~ Exponential(1)
+    x[1:n] .~ Normal.(0, s)
+    t = sum(x)
+    return t
+end
+@rkppl merge_factor_nested(n, width) = begin
+    inner ~ merge_factor_law(n, width)
+    return inner
+end
+@rkppl merge_factor_nested_removed(n, width) = begin
+    inner ~ merge_factor_removed(n, width)
+    return inner
+end
+const merge_factor_variant = Base.merge(merge_factor_law, :(@remove_factor t))
+const merge_factor_nested_variant = Base.merge(merge_factor_nested,
+    :(@remove_factor inner.t))
+
+function _merge_factor_compare(model, hand, data; output, oracle, same_plan = true)
+    bound, twin = bind_data(model(; data...)), bind_data(hand(; data...))
+    built, other = build_kernel(bound), build_kernel(twin)
+    same_plan && @test _plans_equal(bound, twin)
+    @test coordinate_names(built.layout) == coordinate_names(other.layout)
+    u = [0.2 * cos(k) for k in 1:built.layout.total]
+    actual = _query(built.spec, bound, :posterior, u)
+    @test actual ≈ _query(other.spec, twin, :posterior, u)
+    @test actual ≈ oracle(u)
+    @test _query(built.spec, bound, output, u) ≈
+        _query(other.spec, twin, output, u)
+    @test _check_gradient(built.spec, bound, u) ≈
+        _check_gradient(other.spec, twin, u)
+    return bound, built
+end
+
+function _merge_field_logdensity(u)
+    s, x = exp(u[1]), view(u, 2:length(u))
+    return logpdf(Exponential(1), s) + u[1] + sum(logpdf.(Normal(0, s), x))
+end
+
+@testset "merge distinguishes a definition from its scalar factor" begin
+    base = @rkppl begin
+        s ~ Exponential(1)
+        x[1:n] .~ Normal.(0, s)
+        t = sum(x)
+        t ~ Normal(0, width)
+    end
+    broad = @rkppl begin
+        s ~ Exponential(1)
+        x[1:n] .~ Normal.(0, s)
+        t = sum(x)
+        t ~ Normal(0, 2 * width)
+    end
+    doubled = @rkppl begin
+        s ~ Exponential(1)
+        x[1:n] .~ Normal.(0, s)
+        t = 2 * sum(x)
+        t ~ Normal(0, width)
+    end
+    removed = @rkppl begin
+        s ~ Exponential(1)
+        x[1:n] .~ Normal.(0, s)
+        t = sum(x)
+    end
+    before = deepcopy(base.ast)
+    for n in (0, 3, 8)
+        data = (; n, width = 0.4)
+        for (edit, hand, mult, scale) in
+            ((:(t ~ Normal(0, 2 * width)), broad, 1, 2),
+             (:(t = 2 * sum(x)), doubled, 2, 1),
+             (:(@remove_factor t), removed, 1, 0))
+            oracle = u -> _merge_field_logdensity(u) + (scale == 0 ? 0.0 :
+                logpdf(Normal(0, scale * data.width), mult * sum(view(u, 2:length(u)))))
+            _merge_factor_compare(Base.merge(base, edit), hand, data; output = :t, oracle)
+        end
+    end
+    @test base.ast == before
+    # Statement order does not turn a valid pair into a duplicate.
+    reversed = @rkppl begin
+        s ~ Exponential(1)
+        x[1:n] .~ Normal.(0, s)
+        t ~ Normal(0, width)
+        t = sum(x)
+    end
+    _merge_factor_compare(Base.merge(reversed, :(@remove_factor t)), removed,
+        (; n = 3, width = 0.4); output = :t, oracle = _merge_field_logdensity)
+
+    pinned_hand = @rkppl begin
+        s ~ Exponential(1)
+        x[1:n] .~ Normal.(0, s)
+        t = 0.25
+    end
+    # A supplied pin and a literal have different data ports but the same law.
+    _merge_factor_compare(Base.merge(base, (; t = 0.25)), pinned_hand,
+        (; n = 3, width = 0.4); output = :t, oracle = _merge_field_logdensity,
+        same_plan = false)
+end
+
+@testset "merge edits scoped factors and reusable variants" begin
+    base = @rkppl begin f ~ merge_factor_law(n, width) end
+    broad = @rkppl begin f ~ merge_factor_broad(n, width) end
+    doubled = @rkppl begin f ~ merge_factor_doubled(n, width) end
+    removed = @rkppl begin f ~ merge_factor_removed(n, width) end
+    variant = @rkppl begin f ~ merge_factor_variant(n, width) end
+    before = deepcopy(merge_factor_law.body)
+    for (edit, hand, mult, scale) in
+        ((:(f.t ~ Normal(0, 2 * width)), broad, 1, 2),
+         (:(f.t = 2 * sum(f.x)), doubled, 2, 1),
+         (:(@remove_factor f.t), removed, 1, 0))
+        oracle = u -> _merge_field_logdensity(u) + (scale == 0 ? 0.0 :
+            logpdf(Normal(0, scale * 0.4), mult * sum(view(u, 2:length(u)))))
+        _merge_factor_compare(Base.merge(base, edit), hand, (; n = 3, width = 0.4);
+            output = :f, oracle)
+    end
+    _merge_factor_compare(variant, removed, (; n = 5, width = 0.4);
+        output = :f, oracle = _merge_field_logdensity)
+    nested = @rkppl begin f ~ merge_factor_nested(n, width) end
+    nested_hand = @rkppl begin f ~ merge_factor_nested_removed(n, width) end
+    nested_variant = @rkppl begin f ~ merge_factor_nested_variant(n, width) end
+    for model in (Base.merge(nested, :(@remove_factor f.inner.t)), nested_variant)
+        _merge_factor_compare(model, nested_hand, (; n = 3, width = 0.4);
+            output = :f, oracle = _merge_field_logdensity)
+    end
+    # Removing a statement before appending a local must keep the return last.
+    with_local = Base.merge(base, quote
+        @remove_factor f.t
+        f.z ~ Normal(0, 1)
+        f.t = sum(f.x) + f.z
+    end)
+    @test build_kernel(with_local(; n = 3, width = 0.4)).layout.total == 5
+    pinned = Base.merge(base, (; var"f.t" = 0.25))
+    p = bind_data(pinned(; n = 3, width = 0.4))
+    b = build_kernel(p)
+    u = fill(0.1, b.layout.total)
+    @test _query(b.spec, p, :f, u) == 0.25
+    @test _query(b.spec, p, :posterior, u) ≈ _merge_field_logdensity(u)
+    @test merge_factor_law.body == before
+    @test isempty(base.rewrites)
+end
+
+# A call made in a plate cell takes the removal as the cell reads the call
+# (`v[i].t`, any index name), and a variant's removal applies in every cell.
+# Each equals the plate whose cell calls the handwritten law without the factor.
+@rkppl merge_cell_factor_law(n, width) = begin
+    s ~ Exponential(1)
+    x[1:n] .~ Normal.(0, s)
+    t = sum(x)
+    t ~ Normal(0, width)
+    return s
+end
+@rkppl merge_cell_factor_removed(n, width) = begin
+    s ~ Exponential(1)
+    x[1:n] .~ Normal.(0, s)
+    t = sum(x)
+    return s
+end
+const merge_cell_factor_variant = Base.merge(merge_cell_factor_law, :(@remove_factor t))
+
+@testset "factor removal reaches a call made in a plate cell" begin
+    inputs, observed = (; n = [2, 3], width = 0.4), (; y = [0.4, -0.2])
+    lower(m) = lower_rkppl(m, Base.merge(inputs, observed); conditioned = (:y,))
+    function evaluate(m)
+        plan = m(; inputs...) | observed
+        built = build_kernel(plan)
+        u = [0.3 * sin(k) for k in 1:built.layout.total]
+        return collect(coordinate_names(built.layout)),
+            _query(built.spec, plan, :posterior, u), u
+    end
+    model(law) = _merge_cell_model(:($law(n[i], width)))
+    law, hand = model(:merge_cell_factor_law), model(:merge_cell_factor_removed)
+    before = deepcopy(law.ast)
+    names, expected, u = evaluate(hand)
+    @test names == Symbol.(["v.s.1", "v.s.2", "v.x.1.1", "v.x.1.2",
+        "v.x.2.1", "v.x.2.2", "v.x.2.3"])
+    # Independent density: each cell's scale and field, then its observation.
+    cells = (view(u, 3:4), view(u, 5:7))
+    @test expected ≈ sum(logpdf(Exponential(1), exp(u[k])) + u[k] +
+        sum(logpdf.(Normal(0, exp(u[k])), cells[k])) +
+        logpdf(Normal(exp(u[k]), 1), observed.y[k]) for k in 1:2)
+    for edited in (Base.merge(law, :(@remove_factor v[i].t)),
+                   Base.merge(law, :(@remove_factor v[j].t)),
+                   model(:merge_cell_factor_variant))
+        @test _merge_plans_equal(lower(edited), lower(hand))
+        got_names, got, _ = evaluate(edited)
+        @test got_names == names
+        @test got == expected
+    end
+    @test law.ast == before && isempty(law.rewrites)
+    # refused: a per-cell call's local is named as the cell reads it, `v[i].t` (rkppl-use §12, per-cell calls); the column path names no statement.
+    @test_throws "v[i]" lower(Base.merge(law, :(@remove_factor v.t)))
+    # refused: the directive must name an existing factor on a defined value (merge docstring); this law has none.
+    @test_throws SurfaceLoweringError lower(Base.merge(hand, :(@remove_factor v[i].t)))
+end
+
+@rkppl merge_factor_groups(n, starts, sizes, width) = begin
+    s ~ Exponential(1)
+    x[1:n] .~ Normal.(0, s)
+    cs = vcat(0.0, cumsum(x))
+    totals = cs[starts .+ sizes] .- cs[starts]
+    totals .~ Normal.(0, width .* sizes)
+    return totals
+end
+@rkppl merge_factor_groups_removed(n, starts, sizes, width) = begin
+    s ~ Exponential(1)
+    x[1:n] .~ Normal.(0, s)
+    cs = vcat(0.0, cumsum(x))
+    totals = cs[starts .+ sizes] .- cs[starts]
+    return totals
+end
+@rkppl merge_factor_groups_broad(n, starts, sizes, width) = begin
+    s ~ Exponential(1)
+    x[1:n] .~ Normal.(0, s)
+    cs = vcat(0.0, cumsum(x))
+    totals = cs[starts .+ sizes] .- cs[starts]
+    totals .~ Normal.(0, 2 * width .* sizes)
+    return totals
+end
+const merge_factor_groups_variant = Base.merge(merge_factor_groups,
+    :(@remove_factor totals))
+
+@testset "merge removes dotted factors on ragged component sums" begin
+    law = @rkppl begin f ~ merge_factor_groups(n, starts, sizes, width) end
+    hand = @rkppl begin f ~ merge_factor_groups_removed(n, starts, sizes, width) end
+    variant = @rkppl begin f ~ merge_factor_groups_variant(n, starts, sizes, width) end
+    broad = @rkppl begin f ~ merge_factor_groups_broad(n, starts, sizes, width) end
+    for sizes in (Int[], [1, 3, 2], [2, 3, 4])
+        starts = cumsum(vcat(1, sizes))[1:end-1]
+        data = (; n = sum(sizes), starts, sizes, width = 0.4)
+        # Returning a computed vector does not create an observation stream,
+        # even when that vector carries a dotted factor.
+        bound = bind_data(law(; data...))
+        built = build_kernel(bound)
+        @test built.layout.total == data.n + 1
+        u = fill(0.1, built.layout.total)
+        totals = [sum(view(u, (start + 1):(start + size)))
+            for (start, size) in zip(starts, sizes)]
+        @test _query(built.spec, bound, :f, u) ≈ totals
+        @test _query(built.spec, bound, :posterior, u) ≈
+            _merge_field_logdensity(u) + sum(logpdf.(Normal.(0, data.width .* sizes), totals))
+        _merge_factor_compare(Base.merge(law, :(@remove_factor f.totals)), hand, data;
+            output = :f, oracle = _merge_field_logdensity)
+        _merge_factor_compare(variant, hand, data;
+            output = :f, oracle = _merge_field_logdensity)
+        oracle = u -> _merge_field_logdensity(u) + sum((
+            logpdf(Normal(0, 2 * data.width * size),
+                sum(view(u, (start + 1):(start + size))))
+            for (start, size) in zip(starts, sizes)); init = 0.0)
+        _merge_factor_compare(Base.merge(law,
+            :(f.totals .~ Normal.(0, 2 * width .* sizes))), broad, data;
+            output = :f, oracle)
+    end
+end
+
+@testset "factor removal diagnoses absent or ambiguous statements" begin
+    base = @rkppl begin x ~ Normal(0, 1); t = 2 * x; t ~ Normal(0, 1) end
+    for edit in (:(@remove_factor), :(@remove_factor t x), :(@remove_factor missing),
+                 :(@remove_factor x), :(@remove_factor t[1]), :(@remove_factor 1))
+        @test_throws SurfaceLoweringError Base.merge(base, edit)
+    end
+    @test_throws SurfaceLoweringError Base.merge(Base.merge(base, :(@remove_factor t)),
+        :(@remove_factor t))
+    for dup in (@rkppl(begin x ~ Normal(0, 1); t = x; t = 2 * x; t ~ Normal(0, 1) end),
+                @rkppl(begin x ~ Normal(0, 1); t = x; t ~ Normal(0, 1); t ~ Normal(0, 2) end))
+        @test_throws SurfaceLoweringError Base.merge(dup, :(t = x))
+        @test_throws SurfaceLoweringError Base.merge(dup, :(t ~ Normal(0, 3)))
+        @test_throws SurfaceLoweringError Base.merge(dup, :(@remove_factor t))
+        @test_throws SurfaceLoweringError Base.merge(dup, (; t = 0.0))
+    end
+end
