@@ -49,7 +49,7 @@ function value_gradient(k, live...)
                     live, shadows)
     result = Enzyme.autodiff(Enzyme.ReverseWithPrimal, Enzyme.Const(k), Enzyme.Active,
                              annotated...)
-    result[2], map((s, d) -> s === nothing ? d : s, shadows, result[1][2:end])
+    result[2], map((s, d) -> s === nothing ? d : s, shadows, result[1])
 end
 function agrees(k, literal, live...)
     value, gradient = value_gradient(k, live...)
