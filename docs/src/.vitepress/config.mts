@@ -1,11 +1,11 @@
 import { defineConfig } from 'vitepress'
 import { tabsMarkdownPlugin } from 'vitepress-plugin-tabs'
-import { mathjaxPlugin } from './mathjax-plugin'
-import { juliaReplTransformer } from './julia-repl-transformer'
-import footnote from "markdown-it-footnote";
+import { mathjaxPlugin } from './mathjax-plugin.ts'
+import { juliaReplTransformer } from './julia-repl-transformer.ts'
 import path from 'path'
 
 const mathjax = mathjaxPlugin()
+await mathjax.init
 
 const navTemp = {
   nav: 'REPLACE_ME_DOCUMENTER_VITEPRESS',
@@ -26,10 +26,11 @@ export default defineConfig({
   ],
   
   markdown: {
+    // Documenter's explicit heading, API and citation anchors are case-sensitive.
+    anchor: { slugify: (anchor) => anchor },
     codeTransformers: [juliaReplTransformer()],
     config(md) {
       md.use(tabsMarkdownPlugin);
-      md.use(footnote);
       mathjax.markdownConfig(md);
     },
     theme: {
@@ -46,7 +47,7 @@ export default defineConfig({
     },
     resolve: {
       alias: {
-        '@': path.resolve(__dirname, '../components')
+        '@': path.resolve(import.meta.dirname, '../components')
       }
     },
 
