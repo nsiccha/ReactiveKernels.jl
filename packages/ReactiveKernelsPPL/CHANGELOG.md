@@ -16,6 +16,37 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.1.321
+
+A plate cell draws a multivariate law per slice of an array it owns, as a
+model states it for a declared array: `eachrow(v[i][1:n[i], 1:K]) .~
+MvNormalCholesky(mu, F)` draws each row of `v[i]`, `eachcol(v[i][1:K,
+1:n[i]]) .~ D(…)` each column and `v[i][1:K] ~ D(…)` one vector, for
+`MvNormal`, `MvNormalCholesky`, `MvTDist` and `MvTDistCholesky`. A submodel
+called per cell (`v[i] ~ law(n[i], K, L)`) may declare
+`eachrow(b[1:n, 1:K]) .~ MvNormalCholesky(zeros(K), L)` (and the column and
+vector forms) in its body, and a cell may declare its own bare local
+`eachrow(b[1:n[i], 1:K]) .~ …`. The law's arguments are that index's values,
+so a factor may come from the cell's own draws, `MvNormalCholesky(zeros(K),
+tau .* L)` with `tau[1:K] .~ Exponential.(1)` in the same body. Extents come
+from data per index; empty indices hold `0 × K` arrays. Coordinates are
+`v.b.<i>.<row>.<col>`, and `constrain(layout, u).v.b` holds one matrix per
+index.
+
+The cell adds the slices' density with that index's arguments, the density
+the model-level declaration uses, and the cells stay one retained plate
+iteration each. A scoped `merge` of the non-centred body per cell
+(`v[i].z[1:n[i], 1:2] .~ Normal.(0, 1)`, `v[i].b = v[i].z * transpose(L)`,
+0.1.309) replaces the declaration and gives the same coordinates and log
+density as the hand-written non-centred plate.
+
+Before, the submodel was refused, with and without the overlay: "submodel
+`law` is called per cell (…), so its body holds what a cell holds: … unsupported
+statement: `eachrow(b[1:n, 1:K]) .~ MvNormalCholesky(zeros(K), L)`". The
+hand-written cell was refused too: "cell responses sample `name[i]` exactly".
+Refused with what is supported: `Dirichlet`, `Ordered` and the other slice
+laws per index, cells over `levels(…)`, and axes other than `1:n`.
+
 ## 0.1.320
 
 `merge` replaces complete indexed declarations inside anonymous `@plate`
