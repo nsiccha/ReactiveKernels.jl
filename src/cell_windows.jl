@@ -2431,8 +2431,9 @@ _cell_row_role(role) =
 
 # `outlined` are the ids of the recipes a cell lowering outlined (`_cell_outline`);
 # `blocked`, when given, collects the ids of the producers whose values a reader
-# asks for at rows but that have no row form; `known` keeps the forms of recipes
-# already analyzed, by recipe.
+# asks for at rows but that have no row form, or a product's form that lacks the
+# shape the read needs because its right operand is an expression; `known` keeps
+# the forms of recipes already analyzed, by recipe.
 function _cell_pushdowns(p::Plan; outlined::Set{Int} = Set{Int}(),
                          blocked::Union{Nothing,Set{Int}} = nothing,
                          known::IdDict{Recipe,Any} = IdDict{Recipe,Any}(),
@@ -2544,6 +2545,11 @@ function _cell_pushdowns(p::Plan; outlined::Set{Int} = Set{Int}(),
         end
         if !fits(cid, role)
             refused[cid] = :unshaped
+            # A product whose right operand is an expression knows its shape
+            # once that operand is outlined into a value of its own.
+            f = form(cid)
+            blocked === nothing || f.kind !== :product || f.operand != 0 ||
+                push!(blocked, only(producers[cid]).id)
             return
         elseif !operands_fit(cid)
             refused[cid] = :operands
@@ -2672,8 +2678,11 @@ end
 
 # The split parts of recipe `r` (`_partial_split_parts`) with the nodes to
 # outline whole marked, or `nothing`: each node in a named-operand position
-# that holds no such node itself. A node holding a marked one is split around
-# it (`_partial_emit_split!`).
+# that holds no such node itself, and each right operand of a product `A * B`
+# whatever it holds. The product reads that operand whole, so nothing inside
+# it is read at rows, and its row form needs it named to know its shape
+# (`z * transpose(tau .* L)` reads as `Lt = transpose(tau .* L); z * Lt`). A
+# node holding a marked one is split around it (`_partial_emit_split!`).
 function _cell_outline_nodes(r::Recipe)
     found = _cell_outline_alternatives(r)
     isempty(found) ? nothing : first(found)
@@ -2699,11 +2708,17 @@ function _cell_marked_nodes(r::Recipe, parts)
     nodes = parts.split.nodes
     index = IdDict{Any,Int}(node.expr => i for (i, node) in enumerate(nodes))
     named = falses(length(nodes))
+    whole = falses(length(nodes))
     function walk(ex)
         ex isa Expr && !(ex.head in (:quote, :inert)) || return
-        for child in (_cell_dotted_call(ex) ? ex.args[2].args : ex.args)
+        product = ex.head === :call && length(ex.args) >= 3 &&
+            _kernel_split_callee_name(ex.args[1]) === :*
+        for (position, child) in enumerate(_cell_dotted_call(ex) ? ex.args[2].args : ex.args)
             i = get(index, child, 0)
-            i == 0 || (named[i] = _cell_named_operand(ex, child))
+            if i != 0
+                named[i] = _cell_named_operand(ex, child)
+                whole[i] = named[i] && product && position >= 3
+            end
             walk(child)
         end
     end
@@ -2712,7 +2727,17 @@ function _cell_marked_nodes(r::Recipe, parts)
     below = falses(length(nodes))
     for (i, node) in enumerate(nodes)          # post-order: kids come first
         below[i] = any(k -> named[k] || below[k], node.kids)
-        marked[i] = named[i] && !below[i]
+        marked[i] = named[i] && (whole[i] || !below[i])
+    end
+    # A node outlined whole holds its subexpressions: none is outlined apart.
+    function unmark!(i)
+        for k in nodes[i].kids
+            marked[k] = false
+            unmark!(k)
+        end
+    end
+    for i in reverse(eachindex(nodes))        # parents before their kids
+        marked[i] && whole[i] && unmark!(i)
     end
     any(marked) ? (; parts, marked = collect(marked)) : nothing
 end

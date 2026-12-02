@@ -2128,6 +2128,85 @@ end
     @test occursin("axis 3 has length 2", sprint(showerror, err))
 end
 
+# A product reads its right operand whole, whether the operand is named or an
+# inline expression: `z * transpose(tau .* L)` keeps a column of the product at
+# the cell's rows, as `Lt = transpose(tau .* L); z * Lt` does. Before, the
+# inline operand left the product's shape unknown at rows (`:unshaped`), so
+# `locality = :error` refused the cell (todo `1i376yb`, from snag
+# `partition-locali-a856f493`). The product's left factor `z` is read at the
+# cell's group row only.
+@kernel _cell_inline_operand(z::Matrix{Float64}, tau::Vector{Float64},
+                             L::Matrix{Float64}, g::Vector{Int},
+                             y::Vector{Float64}) = begin
+    b = z * transpose(tau .* L)
+    first_column = b[:, 1]
+    eta = first_column[g]
+    dens = plate(eta, y) do ei, yi
+        -(yi - ei)^2 / 2
+    end
+    total = sum(dens)
+    return total
+end
+@kernel _cell_named_operand(z::Matrix{Float64}, tau::Vector{Float64},
+                            L::Matrix{Float64}, g::Vector{Int},
+                            y::Vector{Float64}) = begin
+    Lt = transpose(tau .* L)
+    b = z * Lt
+    first_column = b[:, 1]
+    eta = first_column[g]
+    dens = plate(eta, y) do ei, yi
+        -(yi - ei)^2 / 2
+    end
+    total = sum(dens)
+    return total
+end
+function _cell_operand_data(n; G = 4)
+    z = [0.1 * ((r * 7 + c * 3) % 5 - 2) + 0.05 * c for r in 1:G, c in 1:2]
+    tau = [0.7, 1.3]
+    L = [1.0 0.0; 0.6 0.8]
+    g = [mod1(3i, G) for i in 1:n]
+    y = [cos(i / 3) for i in 1:n]
+    (z, tau, L, g, y)
+end
+
+@testset "plate_cell: a product's inline right operand is read whole and keeps the product at rows" begin
+    have = (:z, :tau, :L, :g, :y)
+    args = _cell_operand_data(12)
+    z, tau, L, g, y = args
+    backend = AutoEnzyme(; mode = Enzyme.Reverse)
+    for kernel in (_cell_inline_operand, _cell_named_operand)
+        full = prepare(kernel; have, want = :dens)
+        dens = full(args...)
+        @test dens ≈ [-(y[i] - (z * transpose(tau .* L))[g[i], 1])^2 / 2 for i in eachindex(y)]
+        k = prepare(plate_cell(kernel, :dens; index = :i, locality = :error);
+                    have = (have..., :i), want = :dens_cell)
+        @test all(k(args..., i) ≈ dens[i] for i in eachindex(dens))
+        report = partition_locality(k)
+        entry(name) = only(e for e in report if e.value === name)
+        @test entry(:b).status === :rows && entry(:first_column).status === :rows
+        @test all(e.status !== :whole for e in report)
+        # The cell's cost does not grow with the groups of `z`.
+        allocated(G) = (a = _cell_operand_data(12; G); k(a..., 3); @allocated k(a..., 3))
+        @test allocated(4) == allocated(4_000)
+        # Native Reverse on `z` and `tau`: exact, and only the cell's group's row
+        # of `z` is read.
+        for i in (1, 6, 12)
+            ad = prepare_ad(k, backend, args..., i; active = (:z, :tau))
+            value, (dz, dtau) = ad_value_and_gradient(ad, args..., i)
+            @test value ≈ dens[i]
+            for c in CartesianIndices(z)
+                e = zeros(size(z)); e[c] = 1.0
+                @test dz[c] ≈ _cell_central(h -> full(z .+ h .* e, tau, L, g, y)[i], 0.0) atol = 1e-6
+            end
+            for c in eachindex(tau)
+                e = zeros(2); e[c] = 1.0
+                @test dtau[c] ≈ _cell_central(h -> full(z, tau .+ h .* e, L, g, y)[i], 0.0) atol = 1e-6
+            end
+            @test findall(r -> any(!iszero, dz[r, :]), axes(z, 1)) == [g[i]]
+        end
+    end
+end
+
 # A number among a `vcat`'s operands is that number, whichever number it is: an
 # integer is never the position of an input (snag `cell-vcat-litera-04f008d6`).
 # `0` and `3` are no input's position; `1` and `2` are those of `a` and `b`. The
