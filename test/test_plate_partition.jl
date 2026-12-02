@@ -1052,6 +1052,15 @@ end
         sum(-R[group_subject .== 3] .^ 2 ./ 2)
 end
 
+# A guarded plan can retain broadcast wrappers inside its array of operands.
+# `Extruded` has identity equality, so even an untouched deepcopy differs.
+# Compare its contents, preserving every array element and broadcast flag.
+_pp_plan_contents(x) = x
+_pp_plan_contents(x::Tuple) = map(_pp_plan_contents, x)
+_pp_plan_contents(x::AbstractArray) = map(_pp_plan_contents, x)
+_pp_plan_contents(x::Base.Broadcast.Extruded) =
+    (; x = _pp_plan_contents(x.x), x.keeps, x.defaults)
+
 @testset "plate_partition: a plan per label" begin
     # With a plan port the body reads its integer bookkeeping (rows, unions,
     # positions, checks) from the port, computed once per label by
@@ -1075,10 +1084,10 @@ end
     for s in 1:5
         @test planned(d.u, s, plans[s]) ≈ plain(d.u, s)
         @test partition_footprint(planned, d.u, s, nothing).u == partition_footprint(plain, d.u, s).u
-        before = deepcopy(plans[s])
+        before = map(_pp_plan_contents, plans[s])
         for scale in (2.0, -1.0, 1.0)
             @test planned(scale .* d.u, s, plans[s]) ≈ plain(scale .* d.u, s)
-            @test all(isequal(plans[s][i], before[i]) for i in eachindex(before)
+            @test all(isequal(_pp_plan_contents(plans[s][i]), before[i]) for i in eachindex(before)
                       if before[i] isa AbstractArray)
         end
     end
