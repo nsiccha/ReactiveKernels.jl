@@ -16,6 +16,13 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.479
+
+Cached bound preparation respects `RK_READONLY_SLICES` when exemplars
+enable read-only slice lowering. Preparing the same graph with the setting
+changed now selects the requested copying or in-place program instead of
+reusing whichever was prepared first.
+
 ## 0.1.478
 
 The stable rewrites read a logarithm through a product with a literal one:
