@@ -84,4 +84,41 @@ end
     end
 end
 
+# Without `partitioned`, `locality = :warn` computes `sigma_t`'s transform inside
+# the region of the partitions that read it. Its argument check (`sigma_t.u`)
+# runs there too: emitted before that region, it read a name the body had not
+# bound, and the whole-partition query and sampler threw `UndefVarError:
+# sigma_t.u not defined` (todo 1ktnl1p; fixed by c705d05f2, snag
+# partition-footpr-0dfffb55). The model is built twice, so the second build is
+# served from the cached one while the first is alive.
+@testset "a whole-partition query and sampler check a transform inside its region" begin
+    builds = map(1:2) do _
+        plan = lower_rkppl(MODEL, DATA; conditioned=(:y, :t), mod=@__MODULE__)
+        bound = bind_data(plan, DATA)
+        bound, build_kernel(bound)
+    end
+    for (bound, built) in builds
+        layout = built.layout
+        u0 = unconstrain(layout, (; sigma=0.8, sigma_t=1.3, a=0.2, Z=[0.3, -0.4, 0.1, 0.5, -0.2, 0.25]))
+        point = copy(u0)
+        point[positions(layout, :Z)] .+= 0.15 .* (1:6)
+        query = prepare_partition(built, bound, (:y, :t); by=BY, locality=:warn)
+        for label in (1, 2, 3)
+            @test query(point, label) ≈ reference(layout, point, label)
+        end
+        for compact in (true, false)
+            sampler = prepare_partition_sampler(built, bound, (:y, :t), u0; by=BY,
+                backend=BACKEND, compact, locality=:warn)
+            for label in (1, 3, 2)
+                footprint = partition_footprint(sampler, label)
+                gradient = zeros(compact ? length(footprint) : length(point))
+                value, _ = partition_value_and_gradient!(sampler, gradient, point, label)
+                @test value ≈ reference(layout, point, label)
+                expected = central_gradient(v -> reference(layout, v, label), point)
+                @test gradient ≈ (compact ? expected[footprint] : expected) atol = 1e-7
+            end
+        end
+    end
+end
+
 end

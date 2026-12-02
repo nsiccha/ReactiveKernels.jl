@@ -225,6 +225,7 @@ const _PPL_TEST_FILES = (
     "test_latent_plate_axes.jl",
     "test_response_value_contracts.jl",
     "test_latent_prior_inputs.jl",
+    "test_latent_prior_guarded_gathers.jl",
     "test_latent_prior_selection.jl",
     "test_matrix_ir.jl",
     "test_array_values.jl",

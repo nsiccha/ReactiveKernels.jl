@@ -16,6 +16,44 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.1.313
+
+A binding without the observed array (a design binding for prediction, or a
+fit rebound without `y`) works when the observation loop runs over an
+authored range, `@plate for i in 1:N` or `1:3`, as it does over
+`eachindex(x)`. Before, when the observation's location read no per-index
+data (`y[i] ~ Normal(z[i], 0.5)` with a latent `z`), binding refused with
+`ContractValidationError: [y_resp] response slice :(y[1:N]) indexes outside
+(1,)`. The absent response now covers the range's selected entries, whose
+bounds are source literals or data: `predictive_targets(...).y.dims ==
+(N,)`, and predictive draws equal those of the fitted binding at the same
+seed and parameters. One program still serves the fitted and the absent
+binding.
+
+Three repairs to behaviour since 0.1.291 (`7d0f69c2d`, `919894f09`), each restoring what the
+tests and `rkppl-use` describe:
+
+- **A response loop over its own indices binds without the response.** In
+  `@plate for i in eachindex(y); y[i] .~ D.(…); end` (also `axes(y, d)` and `y[:]`) the
+  program read `y` to select the loop's other operands, so a binding without `y` refused
+  predictive queries ("this binding leaves `y` absent …, and this query reads it"). Binding
+  now supplies those indices as the internal input `_rkppl_range_<label>`, from `y` or
+  from its sized stand-in when `y` is absent. One program still serves both bindings.
+- **A dotted cell observed as one value per index draws one value per index.**
+  `predictive_targets` reported `kind = :cells` for every dotted cell, so `y[i] .~
+  Normal.(a + sum(times[rows[i]]), s)` with `y` absent drew one-entry vectors. A dotted
+  cell now draws arrays per index only when its response holds arrays (the bound value, or
+  the type the built program gives an absent one). When an opaque helper hides an array
+  location, drawing and the raw predictive cut again refuse with the error naming
+  `response_cell_ranks`, instead of drawing as if each index held one value. Densities keep
+  Julia's broadcasting.
+- **A latent prior's gathered argument is checked at binding again.**
+  `@plate for j in eachindex(index); z[j] ~ Normal(0, scale[index[j]]); end` with an
+  `index` entry outside `scale`'s declared positions bound silently and failed later with
+  `BoundsError`. Binding now refuses it ("… holds indices outside 1:2"), naming the
+  latent. Entries no cell selects are still not read. Conditional argument reads and cells
+  chosen by sampled values keep Julia's bounds check at evaluation.
+
 ## 0.1.312
 
 Two computed data definitions that share a graph node, such as two calls to

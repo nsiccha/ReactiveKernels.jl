@@ -2135,6 +2135,14 @@ _selection_anchor(plan::StructuralPlan, r::LikelihoodSpec) =
 _range_index_expr(r::LikelihoodSpec) = r.range.args[2] === :(:) ?
     Expr(:call, :eachindex, r.response) : r.range.args[2]
 
+# The program's indices of a ranged response: the bound input when the loop
+# runs over the response's own indices (`_bind_response_range_indices!`).
+function _range_index_read(plan::StructuralPlan, r::LikelihoodSpec)
+    input = _response_range_input(r.label)
+    haskey(plan.columns, input) && return input
+    return :(collect($(_range_index_expr(r))))
+end
+
 # The bound values whose broadcast rows `_response_rows` measures: the
 # response (or its selection) and the per-observation columns its
 # broadcast domain reads; structured responses keep their row contract.
@@ -2499,7 +2507,7 @@ function _cell_broadcast_group(plan::StructuralPlan, response::Symbol, node::Sym
     selected_lanes = Dict{Symbol,Symbol}()
     if selection !== nothing && selection.range isa Expr
         idx = Symbol(:_ppl_range_indices_, selection.label)
-        push!(selection_stmts, :($idx = collect($(_range_index_expr(selection)))))
+        push!(selection_stmts, :($idx = $(_range_index_read(plan, selection))))
         for (i, value) in enumerate(lanes)
             value !== response && _selected_cell_value(plan, selection, value) && continue
             selected = Symbol(:_ppl_range_group_, selection.label, :_, i)
@@ -2861,7 +2869,7 @@ end
 function _ranged_response_stmts(r, plan, stmts)
     idx = Symbol(:_ppl_range_indices_, r.label)
     selected = Symbol(:_ppl_range_response_, r.label)
-    pre = Expr[:($idx = collect($(_range_index_expr(r))))]
+    pre = Expr[:($idx = $(_range_index_read(plan, r)))]
     push!(pre, Expr(:(=), selected, Expr(:ref, r.response, idx, r.range.args[3:end]...)))
     aliases = Dict{Symbol,Symbol}(r.response => selected)
     if r.response in plan.indexed_observations
