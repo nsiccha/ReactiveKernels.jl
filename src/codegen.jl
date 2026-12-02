@@ -4187,6 +4187,10 @@ end
 
 # The guard terms a movable argument needs: each of its inputs has one of
 # `_PLATE_MOVABLE_INPUT_TYPES`. None when the plan is ordered without them.
+# The terms follow the checks' arguments in plan order, one per input: value
+# ids differ between two builds of one program, so an order read from a `Dict`
+# of them would give the same program two guards and two compiled types
+# (test_fresh_module.jl, "one program built twice compiles once").
 function _plate_movable_guard(inner::Plan, type_of)
     _plate_guards_ordered(inner; movable = Dict{ValueId,Recipe}()) && return Any[]
     g = inner.graph
