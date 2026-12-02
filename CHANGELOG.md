@@ -16,6 +16,14 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.490
+
+Compiled reactive getters call shared dependency getters instead of copying
+their ancestor expressions at every input occurrence. Repeated inputs and
+reconvergent graphs no longer expand into an exponential getter body. Reads
+retain lazy validity checks, frozen cut points, input evaluation order and
+per-instance nonallocating buffers.
+
 ## 0.1.489
 
 `cpp_source` generates static Enzyme reverse adapters for owned
