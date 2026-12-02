@@ -1867,7 +1867,16 @@ function _kernel_inline_endpoint_call(endpoint::KernelSpec, endpoint_name,
             # recipes spliced from a differently scoped child endpoint. A
             # validated bare function operation also keeps its defining module.
             actual_inputs = Any[expr_of[canon_id(g, v.id)] for v in r.inputs]
-            inlined = Expr(:call, QuoteNode(r.op), actual_inputs...)
+            # A nested operation's companion has execution copies of its
+            # embedded objects. Keep the recipe source on the provenance
+            # wrapper so source translators can recover those objects even
+            # after this recipe no longer belongs to the caller's plan.
+            op = r.op
+            if op isa _KernelSourceOp
+                op = _KernelSourceOp(Val(op.token), Val(op.form), op.f,
+                    op.ignored_throws, op.call_identity, op.mod, r.source)
+            end
+            inlined = Expr(:call, QuoteNode(op), actual_inputs...)
             outs = Symbol[bind_name(v) for v in r.outputs]
             for (v, temp) in zip(r.outputs, outs)
                 expr_of[canon_id(g, v.id)] = temp

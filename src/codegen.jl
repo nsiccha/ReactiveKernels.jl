@@ -9002,6 +9002,8 @@ Base.@nospecializeinfer _execution_copy_object(c::_ExecutionCopier,
 
 Base.@nospecializeinfer function _execution_copy_object(c::_ExecutionCopier,
                                                         @nospecialize(op::_KernelSourceOp))
+    # The retained recipe source belongs to translation, not execution: it
+    # contains exactly the build-specific objects this copy canonicalizes.
     _KernelSourceOp(Val(_EMBEDDED_SOURCE_TOKEN), Val(getfield(op, :form)),
                     _execution_copy(c, getfield(op, :f)),
                     _execution_copy(c, getfield(op, :ignored_throws)),

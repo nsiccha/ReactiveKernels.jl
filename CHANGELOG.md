@@ -16,6 +16,23 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.486
+
+`cpp_source` now emits a kernel whose loop calls another looping kernel,
+including a law endpoint that calls a sibling endpoint inside a lazy branch.
+This fixes EpiNow2's `gen_R` and `r` trajectory emission, which failed with
+"the embedded prepared kernel for standardized is an execution copy whose
+plan was discarded". Composed operations retain the source needed to recover
+their embedded children; native execution copies still discard that metadata.
+Nested loops keep their runtime bounds and branches keep their lazy behavior
+in both C++ runtimes.
+
+Typed integer rounding, `floor(T, x)` and `ceil(T, x)`, now uses the existing
+rounding and checked integer-conversion operations. EpiNow2's growth trajectory
+uses `floor(Int, x)`, which previously failed during emission with an argument
+count error. Nonfinite or out-of-range results keep the integer-conversion
+error (portable status 7).
+
 ## 0.1.485
 
 JAX plates broadcast singleton axes of matching-rank mapped operands before

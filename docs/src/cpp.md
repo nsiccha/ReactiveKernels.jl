@@ -127,11 +127,11 @@ fresh vector storage, explicit copies, reductions, plates and scans. Scans suppo
 carries and numerical history storage. Empty sequences execute no cell or step.
 See [Sequential recurrences](scan.md) for the authored scan contract.
 
-A law or other method-bearing kernel can be constructed and called inside a
-lazy branch arm or inside an authored loop, for example
-`acc += normal(mu, sigma).cdf(x[i])` in a `for` loop. A kernel whose own loop
-makes such a call cannot yet be called inside another kernel's loop; call it
-as a recipe of its own, outside that loop, instead.
+Construct and call a law or other method-bearing kernel inside a lazy branch
+or loop: `acc += normal(mu, sigma).cdf(x[i])`. A kernel whose loop makes this
+call can itself run inside another kernel's loop. Each
+loop keeps its runtime bounds, and a lazy endpoint branch runs only its
+selected arm.
 
 `LogExpFunctions.log1mexp(x)`, `log(1 - exp(x))`, translates to the library's
 own lazy choice between `log1p(-exp(x))` below `x = log(1/2)` and
@@ -142,8 +142,9 @@ the selected form.
 Scalar `ifelse` evaluates its condition and both value operands in source order
 before selecting a result. Its value operands must have the same supported
 scalar numerical type. Unlike a lazy `if`, an invalid unused operand still
-raises an error. Scalar `float` preserves Julia's result type, including
-`Float32` inputs and integer-to-`Float64` conversion.
+raises an error. Scalar `float` preserves `Float32` and converts integers to
+`Float64`. Typed `floor(T, x)` and `ceil(T, x)` round then perform checked
+integer conversion.
 Scalar `zero`, `one` and `floatmax` use the operand's type while retaining
 evaluation of an instance argument. Recorded helpers can provide fixed
 algorithm literals; numerical model settings still belong in runtime HAVEs.
