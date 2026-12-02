@@ -18,6 +18,15 @@ are recorded in the git history only.
 
 ## 0.1.462
 
+- A plate's run-time type guard reads a view of an `Array`, and a view of such
+  a view, like the array itself: the element type comes from the storage's
+  type parameter, and no eltype method is called. A plate with authored checks
+  whose operand is a gathered view (`z[group]`: a view through bound indices of
+  a parameter block that is a view of the parameter vector) then runs its loop
+  without checks; before, the guard answered `Any` for every `SubArray` and
+  each call ran the checked loop. A view of anything but an `Array` is still
+  not read.
+
 - A plate's checked loop calls a lazy branch whose arm holds a rebuilt branch
   on concrete types. With bound observations, preparation rebuilds a branch
   around the parts it computes from them and makes an arm it cuts there a

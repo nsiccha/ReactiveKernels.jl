@@ -4134,6 +4134,23 @@ _authored_cell_contract(p::Plan) = !isempty(p.checks) || any(
     _plate_guard_primitive(element) ? element : Any
 end
 
+# A view of an `Array` reads the array's own entries, so its cells have the
+# array's element type. It is read from the type parameters, as for the `Array`
+# itself and not through an eltype method, and from the storage's parameter
+# rather than the view's own, which the view's constructor does not check. A
+# view of such a view is the same storage. A gathered operand is one (`z[group]`
+# as a view through bound indices, `_readonly_gather_runs`, of a parameter
+# block that is itself a view of the parameter vector): without this method the
+# guard reads `Any` for it and every call runs the checked loop.
+@inline function _plate_guard_argument_type(::Type{V}, atomic::Bool = false) where {V<:SubArray}
+    atomic && return V
+    element = _plate_guard_view_element(V)
+    _plate_guard_primitive(element) ? element : Any
+end
+_plate_guard_view_element(::Type{<:SubArray{<:Any,<:Any,P}}) where {P} = _plate_guard_view_element(P)
+_plate_guard_view_element(::Type{<:Array{T}}) where {T} = T
+_plate_guard_view_element(::Type) = Any
+
 # Static evidence starts before broadcastable; runtime guard reflection starts
 # after it. Do not infer the projected type from the source container alone.
 function _plate_contract_argument_type(T, atomic::Bool)
