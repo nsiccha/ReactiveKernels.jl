@@ -389,6 +389,33 @@ const merge_scoped_nested_variant = Base.merge(merge_scoped_nested, quote
     s.t = exp(s.w)
 end)
 
+# A plate cell's unnamed shared value is named by `_kernel_gensym`, whose
+# name carries the fingerprint of its model's source, so two models that
+# lower to the same plan name it differently. Plans compare after numbering
+# those names in order of appearance.
+function _selected_names!(found, x)
+    if x isa Symbol
+        for m in eachmatch(r"##_rkppl_selected#\d+", String(x))
+            Symbol(m.match) in found || push!(found, Symbol(m.match))
+        end
+    elseif x isa Expr
+        foreach(a -> _selected_names!(found, a), x.args)
+    elseif x isa QuoteNode
+        _selected_names!(found, x.value)
+    elseif x isa NamedTuple || x isa Tuple || (x isa AbstractArray && !(x isa AbstractRange))
+        foreach(v -> _selected_names!(found, v), x)
+    elseif x isa AbstractDict
+        foreach(kv -> (_selected_names!(found, kv[1]); _selected_names!(found, kv[2])), x)
+    elseif parentmodule(typeof(x)) === ReactiveKernelsPPL &&
+            isstructtype(typeof(x)) && fieldcount(typeof(x)) > 0
+        foreach(f -> _selected_names!(found, getfield(x, f)), fieldnames(typeof(x)))
+    end
+    return found
+end
+_selected_canon(plan) = _test_scope_alpha(plan, Dict(s => Symbol("##selected#", k)
+    for (k, s) in enumerate(_selected_names!(Symbol[], plan))))
+_merge_plans_equal(a, b) = _plans_equal(_selected_canon(a), _selected_canon(b))
+
 # The overlaid model has the plan, the coordinates and the density of each
 # twin, and the law it was derived from is unchanged.
 function _merge_scoped_checks(law, overlay, twins, data, observed)
@@ -403,14 +430,15 @@ function _merge_scoped_checks(law, overlay, twins, data, observed)
     u = [0.3 * sin(k) for k in 1:bm.layout.total]
     value(built, plan) = Base.invokelatest(prepare_query(built, plan, :sampler), u)
     for twin in twins
-        @test _plans_equal(lower(merged), lower(twin))
+        @test _merge_plans_equal(lower(merged), lower(twin))
         pt = bound(twin)
         bt = build_kernel(pt)
         @test coordinate_names(bt.layout) == coordinate_names(bm.layout)
         @test value(bm, pm) == value(bt, pt)
     end
+    coordinates(m) = collect(coordinate_names(build_kernel(bound(m)).layout))
     return (; merged, names = collect(coordinate_names(bm.layout)),
-        centred = collect(coordinate_names(build_kernel(bound(law)).layout)), lower)
+        centred = coordinates(law), lower, coordinates)
 end
 
 @testset "merge appends a fresh local in a call's scope" begin
@@ -529,7 +557,7 @@ _merge_cell_model(call) = RKPPLModel(Expr(:block,
             v[j].z[1:n[j]] .~ Normal.(0, 1)
             v[j].b = v[j].z .* v[j].tau
         end)
-        @test _plans_equal(got.lower(renamed), got.lower(got.merged))
+        @test _merge_plans_equal(got.lower(renamed), got.lower(got.merged))
         # refused: a per-cell call's local is read as the cell reads it, `v[i].z` (rkppl-use §12, per-cell calls); the column path names no declaration.
         @test_throws SurfaceLoweringError got.lower(Base.merge(law, :(v.b = v.z .* v.tau)))
         # refused: an index other than the cell's reads the plate's loop variable `i` as something else (the index binds the cell index, rkppl-use §12).
@@ -541,9 +569,8 @@ _merge_cell_model(call) = RKPPLModel(Expr(:block,
         # refused: a pin removes a declaration from the program, and a per-cell call's locals are not pinned (rkppl-use §12).
         @test_throws "merge(model, :(v[i].tau = 0.3))" got.lower(Base.merge(law, (; var"v.tau" = 0.3)))
         # The definition that refusal names replaces the declaration in every cell.
-        has_tau(plan) = any(p -> occursin("tau", String(p.name)), plan.parameters)
-        @test has_tau(got.lower(law))
-        @test !has_tau(got.lower(Base.merge(law, :(v[i].tau = 0.3))))
+        @test got.coordinates(Base.merge(law, :(v[i].tau = 0.3))) ==
+            Symbol.(["v.b.1.1", "v.b.1.2", "v.b.2.1", "v.b.2.2", "v.b.2.3"])
     end
     @testset "a nested call's local, and a variant's relative edit" begin
         model(nested) = _merge_cell_model(:($nested()))
@@ -557,8 +584,8 @@ _merge_cell_model(call) = RKPPLModel(Expr(:block,
         # refused: a variant's pin of a nested local would apply at every cell; per-cell pins are not supported (rkppl-use §12).
         @test_throws "merge(merge_scoped_nested, :(s.t = 0.7))" got.lower(model(:merge_cell_pinned_nested))
         # The definition that refusal names leaves no parameter in any cell.
-        @test !isempty(got.lower(law).parameters)
-        @test isempty(got.lower(model(:merge_cell_defined_nested)).parameters)
+        @test got.centred == Symbol.(["v.s.t.1", "v.s.t.2"])
+        @test isempty(got.coordinates(model(:merge_cell_defined_nested)))
     end
 end
 
