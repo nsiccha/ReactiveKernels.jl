@@ -1,5 +1,5 @@
 diff --git a/lib/Target/CBackend/CBackend.cpp b/lib/Target/CBackend/CBackend.cpp
-index c07ea16..e943e32 100644
+index c07ea16..5defc90 100644
 --- a/lib/Target/CBackend/CBackend.cpp
 +++ b/lib/Target/CBackend/CBackend.cpp
 @@ -300,7 +300,7 @@ raw_ostream &CWriter::printTypeString(raw_ostream &Out, Type *Ty,
@@ -179,7 +179,38 @@ index c07ea16..e943e32 100644
 
    std::string Name = GetValueName(&F);
 
-@@ -4961,6 +4969,13 @@ bool CWriter::lowerIntrinsics(Function &F) {
+@@ -4454,6 +4462,20 @@ void CWriter::visitCastInst(CastInst &I) {
+ void CWriter::visitSelectInst(SelectInst &I) {
+   CurInstr = &I;
+
++  // One condition choosing between two whole vectors. The helper below takes
++  // a condition for each element; C's conditional operator selects between
++  // the two vector structs.
++  if (I.getType()->isVectorTy() && !I.getCondition()->getType()->isVectorTy()) {
++    Out << "((";
++    writeOperand(I.getCondition(), ContextCasted);
++    Out << ") ? ";
++    writeOperand(I.getTrueValue(), ContextCasted);
++    Out << " : ";
++    writeOperand(I.getFalseValue(), ContextCasted);
++    Out << ")";
++    return;
++  }
++
+   Out << "llvm_select_";
+   printTypeString(Out, I.getType(), false);
+   Out << "(";
+@@ -4464,9 +4486,6 @@ void CWriter::visitSelectInst(SelectInst &I) {
+   writeOperand(I.getFalseValue(), ContextCasted);
+   Out << ")";
+   SelectDeclTypes.insert(I.getType());
+-  cwriter_assert(
+-      I.getCondition()->getType()->isVectorTy() ==
+-      I.getType()->isVectorTy()); // TODO: might be scalarty == vectorty
+ }
+
+ // Returns the macro name or value of the max or min of an integer type
+@@ -4961,6 +4980,13 @@ bool CWriter::lowerIntrinsics(Function &F) {
    return LoweredAny;
  }
 
@@ -193,7 +224,7 @@ index c07ea16..e943e32 100644
  void CWriter::visitCallInst(CallInst &I) {
    CurInstr = &I;
 
-@@ -4981,7 +4996,11 @@ void CWriter::visitCallInst(CallInst &I) {
+@@ -4981,7 +5007,11 @@ void CWriter::visitCallInst(CallInst &I) {
    const AttributeList &PAL = I.getAttributes();
    bool isStructRet = I.hasStructRetAttr();
    if (isStructRet) {
@@ -206,7 +237,7 @@ index c07ea16..e943e32 100644
      Out << " = ";
    }
 
-@@ -5063,7 +5082,8 @@ void CWriter::visitCallInst(CallInst &I) {
+@@ -5063,7 +5093,8 @@ void CWriter::visitCallInst(CallInst &I) {
      }
      // Check if the argument is expected to be passed by value.
      if (I.getAttributes().hasAttributeAtIndex(ArgNo + 1, Attribute::ByVal))
@@ -216,7 +247,7 @@ index c07ea16..e943e32 100644
      else
        writeOperand(*AI, ContextCasted);
      PrintedArg = true;
-@@ -5849,19 +5869,18 @@ void CWriter::visitExtractValueInst(ExtractValueInst &EVI) {
+@@ -5849,19 +5880,18 @@ void CWriter::visitExtractValueInst(ExtractValueInst &EVI) {
  }
 
  [[noreturn]] void CWriter::errorWithMessage(const char *message) {
