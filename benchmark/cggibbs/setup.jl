@@ -2,13 +2,11 @@
 # the two non-stdlib helpers the driver uses directly.
 import Pkg
 repo = dirname(dirname(@__DIR__))            # benchmark/cggibbs -> repo root
+include(joinpath(repo, "deps", "source_dependencies.jl"))
 Pkg.activate(@__DIR__)
-Pkg.develop(path = repo)
+Pkg.develop([Pkg.PackageSpec(path = repo); rk_source_dependencies()])
 Pkg.add(["StableRNGs", "LogExpFunctions"])
-# cggibbs_vs_nuts.jl additionally needs the NUTS baseline + ESS tooling
-# (AdvancedHMC pinned to the repo's 0.8.6):
-Pkg.add([Pkg.PackageSpec(name = "AdvancedHMC", version = "0.8.6"),
-         Pkg.PackageSpec(name = "MCMCDiagnosticTools"),
-         Pkg.PackageSpec(name = "LogDensityProblems")])
+# The historical AdvancedHMC comparison is retired; the native driver needs
+# neither that inference stack nor its comparison-only environment.
 Pkg.precompile()
 println("cggibbs env ready at ", @__DIR__)

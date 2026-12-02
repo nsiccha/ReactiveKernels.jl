@@ -1,3 +1,5 @@
+error("This historical comparison is retired: it depends on an excluded inference stack. See benchmark/README.md#retired-comparison-drivers.")
+
 using ReactiveKernels, BenchmarkTools, BridgeStan
 using BayesianRegressionModels, Turing, StanBlocks, WarmupHMC
 using DifferentiationInterface: AutoEnzyme

@@ -7,6 +7,8 @@
 # transform discovery, and package loading are all outside timing. Gradient
 # performance belongs to the top-level AD benchmark and docs page.
 
+error("This historical comparison is retired: it depends on an excluded inference stack. See benchmark/README.md#retired-comparison-drivers.")
+
 import Pkg
 
 const _MNIST_LOGISTIC_COMPARISON_INNER = "RK_MNIST_LOGISTIC_COMPARISON_INNER"

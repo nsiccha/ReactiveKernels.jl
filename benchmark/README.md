@@ -5,6 +5,30 @@ run by the documentation build. Historical measurements describe the revision,
 backend and workload recorded with them; rerun a driver before making a claim
 about a current release.
 
+## Retired comparison drivers
+
+The Turing, DynamicPPL, Mooncake and AdvancedHMC comparison paths are retired.
+Their launchers stop before installing dependencies or running a model. This
+includes `fair_posteriordb_*`, `faithful_*`, `all80_posteriordb`,
+`all_sides_gaussian_regression`, the Eight Schools and MNIST comparison
+launchers, `sum_to_zero_comparison`, `eval_throughput_comparison`,
+`brm_hsgp/compare.jl` and `cggibbs/cggibbs_vs_nuts.jl`. The PracticalBayes
+launcher is also retired because its dependency stack includes Bijectors.
+`all80_validate.jl` and `verify_rename.jl` use the retired all80 environment.
+
+The source bodies, `all80-env/` and `brm_hsgp/Project.toml` record historical
+experiments; they are not current installation recipes. Their old versions
+must not be used as evidence about today's packages. The retained receipts and
+their validators remain historical fixtures. Existing model and kernel code
+is retained; this retirement does not replace a scientific model or claim a
+new comparison result.
+
+The maintained distribution environment now uses WrenDists in place of the
+[archived ProbabilityMeasures package](https://github.com/JuliaBayes/ProbabilityMeasures.jl).
+Its new v3 receipts identify WrenDists explicitly. The native Gibbs setup
+continues to install only the helpers used by that driver. A dependency update
+does not itself run or authorize a new sampling or benchmarking campaign.
+
 | Area | Entry point |
 | --- | --- |
 | Distribution kernels | [Setup and workloads](distributions/README.md) |

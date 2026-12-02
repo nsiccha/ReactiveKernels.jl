@@ -43,22 +43,22 @@ jobs:
           - { julia-version: 'lts', julia-arch: x64, os: ubuntu-latest, test-shard: acceptance-runtime }
           - { julia-version: 'lts', julia-arch: x64, os: ubuntu-latest, test-shard: acceptance-benchmarks }
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         if: matrix.test-shard != 'acceptance-runtime'
       # Benchmark source-attestation tests compare current source with exact
       # historical receipt pins.  Give only that shard the required history;
       # the other matrix cells retain the ordinary shallow checkout.
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         if: matrix.test-shard == 'acceptance-runtime'
         with:
           fetch-depth: 0
       - name: Configure git for source dependencies
         run: git config --global url."https://x-access-token:${{ secrets.PAT_TOKEN }}@github.com/".insteadOf "https://github.com/"
-      - uses: julia-actions/setup-julia@v2
+      - uses: julia-actions/setup-julia@v3
         with:
           version: ${{ matrix.julia-version }}
           arch: ${{ matrix.julia-arch }}
-      - uses: julia-actions/cache@v2
+      - uses: julia-actions/cache@v3
       - name: Resolve pinned source dependencies
         run: julia --startup-file=no --project=. deps/source_dependencies.jl
       - uses: julia-actions/julia-buildpkg@v1
@@ -84,10 +84,10 @@ jobs:
       matrix:
         julia-version: ['1', 'pre']
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Configure git for source dependencies
         run: git config --global url."https://x-access-token:${{ secrets.PAT_TOKEN }}@github.com/".insteadOf "https://github.com/"
-      - uses: julia-actions/setup-julia@v2
+      - uses: julia-actions/setup-julia@v3
         with:
           version: ${{ matrix.julia-version }}
           arch: x64
@@ -103,26 +103,26 @@ jobs:
   nonallocating-integration:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Configure git for source dependencies
         run: git config --global url."https://x-access-token:${{ secrets.PAT_TOKEN }}@github.com/".insteadOf "https://github.com/"
-      - uses: julia-actions/setup-julia@v2
+      - uses: julia-actions/setup-julia@v3
         with:
           version: '1.10'
-      - uses: julia-actions/cache@v2
+      - uses: julia-actions/cache@v3
       - name: Test optional MutatingFunctions extension
         run: julia --startup-file=no test/run_nonallocating_integration.jl
 
   example-packages:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Configure git for source dependencies
         run: git config --global url."https://x-access-token:${{ secrets.PAT_TOKEN }}@github.com/".insteadOf "https://github.com/"
-      - uses: julia-actions/setup-julia@v2
+      - uses: julia-actions/setup-julia@v3
         with:
           version: '1.10'
-      - uses: julia-actions/cache@v2
+      - uses: julia-actions/cache@v3
       - name: Resolve nested example packages
         run: julia --startup-file=no --project=packages packages/setup.jl
       - name: Test nested example packages
@@ -142,13 +142,13 @@ jobs:
       matrix:
         shard: [1, 2, 3, 4, 5, 6, 7, 8]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Configure git for source dependencies
         run: git config --global url."https://x-access-token:${{ secrets.PAT_TOKEN }}@github.com/".insteadOf "https://github.com/"
-      - uses: julia-actions/setup-julia@v2
+      - uses: julia-actions/setup-julia@v3
         with:
           version: '1.10'
-      - uses: julia-actions/cache@v2
+      - uses: julia-actions/cache@v3
         with:
           # The shards share one environment; one cache entry serves them all.
           include-matrix: false
@@ -164,13 +164,13 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Configure git for source dependencies
         run: git config --global url."https://x-access-token:${{ secrets.PAT_TOKEN }}@github.com/".insteadOf "https://github.com/"
-      - uses: julia-actions/setup-julia@v2
+      - uses: julia-actions/setup-julia@v3
         with:
           version: '1'
-      - uses: julia-actions/cache@v2
+      - uses: julia-actions/cache@v3
       - name: Resolve native PPL acceptance dependencies
         run: julia --startup-file=no packages/setup_ppl_native.jl "$RUNNER_TEMP/rkppl-native"
       - name: Test native PPL on Julia-current

@@ -44,8 +44,9 @@ ReactiveKernelsSpecialFunctionsExt = "SpecialFunctions"
 ReactiveKernelsStatisticsExt = "Statistics"
 
 [sources]
-Distributions = {url = "https://github.com/nsiccha/Distributions.jl.git", rev = "83cec5e3a8a35167d54f19da9dc5afb54f59273e"}
-OutputSignatures = {url = "https://github.com/nsiccha/OutputSignatures.jl.git", rev = "f971381f760e91986b3a728a719341e7e7761f55"}
+Distributions = {url = "https://github.com/nsiccha/Distributions.jl.git", rev = "86db87cf8467e505debbddfb44f3af1a2fcf04b2"}
+SpecialFunctions = {url = "https://github.com/nsiccha/SpecialFunctions.jl.git", rev = "a7133884455881761321f4aa161aad0c68d42f5c"}
+OutputSignatures = {url = "https://github.com/nsiccha/OutputSignatures.jl.git", rev = "3bfb4c247fb349e0c209cad5e9af61da9d68a72d"}
 
 [compat]
 ChainRulesCore = "1"
@@ -55,10 +56,8 @@ Distributions = "0.25"
 Enzyme = "0.13"
 EnzymeCore = "0.8.1"
 Enzyme_jll = "0.0.0 - 0.0.301, 0.0.303 - 0.0"
-InteractiveUtils = "1"
 InverseFunctions = "0.1"
 LambertW = "1"
-Libdl = "1"
 LogExpFunctions = "0.3, 1.0.2"
 OutputSignatures = "0.1.6"
 MutatingFunctions = "0.1"
@@ -66,7 +65,6 @@ OrdinaryDiffEqBDF = "2.4"
 OrdinaryDiffEqLowOrderRK = "2.2"
 PrecompileTools = "1.2"
 Preferences = "1"
-Profile = "1"
 RuntimeGeneratedFunctions = "0.5"
 SLEEFPirates = "0.6.46"
 # Core does not use SciMLBase; current BDF and sensitivity weakdeps require 3.x.
@@ -75,7 +73,6 @@ SciMLSensitivity = "7.119"
 SpecialFunctions = "2"
 StableRNGs = "1"
 StaticArrays = "1"
-Statistics = "1"
 julia = "1.10"
 
 [extras]

@@ -1,7 +1,7 @@
 #!/usr/bin/env julia
 
 # Native scalar-distribution gallery benchmark. Writes a
-# `scalar-distribution-gallery-v2` receipt; the checked-in v1 receipts also carry
+# `scalar-distribution-gallery-v3` receipt; the checked-in v1 receipts also carry
 # historical Reactant cells, measured with ReactiveKernels' removed Reactant path.
 
 module ScalarDistributionGalleryComparison
@@ -13,7 +13,8 @@ using Dates
 using Distributions
 using LogExpFunctions: logistic
 using Printf
-using ProbabilityMeasures
+using WrenDists
+using DensityInterface: logdensityof
 using Random
 using ReactiveKernels
 using ReactiveKernelsDistributionKernels.DistributionKernelSources:
@@ -25,7 +26,6 @@ using TOML
 using .DistributionBenchmarkCases:
     SCALAR_GALLERY_FAMILIES, SCALAR_GALLERY_SIZES, scalar_family_inputs
 
-const PROBABILITY_MEASURES_SHA = "7cf3a6e112aaae2097b8d401b256d1bce635e03e"
 const DEFAULT_SIZES = SCALAR_GALLERY_SIZES
 const DEFAULT_ROUNDS = 5
 const FAMILIES = SCALAR_GALLERY_FAMILIES
@@ -89,35 +89,37 @@ distributions_beta(xs, a, b) =
 distributions_binomial(observed, n, logit) =
     sum(Distributions.logpdf.(Distributions.Binomial(n, logistic(logit)), observed))
 
-probability_measures_cauchy(xs, location, scale) = sum(
-    ProbabilityMeasures.logdensityof.(
-        ProbabilityMeasures.Cauchy(location, scale), xs))
-probability_measures_laplace(xs, location, scale) = sum(
-    ProbabilityMeasures.logdensityof.(
-        ProbabilityMeasures.Laplace(location, scale), xs))
-probability_measures_bernoulli(observed, logit) = sum(
-    ProbabilityMeasures.logdensityof.(
-        ProbabilityMeasures.Bernoulli(logistic(logit)), observed))
-probability_measures_lognormal(xs, location, log_scale) = sum(
-    ProbabilityMeasures.logdensityof.(
-        ProbabilityMeasures.LogNormal(location, exp(log_scale)), xs))
-probability_measures_exponential(xs, log_scale) = sum(
-    ProbabilityMeasures.logdensityof.(
-        ProbabilityMeasures.Exponential(exp(log_scale)), xs))
-probability_measures_geometric(observed, logitp) = sum(
-    ProbabilityMeasures.logdensityof.(
-        ProbabilityMeasures.Geometric(logistic(logitp)), observed))
-probability_measures_uniform(xs, lower, upper) = sum(
-    ProbabilityMeasures.logdensityof.(
-        ProbabilityMeasures.Uniform(lower, upper), xs))
-probability_measures_poisson(observed, log_rate) = sum(
-    ProbabilityMeasures.logdensityof.(
-        ProbabilityMeasures.Poisson(exp(log_rate)), observed))
-probability_measures_binomial(observed, n, logit) = sum(
-    ProbabilityMeasures.logdensityof.(
-        ProbabilityMeasures.Binomial(n, logistic(logit)), observed))
-# ProbabilityMeasures exposes no Gamma or Beta measure, so those comparator
-# cells stay blank rather than inventing a substitute implementation.
+wren_dists_cauchy(xs, location, scale) = sum(
+    logdensityof.(
+        Ref(WrenDists.Cauchy(location, scale)), xs))
+wren_dists_laplace(xs, location, scale) = sum(
+    logdensityof.(
+        Ref(WrenDists.Laplace(location, scale)), xs))
+wren_dists_bernoulli(observed, logit) = sum(
+    logdensityof.(
+        Ref(WrenDists.Bernoulli(logistic(logit))), observed))
+wren_dists_lognormal(xs, location, log_scale) = sum(
+    logdensityof.(
+        Ref(WrenDists.LogNormal(location, exp(log_scale))), xs))
+wren_dists_exponential(xs, log_scale) = sum(
+    logdensityof.(
+        Ref(WrenDists.Exponential(exp(log_scale))), xs))
+wren_dists_geometric(observed, logitp) = sum(
+    logdensityof.(
+        Ref(WrenDists.Geometric(logistic(logitp))), observed))
+wren_dists_uniform(xs, lower, upper) = sum(
+    logdensityof.(
+        Ref(WrenDists.Uniform(lower, upper)), xs))
+wren_dists_poisson(observed, log_rate) = sum(
+    logdensityof.(
+        Ref(WrenDists.Poisson(exp(log_rate))), observed))
+wren_dists_binomial(observed, n, logit) = sum(
+    logdensityof.(
+        Ref(WrenDists.Binomial(n, logistic(logit))), observed))
+wren_dists_gamma(xs, shape, log_rate) = sum(
+    logdensityof.(Ref(WrenDists.Gamma(shape, exp(-log_rate))), xs))
+wren_dists_beta(xs, a, b) = sum(
+    logdensityof.(Ref(WrenDists.Beta(a, b)), xs))
 
 function _measurement(f, args...; rounds::Int)
     benchmark = @benchmarkable $f($args...)
@@ -142,37 +144,37 @@ end
 
 _family_functions(::Val{:cauchy_location_scale}) = (;
     rk = rk_cauchy, distributions = distributions_cauchy,
-    probability_measures = probability_measures_cauchy)
+    wren_dists = wren_dists_cauchy)
 _family_functions(::Val{:laplace_location_scale}) = (;
     rk = rk_laplace, distributions = distributions_laplace,
-    probability_measures = probability_measures_laplace)
+    wren_dists = wren_dists_laplace)
 _family_functions(::Val{:bernoulli_logit}) = (;
     rk = rk_bernoulli, distributions = distributions_bernoulli,
-    probability_measures = probability_measures_bernoulli)
+    wren_dists = wren_dists_bernoulli)
 _family_functions(::Val{:lognormal_logscale}) = (;
     rk = rk_lognormal, distributions = distributions_lognormal,
-    probability_measures = probability_measures_lognormal)
+    wren_dists = wren_dists_lognormal)
 _family_functions(::Val{:exponential_logscale}) = (;
     rk = rk_exponential, distributions = distributions_exponential,
-    probability_measures = probability_measures_exponential)
+    wren_dists = wren_dists_exponential)
 _family_functions(::Val{:geometric_logit}) = (;
     rk = rk_geometric, distributions = distributions_geometric,
-    probability_measures = probability_measures_geometric)
+    wren_dists = wren_dists_geometric)
 _family_functions(::Val{:uniform_bounded}) = (;
     rk = rk_uniform, distributions = distributions_uniform,
-    probability_measures = probability_measures_uniform)
+    wren_dists = wren_dists_uniform)
 _family_functions(::Val{:poisson_lograte}) = (;
     rk = rk_poisson, distributions = distributions_poisson,
-    probability_measures = probability_measures_poisson)
+    wren_dists = wren_dists_poisson)
 _family_functions(::Val{:gamma_shape_rate}) = (;
     rk = rk_gamma, distributions = distributions_gamma,
-    probability_measures = nothing)
+    wren_dists = wren_dists_gamma)
 _family_functions(::Val{:beta_shapes}) = (;
     rk = rk_beta, distributions = distributions_beta,
-    probability_measures = nothing)
+    wren_dists = wren_dists_beta)
 _family_functions(::Val{:binomial_logit}) = (;
     rk = rk_binomial, distributions = distributions_binomial,
-    probability_measures = probability_measures_binomial)
+    wren_dists = wren_dists_binomial)
 
 function _family_case(family, n)
     tag = Val(Symbol(family))
@@ -211,15 +213,15 @@ function run_benchmark()
     for family in FAMILIES, n in _sizes()
         case = _family_case(family, n)
         reference = case.rk(case.native...)
-        has_pm = case.probability_measures !== nothing
+        has_wren = case.wren_dists !== nothing
         isapprox(case.distributions(case.native...), reference; rtol = 1e-11) ||
             error("native Distributions mismatch for $family at N=$n")
-        has_pm &&
-            !isapprox(case.probability_measures(case.native...), reference; rtol = 1e-11) &&
-            error("native ProbabilityMeasures mismatch for $family at N=$n")
+        has_wren &&
+            !isapprox(case.wren_dists(case.native...), reference; rtol = 1e-11) &&
+            error("native WrenDists mismatch for $family at N=$n")
 
         observed = Any[reference, case.distributions(case.native...)]
-        has_pm && push!(observed, case.probability_measures(case.native...))
+        has_wren && push!(observed, case.wren_dists(case.native...))
         denominator = max(abs(reference), eps(Float64))
         row = Dict{String,Any}(
             "family" => family,
@@ -231,22 +233,21 @@ function run_benchmark()
             "distributions_native" =>
                 _measurement(case.distributions, case.native...; rounds),
         )
-        if has_pm
-            row["probability_measures_native"] =
-                _measurement(case.probability_measures, case.native...; rounds)
+        if has_wren
+            row["wren_dists_native"] =
+                _measurement(case.wren_dists, case.native...; rounds)
         end
         push!(rows, row)
         @printf("family=%s N=%d complete\n", family, n)
     end
 
     receipt = Dict{String,Any}(
-        "schema" => "scalar-distribution-gallery-v2",
+        "schema" => "scalar-distribution-gallery-v3",
         "generated_at" => string(now(UTC), "Z"),
         "pins" => Dict(
             "reactivekernels_sha" => _git(repo, "rev-parse", "HEAD"),
             "reactivekernels_dirty" => dirty,
-            "probability_measures_sha" => PROBABILITY_MEASURES_SHA,
-            "probability_measures_version" => string(Base.pkgversion(ProbabilityMeasures)),
+            "wren_dists_version" => string(Base.pkgversion(WrenDists)),
             "distributions_version" => string(Base.pkgversion(Distributions)),
             "julia_version" => string(VERSION),
         ),

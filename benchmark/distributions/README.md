@@ -1,19 +1,21 @@
 # Distribution log-density benchmark environment
 
 This environment pins the packages used by
-`benchmark/distributions_comparison.jl`, including ProbabilityMeasures at the
-exact reviewed commit. From the repository root:
+`benchmark/distributions_comparison.jl`, including the maintained WrenDists
+package. ProbabilityMeasures was archived upstream on 2026-11-04; old receipts
+still identify that original comparator. From the repository root:
 
 ```sh
 julia --startup-file=no --project=benchmark/distributions benchmark/distributions/setup.jl
+julia --startup-file=no --project=benchmark/distributions benchmark/distributions/check_consumers.jl
 julia --startup-file=no --project=benchmark/distributions \
-  benchmark/distributions_comparison.jl --output=distribution-logdensity-v2.toml
+  benchmark/distributions_comparison.jl --output=distribution-logdensity-v3.toml
 julia --startup-file=no --project=benchmark/distributions \
   benchmark/scalar_distribution_gallery_comparison.jl \
-  --output=scalar-distribution-gallery-v2.toml
+  --output=scalar-distribution-gallery-v3.toml
 julia --startup-file=no --project=benchmark/distributions \
   benchmark/structured_distributions_comparison.jl \
-  --output=structured-distribution-logdensity-v2.toml
+  --output=structured-distribution-logdensity-v3.toml
 
 julia --startup-file=no benchmark/enzyme_variants.jl \
   --project=benchmark/distributions benchmark/distribution_gradients.jl \
@@ -23,14 +25,16 @@ julia --startup-file=no benchmark/receipts/validate_distribution_gradients.jl \
 ```
 
 The gradient benchmark runs once with the newest registered Enzyme and once
-with the host's local Enzyme `dogfood` source; the project's `=0.13.199` pin
-remains the historical receipt's version. The requested path receives the
+with the host's local Enzyme `dogfood` source. The environment is updated
+independently of historical receipts, which retain their original versions.
+The requested path receives the
 registered receipt; `distribution-gradient-v1.enzyme-dogfood.toml` and
 `distribution-gradient-v1.enzyme-variants.toml` are written beside it. Each
 variant's environment is derived from this project, together with
 ReactiveKernels' exact source dependencies. See `../ENZYME_VARIANTS.md`.
 
-The three log-density scripts write v2 receipts with native cells only. The
+The three log-density scripts write v3 receipts with native cells only and
+WrenDists-labelled comparator cells. The
 checked-in v1 receipts (`distribution-logdensity-v1.toml`,
 `scalar-distribution-gallery-v1.toml`,
 `structured-distribution-logdensity-v1.toml`) also carry Reactant cells,
@@ -50,7 +54,8 @@ family.
 
 The structured benchmark compares the exact build-executed MVN source against
 the public multivariate-Normal interfaces in Distributions and
-ProbabilityMeasures. The matched timing uses the covariance-Cholesky HAVE
+WrenDists (`MvNormalScale` takes the lower-triangular scale factor). The
+matched timing uses the covariance-Cholesky HAVE
 boundary. AR(1) is intentionally absent because neither comparison package
 exposes a native AR(1) distribution.
 

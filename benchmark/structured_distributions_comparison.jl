@@ -1,7 +1,7 @@
 #!/usr/bin/env julia
 
 # Native structured-distribution (MVN) benchmark. Writes a
-# `structured-distribution-logdensity-v2` receipt; the checked-in v1 receipts also
+# `structured-distribution-logdensity-v3` receipt; the checked-in v1 receipts also
 # carry historical Reactant cells, measured with ReactiveKernels' removed Reactant
 # path.
 
@@ -14,7 +14,8 @@ using Dates
 using Distributions
 using LinearAlgebra
 using Printf
-using ProbabilityMeasures
+using WrenDists
+using DensityInterface: logdensityof
 using Random
 using ReactiveKernels
 using ReactiveKernelsDistributionKernels.DistributionKernelSources:
@@ -24,7 +25,6 @@ using TOML
 
 using .DistributionBenchmarkCases: STRUCTURED_SIZES, mvn_inputs
 
-const PROBABILITY_MEASURES_SHA = "7cf3a6e112aaae2097b8d401b256d1bce635e03e"
 const DEFAULT_SIZES = STRUCTURED_SIZES
 const DEFAULT_ROUNDS = 5
 
@@ -38,7 +38,8 @@ end
 
 const MVN_EXAMPLE = _evaluate_source(MVNORMAL_SOURCE)
 
-_pm_logdensity(d, x) = ProbabilityMeasures.logdensityof(d, x)
+_wren_logdensity(d, x) = logdensityof(d, x)
+_wren_mvn(μ, chol) = WrenDists.MvNormalScale(μ, LowerTriangular(chol))
 _distributions_logpdf(d, x) = Distributions.logpdf(d, x)
 
 function _measurement(f, args...; rounds::Int)
@@ -78,7 +79,7 @@ function _output_path()
 end
 
 function _row(family, n, reference, native_values, rk_native, rk_native_args,
-              pm, dist, x, rounds)
+              wren, dist, x, rounds)
     Dict{String,Any}(
         "family" => family,
         "n" => n,
@@ -86,8 +87,8 @@ function _row(family, n, reference, native_values, rk_native, rk_native_args,
         "rk_native" => _measurement(rk_native, rk_native_args...; rounds),
         "distributions_native" =>
             _measurement(_distributions_logpdf, dist, x; rounds),
-        "probability_measures_native" =>
-            _measurement(_pm_logdensity, pm, x; rounds),
+        "wren_dists_native" =>
+            _measurement(_wren_logdensity, wren, x; rounds),
     )
 end
 
@@ -104,31 +105,30 @@ function run_benchmark()
     mvn_kernel = MVN_EXAMPLE.kernel
     for n in _sizes()
         mvn = mvn_inputs(n)
-        pm_mvn = ProbabilityMeasures.MvNormal(mvn.μ, mvn.chol)
+        wren_mvn = _wren_mvn(mvn.μ, mvn.chol)
         dist_mvn = Distributions.MvNormal(
             mvn.μ, Symmetric(mvn.chol * mvn.chol'))
         mvn_reference = mvn_kernel(mvn.x, mvn.μ, mvn.chol)
         mvn_values = (
             mvn_reference, _distributions_logpdf(dist_mvn, mvn.x),
-            _pm_logdensity(pm_mvn, mvn.x),
+            _wren_logdensity(wren_mvn, mvn.x),
         )
         all(value -> isapprox(value, mvn_reference; rtol = 1e-10),
             (mvn_values[2], mvn_values[3])) || error("MVN parity mismatch at n=$n")
         row = _row("mvnormal_cholesky", n, mvn_reference, mvn_values,
                    mvn_kernel, (mvn.x, mvn.μ, mvn.chol),
-                   pm_mvn, dist_mvn, mvn.x, rounds)
+                   wren_mvn, dist_mvn, mvn.x, rounds)
         push!(rows, row)
         @printf("n=%d MVN complete\n", n)
     end
 
     receipt = Dict{String,Any}(
-        "schema" => "structured-distribution-logdensity-v2",
+        "schema" => "structured-distribution-logdensity-v3",
         "generated_at" => string(now(UTC), "Z"),
         "pins" => Dict(
             "reactivekernels_sha" => _git(repo, "rev-parse", "HEAD"),
             "reactivekernels_dirty" => dirty,
-            "probability_measures_sha" => PROBABILITY_MEASURES_SHA,
-            "probability_measures_version" => string(Base.pkgversion(ProbabilityMeasures)),
+            "wren_dists_version" => string(Base.pkgversion(WrenDists)),
             "distributions_version" => string(Base.pkgversion(Distributions)),
             "julia_version" => string(VERSION),
         ),

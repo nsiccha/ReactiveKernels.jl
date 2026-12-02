@@ -17,10 +17,9 @@ function _require_clean_detached_candidate(root)
     sha
 end
 
-# Keep pinned-environment setup separate from the explicit Pkg.precompile()
-# receipt, precompiling with one task as the recorded receipts did. Scope both
-# settings to setup so the benchmark child keeps the caller's env.
-function _with_serial_pkg_precompile(f)
-    withenv(f, "JULIA_PKG_PRECOMPILE_AUTO" => "0",
-            "JULIA_NUM_PRECOMPILE_TASKS" => "1")
+# Keep environment setup separate from the explicit Pkg.precompile() receipt.
+# Leave the precompile worker budget to Julia or the caller. Julia 1.10.12 fixed
+# the parallel-precompile issue; the worker count in old receipts is historical.
+function _with_pkg_setup(f)
+    withenv(f, "JULIA_PKG_PRECOMPILE_AUTO" => "0")
 end
