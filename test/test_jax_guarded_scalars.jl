@@ -143,4 +143,24 @@ end
         @test_skip false
     end
 end
+
+@testset "a probe's checks leave both runtime-check counts as they were" begin
+    # Whether a masked rule checks is found by translating its helpers into a
+    # discarded copy of the module (`_jax_scratch_effects`). A check there
+    # that tracing decides, such as a declared argument's dtype check, counts
+    # in `_JAX_EFFECTS` and in `_JAX_UNIFORM_CHECKS`. Both counts return to
+    # their values: a uniform count left behind would make a later check on
+    # values look like one tracing decides, and a padded plate would reorder
+    # its rows around it.
+    RK = ReactiveKernels
+    ctx = RK._JaxContext(RK._JaxModule(), RK._JaxScope(), nothing, Main, Dict{Symbol,RK._PyVal}(), nothing)
+    mark = RK._jax_effects_mark()
+    emitted = RK._jax_scratch_effects(ctx) do probe
+        RK._JAX_EFFECTS[] += 2
+        RK._JAX_UNIFORM_CHECKS[] += 1
+    end
+    @test emitted == 2
+    @test RK._jax_effects_mark() == mark
+    @test RK._jax_ordered_effects_since(mark) == 0
+end
 end

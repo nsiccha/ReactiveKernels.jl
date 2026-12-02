@@ -253,6 +253,10 @@ def _rk_padded_row_sums(cell, args, axes, schedule, dtype):
                                        indices_are_sorted=selection is None)
             values.append(bound)
             batch_axes.append(0)
+        elif axis == "row":
+            # One value per row: each entry reads its own row's.
+            values.append(jnp.take(value, owners, axis=0))
+            batch_axes.append(0)
         else:
             values.append(value)
             batch_axes.append(None)
@@ -265,13 +269,19 @@ def _rk_padded_row_sums(cell, args, axes, schedule, dtype):
 function _jax_chain_table(ctx, recipe, args, mapped; sum_rows = false, domains = String[])
     atomic = typeof(recipe.op).parameters[2]
     padded = ctx.mod.layout === :padded
+    # A row's own scalar (a subject's parameter) is read by each of the row's
+    # entries: a padded row sum gathers it by the entries' rows.
+    row_scalar(i) = padded && mapped[i] && args[i].T <: AbstractVector{<:Number} &&
+                    isempty(args[i].extent)
     # A scalar positional argument broadcasts just like a captured scalar.
-    each = [i for i in eachindex(args) if !(i in atomic) && !(padded && args[i].T <: Number)]
+    each = [i for i in eachindex(args)
+            if !(i in atomic) && !(padded && args[i].T <: Number) && !row_scalar(i)]
     isempty(each) && return nothing
     all(i -> mapped[i] && args[i].T <: AbstractVector{<:AbstractVector{<:Number}}, each) || return nothing
     if padded
-        sum_rows && isempty(domains) && all(i -> i in each || (!mapped[i] && args[i].T <: Number),
-                                            eachindex(args)) || return nothing
+        sum_rows && isempty(domains) &&
+            all(i -> i in each || row_scalar(i) || (!mapped[i] && args[i].T <: Number),
+                eachindex(args)) || return nothing
     end
     keys = [padded ? _jax_padded_row_key(ctx, args[i]) : _jax_chain_key(ctx, args[i]) for i in each]
     any(isnothing, keys) && return nothing
@@ -283,12 +293,14 @@ function _jax_chain_table(ctx, recipe, args, mapped; sum_rows = false, domains =
     # vector of row lengths. The table cell indexes the latter to read a row.
     group_rows = [extents[i] && (mapped[i] ? _jax_nested_rows(x.T) : _jax_group_rows(x))
                   for (i, x) in enumerate(args)]
-    before = _JAX_EFFECTS[]
+    before = _jax_effects_mark()
     cell, wants, _, _, _ = _jax_plan_function!(ctx, _jax_body_hint(ctx, recipe, :cell),
                                                recipe.op.kernel.plan, types; extents, group_rows)
     # One vmap can reorder effects from different rows. Retain the ordinary
-    # traversal if a cell has an observable effect or emits a runtime check.
-    padded && (recipe.effectful || _JAX_EFFECTS[] != before ||
+    # traversal if a cell has an observable effect or emits a runtime check
+    # whose outcome depends on its row (a static check raises the same error
+    # in every row).
+    padded && (recipe.effectful || _jax_ordered_effects_since(before) != 0 ||
                any(r -> r.effectful, recipe.op.kernel.plan.recipes)) && return nothing
     E = _jax_typeof(only(wants))
     E <: Number || _jax_number_fields(E) || return nothing

@@ -340,7 +340,7 @@ function _jax_ragged_lane_sum(ctx, p, op, inputs)
                                 "jnp.where($size[$r] == 1, 0, $col)"
         "$a[$r, $c]"
     end
-    mark, effects = length(ctx.scope.lines), _JAX_EFFECTS[]
+    mark = length(ctx.scope.lines)
     effects_mark = _jax_effects_mark()
     cells = String[]
     E = Union{}
@@ -359,8 +359,9 @@ function _jax_ragged_lane_sum(ctx, p, op, inputs)
         push!(cells, cell)
     end
     # Grouping reorders visits. An observable check inside an ordinary cell
-    # must keep its position relative to errors in other rows.
-    if effects != _JAX_EFFECTS[]
+    # must keep its position relative to errors in other rows; a static check
+    # raises the same error in every row.
+    if _jax_ordered_effects_since(effects_mark) != 0
         resize!(ctx.scope.lines, mark)
         _jax_restore_effects!(effects_mark)
         return whole()
