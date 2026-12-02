@@ -1289,6 +1289,64 @@ end
     end
 end
 
+# A data-only value a helper without a translation computes (it reads a
+# global `Ref`), read only through a submodel call's argument, as in BRM's
+# program for `calibration = constant(opaque_scale(x))`:
+# `calibration` → `scaled` → design `X` → `mu ~ effects(X, 2)`. Binding leaves
+# a definition a parameter-dependent call reads to the preparation of a query,
+# so on a fresh binding it is unheld. It is an input of `prepare_data` there,
+# named in `UNTRANSLATED`, as it is after a query ran on the binding.
+# `jax_source` raised on the fresh binding (snag jax-source-raise-32cad379).
+const jax_ppl_scale_calls = Ref(0)
+function jax_ppl_opaque_scale(x)
+    jax_ppl_scale_calls[] += 1
+    sum(abs2, x) + 0.5
+end
+@rkppl jax_ppl_hold_effects(X, ncoef) = begin
+    beta[1:ncoef] .~ Normal.(0, 1)
+    return X * beta
+end
+@testset "jax_source(built, plan): a definition only preparation reads, without a translation" begin
+    model = @rkppl begin
+        calibration = jax_ppl_opaque_scale(x_fit)
+        scaled = x ./ calibration
+        X = hcat(ones(length(scaled)), scaled)
+        mu ~ jax_ppl_hold_effects(X, 2)
+        y .~ Normal.(mu, 1.0)
+    end
+    bind() = model(; x_fit = [0.2, 0.5, 0.8], x = [0.7, -0.1, 0.4]) |
+             (; y = [0.1, -0.3, 0.4])
+    plan = bind()
+    built = build_kernel(plan)
+    # Binding leaves it to preparation: the case the snag hit.
+    @test !ReactiveKernelsPPL._holds_bound_value(plan, plan.columns, :calibration)
+    src = jax_source(built, plan)
+    text = string(src)
+    prepare = only(f for f in src.functions if f.name == "prepare_data")
+    @test "calibration" in first.(prepare.inputs)
+    @test occursin("UNTRANSLATED = {\"calibration\": \"the value `jax_ppl_scale_calls` " *
+                   "of type `Base.RefValue{Int64}` has no JAX translation", text)
+    # The binding keeps the value `jax_source` evaluated: reading it again
+    # runs nothing.
+    @test ReactiveKernelsPPL._holds_bound_value(plan, plan.columns, :calibration)
+    calls = jax_ppl_scale_calls[]
+    @test frozen_values(plan, :calibration).values.calibration ≈ 1.43
+    @test jax_ppl_scale_calls[] == calls
+    # The same module once a query ran on another binding of the same data.
+    other = bind()
+    query = prepare_query(build_kernel(other), other, :sampler)
+    @test string(jax_source(build_kernel(other), other)) == text
+    if !rk_jax_available()
+        @test_skip false
+    else
+        u = collect(range(-0.2, 0.3; length = built.layout.total))
+        r = rk_jax_evaluate(src, "log_density", (u, jax_raw_data(plan, src)...);
+                            grad = true, prepare = true)
+        @test r.value ≈ query(u) rtol = 1e-12
+        @test r.grad ≈ rk_fd_gradient(query, u) rtol = 1e-6
+    end
+end
+
 # A definition that calls a `@kernel` read by a value that reads a parameter
 # splices the kernel's statements into the program, so a statement no side
 # translates (a helper with loops) has a value of its own, which only the
