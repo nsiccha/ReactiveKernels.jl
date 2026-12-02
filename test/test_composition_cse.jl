@@ -177,6 +177,61 @@ end
     @test length(p.recipes) == 2
 end
 
+@testset "composition joins independently chosen alias representatives" begin
+    increment(x) = x + 1
+    x, a, b = value(:x, Int), value(:a, Int), value(:b, Int)
+    g1, g2 = Graph(), Graph()
+    add!(g1, x => a, increment; cse_key = :same)
+    add!(g1, x => b, increment; cse_key = :same)
+    add!(g2, x => b, increment; cse_key = :same)
+    add!(g2, x => a, increment; cse_key = :same)
+    aliases1, aliases2 = copy(g1.aliases), copy(g2.aliases)
+
+    for fragments in ((g1, g2), (g2, g1))
+        g = compose(fragments...)
+        @test all(g.values[v.id] === v for v in (x, a, b))
+        @test canon_id(g, a.id) == canon_id(g, b.id)
+        p = plan(g; have = (x,), want = (a, b))
+        @test length(p.recipes) == 1
+        @test prepare(p)(3) == (4, 4)
+        @test prepare(g; have = (a,), want = (b,))(17) == 17
+    end
+    @test g1.aliases == aliases1
+    @test g2.aliases == aliases2
+end
+
+@testset "composition retains overlapping classes and producer alternatives" begin
+    increment(x) = x + 1
+    x = value(:x, Int)
+    a, b, c = value(:a, Int), value(:b, Int), value(:c, Int)
+    u, v = value(:u, Int), value(:v, Int)
+    g1, g2 = Graph(), Graph()
+    add!(g1, x => a, increment; cse_key = :first, cost = 5)
+    add!(g1, x => b, increment; cse_key = :first, cost = 5)
+    add!(g2, x => c, increment; cse_key = :second, cost = 2)
+    add!(g2, x => b, increment; cse_key = :second, cost = 2)
+    # These inputs only become equivalent when both fragments are joined.
+    add!(g1, a => u, increment; cse_key = :downstream)
+    add!(g2, c => v, increment; cse_key = :downstream)
+    aliases1, aliases2 = copy(g1.aliases), copy(g2.aliases)
+
+    for fragments in ((g1, g2), (g2, g1))
+        g = compose(fragments...)
+        @test canon_id(g, a.id) == canon_id(g, b.id) == canon_id(g, c.id)
+        @test canon_id(g, u.id) == canon_id(g, v.id)
+        @test length(ReactiveKernels.producers_of(g, a.id)) == 2
+        p = plan(g; have = (x,), want = (a, b, c))
+        @test p.cost == 2
+        @test prepare(p)(3) == (4, 4, 4)
+        @test prepare(g; have = (a,), want = (b, c))(17) == (17, 17)
+        downstream = plan(g; have = (x,), want = (u, v))
+        @test length(downstream.recipes) == 2
+        @test prepare(downstream)(3) == (5, 5)
+    end
+    @test g1.aliases == aliases1
+    @test g2.aliases == aliases2
+end
+
 @testset "Phase 3 — plan caching" begin
     g = Graph()
     x = value!(g, :x, Float64); a = value!(g, :a, Float64); b = value!(g, :b, Float64)

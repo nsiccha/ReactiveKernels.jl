@@ -16,6 +16,14 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.488
+
+`compose(graphs...)` preserves structural-CSE equivalences when independent
+fragments choose different canonical representatives. Opposite aliases no
+longer form a cycle, and overlapping alias classes no longer lose an
+equivalence through dictionary overwrite. Composition retains the original
+value identities and producer alternatives without mutating its input graphs.
+
 ## 0.1.487
 
 Rectangular collections of row values can be assembled with runtime width

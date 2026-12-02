@@ -1,5 +1,22 @@
 # Graph composition and preparation caching (gist §13, §17).
 
+# Composition joins equivalence classes, not directed alias dictionaries:
+# two valid fragments can choose opposite representatives of the same class.
+# Compress paths iteratively while joining so those choices cannot create a
+# cycle or make a long chain consume the call stack.
+function _compose_alias_root!(aliases::Dict{ValueId,ValueId}, id::ValueId)
+    root = id
+    while haskey(aliases, root)
+        root = aliases[root]
+    end
+    while id != root
+        parent = aliases[id]
+        aliases[id] = root
+        id = parent
+    end
+    root
+end
+
 """
     compose(graphs...) -> Graph
 
@@ -15,8 +32,15 @@ function compose(gs::Graph...)
         for value in values(g.values)
             _register!(out, value)
         end
-        merge!(out.aliases, g.aliases)
+        for (source, target) in g.aliases
+            source_root = _compose_alias_root!(out.aliases, source)
+            target_root = _compose_alias_root!(out.aliases, target)
+            source_root == target_root || (out.aliases[source_root] = target_root)
+        end
         append!(out.checks, g.checks)
+    end
+    for id in keys(out.aliases)
+        _compose_alias_root!(out.aliases, id)
     end
     for g in gs
         for r in g.recipes
