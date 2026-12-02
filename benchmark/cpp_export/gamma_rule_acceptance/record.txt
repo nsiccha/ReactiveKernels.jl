@@ -42,10 +42,14 @@ and 36 general adapter checks and emitted the accepted model. The correction
 changes only logrising's augmented/reverse ABI in the model source; every
 primal byte and the two retained ordinary baselines remain unchanged.
 
-Earlier source checks: 4549 assertions across 13 C++ files and 73 digamma
-checks. A fresh process rechecks the affected C++ family after the canonical
-rebase and compares all three model emissions byte for byte; its receipt is
-retained at rebase-check/acceptance.log in the evidence directory below.
+Fresh-process acceptance after the first canonical rebase: 4696 assertions
+across 16 C++ files, docs lint, and byte-identical model emissions. Receipt:
+rebase-check/acceptance.log. Canonical then added nested-kernel recovery,
+checked rounding and a type-layout change. After integration onto 4e16b716c,
+a new session checks the five affected C++ files and docs lint successfully;
+all three model emissions remain byte-identical. Its receipt is retained at
+integration-0488/acceptance.log. The measured libraries and timings therefore
+still represent the candidate's emitted program. Both warm sessions stopped.
 
 Timing
 ------
