@@ -106,10 +106,12 @@ new `ReactiveState(g; frozen=cp)` for cross-phase replay (gist §18).
 """
 function checkpoint(st::ReactiveState, values)
     cp = Dict{ValueId,Any}()
+    checked = Dict{ValueId,Bool}()
+    visiting = Set{ValueId}()
     for v in _astuple(values)
         id = _cid(st, v)
         haskey(st.values, id) || error("checkpoint: value $(v.name) is not materialized yet")
-        _valid(st, id) || error(
+        _valid(st, id, visiting, checked) || error(
             "checkpoint: value $(v.name) is stale; recompute it with get! before checkpointing",
         )
         cp[id] = st.values[id]
@@ -122,23 +124,27 @@ end
 # A reactive value is valid iff every recorded dependency version still matches
 # and each dependency is itself valid. Recursion stops at authoritative
 # (source/frozen) boundaries — their upstream is never inspected (gist §18).
-function _valid(st::ReactiveState, id::ValueId, visiting = Set{ValueId}())
+function _valid(st::ReactiveState, id::ValueId, visiting = Set{ValueId}(),
+                checked = Dict{ValueId,Bool}())
     pol = get(st.policy, id, nothing)
     (pol === :source || pol === :frozen) && return true
     pol === :reactive || return false
+    haskey(checked, id) && return checked[id]
     (id in visiting) && return false
     push!(visiting, id)
     try
         prov = get(st.provenance, id, nothing)
-        prov === nothing && return false
+        prov === nothing && return (checked[id] = false)
         for (dep, ver) in prov
-            (get(st.versions, dep, -1) == ver) || return false
-            _valid(st, dep, visiting) || return false
+            (get(st.versions, dep, -1) == ver) || return (checked[id] = false)
+            _valid(st, dep, visiting, checked) || return (checked[id] = false)
         end
-        true
+        checked[id] = true
     finally
         # `visiting` is the current recursion stack, not a global seen set.
         # Sibling provenance branches may legitimately share a dependency.
+        # `checked` reuses completed validations only within this read; no
+        # result survives a source update or a change to a frozen cut point.
         delete!(visiting, id)
     end
 end
@@ -149,11 +155,13 @@ end
 function _effective_have(st::ReactiveState)
     g = st.graph
     ids = ValueId[]
+    checked = Dict{ValueId,Bool}()
+    visiting = Set{ValueId}()
     for (id, pol) in st.policy
         haskey(st.values, id) || continue
         if pol === :source || pol === :frozen
             push!(ids, id)
-        elseif pol === :reactive && _valid(st, id)
+        elseif pol === :reactive && _valid(st, id, visiting, checked)
             push!(ids, id)
         end
     end
@@ -179,14 +187,25 @@ end
 # The authoritative/reactive have leaves an output actually depends on, per the
 # selected plan — this is *actual provenance*, not hypothetical ancestry, so an
 # unused alternative path never invalidates a cached value (gist §18).
+# Visit values, not paths: repeated operands and reconvergent recipes can have
+# exponentially many paths to the same HAVE leaf in a linear-size graph.
 function _have_leaves!(acc::Set{ValueId}, g::Graph, p::Plan, id::ValueId, have_set::Set{ValueId})
-    if id in have_set
-        push!(acc, id); return
+    pending = ValueId[id]
+    seen = Set{ValueId}()
+    while !isempty(pending)
+        current = pop!(pending)
+        current in seen && continue
+        push!(seen, current)
+        if current in have_set
+            push!(acc, current)
+            continue
+        end
+        haskey(p.producer, current) || continue
+        for inp in p.producer[current].inputs
+            push!(pending, canon_id(g, inp.id))
+        end
     end
-    haskey(p.producer, id) || return
-    for inp in p.producer[id].inputs
-        _have_leaves!(acc, g, p, canon_id(g, inp.id), have_set)
-    end
+    nothing
 end
 
 # --- the reactive demand: get! ---------------------------------------------
