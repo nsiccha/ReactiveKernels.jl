@@ -75,8 +75,13 @@ end
         mktempdir() do dir
             write(joinpath(dir,"driver.cpp"), source * source32 * driver)
             run(`$clang -std=c++17 -O2 -S -emit-llvm $(joinpath(dir,"driver.cpp")) -o $(joinpath(dir,"p.ll"))`)
-            run(pipeline(`$opt -load-pass-plugin=$plugin -passes=preserve-nvvm,enzyme -S $(joinpath(dir,"p.ll")) -o $(joinpath(dir,"e.ll"))`;
+            ok = success(pipeline(`$opt -load-pass-plugin=$plugin -passes=preserve-nvvm,enzyme -S $(joinpath(dir,"p.ll")) -o $(joinpath(dir,"e.ll"))`;
                 stderr=joinpath(dir,"enzyme.log")))
+            if !ok
+                retained = mktempdir(; prefix="cpp-scalar-rule-failure-", cleanup=false)
+                cp(dir, joinpath(retained,"reproducer"))
+                error("static Enzyme failed; retained at $retained\n" * read(joinpath(dir,"enzyme.log"),String))
+            end
             ir=read(joinpath(dir,"e.ll"),String)
             @test occursin(r"call [^\n]*scalar_square_augment",ir)
             @test occursin(r"call [^\n]*scalar_square_reverse",ir)
