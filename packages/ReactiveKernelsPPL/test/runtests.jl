@@ -91,6 +91,7 @@ const _PPL_TEST_FILES = (
     "test_jax_logit_complement.jl",
     "test_chart.jl",
     "test_jax_chart.jl",
+    "test_jax_structure.jl",
     "test_derived_affine_fusion.jl",
     "test_scalar_prior_packing.jl",
     "test_query_derivatives.jl",

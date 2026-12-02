@@ -349,10 +349,20 @@ end
     program(cells; plan = s.plan, built = s.built) = () -> Base.invokelatest(
         ReactiveKernelsPPL._chart_program, built, plan, cells; u0 = nothing, on_error = nothing)
     good = (location = :z_location, log_scale = :log_scale)
-    # A cell names a whole identity-transformed real latent: `sigma` is
-    # exp-transformed.
-    msg = chart_refusal(program((sigma = (location = 0.0, log_scale = 0.0),)))
-    @test occursin("sigma", msg)
+    # A cell names a whole latent whose support transform acts on each
+    # coordinate alone: a simplex mixes its coordinates.
+    simplex = @rkppl begin
+        phi ~ Dirichlet([2.0, 1.0, 3.0])
+        sigma ~ Exponential(1)
+        y .~ Normal.(phi[1] .* x .+ phi[3], sigma)
+    end
+    sp = simplex(; x = cos.(1:5)) | (; y = sin.(1:5))
+    msg = chart_refusal(program((phi = (location = 0.0, log_scale = 0.0),);
+        plan = sp, built = build_kernel(sp)))
+    @test occursin("phi", msg) && occursin("mixes", msg)
+    # An exp-transformed latent is charted in its packed coordinates.
+    @test Base.invokelatest(ReactiveKernelsPPL._chart_program, s.built, s.plan,
+        (sigma = (location = 0.0, log_scale = 0.0),); u0 = nothing, on_error = nothing).cells[1].name === :sigma
     # An endpoint must not read its own cell: `total` reads `z`.
     msg = chart_refusal(program((z = (location = :total, log_scale = :log_scale),)))
     @test occursin("`z`", msg) && occursin("total", msg)

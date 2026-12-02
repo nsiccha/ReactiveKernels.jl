@@ -21,6 +21,7 @@ const SITE_PAGES = [
         "JAX plate layouts" => "jax-plate-layouts.md",
         "JAX compiler options" => "jax-compiler-options.md",
         "JAX partial centering" => "jax-centering.md",
+        "JAX structure read-out" => "jax-structure.md",
         "JAX ODE solves" => "jax-ode.md",
         "Derivative graphs" => "manual-derivative-rules.md",
     ],

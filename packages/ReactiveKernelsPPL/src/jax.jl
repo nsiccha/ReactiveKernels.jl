@@ -6,7 +6,7 @@
 
 """
     jax_source(built, plan; values = (), doc = nothing, float_type = Float64, plate_layout = nothing,
-               cells = nothing) -> JAXSource
+               cells = nothing, structure = false) -> JAXSource
 
 A Python module for the `build_kernel` output `built`, evaluating the program
 with `jax.numpy` over the sampler boundary: the packed unconstrained
@@ -43,6 +43,26 @@ terms, nested cells read their parents' model values, and one compiled
 function serves every chart value. `to_model` returns the packed model
 coordinates, `endpoints` each cell's location and log-scale at the model
 point, and the constant `CELLS` the cells' names, targets and levels.
+
+`structure = true` adds the model's structure read-out, and leaves the module
+otherwise as it is. The constant `STRUCTURE` lists, under `statements`, each
+observed statement by its observed name with its family, link and, per role
+(`location`, `scale`, `trials`, ...), what feeds it (`parameter`, `data`,
+`constant` or `computed`), the parameters it reads, those it is linear in, and
+per parameter array the form of each read term; under `values`, each named
+value the read-out found linear in some parameter (a linear predictor).
+`observation_reads(prepared)` returns the terms' tables, which `prepare_data`
+computes from the data: `index` (observation `i` reads element `index[i]`,
+1-based in the array's column-major order, with weight `weight[i]`), `shared`
+(observation `i` reads every element `j` with weight `rows[i] * columns[j]`: a
+scalar parameter, or a sum over an array), `matrix` (weight `matrix[i, j]`) and
+`everything` (a dependence the read-out did not follow). A weight that is not
+data is `None`, and `STRUCTURE` names the parameters it reads.
+`structure_values(u, **prepared)` (with `cells`, `(q, chart, **prepared)`)
+returns the role values at a point under `statements`, and the linear named
+values under `values`. The read-out follows broadcast arithmetic, gathers by a
+data index, sums, products with a data matrix and elementwise functions (which
+keep the index and drop the weight).
 
 `plate_layout = :groups` lets the Python caller group a plate's prepared
 ragged rows by length. In a module with eligible plates, pass
@@ -96,17 +116,18 @@ the program in Julia's latest world: a function that builds a model and
 translates it needs no `Base.invokelatest`.
 """
 ReactiveKernels.jax_source(built::NamedTuple, plan::StructuralPlan; values = (), doc = nothing,
-                           float_type = Float64, plate_layout = nothing, cells = nothing) =
+                           float_type = Float64, plate_layout = nothing, cells = nothing,
+                           structure::Bool = false) =
     # In the latest world, as `ReactiveKernels.jax_source` translates: a
     # program built in the caller's own function call has methods its world
     # does not see.
     ReactiveKernels._translate_in_latest_world(ReactiveKernels.JAXSource) do
         ReactiveKernels._jax_with_float_type(float_type) do
-            _jax_module_of(built, plan; values, doc, float_type, plate_layout, cells)
+            _jax_module_of(built, plan; values, doc, float_type, plate_layout, cells, structure)
         end
     end
 function _jax_module_of(built, plan; values, doc, float_type, plate_layout = nothing, events = (;),
-                        cells = nothing)
+                        cells = nothing, structure::Bool = false)
     built = _binding_build(built, plan)
     isbound(plan) || throw(ContractValidationError(
         "[jax] jax_source requires a bound plan (bind_data first)"))
@@ -119,6 +140,12 @@ function _jax_module_of(built, plan; values, doc, float_type, plate_layout = not
         "[jax] a partitioned module has no charted form yet"))
     spec = chart === nothing ? built.spec : chart.spec
     have = chart === nothing ? _query_have(plan) : chart.have
+    # The structure read-out (`structure.jl`): read tables `prepare_data`
+    # computes and keeps, and the role and curve values at a point.
+    readout = structure ? _structure_readout(built, plan, spec) : nothing
+    isempty(events) || readout === nothing || throw(ContractValidationError(
+        "[jax] a partitioned module has no structure read-out yet"))
+    readout === nothing || (spec = readout.spec)
     data = _query_bound(plan)
     types = merge((; unconstrained = Vector{Float64}),
                   NamedTuple{keys(data)}(map(typeof, Tuple(data))))
@@ -162,6 +189,7 @@ function _jax_module_of(built, plan; values, doc, float_type, plate_layout = not
          (chart.wants.from_model === nothing ? (;) :
           (; from_model = chart.wants.from_model))...,
          endpoints = chart.wants.endpoints)
+    readout === nothing || (functions = merge(functions, (; structure_values = readout.want)))
     # The layout's data-derived positions and axis lengths (`_layout_reads`):
     # `prepare_data` returns them, and `dimension`/`parameters` read them, so
     # the module states no binding's sizes. A layout that reads no data is
@@ -183,6 +211,7 @@ function _jax_module_of(built, plan; values, doc, float_type, plate_layout = not
     # `parameters(prepared)`'s when sizes read data).
     chart === nothing || (constants = merge(constants, (CELLS = [
         (name = String(c.name), target = c.target, level = c.level) for c in chart.cells],)))
+    readout === nothing || (constants = merge(constants, (STRUCTURE = readout.constant,)))
     definitions = _jax_data_definitions(plan, keys(data))
     # The authored value behind a bound copy only the program reads
     # (`_rkppl_value_r => :r`): the caller passes it, and `jax_source` types
@@ -250,7 +279,12 @@ function _jax_module_of(built, plan; values, doc, float_type, plate_layout = not
              "reads another charted latent."))...,
          endpoints = "The location and log-scale of each charted cell at the model point" *
              over * " Returns a dict by cell name of dicts with `location` and `log_scale`, " *
-             "scalars or arrays of the latent's shape as authored."))
+             "scalars or arrays of the latent's shape as authored."),
+        readout === nothing ? (;) :
+        (structure_values = "The structure read-out's values" * over * " Returns a dict: " *
+             "under `statements`, each observed statement's role values (its location, its " *
+             "scale, ...) by role, as `STRUCTURE` lists them, constants excepted; under " *
+             "`values`, each named value `STRUCTURE` lists as linear in some parameter.",))
     src = _absent_refusal(plan, spec, have, :posterior) do
         # The definitions' callees resolve as `bind_data` resolves them
         # (`_eval_callee`): in the generated scope, whatever the caller imported.
@@ -258,11 +292,13 @@ function _jax_module_of(built, plan; values, doc, float_type, plate_layout = not
         # as the native sampler targets answer -Inf; `constrain` raises.
         jax_source(spec; have, functions, types, constants, module_docstring = module_doc, data,
                    definitions, definitions_module = PPLGeneratedModels,
-                   keep = Tuple(sizes), function_docs, float_type, plate_layout,
+                   keep = readout === nothing ? Tuple(sizes) : (sizes..., readout.tables...),
+                   function_docs, float_type, plate_layout,
                    source_regions = _jax_submodel_regions(built, plan),
                    rejecting = (:log_density, :log_prior, :log_likelihood, :log_jacobian))
     end
-    _jax_with_layout(src, built.layout)
+    src = _jax_with_layout(src, built.layout)
+    readout === nothing ? src : _jax_with_structure(src, readout.reads)
 end
 
 # A charted cell's chart value (`chart.jl`): the caller's dict by cell name,

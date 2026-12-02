@@ -1311,4 +1311,51 @@ end
     end
 end
 
+
+# A cell on a latent whose support transform acts elementwise (decision
+# 103ymqi): its location and log-scale are on the packed scale, so the
+# reparametrized problem equals that of the model written on that scale,
+# which has the same packed coordinates and density.
+const POSITIVE = @rkppl begin
+    mu ~ Normal(0, 1)
+    sd ~ HalfNormal(1)
+    level[1:J] .~ LogNormal.(mu, sd)
+    w ~ Gamma(2, 1)
+    s ~ HalfNormal(1)
+    log_sd = log(sd)
+    y .~ Normal.(level[g] .* x .+ w, s)
+end
+const POSITIVE_LOG_SCALE = @rkppl begin
+    mu ~ Normal(0, 1)
+    sd ~ HalfNormal(1)
+    log_level[1:J] .~ Normal.(mu, sd)
+    level = exp.(log_level)
+    w ~ Gamma(2, 1)
+    s ~ HalfNormal(1)
+    log_sd = log(sd)
+    y .~ Normal.(level[g] .* x .+ w, s)
+end
+
+@testset "a cell on a positive latent equals its log-scale rewrite" begin
+    data, obs = (; J = 4, g = [mod1(3i, 4) for i in 1:25], x = cos.(1:25)), (; y = sin.(1:25))
+    pa, pb = POSITIVE(; data...) | obs, POSITIVE_LOG_SCALE(; data...) | obs
+    ba, bb = build_kernel(pa), build_kernel(pb)
+    u = 0.2 .* sin.(1:ba.layout.total)
+    probA = prepare_sampler(ba, pa, u; backend = BACKEND)
+    probB = prepare_sampler(bb, pb, u; backend = BACKEND)
+    @test LDP.logdensity(probA, u) ≈ LDP.logdensity(probB, u) rtol = 1e-12
+    for (target, source) in ((1.0, 0.0), (1.0, 0.4), (0.0, 1.0))
+        ra = adaptive_centering_problem(ba, pa, probA, BACKEND;
+            cells = (level = (location = :mu, log_scale = :log_sd, target, source),))
+        rb = adaptive_centering_problem(bb, pb, probB, BACKEND;
+            cells = (log_level = (location = :mu, log_scale = :log_sd, target, source),))
+        for q in (u, u .+ 0.1)
+            va, ga = LDP.logdensity_and_gradient(ra, q)
+            vb, gb = LDP.logdensity_and_gradient(rb, q)
+            @test va ≈ vb rtol = 1e-12
+            @test ga ≈ gb rtol = 1e-10
+        end
+    end
+end
+
 end
