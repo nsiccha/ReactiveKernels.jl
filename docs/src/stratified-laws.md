@@ -6,7 +6,6 @@ that group's stratum; `sg` below aligns each group label with its stratum.
 
 ```@example stratified
 using ReactiveKernelsPPL, LinearAlgebra
-using CategoricalArrays: levels
 
 centered = @rkppl begin
     tau[levels(s), 1:K] .~ HalfNormal.(1)
