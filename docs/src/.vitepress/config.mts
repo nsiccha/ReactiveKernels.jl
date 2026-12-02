@@ -1,4 +1,4 @@
-import { defineConfig } from 'vitepress'
+import { defineConfig, type HeadConfig } from 'vitepress'
 import { tabsMarkdownPlugin } from 'vitepress-plugin-tabs'
 import { mathjaxPlugin } from './mathjax-plugin.ts'
 import { juliaReplTransformer } from './julia-repl-transformer.ts'
@@ -6,6 +6,14 @@ import path from 'path'
 
 const mathjax = mathjaxPlugin()
 await mathjax.init
+
+const baseTemp = {
+  base: 'REPLACE_ME_DOCUMENTER_VITEPRESS',
+}
+
+// Standalone builds have no shared version catalogue; deployment supplies it.
+const versionsJs = 'REPLACE_ME_DOCUMENTER_VITEPRESS_VERSIONS_JS'
+const versionsHead: HeadConfig[] = versionsJs ? [['script', { src: versionsJs }]] : []
 
 const navTemp = {
   nav: 'REPLACE_ME_DOCUMENTER_VITEPRESS',
@@ -22,6 +30,8 @@ export default defineConfig({
   cleanUrls: true,
   outDir: 'REPLACE_ME_DOCUMENTER_VITEPRESS', // This is required for MarkdownVitepress to work correctly...
   head: [
+    ...versionsHead,
+    ['script', { src: `${baseTemp.base}siteinfo.js` }],
     // REPLACE_ME_DOCUMENTER_VITEPRESS_NOINDEX
   ],
   

@@ -31,7 +31,7 @@ WrenDists = "2ad4af40-d7c9-42b2-92b0-e09d37d1e75a"
 [compat]
 AlgebraOfVega = "0.2.29"
 Documenter = "1"
-DocumenterVitepress = "0.3.11"
+DocumenterVitepress = "0.3.12"
 NodeJS = "2.0.1"
 LogDensityProblems = "2"
 ReactiveKernelsPPL = "0.1.288"
@@ -44,7 +44,7 @@ path = ".."
 
 [sources.DocumenterVitepress]
 url = "https://github.com/nsiccha/DocumenterVitepress.jl.git"
-rev = "2a150d0fa05e8803431791c6d21354ee031a839c"
+rev = "5e5ea4a068f1f4391d0e2d14479c7df343fe04b6"
 
 [sources.NodeJS]
 url = "https://github.com/nsiccha/NodeJS.jl.git"
