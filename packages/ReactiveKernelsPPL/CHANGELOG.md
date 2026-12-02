@@ -19,9 +19,10 @@ are recorded in the git history only.
 ## 0.1.314
 
 Loading a package that defines equality between its own type and a `Symbol`
-no longer invalidates the Base-number syntax walker introduced in 0.1.301.
-The walker uses the existing Symbol-aware comparison helper for the
-expression head captured by its argument mapper.
+no longer invalidates construction through the Base-number syntax walker,
+scoped cell edits, cell gather checks or response-range binding. Those
+paths compare syntax names and immutable Symbol paths without calling
+generic equality on untyped expression fields or captured tuples.
 
 ## 0.1.313
 

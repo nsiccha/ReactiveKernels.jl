@@ -1604,7 +1604,7 @@ function _cell_gathers!(gathers, locals, ex, i::Symbol, plan::StructuralPlan)
     if Meta.isexpr(ex, :(=), 2) && ex.args[1] isa Symbol
         rhs = ex.args[2]
         source = rhs isa Symbol ? rhs : Meta.isexpr(rhs, :call, 2) &&
-            rhs.args[1] in (:vec, GlobalRef(Base, :vec)) && rhs.args[2] isa Symbol ?
+            _authored_spelling(rhs.args[1]) === :vec && rhs.args[2] isa Symbol ?
             rhs.args[2] : nothing
         if source !== nothing && haskey(plan.columns, source)
             locals[ex.args[1]] = source

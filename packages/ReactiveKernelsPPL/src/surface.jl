@@ -9123,7 +9123,7 @@ end
 function _scope_cell_position(ctx::_ScopeExpansion, scope::SubmodelScope)
     for k in 1:length(scope.path)
         prefix = scope.path[1:k]
-        any(s -> s.per_cell && s.path == prefix, ctx.scopes) && return k
+        any(s -> s.per_cell && s.path === prefix, ctx.scopes) && return k
     end
     return length(scope.path)
 end
@@ -9135,7 +9135,7 @@ end
 function _cell_lhs_unindexed(lhs, ivar::Symbol, identifiers)
     lhs isa Expr || return nothing
     if Meta.isexpr(lhs, :ref, 2) && lhs.args[2] === ivar && lhs.args[1] isa Symbol
-        return lhs.args[1] in identifiers ? lhs.args[1] : nothing
+        return _symbol_in(lhs.args[1], identifiers) ? lhs.args[1] : nothing
     elseif lhs.head === :ref
         root = _cell_lhs_unindexed(lhs.args[1], ivar, identifiers)
         return root === nothing ? nothing : Expr(:ref, root, lhs.args[2:end]...)
@@ -9201,7 +9201,7 @@ function _cell_program_edits(sm, stmts, scope, ivar::Symbol, ctx::_ScopeExpansio
     prepend!(ctx.rewrites, variant_edits)
     direct(target) = target !== nothing && target.cell !== nothing &&
         first(target.cell) == position && length(target.path) == length(scope.path) + 1 &&
-        target.path[1:end-1] == scope.path
+        target.path[1:end-1] === scope.path
     any(edit -> direct(_merge_scope_target(_stmt_lhs(first(edit)))), ctx.rewrites) ||
         return stmts
     identifiers = Set{Symbol}(values(scope.locals))
@@ -9248,7 +9248,7 @@ end
 # The reason a scoped `merge` statement or pin left after expansion names no
 # statement, for its error.
 function _unmatched_scoped_edit(ctx::_ScopeExpansion)
-    scope_of(path) = findfirst(s -> s.path == path, ctx.scopes)
+    scope_of(path) = findfirst(s -> s.path === path, ctx.scopes)
     for (edit, _) in ctx.rewrites
         lhs = _stmt_lhs(edit)
         target = _merge_scope_target(lhs)
