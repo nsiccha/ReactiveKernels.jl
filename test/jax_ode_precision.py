@@ -19,7 +19,7 @@ with warnings.catch_warnings(record=True) as seen:
     warnings.simplefilter("always", RuntimeWarning)
 
     def evaluate(rt):
-        values = jax.block_until_ready(batch(rates, jnp.asarray(rt), t))
+        values = jax.block_until_ready(batch(rates, jnp.asarray(rt, dtype=rates.dtype), t))
         jax.effects_barrier()
         expected = np.where(rates > 0, np.exp(-rates), 0)
         np.testing.assert_allclose(values, expected, atol=1e-6)
