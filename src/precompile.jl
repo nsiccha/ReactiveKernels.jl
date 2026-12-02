@@ -42,8 +42,9 @@
         # Construction also reaches these methods through runtime dispatch.
         # In Julia 1.10 the workload alone retains their inferred code but
         # can omit the standalone entry points.
-        for scope in (Nothing, Symbol)
-            types = (Expr, Module, symbols, bindings, bindings, String,
+        # A `@traceable` method has no ports, so its walk carries no port types.
+        for (port_types, scope) in ((bindings, Nothing), (bindings, Symbol), (Nothing, Nothing))
+            types = (Expr, Module, symbols, bindings, port_types, String,
                      Vector{Tuple{Symbol,Any,Any}}, symbols, Bool, symbols,
                      IdDict{Any,Dict{Any,KernelSpec}}, scope, Dict{Symbol,Vector{Any}})
             precompile(_kernel_constructed_endpoint, types) || error("no endpoint walk for $types")

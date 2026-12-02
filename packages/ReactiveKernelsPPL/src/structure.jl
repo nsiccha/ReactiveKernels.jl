@@ -21,8 +21,11 @@
 # tracked separately: a value is linear in `p` when no operation it went
 # through is nonlinear in `p`.
 
-# A data expression with its rank (0 a scalar, 1 a vector, 2 a matrix, -1 not
-# known).
+# A data expression with its rank: 0 a number, otherwise the number of
+# dimensions of an array (1 a vector, 2 a matrix), and -1 when it is neither
+# or not known. The rank is that of the value the binding has for the
+# expression (`_sr_expr_rank`): part of the value's type, so the same for
+# every binding of the program.
 struct _SRData
     expr::Any
     rank::Int
@@ -76,8 +79,24 @@ _sr_gather(::Nothing, idx) = nothing
 _sr_gather(a::_SRData, idx::_SRData) = a.rank == 0 ? a : _SRData(:($(a.expr)[$(idx.expr)]), idx.rank)
 _sr_gather(a::_SRData, k::Int) = a.rank == 0 ? a : _SRData(:($(a.expr)[$k]), 0)
 
+# Whether the data value `d` meets a value along that value's own axis: one
+# number, or one per entry.
+_sr_along(d::_SRData) = d.rank == 0 || d.rank == 1
+
+# The terms of a value whose entries no longer correspond to those of the
+# value the terms described (a broadcast against a matrix, or against data
+# whose rank is not known): each array is still read, without its entries.
+function _sr_unshaped(terms; reads = Symbol[])
+    map(terms) do t
+        t.form === :shared ? _sr_term(t.array, :shared; columns = t.columns,
+                                      weight_reads = [t.weight_reads; reads]) :
+            _sr_term(t.array, :everything)
+    end
+end
+
 # The terms of `v` scaled by the data value `d` on `v`'s axis.
 function _sr_scale_terms(terms, d::Union{Nothing,_SRData}; reads = Symbol[])
+    d === nothing || _sr_along(d) || return _sr_unshaped(terms; reads)
     map(terms) do t
         if t.form === :index
             _sr_term(t.array, :index; index = t.index, weight = _sr_mul(t.weight, d),
@@ -106,7 +125,11 @@ _sr_rank(a::Int, b::Int) = (a < 0 || b < 0) ? -1 : max(a, b)
 function _sr_add(a::_SRValue, b::_SRValue; op = :.+)
     _sr_isdata(a) && _sr_isdata(b) &&
         return _sr_data(Expr(:call, op, a.data.expr, b.data.expr), _sr_rank(a.rank, b.rank))
-    _SRValue(nothing, _sr_rank(a.rank, b.rank), [a.terms; b.terms], a.reads ∪ b.reads,
+    # Data that is neither a number nor one value per entry broadcasts the
+    # other operand's entries to another shape.
+    ta = _sr_isdata(b) && !_sr_along(b.data) ? _sr_unshaped(a.terms) : a.terms
+    tb = _sr_isdata(a) && !_sr_along(a.data) ? _sr_unshaped(b.terms) : b.terms
+    _SRValue(nothing, _sr_rank(a.rank, b.rank), [ta; tb], a.reads ∪ b.reads,
              a.nonlinear ∪ b.nonlinear, false)
 end
 
@@ -166,8 +189,10 @@ end
 function _sr_gather_value(v::_SRValue, idx)
     k = idx isa Int ? idx : nothing
     if _sr_isdata(v)
-        return k === nothing ? _sr_data(:($(v.data.expr)[$(idx.expr)]), idx.rank) :
-            _sr_data(:($(v.data.expr)[$k]), 0)
+        # What an index reads from data not known to be an array (a tuple of
+        # values) has no rank here: the binding's value gives it (`_sr_expr`).
+        read = k === nothing ? :($(v.data.expr)[$(idx.expr)]) : :($(v.data.expr)[$k])
+        return _sr_data(read, v.rank < 0 ? -1 : k === nothing ? idx.rank : 0)
     end
     rank = k === nothing ? idx.rank : 0
     terms = map(v.terms) do t
@@ -219,11 +244,19 @@ function _sr_sum(v::_SRValue)
     _SRValue(nothing, 0, terms, v.reads, v.nonlinear, false)
 end
 
-# `X * beta` with a data matrix `X`.
-function _sr_matvec(x::_SRData, b::_SRValue)
+# `X * b` with a data matrix `X` and a vector `b`. An element of `b` that is
+# element j of an array times the data weight `w[j]` reads that array through
+# column j of `X` times `w[j]`: the matrix `X .* transpose(w)`. A matrix
+# term's own `weight` scales its rows (`_sr_scale_terms`), so it starts at one.
+function _sr_matvec(x::_SRData, b::_SRValue, entries)
     terms = map(b.terms) do t
-        if t.form === :index && t.index === :identity
-            _sr_term(t.array, :matrix; matrix = x, weight = t.weight, weight_reads = t.weight_reads)
+        if t.form === :index && t.index === :identity && length(entries[t.array].dims) == 1
+            w = t.weight
+            w === nothing ? _sr_term(t.array, :matrix; matrix = x, weight_reads = t.weight_reads) :
+            w.rank == 0 ? _sr_term(t.array, :matrix; matrix = x, weight = w,
+                                   weight_reads = t.weight_reads) :
+                _sr_term(t.array, :matrix; weight = _SR_ONE, weight_reads = t.weight_reads,
+                         matrix = _SRData(:($(x.expr) .* transpose($(w.expr))), 2))
         elseif t.form === :shared
             # A read of every element stays one: each row of the product reads it.
             _sr_term(t.array, :shared; weight_reads = t.weight_reads)
@@ -246,6 +279,10 @@ struct _SRContext
     memo::Dict{Symbol,_SRValue}
     visited::Vector{Symbol}
     active::Set{Symbol}
+    names::Set{Symbol}          # every name the plan defines
+    lookup::Any                 # the binding's value of a data definition
+    calls::Dict{Any,Any}        # its evaluated module calls
+    data_only::Dict{Symbol,Bool}
 end
 
 const _SR_ARITH = Dict(:+ => :.+, :.+ => :.+, :- => :.-, :.- => :.-)
@@ -268,8 +305,52 @@ function _structure_context(built, plan::StructuralPlan, def)
         isempty(e.dims) && e.size == 1 && push!(scalars, e.name)
     end
     deps = _structure_dependencies(def, Set(keys(entries)))
+    lookup = _definition_lookup(plan, plan.columns, _definition_exprs(plan)...)
     _SRContext(plan, layout, exprs, predictors, entries, scalars, deps,
-               Dict{Symbol,_SRValue}(), Symbol[], Set{Symbol}())
+               Dict{Symbol,_SRValue}(), Symbol[], Set{Symbol}(),
+               _all_name_set(plan), lookup, Dict{Any,Any}(), Dict{Symbol,Bool}())
+end
+
+# Whether the name `s` is data alone: bound data, or a definition that reads
+# only such names, whatever computes it (a call, a kernel function, a plate).
+function _sr_data_only(ctx::_SRContext, s::Symbol, active::Set{Symbol} = Set{Symbol}())
+    haskey(ctx.data_only, s) && return ctx.data_only[s]
+    s in active && return false
+    ok = if haskey(ctx.entries, s) || haskey(ctx.predictors, s)
+        false
+    elseif haskey(ctx.exprs, s)
+        push!(active, s)
+        r = all(t -> _sr_data_only(ctx, t, active), _expr_value_symbols(ctx.exprs[s]))
+        delete!(active, s)
+        r
+    else
+        # A name the plan does not define is bound data; one it defines
+        # without a definition is a parameter or a latent.
+        !(s in ctx.names)
+    end
+    isempty(active) && (ctx.data_only[s] = ok)
+    ok
+end
+_sr_data_only(ctx::_SRContext, ex) = all(s -> _sr_data_only(ctx, s), _expr_value_symbols(ex))
+
+_sr_value_rank(v) = v isa Number ? 0 : v isa AbstractArray ? ndims(v) : -1
+
+# The rank of the data expression `ex`: that of the value the binding has for
+# it, evaluated as `bind_data` evaluates a data definition (a definition's
+# value is kept, so `jax_source` does not compute it again). A value this
+# binding cannot compute (it reads an input the binding leaves absent) has no
+# known rank, and what reads it is not followed.
+function _sr_expr_rank(ctx::_SRContext, ex)
+    v = try
+        ex isa Symbol && _holds_bound_value(ctx.plan, ctx.plan.columns, ex) ?
+            _bound_value(ctx.plan, ctx.plan.columns, ex) :
+            _eval_value_expr(ex, ctx.lookup, :structure; calls = ctx.calls,
+                             kernels = spec -> _prepared_kernel(ctx.plan, spec))
+    catch e
+        e isa InterruptException && rethrow()
+        return -1
+    end
+    _sr_value_rank(v)
 end
 
 # Per top-level statement of the generated program, the packed latents its
@@ -307,6 +388,10 @@ function _sr_symbol(ctx::_SRContext, s::Symbol)
     elseif haskey(ctx.plan.columns, s) && !haskey(ctx.exprs, s)
         col = ctx.plan.columns[s]
         _sr_data(s, col isa AbstractArray ? ndims(col) : 0)
+    elseif _sr_data_only(ctx, s)
+        # A data-only definition is a data value of the program, whatever
+        # computes it: `X = hcat(ones(length(g)), x)` is the matrix it binds.
+        _sr_data(s, _sr_expr_rank(ctx, s))
     else
         push!(ctx.active, s)
         r = if haskey(ctx.predictors, s)
@@ -322,6 +407,22 @@ function _sr_symbol(ctx::_SRContext, s::Symbol)
         _sr_isdata(r) ? _sr_data(s, r.rank) : r
     end
     ctx.memo[s] = v
+end
+
+# Julia's `a * b`. A number scales the other operand, and a data matrix times
+# a vector is `_sr_matvec`: the vector is known to be one, or is a computed
+# value these rules track no rank for. Any other product (of a matrix value,
+# or with data whose rank is not known) is not followed: reading it as an
+# elementwise product would state reads the program does not make.
+function _sr_matmul(ctx::_SRContext, a::_SRValue, b::_SRValue)
+    if _sr_isdata(a) && _sr_isdata(b)
+        ex = :($(a.data.expr) * $(b.data.expr))
+        return _sr_data(ex, _sr_expr_rank(ctx, ex))
+    end
+    (a.rank == 0 || b.rank == 0) && return _sr_product(a, b)
+    _sr_isdata(a) && a.rank == 2 && !_sr_isdata(b) && (b.rank == 1 || b.rank < 0) &&
+        return _sr_matvec(a.data, b, ctx.entries)
+    _sr_opaque(a.reads ∪ b.reads, ctx.scalars)
 end
 
 _sr_scale_value(v::_SRValue, d::_SRData) = _SRValue(nothing, v.rank, _sr_scale_terms(v.terms, d),
@@ -355,13 +456,22 @@ end
 _sr_literal(x) = x isa Real && !(x isa Bool)
 
 function _sr_expr(ctx::_SRContext, ex)
+    v = _sr_follow(ctx, ex)
+    # A data value the rules below give no rank has its binding's.
+    ex isa Expr && _sr_isdata(v) && v.rank < 0 ?
+        _sr_data(v.data.expr, _sr_expr_rank(ctx, ex)) : v
+end
+
+function _sr_follow(ctx::_SRContext, ex)
     ex isa Symbol && return _sr_symbol(ctx, ex)
     _sr_literal(ex) && return _sr_data(ex, 0)
     ex isa QuoteNode && return _sr_data(ex, -1)
     ex isa Expr || return _sr_opaque(Set{Symbol}(), ctx.scalars)
     reads() = reduce(union, (get(ctx.deps, s, Set{Symbol}()) ∪ (haskey(ctx.entries, s) ? Set([s]) : Set{Symbol}())
                              for s in _expr_symbols(ex)); init = Set{Symbol}())
-    opaque() = _sr_opaque(reads(), ctx.scalars)
+    # An expression these rules do not follow is still data when it reads
+    # data alone.
+    opaque() = _sr_data_only(ctx, ex) ? _sr_data(ex, -1) : _sr_opaque(reads(), ctx.scalars)
     if ex.head === :call
         f = ex.args[1]
         args = ex.args[2:end]
@@ -379,15 +489,11 @@ function _sr_expr(ctx::_SRContext, ex)
             return acc
         elseif fname in (:*, :.*)
             vals = [_sr_expr(ctx, a) for a in args]
+            # A product of data is the data value the program computes.
+            fname === :* && all(_sr_isdata, vals) && return _sr_data(ex, -1)
             acc = vals[1]
             for v in vals[2:end]
-                if fname === :* && _sr_isdata(acc) && acc.rank == 2 && !_sr_isdata(v)
-                    acc = _sr_matvec(acc.data, v)
-                elseif fname === :* && !_sr_isdata(acc) && acc.rank == 2
-                    return opaque()
-                else
-                    acc = _sr_product(acc, v)
-                end
+                acc = fname === :* ? _sr_matmul(ctx, acc, v) : _sr_product(acc, v)
             end
             return acc
         elseif fname in (:/, :./) && length(args) == 2
@@ -405,7 +511,7 @@ function _sr_expr(ctx::_SRContext, ex)
             return n === nothing ? _sr_unknown(0) : _sr_data(n, 0)
         elseif fname in _SR_NONLINEAR || fname in (:float, :Float64)
             vals = [_sr_expr(ctx, a) for a in args]
-            all(_sr_isdata, vals) && return _sr_data(ex, maximum(v -> v.rank, vals; init = 0))
+            all(_sr_isdata, vals) && return _sr_data(ex, foldl(_sr_rank, (v.rank for v in vals); init = 0))
             fname in (:float, :Float64) && length(vals) == 1 && return vals[1]
             acc = vals[1]
             for v in vals[2:end]
@@ -422,14 +528,13 @@ function _sr_expr(ctx::_SRContext, ex)
         f = ex.args[1]
         args = ex.args[2].args
         vals = [_sr_expr(ctx, a) for a in args]
-        rank = maximum(v -> v.rank, vals; init = 0)
-        all(_sr_isdata, vals) && return _sr_data(ex, rank)
+        all(_sr_isdata, vals) && return _sr_data(ex, foldl(_sr_rank, (v.rank for v in vals); init = 0))
         f in (:float, :Float64) && length(vals) == 1 && return vals[1]
         acc = vals[1]
         for v in vals[2:end]
             acc = _sr_add(acc, v)
         end
-        return _sr_nonlinear(acc; rank)
+        return _sr_nonlinear(acc)
     elseif ex.head === :ref && length(ex.args) == 2
         v = _sr_expr(ctx, ex.args[1])
         i = ex.args[2]
@@ -583,7 +688,10 @@ function _sr_term_tables(ctx, t::_SRTerm, n)
     tables = Pair{Symbol,Any}[]
     obs(d::_SRData) = :(zeros(length($n)) .+ $(d.expr))
     if t.form === :index
-        index = t.index === :identity ? :(collect(1:length($n))) :
+        # The array's own elements, as the program broadcasts them over the
+        # observations: one each, or its one element for all of them.
+        index = t.index === :identity ?
+                :(zeros(Int, length($n)) .+ collect(1:$(_sr_length(ctx, t.array)))) :
             t.index isa Int ? :(zeros(Int, length($n)) .+ $(t.index)) :
             :(zeros(Int, length($n)) .+ $(t.index.expr))
         push!(tables, :index => index)

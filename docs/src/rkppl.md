@@ -26,7 +26,7 @@ density = prepare_query(built, bound, :sampler)
 density(u)
 ```
 
-The left side of `|` binds inputs. The right side observes declared variables and retains their densities as likelihood terms. An observed response whose element type admits `missing` is bound with a presence mask, however many entries are missing, so one program serves every absence pattern and the likelihood skips the absent entries. Supplying a declared variable directly as a model-call keyword pins it instead: that declaration and its density are removed. Choose the operation that expresses the intended probability model.
+Bind inputs with `model(; inputs...)` and observe variables with `| (; observations...)`, retaining their densities. Responses admitting `missing` use a presence mask: one program handles every absence pattern and skips absent likelihood entries. A model-call keyword naming a declared variable instead pins it, removing its declaration and density.
 
 Packages can reuse graph assembly across independent fits and precompile workloads.
 
@@ -34,6 +34,24 @@ Packages can reuse graph assembly across independent fits and precompile workloa
 builds = KernelBuildCache()
 reopened = build_kernel(bound; cache=builds)
 coordinate_names(reopened.layout)
+```
+
+## Editing density factors
+
+`merge` edits definitions and their factors independently, leaving the original
+unchanged. The quoted `@remove_factor` directive retains the definition.
+Scoped targets such as `f.total` and submodel variants are supported.
+
+```@example ppl
+field = @rkppl begin
+    x[1:n] .~ Normal.(0, scale)
+    total = sum(x)
+    total ~ Normal(0, sum_scale)
+end
+broader = merge(field, :(total ~ Normal(0, 2 * sum_scale)))
+changed_total = merge(field, :(total = 2 * sum(x)))
+without_sum_factor = merge(field, :(@remove_factor total))
+without_sum_factor(; n=3, scale=1.0, sum_scale=0.1)
 ```
 
 ## Coordinates

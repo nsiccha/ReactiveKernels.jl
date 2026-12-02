@@ -485,7 +485,7 @@ end
 
 # ── Model merge (StanBlocks-style program composition) ─────────────────────
 # `Base.merge(m, override)` splices override statements into a copy of the
-# base model's captured block AST, keyed on the bare LHS name — the
+# base model's captured block AST, keyed on the bare LHS name and role — the
 # RK-submodel analogue of StanBlocks `Base.merge` (stanblocks-use §2).
 # Syntactic only: every semantic gate (roles, shapes, vocabulary) stays in
 # `lower_rkppl`, so a merged model lowers through the one pipeline and a
@@ -511,9 +511,18 @@ shared block a program calls (`y ~ stream_a(...)` to `y ~ stream_b(...)`)
 without forking the shared def. Multi-part calls fold left, so fix-vs-splice
 conflicts resolve to the LATER part (write the fix last).
 
+A definition and its density factor are separate statements: for
+`t = sum(x); t ~ Normal(0, 1)`, a `t = ...` override replaces the definition
+and a `t ~ ...` override replaces the factor. `merge(m, :(@remove_factor t))`
+removes the factor while retaining the definition. This quoted directive can
+also appear inside an override block and use a scoped path (`f.t`). It must
+name an existing factor on a defined value. When a name has just one statement,
+replacement can still change its kind (a definition can replace a draw).
+
 NamedTuple fix (a pin): each `name = value` removes the matching base
-statement and stores `value` — a number or an array of any shape — as model
-data, bound at the call; explicit call kwargs win over it (SB
+statement(s), including a definition's factor, and stores `value` — a number
+or an array of any shape — as model data, bound at the call; explicit call
+kwargs win over it (SB
 easily-rebound data). A pinned number reads as a model-level value
 (`merge(m, (; tau = 0.3))` reads `tau` exactly as `tau = 0.3` would).
 
@@ -543,7 +552,6 @@ at lowering through the single-assignment gate, as in a hand-written model.
 """
 function Base.merge(m::RKPPLModel, override::Expr)
     out = Any[a for a in m.ast.args]
-    idx, dups, blocked = _merge_base_index(out)
     rewrites = copy(m.rewrites)
     fixed = copy(m.fixed)
     for raw in _merge_override_stmts(override)
@@ -567,18 +575,31 @@ function Base.merge(m::RKPPLModel, override::Expr)
         target = _merge_scope_target(lhs)
         if target !== nothing
             push!(rewrites, st)
-            delete!(fixed, Symbol(join(target.path, ".")))
+            _is_remove_factor(st) || delete!(fixed, Symbol(join(target.path, ".")))
             continue
         end
         nm = _merge_stem(lhs)
-        nm in dups && _sfail("merge override `$lhs` matches more than " *
-                              "one base-model statement (the base is " *
-                              "broken — lowering would reject it)")
+        nm in dups && _sfail("merge override `$lhs` matches multiple " *
+                              "base-model statements of the same kind")
         nm in blocked && _sfail("merge override `$lhs` names one member of a joint " *
                                  "statement; replace its complete left-hand side")
-        if haskey(idx, nm)
-            _merge_check_lhs(lhs, _stmt_lhs(_merge_unwrap_override(out[idx[nm]])))
-            out[idx[nm]] = raw
+        if _is_remove_factor(st)
+            match = get(idx, nm, _MergeStatements(0, 0))
+            match.definition != 0 && match.probability != 0 || _sfail(
+                "merge `@remove_factor $lhs` must name an existing density " *
+                "factor on a defined value")
+            _merge_check_lhs(lhs,
+                _stmt_lhs(_merge_unwrap_override(out[match.probability])))
+            deleteat!(out, match.probability)
+            continue
+        elseif haskey(idx, nm)
+            match = idx[nm]
+            # A pair selects by statement role; a lone statement retains the
+            # existing cross-kind replacement behavior.
+            pos = st.head === :(=) ? match.definition : match.probability
+            pos == 0 && (pos = st.head === :(=) ? match.probability : match.definition)
+            _merge_check_lhs(lhs, _stmt_lhs(_merge_unwrap_override(out[pos])))
+            out[pos] = raw
         else
             # A fresh sized or indexed `~` / `.~` declares `nm`, as it would
             # hand-written; an indexed assignment would only write an element.
@@ -614,9 +635,8 @@ function _merge_fixes(m::RKPPLModel, fix::NamedTuple; scoped_keys::Bool = true,
             new_fixed[nm] = _check_col(nm, val)
             continue
         end
-        nm in dups && _sfail("merge fix `$nm` matches more than one " *
-                             "base-model statement (the base is broken — " *
-                             "lowering would reject it)")
+        nm in dups && _sfail("merge fix `$nm` matches multiple " *
+                             "base-model statements of the same kind")
         if nm in blocked
             for (i, raw) in pairs(out)
                 raw isa Expr && !_is_block_macro(raw) || continue
@@ -636,7 +656,11 @@ function _merge_fixes(m::RKPPLModel, fix::NamedTuple; scoped_keys::Bool = true,
                                   "`~` / `.~` / `=` statement to remove)")
         val isa _SuppliedColumn || _sfail("merge fix `$nm` must be a " *
             "number or an array (a data value; got $(typeof(val)))")
-        haskey(idx, nm) && push!(drop, idx[nm])
+        if haskey(idx, nm)
+            match = idx[nm]
+            match.definition != 0 && push!(drop, match.definition)
+            match.probability != 0 && push!(drop, match.probability)
+        end
         new_fixed[nm] = val
     end
     kept = Any[a for (i, a) in enumerate(out) if i ∉ drop]
@@ -656,12 +680,19 @@ function Base.merge(m::RKPPLModel, first, rest...)
     return out
 end
 
-# Index base top-level statements by bare LHS name: `idx` (name => position),
-# `dups` (broken-base duplicates), `blocked` (joint outcomes).
+# Index the two roles a name can have: a definition and a probability
+# statement (a draw, or a factor when the definition is also present).
+# Only repeated statements of the same role are ambiguous.
+struct _MergeStatements
+    definition::Int
+    probability::Int
+end
+
+# `idx` (name => positions), `dups` (same-role duplicates), `blocked` (joint outcomes).
 # Plate/scan blocks and unparseable statements
 # are invisible (lowering owns their gates).
 function _merge_base_index(args)
-    idx = Dict{Symbol,Int}()
+    idx = Dict{Symbol,_MergeStatements}()
     dups = Set{Symbol}()
     blocked = Set{Symbol}()
     for (i, arg) in pairs(args)
@@ -678,7 +709,7 @@ function _merge_base_index(args)
             _merge_index_lhs!(idx, dups, st.args[2], i)
         elseif st.head === :(=) && length(st.args) == 2 &&
                 st.args[1] isa Symbol
-            _merge_claim!(idx, dups, st.args[1], i)
+            _merge_claim!(idx, dups, st.args[1], i, true)
         end
     end
     return idx, dups, blocked
@@ -696,8 +727,13 @@ function _joint_statement_members(st::Expr)
     return all(a -> a isa Symbol, members) ? Vector{Symbol}(members) : nothing
 end
 
-_merge_claim!(idx::Dict{Symbol,Int}, dups::Set{Symbol}, nm::Symbol, i::Int) =
-    haskey(idx, nm) ? push!(dups, nm) : (idx[nm] = i)
+function _merge_claim!(idx, dups, nm::Symbol, i::Int, definition::Bool = false)
+    old = get(idx, nm, _MergeStatements(0, 0))
+    (definition ? old.definition : old.probability) != 0 && push!(dups, nm)
+    idx[nm] = definition ? _MergeStatements(i, old.probability) :
+                          _MergeStatements(old.definition, i)
+    return nothing
+end
 
 function _merge_index_lhs!(idx, dups, lhs, i::Int)
     lhs isa Symbol && return _merge_claim!(idx, dups, lhs, i)
@@ -714,8 +750,9 @@ function _merge_override_stmts(override::Expr)
 end
 
 function _merge_unwrap_override(raw)
-    raw isa Expr || _sfail("merge override must be a `~`, `.~` or " *
-                           "`name = ...` statement, got $(repr(raw))")
+    raw isa Expr || _sfail("merge override must be a `~`, `.~`, " *
+                           "`name = ...` or `@remove_factor` edit, got $(repr(raw))")
+    _is_remove_factor(raw) && return raw
     try
         return _unwrap_trivia(raw)
     catch
@@ -723,11 +760,22 @@ function _merge_unwrap_override(raw)
     end
 end
 
+_is_remove_factor(st) = Meta.isexpr(st, :macrocall) &&
+    !isempty(st.args) && st.args[1] === Symbol("@remove_factor")
+_merge_edit_lhs(st) = _is_remove_factor(st) ? st.args[3] : _stmt_lhs(st)
+
 function _merge_override_lhs(st::Expr)
+    if _is_remove_factor(st)
+        length(st.args) == 3 || _sfail("merge `@remove_factor` takes one target")
+        lhs = st.args[3]
+        (_merge_stem(lhs) isa Symbol || _merge_scope_target(lhs) !== nothing) ||
+            _sfail("merge `@remove_factor` must name a density factor, got $(repr(lhs))")
+        return lhs
+    end
     ok = _is_sample(st) || _is_broadcast_sample(st) ||
         (st.head === :(=) && length(st.args) == 2)
-    ok || _sfail("merge override must be a `~`, `.~` or `name = ...` " *
-                 "statement with a bare Symbol LHS, got $(repr(st))")
+    ok || _sfail("merge override must be a `~`, `.~`, `name = ...` " *
+                 "or `@remove_factor` edit, got $(repr(st))")
     lhs = _stmt_lhs(st)
     (_merge_stem(lhs) isa Symbol || _merge_scope_target(lhs) !== nothing) ||
         _sfail("merge override must name a declaration, got $(repr(lhs))")
@@ -8273,8 +8321,10 @@ function _path_property(path, cell = nothing)
     end
     return ex
 end
-_replace_statement(st, lhs, rhs) = _is_sample(st) || _is_broadcast_sample(st) ?
-    Expr(:call, first(st.args), lhs, rhs) : Expr(:(=), lhs, rhs)
+_replace_statement(st, lhs, rhs) = _is_remove_factor(st) ?
+    Expr(:macrocall, first(st.args), st.args[2], lhs) :
+    _is_sample(st) || _is_broadcast_sample(st) ?
+        Expr(:call, first(st.args), lhs, rhs) : Expr(:(=), lhs, rhs)
 # `lhs` with its scoped target replaced by `path` (or by an expression
 # `root`), keeping its axes and `eachrow`/`eachcol` wrapper.
 _replace_scope_path(lhs, path, cell = nothing) =
@@ -8299,15 +8349,15 @@ function _scope_program_edits(sm, gen, call, ctx, data, returns::Bool)
     for raw in sm.rewrites
         # A relative edit may name a local of a call made in a plate cell of
         # the body (`u[k].z`); its index keeps its position under the call.
-        target = _merge_scope_target(_stmt_lhs(raw))
+        target = _merge_scope_target(_merge_edit_lhs(raw))
         cell = target.cell === nothing ? nothing :
             (length(scope.path) + first(target.cell), last(target.cell))
         cell === nothing || !_symbol_haskey(substitutions, last(cell)) || _sfail(
-            "merge scoped target `$(repr(_stmt_lhs(raw)))` of submodel " *
+            "merge scoped target `$(repr(_merge_edit_lhs(raw)))` of submodel " *
             "`$(sm.name)` names its cell index `$(last(cell))`, which is also " *
             "an argument or local of `$(sm.name)`; give the index another name")
         edit = _hsubst(raw, substitutions)
-        lhs = _replace_scope_path(_stmt_lhs(edit), (scope.path..., target.path...), cell)
+        lhs = _replace_scope_path(_merge_edit_lhs(edit), (scope.path..., target.path...), cell)
         push!(variant_edits, (_replace_statement(edit, lhs, last(edit.args)), sm.mod))
     end
     prepend!(ctx.rewrites, variant_edits)
@@ -8323,7 +8373,7 @@ function _scope_program_edits(sm, gen, call, ctx, data, returns::Bool)
     body_end = length(gen) - returns
     remaining = Tuple{Expr,Module}[]
     for (edit, edit_mod) in ctx.rewrites
-        lhs = _stmt_lhs(edit)
+        lhs = _merge_edit_lhs(edit)
         path = _merge_path(lhs)
         if !direct(path)
             push!(remaining, (edit, edit_mod))
@@ -8340,16 +8390,17 @@ function _scope_program_edits(sm, gen, call, ctx, data, returns::Bool)
             "of its locals (give the new local another name)")
         name = _scope_private_name!(ctx, scope, local_name)
         lhs = _replace_scope_path(lhs, (name,))
-        rhs = last(edit.args)
+        rhs = _is_remove_factor(edit) ? nothing : last(edit.args)
         callee = _resolve_submodel(rhs, edit_mod)
         if callee !== nothing && first(rhs.args) isa Symbol
             rhs = Expr(:call, GlobalRef(edit_mod, first(rhs.args)), rhs.args[2:end]...)
         end
+        previous_length = length(program.ast.args)
         program = Base.merge(program, _replace_statement(edit, lhs, rhs))
+        body_end += length(program.ast.args) - previous_length
         if fresh
             # The merge appended it to its own copy of the statements.
             stmts = program.ast.args
-            body_end += 1
             insert!(stmts, body_end, pop!(stmts))
         end
     end
@@ -8618,6 +8669,9 @@ end
 # latent submodel (value return / non-response slot).
 function _stream_response(sm::RKPPLSubmodel, stmts, ret)
     ret isa Symbol || return nothing
+    # A returned computation can have a dotted density factor. Its value is
+    # already defined, so it is not a slot to observe or sample at the call.
+    any(st -> Meta.isexpr(st, :(=), 2) && st.args[1] === ret, stmts) && return nothing
     hits = findall(st -> st isa Expr && _is_broadcast_sample(st) &&
         st.args[2] === ret, stmts)
     isempty(hits) && return nothing
@@ -9188,13 +9242,13 @@ function _cell_program_edits(sm, stmts, scope, ivar::Symbol, ctx::_ScopeExpansio
     end
     variant_edits = Tuple{Expr,Module}[]
     for raw in sm.rewrites
-        target = _merge_scope_target(_stmt_lhs(raw))
+        target = _merge_scope_target(_merge_edit_lhs(raw))
         target.cell === nothing || _sfail("merge scoped target " *
-            "`$(repr(_stmt_lhs(raw)))` of submodel `$(sm.name)` names a cell " *
+            "`$(repr(_merge_edit_lhs(raw)))` of submodel `$(sm.name)` names a cell " *
             "of a plate in its body, and `$(sm.name)` is itself called in a " *
             "plate cell; nested plate cells are not supported")
         edit = _hsubst(raw, substitutions)
-        lhs = _replace_scope_path(_stmt_lhs(edit), (scope.path..., target.path...),
+        lhs = _replace_scope_path(_merge_edit_lhs(edit), (scope.path..., target.path...),
             (position, ivar))
         push!(variant_edits, (_replace_statement(edit, lhs, last(edit.args)), sm.mod))
     end
@@ -9202,14 +9256,14 @@ function _cell_program_edits(sm, stmts, scope, ivar::Symbol, ctx::_ScopeExpansio
     direct(target) = target !== nothing && target.cell !== nothing &&
         first(target.cell) == position && length(target.path) == length(scope.path) + 1 &&
         target.path[1:end-1] === scope.path
-    any(edit -> direct(_merge_scope_target(_stmt_lhs(first(edit)))), ctx.rewrites) ||
+    any(edit -> direct(_merge_scope_target(_merge_edit_lhs(first(edit)))), ctx.rewrites) ||
         return stmts
     identifiers = Set{Symbol}(values(scope.locals))
     program = RKPPLModel(Expr(:block, (_cell_statement_form(st, ivar, identifiers;
         indexed = false) for st in stmts)...), sm.mod)
     remaining = Tuple{Expr,Module}[]
     for (edit, edit_mod) in ctx.rewrites
-        target = _merge_scope_target(_stmt_lhs(edit))
+        target = _merge_scope_target(_merge_edit_lhs(edit))
         if !direct(target)
             push!(remaining, (edit, edit_mod))
             continue
@@ -9219,7 +9273,7 @@ function _cell_program_edits(sm, stmts, scope, ivar::Symbol, ctx::_ScopeExpansio
         index = last(target.cell)::Symbol
         if index !== ivar
             ivar in _all_symbols!(Set{Symbol}(), edit) && _sfail(
-                "merge scoped target `$(repr(_stmt_lhs(edit)))` binds the cell " *
+                "merge scoped target `$(repr(_merge_edit_lhs(edit)))` binds the cell " *
                 "index as `$index`, and the statement also reads `$ivar`, the " *
                 "plate's loop variable; write the cell index as `$ivar`")
             edit = _hsubst(edit, Dict{Symbol,Any}(index => ivar))
@@ -9227,13 +9281,13 @@ function _cell_program_edits(sm, stmts, scope, ivar::Symbol, ctx::_ScopeExpansio
         local_name = last(target.path)
         fresh = !_symbol_haskey(scope.locals, local_name)
         fresh && _symbol_in(local_name, _submodel_args(sm)) && _sfail(
-            "merge scoped target `$(repr(_stmt_lhs(edit)))` names an argument " *
+            "merge scoped target `$(repr(_merge_edit_lhs(edit)))` names an argument " *
             "of submodel `$(sm.name)`: an argument is the call's input, not one " *
             "of its locals (give the new local another name)")
         name = _scope_private_name!(ctx, scope, local_name)
         push!(identifiers, name)
-        lhs = _replace_scope_path(_stmt_lhs(edit), (name,))
-        rhs = last(edit.args)
+        lhs = _replace_scope_path(_merge_edit_lhs(edit), (name,))
+        rhs = _is_remove_factor(edit) ? nothing : last(edit.args)
         callee = _resolve_submodel(rhs, edit_mod)
         if callee !== nothing && first(rhs.args) isa Symbol
             rhs = Expr(:call, GlobalRef(edit_mod, first(rhs.args)), rhs.args[2:end]...)
@@ -9250,7 +9304,7 @@ end
 function _unmatched_scoped_edit(ctx::_ScopeExpansion)
     scope_of(path) = findfirst(s -> s.path === path, ctx.scopes)
     for (edit, _) in ctx.rewrites
-        lhs = _stmt_lhs(edit)
+        lhs = _merge_edit_lhs(edit)
         target = _merge_scope_target(lhs)
         target === nothing && continue
         k = scope_of(target.path[1:end-1])
