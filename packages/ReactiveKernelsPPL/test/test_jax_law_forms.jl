@@ -52,11 +52,14 @@ end
         # wrapper and its JVP have their own locals (the JVP reuses its primal).
         model = only(block for block in eachsplit(text, "\ndef ") if startswith(block, "model("))
         @test !occursin(r"(?m)^\s*(value|let_value)(_\d+)? = ", model)
-        @test occursin(r"logcdf_z\w* = jax\.lax\.cond\([^\n]*, lambda: jnp\.ones_like\(", model)
+        @test occursin(r"jax\.lax\.cond\([^\n]*, lambda: jnp\.ones_like\(", model)
         # The infinite-bound arms are expressions. The finite arm calls the
-        # named endpoint and can use a def to bind its result.
-        @test occursin(r"jax\.lax\.cond\(lower\w* == -jnp\.inf, lambda: -jnp\.inf,", model)
-        @test occursin(r"jax\.lax\.cond\(lower\w* == jnp\.inf, lambda: 0\.0,", model)
+        # named endpoint and can use a def to bind its result. Checked law
+        # inputs may keep the law's local name rather than the caller's lower.
+        bound = match(r"jax\.lax\.cond\((\w+) == -jnp\.inf, lambda: -jnp\.inf,", model)
+        @test bound !== nothing
+        @test bound !== nothing && occursin(
+            "jax.lax.cond($(bound.captures[1]) == jnp.inf, lambda: 0.0,", model)
         n > 0 && push!(texts, text)
         rk_jax_available() ? jax_law_check(src, built, plan, raw) : @test_skip false
     end
@@ -74,7 +77,9 @@ end
         built = build_kernel(plan)
         src = jax_source(built, plan)
         text = src.text
-        @test !occursin("location_binding", text)
+        # A runtime location (mu_loc) can have a prepared binding. Only the
+        # authored literal in amp's prior must remain a literal.
+        @test !occursin(r"(?m)^\s+location_binding\w* = (?:1\.0 \* )?0\.0$", text)
         @test occursin("amp != 0.0", text)
         n > 0 && push!(texts, text)
         rk_jax_available() ? jax_law_check(src, built, plan, raw) : @test_skip false
