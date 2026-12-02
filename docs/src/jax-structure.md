@@ -1,13 +1,10 @@
 # JAX structure read-out
 
-`jax_source(built, plan; structure = true)` adds the model's structure to its
-module: for each observed statement, the value that feeds each parameter of its
-distribution, and which elements of each parameter array each observation
-reads. A consumer that adapts a reparametrization per model, such as an
-initializer that fits a chart, reads these instead of a hand-written
-description of the model. The read-out is computed from the program: indices
-and weights are data-only definitions that `prepare_data` computes from the
-bound data, so one module serves every data set.
+`jax_source(built, plan; structure = true)` describes observed statements'
+distribution parameters and the parameter elements each observation reads.
+Consumers can derive reparametrizations without manual model descriptions.
+`prepare_data` computes indices and weights from bound data; one module serves
+every data set.
 
 ```@example jax_structure
 using ReactiveKernels, ReactiveKernelsPPL
@@ -32,8 +29,8 @@ Without `structure`, the module is unchanged.
 
 ## Dictionary layout
 
-All dictionary keys below are Python strings. The three entry points separate
-program metadata, data-only read tables and values evaluated at a point.
+Keys are Python strings. Entry points separate metadata, data-only tables
+and values at a point.
 
 ### `STRUCTURE`: program metadata
 
@@ -41,9 +38,9 @@ program metadata, data-only read tables and values evaluated at a point.
 | --- | --- |
 | `STRUCTURE["statements"]` | Dictionary keyed by observed statement name, such as `"y"` |
 | `STRUCTURE["statements"][statement]` | Dictionary with `"family"`, `"link"`, `"observations"` and `"roles"` |
-| `entry["family"]`, `entry["link"]` | Family and link names, such as `"Gaussian"` and `"identity"` for the Normal likelihood above |
+| `entry["family"]`, `entry["link"]` | Family and link names, such as `"Gaussian"` and `"identity"` for the Normal likelihood above; `None` when undescribed. A caller-owned law has its constructor name as family and `None` as link. |
 | `entry["observations"]` | Name of the observed data value |
-| `entry["roles"]` | Dictionary keyed by role: `"location"` (on the link scale), `"scale"`, `"trials"`, `"nu"`, or additional `"predictor_2"`, … roles present in that statement |
+| `entry["roles"]` | Dictionary keyed by role: `"location"` (on the link scale), `"scale"`, `"trials"`, `"nu"`, or additional `"predictor_2"`, … roles present in that statement. Caller-owned laws use `"argument_<k>"` or keyword names; `"other"` covers parameters no other role reads and has no `"value"`. |
 | `STRUCTURE["values"][name]` | `{"linear_in": [parameter_name, ...]}` for each retained named value found linear in some parameter |
 
 For `role = entry["roles"][role_name]`:
@@ -51,7 +48,7 @@ For `role = entry["roles"][role_name]`:
 | Field | Contents and presence |
 | --- | --- |
 | `"feeds"` | Always one of `"parameter"`, `"data"`, `"constant"`, `"computed"` |
-| `"value"` | Always present. For parameter or data feeds, its **name**; for a constant, its literal value; for a computed feed, its name or expression as a string |
+| `"value"` | When available: a parameter or data **name**, a constant literal, or a computed name/expression string. Absent for `"other"` and unfollowed law arguments. |
 | `"reads"` | List of parameter names the analysis found; present with parameter dependence when the analysis is available |
 | `"linear_in"` | List of those parameters with no nonlinear operation applied to them; present alongside `"reads"`, possibly empty |
 | `"arrays"` | Present alongside `"reads"`: dictionary from parameter name to a **list of term descriptors**, including scalar parameters |
@@ -73,11 +70,10 @@ empty dependency list: the role may be data, constant, or not analyzed.
 
 ### `observation_reads(prepared)`: data tables
 
-Pass the dictionary returned by `prepare_data` as one argument. The result is
-`reads[statement][role_name][parameter_name]`, a list of term dictionaries.
-There is **no** outer `"statements"` or intermediate `"roles"` or `"arrays"`
-key. Each list corresponds in order to the descriptors above. A statement
-with no read tables has an empty dictionary; roles without tables are absent.
+Pass the `prepare_data` dictionary as one argument. The result is
+`reads[statement][role_name][parameter_name]`: term dictionaries in descriptor
+order, with **no** `"statements"`, `"roles"` or `"arrays"` wrapper.
+Statements without tables have empty dictionaries; roles without tables are absent.
 
 Let `N` be the statement's observation count and `P` the parameter's element
 count. Here `i` and `j` are Python positions starting at zero:
@@ -110,11 +106,10 @@ mean without constructing a dense centering matrix.
 | `result["statements"][statement][role_name]` | The role's numerical value; no intermediate `"roles"` key |
 | `result["values"][name]` | The numerical value named under `STRUCTURE["values"]`; no `"linear_in"` wrapper |
 
-Values keep their model shapes: a shared noise scale is a scalar (a zero-rank
-array under JAX), an observation-varying location is an array of length `N`,
-and a named group value keeps its group length. They are not all broadcast to
-`N`. Constant roles are omitted; read their literals from `STRUCTURE`.
-A nonconstant role is included when its value is available in the graph.
+Values keep their model shapes: a shared scale is a zero-rank JAX array,
+an observation-varying location has length `N`, and group values keep their
+group length. Constant roles are omitted; their literals are in `STRUCTURE`.
+Nonconstant roles are included when their values are available in the graph.
 
 With [`cells`](jax-centering.md), the signature is
 `structure_values(q, chart, **prepared)`. It returns values at the corresponding
@@ -124,11 +119,10 @@ model point, in the same nesting and shapes.
 
 After `write("structured.py", source)`, run
 `python examples/jax_structure.py structured.py` with a Python that has JAX.
-It prints the complete `STRUCTURE`, `observation_reads` and `structure_values`
-results for the three-row binding above. It also checks a second binding and
-point: the read terms reconstruct `mu` and agree with its evaluated value.
-This example has data-only coefficients and no additive data offset; the
-reconstruction is not a general evaluator for nonlinear roles.
+It prints all three read-outs for this three-row binding and checks another
+binding and point: read terms reconstruct `mu`, agreeing with its evaluated
+value. Reconstruction assumes data-only coefficients and no additive data
+offset; it cannot generally evaluate nonlinear roles.
 
 The documentation build executes the Julia model and displays this consumer's
 source. Run the Python command to execute its checks.
@@ -154,11 +148,9 @@ submodels are not followed yet.
 
 ### Data the program computes
 
-A definition that reads data alone is a data value of the program, whatever
-computes it: a call, a kernel function, a plate. The read-out follows it as it
-follows a bound value, with the rank of the value the binding has. A design
-matrix built in the program therefore reads as a bound one does, also when a
-submodel returns the product:
+A definition reading only data is followed with its bound rank, whether
+computed by a call, kernel function or plate. A computed design matrix reads
+as a bound one does, including when a submodel returns the product:
 
 ```@example jax_structure
 built = @rkppl begin
@@ -208,3 +200,31 @@ These read as `everything` for an array, and as a `shared` read without
   computed from an input the binding leaves absent;
 - a parameter-dependent operation inside a kernel whose source the rules
   do not follow, including a parameter-dependent plate or scan.
+
+## Which statements are listed
+
+Every observed statement is listed; its roles cover all density dependencies.
+
+Caller-owned laws (`LogDensity` or distribution types) have their name as
+`family` and `None` as `link`. Model-value arguments become positional or
+keyword roles: `argument_2` below is `a[g]`; the function is not a role.
+Dotted laws over bound vectors receive per-observation entries, followed like
+built-in roles.
+
+```@example jax_structure
+normal_lpdf(y, mu) = -(y - mu)^2 / 2
+owned = @rkppl begin
+    mu_a ~ Normal(0, 1)
+    a[1:J] .~ Normal.(mu_a, 1)
+    y .~ LogDensity.(normal_lpdf, a[g])
+end
+owned_plan = owned(; J = 2, g = [1, 2, 1]) | (; y = [0.0, 5.0, 4.0])
+owned_source = jax_source(build_kernel(owned_plan), owned_plan; structure = true)
+only(filter(startswith("STRUCTURE"), split(owned_source.text, '\n')))
+```
+
+`other` covers density dependencies outside described roles: ordinal cutpoints,
+zero-inflation probabilities, or non-argument reads. It has no `value` and is
+unfollowed. Undescribed statements, including observed declarations
+(`x ~ Normal(mu, 1)` with `x` bound), have `family` `None` and only `other`.
+Statements inside `@plate` loops are listed with unfollowed reads.

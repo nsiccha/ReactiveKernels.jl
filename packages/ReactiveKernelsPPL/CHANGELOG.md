@@ -16,6 +16,36 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.1.321
+
+The structure read-out of `jax_source(built, plan; structure = true)` lists
+every observed statement, and a statement's roles together read every
+parameter its density depends on. Before, only statements of built-in
+families were listed, each with only the parameters reaching the roles it
+describes (`location`, `scale`, `trials`, `nu`): a statement of a caller-owned
+law was missing from `STRUCTURE` and `observation_reads`, so "no observation
+reads this array" and "a statement was left out" looked the same.
+
+- A statement of a caller-owned law (`y .~ LogDensity.(f, x)`, a caller's own
+  distribution type) has the law's name as its `family`, no `link` (`None`)
+  and one role per argument that is a value of the model, named by position
+  as written (`argument_2` is `x` above) or by keyword. Where each observation
+  is scored with its own entry of the arguments (`.~` over a bound vector),
+  the reads are followed as a built-in family's are; inside a `@plate` loop
+  and for one law scoring a whole array they read as `everything`.
+- The role `other` reads the parameters a statement's density depends on
+  through no other role, such as the cutpoints of an ordinal family or a
+  zero-inflation probability: `everything` for an array, a `shared` read
+  without weights for a scalar. It has no `value`. A consumer that walks every
+  role of a statement needs no change; one that reads only `location` and
+  `scale` should also read `other`.
+- A statement the read-out does not describe, such as a declaration given an
+  observed value, is listed without a family (`None`) and with that role
+  alone.
+
+Modules of models whose roles already read every parameter keep their
+`STRUCTURE` and tables; the docstring of `observation_reads` states the rule.
+
 ## 0.1.320
 
 `merge` replaces complete indexed declarations inside anonymous `@plate`
