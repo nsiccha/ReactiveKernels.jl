@@ -314,3 +314,27 @@ for cc in "${compilers[@]}"; do
     printf '%s: PASS, output equals the LLVM reference\n' "$name"
   done
 done
+# Structs passed through a pointer. A struct-return call or a by-value argument
+# whose pointer is not a local variable of exactly the struct's type (an array
+# element, a field, a byte buffer, a parameter) must be written through the
+# type the call names. The generated C must build and print what LLVM's own
+# code for the module prints.
+"$cbe" "$source_root/cbe_struct_pointers.ll" -o "$output/struct-pointers.c"
+"$reference_clang" -O2 -c "$source_root/cbe_struct_pointers.ll" \
+  -o "$output/struct-pointers-reference.o" > "$output/struct-pointers-reference-build.log" 2>&1
+"$reference_clang" -std=c17 -O2 "$source_root/cbe_struct_pointers_driver.c" \
+  "$output/struct-pointers-reference.o" -o "$output/struct-pointers-reference" \
+  >> "$output/struct-pointers-reference-build.log" 2>&1
+"$output/struct-pointers-reference" > "$output/struct-pointers-reference.out"
+for cc in "${compilers[@]}"; do
+  for standard in c17 c23; do
+    name="$(basename -- "$cc")-$standard-struct-pointers"
+    "$cc" "-std=$standard" -O2 -Werror=attributes "$output/struct-pointers.c" \
+      "$source_root/cbe_struct_pointers_driver.c" -o "$output/$name" > "$output/$name-build.log" 2>&1 || {
+      cat "$output/$name-build.log" >&2; echo "$name: the generated C does not build" >&2; exit 1; }
+    "$output/$name" > "$output/$name.out" 2> "$output/$name.err"
+    cmp "$output/struct-pointers-reference.out" "$output/$name.out" || {
+      echo "$name: output differs from the LLVM reference" >&2; exit 1; }
+    printf '%s: PASS, output equals the LLVM reference\n' "$name"
+  done
+done

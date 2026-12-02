@@ -1,5 +1,5 @@
 diff --git a/lib/Target/CBackend/CBackend.cpp b/lib/Target/CBackend/CBackend.cpp
-index 1a747cd..3b51b7f 100644
+index e943e32..4985ca1 100644
 --- a/lib/Target/CBackend/CBackend.cpp
 +++ b/lib/Target/CBackend/CBackend.cpp
 @@ -13,6 +13,7 @@
@@ -348,10 +348,10 @@ index 1a747cd..3b51b7f 100644
  
    if (DstTy == Type::getInt1Ty(I.getContext()) &&
        (I.getOpcode() == Instruction::Trunc ||
-@@ -5072,6 +5195,9 @@ void CWriter::visitCallInst(CallInst &I) {
-     // Check if the argument is expected to be passed by value.
+@@ -5084,6 +5207,9 @@ void CWriter::visitCallInst(CallInst &I) {
      if (I.getAttributes().hasAttributeAtIndex(ArgNo + 1, Attribute::ByVal))
-       writeOperandDeref(*AI);
+       writeMemoryAccess(*AI, I.getParamByValType(ArgNo), /*IsVolatile=*/false,
+                         statedParamAlignment(I, ArgNo));
 +    else if (isOddInteger((*AI)->getType()) &&
 +             I.paramHasAttr(ArgNo, Attribute::SExt))
 +      writeSignExtendedOdd(*AI);
@@ -387,10 +387,10 @@ index 5f01749..4611e9a 100644
    Analysis
 diff --git a/lib/Target/CBackend/IntegerLegalize.cpp b/lib/Target/CBackend/IntegerLegalize.cpp
 new file mode 100644
-index 0000000..a9868e5
+index 0000000..f0126ab
 --- /dev/null
 +++ b/lib/Target/CBackend/IntegerLegalize.cpp
-@@ -0,0 +1,825 @@
+@@ -0,0 +1,860 @@
 +//===-- IntegerLegalize.cpp - Integers the C writer can print -------------===//
 +//
 +// The C writer holds an LLVM integer in the C integer of 8, 16, 32, 64 or 128
@@ -1058,6 +1058,41 @@ index 0000000..a9868e5
 +    Result = B.CreateIntToPtr(
 +        B.CreateZExtOrTrunc(wideOrSame(Source), DL.getIntPtrType(Ty)), Ty);
 +    break;
++  case Instruction::BitCast: {
++    // Between an odd integer and the vector of i1 with one element for each
++    // of its bits, such as the i2 a loop vectorizer makes of a mask of two
++    // lanes to ask whether any lane is set. Element 0 is the least
++    // significant bit on a little-endian target and the most significant on
++    // a big-endian one. The writer keeps an element in a byte, of which bit 0
++    // counts.
++    auto *Bools = dyn_cast<FixedVectorType>(OddResult ? SourceTy : Ty);
++    if (!Bools || !Bools->getElementType()->isIntegerTy(1))
++      refuse(I, "this conversion of an integer that is not 8, 16, 32, 64 or "
++                "128 bits wide is not supported");
++    unsigned Count = Bools->getNumElements();
++    auto Bit = [&](unsigned Element) {
++      return DL.isBigEndian() ? Count - 1 - Element : Element;
++    };
++    if (OddResult) {
++      Result = Constant::getNullValue(ResultTy);
++      for (unsigned Element = 0; Element < Count; ++Element) {
++        Value *Lane =
++            B.CreateZExt(B.CreateExtractElement(Source, Element), ResultTy);
++        Result = B.CreateOr(
++            Result, B.CreateShl(lowBits(B, Lane, 1), Bit(Element)));
++      }
++    } else {
++      Value *Bits = wide(Source);
++      Result = PoisonValue::get(Ty);
++      for (unsigned Element = 0; Element < Count; ++Element)
++        Result = B.CreateInsertElement(
++            Result,
++            B.CreateTrunc(B.CreateLShr(Bits, Bit(Element)),
++                          Bools->getElementType()),
++            Element);
++    }
++    break;
++  }
 +  default:
 +    refuse(I, "this conversion of an integer that is not 8, 16, 32, 64 or 128 "
 +              "bits wide is not supported");

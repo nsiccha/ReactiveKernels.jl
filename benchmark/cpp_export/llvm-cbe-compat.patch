@@ -1,5 +1,5 @@
 diff --git a/lib/Target/CBackend/CBackend.cpp b/lib/Target/CBackend/CBackend.cpp
-index c07ea16..1a747cd 100644
+index c07ea16..e943e32 100644
 --- a/lib/Target/CBackend/CBackend.cpp
 +++ b/lib/Target/CBackend/CBackend.cpp
 @@ -300,7 +300,7 @@ raw_ostream &CWriter::printTypeString(raw_ostream &Out, Type *Ty,
@@ -179,7 +179,44 @@ index c07ea16..1a747cd 100644
 
    std::string Name = GetValueName(&F);
 
-@@ -5849,19 +5857,18 @@ void CWriter::visitExtractValueInst(ExtractValueInst &EVI) {
+@@ -4961,6 +4969,13 @@ bool CWriter::lowerIntrinsics(Function &F) {
+   return LoweredAny;
+ }
+
++// The alignment in bytes that a call states for a pointer argument, or 0 when
++// it states none and the argument has the alignment of what it points to.
++static unsigned statedParamAlignment(const CallInst &I, unsigned ArgNo) {
++  MaybeAlign Alignment = I.getParamAlign(ArgNo);
++  return Alignment ? Alignment->value() : 0;
++}
++
+ void CWriter::visitCallInst(CallInst &I) {
+   CurInstr = &I;
+
+@@ -4981,7 +4996,11 @@ void CWriter::visitCallInst(CallInst &I) {
+   const AttributeList &PAL = I.getAttributes();
+   bool isStructRet = I.hasStructRetAttr();
+   if (isStructRet) {
+-    writeOperandDeref(I.getArgOperand(0));
++    // The call names the type of the struct; the pointer has none, so its C
++    // expression may be a void pointer, a byte pointer or a variable of
++    // another type, such as the array or struct the result is an element of.
++    writeMemoryAccess(I.getArgOperand(0), I.getParamStructRetType(0),
++                      /*IsVolatile=*/false, statedParamAlignment(I, 0));
+     Out << " = ";
+   }
+
+@@ -5063,7 +5082,8 @@ void CWriter::visitCallInst(CallInst &I) {
+     }
+     // Check if the argument is expected to be passed by value.
+     if (I.getAttributes().hasAttributeAtIndex(ArgNo + 1, Attribute::ByVal))
+-      writeOperandDeref(*AI);
++      writeMemoryAccess(*AI, I.getParamByValType(ArgNo), /*IsVolatile=*/false,
++                        statedParamAlignment(I, ArgNo));
+     else
+       writeOperand(*AI, ContextCasted);
+     PrintedArg = true;
+@@ -5849,19 +5869,18 @@ void CWriter::visitExtractValueInst(ExtractValueInst &EVI) {
  }
 
  [[noreturn]] void CWriter::errorWithMessage(const char *message) {

@@ -99,6 +99,12 @@ What the patch does:
 - The printer refuses any computation on an odd integer that reaches it, with
   the instruction and function named, so a case the rewrite misses is an
   export error and not a wrong value.
+- A bitcast between an odd integer and the vector of i1 with one element
+  for each of its bits is rebuilt from the elements: element i is bit i of
+  the integer (bit width - 1 - i when the module's data layout is
+  big-endian), and of each element only bit 0 counts. A loop vectorizer makes
+  such an integer of a mask of lanes to ask whether any lane is set: i2 for
+  two lanes of double, i4 for four.
 - A freeze of an odd integer becomes a freeze of its twin, reduced to the
   width afterwards. With llvm-cbe-freeze.patch that exports a frozen scalar
   integer of 65 to 127 bits, which that patch alone refuses.
@@ -113,7 +119,8 @@ Still refused, diagnosed with the instruction and function named:
 - volatile and atomic loads and stores of an odd width, atomicrmw, cmpxchg
   and va_arg on one, and an invoke that returns one;
 - constant expressions and any other intrinsic on an odd width, and a bitcast
-  between an odd width and another type;
+  between an odd width and any type other than the vector of i1 with one
+  element per bit;
 - a freeze of an aggregate or vector that holds an integer of 65 to 127 bits,
   which llvm-cbe-freeze.patch refuses, and every freeze without that patch,
   as before.
@@ -162,5 +169,28 @@ Limits:
   sometimes wrote the default GP gradient and the combined GP model with
   their unnamed struct declarations in another order, with and without this
   patch; that run-to-run reordering is not caused by this patch.
+
+2026-12-02 evidence for the bitcast of a vector of i1, same host and
+compilers:
+- check_cbe_int_widths.sh has a group for it: for each of the 14 odd widths
+  above, both directions of the bitcast, single elements and the test
+  whether any element is set; and the mask of a comparison of two and of four
+  doubles as i2 and i4. With the eight patches applied all 15 builds print
+  what LLVM's own code prints, 1817 functions, and the sanitized GCC build
+  reports nothing. Five refusal modules are diagnosed with exit 1; the new
+  one is a bitcast of i48 to <3 x i16>.
+- The same check passes on an exporter with only the compat, freeze,
+  bit-counts and integer-width patches (1817 functions), so the group does
+  not need llvm-cbe-bool-vectors.patch.
+- Control: the exporter before this change refuses the group at its first
+  function ("this conversion of an integer that is not 8, 16, 32, 64 or 128
+  bits wide is not supported" for bitcast i2 to <2 x i1>).
+- A module that needs it: LLVM's default<O2> turns the loop that copies an
+  ODE solution and tests each value for being finite into vector code with
+  ten <2 x i1> and three <4 x i1> masks cast to integers (the module of the
+  struct-pointer evidence in llvm-cbe-compat.txt). It exports with this
+  change and its C agrees with LLVM's own code.
+- The seven patches after the compat patch still apply in all 5040 orders
+  and give one source tree.
 
 No upstream issue, message or publication was sent.
