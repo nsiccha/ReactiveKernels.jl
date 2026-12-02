@@ -727,6 +727,18 @@ prepared type still does not follow the bound values (0.1.223). A binding
 with refused statistics then runs its rows as the same binding does without
 statistics, unless its rows repeat: a region's rows are not grouped.
 
+The plan does not try least-squares statistics for a location whose design
+has dependent columns in every binding: two terms whose columns are
+proportional whatever the data, such as a global intercept beside group
+intercepts (`a .+ b .* x .+ z[group]`) or a slope beside the groups' slopes
+on the same column (`b .* x .+ w[group] .* x`). Their statistics were refused
+at every binding. Such a plate stays an ordinary plate: no fit at binding,
+and rows that repeat are visited once per distinct row. `b .* x .+ z[group]`
+keeps its statistics (about 70 ns per density call at 2,000 rows and 8 groups,
+about 600 without them). A predictor read through a design matrix, and
+columns that only some data make dependent, are decided by the binding as
+before.
+
 A kernel value named `pop` or `inline` that depends on an earlier plate no
 longer throws `UndefVarError: pop not defined`: the names a plate loop's
 `@inbounds` and `:meta` markers spell were taken for reads of that plate,

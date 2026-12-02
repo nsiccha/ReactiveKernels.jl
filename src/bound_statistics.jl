@@ -341,6 +341,34 @@ _ls_index(S) = S[2]
 _ls_terms(S) = S[3]
 _ls_offsets(S) = S[4]
 
+# A coefficient that is the same number on every row: a literal, or an
+# operation over such coefficients. A bound column is data, whatever it holds.
+_ls_constant_coefficient(c::Real) = true
+_ls_constant_coefficient(c::Tuple) = first(c) !== :data &&
+    all(_ls_constant_coefficient, Base.tail(c))
+_ls_constant_coefficient(c) = false
+
+# Whether a location's design has dependent columns in every binding: two
+# terms, each a live value times its coefficient with no data matrix, whose
+# coefficients are both constant or are the same expression of bound data.
+# Their columns are then proportional on the rows of every block, whether the
+# live value is read as is or gathered through the index:
+#
+#     a .+ z[group]              a global intercept beside group intercepts
+#     b .* x .+ w[group] .* x    a slope beside the groups' slopes on one column
+#
+# The statistics of such a design are refused at every binding
+# (`_ls_statistics_mixed`, `_ls_block!`), and by a numerical rank test that
+# roundoff can mislead, so the plan does not try them: the plate stays an
+# ordinary plate. A term read through a data matrix, and columns that only
+# some data make dependent, are decided by the binding as before.
+function _ls_never_independent(S)
+    direct = Any[coefficient for (coefficient, _, matrix) in _ls_terms(S) if matrix == 0]
+    any(i -> any(j -> _ls_proportional(direct[i], direct[j]), 1:i-1), eachindex(direct))
+end
+_ls_proportional(a, b) =
+    (_ls_constant_coefficient(a) && _ls_constant_coefficient(b)) || a == b
+
 # A coefficient's value at row `i`: a number is the same on every row.
 @inline _ls_at(x::Number, i) = x
 @inline _ls_at(x::AbstractVector, i) = x[i]
@@ -1011,6 +1039,10 @@ function _partial_bound_statistics(p::Plan, bound_values::Vector{Value})
     for r in candidates
         total = _authored_plate_sum_recipe(p, r)
         rewrite = _ls_plate_rewrite(p, r, total, dataonly, wanted)
+        # No binding of such a design has usable statistics: no region, no
+        # fit at binding, and the rows keep what a plate without statistics
+        # has (their grouping by repeated rows among it).
+        rewrite !== nothing && _ls_never_independent(rewrite.S) && continue
         # A location that reads a matrix product or a gather keeps the lazy
         # location: its rows pay for that product or gather on every call.
         # One whose terms are live numbers times bound columns is a loop over
