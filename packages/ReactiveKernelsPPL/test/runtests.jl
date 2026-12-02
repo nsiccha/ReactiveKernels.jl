@@ -296,6 +296,7 @@ const _PPL_TEST_FILES = (
     "test_marginalized_constructor_guards.jl",
     "test_merged_observations.jl",
     "test_merge.jl",
+    "test_definition_level_reads.jl",
     "test_rewrites.jl",
     "test_varying_centered.jl",
     "test_prior_vocab.jl",

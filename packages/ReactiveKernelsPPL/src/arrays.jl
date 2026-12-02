@@ -1097,6 +1097,12 @@ function _ref_metadata(plan::StructuralPlan, ex::Expr, meta, throw_conflicts::Bo
     _array_index_kind(plan, ex) === :gather || return _OS.ValueInfo()
     k = _gather_index_axis(plan, ex)
     rows = _OS.value_axes(meta(idx[k]))
+    # A data-only definition gathers by one label or position per entry
+    # (`sg = s[indexin(levels(g), g)]` in `tau[sg, 1]`): the gathered axis is
+    # the definition's own axis, as in Julia, even where the structure does
+    # not know its extent, which only the bound data decide.
+    rows === nothing && idx[k] isa Symbol && _is_data_only_assignment(plan, idx[k]) &&
+        (rows = (_OS.SymbolicAxis(:(axes($(idx[k]), 1))),))
     rows === nothing && return _OS.ValueInfo()
     length(idx) == 1 || _OS.value_rank(base) === length(idx) ||
         return _OS.ValueInfo()
@@ -2350,8 +2356,7 @@ function _array_gather_rewrite(ex, plan::StructuralPlan,
     ex isa Expr || return ex
     # An array-cell plate column: its inputs carry the level codes; the
     # cell body indexes by those codes and is RK's to plan.
-    _is_plate_column_expr(ex) && return Expr(:do,
-        _array_gather_rewrite(ex.args[1], plan, needed), ex.args[2])
+    _is_plate_column_expr(ex) && return _plate_column_gather_rewrite(ex, plan, needed)
     if ex.head === :call && length(ex.args) == 4 &&
             ex.args[1] === :_ppl_level_gather
         name, g, ld = ex.args[2:end]
@@ -2423,6 +2428,64 @@ function _array_gather_rewrite(ex, plan::StructuralPlan,
     end
     return Expr(ex.head,
         (_array_gather_rewrite(a, plan, needed) for a in ex.args)...)
+end
+
+# The inputs of an array-cell plate column, `plate(inputs...) do lanes...`.
+# A definition's lane `_ppl_axis_codes(g, X, j, n)` (a cell read of X with
+# `n` indices, the label column `g` at index `j`) resolves on the axes the
+# plan infers for X: the codes of `g` on a `levels` axis, as the model-level
+# gather `X[g, :]` reads them; on any other axis, or with one linear index,
+# `g` itself, the positions Julia indexes by. On a selected level subset the
+# cell reads X behind one zero entry per omitted level, as the model-level
+# gather does, so its codes count from 2.
+function _plate_column_gather_rewrite(ex::Expr, plan::StructuralPlan,
+        needed::Set{Tuple{Symbol,Symbol,Int}})
+    call, lam = ex.args[1], ex.args[2]
+    params = lam.args[1]
+    lanes = Meta.isexpr(params, :tuple) ? params.args : Any[params]
+    pads = Dict{Symbol,Tuple{Symbol,Int,Int}}()
+    inputs = Any[]
+    for (i, inp) in enumerate(call.args[2:end])
+        if Meta.isexpr(inp, :call, 5) && inp.args[1] === :_ppl_axis_codes
+            g, X, j, n = inp.args[2]::Symbol, inp.args[3]::Symbol,
+                inp.args[4]::Int, inp.args[5]::Int
+            axs = _gather_axes(plan, X)
+            if axs === nothing || length(axs) != n || !_is_levels_dim(axs[j])
+                push!(inputs, g)
+                continue
+            end
+            push!(needed, (g, X, j))
+            codes = _array_level_index_name(g, X, j)
+            if _levels_subset(axs[j]) !== Colon()
+                pads[lanes[i]::Symbol] = (X, j, length(axs))
+                codes = Expr(:call, :.+, codes, 1)
+            end
+            push!(inputs, codes)
+        else
+            push!(inputs, _array_gather_rewrite(inp, plan, needed))
+        end
+    end
+    body = isempty(pads) ? lam.args[2] : _pad_subset_reads(lam.args[2], pads)
+    return Expr(:do, Expr(call.head, call.args[1], inputs...), Expr(:->, params, body))
+end
+
+# Reads `X[…, v, …]` of a lane `v` coding a selected level subset of X's
+# axis `j`: X behind one leading zero entry along that axis.
+function _pad_subset_reads(ex, pads::Dict{Symbol,Tuple{Symbol,Int,Int}})
+    ex isa Expr || return ex
+    args = Any[_pad_subset_reads(a, pads) for a in ex.args]
+    if ex.head === :ref && args[1] isa Symbol
+        for (j, a) in enumerate(args[2:end])
+            _symbol_haskey(pads, a) || continue
+            X, axis, nd = pads[a]
+            (X === args[1] && axis == j) || continue
+            args[1] = nd == 1 ? :(vcat(0.0, $X)) :
+                axis == 1 ? :(vcat(zeros(1, size($X, 2)), $X)) :
+                :(hcat(zeros(size($X, 1), 1), $X))
+            break
+        end
+    end
+    return Expr(ex.head, args...)
 end
 
 # The level-code vectors a plan's gathers read (data-only: `bound=` folds
