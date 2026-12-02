@@ -16,6 +16,16 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.1.305
+
+`prepare_partition` and `prepare_partition_sampler` evaluate a partition
+whose cells fill a component buffer, such as a whole-event `LogDensity`
+mixture whose components are built per event. Every value call and gradient
+used to throw `ArgumentError: this kernel was prepared from exemplar
+argument types (Vector{Float64}, Int64, Nothing) and was called with
+(Vector{Float64}, Int64, Float64)`: ReactiveKernels returned the partition's
+value as its plan. The floor is ReactiveKernels 0.1.477.
+
 ## 0.1.304
 
 A density-factor query (`prepare_query` or `prepare_query_ad` of a

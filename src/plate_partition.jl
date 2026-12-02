@@ -2130,8 +2130,9 @@ end
 # The body of a kernel whose partition has a plan port: in plan mode the plan's
 # statements returning the named tuple of plan fields; otherwise the rest of
 # the body reading those fields from the port, typed by the plan function's
-# inferred return type. `nothing` leaves the body as emitted (no plan port,
-# nothing to plan, or a plan whose type inference cannot name concretely).
+# inferred return type. `nothing` leaves the body as emitted (no plan port, or
+# nothing to plan outside plan mode). A port with nothing to plan has the plan
+# `nothing`: the body reads no field of it, and plan mode returns `nothing`.
 function _partition_plan_lowering(p::Plan, body::Expr, argexprs, runtime_ops, nm,
                                   plan_mode::Bool)
     cell = findfirst(r -> r.op isa _AuthoredPlateCellOp && r.op.plan !== nothing, p.recipes)
@@ -2147,7 +2148,15 @@ function _partition_plan_lowering(p::Plan, body::Expr, argexprs, runtime_ops, nm
     data = Symbol[nm(v) for v in p.have
                   if !(nm(v) in labels) && v.name !== port && !(v.name in constant)]
     split = _partition_plan_split(body, data, runtime_ops)
-    split === nothing && return nothing
+    # No statement of the body varies with the label alone, or none the rest
+    # reads. The body then reads no plan: it is the value kernel as emitted,
+    # whose port the caller types from the `nothing` it passes there. In plan
+    # mode the body still runs, so its checks refuse a label no plate has or a
+    # key whose length is not its plate's when the plan is computed, as they do
+    # when a plan has fields; it returns the plan `nothing` in place of the
+    # partition's value, a value of the wrong type for the port (a whole-event
+    # mixture's cells, whose component buffer keeps every statement in the body).
+    split === nothing && return plan_mode ? _partition_plan_nothing(body) : nothing
     plan, main, needed, fields = split
     # A plan belongs to its label. The label's table lookup is planned too,
     # so the body checks the caller's label before reading cached rows. Keep
@@ -2190,6 +2199,14 @@ function _partition_plan_lowering(p::Plan, body::Expr, argexprs, runtime_ops, nm
     end
     Expr(:block, reads..., _partition_separate_body(main)...)
 end
+
+# A body with nothing to plan, in plan mode: every statement runs, and each
+# `return value` returns the plan `nothing` after computing `value`. A nested
+# function's own returns are its own.
+_partition_plan_nothing(ex) = !(ex isa Expr) || ex.head in (:function, :->, :quote, :inert) ?
+    ex : ex.head === :return ?
+    Expr(:block, map(_partition_plan_nothing, ex.args)..., Expr(:return, nothing)) :
+    Expr(ex.head, map(_partition_plan_nothing, ex.args)...)
 
 _partition_plan_label(label, tables::Tuple) =
     (tables, map(table -> get(table, label, _PARTITION_NO_ROWS), tables))
@@ -2292,7 +2309,8 @@ const _PLAN_LOCK = ReentrantLock()
 The kernel [`partition_plan`](@ref) evaluates: called with `kernel`'s HAVE
 arguments (the plan port's own value is ignored; pass `nothing`), it returns
 the plan: the named tuple of label-constant bookkeeping and data the body reads
-from its plan port. `partition_plan` prepares and keeps one per kernel for the
+from its plan port, or `nothing` when the body has nothing to plan and reads
+no plan. `partition_plan` prepares and keeps one per kernel for the
 process; a caller evaluating many labels prepares it once here and holds it.
 A kernel prepared from exemplars has its plan lowered from the same argument
 types, with `nothing` at the plan port as `prepare` documents, so the plan
@@ -2325,7 +2343,7 @@ partition_plan_kernel(spec::KernelSpec; kwargs...) =
     task_local_storage(() -> prepare(spec; kwargs...), _PLAN_MODE, true)
 
 """
-    partition_plan(kernel::PreparedKernel, args...) -> NamedTuple
+    partition_plan(kernel::PreparedKernel, args...) -> Union{NamedTuple,Nothing}
 
 The plan of a partition kernel prepared with a plan port
 (`plate_partition(…; plan)`): the constant bookkeeping and data of the label among
@@ -2334,7 +2352,10 @@ port), computed from the bound data. The kernel's body reads it from the port
 instead of recomputing it per call, and a derivative carries none of it:
 `kernel(args..., label, partition_plan(kernel, args..., label, nothing))`.
 Compute it once per label and keep it; a label no plate has throws
-`ArgumentError` naming the keys.
+`ArgumentError` naming the keys. A body with nothing to plan (no statement
+that varies with the label alone) reads no plan: its plan is `nothing`. It is
+computed by running the body, so a label no plate has, or a key whose length is
+not its plate's, is refused here as for any other plan.
 """
 function partition_plan(kernel::PreparedKernel, args...)
     planner = lock(_PLAN_LOCK) do
