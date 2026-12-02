@@ -1,5 +1,5 @@
 module RuntimeObservationRangeTests
-using Test, ReactiveKernels, ReactiveKernelsPPL
+using Test, ReactiveKernels, ReactiveKernelsPPL, Distributions
 using Random: Xoshiro
 
 normal(x, m, s) = -0.5abs2((x-m)/s) - log(s) - 0.5log(2pi)
