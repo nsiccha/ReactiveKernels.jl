@@ -1094,7 +1094,7 @@ Base.hash(f::FrozenValues, h::UInt) = hash(f.inputs, hash(f.values, hash(FrozenV
 """
     CellGeometry
 
-The caller-owned geometry of an undotted `@plate` cell latent `c[i] ~ F(args…)`
+The geometry of an undotted `@plate` cell latent `c[i] ~ F(args…)`
 (`cell_latent.jl`): the authored name, the `ParameterGeometry` that
 `sampling_geometry(F, args, ())` returned at lowering, the definitions holding
 each index's constrained shape and packed block bounds, how the host reads each
@@ -3917,7 +3917,7 @@ _assigned_symbols!(out::Set{Symbol}, lhs) = out
 # are not reads.
 function _collect_opaque_refs!(refs, ex, plan, label, bound::Bool)
     # An interpolated `nothing` or `missing` is Base's value, as its name is.
-    ex isa Union{Number,LineNumberNode,GlobalRef,QuoteNode,String,Nothing,Missing} &&
+    ex isa Union{Number,LineNumberNode,GlobalRef,QuoteNode,String,Char,Nothing,Missing} &&
         return nothing
     if ex isa Symbol
         # `:` in a positional read (`Z[:, 1]`) is a whole axis, and `end`
@@ -9335,7 +9335,7 @@ end
 function _eval_value_expr(ex, lookup, label; calls = nothing, kernels = nothing)
     # An array is a value lowering already folded (a literal concentration
     # in `length([1.0, 1.0])`); like any Julia constant it evaluates to itself.
-    ex isa Union{Number,String,AbstractArray} && return ex
+    ex isa Union{Number,String,Char,AbstractArray} && return ex
     ex isa QuoteNode && return ex.value
     ex isa GlobalRef && return getglobal(ex.mod, ex.name)
     # A bare `:` is Julia's whole-axis index (`X[:, 1]`), never a name.

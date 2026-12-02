@@ -16,6 +16,16 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.1.321
+
+`L[i] ~ LKJCholesky(K, eta)` declares one correlation factor per cell in
+`eachindex`, `axes`, and range plates. The same declaration works inside
+per-cell submodels, including nested calls. Dimensions and concentrations
+remain runtime inputs and may vary by index; factors with different widths
+pack their own triangular coordinate blocks. Lower and upper factors reuse
+the retained LKJ transforms and the RK distribution graph, with separate
+prior and Jacobian terms and nested draw names.
+
 ## 0.1.320
 
 `merge` replaces complete indexed declarations inside anonymous `@plate`

@@ -543,9 +543,9 @@ _is_cell_latent_block(c) = Meta.isexpr(c, :(=), 2) && Meta.isexpr(c.args[2], :ca
     (c.args[2].args[1] == GlobalRef(@__MODULE__, :_ppl_cell_latent_block) ||
      c.args[2].args[1] == GlobalRef(@__MODULE__, :_ppl_cell_joint_constrain))
 
-# --- Joint cell latents: `c[i] ~ F(args…)` with a caller-owned geometry ---
+# --- Joint cell latents: `c[i] ~ F(args…)` with a joint geometry ---
 #
-# An undotted cell latent whose caller-owned RHS has a geometry other than one
+# An undotted cell latent whose RHS has a geometry other than one
 # scalar coordinate states one draw of `F(args…)` at each index: a value of
 # the geometry's shape there, under ONE density of the whole value. The
 # geometry's shape and packed dimension are data-only expressions of the
@@ -578,12 +578,22 @@ _is_cell_joint_candidate(c, ivar::Symbol, data::Set{Symbol}) =
     Meta.isexpr(c, :call, 3) && c.args[1] === :~ &&
     Meta.isexpr(c.args[2], :ref, 2) && c.args[2].args[1] isa Symbol &&
     c.args[2].args[2] === ivar && !(_symbol_in(c.args[2].args[1], data)) &&
-    Meta.isexpr(c.args[3], :call) && _external_rhs(c.args[3])
+    Meta.isexpr(c.args[3], :call) &&
+    (_external_rhs(c.args[3]) || _is_lkj_cholesky_call(c.args[3]))
 
 # The resolved RHS and its geometry, when that geometry is not one scalar
 # coordinate; `nothing` leaves the statement to the scalar cell path, which
 # reports any resolution or geometry error itself.
 function _cell_joint_geometry(rhs::Expr, mod::Module, names::Set{Symbol})
+    # Built-in joint laws use the same packed-cell machinery as caller-owned
+    # geometries. Keep dimensions and prior arguments in the cell's dataflow.
+    if _is_lkj_cholesky_call(rhs)
+        args = _plain_args(rhs, "`LKJCholesky`")
+        length(args) in (2, 3) || _sfail("`LKJCholesky` takes (K, eta[, uplo])")
+        call = Expr(:call, GlobalRef(@__MODULE__, :_CellLKJ), args...)
+        length(args) == 2 && push!(call.args, 'L')
+        return call, sampling_geometry(_CellLKJ, Tuple(call.args[2:end]), ())
+    end
     head = rhs.args[1]
     head isa Symbol && (head in names || !isdefined(mod, head)) && return nothing
     call = try
