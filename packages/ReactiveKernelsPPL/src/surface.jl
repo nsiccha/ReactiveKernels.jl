@@ -5243,7 +5243,8 @@ function _desugar_plate(st::Expr, line::Int, data::Set{Symbol}; mod::Module = Ma
     R = asg.args[2]
     rkind = _plate_range_kind(R)
     body = loop.args[2]
-    cells = _desugar_cell_destructuring(Any[a for a in body.args if !(a isa LineNumberNode)])
+    cells = _cell_dependency_order(_desugar_cell_destructuring(
+        Any[a for a in body.args if !(a isa LineNumberNode)]), data)
     isempty(cells) && return Expr[], Tuple{Symbol,Int,Set{Symbol}}[],
         Tuple{Symbol,Any,Union{Nothing,UnitRange{Int},Symbol,Expr},Int}[]
     # Names bound by `=` anywhere in this plate (cell locals, excluded
@@ -5306,6 +5307,52 @@ function _desugar_plate(st::Expr, line::Int, data::Set{Symbol}; mod::Module = Ma
             params, pidx)...)
     end
     return out, ctx, params
+end
+
+# A cell's statements, each after the cell declarations it reads. A cell binds
+# each name once, as a model does, and a model's program does not depend on
+# where a declaration is written (`topological_order`). A cell lowers its
+# statements in order, though, so a statement reading a name the cell declares
+# further down would read that name's own per-index column rather than the
+# cell's local, and the cell would compute it in another plate. Each such
+# declaration is therefore placed just before the first statement that reads
+# it, after the declarations it reads in turn; everything else keeps its
+# order, and a cell without such a read is returned unchanged. A fresh local a
+# scoped `merge` declares at the end of a per-cell call's body thus lowers as
+# if declared before its first use (snag `rkppl-indexed-ce-4e92674f`). A
+# `@scan` or `@plate` block in the cell declares what it binds (its carried
+# arrays, its results), so a statement reading them stays after the block. A
+# name bound twice, or declarations that read each other, keep the written
+# order for the checks that report them.
+function _cell_dependency_order(cells, data::Set{Symbol})
+    declared = Dict{Symbol,Int}()
+    for (k, c) in enumerate(cells)
+        c isa Expr || continue
+        for name in _collect_binders!(Set{Symbol}(), c)
+            name in data && continue
+            haskey(declared, name) && return cells
+            declared[name] = k
+        end
+    end
+    order = Int[]
+    placed = falses(length(cells))
+    placing = falses(length(cells))
+    cyclic = false
+    function place(k)
+        placed[k] && return nothing
+        placing[k] && (cyclic = true; return nothing)
+        placing[k] = true
+        for name in _all_symbols!(Set{Symbol}(), cells[k])
+            j = get(declared, name, k)
+            j == k || place(j)
+        end
+        placing[k] = false
+        placed[k] = true
+        push!(order, k)
+        return nothing
+    end
+    foreach(place, eachindex(cells))
+    return cyclic || issorted(order) ? cells : cells[order]
 end
 
 # The indices a non-level plate iterates, read from its authored iterator

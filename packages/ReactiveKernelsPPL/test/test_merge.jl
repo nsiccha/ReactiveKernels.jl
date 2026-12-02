@@ -509,7 +509,10 @@ end
 # cell reads the call: its locals as `v[i].z`, its arguments as the cell passes
 # them (`n[i]`). The index name binds the cell index. The overlaid plate
 # equals the plate whose cell calls the hand-written non-centred law, or the
-# variant `merge(law, …)` (snag `rkppl-scoped-mer-92c31bf9`).
+# variant `merge(law, …)` (snag `rkppl-scoped-mer-92c31bf9`). A cell reads its
+# statements in dependency order, so the hand-written law may declare `z`
+# before or after `b` reads it; the overlay declares it at the end of the
+# call's body (snag `rkppl-indexed-ce-4e92674f`).
 @rkppl merge_cell_levels(n) = begin
     tau ~ Exponential(1)
     b[1:n] .~ Normal.(0, tau)
@@ -520,6 +523,13 @@ end
     tau ~ Exponential(1)
     b = z .* tau
     z[1:n] .~ Normal.(0, 1)
+    return sum(b)
+end
+
+@rkppl merge_cell_levels_declared_first(n) = begin
+    tau ~ Exponential(1)
+    z[1:n] .~ Normal.(0, 1)
+    b = z .* tau
     return sum(b)
 end
 
@@ -544,7 +554,8 @@ _merge_cell_model(call) = RKPPLModel(Expr(:block,
     @testset "an effect per level, declared in a per-cell submodel" begin
         model(law) = _merge_cell_model(:($law(n[i])))
         law = model(:merge_cell_levels)
-        twins = model.((:merge_cell_levels_noncentred, :merge_cell_levels_variant))
+        twins = model.((:merge_cell_levels_noncentred, :merge_cell_levels_variant,
+            :merge_cell_levels_declared_first))
         got = _merge_scoped_checks(law, quote
             v[i].z[1:n[i]] .~ Normal.(0, 1)
             v[i].b = v[i].z .* v[i].tau
@@ -586,6 +597,57 @@ _merge_cell_model(call) = RKPPLModel(Expr(:block,
         # The definition that refusal names leaves no parameter in any cell.
         @test got.centred == Symbol.(["v.s.t.1", "v.s.t.2"])
         @test isempty(got.coordinates(model(:merge_cell_defined_nested)))
+    end
+end
+
+# A one-column effect matrix per cell, the law BRM states for a collection
+# cell. The overlay declares `v[i].z` after `v[i].b` reads it. A cell that
+# lowered its statements as written read `z` there from its own per-index
+# plate and differed from the law declaring `z` first in the last bit of the
+# native Enzyme gradient (8.9e-16 at the fourth of these points). Read in
+# dependency order, all three are one program with the same gradient, to
+# the bit (snag `rkppl-indexed-ce-4e92674f`).
+@rkppl merge_cell_column(n) = begin
+    tau ~ HalfNormal(1)
+    b[1:n, 1:1] .~ Normal.(0, tau)
+    return sum(b)
+end
+
+@rkppl merge_cell_column_declared_first(n) = begin
+    tau ~ HalfNormal(1)
+    z[1:n, 1:1] .~ Normal.(0, 1)
+    b = z .* tau
+    return sum(b)
+end
+
+@rkppl merge_cell_column_declared_last(n) = begin
+    tau ~ HalfNormal(1)
+    b = z .* tau
+    z[1:n, 1:1] .~ Normal.(0, 1)
+    return sum(b)
+end
+
+@testset "a cell reads a local declared after its first read in dependency order" begin
+    data = (; n = [2, 3], y = [0.1, -0.2])
+    model(law) = _merge_cell_model(:($law(n[i])))
+    law = model(:merge_cell_column)
+    twins = model.((:merge_cell_column_declared_first, :merge_cell_column_declared_last))
+    got = _merge_scoped_checks(law, quote
+        v[i].z[1:n[i], 1:1] .~ Normal.(0, 1)
+        v[i].b = v[i].z .* v[i].tau
+    end, twins, data, (:y,))
+    @test got.names == Symbol.(["v.tau.1", "v.tau.2", "v.z.1.1.1", "v.z.1.2.1",
+        "v.z.2.1.1", "v.z.2.2.1", "v.z.2.3.1"])
+    samplers = map((got.merged, twins...)) do m
+        plan = m(; n = data.n) | (; y = data.y)
+        built = build_kernel(plan)
+        prepare_sampler(built, plan, zeros(built.layout.total); backend = _GEN_BACKEND)
+    end
+    rng = Random.Xoshiro(7)
+    for _ in 1:5
+        u = 0.4 .* randn(rng, length(got.names))
+        results = map(s -> sampler_value_and_gradient!(s, similar(u), u), samplers)
+        @test all(r -> isequal(r, first(results)), results)
     end
 end
 
