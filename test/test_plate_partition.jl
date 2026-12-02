@@ -1244,6 +1244,51 @@ end
     end
 end
 
+@kernel _pp_runtime_keys(u::AbstractVector{Float64}, subject::AbstractVector{Int}) = begin
+    dens = plate(u) do x
+        x^2
+    end
+    total = sum(dens)
+    return total
+end
+
+@testset "a partition with runtime keys has nothing to plan" begin
+    # The key remains a runtime input, so no label lookup or row selection
+    # can be cached in a per-label plan. Exercise the public no-plan path.
+    spec = plate_partition(_pp_runtime_keys, :dens;
+        by = :subject, index = :label, plan = :plan)
+    have = (:u, :subject, :label, :plan)
+    u0, keys0 = [0.2, -0.3, 0.7], [1, 2, 1]
+    k = prepare(spec; have, want = :partition_total,
+        exemplars = (u0, keys0, 1, nothing))
+    planner = partition_plan_kernel(k)
+    ad = prepare_ad(k, AutoEnzyme(; mode = Enzyme.Reverse),
+        u0, keys0, 1, nothing; active = :u)
+    for (u, subject) in ((u0, keys0), ([-0.4, 0.1, 0.6], [2, 1, 2]),
+                         ([0.8, -0.2, 0.3, 0.5], [1, 2, 2, 1]))
+        before = (copy(u), copy(subject))
+        for label in (1, 2)
+            p = partition_plan(k, u, subject, label, nothing)
+            @test p === nothing
+            @test planner(u, subject, label, nothing) === nothing
+            expected = sum(abs2, u[subject .== label])
+            @test k(u, subject, label, p) ≈ expected
+            gradient = similar(u)
+            value, _ = ad_value_and_gradient!(ad, gradient, u, subject, label, p)
+            @test value ≈ expected
+            @test gradient ≈ [s == label ? 2x : 0.0 for (x, s) in zip(u, subject)]
+        end
+        @test (u, subject) == before
+    end
+    # A nothing plan still executes the partition checks when it is built.
+    for f in (k, planner)
+        @test_throws ArgumentError f(u0, keys0, 3, nothing)
+        @test_throws "has 2 entries, but its plate has 3 cells" f(u0, [1, 2], 1, nothing)
+        @test_throws "has 4 entries, but its plate has 3 cells" f(u0, [1, 2, 1, 2], 1, nothing)
+        @test_throws ArgumentError f(Float64[], Int[], 1, nothing)
+    end
+end
+
 @testset "partition plans restart scheduled loops on every evaluation" begin
     # The previous-coordinate cache is evaluation state. Preparing a shape
     # may run the loop, but its final state must not become a plan field.
