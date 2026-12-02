@@ -26,7 +26,8 @@ using Test, ReactiveKernels, ReactiveKernelsPPL, DifferentiationInterface, Enzym
         Poisson = (poisson, (; x = [-1.0, 0.2, 0.7, 1.5]),
             (; y = [0, 1, 2, 4]), true),
         Normal = (normal, (; x = [-1.0, 0.2, 0.7]), (; y = [-0.8, 0.3, 1.1]), true),
-        Normal_empty = (normal, (; x = Float64[]), (; y = Float64[]), false),
+        # The retained pure plate is eligible even when its runtime domain is empty.
+        Normal_empty = (normal, (; x = Float64[]), (; y = Float64[]), true),
     )
     @testset "$name" for name in keys(cases)
         model, data, observations, uses_forward = cases[name]
