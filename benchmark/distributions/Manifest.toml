@@ -148,9 +148,9 @@ uuid = "62783981-4cbd-42fc-bca8-16325de8dc4b"
 version = "0.1.6"
 
 [[deps.CEnum]]
-git-tree-sha1 = "389ad5c84de1ae7cf0e28e381131c98ea87d54fc"
+git-tree-sha1 = "bcf137722d8a23a2e299ce86e3f43aa963d6a03a"
 uuid = "fa961155-64e5-5f13-b03f-caf6b980ea82"
-version = "0.5.0"
+version = "1.0.0"
 
 [[deps.CPUSummary]]
 deps = ["CpuId", "IfElse", "PrecompileTools", "Preferences", "Static"]
@@ -318,8 +318,8 @@ version = "0.7.22"
 
 [[deps.Distributions]]
 deps = ["AliasTables", "FillArrays", "LinearAlgebra", "PDMats", "Printf", "QuadGK", "Random", "Roots", "SpecialFunctions", "Statistics", "StatsAPI", "StatsBase", "StatsFuns"]
-git-tree-sha1 = "d43bd94c3f6250f6945f3b6be85f65b72276e5fd"
-repo-rev = "86db87cf8467e505debbddfb44f3af1a2fcf04b2"
+git-tree-sha1 = "049803218366c09b7250e1cde682f6b1f344e90e"
+repo-rev = "42eb27aeeb9c6da302eb81a3e9bfb77bac25c419"
 repo-url = "https://github.com/nsiccha/Distributions.jl.git"
 uuid = "31c24e10-a181-5473-b8eb-7969acd0382f"
 version = "0.25.136"
@@ -538,7 +538,9 @@ version = "0.0.61+0"
 
 [[deps.LMDB]]
 deps = ["CEnum", "LMDB_jll"]
-git-tree-sha1 = "84e5cba87693714bfd67f589a91f24a996ff3e69"
+git-tree-sha1 = "29bb153e1c804bb1cde70c61d7060dcb7c676fb5"
+repo-rev = "029c338dab880bae326a35415a87c76984a2ed28"
+repo-url = "https://github.com/nsiccha/LMDB.jl.git"
 uuid = "11f193de-5e89-5f17-923a-7d207d56daf9"
 version = "3.0.1"
 
@@ -782,7 +784,7 @@ version = "0.1.28"
 deps = ["DiffRules", "DifferentiationInterface", "EnzymeCore", "InteractiveUtils", "InverseFunctions", "LinearAlgebra", "LogExpFunctions", "OutputSignatures", "PrecompileTools", "Preferences", "Profile", "Random", "RuntimeGeneratedFunctions", "SLEEFPirates"]
 path = "../.."
 uuid = "78e9f072-d36b-4c73-b7a3-751b0eb26cf9"
-version = "0.1.484"
+version = "0.1.487"
 
     [deps.ReactiveKernels.extensions]
     ReactiveKernelsBDFExt = ["OrdinaryDiffEqBDF", "SciMLBase", "SciMLSensitivity"]
@@ -911,8 +913,8 @@ version = "1.10.0"
 
 [[deps.SpecialFunctions]]
 deps = ["IrrationalConstants", "LogExpFunctions", "OpenLibm_jll", "OpenSpecFun_jll"]
-git-tree-sha1 = "698ebd938f2f62f04fb143a3c3dffa0c6fa23f7f"
-repo-rev = "a7133884455881761321f4aa161aad0c68d42f5c"
+git-tree-sha1 = "4bffb6a381b78c7d75f61f84330eeca1329fa1f1"
+repo-rev = "34ca7f6c7fd3698bd5db1642f9435124ea8996a1"
 repo-url = "https://github.com/nsiccha/SpecialFunctions.jl.git"
 uuid = "276daf66-3868-5448-9aa4-cd146d93841b"
 version = "2.9.2"
@@ -962,7 +964,9 @@ version = "0.34.14"
 
 [[deps.StatsFuns]]
 deps = ["HypergeometricFunctions", "IrrationalConstants", "LogExpFunctions", "Reexport", "Rmath", "SpecialFunctions"]
-git-tree-sha1 = "8e2409a154c54afbd3d1a0c1da97d5e7e4397f26"
+git-tree-sha1 = "95bdd7683e4cff6177b151d90221fc8f39fe73c6"
+repo-rev = "12e056b8a3c84f77bd773361f986d5dad3dcc1ab"
+repo-url = "https://github.com/nsiccha/StatsFuns.jl.git"
 uuid = "4c63d2b9-4356-54db-8cca-17b64c39e42c"
 version = "2.3.1"
 
