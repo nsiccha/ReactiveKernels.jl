@@ -16,6 +16,40 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.1.314
+
+The structure read-out of `jax_source(built, plan; structure = true)` follows
+a definition that reads data alone as the data value it is, whatever computes
+it (a call, a kernel function, a plate), with the rank of the value the
+binding has. A design matrix built in the program, `X = hcat(ones(length(g)),
+x)` then `X * beta`, now states one `matrix` term of shape `(N, P)` for
+`beta`, as a bound `X` does. So do the product a submodel returns
+(`p ~ population_effects(X, 2)`, the form BayesianRegressionModels writes for
+a population part), the matrix written where it is multiplied, and a basis a
+kernel function computes (`PHI = basis(x)`, then `PHI * (tau .* z)`). Before,
+`beta` read as an `index` term whose `index` ran over `1:N`, past the
+array's `P` elements, and whose `weight` had shape `(N, P)` instead of the
+`(N,)` the form states.
+
+What else the read-out now states:
+
+- An array of one element that every observation reads (`theta[1:1]` in
+  `y .~ Normal.(theta, sigma)`) has the index 1 throughout. Before, its index
+  ran over `1:N`.
+- `X * (w .* beta)` with a data weight per coefficient states the matrix whose
+  column `j` is `w[j]` times column `j` of `X`. Before, `w` was applied as one
+  weight per observation.
+- A product of data, `X * w`, is the vector the program computes. Before, the
+  tables that read it computed the broadcast `X .* w`.
+- A data matrix broadcast against an array (`X .* z`), and a product with data
+  whose rank this binding does not give, read as `everything`.
+
+A call of a kernel function with a parameter among its arguments
+(`basis_product(x, z)`) reads as `everything`, as before: a product inside
+the function is not followed yet. The module without `structure` is
+unchanged. Guide: "JAX structure read-out", section "Data the program
+computes".
+
 ## 0.1.313
 
 A binding without the observed array (a design binding for prediction, or a
