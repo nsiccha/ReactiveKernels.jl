@@ -2,8 +2,11 @@ using ReactiveKernels
 
 # A transit chain as long as its state: fresh storage in every evaluation of
 # the right-hand side, a loop over a runtime length and a vector parameter.
+# The storage takes the type of a product of its inputs, so this one
+# definition also serves native Julia, whose bridge evaluates the right-hand
+# side on dual numbers (ode_reverse_native.jl).
 @traceable function ode_reverse_chain(t, y, rates)
-    dy = zeros(length(y))
+    dy = fill(zero(rates[1] * y[1]), length(y))
     dy[1] = -rates[1] * y[1]
     for i in 2:length(y)
         dy[i] = rates[i - 1] * y[i - 1] - rates[i] * y[i]
@@ -43,10 +46,15 @@ end
     result = ode_reverse_total(rates, uppers)
 end
 
-length(ARGS) == 1 || error("usage: ode_reverse.jl OUTPUT_DIRECTORY")
-for runtime in (:exceptions, :portable)
-    write(joinpath(only(ARGS), "ode-reverse-$runtime.cpp"),
-          cpp_source(ode_reverse; want = :result, name = :ode_reverse, runtime) * "\n" *
-          cpp_source(ode_reverse_outputs; want = :flat, name = :ode_reverse_outputs, runtime) * "\n" *
-          cpp_source(ode_reverse_rows; want = :result, name = :ode_reverse_rows, runtime))
+function ode_reverse_write(directory)
+    for runtime in (:exceptions, :portable)
+        write(joinpath(directory, "ode-reverse-$runtime.cpp"),
+              cpp_source(ode_reverse; want = :result, name = :ode_reverse, runtime) * "\n" *
+              cpp_source(ode_reverse_outputs; want = :flat, name = :ode_reverse_outputs, runtime) * "\n" *
+              cpp_source(ode_reverse_rows; want = :result, name = :ode_reverse_rows, runtime))
+    end
+end
+if abspath(PROGRAM_FILE) == @__FILE__
+    length(ARGS) == 1 || error("usage: ode_reverse.jl OUTPUT_DIRECTORY")
+    ode_reverse_write(only(ARGS))
 end

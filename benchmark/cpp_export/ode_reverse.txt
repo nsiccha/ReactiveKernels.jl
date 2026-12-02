@@ -3,7 +3,7 @@ Ordinary static Enzyme through the ODE solve that cpp_source emits
 ode_reverse.jl emits, in both runtimes, three kernels that call
 rk_ode_rk45_tol on a transit chain as long as its state (fresh storage in
 every evaluation of the right-hand side, a loop over a runtime length, a
-vector parameter):
+vector parameter). Native Julia runs the same kernel from the same file:
 - ode_reverse: tolerances and step limit written in the kernel, one output;
 - ode_reverse_outputs: output times, tolerances and step limit are inputs and
   the whole solution is returned;
@@ -29,6 +29,9 @@ Generate from a consumer environment resolving this checkout, then build
   opt-21 '-passes=default<O2>' -S enzyme.ll -o optimized.ll
   clang++-21 -O2 optimized.ll -lm -o ode-reverse
   for which in fixed runtime rows shadow; do ./ode-reverse $which; done
+Native Julia's gradients, in an environment that also resolves
+OrdinaryDiffEqLowOrderRK, SciMLBase, SciMLSensitivity and Enzyme:
+  julia --project=/path/to/env benchmark/cpp_export/ode_reverse_native.jl
 For the default runtime drop -fno-exceptions and -DPORTABLE and name
 ode-reverse-exceptions.cpp. Run heavy commands through the site's
 compute-token wrapper where required.
@@ -45,18 +48,18 @@ Portable runtime: the pass succeeds and all 27 lines pass.
 - shadow: the status-returning kernel differentiated with a shadow of its
   result gives exactly the gradient of the scalar entry point.
 Native Julia's Enzyme gradient of the eleven `fixed` values
-(ode_reverse_native.jl: OrdinaryDiffEq's DP5() through the same bridge and
-its SciMLSensitivity adjoint) differs from the emitted code's by 4.6e-7
-relative at worst (the two-state chain's first rate at T = 9) and by 2.2e-8
-or less in nine of them. Each differentiates its own step sequence at
-tolerance 1e-8; the closed form of the two-state chain lies within 5.3e-7 of
-the emitted code's six values and within 6.9e-8 of native's. The native side needs the chain written with storage of the promoted
-element type, because its adjoint also evaluates the right-hand side on dual
-numbers.
+(ode_reverse_native.jl: the same ode_reverse kernel prepared natively, with
+OrdinaryDiffEq's DP5() and the bridge's forward sensitivities) differs from
+the emitted code's by 4.6e-7 relative at worst (the two-state chain's first
+rate at T = 9) and by 2.2e-8 or less in nine of them. Each differentiates
+its own step sequence at tolerance 1e-8; the closed form of the two-state
+chain lies within 5.3e-7 of the emitted code's six values and within 6.9e-8
+of native's. One right-hand side serves both because its storage has the
+type of a product of its inputs; native evaluates it on dual numbers.
 
 Exported with export.py and the patched llvm-cbe (all eight patches,
 including the whole-vector select fix of llvm-cbe-compat.patch, which this
-module needed), the C (5.9 MB, no C++ runtime symbol) built by GCC 15.2 and
+module needed), the C (5.8 MB, no C++ runtime symbol) built by GCC 15.2 and
 by Clang 21 at -O2 prints the same 27 lines as LLVM's own code for the same
 IR.
 

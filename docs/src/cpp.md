@@ -312,7 +312,10 @@ same loop written over the same stepper, with a status in place of each throw.
   that returns a state-length vector of real numbers. It may allocate, loop
   over the state and branch; `args` are whatever values the kernel passes. In
   the portable runtime, what one evaluation allocates is released when it
-  returns.
+  returns. Native Julia's bridge also evaluates the right-hand side on dual
+  numbers, so a function that serves both gives its storage the type of its
+  inputs: a vector literal as above, or
+  `fill(zero(rate * y[1]), length(y))` rather than `zeros(length(y))`.
 - `y0` and `ts` are vectors of real numbers (a range is one) with runtime
   lengths, `t0` and the tolerances are real scalars, and `maxsteps` is an
   integer.

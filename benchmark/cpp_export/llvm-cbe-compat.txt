@@ -431,7 +431,7 @@ standards:
 - The module that showed the fault is a static Enzyme gradient of the ODE
   solve that cpp_source emits (ode_reverse.txt): its loop with one solve per
   row has one such select over sixteen i1 after default<O2>. With this fix
-  its C (5.9 MB) builds with GCC 15.2 and Clang 21 at -O2 and prints the same
+  its C (5.8 MB) builds with GCC 15.2 and Clang 21 at -O2 and prints the same
   27 result lines as LLVM 21's own code for the same IR.
 - check_cbe_int_widths.sh passes unchanged, and the seven patches after the
   compat patch still apply in all 5040 orders and give one source tree.

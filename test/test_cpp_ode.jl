@@ -25,8 +25,10 @@ const NATIVE = Base.get_extension(ReactiveKernels, :ReactiveKernelsLowOrderRKExt
 # A transit chain as long as its state, with an input that switches off at
 # `stop`: a loop over a runtime length, fresh storage in every evaluation, a
 # vector parameter and a branch on time.
+# Storage of the type of a product of the inputs: the form that also serves
+# native Julia's bridge, which evaluates a right-hand side on dual numbers.
 @traceable function cpp_ode_chain(t, y, rates, stop)
-    dy = zeros(length(y))
+    dy = fill(zero(rates[1] * y[1]), length(y))
     input = t < stop ? 1.0 : 0.0
     dy[1] = input - rates[1] * y[1]
     for i in 2:length(y)
