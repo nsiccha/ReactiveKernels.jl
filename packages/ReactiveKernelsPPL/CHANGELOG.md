@@ -16,6 +16,20 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.1.316
+
+A scalar definition in a plate cell can carry a density factor, as it can
+at model scope: `t[i] = sum(x[i]); t[i] ~ Normal(0, width)` scores the
+computed value without allocating another parameter or Jacobian. A
+submodel called per cell can likewise write `t = sum(x); t ~ Normal(0,
+width)` and return either `t` or another local. Returning `t` selects its
+definition; the factor does not count as a second binding.
+
+The existing JAX refusal for a dotted latent whose distribution reads a
+sampled per-cell value still applies, including `x[1:n] .~ Normal.(0, s)`
+when `s` is sampled inside the cell. Factors on sums of ragged latents with
+data-only distribution arguments translate and use ordinary JAX reverse AD.
+
 ## 0.1.315
 
 `merge` distinguishes a computed definition from its attached density factor.
