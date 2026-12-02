@@ -50,7 +50,12 @@ function _record_jacobian!(sites, stmts, e::LayoutEntry, total;
             _record_jacobian!(sites, stmts, b, node; site)
         end
     elseif e.kind === :array && _is_lkj_stack(e.transform)
-        pw = _lkj_vine_logjac(e.name, e.dims[1]; stacked = true, pointwise = true)
+        at, raw, weights = (_dovar(i) for i in 1:3)
+        pw = Symbol(:_ppl_density_jacobian_cells_, length(sites) + 1)
+        append!(stmts, _plate_sum_stmts(pw, Symbol(pw, :_sum),
+            Any[Symbol(:_ppl_lkj_windows_, e.name), :(Ref($(_lkj_array_raw(e.name)))),
+                :(Ref($(Symbol(:_ppl_lkj_weights_, e.name))))],
+            :($(GlobalRef(@__MODULE__, :_ppl_lkj_logjac))(tanh.($raw[$at]), $weights))))
         _record_density!(sites, stmts, :log_jacobian, site, total;
             pointwise = pw, count = e.dims[3], owner = e)
     elseif e.kind === :array && _is_slice_transform(e.transform)
@@ -96,6 +101,30 @@ function _record_jacobian!(sites, stmts, e::LayoutEntry, total;
         _record_density!(sites, stmts, :log_jacobian, site, total; owner = e)
     end
     nothing
+end
+
+# Select independent LKJ draws before computing their diagonals. The windows
+# are runtime data shared with the factor transform, so a density selection
+# reads only that factor's packed partials, including when K is bound data.
+function _density_lkj_stack_plate!(stmts, plan, p, K, S, eta, normalizer)
+    at, value, width, concentration, constant = (_dovar(i) for i in 1:5)
+    inputs = if p.name in plan.conditioned
+        Any[:(1:$S), :(Ref($(p.name))), :(Ref($K)), :(Ref($eta)), :(Ref($normalizer))]
+    else
+        Any[Symbol(:_ppl_lkj_windows_, p.name), :(Ref($(_lkj_array_raw(p.name)))),
+            :(Ref($K)), :(Ref($eta)), :(Ref($normalizer))]
+    end
+    diagonal = if p.name in plan.conditioned
+        :(diag($value[:, :, $at]))
+    else
+        :($(GlobalRef(@__MODULE__, :_ppl_lkj_diagonal))(
+            tanh.($value[$at]), $width, $width * ($width - 1) ÷ 2))
+    end
+    cell = :($(GlobalRef(@__MODULE__, :_ppl_lkj_diagonal_density))(
+        $diagonal, $width, $concentration, $constant))
+    pw = Symbol(:_ppl_density_lkj_cells_, p.name)
+    append!(stmts, _plate_sum_stmts(pw, Symbol(pw, :_sum), inputs, cell))
+    pw
 end
 
 # One undotted multivariate draw per row/column. Slice before invoking the
@@ -146,6 +175,12 @@ function _density_slice_plate!(stmts, plan, p, density, dims)
                 _array_dims(plan, plan.array_parameters[parameter])
             flat = shape === nothing ? nothing : _array_flat_name(value, length(shape))
             push!(args, slice(rows ? :rows : :cols, value, shape; flat))
+        elseif Meta.isexpr(a, :call, 2) &&
+                a.args[1] == GlobalRef(@__MODULE__, :_SliceElements)
+            # Ordinary broadcast arguments supply one element per draw.
+            # The plate preserves singleton extrusion and Julia's shape checks.
+            push!(inputs, a.args[2])
+            push!(args, _dovar(length(inputs)))
         elseif a isa Number
             push!(args, a)
         else
@@ -155,7 +190,7 @@ function _density_slice_plate!(stmts, plan, p, density, dims)
     end
     cell = icar ? Expr(:call, GlobalRef(DistributionKernelSources,
         :icar_logdensity), variate, args...) :
-        Expr(:call, density.args[1], :(_SliceWhole()), variate, args...)
+        Expr(:call, _slice_density(Val(_slice_stem(p))), :(_SliceWhole()), variate, args...)
     pw = Symbol(:_ppl_density_slices_, p.name)
     append!(stmts, _plate_sum_stmts(pw, Symbol(pw, :_sum), inputs, cell))
     pw

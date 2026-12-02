@@ -1079,15 +1079,7 @@ function _conditioned_value_statements(plan)
         for p in plan.array_parameters
             p.name === name || continue
             nd = length(_array_dims(plan, p))
-            if p.family === :lkj_cholesky_stack
-                # Only the intrinsic factor width expands; a stack's data axis
-                # stays a vector read and reduction in the existing LKJ graph.
-                K = _array_dims(plan, p)[1]
-                for i in 2:K
-                    rhs = nd == 3 ? :($name[$i, $i, :]) : :($name[$i, $i])
-                    push!(stmts, :($(_rl_name(name, i, i)) = $rhs))
-                end
-            elseif nd > 1 && !_is_structured_array(p)
+            if nd > 1 && !_is_structured_array(p)
                 push!(stmts, :($(_array_flat_name(name, nd)) = vec($name)))
             end
         end

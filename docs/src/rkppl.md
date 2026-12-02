@@ -28,13 +28,13 @@ density(u)
 
 Bind inputs with `model(; inputs...)` and observe variables with `| (; observations...)`, retaining their densities. Responses admitting `missing` use a presence mask: one program handles every absence pattern and skips absent likelihood entries. A model-call keyword naming a declared variable instead pins it, removing its declaration and density.
 
-Packages can reuse graph assembly across independent fits and precompile workloads.
-
 ```@example ppl
 builds = KernelBuildCache()
 reopened = build_kernel(bound; cache=builds)
 coordinate_names(reopened.layout)
 ```
+
+See [stratified vector laws](stratified-laws.md) for per-group laws and non-centred overlays.
 
 ## Editing density factors
 

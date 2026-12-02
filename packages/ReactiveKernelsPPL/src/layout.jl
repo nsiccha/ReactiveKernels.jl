@@ -2066,12 +2066,12 @@ function _lkj_axes_reads!(reads::Vector{Expr}, L::Symbol, K)
 end
 
 # Whether an entry's program reads `positions`. Scalars, per-coordinate positive
-# vectors and LKJ scalar edges and stacks read one literal coordinate per
-# statement.
+# vectors and legacy LKJ scalar edges read one literal coordinate per statement.
+# Declared LKJ factors and their stacks read runtime blocks.
 _reads_positions(e::LayoutEntry) = e.kind === :cholesky_corr ?
-    !isempty(e.dims) && !_is_lkj_stack(e.transform) :
+    !isempty(e.dims) :
     e.kind === :vector ? e.transform !== :exp :
-    e.kind === :array ? !_is_lkj_stack(e.transform) :
+    e.kind === :array ? true :
     e.kind in (:plate, :coefficient, :scan, :external, :external_plate)
 
 _scan_read_length(plan::StructuralPlan, s::ScanSpec, T::Int) =
@@ -2209,6 +2209,13 @@ function _entry_reads!(reads, plan, tests, e::LayoutEntry, at, scan, bound_reads
             at = next
         end
         return with(nothing, nothing, blocks), at
+    elseif e.kind === :array && _is_lkj_stack(e.transform)
+        p = _array_param(plan, e.name)
+        K = _lkj_dim_read(plan, tests, p, e.dims[1])
+        axes = _lkj_axes_reads!(reads, e.name, K)
+        S = _array_dim_read(plan, tests, p.dims[3], e.dims[3])
+        push!(axes, _named_read!(reads, Symbol(:_ppl_axis3_, e.name), S))
+        size = _read_mul(axes[2], axes[3])
     elseif e.kind === :array
         packed = _array_packed_reads(plan, tests, e)
         if !all(a -> a isa Int, packed)
