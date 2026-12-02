@@ -16,6 +16,33 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.484
+
+`cpp_source` translates `rk_ode_rk45_tol` in both runtimes: Boost.odeint's
+Dormand–Prince 5(4) solve with dense output, taking the steps Stan's
+`ode_rk45_tol` takes. The emitted source includes
+`<boost/numeric/odeint.hpp>` only when the kernel makes that call, so other
+sources are unchanged and need no Boost headers. The right-hand side is a
+recorded `@traceable` function, and state and output counts stay runtime
+lengths. The result is the times-by-states matrix, which emitted code can now
+read: `values[i, j]`, `values[k]`, `size`, `length`, `sum` and iteration.
+Slices, writes, `copy` and a matrix WANT are not translated yet, and neither
+is `rk_ode_bdf_tol`.
+
+Values agree with native `DP5()` within the requested tolerances, and the two
+runtimes agree with each other bit for bit. A failed solve throws
+`rk_cpp::ode_solve_failure`, or returns the new status 9 in the portable
+runtime; invalid arguments use the existing errors and statuses. The default
+runtime makes Boost's `integrate_times` call. The portable runtime cannot,
+because that call reports failure only by throwing: it carries the same loop
+written over the same stepper.
+
+On 2026-12-02, static Enzyme `71799732` and `1150858c` differentiate the
+portable form with default options, and the differentiated code exports to C
+through the patched llvm-cbe (`benchmark/cpp_export/ode_reverse.txt`). The
+default runtime's gradient does not compile yet: Enzyme cannot deduce the type
+of a copy inside Boost's stepper (Enzyme snag `static-plugin-ca-8de13dd2`).
+
 ## 0.1.483
 
 A `@traceable` method can call a kernel-object endpoint, such as

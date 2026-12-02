@@ -4,6 +4,8 @@ function _cpp_scan!(ctx, op::_AuthoredScanOp{K,A,I,H}, args) where {K,A,I,H}
     iterated = Int[i for i in 2:last_shared if !(i in A)]
     shared = Int[i for i in 2:last_shared if i in A]
     isempty(iterated) && _cpp_error(ctx, "a scan needs an iterated operand")
+    any(a -> a isa _CppValue && a.T <: AbstractMatrix, args) && _cpp_error(ctx,
+        "a matrix operand of a scan is not translated yet")
     child = _cpp_subcontext(ctx)
     !_cpp_is_portable(ctx) && _cpp_has_array(args[1].T) && _cpp_error(ctx,
         "array-valued scan carry requires reference-preserving storage, not translated yet")
@@ -63,6 +65,8 @@ _cpp_has_array(T) = T <: AbstractArray ||
 
 function _cpp_plate!(ctx, op::_AuthoredPlateOp{K,A}, args) where {K,A}
     isempty(op.axis_checks) || _cpp_error(ctx, "absorbed plate axis checks are not translated yet")
+    any(a -> a isa _CppValue && a.T <: AbstractMatrix, args) && _cpp_error(ctx,
+        "a matrix operand of a plate is not translated yet")
     iterated = Int[j for j in eachindex(args) if !(j in A) && args[j].T <: AbstractVector]
     isempty(iterated) && return _cpp_plan_call(ctx, op.kernel.plan, args)
     child = _cpp_subcontext(ctx)
