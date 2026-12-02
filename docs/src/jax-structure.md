@@ -184,6 +184,21 @@ of `z` carries the matrix `PHI` with `"weight": "none"` and names `tau` under
 `"weight_reads"`. A product of data, such as `X * w`, is the data value it
 computes.
 
+A `@kernel` call supplying its positional inputs and returning one value is
+followed through its graph with the same rules. For example, `basis_product(x, z)`
+whose body computes a data matrix `PHI` and returns `PHI * z` gives a
+`matrix` term for `z`. This also works through nested kernel calls, including
+a data-only basis computed with plates or returned as part of a tuple.
+The read table computes the inner data value from the function's data
+arguments; it does not store the value of the example binding.
+
+If the function scales the coefficients by parameter-dependent weights,
+the matrix is still available, but its descriptor has `"weight": "none"`
+and lists those parameters under `"weight_reads"`, just as when the product
+is written in the model. Repeated calls keep their own data arguments.
+Calls with unsupported boundaries, and operations whose source cannot be
+followed, retain the conservative read described below.
+
 These read as `everything` for an array, and as a `shared` read without
 `"rows"` for a scalar:
 
@@ -191,5 +206,5 @@ These read as `everything` for an array, and as a `shared` read without
   product with it;
 - a product with data whose value this binding does not have, such as one
   computed from an input the binding leaves absent;
-- a call of a kernel function with a parameter among its arguments, such as
-  `basis_product(x, z)`: a product inside the function is not followed yet.
+- a parameter-dependent operation inside a kernel whose source the rules
+  do not follow, including a parameter-dependent plate or scan.

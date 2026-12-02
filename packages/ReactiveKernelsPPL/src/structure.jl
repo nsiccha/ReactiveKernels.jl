@@ -283,6 +283,8 @@ struct _SRContext
     lookup::Any                 # the binding's value of a data definition
     calls::Dict{Any,Any}        # its evaluated module calls
     data_only::Dict{Symbol,Bool}
+    julia::Base.RefValue{Bool}  # following a kernel function's own source
+    locals::Base.RefValue{Int}  # values of kernel functions named so far
 end
 
 const _SR_ARITH = Dict(:+ => :.+, :.+ => :.+, :- => :.-, :.- => :.-)
@@ -308,7 +310,8 @@ function _structure_context(built, plan::StructuralPlan, def)
     lookup = _definition_lookup(plan, plan.columns, _definition_exprs(plan)...)
     _SRContext(plan, layout, exprs, predictors, entries, scalars, deps,
                Dict{Symbol,_SRValue}(), Symbol[], Set{Symbol}(),
-               _all_name_set(plan), lookup, Dict{Any,Any}(), Dict{Symbol,Bool}())
+               _all_name_set(plan), lookup, Dict{Any,Any}(), Dict{Symbol,Bool}(),
+               Ref(false), Ref(0))
 end
 
 # Whether the name `s` is data alone: bound data, or a definition that reads
@@ -476,6 +479,11 @@ function _sr_follow(ctx::_SRContext, ex)
         f = ex.args[1]
         args = ex.args[2:end]
         f isa GlobalRef && f.name === :_bound_value && return _sr_data(ex, -1)
+        spec = _sr_kernel_spec(f)
+        if spec !== nothing
+            v = _sr_kernel_call(ctx, spec, args)
+            v === nothing || return v
+        end
         fname = f isa GlobalRef ? f.name : f
         fname isa Symbol || return opaque()
         if haskey(_SR_ARITH, fname)
@@ -497,7 +505,13 @@ function _sr_follow(ctx::_SRContext, ex)
             end
             return acc
         elseif fname in (:/, :./) && length(args) == 2
-            return _sr_quotient(_sr_expr(ctx, args[1]), _sr_expr(ctx, args[2]))
+            a, b = _sr_expr(ctx, args[1]), _sr_expr(ctx, args[2])
+            if ctx.julia[] && fname === :/
+                # Julia's `a / b` divides by a number and solves with an array.
+                _sr_isdata(a) && _sr_isdata(b) && return _sr_data(ex, -1)
+                b.rank == 0 || return opaque()
+            end
+            return _sr_quotient(a, b)
         elseif fname === :sum && length(args) == 1
             return _sr_sum(_sr_expr(ctx, args[1]))
         elseif fname === :mean && length(args) == 1
@@ -513,6 +527,9 @@ function _sr_follow(ctx::_SRContext, ex)
             vals = [_sr_expr(ctx, a) for a in args]
             all(_sr_isdata, vals) && return _sr_data(ex, foldl(_sr_rank, (v.rank for v in vals); init = 0))
             fname in (:float, :Float64) && length(vals) == 1 && return vals[1]
+            # Julia's `exp(x)` of an array is no function of its entries (a
+            # matrix function, or no method).
+            ctx.julia[] && !all(v -> _sr_isdata(v) || v.rank == 0, vals) && return opaque()
             acc = vals[1]
             for v in vals[2:end]
                 acc = _sr_add(acc, v)
@@ -566,6 +583,246 @@ function _sr_length(ctx::_SRContext, ex)
     # A computed value of one latent's own axis has that latent's length.
     arrays = unique([t.array for t in v.terms if t.form === :index && t.index === :identity])
     length(arrays) == 1 && return _sr_length(ctx, only(arrays))
+    nothing
+end
+
+# A kernel function called with a parameter among its arguments
+# (`basis_product(x, z)`, whose body computes `PHI * z`).
+#
+# The call is followed through the function's own graph, which holds every
+# kernel function it calls in turn. A value of the function that reads its data
+# arguments alone is a data value of the program: where the function names it
+# (`PHI = ...`), it is the function's boundary from those arguments to that
+# name (`extract`), called on the arguments' expressions, so a read table
+# states it as the program computes it. Each statement that reads a parameter
+# is followed from its authored source, with the names it reads replaced by
+# what they are here. That source is Julia in the function's module, not a
+# model's statement, so a function it calls is read by the rules above only
+# where it is the function the model's own scope has under that name, and
+# with Julia's meaning of it (`_SRContext.julia`). A statement in any other
+# form reads what its inputs read, without entries.
+struct _SRKernelCall
+    spec::ReactiveKernels.KernelSpec
+    values::Dict{ReactiveKernels.ValueId,_SRValue}   # canonical id => the value
+    pure::Set{ReactiveKernels.ValueId}                # reads data arguments alone
+    active::Set{ReactiveKernels.ValueId}
+    names::Dict{ReactiveKernels.ValueId,Symbol}       # the name the function gives a value
+    have::Vector{Symbol}                              # its data arguments, in call order,
+    exprs::Vector{Any}                                # and their expressions in the program
+end
+
+_sr_kernel_spec(f) = nothing
+_sr_kernel_spec(f::ReactiveKernels.KernelSpec) = f
+function _sr_kernel_spec(f::GlobalRef)
+    isdefined(f.mod, f.name) || return nothing
+    v = getglobal(f.mod, f.name)
+    v isa ReactiveKernels.KernelSpec ? v : nothing
+end
+
+# Whether a positional call gives the function's inputs in their own order.
+_sr_kernel_positional(::ReactiveKernels._KernelCallSignature{P,K}, have) where {P,K} =
+    K === () && collect(Any, P) == have
+_sr_kernel_positional(::Nothing, have) = true
+_sr_kernel_positional(signature, have) = false
+
+# The value of `spec(args...)`, or `nothing` when the call is not followed:
+# every argument is data (the call is then the data value it computes), or the
+# call or the function has a form the rules below do not read.
+function _sr_kernel_call(ctx::_SRContext, spec::ReactiveKernels.KernelSpec, args)
+    have, want = spec.have_names, spec.want_names
+    length(want) == 1 && !isempty(args) && length(args) == length(have) || return nothing
+    any(a -> a isa Expr && a.head in (:parameters, :kw, :...), args) && return nothing
+    _sr_kernel_positional(spec.call_signature, have) || return nothing
+    vals = [_sr_expr(ctx, a) for a in args]
+    all(_sr_isdata, vals) && return nothing
+    # An argument that reads no parameter must have a data expression: the
+    # function's data values are stated from its data arguments.
+    all(v -> _sr_isdata(v) || !_sr_constant(v), vals) || return nothing
+    g = spec.graph
+    call = _SRKernelCall(spec, Dict{ReactiveKernels.ValueId,_SRValue}(),
+                         Set{ReactiveKernels.ValueId}(), Set{ReactiveKernels.ValueId}(),
+                         Dict{ReactiveKernels.ValueId,Symbol}(), Symbol[], Any[])
+    for (name, v) in zip(have, vals)
+        id = ReactiveKernels.canon_id(g, spec.ports[name].id)
+        haskey(call.values, id) && return nothing
+        call.values[id] = v
+        if _sr_isdata(v)
+            push!(call.pure, id)
+            push!(call.have, name)
+            push!(call.exprs, v.data.expr)
+        end
+    end
+    for name in spec.port_order
+        get!(call.names, ReactiveKernels.canon_id(g, spec.ports[name].id), name)
+    end
+    _sr_kernel_value(ctx, call, spec.ports[only(want)].id)
+end
+
+# The value with the id `id` in the called function, or `nothing` when the
+# graph does not say how the function computes it (no recipe, or several).
+function _sr_kernel_value(ctx::_SRContext, call::_SRKernelCall, id)
+    g = call.spec.graph
+    id = ReactiveKernels.canon_id(g, id)
+    haskey(call.values, id) && return call.values[id]
+    id in call.active && return nothing
+    producers = get(g.producers, id, Int[])
+    length(producers) == 1 || return nothing
+    r = g.recipes[only(producers)]
+    push!(call.active, id)
+    inputs = Any[_sr_kernel_value(ctx, call, x.id) for x in r.inputs]
+    delete!(call.active, id)
+    any(isnothing, inputs) && return nothing
+    v = if !r.effectful && all(x -> ReactiveKernels.canon_id(g, x.id) in call.pure, r.inputs)
+        push!(call.pure, id)
+        _sr_kernel_data(ctx, call, id)
+    else
+        _sr_kernel_recipe(ctx, call, r, inputs)
+    end
+    call.values[id] = v
+end
+
+# A value of the function that reads its data arguments alone: the function's
+# boundary from them to the value's name, called on their expressions. A value
+# the function does not name, and one of a function with no data argument,
+# has no expression in the program.
+function _sr_kernel_data(ctx::_SRContext, call::_SRKernelCall, id)
+    name = get(call.names, id, nothing)
+    (name === nothing || isempty(call.have)) && return _sr_unknown()
+    ex = Expr(:call, _sr_kernel_boundary(ctx.plan, call.spec, call.have, name), call.exprs...)
+    _sr_data(ex, _sr_expr_rank(ctx, ex))
+end
+
+# The boundary of `spec` from the inputs `have` to its value `want`, one per
+# plan: the plan keeps what it prepares by the kernel it prepared.
+function _sr_kernel_boundary(plan::StructuralPlan, spec::ReactiveKernels.KernelSpec,
+                             have::Vector{Symbol}, want::Symbol)
+    boundary() = ReactiveKernels.extract(spec; have = Tuple(have), want = (want,))
+    _structural_enabled() || return boundary()
+    cache = _structural_cache(plan)
+    key = (:structure_boundary, spec, Tuple(have), want)
+    lock(() -> get!(boundary, cache.entries, key), cache.lock)
+end
+
+# A name for the value `v` of a kernel function, which the program does not
+# name: the rules read it as they read a name of the program.
+function _sr_kernel_local!(ctx::_SRContext, v::_SRValue)
+    name = Symbol("#rkppl#structure#", ctx.locals[] += 1)
+    ctx.memo[name] = v
+    ctx.deps[name] = copy(v.reads)
+    ctx.data_only[name] = false
+    name
+end
+
+# The value the recipe `r` computes from `inputs`, at least one of which reads
+# a parameter.
+function _sr_kernel_recipe(ctx::_SRContext, call::_SRKernelCall, r, inputs)
+    unfollowed() = _sr_opaque(reduce(union, (v.reads for v in inputs); init = Set{Symbol}()),
+                              ctx.scalars)
+    length(r.outputs) == 1 || return unfollowed()
+    authored = ReactiveKernels._bound_shape_source(r)
+    authored === nothing && return unfollowed()
+    # A captured value has no name in the function's module.
+    isempty(ReactiveKernels._source_capture_names(getfield(r.op, :f))) || return unfollowed()
+    g = call.spec.graph
+    env = Dict{Symbol,Any}()
+    named = Dict{ReactiveKernels.ValueId,Any}()
+    for (name, input) in authored.names
+        id = ReactiveKernels.canon_id(g, input.id)
+        env[name] = get!(named, id) do
+            v = call.values[id]
+            _sr_isdata(v) ? v.data.expr : _sr_kernel_local!(ctx, v)
+        end
+    end
+    ex = _sr_kernel_source(authored.source, authored.mod, env)
+    ex === nothing && return unfollowed()
+    julia = ctx.julia[]
+    ctx.julia[] = true
+    try
+        _sr_expr(ctx, something(ex))
+    finally
+        ctx.julia[] = julia
+    end
+end
+
+# The names the rules of `_sr_follow` read a call by.
+_sr_ruled(name::Symbol) = haskey(_SR_ARITH, name) || name in _SR_NONLINEAR ||
+    name in (:*, :/, :sum, :mean, :length, :float, :Float64, :_bound_value)
+
+# The head of a call in a kernel function's source, as the rules read it:
+# `Some(head)`, or `nothing` when they cannot. `f` names a function in the
+# source's module `mod`. Where that function is the one the model's own scope
+# has under the name, the name reads as it does in a model; any other
+# function is called as a model calls a module's function, unless its name is
+# one the rules read as another function. A broadcast reads the same whatever
+# function is broadcast.
+function _sr_kernel_head(f, mod::Module, broadcast::Bool)
+    operator = f isa Symbol && f !== :. && startswith(String(f), ".")
+    name = operator ? Symbol(String(f)[2:end]) : f
+    owner = mod
+    if name isa GlobalRef
+        owner, name = name.mod, name.name
+    elseif Meta.isexpr(name, :., 2) && name.args[2] isa QuoteNode && name.args[2].value isa Symbol
+        parent = ReactiveKernels._bound_shape_callee(name.args[1], mod)
+        parent isa Module || return nothing
+        owner, name = parent, name.args[2].value
+    end
+    name isa Symbol || return nothing
+    bound = ReactiveKernels._global_value(owner, name)
+    bound === nothing && return nothing
+    ReactiveKernels._global_isconst(owner, name) || return nothing
+    callee = something(bound)
+    callee isa Union{Function,Type} || return nothing
+    # The model's scope binds `logistic` to the distribution, and a model's
+    # value `logistic` is the function (`_eval_callee`).
+    here = name === :logistic ? nothing : ReactiveKernels._global_value(PPLGeneratedModels, name)
+    here !== nothing && something(here) === callee && return Some(operator ? f : name)
+    operator && return nothing
+    !broadcast && _sr_ruled(name) && return nothing
+    Some(GlobalRef(owner, name))
+end
+
+# The source `ex` of a statement of a kernel function, as an expression the
+# rules follow: each name in `env` replaced by what it is in the program, and
+# each called function resolved in the source's module `mod`
+# (`_sr_kernel_head`). `Some(expression)`, or `nothing` for a source with any
+# other name or syntax.
+function _sr_kernel_source(ex, mod::Module, env::Dict{Symbol,Any})
+    if ex isa Symbol
+        haskey(env, ex) && return Some(env[ex])
+        # A whole axis and the ends of an indexed value are no names.
+        return ex in (:(:), :end, :begin) ? Some(ex) : nothing
+    end
+    ex isa Expr || return Some(ex)
+    function each(items)
+        out = Any[]
+        for item in items
+            x = _sr_kernel_source(item, mod, env)
+            x === nothing && return nothing
+            push!(out, something(x))
+        end
+        out
+    end
+    if ex.head === :call && !isempty(ex.args)
+        head = _sr_kernel_head(ex.args[1], mod, false)
+        head === nothing && return nothing
+        args = each(ex.args[2:end])
+        return args === nothing ? nothing : Some(Expr(:call, something(head), args...))
+    elseif ex.head === :. && length(ex.args) == 2 && Meta.isexpr(ex.args[2], :tuple)
+        head = _sr_kernel_head(ex.args[1], mod, true)
+        head === nothing && return nothing
+        args = each(ex.args[2].args)
+        return args === nothing ? nothing : Some(Expr(:., something(head), Expr(:tuple, args...)))
+    elseif ex.head === :kw && length(ex.args) == 2
+        value = _sr_kernel_source(ex.args[2], mod, env)
+        return value === nothing ? nothing : Some(Expr(:kw, ex.args[1], something(value)))
+    elseif ex.head === :parameters
+        # `f(x; s)` is `f(x; s = s)`.
+        args = each(Any[a isa Symbol ? Expr(:kw, a, a) : a for a in ex.args])
+        return args === nothing ? nothing : Some(Expr(:parameters, args...))
+    elseif ex.head in (:ref, :block, :tuple, :vect)
+        args = each(ex.args)
+        return args === nothing ? nothing : Some(Expr(ex.head, args...))
+    end
     nothing
 end
 
@@ -638,6 +895,20 @@ end
 
 _sr_reads_name(i::Int, j::Int, field::Symbol) = Symbol(:_rkppl_reads_, i, :_, j, :_, field)
 
+# The extracted data boundary is a graph, not an opaque runtime callable.
+# Use RK's structural-constructor protocol to splice its recipes into the
+# read-table fragment. The quoted value is the unbound graph; all data are
+# still arguments of its call. No module bindings or evaluated source are
+# created for these per-analysis boundaries.
+_sr_data_graph(spec::ReactiveKernels.KernelSpec) = spec
+function ReactiveKernels._kernel_resolve_graph_constructor(
+        ::typeof(_sr_data_graph), arguments, ::Module)
+    length(arguments) == 1 || return nothing
+    spec = only(arguments)
+    spec isa QuoteNode && spec.value isa ReactiveKernels.KernelSpec || return nothing
+    spec.value
+end
+
 # A data expression with every name the program `model` has no value of
 # replaced by its definition (a definition the lowering inlined).
 function _sr_portable(ctx::_SRContext, model, ex, seen = Set{Symbol}())
@@ -649,6 +920,11 @@ function _sr_portable(ctx::_SRContext, model, ex, seen = Set{Symbol}())
         return ex
     end
     ex isa Expr || return ex
+    if ex.head === :call && ex.args[1] isa ReactiveKernels.KernelSpec
+        callee = Expr(:call, GlobalRef(@__MODULE__, :_sr_data_graph), QuoteNode(ex.args[1]))
+        return Expr(:call, callee,
+                    (_sr_portable(ctx, model, a, seen) for a in ex.args[2:end])...)
+    end
     Expr(ex.head, (_sr_portable(ctx, model, a, seen) for a in ex.args)...)
 end
 

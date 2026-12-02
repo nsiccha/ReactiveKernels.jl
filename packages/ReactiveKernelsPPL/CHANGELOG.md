@@ -16,6 +16,17 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.1.316
+
+The JAX structure read-out follows positional, single-output `@kernel`
+calls through their authored graph. A basis matrix computed inside a kernel
+and multiplied there by parameter coefficients now yields a `matrix` term,
+including nested basis kernels with data-only plates and tuple outputs.
+Parameter-dependent coefficient scales are named in `weight_reads`; their
+term has `weight = "none"`. Read tables compute the inner data values from
+each call's data arguments, so the module remains independent of data sizes
+and values. Operations the reader cannot follow retain conservative reads.
+
 ## 0.1.315
 
 `merge` distinguishes a computed definition from its attached density factor.

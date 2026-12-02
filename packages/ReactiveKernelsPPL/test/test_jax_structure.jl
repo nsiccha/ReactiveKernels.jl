@@ -288,8 +288,7 @@ const BROADCAST_MATRIX = @rkppl begin
 end
 broadcast_matrix(n = 10) = BROADCAST_MATRIX(; N = n, x = cos.(1:n)) | (; y = sin.(1:n))
 
-# A product a kernel function computes from a parameter is not followed yet:
-# every element may be read.
+# A product computed inside a nested kernel function.
 ReactiveKernels.@kernel basis_product(x, z) = begin
     basis = power_basis(x)
     value = basis * z
@@ -302,6 +301,66 @@ const KERNEL_PRODUCT = @rkppl begin
     y .~ Normal.(mu, sigma)
 end
 kernel_product(n = 10) = KERNEL_PRODUCT(; x = cos.(1:n)) | (; y = sin.(1:n))
+
+# The shape BRM uses for its HSGP term: a tuple-valued basis kernel with a
+# plate, another kernel multiplying it by parameter-scaled coefficients,
+# and a submodel returning that product. Both axes remain runtime data.
+ReactiveKernels.@kernel basis_pair(x, powers) = begin
+    columns = ReactiveKernels.plate(powers) do p
+        x .^ p
+    end
+    PHI = stack(columns; dims = 2)
+    omega = powers .+ 1
+    return (PHI, omega)
+end
+ReactiveKernels.@kernel scaled_basis_product(x, powers, z, tau, rho) = begin
+    (PHI, omega) = basis_pair(x, powers)
+    scales = tau .* exp.(-rho .* omega)
+    beta = scales .* z
+    value = PHI * beta
+    return value
+end
+@rkppl kernel_effect(x, powers) = begin
+    tau ~ LogNormal(0, 1)
+    rho ~ LogNormal(0, 1)
+    z[axes(powers, 1)] .~ Normal.(0, 1)
+    return scaled_basis_product(x, powers, z, tau, rho)
+end
+const KERNEL_EFFECT = @rkppl begin
+    sigma ~ HalfNormal(1)
+    h ~ kernel_effect(x, powers)
+    y .~ Normal.(h, sigma)
+end
+kernel_effect_model(n = 10, k = 3) = KERNEL_EFFECT(; x = cos.(1:n), powers = collect(1:k)) |
+    (; y = sin.(1:n))
+
+# Two calls to the same kernel have different data arguments. Their table
+# expressions must keep those arguments, even when they share a boundary.
+const TWO_KERNEL_CALLS = @rkppl begin
+    sigma ~ HalfNormal(1)
+    z[1:3] .~ Normal.(0, 1)
+    w[1:3] .~ Normal.(0, 1)
+    mu = basis_product(x, z) .+ basis_product(x2, w)
+    y .~ Normal.(mu, sigma)
+end
+two_kernel_calls(n = 10) = TWO_KERNEL_CALLS(; x = cos.(1:n), x2 = sin.(1:n)) |
+    (; y = sin.(1:n))
+
+# A nonlinear elementwise operation inside a kernel preserves the indices,
+# but cannot state parameter-independent coefficients.
+ReactiveKernels.@kernel nonlinear_gather(z, g) = begin
+    transformed = sin.(z)
+    value = transformed[g]
+    return value
+end
+const KERNEL_GATHER = @rkppl begin
+    sigma ~ HalfNormal(1)
+    z[1:J] .~ Normal.(0, 1)
+    mu = nonlinear_gather(z, g)
+    y .~ Normal.(mu, sigma)
+end
+kernel_gather(n = 10) = KERNEL_GATHER(; J = 3, g = [mod1(i, 3) for i in 1:n]) |
+    (; y = sin.(1:n))
 
 const COMPUTED_CASES = (
     built_design = (built_design, Dict(("y", "location", "beta") => ["matrix"],
@@ -318,7 +377,13 @@ const COMPUTED_CASES = (
                                          ("y", "location", "z") => ["index data"])),
     one_element = (one_element, Dict(("y", "location", "theta") => ["index data"])),
     broadcast_matrix = (broadcast_matrix, Dict(("y", "location", "z") => ["everything"])),
-    kernel_product = (kernel_product, Dict{Tuple{String,String,String},Vector{String}}()),
+    kernel_product = (kernel_product, Dict(("y", "location", "z") => ["matrix"])),
+    kernel_effect = (kernel_effect_model, Dict(("y", "location", "h.z") => ["matrix"],
+                                               ("y", "location", "h.tau") => ["shared"],
+                                               ("y", "location", "h.rho") => ["shared"])),
+    two_kernel_calls = (two_kernel_calls, Dict(("y", "location", "z") => ["matrix"],
+                                               ("y", "location", "w") => ["matrix"])),
+    kernel_gather = (kernel_gather, Dict(("y", "location", "z") => ["index none"])),
 )
 const ALL_CASES = merge(CASES, COMPUTED_CASES)
 
@@ -448,6 +513,11 @@ points(layout) = [0.3 .* sin.(1:layout.total), 0.4 .* cos.(2:layout.total+1)]
     qs = points(layout)
     r = rk_jax_structure(src, plain, plan, qs)
     statements = r.structure["statements"]
+    if name === :kernel_effect
+        term = only(statements["y"]["roles"]["location"]["arrays"]["h.z"])
+        @test term["weight"] == "none"
+        @test Set(term["weight_reads"]) == Set(["h.tau", "h.rho"])
+    end
     # The forms of the read terms.
     for ((stmt, role, array), kinds) in expected
         info = statements[stmt]["roles"][role]
@@ -491,13 +561,42 @@ end
 @testset "one module serves every data size" begin
     for builder in (crossed, noncentered, elements, slopes, curve, two_level, design,
                     built_design, built_design_submodel, inline_design, weighted_design,
-                    kernel_basis, computed_data, one_element, broadcast_matrix, kernel_product)
+                    kernel_basis, computed_data, one_element, broadcast_matrix, kernel_product,
+                    kernel_effect_model, two_kernel_calls, kernel_gather)
         small, large = builder(), builder === two_level ? builder(5) : builder(40)
         text(p) = jax_source(build_kernel(p), p; structure = true).text
         plaintext(p) = jax_source(build_kernel(p), p).text
         # Where the module without the read-out serves both sizes, so does
         # the module with it.
         plaintext(small) == plaintext(large) && @test text(small) == text(large)
+    end
+    # Vary the coefficient axis too: neither axis of the extracted matrix
+    # becomes a constant in the emitted source.
+    small = kernel_effect_model()
+    small_built = build_kernel(small)
+    small_source = jax_source(small_built, small; structure = true)
+    small_plain = jax_source(small_built, small)
+    for (n, k) in ((40, 5), (1, 1), (0, 3))
+        other = kernel_effect_model(n, k)
+        other_built = build_kernel(other)
+        @test small_source.text == jax_source(other_built, other; structure = true).text
+        if rk_jax_available()
+            # Execute the SAME source with the changed data, not only a new
+            # module generated at that shape. Check its extracted inner basis
+            # and the role values against ordinary Julia execution.
+            qs = points(other_built.layout)
+            r = rk_jax_structure(small_source, small_plain, other, qs)
+            table = only(r.reads["y"]["location"]["h.z"])
+            @test size(from_py(table["matrix"])) == (n, k)
+            @test from_py(table["matrix"]) ≈
+                  hcat((other.columns[:x] .^ p for p in other.columns[:powers])...)
+            for (i, q) in enumerate(qs)
+                native = Base.invokelatest(prepare_query(other_built, other, (:h,)), q)
+                native = native isa Tuple ? only(native) : native
+                @test from_py(r.results[i]["values"]["statements"]["y"]["location"]) ≈ native
+                @test r.results[i]["log_density"] ≈ r.results[i]["plain_log_density"]
+            end
+        end
     end
 end
 

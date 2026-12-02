@@ -9346,7 +9346,8 @@ function _eval_value_expr(ex, lookup, label; calls = nothing, kernels = nothing)
     _is_plate_column_expr(ex) && return _eval_plate_column(ex, lookup, label)
     ev(a) = _eval_value_expr(a, lookup, label; calls, kernels)
     h = ex.head
-    cached = h === :call && calls !== nothing && ex.args[1] isa GlobalRef
+    cached = h === :call && calls !== nothing &&
+        ex.args[1] isa Union{GlobalRef,ReactiveKernels.KernelSpec}
     cached && haskey(calls, ex) && return calls[ex]
     if h === :call
         f = _eval_callee(ex.args[1], label)
@@ -9462,6 +9463,9 @@ end
 
 function _eval_callee(fn, label)
     fn isa GlobalRef && return getglobal(fn.mod, fn.name)
+    # A kernel the expression holds itself: a boundary of a kernel function
+    # that the structure read-out states a data value by (`_sr_kernel_data`).
+    fn isa ReactiveKernels.KernelSpec && return fn
     fn isa Symbol || throw(ContractValidationError(
         "[bind] $label: unsupported call head $(repr(fn))"))
     s = string(fn)
