@@ -16,7 +16,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.1.480
+## 0.1.479
 
 A positive scale with a restricted Student prior and a Normal likelihood now
 keeps the native sampler value and ordinary reverse gradient finite when
@@ -28,7 +28,6 @@ the condition; inactive arms, local declarations and input checks stay in place.
 The regression compares coordinates 710 and 800 to a BigFloat density and
 analytic gradient, in both sampler allocation modes.
 
-## 0.1.479
 
 A Student-t or Cauchy kernel at an exponential reads its logarithm again in a
 law RKPPL embeds in a plate cell: a half-Student prior on a positive vector,
