@@ -16,6 +16,15 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.1.307
+
+A scalar model parameter used as a per-level prior argument stays shared:
+`@plate for k in levels(g); z[k] ~ Normal(a, s); end` lowers to the
+whole-array prior `z[levels(g)] .~ Normal.(a, s)` when `a` and `s` have
+scalar priors. Since 0.1.291, the constructor's number check had caused
+an unnecessary plate of identical copies for each such argument. Cell-local
+arguments and data whose shape is not proved retain their checks.
+
 ## 0.1.306
 
 `jax_source(built, plan; structure = true)` adds the model's structure

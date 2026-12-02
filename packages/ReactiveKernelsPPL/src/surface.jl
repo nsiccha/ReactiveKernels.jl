@@ -5065,7 +5065,7 @@ function _expand_plates(args, data::Set{Symbol};
             arg = _expand_cell_scans(arg)
             arg, locals = _scope_plate_locals(arg, plate_locals, taken)
             stmts, stx, prm = _desugar_plate(arg, pl, plate_data; broadcasts, arrays, mod,
-                names = value_names)
+                names = value_names, scalars = _scalar_parameter_names(args))
             _array_entry_values!(arrays, definitions)
             for st in stmts
                 pl > 0 && push!(expanded, LineNumberNode(pl))
@@ -5186,7 +5186,8 @@ end
 
 function _desugar_plate(st::Expr, line::Int, data::Set{Symbol}; mod::Module = Main,
         broadcasts::Dict{Symbol,Vector{Symbol}} = Dict{Symbol,Vector{Symbol}}(),
-        arrays::Set{Symbol} = Set{Symbol}(), names::Set{Symbol} = data)
+        arrays::Set{Symbol} = Set{Symbol}(), names::Set{Symbol} = data,
+        scalars::Set{Symbol} = Set{Symbol}())
     (length(st.args) == 3 && st.args[3] isa Expr &&
         st.args[3].head === :for) ||
         _sfail("`@plate` takes `@plate for i in R ... end` exactly")
@@ -5248,7 +5249,7 @@ function _desugar_plate(st::Expr, line::Int, data::Set{Symbol}; mod::Module = Ma
             broadcasts, arrays, mod, names)
     (rkind[1] === :levels || _plate_has_array_cells(cells)) &&
         return _desugar_array_plate(cells, ivar, rkind, line, data,
-            plate_defs)
+            plate_defs; scalars)
     (reads_arrays || _plate_needs_retained_cells(cells, ivar)) &&
         return _desugar_selected_plate(cells, ivar, rkind, line, data, plate_defs;
             broadcasts, arrays, mod, names)
@@ -5897,7 +5898,7 @@ _has_crossed_cell_index(ex) = ex isa Expr &&
 # `_plate_column_expr`). Observations in the same plate read those
 # columns (`y[i] ~ Normal(r1[i], s)`) and lower as in a scalar plate.
 function _desugar_array_plate(cells, ivar::Symbol, rkind, line, data,
-        plate_defs::Set{Symbol})
+        plate_defs::Set{Symbol}; scalars::Set{Symbol} = Set{Symbol}())
     axis = rkind[1] === :levels ? rkind[2] : nothing
     indices = axis === nothing ? _plate_index_values(rkind) : nothing
     locals = Pair{Symbol,Any}[]
@@ -5971,7 +5972,17 @@ function _desugar_array_plate(cells, ivar::Symbol, rkind, line, data,
                     "varying arguments currently take an elementwise prior")
                 args = Any[]
                 for (i, arg) in enumerate(obj.args[2:end])
-                    if _expr_has_sym(arg, ivar) || any(nm -> _expr_has_sym(arg, nm), lnames) ||
+                    # The cell pass checks each undotted constructor argument
+                    # as a number (`_one_distribution_argument`), a scalar
+                    # parameter of the model too. That one is a number by its
+                    # prior: it is shared by every level, as in the
+                    # whole-array declaration `u[levels(s)] .~ Normal.(0, su)`,
+                    # not one checked copy per level.
+                    checked = _checked_distribution_argument(arg)
+                    if checked isa Symbol && checked in scalars && checked !== ivar &&
+                            !(checked in lnames)
+                        push!(args, checked)
+                    elseif _expr_has_sym(arg, ivar) || any(nm -> _expr_has_sym(arg, nm), lnames) ||
                             _retained_cell_expr(arg, ivar, Set{Symbol}())
                         nm = Symbol(:_rkppl_level_, c.args[2].args[1], :_arg_, i)
                         _cell_value!(out, values, nm, locals, arg)

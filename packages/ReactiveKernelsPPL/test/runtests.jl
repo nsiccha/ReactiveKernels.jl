@@ -328,6 +328,7 @@ const _PPL_TEST_FILES = (
     "test_inline_gathered_values.jl",
     "test_level_position_gathers.jl",
     "test_plate_cells.jl",
+    "test_level_scalar_arguments.jl",
     "test_array_cell_rows.jl",
     "test_cell_broadcast_arrays.jl",
     "test_cell_index_gathers.jl",
