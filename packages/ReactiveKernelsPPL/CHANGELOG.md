@@ -16,6 +16,23 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.1.316
+
+A `@plate` cell reads its statements in dependency order, as a model does, so
+where a local is declared no longer changes the program. Before, a cell
+statement that read a local the cell declares further down, such as
+`b = z .* tau` above `z[1:n, 1:1] .~ Normal.(0, 1)` in a submodel called per
+cell, read `z` from its own per-index plate instead of the cell's local. Its
+native Enzyme gradient then differed in the last bit (8.9e-16) from the cell
+declaring `z` first, although coordinates and densities were equal. A scoped
+`merge` that declares a fresh per-cell local (`v[i].z[1:n[i], 1:1] .~ …`)
+places it at the end of the call's body, so the law plus its non-centred
+overlay hit this against the hand-written non-centred submodel. Each such
+declaration is now placed just before the first statement that reads it, and
+all three spellings lower to one program with bit-identical values and
+gradients. A cell that reads nothing before its declaration lowers exactly as
+before. Statements at model scope were already order-independent.
+
 ## 0.1.315
 
 `merge` distinguishes a computed definition from its attached density factor.
