@@ -118,11 +118,10 @@ model point, in the same nesting and shapes.
 ## A consumer of the example
 
 After `write("structured.py", source)`, run
-`python examples/jax_structure.py structured.py` with a Python that has JAX.
-It prints all three read-outs for this three-row binding and checks another
-binding and point: read terms reconstruct `mu`, agreeing with its evaluated
-value. Reconstruction assumes data-only coefficients and no additive data
-offset; it cannot generally evaluate nonlinear roles.
+`python examples/jax_structure.py structured.py` with JAX installed.
+It prints all three read-outs and checks another binding and point by
+reconstructing `mu`. Reconstruction assumes data-only coefficients and no
+additive data offset; it cannot generally evaluate nonlinear roles.
 
 The documentation build executes the Julia model and displays this consumer's
 source. Run the Python command to execute its checks.
@@ -135,16 +134,44 @@ Markdown.parse("```python\n" * read(path, String) * "\n```") # hide
 
 ## What is followed
 
-The read-out evaluates the model's definitions and predictor terms
-abstractly. It follows broadcast arithmetic (`.+`, `.-`, `.*`, `./`, unary
-minus), gathers by a data index, an array read elementwise at the
-observations' length, sums and means of an array, products with a data
-matrix, and elementwise functions such as `exp.` and `logistic.`, which keep
-the index and drop the weight. A value is linear in a parameter when nothing
-nonlinear in that parameter was applied to it. Anything else reads as
-`everything` for an array and as a `shared` read without weights for a scalar,
-which is exact for a scalar. Statements inside `@plate` loops, scans and
-submodels are not followed yet.
+The read-out follows broadcast arithmetic (`.+`, `.-`, `.*`, `./`, unary
+minus), data-index gathers, observation-length elementwise reads, sums, means,
+and data-matrix products. Elementwise functions such as `exp.` and `logistic.`
+keep indices without weights. Linearity is retained unless a parameter enters
+a nonlinear operation. Unfollowed arrays read as `everything`; scalars as
+`shared` without weights, which is exact. Expanded submodels are followed;
+statements inside `@plate` loops and scans are not followed yet.
+
+### Arrays of two axes
+
+For `b[1:J, 1:K]`, `b[g, 2]` yields an `index` term at `g .+ J`:
+entry `(i, k)` is at `i + (k - 1) * J`. Reads with one index per axis
+are followed when at most one index is a vector or `:`.
+Arithmetic preserves positions with scalars and arrays declared over matching
+axes (`w[1:J]` beside `z[1:J, 1:1]`).
+
+```@example jax_structure
+block = @rkppl begin
+    mu0 ~ Normal(0, 10)
+    sigma ~ HalfNormal(1)
+    tau[1:1] .~ LogNormal.(0, 1)
+    z[1:J, 1:1] .~ Normal.(0, 1)
+    b = z .* tau[1]
+    mu = mu0 .+ b[g, 1]
+    y .~ Normal.(mu, sigma)
+end
+block_plan = block(; J = 2, g = [1, 2, 1]) | (; y = [0.0, 5.0, 4.0])
+block_source = jax_source(build_kernel(block_plan), block_plan; structure = true)
+filter(contains(r"^rkppl_reads_\d+_\d+_index = "), strip.(split(block_source.text, '\n')))
+```
+
+The tables index `tau` at 1 and `z` at `g`. Each term names the other
+parameter under `"weight_reads"`.
+
+These read as `everything`: a block (`b[g, 1:2]`), an element of a broadcast
+of arrays with different declared axes (`(w .* z)[g, 2]`), a product of two
+matrices or of a parameter matrix with a data vector, and a matrix with
+simplex or ordered rows or columns.
 
 ### Data the program computes
 
@@ -176,20 +203,13 @@ of `z` carries the matrix `PHI` with `"weight": "none"` and names `tau` under
 `"weight_reads"`. A product of data, such as `X * w`, is the data value it
 computes.
 
-A `@kernel` call supplying its positional inputs and returning one value is
-followed through its graph with the same rules. For example, `basis_product(x, z)`
-whose body computes a data matrix `PHI` and returns `PHI * z` gives a
-`matrix` term for `z`. This also works through nested kernel calls, including
-a data-only basis computed with plates or returned as part of a tuple.
-The read table computes the inner data value from the function's data
-arguments; it does not store the value of the example binding.
-
-If the function scales the coefficients by parameter-dependent weights,
-the matrix is still available, but its descriptor has `"weight": "none"`
-and lists those parameters under `"weight_reads"`, just as when the product
-is written in the model. Repeated calls keep their own data arguments.
-Calls with unsupported boundaries, and operations whose source cannot be
-followed, retain the conservative read described below.
+Positional, single-output `@kernel` calls are followed through their graphs.
+A `basis_product(x, z)` body returning `PHI * z` yields a `matrix` term for
+`z`, including nested kernels whose data-only basis uses plates or tuple
+outputs. Read tables compute inner data from each call's arguments rather
+than storing example values. Parameter-dependent coefficient scales keep the
+matrix with `"weight": "none"` and appear in `"weight_reads"`.
+Unsupported boundaries and unfollowed source retain the conservative reads below.
 
 These read as `everything` for an array, and as a `shared` read without
 `"rows"` for a scalar:

@@ -72,8 +72,9 @@ value) has no family (`None`) and that role alone.
 `structure_values(u, **prepared)` (with `cells`, `(q, chart, **prepared)`)
 returns the role values at a point under `statements`, and the linear named
 values under `values`. The read-out follows broadcast arithmetic, gathers by a
-data index, sums, products with a data matrix and elementwise functions (which
-keep the index and drop the weight).
+data index (one index, or one per axis of a declared matrix, as in `b[g, 2]`),
+sums, products with a data matrix and elementwise functions (which keep the
+index and drop the weight).
 
 `plate_layout = :groups` lets the Python caller group a plate's prepared
 ragged rows by length. In a module with eligible plates, pass
