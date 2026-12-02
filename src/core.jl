@@ -227,6 +227,9 @@ self-derive the DESTINATION contract (a port-call with one owned buffer + one ow
 `_KernelSplit`, `_KernelReduction`); `mod` the module the source's names resolve in
 (`nothing` for an operation built without one). A prepared kernel's callables table holds
 `f`, never this wrapper: the record is executable state, the wrapper is provenance.
+`source` retains a recipe's source when composition embeds its operation inside
+another source body. Translators recover that body's embedded originals from it;
+execution copies discard it along with the other build provenance.
 `IG` holds the captured source's throw-stripped twin, selected only by an
 explicit `on_error = :ignore` preparation; older internal fixtures use `nothing`.
 `CI` retains the callable and lowering mode of an exact positional call through
@@ -242,6 +245,7 @@ struct _KernelSourceOp{F,IG,CI}
     ignored_throws::IG
     call_identity::CI
     mod::Any
+    source::Any
 end
 
 # Every authored recipe creates source operations of new concrete types, and
@@ -252,10 +256,10 @@ Base.@nospecializeinfer function _KernelSourceOp(
         @nospecialize(token::Val), @nospecialize(form::Val),
         @nospecialize(f),
         @nospecialize(ignored_throws = nothing), @nospecialize(call_identity = nothing),
-        @nospecialize(mod = nothing))
+        @nospecialize(mod = nothing), @nospecialize(source = _NO_KERNEL_SOURCE))
     T = _KernelSourceOp{typeof(f), typeof(ignored_throws), typeof(call_identity)}
     _kernel_new_instance(T, (_val_parameter(token)::Symbol, _val_parameter(form)::Symbol,
-                             f, ignored_throws, call_identity, mod))::_KernelSourceOp
+                             f, ignored_throws, call_identity, mod, source))::_KernelSourceOp
 end
 
 Base.@nospecializeinfer _val_parameter(@nospecialize(value::Val)) =
@@ -509,7 +513,8 @@ function Base.deepcopy_internal(op::_KernelSourceOp, stackdict::IdDict)
                            Base.deepcopy_internal(getfield(op, :f), stackdict),
                            Base.deepcopy_internal(getfield(op, :ignored_throws), stackdict),
                            Base.deepcopy_internal(getfield(op, :call_identity), stackdict),
-                           getfield(op, :mod))
+                           getfield(op, :mod),
+                           _deepcopy_code(getfield(op, :source), stackdict))
     stackdict[op] = copy
 end
 

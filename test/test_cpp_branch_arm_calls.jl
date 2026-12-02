@@ -69,12 +69,31 @@ end
     result = 2 * looped_law(a, b, n)
 end
 # The looping kernel called inside another loop: its block is embedded as one
-# operation, and its generated body is all the emitter has of it.
+# operation, whose provenance must keep its own embedded children's source.
 @kernel nested_looped_law(a::Float64, b::Float64, n::Int64) = begin
     result = begin
         total = 0.0
         for k in 1:n
             total += looped_law(a, b, k)
+        end
+        total
+    end
+end
+
+@kernel deeply_nested_law(a::Float64, b::Float64, n::Int64) = begin
+    result = begin
+        total = 0.0
+        for k in 1:n
+            total += nested_looped_law(a, b, k)
+        end
+        total
+    end
+end
+@kernel nested_guarded_law(a::Float64, b::Float64, n::Int64) = begin
+    result = begin
+        total = 0.0
+        for k in 1:n
+            total += guarded_looped_law(a, b, k)
         end
         total
     end
@@ -167,7 +186,10 @@ end
         @test_skip "a C++17 compiler is needed for numerical ABI checks"
     else
         specs = ((looped_law, :looped_law), (guarded_looped_law, :guarded_looped_law),
-                 (called_looped_law, :called_looped_law))
+                 (called_looped_law, :called_looped_law),
+                 (nested_looped_law, :nested_looped_law),
+                 (deeply_nested_law, :deeply_nested_law),
+                 (nested_guarded_law, :nested_guarded_law))
         native = Dict(name => prepare(spec; want = :result) for (spec, name) in specs)
         for runtime in (:exceptions, :portable)
             source = join(cpp_source(spec; want = :result, name, runtime) for (spec, name) in specs)
@@ -187,7 +209,7 @@ end
                         # prepared child. For n > a the guarded kernel reaches
                         # t >= a: a status of 0 there shows the arm with
                         # log(a - t) did not run.
-                        for a in (0.5, 2.5, 4.0), b in (0.0, 0.4, 3.0), n in (0, 1, 6)
+                        for a in (0.5, 2.5, 4.0), b in (0.0, 0.4, 3.0), n in (0, 1, 6, 16)
                             status, value = call(fn, a, b, n)
                             @test status == 0
                             @test value === native[name](a, b, n)
@@ -201,15 +223,23 @@ end
     end
 end
 
-# An embedded block's generated body keeps only an execution copy of the law's
-# prepared child, without a plan. The emitter used to lower such a copy as a
-# call with no value, which surfaced as a type mismatch between the arms; it
-# now names what is missing.
-@testset "C++ emission names an embedded prepared kernel without a plan" begin
-    @test prepare(nested_looped_law; want = :result)(2.5, 0.4, 3) isa Float64
+# Source metadata must survive a copied plan, while native compilation still
+# shares execution copies rather than carrying these build-specific plans.
+@testset "nested source provenance survives copying and keeps runtime loops" begin
+    p = plan(deeply_nested_law; want = :result)
+    kernel = prepare(p)
+    copied = deepcopy(kernel)
+    @test copied(2.5, 0.4, 3) === kernel(2.5, 0.4, 3)
+    @test typeof(copied.f) === typeof(kernel.f)
     for runtime in (:exceptions, :portable)
-        @test_throws "is an execution copy whose plan was discarded" cpp_source(
-            nested_looped_law; want = :result, name = :nested_looped_law, runtime)
+        source = cpp_source(p; name = :deeply_nested_law, runtime)
+        @test cpp_source(copied.plan; name = :deeply_nested_law, runtime) == source
+        # One emitted body runs all lengths; no exemplar supplies a trip count.
+        @test count("for (", source) >= 3
+        for n in (0, 1, 16)
+            @test isfinite(kernel(2.5, 0.4, n))
+            @test cpp_source(p; name = :deeply_nested_law, runtime) == source
+        end
     end
 end
 

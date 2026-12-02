@@ -585,6 +585,14 @@ function _cpp_call(ctx, f, args)
             push!(names, name)
         end
         return _CppValue("($(names[1]) ? $(names[2]) : $(names[3]))", left.T)
+    elseif f in (floor, ceil) && length(args) == 2
+        T, value = args
+        T isa Type && T <: Integer || _cpp_error(ctx,
+            "typed rounding with result type ", T, " is not translated yet")
+        # Round before converting, keeping the existing range and nonfinite
+        # checks. Integer inputs retain their precision through the unary form.
+        rounded = _cpp_call(ctx, f, Any[value])
+        return _cpp_call(ctx, T, Any[rounded])
     elseif f in (exp, log, log1p, expm1, sqrt, sin, cos, tan, tanh, abs, floor, ceil, isfinite, isnan, isinf)
         value = _cpp_value(ctx, only(args))
         name = string(nameof(f))
@@ -692,7 +700,7 @@ function _cpp_call(ctx, f, args)
     elseif f isa _KernelSource
         return _cpp_source_call(ctx, f, args)
     elseif f isa _KernelSourceOp
-        return _cpp_call(ctx, f.f, args)
+        return _cpp_source_operation(ctx, f, args, f.source)
     elseif f isa Union{_KernelSplit,_KernelReduction}
         return _cpp_call(ctx, f.call, args)
     elseif f isa _KernelBranch
@@ -885,9 +893,13 @@ end
 # copy replaced by its object (`_embedded_originals`). The lowered code is
 # otherwise the generated body's, as before.
 function _cpp_source_recipe(ctx, recipe::Recipe, op::_KernelSourceOp, args)
+    _cpp_source_operation(ctx, op, args, recipe.source)
+end
+
+function _cpp_source_operation(ctx, op::_KernelSourceOp, args, source)
     f = op.f isa Union{_KernelSplit,_KernelReduction} ? op.f.call : op.f
-    f isa _KernelSource && _has_source(recipe) || return _cpp_call(ctx, op.f, args)
-    _cpp_source_call(ctx, f, args, recipe.source)
+    f isa _KernelSource || return _cpp_call(ctx, op.f, args)
+    _cpp_source_call(ctx, f, args, source)
 end
 
 # A prepared kernel called as a value is lowered from its plan. An execution
