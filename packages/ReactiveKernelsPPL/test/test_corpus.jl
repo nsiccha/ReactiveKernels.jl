@@ -62,10 +62,10 @@ function _canon(io::IO, x, depth::Int = 0, names = nothing)
     if x === nothing || x === missing
         print(io, repr(x))
     elseif x isa Symbol && names !== nothing && _corpus_private_selected(x, names) !== nothing
-        prefix, binder = _corpus_private_selected(x, names)
+        prefix, binder, suffix = _corpus_private_selected(x, names)
         index = get!(names.selected, binder, length(names.selected) + 1)
         print(io, isempty(prefix) ? "private_selected(" :
-            prefix == "_ppl_pi_" ? "private_selected_index(" : "private_selected_value(", index, ")")
+            prefix == "_ppl_pi_" ? "private_selected_index(" : "private_selected_value(", index, ")", suffix)
     elseif x isa Union{Bool, Symbol, Number, Char, String}
         print(io, repr(x))
     elseif x isa LineNumberNode
@@ -166,7 +166,7 @@ function _canon(io::IO, x, depth::Int = 0, names = nothing)
     end
 end
 
-# Only private selected-plate binders are alpha-equivalent. Authored symbols,
+# Private selected-plate binders and their term labels are alpha-equivalent. Authored symbols,
 # including quoted names with the same spelling, remain literal; numeric types
 # and every other plan field keep the generic serializer's representation.
 function _corpus_authored_names!(names, x)
@@ -182,11 +182,12 @@ end
 
 function _corpus_private_selected(x::Symbol, names)
     x in names.authored && return nothing
-    match_name = match(r"^(_ppl_pi_|_ppl_pv_)?(##_rkppl_selected#\d+)$", String(x))
+    match_name = match(r"^(_ppl_pi_|_ppl_pv_)?(##_rkppl_selected#\d+)(_lat|_off)?$", String(x))
     match_name === nothing && return nothing
     binder = Symbol(match_name.captures[2])
     binder in names.authored && return nothing
-    return something(match_name.captures[1], ""), binder
+    return something(match_name.captures[1], ""), binder,
+        something(match_name.captures[3], "")
 end
 
 function _corpus_canon(io::IO, plan, ast)
@@ -317,6 +318,20 @@ end
         Symbol("_ppl_pi_##_rkppl_selected#21"))
     @test sprint(_corpus_canon, indexed, ast) ==
         "Expr(:tuple private_selected(1) private_selected_index(1))"
+    # Term labels retain the binder's identity and the kind of term. Only
+    # private names normalize: an authored binder or label stays literal.
+    labels = Expr(:tuple, Symbol("##_rkppl_selected#21"),
+        Symbol("##_rkppl_selected#21_lat"), Symbol("##_rkppl_selected#21_off"))
+    later_labels = Expr(:tuple, Symbol("##_rkppl_selected#101"),
+        Symbol("##_rkppl_selected#101_lat"), Symbol("##_rkppl_selected#101_off"))
+    @test sprint(_corpus_canon, labels, ast) == sprint(_corpus_canon, later_labels, ast)
+    @test sprint(_corpus_canon, labels, ast) ==
+        "Expr(:tuple private_selected(1) private_selected(1)_lat private_selected(1)_off)"
+    @test sprint(_corpus_canon, labels.args[2], ast) !=
+        sprint(_corpus_canon, labels.args[3], ast)
+    @test sprint(_corpus_canon, Symbol(authored, "_lat"), ast) == repr(Symbol(authored, "_lat"))
+    @test sprint(_corpus_canon, labels.args[2], QuoteNode(labels.args[2])) ==
+        repr(labels.args[2])
     @test sprint(_corpus_canon, 1, ast) != sprint(_corpus_canon, 1.0, ast)
     @test sprint(_corpus_canon, Symbol("user21"), ast) !=
         sprint(_corpus_canon, Symbol("user101"), ast)
