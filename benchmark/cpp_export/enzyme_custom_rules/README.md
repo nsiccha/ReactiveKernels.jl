@@ -5,7 +5,7 @@ function and registers its augmented forward and reverse passes with static
 Enzyme (`src/cpp_rules.jl`). This folder records the static-Enzyme ABI
 findings behind that design and the adapter's measured cost.
 
-All results used clang++-21, opt-21 and static libEnzyme `6290f193` for LLVM 21
+The historical results below used clang++-21, opt-21 and static libEnzyme `6290f193` for LLVM 21
 (`LLVMEnzyme-21.so`, sha256
 `2a4a40ec604f6915e372b75ba57f66e93debb215c0c7ede74b997b1ada60d05b`).
 `run.sh <case.cpp> <LLVMEnzyme-21.so>` builds and runs one reproducer.
@@ -30,9 +30,10 @@ All results used clang++-21, opt-21 and static libEnzyme `6290f193` for LLVM 21
   split mode, with a constant argument, aborts
   (`AdjointGenerator.h` `argsInverted[i] == DUP_NONEED`; `arr_status.cpp`;
   without the registration, `arr_status_noreg.cpp` differentiates correctly).
-  RK's portable export, which returns a status and writes its result through a
-  pointer, has this shape, so `test/test_cpp_rule_adapters.jl` marks its
-  static-Enzyme gradient `@test_broken`.
+  RK's portable export has this shape. This failure was repaired in libEnzyme
+  `1150858c`; the current adapter test checks the portable gradient normally.
+  The gamma acceptance record in `../gamma_rule_acceptance/record.txt` uses
+  `640ddd66`, which includes that repair, and covers scalar rules as well.
 
 ## Cost against ordinary static Enzyme
 
