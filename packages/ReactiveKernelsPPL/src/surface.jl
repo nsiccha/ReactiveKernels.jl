@@ -3505,7 +3505,8 @@ function _base_number(name::Symbol, mod::Module, model_names::AbstractSet)
 end
 
 # `ex` with each Base number's name (and a signed one, `-Inf`) replaced by
-# its literal, and nothing else changed: keyword names stay names.
+# its literal, and nothing else changed: keyword names stay names, and an
+# expression naming no such number is returned itself.
 function _base_number_literals(ex, mod::Module, model_names::AbstractSet)
     if ex isa Symbol
         number = _base_number(ex, mod, model_names)
@@ -3517,13 +3518,17 @@ function _base_number_literals(ex, mod::Module, model_names::AbstractSet)
         number = _base_number(ex.args[2], mod, model_names)
         number === nothing || return ex.args[1] === :- ? -number : number
     end
-    ex.head === :kw && length(ex.args) == 2 && return Expr(:kw, ex.args[1],
-        _base_number_literals(ex.args[2], mod, model_names))
-    # A call's head is a function, never a number.
-    from = ex.head === :call ? 2 : 1
-    return Expr(ex.head, ex.args[1:from-1]...,
-        Any[_base_number_literals(a, mod, model_names)
-            for a in ex.args[from:end]]...)
+    # A call's head is a function, never a number, and a keyword's name stays
+    # a name: the shorthand `f(x; pi)` is Julia's `f(x; pi = pi)`.
+    function literal(k, a)
+        k == 1 && ex.head in (:call, :kw) && return a
+        ex.head === :parameters && a isa Symbol || return _base_number_literals(a, mod, model_names)
+        number = _base_number(a, mod, model_names)
+        return number === nothing ? a : Expr(:kw, a, number)
+    end
+    args = Any[literal(k, a) for (k, a) in enumerate(ex.args)]
+    all(k -> args[k] === ex.args[k], eachindex(args)) && return ex
+    return Expr(ex.head, args...)
 end
 
 # A free value name that no model name spells (data, definitions,
@@ -5031,6 +5036,12 @@ function _expand_plates(args, data::Set{Symbol};
             if length(arg.args) >= 2 && arg.args[2] isa LineNumberNode
                 pl = arg.args[2].line
             end
+            # Base's named numbers are numbers in a cell, as at model level
+            # (`_base_number_literals`): `Inf` as a cell prior's bound reads
+            # like `0.5`, before the constructor check takes a name for a
+            # value to compute and check in every cell. The program's value
+            # names shadow them.
+            arg = _base_number_literals(arg, mod, value_names)
             arg = _check_cell_distributions(arg)
             arg = _scope_sized_cell_latents(arg, taken, plate_data)
             joint, arg, geometries, jointpriors, jointsums = _expand_cell_joint_latents(

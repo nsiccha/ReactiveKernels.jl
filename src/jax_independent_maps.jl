@@ -261,8 +261,10 @@ function _jax_signed_map(ctx, i, body, lo, hi)
     saved = copy(ctx.locals)
     functions = Pair{String,Vector{String}}[]
     before = _JAX_EFFECTS[]
+    effects_mark = _jax_effects_mark()
+    facts = length(_JAX_FACTS)
     try
-        for arm in arms
+        for (j, arm) in enumerate(arms)
             f = _jax_fresh(ctx, :mapped_arm)
             inner = _JaxScope(outer)
             inner.indent = outer.indent + 2
@@ -270,6 +272,10 @@ function _jax_signed_map(ctx, i, body, lo, hi)
             ctx.scope = inner
             ctx.locals = copy(saved)
             ctx.locals[entry] = _PyVal(item, eltype(source.T))
+            # Each arm maps only the entries of its sign (`_rk_sign_groups`),
+            # so a check its sign implies cannot fail (`sqrt(-x)` for `x < 0`).
+            resize!(_JAX_FACTS, facts)
+            push!(_JAX_FACTS, (inner, item * (j == 1 ? " > 0" : " < 0")))
             _jax_statements(ctx, prefix; value=false)
             # The default arm leaves the old slot intact. Dropping its
             # unused prefix is safe only for total scalar arithmetic.
@@ -287,7 +293,8 @@ function _jax_signed_map(ctx, i, body, lo, hi)
     finally
         ctx.scope = outer
         ctx.locals = saved
-        _JAX_EFFECTS[] = before
+        _jax_restore_effects!(effects_mark)
+        resize!(_JAX_FACTS, facts)
     end
     schedule = _jax_prepared_bound!(ctx, :sign_groups, key)
     result = _jax_fresh(ctx, :mapped)

@@ -16,7 +16,7 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
-## 0.1.302
+## 0.1.307
 
 A binding without the observed array (a design binding for prediction, or a
 fit rebound without `y`) works when the observation loop runs over an
@@ -29,8 +29,6 @@ bounds are source literals or data: `predictive_targets(...).y.dims ==
 (N,)`, and predictive draws equal those of the fitted binding at the same
 seed and parameters. One program still serves the fitted and the absent
 binding.
-
-## 0.1.301
 
 Three repairs to behaviour since 0.1.291 (`7d0f69c2d`, `919894f09`), each restoring what the
 tests and `rkppl-use` describe:
@@ -55,6 +53,107 @@ tests and `rkppl-use` describe:
   `BoundsError`. Binding now refuses it ("… holds indices outside 1:2"), naming the
   latent. Entries no cell selects are still not read. Cells chosen by sampled values keep
   Julia's bounds check at evaluation.
+
+## 0.1.306
+
+`jax_source(built, plan; structure = true)` adds the model's structure
+read-out to the module, for any bound model, hand-written or BRM-emitted. The
+constant `STRUCTURE` lists each observed statement with its family, link and
+roles (`location`, `scale`, `trials`, ...), what feeds each role (a parameter,
+data, a constant or a computed value with the parameters it reads and is
+linear in), and for each parameter array the form of each read term; and each
+named value that is linear in some parameter. `observation_reads(prepared)`
+returns which elements each observation reads, as `index` (an element per
+observation with its weight), `shared` (every element, with rank-one weights:
+a scalar parameter, a sum over an array), `matrix` (a data matrix) or
+`everything` (not followed); a weight that is not data is `None`. The tables
+are data-only definitions of the program, so `prepare_data` computes them from
+the data and one module serves every data set. `structure_values(u,
+**prepared)` (with `cells`, `(q, chart, **prepared)`) returns the role values
+and the linear named values at a point. Without `structure` the module is
+unchanged. Guide: "JAX structure read-out".
+
+Cells of `adaptive_centering_problem` and `jax_source(…; cells)` now accept a
+latent whose support transform acts on each coordinate alone (positive or
+bounded, besides identity). The map acts on its packed coordinates, so its
+location and log-scale are on that scale: for `level .~ LogNormal.(mu, sd)`,
+`mu` and `log(sd)`. A transform that mixes coordinates (simplex, ordered,
+Cholesky factors) is still refused, with a message saying so.
+
+## 0.1.305
+
+`prepare_partition` and `prepare_partition_sampler` evaluate a partition
+whose cells fill a component buffer, such as a whole-event `LogDensity`
+mixture whose components are built per event. Every value call and gradient
+used to throw `ArgumentError: this kernel was prepared from exemplar
+argument types (Vector{Float64}, Int64, Nothing) and was called with
+(Vector{Float64}, Int64, Float64)`: ReactiveKernels returned the partition's
+value as its plan. The floor is ReactiveKernels 0.1.477.
+
+## 0.1.304
+
+A density-factor query (`prepare_query` or `prepare_query_ad` of a
+`select_factors` selection) of a model with an elementwise two-axis array prior,
+such as the group block `z[levels(g), 1:K] .~ Normal.(0, 1)` that BRM emits,
+no longer throws `ArgumentError: plate_partition: a partition runs over a
+one-dimensional plate domain; this plate's domain has 2 dimensions`. Since
+0.1.291 such a prior's densities keep the array's axes, and the catalogue's
+plate of those events had the array's two-dimensional domain. Every selection
+reads each plate site of its catalogue, so every query of the model failed,
+whichever events it selected (BRM's learned SVI centring of a model with an
+authored vector the units own). The events' plate now runs over their linear
+(column-major) positions, as their entries are numbered, and reads each
+density there. Event identities and the sampler's program are unchanged.
+
+A query computes such a site's densities a whole first-axis row at a time, so
+a selection reads the rows its events lie in, and `factor_support` covers
+those rows. A selection of whole rows, as a BRM unit owns its level's row of a
+group block, is supported by exactly its own coordinates; one element of a
+row is supported by the whole row, where RKPPL 0.1.281, which flattened the
+array, gave the element alone. Its value and gradient are the element's own.
+
+## 0.1.303
+
+A `truncated` or `restricted` bound of a draw in a `@scan` lowers again when it
+is written as a name or as `Inf`. Since 0.1.291, `@scan` checks every argument
+of a draw's constructor as a number where the graph computes it, and the layout
+read that check in place of the bound:
+
+- in a `@plate` cell's `@scan`, a bound named by data or by a parameter
+  (`innovation ~ restricted(Normal(0.2 * h[t - 1], s), lo, hi)`,
+  `h[2] ~ restricted(Flat(), 0, ub)`) or a literal `Inf` was refused at
+  lowering: `truncation bounds must be literals (a finite Real or ±Inf)`;
+- in a model-level `@scan`, a literal infinite bound
+  (`e ~ truncated(Normal(0, sd), lo, Inf)`) failed in generation with
+  `unknown captured value Inf`, and adjacent seeds with the same named bounds
+  took one layout block each instead of sharing one.
+
+The layout reads each bound as written. The draw's density still checks it, so
+a bound that is not a number is refused where the graph computes it, as Julia's
+undotted constructor refuses it.
+
+## 0.1.302
+
+Data-only definitions retain their producers in the built model graph after
+binding. For example, a model with `groups = vcat(g1, g2)` now supports
+`prepare(built.spec; have = (:g1, :g2), want = :groups)` directly, including
+cuts through dependent definitions. These cuts accept changed inputs without
+rebinding the model and can partially evaluate definitions with `bound=`.
+Ordinary bound model queries continue to use their cached values.
+
+## 0.1.301
+
+A `@plate` cell reads Base's named numbers as the numbers they name, as the
+model level does: `w[i] ~ restricted(Normal(0, s[i]), 0.0, Inf)` leaves the
+upper side open, exactly as the Float64 `Inf` does, inline or in a submodel
+called per cell. Before, the name `Inf` as a cell prior's bound became a
+value computed in every cell, which the layout took for a finite upper bound,
+so the parameter took a bounded transform and the density was NaN. Julia
+prints the number `Inf` as `Inf`, so a program printed as text and parsed
+back now evaluates as the original. A keyword shorthand naming one in a
+cell, `f(x[i]; pi)`, passes the number, as Julia's `f(x[i]; pi = pi)` does. A
+model name or a model-module binding of the same spelling still shadows the
+number.
 
 ## 0.1.300
 

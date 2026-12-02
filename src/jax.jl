@@ -449,6 +449,11 @@ struct _JaxScanRowRead
     guard::String
     fallback::String
     checked_fallback::Bool
+    # What the read's own bounds check holds for at its program point, masked
+    # by the data guards in force there, for a step whose other checks keep
+    # a hoisted row's check in place (`_jax_scan_row_inputs!`); `nothing`
+    # where no check can be emitted there.
+    step_held::Union{Nothing,String}
 end
 
 # `stacked` names, for each uniform record table a step reads one row of, the
@@ -724,6 +729,7 @@ function _jax_bind!(ctx::_JaxContext, hint, v::_PyVal)
     (_jax_translation_only(v) || occursin(r"^[A-Za-z_][A-Za-z0-9_]*$", v.code)) && return v
     name = _jax_fresh(ctx, hint)
     _jax_emit!(ctx, name * " = " * v.code)
+    _jax_bound_alias!(ctx, name, v)
     _PyVal(name, v.T, v.static, v.extent, v.limit, v.padded, v.origin, v.field_extents)
 end
 
@@ -1182,6 +1188,7 @@ function _jax_destructure!(ctx::_JaxContext, lhs, v::_PyVal)
         _jax_rebinding!(ctx, lhs)
         name = _jax_fresh(ctx, lhs)
         _jax_emit!(ctx, name * " = " * v.code)
+        _jax_bound_alias!(ctx, name, v)
         ctx.locals[lhs] = _PyVal(name, v.T, v.static, v.extent, v.limit, v.padded, v.origin, v.field_extents)
         return
     end
@@ -3807,7 +3814,9 @@ function _jax_call_positional(ctx::_JaxContext, ::typeof(_runtime_check), args::
     ctx.host === nothing || return _host_check(ctx, valid, message)
     if valid.static
         error_arm = () -> _jax_call(ctx, throw, [_PyVal(message, ErrorException)])
+        effects = _JAX_EFFECTS[]
         _jax_conditional(ctx, valid, () -> _PyVal("None", Nothing), error_arm)
+        _JAX_STATIC_EFFECTS[] += _JAX_EFFECTS[] - effects
         return _PyVal("None", Nothing, true)
     end
     _jax_masked_check(ctx, valid, message)
@@ -4086,6 +4095,14 @@ end
 # The call `_jax_masked_check` emits, as an expression.
 function _jax_masked_check_expr(ctx::_JaxContext, valid::Union{Nothing,_PyVal}, message::AbstractString;
                                 reject::Bool = false)
+    held = _jax_check_held(ctx, valid)
+    name = reject ? _jax_helper!(ctx, "_rk_reject", _JAX_REJECT) :
+        _jax_helper!(ctx, "_rk_check", _JAX_CHECK)
+    name * "(" * held * ", " * message * ")"
+end
+# The condition such a check holds for: `valid` (`nothing`, a throw: never)
+# where the code runs, or wherever a data guard it runs under is false.
+function _jax_check_held(ctx::_JaxContext, valid::Union{Nothing,_PyVal})
     guards = String[]
     for (scope, guard) in _JAX_GUARDS
         _jax_scope_within(ctx.scope, scope) || _jax_error(
@@ -4096,7 +4113,7 @@ function _jax_masked_check_expr(ctx::_JaxContext, valid::Union{Nothing,_PyVal}, 
     end
     taken = isempty(guards) ? nothing :
         foldl((a, b) -> "jnp.logical_and(" * a * ", " * b * ")", guards)
-    held = if valid === nothing
+    if valid === nothing
         # Every traced condition records its guard, so a throw has one.
         taken === nothing && _jax_error("a throw that depends on data has no JAX translation",
                                         _jax_where(ctx))
@@ -4104,9 +4121,6 @@ function _jax_masked_check_expr(ctx::_JaxContext, valid::Union{Nothing,_PyVal}, 
     else
         taken === nothing ? valid.code : "jnp.logical_or(" * valid.code * ", " * _jax_not(taken) * ")"
     end
-    name = reject ? _jax_helper!(ctx, "_rk_reject", _JAX_REJECT) :
-        _jax_helper!(ctx, "_rk_check", _JAX_CHECK)
-    name * "(" * held * ", " * message * ")"
 end
 # `jnp.logical_not` of `code`, cancelling a negation `code` already is (the
 # mask of an `else` arm, whose guard is the negated condition).
@@ -4131,6 +4145,17 @@ end
 
 # Runtime checks emitted so far: a branch whose arms emit one is kept.
 const _JAX_EFFECTS = Ref(0)
+# Those of them a condition decided while JAX traces guards, such as an
+# array arithmetic shape check (`_runtime_check` of a static condition): the
+# traced program holds one only where that condition fails.
+const _JAX_STATIC_EFFECTS = Ref(0)
+# A mark of the checks emitted so far, to restore when emitted code is
+# discarded (`_jax_restore_effects!`).
+_jax_effects_mark() = (_JAX_EFFECTS[], _JAX_STATIC_EFFECTS[])
+function _jax_restore_effects!(mark)
+    _JAX_EFFECTS[], _JAX_STATIC_EFFECTS[] = mark
+    nothing
+end
 
 # The data-dependent conditions the code being emitted runs under, each with
 # the scope whose code may read it (a runtime check is masked by them).
@@ -4145,6 +4170,66 @@ function _jax_with_guard(f, scope::_JaxScope, guard::AbstractString)
 end
 _jax_scope_within(s::_JaxScope, ancestor::_JaxScope) =
     s === ancestor || (s.parent !== nothing && _jax_scope_within(s.parent, ancestor))
+# Conditions that hold on every lane where the code being emitted runs, beside
+# its data guards, with the scope whose code may read each: an independent
+# map's sign group holds the sign its branch tested (`_jax_signed_map`).
+# Unlike a guard, a fact masks no check; it only proves one cannot fail.
+const _JAX_FACTS = Tuple{_JaxScope,String}[]
+
+# Whether the real scalar `code` is not negative (`!(code < 0)`, so NaN too)
+# wherever the code being emitted runs, because a data guard or fact in force
+# there says so: `x > 0` for `x`, `x < 0` for `-x`. A name is bound once in a
+# scope and its nested ones (`_jax_identifier`, closures without parameters),
+# so equal code text there is the same value.
+function _jax_guarded_nonnegative(ctx::_JaxContext, code::AbstractString)
+    target = _jax_py_expr(code)
+    target === nothing && return false
+    for (scope, condition) in Iterators.flatten((_JAX_GUARDS, _JAX_FACTS))
+        _jax_scope_within(ctx.scope, scope) &&
+            _jax_implies_nonnegative(_jax_py_expr(condition), target) && return true
+    end
+    false
+end
+# Python code of a comparison, call or arithmetic expression, parsed as the
+# Julia expression it also spells, or `nothing` for other code.
+function _jax_py_expr(code::AbstractString)
+    ex = Meta.parse(code; raise = false)
+    Meta.isexpr(ex, (:error, :incomplete)) ? nothing : ex
+end
+# Whether `condition` (a parsed Python condition) holding implies that the
+# parsed real value `target` is not negative.
+function _jax_implies_nonnegative(condition, target)
+    Meta.isexpr(condition, :call) || return false
+    f, args = condition.args[1], condition.args[2:end]
+    (f == :(jnp.logical_and) || f === :&) &&
+        return any(c -> _jax_implies_nonnegative(c, target), args)
+    if f == :(jnp.logical_not) && length(args) == 1
+        # `not (a < c)` is `a >= c` or a NaN, which is not negative either.
+        inner = only(args)
+        Meta.isexpr(inner, :call, 3) || return false
+        op = get(_JAX_NEGATED_COMPARISON, inner.args[1], nothing)
+        op === nothing && return false
+        return _jax_bound_nonnegative(op, inner.args[2], inner.args[3], target)
+    end
+    f isa Symbol && length(args) == 2 || return false
+    _jax_bound_nonnegative(f, args[1], args[2], target)
+end
+const _JAX_NEGATED_COMPARISON = Dict{Any,Symbol}(:< => :>=, :<= => :>, :> => :<=, :>= => :<)
+const _JAX_MIRRORED_COMPARISON = Dict{Symbol,Symbol}(:< => :>, :<= => :>=, :> => :<, :>= => :<=)
+# `a op b` holding, for a comparison `op` with one side a literal: a lower
+# bound of at least zero proves `a`, an upper bound of at most zero proves `-a`.
+function _jax_bound_nonnegative(op::Symbol, a, b, target)
+    haskey(_JAX_MIRRORED_COMPARISON, op) || return false
+    c = _jax_constant_real(b)
+    if c === nothing
+        c = _jax_constant_real(a)
+        c === nothing && return false
+        op, a = _JAX_MIRRORED_COMPARISON[op], b
+    end
+    op in (:>, :>=) && c >= 0 && return target == a
+    op in (:<, :<=) && c <= 0 && return target == Expr(:call, :-, a)
+    false
+end
 # An exception value: its message, for `throw` and `_runtime_check`: the first
 # string argument (`DomainError(x, "message")` reads its second), else a first
 # argument known while tracing, else none, which names the type. A traced
@@ -4433,7 +4518,9 @@ _jax_is_indexing(f) = f === getindex || f === view || f === Base.maybeview
 
 _jax_call(ctx::_JaxContext, f, args::Vector{_PyVal}) = _jax_call(ctx, f, args, Pair{Symbol,_PyVal}[])
 
-function _jax_call(ctx::_JaxContext, f, args::Vector{_PyVal}, kw)
+_jax_call(ctx::_JaxContext, f, args::Vector{_PyVal}, kw) =
+    _jax_note_nonnegative!(ctx, f, args, _jax_call_unnoted(ctx, f, args, kw))
+function _jax_call_unnoted(ctx::_JaxContext, f, args::Vector{_PyVal}, kw)
     if any(_jax_qr_object, args)
         if isempty(kw) && f === Matrix && length(args) == 1 && only(args).T <: _JaxImplicitQ
             q = only(args)
@@ -5016,6 +5103,56 @@ function _jax_constant_real(ex)
     length(terms) == 2 && op in (:+, :-, :*, :/) || return nothing
     op === :+ ? +(terms...) : op === :- ? -(terms...) : op === :* ? *(terms...) : /(terms...)
 end
+# Results known not to be negative (or NaN) wherever they are defined, by
+# their Python code and the scopes that computed them, so that a square root
+# of one emits no domain check: even literal powers, `abs2` and `abs` of
+# floating-point values, `exp` and `sqrt`, sums, products and `max` of such
+# results or nonnegative literals (`ks' .^ 2 .+ s .^ 2`), and their quotients
+# by a positive literal. A
+# floating-point base keeps a square from overflowing to a negative integer,
+# as `k^2` of a large `Int` does in Julia too. A name is bound once in a scope
+# and the scopes nested in it, and never reused there, so equal code in a
+# scope within the recording one is the same value.
+function _jax_note_nonnegative!(ctx::_JaxContext, f, args::Vector{_PyVal}, v)
+    v isa _PyVal && ctx.host === nothing && !v.static && !_jax_translation_only(v) &&
+        _jax_nonnegative_result(ctx, f, args) && _jax_record_nonnegative!(ctx, v.code)
+    v
+end
+# `name`, just bound to `v`'s value, is nonnegative where `v` is.
+_jax_bound_alias!(ctx::_JaxContext, name::AbstractString, v::_PyVal) =
+    (ctx.host === nothing && _jax_nonnegative(ctx, v) && _jax_record_nonnegative!(ctx, name); nothing)
+_jax_record_nonnegative!(ctx::_JaxContext, code::AbstractString) =
+    push!(get!(() -> _JaxScope[], ctx.mod.helper_names, (:nonnegative, String(code))), ctx.scope)
+function _jax_nonnegative(ctx::_JaxContext, x::_PyVal)
+    c = x.static ? _jax_constant_real(x.code) : nothing
+    c === nothing || return !(c < 0)
+    scopes = get(ctx.mod.helper_names, (:nonnegative, x.code), nothing)
+    scopes !== nothing && any(s -> _jax_scope_within(ctx.scope, s), scopes)
+end
+function _jax_nonnegative_result(ctx::_JaxContext, f, args::Vector{_PyVal})
+    floating(a) = (E = _jax_eltype(a.T); E isa Type && E <: AbstractFloat)
+    even(n) = n isa Integer && !(n isa Bool) && n >= 0 && iseven(n)
+    exponent(a) = a.T isa DataType && a.T <: Val ? only(a.T.parameters) : nothing
+    if f isa _JaxStableForm
+        f.helper === Base.literal_pow && length(f.fixed) == 3 && f.fixed[3] isa Val || return false
+        return length(args) == 1 && even(only(typeof(f.fixed[3]).parameters)) && floating(only(args))
+    end
+    f === Base.literal_pow && length(args) == 3 && return even(exponent(args[3])) && floating(args[2])
+    f in (abs, abs2) && length(args) == 1 && return floating(only(args))
+    if f in (exp, exp2, exp10, sqrt) && length(args) == 1
+        E = _jax_eltype(only(args).T)
+        return E isa Type && E <: Real
+    end
+    f === (*) && length(args) == 2 && args[1].code == args[2].code && floating(args[1]) && return true
+    # Integer terms are literals: a sum or product of results cannot overflow.
+    term(a) = _jax_nonnegative(ctx, a) && (floating(a) || a.static)
+    f in (+, *) && length(args) >= 2 && return all(term, args)
+    # A zero may be `-0.0` (`sqrt(-0.0)`), and dividing by it gives `-Inf`.
+    positive(a) = a.static && (c = _jax_constant_real(a.code); c !== nothing && c > 0)
+    f === (/) && length(args) == 2 && return term(args[1]) && positive(args[2])
+    f === max && length(args) >= 2 && return any(a -> _jax_nonnegative(ctx, a), args)
+    false
+end
 function _jax_real_sqrt(ctx::_JaxContext, x::_PyVal)
     # Julia rejects negative real inputs; NaN and signed zero are valid.
     # Padded broadcast storage contains no authored scalar invocations.
@@ -5027,7 +5164,11 @@ function _jax_real_sqrt(ctx::_JaxContext, x::_PyVal)
     # emitting, so no raise is emitted where none can happen: a shared helper
     # cannot mask one, and its callers under a data branch refuse its checks.
     literal = x.static && mask === nothing ? _jax_constant_real(x.code) : nothing
-    if literal === nothing || literal < 0
+    # So is an operand a condition it runs under bounds (`sqrt(x)` where
+    # `x > 0`, `sqrt(-x)` where `x < 0`): a check would never fail.
+    proven = ctx.host === nothing && !x.static &&
+        (_jax_nonnegative(ctx, x) || !_jax_is_array(x.T) && _jax_guarded_nonnegative(ctx, x.code))
+    if !proven && (literal === nothing || literal < 0)
         _jax_call(ctx, _runtime_check, [_PyVal(literal === nothing ? api * ".all(" * valid * ")" : "False",
                                                Bool, x.static),
             _PyVal(repr("DomainError: sqrt of a negative real value"), DomainError)])
@@ -6137,7 +6278,7 @@ nameof_or(g::_JaxStableForm) = nameof(g.helper)
 # functions (`stable_rewrites.jl`): every helper but a kernel of a
 # log-magnitude, whose declared form may branch, and the log-sum-exp of a
 # whole array.
-const _JaxElementwiseStableForm = Union{typeof(_rk_log_of),typeof(_rk_log1p_of),
+const _JaxElementwiseStableForm = Union{typeof(_rk_log_of),typeof(_rk_log_unit_of),typeof(_rk_log1p_of),
     typeof(_rk_log1p_neg_of),typeof(_rk_log_one_minus_of),typeof(_rk_one_minus_of),
     typeof(_rk_log_one_plus),typeof(_rk_log_one_plus_of),typeof(_rk_log_add_of),
     typeof(_rk_logit_of),typeof(_rk_log_odds_of),typeof(_rk_exp_log_of),
@@ -7458,7 +7599,9 @@ end
 
 # A dotted call `f.(args...)`: Julia broadcasting aligns leading dimensions.
 # Add trailing singleton axes in the body, where NumPy broadcasts the operands.
-function _jax_broadcast(ctx::_JaxContext, f, args::Vector{_PyVal})
+_jax_broadcast(ctx::_JaxContext, f, args::Vector{_PyVal}) =
+    _jax_note_nonnegative!(ctx, f, args, _jax_broadcast_unnoted(ctx, f, args))
+function _jax_broadcast_unnoted(ctx::_JaxContext, f, args::Vector{_PyVal})
     # Stable forms and literal powers broadcast their numeric operands;
     # functions and `Val`s keep their Julia dispatch role (`_JaxStableForm`).
     if f isa _JaxStableHelper || f === Base.literal_pow
@@ -7861,7 +8004,8 @@ end
 _jax_rule_function!(ctx, name, spec, ops, types; owner = name) =
     first(_jax_rule_function(ctx, name, spec, ops, types; owner))
 function _jax_rule_function(ctx, name, spec, ops, types; owner = name,
-                            layouts = nothing, pack = false, guarded = false)
+                            layouts = nothing, pack = false, guarded = false,
+                            entry_checks = guarded)
     scope = _JaxScope()
     params = [_jax_identifier(scope.used, Symbol(:x, i)) for i in eachindex(types)]
     guard = guarded ? _jax_identifier(scope.used, :active) : nothing
@@ -7872,9 +8016,10 @@ function _jax_rule_function(ctx, name, spec, ops, types; owner = name,
     function emit()
         arguments = layouts === nothing ? [_PyVal(p, T) for (p, T) in zip(params, types)] :
             [_jax_port_unpack(inner, p, T, layout) for (p, T, layout) in zip(params, types, layouts)]
-        # A guarded helper masks its own checks with its caller's activity;
-        # an unguarded one's callers check its arguments (`_jax_rule_call_checks!`).
-        _jax_rule_body(inner, spec, ops, arguments; entry_checks = guarded)
+        # A guarded helper masks its own checks with its caller's activity.
+        # A scalar rule's callers check its arguments (`_jax_rule_call_checks!`),
+        # guarded or not; a derivative rule's helpers check them themselves.
+        _jax_rule_body(inner, spec, ops, arguments; entry_checks)
     end
     result = guarded ? _jax_with_function_guard(emit, scope, guard) :
                        _jax_shared_function(emit, ctx, owner)
@@ -7891,50 +8036,120 @@ function _jax_scalar_rule(ctx::_JaxContext,
     (ctx.host !== nothing || all(a -> a.static, args)) &&
         return _jax_rule_primal(ctx, rule, Primal, args)
     types = Tuple(a.T for a in args)
-    key = (:scalar_rule, objectid(rule), types)
-    name = get(ctx.mod.helper_names, key, nothing)
-    if name === nothing
-        name = _jax_private_identifier(ctx.mod.used, Symbol("_rk_", Name))
-        ctx.mod.helper_names[key] = name
-        primal = _jax_rule_function!(ctx, name, Primal, rule.primal_ops, types)
-        push!(ctx.mod.helpers, "@jax.custom_jvp\n" * primal)
-
-        # Joint recipes often serve several activity masks. Emit their body
-        # once, with the union of its requested outputs; each mask selects
-        # only its own partials. No numerical algorithm lives in this adapter.
-        groups = Dict{Any,Vector{Int}}()
-        for mask in eachindex(Cuts)
-            signature, steps, _ = Cuts[mask]
-            push!(get!(() -> Int[], groups,
-                       (signature, steps, rule.cut_ops[mask])), mask)
-        end
-        calls = Dict{Int,Tuple{String,Vector{Symbol}}}()
-        for masks in sort!(collect(values(groups)); by = first)
-            mask = first(masks)
-            outputs = unique(Symbol[r for m in masks for r in Cuts[m][3]])
-            signature, steps, _ = Cuts[mask]
-            cutname = _jax_private_identifier(ctx.mod.used, Symbol(name, "_partials_", mask))
-            push!(ctx.mod.helpers, _jax_rule_function!(ctx, cutname,
-                (signature, steps, Tuple(outputs)), rule.cut_ops[mask], types; owner = name))
-            for m in masks
-                calls[m] = (cutname, outputs)
-            end
-        end
-        ctx.mod.helper_names[(:scalar_cuts, name)] = calls
-        _jax_scalar_jvp!(ctx, name, N, Cuts, calls)
-    end
+    masked = _jax_scalar_rule_masked(ctx, rule, types)
+    name = _jax_scalar_rule_helpers!(ctx, rule, types, masked)
     _jax_rule_call_checks!(ctx, (Primal, Cuts...), args)
-    _jax_shared_guard_check(ctx, name)
     value = _PyVal(name * "(" * _jax_args(args) * ")", _jax_return_type(rule, collect(types)))
-    shared = _jax_guarded_scalar(ctx, name, args, value, N, Cuts)
-    shared === nothing ? _jax_bind!(ctx, :value, value) : shared
+    shared = _jax_guarded_scalar(ctx, name, args, value, N, Cuts; masked)
+    shared === nothing || return shared
+    masked && (value = _PyVal(name * "(" * _jax_args([args; _PyVal(_jax_active_condition(ctx), Bool)]) * ")",
+                              value.T))
+    _jax_bind!(ctx, :value, value)
 end
 
-function _jax_scalar_jvp!(ctx, name, N, Cuts, calls; guarded = false)
+# A scalar rule's helpers are shared by its call sites and translated without
+# their branch guards. Where a call site runs under a data-dependent condition
+# and those helpers run a runtime check (a nested rule's, an authored
+# argument's, a domain check such as `sqrt`'s), the site calls a masked
+# variant instead: each helper takes the site's activity as a last argument,
+# `active`, and its checks hold where that is false, as a guarded authored
+# function's do (`_jax_function_guard!`). Native code checks only where the
+# call runs. Helpers without checks are shared by every site, guarded or not.
+function _jax_scalar_rule_masked(ctx, rule, types)
+    isempty(_JAX_GUARDS) && return false
+    name = get(ctx.mod.helper_names, (:scalar_rule, objectid(rule), types), nothing)
+    name === nothing || return get(ctx.mod.helper_names, (:shared_effects, name), 0) != 0
+    # Whether the helpers check is known once they are translated. Translate
+    # the masked variant into a copy of the module to find out, so a site
+    # whose rule checks nothing emits the shared helpers alone.
+    get!(ctx.mod.helper_names,
+         (:scalar_rule_checks, objectid(rule), types, ctx.traced_branches > 0)) do
+        _jax_scratch_effects(probe -> _jax_scalar_rule_helpers!(probe, rule, types, true), ctx) != 0
+    end
+end
+
+# The runtime checks `f(probe)` emits, where `probe` translates into a copy
+# of `ctx`'s module that is then discarded: what a translation would emit,
+# without emitting it.
+function _jax_scratch_effects(f, ctx::_JaxContext)
+    mod = ctx.mod
+    scratch = _JaxModule((let v = getfield(mod, k)
+        v isa Union{AbstractVector,AbstractDict,AbstractSet} ? copy(v) : v
+    end for k in fieldnames(_JaxModule))...)
+    probe = _JaxContext(scratch, _JaxScope(), ctx.recipe, ctx.source_module,
+                        Dict{Symbol,_PyVal}(), nothing)
+    probe.traced_branches = ctx.traced_branches
+    effects, positions = _JAX_EFFECTS[], _JAX_CELL_POSITIONS[]
+    effects_mark = _jax_effects_mark()
+    try
+        f(probe)
+        return _JAX_EFFECTS[] - effects
+    finally
+        _jax_restore_effects!(effects_mark)
+        _JAX_CELL_POSITIONS[] = positions
+    end
+end
+
+# A scalar rule's module-level helpers for arguments of `types`: its primal, a
+# function per group of activity masks computing their partials, and the
+# `custom_jvp` rule joining them. A masked variant's helpers take `active`
+# last (`_jax_scalar_rule_masked`). The primal's name.
+function _jax_scalar_rule_helpers!(ctx, rule::ScalarDerivativeRule{Name,N,Inputs,Primal,Cuts},
+                                   types, masked::Bool) where {Name,N,Inputs,Primal,Cuts}
+    key = (:scalar_rule, objectid(rule), types)
+    masked && (key = (key..., :masked, ctx.traced_branches > 0))
+    name = get(ctx.mod.helper_names, key, nothing)
+    if name !== nothing
+        # Translating them counted their checks; every later call runs them too.
+        masked && (_JAX_EFFECTS[] += ctx.mod.helper_names[(:masked_effects, name)])
+        return name
+    end
+    before = _JAX_EFFECTS[]
+    name = _jax_private_identifier(ctx.mod.used, Symbol("_rk_", Name, masked ? "_masked" : ""))
+    ctx.mod.helper_names[key] = name
+    helper(f, spec, ops) = masked ?
+        first(_jax_rule_function(ctx, f, spec, ops, types; guarded = true, entry_checks = false)) :
+        _jax_rule_function!(ctx, f, spec, ops, types; owner = name)
+    push!(ctx.mod.helpers, "@jax.custom_jvp\n" * helper(name, Primal, rule.primal_ops))
+
+    # Joint recipes often serve several activity masks. Emit their body
+    # once, with the union of its requested outputs; each mask selects
+    # only its own partials. No numerical algorithm lives in this adapter.
+    groups = Dict{Any,Vector{Int}}()
+    for mask in eachindex(Cuts)
+        signature, steps, _ = Cuts[mask]
+        push!(get!(() -> Int[], groups,
+                   (signature, steps, rule.cut_ops[mask])), mask)
+    end
+    calls = Dict{Int,Tuple{String,Vector{Symbol}}}()
+    for masks in sort!(collect(values(groups)); by = first)
+        mask = first(masks)
+        outputs = unique(Symbol[r for m in masks for r in Cuts[m][3]])
+        signature, steps, _ = Cuts[mask]
+        cutname = _jax_private_identifier(ctx.mod.used, Symbol(name, "_partials_", mask))
+        push!(ctx.mod.helpers, helper(cutname, (signature, steps, Tuple(outputs)), rule.cut_ops[mask]))
+        for m in masks
+            calls[m] = (cutname, outputs)
+        end
+    end
+    ctx.mod.helper_names[(:scalar_cuts, name)] = calls
+    _jax_scalar_jvp!(ctx, name, N, Cuts, calls; masked)
+    masked && (ctx.mod.helper_names[(:masked_effects, name)] = _JAX_EFFECTS[] - before)
+    name
+end
+
+# A scalar rule's `custom_jvp`: each set of active arguments calls the cut
+# computing their partials. `guarded` is the call of a conditional cell's
+# shared scalar (`_jax_guarded_scalar`), whose first arguments select the
+# cells and the demand; `masked`, a rule whose helpers take `active` last,
+# which no tangent reaches.
+function _jax_scalar_jvp!(ctx, name, N, Cuts, calls; guarded = false, masked = false)
     jvp = _jax_private_identifier(ctx.mod.used, Symbol(name, "_jvp"))
     lines = ["def " * jvp * "(primals, tangents):"]
     if guarded
         push!(lines, "    selected, demand, *args = primals", "    tangents = tangents[2:]")
+    elseif masked
+        push!(lines, "    tangents = tangents[:-1]")
     end
     append!(lines, [
         "    active = tuple(not isinstance(t, jax.custom_derivatives.SymbolicZero) for t in tangents)",
@@ -7951,7 +8166,7 @@ function _jax_scalar_jvp!(ctx, name, N, Cuts, calls; guarded = false)
             "tangents[" * string(i - 1) * "]"
         terms = ["values[" * string(findfirst(==(ret[k + 1]), outputs) - 1) *
                  "] * " * tangent(i) for (k, i) in enumerate(indices)]
-        call = guarded ? _jax_selected_cut!(ctx, cutname) * "(selected, demand, *args)" :
+        call = guarded ? _jax_selected_cut!(ctx, cutname; masked) * "(selected, demand, *args)" :
                          cutname * "(*primals)"
         append!(lines, ["    if mask == " * string(mask) * ":",
             "        values = " * call,
@@ -9367,6 +9582,7 @@ function _jax_define!(ctx::_JaxContext, g::Graph, v::Value, val::_PyVal; bind::B
     if bind
         name = _jax_fresh(ctx, get(ctx.scope.hints, id, v.name))
         _jax_emit!(ctx, name * " = " * val.code)
+        _jax_bound_alias!(ctx, name, val)
         val = _PyVal(name, val.T, val.static, val.extent, val.limit, val.padded, val.origin, val.field_extents)
     end
     ctx.scope.values[id] = val
@@ -10378,7 +10594,10 @@ function _jax_scan_plate_read(ctx, x, i)
             entry = "_rk_row_entry(" * join((x.code, i.code, length_code), ", ") * ")"
             code = "(" * check * ", " * entry * ")[1]"
         end
-        push!(rows.reads, _JaxScanRowRead(token, x, i.code, guard, code, checked))
+        step_held = all(g -> _jax_scope_within(ctx.scope, first(g)), _JAX_GUARDS) ?
+            _jax_check_held(ctx, _PyVal(_jax_scan_index_valid(i.code, _jax_scan_table_limit(x)), Bool)) :
+            nothing
+        push!(rows.reads, _JaxScanRowRead(token, x, i.code, guard, code, checked, step_held))
         # Keep its original evaluation site if the completed step has effects.
         entry = _jax_fresh(ctx, cell !== nothing ? :plate_entry : :table_entry)
         _jax_emit!(ctx, entry * " = " * token)
@@ -10499,6 +10718,7 @@ function _jax_recipe(ctx::_JaxContext, p::Plan, recipe::Recipe,
     isempty(position) || push!(unpack, position)
     recipe_saved = ctx.recipe
     effects_before = _JAX_EFFECTS[]
+    static_before = _JAX_STATIC_EFFECTS[]
     ctx.scope = inner
     wants = try
         _jax_plan!(ctx, body)
@@ -10523,7 +10743,8 @@ function _jax_recipe(ctx::_JaxContext, p::Plan, recipe::Recipe,
             table.code * "), " * join((index, mask, limit), ", ") * ")"
         _jax_scan_row_inputs!(ctx, inner, scan_rows, unpack, seqs, width, extent, pure; sequence, gather_rows)
     else
-        _jax_scan_row_inputs!(ctx, inner, scan_rows, unpack, seqs, width, extent, pure; subject_rows)
+        _jax_scan_row_inputs!(ctx, inner, scan_rows, unpack, seqs, width, extent, pure; subject_rows,
+                              position)
     end
     _jax_scan_stack_tables!(ctx, inner, scan_rows)
     subject_scan = subject_rows !== nothing && !isempty(subject_rows.reads)
@@ -10536,7 +10757,12 @@ function _jax_recipe(ctx::_JaxContext, p::Plan, recipe::Recipe,
         end
         unique!(shared_names)
     end
-    if !subject_scan && any(i -> _jax_columns(inputs[i].T), shared) && pure
+    # Its checks are kept as authored, unless each is a shape check decided
+    # while JAX traces, which the traced step holds only where it fails: a
+    # replayed step runs a check again only after it passed (todo 0yvz74f).
+    shapes_checked = !pure && !recipe.effectful && !any(r -> r.effectful, body.recipes) &&
+        _JAX_EFFECTS[] - effects_before == _JAX_STATIC_EFFECTS[] - static_before
+    if !subject_scan && any(i -> _jax_columns(inputs[i].T), shared) && (pure || shapes_checked)
         decorator = _jax_helper!(ctx, "_rk_table_scan_step", _JAX_TABLE_SCAN_STEP)
         _jax_emit!(ctx, "@" * decorator)
     end

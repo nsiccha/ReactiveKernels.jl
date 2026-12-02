@@ -1,6 +1,7 @@
 using Test
 using ReactiveKernels
 using LinearAlgebra
+using StaticArrays: SVector
 using InteractiveUtils: code_typed
 
 module ComposedPositionRecordTests
@@ -71,9 +72,15 @@ end
 end
 end
 
+# An array type whose rank is not its second parameter. Its `convert` wraps
+# the array it is given, so a batched reader's lane buffer becomes its storage.
 struct PositionRankArray{T,A,N} <: AbstractArray{T,N}
     storage::A
 end
+Base.size(x::PositionRankArray) = size(x.storage)
+Base.getindex(x::PositionRankArray, i::Int...) = x.storage[i...]
+Base.convert(::Type{PositionRankArray{T,A,N}}, x::AbstractArray{<:Any,N}) where {T,A,N} =
+    PositionRankArray{T,A,N}(convert(A, x))
 
 @testset "untyped numeric position boundary" begin
     @kernel untyped_positions(position, shared) = begin
@@ -392,6 +399,26 @@ end
     batch = vectorize(subtype_position; batched=:position)
     @test batch([1.0 2.0; 3.0 4.0]) == [4.0, 6.0]
     @test_throws DimensionMismatch batch([1.0, 2.0])
+    # The reader converts the container, never an element: an `Int` stack
+    # stays refused by the declaration, as an `Int` vector is by the kernel.
+    @test_throws MethodError batch([1 2; 3 4])
+    @test_throws MethodError prepare(subtype_position)([1.0, 3.0])
+    for reader in (prepare_batched(subtype_position; batched=:position, reuse=true),
+                   vectorize(subtype_position; batched=:position,
+                             schedule=NativeScheduling(chunk_size=2)),
+                   replica(subtype_position; batched=:position))
+        @test reader([1.0 2.0 5.0; 3.0 4.0 6.0]) == [4.0, 6.0, 11.0]
+        @test reader([1.0 2.0 5.0; 3.0 4.0 6.0]) == [4.0, 6.0, 11.0]
+    end
+    @kernel subtype_record(position::NamedTuple{(:x, :scale),
+            Tuple{PositionRankArray{Float64,Vector{Float64},1},Float64}}) = begin
+        result::Float64 = position.scale * sum(position.x)
+    end
+    record_positions = (; x=[1.0 2.0; 3.0 4.0], scale=[1.0, 2.0])
+    @test vectorize(subtype_record; batched=:position)(record_positions) == [4.0, 12.0]
+    @test replica(subtype_record; batched=:position)(record_positions) == [4.0, 12.0]
+    @test_throws MethodError vectorize(subtype_record; batched=:position)(
+        (; x=[1 2; 3 4], scale=[1.0, 2.0]))
 
     @kernel mixed_output(position) = begin
         result = position > 0 ? position : round(Int, -position)
@@ -405,6 +432,53 @@ end
         result::NamedTuple = (; value=position^2)
     end
     @test replica(broad_record; batched=:position)([2.0, 3.0]).value == [4.0, 9.0]
+end
+
+@testset "static vector positions convert each column" begin
+    @kernel static_position(position::SVector{2,Float64}, scale) = begin
+        result::Float64 = scale * position[1] * position[2]
+    end
+    @kernel dense_position(position::Vector{Float64}, scale) = begin
+        result::Float64 = scale * position[1] * position[2]
+    end
+    @kernel single_position(position::SVector{2,Float32}, scale) = begin
+        result::Float32 = scale * position[1] * position[2]
+    end
+    positions = [1.0 2.0 5.0; 3.0 4.0 6.0]
+    expected = [6.0, 16.0, 60.0]
+    @test vectorize(static_position; batched=:position)(positions, 2.0) == expected
+    borrowed = prepare_batched(static_position; batched=:position, reuse=true)
+    @test borrowed(positions, 2.0) == expected
+    @test borrowed(positions, 2.0) == expected
+    @test replica(static_position; batched=:position)(positions, 2.0) == expected
+    @test_throws DimensionMismatch vectorize(static_position; batched=:position)(
+        ones(3, 2), 2.0)
+    # Neither an element type nor an element value is converted.
+    @test_throws MethodError vectorize(static_position; batched=:position)(
+        [1 2; 3 4], 2.0)
+    @test_throws MethodError vectorize(single_position; batched=:position)(
+        positions, 2.0f0)
+
+    # Only a port whose declaration a slice can miss reads through the
+    # conversion; an `Array` port keeps its code.
+    dense = prepare_batched(dense_position; batched=:position, reuse=true)
+    @test occursin("_replicated_admit", string(code_expr(borrowed)))
+    @test !occursin("_replicated_admit", string(code_expr(dense)))
+    @test (@inferred ReactiveKernels._replicated_admit(
+        SVector{2,Float64}, [1.0, 3.0])) === SVector(1.0, 3.0)
+    record = NamedTuple{(:x, :scale),Tuple{SVector{2,Float64},Float64}}
+    @test (@inferred ReactiveKernels._replicated_admit(
+        record, (; x=[1.0, 3.0], scale=2.0))) === (; x=SVector(1.0, 3.0), scale=2.0)
+
+    # The conversion allocates nothing: the borrowed static reader allocates
+    # what the `Array` port's borrowed reader does (a fixed amount per call),
+    # for 3 positions and for 64.
+    bytes(reader, stack) = (reader(stack, 2.0);
+                            minimum(@allocated(reader(stack, 2.0)) for _ in 1:5))
+    many = rand(2, 64)
+    @test borrowed(many, 2.0) ≈ 2.0 .* many[1, :] .* many[2, :]
+    @test bytes(borrowed, many) == bytes(borrowed, positions)
+    @test bytes(borrowed, many) <= bytes(dense, many)
 end
 
 # Structural record depth must not erase scalar types inside the retained

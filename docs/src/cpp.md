@@ -127,6 +127,18 @@ fresh vector storage, explicit copies, reductions, plates and scans. Scans suppo
 carries and numerical history storage. Empty sequences execute no cell or step.
 See [Sequential recurrences](scan.md) for the authored scan contract.
 
+A law or other method-bearing kernel can be constructed and called inside a
+lazy branch arm or inside an authored loop, for example
+`acc += normal(mu, sigma).cdf(x[i])` in a `for` loop. A kernel whose own loop
+makes such a call cannot yet be called inside another kernel's loop; call it
+as a recipe of its own, outside that loop, instead.
+
+`LogExpFunctions.log1mexp(x)`, `log(1 - exp(x))`, translates to the library's
+own lazy choice between `log1p(-exp(x))` below `x = log(1/2)` and
+`log(-expm1(x))` from there on, so it keeps its relative accuracy near
+`x = 0` and far below it. Differentiating the emitted code differentiates only
+the selected form.
+
 Scalar `ifelse` evaluates its condition and both value operands in source order
 before selecting a result. Its value operands must have the same supported
 scalar numerical type. Unlike a lazy `if`, an invalid unused operand still
@@ -142,8 +154,20 @@ operand translate to the C++ standard library's `lgamma`, `erf` and `erfc`.
 emits ReactiveKernels' own lower series and upper continued fraction as
 runtime loops, so an AD compiler can differentiate it in the shape too. Its
 values agree with SpecialFunctions to rounding rather than bit for bit, and a
-negative operand or the point (0, 0) is a math domain error. Other
-SpecialFunctions functions, such as `erfcx`, are not translated yet.
+negative operand or the point (0, 0) is a math domain error.
+
+`besselix(nu, x)`, the scaled modified Bessel function `exp(-x) I_nu(x)`, of
+a `Float64` argument and a `Float64` or integer order emits ReactiveKernels'
+own algorithm as well: a power series, Debye's uniform expansion in large
+order and a downward recurrence, the algorithm `jax_source` uses. The C++
+standard library's `std::cyl_bessel_i` has no scaled form, so it overflows
+above an argument of about 713, and it is not available in every standard
+library. An AD compiler differentiates the emitted code in the argument; the
+order is data. Values agree with SpecialFunctions to rounding. A negative or
+infinite order or argument is a math domain error, and a NaN operand gives
+NaN. `besseli` is not translated; where the unscaled value cannot overflow,
+write `exp(x) * besselix(nu, x)`. Other SpecialFunctions functions, such as
+`erfcx`, are not translated yet.
 
 An external AD compiler can introduce additional math-library symbols. For
 example, ordinary Enzyme reverse differentiation of an active `loggamma`

@@ -16,6 +16,245 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.478
+
+The stable rewrites read a logarithm through a product with a literal one:
+`log(1.0 * exp(u))` is computed as `u` and `log(1.0 * logistic(u))` as
+`loglogistic(u)`, converted as the product converts (`_rk_log_unit_of`). This
+is the form RKPPL gives a law's argument it does not know to be `Float64`
+(`Normal.(0, s)` reads `1.0 * s`). Since RKPPL 0.1.289, which lowers a law
+under `.~` to a guarded plate cell, that port hid `s = exp(a)` from the
+`log(exp(u))` rule, and the native log density of `s = exp(a); y .~
+Normal.(0, s)` was `-Inf` where `exp(a)` overflows, as at `a = 800`. It is
+finite again. `jax_source` still translates such a law's term as written
+(`docs/src/jax-runtime.md`, "Stable rewrites").
+
+## 0.1.477
+
+`partition_plan` and `partition_plan_kernel` return `nothing` for a partition
+kernel whose body has nothing to plan: no statement varies with the label
+alone, or none that the rest of the body reads. Such a body reads no plan,
+and a caller that prepared it from exemplars typed its plan port `Nothing`.
+Plan mode used to return the body itself, so the plan was the partition's
+value. A call that then passed that plan to the kernel was refused with
+`ArgumentError: this kernel was prepared from exemplar argument types (…,
+Nothing) and was called with (…, Float64)`. Plan mode still runs the body and
+returns `nothing` in place of its value, so computing the plan refuses a label
+no cell has, or a key whose length is not its plate's, as before: in
+`partition_plan`, and in ReactiveKernelsPPL's `prepare_partition`, which
+computes every label's plan.
+
+A differentiated call takes a `nothing` plan as it is, not boxed in a
+reference, as its preparation did.
+
+## 0.1.476
+
+A product whose right operand is written inline keeps a cell's locality: a
+column of `b = z * transpose(tau .* L)` read at a cell's rows computes `b` at
+those rows only, as `Lt = transpose(tau .* L); b = z * Lt` always did. The
+product reads its right operand whole, so the cell lowering outlines that
+operand into a value of its own, and the product's row form then knows its
+shape. Before, the inline operand left the product's shape unknown at rows:
+`b` was computed whole, and `locality = :error` refused the cell
+(`PartitionLocalityError`: "has a row form, but the value's full shape is not
+known at rows"). A model with the product in a `@plate` cell, such as BRM's
+correlated non-centred group effects, no longer has to name the factor.
+
+## 0.1.475
+
+A value that a number's producer reads whole is `:shared` in a cell's
+locality report, also when a computation at the cell's rows reads that
+number. In `s::Float64 = sum(B); eta = rb[g] .+ s` every cell reads all of
+`s`, so the evaluation needs `B` whole, as the documented rule for `sum(x)`
+says. Before, the number counted as legitimately whole only when it was
+wanted or read in a non-row role, so `B` (and the values it reads) was
+reported `:whole`, `:unshaped`, "the value's full shape is not known at rows",
+and `locality = :error` refused the cell. Such a cell now prepares under
+`:error`, and `:warn` names nothing. This includes a copy that a row
+computation also reads: in `z = u[2:5]; total = sum(z); pool = z .- total / 4`,
+`z` is now `:shared`, where it was refused.
+
+A number that reads a value only at positions (`s::Float64 = a[1]`,
+`exp(a[1])`, or `a[k]` with an integer `k`) does not need the value whole:
+computed at rows, the value serves such a read. So a value with no row form
+that is read that way, and at rows by another reader, is still refused, as
+before. The number's type must be known, declared or inferred: an undeclared
+`s = sum(B)` whose type is not known is still refused, as `s` `:untyped`.
+What the cell computes is unchanged.
+
+## 0.1.474
+
+A cell or partition computes Base's undotted elementwise array arithmetic at
+its rows: `-a`, `+a`, `s * a`, `a / s`, `s \ a` and `a + b + c`, beside the
+`a + b` and `a - b` it already read that way, with `a` a dense standard array
+(`Array`, or a `SubArray` of one) and `s` a standard number. An operand that
+is a broadcast or another such call is computed at the rows too, so
+`growth = 1 .- exp.(-((t ./ theta) .^ omega))` (PosteriorDB's loss-curve
+model) prepares its per-observation partition with `locality = :error`.
+Before, it was refused with `PartitionLocalityError: … its producer
+-((t ./ theta) .^ omega) has no row form`, and `locality = :warn` computed the
+whole curve for every partition: one label of a 100,000-point series cost
+1.6 ms and 1.6 MB, against 0.13 µs and 160 bytes now at every length. As for
+`a ± b`, the call must dispatch to Base's own method: a custom array or
+number with its own arithmetic keeps no row form, and an abstractly typed
+operand is checked at run time (`ArgumentError` when it is not dense). The
+locality error now lists these forms.
+
+## 0.1.473
+
+`jax_source` no longer emits a runtime check that cannot fail, and a check no
+longer costs a scan, map or replayed step the structure Julia's failure order
+allows. A `sqrt` emits no domain check where its operand is nonnegative by
+its form (an even literal power, `abs2` or `abs` of floating-point values,
+`exp`, `sqrt`, and their sums, products, `max` and quotients by a positive
+literal, as in `sqrt.(ks' .^ 2 .+ s .^ 2)`), or where a data-dependent branch
+bounds it (`x > 0 ? sqrt(x) : …`, `sqrt(-x)` under `x < 0`), including the
+sign groups of an independent loop, which emit as `_rk_sign_groups` again. A
+scan step that runs other checks now also takes its guarded table reads as
+scanned row inputs, checking each read's index where the step makes it, so
+an earlier step's check still fails first; such a step no longer raises
+`IndexError` on an empty table while JAX traces. A table scan step whose only
+checks are array shape checks keeps its reverse-mode replay
+(`_rk_table_scan_step`); a step with a check on data still does not.
+
+## 0.1.472
+
+`cpp_source` translates `SpecialFunctions.besselix(nu, x)`, the scaled
+modified Bessel function of the first kind `exp(-x) I_nu(x)`, for a `Float64`
+argument and a `Float64` or integer order, in both runtimes. It emits
+ReactiveKernels' own algorithm, the one `jax_source` already uses: the power
+series below order 25 up to an argument of 30, Debye's uniform expansion from
+order 25, and that expansion followed by the downward recurrence otherwise.
+The harmonics of a periodic Gaussian process basis need it.
+
+The C++ standard library's `std::cyl_bessel_i` was measured first and does
+not serve: it has no scaled form, so its value is infinite above an argument
+of about 713; only libstdc++ provides it; and C generated from it needs the
+C++ runtime.
+
+Differentiated by Enzyme, the emitted code is within 1.1e-13 (value) and
+1.8e-13 (slope in the argument) of 60-digit references at 252 points with
+orders up to 250 and arguments from 0.001 to 100000, bit for bit the same as
+a native LLVM library and as C built with GCC and Clang. The order is treated
+as data. A negative or infinite order or argument is a math domain error, and
+a NaN operand gives NaN (SpecialFunctions 2.9.2 returns 0.0 for a NaN
+argument). `besseli` is refused with a message naming `besselix`. Native
+execution and `jax_source` are unchanged.
+
+## 0.1.471
+
+A cell's locality report no longer names a value as a root of its own when it
+is computed whole only because a reader of it is. The row analysis can first
+place a value at rows for one reader (`b` for `rV = b[:, 2]`) and then drop it
+because another reader (`rCL = b[:, 1]`) is computed whole behind a value with
+no row form. Such a value, and everything dropped behind it, is now a
+`:cascade` of that reader in `partition_locality`, and `PartitionLocalityError`
+lists only the root. Before, each was reported as `:unshaped`, "has a row
+form, but the value's full shape is not known at rows", although its shape was
+known: a correlated group effect `b = z * M` read by two predictors produced
+two such false roots beside the one real one (snag `partition-locali-a856f493`).
+A value becomes a cascade only of a reader the same cell reports as computed
+whole. A value dropped for any other reader (one at rows, the cell itself, a
+number such as `s::Float64 = sum(B)`, or a reader outside the cell) stays
+`:unshaped`, a root, so whether preparation succeeds is unchanged.
+
+## 0.1.470
+
+A plate whose whole output is passed to a declared `@kernel` argument keeps
+that argument's check. Composing the plate into the callee's plate used to
+drop the check, so a call such as `f(plate(xs) do x; 2x end)` with
+`f(scores::Vector{Int})` returned a value for `xs::Vector{Float64}` where it
+now throws `MethodError`, as it does without composition. The plate still
+composes when the types its inputs' declarations infer prove the check passes.
+
+Those inferred types also prove a producer plate's axis when the batched
+operand has no declaration of its own, as `1:length(weights)` with
+`weights::Vector{Float64}` (0.1.442 required a declaration on the operand
+itself). Base's `UnitRange`, `Base.OneTo` and `StepRange` operands of a
+primitive element type count as such evidence. A whole-event mixture law
+(`bernoulli_product_mixture_logdensity` and its binomial and logit forms)
+streams its component scores into `logsumexp` again instead of filling a
+vector per event.
+
+A plate cell that contains another plate and makes a declared call again
+computes its shared work, such as the weights' logs of a mixture over events,
+once before the cell loop rather than once per cell (0.1.442 had stopped this
+for every cell with a check). Work moves out of the loop only when the
+enclosing kernel's declarations prove the checks on the values it reads;
+otherwise it stays in the cell, after the checks, and an argument a check
+refuses still throws `MethodError` first.
+
+## 0.1.469
+
+`cpp_source` emits a law endpoint with lazy arms, such as a location-scale
+law's `cdf`, called inside an authored loop:
+
+```julia
+total = begin
+    acc = 0.0
+    for t in 1:n
+        acc += normal(mu, sigma).cdf(log(1.0 * t))
+    end
+    acc
+end
+```
+
+Before, such a kernel raised `CppEmissionError` ("conditional arms have
+different types: Float64 and Tuple{}"; "branch result types differ" with
+ReactiveKernelsDistributionKernels before 0.1.23), while the same call as a
+recipe of its own emitted and `jax_source` translated both. The call is
+spliced into the loop's recipe with the endpoint's operations embedded as
+objects, and the emitter read the recipe's generated body, in which a
+prepared kernel inside a lazy arm (the law's `standardized` child) has no
+plan. The body is now lowered with each such object taken from the recipe's
+source. The emitted C++ text of a kernel that emitted before is unchanged.
+
+One level deeper is not emitted yet: a kernel whose own loop makes such a
+call, called inside another kernel's loop. `cpp_source` now refuses it by
+name ("the embedded prepared kernel for `…` is an execution copy whose plan
+was discarded") instead of reporting mismatched arm types. Calling the inner
+kernel as a recipe of its own, outside the outer loop, emits.
+
+## 0.1.468
+
+A position-batched reader (`vectorize`, `prepare_batched`, `replica`, and
+`replica` of a prepared derivative) hands a port declared as a concrete
+non-`Array` array type that a slice of the stack is not, such as
+`SVector{3,Float64}`, each slice through Julia's `convert(T, slice)`. From
+0.1.442 the port's declaration refused every position, since a slice is an
+`Array` or a view. Element types are never converted: a `Matrix{Int}` stack
+for a `Vector{Float64}` port, or a `Float64` stack for an `SVector{3,Float32}`
+port, stays refused, as the scalar kernel refuses such a vector. Tuple and
+named-tuple ports convert their leaves the same way. Abstract, `Array` and
+untyped ports read the same code as before.
+
+## 0.1.467
+
+`jax_source` emits a scalar derivative rule called under a condition that
+depends on data, also when the rule's helpers run a runtime check: a square
+root's domain check, a declared argument of another rule it calls, or a
+prepared kernel's argument check such as the normal interval-mass rule's
+`location::Float64`. Such a call raised `JAXEmissionError` ("a throw that
+depends on data has no JAX translation", or "a runtime check in a helper
+called under a condition that depends on data"), as did RKPPL's censored and
+truncated laws with bounds from data (`truncated.(Normal.(mu, s), lo, hi)`,
+`interval_censored.(Normal.(mu, s), hi)`). The call now uses a variant of the
+rule's helpers that takes the call's activity as a last argument, `active`;
+its checks fail only where the call runs, as natively, and a lane the
+condition skips raises nothing. A rule whose helpers check nothing keeps the
+helpers every call site shares, so a module that emitted before keeps its
+text.
+
+## 0.1.466
+
+`cpp_source` translates `LogExpFunctions.log1mexp(x)`, `log(1 - exp(x))`, of a
+`Float64` or `Float32` operand, in both runtimes. It emits the library's own
+lazy choice between `log1p(-exp(x))` below `x = log(1/2)` and
+`log(-expm1(x))` from there on, so differentiating the emitted code with
+Enzyme differentiates only the selected form, and a positive operand reports
+a domain error as Julia's `log` does. ReactiveKernelsDistributionKernels'
+Weibull and exponential log CDFs call it from 0.1.23.
+
 ## 0.1.465
 
 The two loops behind the incomplete gamma function are derivative rules:

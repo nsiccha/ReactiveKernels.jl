@@ -250,7 +250,8 @@ end
 end
 
 function _cell_forwarded_arithmetic(f, args, stack = Set{Any}())
-    if f in (Base.:+, Base.:-) && length(args) == 2
+    # Julia parses `a + b + c` as one call: Base's dense `+(A::Array, Bs::Array...)`.
+    if f === Base.:+ && length(args) >= 2 || f === Base.:- && length(args) == 2
         types = _cell_arithmetic_type.([a.type for a in args])
         any(isnothing, types) && return nothing
         matches = Base._methods_by_ftype(Tuple{typeof(f), types...},
@@ -264,6 +265,8 @@ function _cell_forwarded_arithmetic(f, args, stack = Set{Any}())
         method in (standard, dense) || return nothing
         return (; f, args, types)
     end
+    elementwise = _cell_elementwise_arithmetic(f, args)
+    elementwise === nothing || return elementwise
     f isa Function && Base.issingletontype(typeof(f)) &&
         !(parentmodule(f) in (Core, Base)) || return nothing
     key = (typeof(f), Tuple(a.type for a in args))
@@ -296,15 +299,63 @@ function _cell_forwarded_arithmetic(f, args, stack = Set{Any}())
     end
 end
 
+# Base's other elementwise array arithmetic: `-a` and `+a` (Base's
+# `-(A::AbstractArray)`, `+(x::AbstractArray{<:Number})` and the dense
+# `+(A::Array, Bs::Array...)`), `s * a`, `a * s`, `a / s` and `s \ a` (Base's
+# `broadcast_preserving_zero_d` methods in arraymath.jl), each `a` of dense
+# standard storage (`_cell_arithmetic_type`) and each `s` a standard number
+# type. None checks a shape, so row `r` of the value is the same operation on
+# row `r` of `a` and the whole `s`. As for `a ± b`, the call must dispatch to
+# exactly that Base method: a custom array or number with its own method has no
+# row form. `nothing` for any other call.
+function _cell_elementwise_arithmetic(f, args)
+    arrays = map(a -> _cell_arithmetic_type(a.type), args)
+    numbers = map(a -> a.type isa Type && _cell_arithmetic_number(a.type), args)
+    kinds = Tuple(arrays[k] !== nothing ? AbstractArray : numbers[k] ? Number : nothing
+                  for k in eachindex(args))
+    any(isnothing, kinds) && return nothing
+    types = Any[something(arrays[k], args[k].type) for k in eachindex(args)]
+    # The native body calls `_native_mul` for `*` (core.jl); with a number
+    # operand it is `_native_mul(args...) = *(args...)`, Base's `*` itself.
+    if f === _native_mul
+        Number in kinds || return nothing
+        forwarding = Base._methods_by_ftype(Tuple{typeof(f), types...}, -1,
+                                            Base.get_world_counter())
+        forwarding !== nothing && length(forwarding) == 1 &&
+            only(forwarding).method === which(_native_mul, Tuple{Vararg{Any}}) ||
+            return nothing
+        f = Base.:*
+    end
+    standards = if f in (Base.:-, Base.:+) && kinds == (AbstractArray,)
+        f === Base.:- ? (which(-, Tuple{AbstractArray}),) :
+            (which(+, Tuple{AbstractArray{<:Number}}), which(+, Tuple{Array}))
+    elseif f === Base.:* && kinds in ((Number, AbstractArray), (AbstractArray, Number)) ||
+           f === Base.:/ && kinds == (AbstractArray, Number) ||
+           f === Base.:\ && kinds == (Number, AbstractArray)
+        (which(f, Tuple{kinds...}),)
+    else
+        return nothing
+    end
+    matches = Base._methods_by_ftype(Tuple{typeof(f), types...}, -1, Base.get_world_counter())
+    matches === nothing && return nothing
+    length(matches) == 1 && only(matches).fully_covers || return nothing
+    method = only(matches).method
+    method.module === Base && method in standards || return nothing
+    (; f, args, types, arrays = Int[k for k in eachindex(args) if arrays[k] !== nothing])
+end
+
 function _cell_arithmetic_form(r::Recipe, input_types; outlined = false)
     call = _cell_helper_call(r, input_types; outlined, stable = true)
     call === nothing && return nothing
     arithmetic = _cell_forwarded_arithmetic(call.f, call.args)
     arithmetic === nothing && return nothing
     positions = Int[findfirst(==(a.expr), call.params) for a in arithmetic.args]
+    # Every argument is checked and passed in order; the arrays are read at
+    # rows and a number (`_cell_elementwise_arithmetic`) whole.
+    arrays = hasproperty(arithmetic, :arrays) ? positions[arithmetic.arrays] : positions
     roles = fill(:whole, length(r.inputs))
-    roles[positions] .= :leaf
-    _CellForm(:array_arithmetic, roles, zeros(Int, length(roles)), positions, 0,
+    roles[arrays] .= :leaf
+    _CellForm(:array_arithmetic, roles, zeros(Int, length(roles)), arrays, 0,
         [Int[] for _ in roles], Any[], [Int[] for _ in roles],
         (; f = arithmetic.f, positions, types = arithmetic.types))
 end

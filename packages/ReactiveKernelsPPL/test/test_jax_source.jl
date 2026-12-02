@@ -1633,6 +1633,10 @@ end
     built = build_kernel(plan)
     src = jax_source(built, plan)
     query = prepare_query(built, plan, :sampler)
+    # Where `exp(a)` overflows, native reads `a` for `log(s)` and stays finite,
+    # also behind the law's Float64 port `1.0 * s` in its guarded plate cell
+    # (todo 0y7sma9).
+    @test query([800.0]) ≈ -0.5 * log(2π) - 0.5 * 800.0^2 + 2 * (-0.5 * log(2π) - 800.0) rtol = 1e-12
     if rk_jax_available()
         r = rk_jax_evaluate(src, "log_density", ([1.0], jax_raw_data(plan, src)...);
                             grad = true, prepare = true)
@@ -1640,11 +1644,9 @@ end
         @test r.grad ≈ rk_fd_gradient(query, [1.0]) rtol = 1e-6
         r = rk_jax_evaluate(src, "log_density", ([800.0], jax_raw_data(plan, src)...);
                             grad = true, prepare = true)
-        # Where `exp(a)` overflows, native reading `a` for `log(s)` stays
-        # finite. Since RKPPL 0.1.289 the law sits in a guarded plate cell and
-        # native is -Inf too, so comparing the two passed vacuously (todo
-        # 0y7sma9): each side's finiteness is the assertion.
-        @test_broken isfinite(query([800.0]))
+        # The module translates the law's endpoint from its compiled code,
+        # which the rewrites do not read yet (`docs/src/jax-runtime.md`,
+        # "Stable rewrites"), so it is -Inf there.
         @test_broken isfinite(r.value)
     end
 end

@@ -8,6 +8,7 @@ using Test
 # Every test file, in execution order. Later files reuse helper functions,
 # constants and modules that earlier files define at top level.
 const _PPL_TEST_FILES = (
+    "test_data_definition_cuts.jl",
     # These extension tests are self-contained modules and can run without
     # loading the helper definitions of the other package tests.
     "test_wren_broadcast.jl",
@@ -90,6 +91,7 @@ const _PPL_TEST_FILES = (
     "test_jax_logit_complement.jl",
     "test_chart.jl",
     "test_jax_chart.jl",
+    "test_jax_structure.jl",
     "test_derived_affine_fusion.jl",
     "test_scalar_prior_packing.jl",
     "test_query_derivatives.jl",

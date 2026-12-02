@@ -26,13 +26,21 @@ def _rk_cell_tangent(selected, tangent):
     return jax.lax.optimization_barrier(jnp.where(selected, tangent, jnp.zeros_like(tangent)))
 """
 
-const _JAX_SELECTED_CUT = raw"""
+# `masked`: the cut of a masked scalar rule (`_jax_scalar_rule_masked`), which
+# takes the activity its checks hold for last: the demand for the value, each
+# cell's selection for its derivatives.
+function _jax_selected_cut_source(masked::Bool)
+    name = masked ? "_rk_selected_masked_cut" : "_rk_selected_cut"
+    value = masked ? "cut(*args, demand)" : "cut(*args)"
+    column = masked ? "jax.jacfwd(lambda *a: cut(*a, active), argnums=i)(*args)" :
+                      "jax.jacfwd(cut, argnums=i)(*args)"
+    """
 # A cut returns a tuple of scalar outputs. Select each coefficient before
 # its cell multiplies a tangent or a cotangent, including at a singularity.
-def _rk_selected_cut(cut):
+def $name(cut):
     @jax.custom_jvp
     def selected(active, demand, *args):
-        values = _rk_if_nonempty(demand, lambda: cut(*args))
+        values = _rk_if_nonempty(demand, lambda: $value)
         return tuple(jnp.where(active, v, jnp.zeros_like(v)) for v in values)
 
     def selected_jvp(primals, tangents):
@@ -46,7 +54,7 @@ def _rk_selected_cut(cut):
             if (isinstance(tangent, jax.custom_derivatives.SymbolicZero) or
                     not jnp.issubdtype(jnp.result_type(args[i]), jnp.inexact)):
                 continue
-            column = _rk_if_nonempty(active, lambda: jax.jacfwd(cut, argnums=i)(*args))
+            column = _rk_if_nonempty(active, lambda: $column)
             columns.append((column, tangent))
 
         def product(k, value):
@@ -63,6 +71,8 @@ def _rk_selected_cut(cut):
     selected.defjvp(selected_jvp, symbolic_zeros=True)
     return selected
 """
+end
+const _JAX_SELECTED_CUT = _jax_selected_cut_source(false)
 
 # Recognize only the common Julia/Python scalar expression grammar emitted
 # for arithmetic and comparisons. An index, helper call or arm-local binding
@@ -98,16 +108,18 @@ function _jax_scalar_parameters!(reads, ex, parameters, guard, dtype)
     all(arg -> _jax_scalar_parameters!(reads, arg, parameters, guard, dtype), ex.args[2:end])
 end
 
-function _jax_selected_cut!(ctx, cut)
+function _jax_selected_cut!(ctx, cut; masked::Bool = false)
     get!(ctx.mod.helper_names, (:selected_cut, cut)) do
         name = _jax_private_identifier(ctx.mod.used, Symbol(cut, "_selected"))
-        helper = _jax_helper!(ctx, "_rk_selected_cut", _JAX_SELECTED_CUT)
+        helper = masked ?
+            _jax_helper!(ctx, "_rk_selected_masked_cut", _jax_selected_cut_source(true)) :
+            _jax_helper!(ctx, "_rk_selected_cut", _JAX_SELECTED_CUT)
         push!(ctx.mod.helpers, name * " = " * helper * "(" * cut * ")")
         name
     end
 end
 
-function _jax_guarded_scalar(ctx, owner, args, value, N, cuts)
+function _jax_guarded_scalar(ctx, owner, args, value, N, cuts; masked::Bool = false)
     ctx.scope.conditional_arm && value.T isa Type && value.T <: Real || return nothing
     cell = ctx.scope
     while cell.conditional_arm
@@ -139,11 +151,13 @@ function _jax_guarded_scalar(ctx, owner, args, value, N, cuts)
     refs = join(("jax.lax.stop_gradient(" * string(n) * ")" for n in sort!(collect(operands))), ", ")
     guarded = get!(ctx.mod.helper_names, (:guarded_scalar, owner)) do
         f = _jax_private_identifier(ctx.mod.used, Symbol(owner, "_guarded"))
-        primal = _jax_if_nonempty(ctx, "demand", "lambda: " * owner * "(*args)")
+        # A masked rule's checks hold where no cell demands its value.
+        primal = _jax_if_nonempty(ctx, "demand", "lambda: " * owner * (masked ? "(*args, demand)" : "(*args)"))
         push!(ctx.mod.helpers, "@jax.custom_jvp\ndef " * f *
               "(selected, demand, *args):\n    value = " * primal *
               "\n    return jnp.where(selected, value, jnp.zeros_like(value))")
-        _jax_scalar_jvp!(ctx, f, N, cuts, ctx.mod.helper_names[(:scalar_cuts, owner)]; guarded = true)
+        _jax_scalar_jvp!(ctx, f, N, cuts, ctx.mod.helper_names[(:scalar_cuts, owner)];
+                         guarded = true, masked)
         f
     end
     name = _jax_fresh(ctx, :shared_value)

@@ -177,4 +177,77 @@ end
     @test err isa ContractValidationError
     @test occursin("is not a supplied data column", err.message)
 end
+
+# A growth law written with an undotted unary minus, as in PosteriorDB's
+# loss-curve model (snag `partition-locali-68148d3c`): each observation reads
+# its own row of the curve, so its partition is local without
+# `locality = :warn`, and one label's cost does not grow with the series.
+function growth_build(n)
+    data = (; t = collect(range(1.0, 10.0; length = n)), y = collect(range(0.1, 0.9; length = n)))
+    bound = bind_data(lower_rkppl(quote
+            omega ~ LogNormal(0, 0.5)
+            theta ~ LogNormal(0, 0.5)
+            s ~ LogNormal(0, 1)
+            growth = 1 .- exp.(-((t ./ theta) .^ omega))
+            y .~ Normal.(growth, s)
+        end, data; conditioned = (:y,), mod = @__MODULE__), data)
+    data, bound, build_kernel(bound)
+end
+growth_cell(data, u, i) = let (omega, theta, s) = exp.(u)
+    mu = 1 - exp(-((data.t[i] / theta)^omega))
+    -(log(2pi) + ((data.y[i] - mu) / s)^2) / 2 - log(s)
+end
+
+@testset "an undotted minus in a growth law is computed at the partition's rows" begin
+    u = [log(1.3), log(2.1), log(0.4)]
+    allocations = Int[]
+    for n in (12, 1200)
+        data, bound, built = growth_build(n)
+        by = (; y = collect(1:n))
+        query = prepare_partition(built, bound, :y; by, locality = :error)
+        @test [query(u, i) for i in 1:n] ≈ [growth_cell(data, u, i) for i in 1:n]
+        query(u, 2)
+        push!(allocations, @allocated query(u, 2))
+        sampler = prepare_partition_sampler(built, bound, :y, u; by, compact = false,
+            backend = AutoEnzyme(; mode = Enzyme.Reverse), locality = :error)
+        gradient = similar(u)
+        h = 1e-6
+        for i in (1, n)
+            value, _ = partition_value_and_gradient!(sampler, gradient, u, i)
+            @test value ≈ growth_cell(data, u, i)
+            @test gradient ≈ [(growth_cell(data, u .+ h .* (1:3 .== k), i) -
+                               growth_cell(data, u .- h .* (1:3 .== k), i)) / 2h
+                              for k in 1:3] rtol = 1e-6
+        end
+    end
+    @test allequal(allocations)
+end
+
+# The undotted minus of a per-row value inside a broadcast, beside a scalar
+# call (`exp(lv)`): the cell outlines `-cl` and computes it at the subject's rows.
+@testset "an undotted minus of a per-row value inside a broadcast is local" begin
+    g = repeat(1:5, inner = 4)
+    data = (; g, t = repeat([0.5, 2.0, 6.0, 12.0], 5), dose = fill(100.0, 20),
+            y = collect(range(1.0, 20.0; length = 20)))
+    bound = bind_data(lower_rkppl(quote
+            lcl ~ Normal(0, 1)
+            lv ~ Normal(0, 1)
+            omega ~ Exponential(1)
+            sigma ~ Exponential(1)
+            z[1:5] .~ Normal.(0, 1)
+            cl = exp.(lcl .+ omega .* z[g])
+            mu = dose .* exp.(-cl .* t) ./ exp(lv)
+            y .~ Normal.(mu, sigma)
+        end, data; conditioned = (:y,), mod = @__MODULE__), data)
+    built = build_kernel(bound)
+    @test coordinate_names(built.layout) ==
+        [:lcl, :lv, :omega, :sigma, Symbol("z.1"), Symbol("z.2"), Symbol("z.3"), Symbol("z.4"), Symbol("z.5")]
+    query = prepare_partition(built, bound, :y; by = (; y = g), locality = :error)
+    u = [0.1, -0.2, log(0.7), log(2.0), 0.3, -0.1, 0.2, 0.0, -0.4]
+    cell(i) = let (lcl, lv, omega, sigma) = (u[1], u[2], exp(u[3]), exp(u[4]))
+        mu = data.dose[i] * exp(-exp(lcl + omega * u[4 + g[i]]) * data.t[i]) / exp(lv)
+        -(log(2pi) + ((data.y[i] - mu) / sigma)^2) / 2 - log(sigma)
+    end
+    @test [query(u, k) for k in 1:5] ≈ [sum(cell(i) for i in eachindex(g) if g[i] == k) for k in 1:5]
+end
 end

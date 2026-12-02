@@ -1659,10 +1659,13 @@ end
 # a reference. An operator that boxes its plan takes the reference itself, which
 # `_ad_box_plan` passes on unchanged, so a caller that keeps each label's plan in
 # one reference (ReactiveKernelsPPL's `_LabelPlans`) copies no plan per call
-# (snag `partition-gradie-38d830a4`). Any other operator takes the plan. The
-# choice is by the operator's type, so it folds at compile time.
-_ad_plan_argument(op::PreparedADOperator, ref::_PartitionPlanRef) =
+# (snag `partition-gradie-38d830a4`). Any other operator takes the plan, and so
+# does every operator for a plan `_ad_box_plan` never boxes: the `nothing` plan
+# of a body with nothing to plan. The choice is by the operator's and the plan's
+# types, so it folds at compile time.
+_ad_plan_argument(op::PreparedADOperator, ref::_PartitionPlanRef{<:NamedTuple}) =
     getfield(op, :resolver) isa _ADPlanBoxing ? ref : getfield(ref, :plan)
+_ad_plan_argument(op::PreparedADOperator, ref::_PartitionPlanRef) = getfield(ref, :plan)
 _ad_plan_argument(op, ref::_PartitionPlanRef) = getfield(ref, :plan)
 _ad_plan_argument(op, plan) = plan
 
@@ -2912,7 +2915,7 @@ end
 @inline _replica_ad_native_arg(arg, ::Type{T}, replica_index) where {T<:Number} =
     arg[replica_index]
 @inline _replica_ad_native_arg(arg, ::Type{T}, replica_index) where {T<:AbstractArray} =
-    copy(selectdim(arg, ndims(arg), replica_index))
+    _replicated_admit(T, copy(selectdim(arg, ndims(arg), replica_index)))
 
 function _replica_ad_scalar_args(
         ::_ReplicatedADKernel{B,BT}, args, replica_index) where {B,BT}

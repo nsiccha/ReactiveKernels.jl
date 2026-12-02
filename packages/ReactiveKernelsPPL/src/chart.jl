@@ -1,6 +1,6 @@
 # A model's partial centering as a runtime input of its program (todo
 # `0xk9s0q`). The cells of `adaptive_centering_problem` select whole
-# identity-transformed real latents with a location and a log-scale. Here the
+# latents with a location and a log-scale on their packed scale. Here the
 # chart is in the graph: the packed coordinates of a selected latent are its
 # chart coordinates `q`, and the latent's model value is
 #
@@ -115,6 +115,15 @@ function _chart_model_def(def::Expr, records, entries)
     end
     for rec in records
         x = rec.name
+        if entries[x].transform !== :identity
+            # A transformed latent is charted in its packed coordinates: every
+            # read of its packed slice (its constrain, Jacobian and prior) reads
+            # the slice's model value instead, which the fragment computes.
+            _chart_transformed_reads!(body, entries, x)
+            push!(args, :($(_chart_m_name(x))::$(_chart_packed_type(entries[x]))))
+            flats[x] = nothing
+            continue
+        end
         flat = Symbol(:_ppl_arrflat_, x)
         qflat = Symbol(:_ppl_chart_qflat_, x)
         _, value = rename!(x, _chart_q_name(x);
@@ -126,11 +135,76 @@ function _chart_model_def(def::Expr, records, entries)
             flats[x] = nothing
         end
     end
+    # The charted reads, found by name: a transformed latent's inserted read
+    # moves the statements after it.
+    qnames = Set{Symbol}()
+    for rec in records
+        push!(qnames, _chart_q_name(rec.name), Symbol(:_ppl_chart_qflat_, rec.name))
+    end
+    roots = Set(i for (i, ex) in enumerate(body.args)
+                if Meta.isexpr(ex, :(=), 2) && _chart_lhs(ex.args[1])[1] in qnames)
     _chart_check_packed_reads(body, roots, records, entries)
     Expr(:(=), Expr(:call, args...), body), flats
 end
 
 _chart_lhs(lhs) = Meta.isexpr(lhs, :(::), 2) ? (lhs.args[1], lhs.args[2]) : (lhs, nothing)
+
+# The packed model coordinates of a transformed charted latent.
+_chart_m_name(x::Symbol) = Symbol(:_ppl_chart_m_, x)
+_chart_packed_type(e) = isempty(e.dims) && e.size == 1 ? Float64 : AbstractVector{Float64}
+
+# A read of the packed vector (`view(unconstrained, i)`, `unconstrained[i]`).
+function _chart_packed_read(ex)
+    ex isa Expr || return nothing
+    f = ex.head === :call && !isempty(ex.args) ? ex.args[1] : nothing
+    if f !== nothing && (f === :view || f == :(Base.view) ||
+            (f isa GlobalRef && f.name === :view)) &&
+            length(ex.args) == 3 && ex.args[2] === :unconstrained
+        return ex.args[3]
+    elseif ex.head === :ref && length(ex.args) == 2 && ex.args[1] === :unconstrained
+        return ex.args[2]
+    end
+    nothing
+end
+
+# Replace every read of the transformed latent `x`'s packed slice in `body` by
+# its model value `_ppl_chart_m_<x>`, and assign the slice itself, the chart
+# coordinates, to `_ppl_chart_q_<x>` before the first such read. Returns the
+# position of that assignment. A read of part of the slice is refused: it
+# would see chart coordinates.
+function _chart_transformed_reads!(body, entries, x)
+    e = entries[x]
+    slice = e.offset:(e.offset + e.size - 1)
+    positions = _chart_position_values(entries)
+    m = _chart_m_name(x)
+    first_read = Ref{Any}(nothing)
+    function swap(ex)
+        index = _chart_packed_read(ex)
+        if index !== nothing
+            at = _chart_index_value(index, positions)
+            hit = at === nothing || !isempty(intersect(at, slice))
+            hit || return ex
+            at !== nothing && (at isa Int ? (e.size == 1 && at == e.offset) : collect(at) == collect(slice)) ||
+                throw(ContractValidationError("[chart] the generated program reads part of " *
+                    "`$x`'s packed coordinates (`$(sprint(show, ex))`); a transformed latent " *
+                    "is charted only where every reader reads its whole slice"))
+            first_read[] === nothing && (first_read[] = ex)
+            return m
+        end
+        ex isa Expr ? Expr(ex.head, (swap(a) for a in ex.args)...) : ex
+    end
+    at = nothing
+    for (i, st) in enumerate(body.args)
+        new = swap(st)
+        new == st && continue
+        body.args[i] = new
+        at === nothing && (at = i)
+    end
+    at === nothing && throw(ContractValidationError(
+        "[chart] `$x`: the generated program does not read its packed coordinates"))
+    insert!(body.args, at, :($(_chart_q_name(x))::$(_chart_packed_type(e)) = $(first_read[])))
+    at
+end
 
 # `reshape(<flat>, dims...)`: a matrix latent's read of its flat block.
 _chart_reads_flat(v, flat::Symbol) = Meta.isexpr(v, :call) && length(v.args) >= 2 &&
@@ -230,6 +304,9 @@ function _chart_fragment_def(model, entries, records, kernel_names, chart_type, 
     for rec in records
         x = rec.name
         q = use(_chart_q_name(x))
+        # A transformed latent's fragment value is its packed model value.
+        transformed = entries[x].transform !== :identity
+        mx = transformed ? _chart_m_name(x) : x
         c = Symbol(:_ppl_chart_c_, x)
         push!(stmts, :($c = $(GlobalRef(@__MODULE__, :_chart_value))($(_CHART_PORT), $(QuoteNode(x)))))
         loc = use(_chart_endpoint_expr(kernel_names[rec.location]))
@@ -243,7 +320,7 @@ function _chart_fragment_def(model, entries, records, kernel_names, chart_type, 
         value = t == 0 ? :($shifted .* exp.($d)) :
             t == 1 ? :($lname .+ $shifted .* exp.($d)) :
             :($t .* $lname .+ $shifted .* exp.($d))
-        push!(stmts, :($x::$(port_type(x)) = $value))
+        push!(stmts, :($mx::$(port_type(mx)) = $value))
         flat = flats[x]
         flat === nothing || push!(stmts, :($flat::$(port_type(flat)) = vec($x)))
         # `from_model`: read as model coordinates, the packed slice is the
@@ -280,7 +357,8 @@ function _chart_fragment_def(model, entries, records, kernel_names, chart_type, 
         end
         lo, hi = Symbol(:_ppl_chart_lo_, rec.name), Symbol(:_ppl_chart_hi_, rec.name)
         push!(stmts, :($lo = $first_at), :($hi = $last_at))
-        push!(pieces, :(view(unconstrained, ($stop + 1):($lo - 1))), packed(rec.name, rec.name))
+        mx = entries[rec.name].transform === :identity ? rec.name : _chart_m_name(rec.name)
+        push!(pieces, :(view(unconstrained, ($stop + 1):($lo - 1))), packed(mx, mx))
         push!(back, :(view(unconstrained, ($stop + 1):($lo - 1))),
             packed(rec.name, Symbol(:_ppl_chart_from_, rec.name)))
         stop = hi

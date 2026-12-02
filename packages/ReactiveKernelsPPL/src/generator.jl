@@ -1410,14 +1410,14 @@ function _assignment_statements(plan::StructuralPlan;
         _selected_cell_value(plan, r, pred.name) || continue
         selected_scales[only(only(pred.terms).columns)] = _predictor_value_type(plan, pred)
     end
-    # Data definitions needed at bind (including reduced scales) were
-    # evaluated once and arrive as data arguments; the kernel never recomputes them.
-    computed = _bound_module_data_names(plan)
+    # Binding supplies cached data definitions (including reduced scales) as
+    # arguments. Keep their producers too: a query can cut at a cached result
+    # or compute it from its inputs without rebuilding the model.
     dataonly = Set{Symbol}(keys(plan.columns))
     order = Symbol[]
     rewritten = Dict{Symbol,Any}()
     for name in topological_order(plan)
-        (haskey(by_name, name) && name ∉ computed) || continue
+        haskey(by_name, name) || continue
         ex = _guard_missing_observation_argument(name, by_name[name].expr, plan, plan.columns)
         ex === by_name[name].expr || !_guarded_argument_is_bound(ex, plan.columns) ||
             (ex = _concrete_guarded_argument(ex))

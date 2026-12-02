@@ -80,6 +80,7 @@ function _jax_chain_broadcast(ctx, f, args; broadcast = true)
     E isa Type && E <: Number || return nothing
     scalar_fn = false
     mark, effects = length(ctx.scope.lines), _JAX_EFFECTS[]
+    effects_mark = _jax_effects_mark()
     expr = if f === (*) || f === (^)
         _PyVal(_py_infix(f === (*) ? "*" : "**", names), E)
     elseif f isa Type && f <: Number && length(args) == 1
@@ -98,7 +99,7 @@ function _jax_chain_broadcast(ctx, f, args; broadcast = true)
     # body, on its own argument.
     if length(ctx.scope.lines) > mark && !scalar_fn
         resize!(ctx.scope.lines, mark)
-        _JAX_EFFECTS[] = effects
+        _jax_restore_effects!(effects_mark)
         f isa Function || return nothing
         scalar_fn = true
         name = _jax_scalar_function!(ctx, f, Any[v.T for v in scalars])
@@ -527,6 +528,7 @@ function _jax_compact_plate(ctx, p, recipe, body, inputs, mapped)
     draft = _JaxScope(outer)
     draft.indent = outer.indent
     effects = _JAX_EFFECTS[]
+    effects_mark = _jax_effects_mark()
     guards = _jax_requested_layout() === :rounds ? String[] : nothing
     ctx.scope = draft
     result = try
@@ -545,7 +547,7 @@ function _jax_compact_plate(ctx, p, recipe, body, inputs, mapped)
     # this branch. Keep them and any remaining effects in subject order.
     if result === nothing || guarded && (recipe.effectful || _JAX_EFFECTS[] != effects ||
             !isempty(only(result).extent) || !(only(result).T <: AbstractVector{<:Number}))
-        _JAX_EFFECTS[] = effects
+        _jax_restore_effects!(effects_mark)
         return nothing
     end
     union!(outer.used, draft.used)

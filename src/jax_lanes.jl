@@ -439,6 +439,7 @@ function _jax_recipe(ctx::_JaxContext, p::Plan, recipe::Recipe, op::_JaxLanePlat
     any(mapped) && all(_jax_lane_number_vector(v) for (i, v) in enumerate(base) if mapped[i]) ||
         return whole()
     mark, effects = length(ctx.scope.lines), _JAX_EFFECTS[]
+    effects_mark = _jax_effects_mark()
     parts = String[]
     E = Union{}
     for (j, pattern) in enumerate(op.patterns)
@@ -452,7 +453,7 @@ function _jax_recipe(ctx::_JaxContext, p::Plan, recipe::Recipe, op::_JaxLanePlat
         end)
         if !_jax_lane_number_vector(part)
             resize!(ctx.scope.lines, mark)
-            _JAX_EFFECTS[] = effects
+            _jax_restore_effects!(effects_mark)
             return whole()
         end
         push!(parts, _jax_bind!(ctx, :plate_part, part).code)

@@ -27,7 +27,7 @@ _ppl_cell_scan_position(r, i) = findfirst(isequal(i), r)
 
 function _cell_scan_geometry(st)
     args = NamedTuple{Tuple(Symbol(:arg, i) for i in eachindex(st.args))}(Tuple(st.args))
-    tr, lo, hi = _entry_transform(st.family, st.support, args)
+    tr, lo, hi = _entry_transform(st.family, _scan_layout_support(st.support), args)
     tr === :identity && return :(Flat.())
     tr === :exp && return :(restricted.(Flat.(), 0.0, Inf))
     tr === :logistic && return :(restricted.(Flat.(), 0.0, 1.0))

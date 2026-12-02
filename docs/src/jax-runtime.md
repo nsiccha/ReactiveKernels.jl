@@ -142,7 +142,7 @@ Without it they use the guarded scan.
 
 Ragged array ports carry their logical lengths through primal, forward and
 reverse cuts. Lengths have zero tangent; padded cotangents do not contribute
-to upstream gradients. Runtime checks inside a rule execute only for active
+to upstream gradients. Runtime checks inside any rule execute only for active
 calls, including rules reached through a lazy branch or an empty plate.
 Rules containing array regions retain their source plans as build-time
 metadata. Native invocation reads only the compiled body and its concrete

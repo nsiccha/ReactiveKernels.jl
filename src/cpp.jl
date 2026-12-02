@@ -588,6 +588,8 @@ function _cpp_call(ctx, f, args)
         f === abs && value.T <: Integer && return _CppValue("rk_cpp::absolute<$(_cpp_type(value.T))>($(value.code))", value.T)
         prefix = f in (log, log1p, sqrt, sin, cos, tan) ? "rk_cpp::" : "std::"
         return _CppValue(prefix * name * "(" * value.code * ")", T)
+    elseif f === LogExpFunctions.log1mexp
+        return _cpp_log1mexp(ctx, args)
     elseif f === ^
         values = _cpp_value.(Ref(ctx), args)
         values[1].T <: AbstractFloat || _cpp_error(ctx, "integer exponentiation is not translated yet")
@@ -677,9 +679,7 @@ function _cpp_call(ctx, f, args)
     elseif f === identity
         return only(args)
     elseif f isa _KernelSource
-        params, body, captures = _jax_op_body(f)
-        return _cpp_lambda(ctx, body; locals = Dict{Symbol,Any}(zip(params, args)),
-                           mod = _kernel_endpoint_source_module(f), captures, arguments = params)
+        return _cpp_source_call(ctx, f, args)
     elseif f isa _KernelSourceOp
         return _cpp_call(ctx, f.f, args)
     elseif f isa Union{_KernelSplit,_KernelReduction}
@@ -687,9 +687,9 @@ function _cpp_call(ctx, f, args)
     elseif f isa _KernelBranch
         return _cpp_branch(ctx, f, args)
     elseif f isa PreparedKernel
-        return _cpp_plan_call(ctx, f.plan, args)
+        return _cpp_prepared_call(ctx, f, args)
     elseif f isa _KernelPreparedChild
-        return _cpp_plan_call(ctx, f.kernel.plan, args)
+        return _cpp_prepared_call(ctx, f.kernel, args)
     elseif f isa KernelSpec
         return _cpp_plan_call(ctx, plan(f), args)
     elseif f isa ScalarDerivativeRule
@@ -718,6 +718,23 @@ end
 # Package extensions register primitive source spellings here. Derivative
 # adapters, when needed, must be generated from the owned rule graph.
 _cpp_external_call(ctx, f, args) = nothing
+
+# `LogExpFunctions.log1mexp(x)`, `log(1 - exp(x))`, written as the library's
+# own choice between its two accurate forms: `log1p(-exp(x))` below
+# `x = log(1/2)` (the library rounds that threshold to the operand's type) and
+# `log(-expm1(x))` from there on, as jax_source's `_rk_log1mexp` also does.
+# The C++ conditional is lazy, so differentiating the emitted code
+# differentiates only the selected form, and `log`'s domain check still
+# reports a positive `x` as Julia's `log` does.
+function _cpp_log1mexp(ctx, args)
+    value = _cpp_value(ctx, only(args))
+    value.T <: AbstractFloat || _cpp_error(ctx, "log1mexp requires a floating point operand")
+    name = _cpp_name!(ctx, :log1mexp_operand)
+    _cpp_line!(ctx, "auto $name = $(value.code);")
+    threshold = _cpp_literal(ctx, value.T(-log(big(2)))).code
+    _CppValue("($name < $threshold ? rk_cpp::log1p(-std::exp($name)) : " *
+              "rk_cpp::log(-std::expm1($name)))", value.T)
+end
 
 function _cpp_rule_primal(ctx, rule::ScalarDerivativeRule{Name,N,Inputs,Primal}, args) where {Name,N,Inputs,Primal}
     names, steps, returned = Primal
@@ -774,6 +791,30 @@ function _cpp_gamma_inc(ctx, args)
     _cpp_call(ctx, _gamma_inc_pair, Any[_CppValue(a, Float64), _CppValue(z, Float64)])
 end
 
+# SpecialFunctions.besselix(nu, x) = exp(-x) I_nu(x) for a non-negative order
+# and a non-negative argument. The C++ standard library's `std::cyl_bessel_i`
+# has no scaled form and is not portable (see `bessel_modified.jl`), so the
+# call emits RK's own recorded algorithm, which an AD compiler differentiates
+# in the argument. The order is data: a derivative in it is not provided. The
+# guard reports a negative or infinite order or argument as a math domain
+# error before the recorded source runs; SpecialFunctions throws at an
+# infinite argument too. A NaN operand gives NaN.
+function _cpp_besselix(ctx, args)
+    length(args) == 2 || _cpp_error(ctx, "besselix with ", length(args),
+        " arguments is not translated yet; the two-argument form is")
+    order, argument = _cpp_value.(Ref(ctx), args)
+    order.T in (Float64, Int64, Int32) && argument.T === Float64 || _cpp_error(ctx,
+        "besselix requires a Float64 argument and a Float64 or integer order, got ",
+        Any[order.T, argument.T])
+    nu = _cpp_name!(ctx, :bessel_order)
+    _cpp_line!(ctx, "auto $nu = static_cast<double>($(order.code));")
+    x = _cpp_name!(ctx, :bessel_argument)
+    _cpp_line!(ctx, "auto $x = $(argument.code);")
+    _cpp_guard!(ctx, "$nu < 0 || $x < 0 || std::isinf($nu) || std::isinf($x)", 4,
+                "std::domain_error(\"RK besselix domain\")")
+    _cpp_call(ctx, _besselix_nonnegative, Any[_CppValue(nu, Float64), _CppValue(x, Float64)])
+end
+
 # The C++ standard library's error functions are total: every finite or
 # infinite operand has a value and NaN propagates, so neither runtime mode
 # needs a domain guard or an error channel for them.
@@ -808,6 +849,40 @@ function _cpp_branch_recipe(ctx, recipe::Recipe, op::_KernelSourceOp, args)
     _cpp_lambda(ctx, source; locals = Dict{Symbol,Any}(zip(names, args)),
                 mod = _kernel_endpoint_source_module(op), captures = _jax_captures(op.f.call),
                 arguments = names)
+end
+
+# A source record is lowered from its generated body, the code native runs.
+# `source` is the recipe source that body was compiled from, when the record
+# is a recipe's own operation.
+function _cpp_source_call(ctx, f::_KernelSource, args, source = _NO_KERNEL_SOURCE)
+    params, body, captures = _jax_op_body(f)
+    source === _NO_KERNEL_SOURCE || (body = _embedded_originals(body, source))
+    _cpp_lambda(ctx, body; locals = Dict{Symbol,Any}(zip(params, args)),
+                mod = _kernel_endpoint_source_module(f), captures, arguments = params)
+end
+
+# A composed call inside a source recipe, such as `normal(a, b).cdf(x)` in an
+# authored loop, is spliced into the recipe with the callee's operations
+# embedded as objects. The generated body keeps execution copies of them, and
+# the copy of a prepared kernel, such as a law's `standardized` child inside
+# a lazy arm of its endpoint, has no plan (`_execution_copy_object`). The
+# recipe source keeps the objects themselves, so the body is lowered with each
+# copy replaced by its object (`_embedded_originals`). The lowered code is
+# otherwise the generated body's, as before.
+function _cpp_source_recipe(ctx, recipe::Recipe, op::_KernelSourceOp, args)
+    f = op.f isa Union{_KernelSplit,_KernelReduction} ? op.f.call : op.f
+    f isa _KernelSource && _has_source(recipe) || return _cpp_call(ctx, op.f, args)
+    _cpp_source_call(ctx, f, args, recipe.source)
+end
+
+# A prepared kernel called as a value is lowered from its plan. An execution
+# copy keeps the compiled body and discards the plan, so it has nothing to
+# lower: say so instead of emitting a call with no value.
+function _cpp_prepared_call(ctx, kernel::PreparedKernel, args)
+    kernel.plan === _EXECUTION_PLAN && _cpp_error(ctx, "the embedded prepared kernel for `",
+        join((v.name for v in outputs(kernel)), ", "),
+        "` is an execution copy whose plan was discarded, so it has no source to emit")
+    _cpp_plan_call(ctx, kernel.plan, args)
 end
 
 function _cpp_authored_check(ctx, ::_AuthoredInputCheck{T,Name}, args) where {T,Name}
@@ -851,7 +926,7 @@ function _cpp_plan_body!(ctx, plan::Plan, values)
             _cpp_error(ctx, "bound numerical data must remain runtime HAVE inputs")
         elseif op isa _KernelSourceOp
             op.f isa _KernelBranch ? _cpp_branch_recipe(ctx, recipe, op, args) :
-                _cpp_call(ctx, op.f, args)
+                _cpp_source_recipe(ctx, recipe, op, args)
         elseif op isa _AuthoredScanOp
             _cpp_scan!(ctx, op, args)
         elseif op isa _AuthoredPlateOp

@@ -1806,6 +1806,16 @@ function _cell_value_types(p::Plan; argument_types = nothing,
                      !(canon_id(p.graph, v.id) in bound) ?
                      valtype(v) : T for (v, T) in zip(r.inputs, input_types)]
         form = get!(() -> _cell_form(r; outlined = r.id in outlined), known, r)
+        # `s * a` with a number `s` scales `a` (Base's elementwise method,
+        # `_cell_elementwise_arithmetic`); the product form's left factor must
+        # be an array, so it has no rows of `s` to read.
+        if form !== nothing && form.kind === :product
+            factor = findfirst(==(:factor), form.roles)
+            if factor !== nothing && inputs[factor] isa Type && inputs[factor] <: Number
+                scaled = _cell_arithmetic_form(r, inputs; outlined = r.id in outlined)
+                scaled === nothing || (known[r] = form = scaled)
+            end
+        end
         if form === nothing
             form = _cell_arithmetic_form(r, inputs; outlined = r.id in outlined)
             form === nothing &&
@@ -2238,7 +2248,10 @@ function _cell_bound_capture_check(p::Plan, producers, static_type, known, outli
                 _cell_position_extents(rows, Tuple(extents))
         end
         f.kind === :hcat && return shapes[cid] = _cell_hcat_shape(Tuple(parts))
-        f.kind === :array_arithmetic && return shapes[cid] = Base.promote_shape(parts...)
+        # One array operand (`-a`, `s * a`) has its own shape; `a ± b` (and
+        # `a + b + c`) checks them as Base's `promote_shape` does, pairwise.
+        f.kind === :array_arithmetic && return shapes[cid] =
+            foldl(Base.promote_shape, parts)
         full = _plate_broadcast_shape(Tuple(parts))
         f.kind === :reduce || return shapes[cid] = full
         (; dims, drop) = f.reduction
@@ -2418,8 +2431,9 @@ _cell_row_role(role) =
 
 # `outlined` are the ids of the recipes a cell lowering outlined (`_cell_outline`);
 # `blocked`, when given, collects the ids of the producers whose values a reader
-# asks for at rows but that have no row form; `known` keeps the forms of recipes
-# already analyzed, by recipe.
+# asks for at rows but that have no row form, or a product's form that lacks the
+# shape the read needs because its right operand is an expression; `known` keeps
+# the forms of recipes already analyzed, by recipe.
 function _cell_pushdowns(p::Plan; outlined::Set{Int} = Set{Int}(),
                          blocked::Union{Nothing,Set{Int}} = nothing,
                          known::IdDict{Recipe,Any} = IdDict{Recipe,Any}(),
@@ -2531,6 +2545,11 @@ function _cell_pushdowns(p::Plan; outlined::Set{Int} = Set{Int}(),
         end
         if !fits(cid, role)
             refused[cid] = :unshaped
+            # A product whose right operand is an expression knows its shape
+            # once that operand is outlined into a value of its own.
+            f = form(cid)
+            blocked === nothing || f.kind !== :product || f.operand != 0 ||
+                push!(blocked, only(producers[cid]).id)
             return
         elseif !operands_fit(cid)
             refused[cid] = :operands
@@ -2645,7 +2664,10 @@ function _cell_named_operand(parent::Expr, child)
     parent.args[1] isa GlobalRef &&
         _cell_row_method(_cell_binding(parent.args[1], nothing)) !== nothing && return true
     name = _kernel_split_callee_name(parent.args[1])
-    _symbol_in(name, (:vcat, :hcat, :*, :vec, :dropdims, :transpose, :adjoint)) &&
+    # Undotted `+`, `-`, `/` and `\` read their operands by name too: Base's
+    # array arithmetic (`_cell_arithmetic_form`), as in `-((t ./ theta) .^ omega)`.
+    _symbol_in(name, (:vcat, :hcat, :*, :+, :-, :/, :\, :vec, :dropdims, :transpose,
+                      :adjoint)) &&
         return !(child isa Expr && child.head in (:parameters, :kw))
     # The operand of a reduction over axes (`sum(x; dims = 2)`): the row forms
     # read it by name; a keyword is not an operand.
@@ -2656,28 +2678,47 @@ end
 
 # The split parts of recipe `r` (`_partial_split_parts`) with the nodes to
 # outline whole marked, or `nothing`: each node in a named-operand position
-# that holds no such node itself. A node holding a marked one is split around
-# it (`_partial_emit_split!`).
+# that holds no such node itself, and each right operand of a product `A * B`
+# whatever it holds. The product reads that operand whole, so nothing inside
+# it is read at rows, and its row form needs it named to know its shape
+# (`z * transpose(tau .* L)` reads as `Lt = transpose(tau .* L); z * Lt`). A
+# node holding a marked one is split around it (`_partial_emit_split!`).
 function _cell_outline_nodes(r::Recipe)
-    length(r.outputs) == 1 && !r.effectful || return nothing
-    # The strict boundaries also separate an undotted scalar argument of a
-    # broadcast (`sd .* (z .- total / n)`), which runs once before it either way.
+    found = _cell_outline_alternatives(r)
+    isempty(found) ? nothing : first(found)
+end
+# Every decomposition of `r` that marks a node, the ordinary split boundaries
+# first. The strict boundaries also separate an undotted scalar argument of a
+# broadcast (`sd .* (z .- total / n)`), which runs once before it either way,
+# and an undotted operand such as `-cl` in `exp.(-cl .* t) ./ exp(lv)`, where
+# the ordinary boundaries outline only `exp(lv)`: a cell lowering tries the
+# next one when an outline leaves its recipe without rows
+# (`_cell_outlined_pushdowns`).
+function _cell_outline_alternatives(r::Recipe)
+    found = Any[]
+    length(r.outputs) == 1 && !r.effectful || return found
     for factors in (false, true)
         parts = _partial_split_parts(r; factors)
-        found = parts === nothing ? nothing : _cell_marked_nodes(r, parts)
-        found === nothing || return found
+        marked = parts === nothing ? nothing : _cell_marked_nodes(r, parts)
+        marked === nothing || push!(found, marked)
     end
-    nothing
+    found
 end
 function _cell_marked_nodes(r::Recipe, parts)
     nodes = parts.split.nodes
     index = IdDict{Any,Int}(node.expr => i for (i, node) in enumerate(nodes))
     named = falses(length(nodes))
+    whole = falses(length(nodes))
     function walk(ex)
         ex isa Expr && !(ex.head in (:quote, :inert)) || return
-        for child in (_cell_dotted_call(ex) ? ex.args[2].args : ex.args)
+        product = ex.head === :call && length(ex.args) >= 3 &&
+            _kernel_split_callee_name(ex.args[1]) === :*
+        for (position, child) in enumerate(_cell_dotted_call(ex) ? ex.args[2].args : ex.args)
             i = get(index, child, 0)
-            i == 0 || (named[i] = _cell_named_operand(ex, child))
+            if i != 0
+                named[i] = _cell_named_operand(ex, child)
+                whole[i] = named[i] && product && position >= 3
+            end
             walk(child)
         end
     end
@@ -2686,7 +2727,17 @@ function _cell_marked_nodes(r::Recipe, parts)
     below = falses(length(nodes))
     for (i, node) in enumerate(nodes)          # post-order: kids come first
         below[i] = any(k -> named[k] || below[k], node.kids)
-        marked[i] = named[i] && !below[i]
+        marked[i] = named[i] && (whole[i] || !below[i])
+    end
+    # A node outlined whole holds its subexpressions: none is outlined apart.
+    function unmark!(i)
+        for k in nodes[i].kids
+            marked[k] = false
+            unmark!(k)
+        end
+    end
+    for i in reverse(eachindex(nodes))        # parents before their kids
+        marked[i] && whole[i] && unmark!(i)
     end
     any(marked) ? (; parts, marked = collect(marked)) : nothing
 end
@@ -3395,9 +3446,11 @@ function _cell_outlined_pushdowns(p::Plan; argument_types = nothing)
     p = _fuse_authored_plate_chains(p; cells_only = true)
     known = IdDict{Recipe,Any}()
     byid = Dict(r.id => r for r in p.recipes)
-    candidates = Dict{Int,Any}()
+    candidates = Dict{Int,Vector{Any}}()
     candidate(id) = haskey(byid, id) ?
-        get!(() -> _cell_outline_nodes(byid[id]), candidates, id) : nothing
+        get!(() -> _cell_outline_alternatives(byid[id]), candidates, id) : Any[]
+    # The outline of each kept recipe, by its position in `candidates`.
+    attempt = Dict{Int,Int}()
     kept = Dict{Int,Any}()
     refused = Set{Int}()
     while true
@@ -3412,16 +3465,24 @@ function _cell_outlined_pushdowns(p::Plan; argument_types = nothing)
         expanded === q || return _cell_outlined_pushdowns(expanded; argument_types)
         lost = Int[id for id in keys(kept) if cells === nothing || !(id in cells.recipes)]
         if !isempty(lost)
-            union!(refused, lost)
-            foreach(id -> delete!(kept, id), lost)
+            # A recipe whose outline left it without rows tries its next one.
+            for id in lost
+                attempt[id] += 1
+                if attempt[id] <= length(candidates[id])
+                    kept[id] = candidates[id][attempt[id]]
+                else
+                    push!(refused, id)
+                    delete!(kept, id)
+                end
+            end
             continue
         end
         new = Int[id for id in blocked if !haskey(kept, id) && !(id in refused) &&
-                  candidate(id) !== nothing]
+                  !isempty(candidate(id))]
         isempty(new) && return _cell_compose_unpushed(q, cells) do composed
             _cell_outlined_pushdowns(composed; argument_types)
         end
-        foreach(id -> kept[id] = candidates[id], new)
+        foreach(id -> (attempt[id] = 1; kept[id] = first(candidates[id])), new)
     end
 end
 
@@ -3505,9 +3566,10 @@ function _cell_partition_regions(p::Plan, cells, groups)
     members(key) = key > 0 ? Int[key] : sets[key]
     # Do not add guards where row demand already accounts for all numerical
     # work. In particular a source view is only metadata, not a whole read.
-    # A region that reads a port of its sum's separability rule directly (a
-    # scalar coordinate `u[7]`) is kept even without array work: unguarded, an
-    # empty partition would read another partition's coordinates.
+    # A scalar calculation that reads an array (for example `u[7]`) also
+    # needs the guard. An authored argument check can keep that scalar out of
+    # the row representation above; an empty partition must still skip both
+    # the read and its check. This does not depend on a separability rule.
     views = _cell_input_views(p; types = cells.types)
     ruled = Dict{Int,Set{ValueId}}()
     for r in p.recipes
@@ -3525,6 +3587,8 @@ function _cell_partition_regions(p::Plan, cells, groups)
         r.op isa _AuthoredPlateCellOp && continue
         (any(v -> !(cid(v) in views) && get(cells.types, cid(v), Any) <: AbstractArray,
              r.outputs) ||
+         (any(v -> get(cells.types, cid(v), Any) <: Number, r.outputs) &&
+          any(v -> get(cells.types, cid(v), Any) <: AbstractArray, r.inputs)) ||
          any(v -> cid(v) in ruled_by(owner), r.inputs)) && push!(needed, owner)
     end
     # Shared work's guard is its sums' guards, so each of them is guarded too.
@@ -3942,7 +4006,9 @@ function _cell_compute_shape!(e::_CellEmitter, cid::ValueId)
         Expr(:call, _cell_ref(:_cell_column_shape), only(parts)) :
         f.kind === :position_map ? _cell_position_shape_expr!(e, r, f, parts, input_shape) :
         f.kind === :hcat ? Expr(:call, _cell_ref(:_cell_hcat_shape), Expr(:tuple, parts...)) :
-        f.kind === :array_arithmetic ? Expr(:call, GlobalRef(Base, :promote_shape), parts...) :
+        f.kind === :array_arithmetic ? foldl(parts) do x, y
+            Expr(:call, GlobalRef(Base, :promote_shape), x, y)
+        end :
         Expr(:call, _cell_ref(:_plate_broadcast_shape), Expr(:tuple, parts...))
     f.kind === :reduce && (shape = Expr(:call, _cell_ref(:_cell_reduce_shape), shape,
         Val(f.reduction.dims), Val(f.reduction.vec), Val(f.reduction.drop)))

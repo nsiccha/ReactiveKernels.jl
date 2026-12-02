@@ -2536,7 +2536,8 @@ function _array_prior_stmts!(stmts::Vector{Expr}, terms::Vector{Any},
             push!(pointwise, p.name => Symbol(p.args.broadcast ? :_ppl_pw_prior_ : :_ppl_prior_, p.name))
             _record_density!(density_sites, stmts, :prior, p.name, node;
                 pointwise = p.args.broadcast ? Symbol(:_ppl_pw_prior_, p.name) : nothing,
-                count = p.args.broadcast ? prod(dims) : 1)
+                count = p.args.broadcast ? prod(dims) : 1,
+                positions = p.args.broadcast ? _array_density_positions(layout, p, dims) : nothing)
             continue
         end
         # A data-sized array keeps one program for every extent: its density
@@ -2673,9 +2674,24 @@ function _array_prior_stmts!(stmts::Vector{Expr}, terms::Vector{Any},
             float64_inputs, cell_names, shared_categorical)
         push!(pointwise, p.name => :(reshape($(Symbol(:_ppl_pw_prior_, p.name)), size($(p.name)))))
         _record_density!(density_sites, stmts, :prior, p.name, node;
-            pointwise = Symbol(:_ppl_pw_prior_, p.name), count = prod(dims))
+            pointwise = Symbol(:_ppl_pw_prior_, p.name), count = prod(dims),
+            positions = _array_density_positions(layout, p, dims))
     end
     return nothing
+end
+
+# The linear positions of a multi-axis array's density events, for their
+# catalogue plate (`_record_density!`): `1:n`, `n` read from data as the
+# program reads the array's axes (its packed block's, or a data array's own
+# length), never one binding's numbers. A one-axis array's densities are their
+# own plate domain (`nothing`).
+function _array_density_positions(layout, p::ArrayParameter, dims)
+    length(dims) > 1 || return nothing
+    i = layout === nothing ? nothing :
+        findfirst(e -> e.name === p.name && e.kind in (:array, :external), layout.entries)
+    n = i === nothing ? _read_length(p.name) :
+        foldl(_read_mul, _entry_axes(layout.entries[i]))
+    :(1:$n)
 end
 
 # The slice density of a slice array (`mv_slices.jl`), its arguments bound
