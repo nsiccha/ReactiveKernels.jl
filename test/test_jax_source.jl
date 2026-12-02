@@ -1366,8 +1366,9 @@ end
     @test_throws "more than one `Colon`" jax_source(jax_two_colons; have = (:x,), want = :total)
     # Column gathers need their extent on the second axis. Two row vectors
     # need Julia's Cartesian product, even when both are the same vector.
-    for k in (jax_gather_matrix_columns, jax_gather_matrix_cartesian)
-        @test_throws "beside another kept dimension" jax_source(k; have = (:M, :R), want = :total)
+    for (k, message) in ((jax_gather_matrix_columns, "beside another kept dimension"),
+                         (jax_gather_matrix_cartesian, "several index arrays"))
+        @test_throws message jax_source(k; have = (:M, :R), want = :total)
     end
     # refused: a scan over a range whose start is computed from a parameter
     # has no static length; it used to emit a `jnp.arange` of a traced value,
