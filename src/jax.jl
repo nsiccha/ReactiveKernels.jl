@@ -10236,7 +10236,7 @@ function _jax_recipe(ctx::_JaxContext, p::Plan, recipe::Recipe,
         # singleton repeats on that domain, including an empty one. Broadcast
         # only the mapped axes; a cell's stored trailing dimensions stay put.
         shape = _jax_fresh(ctx, :cell_shape)
-        _jax_emit!(ctx, shape * " = np.broadcast_shapes(" * join(shapes, ", ") * ")")
+        _jax_emit!(ctx, shape * " = jnp.broadcast_shapes(" * join(shapes, ", ") * ")")
         if ctx.mod.layout !== :chains
             widen = _jax_helper!(ctx, "_rk_broadcast_cell_axis", _JAX_BROADCAST_CELL_AXIS)
             call_args = [axis == "0" ? widen * "(" * arg * ", " * shape * ")" : arg
