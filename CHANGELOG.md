@@ -16,6 +16,22 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.486
+
+`cpp_source` generates static Enzyme reverse adapters for owned
+`scalar_derivative_rule` and `derivative_rule` calls with scalar results.
+The primal, augmented forward and reverse come from the rule's mathematical
+graph. Incomplete-gamma rules carry their shape partial through the value's
+loop instead of asking Enzyme to reverse that loop. Ordinary compilation
+continues to call the primal. Forward AD continues to differentiate the primal;
+no forward registration is emitted. Vector results remain unsupported.
+
+SpecialFunctions' `digamma(::Float64)` translates through Boost.Math, including
+its use in generated normalization rules. Such sources need Boost headers at
+C++ compilation time; the emitted C retains the Boost license notice. The
+C exporter runs Enzyme's `preserve-nvvm` pass before `enzyme`, so the generated
+registrations take effect. Native gamma evaluation remains unchanged.
+
 ## 0.1.487
 
 Rectangular collections of row values can be assembled with runtime width
@@ -41,22 +57,6 @@ rounding and checked integer-conversion operations. EpiNow2's growth trajectory
 uses `floor(Int, x)`, which previously failed during emission with an argument
 count error. Nonfinite or out-of-range results keep the integer-conversion
 error (portable status 7).
-
-## 0.1.485
-
-`cpp_source` generates static Enzyme reverse adapters for owned
-`scalar_derivative_rule` and `derivative_rule` calls with scalar results.
-The primal, augmented forward and reverse come from the rule's mathematical
-graph. Incomplete-gamma rules carry their shape partial through the value's
-loop instead of asking Enzyme to reverse that loop. Ordinary compilation
-continues to call the primal. Forward AD continues to differentiate the primal;
-no forward registration is emitted. Vector results remain unsupported.
-
-SpecialFunctions' `digamma(::Float64)` translates through Boost.Math, including
-its use in generated normalization rules. Such sources need Boost headers at
-C++ compilation time; the emitted C retains the Boost license notice. The
-C exporter runs Enzyme's `preserve-nvvm` pass before `enzyme`, so the generated
-registrations take effect. Native gamma evaluation remains unchanged.
 
 ## 0.1.485
 
