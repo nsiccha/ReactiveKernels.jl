@@ -13,6 +13,16 @@ struct _CppValue
 end
 _CppValue(code, T) = _CppValue(code, T, false)
 
+# Namespace-scope definitions one emission shares across all its contexts: the
+# generated functions of derivative-rule adapters (`cpp_rules.jl`), emitted once
+# per rule and argument types, before the exported function.
+mutable struct _CppHelpers
+    definitions::Vector{String}
+    cache::Dict{Any,Any}
+    prefix::String
+end
+_CppHelpers() = _CppHelpers(String[], Dict{Any,Any}(), "kernel")
+
 mutable struct _CppContext
     locals::Dict{Symbol,Any}
     source_module::Module
@@ -25,9 +35,10 @@ mutable struct _CppContext
     # The optional runtime parts the emitted body uses (`:ode`), shared by
     # every subcontext of one emission: only those parts join the runtime text.
     features::Set{Symbol}
+    helpers::_CppHelpers
 end
 _CppContext(mod::Module = Main) = _CppContext(Dict{Symbol,Any}(), mod, nothing,
-    String[], Set{String}(), String[], Any[], Dict{Symbol,Any}(), Set{Symbol}())
+    String[], Set{String}(), String[], Any[], Dict{Symbol,Any}(), Set{Symbol}(), _CppHelpers())
 
 _cpp_error(ctx, parts...) = throw(CppEmissionError(string(parts...) *
     (isempty(ctx.stack) ? "" : " (in " * join(reverse(ctx.stack), ", called from ") * ")")))
@@ -109,7 +120,7 @@ function _cpp_subcontext(ctx; mod = ctx.source_module, captures = ctx.captures,
     locals === nothing && (locals = copy(ctx.locals))
     locals[_CPP_MODE_KEY] = get(ctx.locals, _CPP_MODE_KEY, :exceptions)
     _CppContext(locals, mod, captures, String[], ctx.taken, ctx.stack, Any[], declarations,
-                ctx.features)
+                ctx.features, ctx.helpers)
 end
 function _cpp_lambda(ctx, body; locals = nothing, mod = ctx.source_module,
                      captures = ctx.captures, arguments = Symbol[])
@@ -711,12 +722,12 @@ function _cpp_call(ctx, f, args)
         return _cpp_prepared_call(ctx, f.kernel, args)
     elseif f isa KernelSpec
         return _cpp_plan_call(ctx, plan(f), args)
-    elseif f isa ScalarDerivativeRule
-        return _cpp_rule_primal(ctx, f, args)
     elseif f === rk_ode_rk45_tol
         return _cpp_ode_rk45(ctx, args)
     elseif f === rk_ode_bdf_tol
         _cpp_error(ctx, "`rk_ode_bdf_tol` (FBDF) has no C++ translation yet; `rk_ode_rk45_tol` has one")
+    elseif f isa Union{ScalarDerivativeRule,DerivativeRule}
+        return _cpp_derivative_rule_call(ctx, f, args)
     end
     external = _cpp_external_call(ctx, f, args)
     external === nothing || return external
@@ -759,10 +770,10 @@ function _cpp_log1mexp(ctx, args)
               "rk_cpp::log(-std::expm1($name)))", value.T)
 end
 
-function _cpp_rule_primal(ctx, rule::ScalarDerivativeRule{Name,N,Inputs,Primal}, args) where {Name,N,Inputs,Primal}
-    names, steps, returned = Primal
-    locals = Dict{Symbol,Any}(zip(names, args))
-    child = _cpp_subcontext(ctx; locals)
+# One cut body of a generated derivative rule (`derivative_rules.jl`): each step
+# `(outputs, index, arguments)` calls operation `index` of the cut's table, keeps
+# an authored declaration (`:local`) or runs an authored check (`nothing`).
+function _cpp_cut_steps!(child, steps, ops)
     declarations = Dict{Symbol,Any}()
     for (outputs, index, inputs) in steps
         if index === :local
@@ -774,11 +785,56 @@ function _cpp_rule_primal(ctx, rule::ScalarDerivativeRule{Name,N,Inputs,Primal},
             _cpp_authored_check(child, _rule_step_check(index), operands)
             continue
         end
-        value = _cpp_value(child, _cpp_call(child, rule.primal_ops[index], operands))
+        op = ops[index]
+        if op isa _RuleRegion
+            _cpp_rule_region!(child, op, outputs, operands)
+            continue
+        end
+        value = _cpp_value(child, _cpp_op_call(child, op, operands))
         target(name) = haskey(declarations, name) ? Expr(:(::), name, declarations[name]) : name
         lhs = outputs isa Symbol ? target(outputs) : Expr(:tuple, target.(outputs)...)
         _cpp_assign!(child, lhs, value)
     end
+    child
+end
+
+# A rule cut that runs a plate, a scan or a branch is one region whose source
+# plan is the same mathematical region (`_rule_region_cut`). Its body is emitted
+# in the cut's own scope, so each output, arrays included, is a local of the
+# cut (a helper returning several arrays would need reference-preserving
+# storage). The cut's encoding binds the region's outputs by name and declares
+# none of them.
+function _cpp_rule_region!(child, region::_RuleRegion, outputs, operands)
+    p = region.plan
+    length(operands) == length(p.have) || _cpp_error(child,
+        "a derivative region's argument count differs from its source plan")
+    names = outputs isa Symbol ? (outputs,) : outputs
+    length(names) == length(p.want) || _cpp_error(child,
+        "a derivative region's output count differs from its source plan")
+    body = _cpp_subcontext(child; locals = Dict{Symbol,Any}())
+    values = Dict(canon_id(p.graph, v.id) => a for (v, a) in zip(p.have, operands))
+    outs = _cpp_plan_body!(body, p, values)
+    append!(child.lines, body.lines)
+    for (name, value) in zip(names, outs)
+        child.locals[name] = value
+    end
+    child
+end
+
+# A recipe operation of a plan or a rule cut.
+function _cpp_op_call(ctx, op, args)
+    op isa _BoundConstant && _cpp_error(ctx, "bound numerical data must remain runtime HAVE inputs")
+    op isa _KernelSourceOp && return _cpp_call(ctx, op.f, args)
+    op isa _AuthoredScanOp && return _cpp_scan!(ctx, op, args)
+    op isa _AuthoredPlateOp && return _cpp_plate!(ctx, op, args)
+    _cpp_call(ctx, op, args)
+end
+
+function _cpp_rule_primal(ctx, rule::ScalarDerivativeRule{Name,N,Inputs,Primal}, args) where {Name,N,Inputs,Primal}
+    names, steps, returned = Primal
+    locals = Dict{Symbol,Any}(zip(names, args))
+    child = _cpp_subcontext(ctx; locals)
+    _cpp_cut_steps!(child, steps, rule.primal_ops)
     value = returned isa Symbol ? child.locals[returned] :
         _cpp_expr(child, Expr(:tuple, returned...))
     _cpp_line!(child, "return $(value.code);")
@@ -997,8 +1053,10 @@ _cpp_inline_hint() = raw"""
 #define REACTIVEKERNELS_CPP_INLINE_HINT_HPP
 #if defined(__GNUC__) || defined(__clang__)
 #define RK_CPP_INLINE_LAMBDA __attribute__((always_inline))
+#define RK_CPP_NOINLINE __attribute__((noinline))
 #else
 #define RK_CPP_INLINE_LAMBDA
+#define RK_CPP_NOINLINE
 #endif
 #endif
 """
@@ -1009,6 +1067,8 @@ _cpp_runtime() = _cpp_inline_hint() * raw"""
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <numeric>
 #include <stdexcept>
@@ -1134,6 +1194,8 @@ struct range {
   iterator end() const { return {0, 0, true}; }
 };
 template<class T> int64_t length(const view<T>& a) { return a.n; }
+template<class T> const T* data_of(const view<T>& a) { return a.data; }
+template<class T> const T* data_of(const std::vector<T>& a) { return a.data(); }
 template<class T> int64_t length(const std::vector<T>& a) { return static_cast<int64_t>(a.size()); }
 inline int64_t length(const range& a) {
   if (a.last < a.first) return 0;
@@ -1247,13 +1309,16 @@ end
 
 include("cpp_loops.jl")
 include("cpp_portable.jl")
+include("cpp_math.jl")
 include("cpp_ode.jl")
+include("cpp_rules.jl")
 cpp_source(p::Plan; types = nothing, name = :kernel, runtime = :exceptions) =
     _translate_in_latest_world(() -> _cpp_source(p, types, name, runtime), String)
 function _cpp_source(p::Plan, types, name, runtime)
     runtime in (:exceptions, :portable) || throw(ArgumentError("unknown C++ runtime `$runtime`"))
     occursin(r"^[A-Za-z_][A-Za-z0-9_]*$", String(name)) || throw(ArgumentError("invalid C++ function name `$name`"))
     ctx = _CppContext()
+    ctx.helpers.prefix = String(name)
     ctx.locals[_CPP_MODE_KEY] = runtime
     push!(ctx.taken, "rk_context")
     input_types = types === nothing ? Any[valtype(v) for v in p.have] :
@@ -1299,7 +1364,7 @@ function _cpp_source(p::Plan, types, name, runtime)
     else
         _cpp_error(ctx, "the C ABI output must be a numerical scalar or vector")
     end
-    "// Generated by ReactiveKernels.cpp_source.\n" * _cpp_runtime() * _cpp_feature_runtime(ctx) *
+    "// Generated by ReactiveKernels.cpp_source.\n" * _cpp_runtime() * _cpp_feature_runtime(ctx) * _cpp_helper_text(ctx) *
         "\nextern \"C\" " *
         return_type * " " * string(name) * "(" * join(args, ", ") * ") {\n" *
         join("  " .* ctx.lines, "\n") * "\n}\n"

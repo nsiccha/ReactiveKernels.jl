@@ -11,6 +11,8 @@ import SpecialFunctions
 
 ReactiveKernels._cpp_external_call(ctx, ::typeof(SpecialFunctions.loggamma), args) =
     ReactiveKernels._cpp_loggamma(ctx, args)
+ReactiveKernels._cpp_external_call(ctx, ::typeof(SpecialFunctions.digamma), args) =
+    ReactiveKernels._cpp_digamma(ctx, args)
 ReactiveKernels._cpp_external_call(ctx, ::typeof(SpecialFunctions.erf), args) =
     ReactiveKernels._cpp_error_function(ctx, "erf", args)
 ReactiveKernels._cpp_external_call(ctx, ::typeof(SpecialFunctions.erfc), args) =

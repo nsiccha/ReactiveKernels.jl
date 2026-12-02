@@ -16,6 +16,22 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.489
+
+`cpp_source` generates static Enzyme reverse adapters for owned
+`scalar_derivative_rule` and `derivative_rule` calls with scalar results.
+The primal, augmented forward and reverse come from the rule's mathematical
+graph. Incomplete-gamma rules carry their shape partial through the value's
+loop instead of asking Enzyme to reverse that loop. Ordinary compilation
+continues to call the primal. Forward AD continues to differentiate the primal;
+no forward registration is emitted. Vector results remain unsupported.
+
+SpecialFunctions' `digamma(::Float64)` translates through Boost.Math, including
+its use in generated normalization rules. Such sources need Boost headers at
+C++ compilation time; the emitted C retains the Boost license notice. The
+C exporter runs Enzyme's `preserve-nvvm` pass before `enzyme`, so the generated
+registrations take effect. Native gamma evaluation remains unchanged.
+
 ## 0.1.488
 
 `compose(graphs...)` preserves structural-CSE equivalences when independent
