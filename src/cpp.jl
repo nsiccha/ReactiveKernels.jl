@@ -22,9 +22,12 @@ mutable struct _CppContext
     stack::Vector{String}
     returns::Vector{Any}
     declarations::Dict{Symbol,Any}
+    # The optional runtime parts the emitted body uses (`:ode`), shared by
+    # every subcontext of one emission: only those parts join the runtime text.
+    features::Set{Symbol}
 end
 _CppContext(mod::Module = Main) = _CppContext(Dict{Symbol,Any}(), mod, nothing,
-    String[], Set{String}(), String[], Any[], Dict{Symbol,Any}())
+    String[], Set{String}(), String[], Any[], Dict{Symbol,Any}(), Set{Symbol}())
 
 _cpp_error(ctx, parts...) = throw(CppEmissionError(string(parts...) *
     (isempty(ctx.stack) ? "" : " (in " * join(reverse(ctx.stack), ", called from ") * ")")))
@@ -57,6 +60,7 @@ function _cpp_type(T)
     T === Bool && return "bool"
     T === Nothing && return "void"
     T <: AbstractUnitRange && return "rk_cpp::range"
+    T <: AbstractMatrix && return "rk_cpp::matrix<" * _cpp_type(eltype(T)) * ">"
     T <: AbstractVector && return "std::vector<" * _cpp_type(eltype(T)) * ">"
     T <: Tuple && return "std::tuple<" * join(_cpp_type.(fieldtypes(T)), ", ") * ">"
     T <: NamedTuple && return "std::tuple<" * join(_cpp_type.(fieldtypes(T)), ", ") * ">"
@@ -104,7 +108,8 @@ function _cpp_subcontext(ctx; mod = ctx.source_module, captures = ctx.captures,
     declarations = locals === nothing ? copy(ctx.declarations) : Dict{Symbol,Any}()
     locals === nothing && (locals = copy(ctx.locals))
     locals[_CPP_MODE_KEY] = get(ctx.locals, _CPP_MODE_KEY, :exceptions)
-    _CppContext(locals, mod, captures, String[], ctx.taken, ctx.stack, Any[], declarations)
+    _CppContext(locals, mod, captures, String[], ctx.taken, ctx.stack, Any[], declarations,
+                ctx.features)
 end
 function _cpp_lambda(ctx, body; locals = nothing, mod = ctx.source_module,
                      captures = ctx.captures, arguments = Symbol[])
@@ -164,6 +169,7 @@ function _cpp_assign!(ctx, lhs, value)
     if lhs isa Expr && lhs.head === :ref
         array = _cpp_value(ctx, _cpp_expr(ctx, lhs.args[1]))
         array.owned || _cpp_error(ctx, "writing a borrowed input is not permitted; allocate an owned result")
+        array.T <: AbstractMatrix && _cpp_error(ctx, "writing a matrix element is not translated yet")
         length(lhs.args) == 2 || _cpp_error(ctx, "only vector indexed writes are translated yet")
         value.T <: eltype(array.T) || (value = _cpp_call(ctx, eltype(array.T), Any[value]))
         child = _cpp_subcontext(ctx)
@@ -434,6 +440,7 @@ function _cpp_expr(ctx, ex)
         return _CppValue("(" * left * " " * string(ex.head) * " " * right * ")", Bool)
     elseif ex.head === :ref
         array = _cpp_value(ctx, _cpp_expr(ctx, ex.args[1]))
+        array.T <: AbstractMatrix && return _cpp_matrix_ref(ctx, array, ex.args[2:end])
         length(ex.args) == 2 || _cpp_error(ctx, "only vector indexing is translated yet")
         if array.T <: Union{Tuple,NamedTuple}
             return _cpp_call(ctx, getindex, Any[array, _cpp_expr(ctx, ex.args[2])])
@@ -628,6 +635,7 @@ function _cpp_call(ctx, f, args)
     elseif f === copy
         a = _cpp_value(ctx, only(args))
         a.T <: AbstractUnitRange && return a
+        a.T <: AbstractMatrix && _cpp_error(ctx, "copying a matrix is not translated yet")
         return _CppValue("rk_cpp::copy(" * a.code * ")", Vector{eltype(a.T)}, true)
     elseif f === sum || f === prod
         a = _cpp_value(ctx, only(args))
@@ -643,9 +651,12 @@ function _cpp_call(ctx, f, args)
             1 <= i <= fieldcount(a.T) || _cpp_error(ctx, "tuple index ", i, " is outside its structural fields")
             return _CppValue("std::get<$(i-1)>(" * a.code * ")", fieldtype(a.T, i), a.owned)
         end
+        a.T <: AbstractMatrix && return _cpp_matrix_at(ctx, a, args[2:end])
         code = "rk_cpp::at(" * a.code * ", " * _cpp_index(ctx, index) * ")"
         eltype(a.T) === Bool && (code = "static_cast<bool>($code)")
         return _CppValue(code, eltype(a.T))
+    elseif f === size
+        return _cpp_matrix_size(ctx, args)
     elseif f === Ref
         return only(args)
     elseif f in (zero, one, floatmax)
@@ -694,6 +705,10 @@ function _cpp_call(ctx, f, args)
         return _cpp_plan_call(ctx, plan(f), args)
     elseif f isa ScalarDerivativeRule
         return _cpp_rule_primal(ctx, f, args)
+    elseif f === rk_ode_rk45_tol
+        return _cpp_ode_rk45(ctx, args)
+    elseif f === rk_ode_bdf_tol
+        _cpp_error(ctx, "`rk_ode_bdf_tol` (FBDF) has no C++ translation yet; `rk_ode_rk45_tol` has one")
     end
     external = _cpp_external_call(ctx, f, args)
     external === nothing || return external
@@ -1189,6 +1204,26 @@ code uses explicit error propagation and call-owned storage without C++
 exceptions. Only scalar numerical buffer elements are currently supported.
 All allocations are retained until the call ends. Compiler/AD/export support
 must be validated separately; this mode alone does not establish it.
+
+A call of `rk_ode_rk45_tol` is translated in both runtimes into
+Boost.odeint's Dormand–Prince 5(4) solve with dense output, taking the steps
+Stan's `ode_rk45_tol` takes: a first step of 0.1 and at most `maxsteps` steps
+between two consecutive outputs. Such a source includes
+`<boost/numeric/odeint.hpp>`, so compiling it needs the Boost headers; any
+other source is unchanged and needs none. The right-hand side is a recorded
+`@traceable` function of `(t, y, args...)` returning a state-length vector.
+The result is the times-by-states matrix, read as `values[i, j]`, `values[k]`,
+`size(values)`, `size(values, d)`, `length`, `sum` or by iteration; slices,
+writes, `copy` and a matrix WANT are not translated yet. Values agree with
+native Julia's `DP5()` within the requested tolerances, not to rounding, and
+the two runtimes agree with each other bit for bit. A solve the method cannot
+complete (the step budget ran out, no step size was accepted, or the solution
+is not finite at an output) throws `rk_cpp::ode_solve_failure`, or returns
+status 9 in the portable runtime, where native throws
+`ReactiveKernels.ODESolveFailure`. Invalid arguments are the input, domain and
+overflow errors above (statuses 1, 4 and 8). What a right-hand side
+allocates in the portable runtime is released after each evaluation.
+`rk_ode_bdf_tol` has no C++ translation yet.
 """
 function cpp_source(spec::KernelSpec; have = _KERNEL_DEFAULT_BOUNDARY,
                     want = _KERNEL_DEFAULT_BOUNDARY, types = nothing, name = :kernel,
@@ -1200,6 +1235,7 @@ end
 
 include("cpp_loops.jl")
 include("cpp_portable.jl")
+include("cpp_ode.jl")
 cpp_source(p::Plan; types = nothing, name = :kernel, runtime = :exceptions) =
     _translate_in_latest_world(() -> _cpp_source(p, types, name, runtime), String)
 function _cpp_source(p::Plan, types, name, runtime)
@@ -1251,7 +1287,8 @@ function _cpp_source(p::Plan, types, name, runtime)
     else
         _cpp_error(ctx, "the C ABI output must be a numerical scalar or vector")
     end
-    "// Generated by ReactiveKernels.cpp_source.\n" * _cpp_runtime() * "\nextern \"C\" " *
+    "// Generated by ReactiveKernels.cpp_source.\n" * _cpp_runtime() * _cpp_feature_runtime(ctx) *
+        "\nextern \"C\" " *
         return_type * " " * string(name) * "(" * join(args, ", ") * ") {\n" *
         join("  " .* ctx.lines, "\n") * "\n}\n"
 end

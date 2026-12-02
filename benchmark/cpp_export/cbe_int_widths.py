@@ -39,7 +39,7 @@ GROUPS = ["binop", "icmp", "cast", "narrow", "select", "loop", "store", "load",
           "array", "struct", "aggregate", "gep", "pointer", "global", "call",
           "abi", "fp", "minmax", "abs", "count", "bswap", "bitreverse",
           "saturating", "overflow", "funnel", "expect", "switch", "vector",
-          "freeze"]
+          "mask", "freeze"]
 # Modules the exporter must refuse, with the text its diagnostic must contain.
 REFUSED = {
     "vector": ("vectors of integers that are not 8, 16, 32, 64 or 128 bits wide",
@@ -60,6 +60,11 @@ REFUSED = {
                             """@anchor = global i8 0
 define i48 @refused() {
   ret i48 ptrtoint (ptr @anchor to i48)
+}"""),
+    "bitcast": ("this conversion of an integer that is not",
+                """define <3 x i16> @refused(i48 %a) {
+  %v = bitcast i48 %a to <3 x i16>
+  ret <3 x i16> %v
 }"""),
     "volatile": ("volatile and atomic loads of an integer that is not",
                  """define i64 @refused(ptr %in) {
@@ -529,6 +534,43 @@ def vector(module, width):
     f.finish()
 
 
+def bool_mask(module, width):
+    """Bitcasts between an integer and the vector of i1 with one element per bit."""
+    kind = f"<{width} x i1>"
+    f = Function(module, f"mask_{width}", width)
+    a, b = f.operand(0, width), f.operand(1, width)
+    left = f.ins(f"bitcast i{width} {a} to {kind}")
+    right = f.ins(f"bitcast i{width} {b} to {kind}")
+    f.result(f.ins(f"bitcast {kind} {f.ins(f'xor {kind} {left}, {right}')} to i{width}"), width, 0)
+    lanes = "0"
+    for position, lane in enumerate((0, width // 2, width - 1)):
+        bit = f.ins(f"zext i1 {f.ins(f'extractelement {kind} {left}, i32 {lane}')} to i64")
+        lanes = f.ins(f"or i64 {lanes}, {f.ins(f'shl i64 {bit}, {position}')}")
+    f.emit(f"store i64 {lanes}, ptr {f.word('%out', 2)}")
+    # Whether any lane is set, as a vectorized loop with an early exit asks.
+    any_lane = f.ins(f"icmp ne i{width} {f.ins(f'bitcast {kind} {right} to i{width}')}, 0")
+    f.emit(f"store i64 {f.ins(f'zext i1 {any_lane} to i64')}, ptr {f.word('%out', 3)}")
+    f.finish()
+
+
+def compare_mask(module, lanes):
+    """The mask of a comparison of `lanes` doubles as an integer of `lanes` bits."""
+    kind, bools = f"<{lanes} x double>", f"<{lanes} x i1>"
+    f = Function(module, f"mask_compare_{lanes}", 128)
+    values = "poison"
+    for lane in range(lanes):
+        word = f.ins(f"load i64, ptr {f.word('%in', lane)}")
+        number = f.ins(f"bitcast i64 {word} to double")
+        values = f.ins(f"insertelement {kind} {values}, double {number}, i32 {lane}")
+    ones = ", ".join(["double 1.0"] * lanes)
+    below = f.ins(f"fcmp olt {kind} {values}, <{ones}>")
+    f.result(f.ins(f"bitcast {bools} {below} to i{lanes}"), lanes, 0)
+    unordered = f.ins(f"fcmp uno {kind} {values}, zeroinitializer")
+    any_lane = f.ins(f"icmp ne i{lanes} {f.ins(f'bitcast {bools} {unordered} to i{lanes}')}, 0")
+    f.emit(f"store i64 {f.ins(f'zext i1 {any_lane} to i64')}, ptr {f.word('%out', 2)}")
+    f.finish()
+
+
 def build(groups, widths=WIDTHS):
     module = Module()
     for width in widths:
@@ -597,8 +639,13 @@ def build(groups, widths=WIDTHS):
             switch(module, width)
         if "vector" in groups and width == c_bits(width):
             vector(module, width)  # other element widths are refused, see REFUSED
+        if "mask" in groups and width != c_bits(width):
+            bool_mask(module, width)  # the C widths belong to the vectors-of-i1 patch
         if "freeze" in groups:
             freeze(module, width)
+    if "mask" in groups:
+        for lanes in (2, 4):
+            compare_mask(module, lanes)
     return module
 
 

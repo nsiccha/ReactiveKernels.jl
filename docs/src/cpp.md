@@ -216,6 +216,7 @@ the graph.
 | 6 | Insufficient output capacity |
 | 7 | Inexact integer conversion |
 | 8 | Range or allocation-size overflow |
+| 9 | An [ODE solve](cpp-ode.md) failed |
 
 This example checks an inactive invalid access, two selected errors, recovery
 after a failed call, and the vector output interface. It compiles with C++
@@ -273,6 +274,8 @@ lifetimes need additional lowering. Borrowed arrays remain read-only.
 
 The status contract describes the emitted primal. It does not establish how
 an external AD tool handles failure of its own shadow or tape allocations.
+
+See [C++ ODE solves](cpp-ode.md) for `rk_ode_rk45_tol`.
 
 `cpp_source` emits the primal computation. It does not compile a library,
 produce gradients or establish support in an external Enzyme/LLVM-CBE pipeline.

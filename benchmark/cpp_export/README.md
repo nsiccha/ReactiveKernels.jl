@@ -15,6 +15,13 @@ python3 benchmark/cpp_export/export.py model.cpp /scratch/new-export \
   --cbe /path/to/llvm-cbe
 ```
 
+`--define NAME[=VALUE]` and `--isystem DIRECTORY` may be repeated. A unit that
+includes an emitted ODE solve needs the Boost headers:
+`--isystem /path/to/boost/include`.
+The emitted solver carries its Boost copyright and license notice. The driver
+retains `RK_CPP_THIRD_PARTY_NOTICE` comments through preprocessing and copies
+them into `kernel.c`, so a source package keeps the notice with its code.
+
 The first experiments used Enzyme `8fc3136ca458fff85e35b261bbdbddd8d6924513`.
 The current static-activity check uses native dogfood libEnzyme
 `952fea4f5fd736bd1093cd3781d4f393fc1012b6` with LLVM 21.1.8. That build
@@ -50,7 +57,25 @@ refuses that intrinsic, and it computes the cast wrongly without a diagnostic:
 it stores a vector of `i1` as one byte per element where LLVM uses one bit.
 It also extends `true` to 1 instead of all ones and does not reduce a vector
 truncated to `i1` to its low bit. `llvm-cbe-bool-vectors.patch` exports all of
-these with their LLVM meaning.
+these with their LLVM meaning. A mask whose lane count is not 8, 16, 32, 64 or
+128 is cast to an integer of that many bits, `i2` for two lanes of `double`;
+`llvm-cbe-int-widths.patch` exports that cast.
+
+LLVM passes a struct that does not fit in registers through a pointer: a call
+returns it into memory the caller names (`sret`), or reads a by-value argument
+from there (`byval`). Upstream llvm-cbe writes the first as an assignment and
+the second as a dereference, and takes the C type from the pointer, which has
+none. Unless the pointer is a local variable of exactly the struct's type, no
+C compiler accepts the result: `T x[2] = {f(), f()}` in C++ is enough when `T`
+is larger than 16 bytes. `llvm-cbe-compat.patch` writes both through the type
+the call names.
+
+A `select` with one condition between two whole vectors is what the vectorizer
+leaves where a guard decides whether a block of lanes is tested at all.
+Upstream llvm-cbe writes it through its per-element helper, passing the single
+condition where the helper takes a vector of them, which no C compiler
+accepts. `llvm-cbe-compat.patch` writes it as C's conditional operator between
+the two vector structs.
 
 Upstream llvm-cbe also copies the whole aggregate for every `insertvalue`.
 LLVM builds a structure, such as an Enzyme tape, with one `insertvalue` per
@@ -81,8 +106,9 @@ For Clang C compilation or C23, apply the accompanying
 order, and rebuild. The reduced regression `check_cbe_compat.sh` checks
 allocation attributes, local inline linkage, integer-to-boolean truncation,
 `freeze`, the bit counts, vectors of `i1`, `insertvalue` chains,
-floating-point class tests and calls after lowered intrinsics against LLVM's
-own code, and the stack frame of a chain. Details, limits and tested
+floating-point class tests, calls after lowered intrinsics, structs passed
+through pointers and whole-vector selects against LLVM's own code, and the
+stack frame of a chain. Details, limits and tested
 compilers are recorded in `llvm-cbe-compat.txt`.
 
 Generated C must be compiled and numerically tested independently. CBE erases

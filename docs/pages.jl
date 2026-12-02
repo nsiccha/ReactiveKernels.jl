@@ -13,6 +13,7 @@ const SITE_PAGES = [
         "Reusable buffers" => "nonallocating.md",
         "Graph inspection" => "visualization.md",
         "C++ source" => "cpp.md",
+        "C++ ODE solves" => "cpp-ode.md",
         "JAX source" => "jax.md",
         "JAX helpers and submodels" => "jax-helpers.md",
         "JAX host preparation" => "jax-host.md",
