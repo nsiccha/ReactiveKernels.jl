@@ -80,7 +80,11 @@ function _cell_factor_graph(p::Plan, original_ports, original_order;
                                   valtype(v) for v in p.have])
     argument_types = Any[haskey(bound, v.name) ? typeof(bound[v.name]) :
                          _cell_standin_type(valtype(v)) for v in p.have]
-    p = _fuse_authored_plate_chains(p)
+    # These inputs are supplied by this binding, rather than representative
+    # live values. Their types prove axes without fixing any data lengths.
+    bound_types = Dict{ValueId,Any}(canon_id(p.graph, v.id) => typeof(bound[v.name])
+                                   for v in p.have if haskey(bound, v.name))
+    p = _fuse_authored_plate_chains(p; have_types = bound_types)
     types = _uninferred_values!(_UninferredValue[], p, argument_types, Symbol[], true)
     known = Dict{ValueId,Any}(canon_id(p.graph, v.id) => bound[v.name]
                              for v in p.have if haskey(bound, v.name))

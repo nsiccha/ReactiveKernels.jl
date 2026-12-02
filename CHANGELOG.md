@@ -16,6 +16,13 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.491
+
+Cell factoring uses the types of bound inputs when composing producer plates.
+Weighted observations of joint cell latents now expose their gathered row
+terms through intervening plates. The composition proof uses input types;
+array lengths and values remain runtime data.
+
 ## 0.1.490
 
 Compiled reactive getters call shared dependency getters instead of copying
