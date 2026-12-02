@@ -274,6 +274,7 @@ function _prepare_bound!(cache::PreparationCache, g::Graph, @nospecialize(have),
     isempty(ports) && return prepare!(cache, g; have = have, want = want,
                                      passes = passes, on_error = on_error)
     _check_authored_bound(g, ports, data, _bound_declarations!(cache, g, graph_key))
+    ports, data = _partial_unique_bound(g, ports, data)
     # A binding checked under one set of type-stability settings never serves
     # another: its rebindings are not checked again. A partition's plan kernel
     # (`partition_plan_kernel`, lowered in plan mode) is another program of

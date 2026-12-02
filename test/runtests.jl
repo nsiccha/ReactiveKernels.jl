@@ -43,6 +43,7 @@ const _MATRIX_CORE_TESTS = (
     "test_zero_axis_plate.jl",
     "test_zero_axis_plate_ad.jl",
     "test_partial_evaluation.jl",
+    "test_bound_alias_values.jl",
     "test_bound_recipe_ids.jl",
     "test_shared_preparation.jl",
     "test_wide_prepared_call.jl",

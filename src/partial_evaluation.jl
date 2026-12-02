@@ -2276,6 +2276,7 @@ function partial_evaluation(p::Plan, bound, values; _data_cache = nothing)
         "partial evaluation received $(length(bound_values)) bound ports " *
         "but $(length(value_tuple)) bound values"))
     _check_authored_bound(p.graph, bound_values, value_tuple)
+    bound_values, value_tuple = _partial_unique_bound(p.graph, bound_values, value_tuple)
     p = _partial_split_bound(p, bound_values)
     p = _partial_bound_statistics(p, bound_values)
     p = _partial_index_runs(p, bound_values)
@@ -2962,6 +2963,32 @@ Base.@nospecializeinfer function _partial_bound_pairs(@nospecialize(bound))
         push!(data, last(entry))
     end
     ports, Tuple(data)
+end
+
+# HAVE is set-like (`plan`), including aliases introduced by structural CSE.
+# Its binding must use the same identities, while checking every supplied
+# value before a cached preparation can reuse the normalized boundary.
+# Equal values of different types are not interchangeable under dispatch.
+Base.@nospecializeinfer function _partial_unique_bound(g::Graph, ports::Vector{Value},
+                                                      @nospecialize(data::Tuple))
+    length(ports) < 2 && return ports, data
+    positions = Dict{ValueId,Int}()
+    keep = Int[]
+    for (i, port) in enumerate(ports)
+        cid = canon_id(g, port.id)
+        prior = get(positions, cid, 0)
+        if prior == 0
+            positions[cid] = i
+            push!(keep, i)
+        else
+            a, b = data[prior], data[i]
+            (a === b || (typeof(a) === typeof(b) && isequal(a, b))) ||
+                throw(ArgumentError("bound port $(port.name) has conflicting values " *
+                    "for the same canonical port"))
+        end
+    end
+    length(keep) == length(ports) && return ports, data
+    Value[ports[i] for i in keep], Tuple(data[i] for i in keep)
 end
 
 """

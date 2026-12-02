@@ -16,6 +16,15 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.481
+
+Bound preparation accepts several names for one canonical graph value when
+the supplied values have the same type and are `isequal`. The boundary binds
+that value once, including aliases introduced by common-subexpression
+elimination. Conflicting values still raise `ArgumentError`, on every binding
+even when the prepared program is cached. This applies to `prepare`,
+`prepare!` and direct `partial_evaluation`.
+
 ## 0.1.480
 
 Cached bound preparation respects `RK_READONLY_SLICES` when exemplars
