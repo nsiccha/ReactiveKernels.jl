@@ -16,6 +16,15 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.1.308
+
+NamedTuple fields in plate cells read their values without treating field
+labels as captured model names or lambda locals. This repairs binding a
+multi-history `@scan` inside a cell when only some of its named trajectories
+are needed, including the per-country Imperial renewal model. Authored
+NamedTuple cell values also retain their ordinary Julia captures, including
+`v -> (a = a * v,)` when `a` is shared outside the lambda.
+
 ## 0.1.306
 
 `jax_source(built, plan; structure = true)` adds the model's structure
@@ -41,15 +50,6 @@ bounded, besides identity). The map acts on its packed coordinates, so its
 location and log-scale are on that scale: for `level .~ LogNormal.(mu, sd)`,
 `mu` and `log(sd)`. A transform that mixes coordinates (simplex, ordered,
 Cholesky factors) is still refused, with a message saying so.
-
-## 0.1.308
-
-NamedTuple fields in plate cells read their values without treating field
-labels as captured model names or lambda locals. This repairs binding a
-multi-history `@scan` inside a cell when only some of its named trajectories
-are needed, including the per-country Imperial renewal model. Authored
-NamedTuple cell values also retain their ordinary Julia captures, including
-`v -> (a = a * v,)` when `a` is shared outside the lambda.
 
 ## 0.1.305
 
