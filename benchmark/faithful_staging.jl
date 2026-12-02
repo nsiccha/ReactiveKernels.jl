@@ -12,6 +12,8 @@
 #
 # Minimal env (BridgeStan only) so it builds fast. Re-execs the body.
 
+error("This historical comparison is retired: it depends on an excluded inference stack. See benchmark/README.md#retired-comparison-drivers.")
+
 import Pkg
 const _INNER = "RK_FAITHFUL_STAGING_INNER"
 const _BODY = joinpath(@__DIR__, "faithful_staging_body.jl")

@@ -6,6 +6,8 @@
 # graph. Its Bijectors pin is incompatible with the Turing/DynamicPPL benchmark
 # environment, so the results live in a separate receipt by construction.
 
+error("This historical comparison is retired: it depends on an excluded inference stack. See benchmark/README.md#retired-comparison-drivers.")
+
 import Pkg
 
 const _PRACTICALBAYES_INNER = "RK_PRACTICALBAYES_INNER"

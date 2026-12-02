@@ -5,6 +5,8 @@
 # Data loading, AD preparation, and first execution are retained separately from
 # steady-state value-and-gradient timing and allocation measurements.
 
+error("This historical comparison is retired: it depends on an excluded inference stack. See benchmark/README.md#retired-comparison-drivers.")
+
 import Pkg
 
 const _MNIST_LOGISTIC_AD_INNER = "RK_MNIST_LOGISTIC_AD_INNER"

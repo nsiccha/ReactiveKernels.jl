@@ -14,6 +14,8 @@
 # Write a receipt with --output=<path>. Quick smoke: prefix RK_EVAL_SIZES=16,64
 # and/or RK_EVAL_ROUNDS=20.
 
+error("This historical comparison is retired: it depends on an excluded inference stack. See benchmark/README.md#retired-comparison-drivers.")
+
 import Pkg
 
 const _COMPARISON_INNER = "RK_EVAL_COMPARISON_INNER"
@@ -24,7 +26,7 @@ function _run_pinned_comparison()
     root = normpath(joinpath(@__DIR__, ".."))
     sha = readchomp(`git -C $root rev-parse HEAD`)
     mktempdir(prefix = "reactivekernels-eval-comparison-") do environment
-        _with_serial_pkg_precompile() do
+        _with_pkg_setup() do
             Pkg.activate(environment)
             Pkg.develop(path = root)
             Pkg.add([
