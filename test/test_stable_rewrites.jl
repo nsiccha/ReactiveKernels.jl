@@ -56,6 +56,41 @@ _close(x, oracle; rtol = 1e-13, atol = 1e-300) =
     return out
 end
 
+@kernel stable_guarded_denominator(u::Float64, y::Float64, take::Bool) = begin
+    scale = 1.0 * exp(u)
+    out = y / (take ? scale : sqrt(-y))
+    return out
+end
+
+@testset "a lazy denominator keeps its choice and ordinary reverse" begin
+    k = prepare(stable_guarded_denominator)
+    literal = prepare(stable_guarded_denominator; simplify = false)
+    # The untaken square root would throw. The selected reciprocal instead
+    # stays finite beyond exp's range, including its ordinary derivative.
+    @test k(800.0, 2.0, true) == 0.0
+    @test _scalar_reverse(k, 800.0, 2.0, true) == 0.0
+    @test k(800.0, -4.0, false) == -2.0
+    @test _scalar_reverse(k, 800.0, -4.0, false) == 0.0
+    @test_throws DomainError k(0.0, 2.0, false)
+    for u in (-20.0, 0.4, 20.0), take in (false, true)
+        @test k(u, -4.0, take) ≈ literal(u, -4.0, take) rtol = 1e-14
+        @test _scalar_reverse(k, u, -4.0, take) ≈
+            _scalar_reverse(literal, u, -4.0, take) rtol = 1e-14
+    end
+    # The numerator precedes the condition, and neither is duplicated.
+    events = Int[]
+    ast = :((u, events) -> begin
+        (push!(events, 1); 2.0) / if (push!(events, 2); true)
+            exp(u)
+        else
+            error("inactive denominator")
+        end
+    end)
+    rewritten = RK._stable_rewrites(ast, ())
+    @test eval(rewritten)(800.0, events) == 0.0
+    @test events == [1, 2]
+end
+
 @testset "log(exp(u)) across statements: finite where the literal is not" begin
     k = prepare(stable_roundtrip)
     literal = prepare(stable_roundtrip; simplify = false)

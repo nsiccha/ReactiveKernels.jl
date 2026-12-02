@@ -16,6 +16,18 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.480
+
+A positive scale with a restricted Student prior and a Normal likelihood now
+keeps the native sampler value and ordinary reverse gradient finite when
+`exp(u)` overflows. A guarded plate arm whose bound work has been cached keeps
+its checked residual graph visible to stable rewrites. The pass follows local
+definitions within that arm and rewrites division by a unit-scaled exponential,
+including a lazy conditional denominator. The numerator still runs once before
+the condition; inactive arms, local declarations and input checks stay in place.
+The regression compares coordinates 710 and 800 to a BigFloat density and
+analytic gradient, in both sampler allocation modes.
+
 ## 0.1.479
 
 A Student-t or Cauchy kernel at an exponential reads its logarithm again in a

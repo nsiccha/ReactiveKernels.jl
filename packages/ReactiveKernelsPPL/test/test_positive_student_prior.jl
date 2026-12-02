@@ -14,6 +14,21 @@ const _PSP_MODEL = :(begin
     y .~ Normal.(0, w)
 end)
 
+# `restricted` keeps the original Student density without a log(2)
+# renormalizer (SupportOverride in contract.jl; unlike a normalized half law).
+function _psp_oracle(u, data)
+    setprecision(BigFloat, 256) do
+        v = BigFloat(data[:nu])
+        z2 = exp.(2 .* BigFloat.(u))
+        residual2 = BigFloat.(data[:y]).^2 ./ z2
+        normalizer = loggamma((v + 1) / 2) - loggamma(v / 2) -
+            log(v * big(pi)) / 2 - log(2big(pi)) / 2
+        value = sum(normalizer .- (v + 1) / 2 .* log1p.(z2 ./ v) .- residual2 ./ 2)
+        gradient = .-(v + 1) .* z2 ./ (v .+ z2) .+ residual2
+        value, gradient
+    end
+end
+
 function _psp_check(nu, nonallocating)
     data = Dict(:y => [0.3 * sin(i) + 0.1 * cos(3i) for i in 1:40], :nu => nu)
     plan = lower_rkppl(_PSP_MODEL, keys(data); conditioned = (:y,))
@@ -34,6 +49,9 @@ function _psp_check(nu, nonallocating)
         g, gl = similar(u), similar(u)
         v = first(sampler_value_and_gradient!(q, g, u))
         vl = first(sampler_value_and_gradient!(literal, gl, u))
+        expected, expected_gradient = _psp_oracle(u, data)
+        @test v ≈ expected rtol = 1e-13
+        @test g ≈ expected_gradient rtol = 1e-12 atol = 1e-12
         @test v ≈ vl rtol = 1e-13
         @test g ≈ gl rtol = 1e-12 atol = 1e-12
     end
@@ -44,16 +62,7 @@ function _psp_check(nu, nonallocating)
     overflow = copy(u0)
     overflow[1], overflow[end] = 710.0, 800.0
     @test isinf(exp(overflow[1])) && isinf(exp(overflow[end]))
-    expected, expected_gradient = setprecision(BigFloat, 256) do
-        v = BigFloat(nu)
-        z2 = exp.(2 .* BigFloat.(overflow))
-        residual2 = BigFloat.(data[:y]).^2 ./ z2
-        normalizer = loggamma((v + 1) / 2) - loggamma(v / 2) -
-            log(v * big(pi)) / 2 + log(big(2)) - log(2big(pi)) / 2
-        value = sum(normalizer .- (v + 1) / 2 .* log1p.(z2 ./ v) .- residual2 ./ 2)
-        gradient = .-(v + 1) .* z2 ./ (v .+ z2) .+ residual2
-        value, gradient
-    end
+    expected, expected_gradient = _psp_oracle(overflow, data)
     g, gl = similar(overflow), similar(overflow)
     value = first(sampler_value_and_gradient!(q, g, overflow))
     @test isfinite(value) && all(isfinite, g)
@@ -71,4 +80,19 @@ _psp_bytes(q, g, u) = @allocated sampler_value_and_gradient!(q, g, u)
     for nu in (1.0, 4.0), nonallocating in (true, false)
         _psp_check(nu, nonallocating)
     end
+end
+
+_psp_nodes(x) = 0
+_psp_nodes(x::Expr) = 1 + sum(_psp_nodes, x.args; init = 0)
+@testset "positive scale plate bodies stay bounded as data grows" begin
+    sizes = Int[]
+    for n in (0, 3, 19)
+        data = Dict(:y => zeros(n), :nu => 1.0)
+        plan = lower_rkppl(_PSP_MODEL, keys(data); conditioned = (:y,))
+        bound = bind_data(plan, data)
+        q = prepare_query(build_kernel(bound), bound, :sampler)
+        @test q(zeros(n)) ≈ -1.5n * log(2pi) atol = 1e-13
+        n == 0 || push!(sizes, _psp_nodes(ReactiveKernels.code_expr(q)))
+    end
+    @test sizes[2] <= sizes[1] + 10
 end
