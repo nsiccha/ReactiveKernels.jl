@@ -3605,7 +3605,7 @@ function _base_number_literals(ex, mod::Module, model_names::AbstractSet)
     # A call's head is a function, never a number, and a keyword's name stays
     # a name: the shorthand `f(x; pi)` is Julia's `f(x; pi = pi)`.
     function literal(k, a)
-        k == 1 && ex.head in (:call, :kw) && return a
+        k == 1 && _symbol_in(ex.head, (:call, :kw)) && return a
         ex.head === :parameters && a isa Symbol || return _base_number_literals(a, mod, model_names)
         number = _base_number(a, mod, model_names)
         return number === nothing ? a : Expr(:kw, a, number)
@@ -8399,7 +8399,7 @@ function _scope_program_edits(sm, gen, call, ctx, data, returns::Bool)
         target = _merge_scope_target(_merge_edit_lhs(raw))
         cell = target.cell === nothing ? nothing :
             (length(scope.path) + first(target.cell), last(target.cell))
-        cell === nothing || !haskey(substitutions, last(cell)) || _sfail(
+        cell === nothing || !_symbol_haskey(substitutions, last(cell)) || _sfail(
             "merge scoped target `$(repr(_merge_edit_lhs(raw)))` of submodel " *
             "`$(sm.name)` names its cell index `$(last(cell))`, which is also " *
             "an argument or local of `$(sm.name)`; give the index another name")
@@ -9224,7 +9224,7 @@ end
 function _scope_cell_position(ctx::_ScopeExpansion, scope::SubmodelScope)
     for k in 1:length(scope.path)
         prefix = scope.path[1:k]
-        any(s -> s.per_cell && s.path == prefix, ctx.scopes) && return k
+        any(s -> s.per_cell && s.path === prefix, ctx.scopes) && return k
     end
     return length(scope.path)
 end
@@ -9236,7 +9236,7 @@ end
 function _cell_lhs_unindexed(lhs, ivar::Symbol, identifiers)
     lhs isa Expr || return nothing
     if Meta.isexpr(lhs, :ref, 2) && lhs.args[2] === ivar && lhs.args[1] isa Symbol
-        return lhs.args[1] in identifiers ? lhs.args[1] : nothing
+        return _symbol_in(lhs.args[1], identifiers) ? lhs.args[1] : nothing
     elseif lhs.head === :ref
         root = _cell_lhs_unindexed(lhs.args[1], ivar, identifiers)
         return root === nothing ? nothing : Expr(:ref, root, lhs.args[2:end]...)
@@ -9302,7 +9302,7 @@ function _cell_program_edits(sm, stmts, scope, ivar::Symbol, ctx::_ScopeExpansio
     prepend!(ctx.rewrites, variant_edits)
     direct(target) = target !== nothing && target.cell !== nothing &&
         first(target.cell) == position && length(target.path) == length(scope.path) + 1 &&
-        target.path[1:end-1] == scope.path
+        target.path[1:end-1] === scope.path
     any(edit -> direct(_merge_scope_target(_merge_edit_lhs(first(edit)))), ctx.rewrites) ||
         return stmts
     identifiers = Set{Symbol}(values(scope.locals))
@@ -9317,7 +9317,7 @@ function _cell_program_edits(sm, stmts, scope, ivar::Symbol, ctx::_ScopeExpansio
         end
         # The index on the left-hand side binds the cell index, as a plate's
         # loop variable binds it in the cell.
-        index = last(target.cell)
+        index = last(target.cell)::Symbol
         if index !== ivar
             ivar in _all_symbols!(Set{Symbol}(), edit) && _sfail(
                 "merge scoped target `$(repr(_merge_edit_lhs(edit)))` binds the cell " *
@@ -9349,7 +9349,7 @@ end
 # The reason a scoped `merge` statement or pin left after expansion names no
 # statement, for its error.
 function _unmatched_scoped_edit(ctx::_ScopeExpansion)
-    scope_of(path) = findfirst(s -> s.path == path, ctx.scopes)
+    scope_of(path) = findfirst(s -> s.path === path, ctx.scopes)
     for (edit, _) in ctx.rewrites
         lhs = _merge_edit_lhs(edit)
         target = _merge_scope_target(lhs)

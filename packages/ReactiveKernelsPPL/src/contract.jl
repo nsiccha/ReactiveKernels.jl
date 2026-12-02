@@ -2227,7 +2227,7 @@ function _response_indexed_range(r::LikelihoodSpec)
     r.range isa Expr || return false
     index = r.range.args[2]
     index === :(:) && return true
-    return Meta.isexpr(index, :call) && index.args[1] in (:eachindex, :axes) &&
+    return Meta.isexpr(index, :call) && _symbol_in(index.args[1], (:eachindex, :axes)) &&
         index.args[2] === r.response
 end
 

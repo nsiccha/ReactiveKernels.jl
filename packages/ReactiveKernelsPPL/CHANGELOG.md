@@ -16,6 +16,14 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.1.317
+
+Loading a package that defines equality between its own type and a `Symbol`
+no longer invalidates construction through the Base-number syntax walker,
+scoped cell edits, cell gather checks or response-range binding. Those
+paths compare syntax names and immutable Symbol paths without calling
+generic equality on untyped expression fields or captured tuples.
+
 ## 0.1.316
 
 A `@plate` cell reads its statements in dependency order, as a model does, so
