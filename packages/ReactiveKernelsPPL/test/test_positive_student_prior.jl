@@ -6,6 +6,7 @@ using DifferentiationInterface: AutoEnzyme
 using Enzyme: Enzyme
 using ReactiveKernels: ReactiveKernels
 using ReactiveKernelsPPL
+using SpecialFunctions: loggamma
 using Test
 
 const _PSP_MODEL = :(begin
@@ -36,6 +37,29 @@ function _psp_check(nu, nonallocating)
         @test v ≈ vl rtol = 1e-13
         @test g ≈ gl rtol = 1e-12 atol = 1e-12
     end
+    # Beyond Float64 exp's range the literal program cannot be the oracle.
+    # Evaluate the Student prior, normal likelihood and exp Jacobian in
+    # BigFloat, and differentiate those equations directly. The Jacobian's
+    # +u and the normal likelihood's -u cancel in both value and gradient.
+    overflow = copy(u0)
+    overflow[1], overflow[end] = 710.0, 800.0
+    @test isinf(exp(overflow[1])) && isinf(exp(overflow[end]))
+    expected, expected_gradient = setprecision(BigFloat, 256) do
+        v = BigFloat(nu)
+        z2 = exp.(2 .* BigFloat.(overflow))
+        residual2 = BigFloat.(data[:y]).^2 ./ z2
+        normalizer = loggamma((v + 1) / 2) - loggamma(v / 2) -
+            log(v * big(pi)) / 2 + log(big(2)) - log(2big(pi)) / 2
+        value = sum(normalizer .- (v + 1) / 2 .* log1p.(z2 ./ v) .- residual2 ./ 2)
+        gradient = .-(v + 1) .* z2 ./ (v .+ z2) .+ residual2
+        value, gradient
+    end
+    g, gl = similar(overflow), similar(overflow)
+    value = first(sampler_value_and_gradient!(q, g, overflow))
+    @test isfinite(value) && all(isfinite, g)
+    @test value ≈ expected rtol = 1e-13
+    @test g ≈ expected_gradient rtol = 1e-12 atol = 1e-12
+    @test !isfinite(first(sampler_value_and_gradient!(literal, gl, overflow)))
     g = similar(u0)
     _psp_bytes(q, g, u0)
     nonallocating && @test _psp_bytes(q, g, u0) == 0
