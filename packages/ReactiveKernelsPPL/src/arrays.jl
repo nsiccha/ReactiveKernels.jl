@@ -1580,13 +1580,31 @@ end
 # local that linearizes the column (`l = vec(column)`).
 function _cell_gathers!(gathers, locals, ex, i::Symbol, plan::StructuralPlan)
     ex isa Expr || return gathers
+    # Only the condition of a lazy expression is guaranteed to run. Checking
+    # either arm here would reject an invalid index that Julia never reads.
+    # Conditional assignments also make earlier local aliases uncertain.
+    if _is_lazy_value(ex)
+        _cell_gathers!(gathers, locals, first(ex.args), i, plan)
+        empty!(locals)
+        return gathers
+    end
+    # A nested scope may defer its body, run it zero times, or shadow `i`.
+    # Its gathers retain Julia's runtime bounds checks.
+    if Meta.isexpr(ex, (:->, :function, :quote, :for, :while, :try,
+            :generator, :comprehension, :let))
+        empty!(locals)
+        return gathers
+    end
     if Meta.isexpr(ex, :(=), 2) && ex.args[1] isa Symbol
         rhs = ex.args[2]
         source = rhs isa Symbol ? rhs : Meta.isexpr(rhs, :call, 2) &&
             rhs.args[1] in (:vec, GlobalRef(Base, :vec)) && rhs.args[2] isa Symbol ?
             rhs.args[2] : nothing
-        source !== nothing && haskey(plan.columns, source) &&
-            (locals[ex.args[1]] = source)
+        if source !== nothing && haskey(plan.columns, source)
+            locals[ex.args[1]] = source
+        else
+            delete!(locals, ex.args[1])
+        end
     end
     if Meta.isexpr(ex, :ref, 2) && ex.args[1] isa Symbol &&
             Meta.isexpr(ex.args[2], :ref, 2) && ex.args[2].args[2] === i

@@ -51,8 +51,8 @@ tests and `rkppl-use` describe:
   `@plate for j in eachindex(index); z[j] ~ Normal(0, scale[index[j]]); end` with an
   `index` entry outside `scale`'s declared positions bound silently and failed later with
   `BoundsError`. Binding now refuses it ("… holds indices outside 1:2"), naming the
-  latent. Entries no cell selects are still not read. Cells chosen by sampled values keep
-  Julia's bounds check at evaluation.
+  latent. Entries no cell selects are still not read. Conditional argument reads and cells
+  chosen by sampled values keep Julia's bounds check at evaluation.
 
 ## 0.1.306
 
