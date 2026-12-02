@@ -5,7 +5,7 @@ include(joinpath(@__DIR__, "..", "deps", "source_dependencies.jl"))
 const DOCS_SOURCE_PINS = [
     ("AlgebraOfVega", "f96a064557589494d2a1b6ae75c16449758009fb"),
     ("DynamicObjects", "fc41273bce8b3aaf736bb0b23c36c97e773a1c7c"),
-    ("DocumenterVitepress", "2a150d0fa05e8803431791c6d21354ee031a839c"),
+    ("DocumenterVitepress", "5e5ea4a068f1f4391d0e2d14479c7df343fe04b6"),
     ("HTMX", "0b8dc2f94e879bf31237bd28e751cf2ebc8d95f6"),
     ("HTMXObjects", "0dce4099357c224236ca9b9a2f7d2dfd0e3334b7"),
     ("NodeJS", "4a4e114422587ae10bd301c019ed59cdb446397c"),
