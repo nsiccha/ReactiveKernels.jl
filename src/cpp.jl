@@ -1309,6 +1309,7 @@ end
 
 include("cpp_loops.jl")
 include("cpp_portable.jl")
+include("cpp_math.jl")
 include("cpp_ode.jl")
 include("cpp_rules.jl")
 cpp_source(p::Plan; types = nothing, name = :kernel, runtime = :exceptions) =
