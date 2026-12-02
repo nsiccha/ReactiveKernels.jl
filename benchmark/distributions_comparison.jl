@@ -56,7 +56,7 @@ distributions_reduce(μ, σ, xs) =
     sum(Distributions.logpdf.(Distributions.Normal(μ, σ), xs))
 
 wren_dists_reduce(μ, σ, xs) =
-    sum(logdensityof.(WrenDists.Normal(μ, σ), xs))
+    sum(logdensityof.(Ref(WrenDists.Normal(μ, σ)), xs))
 
 function distributions_loop(μ, σ, xs)
     d = Distributions.Normal(μ, σ)
@@ -202,7 +202,7 @@ function run_benchmark()
             "native_distributions_spelling" =>
                 "sum(Distributions.logpdf.(Distributions.Normal(μ, σ), xs))",
             "native_wren_dists_spelling" =>
-                "sum(logdensityof.(WrenDists.Normal(μ, σ), xs))",
+                "sum(logdensityof.(Ref(WrenDists.Normal(μ, σ)), xs))",
             "rk_shared_spelling" =>
                 "plate(normal.logpdf; have=(:x,:location,:scale), want=:logpdf, batched=(:x,))",
             "rk_authored_return_spelling" =>

@@ -91,35 +91,35 @@ distributions_binomial(observed, n, logit) =
 
 wren_dists_cauchy(xs, location, scale) = sum(
     logdensityof.(
-        WrenDists.Cauchy(location, scale), xs))
+        Ref(WrenDists.Cauchy(location, scale)), xs))
 wren_dists_laplace(xs, location, scale) = sum(
     logdensityof.(
-        WrenDists.Laplace(location, scale), xs))
+        Ref(WrenDists.Laplace(location, scale)), xs))
 wren_dists_bernoulli(observed, logit) = sum(
     logdensityof.(
-        WrenDists.Bernoulli(logistic(logit)), observed))
+        Ref(WrenDists.Bernoulli(logistic(logit))), observed))
 wren_dists_lognormal(xs, location, log_scale) = sum(
     logdensityof.(
-        WrenDists.LogNormal(location, exp(log_scale)), xs))
+        Ref(WrenDists.LogNormal(location, exp(log_scale))), xs))
 wren_dists_exponential(xs, log_scale) = sum(
     logdensityof.(
-        WrenDists.Exponential(exp(log_scale)), xs))
+        Ref(WrenDists.Exponential(exp(log_scale))), xs))
 wren_dists_geometric(observed, logitp) = sum(
     logdensityof.(
-        WrenDists.Geometric(logistic(logitp)), observed))
+        Ref(WrenDists.Geometric(logistic(logitp))), observed))
 wren_dists_uniform(xs, lower, upper) = sum(
     logdensityof.(
-        WrenDists.Uniform(lower, upper), xs))
+        Ref(WrenDists.Uniform(lower, upper)), xs))
 wren_dists_poisson(observed, log_rate) = sum(
     logdensityof.(
-        WrenDists.Poisson(exp(log_rate)), observed))
+        Ref(WrenDists.Poisson(exp(log_rate))), observed))
 wren_dists_binomial(observed, n, logit) = sum(
     logdensityof.(
-        WrenDists.Binomial(n, logistic(logit)), observed))
+        Ref(WrenDists.Binomial(n, logistic(logit))), observed))
 wren_dists_gamma(xs, shape, log_rate) = sum(
-    logdensityof.(WrenDists.Gamma(shape, exp(-log_rate)), xs))
+    logdensityof.(Ref(WrenDists.Gamma(shape, exp(-log_rate))), xs))
 wren_dists_beta(xs, a, b) = sum(
-    logdensityof.(WrenDists.Beta(a, b), xs))
+    logdensityof.(Ref(WrenDists.Beta(a, b)), xs))
 
 function _measurement(f, args...; rounds::Int)
     benchmark = @benchmarkable $f($args...)
