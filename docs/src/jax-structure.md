@@ -89,7 +89,9 @@ count. Here `i` and `j` are Python positions starting at zero:
 | `"matrix"` | `"form"`, `"matrix"`: array `(N, P)` | `sum(matrix[i, j] * parameter[j])` when the descriptor's `"weight"` is `"data"` |
 | `"everything"` | Only `"form"` | Every element may be read; no coefficients provided |
 
-Index **values** are 1-based positions in Julia's column-major array order.
+Index **values** are 1-based positions in Julia's column-major array order,
+between 1 and `P`. An array of one element that every observation reads has
+the index 1 throughout.
 For the example's identity-transformed blocks, the packed zero-based position
 is `parameters(prepared)[name]["start"] + index[i] - 1`.
 
@@ -149,3 +151,45 @@ nonlinear in that parameter was applied to it. Anything else reads as
 `everything` for an array and as a `shared` read without weights for a scalar,
 which is exact for a scalar. Statements inside `@plate` loops, scans and
 submodels are not followed yet.
+
+### Data the program computes
+
+A definition that reads data alone is a data value of the program, whatever
+computes it: a call, a kernel function, a plate. The read-out follows it as it
+follows a bound value, with the rank of the value the binding has. A design
+matrix built in the program therefore reads as a bound one does, also when a
+submodel returns the product:
+
+```@example jax_structure
+built = @rkppl begin
+    sigma ~ HalfNormal(1)
+    beta[1:2] .~ Normal.(0, 1)
+    X = hcat(ones(length(x)), x)
+    mu = X * beta
+    y .~ Normal.(mu, sigma)
+end
+built_plan = built(; x = [0.0, 1.0, 2.0]) | (; y = [0.0, 5.0, 4.0])
+built_source = jax_source(build_kernel(built_plan), built_plan; structure = true)
+filter(contains(r"^rkppl_reads_\d+_\d+_matrix = "), strip.(split(built_source.text, '\n')))
+```
+
+`beta` has one `matrix` term, and the line shown is its table: the `(N, 2)`
+matrix `X` that `prepare_data` computes from `x`.
+
+Julia's `*` is followed as a number times a value, and as a data matrix times
+a vector of parameters or a vector computed from them. A data weight per
+coefficient goes into the matrix: `X * (w .* beta)` states the matrix whose
+column `j` is `w[j]` times column `j` of `X`. In `PHI * (tau .* z)` the term
+of `z` carries the matrix `PHI` with `"weight": "none"` and names `tau` under
+`"weight_reads"`. A product of data, such as `X * w`, is the data value it
+computes.
+
+These read as `everything` for an array, and as a `shared` read without
+`"rows"` for a scalar:
+
+- a data matrix broadcast against an array, such as `X .* z`, which is no
+  product with it;
+- a product with data whose value this binding does not have, such as one
+  computed from an input the binding leaves absent;
+- a call of a kernel function with a parameter among its arguments, such as
+  `basis_product(x, z)`: a product inside the function is not followed yet.

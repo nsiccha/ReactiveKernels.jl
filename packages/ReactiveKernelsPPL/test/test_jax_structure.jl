@@ -178,12 +178,183 @@ const CASES = (
     design = (design, Dict(("y", "location", "beta") => ["matrix"])),
 )
 
+# Data the program computes: a data-only definition is the data value it
+# binds, with that value's rank, whatever computes it.
+
+# A design matrix built in the program, beside a gathered effect.
+const BUILT_DESIGN = @rkppl begin
+    sigma ~ HalfNormal(1)
+    tau ~ LogNormal(0, 1)
+    z[1:J] .~ Normal.(0, 1)
+    beta[1:2] .~ Normal.(0, 1)
+    X = hcat(ones(length(g)), x)
+    mu = X * beta .+ tau .* z[g]
+    y .~ Normal.(mu, sigma)
+end
+built_design(n = 12) = BUILT_DESIGN(; J = 3, g = [mod1(2i, 3) for i in 1:n], x = cos.(1:n)) |
+    (; y = sin.(1:n))
+
+# The same, the product returned by a submodel (as BayesianRegressionModels
+# writes a population part).
+@rkppl population_effects(X, K) = begin
+    beta[1:K] .~ Normal.(0, 1)
+    return X * beta
+end
+const BUILT_DESIGN_SUBMODEL = @rkppl begin
+    sigma ~ HalfNormal(1)
+    tau ~ LogNormal(0, 1)
+    z[1:J] .~ Normal.(0, 1)
+    X = hcat(ones(length(g)), x)
+    p ~ population_effects(X, 2)
+    mu = p .+ tau .* z[g]
+    y .~ Normal.(mu, sigma)
+end
+built_design_submodel(n = 12) =
+    BUILT_DESIGN_SUBMODEL(; J = 3, g = [mod1(2i, 3) for i in 1:n], x = cos.(1:n)) | (; y = sin.(1:n))
+
+# The matrix written where it is multiplied.
+const INLINE_DESIGN = @rkppl begin
+    sigma ~ HalfNormal(1)
+    beta[1:2] .~ Normal.(0, 1)
+    mu = hcat(ones(length(x)), x) * beta
+    y .~ Normal.(mu, sigma)
+end
+inline_design(n = 10) = INLINE_DESIGN(; x = cos.(1:n)) | (; y = sin.(1:n))
+
+# A data weight per coefficient, one per observation, and a product of data
+# (the vector `X * w`, not `X .* w`).
+const WEIGHTED_DESIGN = @rkppl begin
+    sigma ~ HalfNormal(1)
+    alpha ~ Normal(0, 1)
+    beta[1:2] .~ Normal.(0, 1)
+    gamma[1:2] .~ Normal.(0, 1)
+    X = hcat(ones(length(x)), x)
+    mu = X * (w .* beta) .+ s .* (X * gamma) .+ alpha .* (X * w)
+    y .~ Normal.(mu, sigma)
+end
+weighted_design(n = 10) = WEIGHTED_DESIGN(; x = cos.(1:n), w = [2.0, 3.0], s = 1.5 .+ sin.(1:n)) |
+    (; y = sin.(1:n))
+
+# A basis a kernel function computes with a plate, times scaled coefficients.
+ReactiveKernels.@kernel power_basis(x) = begin
+    columns = ReactiveKernels.plate(1:3) do j
+        x .^ j
+    end
+    basis = stack(columns; dims = 2)
+    return basis
+end
+const KERNEL_BASIS = @rkppl begin
+    sigma ~ HalfNormal(1)
+    tau ~ LogNormal(0, 1)
+    z[1:3] .~ Normal.(0, 1)
+    PHI = power_basis(x)
+    mu = PHI * (tau .* z)
+    y .~ Normal.(mu, sigma)
+end
+kernel_basis(n = 10) = KERNEL_BASIS(; x = cos.(1:n)) | (; y = sin.(1:n))
+
+# A covariate and an index the program computes with functions.
+halved(v) = (v .- sum(v) / length(v)) ./ 2
+const COMPUTED_DATA = @rkppl begin
+    sigma ~ HalfNormal(1)
+    alpha ~ Normal(0, 1)
+    beta ~ Normal(0, 1)
+    z[1:J] .~ Normal.(0, 1)
+    xs = halved(x)
+    gi = min.(g, J)
+    mu = alpha .+ beta .* xs .+ z[gi]
+    y .~ Normal.(mu, sigma)
+end
+computed_data(n = 12) = COMPUTED_DATA(; J = 3, g = [mod1(2i, 5) for i in 1:n], x = cos.(1:n)) |
+    (; y = sin.(1:n))
+
+# An array of one element, read by every observation.
+const ONE_ELEMENT = @rkppl begin
+    sigma ~ HalfNormal(1)
+    theta[1:1] .~ Normal.(0, 1)
+    y .~ Normal.(theta, sigma)
+end
+one_element(n = 8) = ONE_ELEMENT(;) | (; y = sin.(1:n))
+
+# A matrix broadcast against an array is no product with it: its columns are
+# not followed, and every element may be read.
+const BROADCAST_MATRIX = @rkppl begin
+    sigma ~ HalfNormal(1)
+    z[1:N] .~ Normal.(0, 1)
+    X = hcat(ones(length(x)), x)
+    scaled = X .* z
+    mu = scaled[:, 2]
+    y .~ Normal.(mu, sigma)
+end
+broadcast_matrix(n = 10) = BROADCAST_MATRIX(; N = n, x = cos.(1:n)) | (; y = sin.(1:n))
+
+# A product a kernel function computes from a parameter is not followed yet:
+# every element may be read.
+ReactiveKernels.@kernel basis_product(x, z) = begin
+    basis = power_basis(x)
+    value = basis * z
+    return value
+end
+const KERNEL_PRODUCT = @rkppl begin
+    sigma ~ HalfNormal(1)
+    z[1:3] .~ Normal.(0, 1)
+    mu = basis_product(x, z)
+    y .~ Normal.(mu, sigma)
+end
+kernel_product(n = 10) = KERNEL_PRODUCT(; x = cos.(1:n)) | (; y = sin.(1:n))
+
+const COMPUTED_CASES = (
+    built_design = (built_design, Dict(("y", "location", "beta") => ["matrix"],
+                                       ("y", "location", "z") => ["index none"])),
+    built_design_submodel = (built_design_submodel, Dict(("y", "location", "p.beta") => ["matrix"],
+                                                         ("y", "location", "z") => ["index none"])),
+    inline_design = (inline_design, Dict(("y", "location", "beta") => ["matrix"])),
+    weighted_design = (weighted_design, Dict(("y", "location", "alpha") => ["shared"],
+                                             ("y", "location", "beta") => ["matrix"],
+                                             ("y", "location", "gamma") => ["matrix"])),
+    kernel_basis = (kernel_basis, Dict(("y", "location", "z") => ["matrix"],
+                                       ("y", "location", "tau") => ["shared"])),
+    computed_data = (computed_data, Dict(("y", "location", "beta") => ["shared"],
+                                         ("y", "location", "z") => ["index data"])),
+    one_element = (one_element, Dict(("y", "location", "theta") => ["index data"])),
+    broadcast_matrix = (broadcast_matrix, Dict(("y", "location", "z") => ["everything"])),
+    kernel_product = (kernel_product, Dict{Tuple{String,String,String},Vector{String}}()),
+)
+const ALL_CASES = merge(CASES, COMPUTED_CASES)
+
 term_kind(t) = t["form"] == "index" ? "index " * t["weight"] : t["form"]
+
+# Each table of the read-out has the shape its form states (`docs/src/jax-structure.md`,
+# "`observation_reads(prepared)`: data tables"): returns what does not.
+function misshapen_tables(reads, parameters, n)
+    bad = String[]
+    for (array, terms) in reads, (k, t) in enumerate(terms)
+        p = parameters[array]
+        P = p["stop"] - p["start"]
+        at = "$array term $k ($(t["form"])): "
+        shape(x) = size(from_py(x))
+        if t["form"] == "index"
+            index = from_py(t["index"])
+            shape(t["index"]) == (n,) || push!(bad, at * "index of shape $(shape(t["index"]))")
+            all(i -> 1 <= i <= P, index) || push!(bad, at * "index outside 1:$P")
+            t["weight"] === nothing || shape(t["weight"]) == (n,) ||
+                push!(bad, at * "weight of shape $(shape(t["weight"]))")
+        elseif t["form"] == "shared"
+            haskey(t, "rows") && shape(t["rows"]) != (n,) &&
+                push!(bad, at * "rows of shape $(shape(t["rows"]))")
+            haskey(t, "columns") && shape(t["columns"]) != (P,) &&
+                push!(bad, at * "columns of shape $(shape(t["columns"]))")
+        elseif t["form"] == "matrix"
+            shape(t["matrix"]) == (n, P) || push!(bad, at * "matrix of shape $(shape(t["matrix"]))")
+        end
+    end
+    bad
+end
 
 # The packed positions each observation reads, as the read-out states them
 # (`P`), and the weights it states for identity-transformed arrays (`W`, NaN
 # where it states none).
-function predicted_reads(reads, parameters, n, D)
+function predicted_reads(reads, parameters, n, D, described = Dict())
     P = falses(n, D)
     W = fill(NaN, n, D)
     add!(i, j, w) = (W[i, j] = isnan(W[i, j]) ? w : W[i, j] + w)
@@ -192,7 +363,7 @@ function predicted_reads(reads, parameters, n, D)
         p = parameters[array]
         cols = (p["start"] + 1):p["stop"]
         identity = p["transform"] == "identity"
-        for t in terms
+        for (k, t) in enumerate(terms)
             if t["form"] == "index"
                 index = Int.(from_py(t["index"]))
                 for (i, j) in enumerate(index)
@@ -210,7 +381,9 @@ function predicted_reads(reads, parameters, n, D)
             elseif t["form"] == "matrix"
                 P[:, cols] .= true
                 M = from_py(t["matrix"])
-                identity && for i in 1:n, (jj, j) in enumerate(cols)
+                # A matrix whose weight reads a parameter is not the coefficient.
+                weighted = !haskey(described, array) || described[array][k]["weight"] == "data"
+                identity && weighted && for i in 1:n, (jj, j) in enumerate(cols)
                     add!(i, j, M[i, jj])
                 end
             else
@@ -250,8 +423,8 @@ end
 
 points(layout) = [0.3 .* sin.(1:layout.total), 0.4 .* cos.(2:layout.total+1)]
 
-@testset "jax_source with structure: $name" for name in keys(CASES)
-    builder, expected = CASES[name]
+@testset "jax_source with structure: $name" for name in keys(ALL_CASES)
+    builder, expected = ALL_CASES[name]
     plan = builder()
     built = build_kernel(plan)
     plain = jax_source(built, plan)
@@ -290,7 +463,10 @@ points(layout) = [0.3 .* sin.(1:layout.total), 0.4 .* cos.(2:layout.total+1)]
             obs = statements[stmt]["observations"]
             n = length(plan.columns[Symbol(obs)])
             size(J, 1) == 1 && n > 1 && (J = repeat(J, n, 1))
-            P, W, exact = predicted_reads(get(r.reads[stmt], role, Dict()), r.parameters, n, layout.total)
+            stated = get(r.reads[stmt], role, Dict())
+            @test isempty(misshapen_tables(stated, r.parameters, n))
+            P, W, exact = predicted_reads(stated, r.parameters, n, layout.total,
+                                          get(statements[stmt]["roles"][role], "arrays", Dict()))
             nonzero = J .!= 0
             # Every read the program makes is stated...
             @test !any(nonzero .& .!P)
@@ -313,7 +489,9 @@ points(layout) = [0.3 .* sin.(1:layout.total), 0.4 .* cos.(2:layout.total+1)]
 end
 
 @testset "one module serves every data size" begin
-    for builder in (crossed, noncentered, elements, slopes, curve, two_level, design)
+    for builder in (crossed, noncentered, elements, slopes, curve, two_level, design,
+                    built_design, built_design_submodel, inline_design, weighted_design,
+                    kernel_basis, computed_data, one_element, broadcast_matrix, kernel_product)
         small, large = builder(), builder === two_level ? builder(5) : builder(40)
         text(p) = jax_source(build_kernel(p), p; structure = true).text
         plaintext(p) = jax_source(build_kernel(p), p).text
