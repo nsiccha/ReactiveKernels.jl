@@ -10,7 +10,7 @@ and weights are data-only definitions that `prepare_data` computes from the
 bound data, so one module serves every data set.
 
 ```@example jax_structure
-using ReactiveKernels, ReactiveKernelsPPL, Random
+using ReactiveKernels, ReactiveKernelsPPL
 
 model = @rkppl begin
     mu_a ~ Normal(0, 1)
@@ -23,54 +23,119 @@ model = @rkppl begin
     mu = a[g] .+ beta .* x .+ centred[g]
     y .~ Normal.(mu, sigma_y)
 end
-rng = Xoshiro(1)
-J, N = 4, 12
-plan = model(; J, g = rand(rng, 1:J, N), x = randn(rng, N)) | (; y = randn(rng, N))
+plan = model(; J = 2, g = [1, 2, 1], x = [0.0, 1.0, 2.0]) | (; y = [0.0, 5.0, 4.0])
 source = jax_source(build_kernel(plan), plan; structure = true)
 filter(contains(r"^(def (observation_reads|structure_values)|STRUCTURE)"), split(source.text, '\n'))
 ```
 
 Without `structure`, the module is unchanged.
 
-## What the module adds
+## Dictionary layout
 
-`STRUCTURE` is fixed by the program. Under `statements`, each observed
-statement, keyed by its observed name, has its `family`, `link`, the name of
-its `observations`, and its `roles`: `location` (the linear predictor, on the
-link scale), `scale`, `trials` and so on. Each role says what `feeds` it: a
-`parameter`, `data`, a `constant` (with its `value`) or a `computed` value
-(with the parameters it `reads` and those it is `linear_in`). For each
-parameter array it depends on, `arrays` lists the form of each read term.
-Under `values`, each named value the read-out found linear in some parameter,
-such as `mu` above, lists those parameters.
+All dictionary keys below are Python strings. The three entry points separate
+program metadata, data-only read tables and values evaluated at a point.
 
-`observation_reads(prepared)` returns the terms' tables for the data that
-`prepare_data` returned, nested as statement, role, array, list of terms:
+### `STRUCTURE`: program metadata
 
-| Form | Observation `i` reads |
+| Access | Contents |
 | --- | --- |
-| `index` | element `index[i]` (1-based, the array's column-major order) with weight `weight[i]` |
-| `shared` | every element `j` with weight `rows[i] * columns[j]`: a scalar parameter, or a sum over an array |
-| `matrix` | element `j` with weight `matrix[i, j]`, a data matrix the model multiplies |
-| `everything` | every element: a dependence the read-out did not follow |
+| `STRUCTURE["statements"]` | Dictionary keyed by observed statement name, such as `"y"` |
+| `STRUCTURE["statements"][statement]` | Dictionary with `"family"`, `"link"`, `"observations"` and `"roles"` |
+| `entry["family"]`, `entry["link"]` | Family and link names, such as `"Gaussian"` and `"identity"` for the Normal likelihood above |
+| `entry["observations"]` | Name of the observed data value |
+| `entry["roles"]` | Dictionary keyed by role: `"location"` (on the link scale), `"scale"`, `"trials"`, `"nu"`, or additional `"predictor_2"`, … roles present in that statement |
+| `STRUCTURE["values"][name]` | `{"linear_in": [parameter_name, ...]}` for each retained named value found linear in some parameter |
 
-A weight that is not data, because it reads parameters (a noncentered
-`sigma_a .* z[g]`, or a read inside `exp.(…)`), is `None`, and `STRUCTURE`
-names the parameters it reads under `weight_reads`. The term still says which
-element each observation reads. In the example, `c` is read by two terms: an
-`index` with weight one, and a `shared` term with columns `-1/J`, the mean
-taken over the array. As weights, the read is the identity minus one shared
-direction. A table is an index or a weight per observation, or a matrix the
-model already holds, so binding time grows linearly with the number of
-observations. Add `parameters(prepared)[name]["start"]` to an element's
-position, less one, for its packed position.
+For `role = entry["roles"][role_name]`:
 
-`structure_values(u, **prepared)` evaluates, at packed coordinates `u`, each
-role's value under `statements` (the noise scale, the location per
-observation; constants are in `STRUCTURE`) and each linear named value under
-`values`. With [`cells`](jax-centering.md) it takes `(q, chart, **prepared)` like
-every other function of a charted module, and gives the values at the model
-point.
+| Field | Contents and presence |
+| --- | --- |
+| `"feeds"` | Always one of `"parameter"`, `"data"`, `"constant"`, `"computed"` |
+| `"value"` | Always present. For parameter or data feeds, its **name**; for a constant, its literal value; for a computed feed, its name or expression as a string |
+| `"reads"` | List of parameter names the analysis found; present with parameter dependence when the analysis is available |
+| `"linear_in"` | List of those parameters with no nonlinear operation applied to them; present alongside `"reads"`, possibly empty |
+| `"arrays"` | Present alongside `"reads"`: dictionary from parameter name to a **list of term descriptors**, including scalar parameters |
+
+A term descriptor always has `"form"`. Its other fields describe availability,
+not numerical coefficients:
+
+| `"form"` | Descriptor fields |
+| --- | --- |
+| `"index"` | `"weight": "data"` or `"none"` |
+| `"shared"` | `"rows"` and `"columns"`, each `"data"` or `"none"` |
+| `"matrix"` | `"weight": "data"` or `"none"` |
+| `"everything"` | No coefficient fields |
+
+`"weight_reads"`, when present, is a list of parameter names **on that term
+descriptor**: `role["arrays"][parameter][term_number]["weight_reads"]`.
+It is omitted when empty. A missing `"arrays"` or `"reads"` field is not an
+empty dependency list: the role may be data, constant, or not analyzed.
+
+### `observation_reads(prepared)`: data tables
+
+Pass the dictionary returned by `prepare_data` as one argument. The result is
+`reads[statement][role_name][parameter_name]`, a list of term dictionaries.
+There is **no** outer `"statements"` or intermediate `"roles"` or `"arrays"`
+key. Each list corresponds in order to the descriptors above. A statement
+with no read tables has an empty dictionary; roles without tables are absent.
+
+Let `N` be the statement's observation count and `P` the parameter's element
+count. Here `i` and `j` are Python positions starting at zero:
+
+| `"form"` | Runtime term keys and shapes | Contribution when coefficients are available |
+| --- | --- | --- |
+| `"index"` | `"form"`, `"index"`: integer array `(N,)`, `"weight"`: array `(N,)` or `None` | `weight[i] * parameter[index[i] - 1]` |
+| `"shared"` | `"form"`; `"rows"`: array `(N,)` and `"columns"`: array `(P,)`, each **omitted** when its descriptor says `"none"` | `rows[i] * sum(columns[j] * parameter[j])` |
+| `"matrix"` | `"form"`, `"matrix"`: array `(N, P)` | `sum(matrix[i, j] * parameter[j])` when the descriptor's `"weight"` is `"data"` |
+| `"everything"` | Only `"form"` | Every element may be read; no coefficients provided |
+
+Index **values** are 1-based positions in Julia's column-major array order.
+For the example's identity-transformed blocks, the packed zero-based position
+is `parameters(prepared)[name]["start"] + index[i] - 1`.
+
+A parameter-dependent multiplier or nonlinear operation can make coefficients
+unavailable. The read still identifies its elements. In particular, a matrix
+term still carries `"matrix"` when its descriptor says `"weight": "none"`;
+that matrix alone is not the full coefficient. `"weight_reads"` stays in
+`STRUCTURE`, never in these runtime terms. In the example, `c` has an index
+term plus a shared term with rows `-1/J` and columns `1`, expressing subtraction of its
+mean without constructing a dense centering matrix.
+
+### `structure_values(u, **prepared)`: values at a point
+
+| Access | Contents |
+| --- | --- |
+| `result["statements"][statement][role_name]` | The role's numerical value; no intermediate `"roles"` key |
+| `result["values"][name]` | The numerical value named under `STRUCTURE["values"]`; no `"linear_in"` wrapper |
+
+Values keep their model shapes: a shared noise scale is a scalar (a zero-rank
+array under JAX), an observation-varying location is an array of length `N`,
+and a named group value keeps its group length. They are not all broadcast to
+`N`. Constant roles are omitted; read their literals from `STRUCTURE`.
+A nonconstant role is included when its value is available in the graph.
+
+With [`cells`](jax-centering.md), the signature is
+`structure_values(q, chart, **prepared)`. It returns values at the corresponding
+model point, in the same nesting and shapes.
+
+## A consumer of the example
+
+After `write("structured.py", source)`, run
+`python examples/jax_structure.py structured.py` with a Python that has JAX.
+It prints the complete `STRUCTURE`, `observation_reads` and `structure_values`
+results for the three-row binding above. It also checks a second binding and
+point: the read terms reconstruct `mu` and agree with its evaluated value.
+This example has data-only coefficients and no additive data offset; the
+reconstruction is not a general evaluator for nonlinear roles.
+
+The documentation build executes the Julia model and displays this consumer's
+source. Run the Python command to execute its checks.
+
+```@example jax_structure
+using Markdown # hide
+path = joinpath(pkgdir(ReactiveKernels), "examples", "jax_structure.py") # hide
+Markdown.parse("```python\n" * read(path, String) * "\n```") # hide
+```
 
 ## What is followed
 

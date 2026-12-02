@@ -3219,6 +3219,14 @@ function _value_iterator_length(plan::StructuralPlan, label,
     return k <= length(sizes) ? sizes[k] : 1
 end
 
+# Whether a definition's cell read `_ppl_axis_codes(g, X, j, n)` looks `g`'s
+# labels up on a level axis the plan infers for X (otherwise it reads positions).
+function _axis_codes_label_read(plan::StructuralPlan, x::Expr)
+    name, axis, n = x.args[3]::Symbol, x.args[4]::Int, x.args[5]::Int
+    axes = _gather_axes(plan, name)
+    return axes !== nothing && length(axes) == n && _is_levels_dim(axes[axis])
+end
+
 # Missing is a valid label, but remains invalid numeric evidence. Only
 # exempt a column when every read is a declared level axis or its gather.
 # A second, numeric read of that same column removes the exemption. Once per
@@ -3256,6 +3264,11 @@ function _uncached_label_only_columns(plan::StructuralPlan)
                          fn isa GlobalRef && isdefined(fn.mod, fn.name) &&
                             getfield(fn.mod, fn.name) in (Base.unique, DataAPI.levels))
                     push!(labels, x.args[2])
+                    return nothing
+                elseif fn === :_ppl_axis_codes && length(x.args) == 5 &&
+                        !_axis_codes_label_read(plan, x)
+                    # A definition read by positions (`_plate_column_gather_rewrite`).
+                    visit(x.args[2])
                     return nothing
                 elseif _symbol_in(fn, (:_ppl_codes, :_ppl_axis_codes))
                     push!(labels, x.args[2])
@@ -4059,6 +4072,25 @@ function _collect_plate_column_refs!(refs, ex, plan, label, bound::Bool)
             bound && haskey(plan.columns, inp) || push!(refs, inp)
         elseif inp isa Expr && inp.head === :call && inp.args[1] isa GlobalRef
             _collect_opaque_refs!(refs, inp, plan, label, bound)
+        elseif inp isa Expr && inp.head === :call && length(inp.args) == 5 &&
+                inp.args[1] === :_ppl_axis_codes
+            # A definition's read (`_plate_column_gather_rewrite`): codes on
+            # an inferred level axis, positions on any other.
+            g, name, axis, n = inp.args[2:end]
+            g isa Symbol && name isa Symbol && axis isa Int && n isa Int || _fail(label,
+                "array plate axis codes take a column, array name, axis and index count")
+            g, name, axis, n = g::Symbol, name::Symbol, axis::Int, n::Int
+            axes = _gather_axes(plan, name)
+            if axes !== nothing && length(axes) == n && _is_levels_dim(axes[axis])
+                d = axes[axis]
+                bound && _data_check(plan) do plan
+                    _validate_gather_axis(plan, name, label, d, g)
+                end
+            else
+                bound && !_symbol_haskey(plan.columns, g) && !_symbol_in(g, known) &&
+                    _fail(label, "array plate column reads unknown name $g")
+                bound && _symbol_haskey(plan.columns, g) || push!(refs, g)
+            end
         elseif inp isa Expr && inp.head === :call && length(inp.args) == 4 &&
                 inp.args[1] === :_ppl_axis_codes
             g, name, axis = inp.args[2:end]
@@ -8152,9 +8184,11 @@ function _expr_value_symbols(ex, out::Set{Symbol} = Set{Symbol}())
             # reference indexes (`g[2:end]`), not names it reads; a nested
             # reference drops its own. Outside every reference (`2:end`
             # split from `P[2:end, :]`) they stay reads of no bound name, so
-            # such a piece is never a data-only value of its own.
+            # such a piece is never a data-only value of its own. A `:` index
+            # is a whole axis, not a name (`tau[sg, :]`).
             _expr_value_symbols(ex.args[1], out)
             for i in ex.args[2:end]
+                i === :(:) && continue
                 union!(out, filter!(!_is_endpoint, _expr_value_symbols(i)))
             end
         elseif ex.head === :generator
@@ -8791,6 +8825,13 @@ function _classify_reads!(whole::Set{Symbol}, per_obs::Set{Symbol}, ex,
             end
         elseif ex.head === :call && length(ex.args) == 3 &&
                 ex.args[1] === :_ppl_codes
+            visit(ex.args[2], inside)
+            visit(ex.args[3], true)
+        elseif ex.head === :call && length(ex.args) == 5 &&
+                ex.args[1] === :_ppl_axis_codes
+            # A cell's read of a definition `X` by the column `g`
+            # (`_ppl_axis_codes(g, X, j, n)`): `g` has the cell's rows; X is
+            # consulted for its axes and read whole, as the cell reads it.
             visit(ex.args[2], inside)
             visit(ex.args[3], true)
         elseif _is_plate_column_expr(ex)

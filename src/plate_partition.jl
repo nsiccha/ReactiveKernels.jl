@@ -1760,10 +1760,13 @@ function _symbol_refs!(refs::Set{Symbol}, ex)
 end
 
 # References that may supply the storage returned by an expression. Fresh
-# owned allocations cannot alias their markers or dimensions. A conditional
-# can return either arm, but not its condition; writes made while evaluating
-# that condition are found independently by `_written_plan_symbols`.
-# Unknown calls remain conservative, even ones named like an owned allocator.
+# owned allocations cannot alias their markers or dimensions. A plate's finish
+# step returns the buffer or total its cells filled (`_plate_finish_output`,
+# `_plate_finish_total`, codegen.jl): its marker only selects the method, so it
+# aliases the rest of its arguments, not the marker. A conditional can return
+# either arm, but not its condition; writes made while evaluating that
+# condition are found independently by `_written_plan_symbols`. Unknown calls
+# remain conservative, even ones named like an owned allocator.
 function _plan_storage_alias_refs!(refs::Set{Symbol}, ex)
     ex isa Symbol && (push!(refs, ex); return refs)
     ex isa Expr || return refs
@@ -1771,6 +1774,10 @@ function _plan_storage_alias_refs!(refs::Set{Symbol}, ex)
             GlobalRef(@__MODULE__, :_plate_similar_output),
             GlobalRef(@__MODULE__, :_scan_similar_output))
         return refs
+    elseif ex.head === :call && length(ex.args) >= 3 && ex.args[1] in (
+            GlobalRef(@__MODULE__, :_plate_finish_output),
+            GlobalRef(@__MODULE__, :_plate_finish_total))
+        foreach(a -> _plan_storage_alias_refs!(refs, a), ex.args[3:end])
     elseif ex.head === :if
         foreach(a -> _plan_storage_alias_refs!(refs, a), ex.args[2:end])
     else

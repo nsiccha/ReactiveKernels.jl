@@ -367,12 +367,15 @@ end
     end
 end
 
-# The cells fill a component buffer, which keeps every statement of the body
-# there, the label's own lookup too, so the body has nothing to plan and its
-# plan is `nothing`. Plan mode returned the body's density as the plan instead,
-# and each value call refused that `Float64` at the port its exemplar typed
-# `Nothing` (todo 0fadwhc).
-@testset "a partition with nothing to plan evaluates each label" begin
+# The cells fill a component buffer. Its finish step
+# (`_plate_finish_output(marker, buffer)`) used to read as aliasing the marker,
+# which kept every statement of the body there, the label's own lookup too, so
+# the body had nothing to plan: plan mode returned the body's density as the
+# plan, and each value call refused that `Float64` at the port its exemplar
+# typed `Nothing` (todo 0fadwhc, RK 0.1.477's `nothing` plan). The finish step
+# aliases only the buffer, so the label's rows and lookup are planned (todo
+# 07xrwia).
+@testset "a whole-event mixture partition plans its rows and evaluates each label" begin
     events = [Bool[true, false], Bool[false, false, true], Bool[true]]
     offsets = [0.1, -0.3, 0.2]
     data = (; events, offsets)
@@ -389,7 +392,7 @@ end
     built = build_kernel(bound)
     by = (; events = [1, 2, 3])
     q = prepare_partition(built, bound, :events; by)
-    @test ReactiveKernels.partition_plan(q.kernel, [0.2, -0.4], 2, nothing) === nothing
+    @test ReactiveKernels.partition_plan(q.kernel, [0.2, -0.4], 2, nothing) isa NamedTuple
     sampler = prepare_partition_sampler(built, bound, :events, [0.2, -0.4]; by,
         backend=DI.AutoEnzyme(; mode=Enzyme.Reverse))
     # `b` is the weight's logit, as `independent_logdensity`'s second coordinate.
@@ -408,8 +411,8 @@ end
         end
     end
     @test_throws ArgumentError q([0.2, -0.4], 4)
-    # Computing a `nothing` plan still runs the body's checks: a label no event
-    # has, and a key of the wrong length, are refused when the plans are made.
+    # Computing the plan refuses a label no event has, and preparation a key of
+    # the wrong length.
     @test_throws ArgumentError ReactiveKernels.partition_plan(q.kernel, [0.2, -0.4], 4, nothing)
     @test_throws "has 2 entries, but its plate has 3 cells" prepare_partition(
         built, bound, :events; by = (; events = [1, 2]))

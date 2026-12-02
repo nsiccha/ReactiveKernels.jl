@@ -16,6 +16,27 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.480
+
+Cached bound preparation respects `RK_READONLY_SLICES` when exemplars
+enable read-only slice lowering. Preparing the same graph with the setting
+changed now selects the requested copying or in-place program instead of
+reusing whichever was prepared first.
+
+## 0.1.479
+
+A partition plan holds a plate's row bookkeeping again when the plate's cells
+fill a fresh output buffer. The authored plate loop finishes such a buffer with
+`_plate_finish_output(marker, buffer)`, and the plan split read that call as
+possibly returning the marker's storage. Writing the buffer then forced the
+marker, and with it the label's lookup, its rows and their positions, into the
+body of every call. A partition whose cells fill a buffer, such as a
+whole-event `LogDensity` mixture, planned nothing, and `_pp_buffered_rows`
+recomputed `_cell_canonical_rows` per call. The finish steps
+(`_plate_finish_output`, `_plate_finish_total`) alias only the value the plate
+filled, not their marker, so those rows are computed once per label, as RK
+`94b5a3b4` intended.
+
 ## 0.1.478
 
 The stable rewrites read a logarithm through a product with a literal one:

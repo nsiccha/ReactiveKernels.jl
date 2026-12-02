@@ -2,6 +2,8 @@
 # sub-predictor LPs with scalars under `. .*`/`.+`/`.−` (IRT 2PL,
 # hierarchical products, additive sub-LP merges). Sub-predictors intern
 # affine under IdentityLink; the combination tree evaluates in-graph.
+using Distributions: Bernoulli, logpdf
+
 @testset "composed product lowers" begin
     plan = lower_rkppl(quote
         a_th ~ Normal(0, 1)
@@ -49,7 +51,7 @@ end
     @test t.kind === ComposedTerm
     @test t.options.tree == :(th .+ al)
     @test isempty(t.options.scalars)
-    # Julia-valid scalar `*` normalizes to dotted (Base broadcasts).
+    # Julia-valid scalar `*` stays in the named assignment.
     star = lower_rkppl(quote
         a_th ~ Normal(0, 1)
         b_th ~ Normal(0, 1)
@@ -58,9 +60,19 @@ end
         eta = be * th
         y .~ Bernoulli.(logistic.(eta))
     end, (:y, :xs); conditioned = (:y, :xs))
-    t = only(star.predictors[2].terms)
+    # The undotted `eta = be * th` is an assignment, as Julia reads it, and the
+    # response's predictor composes it (RKPPL 0.1.291): one predictor, `y_eta`.
+    t = only(only(star.predictors).terms)
     @test t.kind === ComposedTerm
-    @test t.options.tree == :(be .* th)
+    @test t.options.tree === :eta
+    cols = (; xs = [0.3, -0.5, 1.2, 0.8], y = [1, 0, 1, 1])
+    bound = bind_data(star, cols)
+    built = build_kernel(bound)
+    q = (; a_th = 0.2, b_th = -0.4, be = 0.7)
+    u = unconstrain(built.layout, q)
+    eta = q.be * (q.a_th .+ q.b_th .* cols.xs)
+    oracle = sum(logpdf.(Bernoulli.(1 ./ (1 .+ exp.(-eta))), cols.y))
+    @test Base.invokelatest(prepare_query(built, bound, :likelihood), u) ≈ oracle rtol = 1e-12
 end
 
 @testset "composed factor sub" begin

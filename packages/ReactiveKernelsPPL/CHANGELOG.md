@@ -16,7 +16,7 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
-## 0.1.307
+## 0.1.311
 
 A binding without the observed array (a design binding for prediction, or a
 fit rebound without `y`) works when the observation loop runs over an
@@ -53,6 +53,78 @@ tests and `rkppl-use` describe:
   `BoundsError`. Binding now refuses it ("… holds indices outside 1:2"), naming the
   latent. Entries no cell selects are still not read. Conditional argument reads and cells
   chosen by sampled values keep Julia's bounds check at evaluation.
+
+## 0.1.310
+
+A model definition keeps the level axis of its value where its other operands
+are one entry per level read through a data-only helper, and a `@plate` cell
+reads it by label as a model-level gather does. With the data-only stratum of
+each level, `sg = s[indexin(levels(g), g)]`, a gather `tau[sg, 1]` has `sg`'s
+own axis, so `c = tau[sg, 1] .* z` keeps `z`'s `levels(g)` axis (as
+`c = 2 .* z` already did), and `c[g, :]` at model level and `c[g[i], :]` in a
+cell both look the labels up. Before, `c` had no axes: the model-level gather
+was refused as positional, and the cell read the label as a Julia position
+(`ArgumentError: invalid index: "a" of type String`). So a law stated per
+level, `c[levels(g), 1:1] .~ Normal.(0, tau[sg, 1])`, merged with the overlay
+`z[levels(g), 1:1] .~ Normal.(0, 1); c = tau[sg, 1] .* z`, lowers, and its
+values equal the per-observation non-centred body's (`b[i, 1:1] = tau[s[i], :]
+.* z[g[i], :]`). Its gradient sums each level's adjoints in another order, so it
+agrees to rounding, not bit for bit. A cell read of a definition whose axes are
+not inferred, or with one linear index into a two-axis value, still reads
+positions, as Julia does. A selected level subset reads zero at the omitted
+levels, in a cell as at model level. A `:` index in a prior argument
+(`Normal.(0, tau[sg, :])`) is no longer reported as an unknown name `:`.
+`test/test_definition_level_reads.jl` checks densities against Distributions
+and native Enzyme Reverse gradients against finite differences, with string
+labels and integer labels other than `1:G`, and that more rows, levels and
+strata leave the emitted kernel unchanged (snag `rkppl-stratified-c6ac425d`).
+
+## 0.1.309
+
+A scoped `merge` reaches a submodel called in a `@plate` cell. Name the
+call's locals as the cell reads them and its arguments as the cell passes
+them: for `@plate for i in eachindex(n)  v[i] ~ levels_law(n[i])  end`,
+
+```julia
+merge(model, quote
+    v[i].z[1:n[i]] .~ Normal.(0, 1)
+    v[i].b = v[i].z .* v[i].tau
+end)
+```
+
+re-spells `levels_law`'s `b[1:n] .~ Normal.(0, tau)` non-centred in every
+cell. The result lowers to the plan of the plate whose cell calls the
+non-centred law, with the same coordinates (`v.tau.1`, `v.z.1.1`, …) and
+density. As at model scope, a statement naming a local replaces its
+declaration, a statement naming no local declares one at the end of the
+call's body, and nested calls take longer paths (`v[i].s.w`). The index
+name binds the cell index, so `v[j].z` works too. A variant
+`merge(submodel, :(s.w ~ …))` now also applies its edits of nested calls in
+every cell of a plate that calls it; they were previously dropped there.
+
+Refused, with a message saying what to write: a per-cell local named
+without the cell index (`v.z`), a pin of a per-cell call's local
+(`var"v.tau" = 0.3`, or a variant's pin of a nested local called per cell,
+which was previously dropped), and a path indexed at a segment that is not a
+plate column.
+
+## 0.1.308
+
+NamedTuple fields in plate cells read their values without treating field
+labels as captured model names or lambda locals. This repairs binding a
+multi-history `@scan` inside a cell when only some of its named trajectories
+are needed, including the per-country Imperial renewal model. Authored
+NamedTuple cell values also retain their ordinary Julia captures, including
+`v -> (a = a * v,)` when `a` is shared outside the lambda.
+
+## 0.1.307
+
+A scalar model parameter used as a per-level prior argument stays shared:
+`@plate for k in levels(g); z[k] ~ Normal(a, s); end` lowers to the
+whole-array prior `z[levels(g)] .~ Normal.(a, s)` when `a` and `s` have
+scalar priors. Since 0.1.291, the constructor's number check had caused
+an unnecessary plate of identical copies for each such argument. Cell-local
+arguments and data whose shape is not proved retain their checks.
 
 ## 0.1.306
 
