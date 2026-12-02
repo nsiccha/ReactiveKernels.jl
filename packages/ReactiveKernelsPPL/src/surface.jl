@@ -3557,7 +3557,7 @@ function _base_number_literals(ex, mod::Module, model_names::AbstractSet)
     # A call's head is a function, never a number, and a keyword's name stays
     # a name: the shorthand `f(x; pi)` is Julia's `f(x; pi = pi)`.
     function literal(k, a)
-        k == 1 && ex.head in (:call, :kw) && return a
+        k == 1 && _symbol_in(ex.head, (:call, :kw)) && return a
         ex.head === :parameters && a isa Symbol || return _base_number_literals(a, mod, model_names)
         number = _base_number(a, mod, model_names)
         return number === nothing ? a : Expr(:kw, a, number)

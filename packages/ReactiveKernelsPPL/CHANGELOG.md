@@ -16,6 +16,13 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.1.314
+
+Loading a package that defines equality between its own type and a `Symbol`
+no longer invalidates the Base-number syntax walker introduced in 0.1.301.
+The walker uses the existing Symbol-aware comparison helper for the
+expression head captured by its argument mapper.
+
 ## 0.1.313
 
 A binding without the observed array (a design binding for prediction, or a
