@@ -44,6 +44,22 @@ error (portable status 7).
 
 ## 0.1.485
 
+`cpp_source` generates static Enzyme reverse adapters for owned
+`scalar_derivative_rule` and `derivative_rule` calls with scalar results.
+The primal, augmented forward and reverse come from the rule's mathematical
+graph. Incomplete-gamma rules carry their shape partial through the value's
+loop instead of asking Enzyme to reverse that loop. Ordinary compilation
+continues to call the primal. Forward AD continues to differentiate the primal;
+no forward registration is emitted. Vector results remain unsupported.
+
+SpecialFunctions' `digamma(::Float64)` translates through Boost.Math, including
+its use in generated normalization rules. Such sources need Boost headers at
+C++ compilation time; the emitted C retains the Boost license notice. The
+C exporter runs Enzyme's `preserve-nvvm` pass before `enzyme`, so the generated
+registrations take effect. Native gamma evaluation remains unchanged.
+
+## 0.1.485
+
 JAX plates broadcast singleton axes of matching-rank mapped operands before
 calling their cell with `vmap`. A one-element parameter vector multiplied by
 an observation-length vector, such as `tau .* z[g]`, now repeats its element

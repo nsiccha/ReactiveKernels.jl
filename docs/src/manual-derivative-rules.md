@@ -63,4 +63,18 @@ reverse adapters from the authored branches too. Host data preparation uses
 the primal cut. See
 [JAX runtime and derivatives](jax-runtime.md).
 
+`cpp_source` emits the primal and registers generated augmented-forward and
+reverse functions with static Enzyme. Scalar rules retain their joint cut's
+partials; general rules retain the residuals of their staged reverse cut.
+The reverse accumulates into the active input shadows and frees its tape.
+Both C++ runtimes support a `Float64` or `Float32` scalar result, numerical
+scalar inputs and vectors of those floating-point types or `Int64`/`Int32`.
+All operations in the selected cuts must have a C++ translation. Vector
+results and rules without a reverse branch are refused. Forward AD uses
+ordinary differentiation of the primal; it has no generated registration yet.
+
+With an explicit LLVM `opt` pipeline, run `preserve-nvvm,enzyme` to consume
+the registrations. Without Enzyme, the emitted function runs its primal.
+See [C++ source](cpp.md) for compilation dependencies and the portable ABI.
+
 For adapter and stage APIs, see the [core reference](api.md). The [bound-regression example](bound-regression.md) illustrates the same graph-selection principle for primal outputs.

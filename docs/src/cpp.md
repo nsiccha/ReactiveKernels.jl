@@ -153,7 +153,8 @@ With SpecialFunctions loaded, `loggamma`, `erf` and `erfc` of a floating-point
 operand translate to the C++ standard library's `lgamma`, `erf` and `erfc`.
 `gamma_inc(a, z)` of two `Float64` operands has no library counterpart; it
 emits ReactiveKernels' own lower series and upper continued fraction as
-runtime loops, so an AD compiler can differentiate it in the shape too. Its
+runtime loops. Static Enzyme uses generated adapters for the owned tail rules,
+whose joint cuts carry the shape partial through the value loop. Its
 values agree with SpecialFunctions to rounding rather than bit for bit, and a
 negative operand or the point (0, 0) is a math domain error.
 
@@ -170,10 +171,25 @@ NaN. `besseli` is not translated; where the unscaled value cannot overflow,
 write `exp(x) * besselix(nu, x)`. Other SpecialFunctions functions, such as
 `erfcx`, are not translated yet.
 
+`digamma(::Float64)` translates through Boost.Math's
+`<boost/math/special_functions/digamma.hpp>`. This includes calls in the
+derivative graph of an owned normalization rule. The generated source needs
+Boost headers on the C++ compiler's include path and carries their license
+notice; the exported C retains that notice. Its special values and pole signs
+follow SpecialFunctions. Negative infinity is a math domain error.
+
+Owned scalar-result derivative rules emit their primal and graph-derived
+static Enzyme reverse registrations in both runtimes. An explicit LLVM `opt`
+pipeline must run `preserve-nvvm,enzyme`; running `enzyme` alone ignores the
+registrations. The [derivative-rule guide](manual-derivative-rules.md) lists
+the supported types and current limitations. Compilation without Enzyme
+evaluates the primal as usual.
+
 An external AD compiler can introduce additional math-library symbols. For
 example, ordinary Enzyme reverse differentiation of an active `loggamma`
 call emits `digamma`; an R host can bind it to Rmath's `Rf_digamma`. Source
-emission does not provide a separate derivative implementation.
+emission does not bind that external symbol; this is separate from translating
+a `digamma` call present in the authored graph.
 
 Default runtime checks throw C++ exceptions for invalid input shapes, indices,
 domains or result capacities. Catch these in a C++ host wrapper before crossing
