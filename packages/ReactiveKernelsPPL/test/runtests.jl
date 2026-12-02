@@ -9,6 +9,7 @@ using Test
 # constants and modules that earlier files define at top level.
 const _PPL_TEST_FILES = (
     "test_data_definition_cuts.jl",
+    "test_repeated_data_definitions.jl",
     # These extension tests are self-contained modules and can run without
     # loading the helper definitions of the other package tests.
     "test_wren_broadcast.jl",

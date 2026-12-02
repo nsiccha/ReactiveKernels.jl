@@ -16,6 +16,14 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.1.307
+
+Two computed data definitions that share a graph node, such as two calls to
+the same pure kernel with the same inputs, can both be bound by name. Queries
+and direct preparation of the built kernel no longer fail with a duplicate
+bound-port error. The computed definitions remain available as graph
+producers. Requires ReactiveKernels 0.1.479.
+
 ## 0.1.306
 
 `jax_source(built, plan; structure = true)` adds the model's structure

@@ -6136,6 +6136,10 @@ positional over the remaining HAVE ports in their selected order. The authored
 signature convenience layer (positional defaults and keywords) applies only to
 unbound default-boundary preparations.
 
+Names that alias one graph value may all be bound when their supplied values
+have the same type and are `isequal`; the value is bound once. Conflicting
+values for one graph value raise `ArgumentError`, including on a rebinding.
+
 `exemplars` follows [`prepare`](@ref) on a `Plan`: it opts into native type
 evidence for the remaining positional HAVE ports after binding.
 
