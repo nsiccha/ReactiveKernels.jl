@@ -1653,6 +1653,8 @@ function _kernel_scope_assignments!(names::Set{Symbol}, ex)
     names
 end
 
+# A caller without ports (a `@traceable` method) records no port types.
+_kernel_note_endpoint_port_type!(::Nothing, actual::Symbol, formal) = nothing
 function _kernel_note_endpoint_port_type!(local_types, actual::Symbol, formal)
     T = valtype(formal)
     # An untyped child formal places no type constraint on the caller port.
@@ -1965,10 +1967,13 @@ end
 # Resolve a numerical graph call without confusing a callable caller port
 # with a same-named module binding. Generated object endpoints use this same
 # path, so argument lifting and child-value lifting have one graph boundary.
-function _kernel_called_spec(ex, mod, locals, nested_specs)
+# `scoped` are the names the enclosing loops, generators, closures and `let`
+# blocks bind: a callee one of them names is that value, as in Julia, and
+# never the module's graph of the same name.
+function _kernel_called_spec(ex, mod, locals, nested_specs, scoped = ())
     ex isa Expr && ex.head === :call && !isempty(ex.args) || return nothing
     callee = ex.args[1]
-    callee isa Symbol && callee in locals && return nothing
+    callee isa Symbol && (callee in locals || callee in scoped) && return nothing
     generated = callee isa Symbol ? get(nested_specs, callee, nothing) : nothing
     spec = generated === nothing ?
         (mod isa Module ? _kernel_resolve_binding(mod, callee) : nothing) : generated
@@ -2123,7 +2128,7 @@ end
 
 function _kernel_constructed_endpoint(ex, mod, locals::Set{Symbol},
                                       nested_specs::Dict{Symbol,Any},
-                                      local_types::Dict{Symbol,Any};
+                                      local_types::Union{Nothing,Dict{Symbol,Any}};
                                       context = "inside @kernel",
                                       materialized = Tuple{Symbol,Any,Any}[],
                                       cell_locals::Set{Symbol} = Set{Symbol}(),
@@ -2409,7 +2414,7 @@ function _kernel_constructed_endpoint(ex::Expr, mod, locals, nested_specs, local
         # no callable binding. A multi-output child lifts to its tuple value
         # (`child(x)[1]`). Lazy arms and deferred lexical scopes retain their
         # evaluation position (`_kernel_straight_child`).
-        child_spec = _kernel_called_spec(child, mod, locals, nested_specs)
+        child_spec = _kernel_called_spec(child, mod, locals, nested_specs, scoped)
         if straight && _kernel_straight_child(ex, i) && child_spec !== nothing
             endpoint_port = _kernel_lifted_port(locals, lift_scope,
                 _kernel_lifted_call_name(child.args[1], child_spec, nested_specs))
@@ -2421,7 +2426,7 @@ function _kernel_constructed_endpoint(ex::Expr, mod, locals, nested_specs, local
         push!(child_types, child_type)
     end
     rewritten_ex = Expr(ex.head, rewritten...)
-    spec = _kernel_called_spec(rewritten_ex, mod, locals, nested_specs)
+    spec = _kernel_called_spec(rewritten_ex, mod, locals, nested_specs, scoped)
     if straight && spec !== nothing &&
        all(arg -> !(arg isa Expr && arg.head in (:parameters, :kw, :(...))),
            rewritten[2:end])
@@ -3587,6 +3592,16 @@ nested Base fold (the compiler page, "Lowering and emitted ABI"). The method's
 source is recorded for source-reading compilers ([`jax_source`](@ref)), and an
 `on_error = :ignore` preparation calls its throw-stripped twin.
 
+A call of a kernel-object endpoint (`normal(m, s).logpdf(x)`, or
+`standard_normal.logpdf(z)` for an object without owner ports) and a call of a
+kernel the module binds are lowered where they are written, as in a lazy arm
+or a loop of an `@kernel` body: the endpoint's recipes run at that position
+each time the method reaches it, natively and in the recorded source. The
+object or kernel is the one the module binds when the method is defined, and
+the owner and endpoint argument counts are checked then. A name the method
+binds (an argument, a local, a loop variable or a closure parameter) keeps its
+own meaning. Each argument value must have its endpoint port's declared type.
+
 Supported: positional arguments with optional defaults, a trailing Vararg
 argument (`args...`, `args::T...`, `args::Vararg{T,N}`, whose name the
 recorded source reads as the tuple of the trailing arguments, as the method
@@ -3677,11 +3692,40 @@ function _traceable_definition(def, mod::Module)
         parameter isa Expr && parameter.head in (:<:, :>:) && (parameter = parameter.args[1])
         parameter isa Symbol && push!(names, parameter)
     end
+    body = _traceable_graph_calls(body, mod, names)
     sourcebody = _traceable_tail_body(_traceable_without_hints(body), signature)
     native = Expr(def.head, def.args[1], _kernel_native_body(body, mod, names))
     ignored = _kernel_ignored_traceable_methods(callee, formals, wheres, body, mod, names)
     source = _traceable_source_method(callee, formals, wheres, sourcebody, mod)
     esc(Expr(:block, _documentable(native), ignored..., source..., callee))
+end
+
+# The graph calls of a `@traceable` body, lowered where they are written: a
+# constructed kernel-object endpoint (`normal(m, s).logpdf(x)`), an endpoint
+# of an object without owner ports (`standard_normal.logpdf(z)`) and a call of
+# a `KernelSpec` the module binds. A method has no recipe position to splice a
+# graph into, so every position is lowered as a lazy arm or a closure of an
+# `@kernel` body is (`_kernel_constructed_endpoint` with `straight = false`):
+# the endpoint's planned recipes become source at the call, which Julia
+# evaluates each time it reaches that position, and the same source is what
+# the method records for source readers. Without this the method ran Julia's
+# own `normal(m, s)`, which binds kernel-valued ports and rejects numbers.
+#
+# A method has no caller ports, so the walk takes none and records no port
+# types. `names` are the method's formals and `where` parameters. A callee one
+# of them or a name the body assigns shadows keeps its own meaning, as for the
+# native rewrites (`_kernel_native_body`), and so does one an inner loop,
+# closure or `let` binds; the first set is not flow-sensitive. An argument is
+# read in place whatever it names (a formal, a local or a module binding), as
+# in any method: every symbol of the body is a readable name.
+function _traceable_graph_calls(body, mod, names)
+    body isa Expr || return body
+    rewritten, _ = _kernel_constructed_endpoint(
+        body, mod, Set{Symbol}(), Dict{Symbol,Any}(), nothing;
+        context = "inside @traceable", straight = false,
+        scoped = _local_symbols!(Set{Symbol}(names), body),
+        cell_locals = _kernel_collect_symbols!(Set{Symbol}(), body))
+    rewritten
 end
 
 # The authored method, marked for a preceding docstring to document it.
