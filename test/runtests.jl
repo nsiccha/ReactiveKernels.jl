@@ -274,6 +274,7 @@ const _MATRIX_CORE_TESTS = (
     "test_jax_comprehension_names.jl",
     "test_jax_eachindex.jl",
     "test_jax_padded_broadcasts.jl",
+    "test_jax_plate_broadcast.jl",
     "test_jax_row_matrices.jl",
     "test_jax_masks.jl",
     "test_jax_padded_ranges.jl",

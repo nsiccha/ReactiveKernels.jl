@@ -276,6 +276,19 @@ const ONE_ELEMENT = @rkppl begin
 end
 one_element(n = 8) = ONE_ELEMENT(;) | (; y = sin.(1:n))
 
+# The one-element parameter is broadcast with a gathered parameter before
+# the observation law: tau still reads position 1 for every observation.
+const SINGLETON_SCALE = @rkppl begin
+    mu0 ~ Normal(0, 10)
+    sigma ~ HalfNormal(1)
+    tau[1:1] .~ LogNormal.(0, 1)
+    z[1:J] .~ Normal.(0, 1)
+    mu = mu0 .+ tau .* z[g]
+    y .~ Normal.(mu, sigma)
+end
+singleton_scale(n = 12) = SINGLETON_SCALE(; J = 6, g = [mod1(i, 6) for i in 1:n]) |
+    (; y = sin.(1:n))
+
 # A matrix broadcast against an array is no product with it: its columns are
 # not followed, and every element may be read.
 const BROADCAST_MATRIX = @rkppl begin
@@ -317,6 +330,8 @@ const COMPUTED_CASES = (
     computed_data = (computed_data, Dict(("y", "location", "beta") => ["shared"],
                                          ("y", "location", "z") => ["index data"])),
     one_element = (one_element, Dict(("y", "location", "theta") => ["index data"])),
+    singleton_scale = (singleton_scale, Dict(("y", "location", "tau") => ["index none"],
+                                             ("y", "location", "z") => ["index none"])),
     broadcast_matrix = (broadcast_matrix, Dict(("y", "location", "z") => ["everything"])),
     kernel_product = (kernel_product, Dict{Tuple{String,String,String},Vector{String}}()),
 )
@@ -484,6 +499,33 @@ points(layout) = [0.3 .* sin.(1:layout.total), 0.4 .* cos.(2:layout.total+1)]
             native = Base.invokelatest(prepare_query(built, plan, (Symbol(vname),)), q)
             native = native isa Tuple ? only(native) : native
             @test from_py(v) ≈ native rtol = 1e-12
+        end
+    end
+end
+
+@testset "a singleton parameter broadcasts over empty and growing observations" begin
+    reference = singleton_scale(3)
+    reference_built = build_kernel(reference)
+    plain = jax_source(reference_built, reference)
+    source = jax_source(reference_built, reference; structure = true)
+    for n in (0, 1, 3, 19)
+        plan = singleton_scale(n)
+        built = build_kernel(plan)
+        @test jax_source(built, plan).text == plain.text
+        @test jax_source(built, plan; structure = true).text == source.text
+        if rk_jax_available()
+            q = first(points(built.layout))
+            result = rk_jax_structure(source, plain, plan, [q])
+            tau = only(result.reads["y"]["location"]["tau"])
+            @test from_py(tau["index"]) == ones(Int, n)
+            native = prepare_query(built, plan, :sampler)
+            @test only(result.results)["log_density"] ≈ native(q) atol = 1e-10
+            actual = rk_jax_evaluate(plain, :log_density,
+                (q, jax_raw_data(plan, plain)...); grad = true, prepare = :arguments)
+            @test actual.value ≈ native(q) atol = 1e-10
+            @test actual.grad ≈ rk_fd_gradient(native, q) rtol = 1e-6 atol = 1e-6
+        else
+            @test_skip false
         end
     end
 end
