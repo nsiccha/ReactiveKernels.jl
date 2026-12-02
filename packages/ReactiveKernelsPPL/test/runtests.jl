@@ -297,6 +297,7 @@ const _PPL_TEST_FILES = (
     "test_sized_submodel_latents.jl",
     "test_cell_latent_extent.jl",
     "test_cell_joint_latents.jl",
+    "test_cell_slice_latents.jl",
     "test_observed_scan.jl",
     "test_observed_scan_factors.jl",
     "test_marginalized_scan.jl",
