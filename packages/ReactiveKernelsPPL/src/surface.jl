@@ -6261,6 +6261,9 @@ function _cell_free_syms!(out::Set{Symbol}, ex)
             end
         elseif ex.head === :kw
             _cell_free_syms!(out, ex.args[2])
+        elseif ex.head in (:tuple, :parameters)
+            # A NamedTuple field names its value; the label is not a read.
+            foreach(a -> _cell_free_syms!(out, _tuple_field_value(a)), ex.args)
         else
             foreach(a -> _cell_free_syms!(out, a), ex.args)
         end
@@ -6277,6 +6280,12 @@ _lambda_locals(ex::Expr) =
 _lambda_assigned!(out, ex) = out
 function _lambda_assigned!(out, ex::Expr)
     ex.head === :-> && return out
+    if ex.head in (:tuple, :parameters)
+        # A field label does not bind a lambda local either. Its value may
+        # still read a captured name with the same spelling: `(a = a * v,)`.
+        foreach(a -> _lambda_assigned!(out, _tuple_field_value(a)), ex.args)
+        return out
+    end
     if ex.head === :(=) && length(ex.args) == 2
         lhs = ex.args[1]
         Meta.isexpr(lhs, :(::)) && (lhs = lhs.args[1])

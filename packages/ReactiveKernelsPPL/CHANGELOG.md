@@ -16,6 +16,15 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.1.308
+
+NamedTuple fields in plate cells read their values without treating field
+labels as captured model names or lambda locals. This repairs binding a
+multi-history `@scan` inside a cell when only some of its named trajectories
+are needed, including the per-country Imperial renewal model. Authored
+NamedTuple cell values also retain their ordinary Julia captures, including
+`v -> (a = a * v,)` when `a` is shared outside the lambda.
+
 ## 0.1.307
 
 A scalar model parameter used as a per-level prior argument stays shared:
