@@ -157,16 +157,16 @@ function _cpp_rule_functions!(ctx, rule, types)
     function bound(signature)
         child = _cpp_subcontext(ctx; locals = Dict{Symbol,Any}())
         for (i, S) in enumerate(types)
-            kind, t, x = _cpp_rule_kind(S), element(S), inputs[i]
+            kind, input_type, x = _cpp_rule_kind(S), element(S), inputs[i]
             value = if kind === :float
                 n = _cpp_name!(child, signature[i])
-                push!(child.lines, "const $t $n = *$x;")
+                push!(child.lines, "const $input_type $n = *$x;")
                 _CppValue(n, S)
             elseif kind === :integer
                 _CppValue(x, S)
             else
                 n = _cpp_name!(child, signature[i])
-                push!(child.lines, "rk_cpp::view<$t> $n{$(x)_data, $(x)_size};")
+                push!(child.lines, "rk_cpp::view<$input_type> $n{$(x)_data, $(x)_size};")
                 _CppValue(n, S)
             end
             child.locals[signature[i]] = value

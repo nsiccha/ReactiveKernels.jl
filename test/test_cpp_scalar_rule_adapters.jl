@@ -9,6 +9,17 @@ end
 const scalar_rule = scalar_derivative_rule(scalar_graph; primal=:y,
     partials=(x=:dx, s=:ds), name=:scalar_square)
 
+@kernel mixed_graph(x::Float64, n::Int64) = begin
+    y = x * n
+    dx = Float64(n)
+    dn = x
+end
+const mixed_rule = scalar_derivative_rule(mixed_graph; primal=:y,
+    partials=(x=:dx, n=:dn), name=:mixed_integer_scale)
+@kernel mixed_model(x::Float64, n::Int64) = begin
+    y = mixed_rule(x, n)
+end
+
 @kernel scalar_model(q::Vector{Float64}, s::Float64) = begin
     y = begin
         v = 0.0
@@ -35,6 +46,7 @@ end
     for runtime in (:exceptions, :portable)
         source = cpp_source(scalar_model; want=:y, name=:scalar64, runtime)
         source32 = cpp_source(scalar_model32; want=:y, name=:scalar32, runtime)
+        mixed = cpp_source(mixed_model; want=:y, name=:mixed, runtime)
         @test occursin("__enzyme_register_gradient_", source)
         @test occursin("_rule_scalar_square_augment", source)
         @test occursin("_rule_scalar_square_reverse", source)
@@ -48,12 +60,15 @@ end
             "double v=0; if (scalar64(q,n,s,&v)) return 1e300; return v;" : "return scalar64(q,n,s);"
         call32 = runtime === :portable ?
             "float v=0; if (scalar32(q,n,(float)s,&v)) return 1e30; return v;" : "return scalar32(q,n,(float)s);"
+        callmixed = runtime === :portable ?
+            "double v=0; if (mixed(x,n,&v)) return 1e300; return v;" : "return mixed(x,n);"
         driver = """
         #include <cstdio>
         extern "C" { extern int enzyme_dup, enzyme_const;
           double __enzyme_autodiff(void*, ...); }
         static double f(const double* q, int64_t n, double s) { $call64 }
         static double g(const float* q, int64_t n, double s) { $call32 }
+        static double h(double x, int64_t n) { $callmixed }
         int main() {
           double q[5]={1,-2,0.5,3,-4}; float p[5]={1,-2,0.5,3,-4};
           for(int64_t n : {0,1,5}) {
@@ -70,10 +85,12 @@ end
           __enzyme_autodiff((void*)f,enzyme_dup,q,dq,enzyme_const,(int64_t)5,enzyme_const,1.3);
           for(int i=0;i<5;++i) std::printf("%.17g ",dq[i]);
           std::puts("");
+          double dx=__enzyme_autodiff((void*)h,1.25,enzyme_const,(int64_t)7);
+          std::printf("%.17g %.17g\\n",h(1.25,7),dx);
         }
         """
         mktempdir() do dir
-            write(joinpath(dir,"driver.cpp"), source * source32 * driver)
+            write(joinpath(dir,"driver.cpp"), source * source32 * mixed * driver)
             run(`$clang -std=c++17 -O2 -S -emit-llvm $(joinpath(dir,"driver.cpp")) -o $(joinpath(dir,"p.ll"))`)
             ok = success(pipeline(`$opt -load-pass-plugin=$plugin -passes=preserve-nvvm,enzyme -S $(joinpath(dir,"p.ll")) -o $(joinpath(dir,"e.ll"))`;
                 stderr=joinpath(dir,"enzyme.log")))
@@ -88,7 +105,7 @@ end
             run(`$opt -passes=default\<O2\> $(joinpath(dir,"e.ll")) -o $(joinpath(dir,"o.bc"))`)
             run(`$clang $(joinpath(dir,"o.bc")) -o $(joinpath(dir,"a.out"))`)
             lines=readlines(`$(joinpath(dir,"a.out"))`)
-            @test length(lines)==4
+            @test length(lines)==5
             q=[1.0,-2.0,0.5,3.0,-4.0]
             for (line,n) in zip(lines[1:3],(0,1,5))
                 v=parse.(Float64,split(line))
@@ -99,6 +116,7 @@ end
                 @test v[9:15] ≈ expected rtol=2e-6
             end
             @test parse.(Float64,split(lines[4])) ≈ 2*1.3 .* q
+            @test parse.(Float64,split(lines[5])) == [8.75,7.0]
         end
     end
 end

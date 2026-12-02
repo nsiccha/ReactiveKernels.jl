@@ -1,8 +1,7 @@
 # C++ source
 
-Use `cpp_source` to emit a complete C++17 translation unit for one scalar or
-vector query. Julia generates the source; a C++ compiler builds the resulting
-numerical function. The source string includes its runtime helpers.
+`cpp_source` emits a complete C++17 translation unit for one scalar or vector
+query, including runtime helpers. A C++ compiler builds the numerical function.
 
 Immediate recipe closures carry an inlining attribute on GCC, Clang and
 compatible frontends so their numerical bodies are visible together before
@@ -42,10 +41,8 @@ Input annotations supply concrete types. For untyped ports, pass
 An existing `Plan` can also be passed to `cpp_source`. `name` selects the C-linkage
 function name and must be a valid C identifier.
 
-The source text depends only on the plan and these arguments: the same plan
-emits the same bytes in any Julia process, whatever was built there earlier, so
-a hash of the source identifies it. Names the program generates are numbered in
-the order they are emitted.
+The same plan and arguments emit identical bytes across Julia processes,
+independent of earlier emissions. Generated names follow emission order.
 
 Declared argument types remain contracts, including unused arguments of a
 selected child call. The emitter proves these checks from the concrete ABI
@@ -171,25 +168,20 @@ NaN. `besseli` is not translated; where the unscaled value cannot overflow,
 write `exp(x) * besselix(nu, x)`. Other SpecialFunctions functions, such as
 `erfcx`, are not translated yet.
 
-`digamma(::Float64)` translates through Boost.Math's
-`<boost/math/special_functions/digamma.hpp>`. This includes calls in the
-derivative graph of an owned normalization rule. The generated source needs
-Boost headers on the C++ compiler's include path and carries their license
-notice; the exported C retains that notice. Its special values and pole signs
-follow SpecialFunctions. Negative infinity is a math domain error.
+`digamma(::Float64)`, including calls in owned normalization rules, uses
+Boost.Math's `<boost/math/special_functions/digamma.hpp>`. Compilation needs
+Boost headers; emitted C++ and exported C retain their license notice.
+Special values and pole signs follow SpecialFunctions; negative infinity
+is a math domain error.
 
-Owned scalar-result derivative rules emit their primal and graph-derived
-static Enzyme reverse registrations in both runtimes. An explicit LLVM `opt`
-pipeline must run `preserve-nvvm,enzyme`; running `enzyme` alone ignores the
-registrations. The [derivative-rule guide](manual-derivative-rules.md) lists
-the supported types and current limitations. Compilation without Enzyme
-evaluates the primal as usual.
+Owned scalar-result rules emit graph-derived reverse registrations in both
+runtimes. LLVM `opt` must run `preserve-nvvm,enzyme`; `enzyme` alone ignores
+them. Without Enzyme, compilation evaluates the primal. See the
+[derivative-rule guide](manual-derivative-rules.md) for supported types.
 
-An external AD compiler can introduce additional math-library symbols. For
-example, ordinary Enzyme reverse differentiation of an active `loggamma`
-call emits `digamma`; an R host can bind it to Rmath's `Rf_digamma`. Source
-emission does not bind that external symbol; this is separate from translating
-a `digamma` call present in the authored graph.
+External AD can introduce math-library symbols: ordinary Enzyme reverse of
+`loggamma` emits `digamma`, which an R host can bind to `Rf_digamma`.
+Translating authored `digamma` calls does not bind this external symbol.
 
 Default runtime checks throw C++ exceptions for invalid input shapes, indices,
 domains or result capacities. Catch these in a C++ host wrapper before crossing
@@ -294,9 +286,6 @@ an external AD tool handles failure of its own shadow or tape allocations.
 
 See [C++ ODE solves](cpp-ode.md) for `rk_ode_rk45_tol`.
 
-`cpp_source` emits the primal computation. It does not compile a library,
-produce gradients or establish support in an external Enzyme/LLVM-CBE pipeline.
-Differentiate the emitted numerical function through the target's ordinary AD
-integration, and verify its values, gradients, errors and ownership for the
-intended graph. The [prepared differentiation guide](automatic-differentiation.md)
-covers Julia's separate preparation interface.
+`cpp_source` emits source, not a compiled library. Verify values, gradients,
+errors and ownership through the intended Enzyme/LLVM-CBE pipeline.
+See [prepared differentiation](automatic-differentiation.md) for Julia.
