@@ -588,7 +588,7 @@ function Base.merge(m::RKPPLModel, override::Expr)
                               "base-model statements of the same kind")
         nm in blocked && _sfail("merge override `$lhs` names one member of a joint " *
                                  "statement; replace its complete left-hand side")
-        if !isempty(_merge_plate_declarations(out, nm))
+        if !isempty(_complete_plate_declarations(out, nm))
             matches = _merge_complete_declarations(out, nm)
             remove = _is_remove_factor(st)
             remove && length(matches) != 2 && _sfail(
@@ -646,14 +646,14 @@ end
 _merge_array_lhs(lhs) = Meta.isexpr(lhs, :call, 2) &&
     _symbol_in(first(lhs.args), (:eachrow, :eachcol)) ? lhs.args[2] : lhs
 
-function _merge_plate_declarations(args, name = nothing, domains = Pair{Symbol,Any}[])
+function _complete_plate_declarations(args, name = nothing, domains = Pair{Symbol,Any}[])
     found = Any[]
     for raw in args
         loop = _plate_loop(raw)
         if loop !== nothing
             spec, body = loop.args
             Meta.isexpr(spec, :(=), 2) && spec.args[1] isa Symbol || continue
-            append!(found, _merge_plate_declarations(body.args, name,
+            append!(found, _complete_plate_declarations(body.args, name,
                 [domains; spec.args[1] => spec.args[2]]))
             continue
         end
@@ -675,7 +675,7 @@ function _merge_plate_declarations(args, name = nothing, domains = Pair{Symbol,A
 end
 
 function _merge_complete_declarations(args, name)
-    found = _merge_plate_declarations(args, name)
+    found = _complete_plate_declarations(args, name)
     idx, dups, blocked = _merge_base_index(args)
     name in blocked && _sfail("merge override names one member of a joint statement; " *
         "replace its complete left-hand side")
@@ -726,7 +726,7 @@ function _merge_remove_declarations(args, names; inplate = false, definition = n
 end
 
 function _merge_plate_override!(out, raw, fixed)
-    declarations = _merge_plate_declarations(Any[raw])
+    declarations = _complete_plate_declarations(Any[raw])
     names = [_merge_stem(d.lhs) for d in declarations]
     roles = [(name, d.definition) for (name, d) in zip(names, declarations)]
     length(unique(roles)) == length(roles) ||
@@ -787,7 +787,7 @@ function _merge_fixes(m::RKPPLModel, fix::NamedTuple; scoped_keys::Bool = true,
             new_fixed[nm] = _check_col(nm, val)
             continue
         end
-        plate_matches = _merge_plate_declarations(out, nm)
+        plate_matches = _complete_plate_declarations(out, nm)
         isempty(plate_matches) || _merge_complete_declarations(out, nm)
         (haskey(idx, nm) || haskey(new_fixed, nm) || !isempty(plate_matches)) || _sfail("merge fix `$nm` matches no base-model " *
                                   "statement (a fixed name must name a " *
@@ -1178,13 +1178,20 @@ _conditioned_parameters(ast, observing, mod::Module) =
         if !any(a -> a isa Expr && _stmt_is_submodel_call(a, mod) &&
             _merge_stem(_stmt_lhs(_unwrap_trivia(a))) === n, ast.args))
 
-_top_level_definitions(ast) = Set{Symbol}(first(st.args) for st in ast.args
-    if st isa Expr && st.head === :(=) && first(st.args) isa Symbol)
+# Indexed outputs of a plate are definitions at model scope too. They are
+# neither fresh scalar targets nor absent responses when a factor reads them.
+function _model_value_definitions(ast)
+    names = Set{Symbol}(first(st.args) for st in ast.args
+        if st isa Expr && st.head === :(=) && first(st.args) isa Symbol)
+    union!(names, (_merge_stem(d.lhs) for d in _complete_plate_declarations(ast.args)
+        if d.definition))
+    return names
+end
 
 function _conditioned_without_value(ast, observing, data, declarations)
     stems = _sampling_stems!(Set{Symbol}(), ast)
     return setdiff(intersect(observing, stems), data, declarations,
-        _top_level_definitions(ast))
+        _model_value_definitions(ast))
 end
 
 # Scalar spellings have been normalized before this scan. A remaining bare
@@ -1203,7 +1210,7 @@ function _unsupplied_responses(ast, data)
             _sampled_lhs_names!(out, lhs)
         end
     end
-    return setdiff(out, data, _top_level_definitions(ast))
+    return setdiff(out, data, _model_value_definitions(ast))
 end
 
 function _check_observed_inputs(ast, inputs, observing)
@@ -1628,6 +1635,7 @@ function _normalize_scalar_sampling(ast::Expr, data::Set{Symbol}, mod::Module;
         scalars = Set{Symbol}(), arrays = Set{Symbol}(), observing = Set{Symbol}(),
         unbound_scalars::Bool = false)
     scalars, arrays = copy(scalars), copy(arrays)
+    union!(arrays, (_merge_stem(d.lhs) for d in _complete_plate_declarations(ast.args)))
     definitions = Dict{Symbol,Any}()
     statements = Expr[]
     for raw in ast.args

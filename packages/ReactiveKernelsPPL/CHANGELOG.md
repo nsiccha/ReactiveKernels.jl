@@ -22,7 +22,10 @@ are recorded in the git history only.
 blocks. A whole-name replacement or pin removes the old declaration, and a
 replacement plate matches its complete axes, even when its loop binder has
 a different name. Definitions and attached factors keep their separate roles
-introduced in 0.1.315; a pin removes both. Other statements survive. This lets a centered group law,
+introduced in 0.1.315; a pin removes both. Other statements survive. Plate
+outputs keep their array role before factor classification, so a dotted factor
+on a computed plate vector is neither a scalar draw nor an absent response.
+This lets a centered group law,
 `c[j, 1:K] ~ MvNormalCholesky(zeros(K), F[j])`, be replaced by the
 non-centred row definition `c[j, 1:K] = F[j] * z[j, :]` and a standard-normal
 law for `z`. The original coordinates and prior disappear. Existing scoped

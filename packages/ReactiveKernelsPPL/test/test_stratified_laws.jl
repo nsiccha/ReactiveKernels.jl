@@ -69,10 +69,11 @@ end
             t[j] = 4 * x[j]
         end
     end
-    for (edit, multiplier, width) in ((:(t = 3 .* x), 3, 0.7),
+    for (edit, multiplier, width) in ((nothing, 2, 0.7), (:(t = 3 .* x), 3, 0.7),
             (plate_edit, 4, 0.7), (:(t .~ Normal.(0, 2 * width)), 2, 1.4),
             (:(@remove_factor t), 2, 0.0), ((; t=fill(0.25, 3)), 0, 0.0))
-        bound = Base.merge(model, edit)(; n=3, width=0.7)
+        candidate = edit === nothing ? model : Base.merge(model, edit)
+        bound = candidate(; n=3, width=0.7)
         built = build_kernel(bound)
         u = [0.2, -0.3, 0.4]
         oracle(v) = sum(logpdf.(Normal(), v)) +
@@ -95,6 +96,31 @@ end
     @test built.layout.total == 3
     @test prepare_query(built, replaced, :sampler)([0.2, -0.3, 0.4]) ≈
         sum(logpdf.(Normal(), [0.2, -0.3, 0.4]))
+    # Forward references retain the same factor role, including names-only
+    # lowering. A data-only plate output remains a derived observation.
+    forward = @rkppl begin
+        t .~ Normal.(0, width)
+        x[1:n] .~ Normal.(0, 1)
+        @plate for i in 1:n
+            t[i] = 2 * x[i]
+        end
+    end
+    @test lower_rkppl(forward.ast, (:n, :width); mod=@__MODULE__) isa StructuralPlan
+    bound = forward(; n=3, width=0.7)
+    u = [0.2, -0.3, 0.4]
+    @test prepare_query(build_kernel(bound), bound, :sampler)(u) ≈
+        sum(logpdf.(Normal(), u)) + sum(logpdf.(Normal(0, 0.7), 2 .* u))
+    observed = @rkppl begin
+        @plate for i in eachindex(raw)
+            t[i] = 2 * raw[i]
+        end
+        t .~ Normal.(0, width)
+    end
+    bound = observed(; raw=u, width=0.7)
+    built = build_kernel(bound)
+    @test built.layout.total == 0
+    @test prepare_query(built, bound, :likelihood)(Float64[]) ≈
+        sum(logpdf.(Normal(0, 0.7), 2 .* u))
 end
 
 @testset "stratified centered laws and noncentred overlays" begin
