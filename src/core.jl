@@ -1039,6 +1039,36 @@ end
     _native_mul_accumulate!(C, A, B)
 end
 
+# Dense column softmax keeps each column's maximum and normalizer in scalars,
+# and writes only its fresh output. Inlining Base's scalar exponential lets
+# Julia vectorize the exponential loop; ordinary Enzyme reverse still uses
+# its own differentiation of that call. Other arrays, element types and
+# reduction dimensions retain LogExpFunctions' dispatch.
+@inline _native_softmax(args...; kwargs...) = LogExpFunctions.softmax(args...; kwargs...)
+@inline function _native_softmax(x::Matrix{T}; dims=:) where {T<:Union{Float32,Float64}}
+    dims isa Integer && dims == 1 || return LogExpFunctions.softmax(x; dims)
+    # Keep the library's empty-reduction behavior, including its errors.
+    isempty(x) && return LogExpFunctions.softmax(x; dims)
+    out = similar(x)
+    rows, columns = size(x)
+    for j in 1:columns
+        m = @inbounds x[1, j]
+        @inbounds for i in 2:rows
+            m = max(m, x[i, j])
+        end
+        total = zero(T)
+        @inbounds @simd for i in 1:rows
+            value = _native_scalar_exp(x[i, j] - m)
+            out[i, j] = value
+            total += value
+        end
+        @inbounds @simd for i in 1:rows
+            out[i, j] /= total
+        end
+    end
+    out
+end
+
 # The per-step output type of a scan step applied to these argument types. An
 # empty sequence runs no step, so its (empty) result is typed the way Base's
 # `accumulate` types one: by inference, `Any` when inference cannot tell.

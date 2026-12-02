@@ -3373,7 +3373,9 @@ end
 # scalar and mixed literals off the generic methods SparseArrays substitutes
 # for Base's (core.jl).  Base's `*` likewise calls `_native_mul`, which
 # computes a matrix product BLAS cannot take with a typed loop instead of
-# LinearAlgebra's generic `mul!` (core.jl).  A
+# LinearAlgebra's generic `mul!` (core.jl). LogExpFunctions' `softmax` calls
+# a dense column companion that retains other arrays and dimensions through
+# the original function, with its keyword arguments. A
 # callee that a port or local shadows keeps its own meaning, as does a
 # function that merely shares the name; bracket syntax always means Base's
 # functions, as in Julia.
@@ -3382,11 +3384,12 @@ function _kernel_native_calls(ex, mod, shadowed::Set{Symbol})
     ex.head in (:quote, :inert, :meta, :macrocall) && return ex
     ex.head in (:hcat, :vcat) && (ex = _array_literal_call(ex))
     args = Any[_kernel_native_calls(arg, mod, shadowed) for arg in ex.args]
-    if ex.head === :call && !isempty(args) &&
-           !any(arg -> arg isa Expr && arg.head === :parameters, args)
+    if ex.head === :call && !isempty(args)
         callee = ex.args[1]
         replacement = _native_callee_shadowed(callee, shadowed) ? nothing :
             _native_callee_replacement(callee, mod)
+        has_keywords = any(arg -> arg isa Expr && arg.head === :parameters, args)
+        has_keywords && replacement !== :_native_softmax && (replacement = nothing)
         replacement === nothing ||
             return Expr(:call, GlobalRef(@__MODULE__, replacement), args[2:end]...)
     end
@@ -3404,6 +3407,7 @@ _native_function_replacement(fn) =
     fn === Base.vcat ? :_native_vcat :
     fn === Base.hvcat ? :_native_hvcat :
     fn === Base.exp ? :_native_exp :
+    fn === LogExpFunctions.softmax ? :_native_softmax :
     fn === Base.:* ? :_native_mul : nothing
 function _native_callee_replacement(callee, mod)
     if callee isa GlobalRef
