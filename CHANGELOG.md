@@ -16,6 +16,20 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.479
+
+A Student-t or Cauchy kernel at an exponential reads its logarithm again in a
+law RKPPL embeds in a plate cell: a half-Student prior on a positive vector,
+`w .~ restricted.(StudentT.(nu, 0, 1), 0, Inf)` with `w = exp.(u)`, computes
+its kernel from `u` (`_rk_at_exp_std`), as RK 0.1.204 introduced, and no
+longer through `exp` and `log1p`. Two things hid it from the stable rewrites:
+the plate read `w`'s entries with Base's broadcast read (`_broadcast_getindex`
+of `Broadcast.preprocess(nothing, broadcastable(w))`), which the pass now reads
+through to the operand's entry in the same form, and the law computed its
+parameters in each cell (`1.0 * nu`, RKPPL's Float64 port; literal location
+and scale), which the parameter-only part computed once before the cells now
+reads through.
+
 ## 0.1.478
 
 The stable rewrites read a logarithm through a product with a literal one:

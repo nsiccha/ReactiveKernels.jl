@@ -428,12 +428,16 @@ function _rw_pure_read(x, ctx::_RwContext, env)
         all(a -> _rw_read_operand(a, ctx, env), call.args[2:end])
 end
 # An operand of such a read: a literal, a name the site can read, or the
-# broadcastable form of one (`_rw_read_view`'s read of a lazy array's operand).
+# broadcastable form of one (`_rw_read_view`'s read of a lazy array's
+# operand), also as Base's broadcast prepares it (`preprocess(nothing, ·)`).
 _rw_read_operand(a, ctx::_RwContext, env) = a isa Number ||
     (a isa Symbol && (haskey(env, a) || a in ctx.params)) ||
     (a isa Expr && a.head === :call && length(a.args) == 2 && a.args[2] isa Symbol &&
      _rw_resolve(a.args[1], @__MODULE__) === Base.broadcastable &&
-     _rw_read_operand(a.args[2], ctx, env))
+     _rw_read_operand(a.args[2], ctx, env)) ||
+    (a isa Expr && a.head === :call && length(a.args) == 3 && a.args[2] === nothing &&
+     _rw_resolve(a.args[1], @__MODULE__) === Base.Broadcast.preprocess &&
+     a.args[3] isa Expr && _rw_read_operand(a.args[3], ctx, env))
 # An operand as the rewritten call spells it: a read moved out of its statement
 # declares a local of its own, never one its statement still declares. The
 # local is numbered in the walk's order, never minted with `gensym`, so one
@@ -572,11 +576,25 @@ end
 # plate's axes are `w`'s, which are `y`'s. A materialized array keeps its
 # reads: its buffer is computed whether or not a cell reads it, and a cell
 # computing `f(y[i])` again would only add work.
+# A plate that keeps Base's broadcast read of its arguments
+# (`_broadcast_getindex` of `Broadcast.preprocess(nothing, broadcastable(w))`,
+# where `_plate_direct_read_loop` does not read them directly) reads the
+# operand the same way: `y` has `w`'s axes, so it extrudes as `w` would.
 function _rw_read_view(call::Expr, ctx::_RwContext, env)
-    length(call.args) == 3 && _rw_resolve(call.args[1], @__MODULE__) === _plate_read ||
-        return nothing
+    length(call.args) == 3 || return nothing
+    reader = _rw_resolve(call.args[1], @__MODULE__)
     arg, index = call.args[2], call.args[3]
     arg isa Symbol && index isa Symbol || return nothing
+    extruded = reader === Base.Broadcast._broadcast_getindex
+    if extruded
+        pre = get(env, arg, nothing)
+        pre isa Expr && pre.head === :call && length(pre.args) == 3 &&
+            _rw_resolve(pre.args[1], @__MODULE__) === Base.Broadcast.preprocess &&
+            pre.args[2] === nothing && pre.args[3] isa Symbol || return nothing
+        arg = pre.args[3]
+    else
+        reader === _plate_read || return nothing
+    end
     prepared = get(env, arg, nothing)
     prepared isa Expr && prepared.head === :call && length(prepared.args) == 2 &&
         _rw_resolve(prepared.args[1], @__MODULE__) === Base.broadcastable || return nothing
@@ -588,9 +606,12 @@ function _rw_read_view(call::Expr, ctx::_RwContext, env)
     y isa Symbol && _rw_available(y, ctx, env) || return nothing
     # A placeholder local: an emitted read declares a fresh one (`_rw_fresh`).
     name = Symbol("#stable_read#")
-    read = Expr(:block, Expr(:inbounds, true),
-        Expr(:local, Expr(:(=), name, Expr(:call, GlobalRef(@__MODULE__, :_plate_read),
-            Expr(:call, GlobalRef(Base, :broadcastable), y), index))),
+    operand = Expr(:call, GlobalRef(Base, :broadcastable), y)
+    entry = extruded ?
+        Expr(:call, GlobalRef(Base.Broadcast, :_broadcast_getindex),
+             Expr(:call, GlobalRef(Base.Broadcast, :preprocess), nothing, operand), index) :
+        Expr(:call, GlobalRef(@__MODULE__, :_plate_read), operand, index)
+    read = Expr(:block, Expr(:inbounds, true), Expr(:local, Expr(:(=), name, entry)),
         Expr(:inbounds, :pop), name)
     _RwView(inner.f, Any[read], false)
 end
@@ -1155,13 +1176,9 @@ function _rw_loop_part(ctx::_RwContext, env, helper::Symbol, operands)
     loop.hoist || return nothing
     resolved = Any[]
     for a in operands
-        for _ in 1:64
-            a isa Symbol && get(env, a, nothing) isa Symbol || break
-            a = env[a]
-        end
-        a isa Union{Number,GlobalRef} || (a isa Symbol && a in loop.available) ||
-            return nothing
-        push!(resolved, a)
+        r = _rw_loop_operand(a, env, loop)
+        r === nothing && return nothing
+        push!(resolved, r)
     end
     call = Expr(:call, _rw_helper(helper), resolved...)
     get!(loop.scales, call) do
@@ -1169,6 +1186,30 @@ function _rw_loop_part(ctx::_RwContext, env, helper::Symbol, operands)
         push!(loop.prelude, Expr(:(=), name, call))
         name
     end
+end
+
+# An operand of such a part as the prelude reads it: a literal, a constant, a
+# name the loop never assigns, or a name the cell binds to one of these, to an
+# inlined source over them, or to its product with a literal one (RKPPL's
+# Float64 port of a law's argument, `1.0 * nu`, which a law embedded in a
+# plate cell computes in each cell; todo 0tzozvy). Else `nothing`.
+function _rw_loop_operand(a, env, loop::_RwLoop, depth::Int = 0)
+    a isa Union{Number,GlobalRef} && return a
+    a isa Symbol && a in loop.available && return a
+    depth < 16 && a isa Symbol || return nothing
+    d = get(env, a, nothing)
+    if d isa Expr && d.head === :let
+        d = _rw_peel_let(d, x -> _rw_loop_operand(x, env, loop, depth + 1) !== nothing)
+    end
+    d isa Union{Symbol,Number} && return _rw_loop_operand(d, env, loop, depth + 1)
+    d isa Expr && d.head === :call && length(d.args) == 3 || return nothing
+    f = _rw_resolve(d.args[1], @__MODULE__)
+    f === (*) || f === _native_mul || return nothing
+    c, y = _rw_one(d.args[2]) ? (d.args[2], d.args[3]) :
+           _rw_one(d.args[3]) ? (d.args[3], d.args[2]) : (nothing, nothing)
+    c === nothing && return nothing
+    y = _rw_loop_operand(y, env, loop, depth + 1)
+    y === nothing ? nothing : Expr(:call, d.args[1], c, y)
 end
 
 # `f(params..., e(x))` (`mid` empty) or `f(params..., (e(x) - c) / s)` (`mid`
