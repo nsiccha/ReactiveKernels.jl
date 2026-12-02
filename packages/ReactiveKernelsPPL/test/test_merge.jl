@@ -477,6 +477,91 @@ end
     end
 end
 
+# A call made in a plate cell is reached by the same overlay, written as the
+# cell reads the call: its locals as `v[i].z`, its arguments as the cell passes
+# them (`n[i]`). The index name binds the cell index. The overlaid plate
+# equals the plate whose cell calls the hand-written non-centred law, or the
+# variant `merge(law, …)` (snag `rkppl-scoped-mer-92c31bf9`).
+@rkppl merge_cell_levels(n) = begin
+    tau ~ Exponential(1)
+    b[1:n] .~ Normal.(0, tau)
+    return sum(b)
+end
+
+@rkppl merge_cell_levels_noncentred(n) = begin
+    tau ~ Exponential(1)
+    b = z .* tau
+    z[1:n] .~ Normal.(0, 1)
+    return sum(b)
+end
+
+const merge_cell_levels_variant = Base.merge(merge_cell_levels, quote
+    z[1:n] .~ Normal.(0, 1)
+    b = z .* tau
+end)
+
+# A variant that pins a nested call's local, called per cell, and the
+# definition its refusal names instead.
+const merge_cell_pinned_nested = Base.merge(merge_scoped_nested, (; var"s.t" = 0.7))
+const merge_cell_defined_nested = Base.merge(merge_scoped_nested, :(s.t = 0.7))
+
+_merge_cell_model(call) = RKPPLModel(Expr(:block,
+    Expr(:macrocall, Symbol("@plate"), LineNumberNode(1), :(for i in eachindex(y)
+        v[i] ~ $call
+        y[i] ~ Normal(v[i], 1)
+    end))), @__MODULE__)
+
+@testset "merge reaches a call made in a plate cell" begin
+    data = (; n = [2, 3], y = [0.4, -0.2])
+    @testset "an effect per level, declared in a per-cell submodel" begin
+        model(law) = _merge_cell_model(:($law(n[i])))
+        law = model(:merge_cell_levels)
+        twins = model.((:merge_cell_levels_noncentred, :merge_cell_levels_variant))
+        got = _merge_scoped_checks(law, quote
+            v[i].z[1:n[i]] .~ Normal.(0, 1)
+            v[i].b = v[i].z .* v[i].tau
+        end, twins, data, (:y,))
+        @test got.names == Symbol.(["v.tau.1", "v.tau.2", "v.z.1.1", "v.z.1.2",
+            "v.z.2.1", "v.z.2.2", "v.z.2.3"])
+        @test Symbol("v.b.1.1") in got.centred
+        # Any index name binds the cell index.
+        renamed = Base.merge(law, quote
+            v[j].z[1:n[j]] .~ Normal.(0, 1)
+            v[j].b = v[j].z .* v[j].tau
+        end)
+        @test _plans_equal(got.lower(renamed), got.lower(got.merged))
+        # refused: a per-cell call's local is read as the cell reads it, `v[i].z` (rkppl-use §12, per-cell calls); the column path names no declaration.
+        @test_throws SurfaceLoweringError got.lower(Base.merge(law, :(v.b = v.z .* v.tau)))
+        # refused: an index other than the cell's reads the plate's loop variable `i` as something else (the index binds the cell index, rkppl-use §12).
+        @test_throws SurfaceLoweringError got.lower(Base.merge(law, :(v[j].b = v[j].tau .* i)))
+        # refused: an argument is the call's input and no local of it, as in a body that binds one (rkppl-use §12).
+        @test_throws SurfaceLoweringError got.lower(Base.merge(law, :(v[i].n = 2)))
+        # refused: an indexed assignment writes an element and never declares a name (merge docstring; single assignment, §9).
+        @test_throws SurfaceLoweringError got.lower(Base.merge(law, :(v[i].c[1] = 2.0)))
+        # refused: a pin removes a declaration from the program, and a per-cell call's locals are not pinned (rkppl-use §12).
+        @test_throws "merge(model, :(v[i].tau = 0.3))" got.lower(Base.merge(law, (; var"v.tau" = 0.3)))
+        # The definition that refusal names replaces the declaration in every cell.
+        has_tau(plan) = any(p -> occursin("tau", String(p.name)), plan.parameters)
+        @test has_tau(got.lower(law))
+        @test !has_tau(got.lower(Base.merge(law, :(v[i].tau = 0.3))))
+    end
+    @testset "a nested call's local, and a variant's relative edit" begin
+        model(nested) = _merge_cell_model(:($nested()))
+        law = model(:merge_scoped_nested)
+        twins = model.((:merge_scoped_nested_noncentred, :merge_scoped_nested_variant))
+        got = _merge_scoped_checks(law, quote
+            v[i].s.w ~ Normal(0, 1)
+            v[i].s.t = exp(v[i].s.w)
+        end, twins, (; y = data.y), (:y,))
+        @test got.names == Symbol.(["v.s.w.1", "v.s.w.2"])
+        # refused: a variant's pin of a nested local would apply at every cell; per-cell pins are not supported (rkppl-use §12).
+        @test_throws "merge(merge_scoped_nested, :(s.t = 0.7))" got.lower(model(:merge_cell_pinned_nested))
+        # The definition that refusal names leaves no parameter in any cell.
+        @test !isempty(got.lower(law).parameters)
+        @test isempty(got.lower(model(:merge_cell_defined_nested)).parameters)
+    end
+end
+
 @testset "merge NamedTuple fix transparency" begin
     n = 6
     fixed = Base.merge(merge_base, (; s = fill(2.0, n)))

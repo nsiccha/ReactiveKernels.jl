@@ -524,9 +524,15 @@ written in the calling program's names: a call's locals as author paths
 (`z.b`), its arguments as the expressions the call passes. A path that names
 no local of its call declares one, and its statement joins that call's body
 where `merge(submodel, …)` appends a fresh name
-(`z.raw[1:N] .~ Normal.(0, 1)` beside `z.b = s .* z.raw`). The calls on the
-path must exist, and a pin must name a statement. `merge(submodel, …)`
-derives a reusable variant, including replacements and pins in nested calls.
+(`z.raw[1:N] .~ Normal.(0, 1)` beside `z.b = s .* z.raw`). A call made in a
+plate cell, `v[i] ~ sm(n[i])`, is named as the cell reads it: its locals as
+`v[i].z`, its arguments as the cell passes them, so
+`v[i].z[1:n[i]] .~ Normal.(0, 1)` and `v[i].b = v[i].z .* v[i].tau` edit that
+call in every cell. The index name binds the cell index. The calls on the
+path must exist, and a pin must name a statement of a call at model scope.
+`merge(submodel, …)` derives a reusable variant, including replacements and
+pins in nested calls; its replacements also apply in every cell of a plate
+that calls it.
 Partial array writes, duplicate matches, and unknown pins fail explicitly;
 an indexed assignment (`c[1] = 2`) writes an element and never declares one.
 Joint responses match their complete rows of outcome columns; pins must
@@ -558,9 +564,10 @@ function Base.merge(m::RKPPLModel, override::Expr)
             continue
         end
         lhs = _merge_override_lhs(st)
-        if _merge_path(lhs) !== nothing
+        target = _merge_scope_target(lhs)
+        if target !== nothing
             push!(rewrites, st)
-            delete!(fixed, Symbol(join(_merge_path(lhs), ".")))
+            delete!(fixed, Symbol(join(target.path, ".")))
             continue
         end
         nm = _merge_stem(lhs)
@@ -722,7 +729,7 @@ function _merge_override_lhs(st::Expr)
     ok || _sfail("merge override must be a `~`, `.~` or `name = ...` " *
                  "statement with a bare Symbol LHS, got $(repr(st))")
     lhs = _stmt_lhs(st)
-    (_merge_stem(lhs) isa Symbol || _merge_path(lhs) !== nothing) ||
+    (_merge_stem(lhs) isa Symbol || _merge_scope_target(lhs) !== nothing) ||
         _sfail("merge override must name a declaration, got $(repr(lhs))")
     return lhs
 end
@@ -735,19 +742,41 @@ function _merge_stem(lhs::Expr)
     return nothing
 end
 _merge_stem(lhs) = nothing
-_merge_path(lhs::Symbol) = nothing
-function _merge_path(lhs::Expr)
-    lhs.head === :ref && return _merge_path(first(lhs.args))
-    lhs.head === :call && length(lhs.args) == 2 &&
-        _symbol_in(first(lhs.args), (:eachrow, :eachcol)) && return _merge_path(lhs.args[2])
-    if lhs.head === :. && length(lhs.args) == 2 && lhs.args[2] isa QuoteNode
-        parent = first(lhs.args)
-        path = parent isa Symbol ? (parent,) : _merge_path(parent)
-        path === nothing || return (path..., lhs.args[2].value)
+
+# The author path a scoped left-hand side names once its axes (`v.z[1:n]`) and
+# an `eachrow`/`eachcol` wrapper are set aside: `v.w.z` is `(:v, :w, :z)`. A
+# local of a call made in a plate cell is written as the cell reads it,
+# `v[i].z`. `cell` is then the position of the indexed segment in `path` and
+# the index name, which binds the cell index; otherwise `cell` is `nothing`.
+# A path with two cell indices, or a segment indexed other than by one name,
+# names no scoped target.
+function _merge_scope_target(lhs)
+    while lhs isa Expr && (lhs.head === :ref || (lhs.head === :call &&
+            length(lhs.args) == 2 && _symbol_in(first(lhs.args), (:eachrow, :eachcol))))
+        lhs = lhs.head === :ref ? first(lhs.args) : lhs.args[2]
     end
-    return nothing
+    Meta.isexpr(lhs, :., 2) || return nothing
+    return _merge_property_path(lhs)
 end
-_merge_path(lhs) = nothing
+_merge_property_path(ex::Symbol) = (path = (ex,), cell = nothing)
+function _merge_property_path(ex::Expr)
+    if Meta.isexpr(ex, :ref, 2) && ex.args[2] isa Symbol
+        inner = _merge_property_path(ex.args[1])
+        (inner === nothing || inner.cell !== nothing) && return nothing
+        return (path = inner.path, cell = (length(inner.path), ex.args[2]))
+    end
+    Meta.isexpr(ex, :., 2) && ex.args[2] isa QuoteNode &&
+        ex.args[2].value isa Symbol || return nothing
+    inner = _merge_property_path(ex.args[1])
+    inner === nothing && return nothing
+    return (path = (inner.path..., ex.args[2].value), cell = inner.cell)
+end
+_merge_property_path(ex) = nothing
+# The path of a scoped target at model scope (no cell index), else `nothing`.
+function _merge_path(lhs)
+    target = _merge_scope_target(lhs)
+    return target === nothing || target.cell !== nothing ? nothing : target.path
+end
 
 function _merge_check_lhs(override, base)
     override isa Symbol && return nothing # replacing the whole declaration
@@ -8121,8 +8150,7 @@ function _expand_submodels(ast::Expr, data::Set{Symbol}, mod::Module;
         _expand_submodel_stmt!(out, arg, mod, data, ctx,
             RKPPLSubmodel[])
     end
-    isempty(ctx.rewrites) && isempty(ctx.fixes) ||
-        _sfail("merge scoped target matches no statement (or names an unsupported plate/scan cell)")
+    isempty(ctx.rewrites) && isempty(ctx.fixes) || _sfail(_unmatched_scoped_edit(ctx))
     expanded = _resolve_scope_properties(Expr(:block, out...), ctx)
     return with_scopes ? (expanded, ctx.scopes) : expanded
 end
@@ -8157,16 +8185,29 @@ function _expand_submodel_stmt!(out, arg, mod::Module, data::Set{Symbol},
     return out
 end
 
-_path_property(path) = foldl((a,b) -> Expr(:., a, QuoteNode(b)), path)
+# An author path as a property chain; `cell = (k, i)` indexes its `k`th
+# segment by `i`, as a plate cell reads a per-cell call (`v[i].w.z`).
+function _path_property(path, cell = nothing)
+    ex = nothing
+    for (k, segment) in enumerate(path)
+        ex = ex === nothing ? segment : Expr(:., ex, QuoteNode(segment))
+        cell !== nothing && first(cell) == k && (ex = Expr(:ref, ex, last(cell)))
+    end
+    return ex
+end
 _replace_statement(st, lhs, rhs) = _is_sample(st) || _is_broadcast_sample(st) ?
     Expr(:call, first(st.args), lhs, rhs) : Expr(:(=), lhs, rhs)
-function _replace_scope_path(lhs, path)
+# `lhs` with its scoped target replaced by `path` (or by an expression
+# `root`), keeping its axes and `eachrow`/`eachcol` wrapper.
+_replace_scope_path(lhs, path, cell = nothing) =
+    _replace_scope_root(lhs, _path_property(path, cell))
+function _replace_scope_root(lhs, root)
     if lhs isa Expr && lhs.head === :ref
-        return Expr(:ref, _path_property(path), lhs.args[2:end]...)
+        return Expr(:ref, root, lhs.args[2:end]...)
     elseif lhs isa Expr && lhs.head === :call && _symbol_in(first(lhs.args), (:eachrow, :eachcol))
-        return Expr(:call, first(lhs.args), _replace_scope_path(lhs.args[2], path))
+        return Expr(:call, first(lhs.args), _replace_scope_root(lhs.args[2], root))
     end
-    return _path_property(path)
+    return root
 end
 
 # Rewrite the declaration before its child calls expand. Replacing or pinning
@@ -8178,9 +8219,17 @@ function _scope_program_edits(sm, gen, call, ctx, data, returns::Bool)
     substitutions = merge(Dict{Symbol,Any}(zip(_submodel_args(sm), args)), scope.locals)
     variant_edits = Tuple{Expr,Module}[]
     for raw in sm.rewrites
-        path = (scope.path..., _merge_path(_stmt_lhs(raw))...)
+        # A relative edit may name a local of a call made in a plate cell of
+        # the body (`u[k].z`); its index keeps its position under the call.
+        target = _merge_scope_target(_stmt_lhs(raw))
+        cell = target.cell === nothing ? nothing :
+            (length(scope.path) + first(target.cell), last(target.cell))
+        cell === nothing || !haskey(substitutions, last(cell)) || _sfail(
+            "merge scoped target `$(repr(_stmt_lhs(raw)))` of submodel " *
+            "`$(sm.name)` names its cell index `$(last(cell))`, which is also " *
+            "an argument or local of `$(sm.name)`; give the index another name")
         edit = _hsubst(raw, substitutions)
-        lhs = _replace_scope_path(_stmt_lhs(edit), path)
+        lhs = _replace_scope_path(_stmt_lhs(edit), (scope.path..., target.path...), cell)
         push!(variant_edits, (_replace_statement(edit, lhs, last(edit.args)), sm.mod))
     end
     prepend!(ctx.rewrites, variant_edits)
@@ -8980,6 +9029,7 @@ function _expand_cell_submodel(colref::Expr, callexpr::Expr, ivar::Symbol,
         end
         push!(out, _hsubst(st, submap))
     end
+    out = _cell_program_edits(sm, out, scope, ivar, used, callargs)
     # Compound-return latent: bind `col[i]` to the substituted return value.
     if (slot === nothing || latent_stream) && !scan_return
         value = generated ? _resolve_module_calls(ret, sm.mod, body_names,
@@ -8987,6 +9037,174 @@ function _expand_cell_submodel(colref::Expr, callexpr::Expr, ivar::Symbol,
         push!(out, Expr(:(=), colref, _hsubst(value, submap)))
     end
     return sm, out
+end
+
+# The position in a per-cell call's path of the plate column the cell index
+# follows: 1 for `v` and for the call `v.w` that the cell `v[i]` makes in
+# turn, 2 for a cell `x.u[k]` of a plate in the body of call `x`.
+function _scope_cell_position(ctx::_ScopeExpansion, scope::SubmodelScope)
+    for k in 1:length(scope.path)
+        prefix = scope.path[1:k]
+        any(s -> s.per_cell && s.path == prefix, ctx.scopes) && return k
+    end
+    return length(scope.path)
+end
+
+# A cell statement's left-hand side with or without the cell index on its
+# root: `var"v.b"[i][1:n[i]]` and `var"v.b"[1:n[i]]`. `merge` matches and
+# replaces cell statements in the second form, as it does statements of a
+# call at model scope.
+function _cell_lhs_unindexed(lhs, ivar::Symbol, identifiers)
+    lhs isa Expr || return nothing
+    if Meta.isexpr(lhs, :ref, 2) && lhs.args[2] === ivar && lhs.args[1] isa Symbol
+        return lhs.args[1] in identifiers ? lhs.args[1] : nothing
+    elseif lhs.head === :ref
+        root = _cell_lhs_unindexed(lhs.args[1], ivar, identifiers)
+        return root === nothing ? nothing : Expr(:ref, root, lhs.args[2:end]...)
+    elseif lhs.head === :call && length(lhs.args) == 2 &&
+            _symbol_in(first(lhs.args), (:eachrow, :eachcol))
+        root = _cell_lhs_unindexed(lhs.args[2], ivar, identifiers)
+        return root === nothing ? nothing : Expr(:call, lhs.args[1], root)
+    end
+    return nothing
+end
+function _cell_lhs_indexed(lhs, ivar::Symbol)
+    lhs isa Symbol && return Expr(:ref, lhs, ivar)
+    lhs.head === :ref && return Expr(:ref, _cell_lhs_indexed(lhs.args[1], ivar), lhs.args[2:end]...)
+    return Expr(:call, lhs.args[1], _cell_lhs_indexed(lhs.args[2], ivar))
+end
+_cell_statement(st, lhs) = Meta.isexpr(st, :(=), 2) ? Expr(:(=), lhs, st.args[2]) :
+    Expr(:call, first(st.args), lhs, st.args[3])
+function _cell_statement_form(st, ivar::Symbol, identifiers; indexed::Bool)
+    st isa Expr && !_is_block_macro(st) && (Meta.isexpr(st, :(=), 2) ||
+        _is_sample(st) || _is_broadcast_sample(st)) || return st
+    if indexed
+        root = _merge_stem(st.args[end - 1])
+        return root isa Symbol && root in identifiers ?
+            _cell_statement(st, _cell_lhs_indexed(st.args[end - 1], ivar)) : st
+    end
+    lhs = _cell_lhs_unindexed(st.args[end - 1], ivar, identifiers)
+    return lhs === nothing ? st : _cell_statement(st, lhs)
+end
+
+# A per-cell call `col[i] ~ sm(…)` applies the scoped `merge` statements that
+# name its locals as the cell reads them (`col[j].z`, any index name), as
+# `_scope_program_edits` applies them to a call at model scope: a statement
+# naming a local replaces its declaration, one naming no local declares it at
+# the end of the cell's body, and a variant's relative edits and those to
+# nested calls apply at every cell. `stmts` are the call's cell statements,
+# already written in the calling program's names.
+function _cell_program_edits(sm, stmts, scope, ivar::Symbol, ctx::_ScopeExpansion, callargs)
+    position = _scope_cell_position(ctx, scope)
+    if !isempty(sm.fixed)
+        key = minimum(keys(sm.fixed))
+        _sfail("submodel `$(sm.name)` pins $(join(sort!(collect(keys(sm.fixed))), ", ")) " *
+            "and is called in a plate cell (`$(scope.binding)[$ivar] ~ " *
+            "$(sm.name)(...)`); pins of a per-cell call's locals are not " *
+            "supported. Replace the declaration with a definition instead: " *
+            "`merge($(sm.name), :($key = $(repr(sm.fixed[key]))))`")
+    end
+    substitutions = Dict{Symbol,Any}(zip(_submodel_args(sm), callargs))
+    for (local_name, identifier) in scope.locals
+        substitutions[local_name] = Expr(:ref, identifier, ivar)
+    end
+    variant_edits = Tuple{Expr,Module}[]
+    for raw in sm.rewrites
+        target = _merge_scope_target(_stmt_lhs(raw))
+        target.cell === nothing || _sfail("merge scoped target " *
+            "`$(repr(_stmt_lhs(raw)))` of submodel `$(sm.name)` names a cell " *
+            "of a plate in its body, and `$(sm.name)` is itself called in a " *
+            "plate cell; nested plate cells are not supported")
+        edit = _hsubst(raw, substitutions)
+        lhs = _replace_scope_path(_stmt_lhs(edit), (scope.path..., target.path...),
+            (position, ivar))
+        push!(variant_edits, (_replace_statement(edit, lhs, last(edit.args)), sm.mod))
+    end
+    prepend!(ctx.rewrites, variant_edits)
+    direct(target) = target !== nothing && target.cell !== nothing &&
+        first(target.cell) == position && length(target.path) == length(scope.path) + 1 &&
+        target.path[1:end-1] == scope.path
+    any(edit -> direct(_merge_scope_target(_stmt_lhs(first(edit)))), ctx.rewrites) ||
+        return stmts
+    identifiers = Set{Symbol}(values(scope.locals))
+    program = RKPPLModel(Expr(:block, (_cell_statement_form(st, ivar, identifiers;
+        indexed = false) for st in stmts)...), sm.mod)
+    remaining = Tuple{Expr,Module}[]
+    for (edit, edit_mod) in ctx.rewrites
+        target = _merge_scope_target(_stmt_lhs(edit))
+        if !direct(target)
+            push!(remaining, (edit, edit_mod))
+            continue
+        end
+        # The index on the left-hand side binds the cell index, as a plate's
+        # loop variable binds it in the cell.
+        index = last(target.cell)
+        if index !== ivar
+            ivar in _all_symbols!(Set{Symbol}(), edit) && _sfail(
+                "merge scoped target `$(repr(_stmt_lhs(edit)))` binds the cell " *
+                "index as `$index`, and the statement also reads `$ivar`, the " *
+                "plate's loop variable; write the cell index as `$ivar`")
+            edit = _hsubst(edit, Dict{Symbol,Any}(index => ivar))
+        end
+        local_name = last(target.path)
+        fresh = !_symbol_haskey(scope.locals, local_name)
+        fresh && _symbol_in(local_name, _submodel_args(sm)) && _sfail(
+            "merge scoped target `$(repr(_stmt_lhs(edit)))` names an argument " *
+            "of submodel `$(sm.name)`: an argument is the call's input, not one " *
+            "of its locals (give the new local another name)")
+        name = _scope_private_name!(ctx, scope, local_name)
+        push!(identifiers, name)
+        lhs = _replace_scope_path(_stmt_lhs(edit), (name,))
+        rhs = last(edit.args)
+        callee = _resolve_submodel(rhs, edit_mod)
+        if callee !== nothing && first(rhs.args) isa Symbol
+            rhs = Expr(:call, GlobalRef(edit_mod, first(rhs.args)), rhs.args[2:end]...)
+        end
+        program = Base.merge(program, _replace_statement(edit, lhs, rhs))
+    end
+    ctx.rewrites = remaining
+    return Any[_cell_statement_form(st, ivar, identifiers; indexed = true)
+        for st in program.ast.args]
+end
+
+# The reason a scoped `merge` statement or pin left after expansion names no
+# statement, for its error.
+function _unmatched_scoped_edit(ctx::_ScopeExpansion)
+    scope_of(path) = findfirst(s -> s.path == path, ctx.scopes)
+    for (edit, _) in ctx.rewrites
+        lhs = _stmt_lhs(edit)
+        target = _merge_scope_target(lhs)
+        target === nothing && continue
+        k = scope_of(target.path[1:end-1])
+        k === nothing && continue
+        scope = ctx.scopes[k]
+        position = scope.per_cell ? _scope_cell_position(ctx, scope) : nothing
+        if target.cell === nothing && position !== nothing
+            return "merge scoped target `$(repr(lhs))` names a local of a call " *
+                "made in a plate cell; write it as the cell reads it, with the " *
+                "cell index after `$(target.path[position])`: " *
+                "`$(repr(_replace_scope_path(lhs, target.path, (position, :i))))`"
+        elseif target.cell !== nothing && first(target.cell) != something(position, 0)
+            return "merge scoped target `$(repr(lhs))` indexes " *
+                "`$(target.path[first(target.cell)])`, which is not the plate " *
+                "column of a per-cell call" * (position === nothing ?
+                "; this call is made at model scope, so write " *
+                "`$(repr(_replace_scope_path(lhs, target.path)))`" : "")
+        end
+    end
+    for (key, value) in ctx.fixes
+        path = Tuple(Symbol.(split(String(key), '.')))
+        k = scope_of(path[1:end-1])
+        (k !== nothing && ctx.scopes[k].per_cell) || continue
+        position = _scope_cell_position(ctx, ctx.scopes[k])
+        cell_path = join((j == position ? "$s[i]" : "$s" for (j, s) in enumerate(path)), ".")
+        return "merge pin `$key` names a local of a call made in a plate cell; " *
+            "pins of a per-cell call's locals are not supported. Replace the " *
+            "declaration with a definition instead: " *
+            "`merge(model, :($cell_path = $(repr(value))))`"
+    end
+    return "merge scoped target matches no statement (or names an unsupported " *
+        "plate/scan cell)"
 end
 
 # The carried arrays of a `@scan` block: the arrays its seeds write.

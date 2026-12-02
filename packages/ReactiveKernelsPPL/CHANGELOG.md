@@ -16,6 +16,35 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.1.307
+
+A scoped `merge` reaches a submodel called in a `@plate` cell. Name the
+call's locals as the cell reads them and its arguments as the cell passes
+them: for `@plate for i in eachindex(n)  v[i] ~ levels_law(n[i])  end`,
+
+```julia
+merge(model, quote
+    v[i].z[1:n[i]] .~ Normal.(0, 1)
+    v[i].b = v[i].z .* v[i].tau
+end)
+```
+
+re-spells `levels_law`'s `b[1:n] .~ Normal.(0, tau)` non-centred in every
+cell. The result lowers to the plan of the plate whose cell calls the
+non-centred law, with the same coordinates (`v.tau.1`, `v.z.1.1`, …) and
+density. As at model scope, a statement naming a local replaces its
+declaration, a statement naming no local declares one at the end of the
+call's body, and nested calls take longer paths (`v[i].s.w`). The index
+name binds the cell index, so `v[j].z` works too. A variant
+`merge(submodel, :(s.w ~ …))` now also applies its edits of nested calls in
+every cell of a plate that calls it; they were previously dropped there.
+
+Refused, with a message saying what to write: a per-cell local named
+without the cell index (`v.z`), a pin of a per-cell call's local
+(`var"v.tau" = 0.3`, or a variant's pin of a nested local called per cell,
+which was previously dropped), and a path indexed at a segment that is not a
+plate column.
+
 ## 0.1.306
 
 `jax_source(built, plan; structure = true)` adds the model's structure
