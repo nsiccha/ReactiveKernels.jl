@@ -1734,14 +1734,17 @@ function _lower_rkppl_once(ast, data::Set{Symbol}, mod::Module; kwargs...)
     ast = Expr(:block, _expand_observed_scans(ast.args, data)...)
     ast = _observation_call_definitions(ast, data, mod;
         conditioned=get(kwargs, :conditioned, Set{Symbol}()))
-    ast = _gathered_value_definitions(ast, data, mod)
+    gathered_owners = Dict{Symbol,Set{Symbol}}()
+    ast = _gathered_value_definitions(ast, data, mod; owners = gathered_owners)
     # Predictor replanning reuses the expanded program. The rewritten cells
     # no longer carry the syntax that distinguishes nested dotted observations.
-    return _plan_rkppl(ast, nested_broadcasts, data, mod; observation_names, kwargs...)
+    return _plan_rkppl(ast, nested_broadcasts, data, mod;
+        observation_names, gathered_owners, kwargs...)
 end
 
 function _plan_rkppl(ast, nested_broadcasts::Set{Symbol}, input_data::Set{Symbol}, mod::Module;
         observation_names::Dict{Symbol,Symbol} = Dict{Symbol,Symbol}(),
+        gathered_owners::Dict{Symbol,Set{Symbol}} = Dict{Symbol,Set{Symbol}}(),
         submodel_scopes::Vector{SubmodelScope} = SubmodelScope[],
         conditioned::Set{Symbol} = Set{Symbol}(),
         value_defs::Set{Symbol} = Set{Symbol}(),
@@ -2295,7 +2298,7 @@ function _plan_rkppl(ast, nested_broadcasts::Set{Symbol}, input_data::Set{Symbol
     retained = setdiff(intersect(kept, Set(p.name for p in predictors)),
         value_defs)
     if !isempty(retained)
-        return _plan_rkppl(ast, nested_broadcasts, input_data, mod; observation_names,
+        return _plan_rkppl(ast, nested_broadcasts, input_data, mod; observation_names, gathered_owners,
             submodel_scopes, conditioned, value_defs = union(value_defs, retained),
             shared_defs, array_entries, observing)
     end
@@ -2309,7 +2312,7 @@ function _plan_rkppl(ast, nested_broadcasts::Set{Symbol}, input_data::Set{Symbol
     whole = Set{Symbol}(nm for nm in ctx.whole_values
         if nm ∉ value_defs && _mentions_symbol(ast, nm))
     if !isempty(whole)
-        return _plan_rkppl(ast, nested_broadcasts, input_data, mod; observation_names,
+        return _plan_rkppl(ast, nested_broadcasts, input_data, mod; observation_names, gathered_owners,
             submodel_scopes, conditioned, value_defs = union(value_defs, whole),
             shared_defs, array_entries, observing)
     end
@@ -2323,7 +2326,7 @@ function _plan_rkppl(ast, nested_broadcasts::Set{Symbol}, input_data::Set{Symbol
     if !isempty(shared)
         columns = Set{Symbol}(nm for nm in shared
             if get(ctx.detshape, nm, :scalar) === :vector)
-        return _plan_rkppl(ast, nested_broadcasts, input_data, mod; observation_names,
+        return _plan_rkppl(ast, nested_broadcasts, input_data, mod; observation_names, gathered_owners,
             submodel_scopes, conditioned,
             value_defs = union(value_defs, columns),
             shared_defs = union(shared_defs, setdiff(shared, columns)), array_entries,
@@ -2389,6 +2392,7 @@ function _plan_rkppl(ast, nested_broadcasts::Set{Symbol}, input_data::Set{Symbol
         push!(derived, VectorAssignmentSpec(d.name, rhs, d.label))
     end
     append!(assigns, ctx.synth_assigns)
+    _order_gathered_assignments!(assigns, derived, gathered_owners)
     _check_coefficient_readers(coefuse, ctx, predictors, priors, params,
         plate_parameters, assigns, derived, responses)
     _check_plate_bares(plate_ctx, data, Set{Symbol}(p.name for p in predictors),
@@ -4178,7 +4182,8 @@ _synthesized_response_names(stem::Symbol) =
 # evaluation context. Identical values share one name. Runs after
 # `_observation_call_definitions`, so a module call in a response argument
 # is already a name here.
-function _gathered_value_definitions(ast::Expr, data::Set{Symbol}, mod::Module)
+function _gathered_value_definitions(ast::Expr, data::Set{Symbol}, mod::Module;
+        owners = Dict{Symbol,Set{Symbol}}())
     detmap = _symbol_dict(Any, (st.args[1] => st.args[2] for st in ast.args
         if Meta.isexpr(st, :(=), 2) && st.args[1] isa Symbol))
     taken = union(data, _expr_names(ast))
@@ -4193,7 +4198,7 @@ function _gathered_value_definitions(ast::Expr, data::Set{Symbol}, mod::Module)
     named = Dict{Any,Symbol}()
     out = Any[]
     function name!(value, stem::Symbol)
-        get!(named, value) do
+        name = get!(named, value) do
             base = Symbol(stem, :_gathered)
             nm, k = base, 1
             while nm in taken || nm in reserved
@@ -4204,6 +4209,8 @@ function _gathered_value_definitions(ast::Expr, data::Set{Symbol}, mod::Module)
             push!(out, Expr(:(=), nm, value))
             nm
         end
+        push!(get!(Set{Symbol}, owners, name), stem)
+        return name
     end
     function walk(ex, stem::Symbol)
         ex isa Expr || return ex
@@ -4234,6 +4241,25 @@ function _gathered_value_definitions(ast::Expr, data::Set{Symbol}, mod::Module)
         push!(out, st)
     end
     return Expr(:block, out...)
+end
+
+# Splitting `(f(x))[i]` names `f(x)` for shape and axis inference. It is still
+# part of the enclosing expression: classify that expression before choosing
+# the temporary's declaration rank. Otherwise a vector definition lives in
+# `derived` while its generated operand jumps ahead of unrelated assignments.
+# In a scoped merge that can reverse the order of the field's readers, and
+# hence their ordinary reverse accumulation, compared with the authored twin.
+# Keep authored definitions in their existing order. A shared generated value
+# follows its earliest retained owner; dependency edges still order every
+# actual read, including nested gathers and owners absorbed into predictors.
+function _order_gathered_assignments!(assigns, derived, owners)
+    isempty(owners) && return assigns
+    ranks = Dict(a.name => i for (i, a) in enumerate(Iterators.flatten((assigns, derived))))
+    rank(a) = haskey(owners, a.name) ?
+        minimum((get(ranks, owner, ranks[a.name]) for owner in owners[a.name]);
+            init = typemax(Int)) : ranks[a.name]
+    sort!(assigns; by = rank, alg = Base.Sort.MergeSort)
+    return assigns
 end
 
 # A computed value that a gather may read: a call, a broadcast or an
