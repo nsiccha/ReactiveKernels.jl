@@ -4158,7 +4158,9 @@ end
 # `eachindex`) reads its argument's axes, not its values.
 function _reads_values_any(ex, names::Set{Symbol}, detmap,
         seen::Set{Symbol} = Set{Symbol}())
-    for s in _value_symbols(_without_shape_reads(ex))
+    reads = _is_plate_column_call(ex) ? _plate_column_value_reads(ex, detmap) :
+        _value_symbols(_without_shape_reads(ex))
+    for s in reads
         s in names && return true
         haskey(detmap, s) && !(s in seen) || continue
         push!(seen, s)
@@ -4168,6 +4170,30 @@ function _reads_values_any(ex, names::Set{Symbol}, detmap,
 end
 _without_shape_reads(ex) = !(ex isa Expr) ? ex : _is_shape_read(ex) ? 0 :
     Expr(ex.head, map(_without_shape_reads, ex.args)...)
+
+# A retained column's explicit dependencies include its iterator's shape
+# inputs. Inspect the quoted cell to distinguish `eachindex(y)` from `y[i]`.
+# For a projection of a fused cell, follow only that output's local recipes;
+# another output may read observations that this value does not read.
+function _plate_column_value_reads(ex, detmap)
+    spec = ex.args[2].args
+    ivar, body, rhs = (spec[i].value for i in 1:3)
+    if Meta.isexpr(rhs, :_ppl_cell_entry, 2)
+        shared = get(detmap, rhs.args[1], nothing)
+        if _is_plate_column_call(shared)
+            shared_spec = shared.args[2].args
+            body = shared_spec[2].value
+            rhs = shared_spec[3].value.args[rhs.args[2]]
+        end
+    end
+    locals = Pair{Symbol,Any}[st.args[1] => _without_shape_reads(st.args[2])
+        for st in body.args if Meta.isexpr(st, :(=), 2) && st.args[1] isa Symbol]
+    reads, _ = _cell_value_reads(_without_shape_reads(rhs), locals, ivar)
+    for item in spec[4:end]
+        union!(reads, _value_symbols(_without_shape_reads(item.value)))
+    end
+    return reads
+end
 
 # Data-only: every value the expression reads is data or a data-only
 # definition (literals and function values aside).
@@ -6859,7 +6885,7 @@ function _desugar_cell_sample(c, ivar, rkind, line, data, plate_defs, ctx,
         _cell_lhs_error(lhs, ivar)
     col = lhs.args[1]
     obj = c.args[3]
-    if !_symbol_in(col, data)
+    if !_symbol_in(col, data) && !_symbol_in(col, plate_defs)
         length(lhs.args) == 2 || _cell_lhs_error(lhs, ivar)
         # Per-cell latent PARAMETER: a scalar (undotted) distribution. Its args
         # are shared across cells (a captured scalar) or per-cell (`eta[$ivar]`,
@@ -6902,6 +6928,15 @@ function _desugar_cell_sample(c, ivar, rkind, line, data, plate_defs, ctx,
         obj = _dotify_external_cell_call(obj, ivar, pidx, _is_broadcast_sample(c))
     else
         obj, _ = _dotify_cell(obj, ivar, pidx, true)
+    end
+    # A defined cell value already has its column. Its sampling statement
+    # scores that value rather than allocating another plate parameter.
+    # The column is packed in this plate's order, so its factor has no
+    # further indexed selection. Model-level classification then keeps
+    # parameter-derived factors separate from data-derived observations.
+    if _symbol_in(col, plate_defs) && !_symbol_in(col, data)
+        length(lhs.args) == 2 || _cell_lhs_error(lhs, ivar)
+        return Expr[Expr(:call, :.~, col, obj)]
     end
     if rkind[1] === :coloncall
         # A literal range keeps its authored indices (`indexed_observations`),
@@ -9093,7 +9128,7 @@ _is_dotted_obj(st::Expr) =
 # under `col` with private identifiers indexed per cell; positional args bind to
 # the call arguments (written per-cell by the user, e.g. `x[i]`). The RETURN
 # selects what binds to `col[i]`:
-#   • a bare Symbol naming exactly one internal statement → that statement's LHS
+#   • a bare Symbol naming one internal binding → that binding's LHS
 #     binds DIRECTLY to `col[i]` (a clean centered latent `col[i] ~ dist(…)`, a
 #     non-centered derived `col[i] = …`, or an observation slot `col[i] ~
 #     dist.(…)` on a data column), no trailing binding;
@@ -9141,11 +9176,14 @@ function _expand_cell_submodel(colref::Expr, callexpr::Expr, ivar::Symbol,
     # array `col[i]`, written `col[i][t]` as in the hand-written cell scan:
     # observed in place on a data column, the latent trajectory otherwise.
     scan_return = ret isa Symbol && any(s -> ret in _scan_carried_arrays(s), scans)
-    # The direct-bound slot: a bare-Symbol return naming exactly one internal
-    # statement, whose LHS binds to `col[i]`.
+    # A definition and a density factor on it share a binding. Returning
+    # that value binds the definition directly to `col[i]`; the factor
+    # scores the same value after substitution.
     slot = nothing
     if ret isa Symbol
         hits = findall(st -> _stmt_lhs(st) === ret, lines)
+        definitions = filter(i -> Meta.isexpr(lines[i], :(=), 2), hits)
+        isempty(definitions) || (hits = definitions)
         length(hits) > 1 && _sfail("submodel `$(sm.name)`: return `$ret` names " *
             "more than one statement")
         isempty(hits) || (slot = first(hits))
