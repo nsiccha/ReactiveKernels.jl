@@ -10,9 +10,9 @@ const scalar_rule = scalar_derivative_rule(scalar_graph; primal=:y,
     partials=(x=:dx, s=:ds), name=:scalar_square)
 
 @kernel mixed_graph(x::Float64, n::Int64) = begin
-    y = x * n
-    dx = Float64(n)
-    dn = x
+    y::Float64 = x * n
+    dx::Float64 = Float64(n)
+    dn::Float64 = x
 end
 const mixed_rule = scalar_derivative_rule(mixed_graph; primal=:y,
     partials=(x=:dx, n=:dn), name=:mixed_integer_scale)
