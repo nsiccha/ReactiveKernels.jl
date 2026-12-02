@@ -29,6 +29,8 @@ occursin("#include <boost/numeric/odeint.hpp>", ode_source)
 
 Compile that source with the Boost headers named, for example
 `c++ -std=c++17 -fno-exceptions -isystem /path/to/boost -c remaining.cpp`.
+Keep the emitted Boost copyright and license notice when distributing source.
+The maintainer C exporter preserves it in the generated C as well.
 
 ## The solver
 

@@ -18,6 +18,9 @@ python3 benchmark/cpp_export/export.py model.cpp /scratch/new-export \
 `--define NAME[=VALUE]` and `--isystem DIRECTORY` may be repeated. A unit that
 includes an emitted ODE solve needs the Boost headers:
 `--isystem /path/to/boost/include`.
+The emitted solver carries its Boost copyright and license notice. The driver
+retains `RK_CPP_THIRD_PARTY_NOTICE` comments through preprocessing and copies
+them into `kernel.c`, so a source package keeps the notice with its code.
 
 The first experiments used Enzyme `8fc3136ca458fff85e35b261bbdbddd8d6924513`.
 The current static-activity check uses native dogfood libEnzyme

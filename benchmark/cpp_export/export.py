@@ -8,6 +8,7 @@ import argparse
 import hashlib
 import json
 from pathlib import Path
+import re
 import shutil
 import subprocess
 
@@ -52,7 +53,7 @@ def main():
     includes = [flag for directory in args.isystem
                 for flag in ("-isystem", str(directory.resolve(strict=True)))]
     run([args.clang, *flags, *["-D" + define for define in args.define], *includes,
-         "-E", str(source), "-o", str(output / "translation-unit.ii")],
+         "-E", "-C", str(source), "-o", str(output / "translation-unit.ii")],
         "preprocess.log")
     if digest(source) != input_digest:
         raise RuntimeError("input source changed during preprocessing; retained translation-unit.ii records the actual compiler input")
@@ -67,6 +68,15 @@ def main():
          "-o", str(output / "optimized.ll")], "optimize.log")
     run([args.cbe, str(output / "optimized.ll"), "-o", str(output / "kernel.c")],
         "cbe.log")
+    # LLVM IR does not carry source comments. Preserve the emitter's complete
+    # third-party notices in the C source too, once per distinct notice even
+    # when the translation unit includes several emitted kernels.
+    notices = dict.fromkeys(re.findall(
+        r"/\* RK_CPP_THIRD_PARTY_NOTICE\b.*?\*/",
+        (output / "translation-unit.ii").read_text(), flags=re.DOTALL))
+    if notices:
+        kernel = output / "kernel.c"
+        kernel.write_text("\n\n".join(notices) + "\n\n" + kernel.read_text())
     versions = {}
     tool_binaries = {}
     for name, tool in (("clang", args.clang), ("opt", args.opt), ("cbe", args.cbe)):
