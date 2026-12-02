@@ -1,5 +1,6 @@
 module LiteralBroadcastNonallocatingTests
 using ReactiveKernels, MutatingFunctions, Test
+include(joinpath(@__DIR__, "type_stability_audit.jl"))
 
 const pow_alias = ^
 @kernel inverse(x) = begin
@@ -22,6 +23,12 @@ end
 end
 @kernel stable(x) = begin
     y = sum(exp.(x) .^ 2)
+end
+@kernel square_total(x) = begin
+    y = sum((x .* 2) .^ 2)
+end
+@kernel runtime_power_total(x, exponent) = begin
+    y = sum(x .^ exponent)
 end
 struct LiteralAtom
     value::Int
@@ -68,6 +75,32 @@ Base.literal_pow(::typeof(^), x::LiteralAtom, ::Val{-1}) = x.value + 100
         x = [-2.0, 0.0, 2.0]
         @test prepare_nonallocating(stable, x; simplify)(x) ≈ sum(exp.(x) .^ 2)
     end
+end
+
+@testset "literal-power cache reads retain concrete types" begin
+    recurse = ReactiveKernels._code_recursion(Val(:all))
+    for (spec, native, T) in ((inverse, x -> x .^ -1, Int),
+                               (fused, x -> sum(2 .* ((x .+ 1) .^ -2)), Int),
+                               (square_total, x -> sum((x .* 2) .^ 2), Float32),
+                               (square_total, x -> sum((x .* 2) .^ 2), Float64))
+        exemplar = fill(T(2), 8)
+        k = prepare_nonallocating(spec, exemplar)
+        source = code_expr(k)
+        @test isempty(TypeStabilityAudit.findings(k, (typeof(exemplar),); recurse))
+        # A concrete result alone does not detect an Any-valued cache read.
+        for n in (0, 8, 129)
+            x = fill(T(3), n)
+            original = copy(x)
+            @test k(x) == native(x)
+            @test typeof(k(x)) === typeof(native(x))
+            @test x == original
+            @test code_expr(k) == source
+        end
+    end
+    x = [2.0, 3.0]
+    k = prepare_nonallocating(runtime_power_total, x, 2)
+    @test k(x, 2) == sum(x .^ 2)
+    @test k(x, 3) == sum(x .^ 3)
 end
 end
 
