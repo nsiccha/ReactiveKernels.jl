@@ -18,6 +18,17 @@ are recorded in the git history only.
 
 ## 0.1.462
 
+- A plate's checked loop calls a lazy branch whose arm holds a rebuilt branch
+  on concrete types. With bound observations, preparation rebuilds a branch
+  around the parts it computes from them and makes an arm it cuts there a
+  function of its own; a branch inside that arm which was rebuilt in turn (a
+  count law's density in the arm of a hurdle cell) was called there as one
+  object, which entered the generated branch call a second time beneath the
+  first. Julia's inference widens that recursion, so the cell's value was `Any`
+  in the checked loop and each cell boxed it. The arm's function now holds the
+  body of that call: the same condition, the same one arm, the same fallback
+  for a condition that is no `Bool`.
+
 - When several requested outputs share only supplied inputs, the planner
   searches their independent recipe graphs separately. Preparing a density
   catalogue with a choice of Normal formulas at each independent site no

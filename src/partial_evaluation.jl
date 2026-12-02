@@ -912,6 +912,15 @@ end
 # Like the containing native plate, its body honors authored output
 # declarations. This keeps nested calls concrete under Julia's recursive
 # inference heuristic.
+#
+# A branch the arm holds that was rebuilt in turn (`_partial_rebuild_branch`:
+# a law's own lazy branch inside the arm's graph) is expanded where the arm
+# calls it (`_partial_expand_rebuilt_branches`). Called as an object it enters
+# the generated call method of `_KernelBranchCall` beneath the call of the
+# branch this arm belongs to, with another signature. Julia's inference widens
+# such a recursive call, the outer branch then infers `Any` wherever it is
+# called as one object (a plate's checked loop, a type query), and each number
+# that crosses it is boxed.
 function _partial_arm_function(p::Plan)
     ast, constants, callables, _ = _lower_with_ops(p; inline_embedded = false, declare = true)
     popfirst!(ast.args[1].args) # the two tables become literals
@@ -920,8 +929,34 @@ function _partial_arm_function(p::Plan)
         ex === _CALLABLES_ARG ? QuoteNode(callables) :
         ex isa Expr && !(ex.head in (:quote, :inert)) ?
             Expr(ex.head, map(bind, ex.args)...) : ex
-    ast.args[2] = bind(ast.args[2])
+    ast.args[2] = bind(_partial_expand_rebuilt_branches(ast.args[2], callables))
     compile(ast)
+end
+
+# `ex` with each call of a rebuilt branch of `callables` replaced by the body
+# of that call (`_branch_call_body`, the body of the generated method itself)
+# over the call's arguments, evaluated once and in order as the call evaluates
+# them: the same condition, the same arm and the same fallback for a condition
+# that is no `Bool`, without the method.
+function _partial_expand_rebuilt_branches(ex, callables::Tuple)
+    ex isa Expr || return ex
+    ex.head in (:quote, :inert) && return ex
+    args = Any[_partial_expand_rebuilt_branches(a, callables) for a in ex.args]
+    if ex.head === :call && !isempty(args)
+        callee = args[1]
+        if callee isa Expr && callee.head === :ref && length(callee.args) == 2 &&
+                callee.args[1] === _CALLABLES_ARG && callee.args[2] isa Int
+            branch = callables[callee.args[2]]
+            if branch isa _KernelBranch && getfield(branch, :call) isa _KernelBranchCall &&
+                    !any(a -> a isa Expr && a.head in (:parameters, :kw, :...), args)
+                count = length(args) - 1
+                return Expr(:let, Expr(:(=), :args, Expr(:tuple, args[2:end]...)),
+                    _branch_call_body(:(getfield($callee, :call)),
+                        typeof(getfield(branch, :call)), Tuple(1:count), ""))
+            end
+        end
+    end
+    Expr(ex.head, args...)
 end
 
 # The split metadata of one arm and its decomposition from the arm's source,
