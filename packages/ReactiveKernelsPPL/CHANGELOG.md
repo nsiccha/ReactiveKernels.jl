@@ -16,6 +16,27 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.1.322
+
+The structure read-out of `jax_source(built, plan; structure = true)` follows
+a declared matrix read with one index per axis. `z[g, 1]`, `b[g, 2]`,
+`b[2, h]` and `b[:, 3]` now state an `index` term whose positions are in the
+matrix's column-major order (`g .+ J` for the second column of a matrix with
+`J` rows). Before, each read as `everything`. A value computed from the
+matrix keeps its positions through arithmetic with scalars and with arrays
+whose declarations give the same axes. So a block of effects written
+`b = z .* tau[1]` and read as `b[level, 1]`, the form BayesianRegressionModels
+samples for a group-level block, states `index` terms for `z` and `tau`, also
+when a submodel returns the block and a call on the data computes `level`.
+
+Broadcasts whose operands do not share positions keep their dependence and
+linearity, but a gather from them reads as `everything`. Summing the whole
+broadcast still states a `shared` read, without inventing element weights.
+A block of a matrix (`b[g, 1:2]`), a product of two matrices, and a matrix
+whose rows are simplexes read as `everything`, as before. The module without
+`structure` is unchanged. Guide: "JAX structure read-out", section "Arrays of
+two axes".
+
 ## 0.1.321
 
 The structure read-out of `jax_source(built, plan; structure = true)` lists

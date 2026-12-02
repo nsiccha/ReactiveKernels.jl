@@ -25,6 +25,11 @@
 # parameters the weight reads. Whether a value is linear in a parameter is
 # tracked separately: a value is linear in `p` when no operation it went
 # through is nonlinear in `p`.
+#
+# An index is a position in the array's column-major order. A value computed
+# from an array of several axes keeps that array's axes while its entries stay
+# in place (`_SRValue.shape`), so a gather with one index per axis
+# (`b[g, 2]`) becomes a gather by position (`_sr_position`).
 
 # A data expression with its rank: 0 a number, otherwise the number of
 # dimensions of an array (1 a vector, 2 a matrix), and -1 when it is neither
@@ -51,9 +56,20 @@ _sr_term(array, form; index = nothing, weight = nothing, rows = nothing,
          columns = nothing, matrix = nothing, weight_reads = Symbol[]) =
     _SRTerm(array, form, index, weight, rows, columns, matrix, sort!(unique(weight_reads)))
 
+# One axis of a value whose shape the declarations give. `extent` is its length
+# as the program reads it, a literal or a data expression; `declared` is the
+# extent as the model declares it (`J` for the first axis of `z[1:J, 1:K]`).
+# Two axes with equal declarations have equal lengths in every binding.
+struct _SRAxis
+    extent::Any
+    declared::Any
+end
+
 # `data` is the value's expression when it reads no parameter; `rank` its rank.
 # `unknown` marks a value that reads no parameter but has no data expression
-# (`length` of a computed value): it scales weights to `nothing`.
+# (`length` of a computed value): it scales weights to `nothing`. `shape` is
+# the value's axes when the declarations give them: those of a declared array,
+# kept by arithmetic that leaves its entries in place (`_sr_broadcast_axes`).
 struct _SRValue
     data::Union{Nothing,_SRData}
     rank::Int
@@ -61,7 +77,15 @@ struct _SRValue
     reads::Set{Symbol}
     nonlinear::Set{Symbol}
     unknown::Bool
+    shape::Union{Nothing,Vector{_SRAxis}}
 end
+_SRValue(data, rank, terms, reads, nonlinear, unknown) =
+    _SRValue(data, rank, terms, reads, nonlinear, unknown, nothing)
+
+# `v` with the axes `shape`, which give its rank.
+_sr_shaped(v::_SRValue, ::Nothing) = v
+_sr_shaped(v::_SRValue, shape::Vector{_SRAxis}) =
+    _SRValue(v.data, length(shape), v.terms, v.reads, v.nonlinear, v.unknown, shape)
 
 _sr_data(expr, rank) = _SRValue(_SRData(expr, rank), rank, _SRTerm[], Set{Symbol}(), Set{Symbol}(), false)
 _sr_unknown(rank = -1) = _SRValue(nothing, rank, _SRTerm[], Set{Symbol}(), Set{Symbol}(), true)
@@ -113,12 +137,28 @@ function _sr_scale_terms(terms, d::Union{Nothing,_SRData}; reads = Symbol[])
             _sr_term(t.array, :matrix; matrix = t.matrix,
                      weight = d === nothing ? nothing : (t.weight === nothing ? d : _sr_mul(t.weight, d)),
                      weight_reads = [t.weight_reads; reads])
+        elseif t.index === :identity
+            # Read as a whole (`_sr_scattered`).
+            _sr_term(t.array, :everything; index = :identity, weight_reads = [t.weight_reads; reads])
         else
             t
         end
     end
 end
 _sr_drop_weights(terms, reads) = _sr_scale_terms(terms, nothing; reads)
+
+# The terms of a broadcast whose operands are not shown to line up
+# (`_sr_broadcast_axes`): which entry reads which element is not followed, so
+# an array reads as `:everything`. Where the entries of an operand read an
+# array's elements one each (`:identity`), the result as a whole still reads
+# every element, each through some entry. The term keeps that index, and the
+# parameters its weight reads, for `_sr_sum`; a gather drops them.
+function _sr_scattered(terms)
+    map(terms, _sr_unshaped(terms)) do t, u
+        t.index === :identity ?
+            _sr_term(t.array, :everything; index = :identity, weight_reads = t.weight_reads) : u
+    end
+end
 
 function _sr_param_value(v::_SRValue)
     _sr_isdata(v) && return _SRValue(nothing, v.rank, _SRTerm[], Set{Symbol}(), Set{Symbol}(), false)
@@ -149,7 +189,7 @@ function _sr_negate(a::_SRValue)
             weight = t.weight === nothing ? _SRData(-1.0, 0) : _sr_neg(t.weight),
             weight_reads = t.weight_reads) : t
     end
-    _SRValue(nothing, a.rank, terms, a.reads, a.nonlinear, a.unknown)
+    _SRValue(nothing, a.rank, terms, a.reads, a.nonlinear, a.unknown, a.shape)
 end
 
 function _sr_product(a::_SRValue, b::_SRValue; op = :.*)
@@ -182,7 +222,8 @@ end
 # A nonlinear function of `v`: every term keeps where it reads, without weights.
 function _sr_nonlinear(v::_SRValue; rank = v.rank)
     _sr_constant(v) && return v.data === nothing ? _sr_unknown(rank) : v
-    _SRValue(nothing, rank, _sr_drop_weights(v.terms, Symbol[]), v.reads, copy(v.reads), false)
+    _SRValue(nothing, rank, _sr_drop_weights(v.terms, Symbol[]), v.reads, copy(v.reads), false,
+             rank == v.rank ? v.shape : nothing)
 end
 
 # A value that reads `reads` in a way this analysis does not follow.
@@ -191,6 +232,12 @@ function _sr_opaque(reads, scalars::Set{Symbol}; rank = -1)
     _SRValue(nothing, rank, terms, Set{Symbol}(reads), Set{Symbol}(reads), false)
 end
 
+# Whether an `:index` term reads one position for every entry of its value: a
+# literal, or a data scalar (`z[2, k]` with a bound `k`).
+_sr_one_position(index) = index isa Int || (index isa _SRData && index.rank == 0)
+
+# The entries of `v` at `idx`, a position or a data value of positions in
+# `v`'s column-major order.
 function _sr_gather_value(v::_SRValue, idx)
     k = idx isa Int ? idx : nothing
     if _sr_isdata(v)
@@ -203,7 +250,7 @@ function _sr_gather_value(v::_SRValue, idx)
     terms = map(v.terms) do t
         if t.form === :index
             index = t.index === :identity ? idx :
-                t.index isa Int ? t.index :
+                _sr_one_position(t.index) ? t.index :
                 k === nothing ? _SRData(:($(t.index.expr)[$(idx.expr)]), idx.rank) :
                     _SRData(:($(t.index.expr)[$k]), 0)
             _sr_term(t.array, :index; index, weight = _sr_gather(t.weight, idx),
@@ -217,7 +264,7 @@ function _sr_gather_value(v::_SRValue, idx)
             _sr_term(t.array, :matrix; matrix = m, weight = _sr_gather(t.weight, idx),
                      weight_reads = t.weight_reads)
         else
-            t
+            _sr_term(t.array, :everything)
         end
     end
     _SRValue(nothing, rank, terms, v.reads, v.nonlinear, false)
@@ -230,7 +277,7 @@ function _sr_sum(v::_SRValue)
         if t.form === :index && t.index === :identity
             _sr_term(t.array, :shared; rows = _SR_ONE, columns = t.weight === nothing ? nothing : t.weight,
                      weight_reads = t.weight_reads)
-        elseif t.form === :index && t.index isa Int
+        elseif t.form === :index && _sr_one_position(t.index)
             _sr_term(t.array, :index; index = t.index,
                      weight = t.weight === nothing || t.weight.rank != 1 ? nothing :
                         _SRData(:(sum($(t.weight.expr))), 0), weight_reads = t.weight_reads)
@@ -239,7 +286,10 @@ function _sr_sum(v::_SRValue)
                         _SRData(:(sum($(t.rows.expr))), 0), columns = t.columns,
                      weight_reads = t.weight_reads)
         elseif t.form === :everything
-            t
+            # The sum of a value that reads every element as a whole
+            # (`_sr_scattered`) reads every element.
+            t.index === :identity ?
+                _sr_term(t.array, :shared; rows = _SR_ONE, weight_reads = t.weight_reads) : t
         else
             # A sum over an index or matrix read reads what they read, as one
             # shared read of the array.
@@ -270,6 +320,80 @@ function _sr_matvec(x::_SRData, b::_SRValue, entries)
         end
     end
     _SRValue(nothing, 1, terms, b.reads, b.nonlinear, false)
+end
+
+# The axes of the broadcast of `a` with `b` when every entry of the result
+# reads the entry of each operand that the operand's own terms name: `nothing`
+# when no shape is known, `missing` when the operands are not shown to line up.
+# A number lines up with anything. Two values of one axis, or of unknown rank,
+# are taken to have the result's length, as an array read at the observations'
+# length is. A value of several axes holds its entries in column-major order,
+# so another array lines up with it only when the declarations give both the
+# same axes, a missing trailing axis being one of length 1 (`w[1:J]` beside
+# `z[1:J, 1:1]`). A vector broadcast along the rows of several columns does
+# not: entry `i + (k - 1) * J` of the result reads `w[i]`.
+function _sr_broadcast_axes(a::_SRValue, b::_SRValue)
+    a.rank == 0 && return b.shape
+    b.rank == 0 && return a.shape
+    if a.rank < 2 && b.rank < 2
+        a.shape !== nothing && b.shape !== nothing && _sr_same_axes(a.shape, b.shape) &&
+            return a.shape
+        return nothing
+    end
+    (a.shape === nothing || b.shape === nothing) && return missing
+    long, short = length(a.shape) >= length(b.shape) ? (a.shape, b.shape) : (b.shape, a.shape)
+    _sr_same_axes(long, short) ? long : missing
+end
+_sr_same_axes(long::Vector{_SRAxis}, short::Vector{_SRAxis}) = all(eachindex(long)) do d
+    long[d].declared == (d <= length(short) ? short[d].declared : 1)
+end
+
+# Sums and products of positions as data expressions; literals fold.
+_sr_plus(a::Int, b::Int) = a + b
+_sr_plus(a, b) = a == 0 ? b : b == 0 ? a : :($a .+ $b)
+_sr_times(a::Int, b::Int) = a * b
+_sr_times(a, b) = (a == 0 || b == 0) ? 0 : a == 1 ? b : b == 1 ? a : :($a .* $b)
+
+# One index of `A[i...]`: a literal position, `:` for a whole axis, a data
+# value, or `nothing` for an index that reads a parameter.
+function _sr_index(ctx, i)
+    i isa Integer && !(i isa Bool) && return Int(i)
+    i === :(:) && return i
+    iv = _sr_expr(ctx, i)
+    _sr_isdata(iv) ? iv.data : nothing
+end
+_sr_index_rank(i::Int) = 0
+_sr_index_rank(i::Symbol) = 1
+_sr_index_rank(i::_SRData) = i.rank
+
+# `A[i...]` with one index per axis as a gather by position in `A`'s
+# column-major order: `(position, axis)`, the position a literal or a data
+# value, `axis` the axis a `:` runs over (else `nothing`). `nothing` when the
+# gather is not followed: `A`'s axes are not known, or more than one index is
+# not a single position (a block of `A`, whose entries are not one per
+# observation). Entry `(i, k)` of an array with `J` rows is at `i + (k - 1) * J`,
+# so only the axes before the last index that is not the literal 1 are read.
+function _sr_position(v::_SRValue, idx::Vector{Any})
+    shape = v.shape
+    shape === nothing && return nothing
+    length(idx) >= length(shape) || return nothing
+    all(d -> idx[d] === 1, length(shape)+1:length(idx)) || return nothing
+    all(r -> r in (0, 1), map(_sr_index_rank, idx)) || return nothing
+    count(i -> _sr_index_rank(i) == 1, idx) <= 1 || return nothing
+    along(d) = :(collect(1:$(shape[d].extent)))
+    # The position among the axes after the first, counted from zero.
+    rest = 0
+    for d in length(shape):-1:2
+        i = idx[d]
+        offset = i isa Int ? i - 1 : :($(i isa Symbol ? along(d) : i.expr) .- 1)
+        rest = _sr_plus(offset, _sr_times(shape[d].extent, rest))
+    end
+    i = idx[1]
+    row = i isa Int ? i : i isa Symbol ? along(1) : i.expr
+    position = _sr_plus(row, _sr_times(shape[1].extent, rest))
+    axis = findfirst(i -> i isa Symbol, idx)
+    rank = maximum(_sr_index_rank, idx)
+    (position isa Int ? position : _SRData(position, rank), axis)
 end
 
 # The analysis context of one binding.
@@ -415,17 +539,35 @@ function _structure_dependencies(def, layout::LayoutTable, params::Set{Symbol})
     deps
 end
 
+# The axes of a declared array whose elements are packed one by one, in
+# column-major order: `nothing` for any other latent. A slice transform (the
+# rows of a simplex) packs another shape than the array's.
+function _sr_entry_axes(ctx::_SRContext, e::LayoutEntry)
+    e.kind === :array && !isempty(e.dims) && !_is_slice_transform(e.transform) || return nothing
+    i = findfirst(p -> p.name === e.name, ctx.plan.array_parameters)
+    i === nothing && return nothing
+    declared = ctx.plan.array_parameters[i].dims
+    extents = something(e.axes, e.dims)
+    length(declared) == length(extents) == length(e.dims) || return nothing
+    all(n -> n isa Union{Int,Symbol,Expr}, extents) || return nothing
+    _SRAxis[_SRAxis(n, d) for (n, d) in zip(extents, declared)]
+end
+
 function _sr_symbol(ctx::_SRContext, s::Symbol)
     haskey(ctx.memo, s) && return ctx.memo[s]
     s in ctx.active && return _sr_opaque(get(ctx.deps, s, Set{Symbol}()), ctx.scalars)
     v = if haskey(ctx.entries, s)
         e = ctx.entries[s]
-        s in ctx.scalars ?
+        if s in ctx.scalars
             _SRValue(nothing, 0, [_sr_term(s, :shared; rows = _SR_ONE, columns = _SR_ONE)],
-                     Set([s]), Set{Symbol}(), false) :
-            _SRValue(nothing, length(e.dims) == 1 ? 1 : -1,
-                     [_sr_term(s, :index; index = :identity, weight = _SR_ONE)],
                      Set([s]), Set{Symbol}(), false)
+        else
+            # A declared array has the rank of its declaration, whether or not
+            # its axes are followed (the rows of a simplex are not).
+            _SRValue(nothing, isempty(e.dims) ? -1 : length(e.dims),
+                     [_sr_term(s, :index; index = :identity, weight = _SR_ONE)],
+                     Set([s]), Set{Symbol}(), false, _sr_entry_axes(ctx, e))
+        end
     elseif haskey(ctx.plan.columns, s) && !haskey(ctx.exprs, s)
         col = ctx.plan.columns[s]
         _sr_data(s, col isa AbstractArray ? ndims(col) : 0)
@@ -460,7 +602,7 @@ function _sr_matmul(ctx::_SRContext, a::_SRValue, b::_SRValue)
         ex = :($(a.data.expr) * $(b.data.expr))
         return _sr_data(ex, _sr_expr_rank(ctx, ex))
     end
-    (a.rank == 0 || b.rank == 0) && return _sr_product(a, b)
+    (a.rank == 0 || b.rank == 0) && return _sr_broadcast(ctx, _sr_product, a, b)
     _sr_isdata(a) && a.rank == 2 && !_sr_isdata(b) && (b.rank == 1 || b.rank < 0) &&
         return _sr_matvec(a.data, b, ctx.entries)
     _sr_opaque(a.reads ∪ b.reads, ctx.scalars)
@@ -489,9 +631,22 @@ function _sr_predictor(ctx::_SRContext, pred::PredictorSpec)
         if v === nothing
             return _sr_opaque(get(ctx.deps, pred.name, Set{Symbol}()), ctx.scalars)
         end
-        acc = _sr_add(acc, sign == -1 ? _sr_negate(v) : v)
+        acc = _sr_broadcast(ctx, _sr_add, acc, sign == -1 ? _sr_negate(v) : v)
     end
     acc
+end
+
+# `f(a, b)` for a broadcast `f` of two values. When the operands are not shown
+# to line up (`_sr_broadcast_axes`), where each entry reads is not followed
+# (`_sr_scattered`): the result keeps `f`'s reads and what `f` leaves linear,
+# which do not depend on how the entries line up.
+function _sr_broadcast(ctx::_SRContext, f, a::_SRValue, b::_SRValue)
+    _sr_isdata(a) && _sr_isdata(b) && return f(a, b)
+    shape = _sr_broadcast_axes(a, b)
+    r = f(a, b)
+    shape === missing || return _sr_shaped(r, shape)
+    _sr_constant(r) && return r
+    _SRValue(nothing, _sr_rank(a.rank, b.rank), _sr_scattered(r.terms), r.reads, r.nonlinear, false)
 end
 
 _sr_literal(x) = x isa Real && !(x isa Bool)
@@ -530,7 +685,7 @@ function _sr_follow(ctx::_SRContext, ex)
             length(vals) == 1 && return op === :.- ? _sr_negate(vals[1]) : vals[1]
             acc = vals[1]
             for v in vals[2:end]
-                acc = op === :.- ? _sr_add(acc, _sr_negate(v)) : _sr_add(acc, v)
+                acc = _sr_broadcast(ctx, _sr_add, acc, op === :.- ? _sr_negate(v) : v)
             end
             return acc
         elseif fname in (:*, :.*)
@@ -539,7 +694,7 @@ function _sr_follow(ctx::_SRContext, ex)
             fname === :* && all(_sr_isdata, vals) && return _sr_data(ex, -1)
             acc = vals[1]
             for v in vals[2:end]
-                acc = fname === :* ? _sr_matmul(ctx, acc, v) : _sr_product(acc, v)
+                acc = fname === :* ? _sr_matmul(ctx, acc, v) : _sr_broadcast(ctx, _sr_product, acc, v)
             end
             return acc
         elseif fname in (:/, :./) && length(args) == 2
@@ -549,7 +704,7 @@ function _sr_follow(ctx::_SRContext, ex)
                 _sr_isdata(a) && _sr_isdata(b) && return _sr_data(ex, -1)
                 b.rank == 0 || return opaque()
             end
-            return _sr_quotient(a, b)
+            return _sr_broadcast(ctx, _sr_quotient, a, b)
         elseif fname === :sum && length(args) == 1
             return _sr_sum(_sr_expr(ctx, args[1]))
         elseif fname === :mean && length(args) == 1
@@ -570,7 +725,7 @@ function _sr_follow(ctx::_SRContext, ex)
             ctx.julia[] && !all(v -> _sr_isdata(v) || v.rank == 0, vals) && return opaque()
             acc = vals[1]
             for v in vals[2:end]
-                acc = _sr_add(acc, v)
+                acc = _sr_broadcast(ctx, _sr_add, acc, v)
             end
             return _sr_nonlinear(acc)
         else
@@ -587,19 +742,28 @@ function _sr_follow(ctx::_SRContext, ex)
         f in (:float, :Float64) && length(vals) == 1 && return vals[1]
         acc = vals[1]
         for v in vals[2:end]
-            acc = _sr_add(acc, v)
+            acc = _sr_broadcast(ctx, _sr_add, acc, v)
         end
         return _sr_nonlinear(acc)
-    elseif ex.head === :ref && length(ex.args) == 2
+    elseif ex.head === :ref && length(ex.args) >= 2
         v = _sr_expr(ctx, ex.args[1])
-        i = ex.args[2]
-        if i isa Integer
-            return _sr_gather_value(v, Int(i))
+        idx = Any[_sr_index(ctx, i) for i in ex.args[2:end]]
+        any(isnothing, idx) && return opaque()
+        if length(idx) == 1
+            # One index reads by position, whatever the value's axes.
+            i = only(idx)
+            i isa Int && return _sr_gather_value(v, i)
+            i isa _SRData && i.rank == 1 && return _sr_gather_value(v, i)
+            return _sr_isdata(v) ? _sr_data(ex, -1) : opaque()
         end
-        iv = _sr_expr(ctx, i)
-        _sr_isdata(iv) && iv.rank == 1 || return _sr_isdata(v) && _sr_isdata(iv) ?
-            _sr_data(ex, -1) : opaque()
-        return _sr_gather_value(v, iv.data)
+        # Data read by data is data: the binding's value gives its rank
+        # (`_sr_expr`).
+        _sr_isdata(v) && return _sr_data(ex, -1)
+        at = _sr_position(v, idx)
+        at === nothing && return opaque()
+        position, axis = at
+        r = _sr_gather_value(v, position)
+        return axis === nothing ? r : _sr_shaped(r, [v.shape[axis]])
     elseif ex.head === :block
         stmts = filter(a -> !(a isa LineNumberNode), ex.args)
         length(stmts) == 1 && return _sr_expr(ctx, only(stmts))
@@ -1175,7 +1339,8 @@ function _sr_term_tables(ctx, t::_SRTerm, n)
         push!(tables, :matrix => :(1.0 .* $m))
         push!(desc, "weight" => t.weight === nothing ? "none" : "data")
     end
-    isempty(t.weight_reads) || push!(desc, "weight_reads" => String.(t.weight_reads))
+    t.form === :everything || isempty(t.weight_reads) ||
+        push!(desc, "weight_reads" => String.(t.weight_reads))
     tables, desc
 end
 

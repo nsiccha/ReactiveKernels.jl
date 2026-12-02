@@ -459,7 +459,131 @@ const COMPUTED_CASES = (
                                                ("y", "location", "w") => ["matrix"])),
     kernel_gather = (kernel_gather, Dict(("y", "location", "z") => ["index none"])),
 )
-const ALL_CASES = merge(CASES, COMPUTED_CASES)
+
+# Arrays of two axes: a read with one index per axis is a read by position in
+# the array's column-major order.
+
+# An intercept and a slope per level in the columns of one matrix.
+const COLUMNS = @rkppl begin
+    sigma ~ HalfNormal(1)
+    b[1:J, 1:K] .~ Normal.(0, 1)
+    mu = b[g, 1] .+ x .* b[g, 2]
+    y .~ Normal.(mu, sigma)
+end
+columns(n = 30; J = 5, K = 2) = COLUMNS(; J, K, g = [mod1(2i, J) for i in 1:n], x = cos.(1:n)) |
+    (; y = sin.(1:n))
+columns_wide(n = 30) = columns(n; J = 7, K = 3)
+
+# A block of effects per level that a submodel returns as a one-column matrix,
+# scaled by an element of its scale vector, and read at the level of each
+# observation, which a call on the data computes (as BayesianRegressionModels
+# writes a group-level block).
+@rkppl structure_block(J) = begin
+    tau[1:1] .~ LogNormal.(0, 1)
+    z[1:J, 1:1] .~ Normal.(0, 1)
+    return z .* tau[1]
+end
+structure_levels(g, labels) = [findfirst(==(x), labels) for x in g]
+const SCALED_BLOCK = @rkppl begin
+    mu0 ~ Normal(0, 10)
+    sigma ~ HalfNormal(1)
+    b ~ structure_block(length(labels))
+    level = structure_levels(g, labels)
+    mu = mu0 .+ b[level, 1]
+    y .~ Normal.(mu, sigma)
+end
+scaled_block(n = 30) = SCALED_BLOCK(; labels = collect(11:15), g = [10 + mod1(2i, 5) for i in 1:n]) |
+    (; y = sin.(1:n))
+
+# The same block with a mixing weight per level, a vector beside the one
+# column.
+const MIXING = @rkppl begin
+    mu0 ~ Normal(0, 10)
+    sigma ~ HalfNormal(1)
+    tau[1:1] .~ LogNormal.(0, 1)
+    z[1:J, 1:1] .~ Normal.(0, 1)
+    w[1:J] .~ InverseGamma.(2, 2)
+    b = sqrt.(w) .* (z .* tau[1])
+    mu = mu0 .+ b[g, 1]
+    y .~ Normal.(mu, sigma)
+end
+mixing(n = 30) = MIXING(; J = 5, g = [mod1(2i, 5) for i in 1:n]) | (; y = sin.(1:n))
+
+# One row read at a column per observation, one element, a whole column
+# gathered afterwards, and an element at a bound row.
+const POSITIONS = @rkppl begin
+    sigma ~ HalfNormal(1)
+    b[1:J, 1:K] .~ Normal.(0, 1)
+    third = b[:, 3]
+    mu = b[2, h] .+ x .* b[1, 2] .+ third[g] .+ b[k, 1]
+    y .~ Normal.(mu, sigma)
+end
+positions(n = 30) = POSITIONS(; J = 5, K = 3, k = 4, g = [mod1(2i, 5) for i in 1:n],
+    h = [mod1(i, 3) for i in 1:n], x = cos.(1:n)) | (; y = sin.(1:n))
+
+# A vector along the rows of several columns: entry `(i, k)` of the product
+# reads `w[i]`, which no position of the product's own entries names.
+const ROW_WEIGHTS = @rkppl begin
+    sigma ~ HalfNormal(1)
+    w[1:J] .~ LogNormal.(0, 1)
+    z[1:J, 1:K] .~ Normal.(0, 1)
+    b = w .* z
+    mu = b[g, 2]
+    y .~ Normal.(mu, sigma)
+end
+row_weights(n = 30) = ROW_WEIGHTS(; J = 5, K = 2, g = [mod1(2i, 5) for i in 1:n]) | (; y = sin.(1:n))
+
+# A matrix of parameters times a data vector is no entry-by-entry product.
+const LOADINGS = @rkppl begin
+    sigma ~ HalfNormal(1)
+    Z[axes(y, 1), 1:K] .~ Normal.(0, 1)
+    mu = Z * v
+    y .~ Normal.(mu, sigma)
+end
+loadings(n = 12) = LOADINGS(; K = 2, v = [0.5, -2.0]) | (; y = sin.(1:n))
+
+# Rows that are simplexes: the array's axes are not followed.
+const SIMPLEX_ROWS = @rkppl begin
+    sigma ~ HalfNormal(1)
+    eachrow(p[axes(y, 1), 1:K]) .~ Dirichlet(alpha)
+    mu = p[:, 2]
+    y .~ Normal.(mu, sigma)
+end
+simplex_rows(n = 12) = SIMPLEX_ROWS(; K = 3, alpha = ones(3)) | (; y = 0.3 .+ 0.1 .* sin.(1:n))
+
+# A broadcast that is not followed, summed: every element is read, and the
+# sum is linear in both arrays.
+const ROW_SUM = @rkppl begin
+    mu0 ~ Normal(0, 1)
+    sigma ~ HalfNormal(1)
+    w[1:J] .~ LogNormal.(0, 1)
+    z[1:J, 1:K] .~ Normal.(0, 1)
+    mu = mu0 .+ sum(w .* z)
+    y .~ Normal.(mu, sigma)
+end
+row_sum(n = 12) = ROW_SUM(; J = 4, K = 2) | (; y = sin.(1:n))
+
+const MATRIX_CASES = (
+    columns = (columns, Dict(("y", "location", "b") => ["index data", "index data"])),
+    columns_wide = (columns_wide,
+        Dict(("y", "location", "b") => ["index data", "index data"])),
+    scaled_block = (scaled_block, Dict(("y", "location", "b.z") => ["index none"],
+                                       ("y", "location", "b.tau") => ["index none"],
+                                       ("y", "location", "mu0") => ["shared"])),
+    mixing = (mixing, Dict(("y", "location", "z") => ["index none"],
+                           ("y", "location", "w") => ["index none"],
+                           ("y", "location", "tau") => ["index none"])),
+    positions = (positions, Dict(("y", "location", "b") =>
+        ["index data", "index data", "index data", "index data"])),
+    row_weights = (row_weights, Dict(("y", "location", "w") => ["everything"],
+                                     ("y", "location", "z") => ["everything"])),
+    loadings = (loadings, Dict(("y", "location", "Z") => ["everything"])),
+    simplex_rows = (simplex_rows, Dict(("y", "location", "p") => ["everything"])),
+    row_sum = (row_sum, Dict(("y", "location", "w") => ["shared"],
+                             ("y", "location", "z") => ["shared"],
+                             ("y", "location", "mu0") => ["shared"])),
+)
+const ALL_CASES = merge(CASES, COMPUTED_CASES, MATRIX_CASES)
 
 term_kind(t) = t["form"] == "index" ? "index " * t["weight"] : t["form"]
 
@@ -582,6 +706,9 @@ points(layout) = [0.3 .* sin.(1:layout.total), 0.4 .* cos.(2:layout.total+1)]
     # The read tables are data: `prepare_data` takes the same inputs.
     prepare(s) = first.(only(f for f in s.functions if f.name == "prepare_data").inputs)
     @test prepare(src) == prepare(plain)
+    # The read-out of a binding nothing ran on before is the same one.
+    fresh = builder()
+    @test jax_source(build_kernel(fresh), fresh; structure = true).text == src.text
     if !rk_jax_available()
         @info "RK_JAX_PYTHON is not set: JAX structure checks for $name skipped"
         @test_skip false
@@ -715,11 +842,23 @@ end
     end
 end
 
+# What is linear does not depend on how the entries of a broadcast line up.
+@testset "a broadcast that is not followed keeps what is linear" begin
+    plan = row_sum()
+    text = jax_source(build_kernel(plan), plan; structure = true).text
+    @test occursin("\"reads\": [\"mu0\", \"w\", \"z\"], \"linear_in\": [\"mu0\", \"w\", \"z\"]", text)
+end
+
 @testset "one module serves every data size" begin
+    # Both the row stride and the number of columns come from runtime data.
+    small_columns, large_columns = columns(), columns(40; J = 7, K = 3)
+    @test jax_source(build_kernel(small_columns), small_columns; structure = true).text ==
+        jax_source(build_kernel(large_columns), large_columns; structure = true).text
     for builder in (crossed, noncentered, elements, slopes, curve, two_level, design,
                     built_design, built_design_submodel, inline_design, weighted_design,
                     kernel_basis, computed_data, one_element, broadcast_matrix, kernel_product,
-                    kernel_effect_model, two_kernel_calls, kernel_gather)
+                    kernel_effect_model, two_kernel_calls, kernel_gather,
+                    columns, scaled_block, mixing, positions)
         small, large = builder(), builder === two_level ? builder(5) : builder(40)
         text(p) = jax_source(build_kernel(p), p; structure = true).text
         plaintext(p) = jax_source(build_kernel(p), p).text
