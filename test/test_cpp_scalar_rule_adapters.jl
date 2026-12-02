@@ -47,20 +47,19 @@ end
         call64 = runtime === :portable ?
             "double v=0; if (scalar64(q,n,s,&v)) return 1e300; return v;" : "return scalar64(q,n,s);"
         call32 = runtime === :portable ?
-            "float v=0; if (scalar32(q,n,s,&v)) return 1e30f; return v;" : "return scalar32(q,n,s);"
+            "float v=0; if (scalar32(q,n,(float)s,&v)) return 1e30; return v;" : "return scalar32(q,n,(float)s);"
         driver = """
         #include <cstdio>
         extern "C" { extern int enzyme_dup, enzyme_const;
-          double __enzyme_autodiff(void*, ...);
-          float __enzyme_autodiff_f32(void*, ...); }
+          double __enzyme_autodiff(void*, ...); }
         static double f(const double* q, int64_t n, double s) { $call64 }
-        static float g(const float* q, int64_t n, float s) { $call32 }
+        static double g(const float* q, int64_t n, double s) { $call32 }
         int main() {
           double q[5]={1,-2,0.5,3,-4}; float p[5]={1,-2,0.5,3,-4};
           for(int64_t n : {0,1,5}) {
             double dq[5]={}; float dp[5]={};
             double ds=__enzyme_autodiff((void*)f,enzyme_dup,q,dq,enzyme_const,n,1.3);
-            float dt=__enzyme_autodiff_f32((void*)g,enzyme_dup,p,dp,enzyme_const,n,1.3f);
+            double dt=__enzyme_autodiff((void*)g,enzyme_dup,p,dp,enzyme_const,n,1.3);
             std::printf("%lld %.17g %.17g",(long long)n,f(q,n,1.3),ds);
             for(int i=0;i<5;++i) std::printf(" %.17g",dq[i]);
             std::printf(" %.9g %.9g",(double)g(p,n,1.3f),(double)dt);
