@@ -8302,7 +8302,7 @@ function _scope_program_edits(sm, gen, call, ctx, data, returns::Bool)
         target = _merge_scope_target(_stmt_lhs(raw))
         cell = target.cell === nothing ? nothing :
             (length(scope.path) + first(target.cell), last(target.cell))
-        cell === nothing || !haskey(substitutions, last(cell)) || _sfail(
+        cell === nothing || !_symbol_haskey(substitutions, last(cell)) || _sfail(
             "merge scoped target `$(repr(_stmt_lhs(raw)))` of submodel " *
             "`$(sm.name)` names its cell index `$(last(cell))`, which is also " *
             "an argument or local of `$(sm.name)`; give the index another name")
@@ -9216,7 +9216,7 @@ function _cell_program_edits(sm, stmts, scope, ivar::Symbol, ctx::_ScopeExpansio
         end
         # The index on the left-hand side binds the cell index, as a plate's
         # loop variable binds it in the cell.
-        index = last(target.cell)
+        index = last(target.cell)::Symbol
         if index !== ivar
             ivar in _all_symbols!(Set{Symbol}(), edit) && _sfail(
                 "merge scoped target `$(repr(_stmt_lhs(edit)))` binds the cell " *
