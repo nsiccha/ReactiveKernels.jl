@@ -36,15 +36,19 @@ struct _ReactiveGetter{F,O}
     ast::Expr
 end
 
-@inline (getter::_ReactiveGetter)(slots, valid) =
-    getter.f(getter.callables, slots, valid)
+# Enter the generated body with positional operands. The generic RGF call
+# packs them into a temporary tuple, which can escape across nested getters.
+@inline @generated function (getter::_ReactiveGetter{F})(getters, slots, valid) where {F}
+    _native_body_call_expr(F, :(getfield(getter, :f)),
+        Any[:(getfield(getter, :callables)), :getters, :slots, :valid])
+end
 
 # In-place variant produced by `prepare_reactive_nonallocating`. It carries an
 # extra injected `cache_apply` callable, passed positionally to the generated
 # getter alongside the pure callables tuple. The generated body routes selected
 # single-output recipes through `cache_apply` so a stale slot buffer is reused
 # in place instead of allocating a fresh recipe return. `get!` calls both getter
-# variants through the same `(slots, valid)` interface.
+# variants through the same `(getters, slots, valid)` interface.
 struct _ReactiveGetterInPlace{F,O,A}
     f::F
     callables::O
@@ -52,8 +56,11 @@ struct _ReactiveGetterInPlace{F,O,A}
     ast::Expr
 end
 
-@inline (getter::_ReactiveGetterInPlace)(slots, valid) =
-    getter.f(getter.callables, getter.cache_apply, slots, valid)
+@inline @generated function (getter::_ReactiveGetterInPlace{F})(getters, slots, valid) where {F}
+    _native_body_call_expr(F, :(getfield(getter, :f)),
+        Any[:(getfield(getter, :callables)), :(getfield(getter, :cache_apply)),
+            :getters, :slots, :valid])
+end
 
 """
     ReactiveProgram
@@ -175,8 +182,7 @@ end
 
 # `mutating_slots` holds the slot indices whose (single-output, owned) producer
 # recipe was selected for in-place evaluation. It is always empty for the pure
-# `prepare_reactive` program, so that program's AST is byte-identical to before
-# this hook existed. For a slot in the set, the store site is routed through the
+# `prepare_reactive` program. For a slot in the set, the store site is routed through the
 # injected `__cache_apply__` helper (see `_ReactiveGetterInPlace`).
 function _ensure_expr(plan::Plan, index, recipe_index, id::ValueId,
                       mutating_slots::Set{Int} = Set{Int}())
@@ -194,7 +200,13 @@ function _ensure_expr(plan::Plan, index, recipe_index, id::ValueId,
     body = Expr(:block)
     for input in recipe.inputs
         input_id = canon_id(graph, input.id)
-        push!(body.args, _ensure_expr(plan, index, recipe_index, input_id, mutating_slots))
+        # Each slot already has a getter. Refer to it instead of copying its
+        # ancestor body at every input occurrence: a shared DAG otherwise grows
+        # into an exponentially large expression tree. Keep these calls inside
+        # this slot's validity guard and in input order, so valid/frozen cut
+        # points and collateral outputs still suppress upstream evaluation.
+        input_index = index[input_id]
+        push!(body.args, :(__getters__[$input_index](__getters__, __slots__, __valid__)))
     end
     args = [:(__slots__[$(index[canon_id(graph, input.id)])][]) for input in recipe.inputs]
     k = recipe_index[recipe.id]
@@ -219,9 +231,7 @@ function _ensure_expr(plan::Plan, index, recipe_index, id::ValueId,
             end
         end)
     else
-        # Pure path: straight-line allocate-and-store with identical operation order
-        # and behavior (the emitted AST is no longer byte-identical to the pre-fix
-        # one — the result-local NAMES change deterministically, see below).
+        # Pure path: straight-line allocate-and-store in recipe output order.
         # Multi-output recipes always take this branch (single-output-only hook).
         # Result locals are named DETERMINISTICALLY from the stable recipe index `k`
         # (and the output position), NOT a fresh gensym: a gensym differs on every
@@ -230,9 +240,8 @@ function _ensure_expr(plan::Plan, index, recipe_index, id::ValueId,
         # RuntimeGeneratedFunction ASTs -> distinct getter/program TYPES -> a full
         # recompile per construction. A stable name makes the ASTs identical, so the
         # RGF/type is reused. `k` is unique per recipe (recipe_index is a bijection),
-        # and each recipe is emitted under its own `if !__valid__[slot]` guard, so
-        # reusing the name across a diamond re-emission is a guarded reassignment of
-        # the same value — semantically identical to the old distinct gensyms.
+        # and each getter has its own function scope, including the getters for
+        # different outputs of one recipe.
         call = :(__callables__[$k]($(args...)))
         multiple = length(recipe.outputs) != 1
         results = if multiple
@@ -274,8 +283,8 @@ function _getter_ast(plan::Plan, index, recipe_index, id::ValueId;
     push!(body.args, _ensure_expr(plan, index, recipe_index, id, mutating_slots))
     push!(body.args, :(return __slots__[$slot_index][]))
     signature = in_place ?
-        Expr(:tuple, :__callables__, :__cache_apply__, :__slots__, :__valid__) :
-        Expr(:tuple, :__callables__, :__slots__, :__valid__)
+        Expr(:tuple, :__callables__, :__cache_apply__, :__getters__, :__slots__, :__valid__) :
+        Expr(:tuple, :__callables__, :__getters__, :__slots__, :__valid__)
     Expr(:function, signature, body)
 end
 
@@ -654,7 +663,7 @@ end
     # the next change of one of its cells copies it first (`_patch_cell!`).
     _escape_cells!(state, state.program.cells, Val(I))
     getter = _tuple_slot(state.program.getters, Val(I))
-    getter(state.slots, state.valid)::T
+    getter(state.program.getters, state.slots, state.valid)::T
 end
 
 Base.get!(state::CompiledReactiveState, value::Value) =
