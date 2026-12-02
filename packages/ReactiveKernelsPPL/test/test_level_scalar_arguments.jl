@@ -38,7 +38,7 @@ _lsa_nodes(x) = x isa Expr ? 1 + sum(_lsa_nodes, x.args; init = 0) :
         end
         @test data == saved
         push!(bodies, Base.remove_linenums!(deepcopy(kernel_expr(bound, built.layout))))
-        push!(prepared_sizes, _lsa_nodes(code_expr(query.kernel)))
+        push!(prepared_sizes, _lsa_nodes(code_expr(query)))
     end
     # Increasing the data's level count changes runtime inputs, not emitted
     # bodies (CONTRIBUTING: data-dependent iteration and runtime sizes).
