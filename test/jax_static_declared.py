@@ -1,7 +1,8 @@
 # A prepared `StaticInt` of a Bool or sized integer keeps its declared dtype
 # through jax.jit arguments, pytrees, copies and pickles, and the functions'
 # declared-argument checks still refuse a value of another type
-# (test_jax_prepared_scalar_types.jl).
+# (test_jax_prepared_scalar_types.jl). A sized integer read only in arithmetic
+# is a traced NumPy scalar of its declared dtype, checked the same way.
 import copy, importlib.util, pickle, sys
 import numpy as np
 
@@ -41,9 +42,9 @@ for flag, expected in ((True, 3.4), (False, 1.7)):
     prepared = boolean.prepare_data(valid=flag)
     assert abs(float(jax.jit(boolean.kernel)(1.7, **prepared)) - expected) < 1e-12
 # Converted to the declared dtype as a prepared array is; out of range refused.
-assert sized.StaticInt(3, "int32") == 3 and sized.StaticInt(np.int64(2), "uint8").declared_dtype == np.uint8
+assert StaticInt(3, "int32") == 3 and StaticInt(np.int64(2), "uint8").declared_dtype == np.uint8
 try:
-    sized.StaticInt(-1, "uint8")
+    StaticInt(-1, "uint8")
 except OverflowError:
     pass
 else:
@@ -56,7 +57,17 @@ refuses(lambda: boolean.kernel(1.7, valid=StaticInt(1, "int32")), "requires Bool
 refuses(lambda: boolean.kernel(1.7, valid=np.int32(1)), "requires Bool")
 assert abs(float(boolean.kernel(1.7, valid=StaticInt(1, "bool"))) - 3.4) < 1e-12
 raw = dict(n=3, m=2, k=5)
-assert abs(float(sized.kernel(1.7, **sized.prepare_data(**raw))) - (3 * 1.7 + 2 * 1.7**2 + 5 * 1.7**3)) < 1e-9
+prepared = sized.prepare_data(**raw)
+assert [type(prepared[x]) for x in "nmk"] == [np.int32, np.uint8, np.int64], prepared
+assert abs(float(sized.kernel(1.7, **prepared)) - (3 * 1.7 + 2 * 1.7**2 + 5 * 1.7**3)) < 1e-9
+# Out of the declared dtype's range: refused while preparing, as a StaticInt is.
+try:
+    sized.prepare_data(**{**raw, "m": -1})
+except OverflowError:
+    pass
+else:
+    raise AssertionError("m = -1 accepted for UInt8")
+refuses(lambda: sized.kernel(1.7, **{**prepared, "n": np.int64(3)}), "requires Int32")
 refuses(lambda: sized.kernel(1.7, **{**sized.prepare_data(**raw), "n": StaticInt(3)}), "requires Int32")
 refuses(lambda: sized.kernel(1.7, **{**sized.prepare_data(**raw), "m": StaticInt(2, "int8")}), "requires UInt8")
 print("ok")

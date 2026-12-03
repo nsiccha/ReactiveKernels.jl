@@ -3211,6 +3211,13 @@ function _jax_prepare_function!(mod::_JaxModule, split, raw_types, names, types;
         elseif _host_is_numeric_array(T)
             push!(entries, "\"" * name * "\": np.asarray(" * v.code * ", dtype=" *
                            _host_dtype(eltype(T)) * ")")
+        elseif _jax_traceable_integer(T) && !(name in mod.static_scalars)
+            # A prepared integer scalar the functions read only in arithmetic
+            # is traced: a NumPy scalar of its dtype, which `PreparedData`
+            # packs into that dtype's array (`_JaxPreparedScalar`).
+            push!(mod.traced_entries, name)
+            push!(entries, "\"" * name * "\": np.asarray(" * v.code * ", dtype=" *
+                           _host_dtype(T) * ")[()]")
         elseif T isa Type && T <: Integer
             if !haskey(mod.helper_names, (:helper, "StaticInt"))
                 mod.helper_names[(:helper, "StaticInt")] = "StaticInt"
