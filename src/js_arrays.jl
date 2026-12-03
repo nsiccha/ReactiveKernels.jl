@@ -35,6 +35,17 @@ end
 # element type, as Julia's `setindex!` does, and checks its position (and a
 # column's or row's length) as Julia does.
 merge!(_JS_RUNTIME, Dict{Symbol,Tuple{String,Vector{Symbol}}}(
+    :_rk_array_isequal => ("""
+function _rk_array_isequal(a, b, depth, matrix) {
+  if (a.length !== b.length) return false;
+  if (matrix && _rk_ncols(a) !== _rk_ncols(b)) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (depth > 1) {
+      if (!_rk_array_isequal(a[i], b[i], depth - 1, false)) return false;
+    } else if (!Object.is(Number(a[i]), Number(b[i]))) return false;
+  }
+  return true;
+}""", [:_rk_ncols]),
     :_rk_reshape => ("""
 function _rk_reshape(x, start, length, rows, cols) {
   if (!(Number.isInteger(rows) && Number.isInteger(cols) && rows * cols === length))
@@ -108,6 +119,18 @@ function _rk_setrow(m, v, i) {
   return m;
 }""", [:JuliaError, :_rk_ncols]),
 ))
+
+function _js_array_isequal(ir::_JsIR, args)
+    length(args) == 2 || return nothing
+    all(v -> _js_isvector(v) || _js_ismatrix(v), args) || return nothing
+    matrix = _js_ismatrix(first(args))
+    matrix == _js_ismatrix(last(args)) || return _js_static(false)
+    depth(T) = _js_isvector_type(T) ? 1 + depth(eltype(T)) : 0
+    depths = map(v -> matrix ? 2 : depth(_js_type(v)), args)
+    first(depths) == last(depths) || return _js_static(false)
+    _js_use!(ir.fn.mod, :_rk_array_isequal)
+    _js_fcall(ir, "_rk_array_isequal", Any[args..., _js_static(first(depths)), _js_static(matrix)], Bool)
+end
 
 function _js_input_check(mod::_JsModule, name, ::Type{Matrix{E}}) where {E}
     E <: _JsMatrixElement || throw(JSEmissionError(
@@ -294,6 +317,7 @@ function _js_function_call(ir::_JsIR, ::typeof(_readonly_gather), args, T)
 end
 
 function _js_array_call(ir, f, args, T)
+    f === isequal && return _js_array_isequal(ir, args)
     mod = ir.fn.mod
     if !isempty(args) && _js_gather_view(args[1])
         parent, indices = args[1].fields

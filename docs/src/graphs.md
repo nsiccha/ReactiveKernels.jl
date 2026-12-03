@@ -66,6 +66,24 @@ A scalar `want` returns one value. A tuple of requested names returns a tuple in
 that order. Supplying `prediction` means the square query needs neither `x`
 nor the calibration coefficients.
 
+Distinct requested `have` names keep one positional argument each, in the
+requested order, even when identical computations or an explicit alias make
+them names for one graph value. Their supplied values must be the same object,
+or have the same type and be `isequal`; conflicting values raise an
+`ArgumentError` naming the ports. This includes a supplied value beside a bound
+alias. Binding one requested name removes only that argument. Binding all the
+names checks their agreement before caching the result.
+
+For example, if `left = sin(x)` and `right = sin(x)`, a reader requested with
+`have=(:left, :right, :scale)` takes three arguments. Both aliases represent
+one value: they do not become independent variables. In `prepare_ad`, either
+alias selects its first requested representative; selecting both as active
+would select the same input twice. Position batching still names each
+requested argument separately. Equal array copies are accepted without
+modifying them; checking their agreement reads their elements.
+Binding either alias fixes the shared value, so derivatives through the
+remaining consistency arguments are zero.
+
 ## Plan
 
 The plan exposes the selected recipes. The graph below contains the

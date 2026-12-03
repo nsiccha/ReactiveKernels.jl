@@ -503,17 +503,12 @@ _test_ad_backend_value_gradient_allocated(prepared, gradient, q, data) =
             ),
             [:q, :q_alias, :density], [:q, :q_alias], [:density],
         )
-        alias_error = try
-            prepare_ad(
-                alias_spec, TEST_AD_BACKEND, 1.0, 1.0;
-                active = :q, want = :density,
-            )
-            nothing
-        catch exception
-            exception
-        end
-        @test alias_error isa ArgumentError
-        @test occursin(":q aliases :q_alias", sprint(showerror, alias_error))
+        # Distinct default names now retain their supplied slots; both names
+        # select the same mathematical derivative (runtime alias contract).
+        alias_ad = prepare_ad(alias_spec, TEST_AD_BACKEND, 1.0, 1.0;
+            active = :q_alias, want = :density)
+        @test ad_gradient(alias_ad, 1.0, 1.0) ≈ 2.0
+        @test_throws ArgumentError ad_gradient(alias_ad, 1.0, 2.0)
 
         @kernel multiple_wants(q::Float64) = begin
             first::Float64 = q^2

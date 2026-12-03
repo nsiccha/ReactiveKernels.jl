@@ -1293,7 +1293,15 @@ function _ad_active_index(kernel::_ADKernel, active::Symbol)
         "$(Tuple(input.name for input in inputs(kernel)))"))
     length(matches) == 1 || throw(ArgumentError(
         "active port name :$active is ambiguous in the selected HAVE boundary"))
-    only(matches)
+    _ad_alias_index(kernel, only(matches))
+end
+
+function _ad_alias_index(kernel::_ADKernel, index::Int)
+    g = kernel.plan.graph
+    id = canon_id(g, inputs(kernel)[index].id)
+    representative = get(_alias_representatives(g), id, id)
+    mapped = findfirst(v -> canon_id(g, v.id) == representative, inputs(kernel))
+    mapped === nothing ? index : mapped
 end
 
 function _ad_active_index(kernel::_ADKernel, active::Value)
@@ -1304,14 +1312,14 @@ function _ad_active_index(kernel::_ADKernel, active::Value)
         throw(ArgumentError(
             "active Value $(active) does not belong to the selected kernel graph"))
     end
-    active_id = canon_id(graph, active.id)
+    active_id = canon_id(graph, only(_alias_bound_ports(kernel.plan, Value[active])).id)
     matches = findall(input -> canon_id(graph, input.id) == active_id,
                       inputs(kernel))
     isempty(matches) && throw(ArgumentError(
         "active Value $(active) is not in the selected HAVE boundary"))
     length(matches) == 1 || throw(ArgumentError(
         "active Value $(active) is ambiguous in the selected HAVE boundary"))
-    only(matches)
+    _ad_alias_index(kernel, only(matches))
 end
 
 function _ad_active_index(::_ADKernel, active)
@@ -1334,12 +1342,11 @@ _ad_active_selector(kernel::_ADKernel, active) =
     _ad_active_index(kernel, active)
 
 function _ad_validate_unique_haves(spec::KernelSpec)
-    graph = spec.graph
     haves = inputs(spec)
     first_name = Dict{ValueId,Symbol}()
     aliases = Pair{Symbol,Symbol}[]
     for input in haves
-        id = canon_id(graph, input.id)
+        id = input.id
         if haskey(first_name, id)
             push!(aliases, first_name[id] => input.name)
         else
@@ -1347,7 +1354,7 @@ function _ad_validate_unique_haves(spec::KernelSpec)
         end
     end
     isempty(aliases) || throw(ArgumentError(
-        "AD preparation requires unique default HAVE ports; aliased or " *
+        "AD preparation requires unique default HAVE ports; " *
         "duplicate boundaries: " *
         join((":$(left) aliases :$(right)" for (left, right) in aliases), ", ")))
     nothing
