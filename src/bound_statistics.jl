@@ -1417,8 +1417,12 @@ function _lower_bound_statistics_native(body::Expr, ops)
         end
         location === nothing && return ex
         args = copy(block.args)
-        args[at] = Expr(:(=), partial, Expr(:call, GlobalRef(@__MODULE__, :_plate_total_add), partial,
-            Expr(:call, GlobalRef(@__MODULE__, :_ls_rss), location)))
+        # The factoring guard also reads the cell term's type. Keep that
+        # binding when the statistics replace its loop.
+        term = Any[s for s in cellbody.args if !(s isa LineNumberNode)][end-1].args[1]
+        args[at] = Expr(:block,
+            Expr(:(=), term, Expr(:call, GlobalRef(@__MODULE__, :_ls_rss), location)),
+            Expr(:(=), partial, Expr(:call, GlobalRef(@__MODULE__, :_plate_total_add), partial, term)))
         Expr(:if, ex.args[1], Expr(:block, args...))
     end
 end
