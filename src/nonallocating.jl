@@ -1132,6 +1132,7 @@ end
 function _decompose_broadcast(ctx::_FusedDecomposition, f, fref::GlobalRef,
                               rawargs, allow_lazy_broadcast::Bool;
                               literal_power::Bool = false)
+    exponent_type = literal_power ? typeof(Val(rawargs[2])) : nothing
     if literal_power
         rawargs = Any[fref, rawargs[1],
             Expr(:call, GlobalRef(Base, :Val), rawargs[2])]
@@ -1146,6 +1147,10 @@ function _decompose_broadcast(ctx::_FusedDecomposition, f, fref::GlobalRef,
         push!(args, d[1])
         push!(types, d[2])
     end
+    # The source supplies an Int literal here. Inferring Val from Int alone
+    # forgets that literal, widening the broadcast's result and its cache slot.
+    # Keep the emitted Val call, but retain its exact type for preparation.
+    literal_power && (types[3] = exponent_type)
     # A softplus broadcast that is materialized by itself, over arrays or
     # vector-safe arithmetic of arrays, is a vector loop: it applies the
     # vector softplus (shared_softplus.jl). Fused into a larger broadcast it

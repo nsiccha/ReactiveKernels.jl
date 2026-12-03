@@ -16,6 +16,13 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.492
+
+Nonallocating preparation retains the exact exponent type of a dotted literal
+power when inferring its reusable buffers. These buffers no longer acquire an
+`Any`-typed cache slot solely because inference saw `Val(::Int)` instead of the
+literal's `Val{n}`. The emitted power call and its Julia dispatch are unchanged.
+
 ## 0.1.491
 
 `jax_source` with `plate_layout = :padded` sums an observation plate over
