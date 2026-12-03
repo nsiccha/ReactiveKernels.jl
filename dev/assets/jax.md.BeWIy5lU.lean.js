@@ -1,1 +1,0 @@
-import{at as e,it as t,n,yt as r}from"./chunks/framework.o575-gZ8.js";var i=JSON.parse(`{"title":"JAX source","description":"","frontmatter":{},"headers":[],"relativePath":"jax.md","filePath":"jax.md","lastUpdated":0}`),a={name:`jax.md`};function o(n,i,a,o,s,c){return r(),t(`div`,null,[...i[0]||=[e("",29)]])}var s=n(a,[[`render`,o]]);export{i as __pageData,s as default};
