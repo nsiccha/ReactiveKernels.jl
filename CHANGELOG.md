@@ -16,6 +16,14 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.501
+
+`jax_source` folds `sum` and `prod` of a fixed-length tuple, with or without a
+mapped function and `init`, in Julia's order from `init`: an empty tuple
+(`sum((); init = 0.0)`, an empty trailing Vararg) gives `init` instead of
+failing to emit, and small integers widen as Julia's `add_sum` and `mul_prod`
+widen them instead of overflowing. `prod(f, t)` of such a tuple translates.
+
 ## 0.1.500
 
 Distinct requested HAVE names retain their positional arguments when structural

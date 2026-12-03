@@ -287,6 +287,7 @@ const _MATRIX_CORE_TESTS = (
     "test_jax_padded_ranges.jl",
     "test_jax_guarded_rows.jl",
     "test_jax_checked_conversions.jl",
+    "test_jax_tuple_fold.jl",
     "test_cpp_source.jl",
     "test_cpp_semantics.jl",
     "test_cpp_portable.jl",
