@@ -16,6 +16,14 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.506
+
+`jax_source` preserves traceability when a nested expression converts a
+constant to a concrete numeric type, including Float32 `oftype(x, -Inf)`
+inside `ifelse`. Static conversions use host operations; conversions of
+runtime values stay in JAX. This prevents a NumPy scalar constructor from
+receiving a tracer during JIT compilation.
+
 ## 0.1.505
 
 `cpp_source` translates authored `throw` of `ArgumentError`,

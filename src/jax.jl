@@ -4043,7 +4043,12 @@ function _jax_declared_conversion(ctx, T, x::_PyVal)
             _PyVal(repr("InexactError: inexact conversion to " * string(T)), InexactError)])
     end
     result_type = T <: Array ? Array{E,ndims(S)} : T
-    _PyVal("jnp.asarray(" * x.code * ", dtype=" * _jax_dtype(E) * ")", result_type, x.static,
+    # A JAX conversion stages even a literal. Use the ordinary result path
+    # so a static conversion has host code, rather than a tracer mislabeled
+    # static (and later passed to a NumPy scalar constructor).
+    result = _jax_typed_result(result_type, [x],
+        "jnp.asarray(" * x.code * ", dtype=" * _jax_dtype(E) * ")")
+    _PyVal(result.code, result.T, result.static,
            x.extent, x.limit, x.padded, x.origin, x.field_extents)
 end
 # A numerical method that cannot produce a value at a valid input
