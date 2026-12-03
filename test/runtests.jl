@@ -330,6 +330,8 @@ const _MATRIX_CORE_TESTS = (
     "test_precompiled_construction.jl",
     "test_precompiled_guarded_plan.jl",
     "test_position_batching.jl",
+    "test_position_nested_outputs.jl",
+    "test_position_nested_output_ad.jl",
     "test_position_record_reverse.jl",
     "test_native_matrix_record_reverse.jl",
     "test_position_batching_reuse.jl",

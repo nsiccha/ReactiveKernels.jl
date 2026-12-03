@@ -6355,7 +6355,10 @@ carry one shared trailing batch axis; all other HAVE ports are shared by every
 position. A scalar batched port becomes a vector, a rank-`r` array batched port
 becomes rank-`r + 1`, and every selected output is stacked on the same trailing
 axis. Tuple and named-tuple trees preserve their structure and stack each
-numeric leaf. Untyped ports infer their rank from the actual batch container;
+number or array leaf. An array-valued cell keeps its shape and is copied into
+the outer stack: member arrays can differ in shape between members and
+positions. The outer array shape and element type must agree across positions.
+Untyped ports infer their rank from the actual batch container;
 known numeric annotations retain strict rank checks. `batched` may be one port
 name or a tuple of names; those names must be
 unique and agree on the batch length.

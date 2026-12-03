@@ -8029,13 +8029,39 @@ end
     similar(A, (size..., replica_count))
 end
 
+# A position's array-valued cells must outlive the scalar call's input and
+# scratch storage. Keep their representation, including views, while owning
+# everything they reference. Dense arrays use a concrete recursive copy; Julia
+# supplies the type-preserving copy for other containers.
+_replicated_snapshot(value) = deepcopy(value)
+function _replicated_snapshot(value::Array{T,N}) where {T,N}
+    isbitstype(T) && return copy(value)
+    result = similar(value)
+    for i in eachindex(result, value)
+        result[i] = _replicated_snapshot(value[i])
+    end
+    result
+end
+
 @inline function _replicated_store!(destination, replica_index, value)
     size(selectdim(destination, ndims(destination), replica_index)) == size(value) ||
         throw(DimensionMismatch("position outputs must have the same shape at every position"))
     eltype(destination) === eltype(value) || throw(ArgumentError(
-        "position outputs must have the same numeric element type at every position"))
-    _replicated_same_column(value, destination, replica_index) && return destination
-    copyto!(selectdim(destination, ndims(destination), replica_index), value)
+        "position outputs must have the same element type at every position"))
+    column = selectdim(destination, ndims(destination), replica_index)
+    if eltype(value) <: Number
+        _replicated_same_column(value, destination, replica_index) && return destination
+        copyto!(column, value)
+    else
+        # Even a plate writing directly into this column can store a borrowed
+        # cell array. Copy its contents before a later cell/position reuses it.
+        for i in eachindex(column, value)
+            item = value[i]
+            item isa AbstractArray || throw(ArgumentError(
+                "position output arrays must have numeric or array elements; put record fields in a tuple or named tuple"))
+            column[i] = _replicated_snapshot(item)
+        end
+    end
     destination
 end
 @inline function _replicated_store!(destination::Tuple, index, value::Tuple)
@@ -8053,8 +8079,9 @@ end
 @inline _replicated_output(value::Number, replica_count) =
     Vector{typeof(value)}(undef, replica_count)
 @inline function _replicated_output(value::AbstractArray, replica_count)
-    eltype(value) <: Number || throw(ArgumentError(
-        "position output arrays must have numeric elements; put record fields in a tuple or named tuple"))
+    (eltype(value) <: Number || eltype(value) <: AbstractArray ||
+     all(item -> item isa AbstractArray, value)) || throw(ArgumentError(
+        "position output arrays must have numeric or array elements; put record fields in a tuple or named tuple"))
     similar(value, (size(value)..., replica_count))
 end
 @inline _replicated_output(value::NamedTuple, count) =

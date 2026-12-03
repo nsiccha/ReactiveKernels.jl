@@ -16,6 +16,16 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.504
+
+Native position batching accepts array-valued members, including ragged and
+empty inner arrays. Outputs retain their outer axes and gain the trailing
+position axis, so they can be supplied directly to a batched HAVE port.
+Nested output storage owns its member arrays independently of inputs and other
+positions, including with reusable buffers and native scheduling. The outer
+shape and element type still agree across positions; inner shapes remain
+runtime data.
+
 ## 0.1.503
 
 `rk_cholesky_lower` delegates factorization to `LinearAlgebra.cholesky!`
