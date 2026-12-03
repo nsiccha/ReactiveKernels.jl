@@ -16,6 +16,12 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.1.331
+
+Per-cell `LKJCholesky` JAX emission accepts the built-in lower and upper
+orientation characters. This uses ReactiveKernels' general character
+translation; the dependency floor is ReactiveKernels 0.1.514.
+
 ## 0.1.330
 
 LKJ Cholesky transforms retain row scales in log space from the unconstrained
