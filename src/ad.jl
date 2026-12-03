@@ -427,7 +427,7 @@ _bound_leaf_paths(value) =
     _bound_value_leaf(value) ? ((),) :
     _bound_record(value) ? Tuple(
         (name, path...) for (name, field) in
-            zip(fieldnames(typeof(value)), _bound_record_fields(value))
+            zip(_bound_record_fieldnames(value), _bound_record_fields(value))
         for path in _bound_leaf_paths(field)) : ()
 
 function _unique_symbols(names)
