@@ -9,7 +9,11 @@ function gate(s)
     CALLS[] == FAIL_AT[] && throw(ArgumentError("second predicate call"))
     isodd(CALLS[]) && s > 0
 end
-before(x,s) = (push!(TRACE, :before); x)
+function before(x,s)
+    push!(TRACE, :before)
+    x < 0 && throw(ArgumentError("first cell prefix"))
+    x
+end
 row_gate(x,s) = isfinite(x) && gate(s)
 @kernel arm(x,s) = begin
     shift = log(s)
@@ -63,6 +67,18 @@ end
             want == :cells ? ys : sum(ys)
         end
         actual = observed(fail) do
+            bound_rows ? k(2.0) : k(xs,2.0)
+        end
+        @test actual == expected
+    end
+end
+@testset "a preceding cell exception prevents the predicate call" begin
+    xs = [-1.0,3.0,4.0]
+    for spec in (shared,row_dependent), want in (:cells,:total), bound_rows in (false,true)
+        k = prepare(spec; have=(:xs,:scale), want,
+            bound=bound_rows ? (;xs) : (;))
+        expected = observed(() -> reference(xs,2.0),0)
+        actual = observed(0) do
             bound_rows ? k(2.0) : k(xs,2.0)
         end
         @test actual == expected

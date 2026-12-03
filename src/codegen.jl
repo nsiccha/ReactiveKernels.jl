@@ -4286,6 +4286,13 @@ Base.@nospecializeinfer function _lower_plate_shared_branch_arms!(
     # actual callable and operand types in the executing specialization.
     movable = Expr(:call, GlobalRef(@__MODULE__, :_plate_condition_movable),
         :(getfield($operation, :condition)), branch.condition_args...)
+    inner = getfield(inner_kernel, :plan)::Plan
+    if branch.index == 1 && isempty(inner.checks)
+        reads = Expr(:tuple, (a for a in prepared_arguments if a !== nothing)...)
+        first_use = Expr(:call, GlobalRef(@__MODULE__, :_plate_condition_at_entry_movable),
+            :(getfield($operation, :condition)), reads, output_axes, branch.condition_args...)
+        movable = Expr(:||, movable, first_use)
+    end
     original = _lower_authored_plate_cells_native!(Expr(:block), runtime_ops,
         runtime_recipes, inner_kernel, atomic, callargs, callvalues,
         raw_arguments, prepared_arguments, marker, output_axes, pointwise_lhs,
