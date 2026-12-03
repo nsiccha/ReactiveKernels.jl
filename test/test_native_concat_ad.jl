@@ -181,6 +181,28 @@ _derivative(f, a) = (f(a + cbrt(eps(a))) - f(a - cbrt(eps(a)))) / (2cbrt(eps(a))
     end
 end
 
+# A held row and an active row occupy alternating blocks in the fresh result.
+# Check ordinary reverse on both nonempty and empty widths at changed inputs.
+@testset "native Reverse through wide row blocks" begin
+    backend = AutoEnzyme(; mode = Enzyme.Reverse)
+    for T in (Float64, Float32), width in (0, 1, 7, 128)
+        C = reshape(T[sin(j) for j in 1:width], 1, width)
+        R = T[cos(i + j) for i in 1:2, j in 1:width]
+        saved = deepcopy((C, R))
+        k = prepare(stacked_matrix; bound = (; C, R))
+        ad = prepare_ad(k, backend, T(0.3); active = :a)
+        expected_gradient = sum(C .* R[2:2, :])
+        for a in T.((0.3, -0.6))
+            expected = sum(C .* R[1:1, :]) + a * expected_gradient
+            value, gradient = ad_value_and_gradient(ad, a)
+            @test k(a) ≈ expected
+            @test value ≈ expected
+            @test gradient ≈ expected_gradient
+            @test (C, R) == saved
+        end
+    end
+end
+
 # A scalar seed concatenated before a vector computed from bound data, the
 # trajectory `@rkppl` builds for a scan (`vcat([seed], rest)`).  On Julia 1.12
 # and 1.13 a dense copy here failed native Reverse with `EnzymeNoTypeError`

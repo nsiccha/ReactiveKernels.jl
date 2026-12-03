@@ -36,7 +36,8 @@ nodes(x) = 1
 
 @testset "dense column softmax preserves library values and dispatch" begin
     k = prepare(columns)
-    for T in (Float32, Float64), (rows, cols) in ((0,0), (0,3), (3,0), (1,1), (4,7), (10,129), (1024,2))
+    for T in (Float32, Float64), (rows, cols) in ((0,0), (0,3), (3,0), (4,0),
+            (1,1), (1,128), (3,7), (4,7), (5,7), (10,129), (1024,2))
         x = reshape(T.(sin.(collect(1:rows*cols))), rows, cols)
         saved = copy(x)
         expected = outcome(() -> softmax(x; dims=1))
@@ -54,6 +55,20 @@ nodes(x) = 1
         x = reshape(T.(values), :, 1)
         @test equivalent(softmax(x; dims=1), k(x))
     end
+    for T in (Float32, Float64)
+        for values in ([0,0,0,0], [1000,-1000,0,999], [Inf,1,2,3],
+                [-Inf,-Inf,-Inf,-Inf], [-0.0,0.0,-0.0,0.0])
+            x = reshape(T.(values), 4, 1)
+            @test equivalent(softmax(x; dims=1), k(x))
+        end
+        for position in 1:4
+            x = zeros(T, 4, 2)
+            x[position, 1] = T(NaN)
+            saved = copy(x)
+            @test equivalent(softmax(x; dims=1), k(x))
+            @test isequal(x, saved)
+        end
+    end
     x = reshape(collect(1.0:12.0), 3, 4)
     for spec in (qualified, aliased)
         prepared = prepare(spec)
@@ -61,8 +76,9 @@ nodes(x) = 1
         @test occursin("_native_softmax", string(code_expr(prepared)))
     end
     kd = prepare(dimension)
-    for dims in (:, 1, Int32(1), (1,), 2, (1,2), 3, 0, -1)
-        @test equivalent(outcome(() -> softmax(x; dims)), outcome(() -> kd(x, dims)))
+    for input in (x, reshape(collect(1.0:16.0), 4, 4)),
+            dims in (:, 1, Int32(1), (1,), 2, (1,2), 3, 0, -1)
+        @test equivalent(outcome(() -> softmax(input; dims)), outcome(() -> kd(input, dims)))
     end
     for input in (view(x, :, :), x', Float16.(x), Int.(x), vec(x), CustomMatrix(x))
         @test equivalent(softmax(input; dims=1), k(input))
@@ -75,8 +91,8 @@ end
 
 @testset "softmax dimensions remain runtime data" begin
     programs = Expr[]
-    for n in (1, 7, 129)
-        x = reshape(sin.(collect(1.0:4n)), 4, n)
+    for rows in (1, 3, 4, 5, 10), n in (1, 7, 129)
+        x = reshape(sin.(collect(1.0:rows*n)), rows, n)
         k = prepare(scaled; bound=(; x))
         for scale in (0.0, 0.3, -1.2)
             @test k(scale) ≈ softmax(scale .* x; dims=1)
