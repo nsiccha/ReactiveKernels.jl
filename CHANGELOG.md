@@ -16,6 +16,14 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.494
+
+JAX integer and Bool constructors, broadcasts and array stores check exactness
+and report `InexactError`, including signed/unsigned bounds. Selected padded
+row gathers check active column indices against the row's logical length;
+padding and inactive cells remain silent. `jax_source(spec)` without `want`
+or `functions` selects the kernel's declared outputs.
+
 ## 0.1.493
 
 Cell factoring uses the types of bound inputs when composing producer plates.

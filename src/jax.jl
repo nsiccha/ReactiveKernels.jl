@@ -1786,6 +1786,20 @@ function _jax_gather_result(ctx::_JaxContext, x::_PyVal, parts, T, values, kept:
     target && return _PyVal(code, T)
     selected = _jax_guarded_cell_row(ctx, x, values; target)
     selected === nothing || return _PyVal(first(selected), T)
+    if ctx.host === nothing && length(values) == 1 && x.T <: AbstractVector{<:Number}
+        i = only(values)
+        if i !== nothing && i.T <: AbstractArray{<:Integer} && !_jax_logical(i.T) &&
+           (!isempty(x.extent) || !isempty(i.extent))
+            # A selected row's logical length can be smaller than its storage.
+            # Check only authored indices; padding and untaken cells read none.
+            n = isempty(x.extent) ? source * ".shape[0]" : x.extent
+            valid = "((" * i.code * " >= 1) & (" * i.code * " <= " * n * "))"
+            mask = _jax_padded_mask(i)
+            mask === nothing || (valid = "jnp.where(" * mask * ", " * valid * ", True)")
+            _jax_masked_check(ctx, _PyVal("jnp.all(" * valid * ")", Bool),
+                              repr("BoundsError: index outside selected row"))
+        end
+    end
     array_index(v) = v !== nothing && _jax_is_array(v.T)
     k = findfirst(v -> array_index(v) && !isempty(v.extent), values)
     k === nothing && return _PyVal(code, T)
@@ -3997,7 +4011,7 @@ function _jax_declared_conversion(ctx, T, x::_PyVal)
         mask = _jax_padded_mask(x)
         mask === nothing || (valid = "jnp.where(" * mask * ", " * valid * ", True)")
         _jax_call(ctx, _runtime_check, [_PyVal("jnp.all(" * valid * ")", Bool),
-            _PyVal(repr("inexact authored local conversion to " * string(T)), InexactError)])
+            _PyVal(repr("InexactError: inexact conversion to " * string(T)), InexactError)])
     end
     result_type = T <: Array ? Array{E,ndims(S)} : T
     _PyVal("jnp.asarray(" * x.code * ", dtype=" * _jax_dtype(E) * ")", result_type, x.static,
@@ -7580,6 +7594,8 @@ function _jax_call_positional(ctx::_JaxContext, T::Type, args::Vector{_PyVal})
         return _PyVal(result.code, result.T, result.static, x.extent, "", _jax_padded_axes(x))
     end
     if T <: Union{AbstractFloat,Integer} && length(args) == 1
+        T <: Integer && _jax_argument_type(only(args)) <: Real &&
+            return _jax_declared_conversion(ctx, T, only(args))
         return _PyVal("jnp.asarray(" * args[1].code * ", dtype=" * _jax_dtype(T) * ")", T)
     end
     _jax_error("constructing a `", T, "` has no JAX translation", _jax_where(ctx))
@@ -7658,6 +7674,8 @@ function _jax_broadcast_body(ctx::_JaxContext, f, args::Vector{_PyVal}, meta)
     # A numeric type broadcast over a value converts it, `Float64.(x)`.
     if f isa Type && f <: Number && length(args) == 1 && !any(referenced)
         x = only(meta)
+        f <: Integer && _jax_eltype(_jax_argument_type(x)) <: Real &&
+            return _jax_declared_conversion(ctx, R == 0 ? f : Array{f,R}, x)
         return _PyVal("jnp.asarray(" * x.code * ", dtype=" * _jax_dtype(f) * ")",
                       R == 0 ? f : Array{f,R}, false, x.extent, "", _jax_padded_like(x))
     end
@@ -11132,6 +11150,7 @@ _jax_needs_x64(mod::_JaxModule) =
 Translate the program that computes `want` from `have` into a Python module
 whose function `name` takes the HAVE values, in order, and returns the WANT
 value (a tuple for several WANTs), computed with `jax.numpy`. With
+neither `want` nor `functions`, it uses the kernel's declared outputs. With
 `functions`, a `NamedTuple` of function name => WANT, the module defines one
 function per entry over the same HAVE values; a WANT is a value name, a tuple
 of them (the function returns a tuple) or a `NamedTuple` of key => value name
@@ -11245,7 +11264,7 @@ jax_source(spec::KernelSpec; have = _KERNEL_DEFAULT_BOUNDARY,
            source_regions = _JaxSourceRegion[], module_docstring = nothing,
            rejecting = (), plate_layout = nothing) = _translate_in_latest_world(JAXSource) do
     docstring = _jax_module_docstring(doc, module_docstring)
-    functions === nothing && want === nothing && (want = _KERNEL_DEFAULT_BOUNDARY)
+    functions === nothing && want === nothing && (want = Tuple(v.name for v in outputs(spec)))
     if functions === nothing
         functions = NamedTuple{(Symbol(name),)}((want,))
     else
