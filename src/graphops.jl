@@ -219,9 +219,9 @@ end
 
 # WeakKeyDict's key finalizers retain the table itself. A table whose values
 # refer back to this graph would therefore root the graph for the binding's
-# lifetime. These finalizers instead hold only weak references to the table
-# and each payload slot; they release a dead binding's payload without taking
-# a lock or mutating the dictionary. A later lookup removes the empty entries.
+# lifetime. One cleanup token per binding instead holds weak references to
+# its payload slots. Registering a callback per graph would itself accumulate
+# finalizers on a long-lived binding, even after those graphs were collected.
 mutable struct _GraphBindingCaches
     entries::Dict{UInt,Vector{Tuple{WeakRef,Base.RefValue{Any}}}}
     dirty::Bool
@@ -233,15 +233,31 @@ function _GraphBindingCaches()
     table
 end
 
-function _binding_cache_finalizer(table_ref::WeakRef, value_ref::WeakRef)
-    function release(_)
+mutable struct _GraphBindingOwner
+    entries::Vector{Tuple{WeakRef,WeakRef}}
+    identity::UInt
+end
+
+function _release_graph_bindings!(owner::_GraphBindingOwner)
+    # Finalizers must not acquire locks or mutate the graph's dictionary.
+    for (table_ref, value_ref) in owner.entries
         value = value_ref.value
         value === nothing || (value[] = nothing)
         table = table_ref.value
         table === nothing || (table.dirty = true)
-        nothing
     end
+    nothing
 end
+
+function _initialize_graph_binding_owner!(owner::_GraphBindingOwner)
+    empty!(owner.entries)
+    owner.identity = objectid(owner)
+    finalizer(_release_graph_bindings!, owner)
+    owner
+end
+
+_GraphBindingOwner() =
+    _initialize_graph_binding_owner!(_GraphBindingOwner(Tuple{WeakRef,WeakRef}[], 0))
 
 # The bound preparations plain `prepare(g; bound)` reuses, and the unbound
 # kernel a positional `KernelSpec` call runs. The graph holds them,
@@ -274,8 +290,9 @@ end
 # The owner must not be referenced by the stored value. Graph references in
 # that value are safe: the graph/cache cycle has no external root once the
 # graph's consumer is discarded.
-function _graph_binding_cache(make, g::Graph, owner)
+function _graph_binding_cache(make, g::Graph, owner::_GraphBindingOwner)
     lock(_GRAPH_PREPARATIONS_LOCK) do
+        owner.identity == objectid(owner) || _initialize_graph_binding_owner!(owner)
         table = _graph_preparations_entry(g).bindings
         # Identity keys and finalizers do not survive copying or serialization.
         # Retake only these binding caches; the graph's program cache is intact.
@@ -296,7 +313,10 @@ function _graph_binding_cache(make, g::Graph, owner)
             ref.value === owner && return value[]
         end
         value = Ref{Any}(make())
-        finalizer(_binding_cache_finalizer(WeakRef(table), WeakRef(value)), owner)
+        # A cache miss is the only registration point. Remove dead slots here
+        # so repeated discarded catalogues do not accumulate cleanup metadata.
+        filter!(entry -> last(entry).value !== nothing, owner.entries)
+        push!(owner.entries, (WeakRef(table), WeakRef(value)))
         push!(entries, (WeakRef(owner), value))
         value[]
     end

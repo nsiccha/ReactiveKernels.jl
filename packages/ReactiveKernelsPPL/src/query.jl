@@ -130,7 +130,7 @@ function _with_query_data(f, plan::StructuralPlan, spec, on_error)
     data = plan.data_values
     data === nothing && return f(nothing)
     lock(data.lock) do
-        policies = ReactiveKernels._graph_binding_cache(Dict{Any,Any}, spec.graph, data)
+        policies = ReactiveKernels._graph_binding_cache(Dict{Any,Any}, spec.graph, data.cache_owner)
         data.graphs[spec.graph] = WeakRef(policies)
         cache = get!(policies, (on_error, ReactiveKernels._plan_mode())) do
             ReactiveKernels._DataValues(spec.graph)

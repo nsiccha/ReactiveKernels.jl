@@ -1118,12 +1118,14 @@ mutable struct _BindingData
     const lock::ReentrantLock
     const values::Dict{Symbol,Any}
     # Neither the graph key nor the graph-owned policy cache is kept alive by
-    # the binding. _BindingData itself is the cache's weak, identity-only owner.
+    # the binding. Its separate cleanup token is the weak cache owner.
     const graphs::WeakKeyDict{Graph,WeakRef}
+    const cache_owner::ReactiveKernels._GraphBindingOwner
     const response_cell_ranks::Dict{Symbol,Int}
 end
 _BindingData(ranks = Dict{Symbol,Int}()) =
-    _BindingData(ReentrantLock(), Dict{Symbol,Any}(), WeakKeyDict{Graph,WeakRef}(), ranks)
+    _BindingData(ReentrantLock(), Dict{Symbol,Any}(), WeakKeyDict{Graph,WeakRef}(),
+        ReactiveKernels._GraphBindingOwner(), ranks)
 
 # The expanded author program is used only by native random queries. Density
 # planning, row counts and the numerical build cache do not read this field.

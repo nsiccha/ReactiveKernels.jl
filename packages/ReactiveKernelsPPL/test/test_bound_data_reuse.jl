@@ -191,7 +191,7 @@ end
 
 @noinline function discarded_binding_cache(graph)
     owner = ReactiveKernelsPPL._BindingData()
-    policies = ReactiveKernels._graph_binding_cache(Dict{Any,Any}, graph, owner)
+    policies = ReactiveKernels._graph_binding_cache(Dict{Any,Any}, graph, owner.cache_owner)
     cache = ReactiveKernels._DataValues(graph)
     value = ones(128)
     cache.values[:temporary] = value
@@ -217,7 +217,7 @@ end
 @noinline function discarded_graph_payloads(owner, count)
     for _ in 1:count
         graph = Graph()
-        cache = ReactiveKernels._graph_binding_cache(Dict{Any,Any}, graph, owner)
+        cache = ReactiveKernels._graph_binding_cache(Dict{Any,Any}, graph, owner.cache_owner)
         cache[:graph] = graph
         cache[:payload] = ones(100_000)
     end
@@ -246,20 +246,48 @@ end
     end
 end
 
+@noinline function discarded_graph_metadata(owner, count)
+    for _ in 1:count
+        ReactiveKernels._graph_binding_cache(Dict{Any,Any}, Graph(), owner.cache_owner)
+    end
+    nothing
+end
+
+@testset "a live binding does not accumulate finalizers for discarded graphs" begin
+    owner = ReactiveKernelsPPL._BindingData()
+    GC.@preserve owner begin
+        discarded_graph_metadata(owner, 10)
+        collected_heap_bytes()
+        discarded_graph_metadata(owner, 1_000)
+        before = collected_heap_bytes()
+        discarded_graph_metadata(owner, 1_000)
+        after = collected_heap_bytes()
+        # A callback per graph retained another 64 KiB on the second batch.
+        @test after - before < 32_000
+        graph = Graph()
+        cache = ReactiveKernels._graph_binding_cache(Dict{Any,Any}, graph, owner.cache_owner)
+        @test length(owner.cache_owner.entries) == 1
+        @test ReactiveKernels._graph_binding_cache(Dict{Any,Any}, graph, owner.cache_owner) === cache
+        @test length(owner.cache_owner.entries) == 1
+        println("graph cleanup live heap: first1000=", before, " second1000=", after,
+            " delta=", after - before)
+    end
+end
+
 @testset "copied graphs rebuild binding cache identities" begin
     graph = Graph()
     owner = ReactiveKernelsPPL._BindingData()
     owner.values[:authored] = [1.0, 2.0]
-    original = ReactiveKernels._graph_binding_cache(Dict{Any,Any}, graph, owner)
+    original = ReactiveKernels._graph_binding_cache(Dict{Any,Any}, graph, owner.cache_owner)
     original[:temporary] = [3.0, 4.0]
     io = IOBuffer()
     serialize(io, (graph, owner))
     seekstart(io)
     for (copy_graph, copy_owner) in (deepcopy((graph, owner)), deserialize(io))
-        cache = ReactiveKernels._graph_binding_cache(Dict{Any,Any}, copy_graph, copy_owner)
+        cache = ReactiveKernels._graph_binding_cache(Dict{Any,Any}, copy_graph, copy_owner.cache_owner)
         @test isempty(cache)
         @test length(copy_graph.preparations.bindings.entries) == 1
-        @test ReactiveKernels._graph_binding_cache(Dict{Any,Any}, copy_graph, copy_owner) === cache
+        @test ReactiveKernels._graph_binding_cache(Dict{Any,Any}, copy_graph, copy_owner.cache_owner) === cache
         @test copy_owner.values[:authored] == owner.values[:authored]
         @test copy_owner.values[:authored] !== owner.values[:authored]
     end
