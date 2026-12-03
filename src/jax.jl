@@ -4633,7 +4633,7 @@ function _jax_call_keywords(ctx::_JaxContext,
         _jax_error("keyword arguments ", join(names, ", "), " to `", f,
                    "` have no JAX translation", _jax_where(ctx))
     # A tuple folds from `init`, so an empty one gives `init` itself.
-    length(args) <= 2 && _jax_fixed_tuple_type(args[end]) !== nothing &&
+    length(args) in (1, 2) && _jax_fixed_tuple_type(args[end]) !== nothing &&
         return _jax_tuple_fold(ctx, f, length(args) == 2 ? _jax_function_of(args[1]) : nothing,
                                args[end], last(only(kw)))
     reduced = _jax_call_positional(ctx, f, args)
