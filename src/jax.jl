@@ -10275,7 +10275,11 @@ function _jax_recipe(ctx::_JaxContext, p::Plan, recipe::Recipe,
     shapes = [_py_atom(_jax_mapped_array(v)) * ".shape[:" * string(R) * "]"
               for (i, v) in enumerate(inputs) if mapped[i]]
     call_args = args
-    if length(shapes) > 1
+    # Chain-counted rows broadcast their logical lengths, checked above in
+    # subject order. Their storage capacities can be incompatible even when
+    # each subject broadcasts correctly; validating those shapes while
+    # tracing would also hide an earlier subject's failure.
+    if length(shapes) > 1 && isempty(chain_counts)
         # Every authored plate uses Julia's broadcast domain. A mapped
         # singleton repeats on that domain, including an empty one. Broadcast
         # only the mapped axes; a cell's stored trailing dimensions stay put.

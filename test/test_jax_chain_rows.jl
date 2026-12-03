@@ -419,3 +419,36 @@ end
         @test_skip "RK_JAX_PYTHON not set"
     end
 end
+
+@testset "Subject broadcasts use row lengths rather than storage capacities" begin
+    have = (:gain, :weights, :samples, :indices, :visits, :kinds)
+    native = prepare(jax_subject_weighted_history; have, want = :total)
+    emit(data) = jax_source(jax_subject_weighted_history; have, want = :total,
+                            data, plate_layout = :chains)
+    src = emit(Base.tail(have))
+    if rk_jax_available()
+        w = reshape([2.0, 1.0], 2, 1)
+        # Each subject has a singleton operand, although the two stored
+        # maximum widths do not broadcast. Grow both widths and subject count
+        # without specializing the emitted program to these data lengths.
+        for (n, m, copies) in ((2, 3, 1), (7, 11, 3))
+            samples = repeat([[1.0], [2.0]], copies)
+            indices = repeat([[1], [1]], copies)
+            for (visits, kinds) in (([ones(Int, n), [1]], [[1], ones(Int, m)]),
+                                     ([[1], ones(Int, m)], [ones(Int, n), [1]]),
+                                     ([Int[], ones(Int, n)], [[1], [1]]),
+                                     ([Int[], Int[]], [[1], [1]]))
+                visits, kinds = repeat(visits, copies), repeat(kinds, copies)
+                data = (; weights = w, samples, indices, visits, kinds)
+                @test string(emit(data)) == string(src)
+                r = rk_jax_evaluate(src, "kernel", (0.5, values(data)...);
+                                    prepare = :arguments, grad = true)
+                @test r.value == native(0.5, values(data)...)
+                # The entire authored model is linear in gain.
+                @test r.grad == native(1.0, values(data)...)
+            end
+        end
+    else
+        @test_skip "RK_JAX_PYTHON not set"
+    end
+end
