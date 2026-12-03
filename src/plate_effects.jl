@@ -51,12 +51,17 @@ function _plate_condition_effects(@nospecialize(signature::Type), world::UInt;
     end
     frame_worlds = hasfield(typeof(frame), :valid_worlds) ?
         frame.valid_worlds : frame.world.valid_worlds
+    # Julia 1.12 can omit the inferred dependencies from a constant-return
+    # CodeInfo. Keep the inference frame's edges as well as optimized ones.
+    edges = Any[]
+    frame.src.edges === nothing || append!(edges, frame.src.edges)
+    hasfield(typeof(frame), :edges) && append!(edges, frame.edges)
     (; effects, nothrow, method,
        worlds = Core.Compiler.WorldRange(
            max(lookup.valid_worlds.min_world, frame_worlds.min_world),
            min(lookup.valid_worlds.max_world, frame_worlds.max_world)),
        return_type = Core.Compiler.widenconst(frame.result.result),
-       edges = frame.src.edges)
+       edges)
 end
 
 function _plate_effects_answer(world, names, findings, answer)
