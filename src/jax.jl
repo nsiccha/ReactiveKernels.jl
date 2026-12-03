@@ -9775,6 +9775,34 @@ end
 _jax_recipe(ctx::_JaxContext, p::Plan, recipe::Recipe, op, inputs) =
     _jax_error("the operation `", typeof(op), "` has no JAX translation", _jax_where(ctx))
 
+const _JAX_ALIAS_EQUAL = """
+def _rk_alias_equal(a, b):
+    a, b = jnp.asarray(a), jnp.asarray(b)
+    if a.shape != b.shape or a.dtype != b.dtype:
+        return jnp.asarray(False)
+    equal = (a == b) | (jnp.isnan(a) & jnp.isnan(b))
+    if jnp.issubdtype(a.dtype, jnp.floating):
+        equal = equal & ((a != 0) | (jnp.signbit(a) == jnp.signbit(b)))
+    return jnp.all(equal)
+"""
+function _jax_recipe(ctx::_JaxContext, p::Plan, recipe::Recipe,
+                     op::_AliasInputs{Names}, inputs) where {Names}
+    first_input = first(inputs)
+    numeric(T) = T isa Type && (T <: Real || T <: AbstractArray{<:Real})
+    all(x -> numeric(x.T), inputs) || _jax_error(
+        "alias consistency for non-numeric inputs has no JAX translation", _jax_where(ctx))
+    helper = _jax_helper!(ctx, "_rk_alias_equal", _JAX_ALIAS_EQUAL)
+    for i in 2:length(inputs)
+        other = inputs[i]
+        valid = first_input.T === other.T ?
+            _PyVal(helper * "(" * first_input.code * ", " * other.code * ")", Bool) :
+            _jax_literal(false)
+        message = repr("ArgumentError: HAVE ports $(Names[1]) and $(Names[i]) have conflicting values for one graph value")
+        _jax_masked_check(ctx, valid, message)
+    end
+    [first_input]
+end
+
 # Recipe registration wraps type constructors to retain their concrete identity.
 # Use the same constructor translation as a call inside authored source.
 _jax_call_positional(ctx::_JaxContext, op::_TypeOperation, inputs::Vector{_PyVal}) =

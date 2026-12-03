@@ -16,6 +16,21 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.499
+
+Distinct requested HAVE names retain their positional arguments when structural
+common-subexpression elimination aliases them. Supplied aliases must be the same
+object or have the same type and be `isequal`; conflicts identify both names.
+Binding, preparation caches and batching retain the individual slots, while
+named AD selectors refer to the shared mathematical input. The source graph is
+unchanged. Binding any alias fixes the shared value for differentiation.
+JavaScript, JAX and C++ emit runtime consistency checks for supported
+numeric inputs.
+
+**Breaking:** readers requested with multiple names for one graph value now
+accept an argument for each distinct name, in requested order. Supply equal
+values for those names, or request only the one input you intend to supply.
+
 ## 0.1.498
 
 Graphs can retain data-prefix caches for individual binding owners without

@@ -2270,13 +2270,14 @@ copy. Rebinding new data means running the pass
 again from the same original plan.
 """
 function partial_evaluation(p::Plan, bound, values; _data_cache = nothing)
-    bound_values = _value_vector(bound)
+    bound_values = _alias_bound_ports(p, _value_vector(bound))
     value_tuple = Tuple(_astuple(values))
     length(bound_values) == length(value_tuple) || throw(ArgumentError(
         "partial evaluation received $(length(bound_values)) bound ports " *
         "but $(length(value_tuple)) bound values"))
     _check_authored_bound(p.graph, bound_values, value_tuple)
     bound_values, value_tuple = _partial_unique_bound(p.graph, bound_values, value_tuple)
+    _check_alias_bound(p.graph, bound_values, value_tuple)
     p = _partial_split_bound(p, bound_values)
     p = _partial_bound_statistics(p, bound_values)
     p = _partial_index_runs(p, bound_values)
@@ -2317,7 +2318,32 @@ end
 function _partial_split_bound(p::Plan, bound_values::Vector{Value})
     isempty(bound_values) && return p
     bound = Set{ValueId}(canon_id(p.graph, v.id) for v in bound_values)
+    p = _partial_alias_representatives(p, bound)
     _partial_split_recipes(p, bound, Set{Int}(), Dict{Int,Any}())
+end
+
+# Binding any alias fixes the shared value. Remaining slots still check their
+# consistency, but must not turn a bound value back into an active AD input.
+function _partial_alias_representatives(p::Plan, bound::Set{ValueId})
+    updates = Dict{Int,Recipe}()
+    for r in p.recipes
+        r.op isa _AliasInputs || continue
+        index = findfirst(v -> canon_id(p.graph,v.id) in bound, r.inputs)
+        (index === nothing || index == 1) && continue
+        order = (index, (i for i in eachindex(r.inputs) if i != index)...)
+        inputs = map(i -> r.inputs[i], order)
+        ports = map(i -> r.op.ports[i], order)
+        op = _AliasInputs{Tuple(v.name for v in inputs)}(ports)
+        updates[r.id] = Recipe(r.id, inputs, r.outputs, op, r.cost,
+            r.cse_key, r.effectful, r.source)
+    end
+    isempty(updates) && return p
+    replace(r) = get(updates,r.id,r)
+    old = p.graph
+    g = Graph(copy(old.values), map(replace,old.recipes), copy(old.producers),
+        copy(old.aliases), old.version, nothing, copy(old.checks))
+    producer = Dict(id => replace(r) for (id,r) in p.producer)
+    Plan(g,p.have,p.want,map(replace,p.recipes),producer,p.cost,map(replace,p.candidates))
 end
 
 function _partial_boundary(p::Plan, bound_values::Vector{Value})
@@ -2731,7 +2757,7 @@ function _bound_entry(p::Plan, @nospecialize(ports))
     # Keep a cell's single-use argument producer inside the cell before bound
     # specialization can split a guarded producer into materialized arms.
     p = _fuse_authored_plate_chains(p; cells_only = true)
-    bound_values = _value_vector(ports)
+    bound_values = _alias_bound_ports(p, _value_vector(ports))
     p = _partial_split_bound(p, bound_values)
     p = _partial_bound_statistics(p, bound_values)
     p = _partial_index_runs(p, bound_values)
@@ -2970,21 +2996,34 @@ end
 # value before a cached preparation can reuse the normalized boundary.
 # Equal values of different types are not interchangeable under dispatch.
 Base.@nospecializeinfer function _partial_unique_bound(g::Graph, ports::Vector{Value},
-                                                      @nospecialize(data::Tuple))
+                                                      @nospecialize(data::Tuple); have = nothing)
     length(ports) < 2 && return ports, data
     positions = Dict{ValueId,Int}()
+    identities = have === nothing ? nothing : _have_alias_groups(g, have)
+    requested = identities === nothing ? Set{ValueId}() :
+        Set(v.id for group in Base.values(identities) for v in group)
+    kept = Set{ValueId}()
     keep = Int[]
     for (i, port) in enumerate(ports)
         cid = canon_id(g, port.id)
         prior = get(positions, cid, 0)
         if prior == 0
             positions[cid] = i
-            push!(keep, i)
         else
             a, b = data[prior], data[i]
             (a === b || (typeof(a) === typeof(b) && isequal(a, b))) ||
                 throw(ArgumentError("bound port $(port.name) has conflicting values " *
                     "for the same canonical port"))
+        end
+        group = identities === nothing ? nothing : get(identities, cid, nothing)
+        key = if group === nothing || length(group) == 1
+            cid
+        else
+            port.id in requested ? port.id : first(group).id
+        end
+        if !(key in kept)
+            push!(kept, key)
+            push!(keep, i)
         end
     end
     length(keep) == length(ports) && return ports, data

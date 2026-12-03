@@ -592,6 +592,144 @@ end
 
 # --- public entry point ----------------------------------------------------
 
+# Distinct boundary names may denote one computed value. Keep their runtime
+# arguments and join them with an ordinary graph operation, so partial
+# evaluation, batching and differentiation see the same program and reads.
+struct _AliasInputs{Names}
+    ports::Tuple
+end
+@inline function (::_AliasInputs{Names})(args::Vararg{Any,N}) where {Names,N}
+    value = args[1]
+    for i in 2:N
+        _check_alias_input(value, args[i], Names[1], Names[i])
+    end
+    value
+end
+@inline function _check_alias_input(value, other, left, right)
+    (value === other || (typeof(value) === typeof(other) && isequal(value, other))) ||
+        throw(ArgumentError("HAVE ports $left and $right have conflicting values for one graph value"))
+    nothing
+end
+
+function _have_alias_groups(g::Graph, have)
+    groups = Dict{ValueId,Vector{Value}}()
+    seen = Set{ValueId}()
+    for v in _value_iter(have)
+        v.id in seen && continue
+        push!(seen, v.id)
+        push!(get!(() -> Value[], groups, canon_id(g, v.id)), v)
+    end
+    groups
+end
+
+function _plan_alias_boundary(p::Plan, requested::Vector{Value}, groups)
+    any(vs -> length(vs) > 1, values(groups)) || return p
+    old = p.graph
+    g = Graph(copy(old.values), Recipe[], Dict{ValueId,Vector{Int}}(),
+              copy(old.aliases), old.version, nothing, InputCheck[])
+    boundary = Dict{ValueId,Value}()
+    representatives = Dict{ValueId,Value}()
+    joined = Set{ValueId}()
+    # Follow the requested order; dictionary traversal must not choose which
+    # supplied value becomes the representative of an alias class.
+    for v in requested
+        cid = canon_id(old, v.id)
+        ports = groups[cid]
+        if length(ports) == 1
+            boundary[v.id] = old.values[cid]
+        elseif !(cid in joined)
+            push!(joined, cid)
+            args = map(ports) do port
+                input = Value{valtype(port)}(_next_value_id(), port.name, port.declaration)
+                boundary[port.id] = input
+                input
+            end
+            op = _AliasInputs{Tuple(port.name for port in ports)}(Tuple(ports))
+            representatives[cid] = first(args)
+            _push_recipe!(g, Tuple(args), (old.values[cid],), op, 0.0, nothing, false, nothing)
+        end
+    end
+    # Keep exactly the checks of the selected cut. Supplied computed values
+    # bypass their original calls, while shape checks follow their new slots.
+    replace(v::Value) = get(representatives, canon_id(old, v.id), v)
+    for check in p.checks
+        input = get(representatives, canon_id(old, check.input), nothing)
+        args = map(a -> a isa Value ? replace(a) : a, check.args)
+        push!(g.checks, InputCheck(input === nothing ? check.input : input.id, check.f, args))
+    end
+    for r in p.recipes
+        # A selected multi-output producer may also produce a supplied value.
+        # Discard that collateral result just as ordinary HAVE lowering does.
+        outs = map(r.outputs) do v
+            canon_id(old, v.id) in joined ?
+                Value{valtype(v)}(_next_value_id(), v.name, v.declaration) : v
+        end
+        _push_recipe!(g, r.inputs, outs, r.op, r.cost, r.cse_key, r.effectful, r.source)
+    end
+    have = Value[boundary[v.id] for v in requested]
+    producer = Dict{ValueId,Recipe}()
+    have_ids = Set(canon_id(g, v.id) for v in have)
+    for r in g.recipes, v in r.outputs
+        cid = canon_id(g, v.id)
+        cid in have_ids || get!(producer, cid, r)
+    end
+    Plan(g, have, p.want, g.recipes, producer, p.cost, g.recipes)
+end
+
+# Binding still accepts the caller's original Value objects, including names
+# not explicitly selected that alias a selected representative.
+function _alias_bound_ports(p::Plan, ports::Vector{Value})
+    replacements = Dict{ValueId,Value}()
+    representatives = Dict{ValueId,Value}()
+    for r in p.graph.recipes
+        r.op isa _AliasInputs || continue
+        for (port, input) in zip(r.op.ports, r.inputs)
+            replacements[port.id] = input
+        end
+        representatives[canon_id(p.graph, only(r.outputs).id)] = first(r.inputs)
+    end
+    isempty(replacements) && return ports
+    Value[get(replacements, v.id,
+              get(representatives, canon_id(p.graph, v.id), v)) for v in ports]
+end
+
+# Named aliases select one mathematical input for AD, even though the call
+# accepts a separate argument for every requested spelling. Keep this map
+# separate from the positional map used by binding and batching.
+function _alias_representatives(g::Graph)
+    representatives = Dict{ValueId,ValueId}()
+    for r in g.recipes
+        r.op isa _AliasInputs || continue
+        representative = canon_id(g, first(r.inputs).id)
+        representatives[canon_id(g, only(r.outputs).id)] = representative
+        for v in r.inputs
+            representatives[canon_id(g, v.id)] = representative
+        end
+    end
+    representatives
+end
+
+# Bound input validation precedes prefix caching: an unused join or a cached
+# canonical result must not hide contradictory supplies at the boundary.
+function _check_alias_bound(g::Graph, ports, data)
+    supplied = Dict(canon_id(g, v.id) => i for (i, v) in enumerate(ports))
+    for r in g.recipes
+        r.op isa _AliasInputs || continue
+        prior = 0
+        name = nothing
+        for v in r.inputs
+            i = get(supplied, canon_id(g, v.id), 0)
+            i == 0 && continue
+            if prior == 0
+                prior, name = i, v.name
+            else
+                _check_alias_input(data[prior], data[i], name, v.name)
+            end
+        end
+    end
+    nothing
+end
+
 """
     plan(g; have, want) -> Plan
 
@@ -601,11 +739,13 @@ recomputed (gist §7). Cyclic alternatives may use external grounding producers;
 throws `PlanningError` when no executable selection exists.
 """
 function plan(g::Graph; have = (), want = ())
-    # HAVE is set-like. Preserve first-seen order for the positional API while
-    # collapsing repeated and structural-CSE-aliased identities to one input.
+    # Repeating one Value is set-like. Distinct names in an alias class keep
+    # their positional slots; selection itself still uses canonical values.
+    requested = unique(v -> v.id, _value_vector(have))
+    groups = _have_alias_groups(g, requested)
     haves = Value[]
     seen_have = Set{ValueId}()
-    for v in _value_iter(have)
+    for v in requested
         cid = canon_id(g, v.id)
         cid in seen_have && continue
         push!(seen_have, cid)
@@ -614,6 +754,13 @@ function plan(g::Graph; have = (), want = ())
     wants = _value_vector(want)
     have_ids = Set(canon_id(g, v.id) for v in haves)
     want_ids = [canon_id(g, v.id) for v in wants]
+    # A boundary join is also an executable input contract. Retain it when a
+    # subsequent cut selects its input slots but does not read its result.
+    for r in g.recipes
+        r.op isa _AliasInputs || continue
+        all(v -> canon_id(g, v.id) in have_ids, r.inputs) || continue
+        push!(want_ids, canon_id(g, only(r.outputs).id))
+    end
     recipes, producer, cost, cand_ids = _plan_selection(g, have_ids, want_ids)
     # Unlike optional shape checks, a live authored call requires every
     # argument, including an unused typed formal. Discover nested calls until
@@ -636,7 +783,8 @@ function plan(g::Graph; have = (), want = ())
             err isa PlanningError || rethrow()
         end
     end
-    Plan(g, haves, wants, recipes, producer, cost, [g.recipes[rid] for rid in cand_ids])
+    p = Plan(g, haves, wants, recipes, producer, cost, [g.recipes[rid] for rid in cand_ids])
+    _plan_alias_boundary(p, requested, groups)
 end
 
 # The position in a planned HAVE boundary of the port a caller names by an
@@ -648,10 +796,12 @@ end
 _have_alias_index(::Nothing, have, name::Symbol) = nothing
 function _have_alias_index(g::Graph, have, name::Symbol)
     ids = [canon_id(g, v.id) for v in have]
+    representatives = _alias_representatives(g)
     found = nothing
     for v in values(g.values)
         v.name === name || continue
-        index = findfirst(==(canon_id(g, v.id)), ids)
+        cid = canon_id(g, v.id)
+        index = findfirst(==(get(representatives, cid, cid)), ids)
         index === nothing && continue
         found === nothing || found == index || throw(ArgumentError(
             "port name :$name names more than one HAVE port of this boundary: " *

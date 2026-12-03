@@ -538,6 +538,39 @@ function _cpp_index(ctx, value)
     value.code
 end
 
+function _cpp_alias_equal(ctx, a::_CppValue, b::_CppValue)
+    a.T === b.T || return "false"
+    if a.T <: Real
+        x, y = a.code, b.code
+        a.T <: AbstractFloat || return "($x == $y)"
+        return "(($x == $y && ($x != 0 || std::signbit($x) == std::signbit($y))) || " *
+               "(std::isnan($x) && std::isnan($y)))"
+    elseif a.T <: AbstractVector
+        equal = _cpp_name!(ctx, :aliases_equal)
+        i = _cpp_name!(ctx, :alias_index)
+        _cpp_line!(ctx, "bool $equal = rk_cpp::length($(a.code)) == rk_cpp::length($(b.code));")
+        _cpp_line!(ctx, "for (int64_t $i = 1; $equal && $i <= rk_cpp::length($(a.code)); ++$i) {")
+        left = _CppValue("rk_cpp::at($(a.code), $i)", eltype(a.T))
+        right = _CppValue("rk_cpp::at($(b.code), $i)", eltype(b.T))
+        comparison = _cpp_alias_equal(ctx, left, right)
+        _cpp_line!(ctx, "$equal = $comparison;")
+        _cpp_line!(ctx, "}")
+        return equal
+    end
+    _cpp_error(ctx, "alias consistency for ", a.T, " is not translated yet")
+end
+
+function _cpp_call(ctx, ::_AliasInputs{Names}, args) where {Names}
+    values = _cpp_value.(Ref(ctx), args)
+    for i in 2:length(values)
+        valid = _cpp_alias_equal(ctx, first(values), values[i])
+        message = "HAVE ports $(Names[1]) and $(Names[i]) have conflicting values for one graph value"
+        quoted = "\"" * replace(message, "\\" => "\\\\", "\"" => "\\\"", "\n" => "\\n", "\r" => "\\r") * "\""
+        _cpp_guard!(ctx, "!($valid)", 4, "std::invalid_argument(" * quoted * ")")
+    end
+    first(values)
+end
+
 function _cpp_call(ctx, f, args)
     f isa _CppValue && _cpp_error(ctx, "runtime callable arguments are not translated yet")
     f isa _TypeOperation && return _cpp_call(ctx, _type_operation_type(f), args)

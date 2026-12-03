@@ -116,6 +116,23 @@ Base.@nospecializeinfer function _sig(g::Graph, @nospecialize(vs))
 end
 _pass_key(pass) = Base.issingletontype(typeof(pass)) ? typeof(pass) : objectid(pass)
 
+function _have_sig(g::Graph, have, ports = have)
+    groups = _have_alias_groups(g, have)
+    requested = Set(v.id for group in values(groups) for v in group)
+    ids = ValueId[]
+    for v in _value_iter(ports)
+        cid = canon_id(g, v.id)
+        group = get(groups, cid, nothing)
+        id = if group === nothing || length(group) == 1
+            cid
+        else
+            v.id in requested ? v.id : first(group).id
+        end
+        push!(ids, id)
+    end
+    ids
+end
+
 """
     prepare!(cache, g; have, want, passes=(), bound=(), type_stability=nothing, type_stability_level=nothing) -> PreparedKernel
 
@@ -205,7 +222,7 @@ Base.@nospecializeinfer _unbound_key(g::Graph, graph_key, have_sig::Vector{Value
 function _prepare_unbound!(cache::PreparationCache, g::Graph, @nospecialize(haves),
                            @nospecialize(wants), @nospecialize(passes), graph_key;
                            on_error = nothing)
-    key = _unbound_key(g, graph_key, _sig(g, haves), _sig(g, wants), passes, on_error)
+    key = _unbound_key(g, graph_key, _have_sig(g, haves), _sig(g, wants), passes, on_error)
     @lock cache.lock begin
         kernel = get(cache.kernels, key, nothing)
         if kernel === nothing
@@ -389,7 +406,7 @@ function _prepare_bound!(cache::PreparationCache, g::Graph, @nospecialize(have),
     isempty(ports) && return prepare!(cache, g; have = have, want = want,
                                      passes = passes, on_error = on_error)
     _check_authored_bound(g, ports, data, _bound_declarations!(cache, g, graph_key))
-    ports, data = _partial_unique_bound(g, ports, data)
+    ports, data = _partial_unique_bound(g, ports, data; have)
     # A binding checked under one set of type-stability settings never serves
     # another: its rebindings are not checked again. A partition's plan kernel
     # (`partition_plan_kernel`, lowered in plan mode) is another program of
@@ -397,8 +414,8 @@ function _prepare_bound!(cache::PreparationCache, g::Graph, @nospecialize(have),
     # With exemplars, lowering also uses the read-only slice and plate
     # batching settings. A program prepared under one setting must not
     # serve a caller that requested the other.
-    key = (:bound, graph_key, g.version, _sig(g, have), _sig(g, want),
-           _sig(g, ports), Tuple(_pass_key(p) for p in passes), on_error,
+    key = (:bound, graph_key, g.version, _have_sig(g, have), _sig(g, want),
+           _have_sig(g, have, ports), Tuple(_pass_key(p) for p in passes), on_error,
            _type_stability(), _type_stability_level(), _plan_mode(), _simplify(), _branch_arms(),
            _bound_statistics(), _plate_reverse_enabled(), _bound_exemplar_key(exemplars),
            exemplars !== nothing && _plate_batching_enabled(),
