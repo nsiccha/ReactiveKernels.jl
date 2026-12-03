@@ -1788,7 +1788,7 @@ function _jax_gather_result(ctx::_JaxContext, x::_PyVal, parts, T, values, kept:
     selected === nothing || return _PyVal(first(selected), T)
     if ctx.host === nothing && length(values) == 1 && x.T <: AbstractVector{<:Number}
         i = only(values)
-        if i !== nothing && i.T <: AbstractArray{<:Integer} && !_jax_logical(i.T) &&
+        if i !== nothing && i.T isa Type && i.T <: AbstractArray{<:Integer} && !_jax_logical(i.T) &&
            (!isempty(x.extent) || !isempty(i.extent))
             # A selected row's logical length can be smaller than its storage.
             # Check only authored indices; padding and untaken cells read none.
