@@ -863,10 +863,10 @@ hyperspherical form survives as `lkj_chol_constrain_hyperspherical`).
 Packed column-block order `for j in 2:K, i in 1:(j-1)` (Stan's
 unconstrained order): `z[i,j] = tanh(u)`, upper factor
 `w[i,j] = z[i,j]*d[i-1,j]` and `w[j,j] = d[j-1,j]`, where the running
-product `d[i,j] = d[i-1,j]*√(1-z[i,j]²)` starts at `d[0,j] = 1`, and
-`L = w'`. Like Stan's running sum of squares, each column costs one
-square root per partial. The in-graph twins carry the identical
-left-associated running product, so host and graph agree bit-for-bit.
+product is accumulated as `logd[i,j] = logd[i-1,j] - logcosh(u[i,j])`,
+starting at zero, with `d = exp(logd)` and `L = w'`. This preserves row
+remainders even when `tanh(u)` rounds to ±1. The in-graph twins carry the
+identical left-associated sum, so host and graph agree bit-for-bit.
 K=1 constrains `[]` to `[1.0]`.
 """
 function lkj_chol_constrain(u::AbstractVector{<:Real}, K::Int)
@@ -875,21 +875,18 @@ function lkj_chol_constrain(u::AbstractVector{<:Real}, K::Int)
     length(u) == K * (K - 1) ÷ 2 || throw(ContractValidationError(
         "[layout] LKJ packed length $(length(u)) ≠ $K*$(K-1)/2"))
     T = _host_eltype(u)
-    z = zeros(T, K, K)
-    p = 0
-    for j in 2:K, i in 1:(j - 1)
-        p += 1
-        z[i, j] = tanh(convert(T, u[p]))
-    end
     w = zeros(T, K, K)
     w[1, 1] = one(T)
+    p = 0
     for j in 2:K
-        d = one(T)
+        logd = zero(T)
         for i in 1:(j - 1)
-            w[i, j] = z[i, j] * d
-            d *= sqrt(1 - z[i, j]^2)
+            p += 1
+            x = convert(T, u[p])
+            w[i, j] = tanh(x) * exp(logd)
+            logd -= LogExpFunctions.logcosh(x)
         end
-        w[j, j] = d
+        w[j, j] = exp(logd)
     end
     return Matrix(w')
 end
@@ -934,8 +931,8 @@ end
 `Σ_{i<j}((j-i+1)/2)·log(1-z[i,j]²)` with `z = tanh(u)` (the L→L'
 Jacobian plus the tanh terms — NOT the manual's corr_matrix formula,
 which carries the L→LL' step too). FD-verified. The in-graph twin
-unrolls the identical sum over the shared z temps, so host and graph
-agree bit-for-bit. K=2: `log(1-tanh(u)²)`."""
+uses the identical sum of `-(j-i+1)*logcosh(u)` over the coordinates,
+so host and graph agree bit-for-bit. K=2: `-2logcosh(u)`."""
 function lkj_chol_logjac(u::AbstractVector{<:Real}, K::Int)
     length(u) == K * (K - 1) ÷ 2 || throw(ContractValidationError(
         "[layout] LKJ packed length $(length(u)) ≠ $K*$(K-1)/2"))
@@ -944,8 +941,7 @@ function lkj_chol_logjac(u::AbstractVector{<:Real}, K::Int)
     p = 0
     for j in 2:K, i in 1:(j - 1)
         p += 1
-        z = tanh(convert(T, u[p]))
-        total += ((j - i + 1) / 2) * log(1 - z^2)
+        total -= (j - i + 1) * LogExpFunctions.logcosh(convert(T, u[p]))
     end
     return total
 end
@@ -2676,15 +2672,16 @@ end
 # All `_ppl_`-hygienic.
 _rl_name(L::Symbol, i::Int, j::Int) = Symbol(:_ppl_rl_, L, :_, i, :_, j)
 _rzb_name(L::Symbol, i::Int, j::Int) = Symbol(:_ppl_rzb_, L, :_, i, :_, j)
-_rd_name(L::Symbol, i::Int, j::Int) = Symbol(:_ppl_rd_, L, :_, i, :_, j)
+_rlgd_name(L::Symbol, i::Int, j::Int) = Symbol(:_ppl_rlgd_, L, :_, i, :_, j)
+_rls_name(L::Symbol, i::Int, j::Int) = Symbol(:_ppl_rls_, L, :_, i, :_, j)
 
 # LKJ Cholesky edges: scalar-unrolled twin of the host vine
 # `lkj_chol_constrain` (IDENTICAL scalar ops in the IDENTICAL order —
-# `tanh`/`sqrt` calls, `^2`, the left-associated running product — so
+# `tanh`/`logcosh`/`exp` calls and the left-associated log remainder — so
 # in-graph and host agree bit-for-bit). No matrix ever materializes: the effect
 # reads the `_ppl_rl_` scalars directly (fully transparent to the
-# planner and the reverse pass — no new Enzyme surface). The `_ppl_rzb_`
-# partial temps are shared with the log-Jacobian twin. K=1 emits its
+# planner and the reverse pass — no new Enzyme surface). The `_ppl_rls_`
+# log-scale temps are shared with the log-Jacobian twin. K=1 emits its
 # constant `[1.0]` edge only.
 _lkj_corr_transform_statements(e::LayoutEntry) =
     _lkj_vine_statements(e.name, _lkj_dim(e.size),
@@ -2699,7 +2696,7 @@ function _lkj_vine_statements(L::Symbol, K::Int, coord; stacked::Bool = false)
     T = stacked ? :(AbstractVector{Float64}) : :Float64
     call(f, x) = stacked ? :($f.($x)) : :($f($x))
     mul(a, b) = stacked ? :($a .* $b) : :($a * $b)
-    comp(zt) = stacked ? :(sqrt.(1 .- $zt .^ 2)) : :(sqrt(1 - $zt^2))
+    add(a, b) = stacked ? :($a .+ $b) : :($a + $b)
     stmts = Expr[:($(_rl_name(L, 1, 1))::Float64 = 1.0)]
     K == 1 && return stmts
     # Partials in column-block packing order (Stan's unconstrained
@@ -2709,34 +2706,37 @@ function _lkj_vine_statements(L::Symbol, K::Int, coord; stacked::Bool = false)
         p += 1
         z = _rzb_name(L, i, j)
         push!(stmts, :($z::$T = $(call(:tanh, coord(p)))))
+        logscale = _rls_name(L, i, j)
+        lc = call(GlobalRef(LogExpFunctions, :logcosh), coord(p))
+        push!(stmts, :($logscale::$T = -$lc))
     end
     # Row j: L[j,1] = z[1,j], L[j,i] = z[i,j]*d[i-1,j], L[j,j] = d[j-1,j],
-    # with the running product d[i,j] = d[i-1,j]*√(1-z[i,j]²) from 1.0.
+    # with d[i,j] = exp(sum(-logcosh(u[ip,j]) for ip in 1:i)).
     for j in 2:K
-        d = 1.0
+        logd = 0.0
         for i in 1:(j - 1)
             z = _rzb_name(L, i, j)
-            push!(stmts, :($(_rl_name(L, j, i))::$T = $(i == 1 ? z : mul(z, d))))
-            next = i == j - 1 ? _rl_name(L, j, j) : _rd_name(L, i, j)
-            push!(stmts, :($next::$T = $(mul(d, comp(z)))))
-            d = next
+            push!(stmts, :($(_rl_name(L, j, i))::$T = $(mul(z, call(:exp, logd)))))
+            next = _rlgd_name(L, i, j)
+            push!(stmts, :($next::$T = $(add(logd, _rls_name(L, i, j)))))
+            logd = next
         end
+        push!(stmts, :($(_rl_name(L, j, j))::$T = $(call(:exp, logd))))
     end
     return stmts
 end
 
-# The vine's log-Jacobian over the `_ppl_rzb_` partials of factor `L`
+# The vine's log-Jacobian over the `_ppl_rls_` log scales of factor `L`
 # (`nothing` at K=1); `stacked=true` sums each partial's S-vector.
 function _lkj_vine_logjac(L::Symbol, K::Int; stacked::Bool = false,
         pointwise::Bool = false)
     K == 1 && return nothing
     terms = Any[]
     for j in 2:K, i in 1:(j - 1)
-        z = _rzb_name(L, i, j)
-        w = (j - i + 1) / 2
-        push!(terms, stacked && pointwise ? :($w .* log.(1 .- $z .^ 2)) :
-            stacked ? :($w * sum(log.(1 .- $z .^ 2))) :
-            :($w * log(1 - $z^2)))
+        ls = _rls_name(L, i, j)
+        w = j - i + 1
+        push!(terms, stacked && pointwise ? :($w .* $ls) :
+            stacked ? :($w * sum($ls)) : :($w * $ls))
     end
     return foldl((a, b) -> stacked && pointwise ? :($a .+ $b) : :($a + $b), terms)
 end

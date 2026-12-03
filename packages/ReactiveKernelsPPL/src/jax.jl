@@ -996,38 +996,34 @@ def _rk_ordered_constrain(u, lo, hi):
     v = u[lo - 1:hi]
     return jnp.cumsum(jnp.concatenate([v[:1], jnp.exp(v[1:])]))
 """
-# Entry (i, j) of the factor is partial j of row i times the product of that
-# row's earlier scales sqrt(1 - z^2), and the diagonal entry is the product of
-# all of them: an exclusive cumulative product along each row of the partials'
-# grid, where an entry on or above the diagonal is 0 with scale 1. One
-# `jnp.cumprod` behind a column of ones computes every row at once, so the
-# value and its gradient compile without a loop. (A `lax.scan` over the columns
-# compiled to four host-driven `while` loops per batched gradient call.) The
-# triangular coordinates come from the shape, so the reverse sweep scatters
-# into z once, outside any round.
+# Row remainders are sums of log(sech(u)). Exponentiate only when building
+# factor entries, keeping the prior and Jacobian in log space even when a
+# representable coordinate's factor diagonal underflows. The triangular
+# coordinates come from the shape; one cumulative sum handles every row.
 const _JAX_LKJ_ROWS = """
-def _ppl_lkj_rows(z, K):
+def _ppl_lkj_rows(u, K):
     row, col = np.tril_indices(K, -1)
-    grid = jnp.zeros((K, K - 1), dtype=z.dtype).at[row, col].set(z)
-    products = jnp.cumprod(jnp.concatenate([jnp.ones((K, 1), dtype=z.dtype),
-                                            jnp.sqrt(1 - grid ** 2)], axis=1), axis=1)
-    return products[:, -1], jnp.pad(products[:, :-1] * grid, ((0, 0), (0, 1)))
+    grid = jnp.zeros((K, K - 1), dtype=u.dtype).at[row, col].set(u)
+    remainders = jnp.cumsum(jnp.concatenate([jnp.zeros((K, 1), dtype=u.dtype),
+                                             -_rk_logcosh(grid)], axis=1), axis=1)
+    return remainders[:, -1], jnp.pad(jnp.exp(remainders[:, :-1]) * jnp.tanh(grid), ((0, 0), (0, 1)))
 """
 
 function ReactiveKernels._jax_function_call(ctx::ReactiveKernels._JaxContext,
-        f::Union{typeof(_ppl_lkj_lower),typeof(_ppl_lkj_upper),typeof(_ppl_lkj_diagonal)},
+        f::Union{typeof(_ppl_lkj_lower),typeof(_ppl_lkj_upper),typeof(_ppl_lkj_logdiagonal)},
         args::Vector{ReactiveKernels._PyVal})
     K = args[end - 1]
     (ctx.host !== nothing || !K.static) &&
         return ReactiveKernels._jax_traceable_or_lowered(ctx, f, args)
+    ReactiveKernels._jax_helper!(ctx, "_rk_logcosh", ReactiveKernels._JAX_PRELUDE["_rk_logcosh"])
     rows = ReactiveKernels._jax_helper!(ctx, "_ppl_lkj_rows", _JAX_LKJ_ROWS)
-    if f === _ppl_lkj_diagonal
+    if f === _ppl_lkj_logdiagonal
         expr = rows * "(" * args[1].code * ", " * K.code * ")[0]"
         return ReactiveKernels._PyVal(expr, Vector{Float64})
     end
     name = string(nameof(f))
     body = "def " * name * "(z, diagonal, K, P):\n" *
-           "    lower = " * rows * "(z, K)[1] + jnp.diag(jnp.asarray(diagonal).at[0].set(1.0))\n" *
+           "    lower = " * rows * "(z, K)[1] + jnp.diag(jnp.exp(jnp.asarray(diagonal)).at[0].set(1.0))\n" *
            "    return " * (f === _ppl_lkj_upper ? "lower.T" : "lower")
     helper = ReactiveKernels._jax_helper!(ctx, name, body)
     ReactiveKernels._PyVal(helper * "(" * ReactiveKernels._jax_args(args) * ")", Matrix{Float64})
@@ -1048,18 +1044,19 @@ end
 function ReactiveKernels._jax_function_call(ctx::ReactiveKernels._JaxContext,
         f::typeof(_ppl_lkj_logjac), args::Vector{ReactiveKernels._PyVal})
     ctx.host !== nothing && return ReactiveKernels._jax_traceable_or_lowered(ctx, f, args)
-    z, weights = (ReactiveKernels._py_atom(v.code) for v in args)
-    ReactiveKernels._PyVal("jnp.sum(" * weights * " * jnp.log(1 - " * z * " ** 2))", Float64)
+    u, weights = (ReactiveKernels._py_atom(v.code) for v in args)
+    lc = ReactiveKernels._jax_helper!(ctx, "_rk_logcosh", ReactiveKernels._JAX_PRELUDE["_rk_logcosh"])
+    ReactiveKernels._PyVal("jnp.sum(-2 * " * weights * " * " * lc * "(" * u * "))", Float64)
 end
 
 function ReactiveKernels._jax_function_call(ctx::ReactiveKernels._JaxContext,
-        f::typeof(_ppl_lkj_diagonal_logprior), args::Vector{ReactiveKernels._PyVal})
+        f::typeof(_ppl_lkj_logdiagonal_logprior), args::Vector{ReactiveKernels._PyVal})
     diagonal, K, eta = args
     (ctx.host !== nothing || !K.static) &&
         return ReactiveKernels._jax_traceable_or_lowered(ctx, f, args)
     terms = "(" * K.code * " - jnp.arange(2, " * K.code * " + 1) + 2 * " *
-            ReactiveKernels._py_atom(eta.code) * " - 2) * jnp.log(" *
-            ReactiveKernels._py_atom(diagonal.code) * "[1:" * K.code * "])"
+            ReactiveKernels._py_atom(eta.code) * " - 2) * " *
+            ReactiveKernels._py_atom(diagonal.code) * "[1:" * K.code * "]"
     ReactiveKernels._PyVal("jnp.sum(" * terms * ")", Float64)
 end
 

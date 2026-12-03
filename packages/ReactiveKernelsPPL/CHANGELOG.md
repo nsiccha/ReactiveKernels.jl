@@ -16,6 +16,18 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.1.330
+
+LKJ Cholesky transforms retain row scales in log space from the unconstrained
+coordinates. The prior and Jacobian remain accurate when `tanh(u)` rounds to
+±1, including for stacks and plate cells, and ordinary Enzyme derivatives
+remain finite in those tails. Supported JAX factor emission uses the same
+stable formulas. Factor entries use the same log scales. LKJ declarations
+over `levels(...)` again reach their stack lowering
+instead of the joint-cell rejection. Requires LogExpFunctions 0.3.6 or the
+already supported 1.x versions for `logcosh` (introduced in 0.3.6), and
+ReactiveKernels 0.1.513 to retain non-allocating factor storage.
+
 ## 0.1.329
 
 Public per-cell values remain graph boundaries when preparing a HAVE/WANT

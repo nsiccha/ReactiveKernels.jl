@@ -168,16 +168,15 @@ function _cv_data_width_reference(built, bound, u)
     return prior + likelihood + logjac(built.layout, u)
 end
 
-# Exercise the emitted prior's live guard with an invalid inactive logarithm.
+# Exercise the observed prior's live guard with an invalid inactive logarithm.
 # The factor construction is tested separately; these ports let the prior see
 # entries outside the factor's valid support to check the selected value and
 # ordinary gradient. Discarded pure intermediates are executable diagnostics.
 function _cv_lkj_diagonal_guard(K)
-    terms = ReactiveKernelsPPL._lkj_array_diagonal_terms(:L, K, :eta;
-        diagonal = :diagonal)
+    terms = ReactiveKernelsPPL._lkj_array_logdiagonal_terms(:L, K, :eta)
     def = :(_cv_guard(unconstrained::Vector{Float64}) = begin
         eta::Float64 = sum(unconstrained[1:1])
-        diagonal::Vector{Float64} = unconstrained[2:$(K + 1)]
+        L::Matrix{Float64} = reshape(unconstrained[2:$(K * K + 1)], $K, $K)
         value::Float64 = $terms
         return value
     end)
@@ -218,7 +217,8 @@ end
 
 @testset "Varying values: retained LKJ prior guard is lazy" begin
     kernel = _cv_lkj_diagonal_guard(4)
-    invalid = [-1.0, 1.0, -0.2, -0.3, -0.4]
+    invalid = [-1.0; vec([1.0 0.0 0.0 0.0; 0.0 -0.2 0.0 0.0;
+        0.0 0.0 -0.3 0.0; 0.0 0.0 0.0 -0.4])]
     ad = prepare_ad(kernel, _GEN_BACKEND, invalid; active = :unconstrained)
     for eta in (-1.0, 0.0, Inf, NaN)
         u = copy(invalid)

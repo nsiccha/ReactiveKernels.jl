@@ -242,6 +242,7 @@ const _PPL_TEST_FILES = (
     "test_sampled_value_indexing.jl",
     "test_computed_gather_indices.jl",
     "test_lkj_values.jl",
+    "test_lkj_tails.jl",
     "test_covariance_values.jl",
     "test_grouping_values.jl",
 

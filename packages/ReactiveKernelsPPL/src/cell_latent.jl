@@ -834,6 +834,14 @@ function _expand_cell_joint_latents(st, taken, data::Set{Symbol}, mod::Module,
         found = _is_cell_joint_candidate(c, ivar, data) ?
             _cell_joint_geometry(c.args[3], mod, cellnames) : nothing
         found === nothing && (push!(cells, c); continue)
+        # Shared LKJ draws over levels already have a stack lowering. Keep
+        # that declaration for _desugar_levels_cell instead of treating it
+        # as a ragged joint cell latent.
+        if _is_lkj_cholesky_call(c.args[3]) &&
+                Meta.isexpr(domain, :call) && domain.args[1] === :levels
+            push!(cells, c)
+            continue
+        end
         call, g = deepcopy(found[1]), found[2]
         name = c.args[2].args[1]
         Meta.isexpr(domain, :call) && domain.args[1] === :levels && _sfail("cell " *
@@ -910,12 +918,20 @@ function _expand_cell_joint_latents(st, taken, data::Set{Symbol}, mod::Module,
             push!(cells, Expr(:(=), c.args[2], endpoint(:_ppl_cell_joint_constrain, :constrain)))
         end
         density_graph = _external_graph_density((;rhs=call))
+        density_value = c.args[2]
+        if _call_head_value(call.args[1]) === _CellLKJ
+            # The built-in LKJ latent keeps its prior in coordinate space;
+            # a rounded factor cannot retain arbitrarily small log diagonals.
+            density_graph = (endpoint=ref(:_cell_lkj_coordinate_density),
+                constructor=nothing, first_argument=1, graph=_cell_lkj_coordinate_density)
+            density_value = block
+        end
         if density_graph === nothing
             push!(cells, Expr(:(=), Expr(:ref, Symbol(prior, :_cells), ivar),
                 Expr(:call, ref(:sampling_logdensity), deepcopy(call), c.args[2])))
         else
             density = _external_graph_density_call(density_graph,
-                Any[c.args[2], positional[density_graph.first_argument:end]...], keywords)
+                Any[density_value, positional[density_graph.first_argument:end]...], keywords)
             density[end] = Expr(:(=), Expr(:ref, Symbol(prior, :_cells), ivar), density[end])
             append!(cells, density)
         end

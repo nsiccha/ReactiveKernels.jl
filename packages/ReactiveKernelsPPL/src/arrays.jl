@@ -2167,22 +2167,22 @@ function _lkj_stack_transform_statements(e::LayoutEntry)
     L = e.name
     K, P, S = e.axes === nothing ?
         (e.dims[1], e.dims[1] * (e.dims[1] - 1) ÷ 2, e.dims[3]) : e.axes
-    raw, z = _lkj_array_raw(L), _lkj_array_partials(L)
-    diagonal, lj = _lkj_array_diagonal(L), _lkj_array_logjac(L)
+    raw, z = _lkj_array_raw(L), _lkj_array_coordinates(L)
+    diagonal, lj = _lkj_array_logdiagonal(L), _lkj_array_logjac(L)
     weights = Symbol(:_ppl_lkj_weights_, L)
     factor = GlobalRef(@__MODULE__, _is_upper_lkj(e.transform) ?
         :_ppl_lkj_upper : :_ppl_lkj_lower)
     windows, cells = Symbol(:_ppl_lkj_windows_, L), _lkj_stack_cells(L)
     at, packed, width, count = (_dovar(i) for i in 1:4)
     cell = _plate_closure(Any[windows, :(Ref($raw)), :(Ref($K)), :(Ref($P))],
-        Expr[:(z = tanh.($packed[$at])),
-            :(diagonal = $(GlobalRef(@__MODULE__, :_ppl_lkj_diagonal))(z, $width, $count)),
+        Expr[:(z = $packed[$at]),
+            :(diagonal = $(GlobalRef(@__MODULE__, :_ppl_lkj_logdiagonal))(z, $width, $count)),
             :($factor(z, diagonal, $width, $count))])
     return Expr[
         :($raw::AbstractVector{Float64} = $(_entry_view(e))),
-        :($z::Matrix{Float64} = reshape(tanh.($raw), $P, $S)),
+        :($z::AbstractMatrix{Float64} = reshape($raw, $P, $S)),
         :($diagonal::Matrix{Float64} =
-            $(GlobalRef(@__MODULE__, :_ppl_lkj_stack_diagonal))($z, $K, $P, $S)),
+            $(GlobalRef(@__MODULE__, :_ppl_lkj_stack_logdiagonal))($z, $K, $P, $S)),
         :($windows = [collect(((s - 1) * $P + 1):(s * $P)) for s in 1:$S]),
         :($cells::Vector{Matrix{Float64}} = $cell),
         :($L::Array{Float64,3} = Base.stack($cells)),
@@ -2191,35 +2191,35 @@ function _lkj_stack_transform_statements(e::LayoutEntry)
     ]
 end
 
-@traceable function _ppl_lkj_stack_diagonal(z, K, P, S)
-    out = ones(Float64, K, S)
+@traceable function _ppl_lkj_stack_logdiagonal(u, K, P, S)
+    out = zeros(Float64, K, S)
     for s in 1:S
-        i, j, d = 1, 2, 1.0
+        i, j, logd = 1, 2, 0.0
         for p in 1:P
-            d *= sqrt(1 - z[p, s]^2)
+            logd -= LogExpFunctions.logcosh(u[p, s])
             if i + 1 < j
                 i += 1
             else
-                out[j, s] = d
-                i, j, d = 1, j + 1, 1.0
+                out[j, s] = logd
+                i, j, logd = 1, j + 1, 0.0
             end
         end
     end
     out
 end
 
-@traceable function _ppl_lkj_stack_jacobian_pointwise(z, weights)
-    out = zeros(Float64, size(z, 2))
-    for s in axes(z, 2)
+@traceable function _ppl_lkj_stack_jacobian_pointwise(u, weights)
+    out = zeros(Float64, size(u, 2))
+    for s in axes(u, 2)
         for p in eachindex(weights)
-            out[s] += weights[p] * log(1 - z[p, s]^2)
+            out[s] += (-2 * weights[p]) * LogExpFunctions.logcosh(u[p, s])
         end
     end
     out
 end
 
-@traceable _ppl_lkj_stack_logjac(z, weights) =
-    sum(_ppl_lkj_stack_jacobian_pointwise(z, weights))
+@traceable _ppl_lkj_stack_logjac(u, weights) =
+    sum(_ppl_lkj_stack_jacobian_pointwise(u, weights))
 
 @traceable function _ppl_lkj_stack_diagonal_values(L, K, S)
     out = Matrix{eltype(L)}(undef, K, S)
@@ -2231,14 +2231,30 @@ end
     out
 end
 
-@traceable function _ppl_lkj_stack_pointwise(diagonal, K, eta, normalizer, S)
-    out = Vector{Float64}(undef, S)
-    for s in 1:S
-        out[s] = _ppl_lkj_diagonal_density(view(diagonal, :, s), K, eta, normalizer)
+for (name, density) in ((:_ppl_lkj_stack_pointwise, :_ppl_lkj_diagonal_density),
+        (:_ppl_lkj_stack_logpointwise, :_ppl_lkj_logdiagonal_density))
+    @eval @traceable function $name(diagonal, K, eta, normalizer, S)
+        out = Vector{Float64}(undef, S)
+        for s in 1:S
+            out[s] = $density(view(diagonal, :, s), K, eta, normalizer)
+        end
+        out
     end
-    out
 end
 
+@traceable function _ppl_lkj_logdiagonal_density(diagonal, K, eta, normalizer)
+    total = normalizer
+    if isfinite(eta) && eta > 0
+        for i in 2:K
+            ld = diagonal[i]
+            total += (K - i) * ld + (2 * eta - 2) * ld
+        end
+    end
+    total
+end
+
+# Observed factors have no unconstrained coordinates. Keep their logarithms
+# inside the eta guard, including factors outside the selected law's support.
 @traceable function _ppl_lkj_diagonal_density(diagonal, K, eta, normalizer)
     total = normalizer
     if isfinite(eta) && eta > 0
@@ -2283,52 +2299,52 @@ end
 # One triangular transform graph for every declared factor. Preparation fixes
 # K and the packed slice; neither a literal nor a data-derived K replicates
 # the body. The partials follow Stan's column-block order. Column block j
-# carries the running product of √(1 - z²) over its j - 1 partials, starting
-# at 1: entry i is its partial times the product so far, and the diagonal is
-# the final product. This is the left-associated order of the host
+# carries the sum of -logcosh(u) over its j - 1 coordinates, starting at
+# zero: entry i is tanh(u[i]) times the exponential of the sum so far,
+# and the diagonal is the exponential of the final sum. This is the order of the host
 # `lkj_chol_constrain`, so the two agree bit for bit. Each pass is one loop
 # over the K(K-1)/2 packed partials, carrying the entry's position (i, j);
 # the last partial of a column moves it to the next column. No iteration is
 # spent on a masked-out entry. The trip count is fixed at preparation, so a
 # compiled reverse pass keeps a statically sized tape, which a column loop
 # with an inner `1:(j - 1)` range does not.
-_lkj_array_partials(L::Symbol) = Symbol(:_ppl_lkj_partials_, L)
+_lkj_array_coordinates(L::Symbol) = Symbol(:_ppl_lkj_coordinates_, L)
 _lkj_array_raw(L::Symbol) = Symbol(:_ppl_lkj_raw_, L)
 _lkj_array_logjac(L::Symbol) = Symbol(:_ppl_lkj_logjac_, L)
-_lkj_array_diagonal(L::Symbol) = Symbol(:_ppl_lkj_diagonal_, L)
+_lkj_array_logdiagonal(L::Symbol) = Symbol(:_ppl_lkj_logdiagonal_, L)
 
 for (name, row, col) in ((:_ppl_lkj_lower, :j, :i), (:_ppl_lkj_upper, :i, :j))
-    @eval @traceable function $name(z, diagonal, K, P)
+    @eval @traceable function $name(u, logdiagonal, K, P)
         out = zeros(Float64, K, K)
         out[1, 1] = 1.0
-        i, j, w = 1, 2, 1.0
+        i, j, logw = 1, 2, 0.0
         for p in 1:P
-            out[$row, $col] = z[p] * w
-            w = w * sqrt(1 - z[p]^2)
+            out[$row, $col] = tanh(u[p]) * exp(logw)
+            logw = logw - LogExpFunctions.logcosh(u[p])
             if i + 1 < j
                 i = i + 1
             else
-                out[j, j] = diagonal[j]
-                i, j, w = 1, j + 1, 1.0
+                out[j, j] = exp(logdiagonal[j])
+                i, j, logw = 1, j + 1, 0.0
             end
         end
         out
     end
 end
 
-# The factor's diagonal by the same running product, entry j the final
-# product of column block j. Its own helper, like the factor, so a
+# The factor's log diagonal by the same running sum, entry j the final
+# sum of column block j. Its own helper, like the factor, so a
 # non-allocating preparation keeps one buffer for it across calls.
-@traceable function _ppl_lkj_diagonal(z, K, P)
-    out = ones(Float64, K)
-    i, j, d = 1, 2, 1.0
+@traceable function _ppl_lkj_logdiagonal(u, K, P)
+    out = zeros(Float64, K)
+    i, j, logd = 1, 2, 0.0
     for p in 1:P
-        d = d * sqrt(1 - z[p]^2)
+        logd = logd - LogExpFunctions.logcosh(u[p])
         if i + 1 < j
             i = i + 1
         else
-            out[j] = d
-            i, j, d = 1, j + 1, 1.0
+            out[j] = logd
+            i, j, logd = 1, j + 1, 0.0
         end
     end
     out
@@ -2348,10 +2364,10 @@ end
     weights
 end
 
-@traceable function _ppl_lkj_logjac(z, weights)
+@traceable function _ppl_lkj_logjac(u, weights)
     total = 0.0
-    for p in eachindex(z)
-        total += weights[p] * log(1 - z[p]^2)
+    for p in eachindex(u)
+        total += (-2 * weights[p]) * LogExpFunctions.logcosh(u[p])
     end
     total
 end
@@ -2363,31 +2379,31 @@ end
 # of every later block.
 _ppl_lkj_row_base(j) = (j - 1) * (j - 2) ÷ 2
 
-function _ppl_lkj_lower_rows(rows, z, diagonal, K, P)
+function _ppl_lkj_lower_rows(rows, u, logdiagonal, K, P)
     out = zeros(Float64, length(rows), K)
     for (k, r) in enumerate(rows)
         base = _ppl_lkj_row_base(r)
-        w = 1.0
+        logw = 0.0
         for i in 1:(r - 1)
-            out[k, i] = z[base + i] * w
-            w = w * sqrt(1 - z[base + i]^2)
+            out[k, i] = tanh(u[base + i]) * exp(logw)
+            logw = logw - LogExpFunctions.logcosh(u[base + i])
         end
-        out[k, r] = r == 1 ? 1.0 : diagonal[r]
+        out[k, r] = r == 1 ? 1.0 : exp(logdiagonal[r])
     end
     out
 end
 
-function _ppl_lkj_upper_rows(rows, z, diagonal, K, P)
+function _ppl_lkj_upper_rows(rows, u, logdiagonal, K, P)
     out = zeros(Float64, length(rows), K)
     for (k, r) in enumerate(rows)
-        out[k, r] = r == 1 ? 1.0 : diagonal[r]
+        out[k, r] = r == 1 ? 1.0 : exp(logdiagonal[r])
         for j in (r + 1):K
             base = _ppl_lkj_row_base(j)
-            w = 1.0
+            logw = 0.0
             for i in 1:(r - 1)
-                w = w * sqrt(1 - z[base + i]^2)
+                logw = logw - LogExpFunctions.logcosh(u[base + i])
             end
-            out[k, j] = z[base + r] * w
+            out[k, j] = tanh(u[base + r]) * exp(logw)
         end
     end
     out
@@ -2404,8 +2420,8 @@ function _lkj_array_transform_statements(e::LayoutEntry)
     # (`_lkj_axes_reads!`); a literal one spells both.
     K, P = e.axes === nothing ? (e.dims[1], e.dims[1] * (e.dims[1] - 1) ÷ 2) :
         (e.axes[1], e.axes[2])
-    z, lj = _lkj_array_partials(L), _lkj_array_logjac(L)
-    diagonal = _lkj_array_diagonal(L)
+    z, lj = _lkj_array_coordinates(L), _lkj_array_logjac(L)
+    diagonal = _lkj_array_logdiagonal(L)
     raw = _lkj_array_raw(L)
     weights = Symbol(:_ppl_lkj_weights_, L)
     return Expr[
@@ -2414,12 +2430,12 @@ function _lkj_array_transform_statements(e::LayoutEntry)
         # partition reading the packed vector would count the whole vector as
         # read (RK `partition_footprint`).
         :($raw::AbstractVector{Float64} = $(_entry_view(e))),
-        :($z::Vector{Float64} = tanh.($raw)),
+        :($z::AbstractVector{Float64} = $raw),
         # The diagonal is part of constructing the factor. Publish it as a
         # graph value so a guarded prior need not share the whole matrix with
         # response products. Each diagonal entry is still computed once.
         :($diagonal::Vector{Float64} =
-            $(GlobalRef(@__MODULE__, :_ppl_lkj_diagonal))($z, $K, $P)),
+            $(GlobalRef(@__MODULE__, :_ppl_lkj_logdiagonal))($z, $K, $P)),
         :($L::Matrix{Float64} = $(GlobalRef(@__MODULE__,
             _is_upper_lkj(e.transform) ? :_ppl_lkj_upper : :_ppl_lkj_lower))($z, $diagonal, $K, $P)),
         :($weights::Vector{Float64} = $(GlobalRef(@__MODULE__, :_ppl_lkj_weights))($K, $P)),
@@ -2433,7 +2449,7 @@ function _lkj_array_prior_terms(L::Symbol, K::Int, eta::Float64;
         diagonal::Union{Nothing,Symbol} = nothing)
     c = lkj_logconst(K, eta)
     entry = diagonal === nothing ? :($L[i, i]) : :($diagonal[i])
-    term = _lkj_prior_diagonal(:(log($entry)), K, :i, eta)
+    term = _lkj_prior_diagonal(diagonal === nothing ? :(log($entry)) : entry, K, :i, eta)
     return :(let
         total = $c
         for i in 2:$K
@@ -2447,19 +2463,17 @@ end
 # factor's diagonal. Preparation evaluates it once when eta is bound or
 # constant; live shapes retain their own loop and ordinary generated
 # derivatives. `K` is a literal or the name of a data read; a literal folds.
-function _lkj_normalizer_loop(K::Union{Int,Symbol}, eta)
-    lgamma = GlobalRef(DistributionKernelSources, :loggamma)
-    Km1 = _read_add(K, -1)
-    half = K isa Int ? 0.5 * (K - 1) : :(0.5 * $Km1)
-    return :(let
-        total = $Km1 * $lgamma($eta + $half)
-        for k in 1:$Km1
-            total = total - 0.5 * k * $(log(pi)) -
-                $lgamma($eta + 0.5 * ($Km1 - k))
-        end
-        total
-    end)
+@traceable function _ppl_lkj_normalizer(K, eta)
+    total = (K - 1) * DistributionKernelSources.loggamma(eta + 0.5 * (K - 1))
+    for k in 1:(K - 1)
+        total = total - 0.5 * k * log(pi) -
+            DistributionKernelSources.loggamma(eta + 0.5 * (K - 1 - k))
+    end
+    total
 end
+
+_lkj_normalizer_loop(K::Union{Int,Symbol}, eta) =
+    :($(GlobalRef(@__MODULE__, :_ppl_lkj_normalizer))($K, $eta))
 
 function _lkj_array_normalizer_terms(K::Union{Int,Symbol}, eta::Symbol)
     return :(if isfinite($eta) && $eta > 0
@@ -2474,10 +2488,10 @@ end
 # at `eta == 1`), and the diagonal keeps the literal prior's terms.
 _lkj_array_normalizer_terms(K::Symbol, eta::Float64) = _lkj_normalizer_loop(K, eta)
 
-function _lkj_array_diagonal_terms(L::Symbol, K::Symbol, eta::Float64;
+function _lkj_array_logdiagonal_terms(L::Symbol, K::Symbol, eta::Float64;
         intrinsic_pair::Bool = false, diagonal::Union{Nothing,Symbol} = nothing)
     entry = diagonal === nothing ? :($L[i, i]) : :($diagonal[i])
-    term = _lkj_prior_diagonal(:(log($entry)), K, :i, eta)
+    term = _lkj_prior_diagonal(diagonal === nothing ? :(log($entry)) : entry, K, :i, eta)
     return :(let
         total = 0.0
         for i in 2:$K
@@ -2487,15 +2501,15 @@ function _lkj_array_diagonal_terms(L::Symbol, K::Symbol, eta::Float64;
     end)
 end
 
-@traceable function _ppl_lkj_diagonal_logprior(diagonal, K, eta)
+@traceable function _ppl_lkj_logdiagonal_logprior(diagonal, K, eta)
     total = 0.0
     for i in 2:K
-        total += (K - i + 2 * eta - 2) * log(diagonal[i])
+        total += (K - i + 2 * eta - 2) * diagonal[i]
     end
     total
 end
 
-function _lkj_array_diagonal_terms(L::Symbol, K::Union{Int,Symbol}, eta::Symbol;
+function _lkj_array_logdiagonal_terms(L::Symbol, K::Union{Int,Symbol}, eta::Symbol;
         intrinsic_pair::Bool = false, diagonal::Union{Nothing,Symbol} = nothing)
     entry = diagonal === nothing ? :($L[i, i]) : :($diagonal[i])
     # A declared literal 2 × 2 factor has one diagonal contribution. Its
@@ -2504,15 +2518,16 @@ function _lkj_array_diagonal_terms(L::Symbol, K::Union{Int,Symbol}, eta::Symbol;
     # still uses the retained diagonal loop below.
     if intrinsic_pair
         pair_entry = diagonal === nothing ? :($L[2, 2]) : :($diagonal[2])
+        pair_log = diagonal === nothing ? :(log($pair_entry)) : pair_entry
         return :(if isfinite($eta) && $eta > 0
-            (2 * $eta - 2) * log($pair_entry)
+            (2 * $eta - 2) * $pair_log
         else
             0.0
         end)
     end
     if diagonal !== nothing
         return :(if isfinite($eta) && $eta > 0
-            $(GlobalRef(@__MODULE__, :_ppl_lkj_diagonal_logprior))($diagonal, $K, $eta)
+            $(GlobalRef(@__MODULE__, :_ppl_lkj_logdiagonal_logprior))($diagonal, $K, $eta)
         else
             0.0
         end)
@@ -2765,13 +2780,13 @@ function _array_prior_stmts!(stmts::Vector{Expr}, terms::Vector{Any},
         end
         if p.family === :lkj_cholesky
             factor_diagonal = p.name in plan.conditioned ? nothing :
-                _lkj_array_diagonal(p.name)
+                _lkj_array_logdiagonal(p.name)
             eta = p.args.arg1
             K = _lkj_prior_dim!(stmts, layout, context, p, dims[1])
             if eta isa Symbol || !(K isa Int)
                 normalizer, diagonal = Symbol(node, :_normalizer), Symbol(node, :_diagonal)
                 push!(stmts, :($normalizer::Float64 = $(_lkj_array_normalizer_terms(K, eta))),
-                    :($diagonal::Float64 = $(_lkj_array_diagonal_terms(p.name, K, eta;
+                    :($diagonal::Float64 = $(_lkj_array_logdiagonal_terms(p.name, K, eta;
                         intrinsic_pair = p.dims == Any[2, 2], diagonal = factor_diagonal))),
                     :($node::Float64 = $normalizer + $diagonal))
             else
@@ -2789,7 +2804,7 @@ function _array_prior_stmts!(stmts::Vector{Expr}, terms::Vector{Any},
             K = _lkj_prior_dim!(stmts, layout, context, p, dims[1])
             S = _named_read!(stmts, Symbol(:_ppl_stack_count_, p.name),
                 _array_dim_read(context, _read_tests(context), p.dims[3], dims[3]))
-            diagonal = _lkj_array_diagonal(p.name)
+            diagonal = _lkj_array_logdiagonal(p.name)
             if p.name in plan.conditioned
                 push!(stmts, :($diagonal = $(GlobalRef(@__MODULE__,
                     :_ppl_lkj_stack_diagonal_values))($(p.name), $K, $S)))
@@ -2798,9 +2813,10 @@ function _array_prior_stmts!(stmts::Vector{Expr}, terms::Vector{Any},
             constant = K isa Int && eta isa Float64 ? lkj_logconst(K, eta) :
                 _lkj_array_normalizer_terms(K, eta)
             value = Symbol(:_ppl_pointwise_, p.name)
+            density = GlobalRef(@__MODULE__, p.name in plan.conditioned ?
+                :_ppl_lkj_stack_pointwise : :_ppl_lkj_stack_logpointwise)
             push!(stmts, :($normalizer::Float64 = $constant),
-                :($value = $(GlobalRef(@__MODULE__, :_ppl_lkj_stack_pointwise))(
-                    $diagonal, $K, $eta, $normalizer, $S)),
+                :($value = $density($diagonal, $K, $eta, $normalizer, $S)),
                 :($node::Float64 = sum($value)))
             push!(terms, node)
             # A stack is a broadcast of factor draws, one density per slice.
