@@ -16,6 +16,14 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.502
+
+`prepare_ad(...; type_stability = :error)` keeps captured prepared children’s
+planning metadata out of the numerical operand boundary, avoiding spurious
+`Vector{Value}` findings in ordinary and nonallocating calls. The children’s
+numerical captures, including scalar-only captures, remain runtime operands;
+lazy endpoint branches keep their evaluation and derivative behavior.
+
 ## 0.1.501
 
 `jax_source` folds `sum` and `prod` of a fixed-length tuple, with or without a

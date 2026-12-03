@@ -9689,7 +9689,7 @@ Base.@nospecializeinfer function _externalize_bound_array_call(@nospecialize(f),
         value = getfield(constants, index)
         value === nothing && continue
         (_has_external_bound_array(value, min_elements) ||
-         externalize_scalars && value isa Number) && push!(found, index)
+         externalize_scalars && _has_external_bound_scalar(value)) && push!(found, index)
     end
     isempty(found) && return nothing, ()
     positions = Tuple(found)
@@ -9741,20 +9741,38 @@ _bound_operand_leaves(value) =
 _bound_value_leaf(value) = value isa Number ||
     (isbits(value) && !Base.issingletontype(typeof(value)))
 
-# A bound immutable struct whose fields hold arrays (a model's wrapper around
-# a data matrix, say) is a record: its array leaves leave the callable like a
-# named tuple's, and the body rebuilds it with `new` from the same field
-# values. Left in the operation table, the arrays are part of the callable,
-# whose readonly proof native Reverse cannot then always complete.
+# A bound immutable struct whose fields hold arrays or numbers (a model's
+# wrapper around a data matrix or a scale, say) is a record: its leaves leave
+# the callable like a named tuple's, and the body rebuilds it with `new` from
+# the same field values. Left in the operation table, the arrays are part of
+# the callable, whose readonly proof native Reverse cannot then always complete.
 _bound_record(value) = _bound_record_type(typeof(value)) &&
-    _has_external_bound_array(_bound_record_fields(value), 0)
+    (_has_external_bound_array(_bound_record_fields(value), 0) ||
+     _has_external_bound_scalar(_bound_record_fields(value)))
 _bound_record_type(T::DataType) = isconcretetype(T) && isstructtype(T) &&
     !ismutabletype(T) && fieldcount(T) > 0 &&
     !(T <: Union{Tuple,NamedTuple,AbstractArray,Number,Function,Type,
                  Module,Symbol,AbstractString})
 _bound_record_type(T) = false
+_bound_record_fieldnames(value) = fieldnames(typeof(value))
 _bound_record_fields(value) =
-    ntuple(i -> getfield(value, i), Val(fieldcount(typeof(value))))
+    map(name -> getfield(value, name), _bound_record_fieldnames(value))
+
+# A prepared child executes only its body and operation tables. Its remaining
+# fields describe preparation; rebuilding them from hidden operands exposed
+# Plan.have/want as Vector{Value} reads in otherwise concrete AD programs.
+# Keep that metadata on the captured object, without making it an operand.
+_bound_record_fieldnames(::PreparedKernel) = (:f, :constants, :callables)
+_bound_record(::PreparedKernel) = true
+
+# Removing the child's metadata must not also hide numeric captures merely
+# because the execution fields have no arrays. Those numbers still cross the
+# AD boundary as runtime operands, including inside ordinary capture records.
+_has_external_bound_scalar(value::Number) = true
+_has_external_bound_scalar(value::Union{Tuple,NamedTuple}) =
+    any(_has_external_bound_scalar, value)
+_has_external_bound_scalar(value) = _bound_record_type(typeof(value)) &&
+    any(_has_external_bound_scalar, _bound_record_fields(value))
 
 function _bound_rebuild_expr(value::NamedTuple, ports, next::Ref{Int})
     fields = Any[_bound_rebuild_expr(v, ports, next) for v in value]
@@ -9767,7 +9785,9 @@ _bound_rebuild_expr(::AbstractArray, ports, next::Ref{Int}) =
 function _bound_rebuild_expr(value, ports, next::Ref{Int})
     _bound_value_leaf(value) && return ports[next[] += 1]
     _bound_record(value) || return QuoteNode(value)
-    fields = Any[_bound_rebuild_expr(v, ports, next) for v in _bound_record_fields(value)]
+    names = _bound_record_fieldnames(value)
+    fields = Any[name in names ? _bound_rebuild_expr(getfield(value, name), ports, next) :
+                 QuoteNode(getfield(value, name)) for name in fieldnames(typeof(value))]
     Expr(:new, typeof(value), fields...)
 end
 
@@ -9839,7 +9859,12 @@ _bound_value_shape(::AbstractArray) = :array
 function _bound_value_shape(value)
     _bound_value_leaf(value) && return :leaf
     _bound_record(value) || return (:literal, typeof(value), objectid(value))
-    (:record, typeof(value), map(_bound_value_shape, _bound_record_fields(value)))
+    names = _bound_record_fieldnames(value)
+    shapes = map(fieldnames(typeof(value))) do name
+        field = getfield(value, name)
+        name in names ? _bound_value_shape(field) : (:literal, typeof(field), objectid(field))
+    end
+    (:record, typeof(value), shapes)
 end
 
 _has_external_bound_array(value, min_elements) =
