@@ -2168,3 +2168,55 @@ end
         @test_throws KeyError (@kernel begin x::Int end)[:missing]
     end
 end
+
+module AuthoringEndpointMetadataFixture
+using ReactiveKernels, Test, Enzyme
+const CALLS = Ref(0)
+counted(x) = (CALLS[] += 1; x)
+@kernel costed(scale::Float64) = begin
+    evaluate(x::Float64)::Float64 = begin
+        @recipe (cost = 4, cse_key = :expensive_endpoint) value::Float64 = x + scale
+        @recipe (cost = 0.25, cse_key = :cheap_endpoint) value::Float64 = scale + x
+        value
+    end
+end
+@kernel keyed() = begin
+    evaluate(x::Float64)::Float64 = begin
+        @recipe (cse_key = :endpoint_identity) a::Float64 = identity(x)
+        @recipe (cse_key = :endpoint_identity) b::Float64 = identity(x)
+        a + b
+    end
+end
+@kernel effectful() = begin
+    evaluate(x::Float64)::Float64 = begin
+        @recipe (cost = 0.5, cse_key = :endpoint_counter, effectful = true) a::Float64 = counted(x)
+        @recipe (cost = 0.5, cse_key = :endpoint_counter, effectful = true) b::Float64 = counted(x)
+        a + b
+    end
+end
+@testset "endpoint recipe metadata survives lowering" begin
+    spec = costed.evaluate
+    graph = kernel_graph(spec)
+    @test only(r.cost for r in graph.recipes if r.cse_key === :expensive_endpoint) == 4
+    @test only(r.cost for r in graph.recipes if r.cse_key === :cheap_endpoint) == 0.25
+    @test any(r -> r.cse_key === :cheap_endpoint,plan(spec).recipes)
+    @test !any(r -> r.cse_key === :expensive_endpoint,plan(spec).recipes)
+    k = prepare(spec)
+    @test k(2.0,3.0) == 5.0
+    @test first(first(Enzyme.autodiff(Enzyme.Reverse, Enzyme.Const(k),
+        Enzyme.Active, Enzyme.Active(2.0), Enzyme.Const(3.0)))) == 1.0
+
+    for (endpoint,effects) in ((keyed.evaluate,false),(effectful.evaluate,true))
+        graph = kernel_graph(endpoint)
+        a,b = endpoint[:evaluate__a],endpoint[:evaluate__b]
+        @test (ReactiveKernels.canon_id(graph,a.id) == ReactiveKernels.canon_id(graph,b.id)) == !effects
+        recipes = filter(r -> r.cse_key === (effects ? :endpoint_counter : :endpoint_identity),graph.recipes)
+        @test !isempty(recipes)
+        @test all(r -> r.effectful == effects,recipes)
+        effects && @test all(r -> r.cost == 0.5,recipes)
+        CALLS[] = 0
+        @test prepare(endpoint)(3.0) == 6.0
+        @test CALLS[] == (effects ? 2 : 0)
+    end
+end
+end
