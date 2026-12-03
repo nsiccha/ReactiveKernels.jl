@@ -2240,7 +2240,7 @@ function _pr_vectorized_cell_scalars(stmts, st, linear)
         elseif s isa _PRCall && _pr_is_read(s, st)
             args = (s.args[2],)
         elseif s isa _PRCall && any(f -> f === s.f,
-                (+, -, *, /, ^, _native_mul, Base.CartesianIndex, abs, abs2, sin, cos, exp, log))
+                (+, -, *, /, ^, _native_mul, Base.CartesianIndex, identity, abs, abs2, sin, cos, exp, log))
             args = s.args
         else
             return nothing
@@ -2435,6 +2435,7 @@ function _pr_quotient_bounds!(q, stmts, st, external, invariant)
             s isa _PRAlias && return bound(s.rhs)
             s isa _PRCall || return unproved
             _pr_is_read(s, st) && return (1, 0, 0)
+            s.f === identity && length(s.args) == 1 && return bound(only(s.args))
             if s.f in (+, -) && length(s.args) in (1, 2)
                 parts = map(bound, s.args)
                 return (maximum(p -> p[1], parts), maximum(p -> p[2], parts),

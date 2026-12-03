@@ -34,8 +34,11 @@ end
 @testset "quotient values and seeded cotangents across the floating-point range" begin
     divop = GlobalRef(Base, :/)
     function quotient_sweep(op)
-        q = :($divop(v1, s))
-        ast = program([op === identity ? q : Expr(:call, GlobalRef(Base, nameof(op)), q)])
+        # Checked source boundaries may retain identity calls on both sides
+        # of arithmetic. They preserve the value and its exponent range.
+        numerator = op === identity ? :(Base.identity(v1)) : :v1
+        q = :($divop($numerator, s))
+        ast = program([Expr(:call, GlobalRef(Base, nameof(op)), q)])
         RK.compile(first(RK._pr_program_reverse(ast, [:x, :s], RK, Dict{Symbol,Any}())))
     end
 
