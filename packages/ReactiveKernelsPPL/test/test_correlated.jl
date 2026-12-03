@@ -732,8 +732,8 @@ function _corr_gradient_bytes(q, g, u)
     @allocated sampler_value_and_gradient!(q, g, u)
 end
 
-# The constrained LKJ factor and its diagonal are built from fresh `zeros` /
-# `ones` arrays by indexed stores (`_ppl_lkj_lower`, `_ppl_lkj_diagonal`). The
+# The constrained LKJ factor and its log diagonal are built from fresh `zeros`
+# arrays by indexed stores (`_ppl_lkj_lower`, `_ppl_lkj_logdiagonal`). The
 # default non-allocating sampler keeps one buffer for each, so its native
 # Reverse gradient over this model allocates nothing at any point, for any K.
 @testset "correlated sampler gradient reuses the LKJ factor's storage" begin

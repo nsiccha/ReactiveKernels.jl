@@ -18,8 +18,8 @@ end
 @kernel _cell_lkj_constrain(u, shape, K, eta, uplo) = begin
     width = shape[1]
     count = length(u)
-    z = tanh.(u)
-    diagonal = _ppl_lkj_diagonal(z, width, count)
+    z = u
+    diagonal = _ppl_lkj_logdiagonal(z, width, count)
     value = if uplo == 'U'
         _ppl_lkj_upper(z, diagonal, width, count)
     else
@@ -33,7 +33,7 @@ function _cell_lkj_unconstrain(value, shape, K, eta, uplo)
 end
 
 @kernel _cell_lkj_logjac(u, shape, K, eta, uplo) = begin
-    z = tanh.(u)
+    z = u
     weights = _ppl_lkj_weights(shape[1], length(u))
     return _ppl_lkj_logjac(z, weights)
 end
@@ -46,6 +46,23 @@ end
             0.0
         else
             DistributionKernelSources.lkj_corr_cholesky(Float64(eta)).logpdf(value)
+        end
+    else
+        -Inf
+    end
+    return lp
+end
+
+# The latent prior has the original coordinates available. Reading log(diag(L))
+# would discard their finite log scale once a factor entry underflows.
+@kernel _cell_lkj_coordinate_density(u, K, eta, uplo) = begin
+    lp = if isfinite(eta) && eta > 0
+        if K == 1
+            0.0
+        else
+            diagonal = _ppl_lkj_logdiagonal(u, K, length(u))
+            normalizer = _ppl_lkj_normalizer(K, Float64(eta))
+            normalizer + _ppl_lkj_logdiagonal_logprior(diagonal, K, Float64(eta))
         end
     else
         -Inf

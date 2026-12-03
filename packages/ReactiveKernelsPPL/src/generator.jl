@@ -5638,7 +5638,7 @@ end
 # preserved verbatim from the host `lkj_corr_cholesky_logpdf`: constant
 # literal first, then per-diagonal terms in row order — `(K-i)*log(L[i,i])`
 # at `eta == 1.0`, else `a*log + b*log` with emission-time coefficients).
-# Reads the named `_ppl_rl_` diagonal scalars — no matrix materializes, and
+# Reads the named `_ppl_rlgd_` log-diagonal scalars — no matrix materializes, and
 # the scalar-only form keeps the native Enzyme reverse pass on the same
 # straight-line shape as every other prior. K=1 is the `0.0` literal
 # (Stan's K=1 LKJ term is ±0.0 — no diagonal, zero constant).
@@ -5650,8 +5650,8 @@ function _lkj_prior_terms(L::Symbol, K::Int, eta::Float64;
     K == 1 && return pointwise ? :(zeros($nstack)) : :(0.0)
     c = lkj_logconst(K, eta)
     terms = Any[pointwise ? :(fill($c, $nstack)) : nstack === nothing ? c : nstack * c]
-    lg(i) = nstack === nothing ? :(log($(_rl_name(L, i, i)))) :
-        pointwise ? :(log.($(_rl_name(L, i, i)))) : :(sum(log.($(_rl_name(L, i, i)))))
+    lg(i) = nstack === nothing ? _rlgd_name(L, i - 1, i) :
+        pointwise ? _rlgd_name(L, i - 1, i) : :(sum($(_rlgd_name(L, i - 1, i))))
     for i in 2:K
         push!(terms, _lkj_prior_diagonal(lg(i), K, i, eta))
     end
@@ -5671,8 +5671,8 @@ function _lkj_prior_terms(L::Symbol, K::Int, eta::Symbol;
     end
     rhs = nstack === nothing ? constant : :($nstack * $constant)
     for i in 2:K
-        diagonal = _rl_name(L, i, i)
-        term = nstack === nothing ? :(log($diagonal)) : :(sum(log.($diagonal)))
+        diagonal = _rlgd_name(L, i - 1, i)
+        term = nstack === nothing ? diagonal : :(sum($diagonal))
         rhs = :($rhs + ($(K - i) + 2 * $eta - 2) * $term)
     end
     return :(if isfinite($eta) && $eta > 0

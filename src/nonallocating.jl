@@ -827,7 +827,9 @@ function _traced_update_expr(ex, mod, bindings, target,
         resolved = _update_callee(mod, first(ex.args), bindings)
         resolved === nothing && return nothing
         f, ref = resolved
-        f in _TRACED_UPDATE_CALLS || return nothing
+        # logcosh is scalar math too: retaining its stable library call must
+        # not prevent a traced update from reusing its owned destination.
+        f in _TRACED_UPDATE_CALLS || f === LogExpFunctions.logcosh || return nothing
         args = map(lower, ex.args[2:end])
         any(isnothing, args) && return nothing
         if _kernel_literal_power(first(ex.args), ex.args[2:end])

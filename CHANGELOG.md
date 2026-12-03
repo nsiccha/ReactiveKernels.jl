@@ -16,6 +16,13 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.511
+
+`prepare_nonallocating` retains owned destination buffers for traced indexed
+updates that call `LogExpFunctions.logcosh`. Stable LKJ row-scale loops can
+therefore reuse their factor and log-diagonal storage. Requires
+LogExpFunctions 0.3.6 or the already supported 1.x versions.
+
 ## 0.1.510
 
 `cpp_source` broadcasts supported scalar calls over scalars and vectors in kernels

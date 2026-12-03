@@ -55,7 +55,7 @@ function _record_jacobian!(sites, stmts, e::LayoutEntry, total;
         append!(stmts, _plate_sum_stmts(pw, Symbol(pw, :_sum),
             Any[Symbol(:_ppl_lkj_windows_, e.name), :(Ref($(_lkj_array_raw(e.name)))),
                 :(Ref($(Symbol(:_ppl_lkj_weights_, e.name))))],
-            :($(GlobalRef(@__MODULE__, :_ppl_lkj_logjac))(tanh.($raw[$at]), $weights))))
+            :($(GlobalRef(@__MODULE__, :_ppl_lkj_logjac))($raw[$at], $weights))))
         _record_density!(sites, stmts, :log_jacobian, site, total;
             pointwise = pw, count = e.dims[3], owner = e)
     elseif e.kind === :array && _is_slice_transform(e.transform)
@@ -117,11 +117,12 @@ function _density_lkj_stack_plate!(stmts, plan, p, K, S, eta, normalizer)
     diagonal = if p.name in plan.conditioned
         :(diag($value[:, :, $at]))
     else
-        :($(GlobalRef(@__MODULE__, :_ppl_lkj_diagonal))(
-            tanh.($value[$at]), $width, $width * ($width - 1) ÷ 2))
+        :($(GlobalRef(@__MODULE__, :_ppl_lkj_logdiagonal))(
+            $value[$at], $width, $width * ($width - 1) ÷ 2))
     end
-    cell = :($(GlobalRef(@__MODULE__, :_ppl_lkj_diagonal_density))(
-        $diagonal, $width, $concentration, $constant))
+    density = GlobalRef(@__MODULE__, p.name in plan.conditioned ?
+        :_ppl_lkj_diagonal_density : :_ppl_lkj_logdiagonal_density)
+    cell = :($density($diagonal, $width, $concentration, $constant))
     pw = Symbol(:_ppl_density_lkj_cells_, p.name)
     append!(stmts, _plate_sum_stmts(pw, Symbol(pw, :_sum), inputs, cell))
     pw
