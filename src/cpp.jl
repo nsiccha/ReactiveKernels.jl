@@ -165,6 +165,7 @@ function _cpp_subcontext(ctx; mod = ctx.source_module, captures = ctx.captures,
 end
 function _cpp_lambda(ctx, body; locals = nothing, mod = ctx.source_module,
                      captures = ctx.captures, arguments = Symbol[])
+    body = _kernel_native_broadcasts(body)
     child = _cpp_subcontext(ctx; locals, mod, captures)
     for name in arguments
         operand = child.locals[name]
@@ -427,6 +428,9 @@ function _cpp_expr(ctx, ex)
     ex isa Expr || return _cpp_literal(ctx, ex)
     if ex.head === :call
         f = _cpp_expr(ctx, ex.args[1])
+        if f === Val && length(ex.args) == 2 && ex.args[2] isa Integer
+            return Val(ex.args[2])
+        end
         if f === getindex && length(ex.args) == 3 && ex.args[3] isa Integer
             value = _cpp_expr(ctx, ex.args[2])
             _cpp_is_bottom(value) && return _cpp_bottom!(ctx, value)
@@ -645,6 +649,12 @@ function _cpp_call(ctx, f, args)
     f === _native_exp && return _cpp_call(ctx, exp, args)
     f === Base.add_sum && return _cpp_call(ctx, +, args)
     f === Base.mul_prod && return _cpp_call(ctx, *, args)
+    f in (_native_broadcasted, Base.Broadcast.broadcasted) &&
+        return _CppBroadcast(first(args), args[2:end])
+    f in (_native_broadcast_materialize, Base.materialize) &&
+        return _cpp_materialize(ctx, only(args))
+    f === broadcast && return _cpp_materialize(ctx, _CppBroadcast(first(args), args[2:end]))
+    f === Base.literal_pow && return _cpp_literal_pow(ctx, args...)
     f === throw && return _cpp_throw!(ctx, args)
     f === error && return _cpp_throw!(ctx, Any[_cpp_exception(ctx, ErrorException, args)])
     _cpp_exception_info(f) === nothing || return _cpp_exception(ctx, f, args)
@@ -780,7 +790,7 @@ function _cpp_call(ctx, f, args)
     elseif f === size
         return _cpp_matrix_size(ctx, args)
     elseif f === Ref
-        return only(args)
+        return _CppBroadcastScalar(only(args))
     elseif f in (zero, one, floatmax)
         a = only(args)
         T = a isa Type ? a : _cpp_value(ctx, a).T

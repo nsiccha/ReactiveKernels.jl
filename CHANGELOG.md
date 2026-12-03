@@ -16,6 +16,14 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.506
+
+`cpp_source` broadcasts supported scalar calls over scalars and vectors in kernels
+and recorded helpers, including fused dots, singleton expansion and `Ref` operands.
+Lengths remain runtime values. Both runtimes preserve element evaluation order
+and lazy guards; portable failures preserve caller outputs and release temporary
+storage through the existing call context.
+
 ## 0.1.505
 
 `cpp_source` translates authored `throw` of `ArgumentError`,
