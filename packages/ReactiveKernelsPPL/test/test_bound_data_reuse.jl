@@ -273,8 +273,32 @@ end
         registrations = length(owner.cache_owner.entries)
         @test ReactiveKernels._graph_binding_cache(Dict{Any,Any}, graph, owner.cache_owner) === cache
         @test length(owner.cache_owner.entries) == registrations
-        @test count(entry -> last(entry).value !== nothing, owner.cache_owner.entries) == 1
+        @test count(entry -> entry.value !== nothing, owner.cache_owner.entries) == 1
         println("graph cleanup live heap: warm1000=", before, " batches=", sizes,
+            " maximum_delta=", maximum(sizes) - before)
+    end
+end
+
+@noinline function discarded_binding_metadata(graph, count)
+    for _ in 1:count
+        owner = ReactiveKernelsPPL._BindingData()
+        ReactiveKernels._graph_binding_cache(Dict{Any,Any}, graph, owner.cache_owner)
+    end
+    nothing
+end
+
+@testset "a retained graph does not accumulate discarded binding metadata" begin
+    graph = Graph()
+    GC.@preserve graph begin
+        discarded_binding_metadata(graph, 1_000)
+        before = collected_heap_bytes()
+        sizes = Int[]
+        for _ in 1:8
+            discarded_binding_metadata(graph, 1_000)
+            push!(sizes, collected_heap_bytes())
+        end
+        @test maximum(sizes) - before < 256_000
+        println("binding cleanup live heap: warm1000=", before, " batches=", sizes,
             " maximum_delta=", maximum(sizes) - before)
     end
 end
