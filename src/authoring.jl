@@ -6073,15 +6073,17 @@ _kernel_shaped(::_KernelWantShape{S,N}, kernel) where {S,N} =
 @inline _kernel_shaped_call(kernel::_ShapedKernel, args, kwargs::NamedTuple) =
     _kernel_shape_result(kernel, kernel.target(args...; kwargs...))
 
-@generated function _kernel_shape_result(::_ShapedKernel{S,N}, out) where {S,N}
-    # A one-value boundary returns its value bare.
-    _kernel_shape_expr(S, N == 1 ? :((out,)) : :out)
-end
+# The generator runs in its definition world, so define its helpers first.
 _kernel_shape_expr(position::Int, flat) = :(getfield($flat, $position))
 _kernel_shape_expr(shape::Tuple, flat) =
     Expr(:tuple, (_kernel_shape_expr(x, flat) for x in shape)...)
 _kernel_shape_expr(shape::NamedTuple, flat) =
     :(NamedTuple{$(keys(shape))}($(_kernel_shape_expr(Tuple(shape), flat))))
+
+@generated function _kernel_shape_result(::_ShapedKernel{S,N}, out) where {S,N}
+    # A one-value boundary returns its value bare.
+    _kernel_shape_expr(S, N == 1 ? :((out,)) : :out)
+end
 
 inputs(kernel::_ShapedKernel) = inputs(kernel.target)
 outputs(kernel::_ShapedKernel) = outputs(kernel.target)
