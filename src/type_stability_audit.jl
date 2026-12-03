@@ -99,8 +99,23 @@ const _CODE_FINDINGS_JUSTIFIED = ((:_concurrent_shared_table,),)
 # the operand types the program's statement passes. For an `invoke` statement
 # of `ci` that calls a function of type `F`, `_code_boundary_calls` returns the
 # signatures of the calls the boundary makes, or `nothing` if `F` is not a
-# boundary; each boundary defines its method beside its own definition.
+# boundary; each boundary defines its method beside its own definition. The
+# same hook follows callbacks through Julia's own higher-order methods without
+# auditing those methods' implementation. Targets still obey `recurse`.
 _code_boundary_calls(@nospecialize(F), ci, statement) = nothing
+
+# Dict's lazy default is client code even though get! itself is Julia's code.
+# In particular, the serial shared-cell table nests two such callbacks. Their
+# concrete result types do not prove that the callbacks' bodies are concrete.
+function _code_boundary_calls(::Type{typeof(get!)}, ci, statement)
+    length(statement.args) == 5 || return nothing
+    mi = _code_method_instance(statement)
+    mi !== nothing && mi.def isa Method && mi.def.module === Base || return nothing
+    F, D = map(x -> _code_argument_type(ci, x), statement.args[3:4])
+    F isa DataType && F <: Union{Function,Type} && D <: Dict || return nothing
+    target = Tuple{F}
+    Core._hasmethod(target) ? (target,) : ()
+end
 
 _code_widen(@nospecialize(T)) = Core.Compiler.widenconst(T)
 
@@ -383,7 +398,9 @@ function _code_audit!(found, seen, @nospecialize(tt), where, recurse,
             if boundary !== nothing
                 through = [calls; _code_call(ci, statement, mi, where, frames)]
                 for target in boundary
-                    _code_audit!(found, seen, target, _code_label(which(target)), recurse,
+                    method = which(target)
+                    recurse(method) || continue
+                    _code_audit!(found, seen, target, _code_label(method), recurse,
                                  through)
                 end
             end

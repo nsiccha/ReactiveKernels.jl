@@ -125,6 +125,7 @@ const _MATRIX_CORE_TESTS = (
     "test_native_type_queries.jl",
     "test_native_exemplar_rank.jl",
     "test_type_stability_audit.jl",
+    "test_shared_call_audit.jl",
     "test_type_stability.jl",
     "test_value_metadata.jl",
     "test_type_selected_branches.jl",
