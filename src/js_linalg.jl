@@ -13,6 +13,83 @@
 # each family of array translations in turn, then the general table (`js.jl`).
 # Broadcast materialization and RK's recipe product have their own methods here.
 
+# Both variants share the same loops and shape checks. Ordinary numerical
+# products keep direct multiplication; typed products call Julia's translated
+# scalar method (not JavaScript's coercion of Bool to a number).
+function _js_product_runtime(; typed = false)
+    name(s) = typed ? Symbol(s, :_typed) : s
+    prefix = typed ? "multiply, " : ""
+    multiply(a, b) = typed ? "multiply($a, $b)" : "$a * $b"
+    Dict{Symbol,Tuple{String,Vector{Symbol}}}(
+        name(:_rk_matvec) => ("""
+function $(name(:_rk_matvec))($(prefix)m, x) {
+  const cols = _rk_ncols(m);
+  if (cols !== x.length)
+    throw new JuliaError("DimensionMismatch", "second dimension of A, " + cols + ", does not match length of x, " + x.length);
+  const out = new Array(m.length);
+  for (let i = 0; i < m.length; i++) {
+    const r = m[i];
+    let s = 0;
+    for (let j = 0; j < cols; j++) s += $(multiply("r[j]", "x[j]"));
+    out[i] = s;
+  }
+  return out;
+}""", [:JuliaError, :_rk_ncols]),
+        name(:_rk_vecmat) => ("""
+function $(name(:_rk_vecmat))($(prefix)v, m) {
+  const cols = _rk_ncols(m);
+  if (m.length !== v.length)
+    throw new JuliaError("DimensionMismatch", "second dimension of A, " + m.length + ", does not match length of x, " + v.length);
+  const out = new Array(cols);
+  for (let j = 0; j < cols; j++) {
+    let s = 0;
+    for (let i = 0; i < m.length; i++) s += $(multiply("v[i]", "m[i][j]"));
+    out[j] = s;
+  }
+  return out;
+}""", [:JuliaError, :_rk_ncols]),
+        name(:_rk_matmul) => ("""
+function $(name(:_rk_matmul))($(prefix)a, b) {
+  const rows = a.length, inner = _rk_ncols(a), cols = _rk_ncols(b);
+  if (inner !== b.length)
+    throw new JuliaError("DimensionMismatch", "A has dimensions (" + rows + "," + inner + ") but B has dimensions (" +
+      b.length + "," + cols + ")");
+  const out = new Array(rows);
+  for (let i = 0; i < rows; i++) {
+    const r = a[i], o = new Array(cols);
+    for (let j = 0; j < cols; j++) {
+      let s = 0;
+      for (let p = 0; p < inner; p++) s += $(multiply("r[p]", "b[p][j]"));
+      o[j] = s;
+    }
+    out[i] = o;
+  }
+  if (rows === 0) out.cols = cols;
+  return out;
+}""", [:JuliaError, :_rk_ncols]),
+        name(:_rk_dot) => ("""
+function $(name(:_rk_dot))($(prefix)v, w) {
+  if (v.length !== w.length)
+    throw new JuliaError("DimensionMismatch", "dot product arguments have lengths " + v.length + " and " + w.length);
+  let s = 0;
+  for (let i = 0; i < v.length; i++) s += $(multiply("v[i]", "w[i]"));
+  return s;
+}""", [:JuliaError]),
+        name(:_rk_outer) => ("""
+function $(name(:_rk_outer))($(prefix)v, w) {
+  const out = new Array(v.length);
+  for (let i = 0; i < v.length; i++) {
+    const o = new Array(w.length);
+    for (let j = 0; j < w.length; j++) o[j] = $(multiply("v[i]", "w[j]"));
+    out[i] = o;
+  }
+  if (v.length === 0) out.cols = w.length;
+  return out;
+}""", Symbol[]),
+    )
+end
+merge!(_JS_RUNTIME, _js_product_runtime(), _js_product_runtime(; typed = true))
+
 merge!(_JS_RUNTIME, Dict{Symbol,Tuple{String,Vector{Symbol}}}(
     :_rk_vec => ("""
 function _rk_vec(m) {
@@ -34,71 +111,6 @@ function _rk_transpose(m) {
   if (cols === 0) out.cols = rows;
   return out;
 }""", [:_rk_ncols]),
-    :_rk_matvec => ("""
-function _rk_matvec(m, x) {
-  const cols = _rk_ncols(m);
-  if (cols !== x.length)
-    throw new JuliaError("DimensionMismatch", "second dimension of A, " + cols + ", does not match length of x, " + x.length);
-  const out = new Array(m.length);
-  for (let i = 0; i < m.length; i++) {
-    const r = m[i];
-    let s = 0;
-    for (let j = 0; j < cols; j++) s += r[j] * x[j];
-    out[i] = s;
-  }
-  return out;
-}""", [:JuliaError, :_rk_ncols]),
-    :_rk_vecmat => ("""
-function _rk_vecmat(v, m) {
-  const cols = _rk_ncols(m);
-  if (m.length !== v.length)
-    throw new JuliaError("DimensionMismatch", "second dimension of A, " + m.length + ", does not match length of x, " + v.length);
-  const out = new Array(cols);
-  for (let j = 0; j < cols; j++) {
-    let s = 0;
-    for (let i = 0; i < m.length; i++) s += v[i] * m[i][j];
-    out[j] = s;
-  }
-  return out;
-}""", [:JuliaError, :_rk_ncols]),
-    :_rk_matmul => ("""
-function _rk_matmul(a, b) {
-  const rows = a.length, inner = _rk_ncols(a), cols = _rk_ncols(b);
-  if (inner !== b.length)
-    throw new JuliaError("DimensionMismatch", "A has dimensions (" + rows + "," + inner + ") but B has dimensions (" +
-      b.length + "," + cols + ")");
-  const out = new Array(rows);
-  for (let i = 0; i < rows; i++) {
-    const r = a[i], o = new Array(cols);
-    for (let j = 0; j < cols; j++) {
-      let s = 0;
-      for (let p = 0; p < inner; p++) s += r[p] * b[p][j];
-      o[j] = s;
-    }
-    out[i] = o;
-  }
-  if (rows === 0) out.cols = cols;
-  return out;
-}""", [:JuliaError, :_rk_ncols]),
-    :_rk_dot => ("""
-function _rk_dot(v, w) {
-  if (v.length !== w.length)
-    throw new JuliaError("DimensionMismatch", "dot product arguments have lengths " + v.length + " and " + w.length);
-  let s = 0;
-  for (let i = 0; i < v.length; i++) s += v[i] * w[i];
-  return s;
-}""", [:JuliaError]),
-    :_rk_outer => ("""
-function _rk_outer(v, w) {
-  const out = new Array(v.length);
-  for (let i = 0; i < v.length; i++) {
-    const o = new Array(w.length);
-    for (let j = 0; j < w.length; j++) o[j] = v[i] * w[j];
-    out[i] = o;
-  }
-  if (v.length === 0) out.cols = w.length;
-  return out;
-}""", Symbol[]),
     :_rk_prod => ("""
 function _rk_prod(x) {
   const n = x.length;
@@ -192,6 +204,39 @@ _js_thunk(mod, e) = "() => " * _js_runtime(mod, _js_static(e)).code
 
 const _JS_EXTREMA = Dict{Any,String}(maximum => "Math.max", minimum => "Math.min")
 
+# Julia promotes a strided Bool vector before multiplying it by a strided
+# Float64 matrix. A BitVector follows generic multiplication and keeps Bool's
+# strong-zero semantics. A row-vector product delegates to the transposed
+# matrix-vector operation, with the same promotion rule.
+function _js_product_promotes_bool(name, args)
+    A, B = _js_type(args[1]), _js_type(args[2])
+    if name === :_rk_vecmat
+        A, B = B, _js_wrapper(A)
+    elseif name !== :_rk_matvec
+        return false
+    end
+    A <: LinearAlgebra.StridedMaybeAdjOrTransMat{Float64} && B <: StridedVector{Bool}
+end
+
+function _js_product!(ir, name, args, T)
+    mod = ir.fn.mod
+    types = Any[eltype(_js_type(a)) for a in args]
+    pure = name === :_rk_dot
+    if !any(==(Bool), types) || _js_product_promotes_bool(name, args)
+        return _js_fcall(ir, _js_use!(mod, name), args, T; pure)
+    end
+    # Translate the existing Julia scalar method once per pair of element
+    # types, preserving Bool results, nonfinite strong zeros and signed zeros.
+    scalarargs = Any[_js_rt("left", types[1]), _js_rt("right", types[2])]
+    key = (*, Tuple(types), (nothing, nothing))
+    scalar, _ = get!(mod.helpers, key) do
+        _js_helper!(mod, *, scalarargs, types, key)
+    end
+    call = _js_use!(mod, Symbol(name, :_typed)) * "(" * scalar * ", " *
+           join((_js_runtime(mod, a).code for a in args), ", ") * ")"
+    _js_rt(call, T; pure)
+end
+
 function _js_linalg_call(ir, f, args, T)
     mod = ir.fn.mod
     n = length(args)
@@ -218,11 +263,11 @@ function _js_linalg_call(ir, f, args, T)
         return _js_mul_chain!(ir, args, T)
     elseif f === (*) && n == 2
         a, b = args
-        _js_matlike(a) && _js_isflatvector(b) && return fresh(:_rk_matvec, args)
-        _js_matlike(a) && _js_matlike(b) && return fresh(:_rk_matmul, args)
-        _js_rowlike(a) && _js_matlike(b) && return fresh(:_rk_vecmat, args)
-        _js_rowlike(a) && _js_isflatvector(b) && return _js_fcall(ir, use(:_rk_dot), args, T)
-        _js_isflatvector(a) && _js_rowlike(b) && return fresh(:_rk_outer, args)
+        _js_matlike(a) && _js_isflatvector(b) && return _js_product!(ir, :_rk_matvec, args, T)
+        _js_matlike(a) && _js_matlike(b) && return _js_product!(ir, :_rk_matmul, args, T)
+        _js_rowlike(a) && _js_matlike(b) && return _js_product!(ir, :_rk_vecmat, args, T)
+        _js_rowlike(a) && _js_isflatvector(b) && return _js_product!(ir, :_rk_dot, args, T)
+        _js_isflatvector(a) && _js_rowlike(b) && return _js_product!(ir, :_rk_outer, args, T)
         if (_js_scalar(a) && _js_matlike(b)) || (_js_matlike(a) && _js_scalar(b))
             return _js_materialize2!(ir, _JsBroadcast(f, Any[a, b], Nothing), T)
         end
