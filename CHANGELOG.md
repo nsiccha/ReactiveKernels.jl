@@ -16,6 +16,14 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.499
+
+JavaScript matrix, vector, dot and outer products preserve Julia's scalar
+Bool multiplication, including strong zeros for nonfinite values and signed
+zeros. Strided Float64 matrix products retain Julia's prior promotion of a
+`Vector{Bool}`; `BitVector` products retain generic Bool multiplication.
+Ordinary numeric product loops are unchanged.
+
 ## 0.1.498
 
 Graphs can retain data-prefix caches for individual binding owners without
