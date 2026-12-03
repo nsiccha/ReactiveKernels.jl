@@ -1096,6 +1096,16 @@ end
 
 # A loop `begin <simd let> nothing end` wraps the expansion in a block.
 function _pr_cell_loop(ex)
+    # Checked cells use the owned coordinate iterator without a SIMD wrapper.
+    # Preserve that iterator in the derivative's runtime loop as well.
+    if Meta.isexpr(ex, :for, 2) && Meta.isexpr(ex.args[1], :(=), 2)
+        index, range = ex.args[1].args
+        if index isa Symbol && Meta.isexpr(range, :call, 2) &&
+                range.args[1] == GlobalRef(@__MODULE__, :_plate_cells) &&
+                Meta.isexpr(ex.args[2], :block)
+            return range, index, ex.args[2]
+        end
+    end
     Meta.isexpr(ex, :block) || return _pr_simd_loop(ex)
     lets = [a for a in ex.args if Meta.isexpr(a, :let)]
     rest = [a for a in ex.args if !(a isa LineNumberNode) && !Meta.isexpr(a, :let) && a !== nothing]
@@ -1243,6 +1253,11 @@ function _pr_direct_operands!(prepared, body, params, active_params, broadcastab
         _, linear, cell = loop
         statements = Any[s for s in cell.args if !(s isa LineNumberNode)]
         isempty(statements) && return
+        if Meta.isexpr(node, :for, 2)
+            linear in _program_bound!(Set{Symbol}(), cell) && return
+            foreach(stmt -> read(stmt, (linear,)), statements)
+            return
+        end
         binding = first(statements)
         Meta.isexpr(binding, :(=), 2) && binding.args[1] isa Symbol || return
         index, rhs = binding.args

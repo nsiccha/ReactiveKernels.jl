@@ -128,6 +128,65 @@ end
 
 module ForeignPlateRead
 _plate_read(x, i) = 2 * x[i]
+_plate_cells(cells) = cells
+end
+
+function checked_coordinate_program(; at=:index, rebind=false, outside=false,
+                                    iterator=GlobalRef(RK, :_plate_cells))
+    body = Expr(:block)
+    rebind && push!(body.args, :(index = Base.CartesianIndex(1)))
+    push!(body.args,
+        :(value = Base.Broadcast._broadcast_getindex(prepared, $at)),
+        :($(GlobalRef(RK, :_input_check))(
+            $(QuoteNode(RK._AuthoredInputCheck{Float64,:value}())), value)),
+        :(term = Base.sin(value)),
+        :(total = $(GlobalRef(RK, :_plate_total_add))(total, term)))
+    prefix = Any[:(raw = Base.broadcastable(x)),
+        :(prepared = Base.Broadcast.preprocess(nothing, raw)),
+        :(total = $(GlobalRef(RK, :_plate_total_seed))(Float64, 0.0))]
+    outside && push!(prefix, :(outside = Base.Broadcast._broadcast_getindex(prepared, 1)))
+    loop = Expr(:for, :(index = $(iterator)(Base.CartesianIndices(Base.axes(x)))), body)
+    Expr(:function, Expr(:tuple, :x), Expr(:block, prefix..., loop, :total))
+end
+
+@testset "checked coordinate loops retain reads and exceptions" begin
+    ast = checked_coordinate_program()
+    rexpr, scalar, batched = RK._pr_program_reverse(ast, [:x], RK, Dict{Symbol,Any}())
+    @test isempty(scalar)
+    @test batched == [:x]
+    @test last(structure(ast)) > 0
+    @test last(structure(rexpr)) > 0
+    primal, reverse = RK.compile(ast), RK.compile(rexpr)
+    # One prepared runtime loop serves changed lengths, including no cells.
+    for n in (0, 1, 7, 129, 3)
+        x = [0.2 * cos(i) for i in 1:n]
+        ordinary = zeros(n)
+        Enzyme.autodiff(Enzyme.Reverse, primal, Enzyme.Active,
+            Enzyme.Duplicated(x, ordinary))
+        @test ordinary ≈ cos.(x)
+        for want in (Val(false), Val(true))
+            shadow = zeros(n)
+            value, rest... = reverse(x, 1.7, want, shadow)
+            @test isempty(rest)
+            @test shadow ≈ 1.7 .* ordinary
+            want isa Val{true} && @test value ≈ sum(sin, x; init=0.0)
+        end
+    end
+    @test primal(Int[]) == 0.0
+    @test_throws MethodError primal([1])
+    for want in (Val(false), Val(true))
+        value = first(reverse(Int[], 1.7, want, Float64[]))
+        want isa Val{true} && @test value == 0.0
+        @test_throws MethodError reverse([1], 1.7, want, zeros(1))
+    end
+    for bad in (checked_coordinate_program(; at=1),
+                checked_coordinate_program(; outside=true),
+                checked_coordinate_program(; rebind=true),
+                checked_coordinate_program(; iterator=GlobalRef(ForeignPlateRead, :_plate_cells)))
+        err = failure(bad)
+        @test err isa RK._PRIneligible
+        @test err isa RK._PRIneligible && occursin("cell index", err.reason)
+    end
 end
 
 @testset "direct read provenance cannot hide other accesses" begin
