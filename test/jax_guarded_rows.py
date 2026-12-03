@@ -50,8 +50,8 @@ def reference(tables, weights, groups):
     return value, counts * weights[:, :, None] / tables, np.einsum("bij,ij->bi", logs, counts)
 
 
-def functions(n, w, groups):
-    lengths = np.full(n, w, dtype=np.int64)
+def functions(n, w, groups, lengths=None):
+    lengths = np.full(n, w, dtype=np.int64) if lengths is None else np.asarray(lengths)
     # A plain dict copy: the prepared data are read-only (PreparedData).
     prepared = dict(bound.prepare_data(groups=groups))
     # A padding cell may name a row that no table has. Only its activity
@@ -62,6 +62,9 @@ def functions(n, w, groups):
             x[np.arange(x.shape[1]) >= np.asarray(prepared[key + "_lengths"])[:, None]] = n + 100
             prepared[key] = x
     nested = direct.pad_ragged(groups, nested=True)
+    values, (group_lengths, row_lengths) = nested
+    padding = np.arange(values.shape[2]) >= row_lengths[:, :, None]
+    values[padding] = w + 100
     yield lambda t, u: direct.kernel(t, lengths, u, *nested)
     yield lambda t, u: bound.kernel(t, lengths, table_flat=np.arange(n * w), weights=u, **prepared)
 
@@ -106,9 +109,9 @@ check(0, 3, [[], []])
 check(4, 0, [[[] for _ in range(4)], [[]]])
 
 
-def fails(n, w, groups, message):
+def fails(n, w, groups, message, lengths=None):
     t, u = tables(n, w)
-    for f in functions(n, w, groups):
+    for f in functions(n, w, groups, lengths):
         try:
             jax.block_until_ready(jax.jit(jax.vmap(jax.value_and_grad(f, argnums=(0, 1))))(t, u))
         except Exception as e:
@@ -121,3 +124,8 @@ def fails(n, w, groups, message):
 fails(2, 3, [[[1], [2], [3]]], "BoundsError")
 # A real column read of a row of zero width.
 fails(4, 0, [[[], [1]]], "BoundsError")
+# JAX's gather otherwise clamps high columns and wraps nonpositive ones.
+for column in (0, -1, 4, 5):
+    fails(2, 3, [[[column], [1]]], "BoundsError")
+# Physical padding belongs to no row element, even when the gather fits storage.
+fails(2, 3, [[[2], [1]]], "BoundsError", lengths=[1, 3])
