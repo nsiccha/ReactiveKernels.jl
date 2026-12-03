@@ -872,6 +872,10 @@ _jax_literal(x::Irrational{:ℯ}) = _PyVal("jnp.e", Float64, true)
 _jax_literal(x::Irrational) = _jax_literal(Float64(x))
 _jax_literal(::Nothing) = _PyVal("None", Nothing, true)
 _jax_literal(x::AbstractString) = _PyVal(repr(String(x)), String, true)
+# Julia stores a Char as UTF-8 bytes packed into a UInt32, most significant
+# byte first. Keep that representation: it preserves equality and ordering,
+# including malformed characters, and is a valid JAX array element.
+_jax_literal(x::Char) = _PyVal("np.uint32(" * string(reinterpret(UInt32, x)) * ")", Char, true)
 _jax_literal(x::Symbol) = _PyVal(repr(String(x)), Symbol, true, "", "", 0, _JaxSymbols(x))
 
 function _jax_literal(x::AbstractArray{<:Real})
@@ -995,7 +999,7 @@ function _jax_symbol(ctx::_JaxContext, s::Symbol)
 end
 
 # A Julia value met in source (a resolved global or capture).
-_jax_value(ctx::_JaxContext, x::Union{Number,Nothing,AbstractString,Symbol}, hint) = _jax_literal(x)
+_jax_value(ctx::_JaxContext, x::Union{Number,Nothing,AbstractString,Char,Symbol}, hint) = _jax_literal(x)
 _jax_value(ctx::_JaxContext, x::AbstractArray{<:Real}, hint) = _jax_constant(ctx, hint, x)
 _jax_value(ctx::_JaxContext, x::Tuple, hint) = _jax_literal(x)
 # A captured record read whole (`metadata = (; weights, indices)` passed to a
@@ -1047,7 +1051,7 @@ _jax_is_singleton_value(v::_PyVal) = v.T isa Type && v.T !== Nothing && !(v.T <:
 _jax_type_of_value(v::_PyVal) = v.T isa _JaxCallable ? (v.T.f isa Type ? v.T.f : nothing) :
     v.T isa DataType && v.T <: Type && length(v.T.parameters) == 1 ?
         v.T.parameters[1] : nothing
-_jax_dtype(@nospecialize(E)) = E <: Bool ? "jnp.bool_" : E <: Integer ? _jax_int_dtype(E) :
+_jax_dtype(@nospecialize(E)) = E === Char ? "jnp.uint32" : E <: Bool ? "jnp.bool_" : E <: Integer ? _jax_int_dtype(E) :
     E <: AbstractFloat ? "jnp." * _jax_dtype_name(E) : "jnp." * _jax_float_name()
 
 # The module's float type, `jax_source`'s `float_type`: the dtype of every
@@ -3729,6 +3733,7 @@ end
 # where its Python literal already has it.
 function _jax_static_arm_dtype(@nospecialize(T))
     E = _jax_eltype(T)
+    E === Char && return "jnp.uint32"
     E isa Type && E <: AbstractFloat && (T === E || T <: AbstractArray) || return nothing
     dtype = _jax_dtype(E)
     dtype == "jnp.float64" ? nothing : dtype
@@ -4328,6 +4333,11 @@ end
 # exception messages. Do not lower `string` into Julia's printing machinery.
 function _jax_call_positional(ctx::_JaxContext, ::typeof(string), parts::Vector{_PyVal})
     parts = _jax_static_scalars!(ctx, parts)
+    # Packed character storage is not its printed decimal value. Leave
+    # character printing to Julia's method lowering, as for other calls
+    # without a direct text translation.
+    any(p -> _jax_eltype(p.T) === Char, parts) &&
+        return _jax_traceable_or_lowered(ctx, string, parts)
     _PyVal("\"\".join([" * join(("str(" * p.code * ")" for p in parts), ", ") * "])",
            String, all(p -> p.static, parts))
 end
@@ -4336,6 +4346,8 @@ end
 # Keep the iterable in the emitted program: its length never expands source.
 function _jax_call_positional(ctx::_JaxContext, ::typeof(join), args::Vector{_PyVal})
     1 <= length(args) <= 3 || _jax_error("`join` expects an iterable and up to two delimiters", _jax_where(ctx))
+    any(a -> _jax_eltype(a.T) === Char, args) &&
+        return _jax_traceable_or_lowered(ctx, join, args)
     foreach(a -> _jax_python_value(ctx, a), args)
     delimiter = length(args) >= 2 ? args[2].code : "\"\""
     values = "(str(_rk_item) for _rk_item in " * args[1].code * ")"
@@ -5421,6 +5433,11 @@ function _jax_array_arithmetic(ctx::_JaxContext, f, args::Vector{_PyVal})
     _PyVal(v.code, T, v.static, v.extent, v.limit, v.padded, v.origin, v.field_extents)
 end
 function _jax_scalar_or_elementwise(ctx::_JaxContext, f, args::Vector{_PyVal})
+    if any(a -> _jax_eltype(a.T) === Char, args)
+        # A character's storage is not its numeric value. Mixed comparison
+        # and arithmetic follow Julia's methods, not integer operators.
+        all(a -> _jax_eltype(a.T) === Char, args) && f in _JAX_COMPARISONS || return nothing
+    end
     any(c -> c === f, _JAX_COMPARISONS) && length(args) == 2 && all(_jax_int_literal, args) &&
         return _jax_literal(f(parse(Int, args[1].code), parse(Int, args[2].code)))
     args = _jax_float_operands(ctx, f, args)
@@ -6278,9 +6295,12 @@ end
 function _jax_function_call(ctx::_JaxContext, ::typeof(in), args::Vector{_PyVal})
     length(args) == 2 || return _jax_traceable_or_lowered(ctx, in, args)
     x, t = args
-    scalar(T) = T isa Type && (T <: Number || T <: Bool)
+    scalar(T) = T isa Type && (T <: Number || T === Char)
     t.T isa Type && t.T <: Tuple && !(t.T <: NamedTuple) && isconcretetype(t.T) &&
         scalar(x.T) && all(i -> scalar(fieldtype(t.T, i)), 1:fieldcount(t.T)) ||
+        return _jax_traceable_or_lowered(ctx, in, args)
+    (x.T === Char || Char in fieldtypes(t.T)) &&
+        !(x.T === Char && all(==(Char), fieldtypes(t.T))) &&
         return _jax_traceable_or_lowered(ctx, in, args)
     m = match(r"^\((-?[0-9]+(?:, -?[0-9]+)*),?\)$", t.code)
     _jax_int_literal(x) && m !== nothing &&
@@ -6902,6 +6922,18 @@ end
 for (f, op) in (((===), " is "), ((!==), " is not "))
     @eval function _jax_call_positional(ctx::_JaxContext, ::typeof($f), args::Vector{_PyVal})
         a, b = args
+        if a.T === Char || b.T === Char
+            other = a.T === Char ? b.T : a.T
+            same = if other === Char
+                _jax_call(ctx, ==, args)
+            elseif other isa Type && typeintersect(other, Char) === Union{}
+                _jax_literal(false)
+            else
+                _jax_error("character identity with an unresolved argument type `", other,
+                           "` has no runtime type tag", _jax_where(ctx))
+            end
+            return $f === (===) ? same : _jax_call(ctx, !, [same])
+        end
         if a.T === Nothing || b.T === Nothing
             x = a.T === Nothing ? b : a
             v = _jax_call_positional(ctx, isnothing, [x])
@@ -7858,8 +7890,10 @@ function _jax_broadcast_body(ctx::_JaxContext, f, args::Vector{_PyVal}, meta)
     v = _jax_elementwise_call(ctx, f, scalars)
     v === nothing || return _PyVal(v.code, T, false, R == 0 ? "" : _jax_extent(meta), "",
                                    _jax_broadcast_padded(meta, R))
-    if haskey(_JAX_INFIX, f) || f === (*) || f === (^) ||
-       _jax_elementwise_name(ctx, f, scalars) !== nothing
+    direct_char = !any(a -> a.T === Char, scalars) ||
+        all(a -> a.T === Char, scalars) && f in _JAX_COMPARISONS
+    if direct_char && (haskey(_JAX_INFIX, f) || f === (*) || f === (^) ||
+       _jax_elementwise_name(ctx, f, scalars) !== nothing)
         any(a -> !a.static, padded) && (padded = map(a -> _jax_float_static(ctx, a), padded))
         v = f === (*) ? _PyVal(_py_infix("*", [p.code for p in padded]), E) :
             f === (^) ? _PyVal(_py_infix("**", [padded[1].code, padded[2].code]), E) :
@@ -12286,11 +12320,12 @@ end
 # A float32 module casts its float inputs, so a caller's float64 NumPy arrays
 # and scalars, strongly typed in JAX, do not turn its arithmetic float64.
 function _jax_input_dtype(@nospecialize(T))
-    _jax_float_type() === Float64 && return ""
     E = T
     while E isa Type && E <: AbstractArray
         E = eltype(E)
     end
+    E === Char && return ", dtype=jnp.uint32"
+    _jax_float_type() === Float64 && return ""
     E isa Type && E <: AbstractFloat ? ", dtype=" * _jax_dtype(E) : ""
 end
 # The dtype a column of an input vector of tuples is cast to, or `None`.
@@ -12312,6 +12347,7 @@ def _rk_columns(value, dtypes, convert=jnp.asarray):
 _jax_dtype_name(::Type{<:AbstractArray{T}}) where {T} = _jax_dtype_name(T)
 _jax_dtype_name(::Type{<:AbstractArray{<:AbstractArray{T}}}) where {T} = _jax_dtype_name(T)
 _jax_dtype_name(::Type{Bool}) = "bool"
+_jax_dtype_name(::Type{Char}) = "uint32"
 const _JAX_INTEGER_DTYPES = Dict(T => lowercase(string(T)) for T in
     (Int8, UInt8, Int16, UInt16, Int32, UInt32, Int64, UInt64))
 _jax_dtype_name(T::Type{<:Integer}) = get(_JAX_INTEGER_DTYPES, T, "int64")
@@ -12435,7 +12471,7 @@ function _jax_function!(mod::_JaxModule, fname, p::Plan, types, w; reserve::Bool
             prepared ? _JaxOrigin(key, nothing, "0") : scalar ? _JaxPreparedScalar([key]) : nothing)
         # Callers may pass NumPy arrays; JAX indexes only its own arrays by a
         # traced index.
-        if _jax_is_array(T) && (eltype(T) <: Number || _jax_ragged(T))
+        if _jax_is_array(T) && (eltype(T) <: Union{Number,Char} || _jax_ragged(T))
             dtype = _jax_nested_rows(T) ? ", dtype=" * _jax_dtype(_jax_nested_eltype(T)) :
                                          _jax_input_dtype(T)
             convert = mod.layout === :chains && _jax_ragged(T) && !_jax_nested_rows(T) ?
@@ -12601,6 +12637,10 @@ end
 # A returned named tuple is a `dict` keyed by its field names.
 function _jax_returned(ctx::_JaxContext, v::_PyVal; arrays::Bool = false)
     v.T === Union{} && return v # an unconditional diagnostic has no returned fields
+    if ctx.host === nothing && _jax_eltype(v.T) === Char
+        return _PyVal("jnp.asarray(" * v.code * ", dtype=jnp.uint32)", v.T, false,
+                      v.extent, v.limit, v.padded, v.origin, v.field_extents)
+    end
     arrays && _jax_qr_object(v) && _jax_error("an implicit QR factor as a public output; ",
         "return `F.R` or `Matrix(F.Q)`", _jax_where(ctx))
     arrays && _jax_optional_payload(v.T) !== nothing &&
