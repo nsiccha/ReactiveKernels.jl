@@ -4346,19 +4346,9 @@ _without_shape_reads(ex) = !(ex isa Expr) ? ex : _is_shape_read(ex) ? 0 :
 
 # A retained column's explicit dependencies include its iterator's shape
 # inputs. Inspect the quoted cell to distinguish `eachindex(y)` from `y[i]`.
-# For a projection of a fused cell, follow only that output's local recipes;
-# another output may read observations that this value does not read.
 function _plate_column_value_reads(ex, detmap)
     spec = ex.args[2].args
     ivar, body, rhs = (spec[i].value for i in 1:3)
-    if Meta.isexpr(rhs, :_ppl_cell_entry, 2)
-        shared = get(detmap, rhs.args[1], nothing)
-        if _is_plate_column_call(shared)
-            shared_spec = shared.args[2].args
-            body = shared_spec[2].value
-            rhs = shared_spec[3].value.args[rhs.args[2]]
-        end
-    end
     locals = Pair{Symbol,Any}[st.args[1] => _without_shape_reads(st.args[2])
         for st in body.args if Meta.isexpr(st, :(=), 2) && st.args[1] isa Symbol]
     reads, _ = _cell_value_reads(_without_shape_reads(rhs), locals, ivar)
@@ -5901,6 +5891,11 @@ function _desugar_selected_plate(cells, ivar, rkind, line, data, plate_defs; mod
                 _is_broadcast_sample(c) &&
                     (ex = _cell_index_vector_gather(ex, ivar, data, locals, arrays))
                 key = _categorical_key_column(ex, locals, ivar, data)
+                # Keyed evaluation copies the local recipes to a different
+                # iterator. Public columns must instead stay inputs at this
+                # cell's positions, so a later HAVE can cut their producers.
+                isdisjoint(last(_cell_value_reads(ex, locals, ivar)), indexedlocals) ||
+                    (key = nothing)
                 if key === nothing
                     _cell_value!(out, values, nm, locals, ex)
                 else
@@ -6279,7 +6274,7 @@ function _desugar_array_plate(cells, ivar::Symbol, rkind, line, data,
                     "states its complete one-based axis as `$col[$ivar, 1:K] = ...`")
             K = width_axis.args[3]
             rowv = Symbol(:_rkppl_rowv_, col)
-            _cell_value!(out, values, rowv, locals, rhs; part_of = col)
+            _cell_value!(out, values, rowv, locals, rhs)
             value = Expr(:call, GlobalRef(ReactiveKernels, :_stack_rows), rowv, K,
                 Expr(:call, GlobalRef(Base, :length),
                     axis === nothing ? indices : Expr(:call, :levels, axis)))
@@ -6384,26 +6379,10 @@ function _desugar_multivariate_cell!(out, values, c, locals, ivar, rkind)
     return out
 end
 
-# A cell states one iteration of its Julia loop, so it runs once per index
-# however many per-index values it defines: indexed outputs (`c[i] = …`),
-# the components of a row output, and computed observation or prior
-# arguments. The retained-cell routes record each value in cell order
-# (`_cell_value!`, with every cell statement through `_cell_statement!`);
-# `_emit_cell_values!` lowers them once the whole cell is known.
-#
-# - Two or more live values come from ONE RK plate (`_rkppl_cell_<c>`) whose
-#   cell runs the cell's statements once and returns those values as a
-#   tuple. Each value keeps its name as the positional projection of that
-#   plate (`_ppl_cell_entry`), so its consumers read the column they read
-#   before.
-# - A value reading only data stays its own plate: RK runs a data-only
-#   plate once, at preparation, and moving it into a live plate would
-#   repeat its work in every evaluation. A value that re-reads existing
-#   storage (`c[i] = t[i]`, `c[i] = a`) stays its own plate as well: a live
-#   tuple holding a constant element is the constant-storage boundary of
-#   native Enzyme Reverse (`reactivekernels-use` §7ak).
-# - A value that does not share a plate runs only the cell statements it
-#   reads (`_needed_cell_locals`).
+# Retained cells record public values and private local statements in authored
+# order. Each becomes a graph column, with cell reads zipped in that order.
+# Planning can cut any public column and compute shared private work once.
+# Plate composition happens after HAVE/WANT selection in ReactiveKernels.
 struct _CellValues
     ivar::Symbol
     axis::Any
@@ -6420,88 +6399,60 @@ _cell_statement!(values::_CellValues, st::Pair) = push!(values.statements, st)
 # Record a per-index value at its place in `out`. `locals` are the
 # statements its own plate would run; `holds` marks a value the cell also
 # binds as the local `name` (its next statement); `output` an indexed output
-# that later cells read as `name[i]`; `part_of` the row output a component
-# belongs to.
+# that later cells read as `name[i]`.
 function _cell_value!(out, values::_CellValues, name::Symbol, locals, rhs;
-        holds::Bool = false, output::Bool = false, part_of = nothing)
+        holds::Bool = false, output::Bool = false)
     push!(values.entries, (; name, locals = copy(locals), rhs, holds, output,
-        part_of, position = length(values.statements)))
+        position = length(values.statements)))
     push!(out, Expr(:_rkppl_cell_value, length(values.entries)))
     return name
 end
 
 function _emit_cell_values!(out, values::_CellValues, plate_defs)
-    (; ivar, axis, indices, entries) = values
-    column(name, locals, rhs; reads = ()) =
-        Expr(:(=), name, _plate_column_call(ivar, locals, rhs, axis; indices, reads))
-    lowered = Dict{Int,Vector{Any}}(k =>
-        Any[column(e.name, _needed_cell_locals(e.locals, e.rhs), e.rhs)]
-        for (k, e) in enumerate(entries))
-    for fused in _shared_cell_groups(values)
-        named = [e for e in entries[fused] if !Base.isgensym(e.name)]
-        cell = isempty(named) ? ReactiveKernels._kernel_gensym(:_rkppl_selected) :
-            Symbol(:_rkppl_cell_, something(first(named).part_of, first(named).name))
-        push!(plate_defs, cell)
-        shared = column(cell, _fused_cell_statements(values, fused),
-            Expr(:tuple, (e.name for e in entries[fused])...))
-        for (k, index) in enumerate(fused)
-            # A projection reads, besides the shared plate, what its value's
-            # own plate read, so analyses of its dependencies (a per-cell
-            # latent it transforms, a parameter) see the same value.
-            e = entries[index]
-            own = lowered[index][1].args[2]
-            entry = column(e.name, Pair{Symbol,Any}[],
-                Expr(:_ppl_cell_entry, cell, k); reads = own.args[3:end])
-            lowered[index] = k == 1 ? Any[shared, entry] : Any[entry]
-        end
+    (; ivar, axis, indices, entries, statements) = values
+    # Keep every named value on the dependency path to its consumers. A
+    # shared tuple made before HAVE is known can otherwise copy a public
+    # value's producer past a cut of that value. Cell locals get private
+    # columns, so separate public outputs still share their computation.
+    holding = Dict(e.position + 1 => e.name for e in entries if e.holds)
+    columns = [haskey(holding, k) ? holding[k] :
+        ReactiveKernels._kernel_gensym(:_rkppl_local) for k in eachindex(statements)]
+    outputs = Set(e.name for e in entries if e.output)
+    needed = Set{Symbol}()
+    function readcolumn(ex)
+        Meta.isexpr(ex, :ref, 2) && ex.args[1] in outputs && ex.args[2] === ivar &&
+            return Expr(:_ppl_cell_read, ex.args[1])
+        return ex isa Expr ? Expr(ex.head, map(readcolumn, ex.args)...) : ex
+    end
+    function column(name, locals, rhs)
+        aliases = Pair{Symbol,Any}[first(binding) => Expr(:_ppl_cell_read, columns[k])
+            for (k, binding) in enumerate(locals)]
+        rhs = readcolumn(rhs)
+        kept = _needed_cell_locals(aliases, rhs)
+        reads = [last(binding).args[1] for binding in kept]
+        union!(needed, reads)
+        return Expr(:(=), name,
+            _plate_column_call(ivar, kept, rhs, axis; indices, reads))
     end
     result = Any[]
     for st in out
-        Meta.isexpr(st, :_rkppl_cell_value, 1) ? append!(result, lowered[st.args[1]]) :
+        if Meta.isexpr(st, :_rkppl_cell_value, 1)
+            e = entries[st.args[1]]
+            push!(result, column(e.name, e.locals, e.rhs))
+        else
             push!(result, st)
+        end
     end
+    private = Any[]
+    for k in reverse(eachindex(statements))
+        haskey(holding, k) && continue
+        columns[k] in needed || continue
+        push!(plate_defs, columns[k])
+        push!(private, column(columns[k], statements[1:k-1], last(statements[k])))
+    end
+    prepend!(result, reverse!(private))
     copyto!(resize!(out, length(result)), result)
     return out
-end
-
-# The groups of entries that share one plate, each in cell order. A
-# candidate is a live value (not data-only, not a bare re-read of existing
-# storage) whose expression a shared cell can state: it reads an earlier
-# output only as `c[i]`, which becomes a cell local there. Candidates share a
-# plate when they share cell work: a cell local both compute from, or one
-# reading the other. A value computed from no shared work keeps its plate,
-# as a shared one would gain nothing.
-function _shared_cell_groups(values::_CellValues)
-    (; ivar, data, statements, entries) = values
-    names = first.(statements)
-    allunique(names) && isempty(intersect(Set(names),
-        Set{Symbol}(e.name for e in entries if !e.holds))) || return Vector{Int}[]
-    outputs = Set{Symbol}()
-    for e in entries
-        e.output && push!(outputs, e.name)
-        e.part_of === nothing || push!(outputs, e.part_of)
-    end
-    candidates = Int[]
-    work = Dict{Int,Set{Symbol}}()
-    for (k, e) in enumerate(entries)
-        reads, used = _cell_value_reads(e.rhs, e.locals, ivar)
-        issubset(reads, data) && continue
-        _cell_value_aliases(e.rhs, e.locals) && continue
-        _cell_reads_output(e.rhs, e.locals, outputs, ivar) && continue
-        push!(candidates, k)
-        work[k] = union(used, intersect(reads, outputs))
-    end
-    group = Dict(k => k for k in candidates)
-    root(k) = group[k] == k ? k : root(group[k])
-    for (j, a) in enumerate(candidates), b in candidates[j+1:end]
-        shares = !isempty(intersect(work[a], work[b])) || _symbol_in(entries[a].name, work[b])
-        shares && (group[root(b)] = root(a))
-    end
-    groups = Dict{Int,Vector{Int}}()
-    for k in candidates
-        push!(get!(groups, root(k), Int[]), k)
-    end
-    return sort!([g for g in Base.values(groups) if length(g) >= 2]; by = first)
 end
 
 # The cell statements a value is computed from, in cell order. A value's own
@@ -6535,59 +6486,6 @@ function _cell_value_reads(rhs, locals, ivar)
     return reads, used
 end
 
-# Does the value re-read existing storage (a value or an element of one)
-# rather than compute a new one?
-function _cell_value_aliases(ex, locals)
-    if ex isa Symbol
-        k = findlast(l -> first(l) === ex, locals)
-        return k === nothing || _cell_value_aliases(last(locals[k]), locals[1:k-1])
-    end
-    ex isa Expr || return false
-    ex.head === :ref && return _cell_value_aliases(ex.args[1], locals)
-    ex.head === :. && length(ex.args) == 2 && ex.args[2] isa QuoteNode &&
-        return _cell_value_aliases(ex.args[1], locals)
-    return false
-end
-
-# Does the value read an output of the cell other than as `c[i]`, or a row
-# matrix the cell assembles?
-function _cell_reads_output(rhs, locals, outputs, ivar)
-    isempty(outputs) && return false
-    bad(ex) = ex isa Symbol ? ex in outputs :
-        ex isa Expr ? (Meta.isexpr(ex, :ref, 2) && ex.args[1] in outputs &&
-            ex.args[2] === ivar ? false : any(bad, ex.args)) : false
-    return bad(rhs) || any(l -> bad(last(l)), locals)
-end
-
-# The shared cell: the statements its returned values read, with each fused
-# value bound to a local of its own name (a holding local already is);
-# reads `c[i]` of a fused output become that local.
-function _fused_cell_statements(values::_CellValues, fused)
-    (; ivar, statements, entries) = values
-    outputs = Set{Symbol}()
-    readlocal(ex) = Meta.isexpr(ex, :ref, 2) && ex.args[1] in outputs &&
-        ex.args[2] === ivar ? ex.args[1] :
-        ex isa Expr ? Expr(ex.head, map(readlocal, ex.args)...) : ex
-    last_needed = maximum(entries[k].position + entries[k].holds for k in fused)
-    stmts = Pair{Symbol,Any}[]
-    for position in 0:last_needed
-        for k in fused
-            e = entries[k]
-            e.position == position && !e.holds || continue
-            push!(stmts, e.name => readlocal(e.rhs))
-            e.output && push!(outputs, e.name)
-        end
-        position < last_needed &&
-            push!(stmts, first(statements[position+1]) =>
-                readlocal(last(statements[position+1])))
-    end
-    # Match the dependencies of the unfused values. An unrelated earlier
-    # data-only output keeps its own plate (or frozen value); copying its
-    # statements here would make the live producer read its raw inputs again.
-    result = Expr(:tuple, (entries[k].name for k in fused)...)
-    return _needed_cell_locals(stmts, result)
-end
-
 # Shared cell construction for observation and level axes. The fourth
 # field records a level axis, so constant outputs still have one value
 # per level and subsequent gathers preserve that axis.
@@ -6598,8 +6496,8 @@ function _plate_column_call(ivar, locals, rhs, axis; indices=nothing, reads=())
         _cell_free_syms!(deps, v)
     end
     _cell_free_syms!(deps, rhs)
-    union!(deps, reads)
     setdiff!(deps, Set{Symbol}(first.(locals)))
+    union!(deps, reads)
     delete!(deps, ivar)
     spec = Expr(:tuple, QuoteNode(ivar), QuoteNode(body), QuoteNode(rhs))
     if axis !== nothing || indices !== nothing
@@ -6928,11 +6826,8 @@ function _plate_column_expr(nm::Symbol, call::Expr,
         indices !== nothing && ex === ivar && return pos
         axis !== nothing && ex === ivar && return level()
         ex isa Expr || return ex
-        # One value of a shared cell (`_emit_cell_values!`): its column
-        # holds one tuple per index, in this plate's order, so it is zipped.
-        Meta.isexpr(ex, :_ppl_cell_entry, 2) &&
-            return Expr(:ref, lane(ex.args[1], Symbol(:_ppl_pv_, ex.args[1])),
-                ex.args[2])
+        Meta.isexpr(ex, :_ppl_cell_read, 1) &&
+            return lane(ex.args[1], Symbol(:_ppl_pv_, ex.args[1]))
         if ex.head === :ref && ex.args[1] isa Symbol
             X, idx = ex.args[1], ex.args[2:end]
             if indices !== nothing && X in data && length(idx) == 1

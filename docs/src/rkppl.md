@@ -147,6 +147,15 @@ Tutorials.html(model_view(built; bound))
 
 `prepare_query` returns a raw prepared callable. Calls made from an already compiled Julia function may require a world-age barrier; `prepare_sampler` supplies the managed sampler boundary. See the [PPL reference](ppl-api.md) for derivative, predictive and conditional-latent queries.
 
+`built.spec` also accepts `ReactiveKernels.prepare` with `have` and `want`.
+Public per-cell columns, including qualified submodel values such as
+`Symbol("cells.idx")` and `Symbol("cells.z")`, can be supplied in `have`.
+Their consumers then read the supplied values; inputs used only by the original
+producers are unnecessary. These columns hold one value per authored iteration,
+in iterator order, and each value may itself be an array. A reader can therefore
+use supplied ragged cells while other live parameters still come from the
+fitted unconstrained point and its fitted packing inputs.
+
 ## Integrating out a linear-Gaussian recurrence
 
 A latent `@scan` whose steps are linear in the previous state with Normal innovations, observed through a Normal law whose location is affine in it, can be integrated out exactly. `marginalize(model, :x)` keeps the model source as written and lowers the recurrence and its observation into a Kalman filter. The sampler then has no coordinates for `x` or its innovations, and the likelihood is the exact marginal density of the observations given the remaining parameters.
