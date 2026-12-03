@@ -292,6 +292,7 @@ const _MATRIX_CORE_TESTS = (
     "test_cpp_source.jl",
     "test_cpp_semantics.jl",
     "test_cpp_portable.jl",
+    "test_cpp_authored_errors.jl",
     "test_cpp_ifelse.jl",
     "test_cpp_log1mexp.jl",
     "test_cpp_type_constants.jl",
