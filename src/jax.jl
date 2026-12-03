@@ -287,7 +287,7 @@ def _rk_broadcast_length(*lengths):
     return n
 """
 const _JAX_BROADCAST_CELL_AXIS = """
-def _rk_broadcast_cell_axis(value, shape):
+def _rk_broadcast_cell_axis(value: Any, shape: tuple) -> Any:
     def widen(x):
         rank = len(shape)
         return x if x.shape[:rank] == shape else jnp.broadcast_to(x, shape + x.shape[rank:])
