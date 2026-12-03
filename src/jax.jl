@@ -1822,7 +1822,11 @@ function _jax_gather_result(ctx::_JaxContext, x::_PyVal, parts, T, values, kept:
             # A selected row's logical length can be smaller than its storage.
             # Check only authored indices; padding and untaken cells read none.
             n = isempty(x.extent) ? source * ".shape[0]" : x.extent
-            valid = "((" * i.code * " >= 1) & (" * i.code * " <= " * n * "))"
+            # A `Bool` mask gathers at its zero-based positions, which are the
+            # gather's part itself; an authored index is one-based (`i - 1`).
+            valid = only(parts) == i.code ?
+                "((" * i.code * " >= 0) & (" * i.code * " < " * n * "))" :
+                "((" * i.code * " >= 1) & (" * i.code * " <= " * n * "))"
             mask = _jax_padded_mask(i)
             mask === nothing || (valid = "jnp.where(" * mask * ", " * valid * ", True)")
             _jax_masked_check(ctx, _PyVal("jnp.all(" * valid * ")", Bool),
