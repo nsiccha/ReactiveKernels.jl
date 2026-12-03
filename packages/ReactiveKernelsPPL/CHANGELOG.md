@@ -24,6 +24,9 @@ loops. Element types, matrix results, symmetry and shape validation, and
 positive-definiteness errors are preserved. Float64 destination calls retain
 shape and alias checks. Requires ReactiveKernels 0.1.494.
 
+JAX emission also translates the existing preconstructed-observation density
+wrapper, preserving its shared law and covariance factor.
+
 ## 0.1.326
 
 `prepare_cell_factors` again exposes row terms for weighted observations of

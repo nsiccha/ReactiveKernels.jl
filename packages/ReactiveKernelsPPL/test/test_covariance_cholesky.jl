@@ -99,7 +99,7 @@ const STUDENT_MODEL = @rkppl begin
     s ~ Normal(0, 1)
     Sigma = exp(2s) .* base
     eachrow(b[1:n, 1:k]) .~ MvTDist(nu, zeros(k), Sigma)
-    y ~ MvTDist(nu, zeros(k), Sigma)
+    y[1:k] ~ MvTDist(nu, zeros(k), Sigma)
 end
 
 @testset "multivariate covariance priors and observations" begin
