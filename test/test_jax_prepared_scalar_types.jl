@@ -2,10 +2,12 @@ module JAXPreparedScalarTypeTests
 using ReactiveKernels, Test
 isdefined(@__MODULE__, :rk_jax_available) || include(joinpath(@__DIR__, "jax_python.jl"))
 
-# A prepared integer scalar is a `StaticInt` in the functions: an `int`, which
-# `jnp.asarray` reads as the default integer. A prepared `Bool` or sized
-# integer records the dtype it was declared with, so a formal declaring that
-# type accepts it, as the native kernel does.
+# A prepared integer scalar that decides a branch is a `StaticInt` in the
+# functions: an `int`, which `jnp.asarray` reads as the default integer. A
+# prepared `Bool` or sized integer records the dtype it was declared with, so a
+# formal declaring that type accepts it, as the native kernel does. One read
+# only in arithmetic is a traced NumPy scalar of its declared dtype
+# (test_jax_prepared_scalars.jl).
 @kernel jax_prepared_bool(a::Float64, valid::Bool) = begin
     total = valid ? 2 * a : a
     return total
@@ -32,10 +34,10 @@ end
     sized = jax_source(jax_prepared_sized; have = sized_have, want = :total, data = (:n, :m, :k))
     computed = jax_source(jax_computed_bool; have = computed_have, want = :total, data = (:lo, :hi))
     @test occursin("\"valid\": StaticInt(valid, \"bool\")", bool.text)
-    @test occursin("\"n\": StaticInt(n, \"int32\")", sized.text)
-    @test occursin("\"m\": StaticInt(m, \"uint8\")", sized.text)
-    # An `int` already reads as the default integer.
-    @test occursin("\"k\": StaticInt(k)", sized.text)
+    @test occursin("\"n\": np.asarray(n, dtype=np.int32)[()]", sized.text)
+    @test occursin("\"m\": np.asarray(m, dtype=np.uint8)[()]", sized.text)
+    @test occursin("\"k\": np.asarray(k, dtype=np.int64)[()]", sized.text)
+    @test !occursin("StaticInt(", sized.text)
     @test occursin("\"valid\": StaticInt(valid, \"bool\")", computed.text)
     # The nested kernel's formal is checked, at the dtype the value records.
     @test occursin("jnp.asarray(_rk_static_array(valid)).dtype == jnp.bool_", computed.text)

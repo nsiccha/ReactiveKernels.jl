@@ -101,6 +101,13 @@ struct _JaxCellData
     plate::Int
     recipe::Int
 end
+# A traced integer of the prepared data, by its keys: a prepared integer
+# scalar, or integer arithmetic of such scalars. A use that needs it while
+# tracing records those keys (`_jax_static_scalar!`), and the module is
+# emitted again with them as `StaticInt`s.
+struct _JaxPreparedScalar
+    keys::Vector{String}
+end
 # An integer array, including a ragged array of integer arrays. Bounds are
 # computed over its prepared representation, not over a Julia exemplar.
 _jax_integer_data(@nospecialize(T)) = T isa Type &&
@@ -280,7 +287,7 @@ def _rk_broadcast_length(*lengths):
     return n
 """
 const _JAX_BROADCAST_CELL_AXIS = """
-def _rk_broadcast_cell_axis(value, shape):
+def _rk_broadcast_cell_axis(value: Any, shape: tuple) -> Any:
     def widen(x):
         rank = len(shape)
         return x if x.shape[:rank] == shape else jnp.broadcast_to(x, shape + x.shape[rank:])
@@ -597,12 +604,21 @@ mutable struct _JaxModule
     path::Vector{Tuple{Plan,Recipe}}
     failure_paths::IdDict{Any,Vector{Tuple{Plan,Recipe}}}
     regions::Vector{_JaxSourceRegion}
+    # The prepared integer scalars this emission keeps static (`StaticInt`);
+    # those `prepare_data` returns traced, those the functions read traced,
+    # and those a use needed while tracing (`_jax_static_scalar!`,
+    # `_JaxStaticScalars`).
+    static_scalars::Set{String}
+    traced_entries::Set{String}
+    dynamic_scalars::Set{String}
+    scalar_demands::Set{String}
 end
 _JaxModule(layout::Symbol = :default) = _JaxModule(layout, String[], Dict{Any,Any}(), Set{String}(), 0,
                           Dict{Int,JAXEmissionError}(), nothing, Set{Symbol}(), Main,
                           Dict{Tuple{Int,Int},JAXEmissionError}(), Set{Tuple{Int,Int}}(),
                           Tuple{Plan,Recipe}[],
-                          IdDict{Any,Vector{Tuple{Plan,Recipe}}}(), _JaxSourceRegion[])
+                          IdDict{Any,Vector{Tuple{Plan,Recipe}}}(), _JaxSourceRegion[],
+                          Set{String}(), Set{String}(), Set{String}(), Set{String}())
 
 # Translation state: the module, the current function scope, the current
 # recipe (for messages) and the module that resolves its source's globals.
@@ -2067,9 +2083,13 @@ function _jax_mask_part(ctx::_JaxContext, x::_PyVal, i::_PyVal; target::Bool = f
     (positions.code, 1, positions)
 end
 
+# An index, or a range's end, of a prepared integer scalar is a `StaticInt`:
+# its bounds are checked and its slice sized while tracing.
+_jax_bound_expr(ctx::_JaxContext, x::_PyVal, dim::Int, index) =
+    _jax_static_scalar!(ctx, _jax_index_expr(ctx, x, dim, index))
 # An index expression in which `end` and `begin` name the bounds of `x`'s
 # dimension `dim`.
-function _jax_bound_expr(ctx::_JaxContext, x::_PyVal, dim::Int, index)
+function _jax_index_expr(ctx::_JaxContext, x::_PyVal, dim::Int, index)
     # A history access may already have resolved its index while checking
     # the storage layout. Reuse it without repeating any emitted effects.
     index isa _PyVal && return index
@@ -3361,7 +3381,8 @@ function _jax_range_ends(ctx::_JaxContext, iter)
     else
         _jax_error("the loop range `", iter, "` has no JAX translation", _jax_where(ctx))
     end
-    (lo, hi)
+    # A loop's trip count is static: a prepared integer end is a `StaticInt`.
+    (_jax_static_scalar!(ctx, lo), _jax_static_scalar!(ctx, hi))
 end
 function _jax_loop_range(ctx::_JaxContext, lo::_PyVal, hi::_PyVal; dynamic::Bool = false)
     lo.static && hi.static && return (lo, hi, "", "")
@@ -3584,6 +3605,8 @@ end
 # branch guards it. Inside such a branch the throw uses the enclosing guard.
 function _jax_conditional(ctx::_JaxContext, condition::_PyVal, then_build, else_build)
     ctx.host === nothing || return _host_conditional(ctx, condition, then_build, else_build)
+    # A prepared Bool deciding a branch decides it while tracing.
+    condition = _jax_static_scalar!(ctx, condition)
     # A condition known while emitting (`n === nothing` on a singleton) takes
     # its arm alone: the other is not translated, as Julia never runs it.
     if condition.code in ("True", "False")
@@ -4304,6 +4327,7 @@ end
 # String calls and interpolation share the same translation, including in
 # exception messages. Do not lower `string` into Julia's printing machinery.
 function _jax_call_positional(ctx::_JaxContext, ::typeof(string), parts::Vector{_PyVal})
+    parts = _jax_static_scalars!(ctx, parts)
     _PyVal("\"\".join([" * join(("str(" * p.code * ")" for p in parts), ", ") * "])",
            String, all(p -> p.static, parts))
 end
@@ -4578,8 +4602,57 @@ _jax_is_indexing(f) = f === getindex || f === view || f === Base.maybeview
 
 _jax_call(ctx::_JaxContext, f, args::Vector{_PyVal}) = _jax_call(ctx, f, args, Pair{Symbol,_PyVal}[])
 
-_jax_call(ctx::_JaxContext, f, args::Vector{_PyVal}, kw) =
+function _jax_call(ctx::_JaxContext, f, args::Vector{_PyVal}, kw)
+    keys = _jax_scalar_keys(args, kw)
+    if !isempty(keys)
+        _jax_scalar_arithmetic(f, args) && return _jax_scalar_result(
+            _jax_note_nonnegative!(ctx, f, args, _jax_call_unnoted(ctx, f, args, kw)), keys)
+        args = _PyVal[_jax_static_scalar!(ctx, a) for a in args]
+        kw = Pair{Symbol,_PyVal}[k => _jax_static_scalar!(ctx, v) for (k, v) in kw]
+    end
     _jax_note_nonnegative!(ctx, f, args, _jax_call_unnoted(ctx, f, args, kw))
+end
+# A prepared integer scalar (`_JaxPreparedScalar`) stays traced through scalar
+# arithmetic, and an integer result keeps its keys. Any other use (a range, a
+# size, an index, a comparison, a branch, a helper's argument) needs it while
+# tracing: `_jax_static_scalar!` records its keys, for the module emitted
+# again with them as `StaticInt`s, and gives this emission a known copy.
+const _JAX_SCALAR_ARITHMETIC = Base.IdSet{Any}(Any[+, -, *, /, \, ^, div, rem, mod, fld, cld,
+    abs, abs2, sign, inv, min, max, muladd, fma, float, exp, log, sqrt, cbrt, log1p, expm1,
+    log2, log10, exp2, Base.literal_pow, Base.add_sum, Base.mul_prod, identity, zero, one,
+    _rw_float])
+_jax_number_type(v::_PyVal) = v.T isa DataType && v.T <: Type && v.T.parameters[1] isa Type &&
+    v.T.parameters[1] <: Number
+# A stable rewrite of such arithmetic (`log(1 + n)`) is arithmetic too, and
+# `_rw_float` reads only its operands' types. A
+# declared type's check reads only the value's dtype and rank, which a traced
+# value has while tracing too; `_input_check` runs a check whose calls are
+# classified as they are made.
+_jax_scalar_arithmetic(f, args::Vector{_PyVal}) = f in _JAX_SCALAR_ARITHMETIC ||
+    f isa Type && f <: Number || f === convert && length(args) == 2 && _jax_number_type(args[1]) ||
+    f isa _JaxElementwiseStableForm || _authored_check(f) || f === _input_check
+function _jax_scalar_keys(args::Vector{_PyVal}, kw)
+    keys = String[]
+    for v in args
+        v.origin isa _JaxPreparedScalar && union!(keys, v.origin.keys)
+    end
+    for (_, v) in kw
+        v.origin isa _JaxPreparedScalar && union!(keys, v.origin.keys)
+    end
+    keys
+end
+_jax_scalar_result(v::_PyVal, keys) =
+    !v.static && v.origin === nothing && v.T isa Type && v.T <: Integer ?
+        _PyVal(v.code, v.T, false, v.extent, v.limit, v.padded, _JaxPreparedScalar(keys),
+               v.field_extents) : v
+function _jax_static_scalar!(ctx::_JaxContext, v::_PyVal)
+    v.origin isa _JaxPreparedScalar || return v
+    union!(ctx.mod.scalar_demands, v.origin.keys)
+    _PyVal(v.code, v.T, true, v.extent, v.limit, v.padded, nothing, v.field_extents)
+end
+_jax_static_scalars!(ctx::_JaxContext, args::Vector{_PyVal}) =
+    any(a -> a.origin isa _JaxPreparedScalar, args) ?
+        _PyVal[_jax_static_scalar!(ctx, a) for a in args] : args
 function _jax_call_unnoted(ctx::_JaxContext, f, args::Vector{_PyVal}, kw)
     if any(_jax_qr_object, args)
         if isempty(kw) && f === Matrix && length(args) == 1 && only(args).T <: _JaxImplicitQ
@@ -7310,6 +7383,7 @@ end
 # length); otherwise the range is refused here rather than emitted as a
 # `jnp.arange` that JAX rejects when it traces the module.
 function _jax_call_positional(ctx::_JaxContext, ::Colon, args::Vector{_PyVal})
+    args = _jax_static_scalars!(ctx, args)
     a, b = args[1], args[end]
     limited = !isempty(b.limit) && (length(args) == 2 || args[2].code == "1")
     unit = length(args) == 2 || args[2].code == "1"
@@ -9423,6 +9497,10 @@ function _jax_call_positional(ctx::_JaxContext, ::typeof(Base.afoldl), args::Vec
     end
 end
 function _jax_call_positional(ctx::_JaxContext, ::typeof(tuple), args::Vector{_PyVal})
+    # Tuple literals, record fields and splatted varargs are built here, not
+    # through `_jax_call`; a prepared scalar in one (a shape `(n,)`, a range
+    # end) is needed while tracing.
+    args = _jax_static_scalars!(ctx, args)
     T = Tuple{(_jax_argument_type(a) for a in args)...}
     any(_jax_translation_only, args) &&
         return _PyVal("<tuple>", _JaxAggregate(T, args), all(a -> a.static, args))
@@ -11320,6 +11398,9 @@ Such a module casts its float inputs to `float32`, `prepare_data` returns
 64-bit mode (`jax_enable_x64`) unless it rounds an `fma` once, which takes
 a float64 product. With that mode off, 64-bit integer dtypes become their
 32-bit counterparts. Narrower integer dtypes keep their width and signedness.
+A prepared 64-bit integer scalar that only arithmetic reads, traced in a
+`Float64` module, stays a `StaticInt` here: a value outside int32 raises
+`OverflowError` instead of wrapping.
 The module's floats stay float32 where another module turned x64 on. Its results carry
 float32 rounding: compare it with the `Float64` module of the same program at
 a tolerance relative to `eps(Float32)` and the size of the value.
@@ -11513,14 +11594,19 @@ function _jax_module_source(plans, types, constants, docstring::String; data = n
     cells = Dict{Int,Set{Int}}()
     cell_reasons = Dict{Tuple{Int,Int},JAXEmissionError}()
     host_constants = Set{Int}()
+    # The prepared integer scalars a use needs while tracing (`_JaxStaticScalars`).
+    static_scalars = Set{String}()
     while true
         try
             return _jax_module_text(plans, types, constants, docstring,
                                     (data, excluded, defs, untranslated, keep, reasons,
                                      promoted, cells, cell_reasons, definitions_module, host_constants);
-                                    function_docs, source_regions, rejecting, layout)
+                                    function_docs, source_regions, rejecting, layout, static_scalars)
         catch e
-            if e isa _HostUnsupportedDefinition && !haskey(untranslated, e.name)
+            if e isa _JaxStaticScalars
+                issubset(e.keys, static_scalars) && throw(something(e.error, e))
+                union!(static_scalars, e.keys)
+            elseif e isa _HostUnsupportedDefinition && !haskey(untranslated, e.name)
                 untranslated[e.name] = e.error
             elseif e isa _HostUnsupported && !(e.recipe in excluded)
                 push!(excluded, e.recipe)
@@ -11713,10 +11799,42 @@ import numpy as np
 import scipy.special as ssp
 """
 
+# The prepared integer scalars an emission's uses needed while tracing
+# (`_jax_static_scalar!`), or, when it failed (`error`) while some were traced
+# and no use named them, all those: `_jax_module_source` emits the module
+# again with them as `StaticInt`s, and the same failure then is the module's.
+struct _JaxStaticScalars <: Exception
+    keys::Set{String}
+    error::Any
+end
 function _jax_module_text(plans, types, constants, docstring::String, prepare;
                           function_docs = NamedTuple(), source_regions = _JaxSourceRegion[],
-                          rejecting = (), layout = :default)
+                          rejecting = (), layout = :default, static_scalars = Set{String}())
     mod = _JaxModule(layout)
+    union!(mod.static_scalars, static_scalars)
+    text = try
+        _jax_module_text!(mod, plans, types, constants, docstring, prepare;
+                          function_docs, source_regions, rejecting, layout)
+    catch e
+        _jax_static_scalars_needed(mod, e)
+        rethrow()
+    end
+    _jax_static_scalars_needed(mod, nothing)
+    text
+end
+function _jax_static_scalars_needed(mod::_JaxModule, e)
+    isempty(mod.scalar_demands) || throw(_JaxStaticScalars(copy(mod.scalar_demands), e))
+    e isa JAXEmissionError && !isempty(mod.dynamic_scalars) &&
+        throw(_JaxStaticScalars(union(mod.dynamic_scalars, mod.traced_entries), e))
+    # `prepare_data` is emitted first: an integer it returns traced that no
+    # function reads traced (a value `keep` names, one no function reads)
+    # stays a `StaticInt`, as before.
+    e === nothing && !issubset(mod.traced_entries, mod.dynamic_scalars) &&
+        throw(_JaxStaticScalars(setdiff(mod.traced_entries, mod.dynamic_scalars), nothing))
+    nothing
+end
+function _jax_module_text!(mod::_JaxModule, plans, types, constants, docstring::String, prepare;
+                           function_docs, source_regions, rejecting, layout)
     append!(mod.regions, source_regions)
     union!(mod.used, ("jax", "jnp", "jsp", "np", "ssp", "scipy"))
     bodies = String[]
@@ -11900,7 +12018,12 @@ function _jax_prepared_functions!(mod::_JaxModule, bodies, functions, plans, typ
     for name in keep
         cid = canon_id(p1.graph, _jax_keep_value(p1.graph, name).id)
         index = findfirst(v -> canon_id(p1.graph, v.id) == cid, split.constants)
-        index === nothing || (mod.helper_names[(:prepared_name, name)] = prepared_names[index])
+        index === nothing && continue
+        mod.helper_names[(:prepared_name, name)] = prepared_names[index]
+        # The caller reads a kept value outside the module's functions, where
+        # its uses are unknown (RKPPL's `dimension(prepared)` sizes a vector),
+        # so a kept integer scalar stays a `StaticInt`.
+        push!(mod.static_scalars, prepared_names[index])
     end
     # The boundary values' types: those of one binding's values, when `data`
     # gives them; else those the translation infers. Plate cells' values that
@@ -12192,6 +12315,12 @@ _jax_dtype_name(::Type{Bool}) = "bool"
 const _JAX_INTEGER_DTYPES = Dict(T => lowercase(string(T)) for T in
     (Int8, UInt8, Int16, UInt16, Int32, UInt32, Int64, UInt64))
 _jax_dtype_name(T::Type{<:Integer}) = get(_JAX_INTEGER_DTYPES, T, "int64")
+# Whether a prepared integer scalar can be traced: its dtype must survive in
+# the module. Without x64 (a `float_type = Float32` module) JAX narrows a
+# 64-bit value to 32 bits silently (2^33 + 5 becomes 5), so a 64-bit integer
+# stays a `StaticInt` there: one int32 cannot hold raises `OverflowError`.
+_jax_traceable_integer(@nospecialize(T)) = T === Bool ||
+    T isa Type && haskey(_JAX_INTEGER_DTYPES, T) && (sizeof(T) < 8 || _jax_float_type() === Float64)
 _jax_dtype_name(::Type{Float32}) = "float32"
 # Every other float is the module's float type (`jax_source`'s `float_type`).
 _jax_dtype_name(::Type{<:AbstractFloat}) = _jax_float_name()
@@ -12231,10 +12360,14 @@ function _jax_function!(mod::_JaxModule, fname, p::Plan, types, w; reserve::Bool
             keyed ? names[k] : (push!(scope.used, names[k]); names[k])
         param = keyed ? _jax_param_name(scope.used, key; stable = false) : key
         push!(params, param); push!(inputs, key => T); push!(input_locals, param)
-        # A host input is a known value. A prepared integer is a `StaticInt`
+        # A host input is a known value. A prepared integer scalar used only
+        # in arithmetic is traced, as any other number of the data; one that a
+        # use needs while tracing (a shape, a range, a branch) is a `StaticInt`
         # (`prepare_data`), an `int` under `jax.jit` too, so it is known while
-        # tracing (a shape test on it decides then).
-        static = host || names !== nothing && T isa Type && T <: Integer
+        # tracing (`_jax_static_scalar!`).
+        scalar = !host && keyed && _jax_traceable_integer(T) && !(key in mod.static_scalars)
+        scalar && push!(mod.dynamic_scalars, key)
+        static = host || names !== nothing && T isa Type && T <: Integer && !scalar
         _jax_with_function_guard(scope, guard) do
             for declaration in _authored_boundary_declarations(p.graph, v)
                 _jax_authored_argument(ctx, declaration.type, _PyVal(param, T, static); boundary = true)
@@ -12299,7 +12432,7 @@ function _jax_function!(mod::_JaxModule, fname, p::Plan, types, w; reserve::Bool
         fields = record_lengths ? foldl((m, (j, F)) -> F <: AbstractVector ? m | 1 << (j - 1) : m,
                                         enumerate(fieldtypes(eltype(T))); init = 0) : 0
         scope.values[canon_id(p.graph, v.id)] = _PyVal(param, T, static, extent, "", fields,
-            prepared ? _JaxOrigin(key, nothing, "0") : nothing)
+            prepared ? _JaxOrigin(key, nothing, "0") : scalar ? _JaxPreparedScalar([key]) : nothing)
         # Callers may pass NumPy arrays; JAX indexes only its own arrays by a
         # traced index.
         if _jax_is_array(T) && (eltype(T) <: Number || _jax_ragged(T))

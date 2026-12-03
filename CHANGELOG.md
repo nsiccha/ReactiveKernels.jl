@@ -16,6 +16,23 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.511
+
+A prepared integer or `Bool` scalar that a `jax_source` module's functions
+read only in arithmetic (`q * n`, `log(n + 1)`, `k * x`) is now a traced
+value of its dtype in `prepare_data`'s result, no longer a `StaticInt`. One
+jitted function serves every value; before, each new value retraced and
+recompiled. A scalar any of the module's functions needs while tracing (a
+size, a range or loop bound, an index, a branch or comparison, a helper's
+argument, a plate's extent) stays a `StaticInt` for all of them. So does a
+value `keep` names, which the caller reads outside the functions (RKPPL's
+`dimension(prepared)` and `parameters(prepared)`), and a 64-bit integer in a
+`float_type = Float32` module, where JAX would narrow a traced value to 32
+bits. **Breaking:** a traced key reads as a NumPy scalar (`np.int64`,
+`np.int32`, `np.uint8`, `np.bool_`), not a `StaticInt`; `int(...)` reads
+both. Your own code that needs one while JAX traces, such as a size inside
+your `jax.jit` step, should read it from the raw data or name it in `keep`.
+
 ## 0.1.510
 
 `cpp_source` broadcasts supported scalar calls over scalars and vectors in kernels
