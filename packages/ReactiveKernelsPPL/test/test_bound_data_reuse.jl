@@ -260,17 +260,22 @@ end
         collected_heap_bytes()
         discarded_graph_metadata(owner, 1_000)
         before = collected_heap_bytes()
-        discarded_graph_metadata(owner, 1_000)
-        after = collected_heap_bytes()
-        # A callback per graph retained another 64 KiB on the second batch.
-        @test after - before < 32_000
+        sizes = Int[]
+        for _ in 1:8
+            discarded_graph_metadata(owner, 1_000)
+            push!(sizes, collected_heap_bytes())
+        end
+        # Amortized cleanup may retain weak metadata between sweeps, but it
+        # stays bounded. A callback per graph adds another 512 KiB here.
+        @test maximum(sizes) - before < 256_000
         graph = Graph()
         cache = ReactiveKernels._graph_binding_cache(Dict{Any,Any}, graph, owner.cache_owner)
-        @test length(owner.cache_owner.entries) == 1
+        registrations = length(owner.cache_owner.entries)
         @test ReactiveKernels._graph_binding_cache(Dict{Any,Any}, graph, owner.cache_owner) === cache
-        @test length(owner.cache_owner.entries) == 1
-        println("graph cleanup live heap: first1000=", before, " second1000=", after,
-            " delta=", after - before)
+        @test length(owner.cache_owner.entries) == registrations
+        @test count(entry -> last(entry).value !== nothing, owner.cache_owner.entries) == 1
+        println("graph cleanup live heap: warm1000=", before, " batches=", sizes,
+            " maximum_delta=", maximum(sizes) - before)
     end
 end
 

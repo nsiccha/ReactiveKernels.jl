@@ -236,6 +236,7 @@ end
 mutable struct _GraphBindingOwner
     entries::Vector{Tuple{WeakRef,WeakRef}}
     identity::UInt
+    cleanup_at::Int
 end
 
 function _release_graph_bindings!(owner::_GraphBindingOwner)
@@ -252,12 +253,13 @@ end
 function _initialize_graph_binding_owner!(owner::_GraphBindingOwner)
     empty!(owner.entries)
     owner.identity = objectid(owner)
+    owner.cleanup_at = 16
     finalizer(_release_graph_bindings!, owner)
     owner
 end
 
 _GraphBindingOwner() =
-    _initialize_graph_binding_owner!(_GraphBindingOwner(Tuple{WeakRef,WeakRef}[], 0))
+    _initialize_graph_binding_owner!(_GraphBindingOwner(Tuple{WeakRef,WeakRef}[], 0, 0))
 
 # The bound preparations plain `prepare(g; bound)` reuses, and the unbound
 # kernel a positional `KernelSpec` call runs. The graph holds them,
@@ -313,9 +315,13 @@ function _graph_binding_cache(make, g::Graph, owner::_GraphBindingOwner)
             ref.value === owner && return value[]
         end
         value = Ref{Any}(make())
-        # A cache miss is the only registration point. Remove dead slots here
-        # so repeated discarded catalogues do not accumulate cleanup metadata.
-        filter!(entry -> last(entry).value !== nothing, owner.entries)
+        # Sweep only after enough registrations to pay for the traversal.
+        # Scanning on every miss would be quadratic for retained catalogues;
+        # doubling the live length gives amortized constant cleanup work.
+        if length(owner.entries) >= owner.cleanup_at
+            filter!(entry -> last(entry).value !== nothing, owner.entries)
+            owner.cleanup_at = max(16, 2length(owner.entries))
+        end
         push!(owner.entries, (WeakRef(table), WeakRef(value)))
         push!(entries, (WeakRef(owner), value))
         value[]
