@@ -16,6 +16,18 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.494
+
+`jax_source` keeps ragged lane sums when an inner observation plate reads
+one scalar per outer row, including a scalar captured from that row. Bound
+scalar columns can decide the lane branches alongside ragged data. Scalar
+columns broadcast over outer rows without constraining inner row lengths;
+an empty outer axis skips even an incompatible inner data row.
+
+This also keeps censored ReactiveKernelsPPL observations on the lane path
+with an ordinary scalar scale and the named upper bound `Inf`. Emitted
+source and trace bodies remain bounded as row counts and row lengths grow.
+
 ## 0.1.493
 
 Cell factoring uses the types of bound inputs when composing producer plates.
