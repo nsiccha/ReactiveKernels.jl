@@ -4,14 +4,9 @@ Companion to [JAX source](jax.md): the data-only Julia that `prepare_data` runs 
 
 ## Data-only functions
 
-Character literals and predicates retain Julia's `Char` semantics. Raw `Char`
-inputs to `prepare_data` are single-character Python strings; character arrays
-can be lists of those strings. Preparation stores them as `uint32` values using
-Julia's packed UTF-8 representation (`reinterpret(UInt32, c)`), so character
-arrays can cross `jit` and `vmap`. An `np.uint32` input accepts that storage
-directly, including malformed Julia characters. The emitted functions use the
-stored representation. A character remains distinct from a string or integer
-in Julia comparisons.
+`Char` inputs accept single-character Python strings or `np.uint32` packed
+UTF-8 (`reinterpret(UInt32,c)`); arrays accept lists. Prepared/device values
+use `uint32`, preserving malformed characters and Julia comparisons.
 
 Host `findfirst(predicate, vector)` returns the first matching one-based index or `nothing`. Captured predicates (`isequal(label)`, `Base.Fix1`, `Base.Fix2`) work in positional kernels too: `plate(values) do value; Int(findfirst(isequal(value), levels)); end`. Labels and vector lengths remain runtime inputs.
 
