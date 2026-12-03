@@ -16,6 +16,14 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.508
+
+A JAX gather by a `Bool` mask (`x[mask]`, `x[x .> c]`) no longer raises
+`BoundsError: index outside selected row` when the mask selects a vector's
+first entry. The selected-row check of 0.1.497 compared the mask's zero-based
+positions as one-based indices; it now checks them against the row length
+as zero-based positions. Integer index vectors keep their one-based check.
+
 ## 0.1.507
 
 Kernel endpoint bodies now accept statement-level `@recipe` metadata. The
