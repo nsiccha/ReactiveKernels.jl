@@ -1397,10 +1397,22 @@ end
 _jax_expr(ctx::_JaxContext, ::Val{:vect}, ex) =
     _jax_function_call(ctx, Base.vect, _PyVal[_jax_expr(ctx, a) for a in ex.args])
 function _jax_function_call(ctx::_JaxContext, ::typeof(Base.vect), values::Vector{_PyVal})
-    T = isempty(values) ? Float64 : promote_type((_jax_eltype(v.T) for v in values)...)
+    T = isempty(values) ? Float64 : promote_type((_jax_argument_type(v) for v in values)...)
     isempty(values) && ctx.host !== nothing && return _host_list(ctx, Vector{T})
     isempty(values) && return _PyVal("jnp.zeros((0,), dtype=" * _jax_dtype(T) * ")", Vector{T})
     v = _PyVal("jnp.stack([" * join((v.code for v in values), ", ") * "])", Vector{T})
+    if ctx.host === nothing && T <: AbstractVector{<:Number}
+        # A literal's rows remain vectors for Julia dispatch. Their logical
+        # lengths travel beside the stacked values, including inside a plate.
+        v = _jax_bind!(ctx, :literal_rows, v)
+        lengths = "jnp.asarray([" * join((isempty(a.extent) ? v.code * ".shape[1]" : a.extent
+                                          for a in values), ", ") * "])"
+        # A surrounding plate must stack this two-level lengths tree along
+        # with its values, rather than substitute batched inputs into it.
+        sizes = _jax_fresh(ctx, :literal_lengths)
+        _jax_emit!(ctx, sizes * " = (" * string(length(values)) * ", " * lengths * ")")
+        return _jax_group_value(v.code, v.T, _jax_length_pair(sizes)...)
+    end
     all(v -> _jax_is_scalar(v.T), values) ? _jax_row_shape(v, (length(values),)) : v
 end
 
@@ -1535,6 +1547,23 @@ function _jax_index(ctx::_JaxContext, x::_PyVal, indices; target::Bool = false)
     !target && _jax_adjoint_vector(x.T) && (x = _jax_row_matrix(x))
     prefix = target ? nothing : _jax_prefix(ctx, x, indices)
     prefix === nothing || return prefix
+    # A record table's own axis is separate from the lengths of its fields.
+    # Resolve `end` on that axis before projecting any field columns.
+    if ctx.host === nothing && !target && x.T <: AbstractVector &&
+       x.origin isa _JaxRecordLayout && length(indices) == 1 &&
+       !_jax_written_slice(only(indices))
+        i = _jax_bound_expr(ctx, _jax_record_axis(x), 1, only(indices))
+        indices = [i]
+        if !_jax_columns(x.T) && i.T isa Type && i.T <: Integer && i.T !== Bool
+            at = _jax_minus_one(_jax_bind!(ctx, :record_index, i))
+            select(code) = "jax.tree_util.tree_map(lambda a: a[" * at * "], " * code * ")"
+            lengths = isempty(x.extent) ? "" : select(x.extent)
+            layout = _JaxRecordLayout(x.origin.fields, "", 0)
+            row = _PyVal(select(x.code), eltype(x.T), false, lengths, "",
+                         _jax_padded_fields(x), layout)
+            return _jax_bind_record_entry(ctx, row)
+        end
+    end
     # Tuple arrays cross to JAX as columns. Host arrays retain their rows,
     # except for a named scan's outputs, which are stacked as columns too.
     if _jax_columns(x.T) && (ctx.host === nothing || eltype(x.T) <: NamedTuple)
@@ -9511,6 +9540,8 @@ for (f, position) in ((first, 1), (last, 0))
         end
         _jax_is_array(x.T) && ndims(x.T) == 1 && (!_jax_ragged(x.T) || x.origin isa _JaxDenseRows) ||
             return _jax_traceable_or_lowered(ctx, $f, args)
+        ctx.host === nothing && _jax_is_tuple(eltype(x.T)) &&
+            return _jax_index(ctx, x, [$position == 1 ? 1 : :end])
         # A padded vector's last entry is the one at its length.
         isempty(x.extent) || $position == 1 ||
             return _PyVal(_py_atom(x.code) * "[" * _py_infix("-", [x.extent, "1"]) * "]",

@@ -233,6 +233,7 @@ const _MATRIX_CORE_TESTS = (
     "test_jax_row_products.jl",
     "test_jax_constant_preparation.jl",
     "test_jax_record_plates.jl",
+    "test_jax_record_selection.jl",
     "test_jax_empty_records.jl",
     "test_jax_mapped_records.jl",
     "test_jax_vec_records.jl",

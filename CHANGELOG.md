@@ -16,6 +16,16 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.495
+
+JAX `first`, `last` and scalar indexing select whole records from a plate,
+including nested records. Reads preserve each field's logical lengths;
+`last` and `end` use the record table's logical axis when it is padded.
+
+Vector literals with vector elements retain their Julia nesting for helper
+dispatch. Their row lengths travel with the stacked values through plates,
+so subsequent nested helpers and writes see the same structure as Julia.
+
 ## 0.1.494
 
 `jax_source` keeps ragged lane sums when an inner observation plate reads
