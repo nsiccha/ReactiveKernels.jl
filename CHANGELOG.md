@@ -16,6 +16,17 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.522
+
+Portable `cpp_source` supports concrete numerical tuple and named-tuple inputs
+and outputs, dense matrices, and multiple WANTs through generated C records.
+`cpp_header` exposes the matching declarations; the maintained C exporter retains
+them as `kernel.h`. Existing scalar/vector-only signatures are unchanged.
+Aggregate output publication validates every destination and stages array values
+before writing, permitting input-buffer reuse and preserving all outputs on failure.
+Tuple fields retain array ownership independently. Matrix allocation, copy and
+indexed writes share storage support with the ODE emitter and keep dimensions at runtime.
+
 ## 0.1.521
 
 A typed kernel reached through another kernel's call keeps its argument

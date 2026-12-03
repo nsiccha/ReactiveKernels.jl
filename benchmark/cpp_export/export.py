@@ -77,6 +77,16 @@ def main():
     if notices:
         kernel = output / "kernel.c"
         kernel.write_text("\n\n".join(notices) + "\n\n" + kernel.read_text())
+    # Kept in comments through preprocessing, from the very layout that emits
+    # the entry point. Consumers include this header in a separate C unit;
+    # llvm-cbe's internal type names are not part of the public interface.
+    headers = dict.fromkeys(re.findall(
+        r"/\* RK_CPP_C_HEADER\n(.*?)\*/",
+        (output / "translation-unit.ii").read_text(), flags=re.DOTALL))
+    artifacts = ["translation-unit.ii", "primal.ll", "enzyme.ll", "optimized.ll", "kernel.c"]
+    if headers:
+        (output / "kernel.h").write_text("\n".join(headers))
+        artifacts.append("kernel.h")
     versions = {}
     tool_binaries = {}
     for name, tool in (("clang", args.clang), ("opt", args.opt), ("cbe", args.cbe)):
@@ -89,8 +99,7 @@ def main():
         "enzyme_plugin": str(enzyme), "enzyme_plugin_sha256": digest(enzyme),
         "versions": versions, "tool_binaries": tool_binaries, "commands": commands,
         "artifacts": {name: digest(output / name)
-                      for name in ("translation-unit.ii", "primal.ll", "enzyme.ll",
-                                   "optimized.ll", "kernel.c")},
+                      for name in artifacts},
         "acceptance": "Source export only; numerical, error, ABI and platform checks are separate.",
     }
     (output / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")

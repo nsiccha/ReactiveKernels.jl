@@ -174,6 +174,8 @@ const KERNELS = (
         "const double* y, int64_t n, const double* ts, int64_t m", "y, n, ts, m"),
     (cpp_ode_row, :result, "row", (VECTOR..., Int64, Int64),
         "const double* ts, int64_t m, int64_t row, int64_t column", "ts, m, row, column"),
+    (cpp_ode_write, :result, "write", VECTOR, "const double* ts, int64_t m", "ts, m"),
+    (cpp_ode_copy, :result, "copy", VECTOR, "const double* ts, int64_t m", "ts, m"),
 )
 scalar_want(want) = want === :result
 
@@ -243,8 +245,6 @@ end
                     (cpp_ode_float_limit, :result, "the step limit of `rk_ode_rk45_tol` has type `Float64`"),
                     (cpp_ode_scalar_state, :result, "the initial state of `rk_ode_rk45_tol` has type `Float64`"),
                     (cpp_ode_slice, :column, "a matrix slice is not translated yet"),
-                    (cpp_ode_write, :result, "writing a matrix element is not translated yet"),
-                    (cpp_ode_copy, :result, "copying a matrix is not translated yet"),
                     (cpp_ode_vector_size, :result, "size of a Vector{Float64} is not translated yet"))
                 error = try
                     cpp_source(kernel; want, name = :refused, runtime)
@@ -334,6 +334,10 @@ end
 
                 @testset "matrix reads" begin
                     times = [0.5, 1.0, 2.0]
+                    @test both("write", times) == (0, 2.0)
+                    copy_status, copy_value = both("copy", times)
+                    @test copy_status == 0
+                    @test isapprox(copy_value, exp(-0.5); rtol = 1e-6)
                     status, flat = both("oscillation", [1.0, 0.0], 0.0, times, 1.5, 1e-8, 1e-8, 100000)
                     status, summary = both("shape", [1.0, 0.0], times, 1.5)
                     @test status == 0

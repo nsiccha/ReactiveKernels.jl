@@ -300,6 +300,7 @@ const _MATRIX_CORE_TESTS = (
     "test_cpp_portable.jl",
     "test_cpp_broadcast.jl",
     "test_cpp_authored_errors.jl",
+    "test_cpp_aggregate.jl",
     "test_cpp_ifelse.jl",
     "test_cpp_log1mexp.jl",
     "test_cpp_type_constants.jl",
