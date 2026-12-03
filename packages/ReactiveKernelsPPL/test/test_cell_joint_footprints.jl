@@ -219,9 +219,8 @@ end
 Base.getproperty(r::ComputedRows, s::Symbol) =
     s === :weight1 ? 2 .* getfield(r, :w) : getfield(r, s)
 
-function weighted_fixture(law, spelling)
-    n, index1, weight1 = [3, 2], [[1, 3], [2]], [[0.5, 0.25], [2.0]]
-    y = [[0.1, 0.2], [0.3]]
+function weighted_fixture(law, spelling; n = [3, 2], index1 = [[1, 3], [2]],
+                          weight1 = [[0.5, 0.25], [2.0]], y = [[0.1, 0.2], [0.3]])
     L = GlobalRef(@__MODULE__, law)
     data, ast = if spelling === :columns
         (; n, index1, weight1, y), quote
@@ -313,6 +312,45 @@ term_value(fx, v, i, t) = -log(2pi) / 2 - log(0.2) -
     fx = weighted_fixture(:IdentityLaw, :computed)
     f = prepare_cell_factors(fx.built, fx.bound, :y; locality = :error)
     @test_throws ReactiveKernels.PartitionLocalityError prepare_cell_factor_query(f, 1)
+end
+
+@testset "weighted joint cell factors retain runtime sizes and empty rows" begin
+    for spelling in (:columns, :namedtuple)
+        bodies = Int[]
+        for len in (3, 20, 200)
+            fx = weighted_fixture(:IdentityLaw, spelling;
+                n = [len, 0], index1 = [[1, len, 1], Int[]],
+                weight1 = [[-0.5, 0.25, 1.5], Float64[]],
+                y = [[0.1, -0.2, 0.3], Float64[]])
+            f = prepare_cell_factors(fx.built, fx.bound, :y; locality = :error)
+            @test length(cell_reductions(f)) == 1
+            term = prepare_cell_factor_query(f, 1)
+            footprint = partition_footprint_kernel(term.kernel)
+            cell = prepare_cell_query(fx.built, fx.bound, :y; locality = :error)
+            for i in eachindex(fx.n)
+                rows = reduction_rows(f, 1, i)
+                @test length(rows) == length(fx.index1[i])
+                total = 0.0
+                for t in eachindex(rows)
+                    coordinate = fx.offsets[i] + fx.index1[i][t]
+                    tracked = ReadVector(copy(fx.u), Int[])
+                    value = Base.invokelatest(term, tracked, i, t)
+                    @test value ≈ term_value(fx, fx.u, i, t)
+                    @test unique(tracked.reads) == [coordinate]
+                    @test Base.invokelatest(footprint, fx.u, i, t).unconstrained == [coordinate]
+                    total += value
+                end
+                @test total ≈ Base.invokelatest(cell, fx.u, i)
+            end
+            ad = prepare_ad(term.kernel, AutoEnzyme(; mode = Enzyme.Reverse), fx.u, 1, 3;
+                active = :unconstrained)
+            value, gradient = ad_value_and_gradient(ad, fx.u, 1, 3)
+            @test value ≈ term_value(fx, fx.u, 1, 3)
+            @test gradient ≈ central(u -> term_value(fx, u, 1, 3), fx.u) atol = 1e-8 rtol = 1e-6
+            push!(bodies, astsize(code_expr(term.kernel)) + astsize(code_expr(footprint)))
+        end
+        @test allequal(bodies)
+    end
 end
 
 include("cell_joint_jax.jl")

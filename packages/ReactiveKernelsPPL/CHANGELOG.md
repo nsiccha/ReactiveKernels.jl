@@ -16,6 +16,14 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.1.326
+
+`prepare_cell_factors` again exposes row terms for weighted observations of
+joint cell latents, with weights and indices in separate columns or in
+per-cell NamedTuples. Term values, packed-coordinate footprints and ordinary
+gradients support repeated indices and empty rows as data sizes change.
+Requires ReactiveKernels 0.1.493 for the bound-input composition repair.
+
 ## 0.1.325
 
 `L[i] ~ LKJCholesky(K, eta)` declares one correlation factor per cell in
