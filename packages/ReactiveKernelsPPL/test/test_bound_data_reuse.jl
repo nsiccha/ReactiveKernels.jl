@@ -1,5 +1,5 @@
 module BoundDataReuseTests
-using ReactiveKernels, ReactiveKernelsPPL, Test
+using ReactiveKernels, ReactiveKernelsPPL, Serialization, Test
 
 const calls = Ref(0)
 function support(x)
@@ -244,6 +244,26 @@ end
         println("graph payload live heap: before=", before, " after20=", after,
             " delta=", after - before)
     end
+end
+
+@testset "copied graphs rebuild binding cache identities" begin
+    graph = Graph()
+    owner = ReactiveKernelsPPL._BindingData()
+    owner.values[:authored] = [1.0, 2.0]
+    original = ReactiveKernels._graph_binding_cache(Dict{Any,Any}, graph, owner)
+    original[:temporary] = [3.0, 4.0]
+    io = IOBuffer()
+    serialize(io, (graph, owner))
+    seekstart(io)
+    for (copy_graph, copy_owner) in (deepcopy((graph, owner)), deserialize(io))
+        cache = ReactiveKernels._graph_binding_cache(Dict{Any,Any}, copy_graph, copy_owner)
+        @test isempty(cache)
+        @test length(copy_graph.preparations.bindings.entries) == 1
+        @test ReactiveKernels._graph_binding_cache(Dict{Any,Any}, copy_graph, copy_owner) === cache
+        @test copy_owner.values[:authored] == owner.values[:authored]
+        @test copy_owner.values[:authored] !== owner.values[:authored]
+    end
+    @test original[:temporary] == [3.0, 4.0]
 end
 
 @testset "discarded catalogues release graphs while live queries retain their values" begin

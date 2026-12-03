@@ -225,9 +225,13 @@ end
 mutable struct _GraphBindingCaches
     entries::Dict{UInt,Vector{Tuple{WeakRef,Base.RefValue{Any}}}}
     dirty::Bool
+    identity::UInt
 end
-_GraphBindingCaches() =
-    _GraphBindingCaches(Dict{UInt,Vector{Tuple{WeakRef,Base.RefValue{Any}}}}(), false)
+function _GraphBindingCaches()
+    table = _GraphBindingCaches(Dict{UInt,Vector{Tuple{WeakRef,Base.RefValue{Any}}}}(), false, 0)
+    table.identity = objectid(table)
+    table
+end
 
 function _binding_cache_finalizer(table_ref::WeakRef, value_ref::WeakRef)
     function release(_)
@@ -273,6 +277,13 @@ end
 function _graph_binding_cache(make, g::Graph, owner)
     lock(_GRAPH_PREPARATIONS_LOCK) do
         table = _graph_preparations_entry(g).bindings
+        # Identity keys and finalizers do not survive copying or serialization.
+        # Retake only these binding caches; the graph's program cache is intact.
+        if table.identity != objectid(table)
+            empty!(table.entries)
+            table.dirty = false
+            table.identity = objectid(table)
+        end
         if table.dirty
             table.dirty = false
             for (id, entries) in table.entries
