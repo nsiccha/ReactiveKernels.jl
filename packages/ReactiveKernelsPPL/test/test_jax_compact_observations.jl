@@ -63,6 +63,18 @@ const CENSORED = :(begin
     end
 end)
 
+# Natural scalar scale and named upper bound: lowering carries the scale
+# and each subject's location as scalar columns beside the ragged data.
+const CENSORED_ROW_SCALARS = quote
+    a ~ Normal(0, 1)
+    s ~ Gamma(2, 1)
+    mu[1:N] .~ Normal.(0, 1)
+    @plate for i in eachindex(g)
+        loc = a .* x[i] .+ mu[i]
+        y[i] .~ censored.(Normal.(loc, s), l[i], Inf)
+    end
+end
+
 bound(ast, data) = bind_data(lower_rkppl(ast, data; conditioned = (:y,)), data)
 
 function check_against_native(ast, helper)
@@ -97,6 +109,10 @@ end
 
 @testset "a censored term over gathered data rows keeps its lanes" begin
     check_against_native(CENSORED, "_rk_ragged_lane_sum")
+end
+
+@testset "per-row scalar operands keep censored ragged lanes" begin
+    check_against_native(CENSORED_ROW_SCALARS, "_rk_ragged_lane_sum")
 end
 
 end

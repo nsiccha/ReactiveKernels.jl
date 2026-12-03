@@ -45,19 +45,22 @@ A local named helper with plain positional arguments (`add!(i, value) = push!(ou
 
 ## Ragged row sums
 
-When each row of a numerical plate sums an inner plate, `prepare_data` can
-group entries across rows by conditions on the bound data. It records row and
-column positions for the actual entries. The compiled function evaluates the
-selected arms and sums the values in their original rows. Shared scalar
-parameters and unresolved comparisons stay in the compiled function.
-Within a group, JAX can batch nested conditions over elementwise arithmetic
-even when visits take different arms. This includes unary numerical rules
-whose primal and first derivative both use supported arithmetic. A cell
-with other operations can still batch a straight-line arm when every visit
-and mapped chain selects it. Otherwise it uses the scalar map.
-The same emitted module serves different row lengths and
-branch decisions. Changing the number of entries in a group can trigger
-recompilation by JAX.
+An outer numerical plate that sums inner plates can group entries by
+bound-data branches. `prepare_data` records row and column positions;
+compiled functions evaluate selected arms and sum in the original rows.
+Shared scalars and unresolved comparisons stay live.
+
+Ragged vectors can mix with scalar columns: one value per outer row, reused
+across its entries. Scalar columns broadcast over outer axes, including
+singleton and empty axes, without constraining inner lengths.
+
+JAX batches nested elementwise conditions within a group, including unary
+rules with supported primal and first-derivative arithmetic. Other cells
+batch a straight-line arm only when every visit and mapped chain selects it;
+otherwise they use a scalar map.
+
+One emitted module serves changed row lengths and branch decisions.
+Changed group sizes can trigger JAX recompilation.
 
 ## Checks decided in prepare_data
 

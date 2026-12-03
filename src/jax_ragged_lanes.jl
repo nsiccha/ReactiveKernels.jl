@@ -4,6 +4,10 @@
 _jax_lane_row_type(T) = T isa Type && T <: AbstractVector &&
     eltype(T) <: AbstractVector && eltype(eltype(T)) <: Real
 
+# A mapped scalar has one value per outer row, shared by that row's entries.
+_jax_lane_scalar_row_type(T) = T isa Type && T <: AbstractVector{<:Real}
+_jax_lane_entry_type(T) = _jax_lane_row_type(T) ? eltype(eltype(T)) : eltype(T)
+
 function _jax_ragged_sum_ports(body, op, port_of)
     length(body.recipes) == 2 && isempty(op.axis_checks) || return nothing
     inner, total = body.recipes
@@ -23,12 +27,14 @@ function _jax_ragged_sum_ports(body, op, port_of)
     ports
 end
 
-# A scalar has no broadcast axis. Either plate may capture it while the
-# other passes it explicitly. Emission checks that every port shared at
-# either level is actually a scalar.
-function _jax_ragged_atomic(op, ports)
+# A scalar has no broadcast axis. A scalar column captured by the inner
+# plate still maps over the outer rows; each row supplies its scalar value.
+# Other inner captures remain shared and emission checks they are scalars.
+function _jax_ragged_atomic(op, ports, types)
     inner = first(op.kernel.plan.recipes).op
-    union(Int[typeof(op).parameters[2]...], (ports[i] for i in typeof(inner).parameters[2]))
+    union(Int[typeof(op).parameters[2]...],
+          (ports[i] for i in typeof(inner).parameters[2]
+           if !_jax_lane_scalar_row_type(types[ports[i]])))
 end
 
 # A branch with separate arm plans binds their inputs by name. Inspect those
@@ -65,7 +71,7 @@ def _rk_lane_domain(columns, condition, nconditions):
     decisions = []
     for i in range(nrow):
         try:
-            values = np.broadcast_arrays(*(col[0 if len(col) == 1 else i] for col in columns))
+            values = np.broadcast_arrays(*(np.atleast_1d(col[0 if len(col) == 1 else i]) for col in columns))
         except ValueError:
             # An empty live outer axis can skip this singleton data row.
             lengths[i] = -1
@@ -311,17 +317,19 @@ function _jax_ragged_lane_sum(ctx, p, op, inputs)
     n = length(op.recipe.inputs)
     base = inputs[1:n]
     whole() = _jax_recipe(ctx, p, op.recipe, op.plate, base)
-    atomic = _jax_ragged_atomic(op.plate, op.nested.ports)
+    atomic = _jax_ragged_atomic(op.plate, op.nested.ports, getproperty.(base, :T))
     mapped = [!(i in atomic) && _jax_is_array(v.T) for (i, v) in enumerate(base)]
     any(mapped) || return whole()
-    for (v, per_row) in zip(base, mapped)
-        supported = per_row ? _jax_lane_row_type(v.T) && !_jax_outer_rows(v) :
+    scalar_rows = [mapped[i] && _jax_lane_scalar_row_type(v.T) && isempty(v.extent)
+                   for (i, v) in enumerate(base)]
+    for (i, (v, per_row)) in enumerate(zip(base, mapped))
+        supported = per_row ? (scalar_rows[i] || _jax_lane_row_type(v.T) && !_jax_outer_rows(v)) :
                               v.T isa Type && v.T <: Real && isempty(v.extent)
         supported || return whole()
     end
     inner = first(op.plate.kernel.plan.recipes)
     ports = op.nested.ports
-    types = [mapped[i] ? eltype(eltype(base[i].T)) : base[i].T for i in ports]
+    types = [mapped[i] ? _jax_lane_entry_type(base[i].T) : base[i].T for i in ports]
     links = [mapped[i] ? nothing : (p, op.recipe.inputs[i]) for i in ports]
     row, col = _jax_fresh(ctx, :row), _jax_fresh(ctx, :col)
     rows, cols, bound = getproperty.(inputs[end-2:end], :code)
@@ -331,11 +339,12 @@ function _jax_ragged_lane_sum(ctx, p, op, inputs)
         v = base[i]
         mapped[i] || return v.code
         a = _py_atom(v.code)
+        r = "(0 if $a.shape[0] == 1 else $row)"
+        scalar_rows[i] && return "$a[$r]"
         size = isempty(v.extent) ? "jnp.full(($a.shape[0],), $a.shape[1])" : _py_atom(v.extent)
         if !(i in op.nested.bound || v.extent in bound_extents || size in sizes)
             push!(sizes, size)
         end
-        r = "(0 if $a.shape[0] == 1 else $row)"
         c = isempty(v.extent) ? "(0 if $a.shape[1] == 1 else $col)" :
                                 "jnp.where($size[$r] == 1, 0, $col)"
         "$a[$r, $c]"
@@ -371,16 +380,32 @@ function _jax_ragged_lane_sum(ctx, p, op, inputs)
     _jax_emit!(ctx, "    $row, $col = position")
     _jax_emit!(ctx, "    return (" * join(args[ports], ", ") * ",)")
     groups = join((v.code for v in inputs[n+1:end-3]), ", ")
-    arrays = [_py_atom(v.code) for (v, m) in zip(base, mapped) if m]
-    widths = "(" * join((a * ".shape[1]" for a in arrays), ", ") * ",)"
+    widths = "(" * join((scalar_rows[i] ? "1" : _py_atom(v.code) * ".shape[1]"
+                          for (i, v) in enumerate(base) if mapped[i]), ", ") * ",)"
     # Lengths that `prepare_data` can read prove the grouped sum valid before
     # it runs (`_rk_ragged_counts`). Proven data then skip its checks and
     # layout branch, whose device-to-host round trips stall the GPU on every
     # call; other data keep both, so their errors still come in program order.
     checked = length(sizes) > 1 || length(op.nested.bound) > 1
     proof = checked ? _jax_ragged_counts_proof(ctx, sizes) : nothing
+    if any(scalar_rows)
+        # Scalar columns contribute an outer axis, not an inner length.
+        # Broadcast before checking inner lengths: an empty outer axis
+        # never visits an otherwise incompatible singleton data row.
+        shapes = [_py_atom(s) * ".shape" for s in sizes]
+        append!(shapes, [_py_atom(base[i].code) * ".shape"
+                        for i in eachindex(base) if scalar_rows[i]])
+        shape = _jax_fresh(ctx, :row_shape)
+        _jax_emit!(ctx, "$shape = np.broadcast_shapes(" * join(shapes, ", ") * ")")
+        # The helper preserves identity when the axis already matches,
+        # retaining the prepared grouped path's lengths identity check.
+        widen = _jax_helper!(ctx, "_rk_broadcast_cell_axis", _JAX_BROADCAST_CELL_AXIS)
+        sizes = [_jax_bind!(ctx, :row_lengths,
+                           _PyVal("$widen($s, $shape)", Vector{Int})).code for s in sizes]
+    end
+    prepared_counts = first(sizes)
     first_check = length(ctx.scope.lines)
-    counts = bound
+    counts = prepared_counts
     if length(sizes) > 1
         ls = _jax_fresh(ctx, :row_lengths)
         _jax_emit!(ctx, "$ls = jnp.broadcast_arrays(" * join(sizes, ", ") * ")")
@@ -399,7 +424,8 @@ function _jax_ragged_lane_sum(ctx, p, op, inputs)
     end
     # The proven path passes the prepared lengths themselves, which
     # `_rk_ragged_lane_sum` recognizes (`lengths is data_lengths`).
-    proof === nothing || _jax_unless_proven!(ctx, first_check, proof, counts == bound ? nothing : counts => bound)
+    proof === nothing || _jax_unless_proven!(ctx, first_check, proof,
+                                           counts == prepared_counts ? nothing : counts => prepared_counts)
     _jax_helper!(ctx, "_rk_any_active", _JAX_ANY_ACTIVE)
     _jax_helper!(ctx, "_rk_ragged_group", _JAX_RAGGED_GROUP)
     run = _jax_helper!(ctx, "_rk_ragged_lane_sum", _JAX_RAGGED_LANE_SUM)
