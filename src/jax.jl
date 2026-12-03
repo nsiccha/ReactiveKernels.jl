@@ -4632,8 +4632,10 @@ function _jax_call_keywords(ctx::_JaxContext,
     f in (sum, prod) && names == [:init] ||
         _jax_error("keyword arguments ", join(names, ", "), " to `", f,
                    "` have no JAX translation", _jax_where(ctx))
-    f === sum && length(args) == 2 && _jax_fixed_tuple_type(args[2]) !== nothing &&
-        return _jax_tuple_sum(ctx, _jax_function_of(args[1]), args[2], last(only(kw)))
+    # A tuple folds from `init`, so an empty one gives `init` itself.
+    length(args) <= 2 && _jax_fixed_tuple_type(args[end]) !== nothing &&
+        return _jax_tuple_fold(ctx, f, length(args) == 2 ? _jax_function_of(args[1]) : nothing,
+                               args[end], last(only(kw)))
     reduced = _jax_call_positional(ctx, f, args)
     _jax_call(ctx, f === sum ? (+) : (*), [last(only(kw)), reduced])
 end
@@ -6035,7 +6037,7 @@ function _jax_function_call(ctx::_JaxContext, ::typeof(sum), args::Vector{_PyVal
                       eltype(args[1].T))
     length(args) == 1 && return _jax_result(sum, args, "jnp.sum(" * args[1].code * ")")
     length(args) == 2 && _jax_fixed_tuple_type(args[2]) !== nothing &&
-        return _jax_tuple_sum(ctx, _jax_function_of(args[1]), args[2], nothing)
+        return _jax_tuple_fold(ctx, sum, _jax_function_of(args[1]), args[2], nothing)
     length(args) == 2 && _jax_is_array(args[2].T) || _jax_error("this `sum` call", _jax_where(ctx))
     mapped = _jax_broadcast(ctx, _jax_function_of(args[1]), [args[2]])
     # `f` of a padded array's padding is not part of the sum.
@@ -6051,16 +6053,24 @@ function _jax_fixed_tuple_type(v::_PyVal)
     T = v.T isa _JaxAggregate ? v.T.T : v.T
     _jax_is_tuple(T) && T <: Tuple ? T : nothing
 end
-# `sum(g, t[; init])` of such a tuple: `g` of each element, added in order
-# from `init`, as Julia folds a tuple. The fold follows the tuple's fixed
-# length, as `afoldl` folds a fixed argument list, never a data length.
-function _jax_tuple_sum(ctx::_JaxContext, g, t::_PyVal, init)
+# `sum`/`prod` of such a tuple, `t[; init]` or `g, t[; init]`: each element
+# (or `g` of it) combined in order from `init` with `add_sum`/`mul_prod`, as
+# Julia folds a tuple, so an empty tuple gives `init` itself and small
+# integers widen as Julia's do. The fold follows the tuple's fixed length, as
+# `afoldl` folds a fixed argument list, never a data length; `g = nothing`
+# reads each element itself.
+function _jax_tuple_fold(ctx::_JaxContext, f, g, t::_PyVal, init)
+    op = f === sum ? Base.add_sum : Base.mul_prod
+    n = fieldcount(_jax_fixed_tuple_type(t))
+    # Read a tuple expression's elements from one binding, not one copy each.
+    n > 1 && (t = _jax_bind!(ctx, :values, t))
     total = init
-    for k in 1:fieldcount(_jax_fixed_tuple_type(t))
-        v = _jax_call(ctx, g, [_jax_tuple_element(ctx, t, _PyVal(string(k), Int, true))])
-        total = total === nothing ? v : _jax_call(ctx, +, [total, v])
+    for k in 1:n
+        v = _jax_tuple_element(ctx, t, _PyVal(string(k), Int, true))
+        g === nothing || (v = _jax_call(ctx, g, [v]))
+        total = total === nothing ? v : _jax_call(ctx, op, [total, v])
     end
-    total === nothing && _jax_error("`sum` of an empty tuple without `init`", _jax_where(ctx))
+    total === nothing && _jax_error("`", f, "` of an empty tuple without `init`", _jax_where(ctx))
     total
 end
 # Julia's isless order as sortable integer keys, shared with host preparation.
@@ -6126,6 +6136,8 @@ end
 for (f, name, neutral) in ((prod, "jnp.prod", "1.0"), (maximum, "jnp.max", "-jnp.inf"),
                            (minimum, "jnp.min", "jnp.inf"))
     @eval function _jax_function_call(ctx::_JaxContext, ::typeof($f), args::Vector{_PyVal})
+        $f === prod && length(args) == 2 && _jax_fixed_tuple_type(args[2]) !== nothing &&
+            return _jax_tuple_fold(ctx, prod, _jax_function_of(args[1]), args[2], nothing)
         length(args) == 1 || _jax_error("this `", $f, "` call", _jax_where(ctx))
         x = args[1]
         if $f !== prod && _jax_integer_data(x.T) && x.origin isa _JaxCellData
