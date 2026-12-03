@@ -16,6 +16,16 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.494
+
+An authored plate no longer assumes that a predicate over shared operands
+returns the same answer at every row. Its compiled call selects the shared
+branch traversal only when Julia proves that the actual condition is a pure,
+nonthrowing Boolean computation; otherwise each cell evaluates it in place.
+Alternating predicates and exceptions on later calls now match scalar Julia.
+The proof follows the concrete call signature and is invalidated when a
+relevant method changes.
+
 ## 0.1.493
 
 Cell factoring uses the types of bound inputs when composing producer plates.

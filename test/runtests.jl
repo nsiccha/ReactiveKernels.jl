@@ -135,6 +135,7 @@ const _MATRIX_CORE_TESTS = (
     "test_plate_closures.jl",
     "test_plate_cell_destructuring.jl",
     "test_plate_shared_branch.jl",
+    "test_plate_predicate_effects.jl",
     "test_plate_direct_reads.jl",
     "test_plate_reverse_direct_reads.jl",
     "test_plate_reverse_nested.jl",

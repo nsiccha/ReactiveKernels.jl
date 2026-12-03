@@ -3516,21 +3516,14 @@ function _native_plate_branch_expr(
          arm_expr(branch.else_arm, :else_arm, EI))
 end
 
-# A cell whose top-level lazy branch reads only shared operands takes the same
-# arm at every cell. The native lowering then decides it once per call, above
-# the loop, and runs the cells of the taken arm alone: a variant of the cell
-# kernel whose branch recipe is replaced by that arm. An arm with its own graph
-# (`_KernelBranch` `then_spec`/`else_spec`) is spliced as recipes, so its
-# shared work (the `log(scale)` of a density, say) is hoisted above the loop
-# like any other cell invariant, and evaluated only when that arm is taken.
-# Each lane still evaluates only its own arm, and an empty domain evaluates no
-# condition and no arm, so the authored lazy semantics are unchanged
-# (CONTRIBUTING.md "Preserve lazy branches").
+# Candidate arm variants for a top-level branch over shared operands. The
+# executing specialization uses them only when Julia proves that its condition
+# is a consistent, effect-free, terminating, nonthrowing Bool computation
+# (`_plate_condition_movable`). Otherwise the original cells evaluate the
+# condition at each row, preserving values, call order and exceptions.
 #
-# The condition must read plate arguments that are statically shared: an
-# atomic operand or a `Number`. A cell holding a nested plate or scan, an
-# embedded kernel or an effectful recipe keeps its per-cell branch, as does a
-# branch none of whose arms has a graph (nothing would be hoisted).
+# A cell holding a nested plate or scan, an embedded kernel or an effectful
+# recipe keeps its per-cell branch, as does a branch with no arm graph.
 Base.@nospecializeinfer function _plate_shared_branch(
         @nospecialize(inner_kernel), @nospecialize(atomic), @nospecialize(callargs),
         @nospecialize(callvalues))
@@ -4289,6 +4282,16 @@ Base.@nospecializeinfer function _lower_plate_shared_branch_arms!(
     then_block = arm(branch.then_kernel)
     else_block = arm(branch.else_kernel)
     selected = Expr(:if, condition, then_block, else_block)
+    # Invariant operands alone do not prove an invariant call. Query the
+    # actual callable and operand types in the executing specialization.
+    movable = Expr(:call, GlobalRef(@__MODULE__, :_plate_condition_movable),
+        :(getfield($operation, :condition)), branch.condition_args...)
+    original = _lower_authored_plate_cells_native!(Expr(:block), runtime_ops,
+        runtime_recipes, inner_kernel, atomic, callargs, callvalues,
+        raw_arguments, prepared_arguments, marker, output_axes, pointwise_lhs,
+        total_lhs; recycled, input_type_hints, element_type, into,
+        unswitch = false, nonempty = true, types, total_fold)
+    selected = Expr(:if, movable, selected, original)
     if nonempty
         push!(body.args, selected)
         return body
