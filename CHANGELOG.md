@@ -16,6 +16,19 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.502
+
+The native shared-branch optimization for authored plates no longer assumes
+that a predicate over shared operands returns the same answer at every row.
+Its compiled call selects the shared branch traversal only when Julia proves
+the actual condition invariant and safe to move. A pure condition that can
+throw may move from cell entry when the preceding input reads are proven
+effect-free and nonthrowing; otherwise each cell evaluates it in place.
+Alternating predicates and exceptions on later calls now match scalar Julia.
+The proof follows the concrete call signature and is invalidated when a
+relevant method changes. Per-cell branch expansion also preserves the original
+argument reads before the condition.
+
 ## 0.1.501
 
 `jax_source` folds `sum` and `prod` of a fixed-length tuple, with or without a

@@ -3516,21 +3516,14 @@ function _native_plate_branch_expr(
          arm_expr(branch.else_arm, :else_arm, EI))
 end
 
-# A cell whose top-level lazy branch reads only shared operands takes the same
-# arm at every cell. The native lowering then decides it once per call, above
-# the loop, and runs the cells of the taken arm alone: a variant of the cell
-# kernel whose branch recipe is replaced by that arm. An arm with its own graph
-# (`_KernelBranch` `then_spec`/`else_spec`) is spliced as recipes, so its
-# shared work (the `log(scale)` of a density, say) is hoisted above the loop
-# like any other cell invariant, and evaluated only when that arm is taken.
-# Each lane still evaluates only its own arm, and an empty domain evaluates no
-# condition and no arm, so the authored lazy semantics are unchanged
-# (CONTRIBUTING.md "Preserve lazy branches").
+# Candidate arm variants for a top-level branch over shared operands. The
+# executing specialization uses them only when Julia proves that its condition
+# is a consistent, effect-free, terminating Bool computation that cannot
+# change exception order (`_plate_condition_movable`, or the first-use read
+# proof at cell entry). Otherwise the cells evaluate it at each row.
 #
-# The condition must read plate arguments that are statically shared: an
-# atomic operand or a `Number`. A cell holding a nested plate or scan, an
-# embedded kernel or an effectful recipe keeps its per-cell branch, as does a
-# branch none of whose arms has a graph (nothing would be hoisted).
+# A cell holding a nested plate or scan, an embedded kernel or an effectful
+# recipe keeps its per-cell branch, as does a branch with no arm graph.
 Base.@nospecializeinfer function _plate_shared_branch(
         @nospecialize(inner_kernel), @nospecialize(atomic), @nospecialize(callargs),
         @nospecialize(callvalues))
@@ -4289,6 +4282,23 @@ Base.@nospecializeinfer function _lower_plate_shared_branch_arms!(
     then_block = arm(branch.then_kernel)
     else_block = arm(branch.else_kernel)
     selected = Expr(:if, condition, then_block, else_block)
+    # Invariant operands alone do not prove an invariant call. Query the
+    # actual callable and operand types in the executing specialization.
+    movable = Expr(:call, GlobalRef(@__MODULE__, :_plate_condition_movable),
+        :(getfield($operation, :condition)), branch.condition_args...)
+    inner = getfield(inner_kernel, :plan)::Plan
+    if branch.index == 1 && isempty(inner.checks)
+        reads = Expr(:tuple, (a for a in prepared_arguments if a !== nothing)...)
+        first_use = Expr(:call, GlobalRef(@__MODULE__, :_plate_condition_at_entry_movable),
+            :(getfield($operation, :condition)), reads, output_axes, branch.condition_args...)
+        movable = Expr(:||, movable, first_use)
+    end
+    original = _lower_authored_plate_cells_native!(Expr(:block), runtime_ops,
+        runtime_recipes, inner_kernel, atomic, callargs, callvalues,
+        raw_arguments, prepared_arguments, marker, output_axes, pointwise_lhs,
+        total_lhs; recycled, input_type_hints, element_type, into,
+        unswitch = false, nonempty = true, types, total_fold)
+    selected = Expr(:if, movable, selected, original)
     if nonempty
         push!(body.args, selected)
         return body
@@ -4345,8 +4355,11 @@ function _lower_plate_recipe_native!(body, recipe, args, out, operation, slots;
         _push_each!(body.args, (Expr(:(=), name, arg) for (name, arg) in zip(names, args)))
         push!(body.args, Expr(:(=), out, destination))
     elseif recipe.op isa _KernelSourceOp && getfield(recipe.op, :f) isa _KernelBranch
+        # Splitting the callable into a condition and arms must still read
+        # its arguments once, in call order, before evaluating the condition.
+        _push_each!(body.args, (Expr(:(=), name, arg) for (name, arg) in zip(names, args)))
         push!(body.args, Expr(:(=), out,
-            _native_plate_branch_expr(getfield(recipe.op, :f), operation, args)))
+            _native_plate_branch_expr(getfield(recipe.op, :f), operation, names)))
     else
         # Where the cell kernel's own lowering emitted this recipe's source and
         # left its authored closure in the slot (`inline_sources.jl`), the cell
