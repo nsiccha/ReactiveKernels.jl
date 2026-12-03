@@ -122,14 +122,16 @@ function _query_bound(plan::StructuralPlan)
         _frozen_graph_values(plan))
 end
 
-# One binding owns both the interpreter's named values and the core graph's
-# prefix results. Graph copies for specialized queries share authored data
-# definitions through their port names; anonymous values stay graph-local.
+# One binding owns the interpreter's named values. Each graph owns its prefix
+# results, weakly keyed by the binding, so discarded catalogues release their
+# graphs and caches. Graph copies share authored data definitions through their
+# port names; anonymous values stay graph-local.
 function _with_query_data(f, plan::StructuralPlan, spec, on_error)
     data = plan.data_values
     data === nothing && return f(nothing)
     lock(data.lock) do
-        policies = get!(Dict{Any,Any}, data.graphs, spec.graph)
+        policies = ReactiveKernels._graph_binding_cache(Dict{Any,Any}, spec.graph, data.cache_owner)
+        data.graphs[spec.graph] = WeakRef(policies)
         cache = get!(policies, (on_error, ReactiveKernels._plan_mode())) do
             ReactiveKernels._DataValues(spec.graph)
         end

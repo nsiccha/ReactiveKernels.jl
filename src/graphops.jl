@@ -217,27 +217,118 @@ function _prepare_unbound!(cache::PreparationCache, g::Graph, @nospecialize(have
     end
 end
 
+# WeakKeyDict's key finalizers retain the table itself. A table whose values
+# refer back to this graph would therefore root the graph for the binding's
+# lifetime. One cleanup token per binding instead holds weak references to
+# its payload slots. Registering a callback per graph would itself accumulate
+# finalizers on a long-lived binding, even after those graphs were collected.
+mutable struct _GraphBindingCaches
+    entries::Dict{UInt,Vector{Tuple{WeakRef,Base.RefValue{Any}}}}
+    cleanup_at::Int
+    identity::UInt
+end
+function _GraphBindingCaches()
+    table = _GraphBindingCaches(Dict{UInt,Vector{Tuple{WeakRef,Base.RefValue{Any}}}}(), 16, 0)
+    table.identity = objectid(table)
+    table
+end
+
+mutable struct _GraphBindingOwner
+    entries::Vector{WeakRef}
+    identity::UInt
+    cleanup_at::Int
+end
+
+function _release_graph_bindings!(owner::_GraphBindingOwner)
+    # Finalizers must not acquire locks or mutate the graph's dictionary.
+    for value_ref in owner.entries
+        value = value_ref.value
+        value === nothing || (value[] = nothing)
+    end
+    nothing
+end
+
+function _initialize_graph_binding_owner!(owner::_GraphBindingOwner)
+    empty!(owner.entries)
+    owner.identity = objectid(owner)
+    owner.cleanup_at = 16
+    finalizer(_release_graph_bindings!, owner)
+    owner
+end
+
+_GraphBindingOwner() =
+    _initialize_graph_binding_owner!(_GraphBindingOwner(WeakRef[], 0, 0))
+
 # The bound preparations plain `prepare(g; bound)` reuses, and the unbound
 # kernel a positional `KernelSpec` call runs. The graph holds them,
 # so they live exactly as long as it does, and a mutation (a new version)
-# starts afresh rather than keeping entries no lookup can reach. Their keys
+# starts afresh rather than keeping entries no lookup can reach. Program keys
 # leave out the graph's identity, which is implicit, and name each (singleton)
-# pass by its type: neither `objectid` survives serialization, and a graph
-# bound while a package image is produced keeps these entries in the image.
+# pass by its type, preserving those entries across package images.
 struct _GraphPreparations
     version::Int
     cache::PreparationCache
+    # Binding-owned values are separate from the value-independent program
+    # cache. The graph owns them; a dead binding must not keep its values here.
+    bindings::_GraphBindingCaches
 end
 
 const _GRAPH_PREPARATIONS_LOCK = ReentrantLock()
 
+function _graph_preparations_entry(g::Graph)
+    memo = g.preparations
+    memo isa _GraphPreparations && memo.version == g.version && return memo
+    g.preparations = _GraphPreparations(g.version, PreparationCache(), _GraphBindingCaches())
+end
+
 function _graph_preparations(g::Graph)
     lock(_GRAPH_PREPARATIONS_LOCK) do
-        memo = g.preparations
-        memo isa _GraphPreparations && memo.version == g.version && return memo.cache
-        cache = PreparationCache()
-        g.preparations = _GraphPreparations(g.version, cache)
-        cache
+        _graph_preparations_entry(g).cache
+    end
+end
+
+# The owner must not be referenced by the stored value. Graph references in
+# that value are safe: the graph/cache cycle has no external root once the
+# graph's consumer is discarded.
+function _graph_binding_cache(make, g::Graph, owner::_GraphBindingOwner)
+    lock(_GRAPH_PREPARATIONS_LOCK) do
+        owner.identity == objectid(owner) || _initialize_graph_binding_owner!(owner)
+        table = _graph_preparations_entry(g).bindings
+        # Identity keys and finalizers do not survive copying or serialization.
+        # Retake only these binding caches; the graph's program cache is intact.
+        if table.identity != objectid(table)
+            empty!(table.entries)
+            table.cleanup_at = 16
+            table.identity = objectid(table)
+        end
+        entries = get!(Vector{Tuple{WeakRef,Base.RefValue{Any}}}, table.entries, objectid(owner))
+        for (ref, value) in entries
+            ref.value === owner && return value[]
+        end
+        # A graph can also outlive many bindings. Amortize its weak-key sweep
+        # over registrations, not over every finalizer or cache hit.
+        if length(table.entries) >= table.cleanup_at
+            for (id, bucket) in table.entries
+                filter!(entry -> first(entry).value !== nothing, bucket)
+                isempty(bucket) && delete!(table.entries, id)
+            end
+            table.cleanup_at = max(16, 2length(table.entries))
+            entries = get!(Vector{Tuple{WeakRef,Base.RefValue{Any}}}, table.entries, objectid(owner))
+        else
+            # Recycled identities must not accumulate dead entries in a bucket.
+            filter!(entry -> first(entry).value !== nothing, entries)
+        end
+        value = Ref{Any}(make())
+        # Sweep only after enough registrations to pay for the traversal.
+        # Scanning on every miss would be quadratic for retained catalogues;
+        # doubling the live length gives amortized constant cleanup work.
+        if length(owner.entries) >= owner.cleanup_at
+            filter!(entry -> entry.value !== nothing, owner.entries)
+            owner.cleanup_at = max(16, 2length(owner.entries))
+        end
+        push!(owner.entries, WeakRef(value))
+        push!(entries, (WeakRef(owner), value))
+        value[]
     end
 end
 

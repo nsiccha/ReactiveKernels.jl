@@ -1,5 +1,5 @@
 module BoundDataReuseTests
-using ReactiveKernels, ReactiveKernelsPPL, Test
+using ReactiveKernels, ReactiveKernelsPPL, Serialization, Test
 
 const calls = Ref(0)
 function support(x)
@@ -160,5 +160,210 @@ checked_location(a, s) = fill(a + s.shift, 2)
     @test Base.invokelatest(q, 0.0) == -1.0
     @test_throws "positive support required" ReactiveKernelsPPL._prepare_cached(bound, spec;
         have = (:x_fit, :a), want = :result, bound = (; x_fit = -2.0))
+end
+
+@noinline function catalogue_query(built, bound, u)
+    catalogue = density_factors(built, bound)
+    selected = select_factors(catalogue; kind = :prior, site = :r, entries = 1)
+    prepare_query(built, bound, selected; u0 = u)
+end
+
+@noinline function discarded_catalogues(built, bound, u, count)
+    before = Set(objectid(g) for g in keys(bound.data_values.graphs))
+    refs = WeakRef[]
+    for _ in 1:count
+        q = catalogue_query(built, bound, u)
+        @test isfinite(q(u))
+        for g in keys(bound.data_values.graphs)
+            objectid(g) in before && continue
+            push!(refs, WeakRef(g))
+            push!(before, objectid(g))
+        end
+    end
+    refs
+end
+
+function collected_binding_size(bound)
+    GC.gc(true)
+    GC.gc(true)
+    (; graphs = length(bound.data_values.graphs), bytes = Base.summarysize(bound.data_values))
+end
+
+@noinline function discarded_binding_cache(graph)
+    owner = ReactiveKernelsPPL._BindingData()
+    policies = ReactiveKernels._graph_binding_cache(Dict{Any,Any}, graph, owner.cache_owner)
+    cache = ReactiveKernels._DataValues(graph)
+    value = ones(128)
+    cache.values[:temporary] = value
+    policies[nothing] = cache
+    owner.graphs[graph] = WeakRef(policies)
+    WeakRef(owner), WeakRef(value)
+end
+
+@testset "a retained graph releases a discarded binding's cached values" begin
+    graph = Graph()
+    owner, value = discarded_binding_cache(graph)
+    GC.@preserve graph begin
+        GC.gc(true)
+        GC.gc(true)
+    end
+    @test owner.value === nothing
+    @test value.value === nothing
+    # The dead owner's payload is released even before another cache lookup.
+    @test all(isnothing(entry[2][]) for entries in values(graph.preparations.bindings.entries)
+        for entry in entries)
+end
+
+@noinline function discarded_graph_payloads(owner, count)
+    for _ in 1:count
+        graph = Graph()
+        cache = ReactiveKernels._graph_binding_cache(Dict{Any,Any}, graph, owner.cache_owner)
+        cache[:graph] = graph
+        cache[:payload] = ones(100_000)
+    end
+    nothing
+end
+
+function collected_heap_bytes()
+    GC.gc(true)
+    GC.gc(true)
+    Base.gc_live_bytes()
+end
+
+@testset "binding finalizers do not retain discarded graph payloads" begin
+    # A WeakKeyDict keyed by the live binding appears to release weak graph
+    # references, but its finalizers keep the payloads allocated. Measure the
+    # live heap too: twenty retained payloads would add sixteen megabytes.
+    owner = ReactiveKernelsPPL._BindingData()
+    GC.@preserve owner begin
+        discarded_graph_payloads(owner, 2)
+        before = collected_heap_bytes()
+        discarded_graph_payloads(owner, 20)
+        after = collected_heap_bytes()
+        @test after - before < 1_000_000
+        println("graph payload live heap: before=", before, " after20=", after,
+            " delta=", after - before)
+    end
+end
+
+@noinline function discarded_graph_metadata(owner, count)
+    for _ in 1:count
+        ReactiveKernels._graph_binding_cache(Dict{Any,Any}, Graph(), owner.cache_owner)
+    end
+    nothing
+end
+
+@testset "a live binding does not accumulate finalizers for discarded graphs" begin
+    owner = ReactiveKernelsPPL._BindingData()
+    GC.@preserve owner begin
+        discarded_graph_metadata(owner, 10)
+        collected_heap_bytes()
+        discarded_graph_metadata(owner, 1_000)
+        before = collected_heap_bytes()
+        sizes = Int[]
+        for _ in 1:8
+            discarded_graph_metadata(owner, 1_000)
+            push!(sizes, collected_heap_bytes())
+        end
+        # Amortized cleanup may retain weak metadata between sweeps, but it
+        # stays bounded. A callback per graph adds another 512 KiB here.
+        @test maximum(sizes) - before < 256_000
+        graph = Graph()
+        cache = ReactiveKernels._graph_binding_cache(Dict{Any,Any}, graph, owner.cache_owner)
+        registrations = length(owner.cache_owner.entries)
+        @test ReactiveKernels._graph_binding_cache(Dict{Any,Any}, graph, owner.cache_owner) === cache
+        @test length(owner.cache_owner.entries) == registrations
+        @test count(entry -> entry.value !== nothing, owner.cache_owner.entries) == 1
+        println("graph cleanup live heap: warm1000=", before, " batches=", sizes,
+            " maximum_delta=", maximum(sizes) - before)
+    end
+end
+
+@noinline function discarded_binding_metadata(graph, count)
+    for _ in 1:count
+        owner = ReactiveKernelsPPL._BindingData()
+        ReactiveKernels._graph_binding_cache(Dict{Any,Any}, graph, owner.cache_owner)
+    end
+    nothing
+end
+
+@testset "a retained graph does not accumulate discarded binding metadata" begin
+    graph = Graph()
+    GC.@preserve graph begin
+        discarded_binding_metadata(graph, 1_000)
+        before = collected_heap_bytes()
+        sizes = Int[]
+        for _ in 1:8
+            discarded_binding_metadata(graph, 1_000)
+            push!(sizes, collected_heap_bytes())
+        end
+        @test maximum(sizes) - before < 256_000
+        println("binding cleanup live heap: warm1000=", before, " batches=", sizes,
+            " maximum_delta=", maximum(sizes) - before)
+    end
+end
+
+@testset "copied graphs rebuild binding cache identities" begin
+    graph = Graph()
+    owner = ReactiveKernelsPPL._BindingData()
+    owner.values[:authored] = [1.0, 2.0]
+    original = ReactiveKernels._graph_binding_cache(Dict{Any,Any}, graph, owner.cache_owner)
+    original[:temporary] = [3.0, 4.0]
+    io = IOBuffer()
+    serialize(io, (graph, owner))
+    seekstart(io)
+    for (copy_graph, copy_owner) in (deepcopy((graph, owner)), deserialize(io))
+        cache = ReactiveKernels._graph_binding_cache(Dict{Any,Any}, copy_graph, copy_owner.cache_owner)
+        @test isempty(cache)
+        @test length(copy_graph.preparations.bindings.entries) == 1
+        @test ReactiveKernels._graph_binding_cache(Dict{Any,Any}, copy_graph, copy_owner.cache_owner) === cache
+        @test copy_owner.values[:authored] == owner.values[:authored]
+        @test copy_owner.values[:authored] !== owner.values[:authored]
+    end
+    @test original[:temporary] == [3.0, 4.0]
+end
+
+@testset "discarded catalogues release graphs while live queries retain their values" begin
+    model = @rkppl begin
+        s = support(x_fit)
+        sd_r ~ Exponential(1.0)
+        r[1:J] .~ Normal.(s.shift, sd_r)
+        sigma ~ Exponential(1.0)
+        @plate for i in eachindex(y)
+            y[i] ~ Normal(r[g[i]] * x[i], sigma)
+        end
+    end
+    J = 4
+    n = 2J
+    calls[] = 0
+    bound = model(; J, x_fit = [0.2, 0.4], x = sin.(1:n),
+        g = repeat(1:J; inner = 2)) | (; y = 0.3 .* cos.(1:n))
+    built = build_kernel(bound)
+    u = 0.1 .* sin.(1:built.layout.total)
+    live = catalogue_query(built, bound, u)
+    names = coordinate_names(built.layout)
+    sd, r1 = only(findall(==(:sd_r), names)), only(findall(==(Symbol("r.1")), names))
+    oracle(point) = -0.5log(2pi) - point[sd] - (point[r1] - 0.6)^2 / (2exp(2point[sd]))
+    @test live(u) ≈ oracle(u)
+    @test calls[] == 1
+    shared = bound.data_values.values[:s]
+    warm = collected_binding_size(bound)
+    refs = discarded_catalogues(built, bound, u, 4)
+    first_batch = collected_binding_size(bound)
+    @test all(ref -> ref.value === nothing, refs)
+    more = discarded_catalogues(built, bound, u, 12)
+    second_batch = collected_binding_size(bound)
+    @test all(ref -> ref.value === nothing, more)
+    @test first_batch.graphs <= warm.graphs
+    @test second_batch.graphs <= warm.graphs
+    # Allow dictionary capacity bookkeeping, not another retained graph.
+    @test second_batch.bytes <= first_batch.bytes + 4096
+    @test calls[] == 1
+    @test bound.data_values.values[:s] === shared
+    for point in (u, u .+ 0.2)
+        @test live(point) ≈ oracle(point)
+    end
+    println("catalogue retention: warm=", warm, " discarded4=", first_batch,
+        " discarded16=", second_batch, " collected_graphs=", length(refs) + length(more))
 end
 end
