@@ -2,8 +2,14 @@
 # All storage belongs to one call; numerical array handles are shallow aliases.
 const _CPP_MODE_KEY = gensym(:cpp_runtime)
 _cpp_is_portable(ctx) = get(ctx.locals, _CPP_MODE_KEY, :exceptions) === :portable
-_cpp_backend_type(ctx, T) = _cpp_is_portable(ctx) ?
-    replace(_cpp_type(T), "std::vector<" => "rk_cpp::array<") : _cpp_type(T)
+function _cpp_backend_type(ctx, T)
+    _cpp_is_portable(ctx) || return _cpp_type(T)
+    _cpp_exception_info(T) === nothing || return "int"
+    replace(_cpp_type(T), "std::vector<" => "rk_cpp::array<")
+end
+_cpp_result_type(ctx, T, owned) = _cpp_is_portable(ctx) && T !== Union{} &&
+    T <: AbstractVector && !(T <: AbstractUnitRange) && !owned ?
+    "rk_cpp::view<$(_cpp_type(eltype(T)))>" : _cpp_backend_type(ctx, T)
 function _cpp_array_element(ctx, T)
     _cpp_is_portable(ctx) && !(T <: Union{AbstractFloat,Integer,Bool}) &&
         _cpp_error(ctx, "portable owned arrays currently require scalar numerical elements; ",
@@ -14,10 +20,10 @@ end
 function _cpp_wrap(ctx, lines, T; owned = true)
     body = join("  " .* lines, "\n")
     if _cpp_is_portable(ctx)
-        type = T <: AbstractVector && !(T <: AbstractUnitRange) && !owned ?
-            "rk_cpp::view<$(_cpp_type(eltype(T)))>" : _cpp_backend_type(ctx, T)
-        body = replace(body, "__RK_CPP_ERROR_RETURN__" => type * "{}")
-        return "([&]() RK_CPP_INLINE_LAMBDA -> $type {\n  if (rk_context.error) return $type{};\n" * body * "\n}())"
+        type = _cpp_result_type(ctx, T, owned)
+        returned = type == "void" ? "" : type * "{}"
+        body = replace(body, "__RK_CPP_ERROR_RETURN__" => returned)
+        return "([&]() RK_CPP_INLINE_LAMBDA -> $type {\n  if (rk_context.error) return $returned;\n" * body * "\n}())"
     end
     "([&]() RK_CPP_INLINE_LAMBDA {\n" * body * "\n}())"
 end

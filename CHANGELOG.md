@@ -16,6 +16,16 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.503
+
+`cpp_source` translates authored `throw` of `ArgumentError`,
+`DimensionMismatch`, `DomainError`, `OverflowError`, `ErrorException`, and
+`AssertionError`, plus `error(message)`. Error guards retain lazy selection,
+argument evaluation order and early loop exits. The portable runtime uses
+its call-local status channel and leaves output buffers unchanged on failure;
+status 10 identifies authored generic and assertion failures. The default
+runtime throws standard C++ exceptions for an embedding wrapper to catch.
+
 ## 0.1.502
 
 The native shared-branch optimization for authored plates no longer assumes

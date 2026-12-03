@@ -3,10 +3,9 @@
 `cpp_source` emits a complete C++17 translation unit for one scalar or vector
 query, including runtime helpers. A C++ compiler builds the numerical function.
 
-Immediate recipe closures carry an inlining attribute on GCC, Clang and
-compatible frontends so their numerical bodies are visible together before
-ordinary Enzyme differentiation. On other frontends the hint expands to nothing.
-The exported ABI, runtime loops, bounds checks and error handling are preserved.
+Recipe closures use an inlining hint on GCC, Clang and compatible frontends
+for ordinary Enzyme differentiation. Elsewhere the hint is empty. The ABI,
+runtime loops, bounds checks and errors are preserved.
 
 ## Emit a recurrence
 
@@ -57,10 +56,8 @@ in a `while` condition, remain unsupported.
 
 ## Call the compiled function
 
-The following authored C++ host program declares the exported interfaces,
-checks both queries and catches exceptions before returning to its caller.
-It compiles the complete source strings above without editing them. This
-example requires a C++17 compiler named `c++` on the build host.
+This C++ host checks both queries and catches exceptions. It compiles the
+emitted strings unchanged, using a C++17 compiler named `c++`.
 
 ```@example cpp
 host_source = raw"""
@@ -117,12 +114,10 @@ Expose captured or bound numerical data as HAVE inputs.
 
 ## Supported source and errors
 
-The initial emitter reads recipe source recorded by `@kernel` and
-`@traceable` helper bodies. Supported recipes can use scalar arithmetic and
-math, unit-range `for` loops, `while` loops, lazy branches, numerical tuples,
-fresh vector storage, explicit copies, reductions, plates and scans. Scans support scalar or numerical-tuple
-carries and numerical history storage. Empty sequences execute no cell or step.
-See [Sequential recurrences](scan.md) for the authored scan contract.
+Source recorded by `@kernel` and `@traceable` supports scalar math, unit-range
+`for` and `while` loops, lazy branches, numerical tuples, fresh vectors, copies,
+reductions, plates and [scans](scan.md). Scans carry scalars or numerical tuples
+with numerical history; empty sequences execute no cell or step.
 
 Construct and call a law or other method-bearing kernel inside a lazy branch
 or loop: `acc += normal(mu, sigma).cdf(x[i])`. A kernel whose loop makes this
@@ -183,10 +178,9 @@ External AD can introduce math-library symbols: ordinary Enzyme reverse of
 `loggamma` emits `digamma`, which an R host can bind to `Rf_digamma`.
 Translating authored `digamma` calls does not bind this external symbol.
 
-Default runtime checks throw C++ exceptions for invalid input shapes, indices,
-domains or result capacities. Catch these in a C++ host wrapper before crossing
-a foreign-function boundary such as Julia `ccall` or R `.Call`. C linkage alone
-does not catch exceptions. Checks inside an inactive branch remain inactive.
+Default checks throw C++ exceptions for invalid shapes, indices, domains or
+capacities. A C++ wrapper must catch them before Julia `ccall` or R `.Call`;
+C linkage cannot. Inactive checks remain inactive.
 
 Unsupported source raises `CppEmissionError` with recipe context. Both runtimes
 reject matrix or noncontiguous input layouts, multiple WANTs in one function,
@@ -226,6 +220,15 @@ the graph.
 | 7 | Inexact integer conversion |
 | 8 | Range or allocation-size overflow |
 | 9 | An [ODE solve](cpp-ode.md) failed |
+| 10 | Authored `ErrorException` or `AssertionError` |
+
+Authored `throw` maps `ArgumentError`/`DimensionMismatch` to status 1,
+`DomainError` to 4, `OverflowError` to 8, and `ErrorException`/`AssertionError`
+to 10; `error(message)` uses 10. Constructors take translated string messages;
+`DomainError` also evaluates its value. Construction alone succeeds. Guards
+remain lazy; the first failure stops subsequent work. The default runtime
+throws standard C++ exceptions. Other exception constructors and formatted
+`error` arguments remain unsupported.
 
 This example checks an inactive invalid access, two selected errors, recovery
 after a failed call, and the vector output interface. It compiles with C++
