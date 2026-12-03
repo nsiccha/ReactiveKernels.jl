@@ -313,6 +313,22 @@ function _kernel_signature_callable(
     _KernelSignatureCallable(target, signature)
 end
 
+_kernel_batched_signature_callable(target, signature) =
+    _kernel_signature_callable(target, signature)
+function _kernel_batched_signature_callable(
+    target, signature::_KernelCallSignature{P,K,M,T},
+) where {P,K,M,T}
+    batched = batched_ports(target)
+    # The outer signature resolves defaults/keywords for the whole call.
+    # Its scalar declaration checks still apply to shared inputs; batched
+    # inputs are checked by the unchanged scalar graph at each position.
+    # Keep this in the signature so copies and prepare_into retain the rule.
+    types = Tuple{(name in batched ? Any : T.parameters[index]
+                   for (index, name) in enumerate((P..., K...)))...}
+    lifted = _kernel_call_signature(Val(P), Val(K), Val(M), signature.defaults, types)
+    _kernel_signature_callable(target, lifted)
+end
+
 function Base.show(io::IO, spec::KernelSpec)
     have = join(string.(spec.have_names), ", ")
     want = join(string.(spec.want_names), ", ")
@@ -6319,12 +6335,12 @@ function replica(spec::KernelSpec;
     prepared = prepare(plan(spec; have = have, want = want); passes = passes)
     replicated = replica(prepared; batched = batched)
     have === _KERNEL_DEFAULT_BOUNDARY || return replicated
-    _kernel_signature_callable(replicated, spec.call_signature)
+    _kernel_batched_signature_callable(replicated, spec.call_signature)
 end
 
 function replica(callable::_KernelSignatureCallable; batched)
     replicated = _replica(callable.target, batched)
-    _kernel_signature_callable(replicated, callable.signature)
+    _kernel_batched_signature_callable(replicated, callable.signature)
 end
 
 """
@@ -6418,7 +6434,7 @@ function prepare_batched(spec::KernelSpec;
         vectorize(prepared; batched, reuse, schedule)
     end
     have === _KERNEL_DEFAULT_BOUNDARY || return replicated
-    _kernel_signature_callable(replicated, spec.call_signature)
+    _kernel_batched_signature_callable(replicated, spec.call_signature)
 end
 
 """
@@ -6472,7 +6488,7 @@ end
 function vectorize(@nospecialize(callable::_KernelSignatureCallable); batched, reuse = false,
                    schedule = nothing, simplify = nothing)
     replicated = vectorize(callable.target; batched, reuse, schedule, simplify)
-    _kernel_signature_callable(replicated, callable.signature)
+    _kernel_batched_signature_callable(replicated, callable.signature)
 end
 
 "Names of HAVE ports carrying the shared trailing batch axis."
