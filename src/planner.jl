@@ -453,16 +453,18 @@ end
 function _executable_prefix(g::Graph, selected::Vector{Int}, have::Set{ValueId};
                             withheld::Union{Nothing,ValueId} = nothing, recipes = g.recipes)
     _availability_order(selected, have,
-        rid -> (canon_id(g, input.id) for input in recipes[rid].inputs),
-        rid -> (canon_id(g, output.id) for output in recipes[rid].outputs); withheld)
+        rid -> recipes[rid].inputs, rid -> recipes[rid].outputs,
+        value -> canon_id(g, value.id); withheld)
 end
 
-# Shared readiness traversal. `inputs` and `outputs` name dependency tokens;
+# Shared readiness traversal. `token` maps input/output elements to dependencies;
 # recipe availability uses ValueIds, authored-call ordering uses recipe ids.
 # Integer selection keys determine priority in both cases. A token is released
 # once even when several selected recipes produce it.
-function _availability_order(selected, have::Set{T}, inputs::F, outputs::G;
-                             withheld = nothing) where {T,F,G}
+# Map inside the traversal: a Generator over a recipe's heterogeneous tuple
+# specializes its constructor on the entire port tuple, recompiling per width.
+function _availability_order(selected, have::Set{T}, inputs::F, outputs::G,
+                             token::H = identity; withheld = nothing) where {T,F,G,H}
     available = copy(have)
     missing = Dict{Int,Int}()
     waiting = Dict{T,Vector{Int}}()
@@ -470,7 +472,8 @@ function _availability_order(selected, have::Set{T}, inputs::F, outputs::G;
     for rid in selected
         haskey(missing, rid) && continue
         count = 0
-        for cid in inputs(rid)
+        for input in inputs(rid)
+            cid = token(input)
             cid in available && continue
             readers = get!(Vector{Int}, waiting, cid)
             isempty(readers) || last(readers) != rid || continue
@@ -484,7 +487,8 @@ function _availability_order(selected, have::Set{T}, inputs::F, outputs::G;
     while !isempty(ready)
         rid = _heap_pop!(ready)
         push!(order, rid)
-        for cid in outputs(rid)
+        for output in outputs(rid)
+            cid = token(output)
             cid == withheld && continue
             cid in available && continue
             push!(available, cid)
