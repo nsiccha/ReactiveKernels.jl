@@ -415,60 +415,11 @@ end
     _vcat_copy_rows!(cache, row + rows, Base.tail(args))
 end
 
-# Elementwise `+`/`-` over dense arrays. `Base.+`/`Base.-` on arrays check
-# exact shape agreement and then broadcast (`arraymath.jl`), so on matching
-# shapes `broadcast!` into the cache computes bit-identical values with no
-# temporary; anything else (shape mismatch, mixed eltypes, exotic operands)
-# falls back to the twin call, preserving its exact result and errors. Only
-# `+` has an N-ary method (`-(a, b, c)` is a `MethodError`), so only `+` gets
-# the 3-argument and slurped forms. Restricted to exact `Array` operands: a
-# structured array could shadow the generic method with non-elementwise
-# semantics, and those stay on the allocating fallback.
-@inline function _add_destination_matches(cache::Array{T,N}, args) where {T,N}
-    length(args) >= 2 || return false
-    all(a -> a isa Array{T,N}, args) || return false
-    ax = axes(args[1])
-    all(a -> axes(a) == ax, args) || return false
-    axes(cache) == ax
-end
-
-@inline function MutatingFunctions.apply!!(
-        cache::Array{T,N}, ::typeof(+), a::Array{T,N}, b::Array{T,N}) where {T,N}
-    _add_destination_matches(cache, (a, b)) || return a + b
-    Base.Broadcast.broadcast!(+, cache, a, b)
-    cache
-end
-
-@inline function MutatingFunctions.apply!!(
-        cache::Array{T,N}, ::typeof(+),
-        a::Array{T,N}, b::Array{T,N}, c::Array{T,N}) where {T,N}
-    _add_destination_matches(cache, (a, b, c)) || return a + b + c
-    Base.Broadcast.broadcast!(+, cache, a, b, c)
-    cache
-end
-
-@inline function MutatingFunctions.apply!!(
-        cache::Array{T,N}, ::typeof(+),
-        a::Array{T,N}, b::Array{T,N}, c::Array{T,N}, d::Array{T,N},
-        rest::Array{T,N}...) where {T,N}
-    args = (a, b, c, d, rest...)
-    _add_destination_matches(cache, args) || return +(args...)
-    Base.Broadcast.broadcast!(+, cache, args...)
-    cache
-end
-
 # A square dense matrix plus a `UniformScaling` (`K + sigma * I`), into a
 # matching cache (`ReactiveKernels._uniform_add_into!`).
 @inline MutatingFunctions.apply!!(cache::Matrix{T}, ::typeof(+), A::Matrix{T},
         J::LinearAlgebra.UniformScaling) where {T} =
     ReactiveKernels._uniform_add_into!(cache, A, J)
-
-@inline function MutatingFunctions.apply!!(
-        cache::Array{T,N}, ::typeof(-), a::Array{T,N}, b::Array{T,N}) where {T,N}
-    _add_destination_matches(cache, (a, b)) || return a - b
-    Base.Broadcast.broadcast!(-, cache, a, b)
-    cache
-end
 
 @inline function MutatingFunctions.apply!!(
         cache::Array{T,N}, op::ReactiveKernels._ConcatenateStep{typeof(vcat)},
