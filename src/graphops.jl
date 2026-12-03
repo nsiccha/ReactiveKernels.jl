@@ -217,19 +217,40 @@ function _prepare_unbound!(cache::PreparationCache, g::Graph, @nospecialize(have
     end
 end
 
+# WeakKeyDict's key finalizers retain the table itself. A table whose values
+# refer back to this graph would therefore root the graph for the binding's
+# lifetime. These finalizers instead hold only weak references to the table
+# and each payload slot; they release a dead binding's payload without taking
+# a lock or mutating the dictionary. A later lookup removes the empty entries.
+mutable struct _GraphBindingCaches
+    entries::Dict{UInt,Vector{Tuple{WeakRef,Base.RefValue{Any}}}}
+    dirty::Bool
+end
+_GraphBindingCaches() =
+    _GraphBindingCaches(Dict{UInt,Vector{Tuple{WeakRef,Base.RefValue{Any}}}}(), false)
+
+function _binding_cache_finalizer(table_ref::WeakRef, value_ref::WeakRef)
+    function release(_)
+        value = value_ref.value
+        value === nothing || (value[] = nothing)
+        table = table_ref.value
+        table === nothing || (table.dirty = true)
+        nothing
+    end
+end
+
 # The bound preparations plain `prepare(g; bound)` reuses, and the unbound
 # kernel a positional `KernelSpec` call runs. The graph holds them,
 # so they live exactly as long as it does, and a mutation (a new version)
-# starts afresh rather than keeping entries no lookup can reach. Their keys
+# starts afresh rather than keeping entries no lookup can reach. Program keys
 # leave out the graph's identity, which is implicit, and name each (singleton)
-# pass by its type: neither `objectid` survives serialization, and a graph
-# bound while a package image is produced keeps these entries in the image.
+# pass by its type, preserving those entries across package images.
 struct _GraphPreparations
     version::Int
     cache::PreparationCache
     # Binding-owned values are separate from the value-independent program
     # cache. The graph owns them; a dead binding must not keep its values here.
-    bindings::WeakKeyDict{Any,Any}
+    bindings::_GraphBindingCaches
 end
 
 const _GRAPH_PREPARATIONS_LOCK = ReentrantLock()
@@ -237,7 +258,7 @@ const _GRAPH_PREPARATIONS_LOCK = ReentrantLock()
 function _graph_preparations_entry(g::Graph)
     memo = g.preparations
     memo isa _GraphPreparations && memo.version == g.version && return memo
-    g.preparations = _GraphPreparations(g.version, PreparationCache(), WeakKeyDict{Any,Any}())
+    g.preparations = _GraphPreparations(g.version, PreparationCache(), _GraphBindingCaches())
 end
 
 function _graph_preparations(g::Graph)
@@ -246,12 +267,27 @@ function _graph_preparations(g::Graph)
     end
 end
 
-# The owner must have identity equality and must not be referenced by the
-# stored value. Graph references in that value are safe: the graph/cache cycle
-# has no external root once the graph's consumer is discarded.
+# The owner must not be referenced by the stored value. Graph references in
+# that value are safe: the graph/cache cycle has no external root once the
+# graph's consumer is discarded.
 function _graph_binding_cache(make, g::Graph, owner)
     lock(_GRAPH_PREPARATIONS_LOCK) do
-        get!(make, _graph_preparations_entry(g).bindings, owner)
+        table = _graph_preparations_entry(g).bindings
+        if table.dirty
+            table.dirty = false
+            for (id, entries) in table.entries
+                filter!(entry -> first(entry).value !== nothing, entries)
+                isempty(entries) && delete!(table.entries, id)
+            end
+        end
+        entries = get!(Vector{Tuple{WeakRef,Base.RefValue{Any}}}, table.entries, objectid(owner))
+        for (ref, value) in entries
+            ref.value === owner && return value[]
+        end
+        value = Ref{Any}(make())
+        finalizer(_binding_cache_finalizer(WeakRef(table), WeakRef(value)), owner)
+        push!(entries, (WeakRef(owner), value))
+        value[]
     end
 end
 

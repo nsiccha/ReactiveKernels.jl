@@ -203,11 +203,47 @@ end
 @testset "a retained graph releases a discarded binding's cached values" begin
     graph = Graph()
     owner, value = discarded_binding_cache(graph)
-    GC.gc(true)
-    GC.gc(true)
+    GC.@preserve graph begin
+        GC.gc(true)
+        GC.gc(true)
+    end
     @test owner.value === nothing
     @test value.value === nothing
-    @test isempty(graph.preparations.bindings)
+    # The dead owner's payload is released even before another cache lookup.
+    @test all(isnothing(entry[2][]) for entries in values(graph.preparations.bindings.entries)
+        for entry in entries)
+end
+
+@noinline function discarded_graph_payloads(owner, count)
+    for _ in 1:count
+        graph = Graph()
+        cache = ReactiveKernels._graph_binding_cache(Dict{Any,Any}, graph, owner)
+        cache[:graph] = graph
+        cache[:payload] = ones(100_000)
+    end
+    nothing
+end
+
+function collected_heap_bytes()
+    GC.gc(true)
+    GC.gc(true)
+    Base.gc_live_bytes()
+end
+
+@testset "binding finalizers do not retain discarded graph payloads" begin
+    # A WeakKeyDict keyed by the live binding appears to release weak graph
+    # references, but its finalizers keep the payloads allocated. Measure the
+    # live heap too: twenty retained payloads would add sixteen megabytes.
+    owner = ReactiveKernelsPPL._BindingData()
+    GC.@preserve owner begin
+        discarded_graph_payloads(owner, 2)
+        before = collected_heap_bytes()
+        discarded_graph_payloads(owner, 20)
+        after = collected_heap_bytes()
+        @test after - before < 1_000_000
+        println("graph payload live heap: before=", before, " after20=", after,
+            " delta=", after - before)
+    end
 end
 
 @testset "discarded catalogues release graphs while live queries retain their values" begin
