@@ -904,6 +904,13 @@ function ReactiveKernels._jax_function_call(ctx::ReactiveKernels._JaxContext,
     ReactiveKernels._jax_call(ctx, d.f, ReactiveKernels._PyVal[args[2]; d.args])
 end
 
+# A preconstructed observation carries the same law marker as a cell law.
+# Its Julia wrapper only reverses the arguments; that marker is not a Julia
+# type that the ordinary lowered-code fallback can infer through.
+ReactiveKernels._jax_function_call(ctx::ReactiveKernels._JaxContext,
+        ::typeof(_ppl_preconstructed_logdensity), args::Vector{ReactiveKernels._PyVal}) =
+    ReactiveKernels._jax_call(ctx, sampling_logdensity, reverse(args))
+
 # These helpers allocate in their inputs' dtype, so a float32 module
 # (`float_type = Float32`) stays float32 where 64-bit mode is on.
 #

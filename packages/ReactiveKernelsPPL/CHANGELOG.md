@@ -16,6 +16,17 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.1.328
+
+Multivariate Normal and Student-t covariance/scale factorizations use
+LinearAlgebra through RK's numerical adapter instead of separate handwritten
+loops. Element types, matrix results, symmetry and shape validation, and
+positive-definiteness errors are preserved. Float64 destination calls retain
+shape and alias checks. Requires ReactiveKernels 0.1.503.
+
+JAX emission also translates the existing preconstructed-observation density
+wrapper, preserving its shared law and covariance factor.
+
 ## 0.1.327
 
 Discarded density-factor catalogues and queries no longer leave their graphs

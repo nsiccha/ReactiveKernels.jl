@@ -5746,8 +5746,21 @@ end
 # upper entries are nonfinite. JAX otherwise symmetrizes its input. Both
 # libraries supply their ordinary derivatives; no backend-specific rule is
 # authored here. Padding is an independent identity block.
-function _jax_function_call(ctx::_JaxContext, ::typeof(rk_cholesky_lower), args::Vector{_PyVal})
-    A = _jax_bind!(ctx, :covariance, only(args))
+const _HOST_CHOLESKY_LOWER = raw"""
+def _rk_cholesky_lower(A):
+    try:
+        return np.linalg.cholesky(A)
+    except np.linalg.LinAlgError:
+        # The adapter's runtime check supplies the caller's error message.
+        return np.full_like(A, np.nan)
+"""
+
+function _jax_function_call(ctx::_JaxContext,
+                            f::Union{typeof(rk_cholesky_lower),typeof(_cholesky_lower)},
+                            args::Vector{_PyVal})
+    A = _jax_bind!(ctx, :covariance, first(args))
+    T = _jax_return_type(f, [a.T for a in args])
+    E = eltype(T)
     n = _jax_function_call(ctx, size, [A, _jax_literal(1)])
     m = _jax_function_call(ctx, size, [A, _jax_literal(2)])
     _jax_call(ctx, _runtime_check,
@@ -5755,7 +5768,7 @@ function _jax_function_call(ctx::_JaxContext, ::typeof(rk_cholesky_lower), args:
          _PyVal(repr("rk_cholesky_lower needs a square matrix"), ArgumentError)])
     host = _jax_known(ctx, A)
     api = host ? "np" : "jnp"
-    dtype = host ? _host_dtype(Float64) : _jax_dtype(Float64)
+    dtype = host ? _host_dtype(E) : _jax_dtype(E)
     code = api * ".asarray(" * A.code * ", dtype=" * dtype * ")"
     extent = ""
     if ctx.host === nothing && !isempty(A.extent)
@@ -5770,12 +5783,19 @@ function _jax_function_call(ctx::_JaxContext, ::typeof(rk_cholesky_lower), args:
                "[None, :], " * code * ", jnp.eye(" * width.code * ", dtype=" * dtype * "))"
         extent = n.code
     end
-    code = api * ".linalg.cholesky(" * code * (host ? ")" : ", symmetrize_input=False)")
-    T = _jax_return_type(rk_cholesky_lower, [A.T])
+    code = if host
+        helper = _host_helper!(ctx, "_rk_cholesky_lower", _HOST_CHOLESKY_LOWER)
+        helper * "(" * code * ")"
+    else
+        "jnp.linalg.cholesky(" * code * ", symmetrize_input=False)"
+    end
     L = _jax_bind!(ctx, :factor, _PyVal(code, T, host, extent, "", isempty(extent) ? 0 : 3))
+    failure = f === rk_cholesky_lower ?
+        _PyVal(repr("rk_cholesky_lower: a pivot is not positive definite"), PosDefException) :
+        args[2]
     _jax_call(ctx, _runtime_check,
         [_PyVal(api * ".all(" * api * ".diagonal(" * L.code * ") > 0)", Bool, host),
-         _PyVal(repr("rk_cholesky_lower: a pivot is not positive definite"), PosDefException)])
+         failure])
     L
 end
 
