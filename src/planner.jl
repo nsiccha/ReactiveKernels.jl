@@ -150,9 +150,15 @@ function _authored_call_order(g::Graph, recipes, checks, producer)
     calls = [c for c in checks if c.f isa _AuthoredCallCheck]
     isempty(calls) && return recipes
     predecessors = Dict(r.id => Set{Int}() for r in recipes)
-    for r in recipes, input in r.inputs
-        p = get(producer, canon_id(g, input.id), nothing)
-        p === nothing || p.id == r.id || push!(predecessors[r.id], p.id)
+    writers = Dict{ValueId,Vector{Int}}()
+    for r in recipes
+        for input in r.inputs
+            p = get(producer, canon_id(g, input.id), nothing)
+            p === nothing || p.id == r.id || push!(predecessors[r.id], p.id)
+        end
+        for output in r.outputs
+            push!(get!(Vector{Int}, writers, canon_id(g, output.id)), r.id)
+        end
     end
     for c in calls
         argument_producers = Set{Int}()
@@ -161,21 +167,21 @@ function _authored_call_order(g::Graph, recipes, checks, producer)
             p = get(producer, canon_id(g, a.id), nothing)
             p === nothing || push!(argument_producers, p.id)
         end
-        body_ids = Set(canon_id(g, v.id) for v in c.f.body)
-        for r in recipes
-            any(v -> canon_id(g, v.id) in body_ids, r.outputs) || continue
-            union!(predecessors[r.id], setdiff(argument_producers, (r.id,)))
+        body_recipes = Set{Int}()
+        for value in c.f.body
+            union!(body_recipes, get(writers, canon_id(g, value.id), ()))
+        end
+        for rid in body_recipes, argument in argument_producers
+            rid == argument || push!(predecessors[rid], argument)
         end
     end
-    ordered = Recipe[]
-    emitted = Set{Int}()
-    while length(ordered) < length(recipes)
-        index = findfirst(r -> !(r.id in emitted) && issubset(predecessors[r.id], emitted), recipes)
-        index === nothing && throw(PlanningError("authored call argument dependencies are cyclic"))
-        r = recipes[index]
-        push!(ordered, r); push!(emitted, r.id)
-    end
-    ordered
+    # Priority is the existing plan position, not the recipe id: argument
+    # edges refine this order without rearranging otherwise-ready recipes.
+    order, _ = _availability_order(eachindex(recipes), Set{Int}(),
+        i -> predecessors[recipes[i].id], i -> (recipes[i].id,))
+    length(order) == length(recipes) ||
+        throw(PlanningError("authored call argument dependencies are cyclic"))
+    recipes[order]
 end
 
 # --- backward reachability -------------------------------------------------
@@ -446,15 +452,25 @@ end
 # A `withheld` value is never made available (`_prune_ungroundable_candidates!`).
 function _executable_prefix(g::Graph, selected::Vector{Int}, have::Set{ValueId};
                             withheld::Union{Nothing,ValueId} = nothing, recipes = g.recipes)
+    _availability_order(selected, have,
+        rid -> (canon_id(g, input.id) for input in recipes[rid].inputs),
+        rid -> (canon_id(g, output.id) for output in recipes[rid].outputs); withheld)
+end
+
+# Shared readiness traversal. `inputs` and `outputs` name dependency tokens;
+# recipe availability uses ValueIds, authored-call ordering uses recipe ids.
+# Integer selection keys determine priority in both cases. A token is released
+# once even when several selected recipes produce it.
+function _availability_order(selected, have::Set{T}, inputs::F, outputs::G;
+                             withheld = nothing) where {T,F,G}
     available = copy(have)
     missing = Dict{Int,Int}()
-    waiting = Dict{ValueId,Vector{Int}}()
+    waiting = Dict{T,Vector{Int}}()
     ready = Int[]
     for rid in selected
         haskey(missing, rid) && continue
         count = 0
-        for input in recipes[rid].inputs
-            cid = canon_id(g, input.id)
+        for cid in inputs(rid)
             cid in available && continue
             readers = get!(Vector{Int}, waiting, cid)
             isempty(readers) || last(readers) != rid || continue
@@ -468,8 +484,7 @@ function _executable_prefix(g::Graph, selected::Vector{Int}, have::Set{ValueId};
     while !isempty(ready)
         rid = _heap_pop!(ready)
         push!(order, rid)
-        for output in recipes[rid].outputs
-            cid = canon_id(g, output.id)
+        for cid in outputs(rid)
             cid == withheld && continue
             cid in available && continue
             push!(available, cid)
