@@ -45,7 +45,7 @@ ReactiveKernelsPPLSamplerConstructionExt = ["WarmupHMC", "Enzyme"]
 ReactiveKernelsPPLWrenExt = ["WrenCore", "WrenDists"]
 
 [sources]
-MutatingFunctions = {url = "https://github.com/nsiccha/MutatingFunctions.jl.git", rev = "78b9162896f1ad5cb88e7600cd99540cb2926a8f"}
+MutatingFunctions = {url = "https://github.com/nsiccha/MutatingFunctions.jl.git", rev = "0a288a655832b7cd8fe45907cd5af6c8ba92c743"}
 
 [compat]
 CategoricalArrays = "0.10, 1"
@@ -57,7 +57,7 @@ Enzyme = "0.13"
 ExpressionExplorer = "1"
 LogExpFunctions = "0.3, 1.0.2"
 LogDensityProblems = "2"
-MutatingFunctions = "0.1"
+MutatingFunctions = "0.1.6"
 SequentialMonteCarlo = "0.7"
 Treebars = "0.1.5"
 WarmupHMC = "0.2.21, 0.3"

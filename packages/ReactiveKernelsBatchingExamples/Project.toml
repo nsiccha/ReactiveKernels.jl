@@ -15,7 +15,7 @@ MutatingFunctions = "8a4c2d94-4b3b-4f9e-be63-a3c0cd816e3a"
 [compat]
 DifferentiationInterface = "0.7"
 Enzyme = "0.13"
-MutatingFunctions = "0.1"
+MutatingFunctions = "0.1.6"
 ReactiveKernels = "0.1"
 ReactiveKernelsDistributionKernels = "0.1"
 julia = "1.10"
