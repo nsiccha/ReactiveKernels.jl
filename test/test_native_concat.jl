@@ -144,6 +144,23 @@ end
     @test a == [1.0, 2.0] && b == [3.0, 4.0] && c == [5.0 6.0; 7.0 8.0]
 end
 
+# Row blocks are strided in the fresh output, including blocks between two
+# other operands. Width remains runtime data, and an empty width does no copy.
+@testset "native concatenation of wide row blocks" begin
+    for T in (Float64, Float32, Int, Bool, ComplexF64), width in (0, 1, 7, 128)
+        a = _operand(T, 0, 1, width)
+        b = _operand(T, 7, 3, width)
+        saved = deepcopy((a, b))
+        for args in ((a, b), (b, a), (a, b, a))
+            actual = RK._native_vcat(args...)
+            @test isequal(actual, vcat(args...))
+            @test typeof(actual) == typeof(vcat(args...))
+            fill!(actual, zero(T))
+            @test (a, b) == saved
+        end
+    end
+end
+
 # Scalar and mixed literals as the native body lowers them: an inferred dense
 # result, whichever generic method (SparseArrays, which Enzyme loads, claims
 # Base's) would otherwise take the call.  Base's own mixed `hvcat` infers no

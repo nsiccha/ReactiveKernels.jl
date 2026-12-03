@@ -840,6 +840,13 @@ end
         if height == stride
             # Whole columns of `out` (then `row == 0`): one contiguous block.
             Base.unsafe_copyto!(out, column * stride + 1, a, 1, length(a))
+        elseif height == 1
+            # A row block has one element per column. A fixed copy length
+            # lets Julia inline each copy while the column loop stays runtime.
+            for j in 1:_native_cat_width(a)
+                Base.unsafe_copyto!(out, (column + j - 1) * stride + row + 1,
+                                    a, j, 1)
+            end
         else
             for j in 1:_native_cat_width(a)
                 Base.unsafe_copyto!(out, (column + j - 1) * stride + row + 1,
