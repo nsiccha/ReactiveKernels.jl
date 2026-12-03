@@ -94,6 +94,90 @@ end
     end
 end
 
+# Independent scheduling oracle: a candidate may run after its ordinary input
+# producers and every argument of a call whose body it contributes to. Scan in
+# the supplied plan order, which need not be recipe-id order.
+function authored_order_reference(g, recipes, checks, producer)
+    emitted = Set{Int}()
+    pending = copy(recipes)
+    ordered = Recipe[]
+    while !isempty(pending)
+        at = findfirst(pending) do r
+            ready(v) = !(v isa Value) || begin
+                p = get(producer, canon_id(g, v.id), nothing)
+                p === nothing || p.id == r.id || p.id in emitted
+            end
+            all(ready, r.inputs) || return false
+            all(checks) do c
+                c.f isa RK._AuthoredCallCheck || return true
+                in_body = any(o -> any(v -> canon_id(g, v.id) == canon_id(g, o.id),
+                                       c.f.body), r.outputs)
+                !in_body || all(ready, c.args)
+            end
+        end
+        at === nothing && return nothing
+        r = popat!(pending, at)
+        push!(ordered, r)
+        push!(emitted, r.id)
+    end
+    ordered
+end
+
+authored_order_check(body, args) = RK.InputCheck(first(body).id,
+    RK._AuthoredCallCheck{Tuple{},()}(Tuple(body)), Tuple(args))
+
+@testset "authored call ordering preserves plan priority and dependency semantics" begin
+    rng = MersenneTwister(20261203)
+    completed = stalled = 0
+    for trial in 1:200
+        g = Graph()
+        vals = [value!(g, Symbol(:v, i), Float64) for i in 1:10]
+        alias = value!(g, :alias, Float64)
+        g.aliases[alias.id] = vals[4].id
+        # Sparse ids, repeated operands and multi-output producers must not
+        # become selection indices or release one dependency several times.
+        recipes = Recipe[]
+        for i in 2:10
+            inputs = Tuple(rand(rng, vals[1:(i - 1)], rand(rng, 0:3)))
+            outputs = iseven(i) ? (vals[i], vals[i]) : (vals[i],)
+            push!(recipes, Recipe(10i, inputs, outputs, identity, 1.0, nothing, false))
+        end
+        shuffle!(rng, recipes)
+        producer = Dict(canon_id(g, o.id) => r for r in recipes for o in r.outputs)
+        checks = RK.InputCheck[]
+        for _ in 1:rand(rng, 1:5)
+            body = rand(rng, [vals[2:end]; alias], rand(rng, 1:3))
+            args = (rand(rng, [vals; alias], rand(rng, 0:3))..., 1.0)
+            push!(checks, authored_order_check(body, args))
+        end
+        snapshot = copy(recipes)
+        expected = authored_order_reference(g, recipes, checks, producer)
+        if expected === nothing
+            stalled += 1
+            @test_throws PlanningError("authored call argument dependencies are cyclic") begin
+                RK._authored_call_order(g, recipes, checks, producer)
+            end
+        else
+            completed += 1
+            @test RK._authored_call_order(g, recipes, checks, producer) == expected
+        end
+        @test recipes == snapshot
+        @test RK._authored_call_order(g, recipes, (), producer) === recipes
+    end
+    @test completed > 0
+    @test stalled > 0
+
+    g = Graph()
+    a, b, c = (value!(g, name, Float64) for name in (:a, :b, :c))
+    recipes = [Recipe(30, (), (a,), identity, 1.0, nothing, false),
+               Recipe(10, (), (b,), identity, 1.0, nothing, false),
+               Recipe(20, (), (c,), identity, 1.0, nothing, false)]
+    producer = Dict(o.id => r for r in recipes for o in r.outputs)
+    check = authored_order_check((a,), (b, b))
+    @test RK._authored_call_order(g, recipes, (check,), producer) == recipes[[2, 1, 3]]
+    @test isempty(RK._authored_call_order(g, Recipe[], (check,), producer))
+end
+
 @testset "plate program extraction allocates linearly in the body" begin
     program_call(arg) = arg isa Expr && arg.head === :(=) && arg.args[2] isa Expr &&
         arg.args[2].head === :call && first(arg.args[2].args) isa RK._PlateProgram
