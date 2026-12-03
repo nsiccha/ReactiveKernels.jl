@@ -16,6 +16,12 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.494
+
+Graphs can retain data-prefix caches for individual binding owners without
+keeping those owners alive. Discarding a graph releases its binding caches;
+the shared, value-independent preparation cache keeps its existing behavior.
+
 ## 0.1.493
 
 Cell factoring uses the types of bound inputs when composing producer plates.

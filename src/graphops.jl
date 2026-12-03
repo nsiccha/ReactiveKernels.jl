@@ -227,17 +227,31 @@ end
 struct _GraphPreparations
     version::Int
     cache::PreparationCache
+    # Binding-owned values are separate from the value-independent program
+    # cache. The graph owns them; a dead binding must not keep its values here.
+    bindings::WeakKeyDict{Any,Any}
 end
 
 const _GRAPH_PREPARATIONS_LOCK = ReentrantLock()
 
+function _graph_preparations_entry(g::Graph)
+    memo = g.preparations
+    memo isa _GraphPreparations && memo.version == g.version && return memo
+    g.preparations = _GraphPreparations(g.version, PreparationCache(), WeakKeyDict{Any,Any}())
+end
+
 function _graph_preparations(g::Graph)
     lock(_GRAPH_PREPARATIONS_LOCK) do
-        memo = g.preparations
-        memo isa _GraphPreparations && memo.version == g.version && return memo.cache
-        cache = PreparationCache()
-        g.preparations = _GraphPreparations(g.version, cache)
-        cache
+        _graph_preparations_entry(g).cache
+    end
+end
+
+# The owner must have identity equality and must not be referenced by the
+# stored value. Graph references in that value are safe: the graph/cache cycle
+# has no external root once the graph's consumer is discarded.
+function _graph_binding_cache(make, g::Graph, owner)
+    lock(_GRAPH_PREPARATIONS_LOCK) do
+        get!(make, _graph_preparations_entry(g).bindings, owner)
     end
 end
 

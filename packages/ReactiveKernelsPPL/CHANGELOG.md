@@ -16,6 +16,13 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.1.327
+
+Discarded density-factor catalogues and queries no longer leave their graphs
+and data-prefix caches retained by a long-lived binding. Live queries keep
+their prepared values, and authored data definitions remain shared across
+graphs of the same binding. Requires ReactiveKernels 0.1.494.
+
 ## 0.1.326
 
 `prepare_cell_factors` again exposes row terms for weighted observations of
