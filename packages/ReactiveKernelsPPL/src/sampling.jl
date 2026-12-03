@@ -105,8 +105,8 @@ end
 # a copied vector. Validate its view once and retain its column index; the
 # density reads the observed entry from that same matrix. Other array
 # implementations retain their ordinary getindex result and its semantics.
-function _ppl_categorical_column(P::Matrix{<:Real}, j::Integer)
-    _ppl_categorical_probabilities(view(P, :, j))
+@inline function _ppl_categorical_column(P::Matrix{<:Real}, j::Integer)
+    @inline DistributionKernelSources._checked_categorical_probabilities(view(P, :, j))
     return j
 end
 _ppl_categorical_column(P, j) = _ppl_categorical_probabilities(P[:, j])
