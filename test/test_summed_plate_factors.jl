@@ -155,11 +155,13 @@ const MU = [0.1, 0.0, 0.9, 2.0, -0.5, 0.7, -0.3]
     @test occursin(r"factored_term\" = \(var\"[^\"]*factored_read_1\" - var\"[^\"]*factored_read_2\"\) \^ 2", code)
 end
 
-@testset "direct reads and broadcast extrusion both factor" begin
+@testset "direct reads and broadcast extrusion preserve the reduction" begin
     k = prepare(scalar_location_normal)
     literal = prepare(scalar_location_normal; simplify = false)
-    @test _factored(k)
-    @test _loops(k.ast) == 2 * _loops(literal.ast)
+    # Its literal -0.5 must stay inside the sum: unweighted squares can
+    # overflow even when the authored weighted reduction is finite.
+    @test !_factored(k)
+    @test _loops(k.ast) == _loops(literal.ast)
     for y in (Y, Float64[])
         @test k(y, 0.2, 0.7) ≈ literal(y, 0.2, 0.7) rtol = 1e-14
         g = Enzyme.autodiff(Enzyme.Reverse, Enzyme.Const(k), Enzyme.Active,

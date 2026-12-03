@@ -37,9 +37,16 @@
 #   with a zero adjoint: each check comes before anything multiplies the value
 #   it checks, so that zero never meets an infinite operand and the shared
 #   values' derivatives stay those of the plate's own loop;
-# - a literal factor (`-1`, `-0.5`) multiplies the cell's own subexpressions,
-#   which overflow exactly where the cell does, and is decided before the
-#   loop alone.
+# - an extracted square must also retain its precision. Its term, factor and
+#   sum use the same floating type, and its mean unscaled square must be
+#   normal; otherwise the plate's own quotient is squared instead. The mean
+#   check bounds the total error from subnormal cell squares at relative
+#   rounding precision, including when many such squares sum to normal.
+#   Composed powers use a per-cell range check instead;
+# - a literal coefficient other than a sign keeps the authored loop. Moving
+#   `-0.5` after the sum can overflow an unweighted sum whose weighted cells
+#   sum to a finite value. Keeping the authored loop also keeps its ordinary
+#   reverse without a discarded sum's additional control flow.
 # Where the plate's value is not finite, derivatives can differ from the
 # plate's own: at a scale so small that a Cauchy cell's `z^2` overflows, the
 # density is -Inf in both and the scale's derivative NaN here, -n/scale (of
@@ -381,6 +388,33 @@ function _spf_with_cell(ex::Expr, index::Symbol, statements::Vector{Any})
     end
 end
 
+# For a sum of squares, a normal mean bounds the total absolute rounding
+# error from subnormal cell squares by ordinary relative rounding error.
+# Checking only the sum would miss many subnormal squares summing to normal.
+# A wider sum or factor cannot certify the precision of a narrower power.
+@inline _plate_square_sum_usable(partial::T, count, term::T, factor::T) where {T<:AbstractFloat} =
+    isfinite(partial) && partial >= count * floatmin(partial)
+@inline _plate_square_sum_usable(partial, count, term, factor) = false
+
+# A composed cell (for example a sum of powers) cannot use the single
+# square's error bound. Check each moved power instead. Integer min keeps
+# this check a vectorizable reduction.
+function _spf_power_checks!(checks, ex, factor)
+    ex isa Expr && !(ex.head in (:quote, :inert)) || return checks
+    if Meta.isexpr(ex, :call, 3) && _rw_resolve(ex.args[1], @__MODULE__) === Base.:^ &&
+            ex.args[3] isa Int && ex.args[3] >= 2
+        push!(checks, Expr(:call, GlobalRef(@__MODULE__, :_plate_power_range_key), ex, ex.args[2], factor))
+    end
+    foreach(a -> _spf_power_checks!(checks, a, factor), ex.args)
+    checks
+end
+
+@inline _plate_power_range_key(power::Float64, base, factor::Float64) =
+    ifelse(iszero(base), typemax(UInt64), reinterpret(UInt64, abs(power)))
+@inline _plate_power_range_key(power::T, base, factor::T) where {T<:AbstractFloat} =
+    ifelse(abs(power) >= floatmin(power) || iszero(base), typemax(UInt64), zero(UInt64))
+@inline _plate_power_range_key(power, base, factor) = zero(UInt64)
+
 # The factored form of one plate loop, or `nothing`.
 function _spf_plate(ex::Expr, ops)
     plate = _index_run_simd_plate(ex)
@@ -389,10 +423,19 @@ function _spf_plate(ex::Expr, ops)
     factored = _spf_factor(cellbody, index, ops)
     factored === nothing && return nothing
     (; accumulator, a, c, t, atoms, prefix) = factored
-    fast, partial, count, term, total, factor = (Symbol(prefix, s) for s in
-        ("", "_partial", "_count", "_term", "_total", "_factor"))
+    fast, partial, count, term, total, factor, precise = (Symbol(prefix, s) for s in
+        ("", "_partial", "_count", "_term", "_total", "_factor", "_precise"))
+    runtime = _spf_reads_value(c)
+    # A nontrivial literal coefficient can change the range of the reduction
+    # when moved after it. The authored loop retains the per-cell weighting;
+    # a sign alone does not change the magnitude of the terms or partials.
+    !runtime && c !== nothing && c != -1 && return nothing
+    square = Meta.isexpr(t, :call, 3) &&
+        _rw_resolve(t.args[1], @__MODULE__) === Base.:^ && t.args[3] === 2
+    checks = runtime && !square ? unique(_spf_power_checks!(Any[], t, factor)) : Any[]
     loop = _spf_with_cell(ex, index, Any[factored.statements;
         Expr(:(=), term, t);
+        Any[:($precise = $(_spf_ref(:min))($precise, $check)) for check in checks];
         Expr(:(=), partial, Expr(:call, GlobalRef(@__MODULE__, :_plate_total_add), partial, term))])
     condition = Expr(:call, _spf_ref(:>), count, 0)
     for (atom, value) in atoms
@@ -404,12 +447,11 @@ function _spf_plate(ex::Expr, ops)
     # would lose what each cell's own division keeps. Such a factor multiplies
     # a part the cell did not compute (`(x - location)^2` for `z^2`), which can
     # overflow where the cell's own value does not, so the factored total is
-    # kept only when finite. A literal factor (`-1`, `-0.5`) multiplies the
-    # cell's own subexpressions, which overflow where the cell does, and is
-    # decided before the loop alone: a factored loop whose result were
+    # kept only when finite. A literal sign multiplies the cell's own
+    # subexpressions, which overflow where the cell does, and is decided
+    # before the loop alone: a factored loop whose result were
     # discarded would still be differentiated, its zero adjoint times an
     # infinite partial poisoning the shared values' derivatives with NaN.
-    runtime = _spf_reads_value(c)
     combined = _spf_scale(runtime ? factor : c, partial)
     a === nothing || (combined = _spf_call(:+, _spf_call(:*, count, a), combined))
     usable = runtime ? quote
@@ -422,8 +464,12 @@ function _spf_plate(ex::Expr, ops)
     # The partial sum is checked before the factor multiplies it, and the
     # total before it is kept: every product on a path whose result is
     # discarded then has finite operands, so its zero adjoint stays zero.
+    partial_ok = square ?
+        :($(GlobalRef(@__MODULE__, :_plate_square_sum_usable))($partial, $count, $term, $factor)) :
+        :($(_spf_ref(:isfinite))($partial))
+    isempty(checks) || (partial_ok = :($precise >= $(reinterpret(UInt64, floatmin(Float64))) && $partial_ok))
     keep = runtime ? quote
-        $fast = $(_spf_ref(:isfinite))($partial)
+        $fast = $partial_ok
         if $fast
             $total = $combined
             $fast = $(_spf_ref(:isfinite))($total)
@@ -446,8 +492,10 @@ function _spf_plate(ex::Expr, ops)
         end
     end
     Expr(:block,
+         (runtime && square ? (Expr(:local, term),) : ())...,
          :($count = $(_spf_ref(:length))($(_spf_ref(:CartesianIndices))($axes))),
          :($fast = $condition),
+         (isempty(checks) ? () : (:($precise = $(typemax(UInt64))),))...,
          (usable === nothing ? () : (usable,))...,
          factored_loop.args...)
 end
