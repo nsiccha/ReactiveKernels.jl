@@ -2215,8 +2215,14 @@ end
         @test all(r -> r.effectful == effects,recipes)
         effects && @test all(r -> r.cost == 0.5,recipes)
         CALLS[] = 0
-        @test prepare(endpoint)(3.0) == 6.0
-        @test CALLS[] == (effects ? 2 : 0)
+        if effects
+            # Match top-level effectful metadata: pure planning excludes these
+            # recipes, rather than merging or executing the two calls.
+            @test_throws PlanningError prepare(endpoint)
+        else
+            @test prepare(endpoint)(3.0) == 6.0
+        end
+        @test CALLS[] == 0
     end
 end
 end
