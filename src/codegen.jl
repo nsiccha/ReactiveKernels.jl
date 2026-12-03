@@ -3518,9 +3518,9 @@ end
 
 # Candidate arm variants for a top-level branch over shared operands. The
 # executing specialization uses them only when Julia proves that its condition
-# is a consistent, effect-free, terminating, nonthrowing Bool computation
-# (`_plate_condition_movable`). Otherwise the original cells evaluate the
-# condition at each row, preserving values, call order and exceptions.
+# is a consistent, effect-free, terminating Bool computation that cannot
+# change exception order (`_plate_condition_movable`, or the first-use read
+# proof at cell entry). Otherwise the cells evaluate it at each row.
 #
 # A cell holding a nested plate or scan, an embedded kernel or an effectful
 # recipe keeps its per-cell branch, as does a branch with no arm graph.
@@ -4355,8 +4355,11 @@ function _lower_plate_recipe_native!(body, recipe, args, out, operation, slots;
         _push_each!(body.args, (Expr(:(=), name, arg) for (name, arg) in zip(names, args)))
         push!(body.args, Expr(:(=), out, destination))
     elseif recipe.op isa _KernelSourceOp && getfield(recipe.op, :f) isa _KernelBranch
+        # Splitting the callable into a condition and arms must still read
+        # its arguments once, in call order, before evaluating the condition.
+        _push_each!(body.args, (Expr(:(=), name, arg) for (name, arg) in zip(names, args)))
         push!(body.args, Expr(:(=), out,
-            _native_plate_branch_expr(getfield(recipe.op, :f), operation, args)))
+            _native_plate_branch_expr(getfield(recipe.op, :f), operation, names)))
     else
         # Where the cell kernel's own lowering emitted this recipe's source and
         # left its authored closure in the slot (`inline_sources.jl`), the cell

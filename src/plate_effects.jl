@@ -7,7 +7,8 @@
 # Effects of the one method the concrete `signature` selects in `world`, with
 # its method instance and the worlds the lookup holds for; `nothing` where
 # that is not established.
-function _plate_condition_effects(@nospecialize(signature::Type), world::UInt)
+function _plate_condition_effects(@nospecialize(signature::Type), world::UInt;
+                                  refine_nothrow::Bool = false)
     all(isconcretetype, signature.parameters) || return nothing
     interp = Core.Compiler.NativeInterpreter(world)
     found = Core.Compiler.findall(signature, Core.Compiler.method_table(interp))
@@ -19,10 +20,41 @@ function _plate_condition_effects(@nospecialize(signature::Type), world::UInt)
     frame = Core.Compiler.typeinf_frame(interp, match.method, match.spec_types,
                                         match.sparams, true)
     frame === nothing && return nothing
-    (; effects = frame.ipo_effects, method = Core.Compiler.specialize_method(match),
+    method = Core.Compiler.specialize_method(match)
+    effects = frame.ipo_effects
+    nothrow = Core.Compiler.is_nothrow(effects)
+    if refine_nothrow && !nothrow && Core.Compiler.is_effect_free(effects) &&
+            Core.Compiler.is_terminates(effects)
+        # Inlining propagates the loop's @inbounds to array reads, but Julia
+        # 1.10's whole-call effects can retain the earlier checked-read result.
+        # Ask the compiler's statement analysis about that optimized code;
+        # no read is executed and no array implementation is assumed here.
+        ir = Core.Compiler.inflate_ir(frame.src, method)
+        # Newer IR retains disabled bounds-check blocks until code generation.
+        # Resolve only the checks already disabled by inlining, unless the
+        # process forces them on; compiler compaction removes their dead arms.
+        if Base.JLOptions().check_bounds != 1
+            for statement in ir.stmts
+                inst = statement[:inst]
+                if Meta.isexpr(inst, :boundscheck, 1) && inst.args[1] === false
+                    Core.Compiler.setindex!(statement, false, :inst)
+                    Core.Compiler.setindex!(statement, Core.Const(false), :type)
+                end
+            end
+            ir = Core.Compiler.compact!(ir, true)
+        end
+        lattice = Core.Compiler.optimizer_lattice(interp)
+        nothrow = all(ir.stmts) do statement
+            last(Core.Compiler.stmt_effect_flags(
+                lattice, statement[:inst], statement[:type], ir))
+        end
+    end
+    frame_worlds = hasfield(typeof(frame), :valid_worlds) ?
+        frame.valid_worlds : frame.world.valid_worlds
+    (; effects, nothrow, method,
        worlds = Core.Compiler.WorldRange(
-           max(lookup.valid_worlds.min_world, frame.valid_worlds.min_world),
-           min(lookup.valid_worlds.max_world, frame.valid_worlds.max_world)),
+           max(lookup.valid_worlds.min_world, frame_worlds.min_world),
+           min(lookup.valid_worlds.max_world, frame_worlds.max_world)),
        return_type = Core.Compiler.widenconst(frame.result.result),
        edges = frame.src.edges)
 end
@@ -71,17 +103,19 @@ end
     @inbounds _plate_read(first(arguments), index)
     _plate_first_reads(Base.tail(arguments), index)
 end
-@inline _plate_first_input_reads(arguments, axes) =
-    _plate_first_reads(arguments, first(CartesianIndices(axes)))
-
 function _plate_condition_at_entry_generator(world::UInt, source, self, f, reads, axes, args)
     @nospecialize
     found = _plate_condition_effects(Tuple{f,args...},world)
-    prefix = _plate_condition_effects(Tuple{typeof(_plate_first_input_reads),reads,axes},world)
+    # The caller already proved the domain nonempty. Infer the reads at the
+    # coordinate type used by that loop; computing `first` here would ask
+    # inference to prove nonemptiness again without that value information.
+    coordinate = CartesianIndex{fieldcount(axes)}
+    prefix = _plate_condition_effects(Tuple{typeof(_plate_first_reads),reads,coordinate},world;
+                                      refine_nothrow = true)
     movable = found !== nothing && prefix !== nothing &&
         found.return_type <: Bool && Core.Compiler.is_foldable(found.effects) &&
         Core.Compiler.is_effect_free(prefix.effects) &&
-        Core.Compiler.is_nothrow(prefix.effects) &&
+        prefix.nothrow &&
         Core.Compiler.is_terminates(prefix.effects)
     _plate_effects_answer(world, (:f,:reads,:axes,:args), (found,prefix), movable)
 end

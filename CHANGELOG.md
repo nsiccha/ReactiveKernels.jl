@@ -20,12 +20,14 @@ are recorded in the git history only.
 
 The native shared-branch optimization for authored plates no longer assumes
 that a predicate over shared operands returns the same answer at every row.
-Its compiled call selects the shared
-branch traversal only when Julia proves that the actual condition is a pure,
-nonthrowing Boolean computation; otherwise each cell evaluates it in place.
+Its compiled call selects the shared branch traversal only when Julia proves
+the actual condition invariant and safe to move. A pure condition that can
+throw may move from cell entry when the preceding input reads are proven
+effect-free and nonthrowing; otherwise each cell evaluates it in place.
 Alternating predicates and exceptions on later calls now match scalar Julia.
 The proof follows the concrete call signature and is invalidated when a
-relevant method changes.
+relevant method changes. Per-cell branch expansion also preserves the original
+argument reads before the condition.
 
 ## 0.1.493
 

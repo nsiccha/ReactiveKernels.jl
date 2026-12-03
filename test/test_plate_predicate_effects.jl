@@ -195,4 +195,112 @@ end
     @test na(xs,2.0) ≈ value
     @test AD_CALLS[] == 3
 end
+
+# A pure condition can still throw. Its exception must follow the first
+# cell's input reads and earlier recipes, exactly as in scalar Julia.
+@kernel throwing_after_prefix(xs::Vector{Float64}, scale::Float64) = begin
+    cells = plate(xs, scale) do xi, si
+        x = before(xi,si)
+        if sqrt(si) > 1
+            v = arm(x,si)
+            x + v
+        else
+            -x
+        end
+    end
+    total::Float64 = sum(cells)
+end
+@kernel throwing_at_entry(xs, scale::Float64) = begin
+    cells = plate(xs, scale) do x, s
+        if sqrt(s) > 1
+            v = arm(x,s)
+            x + v
+        else
+            -x
+        end
+    end
+    total::Float64 = sum(cells)
+end
+struct ObservedRows <: AbstractVector{Float64}
+    values::Vector{Float64}
+    fail::Bool
+end
+Base.size(x::ObservedRows) = size(x.values)
+Base.IndexStyle(::Type{ObservedRows}) = IndexLinear()
+function Base.getindex(x::ObservedRows, i::Int)
+    push!(TRACE, :read)
+    x.fail && throw(ArgumentError("first input read"))
+    x.values[i]
+end
+sqrt_condition(s) = sqrt(s) > 1
+struct CheckedRows <: AbstractVector{Float64} end
+Base.size(::CheckedRows) = (2,)
+Base.IndexStyle(::Type{CheckedRows}) = IndexLinear()
+Base.@propagate_inbounds function Base.getindex(::CheckedRows, i::Int)
+    @boundscheck throw(ArgumentError("checked input read"))
+    2.0
+end
+@testset "first-read proof follows concrete reads without executing them" begin
+    query = ReactiveKernels._plate_condition_at_entry_movable
+    values = [2.0,3.0]
+    # Forced bounds checks retain a possibly throwing read in the inferred
+    # prefix, so that process must conservatively keep the per-cell condition.
+    unchecked = Base.JLOptions().check_bounds != 1
+    @test query(sqrt_condition, (values,), axes(values), 4.0) == unchecked
+    @test query(sqrt_condition, (Base.Broadcast.preprocess(nothing, values),),
+                axes(values), 4.0) == unchecked
+    checked = CheckedRows()
+    @test !query(sqrt_condition, (checked,), axes(checked), 4.0) || unchecked
+    empty!(TRACE)
+    @test !query(sqrt_condition, (ObservedRows(values,true),), axes(values), 4.0)
+    @test isempty(TRACE)
+end
+
+struct RevisedRows <: AbstractVector{Float64}
+    values::Vector{Float64}
+end
+Base.size(x::RevisedRows) = size(x.values)
+Base.IndexStyle(::Type{RevisedRows}) = IndexLinear()
+Base.getindex(x::RevisedRows, i::Integer) = 2.0
+const REVISED_ROWS = RevisedRows([2.0,3.0])
+const BEFORE_READ_METHOD = Base.get_world_counter()
+@test ReactiveKernels._plate_condition_at_entry_movable(
+    sqrt_condition, (REVISED_ROWS,), axes(REVISED_ROWS), 4.0)
+function Base.getindex(x::RevisedRows, i::Int)
+    push!(TRACE, :read)
+    x.values[i]
+end
+@testset "first-read proofs retain method dependencies and their world" begin
+    query = ReactiveKernels._plate_condition_at_entry_movable
+    @test !query(sqrt_condition, (REVISED_ROWS,), axes(REVISED_ROWS), 4.0)
+    @test Base.invoke_in_world(BEFORE_READ_METHOD, query,
+        sqrt_condition, (REVISED_ROWS,), axes(REVISED_ROWS), 4.0)
+    @test !query(sqrt_condition, (REVISED_ROWS,), axes(REVISED_ROWS), 4.0)
+end
+@testset "a throwing pure condition preserves preceding observations" begin
+    for want in (:cells,:total), values in (Float64[],[-1.0],[2.0,3.0]),
+            s in (-1.0,4.0)
+        k = prepare(throwing_after_prefix; have=(:xs,:scale), want)
+        expected = observed(0) do
+            ys = map(values) do xi
+                x = before(xi,s)
+                sqrt(s) > 1 ? x + x*log(s) : -x
+            end
+            want == :cells ? ys : sum(ys)
+        end
+        @test observed(() -> k(values,s),0) == expected
+        k = prepare(throwing_at_entry; have=(:xs,:scale), want)
+        for fail in (false,true)
+            rows = ObservedRows(values,fail)
+            expected = observed(0) do
+                ys = map(eachindex(rows)) do i
+                    x = rows[i]
+                    sqrt(s) > 1 ? x + x*log(s) : -x
+                end
+                want == :cells ? ys : sum(ys)
+            end
+            @test observed(() -> k(rows,s),0) == expected
+        end
+    end
+end
 end

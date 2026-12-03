@@ -383,7 +383,8 @@ end
     @test_throws DomainError throwing(x, -1.0)
     _ARM_CALLS[] = 0
     @test throwing(x, 4.0) ≈ sum(x) * log(4.0)
-    @test _ARM_CALLS[] == 1
+    # Forced checks prevent proving the preceding input read nonthrowing.
+    @test _ARM_CALLS[] == (Base.JLOptions().check_bounds == 1 ? length(x) : 1)
 
     lane = prepare(_lane_guard)
     _ARM_CALLS[] = 0
