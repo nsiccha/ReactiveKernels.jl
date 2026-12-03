@@ -43,9 +43,10 @@
 #   check bounds the total error from subnormal cell squares at relative
 #   rounding precision, including when many such squares sum to normal.
 #   Composed powers use a per-cell range check instead;
-# - a literal factor (`-1`, `-0.5`) multiplies the cell's own subexpressions,
-#   which overflow exactly where the cell does, and is decided before the
-#   loop alone.
+# - a literal coefficient other than a sign keeps the authored loop. Moving
+#   `-0.5` after the sum can overflow an unweighted sum whose weighted cells
+#   sum to a finite value. Keeping the authored loop also keeps its ordinary
+#   reverse without a discarded sum's additional control flow.
 # Where the plate's value is not finite, derivatives can differ from the
 # plate's own: at a scale so small that a Cauchy cell's `z^2` overflows, the
 # density is -Inf in both and the scale's derivative NaN here, -n/scale (of
@@ -425,6 +426,10 @@ function _spf_plate(ex::Expr, ops)
     fast, partial, count, term, total, factor, precise = (Symbol(prefix, s) for s in
         ("", "_partial", "_count", "_term", "_total", "_factor", "_precise"))
     runtime = _spf_reads_value(c)
+    # A nontrivial literal coefficient can change the range of the reduction
+    # when moved after it. The authored loop retains the per-cell weighting;
+    # a sign alone does not change the magnitude of the terms or partials.
+    !runtime && c !== nothing && c != -1 && return nothing
     square = Meta.isexpr(t, :call, 3) &&
         _rw_resolve(t.args[1], @__MODULE__) === Base.:^ && t.args[3] === 2
     checks = runtime && !square ? unique(_spf_power_checks!(Any[], t, factor)) : Any[]
@@ -442,9 +447,9 @@ function _spf_plate(ex::Expr, ops)
     # would lose what each cell's own division keeps. Such a factor multiplies
     # a part the cell did not compute (`(x - location)^2` for `z^2`), which can
     # overflow where the cell's own value does not, so the factored total is
-    # kept only when finite. A literal factor (`-1`, `-0.5`) multiplies the
-    # cell's own subexpressions, which overflow where the cell does, and is
-    # decided before the loop alone: a factored loop whose result were
+    # kept only when finite. A literal sign multiplies the cell's own
+    # subexpressions, which overflow where the cell does, and is decided
+    # before the loop alone: a factored loop whose result were
     # discarded would still be differentiated, its zero adjoint times an
     # infinite partial poisoning the shared values' derivatives with NaN.
     combined = _spf_scale(runtime ? factor : c, partial)

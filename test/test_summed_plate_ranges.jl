@@ -115,13 +115,63 @@ end
     end
 end
 
-@testset "range fallback retains runtime iteration" begin
-    forms = map((3, 3000)) do n
-        k = prepare(squared_quotient; bound = (; rows = fill(0.7, n)))
-        prepared_structure(k.ast)
+@kernel scalar_location_normal(rows::Vector{Float64}, location::Float64, scale::Float64) = begin
+    terms = plate(rows) do x
+        -0.5 * ((x - location) / scale)^2 - log(scale)
     end
-    @test forms[1] == forms[2]
-    @test forms[1].depth > 0
+    total::Float64 = sum(terms)
+    return total
+end
+
+function normal_reference(rows, location, scale)
+    total = 0.0
+    for x in rows
+        total += -0.5 * ((x - location) / scale)^2 - log(scale)
+    end
+    total
+end
+
+normal_gradient(f, rows, location, scale) = Enzyme.autodiff(
+    Enzyme.Reverse, Enzyme.Const(f), Enzyme.Active, Enzyme.Const(rows),
+    Enzyme.Active(location), Enzyme.Active(scale))[1][2:3]
+
+@testset "literal coefficients retain authored weighted reductions" begin
+    optimized = prepare(scalar_location_normal)
+    literal = prepare(scalar_location_normal; simplify = false)
+    for (rows, location, scale) in (([2.2e154, 2.2e154], 0.0, 1.9),
+                                  ([2.2e154], 0.0, 1.9), ([2.0, -0.5], 0.1, 1.9),
+                                  (Float64[], 0.1, 1.9))
+        value = normal_reference(rows, location, scale)
+        gradient = normal_gradient(normal_reference, rows, location, scale)
+        @test isfinite(value) && all(isfinite, gradient)
+        for f in (literal, optimized)
+            @test f(rows, location, scale) ≈ value rtol = 2e-13
+            @test all(isapprox.(normal_gradient(f, rows, location, scale), gradient; rtol = 2e-13))
+        end
+        bound = prepare(scalar_location_normal; bound = (; rows))
+        @test bound(location, scale) ≈ value rtol = 2e-13
+        bg = Enzyme.autodiff(Enzyme.Reverse, Enzyme.Const(bound), Enzyme.Active,
+            Enzyme.Active(location), Enzyme.Active(scale))[1]
+        @test all(isapprox.(bg, gradient; rtol = 2e-13))
+    end
+    # This square already overflows in the authored cell and must stay so.
+    rows, location, scale = [1.5e154], 0.0, 1.0
+    @test optimized(rows, location, scale) == literal(rows, location, scale) == -Inf
+    @test isequal(normal_gradient(optimized, rows, location, scale),
+        normal_gradient(literal, rows, location, scale))
+    # No cell runs: neither shared log nor division may be evaluated.
+    @test optimized(Float64[], 0.0, -1.0) == literal(Float64[], 0.0, -1.0) == 0.0
+end
+
+@testset "range fallback retains runtime iteration" begin
+    for spec in (squared_quotient, scalar_location_normal)
+        forms = map((3, 3000)) do n
+            k = prepare(spec; bound = (; rows = fill(0.7, n)))
+            prepared_structure(k.ast)
+        end
+        @test forms[1] == forms[2]
+        @test forms[1].depth > 0
+    end
 end
 
 end
