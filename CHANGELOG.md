@@ -16,6 +16,16 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.503
+
+Child kernel and object-endpoint calls in a recipe's `begin` block now read
+the local values at their authored call position. A call after a loop that
+reassigns its arguments observes the updated values, and calls before and after
+an assignment retain their separate reads. These calls use the existing
+in-place source lowering, retaining runtime loops and lazy branches for native
+execution and C++, JavaScript and JAX emission. A plate's outer graph block
+continues to declare independently planned recipes.
+
 ## 0.1.502
 
 The native shared-branch optimization for authored plates no longer assumes
