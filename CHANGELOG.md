@@ -16,6 +16,14 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.496
+
+Position-batched readers preserve default and keyword argument signatures
+without checking whole batches against scalar declarations. Batched ports
+retain the scalar kernel's per-position checks, while shared ports retain
+their ordinary declaration checks. This covers `replica`, `vectorize`,
+`prepare_batched`, borrowed and scheduled readers, and `prepare_into`.
+
 ## 0.1.495
 
 JAX `first`, `last` and scalar indexing select whole records from a plate,
