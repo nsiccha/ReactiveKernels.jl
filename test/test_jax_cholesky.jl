@@ -234,12 +234,14 @@ end
                 np.testing.assert_allclose(jax.jit(guarded.kernel)(0.6, xs), $guarded_value)
                 np.testing.assert_allclose(jax.jit(jax.grad(guarded.kernel))(0.6, xs), $guarded_gradient)
                 for A in (np.zeros((1, 1)), np.array([[1., 0.], [1., 1.]]), np.array([[float('nan')]]), np.zeros((2, 3))):
-                    try:
-                        jax.block_until_ready(jax.jit(dense.kernel)(A, np.ones(A.shape[0])))
-                    except Exception as e:
-                        assert 'rk_cholesky_lower' in str(e), str(e)
-                    else:
-                        raise AssertionError('invalid factorization did not raise')
+                    for factor in (lambda: jax.block_until_ready(jax.jit(dense.kernel)(A, np.ones(A.shape[0]))),
+                                   lambda: host.prepare_data(A=A, b=np.ones(A.shape[0]))):
+                        try:
+                            factor()
+                        except Exception as e:
+                            assert 'rk_cholesky_lower' in str(e), str(e)
+                        else:
+                            raise AssertionError('invalid factorization did not raise')
                 for n in (0, 1, 9):
                     v = np.linspace(-0.3, 0.7, n)
                     np.testing.assert_allclose(jax.jit(diagonal.kernel)(v), v.sum() / 2, atol=1e-12)

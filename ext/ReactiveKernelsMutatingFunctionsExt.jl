@@ -329,7 +329,7 @@ const _LA = ReactiveKernels.LinearAlgebra
         op::typeof(ReactiveKernels.rk_cholesky_lower), A::StridedMatrix{<:Real})
     L = parent(cache)
     size(L) == size(A) && !Base.mightalias(L, A) || return op(A)
-    ReactiveKernels._rk_cholesky_lower!(fill!(L, 0.0), A)
+    ReactiveKernels._rk_cholesky_lower!(L, A)
 end
 
 @inline function MutatingFunctions.apply!!(cache::_LA.Cholesky{T,Matrix{T}},

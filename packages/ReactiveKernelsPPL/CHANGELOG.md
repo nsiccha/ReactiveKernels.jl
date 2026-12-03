@@ -16,6 +16,14 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.1.327
+
+Multivariate Normal and Student-t covariance/scale factorizations use
+LinearAlgebra through RK's numerical adapter instead of separate handwritten
+loops. Element types, matrix results, symmetry and shape validation, and
+positive-definiteness errors are preserved. Float64 destination calls retain
+shape and alias checks. Requires ReactiveKernels 0.1.494.
+
 ## 0.1.326
 
 `prepare_cell_factors` again exposes row terms for weighted observations of

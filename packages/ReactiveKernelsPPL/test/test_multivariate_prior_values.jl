@@ -213,11 +213,9 @@ end
     end
 end
 
-@testset "multivariate priors: native solve and factor equal the traced forms" begin
+@testset "multivariate priors: native solve and covariance adapters" begin
     P = ReactiveKernelsPPL
     S = [2.0 0.4 -0.2; 0.4 1.5 0.3; -0.2 0.3 1.1]
-    generic_factor(A, k) = invoke(P._covariance_cholesky, Tuple{Any,Any}, A, k)
-    @test P._covariance_cholesky(S, 3) ≈ generic_factor(S, 3) rtol = 1e-14
     @test P._covariance_cholesky(S, 3) ≈ cholesky(S).L rtol = 1e-14
     @test P._covariance_cholesky(fill(4.0, 1, 1), 1) == [2.0;;]
     F = P._covariance_cholesky(S, 3)

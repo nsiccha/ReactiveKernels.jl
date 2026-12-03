@@ -16,6 +16,14 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.494
+
+`rk_cholesky_lower` delegates factorization to `LinearAlgebra.cholesky!`
+on owned storage. Its Float64 lower-triangular result, zero upper storage,
+lower-triangle input convention and invalid-pivot exceptions are unchanged.
+The internal element-preserving matrix adapter also has a JAX translation,
+for RKPPL's covariance and scale factorizations.
+
 ## 0.1.493
 
 Cell factoring uses the types of bound inputs when composing producer plates.

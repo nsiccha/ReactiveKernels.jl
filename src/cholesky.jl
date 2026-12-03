@@ -2,8 +2,8 @@
     rk_cholesky_lower(A::AbstractMatrix) -> LowerTriangular{Float64}
 
 Compute the lower Cholesky factor of the symmetric matrix represented by
-the lower triangle of `A`, using an ordinary pure-Julia factorization with
-no LAPACK call. The arithmetic uses `Float64`. The result wraps a fresh
+the lower triangle of `A`, using `LinearAlgebra.cholesky!` on owned storage.
+The arithmetic uses `Float64`. The result wraps a fresh
 matrix whose strict upper triangle is zero; `A` is never mutated, and its
 upper triangle does not participate in the factorization.
 
@@ -21,28 +21,36 @@ function rk_cholesky_lower(A::AbstractMatrix)
     _rk_cholesky_lower!(zeros(Float64, n, n), A)
 end
 
-# L is a disjoint square workspace with a zero strict upper triangle.
+# L is a disjoint square workspace.
 function _rk_cholesky_lower!(L::Matrix{Float64}, A::AbstractMatrix)
     n = size(A, 1)
-    # Each entry of `L` is stored exactly once, after its sum is accumulated
-    # in a scalar. Updating `L` in place (`L[j, j] -= …`) between the loop's
-    # reads of `L` makes native Enzyme reverse tape those reads; RKPPL's
-    # `_covariance_cholesky!` follows the same rule.
-    @inbounds for j in 1:n
-        s = Float64(A[j, j])
-        for k in 1:j-1
-            s -= L[j, k] * L[j, k]
-        end
-        s > 0 || throw(PosDefException(j))
-        pivot = sqrt(s)
-        L[j, j] = pivot
-        for i in j+1:n
-            t = Float64(A[i, j])
-            for k in 1:j-1
-                t -= L[i, k] * L[j, k]
-            end
-            L[i, j] = t / pivot
-        end
+    factor = _copy_cholesky!(L, A)
+    # LAPACK may report success for a NaN pivot. Check the selected factor
+    # as well as its status, keeping the first invalid pivot in the exception.
+    for j in 1:n
+        factor.info == j || !(L[j, j] > 0) || continue
+        throw(PosDefException(j))
     end
     return LowerTriangular(L)
+end
+
+# Numerical storage adapter shared by the Float64 facade and PPL's
+# element-preserving matrix result. The caller owns F and checks the status.
+function _copy_cholesky!(F::Matrix, A::AbstractMatrix)
+    copyto!(F, LowerTriangular(A))
+    cholesky!(Symmetric(F, :L); check=false)
+end
+
+# The caller supplies its error vocabulary and validates its declared shape.
+function _cholesky_lower(A::AbstractMatrix, failure::Exception)
+    _cholesky_lower!(zeros(eltype(A), size(A)), A, failure)
+end
+
+function _cholesky_lower!(F::Matrix, A::AbstractMatrix, failure::Exception)
+    factor = _copy_cholesky!(F, A)
+    _runtime_check(isposdef(factor), failure)
+    for i in axes(F, 1)
+        _runtime_check(F[i, i] > 0, failure)
+    end
+    F
 end
