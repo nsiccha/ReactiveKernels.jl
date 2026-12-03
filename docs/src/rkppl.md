@@ -1,10 +1,10 @@
 # Probabilistic graphs
 
-Use ReactiveKernelsPPL to declare a model, bind its data and prepare a log-density query. The nested package supplies probabilistic authoring and coordinate transforms on top of the core graph compiler.
+ReactiveKernelsPPL adds probabilistic models and coordinate transforms to the graph compiler.
 
 ## Declaration and binding
 
-A model is a Julia block of sampling statements and deterministic assignments. Inputs such as prior scales and observations are supplied when binding, so their values remain data.
+A model contains sampling statements and deterministic assignments. Bind prior scales and observations as data.
 
 ```@example ppl
 using ReactiveKernelsPPL
@@ -138,7 +138,7 @@ code_expr(q)
 
 ## Inspection
 
-A model view combines the generated program with graph inspection. It is derived from the built model and its binding, so it describes the program used by the queries above.
+The model view shows the bound model's generated program and graph.
 
 ```@example ppl
 using Main.Tutorials
@@ -146,6 +146,12 @@ Tutorials.html(model_view(built; bound))
 ```
 
 `prepare_query` returns a raw prepared callable. Calls made from an already compiled Julia function may require a world-age barrier; `prepare_sampler` supplies the managed sampler boundary. See the [PPL reference](ppl-api.md) for derivative, predictive and conditional-latent queries.
+
+`ReactiveKernels.prepare(built.spec; have, want)` accepts public per-cell columns
+such as `Symbol("cells.idx")` and `Symbol("cells.z")` in `have`, cutting their
+producers. Supply one value per authored iteration, in iterator order; values
+may be ragged arrays. Other live parameters can retain the fitted unconstrained
+point and its fitted packing inputs.
 
 ## Integrating out a linear-Gaussian recurrence
 

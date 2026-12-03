@@ -1538,7 +1538,10 @@ end
 # (`_bind_plate_extents!`) iterates `1:extent`, a data lane, instead of the
 # live value's indices.
 function _bound_extent_indices(name::Symbol, ex, plan::StructuralPlan)
-    it = _value_plate_iterator(name, ex)
+    # Private cell-local columns share the public columns' authored domain.
+    # Reuse its bound extent here too, or a data-only private column would
+    # depend on a live value merely to obtain its indices.
+    it = _value_plate_iterator(name, ex; include_generated = true)
     it === nothing && return ex
     input = _value_extent_input(it)
     _symbol_haskey(plan.columns, input) && !_symbol_haskey(plan.columns, it.args[2]) || return ex

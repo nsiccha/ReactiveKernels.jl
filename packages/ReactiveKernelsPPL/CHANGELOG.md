@@ -16,6 +16,14 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.1.329
+
+Public per-cell values remain graph boundaries when preparing a HAVE/WANT
+query. Supplied submodel columns, including data-derived positions and ragged
+latent arrays, cut their original producers instead of recomputing them from
+fitted inputs. Shared private cell work remains shared, and plate composition
+runs after the query boundary is selected.
+
 ## 0.1.328
 
 Multivariate Normal and Student-t covariance/scale factorizations use

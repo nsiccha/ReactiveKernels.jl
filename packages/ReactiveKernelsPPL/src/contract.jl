@@ -9906,8 +9906,8 @@ _value_plate_iterators(plan::StructuralPlan) =
 
 # The value iterator (`Base.eachindex(v)` / `Base.axes(v, d)`) of an
 # authored retained plate column (`_desugar_selected_plate`), or `nothing`.
-function _value_plate_iterator(name::Symbol, ex)
-    Base.isgensym(name) && return nothing
+function _value_plate_iterator(name::Symbol, ex; include_generated::Bool = false)
+    Base.isgensym(name) && !include_generated && return nothing
     it = _selected_plate_indices(ex)
     Meta.isexpr(it, :call) && it.args[2] isa Symbol || return nothing
     it.args[1] == GlobalRef(Base, :eachindex) && length(it.args) == 2 && return it
