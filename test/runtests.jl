@@ -96,6 +96,7 @@ const _MATRIX_CORE_TESTS = (
     "test_kernel_object_let.jl",
     "test_kernel_object_arms.jl",
     "test_endpoint_lexical_scope.jl",
+    "test_structured_child_calls.jl",
     "test_traceable_endpoints.jl",
     "test_inverse_edges.jl",
     "test_display.jl",

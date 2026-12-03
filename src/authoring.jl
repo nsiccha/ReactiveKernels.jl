@@ -2158,11 +2158,16 @@ function _kernel_constructed_endpoint(ex, mod, locals::Set{Symbol},
                                       materialized = Tuple{Symbol,Any,Any}[],
                                       cell_locals::Set{Symbol} = Set{Symbol}(),
                                       straight::Bool = true,
+                                      graph_body::Bool = false,
                                       scoped::Set{Symbol} = Set{Symbol}(),
                                       endpoint_cache = IdDict{Any,Dict{Any,KernelSpec}}(),
                                       lift_scope::Union{Nothing,Symbol} = nothing,
                                       boundary_types = Dict{Symbol,Vector{Any}}())
     ex isa Expr || return ex, nothing
+    # A recipe block executes its statements in order: lifting a child call
+    # out of it would read arguments before preceding local assignments.
+    # Only a plate's outer graph body declares independently planned recipes.
+    straight = straight && (graph_body || ex.head !== :block)
     # Nested endpoints recurse with different scopes. Infer each walk on its
     # own so Julia can retain its native code when building a package image.
     return Base.inferencebarrier(_kernel_constructed_endpoint)(
@@ -2416,7 +2421,7 @@ function _kernel_constructed_endpoint(ex::Expr, mod, locals, nested_specs, local
     child_types = Any[]
     child_scoped = _kernel_is_scope_expr(ex) ?
         _kernel_scope_binders!(copy(scoped), ex) : scoped
-    # A lazy branch block remains inside its recipe closure. Its assignments
+    # A structured block remains inside its recipe closure. Its assignments
     # are local values, not exposed caller ports, just like assignments in a
     # loop or `let` body. Keep endpoint arguments that read them in place.
     if !straight && ex.head === :block
@@ -2818,7 +2823,7 @@ function _kernel_plate_cell_spec(scalar_body, formals::Vector{Symbol},
     rewritten, inferred = _kernel_constructed_endpoint(
         scalar_body, mod, scope, nested_specs, local_types;
         context = "inside plate", materialized = materialized,
-        cell_locals = cell_locals, endpoint_cache = endpoint_cache)
+        cell_locals = cell_locals, graph_body = true, endpoint_cache = endpoint_cache)
     signature = Tuple{Symbol,Any}[
         (name, get(local_types, name, GlobalRef(Core, :Any))) for name in formals]
     scalar_graph_body = _kernel_expression_result_body(
