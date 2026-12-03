@@ -1,0 +1,102 @@
+module JAXCompactObservationTests
+
+# An observation plate over per-subject rows runs in a padded module as one
+# map over the observed entries (`_rk_padded_row_sums`), or, when data decide
+# its branches, as one map per branch pattern (`_rk_ragged_lane_sum`): not as
+# a nested map over a subjects-by-longest-row block. The models have the
+# shapes of Bruno's QTcF terms, which lost both paths between RK 0.1.439 and
+# 0.1.456 (snag measured-the-pin-9531a78f): a plate over another data
+# column's indices (`eachindex(Vc)`), a scalar parameter in a dotted cell
+# (`nu`), the authored-argument dtype checks a law call emits, and a censored
+# term whose data lower bound the plate gathers by its indices.
+
+using ReactiveKernels, ReactiveKernelsPPL, Test
+include(joinpath(pkgdir(ReactiveKernels), "test", "jax_python.jl"))
+include("jax_ppl_data.jl")
+
+const ROWS = (; x = [[1.0, -0.5], [0.3], [2.0], [0.25, 1.25, -0.5]],
+                y = [[0.2, -0.1], [0.4], [0.3], [-0.1, 0.6, 0.1]],
+                # At or below each response: a censored entry where equal.
+                l = [[0.0, -0.1], [0.1], [-1.0], [-0.1, 0.0, 0.1]],
+                g = [1, 2, 3, 4], N = 4)
+const DATASETS = [
+    ROWS,
+    # an empty row, longer rows and another number of subjects
+    (; x = [[0.5, 1.0, -1.5, 0.2], Float64[], [2.0], [0.25, 1.25], [0.1]],
+       y = [[0.1, 0.4, -0.9, 0.3], Float64[], [1.1], [-0.3, 0.6], [0.2]],
+       l = [[0.1, 0.0, -1.0, 0.3], Float64[], [0.0], [-0.3, 0.6], [0.0]],
+       g = [1, 2, 3, 4, 5], N = 5),
+    # an iterator shorter than the response: only its subjects are scored
+    merge(ROWS, (; g = [1, 2, 3])),
+]
+
+# Student-t over another column's indices, a scalar `nu` in the dotted cell.
+const STUDENT = quote
+    a ~ Normal(0, 1)
+    nu ~ Gamma(2, 5)
+    mu[1:N] .~ Normal.(0, 1)
+    @plate for i in eachindex(g)
+        loc = a .* x[i] .+ mu[i]
+        y[i] .~ StudentT.(nu, loc, 1.0)
+    end
+end
+# Normal with a scalar scale over the response's own indices.
+const SHARED_SCALE = quote
+    a ~ Normal(0, 1)
+    s ~ Gamma(2, 1)
+    mu[1:N] .~ Normal.(0, 1)
+    @plate for i in eachindex(y)
+        loc = a .* x[i] .+ mu[i]
+        y[i] .~ Normal.(loc, s)
+    end
+end
+# Left-censored rows as a lowering hands them: location and scale are plate
+# columns, the lower bound a data column, the upper bound the number `Inf`.
+const CENSORED = :(begin
+    a ~ Normal(0, 1)
+    s ~ Gamma(2, 1)
+    mu[1:N] .~ Normal.(0, 1)
+    @plate for i in eachindex(g)
+        loc[i] = a .* x[i] .+ mu[i]
+        sd[i] = s .* (1 .+ 0.1 .* x[i] .^ 2)
+        y[i] .~ censored.(Normal.(loc[i], sd[i]), l[i], $(Inf))
+    end
+end)
+
+bound(ast, data) = bind_data(lower_rkppl(ast, data; conditioned = (:y,)), data)
+
+function check_against_native(ast, helper)
+    for data in DATASETS
+        plan = bound(ast, data)
+        built = build_kernel(plan)
+        src = jax_source(built, plan; plate_layout = :padded)
+        @test occursin(" = " * helper * "(", src.text)
+        # `prepare_data` computes every gathered data column.
+        @test !occursin("no host translation", src.text)
+        rk_jax_available() || continue
+        query = prepare_query(built, plan, :sampler)
+        n = length(coordinate_names(built.layout))
+        for seed in 1:2
+            u = 0.4 .* sin.((1:n) .* seed .+ 0.3)
+            got = rk_jax_evaluate(src, "log_density", (u, jax_raw_data(plan, src)...);
+                                  grad = :joint, prepare = :arguments)
+            @test got.joint_value ≈ query(u) rtol = 1e-12
+            @test got.grad ≈ rk_fd_gradient(query, u) rtol = 1e-6 atol = 1e-7
+        end
+    end
+end
+
+@testset "a scalar parameter and dtype checks keep the padded row sum" begin
+    check_against_native(STUDENT, "_rk_padded_row_sums")
+    check_against_native(SHARED_SCALE, "_rk_padded_row_sums")
+    # `nu` reaches each entry from its row's value.
+    src = jax_source(build_kernel(bound(STUDENT, ROWS)), bound(STUDENT, ROWS);
+                     plate_layout = :padded)
+    @test occursin("\"row\"", src.text)
+end
+
+@testset "a censored term over gathered data rows keeps its lanes" begin
+    check_against_native(CENSORED, "_rk_ragged_lane_sum")
+end
+
+end

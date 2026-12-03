@@ -4157,6 +4157,13 @@ function _jax_restore_effects!(mark)
     _JAX_EFFECTS[], _JAX_STATIC_EFFECTS[] = mark
     nothing
 end
+# The checks emitted since `mark` whose outcome can differ between the rows
+# of a plate. A traced program holds a static one only where its condition
+# fails, and then every row that reaches it raises the same error, so a path
+# that reorders the visits of rows (`_jax_chain_table`,
+# `_jax_ragged_lane_sum`) can keep it.
+_jax_ordered_effects_since(mark) =
+    (_JAX_EFFECTS[] - mark[1]) - (_JAX_STATIC_EFFECTS[] - mark[2])
 
 # The data-dependent conditions the code being emitted runs under, each with
 # the scope whose code may read it (a runtime check is masked by them).
@@ -7167,6 +7174,12 @@ end
 # or a `Bool` mask).
 function _jax_index_values(ctx::_JaxContext, x::_PyVal, indices::Vector{_PyVal})
     _jax_slots(x) && return _jax_slots_index(ctx, x, indices)
+    # On the host a ragged value is a list of arrays: `prepare_data` gathers
+    # its rows as `x[i]` does (a selected data column, `pk_lloq[idx]`).
+    if ctx.host !== nothing
+        v = _host_index(ctx, x, indices)
+        v === nothing || return v
+    end
     if length(indices) == 1
         read = _jax_scan_plate_read(ctx, x, only(indices))
         read === nothing || return read
