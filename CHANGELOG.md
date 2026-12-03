@@ -16,6 +16,13 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.507
+
+Kernel endpoint bodies now accept statement-level `@recipe` metadata. The
+endpoint lowering preserves the statement parser's macro form, so `cost`,
+`cse_key` and `effectful` reach the graph and planner as they do at kernel
+top level.
+
 ## 0.1.506
 
 `jax_source` preserves traceability when a nested expression converts a
