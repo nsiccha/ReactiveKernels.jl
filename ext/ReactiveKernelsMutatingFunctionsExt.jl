@@ -825,6 +825,19 @@ end
     cache
 end
 
+# The first stage of `logsumexp(A; dims)`, one pass to pairs
+# (`ReactiveKernels._LogSumExpPass`), refilled in an owned array of the same
+# shape and pair type; anything else reseeds through the twin.
+@inline function MutatingFunctions.apply!!(
+        cache::Array{Tuple{FT,FT}}, op::ReactiveKernels._LogSumExpPass,
+        A::StridedArray{T}) where {FT,T<:Number}
+    FT === float(T) || return op(A)
+    axes(cache) == Base.reduced_indices(axes(A), getfield(op, :dims)) ||
+        return op(A)
+    ReactiveKernels._logsumexp_pass!(cache, A)
+    cache
+end
+
 @inline _rk_rowreduce_inplace!(::typeof(sum), r, A) = Base.sum!(r, A)
 @inline _rk_rowreduce_inplace!(::typeof(prod), r, A) = Base.prod!(r, A)
 @inline _rk_rowreduce_inplace!(::typeof(minimum), r, A) = Base.minimum!(r, A)
