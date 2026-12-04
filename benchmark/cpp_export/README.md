@@ -7,6 +7,12 @@ generated C, the preprocessed translation unit, exact commands, tool versions
 and SHA-256 provenance. It requires
 Python 3, matching Clang/opt/Enzyme versions, and llvm-cbe.
 
+When the input includes `cpp_source`'s generated header blocks, the exporter
+also writes `kernel.h` and records its digest in `manifest.json`. Compile the
+caller as a separate C translation unit including this header, then link it
+with `kernel.c`. Aggregate entries pass generated records by pointer; CBE's
+internal struct names are not the public interface.
+
 ```sh
 python3 benchmark/cpp_export/export.py model.cpp /scratch/new-export \
   --clang /usr/lib/llvm-21/bin/clang++ \
@@ -134,3 +140,30 @@ be assumed portable after LLVM lowering. Keep runtime dimensions and numerical
 configuration in the supplied inputs, preserve lazy/error behavior before AD,
 and compare values, ordinary reverse gradients, storage ownership and error
 paths after rebuilding the generated C with each target compiler.
+
+`aggregate.jl` exercises the portable record interface through this exporter:
+
+```sh
+RK_CPP_ENZYME_PLUGIN=/path/to/LLVMEnzyme-21.so \
+RK_CPP_CBE=/path/to/llvm-cbe \
+julia --project=/path/to/rk-consumer-env benchmark/cpp_export/aggregate.jl /new/artifact/directory
+```
+
+It uses the public deterministic fixtures in `test/fixtures/cpp_aggregate_*`,
+compiles the caller and exported implementation separately as C11, and checks
+nested tuples, named tuples, matrix storage, runtime extents, aliases, output
+queries and failure atomicity. Ordinary Enzyme reverse through the aggregate
+call is compared with native Julia's ordinary reverse for empty, singleton
+and longer inputs, with active and inactive branches. `c-checks.txt` and the
+exporter's manifest retain the outputs and tool provenance. This is a compiler
+acceptance harness, not a downstream algorithm or performance benchmark.
+
+For an independent primal check, append `--primal-only`. It still runs the
+maintained exporter and all C ABI assertions, but makes no derivative claim.
+The default requires both ordinary reverse routes and needs an Enzyme plugin
+built from native `2d4e6132` or later. With `fb66e8f3`, the aggregate reverse
+check stopped in type analysis at the output-record `ptrtoint`; the isolated
+backend-only regression and exact replay commands are in
+[repro_cpp_aggregate_pointer.md](../repro_cpp_aggregate_pointer.md). The
+passing run with native `8778f07b` is recorded in
+[aggregate_acceptance.md](aggregate_acceptance.md).

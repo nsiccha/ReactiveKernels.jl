@@ -30,8 +30,13 @@
 # row and column.
 
 # The runtime parts the emitted body uses beyond the always-present ones.
-_cpp_feature_runtime(ctx) = :ode in ctx.features ?
-    _cpp_ode_notice() * (_cpp_is_portable(ctx) ? _cpp_portable_ode_runtime() : _cpp_ode_runtime()) : ""
+function _cpp_feature_runtime(ctx)
+    matrix = (:matrix in ctx.features || :ode in ctx.features) ?
+        (_cpp_is_portable(ctx) ? _cpp_portable_matrix_runtime() : _cpp_matrix_runtime()) : ""
+    ode = :ode in ctx.features ?
+        _cpp_ode_notice() * (_cpp_is_portable(ctx) ? _cpp_portable_ode_runtime() : _cpp_ode_runtime()) : ""
+    matrix * ode
+end
 
 # Retained by the maintainer C exporter as well as in emitted C++.
 _cpp_ode_notice() = raw"""
@@ -45,50 +50,6 @@ Copyright 2012 Christoph Koke
 
 """ * _cpp_boost_license() * "*/\n"
 
-
-# A matrix operand that is read more than once is bound to a name first.
-function _cpp_matrix_operand!(ctx, array)
-    occursin(r"^[A-Za-z_][A-Za-z0-9_]*$", array.code) && return array
-    name = _cpp_name!(ctx, :matrix)
-    _cpp_line!(ctx, "auto&& $name = $(array.code);")
-    _CppValue(name, array.T, array.owned)
-end
-# `a[i, j]` and the linear `a[k]`, with `end` the extent of its own position.
-function _cpp_matrix_ref(ctx, array, indices)
-    length(indices) in (1, 2) || _cpp_error(ctx,
-        "a matrix is indexed by a row and a column, or by one linear index")
-    array = _cpp_matrix_operand!(ctx, array)
-    values = Any[]
-    for (d, index) in enumerate(indices)
-        child = _cpp_subcontext(ctx)
-        child.locals[:end] = length(indices) == 1 ?
-            _CppValue("rk_cpp::length($(array.code))", Int64) :
-            _CppValue("rk_cpp::size($(array.code), int64_t($d))", Int64)
-        push!(values, _cpp_expr(child, index))
-        append!(ctx.lines, child.lines)
-    end
-    _cpp_matrix_at(ctx, array, values)
-end
-function _cpp_matrix_at(ctx, array, indices)
-    length(indices) in (1, 2) || _cpp_error(ctx,
-        "a matrix is indexed by a row and a column, or by one linear index")
-    all(index -> index isa _CppValue && index.T <: Integer && index.T !== Bool, indices) ||
-        _cpp_error(ctx, "a matrix slice is not translated yet; read one element by integer indices")
-    _CppValue("rk_cpp::at(" * array.code * ", " * join((index.code for index in indices), ", ") * ")",
-              eltype(array.T))
-end
-function _cpp_matrix_size(ctx, args)
-    length(args) in (1, 2) || _cpp_error(ctx, "size takes an array and at most one dimension")
-    array = _cpp_value(ctx, first(args))
-    array.T <: AbstractMatrix || _cpp_error(ctx, "size of a ", array.T,
-        " is not translated yet; `length` gives a vector's")
-    if length(args) == 2
-        return _CppValue("rk_cpp::size(" * array.code * ", " * _cpp_index(ctx, args[2]) * ")", Int64)
-    end
-    array = _cpp_matrix_operand!(ctx, array)
-    _CppValue("std::make_tuple(rk_cpp::size($(array.code), int64_t(1)), rk_cpp::size($(array.code), int64_t(2)))",
-              Tuple{Int64,Int64})
-end
 
 function _cpp_ode_rk45(ctx, args)
     length(args) >= 7 || _cpp_error(ctx,
@@ -135,26 +96,6 @@ _cpp_ode_runtime() = raw"""
 #define REACTIVEKERNELS_CPP_ODE_HPP
 #include <boost/numeric/odeint.hpp>
 namespace rk_cpp {
-// A dense matrix in Julia's column order: element (i, j) is data[(j-1)*rows + (i-1)].
-template<class T> struct matrix {
-  std::vector<T> data;
-  int64_t rows, cols;
-  auto begin() const { return data.begin(); }
-  auto end() const { return data.end(); }
-};
-template<class T> int64_t length(const matrix<T>& a) { return static_cast<int64_t>(a.data.size()); }
-template<class T> const T& at(const matrix<T>& a, int64_t i) {
-  if (i < 1 || i > length(a)) throw std::out_of_range("RK matrix index");
-  return a.data[static_cast<size_t>(i - 1)];
-}
-template<class T> const T& at(const matrix<T>& a, int64_t i, int64_t j) {
-  if (i < 1 || i > a.rows || j < 1 || j > a.cols) throw std::out_of_range("RK matrix index");
-  return a.data[static_cast<size_t>((j - 1) * a.rows + (i - 1))];
-}
-template<class T> int64_t size(const matrix<T>& a, int64_t d) {
-  if (d < 1) throw std::out_of_range("RK matrix dimension");
-  return d == 1 ? a.rows : d == 2 ? a.cols : 1;
-}
 // A solve the method cannot complete from valid inputs: the step budget
 // between two outputs ran out, no step size was accepted, or the solution is
 // not finite. Native Julia throws ReactiveKernels.ODESolveFailure there.
@@ -239,29 +180,6 @@ _cpp_portable_ode_runtime() = raw"""
 #define REACTIVEKERNELS_CPP_PORTABLE_ODE_HPP
 #include <boost/numeric/odeint.hpp>
 namespace rk_cpp {
-// A dense matrix in Julia's column order: element (i, j) is data[(j-1)*rows + (i-1)].
-template<class T> struct matrix {
-  T* data;
-  int64_t rows, cols;
-  const T* begin() const { return data; }
-  const T* end() const { return rows * cols == 0 ? data : data + rows * cols; }
-};
-template<class T> int64_t length(context&, const matrix<T>& a) { return a.rows * a.cols; }
-template<class T> T get(context& ctx, const matrix<T>& a, int64_t i) {
-  if (ctx.error) return T{};
-  if (i < 1 || i > a.rows * a.cols) { ctx.error = 3; return T{}; }
-  return a.data[i - 1];
-}
-template<class T> T get(context& ctx, const matrix<T>& a, int64_t i, int64_t j) {
-  if (ctx.error) return T{};
-  if (i < 1 || i > a.rows || j < 1 || j > a.cols) { ctx.error = 3; return T{}; }
-  return a.data[(j - 1) * a.rows + (i - 1)];
-}
-template<class T> int64_t size(context& ctx, const matrix<T>& a, int64_t d) {
-  if (ctx.error) return 0;
-  if (d < 1) { ctx.error = 3; return 0; }
-  return d == 1 ? a.rows : d == 2 ? a.cols : 1;
-}
 // Frees what the call allocated after `mark` (the newest owners).
 inline void release_to(context& ctx, owner* mark) {
   while (ctx.first != mark) {

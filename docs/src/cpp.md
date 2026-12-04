@@ -1,7 +1,8 @@
 # C++ source
 
-`cpp_source` emits a complete C++17 translation unit for one scalar or vector
-query, including runtime helpers. A C++ compiler builds the numerical function.
+`cpp_source` emits a complete C++17 translation unit, including runtime helpers.
+A C++ compiler builds the numerical function. The portable runtime also supports
+tuple and matrix inputs/results and multiple requested outputs.
 
 Recipe closures use an inlining hint on GCC, Clang and compatible frontends
 for ordinary Enzyme differentiation. Elsewhere the hint is empty. The ABI,
@@ -182,14 +183,12 @@ Default checks throw C++ exceptions for invalid shapes, indices, domains or
 capacities. A C++ wrapper must catch them before Julia `ccall` or R `.Call`;
 C linkage cannot. Inactive checks remain inactive.
 
-Unsupported source raises `CppEmissionError` with recipe context. Both runtimes
-reject matrix or noncontiguous input layouts, multiple WANTs in one function,
-runtime callable arguments, dynamic tuple-field indices, named-column scan
-history and stepped ranges. Tuple indexing requires a literal field number.
-The default runtime also rejects owned-array alias assignment, array-valued
-tuple fields or scan carries, and Boolean scan history. Writes to borrowed
-inputs are rejected. Native Julia support for an operation does not establish
-support in this emitter.
+`CppEmissionError` identifies unsupported source and its recipe. Both runtimes
+reject noncontiguous inputs, runtime callables, dynamic tuple indices,
+named-column history, stepped ranges and writes to borrowed inputs.
+The exception runtime additionally rejects matrix/tuple inputs and outputs,
+multiple WANTs, owned aliases, array-valued tuple fields or scan carries,
+and Boolean scan history.
 
 ## Portable status interface
 
@@ -229,6 +228,12 @@ to 10; `error(message)` uses 10. Constructors take translated string messages;
 remain lazy; the first failure stops subsequent work. The default runtime
 throws standard C++ exceptions. Other exception constructors and formatted
 `error` arguments remain unsupported.
+
+Portable tuple/matrix inputs or results, and multiple WANTs, use generated
+[aggregate records](cpp-aggregate.md). `cpp_header(source)` supplies the C
+declarations for both interfaces.
+
+## Portable scalar/vector example
 
 This example checks an inactive invalid access, two selected errors, recovery
 after a failed call, and the vector output interface. It compiles with C++

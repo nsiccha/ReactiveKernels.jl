@@ -61,8 +61,10 @@ same loop written over the same stepper, with a status in place of each throw.
 - The result is the times-by-states matrix. The body reads it as
   `values[i, j]` or `values[k]` (column order, `end` included), and through
   `size(values)`, `size(values, d)`, `length(values)`, `sum(values)` and
-  iteration. Slices, element writes and `copy` are not translated yet, and a
-  matrix cannot be a WANT: return a scalar or a vector built from it.
+  iteration. Element writes and `copy` are supported. The portable runtime
+  can return the matrix through an [aggregate record](cpp-aggregate.md).
+  The exception runtime still requires a scalar or vector WANT. Matrix slices
+  are not translated yet.
 
 ## Failures
 
