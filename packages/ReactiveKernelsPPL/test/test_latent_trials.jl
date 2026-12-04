@@ -131,7 +131,8 @@ end
         N[axes(detections, 1)] .~ Poisson.(lam)
         detections .~ Binomial.(N, p)
     end
-    for model in (looped, declared)
+    for (name, model) in (("@plate cell", looped), ("declared array", declared))
+        @testset "$name" begin
         plan = model() | (; detections = D)
         built = build_kernel(plan)
         @test built.layout.total == 2
@@ -151,12 +152,16 @@ end
             qn = prepare_query(built, rebound, :sampler)
             @test qn(U, (; N = c)) ≈ reference(U, c, d)
             push!(emitted, exprnodes(code_expr(qn)))
-            sampler = prepare_sampler(built, rebound, U; backend = BACKEND, discrete = (; N = c))
-            value, gradient = sampler_value_and_gradient!(sampler, zeros(2), U)
-            @test value ≈ reference(U, c, d)
-            @test gradient ≈ central(v -> reference(v, c, d), U) rtol = 1e-6
+            @testset "gradient, $n detections" begin
+                sampler = prepare_sampler(built, rebound, U; backend = BACKEND,
+                    discrete = (; N = c))
+                value, gradient = sampler_value_and_gradient!(sampler, zeros(2), U)
+                @test value ≈ reference(U, c, d)
+                @test gradient ≈ central(v -> reference(v, c, d), U) rtol = 1e-6
+            end
         end
         @test maximum(emitted) < 2minimum(emitted)
+        end
     end
 end
 
