@@ -14320,6 +14320,7 @@ _axis_extent(d) = _is_bound_extent_dim(d) ? d :
 const _PARAM_FAMILIES = Dict{Symbol,Symbol}(
     :Binomial => :binomial, :Bernoulli => :bernoulli,
     :Categorical => :categorical, :DiscreteUniform => :discrete_uniform,
+    :Poisson => :poisson, :NegativeBinomial => :negative_binomial,
     :Normal => :normal, :Cauchy => :cauchy,
     :Exponential => :exponential, :Gamma => :gamma,
     :LogNormal => :lognormal, :Beta => :beta,
@@ -15278,6 +15279,7 @@ function _lower_parameter(lhs, rhs, coefuse, matrices)
             "(admitted: Normal, Cauchy, Exponential, Gamma, LogNormal, " *
             "Beta, InverseGamma, StudentT, TDist, Laplace, Logistic, Uniform, Weibull, " *
             "HalfNormal, HalfCauchy, Flat, Binomial, Bernoulli, Categorical, DiscreteUniform, " *
+            "Poisson, NegativeBinomial, " *
             "Dirichlet, LKJCholesky, truncated, restricted). If `$fam` is " *
             "meant as a submodel, define it with " *
             "`@rkppl $fam(args...) = begin ... end` and " *

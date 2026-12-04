@@ -73,7 +73,7 @@ contributions = pointwise(u).y
 (; contributions, sum=sum(contributions), likelihood=likelihood(u))
 ```
 
-See [finite integer parameters](integer-parameters.md) for conditional queries,
+See [integer parameters](integer-parameters.md) for conditional queries,
 exact marginalization and joint posterior recovery.
 
 ## Observation parameters

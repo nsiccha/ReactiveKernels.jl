@@ -5824,6 +5824,14 @@ function _family_logpdf_expr(family::Symbol, a, x; float64_variate::Bool = false
         isfinite($(a[1])) && isinteger($(a[1])) && $(a[1]) >= 0 &&
         isfinite($(a[2])) && 0 <= $(a[2]) && $(a[2]) <= 1) ?
         binomial(Int($(a[1])), $(_symbol_in(a[2], float64_args) ? a[2] : _float64_port(a[2]))).logpdf(Int($x)) : -Inf)
+    # The counts of unbounded support use the observation families' kernels,
+    # which hold the support check: a negative or fractional count has mass zero.
+    port(v) = _symbol_in(v, float64_args) ? v : _float64_port(v)
+    family === :poisson && return :(
+        $(GlobalRef(PPLGeneratedModels, :poisson))($(port(only(a)))).logpdf($x))
+    family === :negative_binomial && return :((isfinite($x) && floor($x) == $x) ?
+        $(GlobalRef(PPLGeneratedModels, :negative_binomial))($(port(a[1])), $(port(a[2]))).logpdf(Int($x)) :
+        -Inf)
     return _prior_endpoint_expr(family, a, :logpdf, x; float64_variate, float64_args)
 end
 

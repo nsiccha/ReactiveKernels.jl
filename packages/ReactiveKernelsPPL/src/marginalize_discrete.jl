@@ -52,6 +52,7 @@ function _integer_marginal_program(plan, def)
     any(n -> n in plan.conditioned, names) && throw(ArgumentError(
         "a conditioned integer parameter cannot also be marginalized"))
     declared = [_integer_declaration(plan, name) for name in names]
+    foreach(p -> _check_enumerable_support(p, "marginalize"), declared)
     # Each array sums out element by element first; scalars then sum the
     # resulting program over their joint states.
     arrays = filter(_integer_array_parameter, declared)

@@ -11,6 +11,7 @@
 # | `@plate for i in R … y[i] ~ D(a, b) … end` | `for i in R … @observe y[i] ~ D(a, b) … end` (`@batch for` without cell locals) |
 # | `name = value`                             | `name = value`                                    |
 # | `x ~ restricted(D(a, b), lo, hi)`          | flat prior on `(lo, hi)`, then `@observe x ~ D(a, b)` |
+# | an observed `y` whose type admits `missing` | `for i in eachindex(y) if !ismissing(y[i]) @observe y[i] ~ D(…) end end` |
 
 # The authored program of a model, a binding or a bound plan, with the values
 # of its inputs and observations.
@@ -19,6 +20,15 @@ struct RKPPLProgram
     mod::Module
     values::Dict{Symbol,Any}
     observed::Set{Symbol}
+    # Observed arrays whose type admits `missing`. An `@rkppl` observation skips
+    # their missing entries; the Wren model observes each entry under
+    # `if !ismissing(y[i])`, which skips the same entries.
+    missing::Set{Symbol}
+end
+function RKPPLProgram(block, mod, values, observed)
+    missing = Set{Symbol}(name for name in observed
+        if values[name] isa AbstractArray && Missing <: eltype(values[name]))
+    return RKPPLProgram(block, mod, values, observed, missing)
 end
 
 function _program(m::RKPPLModel, data = Dict{Symbol,Any}())
@@ -26,7 +36,7 @@ function _program(m::RKPPLModel, data = Dict{Symbol,Any}())
         "a model with scoped rewrites, marginalized arrays or Markov chains is not translated")
     values = Dict{Symbol,Any}(pairs(m.fixed))
     merge!(values, data, m.conditioned)
-    return _checked(RKPPLProgram(m.ast, m.mod, values, Set{Symbol}(keys(m.conditioned))))
+    return RKPPLProgram(m.ast, m.mod, values, Set{Symbol}(keys(m.conditioned)))
 end
 _program(b::RKPPLBoundModel) = _program(b.model, b.data)
 function _program(plan::StructuralPlan)
@@ -36,22 +46,17 @@ function _program(plan::StructuralPlan)
     isempty(source.generated.args) || _refuse("a program with `@generate` is not translated")
     values = Dict{Symbol,Any}(k => plan.columns[k] for k in source.inputs if haskey(plan.columns, k))
     observed = intersect(source.observed, keys(values))
-    # A bound response with missing entries is stored beside a presence mask.
+    # A bound response with missing entries is stored as a concrete array beside
+    # its presence mask: the authored value has `missing` where the mask is false.
     for name in observed
-        haskey(plan.columns, ReactiveKernelsPPL._observed_mask_name(name)) && _refuse_missing(name)
+        mask = get(plan.columns, ReactiveKernelsPPL._observed_mask_name(name), nothing)
+        mask === nothing && continue
+        value = values[name]
+        authored = similar(value, Union{Missing,eltype(value)})
+        map!((present, x) -> present ? x : missing, authored, mask, value)
+        values[name] = authored
     end
-    return _checked(RKPPLProgram(source.model, source.mod, values, observed))
-end
-
-_refuse_missing(name) = _refuse("the observed `$name` has missing entries. An `@rkppl` " *
-    "program skips them, which a Wren model does not: bind the observed entries")
-
-function _checked(program::RKPPLProgram)
-    for name in program.observed
-        value = program.values[name]
-        value isa AbstractArray && Missing <: eltype(value) && _refuse_missing(name)
-    end
-    return program
+    return RKPPLProgram(source.model, source.mod, values, observed)
 end
 
 mutable struct RKPPLTranslation
@@ -334,7 +339,6 @@ function _scalar!(t::RKPPLTranslation, name::Symbol, rhs, statement)
             "`restricted` distribution is not translated")
         return push!(t.statements, _macro("@observe", _tilde(name, _wren_law(t, law, statement))))
     end
-    _check_latent(law, name, statement)
     if _is_restricted(law)
         push!(t.statements, _tilde(name, _support_law(t, law.bounds..., statement)))
         return push!(t.statements, _macro("@observe",
@@ -343,15 +347,29 @@ function _scalar!(t::RKPPLTranslation, name::Symbol, rhs, statement)
     return push!(t.statements, _tilde(name, _wren_law(t, law, statement)))
 end
 
-# `@observe name[i] ~ D(…)` for every `i`, each argument read at `i`; or
-# `nothing` when an argument has no elementwise reading.
-function _observe_loop!(t::RKPPLTranslation, name::Symbol, law::Law, statement)
-    _shape(t, name) === :vector || return nothing
+# `@observe name[i] ~ D(…)` under `if !ismissing(name[i])`: Wren observes the
+# present entries of an array that holds `missing`, as an `@rkppl` observation
+# skips the missing ones.
+_present_only(name::Symbol, i::Symbol, observe) = Expr(:if,
+    Expr(:call, :!, Expr(:call, :ismissing, Expr(:ref, name, i))), Expr(:block, observe))
+
+# `@observe name[i] ~ D(…)` for every `i`, each argument read at `i`, or every
+# element under the one law when `shared`; `nothing` when an argument has no
+# elementwise reading. An array with missing entries observes its present
+# entries in a plain loop, since Wren's `@batch` takes sampling statements only.
+function _observe_loop!(t::RKPPLTranslation, name::Symbol, law::Law, statement;
+        shared::Bool = false)
+    skips = name in t.program.missing
+    # A linear index reads every element of an array of any rank, when the
+    # arguments are shared.
+    shape = _shape(t, name)
+    shape === :vector || (shared && shape === :array) || return nothing
     constructor, args = _wren_call(law, statement)
     i = _index!(t)
     pending, elements = Any[], Any[]
     for (position, arg) in enumerate(args)
-        element = _loop_argument!(t, pending, arg, i, name, constructor, position)
+        element = shared ? arg :
+            _loop_argument!(t, pending, arg, i, name, constructor, position)
         if element === nothing
             foreach(definition -> delete!(t.shapes, definition.args[1]), pending)
             return nothing
@@ -360,9 +378,10 @@ function _observe_loop!(t::RKPPLTranslation, name::Symbol, law::Law, statement)
     end
     append!(t.statements, pending)
     wren = Expr(:call, t.constructor(constructor), elements...)
-    return push!(t.statements, _macro("@batch", Expr(:for,
-        Expr(:(=), i, Expr(:call, :eachindex, name)),
-        Expr(:block, _macro("@observe", _tilde(Expr(:ref, name, i), wren))))))
+    observe = _macro("@observe", _tilde(Expr(:ref, name, i), wren))
+    loop(body) = Expr(:for, Expr(:(=), i, Expr(:call, :eachindex, name)), Expr(:block, body))
+    skips && return push!(t.statements, loop(_present_only(name, i, observe)))
+    return push!(t.statements, _macro("@batch", loop(observe)))
 end
 
 # An observation of a whole array under `law`, its arguments broadcast.
@@ -370,24 +389,38 @@ end
 function _observe_array!(t::RKPPLTranslation, name::Symbol, law::Law, statement;
         dotted::Bool = true)
     shapes = Symbol[_shape(t, a) for a in law.args]
+    skips = name in t.program.missing
     if _takes_vectors(law)
         # Undotted, every element shares the vector: Wren's `@iid`.
         dotted && _refuse("`$(_shown(statement))`: a dotted `$(law.head)` takes one " *
             "argument per element, which is not translated; share the vector undotted")
+        skips && _observe_loop!(t, name, law, statement; shared = true) !== nothing &&
+            return t.statements
+        skips && _refuse_missing(name, statement)
         return push!(t.statements, _macro("@observe",
             _macro("@iid", _tilde(name, _wren_law(t, law, statement)))))
     end
     if all(==(:scalar), shapes)
+        skips && _observe_loop!(t, name, law, statement; shared = true) !== nothing &&
+            return t.statements
+        skips && _refuse_missing(name, statement)
         return push!(t.statements, _macro("@observe",
             _macro("@iid", _tilde(name, _wren_law(t, law, statement)))))
     end
     _observe_loop!(t, name, law, statement) === nothing || return t.statements
+    skips && _refuse_missing(name, statement)
     :unknown in shapes && _refuse("`$(_shown(statement))`: the shape of an argument is not " *
         "known before the model runs; name it in a definition over the program's arrays")
     wren = _wren_law(t, law, statement)
     dotted = Expr(:., wren.args[1], Expr(:tuple, wren.args[2:end]...))
     return push!(t.statements, _macro("@observe", _tilde(name, Expr(:call, t.independent, dotted))))
 end
+
+# Wren skips a missing entry only in a loop that reads the array entry by
+# entry; a statement over the whole array evaluates the density at each entry.
+_refuse_missing(name, statement) = _refuse("`$(_shown(statement))`: the observed `$name` " *
+    "has missing entries, which a Wren model skips only in a loop over its entries, " *
+    "and an argument of this statement is not read entry by entry")
 
 # An undotted constructor is one distribution, and a distribution of numbers
 # takes numbers: `Normal(m, s)` with an array for `m` is not a distribution in
@@ -425,7 +458,6 @@ function _broadcast!(t::RKPPLTranslation, lhs, rhs, statement)
             "`restricted` distribution is not translated")
         return _observe_array!(t, name, law, statement; dotted = _is_dotted_call(rhs))
     end
-    _check_latent(law, name, statement)
     t.shapes[name] = length(axes) == 1 ? :vector : :array
     size = _axes_size(axes, statement)
     if _takes_vectors(law)
@@ -469,7 +501,8 @@ function _plate!(t::RKPPLTranslation, loop::Expr, statement)
             law = _parse_law(rhs, cell)
             _is_restricted(law) && _refuse("`$(_shown(cell))`: an observation under a " *
                 "`restricted` distribution is not translated")
-            push!(body, _macro("@observe", _tilde(lhs, _wren_law(t, law, cell))))
+            observe = _macro("@observe", _tilde(lhs, _wren_law(t, law, cell)))
+            push!(body, name in t.program.missing ? _present_only(name, index, observe) : observe)
         elseif Meta.isexpr(cell, :(=), 2) && cell.args[1] isa Symbol
             push!(body, cell)
         else

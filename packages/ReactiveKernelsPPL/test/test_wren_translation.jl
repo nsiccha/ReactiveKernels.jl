@@ -342,9 +342,6 @@ end
 @wren function refused_multivariate()
     p ~ WD.Dirichlet([1.0, 2.0])
 end
-@wren function refused_integer()
-    k ~ WD.Poisson(3.0)
-end
 @wren function refused_missing(y)
     x ~ WD.Normal()
     @observe @iid y ~ WD.Normal(x, 1.0)
@@ -437,12 +434,174 @@ end
 @testset "statements without an @rkppl counterpart are refused" begin
     for model in (refused_branch(1.0, true), refused_return(),
             refused_two_densities(), refused_own_size(zeros(3)), refused_multivariate(),
-            refused_integer(), refused_missing([0.1, missing, 0.3]))
+            refused_missing([0.1, missing, 0.3]))
         @test_throws TranslationError rkppl_source(model)
         @test_throws TranslationError from_wren(model)
     end
     message = sprint(showerror, try rkppl_source(refused_two_densities()) catch e; e end)
     @test occursin("x", message) && occursin("one density per parameter", message)
+    # Wren evaluates a density at a missing entry it observes, which is not defined.
+    message = sprint(showerror, try rkppl_source(refused_missing([0.1, missing])) catch e; e end)
+    @test occursin("if !ismissing(y[i])", message)
+end
+
+# Unobserved counts are latent integer state in both languages, whatever
+# their support.
+@wren function latent_counts(x, y)
+    lam ~ WD.Gamma(2.0, 1.0)
+    k ~ WD.Poisson(lam)
+    j ~ WD.PoissonLog(0.3)
+    m ~ WD.NegativeBinomial(2.5, 0.4)
+    @iid c ~ WD.Poisson(lam) size=length(x)
+    @observe @iid y ~ WD.Normal(k + j + m, 1.0)
+    for i in eachindex(x)
+        @observe x[i] ~ WD.Normal(c[i], 1.0)
+    end
+end
+
+@testset "latent counts of unbounded support" begin
+    model = latent_counts([0.8, 2.3, 1.1], [6.2, 7.0])
+    @test clean(rkppl_source(model)) == clean(quote
+        lam ~ Gamma(2.0, 1.0)
+        k ~ Poisson(lam)
+        j ~ Poisson(exp(0.3))
+        m ~ NegativeBinomial(2.5, 0.4)
+        c[axes(x, 1)] .~ Poisson(lam)
+        y .~ Normal(k + j + m, 1.0)
+        x .~ Normal.(c, 1.0)
+    end)
+    plan = from_wren(model)
+    for counts in ((; k = 3, j = 1, m = 2, c = [1, 2, 1]), (; k = 0, j = 4, m = 9, c = [0, 0, 5]))
+        point = (; lam = 1.7, counts...)
+        reference = wren_logjoint(model, point)
+        @test isfinite(reference)
+        @test agrees(rkppl_logjoint(plan, point; discrete = counts), reference)
+        @test agrees(wren_logjoint(to_wren(plan), point), reference)
+    end
+    @test clean(wren_source(plan; name = :latent_counts)) == clean(:(@wren function latent_counts(x, y)
+        lam ~ WrenDists.Gamma(2.0, 1.0)
+        k ~ WrenDists.Poisson(lam)
+        j ~ WrenDists.PoissonLog(0.3)
+        m ~ WrenDists.NegativeBinomial(2.5, 0.4)
+        @iid c ~ WrenDists.Poisson(lam) size = size(x, 1)
+        @observe @iid y ~ WrenDists.Normal(k + j + m, 1.0)
+        @batch for i in eachindex(x)
+            @observe x[i] ~ WrenDists.Normal(c[i], 1.0)
+        end
+        return nothing
+    end))
+end
+
+# WrenDists' Geometric (0.1.5) counts the failures before the first success.
+if isdefined(WD, :Geometric)
+    @wren function geometric_counts(y)
+        q ~ WD.Beta(2.0, 2.0)
+        g ~ WD.Geometric(q)
+        @observe @iid y ~ WD.Geometric(q)
+    end
+    @testset "a Geometric count is a NegativeBinomial with one success" begin
+        model = geometric_counts([0, 2, 1])
+        @test clean(rkppl_source(model)) == clean(quote
+            q ~ Beta(2.0, 2.0)
+            g ~ NegativeBinomial(1, q)
+            y .~ NegativeBinomial(1, q)
+        end)
+        point = (; q = 0.35, g = 3)
+        reference = wren_logjoint(model, point)
+        @test isfinite(reference)
+        @test agrees(rkppl_logjoint(from_wren(model), point; discrete = (; g = 3)), reference)
+    end
+end
+
+# A Wren model observes the present entries of an array that holds `missing`
+# under `if !ismissing(y[i])`; an `@rkppl` observation skips missing entries.
+@wren function present_entries(x, y)
+    a ~ WD.Normal()
+    s ~ WD.HalfNormal(0.0, 1.0)
+    for i in eachindex(y)
+        if !ismissing(y[i])
+            @observe y[i] ~ WD.Normal(a + x[i], s)
+        end
+    end
+end
+
+# A plan, a binding, or a model whose conditioned values bind it.
+bound(plan::ReactiveKernelsPPL.StructuralPlan) = plan
+bound(model::ReactiveKernelsPPL.RKPPLModel) = bound(model())
+bound(binding) = bind_data(binding)
+
+@testset "observations with missing entries" begin
+    x = [0.2, -0.4, 1.1, 0.5]
+    point = (; a = 0.3, s = 0.8)
+    for y in ([0.1, missing, 1.5, missing], [0.1, -0.2, 1.5, 0.4],
+            Union{Missing,Float64}[0.1, -0.2, 1.5, 0.4], Union{Missing,Float64}[missing, missing, missing, missing])
+        model = present_entries(x, y)
+        @test clean(rkppl_source(model)) == clean(quote
+            a ~ Normal(0.0, 1.0)
+            s ~ HalfNormal(1.0)
+            y .~ Normal.(a .+ x, s)
+        end)
+        reference = wren_logjoint(model, point)
+        plan = from_wren(model)
+        @test agrees(rkppl_logjoint(plan, point), reference)
+        # Back to Wren: the same skipped entries.
+        @test agrees(wren_logjoint(to_wren(plan), point), reference)
+    end
+    # Towards Wren, each observation of an array whose type admits `missing`
+    # reads its entries in a loop over the present ones.
+    shared = @rkppl begin
+        a ~ Normal(0, 1)
+        y .~ Normal(a, 1.0)
+    end
+    per_entry = @rkppl begin
+        a ~ Normal(0, 1)
+        y .~ Normal.(a .+ x, 1.0)
+    end
+    looped = @rkppl begin
+        a ~ Normal(0, 1)
+        @plate for i in eachindex(y)
+            m = a + x[i]
+            y[i] ~ Normal(m, 1.0)
+        end
+    end
+    y = [0.1, missing, 1.5, missing]
+    @test clean(wren_source(shared() | (; y); name = :shared)) == clean(:(@wren function shared(y)
+        a ~ WrenDists.Normal(0, 1)
+        for i in eachindex(y)
+            if !(ismissing(y[i]))
+                @observe y[i] ~ WrenDists.Normal(a, 1.0)
+            end
+        end
+        return nothing
+    end))
+    @test clean(wren_source(per_entry(; x) | (; y); name = :per_entry)) ==
+        clean(:(@wren function per_entry(x, y)
+            a ~ WrenDists.Normal(0, 1)
+            y_μ = a .+ x
+            for i in eachindex(y)
+                if !(ismissing(y[i]))
+                    @observe y[i] ~ WrenDists.Normal(y_μ[i], 1.0)
+                end
+            end
+            return nothing
+        end))
+    @test clean(wren_source(looped(; x) | (; y); name = :looped)) ==
+        clean(:(@wren function looped(y, x)
+            a ~ WrenDists.Normal(0, 1)
+            for i in eachindex(y)
+                m = a + x[i]
+                if !(ismissing(y[i]))
+                    @observe y[i] ~ WrenDists.Normal(m, 1.0)
+                end
+            end
+            return nothing
+        end))
+    for (plan, point) in ((shared() | (; y), (; a = 0.3)), (per_entry(; x) | (; y), (; a = 0.3)),
+            (looped(; x) | (; y), (; a = 0.3)), (condition(shared; y), (; a = 0.3)))
+        reference = rkppl_logjoint(bound(plan), point)
+        @test isfinite(reference)
+        @test agrees(wren_logjoint(to_wren(plan), point), reference)
+    end
 end
 
 # ── `@rkppl` programs ──────────────────────────────────────────────────────
@@ -629,16 +788,20 @@ end
             @iid x ~ WrenDists.Normal(m, 1.0) size = 3
             return nothing
         end))
-    # An unobserved integer, and an observed array with missing entries.
-    @test_throws TranslationError wren_source(@rkppl begin
-        k ~ Poisson(3.0)
-    end)
-    plain = @rkppl begin
+    # A matrix observed under matrix arguments is one statement in Wren, which
+    # evaluates a density at every entry: its missing entries are refused.
+    whole = @rkppl begin
         a ~ Normal(0, 1)
-        y .~ Normal.(a, 1.0)
+        Y .~ Normal.(M .+ a, 1.0)
     end
-    @test_throws TranslationError wren_source(plain() | (; y = [0.1, missing, 0.3]))
-    @test_throws TranslationError wren_source(condition(plain; y = [0.1, missing, 0.3]))
+    M = [1.0 0.0; 0.0 1.0]
+    @test occursin("independent", string(wren_source(whole(; M) | (; Y = [0.1 0.2; 0.3 0.4]))))
+    message = sprint(showerror, try
+        wren_source(whole(; M) | (; Y = [0.1 missing; 0.3 0.4]))
+    catch e
+        e
+    end)
+    @test occursin("missing entries", message) && occursin("entry by entry", message)
 end
 
 end # module WrenTranslationTests
