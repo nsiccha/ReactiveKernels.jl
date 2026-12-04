@@ -485,27 +485,27 @@ function _kernel_expr_latest(plan::StructuralPlan, layout::LayoutTable;
 end
 
 # An authored alias the lowering absorbed into the value it names keeps its
-# name (`plan.named_values`): a bare alias of that node. With the node's
-# declared type, RK collapses the alias onto it, so it adds no recipe and no
-# work. `defined` holds the kernel arguments and the statements the aliases
-# may read.
+# name (`plan.named_values`): a bare alias of that node. RK's canonical alias
+# inherits the source's type. Repeating that type as a local declaration would
+# instead ask Julia to convert the value, which need not be an identity for a
+# user-owned type. `defined` holds the arguments and statements the aliases
+# may read; it validates names without adding a conversion to an authored alias.
 function _named_value_statements(plan::StructuralPlan, defined::Vector{Expr})
     isempty(plan.named_values) && return Expr[]
-    types = Dict{Symbol,Any}()
+    names = Set{Symbol}()
     for ex in defined
         lhs = Meta.isexpr(ex, :(=), 2) ? ex.args[1] : ex
-        Meta.isexpr(lhs, :(::), 2) ? (types[lhs.args[1]] = lhs.args[2]) :
-            lhs isa Symbol && (types[lhs] = nothing)
+        Meta.isexpr(lhs, :(::), 2) && (lhs = lhs.args[1])
+        lhs isa Symbol && push!(names, lhs)
     end
     out = Expr[]
     for (name, node) in plan.named_values
-        haskey(types, name) && throw(ContractValidationError(
+        name in names && throw(ContractValidationError(
             "[generator] authored name $name is already a graph value"))
-        haskey(types, node) || throw(ContractValidationError(
+        node in names || throw(ContractValidationError(
             "[generator] authored name $name reads $node, which no statement defines"))
-        T = types[node]
-        push!(out, T === nothing ? :($name = $node) : :($name::$T = $node))
-        types[name] = T
+        push!(out, :($name = $node))
+        push!(names, name)
     end
     return out
 end
