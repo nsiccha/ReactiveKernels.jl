@@ -417,19 +417,24 @@ end
         B[1:2, 1:3] .~ restricted.(Flat.(), lo, Inf)
     end, (lo = [0.0, 1.0],))
     @test msg !== nothing && occursin("needs the declared size (2, 3)", msg)
-    # A scalar parameter takes one bound: a vector of data is no scalar name.
+    # A scalar parameter takes one bound: an undotted constructor is one
+    # distribution, so its arguments are numbers (RKPPL 0.1.289, `e0a3bd496`).
     msg = refusal(quote
         x ~ restricted(Flat(), -Inf, limit)
     end, (limit = [0.0, 1.0],))
-    @test msg !== nothing && occursin("unknown name limit", msg)
-    # A cell's bound is its own row's (`upper[i]`), never a vector read whole.
+    @test msg !== nothing && occursin("parameter x: the constructor", msg) &&
+        occursin("`limit` is not one", msg)
+    # A cell's bound is its own row's (`upper[i]`), never a vector read whole:
+    # `~` takes one distribution in a cell (`7d0f69c2d`), and its data-only
+    # bound is evaluated when the layout reads it.
     msg = refusal(quote
         @plate for i in eachindex(y)
             x[i] ~ restricted(Flat(), -Inf, upper)
             y[i] ~ Normal(x[i], 1)
         end
     end, (y = [0.2, 0.4], upper = [1.0, 2.0]); conditioned = (:y,))
-    @test msg !== nothing && occursin("bare `upper` reads a whole vector in a cell", msg)
+    @test msg !== nothing && occursin("cell x[i]: `~` takes one distribution", msg) &&
+        occursin("`upper` is not one", msg) && occursin("(`upper[i]`)", msg)
     # Lower bounds below upper bounds, element by element.
     msg = refusal(quote
         x[1:n] .~ restricted.(Flat.(), lo, hi)

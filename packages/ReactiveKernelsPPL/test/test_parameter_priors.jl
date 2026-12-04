@@ -65,7 +65,10 @@ _numeric_prior_readtype(::AbstractFloat, x) = x - 1
             q -> D.logpdf(D.Normal(0.0, 2seed), q.x) +
                 sum(D.logpdf.(D.Normal(q.x, 1), data[:y])))
         @test bound.columns[:sd] === 2seed
-        @test ReactiveKernels.valtype(built.spec[:sd]) === typeof(2seed)
+        # A generated scalar input admits its value's own type or that type's
+        # absence marker (`11ab558fe`); the represented type is the source's.
+        @test ReactiveKernels.valtype(built.spec[:sd]) ===
+            Union{typeof(2seed), ReactiveKernelsPPL._AbsentNumber{typeof(2seed)}}
         @test data[:seed] === seed
         @test data[:y] == [0.2, -0.4]
     end
