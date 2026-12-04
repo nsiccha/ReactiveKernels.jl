@@ -133,7 +133,10 @@ const JAX_PADDED_LOOP_KERNELS = (jax_padded_loop_fixed, jax_padded_loop_unpadded
         @test occursin("jax.lax.cond(kept, step_body, lambda c: c, carry)", sources[k])
         @test !occursin("jnp.where(t <= ", sources[k])
     end
-    @test occursin(r"y_\d+ = y_\d+\.at\[0\]\.set\(y_\d+\[0\] \+ r\[t - 1\]\)",
+    # A lane may take none of the steps, so the write and its read are the
+    # access where `y` has entries, as Python decides while JAX traces
+    # (`_jax_empty_axis_access`).
+    @test occursin(r"y_\d+ = \(y_\d+\.at\[0\]\.set\(\(y_\d+\[0\] if y_\d+\.size != 0 else .*?\) \+ r\[t - 1\]\) if y_\d+\.size != 0 else ",
                    sources[jax_padded_loop_fixed])
     # An array of the row's length: written at the loop index, then its
     # padding repeats its last valid entry.
