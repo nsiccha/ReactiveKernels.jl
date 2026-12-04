@@ -16,6 +16,14 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.517
+
+Nonallocating nested plates retain each cell's nested array contents when
+equal-shaped cells reuse intermediate buffers. Previously, a later cell
+could overwrite an earlier cell's returned arrays, changing both values and
+gradients, including densities prepared by ReactiveKernelsPPL. Repeated calls
+reuse the independently owned arrays; AD caches also own their nested results.
+
 ## 0.1.516
 
 Derivative warnings and refusals (`type_stability` at `:all`, `ad_allocations`)

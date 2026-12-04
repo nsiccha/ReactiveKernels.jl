@@ -38,6 +38,40 @@ _NestedPlateCache{W}(kernel, result) where {W} = _NestedPlateCache{W}(kernel, re
 # `Vector`.
 _nested_plate_writable(::Type{R}) where {R} = Base.promote_op(similar, R) === R
 
+# A cell can return an array containing the buffers of another plate. A
+# shallow copy retains those buffers, which the next cell is free to refill.
+# Keep the ordinary outer copy's representation and own its contents too.
+function _nested_plate_copy(value)
+    result = copy(value)
+    T = eltype(result)
+    (isbitstype(T) || T <: Number) && return result
+    _nested_plate_writable(typeof(result)) ||
+        return ReactiveKernels._replicated_snapshot(result)
+    for i in eachindex(result)
+        result[i] = ReactiveKernels._replicated_snapshot(result[i])
+    end
+    result
+end
+
+_nested_plate_reuse(destination, value) = ReactiveKernels._replicated_snapshot(value)
+function _nested_plate_reuse(destination::A, value::A) where {A<:AbstractArray}
+    _nested_plate_writable(A) && axes(destination) == axes(value) ?
+        _nested_plate_copyto!(destination, value) : ReactiveKernels._replicated_snapshot(value)
+end
+_nested_plate_reuse(destination::T, value::T) where {T<:Union{Tuple,NamedTuple}} =
+    map(_nested_plate_reuse, destination, value)
+
+function _nested_plate_copyto!(destination, value)
+    T = eltype(destination)
+    (isbitstype(T) || T <: Number) && return copyto!(destination, value)
+    for i in eachindex(destination, value)
+        destination[i] = isassigned(destination, i) ?
+            _nested_plate_reuse(destination[i], value[i]) :
+            ReactiveKernels._replicated_snapshot(value[i])
+    end
+    destination
+end
+
 @inline function _nested_plate_tables(cache, combined_axes)
     axes(cache.tables) == combined_axes && return cache.tables, cache.shapes
     tables = fill!(_authored_plate_array_cache(cache.tables, combined_axes),
@@ -176,13 +210,13 @@ end
     # does not tell whether the cell has chosen its tables.
     store = W ? quote
         if isassigned(result, $index) && axes(result[$index]) == axes(value)
-            copyto!(result[$index], value)
+            _nested_plate_copyto!(result[$index], value)
         else
-            result[$index] = copy(value)
+            result[$index] = _nested_plate_copy(value)
             $choose
         end
     end : quote
-        result[$index] = copy(value)
+        result[$index] = _nested_plate_copy(value)
         iszero(shapes[$index]) && $choose
     end
     quote
@@ -305,7 +339,8 @@ function ReactiveKernels._ad_na_owned_seed(cache::_NestedPlateCache{W}) where {W
     primal = cache.result
     result = similar(primal)
     for index in eachindex(primal)
-        isassigned(primal, index) && (result[index] = copy(primal[index]))
+        isassigned(primal, index) &&
+            (result[index] = ReactiveKernels._replicated_snapshot(primal[index]))
     end
     kernel = ReactiveKernels._ad_na_owned_kernel(cache.kernel)
     T = typeof(getfield(kernel, :tables))
