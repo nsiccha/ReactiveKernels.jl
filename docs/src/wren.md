@@ -148,7 +148,7 @@ counts_density = prepare_query(counts_built, counts_plan, :sampler)
 
 ## Missing entries
 
-An `@rkppl` response skips the `missing` entries of its observed array. A Wren model states the same by observing each entry under `if !ismissing(y[i])` in a plain `for` loop, and the two translate into each other. Wren evaluates a density at every entry it observes and defines none for `missing`, so an unguarded observation of missing entries is refused, as is, towards Wren, an array whose arguments are not read entry by entry, such as a matrix. Labels under a `Categorical` of given probabilities are not yet skipped by an `@rkppl` program.
+An `@rkppl` response skips the `missing` entries of its observed array, as do labels under a `Categorical` of given probabilities from RKPPL 0.1.334. A Wren model states the same by observing each entry under `if !ismissing(y[i])` in a plain `for` loop, and the two translate into each other. Wren evaluates a density at every entry it observes and defines none for `missing`, so an unguarded observation of missing entries is refused, as is, towards Wren, an array whose arguments are not read entry by entry, such as a matrix.
 
 ```@example wren
 @wren function present(x, y)
