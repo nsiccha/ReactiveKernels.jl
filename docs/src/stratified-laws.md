@@ -41,8 +41,31 @@ prepare_query(built, bound, :sampler)(zeros(built.layout.total))
 and density, and retains the other statements. A bare `c = ...` replacement,
 scoped call paths, and whole-name pins use the same declaration matching.
 Sized replacements match the complete authored axes. The base model is unchanged.
+For a scoped row replacement, keep the loop explicit:
+`@plate for j in levels(g); block.c[j, 1:K] = F[j] * block.z[j, :]; end`.
+A scoped plate whose outputs belong to one submodel call is merged into that
+call with its lexical temporaries and outputs together. Nested calls and
+reusable submodel variants use the same rule.
 The two models give the same distribution of `c` in different coordinates;
 their sampler densities at corresponding points need not be equal.
+
+Moving arithmetic from each observation to a shared group value can change
+floating-point gradient accumulation. An overlay intended to continue an
+earlier non-centred program exactly can also replace its observation rows
+with the earlier arithmetic. For example,
+`@plate for i in eachindex(g); block.b[i, 1:K] = block.tau[s[i], :] .* block.z[g[i], :]; end`
+retains observation-wise products for an independent group effect. The group
+definition of `block.c` can remain for other reads. For a correlated effect,
+the observation-row replacement is
+`block.b[i, 1:K] = (block.tau[s[i], :] .* block.L[s[i]]) * block.z[g[i], :]`
+inside the same explicit loop. Preserve the earlier multiplication order.
+Check coordinates, densities and ordinary gradients against the earlier
+program when relying on exact continuation; the scoped-plate regression
+covers scalar and two-margin effects, including strict partition gradients.
+For runtime-sized LKJ factors, buffered native gradients require Enzyme's
+`union_payload_loads` dogfood repair: without it, zero-filling a union-held
+buffer can fail type analysis. This is a backend requirement, independent of
+the scoped overlay.
 
 The slice spelling can take a collection of matrices too:
 `eachrow(c[levels(g), 1:K]) .~ MvNormalCholesky.(Ref(zeros(K)), factors)`.

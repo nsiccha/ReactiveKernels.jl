@@ -16,6 +16,15 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.1.334
+
+Scoped `merge` overrides can replace array rows with an explicit `@plate`
+whose outputs belong to one submodel call. The loop, lexical temporaries and
+multiple outputs stay together; nested calls and reusable submodel variants
+retain the same replacement semantics. This also lets a non-centred overlay
+preserve earlier observation-wise arithmetic when exact native-gradient
+continuation is required.
+
 ## 0.1.333
 
 A `@plate` cell's observation keeps its inverse link again, as it did before
