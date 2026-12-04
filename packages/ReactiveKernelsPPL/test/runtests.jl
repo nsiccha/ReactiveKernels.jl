@@ -28,6 +28,7 @@ const _PPL_TEST_FILES = (
     "test_array_prior_broadcast_shapes.jl",
     "test_stratified_laws.jl",
     "test_stratified_locality.jl",
+    "test_scoped_plate_overrides.jl",
     "test_scalar_sampling_spellings.jl",
     "test_constructor_argument_values.jl",
     "test_observed_scalar_slices.jl",

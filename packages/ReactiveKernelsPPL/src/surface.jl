@@ -542,6 +542,9 @@ plate cell, `v[i] ~ sm(n[i])`, is named as the cell reads it: its locals as
 `v[i].z[1:n[i]] .~ Normal.(0, 1)` and `v[i].b = v[i].z .* v[i].tau` edit that
 call in every cell. The index name binds the cell index. The calls on the
 path must exist, and a pin must name a statement of a call at model scope.
+A scoped `@plate` whose outputs belong to one call is merged into that
+call with its loop and lexical temporaries intact. Write the loop explicitly
+for a row replacement: `@plate for j in levels(g); z.c[j,1:K] = z.raw[j,:]; end`.
 `merge(submodel, …)` derives a reusable variant, including replacements and
 pins in nested calls; its replacements also apply in every cell of a plate
 that calls it.
@@ -558,7 +561,16 @@ function Base.merge(m::RKPPLModel, override::Expr)
     fixed = copy(m.fixed)
     for raw in _merge_override_stmts(override)
         if _plate_loop(raw) !== nothing
-            _merge_plate_override!(out, raw, fixed)
+            if _merge_scoped_plate(raw)
+                push!(rewrites, raw)
+                _map_scoped_merge(raw) do st
+                    target = _merge_scope_target(_merge_edit_lhs(st))
+                    _is_remove_factor(st) || delete!(fixed, Symbol(join(target.path, ".")))
+                    st
+                end
+            else
+                _merge_plate_override!(out, raw, fixed)
+            end
             continue
         end
         _is_block_macro(raw) && (push!(out, raw); continue)
@@ -902,7 +914,61 @@ end
 
 _is_remove_factor(st) = Meta.isexpr(st, :macrocall) &&
     !isempty(st.args) && st.args[1] === Symbol("@remove_factor")
-_merge_edit_lhs(st) = _is_remove_factor(st) ? st.args[3] : _stmt_lhs(st)
+function _merge_edit_lhs(st)
+    loop = _plate_loop(st)
+    if loop !== nothing
+        for raw in loop.args[2].args
+            raw isa Expr || continue
+            lhs = _merge_edit_lhs(raw)
+            _merge_scope_target(lhs) === nothing || return lhs
+        end
+        return nothing
+    end
+    return _is_remove_factor(st) ? st.args[3] : _stmt_lhs(st)
+end
+
+# Keep a scoped plate as one edit: its loop and lexical temporaries belong
+# together. Route it to the call owning its outputs before that call expands,
+# just as an ordinary scoped statement is routed. Plates with caller outputs
+# or outputs belonging to different calls retain their existing lowering.
+function _merge_scoped_plate(raw)
+    owner = nothing
+    compatible = true
+    function visit(raw)
+        loop = _plate_loop(raw)
+        if loop !== nothing
+            foreach(visit, loop.args[2].args)
+        elseif raw isa Expr && (Meta.isexpr(raw, :(=), 2) ||
+                _is_sample(raw) || _is_broadcast_sample(raw))
+            lhs = _merge_array_lhs(_stmt_lhs(raw))
+            target = _merge_scope_target(lhs)
+            if target !== nothing
+                parent = (target.path[1:end-1], target.cell)
+                owner === nothing ? (owner = parent) : (compatible &= owner == parent)
+            elseif Meta.isexpr(lhs, :ref)
+                compatible = false
+            end
+        end
+    end
+    visit(raw)
+    return compatible && owner !== nothing
+end
+
+function _map_scoped_merge(f, raw; transform = identity)
+    loop = _plate_loop(raw)
+    loop === nothing && return f(raw)
+    body = map(loop.args[2].args) do st
+        if _plate_loop(st) !== nothing
+            _map_scoped_merge(f, st; transform)
+        elseif st isa Expr && _merge_scope_target(_merge_edit_lhs(st)) !== nothing
+            f(st)
+        else
+            transform(st)
+        end
+    end
+    return Expr(:macrocall, raw.args[1:end-1]...,
+        Expr(:for, transform(loop.args[1]), Expr(:block, body...)))
+end
 
 function _merge_override_lhs(st::Expr)
     if _is_remove_factor(st)
@@ -8529,16 +8595,19 @@ function _scope_program_edits(sm, gen, call, ctx, data, returns::Bool)
     for raw in sm.rewrites
         # A relative edit may name a local of a call made in a plate cell of
         # the body (`u[k].z`); its index keeps its position under the call.
-        target = _merge_scope_target(_merge_edit_lhs(raw))
-        cell = target.cell === nothing ? nothing :
-            (length(scope.path) + first(target.cell), last(target.cell))
-        cell === nothing || !_symbol_haskey(substitutions, last(cell)) || _sfail(
-            "merge scoped target `$(repr(_merge_edit_lhs(raw)))` of submodel " *
-            "`$(sm.name)` names its cell index `$(last(cell))`, which is also " *
-            "an argument or local of `$(sm.name)`; give the index another name")
-        edit = _hsubst(raw, substitutions)
-        lhs = _replace_scope_path(_merge_edit_lhs(edit), (scope.path..., target.path...), cell)
-        push!(variant_edits, (_replace_statement(edit, lhs, last(edit.args)), sm.mod))
+        edit = _map_scoped_merge(raw; transform=st -> _hsubst(st, substitutions)) do st
+            target = _merge_scope_target(_merge_edit_lhs(st))
+            cell = target.cell === nothing ? nothing :
+                (length(scope.path) + first(target.cell), last(target.cell))
+            cell === nothing || !_symbol_haskey(substitutions, last(cell)) || _sfail(
+                "merge scoped target `$(repr(_merge_edit_lhs(st)))` of submodel " *
+                "`$(sm.name)` names its cell index `$(last(cell))`, which is also " *
+                "an argument or local of `$(sm.name)`; give the index another name")
+            st = _hsubst(st, substitutions)
+            lhs = _replace_scope_path(_merge_edit_lhs(st), (scope.path..., target.path...), cell)
+            _replace_statement(st, lhs, last(st.args))
+        end
+        push!(variant_edits, (edit, sm.mod))
     end
     prepend!(ctx.rewrites, variant_edits)
     for (relative, value) in sm.fixed
@@ -8559,26 +8628,32 @@ function _scope_program_edits(sm, gen, call, ctx, data, returns::Bool)
             push!(remaining, (edit, edit_mod))
             continue
         end
-        local_name = last(path)
-        # A path that names no local of this call declares one, as a fresh
-        # name does at model scope. A body cannot bind one of its arguments
-        # (`_submodel_substitution`), so neither can a statement added to it.
-        fresh = !_symbol_haskey(scope.locals, local_name)
-        fresh && _symbol_in(local_name, _submodel_args(sm)) && _sfail(
-            "merge scoped target `$(join(path, '.'))` names an argument of " *
-            "submodel `$(sm.name)`: an argument is the call's input, not one " *
-            "of its locals (give the new local another name)")
-        name = _scope_private_name!(ctx, scope, local_name)
-        lhs = _replace_scope_path(lhs, (name,))
-        rhs = _is_remove_factor(edit) ? nothing : last(edit.args)
-        callee = _resolve_submodel(rhs, edit_mod)
-        if callee !== nothing && first(rhs.args) isa Symbol
-            rhs = Expr(:call, GlobalRef(edit_mod, first(rhs.args)), rhs.args[2:end]...)
+        fresh = false
+        replacement = _map_scoped_merge(edit) do st
+            lhs = _merge_edit_lhs(st)
+            path = _merge_path(lhs)
+            local_name = last(path)
+            # A path that names no local declares one in this call, never
+            # an argument: arguments remain inputs to the call.
+            new_local = !_symbol_haskey(scope.locals, local_name)
+            new_local && _symbol_in(local_name, _submodel_args(sm)) && _sfail(
+                "merge scoped target `$(join(path, '.'))` names an argument of " *
+                "submodel `$(sm.name)`: an argument is the call's input, not one " *
+                "of its locals (give the new local another name)")
+            fresh |= new_local
+            name = _scope_private_name!(ctx, scope, local_name)
+            lhs = _replace_scope_path(lhs, (name,))
+            rhs = _is_remove_factor(st) ? nothing : last(st.args)
+            callee = _resolve_submodel(rhs, edit_mod)
+            if callee !== nothing && first(rhs.args) isa Symbol
+                rhs = Expr(:call, GlobalRef(edit_mod, first(rhs.args)), rhs.args[2:end]...)
+            end
+            _replace_statement(st, lhs, rhs)
         end
         previous_length = length(program.ast.args)
-        program = Base.merge(program, _replace_statement(edit, lhs, rhs))
+        program = Base.merge(program, replacement)
         body_end += length(program.ast.args) - previous_length
-        if fresh
+        if fresh || _plate_loop(edit) !== nothing
             # The merge appended it to its own copy of the statements.
             stmts = program.ast.args
             insert!(stmts, body_end, pop!(stmts))
@@ -9440,15 +9515,18 @@ function _cell_program_edits(sm, stmts, scope, ivar::Symbol, ctx::_ScopeExpansio
     end
     variant_edits = Tuple{Expr,Module}[]
     for raw in sm.rewrites
-        target = _merge_scope_target(_merge_edit_lhs(raw))
-        target.cell === nothing || _sfail("merge scoped target " *
-            "`$(repr(_merge_edit_lhs(raw)))` of submodel `$(sm.name)` names a cell " *
-            "of a plate in its body, and `$(sm.name)` is itself called in a " *
-            "plate cell; nested plate cells are not supported")
-        edit = _hsubst(raw, substitutions)
-        lhs = _replace_scope_path(_merge_edit_lhs(edit), (scope.path..., target.path...),
-            (position, ivar))
-        push!(variant_edits, (_replace_statement(edit, lhs, last(edit.args)), sm.mod))
+        edit = _map_scoped_merge(raw; transform=st -> _hsubst(st, substitutions)) do st
+            target = _merge_scope_target(_merge_edit_lhs(st))
+            target.cell === nothing || _sfail("merge scoped target " *
+                "`$(repr(_merge_edit_lhs(st)))` of submodel `$(sm.name)` names a cell " *
+                "of a plate in its body, and `$(sm.name)` is itself called in a " *
+                "plate cell; nested plate cells are not supported")
+            st = _hsubst(st, substitutions)
+            lhs = _replace_scope_path(_merge_edit_lhs(st), (scope.path..., target.path...),
+                (position, ivar))
+            _replace_statement(st, lhs, last(st.args))
+        end
+        push!(variant_edits, (edit, sm.mod))
     end
     prepend!(ctx.rewrites, variant_edits)
     direct(target) = target !== nothing && target.cell !== nothing &&
@@ -9476,21 +9554,25 @@ function _cell_program_edits(sm, stmts, scope, ivar::Symbol, ctx::_ScopeExpansio
                 "plate's loop variable; write the cell index as `$ivar`")
             edit = _hsubst(edit, Dict{Symbol,Any}(index => ivar))
         end
-        local_name = last(target.path)
-        fresh = !_symbol_haskey(scope.locals, local_name)
-        fresh && _symbol_in(local_name, _submodel_args(sm)) && _sfail(
-            "merge scoped target `$(repr(_merge_edit_lhs(edit)))` names an argument " *
-            "of submodel `$(sm.name)`: an argument is the call's input, not one " *
-            "of its locals (give the new local another name)")
-        name = _scope_private_name!(ctx, scope, local_name)
-        push!(identifiers, name)
-        lhs = _replace_scope_path(_merge_edit_lhs(edit), (name,))
-        rhs = _is_remove_factor(edit) ? nothing : last(edit.args)
-        callee = _resolve_submodel(rhs, edit_mod)
-        if callee !== nothing && first(rhs.args) isa Symbol
-            rhs = Expr(:call, GlobalRef(edit_mod, first(rhs.args)), rhs.args[2:end]...)
+        replacement = _map_scoped_merge(edit) do st
+            target = _merge_scope_target(_merge_edit_lhs(st))
+            local_name = last(target.path)
+            fresh = !_symbol_haskey(scope.locals, local_name)
+            fresh && _symbol_in(local_name, _submodel_args(sm)) && _sfail(
+                "merge scoped target `$(repr(_merge_edit_lhs(st)))` names an argument " *
+                "of submodel `$(sm.name)`: an argument is the call's input, not one " *
+                "of its locals (give the new local another name)")
+            name = _scope_private_name!(ctx, scope, local_name)
+            push!(identifiers, name)
+            lhs = _replace_scope_path(_merge_edit_lhs(st), (name,))
+            rhs = _is_remove_factor(st) ? nothing : last(st.args)
+            callee = _resolve_submodel(rhs, edit_mod)
+            if callee !== nothing && first(rhs.args) isa Symbol
+                rhs = Expr(:call, GlobalRef(edit_mod, first(rhs.args)), rhs.args[2:end]...)
+            end
+            _replace_statement(st, lhs, rhs)
         end
-        program = Base.merge(program, _replace_statement(edit, lhs, rhs))
+        program = Base.merge(program, replacement)
     end
     ctx.rewrites = remaining
     return Any[_cell_statement_form(st, ivar, identifiers; indexed = true)
