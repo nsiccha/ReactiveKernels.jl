@@ -64,20 +64,35 @@ module needed), the C (5.8 MB, no C++ runtime symbol) built by GCC 15.2 and
 by Clang 21 at -O2 prints the same 27 lines as LLVM's own code for the same
 IR.
 
-Default (exceptions) runtime: the Enzyme pass fails at compile time,
+Default (exceptions) runtime, 2026-12-02: with all three builds the Enzyme
+pass fails at compile time,
   Enzyme: Cannot deduce type of copy
     tail call void @llvm.memcpy.p0.p0.i64(ptr align 8 %20, ptr align 8 %24, i64 %28, i1 false)
 in the copy constructor of boost::numeric::odeint::runge_kutta_dopri5 over
 std::vector<double>, which copies the stepper's still empty work vectors.
-This is Enzyme snag static-plugin-ca-8de13dd2. The solve is Stan's unchanged
-integrate_times call and stays as it is; its gradient waits for the Enzyme
-fix. The skipped acceptance case is every gradient of this file's default
-runtime build.
+This was Enzyme snag static-plugin-ca-8de13dd2. The solve is Stan's unchanged
+integrate_times call and stays as it is.
 
-The portable runtime needs its lambdas inlined, as RK_CPP_INLINE_LAMBDA
-requests: built with that attribute defined away, the pass refuses the
-kernel with "Mismatched activity", Enzyme's documented refusal of a constant
-pointer stored where an active pointer is read back.
+Results on 2026-12-04: sources regenerated at RK 0.1.522 (6c18c3d9), the
+same tools, static Enzyme ea50a848 (native dogfood with the snag's repair,
+which reads the pointee types clang writes into pointer TBAA; the build
+command above satisfies its clang 20+, -O1+, strict-aliasing requirement):
+- default runtime: the pass succeeds (about 20 s, against about 4 s for the
+  portable runtime) and the 24 lines of fixed, runtime and rows pass.
+  Every printed line is byte-identical to the portable runtime's; shadow
+  does not apply to this runtime. The log warns 12 times that memmove is
+  differentiated as memcpy, which is right for copies between distinct
+  buffers and wrong for a shift within one (Enzyme todo 19b2klr); these
+  gradients agree with central differences as above.
+- controls: the same IR fails with "Cannot deduce type of copy" on ea50a848
+  with -enzyme-declared-pointee-types=0 and on 640ddd66;
+- portable runtime: all 27 lines pass, byte-identical to the 2026-12-02 run.
+
+Until 2026-12-02 the portable runtime needed its lambdas inlined, as
+RK_CPP_INLINE_LAMBDA requests: built with that attribute defined away, the
+pass refused the kernel with "Mismatched activity" on 71799732 and 640ddd66.
+Enzyme repaired this as native fee7ce81 (todo 0wprbp0). On ea50a848 the build
+without the attribute passes all 27 lines, byte-identical to the build with it.
 
 A second Enzyme defect, snag static-reverse-s-b8643f50, concerned the same
 retry loop: a hand-written driver of the same runtime text (a port of five
