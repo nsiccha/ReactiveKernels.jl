@@ -121,6 +121,11 @@ end
     total = column_squares(table)
     return total
 end
+@kernel checked_fill_matrix(x, m::Int, n::Int) = begin
+    table = fill(x, m, n)
+    total = column_squares(table)
+    return total
+end
 @kernel checked_array_events(groups) = begin
     values = plate(eachindex(groups)) do i
         table = hcat(groups[i], groups[i])
@@ -423,6 +428,20 @@ end
         fillerr = try filled(0.6f0, length(x)); nothing catch e; e end
         @test fillerr isa MethodError && fillerr.f == reference.f
         @test only(fillerr.args) == fill(0.6f0, length(x), 2)
+    end
+    # Even shapes delegated to Base keep its result or its original error.
+    # The huge shape has no entries, so this never requests a large buffer.
+    matrix = prepare(checked_fill_matrix)
+    reference = prepare(column_squares)
+    for dims in ((2, 0), (-1, 0), (typemax(Int), 0))
+        expected = try reference(fill(0.6, dims)) catch err; err end
+        actual = try matrix(0.6, dims...) catch err; err end
+        if expected isa Exception
+            @test typeof(actual) === typeof(expected)
+            @test sprint(showerror, actual) == sprint(showerror, expected)
+        else
+            @test actual == expected
+        end
     end
     # A rejected argument inside an empty outer plate is never evaluated.
     empty_groups = Vector{Float32}[]

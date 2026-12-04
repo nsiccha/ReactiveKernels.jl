@@ -84,18 +84,22 @@ end
     a.value
 end
 @inline _cell_array_fill(value, dims...) = fill(value, dims...)
+@inline _cell_array_checked_fill(value, dims) =
+    _CellFill(value, size(fill(value, dims)))
 @inline function _cell_array_fill(value::T, dims::Vararg{Int,N}) where {T<:Union{Float32,Float64},N}
     # Invalid or overflowing dimensions keep Base's allocation path and its
     # original exception. The conservative byte limit also leaves huge empty
     # layouts to Base, without depending on version-specific Array internals.
+    # If Base accepts the shape, keep the same recipe type as the common path:
+    # a union of recipes and stored arrays loses inference when fills meet.
     limit = div(typemax(Int), sizeof(T))
     count = 1
     for dim in dims
-        0 <= dim <= limit || return fill(value, dims...)
+        0 <= dim <= limit || return _cell_array_checked_fill(value, dims)
         if dim == 0
             count = 0
         else
-            count <= div(limit, dim) || return fill(value, dims...)
+            count <= div(limit, dim) || return _cell_array_checked_fill(value, dims)
             count *= dim
         end
     end

@@ -184,6 +184,9 @@ end
 # The event-invariant component matrix and weights are computed once, and the
 # law streams its components, so a gradient's allocations do not grow with the
 # number of events.
+# Registered Enzyme rejects indexed tables over hcat(active, bound); dogfood
+# repairs this backend limitation. Keep the gradient assertions strict; see
+# benchmark/repro_enzyme_lazy_hcat_table_const_column.jl and issue #59.
 @testset "whole-event observations allocate nothing per event" begin
     model = quote
         w ~ Uniform(0, 1)

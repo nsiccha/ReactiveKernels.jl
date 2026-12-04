@@ -22,6 +22,8 @@ Native lowering composes nonescaping array expressions through concrete array
 argument declarations without allocating the represented dense arrays. The
 checks retain the authored types and report the original dense arguments on
 failure. Queries and user-defined checks still observe the authored storage.
+Checked fills retain a concrete representation when composed together, including
+empty shapes; invalid dimensions still raise Base's original exception.
 
 Plate composition recognizes numerical cell results and collected loop indices,
 including gathers through those indices. Computed formal checks retain their
