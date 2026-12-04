@@ -16,6 +16,27 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.1.337
+
+Labels under a `Categorical` whose probabilities are not a sampled simplex
+skip their missing entries, as a response's do: `y .~ Categorical(p)` over
+given probabilities, `y .~ Categorical.(ps)`, a plate's `y[i] ~ Categorical(p)`,
+and probabilities computed in a plate cell (`w[i] ~ Categorical(phi * theta[:, doc[i]])`)
+used to throw `MethodError: _ppl_categorical_logdensity(::Missing, …)` when
+evaluated. So does any caller-owned law observed entry by entry with `.~`
+(`y .~ LogDensity.(f, …)`). Binding holds such an array, when its type
+admits `missing`, as owned concrete storage beside a presence mask that the
+program reads, so one program serves every absence pattern; all-missing
+labels bind as `Int`. A law whose events span several entries cannot skip
+one: `bind_data` refuses missing entries under an undotted declaration
+(`y ~ MvNormal(…)`, `y ~ LogDensity(f, …)`), under `eachrow(Y) .~ …`, and
+inside an array per plate index, with a `ContractValidationError` naming the
+observation, where these failed when evaluated. The same arrays without
+missing entries bind as before.
+
+The Wren translation carries missing labels under a `Categorical` of given
+probabilities both ways, shared and per column.
+
 ## 0.1.336
 
 `Poisson` and `NegativeBinomial` declarations are integer parameters: an
