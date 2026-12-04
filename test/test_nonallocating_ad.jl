@@ -111,6 +111,94 @@ end
     @test warm_bytes(actual, grad, [-0.6, 0.1, 0.45]) == 0
 end
 
+# Plate cells that call one helper filling a fresh `ones` vector and another
+# filling a fresh `zeros` matrix, both then overwritten by indexed stores. The
+# non-allocating program keeps each buffer in a `Ref{Union{Nothing,T}}` slot
+# and refills it with `fill!`. Enzyme before dogfood `3d12cdf5` (repair
+# `:union_payload_loads`) copied the constant `1.0` fill into the shadow, so the
+# buffered gradient gained the last cell's diagonal derivatives while the
+# primal and the ordinary gradient stayed right (snag `nested-fill-help-2499e909`,
+# Enzyme snag `union-ref-fill-o-cf1748eb`; Enzyme-only reproducer
+# `benchmark/repro_enzyme_union_ref_fill.jl`).
+@traceable function naad_cell_diagonal(z, K, P)
+    out = ones(Float64, K)
+    i, j, d = 1, 2, 1.0
+    for p in 1:P
+        d *= sqrt(1 - z[p]^2)
+        if i + 1 < j
+            i += 1
+        else
+            out[j] = d
+            i, j, d = 1, j + 1, 1.0
+        end
+    end
+    out
+end
+@traceable function naad_cell_factor(z, d, K, P)
+    out = zeros(Float64, K, K)
+    out[1, 1] = 1.0
+    i, j, w = 1, 2, 1.0
+    for p in 1:P
+        out[j, i] = z[p] * w
+        w = w * sqrt(1 - z[p]^2)
+        if i + 1 < j
+            i = i + 1
+        else
+            out[j, j] = d[j]
+            i, j, w = 1, j + 1, 1.0
+        end
+    end
+    out
+end
+
+@testset "reverse through plate cells of ones- and zeros-filled helpers" begin
+    spec = @kernel naad_nested_fill(u::Vector{Float64}, K::Int, S::Int) = begin
+        P = K * (K - 1) ÷ 2
+        windows = [collect(((s - 1) * P + 1):(s * P)) for s in 1:S]
+        cells = plate(windows, Ref(u), Ref(K), Ref(P)) do at, packed, width, count
+            z = tanh.(packed[at])
+            d = naad_cell_diagonal(z, width, count)
+            naad_cell_factor(z, d, width, count)
+        end
+        stacked = Base.stack(cells)
+        total = sum(stacked)
+    end
+    central(f, u) = map(eachindex(u)) do i
+        a, b = copy(u), copy(u)
+        a[i] += 1e-5
+        b[i] -= 1e-5
+        (f(a) - f(b)) / 2e-5
+    end
+    # Without the repair the buffered gradient is wrong on LLVM 18, and a zero
+    # fill can fail to compile on LLVM 15 (`Cannot deduce type of memset`), so
+    # it is not attempted.
+    repaired = isdefined(Enzyme, :has_dogfood_repair) &&
+        Enzyme.has_dogfood_repair(:union_payload_loads)
+    # The two shapes of the report: two cells of a 2×2 factor, one 3×3 cell.
+    for (K, S) in ((2, 2), (3, 1))
+        n = S * K * (K - 1) ÷ 2
+        u = 0.1 .* sin.(1:n)
+        plain = prepare(spec; have = (:u, :K, :S), want = :total)
+        buffered = prepare_nonallocating(plain, u, K, S)
+        expected = prepare_ad(plain, NA_AD_BACKEND, u, K, S; active = :u)
+        actual = repaired ? prepare_ad(buffered, NA_AD_BACKEND, u, K, S; active = :u) : nothing
+        grad, reference = similar(u), similar(u)
+        # Changed points through the same preparations, then the first again.
+        for point in (u, 0.7 .* cos.(1:n), -0.4 .* sin.(1:n) .+ 0.2, u)
+            oracle, _ = ad_value_and_gradient!(expected, reference, point, K, S)
+            @test buffered(point, K, S) ≈ oracle
+            @test reference ≈ central(x -> plain(x, K, S), point) rtol = 1e-6
+            if repaired
+                value, _ = ad_value_and_gradient!(actual, grad, point, K, S)
+                @test value ≈ oracle
+                @test grad ≈ reference
+            else
+                @test_skip false # needs Enzyme's repair :union_payload_loads
+            end
+        end
+    end
+end
+
 # NA gradients stay size-invariant on every Julia version, bounds checks on.
 # Registered Enzyme on Julia 1.12+ with `--check-bounds=yes` taped the shadow
 # of a cached buffer's `Memory` pointer once per element when a loop stored
