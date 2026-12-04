@@ -718,37 +718,6 @@ the selected producer cells before assembling them. Empty collections retain
 their declared width. RKPPL uses this operation for matrix-valued definitions
 written one row per plate cell.
 
-The rows a bound-statistics region keeps, the arm that answers when a
-binding's statistics are not usable or a call's scale is refused, are prepared
-at binding like a plate outside a region: a cell value computed from bound
-data alone, such as RKPPL's `1.0 * y`, is cached per row and its checks are
-decided once instead of on every call. Every binding gets the cache, so the
-prepared type still does not follow the bound values (0.1.223). A binding
-with refused statistics then runs its rows as the same binding does without
-statistics, unless its rows repeat: a region's rows are not grouped.
-
-The plan does not try least-squares statistics for a location whose design
-has dependent columns in every binding: two terms whose columns are
-proportional whatever the data, such as a global intercept beside group
-intercepts (`a .+ b .* x .+ z[group]`) or a slope beside the groups' slopes
-on the same column (`b .* x .+ w[group] .* x`). Their statistics were refused
-at every binding. Such a plate stays an ordinary plate: no fit at binding,
-and rows that repeat are visited once per distinct row. `b .* x .+ z[group]`
-keeps its statistics (about 70 ns per density call at 2,000 rows and 8 groups,
-about 600 without them). A predictor read through a design matrix, and
-columns that only some data make dependent, are decided by the binding as
-before.
-
-A kernel value named `pop` or `inline` that depends on an earlier plate no
-longer throws `UndefVarError: pop not defined`: the names a plate loop's
-`@inbounds` and `:meta` markers spell were taken for reads of that plate,
-which then ran before the value was bound. RKPPL models that draw
-`pop ~ design_effects(Xm, 2)` met it.
-
-A plate's runtime type queries are emitted in plan order. Their order no
-longer depends on value-ID hashes, so rebuilding one program does not compile
-another query solely because its guard's type queries were reordered.
-
 ## 0.1.486
 
 `cpp_source` now emits a kernel whose loop calls another looping kernel,
