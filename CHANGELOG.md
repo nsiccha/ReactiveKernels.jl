@@ -16,6 +16,15 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.515
+
+The type-stability audit follows a `Dict`'s lazy `get!` default callback.
+At the default `type_stability_level = :all`, this reports dynamic dispatch
+inside client functions reached through serial shared cells, even when their
+return types are concrete. Previously Julia's `get!` boundary hid those calls.
+Preparation still warns by default; `type_stability = :error` refuses them.
+The `:rk` and `:values` scopes and runtime dictionary lookups are unchanged.
+
 ## 0.1.514
 
 `jax_source` translates character literals, comparisons and fixed-tuple
