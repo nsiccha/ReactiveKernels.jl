@@ -1,7 +1,7 @@
 reactivekernels_version = "0.1.515"
 julia_version = "1.10.14"
 page = "bound-regression"
-source_sha256 = "5eb2dcab36f0deb0b3bba72ab5307af8d0d674a28fbecc0da9b5b53d85290fd6"
+source_sha256 = "08ad7abbec9b67cbdf91851e03ae30486cf583111cf87c7769b8a545d4757af8"
 
 [checks]
 residual_error = 0.0
