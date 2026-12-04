@@ -6364,9 +6364,15 @@ function _desugar_array_plate(cells, ivar::Symbol, rkind, line, data,
             K = width_axis.args[3]
             rowv = Symbol(:_rkppl_rowv_, col)
             _cell_value!(out, values, rowv, locals, rhs)
+            # The row count of a level plate is its axis's length. The axis
+            # is `DataAPI.levels(g)` (rkppl-use §10) whatever the model
+            # module binds, so this generated call names it directly: a bare
+            # `levels` would resolve against that module, as an authored
+            # value call does (`_resolve_extent_levels` likewise).
             value = Expr(:call, GlobalRef(ReactiveKernels, :_stack_rows), rowv, K,
                 Expr(:call, GlobalRef(Base, :length),
-                    axis === nothing ? indices : Expr(:call, :levels, axis)))
+                    axis === nothing ? indices :
+                        Expr(:call, GlobalRef(DataAPI, :levels), axis)))
             push!(out, Expr(:(=), col, value))
         elseif lc isa Expr && lc.head === :ref
             _sfail("cell `$(repr(c))`: a per-index output is a value " *

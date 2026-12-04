@@ -16,6 +16,17 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.1.339
+
+A row-by-level definition (`@plate for j in levels(g); c[j, 1:K] = …; end`,
+also as a merge overlay into a submodel) lowers in a model module that binds
+no function named `levels`. Its stacked rows count the axis with
+`DataAPI.levels(g)`, as every `levels(g)` axis reads, instead of calling
+whatever `levels` the model module binds; before, such a module failed with
+`definition c = … calls levels, which is not defined in module …`. A value
+call the model itself writes, such as `s[indexin(levels(g), g)]`, still calls
+the module's `levels`, as every function call in a definition does.
+
 ## 0.1.338
 
 The trials of an observed `Binomial`, `BetaBinomial2` or
