@@ -353,10 +353,9 @@ for one signature is audited once, through the first call that reaches it.
 """
 _code_findings(@nospecialize(f), @nospecialize(argtypes); recurse = _rk_or_generated()) =
     _code_audit!(_CodeFinding[], Set{Any}(), Base.signature_type(f, argtypes), "call",
-                 recurse, _CodeCall[])
+                 recurse)
 
-function _code_audit!(found, seen, @nospecialize(tt), where, recurse,
-                      calls::Vector{_CodeCall})
+function _code_audit!(found, seen, @nospecialize(tt), where, recurse)
     tt in seen && return found
     push!(seen, tt)
     for (ci, _) in Base.code_typed_by_type(tt; optimize = true, debuginfo = :source)
@@ -388,20 +387,27 @@ function _code_audit!(found, seen, @nospecialize(tt), where, recurse,
                     all(x -> _code_stable(_code_argument_type(ci, x)),
                         _code_call_arguments(statement))
                 push!(found, _CodeFinding(root ? :root : :nonconcrete, where, i, T,
-                                          _code_statement_text(statement), frames, calls))
+                                          _code_statement_text(statement), frames))
             end
             dynamic && push!(found, _CodeFinding(:dynamic, where, i, T,
-                                                 _code_statement_text(statement), frames,
-                                                 calls))
-            recursing && _code_audit!(found, seen, mi.specTypes, _code_label(callee), recurse,
-                                      [calls; _code_call(ci, statement, mi, where, frames)])
+                                                 _code_statement_text(statement), frames))
+            first_new = length(found) + 1
+            recursing && _code_audit!(found, seen, mi.specTypes, _code_label(callee), recurse)
             if boundary !== nothing
-                through = [calls; _code_call(ci, statement, mi, where, frames)]
                 for target in boundary
                     method = which(target)
                     recurse(method) || continue
-                    _code_audit!(found, seen, target, _code_label(method), recurse,
-                                 through)
+                    _code_audit!(found, seen, target, _code_label(method), recurse)
+                end
+            end
+            # Formatting a compiled call signature can traverse large types.
+            # Keep auditing every callee, but describe the call only if that
+            # traversal found something to report. Each finding owns its path;
+            # unwinding prepends callers in the same outermost-first order.
+            if first_new <= length(found)
+                call = _code_call(ci, statement, mi, where, frames)
+                for j in first_new:length(found)
+                    pushfirst!(found[j].calls, call)
                 end
             end
         end
