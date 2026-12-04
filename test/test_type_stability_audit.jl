@@ -273,4 +273,36 @@ end
     end
 end
 
+module DiagnosticFormatting
+const shows = Ref(0)
+const scale = Ref{Any}(2.0)
+struct Value
+    x::Float64
+end
+function Base.show(io::IO, ::Type{Value})
+    shows[] += 1
+    print(io, "DiagnosticFormatting.Value")
+end
+@noinline stable_leaf(x::Value) = x.x + 1.0
+stable(x::Value) = stable_leaf(x)
+@noinline unstable_leaf(x::Value) = (scale[] * x.x)::Float64
+unstable(x::Value) = unstable_leaf(x)
+end
+
+@testset "call diagnostics are formatted only for findings" begin
+    RK = ReactiveKernels
+    D = DiagnosticFormatting
+    recurse = RK._rk_or_generated(D)
+    D.shows[] = 0
+    @test isempty(RK._code_findings(D.stable, (D.Value,); recurse))
+    @test D.shows[] == 0
+
+    found = RK._code_findings(D.unstable, (D.Value,); recurse)
+    @test !isempty(found)
+    @test D.shows[] > 0
+    @test any(f -> any(c -> occursin("DiagnosticFormatting.Value", c.statement),
+                      f.calls), found)
+    @test all(f -> isempty(f.calls) || first(f.calls).method == "call", found)
+end
+
 end # module CompilerAuditTests
