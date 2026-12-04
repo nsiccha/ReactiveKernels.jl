@@ -13,13 +13,19 @@ using LogExpFunctions: log1pexp, logistic
 _coords(built, u, name) = (e = only(filter(e -> e.name === name, built.layout.entries));
     u[e.offset:(e.offset + e.size - 1)])
 
+# A constrained value equals the one supplied, entry by entry; a submodel's
+# value is a NamedTuple of its locals.
+_restores(r::NamedTuple, v::NamedTuple) = all(k -> _restores(r[k], v[k]), keys(v))
+_restores(r, v) = all(isapprox.(r, v; atol = 1e-12, rtol = 1e-12))
+
 # Every binding shares one program; for each one, the host transforms invert
 # each other, the sampler's value and Enzyme reverse gradient equal an
 # independent oracle `want(u, built, data)` (explicit transforms and Jacobians,
 # not the layout's host functions) and its finite differences, and the
 # bound data are unchanged.
-function _elementwise_check(source, datasets, values_of, want; conditioned = ())
-    plan = lower_rkppl(source, first(datasets); conditioned)
+function _elementwise_check(source, datasets, values_of, want; conditioned = (),
+        mod = Main)
+    plan = lower_rkppl(source, first(datasets); conditioned, mod)
     bound = [bind_data(plan, d) for d in datasets]
     builds = build_kernel.(bound)
     programs = [Base.remove_linenums!(kernel_expr(b, built.layout))
@@ -31,7 +37,7 @@ function _elementwise_check(source, datasets, values_of, want; conditioned = ())
         u = unconstrain(built.layout, values)
         restored = constrain(built.layout, u)
         for name in keys(values)
-            @test all(isapprox.(restored[name], values[name]; atol = 1e-12, rtol = 1e-12))
+            @test _restores(restored[name], values[name])
         end
         oracle(z) = want(z, built, d)
         @test logjac(built.layout, u) ≈ want(u, built, d; jacobian_only = true) atol = 1e-12
@@ -251,6 +257,112 @@ end
         top = limit .+ exp(a)
         x[1:n] .~ restricted.(Normal.(0, 3), -Inf, top)
     end, datasets, d -> (a = 0.1, x = d.limit .- 0.5), want)
+end
+
+# BRM states a restricted group scale this way (`_rk_ast_group_scales`).
+@rkppl _eb_group_scales(K, lower, upper) = begin
+    tau[1:K] .~ restricted.(Normal(0, 2), max(0.0, lower), upper)
+    return tau
+end
+
+@testset "a computed bound is its named definition" begin
+    # Snag `rkppl-broadcast-280b86f5`: `restricted.(D, max(0.0, lo), hi)`
+    # was refused (`truncation bounds must be literals`). The computed bound
+    # is now the definition `s_lower = max(0.0, lo)`, as a scalar prior's is:
+    # each element has the scalar declaration's density and transform, and
+    # one program serves every bound value without holding any of them. A
+    # shared bound's finiteness picks its transform at binding, as a named
+    # bound's does, so each finiteness pattern is one program.
+    open_above = [(lo = -1.0, hi = Inf), (lo = 0.5, hi = Inf)]
+    interval = [(lo = 0.25, hi = 3.0), (lo = -1.0, hi = 2.0)]
+    function bounded(lo, hi, u)
+        isfinite(hi) && return lo + (hi - lo) * logistic(u),
+            log(hi - lo) - log1pexp(-u) - log1pexp(u)
+        return lo + exp(u), u
+    end
+    inside(d) = (lo = max(0.0, d.lo); isfinite(d.hi) ?
+        [lo + 0.25 * (d.hi - lo), lo + 0.75 * (d.hi - lo)] : lo .+ [0.3, 1.1])
+    for (wrapper, law) in ((:restricted, (lo, hi) -> D.Normal(0, 2)),
+            (:truncated, (lo, hi) -> D.truncated(D.Normal(0, 2), lo, hi)))
+        function want(u, built, d; jacobian_only = false)
+            lo, hi = max(0.0, d.lo), d.hi
+            cells = bounded.(lo, hi, _coords(built, u, :s))
+            x, jac = first.(cells), sum(last.(cells))
+            jacobian_only && return jac
+            sum(D.logpdf.(law(lo, hi), x)) + jac
+        end
+        computed = map((open_above, interval)) do datasets
+            _elementwise_check(quote
+                s[1:2] .~ $wrapper.(Normal(0, 2), max(0.0, lo), hi)
+            end, datasets, d -> (s = inside(d),), want)
+        end
+        named = map((open_above, interval)) do datasets
+            _elementwise_check(quote
+                lower = max(0.0, lo)
+                s[1:2] .~ $wrapper.(Normal(0, 2), lower, hi)
+            end, datasets, d -> (s = inside(d),), want)
+        end
+        @test !occursin("0.25", string(computed[2].program))
+        # The same density and gradient as one scalar declaration per
+        # element with the same computed bound.
+        scalar = quote
+            s1 ~ $wrapper(Normal(0, 2), max(0.0, lo), hi)
+            s2 ~ $wrapper(Normal(0, 2), max(0.0, lo), hi)
+        end
+        d = interval[1]
+        sb = bind_data(lower_rkppl(scalar, d), d)
+        sbuilt = build_kernel(sb)
+        su = unconstrain(sbuilt.layout, (s1 = inside(d)[1], s2 = inside(d)[2]))
+        vb, vbuilt = computed[2].bound[1], computed[2].builds[1]
+        vu = unconstrain(vbuilt.layout, (s = inside(d),))
+        @test vu ≈ su atol = 1e-14
+        sq = prepare_sampler(sbuilt, sb, su; backend = AutoEnzyme(; mode = Enzyme.Reverse))
+        vq = prepare_sampler(vbuilt, vb, vu; backend = AutoEnzyme(; mode = Enzyme.Reverse))
+        sv, sg = sampler_value_and_gradient!(sq, similar(su), su)
+        vv, vg = sampler_value_and_gradient!(vq, similar(vu), vu)
+        @test vv ≈ sv atol = 1e-12
+        @test vg ≈ sg atol = 1e-12
+    end
+    # Inside a submodel whose arguments are the bounds, as BRM emits them.
+    function group_want(u, built, d; jacobian_only = false)
+        x, jac = _lower(fill(max(0.0, d.lo), 3), _coords(built, u, Symbol("g.tau")))
+        jacobian_only && return jac
+        sum(D.logpdf.(D.Normal(0, 2), x)) + jac
+    end
+    _elementwise_check(quote
+        g ~ _eb_group_scales(3, lo, Inf)
+    end, [(lo = -1.0,), (lo = 0.5,)],
+        d -> (g = (tau = max(0.0, d.lo) .+ [0.2, 0.4, 0.6],),), group_want;
+        mod = @__MODULE__)
+    # One bound per element computed from data or from parameters, and a
+    # literal array of bounds, each inline as when named.
+    limits = [(n = 3, limit = [0.5, 1.0, -0.3]), (n = 0, limit = Float64[])]
+    function data_want(u, built, d; jacobian_only = false)
+        x, jac = _upper(d.limit .+ 1, _coords(built, u, :x))
+        jacobian_only && return jac
+        sum(D.logpdf.(D.Normal(0, 3), x); init = 0.0) + jac
+    end
+    _elementwise_check(quote
+        x[1:n] .~ restricted.(Normal.(0, 3), -Inf, limit .+ 1)
+    end, limits, d -> (x = d.limit .+ 0.5,), data_want)
+    function parameter_want(u, built, d; jacobian_only = false)
+        a = only(_coords(built, u, :a))
+        x, jac = _upper(d.limit .+ exp(a), _coords(built, u, :x))
+        jacobian_only && return jac
+        D.logpdf(D.Normal(), a) + sum(D.logpdf.(D.Normal(0, 3), x); init = 0.0) + jac
+    end
+    _elementwise_check(quote
+        a ~ Normal(0, 1)
+        x[1:n] .~ restricted.(Normal.(0, 3), -Inf, limit .+ exp(a))
+    end, limits, d -> (a = 0.1, x = d.limit .- 0.5), parameter_want)
+    function literal_want(u, built, d; jacobian_only = false)
+        x, jac = _lower([0.0, 1.0], _coords(built, u, :x))
+        jacobian_only && return jac
+        sum(D.logpdf.(D.Normal(0, 2), x)) + jac
+    end
+    _elementwise_check(quote
+        x[1:2] .~ restricted.(Normal(0, 2), [0.0, 1.0], Inf)
+    end, [(;)], d -> (x = [0.5, 1.5],), literal_want)
 end
 
 @testset "a plate cell's own bounds" begin

@@ -13993,9 +13993,9 @@ function _hoist_prior_args!(sample::Vector{SampleStmt}, det, data::Set{Symbol},
     memo = Dict{Symbol,Symbol}()
     # A bare Base number (`Normal(0, pi)`) is its literal; other names stay.
     base_number(a) = a isa Symbol && (r = resolve(a)) isa Number ? r : a
-    function bind(lhs::Symbol, stem::Symbol, a; scalar_only=true)
+    function bind(lhs::Symbol, stem::Symbol, a; scalar_only=true, whole=false)
         a = base_number(a)
-        a isa Expr && !_is_signed_inf(a) && a.head !== :vect &&
+        a isa Expr && !_is_signed_inf(a) && (whole || a.head !== :vect) &&
             a.head !== :parameters && a.head !== :kw || return a
         f = _fold_literal(a)
         f === nothing || return f
@@ -14120,11 +14120,36 @@ function _hoist_prior_args!(sample::Vector{SampleStmt}, det, data::Set{Symbol},
         new === args && return rhs
         return Expr(:call, rhs.args[1], new...)
     end
+    # A computed bound of a broadcast wrapper (`restricted.(D, max(0.0, lo),
+    # hi)`, `truncated.(D, lo + 1, hi)`) is its named definition, `x_lower`
+    # or `x_upper`: one whole value, a number every element shares or an
+    # array with one bound per element (a literal array too), as the same
+    # expression bound to a name is. A data-only bound then runs at binding
+    # and a parameter-dependent one in the graph.
+    function hoist_bounds(lhs, rhs)
+        args = rhs.args[2].args
+        length(args) == 3 && !any(a -> Meta.isexpr(a, :parameters), args) ||
+            return rhs
+        # Literals and names keep the shared bound grammar as written.
+        bound(side, a) = a isa Union{Real,Symbol} || _is_signed_inf(a) ? a :
+            bind(lhs, Symbol(lhs, :_, side), a; scalar_only = false, whole = true)
+        bounds = Any[bound(side, a) for (side, a) in zip((:lower, :upper), args[2:3])]
+        bounds == args[2:3] && return rhs
+        return Expr(:., rhs.args[1], Expr(:tuple, args[1], bounds...))
+    end
     for (i, s) in enumerate(sample)
         s.lhs in data && continue
         rhs = s.rhs
         if s.slices in (:rows, :cols, :vector)
             rhs = hoist_multivariate(s.lhs, rhs, s.dims)
+        elseif s.broadcast && Meta.isexpr(rhs, :., 2) &&
+                Meta.isexpr(rhs.args[2], :tuple) &&
+                _symbol_in(rhs.args[1], (:truncated, :restricted)) &&
+                (s.lhs in factor_names || s.dims !== nothing ||
+                 s.levels !== nothing || s.matrix !== nothing)
+            # The bounds of a declared array's or a vector definition's
+            # broadcast wrapper; a response's bounds stay its own values.
+            rhs = hoist_bounds(s.lhs, rhs)
         elseif s.broadcast
             # Only sized coefficient-vector priors and density factors on
             # vector definitions (`d .~ Normal.(0, 2 .* s)`, whose computed
@@ -14988,7 +15013,9 @@ function _hold_array_args(lhs, call::Expr, held::Dict{Symbol,Any})
                 _symbol_in(a.args[1], _SCALAR_PRIOR_HEADS)
             push!(out, _hold_array_args(lhs, a, held))
         elseif _symbol_in(call.args[1], (:truncated, :restricted))
-            push!(out, a)  # support bounds keep the shared scalar grammar
+            # Support bounds keep the shared scalar grammar: a literal or a
+            # name, a computed bound named by `_hoist_prior_args!`.
+            push!(out, a)
         elseif a isa Expr && a.head !== :parameters
             ph = Symbol("#arrayarg#", length(held) + 1)
             held[ph] = a
