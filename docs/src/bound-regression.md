@@ -144,7 +144,7 @@ The squared-error output is a scalar objective, not a normal log likelihood. Add
 Run these shell commands from the repository root. The build executes this page; it does not run a statistical fit.
 
 ```sh
-julia --project=docs docs/instantiate.jl
+julia --project=docs -e 'using Pkg; Pkg.instantiate()'
 julia --project=docs docs/make.jl
 ```
 

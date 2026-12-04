@@ -35,8 +35,10 @@ jobs:
       # Restore the depot/compiled-artifact cache BEFORE any Julia runs so every
       # step below reuses cached precompiles instead of recompiling on a cold depot.
       - uses: julia-actions/cache@v3
-      - name: Install pinned documentation dependencies
-        run: julia --project=docs docs/instantiate.jl
+      # docs/Manifest.toml is the committed lock (written by pin-deps.sh); install
+      # exactly what it records instead of resolving or developing anything.
+      - name: Install locked documentation dependencies
+        run: julia --project=docs -e 'using Pkg; Pkg.instantiate()'
       - name: Build and deploy
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
