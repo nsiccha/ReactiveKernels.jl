@@ -1733,10 +1733,12 @@ end
 # array is defined outside of: the arms then capture that number. The read is
 # of a traced array at positions written in the source, so it has the same
 # value, and raises under the same conditions, at either place. A read that
-# may index an empty axis (`access`) takes its empty-axis form there, its
-# check masked by the arms' guards, so it moves only where they are read.
+# may index an empty axis (`access`, a `_JaxEmptyAxisAccess` of
+# `jax_empty_axes.jl`, which is included after this file) takes its
+# empty-axis form there, its check masked by the arms' guards, so it moves
+# only where they are read.
 function _jax_entry_before_branch(ctx::_JaxContext, x::_PyVal, parts, v::_PyVal,
-                                  access::Union{Nothing,_JaxEmptyAxisAccess} = nothing)
+                                  access = nothing)
     scope = ctx.scope
     (ctx.host === nothing && scope.conditional_arm && !x.static) || return v
     source = x.code
