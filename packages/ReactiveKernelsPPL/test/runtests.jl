@@ -49,6 +49,7 @@ const _PPL_TEST_FILES = (
     "test_integer_gathers.jl",
     "test_integer_plates.jl",
     "test_count_parameters.jl",
+    "test_latent_trials.jl",
     "test_gibbs.jl",
     "test_gibbs_coordinates.jl",
     "test_gibbs_slice.jl",

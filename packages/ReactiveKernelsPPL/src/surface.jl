@@ -10018,7 +10018,8 @@ function _lower_mixture_response(lhs, call, range, weights, evidence, ctx,
         mixture_locs = loc_uses, mixture_scales = scale_uses,
         mixture_weights = w,
         mixture_trials = f === BinomialLogitFam && trials === nothing ?
-            Union{ColumnRef,Int}[trials_raw...] : Union{ColumnRef,Int}[])
+            Union{ColumnRef,Int,TrialsValue}[trials_raw...] :
+            Union{ColumnRef,Int,TrialsValue}[])
 end
 
 # Graph-backed components have independent argument boundaries. Keep those
@@ -10601,7 +10602,9 @@ function _lower_multinomial_response(lhs, call, range, weights, evidence,
             "`eachrow(hcat(c1, c2, ...)) .~ Multinomial.(N, Ref(s))`; " *
             "the two distribution arguments are trials and a shared " *
             "simplex vector")
-    trials = _lower_trials(lhs, args[1], ctx)
+    # The counts of a row sum to its trials, so trials read from the model
+    # would be fixed by the data: they stay data, which binding checks.
+    trials = _lower_trials(lhs, args[1], ctx; state = false)
     s = args[2].args[2]
     s isa Symbol || _sfail("response $lhs: multinomial probs $s must be " *
                            "a simplex parameter name " *
@@ -11281,12 +11284,16 @@ function _lower_response_base(lhs, rhs::Expr, ctx)
     end
 end
 
-# Trials are data: an Int literal, a bound value (a number or an array with
-# the response's broadcast axes), or a data-only definition, which binds as
-# data exactly like `weighted` weights do. A bound number reads as its
-# definition `n = _bound_value(...)` (`_scalar_value_definitions`), so it
-# takes the definition route; like any number it broadcasts over the rows.
-function _lower_trials(lhs, t, ctx)
+# Trials are an Int literal, a bound value (a number or an array with the
+# response's broadcast axes), a data-only definition, which binds as data
+# exactly like `weighted` weights do, or a model value holding integers: a
+# sampled count (`N ~ Poisson(lam)`), one per observation from a declared
+# array or a `@plate` cell, or a definition reading them (`TrialsValue`).
+# A bound number reads as its definition `n = _bound_value(...)`
+# (`_scalar_value_definitions`), so it takes the definition route; like any
+# number it broadcasts over the rows. `state = false` keeps a family whose
+# trials must be data.
+function _lower_trials(lhs, t, ctx; state::Bool = true)
     t isa Bool && _sfail("response $lhs trials must be an Int literal or " *
                          "Int data, got Bool")
     t isa Base.BitInteger && return Int(t)
@@ -11296,12 +11303,16 @@ function _lower_trials(lhs, t, ctx)
         (t in ctx.data ||
             _is_bind_data_definition(t, ctx.detmap, ctx.data, Set{Symbol}())) &&
             return t
-        return _sfail("response $lhs trials $(repr(t)) must be data: an " *
-                      "Int literal, Int data (a number or an array), or a " *
-                      "definition reading only data")
+        state && _symbol_in(t, ctx.taken) && return TrialsValue(t)
+        return _sfail("response $lhs trials $(repr(t)) must be " *
+                      (state ? "an Int literal, Int data (a number or an array), " *
+                          "a definition reading only data, or a model value " *
+                          "holding integers (a count such as `N ~ Poisson(lam)`)" :
+                          "data: an Int literal, Int data (a number or an array), " *
+                          "or a definition reading only data"))
     end
-    return _sfail("response $lhs trials must be an Int literal or Int data " *
-                  "(a name), got $(repr(t))")
+    return _sfail("response $lhs trials must be an Int literal, Int data " *
+                  "or an integer model value (a name), got $(repr(t))")
 end
 
 function _lower_gamma_args(lhs, args, ctx)

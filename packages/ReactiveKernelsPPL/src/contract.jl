@@ -319,6 +319,21 @@ struct MixtureWeightValue
     name::Symbol
 end
 
+"""
+    TrialsValue(name)
+
+Binomial-family trial counts read from the model rather than from data:
+`name` is an integer parameter (a count such as `N ~ Poisson(lam)`, one
+integer per observation from a declared array or a `@plate` cell), or a
+definition computed from integer state. Its values travel with the integer
+state of each evaluation, so binding checks no support against them; the
+density's own support guard gives `-Inf` where an observed count exceeds its
+trials, as `Distributions.Binomial` does.
+"""
+struct TrialsValue
+    name::Symbol
+end
+
 # A broadcast argument containing one data vector per observation. A Symbol
 # in LikelihoodSpec.thresholds instead denotes one shared threshold vector.
 struct ThresholdRows
@@ -354,8 +369,10 @@ column, a computed argument or a definition, and binding checks the rows the
 response observes. Model-valued inputs use the lazy density guard.
 `weights` is a
 frequency/power-objective column (D1); analytic/precision weights fail
-closed emitter-side. `trials` is the Binomial/BetaBinomial2 trial count
-(Int column or Int literal), `nothing` otherwise. `range` carries a literal
+closed emitter-side. `trials` is the Binomial, BetaBinomial2 or
+ZeroInflatedBinomial trial count (Int column or Int literal, or a
+[`TrialsValue`](@ref) naming integer model state), `nothing` otherwise.
+`range` carries a literal
 `y[1:N]` range, or the indexed response expression for `eachindex`, `axes`
 and `:` selections, including positive literal trailing indices.
 `nothing` means the whole column. Authored ranges and indexed expressions
@@ -506,7 +523,7 @@ struct LikelihoodSpec
     weights::Union{Nothing,ColumnRef}
     evidence::ResponseEvidence
     label::Symbol
-    trials::Union{Nothing,ColumnRef,Int}
+    trials::Union{Nothing,ColumnRef,Int,TrialsValue}
     range::Union{Nothing,UnitRange{Int},Expr}
     n_levels::Union{Nothing,Int}
     thresholds::Union{Nothing,ParamName,ThresholdRows}
@@ -523,7 +540,7 @@ struct LikelihoodSpec
     mixture_locs::Vector{Union{Symbol,Real}}
     mixture_scales::Vector{Union{Nothing,Symbol,Real,ScalePredictorRef}}
     mixture_weights::Union{Nothing,Symbol,Vector{Float64},MixtureComplementWeights,MixtureWeightRows,MixtureWeightValue}
-    mixture_trials::Vector{Union{ColumnRef,Int}}
+    mixture_trials::Vector{Union{ColumnRef,Int,TrialsValue}}
     nu::Union{Nothing,ParamName,Real,ScalePredictorRef}
     zi::Union{Nothing,ParamName,Real,ScalePredictorRef}
     mi_jobs::Union{Nothing,ColumnRef}
@@ -548,7 +565,7 @@ LikelihoodSpec(family, link, response, predictor, scale, weights, evidence,
         ordinal_structure, discrimination, threshold_columns, threshold_coefs,
         extra_responses, factor_scales, factor_corr,
         mixture_family, mixture_locs, mixture_scales, mixture_weights,
-        Union{ColumnRef,Int}[], nu, zi, mi_jobs, interval, threshold_effects)
+        Union{ColumnRef,Int,TrialsValue}[], nu, zi, mi_jobs, interval, threshold_effects)
 
 LikelihoodSpec(family, link, response, predictor, scale, weights, evidence,
     label) =
@@ -578,7 +595,8 @@ function LikelihoodSpec(family, link, response, predictor, scale, weights,
         mixture_scales::Vector{Union{Nothing,Symbol,Real,ScalePredictorRef}} =
             Union{Nothing,Symbol,Real,ScalePredictorRef}[],
         mixture_weights::Union{Nothing,Symbol,Vector{Float64},MixtureComplementWeights,MixtureWeightRows,MixtureWeightValue} = nothing,
-        mixture_trials::Vector{Union{ColumnRef,Int}} = Union{ColumnRef,Int}[],
+        mixture_trials::Vector{Union{ColumnRef,Int,TrialsValue}} =
+            Union{ColumnRef,Int,TrialsValue}[],
         nu::Union{Nothing,ParamName,Real,ScalePredictorRef} = nothing,
         zi::Union{Nothing,ParamName,Real,ScalePredictorRef} = nothing,
         mi_jobs::Union{Nothing,ColumnRef} = nothing,
@@ -7816,6 +7834,7 @@ function _validate_trials_values(r::LikelihoodSpec, plan::StructuralPlan,
     # Absent counts have no support to check; the trials still validate.
     check_support &= _supplied(ycol)
     t = r.trials
+    t isa TrialsValue && return _validate_state_trials(r, plan, t, what)
     if t isa Int
         t >= 0 || _fail(r.label, "trials literal must be non-negative")
         (!check_support || r.evidence.kind in (:censored, :interval_censored) ||
@@ -7844,6 +7863,35 @@ function _validate_trials_values(r::LikelihoodSpec, plan::StructuralPlan,
     (!check_support || r.evidence.kind in (:censored, :interval_censored) ||
         all(ycol .<= observed_trials)) ||
         _fail(r.label, "$what exceeds trials in some row")
+    return nothing
+end
+
+# Trials read from the model: an integer parameter (a scalar, an array with
+# one entry per observation, a plate's per-index integers) or a definition.
+# Their values come with each evaluation's integer state, so the observed
+# counts' support against them is the density's own guard (`-Inf` above the
+# trials), not a binding check.
+function _validate_state_trials(r::LikelihoodSpec, plan::StructuralPlan,
+        t::TrialsValue, what::AbstractString)
+    for group in (plan.parameters, plan.array_parameters, plan.plate_parameters),
+            p in group
+        p.name === t.name || continue
+        _integer_parameter(p) && return nothing
+        _fail(r.label, "$what trials $(t.name) must hold integers: " *
+            "`$(t.name)` is a continuous parameter")
+    end
+    any(v -> v.name === t.name, plan.vector_parameters) &&
+        _fail(r.label, "$what trials $(t.name) must hold integers: " *
+            "`$(t.name)` is a vector parameter")
+    names = _all_name_set(plan)
+    t.name in names ||
+        _fail(r.label, "$what trials $(t.name) is not a model value")
+    # A definition holds integers only when it reads integer state and data,
+    # as a gather index does; a value computed from a real-valued parameter
+    # is no trial count.
+    _reads_integer_index(plan, t.name, names, Set{Symbol}()) ||
+        _fail(r.label, "$what trials $(t.name) must hold integers: it reads " *
+            "a real-valued parameter")
     return nothing
 end
 

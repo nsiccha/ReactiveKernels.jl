@@ -53,7 +53,7 @@ export TermKind, InterceptTerm, ContinuousTerm, FactorTerm, OffsetTerm, LatentTe
     ScanSummandTerm, MatrixTerm,
     ComposedTerm
 export ResponseEvidence, LikelihoodSpec, TermSpec, PredictorSpec
-export ScalePredictorRef, MixtureComplementWeights
+export ScalePredictorRef, MixtureComplementWeights, TrialsValue
 export PopulationPrior, SampledParameter, PlateParameter, VectorParameter, AssignmentSpec, VectorAssignmentSpec, ArrayParameter
 export LevelMap
 export DesignMatrix
