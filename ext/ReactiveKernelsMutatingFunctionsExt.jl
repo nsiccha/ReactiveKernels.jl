@@ -18,20 +18,32 @@ import MutatingFunctions
 # still checks the buffer it reuses, so an outdated choice costs an allocation
 # and never changes a value. Neither the number of cells nor a shape enters a
 # type or the emitted code.
-mutable struct _NestedPlateCache{K,R,T,N}
+#
+# `W` says whether a cell's stored result can be written into. The loop fills a
+# writable one again and replaces any other, such as an `SVector` or a range.
+mutable struct _NestedPlateCache{W,K,R,T,N}
     kernel::K
     result::R
     tables::Array{T,N}
     shapes::Array{UInt,N}
 end
-_NestedPlateCache(kernel, result) = _NestedPlateCache(kernel, result,
+_NestedPlateCache{W}(kernel::K, result::R, tables::Array{T,N},
+        shapes::Array{UInt,N}) where {W,K,R,T,N} =
+    _NestedPlateCache{W,K,R,T,N}(kernel, result, tables, shapes)
+_NestedPlateCache{W}(kernel, result) where {W} = _NestedPlateCache{W}(kernel, result,
     fill(getfield(kernel, :tables), size(result)), zeros(UInt, size(result)))
+
+# `similar` returns an array that can be written into. A type it gives back
+# unchanged is one; for an `SVector` it returns an `MVector`, for a range a
+# `Vector`.
+_nested_plate_writable(::Type{R}) where {R} = Base.promote_op(similar, R) === R
 
 @inline function _nested_plate_tables(cache, combined_axes)
     axes(cache.tables) == combined_axes && return cache.tables, cache.shapes
     tables = fill!(_authored_plate_array_cache(cache.tables, combined_axes),
         getfield(cache.kernel, :tables))
-    tables, _authored_plate_array_cache(cache.shapes, combined_axes)
+    # Zero: the cell has not chosen its tables yet.
+    tables, fill!(_authored_plate_array_cache(cache.shapes, combined_axes), zero(UInt))
 end
 
 # The tables of each cell, one per shape, in a new array: the loop's own array
@@ -71,7 +83,7 @@ function _nested_plate_fresh_slot(slot::Base.RefValue{T}) where {T}
     Base.RefValue{T}(_nested_plate_fresh_value(slot[]))
 end
 _nested_plate_fresh_value(x) = ReactiveKernels._ad_na_owned_cell_value(x)
-_nested_plate_fresh_value(cache::_NestedPlateCache) = _NestedPlateCache(
+_nested_plate_fresh_value(cache::_NestedPlateCache{W}) where {W} = _NestedPlateCache{W}(
     _nested_plate_kernel(cache.kernel,
         map(_nested_plate_fresh_slot, getfield(cache.kernel, :caches))),
     similar(cache.result, ntuple(_ -> 0, ndims(cache.result))))
@@ -109,7 +121,8 @@ end
 
 # The step returns its owned result array. A following plate can use its
 # rank and element type even when the authored plate's fallback is opaque.
-ReactiveKernels._nested_plate_result_type(::Base.RefValue{_NestedPlateCache{K,R}}) where {K,R} =
+ReactiveKernels._nested_plate_result_type(
+        ::Base.RefValue{<:_NestedPlateCache{W,K,R}}) where {W,K,R} =
     ndims(R) == 0 ? eltype(R) : R
 
 function ReactiveKernels._nested_plate_cache(op::ReactiveKernels._AuthoredPlateOp{K,A},
@@ -128,11 +141,12 @@ function ReactiveKernels._nested_plate_cache(op::ReactiveKernels._AuthoredPlateO
     R = Base.promote_op(copy, T)
     isconcretetype(R) || return nothing
     result = Array{R,N}(undef, ntuple(_ -> 0, N)...)
-    Ref(_NestedPlateCache(cell, result))
+    Ref(_NestedPlateCache{_nested_plate_writable(R)}(cell, result))
 end
 
 @generated function cache_apply!(slot::Base.RefValue{C},
-        op::ReactiveKernels._AuthoredPlateOp{K,A}, args::Vararg{Any,N}) where {C<:_NestedPlateCache,K,A,N}
+        op::ReactiveKernels._AuthoredPlateOp{K,A},
+        args::Vararg{Any,N}) where {W,C<:_NestedPlateCache{W},K,A,N}
     wrapped = gensym.([Symbol(:plate_operand_, i) for i in 1:N])
     bindings = [:($(wrapped[i]) = args[$i]) for i in 1:N]
     # Ref operands have no broadcast axes and enter the cell unchanged.
@@ -154,6 +168,23 @@ end
     F = fieldtype(fieldtype(C, :kernel), :f)
     body = ReactiveKernels._native_body_call_expr(F, :(getfield($cell, :f)),
         Any[:(tables[$index]), cellargs...])
+    choose = quote
+        shapes[$index] = _buffer_shapes(tables[$index].caches, zero(UInt))
+        regroup = true
+    end
+    # A result that cannot be written into is stored again on every call, so it
+    # does not tell whether the cell has chosen its tables.
+    store = W ? quote
+        if isassigned(result, $index) && axes(result[$index]) == axes(value)
+            copyto!(result[$index], value)
+        else
+            result[$index] = copy(value)
+            $choose
+        end
+    end : quote
+        result[$index] = copy(value)
+        iszero(shapes[$index]) && $choose
+    end
     quote
         $(Expr(:meta, :inline))
         $(bindings...)
@@ -165,13 +196,7 @@ end
         regroup = false
         for $index in CartesianIndices(combined_axes)
             value = $body
-            if isassigned(result, $index) && axes(result[$index]) == axes(value)
-                copyto!(result[$index], value)
-            else
-                result[$index] = copy(value)
-                shapes[$index] = _buffer_shapes(tables[$index].caches, zero(UInt))
-                regroup = true
-            end
+            $store
         end
         cache.result = result
         cache.tables = regroup ? _nested_plate_group(tables, shapes) : tables
@@ -276,7 +301,7 @@ ReactiveKernels._ad_na_cache_driver(::typeof(cache_apply!)) = cache_fill!
 # The differentiated program's copy of a nested plate's slot: its own cell
 # arrays and an AD copy of the cell kernel (`ReactiveKernels._ad_na_owned_kernel`),
 # never the primal kernel's, which a primal call between gradients overwrites.
-function ReactiveKernels._ad_na_owned_seed(cache::_NestedPlateCache)
+function ReactiveKernels._ad_na_owned_seed(cache::_NestedPlateCache{W}) where {W}
     primal = cache.result
     result = similar(primal)
     for index in eachindex(primal)
@@ -294,7 +319,7 @@ function ReactiveKernels._ad_na_owned_seed(cache::_NestedPlateCache)
                 _nested_plate_kernel(cache.kernel, shared.caches)), :tables)
         end
     end
-    _NestedPlateCache(kernel, result, tables, copy(cache.shapes))
+    _NestedPlateCache{W}(kernel, result, tables, copy(cache.shapes))
 end
 ReactiveKernels._ad_na_owned_cell_value(cache::_NestedPlateCache) =
     ReactiveKernels._ad_na_owned_seed(cache)

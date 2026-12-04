@@ -16,6 +16,7 @@ testfiles = [joinpath(@__DIR__, "test_nonallocating.jl"),
              joinpath(@__DIR__, "test_nonallocating_init_ad.jl"),
              joinpath(@__DIR__, "test_nonallocating_nested_products.jl"),
              joinpath(@__DIR__, "test_nonallocating_nested_buffers.jl"),
+             joinpath(@__DIR__, "test_nonallocating_immutable_cells.jl"),
              joinpath(@__DIR__, "test_nonallocating_mnist.jl"),
              joinpath(@__DIR__, "test_nonallocating_ad.jl"),
              joinpath(@__DIR__, "test_nonallocating_nonfinite_ad.jl"),
@@ -39,7 +40,7 @@ mktempdir() do env
     # test_ppl_design_product_nonallocating_ad.jl needs the PPL surface plus Distributions
     # oracles for its independent references.
     Pkg.add(["DifferentiationInterface", "Enzyme", "BenchmarkTools",
-             "Distributions"])
+             "Distributions", "StaticArrays"])
     Pkg.develop([PackageSpec(path = root); rk_source_dependencies()])
     # test_nonallocating_mnist.jl runs the real MNIST example graph. Julia 1.10
     # ignores [sources], so the nested example packages are developed by path.
