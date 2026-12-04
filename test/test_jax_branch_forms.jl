@@ -140,14 +140,16 @@ end
     src = jax_source(jax_form_vector; have, want = :total, data = (:dts,))
     body = first(split(last(split(string(src), "def jax_form_entries(")), "\n\n\n"))
     before, outer = split(body, "def then_arm_2():"; limit = 2)
+    # Each read is the entry where the vector has entries, which Python
+    # decides while JAX traces (`_jax_empty_axis_hoisted`).
     for i in 0:3
-        @test occursin("    k_at_$i = k[$i]\n", before)
+        @test occursin("    k_at_$i = (k[$i] if k.size != 0 else ", before)
     end
     @test !occursin("k[", outer)
     # An array the outer arm builds is read there, before the inner branch.
     written, inner = split(outer, "def then_arm():"; limit = 2)
-    @test occursin(r"\n        (w\w*)_at_0 = \1\[0\]\n", written)
-    @test occursin(r"\n        (w\w*)_at_1 = \1\[1\]\n", written)
+    @test occursin(r"\n        (w\w*)_at_0 = \(\1\[0\] if \1\.size != 0 else ", written)
+    @test occursin(r"\n        (w\w*)_at_1 = \(\1\[1\] if \1\.size != 0 else ", written)
     @test !occursin(r"\bw\w*\[", inner)
     if !rk_jax_available()
         @test_skip false

@@ -16,6 +16,28 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.525
+
+`jax_source` modules trace a scalar index into an empty axis in code the
+module may never run: the body of a loop whose number of steps is data (a
+range with a data end, a padded or prepared-end range, a `while` loop with a
+data test), and an arm of a branch on data. JAX traces such a body even when
+the loop takes no step, and both arms of a `jax.lax.cond`, and a scalar index
+into an axis of size zero raised `IndexError` while tracing, although Julia
+runs no such access. RKPPL's LKJ weight loop over an empty packed vector
+under `jax.jit(jax.value_and_grad(...))` with a device-valued dimension
+failed so (snag `jax-gradient-fix-0ed7a8f5`). There, a plain array read or
+written by scalar indices is decided while JAX traces the one shape it
+compiles for: where those axes have entries it is the access emitted before;
+where one is empty, a write leaves the array unchanged, a read is a zero of
+its shape, and either raises `BoundsError: attempt to access an empty axis`
+wherever the module runs it, masked by the data guards it runs under, as a
+traced `throw` is. A loop over an empty vector with a data end therefore
+returns its initial carry, with an empty gradient, and one that takes a step
+raises as Julia's does. Code that runs wherever the module runs keeps its
+plain access, and so do padded, ragged and record arrays and gathers by index
+arrays. A bare `throw` in such a loop body still raises while tracing.
+
 ## 0.1.524
 
 `prepare_nonallocating` gives a concretely typed buffer to two kinds of step
