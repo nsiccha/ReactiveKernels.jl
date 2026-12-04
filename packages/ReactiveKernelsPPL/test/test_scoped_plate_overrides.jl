@@ -128,12 +128,58 @@ const SCALAR_OVERLAY = merge(SCALAR_LAW, quote
     end
 end)
 
-@testset "scoped observation-wise arithmetic preserves exact continuation" begin
+@rkppl vector_law(g, s, K, eta) = begin
+    tau[levels(s), 1:K] .~ restricted.(Normal(0, 1), 0.0, Inf)
+    @plate for k in levels(s)
+        L[k] ~ LKJCholesky(K, eta)
+    end
+    sg = s[indexin(levels(g), g)]
+    @plate for j in levels(g)
+        c[j, 1:K] ~ MvNormalCholesky(zeros(K), tau[sg[j], :] .* L[sg[j]])
+    end
+    @plate for i in eachindex(g)
+        b[i, 1:K] = c[g[i], :]
+    end
+    return b
+end
+@rkppl vector_old(g, s, K, eta) = begin
+    tau[levels(s), 1:K] .~ restricted.(Normal(0, 1), 0.0, Inf)
+    @plate for k in levels(s)
+        L[k] ~ LKJCholesky(K, eta)
+    end
+    z[levels(g), 1:K] .~ Normal.(0, 1)
+    @plate for i in eachindex(g)
+        b[i, 1:K] = (tau[s[i], :] .* L[s[i]]) * z[g[i], :]
+    end
+    return b
+end
+const VECTOR_LAW = @rkppl begin
+    sigma ~ Exponential(1)
+    block ~ vector_law(g, s, K, eta)
+    y .~ Normal.(vec(sum(block; dims=2)), sigma)
+end
+const VECTOR_OLD = @rkppl begin
+    sigma ~ Exponential(1)
+    block ~ vector_old(g, s, K, eta)
+    y .~ Normal.(vec(sum(block; dims=2)), sigma)
+end
+const VECTOR_OVERLAY = merge(VECTOR_LAW, quote
+    block.z[levels(g), 1:K] .~ Normal.(0, 1)
+    @plate for j in levels(g)
+        block.c[j, 1:K] = (block.tau[block.sg[j], :] .* block.L[block.sg[j]]) * block.z[j, :]
+    end
+    @plate for i in eachindex(g)
+        block.b[i, 1:K] = (block.tau[s[i], :] .* block.L[s[i]]) * block.z[g[i], :]
+    end
+end)
+
+@testset "scoped observation-wise arithmetic preserves exact continuation" for K in (1, 2)
     rng = Xoshiro(7)
     g = repeat(["a", "b", "c", "d", "e", "f"], 4)
     s = repeat(["u", "u", "u", "v", "v", "v"], 4)
     y = randn(Xoshiro(3), length(g))
-    plans = map(m -> m(; g, s) | (; y), (SCALAR_OLD, SCALAR_OVERLAY))
+    plans = K == 1 ? map(m -> m(; g, s) | (; y), (SCALAR_OLD, SCALAR_OVERLAY)) :
+        map(m -> m(; g, s, K, eta=2.0) | (; y), (VECTOR_OLD, VECTOR_OVERLAY))
     built = build_kernel.(plans)
     @test coordinate_names(built[1].layout) == coordinate_names(built[2].layout)
     u = zeros(built[1].layout.total)
@@ -149,6 +195,20 @@ end)
             values = map((b, p) -> prepare_query(b, p, preset)(u), built, plans)
             @test isequal(values...)
         end
+    end
+    partitions = map((b, p) -> prepare_partition(b, p, :y; by=(; y=g), locality=:error),
+        built, plans)
+    partition_samplers = map((b, p) -> prepare_partition_sampler(b, p, :y, u;
+        by=(; y=g), locality=:error, compact=false, backend=AD), built, plans)
+    for label in unique(g)
+        @test isequal(map(q -> q(u, label), partitions)...)
+        values = map((q, gradient) -> first(partition_value_and_gradient!(q, gradient, u, label)),
+            partition_samplers, gradients)
+        @test isequal(values...)
+        @test isequal(gradients...)
+        footprints = map(q -> ReactiveKernels.partition_footprint(q.kernel, u, label, nothing).unconstrained,
+            partitions)
+        @test footprints[1] == footprints[2]
     end
 end
 end

@@ -55,9 +55,13 @@ earlier non-centred program exactly can also replace its observation rows
 with the earlier arithmetic. For example,
 `@plate for i in eachindex(g); block.b[i, 1:K] = block.tau[s[i], :] .* block.z[g[i], :]; end`
 retains observation-wise products for an independent group effect. The group
-definition of `block.c` can remain for other reads. Check coordinates, densities
-and ordinary gradients against the earlier program when relying on exact
-continuation.
+definition of `block.c` can remain for other reads. For a correlated effect,
+the observation-row replacement is
+`block.b[i, 1:K] = (block.tau[s[i], :] .* block.L[s[i]]) * block.z[g[i], :]`
+inside the same explicit loop. Preserve the earlier multiplication order.
+Check coordinates, densities and ordinary gradients against the earlier
+program when relying on exact continuation; the scoped-plate regression
+covers scalar and two-margin effects, including strict partition gradients.
 
 The slice spelling can take a collection of matrices too:
 `eachrow(c[levels(g), 1:K]) .~ MvNormalCholesky.(Ref(zeros(K)), factors)`.
