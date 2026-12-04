@@ -364,6 +364,13 @@ function _emit_step!(ctx::_FusedDecomposition, op, ::Type{T}, args...) where {T}
     tmp
 end
 
+# The static type of a constant the program names or holds: `Type{Float64}`
+# for the type `Float64`, as inference types the constant in the call itself.
+# Its `typeof`, `DataType`, describes every type: `floatmin(Float64)` and
+# `Float64.(x .>= y)` inferred `Any` that way, and their steps kept `Ref{Any}`
+# slots that the program read back untyped.
+_nonalloc_constant_type(value) = Core.Typeof(value)
+
 # Decompose one source node. Returns `(expr, statictype)` or `nothing` when
 # the node is outside the supported grammar (the caller then falls back to the
 # whole-recipe cache step). `allow_lazy_broadcast` keeps a dotted child lazy
@@ -374,16 +381,16 @@ function _decompose(ctx::_FusedDecomposition, node, allow_lazy_broadcast::Bool)
             return (ctx.argmap[node], get(ctx.argtypes, node, Any))
         resolved = _nonalloc_resolve_const(ctx.mod, node)
         resolved === nothing && return nothing
-        return (GlobalRef(ctx.mod, node), typeof(something(resolved)))
+        return (GlobalRef(ctx.mod, node), _nonalloc_constant_type(something(resolved)))
     end
     # A generated source's global by `GlobalRef` (`LinearAlgebra.I`): the
     # constant it names, as a bare name resolves above.
     if node isa GlobalRef
         resolved = _nonalloc_resolve_const(node.mod, node.name)
         resolved === nothing && return nothing
-        return (node, typeof(something(resolved)))
+        return (node, _nonalloc_constant_type(something(resolved)))
     end
-    node isa Expr || return (node, typeof(node))
+    node isa Expr || return (node, _nonalloc_constant_type(node))
     if node.head === :vcat && !any(a -> Meta.isexpr(a, :row) || Meta.isexpr(a, :...), node.args)
         return _decompose_call(ctx, GlobalRef(@__MODULE__, :_native_vcat), node.args)
     end
@@ -569,7 +576,7 @@ function _decompose_call_resolved(ctx::_FusedDecomposition, callee, f, fref,
             init = _decompose(ctx, only(kwargs).args[2], false)
             init === nothing && return nothing
             kwtype = NamedTuple{(:init,),Tuple{init[2]}}
-            T = _static_type(Core.kwcall, kwtype, typeof(f), types...)
+            T = _static_type(Core.kwcall, kwtype, _nonalloc_constant_type(f), types...)
             isconcretetype(T) && isbitstype(T) || return nothing
             return (Expr(:call, fref,
                 Expr(:parameters, Expr(:kw, :init, init[1])), args...), T)
@@ -1164,7 +1171,7 @@ function _decompose_broadcast(ctx::_FusedDecomposition, f, fref::GlobalRef,
     end
     bc = Expr(:call, GlobalRef(Base.Broadcast, :broadcasted),
               fref, args...)
-    BT = _static_type(Base.Broadcast.broadcasted, typeof(f), types...)
+    BT = _static_type(Base.Broadcast.broadcasted, _nonalloc_constant_type(f), types...)
     allow_lazy_broadcast && return (bc, BT)
     T = _static_type(Base.Broadcast.materialize, BT)
     isconcretetype(T) && isbitstype(T) &&
@@ -1660,9 +1667,9 @@ end
 function _nonalloc_expr_type(types::Dict{Symbol,Any}, ex)
     ex isa Symbol && return get(types, ex, Any)
     ex isa GlobalRef && return isdefined(ex.mod, ex.name) && isconst(ex.mod, ex.name) ?
-        typeof(getglobal(ex.mod, ex.name)) : Any
-    ex isa QuoteNode && return typeof(ex.value)
-    ex isa Expr || return typeof(ex)
+        _nonalloc_constant_type(getglobal(ex.mod, ex.name)) : Any
+    ex isa QuoteNode && return _nonalloc_constant_type(ex.value)
+    ex isa Expr || return _nonalloc_constant_type(ex)
     ex.head === :call && ex.args[1] isa GlobalRef || return Any
     f = ex.args[1]
     isdefined(f.mod, f.name) && isconst(f.mod, f.name) || return Any
@@ -1927,7 +1934,7 @@ end
 function _nonalloc_static_type(x, types, definitions, constants, ops,
                                seen = Set{Symbol}())
     x isa Union{Number,Nothing,Colon} && return typeof(x)
-    x isa QuoteNode && return typeof(x.value)
+    x isa QuoteNode && return _nonalloc_constant_type(x.value)
     Meta.isexpr(x, :tuple) && return _nonalloc_static_type(
         Expr(:call, GlobalRef(Core, :tuple), x.args...), types, definitions, constants, ops, seen)
     if x isa Symbol
@@ -1938,7 +1945,7 @@ function _nonalloc_static_type(x, types, definitions, constants, ops,
                                      push!(seen, x))
     end
     slot = _constant_slot(x)
-    slot === nothing || return typeof(constants[slot])
+    slot === nothing || return _nonalloc_constant_type(constants[slot])
     x isa Expr && x.head === :call || return nothing
     f = _nonalloc_callee(first(x.args), ops)
     f === nothing && return nothing
