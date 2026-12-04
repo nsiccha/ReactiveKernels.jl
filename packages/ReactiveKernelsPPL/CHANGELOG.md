@@ -16,6 +16,27 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.1.340
+
+A `@plate` cell reads the model's scalar parameters and its own scalar
+latents directly where a constructor needs numbers. Since 0.1.291 the cell
+check made each one, for example `mu`, `tau` and `sigma` in
+`theta[i] ~ Normal(mu, tau)` and `y[i] ~ Normal(theta[i], sigma)`, into a
+private column copied and checked in every cell. Their values are numbers by
+construction, so they no longer get the check. Values are unchanged; the
+reverse gradient of that model at 20,000 cells took half the time. Data and
+computed arguments (`x[i]`, `x`, `mu .+ v`) keep their check.
+
+In a cell or scan state, the refusal for an array argument of a `~`
+constructor now asks for one element (`x[i]`) and names the `@plate` line.
+It no longer suggests the dotted constructor, which `~` refuses as well.
+
+An indexed read of an unknown name in a cell's `~` (`theta[i] ~
+Normal(nope[i], tau)`) is refused at lowering under its authored name, as it
+was before 0.1.291, instead of at binding under a private column label.
+`conditioned` names that are not Symbols raise `SurfaceLoweringError`, as
+data names do, instead of a `MethodError`.
+
 ## 0.1.339
 
 A row-by-level definition (`@plate for j in levels(g); c[j, 1:K] = …; end`,

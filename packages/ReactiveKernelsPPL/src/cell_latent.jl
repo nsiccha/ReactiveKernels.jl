@@ -17,36 +17,177 @@ struct _CellLatentScope
     numbers::Set{Symbol}            # sampled model values holding numbers
 end
 
+# The values a cell constructor argument reads that are numbers in every
+# cell, so the argument needs no check where the graph computes it (as
+# `_proven_number_result` settles at model level): the model's scalar
+# parameters that the cell does not rebind, the cell's own scalar latents
+# read at its index (`theta[i]` after `theta[i] ~ Normal(m, s)`), cell
+# definitions of these, and elementwise arithmetic over them and literal
+# numbers. Every other argument keeps its check. A checked argument becomes
+# a column of the cell, so leaving a shared scalar unchecked also keeps it
+# one shared read instead of a copy per cell. Only the cell's own statements
+# use it; nested cells keep every check.
+struct _CellNumbers
+    scalars::Set{Symbol}            # model scalar parameters the cell keeps
+    latents::Set{Symbol}            # the cell's scalar latents, read at `ivar`
+    ivar::Symbol
+    definitions::Dict{Symbol,Any}   # the cell's single `name = expr` definitions
+end
+
+# `body` is the cell of `@plate for ivar in R; body; end`; `scalars` are the
+# model's scalar parameters and `data` its data and data-only definitions,
+# whose bound values may be arrays at every index.
+function _cell_numbers(ivar::Symbol, body, scalars::Set{Symbol}, data::Set{Symbol})
+    rebound = Set{Symbol}((ivar,))
+    function visit(ex)
+        ex isa Expr || return
+        ex.head in (:quote, :inert) && return
+        if Meta.isexpr(ex, :(=), 2) || _is_sample(ex) || _is_broadcast_sample(ex)
+            lhs = ex.head === :(=) ? ex.args[1] : ex.args[2]
+            name = lhs isa Symbol ? lhs :
+                Meta.isexpr(lhs, :ref) && lhs.args[1] isa Symbol ? lhs.args[1] : nothing
+            name === nothing || push!(rebound, name)
+        end
+        foreach(visit, ex.args)
+    end
+    visit(body)
+    statements = Meta.isexpr(body, :block) ? body.args : Any[body]
+    latents = Set{Symbol}()
+    definitions = Dict{Symbol,Any}()
+    assigned = Dict{Symbol,Int}()
+    for st in statements
+        st isa Expr || continue
+        if Meta.isexpr(st, :(=), 2)
+            name = st.args[1]
+            name = name isa Symbol ? name :
+                Meta.isexpr(name, :ref) && name.args[1] isa Symbol ? name.args[1] : nothing
+            name === nothing && continue
+            assigned[name] = get(assigned, name, 0) + 1
+            st.args[1] isa Symbol && (definitions[name] = st.args[2])
+        elseif _is_sample(st) && Meta.isexpr(st.args[2], :ref, 2) &&
+                st.args[2].args[1] isa Symbol && st.args[2].args[2] === ivar &&
+                _scalar_sampling_constructor(st.args[3])
+            # `~` takes one draw, so a scalar constructor's draw is a number.
+            push!(latents, st.args[2].args[1])
+        end
+    end
+    # Follow only a name the cell defines once; a latent is never data or
+    # a definition.
+    for (name, n) in assigned
+        n > 1 && delete!(definitions, name)
+        delete!(latents, name)
+    end
+    setdiff!(latents, data)
+    return _CellNumbers(setdiff(scalars, rebound, data), latents, ivar, definitions)
+end
+
+function _cell_proven_number(ex, numbers::_CellNumbers, active = Set{Symbol}())
+    ex isa Number && return true
+    if ex isa Symbol
+        if haskey(numbers.definitions, ex)
+            ex in active && return false
+            push!(active, ex)
+            result = _cell_proven_number(numbers.definitions[ex], numbers, active)
+            delete!(active, ex)
+            return result
+        end
+        return ex in numbers.scalars
+    end
+    ex isa Expr || return false
+    Meta.isexpr(ex, :ref, 2) && return ex.args[1] isa Symbol &&
+        ex.args[1] in numbers.latents && ex.args[2] === numbers.ivar
+    head, args = if Meta.isexpr(ex, :call) && !isempty(ex.args)
+        (ex.args[1], ex.args[2:end])
+    elseif _is_dotted_call(ex)
+        (ex.args[1], ex.args[2].args)
+    else
+        return false
+    end
+    head isa Symbol || return false
+    # Broadcasting over numbers gives a number: `m .+ t` reads like `m + t`.
+    op = startswith(String(head), ".") && Base.isoperator(head) ?
+        Symbol(chopprefix(String(head), ".")) : head
+    (op in ELEMENTWISE_FNS || op in (:+, :-, :*, :/, :^, :tanh) ||
+        haskey(_AUXILIARY_LINKS, op)) || return false
+    return all(a -> _cell_proven_number(a, numbers, active), args)
+end
+
+_cell_number(value, numbers::_CellNumbers) = _cell_proven_number(value, numbers)
+
+function _one_distribution_number(what, call::Expr, a, whole, numbers::_CellNumbers;
+        named::Bool)
+    _cell_proven_number(a, numbers) && return a
+    return _one_distribution_number(what, call, a, whole, nothing; named)
+end
+
+# The right-hand side of a statement that takes one draw: `~` in a cell or
+# a scan state. Dotting its constructor over an array argument would give
+# `~` an array of distributions, so the refusal names the element read
+# instead (`x[i]` at the cell's index `ivar`, when known).
+struct _OneDraw
+    whole::Any
+    ivar::Union{Nothing,Symbol}
+end
+
+_dotted_spelling(w::_OneDraw) = _dotted_spelling(w.whole)
+
+function _one_distribution_refusal(what, call, a, whole::_OneDraw)
+    read = whole.ivar === nothing ? "" : a isa Symbol ? " (`$a[$(whole.ivar)]`)" :
+        " at `$(whole.ivar)`"
+    return _author_names("$what: `~` takes one distribution here, so the " *
+        "arguments of `$call` must be numbers; `$a` is not one. Read one " *
+        "element of the array it holds$read")
+end
+
 # Validate the authored constructor before cell expansion changes its
 # arguments into columns. Only its distribution spine is syntax: all
 # other expressions are checked as complete results by the shared scalar
-# validator. A dotted spine keeps the cell's own broadcasting axes.
-function _cell_distribution_call(rhs, what; one = false, whole = rhs)
+# validator, except the values `numbers` proves are numbers. A dotted spine
+# keeps the cell's own broadcasting axes.
+function _cell_distribution_call(rhs, what; one = false, whole = rhs,
+        numbers::Union{Nothing,_CellNumbers} = nothing)
     parts = _constructor_parts(rhs)
     parts === nothing && return rhs
     f = parts.head
     (_scalar_sampling_constructor(rhs) || _symbol_in(f, _VECTOR_PARAMETER_FAMILIES)) || return rhs
     if one || !parts.dotted
+        one && (whole = _OneDraw(whole, numbers === nothing ? nothing : numbers.ivar))
         return _one_distribution_call(what, rhs,
-            whole, nothing; named = false)
+            whole, numbers; named = false)
     end
     args = Any[i == 1 && _symbol_in(f, _DISTRIBUTION_WRAPPERS) ?
-        _cell_distribution_call(a, what; whole) : a
+        _cell_distribution_call(a, what; whole, numbers) : a
         for (i, a) in enumerate(parts.args)]
     return Expr(:., f, Expr(:tuple, args...))
 end
 
-function _check_cell_distributions(st)
+# `numbers` applies to `st` itself when it is a sample; statements nested
+# below it (another cell) are checked without it.
+function _check_cell_distributions(st, numbers::Union{Nothing,_CellNumbers} = nothing;
+        at::AbstractString = "")
     st isa Expr || return st
     if _is_sample(st) || _is_broadcast_sample(st)
         whole = st.args[3]
         rhs = _shared_vector_constructor(whole; broadcast = _is_broadcast_sample(st))
         return Expr(:call, st.args[1], st.args[2],
-            _cell_distribution_call(rhs, "cell $(st.args[2])";
-                one = _is_sample(st), whole))
+            _cell_distribution_call(rhs, "$(at)cell $(st.args[2])";
+                one = _is_sample(st), whole, numbers))
     end
     st.head in (:quote, :inert) && return st
-    return Expr(st.head, map(_check_cell_distributions, st.args)...)
+    return Expr(st.head, map(a -> _check_cell_distributions(a; at), st.args)...)
+end
+
+# An authored `@plate` at `line`: check each cell statement's constructor.
+function _check_cell_plate(plate::Expr, scalars::Set{Symbol}, data::Set{Symbol}, line::Int)
+    at = line > 0 ? "`@plate` (line $line) " : ""
+    loop = plate.args[end]
+    Meta.isexpr(loop, :for, 2) && Meta.isexpr(loop.args[1], :(=), 2) &&
+        loop.args[1].args[1] isa Symbol || return _check_cell_distributions(plate; at)
+    body = loop.args[2]
+    numbers = _cell_numbers(loop.args[1].args[1], body, scalars, data)
+    check(st) = _check_cell_distributions(st, numbers; at)
+    body = Meta.isexpr(body, :block) ? Expr(:block, map(check, body.args)...) : check(body)
+    return Expr(plate.head, plate.args[1:end-1]..., Expr(:for, loop.args[1], body))
 end
 
 # Model-level `x ~ D(…)` with a scalar prior: a number wherever it is read.
