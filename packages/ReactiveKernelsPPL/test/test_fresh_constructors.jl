@@ -340,7 +340,13 @@ end
     @test haskey(literal_cache.entry, :definition)
     normalizer = PPL._ppl_log_tail_difference
     old = normalizer.ports[:mass]
-    p = plan(first(designs))
+    central = plan(first(designs))
+    central_before = Base.invokelatest(
+        prepare_query(build_kernel(central; cache), central, :sampler), [0.4])
+    # Central Normal intervals use their direct mass calculation. Mutate the
+    # log-tail helper where that branch actually runs, and retain the central
+    # case to check that its inactive helper does not change the result.
+    p = plan(merge(first(designs), (; lower=9.0, upper=10.0)))
     before = Base.invokelatest(prepare_query(build_kernel(p; cache), p, :sampler), [0.4])
     try
         normalizer.ports[:mass] = normalizer.ports[:a]
@@ -349,6 +355,8 @@ end
         actual = Base.invokelatest(prepare_query(edited, p, :sampler), [0.4])
         @test actual ≈ Base.invokelatest(prepare_query(build_kernel(p), p, :sampler), [0.4])
         @test actual != before
+        @test Base.invokelatest(
+            prepare_query(build_kernel(central; cache), central, :sampler), [0.4]) ≈ central_before
     finally
         normalizer.ports[:mass] = old
     end
