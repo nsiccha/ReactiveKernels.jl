@@ -692,6 +692,8 @@ function _cpp_call(ctx, f, args)
         _cpp_authored_check(ctx, f, args)
         return _CppValue("", Nothing)
     end
+    library = _cpp_library_call(ctx, f, args)
+    library === nothing || return library
     if f in (+, -, *, /, <, <=, >, >=, ==, !=, &, |, xor)
         values = _cpp_value.(Ref(ctx), args)
         op = f === xor ? "^" : string(nameof(f))
@@ -1483,6 +1485,7 @@ include("cpp_abi.jl")
 include("cpp_math.jl")
 include("cpp_ode.jl")
 include("cpp_rules.jl")
+include("cpp_calls.jl")
 cpp_source(p::Plan; types = nothing, name = :kernel, runtime = :exceptions) =
     _translate_in_latest_world(() -> _cpp_source(p, types, name, runtime), String)
 function _cpp_source(p::Plan, types, name, runtime)
