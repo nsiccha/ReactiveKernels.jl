@@ -16,6 +16,21 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.523
+
+`cpp_source` translates `LinearAlgebra.dot` of real vectors, a matrix times a
+vector, `transpose(p) * m` and `p' * m` of a real vector (read through `vec`),
+integer `<<`, `>>` and `div`, `isodd`, `iseven`, scalar `oftype`, and
+`LogExpFunctions.log1pexp` and `logaddexp`, each with Julia's semantics, in
+both runtimes where their types are supported (matrix inputs need
+`runtime=:portable`). Previously each raised `CppEmissionError`, except
+`m * p`, which emitted C++ that did not compile. So did vector sums,
+differences, negation and scaling by a number: these now emit loops with a
+length check (status 1). Other arithmetic with an array operand, such as a
+matrix product, raises `CppEmissionError` instead. `logaddexp` follows
+LogExpFunctions' dogfood branch, whose derivative at a finite tie is
+(1/2, 1/2).
+
 ## 0.1.522
 
 Portable `cpp_source` supports concrete numerical tuple and named-tuple inputs

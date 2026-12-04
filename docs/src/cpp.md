@@ -132,6 +132,8 @@ own lazy choice between `log1p(-exp(x))` below `x = log(1/2)` and
 `x = 0` and far below it. Differentiating the emitted code differentiates only
 the selected form.
 
+[C++ translations](cpp-translations.md) covers `logaddexp`, `dot` and integer calls.
+
 Scalar `ifelse` evaluates its condition and both value operands in source order
 before selecting a result. Its value operands must have the same supported
 scalar numerical type. Unlike a lazy `if`, an invalid unused operand still
