@@ -16,6 +16,21 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.1.337
+
+The trials of an observed `Binomial`, `BetaBinomial2` or
+`ZeroInflatedBinomial` array, or of `Binomial` mixture components, may be
+integer model state: a latent count shared by every observation
+(`detections .~ Binomial.(N, p)` with `N ~ Poisson(lam)`, the repeated
+detections of an N-mixture model), one count per observation from a
+declared array or a `@plate` cell, or a definition reading integer state
+and data. The value travels with the integer state of each evaluation,
+natively, in prepared samplers and in emitted JAX; an observed count above
+its trials has density `-Inf`, as in `Distributions`.
+`LikelihoodSpec.trials` may hold the new `TrialsValue`. Trials computed
+from a real-valued parameter are refused, and `Multinomial` trials remain
+data, because each row's counts must sum to them.
+
 ## 0.1.336
 
 `Poisson` and `NegativeBinomial` declarations are integer parameters: an

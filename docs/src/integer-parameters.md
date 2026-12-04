@@ -59,8 +59,24 @@ abundance_density = prepare_query(abundance_built, abundance_plan, :sampler)
    N3 = abundance_density(abundance_u, (; N = 3)))
 ```
 
-An observed array's `Binomial` trials still come from data:
-`detections .~ Binomial.(N, p)` cannot read a latent `N` yet.
+The trials of an observed array read it too: one count shared by repeated
+visits, or one per row from a declared array or `@plate` cell.
+
+```@example integer
+visits = @rkppl begin
+    lam ~ Gamma(2, 2)
+    p ~ Beta(2, 2)
+    N ~ Poisson(lam)
+    detections .~ Binomial.(N, p)
+end
+visits_plan = visits() | (; detections = [3, 5, 4])
+visits_density = prepare_query(build_kernel(visits_plan), visits_plan, :sampler)
+(; N8 = visits_density(abundance_u, (; N = 8)),
+   N4 = visits_density(abundance_u, (; N = 4)))
+```
+
+A count below a detection gives `-Inf`. Trials reading a real-valued
+parameter are refused; `Multinomial` trials stay data.
 
 `marginalize` and `prepare_gibbs` enumerate an integer's values, which a count
 does not bound, so both refuse a count by name. `restricted(Poisson(lam), 0, K)`
