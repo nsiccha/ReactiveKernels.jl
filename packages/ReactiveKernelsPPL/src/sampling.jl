@@ -700,10 +700,14 @@ function _external_observation_names(p)
     return sort!(collect(names))
 end
 
-function _external_density_statements(p; observation = p.name)
+function _external_density_statements(p; observation = p.name, present = nothing)
     node = Symbol(:_ppl_prior_, p.name)
     density = GlobalRef(@__MODULE__, :sampling_logdensity)
     graph_density = _external_graph_density(p.args)
+    # Only an entry-wise observation has presence; binding refuses missing
+    # entries of every other one.
+    present === nothing || p.args.broadcast || throw(ContractValidationError(
+        "[generator] observation $(p.name) scores its array whole and has no presence lanes"))
     if !p.args.broadcast
         if graph_density !== nothing
             statements = _external_graph_density_call(graph_density,
@@ -738,20 +742,28 @@ function _external_density_statements(p; observation = p.name)
         end
     end
     keywords = _external_cell_keywords!(inputs, p.args)
-    if graph_density !== nothing
-        cell = _external_graph_density_call(graph_density,
+    cell = if graph_density !== nothing
+        _external_graph_density_call(graph_density,
             Any[_dovar(1), args[graph_density.first_argument:end]...], keywords)
-        return vcat(pre, _plate_sum_stmts(Symbol(:_ppl_pw_prior_, p.name), node, inputs, cell))
-    end
-    rhs = if _external_call(p.args)
-        _external_endpoint_call(_external_constructor(p.args), args,
-            keywords)
-    elseif p.args.rhs isa GlobalRef
-        p.args.rhs
     else
-        push!(inputs, Expr(:call, GlobalRef(@__MODULE__, :_sampling_rhs_broadcast), p.args.rhs))
-        _dovar(length(inputs))
+        rhs = if _external_call(p.args)
+            _external_endpoint_call(_external_constructor(p.args), args,
+                keywords)
+        elseif p.args.rhs isa GlobalRef
+            p.args.rhs
+        else
+            push!(inputs, Expr(:call, GlobalRef(@__MODULE__, :_sampling_rhs_broadcast), p.args.rhs))
+            _dovar(length(inputs))
+        end
+        Expr(:call, density, rhs, _dovar(1))
     end
-    cell = Expr(:call, density, rhs, _dovar(1))
+    if present !== nothing
+        # A missing entry contributes nothing, and its law is never evaluated:
+        # RK's plate branch lowering runs the density only on present lanes,
+        # exactly as for a response (`_mask_response_stmts`).
+        push!(inputs, present)
+        cell = Expr(:if, _dovar(length(inputs)),
+            cell isa Expr ? cell : Expr(:block, cell...), 0.0)
+    end
     return vcat(pre, _plate_sum_stmts(Symbol(:_ppl_pw_prior_, p.name), node, inputs, cell))
 end

@@ -2249,7 +2249,17 @@ function _likelihood_statements(plan::StructuralPlan, layout; gathers,
         selected = observation === p.name ? p.name :
             Symbol(:_ppl_external_observed_, p.name)
         selection = observation === p.name ? Expr[] : Expr[:($selected = $observation)]
-        ps = _external_density_statements(p; observation=selected)
+        # Presence is bound data beside the owned observation
+        # (`_prepare_missing_external_observation!`), selected as it is.
+        present = _observed_mask_name(p.name)
+        if !haskey(plan.columns, present)
+            present = nothing
+        elseif observation !== p.name
+            mask = present
+            present = Symbol(:_ppl_external_present_, p.name)
+            push!(selection, :($present = $(Expr(:ref, mask, observation.args[2:end]...))))
+        end
+        ps = _external_density_statements(p; observation=selected, present)
         # Select the authored observation axis before entering a grouped
         # cell. Its inner observations must not reuse those outer indices.
         append!(stmts, selection)

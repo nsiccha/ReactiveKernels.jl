@@ -400,6 +400,7 @@ function condition(plan::StructuralPlan; kwargs...)
     # responses left unchanged keep their original absence pattern.
     responses = Set(r.response for r in plan.responses)
     union!(responses, (s.array for s in _observed_selections(plan, plan.columns)))
+    union!(responses, (p.name for p in plan.external_observations))
     for name in responses
         maskname = _observed_mask_name(name)
         haskey(plan.columns, maskname) || continue

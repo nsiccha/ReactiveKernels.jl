@@ -525,10 +525,28 @@ end
     end
 end
 
+# Classes under a `Categorical` of given probabilities, shared and per column.
+# WrenDists has no `Dirichlet`, so no sampled simplex translates.
+@wren function present_classes(p, P, y, w)
+    a ~ WD.Normal()
+    for i in eachindex(y)
+        if !ismissing(y[i])
+            @observe y[i] ~ WD.Categorical(p)
+        end
+    end
+    for i in eachindex(w)
+        if !ismissing(w[i])
+            @observe w[i] ~ WD.Categorical(P[:, i])
+        end
+    end
+end
+
 # A plan, a binding, or a model whose conditioned values bind it.
 bound(plan::ReactiveKernelsPPL.StructuralPlan) = plan
 bound(model::ReactiveKernelsPPL.RKPPLModel) = bound(model())
 bound(binding) = bind_data(binding)
+# The standard normal log density, an independent reference.
+logpdf_normal(x) = -(x^2 + log(2pi)) / 2
 
 @testset "observations with missing entries" begin
     x = [0.2, -0.4, 1.1, 0.5]
@@ -601,6 +619,65 @@ bound(binding) = bind_data(binding)
         reference = rkppl_logjoint(bound(plan), point)
         @test isfinite(reference)
         @test agrees(wren_logjoint(to_wren(plan), point), reference)
+    end
+    # Classes under a `Categorical` of given probabilities skip their missing
+    # entries in both languages.
+    p = [0.2, 0.3, 0.5]
+    P = [0.1 0.6 0.3 0.25; 0.7 0.2 0.3 0.25; 0.2 0.2 0.4 0.5]
+    for (y, w) in ((Union{Missing,Int}[1, missing, 3, missing], Union{Missing,Int}[missing, 2, 3, missing]),
+            ([1, 2, 3, 2], [3, 1, 2, 1]),
+            (Union{Missing,Int}[1, 2, 3, 2], Union{Missing,Int}[3, 1, 2, 1]),
+            (Union{Missing,Int}[missing, missing], fill(missing, 4)))
+        model = present_classes(p, P, y, w)
+        @test clean(rkppl_source(model)) == clean(quote
+            a ~ Normal(0.0, 1.0)
+            y .~ Categorical(p)
+            @plate for i in eachindex(w)
+                w[i] ~ Categorical(P[:, i])
+            end
+        end)
+        reference = wren_logjoint(model, (; a = 0.3))
+        @test agrees(reference, logpdf_normal(0.3) +
+            sum((log(p[y[i]]) for i in eachindex(y) if !ismissing(y[i])); init = 0.0) +
+            sum((log(P[w[i], i]) for i in eachindex(w) if !ismissing(w[i])); init = 0.0))
+        plan = from_wren(model)
+        @test agrees(rkppl_logjoint(plan, (; a = 0.3)), reference)
+        @test agrees(wren_logjoint(to_wren(plan), (; a = 0.3)), reference)
+    end
+    classes = @rkppl begin
+        a ~ Normal(0, 1)
+        y .~ Categorical(p)
+    end
+    looped_classes = @rkppl begin
+        a ~ Normal(0, 1)
+        @plate for i in eachindex(y)
+            y[i] ~ Categorical(P[:, i])
+        end
+    end
+    y = Union{Missing,Int}[1, missing, 3, missing]
+    @test clean(wren_source(classes(; p) | (; y); name = :classes)) == clean(:(@wren function classes(y, p)
+        a ~ WrenDists.Normal(0, 1)
+        for i in eachindex(y)
+            if !(ismissing(y[i]))
+                @observe y[i] ~ WrenDists.Categorical(p)
+            end
+        end
+        return nothing
+    end))
+    @test clean(wren_source(looped_classes(; P) | (; y); name = :looped_classes)) ==
+        clean(:(@wren function looped_classes(y, P)
+            a ~ WrenDists.Normal(0, 1)
+            for i in eachindex(y)
+                if !(ismissing(y[i]))
+                    @observe y[i] ~ WrenDists.Categorical(P[:, i])
+                end
+            end
+            return nothing
+        end))
+    for plan in (classes(; p) | (; y), looped_classes(; P) | (; y), condition(classes; p, y))
+        reference = rkppl_logjoint(bound(plan), (; a = 0.3))
+        @test isfinite(reference)
+        @test agrees(wren_logjoint(to_wren(plan), (; a = 0.3)), reference)
     end
 end
 

@@ -26,7 +26,7 @@ density = prepare_query(built, bound, :sampler)
 density(u)
 ```
 
-Bind inputs with `model(; inputs...)` and observe variables with `| (; observations...)`, retaining their densities. Responses admitting `missing` use a presence mask: one program handles every absence pattern and skips absent likelihood entries. A model-call keyword naming a declared variable instead pins it, removing its declaration and density.
+Bind inputs with `model(; inputs...)` and observe variables with `| (; observations...)`, retaining their densities. Responses and other entry-by-entry `.~` observations admitting `missing` use a presence mask: one program handles every absence pattern and skips absent likelihood entries. A model-call keyword naming a declared variable instead pins it, removing its declaration and density.
 
 ```@example ppl
 builds = KernelBuildCache()
