@@ -134,7 +134,7 @@ This example avoids that ambiguity by evaluating a single supplied parameter poi
 The seed and supplied parameters appear above. Run these shell commands from the repository root.
 
 ```sh
-julia --project=docs docs/instantiate.jl
+julia --project=docs -e 'using Pkg; Pkg.instantiate()'
 julia --project=docs docs/make.jl
 ```
 

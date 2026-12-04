@@ -38,7 +38,8 @@ by other packages is linked from the relevant example.
 
 ## Build
 
-Run `julia --project=docs docs/instantiate.jl`, then
+Run `julia --project=docs -e 'using Pkg; Pkg.instantiate()'` to install the
+dependencies recorded in the committed `docs/Manifest.toml`, then
 `julia --project=docs docs/make.jl`. The build executes every runnable example, checks exported
 docstrings, runs the documentation lint, and fails on warnings. It writes
 figures, generated views and execution receipts into the build directory.
