@@ -81,8 +81,12 @@ preserve their own array ownership; borrowed input fields remain read-only,
 and `copy` creates writable call-owned storage. Nested arrays and arrays of
 tuples still require additional object-lifetime lowering.
 
-Ordinary reverse through the emitted record call currently encounters an
-Enzyme type-analysis failure in its output-overlap checks. Native Julia
-reverse and ordinary C primal execution are validated separately; compiled
-aggregate derivatives are not yet supported by the tested Enzyme build.
+Ordinary Enzyme reverse through the emitted record call, including its
+output-overlap checks, needs native Enzyme `2d4e6132` or later. Earlier builds
+stop in type analysis with `Illegal updateAnalysis` at the output record's
+`ptrtoint`. With native dogfood `8778f07b` for LLVM 21, the maintained
+exporter's ordinary reverse matches native Julia reverse for empty, singleton
+and longer inputs on both branches
+(`benchmark/cpp_export/aggregate_acceptance.md`). Keep the generated guards:
+the derivative needs no activity annotations, runtime activity or custom rule.
 

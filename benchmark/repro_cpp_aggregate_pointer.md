@@ -28,7 +28,12 @@ clang++-21 derivative.ll -o derivative
 
 The last two commands were not reached with the failing build. The plugin's
 SHA256 was `c74083082029bfcf7c1d81f5af387b444e2d08fe24b9a50a4cdf8dede9911687`.
-Native Julia ordinary reverse passed the aggregate acceptance harness's seven
-cases; the ordinary C primal passed its ABI assertions. Compiled aggregate
-reverse remains unvalidated until this backend failure is repaired. Keep the
-address guards and ordinary differentiation request intact.
+
+Native Enzyme `2d4e6132` repairs this (enzyme-use, "C and C++ static Reverse:
+`Illegal updateAnalysis` at an output-address check"). On 2026-12-04 the same
+commands with a Release LLVM 21 plugin built from native dogfood
+`8778f07bdf3e94f47ef167362e21b0902c23b0fd`, which contains it (SHA256
+`84f793c1ebbeee2b82de01610f0714b5ab370cb7a81a0bcaf669b9fb194c0409`), compiled,
+ran and passed both assertions: loss 6 and derivative 5 at 2. The full
+aggregate harness then passed too ([aggregate_acceptance.md](cpp_export/aggregate_acceptance.md)).
+Keep the address guards and ordinary differentiation request intact.

@@ -26,6 +26,8 @@ Aggregate output publication validates every destination and stages array values
 before writing, permitting input-buffer reuse and preserving all outputs on failure.
 Tuple fields retain array ownership independently. Matrix allocation, copy and
 indexed writes share storage support with the ODE emitter and keep dimensions at runtime.
+Ordinary Enzyme reverse through a record call, guards included, needs native
+Enzyme `2d4e6132` or later; earlier builds stop with `Illegal updateAnalysis`.
 
 ## 0.1.521
 

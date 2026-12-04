@@ -160,8 +160,10 @@ acceptance harness, not a downstream algorithm or performance benchmark.
 
 For an independent primal check, append `--primal-only`. It still runs the
 maintained exporter and all C ABI assertions, but makes no derivative claim.
-The default requires both ordinary reverse routes. With native libEnzyme
-`fb66e8f3` built for LLVM 21, the aggregate reverse check currently fails in
-type analysis at the output-record `ptrtoint`; native Julia reverse and C
-primal acceptance pass. The isolated backend-only regression and exact replay
-commands are in [repro_cpp_aggregate_pointer.md](../repro_cpp_aggregate_pointer.md).
+The default requires both ordinary reverse routes and needs an Enzyme plugin
+built from native `2d4e6132` or later. With `fb66e8f3`, the aggregate reverse
+check stopped in type analysis at the output-record `ptrtoint`; the isolated
+backend-only regression and exact replay commands are in
+[repro_cpp_aggregate_pointer.md](../repro_cpp_aggregate_pointer.md). The
+passing run with native `8778f07b` is recorded in
+[aggregate_acceptance.md](aggregate_acceptance.md).
