@@ -103,10 +103,11 @@ The function's arguments are the inputs the program reads, in the order its stat
 | `x ~ independent(D.(a, b))` | `x[axes(a, 1)] .~ D.(a, b)`, a vector among `a`, `b` |
 | `x ~ iid(D(a, b), n)` | `x[1:n] .~ D(a, b)` |
 | `N, D = size(X)` | `(N, D) = size(X)` |
+| `for i in R; if !ismissing(y[i]); @observe y[i] ~ D(…); end; end` | `y .~ D.(…)` or the `@plate` loop, observed with its missing entries |
 
 An undotted constructor denotes one distribution. Constructors such as `Normal(m, s)` take number arguments in both languages. `@iid x ~ D(a, b) size=n` and `x[1:n] .~ D(a, b)` put every element under one distribution. A dotted constructor `D.(a, b)` builds one distribution per element from its arguments, and `from_wren` writes it wherever an argument is read per element. `to_wren` refuses an undotted scalar distribution constructor whose argument is not known to be a number, including inside a dotted `truncated` or `restricted` wrapper. From RKPPL 0.1.291, observed shared draws also retain the undotted constructor: `@observe @iid y ~ D(a, b)` becomes `y .~ D(a, b)`. `Categorical(p)` takes the whole vector `p` and stays undotted, shared or per column (`Categorical(P[:, i])` in a loop).
 
-A Distributions.jl constructor in a Wren model keeps its name where `@rkppl` spells a distribution of its own by it. The WrenDists constructors `Normal`, `LogNormal`, `Cauchy`, `Laplace`, `Logistic`, `Exponential`, `Gamma`, `InverseGamma`, `Weibull`, `Beta`, `Uniform`, `Flat`, `Bernoulli`, `BernoulliLogit`, `Binomial`, `BinomialLogit`, `Categorical`, `NegativeBinomial`, `Poisson` and `PoissonLog` keep their names and arguments, with Wren's default arguments written out. `TDist(ν, μ, σ)` is `StudentT(ν, μ, σ)`. `HalfNormal(0, σ)` and `HalfCauchy(0, σ)` are `HalfNormal(σ)` and `HalfCauchy(σ)`; a half distribution with another location, and `HalfTDist`, is `truncated(D(…), 0, Inf)`. `PositiveFlat()` is `restricted(Flat(), 0, Inf)` and `TruncatedFlat(lo, hi)` is `restricted(Flat(), lo, hi)`. Towards Wren, a rate or probability written under a link (`Poisson.(exp.(eta))`, `Bernoulli.(logistic.(eta))`, `Binomial.(n, logistic.(eta))`) selects the WrenDists distribution on that scale.
+A Distributions.jl constructor in a Wren model keeps its name where `@rkppl` spells a distribution of its own by it. The WrenDists constructors `Normal`, `LogNormal`, `Cauchy`, `Laplace`, `Logistic`, `Exponential`, `Gamma`, `InverseGamma`, `Weibull`, `Beta`, `Uniform`, `Flat`, `Bernoulli`, `BernoulliLogit`, `Binomial`, `BinomialLogit`, `Categorical`, `NegativeBinomial`, `Poisson` and `PoissonLog` keep their names and arguments, with Wren's default arguments written out. `TDist(ν, μ, σ)` is `StudentT(ν, μ, σ)`. `HalfNormal(0, σ)` and `HalfCauchy(0, σ)` are `HalfNormal(σ)` and `HalfCauchy(σ)`; a half distribution with another location, and `HalfTDist`, is `truncated(D(…), 0, Inf)`. `PositiveFlat()` is `restricted(Flat(), 0, Inf)` and `TruncatedFlat(lo, hi)` is `restricted(Flat(), lo, hi)`. `Geometric(p)` (WrenDists 0.1.5) counts the failures before the first success, `NegativeBinomial(1, p)`. Towards Wren, a rate or probability written under a link (`Poisson.(exp.(eta))`, `Bernoulli.(logistic.(eta))`, `Binomial.(n, logistic.(eta))`) selects the WrenDists distribution on that scale.
 
 ## What is refused
 
@@ -114,13 +115,59 @@ A statement without a counterpart throws a `TranslationError` that names it. Not
 
 Additive likelihood terms currently translate from Wren at the top level. A term inside a loop is refused, as is translating a `LogDensity` statement back to Wren.
 
-- From Wren: `if` and `while`, a return value other than `nothing`, submodels, distributions of arrays, a second density on a parameter whose prior is not flat, a loop inside a loop, and a parameter array that takes its size from its own argument.
+- From Wren: `if` and `while`, except the `if !ismissing(y[i])` around an observation in a loop, a return value other than `nothing`, submodels, distributions of arrays, a second density on a parameter whose prior is not flat, a loop inside a loop, and a parameter array that takes its size from its own argument.
 - To Wren: `@scan`, submodel calls, joint draws (`b[1:K] ~ MvNormal(…)`, slices), arrays indexed by labels (`c[levels(g)]`), a latent sampled in a `@plate`, truncations other than at zero from below, an undotted constructor with an argument that is not a number, and models with marginalized arrays or scoped rewrites.
-- Both ways: an unobserved integer under a distribution other than `Bernoulli`, `Binomial` and `Categorical`, which an `@rkppl` program does not hold as integer state, and an observed array with `missing` entries, which an `@rkppl` program skips and a Wren model does not.
-
-An unobserved `Bernoulli`, `Binomial` or `Categorical` variable is latent integer state in both languages and translates as written. `BernoulliLogit(l)` and `BinomialLogit(n, l)` are declared on the probability scale, `Bernoulli(logistic(l))` and `Binomial(n, logistic(l))`. Evaluate such a plan with the integer values beside the real coordinates, as in [Finite integer parameters](integer-parameters.md).
+- From Wren, an observed array with `missing` entries outside `if !ismissing(y[i])`: Wren evaluates a density at every entry it observes, and that of `missing` is not defined.
+- To Wren, the missing entries of an observed array whose arguments are not read entry by entry, such as a matrix under matrix arguments: Wren skips an entry only in a loop over the array.
 
 Wren's `@batch` takes sampling statements only, so a `@plate` whose cells bind locals becomes a plain `for` loop.
+
+## Integers
+
+An unobserved integer, under `Bernoulli`, `Binomial`, `Categorical`, `Poisson` or `NegativeBinomial`, is latent integer state in both languages and translates as written. `BernoulliLogit(l)`, `BinomialLogit(n, l)` and `PoissonLog(l)` are declared on the probability or rate scale, `Bernoulli(logistic(l))`, `Binomial(n, logistic(l))` and `Poisson(exp(l))`. Evaluate such a plan with the integer values beside the real coordinates, as in [Integer parameters](integer-parameters.md). Both languages then state the same joint density at the same values. What an inference algorithm does with the integers is separate: an `@rkppl` program can sum a finite one out or update it by exact Gibbs draws, and a count, whose values have no upper bound, by neither unless it is `restricted` to a finite interval.
+
+```@example wren
+@wren function counts(x)
+    lam ~ WrenDists.Gamma(2.0, 1.0)
+    @iid c ~ WrenDists.Poisson(lam) size=length(x)
+    for i in eachindex(x)
+        @observe x[i] ~ WrenDists.Normal(c[i], 1.0)
+    end
+end
+
+counts_model = counts([0.8, 2.3, 1.1])
+counts_plan = from_wren(counts_model)
+counts_built = build_kernel(counts_plan)
+counts_point = (; lam = 1.7, c = [1, 2, 1])
+counts_u = unconstrain(counts_built.layout, counts_point)
+counts_density = prepare_query(counts_built, counts_plan, :sampler)
+(rkppl_source(counts_model),
+ counts_density(counts_u, (; c = counts_point.c)) -
+     logjac(counts_built.layout, counts_u, (; c = counts_point.c)),
+ WrenCore.logjoint(counts_model, WrenCore.VarNamedTuple(; counts_point...)))
+```
+
+## Missing entries
+
+An `@rkppl` response, an array observed under a univariate law, skips the missing entries of an array that holds `missing`. A Wren model states the same by observing each entry under `if !ismissing(y[i])`, and the two translate into each other. Labels observed under a `Categorical` of given probabilities are not yet skipped by an `@rkppl` program. Towards Wren, every observation of an array whose type admits `missing` is written that way, in a plain loop, because Wren's `@batch` takes sampling statements only.
+
+```@example wren
+@wren function present(x, y)
+    a ~ WrenDists.Normal()
+    for i in eachindex(y)
+        if !ismissing(y[i])
+            @observe y[i] ~ WrenDists.Normal(a + x[i], 1.0)
+        end
+    end
+end
+
+present_model = present([0.2, -0.4, 1.1], [0.1, missing, 1.5])
+rkppl_source(present_model)
+```
+
+```@example wren
+wren_source(from_wren(present_model); name = :present)
+```
 
 ```@docs
 ReactiveKernelsPPL.from_wren
