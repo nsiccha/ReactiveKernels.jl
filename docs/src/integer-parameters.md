@@ -1,10 +1,11 @@
-# Finite integer parameters
+# Integer parameters
 
-`Binomial`, `Bernoulli`, `Categorical` and `DiscreteUniform` declarations have
-integer state. Their named values travel beside the real vector `u`; they
-occupy no real coordinates and have no transformation Jacobian.
-Binomial trials, DiscreteUniform endpoints and restriction bounds read data.
-Categorical probabilities may read a sampled simplex.
+`Binomial`, `Bernoulli`, `Categorical`, `DiscreteUniform`, `Poisson` and
+`NegativeBinomial` declarations have integer state. Their named values travel
+beside the real vector `u`; they occupy no real coordinates and have no
+transformation Jacobian. Binomial trials, DiscreteUniform endpoints and
+restriction bounds read data. Categorical probabilities may read a sampled
+simplex, and the rate of a count any value of the program.
 
 ```@example integer
 using ReactiveKernelsPPL, Distributions, Random
@@ -40,6 +41,39 @@ change the row selections and coordinate footprints those queries cache.
 Nested submodels use nested names in the state, as in constrained draws.
 Normalized `truncated` integer laws are not implemented yet; `restricted`
 keeps the base mass on its declared integer interval.
+
+## Counts of unbounded support
+
+A `Poisson` or `NegativeBinomial` count has integer state like the finite
+laws, so every query that takes integer values evaluates it: densities and
+derivatives with respect to `u`, and constrained draws. A latent count can be
+the trial count of an observation, as in an abundance model at one site:
+
+```@example integer
+abundance = @rkppl begin
+    lam ~ Gamma(2, 2)
+    p ~ Beta(2, 2)
+    N ~ Poisson(lam)
+    detected ~ Binomial(N, p)
+end
+abundance_plan = abundance() | (; detected = 4)
+abundance_built = build_kernel(abundance_plan)
+abundance_u = unconstrain(abundance_built.layout, (; lam = 6.0, p = 0.55, N = 8))
+abundance_density = prepare_query(abundance_built, abundance_plan, :sampler)
+(; N8 = abundance_density(abundance_u, (; N = 8)),
+   N3 = abundance_density(abundance_u, (; N = 3)))
+```
+
+An observed array takes its `Binomial` trials from data, so repeated
+detections at a site, `detections .~ Binomial.(N, p)`, do not yet read a
+latent `N`.
+
+Summing a count out and drawing it from its exact conditional both enumerate
+its values, which have no upper bound: `marginalize` and `prepare_gibbs`
+refuse a count, naming it. `restricted(Poisson(lam), 0, K)` with data `K`
+keeps the Poisson mass on `0:K`, a finite support both enumerate.
+
+## Exact marginalization
 
 `marginalize(model, :k)` sums out a finite integer declaration exactly.
 The factor catalogue does not yet represent joint prior events after this
@@ -88,6 +122,8 @@ An authored value or `:observations` argument that reads an eliminated integer
 has no single value at the remaining `u`. Query it on the conditional model
 with explicit integer state. Independent named values remain available;
 joint predictive and discrete-latent queries recover their conditional laws.
+
+## Gibbs sampling
 
 For explicit scalar integer parameters, `prepare_gibbs` derives one finite
 conditional per declaration and one continuous conditional over all real
@@ -162,6 +198,8 @@ exact = [pdf(Binomial(4, 0.45), j) *
 exp.(vec(weights) .- maximum(weights)) ./ sum(exp.(vec(weights) .- maximum(weights))) ≈
     exact ./ sum(exact)
 ```
+
+## Integer arrays and mixtures
 
 An integer parameter indexes an array as Julia does, so a mixture assigns one
 component per observation:
@@ -281,9 +319,12 @@ law = MixtureModel(Normal.([-2.0, 2.0], 1.0), [0.5, 0.5])
    draw = discrete_latent_draws(assignments, summed_u, Xoshiro(1)).parameters.z)
 ```
 
-JAX execution is verified for all four families, including ordinary
+## JAX
+
+JAX execution is verified for all four finite families, including ordinary
 gradients, changed data sizes, integer-dependent observation trials, and
-Categorical matrices with empty axes. Pass named integer dictionaries beside
+Categorical matrices with empty axes, and for `Poisson` and `NegativeBinomial`
+counts, scalar and array, with ordinary gradients and changed lengths. Pass named integer dictionaries beside
 `u`. Marginalized models execute in JAX too, one integer or several summed
 jointly: their density, ordinary gradients, recovered integer probabilities
 and pointwise terms, empty observations included. A pointwise field that holds
