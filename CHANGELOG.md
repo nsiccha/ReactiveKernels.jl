@@ -32,6 +32,11 @@ exemplars is checked over their types, the only ones it accepts. Concretely
 typed programs are unchanged; one whose code dispatches at run time now warns
 or refuses as `prepare` already did for its ordinary program.
 
+The check found one such call in ReactiveKernels itself: a nested
+non-allocating plate hashed its cell's buffer shapes with a fold that infers
+`Any` over the cell's differently typed slots, so storing each cell's hash
+dispatched at run time. That fold is now unrolled.
+
 ## 0.1.516
 
 Derivative warnings and refusals (`type_stability` at `:all`, `ad_allocations`)
