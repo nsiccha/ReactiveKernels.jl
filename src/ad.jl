@@ -851,7 +851,15 @@ end
 # Views become owning vectors: the AD side only needs same-shaped reusable
 # storage, not the caller's memory. Every step must execute once during the
 # preparation seeding call.
-function _ad_na_seed_value(slot::Base.RefValue, step::Int, op)
+#
+# This and `_ad_na_concretize_cache` run once per slot while a gradient is
+# prepared, and their results are only as precisely typed as each slot's value.
+# Inferring them for a whole program's slot table followed every slot's copy,
+# a nested plate's cell kernel included, and a plate inside a plate kept
+# `prepare_ad` in type inference for more than twenty minutes. Each slot's copy
+# is still compiled for its own type when it is made.
+Base.@nospecializeinfer function _ad_na_seed_value(@nospecialize(slot::Base.RefValue),
+        step::Int, @nospecialize(op))
     seeded = slot[]
     seeded === nothing && throw(ArgumentError(
         "AD preparation over a non-allocating kernel requires every retained " *
@@ -919,7 +927,8 @@ _ad_na_owned_cell_value(x::LinearAlgebra.LowerTriangular{T,Matrix{T}}) where {T}
     _ad_na_owned_seed(x)
 
 # Re-wrap one seeded primal slot as a concretely-typed AD-owned slot.
-function _ad_na_concretize_cache(slot::Base.RefValue, step::Int, op)
+Base.@nospecializeinfer function _ad_na_concretize_cache(
+        @nospecialize(slot::Base.RefValue), step::Int, @nospecialize(op))
     if slot[] === nothing
         A = _ad_na_cache_array_type(slot)
         A === nothing || return Base.RefValue{A}(_ad_na_empty_array(A))
@@ -928,13 +937,15 @@ function _ad_na_concretize_cache(slot::Base.RefValue, step::Int, op)
     Base.RefValue{typeof(value)}(value)
 end
 
-_ad_na_concretize_cache(::Nothing, step::Int, op) = nothing
+Base.@nospecializeinfer _ad_na_concretize_cache(::Nothing, step::Int,
+    @nospecialize(op)) = nothing
 
 # A lane slot keeps an owned copy of its seeded buffer, typed by it, which the
 # differentiated program only reads (`_lane_acquire(::Base.RefValue{<:Array},
 # ...)`). A lane the exemplar call never filled (an untaken branch) has no
 # buffer to offer: its producer allocates there, as the ordinary program does.
-function _ad_na_concretize_cache(slot::Base.RefValue, step::Int, ::_NonallocLane)
+Base.@nospecializeinfer function _ad_na_concretize_cache(
+        @nospecialize(slot::Base.RefValue), step::Int, ::_NonallocLane)
     seeded = slot[]
     seeded isa Array || return nothing
     Base.RefValue{typeof(seeded)}(copy(seeded))
