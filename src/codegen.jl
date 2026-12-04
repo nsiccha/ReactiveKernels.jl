@@ -10735,6 +10735,19 @@ function _prepare_nonallocating(p::Plan, cache_apply; have_types=nothing,
                            Tuple(p.want), p, rewritten)
 end
 
+# The check `prepare` makes, of a non-allocating kernel: its plan's values and,
+# at `:rk` and `:all`, the code of its step program, which reads values back
+# from its caches' slots, so its types can differ from the ordinary program's
+# (snag default-non-allo-a0c23dd8). A kernel prepared with exemplars accepts
+# exactly their types (`have_types`), so they type the check; without, its
+# declared HAVE types do, as for `prepare`. The public entry points check the
+# kernel they return; a nested plate's cell kernel is checked as a callee of
+# the program that calls it.
+_check_nonallocating(kernel::NonAllocatingKernel, ::Nothing) =
+    _check_uninferred_values(kernel)
+_check_nonallocating(kernel::NonAllocatingKernel, have_types::Tuple) =
+    _check_uninferred_values(kernel, have_types)
+
 # The body a kernel compiles from its step program (`k.ast`): the same statements,
 # reading the two tables, cache tuple and driver from the one reference each call
 # passes (`_NonallocTables`). The body holds code only. RGF caches bodies by
@@ -10984,8 +10997,8 @@ function prepare(g::Graph; have = (), want = (), passes = (), bound = (),
 end
 
 """
-    prepare_nonallocating(p::Plan, exemplars...; passes=(), simplify=nothing) -> NonAllocatingKernel
-    prepare_nonallocating(g::Graph, exemplars...; have, want, passes=(), simplify=nothing) -> NonAllocatingKernel
+    prepare_nonallocating(p::Plan, exemplars...; passes=(), simplify=nothing, type_stability=nothing, type_stability_level=nothing) -> NonAllocatingKernel
+    prepare_nonallocating(g::Graph, exemplars...; have, want, passes=(), simplify=nothing, type_stability=nothing, type_stability_level=nothing) -> NonAllocatingKernel
 
 Optional MutatingFunctions-backed preparation interface. Install and load
 `MutatingFunctions` alongside `ReactiveKernels` to activate the package
@@ -11040,6 +11053,15 @@ its input directly, and a directly called operation's result may alias an
 input. Treat mutable results as borrowed values that may alias inputs or be
 overwritten by the next call; a prepared instance is not reentrant or
 thread-safe.
+
+Preparation checks the non-allocating program as [`prepare`](@ref) checks its
+own, with the same `type_stability` and `type_stability_level` keywords and
+preferences: the types of the program's values and, at `:rk` and `:all`, its
+code. That code reads values back from the kernel's caches, so it is checked
+on its own even where the ordinary program passed. A kernel prepared with
+`exemplars` is checked over their types, the only ones it accepts; without,
+over the declared HAVE types. A `PreparedKernel` argument contributes its plan,
+not its settings: the keywords here, or the enclosing setting, apply.
 """
 function prepare_nonallocating(args...; kwargs...)
     throw(ArgumentError(

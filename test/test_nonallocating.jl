@@ -2,6 +2,7 @@ using ReactiveKernels
 using MutatingFunctions
 using ReactiveKernels: LogExpFunctions
 using LinearAlgebra: I
+using Logging
 using Test
 
 function kernel_allocations(k, x)
@@ -68,6 +69,19 @@ const SPEC = @kernel untyped_logs(x, w) = begin
         y[i] * w - x[i]
     end
     total::Float64 = sum(cells)
+end
+end
+
+# Concretely typed arguments and result, and a call inside dispatched at run
+# time: code only the `:all` audit enters.
+module BoxedHelperFixture
+using ReactiveKernels
+@noinline function boxed_scale(v::Vector{Float64})
+    r = Ref{Any}(v[1])
+    return (r[] * 2.0)::Float64
+end
+const SPEC = @kernel boxed(x::Vector{Float64}) = begin
+    total::Float64 = boxed_scale(x) + sum(x)
 end
 end
 
@@ -607,6 +621,40 @@ end
         buffers = map(c -> c[], untyped)
         @test kernel_allocations(k, x, 0.3) == 0
         @test all(map((c, b) -> c[] === b, untyped, buffers))
+    end
+
+    @testset "preparation checks the non-allocating program's types" begin
+        # The program reads its values back from its caches' slots, so its
+        # types can differ from the ordinary program's. Two untyped slots once
+        # dispatched every HMM emission cell at run time while
+        # `type_stability = :error` passed, because only the ordinary program
+        # was checked (snag default-non-allo-a0c23dd8). Preparation checks the
+        # non-allocating program as `prepare` checks its own
+        # (CONTRIBUTING.md, "Concrete programs").
+        x, s = [0.5 + 0.01i for i in 1:40], [0.7, 2.0]
+        strict = (; type_stability = :error, type_stability_level = :all)
+        # Concrete programs pass at the strictest setting: the `Ref{Any}` slot
+        # of untyped HAVE ports typed by exemplars included.
+        @test_logs min_level = Logging.Warn prepare_nonallocating(
+            ThrowGuardFixture.SPEC, x, s; have = (:x, :s), want = :total, strict...)
+        @test_logs min_level = Logging.Warn prepare_nonallocating(
+            UntypedTracedFixture.SPEC, x, 0.3; have = (:x, :w), want = :total, strict...)
+        # A call dispatched at run time: a warning, and a refusal under
+        # `:error` through every entry point, the sampler's (a prepared
+        # kernel and exemplars) included; `:rk` leaves client code unchecked.
+        spec = BoxedHelperFixture.SPEC
+        @test_logs (:warn, r"boxed_scale.*is not type stable") min_level = Logging.Warn prepare_nonallocating(
+            spec; have = (:x,), want = :total, type_stability = :warn,
+            type_stability_level = :all)
+        @test_throws TypeInstabilityError prepare_nonallocating(
+            spec; have = (:x,), want = :total, strict...)
+        @test_throws TypeInstabilityError prepare_nonallocating(
+            plan(spec; have = (:x,), want = :total); strict...)
+        ordinary = prepare(spec; have = (:x,), want = :total, type_stability_level = :rk)
+        @test_throws TypeInstabilityError prepare_nonallocating(ordinary, x; strict...)
+        k = prepare_nonallocating(spec; have = (:x,), want = :total,
+                                  type_stability = :error, type_stability_level = :rk)
+        @test k(x) == ordinary(x)
     end
 
     @testset "a traced helper's source stands only for its own method" begin

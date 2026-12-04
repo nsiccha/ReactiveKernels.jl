@@ -16,6 +16,27 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.519
+
+`prepare_nonallocating` checks the non-allocating program as `prepare` checks
+its own: the types of its values and, at `type_stability_level = :rk` and
+`:all`, its code. It takes the same `type_stability` and
+`type_stability_level` keywords and preferences, so it warns by default and
+refuses under `type_stability = :error`. RKPPL's default non-allocating
+`prepare_sampler` is checked through it. Before, only the ordinary program was
+checked, although the non-allocating one reads its values back from its
+caches: two untyped cache reads once made every HMM emission cell dispatch at
+run time while `type_stability = "error"` passed (snag
+`default-non-allo-a0c23dd8`, repaired in 0.1.181). A kernel prepared with
+exemplars is checked over their types, the only ones it accepts. Concretely
+typed programs are unchanged; one whose code dispatches at run time now warns
+or refuses as `prepare` already did for its ordinary program.
+
+The check found one such call in ReactiveKernels itself: a nested
+non-allocating plate hashed its cell's buffer shapes with a fold that infers
+`Any` over the cell's differently typed slots, so storing each cell's hash
+dispatched at run time. That fold is now unrolled.
+
 ## 0.1.518
 
 On Julia 1.13, AD preparation keeps its documented behavior when evaluating

@@ -96,6 +96,8 @@ using Main.Tutorials
 Tutorials.generated(run)
 ```
 
+This program reads values back from its buffers, so preparation checks its types on its own, as `prepare` checks the ordinary program: the same `type_stability` and `type_stability_level` keywords and preferences warn about a value or call it cannot infer, or refuse the preparation.
+
 Give each concurrent caller its own `prepare_nonallocating` object when
 consuming borrowed results directly. The prepared AD APIs differentiate those
 kernels with derivative storage they reuse. Plain Enzyme, including
