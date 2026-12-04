@@ -62,6 +62,10 @@ inside the same explicit loop. Preserve the earlier multiplication order.
 Check coordinates, densities and ordinary gradients against the earlier
 program when relying on exact continuation; the scoped-plate regression
 covers scalar and two-margin effects, including strict partition gradients.
+For runtime-sized LKJ factors, buffered native gradients require Enzyme's
+`union_payload_loads` dogfood repair: without it, zero-filling a union-held
+buffer can fail type analysis. This is a backend requirement, independent of
+the scoped overlay.
 
 The slice spelling can take a collection of matrices too:
 `eachrow(c[levels(g), 1:K]) .~ MvNormalCholesky.(Ref(zeros(K)), factors)`.
