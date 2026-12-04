@@ -23,9 +23,12 @@ latents directly where a constructor needs numbers. Since 0.1.291 the cell
 check made each one, for example `mu`, `tau` and `sigma` in
 `theta[i] ~ Normal(mu, tau)` and `y[i] ~ Normal(theta[i], sigma)`, into a
 private column copied and checked in every cell. Their values are numbers by
-construction, so they no longer get the check. Values are unchanged; the
-reverse gradient of that model at 20,000 cells took half the time. Data and
-computed arguments (`x[i]`, `x`, `mu .+ v`) keep their check.
+construction, so they no longer get the check. The same holds for a cell's
+single definitions of such numbers, `q = mu .+ theta[i]` read as `q` and
+`q[i] = mu .+ theta[i]` read as `q[i]` (the form an inlined submodel writes
+its locals in). Values are unchanged; the reverse gradient of that model at
+20,000 cells took half the time. Data and computed arguments (`x[i]`, `x`,
+`mu .+ v`) keep their check.
 
 In a cell or scan state, the refusal for an array argument of a `~`
 constructor now asks for one element (`x[i]`) and names the `@plate` line.

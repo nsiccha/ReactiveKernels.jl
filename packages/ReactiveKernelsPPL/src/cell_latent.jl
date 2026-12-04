@@ -22,14 +22,15 @@ end
 # `_proven_number_result` settles at model level): the model's scalar
 # parameters that the cell does not rebind, the cell's own scalar latents
 # read at its index (`theta[i]` after `theta[i] ~ Normal(m, s)`), cell
-# definitions of these, and elementwise arithmetic over them and literal
-# numbers. Every other argument keeps its check. A checked argument becomes
-# a column of the cell, so leaving a shared scalar unchecked also keeps it
-# one shared read instead of a copy per cell. Only the cell's own statements
+# definitions of these (`q = …` read as `q`, `q[i] = …` read as `q[i]`), and
+# elementwise arithmetic over them and literal numbers. Every other argument
+# keeps its check. A checked argument becomes a column of the cell, so
+# leaving a shared scalar unchecked also keeps it one shared read instead of
+# a copy per cell. Only the cell's own statements
 # use it; nested cells keep every check.
 struct _CellNumbers
     scalars::Set{Symbol}            # model scalar parameters the cell keeps
-    latents::Set{Symbol}            # the cell's scalar latents, read at `ivar`
+    latents::Set{Symbol}            # numbers read at `ivar`: scalar latents, `q[ivar] = …`
     ivar::Symbol
     definitions::Dict{Symbol,Any}   # the cell's single `name = expr` definitions
 end
@@ -54,16 +55,19 @@ function _cell_numbers(ivar::Symbol, body, scalars::Set{Symbol}, data::Set{Symbo
     statements = Meta.isexpr(body, :block) ? body.args : Any[body]
     latents = Set{Symbol}()
     definitions = Dict{Symbol,Any}()
+    indexed = Pair{Symbol,Any}[]    # `name[ivar] = expr`, in statement order
     assigned = Dict{Symbol,Int}()
     for st in statements
         st isa Expr || continue
         if Meta.isexpr(st, :(=), 2)
-            name = st.args[1]
-            name = name isa Symbol ? name :
-                Meta.isexpr(name, :ref) && name.args[1] isa Symbol ? name.args[1] : nothing
+            lhs = st.args[1]
+            name = lhs isa Symbol ? lhs :
+                Meta.isexpr(lhs, :ref) && lhs.args[1] isa Symbol ? lhs.args[1] : nothing
             name === nothing && continue
             assigned[name] = get(assigned, name, 0) + 1
-            st.args[1] isa Symbol && (definitions[name] = st.args[2])
+            lhs isa Symbol && (definitions[name] = st.args[2])
+            Meta.isexpr(lhs, :ref, 2) && lhs.args[2] === ivar &&
+                push!(indexed, name => st.args[2])
         elseif _is_sample(st) && Meta.isexpr(st.args[2], :ref, 2) &&
                 st.args[2].args[1] isa Symbol && st.args[2].args[2] === ivar &&
                 _scalar_sampling_constructor(st.args[3])
@@ -78,7 +82,15 @@ function _cell_numbers(ivar::Symbol, body, scalars::Set{Symbol}, data::Set{Symbo
         delete!(latents, name)
     end
     setdiff!(latents, data)
-    return _CellNumbers(setdiff(scalars, rebound, data), latents, ivar, definitions)
+    numbers = _CellNumbers(setdiff(scalars, rebound, data), latents, ivar, definitions)
+    # A single definition at the cell's index (`q[i] = m .+ b[i]`, as an
+    # inlined submodel writes its locals) reads back as a number at `ivar`
+    # when its value is one. Statement order settles a chain in one pass.
+    for (name, rhs) in indexed
+        assigned[name] == 1 && !(name in data) &&
+            _cell_proven_number(rhs, numbers) && push!(numbers.latents, name)
+    end
+    return numbers
 end
 
 function _cell_proven_number(ex, numbers::_CellNumbers, active = Set{Symbol}())
