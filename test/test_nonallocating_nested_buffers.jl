@@ -192,6 +192,31 @@ end
     @test length(unique(objectid, tables)) == 4
 end
 
+# The reference derivatives are those of sin(u1 x) + cos(u1 u2 x).
+@testset "forward and second derivatives of ragged cells" begin
+    rows = nb_rows([2, 0, 5, 2, 3])
+    u, v = [0.7, -0.3], [0.4, 1.1]
+    forward = AutoEnzyme(; mode=Enzyme.Forward)
+    ordinary = prepare(NestedBufferFixture.buffered; have=(:u, :rows), want=:total)
+    k = prepare_nonallocating(ordinary, u, rows)
+    k(u, rows)
+    k(u, rows)
+    push = prepare_ad_pushforward(k, forward, (v,), u, rows; active=:u)
+    second = prepare_ad_hvp(k, SecondOrder(forward, NB_BACKEND), (v,), u, rows; active=:u)
+    for point in (u, u .+ 0.2, u)
+        hessian = zeros(2, 2)
+        for row in rows, x in row
+            s, c = sincos(point[1] * point[2] * x)
+            hessian[1, 1] -= x^2 * sin(point[1] * x) + (point[2] * x)^2 * c
+            hessian[2, 2] -= (point[1] * x)^2 * c
+            hessian[1, 2] -= x * s + point[1] * point[2] * x^2 * c
+        end
+        hessian[2, 1] = hessian[1, 2]
+        @test only(ad_pushforward(push, (v,), point, rows)) ≈ sum(nb_reference(point, rows)[2] .* v)
+        @test only(ad_hvp(second, (v,), point, rows)) ≈ hessian * v
+    end
+end
+
 @testset "cell counts and shapes stay runtime data" begin
     u = [0.7, -0.3]
     rows = nb_rows([2, 3])
