@@ -132,6 +132,32 @@ own lazy choice between `log1p(-exp(x))` below `x = log(1/2)` and
 `x = 0` and far below it. Differentiating the emitted code differentiates only
 the selected form.
 
+`LogExpFunctions.log1pexp` and `logaddexp` of floats emit the library's
+piecewise forms with its thresholds, again as lazy choices. `logaddexp`
+follows the library's maintained `dogfood` branch: a finite tie keeps the
+difference of its operands, so differentiating the emitted code gives
+(1/2, 1/2) there. Registered LogExpFunctions releases through 1.0.6 compute the
+same values but give (1, 0) at a tie natively.
+
+`LinearAlgebra.dot` of two real vectors, a matrix times a vector, and
+`transpose(p) * m` or `p' * m` of a real vector `p` (read through `vec`; times
+a vector it is a dot product) emit runtime loops. They accumulate in index
+order from zero, as LinearAlgebra's generic methods do; native Julia calls
+BLAS, so values agree to rounding. Base arithmetic with vector operands
+follows Julia too: negation, scaling by a number (`a * x`, `x * a`, `x / a`),
+and sums and differences of vectors. Mismatched lengths are a
+`DimensionMismatch`. Other arithmetic with an array operand, such as a matrix
+product or a transposed matrix, raises `CppEmissionError`; write elementwise
+work with dotted operators. Matrix inputs need the portable runtime.
+
+Integer `<<` and `>>` of `Int64` or `Int32` keep Julia's semantics: a count
+at or beyond the width shifts every bit out (`<<` gives zero, `>>` the sign),
+and a negative count shifts the other way. Integer `div` truncates toward
+zero; a zero divisor or the minimum divided by `-1` is Julia's `DivideError`,
+a math domain error. `isodd` and `iseven` take integer or Boolean operands.
+`oftype(x, y)` converts `y` to the type of the scalar `x` with `convert`'s
+checked integer conversion; like `zero(x)`, it reads only the type of `x`.
+
 Scalar `ifelse` evaluates its condition and both value operands in source order
 before selecting a result. Its value operands must have the same supported
 scalar numerical type. Unlike a lazy `if`, an invalid unused operand still
