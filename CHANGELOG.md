@@ -16,6 +16,15 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.531
+
+`rk_affine_logistic(lo, hi, u)` takes bounds of any real type, integers
+included, with the same `Float64` value and partials as the equal `Float64`
+bounds. Since 0.1.442 its declared argument check refused an integer bound
+(`MethodError` for `_AuthoredInputCheck{Float64, :lo}`), which broke
+ReactiveKernelsPPL's interval transform for integer data bounds such as
+`truncated(Normal(a, s), lo, hi)` with `lo = 0`.
+
 ## 0.1.530
 
 A plate whose cells return arrays prepares type stable when its cell program

@@ -336,6 +336,14 @@ const _DRG = DerivativeRuleTestGraphs
         ((hi - lo) * s * (1 - s))
     @test isfinite(got)
     @test got ≈ expected rtol = 1e-10
+
+    # Integer bounds, as an integer data bound of `truncated(D, lo, hi)` is:
+    # the same Float64 value and partials as the equal Float64 bounds.
+    @test @inferred(rk_affine_logistic(-10, 10, u)) === rk_affine_logistic(lo, hi, u)
+    @test derivative_cut(rk_affine_logistic, (false, false, true), -10, 10, u) ===
+        derivative_cut(rk_affine_logistic, (false, false, true), lo, hi, u)
+    @test only(only(Enzyme.autodiff(Reverse, z -> rk_affine_logistic(-10, 10, z),
+        Active, Active(u)))) ≈ (hi - lo) * s * (1 - s)
 end
 
 _two_input_reference(a, b) = (
