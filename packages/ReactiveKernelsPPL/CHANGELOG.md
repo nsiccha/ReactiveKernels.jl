@@ -16,6 +16,22 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.1.333
+
+`Poisson` and `NegativeBinomial` declarations are integer parameters: an
+unobserved count's value travels beside the real vector, like that of a
+`Binomial`, in every query that takes integer values, scalar, array or plate
+cell. A latent count can be the trials of a scalar observation
+(`detected ~ Binomial(N, p)`). `marginalize` and `prepare_gibbs` refuse a
+count by name, because its values have no upper bound; restricted to an
+interval with a finite data bound, it is enumerated.
+
+The Wren translation carries these counts both ways, `PoissonLog(l)` as
+`Poisson(exp(l))` and WrenDists' `Geometric(p)` as `NegativeBinomial(1, p)`.
+An observed array with missing entries translates both ways too: Wren
+observes each entry under `if !ismissing(y[i])`, which skips the entries an
+`@rkppl` response skips.
+
 ## 0.1.332
 
 Binding an explicitly indexed plate keeps private cell columns on the plate's
