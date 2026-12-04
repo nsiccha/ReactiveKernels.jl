@@ -835,22 +835,18 @@ end
 end
 
 @testset "statements without a Wren counterpart are refused" begin
-    labelled = @rkppl begin
-        c[levels(g)] .~ Normal.(0, 1)
-        y .~ Normal.(c[g], 1.0)
-    end
-    joint = @rkppl begin
-        s ~ Exponential(1.0)
-        b[1:2] ~ MvNormal(zeros(2), [1.0 0.0; 0.0 1.0])
-        y .~ Normal.(b[1], s)
-    end
     truncated_prior = @rkppl begin
         s ~ truncated(Normal(0, 1), -1, 2)
         y .~ Normal.(0.0, 1.0)
     end
-    for program in (labelled(; g = ["a", "b", "a"]), joint, truncated_prior)
-        @test_throws TranslationError wren_source(program | (; y = [0.1, 0.2, 0.3]))
+    @test_throws TranslationError wren_source(truncated_prior | (; y = [0.1, 0.2, 0.3]))
+    # WrenDists' distributions of vectors are `MvNormalScale`, `Dirichlet` and
+    # `Multinomial`: a correlation factor has no Wren distribution to draw from.
+    correlation = @rkppl begin
+        L ~ LKJCholesky(3, 2.0)
     end
+    message = sprint(showerror, try wren_source(correlation) catch e; e end)
+    @test occursin("WrenDists has no `LKJCholesky`", message)
     # An undotted constructor is one distribution of numbers. With an array
     # argument it is not a distribution, whatever the program's lowering makes
     # of it, and the message names the dotted spelling.

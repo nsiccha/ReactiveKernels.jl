@@ -9,6 +9,7 @@ const SITE_PAGES = [
         "Probabilistic graphs" => "rkppl.md",
         "Stratified vector laws" => "stratified-laws.md",
         "Wren models" => "wren.md",
+        "Wren program constructs" => "wren-constructs.md",
         "Integer parameters" => "integer-parameters.md",
         "Coordinate updates" => "coordinate-updates.md",
         "Reusable buffers" => "nonallocating.md",

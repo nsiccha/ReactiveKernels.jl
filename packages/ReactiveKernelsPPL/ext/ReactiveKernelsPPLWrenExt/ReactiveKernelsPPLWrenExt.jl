@@ -10,14 +10,16 @@ counterpart is refused with a `TranslationError`.
 """
 module ReactiveKernelsPPLWrenExt
 
-using ReactiveKernelsPPL: ReactiveKernelsPPL, RKPPLModel, RKPPLBoundModel, StructuralPlan,
-    TranslationError
+using ReactiveKernelsPPL: ReactiveKernelsPPL, RKPPLModel, RKPPLBoundModel, RKPPLSubmodel,
+    StructuralPlan, TranslationError
 import ReactiveKernelsPPL: from_wren, to_wren, rkppl_source, wren_source
 using WrenCore: WrenCore
 using WrenCore.Expressions: AddLogLikelihood, Batch, IID, Observe, OtherStatement,
     ReturnStatement, Sample, TrackedQuantity, WrenExpr
 using WrenDists: WrenDists
 using LogExpFunctions: LogExpFunctions
+using DataAPI: DataAPI
+using LinearAlgebra: LinearAlgebra
 
 _refuse(message) = throw(TranslationError(message))
 
