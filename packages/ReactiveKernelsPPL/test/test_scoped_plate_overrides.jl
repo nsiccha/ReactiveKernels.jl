@@ -211,4 +211,67 @@ end)
         @test footprints[1] == footprints[2]
     end
 end
+
+# The same rows in a model module that binds no `levels` (this file's own
+# module imports one). Each `levels(g)` here is an axis, which reads
+# `DataAPI.levels` whatever the module binds, and so is the row count the
+# rows' stacked definition reads (snag rkppl-level-row-4f7545aa).
+module WithoutLevels
+using ReactiveKernels, ReactiveKernelsPPL, Distributions, LinearAlgebra
+@rkppl row_block(g, K) = begin
+    a ~ Normal(0, 1)
+    @plate for j in levels(g)
+        c[j, 1:K] ~ MvNormalCholesky(zeros(K), Matrix{Float64}(I, K, K))
+        d[j, 1:K] ~ MvNormalCholesky(zeros(K), Matrix{Float64}(I, K, K))
+    end
+    return c + d
+end
+@rkppl outer_block(g, K) = begin
+    inner ~ row_block(g, K)
+    return inner
+end
+const DIRECT = merge(@rkppl(begin
+    block ~ row_block(g, K)
+    y .~ Normal.(vec(sum(block; dims=2)), 1)
+end), quote
+    block.z[levels(g), 1:K] .~ Normal.(0, 1)
+    @plate for group in levels(g)
+        scaled = 2 .* block.z[group, :]
+        block.c[group, 1:K] = scaled
+        block.d[group, 1:K] = block.z[group, :]
+    end
+end)
+const NESTED = merge(@rkppl(begin
+    outer ~ outer_block(g, K)
+    y .~ Normal.(vec(sum(outer; dims=2)), 1)
+end), quote
+    outer.inner.z[levels(g), 1:K] .~ Normal.(0, 1)
+    @plate for group in levels(g)
+        scaled = 2 .* outer.inner.z[group, :]
+        outer.inner.c[group, 1:K] = scaled
+        outer.inner.d[group, 1:K] = outer.inner.z[group, :]
+    end
+end)
+const PLAIN = @rkppl begin
+    z[levels(g), 1:K] .~ Normal.(0, 1)
+    @plate for j in levels(g)
+        c[j, 1:K] = 2 .* z[j, :]
+    end
+    y .~ Normal.(vec(sum(c; dims=2)), 1)
+end
+end
+
+@testset "rows per level lower in a module that binds no `levels`" begin
+    @test !isdefined(WithoutLevels, :levels)
+    for model in (WithoutLevels.DIRECT, WithoutLevels.NESTED)
+        check(model, 2, 2)
+    end
+    y = [0.1, -0.3]
+    p = WithoutLevels.PLAIN(; g=["a", "b"], K=2) | (; y)
+    b = build_kernel(p)
+    u = [0.2, -0.1, 0.4, 0.3]
+    @test b.layout.total == 4
+    @test prepare_query(b, p, :sampler)(u) ≈ sum(logpdf.(Normal(), u)) +
+        sum(logpdf.(Normal.(2vec(sum(reshape(u, 2, 2); dims=2)), 1), y))
+end
 end
