@@ -16,6 +16,16 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.518
+
+On Julia 1.13, AD preparation keeps its documented behavior when evaluating
+the prepared program at the exemplar throws: it warns with the original
+exception and its source frames, and the preparation continues. Before, the
+diagnostic itself threw `MethodError: no method matching
+stacktrace(::Vector{Base.StackTraces.StackFrame})`, which failed the
+preparation and hid the original exception (for example an Enzyme compilation
+error). Julia 1.10 to 1.12 were not affected.
+
 ## 0.1.517
 
 Nonallocating nested plates retain each cell's nested array contents when

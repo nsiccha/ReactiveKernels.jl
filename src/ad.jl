@@ -1158,7 +1158,7 @@ end
 # source locations without printing those types in every stack frame.
 function _ad_exemplar_exception(err, bt)
     frames = [Base.StackTraces.StackFrame(f.func, f.file, f.line) for f in stacktrace(bt)]
-    CapturedException(err, frames)
+    CapturedException(err, Base.process_backtrace(frames))
 end
 
 # Seed the primal caches with one call at the exemplars. Preparation needs the
