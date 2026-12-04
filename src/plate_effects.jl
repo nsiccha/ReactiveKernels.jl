@@ -64,7 +64,7 @@ function _plate_condition_effects(@nospecialize(signature::Type), world::UInt;
        edges)
 end
 
-function _plate_effects_answer(world, names, findings, answer)
+function _plate_effects_answer(world, source, names, findings, answer)
     lambda = Expr(:lambda, Any[Symbol("#self#"), names...],
         Expr(Symbol("scope-block"), Expr(:block, Expr(:return, answer))))
     code = @static if VERSION >= v"1.13.0-DEV"
@@ -72,6 +72,14 @@ function _plate_effects_answer(world, names, findings, answer)
     else
         ccall(:jl_expand, Any, (Any, Any), lambda, @__MODULE__)::Core.CodeInfo
     end
+    # Both queries take their operands as varargs. From Julia 1.12 inference
+    # reads that layout from the generated CodeInfo (Base's own generated
+    # functions set it after lowering), not from the method. Left unset, it
+    # fails with "invalid `given_argtypes` for `mi`", and every caller of the
+    # query, the whole cell program included, then runs uninferred in the
+    # interpreter. Julia 1.10 and 1.11 pass a LineNumberNode here instead.
+    source isa Method && hasfield(Core.CodeInfo, :isva) &&
+        (code.isva = source.isva)
     if any(isnothing, findings)
         # Nothing to hang an edge on: the answer holds for this world only.
         code.min_world = world
@@ -97,7 +105,7 @@ function _plate_condition_movable_generator(world::UInt, source, self, f, args)
     # first cell's preceding statements (an integer-valued condition can).
     movable = found !== nothing && found.return_type <: Bool &&
         Core.Compiler.is_foldable(found.effects) && Core.Compiler.is_nothrow(found.effects)
-    _plate_effects_answer(world, (:f,:args), (found,), movable)
+    _plate_effects_answer(world, source, (:f,:args), (found,), movable)
 end
 
 # When the branch is the first recipe, these are the only cell operations
@@ -122,7 +130,7 @@ function _plate_condition_at_entry_generator(world::UInt, source, self, f, reads
         Core.Compiler.is_effect_free(prefix.effects) &&
         prefix.nothrow &&
         Core.Compiler.is_terminates(prefix.effects)
-    _plate_effects_answer(world, (:f,:reads,:axes,:args), (found,prefix), movable)
+    _plate_effects_answer(world, source, (:f,:reads,:axes,:args), (found,prefix), movable)
 end
 
 # Install compiler generator metadata without evaluating generated source.

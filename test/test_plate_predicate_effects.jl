@@ -166,6 +166,47 @@ world_gate(s::Float64) = gate(s)
     @test !query(world_wrapper,2.0)
 end
 
+# Both queries take a condition's operands as varargs. Julia 1.12 and later
+# infer their generated bodies by the varargs layout the body declares. A
+# condition of other than one operand once failed that inference ("invalid
+# `given_argtypes` for `mi`"), and the query, the cell program calling it and
+# its gradient then ran uninferred in the interpreter: RKPPLBench's
+# low_dim_gauss_mix gradient did not finish preparing in 84 minutes (snag
+# rkppl-low-dim-ga-825076ea). Each call still returned the right answer, so
+# only inference shows the defect.
+two_gate(a,b) = a < b
+@kernel two_operand(xs::Vector{Float64}, a::Float64, b::Float64) = begin
+    cells = plate(xs, a, b) do x, ai, bi
+        if two_gate(ai,bi)
+            v = arm(x,bi)
+            x + v
+        else
+            -x
+        end
+    end
+    total::Float64 = sum(cells)
+end
+@testset "inference covers condition queries of several operands" begin
+    query = ReactiveKernels._plate_condition_movable
+    entry = ReactiveKernels._plate_condition_at_entry_movable
+    @test only(Base.return_types(query, Tuple{typeof(two_gate),Float64,Float64})) === Bool
+    @test only(Base.return_types(query, Tuple{typeof(Returns(true))})) === Bool
+    @test only(Base.return_types(entry, Tuple{typeof(two_gate),Tuple{Vector{Float64}},
+        Tuple{Base.OneTo{Int}},Float64,Float64})) === Bool
+    @test query(two_gate, 1.0, 2.0)
+    k = prepare(two_operand; have=(:xs,:a,:b), want=:total)
+    xs = [2.0,3.0,4.0]
+    @test k(xs,1.0,2.0) ≈ sum(x -> x + x*log(2.0), xs)
+    @test k(xs,2.0,1.0) ≈ -sum(xs)
+    na = prepare_nonallocating(k, xs, 1.0, 2.0)
+    @test only(Base.return_types(na, Tuple{Vector{Float64},Float64,Float64})) === Float64
+    @test na(xs,1.0,2.0) ≈ k(xs,1.0,2.0)
+    ad = prepare_ad(na, AutoEnzyme(;mode=Enzyme.Reverse), xs, 1.0, 2.0; active=:b)
+    value, slope = ad_value_and_gradient(ad, xs, 1.0, 2.0)
+    @test value ≈ k(xs,1.0,2.0)
+    @test slope ≈ sum(xs)/2.0
+end
+
 # Ordinary reverse must differentiate the actual selected cells. The counter
 # observes primal calls without introducing a derivative of the trace buffer.
 const AD_CALLS = Ref(0)

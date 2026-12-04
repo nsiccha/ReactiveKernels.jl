@@ -16,6 +16,19 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.520
+
+On Julia 1.12 and later, a plate cell whose `if` condition takes no operand
+or two or more operands is compiled again. Since 0.1.502, which asks the
+compiler whether such a condition can be evaluated once instead of per cell,
+inference of that query failed with Julia's internal error "invalid
+`given_argtypes` for `mi`", so the query, the cell program calling it and
+that program's gradient ran uninferred in Julia's interpreter. Values were
+correct, but preparing a gradient could take hours: the ReactiveKernelsPPL
+port of PosteriorDB `low_dim_gauss_mix` did not finish preparing in 84
+minutes and now prepares in two to three. Julia 1.10 and 1.11 were not
+affected.
+
 ## 0.1.519
 
 `prepare_nonallocating` checks the non-allocating program as `prepare` checks
