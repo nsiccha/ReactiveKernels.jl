@@ -364,6 +364,13 @@ function _emit_step!(ctx::_FusedDecomposition, op, ::Type{T}, args...) where {T}
     tmp
 end
 
+# The static type of a constant the program names or holds: `Type{Float64}`
+# for the type `Float64`, as inference types the constant in the call itself.
+# Its `typeof`, `DataType`, describes every type: `floatmin(Float64)` and
+# `Float64.(x .>= y)` inferred `Any` that way, and their steps kept `Ref{Any}`
+# slots that the program read back untyped.
+_nonalloc_constant_type(value) = Core.Typeof(value)
+
 # Decompose one source node. Returns `(expr, statictype)` or `nothing` when
 # the node is outside the supported grammar (the caller then falls back to the
 # whole-recipe cache step). `allow_lazy_broadcast` keeps a dotted child lazy
@@ -374,16 +381,16 @@ function _decompose(ctx::_FusedDecomposition, node, allow_lazy_broadcast::Bool)
             return (ctx.argmap[node], get(ctx.argtypes, node, Any))
         resolved = _nonalloc_resolve_const(ctx.mod, node)
         resolved === nothing && return nothing
-        return (GlobalRef(ctx.mod, node), typeof(something(resolved)))
+        return (GlobalRef(ctx.mod, node), _nonalloc_constant_type(something(resolved)))
     end
     # A generated source's global by `GlobalRef` (`LinearAlgebra.I`): the
     # constant it names, as a bare name resolves above.
     if node isa GlobalRef
         resolved = _nonalloc_resolve_const(node.mod, node.name)
         resolved === nothing && return nothing
-        return (node, typeof(something(resolved)))
+        return (node, _nonalloc_constant_type(something(resolved)))
     end
-    node isa Expr || return (node, typeof(node))
+    node isa Expr || return (node, _nonalloc_constant_type(node))
     if node.head === :vcat && !any(a -> Meta.isexpr(a, :row) || Meta.isexpr(a, :...), node.args)
         return _decompose_call(ctx, GlobalRef(@__MODULE__, :_native_vcat), node.args)
     end
@@ -569,7 +576,7 @@ function _decompose_call_resolved(ctx::_FusedDecomposition, callee, f, fref,
             init = _decompose(ctx, only(kwargs).args[2], false)
             init === nothing && return nothing
             kwtype = NamedTuple{(:init,),Tuple{init[2]}}
-            T = _static_type(Core.kwcall, kwtype, typeof(f), types...)
+            T = _static_type(Core.kwcall, kwtype, _nonalloc_constant_type(f), types...)
             isconcretetype(T) && isbitstype(T) || return nothing
             return (Expr(:call, fref,
                 Expr(:parameters, Expr(:kw, :init, init[1])), args...), T)
@@ -1164,7 +1171,7 @@ function _decompose_broadcast(ctx::_FusedDecomposition, f, fref::GlobalRef,
     end
     bc = Expr(:call, GlobalRef(Base.Broadcast, :broadcasted),
               fref, args...)
-    BT = _static_type(Base.Broadcast.broadcasted, typeof(f), types...)
+    BT = _static_type(Base.Broadcast.broadcasted, _nonalloc_constant_type(f), types...)
     allow_lazy_broadcast && return (bc, BT)
     T = _static_type(Base.Broadcast.materialize, BT)
     isconcretetype(T) && isbitstype(T) &&
@@ -1550,15 +1557,71 @@ end
 # `lhs = (__callables__[i])(callargs...)` takes the step rule; everything else
 # (a constant's read, the inlined plates, scans and cells, lane-filling
 # sources, control flow) is kept.
+#
+# `types` follows the program statement by statement. A value of the plan
+# (`value_names`) keeps its planned type wherever the program assigns it. Any
+# other local, such as a scan's carry, its sequence element or a value of its
+# step body, is typed by the statement that assigns it: by that statement's
+# decomposition, or, for a statement kept as it is, by the static type of its
+# right-hand side (`_nonalloc_kept_type`). The steps of a scan's peeled first
+# step read such locals; untyped, each kept a `Ref{Any}` slot. A statement
+# that assigns such a local again (the carry's update, a loop) first drops its
+# type, since the new value's type may differ.
 function _nonalloc_statement!(prog::_StepProgram, recipes::Vector{Recipe},
-                              types::Dict{Symbol,Any}, stmt)
+                              types::Dict{Symbol,Any}, stmt, value_names::Set{Symbol})
+    _nonalloc_forget_locals!(types, value_names, stmt)
+    out = _nonalloc_statement_steps!(prog, recipes, types, stmt, value_names)
+    if length(out) == 1 && out[1] === stmt && Meta.isexpr(stmt, :(=), 2) &&
+            stmt.args[1] isa Symbol && !(stmt.args[1] in value_names)
+        T = _nonalloc_kept_type(prog, recipes, types, stmt.args[2])
+        T isa Type && T !== Any && (types[stmt.args[1]] = T)
+    end
+    out
+end
+
+# The static type of the value a kept statement assigns: an inlined recipe's
+# result over its arguments' types, as the step rule types a recipe call
+# (`_nonalloc_step!`), or else the expression's own (`_nonalloc_expr_type`).
+function _nonalloc_kept_type(prog::_StepProgram, recipes::Vector{Recipe},
+                             types::Dict{Symbol,Any}, rhs)
+    inlined = _inline_statement_call(rhs)
+    inlined === nothing && return _nonalloc_expr_type(types, rhs)
+    i, args = inlined
+    1 <= i <= length(recipes) && length(args) == length(recipes[i].inputs) ||
+        return Any
+    _static_type(prog.ops[i], _nonalloc_argument_types(types, args)...)
+end
+
+# Drop the type of every local that `ex` assigns, other than the plan's values.
+function _nonalloc_forget_locals!(types::Dict{Symbol,Any}, value_names::Set{Symbol}, ex)
+    ex isa Expr || return types
+    ex.head in (:(=), :+=, :-=, :*=, :/=) && length(ex.args) == 2 &&
+        _nonalloc_forget_assigned!(types, value_names, ex.args[1])
+    for arg in ex.args
+        _nonalloc_forget_locals!(types, value_names, arg)
+    end
+    types
+end
+function _nonalloc_forget_assigned!(types::Dict{Symbol,Any}, value_names::Set{Symbol}, lhs)
+    if lhs isa Symbol
+        lhs in value_names || delete!(types, lhs)
+    elseif Meta.isexpr(lhs, :tuple)
+        foreach(name -> _nonalloc_forget_assigned!(types, value_names, name), lhs.args)
+    elseif Meta.isexpr(lhs, :(::), 2)
+        _nonalloc_forget_assigned!(types, value_names, lhs.args[1])
+    end
+    types
+end
+
+function _nonalloc_statement_steps!(prog::_StepProgram, recipes::Vector{Recipe},
+                                    types::Dict{Symbol,Any}, stmt, value_names::Set{Symbol})
     if _is_plate_block(stmt)
         # The marked block includes work shared by the entire plate. Give its
         # straight-line statements the usual destinations inside the existing
         # nonempty guard. The cell loop keeps its own storage protocol.
         body = Expr(:block, first(stmt.args))
         for statement in stmt.args[2:end]
-            append!(body.args, _nonalloc_statement!(prog, recipes, types, statement))
+            append!(body.args, _nonalloc_statement!(prog, recipes, types, statement, value_names))
         end
         return Any[body]
     end
@@ -1570,7 +1633,7 @@ function _nonalloc_statement!(prog::_StepProgram, recipes::Vector{Recipe},
             statements = Meta.isexpr(arm, :block) ? arm.args : Any[arm]
             body = Any[]
             for statement in statements
-                append!(body, _nonalloc_statement!(prog, recipes, localtypes, statement))
+                append!(body, _nonalloc_statement!(prog, recipes, localtypes, statement, value_names))
             end
             push!(arms, Expr(:block, body...))
             push!(armtypes, localtypes)
@@ -1655,14 +1718,30 @@ function _nonalloc_cell_broadcast!(prog::_StepProgram, types::Dict{Symbol,Any},
     stmts
 end
 
+# The expression an `@inbounds` read (`_inbounds_value`) evaluates, such as a
+# scan step's read of its sequence element: `nothing` for any other expression.
+function _inbounds_read(ex::Expr)
+    ex.head === :block || return nothing
+    args = filter(a -> !(a isa LineNumberNode), ex.args)
+    length(args) == 4 && Meta.isexpr(args[1], :inbounds) &&
+        Meta.isexpr(args[3], :inbounds) && Meta.isexpr(args[2], :local, 1) &&
+        Meta.isexpr(args[2].args[1], :(=), 2) &&
+        args[2].args[1].args[1] === args[4] || return nothing
+    args[2].args[1].args[2]
+end
+
 # The static type of a program expression over names of known value types:
 # `Any` when a name, a callee or a call's result is unknown.
 function _nonalloc_expr_type(types::Dict{Symbol,Any}, ex)
     ex isa Symbol && return get(types, ex, Any)
     ex isa GlobalRef && return isdefined(ex.mod, ex.name) && isconst(ex.mod, ex.name) ?
-        typeof(getglobal(ex.mod, ex.name)) : Any
-    ex isa QuoteNode && return typeof(ex.value)
-    ex isa Expr || return typeof(ex)
+        _nonalloc_constant_type(getglobal(ex.mod, ex.name)) : Any
+    ex isa QuoteNode && return _nonalloc_constant_type(ex.value)
+    ex isa Expr || return _nonalloc_constant_type(ex)
+    read = _inbounds_read(ex)
+    read === nothing || return _nonalloc_expr_type(types, read)
+    ex.head === :ref && return _static_type(getindex,
+        (_nonalloc_expr_type(types, a) for a in ex.args)...)
     ex.head === :call && ex.args[1] isa GlobalRef || return Any
     f = ex.args[1]
     isdefined(f.mod, f.name) && isconst(f.mod, f.name) || return Any
@@ -1927,7 +2006,7 @@ end
 function _nonalloc_static_type(x, types, definitions, constants, ops,
                                seen = Set{Symbol}())
     x isa Union{Number,Nothing,Colon} && return typeof(x)
-    x isa QuoteNode && return typeof(x.value)
+    x isa QuoteNode && return _nonalloc_constant_type(x.value)
     Meta.isexpr(x, :tuple) && return _nonalloc_static_type(
         Expr(:call, GlobalRef(Core, :tuple), x.args...), types, definitions, constants, ops, seen)
     if x isa Symbol
@@ -1938,7 +2017,7 @@ function _nonalloc_static_type(x, types, definitions, constants, ops,
                                      push!(seen, x))
     end
     slot = _constant_slot(x)
-    slot === nothing || return typeof(constants[slot])
+    slot === nothing || return _nonalloc_constant_type(constants[slot])
     x isa Expr && x.head === :call || return nothing
     f = _nonalloc_callee(first(x.args), ops)
     f === nothing && return nothing
@@ -2119,8 +2198,11 @@ function _nonallocating_program(p::Plan; have_types = nothing,
     # The statement walker is shared across graph sizes; the executable tables
     # below still retain their exact tuple types.
     recipe_list = collect(Recipe, recipes)
+    # The plan's values keep their planned types; the walker types every other
+    # local by the statement that assigns it (`_nonalloc_statement!`).
+    value_names = Set{Symbol}(keys(types))
     for stmt in ast.args[2].args
-        append!(body.args, _nonalloc_statement!(prog, recipe_list, types, stmt))
+        append!(body.args, _nonalloc_statement!(prog, recipe_list, types, stmt, value_names))
     end
     # The same stable forms as `prepare` (`stable_rewrites.jl`). After the step
     # rule, whose decomposition spells out the fused sources `prepare` inlines:

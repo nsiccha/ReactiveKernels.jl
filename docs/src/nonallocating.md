@@ -29,7 +29,7 @@ Treat mutable results as borrowed. A later call can overwrite a kernel-owned arr
 
 For a dense intermediate held in a kernel-owned buffer, a rank-changing `reshape` can also reuse the array header on repeated calls. Changing the requested shape or replacing the underlying storage creates a new header. Reshaping a caller's input preserves Julia's usual aliasing with that input.
 
-The interface selects the same mathematical recipes as ordinary preparation. It routes supported operations through reusable buffers. Operations without an in-place form can still allocate, so the name alone does not establish an allocation count for an arbitrary graph.
+The interface selects the same mathematical recipes as ordinary preparation. It routes supported operations through reusable buffers. Operations without an in-place form can still allocate, so the name alone does not establish an allocation count for an arbitrary graph. An authored `scan` also runs its step as ordinary preparation lowers it: the arrays a step builds, such as a carry computed by a dotted call, are allocated afresh as the scan advances, so such a scan allocates in proportion to its length.
 
 A dotted expression over dense floating storage that later statements read entry by entry stays lazy: its reader computes each entry where it reads it. When two or more statements read such a value, the non-allocating program computes it once per call into a buffer they share instead, so an entry that gathers or sums several operands is not recomputed by each reader.
 

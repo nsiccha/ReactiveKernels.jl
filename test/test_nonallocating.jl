@@ -85,6 +85,36 @@ const SPEC = @kernel boxed(x::Vector{Float64}) = begin
 end
 end
 
+# Types used as values inside dotted calls whose results are buffered: a type
+# argument (`floatmin(Float64)`, as DistributionKernels' Dirichlet log density
+# reads it) and a type callee (`Float64.(...)`, as a contrast matrix is built).
+module TypeValueFixture
+using ReactiveKernels
+const SPEC = @kernel type_values(x::Vector{Float64}, c::Matrix{Int},
+                                 r::Vector{Int}) = begin
+    lp::Float64 = sum((x .- 1) .* log.(max.(x, floatmin(Float64))))
+    A::Matrix{Float64} = Float64.(c .>= r) .- Float64.(c .== (r .- 1)) .* Float64.(c)
+    s::Vector{Float64} = A * x
+    total::Float64 = lp + sum(s)
+end
+end
+
+# A scan whose integer seed the step turns into floats, so the native lowering
+# runs its first step outside the loop (`_scan_unpeeled`). That peeled step's
+# dotted call reads the scan's carry and sequence element, locals of the
+# program rather than values of the plan.
+module ScanPeelFixture
+using ReactiveKernels
+const SPEC = @kernel scan_peel(x::Vector{Float64}, m::Matrix{Float64},
+                               s::Vector{Int}) = begin
+    outs::Vector{Float64} = scan(eachrow(m); init = s) do carry, row
+        shifted = carry .+ row .* x
+        (shifted, sum(shifted))
+    end
+    total::Float64 = sum(outs)
+end
+end
+
 # A traced helper returning a tuple of arrays, destructured by another one,
 # whose pieces are a running sum along rows of a `hcat`, a column read with
 # `end`, and a broadcast: the shape of RKPPL's simplex-slice transforms.
@@ -655,6 +685,54 @@ end
         k = prepare_nonallocating(spec; have = (:x,), want = :total,
                                   type_stability = :error, type_stability_level = :rk)
         @test k(x) == ordinary(x)
+    end
+
+    @testset "a type used as a value keeps its step's slot typed" begin
+        # `floatmin(Float64)` and `Float64.(...)` name the type `Float64`, a
+        # `Type{Float64}` to inference. Typed by its `typeof`, `DataType`,
+        # each broadcast inferred `Any`, kept a `Ref{Any}` slot, and the
+        # program read its result back untyped.
+        spec = TypeValueFixture.SPEC
+        have = (:x, :c, :r)
+        ordinary = prepare(spec; have, want = :total)
+        # The program reads no value back untyped: the strictest check passes.
+        k = @test_logs min_level = Logging.Warn prepare_nonallocating(
+            spec; have, want = :total, type_stability = :error,
+            type_stability_level = :all)
+        n = 6
+        x, c, r = [0.1 + 0.2i for i in 1:n], reshape(collect(1:n), 1, n), collect(1:n)
+        @test k(x, c, r) == ordinary(x, c, r)
+        @test !any(slot -> slot isa Base.RefValue{Any}, k.caches)
+        @test kernel_allocations(k, x, c, r) == 0
+    end
+
+    @testset "a scan's peeled first step keeps its steps' slots typed" begin
+        # The step walker typed only the plan's values. The peeled step's
+        # `carry .+ row .* x` read the carry and the element untyped, and its
+        # step kept a `Ref{Any}` slot (Covid19Imperial, HmmExample,
+        # HmmGaussian and IohmmReg in ReactiveKernelsPPLExamples).
+        spec = ScanPeelFixture.SPEC
+        have = (:x, :m, :s)
+        x, m, s = [0.5, -0.25, 1.0], [0.1i + 0.01j for i in 1:5, j in 1:3], [1, 2, 3]
+        @test !ReactiveKernels._scan_unpeeled(Vector{Float64}, Float64, s)
+        # The program reads no value back untyped: the strictest check passes.
+        k = @test_logs min_level = Logging.Warn prepare_nonallocating(
+            spec; have, want = :total, type_stability = :error,
+            type_stability_level = :all)
+        @test k(x, m, s) == prepare(spec; have, want = :total)(x, m, s)
+        @test !any(slot -> slot isa Base.RefValue{Any}, k.caches)
+        # A local assigned again loses the type of its earlier value: the
+        # carry's update may change its type, as it does here.
+        prog = ReactiveKernels._StepProgram(Any[], Any[], nothing)
+        types = Dict{Symbol,Any}(:seed => Vector{Int}, :next => Vector{Float64})
+        value_names = Set([:seed, :next])
+        ReactiveKernels._nonalloc_statement!(prog, ReactiveKernels.Recipe[], types,
+                                             :(carry = seed), value_names)
+        @test types[:carry] === Vector{Int}
+        ReactiveKernels._nonalloc_statement!(prog, ReactiveKernels.Recipe[], types,
+                                             :((carry, out) = (next, 1.0)), value_names)
+        @test !haskey(types, :carry)
+        @test types[:seed] === Vector{Int}
     end
 
     @testset "a traced helper's source stands only for its own method" begin

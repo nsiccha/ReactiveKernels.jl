@@ -16,6 +16,29 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.524
+
+`prepare_nonallocating` gives a concretely typed buffer to two kinds of step
+that kept an untyped (`Ref{Any}`) cache slot, whose result the prepared
+program then read back through dynamic dispatch:
+
+- a dotted call that reads a type as a value, such as
+  `log.(max.(x, floatmin(Float64)))` (DistributionKernels' Dirichlet log
+  density) or `Float64.(c .>= r)`. The type was typed as `DataType` rather
+  than `Type{Float64}`, so the broadcast's result type was not inferred;
+- a dotted call in the first step of a `scan` that the native lowering runs
+  before its loop (when the step changes the carry's type, or its output type
+  is not inferred), reading the scan's carry or sequence element.
+
+The non-allocating programs of nine ReactiveKernelsPPLExamples ports
+(Covid19Imperial, DogsNonhierarchical, HierarchicalGP, HmmDrive0, HmmDrive1,
+HmmExample, HmmGaussian, IohmmReg and NormalMixtureK) and of the sampler's
+simplex-column and simplex-row models had such slots. The 0.1.519 check
+warned about each of them by default and refused it under
+`type_stability = :error`; they now read no value back untyped and pass it.
+A scan's steps still allocate the arrays they build, as in an ordinary
+`prepare` kernel.
+
 ## 0.1.523
 
 `cpp_source` translates `LinearAlgebra.dot` of real vectors, a matrix times a
