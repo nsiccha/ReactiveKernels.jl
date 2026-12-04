@@ -1224,7 +1224,8 @@ function _jax_destructure!(ctx::_JaxContext, lhs, v::_PyVal)
         position = indexed.code[ncodeunits(target.code)+1:end]
         name = _jax_fresh(ctx, lhs.args[1])
         stored = _jax_stored(ctx, _jax_eltype(target.T), v)
-        _jax_emit!(ctx, name * " = " * _py_atom(target.code) * ".at" * position * ".set(" * stored.code * ")")
+        update = _py_atom(target.code) * ".at" * position * ".set(" * stored.code * ")"
+        _jax_emit!(ctx, name * " = " * _jax_empty_axis_write(ctx, target, indexed, update))
         ctx.locals[lhs.args[1]] = _PyVal(name, target.T, false, target.extent, target.limit,
                                          target.padded)
         return
@@ -1713,8 +1714,13 @@ function _jax_index(ctx::_JaxContext, x::_PyVal, indices; target::Bool = false)
         return _jax_gather_result(ctx, x, parts, T, values, kept; target)
     end
     v = _jax_gather_result(ctx, x, parts, T, values, kept; target)
-    kept == 0 && !target || return v
-    v = _jax_entry_before_branch(ctx, x, parts, v)
+    # A scalar index into an axis that may be empty, in code that may never
+    # run (`_jax_empty_axis_access`).
+    access = _jax_empty_axis_access(ctx, x, values, keeps_dims)
+    target && return _jax_empty_axis_target(v, access)
+    kept == 0 || return _jax_empty_axis_read(ctx, x, parts, v, access)
+    hoisted = _jax_entry_before_branch(ctx, x, parts, v, access)
+    v = hoisted === v ? _jax_empty_axis_read(ctx, x, parts, v, access) : hoisted
     # An entry of a prepared integer array keeps where it comes from, so a
     # loop over a range it ends has a static number of steps.
     _jax_with_origin(v, _jax_selected_origin(x, T, join(parts, ", ")))
@@ -1726,8 +1732,11 @@ end
 # captured size for each lane. Read the entry before the outermost branch the
 # array is defined outside of: the arms then capture that number. The read is
 # of a traced array at positions written in the source, so it has the same
-# value, and raises under the same conditions, at either place.
-function _jax_entry_before_branch(ctx::_JaxContext, x::_PyVal, parts, v::_PyVal)
+# value, and raises under the same conditions, at either place. A read that
+# may index an empty axis (`access`) takes its empty-axis form there, its
+# check masked by the arms' guards, so it moves only where they are read.
+function _jax_entry_before_branch(ctx::_JaxContext, x::_PyVal, parts, v::_PyVal,
+                                  access::Union{Nothing,_JaxEmptyAxisAccess} = nothing)
     scope = ctx.scope
     (ctx.host === nothing && scope.conditional_arm && !x.static) || return v
     source = x.code
@@ -1741,14 +1750,20 @@ function _jax_entry_before_branch(ctx::_JaxContext, x::_PyVal, parts, v::_PyVal)
         outside = outside.parent
     end
     outside === scope && return v
-    key = (:entry_before_branch, outside, v.code)
+    read = v.code
+    if access !== nothing
+        all(g -> _jax_scope_within(outside, first(g)), _JAX_GUARDS) || return v
+        read = _jax_empty_axis_select(ctx, source, access, x.T, read,
+                                      _jax_empty_axis_zero(source, access, parts))
+    end
+    key = (:entry_before_branch, outside, read)
     name = get(ctx.mod.helper_names, key, nothing)
-    line = name === nothing ? "" : "    "^outside.indent * name * " = " * v.code
+    line = name === nothing ? "" : "    "^outside.indent * name * " = " * read
     if name === nothing || !(line in outside.lines)
         # A translation that was rolled back took its read with it.
         name === nothing && (name = _jax_fresh(ctx, Symbol(source, :_at_, join(parts, "_"))))
         ctx.mod.helper_names[key] = name
-        push!(outside.lines, "    "^outside.indent * name * " = " * v.code)
+        push!(outside.lines, "    "^outside.indent * name * " = " * read)
     end
     while true
         push!(scope.used, name)
@@ -2549,7 +2564,8 @@ function _jax_indexed_values(ctx::_JaxContext, body, var, condition, hint, lo::_
                                                                    lo, hi));
                          (_jax_expr(ctx, body),
                           condition === nothing ? nothing : _jax_expr(ctx, condition)))
-        value, keep = masked ? _jax_with_guard(element, run, kept) : element()
+        value, keep = masked ? _jax_with_data_reach(() -> _jax_with_guard(element, run, kept)) :
+            element()
         if masked
             E = _jax_typeof(value)
             E <: Number || _jax_error("a generator whose elements are `", E, "`", _jax_where(ctx))
@@ -2751,7 +2767,8 @@ function _jax_expr(ctx::_JaxContext, ::Val{:while}, ex)
         push!(outer.lines, "    "^inner.indent * "return " * result)
         fname
     end
-    body_f = loop_function(:loop_body, () -> begin
+    # A data first test may take no step where the loop runs.
+    body_f = loop_function(:loop_body, () -> _jax_with_data_reach(!condition.static) do
         _jax_statements(ctx, body isa Expr && body.head === :block ? body.args : Any[body];
                         value = false)
         next_condition = _jax_expr(ctx, condition_ex)
@@ -2895,9 +2912,12 @@ function _jax_sequential_range(ctx::_JaxContext, var, body, lo::_PyVal, hi::_PyV
         for (n, name, v) in zip(carried, names, initial)
             ctx.locals[n] = _PyVal(name, v.T, false, v.extent, v.limit, v.padded, _jax_carried_origin(v))
         end
-        _jax_bind_loop!(ctx, var, _jax_range_index(index, lo, hi))
-        statements = body isa Expr && body.head === :block ? body.args : Any[body]
-        _jax_statements(ctx, statements; value = false)
+        # A range with a data end may take no step where the loop runs.
+        _jax_with_data_reach(!(lo.static && hi.static)) do
+            _jax_bind_loop!(ctx, var, _jax_range_index(index, lo, hi))
+            statements = body isa Expr && body.head === :block ? body.args : Any[body]
+            _jax_statements(ctx, statements; value = false)
+        end
         [ctx.locals[n] for n in carried]
     finally
         ctx.scope = outer
@@ -3150,8 +3170,10 @@ function _jax_stepped_for(ctx::_JaxContext, var, body, lo::_PyVal, hi::_PyVal,
         # A collection's element is read at the steps Julia runs, as the
         # body's own reads are.
         _jax_with_guard(run, kept) do
-            _jax_bind_loop!(ctx, var, _jax_range_index(index, lo, hi))
-            _jax_statements(ctx, statements; value = false)
+            _jax_with_data_reach() do
+                _jax_bind_loop!(ctx, var, _jax_range_index(index, lo, hi))
+                _jax_statements(ctx, statements; value = false)
+            end
         end
         # The arms return the carry's types (each value coerced as it entered).
         updated = [_jax_carry_value(ctx, _PyVal(ctx.locals[n].code, v.T)).code
@@ -8231,7 +8253,8 @@ function _jax_rule_function(ctx, name, spec, ops, types; owner = name,
         # guarded or not; a derivative rule's helpers check them themselves.
         _jax_rule_body(inner, spec, ops, arguments; entry_checks)
     end
-    result = guarded ? _jax_with_function_guard(emit, scope, guard) :
+    # A rule's helpers are keyed without their callers' loops.
+    result = guarded ? _jax_without_data_reach(() -> _jax_with_function_guard(emit, scope, guard)) :
                        _jax_shared_function(emit, ctx, owner)
     lines = ["def " * name * "(" * join(params, ", ") * "):"]
     append!(lines, scope.lines)
@@ -8406,7 +8429,8 @@ function _jax_typed_plan_call(ctx, owner, p, args, hint)
     types = Any[a.T for a in args]
     host = ctx.host !== nothing
     guard = host ? nothing : _jax_active_condition(ctx)
-    key = (:kernel, objectid(owner), types, host, guard !== nothing, ctx.traced_branches > 0)
+    key = (:kernel, objectid(owner), types, host, guard !== nothing, ctx.traced_branches > 0,
+           _JAX_DATA_REACH[] > 0)
     name = get(ctx.mod.helper_names, key, nothing)
     if name === nothing
         name = _jax_private_identifier(ctx.mod.used, Symbol("_rk_", hint, host ? "_np" : ""))
@@ -8997,6 +9021,7 @@ function _jax_named_function!(ctx, f, names, inputs, source_module, emit, origin
                   Tuple(!isempty(e) for e in a.field_extents),
                   Tuple(_jax_flat_kind(ctx, e) for e in (a.extent, a.field_extents...)))
                  for a in inputs), !isempty(_JAX_GUARDS), ctx.traced_branches > 0,
+           _JAX_DATA_REACH[] > 0,
            contextual ? (ctx.scope, Tuple((a.code, a.extent, a.limit) for a in inputs),
                          Tuple(last.(copy(_JAX_GUARDS)))) : nothing)
     cached = get(ctx.mod.helper_names, key, nothing)
@@ -9158,7 +9183,7 @@ end
 function _jax_shared_function(f, ctx, owner::AbstractString)
     before = _JAX_EFFECTS[]
     try
-        return _jax_with_function_guard(f, nothing, nothing)
+        return _jax_without_data_reach(() -> _jax_with_function_guard(f, nothing, nothing))
     finally
         _jax_shared_effects!(ctx, owner, _JAX_EFFECTS[] - before)
     end

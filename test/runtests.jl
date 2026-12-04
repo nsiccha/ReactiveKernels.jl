@@ -253,6 +253,7 @@ const _MATRIX_CORE_TESTS = (
     "test_jax_outputs.jl",
     "test_jax_columns.jl",
     "test_jax_data_ranges.jl",
+    "test_jax_empty_axes.jl",
     "test_jax_scan_bounds.jl",
     "test_jax_scan_plate_reads.jl",
     "test_jax_chain_rows.jl",
