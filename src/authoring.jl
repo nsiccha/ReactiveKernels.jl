@@ -512,6 +512,20 @@ function _kernel_provenance_key(recipe::Recipe)
     (:kernel_plain_op, op, recipe.cost, map(valtype, recipe.outputs))
 end
 
+# The key of one of the two identity recipes around a guarded call's private
+# boundary (`_kernel_add!`): `:entry` reads the child's result into the
+# boundary, `:exit` reads the boundary into the call's result. A splice of the
+# caller clones each with this key, so structural CSE merges it only with the
+# same recipe of another invocation over the same value, whose check then also
+# reads the merged boundary. Under the plain identity key the boundary's
+# synthesized inverse (`child_result = identity(boundary)`,
+# `_kernel_synthesize_inverse_edges!`) merged with the exit: the child's
+# unchecked result joined the call's result, the child's own producer then
+# computed that result without the boundary, and the plan left out the
+# argument check. The output type rides along as in the plain key.
+_call_boundary_key(role::Symbol, output::Value) =
+    (:authored_call_boundary, role, (valtype(output),))
+
 # Endpoint signature types are unique per generated endpoint view; these
 # checks need only the signature's kind.
 _kernel_inline_signature_supported(@nospecialize(::Any)) = false
@@ -697,12 +711,14 @@ Base.@nospecializeinfer function _kernel_add!(
                 # the caller's output has a different alternative producer.
                 boundary = value!(graph, gensym(:checked_call), valtype(result))
                 _add_recipe!(graph, (result,), (boundary,), identity, 0.0,
-                             nothing, false, Expr(:call, GlobalRef(Base, :identity), result.name))
+                             _call_boundary_key(:entry, boundary), false,
+                             Expr(:call, GlobalRef(Base, :identity), result.name))
                 push!(guard_anchors, boundary)
                 result = boundary
             end
             _add_recipe!(graph, (result,), (actual,), identity, guarded ? 0.0 : 1.0,
-                         nothing, false, Expr(:call, GlobalRef(Base, :identity), result.name))
+                         guarded ? _call_boundary_key(:exit, actual) : nothing, false,
+                         Expr(:call, GlobalRef(Base, :identity), result.name))
         elseif root in cloned_ids &&
            (result_type == valtype(graph.values[canon_id(graph, actual.id)]) ||
             result_type === Any && !(canon_id(child_graph, formal.id) in child_read))
