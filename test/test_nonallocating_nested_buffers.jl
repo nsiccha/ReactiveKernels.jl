@@ -49,6 +49,17 @@ end
     end
     total = total_groups(outer)
 end
+# Each group's cells joined into one vector.
+@kernel joined(u, groups) = begin
+    outer = plate(groups) do rows
+        inner = plate(rows) do row
+            a = u[1] .* row
+            sin.(a) .+ cos.(u[2] .* a)
+        end
+        reduce(vcat, inner)
+    end
+    total = total_cells(outer)
+end
 @kernel reshaped(u, rows) = begin
     cells = plate(rows) do row
         a = reshape(u[1] .* row, :, 1)
@@ -175,8 +186,6 @@ end
     @test found[2][2] <= found[1][2]
 end
 
-# Values only: preparing a gradient of a plate inside a plate does not finish
-# type inference on Julia 1.10, with or without the buffers tested here.
 @testset "a plate inside a ragged plate keeps its buffers" begin
     groups = [nb_rows([2, 3]), nb_rows([4]), nb_rows(Int[]), nb_rows([1, 5, 2]), nb_rows([2, 3])]
     u = [0.7, -0.3]
@@ -190,6 +199,32 @@ end
     tables = nb_nested(k.caches).tables
     @test tables[1] === tables[5]
     @test length(unique(objectid, tables)) == 4
+end
+
+# Preparing these gradients used to stay in Julia's type inference for more
+# than twenty minutes on Julia 1.10 (`_ad_na_seed_value`).
+@testset "gradients of a plate inside a ragged plate" begin
+    groups = [nb_rows([2, 3]), nb_rows([4]), nb_rows(Int[]), nb_rows([1, 5, 2]), nb_rows([2, 3])]
+    u = [0.7, -0.3]
+    # `reduce(vcat, ...)` has nothing to start from in a group without cells.
+    for (spec, groups) in ((NestedBufferFixture.nested, groups),
+                           (NestedBufferFixture.joined, groups[[1, 2, 4, 5]]))
+        ordinary = prepare(spec; have=(:u, :groups), want=:total)
+        k = prepare_nonallocating(ordinary, u, groups)
+        ad = prepare_ad(k, NB_BACKEND, u, groups; active=:u)
+        plain = prepare_ad(ordinary, NB_BACKEND, u, groups; active=:u)
+        g, refg = similar(u), similar(u)
+        for point in (u, u .+ 0.2, u), cells in (groups, groups[[2, 4]])
+            # A primal call must not change what the gradient reads.
+            k(point .+ 0.1, cells)
+            v, _ = ad_value_and_gradient!(ad, g, point, cells)
+            refv, _ = ad_value_and_gradient!(plain, refg, point, cells)
+            expected = sum(nb_reference(point, rows)[1] for rows in cells)
+            analytic = sum(nb_reference(point, rows)[2] for rows in cells)
+            @test v ≈ refv ≈ expected
+            @test g ≈ refg ≈ analytic
+        end
+    end
 end
 
 # The reference derivatives are those of sin(u1 x) + cos(u1 u2 x).
