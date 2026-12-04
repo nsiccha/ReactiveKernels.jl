@@ -16,6 +16,18 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.1.333
+
+A `@plate` cell's observation keeps its inverse link again, as it did before
+0.1.290: `y[i] ~ Bernoulli(logistic(a + b * x[i]))`, the same link through cell
+locals (`p = logistic(eta); y[i] ~ Bernoulli(p)`), and `Poisson(exp(...))` lower
+with `LogitLink` and `LogLink`, so the density and its gradient use the stable
+linked form instead of `log(logistic(eta))`, which reached `-Inf` for a large
+`|eta|`. The cell's number check on the undotted constructor's argument now
+applies to the link's argument: it refuses the same values, a whole vector
+under the link included, with the "must be numbers" refusal instead of
+Julia's `MethodError`.
+
 ## 0.1.332
 
 Binding an explicitly indexed plate keeps private cell columns on the plate's

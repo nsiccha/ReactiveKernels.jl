@@ -5836,7 +5836,15 @@ function _desugar_selected_plate(cells, ivar, rkind, line, data, plate_defs; mod
             # Preserve the link around its selected argument. The latter
             # still reads precisely this row and keeps its missing-data guard.
             if link_family !== nothing && !external && !latent && !_is_broadcast_sample(c)
-                definition = ex
+                # The cell pass checks an undotted constructor's argument as
+                # a number, `_one_distribution_argument(x, refusal)`
+                # (`_check_cell_distributions`). An inverse link gives a
+                # number for a number, and for anything else Julia's link
+                # throws or returns no number, so the check moves onto the
+                # link's argument: it refuses the same rows, and the response
+                # still sees its link.
+                checked = _checked_distribution_argument(ex)
+                definition = checked === nothing ? ex : checked
                 # Read aliases in declaration order. An index argument still
                 # belongs to the local scope in which its link was applied.
                 for (name, rhs) in Iterators.reverse(locals)
@@ -5847,7 +5855,9 @@ function _desugar_selected_plate(cells, ivar, rkind, line, data, plate_defs; mod
                         (_expr_has_sym(link.arg, ivar) ||
                         !isdisjoint(_value_symbols(link.arg), lnames)) &&
                         allunique(first.(locals))
-                    return Expr(:call, link.head, arg(link.arg))
+                    operand = checked === nothing ? link.arg :
+                        Expr(:call, ex.args[1], link.arg, ex.args[3])
+                    return Expr(:call, link.head, arg(operand))
                 end
             end
             if ex isa Expr && (ex.head === :call || _is_dotted_call(ex)) &&
