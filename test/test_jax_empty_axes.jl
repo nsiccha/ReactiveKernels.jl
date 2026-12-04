@@ -55,6 +55,18 @@ end
     w
 end
 @traceable jax_empty_axes_select(x, K) = K > 0 ? x[1] : 0.0
+# A read under an inner guard not defined where the read is taken
+# (`_jax_entry_before_branch`): the entry or a zero is taken before the outer
+# branch and the check stays in the inner arm.
+@traceable function jax_empty_axes_nested_branch(x, K)
+    s = 0.0
+    if K > 0
+        if K > 1
+            s = x[1]
+        end
+    end
+    s
+end
 # A row of a matrix without rows.
 @traceable function jax_empty_axes_rows(X, K)
     s = 0.0
@@ -89,6 +101,10 @@ end
 end
 @kernel jax_empty_axes_selects(u::Vector{Float64}, k::Int) = begin
     value = jax_empty_axes_select(u, k)
+    return value
+end
+@kernel jax_empty_axes_nested_branches(u::Vector{Float64}, k::Int) = begin
+    value = jax_empty_axes_nested_branch(u, k)
     return value
 end
 @kernel jax_empty_axes_matrix(u::Vector{Float64}, X::Matrix{Float64}, k::Int) = begin
@@ -188,11 +204,32 @@ end
         joint && @test r.grad ≈ fd_gradient(f, u, k) atol = 1e-6
         @test raised_bounds(run_device(src, (Float64[], 1); joint))
     end
-    # The literal read is still taken before the branch, so the branch
-    # selects between bound values.
+    # The literal read is still taken before the branch, with its check,
+    # whose guard is defined there, so the branch selects between bound
+    # values.
     text = string(jax_source(jax_empty_axes_selects; have = HAVE, want = :value))
-    @test occursin(r"\n *\w+_at_0 = \(\w+\[0\] if \w+\.size != 0 else _rk_empty_access\(", text)
+    @test occursin(r"\n *(\w+)_at_0 = \(\1\[0\] if \1\.size != 0 else _rk_empty_access\(", text)
     @test occursin("jnp.where(", text)
+    src = jax_source(jax_empty_axes_nested_branches; have = HAVE, want = :value)
+    text = string(src)
+    @test occursin(r"\n    (\w+)_at_0 = \(\1\[0\] if \1\.size != 0 else jnp\.zeros\(", text)
+    @test occursin(r"\((\w+)_at_0 if \1\.size != 0 else _rk_empty_access\(\1_at_0, ", text)
+    f = prepare(jax_empty_axes_nested_branches; have = HAVE, want = :value)
+    @test f(Float64[], 1) == 0.0
+    @test_throws BoundsError f(Float64[], 2)
+    if rk_jax_available()
+        for k in 0:1
+            r = run_device(src, (Float64[], k))
+            @test r.value == 0.0
+            @test r.grad == Float64[]
+        end
+        r = run_device(src, ([3.0], 2))
+        @test r.value == 3.0
+        @test r.grad == [1.0]
+        @test raised_bounds(run_device(src, (Float64[], 2)))
+    else
+        @test_skip false
+    end
 end
 
 @testset "a row of a matrix without rows in a loop with a data end" begin

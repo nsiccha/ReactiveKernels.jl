@@ -1734,9 +1734,10 @@ end
 # of a traced array at positions written in the source, so it has the same
 # value, and raises under the same conditions, at either place. A read that
 # may index an empty axis (`access`, a `_JaxEmptyAxisAccess` of
-# `jax_empty_axes.jl`, which is included after this file) takes its
-# empty-axis form there, its check masked by the arms' guards, so it moves
-# only where they are read.
+# `jax_empty_axes.jl`, which is included after this file) moves with its
+# check where every guard it is read under is defined there, so the arm reads
+# only the name; elsewhere it moves as the entry or a zero and keeps its check
+# where it is read (`_jax_empty_axis_hoisted`).
 function _jax_entry_before_branch(ctx::_JaxContext, x::_PyVal, parts, v::_PyVal,
                                   access = nothing)
     scope = ctx.scope
@@ -1752,12 +1753,11 @@ function _jax_entry_before_branch(ctx::_JaxContext, x::_PyVal, parts, v::_PyVal,
         outside = outside.parent
     end
     outside === scope && return v
-    read = v.code
-    if access !== nothing
-        all(g -> _jax_scope_within(outside, first(g)), _JAX_GUARDS) || return v
-        read = _jax_empty_axis_select(ctx, source, access, x.T, read,
-                                      _jax_empty_axis_zero(source, access, parts))
-    end
+    checked = access === nothing || all(g -> _jax_scope_within(outside, first(g)), _JAX_GUARDS)
+    read = access === nothing ? v.code :
+        checked ? _jax_empty_axis_select(ctx, source, access, x.T, v.code,
+                                         _jax_empty_axis_zero(source, access, parts)) :
+        _jax_empty_axis_entry(source, access, parts, v.code)
     key = (:entry_before_branch, outside, read)
     name = get(ctx.mod.helper_names, key, nothing)
     line = name === nothing ? "" : "    "^outside.indent * name * " = " * read
@@ -1772,7 +1772,8 @@ function _jax_entry_before_branch(ctx::_JaxContext, x::_PyVal, parts, v::_PyVal,
         scope === outside && break
         scope = scope.parent
     end
-    _PyVal(name, v.T, v.static, v.extent, v.limit, v.padded, v.origin, v.field_extents)
+    hoisted = _PyVal(name, v.T, v.static, v.extent, v.limit, v.padded, v.origin, v.field_extents)
+    checked ? hoisted : _jax_empty_axis_hoisted(ctx, source, access, x.T, hoisted)
 end
 # Gather the requested row (and its length, for ragged storage) before the
 # batched conditional. The gather fills inactive indices without reading a

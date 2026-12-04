@@ -99,14 +99,19 @@ def _rk_empty_access(value: Any, valid: ArrayLike, message: str) -> Any:
     return value
 """
 
+# Whether the scalar-indexed axes of `source` all have entries, which Python
+# decides while JAX traces.
+_jax_empty_axis_nonempty(source::AbstractString, access::_JaxEmptyAxisAccess) =
+    length(access.axes) == access.parts ? source * ".size != 0" :
+        join((source * ".shape[" * string(d - 1) * "] != 0" for d in access.axes), " and ")
+
 # `code`, the access `access` to the array `source` (of Julia type `T`),
-# where its scalar-indexed axes have entries, as Python decides while JAX
-# traces; else `value` behind the access's check.
+# where its scalar-indexed axes have entries; else `value` behind the
+# access's check.
 function _jax_empty_axis_select(ctx::_JaxContext, source::AbstractString,
                                 access::_JaxEmptyAxisAccess, @nospecialize(T),
                                 code::AbstractString, value::AbstractString)
-    nonempty = length(access.axes) == access.parts ? source * ".size != 0" :
-        join((source * ".shape[" * string(d - 1) * "] != 0" for d in access.axes), " and ")
+    nonempty = _jax_empty_axis_nonempty(source, access)
     _jax_helper!(ctx, "_rk_check", _JAX_CHECK)
     name = _jax_helper!(ctx, "_rk_empty_access", _JAX_EMPTY_ACCESS)
     message = repr("BoundsError: attempt to access an empty axis of " * string(T))
@@ -123,6 +128,25 @@ function _jax_empty_axis_zero(source::AbstractString, access::_JaxEmptyAxisAcces
              for d in eachindex(parts)]
     at = [d in access.axes ? "0" : parts[d] for d in eachindex(parts)]
     "jnp.zeros((" * join(shape, ", ") * ",), " * dtype * ")[" * join(at, ", ") * "]"
+end
+
+# A read `code` of `source` at `parts` taken before a branch whose arm reads
+# it under a guard not defined there (`_jax_entry_before_branch`): the entry,
+# or a zero where an indexed axis is empty, without the check, which stays
+# in the arm (`_jax_empty_axis_hoisted`).
+_jax_empty_axis_entry(source::AbstractString, access::_JaxEmptyAxisAccess, parts,
+                      code::AbstractString) =
+    _py_conditional(code, _jax_empty_axis_nonempty(source, access),
+                    _jax_empty_axis_zero(source, access, parts))
+
+# The read `hoisted` (a name bound before the branch) where the arm reads it:
+# the name, behind the access's check where an indexed axis of `source` is
+# empty. The arm then captures that number and no more.
+function _jax_empty_axis_hoisted(ctx::_JaxContext, source::AbstractString,
+                                 access::_JaxEmptyAxisAccess, @nospecialize(T), hoisted::_PyVal)
+    code = _jax_empty_axis_select(ctx, source, access, T, hoisted.code, hoisted.code)
+    _PyVal(code, hoisted.T, false, hoisted.extent, hoisted.limit, hoisted.padded, hoisted.origin,
+           hoisted.field_extents)
 end
 
 # The read `v` of `x` at `parts` in its empty-axis form where `access` asks
