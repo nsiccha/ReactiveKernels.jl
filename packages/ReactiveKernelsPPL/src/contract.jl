@@ -1996,6 +1996,8 @@ function _uncached_axis_exempt_columns(plan::StructuralPlan)
         if haskey(plan.columns, _observed_mask_name(r.response))))
     union!(modelvals, (_observed_mask_name(s.array) for s in _observed_selections(plan, plan.columns)
         if haskey(plan.columns, _observed_mask_name(s.array))))
+    union!(modelvals, (_observed_mask_name(p.name) for p in plan.external_observations
+        if haskey(plan.columns, _observed_mask_name(p.name))))
     return modelvals, managed
 end
 
@@ -2426,7 +2428,7 @@ function _read_only_by_selection(plan::StructuralPlan, name::Symbol)
         return nothing
     end
     for f in fieldnames(StructuralPlan)
-        f in (:columns, :roles, :n_obs, :submodel_scopes, :responses,
+        f in (:columns, :roles, :n_obs, :submodel_scopes, :responses, :external_observations,
             :indexed_observations, :cell_broadcasts, :frozen, :data_values, :draw_source, :documentation,
             :number_arguments, :observation_names) && continue
         visit(getfield(plan, f))
@@ -2435,6 +2437,14 @@ function _read_only_by_selection(plan::StructuralPlan, name::Symbol)
         f === :range && continue
         r.response === name && f in (:response, :label) && continue
         visit(getfield(r, f))
+    end
+    # A caller-owned law's own observation (`y .~ Categorical(p)`, or its
+    # selection `y[eachindex(y)]`) reads the array as that law's events.
+    for p in plan.external_observations
+        p.name === name || (visit(p); continue)
+        for (k, v) in pairs(p.args)
+            k === :observation || visit(v)
+        end
     end
     return !found
 end
@@ -2848,6 +2858,11 @@ end
 # and a Bool mask, retaining every axis. The neutral stored value is never an
 # observation: the generated plate guards density evaluation with the mask.
 function _prepare_missing_responses!(plan::StructuralPlan, columns::AbstractDict)
+    # A caller-owned law's observation may also be an array of arrays, whose
+    # element type does not admit `missing` itself.
+    for p in plan.external_observations
+        _prepare_missing_external_observation!(plan, columns, p)
+    end
     # Only a value that may hold `missing` changes here.
     any(v -> v isa AbstractArray && Missing <: eltype(v), values(columns)) || return columns
     names = Dict(r.response => r for r in plan.responses if r.mi_jobs === nothing)
@@ -2866,23 +2881,99 @@ function _prepare_missing_responses!(plan::StructuralPlan, columns::AbstractDict
                 "missing response $name is also read as a model value; automatic " *
                 "likelihood skipping does not define that value")
         end
-        T = Base.nonmissingtype(eltype(value))
-        # An all-Missing array carries no numeric type.
-        T === Union{} && (T = _valueless_response_eltype(r))
-        T <: Real && isconcretetype(T) || _fail(r.label,
-            "response $name needs a concrete numeric type beside Missing, got $(eltype(value))")
-        owned = Array{T}(undef, size(value))
-        map!(x -> ismissing(x) ? one(T) : convert(T, x), owned, value)
-        columns[name] = owned
-        # A response whose type admits `missing` has its presence mask however
-        # many entries are missing, none included: the program reads the mask,
-        # so one program serves every absence pattern of that type.
-        maskname = _observed_mask_name(name)
-        haskey(columns, maskname) && _fail(r.label, "data name $maskname is reserved for observation presence")
-        columns[maskname] = Array(present)
+        _own_present_entries!(columns, name, value, present,
+            _valueless_response_eltype(r), r.label, "response")
     end
     return columns
 end
+
+# The owned numeric storage and presence mask of an observed array whose type
+# admits `missing`: `valueless` is the element type of an array that carries
+# none (all entries `Missing`).
+function _own_present_entries!(columns::AbstractDict, name::Symbol, value::AbstractArray,
+        present::AbstractArray{Bool}, valueless::Type, label, what::String)
+    T = Base.nonmissingtype(eltype(value))
+    # An all-Missing array carries no numeric type.
+    T === Union{} && (T = valueless)
+    T <: Real && isconcretetype(T) || _fail(label,
+        "$what $name needs a concrete numeric type beside Missing, got $(eltype(value))")
+    owned = Array{T}(undef, size(value))
+    map!(x -> ismissing(x) ? one(T) : convert(T, x), owned, value)
+    columns[name] = owned
+    # An observation whose type admits `missing` has its presence mask however
+    # many entries are missing, none included: the program reads the mask,
+    # so one program serves every absence pattern of that type.
+    maskname = _observed_mask_name(name)
+    haskey(columns, maskname) && _fail(label, "data name $maskname is reserved for observation presence")
+    columns[maskname] = Array(present)
+    return columns
+end
+
+# A caller-owned law observed with `.~` scores every entry of its array as
+# one event: `y .~ Categorical(p)` over given probabilities (the
+# `LogDensity` route of `_vector_observation_rhs`), `y .~ Categorical.(ps)`,
+# a plate's `y[i] ~ Categorical(p)`, or `y .~ LogDensity.(f, …)`. Its
+# missing entries are skipped as a response's are: owned storage beside a
+# presence mask, which its density plate reads (`_external_density_statements`).
+# Its observation is the array itself or a selection of it (`y[2:4]`,
+# `y[eachindex(y)]`), whose entries are entries of that array.
+function _external_observation_maskable(plan::StructuralPlan, p)
+    p.args.broadcast || return false
+    _cell_broadcast_observation(plan, p.name) && return false
+    observation = get(p.args, :observation, p.name)
+    return observation === p.name ||
+        Meta.isexpr(observation, :ref) && observation.args[1] === p.name
+end
+
+# The element type of an external observation's array that carries no value:
+# a categorical law observes integer labels; another caller-owned law
+# receives Float64 values, as an absent observation does.
+_valueless_external_eltype(p) =
+    _mentions(p.args.rhs, GlobalRef(@__MODULE__, :_ppl_categorical_logdensity)) ? Int : Float64
+_mentions(ex, target) = ex == target || ex isa Expr && any(a -> _mentions(a, target), ex.args)
+
+function _prepare_missing_external_observation!(plan::StructuralPlan, columns::AbstractDict, p)
+    maskable = _external_observation_maskable(plan, p)
+    for name in _external_observation_names(p)
+        value = get(columns, name, nothing)
+        value isa AbstractArray || continue
+        if !(Missing <: eltype(value))
+            # An array of arrays (`words[m] .~ Categorical(q)` in a plate):
+            # presence covers the entries of the observed array, so an inner
+            # array's missing entry would reach the law.
+            _holds_missing(value) && _fail(p.label, "observation $name holds arrays " *
+                "with missing entries, which this observation cannot skip; bind only " *
+                "present entries")
+            continue
+        end
+        present = .!ismissing.(value)
+        if !maskable
+            # The law's events are not the array's entries here, so neither
+            # skipping a missing entry (which changes its event) nor dropping
+            # its event (which drops the event's present entries) observes
+            # what the statement says. Binding refuses instead of evaluating
+            # the law at `missing`.
+            all(present) && continue
+            _fail(p.label, "observation $name holds missing entries, but " *
+                _external_event_span(plan, p) * ", so a missing entry cannot be " *
+                "skipped on its own; observe the entries one by one with `.~` under " *
+                "a law of one entry, or bind only complete events")
+        end
+        all(present) || _read_only_by_selection(plan, name) || _fail(p.label,
+            "missing observation $name is also read as a model value; automatic " *
+            "likelihood skipping does not define that value")
+        _own_present_entries!(columns, name, value, present,
+            _valueless_external_eltype(p), p.label, "observation")
+    end
+    return columns
+end
+
+_external_event_span(plan, p) =
+    !p.args.broadcast ? "its undotted `~` scores the whole array as one event" :
+    _cell_broadcast_observation(plan, p.name) ?
+        "it is observed one array per index, each array one event" :
+        "its statement observes `$(get(p.args, :observation, p.name))`, " *
+        "whose events each span several entries"
 
 # Selected observation arguments have private gensym producers, one per
 # argument in _desugar_selected_plate. Their cell locals belong to that
@@ -9962,9 +10053,21 @@ function _route_conditioned_values!(plan, columns)
             columns[input] = pop!(columns, name)
         end
         haskey(columns, input) || _fail(:condition, "missing observed value $name")
+        # A conditioned declaration (`y ~ MvNormal(m, S)`, `y ~ LogDensity(f, …)`,
+        # `y[1:n] .~ D`) observes its declared value whole: there are no
+        # presence lanes to skip a missing entry, and evaluating its law at
+        # `missing` defines no density.
+        _holds_missing(columns[input]) && _fail(name, "observation $name holds missing " *
+            "entries, but its declaration observes the whole value, so a missing entry " *
+            "cannot be skipped on its own; observe the entries one by one with `.~` " *
+            "under a law of one entry, or bind only complete values")
     end
     return columns
 end
+
+# `missing`, or an array holding it at any depth (`[[1, missing], [2]]`).
+_holds_missing(x) = x === missing || x isa AbstractArray &&
+    (Missing <: eltype(x) ? any(ismissing, x) : !(eltype(x) <: Number) && any(_holds_missing, x))
 
 function _validate_conditioned_values(plan::StructuralPlan)
     # Definitions already have a graph value and are validated as factors;

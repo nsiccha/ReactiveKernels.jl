@@ -273,6 +273,7 @@ const _PPL_TEST_FILES = (
     "test_capability_stream_latents.jl",
     "test_capability_ranges.jl",
     "test_missing_observations.jl",
+    "test_missing_categorical_labels.jl",
     "test_plate_response_values.jl",
     "test_latent_reductions.jl",
     "test_capability_ranged_ordinals.jl",
