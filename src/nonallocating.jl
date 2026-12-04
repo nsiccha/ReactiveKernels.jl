@@ -1557,15 +1557,71 @@ end
 # `lhs = (__callables__[i])(callargs...)` takes the step rule; everything else
 # (a constant's read, the inlined plates, scans and cells, lane-filling
 # sources, control flow) is kept.
+#
+# `types` follows the program statement by statement. A value of the plan
+# (`value_names`) keeps its planned type wherever the program assigns it. Any
+# other local, such as a scan's carry, its sequence element or a value of its
+# step body, is typed by the statement that assigns it: by that statement's
+# decomposition, or, for a statement kept as it is, by the static type of its
+# right-hand side (`_nonalloc_kept_type`). The steps of a scan's peeled first
+# step read such locals; untyped, each kept a `Ref{Any}` slot. A statement
+# that assigns such a local again (the carry's update, a loop) first drops its
+# type, since the new value's type may differ.
 function _nonalloc_statement!(prog::_StepProgram, recipes::Vector{Recipe},
-                              types::Dict{Symbol,Any}, stmt)
+                              types::Dict{Symbol,Any}, stmt, value_names::Set{Symbol})
+    _nonalloc_forget_locals!(types, value_names, stmt)
+    out = _nonalloc_statement_steps!(prog, recipes, types, stmt, value_names)
+    if length(out) == 1 && out[1] === stmt && Meta.isexpr(stmt, :(=), 2) &&
+            stmt.args[1] isa Symbol && !(stmt.args[1] in value_names)
+        T = _nonalloc_kept_type(prog, recipes, types, stmt.args[2])
+        T isa Type && T !== Any && (types[stmt.args[1]] = T)
+    end
+    out
+end
+
+# The static type of the value a kept statement assigns: an inlined recipe's
+# result over its arguments' types, as the step rule types a recipe call
+# (`_nonalloc_step!`), or else the expression's own (`_nonalloc_expr_type`).
+function _nonalloc_kept_type(prog::_StepProgram, recipes::Vector{Recipe},
+                             types::Dict{Symbol,Any}, rhs)
+    inlined = _inline_statement_call(rhs)
+    inlined === nothing && return _nonalloc_expr_type(types, rhs)
+    i, args = inlined
+    1 <= i <= length(recipes) && length(args) == length(recipes[i].inputs) ||
+        return Any
+    _static_type(prog.ops[i], _nonalloc_argument_types(types, args)...)
+end
+
+# Drop the type of every local that `ex` assigns, other than the plan's values.
+function _nonalloc_forget_locals!(types::Dict{Symbol,Any}, value_names::Set{Symbol}, ex)
+    ex isa Expr || return types
+    ex.head in (:(=), :+=, :-=, :*=, :/=) && length(ex.args) == 2 &&
+        _nonalloc_forget_assigned!(types, value_names, ex.args[1])
+    for arg in ex.args
+        _nonalloc_forget_locals!(types, value_names, arg)
+    end
+    types
+end
+function _nonalloc_forget_assigned!(types::Dict{Symbol,Any}, value_names::Set{Symbol}, lhs)
+    if lhs isa Symbol
+        lhs in value_names || delete!(types, lhs)
+    elseif Meta.isexpr(lhs, :tuple)
+        foreach(name -> _nonalloc_forget_assigned!(types, value_names, name), lhs.args)
+    elseif Meta.isexpr(lhs, :(::), 2)
+        _nonalloc_forget_assigned!(types, value_names, lhs.args[1])
+    end
+    types
+end
+
+function _nonalloc_statement_steps!(prog::_StepProgram, recipes::Vector{Recipe},
+                                    types::Dict{Symbol,Any}, stmt, value_names::Set{Symbol})
     if _is_plate_block(stmt)
         # The marked block includes work shared by the entire plate. Give its
         # straight-line statements the usual destinations inside the existing
         # nonempty guard. The cell loop keeps its own storage protocol.
         body = Expr(:block, first(stmt.args))
         for statement in stmt.args[2:end]
-            append!(body.args, _nonalloc_statement!(prog, recipes, types, statement))
+            append!(body.args, _nonalloc_statement!(prog, recipes, types, statement, value_names))
         end
         return Any[body]
     end
@@ -1577,7 +1633,7 @@ function _nonalloc_statement!(prog::_StepProgram, recipes::Vector{Recipe},
             statements = Meta.isexpr(arm, :block) ? arm.args : Any[arm]
             body = Any[]
             for statement in statements
-                append!(body, _nonalloc_statement!(prog, recipes, localtypes, statement))
+                append!(body, _nonalloc_statement!(prog, recipes, localtypes, statement, value_names))
             end
             push!(arms, Expr(:block, body...))
             push!(armtypes, localtypes)
@@ -1662,6 +1718,18 @@ function _nonalloc_cell_broadcast!(prog::_StepProgram, types::Dict{Symbol,Any},
     stmts
 end
 
+# The expression an `@inbounds` read (`_inbounds_value`) evaluates, such as a
+# scan step's read of its sequence element: `nothing` for any other expression.
+function _inbounds_read(ex::Expr)
+    ex.head === :block || return nothing
+    args = filter(a -> !(a isa LineNumberNode), ex.args)
+    length(args) == 4 && Meta.isexpr(args[1], :inbounds) &&
+        Meta.isexpr(args[3], :inbounds) && Meta.isexpr(args[2], :local, 1) &&
+        Meta.isexpr(args[2].args[1], :(=), 2) &&
+        args[2].args[1].args[1] === args[4] || return nothing
+    args[2].args[1].args[2]
+end
+
 # The static type of a program expression over names of known value types:
 # `Any` when a name, a callee or a call's result is unknown.
 function _nonalloc_expr_type(types::Dict{Symbol,Any}, ex)
@@ -1670,6 +1738,10 @@ function _nonalloc_expr_type(types::Dict{Symbol,Any}, ex)
         _nonalloc_constant_type(getglobal(ex.mod, ex.name)) : Any
     ex isa QuoteNode && return _nonalloc_constant_type(ex.value)
     ex isa Expr || return _nonalloc_constant_type(ex)
+    read = _inbounds_read(ex)
+    read === nothing || return _nonalloc_expr_type(types, read)
+    ex.head === :ref && return _static_type(getindex,
+        (_nonalloc_expr_type(types, a) for a in ex.args)...)
     ex.head === :call && ex.args[1] isa GlobalRef || return Any
     f = ex.args[1]
     isdefined(f.mod, f.name) && isconst(f.mod, f.name) || return Any
@@ -2126,8 +2198,11 @@ function _nonallocating_program(p::Plan; have_types = nothing,
     # The statement walker is shared across graph sizes; the executable tables
     # below still retain their exact tuple types.
     recipe_list = collect(Recipe, recipes)
+    # The plan's values keep their planned types; the walker types every other
+    # local by the statement that assigns it (`_nonalloc_statement!`).
+    value_names = Set{Symbol}(keys(types))
     for stmt in ast.args[2].args
-        append!(body.args, _nonalloc_statement!(prog, recipe_list, types, stmt))
+        append!(body.args, _nonalloc_statement!(prog, recipe_list, types, stmt, value_names))
     end
     # The same stable forms as `prepare` (`stable_rewrites.jl`). After the step
     # rule, whose decomposition spells out the fused sources `prepare` inlines:
