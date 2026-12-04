@@ -16,6 +16,20 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.1.335
+
+A computed bound of a broadcast array prior is its named definition, as a
+scalar prior's already is: `s[1:K] .~ restricted.(Normal(0, 2), max(0.0, lo),
+hi)` and `truncated.(D, lo + 1, hi)` lower as if `s_lower = max(0.0, lo)` were
+written first, instead of failing with `truncation bounds must be literals`.
+The bound may be a number shared by every element or an array with one bound
+per element (a literal array included); a data-only bound is computed at
+binding and a parameter-dependent one in the graph. A changed data bound needs
+no relowering, and its value is never written into the program; as for a bound
+written as a name, a shared bound's finiteness still selects the transform when
+the data are bound. Vector density factors (`d .~ restricted.(…)`) take the
+same bounds.
+
 ## 0.1.334
 
 Scoped `merge` overrides can replace array rows with an explicit `@plate`
