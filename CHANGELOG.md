@@ -16,6 +16,17 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.521
+
+A typed kernel reached through another kernel's call keeps its argument
+check, in a plate cell or not. When `outer` calls `middle`, which passes a
+computed value to `inner(x::Matrix{Float64})`, a value outside the declared
+type now raises the same `MethodError` as a direct `inner` call, also for an
+empty array and for each active cell of a plate. Previously that second splice
+merged the call's checked result with `inner`'s own result, so the plan computed
+it without the check and accepted, for example, a `Matrix{Float32}`. Accepted
+values, derivatives and empty plates are unchanged.
+
 ## 0.1.520
 
 On Julia 1.12 and later, a plate cell whose `if` condition takes no operand

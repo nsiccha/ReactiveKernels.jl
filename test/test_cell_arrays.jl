@@ -305,6 +305,69 @@ gathered_rows_data(groups, n) = (rows = [collect(g:groups:n) for g in 1:groups],
     @test ad_gradient(ad_matrix, column) ≈ 4sum(column .+ row; dims=2)
 end
 
+# A computed array passed to a typed kernel, from a kernel that is itself
+# called by another kernel: one splice deeper than `array_columns` is in
+# `event_columns`. The typed formal's check belongs to the call however deep
+# it is spliced, in a plate cell or not.
+@kernel checked_scaled_table(x, scale) = begin
+    scaled = scale .* x
+    table = hcat(scaled, scaled)
+    total = column_squares(table)
+    return total
+end
+@kernel checked_scaled_events(groups, scale) = begin
+    values = plate(eachindex(groups)) do event
+        checked_scaled_table(groups[event], scale)
+    end
+    total::Float64 = sum(values)
+    return total
+end
+@kernel checked_scaled_call(x, scale) = begin
+    total = checked_scaled_table(x, scale)
+    return total
+end
+@testset "a typed kernel reached through another kernel keeps its argument check" begin
+    reference(xs, s) = sum(x -> 2sum(v -> abs2(s * v), x; init=0.0), xs; init=0.0)
+    derivative(xs, s) = sum(x -> 4s * sum(v -> abs2(1.0 * v), x; init=0.0), xs; init=0.0)
+    events(bound, groups, s) = bound ?
+        prepare(checked_scaled_events; bound=(; groups))(s) :
+        prepare(checked_scaled_events)(groups, s)
+    rejection(f) = try f(); nothing catch e; e end
+    for bound in (false, true)
+        # Each active cell refuses its Float32 table as the direct call does,
+        # an empty table included.
+        for x in (Float32[], Float32[0.2], Float32[0.2, -0.4])
+            expected = rejection(() -> prepare(column_squares)(hcat(0.6f0 .* x, 0.6f0 .* x)))
+            @test expected isa MethodError
+            for err in (rejection(() -> events(bound, [x], 0.6f0)),
+                        rejection(() -> prepare(checked_scaled_call)(x, 0.6f0)))
+                @test err isa MethodError
+                @test err.f == expected.f && err.args == expected.args
+            end
+        end
+        # An empty outer plate evaluates no cell, and so no check.
+        @test events(bound, Vector{Float32}[], 0.6f0) == 0.0
+        # Accepted tables (a Float64 scale promotes a Float32 cell) give native
+        # Julia's values and ordinary reverse derivatives.
+        for data in ([[0.2, -0.4], Float64[], [0.7]], Vector{Float64}[], [Float32[0.2, 0.4]])
+            k = bound ? prepare(checked_scaled_events; bound=(; groups=data)) :
+                prepare(checked_scaled_events)
+            inputs = bound ? (0.6,) : (data, 0.6)
+            @test k(inputs...) ≈ reference(data, 0.6)
+            ad = prepare_ad(k, AutoEnzyme(; mode=Enzyme.Reverse), inputs...; active=:scale)
+            @test ad_gradient(ad, inputs...) ≈ derivative(data, 0.6)
+        end
+    end
+    @test prepare(checked_scaled_call)([0.2, -0.4], 0.6) ≈ reference([[0.2, -0.4]], 0.6)
+    # More and wider events keep the event loop and grow no emitted body.
+    cache = PreparationCache()
+    small = prepare!(cache, checked_scaled_events; bound=(; groups=[ones(2) for _ in 1:3]))
+    large = prepare!(cache, checked_scaled_events; bound=(; groups=[ones(5) for _ in 1:60]))
+    shape = prepared_structure(small.ast)
+    @test shape == prepared_structure(large.ast)
+    @test shape.depth > 0
+end
+
 function event_allocations(groups, spec=event_columns)
     k = prepare(spec; bound=(; groups))
     ad = prepare_ad(k, AutoEnzyme(; mode=Enzyme.Reverse), 0.6; active=:scale)
