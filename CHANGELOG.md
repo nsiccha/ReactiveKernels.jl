@@ -16,6 +16,21 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.526
+
+Native lowering composes nonescaping array expressions through concrete array
+argument declarations without allocating the represented dense arrays. The
+checks retain the authored types and report the original dense arguments on
+failure. Queries and user-defined checks still observe the authored storage.
+
+Plate composition recognizes numerical cell results and collected loop indices,
+including gathers through those indices. Computed formal checks retain their
+ordering while native array views supply element-type evidence for guarded
+loops. These restore repeated-cell reductions and vectorized likelihood loops
+without changing the ordinary Enzyme reverse path. Collected `eachindex`
+iterators count as axes even for a zero-dimensional Cartesian iterator; if its
+cell returns a collection, composition passes that collection as the cell value.
+
 ## 0.1.525
 
 `jax_source` modules trace a scalar index into an empty axis in code the

@@ -45,6 +45,20 @@ An authored plate with only scalar operands evaluates one cell, following
 Julia's zero-axis broadcast. Rebinding the same source to array operands
 supplies broadcast axes normally.
 
+Native lowering composes adjacent plates when their declarations or operations
+establish an array axis or a numerical cell result. Collected loop indices
+(`collect(a:b)`, `collect(axes(x, d))`, and `collect(eachindex(x))`) count as axes,
+as do gathers through declared vector indices. A zero-dimensional `eachindex`
+iterator is also treated as an axis here: if its cell returns a collection,
+composition passes that collection as the cell value to its consumer.
+
+Nonescaping `fill`, concatenation, and supported arithmetic broadcasts can stay
+unmaterialized through an embedded kernel's concrete array argument check. The
+check uses the type of the dense array the expression represents; a rejected
+argument is reported as that dense array. Selecting the intermediate as a query
+result still returns its authored array, and user-defined checks retain access
+to its storage.
+
 A literal power also retains Julia's lowering: `x .^ -1` and `(^).(x, -1)`
 use `Base.literal_pow`, so integer entries produce floating-point inverses.
 An exponent supplied at runtime, or a call through an alias such as
