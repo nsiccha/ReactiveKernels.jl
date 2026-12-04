@@ -1077,8 +1077,10 @@ from a binding and [`bind_data`](@ref)'s `frozen` keyword binds in place of
 evaluating them. `values` holds each definition's value. `inputs` describes
 each data input those definitions read, as `(type, size)`: the type the
 program declares for it (`Vector{Float64}`, `Float64`, …) and its size, never
-its values. A binding that leaves such an input out binds it absent with that
-type and size, so the program is the one a binding with the input generates.
+its values. Arrays of arrays also record `elements`, the same descriptors
+recursively for their elements, retaining ragged shapes. A binding that leaves
+such an input out binds it absent with that type and size, so the program is
+the one a binding with the input generates.
 """
 struct FrozenValues
     values::NamedTuple
@@ -2461,7 +2463,10 @@ Base.showerror(io::IO, e::AbsentObservationError) = print(io,
 struct _AbsentArray{T,N} <: AbstractArray{T,N}
     name::Symbol        # the absent observation this value comes from
     dims::NTuple{N,Int}
+    elements::Union{Nothing,Array} # nested type/shape descriptors, never values
 end
+_AbsentArray{T,N}(name::Symbol, dims::NTuple{N,Int}) where {T,N} =
+    _AbsentArray{T,N}(name, dims, nothing)
 struct _AbsentNumber{T<:Real} <: Real
     name::Symbol
 end
@@ -2489,15 +2494,21 @@ _absent_cells(name::Symbol, ::Type{A}, cells) where {A<:AbstractArray} =
 
 Base.size(a::_AbsentArray) = a.dims
 Base.IndexStyle(::Type{<:_AbsentArray}) = IndexCartesian()
-Base.getindex(a::_AbsentArray{T,N}, ::Vararg{Int,N}) where {T,N} =
-    throw(AbsentObservationError(a.name))
+function Base.getindex(a::_AbsentArray{T,N}, I::Vararg{Int,N}) where {T,N}
+    a.elements === nothing && throw(AbsentObservationError(a.name))
+    return _frozen_input_stub(a.name, a.elements[I...])
+end
 # Slicing reads no element: a selection of an absent value is absent, with
 # the selection's shape (an `@plate` observation measures its rows this way).
 function Base.getindex(a::_AbsentArray{T}, I...) where {T}
     J = to_indices(a, I)
-    all(j -> j isa Integer, J) && throw(AbsentObservationError(a.name))
+    if all(j -> j isa Integer, J)
+        a.elements === nothing && throw(AbsentObservationError(a.name))
+        return _frozen_input_stub(a.name, a.elements[J...])
+    end
     dims = map(length, Base.index_shape(J...))
-    return _AbsentArray{T,length(dims)}(a.name, dims)
+    elements = a.elements === nothing ? nothing : a.elements[J...]
+    return _AbsentArray{T,length(dims)}(a.name, dims, elements)
 end
 Base.show(io::IO, a::_AbsentArray) = print(io, "absent `", a.name, "` (",
     join(a.dims, "×"), " ", eltype(a), ")")
@@ -8839,8 +8850,14 @@ function _classify_reads!(whole::Set{Symbol}, per_obs::Set{Symbol}, ex,
             visit(ex.args[2], inside)
             visit(ex.args[3], true)
         elseif _is_plate_column_expr(ex)
+            # An explicit iterator owns the plate's lane axis. Zipped local
+            # columns have one value per lane, independently of response
+            # rows, just like values captured whole by the cell. An implicit
+            # observation plate still inherits its consumer's row context.
+            lane_context = inside || _selected_plate_indices(ex) !== nothing ||
+                _level_plate_axis(ex) !== nothing
             for a in ex.args[1].args[2:end]
-                visit(a, inside)
+                visit(a, lane_context)
             end
             # The cell reads each value it closes over whole.
             for a in _plate_column_captures(ex)
@@ -9267,7 +9284,14 @@ _definition_read_orders(plan::StructuralPlan, supplied::Tuple = ()) =
 # its value.
 function _absent_definition_value(nm::Symbol, source::Symbol, exprs, vector_defs,
         plan::StructuralPlan, columns::AbstractDict; frozen::NamedTuple = (;))
-    surrogate(v::_AbsentArray) = ones(eltype(v), v.dims)
+    function surrogate(v::_AbsentArray)
+        v.elements === nothing && return ones(eltype(v), v.dims)
+        out = Array{eltype(v)}(undef, v.dims)
+        for i in eachindex(out)
+            out[i] = surrogate(_frozen_input_stub(v.name, v.elements[i]))
+        end
+        return out
+    end
     surrogate(v::_AbsentNumber{T}) where {T} = one(T)
     surrogate(v) = v
     memo = Dict{Symbol,Any}(pairs(frozen))
@@ -9288,7 +9312,7 @@ function _absent_definition_value(nm::Symbol, source::Symbol, exprs, vector_defs
             sprint(showerror, e) * ". Supply `$source`."))
     end
     v isa Real && return _AbsentNumber{typeof(v)}(source)
-    v isa AbstractArray && return _AbsentArray{eltype(v),ndims(v)}(source, size(v))
+    v isa AbstractArray && return _frozen_input_stub(source, _frozen_input_info(v))
     return v
 end
 

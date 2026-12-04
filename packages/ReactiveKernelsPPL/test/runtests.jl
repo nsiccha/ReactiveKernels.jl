@@ -357,6 +357,7 @@ const _PPL_TEST_FILES = (
     "test_plate_column_compositions.jl",
     "test_plate_cell_once.jl",
     "test_cell_value_cuts.jl",
+    "test_cell_binding.jl",
     "test_index_endpoints.jl",
     "test_value_positions.jl",
     "test_base_value_names.jl",

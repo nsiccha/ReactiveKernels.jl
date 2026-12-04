@@ -16,6 +16,14 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.1.332
+
+Binding an explicitly indexed plate keeps private cell columns on the plate's
+own axis when its cell count differs from the response row count. Frozen
+preprocessing can replay without nested array training inputs: `FrozenValues`
+retains recursive type and shape descriptors, including ragged element shapes,
+and no training values. Supplied public cell values remain query boundaries.
+
 ## 0.1.331
 
 Per-cell `LKJCholesky` JAX emission accepts the built-in lower and upper

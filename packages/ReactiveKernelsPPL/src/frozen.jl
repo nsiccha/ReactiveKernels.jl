@@ -24,7 +24,8 @@ HSGP interval), which `bound.columns` does not hold. Each uses the binding's
 existing result or is evaluated on first demand from `bound`'s data;
 a definition `bound` itself
 froze keeps its frozen value. The result also records the type and size of
-every data input those definitions read (never its values), so a binding
+every data input those definitions read, including nested array shapes
+(never its values), so a binding
 that omits such an input still generates the same program.
 
 Extract the data-only definitions from the fitted binding, then pass the
@@ -115,14 +116,23 @@ end
 # The type a program declares for a data input (`_data_arg`) and its size.
 _frozen_input_info(v::_AbsentNumber{T}) where {T} = (type = T, size = ())
 _frozen_input_info(v::Number) = (type = typeof(v), size = ())
-_frozen_input_info(v::AbstractArray{T,N}) where {T,N} = (type = Array{T,N}, size = size(v))
+function _frozen_input_info(v::AbstractArray{T,N}) where {T,N}
+    info = (type = Array{T,N}, size = size(v))
+    return T <: AbstractArray ?
+        (; info..., elements = map(_frozen_input_info, Array(v))) : info
+end
+function _frozen_input_info(v::_AbsentArray{T,N}) where {T,N}
+    info = (type = Array{T,N}, size = size(v))
+    return v.elements === nothing ? info : (; info..., elements = v.elements)
+end
 
 # An omitted frozen input's absent stand-in: the type and size `info`
 # records, no values.
 function _frozen_input_stub(name::Symbol, info)
     T, dims = info.type, Tuple(info.size)
-    T isa Type && T <: AbstractArray && length(dims) == ndims(T) &&
-        return _AbsentArray{eltype(T),ndims(T)}(name, dims)
+    if T isa Type && T <: AbstractArray && length(dims) == ndims(T)
+        return _AbsentArray{eltype(T),ndims(T)}(name, dims, get(info, :elements, nothing))
+    end
     T isa Type && T <: Real && isempty(dims) && return _AbsentNumber{T}(name)
     _fail(:bind, "frozen input `$name` records type $(repr(T)) and size " *
         "$(repr(dims)), which no data value has")
