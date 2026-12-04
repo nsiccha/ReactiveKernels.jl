@@ -267,11 +267,19 @@ end
 end
 
 @testset "trials stay nonnegative integer data" begin
-    # refused: a trial count is discrete data; a value computed from a
-    # sampled parameter has no Binomial meaning (Binomial support)
-    @test_throws SurfaceLoweringError _tv_model(
-        Expr(:block, :(c ~ Normal(0, 1)), :(n = 5 + c), _TV_BINOMIAL.args...),
-        (; x = _TV_X, y = _TV_Y))
+    # refused: a trial count holds integers; a value computed from a
+    # real-valued parameter has no Binomial meaning (Binomial support). Trials
+    # computed from integer state are admitted (test_latent_trials.jl).
+    err = try
+        _tv_model(Expr(:block, :(c ~ Normal(0, 1)), :(n = 5 + c), _TV_BINOMIAL.args...),
+            (; x = _TV_X, y = _TV_Y))
+        nothing
+    catch e
+        e
+    end
+    @test err isa ContractValidationError
+    @test occursin("trials n must hold integers: it reads a real-valued parameter",
+        sprint(showerror, err))
     # refused: Binomial trials must be a nonnegative integer (Binomial support)
     @test_throws ContractValidationError _tv_model(_TV_BINOMIAL,
         (; x = _TV_X, y = _TV_Y, n = 5.0))

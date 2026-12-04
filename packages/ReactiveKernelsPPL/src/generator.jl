@@ -2815,6 +2815,8 @@ function _indexed_row_operands(r, plan)
             r.mixture_scales..., r.mixture_trials...)
         if slot isa ScalePredictorRef
             push!(rows, slot.predictor)
+        elseif slot isa TrialsValue
+            push!(rows, slot.name)
         elseif slot isa Symbol
             push!(rows, slot)
         end
@@ -3823,6 +3825,10 @@ function _thread_ref!(inputs::Vector{Any}, ref, as_int::Bool = false)
     end
     return as_int ? Int(ref) : Float64(ref)
 end
+# Trials read from the model's integer state: the cell reads that value as
+# it reads a data column, one entry per observation or one shared number.
+_thread_ref!(inputs::Vector{Any}, ref::TrialsValue, as_int::Bool = false) =
+    _thread_ref!(inputs, ref.name, as_int)
 
 # A weighted cell. A cell that is a lazy branch keeps the branch as its own
 # cell statement (`_ppl_arm = c ? a : b`) with the weight applied after it:

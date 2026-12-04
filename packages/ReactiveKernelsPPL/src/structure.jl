@@ -1053,6 +1053,7 @@ function _structure_role(ctx::_SRContext, role::Symbol, value)
         return _SRRole(role, :constant, value, nothing)
     end
     value isa ScalePredictorRef && (value = value.predictor)
+    value isa TrialsValue && (value = value.name)
     value isa Symbol || return _SRRole(role, :computed, value, _sr_expr(ctx, value))
     a = _sr_symbol(ctx, value)
     feeds = haskey(ctx.entries, value) ? :parameter : _sr_isdata(a) ? :data : :computed
