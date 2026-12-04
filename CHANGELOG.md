@@ -16,6 +16,20 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.516
+
+Derivative warnings and refusals (`type_stability` at `:all`, `ad_allocations`)
+name the callers of a function Enzyme differentiates on its own. Before, a
+finding inside such a function called from several places listed source lines
+only up to that function, so a refusal did not say which statement reached it.
+Where the loaded Enzyme has the dogfood repair `derivative_report_call_sites`,
+the message now lists the finding's call sites under its frames, nested, each
+with its own source lines (an `@noinline` helper called from statements `u`
+and `w` names `rk:u:1` and `rk:w:1`). Call sites Enzyme shares between sites
+print once. With any other Enzyme the messages are unchanged. The
+`ADDerivativeReport` docstring and the AD guide describe a finding's
+`call_sites` and `Enzyme.call_chains`.
+
 ## 0.1.515
 
 The type-stability audit follows a `Dict`'s lazy `get!` default callback.
