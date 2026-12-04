@@ -3211,8 +3211,17 @@ end
 # generators and closures are not entered, and the parts apply the authored
 # operations to the same operands, so values are unchanged. `kernel` itself
 # when nothing splits.
+#
+# A step that owns a plate, a scan or an embedded kernel is not split. Scan
+# lowerings embed the step's own body, so `prepare` has already lowered that
+# nested region into it. Preparing the split step with one operation per recipe
+# would put the region back as a call of its fallback loop, and its sources no
+# longer pair with the step's recipes. The plan's operations decide this: a
+# lowered step's operation table can coincide with its recipe count.
 function _scan_split_shared(kernel, atomic, history::Bool)
     p = kernel.plan
+    any(r -> r.op isa _LoweredOnlyOp || _embedded_kernel(r.op) !== nothing,
+        p.recipes) && return kernel
     shared = Set{ValueId}(canon_id(p.graph, p.have[i].id)
                           for i in 2:(length(p.have) - history) if i in atomic)
     isempty(shared) && return kernel

@@ -79,6 +79,72 @@ function reference_cells(z, rows, steps, phi)
     total
 end
 
+# A step that owns a plate: `field[i]` reads shared operands only, so the step's
+# output has a part to split, and the plate in the same step stays native code.
+@kernel function step_plate(field::Vector{Float64}, w::Vector{Float64})
+    cells = plate(1:4) do i
+        path = scan(1:2; init = 0, history = 0.0) do carry, c, earlier
+            offset = 4 * (c - 1)
+            inner = plate(1:2) do p
+                return w[p] * field[p + offset]
+            end
+            (carry, sum(inner) * field[i])
+        end
+        return sum(path)
+    end
+    return sum(cells)
+end
+
+# The same with a scan in the step instead of a plate.
+@kernel function step_scan(field::Vector{Float64}, w::Vector{Float64})
+    cells = plate(1:4) do i
+        path = scan(1:2; init = 0.0) do carry, c
+            offset = 4 * (c - 1)
+            inner = scan(1:2; init = 0.0) do total, p
+                next = total + w[p] * field[p + offset]
+                (next, next)
+            end
+            (carry, sum(inner) * field[i])
+        end
+        return sum(path)
+    end
+    return sum(cells)
+end
+
+# A gather of shared values beside the step's plate.
+@kernel function step_plate_gather(field::Vector{Float64}, w::Vector{Float64},
+        rows::Vector{Int})
+    path = scan(1:2; init = 0.0) do carry, c
+        inner = plate(1:2) do p
+            return w[p] * field[p + 4 * (c - 1)]
+        end
+        next = carry + sum(inner) * field[rows][c]
+        (next, next)
+    end
+    return sum(path)
+end
+
+function reference_step(field, w)
+    sum(sum(w[p] * field[p + 4 * (c - 1)] for p in 1:2) * field[i]
+        for c in 1:2, i in 1:4)
+end
+function reference_step_scan(field, w)
+    total = 0.0
+    for i in 1:4, c in 1:2
+        a = w[1] * field[1 + 4 * (c - 1)]
+        total += (2a + w[2] * field[2 + 4 * (c - 1)]) * field[i]
+    end
+    total
+end
+function reference_step_gather(field, w, rows)
+    carry, total = 0.0, 0.0
+    for c in 1:2
+        carry += sum(w[p] * field[p + 4 * (c - 1)] for p in 1:2) * field[rows][c]
+        total += carry
+    end
+    total
+end
+
 const AD = AutoEnzyme(; mode = Enzyme.Reverse)
 
 @testset "a scan step computes a shared gather once" begin
@@ -162,5 +228,30 @@ end
         push!(allocated, @allocated k(z, rows, steps))
     end
     @test allocated[2] <= 10 * allocated[1] + 4096
+end
+
+@testset "a step's nested plate or scan stays native code beside a shared part" begin
+    field = sin.(1:8)
+    w = [1.5, -0.5]
+    rows = [3, 1]
+    for (kernel, reference, args) in ((step_plate, reference_step, (field, w)),
+            (step_scan, reference_step_scan, (field, w)),
+            (step_plate_gather, reference_step_gather, (field, w, rows)))
+        k = prepare(kernel; type_stability = :error)
+        # The semantic fallback loop of a plate or scan is no part of the program.
+        @test !any(op -> op isa ReactiveKernels._LoweredOnlyOp, k.callables)
+        @test k(args...) ≈ reference(args...)
+        # The function is not annotated `Const`: Reverse proves it readonly.
+        shadow = zero(field)
+        Enzyme.autodiff(Enzyme.Reverse, k, Active, Duplicated(field, shadow),
+            map(Const, Base.tail(args))...)
+        expected = DifferentiationInterface.gradient(
+            x -> reference(x, Base.tail(args)...), AD, field)
+        @test shadow ≈ expected
+        ad = prepare_ad(k, AD, args...; active = :field)
+        value, gradient = ad_value_and_gradient(ad, args...)
+        @test value ≈ reference(args...)
+        @test gradient ≈ expected
+    end
 end
 end
