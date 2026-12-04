@@ -10,6 +10,7 @@ using Test
 const _PPL_TEST_FILES = (
     "test_covariance_cholesky.jl",
     "test_cell_lkj.jl",
+    "test_jax_cell_lkj.jl",
     "test_cell_lkj_slices.jl",
     "test_data_definition_cuts.jl",
     "test_alias_runtime_inputs.jl",

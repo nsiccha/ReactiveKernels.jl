@@ -62,6 +62,7 @@ _rk_py_input(x::AbstractVector{<:AbstractVector{<:Number}}) =
 _rk_py_input(x::NamedTuple) =
     "{" * join((repr(String(k)) * ": " * _rk_py_input(v) for (k, v) in pairs(x)), ", ") * "}"
 _rk_py_input(x::Tuple) = "(" * join(map(_rk_py_input, x), ", ") * (length(x) == 1 ? ",)" : ")")
+_rk_py_input(rows::AbstractVector{<:Tuple}) = "[" * join(map(_rk_py_input, rows), ", ") * "]"
 _rk_py_input(x) = _rk_py(x)
 
 # The args file of a call through `prepare_data`: `ARGS`, and `NAMES`, the

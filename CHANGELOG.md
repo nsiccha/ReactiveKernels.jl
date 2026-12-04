@@ -16,6 +16,14 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.514
+
+`jax_source` translates character literals, comparisons and fixed-tuple
+membership using Julia's packed UTF-8 `UInt32` storage. `prepare_data` accepts
+single-character strings or packed `np.uint32` values, including arrays, so
+character data can pass through ordinary JAX compilation and batching while
+remaining distinct from strings and integers in Julia comparisons.
+
 ## 0.1.513
 
 `prepare_nonallocating` retains owned destination buffers for traced indexed
