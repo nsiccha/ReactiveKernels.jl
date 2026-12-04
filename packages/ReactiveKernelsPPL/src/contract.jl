@@ -4456,8 +4456,15 @@ function _is_matrix_value(ex, plan::StructuralPlan, active = Set{Symbol}())
     return any(a -> _is_matrix_value(a, plan, active), ex.args[2:end])
 end
 
+# Base's `+`, `-`, `*` and `/`, the heads `_whole_arithmetic_calls` gives
+# arithmetic over declared values. Beside a matrix value they are the
+# whole-value arithmetic the bare operator already denotes there.
+_base_arithmetic_head(fn) = fn isa GlobalRef && fn.mod === Base &&
+    fn.name in (:+, :-, :*, :/)
+
 _is_matrix_math(ex, plan) = ex isa Expr && ex.head === :call &&
-    !isempty(ex.args) && _symbol_in(ex.args[1], (:+, :-, :*, :/)) &&
+    !isempty(ex.args) && (_symbol_in(ex.args[1], (:+, :-, :*, :/)) ||
+        _base_arithmetic_head(ex.args[1])) &&
     any(a -> _is_matrix_value(a, plan), ex.args[2:end])
 
 # `A[:, j]`: every row of a per-observation value (a derived column such

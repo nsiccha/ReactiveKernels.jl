@@ -28,6 +28,13 @@ applies to the link's argument: it refuses the same values, a whole vector
 under the link included, with the "must be numbers" refusal instead of
 Julia's `MethodError`.
 
+A product with a design matrix in a definition (`P = X * B`, also when a
+submodel returns `X * beta`) is a per-observation value again, as it was before
+a definition over declared values took Base's operators. Its rows are the
+matrix's observation rows, so a column read `P[:, j]` in a cell is a view of
+the cell's row instead of a copy. Values are unchanged; a cell query of such a
+model takes about half the time and 64 fewer bytes.
+
 ## 0.1.332
 
 Binding an explicitly indexed plate keeps private cell columns on the plate's

@@ -2860,6 +2860,18 @@ function _shape_of_expr(ex, data, detmap, memo, active,
     end
     fn isa GlobalRef && fn.mod === (@__MODULE__) && fn.name === :_bound_array_value &&
         return :array
+    # Base arithmetic beside a matrix (`_base_arithmetic_head`) is what the
+    # bare operator already is there, which never takes the dotted form:
+    # the matrix's observation rows remain the result's (`P = X * B`, read
+    # `P[:, j]`). A combination the bare rules reject stays an ordinary
+    # model-level value.
+    if _base_arithmetic_head(fn)
+        argshapes = [shape(a) for a in ex.args[2:end]]
+        if :matrix in argshapes
+            result = _shape_of_call(fn.name, argshapes)
+            result === :invalid || return result
+        end
+    end
     fn isa Symbol || return :scalar  # module/anonymous calls: model-level
     fn in REDUCTION_FNS && return :scalar
     fn === :_ppl_plate_column && return _plate_column_axis(ex) === nothing ?
