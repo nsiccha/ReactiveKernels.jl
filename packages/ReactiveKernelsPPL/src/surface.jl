@@ -2860,6 +2860,18 @@ function _shape_of_expr(ex, data, detmap, memo, active,
     end
     fn isa GlobalRef && fn.mod === (@__MODULE__) && fn.name === :_bound_array_value &&
         return :array
+    # Base arithmetic beside a matrix (`_base_arithmetic_head`) is what the
+    # bare operator already is there, which never takes the dotted form:
+    # the matrix's observation rows remain the result's (`P = X * B`, read
+    # `P[:, j]`). A combination the bare rules reject stays an ordinary
+    # model-level value.
+    if _base_arithmetic_head(fn)
+        argshapes = [shape(a) for a in ex.args[2:end]]
+        if :matrix in argshapes
+            result = _shape_of_call(fn.name, argshapes)
+            result === :invalid || return result
+        end
+    end
     fn isa Symbol || return :scalar  # module/anonymous calls: model-level
     fn in REDUCTION_FNS && return :scalar
     fn === :_ppl_plate_column && return _plate_column_axis(ex) === nothing ?
@@ -5836,7 +5848,15 @@ function _desugar_selected_plate(cells, ivar, rkind, line, data, plate_defs; mod
             # Preserve the link around its selected argument. The latter
             # still reads precisely this row and keeps its missing-data guard.
             if link_family !== nothing && !external && !latent && !_is_broadcast_sample(c)
-                definition = ex
+                # The cell pass checks an undotted constructor's argument as
+                # a number, `_one_distribution_argument(x, refusal)`
+                # (`_check_cell_distributions`). An inverse link gives a
+                # number for a number, and for anything else Julia's link
+                # throws or returns no number, so the check moves onto the
+                # link's argument: it refuses the same rows, and the response
+                # still sees its link.
+                checked = _checked_distribution_argument(ex)
+                definition = checked === nothing ? ex : checked
                 # Read aliases in declaration order. An index argument still
                 # belongs to the local scope in which its link was applied.
                 for (name, rhs) in Iterators.reverse(locals)
@@ -5847,7 +5867,9 @@ function _desugar_selected_plate(cells, ivar, rkind, line, data, plate_defs; mod
                         (_expr_has_sym(link.arg, ivar) ||
                         !isdisjoint(_value_symbols(link.arg), lnames)) &&
                         allunique(first.(locals))
-                    return Expr(:call, link.head, arg(link.arg))
+                    operand = checked === nothing ? link.arg :
+                        Expr(:call, ex.args[1], link.arg, ex.args[3])
+                    return Expr(:call, link.head, arg(operand))
                 end
             end
             if ex isa Expr && (ex.head === :call || _is_dotted_call(ex)) &&
