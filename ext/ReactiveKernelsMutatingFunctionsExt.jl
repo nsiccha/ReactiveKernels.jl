@@ -97,9 +97,16 @@ _nested_plate_kernel(kernel::ReactiveKernels.NonAllocatingKernel{F,K,O,C,A,IN,OU
         getfield(kernel, :outputs), getfield(kernel, :plan), getfield(kernel, :ast))
 
 # Two shape combinations with one hash would share slots, which only costs
-# allocations.
-_buffer_shapes(slots::Tuple, h::UInt) =
-    foldl((h, slot) -> _buffer_shapes(slot, h), slots; init=h)
+# allocations. Unrolled: `foldl` over a cell kernel's tuple of differently typed
+# slots iterates it and infers `Any`, so the plate stored each cell's hash with
+# a call dispatched at run time (the check of the non-allocating program).
+@generated function _buffer_shapes(slots::Tuple, h::UInt)
+    folds = [:(h = _buffer_shapes(slots[$i], h)) for i in 1:fieldcount(slots)]
+    quote
+        $(folds...)
+        h
+    end
+end
 function _buffer_shapes(slot::Base.RefValue{T}, h::UInt) where {T}
     A = Base.nonnothingtype(T)
     value = slot[]
@@ -885,15 +892,21 @@ function ReactiveKernels.prepare_nonallocating(p::ReactiveKernels.Plan,
                                                exemplars...;
                                                passes = (), bound = (),
                                                simplify = nothing,
-                                               bound_statistics = nothing)
+                                               bound_statistics = nothing,
+                                               type_stability = nothing,
+                                               type_stability_level = nothing)
     ReactiveKernels._with_settings(simplify, bound_statistics) do
+    ReactiveKernels._with_type_stability(type_stability, type_stability_level) do
         # As ordinary `prepare`: cell-only producers compose before the bound split.
         fused = bound === () ? p :
             ReactiveKernels._fuse_authored_plate_chains(p; cells_only = true)
         applied = ReactiveKernels._partial_apply(fused, bound)
         have_types = ReactiveKernels._nonalloc_exemplar_types(applied, exemplars)
-        ReactiveKernels._prepare_nonallocating(applied, cache_apply!; have_types,
+        kernel = ReactiveKernels._prepare_nonallocating(applied, cache_apply!; have_types,
             exact_signature = have_types !== nothing, passes)
+        ReactiveKernels._check_nonallocating(kernel, have_types)
+        kernel
+    end
     end
 end
 
@@ -901,11 +914,14 @@ function ReactiveKernels.prepare_nonallocating(g::ReactiveKernels.Graph,
                                                 exemplars...;
                                                 have = (), want = (), passes = (),
                                                 bound = (), simplify = nothing,
-                                                bound_statistics = nothing)
+                                                bound_statistics = nothing,
+                                                type_stability = nothing,
+                                                type_stability_level = nothing)
     p = ReactiveKernels.plan(g; have = have, want = want)
     ReactiveKernels.prepare_nonallocating(p, exemplars...; passes = passes,
                                           bound = bound, simplify = simplify,
-                                          bound_statistics = bound_statistics)
+                                          bound_statistics = bound_statistics,
+                                          type_stability, type_stability_level)
 end
 
 # The natural consumer call after benchmarking an ordinary prepared kernel:
@@ -914,12 +930,20 @@ end
 # template's other bindings (`_prepare_nonallocating_rebinding`).
 function ReactiveKernels.prepare_nonallocating(k::ReactiveKernels.PreparedKernel,
                                                 exemplars...; passes = (),
-                                                simplify = nothing)
+                                                simplify = nothing,
+                                                type_stability = nothing,
+                                                type_stability_level = nothing)
     ReactiveKernels._with_settings(simplify, nothing) do
+    ReactiveKernels._with_type_stability(type_stability, type_stability_level) do
         p = k.plan
         have_types = ReactiveKernels._nonalloc_exemplar_types(p, exemplars)
-        ReactiveKernels._prepare_nonallocating_rebinding(k, p, cache_apply!; have_types,
-            exact_signature = have_types !== nothing, passes)
+        # Every binding of a bound template is checked: they share the program,
+        # and each is a preparation the settings in force apply to.
+        kernel = ReactiveKernels._prepare_nonallocating_rebinding(k, p, cache_apply!;
+            have_types, exact_signature = have_types !== nothing, passes)
+        ReactiveKernels._check_nonallocating(kernel, have_types)
+        kernel
+    end
     end
 end
 
