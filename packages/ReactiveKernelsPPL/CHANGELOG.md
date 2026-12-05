@@ -16,6 +16,31 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.1.340
+
+`to_wren` and `wren_source` translate programs that a Wren model states with
+constructs of its own, where they were refused before: latents drawn in a
+`@plate` (into an array of the plate's length), `@scan` recurrences (a loop
+after the seeds, with a step's draws in an array), arrays declared over labels
+(`c[levels(g)]`, `c[unique(g)]`, read at the labels' positions; a `levels(g)`
+axis is `DataAPI.levels(g)` as in the program, even where its module binds
+another `levels`), joint draws
+(`MvNormal`, `MvNormalCholesky`, `Dirichlet`, rows and columns of a matrix
+declared with its axes, and observed `Multinomial` rows of `hcat` columns),
+and submodel calls (one `@wren function` per submodel, observation streams,
+reads of a call's locals and `merge` variants included). Sizes stay runtime
+values: the translated function's text does not change with the data, and an
+empty plate or range is an empty loop. The program's draw names carry over,
+except that a scan the program packs into `_ppl_scan_z_<array>` names each
+step draw on its own in Wren. A `@plate` that draws latents, or reads its loop
+index other than as an index, is a plain loop rather than `@batch`. A latent count drawn in a
+`@plate` or a scan is held in a `Vector{Int}`. A joint draw or a slice that
+observes an array with `missing` entries is refused, since a distribution of
+vectors has no density at a missing entry. Distributions WrenDists lacks
+(`LKJCholesky`, `Ordered`, `MvTDist`) remain refused with that reason. The
+guide "Wren program constructs" lists each construct and what is not
+translated yet.
+
 ## 0.1.339
 
 A row-by-level definition (`@plate for j in levels(g); c[j, 1:K] = …; end`,

@@ -59,6 +59,13 @@ const _SHARED_LAWS = Tuple{Any,Symbol,Tuple}[
 const _VECTOR_ARGUMENT_LAWS = Set{Symbol}((:Categorical,))
 _takes_vectors(law::Law) = law.head in _VECTOR_ARGUMENT_LAWS
 
+# The `@rkppl` names of distributions of integers. A latent one is integer
+# state in both languages, which a Wren model holds in an integer array.
+const _INTEGER_LAWS = union(
+    Set{Symbol}(name for (wren, name, _) in _SHARED_LAWS if wren <: WrenDists.DiscreteUnivariateDist),
+    Set{Symbol}((:Categorical, :DiscreteUniform)))
+_is_integer_law(law::Law) = law.head in _INTEGER_LAWS
+
 """
 The law of an unobserved variable as an `@rkppl` program declares it. An
 unobserved integer is latent integer state in both languages: in an `@rkppl`

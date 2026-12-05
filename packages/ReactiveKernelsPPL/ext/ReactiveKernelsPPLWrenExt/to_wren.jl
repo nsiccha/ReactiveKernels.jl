@@ -12,6 +12,12 @@
 # | `name = value`                             | `name = value`                                    |
 # | `x ~ restricted(D(a, b), lo, hi)`          | flat prior on `(lo, hi)`, then `@observe x ~ D(a, b)` |
 # | an observed `y` whose type admits `missing` | `for i in eachindex(y) if !ismissing(y[i]) @observe y[i] ~ D(…) end end` |
+# | `@plate for i in R … z[i] ~ D … end`       | `z = Vector{Float64}(undef, length(R))`, then `for i in R … z[i] ~ D … end` |
+# | `@scan begin h[1] ~ …; for t in 2:T … end end` | `h = Vector{Float64}(undef, T)`, the seeds, then the loop |
+# | `c[levels(g)] .~ D(a, b)`, read `c[g]`     | `@iid c ~ D(a, b) size=length(levels(g))`, read `c[g_code]` |
+# | `b[1:K] ~ MvNormal(m, S)`                  | `b ~ MvNormalScale(m, cholesky(Symmetric(S)).L)`  |
+# | `eachrow(B[levels(g), 1:K]) .~ D`          | `B = Matrix{Float64}(undef, …)`, then `B[j, :] ~ D` per row |
+# | `z ~ sm(a)`                                | `z_value = (z ~ sm(a))`, `@wren function sm(…)`   |
 
 # The authored program of a model, a binding or a bound plan, with the values
 # of its inputs and observations.
@@ -42,9 +48,15 @@ _program(b::RKPPLBoundModel) = _program(b.model, b.data)
 function _program(plan::StructuralPlan)
     source = plan.draw_source
     source === nothing && _refuse("this plan was not lowered from an `@rkppl` program")
-    isempty(source.scopes) || _refuse("a program that calls submodels is not translated")
     isempty(source.generated.args) || _refuse("a program with `@generate` is not translated")
     values = Dict{Symbol,Any}(k => plan.columns[k] for k in source.inputs if haskey(plan.columns, k))
+    # A conditioned declaration (`b[1:K] ~ MvNormal(…)` bound `| (; b)`) is stored
+    # as `_rkppl_conditioned_b`, which the program reads as `b`: that column is
+    # its observed value.
+    for name in ReactiveKernelsPPL._conditioned_inputs(plan)
+        column = get(plan.columns, ReactiveKernelsPPL._conditioned_input(name), nothing)
+        column === nothing || haskey(values, name) || (values[name] = column)
+    end
     observed = intersect(source.observed, keys(values))
     # A bound response with missing entries is stored as a concrete array beside
     # its presence mask: the authored value has `missing` where the mask is false.
@@ -56,7 +68,8 @@ function _program(plan::StructuralPlan)
         map!((present, x) -> present ? x : missing, authored, mask, value)
         values[name] = authored
     end
-    return RKPPLProgram(source.model, source.mod, values, observed)
+    return RKPPLProgram(_authored_calls(source.model, source.scopes), source.mod,
+        values, observed)
 end
 
 mutable struct RKPPLTranslation
@@ -68,6 +81,15 @@ mutable struct RKPPLTranslation
     # The shape (see `_shape`) of each name the program has bound so far.
     const shapes::Dict{Symbol,Symbol}
     const statements::Vector{Any}
+    # The axes of each array declared over labels (`c[levels(g)]`), and the
+    # name of each label vector's codes on such an axis.
+    const level_axes::Dict{Symbol,Vector{Any}}
+    const codes::Dict{Tuple{Any,Any},Symbol}
+    # The `@wren` function of each submodel the program calls, shared with
+    # the translations of their bodies: its name => its definition.
+    const submodels::Vector{Tuple{Symbol,Expr,Module}}
+    # Each submodel call the program has made, by its binder (see `_CallBinding`).
+    const calls::Dict{Symbol,Any}
     counter::Int
 end
 
@@ -243,6 +265,14 @@ function _shape(t::RKPPLTranslation, ex)
         shape = _evaluated_shape(t, ex)
         shape === :unknown || return shape
     end
+    # A local of a submodel call, read from Wren's record of the call or from
+    # the value the call returns beside its own.
+    if Meta.isexpr(ex, :., 2) && ex.args[1] isa Symbol && ex.args[2] isa QuoteNode
+        for call in values(t.calls)
+            ex.args[1] === call.parts || continue
+            return get(call.shapes, ex.args[2].value, :unknown)
+        end
+    end
     if _is_dotted_call(ex)
         return _combine(Symbol[_shape(t, a) for a in ex.args[2].args])
     elseif ex.head === :ref
@@ -317,17 +347,84 @@ end
 
 _is_observed(t::RKPPLTranslation, name::Symbol) = name in t.program.observed
 
+# An axis of labels: the levels or the distinct values of a data vector.
+# Its entries are positions `1:length(axis)` in Wren, where a read by label
+# reads the label's position on the axis.
+_is_label_axis(axis) = Meta.isexpr(axis, :call, 2) && axis.args[1] in (:levels, :unique)
+
+# The labels of an axis, as the Wren model computes them. A `levels(g)` axis is
+# `DataAPI.levels(g)` whatever the program's module binds (`_grouping_levels`);
+# it is written `levels(g)` unless that module binds `levels` to another
+# function, which a call the program itself writes still reaches.
+function _axis_labels(t::RKPPLTranslation, axis)
+    axis.args[1] === :levels || return axis
+    mod = t.program.mod
+    isdefined(mod, :levels) && getglobal(mod, :levels) !== DataAPI.levels || return axis
+    return Expr(:call, Expr(:., :DataAPI, QuoteNode(:levels)), axis.args[2])
+end
+
 # The Wren `size` of an array declared over `axes`.
-function _axis_size(axis, statement)
+function _axis_size(t::RKPPLTranslation, axis, statement)
     Meta.isexpr(axis, :call, 3) && axis.args[1] === :(:) && axis.args[2] === 1 && return axis.args[3]
     Meta.isexpr(axis, :call, 3) && axis.args[1] === :axes &&
         return Expr(:call, :size, axis.args[2], axis.args[3])
-    _refuse("`$(_shown(statement))`: only positional axes (`1:n`, `axes(X, d)`) are " *
-        "translated; an array indexed by labels is not")
+    _is_label_axis(axis) && return Expr(:call, :length, _axis_labels(t, axis))
+    _refuse("`$(_shown(statement))`: an axis is translated when it is positional (`1:n`, " *
+        "`axes(X, d)`) or every level of a data vector (`levels(g)`, `unique(g)`)")
 end
-function _axes_size(axes, statement)
-    sizes = Any[_axis_size(a, statement) for a in axes]
+function _axes_size(t::RKPPLTranslation, axes, statement)
+    sizes = Any[_axis_size(t, a, statement) for a in axes]
     return length(sizes) == 1 ? only(sizes) : Expr(:tuple, sizes...)
+end
+
+# Record the axes of a declared array that has an axis of labels.
+_declare_axes!(t::RKPPLTranslation, name::Symbol, axes) =
+    any(_is_label_axis, axes) && (t.level_axes[name] = Any[axes...])
+
+# The positions on `axis` of the labels `labels` (a data vector), bound once
+# to a name before the statement that reads them: `g_code = Int.(indexin(g, levels(g)))`.
+function _codes!(t::RKPPLTranslation, labels::Symbol, axis)
+    get!(t.codes, (labels, axis)) do
+        name = Symbol(labels, :_code)
+        while haskey(t.shapes, name) || haskey(t.program.values, name) || _reads(t.program.block, name)
+            name = Symbol(name, :_)
+        end
+        t.shapes[name] = :vector
+        push!(t.statements, Expr(:(=), name,
+            Expr(:., :Int, Expr(:tuple, Expr(:call, :indexin, labels, _axis_labels(t, axis))))))
+        name
+    end
+end
+
+# An index into an axis of labels, read by label: a data vector of labels
+# (`c[g]`) or one of its entries (`c[g[i]]`). Other indices stay positions.
+_is_label_vector(t::RKPPLTranslation, name) =
+    name isa Symbol && get(t.program.values, name, nothing) isa AbstractVector
+
+function _label_index!(t::RKPPLTranslation, index, axis, read, statement)
+    index === :(:) && return index
+    _is_label_vector(t, index) && return _codes!(t, index, axis)
+    Meta.isexpr(index, :ref, 2) && _is_label_vector(t, index.args[1]) &&
+        return Expr(:ref, _codes!(t, index.args[1], axis), index.args[2])
+    _refuse("`$(_shown(statement))`: `$(_shown(read))` reads an array over `$(_shown(axis))` " *
+        "at `$(_shown(index))`; a translated read is by a data vector of labels (`c[g]`), " *
+        "one of its entries (`c[g[i]]`) or the whole axis (`c[:]`)")
+end
+
+# `ex` with each read of an array declared over labels read at the labels'
+# positions.
+function _label_reads!(t::RKPPLTranslation, ex, statement = ex)
+    isempty(t.level_axes) && return ex
+    ex isa Expr || return ex
+    args = Any[_label_reads!(t, a, statement) for a in ex.args]
+    if ex.head === :ref && args[1] isa Symbol && haskey(t.level_axes, args[1])
+        axes = t.level_axes[args[1]]
+        for d in 1:min(length(axes), length(args) - 1)
+            _is_label_axis(axes[d]) &&
+                (args[d + 1] = _label_index!(t, args[d + 1], axes[d], ex, statement))
+        end
+    end
+    return Expr(ex.head, args...)
 end
 
 function _scalar!(t::RKPPLTranslation, name::Symbol, rhs, statement)
@@ -339,12 +436,7 @@ function _scalar!(t::RKPPLTranslation, name::Symbol, rhs, statement)
             "`restricted` distribution is not translated")
         return push!(t.statements, _macro("@observe", _tilde(name, _wren_law(t, law, statement))))
     end
-    if _is_restricted(law)
-        push!(t.statements, _tilde(name, _support_law(t, law.bounds..., statement)))
-        return push!(t.statements, _macro("@observe",
-            _tilde(name, _wren_law(t, _unrestricted(law), statement))))
-    end
-    return push!(t.statements, _tilde(name, _wren_law(t, law, statement)))
+    return _latent_draw!(t.statements, t, name, law, statement)
 end
 
 # `@observe name[i] ~ D(…)` under `if !ismissing(name[i])`: Wren observes the
@@ -443,11 +535,146 @@ function _check_one_distribution(t::RKPPLTranslation, law::Law, rhs, statement)
     return nothing
 end
 
+# ── Joint draws ────────────────────────────────────────────────────────────
+#
+# A distribution of a vector is one draw of the whole vector in both
+# languages. WrenDists states a multivariate normal by its mean and a lower
+# scale factor, as Wren's own models write a covariance matrix:
+# `MvNormalScale(μ, cholesky(Symmetric(Σ)).L)`.
+
+const _JOINT_LAWS = Set{Symbol}((:MvNormal, :MvNormalCholesky, :Dirichlet, :Multinomial,
+    :MvTDist, :MvTDistCholesky, :LKJCholesky, :Ordered))
+
+_is_joint(law::Law) = law.wrapper === nothing && law.head in _JOINT_LAWS
+
+function _joint_law(t::RKPPLTranslation, law::Law, statement)
+    head, args = law.head, law.args
+    if head === :MvNormalCholesky && length(args) == 2
+        return Expr(:call, t.constructor(:MvNormalScale), args...)
+    elseif head === :MvNormal && length(args) == 2
+        factor = Expr(:., Expr(:call, :cholesky, Expr(:call, :Symmetric, args[2])), QuoteNode(:L))
+        return Expr(:call, t.constructor(:MvNormalScale), args[1], factor)
+    elseif head === :Dirichlet && length(args) == 1
+        return Expr(:call, t.constructor(:Dirichlet), args[1])
+    elseif head === :Dirichlet && length(args) == 2
+        return Expr(:call, t.constructor(:Dirichlet), Expr(:call, :fill, args[2], args[1]))
+    elseif head === :Multinomial && length(args) == 2
+        return Expr(:call, t.constructor(:Multinomial), args...)
+    end
+    head in (:MvNormal, :MvNormalCholesky, :Dirichlet, :Multinomial) && _refuse(
+        "`$(_shown(statement))`: `$head` takes $(head === :Dirichlet ? "`(alpha)` or `(K, a)`" :
+            "two arguments") in a translated program")
+    _refuse("`$(_shown(statement))`: WrenDists has no `$head` distribution; its " *
+        "distributions of vectors are `MvNormalScale`, `Dirichlet` and `Multinomial`")
+end
+
+# An unobserved vector of counts is not integer state of an `@rkppl` program
+# (guide "Integer parameters"), so it has no program to translate.
+_refuse_latent_counts(name, statement) = _refuse("`$(_shown(statement))`: `$name` is " *
+    "an unobserved `Multinomial`. An `@rkppl` program holds an unobserved integer under " *
+    "`Bernoulli`, `Binomial`, `Categorical`, `DiscreteUniform`, `Poisson` or " *
+    "`NegativeBinomial`, never a vector of counts; observe `$name`")
+
+# `name ~ law` or `name[axes...] ~ law`: one draw of the whole array.
+function _joint!(t::RKPPLTranslation, name::Symbol, axes, rhs, statement)
+    law = _parse_law(rhs, statement)
+    _is_dotted_call(rhs) && _refuse("`$(_shown(statement))`: a dotted distribution needs `.~`")
+    _is_joint(law) || _refuse("`$(_shown(statement))`: `$name` with its axes is one draw " *
+        "of the whole array, and `$(law.head)` is a distribution of numbers; declare the " *
+        "array elementwise with `.~`")
+    wren = _joint_law(t, law, statement)
+    t.shapes[name] = :vector
+    axes === nothing || _declare_axes!(t, name, axes)
+    if _is_observed(t, name)
+        name in t.program.missing && _refuse_missing(name, statement)
+        return push!(t.statements, _macro("@observe", _tilde(name, wren)))
+    end
+    law.head === :Multinomial && _refuse_latent_counts(name, statement)
+    return push!(t.statements, _tilde(name, wren))
+end
+
+# The name of a matrix the statement slices or reads by slices: a name as is,
+# a matrix assembled from vectors (`hcat(y1, y2)`) bound to a name first.
+function _named_matrix!(t::RKPPLTranslation, matrix, statement)
+    matrix isa Symbol && return matrix
+    name = _fresh(t, matrix.args[1] === :vcat ? :stacked : :columns, statement)
+    t.shapes[name] = :array
+    push!(t.statements, Expr(:(=), name, matrix))
+    return name
+end
+_is_assembled(t::RKPPLTranslation, matrix) = Meta.isexpr(matrix, :call) &&
+    matrix.args[1] in (:hcat, :vcat) && length(matrix.args) > 1 &&
+    all(a -> a isa Symbol && _is_observed(t, a), matrix.args[2:end])
+
+# `eachrow(B[a, b]) .~ D` or `eachcol(B[a, b]) .~ D`: a loop over the rows or
+# columns of `B`, one joint draw per slice. An undotted constructor shares its
+# arguments; a dotted one reads slice `j` of an `eachrow`/`eachcol` argument,
+# entry `j` of a collection, the whole value under `Ref`, and a number as is.
+# The slices of an observed matrix, or of one assembled from observed vectors
+# (`eachrow(hcat(c1, c2, c3))`), are observations.
+function _slices!(t::RKPPLTranslation, lhs, rhs, statement)
+    slicing = lhs.args[1]
+    matrix = lhs.args[2]
+    assembled = _is_assembled(t, matrix)
+    (Meta.isexpr(matrix, :ref, 3) && matrix.args[1] isa Symbol) || (matrix isa Symbol &&
+        _is_observed(t, matrix)) || assembled || _refuse("`$(_shown(statement))`: `$slicing` " *
+        "slices a matrix declared with its two axes, `B[a, b]`, an observed matrix, or one " *
+        "assembled from observed vectors (`hcat(y1, y2)`)")
+    law = _parse_law(rhs, statement)
+    _is_joint(law) || _refuse("`$(_shown(statement))`: each slice is one draw of a vector, " *
+        "and `$(law.head)` is a distribution of numbers")
+    name = assembled ? _named_matrix!(t, matrix, statement) :
+        matrix isa Symbol ? matrix : matrix.args[1]
+    observed = assembled || _is_observed(t, name)
+    dotted = _is_dotted_call(rhs)
+    j = _index!(t)
+    slice(ex) = slicing === :eachrow ? Expr(:ref, ex, j, :(:)) : Expr(:ref, ex, :(:), j)
+    count = matrix isa Symbol || assembled ?
+        Expr(:call, :size, name, slicing === :eachrow ? 1 : 2) :
+        _axis_size(t, matrix.args[slicing === :eachrow ? 2 : 3], statement)
+    args = Any[]
+    for a in law.args
+        if !dotted || _shape(t, a) === :scalar
+            push!(args, a)
+        elseif Meta.isexpr(a, :call, 2) && a.args[1] === :Ref
+            push!(args, a.args[2])
+        elseif Meta.isexpr(a, :call, 2) && a.args[1] in (:eachrow, :eachcol)
+            sliced = _named_matrix!(t, a.args[2], statement)
+            push!(args, a.args[1] === :eachrow ? Expr(:ref, sliced, j, :(:)) :
+                Expr(:ref, sliced, :(:), j))
+        else
+            push!(args, Expr(:ref, a, j))
+        end
+    end
+    wren = _joint_law(t, Law(law.head, args), statement)
+    if observed
+        # A slice is one draw of a vector, which has no density at a missing entry.
+        sources = assembled ? matrix.args[2:end] : Any[name]
+        for source in sources
+            source in t.program.missing && _refuse_missing(source, statement)
+        end
+        body = _macro("@observe", _tilde(slice(name), wren))
+    else
+        law.head === :Multinomial && _refuse_latent_counts(name, statement)
+        haskey(t.shapes, name) && _refuse("`$(_shown(statement))`: `$name` is already bound")
+        axes = matrix.args[2:3]
+        _declare_axes!(t, name, axes)
+        push!(t.statements, Expr(:(=), name, Expr(:call, Expr(:curly, :Matrix, :Float64),
+            :undef, (_axis_size(t, a, statement) for a in axes)...)))
+        body = _tilde(slice(name), wren)
+    end
+    t.shapes[name] = :array
+    return push!(t.statements, Expr(:for, Expr(:(=), j, Expr(:call, :(:), 1, count)),
+        Expr(:block, body)))
+end
+
 function _broadcast!(t::RKPPLTranslation, lhs, rhs, statement)
+    Meta.isexpr(lhs, :call, 2) && lhs.args[1] in (:eachrow, :eachcol) &&
+        return _slices!(t, lhs, rhs, statement)
     name, axes = lhs isa Symbol ? (lhs, nothing) :
         Meta.isexpr(lhs, :ref) && lhs.args[1] isa Symbol ? (lhs.args[1], lhs.args[2:end]) :
-        _refuse("`$(_shown(statement))`: `.~` declares or observes a named array; slices " *
-            "(`eachrow`, `eachcol`) are not translated")
+        _refuse("`$(_shown(statement))`: `.~` declares or observes a named array or its " *
+            "slices (`eachrow(B[a, b])`, `eachcol(B[a, b])`)")
     law = _parse_law(rhs, statement)
     _check_one_distribution(t, law, rhs, statement)
     observed = _is_observed(t, name)
@@ -459,7 +686,8 @@ function _broadcast!(t::RKPPLTranslation, lhs, rhs, statement)
         return _observe_array!(t, name, law, statement; dotted = _is_dotted_call(rhs))
     end
     t.shapes[name] = length(axes) == 1 ? :vector : :array
-    size = _axes_size(axes, statement)
+    size = _axes_size(t, axes, statement)
+    _declare_axes!(t, name, axes)
     if _takes_vectors(law)
         # A law over a whole vector, shared by every element: `@iid`.
         _is_dotted_call(rhs) && _refuse("`$(_shown(statement))`: a dotted `$(law.head)` " *
@@ -486,44 +714,530 @@ function _broadcast!(t::RKPPLTranslation, lhs, rhs, statement)
     return push!(t.statements, _tilde(name, Expr(:call, t.independent, dotted)))
 end
 
+# The number of indices of a loop range that starts at 1, spelled as a Wren
+# model would size an array for it; `nothing` for a range that may start
+# elsewhere.
+function _range_length(range)
+    Meta.isexpr(range, :call) || return nothing
+    f, args = range.args[1], range.args[2:end]
+    f === :(:) && length(args) == 2 && args[1] == 1 && return args[2]
+    f === :eachindex && length(args) == 1 && return Expr(:call, :length, args[1])
+    f === :axes && length(args) == 2 && return Expr(:call, :size, args...)
+    f === :axes && length(args) == 1 && return Expr(:call, :length, args[1])
+    f in (:OneTo, :(Base.OneTo)) && length(args) == 1 && return args[1]
+    return nothing
+end
+
+# The array a Wren model writes an indexed draw into: Wren samples `z[i]`
+# into an existing array, `z = Vector{Float64}(undef, n)`. A latent integer
+# is held as an integer.
+function _template(name::Symbol, law::Law, extent)
+    T = _is_integer_law(law) ? :Int : :Float64
+    return Expr(:(=), name, Expr(:call, Expr(:curly, :Vector, T), :undef, extent))
+end
+
+# The draw of a latent `lhs` under `law`, as Wren states it: a restricted law
+# is the flat prior on its support and an observation of the parameter.
+function _latent_draw!(body::Vector{Any}, t::RKPPLTranslation, lhs, law::Law, statement)
+    if _is_restricted(law)
+        push!(body, _tilde(lhs, _support_law(t, law.bounds..., statement)))
+        return push!(body, _macro("@observe", _tilde(lhs, _wren_law(t, _unrestricted(law), statement))))
+    end
+    return push!(body, _tilde(lhs, _wren_law(t, law, statement)))
+end
+
 function _plate!(t::RKPPLTranslation, loop::Expr, statement)
     index, range = loop.args[1].args
     cells = Any[c for c in loop.args[2].args if !(c isa LineNumberNode)]
-    body = Any[]
+    body, templates = Any[], Any[]
     for cell in cells
         if Meta.isexpr(cell, :call, 3) && cell.args[1] === :~
             lhs, rhs = cell.args[2], cell.args[3]
             Meta.isexpr(lhs, :ref, 2) && lhs.args[1] isa Symbol && lhs.args[2] === index ||
                 _refuse("`$(_shown(cell))`: a `@plate` cell samples or observes `name[$index]`")
             name = lhs.args[1]
-            _is_observed(t, name) || _refuse("`$(_shown(cell))`: a latent sampled in a " *
-                "`@plate` is not translated; declare the array with `.~`")
+            _refuse_cell_call(t, rhs, cell)
             law = _parse_law(rhs, cell)
-            _is_restricted(law) && _refuse("`$(_shown(cell))`: an observation under a " *
-                "`restricted` distribution is not translated")
-            observe = _macro("@observe", _tilde(lhs, _wren_law(t, law, cell)))
-            push!(body, name in t.program.missing ? _present_only(name, index, observe) : observe)
+            _is_dotted_call(rhs) && _refuse("`$(_shown(cell))`: a dotted distribution needs `.~`")
+            if _is_observed(t, name)
+                _is_restricted(law) && _refuse("`$(_shown(cell))`: an observation under a " *
+                    "`restricted` distribution is not translated")
+                observe = _macro("@observe", _tilde(lhs, _wren_law(t, law, cell)))
+                push!(body, name in t.program.missing ?
+                    _present_only(name, index, observe) : observe)
+                continue
+            end
+            # A latent cell: one draw per index, into an array of the range's length.
+            haskey(t.shapes, name) && _refuse("`$(_shown(cell))`: `$name` is already bound")
+            extent = _range_length(range)
+            extent === nothing && _refuse("`$(_shown(cell))`: the latent `$name` is sized by " *
+                "its plate's range, which is translated when it starts at 1 " *
+                "(`1:n`, `eachindex(x)`, `axes(x, d)`)")
+            t.shapes[name] = :vector
+            push!(templates, _template(name, law, extent))
+            _latent_draw!(body, t, lhs, law, cell)
         elseif Meta.isexpr(cell, :(=), 2) && cell.args[1] isa Symbol
             push!(body, cell)
         else
             _refuse("`$(_shown(cell))`: this `@plate` cell has no Wren counterpart")
         end
     end
+    append!(t.statements, templates)
     loop = Expr(:for, Expr(:(=), index, range), Expr(:block, body...))
-    # Wren's `@batch` takes sampling statements only; a loop with cell locals
-    # is the plain loop.
-    batched = all(cell -> Meta.isexpr(cell, :macrocall), body)
+    # Wren's `@batch` takes sampling statements only, each site once; a loop
+    # with cell locals, or with a parameter observed after its flat prior, is
+    # the plain loop. So is a loop that draws latents: WrenCore 0.2.6 cannot
+    # vectorize a batched latent site that has no entries (an empty range;
+    # snag `Wren/wren-batch-laten-e21de283`). And so is a loop with an
+    # argument Wren does not batch (one that reads the index other than as an
+    # index): there `@batch` announces that it is disabled and evaluates each
+    # site on its own, which is the plain loop.
+    sampled = Any[_sampled_lhs(cell) for cell in body]
+    batched = isempty(templates) && all(!isnothing, sampled) && allunique(sampled) &&
+        all(cell -> all(a -> _batchable(a, index), _law_arguments(cell)), body)
     return push!(t.statements, batched ? _macro("@batch", loop) : loop)
 end
+
+# Whether Wren batches the argument `ex` of a law in a loop over `index`: it
+# reads the index only as an index, `x[i]` or `B[g[i], 1]`.
+_mentions(ex, index::Symbol) = ex === index || (ex isa Expr && any(a -> _mentions(a, index), ex.args))
+_batchable(ex, index::Symbol) = ex === index || !_mentions(ex, index) ||
+    (Meta.isexpr(ex, :ref) && !_mentions(ex.args[1], index) &&
+        all(a -> _batchable(a, index), ex.args[2:end]))
+
+# The arguments of the law of a sampling statement, `@observe` or not.
+function _law_arguments(statement)
+    Meta.isexpr(statement, :macrocall) && return _law_arguments(statement.args[end])
+    Meta.isexpr(statement, :call, 3) && statement.args[1] === :~ || return Any[]
+    rhs = statement.args[3]
+    return Meta.isexpr(rhs, :call) ? rhs.args[2:end] : Any[]
+end
+
+# ── Recurrences ────────────────────────────────────────────────────────────
+#
+# A `@scan` is a Julia loop over its steps after its seeds, which is how a
+# Wren model writes a recurrence. Each carried array is an array the loop
+# fills, `h = Vector{Float64}(undef, T)`, and each draw of a step local
+# (`z ~ Normal(0, 1)`) is a draw per step, `z[t - m] ~ Normal(0, 1)`: Wren
+# names every site, and a site drawn again in the next step would be the same
+# name. The step's reads of `z` read that step's draw.
+
+# Replace every read of the symbol `name` in `ex` by `replacement`.
+_substitute(ex, name::Symbol, replacement) = ex === name ? replacement :
+    ex isa Expr ? Expr(ex.head, Any[_substitute(a, name, replacement) for a in ex.args]...) : ex
+
+# `name`, or a variant of it, that no statement of the program outside
+# `statement` names and the translation has not bound.
+function _fresh(t::RKPPLTranslation, name::Symbol, statement)
+    outside = Expr(:block, Any[s for s in t.program.block.args if s !== statement]...)
+    while haskey(t.shapes, name) || haskey(t.program.values, name) || _reads(outside, name)
+        name = Symbol(name, :_)
+    end
+    return name
+end
+
+# The target of a carried write `a[k]`, with `k` the loop index or a literal.
+function _carried(lhs, index)
+    Meta.isexpr(lhs, :ref, 2) && lhs.args[1] isa Symbol || return nothing
+    k = lhs.args[2]
+    return (k === index || k isa Integer) ? lhs.args[1] : nothing
+end
+
+# A submodel called once per index of a loop: Wren names each call's draws
+# `col[i].b`, held in an array of records.
+_refuse_cell_call(t::RKPPLTranslation, rhs, statement) = _submodel_call(t, rhs) === nothing ||
+    _refuse("`$(_shown(statement))`: a submodel called once per index of a `@plate` or " *
+        "`@scan` is not translated yet")
+
+# A scan writes a number per site: `.~` with number arguments is `~`.
+function _scan_law(t::RKPPLTranslation, rhs, statement)
+    _refuse_cell_call(t, rhs, statement)
+    law = _parse_law(rhs, statement)
+    _is_dotted_call(rhs) || return law
+    for a in law.args
+        _shape(t, a) === :scalar || _refuse("`$(_shown(statement))`: a `@scan` site is " *
+            "one number, and `$(_shown(a))` is not known to be one")
+    end
+    return law
+end
+
+# A sampling statement of a scan at `lhs`: an observation of an observed
+# array, else a draw.
+function _scan_draw!(body::Vector{Any}, t::RKPPLTranslation, name::Symbol, lhs, rhs, statement)
+    law = _scan_law(t, rhs, statement)
+    if _is_observed(t, name)
+        _is_restricted(law) && _refuse("`$(_shown(statement))`: an observation under a " *
+            "`restricted` distribution is not translated")
+        return push!(body, _macro("@observe", _tilde(lhs, _wren_law(t, law, statement))))
+    end
+    return _latent_draw!(body, t, lhs, law, statement)
+end
+
+function _scan!(t::RKPPLTranslation, block, statement)
+    Meta.isexpr(block, :block) || _refuse("`$(_shown(statement))`: `@scan` takes a " *
+        "`begin … end` block")
+    statements = Any[s for s in block.args if !(s isa LineNumberNode)]
+    loop = isempty(statements) ? nothing : statements[end]
+    (Meta.isexpr(loop, :for) && Meta.isexpr(loop.args[1], :(=), 2) &&
+        loop.args[1].args[1] isa Symbol) || _refuse("`$(_shown(statement))`: a `@scan` " *
+        "ends in its loop over the steps, `for t in (m + 1):T`")
+    index, range = loop.args[1].args
+    (Meta.isexpr(range, :call, 3) && range.args[1] === :(:) && range.args[2] isa Integer) ||
+        _refuse("`$(_shown(statement))`: the steps of a `@scan` are `(m + 1):T`")
+    depth, last_step = range.args[2] - 1, range.args[3]
+    seeds, steps = statements[1:(end - 1)], Any[s for s in loop.args[2].args if !(s isa LineNumberNode)]
+    # The arrays the scan carries, each in the order it is first written.
+    carried, first_law = Symbol[], Dict{Symbol,Any}()
+    for s in Iterators.flatten((seeds, steps))
+        Meta.isexpr(s, (:(=), :call)) || continue
+        lhs = Meta.isexpr(s, :(=)) ? s.args[1] : s.args[1] in (:~, :.~) ? s.args[2] : nothing
+        name = _carried(lhs, index)
+        name === nothing && continue
+        name in carried || push!(carried, name)
+        Meta.isexpr(s, :call) && !haskey(first_law, name) &&
+            (first_law[name] = _parse_law(s.args[3], s))
+    end
+    # A length name that the program does not supply is the length of the
+    # observed array the scan writes, as in the program.
+    head = Any[]
+    if last_step isa Symbol && !haskey(t.shapes, last_step) && !haskey(t.program.values, last_step) &&
+            !isdefined(t.program.mod, last_step)
+        observed = filter(n -> _is_observed(t, n), carried)
+        isempty(observed) && _refuse("`$(_shown(statement))`: the length `$last_step` of " *
+            "this `@scan` is not supplied; bind it with the program's inputs")
+        push!(head, Expr(:(=), last_step, Expr(:call, :length, first(observed))))
+        t.shapes[last_step] = :scalar
+    end
+    for name in carried
+        _is_observed(t, name) && continue
+        haskey(t.shapes, name) && _refuse("`$(_shown(statement))`: `$name` is already bound")
+        law = get(first_law, name, Law(:Normal, Any[]))
+        push!(head, _template(name, law, last_step))
+    end
+    # Step locals: each draw becomes an array of one draw per step.
+    t.shapes[index] = :scalar
+    step = depth == 0 ? index : Expr(:call, :-, index, depth)
+    step_count = depth == 0 ? last_step : Expr(:call, :-, last_step, depth)
+    renames = Dict{Symbol,Any}()
+    body = Any[]
+    rename(ex) = foldl((e, (n, r)) -> _substitute(e, n, r), renames; init = ex)
+    for s in steps
+        if Meta.isexpr(s, :call, 3) && s.args[1] in (:~, :.~)
+            lhs, rhs = s.args[2], rename(s.args[3])
+            if lhs isa Symbol
+                # A draw of a step local, one per step.
+                _is_observed(t, lhs) && _refuse("`$(_shown(s))`: a `@scan` step observes " *
+                    "an array at the step, `$lhs[$index]`")
+                law = _scan_law(t, rhs, s)
+                draws = _fresh(t, lhs, statement)
+                push!(head, _template(draws, law, step_count))
+                t.shapes[draws] = :vector
+                renames[lhs] = Expr(:ref, draws, step)
+                t.shapes[lhs] = :scalar
+                _latent_draw!(body, t, renames[lhs], law, s)
+                continue
+            end
+            name = _carried(lhs, index)
+            name === nothing && _refuse("`$(_shown(s))`: a `@scan` step draws a local or " *
+                "writes a carried array at the step, `a[$index]`")
+            _scan_draw!(body, t, name, lhs, rhs, s)
+        elseif Meta.isexpr(s, :(=), 2) && s.args[1] isa Symbol
+            local_name = _fresh(t, s.args[1], statement)
+            local_name === s.args[1] || (renames[s.args[1]] = local_name)
+            t.shapes[s.args[1]] = :scalar
+            push!(body, Expr(:(=), local_name, rename(s.args[2])))
+        elseif Meta.isexpr(s, :(=), 2) && _carried(s.args[1], index) !== nothing
+            name = _carried(s.args[1], index)
+            _is_observed(t, name) && _refuse("`$(_shown(s))`: `$name` is observed and " *
+                "written only by `~`")
+            push!(body, Expr(:(=), s.args[1], rename(s.args[2])))
+        else
+            _refuse("`$(_shown(s))`: this `@scan` step has no Wren counterpart")
+        end
+    end
+    for s in seeds
+        if Meta.isexpr(s, :call, 3) && s.args[1] in (:~, :.~) && _carried(s.args[2], index) !== nothing
+            _scan_draw!(head, t, _carried(s.args[2], index), s.args[2], s.args[3], s)
+        elseif Meta.isexpr(s, :(=), 2) && _carried(s.args[1], index) !== nothing
+            _is_observed(t, _carried(s.args[1], index)) && _refuse("`$(_shown(s))`: " *
+                "`$(_carried(s.args[1], index))` is observed and written only by `~`")
+            push!(head, s)
+        else
+            _refuse("`$(_shown(s))`: a `@scan` seed fills a carried array at a literal " *
+                "index, `a[1] = …` or `a[1] ~ …`")
+        end
+    end
+    for name in keys(renames)
+        delete!(t.shapes, name)
+    end
+    delete!(t.shapes, index)
+    foreach(name -> t.shapes[name] = :vector, carried)
+    append!(t.statements, head)
+    return push!(t.statements, Expr(:for, Expr(:(=), index, range), Expr(:block, body...)))
+end
+
+# The left-hand side a Wren sampling statement draws or observes, else `nothing`.
+function _sampled_lhs(statement)
+    Meta.isexpr(statement, :macrocall) && statement.args[1] === Symbol("@observe") &&
+        return _sampled_lhs(statement.args[end])
+    Meta.isexpr(statement, :call, 3) && statement.args[1] === :~ && return statement.args[2]
+    return nothing
+end
+
+# ── Submodels ──────────────────────────────────────────────────────────────
+#
+# An `@rkppl` submodel is a Wren submodel: `z ~ sm(args...)` calls a
+# `@wren function sm(formals...)` translated from its body. Both languages
+# name the call's draws by their paths (`z.b`). They differ in what `z`
+# names: in `@rkppl` it is the call's return value, in Wren the record of its
+# draws (a `VarNamedTuple`, which the model cannot read by property), while
+# the return value is the value of the `~` expression. So the return value is
+# bound to a name of its own, `z_value = (z ~ sm(args...))`, and the
+# program's reads of `z` read it. The program's reads of a local, `z.b`, read
+# the value the function returns beside its return value.
+
+# A call as the program states it: the submodel and its arguments, one per
+# formal (keyword defaults written out).
+struct _SubmodelCall
+    definition::RKPPLSubmodel
+    arguments::Vector{Any}
+end
+
+# How the program reads a call `z`: its return value as `value`, and each
+# local in `exposed` as `parts.<local>`.
+struct _CallBinding
+    value::Symbol
+    parts::Union{Symbol,Nothing}
+    exposed::Set{Symbol}
+    # The shape of each local.
+    shapes::Dict{Symbol,Symbol}
+    # The locals that are calls the body makes.
+    nested::Set{Symbol}
+end
+
+function _submodel_call(t::RKPPLTranslation, rhs)
+    rhs isa _SubmodelCall && return rhs
+    Meta.isexpr(rhs, :call) || return nothing
+    sm = ReactiveKernelsPPL._resolve_submodel(rhs, t.program.mod)
+    sm === nothing && return nothing
+    return _SubmodelCall(sm, ReactiveKernelsPPL._bind_submodel_arguments(rhs, sm))
+end
+
+# The value of a data-only expression `ex` of the program, or `nothing`.
+function _data_value(t::RKPPLTranslation, ex)
+    ex isa Symbol && haskey(t.program.values, ex) && return Some(t.program.values[ex])
+    _is_data_only(t, ex) || return nothing
+    names = filter(k -> _reads(ex, k), collect(keys(t.program.values)))
+    bindings = Any[Expr(:(=), k, QuoteNode(t.program.values[k])) for k in names]
+    try
+        return Some(Core.eval(t.program.mod, Expr(:let, Expr(:block, bindings...), ex)))
+    catch
+        return nothing
+    end
+end
+
+# `ex` with the program's reads of each call's binder written as Wren reads them.
+function _call_reads(t::RKPPLTranslation, ex, statement = ex)
+    isempty(t.calls) && return ex
+    ex isa Symbol && return haskey(t.calls, ex) ? t.calls[ex].value : ex
+    ex isa Expr || return ex
+    if Meta.isexpr(ex, :., 2) && ex.args[2] isa QuoteNode
+        inner, p = ex.args[1], ex.args[2].value
+        if inner isa Symbol && haskey(t.calls, inner)
+            call = t.calls[inner]
+            p in call.exposed && return Expr(:., call.parts, QuoteNode(p))
+            return Expr(:., call.value, QuoteNode(p))
+        elseif Meta.isexpr(inner, :., 2) && inner.args[1] isa Symbol &&
+                haskey(t.calls, inner.args[1]) && inner.args[2] isa QuoteNode &&
+                inner.args[2].value in t.calls[inner.args[1]].nested
+            _refuse("`$(_shown(statement))`: `$(_shown(ex))` reads a local of a call made " *
+                "inside the call `$(inner.args[1])`, which is not translated yet; return it " *
+                "from `$(inner.args[1])`'s submodel to read it")
+        end
+    end
+    return Expr(ex.head, Any[_call_reads(t, a, statement) for a in ex.args]...)
+end
+
+# How many times `ex` names `z`; a call's own statement names it once.
+_occurrences(ex, z::Symbol) = ex === z ? 1 :
+    ex isa Expr ? sum((_occurrences(a, z) for a in ex.args); init = 0) : 0
+
+# The names `p` the program reads as `z.p`.
+function _local_reads!(out::Set{Symbol}, ex, z::Symbol)
+    ex isa Expr || return out
+    Meta.isexpr(ex, :., 2) && ex.args[1] === z && ex.args[2] isa QuoteNode &&
+        return push!(out, ex.args[2].value)
+    foreach(a -> _local_reads!(out, a, z), ex.args)
+    return out
+end
+
+# A variant made with `merge(submodel, …)` holds its edits and pins of its
+# own locals in its body, a pin as `p = _bound_value(value)`: the value is
+# written as is.
+_pinned_literals(ex) = ex isa Expr ? (_is_pin(ex) ? _pin_value(ex.args[2]) :
+    Expr(ex.head, Any[_pinned_literals(a) for a in ex.args]...)) : ex
+_is_pin(ex) = Meta.isexpr(ex, :call, 2) && ex.args[1] isa GlobalRef &&
+    ex.args[1].mod === ReactiveKernelsPPL && ex.args[1].name in (:_bound_value, :_bound_array_value)
+_pin_value(v) = v isa QuoteNode ? v.value : v
+
+function _submodel!(t::RKPPLTranslation, z::Symbol, call::_SubmodelCall, statement)
+    sm = call.definition
+    isempty(sm.rewrites) && isempty(sm.fixed) || _refuse("`$(_shown(statement))`: " *
+        "`$(sm.name)` is a variant whose edit or pin names a local of a call its body " *
+        "makes (`w.tau`), which is not translated yet")
+    formals = ReactiveKernelsPPL._submodel_args(sm)
+    statements, ret = ReactiveKernelsPPL._submodel_body_parts(sm)
+    statements = Any[_pinned_literals(s) for s in statements]
+    arguments = Any[_label_reads!(t, _call_reads(t, a, statement), statement)
+        for a in call.arguments]
+    if _is_observed(t, z)
+        # An observation stream: the submodel returns the response its body
+        # observes, and the call observes `z`. A Wren submodel observes what it
+        # is passed, so the observations are its last argument.
+        (ret isa Symbol && haskey(t.program.values, z)) || _refuse("`$(_shown(statement))`: " *
+            "`$z` is observed, so `$(sm.name)` returns the response it observes")
+        formals = Any[formals..., ret]
+        arguments = Any[arguments..., z]
+    end
+    # The body's inputs: each formal, with its argument's value when that is
+    # data, its shape otherwise; a formal bound to an observed array observes it.
+    values, observed = Dict{Symbol,Any}(), Set{Symbol}()
+    shapes = Dict{Symbol,Symbol}()
+    for (formal, argument) in zip(formals, arguments)
+        value = _data_value(t, argument)
+        value === nothing || (values[formal] = something(value))
+        shapes[formal] = value === nothing ? _shape(t, argument) : _value_shape(something(value))
+        argument isa Symbol && _is_observed(t, argument) && push!(observed, formal)
+    end
+    # The body's program ends in its return value, which reads its names too.
+    body = RKPPLTranslation(RKPPLProgram(Expr(:block, statements..., ret), sm.mod, values, observed),
+        t.constructor, t.independent, shapes, Any[], Dict{Symbol,Vector{Any}}(),
+        Dict{Tuple{Any,Any},Symbol}(), t.submodels, Dict{Symbol,Any}(), 0)
+    foreach(s -> _translate!(body, s), statements)
+    locals = Set{Symbol}()
+    foreach(s -> ReactiveKernelsPPL._collect_binders!(locals, s), statements)
+    exposed = intersect(_local_reads!(Set{Symbol}(), t.program.block, z), locals)
+    returned = _label_reads!(body, _call_reads(body, ret))
+    name = sm.name
+    if !isempty(exposed)
+        # The return value beside each local the caller reads.
+        key = :value
+        while key in exposed
+            key = Symbol(key, :_)
+        end
+        returned = Expr(:tuple, Expr(:parameters, Expr(:kw, key, returned),
+            (Expr(:kw, p, _call_reads(body, p)) for p in sort!(collect(exposed)))...))
+        name = Symbol(name, :_with_, join(sort!(collect(exposed)), :_))
+    end
+    definition = _wren_definition(Expr(:call, name, formals...),
+        Expr(:block, body.statements..., Expr(:return, returned)))
+    # One function per distinct translated body: the shapes of the arguments
+    # decide how a dotted statement is written. A name the program reads is
+    # not taken.
+    while true
+        i = findfirst(d -> d[1] === name, t.submodels)
+        if i === nothing
+            (haskey(t.shapes, name) || haskey(t.program.values, name)) && (name = Symbol(name, :_); continue)
+            push!(t.submodels, (name, _renamed(definition, name), sm.mod))
+            break
+        end
+        t.submodels[i][2] == _renamed(definition, name) && t.submodels[i][3] === sm.mod && break
+        name = Symbol(name, :_)
+    end
+    value = _fresh(t, Symbol(z, :_value), statement)
+    t.shapes[value] = _shape(body, _label_reads!(body, _call_reads(body, ret)))
+    t.shapes[z] = :unknown
+    tilde = _tilde(z, Expr(:call, name, arguments...))
+    if isempty(exposed) && _occurrences(t.program.block, z) <= 1
+        # Nothing reads the call's value.
+        push!(t.statements, tilde)
+        parts = nothing
+    elseif isempty(exposed)
+        push!(t.statements, Expr(:(=), value, tilde))
+        parts = nothing
+    else
+        parts = _fresh(t, Symbol(z, :_parts), statement)
+        t.shapes[parts] = :unknown
+        push!(t.statements, Expr(:(=), parts, tilde))
+        push!(t.statements, Expr(:(=), value, Expr(:., parts, QuoteNode(key))))
+    end
+    t.calls[z] = _CallBinding(value, parts, exposed,
+        Dict{Symbol,Symbol}(p => _shape(body, _call_reads(body, p)) for p in locals),
+        Set{Symbol}(keys(body.calls)))
+    return t
+end
+
+# A `@wren function` definition, its macro written as `@wren` (`to_wren`
+# qualifies it).
+_wren_definition(signature, body) = _macrocall(Symbol("@wren"), Expr(:function, signature, body))
+function _renamed(definition::Expr, name::Symbol)
+    f = definition.args[end]
+    signature = Expr(:call, name, f.args[1].args[2:end]...)
+    return _macrocall(definition.args[1], Expr(:function, signature, f.args[2]))
+end
+
+# The program of a bound plan states each submodel call by the statements it
+# expands into, and reads a local `p` of a call `z` by its path's identifier
+# `var"z.p"`. Each call's statements become the call again, from the
+# definition and arguments the plan records for it, and each read of a local
+# reads `z.p`.
+function _authored_calls(model::Expr, scopes)
+    isempty(scopes) && return model
+    for s in scopes
+        s.per_cell && _refuse("a submodel called in a `@plate` cell (`$(s.binding)[i] ~ …`) " *
+            "is not translated yet")
+        s.source === nothing && _refuse("this plan does not record its submodel calls")
+    end
+    top = filter(s -> length(s.path) == 1, scopes)
+    owner = Dict{Symbol,Any}()
+    paths = Dict{Symbol,Any}()
+    for s in scopes
+        root = only(filter(r -> r.path[1] == s.path[1], top))
+        for (p, id) in s.locals
+            owner[id] = root
+            paths[id] = foldl((ex, q) -> Expr(:., ex, QuoteNode(q)), (s.path[2:end]..., p);
+                init = s.path[1])
+        end
+    end
+    foreach(s -> owner[s.binding] = s, top)
+    out, written = Any[], Set{Any}()
+    for statement in model.args
+        statement isa LineNumberNode && (push!(out, statement); continue)
+        binders = ReactiveKernelsPPL._collect_binders!(Set{Symbol}(), statement)
+        owners = unique(Any[owner[b] for b in binders if haskey(owner, b)])
+        if isempty(owners)
+            push!(out, _substitute_all(statement, paths))
+            continue
+        end
+        length(owners) == 1 || _refuse("`$(_shown(statement))`: a statement of two submodel calls")
+        s = only(owners)
+        s in written && continue
+        push!(written, s)
+        definition = s.source.definition
+        arguments = Any[s.source.arguments[f] for f in ReactiveKernelsPPL._submodel_args(definition)]
+        push!(out, _tilde(s.binding, _SubmodelCall(definition, arguments)))
+    end
+    return Expr(:block, out...)
+end
+
+_substitute_all(ex, map::Dict{Symbol,Any}) = ex isa Symbol ? get(map, ex, ex) :
+    ex isa Expr ? Expr(ex.head, Any[_substitute_all(a, map) for a in ex.args]...) : ex
 
 function _translate!(t::RKPPLTranslation, statement)
     statement isa LineNumberNode && return push!(t.statements, statement)
     statement isa Expr || return t
+    statement = _label_reads!(t, _call_reads(t, statement))
     if Meta.isexpr(statement, :call, 3) && statement.args[1] === :~
         lhs, rhs = statement.args[2], statement.args[3]
-        lhs isa Symbol || _refuse("`$(_shown(statement))`: a joint draw of an indexed " *
-            "array or of several names is not translated")
-        return _scalar!(t, lhs, rhs, statement)
+        if lhs isa Symbol
+            call = _submodel_call(t, rhs)
+            call === nothing || return _submodel!(t, lhs, call, statement)
+            _is_joint(_parse_law(rhs, statement)) && return _joint!(t, lhs, nothing, rhs, statement)
+            return _scalar!(t, lhs, rhs, statement)
+        elseif Meta.isexpr(lhs, :ref) && lhs.args[1] isa Symbol
+            return _joint!(t, lhs.args[1], lhs.args[2:end], rhs, statement)
+        end
+        _refuse("`$(_shown(statement))`: `~` draws one name, `x ~ D` or `x[axes...] ~ D`")
     elseif Meta.isexpr(statement, :call, 3) && statement.args[1] === :.~
         return _broadcast!(t, statement.args[2], statement.args[3], statement)
     elseif Meta.isexpr(statement, :(=), 2) && statement.args[1] isa Symbol
@@ -540,6 +1254,9 @@ function _translate!(t::RKPPLTranslation, statement)
             length(statement.args) == 3 && Meta.isexpr(statement.args[3], :for) &&
             Meta.isexpr(statement.args[3].args[1], :(=), 2)
         return _plate!(t, statement.args[3], statement)
+    elseif Meta.isexpr(statement, :macrocall) && statement.args[1] === Symbol("@scan") &&
+            length(statement.args) == 3
+        return _scan!(t, statement.args[3], statement)
     elseif Meta.isexpr(statement, :macrocall) && statement.args[1] isa GlobalRef &&
             statement.args[1].name === Symbol("@doc")
         return _translate!(t, statement.args[end])
@@ -551,7 +1268,9 @@ end
 
 function _translation(program::RKPPLProgram, constructor, independent)
     shapes = Dict{Symbol,Symbol}(k => _value_shape(v) for (k, v) in program.values)
-    t = RKPPLTranslation(program, constructor, independent, shapes, Any[], 0)
+    t = RKPPLTranslation(program, constructor, independent, shapes, Any[],
+        Dict{Symbol,Vector{Any}}(), Dict{Tuple{Any,Any},Symbol}(), Tuple{Symbol,Expr,Module}[],
+        Dict{Symbol,Any}(), 0)
     foreach(statement -> _translate!(t, statement), program.block.args)
     return t
 end
@@ -581,18 +1300,57 @@ _constructor(dists::Symbol) = name -> Expr(:., dists, QuoteNode(name))
 function wren_source(model::_Translatable; name::Symbol = :model,
         dists::Union{Nothing,Symbol} = :WrenDists)
     t = _translation(_program(model), _constructor(dists), :(WrenCore.independent))
-    return _readable(_wren_function(t, name, Symbol("@wren")))
+    main = _wren_function(t, name, Symbol("@wren"))
+    isempty(t.submodels) && return _readable(main)
+    # The submodels' functions, each before the functions that call it.
+    return _readable(Expr(:block, (d[2] for d in t.submodels)..., main))
 end
 
 # Names a model body may read without the defining module binding them: the
-# link functions an `@rkppl` program spells by name.
+# link functions an `@rkppl` program spells by name, the levels of a vector of
+# labels (`levels`, or `DataAPI.levels` beside a module's own `levels`), and
+# the factorization a covariance argument is written with.
 const _LINK_NAMES = (:logistic, :logit, :log1pexp, :logsumexp, :logaddexp, :log1mexp)
+const _HOME_NAMES = Dict{Symbol,GlobalRef}(
+    (name => GlobalRef(LogExpFunctions, name) for name in _LINK_NAMES)...,
+    :levels => GlobalRef(DataAPI, :levels),
+    :DataAPI => GlobalRef(@__MODULE__, :DataAPI),
+    :cholesky => GlobalRef(LinearAlgebra, :cholesky),
+    :Symmetric => GlobalRef(LinearAlgebra, :Symmetric))
 
 function _free_names!(names::Set{Symbol}, ex)
     ex isa Symbol && push!(names, ex)
     ex isa Expr && foreach(a -> _free_names!(names, a), ex.args)
     return names
 end
+
+# Bind in `home` each name `body` reads that `mod` defines, or that
+# `_HOME_NAMES` supplies, other than `skip`. A name two defining modules bind
+# differently cannot be read by both from one module.
+function _bind_free_names!(home::Module, body, mod::Module, skip)
+    for symbol in _free_names!(Set{Symbol}(), body)
+        symbol in skip && continue
+        target = if isdefined(mod, symbol)
+            value = getglobal(mod, symbol)
+            any(m -> Base.isexported(m, symbol) && getglobal(m, symbol) === value, (Base, Core)) &&
+                continue
+            GlobalRef(mod, symbol)
+        elseif haskey(_HOME_NAMES, symbol)
+            _HOME_NAMES[symbol]
+        else
+            continue
+        end
+        if isdefined(home, symbol)
+            getglobal(home, symbol) === getglobal(target.mod, target.name) && continue
+            _refuse("`$symbol` names different values in the modules of the program " *
+                "and of its submodels")
+        end
+        Core.eval(home, Expr(:const, Expr(:(=), symbol, target)))
+    end
+end
+
+_qualified(definition::Expr) =
+    Expr(:macrocall, GlobalRef(WrenCore, Symbol("@wren")), definition.args[2:end]...)
 
 function to_wren(model::_Translatable; name::Symbol = :model)
     program = _program(model)
@@ -605,17 +1363,13 @@ function to_wren(model::_Translatable; name::Symbol = :model)
     home = Module(:WrenTranslation)
     # `@wren` evaluates its model's evaluation function into the module.
     Core.eval(home, :(eval(x) = Core.eval($home, x)))
-    for symbol in _free_names!(Set{Symbol}(), Expr(:block, t.statements...))
-        symbol in arguments && continue
-        if isdefined(program.mod, symbol)
-            value = getglobal(program.mod, symbol)
-            any(m -> Base.isexported(m, symbol) && getglobal(m, symbol) === value, (Base, Core)) &&
-                continue
-            Core.eval(home, Expr(:const, Expr(:(=), symbol, GlobalRef(program.mod, symbol))))
-        elseif symbol in _LINK_NAMES
-            Core.eval(home, Expr(:const, Expr(:(=), symbol, GlobalRef(LogExpFunctions, symbol))))
-        end
+    functions = Set{Symbol}(d[1] for d in t.submodels)
+    _bind_free_names!(home, Expr(:block, t.statements...), program.mod, union(functions, arguments))
+    for (_, sub, mod) in t.submodels
+        _bind_free_names!(home, sub, mod, functions)
     end
+    # Each submodel's function before the functions that call it.
+    foreach(d -> Core.eval(home, _qualified(d[2])), t.submodels)
     Core.eval(home, definition)
     return Base.invokelatest(getglobal(home, name), (program.values[k] for k in arguments)...)
 end
