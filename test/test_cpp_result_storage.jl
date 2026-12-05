@@ -95,6 +95,20 @@ end
         (p[1], p[2])
     end
 end
+# A callee returning the written copy under its port's name, as a resolved
+# method's kernel does: the field name is no read of the port.
+@kernel transfer_field(buf::Vector{Float64}, x::Float64) = begin
+    result = begin
+        b = copy(buf)
+        for i in 1:length(b)
+            b[i] = x * i
+        end
+        (buf = b, total = sum(b))
+    end
+end
+@kernel transfer_fielded(n::Int64, x::Float64) = begin
+    result = transfer_field(zeros(n), x)
+end
 # A workspace that is its own plan recipe, read by one other recipe.
 @kernel transfer_recipe(n::Int64, x::Float64) = begin
     w = zeros(n)
@@ -135,7 +149,8 @@ int64_t rk_result_peak(void) {
 """
 
 # The records: inputs `{int64_t n | vector v; double x}`, outputs
-# `{{double* data; int64_t capacity; int64_t length}; double item_2}`.
+# `{{double* data; int64_t capacity; int64_t length}; double item_2}` (or the
+# same fields under a named tuple's names).
 struct SizeInputs; n::Int64; x::Float64; end
 struct VectorInputs; data::Ptr{Float64}; length::Int64; x::Float64; end
 mutable struct PairOutputs; data::Ptr{Float64}; capacity::Int64; length::Int64; item_2::Float64; end
@@ -143,14 +158,21 @@ mutable struct PairOutputs; data::Ptr{Float64}; capacity::Int64; length::Int64; 
 # Kernels taking `(n, x)` and returning `(vector, scalar)`: how many copies
 # their source keeps, and how many vectors of `n` doubles one call holds.
 const TRANSFERS = (transfer_computed = (0, 1), transfer_checked = (0, 1),
-                   transfer_named = (0, 1), transfer_recipe = (0, 1),
+                   transfer_named = (0, 1), transfer_recipe = (0, 1), transfer_fielded = (0, 1),
                    transfer_read_after = (1, 2), transfer_looped = (1, 2),
                    transfer_callee_reads = (1, 2), transfer_recipe_reread = (1, 2))
 const SPECS = (; result_filled, result_passthrough, transfer_computed, transfer_checked,
-               transfer_named, transfer_recipe, transfer_read_after, transfer_looped,
+               transfer_named, transfer_recipe, transfer_fielded, transfer_read_after, transfer_looped,
                transfer_callee_reads, transfer_recipe_reread)
 
 copies(source) = count("rk_cpp::copy(rk_context", source)
+
+# Calls a record-ABI function whose outputs are one vector and one scalar.
+function record_call(f, inputs::I, destination) where {I}
+    outputs = PairOutputs(pointer(destination), length(destination), 0, 0.0)
+    status = GC.@preserve destination ccall(f, Cint, (Ref{I}, Ref{PairOutputs}), Ref(inputs), outputs)
+    status, outputs
+end
 
 @testset "Portable C++ result storage" begin
     sources = Dict(name => cpp_source(spec; want = :result, name, runtime = :portable) for (name, spec) in pairs(SPECS))
@@ -183,12 +205,7 @@ copies(source) = count("rk_cpp::copy(rk_context", source)
         try
             peak = measured ? Libdl.dlsym(handle, :rk_result_peak) : C_NULL
             measured && ccall(peak, Int64, ())
-            call(name, inputs, destination) = begin
-                outputs = PairOutputs(pointer(destination), length(destination), 0, 0.0)
-                status = GC.@preserve destination ccall(Libdl.dlsym(handle, name), Cint,
-                    (Ref{typeof(inputs)}, Ref{PairOutputs}), Ref(inputs), outputs)
-                status, outputs
-            end
+            call(name, inputs, destination) = record_call(Libdl.dlsym(handle, name), inputs, destination)
             # One owned vector of n doubles, plus its owner node: the result is
             # no longer copied a second time to publish it.
             for n in (1, 1000, 100_000)

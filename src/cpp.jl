@@ -268,7 +268,8 @@ const _CPP_REPEATED_HEADS = (:for, :while, :function, :(->), :do, :generator, :c
 # function as that assignment. Every other occurrence of a name, a write to an
 # element or a declaration included, counts as a read, so a name that occurs
 # anywhere else in the body, in any scope, is not one. A declared-type check
-# (`_cpp_type_check`) reads no runtime value and is not counted.
+# (`_cpp_type_check`) reads no runtime value, and a keyword's or named tuple
+# field's name is no read of a local: neither is counted.
 function _cpp_last_reads(body, params)
     seen = Dict{Symbol,Vector{Tuple{Bool,Any}}}()
     note!(name, assigned, region) = push!(get!(Vector{Tuple{Bool,Any}}, seen, name), (assigned, region))
@@ -294,6 +295,15 @@ function _cpp_last_reads(body, params)
             header isa Expr && header.head === :block ?
                 foreach(x -> statement(x, region), header.args) : statement(header, region)
             foreach(x -> visit(x, region), ex.args[2:end])
+        elseif ex.head === :kw
+            # A keyword's name is not a read of a local of that name.
+            foreach(x -> visit(x, region), ex.args[2:end])
+        elseif ex.head === :tuple
+            # Nor is a named tuple's field name: `(positions = p,)` reads `p`.
+            for x in ex.args
+                x isa Expr && x.head === :(=) && x.args[1] isa Symbol ?
+                    visit(x.args[2], region) : visit(x, region)
+            end
         else
             foreach(x -> visit(x, region), ex.args)
         end
