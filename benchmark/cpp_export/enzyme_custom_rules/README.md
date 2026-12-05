@@ -20,6 +20,16 @@ The historical results below used clang++-21, opt-21 and static libEnzyme `6290f
   argument gets the primal pointer as its shadow, so the reverse adds a
   cotangent only where the shadow is a different address. RK's adapters use
   this form, passing a floating-point scalar input by pointer to a copy.
+- The tape is whatever the augmented forward returns; Enzyme caches it and
+  passes it to the reverse as its last argument. One `double` returned by
+  value works (`scalar_tape.cpp`), and a `void` augmented forward has no tape.
+  A struct of scalars returned by value fails with libEnzyme `9b12ed29`
+  (Enzyme snag `static-c-custom-1a9b45fd`): two doubles are read as
+  {tape, primal} and opt crashes (`struct_tape_two.cpp`); three, returned
+  through sret and passed to the reverse `byval`, break the constant-argument
+  wrapper (`Attribute 'readonly' applied to incompatible type!`,
+  `struct_tape_three.cpp`). RK's adapters therefore return no tape, one
+  scalar residual by value, or a heap block for any other residuals.
 - Floating-point arguments by value fail in three cases (Enzyme snag
   `static-enzyme-c-80a1b07f`):
   - a constant argument (`case_two_const.cpp`): the module fails verification;
@@ -54,10 +64,35 @@ primal instead. Median of 15 repetitions on gordito, one CPU, host load about
 | `adapter_plate` | 8192 | 18925.9 | 28065.5 | 0.67 |
 
 Neither test rule's reverse is cheaper than the reverse Enzyme derives from
-its primal. The adapter adds a noinline call, one heap tape, and a copy of
-every residual the reverse reads, input arrays included, because Enzyme does
-not protect memory a custom rule's pointer arguments reach. At n = 8192 the
+its primal. The adapter adds a noinline call, one heap tape (both rules read
+several residuals), and a copy of every residual the reverse reads, input
+arrays included, because Enzyme does not protect memory a custom rule's
+pointer arguments reach. At n = 8192 the
 `adapter_wss` tape is 128 KiB, at glibc's default mmap threshold. The adapter
 pays where a rule's reverse is algorithmically cheaper than differentiating
 its primal, such as an implicit-function derivative in place of a recorded
 iterative solve.
+
+## Scalar tape by value
+
+`tape_timing.jl` writes `l1pe.cpp`, a sum of `rk_log1pexp` over a vector: one
+registered call per element, whose reverse reads one scalar residual.
+`tape_timing.sh` times one gradient with the registration and without it and
+counts its mallocs (`malloc_counter.cpp`). Before RK 0.1.526 the adapter
+copied that scalar into a heap tape; since, it returns it by value. Median of
+the medians of three runs of 21 rounds of 2000 gradients, gordito, one CPU,
+host load about 31 on 32 CPUs (5 December 2026), libEnzyme `9b12ed29`
+(sha256 `360900657d2c25db1cc295f260c37b40f8c8544d02fc06fc43d82c3efa7ef565`).
+Ordinary Enzyme pools the unregistered builds of both emissions.
+
+| n | Heap tape (ns) | Scalar tape (ns) | Ordinary Enzyme (ns) | Mallocs per gradient |
+| ---: | ---: | ---: | ---: | --- |
+| 10 | 319.5 | 188.7 | 196 | 22, 12, 12 |
+| 100 | 5523 | 2582 | 2774 | 202, 102, 102 |
+| 1000 | 54318 | 25382 | 30040 | 2002, 1002, 1002 |
+
+The heap tape added one malloc/free pair per call and made the rule 1.6 to 2
+times as slow as ordinary Enzyme; the scalar tape allocates nothing of its
+own and is as fast as ordinary Enzyme within this host's noise. The remaining
+n + 2 mallocs are ordinary Enzyme's, the same with and without the rule.
+Gradients match the logistic function to 2.2e-16 in every build.

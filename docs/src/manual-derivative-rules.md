@@ -66,7 +66,14 @@ the primal cut. See
 `cpp_source` emits the primal and registers generated augmented-forward and
 reverse functions with static Enzyme. Scalar rules retain their joint cut's
 partials; general rules retain the residuals of their staged reverse cut.
-The reverse accumulates into the active input shadows and frees its tape.
+The augmented forward returns them to Enzyme as its tape. A rule whose
+reverse reads no residual has no tape, and one that reads a single `Float64`
+or `Float32` scalar returns it by value, which Enzyme keeps without an
+allocation of the rule's own. Any other set of residuals is copied into one
+heap block per call, which the reverse frees: static Enzyme does not yet
+accept a struct of scalars as such a tape (Enzyme snag
+`static-c-custom-1a9b45fd`). The reverse accumulates into the active input
+shadows.
 Both C++ runtimes support a `Float64` or `Float32` scalar result, numerical
 scalar inputs and vectors of those floating-point types or `Int64`/`Int32`.
 All operations in the selected cuts must have a C++ translation. Vector

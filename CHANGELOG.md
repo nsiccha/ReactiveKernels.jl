@@ -16,6 +16,27 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.526
+
+`cpp_source` rule adapters no longer allocate a tape when their reverse reads
+at most one scalar. The augmented forward of a `derivative_rule` or
+`scalar_derivative_rule` call returns its reverse's residuals to static Enzyme
+as the tape, and Enzyme keeps a returned value in its own caches: a rule whose
+reverse reads no residual now has no tape, and one whose reverse reads a
+single `Float64` or `Float32` scalar returns it by value. Each call used to copy
+its residuals into a heap block that the reverse freed, one `malloc`/`free`
+pair per call per gradient (snag `cpp-rule-adapter-613f32ed`). Of the six
+rules that snag names, `rk_log1pexp`, `logrising` and the `loggamma` of
+ReactiveKernelsDistributionKernels read one scalar. On a sum of `rk_log1pexp`
+over a vector the gradient now runs as fast as ordinary static Enzyme instead
+of 1.6 to 2 times as slow (`benchmark/cpp_export/enzyme_custom_rules/README.md`).
+Any other set of residuals, such as the three partials of `rk_affine_logistic`
+and of each incomplete gamma tail, keeps the heap block: static Enzyme does
+not yet accept a struct of scalars as the tape of a function returning `void`
+(Enzyme snag `static-c-custom-1a9b45fd`). In the portable runtime a failed
+augmented forward returns a zero tape, and its reverse returns at once on the
+caller's error status, so the reverse never runs on that tape.
+
 ## 0.1.525
 
 `jax_source` modules trace a scalar index into an empty axis in code the
