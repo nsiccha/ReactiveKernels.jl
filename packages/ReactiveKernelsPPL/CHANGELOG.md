@@ -16,6 +16,18 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.1.346
+
+An authored alias that the lowering absorbs into the value it names, such as
+`w = th`, is emitted as a bare alias of that value. Its declared type is no
+longer repeated as a local declaration, which asked Julia to convert the value
+and need not be an identity for a user-owned type. Alias identity, duplicate
+names and dangling names are checked as before.
+
+Requires ReactiveKernels 0.1.539. Its loop-marker repair lets a model that
+draws `pop ~ design_effects(Xm, 2)` run again, and its least-squares repairs
+restore the bound statistics of `y .~ Normal.(a .+ b .* x, sigma)`.
+
 ## 0.1.345
 
 A plate cell's own data bounds (`x[i] ~ truncated(D, lo[i], hi[i])` and
