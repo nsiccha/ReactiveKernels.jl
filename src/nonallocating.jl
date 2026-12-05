@@ -314,10 +314,13 @@ const _RETURN_TYPES_WORLD = Ref{UInt}(0)
 const _RETURN_TYPES_LOCK = ReentrantLock()
 const _RETURN_TYPES_LIMIT = 4096
 
+# The world the calling task runs in.
+_task_world() = @static isdefined(Base, :tls_world_age) ? Base.tls_world_age() :
+    ccall(:jl_get_tls_world_age, UInt, ())
+
 Base.@nospecializeinfer function _inferred_return_type(@nospecialize(f), @nospecialize(argtypes::Tuple))
     retained = ccall(:jl_generating_output, Cint, ()) == 0
-    world = @static isdefined(Base, :tls_world_age) ? Base.tls_world_age() :
-        ccall(:jl_get_tls_world_age, UInt, ())
+    world = _task_world()
     signature = Tuple{Core.Typeof(f), argtypes...}
     if retained
         hit = @lock _RETURN_TYPES_LOCK begin
