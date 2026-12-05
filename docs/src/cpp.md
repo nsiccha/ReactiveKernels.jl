@@ -282,7 +282,7 @@ end
 (; portable_statuses_checked=true, outputs_preserved_on_error=true)
 ```
 
-Portable local owned arrays preserve aliases; `copy` allocates independent
+Portable local owned arrays preserve aliases; `copy` returns independent
 storage. Their allocations are released when the call returns, including an
 error return. A loop also frees, as each iteration begins, what it allocated
 that no local assigned in it still holds (0.1.536 and later), so peak storage

@@ -75,6 +75,21 @@ one. Peak storage then follows the arrays one iteration keeps live, not the
 iteration count. Each iteration still allocates its new arrays, and a loop
 whose code allocates nothing gets no mark.
 
+The portable runtime also hands over storage that only one name holds at that
+name's last read (0.1.543 and later), where a copy would be the only other
+holder. Such storage is a fresh allocation, like `zeros(n)` or a `copy`. It
+is held by a computed argument, by a local assigned once and read once in the
+same loop body or function, or by a plan value one recipe input reads. A
+kernel, authored source, `copy` or `identity` takes it, and so does a kernel
+parameter read once outside any loop or closure. A `copy` of storage taken
+this way is that storage: a kernel that copies a fresh workspace before
+writing it writes the caller's allocation, and returns the same values with
+one array fewer. Everything else keeps its copy, including a name read again
+or read in a loop or closure its value comes from outside of, a value the
+kernel also returns, and an argument of a loop body, an ODE right-hand side or
+a branch, which may read it again. A declared-type check reads no runtime
+value and does not count. The exception runtime copies as before.
+
 A called kernel that rebinds its array parameter rebinds only its own: the
 caller's local keeps its value. In the exception runtime the parameter then
 copies an owned vector, which Julia shares with the caller, so writing it
