@@ -220,8 +220,18 @@ function _spf_term(e, env::Dict{Symbol,_SPFTerm}, ctx::_SPFCtx)
     head = e.head
     if head === :block
         statements = Any[a for a in e.args if !(a isa LineNumberNode)]
-        length(statements) == 1 || throw(_SPFAbort())
-        return _spf_term(only(statements), env, ctx)
+        isempty(statements) && throw(_SPFAbort())
+        # Assignments to names, then a value: a branch arm the plate lowering
+        # writes in place of its call (`_native_plate_lane_branch_expr`).
+        # Read as `let` is: each name stands for its value where the block's
+        # value reads it. A name it assigns stays out of `env`, so a read of
+        # it after the block aborts the pass.
+        inner = length(statements) == 1 ? env : copy(env)
+        for s in statements[1:end-1]
+            Meta.isexpr(s, :(=), 2) && s.args[1] isa Symbol || throw(_SPFAbort())
+            inner[s.args[1]] = _spf_term(s.args[2], inner, ctx)
+        end
+        return _spf_term(statements[end], inner, ctx)
     elseif head === :let
         return _spf_let(e, env, ctx)
     elseif head === :&& || head === :||
