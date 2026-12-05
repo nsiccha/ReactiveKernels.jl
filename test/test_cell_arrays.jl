@@ -760,6 +760,88 @@ end
     @test all(p -> p isa Vector{Float64}, picked)
 end
 
+# A gather also passed to a declared argument stays borrowed: the check reads
+# its view as the copy Julia's indexing returns (`_CellGathered`), the
+# `Vector{Float64}` that `gather_squares` declares. A view the source's own
+# indexing returns, which has the type a borrowed column has, and an authored
+# `view` are refused as Julia refuses the call.
+@kernel gather_squares(v::Vector{Float64}) = begin
+    terms = plate(v) do vi
+        abs2(vi)
+    end
+    total = sum(terms)
+    return total
+end
+@kernel checked_gather(x, idx, y::Vector{Vector{Float64}}, k::Float64) = begin
+    values = plate(eachindex(y)) do g
+        c = x[idx[g]]
+        m = k .+ c
+        terms = plate(m, y[g]) do mi, yi
+            abs2(yi - mi)
+        end
+        sum(terms) + gather_squares(c)
+    end
+    total = sum(values)
+    return total
+end
+@kernel checked_view(x, idx, y::Vector{Vector{Float64}}, k::Float64) = begin
+    values = plate(eachindex(y)) do g
+        c = view(x, idx[g])
+        m = k .+ c
+        terms = plate(m, y[g]) do mi, yi
+            abs2(yi - mi)
+        end
+        sum(terms) + gather_squares(c)
+    end
+    total = sum(values)
+    return total
+end
+checked_gather_value(x, idx, y, k) = sum((sum(abs2, y[g] .- (k .+ x[idx[g]]); init=0.0) +
+    sum(abs2, x[idx[g]]; init=0.0) for g in eachindex(y)); init=0.0)
+checked_gather_k(x, idx, y, k) =
+    sum((-2sum(y[g] .- (k .+ x[idx[g]]); init=0.0) for g in eachindex(y)); init=0.0)
+function checked_gather_bytes(width)
+    x = collect(range(0.1, 2.0; length=80))
+    idx = [collect(1:width), collect(2:width+1), collect(3:width+2)]
+    y = [fill(0.2, width) for _ in 1:3]
+    k = prepare(checked_gather)
+    ad = prepare_ad(k, AutoEnzyme(; mode=Enzyme.Reverse), x, idx, y, 0.3; active=:k)
+    k(x, idx, y, 0.3), ad_gradient(ad, x, idx, y, 0.3)
+    ((@allocated k(x, idx, y, 0.3)), (@allocated ad_gradient(ad, x, idx, y, 0.3)))
+end
+
+@testset "a gather passed to a declared argument stays borrowed" begin
+    k = prepare(checked_gather)
+    @test occursin("_cell_array_gathered", string(code_expr(k)))
+    x = collect(range(0.1, 2.0; length=80))
+    idx = [[1, 3, 3, 7], [10, 2]]
+    y = [[0.1, 0.4, -0.3, 0.2], [0.5, -0.1]]
+    @test k(x, idx, y, 0.3) ≈ checked_gather_value(x, idx, y, 0.3)
+    ad = prepare_ad(k, AutoEnzyme(; mode=Enzyme.Reverse), x, idx, y, 0.3; active=:k)
+    @test ad_gradient(ad, x, idx, y, 0.3) ≈ checked_gather_k(x, idx, y, 0.3)
+    # Neither the value nor its gradient copies the gather per group.
+    @test checked_gather_bytes(4) == checked_gather_bytes(64)
+    check = ReactiveKernels._AuthoredInputCheck{Vector{Float64},:v}()
+    B = reshape(collect(1.0:12.0), 3, 4)
+    columns = collect(eachcol(B))
+    err = try k(columns, [1, 2], [fill(0.1, 3), fill(0.2, 3)], 0.3); nothing catch e; e end
+    @test err isa MethodError && err.f === check && only(err.args) === columns[1]
+    err = try prepare(checked_view)(x, idx, y, 0.3); nothing catch e; e end
+    @test err isa MethodError && err.f === check && only(err.args) isa SubArray &&
+        only(err.args) == x[idx[1]]
+    # The checked representation is the authored value's type and contents.
+    v = collect(1.0:5.0)
+    for (source, I) in ((v, ([1, 3, 3],)), (v, (2:4,)), (v, (:,)), (B, ([3, 1], 2)),
+                        (B, (:, 2)), (B, (1:2, [4, 1])), (columns, (2,)))
+        gathered = ReactiveKernels._cell_array_gathered(
+            ReactiveKernels._cell_array_gather(source, I...), typeof(source))
+        authored = source[I...]
+        @test ReactiveKernels._cell_array_authored_type(typeof(gathered)) === typeof(authored)
+        value = ReactiveKernels._cell_array_materialize(gathered)
+        @test typeof(value) === typeof(authored) && value == authored
+    end
+end
+
 # One column of a matrix read at an integer vector, `A[I, k]`: a group effect's
 # margin read per row, the statement BRM names (`ranef = b[g_level, 1]`). Read
 # by a dotted sum it borrows the column, as a linear gather borrows its vector,
