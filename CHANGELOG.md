@@ -27,9 +27,10 @@ block (Random123.jl natively, a new dependency); the normal is AS 241's
 inverse distribution function of the uniform. `cpp_source` emits Random123's
 block with its BSD notice in both runtimes, and `jax_source` calls JAX's
 `threefry_2x32`, so both return the native folds, uniforms and Bools bit for
-bit. C++ normals are bit for bit except where the math library's `log` and
-`sqrt` round differently; JAX normals agree to rounding, since XLA fuses
-multiply-adds. A JAX fill's length must be known when JAX traces, a
+bit. C++ normals are bit for bit when compiled with `-ffp-contract=off`
+(GCC and Clang fuse multiply-adds by default on targets that have them),
+except where the math library's `log` and `sqrt` round differently; JAX
+normals agree to rounding, since XLA fuses multiply-adds. A JAX fill's length must be known when JAX traces, a
 `float_type = Float32` JAX module rejects the draws, and `js_source` does not
 translate them yet. See the new guide page Random draws.
 
