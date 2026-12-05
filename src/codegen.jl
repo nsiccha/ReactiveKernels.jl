@@ -3773,8 +3773,20 @@ Base.@nospecializeinfer function _plate_arm_alone(
         kernel === nothing || return kernel
     end
     _plate_arm_has_shared_work(_plate_arm_shared_plan(spec, shared), shared) && return nothing
+    # The closure runs every statement of the arm. The cells as written can
+    # run the arm's selected plan instead (`_plate_lane_branch_slots!`), which
+    # leaves out a statement whose value the arm does not use; the cells as
+    # written then serve the arm, which call whatever the plate as written
+    # calls.
+    _plate_arm_has_unused_statement(spec) && return nothing
     placed(_plate_branch_arm_kernel(inner, index, side, native, names; shared, closure = true))
 end
+
+# Whether an arm's graph has a recipe its selected plan does not run: a
+# statement whose value the arm does not use.
+_plate_arm_has_unused_statement(p::Plan) = false
+_plate_arm_has_unused_statement(spec) =
+    length(kernel_graph(spec).recipes) > length(_plate_arm_plan(spec).recipes)
 
 # The arm variant `kernel` of branch recipe `index`, when the loop evaluates
 # every recipe the arm brings where it evaluated the branch: each has the

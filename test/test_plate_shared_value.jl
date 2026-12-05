@@ -870,9 +870,12 @@ end
         @test observed(k, [0.25, 0.5, 1.5], scale).result ≈
             reference_twice.([0.25, 0.5, 1.5], scale)
     end
-    # Every statement of the arm runs, the unused one too, in the arm's order.
+    # An arm with a statement whose value it does not use keeps the cells as
+    # written, which make the calls the plate as written makes: those of the
+    # arm's closure, or of its selected plan where the cell inlines the arm.
     k = prepare(unused; have = (:xs, :scale), want = :cells)
-    @test observed(k, [0.25, 0.5], 2.0).seen == [:test, :cell, :other_cell, :cell, :other_cell]
+    written = prepare(unused_undecided; have = (:xs, :scale), want = :cells)
+    @test observed(k, [0.25, 0.5], 2.0).seen == observed(written, [0.25, 0.5], 2.0).seen
     k = prepare(unordered; have = (:xs, :scale), want = :cells)
     @test observed(k, [0.25], 2.0).seen == [:test, :cell, :other_cell, :third]
     # Work over the shared scale in a leaf of a nested arm runs at the first
