@@ -38,6 +38,12 @@ a math domain error. `isodd` and `iseven` take integer or Boolean operands.
 `oftype(x, y)` converts `y` to the type of the scalar `x` with `convert`'s
 checked integer conversion; like `zero(x)`, it reads only the type of `x`.
 
+## Random draws
+
+`random_uniform`, `random_normal` and the other counter-based draws of
+[Random draws](random.md) emit Random123's Threefry2x32 block with its BSD
+license notice and return the native draws.
+
 ## Locals
 
 Typed local assignments perform the declared conversion. `let` and loop-local

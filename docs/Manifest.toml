@@ -2,7 +2,7 @@
 
 julia_version = "1.10.12"
 manifest_format = "2.0"
-project_hash = "7a46666c234329cee63766c1bef5c9112a61c00e"
+project_hash = "05b245da31744c76a4f7d63bbc760462d56f5938"
 
 [[deps.ADTypes]]
 deps = ["PrecompileTools"]
@@ -1400,6 +1400,18 @@ uuid = "3fa0cd96-eef1-5676-8a61-b3b8758bbffb"
 deps = ["SHA"]
 uuid = "9a3f8284-a2c9-5f02-9a11-845980a1fd5c"
 
+[[deps.Random123]]
+deps = ["Random", "RandomNumbers"]
+git-tree-sha1 = "dbe5fd0b334694e905cb9fda73cd8554333c46e2"
+uuid = "74087812-796a-5b5d-8853-05524746bad3"
+version = "1.7.1"
+
+[[deps.RandomNumbers]]
+deps = ["Random"]
+git-tree-sha1 = "c6ec94d2aaba1ab2ff983052cf6a606ca5985902"
+uuid = "e6cf234a-135c-5ec9-84dd-332b85af5143"
+version = "1.6.0"
+
 [[deps.ReactantCore]]
 deps = ["ExpressionExplorer", "MacroTools"]
 git-tree-sha1 = "a995d76028ffa171906871188412a310a3c7ec18"
@@ -1407,10 +1419,10 @@ uuid = "a3311ec8-5e00-46d5-b541-4f83e724a433"
 version = "0.1.28"
 
 [[deps.ReactiveKernels]]
-deps = ["DiffRules", "DifferentiationInterface", "EnzymeCore", "InteractiveUtils", "InverseFunctions", "LinearAlgebra", "LogExpFunctions", "OutputSignatures", "PrecompileTools", "Preferences", "Profile", "Random", "RuntimeGeneratedFunctions", "SLEEFPirates"]
+deps = ["DiffRules", "DifferentiationInterface", "EnzymeCore", "InteractiveUtils", "InverseFunctions", "LinearAlgebra", "LogExpFunctions", "OutputSignatures", "PrecompileTools", "Preferences", "Profile", "Random", "Random123", "RuntimeGeneratedFunctions", "SLEEFPirates"]
 path = ".."
 uuid = "78e9f072-d36b-4c73-b7a3-751b0eb26cf9"
-version = "0.1.515"
+version = "0.1.542"
 
     [deps.ReactiveKernels.extensions]
     ReactiveKernelsBDFExt = ["OrdinaryDiffEqBDF", "SciMLBase", "SciMLSensitivity"]
@@ -1446,7 +1458,7 @@ version = "0.1.23"
 deps = ["Compat", "DataAPI", "LinearAlgebra", "LogExpFunctions", "MutatingFunctions", "PrecompileTools", "ReactiveKernels", "ReactiveKernelsDistributionKernels", "Serialization", "SparseArrays", "SpecialFunctions", "Statistics"]
 path = "../packages/ReactiveKernelsPPL"
 uuid = "e266ea2a-6817-46cd-8bec-6238f0035f44"
-version = "0.1.332"
+version = "0.1.346"
 
     [deps.ReactiveKernelsPPL.extensions]
     ReactiveKernelsPPLCategoricalArraysExt = "CategoricalArrays"
