@@ -1278,3 +1278,78 @@ const NA_AD_CONST_BACKEND = AutoEnzyme(; mode = Enzyme.Reverse,
         end
     end
 end
+
+# A forward recursion in log space whose steps refill buffers of their own as
+# the scan advances (`_nonalloc_loop!`). Its carry alternates between two of
+# them, and the taint walk keeps every step that reads the carry or the
+# sequence element (`_ad_na_walk_loop`). Its value and gradient are ordinary
+# preparation's, with its first step peeled (an integer seed) or not. A
+# gradient is prepared for its exemplar's shape, so each length has its own;
+# the shortest leave the second carry buffer unfilled by the seeding call.
+# In `DECAY`, the carry starts as a constant (`zeros(3)`), so a walk that read
+# the loop once took `0.5 .* carry` for a step free of every input and folded
+# it to the value its seeding call computed at the scan's last step.
+module NaadScanSteps
+using ReactiveKernels
+using ReactiveKernels: LogExpFunctions
+const logsumexp = LogExpFunctions.logsumexp
+const SPEC = @kernel naad_scan_steps(logtheta::Matrix{Float64}, w::Vector{Float64},
+                                     xs::Vector{Float64}, g0::Vector{Float64}) = begin
+    outs::Vector{Float64} = scan(xs; init = g0) do carry, x
+        emit = w .* x .- 0.5 .* x .* x
+        transitioned = carry .+ x .* logtheta
+        next = vec(logsumexp(transitioned; dims = 1)) .+ emit
+        (next, logsumexp(next))
+    end
+    total::Float64 = sum(outs)
+end
+const PEELED = @kernel naad_scan_steps_peeled(logtheta::Matrix{Float64},
+                                              w::Vector{Float64}, xs::Vector{Float64},
+                                              g0::Vector{Int}) = begin
+    outs::Vector{Float64} = scan(xs; init = g0) do carry, x
+        emit = w .* x .- 0.5 .* x .* x
+        transitioned = carry .+ x .* logtheta
+        next = vec(logsumexp(transitioned; dims = 1)) .+ emit
+        (next, logsumexp(next))
+    end
+    total::Float64 = sum(outs)
+end
+const DECAY = @kernel naad_scan_decay(w::Vector{Float64}, xs::Vector{Float64}) = begin
+    outs::Vector{Float64} = scan(xs; init = zeros(3)) do carry, x
+        decayed = 0.5 .* carry
+        next = decayed .+ w .* x
+        (next, sum(next))
+    end
+    total::Float64 = sum(outs)
+end
+end
+
+@testset "reverse through a scan whose steps refill their buffers" begin
+    K = 3
+    logtheta = [log(0.1 + 0.2i + 0.05j) for i in 1:K, j in 1:K]
+    w = [0.3, -0.2, 0.5]
+    have = (:logtheta, :w, :xs, :g0)
+    xsof(n) = [sin(0.7t) for t in 1:n]
+    for (spec, g0, active) in ((NaadScanSteps.SPEC, [-1.0, -1.2, -0.9], (:logtheta, :w, :g0)),
+                               (NaadScanSteps.PEELED, [0, 1, 0], (:logtheta, :w)))
+        ordinary = prepare(spec; have, want = :total)
+        nonallocating = prepare_nonallocating(spec; have, want = :total)
+        for n in (1, 2, 17)
+            args = (logtheta, w, xsof(n), g0)
+            reference = prepare_ad(ordinary, NA_AD_BACKEND, args...; active)
+            reverse = prepare_ad(nonallocating, NA_AD_BACKEND, args...; active)
+            value, gradient = ad_value_and_gradient(reference, args...)
+            @test ad_value_and_gradient(reverse, args...) == (value, gradient)
+            # A second call reads the buffers the first one left behind.
+            @test ad_value_and_gradient(reverse, args...) == (value, gradient)
+        end
+    end
+    ordinary = prepare(NaadScanSteps.DECAY; have = (:w, :xs), want = :total)
+    nonallocating = prepare_nonallocating(NaadScanSteps.DECAY; have = (:w, :xs), want = :total)
+    for n in (2, 17)
+        args = (w, xsof(n))
+        reference = prepare_ad(ordinary, NA_AD_BACKEND, args...; active = :w)
+        reverse = prepare_ad(nonallocating, NA_AD_BACKEND, args...; active = :w)
+        @test ad_value_and_gradient(reverse, args...) == ad_value_and_gradient(reference, args...)
+    end
+end

@@ -832,6 +832,9 @@ function _ad_na_walk(node, tainted::Set{Symbol}, have_free::Set{Symbol},
         end
         return Expr(:(=), node.args[1], new_rhs), false, rhs_free
     end
+    Meta.isexpr(node, :for, 2) &&
+        return _ad_na_walk_loop(node, tainted, have_free, constants, ops, caches,
+                                elided, fold_values)
     node_tainted = false
     node_free = true
     new_args = Any[]
@@ -844,6 +847,57 @@ function _ad_na_walk(node, tainted::Set{Symbol}, have_free::Set{Symbol},
         node_free = node_free && arg_free
     end
     Expr(node.head, new_args...), node_tainted, node_free
+end
+
+# A loop runs its body once per iteration; the walk of `_ad_na_walk` reads it
+# once. The value a local holds when an iteration begins (a scan's carry, the
+# loop variable) can differ from one iteration to the next, so:
+#
+# - inside the body, a value the loop assigns is never free of the inputs: a
+#   step reading it is never folded to the value its seeding call computed,
+#   which is that of one iteration;
+# - a local is tainted when an iteration begins if the active input reaches it
+#   before the loop or at the end of some iteration, and free of the inputs
+#   only if it is free before the loop and at the end of every iteration. Both
+#   are found by walking the body until they no longer change, with the
+#   rewrites of those walks discarded;
+# - after the loop, each local is tainted or free as it is when an iteration
+#   begins, since the loop may run any number of times.
+#
+# A loop variable is tainted or free as the collection it iterates is.
+function _ad_na_walk_loop(node::Expr, tainted::Set{Symbol}, have_free::Set{Symbol},
+                          constants::Tuple, ops::Tuple, caches::Tuple,
+                          elided::Set{Int}, fold_values::Vector{Any})
+    spec, body = node.args
+    assigned = _assigned_names!(Set{Symbol}(), node, _REBINDING_HEADS)
+    t_in, f_in = copy(tainted), copy(have_free)
+    # The iterated collections are evaluated once, before the first iteration.
+    function walk_iteration(x)
+        Meta.isexpr(x, :block) && return Expr(:block, map(walk_iteration, x.args)...)
+        Meta.isexpr(x, :(=), 2) || return x
+        collection, collection_tainted, collection_free = _ad_na_walk(x.args[2],
+            tainted, have_free, constants, ops, caches, elided, fold_values)
+        for name in _lhs_names!(Set{Symbol}(), x.args[1])
+            collection_tainted ? push!(t_in, name) : delete!(t_in, name)
+            collection_free ? push!(f_in, name) : delete!(f_in, name)
+        end
+        Expr(:(=), x.args[1], collection)
+    end
+    new_spec = walk_iteration(spec)
+    while true
+        t, f = copy(t_in), copy(f_in)
+        _ad_na_walk(body, t, f, constants, ops, caches, copy(elided), copy(fold_values))
+        t_next = union(t_in, intersect(t, assigned))
+        f_next = setdiff(f_in, setdiff(assigned, f))
+        t_next == t_in && f_next == f_in && break
+        t_in, f_in = t_next, f_next
+    end
+    loop_free = setdiff(f_in, assigned)
+    new_body, _, _ = _ad_na_walk(body, copy(t_in), loop_free, constants, ops, caches,
+                                 elided, fold_values)
+    copy!(tainted, t_in)
+    copy!(have_free, f_in)
+    Expr(:for, new_spec, new_body), false, false
 end
 
 # Owned value for one seeded primal slot: array contents are copied so the AD

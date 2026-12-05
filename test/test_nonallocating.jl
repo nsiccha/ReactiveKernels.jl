@@ -19,6 +19,10 @@ function kernel_allocations(k, x, y, z)
     k(x, y, z)
     @allocated k(x, y, z)
 end
+function kernel_allocations(k, x, y, z, w)
+    k(x, y, z, w)
+    @allocated k(x, y, z, w)
+end
 
 include(joinpath(@__DIR__, "fixtures", "nonallocating_called_ops.jl"))
 
@@ -110,6 +114,54 @@ const SPEC = @kernel scan_peel(x::Vector{Float64}, m::Matrix{Float64},
     outs::Vector{Float64} = scan(eachrow(m); init = s) do carry, row
         shifted = carry .+ row .* x
         (shifted, sum(shifted))
+    end
+    total::Float64 = sum(outs)
+end
+end
+
+# A forward recursion in log space, the shape of a hidden Markov model's
+# filter: each step reads the previous carry through a dotted call, reduces the
+# columns of a matrix with `logsumexp(...; dims = 1)`, and emits a number.
+# `PEELED` seeds it with integers, so its first step runs before the loop.
+# `ROWS` emits each step's array, which the scan keeps, and `SHIFT` carries
+# the previous step's array beside the new one.
+module ScanStepsFixture
+using ReactiveKernels
+using ReactiveKernels: LogExpFunctions
+const logsumexp = LogExpFunctions.logsumexp
+const SPEC = @kernel scan_steps(logtheta::Matrix{Float64}, w::Vector{Float64},
+                                xs::Vector{Float64}, g0::Vector{Float64}) = begin
+    outs::Vector{Float64} = scan(xs; init = g0) do carry, x
+        emit = w .* x .- 0.5 .* x .* x
+        transitioned = carry .+ x .* logtheta
+        next = vec(logsumexp(transitioned; dims = 1)) .+ emit
+        (next, logsumexp(next))
+    end
+    total::Float64 = sum(outs)
+end
+const PEELED = @kernel scan_steps_peeled(logtheta::Matrix{Float64}, w::Vector{Float64},
+                                         xs::Vector{Float64}, g0::Vector{Int}) = begin
+    outs::Vector{Float64} = scan(xs; init = g0) do carry, x
+        emit = w .* x .- 0.5 .* x .* x
+        transitioned = carry .+ x .* logtheta
+        next = vec(logsumexp(transitioned; dims = 1)) .+ emit
+        (next, logsumexp(next))
+    end
+    total::Float64 = sum(outs)
+end
+const ROWS = @kernel scan_rows(w::Vector{Float64}, xs::Vector{Float64},
+                               g0::Vector{Float64}) = begin
+    rows = scan(xs; init = g0) do carry, x
+        next = 0.5 .* carry .+ w .* x
+        (next, next .* 2.0)
+    end
+    total::Float64 = sum(sum, rows)
+end
+const SHIFT = @kernel scan_shift(w::Vector{Float64}, xs::Vector{Float64},
+                                 g0::Vector{Float64}) = begin
+    outs::Vector{Float64} = scan(xs; init = (; a = g0, b = g0)) do carry, x
+        c = 0.5 .* carry.a .+ 0.25 .* carry.b .+ w .* x
+        ((; a = carry.b, b = c), sum(c))
     end
     total::Float64 = sum(outs)
 end
@@ -721,8 +773,9 @@ end
             type_stability_level = :all)
         @test k(x, m, s) == prepare(spec; have, want = :total)(x, m, s)
         @test !any(slot -> slot isa Base.RefValue{Any}, k.caches)
-        # A local assigned again loses the type of its earlier value: the
-        # carry's update may change its type, as it does here.
+        # A local assigned again takes the type of its new value, not of its
+        # earlier one: the carry's update may change its type, as it does
+        # here. A value the walker cannot type leaves the local untyped.
         prog = ReactiveKernels._StepProgram(Any[], Any[], nothing)
         types = Dict{Symbol,Any}(:seed => Vector{Int}, :next => Vector{Float64})
         value_names = Set([:seed, :next])
@@ -731,8 +784,65 @@ end
         @test types[:carry] === Vector{Int}
         ReactiveKernels._nonalloc_statement!(prog, ReactiveKernels.Recipe[], types,
                                              :((carry, out) = (next, 1.0)), value_names)
+        @test types[:carry] === Vector{Float64}
+        @test types[:out] === Float64
+        ReactiveKernels._nonalloc_statement!(prog, ReactiveKernels.Recipe[], types,
+                                             :((carry, out) = (unknown, 1.0)), value_names)
         @test !haskey(types, :carry)
         @test types[:seed] === Vector{Int}
+    end
+
+    @testset "a scan's steps refill buffers of their own as it advances" begin
+        # A loop was kept whole: every array a scan's step built was allocated
+        # afresh at every step (HmmDrive0 in ReactiveKernelsPPLExamples:
+        # 213,408 B per call over 416 steps). The steps now refill buffers,
+        # the carry alternating between two of them, so a warm call allocates
+        # the same whatever the scan's length.
+        F = ScanStepsFixture
+        K = 3
+        logtheta = [log(0.1 + 0.2i + 0.05j) for i in 1:K, j in 1:K]
+        w = [0.3, -0.2, 0.5]
+        xsof(n) = [sin(0.7t) for t in 1:n]
+        have = (:logtheta, :w, :xs, :g0)
+        for (spec, g0) in ((F.SPEC, [-1.0, -1.2, -0.9]), (F.PEELED, [0, 1, 0]))
+            k = @test_logs min_level = Logging.Warn prepare_nonallocating(
+                spec; have, want = :total, type_stability = :error,
+                type_stability_level = :all)
+            ordinary = prepare(spec; have, want = :total)
+            for n in (0, 1, 2, 3, 40)
+                @test k(logtheta, w, xsof(n), g0) == ordinary(logtheta, w, xsof(n), g0)
+            end
+            short = kernel_allocations(k, logtheta, w, xsof(8), g0)
+            long = kernel_allocations(k, logtheta, w, xsof(400), g0)
+            println("NONALLOCATING_ALLOC_BYTES\tscan_steps_", spec === F.SPEC ? "unpeeled" : "peeled",
+                    "\t", short, "\t", long)
+            @test short == long == 0
+        end
+        # The column `logsumexp` runs LogExpFunctions' own two stages, each into
+        # a buffer: bit for bit its value.
+        A = [0.1i - 0.3j for i in 1:4, j in 1:5]
+        @test ReactiveKernels._LogSumExpPass(1)(A) ==
+              reduce(LogExpFunctions._logsumexp_onepass_op, A; dims = 1,
+                     init = (-Inf, 0.0))
+        pairs = fill((NaN, NaN), 1, 5)
+        @test ReactiveKernels._logsumexp_pass!(pairs, A) == ReactiveKernels._LogSumExpPass(1)(A)
+        @test (x -> first(x) + log1p(last(x))).(pairs) == LogExpFunctions.logsumexp(A; dims = 1)
+        # A step whose value the scan keeps fills a fresh array at every step,
+        # so each kept row is its own.
+        ordinary = prepare(F.ROWS; have = (:w, :xs, :g0), want = :rows)
+        k = prepare_nonallocating(F.ROWS; have = (:w, :xs, :g0), want = :rows)
+        for n in (1, 2, 5)
+            rows = k(w, xsof(n), [1.0, 2.0, 3.0])
+            @test rows == ordinary(w, xsof(n), [1.0, 2.0, 3.0])
+            @test allunique(map(objectid, rows))
+        end
+        # A carry that holds the previous step's array beside the new one keeps
+        # it: that step allocates at every step instead of alternating buffers.
+        ordinary = prepare(F.SHIFT; have = (:w, :xs, :g0), want = :total)
+        k = prepare_nonallocating(F.SHIFT; have = (:w, :xs, :g0), want = :total)
+        for n in (1, 2, 3, 9)
+            @test k(w, xsof(n), [1.0, 2.0, 3.0]) == ordinary(w, xsof(n), [1.0, 2.0, 3.0])
+        end
     end
 
     @testset "a traced helper's source stands only for its own method" begin

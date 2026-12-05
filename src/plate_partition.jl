@@ -1740,17 +1740,26 @@ end
     "partition plan: the arguments' shapes differ from the plan's ($(current) against " *
     "$(planned)); compute the plan for arguments of these shapes (`partition_plan`)"))
 
-# The names a statement assigns anywhere inside it (plain and tuple
-# assignments, loop variables, locals).
-function _assigned_names!(names::Set{Symbol}, ex)
+# The names a statement assigns anywhere inside it (plain and destructuring
+# assignments, loop variables, locals), and with `heads =
+# _REBINDING_HEADS` also those an updating assignment (`x += y`) rebinds.
+function _assigned_names!(names::Set{Symbol}, ex, heads = (:(=), :local))
     ex isa Expr || return names
-    if ex.head === :(=) || ex.head === :local
-        lhs = ex.args[1]
-        lhs isa Symbol && push!(names, lhs)
-        Meta.isexpr(lhs, :tuple) && foreach(x -> x isa Symbol && push!(names, x), lhs.args)
-        Meta.isexpr(lhs, :(::), 2) && lhs.args[1] isa Symbol && push!(names, lhs.args[1])
+    ex.head in heads && !isempty(ex.args) && _lhs_names!(names, ex.args[1])
+    foreach(a -> _assigned_names!(names, a, heads), ex.args)
+    names
+end
+const _REBINDING_HEADS = (:(=), :local, :+=, :-=, :*=, :/=)
+# The names an assignment's left side binds, through nested and named
+# destructuring and type declarations. An indexed or field store binds none.
+function _lhs_names!(names::Set{Symbol}, lhs)
+    if lhs isa Symbol
+        push!(names, lhs)
+    elseif Meta.isexpr(lhs, :tuple) || Meta.isexpr(lhs, :parameters)
+        foreach(x -> _lhs_names!(names, x), lhs.args)
+    elseif Meta.isexpr(lhs, :(::), 2)
+        _lhs_names!(names, lhs.args[1])
     end
-    foreach(a -> _assigned_names!(names, a), ex.args)
     names
 end
 function _symbol_refs!(refs::Set{Symbol}, ex)

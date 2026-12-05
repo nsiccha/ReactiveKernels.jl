@@ -16,6 +16,33 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.529
+
+`prepare_nonallocating` refills the buffers of an authored `scan`'s step as
+the scan advances. The arrays a step builds, such as a carry computed by a
+dotted call, were allocated afresh at every step, so a scan allocated in
+proportion to its length. HmmDrive0 in ReactiveKernelsPPLExamples allocated
+213,408 B per warm call over 416 steps and now allocates 400 B at any length:
+the model's five vector literals outside its scan. Values and gradients equal
+those of `prepare`.
+
+- Each array a step builds keeps one buffer across steps. The carry alternates
+  between two, since a step reads the previous carry while it writes the next.
+- A step whose value outlives its iteration still allocates at every step: an
+  array output the scan collects, or a carry that holds its previous value
+  beside the new one. So does every array of a step that contains another loop
+  or a plate.
+- `logsumexp(x; dims)` fills buffers of its own, by LogExpFunctions' own two
+  stages: its one-pass reduction, then `first(r) + log1p(last(r))`. Its value
+  is bit for bit the package's. A `vec` of a step's buffer reuses its header
+  inside a scan, as it does outside one.
+- A dotted literal power such as `x .^ 2` still allocates 16 B each time it
+  runs, so inside a scan it allocates at every step (HmmExample and
+  HmmGaussian: 16 B per step).
+- The gradient of a non-allocating kernel (`prepare_ad`) runs the same steps.
+  A step inside the scan that reads a value the scan assigns is never folded
+  to one step's value, even when that value derives from constants only.
+
 ## 0.1.528
 
 `jax_source` with `plate_layout = :padded` sums an observation plate over
