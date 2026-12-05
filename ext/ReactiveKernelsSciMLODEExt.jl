@@ -184,12 +184,13 @@ _pack!(p, x::Tuple) = map(v -> _pack!(p, v), x)
 _pack!(p, x::NamedTuple) = map(v -> _pack!(p, v), x)
 _pack!(p, x::Core.Box) = isdefined(x, :contents) ?
     BoxLayout(_pack!(p, x.contents)) : OpaqueLayout(x, false)
+_pack_elements(p, x::AbstractArray) = map(v -> _pack!(p, v), x)
 # Every other value, decided by its type. A field of a fixed type keeps its
 # value, which holds no floating data; a closure's fields are all type
 # parameters, except the box of a reassigned variable.
 @generated function _pack!(p, x::T) where {T}
     _float_free(T) && return :(ConstantLayout(x))
-    T <: AbstractArray && return :(ElementsLayout(map(v -> _pack!(p, v), x)))
+    T <: AbstractArray && return :(ElementsLayout(_pack_elements(p, x)))
     _rebuildable(T) || return :(OpaqueLayout(x, _holds_float(x)))
     declared = fieldtypes(Base.unwrap_unionall(Base.typename(T).wrapper))
     fields = map(1:fieldcount(T)) do i
