@@ -16,6 +16,25 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.526
+
+`cpp_source` declares a local first assigned in the arms of a conditional
+before that conditional, so a read after it resolves as in Julia, where `if`
+opens no scope. Every arm that completes must assign it one type; an arm that
+throws, or a statement arm that ends in `return`, `break` or `continue`, need
+not. The arms then assign that storage, as they assign a local assigned before
+the conditional. This holds for statement `if`/`elseif`/`else` chains,
+conditional expressions, nested conditionals and conditionals in loop bodies.
+In the portable runtime, an arm that keeps a borrowed vector and one that
+allocates share a borrowed local. Such reads raised `CppEmissionError:
+unresolved name`; ReactiveKernelMethods' portable NUTS transition assigns its
+trajectory endpoints this way (snag `portable-c-if-ar-4082ee78`). A read after
+the conditional of a local that some completing path leaves unassigned, where
+Julia raises `UndefVarError`, raises `CppEmissionError` saying so. So does a
+local assigned in the right operand of `&&` or `||`, and one the arms assign
+different types. The exception runtime does not yet declare a local that one
+arm borrows and another allocates.
+
 ## 0.1.525
 
 `jax_source` modules trace a scalar index into an empty axis in code the

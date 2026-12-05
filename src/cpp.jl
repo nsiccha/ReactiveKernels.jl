@@ -45,9 +45,13 @@ mutable struct _CppContext
     # every subcontext of one emission: only those parts join the runtime text.
     features::Set{Symbol}
     helpers::_CppHelpers
+    # Locals a branch leaves without one storage on every path (`_cpp_branch_locals!`),
+    # with the reason a read of them after the branch refuses.
+    unbound::Dict{Symbol,String}
 end
 _CppContext(mod::Module = Main) = _CppContext(Dict{Symbol,Any}(), mod, nothing,
-    String[], Set{String}(), String[], Any[], Dict{Symbol,Any}(), Set{Symbol}(), _CppHelpers())
+    String[], Set{String}(), String[], Any[], Dict{Symbol,Any}(), Set{Symbol}(), _CppHelpers(),
+    Dict{Symbol,String}())
 
 _cpp_error(ctx, parts...) = throw(CppEmissionError(string(parts...) *
     (isempty(ctx.stack) ? "" : " (in " * join(reverse(ctx.stack), ", called from ") * ")")))
@@ -112,6 +116,7 @@ function _cpp_literal(ctx, x)
 end
 function _cpp_lookup(ctx, x::Symbol)
     haskey(ctx.locals, x) && return ctx.locals[x]
+    haskey(ctx.unbound, x) && _cpp_error(ctx, "local `$x` ", ctx.unbound[x])
     haskey(ctx.declarations, x) && _cpp_error(ctx, "local `$x` is read before assignment")
     if ctx.captures !== nothing && hasproperty(ctx.captures, x)
         value = getproperty(ctx.captures, x)
@@ -168,10 +173,11 @@ end
 function _cpp_subcontext(ctx; mod = ctx.source_module, captures = ctx.captures,
                          locals = nothing)
     declarations = locals === nothing ? copy(ctx.declarations) : Dict{Symbol,Any}()
+    unbound = locals === nothing ? copy(ctx.unbound) : Dict{Symbol,String}()
     locals === nothing && (locals = copy(ctx.locals))
     locals[_CPP_MODE_KEY] = get(ctx.locals, _CPP_MODE_KEY, :exceptions)
     _CppContext(locals, mod, captures, String[], ctx.taken, ctx.stack, Any[], declarations,
-                ctx.features, ctx.helpers)
+                ctx.features, ctx.helpers, unbound)
 end
 function _cpp_lambda(ctx, body; locals = nothing, mod = ctx.source_module,
                      captures = ctx.captures, arguments = Symbol[])
@@ -282,14 +288,17 @@ function _cpp_local_names(body)
     visit(body)
     names
 end
+# The source constructs whose bodies have their own local scope.
+const _CPP_SCOPE_HEADS = (:let, :for, :while, :function, :(->), :quote, :generator, :comprehension)
 function _cpp_shadow_locals!(ctx, body; keep = Set{Symbol}())
     body isa Expr || return
-    body.head in (:let, :for, :while, :function, :(->), :quote, :generator, :comprehension) && return
+    body.head in _CPP_SCOPE_HEADS && return
     if body.head === :local
         for declaration in body.args, name in _cpp_local_names(declaration)
             name in keep && continue
             delete!(ctx.locals, name)
             delete!(ctx.declarations, name)
+            delete!(ctx.unbound, name)
         end
     end
     foreach(x -> _cpp_shadow_locals!(ctx, x; keep), body.args)
@@ -310,13 +319,103 @@ function _cpp_local_declaration!(ctx, declaration)
 end
 function _cpp_collect_declarations!(ctx, body)
     body isa Expr || return
-    body.head in (:let, :for, :while, :function, :(->), :quote, :generator, :comprehension) && return
+    body.head in _CPP_SCOPE_HEADS && return
     if body.head === :local
         foreach(x -> _cpp_local_declaration!(ctx, x), body.args)
     elseif body.head === :(=) && body.args[1] isa Expr && body.args[1].head === :(::)
         _cpp_local_declaration!(ctx, body.args[1])
     end
     foreach(x -> _cpp_collect_declarations!(ctx, x), body.args)
+    nothing
+end
+# The names a body assigns in its own scope, in source order. A conditional's
+# arms open no scope, so Julia defines these after it; loop, let and function
+# bodies keep theirs.
+function _cpp_assigned_names!(names, ex)
+    ex isa Expr || return names
+    ex.head in _CPP_SCOPE_HEADS && return names
+    targets = ex.head === :local ? ex.args :
+        ex.head in (:(=), :(+=), :(-=), :(*=), :(/=)) ? ex.args[1:1] : ()
+    for target in targets, name in _cpp_local_names(target)
+        name in names || push!(names, name)
+    end
+    foreach(x -> _cpp_assigned_names!(names, x), ex.args)
+    names
+end
+# Whether a statement arm always leaves its block by `return`, `break` or
+# `continue`; lowering finds the arms that always throw.
+function _cpp_exits(ex)
+    ex isa Expr || return false
+    ex.head in (:return, :break, :continue) && return true
+    ex.head === :block && return any(_cpp_exits, ex.args)
+    ex.head in (:if, :elseif) && return length(ex.args) == 3 && _cpp_exits(ex.args[2]) && _cpp_exits(ex.args[3])
+    false
+end
+# The storage of a local holding `T`. Portable values carry their ownership in
+# their type, as a lambda's declared result does; the exception runtime has no
+# recorded type for a borrowed array or a default value for an exception.
+function _cpp_local_type(ctx, T, owned)
+    T === Nothing && return nothing
+    _cpp_is_portable(ctx) && return _cpp_portable_type(T, owned)
+    _cpp_exception_info(T) === nothing || return nothing
+    _cpp_has_array(T) && !(T <: AbstractUnitRange) && owned !== true && return nothing
+    _cpp_type(T)
+end
+# Julia's conditional opens no scope: a local first assigned in its arms is
+# defined after it wherever an arm assigned it. Lower the arms once to learn the
+# type each completing arm gives such a local; when every completing arm assigns
+# it one type, declare it before the conditional, so the arms then assign that
+# storage as they assign an existing local. A local some completing path leaves
+# unassigned (Julia's UndefVarError there) or typed differently refuses where it
+# is read after the conditional. `arms` holds each arm's body, `nothing` for a
+# path that runs no arm; `value` lowers them as a conditional expression's arms.
+function _cpp_branch_locals!(ctx, arms; value = false)
+    fresh = Symbol[]
+    for arm in arms, name in _cpp_assigned_names!(Symbol[], arm)
+        haskey(ctx.locals, name) || name in fresh || push!(fresh, name)
+    end
+    isempty(fresh) && return nothing
+    completing = Dict{Symbol,Any}[]
+    for arm in arms
+        arm === nothing && (push!(completing, Dict{Symbol,Any}()); continue)
+        child = _cpp_subcontext(ctx)
+        result = value ? _cpp_body!(child, _kernel_native_broadcasts(arm); result = true) :
+            _cpp_body!(child, arm)
+        _cpp_is_bottom(result) || (!value && _cpp_exits(arm)) || push!(completing, child.locals)
+    end
+    for name in fresh
+        values = Any[get(locals, name, missing) for locals in completing]
+        isempty(values) && continue
+        delete!(ctx.unbound, name)
+        if any(ismissing, values)
+            ctx.unbound[name] = "is assigned on only some paths through a conditional and read after it, " *
+                "where Julia raises UndefVarError on the others; C++ emission does not translate that yet"
+            continue
+        end
+        # `_cpp_assign!` binds only numerical values.
+        values = _CppValue[values...]
+        T = first(values).T
+        if !all(v -> v.T == T, values)
+            ctx.unbound[name] = "is assigned different types in the arms of a conditional (" *
+                join(unique(string(v.T) for v in values), ", ") * "); a C++ local keeps one type"
+            continue
+        end
+        owned = _cpp_common_owned(T, [v.owned for v in values])
+        type = try
+            _cpp_local_type(ctx, T, owned)
+        catch e
+            e isa CppEmissionError || rethrow()
+            nothing
+        end
+        if type === nothing
+            ctx.unbound[name] = "holds a $T that the arms of a conditional assign; " *
+                "this runtime has no C++ local for it yet"
+            continue
+        end
+        code = _cpp_name!(ctx, name)
+        _cpp_line!(ctx, type * " " * code * "{};")
+        ctx.locals[name] = _CppValue(code, T, owned)
+    end
     nothing
 end
 function _cpp_body!(ctx, body; result = false)
@@ -366,6 +465,7 @@ function _cpp_statement!(ctx, ex)
             return
         elseif ex.head in (:if, :elseif)
             condition = _cpp_boolean(ctx, _cpp_expr(ctx, ex.args[1]))
+            _cpp_branch_locals!(ctx, (ex.args[2], length(ex.args) == 3 ? ex.args[3] : nothing))
             _cpp_line!(ctx, "if (" * condition * ") {")
             child = _cpp_subcontext(ctx)
             left = _cpp_body!(child, ex.args[2])
@@ -520,11 +620,14 @@ function _cpp_expr(ctx, ex)
     elseif ex.head in (:if, :elseif)
         length(ex.args) == 3 || _cpp_error(ctx, "an if used as a value must have an else arm")
         condition = _cpp_boolean(ctx, _cpp_expr(ctx, ex.args[1]))
+        _cpp_branch_locals!(ctx, (ex.args[2], ex.args[3]); value = true)
         left = _cpp_lambda(ctx, ex.args[2])
         right = _cpp_lambda(ctx, ex.args[3])
         return _cpp_conditional(ctx, condition, left, right)
     elseif ex.head in (:&&, :||)
         left = _cpp_boolean(ctx, _cpp_expr(ctx, ex.args[1]))
+        # The right operand runs on one path only, so its locals stay unassigned on the other.
+        _cpp_branch_locals!(ctx, (ex.args[2], nothing); value = true)
         right = _cpp_boolean(ctx, _cpp_lambda(ctx, ex.args[2]))
         return _CppValue("(" * left * " " * string(ex.head) * " " * right * ")", Bool)
     elseif ex.head === :ref
