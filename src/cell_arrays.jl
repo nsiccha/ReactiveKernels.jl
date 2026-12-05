@@ -473,6 +473,14 @@ function _cell_array_lane_reads(fn, x, names)
             fn === _cell_array_gather
         # A gather of a composed value is its indexing (`_cell_array_select`).
         return length(x.args) >= 3 && named(x.args[2]) && free(x.args[3:end])
+    elseif fn === _plate_condition_at_entry_movable
+        # Whether a branch plate's first-cell reads of its prepared lanes can
+        # throw (`plate_effects.jl`): inferred from the lanes' types, never
+        # computed from their values. A composed lane is queried as the
+        # representation the cell loop then reads.
+        length(x.args) >= 4 && Meta.isexpr(x.args[3], :tuple) || return false
+        return all(a -> !_cell_array_has(a, names) || named(a), x.args[3].args) &&
+            free(x.args[2:2]) && free(x.args[4:end])
     end
     nothing
 end

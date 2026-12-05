@@ -782,9 +782,11 @@ end
         m = typeof(b) <: Number ? b .+ v : b + v
     end
     spliced = quote m = _cba_stan_add(b, t[i] .* exp(log_k)) end
+    arm_bytes = Int[]
     for n in (20, 80)
         d = data(n)
         alone = gradient_bytes(arm, d)
+        push!(arm_bytes, alone.bytes)
         for cell in (inline, spliced)
             taken = gradient_bytes(cell, d)
             @test taken.value == alone.value
@@ -792,4 +794,8 @@ end
             @test taken.bytes == alone.bytes
         end
     end
+    # The arm itself fills no vector per cell: its broadcast composes into the
+    # observation plate, which a branch plate reads (RK test_cell_arrays.jl,
+    # "a cell value an inner branch plate reads entry by entry composes").
+    @test allequal(arm_bytes)
 end
