@@ -3941,10 +3941,37 @@ function _pr_type_guard(c)
     false
 end
 
+# The names a body finishes its plates' running totals into, by total:
+# `output = _plate_finish_total(marker, total, fold)` or
+# `output = _plate_total_value(total)`, with any fold.
+function _pr_finished_names(body)
+    finished = Dict{Symbol,Symbol}()
+    function collect(node)
+        node isa Expr && node.head !== :quote || return
+        if node.head === :(=) && node.args[1] isa Symbol && Meta.isexpr(node.args[2], :call)
+            rhs = node.args[2]
+            total = length(rhs.args) == 2 && _pr_is_ref(rhs.args[1], @__MODULE__, :_plate_total_value) ?
+                rhs.args[2] :
+                length(rhs.args) == 4 && _pr_is_ref(rhs.args[1], @__MODULE__, :_plate_finish_total) ?
+                rhs.args[3] : nothing
+            total isa Symbol && (finished[total] = node.args[1])
+        end
+        foreach(collect, node.args)
+    end
+    collect(body)
+    finished
+end
+
 function _pr_inline_plate_programs(ast::Expr, kernel, active_ports; tape_slot = nothing)
     outer_active = _pr_body_activity(ast.args[2], Set{Symbol}(active_ports))
     lazy = _pr_lazy_cell_arrays(ast.args[2])
     report = Any[]
+    # A program that carries a plate's running total is reported under the
+    # name the body finishes that total into: a plate whose cells are several
+    # programs (the two copies under a type guard, the copies a shared branch
+    # selects) keeps its own name in the report, once per copy.
+    finished = _pr_finished_names(ast.args[2])
+    reported(lhs) = lhs isa Symbol ? get(finished, lhs, lhs) : lhs
     sites = _pr_marks()
     ordinal = Ref(0)
     # A tape slot belongs to one preparation and can keep what a rule measures
@@ -3959,9 +3986,9 @@ function _pr_inline_plate_programs(ast::Expr, kernel, active_ports; tape_slot = 
             end
             # The checked arm runs only for argument types its checks do not
             # prove, where a rule's `Float64` schedule never applies.
-            checked && (push!(report, (node.args[1], _PR_CHECKED_ARM)); return node)
+            checked && (push!(report, (reported(node.args[1]), _PR_CHECKED_ARM)); return node)
             rule, info = _pr_rule_for(node.args[2], outer_active, kernel, lazy, constants)
-            push!(report, (node.args[1], rule === nothing ? info : "rule"))
+            push!(report, (reported(node.args[1]), rule === nothing ? info : "rule"))
             rule === nothing && return node
             operands = node.args[2].args[2:end]
             sites !== nothing &&
