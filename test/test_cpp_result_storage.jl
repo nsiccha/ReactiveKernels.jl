@@ -6,7 +6,7 @@ module CppResultStorageTests
 # (docs/src/cpp-aggregate.md). Storage only one name holds passes on at that
 # name's last read, so a kernel copying a fresh workspace writes it in place
 # (docs/src/cpp-translations.md). Peaks are measured by wrapping the shared
-# library's own `malloc`/`free`.
+# library's own `malloc`, `calloc` and `free`.
 
 using ReactiveKernels, Test, Libdl
 using ReactiveKernels: cpp_source
@@ -141,6 +141,12 @@ __attribute__((visibility("hidden"))) void __wrap_free(void* q) {
   size_t* p = reinterpret_cast<size_t*>(static_cast<char*>(q) - 16);
   rk_result_live -= p[0]; __real_free(p);
 }
+// A compiler may fuse an allocation and its zero fill into `calloc`.
+__attribute__((visibility("hidden"))) void* __wrap_calloc(size_t k, size_t n) {
+  void* p = __wrap_malloc(k * n);
+  if (p) __builtin_memset(p, 0, k * n);
+  return p;
+}
 int64_t rk_result_peak(void) {
   size_t high = rk_result_high; rk_result_high = rk_result_live;
   return static_cast<int64_t>(high);
@@ -199,7 +205,7 @@ end
     compiler === nothing || mktempdir() do dir
         file, library = joinpath(dir, "results.cpp"), joinpath(dir, "results." * Libdl.dlext)
         write(file, join(values(sources), "\n") * (measured ? MALLOC_SHIM : ""))
-        wrap = measured ? ["-Wl,--wrap=malloc,--wrap=free"] : String[]
+        wrap = measured ? ["-Wl,--wrap=malloc,--wrap=free,--wrap=calloc"] : String[]
         run(`$compiler -std=c++17 -O1 -fPIC -shared -fno-exceptions $file $wrap -o $library`)
         handle = Libdl.dlopen(library)
         try
