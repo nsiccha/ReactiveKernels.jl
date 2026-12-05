@@ -85,7 +85,7 @@ PrecompileTools = "1.2"
 # A partition whose body has nothing to plan has the plan `nothing` (0.1.477).
 # Repeated computed data names can bind one canonical graph value.
 # Plate row definitions use the runtime row assembly operation (0.1.487).
-ReactiveKernels = "0.1.541"
+ReactiveKernels = "0.1.542"
 ReactiveKernelsDistributionKernels = "0.1.24"
 SpecialFunctions = "2"
 StaticArrays = "1"

@@ -4,6 +4,10 @@ opaque_sum(x) = sum(abs2, x)
 
 # Graph depth and source order vary independently of runtime array dimensions.
 # Every level has a shared predecessor, two branches, and a reconvergence.
+# `x` is declared a vector, which proves `base` has an axis. Untyped, `x` may
+# be a zero-axis operand whose cell is a collection (`Ref(M)`): Julia's next
+# broadcast reads that collection's entries, so the plates keep their
+# boundaries (`untyped` below; RK 0.1.443).
 for depth in (1, 3, 6), swapped in (false, true)
     name = Symbol(:diamond_, depth, swapped ? :_swapped : :_ordered)
     statements = Any[]
@@ -19,7 +23,7 @@ for depth in (1, 3, 6), swapped in (false, true)
         end))
         previous = joined
     end
-    @eval @kernel $name(q::Vector{Float64}, x) = begin
+    @eval @kernel $name(q::Vector{Float64}, x::Vector{Float64}) = begin
         beta::Float64 = sum(q)
         base = plate(x, beta) do a, b; a * b; end
         $(statements...)
@@ -28,6 +32,17 @@ for depth in (1, 3, 6), swapped in (false, true)
         opaque::Float64 = opaque_sum(base)
         return total
     end
+end
+@kernel untyped(q::Vector{Float64}, x) = begin
+    beta::Float64 = sum(q)
+    base = plate(x, beta) do a, b; a * b; end
+    left = plate(base) do a; sin(a); end
+    right = plate(base) do a; cos(a); end
+    joined = plate(base, left, right) do a, b, c
+        a + b * c
+    end
+    total = sum(joined)
+    return total
 end
 spec(depth, swapped = false) = getfield(@__MODULE__,
     Symbol(:diamond_, depth, swapped ? :_swapped : :_ordered))

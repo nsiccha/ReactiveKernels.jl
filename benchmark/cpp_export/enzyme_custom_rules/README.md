@@ -125,3 +125,38 @@ ordinary Enzyme's, the same with and without the rule. It is 1.7 to 3.9 times
 as fast as the heap tape, about 11.7 ns less per call at n = 1000, and about
 twice as fast as ordinary Enzyme, which differentiates the rule's primal.
 Gradients match the exact partial to 2.2e-16 in every build.
+
+## Result slot in split mode
+
+A rule's generated primal writes its result through a pointer, and static
+Enzyme hands that pointer to the reverse pass. Where Enzyme differentiates
+the calling function in split mode (an augmented forward and a separate
+reverse, as for a portable export whose caller reads the status), every
+stack slot the reverse receives is kept on the heap until the reverse: one
+`malloc` and `free` per gradient for each slot, although the reverse never
+reads the result's primal. Before RK 0.1.541 each rule call had a slot of
+its own; since, the calls in one function share one slot per result
+type (`src/cpp_rules.jl`, "Result slot"). `test_cpp_scalar_rule_adapters.jl`
+checks that an export with three calls keeps one slot on the heap, where it
+kept three before.
+
+EpiNow2's count-normaliser layout (snag `registered-rules-b741a924`) has 178
+rule calls in nine generated functions, 28 of them in its split-mode density
+`gp_staged`. Its emission with a slot per call (RK `93191f52`), rebuilt
+with every slot shared (the same text transformation, checked against the
+emitter on its test sources), libEnzyme `d446e665`, gordito, host load about
+6 on 32 CPUs (5 December 2026):
+
+| Fixture | Mallocs, slot per call | Shared slot | No registrations | Time, shared / per call |
+| --- | ---: | ---: | ---: | ---: |
+| `rep3_poisson_gp_off` | 158 | 133 | 135 | 0.946 (0.943–0.957) |
+| `gt2_rep2_nb2_matern32` | 171 | 146 | 148 | 0.972 (0.969–0.979) |
+| `all_composed_SE_length100_basis16` | 234 | 209 | 211 | 0.993 (0.989–0.996) |
+| `all_accumulated_SE_length100_basis16` | 276 | 251 | 253 | 0.993 (0.990–1.001) |
+
+The time is the median paired per-round ratio over six interleaved repeats
+of five rounds, with its 95% interval; one gradient takes 8 to 25 µs. The
+promoted slots in `augmented_gp_staged` fall from 30 to 5, and its 354
+developer-point values and gradients are bit-identical to the slot-per-call
+build's. The shared slot is written by data-only calls as well, which ran
+their augmented forward and reverse before too, so it adds no rule calls.

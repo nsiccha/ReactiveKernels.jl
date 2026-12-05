@@ -6574,7 +6574,7 @@ function _cell_value!(out, values::_CellValues, name::Symbol, locals, rhs;
 end
 
 function _emit_cell_values!(out, values::_CellValues, plate_defs)
-    (; ivar, axis, indices, entries, statements) = values
+    (; ivar, axis, indices, data, entries, statements) = values
     # Keep every named value on the dependency path to its consumers. A
     # shared tuple made before HAVE is known can otherwise copy a public
     # value's producer past a cut of that value. Cell locals get private
@@ -6589,12 +6589,39 @@ function _emit_cell_values!(out, values::_CellValues, plate_defs)
             return Expr(:_ppl_cell_read, ex.args[1])
         return ex isa Expr ? Expr(ex.head, map(readcolumn, ex.args)...) : ex
     end
+    aliases(locals) = Pair{Symbol,Any}[first(binding) => Expr(:_ppl_cell_read, columns[k])
+        for (k, binding) in enumerate(locals)]
+    # A private local that one column reads and that reads more than data is
+    # computed in that column, as a cell local. A column of its own shares no
+    # work then, and RK composes it back into its reader anyway, but ahead of
+    # the reader's body: an observation argument's missing-data guard
+    # (`_guard_missing_observation_argument`) would no longer cover it, and a
+    # missing row would compute it. A local several columns read keeps its
+    # column, computed once per row; a data-only local keeps its column, which
+    # binding computes once.
+    readers = zeros(Int, length(statements))
+    count_reads!(locals, rhs) =
+        foreach(k -> readers[k] += 1, _needed_cell_local_indices(aliases(locals), readcolumn(rhs)))
+    for st in out
+        Meta.isexpr(st, :_rkppl_cell_value, 1) || continue
+        e = entries[st.args[1]]
+        count_reads!(e.locals, e.rhs)
+    end
+    for k in reverse(eachindex(statements))
+        haskey(holding, k) && continue
+        readers[k] > 0 && count_reads!(statements[1:k-1], last(statements[k]))
+    end
+    inline = [!haskey(holding, k) && readers[k] == 1 &&
+        !issubset(first(_cell_value_reads(last(statements[k]), statements[1:k-1], ivar)), data)
+        for k in eachindex(statements)]
     function column(name, locals, rhs)
-        aliases = Pair{Symbol,Any}[first(binding) => Expr(:_ppl_cell_read, columns[k])
+        bindings = Pair{Symbol,Any}[inline[k] ? first(binding) => readcolumn(last(binding)) :
+            first(binding) => Expr(:_ppl_cell_read, columns[k])
             for (k, binding) in enumerate(locals)]
         rhs = readcolumn(rhs)
-        kept = _needed_cell_locals(aliases, rhs)
-        reads = [last(binding).args[1] for binding in kept]
+        kept = _needed_cell_locals(bindings, rhs)
+        reads = [last(binding).args[1] for binding in kept
+            if Meta.isexpr(last(binding), :_ppl_cell_read, 1)]
         union!(needed, reads)
         return Expr(:(=), name,
             _plate_column_call(ivar, kept, rhs, axis; indices, reads))
@@ -6624,7 +6651,9 @@ end
 # plate runs only these: a statement it does not read (another output's work)
 # would make it read that work's inputs too, so a value reading only data
 # would read a parameter and stop being data-only.
-function _needed_cell_locals(locals, rhs)
+_needed_cell_locals(locals, rhs) = locals[_needed_cell_local_indices(locals, rhs)]
+
+function _needed_cell_local_indices(locals, rhs)
     needed = _cell_free_syms!(Set{Symbol}(), rhs)
     keep = falses(length(locals))
     for k in reverse(eachindex(locals))
@@ -6633,7 +6662,7 @@ function _needed_cell_locals(locals, rhs)
         keep[k] = true
         _cell_free_syms!(needed, ex)
     end
-    return locals[keep]
+    return findall(keep)
 end
 
 # The names a value reads through the cell locals it is computed from, and

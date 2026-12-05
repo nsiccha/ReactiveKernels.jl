@@ -457,6 +457,14 @@ end
         @test q(u, i) ≈ expected
         @test _CQ_CALLS[] == (ismissing(incomplete.y[i]) ? 0 : 1)
     end
+    # The whole program computes the argument at the observed rows only: the
+    # local `m` is computed inside its argument's missing-data guard.
+    pointwise = prepare_query(built, bound, :pointwise)
+    Base.invokelatest(pointwise, u)
+    _CQ_CALLS[] = 0
+    whole = Base.invokelatest(pointwise, u).y
+    @test _CQ_CALLS[] == count(!ismissing, missing_y)
+    @test whole ≈ [q(u, i) for i in eachindex(missing_y)]
     sampler = prepare_cell_sampler(built, bound, :y, u;
         backend = AutoEnzyme(; mode = Enzyme.Reverse))
     for i in (3, 5)
@@ -466,6 +474,34 @@ end
         @test g[1] ≈ _cq_central(v -> q(v, i), u, 1) atol = 1e-10 rtol = 1e-6
     end
     @test ismissing(incomplete.y[3])
+end
+
+# A cell local computed from data alone keeps a column of its own even when a
+# single live value reads it: binding computes it once, and no evaluation
+# repeats it.
+const _CQ_DATA_CALLS = Ref(0)
+_cq_doubled(x) = (_CQ_DATA_CALLS[] += 1; 2x)
+
+@testset "cell query: a data-only cell local is computed once, at preparation" begin
+    n = 9
+    x = collect(range(-0.4, 0.6; length = n))
+    data = (; x, y = x .+ 0.1)
+    u = [0.2]
+    model = quote
+        a ~ Normal(0, 1)
+        @plate for i in eachindex(y)
+            d = _cq_doubled(x[i])
+            m = a + d
+            y[i] ~ Normal(m, 1.3)
+        end
+    end
+    bound, built = _cq_bound(model, data, (:y,))
+    pointwise = prepare_query(built, bound, :pointwise)
+    Base.invokelatest(pointwise, u)
+    _CQ_DATA_CALLS[] = 0
+    values = Base.invokelatest(pointwise, u).y
+    @test _CQ_DATA_CALLS[] == 0
+    @test values ≈ [logpdf(Normal(u[1] + 2x[i], 1.3), data.y[i]) for i in 1:n]
 end
 
 @testset "cell query: refusals" begin

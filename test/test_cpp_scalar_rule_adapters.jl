@@ -56,6 +56,12 @@ const cube_rule = scalar_derivative_rule(cube_graph; primal=:y,
     end
 end
 
+# Three calls in one function share its result slot (src/cpp_rules.jl, "Result
+# slot").
+@kernel three_calls(q::Vector{Float64}, s::Float64) = begin
+    y = scalar_rule(q[1], s) + scalar_rule(q[2], s) * scalar_rule(q[3], s)
+end
+
 @testset "C++ scalar rule graph adapters" begin
     plugin = get(ENV, "RK_CPP_ENZYME_PLUGIN", "")
     clang = Sys.which(get(ENV, "RK_CPP_ENZYME_CLANG", "clang++-21"))
@@ -80,6 +86,11 @@ end
         @test !occursin("tape_buffer", mixed)
         @test occursin("static float rk_cube32_rule_scalar_cube_augment(", cube32)
         @test source == cpp_source(scalar_model; want=:y, name=:scalar64, runtime)
+        three = cpp_source(three_calls; want=:y, name=:three, runtime)
+        @test count("double rk_rule_result_double{};", three) == 1
+        @test count("&rk_rule_result_double);", three) == 3
+        @test !occursin("rk_rule_result_float", three)
+        @test occursin("float rk_rule_result_float{};", cube32)
         if isempty(plugin) || clang === nothing || opt === nothing
             @test_skip "static Enzyme needs RK_CPP_ENZYME_PLUGIN and LLVM 21 tools"
             continue
@@ -154,6 +165,37 @@ end
             @test parse.(Float64,split(lines[4])) ≈ 2*1.3 .* q
             @test parse.(Float64,split(lines[5])) == [8.75,7.0]
             @test parse.(Float64,split(lines[6])) ≈ [sum(q .^ 3); 3 .* q .^ 2] rtol=2e-6
+        end
+        # The status-reading caller makes Enzyme differentiate the portable
+        # export in split mode, which keeps the result slot on the heap until
+        # the reverse: once for the function, not once per call.
+        runtime === :portable || continue
+        callthree = "double v=0; if (three(q,n,s,&v)) return 1e300; return v;"
+        mktempdir() do dir
+            write(joinpath(dir,"three.cpp"), three * """
+            #include <cstdio>
+            extern "C" { extern int enzyme_dup, enzyme_const;
+              double __enzyme_autodiff(void*, ...); }
+            static double f(const double* q, int64_t n, double s) { $callthree }
+            int main() {
+              double q[3]={0.5,-2,1.5}, dq[3]={};
+              __enzyme_autodiff((void*)f,enzyme_dup,q,dq,enzyme_const,(int64_t)3,enzyme_const,1.3);
+              std::printf("%.17g %.17g %.17g %.17g\\n",f(q,3,1.3),dq[0],dq[1],dq[2]);
+            }
+            """)
+            run(`$clang -std=c++17 -O2 -S -emit-llvm $(joinpath(dir,"three.cpp")) -o $(joinpath(dir,"p.ll"))`)
+            run(pipeline(`$opt -load-pass-plugin=$plugin -passes=preserve-nvvm,enzyme -S $(joinpath(dir,"p.ll")) -o $(joinpath(dir,"e.ll"))`;
+                stderr=joinpath(dir,"enzyme.log")))
+            ir=read(joinpath(dir,"e.ll"),String)
+            @test occursin("@augmented_three(", ir)
+            # A slot per call kept three.
+            @test count(r"call [^\n]*@malloc\([^\n]*!enzyme_fromstack", ir) <= 1
+            run(`$opt -passes=default\<O2\> $(joinpath(dir,"e.ll")) -o $(joinpath(dir,"o.bc"))`)
+            run(`$clang $(joinpath(dir,"o.bc")) -o $(joinpath(dir,"a.out"))`)
+            v=parse.(Float64,split(readchomp(`$(joinpath(dir,"a.out"))`)))
+            q, s = [0.5,-2.0,1.5], 1.3
+            @test v[1] ≈ s*q[1]^2 + (s*q[2]^2)*(s*q[3]^2)
+            @test v[2:4] ≈ [2s*q[1], 2s*q[2]*s*q[3]^2, s*q[2]^2*2s*q[3]]
         end
     end
 end
