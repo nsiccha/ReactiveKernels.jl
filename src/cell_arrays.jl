@@ -489,6 +489,25 @@ end
 @inline _cell_array_authored_type(::Type{T}) where {T} = T
 @inline _cell_array_authored_type(::Type{<:_CellArray{T,N}}) where {T,N} = Array{T,N}
 
+# A composed gather's value, as a check reads it, with the type of the source
+# it indexed (`_lower_cell_arrays_native` binds that type beside the gather).
+# A view stands for the copy Julia's indexing returns only when the gather
+# borrowed it (`_cell_array_gather`): its parent is that source, a dense float
+# `Array`, whose own indexing never returns a view. A view the source's
+# indexing returned (an element of `collect(eachcol(A))` has the type a
+# borrowed `A[:, j]` has) is the authored value itself.
+struct _CellGathered{V,S}
+    value::V
+end
+@inline _cell_array_gathered(value::V, ::Type{S}) where {V,S} = _CellGathered{V,S}(value)
+_cell_array_borrowed(::Type, ::Type) = false
+_cell_array_borrowed(::Type{<:SubArray{T,M,Array{T,N}}}, ::Type{Array{T,N}}) where
+    {T<:Union{Float32,Float64},M,N} = true
+@inline _cell_array_authored_type(::Type{_CellGathered{V,S}}) where {V,S} =
+    _cell_array_borrowed(V, S) ? Array{eltype(V),ndims(V)} : _cell_array_authored_type(V)
+@inline _cell_array_materialize(a::_CellGathered{V,S}) where {V,S} =
+    _cell_array_borrowed(V, S) ? copy(a.value) : _cell_array_materialize(a.value)
+
 @inline _cell_array_check_passes(::_AuthoredInputCheck{T}, value) where {T} =
     _cell_array_authored_type(typeof(value)) <: T
 @generated function _cell_array_check_passes(::_AuthoredCallCheck{Types,Names},
@@ -607,6 +626,16 @@ function _cell_array_child(x)
     x
 end
 
+# The bare names an authored argument check reads.
+function _cell_array_checked_names!(out, ex::Expr)
+    _cell_array_function(first(ex.args)) in (_input_check, _cell_array_input_check) &&
+        length(ex.args) >= 3 && _cell_array_authored_check(ex.args[2]) || return out
+    for a in ex.args[3:end]
+        a isa Symbol && push!(out, a)
+    end
+    out
+end
+
 function _cell_array_elementwise_operands!(out, ex::Expr)
     fn = _cell_array_function(first(ex.args))
     if fn === _native_broadcasted || fn === Base.Broadcast.broadcasted
@@ -642,6 +671,12 @@ function _lower_cell_arrays_native(body::Expr, recipes)
     # gathers are candidates, so the per-candidate check stays off the many
     # scalar reads `x[i]` of a cell body.
     elementwise = Set{Symbol}()
+    # Names a `local` declares, which can be read outside the scope of the
+    # statement assigning them, and names a `let` binds (a gather's source
+    # type below).
+    declared = Set{Symbol}()
+    letbound = Set{Symbol}()
+    checked = Set{Symbol}()
     _index_run_visit(body) do ex
         if ex.head === :(=) && length(ex.args) == 2 && ex.args[1] isa Symbol
             name = ex.args[1]
@@ -651,21 +686,36 @@ function _lower_cell_arrays_native(body::Expr, recipes)
             sources[name] = _cell_array_expand_call(ex.args[2], recipes)
         elseif ex.head === :call
             _cell_array_elementwise_operands!(elementwise, ex)
+            _cell_array_checked_names!(checked, ex)
         elseif ex.head === :local && length(ex.args) == 1
             typed = only(ex.args)
             typed isa Expr && typed.head === :(::) && typed.args[1] isa Symbol &&
                 (declarations[typed.args[1]] = typed.args[2])
+            local_name = typed isa Expr && typed.head === :(::) ? typed.args[1] : typed
+            local_name isa Symbol && push!(declared, local_name)
+        elseif ex.head === :let && !isempty(ex.args)
+            bindings = first(ex.args)
+            for b in (Meta.isexpr(bindings, :block) ? bindings.args : (bindings,))
+                Meta.isexpr(b, :(=)) && b.args[1] isa Symbol && push!(letbound, b.args[1])
+            end
         end
     end
     # An inlined recipe's raw statement names its `let` locals; its expanded
     # source names the values it reads.
     for source in values(sources)
         source isa Expr || continue
-        _index_run_visit(ex -> ex.head === :call &&
-            _cell_array_elementwise_operands!(elementwise, ex), source)
+        _index_run_visit(source) do ex
+            ex.head === :call || return
+            _cell_array_elementwise_operands!(elementwise, ex)
+            _cell_array_checked_names!(checked, ex)
+        end
     end
     replacements = Dict{Symbol,Any}()
     changed = Set{Symbol}()
+    # A composed gather's name => (the name bound to its source's type, the
+    # source); and each of its names => that type's name (`_CellGathered`).
+    gather_types = Dict{Symbol,Tuple{Symbol,Symbol}}()
+    gathered = Dict{Symbol,Symbol}()
     # Consumers first: composing a concat makes its broadcast operands eligible.
     candidates = reverse(unique(ordered))
     progress = true
@@ -675,12 +725,8 @@ function _lower_cell_arrays_native(body::Expr, recipes)
             name in changed && continue
             producer = _cell_array_statement_producer(sources[name])
             producer === nothing && continue
-            # A gather currently borrows a SubArray, which does not carry the
-            # original indexing result's concrete type. Keep a directly checked
-            # gather materialized until that representation records its type.
-            authored_checks = _cell_array_function(first(producer.args)) !== _cell_array_gather
-            _cell_array_function(first(producer.args)) === _cell_array_gather &&
-                !(name in elementwise) && continue
+            gather = _cell_array_function(first(producer.args)) === _cell_array_gather
+            gather && !(name in elementwise) && continue
             aliases = Set([name])
             grew = true
             while grew
@@ -693,6 +739,16 @@ function _lower_cell_arrays_native(body::Expr, recipes)
                 end
             end
             isempty(intersect(aliases, repeated)) || continue
+            # An authored check reads a gather's view as the copy Julia's
+            # indexing returns only when the gather borrowed it from its source
+            # (`_CellGathered`), so the source must be one name, whose type is
+            # bound just before the gather's statement (not a `let` binding).
+            # Every name of the gather is read where that binding is visible,
+            # unless a `local` declaration lets it be read outside that
+            # scope; such a gather keeps its copy when a check reads it.
+            source = gather ? producer.args[2] : nothing
+            authored_checks = !gather || source isa Symbol &&
+                !_symbol_in(name, letbound) && !any(a -> _symbol_in(a, declared), aliases)
             valid = Ref(true)
             function check(ex)
                 valid[] || return
@@ -719,6 +775,11 @@ function _lower_cell_arrays_native(body::Expr, recipes)
             replacements[name] = producer
             sources[name] = producer
             union!(changed, aliases)
+            if gather && authored_checks && !isdisjoint(aliases, checked)
+                source_type = gensym(:gather_source_type)
+                gather_types[name] = (source_type, source)
+                foreach(a -> gathered[a] = source_type, aliases)
+            end
             progress = true
         end
     end
@@ -740,16 +801,27 @@ function _lower_cell_arrays_native(body::Expr, recipes)
             if _symbol_in(lhs, changed) && _symbol_haskey(declarations, lhs)
                 rhs = Expr(:call, _cell_array_ref(:_cell_array_as), declarations[lhs], rhs)
             end
-            rhs === ex.args[2] || return Expr(:(=), lhs, rhs)
+            rhs === ex.args[2] && return ex
+            statement = Expr(:(=), lhs, rhs)
+            _symbol_haskey(gather_types, lhs) || return statement
+            # A checked gather binds its source's type first: the statement's
+            # value stays the gather's.
+            source_type, source = gather_types[lhs]
+            return Expr(:block,
+                Expr(:(=), source_type, Expr(:call, GlobalRef(Base, :typeof), source)), statement)
         end
         ex
     end
     _index_run_replace(lowered) do ex
         if ex.head === :call && length(ex.args) >= 3 &&
-                _cell_array_function(first(ex.args)) === _input_check &&
+                _cell_array_function(first(ex.args)) in (_input_check, _cell_array_input_check) &&
                 _cell_array_authored_check(ex.args[2]) &&
                 any(a -> _cell_array_has(a, changed), ex.args[3:end])
-            return Expr(:call, _cell_array_ref(:_cell_array_input_check), ex.args[2:end]...)
+            arguments = map(ex.args[3:end]) do a
+                _symbol_haskey(gathered, a) || return a
+                Expr(:call, _cell_array_ref(:_cell_array_gathered), a, gathered[a])
+            end
+            return Expr(:call, _cell_array_ref(:_cell_array_input_check), ex.args[2], arguments...)
         end
         ex
     end
