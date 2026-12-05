@@ -48,6 +48,49 @@ function _ode_nested_loss(solve, u, rates, gain)
         1e-9, 1e-9, 10000, gain, cfg)
     out[1, 1] + 2out[1, 2] + 3out[2, 1] + 4out[2, 2]
 end
+# RHS functions reading active values they capture instead of receiving them
+# in `args`: a closure, a closure over a named tuple, a nested closure and an
+# integer table, a parametric callable struct, a ragged array of arrays, a
+# reassigned (boxed) variable, and a struct whose fixed `Float64` field cannot
+# hold a dual number.
+function _ode_captured_loss(solve, p, ts)
+    rhs = (t, u) -> -p[1] .* u
+    sum(solve(rhs, [1.0], 0.0, ts, 1e-9, 1e-9, 10000))
+end
+function _ode_captured_mixed_loss(solve, q, ts)
+    theta = (scale = q[1], rates = [q[2], q[3]])
+    order = [2, 1]
+    rate(j) = theta.scale * theta.rates[order[j]]
+    rhs = (t, u, gain) -> [-gain * rate(2) * u[1], -gain * rate(1) * t * u[2]]
+    out = solve(rhs, [1.0, 2.0], 0.0, ts, 1e-9, 1e-9, 10000, q[4])
+    sum(out[:, 1]) + 2 * sum(out[:, 2])
+end
+struct _ODECapturedRate{T}
+    k::T
+end
+(r::_ODECapturedRate)(t, u, gain) = -(gain * r.k[1]) .* u
+_ode_captured_struct_loss(solve, p, ts) =
+    sum(solve(_ODECapturedRate(p), [1.0], 0.0, ts, 1e-9, 1e-9, 10000, 2.0))
+function _ode_captured_ragged_loss(solve, p, ts)
+    blocks = [p[1:2], p[3:3]]
+    rhs = (t, u) -> [-sum(blocks[1]) * u[1], -blocks[2][1] * u[2]]
+    out = solve(rhs, [1.0, 2.0], 0.0, ts, 1e-9, 1e-9, 10000)
+    sum(out[:, 1]) + sum(out[:, 2])
+end
+function _ode_captured_boxed_loss(solve, p, ts)
+    k = p[1]
+    rhs = (t, u) -> -k .* u
+    k = 2k
+    sum(solve(rhs, [1.0], 0.0, ts, 1e-9, 1e-9, 10000))
+end
+struct _ODEFixedRate
+    k::Float64
+end
+function _ode_captured_fixed_loss(solve, p, ts)
+    rate = _ODEFixedRate(p[1])
+    rhs = (t, u) -> -rate.k .* u
+    sum(solve(rhs, [1.0], 0.0, ts, 1e-9, 1e-9, 10000))
+end
 
 # A resolved step-size controller's settings: its own fields and those of its
 # resolved common options, except the solve's list of discontinuity problems.
@@ -139,6 +182,78 @@ end
         @test dg ≈ oracle_dg rtol=3e-6
         @test u == [1.4, 0.5]
         @test rates == [0.3, 1.2]
+    end
+    @testset "ordinary Reverse through values the RHS captures" begin
+        # The scalar decay oracle once differentiated to 0.0 (analytic
+        # -0.8243611679791535): the library's sensitivity saw only `args`.
+        for (k, ts) in ((0.7, [0.4, 1.6]), (1.3, [0.3, 0.9, 2.0]))
+            p, dp = [k], zeros(1)
+            values = exp.(-k .* ts)
+            @test _ode_captured_loss(solve, p, ts) ≈ sum(values) rtol=2e-7
+            Enzyme.autodiff(Enzyme.Reverse, _ode_captured_loss, Enzyme.Active,
+                Enzyme.Const(solve), Enzyme.Duplicated(p, dp), Enzyme.Const(ts))
+            @test dp[1] ≈ sum(-ts .* values) rtol=3e-6
+            @test p == [k]
+        end
+        @test sum(-[0.4, 1.6] .* exp.(-0.7 .* [0.4, 1.6])) ≈ -0.8243611679791535
+        # A nested closure over a named tuple and an integer table, beside an
+        # active argument, on a nonautonomous component.
+        for (q, ts) in (([0.9, 0.6, 1.4, 1.2], [0.3, 1.1]), ([1.3, 0.2, 0.5, 0.7], [0.5, 0.8, 1.9]))
+            before = copy(q)
+            dq = zeros(4)
+            Enzyme.autodiff(Enzyme.Reverse, _ode_captured_mixed_loss, Enzyme.Active,
+                Enzyme.Const(solve), Enzyme.Duplicated(q, dq), Enzyme.Const(ts))
+            s, r1, r2, g = q
+            y1 = exp.(-g * s * r1 .* ts)
+            y2 = 2 .* exp.(-g * s * r2 .* ts .^ 2 ./ 2)
+            @test _ode_captured_mixed_loss(solve, q, ts) ≈ sum(y1) + 2sum(y2) rtol=2e-7
+            a, b = sum(-ts .* y1), 2sum(-ts .^ 2 ./ 2 .* y2)
+            @test dq ≈ [g * (r1 * a + r2 * b), g * s * a, g * s * b, s * (r1 * a + r2 * b)] rtol=3e-6
+            @test q == before
+        end
+        # A parametric callable struct as the RHS.
+        p, dp, ts = [0.4], zeros(1), [0.5, 1.5]
+        values = exp.(-0.8 .* ts)
+        @test _ode_captured_struct_loss(solve, p, ts) ≈ sum(values) rtol=2e-7
+        Enzyme.autodiff(Enzyme.Reverse, _ode_captured_struct_loss, Enzyme.Active,
+            Enzyme.Const(solve), Enzyme.Duplicated(p, dp), Enzyme.Const(ts))
+        @test dp[1] ≈ sum(-2 .* ts .* values) rtol=3e-6
+        @test p == [0.4]
+        # A ragged array of arrays, each element packed and rebuilt in turn.
+        p, dp = [0.3, 0.5, 1.1], zeros(3)
+        y1, y2 = exp.(-0.8 .* ts), 2 .* exp.(-1.1 .* ts)
+        @test _ode_captured_ragged_loss(solve, p, ts) ≈ sum(y1) + sum(y2) rtol=2e-7
+        Enzyme.autodiff(Enzyme.Reverse, _ode_captured_ragged_loss, Enzyme.Active,
+            Enzyme.Const(solve), Enzyme.Duplicated(p, dp), Enzyme.Const(ts))
+        @test dp ≈ [sum(-ts .* y1), sum(-ts .* y1), sum(-ts .* y2)] rtol=3e-6
+        @test p == [0.3, 0.5, 1.1]
+        # A variable reassigned after the closure captured it (a `Core.Box`).
+        p, dp = [0.35], zeros(1)
+        values = exp.(-0.7 .* ts)
+        @test _ode_captured_boxed_loss(solve, p, ts) ≈ sum(values) rtol=2e-7
+        Enzyme.autodiff(Enzyme.Reverse, _ode_captured_boxed_loss, Enzyme.Active,
+            Enzyme.Const(solve), Enzyme.Duplicated(p, dp), Enzyme.Const(ts))
+        @test dp[1] ≈ sum(-2 .* ts .* values) rtol=3e-6
+        @test p == [0.35]
+        # A `Float64` field cannot hold the sensitivities' dual numbers: the
+        # value is still evaluated, and its gradient is refused, not zero.
+        p = [0.7]
+        @test _ode_captured_fixed_loss(solve, p, ts) ≈ sum(exp.(-0.7 .* ts)) rtol=2e-7
+        refused = try
+            Enzyme.autodiff(Enzyme.Reverse, _ode_captured_fixed_loss, Enzyme.Active,
+                Enzyme.Const(solve), Enzyme.Duplicated(p, zeros(1)), Enzyme.Const(ts))
+            nothing
+        catch err
+            err
+        end
+        @test refused isa ArgumentError
+        @test occursin("_ODEFixedRate", sprint(showerror, refused))
+        @test p == [0.7]
+        # Captured values keep the call statically dispatched.
+        invoked, dynamic = _ode_calls(_ode_captured_mixed_loss,
+            (typeof(solve), Vector{Float64}, Vector{Float64}), nameof(solve), :_native_ode_tol)
+        @test dynamic == 0
+        @test !isempty(invoked) && all(Base.isdispatchtuple, invoked)
     end
     @testset "parameter gradients follow the caller tolerance" begin
         # Independent reference: fourth-order central differences of a tight primal.
