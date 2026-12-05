@@ -26,7 +26,8 @@ computed vector whose support was checked, and whose logarithms were taken,
 in every observation, and the lowering-time check that `theta`'s prior lies
 in `[0, 1]` was skipped. Values are unchanged. PosteriorDB `normal_mixture`
 (1000 observations) took 19.6 µs for the density and 45 µs for value and
-gradient on 0.1.341 (gordito, Julia 1.10.12, Enzyme 0.13.221).
+gradient on 0.1.341, and takes 3.0 µs and 9.3 µs again on 0.1.342 (gordito,
+Julia 1.10.12, Enzyme 0.13.221, bound statistics on).
 
 ## 0.1.341
 
