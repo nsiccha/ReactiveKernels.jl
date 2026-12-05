@@ -51,7 +51,7 @@ type, it is declared before the conditional. Reading it after a conditional
 that leaves it unassigned on some path, where Julia raises `UndefVarError`, or
 whose arms assign it different types, raises `CppEmissionError`.
 
-Assigning an array to a local rebinds the local, as in Julia (0.1.526 and
+Assigning an array to a local rebinds the local, as in Julia (0.1.533 and
 later). A local that holds an owned array and is assigned a borrowed input
 stores a copy, so the input is never written. Its value then counts as
 borrowed: writing it raises `CppEmissionError`, as writing the input does,
