@@ -33,10 +33,7 @@ for row reads, so the cell had no row labels.
 
 Bound least-squares statistics apply to RKPPL's Normal regressions again.
 A residual written through unit coefficients, `1.0 * y + -1.0 * mu` (RKPPL's
-`Float64` port adapters), is read as `y - mu`, which it equals exactly. A
-check argument that Julia's effect analysis proves cannot throw for `Float64`
-and `Int64` inputs, such as `1.0 * v` or a literal, may move past the other
-arguments; the runtime guard then also requires those input types.
+`Float64` port adapters), is read as `y - mu`, which it equals exactly, so
 `y .~ Normal.(a .+ b .* x, sigma)` takes the statistics again. Weighted
 least squares again reads undeclared and abstractly declared cells
 (`y::AbstractVector{Float64}`) at their run-time types: it binds a fit only
@@ -62,9 +59,9 @@ repeat are visited once per distinct row. `b .* x .+ z[group]` keeps its
 statistics. A predictor read through a design matrix, and columns that only
 some data make dependent, are decided by the binding as before.
 
-A plate's runtime guard terms and type queries are emitted in plan order.
-Their order no longer depends on value-ID hashes, so a program built twice
-compiles once.
+A plate's runtime guard emits its type queries in plan order, as it already
+emitted its terms. Their order no longer depends on value-ID hashes, so a
+program built twice compiles once.
 
 The generated plate reverse (`with_plate_reverse(true)`) takes its rule again
 in these cases:
@@ -72,8 +69,9 @@ in these cases:
 - a summed plate ending in `_plate_finish_total`;
 - a one-argument `_native_exp`, differentiated as `exp`;
 - an ordinary loop over a plate's owned cells, with an unrebound coordinate;
-- the grouped and counted one-pass schedules, whose range proofs now pass
-  through identity calls.
+- a cell whose arithmetic keeps an `identity` call from a checked source
+  boundary, both in the vectorized cell schedule and in a quotient's range
+  proof.
 
 `plate_reverse_report` names the checked arm of a type-guarded plate
 (`_PR_CHECKED_ARM`) and leaves that arm to the backend. That arm runs only for
@@ -85,13 +83,15 @@ partitioned plate's footprint kernel prunes unused density work inside the
 conditional arms it keeps for row bookkeeping. Arms that write through aliases
 stay whole.
 
-A plate inside another plate's cell gets the same proof for arguments that
-cannot throw as a top-level plate. Native Enzyme reverse over such a nested
-plate whose cells run over tuple groups needs the Enzyme dogfood repair
+Since 0.1.526 a plate inside another plate's cell takes the type-guarded loop
+on the same proof as a top-level plate. Native Enzyme reverse over such a plate
+whose outer cells run over tuple groups needs the Enzyme dogfood repair
 `:return_type_results` (`Enzyme.require_dogfood_repairs`). Measured on Julia
 1.10.12: earlier dogfood raised `EnzymeRuntimeActivityError` there, and dogfood
-`93fe0bca` with libEnzyme `9b12ed29` passes. `benchmark/repro_enzyme_nested_type_inference.jl`
-reproduces the case without ReactiveKernels.
+`93fe0bca` with libEnzyme `9b12ed29` passes.
+`benchmark/repro_enzyme_nested_type_inference.jl` reproduces the case without
+ReactiveKernels. The nested-plate tests count the loops of each type guard's
+checked arm, the program as authored.
 
 ## 0.1.538
 
