@@ -167,6 +167,33 @@ const SHIFT = @kernel scan_shift(w::Vector{Float64}, xs::Vector{Float64},
 end
 end
 
+# Dotted literal powers, which Julia lowers to `literal_pow(^, x, Val(k))`:
+# at the top level, through the stable rewrite of `exp(x)^k`, and in a scan's
+# steps (the carry contracts, so every length stays finite).
+module LiteralPowerFixture
+using ReactiveKernels
+const TOP = @kernel literal_power_top(x::Vector{Float64}, w::Vector{Float64}) = begin
+    e = w .* x .- 0.5 .* x .^ 2 .+ x .^ -1
+    total::Float64 = sum(e)
+end
+const EXP = @kernel literal_power_exp(x::Vector{Float64}) = begin
+    e = exp.(x) .^ 2
+    total::Float64 = sum(e)
+end
+const EXP_STABLE = @kernel literal_power_exp_stable(x::Vector{Float64}) = begin
+    e = exp.(2 .* x)
+    total::Float64 = sum(e)
+end
+const SCAN = @kernel literal_power_scan(w::Vector{Float64}, xs::Vector{Float64},
+                                        g0::Vector{Float64}) = begin
+    outs::Vector{Float64} = scan(xs; init = g0) do carry, x
+        next = 0.5 .* carry .+ w .* x .- 0.01 .* carry .^ 3
+        (next, sum(next .^ 2))
+    end
+    total::Float64 = sum(outs)
+end
+end
+
 # A traced helper returning a tuple of arrays, destructured by another one,
 # whose pieces are a running sum along rows of a `hcat`, a column read with
 # `end`, and a broadcast: the shape of RKPPL's simplex-slice transforms.
@@ -843,6 +870,38 @@ end
         for n in (1, 2, 3, 9)
             @test k(w, xsof(n), [1.0, 2.0, 3.0]) == ordinary(w, xsof(n), [1.0, 2.0, 3.0])
         end
+    end
+
+    @testset "a dotted literal power allocates nothing" begin
+        # `x .^ 2` broadcasts `literal_pow` over `^` and `Val(2)`, which Base
+        # holds in two mutable `Ref`s: 16 B on every evaluation, and inside a
+        # scan on every step (HmmGaussian and HmmExample in
+        # ReactiveKernelsPPLExamples).
+        F = LiteralPowerFixture
+        x = [0.1, 0.2, 0.3]
+        w = [1.0, 2.0, 3.0]
+        k = prepare_nonallocating(F.TOP; have = (:x, :w), want = :total)
+        @test k(x, w) == prepare(F.TOP; have = (:x, :w), want = :total)(x, w)
+        @test kernel_allocations(k, x, w) == 0
+        # The stable rewrite still reads the power as the source spells it:
+        # `exp(x)^2` is computed as `exp(2x)`.
+        k = prepare_nonallocating(F.EXP; have = (:x,), want = :total)
+        @test k(x) == prepare(F.EXP_STABLE; have = (:x,), want = :total)(x)
+        @test kernel_allocations(k, x) == 0
+        xsof(n) = [sin(0.7t) for t in 1:n]
+        g0 = [0.1, -0.2, 0.3]
+        have = (:w, :xs, :g0)
+        k = @test_logs min_level = Logging.Warn prepare_nonallocating(
+            F.SCAN; have, want = :total, type_stability = :error,
+            type_stability_level = :all)
+        ordinary = prepare(F.SCAN; have, want = :total)
+        for n in (0, 1, 2, 3, 40)
+            @test k(w, xsof(n), g0) == ordinary(w, xsof(n), g0)
+        end
+        short = kernel_allocations(k, w, xsof(8), g0)
+        long = kernel_allocations(k, w, xsof(400), g0)
+        println("NONALLOCATING_ALLOC_BYTES\tliteral_power_scan\t", short, "\t", long)
+        @test short == long == 0
     end
 
     @testset "a traced helper's source stands only for its own method" begin

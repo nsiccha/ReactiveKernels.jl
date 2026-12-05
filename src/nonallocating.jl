@@ -54,6 +54,50 @@
 struct _MaterializeStep end
 @inline (::_MaterializeStep)(bc) = Base.Broadcast.materialize(bc)
 
+# A function or `Val` operand of a broadcast, held as Base's `broadcastable`
+# holds one (`Ref(^)`, `Ref(Val(2))`), but immutable. Base's `Ref` is a mutable
+# cell, and the step program passes the `Broadcasted` it builds to the step
+# that fills a buffer, so the cells escape: `x .^ 2`, lowered to
+# `broadcasted(literal_pow, ^, x, Val(2))`, allocated two 8 B cells on every
+# evaluation. A zero-dimensional array broadcasts exactly as `Ref` does (both
+# are `DefaultArrayStyle{0}`), so the result and its type are unchanged.
+struct _BroadcastConstant{T} <: AbstractArray{T,0}
+    value::T
+end
+Base.size(::_BroadcastConstant) = ()
+Base.IndexStyle(::Type{<:_BroadcastConstant}) = IndexLinear()
+@inline Base.getindex(c::_BroadcastConstant) = c.value
+@inline Base.getindex(c::_BroadcastConstant, ::Int) = c.value
+
+# Wrap each operand of a `broadcasted` call in `ex` (Base's, or
+# `_native_broadcasted`, which forwards to it) that names a function or a
+# literal `Val` in a `_BroadcastConstant`. Run once the step program is final:
+# the stable rewrites match `literal_pow(^, x, Val(k))` as the source spells
+# it, and the static types read before then are those of the source.
+function _nonalloc_broadcast_constants(ex)
+    ex isa Expr || return ex
+    ex.head in (:quote, :inert) && return ex
+    args = Any[_nonalloc_broadcast_constants(a) for a in ex.args]
+    if ex.head === :call && !isempty(args) && args[1] isa GlobalRef &&
+       isdefined(args[1].mod, args[1].name) &&
+       getglobal(args[1].mod, args[1].name) in (Base.Broadcast.broadcasted, _native_broadcasted)
+        for i in 3:length(args)
+            _nonalloc_constant_operand(args[i]) || continue
+            args[i] = Expr(:call, GlobalRef(@__MODULE__, :_BroadcastConstant), args[i])
+        end
+    end
+    Expr(ex.head, args...)
+end
+function _nonalloc_constant_operand(arg)
+    if arg isa GlobalRef
+        isdefined(arg.mod, arg.name) && isconst(arg.mod, arg.name) || return false
+        v = getglobal(arg.mod, arg.name)
+        return v isa Function && Base.issingletontype(typeof(v))
+    end
+    Meta.isexpr(arg, :call, 2) && arg.args[1] == GlobalRef(Base, :Val) &&
+        arg.args[2] isa Int
+end
+
 "Concatenate arrays; in-place layers may copy segments into a destination."
 struct _ConcatenateStep{F}
     f::F
@@ -2613,6 +2657,7 @@ function _nonallocating_program(p::Plan; have_types = nothing,
         push!(lanes, Expr(:(=), lane, Expr(:ref, _CACHES_ARG, j)))
     end
     prepend!(body.args, lanes)
+    body = _nonalloc_broadcast_constants(body)
     ports = ast.args[1].args[3:2 + length(lowered.have)]
     (_extract_plate_programs(Expr(:function,
         Expr(:tuple, _CONSTANTS_ARG, _CALLABLES_ARG, _CACHES_ARG,
