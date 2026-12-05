@@ -61,7 +61,11 @@ wren_point = WrenCore.VarNamedTuple(; walk_point..., k=WrenCore.VarNamedTuple(; 
 | `z ~ sm(x, 2.0)`, `@rkppl sm(x, s) = begin … end` | `z_value = (z ~ sm(x, 2.0))`, `@wren function sm(x, s) … end` |
 | `y ~ stream(x)`, `y` observed, `stream` returning its observed response | `y ~ stream(x, y)`: the observations are the submodel's last argument |
 | a read of a call's local, `z.r` | the submodel returns `(; value, r)`, read as `z_parts.r` |
+| a read of a local of a call the body makes, `z.w.b` | the submodel returns `(; value, w_b)`, read as `z_parts.w_b` |
 | `z ~ v(x)`, `v = merge(sm, :(a ~ D), (; b = 0.25))` | the function of `v`'s body: `a ~ D`, and `b = 0.25` in place of `b`'s draw |
+| `v = merge(sm, :(w.tau ~ D))`, `w ~ sw(…)` in `sm`'s body | `w ~ sw(…)` calls the function of `merge(sw, :(tau ~ D))`, named `sw_` where `sw`'s own function is written too; a name of `sm` that `D` reads is passed to it as a last argument |
+| `@plate for i in eachindex(y) col[i] ~ sm(x[i]) … end` | `col = Vector{Any}(undef, length(y))`, then `col_value[i] = (col[i] ~ sm(x[i]))` in the loop |
+| a read of a local of those calls, `col[i].b` or `col.b` | the submodel returns `(; value, b)`, and `col_b[i] = col_parts.b`; read as `col_b[i]` or `col_b` |
 
 A latent integer, such as `z[i] ~ Poisson(lam)` in a `@plate`, is drawn into a `Vector{Int}`.
 
@@ -73,6 +77,8 @@ A scan with one sampled carried array stores its trajectory under that array's n
 
 Besides the functions [Wren models](wren.md) names, `levels` resolves to DataAPI, and `cholesky` and `Symmetric` to LinearAlgebra, when the program's module does not bind them. An axis `levels(g)` holds `DataAPI.levels(g)` in both languages, so where the program's module binds `levels` to another function, the translation writes the axis as `DataAPI.levels(g)`; a `levels` call the program writes itself still calls the module's function.
 
+A submodel called in a `@plate` cell, `col[i] ~ sm(…)`, makes one call per index. Wren names its draws `col[i].t`, so a Wren model's `col` is a vector of the calls' records, and its values are a vector of `VarNamedTuple`s. An `@rkppl` program holds the same draws as columns, `col.t[i]`. The calls' return values, and each local the program reads, go into vectors of their own (`col_value`, `col_b`).
+
 ## Loops
 
 Wren's `@batch` takes sampling statements only, each site once. A `@plate` that draws latents is a plain `for` loop, because WrenCore 0.2.6 cannot vectorize a batched latent site over an empty range. So is one with an argument that reads the loop index other than as an index (`a + b * x[i]`), for which `@batch` disables itself and evaluates each site on its own, and one that observes entries with `missing` values. A recurrence is always a plain loop.
@@ -81,9 +87,9 @@ Wren's `@batch` takes sampling statements only, each site once. A `@plate` that 
 
 Each of these is refused by name:
 
-- a submodel call per index of a `@plate` or `@scan` (`col[i] ~ sm(…)`);
-- a read of a local of a call made inside a call (`z.w.b`), and a variant whose edit or pin names such a local (`merge(sm, :(w.tau ~ D))`);
-- a latent `@plate` over a range that does not start at 1;
+- a submodel call per step of a `@scan` (`h[t] ~ sm(…)`), and an observed submodel called per index of a `@plate`;
+- a variant whose edit or pin names a local of a call made in a plate cell of its body (`merge(sm, :(u[k].tau ~ D))`), or locals of two calls in one edit;
+- a latent `@plate`, or a submodel called in a plate cell, over a range that does not start at 1;
 - an array over part of a label axis;
 - a `@scan` other than seeds followed by one loop `for t in m:T`.
 
