@@ -79,6 +79,8 @@ Besides the functions [Wren models](wren.md) names, `levels` resolves to DataAPI
 
 A submodel called in a `@plate` cell, `col[i] ~ sm(…)`, makes one call per index. Wren names its draws `col[i].t`, so a Wren model's `col` is a vector of the calls' records, and its values are a vector of `VarNamedTuple`s. An `@rkppl` program holds the same draws as columns, `col.t[i]`. The calls' return values, and each local the program reads, go into vectors of their own (`col_value`, `col_b`).
 
+A submodel's function reads the names of the program's module, wherever the submodel is defined, as `@rkppl` resolves a submodel's free names in its caller.
+
 ## Loops
 
 Wren's `@batch` takes sampling statements only, each site once. A `@plate` that draws latents is a plain `for` loop, because WrenCore 0.2.6 cannot vectorize a batched latent site over an empty range. So is one with an argument that reads the loop index other than as an index (`a + b * x[i]`), for which `@batch` disables itself and evaluates each site on its own, and one that observes entries with `missing` values. A recurrence is always a plain loop.
