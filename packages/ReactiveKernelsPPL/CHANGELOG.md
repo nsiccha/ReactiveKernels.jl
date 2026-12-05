@@ -16,6 +16,33 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.1.342
+
+`to_wren` and `wren_source` translate three submodel uses they refused
+before. A submodel called once per index of a `@plate`, `col[i] ~ sm(x[i])`,
+is one call per index in Wren, whose `col` is a vector of the calls'
+records (its values a vector of `VarNamedTuple`s; the program holds the same
+draws as columns, `col.t[i]`); the calls' return values, and each local the
+program reads (`col[i].b`, `col.b`), go into vectors of their own. A read of
+a local of a call made inside a call, `z.w.b`, is returned by `z`'s function
+beside its value as the field `w_b`. A variant whose edit or pin names a
+local of a call its body makes, `merge(sm, :(w.tau ~ D), (; var"w.b" = 0.25))`,
+calls the variant that `w`'s submodel's own `merge` makes of those edits; a
+name of the outer variant that an edit reads is passed to it as an argument.
+A submodel called once per step of a `@scan`, an observed submodel called per
+plate index, and an edit of a local of a per-index call remain refused by
+name.
+
+The model `to_wren` returns can be evaluated and differentiated in the
+function that called `to_wren`, with no `Base.invokelatest`: `to_wren` no
+longer defines a method at run time, but builds each translated function's
+model in one module the extension makes when it loads. Every body, a
+submodel's included, reads the names of the program's module, as `@rkppl`
+resolves a submodel's free names in its caller. Before, a submodel whose own
+module binds such a name differently was refused where the program's body
+read the name too, and otherwise translated with its own module's binding,
+unlike the program.
+
 ## 0.1.341
 
 A `@plate` cell reads the model's scalar parameters and its own scalar
