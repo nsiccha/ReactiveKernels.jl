@@ -1,0 +1,85 @@
+# C++ of a probabilistic program
+
+This guide continues [C++ source](cpp.md) and
+[Probabilistic graphs](rkppl.md): it emits portable C++ for a model built with
+`@rkppl`, as `jax_source(built, plan)` emits a JAX module of it. One source
+serves every data set of the program: the data stay run-time inputs, and so do
+lengths and the number of coordinates.
+
+## Emit the entries
+
+`cpp_source(built, plan; want, name, runtime)` translates one entry of a
+`build_kernel` output. `plan` is any binding of the program; its values only
+type the inputs.
+
+```@example cppppl
+using ReactiveKernels, ReactiveKernelsPPL
+
+model = @rkppl begin
+    sigma ~ restricted(Normal(0, 1), 0, Inf)
+    rho ~ Uniform(lo, hi)
+    b[1:K] .~ Normal.(0, 1)
+    lnrm = log(sum(cases) / length(cases))
+    eta = lnrm .+ rho .* x .+ sum(b)
+    traj = exp.(eta)
+    y .~ Normal.(eta, sigma)
+end
+bound = model(; x = [0.1, 0.4, 0.9], cases = [3.0, 5.0, 4.0], lo = 0.1, hi = 2.0,
+    K = 2) | (; y = [1.2, 1.9, 2.4])
+built = build_kernel(bound)
+entries = (cpp_source(built, bound; name = :log_density),
+           cpp_source(built, bound; want = :traj, name = :trajectory),
+           cpp_source(built, bound; want = :data, name = :prepare))
+source = join(entries, "\n")
+foreach(entry -> print(cpp_header(entry)), entries)
+```
+
+`want` selects what an entry computes:
+
+- `:sampler` (the default), the log density a sampler targets: prior,
+  likelihood and the log Jacobian of the transforms; `:prior`, `:likelihood`
+  and `:log_jacobian` give its terms;
+- any value of the program by its name, such as the trajectory `traj` above;
+- a tuple of those, or a named tuple whose names name the fields of the
+  output record ([Aggregate C records](cpp-aggregate.md));
+- `:data`, the data entry below.
+
+Several entries concatenate into one translation unit, as `source` above:
+each carries its own name, and the runtime they share is compiled once.
+`cpp_header` reads one entry's declarations, so take them per entry.
+
+## Inputs
+
+An entry takes `unconstrained` first: the point a sampler moves, in the order
+`coordinate_names(built.layout)` names its coordinates, coefficient blocks
+first and then parameters in the order they are declared. The model's data
+follow by the names the model reads them, in sorted order, and then the values
+the data entry computes. Their types are the types the binding gave them: a
+vector is a pointer and a length, an integer `K` an `int64_t`.
+
+The declared array `b[1:K]` reads `K` when the entry runs, so a data set with
+another `K`, or other lengths, calls the same compiled code. The length of
+`unconstrained` must be the number of coordinates for that data; another
+length returns status 2, the length error, where native evaluation throws.
+
+The transforms are Stan's for the scalar bounds: a lower bound `lo` gives
+`lo + exp(u)`, an upper bound `hi - exp(u)`, an interval
+`lo + (hi - lo) * logistic(u)`, and a positive law `exp(u)`, each with its log
+Jacobian in `:sampler` and `:log_jacobian`. A point a Stan program samples
+therefore maps onto `unconstrained` by its coordinate names.
+
+## The data entry
+
+What binding computes from the data alone, the model's data-only definitions
+such as `lnrm`, every other entry takes as an input. The entry
+`want = :data` computes them in C++ from the data: call it once per data set,
+and pass what it returns to the entries that read the parameters. A model with
+no such definition has no data entry, and `want = :data` is refused.
+
+## What is not translated yet
+
+Each of these refuses with a `ContractValidationError` or a `CppEmissionError`
+that names it: integer parameters, a response with missing entries, and a
+definition whose computation reads a function with no C++ translation. ReactiveKernelsPPL gives its own operations C++
+translations, as it gives them JAX ones, and adds a missing one when a model
+needs it.

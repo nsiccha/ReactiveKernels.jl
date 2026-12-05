@@ -724,12 +724,19 @@ _has_interval_bounds(ov) = ov isa Tuple &&
     _symbol_in(ov[1], (:truncated, :restricted, :restricted_half))
 
 """
-    SampledParameter(name, family, args, support_override, label)
+    SampledParameter(name, family, args, support_override, label[, arms])
 
 One scalar latent with positional `(arg1, arg2, …)` arguments in
 Distributions constructor order (Exponential uses scale). Arguments may read
 data, sampled parameters or ordinary definitions. Explicit support follows
 SupportOverride; truncation normalizes and restriction preserves the density.
+
+A law chosen by a condition (`x ~ c ? A : B`, or `if`/`elseif`/`else`) has
+family `:branch`. Its `arms` are `(condition, law)` pairs, each law itself a
+`SampledParameter` of the same name, the last one's condition `true`. Its
+`support_override` is the support every arm has (`_law_support`), and its
+`args` hold every condition, argument and bound of its arms, so each analysis
+of what a law reads sees them. Every other law has no `arms`.
 """
 struct SampledParameter
     name::ParamName
@@ -737,7 +744,10 @@ struct SampledParameter
     args::NamedTuple
     support_override::SupportOverride
     label::Symbol
+    arms::Tuple
 end
+SampledParameter(name, family, args, support_override, label) =
+    SampledParameter(name, family, args, support_override, label, ())
 
 """
     PlateParameter(name, family, args, support_override, range, label)
@@ -1746,6 +1756,9 @@ const SAMPLED_SUPPORT = Dict{Symbol,Symbol}(
     :beta => :unit,
     :uniform => :interval,
     :weibull => :positive,
+    # A law chosen by a condition: its own support override is its arms' one
+    # support, given on the real line.
+    :branch => :real,
 )
 
 """Admitted per-addressee population-prior families (prior-vocab slice)."""
@@ -4619,42 +4632,145 @@ function _validate_parameters(plan::StructuralPlan)
         # A vector factor validates as the density of a value
         # (`_validate_factors`).
         p isa ArrayParameter && continue
-        if p.family === :external
-            _validate_external_parameter(plan, p)
-            continue
-        end
-        observed_binomial = p.family === :binomial && p.name in plan.conditioned
-        (observed_binomial || haskey(SAMPLED_ARITY, p.family)) || _fail(
-            p.label,
-            "sampled family $(p.family) not in the slice-1 set " *
-            "($(join(sort!(collect(keys(SAMPLED_ARITY))), ", ")))",
-        )
-        arity = observed_binomial ? 2 : SAMPLED_ARITY[p.family]
-        expected_keys = ntuple(i -> Symbol(:arg, i), arity)
-        Tuple(keys(p.args)) === expected_keys || _fail(
-            p.label,
-            "family $(p.family) takes positional keys $expected_keys, " *
-            "got $(Tuple(keys(p.args)))",
-        )
-        for (k, v) in pairs(p.args)
-            v isa Number && continue
-            v isa Symbol || _fail(
-                p.label,
-                "arg $k must be a literal or a parameter/assignment name",
-            )
-            _is_matrix_value(v, plan) && _fail(p.label,
-                "arg $k references matrix value $v; $(p.family) takes scalar arguments")
-            # Categorical consumes a whole probability vector, including a
-            # sampled simplex, a derived vector or a bound data column.
-            categorical_value = p.family === :categorical &&
-                (v in _all_name_set(plan) || !isbound(plan) || haskey(plan.columns, v))
-            (v in names || categorical_value || (observed_binomial && (!isbound(plan) || haskey(plan.columns,v)))) ||
-                _fail(p.label, "arg $k references unknown name $v")
-        end
-        _validate_uniform_args(p.label, p.family, p.args)
-        _validate_support_override(p.label, p.family, p.support_override, p.args)
+        _validate_sampled_parameter(plan, p, names)
     end
     return nothing
+end
+
+function _validate_sampled_parameter(plan::StructuralPlan, p::SampledParameter, names)
+    if p.family === :external
+        _validate_external_parameter(plan, p)
+        return nothing
+    end
+    if p.family === :branch
+        _validate_law_branches(plan, p, names)
+        return nothing
+    end
+    observed_binomial = p.family === :binomial && p.name in plan.conditioned
+    (observed_binomial || haskey(SAMPLED_ARITY, p.family)) || _fail(
+        p.label,
+        "sampled family $(p.family) not in the slice-1 set " *
+        "($(join(sort!(collect(keys(SAMPLED_ARITY))), ", ")))",
+    )
+    arity = observed_binomial ? 2 : SAMPLED_ARITY[p.family]
+    expected_keys = ntuple(i -> Symbol(:arg, i), arity)
+    Tuple(keys(p.args)) === expected_keys || _fail(
+        p.label,
+        "family $(p.family) takes positional keys $expected_keys, " *
+        "got $(Tuple(keys(p.args)))",
+    )
+    for (k, v) in pairs(p.args)
+        v isa Number && continue
+        v isa Symbol || _fail(
+            p.label,
+            "arg $k must be a literal or a parameter/assignment name",
+        )
+        _is_matrix_value(v, plan) && _fail(p.label,
+            "arg $k references matrix value $v; $(p.family) takes scalar arguments")
+        # Categorical consumes a whole probability vector, including a
+        # sampled simplex, a derived vector or a bound data column.
+        categorical_value = p.family === :categorical &&
+            (v in _all_name_set(plan) || !isbound(plan) || haskey(plan.columns, v))
+        (v in names || categorical_value || (observed_binomial && (!isbound(plan) || haskey(plan.columns,v)))) ||
+            _fail(p.label, "arg $k references unknown name $v")
+    end
+    _validate_uniform_args(p.label, p.family, p.args)
+    _validate_support_override(p.label, p.family, p.support_override, p.args)
+    return nothing
+end
+
+# A law chosen by a condition: each condition names a value, each arm is a
+# law as an ordinary declaration's is, and every arm has the one support that
+# gives the parameter its transform. Supports compare as written, through
+# the definitions they read (`x_lower = max(0, lo)` is `max(0.0, lo)`), so
+# they agree for every binding of the program, not just the one at hand.
+function _validate_law_branches(plan::StructuralPlan, p::SampledParameter, names)
+    length(p.arms) >= 2 && last(last(p.arms)) isa SampledParameter &&
+        first(last(p.arms)) === true || _fail(p.label,
+        "a law chosen by a condition needs two or more laws, the last for when no condition holds")
+    definitions = Dict{Symbol,Any}(a.name => a.expr for a in plan.assignments)
+    canonical(support) = map(b -> _support_canonical(b, definitions), support)
+    first_law = last(first(p.arms))
+    support = canonical(_law_support(first_law))
+    isequal(support, canonical(_law_support(p))) || _fail(p.label,
+        "the support of a law chosen by a condition is its first law's")
+    for (i, (condition, law)) in enumerate(p.arms)
+        condition isa Bool || condition isa Symbol && condition in names ||
+            _fail(p.label, "the condition `$condition` choosing the law of $(p.name) " *
+                "names no value of the model")
+        law.name === p.name || _fail(p.label, "an arm of $(p.name)'s law scores $(law.name)")
+        _validate_sampled_parameter(plan, law, names)
+        arm = canonical(_law_support(law))
+        isequal(arm, support) || _fail(p.label, "the laws $(p.name) is chosen from " *
+            "differ in support: $(_law_summary(first_law)) has support " *
+            "$(_support_summary(support)), $(_law_summary(law)) has " *
+            "$(_support_summary(arm)). Every law a condition chooses between needs the " *
+            "same support, which gives $(p.name) its transform; `restricted(D, lo, hi)` " *
+            "states a law's support")
+    end
+    return nothing
+end
+
+_law_summary(p::SampledParameter) = p.family === :branch ? "a law chosen by a condition" :
+    "`$(p.family)($(join(values(p.args), ", ")))`" *
+    (p.support_override === nothing ? "" : p.support_override === :positive ? " (half)" :
+        " $(p.support_override[1]) to ($(join(_support_args(p.support_override), ", ")))")
+_support_summary((lo, hi)) = "($lo, $hi)"
+
+# A continuous law's support as (lower, upper): its family's, narrowed by its
+# support override. A bound the family's support clips (`restricted(
+# LogNormal(m, s), lo, hi)`) is `max(0.0, lo)`, as the layout reads it.
+function _law_support(p::SampledParameter)
+    p.family === :branch && return _override_support(p.support_override)
+    natural = get(SAMPLED_SUPPORT, p.family, nothing)
+    lo, hi = natural === :real ? (-Inf, Inf) : natural === :positive ? (0.0, Inf) :
+        natural === :unit ? (0.0, 1.0) :
+        natural === :interval ? (p.args.arg1, p.args.arg2) :
+        throw(ContractValidationError("[contract] the law $(p.family) of $(p.name) " *
+            "has no continuous support"))
+    ov = p.support_override
+    ov === nothing && return (lo, hi)
+    ov === :positive && return (_support_max(lo, 0.0), hi)
+    _has_interval_bounds(ov) && return (_support_max(lo, ov[2]), _support_min(hi, ov[3]))
+    throw(ContractValidationError("[contract] the support override $ov of $(p.name) " *
+        "has no interval in a law chosen by a condition"))
+end
+_override_support(::Nothing) = (-Inf, Inf)
+_override_support(ov) = ov === :positive ? (0.0, Inf) : (ov[2], ov[3])
+# The support override of a law with support (lo, hi) on the real line.
+_law_override((lo, hi)) = isequal((lo, hi), (-Inf, Inf)) ? nothing :
+    isequal((lo, hi), (0.0, Inf)) ? :positive : (:restricted, lo, hi)
+_support_max(a, b) = a isa Real && b isa Real ? Float64(max(a, b)) :
+    isequal(a, -Inf) ? b : isequal(b, -Inf) ? a : Expr(:call, :max, a, b)
+_support_min(a, b) = a isa Real && b isa Real ? Float64(min(a, b)) :
+    isequal(a, Inf) ? b : isequal(b, Inf) ? a : Expr(:call, :min, a, b)
+
+# A bound as the data it reads: definitions expanded, numbers as Float64,
+# `max` and `min` of numbers folded and their operands ordered.
+function _support_canonical(ex, definitions, seen = Set{Symbol}())
+    ex isa Real && return Float64(ex)
+    ex === :Inf && return Inf
+    if ex isa Symbol
+        haskey(definitions, ex) && !(ex in seen) || return ex
+        return _support_canonical(definitions[ex], definitions, union(seen, (ex,)))
+    end
+    ex isa Expr || return ex
+    if Meta.isexpr(ex, :call) && length(ex.args) == 2 && ex.args[2] === :Inf &&
+            ex.args[1] in (:-, :+)
+        return ex.args[1] === :- ? -Inf : Inf
+    end
+    # A call's function stays itself; one resolved to Base's binding (`max`
+    # in the model's module) is that function's name.
+    callee(f) = f isa GlobalRef && isdefined(Base, f.name) && isdefined(f.mod, f.name) &&
+        getglobal(f.mod, f.name) === getglobal(Base, f.name) ? f.name : f
+    args = Any[ex.head === :call && i == 1 ? callee(a) : _support_canonical(a, definitions, seen)
+        for (i, a) in enumerate(ex.args) if !(a isa LineNumberNode)]
+    if ex.head === :call && length(args) == 3 && args[1] in (:max, :min)
+        a, b = args[2], args[3]
+        a isa Real && b isa Real && return args[1] === :max ? max(a, b) : min(a, b)
+        return Expr(:call, args[1], sort!(Any[a, b]; by = repr)...)
+    end
+    return Expr(ex.head, args...)
 end
 
 function _validate_factors(plan::StructuralPlan)

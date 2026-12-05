@@ -5918,6 +5918,7 @@ end
 # One normalized scalar prior body, shared by parameter and hyper-prior slots.
 function _sampled_prior_expr(p::SampledParameter; pre::Vector{Expr} = Expr[], conditioned = false,
         float64_args = ())
+    p.family === :branch && return _branch_prior_expr(p; conditioned, float64_args)
     argvals = Any[v for v in values(p.args)]
     if p.support_override === :positive && p.family in (:normal, :cauchy) &&
             argvals[1] isa Real && iszero(argvals[1])
@@ -5940,6 +5941,23 @@ function _sampled_prior_expr(p::SampledParameter; pre::Vector{Expr} = Expr[], co
     rhs = corr === nothing ? base : :($base + $corr)
     return guarded ? _conditioned_support_guard(p.name, p.support_override,
         isempty(local_pre) ? rhs : Expr(:block, local_pre..., rhs)) : rhs
+end
+
+# A law chosen by a condition: a lazy branch over its arms, each arm's density
+# exactly an ordinary declaration's, so only the selected arm runs and is
+# differentiated. The arms share the parameter's support and transform.
+function _branch_prior_expr(p::SampledParameter; conditioned = false, float64_args = ())
+    density(law) = begin
+        pre = Expr[]
+        body = _sampled_prior_expr(law; pre, conditioned, float64_args)
+        _untyped_branch_locals(isempty(pre) ? body : Expr(:block, pre..., body))
+    end
+    (_, fallback) = last(p.arms)
+    expr = density(fallback)
+    for (condition, law) in Iterators.reverse(p.arms[1:end-1])
+        expr = Expr(:if, condition, density(law), expr)
+    end
+    return expr
 end
 
 # Sampling transforms enforce support; observations use a lazy density guard.

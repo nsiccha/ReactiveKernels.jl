@@ -16,6 +16,31 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.1.347
+
+`cpp_source(built, plan; want, name, runtime)` and `cpp_header(built, plan)`
+emit portable C++ of a `build_kernel` output, as `jax_source(built, plan)`
+emits JAX. One source serves every data set of the program: an entry takes
+`unconstrained`, then the model's data by its own names, and lengths, extents
+and the number of coordinates are run-time values. `want` selects the
+`:sampler` density, `:prior`, `:likelihood`, `:log_jacobian`, any value by name
+(a trajectory definition), or several of them as one output record. The data
+entry, `want = :data`, computes the model's data-only definitions from the data,
+once per data set, and the other entries take them as inputs. An
+`unconstrained` of the wrong length returns status 2, the length error. Integer
+parameters and responses with missing entries are refused, naming them.
+
+A law chosen by a condition, `x ~ c ? A : B` or `if`/`elseif`/`else` in the
+law's place, is a scalar declaration's law. The laws must share one support,
+which gives `x` its transform; supports are compared as written, through the
+definitions they read, and laws whose supports differ are refused, naming both.
+The density is a lazy branch over the laws, each scored as its own declaration
+would be, and `prepare_prior` draws from the selected law. Before, every such
+law was refused.
+
+Requires ReactiveKernels 0.1.546, for C++ of `view(v, a:b)` and of the packed
+point's check.
+
 ## 0.1.346
 
 An authored alias that the lowering absorbs into the value it names, such as

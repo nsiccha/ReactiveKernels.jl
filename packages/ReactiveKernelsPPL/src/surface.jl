@@ -2271,7 +2271,7 @@ function _plan_rkppl(ast, nested_broadcasts::Set{Symbol}, input_data::Set{Symbol
                 push!(ctx.number_arguments, name => refusal)
         end
         rhs = _scalar_prior_call(s.lhs, s.rhs, ctx)
-        p = _lower_parameter(s.lhs, rhs, owned_coefs, ctx.matrices)
+        p = _lower_parameter(s.lhs, rhs, owned_coefs, ctx.matrices; choice = true)
         push!(factor_params, p)
         push!(paramsyms, p.name)
         for v in (values(p.args)..., _support_args(p.support_override)...)
@@ -14311,6 +14311,15 @@ function _hoist_prior_args!(sample::Vector{SampleStmt}, det, data::Set{Symbol},
             Expr(:call, rhs.args[1], new...)
     end
     function hoist_call(lhs, rhs; scalar_only=true)
+        if Meta.isexpr(rhs, :if)
+            # A law chosen by a condition: each condition is a definition
+            # (`x_condition`), each law's arguments as its own law's are.
+            conditions, laws = _law_branches(rhs, "the law of $lhs")
+            hoisted = (Any[bind(lhs, Symbol(lhs, :_condition), c) for c in conditions],
+                Any[hoist_call(lhs, law; scalar_only) for law in laws])
+            hoisted == (conditions, laws) && return rhs
+            return _law_branch_expr(hoisted...)
+        end
         rhs isa Expr && rhs.head === :call && !isempty(rhs.args) &&
             rhs.args[1] isa Symbol || return rhs
         if rhs.args[1] === :LKJCholesky && length(rhs.args) in (3, 4)
@@ -14538,7 +14547,7 @@ function _lower_parameters(sample, coefuse, ctx)
             vals = Tuple(_lower_param_arg(s.lhs, a, coefuse, ctx.matrices) for a in args)
             SampledParameter(s.lhs, :binomial, (arg1=vals[1], arg2=vals[2]), nothing, s.lhs)
         else
-            _lower_parameter(s.lhs, rhs, coefuse, ctx.matrices)
+            _lower_parameter(s.lhs, rhs, coefuse, ctx.matrices; choice = true)
         end
         push!(params, p)
         for v in (values(p.args)..., _support_args(p.support_override)...)
@@ -15400,10 +15409,12 @@ function _lower_plain_thresholds(s, coefuse, ctx)
     return VectorParameter(lhs, family, args, size, lhs)
 end
 
-function _lower_parameter(lhs, rhs, coefuse, matrices)
+# `choice`: a scalar declaration's law, which may be chosen by a condition
+# (`_lower_law`); a cell's, an array's or an element's law is one prior call.
+function _lower_parameter(lhs, rhs, coefuse, matrices; choice::Bool = false)
     arg(a) = _lower_param_arg(lhs, a, coefuse, matrices)
     bound(b) = b isa Symbol && b !== :Inf ? arg(b) : _truncation_bound(lhs, b)
-    return _parse_prior(lhs, rhs, "parameter $lhs", arg, bound,
+    return (choice ? _lower_law : _parse_prior)(lhs, rhs, "parameter $lhs", arg, bound,
         fam -> _sfail("parameter $lhs: unknown distribution `$(repr(fam))` " *
             "(admitted: Normal, Cauchy, Exponential, Gamma, LogNormal, " *
             "Beta, InverseGamma, StudentT, TDist, Laplace, Logistic, Uniform, Weibull, " *
@@ -15415,12 +15426,85 @@ function _lower_parameter(lhs, rhs, coefuse, matrices)
             "make it visible in the lowering module (`mod=`)."))
 end
 
+# A law chosen by a condition, `c ? A : B` or `if c; A elseif d; B else C
+# end`, as its conditions and its laws, one more law than conditions;
+# `nothing` for any other law. A `restricted` or `truncated` around the whole
+# conditional applies to each law it chooses between.
+function _law_branches(rhs, who)
+    if Meta.isexpr(rhs, :call) && length(rhs.args) == 4 &&
+            _symbol_in(rhs.args[1], (:truncated, :restricted))
+        inner = _law_branches(rhs.args[2], who)
+        inner === nothing && return nothing
+        conditions, laws = inner
+        return conditions, Any[Expr(:call, rhs.args[1], law, rhs.args[3:4]...) for law in laws]
+    end
+    Meta.isexpr(rhs, :if) || return nothing
+    conditions, laws = Any[], Any[]
+    node = rhs
+    while true
+        length(node.args) == 3 || _sfail("$who: a law chosen by a condition " *
+            "needs a law for when no condition holds (`else`): $(repr(rhs))")
+        push!(conditions, _law_branch_value(node.args[1], who))
+        push!(laws, _law_branch_value(node.args[2], who))
+        rest = node.args[3]
+        Meta.isexpr(rest, :elseif) || (push!(laws, _law_branch_value(rest, who)); break)
+        node = rest
+    end
+    return conditions, laws
+end
+
+function _law_branch_value(ex, who)
+    Meta.isexpr(ex, :block) || return ex
+    body = filter(a -> !(a isa LineNumberNode), ex.args)
+    length(body) == 1 || _sfail("$who: each condition and each law of a law " *
+        "chosen by a condition is one expression; bind other statements before it")
+    return only(body)
+end
+
+# The conditional as one nested `c ? A : B` expression.
+_law_branch_expr(conditions, laws) = isempty(conditions) ? only(laws) :
+    Expr(:if, first(conditions), first(laws),
+        _law_branch_expr(conditions[2:end], laws[2:end]))
+
+# A scalar declaration's law: one prior call (`_parse_prior`), or a law chosen
+# by a condition. Its arms keep their own families, arguments and support
+# overrides; its own support override is the first arm's support, the one
+# support every arm must have (`_validate_law_branches`), and so its
+# transform. Each arm is scored only when its condition selects it.
+function _lower_law(lhs, rhs, who, arg, bound, unknown)
+    branches = _law_branches(rhs, who)
+    branches === nothing && return _parse_prior(lhs, rhs, who, arg, bound, unknown)
+    conditions, laws = branches
+    arms = map(enumerate(laws)) do (i, law)
+        condition = i <= length(conditions) ? arg(conditions[i]) : true
+        condition isa Real && !(condition isa Bool) && _sfail("$who: the condition " *
+            "`$(conditions[i])` is a number; a condition is a `Bool`")
+        p = _lower_law(lhs, law, "$who (law `$law`)", arg, bound, unknown)
+        get(SAMPLED_SUPPORT, p.family, nothing) === :integer && _sfail("$who: a law " *
+            "chosen by a condition chooses between continuous laws; `$law` is a law of integers")
+        (condition, p)
+    end
+    reads = Symbol[]
+    for (condition, p) in arms
+        for v in (condition, values(p.args)..., _support_args(p.support_override)...)
+            union!(reads, _value_symbols(v))
+        end
+    end
+    args = NamedTuple{ntuple(i -> Symbol(:arg, i), length(reads))}(Tuple(reads))
+    return SampledParameter(lhs, :branch, args,
+        _law_override(_law_support(last(first(arms)))), lhs, Tuple(arms))
+end
+
 # One scalar prior call: its family, positional arguments and support
 # override. `arg` reads a family argument and `bound` a `truncated` /
 # `restricted` bound; `who` names the declaration in messages and `unknown`
 # fails an unadmitted family. A scalar declaration reads names and literals
 # (`_lower_parameter`); a scan seed or step keeps value expressions (`@scan`).
 function _parse_prior(lhs, rhs, who, arg, bound, unknown)
+    _law_branches(rhs, who) === nothing || _sfail("$who: a law chosen by a " *
+        "condition (`c ? A : B`) is supported as a scalar declaration's law " *
+        "(`x ~ c ? A : B`), not yet as a `@plate` cell's, a declared array's, an " *
+        "element's or a recurrence step's")
     rhs isa Expr && rhs.head === :call && !isempty(rhs.args) || _sfail(
         "$who needs a distribution call, got $(repr(rhs))")
     fam = rhs.args[1]
