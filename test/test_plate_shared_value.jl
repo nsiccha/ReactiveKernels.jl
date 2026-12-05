@@ -957,17 +957,20 @@ end
             end
         end
     end
-    # The cell as written reads `x` then `y` for the arm that subtracts `x`
-    # from `y`.
+    # The cell as written embeds the arm that subtracts `x` from `y`, and reads
+    # its arguments as the arm's plan takes them, `y` then `x`, where it would
+    # call the arm with them in the branch's order, `x` then `y`. The decided
+    # plate reads them as the cell as written does.
     k = prepare(read_two; have = (:xs, :ys, :scale), want = :total)
     run = observed(k, Recorded([1.0], :read_x), Recorded([3.0], :read_y), -2.0)
-    @test run.seen == [:test, :read_x, :read_y]
+    @test run.seen == [:test, :read_y, :read_x]
     run = observed(k, Recorded([1.0], :read_x), Recorded([3.0], :read_y), -2.0;
                    throws = (:read_x, :read_y))
-    @test run.result isa ArgumentError && run.result.msg == "read_x"
+    @test run.result isa ArgumentError && run.result.msg == "read_y"
     STAMPS[] = true
     try
-        @test observed(k, Recorded([1.0], :read_x), Recorded([3.0], :read_y), -2.0).result == 3.0
+        # `y` reads 3 + 2 and `x` then 1 + 3.
+        @test observed(k, Recorded([1.0], :read_x), Recorded([3.0], :read_y), -2.0).result == 1.0
     finally
         STAMPS[] = false
     end

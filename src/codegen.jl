@@ -3739,10 +3739,12 @@ end
 
 # The variant of the cell kernel that runs one arm of branch recipe `index`
 # alone, for a branch decided on a shared value; `nothing` where the cells as
-# written have to serve the arm. The cell as written calls the arm: it reads
-# the arm's arguments, in the order of the branch's own, and runs the arm's
-# statements, all of them and in their order. The variant must do the same in
-# the same place (`_plate_arm_in_place`), so it takes one of two forms.
+# written have to serve the arm. The cell as written either calls the arm,
+# reading the arm's arguments in the order of the branch's own and running
+# all the arm's statements in their order, or embeds the arm's plan, reading
+# them in the order of the plan's inputs and running the plan's statements
+# (`_plate_lane_arm_form`). The variant must do the same in the same place
+# (`_plate_arm_in_place`), so it takes one of two forms.
 #
 # - The arm's graph, spliced as recipes, where the arm is one expression that
 #   becomes one recipe: there is then no second statement to order, to drop or
@@ -3760,9 +3762,20 @@ Base.@nospecializeinfer function _plate_arm_alone(
         dependencies, root_positions, @nospecialize(atomic), @nospecialize(callvalues);
         decided = Recipe[])
     then = side === :then
-    placed(kernel; single::Bool = false) = _plate_arm_in_place(inner, index, side,
-        kernel, dependencies, root_positions, atomic, callvalues; single, decided)
     spec = getfield(native, then ? :then_spec : :else_spec)
+    # Where the cell as written inlines the arm (`_plate_lane_arm_form`) it
+    # does not call the closure. With the arm's statements embedded it reads
+    # the arm's arguments once, at the arm's start, in the order of the arm
+    # plan's inputs, and runs the statements of that plan; with its recipes
+    # spliced it runs the arm's work over shared values once, which only the
+    # cells as written do.
+    written = spec === nothing || !_plate_lane_branch_names_fit(names) ? nothing :
+        _plate_lane_arm_form(spec, Set(names), shared)
+    written === nothing || written.embedded || return nothing
+    order = written === nothing ? nothing :
+        Int[something(findfirst(==(port.name), names)) for port in written.plan.have]
+    placed(kernel; single::Bool = false) = _plate_arm_in_place(inner, index, side,
+        kernel, dependencies, root_positions, atomic, callvalues; single, decided, order)
     spec === nothing &&
         return placed(_plate_branch_arm_kernel(inner, index, side, native, names; shared))
     parts = _kernel_branch_parts(inner.recipes[index].source)
@@ -3773,12 +3786,10 @@ Base.@nospecializeinfer function _plate_arm_alone(
         kernel === nothing || return kernel
     end
     _plate_arm_has_shared_work(_plate_arm_shared_plan(spec, shared), shared) && return nothing
-    # The closure runs every statement of the arm. The cells as written can
-    # run the arm's selected plan instead (`_plate_lane_branch_slots!`), which
-    # leaves out a statement whose value the arm does not use; the cells as
-    # written then serve the arm, which call whatever the plate as written
-    # calls.
-    _plate_arm_has_unused_statement(spec) && return nothing
+    # The closure runs every statement of the arm. Where the cell as written
+    # embeds the arm's plan instead, it leaves out a statement whose value the
+    # arm does not use; the cells as written then serve the arm.
+    written !== nothing && _plate_arm_has_unused_statement(spec) && return nothing
     placed(_plate_branch_arm_kernel(inner, index, side, native, names; shared, closure = true))
 end
 
@@ -3800,8 +3811,10 @@ _plate_arm_has_unused_statement(spec) =
 # fewer cells than the branch does.
 #
 # A batched plate argument is read where a recipe takes it as an input. The
-# cell as written reads the arm's arguments once and in the order of the
-# branch's own arguments, when it calls the arm. So the first recipe an arm
+# cell as written reads the arm's arguments once, as the arm starts: in the
+# order of the branch's own arguments when it calls the arm, or in `order`,
+# positions among the branch recipe's inputs, where it embeds the arm's
+# statements (`_plate_arm_alone`). So the first recipe an arm
 # brings must take exactly those arguments in that order, and no later one may
 # take any: an arm whose statement names its operands in another order, or
 # whose later statements take one again, would read a caller's arrays in
@@ -3809,7 +3822,7 @@ _plate_arm_has_unused_statement(spec) =
 Base.@nospecializeinfer function _plate_arm_in_place(
         inner::Plan, index::Int, side::Symbol, @nospecialize(kernel), dependencies,
         root_positions, @nospecialize(atomic), @nospecialize(callvalues);
-        single::Bool = false, decided = Recipe[])
+        single::Bool = false, decided = Recipe[], order = nothing)
     kernel === nothing && return nothing
     batched(graph, values, positions, v) = Set{ValueId}(
         root for root in get(values, canon_id(graph, v.id), Set{ValueId}())
@@ -3830,7 +3843,8 @@ Base.@nospecializeinfer function _plate_arm_in_place(
         if (position = get(taken, canon_id(graph, v.id), nothing);
             position !== nothing && !_plate_shared_argument(position, atomic, callvalues))]
     r = inner.recipes[index]
-    order = (typeof(getfield(r.op, :f))::DataType).parameters[side === :then ? 2 : 3]
+    order = something(order,
+        (typeof(getfield(r.op, :f))::DataType).parameters[side === :then ? 2 : 3])
     called = reads(inner.graph, root_positions, Value[r.inputs[i] for i in order])
     reads(g, positions, first(brought).inputs) == called || return nothing
     any(q -> !isempty(reads(g, positions, q.inputs)), Iterators.drop(brought, 1)) &&
@@ -4116,8 +4130,7 @@ Base.@nospecializeinfer function _plate_lane_arm_slots!(
             callvalues, dependencies, root_positions)
         branch = _plate_branch_source_graphs(r, names, shared)
         _plate_branch_has_graph(branch) || continue
-        length(unique(names)) == length(names) ||
-            continue
+        _plate_lane_branch_names_fit(names) || continue
         slots = _plate_lane_branch_slots!(runtime_ops, runtime_recipes,
                                          branch, Set(names), shared)
         arms[index] = (; branch, names, slots)
@@ -4140,6 +4153,37 @@ function _plate_arm_has_shared_work(armplan::Plan, shared::Set{Symbol})
     found
 end
 
+# Whether the cell as written inlines the arms of a branch whose source names
+# are `names`: each name must be one of the branch's arguments
+# (`_native_plate_lane_branch_expr` looks the arms' inputs up by name).
+_plate_lane_branch_names_fit(names) = allunique(names)
+
+# How the cell as written lowers an arm with its own graph `spec`, among a
+# branch's source `names` with `shared` ones: `nothing` where the arm does not
+# fit the cell, which then calls the arm's closure; otherwise the arm's plan
+# and whether its statements are embedded (`embedded`), reading the arm's
+# arguments once at its start in the order of the plan's inputs, or its
+# recipes spliced, each reading an argument where it takes it and the work
+# over shared values alone run at the first cell that takes the arm.
+function _plate_lane_arm_form(spec, names, shared)
+    armplan = _plate_arm_shared_plan(spec, shared)
+    fits = all(port -> port.name in names, armplan.have) &&
+        !any(port -> canon_id(armplan.graph, port.id) ==
+                     canon_id(armplan.graph, only(armplan.want).id),
+             armplan.have) &&
+        all(q -> !q.effectful && length(q.outputs) == 1 &&
+                 !(q.op isa Union{_AuthoredPlateOp,_AuthoredScanOp}) &&
+                 _embedded_kernel(q.op) === nothing, armplan.recipes)
+    fits || return nothing
+    # A residual arm can still contain a composition with a producer
+    # outside the cell, even when binding has already cached all its
+    # shared work. Keep its ordinary checked body visible to the stable
+    # rewrites. Embedding this body also retains local declarations;
+    # the first-use factoring does not emit those contracts.
+    embedded = _authored_cell_contract(armplan) || !_plate_arm_has_shared_work(armplan, shared)
+    (; plan = armplan, embedded)
+end
+
 Base.@nospecializeinfer function _plate_lane_branch_slots!(
         runtime_ops, runtime_recipes, @nospecialize(branch), names, shared)
     side(@nospecialize(arm), @nospecialize(spec)) = if arm isa _KernelBranch
@@ -4147,22 +4191,11 @@ Base.@nospecializeinfer function _plate_lane_branch_slots!(
     elseif spec === nothing
         nothing
     else
-        armplan = _plate_arm_shared_plan(spec, shared)
-        fits = all(port -> port.name in names, armplan.have) &&
-            !any(port -> canon_id(armplan.graph, port.id) ==
-                         canon_id(armplan.graph, only(armplan.want).id),
-                 armplan.have) &&
-            all(q -> !q.effectful && length(q.outputs) == 1 &&
-                     !(q.op isa Union{_AuthoredPlateOp,_AuthoredScanOp}) &&
-                     _embedded_kernel(q.op) === nothing, armplan.recipes)
-        fits || return nothing
+        form = _plate_lane_arm_form(spec, names, shared)
+        form === nothing && return nothing
+        armplan = form.plan
         offset = length(runtime_ops)
-        # A residual arm can still contain a composition with a producer
-        # outside the cell, even when binding has already cached all its
-        # shared work. Keep its ordinary checked body visible to the stable
-        # rewrites. Embedding this body also retains local declarations;
-        # the first-use factoring below does not emit those contracts.
-        if _authored_cell_contract(armplan) || !_plate_arm_has_shared_work(armplan, shared)
+        if form.embedded
             ast, _, _, recipes = _lower_with_ops(armplan; inline_embedded = false,
                                                 declare = true)
             append!(runtime_ops, Any[q.op for q in recipes])
