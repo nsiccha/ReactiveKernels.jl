@@ -103,6 +103,27 @@ function _cpp_rule_stage(rule::ScalarDerivativeRule{Name,N,Inputs,Primal,Cuts},
     (stage, back, rule.cut_ops[mask], (*,), stage[3])
 end
 
+# Result slot. The calls in one C++ function write their results to one slot per
+# result type, declared at the top of the function (`_cpp_with_rule_slots`), and
+# each call copies its result out of the slot at once. Enzyme hands the slot's
+# address to the rule's reverse pass, so where it differentiates the function in
+# split mode (an augmented forward and a separate reverse, as for a portable
+# export whose caller reads the status) it keeps the slot on the heap until the
+# reverse: one allocation per gradient for each slot. A slot per call cost one
+# allocation per call site.
+_cpp_rule_slot(T) = "rk_rule_result_" * _cpp_type(T)
+
+# A C++ function's body lines, after declarations of the result slots they use.
+function _cpp_with_rule_slots(lines)
+    body = join(lines, "\n")
+    slots = String[]
+    for T in _CPP_RULE_SCALAR
+        slot = _cpp_rule_slot(T)
+        occursin(Regex("\\b" * slot * "\\b"), body) && push!(slots, "$(_cpp_type(T)) $slot{};")
+    end
+    [slots; lines]
+end
+
 function _cpp_derivative_rule_call(ctx, rule, args)
     Name, Inputs = _cpp_rule_name(rule), rule_inputs(rule)
     N = length(Inputs)
@@ -134,8 +155,7 @@ function _cpp_derivative_rule_call(ctx, rule, args)
             push!(call, kind === :float ? "&$n" : n)
         end
     end
-    out = _cpp_name!(child, :rule_result)
-    _cpp_line!(child, "$(_cpp_type(T)) $out{};")
+    out = _cpp_rule_slot(T)
     _cpp_line!(child, "$fname($(join([call; "&$out"], ", ")));")
     _cpp_line!(child, "return $out;")
     _CppValue(_cpp_wrap(ctx, child.lines, T; owned = false), T)
@@ -194,7 +214,7 @@ function _cpp_rule_functions!(ctx, rule, types)
         child
     end
     function definition(signature_line, lines, error_return)
-        body = join("  " .* lines, "\n")
+        body = join("  " .* _cpp_with_rule_slots(lines), "\n")
         body = replace(body, "__RK_CPP_ERROR_RETURN__" => error_return)
         signature_line * " {\n" * body * "\n}\n"
     end

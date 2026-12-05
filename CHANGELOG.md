@@ -16,6 +16,20 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.541
+
+`cpp_source` derivative-rule calls in one generated C++ function write their
+results to one slot per result type (`rk_rule_result_double`,
+`rk_rule_result_float`), declared at the top of the function, instead of a
+local per call. Static Enzyme hands the slot to the rule's reverse pass, so
+where it differentiates the function in split mode (a portable export whose
+caller reads the status) it keeps the slot on the heap until the reverse: one
+`malloc` per gradient for the function, where it was one per call site. On
+EpiNow2's count-normaliser density, with 28 rule calls in its split-mode
+export, a gradient makes 25 fewer `malloc` calls, now fewer than without the
+registrations, and takes 1 to 5% less time; values and gradients are
+bit-identical. The generated functions' C ABI is unchanged.
+
 ## 0.1.540
 
 Repairs of behaviour that regressed with 0.1.442, 0.1.443 and 0.1.448.
