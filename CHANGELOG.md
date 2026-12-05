@@ -46,10 +46,10 @@ are recorded in the git history only.
   data, such as `args` holding `(rates = rates, order = [2, 1])` or a closure
   capturing such a table, raises `EnzymeRuntimeActivityError` (static
   activity: a `Vector{Int}` reloaded from a constant slot meets active
-  data). 0.1.525 differentiated the `args`
-  form. Enzyme's `dogfood` line differentiates both, measured at `8d569e33`
-  with its declared libEnzyme build; `rk_ode_rk45_tol` differentiates both
-  with either Enzyme.
+  data; Enzyme snag `registered-enzym-dfd26381`). 0.1.525 differentiated the
+  `args` form. Enzyme's `dogfood` line differentiates both, measured at
+  `8d569e33` with its declared libEnzyme build; `rk_ode_rk45_tol`
+  differentiates both with either Enzyme.
 
 `jax_source` modules trace a scalar index into an empty axis in code the
 module may never run: the body of a loop whose number of steps is data (a
