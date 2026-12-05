@@ -804,6 +804,44 @@ _log_sigmoid(u) = -log1p(exp(-big(u)))
     @test _code(unread) == _code(prepare(stable_inline_unread; simplify = false))
 end
 
+# The written logistic `1 / (1 + exp(w))` is the logistic of `-w` for any `w`:
+# `exp(-u)` written inline, its negation on a line of its own, an exponent that
+# is no negation, and a definition whose exponent is computed inline.
+@kernel stable_sigmoid_named(u::Float64) = begin
+    v = -u
+    p = 1 / (1 + exp(v))
+    out = log(p) + log1p(-p)
+    return out
+end
+@kernel stable_sigmoid_exponent(u::Float64) = begin
+    p = 1 / (1 + exp(2.0 * u))
+    out = log(p) + log1p(-p)
+    return out
+end
+@kernel stable_sigmoid_inline_exponent(a::Float64, b::Float64, x::Float64) = begin
+    p = 1 / (1 + exp(-(a + b * x)))
+    q = log(p)
+    r = log1p(-p)
+    out = q + 2.0 * r
+    return out
+end
+
+@testset "the written logistic reads any exponent" begin
+    named = prepare(stable_sigmoid_named)
+    exponent = prepare(stable_sigmoid_exponent)
+    inline = prepare(stable_sigmoid_inline_exponent)
+    for u in (-800.0, -40.0, 0.0, 3.0, 40.0, 800.0)
+        @test _close(named(u), _log_sigmoid(u) + _log_sigmoid(-u))
+        @test _close(_reverse(named, u)[1], 1 - 2 / (1 + exp(-big(u))))
+        @test _close(exponent(u), _log_sigmoid(-2u) + _log_sigmoid(2u))
+        eta = big(u) + big(0.5)
+        @test _close(inline(u, 0.5, 1.0), _log_sigmoid(eta) + 2 * _log_sigmoid(-eta))
+    end
+    # Under `simplify = false` the literal composition is -Inf at the edges.
+    @test prepare(stable_sigmoid_named; simplify = false)(800.0) == -Inf
+    @test prepare(stable_sigmoid_exponent; simplify = false)(-800.0) == -Inf
+end
+
 # The probability's operand as a likelihood's location gives it: a plate
 # output, which the program assigns twice (its buffer, then its narrowed
 # array), and an inline linear predictor.

@@ -824,7 +824,8 @@ function _rw_unary(a, ctx, env, outer, pred)
     (inner, x)
 end
 
-# `c1 / (c2 + f(-u))` with literal ones and `f` an exponential, as `(f, c1, c2, u)`.
+# `c1 / (c2 + f(w))` with literal ones and `f` an exponential, as `(f, c1, c2, u)`
+# with `u = -w`.
 function _rw_sigmoid(a, ctx, env, outer)
     inner, def = _rw_operand(a, ctx, env)
     inner === nothing && return nothing
@@ -839,12 +840,17 @@ function _rw_sigmoid(a, ctx, env, outer)
     ev = _rw_view(e, ctx, env)
     ev !== nothing && _rw_is_exp(ev.f) && length(ev.args) == 1 && !ev.broadcast ||
         return nothing
-    neg = _rw_view(only(ev.args), ctx, env)
-    neg !== nothing && neg.f === (-) && length(neg.args) == 1 && !neg.broadcast ||
-        return nothing
-    u = only(neg.args)
-    _rw_movable(u, def, ctx, env) || return nothing
-    (ev.f, inner.args[1], c2, u)
+    # `exp(-u)`, inline or through a name's definition (`v = -u; exp(v)`), reads `u`.
+    w = only(ev.args)
+    neg, named = _rw_operand(w, ctx, env)
+    if neg !== nothing && neg.f === (-) && length(neg.args) == 1 && !neg.broadcast
+        u = only(neg.args)
+        _rw_movable(u, def || named, ctx, env) && return (ev.f, inner.args[1], c2, u)
+    end
+    # Any other operand: `c1 / (c2 + exp(w))` is the logistic of `u = -w`,
+    # negated where the site computes it, which is exact.
+    _rw_movable(w, def, ctx, env) || return nothing
+    (ev.f, inner.args[1], c2, Expr(:call, GlobalRef(Base, :-), w))
 end
 
 # --- the rules -----------------------------------------------------------------
@@ -1564,13 +1570,14 @@ end
 # site that reads `p` (`log(p)`, `1 - p`) needs the operand's value, which no
 # name holds, so the definition is spelled as the author could have spelled it:
 #
-#     v1 = b * x
-#     v2 = a + v1
-#     p = logistic(v2)
+#     v1 = a + b * x
+#     p = logistic(v1)
 #
-# Every nested call of the definition is named, in evaluation order, so
-# nothing is computed twice, moved or left out, and no property of the
-# functions called is needed. A definition no rewrite read through gets its
+# The operand is named as one value, and so is every argument Julia evaluates
+# before it, in that order; what is evaluated after it stays where it is. So
+# nothing is computed twice, moved or left out, no property of the functions
+# called is needed, and the rest of the definition keeps the form the rules
+# read (`1 / (1 + exp(v1))`). A definition no rewrite read through gets its
 # authored statement back (`_rw_restore_named!`).
 struct _RwNamed
     statements::Vector{Any}
@@ -1588,8 +1595,9 @@ function _rw_name_operands(st, ctx::_RwContext, env)
     group = _RwNamed(Any[], Symbol[], st)
     call = _rw_name_bindings!(group, rhs, ctx, env)
     call === nothing && return (st,)
-    args = Any[_rw_name_value!(group, a, ctx) for a in call.args[2:end]]
-    push!(group.statements, Expr(:(=), st.args[1], Expr(:call, call.args[1], args...)))
+    lifted = _rw_lift_operands!(group, call, ctx)
+    lifted === nothing && return (st,)
+    push!(group.statements, Expr(:(=), st.args[1], lifted))
     isempty(group.names) && return (st,)
     push!(ctx.named, group)
     group.statements
@@ -1636,15 +1644,33 @@ _rw_plain_call(ex) = ex isa Expr && ex.head === :call && !isempty(ex.args) &&
      _rw_resolve(ex.args[1], @__MODULE__) !== nothing) &&
     !any(a -> a isa Expr && a.head in (:parameters, :kw, :...), ex.args)
 
-# `ex` as an operand: a literal or name as it is, a call through the names of
-# its own operands, anything else as one value.
-function _rw_name_value!(group::_RwNamed, ex, ctx::_RwContext)
-    ex isa Expr || return ex
-    f = _rw_plain_call(ex) ? _rw_resolve(ex.args[1], @__MODULE__) : nothing
-    _rw_plain_call(ex) && !_rw_is_broadcasted(f) && !_rw_wrapper(f) ||
-        return _rw_name!(group, ex, ctx)
-    args = Any[_rw_name_value!(group, a, ctx) for a in ex.args[2:end]]
-    _rw_name!(group, Expr(:call, ex.args[1], args...), ctx)
+# `ex` with the operand of each undotted exponential or logistic it holds named
+# as one value, and every argument evaluated before such an operand named as
+# one value too, lifted first; `nothing` when one is inside something other
+# than a plain call (a branch, a block), which is left as written.
+function _rw_lift_operands!(group::_RwNamed, ex, ctx::_RwContext)
+    _rw_hides_operand(ex, ctx) || return ex
+    _rw_plain_call(ex) || return nothing
+    args = ex.args[2:end]
+    if length(args) == 1 && _rw_exp_or_logistic(_rw_resolve(ex.args[1], @__MODULE__))
+        return Expr(:call, ex.args[1], _rw_name!(group, only(args), ctx))
+    end
+    at = findlast(a -> _rw_hides_operand(a, ctx), args)
+    lifted = Any[]
+    for (k, a) in enumerate(args)
+        if k < at && a isa Expr
+            inner = _rw_lift_operands!(group, a, ctx)
+            inner === nothing && return nothing
+            push!(lifted, _rw_name!(group, inner, ctx))
+        elseif k == at
+            inner = _rw_lift_operands!(group, a, ctx)
+            inner === nothing && return nothing
+            push!(lifted, inner)
+        else
+            push!(lifted, a)
+        end
+    end
+    Expr(:call, ex.args[1], lifted...)
 end
 
 # A new name holding `value`, numbered in the walk's order (as `_rw_fresh`).

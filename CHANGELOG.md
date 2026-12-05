@@ -23,8 +23,11 @@ A probability defined with its predictor written inline,
 or a kernel, now gives the exact value where it gave `NaN` or `-Inf`: from a
 predictor of about 37, `1 - p` rounds to zero. The same definition with the
 predictor on a line of its own (`eta = a + b * x; p = logistic(eta)`) was
-already exact, and the inline spelling now gets the same stable forms. Values
-that were finite are unchanged.
+already exact, and the inline spelling now gets the same stable forms. The
+written logistic `1 / (1 + exp(w))`, read by `log` and `log1p(-p)`, takes its
+stable form for any exponent `w`, not only an inline `exp(-u)`:
+`v = -u; p = 1 / (1 + exp(v))` and `1 / (1 + exp(2u))` were `-Inf` from about
+`|u| = 750`. Values that were finite are unchanged.
 
 `softmax(x; dims=1)` of a dense `Float64` or `Float32` matrix takes one
 exponential pass over the whole output at every row count. Only 4-row
