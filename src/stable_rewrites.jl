@@ -348,6 +348,7 @@ struct _RwContext
     loops::Vector{_RwLoop}      # the plate loops around the site; a barrier for any other
     parts::Bool                 # a kernel's parameter part may be computed once (native)
     vectorize_cells::Bool       # native preparation, after stable cell rewrites
+    named::Vector{Any}          # definitions whose operands were given names (`_RwNamed`)
 end
 
 # A loop or branch the walk is inside, where nothing can be computed once
@@ -823,7 +824,8 @@ function _rw_unary(a, ctx, env, outer, pred)
     (inner, x)
 end
 
-# `c1 / (c2 + f(-u))` with literal ones and `f` an exponential, as `(f, c1, c2, u)`.
+# `c1 / (c2 + f(w))` with literal ones and `f` an exponential, as `(f, c1, c2, u)`
+# with `u = -w`.
 function _rw_sigmoid(a, ctx, env, outer)
     inner, def = _rw_operand(a, ctx, env)
     inner === nothing && return nothing
@@ -838,12 +840,17 @@ function _rw_sigmoid(a, ctx, env, outer)
     ev = _rw_view(e, ctx, env)
     ev !== nothing && _rw_is_exp(ev.f) && length(ev.args) == 1 && !ev.broadcast ||
         return nothing
-    neg = _rw_view(only(ev.args), ctx, env)
-    neg !== nothing && neg.f === (-) && length(neg.args) == 1 && !neg.broadcast ||
-        return nothing
-    u = only(neg.args)
-    _rw_movable(u, def, ctx, env) || return nothing
-    (ev.f, inner.args[1], c2, u)
+    # `exp(-u)`, inline or through a name's definition (`v = -u; exp(v)`), reads `u`.
+    w = only(ev.args)
+    neg, named = _rw_operand(w, ctx, env)
+    if neg !== nothing && neg.f === (-) && length(neg.args) == 1 && !neg.broadcast
+        u = only(neg.args)
+        _rw_movable(u, def || named, ctx, env) && return (ev.f, inner.args[1], c2, u)
+    end
+    # Any other operand: `c1 / (c2 + exp(w))` is the logistic of `u = -w`,
+    # negated where the site computes it, which is exact.
+    _rw_movable(w, def, ctx, env) || return nothing
+    (ev.f, inner.args[1], c2, Expr(:call, GlobalRef(Base, :-), w))
 end
 
 # --- the rules -----------------------------------------------------------------
@@ -1039,7 +1046,7 @@ function _rw_div_conditional(outer::_RwView, ctx, env)
     name = Symbol("#stable_numerator#", ctx.reads[] += 1)
     localctx = _RwContext(ctx.recipes, ctx.counts, ctx.params, ctx.reads,
                           ctx.hoisted, _RwLoop[_rw_barrier()], ctx.parts,
-                          ctx.vectorize_cells)
+                          ctx.vectorize_cells, ctx.named)
     rewritten = Any[_rw_rule_div(_RwView(/, Any[name, arm], false), localctx, env)
                     for arm in arms]
     all(isnothing, rewritten) && return nothing
@@ -1190,9 +1197,11 @@ function _rw_plate_expr(ex, plate, ctx, env)
     rewritten = Any[_rw_expr(body,
                              _RwContext(ctx.recipes, _rw_cell_counts(body, ctx.counts),
                                         ctx.params, ctx.reads, ctx.hoisted, ctx.loops,
-                                        ctx.parts, ctx.vectorize_cells),
+                                        ctx.parts, ctx.vectorize_cells, ctx.named),
                              copy(inner)) for body in plate.bodies]
     pop!(ctx.loops)
+    # Before the cell's vector forms are chosen: they read its final statements.
+    foreach(body -> _rw_restore_named!(body, ctx), rewritten)
     if ctx.vectorize_cells && plate.simd
         map!(_vectorize_cell, rewritten, rewritten)
     end
@@ -1546,11 +1555,162 @@ function _rw_block(ex::Expr, ctx::_RwContext, env::Dict{Symbol,Any})
         # assignment of such a name (a branch's condition, a loop's later pass).
         _rw_drop_stale!(env, ctx, st)
         new = _rw_expr(st, ctx, env)
-        push!(out.args, new)
-        a = _rw_assignment(new)
-        a === nothing || _symbol_get(ctx.counts, a[1], 0) == 1 && (env[a[1]] = a[2])
+        for part in _rw_name_operands(new, ctx, env)
+            push!(out.args, part)
+            a = _rw_assignment(part)
+            a === nothing || _symbol_get(ctx.counts, a[1], 0) == 1 && (env[a[1]] = a[2])
+        end
     end
     out
+end
+
+# --- naming a definition's operands -------------------------------------------
+
+# A definition `p = logistic(a + b * x)` whose operand is computed inline. A
+# site that reads `p` (`log(p)`, `1 - p`) needs the operand's value, which no
+# name holds, so the definition is spelled as the author could have spelled it:
+#
+#     v1 = a + b * x
+#     p = logistic(v1)
+#
+# The operand is named as one value, and so is every argument Julia evaluates
+# before it, in that order; what is evaluated after it stays where it is. So
+# nothing is computed twice, moved or left out, no property of the functions
+# called is needed, and the rest of the definition keeps the form the rules
+# read (`1 / (1 + exp(v1))`). A definition no rewrite read through gets its
+# authored statement back (`_rw_restore_named!`).
+struct _RwNamed
+    statements::Vector{Any}
+    names::Vector{Symbol}
+    authored::Any
+end
+
+# The statements `st` becomes: itself, or its operands' definitions and `st`
+# over their names.
+function _rw_name_operands(st, ctx::_RwContext, env)
+    st isa Expr && st.head === :(=) && st.args[1] isa Symbol &&
+        _symbol_get(ctx.counts, st.args[1], 0) == 1 || return (st,)
+    rhs = st.args[2]
+    rhs isa Expr && rhs.head in (:call, :let) && _rw_hides_operand(rhs, ctx) || return (st,)
+    group = _RwNamed(Any[], Symbol[], st)
+    call = _rw_name_bindings!(group, rhs, ctx, env)
+    call === nothing && return (st,)
+    lifted = _rw_lift_operands!(group, call, ctx)
+    lifted === nothing && return (st,)
+    push!(group.statements, Expr(:(=), st.args[1], lifted))
+    isempty(group.names) && return (st,)
+    push!(ctx.named, group)
+    group.statements
+end
+
+# Whether `ex` holds an undotted call of one of the rules' inner functions over
+# an operand that is neither a literal nor a name.
+function _rw_hides_operand(ex, ctx::_RwContext)
+    ex isa Expr || return false
+    (ex.head in _RW_OPAQUE || ex.head in _RW_CLOSURES) && return false
+    if ex.head === :call && length(ex.args) == 2
+        _rw_exp_or_logistic(_rw_resolve(ex.args[1], @__MODULE__)) &&
+            !(ex.args[2] isa Union{Number,Symbol}) && return true
+    end
+    ex.head in (:call, :let, :block, :(=)) && any(a -> _rw_hides_operand(a, ctx), ex.args)
+end
+
+# The call an inlined source `let <param> = <arg>, … ; <call> end` makes, its
+# parameters replaced by what they are bound to: a literal, a name the site can
+# read, or a new name of the group. `nothing` when the body is no single call.
+function _rw_name_bindings!(group::_RwNamed, rhs::Expr, ctx::_RwContext, env)
+    rhs.head === :call && return _rw_plain_call(rhs) ? rhs : nothing
+    length(rhs.args) == 2 || return nothing
+    bindings, body = rhs.args
+    pairs = Any[b for b in (bindings isa Expr && bindings.head === :block ? bindings.args : Any[bindings])
+                if !(b isa LineNumberNode)]
+    all(b -> b isa Expr && b.head === :(=) && length(b.args) == 2 && b.args[1] isa Symbol, pairs) ||
+        return nothing
+    statements = body isa Expr && body.head === :block ?
+        Any[s for s in body.args if !(s isa LineNumberNode)] : Any[body]
+    length(statements) == 1 && _rw_plain_call(only(statements)) || return nothing
+    subst = Dict{Symbol,Any}()
+    for b in pairs
+        value = _rw_substitute(b.args[2], subst)
+        subst[b.args[1]] = value isa Number || (value isa Symbol && _rw_available(value, ctx, env)) ?
+            value : _rw_name!(group, value, ctx)
+    end
+    _rw_substitute(only(statements), subst)
+end
+
+# A call over positional arguments whose callee is a reference.
+_rw_plain_call(ex) = ex isa Expr && ex.head === :call && !isempty(ex.args) &&
+    (ex.args[1] isa Union{Symbol,GlobalRef,Function} || _callable_slot(ex.args[1]) !== nothing ||
+     _rw_resolve(ex.args[1], @__MODULE__) !== nothing) &&
+    !any(a -> a isa Expr && a.head in (:parameters, :kw, :...), ex.args)
+
+# `ex` with the operand of each undotted exponential or logistic it holds named
+# as one value, and every argument evaluated before such an operand named as
+# one value too, lifted first; `nothing` when one is inside something other
+# than a plain call (a branch, a block), which is left as written.
+function _rw_lift_operands!(group::_RwNamed, ex, ctx::_RwContext)
+    _rw_hides_operand(ex, ctx) || return ex
+    _rw_plain_call(ex) || return nothing
+    args = ex.args[2:end]
+    if length(args) == 1 && _rw_exp_or_logistic(_rw_resolve(ex.args[1], @__MODULE__))
+        return Expr(:call, ex.args[1], _rw_name!(group, only(args), ctx))
+    end
+    at = findlast(a -> _rw_hides_operand(a, ctx), args)
+    lifted = Any[]
+    for (k, a) in enumerate(args)
+        if k < at && a isa Expr
+            inner = _rw_lift_operands!(group, a, ctx)
+            inner === nothing && return nothing
+            push!(lifted, _rw_name!(group, inner, ctx))
+        elseif k == at
+            inner = _rw_lift_operands!(group, a, ctx)
+            inner === nothing && return nothing
+            push!(lifted, inner)
+        else
+            push!(lifted, a)
+        end
+    end
+    Expr(:call, ex.args[1], lifted...)
+end
+
+# A new name holding `value`, numbered in the walk's order (as `_rw_fresh`).
+function _rw_name!(group::_RwNamed, value, ctx::_RwContext)
+    name = Symbol("#stable_operand#", length(ctx.named) + 1, "#", length(group.names) + 1)
+    push!(group.names, name)
+    push!(group.statements, Expr(:(=), name, value))
+    ctx.counts[name] = 1
+    name
+end
+
+# Gives each definition whose named operands nothing else reads its authored
+# statement back, in `body`, the part of the program that can read them.
+function _rw_restore_named!(body, ctx::_RwContext)
+    isempty(ctx.named) && return body
+    reads = _rw_reads!(Dict{Symbol,Int}(), body)
+    authored = IdDict{Any,_RwNamed}()
+    for group in ctx.named
+        own = Dict{Symbol,Int}()
+        foreach(st -> _rw_reads!(own, st), group.statements)
+        all(name -> _symbol_get(reads, name, 0) == _symbol_get(own, name, 0), group.names) &&
+            (authored[first(group.statements)] = group)
+    end
+    isempty(authored) || _rw_restore_blocks!(body, authored)
+    body
+end
+function _rw_restore_blocks!(ex, authored)
+    ex isa Expr || return
+    (ex.head in _RW_OPAQUE || ex.head in _RW_CLOSURES) && return
+    if ex.head === :block
+        args = Any[]
+        k = 1
+        while k <= length(ex.args)
+            group = get(authored, ex.args[k], nothing)
+            push!(args, group === nothing ? ex.args[k] : group.authored)
+            k += group === nothing ? 1 : length(group.statements)
+        end
+        length(args) < length(ex.args) && (ex.args = args)
+    end
+    foreach(a -> _rw_restore_blocks!(a, authored), ex.args)
 end
 
 # --- removing what nothing reads ---------------------------------------------------
@@ -1692,10 +1852,14 @@ function _stable_rewrites(ast::Expr, recipes::Tuple,
                arg isa Expr && arg.head === :(::) && arg.args[1] isa Symbol ? arg.args[1] : nothing
         name === nothing || _symbol_get(counts, name, 0) == 0 && push!(params, name)
     end
-    ctx = _RwContext(recipes, counts, params, Ref(0), hoisted, _RwLoop[], parts, vectorize_cells)
+    ctx = _RwContext(recipes, counts, params, Ref(0), hoisted, _RwLoop[], parts, vectorize_cells,
+                     Any[])
     body = _rw_expr(ast.args[2], ctx, copy(definitions))
     body isa Expr && body.head === :block || return ast
+    _rw_restore_named!(body, ctx)
     body == ast.args[2] && return ast
+    # A cell counts its own names (`_rw_cell_counts`).
+    foreach(group -> foreach(name -> counts[name] = 1, group.names), ctx.named)
     while _rw_drop_dead!(body, ctx, _rw_reads!(Dict{Symbol,Int}(), body))
     end
     Expr(ast.head, ast.args[1], body)

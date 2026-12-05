@@ -716,6 +716,132 @@ end
     @test _complement_gradient(k, eta, y, kappa) ≈ _complement_gradient(literal, eta, y, kappa) rtol = 1e-12
 end
 
+# A scalar definition whose operand is computed inline: the pass names the
+# operand, whatever computes it, so the site reads through the definition as it
+# does when the author named it (weekly review of 5 December, finding NA2: a
+# Bernoulli cell over `p = logistic(a + b * x)` was NaN from a predictor of 37).
+@kernel stable_inline_predictor(a::Float64, b::Float64, x::Float64, y::Float64) = begin
+    p = logistic(a + b * x)
+    out = y * log(p) + (1 - y) * log(1 - p)
+    return out
+end
+@kernel stable_inline_standardized(x::Float64, m::Float64, s::Float64) = begin
+    p = logistic((x - m) / s)
+    out = log(p)
+    return out
+end
+@kernel stable_inline_muladd(a::Float64, x::Float64, b::Float64) = begin
+    s = 1 + exp(muladd(a, x, b))
+    out = log(s)
+    return out
+end
+@kernel stable_inline_cell(y::Vector{Float64}, x::Vector{Float64}, a::Float64, b::Float64) = begin
+    lp = plate(y, x) do yi, xi
+        p = logistic(a + b * xi)
+        yi * log(p) + (1 - yi) * log(1 - p)
+    end
+    total::Float64 = sum(lp)
+    return total
+end
+# An operand nothing reads through: the statement stays as authored.
+@kernel stable_inline_unread(a::Float64, b::Float64, x::Float64) = begin
+    p = logistic(a + b * x)
+    out = p * x
+    return out
+end
+const OPERAND_CALLS = Ref(0)
+counted_operand(x) = (OPERAND_CALLS[] += 1; 2x)
+first_operand(x) = x < 0 ? throw(DomainError(x, "first")) : x
+second_operand(x) = x < 0 ? throw(DomainError(x, "second")) : x
+@kernel stable_inline_counted(x::Float64) = begin
+    p = logistic(counted_operand(x))
+    out = log(p) + log(1 - p)
+    return out
+end
+@kernel stable_inline_order(x::Float64) = begin
+    p = logistic(first_operand(x) + second_operand(x))
+    out = log(p)
+    return out
+end
+
+_log_sigmoid(u) = -log1p(exp(-big(u)))
+
+@testset "a definition's inline operand is read as a named one" begin
+    k = prepare(stable_inline_predictor)
+    for (a, y) in Iterators.product((-800.0, -40.0, 0.3, 37.0, 40.0, 700.0), (0.0, 1.0))
+        eta = big(a) + big(0.5)
+        @test _close(k(a, 0.5, 1.0, y), y == 1 ? _log_sigmoid(eta) : _log_sigmoid(-eta))
+        # d/da of the Bernoulli log density: y - logistic(eta).
+        slope = y == 1 ? 1 / (1 + exp(eta)) : -1 / (1 + exp(-eta))
+        @test _close(_reverse(k, a, 0.5, 1.0, y)[1], slope; atol = 1e-15)
+    end
+    # The reported hole, kept under `simplify = false`: `log(1 - p)` is -Inf at
+    # p = 1, times zero for the other outcome.
+    literal = prepare(stable_inline_predictor; simplify = false)
+    @test literal(40.0, 0.5, 1.0, 0.0) == -Inf
+    @test isnan(literal(40.0, 0.5, 1.0, 1.0))
+
+    @test _close(prepare(stable_inline_standardized)(-90.0, 10.0, 0.125), _log_sigmoid(-800))
+    @test _close(prepare(stable_inline_muladd)(2.0, 400.0, 1.0), log1p(exp(big(801.0))))
+
+    cell = prepare(stable_inline_cell)
+    y, x = [0.0, 1.0, 1.0, 0.0, 1.0], [0.1, -0.3, 1.2, 0.7, 0.0]
+    for a in (-700.0, 0.3, 40.0, 700.0)
+        exact = sum(yi == 1 ? _log_sigmoid(big(a) + big(0.5) * xi) : _log_sigmoid(-(big(a) + big(0.5) * xi))
+                    for (yi, xi) in zip(y, x))
+        @test _close(cell(y, x, a, 0.5), exact)
+    end
+
+    # The operand is computed once, where the definition computed it, and its
+    # parts in their authored order.
+    OPERAND_CALLS[] = 0
+    @test _close(prepare(stable_inline_counted)(20.0), _log_sigmoid(40) + _log_sigmoid(-40))
+    @test OPERAND_CALLS[] == 1
+    @test_throws DomainError(-1.0, "first") prepare(stable_inline_order)(-1.0)
+
+    # A definition no rewrite reads through keeps its authored statement.
+    unread = prepare(stable_inline_unread)
+    @test _code(unread) == _code(prepare(stable_inline_unread; simplify = false))
+end
+
+# The written logistic `1 / (1 + exp(w))` is the logistic of `-w` for any `w`:
+# `exp(-u)` written inline, its negation on a line of its own, an exponent that
+# is no negation, and a definition whose exponent is computed inline.
+@kernel stable_sigmoid_named(u::Float64) = begin
+    v = -u
+    p = 1 / (1 + exp(v))
+    out = log(p) + log1p(-p)
+    return out
+end
+@kernel stable_sigmoid_exponent(u::Float64) = begin
+    p = 1 / (1 + exp(2.0 * u))
+    out = log(p) + log1p(-p)
+    return out
+end
+@kernel stable_sigmoid_inline_exponent(a::Float64, b::Float64, x::Float64) = begin
+    p = 1 / (1 + exp(-(a + b * x)))
+    q = log(p)
+    r = log1p(-p)
+    out = q + 2.0 * r
+    return out
+end
+
+@testset "the written logistic reads any exponent" begin
+    named = prepare(stable_sigmoid_named)
+    exponent = prepare(stable_sigmoid_exponent)
+    inline = prepare(stable_sigmoid_inline_exponent)
+    for u in (-800.0, -40.0, 0.0, 3.0, 40.0, 800.0)
+        @test _close(named(u), _log_sigmoid(u) + _log_sigmoid(-u))
+        @test _close(_reverse(named, u)[1], 1 - 2 / (1 + exp(-big(u))))
+        @test _close(exponent(u), _log_sigmoid(-2u) + _log_sigmoid(2u))
+        eta = big(u) + big(0.5)
+        @test _close(inline(u, 0.5, 1.0), _log_sigmoid(eta) + 2 * _log_sigmoid(-eta))
+    end
+    # Under `simplify = false` the literal composition is -Inf at the edges.
+    @test prepare(stable_sigmoid_named; simplify = false)(800.0) == -Inf
+    @test prepare(stable_sigmoid_exponent; simplify = false)(-800.0) == -Inf
+end
+
 # The probability's operand as a likelihood's location gives it: a plate
 # output, which the program assigns twice (its buffer, then its narrowed
 # array), and an inline linear predictor.

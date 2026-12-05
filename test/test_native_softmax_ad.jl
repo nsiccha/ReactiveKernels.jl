@@ -7,7 +7,7 @@ using ReactiveKernels, LogExpFunctions, Enzyme, DifferentiationInterface, Test
 @testset "ordinary reverse through dense column softmax" begin
     backend = AutoEnzyme(; mode=Enzyme.Reverse)
     for T in (Float32, Float64), (rows, cols) in ((1,1), (1,128), (3,7),
-            (4,7), (4,128), (5,7), (10,32), (3,0), (4,0))
+            (2,128), (3,400), (4,7), (4,128), (5,7), (10,32), (600,3), (3,0), (4,0))
         x = reshape(T.(sin.(collect(1:rows*cols))), rows, cols)
         weights = reshape(T.(cos.(collect(1:rows*cols))), rows, cols)
         saved = deepcopy((x, weights))
