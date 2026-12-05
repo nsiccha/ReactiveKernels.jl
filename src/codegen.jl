@@ -4766,7 +4766,8 @@ Base.@nospecializeinfer function _lower_plate_shared_branch_native!(
         @nospecialize(callvalues), raw_arguments, prepared_arguments, marker,
         output_axes, pointwise_lhs, total_lhs; recycled, input_type_hints,
         contract_types = nothing, element_type, into, nonempty::Bool,
-        total_fold = sum, bound = nothing, total_seed = nothing)
+        total_fold = sum, bound = nothing, total_seed = nothing,
+        program::Bool = false, deferred = nothing)
     # The cell's own operations come first; the condition and the empty-domain
     # cells read them there. Every arm stores into one container
     # type and seeds one total: the element type the cell's branch gives.
@@ -4798,7 +4799,8 @@ Base.@nospecializeinfer function _lower_plate_shared_branch_native!(
         inner_kernel, branch, atomic, callargs, callvalues, raw_arguments,
         prepared_arguments, marker, output_axes, pointwise_lhs, total_lhs;
         recycled, input_type_hints, contract_types, element_type,
-        into = into || allocate, nonempty, types, total_fold, bound, total_seed)
+        into = into || allocate, nonempty, types, total_fold, bound, total_seed,
+        program, deferred)
     allocate && push!(body.args, :($pointwise_lhs =
         $(GlobalRef(@__MODULE__, :_plate_finish_output))($marker, $pointwise_lhs)))
     body
@@ -4810,7 +4812,8 @@ Base.@nospecializeinfer function _lower_plate_shared_branch_arms!(
         @nospecialize(callvalues), raw_arguments, prepared_arguments, marker,
         output_axes, pointwise_lhs, total_lhs; recycled, input_type_hints,
         contract_types = nothing, element_type, into, nonempty::Bool, types,
-        total_fold = sum, bound = nothing, total_seed = nothing)
+        total_fold = sum, bound = nothing, total_seed = nothing,
+        program::Bool = false, deferred = nothing)
     held, invariants = bound, Expr(:block)
     if branch.value !== nothing
         held, invariants = _plate_shared_invariants(
@@ -4829,12 +4832,35 @@ Base.@nospecializeinfer function _lower_plate_shared_branch_arms!(
             push!(body.args, Expr(:(=), total_seed, seed))
         end
     end
-    cells(@nospecialize(kernel); kwargs...) = _lower_authored_plate_cells_native!(
-        Expr(:block), runtime_ops, runtime_recipes, kernel, atomic, callargs,
-        callvalues, raw_arguments, prepared_arguments, marker, output_axes,
-        pointwise_lhs, total_lhs; recycled, input_type_hints, contract_types,
-        element_type, into, nonempty = true, total_fold, bound = held, total_seed,
-        kwargs...)
+    # With `program`, each copy of the cells is a plate program of its own
+    # (`_extract_plate_programs`), as the two copies under a type guard are:
+    # the decision and the invariants ahead of it stay in the body. A reader
+    # of plate programs (the generated reverse) then meets the copy the call
+    # runs as it meets any plate's cells. Each copy prepares the arguments its
+    # cells read under names of its own, inside its program: the copies
+    # exclude one another, so one name would read to the extraction as bound
+    # by the copy written first. The body keeps the preparation as written
+    # for the invariants and for a copy that marks no program.
+    function cells(@nospecialize(kernel); kwargs...)
+        prepared, own = prepared_arguments, nothing
+        if program && deferred !== nothing
+            renames = Dict{Symbol,Symbol}(
+                statement.args[1] => gensym(statement.args[1])
+                for statement in deferred
+                if Meta.isexpr(statement, :(=), 2) && statement.args[1] in prepared_arguments)
+            prepared = Any[_substitute_symbols(arg, renames) for arg in prepared_arguments]
+            own = Any[_substitute_symbols(statement, renames) for statement in deferred]
+        end
+        block = _lower_authored_plate_cells_native!(
+            Expr(:block), runtime_ops, runtime_recipes, kernel, atomic, callargs,
+            callvalues, raw_arguments, prepared, marker, output_axes,
+            pointwise_lhs, total_lhs; recycled, input_type_hints, contract_types,
+            element_type, into, nonempty = true, total_fold, bound = held, total_seed,
+            program, deferred = own, kwargs...)
+        # No program of this copy took its preparation: it runs ahead of the copy.
+        own === nothing || isempty(own) || prepend!(block.args, own)
+        block
+    end
     selected = if branch.value === nothing
         operation = Expr(:ref, _CALLABLES_ARG, types.op_offset + branch.index)
         decided = Expr(:if, Expr(:call, :(getfield($operation, :condition)),
@@ -5493,7 +5519,7 @@ Base.@nospecializeinfer function _lower_authored_plate_cells_native!(
             callargs, callvalues, raw_arguments, prepared_arguments, marker,
             output_axes, pointwise_lhs, total_lhs; recycled, input_type_hints,
             contract_types, element_type, into, nonempty, total_fold, bound,
-            total_seed)
+            total_seed, program, deferred)
     end
     plate_eltype = gensym(:plate_eltype)
     index = gensym(:plate_index)
@@ -6769,7 +6795,10 @@ end
 # arguments only the cells read. The plate's setup (its arguments, axes, element
 # type, buffer and total seed) and its result stay in the body, so a plate
 # whose domain is empty, such as a branch arm no row takes, calls no program.
-# A plate lowered another way (a shared branch, say) is marked whole. Once the
+# A plate whose rows a shared branch selects marks each copy of its cells the
+# same way, with the decision around them
+# (`_lower_plate_shared_branch_arms!`). A plate lowered another way is marked
+# whole. Once the
 # whole body is lowered, `_extract_plate_programs` records each marked block
 # as a `_PlateProgram` (a lone program is inlined when compiled): a function over the names the block reads
 # that the body binds, with each literal `__callables__[k]` and
