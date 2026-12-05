@@ -305,6 +305,7 @@ const _MATRIX_CORE_TESTS = (
     "test_cpp_semantics.jl",
     "test_cpp_portable.jl",
     "test_cpp_loop_storage.jl",
+    "test_cpp_result_storage.jl",
     "test_cpp_broadcast.jl",
     "test_cpp_authored_errors.jl",
     "test_cpp_aggregate.jl",
