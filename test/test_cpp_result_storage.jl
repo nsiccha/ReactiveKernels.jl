@@ -228,6 +228,7 @@ end
                 status, _ = GC.@preserve v call(:result_passthrough, VectorInputs(pointer(v), n, 2.0), v)
                 @test status == 0 && v == 1.0:n
             end
+            measured && ccall(peak, Int64, ())
             # A handed-over workspace gives the values native evaluation gives,
             # and the call holds one vector where it held two.
             for (name, (_, held)) in pairs(TRANSFERS), n in (1, 1000, 100_000)
