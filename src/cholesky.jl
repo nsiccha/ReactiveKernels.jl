@@ -36,8 +36,14 @@ end
 
 # Numerical storage adapter shared by the Float64 facade and PPL's
 # element-preserving matrix result. The caller owns F and checks the status.
+# The lower triangle is copied entry by entry: copying through a
+# `LowerTriangular` wrapper of a constant `A` (data or a literal covariance
+# beside a sampled mean) makes native Enzyme reverse refuse the call with
+# `EnzymeRuntimeActivityError`.
 function _copy_cholesky!(F::Matrix, A::AbstractMatrix)
-    copyto!(F, LowerTriangular(A))
+    @inbounds for j in axes(F, 2), i in axes(F, 1)
+        F[i, j] = i >= j ? A[i, j] : zero(eltype(F))
+    end
     cholesky!(Symmetric(F, :L); check=false)
 end
 

@@ -16,6 +16,15 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.526
+
+Native Enzyme reverse differentiates a lower Cholesky factorization of a
+constant matrix again, such as an `MvNormal` with a sampled mean and a
+covariance given as data or as a literal (`Diagonal(ones(k))`). Since 0.1.503,
+which delegated the factorization to `LinearAlgebra.cholesky!`, preparing such
+a gradient with `AutoEnzyme(; mode = Enzyme.Reverse)` failed with
+`EnzymeRuntimeActivityError` in `_copy_cholesky!`; values were unaffected.
+
 ## 0.1.525
 
 `jax_source` modules trace a scalar index into an empty axis in code the

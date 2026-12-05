@@ -1,4 +1,4 @@
-using DifferentiationInterface: AutoEnzyme, gradient
+using DifferentiationInterface: AutoEnzyme, Constant, gradient
 import Enzyme
 import LinearAlgebra
 using LinearAlgebra: LowerTriangular, PosDefException, Symmetric, cholesky
@@ -79,5 +79,19 @@ end
                         _chol_lapack_loss(A - h * E)) / (2h)
             @test g[i, j] ≈ expected rtol = 2e-6 atol = 2e-8
         end
+    end
+end
+
+_chol_solve_loss(x, A) = sum(abs2, rk_cholesky_lower(A) \ x)
+
+@testset "lower Cholesky of a constant matrix beside an active argument" begin
+    # A constant covariance with a sampled mean factors a matrix that Enzyme
+    # cannot see is inactive; plain reverse must not ask for runtime activity.
+    backend = AutoEnzyme(; mode = Enzyme.Reverse)
+    x = [0.3, -0.2, 0.5, 0.1]
+    tridiagonal = Matrix(LinearAlgebra.SymTridiagonal(fill(1.5, 4), fill(0.4, 3)))
+    for A in (tridiagonal, Matrix(LinearAlgebra.Diagonal(fill(2.0, 4))))
+        g = gradient(_chol_solve_loss, backend, x, Constant(A))
+        @test g ≈ 2 .* (inv(Symmetric(A)) * x) rtol = 1e-12
     end
 end
