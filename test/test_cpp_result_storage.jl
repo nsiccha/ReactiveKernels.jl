@@ -1,9 +1,11 @@
 module CppResultStorageTests
 
-# How many times one portable C++ call holds an array it returns
-# (docs/src/cpp-aggregate.md). The record ABI publishes an owned result from
-# the call's own storage and snapshots only a borrowed one, a view of an input
-# that an output buffer may reuse. Peaks are measured by wrapping the shared
+# How many times one portable C++ call holds an array it returns. The record
+# ABI publishes an owned result from the call's own storage and copies only a
+# borrowed one, a view of an input that an output buffer may reuse
+# (docs/src/cpp-aggregate.md). Storage only one name holds passes on at that
+# name's last read, so a kernel copying a fresh workspace writes it in place
+# (docs/src/cpp-translations.md). Peaks are measured by wrapping the shared
 # library's own `malloc`/`free`.
 
 using ReactiveKernels, Test, Libdl
@@ -23,6 +25,88 @@ end
 # A borrowed result: the input itself, so an output may not alias it unseen.
 @kernel result_passthrough(v::Vector{Float64}, x::Float64) = begin
     result = (v, x)
+end
+
+# A callee that copies its port before writing it, as a kernel must when its
+# caller may read the port again.
+@kernel transfer_fill(buf::Vector{Float64}, x::Float64) = begin
+    result = begin
+        b = copy(buf)
+        for i in 1:length(b)
+            b[i] = x * i
+        end
+        b
+    end
+end
+# A callee that reads its port again after the copy: the port stays intact.
+@kernel transfer_reread(buf::Vector{Float64}, x::Float64) = begin
+    result = begin
+        b = copy(buf)
+        b[1] = x
+        (b, sum(buf))
+    end
+end
+
+# A fresh workspace read once hands its storage to the callee's copy.
+@kernel transfer_computed(n::Int64, x::Float64) = begin
+    result = begin
+        v = transfer_fill(zeros(n), x)
+        (v, sum(v))
+    end
+end
+@kernel transfer_checked(n::Int64, x::Float64) = begin
+    result = begin
+        d = n
+        if d < 1
+            throw(ArgumentError("n must be positive"))
+        end
+        (transfer_fill(zeros(d), x), x)
+    end
+end
+@kernel transfer_named(n::Int64, x::Float64) = begin
+    result = begin
+        w = zeros(n)
+        (transfer_fill(w, x), x)
+    end
+end
+
+# The copy stays where the workspace is read again: after the call, on every
+# iteration of a loop the workspace was made before, or by the callee itself.
+@kernel transfer_read_after(n::Int64, x::Float64) = begin
+    result = begin
+        w = zeros(n)
+        v = transfer_fill(w, x)
+        (v, sum(w))
+    end
+end
+@kernel transfer_looped(n::Int64, x::Float64) = begin
+    result = begin
+        w = zeros(n)
+        s = 0.0
+        for k in 1:3
+            s += sum(transfer_fill(w, x * k))
+        end
+        (w, s)
+    end
+end
+@kernel transfer_callee_reads(n::Int64, x::Float64) = begin
+    result = begin
+        p = transfer_reread(zeros(n), x)
+        (p[1], p[2])
+    end
+end
+# A workspace that is its own plan recipe, read by one other recipe.
+@kernel transfer_recipe(n::Int64, x::Float64) = begin
+    w = zeros(n)
+    result = (transfer_fill(w, x), x)
+end
+@kernel transfer_recipe_reread(n::Int64, x::Float64) = begin
+    w = zeros(n)
+    result = (transfer_fill(w, x), sum(w))
+end
+# A single vector result, which the exception runtime's pointer ABI returns.
+@kernel transfer_vector(n::Int64, x::Float64) = begin
+    result = transfer_fill(zeros(n), x)
 end
 
 const MALLOC_SHIM = raw"""
@@ -50,63 +134,96 @@ int64_t rk_result_peak(void) {
 }
 """
 
-# The records of both kernels: inputs `{int64_t n | vector v; double x}`,
-# outputs `{{double* data; int64_t capacity; int64_t length}; double item_2}`.
-struct FilledInputs; n::Int64; x::Float64; end
-struct PassthroughInputs; data::Ptr{Float64}; length::Int64; x::Float64; end
+# The records: inputs `{int64_t n | vector v; double x}`, outputs
+# `{{double* data; int64_t capacity; int64_t length}; double item_2}`.
+struct SizeInputs; n::Int64; x::Float64; end
+struct VectorInputs; data::Ptr{Float64}; length::Int64; x::Float64; end
 mutable struct PairOutputs; data::Ptr{Float64}; capacity::Int64; length::Int64; item_2::Float64; end
 
-@testset "Portable record ABI holds an owned result once" begin
-    sources = [cpp_source(result_filled; want = :result, name = :result_filled, runtime = :portable),
-               cpp_source(result_passthrough; want = :result, name = :result_passthrough, runtime = :portable)]
+# Kernels taking `(n, x)` and returning `(vector, scalar)`: how many copies
+# their source keeps, and how many vectors of `n` doubles one call holds.
+const TRANSFERS = (transfer_computed = (0, 1), transfer_checked = (0, 1),
+                   transfer_named = (0, 1), transfer_recipe = (0, 1),
+                   transfer_read_after = (1, 2), transfer_looped = (1, 2),
+                   transfer_callee_reads = (1, 2), transfer_recipe_reread = (1, 2))
+const SPECS = (; result_filled, result_passthrough, transfer_computed, transfer_checked,
+               transfer_named, transfer_recipe, transfer_read_after, transfer_looped,
+               transfer_callee_reads, transfer_recipe_reread)
+
+copies(source) = count("rk_cpp::copy(rk_context", source)
+
+@testset "Portable C++ result storage" begin
+    sources = Dict(name => cpp_source(spec; want = :result, name, runtime = :portable) for (name, spec) in pairs(SPECS))
     # Every array result is readied by the same runtime call, which copies a
     # borrowed handle only; nothing is copied unconditionally at publication.
-    @test all(s -> occursin("rk_cpp::abi_stage(rk_context, std::get<0>", s), sources)
-    @test !any(s -> occursin("? rk_cpp::copy(rk_context, std::get<", s), sources)
+    @test all(name -> occursin("rk_cpp::abi_stage(rk_context, std::get<0>", sources[name]),
+              (:result_filled, :result_passthrough))
+    @test !any(s -> occursin("? rk_cpp::copy(rk_context, std::get<", s), values(sources))
+    # The callee's copy is emitted exactly where the workspace is read again.
+    for (name, (kept, _)) in pairs(TRANSFERS)
+        @test copies(sources[name]) == kept
+    end
+    # A workspace the kernel also returns keeps the callee's copy.
+    @test copies(cpp_source(transfer_recipe; want = (:result, :w), name = :transfer_wanted,
+                            runtime = :portable)) == 1
+    # The exception runtime keeps every copy.
+    @test copies(cpp_source(transfer_vector; want = :result, runtime = :portable)) == 0
+    @test occursin("rk_cpp::copy(", cpp_source(transfer_vector; want = :result))
+
     compiler = Sys.which("c++")
     measured = Sys.islinux()
     compiler === nothing && @test_skip "a C++17 compiler is needed for portable result storage checks"
     measured || @test_skip "peak storage is measured where the linker wraps malloc (Linux)"
     compiler === nothing || mktempdir() do dir
         file, library = joinpath(dir, "results.cpp"), joinpath(dir, "results." * Libdl.dlext)
-        write(file, join(sources, "\n") * (measured ? MALLOC_SHIM : ""))
+        write(file, join(values(sources), "\n") * (measured ? MALLOC_SHIM : ""))
         wrap = measured ? ["-Wl,--wrap=malloc,--wrap=free"] : String[]
         run(`$compiler -std=c++17 -O1 -fPIC -shared -fno-exceptions $file $wrap -o $library`)
         handle = Libdl.dlopen(library)
         try
             peak = measured ? Libdl.dlsym(handle, :rk_result_peak) : C_NULL
-            filled = Libdl.dlsym(handle, :result_filled)
-            passthrough = Libdl.dlsym(handle, :result_passthrough)
             measured && ccall(peak, Int64, ())
+            call(name, inputs, destination) = begin
+                outputs = PairOutputs(pointer(destination), length(destination), 0, 0.0)
+                status = GC.@preserve destination ccall(Libdl.dlsym(handle, name), Cint,
+                    (Ref{typeof(inputs)}, Ref{PairOutputs}), Ref(inputs), outputs)
+                status, outputs
+            end
+            # One owned vector of n doubles, plus its owner node: the result is
+            # no longer copied a second time to publish it.
             for n in (1, 1000, 100_000)
                 destination = fill(-1.0, n)
-                outputs = PairOutputs(pointer(destination), n, 0, 0.0)
-                status = GC.@preserve destination ccall(filled, Cint,
-                    (Ref{FilledInputs}, Ref{PairOutputs}), Ref(FilledInputs(n, 0.5)), outputs)
-                @test status == 0
-                @test outputs.length == n && outputs.item_2 == 0.5
+                status, outputs = call(:result_filled, SizeInputs(n, 0.5), destination)
+                @test status == 0 && outputs.length == n && outputs.item_2 == 0.5
                 @test destination == 0.5 .* (1:n)
-                # One owned vector of n doubles, plus its owner node: the
-                # result is no longer copied a second time to publish it.
                 measured && @test 8n <= ccall(peak, Int64, ()) < 8n + 64
             end
+            # A borrowed result is still copied once before publication.
             for n in (1, 1000, 100_000)
                 v, destination = collect(1.0:n), fill(-1.0, n)
-                outputs = PairOutputs(pointer(destination), n, 0, 0.0)
-                status = GC.@preserve v destination ccall(passthrough, Cint,
-                    (Ref{PassthroughInputs}, Ref{PairOutputs}), Ref(PassthroughInputs(pointer(v), n, 2.0)), outputs)
+                status, outputs = GC.@preserve v call(:result_passthrough, VectorInputs(pointer(v), n, 2.0), destination)
                 @test status == 0 && destination == v && outputs.item_2 == 2.0
-                # A borrowed result is still snapshot once before publication.
                 measured && @test 8n <= ccall(peak, Int64, ()) < 8n + 64
             end
-            # An output may reuse the input buffer it returns: the snapshot keeps it.
+            # An output may reuse the input buffer it returns: the copy keeps it.
             for n in (3, 1000)
                 v = collect(1.0:n)
-                outputs = PairOutputs(pointer(v), n, 0, 0.0)
-                status = GC.@preserve v ccall(passthrough, Cint,
-                    (Ref{PassthroughInputs}, Ref{PairOutputs}), Ref(PassthroughInputs(pointer(v), n, 2.0)), outputs)
+                status, _ = GC.@preserve v call(:result_passthrough, VectorInputs(pointer(v), n, 2.0), v)
                 @test status == 0 && v == 1.0:n
             end
+            # A handed-over workspace gives the values native evaluation gives,
+            # and the call holds one vector where it held two.
+            for (name, (_, held)) in pairs(TRANSFERS), n in (1, 1000, 100_000)
+                expected = prepare(SPECS[name]; want = :result)(n, 0.5)
+                destination = fill(-1.0, n)
+                status, outputs = call(name, SizeInputs(n, 0.5), destination)
+                @test status == 0 && outputs.length == n
+                @test destination == expected[1] && outputs.item_2 == expected[2]
+                measured && @test held * 8n <= ccall(peak, Int64, ()) < held * 8n + 128
+            end
+            # The checked shape still refuses its bad size before allocating.
+            status, _ = call(:transfer_checked, SizeInputs(0, 0.5), Float64[])
+            @test status != 0
         finally
             Libdl.dlclose(handle)
         end

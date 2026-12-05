@@ -16,6 +16,29 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.542
+
+The portable C++ runtime (`cpp_source(...; runtime=:portable)`) holds an array
+it returns, or hands to a kernel that writes a copy, once instead of two or
+three times. Values are unchanged.
+
+- The record ABI publishes an array result the call allocated straight from
+  that storage. It copies only a result that reads an input, before any
+  output is written, so an output buffer may still reuse an input buffer.
+- Storage that only one name holds is handed over at that name's last read.
+  Such storage is a fresh allocation like `zeros(n)` or a `copy`, held by a
+  computed argument, a local assigned once and read once, or a plan value one
+  recipe reads. A kernel, authored source, `copy` or `identity` takes it, and
+  `copy` of it returns the storage itself. A kernel that copies a fresh
+  workspace before writing it in place, as a resolved method's segment does,
+  now writes the caller's allocation.
+
+A name read again, read in a loop or closure that its value comes from
+outside of, or passed to a loop body, an ODE right-hand side or a branch keeps
+its copy (`docs/src/cpp-translations.md`). On a toy kernel that fills
+`zeros(n)` through a sub-kernel and returns it, the call's peak allocation
+falls from 24 to 8 bytes per element.
+
 ## 0.1.541
 
 `cpp_source` derivative-rule calls in one generated C++ function write their
