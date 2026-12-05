@@ -280,22 +280,8 @@ end
 # `_rk_ragged_counts`'s operands for the row lengths `size` that are not a
 # prepared vector themselves: prepared `(lengths, selector)` pairs.
 function _jax_ragged_counts_operands(ctx, size)
-    selected = get(ctx.scope.selected_lengths, size, nothing)
-    if selected === nothing
-        # A cell's selected row lengths, as the plate passes them out
-        # (`_jax_outer_extent`): `lengths[index - 1]`. The lengths can be a
-        # field of a tuple-valued plate's (`plate_lengths[1]`).
-        m = match(r"^(.+)\[([A-Za-z_]\w*) - 1\]$", size)
-        m === nothing || (selected = (String(m.captures[1]), String(m.captures[2]), ""))
-    end
-    if selected !== nothing
-        rows, index, _ = selected
-        # Rows a plate computed are read as the row layout `prepare_data`
-        # builds from the prepared rows they broadcast.
-        lengths = _jax_padded_row_key(ctx, rows)
-        indices = get(ctx.scope.prepared_keys, index, nothing)
-        lengths === nothing || indices === nothing || return [lengths, indices]
-    end
+    selected = _jax_selected_row_operands(ctx, size)
+    selected === nothing || return selected
     # A plate's output rows, read whole: each prepared row they broadcast.
     _jax_row_sources(ctx, size)
 end
