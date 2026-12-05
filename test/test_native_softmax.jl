@@ -37,7 +37,7 @@ nodes(x) = 1
 @testset "dense column softmax preserves library values and dispatch" begin
     k = prepare(columns)
     for T in (Float32, Float64), (rows, cols) in ((0,0), (0,3), (3,0), (4,0),
-            (1,1), (1,128), (3,7), (4,7), (5,7), (10,129), (1024,2))
+            (1,1), (1,128), (2,700), (3,7), (4,7), (5,7), (5,333), (10,129), (1024,2))
         x = reshape(T.(sin.(collect(1:rows*cols))), rows, cols)
         saved = copy(x)
         expected = outcome(() -> softmax(x; dims=1))

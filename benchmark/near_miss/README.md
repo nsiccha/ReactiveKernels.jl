@@ -472,6 +472,38 @@ the difference and takes 52 µs alone where a three-term sum takes 16 µs; and
 `log(1 / (1 + exp(v)))` and `e = exp(v); log1p(e)`, which no stable rule
 takes.
 
+## Column softmax at any row count
+
+`softmax(x; dims=1)` of a dense `Float64` or `Float32` matrix took one
+contiguous exponential pass over the whole output only when the matrix had
+4 rows; every other row count ran one exponential loop per column, as short
+as the column. Since 0.1.526 every row count takes the contiguous pass.
+`softmax_rows.jl` times both loops on the same matrices: values, and the
+reverse gradient of `sum(softmax(x; dims=1) .* w)` through Enzyme. The
+ratios are column-loop time over contiguous-pass time, medians of seven
+interleaved rounds, the range over 2, 3, 4, 5, 8, 16, 32 and 64 rows; the
+last column is the 4-row shape alone. Thread CPU time on gordito at a load of
+33 to 50 on 32 threads, `main` `c90c5a40a`, one process.
+
+| Type | Entries | Value | Gradient | 4 rows: value / gradient |
+| --- | ---: | ---: | ---: | ---: |
+| Float64 | 1,024 | 1.24 to 1.82 | 0.89 to 1.10 | 1.67 / 0.89 |
+| Float64 | 16,384 | 1.17 to 2.17 | 0.95 to 1.19 | 1.56 / 1.07 |
+| Float64 | 131,072 | 1.16 to 2.00 | 0.90 to 1.24 | 1.78 / 1.10 |
+| Float64 | 1,048,576 | 0.95 to 1.66 | 0.78 to 1.03 | 1.10 / 0.84 |
+| Float32 | 1,024 | 1.27 to 2.52 | 1.01 to 1.33 | 2.23 / 1.09 |
+| Float32 | 16,384 | 1.18 to 2.62 | 1.00 to 1.24 | 2.62 / 1.00 |
+| Float32 | 131,072 | 1.14 to 3.05 | 1.07 to 1.53 | 3.05 / 1.53 |
+| Float32 | 1,048,576 | 1.09 to 2.34 | 0.82 to 1.18 | 2.34 / 1.06 |
+
+The 4-row shape is not special: its ratios are inside the range of the other
+row counts at every size. At a million entries the gradient is level to 22 %
+slower, as it is at 4 rows, the shape `main` already took this way. Two other
+loops were measured and not taken. Exponentials and output in arrays of their
+own, so that reverse mode overwrites nothing, made the gradient 1.2 to 2.6
+times slower. Runs of whole columns of about 512 entries made the value up to
+3 times faster at a million entries, but the gradient up to 3 times slower.
+
 ## Which plates the generated reverse takes
 
 `plate_reverse_shapes.jl` prepares ten model shapes at 60 and 2,000 rows with

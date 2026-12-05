@@ -16,6 +16,24 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.526
+
+A probability defined with its predictor written inline,
+`p = logistic(a + b * x)`, read by `log(p)` and `log(1 - p)` in a plate cell
+or a kernel, now gives the exact value where it gave `NaN` or `-Inf`: from a
+predictor of about 37, `1 - p` rounds to zero. The same definition with the
+predictor on a line of its own (`eta = a + b * x; p = logistic(eta)`) was
+already exact, and the inline spelling now gets the same stable forms. Values
+that were finite are unchanged.
+
+`softmax(x; dims=1)` of a dense `Float64` or `Float32` matrix takes one
+exponential pass over the whole output at every row count. Only 4-row
+matrices took it before. Over 2 to 64 rows the value is 1.1 to 3 times
+faster, and the reverse gradient takes the same time as before, apart from
+a million entries in `Float64`, where it is up to 22 % slower, as the 4-row
+shape already was (`benchmark/near_miss/softmax_rows.jl`). Values and
+gradients are unchanged.
+
 ## 0.1.525
 
 `jax_source` modules trace a scalar index into an empty axis in code the
