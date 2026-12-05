@@ -110,6 +110,22 @@ const adapter_twice = derivative_rule(adapter_twice_graph; primal = :y, covector
 @kernel adapter_tape_model(q::Float64, k::Int64) = begin
     lp = adapter_twice(q) + adapter_root(q, k)
 end
+# `adapter_scaled_log` reads three scalar residuals (x, a and log x): a struct
+# returned by value. y = a log(x), refused for a negative count. Reverse:
+# x̄ = ȳ a / x, ā = ȳ log(x); a zero tape makes x̄ NaN (0 / 0), so here too the
+# reverse of a failed augmented forward must not run.
+@kernel adapter_scaled_log_graph(x::Float64, a::Float64, k::Int64, ybar::Float64) = begin
+    l::Float64 = k >= 0 ? log(x) : throw(ArgumentError("negative count"))
+    y::Float64 = a * l
+    x_bar::Float64 = ybar * a / x
+    a_bar::Float64 = ybar * l
+end
+const adapter_scaled_log = derivative_rule(adapter_scaled_log_graph; primal = :y,
+    covector = :ybar, cotangents = (x = :x_bar, a = :a_bar, k = nothing),
+    name = :adapter_scaled_log)
+@kernel adapter_struct_model(q::Float64, a::Float64, k::Int64) = begin
+    lp = adapter_scaled_log(q, a, k)
+end
 
 const Q = [1.5, -0.5, 2.0]
 const W = [0.7, 1.1, 0.3]
@@ -294,6 +310,9 @@ end
     native = prepare(adapter_tape_model; want = :lp)
     @test native(2.25, 1) ≈ 6.0
     @test_throws ArgumentError native(2.25, -1)
+    native_struct = prepare(adapter_struct_model; want = :lp)
+    @test native_struct(2.25, 0.7, 1) ≈ 0.7 * log(2.25)
+    @test_throws ArgumentError native_struct(2.25, 0.7, -1)
     sources = map((:exceptions, :portable), (:tape_exc, :tape_por)) do runtime, name
         cpp_source(adapter_tape_model; have = (:q, :k), want = :lp, name, runtime)
     end
@@ -305,6 +324,18 @@ end
         @test occursin(Regex("static void $(root)_reverse\\([^)]*, double rk_rule_tape[_0-9]*\\) \\{"), source)
         @test !occursin("tape_buffer", source)
     end
+    structs = map((:exceptions, :portable), (:struct_exc, :struct_por)) do runtime, name
+        cpp_source(adapter_struct_model; have = (:q, :a, :k), want = :lp, name, runtime)
+    end
+    for (source, name) in zip(structs, ("struct_exc", "struct_por"))
+        rule = "rk_$(name)_rule_adapter_scaled_log"
+        @test occursin("struct $(rule)_tape { double r0; double r1; double r2; };", source)
+        @test occursin("static $(rule)_tape $(rule)_augment(", source)
+        @test occursin(Regex("static void $(rule)_reverse\\([^)]*, $(rule)_tape rk_rule_tape[_0-9]*\\) \\{"), source)
+        @test !occursin("tape_buffer", source)
+    end
+    # A failed portable augmented forward returns a zero struct.
+    @test occursin("return rk_struct_por_rule_adapter_scaled_log_tape{};", structs[2])
 
     plugin = get(ENV, "RK_CPP_ENZYME_PLUGIN", "")
     clang = Sys.which(get(ENV, "RK_CPP_ENZYME_CLANG", "clang++-21"))
@@ -312,6 +343,20 @@ end
     if isempty(plugin) || clang === nothing || opt === nothing
         @test_skip "static Enzyme checks need RK_CPP_ENZYME_PLUGIN, clang++-21 and opt-21"
     else
+        # The Enzyme IR (to find the registered reverse) and the printed rows.
+        function build(text)
+            mktempdir() do dir
+                write(joinpath(dir, "driver.cpp"), text)
+                run(`$clang -std=c++17 -O2 -S -emit-llvm $(joinpath(dir, "driver.cpp")) -o $(joinpath(dir, "p.ll"))`)
+                run(pipeline(`$opt -load-pass-plugin=$plugin -passes=preserve-nvvm,enzyme -S $(joinpath(dir, "p.ll")) -o $(joinpath(dir, "e.ll"))`;
+                             stderr = joinpath(dir, "enzyme.log")))
+                run(`$opt -passes=default\<O2\> $(joinpath(dir, "e.ll")) -o $(joinpath(dir, "o.bc"))`)
+                run(`$clang $(joinpath(dir, "o.bc")) -o $(joinpath(dir, "a.out"))`)
+                (read(joinpath(dir, "e.ll"), String),
+                 [parse.(Float64, split(line)) for line in readlines(`$(joinpath(dir, "a.out"))`)])
+            end
+        end
+        counts = ("{(int64_t)1}", "{(int64_t)1, (int64_t)-1}")
         # d/dq (2q + sqrt(q)) = 2 + 1 / (2 sqrt(q)). A refused count fails the
         # portable call; its gradient is zero, not NaN.
         driver = """
@@ -324,25 +369,35 @@ end
         """
         calls = ("return tape_exc(q, k);",
                  "double out = 0; int st = tape_por(q, k, &out); return st ? 1e300 : out;")
-        counts = ("{(int64_t)1}", "{(int64_t)1, (int64_t)-1}")
         for (source, call, ks, runtime) in zip(sources, calls, counts, ("exc", "por"))
-            mktempdir() do dir
-                write(joinpath(dir, "driver.cpp"),
-                      source * "\n" * replace(driver, "CALL" => call, "KS" => ks))
-                run(`$clang -std=c++17 -O2 -S -emit-llvm $(joinpath(dir, "driver.cpp")) -o $(joinpath(dir, "p.ll"))`)
-                run(pipeline(`$opt -load-pass-plugin=$plugin -passes=preserve-nvvm,enzyme -S $(joinpath(dir, "p.ll")) -o $(joinpath(dir, "e.ll"))`;
-                             stderr = joinpath(dir, "enzyme.log")))
-                ir = read(joinpath(dir, "e.ll"), String)
-                for rule in ("adapter_twice", "adapter_root")
-                    @test occursin(Regex("call [^\\n]*rk_tape_$(runtime)_rule_$(rule)_reverse"), ir)
-                end
-                run(`$opt -passes=default\<O2\> $(joinpath(dir, "e.ll")) -o $(joinpath(dir, "o.bc"))`)
-                run(`$clang $(joinpath(dir, "o.bc")) -o $(joinpath(dir, "a.out"))`)
-                rows = [parse.(Float64, split(line)) for line in readlines(`$(joinpath(dir, "a.out"))`)]
-                @test length(rows) == (runtime == "por" ? 2 : 1)
-                @test rows[1] ≈ [6.0, 2 + 1 / 3]
-                runtime == "por" && @test rows[2] == [1e300, 0.0]
+            ir, rows = build(source * "\n" * replace(driver, "CALL" => call, "KS" => ks))
+            for rule in ("adapter_twice", "adapter_root")
+                @test occursin(Regex("call [^\\n]*rk_tape_$(runtime)_rule_$(rule)_reverse"), ir)
             end
+            @test length(rows) == (runtime == "por" ? 2 : 1)
+            @test rows[1] ≈ [6.0, 2 + 1 / 3]
+            runtime == "por" && @test rows[2] == [1e300, 0.0]
+        end
+        # d/dq a log(q) = a / q and d/da a log(q) = log(q), each with the other
+        # input constant. A refused count gives zero gradients, not NaN.
+        driver = """
+        #include <cstdio>
+        extern "C" { extern int enzyme_const; double __enzyme_autodiff(void*, ...); }
+        static double f(double q, double a, int64_t k) { CALL }
+        int main() {
+          for (int64_t k : KS) std::printf("%.17g %.17g %.17g\\n", f(2.25, 0.7, k),
+            __enzyme_autodiff((void*)f, 2.25, enzyme_const, 0.7, enzyme_const, k),
+            __enzyme_autodiff((void*)f, enzyme_const, 2.25, 0.7, enzyme_const, k));
+        }
+        """
+        calls = ("return struct_exc(q, a, k);",
+                 "double out = 0; int st = struct_por(q, a, k, &out); return st ? 1e300 : out;")
+        for (source, call, ks, runtime) in zip(structs, calls, counts, ("exc", "por"))
+            ir, rows = build(source * "\n" * replace(driver, "CALL" => call, "KS" => ks))
+            @test occursin(Regex("call [^\\n]*rk_struct_$(runtime)_rule_adapter_scaled_log_reverse"), ir)
+            @test length(rows) == (runtime == "por" ? 2 : 1)
+            @test rows[1] ≈ [0.7 * log(2.25), 0.7 / 2.25, log(2.25)]
+            runtime == "por" && @test rows[2] == [1e300, 0.0, 0.0]
         end
     end
 end
