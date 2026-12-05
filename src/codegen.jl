@@ -2848,7 +2848,7 @@ function _fuse_authored_plate_chains(original::Plan; cells_only = false,
     contract_types = Ref{Any}(nothing)
     function value_types()
         contract_types[] === nothing &&
-            (contract_types[] = _plate_contract_value_types(p; have_types))
+            (contract_types[] = _plate_contract_value_types(p; have_types, checked = true))
         contract_types[]
     end
     # The checks that read each value, as an argument or as the call result
@@ -4040,9 +4040,18 @@ function _plate_contract_argument_type(T, atomic::Bool)
     T isa Type || return Any
     element = _plate_guard_argument_type(T)
     element === Any && (element = _plate_contract_range_element(T))
+    element === Any && (element = _plate_contract_array_element(T))
     element === Any && return Any
     _promote_op(Base.broadcastable, T) === T ? element : Any
 end
+
+# A native `Array` with a concrete element type holds elements of exactly that
+# type, read from its parameter, as a ragged data column `Vector{Vector{Bool}}`
+# gives each cell a `Vector{Bool}`. Static evidence only: the runtime guard
+# reflection (`_plate_guard_argument_type`) still admits primitive numbers.
+_plate_contract_array_element(::Type) = Any
+_plate_contract_array_element(::Type{Array{E,N}}) where {E,N} =
+    isconcretetype(E) ? E : Any
 
 # Base's integer-indexed ranges are covered explicitly by static evidence: a
 # cell reads one element of the range's element type, read from the type's
@@ -4057,7 +4066,20 @@ _plate_range_element(T) = _plate_guard_primitive(T) ? T : Any
 # Type evidence for omitting a type-only check, distinct from optimization
 # metadata. HAVE declarations are checked by the enclosing plan; supplied
 # evidence names actual enclosing bindings, never preparation exemplars.
-function _plate_contract_value_types(p::Plan; have_types = nothing)
+#
+# With `checked = true` (the composition proof, `_fuse_authored_plate_chains`)
+# a recipe also reads an input at the type an authored check of that input
+# enforces, when the check runs before the recipe (`_checked_input_types`):
+# an inlined call checks its arguments before its body, so an inlined law
+# `f(observed::Vector{Bool}, probabilities::Matrix{Float64}, …)` types the
+# plates of its body even when its arguments are undeclared ports. These are
+# the types the values have whenever authored execution computes them, which
+# is what omitting a later check needs; a reader outside the call's body may
+# run before its check, so it keeps the declared type. A value's own entry
+# is not refined, so no check is proven by itself or by another check of the
+# same value; a check that is not proven keeps the values it reads computed
+# (`unchecked`), so it still runs.
+function _plate_contract_value_types(p::Plan; have_types = nothing, checked::Bool = false)
     g = p.graph
     types = Dict{ValueId,Any}()
     for v in p.have
@@ -4066,8 +4088,19 @@ function _plate_contract_value_types(p::Plan; have_types = nothing)
             foldl((T, d) -> typeintersect(T, d.type),
                   _authored_boundary_declarations(g, v); init = Any)
     end
+    enforced = checked ? _checked_input_types(p) : nothing
+    function input_type(r, v)
+        cid = canon_id(g, v.id)
+        T = get(types, cid, Any)
+        (enforced === nothing || !(T isa Type)) && return T
+        for (D, body) in get(enforced, cid, ())
+            body === nothing || any(o -> canon_id(g, o.id) in body, r.outputs) || continue
+            T = typeintersect(T, D)
+        end
+        T
+    end
     for r in p.recipes
-        inputs = Any[get(types, canon_id(g, v.id), Any) for v in r.inputs]
+        inputs = Any[input_type(r, v) for v in r.inputs]
         inferred = r.op isa _AuthoredPlateOp ?
             _recipe_output_types(r, _plate_contract_output_type(r.op, inputs)) :
             _recipe_inferred_output_types(r, inputs)
@@ -4085,6 +4118,55 @@ function _plate_contract_value_types(p::Plan; have_types = nothing)
         end
     end
     types
+end
+
+# Per value, the type each of `p`'s authored checks requires of it, with the
+# values whose recipes run only after that check passes: the scope of an
+# inlined call's check (`_call_check_scope`); every reader (`nothing`) for a
+# formal's own check (`_AuthoredInputCheck`), placed right after its value.
+# A user check (`input_check!`) states no type.
+function _checked_input_types(p::Plan)
+    g = p.graph
+    readers = Dict{ValueId,Vector{Recipe}}()
+    for r in p.recipes, v in r.inputs
+        push!(get!(Vector{Recipe}, readers, canon_id(g, v.id)), r)
+    end
+    enforced = Dict{ValueId,Vector{Tuple{Any,Union{Nothing,Set{ValueId}}}}}()
+    for c in p.checks
+        _authored_check(c.f) || continue
+        required = _plate_check_signature(c.f)
+        length(required) == length(c.args) || continue
+        body = c.f isa _AuthoredCallCheck ? _call_check_scope(p, c, readers) : nothing
+        for (a, D) in zip(c.args, required)
+            a isa Value || continue
+            push!(get!(Vector{Tuple{Any,Union{Nothing,Set{ValueId}}}}, enforced,
+                       canon_id(g, a.id)), (D, body))
+        end
+    end
+    enforced
+end
+
+# The values an inlined call computes only after its argument check: its
+# body, which `_authored_call_order` orders after the arguments and the
+# check's placement precedes, and each formal an identity recipe binds from
+# an argument (`_kernel_inline_alias!` keeps one where the formal declares a
+# type its actual does not) when only the body reads that formal. Authored
+# execution binds the formals as it enters the body, after the check.
+function _call_check_scope(p::Plan, c::InputCheck, readers)
+    g = p.graph
+    body = Set{ValueId}(canon_id(g, v.id) for v in c.f.body)
+    in_body(r) = any(o -> canon_id(g, o.id) in body, r.outputs)
+    arguments = Set{ValueId}(canon_id(g, a.id) for a in c.args if a isa Value)
+    scope = copy(body)
+    for r in p.recipes
+        r.op === identity && length(r.inputs) == 1 && length(r.outputs) == 1 || continue
+        canon_id(g, only(r.inputs).id) in arguments || continue
+        formal = canon_id(g, only(r.outputs).id)
+        formal in body && continue
+        formal_readers = get(readers, formal, Recipe[])
+        !isempty(formal_readers) && all(in_body, formal_readers) && push!(scope, formal)
+    end
+    scope
 end
 
 # Infer the actual scalar graph and native allocation for a producer plate.
@@ -4712,7 +4794,7 @@ Base.@nospecializeinfer function _composed_cell_plan(inner::Plan, @nospecialize(
                               hoisted.residual)
     isempty(inner.checks) || all(c -> c in scalar.checks, inner.checks) ||
         return (nothing, _fuse_authored_plate_chains(inner; have_types))
-    types = _plate_contract_value_types(inner; have_types)
+    types = _plate_contract_value_types(inner; have_types, checked = true)
     for v in hoisted.frontier
         have_types[canon_id(g, v.id)] = get(types, canon_id(g, v.id), Any)
     end
