@@ -3791,15 +3791,23 @@ end
 
 # The names a body binds once to an entry of its constants table and never
 # writes: bound data and values derived from data alone, which are the same
-# at every call of one preparation.
+# at every call of one preparation. A plate whose cells alone are its program
+# keeps its setup in the body (`_extract_plate_programs`), so the program
+# reads each argument through the setup's `Base.broadcastable(x)`. Of such an
+# entry that object is the same at every call too, and counts as one.
 function _pr_constant_names(body)
     pairs = _pr_dataflow!(Pair{Symbol,Any}[], body)
     writes = Dict{Symbol,Int}()
     for (lhs, _) in pairs
         writes[lhs] = get(writes, lhs, 0) + 1
     end
-    Set{Symbol}(lhs for (lhs, rhs) in pairs if writes[lhs] == 1 &&
+    constants = Set{Symbol}(lhs for (lhs, rhs) in pairs if writes[lhs] == 1 &&
         Meta.isexpr(rhs, :ref, 2) && rhs.args[1] === _CONSTANTS_ARG && rhs.args[2] isa Integer)
+    for (lhs, rhs) in pairs
+        writes[lhs] == 1 && _index_run_call(rhs, GlobalRef(Base, :broadcastable), 1) &&
+            rhs.args[2] isa Symbol && rhs.args[2] in constants && push!(constants, lhs)
+    end
+    constants
 end
 
 # The value of a program argument that reads a table: `__callables__[k]`.
