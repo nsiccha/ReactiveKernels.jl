@@ -22,6 +22,7 @@ using InverseFunctions: inverse, NoInverse
 using LinearAlgebra
 using LogExpFunctions
 using Random
+import Random123
 import DifferentiationInterface
 import EnzymeCore
 import Preferences
@@ -102,6 +103,7 @@ include("vector_cells.jl")
 include("cholesky.jl")
 include("gaussian_projection.jl")
 include("native_ode.jl")
+include("random.jl")
 include("streaming.jl")
 include("streaming_helpers.jl")
 include("jax.jl")
@@ -123,6 +125,7 @@ include("jax_lanes.jl")
 include("jax_layout.jl")
 include("jax_independent_maps.jl")
 include("jax_ode.jl")
+include("jax_random.jl")
 include("js.jl")
 include("js_iterators.jl")
 include("js_run.jl")
@@ -131,6 +134,7 @@ include("js_ode.jl")
 include("js_linalg.jl")
 include("js_functions.jl")
 include("js_calls.jl")
+include("js_random.jl")
 include("cpp.jl")
 
 export Value, Recipe, Graph, Plan, PreparedKernel, PreparedADKernel, PreparedADPullback, ReplicatedKernel, NonAllocatingKernel, PlanningError
@@ -156,6 +160,7 @@ export rk_affine_logistic
 export rk_log1pexp
 export rk_cholesky_lower
 export rk_ode_bdf_tol, rk_ode_rk45_tol
+export random_fold, random_uniform, random_normal, random_bool, random_uniforms, random_normals
 export has_forward_branch, has_reverse_branch, rule_inputs
 export stage_primal, stage_reverse, stage_residuals
 export ad_value_and_pullback, ad_value_and_pullback!

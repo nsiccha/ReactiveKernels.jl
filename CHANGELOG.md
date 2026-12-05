@@ -16,6 +16,23 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.542
+
+New exports draw random numbers inside kernels as pure functions of a 64-bit
+key and a 64-bit counter: `random_uniform(key, counter)` on (0, 1),
+`random_normal`, `random_bool`, the vector fills `random_uniforms(key, start,
+n)` and `random_normals`, and `random_fold(key, data)`, which derives a key
+for a label such as a chain or a transition. Each draw is one Threefry2x32-20
+block (Random123.jl natively, a new dependency); the normal is AS 241's
+inverse distribution function of the uniform. `cpp_source` emits Random123's
+block with its BSD notice in both runtimes, and `jax_source` calls JAX's
+`threefry_2x32`, so both return the native folds, uniforms and Bools bit for
+bit. C++ normals are bit for bit except where the math library's `log` and
+`sqrt` round differently; JAX normals agree to rounding, since XLA fuses
+multiply-adds. A JAX fill's length must be known when JAX traces, a
+`float_type = Float32` JAX module rejects the draws, and `js_source` does not
+translate them yet. See the new guide page Random draws.
+
 ## 0.1.541
 
 `cpp_source` derivative-rule calls in one generated C++ function write their
