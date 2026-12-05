@@ -66,6 +66,15 @@ are recorded in the git history only.
   branch arm or behind another short-circuit operand was evaluated once
   before the loop: `xi > mu && (sqrt(s) > 1 && xi < 3)` raised `DomainError`
   for a negative `s` when no cell exceeded `mu`.
+- A summed plate whose cells carry a written coefficient other than a sign
+  (`-0.5 * ((y - mu) / s)^2 - log(s)` with a scalar `mu`) again takes what its
+  cells share out of the sum: the scale's logarithm, the normalizing constant
+  and a decided guard. Each cell's term keeps the coefficient, so the sum of
+  unweighted squares, which can overflow where the weighted sum is finite, is
+  never formed. Since 0.1.493 such a plate kept its whole loop for that
+  reason, the shared terms included. A guard written as a statement of the
+  cell is read again where the cell's lowering writes its literal arm in
+  place of a call.
 - `prepare_ad` holds an input constant unless the active inputs determine it:
   a parameter of a law can be differentiated with the observations held
   constant, and one natural parameter beside the other (a Beta law's `a`

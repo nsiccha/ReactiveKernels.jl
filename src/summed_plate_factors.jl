@@ -61,10 +61,12 @@
 #   check bounds the total error from subnormal cell squares at relative
 #   rounding precision, including when many such squares sum to normal.
 #   Composed powers use a per-cell range check instead;
-# - a literal coefficient other than a sign keeps the authored loop. Moving
-#   `-0.5` after the sum can overflow an unweighted sum whose weighted cells
-#   sum to a finite value. Keeping the authored loop also keeps its ordinary
-#   reverse without a discarded sum's additional control flow;
+# - a literal coefficient other than a sign stays in each cell's term.
+#   Moving `-0.5` after the sum can overflow an unweighted sum whose weighted
+#   cells sum to a finite value. Only what the cells share leaves the sum
+#   (`-log(scale)`, a decided guard); without either the plate keeps its own
+#   loop, and with them the sum is kept without a finiteness check, as for a
+#   literal sign, since nothing multiplies it after the loop;
 # - two cell parts with different factors (`-0.5 * z^2 - jacobian` of a
 #   LogNormal cell) have no one factor to take out, so each factor goes back
 #   into the cell (`_spf_folded!`). One that reads a value is still computed
@@ -325,6 +327,13 @@ Base.@nospecializeinfer function _spf_branch_args!(
                 return false
             continue
         end
+        # An arm the lane lowering spliced into the cell as a block of its
+        # statements (`_native_plate_inline_arm`) names no arguments here. The
+        # condition identifies the statement and the factored loop reads the
+        # recipe's source, so the arguments come from the other parts; one read
+        # only inside such an arm leaves its position unassigned, and the
+        # statement is then read as written.
+        field !== :condition && Meta.isexpr(x, :block) && continue
         Meta.isexpr(x, :call) && length(x.args) == length(indices) + 1 &&
             x.args[1] == callee || return false
         for (i, a) in zip(indices, @view x.args[2:end])
@@ -647,9 +656,15 @@ function _spf_plate(ex::Expr, ops, recipes = nothing)
         ("", "_partial", "_count", "_term", "_total", "_factor", "_precise"))
     runtime = _spf_reads_value(c)
     # A nontrivial literal coefficient can change the range of the reduction
-    # when moved after it. The authored loop retains the per-cell weighting;
-    # a sign alone does not change the magnitude of the terms or partials.
-    !runtime && c !== nothing && c != -1 && return nothing
+    # when moved after it, so it stays in the sum: each cell's term keeps the
+    # per-cell weighting as written. A sign alone does not change the
+    # magnitude of the terms or partials. What leaves the sum is then only
+    # what the cells share (a term such as `-log(scale)`, a decided guard);
+    # a plate with neither keeps its own loop.
+    if !runtime && c !== nothing && c != -1
+        isempty(atoms) && !_spf_reads_value(a) && return nothing
+        t, c = _spf_scale(c, t), nothing
+    end
     square = Meta.isexpr(t, :call, 3) &&
         _rw_resolve(t.args[1], @__MODULE__) === Base.:^ && t.args[3] === 2
     checks = runtime && !square ? unique(_spf_power_checks!(Any[], t, factor)) : Any[]

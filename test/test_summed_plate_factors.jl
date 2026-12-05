@@ -467,9 +467,14 @@ end
     k = prepare(scalar_location_normal)
     literal = prepare(scalar_location_normal; simplify = false)
     # Its literal -0.5 must stay inside the sum: unweighted squares can
-    # overflow even when the authored weighted reduction is finite.
-    @test !_factored(k)
-    @test _loops(k.ast) == _loops(literal.ast)
+    # overflow even when the authored weighted reduction is finite. Each cell's
+    # term keeps the weight; only the shared normalizer and log scale leave.
+    @test _factored(k)
+    @test occursin(r"factored_term\" = -0\.5 \* ", _code(k))
+    wide = [1e154, 1e154]
+    @test !isfinite(sum(abs2, wide))
+    @test k(wide, 0.0, 1.0) == literal(wide, 0.0, 1.0)
+    @test isfinite(k(wide, 0.0, 1.0))
     for y in (Y, Float64[])
         @test k(y, 0.2, 0.7) ≈ literal(y, 0.2, 0.7) rtol = 1e-14
         g = Enzyme.autodiff(Enzyme.Reverse, Enzyme.Const(k), Enzyme.Active,
