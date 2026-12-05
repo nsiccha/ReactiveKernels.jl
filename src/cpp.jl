@@ -32,6 +32,17 @@ mutable struct _CppHelpers
 end
 _CppHelpers() = _CppHelpers(String[], Dict{Any,Any}(), "kernel")
 
+# A local's C++ storage keeps the ownership of the value that declared it, while
+# its `_CppValue.owned` says whether its current value may be written
+# (`_cpp_set_owned!`). One emission shares the storage ownership of each local
+# whose value's ownership departed from it, and the C++ names of the locals
+# whose ownership changed, in order.
+struct _CppOwnership
+    storage::Dict{String,Any}
+    changes::Vector{String}
+end
+_CppOwnership() = _CppOwnership(Dict{String,Any}(), String[])
+
 mutable struct _CppContext
     locals::Dict{Symbol,Any}
     source_module::Module
@@ -48,10 +59,11 @@ mutable struct _CppContext
     # Locals a branch leaves without one storage on every path (`_cpp_branch_locals!`),
     # with the reason a read of them after the branch refuses.
     unbound::Dict{Symbol,String}
+    ownership::_CppOwnership
 end
 _CppContext(mod::Module = Main) = _CppContext(Dict{Symbol,Any}(), mod, nothing,
     String[], Set{String}(), String[], Any[], Dict{Symbol,Any}(), Set{Symbol}(), _CppHelpers(),
-    Dict{Symbol,String}())
+    Dict{Symbol,String}(), _CppOwnership())
 
 _cpp_error(ctx, parts...) = throw(CppEmissionError(string(parts...) *
     (isempty(ctx.stack) ? "" : " (in " * join(reverse(ctx.stack), ", called from ") * ")")))
@@ -177,7 +189,7 @@ function _cpp_subcontext(ctx; mod = ctx.source_module, captures = ctx.captures,
     locals === nothing && (locals = copy(ctx.locals))
     locals[_CPP_MODE_KEY] = get(ctx.locals, _CPP_MODE_KEY, :exceptions)
     _CppContext(locals, mod, captures, String[], ctx.taken, ctx.stack, Any[], declarations,
-                ctx.features, ctx.helpers, unbound)
+                ctx.features, ctx.helpers, unbound, ctx.ownership)
 end
 function _cpp_lambda(ctx, body; locals = nothing, mod = ctx.source_module,
                      captures = ctx.captures, arguments = Symbol[])
@@ -187,12 +199,20 @@ function _cpp_lambda(ctx, body; locals = nothing, mod = ctx.source_module,
         operand = child.locals[name]
         operand isa _CppValue || continue
         binding = _cpp_name!(child, name)
-        declaration = operand.T <: AbstractArray ? "auto&& " : "auto "
+        # A parameter the body rebinds needs storage of its own: assigning a
+        # reference would rebind the caller's local, which Julia leaves alone.
+        rebound = _cpp_rebinds(body, name)
+        declaration = operand.T <: AbstractArray && !rebound ? "auto&& " : "auto "
         _cpp_line!(child, declaration * binding * " = " * operand.code * ";")
         child.locals[name] = _CppValue(binding, operand.T, operand.owned)
+        # The exception runtime's own storage copies an owned vector, which Julia
+        # shares with the caller: writing the copy refuses, as for a copied input.
+        rebound && !_cpp_is_portable(ctx) && _cpp_set_owned!(child, name, _cpp_borrowed(operand.T))
     end
     borrowed_names = Set(v.code for v in values(child.locals) if v isa _CppValue && v.T <: AbstractArray)
+    mark = length(ctx.ownership.changes)
     value = _cpp_body!(child, body; result = true)
+    _cpp_settle_owned!(ctx, mark)
     escaping = Any[child.returns...; value]
     !_cpp_is_portable(ctx) && any(v -> v isa _CppValue && v.T <: AbstractArray && v.owned && v.code in borrowed_names, escaping) &&
         _cpp_error(ctx, "returning an existing owned-array alias from a source helper is not translated yet")
@@ -208,12 +228,87 @@ function _cpp_lambda(ctx, body; locals = nothing, mod = ctx.source_module,
     code = _cpp_wrap(ctx, child.lines, T; owned)
     _CppValue(code, T, owned)
 end
+# Whether `body` may assign `name` itself rather than an element, at any depth
+# but a nested function's: a loop or conditional assigns an enclosing local.
+function _cpp_rebinds(body, name)
+    body isa Expr || return false
+    body.head in (:function, :(->)) && return false
+    body.head in (:(=), :(+=), :(-=), :(*=), :(/=)) && name in _cpp_local_names(body.args[1]) && return true
+    any(x -> _cpp_rebinds(x, name), body.args)
+end
+# Whether ownerships `a` and `b` of a `T` differ for an array it holds; a scalar's
+# ownership means nothing.
+_cpp_owned_differs(T, a, b) = T <: Union{Tuple,NamedTuple} ?
+    any(i -> _cpp_owned_differs(fieldtype(T, i), _cpp_field_owned(a, i), _cpp_field_owned(b, i)), 1:fieldcount(T)) :
+    _cpp_has_array(T) && !(T <: AbstractUnitRange) && a != b
+_cpp_borrowed(T) = _cpp_common_owned(T, [false])
+_cpp_storage_owned(ctx, v::_CppValue) = get(ctx.ownership.storage, v.code, v.owned)
+function _cpp_set_owned!(ctx, name, owned)
+    v = ctx.locals[name]
+    _cpp_owned_differs(v.T, v.owned, owned) || return v
+    get!(ctx.ownership.storage, v.code, v.owned)
+    push!(ctx.ownership.changes, v.code)
+    ctx.locals[name] = _CppValue(v.code, v.T, owned)
+end
+# The code storing `value` in the existing local `name`, whose storage has
+# ownership `storage`. Owned storage receives a copy of a borrowed array, so no
+# input is written through the local; the local's value is then borrowed, and
+# writing it refuses as writing the input does. A borrowed local of the
+# exception runtime, a view, cannot keep an owned array alive.
+function _cpp_stored(ctx, name, storage, value)
+    _cpp_owned_differs(value.T, storage, value.owned) || return value.code
+    if value.T <: Union{Tuple,NamedTuple}
+        held = _cpp_name!(ctx, :stored)
+        _cpp_line!(ctx, "auto " * held * " = " * value.code * ";")
+        fields = (_cpp_stored(ctx, name, _cpp_field_owned(storage, i),
+                              _CppValue("std::get<$(i-1)>($held)", fieldtype(value.T, i), _cpp_field_owned(value.owned, i)))
+                  for i in 1:fieldcount(value.T))
+        return "std::make_tuple(" * join(fields, ", ") * ")"
+    end
+    if storage !== true
+        _cpp_is_portable(ctx) && return value.code
+        _cpp_error(ctx, "local `$name` holds a borrowed array and is assigned an owned one; ",
+                   "the exception runtime has no C++ local for both yet")
+    end
+    value.T <: AbstractMatrix && push!(ctx.features, :matrix)
+    "rk_cpp::copy(" * value.code * ")"
+end
+# Paths not merged one by one (a lambda's body, a let, a loop's iterations) may
+# have changed the ownership of an existing local since `mark`: its value is
+# borrowed after them. Returns whether any local was demoted.
+function _cpp_settle_owned!(ctx, mark)
+    changed = Set(@view ctx.ownership.changes[mark+1:end])
+    isempty(changed) && return false
+    demoted = false
+    for name in collect(keys(ctx.locals))
+        v = ctx.locals[name]
+        v isa _CppValue && v.code in changed || continue
+        _cpp_owned_differs(v.T, v.owned, _cpp_borrowed(v.T)) || continue
+        _cpp_set_owned!(ctx, name, _cpp_borrowed(v.T))
+        demoted = true
+    end
+    demoted
+end
+# After a conditional an existing local's value may be written only where every
+# path that completes (`paths`, their locals) leaves it writable.
+function _cpp_merge_owned!(ctx, paths)
+    isempty(paths) && return
+    for name in collect(keys(ctx.locals))
+        v = ctx.locals[name]
+        v isa _CppValue || continue
+        values = [get(path, name, nothing) for path in paths]
+        all(x -> x isa _CppValue && x.code == v.code, values) || continue
+        _cpp_set_owned!(ctx, name, _cpp_common_owned(v.T, [x.owned for x in values]))
+    end
+end
 function _cpp_bind!(ctx, name::Symbol, value::_CppValue)
     if haskey(ctx.locals, name)
         old = _cpp_value(ctx, ctx.locals[name])
         old.T == value.T || _cpp_error(ctx, "local `$name` changes type from ", old.T, " to ", value.T)
-        _cpp_line!(ctx, old.code * " = " * value.code * ";")
-        return old
+        ctx.locals[name] isa _CppValue || (_cpp_line!(ctx, old.code * " = " * value.code * ";"); return old)
+        storage = _cpp_storage_owned(ctx, old)
+        _cpp_line!(ctx, old.code * " = " * _cpp_stored(ctx, name, storage, value) * ";")
+        return _cpp_set_owned!(ctx, name, _cpp_common_owned(old.T, (storage, value.owned)))
     end
     code = _cpp_name!(ctx, name)
     _cpp_line!(ctx, "auto " * code * " = " * value.code * ";")
@@ -418,6 +513,17 @@ function _cpp_branch_locals!(ctx, arms; value = false)
     end
     nothing
 end
+# Lower a loop by `lower` until the ownership of the existing locals at its head
+# is stable. A local whose value an iteration may leave borrowed, or owned
+# again, is borrowed at the head and after the loop, so no statement writes
+# what a later iteration may have made an input.
+function _cpp_loop!(lower, ctx)
+    while true
+        mark = length(ctx.ownership.changes)
+        lowered = lower()
+        _cpp_settle_owned!(ctx, mark) || return lowered
+    end
+end
 function _cpp_body!(ctx, body; result = false)
     _cpp_collect_declarations!(ctx, body)
     statements = body isa Expr && body.head === :block ?
@@ -471,6 +577,8 @@ function _cpp_statement!(ctx, ex)
             left = _cpp_body!(child, ex.args[2])
             append!(ctx.lines, "  " .* child.lines)
             append!(ctx.returns, child.returns)
+            paths = Dict{Symbol,Any}[]
+            _cpp_is_bottom(left) || _cpp_exits(ex.args[2]) || push!(paths, child.locals)
             right = nothing
             if length(ex.args) == 3
                 _cpp_line!(ctx, "} else {")
@@ -478,8 +586,12 @@ function _cpp_statement!(ctx, ex)
                 right = _cpp_body!(child, ex.args[3])
                 append!(ctx.lines, "  " .* child.lines)
                 append!(ctx.returns, child.returns)
+                _cpp_is_bottom(right) || _cpp_exits(ex.args[3]) || push!(paths, child.locals)
+            else
+                push!(paths, copy(ctx.locals))
             end
             _cpp_line!(ctx, "}")
+            _cpp_merge_owned!(ctx, paths)
             return _cpp_is_bottom(left) && _cpp_is_bottom(right) ? _CppValue("", Union{}) : nothing
         elseif ex.head === :for
             iterator = ex.args[1]
@@ -493,19 +605,22 @@ function _cpp_statement!(ctx, ex)
             element = eltype(iterable.T)
             iterator_type = element <: Union{AbstractFloat,Integer,Bool} ? _cpp_type(element) : "auto&"
             _cpp_line!(ctx, "for (const " * iterator_type * " " * name * " : " * sequence * ") {")
-            child = _cpp_subcontext(ctx)
-            _cpp_shadow_locals!(child, ex.args[2]; keep = Set([iterator.args[1]]))
-            delete!(child.locals, iterator.args[1])
-            delete!(child.declarations, iterator.args[1])
-            _cpp_collect_declarations!(child, ex.args[2])
-            iteration = _CppValue(name, eltype(iterable.T))
-            if haskey(child.declarations, iterator.args[1]) &&
-                    !(iteration.T <: child.declarations[iterator.args[1]])
-                _cpp_assign!(child, iterator.args[1], iteration)
-            else
-                child.locals[iterator.args[1]] = iteration
+            child = _cpp_loop!(ctx) do
+                local child = _cpp_subcontext(ctx)
+                _cpp_shadow_locals!(child, ex.args[2]; keep = Set([iterator.args[1]]))
+                delete!(child.locals, iterator.args[1])
+                delete!(child.declarations, iterator.args[1])
+                _cpp_collect_declarations!(child, ex.args[2])
+                local iteration = _CppValue(name, eltype(iterable.T))
+                if haskey(child.declarations, iterator.args[1]) &&
+                        !(iteration.T <: child.declarations[iterator.args[1]])
+                    _cpp_assign!(child, iterator.args[1], iteration)
+                else
+                    child.locals[iterator.args[1]] = iteration
+                end
+                _cpp_body!(child, ex.args[2])
+                child
             end
-            _cpp_body!(child, ex.args[2])
             append!(ctx.lines, "  " .* child.lines)
             append!(ctx.returns, child.returns)
             _cpp_line!(ctx, "}")
@@ -516,11 +631,14 @@ function _cpp_statement!(ctx, ex)
             _cpp_collect_declarations!(declarations, ex.args[1])
             isempty(declarations.declarations) || _cpp_error(ctx,
                 "local declarations in a while condition are not translated yet")
-            condition = _cpp_boolean(ctx, _cpp_lambda(ctx, ex.args[1]))
+            condition, child = _cpp_loop!(ctx) do
+                local condition = _cpp_boolean(ctx, _cpp_lambda(ctx, ex.args[1]))
+                local child = _cpp_subcontext(ctx)
+                _cpp_shadow_locals!(child, ex.args[2])
+                _cpp_body!(child, ex.args[2])
+                condition, child
+            end
             _cpp_line!(ctx, "while (" * condition * ") {")
-            child = _cpp_subcontext(ctx)
-            _cpp_shadow_locals!(child, ex.args[2])
-            _cpp_body!(child, ex.args[2])
             append!(ctx.lines, "  " .* child.lines)
             append!(ctx.returns, child.returns)
             _cpp_line!(ctx, "}")
@@ -613,7 +731,9 @@ function _cpp_expr(ctx, ex)
                 end
             end
             _cpp_shadow_locals!(child, ex.args[2]; keep = bound)
+            mark = length(ctx.ownership.changes)
             value = _cpp_body!(child, ex.args[2]; result = true)
+            _cpp_settle_owned!(ctx, mark)
             return _CppValue(_cpp_wrap(ctx, child.lines, value.T; owned = value.owned), value.T, value.owned)
         end
         return _cpp_lambda(ctx, ex)
