@@ -53,6 +53,24 @@ fresh array of zeros of its shape. `size(v)` of a vector is `(length(v),)`,
 and `size(v, d)` is its length for `d == 1`, 1 for a later dimension, and an
 error for `d < 1` (status 3, as for a matrix).
 
+`view(v, a:b)` of a vector reads its elements `a` to `b` (ReactiveKernels
+0.1.546 and later). Unlike `v[a:b]`, it does not copy where it can: the
+portable runtime reads them in place, and the exception runtime, whose vectors
+are `std::vector`, copies them. The slice is read-only in both, so a write
+through it raises `CppEmissionError` rather than letting a copy stand in for
+Julia's write to the parent. A range outside `v` is the bounds error (status
+3, or `std::out_of_range`) where Julia throws a `BoundsError`; an empty range
+reads nothing. A view by other indices or of a matrix raises
+`CppEmissionError`.
+
+## Input checks
+
+An `input_check!` callback runs in C++ when its package translates it
+(ReactiveKernels 0.1.546 and later), as ReactiveKernelsPPL translates its
+check of the packed point: a wrong length there returns status 2. A plan with
+any other callback raises `CppEmissionError` naming it, rather than being
+emitted without the check.
+
 ## Integers and conversions
 
 `UInt64` and `UInt32` are scalar types of both runtimes and both ABIs

@@ -1050,9 +1050,7 @@ function _cpp_call(ctx, f, args)
     f === error && return _cpp_throw!(ctx, Any[_cpp_exception(ctx, ErrorException, args)])
     _cpp_exception_info(f) === nothing || return _cpp_exception(ctx, f, args)
     if f === _input_check
-        check = first(args)
-        _authored_check(check) || _cpp_error(ctx, "non-authored input check is not translated yet")
-        _cpp_authored_check(ctx, check, args[2:end])
+        _cpp_input_check(ctx, first(args), args[2:end])
         return _CppValue("", Nothing)
     elseif _authored_check(f)
         _cpp_authored_check(ctx, f, args)
@@ -1205,6 +1203,8 @@ function _cpp_call(ctx, f, args)
         code = "rk_cpp::at(" * a.code * ", " * _cpp_index(ctx, index) * ")"
         eltype(a.T) === Bool && (code = "static_cast<bool>($code)")
         return _CppValue(code, eltype(a.T))
+    elseif f === view
+        return _cpp_view(ctx, args)
     elseif f === size
         return _cpp_matrix_size(ctx, args)
     elseif f === Ref
@@ -1550,16 +1550,29 @@ function _cpp_authored_check(ctx, ::_AuthoredCallCheck{Types,Names}, args) where
     nothing
 end
 
+# A plan input check runs as the check it is: an authored declaration's type
+# check, or a package's own check that translates through
+# `_cpp_external_call` (ReactiveKernelsPPL's packed-length check). A check
+# with neither has no C++ to run, so the plan is refused rather than emitted
+# without it.
+function _cpp_input_check(ctx, f, args)
+    if _authored_check(f)
+        _cpp_authored_check(ctx, f, args)
+    else
+        _cpp_external_call(ctx, f, args) === nothing && _cpp_error(ctx,
+            "the input check `", f, "` has no C++ translation")
+    end
+    nothing
+end
+
 function _cpp_plan_body!(ctx, plan::Plan, values)
-    all(c -> _authored_check(c.f), plan.checks) || _cpp_error(ctx,
-        "non-authored plan input checks are not translated yet")
     pending = copy(plan.checks)
     function check_ready!()
         for check in copy(pending)
             all(a -> !(a isa Value) || haskey(values, canon_id(plan.graph, a.id)), check.args) || continue
             args = Any[a isa Value ? values[canon_id(plan.graph, a.id)] :
                        _cpp_literal(ctx, a) for a in check.args]
-            _cpp_authored_check(ctx, check.f, args)
+            _cpp_input_check(ctx, check.f, args)
             deleteat!(pending, findfirst(c -> c === check, pending))
         end
     end
@@ -1609,7 +1622,7 @@ function _cpp_plan_body!(ctx, plan::Plan, values)
         pop!(ctx.stack)
         check_ready!()
     end
-    isempty(pending) || _cpp_error(ctx, "authored argument check has unavailable inputs")
+    isempty(pending) || _cpp_error(ctx, "an input check has unavailable inputs")
     Any[values[canon_id(plan.graph, v.id)] for v in plan.want]
 end
 function _cpp_plan_call(ctx, plan, args)

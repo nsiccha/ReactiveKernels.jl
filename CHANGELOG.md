@@ -16,6 +16,21 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.546
+
+`cpp_source` translates `view(v, a:b)` of a vector, which a ReactiveKernelsPPL
+declared array `b[1:K]` reads its coordinates through. The portable runtime
+reads the elements in place; the exception runtime, whose vectors are
+`std::vector`, copies them. The slice is read-only in both, so a write through
+it raises `CppEmissionError`. A range outside `v` is the bounds error (status
+3, or `std::out_of_range`) where Julia throws a `BoundsError`. A view by other
+indices, or of a matrix, raises `CppEmissionError`.
+
+An `input_check!` callback now runs in C++ when its package translates it
+through `_cpp_external_call`, as ReactiveKernelsPPL does for its check of the
+packed point. A plan with any other callback still raises `CppEmissionError`,
+which now names the callback.
+
 ## 0.1.545
 
 The maintained C++ exporter, `benchmark/cpp_export/export.py`, compiles for
