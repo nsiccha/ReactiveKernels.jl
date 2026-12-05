@@ -110,6 +110,47 @@ end
     total = column_squares(table)
     return total
 end
+@kernel checked_array_type(x) = begin
+    table = hcat(x, x)
+    total = column_squares(table)
+    return total
+end
+@kernel checked_fill_type(x, n::Int) = begin
+    column = fill(x, n)
+    table = hcat(column, column)
+    total = column_squares(table)
+    return total
+end
+@kernel checked_fill_matrix(x, m::Int, n::Int) = begin
+    table = fill(x, m, n)
+    total = column_squares(table)
+    return total
+end
+@kernel checked_array_events(groups) = begin
+    values = plate(eachindex(groups)) do i
+        table = hcat(groups[i], groups[i])
+        column_squares(table)
+    end
+    total::Float64 = sum(values)
+    return total
+end
+# A user check can observe the concrete storage; only authored formal type
+# checks can use a recipe's represented type without materializing it.
+dense_strides(table) = (strides(table) == (1, size(table, 1)) ||
+    throw(ArgumentError("dense column-major storage required")); nothing)
+@kernel storage_checked_columns(table) = begin
+    entries = plate(eachindex(table)) do i
+        abs2(table[i])
+    end
+    total = sum(entries)
+    return total
+end
+ReactiveKernels.input_check!(storage_checked_columns, :table, dense_strides, :table)
+@kernel storage_checked_array(x) = begin
+    table = hcat(x, x)
+    total = storage_checked_columns(table)
+    return total
+end
 @kernel partial_broadcast(x, y) = begin
     transformed = x .+ y
     value = transformed[1]
@@ -368,6 +409,53 @@ end
     @test shape.depth > 0
 end
 
+@testset "composed arrays retain their authored argument types" begin
+    checked = prepare(checked_array_type)
+    filled = prepare(checked_fill_type)
+    for x in ([0.2, 0.4], Float64[])
+        @test checked(x) ≈ 2sum(abs2, x; init=0.0)
+        @test prepare(storage_checked_array)(x) ≈ 2sum(abs2, x; init=0.0)
+        @test filled(0.6, length(x)) ≈ 2length(x) * 0.6^2
+    end
+    for x in (Float32[0.2, 0.4], Float32[])
+        table = hcat(x, x)
+        reference = try prepare(column_squares)(table); nothing catch e; e end
+        err = try checked(x); nothing catch e; e end
+        @test reference isa MethodError && err isa MethodError
+        @test err.f == reference.f
+        @test only(err.args) isa Matrix{Float32}
+        @test err.args == reference.args
+        fillerr = try filled(0.6f0, length(x)); nothing catch e; e end
+        @test fillerr isa MethodError && fillerr.f == reference.f
+        @test only(fillerr.args) == fill(0.6f0, length(x), 2)
+    end
+    # Even shapes delegated to Base keep its result or its original error.
+    # The huge shape has no entries, so this never requests a large buffer.
+    matrix = prepare(checked_fill_matrix)
+    reference = prepare(column_squares)
+    for dims in ((2, 0), (-1, 0), (typemax(Int), 0))
+        expected = try reference(fill(0.6, dims)) catch err; err end
+        actual = try matrix(0.6, dims...) catch err; err end
+        if expected isa Exception
+            @test typeof(actual) === typeof(expected)
+            @test sprint(showerror, actual) == sprint(showerror, expected)
+        else
+            @test actual == expected
+        end
+    end
+    # A rejected argument inside an empty outer plate is never evaluated.
+    empty_groups = Vector{Float32}[]
+    @test prepare(checked_array_events)(empty_groups) == 0.0
+    @test prepare(checked_array_events; bound=(;groups=empty_groups))() == 0.0
+    @test_throws MethodError prepare(checked_array_events)([Float32[]])
+    # Querying an intermediate still returns its authored, owned dense array.
+    x = Float32[0.2, 0.4]
+    table = prepare(checked_array_type; want=:table)(x)
+    @test table isa Matrix{Float32} && table == hcat(x, x)
+    table[1, 1] = 9
+    @test x == Float32[0.2, 0.4]
+end
+
 function event_allocations(groups, spec=event_columns)
     k = prepare(spec; bound=(; groups))
     ad = prepare_ad(k, AutoEnzyme(; mode=Enzyme.Reverse), 0.6; active=:scale)
@@ -589,7 +677,7 @@ wide_lane_q(xs, y, off, q) = [sum((-2sum(xs[k][g] .* (y[g] .- wide_lane_mean(xs,
     for (width, spec) in ((31, wide_lane31), (32, wide_lane32), (40, wide_lane40))
         xs = [[[0.01k * g + 0.1j for j in 1:lens[g]] for g in eachindex(lens)] for k in 1:width]
         y = [[0.2j - 0.1g for j in 1:lens[g]] for g in eachindex(lens)]
-        off = 0.1 .* eachindex(lens)
+        off = collect(0.1 .* eachindex(lens))
         q = 0.05 .* sin.(1:width)
         k = prepare(spec; type_stability=:error)
         @test occursin("_cell_array_broadcast", string(code_expr(k)))
@@ -1141,7 +1229,7 @@ end
     for (length, spec) in ((8, chain_lane8), (80, chain_lane80))
         xs = [[[0.01k * g + 0.1j for j in 1:lens[g]] for g in eachindex(lens)] for k in 1:length]
         y = [[0.2j - 0.1g for j in 1:lens[g]] for g in eachindex(lens)]
-        off = 0.1 .* eachindex(lens)
+        off = collect(0.1 .* eachindex(lens))
         q = 0.05 .* sin.(1:length)
         k = prepare(spec; type_stability=:error)
         @test occursin("_cell_array_broadcast", string(code_expr(k)))

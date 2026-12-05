@@ -52,6 +52,63 @@ nodes(ex) = 1
 native_total(xs) = sum(abs2, xs)
 error_text(f) = try f(); "no error" catch err; sprint(showerror, err) end
 struct CustomProofVector <: AbstractVector{Float64} end
+struct CustomProofIndices <: AbstractVector{Int} end
+
+shift_one(x) = x + 1
+function checked_chain()
+    # A nested typed formal already produced inside a cell, as in the
+    # Poisson log-rate cell. It checks the value instead of converting it.
+    cellgraph = Graph()
+    x = value!(cellgraph, :x, Any)
+    rate = value!(cellgraph, :rate, Float64;
+        declaration = RK._AuthoredDeclaration(Float64, :input))
+    squared = value!(cellgraph, :squared, Any)
+    add!(cellgraph, (x,) => (rate,), identity)
+    add!(cellgraph, (rate,) => (squared,), abs2)
+    checked = prepare(plan(cellgraph; have = (x,), want = (squared,)))
+
+    prefix = Graph()
+    x = value!(prefix, :x, Any)
+    shifted = value!(prefix, :shifted, Any)
+    add!(prefix, (x,) => (shifted,), shift_one)
+    shift = prepare(plan(prefix; have = (x,), want = (shifted,)))
+
+    graph = Graph()
+    xs = value!(graph, :xs, Vector;
+        declaration = RK._AuthoredDeclaration(Vector, :input))
+    ys = value!(graph, :shifted, Any)
+    zs = value!(graph, :result, Any)
+    add!(graph, (xs,) => (ys,), RK._authored_plate_op(shift, ()))
+    add!(graph, (ys,) => (zs,), RK._authored_plate_op(checked, ()))
+    plan(graph; have = (xs,), want = (zs,))
+end
+native_rate(rate::Float64) = rate * rate
+
+@testset "composed plates retain computed formal type checks" begin
+    selected = checked_chain()
+    stages = [r for r in selected.recipes if r.op isa RK._AuthoredPlateOp]
+    @test length(stages) == 2
+    inner = last(stages).op.kernel.plan
+    have = Set(RK.canon_id(inner.graph, v.id) for v in inner.have)
+    @test any(c -> c.f isa RK._AuthoredInputCheck &&
+        !(RK.canon_id(inner.graph, c.input) in have), inner.checks)
+    @test RK._plate_guards_ordered(inner)
+    @test RK._plate_guards_proven(inner, [Float64])
+    @test !RK._plate_guards_proven(inner, [Int])
+    lowered = RK._lowering_plan(selected)
+    @test count(r -> r.op isa RK._AuthoredPlateOp, lowered.recipes) == 1
+    k = prepare(selected)
+    for n in (0, 3, 129)
+        xs = collect(range(0.5; step=0.25, length=n))
+        @test k(xs) == native_rate.(xs .+ 1)
+    end
+    @test isempty(k(Int[]))
+    @test_throws MethodError k([1, 2])
+    @test_throws MethodError native_rate.([1, 2] .+ 1)
+    @test k([1.0, 2.0]) == [4.0, 9.0]
+    @test nodes(code_expr(prepare(selected; exemplars=(ones(3),)))) ==
+        nodes(code_expr(prepare(selected; exemplars=(ones(129),))))
+end
 
 @testset "plate guard proofs use enforced types and retain argument order" begin
     inner = cell(typed_rows)
@@ -89,6 +146,23 @@ struct CustomProofVector <: AbstractVector{Float64} end
     @test occursin("_AuthoredCallCheck", string(code_expr(specialized)))
     @test specialized([2.0, 3.0]) == [4.0, 9.0]
     @test generic([2.0, 3.0]) == [4.0, 9.0]
+    parent = [0.5, 1.0, 2.0, 3.0]
+    gathered = Base.SubArray(parent, ([4, 2, 4],))
+    nested = Base.SubArray(gathered, ([3, 1],))
+    for xs in (view(parent, 2:4), view(parent, 1:2:4), gathered, nested,
+               view(parent, 1:0), view(reshape(parent, 2, 2), :, 1))
+        @test RK._plate_guard_argument_type(typeof(xs)) === Float64
+        @test generic(xs) == abs2.(xs)
+    end
+    @test RK._plate_guard_argument_type(typeof(nested), true) === typeof(nested)
+    @test RK._plate_guard_argument_type(
+        SubArray{Float64,1,CustomProofVector,Tuple{Vector{Int}},false}) === Any
+    @test RK._plate_guard_argument_type(
+        SubArray{Float64,1,Vector{Float64},Tuple{CustomProofIndices},false}) === Any
+    @test RK._plate_guard_argument_type(
+        SubArray{Int,1,Vector{Float64},Tuple{Vector{Int}},false}) === Any
+    @test_throws MethodError generic(view([1, 2, 3], 1:2))
+    @test isempty(generic(view([1, 2, 3], 1:0)))
     @test_throws MethodError generic([2, 3])
     @test_throws MethodError generic(2)
     @test isempty(generic(Int[]))

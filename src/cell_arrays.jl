@@ -84,18 +84,22 @@ end
     a.value
 end
 @inline _cell_array_fill(value, dims...) = fill(value, dims...)
+@inline _cell_array_checked_fill(value, dims) =
+    _CellFill(value, size(fill(value, dims)))
 @inline function _cell_array_fill(value::T, dims::Vararg{Int,N}) where {T<:Union{Float32,Float64},N}
     # Invalid or overflowing dimensions keep Base's allocation path and its
     # original exception. The conservative byte limit also leaves huge empty
     # layouts to Base, without depending on version-specific Array internals.
+    # If Base accepts the shape, keep the same recipe type as the common path:
+    # a union of recipes and stored arrays loses inference when fills meet.
     limit = div(typemax(Int), sizeof(T))
     count = 1
     for dim in dims
-        0 <= dim <= limit || return fill(value, dims...)
+        0 <= dim <= limit || return _cell_array_checked_fill(value, dims)
         if dim == 0
             count = 0
         else
-            count <= div(limit, dim) || return fill(value, dims...)
+            count <= div(limit, dim) || return _cell_array_checked_fill(value, dims)
             count *= dim
         end
     end
@@ -478,7 +482,28 @@ function _cell_array_throws(x)
     x.head === :call && _cell_array_function(first(x.args)) in (throw, error)
 end
 
-function _cell_array_reads(x, names; alias=false, internal=false)
+# A nonescaping recipe represents the dense array its producer would have
+# returned. Authored argument checks see that type, not the compiler's private
+# representation. On failure, recreate the original arguments before running
+# the original check, preserving its MethodError and the value it reports.
+@inline _cell_array_authored_type(::Type{T}) where {T} = T
+@inline _cell_array_authored_type(::Type{<:_CellArray{T,N}}) where {T,N} = Array{T,N}
+
+@inline _cell_array_check_passes(::_AuthoredInputCheck{T}, value) where {T} =
+    _cell_array_authored_type(typeof(value)) <: T
+@generated function _cell_array_check_passes(::_AuthoredCallCheck{Types,Names},
+        args::Vararg{Any,N}) where {Types,Names,N}
+    foldr((i, tail) -> :(_cell_array_authored_type(typeof(args[$i])) <:
+        $(Types.parameters[i]) && $tail), 1:N; init=true)
+end
+@inline function _cell_array_input_check(check::C, args::Vararg{Any,N}) where {C,N}
+    _cell_array_check_passes(check, args...) && return nothing
+    _input_check(check, map(_cell_array_materialize, args)...)
+end
+_cell_array_authored_check(x::QuoteNode) = _cell_array_authored_check(x.value)
+_cell_array_authored_check(x) = _authored_check(x)
+
+function _cell_array_reads(x, names; alias=false, internal=false, authored_checks=false)
     _cell_array_has(x, names) || return true
     x isa Symbol && return alias
     x isa Expr || return true
@@ -492,11 +517,15 @@ function _cell_array_reads(x, names; alias=false, internal=false)
                 _symbol_in(x.args[2], names) && all(a -> !_cell_array_has(a, names), x.args[3:end])
         elseif fn === _cell_array_hcat
             return all(a -> a isa Symbol && a in names ||
-                _cell_array_reads(a, names; internal), x.args[2:end])
+                _cell_array_reads(a, names; internal, authored_checks), x.args[2:end])
         elseif fn === _cell_array_as
-            return _cell_array_reads(x.args[3], names; alias, internal)
+            return _cell_array_reads(x.args[3], names; alias, internal, authored_checks)
+        elseif fn in (_input_check, _cell_array_input_check) && length(x.args) >= 3 && authored_checks &&
+                _cell_array_authored_check(x.args[2])
+            return all(a -> !_cell_array_has(a, names) ||
+                a isa Symbol && _symbol_in(a, names), x.args[3:end])
         elseif fn === identity && length(x.args) == 2
-            return _cell_array_reads(x.args[2], names; alias, internal)
+            return _cell_array_reads(x.args[2], names; alias, internal, authored_checks)
         elseif fn === _cell_array_broadcast
             return _cell_array_broadcast_reads(x.args[2], names)
         elseif internal && fn === _authored_plate_marker
@@ -516,16 +545,16 @@ function _cell_array_reads(x, names; alias=false, internal=false)
             lane = _cell_array_lane_reads(fn, x, names)
             lane === nothing || return lane
         end
-        return all(a -> _cell_array_reads(a, names; internal), x.args)
+        return all(a -> _cell_array_reads(a, names; internal, authored_checks), x.args)
     elseif x.head === :if
-        return _cell_array_reads(first(x.args), names; internal) &&
-            all(a -> _cell_array_reads(a, names; alias, internal), x.args[2:end])
+        return _cell_array_reads(first(x.args), names; internal, authored_checks) &&
+            all(a -> _cell_array_reads(a, names; alias, internal, authored_checks), x.args[2:end])
     elseif x.head === :block
         return all(enumerate(x.args)) do (i, a)
-            _cell_array_reads(a, names; alias=alias && i == length(x.args), internal)
+            _cell_array_reads(a, names; alias=alias && i == length(x.args), internal, authored_checks)
         end
     end
-    all(a -> _cell_array_reads(a, names; internal), x.args)
+    all(a -> _cell_array_reads(a, names; internal, authored_checks), x.args)
 end
 
 function _cell_array_broadcast_reads(x, names)
@@ -646,6 +675,10 @@ function _lower_cell_arrays_native(body::Expr, recipes)
             name in changed && continue
             producer = _cell_array_statement_producer(sources[name])
             producer === nothing && continue
+            # A gather currently borrows a SubArray, which does not carry the
+            # original indexing result's concrete type. Keep a directly checked
+            # gather materialized until that representation records its type.
+            authored_checks = _cell_array_function(first(producer.args)) !== _cell_array_gather
             _cell_array_function(first(producer.args)) === _cell_array_gather &&
                 !(name in elementwise) && continue
             aliases = Set([name])
@@ -671,14 +704,14 @@ function _lower_cell_arrays_native(body::Expr, recipes)
                     # more than once (a plate's running total) is read here.
                     rhs = _symbol_in(lhs, repeated) ? ex.args[2] : get(sources, lhs, ex.args[2])
                     valid[] = _cell_array_reads(rhs, aliases; alias=_symbol_in(lhs, aliases),
-                        internal=rhs === ex.args[2])
+                        internal=rhs === ex.args[2], authored_checks)
                 elseif ex.head === :local && length(ex.args) == 1 &&
                         ex.args[1] isa Expr && ex.args[1].head === :(::)
                     return
                 elseif ex.head in (:block, :for, :while, :let, :if)
                     foreach(check, ex.args)
                 else
-                    valid[] = _cell_array_reads(ex, aliases; internal=true)
+                    valid[] = _cell_array_reads(ex, aliases; internal=true, authored_checks)
                 end
             end
             check(body)
@@ -690,7 +723,7 @@ function _lower_cell_arrays_native(body::Expr, recipes)
         end
     end
     isempty(replacements) && return body
-    _index_run_replace(body) do ex
+    lowered = _index_run_replace(body) do ex
         if ex.head === :local && length(ex.args) == 1
             typed = only(ex.args)
             typed isa Expr && typed.head === :(::) && _symbol_in(typed.args[1], changed) &&
@@ -708,6 +741,15 @@ function _lower_cell_arrays_native(body::Expr, recipes)
                 rhs = Expr(:call, _cell_array_ref(:_cell_array_as), declarations[lhs], rhs)
             end
             rhs === ex.args[2] || return Expr(:(=), lhs, rhs)
+        end
+        ex
+    end
+    _index_run_replace(lowered) do ex
+        if ex.head === :call && length(ex.args) >= 3 &&
+                _cell_array_function(first(ex.args)) === _input_check &&
+                _cell_array_authored_check(ex.args[2]) &&
+                any(a -> _cell_array_has(a, changed), ex.args[3:end])
+            return Expr(:call, _cell_array_ref(:_cell_array_input_check), ex.args[2:end]...)
         end
         ex
     end

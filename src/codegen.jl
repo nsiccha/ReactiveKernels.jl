@@ -2377,10 +2377,16 @@ function _clone_selected_checks!(graph::Graph, source::Plan, mapped, have)
         haskey(mapped, cid(check.input)) || return false
         all(a -> !(a isa Value) || haskey(mapped, cid(a)), check.args) || return false
         input = mapped[cid(check.input)]
-        # Ordinary input checks are attached to a HAVE boundary. If composition
-        # makes that input computed, keep the original cell instead of dropping
-        # its check or moving it before the value exists.
-        check.f isa _AuthoredCallCheck || canon_id(graph, input.id) in have_ids || return false
+        # A cloned internal formal keeps its declaration: `_plan_checks`
+        # recreates its type check after the producer, before its readers.
+        # Other input checks belong to HAVE; keep their original cell when
+        # composition would turn that boundary into a computed value.
+        declaration = input.declaration
+        declared_check = check.f isa _AuthoredInputCheck &&
+            declaration !== nothing && declaration.role === :input &&
+            _plate_check_signature(check.f) == (declaration.type,)
+        check.f isa _AuthoredCallCheck || declared_check ||
+            canon_id(graph, input.id) in have_ids || return false
         f = check.f isa _AuthoredCallCheck ? typeof(check.f)(Tuple(
             mapped[cid(v)] for v in check.f.body if haskey(mapped, cid(v)))) : check.f
         args = map(a -> a isa Value ? mapped[cid(a)] : a, check.args)
@@ -2397,6 +2403,64 @@ function _contract_axis_value(value_types, g::Graph, value::Value)
     T = get(value_types(), canon_id(g, value.id), Any)
     T isa Type && isconcretetype(T) && _static_plate_axis_class(T) === :axis
 end
+
+_proven_number(T) = T isa Type && T !== Union{} && T <: Number
+
+function _plate_cell_always_number(op)
+    inner = _plate_body(op).plan
+    g = inner.graph
+    want = canon_id(g, only(inner.want).id)
+    any_inputs = Dict{ValueId,Any}(canon_id(g, v.id) => Any for v in inner.have)
+    types = _plate_contract_value_types(inner; have_types = any_inputs)
+    _proven_number(get(types, want, Any)) && return true
+    # Inference does not open a source operation's generated function for
+    # abstract arguments, so read the producing call itself.
+    r = get(inner.producer, want, nothing)
+    r === nothing ? false : _source_call_returns_number(r)
+end
+
+function _index_vector_value(g::Graph, value::Value)
+    ids = producers_of(g, value.id)
+    length(ids) == 1 || return false
+    r = g.recipes[only(ids)]
+    analyzed = _cell_native(r)
+    analyzed === nothing && return false
+    native, params, mod = analyzed
+    Meta.isexpr(native, :call, 2) && _cell_binding(native.args[1], mod) === Base.collect ||
+        return false
+    inner = native.args[2]
+    Meta.isexpr(inner, :call) || return false
+    f = _cell_binding(inner.args[1], mod)
+    f === Base.eachindex && length(inner.args) == 2 ||
+        f === Base.axes && length(inner.args) == 3 ||
+        f === Base.:(:) && length(inner.args) == 3
+end
+
+function _gather_axis_value(g::Graph, value::Value)
+    ids = producers_of(g, value.id)
+    length(ids) == 1 || return false
+    r = g.recipes[only(ids)]
+    _index_run_gather(r.op) && length(r.inputs) == 2 ||
+        r.op === _readonly_gather_runs && length(r.inputs) == 3 || return false
+    indices = r.inputs[2]
+    any(declaration -> declaration.type <: AbstractVector,
+        _authored_boundary_declarations(g, indices)) || _index_vector_value(g, indices)
+end
+
+function _source_call_returns_number(r::Recipe)
+    length(r.outputs) == 1 || return false
+    analyzed = _cell_native(r; outlined = true)
+    analyzed === nothing && return false
+    native, params, mod = analyzed
+    Meta.isexpr(native, :call) && !isempty(native.args) || return false
+    callee, arguments = native.args[1], native.args[2:end]
+    _native_callee_shadowed(callee, params) && return false
+    any(a -> Meta.isexpr(a, (:..., :parameters, :kw)), arguments) && return false
+    f = _cell_binding(callee, mod)
+    f isa Function || return false
+    _proven_number(_promote_op(f, ntuple(_ -> Any, length(arguments))...))
+end
+
 
 # Compose selected scalar DAGs only at code generation. The public graph and
 # Plan retain every named array node, so another WANT/HAVE query can still
@@ -2416,8 +2480,9 @@ function _compose_authored_plates(g::Graph, producer::Recipe, consumer::Recipe;
     # receiving the collection as one cell. Keep that binding boundary unless
     # an enforced source declaration, or a type inferred from enforced
     # declarations alone, proves a nonzero producer axis, or a declaration
-    # proves a numeric cell result. Metadata/exemplars alone do not constrain
-    # rebinding.
+    # proves a numeric cell result, or the cell's own operations return a
+    # number for any argument values (`_plate_cell_always_number`).
+    # Metadata/exemplars alone do not constrain rebinding.
     producer_atomic = _plate_atomic(producer.op)
     constrained_axis = any(enumerate(producer.inputs)) do (index, input)
         # Aliases share declarations enforced at their HAVE or bound boundary.
@@ -2425,11 +2490,13 @@ function _compose_authored_plates(g::Graph, producer::Recipe, consumer::Recipe;
         !(index in producer_atomic) && (any(
             declaration -> _static_plate_axis_class(declaration.type) === :axis,
             _authored_boundary_declarations(g, input)) ||
-            _contract_axis_value(value_types, g, input))
+            _contract_axis_value(value_types, g, input) || _index_vector_value(g, input) ||
+            _gather_axis_value(g, input))
     end
     result_declaration = only(_plate_body(producer.op).plan.want).declaration
     numeric_cell = result_declaration !== nothing &&
-                   result_declaration.type <: Number
+                   result_declaration.type <: Number ||
+                   !constrained_axis && _plate_cell_always_number(producer.op)
     constrained_axis || numeric_cell || return nothing
     scalar_graph = Graph()
     callvalues = Value[]
@@ -3938,6 +4005,14 @@ _authored_cell_contract(p::Plan) = !isempty(p.checks) || any(
     wrapper = getfield(getfield(T, :name), :wrapper)
     element = if wrapper === Array || wrapper === Base.RefValue
         getfield(T, :parameters)[1]
+    elseif wrapper === SubArray
+        E, _, P, I = getfield(T, :parameters)
+        # Base views read their parent's storage through their index tuple.
+        # Follow native storage and native integer indices only: an abstract
+        # element annotation or a custom indexing protocol is not evidence.
+        isconcretetype(I) && _plate_guard_argument_type(P) === E &&
+            all(_plate_guard_index_type, fieldtypes(I)) || return Any
+        E
     elseif T <: Tuple && isconcretetype(T) && fieldcount(T) > 0
         firsttype = fieldtype(T, 1)
         for i in 2:fieldcount(T)
@@ -3949,6 +4024,14 @@ _authored_cell_contract(p::Plan) = !isempty(p.checks) || any(
     end
     _plate_guard_primitive(element) ? element : Any
 end
+
+@inline function _plate_guard_index_type(::Type{I}) where {I}
+    T = _plate_guard_argument_type(I)
+    T === Any && (T = _plate_contract_range_element(I))
+    _plate_guard_primitive(T) && T <: Integer
+end
+@inline _plate_guard_index_type(::Type{Base.Slice{R}}) where {R} =
+    _plate_guard_index_type(R)
 
 # Static evidence starts before broadcastable; runtime guard reflection starts
 # after it. Do not infer the projected type from the source container alone.
@@ -4035,7 +4118,57 @@ _plate_check_signature(::_AuthoredCallCheck{T}) where {T} = Tuple(T.parameters)
 # to the selected plan. A computed argument must already precede every body
 # recipe through ordinary data dependencies; otherwise the dimensional
 # scheduler could hoist a body calculation before that argument throws.
-function _plate_guards_ordered(inner::Plan)
+# Primitive argument families for the guard that admits moving an argument
+# computation across another argument of an authored call.
+const _PLATE_MOVABLE_INPUT_TYPES = (Float64, Int64)
+_plate_nothrow(f, Ts) = try
+    Core.Compiler.is_nothrow(Base.infer_effects(f, Ts))
+catch
+    false
+end
+
+function _plate_movable_args(inner::Plan)
+    g = inner.graph
+    have = Set(canon_id(g, v.id) for v in inner.have)
+    movable = Dict{ValueId,Recipe}()
+    for check in inner.checks, a in check.args
+        a isa Value || continue
+        cid = canon_id(g, a.id)
+        cid in have && continue
+        r = get(inner.producer, cid, nothing)
+        r === nothing && continue
+        # A literal argument (`student_t(4.0, …)`'s `nu`) is a recipe without
+        # inputs, proven once and needing no guard term.
+        length(r.outputs) == 1 && !r.effectful && length(r.inputs) <= 3 || continue
+        all(v -> canon_id(g, v.id) in have, r.inputs) || continue
+        types = Iterators.product(ntuple(_ -> _PLATE_MOVABLE_INPUT_TYPES, length(r.inputs))...)
+        all(Ts -> _plate_nothrow(r.op, Ts), types) && (movable[cid] = r)
+    end
+    movable
+end
+
+function _plate_movable_guard(inner::Plan, type_of)
+    _plate_guards_ordered(inner; movable = Dict{ValueId,Recipe}()) && return Any[]
+    g = inner.graph
+    movable = _plate_movable_args(inner)
+    terms = Any[]
+    seen = Set{ValueId}()
+    for check in inner.checks, a in check.args
+        a isa Value || continue
+        r = get(movable, canon_id(g, a.id), nothing)
+        r === nothing && continue
+        for v in r.inputs
+            cid = canon_id(g, v.id)
+            cid in seen && continue
+            push!(seen, cid)
+            push!(terms, Expr(:call, GlobalRef(Core, :(<:)), type_of(cid),
+                              Union{_PLATE_MOVABLE_INPUT_TYPES...}))
+        end
+    end
+    terms
+end
+
+function _plate_guards_ordered(inner::Plan; movable = _plate_movable_args(inner))
     g = inner.graph
     have = Set(canon_id(g, v.id) for v in inner.have)
     ancestors = Dict{ValueId,Set{ValueId}}()
@@ -4056,15 +4189,22 @@ function _plate_guards_ordered(inner::Plan)
                                   if a isa Value && !(canon_id(g, a.id) in have)])
         # A shared later argument must not move before an earlier per-cell
         # argument that can throw. Independent argument computations keep
-        # the original call scheduler, even when both infer passing types.
+        # the original call scheduler, even when both infer passing types,
+        # unless one of the two cannot throw.
         for (i, a) in enumerate(computed), b in computed[i+1:end]
-            (a in get(ancestors, b, Set{ValueId}()) ||
+            (haskey(movable, a) || haskey(movable, b) ||
+             a in get(ancestors, b, Set{ValueId}()) ||
              b in get(ancestors, a, Set{ValueId}())) || return false
         end
         for a in check.args
             a isa Value || continue
             cid = canon_id(g, a.id)
-            cid in have && continue
+            (cid in have || haskey(movable, cid)) && continue
+            # An internal formal checks its produced value before readers of
+            # that value. Those readers already depend on its computation;
+            # unlike a call check, it orders no independent body or unused
+            # argument. The type proof still has to establish that it passes.
+            check.f isa _AuthoredInputCheck && continue
             check.f isa _AuthoredCallCheck || return false
             body = Set(canon_id(g, v.id) for v in check.f.body)
             for r in inner.recipes
@@ -4085,6 +4225,11 @@ function _plate_guards_proven(inner::Plan, argument_types)
     g = inner.graph
     actual = Dict(canon_id(g, v.id) => T for (v, T) in zip(inner.have, argument_types))
     types = _plate_contract_value_types(inner; have_types = actual)
+    # A moved argument's inputs must have the types its proof covers.
+    all(_plate_movable_guard(inner, cid -> get(types, cid, Any))) do term
+        T = term.args[2]
+        T isa Type && T !== Union{} && T <: term.args[3]
+    end || return false
     all(check -> _check_proven(g, check, types), inner.checks)
 end
 
@@ -4115,6 +4260,9 @@ function _plate_runtime_guard(inner::Plan, types)
                 Expr(:call, GlobalRef(Core, :(<:)), T, D))
             condition = condition === true ? test : Expr(:&&, condition, test)
         end
+    end
+    for test in _plate_movable_guard(inner, cid -> get(types, cid, Any))
+        condition = condition === true ? test : Expr(:&&, condition, test)
     end
     condition
 end
