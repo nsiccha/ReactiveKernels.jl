@@ -2759,23 +2759,9 @@ function _size_absent_responses!(plan::StructuralPlan, columns::AbstractDict)
             dims = (max(isempty(shape) ? 0 : first(dims), maximum(rows; init = 0)),
                 Base.tail(dims)...)
         end
-        cells = _absent_cell_shapes(plan, columns, r.response)
-        # The program needs a cell rank. The predictive law supplies its
-        # actual axes at the current parameter draw.
-        declared = get(plan.data_values.response_cell_ranks, r.response, nothing)
-        rank = declared
-        rank === nothing && (rank = _rebound_cell_ndims(plan, r.response))
-        rank === nothing && (rank = _computed_cell_rank(axis_plan, r))
-        if rank !== nothing && cells === nothing
-            cells = fill(ntuple(_ -> 1, rank), first(dims))
-        elseif rank !== nothing
-            n = _absent_cell_rank(cells)
-            declared !== nothing && n > declared && _fail(r.response,
-                "rank-$n operands exceed the declared cell rank $declared")
-            if rank > n
-                cells = NTuple{rank,Int}[ntuple(j -> j <= n ? s[j] : 1, rank) for s in cells]
-            end
-        end
+        cells = _ranked_absent_cells(plan, r.response,
+            _absent_cell_shapes(plan, columns, r.response), first(dims),
+            () -> _computed_cell_rank(axis_plan, r))
         for nm in names
             old = columns[nm]
             # A joint response's outcomes and a Multinomial's counts are
@@ -2785,14 +2771,53 @@ function _size_absent_responses!(plan::StructuralPlan, columns::AbstractDict)
         end
     end
     # A caller-owned law broadcasts over its own arguments, so only a dotted
-    # `@plate` cell's per-index data shape its absent observation.
+    # `@plate` cell (`y[i] .~ LogDensity.(f, loc[i], s)`) observes one array
+    # per index. Its cells take their rank as a family's cell does; with no
+    # per-index data, there is one cell per index of the values the cell
+    # reads per index.
     for p in plan.external_observations, nm in _external_observation_names(p)
-        nm in absent || continue
-        cells = _absent_cell_shapes(plan, columns, nm)
+        nm in absent && haskey(plan.cell_broadcasts, nm) || continue
+        shape = ()
+        for c in sort!(collect(intersect(operands, plan.cell_broadcasts[nm])))
+            c === nm && continue
+            ax = haskey(plate_axes, c) ? plate_axes[c] : axes(columns[c])
+            isempty(ax) && continue
+            shape = try
+                Base.Broadcast.broadcast_shape(shape, (first(ax),))
+            catch e
+                e isa DimensionMismatch || rethrow()
+                _fail(c, "column shape $(map(length, ax)) has a different number " *
+                    "of indices from the other values the absent observation " *
+                    "$nm reads per index: " * sprint(showerror, e))
+            end
+        end
+        cells = _ranked_absent_cells(plan, nm, _absent_cell_shapes(plan, columns, nm),
+            isempty(shape) ? 1 : length(only(shape)), () -> _computed_cell_rank(axis_plan, nm))
         cells === nothing && continue
         columns[nm] = _absent_cells(nm, Array{eltype(columns[nm]),_absent_cell_rank(cells)}, cells)
     end
     return columns
+end
+
+# The cells of the absent dotted-cell observation `name`. The program needs
+# their rank: the binding's declaration, else the rank the binding being
+# rebound observed, else `computed()`, the rank its per-index law arguments
+# are proven to have. Per-index data shape each cell (`cells`); without
+# them, each of the `n` cells has one entry per axis, and the law supplies
+# its actual axes at the current parameter draw. `cells` unchanged when no
+# rank is known.
+function _ranked_absent_cells(plan::StructuralPlan, name::Symbol, cells, n::Int, computed)
+    declared = get(plan.data_values.response_cell_ranks, name, nothing)
+    rank = declared
+    rank === nothing && (rank = _rebound_cell_ndims(plan, name))
+    rank === nothing && (rank = computed())
+    rank === nothing && return cells
+    cells === nothing && return fill(ntuple(_ -> 1, rank), n)
+    k = _absent_cell_rank(cells)
+    declared !== nothing && k > declared && _fail(name,
+        "rank-$k operands exceed the declared cell rank $declared")
+    rank > k || return cells
+    return NTuple{rank,Int}[ntuple(j -> j <= k ? s[j] : 1, rank) for s in cells]
 end
 
 _absent_cell_rank(cells) = isempty(cells) ? fieldcount(eltype(cells)) : length(first(cells))
@@ -2815,9 +2840,13 @@ function _response_cell_ranks(plan, declarations)
         _fail(:bind, "response_cell_ranks needs a named tuple or symbol-keyed dictionary")
     ranks = Dict{Symbol,Int}()
     for (name, rank) in pairs(declarations)
+        # A family's dotted cell (`y[i] .~ Normal.(…)`) is a response; a
+        # caller-owned law's (`y[i] .~ LogDensity.(f, …)`) an external
+        # observation. Either observes one array per index.
         name isa Symbol && haskey(plan.cell_broadcasts, name) &&
-            any(r -> r.response === name, plan.responses) || _fail(:bind,
-                "response_cell_ranks key $name must name a dotted plate likelihood")
+            (any(r -> r.response === name, plan.responses) ||
+             any(p -> name in _external_observation_names(p), plan.external_observations)) ||
+            _fail(:bind, "response_cell_ranks key $name must name a dotted plate likelihood")
         rank isa Integer && !(rank isa Bool) && 1 <= rank <= typemax(Int) ||
             _fail(name, "an array-valued response cell needs a positive integer rank")
         ranks[name] = rank
@@ -9838,7 +9867,8 @@ definition as data is refused, as for any definition. A rebinding keeps its
 plan's frozen values unless `frozen` replaces them; `frozen = nothing`
 evaluates every definition again.
 
-A dotted plate likelihood such as `y[i] .~ Normal.(mu[i], s)` can infer
+A dotted plate likelihood such as `y[i] .~ Normal.(mu[i], s)`, or a
+caller-owned law's `y[i] .~ LogDensity.(f, mu[i], s)`, can infer
 array cells on the first binding from the law arguments its cell reads per
 index: a collected location or scale, a cell local included. If their result
 types are opaque, pass `response_cell_ranks=(y=1,)` for vectors or `(y=2,)`

@@ -318,3 +318,97 @@ end
     @test prepare_predictive(build_kernel(hdeclared), hdeclared)(u, Xoshiro(17)) ==
         prepare_predictive(build_kernel(visible), visible)(u, Xoshiro(17))
 end
+
+# A caller-owned law observed in a dotted cell (`y[i] .~ LogDensity.(f, …)`)
+# holds one array per index as a family's cell does (snag
+# rkppl-response-c-db276459: BRM's kernel cell observed through
+# `_rk_observation_source!`). Its omitted observation takes its cell rank
+# from a declaration, from the binding being rebound, or from the law
+# arguments the cell computes per index, and binds on the fit's graph.
+ReactiveKernels.@kernel _aps_shifted(value, location, reference, scale) = begin
+    r = ((value - location) + reference) / scale
+    logdensity = (-0.5 * log(2pi) - log(scale)) - 0.5 * r * r
+    return logdensity
+end
+ReactiveKernels.@kernel _aps_reader(xs, a) = begin
+    cells = ReactiveKernels.plate(xs) do x
+        x .* a
+    end
+    return cells
+end
+_aps_law_cell(cell...) = quote
+    a ~ Normal(0, 0.7)
+    sigma ~ Exponential(0.9)
+    @plate for i in eachindex(x)
+        loc = x[i] .* a
+        $(cell...)
+        locs[i] = loc
+    end
+end
+
+@testset "an omitted caller-owned law's dotted cell binds its cells" begin
+    train0 = (; x = [[0.2, 0.5], [0.1], [0.7, -0.3, 0.4]],
+        reference = [[0.1, 0.4], [0.0], [-0.2, 0.3, 0.1]],
+        y = [[0.1, 0.4], [-0.1], [-0.2, 0.2, 0.5]])
+    design0 = (; x = [[0.3, 0.6, 0.9], [0.2], Float64[]],
+        reference = [[0.0, 0.1, 0.2], [0.3], Float64[]])
+    u = [0.3, log(0.8)]
+    a = u[1]
+    computed = _aps_law_cell(:(retained = reference[i] .* (1 + a)),
+        :(y[i] .~ LogDensity.(_aps_shifted, loc, retained, sigma)))
+    # A reader's cells as the law argument.
+    reader = quote
+        a ~ Normal(0, 0.7)
+        sigma ~ Exponential(0.9)
+        locs = _aps_reader(x, a)
+        @plate for i in eachindex(x)
+            y[i] .~ LogDensity.(_aps_shifted, locs[i], 0.0, sigma)
+        end
+    end
+    # The same law reading its per-index data directly: they shape each cell.
+    direct = _aps_law_cell(:(y[i] .~ LogDensity.(_aps_shifted, x[i] .* a, reference[i], sigma)))
+    for source in (computed, reader, direct)
+        # The reader's model reads no reference values.
+        train, design = source === reader ?
+            (Base.structdiff(train0, (; reference = 0)), Base.structdiff(design0, (; reference = 0))) :
+            (train0, design0)
+        base = lower_rkppl(source, train; conditioned = (:y,), mod = @__MODULE__)
+        fit = bind_data(base, train)
+        built = build_kernel(fit)
+        @test fit.columns[:y] == train.y
+        unbound = lower_rkppl(source, design; conditioned = (:y,), mod = @__MODULE__)
+        for bound in (bind_data(unbound, design; response_cell_ranks = Dict(:y => 1)),
+                bind_data(unbound, design), bind_data(fit, design))
+            y = bound.columns[:y]
+            @test y isa ReactiveKernelsPPL._AbsentCells{Vector{Float64}}
+            @test length(y) == length(design.x)
+            source === direct && @test size.(y) == size.(design.x)
+            # The fit's graph declares one vector per index for `y` and
+            # accepts the stand-in: its cell values evaluate on the design.
+            cut = Base.invokelatest(ReactiveKernels.prepare, built.spec;
+                have = (:unconstrained, _aps_ports(bound)...), want = :locs)
+            @test Base.invokelatest(cut, u, _aps_data(bound)...) ≈ design.x .* a
+        end
+        # A declared rank above the per-index data's pads their shapes; one
+        # below them is refused, as for a family's cell.
+        if source === direct
+            padded = bind_data(unbound, design; response_cell_ranks = (y = 2,))
+            @test size.(padded.columns[:y]) == [(3, 1), (1, 1), (0, 1)]
+            matrices = (; x = [reshape(xi, :, 1) for xi in design.x],
+                reference = [reshape(r, :, 1) for r in design.reference])
+            @test_throws "exceed the declared cell rank 1" bind_data(
+                lower_rkppl(source, matrices; conditioned = (:y,), mod = @__MODULE__),
+                matrices; response_cell_ranks = (y = 1,))
+        end
+        @test_throws "rank-2 array" bind_data(base, train; response_cell_ranks = (y = 2,))
+        @test_throws "dotted plate" bind_data(unbound, design; response_cell_ranks = (locs = 1,))
+    end
+    # An undotted caller-owned observation is no cell: it declares no rank.
+    whole = quote
+        a ~ Normal(0, 1)
+        y .~ LogDensity.(_aps_shifted, a, 0.0, 1.0)
+    end
+    @test_throws "dotted plate" bind_data(lower_rkppl(whole, (; y = [0.1, 0.2]);
+        conditioned = (:y,), mod = @__MODULE__), (; y = [0.1, 0.2]);
+        response_cell_ranks = (y = 1,))
+end

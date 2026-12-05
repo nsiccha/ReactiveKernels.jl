@@ -16,6 +16,19 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.1.347
+
+An observation of a caller-owned law in a dotted `@plate` cell,
+`y[i] .~ LogDensity.(f, loc[i], s)`, now holds one array per index on a
+binding that omits it, as a family's cell such as `y[i] .~ Normal.(loc[i], s)`
+does. `bind_data(plan, design; response_cell_ranks = (y = 1,))` accepts it,
+where it was refused with "must name a dotted plate likelihood". Without a
+declaration the rank comes from the binding being rebound, or from the law
+arguments the cell computes per index (a cell local, a reader's cells), as for
+a family's cell. The absent observation then has one cell per index, which
+the graph built from a binding that observed those cells accepts. Before, it
+stayed one flat absent value and that graph refused it.
+
 ## 0.1.346
 
 An authored alias that the lowering absorbs into the value it names, such as
