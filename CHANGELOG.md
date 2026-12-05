@@ -51,6 +51,8 @@ are recorded in the git history only.
   `8d569e33` with its declared libEnzyme build; `rk_ode_rk45_tol`
   differentiates both with either Enzyme.
 
+## 0.1.525
+
 `jax_source` modules trace a scalar index into an empty axis in code the
 module may never run: the body of a loop whose number of steps is data (a
 range with a data end, a padded or prepared-end range, a `while` loop with a
