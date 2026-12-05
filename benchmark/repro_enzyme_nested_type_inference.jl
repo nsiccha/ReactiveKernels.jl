@@ -3,7 +3,11 @@
 #   julia --startup-file=no --project=ENV benchmark/repro_enzyme_nested_type_inference.jl
 # No ReactiveKernels dependency, activity rules, or runtime-activity mode.
 # Runtime tuple lengths are deliberately heterogeneous. The guard computes
-# return-type metadata; this reduction does not establish the failure's cause.
+# return-type metadata with `Base._return_type`. Enzyme dogfood repairs this as
+# `:return_type_results` (snag nested-tuple-gua-ae92b745, dogfood 93fe0bca):
+# earlier dogfood raises EnzymeRuntimeActivityError for `ragged_tuples` and
+# `empty_tuples`. The script does not require the repair, so it still
+# reproduces the failure on an unrepaired build; it prints whether one is loaded.
 using Enzyme, Test
 
 @inline function tuple_element(::Type{T}) where {T}
@@ -62,6 +66,8 @@ end
 println("Julia ", VERSION, " commit=", Base.GIT_VERSION_INFO.commit_short)
 println("Enzyme ", pkgversion(Enzyme), " source=", pathof(Enzyme))
 println("libEnzyme ", Enzyme.dogfood_libenzyme())
+println("return_type_results repair: ", isdefined(Enzyme, :has_dogfood_repair) &&
+        Enzyme.has_dogfood_repair(:return_type_results))
 @assert Enzyme.dogfood_libenzyme().matches
 @testset "nested type-inference metadata under ordinary reverse" begin
     cases = (
