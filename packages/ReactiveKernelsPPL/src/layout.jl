@@ -78,13 +78,16 @@ function _layout_bound(plan::StructuralPlan, x; elementwise::Bool = false)
         end
         return nm
     end
-    # A definition reading sampled values remains a graph expression.
-    refs = _value_symbols(x)
+    # A definition reading sampled values remains a graph expression. A plate
+    # column (a cell's own bound, `lo[i]`, selected once per cell) reads its
+    # inputs, never its cell's arguments and locals (`_plate_column_reads`).
+    reads(ex) = _is_plate_column_expr(ex) ? _plate_column_reads(ex) : _value_symbols(ex)
+    refs = reads(x)
     function isdata(nm, seen = Set{Symbol}())
         _holds_bound_value(plan, plan.columns, nm) && return true
         nm in seen && return false
         haskey(exprs, nm) || return false
-        all(r -> isdata(r, union(seen, Set([nm]))), _value_symbols(exprs[nm]))
+        all(r -> isdata(r, union(seen, Set([nm]))), reads(exprs[nm]))
     end
     all(isdata, refs) || return x
     v = _eval_value_expr(x, lookup, :truncation_bound)

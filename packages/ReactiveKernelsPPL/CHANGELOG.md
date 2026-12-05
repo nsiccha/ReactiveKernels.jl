@@ -16,6 +16,18 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.1.345
+
+A plate cell's own data bounds (`x[i] ~ truncated(D, lo[i], hi[i])` and
+`restricted(D, lo[i], hi[i])`) are read from data per cell again, so entries
+that are infinite leave that cell unbounded on that side. Before, the layout
+did not recognise the cell's private bound column as data, gave every cell the
+finite interval transform, and refused the binding. A cell bound that reads a
+whole data vector (`restricted(Flat(), -Inf, upper)`) is now refused at
+binding, and the message asks for the cell's element (`upper[i]`); the binding
+accepted it before. Integer data bounds of a scalar truncation (`lo = 0`) bind
+and run; this needs ReactiveKernels 0.1.535, now the dependency floor.
+
 ## 0.1.344
 
 `to_wren` and `wren_source` translate three submodel uses they refused
