@@ -284,8 +284,10 @@ end
 
 Portable local owned arrays preserve aliases; `copy` allocates independent
 storage. Their allocations are released when the call returns, including an
-error return. Temporaries are retained until then, so allocation-heavy loops
-can increase peak memory. Scalar-element array scan carries are supported;
+error return. A loop also frees, as each iteration begins, what it allocated
+that no local assigned in it still holds (0.1.536 and later), so peak storage
+does not grow with the iteration count ([details](cpp-translations.md)).
+Scalar-element array scan carries are supported;
 owned buffers of tuples or nested arrays are rejected because their object
 lifetimes need additional lowering. Borrowed arrays remain read-only.
 

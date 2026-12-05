@@ -56,9 +56,18 @@ later). A local that holds an owned array and is assigned a borrowed input
 stores a copy, so the input is never written. Its value then counts as
 borrowed: writing it raises `CppEmissionError`, as writing the input does,
 also after a conditional or loop on some path through which it may have been
-assigned the input. Each such assignment allocates its copy, released when
-the call returns. The exception runtime has no local for an array that is
+assigned the input. Each such assignment allocates its copy. The exception runtime has no local for an array that is
 owned on one path and borrowed on another, and refuses one.
+
+In the portable runtime an array lives until the call returns, except in a
+loop (0.1.536 and later): `while` and `for` loops, scans, plates, generator
+reductions and a broadcast's element loop mark the call's storage before
+they start. When each iteration begins, and after the loop, they free what
+was allocated since the mark unless a local assigned in the loop still holds
+it, such as the new value of a rebound local or an alias of its previous
+one. Peak storage then follows the arrays one iteration keeps live, not the
+iteration count. Each iteration still allocates its new arrays, and a loop
+whose code allocates nothing gets no mark.
 
 A called kernel that rebinds its array parameter rebinds only its own: the
 caller's local keeps its value. In the exception runtime the parameter then

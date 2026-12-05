@@ -180,13 +180,6 @@ _cpp_portable_ode_runtime() = raw"""
 #define REACTIVEKERNELS_CPP_PORTABLE_ODE_HPP
 #include <boost/numeric/odeint.hpp>
 namespace rk_cpp {
-// Frees what the call allocated after `mark` (the newest owners).
-inline void release_to(context& ctx, owner* mark) {
-  while (ctx.first != mark) {
-    owner* next = ctx.first->next;
-    std::free(ctx.first->data); std::free(ctx.first); ctx.first = next;
-  }
-}
 // The state type Boost.odeint steps: `n` doubles owned by the call's context.
 struct ode_state {
   typedef double value_type;
