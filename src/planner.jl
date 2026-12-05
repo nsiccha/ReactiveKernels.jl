@@ -50,9 +50,10 @@ function _plan_checks(g::Graph, have, recipes, producer, want = ())
     have_ids = Set(canon_id(g, v.id) for v in have)
     available(a) = !(a isa Value) || (cid = canon_id(g, a.id); cid in have_ids || haskey(producer, cid))
     alternatives = _authored_call_alternatives(g)
-    checks = InputCheck[c for c in g.checks
-                        if _check_reads(g, c, have_ids, recipes, want, alternatives) &&
-                           all(available, c.args)]
+    selected = InputCheck[c for c in g.checks
+                          if _check_reads(g, c, have_ids, recipes, want, alternatives) &&
+                             all(available, c.args)]
+    checks = InputCheck[c for c in selected if !_call_check_proven(g, c, selected)]
     declarations = isempty(have) ? _NO_AUTHORED_DECLARATION_INDEX : _authored_declarations(g)
     for v in have, declaration in _authored_boundary_declarations(declarations, g, v)
         push!(checks, InputCheck(v.id, _AuthoredInputCheck{declaration.type,v.name}(), (v,)))
@@ -70,6 +71,40 @@ function _plan_checks(g::Graph, have, recipes, producer, want = ())
     end
     unique(checks)
 end
+# Whether a call's argument check is proven in `g`: each argument it reads
+# carries a declaration of a subtype of its formal's type, as a call is left
+# unguarded when it is spliced (`_kernel_add!`). A declared input is checked
+# where a plan takes or produces it (above), and a typed local converts where
+# it is assigned. A call spliced where its actuals had no declaration yet (an
+# endpoint's own graph, whose owner names and locals the owner declares) keeps
+# its check only in a graph where that proof is still missing.
+function _call_check_proven(g::Graph, c::InputCheck, selected = InputCheck[])
+    types = _call_check_types(c)
+    types === nothing && return false
+    anchor = canon_id(g, c.input)
+    # A selected check of a call whose body holds this call's boundary checks
+    # its own arguments before that body runs.
+    asserted(a::Value, T) = any(selected) do o
+        o === c && return false
+        otypes = _call_check_types(o)
+        otypes === nothing && return false
+        any(v -> canon_id(g, v.id) == anchor, o.f.body) || return false
+        any(zip(o.args, otypes)) do (b, U)
+            b isa Value && canon_id(g, b.id) == canon_id(g, a.id) && U <: T
+        end
+    end
+    all(zip(c.args, types)) do (a, T)
+        a isa Value && (_kernel_source_proves(g, a, T) || asserted(a, T))
+    end
+end
+function _call_check_types(c::InputCheck)
+    c.f isa _AuthoredCallCheck || return nothing
+    types = (typeof(c.f).parameters[1]::DataType).parameters
+    length(types) == length(c.args) && !any(T -> T isa Core.TypeofVararg, types) ||
+        return nothing
+    types
+end
+
 function _authored_boundary_declarations(g::Graph, value::Value)
     id = canon_id(g, value.id)
     unique(_AuthoredDeclaration[v.declaration for v in values(g.values)

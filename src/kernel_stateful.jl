@@ -768,15 +768,24 @@ function _kernel_endpoint_let_assigned!(names::Set{Symbol}, x)
     names
 end
 
-function _kernel_endpoint_lower_body(m::_KernelMethod, st::_KernelEndpointBuildState,
-                                     inverse)
-    statements, result = _kernel_endpoint_body_parts(m.body, m.name)
+# The endpoint's own locals, each renamed under the endpoint's name so that two
+# endpoints' locals of one name stay apart in the owner's graph; owner names,
+# endpoint names and the endpoint's formals keep theirs.
+function _kernel_endpoint_local_renames(m::_KernelMethod, st::_KernelEndpointBuildState,
+                                        statements)
     formals = Set(first.(st.endpoint_formals[m.name]))
     protected = union(st.owner_set, st.endpoint_names, formals)
     renames = Dict{Symbol,Symbol}()
     for name in _kernel_endpoint_assignment_names(statements)
         name in protected || (renames[name] = Symbol(m.name, "__", name))
     end
+    renames
+end
+
+function _kernel_endpoint_lower_body(m::_KernelMethod, st::_KernelEndpointBuildState,
+                                     inverse)
+    statements, result = _kernel_endpoint_body_parts(m.body, m.name)
+    renames = _kernel_endpoint_local_renames(m, st, statements)
     statements = Any[_kernel_endpoint_rename(x, renames) for x in statements]
     result = _kernel_endpoint_rename(result, renames)
 
@@ -893,8 +902,15 @@ function _kernel_endpoint_templates_expr(signature_inputs, recipe_stmts,
         end
         append!(signature, endpoint_formals[name])
         original_statements = m.body isa Expr && m.body.head === :block ? m.body.args : Any[m.body]
-        authored_declarations = _kernel_enclosing_declarations(
-            original_statements, endpoint_formals[name])
+        # A typed local of the endpoint is declared under the name its body
+        # gives it (`_kernel_endpoint_local_renames`), as a typed local of
+        # any kernel is: a call that takes it is then proven to receive the
+        # declared type.
+        renames = _kernel_endpoint_local_renames(
+            m, state, first(_kernel_endpoint_body_parts(m.body, m.name)))
+        authored_declarations = Tuple{Symbol,Any}[
+            (get(renames, local_name, local_name), T) for (local_name, T) in
+            _kernel_enclosing_declarations(original_statements, endpoint_formals[name])]
         endpoint_exprs[name] = _kernel_expand(
             body, signature, nothing, mod; nested_specs = copy(state.nested_specs),
             authored_declarations)
