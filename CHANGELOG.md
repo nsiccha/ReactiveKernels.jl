@@ -16,6 +16,47 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.533
+
+`cpp_source` declares a local first assigned in the arms of a conditional
+before that conditional, so a read after it resolves as in Julia, where `if`
+opens no scope. Every arm that completes must assign it one type; an arm that
+throws, or a statement arm that ends in `return`, `break` or `continue`, need
+not. The arms then assign that storage, as they assign a local assigned before
+the conditional. This holds for statement `if`/`elseif`/`else` chains,
+conditional expressions, nested conditionals and conditionals in loop bodies.
+In the portable runtime, an arm that keeps a borrowed vector and one that
+allocates share a borrowed local. Such reads raised `CppEmissionError:
+unresolved name`; ReactiveKernelMethods' portable NUTS transition assigns its
+trajectory endpoints this way (snag `portable-c-if-ar-4082ee78`). A read after
+the conditional of a local that some completing path leaves unassigned, where
+Julia raises `UndefVarError`, raises `CppEmissionError` saying so. So does a
+local assigned in the right operand of `&&` or `||`, and one the arms assign
+different types. The exception runtime does not yet declare a local that one
+arm borrows and another allocates.
+
+Assigning a borrowed array, such as a vector argument, to a local that holds an
+owned array now rebinds the local as in Julia: the local stores a copy, so the
+input is never written through it. The emitted C++ assigned a borrowed view to
+owned storage and did not compile in either runtime (the co-report on the same
+snag; ReactiveKernelMethods' NUTS stores the caller's position and supplied
+momentum in workspaces it allocated). The local's value then counts as
+borrowed, so writing it raises `CppEmissionError` as writing the input does,
+also after a conditional or loop on some path through which it may have been
+assigned the input; assigning it an owned array makes it writable again. Each
+such assignment allocates its copy, released when the call returns. In the
+exception runtime, assigning an owned array to a local that holds a borrowed
+one, which also did not compile, raises `CppEmissionError`.
+
+A kernel called inside another that rebinds its array parameter now leaves the
+caller's local alone, as Julia does. The emitted parameter was a reference to
+the caller's local, so the caller read the helper's new value afterwards (in
+both runtimes, already when the new value was owned). Such a parameter now
+has storage of its own. In the exception runtime that storage copies an owned
+vector, which Julia shares with the caller, so writing the parameter raises
+`CppEmissionError`. The C++ locals documentation moved to the Locals section of
+the C++ translations guide.
+
 ## 0.1.532
 
 `cpp_source` rule adapters no longer allocate a tape when their reverse reads

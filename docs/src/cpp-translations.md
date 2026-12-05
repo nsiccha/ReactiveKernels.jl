@@ -1,9 +1,9 @@
 # C++ translations
 
 This guide continues [C++ source](cpp.md): calls of Base, LinearAlgebra and
-LogExpFunctions functions that have no single C++ library counterpart. Each
-is translated with Julia's semantics, in both runtimes where its types are
-supported (ReactiveKernels 0.1.523 and later).
+LogExpFunctions functions that have no single C++ library counterpart, and
+local bindings. Each is translated with Julia's semantics, in both runtimes
+where its types are supported (ReactiveKernels 0.1.523 and later).
 
 ## LogExpFunctions
 
@@ -37,3 +37,30 @@ zero; a zero divisor or the minimum divided by `-1` is Julia's `DivideError`,
 a math domain error. `isodd` and `iseven` take integer or Boolean operands.
 `oftype(x, y)` converts `y` to the type of the scalar `x` with `convert`'s
 checked integer conversion; like `zero(x)`, it reads only the type of `x`.
+
+## Locals
+
+Typed local assignments perform the declared conversion. `let` and loop-local
+bindings keep their scopes, and an assignment expression returns its original
+right-hand side. Local declarations in a `while` condition are not translated
+yet.
+
+A conditional opens no scope, so a local first assigned in its arms is defined
+after it (0.1.533 and later). When every arm that completes assigns it one
+type, it is declared before the conditional. Reading it after a conditional
+that leaves it unassigned on some path, where Julia raises `UndefVarError`, or
+whose arms assign it different types, raises `CppEmissionError`.
+
+Assigning an array to a local rebinds the local, as in Julia (0.1.526 and
+later). A local that holds an owned array and is assigned a borrowed input
+stores a copy, so the input is never written. Its value then counts as
+borrowed: writing it raises `CppEmissionError`, as writing the input does,
+also after a conditional or loop on some path through which it may have been
+assigned the input. Each such assignment allocates its copy, released when
+the call returns. The exception runtime has no local for an array that is
+owned on one path and borrowed on another, and refuses one.
+
+A called kernel that rebinds its array parameter rebinds only its own: the
+caller's local keeps its value. In the exception runtime the parameter then
+copies an owned vector, which Julia shares with the caller, so writing it
+raises `CppEmissionError`.

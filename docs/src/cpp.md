@@ -50,10 +50,8 @@ and operation types; `types=` does not override an authored declaration.
 A mismatching type raises `CppEmissionError` rather than inserting a conversion.
 Runtime-failing authored type checks and arbitrary `input_check!` callbacks
 are not translated yet.
-Typed local assignments perform the declared conversion. `let` and loop-local
-bindings keep their scopes; an assignment expression returns its original right
-hand side. Locals bound only inside separate statement branches, and declarations
-in a `while` condition, remain unsupported.
+Local bindings follow Julia's scopes and conversions; see
+[C++ translations](cpp-translations.md#Locals).
 
 ## Call the compiled function
 
@@ -132,7 +130,7 @@ own lazy choice between `log1p(-exp(x))` below `x = log(1/2)` and
 `x = 0` and far below it. Differentiating the emitted code differentiates only
 the selected form.
 
-[C++ translations](cpp-translations.md) covers `logaddexp`, `dot` and integer calls.
+[C++ translations](cpp-translations.md) covers `logaddexp`, `dot`, integer calls and locals.
 
 Scalar `ifelse` evaluates its condition and both value operands in source order
 before selecting a result. Its value operands must have the same supported
@@ -189,8 +187,8 @@ C linkage cannot. Inactive checks remain inactive.
 reject noncontiguous inputs, runtime callables, dynamic tuple indices,
 named-column history, stepped ranges and writes to borrowed inputs.
 The exception runtime additionally rejects matrix/tuple inputs and outputs,
-multiple WANTs, owned aliases, array-valued tuple fields or scan carries,
-and Boolean scan history.
+multiple WANTs, owned aliases, locals holding both owned and borrowed arrays,
+array-valued tuple fields or scan carries, and Boolean scan history.
 
 ## Portable status interface
 
