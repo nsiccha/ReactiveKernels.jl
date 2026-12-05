@@ -141,6 +141,19 @@ configuration in the supplied inputs, preserve lazy/error behavior before AD,
 and compare values, ordinary reverse gradients, storage ownership and error
 paths after rebuilding the generated C with each target compiler.
 
+The C keeps the data layout of the target Clang compiled for, the host: on
+x86_64, 64-bit pointers and sizes, little-endian byte order and x86_64's field
+offsets. A target with another layout, such as wasm32, needs IR compiled for
+it, which this driver does not produce. `long double` differs even between
+64-bit little-endian targets: binary64 on Apple Silicon and with MSVC, x87
+extended precision on x86 Linux, binary128 on Linux aarch64. llvm-cbe writes
+long double constants in the producer's byte layout and leaves the C function
+suffix of its `trunc`, `fabs` and other helpers for these types unset; the
+build tested called `truncf` and `fabsf`. The driver therefore refuses IR that
+uses `x86_fp80`, `fp128` or `ppc_fp128`, naming the functions that do, and
+`check_export_long_double.py` checks that refusal. `cpp_source` emits no
+`long double` from RK 0.1.539.
+
 `aggregate.jl` exercises the portable record interface through this exporter:
 
 ```sh

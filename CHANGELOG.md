@@ -16,6 +16,19 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.539
+
+`cpp_source`'s checked conversion of a `Float64` or `Float32` to `Int64`,
+`Int32` or `Bool` compares in the source type instead of `long double`.
+Results are unchanged: the bounds are 0, 2 or powers of two, exact in either
+type. Exported to C through LLVM on x86_64, the `long double` became
+`x86_fp80`, which llvm-cbe writes with x87 constant bytes and rounds with
+`truncf`. That C reported a spurious inexact conversion (portable status 7)
+for an integer above 2^24 that `float` cannot hold, on every platform, and
+for 0 where `long double` has 64 bits (Apple Silicon, MSVC).
+`benchmark/cpp_export/export.py` now refuses IR that uses a long double type
+and names its functions.
+
 ## 0.1.538
 
 `cpp_source` derivative-rule adapters whose reverse reads two or more

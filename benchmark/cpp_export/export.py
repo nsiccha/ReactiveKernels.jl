@@ -12,6 +12,33 @@ import re
 import shutil
 import subprocess
 
+# LLVM's long double types. C has no type with one of these formats on every
+# platform: `long double` is binary64 on Apple Silicon and with MSVC, x87
+# extended precision on x86 Linux and binary128 on Linux aarch64. llvm-cbe
+# writes such a value as `long double` and its constants in the producer's
+# byte layout, so the C computes something else where the formats differ.
+_LONG_DOUBLE = re.compile(r"(?<![\w%@$.!#])(x86_fp80|ppc_fp128|fp128)(?![\w.])")
+_IR_STRING_OR_COMMENT = re.compile(r'"[^"]*"|;.*')
+_IR_NAME = r'(@(?:"[^"]*"|[\w.$-]+))'
+_IR_FUNCTION = re.compile(r"define\b[^@]*" + _IR_NAME)
+_IR_DECLARATION = re.compile(r"declare\b[^@]*" + _IR_NAME + r"|" + _IR_NAME + r"\s*=")
+
+
+def long_double_uses(ir):
+    """Map each long double type in LLVM IR text to the functions and globals using it."""
+    uses = {}
+    function = None
+    for line in ir.splitlines():
+        if match := _IR_FUNCTION.match(line):
+            function = match.group(1)
+        declaration = _IR_DECLARATION.match(line)
+        owner = (declaration.group(1) or declaration.group(2)) if declaration else function
+        for kind in _LONG_DOUBLE.findall(_IR_STRING_OR_COMMENT.sub("", line)):
+            uses.setdefault(kind, {})[owner or "(module)"] = None
+        if line.startswith("}"):
+            function = None
+    return {kind: list(owners) for kind, owners in uses.items()}
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -66,6 +93,12 @@ def main():
          str(output / "primal.ll"), "-o", str(output / "enzyme.ll")], "enzyme.log")
     run([args.opt, "-passes=default<O2>", "-S", str(output / "enzyme.ll"),
          "-o", str(output / "optimized.ll")], "optimize.log")
+    uses = long_double_uses((output / "optimized.ll").read_text())
+    if uses:
+        raise SystemExit(
+            "refusing to export optimized.ll: it uses long double types, whose C "
+            "representation differs between platforms (compute in double or float):\n" +
+            "\n".join(f"  {kind}: {', '.join(owners)}" for kind, owners in uses.items()))
     run([args.cbe, str(output / "optimized.ll"), "-o", str(output / "kernel.c")],
         "cbe.log")
     # LLVM IR does not carry source comments. Preserve the emitter's complete
