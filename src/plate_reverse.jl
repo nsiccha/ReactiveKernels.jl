@@ -1245,7 +1245,8 @@ function _pr_direct_operands!(prepared, body, params, active_params, broadcastab
                 _pr_has_loop(stmt) || read(stmt, (group.index,))
             end
         end
-        loop = _pr_cell_loop(node)
+        # A group's loop is no cell loop of its own: its nested plates are.
+        loop = group === nothing ? _pr_cell_loop(node) : nothing
         if loop === nothing
             foreach(visit, node.args)
             return
@@ -3170,7 +3171,10 @@ function _pr_program_reverse(ast::Expr, active_params, mod::Module, values::Dict
     cell_locals = Set{Symbol}()
     function collect_cells(node)
         node isa Expr || return
-        loop = _pr_cell_loop(node)
+        # A group's loop (`_pr_additive_groups`) is checked coordinate syntax
+        # too, but the values its cell binds are group locals, whose adjoints
+        # `_pr_program_block` accumulates over the group's own cells.
+        loop = haskey(groups, node) ? nothing : _pr_cell_loop(node)
         if loop !== nothing
             for (lhs, _) in _pr_assignments!(Pair{Symbol,Any}[], loop[3])
                 push!(cell_locals, lhs)
