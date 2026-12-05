@@ -91,6 +91,26 @@ const adapter_plate = derivative_rule(adapter_plate_graph; primal = :y, covector
     lp = adapter_plate(q, a) + a
 end
 
+# The tape (src/cpp_rules.jl, "Lifetimes"): `adapter_twice` reads no residual
+# and has none; `adapter_root` reads one scalar, its input, returned by value.
+# y = sqrt(x), refused for a negative count. Reverse: x̄ = ȳ / (2 sqrt(x)), which a
+# zero tape makes NaN, so the reverse of a failed augmented forward must not run.
+@kernel adapter_root_graph(x::Float64, k::Int64, ybar::Float64) = begin
+    y::Float64 = k >= 0 ? sqrt(x) : throw(ArgumentError("negative count"))
+    x_bar::Float64 = ybar / (2.0 * sqrt(x))
+end
+const adapter_root = derivative_rule(adapter_root_graph; primal = :y, covector = :ybar,
+    cotangents = (x = :x_bar, k = nothing), name = :adapter_root)
+@kernel adapter_twice_graph(x::Float64, ybar::Float64) = begin
+    y::Float64 = 2.0 * x
+    x_bar::Float64 = 2.0 * ybar
+end
+const adapter_twice = derivative_rule(adapter_twice_graph; primal = :y, covector = :ybar,
+    cotangents = (x = :x_bar,), name = :adapter_twice)
+@kernel adapter_tape_model(q::Float64, k::Int64) = begin
+    lp = adapter_twice(q) + adapter_root(q, k)
+end
+
 const Q = [1.5, -0.5, 2.0]
 const W = [0.7, 1.1, 0.3]
 const S = 1.3
@@ -265,6 +285,63 @@ emit(runtime, name) = cpp_source(adapter_model; have = (:q, :w, :s), want = :lp,
                 run(`$opt -passes=default\<O2\> $(joinpath(dir, "e.ll")) -o $(joinpath(dir, "o.bc"))`)
                 run(`$clang $(joinpath(dir, "o.bc")) -o $(joinpath(dir, "a.out"))`)
                 @test parse.(Float64, split(readchomp(`$(joinpath(dir, "a.out"))`))) ≈ expected[1:3]
+            end
+        end
+    end
+end
+
+@testset "cpp_source rule adapter tapes" begin
+    native = prepare(adapter_tape_model; want = :lp)
+    @test native(2.25, 1) ≈ 6.0
+    @test_throws ArgumentError native(2.25, -1)
+    sources = map((:exceptions, :portable), (:tape_exc, :tape_por)) do runtime, name
+        cpp_source(adapter_tape_model; have = (:q, :k), want = :lp, name, runtime)
+    end
+    for (source, name) in zip(sources, ("tape_exc", "tape_por"))
+        twice, root = "rk_$(name)_rule_adapter_twice", "rk_$(name)_rule_adapter_root"
+        @test occursin("static void $(twice)_augment(", source)
+        @test occursin(Regex("static void $(twice)_reverse\\([^)]*_shadow\\) \\{"), source)
+        @test occursin("static double $(root)_augment(", source)
+        @test occursin(Regex("static void $(root)_reverse\\([^)]*, double rk_rule_tape[_0-9]*\\) \\{"), source)
+        @test !occursin("tape_buffer", source)
+    end
+
+    plugin = get(ENV, "RK_CPP_ENZYME_PLUGIN", "")
+    clang = Sys.which(get(ENV, "RK_CPP_ENZYME_CLANG", "clang++-21"))
+    opt = Sys.which(get(ENV, "RK_CPP_ENZYME_OPT", "opt-21"))
+    if isempty(plugin) || clang === nothing || opt === nothing
+        @test_skip "static Enzyme checks need RK_CPP_ENZYME_PLUGIN, clang++-21 and opt-21"
+    else
+        # d/dq (2q + sqrt(q)) = 2 + 1 / (2 sqrt(q)). A refused count fails the
+        # portable call; its gradient is zero, not NaN.
+        driver = """
+        #include <cstdio>
+        extern "C" { extern int enzyme_const; double __enzyme_autodiff(void*, ...); }
+        static double f(double q, int64_t k) { CALL }
+        int main() {
+          for (int64_t k : KS) std::printf("%.17g %.17g\\n", f(2.25, k), __enzyme_autodiff((void*)f, 2.25, enzyme_const, k));
+        }
+        """
+        calls = ("return tape_exc(q, k);",
+                 "double out = 0; int st = tape_por(q, k, &out); return st ? 1e300 : out;")
+        counts = ("{(int64_t)1}", "{(int64_t)1, (int64_t)-1}")
+        for (source, call, ks, runtime) in zip(sources, calls, counts, ("exc", "por"))
+            mktempdir() do dir
+                write(joinpath(dir, "driver.cpp"),
+                      source * "\n" * replace(driver, "CALL" => call, "KS" => ks))
+                run(`$clang -std=c++17 -O2 -S -emit-llvm $(joinpath(dir, "driver.cpp")) -o $(joinpath(dir, "p.ll"))`)
+                run(pipeline(`$opt -load-pass-plugin=$plugin -passes=preserve-nvvm,enzyme -S $(joinpath(dir, "p.ll")) -o $(joinpath(dir, "e.ll"))`;
+                             stderr = joinpath(dir, "enzyme.log")))
+                ir = read(joinpath(dir, "e.ll"), String)
+                for rule in ("adapter_twice", "adapter_root")
+                    @test occursin(Regex("call [^\\n]*rk_tape_$(runtime)_rule_$(rule)_reverse"), ir)
+                end
+                run(`$opt -passes=default\<O2\> $(joinpath(dir, "e.ll")) -o $(joinpath(dir, "o.bc"))`)
+                run(`$clang $(joinpath(dir, "o.bc")) -o $(joinpath(dir, "a.out"))`)
+                rows = [parse.(Float64, split(line)) for line in readlines(`$(joinpath(dir, "a.out"))`)]
+                @test length(rows) == (runtime == "por" ? 2 : 1)
+                @test rows[1] ≈ [6.0, 2 + 1 / 3]
+                runtime == "por" && @test rows[2] == [1e300, 0.0]
             end
         end
     end

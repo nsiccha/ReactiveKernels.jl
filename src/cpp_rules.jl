@@ -18,9 +18,21 @@
 # shadow accumulation convention for scalar and vector inputs.
 #
 # Lifetimes. Enzyme gives a custom rule no protection for memory its pointer
-# arguments reach, so the augmented forward copies every residual the reverse
-# cut reads (the rule's `stage_residuals`: inputs, the result or intermediates)
-# into one heap tape, which the reverse reads and frees. The reverse takes the
+# arguments reach, so the augmented forward returns, as Enzyme's tape, a copy of
+# every residual the reverse cut reads (the rule's `stage_residuals`: inputs,
+# the result or intermediates). Enzyme keeps a returned tape value in its own
+# caches until the reverse, so the tape costs no allocation of the rule's own
+# when it is a value: nothing when the reverse cut reads no residual, and the
+# residual itself when it reads one Float64 or Float32 scalar. Any other set of
+# residuals is copied into one heap block, which the reverse reads and frees: a
+# vector has no fixed size, and static Enzyme does not yet accept a struct of
+# several scalars returned as the tape of a function returning void (Enzyme
+# snag `static-c-custom-1a9b45fd`: two doubles are read as {tape, primal}, and a
+# larger struct passed to the reverse by pointer breaks its constant-argument
+# wrapper; reproducers in benchmark/cpp_export/enzyme_custom_rules). A failed
+# portable augmented forward returns a null heap tape, or a zero value tape,
+# and its reverse returns at once: on the null tape, or on the caller's context
+# error, which the portable runtime never clears. The reverse takes the
 # result's cotangent from its shadow and zeroes the shadow. Scalar rules retain
 # the partials from their joint value/partials cut; reverse contracts these
 # with the output cotangent, as the native scalar-rule adapter does.
@@ -227,62 +239,84 @@ function _cpp_rule_functions!(ctx, rule, types)
             _cpp_line!(augment, "auto&& $n = $(r.code);")
             push!(residuals, _CppValue(n, r.T))
         end
-        size = _cpp_name!(augment, :tape_bytes)
-        lines = String["std::size_t $size = 0;"]
-        for r in residuals
-            push!(lines, _cpp_rule_kind(r.T) === :vector ?
-                "$size += 8 + ((sizeof($(element(r.T))) * static_cast<std::size_t>(rk_cpp::length($(r.code))) + 7) / 8) * 8;" :
-                "$size += 8;")
-        end
-        buffer = _cpp_name!(augment, :tape_buffer)
-        push!(lines, "unsigned char* $buffer = static_cast<unsigned char*>(std::malloc($size > 0 ? $size : 1));")
-        push!(lines, portable ? "if ($buffer == nullptr) { rk_context.error = 5; return nullptr; }" :
-                     "if ($buffer == nullptr) throw std::bad_alloc();")
-        cursor = _cpp_name!(augment, :tape_cursor)
-        push!(lines, "unsigned char* $cursor = $buffer;")
-        for r in residuals
-            e = element(r.T)
-            if _cpp_rule_kind(r.T) === :vector
-                push!(lines, "{ const int64_t rk_n = rk_cpp::length($(r.code)); " *
-                    "std::memcpy($cursor, &rk_n, sizeof rk_n); $cursor += 8; " *
-                    "if (rk_n > 0) std::memcpy($cursor, rk_cpp::data_of($(r.code)), sizeof($e) * static_cast<std::size_t>(rk_n)); " *
-                    "$cursor += ((sizeof($e) * static_cast<std::size_t>(rk_n) + 7) / 8) * 8; }")
-            else
-                push!(lines, "{ const $e rk_v = $(r.code); std::memcpy($cursor, &rk_v, sizeof rk_v); $cursor += 8; }")
+        # The tape (see "Lifetimes" above): none, one scalar by value, or a heap block.
+        tape_kind = isempty(residuals) ? :none :
+            length(residuals) == 1 && only(residuals).T in _CPP_RULE_SCALAR ? :value : :heap
+        tape_type, error_tape = tape_kind === :none ? ("void", "") :
+            tape_kind === :value ? (_cpp_type(only(residuals).T), _cpp_type(only(residuals).T) * "(0)") :
+            ("void*", "nullptr")
+        lines = String[]
+        if tape_kind === :value
+            push!(lines, "return $(only(residuals).code);")
+        elseif tape_kind === :heap
+            size = _cpp_name!(augment, :tape_bytes)
+            push!(lines, "std::size_t $size = 0;")
+            for r in residuals
+                push!(lines, _cpp_rule_kind(r.T) === :vector ?
+                    "$size += 8 + ((sizeof($(element(r.T))) * static_cast<std::size_t>(rk_cpp::length($(r.code))) + 7) / 8) * 8;" :
+                    "$size += 8;")
             end
+            buffer = _cpp_name!(augment, :tape_buffer)
+            push!(lines, "unsigned char* $buffer = static_cast<unsigned char*>(std::malloc($size > 0 ? $size : 1));")
+            push!(lines, portable ? "if ($buffer == nullptr) { rk_context.error = 5; return nullptr; }" :
+                         "if ($buffer == nullptr) throw std::bad_alloc();")
+            cursor = _cpp_name!(augment, :tape_cursor)
+            push!(lines, "unsigned char* $cursor = $buffer;")
+            for r in residuals
+                e = element(r.T)
+                if _cpp_rule_kind(r.T) === :vector
+                    push!(lines, "{ const int64_t rk_n = rk_cpp::length($(r.code)); " *
+                        "std::memcpy($cursor, &rk_n, sizeof rk_n); $cursor += 8; " *
+                        "if (rk_n > 0) std::memcpy($cursor, rk_cpp::data_of($(r.code)), sizeof($e) * static_cast<std::size_t>(rk_n)); " *
+                        "$cursor += ((sizeof($e) * static_cast<std::size_t>(rk_n) + 7) / 8) * 8; }")
+                else
+                    push!(lines, "{ const $e rk_v = $(r.code); std::memcpy($cursor, &rk_v, sizeof rk_v); $cursor += 8; }")
+                end
+            end
+            push!(lines, "return $buffer;")
         end
-        push!(lines, "return $buffer;")
         append!(augment.lines, lines)
         aparams = [context === nothing ? String[] :
                    ["rk_cpp::context& rk_context", "rk_cpp::context& rk_context_shadow"];
                    dual_params; "$t* $out"; "$t* $(out)_shadow"]
-        push!(definitions, definition("static void* $(fname)_augment($(join(aparams, ", ")))",
-                                      augment.lines, "nullptr"))
+        push!(definitions, definition("static $tape_type $(fname)_augment($(join(aparams, ", ")))",
+                                      augment.lines, error_tape))
         # Reverse: the result's cotangent, the residuals from the tape, the
         # staged reverse cut, and each cotangent added to a distinct shadow.
         reverse = _cpp_subcontext(ctx; locals = Dict{Symbol,Any}())
         covector = _cpp_name!(reverse, :rule_covector)
-        lines = String["const $t $covector = *$(out)_shadow;", "*$(out)_shadow = $t(0);",
-                       "if ($tape == nullptr) return;"]
+        lines = String["const $t $covector = *$(out)_shadow;", "*$(out)_shadow = $t(0);"]
+        if tape_kind === :heap
+            push!(lines, "if ($tape == nullptr) return;")
+        elseif portable
+            push!(lines, "if (rk_caller_context.error) return;")
+        end
         portable && push!(lines, "rk_cpp::context rk_context{0, nullptr};")
-        cursor = _cpp_name!(reverse, :tape_cursor)
-        push!(lines, "const unsigned char* $cursor = static_cast<const unsigned char*>($tape);")
         signature = back_spec[1]
         length(signature) == length(residuals) + 1 || _cpp_error(ctx, "derivative_rule `",
             Name, "`: the staged reverse reads ", length(signature) - 1, " residuals, the ",
             "staged primal returns ", length(residuals))
         back = _cpp_subcontext(reverse; locals = Dict{Symbol,Any}())
-        for (name, r) in zip(signature, residuals)
+        if tape_kind === :value
+            name, r = first(signature), only(residuals)
             e, n = element(r.T), _cpp_name!(reverse, name)
-            if _cpp_rule_kind(r.T) === :vector
-                length_name = _cpp_name!(reverse, Symbol(name, :_length))
-                push!(lines, "int64_t $length_name = 0; std::memcpy(&$length_name, $cursor, sizeof $length_name); $cursor += 8;")
-                push!(lines, "rk_cpp::view<$e> $n{reinterpret_cast<const $e*>($cursor), $length_name};")
-                push!(lines, "$cursor += ((sizeof($e) * static_cast<std::size_t>($length_name) + 7) / 8) * 8;")
-            else
-                push!(lines, "$e $n{}; std::memcpy(&$n, $cursor, sizeof $n); $cursor += 8;")
-            end
+            push!(lines, "$e $n = $tape;")
             back.locals[name] = _CppValue(n, r.T)
+        elseif tape_kind === :heap
+            cursor = _cpp_name!(reverse, :tape_cursor)
+            push!(lines, "const unsigned char* $cursor = static_cast<const unsigned char*>($tape);")
+            for (name, r) in zip(signature, residuals)
+                e, n = element(r.T), _cpp_name!(reverse, name)
+                if _cpp_rule_kind(r.T) === :vector
+                    length_name = _cpp_name!(reverse, Symbol(name, :_length))
+                    push!(lines, "int64_t $length_name = 0; std::memcpy(&$length_name, $cursor, sizeof $length_name); $cursor += 8;")
+                    push!(lines, "rk_cpp::view<$e> $n{reinterpret_cast<const $e*>($cursor), $length_name};")
+                    push!(lines, "$cursor += ((sizeof($e) * static_cast<std::size_t>($length_name) + 7) / 8) * 8;")
+                else
+                    push!(lines, "$e $n{}; std::memcpy(&$n, $cursor, sizeof $n); $cursor += 8;")
+                end
+                back.locals[name] = _CppValue(n, r.T)
+            end
         end
         back.locals[last(signature)] = _CppValue(covector, T)
         _cpp_cut_steps!(back, back_spec[2], back_ops)
@@ -314,13 +348,14 @@ function _cpp_rule_functions!(ctx, rule, types)
         push!(lines, "[&]() {")
         append!(lines, "  " .* back.lines)
         push!(lines, "}();")
-        push!(lines, "std::free($tape);")
+        tape_kind === :heap && push!(lines, "std::free($tape);")
         portable && push!(lines, "if (rk_caller_context.error == 0) rk_caller_context.error = rk_context.error;",
                           "rk_cpp::release(rk_context);")
         append!(reverse.lines, lines)
         rparams = [context === nothing ? String[] :
                    ["rk_cpp::context& rk_caller_context", "rk_cpp::context& rk_caller_context_shadow"];
-                   dual_params; "$t* $out"; "$t* $(out)_shadow"; "void* $tape"]
+                   dual_params; "$t* $out"; "$t* $(out)_shadow";
+                   tape_kind === :none ? String[] : ["$tape_type $tape"]]
         push!(definitions, definition("static void $(fname)_reverse($(join(rparams, ", ")))",
                                       reverse.lines, ""))
         push!(definitions, "void* __enzyme_register_gradient_$fname[3] = " *
