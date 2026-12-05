@@ -201,13 +201,18 @@ function _authored_call_selected(g::Graph, c::InputCheck, group, recipes)
     any(r -> any(v -> canon_id(g, v.id) in own, r.outputs), recipes)
 end
 # The arguments of the checks a selection would run that it does not compute.
+# A call check proven in `g` (`_call_check_proven`) does not run, so it
+# requires none of its arguments: the call is then the unguarded call a splice
+# makes when its actuals are proven, which evaluates an argument only where
+# the body reads it.
 function _check_arguments(g::Graph, have_ids::Set{ValueId}, recipes, producer, want = ();
                           authored = false)
     missing_ids = ValueId[]
     alternatives = authored ? _authored_call_alternatives(g) : nothing
-    for c in g.checks
-        (c.f isa _AuthoredCallCheck) == authored || continue
-        _check_reads(g, c, have_ids, recipes, want, alternatives) || continue
+    live = InputCheck[c for c in g.checks if (c.f isa _AuthoredCallCheck) == authored &&
+                      _check_reads(g, c, have_ids, recipes, want, alternatives)]
+    for c in live
+        authored && _call_check_proven(g, c, live) && continue
         for a in c.args
             a isa Value || continue
             cid = canon_id(g, a.id)
