@@ -50,8 +50,8 @@ data, nested `for` clauses and more than two iterators raise
 `eltype(x)` and `typeof(x)` read only the static type of `x`, for example in
 `zeros(eltype(v), length(v))`. `zero(a)` of a numerical vector or matrix is a
 fresh array of zeros of its shape. `size(v)` of a vector is `(length(v),)`,
-and `size(v, d)` is its length for `d == 1`, 1 for a later dimension, and a
-`BoundsError` (status 3) for `d < 1`.
+and `size(v, d)` is its length for `d == 1`, 1 for a later dimension, and an
+error for `d < 1` (status 3, as for a matrix).
 
 ## Integers and conversions
 
@@ -59,8 +59,10 @@ and `size(v, d)` is its length for `d == 1`, 1 for a later dimension, and a
 (0.1.542 and later), as `uint64_t` and `uint32_t`; unsigned literals such as
 `0x9e3779b97f4a7c15` keep their values. Integer arithmetic wraps as Julia's
 does, also between signed and unsigned operands, whose result has Julia's
-promoted type. Comparisons of a signed with an unsigned integer compare their
-values (`-1 < 0x01` is true), where C++ would convert the signed operand.
+promoted type. Comparisons of a signed with an unsigned integer, or of an
+integer with a float, compare their values (`-1 < 0x01` and
+`typemax(Int64) < 2.0^63` are true), where C++ would first convert one
+operand.
 
 Integer `<<`, `>>` and `>>>` of `Int64`, `Int32`, `UInt64` or `UInt32` keep
 Julia's semantics: a count at or beyond the width shifts every bit out (`<<`

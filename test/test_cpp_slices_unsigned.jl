@@ -75,6 +75,17 @@ end
              ifelse(a == u, 16, 0) + ifelse(a != u, 32, 0) + ifelse(u < a, 64, 0) + ifelse(u == a, 128, 0)
 end
 @kernel u_compare32(a::Int32, u::UInt64) = begin result = ifelse(a < u, 1, 0) + ifelse(a == u, 2, 0) end
+# Integers and floats compare by value, as in Julia: `typemax(Int64) < 2.0^63`.
+@kernel float_compare(a::Int64, x::Float64) = begin
+    result = ifelse(a < x, 1, 0) + ifelse(a <= x, 2, 0) + ifelse(a > x, 4, 0) + ifelse(a >= x, 8, 0) +
+             ifelse(a == x, 16, 0) + ifelse(a != x, 32, 0) + ifelse(x < a, 64, 0) + ifelse(x >= a, 128, 0)
+end
+@kernel float_compare_unsigned(u::UInt64, x::Float64) = begin
+    result = ifelse(u < x, 1, 0) + ifelse(u == x, 2, 0) + ifelse(x <= u, 4, 0) + ifelse(u != x, 8, 0)
+end
+@kernel float_compare32(a::Int32, x::Float32) = begin
+    result = ifelse(a < x, 1, 0) + ifelse(a == x, 2, 0) + ifelse(x <= a, 4, 0) + ifelse(a > x, 8, 0)
+end
 @kernel u_shl(u::UInt64, n::Int64) = begin result = u << n end
 @kernel u_shr(u::UInt64, n::Int64) = begin result = u >> n end
 @kernel u_lshr(u::UInt64, n::Int64) = begin result = u >>> n end
@@ -148,6 +159,9 @@ const FLAT = (
     (u_negate, :u_negate, (UInt64,), UInt64),
     (u_compare, :u_compare, (Int64, UInt64), Int64),
     (u_compare32, :u_compare32, (Int32, UInt64), Int64),
+    (float_compare, :float_compare, (Int64, Float64), Int64),
+    (float_compare_unsigned, :float_compare_unsigned, (UInt64, Float64), Int64),
+    (float_compare32, :float_compare32, (Int32, Float32), Int64),
     (u_shl, :u_shl, (UInt64, Int64), UInt64),
     (u_shr, :u_shr, (UInt64, Int64), UInt64),
     (u_lshr, :u_lshr, (UInt64, Int64), UInt64),
@@ -245,6 +259,9 @@ native(spec, args...) = get!(() -> prepare(spec; want = :result), PREPARED, spec
 # Julia's exception for these kernels, as the runtime's status.
 function status_of(err, runtime)
     err isa BoundsError && return 3
+    # `size(v, 0)`: an ErrorException through Julia 1.12, a BoundsError from
+    # 1.13; a bounds error in both runtimes, as for a matrix.
+    err isa ErrorException && occursin("dimension out of range", err.msg) && return 3
     err isa DivideError && return 4
     # InexactError: status 7 in the portable runtime, a domain_error in the
     # exception runtime.
@@ -261,7 +278,7 @@ function check(fn, runtime, spec, name, args...)
     expected = try
         native(spec, args...)
     catch err
-        err isa Union{BoundsError,DivideError,InexactError} || rethrow()
+        err isa Union{BoundsError,DivideError,InexactError,ErrorException} || rethrow()
         err
     end
     status, value = call(Val(name), fn, args...)
@@ -334,7 +351,7 @@ function check_flat(handle, runtime)
 
     @testset "sizes of vectors ($runtime)" begin
         for v in vectors()
-            # A dimension below 1 is a BoundsError; later ones have size 1.
+            # A dimension below 1 is an error; later ones have size 1.
             for d in (-1, 0, 1, 2, 3)
                 check(fn(:size_dimension), runtime, size_dimension, :size_dimension, v, d)
             end
@@ -383,6 +400,15 @@ function check_flat(handle, runtime)
             for b in INT64S
                 # `rem(typemin(Int64), -1)` is 0; a zero divisor is a DivideError.
                 check(fn(:s_rem), runtime, s_rem, :s_rem, a, b)
+            end
+        end
+        for x in (FLOATS..., -2.0^63, -2.0^63 - 2048, 2.0^63 - 1024, 2.0^53 + 2, -2.5, 6.5, 7.0)
+            for a in INT64S
+                check(fn(:float_compare), runtime, float_compare, :float_compare, a, x)
+                check(fn(:float_compare32), runtime, float_compare32, :float_compare32, a % Int32, Float32(x))
+            end
+            for u in UINT64S
+                check(fn(:float_compare_unsigned), runtime, float_compare_unsigned, :float_compare_unsigned, u, x)
             end
         end
         for x in FLOATS

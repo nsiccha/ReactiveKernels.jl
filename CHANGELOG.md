@@ -39,6 +39,12 @@ are recorded in the git history only.
   `CppEmissionError`; checked conversions such as `UInt64(a)` are an
   `InexactError` when the value does not fit.
 
+Comparisons of a 64-bit integer with a float, or of a 32-bit integer with a
+`Float32`, compare values in both runtimes, as Julia's do. Before, C++
+rounded the integer to the float first, so `typemax(Int64) < 2.0^63` was
+false and `typemax(Int64) == 2.0^63` true. Integer literals the float holds
+exactly, such as the `0` in `x > 0`, keep the plain comparison.
+
 ## 0.1.541
 
 `cpp_source` derivative-rule calls in one generated C++ function write their

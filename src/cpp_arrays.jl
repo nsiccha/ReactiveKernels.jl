@@ -125,8 +125,9 @@ function _cpp_matrix_size(ctx, args)
     array = _cpp_value(ctx, first(args))
     if array.T <: AbstractVector
         # A vector's size is its length along the first dimension and 1 along
-        # every later one; a dimension below 1 is a bounds error (status 3),
-        # as it is for a matrix.
+        # every later one; a dimension below 1 is an error (Julia's
+        # ErrorException through 1.12, BoundsError from 1.13), status 3 as
+        # for a matrix.
         array = _cpp_matrix_operand!(ctx, array)
         n = "rk_cpp::length($(array.code))"
         length(args) == 1 && return _CppValue("std::make_tuple($n)", Tuple{Int64})

@@ -229,7 +229,7 @@ _cpp_mixed_signedness(values) = any(v -> v.T <: Signed, values) && any(v -> v.T 
 
 # Comparisons of a signed with an unsigned integer compare their values, as
 # Julia's do (`-1 < 0x01`), where C++ would first convert the signed operand
-# to unsigned. Other operands keep C++'s built-in comparison.
+# to unsigned; so do those of an integer with a float (below).
 _cpp_mixed_comparison_runtime() = raw"""
 #ifndef REACTIVEKERNELS_CPP_MIXED_COMPARISON_HPP
 #define REACTIVEKERNELS_CPP_MIXED_COMPARISON_HPP
@@ -246,16 +246,41 @@ template<class A, class B> bool integer_equal(A a, B b) {
     return a >= 0 && static_cast<typename std::make_unsigned<A>::type>(a) == b;
   else return b >= 0 && a == static_cast<typename std::make_unsigned<B>::type>(b);
 }
+// The order of the integer i and the float f by value, as Julia compares
+// them: -1, 0 or 1, and 2 when f is NaN. I's bounds are 0 or minus a power
+// of two, and a power of two above its maximum, all exact in F; a float
+// between them truncates to a value of I.
+template<class I, class F> int integer_float_order(I i, F f) {
+  if (std::isnan(f)) return 2;
+  const F lower = static_cast<F>(std::numeric_limits<I>::min());
+  const F upper = static_cast<F>(std::numeric_limits<I>::max() / 2 + 1) * F(2);
+  if (f < lower) return 1;
+  if (f >= upper) return -1;
+  const F t = std::trunc(f);
+  const I n = static_cast<I>(t);
+  if (i != n) return i < n ? -1 : 1;
+  return f > t ? -1 : f < t ? 1 : 0;
+}
+// `i op f` for op 0 to 5: <, <=, >, >=, ==, !=.
+template<class I, class F> bool integer_float_compare(I i, F f, int op) {
+  const int o = integer_float_order(i, f);
+  switch (op) {
+    case 0: return o == -1;
+    case 1: return o == -1 || o == 0;
+    case 2: return o == 1;
+    case 3: return o == 0 || o == 1;
+    case 4: return o == 0;
+    default: return o != 0;
+  }
+}
 }
 #endif
 """
 
 function _cpp_mixed_comparison(ctx, f, values)
-    f in (<, <=, >, >=, ==, !=) && length(values) == 2 && _cpp_mixed_signedness(values) || return nothing
-    get!(ctx.helpers.cache, :mixed_comparison_runtime) do
-        push!(ctx.helpers.definitions, _cpp_mixed_comparison_runtime())
-        true
-    end
+    f in (<, <=, >, >=, ==, !=) && length(values) == 2 || return nothing
+    _cpp_mixed_signedness(values) || return _cpp_integer_float_comparison(ctx, f, values)
+    _cpp_mixed_comparison_helpers!(ctx)
     a, b = (v.code for v in values)
     code = f === (<) ? "rk_cpp::integer_less($a, $b)" :
            f === (>) ? "rk_cpp::integer_less($b, $a)" :
@@ -263,6 +288,30 @@ function _cpp_mixed_comparison(ctx, f, values)
            f === (>=) ? "(!rk_cpp::integer_less($a, $b))" :
            f === (==) ? "rk_cpp::integer_equal($a, $b)" : "(!rk_cpp::integer_equal($a, $b))"
     _CppValue(code, Bool)
+end
+_cpp_mixed_comparison_helpers!(ctx) = get!(ctx.helpers.cache, :mixed_comparison_runtime) do
+    push!(ctx.helpers.definitions, _cpp_mixed_comparison_runtime())
+    true
+end
+
+# Julia compares an integer with a float by value (`typemax(Int64) < 2.0^63`),
+# where C++ first rounds the integer to the float. The two agree when the
+# float type holds every value of the integer type (a 32-bit integer and a
+# Float64), or when the integer is a literal it holds; other pairs compare
+# through `integer_float_order`.
+function _cpp_integer_float_comparison(ctx, f, values)
+    a, b = values
+    integer, float = a.T <: AbstractFloat ? (b, a) : (a, b)
+    integer.T in _CPP_INTEGER_TYPES && float.T in (Float64, Float32) || return nothing
+    digits = float.T === Float64 ? 53 : 24
+    8 * sizeof(integer.T) - (integer.T <: Signed) <= digits && return nothing
+    literal = match(r"^u?int(?:32|64)_t\((-?[0-9]+)U?(?:LL)?\)$", integer.code)
+    literal === nothing || abs(parse(Int128, literal[1])) > Int128(2)^digits || return nothing
+    _cpp_mixed_comparison_helpers!(ctx)
+    # With the float first, the comparison reads the order the other way.
+    g = integer === a ? f : f === (<) ? (>) : f === (>) ? (<) : f === (<=) ? (>=) : f === (>=) ? (<=) : f
+    op = findfirst(===(g), (<, <=, >, >=, ==, !=)) - 1
+    _CppValue("rk_cpp::integer_float_compare($(integer.code), $(float.code), $op)", Bool)
 end
 
 # Integer `div` and `rem`, truncated toward zero as C++ integer division is.
