@@ -842,6 +842,48 @@ end
     end
 end
 
+# A cell's dotted value read by an inner branch plate whose condition is its
+# first recipe. That plate asks whether its first-cell reads of the prepared
+# lanes can throw (`_plate_condition_at_entry_movable`, a type-only query), so
+# the cell's broadcast still composes into the lanes the inner plate reads
+# instead of filling a vector in every cell (RKPPL test_cell_broadcast_arrays,
+# "a cell branch its operand types decide costs what its arm costs").
+@kernel branch_reads_cell_value(x::Vector{Vector{Float64}}, y::Vector{Vector{Float64}},
+                                b::Float64, k::Float64, s::Float64) = begin
+    totals = plate(x, y) do xi, yi
+        m = b .+ xi .* k
+        inner = plate(yi, m) do yj, mj
+            if s > 0
+                -(yj - mj)^2 / s
+            else
+                -Inf
+            end
+        end
+        cell_total::Float64 = sum(inner)
+        cell_total
+    end
+    total::Float64 = sum(totals)
+    return total
+end
+branch_cell_data(n) = ([collect(range(0.5, 2.0; length=5)) .+ 0.01c for c in 1:n],
+                       [fill(0.4, 5) .+ 0.001c for c in 1:n])
+function branch_cell_bytes(n)
+    x, y = branch_cell_data(n)
+    k = prepare(branch_reads_cell_value)
+    k(x, y, -0.2, 1.1, 1.3)
+    @allocated k(x, y, -0.2, 1.1, 1.3)
+end
+
+@testset "a cell value an inner branch plate reads entry by entry composes" begin
+    x, y = branch_cell_data(13)
+    k = prepare(branch_reads_cell_value)
+    @test k(x, y, -0.2, 1.1, 1.3) ≈
+        sum(sum(@. -(y[c] - (-0.2 + x[c] * 1.1))^2 / 1.3) for c in 1:13)
+    @test k(x, y, -0.2, 1.1, -1.0) == -Inf
+    branch_cell_bytes(4)
+    @test branch_cell_bytes(4) == branch_cell_bytes(64)
+end
+
 # One column of a matrix read at an integer vector, `A[I, k]`: a group effect's
 # margin read per row, the statement BRM names (`ranef = b[g_level, 1]`). Read
 # by a dotted sum it borrows the column, as a linear gather borrows its vector,
