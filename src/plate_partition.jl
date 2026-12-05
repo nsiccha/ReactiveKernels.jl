@@ -2088,18 +2088,22 @@ _declares_any(st, names::Set{Symbol}) =
 # split keeps them); and every statement that assigns no value of the body,
 # such as a row check, which may throw. A plain assignment nothing kept reads
 # is dropped, together with any check it held only for its own value.
-function _footprint_live_statements(body::Expr, ops)
-    statements = body.args
+# A retained conditional can define both recorded rows and an unwanted plate
+# total. Apply the same selection inside its arms, under the original guard.
+# Leave arms with object mutations intact: their aliases may escape the arm,
+# and this statement-level analysis does not prove which writes are dead.
+function _footprint_live_statements(body::Expr, ops;
+                                    wanted = Set{Symbol}(), outer = Set{Symbol}())
+    statements = copy(body.args)
     # The body's own values: every top-level assignment target (plain, tuple
     # or typed) and declared local. Names assigned only inside a statement
     # (a `let`'s or a loop's) are its own.
-    outer = Set{Symbol}()
+    outer = copy(outer)
     for st in statements
         Meta.isexpr(st, :(=)) &&
             _assigned_names!(outer, Expr(:(=), st.args[1], nothing))
         Meta.isexpr(st, :local) && _assigned_names!(outer, st)
     end
-    wanted = Set{Symbol}()
     keep = falses(length(statements))
     for k in reverse(eachindex(statements))
         st = statements[k]
@@ -2109,6 +2113,16 @@ function _footprint_live_statements(body::Expr, ops)
         if Meta.isexpr(st, :return) ||
            any(in(wanted), defines) || any(in(wanted), writes) ||
            (isempty(intersect(defines, outer)) && isempty(writes))
+            if Meta.isexpr(st, :if)
+                arms = map(st.args[2:end]) do arm
+                    Meta.isexpr(arm, :block) || return arm
+                    refs = _symbol_refs!(Set{Symbol}(), arm)
+                    isempty(_written_plan_symbols(arm.args, refs, ops; reassign = false)) ||
+                        return arm
+                    _footprint_live_statements(arm, ops; wanted = copy(wanted), outer)
+                end
+                st = statements[k] = Expr(:if, st.args[1], arms...)
+            end
             keep[k] = true
             _symbol_refs!(wanted, st)
         end

@@ -1630,6 +1630,16 @@ end
 @inline function _lane_gathered(A::Union{Array,SubArray{<:Any,<:Any,<:Array}},
                                 I::Vararg{_LaneIndex})
     all(index -> index isa Integer, I) && return A[I...]
+    if A isa SubArray && length(I) == ndims(A)
+        # Keep the existing view as the parent. Flattening it with `view`
+        # indexes its parent indices, allocating a new index vector for a
+        # gather such as `view(x, 2:n)[rows]`. The nested view reads the same
+        # entries without that copy. One index per dimension needs no parent
+        # reshape; other arities keep Base.view's normalization below.
+        J = map(index -> Base.unalias(A, index), to_indices(A, I))
+        checkbounds(A, J...)
+        return Base.SubArray(A, J)
+    end
     view(A, I...)
 end
 

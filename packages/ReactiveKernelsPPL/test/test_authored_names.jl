@@ -1,5 +1,6 @@
 module AuthoredNameTests
 using Distributions, ReactiveKernels, ReactiveKernelsPPL, Test
+using DifferentiationInterface, Enzyme
 import ReactiveKernelsPPL: ContractValidationError
 
 # A definition the lowering optimizes into a response location, a scale or a
@@ -180,8 +181,61 @@ const CASES = [
             plain = ReactiveKernelsPPL._with(bound; named_values = Pair{Symbol,Symbol}[])
             plain_built = build_kernel(plain)
             @test recipes(built.spec) == recipes(plain_built.spec)
+            for (name, node) in bound.named_values
+                graph = kernel_graph(built.spec)
+                @test ReactiveKernels.canon_id(graph, built.spec.ports[name].id) ==
+                    ReactiveKernels.canon_id(graph, built.spec.ports[node].id)
+            end
             @test coordinate_names(built.layout) == coordinate_names(plain_built.layout)
             @test density(built, bound, u) == density(plain_built, plain, u)
+        end
+    end
+end
+
+@testset "plate-latent alias chains share their value and ordinary derivative" begin
+    model = @rkppl begin
+        s ~ Exponential(1)
+        @plate for i in eachindex(y)
+            th[i] ~ Normal(0, 1)
+        end
+        w = th
+        w2 = w
+        y .~ Normal.(w2, s)
+    end
+    backend = AutoEnzyme(; mode = Enzyme.Reverse)
+    for n in (0, 1, 7, 31)
+        y = [sin(i / 3) for i in 1:n]
+        bound = model() | (; y)
+        built = build_kernel(bound)
+        plain = ReactiveKernelsPPL._with(bound; named_values = Pair{Symbol,Symbol}[])
+        plain_built = build_kernel(plain)
+        @test recipes(built.spec) == recipes(plain_built.spec)
+        @test coordinate_names(built.layout) == coordinate_names(plain_built.layout)
+        graph = kernel_graph(built.spec)
+        @test allequal(ReactiveKernels.canon_id(graph, built.spec.ports[name].id)
+            for name in (:th, :w, :w2))
+        point = [-0.2; [0.1 * cos(i) for i in 1:n]]
+        aliases = ReactiveKernels.prepare(built.spec; have = built.spec.have_names,
+            want = (:th, :w, :w2), bound = NamedTuple(k => v for (k, v) in bound.columns))
+        sampler = prepare_sampler(built, bound, point; backend, nonallocating = false)
+        plain_sampler = prepare_sampler(plain_built, plain, point; backend, nonallocating = false)
+        for u in (point, point .+ 0.1)
+            values = Base.invokelatest(aliases, u)
+            @test values[1] === values[2] === values[3]
+            @test values[1] == u[2:end]
+            g, gp = similar(u), similar(u)
+            value, _ = sampler_value_and_gradient!(sampler, g, u)
+            plain_value, _ = sampler_value_and_gradient!(plain_sampler, gp, u)
+            scale, theta = exp(u[1]), u[2:end]
+            residual = y .- theta
+            reference = logpdf(Exponential(1), scale) + u[1] +
+                sum(logpdf.(Normal(0, 1), theta)) + sum(logpdf.(Normal.(theta, scale), y))
+            score = [1 - scale - n + sum(abs2, residual) / scale^2;
+                -theta .+ residual ./ scale^2]
+            @test value == plain_value
+            @test g == gp
+            @test value ≈ reference
+            @test g ≈ score
         end
     end
 end

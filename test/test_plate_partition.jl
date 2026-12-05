@@ -796,6 +796,64 @@ end
     @test_throws ArgumentError k([1.0 2.0; 3.0 4.0], [1, 1, 2, 2], 1)
 end
 
+@testset "footprint pruning preserves conditional reads and checks" begin
+    body = quote
+        positions = Int[]
+        if enabled
+            checkbounds(indices, 1)
+            take_first = length(indices) > 1
+            if take_first
+                selected = indices[1]
+                positions = [selected]
+                discarded = 0.0
+                for i in eachindex(indices)
+                    discarded += exp(indices[i])
+                end
+            else
+                positions = [indices[end]]
+                discarded = sum(exp, indices)
+            end
+        end
+        return positions
+    end
+    pruned = ReactiveKernels._footprint_live_statements(body, Any[])
+    original = Core.eval(@__MODULE__, Expr(:->, :((enabled, indices)), body))
+    footprint = Core.eval(@__MODULE__, Expr(:->, :((enabled, indices)), pruned))
+    @test !occursin("exp", sprint(show, pruned))
+    for indices in ([2], [1, 3], collect(1:40)), enabled in (false, true)
+        @test Base.invokelatest(footprint, enabled, indices) ==
+            Base.invokelatest(original, enabled, indices)
+    end
+    @test Base.invokelatest(footprint, false, Int[]) == Int[]
+    @test_throws BoundsError Base.invokelatest(footprint, true, Int[])
+
+    # A branch may mutate a value through an alias, or an input that is not
+    # returned. Retaining those arms preserves both writes and their guards.
+    mutating = quote
+        positions = Int[]
+        if enabled
+            alias = positions
+            push!(trace, :entered)
+            if !isempty(indices)
+                push!(alias, only(indices))
+            end
+        end
+        return positions
+    end
+    kept = ReactiveKernels._footprint_live_statements(mutating, Any[])
+    original = Core.eval(@__MODULE__, Expr(:->, :((enabled, indices, trace)), mutating))
+    footprint = Core.eval(@__MODULE__, Expr(:->, :((enabled, indices, trace)), kept))
+    for indices in (Int[], [2]), enabled in (false, true)
+        before, after = Symbol[], Symbol[]
+        @test Base.invokelatest(footprint, enabled, indices, after) ==
+            Base.invokelatest(original, enabled, indices, before)
+        @test after == before
+    end
+    trace = Symbol[]
+    @test_throws ArgumentError Base.invokelatest(footprint, true, [1, 2], trace)
+    @test trace == [:entered]
+end
+
 @testset "plate_partition: footprint and separability" begin
     spec = plate_partition(_pp_subjects, :dens; by = :subject, index = :label)
     d = _pp_subject_data((4, 3, 5, 2, 6))
@@ -818,14 +876,38 @@ end
     # the value kernel's body does compute (snag frozen-atlas-fir-2d4269a6).
     value_code = sprint(show, code_expr(bound))
     footprint_code = sprint(show, code_expr(partition_footprint_kernel(bound)))
-    @test occursin("_plate_total_value", value_code)
-    @test !occursin("_plate_total_value", footprint_code)
+    # The statement that ends the density plate's loop: `_plate_finish_total`
+    # since RK 0.1.442 (`3acce0958`, Julia's zero-axis broadcast), before that
+    # `_plate_total_value`.
+    total = r"_plate_(finish_total|total_value)"
+    @test occursin(total, value_code)
+    @test !occursin(total, footprint_code)
     @test occursin("_partition_check_rows", footprint_code)
     # Unbound, the key and row-wise ports are read at the partition's rows.
     k = prepare(spec; have = (_PP_HAVE..., :label), want = :partition_total)
     footprint = partition_footprint(k, d.u, d.g, d.w, d.subject, 2)
     @test footprint.w == findall(==(2), d.subject) == footprint.g
     @test footprint.u == partition_footprint(bound, d.u, 2).u
+    # Reuse the same footprint program with longer, ragged and absent groups.
+    # The retained bookkeeping still checks the requested label; its source
+    # does not grow with the number of rows.
+    footprint_kernel = partition_footprint_kernel(k)
+    original_code = sprint(show, code_expr(footprint_kernel))
+    for sizes in ((0, 3, 0, 2, 0), (40, 1, 70, 12, 9))
+        changed = _pp_subject_data(sizes)
+        for s in unique(changed.subject)
+            rows = findall(==(s), changed.subject)
+            groups = unique(changed.g[rows])
+            actual = partition_footprint(k, changed.u, changed.g, changed.w, changed.subject, s)
+            @test actual.u == sort!([1; 1 .+ groups; 11 .+ groups; 22])
+            @test actual.w == actual.g == rows
+        end
+    end
+    empty_data = _pp_subject_data((0, 0, 0, 0, 0))
+    @test_throws ArgumentError partition_footprint(k, empty_data.u, empty_data.g,
+        empty_data.w, empty_data.subject, 1)
+    @test_throws ArgumentError partition_footprint(bound, d.u, 6)
+    @test sprint(show, code_expr(footprint_kernel)) == original_code
     # A one-cell kernel's footprint is that cell's.
     cell = prepare(plate_cell(_pp_subjects, :dens; index = :i);
                    have = (_PP_HAVE..., :i), want = :dens_cell, bound = (; d.g, d.w, d.subject))

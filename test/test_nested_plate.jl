@@ -144,6 +144,15 @@ end
 end
 
 @testset "Nested plate endpoint caller scope" begin
+    # Native reverse over `computed_observations` with tuple groups of varying
+    # length reads the inner plate's guard, whose type values come from
+    # `Base._return_type`. Earlier Enzyme raises EnzymeRuntimeActivityError
+    # there; the dogfood repair below fixes it
+    # (benchmark/repro_enzyme_nested_type_inference.jl).
+    isdefined(Enzyme, :require_dogfood_repairs) ||
+        error("test_nested_plate.jl needs Enzyme dogfood (repair :return_type_results)")
+    Enzyme.require_dogfood_repairs(:return_type_results;
+        requester = "test_nested_plate.jl: native reverse over nested plates with tuple groups")
     N = NestedPlates
     backend = AutoEnzyme(; mode=Enzyme.Reverse)
     replay = Module(gensym(:NestedEndpointReplay))
@@ -162,7 +171,7 @@ end
         @test all(r -> !(r.op isa ReactiveKernels._AuthoredPlateOp),
                   plate_body(inner).recipes)
         @test any(r -> occursin("log(", string(r.source)), plate_body(inner).recipes)
-        @test N.head_count(code_expr(k), :for) == 2
+        @test N.checked_arm_loops(code_expr(k)) == 2
         @test !occursin("similar", string(code_expr(k)))
         ast = deepcopy(code_expr(k))
         for groups in ([[0.25, 0.9], Float64[], [0.7]],
@@ -240,7 +249,7 @@ end
             @test value === 0.0
             @test all(iszero, gradient)
         end
-        @test N.head_count(code_expr(reader), :for) == 2
+        @test N.checked_arm_loops(code_expr(reader)) == 2
     end
 end
 

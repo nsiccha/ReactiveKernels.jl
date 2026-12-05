@@ -16,6 +16,91 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.540
+
+Repairs of behaviour that regressed with 0.1.442, 0.1.443 and 0.1.448.
+
+A value named `pop` or `inline` that depends on an earlier plate no longer
+throws `UndefVarError: pop not defined`. The names that a plate loop's
+`@inbounds` and `:meta` markers spell were taken for reads of that plate,
+which then ran before the value was bound. RKPPL models that draw
+`pop ~ design_effects(Xm, 2)` hit this.
+
+A dotted literal power in a cell, such as `sum(eta[r2[k]] .^ 2)`, is read by
+row again. Since 0.1.443 it keeps Julia's lowering
+`broadcasted(literal_pow, ^, x, Val(n))`, whose `^` and `Val(n)` were taken
+for row reads, so the cell had no row labels.
+
+Bound least-squares statistics apply to RKPPL's Normal regressions again.
+A residual written through unit coefficients, `1.0 * y + -1.0 * mu` (RKPPL's
+`Float64` port adapters), is read as `y - mu`, which it equals exactly, so
+`y .~ Normal.(a .+ b .* x, sigma)` takes the statistics again. Weighted
+least squares again reads undeclared and abstractly declared cells
+(`y::AbstractVector{Float64}`) at their run-time types: it binds a fit only
+for native `Float64` arrays and otherwise runs the authored rows with their
+checks.
+
+The rows that a bound-statistics region keeps are prepared at binding, like a
+plate outside a region. This is the arm that answers when a binding's
+statistics are not usable or a call's scale is refused. A cell value computed
+from bound data alone, such as RKPPL's `1.0 * y`, is cached per row, and its
+checks are decided once instead of on every call. Every binding gets the
+cache, so the prepared type still does not follow the bound values. A binding
+with refused statistics then runs its rows as the same binding does without
+statistics, except that a region's rows are not grouped where they repeat.
+
+The plan does not try least-squares statistics for a location whose design
+has dependent columns in every binding. These are two terms whose columns are
+proportional whatever the data: a global intercept beside group intercepts
+(`a .+ b .* x .+ z[group]`), or a slope beside the groups' slopes on the same
+column (`b .* x .+ w[group] .* x`). Their statistics were refused at every
+binding. Such a plate stays an ordinary plate: no fit at binding, and rows that
+repeat are visited once per distinct row. `b .* x .+ z[group]` keeps its
+statistics. A predictor read through a design matrix, and columns that only
+some data make dependent, are decided by the binding as before.
+
+A plate's runtime guard emits its type queries in plan order, as it already
+emitted its terms. Their order no longer depends on value-ID hashes, so a
+program built twice compiles once.
+
+The generated plate reverse (`with_plate_reverse(true)`) takes its rule again
+in these cases:
+
+- a summed plate ending in `_plate_finish_total`, also where it sums the
+  totals of plates nested in its cells;
+- a one-argument `_native_exp`, differentiated as `exp`;
+- an ordinary loop over a plate's owned cells, with an unrebound coordinate;
+- a cell whose arithmetic keeps an `identity` call from a checked source
+  boundary, both in the vectorized cell schedule and in a quotient's range
+  proof.
+
+The rule chooses its schedule (one pass or two, and its tape) by a branch
+plate's unswitched arms. The per-cell branch kept beside them since 0.1.494,
+which runs only where the condition is not proved invariant, no longer makes
+a likelihood such as `y .~ Normal.(a .+ x .+ sd .* z[group], sigma)` tape
+every entry of its gathered operand in one pass when there are more groups
+than rows.
+
+`plate_reverse_report` names the checked arm of a type-guarded plate
+(`_PR_CHECKED_ARM`) and leaves that arm to the backend. That arm runs only for
+argument types that a rule's `Float64` schedule never covers.
+
+A gather through an existing view, such as `view(x, 2:n)[rows]`, keeps that
+view as its parent instead of allocating a flattened index vector. A
+partitioned plate's footprint kernel prunes unused density work inside the
+conditional arms it keeps for row bookkeeping. Arms that write through aliases
+stay whole.
+
+Since 0.1.526 a plate inside another plate's cell takes the type-guarded loop
+on the same proof as a top-level plate. Native Enzyme reverse over such a plate
+whose outer cells run over tuple groups needs the Enzyme dogfood repair
+`:return_type_results` (`Enzyme.require_dogfood_repairs`). Measured on Julia
+1.10.12: earlier dogfood raised `EnzymeRuntimeActivityError` there, and dogfood
+`93fe0bca` with libEnzyme `9b12ed29` passes.
+`benchmark/repro_enzyme_nested_type_inference.jl` reproduces the case without
+ReactiveKernels. The nested-plate tests count the loops of each type guard's
+checked arm, the program as authored.
+
 ## 0.1.539
 
 `cpp_source`'s checked conversion of a `Float64` or `Float32` to `Int64`,

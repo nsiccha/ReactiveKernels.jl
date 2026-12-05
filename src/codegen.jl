@@ -2406,6 +2406,13 @@ end
 
 _proven_number(T) = T isa Type && T !== Union{} && T <: Number
 
+# Whether a plate's cell returns a number whatever its arguments hold: Julia's
+# inference of the cell graph with every input `Any`, the declared locals'
+# conversions included. Like an enforced declaration, this holds for every
+# binding, since no metadata or exemplar takes part. A cell that returns a
+# checked value, `_one_distribution_argument(x, refusal)` in an RKPPL
+# constructor argument (a number or a throw), is one. A cell that never
+# returns (`Union{}`) proves nothing.
 function _plate_cell_always_number(op)
     inner = _plate_body(op).plan
     g = inner.graph
@@ -2419,6 +2426,13 @@ function _plate_cell_always_number(op)
     r === nothing ? false : _source_call_returns_number(r)
 end
 
+# A loop's index vector, `collect(a:b)`, `collect(axes(v, d))` or
+# `collect(eachindex(v))`, as RKPPL lowers a `@plate for` iterator
+# (`_plate_index_values`). The first two always have one axis. The third has
+# at least one unless `eachindex(v)` is itself zero-dimensional, which only a
+# zero-dimensional Cartesian-indexed array (or a custom `eachindex` method)
+# gives; a plate over it would return its cell value itself (decision on
+# todo 0i0i8dg).
 function _index_vector_value(g::Graph, value::Value)
     ids = producers_of(g, value.id)
     length(ids) == 1 || return false
@@ -2436,6 +2450,12 @@ function _index_vector_value(g::Graph, value::Value)
         f === Base.:(:) && length(inner.args) == 3
 end
 
+# A gather of an array's entries at a vector of indices (`_readonly_gather`,
+# or `_readonly_gather_runs` once bound indices carry their runs), as RKPPL
+# reads `z[group]`. Every method taking `indices::AbstractVector{<:Integer}`
+# returns a vector along the indices' one axis (a view, or a cell window's
+# rows), so indices declared as a vector, or a loop's index vector, prove that
+# axis. Without such indices the scalar method may apply (`array[index]`).
 function _gather_axis_value(g::Graph, value::Value)
     ids = producers_of(g, value.id)
     length(ids) == 1 || return false
@@ -2447,6 +2467,8 @@ function _gather_axis_value(g::Graph, value::Value)
         _authored_boundary_declarations(g, indices)) || _index_vector_value(g, indices)
 end
 
+# Whether a source recipe's value is a call whose function returns a number for
+# arguments of any type (`Base._return_type` with every argument `Any`).
 function _source_call_returns_number(r::Recipe)
     length(r.outputs) == 1 || return false
     analyzed = _cell_native(r; outlined = true)
@@ -4209,6 +4231,13 @@ catch
     false
 end
 
+# Check arguments computed in the cell that cannot throw: one recipe reading
+# only cell arguments, which Julia's effect analysis proves `nothrow` for each
+# combination of `_PLATE_MOVABLE_INPUT_TYPES` (RKPPL's `1.0 * v` port adapter
+# is one; `log(s)` is not). Moving such a computation cannot change which
+# exception a cell raises first, so `_plate_guards_ordered` lets it move, and
+# the runtime guard requires its inputs to have those types
+# (`_plate_movable_guard`; user decision on todo 0epewms).
 function _plate_movable_args(inner::Plan)
     g = inner.graph
     have = Set(canon_id(g, v.id) for v in inner.have)
@@ -4229,6 +4258,12 @@ function _plate_movable_args(inner::Plan)
     movable
 end
 
+# The guard terms a movable argument needs: each of its inputs has one of
+# `_PLATE_MOVABLE_INPUT_TYPES`. None when the plan is ordered without them.
+# The terms follow the checks' arguments in plan order, one per input: value
+# ids differ between two builds of one program, so an order read from a `Dict`
+# of them would give the same program two guards and two compiled types
+# (test_fresh_module.jl, "one program built twice compiles once").
 function _plate_movable_guard(inner::Plan, type_of)
     _plate_guards_ordered(inner; movable = Dict{ValueId,Recipe}()) && return Any[]
     g = inner.graph
@@ -5154,9 +5189,16 @@ Base.@nospecializeinfer function _lower_authored_plate_cells_native!(
         # Separate local bindings keep the two constant-sized variants
         # independent for the following source/factor passes.
         fast, fallback = Expr(:block), Expr(:block)
+        # Value IDs differ across builds. Bind type queries in plan order,
+        # so a dictionary's iteration order cannot change the compiled body.
+        guard_ids = ValueId[canon_id(inner.graph, v.id) for v in inner.have]
+        for recipe in inner.recipes
+            append!(guard_ids, (canon_id(inner.graph, v.id) for v in recipe.outputs))
+        end
+        unique!(guard_ids)
         guard = _plate_runtime_guard(inner,
-            Dict(id => T for (id, T) in zip(keys(guard_condition),
-                _bind_native_type_exprs!(body, collect(values(guard_condition))))))
+            Dict(id => T for (id, T) in zip(guard_ids,
+                _bind_native_type_exprs!(body, Any[guard_condition[id] for id in guard_ids]))))
         fastlocals = Dict(id => gensym(name) for (id, name) in locals)
         # Each extracted program owns its deferred preparation. Reusing the
         # name in both arms makes extraction mistake the fallback's binding
@@ -6421,7 +6463,14 @@ _has_plate_block(node) = _is_plate_block(node) ||
 # The children of `node` that evaluate. A named-tuple field's or a keyword's name
 # is a label, neither read nor bound: a cell's `(location = m, scale = s)` assigns
 # no `location`, so no program may return one (todo `0xiwc52`).
+# Marker expressions evaluate none of their arguments: `Expr(:inbounds, :pop)`
+# ends an `@inbounds` block and reads no `pop`, nor does `Expr(:meta, :inline)`
+# read `inline`. Counted as reads, a model value of that name became a
+# parameter of an earlier plate program, read before it was bound (todo 0v70ahy).
+const _PROGRAM_MARKER_HEADS = (:inbounds, :meta, :loopinfo, :boundscheck, :line,
+    :inert, :aliasscope, :popaliasscope, :code_coverage_effect)
 function _program_evaluated(node::Expr)
+    node.head in _PROGRAM_MARKER_HEADS && return ()
     node.head === :kw && return node.args[2:end]
     node.head === :tuple || return node.args
     Any[arg isa Expr && arg.head === :(=) ? arg.args[2] : arg for arg in node.args]
@@ -11082,7 +11131,13 @@ Selected authored plates with a single plate consumer are composed during
 lowering, eliminating the intermediate array. Named ports remain in `p`: asking
 for an intermediate, supplying it as HAVE, or selecting another consumer keeps
 that boundary. Whole-array (`Ref`) consumers and opaque intervening recipes
-also retain their materialization boundary.
+also retain their materialization boundary. So does a plate that is not proven
+to have an array axis or a numeric cell (an argument declared as an array, a
+loop's index vector such as `collect(eachindex(v))`, an array's entries at
+indices declared as a vector, or a cell that Julia's inference shows returns a
+number): over scalars only, Julia's broadcast returns
+the cell value itself, and a following broadcast reads a collection-valued cell
+by element.
 
 Preparation checks that the program is type stable, from the declared types of
 the HAVE ports where those are concrete and from the bound data. How far it

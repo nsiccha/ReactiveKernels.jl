@@ -34,8 +34,11 @@ end
 @testset "quotient values and seeded cotangents across the floating-point range" begin
     divop = GlobalRef(Base, :/)
     function quotient_sweep(op)
-        q = :($divop(v1, s))
-        ast = program([op === identity ? q : Expr(:call, GlobalRef(Base, nameof(op)), q)])
+        # Checked source boundaries may retain identity calls on both sides
+        # of arithmetic. They preserve the value and its exponent range.
+        numerator = op === identity ? :(Base.identity(v1)) : :v1
+        q = :($divop($numerator, s))
+        ast = program([Expr(:call, GlobalRef(Base, nameof(op)), q)])
         RK.compile(first(RK._pr_program_reverse(ast, [:x, :s], RK, Dict{Symbol,Any}())))
     end
 
@@ -776,7 +779,10 @@ end
     kept(q) = [copy(slot.exponents) for caches in RK._ad_owned_storage(q.ad)
                if caches isa Tuple for slot in caches
                if slot isa RK._PlateTapeSlot && !isempty(slot.exponents)]
-    records(r) = Set(zip(r[1:2:end], r[2:2:end]))
+    # Slots use bound-operand ordinals, including operands this certificate
+    # does not read. Count measured ranges, not their unmeasured placeholders.
+    records(r) = Set((low, high) for (low, high) in zip(r[1:2:end], r[2:2:end])
+                     if low != RK._PR_UNMEASURED)
     agrees(on, off, point) = begin
         g1, g0 = similar(point), similar(point)
         v1, _ = sampler_value_and_gradient!(on, g1, point)

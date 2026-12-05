@@ -44,8 +44,7 @@ function _pr_additive_groups(body, totals, terminal, assignments)
             result isa Symbol || break
             k -= 1
         end
-        _index_run_call(result, GlobalRef(@__MODULE__, :_plate_total_value), 1) || return
-        inner = result.args[2]
+        inner = _pr_finished_total(result)
         inner in intermediate && !(inner in covered) || return
         prefix = xs[1:k-1]
         # One reset per group, no external uses or updates, and only the
