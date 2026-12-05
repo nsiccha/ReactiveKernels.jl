@@ -16,6 +16,33 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.526
+
+`jax_source` with `plate_layout = :padded` sums an observation plate over
+per-subject rows as one map over the observed entries
+(`_rk_padded_row_sums`) when it reads location or scale rows that another
+plate computed and that it selects by its own indices: an earlier plate
+computes `loc[i]` for every subject, and the observation plate, over another
+column's indices (`for i in eachindex(g)`), reads `loc[i]`. Such a plate ran
+as a map over every selected subject's padded row: the module gathered each
+computed column into a block of selected subjects by longest row, mapped the
+cell over it, and built the block's cotangent in the gradient. The row sum
+now reads each such column from the value it was selected from, through the
+prepared row indices, so neither the block nor its cotangent is built. The
+rows of such a column are also resolved when the plate that computed them
+reads another plate's computed rows whole (`m[i] = mu[i] .+ e[i]`), reads
+the rows of its own cell locals (`c = …; m = mu[i] .+ c`), or passes them on
+under other indices (`loc[i] = m[i]`); a ragged row sum's proof of its row
+lengths reads them so too. Data whose selection is out of range still raise
+`DimensionMismatch` when the function runs.
+
+Where the selected subjects' longest response row was shorter than the
+longest computed row (an observation plate over some of the subjects), the
+map raised `ValueError: Incompatible shapes for broadcasting` in Python. The
+row sum gives Julia's value and gradient for such data. Under
+`plate_layout = :groups` such a plate is still mapped so, and still raises.
+Otherwise the emitted values and gradients are unchanged.
+
 ## 0.1.525
 
 `jax_source` modules trace a scalar index into an empty axis in code the

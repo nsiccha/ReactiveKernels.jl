@@ -1831,6 +1831,12 @@ function _jax_ragged_index(ctx, x, parts, T, values, kept; target)
     if kept == 1 && length(values) == 1 && only(values) !== nothing && !isempty(only(values).extent)
         return _jax_group_value(code, T, only(values).extent, extent)
     end
+    # Rows selected by a dense one-based index vector, `x[index - 1]`.
+    if length(values) == 1 && kept == 1 && !target && selected === nothing &&
+       ctx.host === nothing && !_jax_group_rows(x) && only(values) !== nothing &&
+       isempty(only(values).extent) && only(parts) == _py_infix("-", [only(values).code, "1"])
+        _jax_record_selected_source!(ctx, code, (_py_atom(x.code), only(values).code))
+    end
     if length(values) == 1 && kept == 0 && !target && only(values) !== nothing
         count = _jax_group_rows(x) ? x.field_extents[1] : "None"
         ctx.scope.selected_lengths[extent] = (rows, only(values).code, count)
@@ -5290,9 +5296,15 @@ function _jax_note_nonnegative!(ctx::_JaxContext, f, args::Vector{_PyVal}, v)
         _jax_nonnegative_result(ctx, f, args) && _jax_record_nonnegative!(ctx, v.code)
     v
 end
-# `name`, just bound to `v`'s value, is nonnegative where `v` is.
-_jax_bound_alias!(ctx::_JaxContext, name::AbstractString, v::_PyVal) =
-    (ctx.host === nothing && _jax_nonnegative(ctx, v) && _jax_record_nonnegative!(ctx, name); nothing)
+# `name`, just bound to `v`'s value, is nonnegative where `v` is, and reads
+# the rows of a source `v` selects (`_jax_selected_source`).
+function _jax_bound_alias!(ctx::_JaxContext, name::AbstractString, v::_PyVal)
+    ctx.host === nothing || return nothing
+    _jax_nonnegative(ctx, v) && _jax_record_nonnegative!(ctx, name)
+    source = _jax_selected_source(ctx, v.code)
+    source === nothing || _jax_record_selected_source!(ctx, name, source)
+    nothing
+end
 _jax_record_nonnegative!(ctx::_JaxContext, code::AbstractString) =
     push!(get!(() -> _JaxScope[], ctx.mod.helper_names, (:nonnegative, String(code))), ctx.scope)
 function _jax_nonnegative(ctx::_JaxContext, x::_PyVal)
@@ -10613,7 +10625,8 @@ function _jax_recipe(ctx::_JaxContext, p::Plan, recipe::Recipe,
         # padded row sum's coordinates (`_jax_padded_row_key`) and a ragged
         # row sum's proof (`_jax_ragged_counts_proof`) read them.
         if ctx.mod.layout in (:padded, :groups) && prefix == 0
-            keys = _jax_row_length_keys(ctx, something(parts, [tail]), cell_scope, cell_params, args, axes)
+            keys = _jax_row_length_keys(ctx, something(parts, [tail]), cell_scope, cell_params, args, axes;
+                                        layouts = true)
             if keys !== nothing
                 key = parts === nothing ? something(outer(extent), lengths) : lengths
                 ctx.mod.helper_names[(:row_sources, ctx.scope, key)] = keys
@@ -10706,13 +10719,18 @@ end
 # lengths. An iterated row takes the lengths directly. A shared collection
 # indexed by an iterated prepared integer takes the selected rows, including
 # repeats. A length that depends on a numerical cell result cannot be prepared.
-function _jax_row_length_keys(ctx, parts, cell_scope, params, args, axes)
+# With `layouts`, for a plate's row sources, which `_rk_prepare_row_layout`
+# and `_rk_ragged_counts` read and which accept a prepared row layout as
+# lengths, the rows of an operand can also be rows another plate computed or
+# a prepared index selected (`_jax_padded_row_key`).
+function _jax_row_length_keys(ctx, parts, cell_scope, params, args, axes; layouts::Bool = false)
     keys = String[]
     for part in parts
         source, selector = get(cell_scope.selected_lengths, part, (part, ""))
         i = findfirst(==(source), params)
         i === nothing && return nothing
         lengths = get(ctx.scope.prepared_keys, args[i], nothing)
+        lengths === nothing && layouts && (lengths = _jax_padded_row_key(ctx, args[i]))
         lengths === nothing && return nothing
         if isempty(selector)
             axes[i] == "0" || return nothing
