@@ -74,7 +74,16 @@ end
         @test matrix(q, x, z) ≈ sum(base .+ sin.(base))
     end
     @test_throws DimensionMismatch matrix(q, ones(2), ones(3))
-    @test_throws ArgumentError matrix(q, 1.0, 2.0)
+    # Scalar operands evaluate the one cell of Julia's zero-axis broadcast
+    # (RK 0.1.443), as `sum(broadcast(f, 1.0, 2.0, beta))` does.
+    @test matrix(q, 1.0, 2.0) ≈ 3sum(q) + sin(3sum(q))
+    # An untyped diamond over a zero-axis matrix operand: each later plate
+    # reads the matrix's entries, as Julia's broadcast does, not the matrix
+    # functions one fused cell would apply.
+    M = [1.0 2.0; 3.0 4.0]
+    base = broadcast(*, Ref(M), sum(q))
+    @test prepare(D.untyped)(q, Ref(M)) ≈
+        sum(broadcast((a, b, c) -> a + b * c, base, sin.(base), cos.(base)))
     checked = prepare(D.checked_diamond)
     @test checked(Float64[]) == 0.0
     @test checked([0.0, 1.0, 2.0]) ≈ log(2) + sin(log(2))
