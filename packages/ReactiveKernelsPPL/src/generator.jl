@@ -729,6 +729,22 @@ function _pointwise_concat_part(ex, values, bound_names)
     return _pointwise_unknown(ex, values)
 end
 
+# The shape of a definition's value that keeps its statement. The number check
+# of a value an undotted law reads (a scalar factor's definition,
+# `beta_last = -sum(beta_free)`) returns a number unchanged and throws for
+# anything else, so a known scalar keeps its shape through it.
+function _pointwise_definition_state(rhs, values, bound_names)
+    if Meta.isexpr(rhs, :call, 3) &&
+            rhs.args[1] === GlobalRef(@__MODULE__, :_one_distribution_argument)
+        state = _pointwise_definition_state(rhs.args[2], values, bound_names)
+        return _OS.value_rank(state.info) === 0 ? state :
+            _pointwise_unknown(rhs, values)
+    end
+    state = _pointwise_concat_part(rhs, values, bound_names)
+    _pointwise_known(state) && return state
+    return _pointwise_call_leaf(rhs, values, bound_names)
+end
+
 function _pointwise_concat_state(rhs, values, bound_names)
     Meta.isexpr(rhs, :call) && length(rhs.args) >= 2 || return _POINTWISE_UNKNOWN
     fn = rhs.args[1]
@@ -1040,10 +1056,7 @@ function _pointwise_arithmetic_plates(plan::StructuralPlan, def::Expr)
             # keeps its statement; only its shape is recorded, so that dotted
             # arithmetic reading it (`pop .+ ranef` over `pop = X * b`) can
             # still lower to a plate.
-            state = _pointwise_concat_part(rhs, values, bound_names)
-            _pointwise_known(state) ||
-                (state = _pointwise_call_leaf(rhs, values, bound_names))
-            values[name] = state
+            values[name] = _pointwise_definition_state(rhs, values, bound_names)
         end
     end
     for (name, rhs) in gathers

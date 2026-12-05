@@ -145,4 +145,36 @@ end
         @test all(==(first(sources)), sources)
     end
 end
+
+const CONSTANT_COVARIANCE = [1.5 0.4 0.0; 0.4 1.5 0.4; 0.0 0.4 1.5]
+
+@testset "a sampled mean beside a constant covariance" begin
+    # Data or literal covariance, sampled mean: the factorization reads only
+    # constants, and ordinary Enzyme reverse differentiates the model.
+    backend = AutoEnzyme(; mode=Enzyme.Reverse)
+    y = [0.2, -0.1, 0.3]
+    for (body, data, S) in (
+            (quote
+                m ~ Normal(0, 1)
+                y ~ MvNormal(fill(m, 3), S)
+            end, (; y, S=CONSTANT_COVARIANCE), CONSTANT_COVARIANCE),
+            (quote
+                m ~ Normal(0, 1)
+                y ~ MvNormal(fill(m, 3), Diagonal(ones(3)))
+            end, (; y), Matrix(1.0I, 3, 3)))
+        plan = bind_data(lower_rkppl(body, keys(data); mod=@__MODULE__,
+                                     conditioned=(:y,)), data)
+        built = build_kernel(plan)
+        query = prepare_query(built, plan, :sampler)
+        sampler = prepare_sampler(built, plan, [0.0]; backend)
+        for u in ([0.0], [0.37], [-1.2])
+            m = only(u)
+            expected = D.logpdf(D.Normal(), m) + D.logpdf(D.MvNormal(fill(m, 3), S), y)
+            @test query(u) ≈ expected rtol=1e-12
+            value, grad = sampler_value_and_gradient!(sampler, similar(u), u)
+            @test value ≈ expected rtol=1e-12
+            @test only(grad) ≈ -m + sum(S \ (y .- m)) rtol=1e-10
+        end
+    end
+end
 end
