@@ -488,9 +488,12 @@ end
         Base.invokelatest(observations, -u)
         @test isequal(first, before)
     end
-    # Fewer bytes than separate products under native Enzyme reverse, for the
-    # ordinary sampler; the default, non-allocating one allocates nothing for
-    # either.
+    # Under native Enzyme reverse the ordinary sampler allocates the product
+    # `P` (200 rows, 2 columns) and its adjoint, and less than one more column:
+    # neither column read copies `P`'s column or adds a copy's adjoint back.
+    # Separate products are no baseline for this: their Normal locations take
+    # the bound least-squares statistics and compute no product per row. The
+    # default, non-allocating sampler allocates nothing for either.
     bytes = map(Iterators.product((:named, :separate), (false, :auto))) do (kind, mode)
         case = _ma_column_case(kind, 200)
         plan = lower_rkppl(case.ast, Set(keys(case.data));
@@ -503,7 +506,8 @@ end
         sampler_value_and_gradient!(q, g, u)
         @allocated sampler_value_and_gradient!(q, g, u)
     end
-    @test bytes[1, 1] < bytes[2, 1]
+    column = sizeof(Float64) * 200
+    @test bytes[1, 1] < 2 * 2column + column
     @test bytes[1, 2] == bytes[2, 2] == 0
 end
 
