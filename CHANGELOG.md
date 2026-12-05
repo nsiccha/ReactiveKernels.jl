@@ -16,6 +16,22 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.526
+
+A plate whose cells return arrays prepares type stable when its cell program
+has 32 or more steps. Each new shape of cell takes fresh tables over the cell
+kernel's slots, and that slot tuple was built with Base's `map`, which infers
+an abstract `Tuple` from 32 entries: the plate's driver then stored the tables
+with a call dispatched at run time, and `prepare_nonallocating` with
+`type_stability = :error` (as RKPPL's `prepare_sampler` and BRM's
+`rk_logdensity_problem` run it) refused the program with a
+`TypeInstabilityError` naming `_nested_plate_group`. Bruno's joint PK/QT model
+with an area-exposure endpoint block was refused so (snag
+`nested-plate-gro-76366d45`). The tables, a nested cell's slots, the reuse of
+a tuple or NamedTuple cell result and the buffer check of a tuple slot are now
+mapped one entry at a time, unrolled over the program's structure; values are
+unchanged.
+
 ## 0.1.525
 
 `jax_source` modules trace a scalar index into an empty axis in code the
