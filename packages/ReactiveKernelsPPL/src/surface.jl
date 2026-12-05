@@ -1082,7 +1082,7 @@ function _lower_model_latest(m::RKPPLModel, supplied; conditioned = keys(m.condi
     # its recorded type and size, as in `lower_rkppl(ast, data; frozen)`.
     frozen === nothing ||
         (values = Dict{Symbol,ColumnData}(_with_frozen_inputs(values, frozen)))
-    observing = Set{Symbol}(_conditioned_names(conditioned))
+    observing = _observing_names(conditioned)
     scoped = Dict(k => pop!(values, k) for k in collect(keys(values))
         if occursin('.', String(k)) && !_symbol_in(k, observing))
     scoped_observed = Dict(k => pop!(values, k) for k in collect(keys(values))
@@ -1174,6 +1174,16 @@ end
 
 _conditioned_names(data::Union{NamedTuple,AbstractDict}) = keys(data)
 _conditioned_names(names) = names
+
+# Conditioned names are model names, validated like data names.
+function _observing_names(conditioned)
+    out = Set{Symbol}()
+    for name in _conditioned_names(conditioned)
+        name isa Symbol || _sfail("conditioned names must be Symbols, got $(repr(name))")
+        push!(out, name)
+    end
+    return out
+end
 
 function _conditioned_declarations(ast, names)
     out = Set{Symbol}()
@@ -1506,7 +1516,7 @@ _with_frozen(plan::StructuralPlan, frozen::FrozenValues) = _with(plan; frozen)
 Base.@nospecializeinfer function _lower_rkppl_latest(ast, data_names, scalars::Set{Symbol},
         mod::Module, @nospecialize(conditioned), values, cache)::StructuralPlan
     # Keep the number of observed names out of the lowering closure's type.
-    observing = Set{Symbol}(_conditioned_names(conditioned))
+    observing = _observing_names(conditioned)
     return ReactiveKernels._within_kernel_names(ast) do
         _lower_rkppl(ast, data_names, scalars, mod, observing, values, cache)
     end
@@ -5394,7 +5404,8 @@ function _expand_plates(args, data::Set{Symbol};
             # value to compute and check in every cell. The program's value
             # names shadow them.
             arg = _base_number_literals(arg, mod, value_names)
-            arg = _check_cell_distributions(arg)
+            _check_cell_reads(arg, value_names, data, mod, pl)
+            arg = _check_cell_plate(arg, _scalar_parameter_names(args), plate_data, pl)
             arg = _scope_sized_cell_latents(arg, taken, plate_data)
             slices, arg, slicesites, slicepriors, slicesums =
                 _expand_cell_slice_latents(arg, taken, plate_data)
@@ -7324,13 +7335,58 @@ function _check_plate_prior_reads(plate_specs, names::Set{Symbol})
     for (nm, rhs, _, line) in plate_specs
         for v in sort!(collect(_ref_bases!(Set{Symbol}(), rhs)))
             v in names && continue
-            at = line > 0 ? " (line $line)" : ""
-            _sfail("`@plate`$at: the prior of `$nm` indexes `$v`, which " *
-                   "is not data, a definition or a declared parameter — bind " *
-                   "it as data or declare it")
+            _unknown_plate_read(line, "the prior of `$nm`", v)
         end
     end
     return nothing
+end
+
+_unknown_plate_read(line, what, v) = _sfail("`@plate`$(line > 0 ? " (line $line)" : ""): " *
+    "$what indexes `$v`, which is not data, a definition or a declared " *
+    "parameter — bind it as data or declare it")
+
+# The same rule in an authored cell, before its constructor arguments become
+# private columns of the cell: an indexed read in a `~` names a value of the
+# program (or of the model module, which resolves it as before). A name
+# local to the right-hand side (a comprehension or function variable) is
+# its own.
+function _check_cell_reads(plate::Expr, names::Set{Symbol}, data::Set{Symbol},
+        mod::Module, line::Int)
+    function visit(ex)
+        ex isa Expr || return
+        ex.head in (:quote, :inert) && return
+        if _is_sample(ex) || _is_broadcast_sample(ex)
+            lhs = ex.args[2]
+            base = Meta.isexpr(lhs, :ref) ? lhs.args[1] : lhs
+            local_names = _rhs_binders!(Set{Symbol}(), ex.args[3])
+            for v in sort!(collect(_ref_bases!(Set{Symbol}(), ex.args[3])))
+                (v in names || v in local_names || isdefined(mod, v)) && continue
+                _unknown_plate_read(line,
+                    "the $(_symbol_in(base, data) ? "law" : "prior") of `$base`", v)
+            end
+            return
+        end
+        foreach(visit, ex.args)
+    end
+    visit(plate)
+    return nothing
+end
+
+_rhs_binders!(out::Set{Symbol}, ex) = out
+function _rhs_binders!(out::Set{Symbol}, ex::Expr)
+    bind!(b) = b isa Symbol ? push!(out, b) :
+        Meta.isexpr(b, :(=)) || Meta.isexpr(b, :(::)) ? bind!(b.args[1]) :
+        Meta.isexpr(b, :filter) ? foreach(bind!, b.args[2:end]) :
+        b isa Expr ? foreach(bind!, b.args) : nothing
+    if ex.head === :->
+        bind!(ex.args[1])
+    elseif ex.head in (:generator, :filter)
+        foreach(bind!, ex.args[2:end])
+    elseif ex.head === :let
+        bind!(ex.args[1])
+    end
+    foreach(a -> _rhs_binders!(out, a), ex.args)
+    return out
 end
 
 _ref_bases!(out::Set{Symbol}, ex) = out
@@ -14881,7 +14937,7 @@ function _one_distribution_call(what, call::Expr, whole, ctx; named::Bool,
                 # existing paths and are not scalar constructors.
                 !_symbol_in(parts.head, _VECTOR_PARAMETER_FAMILIES) &&
                     (_is_array_prior_object(inner) ||
-                     (ctx === nothing ? _scalar_sampling_constructor(inner) :
+                     (_cell_context(ctx) ? _scalar_sampling_constructor(inner) :
                       _is_one_distribution_response(inner, ctx))) ||
                     _sfail("$what: the undotted `$f` in `$call` requires " *
                         "one distribution; a shared result of `$a` is not " *
@@ -14895,8 +14951,14 @@ function _one_distribution_call(what, call::Expr, whole, ctx; named::Bool,
         end
     end
     checked = Expr(:call, out...)
-    return ctx === nothing ? checked : _positional_bound_keywords(checked)
+    return _cell_context(ctx) ? checked : _positional_bound_keywords(checked)
 end
+
+# A cell's constructor is checked before it has a lowering context; it may
+# know which of its values are numbers (`_CellNumbers`).
+# (`cell_latent.jl` defines `_CellNumbers` and its methods.)
+_cell_context(ctx) = ctx === nothing || ctx isa _CellNumbers
+_cell_number(value, ::Nothing) = value isa Number
 
 _literal_nothing(ex) = ex === nothing ||
     ex === GlobalRef(Core, :nothing) || ex === GlobalRef(Base, :nothing)
@@ -14904,8 +14966,8 @@ _literal_nothing(ex) = ex === nothing ||
 function _one_distribution_bound_keyword(what, call, value, side, whole, ctx;
         named::Bool)
     _literal_nothing(value) && return value
-    if ctx === nothing
-        value isa Number && return value
+    if _cell_context(ctx)
+        _cell_number(value, ctx) && return value
         refusal = QuoteNode(Symbol(_one_distribution_refusal(what, call, value, whole)))
         return Expr(:call, GlobalRef(@__MODULE__, :_one_distribution_keyword_bound),
             value, refusal)
