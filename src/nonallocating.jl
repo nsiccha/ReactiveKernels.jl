@@ -294,12 +294,51 @@ end
 # Inference-derived upper bound for a call's result; `Any` when unknown.
 function _static_type(f, argtypes...)
     all(t -> t isa Type, argtypes) || return Any
+    T = _inferred_return_type(f, argtypes)
+    T === Union{} ? Any : T
+end
+
+# `Base.promote_op(f, argtypes...)`, `Any` where inference throws, kept per
+# signature in the world the calling task runs in.
+#
+# Inference first collects every method the signature matches, with no limit:
+# `getindex` over an operand of unknown type matched 175 methods, about 1.2 ms
+# a query, and preparing one non-allocating sampler for the Wren announcement
+# model `mnist_batch` asked that same query 28 times (finding `44fd2ae2`).
+# `promote_op` infers in the task's world (`Base.tls_world_age`), and in one
+# world the method tables, and so the answer for one signature, are fixed. Any
+# other world empties the table. Nothing is kept while Julia writes a package
+# image: the image would keep a world that is not the loaded process's.
+const _RETURN_TYPES = IdDict{Any,Any}()
+const _RETURN_TYPES_WORLD = Ref{UInt}(0)
+const _RETURN_TYPES_LOCK = ReentrantLock()
+const _RETURN_TYPES_LIMIT = 4096
+
+Base.@nospecializeinfer function _inferred_return_type(@nospecialize(f), @nospecialize(argtypes::Tuple))
+    retained = ccall(:jl_generating_output, Cint, ()) == 0
+    world = @static isdefined(Base, :tls_world_age) ? Base.tls_world_age() :
+        ccall(:jl_get_tls_world_age, UInt, ())
+    signature = Tuple{Core.Typeof(f), argtypes...}
+    if retained
+        hit = @lock _RETURN_TYPES_LOCK begin
+            _RETURN_TYPES_WORLD[] == world ? get(_RETURN_TYPES, signature, nothing) : nothing
+        end
+        hit === nothing || return something(hit)
+    end
     T = try
         Base.promote_op(f, argtypes...)
     catch
         Any
     end
-    T === Union{} ? Any : T
+    retained || return T
+    @lock _RETURN_TYPES_LOCK begin
+        if _RETURN_TYPES_WORLD[] != world || length(_RETURN_TYPES) >= _RETURN_TYPES_LIMIT
+            empty!(_RETURN_TYPES)
+            _RETURN_TYPES_WORLD[] = world
+        end
+        _RETURN_TYPES[signature] = Some(T)
+    end
+    T
 end
 
 # The type later steps assume for a decomposed recipe's value. The plan's type
