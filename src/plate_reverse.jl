@@ -1067,6 +1067,17 @@ function _pr_is_ref(x, mod, name)
     isdefined(mod, name) && x === getglobal(mod, name)
 end
 
+# The condition `_lower_plate_shared_branch_arms!` puts before a branch's
+# unswitched arms, whose else arm keeps the per-cell branch: the invariance
+# query `_plate_condition_movable`, possibly `||` its first-use variant.
+function _pr_movable_query(c)
+    Meta.isexpr(c, :||) && return all(_pr_movable_query, c.args)
+    Meta.isexpr(c, :call) && !isempty(c.args) || return false
+    f = c.args[1]
+    _pr_is_ref(f, @__MODULE__, :_plate_condition_movable) ||
+        _pr_is_ref(f, @__MODULE__, :_plate_condition_at_entry_movable)
+end
+
 # The running total a summed plate's result reads: `_plate_finish_total(marker,
 # total, sum)`, which ends an authored plate loop since RK 0.1.442, or
 # `_plate_total_value(total)`, which the scan/column lowering still emits.
@@ -2927,9 +2938,16 @@ function _pr_program_block(stmts, st::_PRProgramState, indexed_cells; group_inde
                 :(if !isempty($(loop[1])); $fused; end))
         elseif Meta.isexpr(s, :if)
             arms = Any[s.args[1]]
-            for arm in s.args[2:end]
+            fallback = _pr_movable_query(s.args[1])
+            for (k, arm) in enumerate(s.args[2:end])
+                flags = (st.joint_cell_cut, st.shared_cell_work)
                 push!(arms, Expr(:block, _pr_program_block(
                     Meta.isexpr(arm, :block) ? arm.args : Any[arm], st, indexed_cells; group_index)...))
+                # The per-cell arm beside a branch's unswitched arms runs only
+                # where the compiled condition is not proved invariant. It is
+                # differentiated like any arm; the schedule (`_pr_target_expr`)
+                # follows the unswitched arms that its `Float64` operands take.
+                fallback && k == 2 && ((st.joint_cell_cut, st.shared_cell_work) = flags)
             end
             push!(fwd, Expr(:if, arms...))
         elseif Meta.isexpr(s, :block)
