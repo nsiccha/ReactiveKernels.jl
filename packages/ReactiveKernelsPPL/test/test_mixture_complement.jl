@@ -193,13 +193,21 @@ end
 
 @testset "complement log weights are shared by every cell" begin
     cols = Dict{Symbol,AbstractVector}(:y => [0.5, -1.0, 2.0])
-    for weights in ("[theta, 1 - theta]", "[1 - theta, theta]")
+    # Scalar means, and PosteriorDB `normal_mixture` as RKPPLBench writes
+    # it: array means read through named aliases. The dotted constructor's
+    # `1 - theta` reaches the weights as Base's `-`
+    # (`_broadcast_argument_arithmetic`); the pair must still share its two
+    # logs, not become a weight vector checked and logged in every row
+    # (snag rkppl-normal-2-t-2f95e620).
+    means = ("m1 ~ Normal(0, 2); m2 ~ Normal(0, 2)" => ("m1", "m2"),
+        "mu[1:2] .~ Normal.(0, 10); mu1 = mu[1]; mu2 = mu[2]" => ("mu1", "mu2"))
+    for (prior, (a, b)) in means, weights in ("[theta, 1 - theta]", "[1 - theta, theta]")
         plan = lower_rkppl(Meta.parse("""begin
-            m1 ~ Normal(0, 2)
-            m2 ~ Normal(0, 2)
+            $prior
             theta ~ Uniform(0, 1)
-            y .~ MixtureModel.(vcat.(Normal.(m1, 1), Normal.(m2, 1)), Ref($weights))
+            y .~ MixtureModel.(vcat.(Normal.($a, 1), Normal.($b, 1)), Ref($weights))
         end"""), keys(cols); conditioned = keys(cols))
+        @test only(plan.responses).mixture_weights isa MixtureComplementWeights
         bound = bind_data(plan, cols)
         found = _mixc_weight_logs!(Pair{Expr,Bool}[],
             ReactiveKernelsPPL.kernel_expr(bound, assign_layout(bound)), :theta)

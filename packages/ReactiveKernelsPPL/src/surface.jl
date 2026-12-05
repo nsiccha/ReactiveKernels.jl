@@ -10389,11 +10389,14 @@ function _lower_mixture_weights(lhs, wraw)
     return Float64.(wraw.args)
 end
 
-# `[s, 1-s]` / `[1-s, s]` with `s` a Symbol, else `nothing`.
+# `[s, 1-s]` / `[1-s, s]` with `s` a Symbol, else `nothing`. The minus is
+# the bare `-` or Base's: `_broadcast_argument_arithmetic` qualifies the
+# arithmetic in a dotted constructor's argument, including `MixtureModel.`'s
+# `Ref([theta, 1 - theta])`, as `_whole_arithmetic_calls` does.
 function _mixture_complement_pair(args)
     iscomp(e, s) = e isa Expr && e.head === :call && length(e.args) == 3 &&
-        e.args[1] === :- && e.args[2] isa Real && e.args[2] == 1 &&
-        e.args[3] === s
+        (e.args[1] === :- || e.args[1] === GlobalRef(Base, :-)) &&
+        e.args[2] isa Real && e.args[2] == 1 && e.args[3] === s
     a, b = args[1], args[2]
     a isa Symbol && iscomp(b, a) && return MixtureComplementWeights(a, true)
     b isa Symbol && iscomp(a, b) && return MixtureComplementWeights(b, false)

@@ -16,6 +16,18 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.1.342
+
+`Ref([theta, 1 - theta])` mixture weights over a sampled `theta` again take
+the two logarithms once per call. Since 0.1.289 the arithmetic in a dotted
+constructor's argument reaches the response as Base's `-`, which the
+complement-pair spelling did not recognise. The weights then became a
+computed vector whose support was checked, and whose logarithms were taken,
+in every observation, and the lowering-time check that `theta`'s prior lies
+in `[0, 1]` was skipped. Values are unchanged. PosteriorDB `normal_mixture`
+(1000 observations) took 19.6 µs for the density and 45 µs for value and
+gradient on 0.1.341 (gordito, Julia 1.10.12, Enzyme 0.13.221).
+
 ## 0.1.341
 
 A `@plate` cell reads the model's scalar parameters and its own scalar
