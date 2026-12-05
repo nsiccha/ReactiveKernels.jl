@@ -67,6 +67,25 @@ end
     end
     total = total_cells(cells)
 end
+# A cell program of more than 32 steps, so its kernel has more than 32 slots:
+# longer than the tuples Base's `map` keeps typed.
+@kernel long_cells(u, rows) = begin
+    cells = plate(rows) do row
+        a1 = u[1] .* row
+        a2 = sin.(a1) .* u[2]
+        a3 = sin.(a2) .* u[1]
+        a4 = sin.(a3) .* u[2]
+        a5 = sin.(a4) .* u[1]
+        a6 = sin.(a5) .* u[2]
+        a7 = sin.(a6) .* u[1]
+        a8 = sin.(a7) .* u[2]
+        a9 = sin.(a8) .* u[1]
+        a10 = sin.(a9) .* u[2]
+        a11 = sin.(a10) .* u[1]
+        sin.(a11) .* u[2]
+    end
+    total = total_cells(cells)
+end
 end
 
 const NB_EXT = Base.get_extension(ReactiveKernels, :ReactiveKernelsMutatingFunctionsExt)
@@ -309,5 +328,61 @@ end
             @test all(count(isnothing, a.caches) > count(isnothing, p.caches)
                 for (p, a) in zip(primal.tables, owned.tables))
         end
+    end
+end
+
+function nb_long_reference(u, rows)
+    total = 0.0
+    for row in rows, x in row
+        a = u[1] * x
+        for step in 2:12
+            a = sin(a) * u[iseven(step) ? 2 : 1]
+        end
+        total += a
+    end
+    total
+end
+
+# Snag nested-plate-gro-76366d45: past 32 slots, the fresh tables a new shape
+# takes were built by Base's `map`, inferred as `Tuple`, so the plate's driver
+# stored them with a call dispatched at run time and a strict preparation
+# refused the program.
+@testset "cells of more than 32 slots prepare type stable" begin
+    u = [0.7, -0.3]
+    ordinary = prepare(NestedBufferFixture.long_cells; have=(:u, :rows), want=:total)
+    for lengths in ([2, 0, 5, 2, 3], [4, 1], Int[])
+        rows = nb_rows(lengths)
+        originals = deepcopy((u, rows))
+        k = prepare_nonallocating(ordinary, u, rows; type_stability=:error)
+        cache = nb_nested(k.caches)
+        @test fieldcount(typeof(getfield(cache.kernel, :caches))) > 32
+        # The first call learns the shapes, the later ones reuse the buffers.
+        for _ in 1:3
+            @test k(u, rows) ≈ nb_long_reference(u, rows)
+        end
+        @test k(u, rows) ≈ ordinary(u, rows)
+        if lengths == [2, 0, 5, 2, 3]
+            # Cells 1 and 4 have equal shapes; each other shape took fresh tables.
+            @test cache.tables[1] === cache.tables[4]
+            @test length(unique(objectid, cache.tables)) == 4
+        end
+        @test (u, rows) == originals
+    end
+end
+
+@testset "tuple results of 32 or more entries keep their types" begin
+    for n in (31, 32, 40)
+        value = ntuple(i -> isodd(i) ? [0.1i, 0.2] : (i, 2.0), n)
+        named = NamedTuple{ntuple(i -> Symbol(:f, i), n)}(value)
+        destination = deepcopy(value)
+        reused = @inferred NB_EXT._nested_plate_reuse(destination, value)
+        @test reused == value
+        @test reused[1] === destination[1]
+        named_destination = deepcopy(named)
+        named_reused = @inferred NB_EXT._nested_plate_reuse(named_destination, named)
+        @test named_reused == named
+        @test named_reused.f1 === named_destination.f1
+        @test @inferred(NB_EXT._keeps_buffers(value, value))
+        @test !NB_EXT._keeps_buffers(value, deepcopy(value))
     end
 end

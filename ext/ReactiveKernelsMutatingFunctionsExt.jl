@@ -53,13 +53,26 @@ function _nested_plate_copy(value)
     result
 end
 
+# `f` over the entries of tuples, one call per entry, unrolled. Base's `map`
+# over a tuple of 32 or more entries fills a `Vector{Any}` and splats it, so
+# its result is inferred as `Tuple`: a cell kernel's slot tuple is that long
+# once its program has 32 steps, and the plate's driver then dispatched at run
+# time (snag nested-plate-gro-76366d45). The count of entries is the program's
+# structure or the cell result's type, never data.
+@generated _tuple_map(f::F, t::T) where {F,T<:Tuple} =
+    Expr(:tuple, (:(f(getfield(t, $i))) for i in 1:fieldcount(T))...)
+@generated _tuple_map(f::F, a::T, b::T) where {F,T<:Tuple} =
+    Expr(:tuple, (:(f(getfield(a, $i), getfield(b, $i))) for i in 1:fieldcount(T))...)
+
 _nested_plate_reuse(destination, value) = ReactiveKernels._replicated_snapshot(value)
 function _nested_plate_reuse(destination::A, value::A) where {A<:AbstractArray}
     _nested_plate_writable(A) && axes(destination) == axes(value) ?
         _nested_plate_copyto!(destination, value) : ReactiveKernels._replicated_snapshot(value)
 end
-_nested_plate_reuse(destination::T, value::T) where {T<:Union{Tuple,NamedTuple}} =
-    map(_nested_plate_reuse, destination, value)
+_nested_plate_reuse(destination::T, value::T) where {T<:Tuple} =
+    _tuple_map(_nested_plate_reuse, destination, value)
+_nested_plate_reuse(destination::NamedTuple{K,V}, value::NamedTuple{K,V}) where {K,V} =
+    NamedTuple{K}(_tuple_map(_nested_plate_reuse, Tuple(destination), Tuple(value)))
 
 function _nested_plate_copyto!(destination, value)
     T = eltype(destination)
@@ -109,7 +122,7 @@ end
 
 # The same constants and callables over empty slots.
 _nested_plate_fresh_tables(tables) = ReactiveKernels._NonallocTables(
-    tables.constants, tables.callables, map(_nested_plate_fresh_slot, tables.caches),
+    tables.constants, tables.callables, _tuple_map(_nested_plate_fresh_slot, tables.caches),
     tables.cache_apply)
 _nested_plate_fresh_slot(::Nothing) = nothing
 function _nested_plate_fresh_slot(slot::Base.RefValue{T}) where {T}
@@ -119,7 +132,7 @@ end
 _nested_plate_fresh_value(x) = ReactiveKernels._ad_na_owned_cell_value(x)
 _nested_plate_fresh_value(cache::_NestedPlateCache{W}) where {W} = _NestedPlateCache{W}(
     _nested_plate_kernel(cache.kernel,
-        map(_nested_plate_fresh_slot, getfield(cache.kernel, :caches))),
+        _tuple_map(_nested_plate_fresh_slot, getfield(cache.kernel, :caches))),
     similar(cache.result, ntuple(_ -> 0, ndims(cache.result))))
 
 # The same program over other slots.
@@ -326,7 +339,8 @@ end
 
 @inline _keeps_buffers(cache, result) = cache === result
 @inline _keeps_buffers(cache::T, result::T) where {T<:Tuple} =
-    all(map((c, r) -> isbits(c) || c === r, cache, result))
+    all(_tuple_map(_keeps_buffer, cache, result))
+@inline _keeps_buffer(cache, result) = isbits(cache) || cache === result
 
 # The differentiated program's driver (`ReactiveKernels._ad_na_cache_driver`):
 # its slots are seeded and read-only. `apply!!` fills the slot's buffer when
