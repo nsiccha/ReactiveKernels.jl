@@ -63,8 +63,9 @@ same loop written over the same stepper, with a status in place of each throw.
   `size(values)`, `size(values, d)`, `length(values)`, `sum(values)` and
   iteration. Element writes and `copy` are supported. The portable runtime
   can return the matrix through an [aggregate record](cpp-aggregate.md).
-  The exception runtime still requires a scalar or vector WANT. Matrix slices
-  are not translated yet.
+  The exception runtime still requires a scalar or vector WANT. Slices such
+  as `values[:, j]` copy their elements, as for any matrix
+  ([C++ translations](cpp-translations.md#Slices-and-comprehensions)).
 
 ## Failures
 

@@ -88,6 +88,10 @@ function _cpp_name!(ctx, name)
     push!(ctx.taken, candidate)
     candidate
 end
+# The integer and scalar types both C++ runtimes represent. Unsigned integers
+# are C++'s fixed-width unsigned types, whose arithmetic wraps as Julia's does.
+const _CPP_INTEGER_TYPES = (Int64, Int32, UInt64, UInt32)
+const _CPP_SCALAR_TYPES = (Float64, Float32, _CPP_INTEGER_TYPES..., Bool)
 function _cpp_type(T)
     T === Union{} && return "void"
     exception = _cpp_exception_info(T)
@@ -96,6 +100,8 @@ function _cpp_type(T)
     T === Float32 && return "float"
     T === Int64 && return "int64_t"
     T === Int32 && return "int32_t"
+    T === UInt64 && return "uint64_t"
+    T === UInt32 && return "uint32_t"
     T === Bool && return "bool"
     T === Nothing && return "void"
     T <: AbstractUnitRange && return "rk_cpp::range"
@@ -108,8 +114,11 @@ end
 function _cpp_literal(ctx, x)
     x isa Bool && return _CppValue(x ? "true" : "false", Bool)
     if x isa Integer
-        typeof(x) in (Int64, Int32) || _cpp_error(ctx, "integer literal type ", typeof(x), " is not translated yet")
-        return _CppValue(_cpp_type(typeof(x)) * "(" * string(x) * ")", typeof(x))
+        typeof(x) in _CPP_INTEGER_TYPES || _cpp_error(ctx, "integer literal type ", typeof(x), " is not translated yet")
+        # An unsigned literal keeps its value: its decimal digits with the
+        # unsigned suffix, whatever the width of C++'s `long`.
+        digits = x isa Unsigned ? string(x; base = 10) * (x isa UInt64 ? "ULL" : "U") : string(x)
+        return _CppValue(_cpp_type(typeof(x)) * "(" * digits * ")", typeof(x))
     end
     if x isa AbstractFloat
         code = isnan(x) ? "std::numeric_limits<double>::quiet_NaN()" :
@@ -775,9 +784,10 @@ function _cpp_expr(ctx, ex)
         end
         child = _cpp_subcontext(ctx)
         child.locals[:end] = _CppValue("rk_cpp::length(" * array.code * ")", Int64)
-        index = _cpp_index(child, _cpp_expr(child, ex.args[2]))
+        index = _cpp_expr(child, ex.args[2])
         append!(ctx.lines, child.lines)
-        code = "rk_cpp::at(" * array.code * ", " * index * ")"
+        _cpp_is_slice_index(index) && return _cpp_slice(ctx, array, Any[index])
+        code = "rk_cpp::at(" * array.code * ", " * _cpp_index(ctx, index) * ")"
         eltype(array.T) === Bool && (code = "static_cast<bool>($code)")
         return _CppValue(code, eltype(array.T))
     elseif ex.head === :tuple
@@ -850,6 +860,12 @@ function _cpp_expr(ctx, ex)
         i = findfirst(==(field), fieldnames(value.T))
         i === nothing && _cpp_error(ctx, "no field `$field` in ", value.T)
         return _CppValue("std::get<$(i-1)>(" * value.code * ")", fieldtype(value.T, i), _cpp_field_owned(value.owned, i))
+    elseif ex.head === :comprehension
+        return _cpp_comprehension(ctx, only(ex.args), nothing)
+    elseif ex.head === :typed_comprehension
+        T = _cpp_expr(ctx, ex.args[1])
+        T isa Type || _cpp_error(ctx, "a typed comprehension's element type must resolve to a type")
+        return _cpp_comprehension(ctx, ex.args[2], T)
     elseif ex.head === :macrocall
         name = ex.args[1]
         name in (Symbol("@inbounds"), Symbol("@simd")) && return _cpp_expr(ctx, ex.args[end])
@@ -934,6 +950,8 @@ function _cpp_call(ctx, f, args)
     library === nothing || return library
     if f in (+, -, *, /, <, <=, >, >=, ==, !=, &, |, xor)
         values = _cpp_value.(Ref(ctx), args)
+        comparison = _cpp_mixed_comparison(ctx, f, values)
+        comparison === nothing || return comparison
         op = f === xor ? "^" : string(nameof(f))
         code = length(values) == 1 ? "(" * op * only(values).code * ")" :
                "(" * join((v.code for v in values), " " * op * " ") * ")"
@@ -962,7 +980,7 @@ function _cpp_call(ctx, f, args)
         _cpp_boolean(ctx, condition)
         left.T === right.T || _cpp_error(ctx,
             "ifelse operands have different types: ", left.T, " and ", right.T)
-        left.T in (Float64, Float32, Int64, Int32, Bool) || _cpp_error(ctx,
+        left.T in _CPP_SCALAR_TYPES || _cpp_error(ctx,
             "ifelse result representation for ", left.T, " is not translated yet")
         # Every call operand is eager, including callers that bypass source
         # expression lowering. Bind in Julia order before the value selection;
@@ -989,6 +1007,7 @@ function _cpp_call(ctx, f, args)
         T = f in (isfinite, isnan, isinf) ? Bool :
             f in (abs, floor, ceil) ? value.T : float(value.T)
         f in (floor, ceil) && value.T <: Integer && return value
+        f === abs && value.T <: Unsigned && return value
         f === abs && value.T <: Integer && return _CppValue("rk_cpp::absolute<$(_cpp_type(value.T))>($(value.code))", value.T)
         prefix = f in (log, log1p, sqrt, sin, cos, tan) ? "rk_cpp::" : "std::"
         return _CppValue(prefix * name * "(" * value.code * ")", T)
@@ -1000,6 +1019,10 @@ function _cpp_call(ctx, f, args)
         return _CppValue("rk_cpp::power(" * join((v.code for v in values), ", ") * ")", values[1].T)
     elseif f in (min, max)
         values = _cpp_value.(Ref(ctx), args)
+        # Julia converts each operand to the promoted type, so a negative
+        # signed operand beside an unsigned one is an InexactError there.
+        _cpp_mixed_signedness(values) && _cpp_error(ctx, "`", f, "` of signed and unsigned integers",
+            " is not translated yet; convert the operands to one integer type first")
         T = promote_type((v.T for v in values)...)
         return _CppValue("rk_cpp::" * string(nameof(f)) * "<" * _cpp_type(T) * ">({" *
                          join((v.code for v in values), ", ") * "})", T)
@@ -1058,6 +1081,7 @@ function _cpp_call(ctx, f, args)
             return _CppValue("std::get<$(i-1)>(" * a.code * ")", fieldtype(a.T, i), _cpp_field_owned(a.owned, i))
         end
         a.T <: AbstractMatrix && return _cpp_matrix_at(ctx, a, args[2:end])
+        length(args) == 2 && _cpp_is_slice_index(index) && return _cpp_slice(ctx, a, Any[index])
         code = "rk_cpp::at(" * a.code * ", " * _cpp_index(ctx, index) * ")"
         eltype(a.T) === Bool && (code = "static_cast<bool>($code)")
         return _CppValue(code, eltype(a.T))
@@ -1068,14 +1092,15 @@ function _cpp_call(ctx, f, args)
     elseif f in (zero, one, floatmax)
         a = only(args)
         T = a isa Type ? a : _cpp_value(ctx, a).T
-        supported = f === floatmax ? (Float32, Float64) : (Float32, Float64, Int32, Int64, Bool)
+        f === zero && !(a isa Type) && T <: AbstractArray && return _cpp_zero_array(ctx, _cpp_value(ctx, a))
+        supported = f === floatmax ? (Float32, Float64) : _CPP_SCALAR_TYPES
         T in supported || _cpp_error(ctx, "", f, " operand representation for ", T,
             " is not translated yet")
         # These Base operations depend on the scalar type, not its runtime value.
         return _cpp_literal(ctx, f(T))
     elseif f === inv
         a = _cpp_value(ctx, only(args))
-        a.T in (Float32, Float64, Int32, Int64, Bool) || _cpp_error(ctx,
+        a.T in _CPP_SCALAR_TYPES || _cpp_error(ctx,
             "inv operand representation for ", a.T, " is not translated yet")
         return _cpp_call(ctx, /, Any[_cpp_literal(ctx, one(a.T)), a])
     elseif f in (first, last)
@@ -1086,7 +1111,7 @@ function _cpp_call(ctx, f, args)
         return _cpp_call(ctx, getindex, Any[a, _cpp_literal(ctx, index)])
     elseif f === float
         a = _cpp_value(ctx, only(args))
-        a.T in (Float64, Float32, Int64, Int32, Bool) || _cpp_error(ctx,
+        a.T in _CPP_SCALAR_TYPES || _cpp_error(ctx,
             "float operand representation for ", a.T, " is not translated yet")
         return _cpp_call(ctx, float(a.T), args)
     elseif f isa Type && f <: Union{AbstractFloat,Integer}
@@ -1095,6 +1120,13 @@ function _cpp_call(ctx, f, args)
         return _CppValue(convert * "<" * _cpp_type(f) * ">(" * a.code * ")", f)
     elseif f === identity
         return only(args)
+    elseif f === eltype || f === typeof
+        # Both read only the operand's static representation; the operand
+        # itself was already evaluated in order.
+        a = only(args)
+        T = a isa Type ? a : _cpp_value(ctx, a).T
+        f === typeof && a isa Type && _cpp_error(ctx, "typeof of a type is not translated yet")
+        return f === eltype ? eltype(T) : T
     elseif f isa _KernelSource
         return _cpp_source_call(ctx, f, args)
     elseif f isa _KernelSourceOp
@@ -1317,8 +1349,14 @@ end
 
 # A source record is lowered from its generated body, the code native runs.
 # `source` is the recipe source that body was compiled from, when the record
-# is a recipe's own operation.
+# is a recipe's own operation. A source Julia must own (a comprehension, a
+# generator, a local function or an exception scope) has no generated body:
+# its recipe source is lowered instead (`_cpp_source_recipe`), as `jax_source`
+# lowers every recipe source.
 function _cpp_source_call(ctx, f::_KernelSource, args, source = _NO_KERNEL_SOURCE)
+    getfield(f, :companion) === nothing && _cpp_error(ctx, "an embedded operation whose source ",
+        "Julia owns (a comprehension, a generator, a local function or an exception scope) ",
+        "has no generated body, and no recipe source reached it")
     params, body, captures = _jax_op_body(f)
     source === _NO_KERNEL_SOURCE || (body = _embedded_originals(body, source))
     _cpp_lambda(ctx, body; locals = Dict{Symbol,Any}(zip(params, args)),
@@ -1334,6 +1372,15 @@ end
 # copy replaced by its object (`_embedded_originals`). The lowered code is
 # otherwise the generated body's, as before.
 function _cpp_source_recipe(ctx, recipe::Recipe, op::_KernelSourceOp, args)
+    f = op.f
+    if f isa _KernelSource && getfield(f, :companion) === nothing && recipe.source isa Expr
+        names = _recipe_source_names(recipe)
+        length(names) == length(args) || _cpp_error(ctx,
+            "a recipe source's names differ in number from its inputs")
+        return _cpp_lambda(ctx, recipe.source; locals = Dict{Symbol,Any}(zip(names, args)),
+                           mod = _kernel_endpoint_source_module(op), captures = getfield(f, :captures),
+                           arguments = names)
+    end
     _cpp_source_operation(ctx, op, args, recipe.source)
 end
 
@@ -1502,15 +1549,24 @@ template<class T> auto tan(T x) {
   if (std::isinf(x)) throw std::domain_error("RK tan domain");
   return std::tan(x);
 }
+// Whether the integer x is a value of the integer type T, compared by value
+// whatever the signedness of either type.
+template<class T, class U> bool integer_fits(U x) {
+  if constexpr (std::is_signed<U>::value) {
+    if (x < 0) return std::is_signed<T>::value &&
+      static_cast<intmax_t>(x) >= static_cast<intmax_t>(std::numeric_limits<T>::min());
+  }
+  return static_cast<uintmax_t>(x) <= static_cast<uintmax_t>(std::numeric_limits<T>::max());
+}
 template<class T, class U> T convert_integer(U x) {
   if constexpr (std::is_integral<U>::value) {
-    if (static_cast<intmax_t>(x) < static_cast<intmax_t>(std::numeric_limits<T>::min()) ||
-        static_cast<intmax_t>(x) > static_cast<intmax_t>(std::numeric_limits<T>::max()))
-      throw std::domain_error("RK inexact integer conversion");
+    if (!integer_fits<T>(x)) throw std::domain_error("RK inexact integer conversion");
   } else {
-    // T's bounds are 0, 2 or powers of two, exact in U, so no wider type is needed.
+    // T's bounds are 0, 2 or powers of two, exact in U, so no wider type is
+    // needed: the upper bound is twice the power of two that half of T's
+    // maximum rounds up to (2 for bool, 2^63 for int64_t, 2^64 for uint64_t).
     const U lower = static_cast<U>(std::numeric_limits<T>::min());
-    const U upper = std::is_same<T, bool>::value ? U(2) : -lower;
+    const U upper = static_cast<U>(std::numeric_limits<T>::max() / 2 + 1) * U(2);
     if (!std::isfinite(x) || std::trunc(x) != x || x < lower || x >= upper)
       throw std::domain_error("RK inexact integer conversion");
     if constexpr (std::is_same<T, bool>::value)

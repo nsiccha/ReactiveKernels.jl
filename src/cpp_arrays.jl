@@ -29,16 +29,113 @@ end
 function _cpp_matrix_at(ctx, array, indices)
     length(indices) in (1, 2) || _cpp_error(ctx,
         "a matrix is indexed by a row and a column, or by one linear index")
+    any(_cpp_is_slice_index, indices) && return _cpp_slice(ctx, array, indices)
     all(index -> index isa _CppValue && index.T <: Integer && index.T !== Bool, indices) ||
-        _cpp_error(ctx, "a matrix slice is not translated yet; read one element by integer indices")
+        _cpp_error(ctx, "a matrix is indexed by integers, unit ranges or colons; ",
+                   "indexing by ", Any[_cpp_operand_type(index) for index in indices], " is not translated yet")
     _CppValue("rk_cpp::at(" * array.code * ", " * join((index.code for index in indices), ", ") * ")",
               eltype(array.T))
 end
+
+# A slice index: a colon or a unit range, which keeps its axis in the result.
+_cpp_is_slice_index(index) = index === Colon() || (index isa _CppValue && index.T <: AbstractUnitRange)
+
+# `a[i, :]`, `a[:, j]`, `a[r, c]`, `a[:]` and `v[r]`, as Julia's `getindex`
+# gives them: a fresh array holding a copy of the selected elements, a vector
+# when one axis is kept and a matrix when two are, which writing does not
+# change `a`. Every index is checked against its extent before anything is
+# read, as Julia's `checkbounds` does: an integer index must lie in it even
+# when the kept axis is empty, and an empty range lies anywhere. A failing
+# check is a bounds error (status 3), as an element read's is. The copy is one
+# runtime loop per kept axis.
+function _cpp_slice(ctx, array, indices)
+    array.T <: AbstractUnitRange && _cpp_error(ctx, "a slice of a range is not translated yet")
+    E = eltype(array.T)
+    E in _CPP_SCALAR_TYPES || _cpp_error(ctx, "a slice of a ", array.T, " is not translated yet; ",
+        "slices of numerical vectors and matrices are")
+    _cpp_array_element(ctx, E)
+    array = _cpp_matrix_operand!(ctx, array)
+    linear = length(indices) == 1
+    firsts, lasts, kept, checks = String[], String[], Int[], String[]
+    for (d, index) in enumerate(indices)
+        extent = _cpp_name!(ctx, :slice_extent)
+        _cpp_line!(ctx, "const int64_t $extent = " * (linear ? "rk_cpp::length($(array.code))" :
+                        "rk_cpp::size($(array.code), int64_t($d))") * ";")
+        if index === Colon()
+            push!(firsts, "int64_t(1)"); push!(lasts, extent); push!(kept, d)
+        elseif _cpp_is_slice_index(index)
+            range = _cpp_name!(ctx, :slice_range)
+            _cpp_line!(ctx, "const rk_cpp::range $range = $(index.code);")
+            first, last = "$range.first", "$range.last"
+            push!(checks, "($last >= $first && ($first < 1 || $last > $extent))")
+            push!(firsts, first); push!(lasts, last); push!(kept, d)
+        else
+            i = _cpp_name!(ctx, :slice_index)
+            _cpp_line!(ctx, "const int64_t $i = $(_cpp_index(ctx, index));")
+            push!(checks, "($i < 1 || $i > $extent)")
+            push!(firsts, i); push!(lasts, i)
+        end
+    end
+    isempty(checks) || _cpp_guard!(ctx, join(checks, " || "), 3, "std::out_of_range(\"RK slice index\")")
+    child = _cpp_subcontext(ctx)
+    counts = String[]
+    for d in kept
+        n = _cpp_name!(ctx, :slice_length)
+        _cpp_line!(child, "const int64_t $n = $(lasts[d]) < $(firsts[d]) ? int64_t(0) : $(lasts[d]) - $(firsts[d]) + 1;")
+        push!(counts, n)
+    end
+    out = _cpp_name!(ctx, :slice)
+    matrix = length(kept) == 2
+    (matrix || array.T <: AbstractMatrix) && push!(ctx.features, :matrix)
+    type = _cpp_type(E)
+    _cpp_line!(child, "auto $out = rk_cpp::" * (matrix ? "filled_matrix" : "filled") *
+               "<$type>(" * join(counts, ", ") * ", $type{});")
+    positions = String[]
+    source = copy(firsts)
+    for (k, d) in Iterators.reverse(collect(enumerate(kept)))
+        position = _cpp_name!(ctx, :slice_position)
+        _cpp_line!(child, "for (int64_t $position = 1; $position <= $(counts[k]); ++$position) {")
+        pushfirst!(positions, position)
+        source[d] = "$(firsts[d]) + ($position - 1)"
+    end
+    read = "rk_cpp::at($(array.code), " * join(source, ", ") * ")"
+    E === Bool && (read = "static_cast<bool>($read)")
+    _cpp_store!(child, out, join(positions, ", "), read)
+    foreach(_ -> _cpp_line!(child, "}"), kept)
+    _cpp_line!(child, "return $out;")
+    R = matrix ? Matrix{E} : Vector{E}
+    _CppValue(_cpp_wrap(ctx, child.lines, R), R, true)
+end
+
+# `zero(a)` of a numerical array: a fresh array of `a`'s shape and element
+# type, filled with zeros, as Julia's `zero` gives it (a range's is a vector).
+function _cpp_zero_array(ctx, value)
+    E = eltype(value.T)
+    E in _CPP_SCALAR_TYPES || _cpp_error(ctx, "zero of a ", value.T, " is not translated yet; ",
+        "zero of a numerical vector or matrix is")
+    value = _cpp_matrix_operand!(ctx, value)
+    dims = value.T <: AbstractMatrix ?
+        Any[_CppValue("rk_cpp::size($(value.code), int64_t($d))", Int64) for d in 1:2] :
+        Any[_CppValue("rk_cpp::length($(value.code))", Int64)]
+    _cpp_call(ctx, zeros, Any[E, dims...])
+end
+
 function _cpp_matrix_size(ctx, args)
     length(args) in (1, 2) || _cpp_error(ctx, "size takes an array and at most one dimension")
     array = _cpp_value(ctx, first(args))
-    array.T <: AbstractMatrix || _cpp_error(ctx, "size of a ", array.T,
-        " is not translated yet; `length` gives a vector's")
+    if array.T <: AbstractVector
+        # A vector's size is its length along the first dimension and 1 along
+        # every later one; a dimension below 1 is a bounds error (status 3),
+        # as it is for a matrix.
+        array = _cpp_matrix_operand!(ctx, array)
+        n = "rk_cpp::length($(array.code))"
+        length(args) == 1 && return _CppValue("std::make_tuple($n)", Tuple{Int64})
+        d = _cpp_name!(ctx, :size_dimension)
+        _cpp_line!(ctx, "const int64_t $d = $(_cpp_index(ctx, args[2]));")
+        _cpp_guard!(ctx, "$d < 1", 3, "std::out_of_range(\"RK array dimension\")")
+        return _CppValue("($d == 1 ? $n : int64_t(1))", Int64)
+    end
+    array.T <: AbstractMatrix || _cpp_error(ctx, "size of a ", array.T, " is not translated yet")
     if length(args) == 2
         return _CppValue("rk_cpp::size(" * array.code * ", " * _cpp_index(ctx, args[2]) * ")", Int64)
     end
