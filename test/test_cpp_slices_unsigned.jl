@@ -8,6 +8,7 @@ module CppSlicesUnsignedTests
 # included: a Julia exception is the status its runtime documents.
 
 using ReactiveKernels, Test, Libdl, Enzyme
+using LinearAlgebra: dot
 
 # Kernels of the forms an RNG and a NUTS step write.
 @kernel gap_column(a::Matrix{Float64}, j::Int64) = begin result = sum(a[:, j]) end
@@ -188,7 +189,7 @@ const FLAT = (
     (u_sum, :u_sum, (Vector{UInt32},), UInt64),
 )
 
-ctype(T) = T === Float64 ? "double" : T === Bool ? "bool" : lowercase(string(T)) * "_t"
+ctype(T) = T === Float64 ? "double" : T === Float32 ? "float" : T === Bool ? "bool" : lowercase(string(T)) * "_t"
 
 # The exception runtime's errors as statuses, as `test_cpp_library_calls.jl`
 # maps them.
@@ -546,12 +547,15 @@ const AGGREGATE = ((gap_column, :gap_column), (mat_column, :mat_column), (mat_ro
     end
 end
 
-# Ordinary reverse through a slice and a comprehension: the static Enzyme
-# gradient of the portable export matches Enzyme's of the native kernel.
+# Ordinary reverse through slices and a comprehension: the static Enzyme
+# gradient of the portable export matches Enzyme's of the native kernel. A
+# comprehension over an owned array, like a loop that fills one owned array
+# from another, aborts static Enzyme's reverse pass (Enzyme snag
+# `differentiate-re-175fe554`); its primal is checked above.
 @kernel ad_slices(v::Vector{Float64}, w::Vector{Float64}) = begin
-    result = sum([x * x for x in v[2:end]]) + sum(v[:] .* w)
+    result = dot(v[2:end], w[2:end]) + sum(v[:] .* w) + dot([x * x for x in v], w)
 end
-@kernel ad_column(a::Matrix{Float64}, j::Int64) = begin result = sum([x * x for x in a[:, j]]) end
+@kernel ad_column(a::Matrix{Float64}, j::Int64) = begin result = dot(a[:, j], a[:, j]) end
 
 @testset "Ordinary reverse through slices and comprehensions" begin
     plugin = get(ENV, "RK_CPP_ENZYME_PLUGIN", "")

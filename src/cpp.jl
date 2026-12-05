@@ -1372,7 +1372,9 @@ end
 # copy replaced by its object (`_embedded_originals`). The lowered code is
 # otherwise the generated body's, as before.
 function _cpp_source_recipe(ctx, recipe::Recipe, op::_KernelSourceOp, args)
-    f = op.f
+    # A split or reduction wraps the source record it decomposes; its recipe
+    # source is the whole computation.
+    f = op.f isa Union{_KernelSplit,_KernelReduction} ? op.f.call : op.f
     if f isa _KernelSource && getfield(f, :companion) === nothing && recipe.source isa Expr
         names = _recipe_source_names(recipe)
         length(names) == length(args) || _cpp_error(ctx,

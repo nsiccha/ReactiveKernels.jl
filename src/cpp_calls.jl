@@ -310,7 +310,7 @@ function _cpp_integer_float_comparison(ctx, f, values)
     _cpp_mixed_comparison_helpers!(ctx)
     # With the float first, the comparison reads the order the other way.
     g = integer === a ? f : f === (<) ? (>) : f === (>) ? (<) : f === (<=) ? (>=) : f === (>=) ? (<=) : f
-    op = findfirst(===(g), (<, <=, >, >=, ==, !=)) - 1
+    op = findfirst(h -> h === g, (<, <=, >, >=, ==, !=)) - 1
     _CppValue("rk_cpp::integer_float_compare($(integer.code), $(float.code), $op)", Bool)
 end
 
