@@ -16,6 +16,16 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.546
+
+A declared value that a plate's cells read entry by entry
+(`mu::AbstractVector = f.(eta)`, as RKPPL declares a response's mean) fills a
+buffer of its own in a non-allocating product where its broadcast is
+materialized, as an undeclared one does. Since 0.1.442 converted typed local
+assignments in kernels with plates, the declaration hid the broadcast from that
+step, and each call allocated a fresh row-length vector, for the value and
+again for its gradient. The declaration still converts the value as authored.
+
 ## 0.1.545
 
 The maintained C++ exporter, `benchmark/cpp_export/export.py`, compiles for
