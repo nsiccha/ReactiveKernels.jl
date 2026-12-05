@@ -602,7 +602,7 @@ function _cpp_statement!(ctx, ex)
             name = _cpp_name!(ctx, iterator.args[1])
             sequence = _cpp_name!(ctx, :sequence)
             _cpp_line!(ctx, "const auto& " * sequence * " = " * iterable.code * ";")
-            mark = _cpp_loop_mark!(ctx)
+            head = length(ctx.lines)
             element = eltype(iterable.T)
             iterator_type = element <: Union{AbstractFloat,Integer,Bool} ? _cpp_type(element) : "auto&"
             _cpp_line!(ctx, "for (const " * iterator_type * " " * name * " : " * sequence * ") {")
@@ -622,7 +622,10 @@ function _cpp_statement!(ctx, ex)
                 _cpp_body!(child, ex.args[2])
                 child
             end
+            # The mark goes between the sequence and the loop.
+            mark = _cpp_loop_mark!(ctx, child.lines)
             if mark !== nothing
+                insert!(ctx.lines, head + 1, pop!(ctx.lines))
                 release = _cpp_loop_release(mark, _cpp_loop_roots(ctx, ex))
                 pushfirst!(child.lines, release)
             end
@@ -644,7 +647,7 @@ function _cpp_statement!(ctx, ex)
                 _cpp_body!(child, ex.args[2])
                 condition, child
             end
-            mark = _cpp_loop_mark!(ctx)
+            mark = _cpp_loop_mark!(ctx, condition, child.lines)
             if mark !== nothing
                 release = _cpp_loop_release(mark, _cpp_loop_roots(ctx, ex))
                 pushfirst!(child.lines, release)

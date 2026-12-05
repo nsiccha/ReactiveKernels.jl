@@ -327,12 +327,22 @@ end
 # (`rk_cpp::release_to`). Peak storage then follows the values one iteration
 # keeps live, not the number of iterations. The exception runtime's
 # `std::vector` frees a value when nothing holds it.
-function _cpp_loop_mark!(ctx)
-    _cpp_is_portable(ctx) || return nothing
+#
+# Only a loop whose lowered code (`code`, strings or vectors of lines) names
+# a runtime function that allocates call storage gets a mark: a loop of
+# scalars keeps its code. Helper bodies are inlined text, and generated rule
+# adapters own their context. A name missing from this list would only keep
+# that loop's storage until the call returns.
+const _CPP_ALLOCATING_CALLS = ("rk_cpp::filled", "rk_cpp::copy", "rk_cpp::array_values", "rk_cpp::ode_rk45")
+_cpp_may_allocate(code::AbstractString) = any(f -> occursin(f, code), _CPP_ALLOCATING_CALLS)
+_cpp_may_allocate(code) = any(_cpp_may_allocate, code)
+function _cpp_loop_mark!(ctx, code...)
+    _cpp_is_portable(ctx) && _cpp_may_allocate(code) || return nothing
     mark = _cpp_name!(ctx, :loop_mark)
-    push!(ctx.lines, "rk_cpp::owner* $mark = rk_context.first;")
+    push!(ctx.lines, _cpp_loop_mark_line(mark))
     mark
 end
+_cpp_loop_mark_line(mark) = "rk_cpp::owner* $mark = rk_context.first;"
 _cpp_loop_release(mark, roots = String[]) =
     "rk_cpp::release_to(" * join(["rk_context"; mark; roots], ", ") * ");"
 # The C++ storage of the locals of `ctx` holding arrays that the loop `ex`

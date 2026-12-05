@@ -118,6 +118,19 @@ end
     total = storage_generator_sum(x, v)
 end
 
+# A loop of scalars allocates nothing, so it keeps its code: no mark, no release.
+@kernel storage_scalar(x::Vector{Float64}, n::Int64) = begin
+    result = begin
+        s = 0.0
+        i = 0
+        while i < n
+            s += x[1] * i
+            i += 1
+        end
+        s
+    end
+end
+
 # Counts the shared library's own `malloc`/`free` (linked with
 # `--wrap=malloc,--wrap=free`): `rk_storage_peak` returns the peak live bytes
 # since its previous call.
@@ -166,6 +179,9 @@ int64_t rk_storage_live_bytes(void) { return static_cast<int64_t>(rk_storage_liv
     @test occursin(r"release_to\(rk_context, rk_loop_mark\w*, rk__y\);", sources[1])
     @test occursin(r"release_to\(rk_context, rk_loop_mark\w*, rk__previous, rk__y\);", sources[3])
     @test occursin(r"release_to\(rk_context, rk_loop_mark\w*, rk_carry\);", sources[7])
+    @test !occursin("rk_loop_mark", cpp_source(storage_scalar; want = :result, name = :storage_scalar, runtime = :portable))
+    # A broadcast whose elements are scalar arithmetic gets none either.
+    @test count("rk_loop_mark", sources[1]) == 3
     # The exception runtime's vectors free themselves.
     @test !occursin("release_to", cpp_source(storage_while; want = :result, name = :storage_default))
     compiler = Sys.which("c++")
