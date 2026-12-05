@@ -188,7 +188,7 @@ end
                 stderr=joinpath(dir,"enzyme.log")))
             ir=read(joinpath(dir,"e.ll"),String)
             @test occursin("@augmented_three(", ir)
-            # A slot per call kept three (ReactiveKernels 0.1.538).
+            # A slot per call kept three.
             @test count(r"call [^\n]*@malloc\([^\n]*!enzyme_fromstack", ir) <= 1
             run(`$opt -passes=default\<O2\> $(joinpath(dir,"e.ll")) -o $(joinpath(dir,"o.bc"))`)
             run(`$clang $(joinpath(dir,"o.bc")) -o $(joinpath(dir,"a.out"))`)
