@@ -15,6 +15,7 @@
 # | flat prior on `x`, then `@observe x ~ D(a, b)` | `x ~ D(a, b)` on the flat support     |
 # | `x ~ independent(D.(a, b))`                    | `x[axes(a, 1)] .~ D.(a, b)`           |
 # | `x ~ iid(D(a, b), n)`                          | `x[1:n] .~ D(a, b)`                   |
+# | `if !ismissing(y[i]) @observe y[i] ~ D(…) end` in a loop | as unguarded; `y` keeps its `missing` entries, which the observation skips |
 
 # One sampling statement of the program. `axes === nothing` is `name ~ law`;
 # an empty `axes` is `name .~ law.(…)` on a whole array; otherwise
@@ -64,6 +65,10 @@ mutable struct WrenTranslation
     # Names whose value is one number: shared by every element of a dotted statement.
     const scalars::Set{Symbol}
     const observed::Vector{Symbol}
+    # Observed arrays whose every observation is guarded by
+    # `if !ismissing(y[i])`: Wren skips their missing entries, as an `@rkppl`
+    # observation does.
+    const skipped::Set{Symbol}
     finished::Bool
 end
 
@@ -210,9 +215,14 @@ function _observe!(t::WrenTranslation, name::Symbol, source; once::Bool = true)
     haskey(t.values, name) || _refuse("`$source`: `$name` is not an argument of the model. " *
         "An `@rkppl` program observes data; a value the model computes is not translated")
     value = t.values[name]
-    value isa AbstractArray && Missing <: eltype(value) && _refuse("`$source`: `$name` " *
-        "admits `missing`. An `@rkppl` program skips missing observations, which a Wren " *
-        "model does not: pass the observed entries")
+    # Wren evaluates the density at every entry it observes, and a WrenDists
+    # density of `missing` is not defined. Under `if !ismissing(y[i])` it
+    # observes the present entries only, which is what an `@rkppl` observation
+    # of an array holding `missing` states.
+    name in t.skipped || !(value isa AbstractArray && any(ismissing, value)) || _refuse(
+        "`$source`: `$name` has missing entries, and the Wren model evaluates a density " *
+        "at each of them. Observe `$name[i]` under `if !ismissing($name[i])` in a loop: " *
+        "Wren then skips the missing entries, as an `@rkppl` observation does")
     name in t.observed && once && _refuse("`$source`: `$name` is observed twice")
     name in t.observed || push!(t.observed, name)
     return t
@@ -226,8 +236,7 @@ function _declare!(t::WrenTranslation, d::Declaration)
         push!(t.statements, d)
     else
         haskey(t.parameters, d.name) && _refuse("`$(d.source)`: `$(d.name)` is sampled twice")
-        d = Declaration(d.name, d.axes, _latent_law(d.law, d.name, string(d.source)),
-            d.observed, d.source, d.shared)
+        d = Declaration(d.name, d.axes, _latent_law(d.law), d.observed, d.source, d.shared)
         push!(t.statements, d)
         t.parameters[d.name] = lastindex(t.statements)
         delete!(t.scalars, d.name)
@@ -384,8 +393,25 @@ function _cell_name(stmt::Union{Sample,Observe}, index::Symbol)
     return lhs.args[1]
 end
 
+# `if !ismissing(name[index]) … end` around the one observation of
+# `name[index]`: that observation, its array's missing entries skipped.
+# Anything else stays a cell, which no loop translates.
+function _present_only!(t::WrenTranslation, cell, index::Symbol)
+    cell isa WrenExpr && cell.head === :if && length(cell.args) == 2 || return cell
+    observed = Any[c for c in _cell_statements(cell.args[2]) if !(c isa LineNumberNode)]
+    length(observed) == 1 && only(observed) isa Union{Sample,Observe} || return cell
+    observation = only(observed)
+    name = _cell_name(observation, index)
+    _expr(cell.args[1]) == :(!(ismissing($name[$index]))) || return cell
+    _is_observed(t, name, observation) || _refuse("`$cell`: `$name` is not observed, " *
+        "and a parameter has no missing entries to skip")
+    push!(t.skipped, name)
+    return observation
+end
+
 function _loop!(t::WrenTranslation, index::Symbol, range, body, source)
-    cells = Any[c for c in _cell_statements(body) if !(c isa LineNumberNode)]
+    cells = Any[_present_only!(t, c, index) for c in _cell_statements(body)
+        if !(c isa LineNumberNode)]
     for cell in cells
         cell isa Union{Sample,Observe} || continue
         name = _cell_name(cell, index)
@@ -448,7 +474,7 @@ function _plate_cell!(t::WrenTranslation, body::Vector{Any}, cell, index::Symbol
             _observe!(t, name, cell; once = false)
         else
             haskey(t.parameters, name) && _refuse("`$cell`: `$name` is sampled twice")
-            law = _latent_law(law, name, string(cell))
+            law = _latent_law(law)
             # The plate itself is pushed next.
             t.parameters[name] = lastindex(t.statements) + 1
             delete!(t.scalars, name)
@@ -480,7 +506,7 @@ function _translation(model::WrenCore.Model; loops::Symbol = :broadcast)
     values = merge(model.args, conditioned)
     scalars = Set{Symbol}(k for (k, v) in pairs(values) if v isa Number)
     t = WrenTranslation(model.mod, values, conditioned, loops, Any[], Dict{Symbol,Int}(),
-        scalars, Symbol[], false)
+        scalars, Symbol[], Set{Symbol}(), false)
     for stmt in model.stmts
         t.finished && break
         _translate!(t, stmt)

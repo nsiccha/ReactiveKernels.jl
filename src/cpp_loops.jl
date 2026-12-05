@@ -1,9 +1,91 @@
+# A dotted expression stays lazy until its authored materialization boundary.
+# Its scalar calls share one loop, including their evaluation and error order.
+struct _CppBroadcast
+    f::Any
+    args::Vector{Any}
+end
+struct _CppBroadcastScalar
+    value::Any
+end
+
+function _cpp_literal_pow(ctx, f, x, ::Val{P}) where {P}
+    f === (^) || _cpp_error(ctx, "a custom literal power is not translated yet")
+    _cpp_call(ctx, ^, Any[x, _cpp_literal(ctx, P)])
+end
+
+_cpp_broadcast_arrays!(ctx, arrays, x) = nothing
+_cpp_broadcast_arrays!(ctx, arrays, x::_CppBroadcastScalar) = nothing
+function _cpp_broadcast_arrays!(ctx, arrays, x::_CppValue)
+    if x.T <: AbstractVector
+        push!(arrays, x)
+    elseif !(x.T <: Number)
+        _cpp_error(ctx, "broadcast operand representation for ", x.T, " is not translated yet")
+    end
+end
+function _cpp_broadcast_arrays!(ctx, arrays, x::_CppBroadcast)
+    foreach(a -> _cpp_broadcast_arrays!(ctx, arrays, a), x.args)
+end
+
+_cpp_broadcast_element(ctx, x, index) = x
+_cpp_broadcast_element(ctx, x::_CppBroadcastScalar, index) = x.value
+function _cpp_broadcast_element(ctx, x::_CppValue, index)
+    x.T <: AbstractVector || return x
+    value = "rk_cpp::at($(x.code), rk_cpp::length($(x.code)) == 1 ? 1 : $index)"
+    eltype(x.T) === Bool && (value = "static_cast<bool>($value)")
+    _CppValue(value, eltype(x.T))
+end
+function _cpp_broadcast_element(ctx, x::_CppBroadcast, index)
+    args = Any[]
+    for arg in x.args
+        value = _cpp_broadcast_element(ctx, arg, index)
+        if value isa _CppValue
+            name = _cpp_name!(ctx, :broadcast_argument)
+            kind = value.T <: AbstractArray ? "auto&& " : "auto "
+            _cpp_line!(ctx, kind * name * " = " * value.code * ";")
+            value = _CppValue(name, value.T, value.owned)
+        end
+        push!(args, value)
+    end
+    _cpp_call(ctx, x.f, args)
+end
+
+_cpp_materialize(ctx, value::_CppValue) = value
+function _cpp_materialize(ctx, broadcast::_CppBroadcast)
+    arrays = _CppValue[]
+    _cpp_broadcast_arrays!(ctx, arrays, broadcast)
+    child = _cpp_subcontext(ctx)
+    n, i, out = (_cpp_name!(ctx, s) for s in (:broadcast_length, :broadcast_index, :broadcast_output))
+    cell = _cpp_subcontext(ctx)
+    value = _cpp_value(cell, _cpp_broadcast_element(cell, broadcast, i))
+    if isempty(arrays)
+        _cpp_line!(cell, "return $(value.code);")
+        return _CppValue(_cpp_wrap(ctx, cell.lines, value.T; owned = value.owned), value.T, value.owned)
+    end
+    T = value.T
+    _cpp_array_element(ctx, T)
+    _cpp_line!(child, "int64_t $n = 1;")
+    for array in arrays
+        _cpp_line!(child, "$n = rk_cpp::broadcast_length($n, rk_cpp::length($(array.code)));")
+    end
+    _cpp_line!(child, "auto $out = rk_cpp::filled<$(_cpp_type(T))>($n, $(_cpp_type(T)){});")
+    mark = _cpp_loop_mark!(child, cell.lines, value.code)
+    _cpp_line!(child, "for (int64_t $i = 1; $i <= $n; ++$i) {")
+    append!(child.lines, cell.lines)
+    _cpp_store!(child, out, i, value.code)
+    mark === nothing || push!(child.lines, _cpp_loop_release(mark))
+    _cpp_line!(child, "}")
+    _cpp_line!(child, "return $out;")
+    _CppValue(_cpp_wrap(ctx, child.lines, Vector{T}), Vector{T}, true)
+end
+
 # Structured plan operations retain one runtime loop irrespective of input sizes.
 function _cpp_scan!(ctx, op::_AuthoredScanOp{K,A,I,H}, args) where {K,A,I,H}
     last_shared = length(args) - H
     iterated = Int[i for i in 2:last_shared if !(i in A)]
     shared = Int[i for i in 2:last_shared if i in A]
     isempty(iterated) && _cpp_error(ctx, "a scan needs an iterated operand")
+    any(a -> a isa _CppValue && a.T <: AbstractMatrix, args) && _cpp_error(ctx,
+        "a matrix operand of a scan is not translated yet")
     child = _cpp_subcontext(ctx)
     !_cpp_is_portable(ctx) && _cpp_has_array(args[1].T) && _cpp_error(ctx,
         "array-valued scan carry requires reference-preserving storage, not translated yet")
@@ -49,10 +131,12 @@ function _cpp_scan!(ctx, op::_AuthoredScanOp{K,A,I,H}, args) where {K,A,I,H}
         I && _cpp_store!(child, out, "1", args[1].code)
     end
     value = _cpp_name!(ctx, :step)
+    mark = _cpp_loop_mark!(child, step.code)
     _cpp_line!(child, "for (int64_t $i = 1; $i <= $n; ++$i) {")
     _cpp_line!(child, "  auto $value = $(step.code);")
     _cpp_line!(child, "  $carry = std::get<0>($value);")
     _cpp_store!(child, out, "$offset + $i", "std::get<1>($value)")
+    mark === nothing || push!(child.lines, "  " * _cpp_loop_release(mark, [carry]))
     _cpp_line!(child, "}")
     _cpp_line!(child, "return $out;")
     _CppValue(_cpp_wrap(ctx, child.lines, Vector{T}), Vector{T}, true)
@@ -63,6 +147,8 @@ _cpp_has_array(T) = T <: AbstractArray ||
 
 function _cpp_plate!(ctx, op::_AuthoredPlateOp{K,A}, args) where {K,A}
     isempty(op.axis_checks) || _cpp_error(ctx, "absorbed plate axis checks are not translated yet")
+    any(a -> a isa _CppValue && a.T <: AbstractMatrix, args) && _cpp_error(ctx,
+        "a matrix operand of a plate is not translated yet")
     iterated = Int[j for j in eachindex(args) if !(j in A) && args[j].T <: AbstractVector]
     isempty(iterated) && return _cpp_plan_call(ctx, op.kernel.plan, args)
     child = _cpp_subcontext(ctx)
@@ -78,8 +164,10 @@ function _cpp_plate!(ctx, op::_AuthoredPlateOp{K,A}, args) where {K,A}
     T = cell.T
     _cpp_array_element(ctx, T)
     _cpp_line!(child, "auto $out = rk_cpp::filled<$(_cpp_type(T))>($n, $(_cpp_type(T)){});")
+    mark = _cpp_loop_mark!(child, cell.code)
     _cpp_line!(child, "for (int64_t $i = 1; $i <= $n; ++$i) {")
     _cpp_store!(child, out, i, cell.code)
+    mark === nothing || push!(child.lines, _cpp_loop_release(mark))
     _cpp_line!(child, "}")
     _cpp_line!(child, "return $out;")
     _CppValue(_cpp_wrap(ctx, child.lines, Vector{T}), Vector{T}, true)
@@ -105,15 +193,23 @@ function _cpp_generator_sum(ctx, generator, initial)
     name = _cpp_name!(ctx, :sum)
     init = initial === nothing ? "$(_cpp_type(T)){}" : initial.code
     _cpp_line!(child, "$(_cpp_type(T)) $name = $init;")
+    marks = Any[]
+    setups = [setup for (_, _, setup) in loops]
     for (index, sequence, setup) in loops
         append!(child.lines, setup)
         _cpp_line!(child, "for (const auto $index : $sequence) {")
+        push!(marks, _cpp_loop_mark!(child, body.lines, value.code, setups...))
     end
     append!(child.lines, body.lines)
     _cpp_line!(child, T <: Integer ?
         "$name = rk_cpp::add<$(_cpp_type(T))>($name, $(value.code));" :
         "$name += $(value.code);")
-    foreach(_ -> _cpp_line!(child, "}"), loops)
+    # Each level's mark follows its index, so the next level's setup is freed
+    # with the iteration that allocated it.
+    for mark in reverse(marks)
+        mark === nothing || push!(child.lines, _cpp_loop_release(mark))
+        _cpp_line!(child, "}")
+    end
     _cpp_line!(child, "return $name;")
     _CppValue(_cpp_wrap(ctx, child.lines, T), T)
 end

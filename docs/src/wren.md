@@ -82,11 +82,13 @@ WrenCore.logjoint(school_model, WrenCore.VarNamedTuple(; school_point...))
 
 A dotted statement becomes a loop when its arguments are numbers and vectors, read element by element. A vector written inline, such as `a .+ b .* x`, is first bound to a name made of the observed array and the argument's WrenDists field (`y_μ`), because Wren batches a loop only over named vectors. Writing the loop needs the shape of each argument before the model runs. It is known for data, declared parameters and definitions over them. An argument computed by a function of parameters whose result shape is not known is refused; name it in a definition written with dotted operations.
 
-The function's arguments are the inputs the program reads, in the order its statements first name them. `to_wren` defines the function in a module of its own, in which the names its body reads are those of the program's module; `logistic`, `logit`, `log1pexp`, `logsumexp`, `logaddexp` and `log1mexp` resolve to LogExpFunctions when that module does not bind them. `wren_source` qualifies distribution constructors with `WrenDists`; pass `dists = :WD` for another prefix or `dists = nothing` for none.
+[Wren program constructs](wren-constructs.md) covers latents drawn in a `@plate`, `@scan` recurrences, arrays over labels, joint draws and submodel calls.
+
+The function's arguments are the inputs the program reads, in the order its statements first name them. The function that calls `to_wren` can evaluate the model, without `Base.invokelatest`. Each body, a submodel's too, reads the names of the program's module; `logistic`, `logit`, `log1pexp`, `logsumexp`, `logaddexp` and `log1mexp` resolve to LogExpFunctions when that module does not bind them. `wren_source` qualifies distribution constructors with `WrenDists`; pass `dists = :WD` for another prefix or `dists = nothing` for none.
 
 `rkppl_source` and `wren_source` return expressions without source lines, for reading. `from_wren` and `to_wren` return the models. WrenCore's `@batch` does not accept an expression whose macro calls carry no source line, so evaluate the printed text of a `wren_source`, or call `to_wren`.
 
-`from_wren` reads every statement `to_wren` writes, with one exception: `independent(D.(…))` whose vector arguments are all definitions, because an `@rkppl` program sizes a declared array from data or from a declared array.
+`from_wren` reads every statement `to_wren` writes for a program without those constructs, with one exception: `independent(D.(…))` whose vector arguments are all definitions, because an `@rkppl` program sizes a declared array from data or from a declared array.
 
 ## Statements
 
@@ -103,10 +105,11 @@ The function's arguments are the inputs the program reads, in the order its stat
 | `x ~ independent(D.(a, b))` | `x[axes(a, 1)] .~ D.(a, b)`, a vector among `a`, `b` |
 | `x ~ iid(D(a, b), n)` | `x[1:n] .~ D(a, b)` |
 | `N, D = size(X)` | `(N, D) = size(X)` |
+| `if !ismissing(y[i]) @observe y[i] ~ D(…) end` in a loop | the statement without its guard, `y` keeping its `missing` entries |
 
 An undotted constructor denotes one distribution. Constructors such as `Normal(m, s)` take number arguments in both languages. `@iid x ~ D(a, b) size=n` and `x[1:n] .~ D(a, b)` put every element under one distribution. A dotted constructor `D.(a, b)` builds one distribution per element from its arguments, and `from_wren` writes it wherever an argument is read per element. `to_wren` refuses an undotted scalar distribution constructor whose argument is not known to be a number, including inside a dotted `truncated` or `restricted` wrapper. From RKPPL 0.1.291, observed shared draws also retain the undotted constructor: `@observe @iid y ~ D(a, b)` becomes `y .~ D(a, b)`. `Categorical(p)` takes the whole vector `p` and stays undotted, shared or per column (`Categorical(P[:, i])` in a loop).
 
-A Distributions.jl constructor in a Wren model keeps its name where `@rkppl` spells a distribution of its own by it. The WrenDists constructors `Normal`, `LogNormal`, `Cauchy`, `Laplace`, `Logistic`, `Exponential`, `Gamma`, `InverseGamma`, `Weibull`, `Beta`, `Uniform`, `Flat`, `Bernoulli`, `BernoulliLogit`, `Binomial`, `BinomialLogit`, `Categorical`, `NegativeBinomial`, `Poisson` and `PoissonLog` keep their names and arguments, with Wren's default arguments written out. `TDist(ν, μ, σ)` is `StudentT(ν, μ, σ)`. `HalfNormal(0, σ)` and `HalfCauchy(0, σ)` are `HalfNormal(σ)` and `HalfCauchy(σ)`; a half distribution with another location, and `HalfTDist`, is `truncated(D(…), 0, Inf)`. `PositiveFlat()` is `restricted(Flat(), 0, Inf)` and `TruncatedFlat(lo, hi)` is `restricted(Flat(), lo, hi)`. Towards Wren, a rate or probability written under a link (`Poisson.(exp.(eta))`, `Bernoulli.(logistic.(eta))`, `Binomial.(n, logistic.(eta))`) selects the WrenDists distribution on that scale.
+A Distributions.jl constructor in a Wren model keeps its name where `@rkppl` spells a distribution of its own by it. The WrenDists constructors `Normal`, `LogNormal`, `Cauchy`, `Laplace`, `Logistic`, `Exponential`, `Gamma`, `InverseGamma`, `Weibull`, `Beta`, `Uniform`, `Flat`, `Bernoulli`, `BernoulliLogit`, `Binomial`, `BinomialLogit`, `Categorical`, `NegativeBinomial`, `Poisson` and `PoissonLog` keep their names and arguments, with Wren's default arguments written out. `TDist(ν, μ, σ)` is `StudentT(ν, μ, σ)`. `HalfNormal(0, σ)` and `HalfCauchy(0, σ)` are `HalfNormal(σ)` and `HalfCauchy(σ)`; a half distribution with another location, and `HalfTDist`, is `truncated(D(…), 0, Inf)`. `PositiveFlat()` is `restricted(Flat(), 0, Inf)` and `TruncatedFlat(lo, hi)` is `restricted(Flat(), lo, hi)`. `Geometric(p)`, failures before the first success, is `NegativeBinomial(1, p)`. Towards Wren, a rate or probability written under a link (`Poisson.(exp.(eta))`, `Bernoulli.(logistic.(eta))`, `Binomial.(n, logistic.(eta))`) selects the WrenDists distribution on that scale.
 
 ## What is refused
 
@@ -114,13 +117,58 @@ A statement without a counterpart throws a `TranslationError` that names it. Not
 
 Additive likelihood terms currently translate from Wren at the top level. A term inside a loop is refused, as is translating a `LogDensity` statement back to Wren.
 
-- From Wren: `if` and `while`, a return value other than `nothing`, submodels, distributions of arrays, a second density on a parameter whose prior is not flat, a loop inside a loop, and a parameter array that takes its size from its own argument.
-- To Wren: `@scan`, submodel calls, joint draws (`b[1:K] ~ MvNormal(…)`, slices), arrays indexed by labels (`c[levels(g)]`), a latent sampled in a `@plate`, truncations other than at zero from below, an undotted constructor with an argument that is not a number, and models with marginalized arrays or scoped rewrites.
-- Both ways: an unobserved integer under a distribution other than `Bernoulli`, `Binomial` and `Categorical`, which an `@rkppl` program does not hold as integer state, and an observed array with `missing` entries, which an `@rkppl` program skips and a Wren model does not.
-
-An unobserved `Bernoulli`, `Binomial` or `Categorical` variable is latent integer state in both languages and translates as written. `BernoulliLogit(l)` and `BinomialLogit(n, l)` are declared on the probability scale, `Bernoulli(logistic(l))` and `Binomial(n, logistic(l))`. Evaluate such a plan with the integer values beside the real coordinates, as in [Finite integer parameters](integer-parameters.md).
+- From Wren: `if` and `while`, except the `if !ismissing(y[i])` around an observation in a loop, a return value other than `nothing`, submodels, distributions of arrays, a second density on a parameter whose prior is not flat, a loop inside a loop, and a parameter array that takes its size from its own argument.
+- To Wren: distributions WrenDists does not have (`LKJCholesky`, `Ordered`, `MvTDist`, `MvTDistCholesky`), truncations other than at zero from below, an undotted constructor with an argument that is not a number, models with marginalized arrays or scoped rewrites, and the forms [Wren program constructs](wren-constructs.md) lists as not translated yet.
+- Both ways: the missing entries named under [Missing entries](#Missing-entries).
 
 Wren's `@batch` takes sampling statements only, so a `@plate` whose cells bind locals becomes a plain `for` loop.
+
+## Integers
+
+An unobserved `Bernoulli`, `Binomial`, `Categorical`, `Poisson` or `NegativeBinomial` variable is latent integer state in both languages and translates as written; `BernoulliLogit(l)`, `BinomialLogit(n, l)` and `PoissonLog(l)` become `Bernoulli(logistic(l))`, `Binomial(n, logistic(l))` and `Poisson(exp(l))`. Evaluate the plan with the integer values beside the real coordinates ([Integer parameters](integer-parameters.md)): both languages state the same joint density. Summing an integer out and exact Gibbs updates are `@rkppl` inference choices that need a finite support.
+
+```@example wren
+@wren function counts(x)
+    lam ~ WrenDists.Gamma(2.0, 1.0)
+    @iid c ~ WrenDists.Poisson(lam) size=length(x)
+    for i in eachindex(x)
+        @observe x[i] ~ WrenDists.Normal(c[i], 1.0)
+    end
+end
+
+counts_model = counts([0.8, 2.3, 1.1])
+counts_plan = from_wren(counts_model)
+counts_built = build_kernel(counts_plan)
+counts_point = (; lam = 1.7, c = [1, 2, 1])
+counts_u = unconstrain(counts_built.layout, counts_point)
+counts_density = prepare_query(counts_built, counts_plan, :sampler)
+(rkppl_source(counts_model),
+ counts_density(counts_u, (; c = counts_point.c)) -
+     logjac(counts_built.layout, counts_u, (; c = counts_point.c)),
+ WrenCore.logjoint(counts_model, WrenCore.VarNamedTuple(; counts_point...)))
+```
+
+## Missing entries
+
+An `@rkppl` response skips the `missing` entries of its observed array, as do labels under a `Categorical` of given probabilities from RKPPL 0.1.337. A Wren model states the same by observing each entry under `if !ismissing(y[i])` in a plain `for` loop, and the two translate into each other. Wren evaluates a density at every entry it observes and defines none for `missing`, so an unguarded observation of missing entries is refused, as is, towards Wren, an array whose arguments are not read entry by entry, such as a matrix.
+
+```@example wren
+@wren function present(x, y)
+    a ~ WrenDists.Normal()
+    for i in eachindex(y)
+        if !ismissing(y[i])
+            @observe y[i] ~ WrenDists.Normal(a + x[i], 1.0)
+        end
+    end
+end
+
+present_model = present([0.2, -0.4, 1.1], [0.1, missing, 1.5])
+rkppl_source(present_model)
+```
+
+```@example wren
+wren_source(from_wren(present_model); name = :present)
+```
 
 ```@docs
 ReactiveKernelsPPL.from_wren

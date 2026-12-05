@@ -329,7 +329,12 @@ const _PR_NONDIFF = Set{Any}(Any[Base.:<, Base.:>, Base.:<=, Base.:>=, Base.:(==
 # Calls whose partials are better spelled through their own result `y` than by
 # DiffRules' recomputation (`exp′(x) = exp(x)` would call `exp` twice).
 function _pr_result_partials(f, y, args)
-    (f === Base.exp || f === _native_scalar_exp || f === _plate_invariant_exp) && return Any[y]
+    # `_native_exp` of one cell value is `exp` of a number here, as every cell
+    # value is a real scalar to this generator (`_pr_operand_type`). An inlined
+    # source keeps that spelling when its recipe's types do not prove a real
+    # scalar (`_inline_source_form`), as for unannotated sources since RK 0.1.443.
+    (f === Base.exp || f === _native_scalar_exp || f === _plate_invariant_exp ||
+     f === _native_exp && length(args) == 1) && return Any[y]
     f === Base.expm1 && return Any[:($y + 1.0)]
     f === Base.sqrt && return Any[:(0.5 / $y)]
     f === Base.:- && length(args) == 1 && return Any[-1.0]
@@ -1062,6 +1067,33 @@ function _pr_is_ref(x, mod, name)
     isdefined(mod, name) && x === getglobal(mod, name)
 end
 
+# The condition `_lower_plate_shared_branch_arms!` puts before a branch's
+# unswitched arms, whose else arm keeps the per-cell branch: the invariance
+# query `_plate_condition_movable`, possibly `||` its first-use variant.
+function _pr_movable_query(c)
+    Meta.isexpr(c, :||) && return all(_pr_movable_query, c.args)
+    Meta.isexpr(c, :call) && !isempty(c.args) || return false
+    f = c.args[1]
+    _pr_is_ref(f, @__MODULE__, :_plate_condition_movable) ||
+        _pr_is_ref(f, @__MODULE__, :_plate_condition_at_entry_movable)
+end
+
+# The running total a summed plate's result reads: `_plate_finish_total(marker,
+# total, sum)`, which ends an authored plate loop since RK 0.1.442, or
+# `_plate_total_value(total)`, which the scan/column lowering still emits.
+# The reverse seeds that total with the result's adjoint, so the fold must be
+# `sum`: a plate over no axis finishes with `fold(total)`, and `sum` of a
+# scalar total is the total. `nothing` for any other statement.
+function _pr_finished_total(rhs)
+    Meta.isexpr(rhs, :call) || return nothing
+    f = rhs.args[1]
+    length(rhs.args) == 2 && _pr_is_ref(f, @__MODULE__, :_plate_total_value) &&
+        return rhs.args[2]
+    length(rhs.args) == 4 && _pr_is_ref(f, @__MODULE__, :_plate_finish_total) &&
+        _pr_is_ref(rhs.args[4], Base, :sum) && return rhs.args[3]
+    nothing
+end
+
 # The one binding of a `let`: `let r = x` (`@simd` on Julia 1.10–1.12), or the
 # same binding inside a block (1.13's hygienic `@simd`, `let; r = x; end`).
 function _pr_let_binding(binding)
@@ -1075,6 +1107,16 @@ end
 
 # A loop `begin <simd let> nothing end` wraps the expansion in a block.
 function _pr_cell_loop(ex)
+    # Checked cells use the owned coordinate iterator without a SIMD wrapper.
+    # Preserve that iterator in the derivative's runtime loop as well.
+    if Meta.isexpr(ex, :for, 2) && Meta.isexpr(ex.args[1], :(=), 2)
+        index, range = ex.args[1].args
+        if index isa Symbol && Meta.isexpr(range, :call, 2) &&
+                range.args[1] == GlobalRef(@__MODULE__, :_plate_cells) &&
+                Meta.isexpr(ex.args[2], :block)
+            return range, index, ex.args[2]
+        end
+    end
     Meta.isexpr(ex, :block) || return _pr_simd_loop(ex)
     lets = [a for a in ex.args if Meta.isexpr(a, :let)]
     rest = [a for a in ex.args if !(a isa LineNumberNode) && !Meta.isexpr(a, :let) && a !== nothing]
@@ -1214,7 +1256,8 @@ function _pr_direct_operands!(prepared, body, params, active_params, broadcastab
                 _pr_has_loop(stmt) || read(stmt, (group.index,))
             end
         end
-        loop = _pr_cell_loop(node)
+        # A group's loop is no cell loop of its own: its nested plates are.
+        loop = group === nothing ? _pr_cell_loop(node) : nothing
         if loop === nothing
             foreach(visit, node.args)
             return
@@ -1222,6 +1265,11 @@ function _pr_direct_operands!(prepared, body, params, active_params, broadcastab
         _, linear, cell = loop
         statements = Any[s for s in cell.args if !(s isa LineNumberNode)]
         isempty(statements) && return
+        if Meta.isexpr(node, :for, 2)
+            linear in _program_bound!(Set{Symbol}(), cell) && return
+            foreach(stmt -> read(stmt, (linear,)), statements)
+            return
+        end
         binding = first(statements)
         Meta.isexpr(binding, :(=), 2) && binding.args[1] isa Symbol || return
         index, rhs = binding.args
@@ -2219,7 +2267,7 @@ function _pr_vectorized_cell_scalars(stmts, st, linear)
         elseif s isa _PRCall && _pr_is_read(s, st)
             args = (s.args[2],)
         elseif s isa _PRCall && any(f -> f === s.f,
-                (+, -, *, /, ^, _native_mul, Base.CartesianIndex, abs, abs2, sin, cos, exp, log))
+                (+, -, *, /, ^, _native_mul, Base.CartesianIndex, identity, abs, abs2, sin, cos, exp, log))
             args = s.args
         else
             return nothing
@@ -2414,6 +2462,7 @@ function _pr_quotient_bounds!(q, stmts, st, external, invariant)
             s isa _PRAlias && return bound(s.rhs)
             s isa _PRCall || return unproved
             _pr_is_read(s, st) && return (1, 0, 0)
+            s.f === identity && length(s.args) == 1 && return bound(only(s.args))
             if s.f in (+, -) && length(s.args) in (1, 2)
                 parts = map(bound, s.args)
                 return (maximum(p -> p[1], parts), maximum(p -> p[2], parts),
@@ -2889,9 +2938,16 @@ function _pr_program_block(stmts, st::_PRProgramState, indexed_cells; group_inde
                 :(if !isempty($(loop[1])); $fused; end))
         elseif Meta.isexpr(s, :if)
             arms = Any[s.args[1]]
-            for arm in s.args[2:end]
+            fallback = _pr_movable_query(s.args[1])
+            for (k, arm) in enumerate(s.args[2:end])
+                flags = (st.joint_cell_cut, st.shared_cell_work)
                 push!(arms, Expr(:block, _pr_program_block(
                     Meta.isexpr(arm, :block) ? arm.args : Any[arm], st, indexed_cells; group_index)...))
+                # The per-cell arm beside a branch's unswitched arms runs only
+                # where the compiled condition is not proved invariant. It is
+                # differentiated like any arm; the schedule (`_pr_target_expr`)
+                # follows the unswitched arms that its `Float64` operands take.
+                fallback && k == 2 && ((st.joint_cell_cut, st.shared_cell_work) = flags)
             end
             push!(fwd, Expr(:if, arms...))
         elseif Meta.isexpr(s, :block)
@@ -2919,9 +2975,9 @@ function _pr_program_block(stmts, st::_PRProgramState, indexed_cells; group_inde
                     continue
                 end
                 if lhs === st.output
-                    # `output = _plate_total_value(total)`: the total's adjoint
-                    # is the seed, set before the body.
-                    Meta.isexpr(rhs, :call, 2) && rhs.args[2] in st.totals ||
+                    # `output = _plate_finish_total(marker, total, sum)`: the
+                    # total's adjoint is the seed, set before the body.
+                    _pr_finished_total(rhs) in st.totals ||
                         _pr_fail("unsupported program result `$rhs`")
                     continue
                 end
@@ -3073,9 +3129,9 @@ function _pr_program_reverse(ast::Expr, active_params, mod::Module, values::Dict
     isempty(totals) && _pr_fail("no plate total")
     terminal_totals = Set{Symbol}(t for t in totals if t === output)
     for (lhs, rhs) in assignments
-        lhs === output && Meta.isexpr(rhs, :call, 2) &&
-            _pr_is_ref(rhs.args[1], @__MODULE__, :_plate_total_value) &&
-            rhs.args[2] in totals && push!(terminal_totals, rhs.args[2])
+        lhs === output || continue
+        total = _pr_finished_total(rhs)
+        total in totals && push!(terminal_totals, total)
     end
     isempty(terminal_totals) && _pr_fail("the program's result is not its plate total")
     # A factored reduction also has a partial total whose adjoint is scaled
@@ -3133,7 +3189,10 @@ function _pr_program_reverse(ast::Expr, active_params, mod::Module, values::Dict
     cell_locals = Set{Symbol}()
     function collect_cells(node)
         node isa Expr || return
-        loop = _pr_cell_loop(node)
+        # A group's loop (`_pr_additive_groups`) is checked coordinate syntax
+        # too, but the values its cell binds are group locals, whose adjoints
+        # `_pr_program_block` accumulates over the group's own cells.
+        loop = haskey(groups, node) ? nothing : _pr_cell_loop(node)
         if loop !== nothing
             for (lhs, _) in _pr_assignments!(Pair{Symbol,Any}[], loop[3])
                 push!(cell_locals, lhs)
@@ -3866,6 +3925,22 @@ end
 # which its preparation reads after one evaluation. A plate whose call cannot
 # carry one (no preparation collects marks, or the call is at the operand
 # limit) stays inline.
+# A plate whose authored checks its declared argument types cannot prove lowers
+# to two arms (`_plate_runtime_guard`): one without the checks, taken when the
+# argument types prove them, and the checked one. `plate_reverse_report` names
+# the checked arm's program with this reason.
+const _PR_CHECKED_ARM =
+    "the checked arm of a type-guarded plate, run only for argument types its checks do not prove"
+
+# The condition `_plate_runtime_guard` emits: a conjunction of
+# `isconcretetype(T)` and `T <: D` tests, and nothing else.
+function _pr_type_guard(c)
+    Meta.isexpr(c, :&&) && return all(_pr_type_guard, c.args)
+    Meta.isexpr(c, :call, 2) && return _pr_is_ref(c.args[1], Base, :isconcretetype)
+    Meta.isexpr(c, :call, 3) && return c.args[1] == GlobalRef(Core, :(<:))
+    false
+end
+
 function _pr_inline_plate_programs(ast::Expr, kernel, active_ports; tape_slot = nothing)
     outer_active = _pr_body_activity(ast.args[2], Set{Symbol}(active_ports))
     lazy = _pr_lazy_cell_arrays(ast.args[2])
@@ -3875,13 +3950,16 @@ function _pr_inline_plate_programs(ast::Expr, kernel, active_ports; tape_slot = 
     # A tape slot belongs to one preparation and can keep what a rule measures
     # of its constants; a mark cannot (`_pr_cached_exponents`).
     constants = tape_slot === nothing ? nothing : _pr_constant_names(ast.args[2])
-    function replace(node)
+    function replace(node, checked::Bool = false)
         if node isa Expr && node.head === :(=) && node.args[2] isa Expr &&
                 node.args[2].head === :call && first(node.args[2].args) isa _PlateProgram
             ordinal[] += 1
             if sites !== nothing && sites.selected !== nothing
                 push!(sites.selected, Union{})
             end
+            # The checked arm runs only for argument types its checks do not
+            # prove, where a rule's `Float64` schedule never applies.
+            checked && (push!(report, (node.args[1], _PR_CHECKED_ARM)); return node)
             rule, info = _pr_rule_for(node.args[2], outer_active, kernel, lazy, constants)
             push!(report, (node.args[1], rule === nothing ? info : "rule"))
             rule === nothing && return node
@@ -3902,8 +3980,14 @@ function _pr_inline_plate_programs(ast::Expr, kernel, active_ports; tape_slot = 
             condition = Expr(:call, GlobalRef(@__MODULE__, :_pr_rule_applies), rule,
                              Expr(:tuple, operands...), check)
             return Expr(:if, condition, called, node)
+        elseif node isa Expr && node.head === :if && length(node.args) == 3 &&
+                _pr_type_guard(node.args[1])
+            # `if <runtime types prove the checks> fast else checked end`
+            # (`_plate_runtime_guard`, RK 0.1.448).
+            return Expr(:if, node.args[1], replace(node.args[2], checked),
+                        replace(node.args[3], true))
         elseif node isa Expr && node.head !== :quote
-            return Expr(node.head, Any[replace(a) for a in node.args]...)
+            return Expr(node.head, Any[replace(a, checked) for a in node.args]...)
         end
         node
     end

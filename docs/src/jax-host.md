@@ -1,10 +1,14 @@
 # JAX host preparation
 
-Companion to [JAX source](jax.md): the data-only Julia that `prepare_data` runs on the host, once per dataset.
+[JAX source](jax.md)'s `prepare_data` runs data-only Julia once per dataset.
 
 ## Data-only functions
 
-Host `findfirst(predicate, vector)` returns the first matching one-based index or `nothing`. Captured predicates (`isequal(label)`, `Base.Fix1`, `Base.Fix2`) work in positional kernels too: `plate(values) do value; Int(findfirst(isequal(value), levels)); end`. Labels and vector lengths remain runtime inputs.
+`Char` inputs accept single-character Python strings or `np.uint32` packed
+UTF-8 (`reinterpret(UInt32,c)`); arrays accept lists. Prepared/device values
+use `uint32`, preserving malformed characters and Julia comparisons.
+
+`findfirst(predicate, vector)` returns the first matching one-based index or `nothing`. Captured predicates (`isequal(label)`, `Base.Fix1`, `Base.Fix2`) also work in positional kernels: `plate(values) do value; Int(findfirst(isequal(value), levels)); end`. Labels and lengths remain runtime inputs.
 
 RK 0.1.286 adds `findall(vector)`/`findall(predicate, vector)`: every matching one-based position, possibly empty. Predicates run in order and return `Bool`. `Dict(zip(keys, values))`, including `eachindex(rows)` values, supports indexing, `get` and `haskey` in host plates. Zip is reusable and stops at its shortest input. Repeated keys keep their last value; equality follows `isequal` (NaNs, signed zero). These operations also translate in data-only `definitions`.
 
@@ -12,7 +16,7 @@ Host preparation also orders vectors of numbers, strings or tuples of them as Ju
 
 `collect(zip(a, b))` is a vector of tuples whose fields keep their types: an integer label beside a float stays an integer. Tuples are dictionary keys, also in a generator (`Dict(key => i for (i, key) in enumerate(keys))`) and a broadcast lookup (`getindex.(Ref(lookup), keys)`); a `Set` takes a generator too. `all(predicate, values)` and `any(predicate, values)` call a `Bool` predicate in order and stop at the first element that decides the result. `==` and `!=` of two numerical arrays compare their shapes and values, integers exactly.
 
-Host preparation keeps ordinary data-only Julia as written (RK 0.1.278). Typed comprehensions convert each element as `convert` does, so `Int[findfirst(==(k), levels) for k in keys]` raises when a key is absent; nested generators keep Julia's clause order. `push!` and `append!` grow any local vector, which becomes a fresh Python list, so an input is never written. `sizehint!`, `view`, `@view` and `@views` read as Julia's. An index that is `findfirst`'s result raises `ArgumentError: invalid index: nothing of type Nothing` when it is `nothing`. `issorted` and a scalar `isless` follow the `isless` order of `sort`. A `Set` holds `isequal` keys and is never iterated (Julia's hash order). `(; a, b) = nt` binds fields by name; an anonymous function is called where host code calls it (`filter!`).
+Host preparation preserves data-only Julia (RK 0.1.278). Typed comprehensions convert each element as `convert` does, so `Int[findfirst(==(k), levels) for k in keys]` raises when a key is absent; nested generators keep Julia's clause order. `push!` and `append!` grow any local vector, which becomes a fresh Python list, so an input is never written. `sizehint!`, `view`, `@view` and `@views` read as Julia's. An index that is `findfirst`'s result raises `ArgumentError: invalid index: nothing of type Nothing` when it is `nothing`. `issorted` and a scalar `isless` follow the `isless` order of `sort`. A `Set` holds `isequal` keys and is never iterated (Julia's hash order). `(; a, b) = nt` binds fields by name; an anonymous function is called where host code calls it (`filter!`).
 
 `repeat(A, counts...)` tiles `A` `counts[d]` times along axis `d`, as Julia's `repeat(A; outer = counts)` does, and `repeat(A; inner, outer)` first repeats each entry `inner[d]` times along axis `d`; each keyword takes an integer or a tuple of them. Counts past `A`'s rank add trailing axes, as Julia's do (`repeat(v, 1, k)` of a vector is a matrix with `k` columns). Shapes are static while JAX traces, so the JAX functions need static counts (literals, or integers static to `jax.jit`); a count of data is computed in `prepare_data` when the recipe reads data alone. A categorical model's prior scale per coefficient term, repeated once per non-reference category (`repeat([intercept_scale, slope_scale], 1, k)`), therefore runs in `prepare_data`, and one module serves every category count. Julia's argument checks hold: a negative count, or with `inner` a count list shorter than `A`'s rank, raises with Julia's `ArgumentError` message. A recipe that repeats by a count the functions trace raises `JAXEmissionError` naming the recipe; a padded (ragged) value has no `repeat` translation.
 
@@ -45,25 +49,29 @@ A local named helper with plain positional arguments (`add!(i, value) = push!(ou
 
 ## Ragged row sums
 
-When each row of a numerical plate sums an inner plate, `prepare_data` can
-group entries across rows by conditions on the bound data. It records row and
-column positions for the actual entries. The compiled function evaluates the
-selected arms and sums the values in their original rows. Shared scalar
-parameters and unresolved comparisons stay in the compiled function.
-Within a group, JAX can batch nested conditions over elementwise arithmetic
-even when visits take different arms. This includes unary numerical rules
-whose primal and first derivative both use supported arithmetic. A cell
-with other operations can still batch a straight-line arm when every visit
-and mapped chain selects it. Otherwise it uses the scalar map.
-The same emitted module serves different row lengths and
-branch decisions. Changing the number of entries in a group can trigger
-recompilation by JAX.
+An outer numerical plate that sums inner plates can group entries by
+bound-data branches. `prepare_data` records row and column positions;
+compiled functions evaluate selected arms and sum in the original rows.
+Shared scalars and unresolved comparisons stay live.
+
+Ragged vectors can mix with scalar columns: one value per outer row, reused
+across its entries. Scalar columns broadcast over outer axes, including
+singleton and empty axes, without constraining inner lengths.
+
+JAX batches nested elementwise conditions within a group, including unary
+rules with supported primal and first-derivative arithmetic. Other cells
+batch a straight-line arm only when every visit and mapped chain selects it;
+otherwise they use a scalar map.
+
+One emitted module serves changed row lengths and branch decisions.
+Changed group sizes can trigger JAX recompilation.
+A prepared integer or `Bool` read only in arithmetic is traced; any other use (a size, range, index, branch) makes it a `StaticInt`.
 
 ## Checks decided in prepare_data
 
-On a GPU each runtime check copies its predicate to the host and leaves the
-device idle, longer on a loaded host. `prepare_data` therefore decides some
-checks on data alone and returns the verdict as static metadata:
+GPU runtime checks copy predicates to the host, leaving the device idle,
+longer under load. `prepare_data` decides these data-only checks and returns
+static verdicts:
 
 - the row lengths a ragged row sum reads, including a location's rows
   selected by a prepared row index; passing data also skip its layout branch.

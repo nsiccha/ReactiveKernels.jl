@@ -53,7 +53,7 @@ export TermKind, InterceptTerm, ContinuousTerm, FactorTerm, OffsetTerm, LatentTe
     ScanSummandTerm, MatrixTerm,
     ComposedTerm
 export ResponseEvidence, LikelihoodSpec, TermSpec, PredictorSpec
-export ScalePredictorRef, MixtureComplementWeights
+export ScalePredictorRef, MixtureComplementWeights, TrialsValue
 export PopulationPrior, SampledParameter, PlateParameter, VectorParameter, AssignmentSpec, VectorAssignmentSpec, ArrayParameter
 export LevelMap
 export DesignMatrix
@@ -163,6 +163,7 @@ include("query.jl")
 include("query_inputs.jl")
 include("centering.jl")
 include("chart.jl")
+include("structure.jl")
 include("cell_factors.jl")
 include("cell_shared.jl")
 include("cell_batch.jl")
@@ -186,6 +187,7 @@ include("generation.jl")
 include("scan.jl")
 include("cell_scan.jl")
 include("cell_latent.jl")
+include("cell_lkj.jl")
 include("observed_scan.jl")
 include("nested_plate.jl")
 include("marginalize.jl")

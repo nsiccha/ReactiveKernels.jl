@@ -61,8 +61,14 @@ one function in different statements are different findings, each with its
 own `count`. A finding inside a function Enzyme
 differentiates on its own (an `in_function` such as `augmented_julia_copyto_…`)
 has frames up to its call site only where that function has one call site in
-the derivative's code; with several, its frames end in the function itself
-(Enzyme snag `derivative-repor-e519a164`).
+the derivative's code; with several, its frames end in the function itself.
+Where the loaded Enzyme has the dogfood repair `derivative_report_call_sites`
+(`Enzyme.has_dogfood_repair(:derivative_report_call_sites)`), the finding's
+`call_sites` then list where that function is called, each with its own
+`frames` and `call_sites`, and `Enzyme.call_chains(finding)` gives one complete
+chain of frames per call path. Enzyme shares these vectors between findings,
+so do not change them. ReactiveKernels' derivative warnings and refusals print
+the call sites under the finding's frames.
 
 `unstable` and `allocations` leave out calls only reached on a path that ends
 in an error (`throw_only`), and calls an expansion of Julia's logging macros
@@ -373,8 +379,46 @@ function _derivative_finding_line(finding)
     finding.count == 1 || push!(details, "$(finding.count) calls")
     head = "  - $(_DERIVATIVE_FINDING_TEXT[finding.kind]), `$(finding.callee)` (" *
            join(details, ", ") * ")"
-    join([head; ["      at $(frame.func) @ $(frame.file):$(frame.line)"
-                 for frame in finding.frames]], "\n")
+    lines = [head; ["      at $(frame.func) @ $(frame.file):$(frame.line)"
+                    for frame in finding.frames]]
+    # Enzyme's dogfood repair `derivative_report_call_sites` adds the field.
+    hasproperty(finding, :call_sites) &&
+        _derivative_call_site_lines!(lines, finding.call_sites, "      ", Base.IdSet{Any}())
+    join(lines, "\n")
+end
+
+# Where a finding's frames stop because the function holding the call is called
+# from several places: its call sites, each with its own frames and call sites.
+# Enzyme shares these vectors between findings and sites, so each prints once
+# per finding and is referred to after, which keeps the message linear in what
+# the report holds.
+function _derivative_call_site_lines!(lines, sites, indent, printed)
+    isempty(sites) && return lines
+    n = length(sites)
+    if sites in printed
+        push!(lines, "$(indent)called from the same " *
+                     (n == 1 ? "site" : "$n sites") * " as above")
+        return lines
+    end
+    push!(printed, sites)
+    push!(lines, "$(indent)called from " * (n == 1 ? "1 site:" : "$n sites:"))
+    for site in sites
+        details = String[]
+        site.in_loop && push!(details, "in a loop")
+        site.count == 1 || push!(details, "$(site.count) calls")
+        site.throw_only && push!(details, "on a path that ends in an error")
+        suffix = isempty(details) ? "" : " (" * join(details, ", ") * ")"
+        if isempty(site.frames)
+            push!(lines, "$(indent)- in `$(site.in_function)`$suffix")
+        end
+        for (i, frame) in enumerate(site.frames)
+            push!(lines, indent * (i == 1 ? "- " : "  ") *
+                         "at $(frame.func) @ $(frame.file):$(frame.line)" *
+                         (i == 1 ? suffix : ""))
+        end
+        _derivative_call_site_lines!(lines, site.call_sites, indent * "  ", printed)
+    end
+    lines
 end
 
 function _derivative_message(::Val{:unstable}, derivative, findings, program)

@@ -7,6 +7,12 @@ generated C, the preprocessed translation unit, exact commands, tool versions
 and SHA-256 provenance. It requires
 Python 3, matching Clang/opt/Enzyme versions, and llvm-cbe.
 
+When the input includes `cpp_source`'s generated header blocks, the exporter
+also writes `kernel.h` and records its digest in `manifest.json`. Compile the
+caller as a separate C translation unit including this header, then link it
+with `kernel.c`. Aggregate entries pass generated records by pointer; CBE's
+internal struct names are not the public interface.
+
 ```sh
 python3 benchmark/cpp_export/export.py model.cpp /scratch/new-export \
   --clang /usr/lib/llvm-21/bin/clang++ \
@@ -14,6 +20,13 @@ python3 benchmark/cpp_export/export.py model.cpp /scratch/new-export \
   --enzyme /path/to/LLVMEnzyme-21.so \
   --cbe /path/to/llvm-cbe
 ```
+
+`--define NAME[=VALUE]` and `--isystem DIRECTORY` may be repeated. A unit that
+includes an emitted ODE solve needs the Boost headers:
+`--isystem /path/to/boost/include`.
+The emitted solver carries its Boost copyright and license notice. The driver
+retains `RK_CPP_THIRD_PARTY_NOTICE` comments through preprocessing and copies
+them into `kernel.c`, so a source package keeps the notice with its code.
 
 The first experiments used Enzyme `8fc3136ca458fff85e35b261bbdbddd8d6924513`.
 The current static-activity check uses native dogfood libEnzyme
@@ -50,7 +63,25 @@ refuses that intrinsic, and it computes the cast wrongly without a diagnostic:
 it stores a vector of `i1` as one byte per element where LLVM uses one bit.
 It also extends `true` to 1 instead of all ones and does not reduce a vector
 truncated to `i1` to its low bit. `llvm-cbe-bool-vectors.patch` exports all of
-these with their LLVM meaning.
+these with their LLVM meaning. A mask whose lane count is not 8, 16, 32, 64 or
+128 is cast to an integer of that many bits, `i2` for two lanes of `double`;
+`llvm-cbe-int-widths.patch` exports that cast.
+
+LLVM passes a struct that does not fit in registers through a pointer: a call
+returns it into memory the caller names (`sret`), or reads a by-value argument
+from there (`byval`). Upstream llvm-cbe writes the first as an assignment and
+the second as a dereference, and takes the C type from the pointer, which has
+none. Unless the pointer is a local variable of exactly the struct's type, no
+C compiler accepts the result: `T x[2] = {f(), f()}` in C++ is enough when `T`
+is larger than 16 bytes. `llvm-cbe-compat.patch` writes both through the type
+the call names.
+
+A `select` with one condition between two whole vectors is what the vectorizer
+leaves where a guard decides whether a block of lanes is tested at all.
+Upstream llvm-cbe writes it through its per-element helper, passing the single
+condition where the helper takes a vector of them, which no C compiler
+accepts. `llvm-cbe-compat.patch` writes it as C's conditional operator between
+the two vector structs.
 
 Upstream llvm-cbe also copies the whole aggregate for every `insertvalue`.
 LLVM builds a structure, such as an Enzyme tape, with one `insertvalue` per
@@ -81,8 +112,9 @@ For Clang C compilation or C23, apply the accompanying
 order, and rebuild. The reduced regression `check_cbe_compat.sh` checks
 allocation attributes, local inline linkage, integer-to-boolean truncation,
 `freeze`, the bit counts, vectors of `i1`, `insertvalue` chains,
-floating-point class tests and calls after lowered intrinsics against LLVM's
-own code, and the stack frame of a chain. Details, limits and tested
+floating-point class tests, calls after lowered intrinsics, structs passed
+through pointers and whole-vector selects against LLVM's own code, and the
+stack frame of a chain. Details, limits and tested
 compilers are recorded in `llvm-cbe-compat.txt`.
 
 Generated C must be compiled and numerically tested independently. CBE erases
@@ -108,3 +140,43 @@ be assumed portable after LLVM lowering. Keep runtime dimensions and numerical
 configuration in the supplied inputs, preserve lazy/error behavior before AD,
 and compare values, ordinary reverse gradients, storage ownership and error
 paths after rebuilding the generated C with each target compiler.
+
+The C keeps the data layout of the target Clang compiled for, the host: on
+x86_64, 64-bit pointers and sizes, little-endian byte order and x86_64's field
+offsets. A target with another layout, such as wasm32, needs IR compiled for
+it, which this driver does not produce. `long double` differs even between
+64-bit little-endian targets: binary64 on Apple Silicon and with MSVC, x87
+extended precision on x86 Linux, binary128 on Linux aarch64. llvm-cbe writes
+long double constants in the producer's byte layout and leaves the C function
+suffix of its `trunc`, `fabs` and other helpers for these types unset; the
+build tested called `truncf` and `fabsf`. The driver therefore refuses IR that
+uses `x86_fp80`, `fp128` or `ppc_fp128`, naming the functions that do, and
+`check_export_long_double.py` checks that refusal. `cpp_source` emits no
+`long double` from RK 0.1.539.
+
+`aggregate.jl` exercises the portable record interface through this exporter:
+
+```sh
+RK_CPP_ENZYME_PLUGIN=/path/to/LLVMEnzyme-21.so \
+RK_CPP_CBE=/path/to/llvm-cbe \
+julia --project=/path/to/rk-consumer-env benchmark/cpp_export/aggregate.jl /new/artifact/directory
+```
+
+It uses the public deterministic fixtures in `test/fixtures/cpp_aggregate_*`,
+compiles the caller and exported implementation separately as C11, and checks
+nested tuples, named tuples, matrix storage, runtime extents, aliases, output
+queries and failure atomicity. Ordinary Enzyme reverse through the aggregate
+call is compared with native Julia's ordinary reverse for empty, singleton
+and longer inputs, with active and inactive branches. `c-checks.txt` and the
+exporter's manifest retain the outputs and tool provenance. This is a compiler
+acceptance harness, not a downstream algorithm or performance benchmark.
+
+For an independent primal check, append `--primal-only`. It still runs the
+maintained exporter and all C ABI assertions, but makes no derivative claim.
+The default requires both ordinary reverse routes and needs an Enzyme plugin
+built from native `2d4e6132` or later. With `fb66e8f3`, the aggregate reverse
+check stopped in type analysis at the output-record `ptrtoint`; the isolated
+backend-only regression and exact replay commands are in
+[repro_cpp_aggregate_pointer.md](../repro_cpp_aggregate_pointer.md). The
+passing run with native `8778f07b` is recorded in
+[aggregate_acceptance.md](aggregate_acceptance.md).

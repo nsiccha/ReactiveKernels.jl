@@ -57,6 +57,20 @@ hidden(x) = (SCALE[] * x)::Float64
     return total
 end
 
+# A helper Enzyme differentiates on its own, called from two statements: its
+# derivative's allocation is one finding whose frames end in the helper, and
+# whose call sites are the two statements.
+@noinline function scaled_total(v::Vector{Float64}, c::Float64)
+    w = v .* c
+    return sum(w)
+end
+@kernel two_callers(a::Float64, y::Vector{Float64}) = begin
+    u::Float64 = scaled_total(y, a)
+    w::Float64 = scaled_total(y, 2a)
+    total::Float64 = u * w
+    return total
+end
+
 @kernel quadratic(q::Vector{Float64}, scale::Float64) = begin
     total::Float64 = scale * sum(abs2, q) / 2
     return total
@@ -134,6 +148,38 @@ end
     finally
         flag[] = saved
     end
+end
+
+# Enzyme's repair `derivative_report_call_sites` gives a finding the call sites
+# of the function holding it (snag `ad-derivative-re-ad950539`, todo `0jg8cg0`).
+@testset "a derivative message lists a finding's call sites" begin
+    frame(func, file, line) = Base.StackTraces.StackFrame(func, Symbol(file), line)
+    site(in_function, frames, call_sites; in_loop = false, count = 1, throw_only = false) =
+        (; in_function, sweep = :combined, frames, in_loop, throw_only, count, call_sites)
+    finding = (; kind = :gc_allocation, callee = "jl_alloc_array_1d", in_function = "h",
+               sweep = :forward, frames = [frame(:helper, "./h.jl", 3)], in_loop = false,
+               throw_only = false, bytes = nothing, count = 1)
+    head = "  - an allocation on Julia's heap, `jl_alloc_array_1d` (in the forward sweep)\n" *
+           "      at helper @ ./h.jl:3"
+    # Without the repair a finding has no call sites: the message is unchanged.
+    @test ReactiveKernels._derivative_finding_line(finding) == head
+    @test ReactiveKernels._derivative_finding_line((; finding..., call_sites = [])) == head
+    # Enzyme shares a function's call sites between the sites that call it:
+    # they print once, nested under the site they belong to.
+    outer = [site("g", [frame(:g, "./g.jl", 7)], [])]
+    sites = [site("m", [frame(:mid, "./m.jl", 1), frame(:caller, "./m.jl", 9)], outer),
+             site("m", [frame(:mid, "./m.jl", 2)], outer),
+             site("loop", [], []; in_loop = true, count = 3)]
+    @test ReactiveKernels._derivative_finding_line((; finding..., call_sites = sites)) ==
+        join([head,
+              "      called from 3 sites:",
+              "      - at mid @ ./m.jl:1",
+              "        at caller @ ./m.jl:9",
+              "        called from 1 site:",
+              "        - at g @ ./g.jl:7",
+              "      - at mid @ ./m.jl:2",
+              "        called from the same site as above",
+              "      - in `loop` (in a loop, 3 calls)"], "\n")
 end
 
 if !HOOK
@@ -301,6 +347,34 @@ end
     @test !isempty(report.derivatives)
     @test isempty(report.unstable)
     @test only(ad_hvp(hvp, tangents, q, 1.7)) ≈ 1.7 .* only(tangents)
+end
+
+@testset "a finding in a helper called from two statements names both" begin
+    statement(frame) = ReactiveKernels._marker_label(frame)
+    statements(frames) = [statement(f) for f in frames
+                          if statement(f) !== nothing && statement(f) != "(other statements)"]
+    args = (0.3, collect(range(0.1, 1.0; length = 8)))
+    kernel = prepare(two_callers)
+    prepared = @test_logs min_level = quiet prepare_ad(kernel, backend, args...; active = :a)
+    report = ad_derivative_report(prepared, args...)
+    # The helper's allocation, in both sweeps: its frames end in the helper.
+    in_helper = [f for (_, f) in report.allocations
+                 if any(frame -> frame.func === :scaled_total, f.frames)]
+    @test !isempty(in_helper)
+    @test all(f -> isempty(statements(f.frames)), in_helper)
+    message = only(refusal(() -> prepare_ad(kernel, backend, args...; active = :a,
+                                            ad_allocations = :error)).messages)
+    if Enzyme.has_dogfood_repair(:derivative_report_call_sites)
+        for f in in_helper
+            @test sort([only(statements(s.frames)) for s in f.call_sites]) == ["u", "w"]
+            @test length(Enzyme.call_chains(f)) == 2
+        end
+        @test occursin("called from 2 sites:", message)
+        @test occursin(r"- at macro expansion @ \.?/?rk:u:1", message)
+        @test occursin(r"- at macro expansion @ \.?/?rk:w:1", message)
+    else
+        @test !occursin("called from", message)
+    end
 end
 
 @testset "strict pullback whose kept port values view constant data" begin

@@ -1,0 +1,117 @@
+Generated C++ reverse adapters: gamma acceptance, 2 December 2026
+
+Scope
+-----
+RK generates static Enzyme adapters from the existing ScalarDerivativeRule and
+DerivativeRule graph cuts. No new mathematical derivative, NB2 primitive,
+convolution or recurrence is introduced. Native evaluation is unchanged;
+native ordinary-range gamma_inc still uses SpecialFunctions. The C++ emitter
+also translates digamma through Boost.Math, needed by normalization rules.
+
+The EpiNow2 model activates six existing owned rules: affine logistic,
+log1pexp, loggamma, lower/upper incomplete-gamma tails and logrising. Its
+measurements below are for that combined generated-rule path, not gamma alone.
+The original domain model is unchanged and remains downstream.
+
+Accuracy and regressions
+-----------------------
+Five scalar endpoints (gamma CDF, CCDF, log-CDF, log-CCDF and the incomplete
+gamma term used by a Weibull delay) pass 620 interior and 12 edge points.
+Against 60-digit mpmath references, the maximum value and partial relative
+errors are about 3.8e-14. Nine subnormal partials are checked for size instead.
+LLVM, GCC 15 and Clang 21 outputs are bit-identical (1264 comparisons).
+Repeated calls preserve inputs. The full scalar grid uses one runtime-input
+emission, including both loop regimes and edges; lengths are not specialized.
+
+Current EpiNow2 source: 39277c1cbcdd7c564b1320f6c514a359fa465394,
+primary.jl SHA256 d6d0bfe897c0fb640c3b365f6355f0da912b6ca99abebaec2b01c6974bf22f63.
+The full and GP-basis-staged cuts use its current 85-input ABI. The committed
+merge1 and periodic2 harness checks pass all 267 points for the rule-assisted
+build and both ordinary baselines. All values are bit-identical to the saved
+acceptance; the rule build's maximum scaled gradient difference is 7.4e-14.
+The existing oracle, finite-difference, Stan-attribution, malformed-input,
+input-preservation and recovery checks remain unchanged. No fits or chains.
+
+The model gate caught an adapter bug before landing: binding a trailing Int64
+input changed the Julia closure's captured result-type spelling, emitting
+integer output/shadow pointers for logrising's floating-point result. Only the
+registered path failed; ordinary reverse was correct. The generator now keeps
+input and output type spellings separate. A numerical mixed-input regression
+covers both runtimes. After the repair, a fresh Julia process passed 38 scalar
+and 36 general adapter checks and emitted the accepted model. The correction
+changes only logrising's augmented/reverse ABI in the model source; every
+primal byte and the two retained ordinary baselines remain unchanged.
+
+Fresh-process acceptance after the first canonical rebase: 4696 assertions
+across 16 C++ files, docs lint, and byte-identical model emissions. Receipt:
+rebase-check/acceptance.log. Canonical then added nested-kernel recovery,
+checked rounding and a type-layout change. After integration onto 4e16b716c,
+a new session checks the five affected C++ files and docs lint successfully;
+all three model emissions remain byte-identical. Its receipt is retained at
+integration-0488/acceptance.log. The measured libraries and timings therefore
+still represent the candidate's emitted program. Both warm sessions stopped.
+
+Timing
+------
+See the adjacent TSV files for every case, not only the winners.
+
+Six scalar log-CDF cases: rule-assisted reverse takes 224-471 ns, ordinary
+reverse 599-1744 ns; ratios 0.253-0.399. The baseline removes only registration
+globals and permits the primal helper to inline. Both differentiate x, shape
+and rate with the same compiler flags and plugin. An earlier same-boundary
+baseline also wins (ratios 0.234-0.357). 23 alternating batches, 20000 calls per
+batch; medians of wall time on the same host. Values and gradients agree first.
+
+Native evidence already accepted with RK 0.1.465 (unchanged mathematical
+rules): 49-238 ns against 507-1974 ns for ordinary Enzyme through the same tail
+loops, ratios 0.09-0.14. These are the earlier native measurements, not a new
+native timing of this C++-only change.
+
+The Stan Math comparison uses gamma_lcdf with all three inputs active and
+interleaved batches. Rule gradients take 203-529 ns versus Stan 594-5119 ns
+in that run. The rule path makes eight warm allocator calls versus 14-34 for
+ordinary reverse and zero for Stan's warm arena. This is a scalar primitive
+comparison; it does not establish a whole-model advantage over Stan.
+
+Current-model comparisons: 21 configurations, full and staged cuts, 17
+alternating batches of 1000 gradients each. Times are per-thread CPU time;
+inputs and GP basis are prepared before timing. Each rule gradient is checked
+against ordinary reverse, and the staged gradient against the full cut.
+The stronger ordinary baseline permits helper inlining. Ratios:
+  gamma delays: full 0.818-0.894; staged 0.757-0.874;
+  Weibull delays: full 0.882-0.955; staged 0.842-0.924;
+  mixed-family delays: full 0.853-0.968; staged 0.844-0.970.
+The two additional population/mixed configurations also improve. The four
+controls without gamma/Weibull delays range from 0.985 to 1.079: roughly parity
+to 8% slower. The adapter's tape and call overhead can lose for cheap rules;
+this candidate is not a universal model speedup. The same-boundary ordinary
+baseline and its control regressions are recorded separately.
+
+Toolchain, reproduction and retained evidence
+--------------------------------------------
+Host gordito, one compute-session CPU; substantial shared-host load. Clang 21,
+LLVM opt 21, libEnzyme 640ddd66 (LLVMEnzyme-21.so), Boost 1.90 from R's BH.
+Portable scalar C uses the llvm-cbe build-select repair already accepted with
+RK's ODE emission. Both pipelines run preserve-nvvm,enzyme then default<O2>.
+The model harness records commands, input hashes, compiler binary hashes and
+plugin SHA256 in export-rule/manifest.json. No runtime activity or stripped
+runtime error exits. Numerical correctness is gated before performance.
+
+Persistent root on gordito:
+  /home/niko/scratch/kb-agent-artifacts/ReactiveKernels-cran/gamma-adapters-20261202
+Scalar reproduction: emit.jl, wrapper.cpp, build.sh, check.py, timing.cpp,
+build_ordinary_inline.sh, stan_timing.cpp, stan_timing.sh. References and
+receipts: emit/points.tsv, results.json, build.log and timing*.tsv.
+Model reproduction and source provenance: epinow2-fixed/primary.jl,
+source-manifest.json, emit.jl, make_wrapper.py, native_export.py,
+fresh_acceptance.jl, build_rule.sh, prepare_timing.py, check_and_time.py,
+ordinary-baseline-manifest.json, fresh-acceptance.log and build-and-check.log.
+The original failing build and point probe remain in epinow2/. The fixed
+source diff confirms the ordinary baseline's unchanged primal functions.
+Environments and final session output are retained alongside these receipts.
+
+Candidate source before the canonical rebase: a1b1c1731770813acfb32de87d89c1bce1b5fc97.
+Feature floor: the RK version in this candidate's root Project.toml.
+Gamma model performance is independent of
+the still-blocked default-runtime ODE reverse and the user-paused Enzyme
+unbounded-loop cache work. Neither is claimed complete here.

@@ -19,6 +19,8 @@
 # resolution (RK_ALL80_RESOLVE=1, or absent Manifest) adds+develops and writes the
 # Manifest to be committed.
 
+error("This historical comparison is retired: it depends on an excluded inference stack. See benchmark/README.md#retired-comparison-drivers.")
+
 import Pkg, SHA
 using Random: RandomDevice
 

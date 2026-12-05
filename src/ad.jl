@@ -475,7 +475,7 @@ _bound_leaf_paths(value) =
     _bound_value_leaf(value) ? ((),) :
     _bound_record(value) ? Tuple(
         (name, path...) for (name, field) in
-            zip(fieldnames(typeof(value)), _bound_record_fields(value))
+            zip(_bound_record_fieldnames(value), _bound_record_fields(value))
         for path in _bound_leaf_paths(field)) : ()
 
 function _unique_symbols(names)
@@ -880,6 +880,9 @@ function _ad_na_walk(node, tainted::Set{Symbol}, have_free::Set{Symbol},
         end
         return Expr(:(=), node.args[1], new_rhs), false, rhs_free
     end
+    Meta.isexpr(node, :for, 2) &&
+        return _ad_na_walk_loop(node, tainted, have_free, constants, ops, caches,
+                                elided, fold_values)
     node_tainted = false
     node_free = true
     new_args = Any[]
@@ -894,12 +897,71 @@ function _ad_na_walk(node, tainted::Set{Symbol}, have_free::Set{Symbol},
     Expr(node.head, new_args...), node_tainted, node_free
 end
 
+# A loop runs its body once per iteration; the walk of `_ad_na_walk` reads it
+# once. The value a local holds when an iteration begins (a scan's carry, the
+# loop variable) can differ from one iteration to the next, so:
+#
+# - inside the body, a value the loop assigns is never free of the inputs: a
+#   step reading it is never folded to the value its seeding call computed,
+#   which is that of one iteration;
+# - a local is tainted when an iteration begins if the active input reaches it
+#   before the loop or at the end of some iteration, and free of the inputs
+#   only if it is free before the loop and at the end of every iteration. Both
+#   are found by walking the body until they no longer change, with the
+#   rewrites of those walks discarded;
+# - after the loop, each local is tainted or free as it is when an iteration
+#   begins, since the loop may run any number of times.
+#
+# A loop variable is tainted or free as the collection it iterates is.
+function _ad_na_walk_loop(node::Expr, tainted::Set{Symbol}, have_free::Set{Symbol},
+                          constants::Tuple, ops::Tuple, caches::Tuple,
+                          elided::Set{Int}, fold_values::Vector{Any})
+    spec, body = node.args
+    assigned = _assigned_names!(Set{Symbol}(), node, _REBINDING_HEADS)
+    t_in, f_in = copy(tainted), copy(have_free)
+    # The iterated collections are evaluated once, before the first iteration.
+    function walk_iteration(x)
+        Meta.isexpr(x, :block) && return Expr(:block, map(walk_iteration, x.args)...)
+        Meta.isexpr(x, :(=), 2) || return x
+        collection, collection_tainted, collection_free = _ad_na_walk(x.args[2],
+            tainted, have_free, constants, ops, caches, elided, fold_values)
+        for name in _lhs_names!(Set{Symbol}(), x.args[1])
+            collection_tainted ? push!(t_in, name) : delete!(t_in, name)
+            collection_free ? push!(f_in, name) : delete!(f_in, name)
+        end
+        Expr(:(=), x.args[1], collection)
+    end
+    new_spec = walk_iteration(spec)
+    while true
+        t, f = copy(t_in), copy(f_in)
+        _ad_na_walk(body, t, f, constants, ops, caches, copy(elided), copy(fold_values))
+        t_next = union(t_in, intersect(t, assigned))
+        f_next = setdiff(f_in, setdiff(assigned, f))
+        t_next == t_in && f_next == f_in && break
+        t_in, f_in = t_next, f_next
+    end
+    loop_free = setdiff(f_in, assigned)
+    new_body, _, _ = _ad_na_walk(body, copy(t_in), loop_free, constants, ops, caches,
+                                 elided, fold_values)
+    copy!(tainted, t_in)
+    copy!(have_free, f_in)
+    Expr(:for, new_spec, new_body), false, false
+end
+
 # Owned value for one seeded primal slot: array contents are copied so the AD
 # program never mutates (or aliases) the kernel's borrowed primal buffers.
 # Views become owning vectors: the AD side only needs same-shaped reusable
 # storage, not the caller's memory. Every step must execute once during the
 # preparation seeding call.
-function _ad_na_seed_value(slot::Base.RefValue, step::Int, op)
+#
+# This and `_ad_na_concretize_cache` run once per slot while a gradient is
+# prepared, and their results are only as precisely typed as each slot's value.
+# Inferring them for a whole program's slot table followed every slot's copy,
+# a nested plate's cell kernel included, and a plate inside a plate kept
+# `prepare_ad` in type inference for more than twenty minutes. Each slot's copy
+# is still compiled for its own type when it is made.
+Base.@nospecializeinfer function _ad_na_seed_value(@nospecialize(slot::Base.RefValue),
+        step::Int, @nospecialize(op))
     seeded = slot[]
     seeded === nothing && throw(ArgumentError(
         "AD preparation over a non-allocating kernel requires every retained " *
@@ -967,7 +1029,8 @@ _ad_na_owned_cell_value(x::LinearAlgebra.LowerTriangular{T,Matrix{T}}) where {T}
     _ad_na_owned_seed(x)
 
 # Re-wrap one seeded primal slot as a concretely-typed AD-owned slot.
-function _ad_na_concretize_cache(slot::Base.RefValue, step::Int, op)
+Base.@nospecializeinfer function _ad_na_concretize_cache(
+        @nospecialize(slot::Base.RefValue), step::Int, @nospecialize(op))
     if slot[] === nothing
         A = _ad_na_cache_array_type(slot)
         A === nothing || return Base.RefValue{A}(_ad_na_empty_array(A))
@@ -976,13 +1039,15 @@ function _ad_na_concretize_cache(slot::Base.RefValue, step::Int, op)
     Base.RefValue{typeof(value)}(value)
 end
 
-_ad_na_concretize_cache(::Nothing, step::Int, op) = nothing
+Base.@nospecializeinfer _ad_na_concretize_cache(::Nothing, step::Int,
+    @nospecialize(op)) = nothing
 
 # A lane slot keeps an owned copy of its seeded buffer, typed by it, which the
 # differentiated program only reads (`_lane_acquire(::Base.RefValue{<:Array},
 # ...)`). A lane the exemplar call never filled (an untaken branch) has no
 # buffer to offer: its producer allocates there, as the ordinary program does.
-function _ad_na_concretize_cache(slot::Base.RefValue, step::Int, ::_NonallocLane)
+Base.@nospecializeinfer function _ad_na_concretize_cache(
+        @nospecialize(slot::Base.RefValue), step::Int, ::_NonallocLane)
     seeded = slot[]
     seeded isa Array || return nothing
     Base.RefValue{typeof(seeded)}(copy(seeded))
@@ -1195,7 +1260,7 @@ end
 # source locations without printing those types in every stack frame.
 function _ad_exemplar_exception(err, bt)
     frames = [Base.StackTraces.StackFrame(f.func, f.file, f.line) for f in stacktrace(bt)]
-    CapturedException(err, frames)
+    CapturedException(err, Base.process_backtrace(frames))
 end
 
 # Seed the primal caches with one call at the exemplars. Preparation needs the
@@ -1341,7 +1406,15 @@ function _ad_active_index(kernel::_ADKernel, active::Symbol)
         "$(Tuple(input.name for input in inputs(kernel)))"))
     length(matches) == 1 || throw(ArgumentError(
         "active port name :$active is ambiguous in the selected HAVE boundary"))
-    only(matches)
+    _ad_alias_index(kernel, only(matches))
+end
+
+function _ad_alias_index(kernel::_ADKernel, index::Int)
+    g = kernel.plan.graph
+    id = canon_id(g, inputs(kernel)[index].id)
+    representative = get(_alias_representatives(g), id, id)
+    mapped = findfirst(v -> canon_id(g, v.id) == representative, inputs(kernel))
+    mapped === nothing ? index : mapped
 end
 
 function _ad_active_index(kernel::_ADKernel, active::Value)
@@ -1352,14 +1425,14 @@ function _ad_active_index(kernel::_ADKernel, active::Value)
         throw(ArgumentError(
             "active Value $(active) does not belong to the selected kernel graph"))
     end
-    active_id = canon_id(graph, active.id)
+    active_id = canon_id(graph, only(_alias_bound_ports(kernel.plan, Value[active])).id)
     matches = findall(input -> canon_id(graph, input.id) == active_id,
                       inputs(kernel))
     isempty(matches) && throw(ArgumentError(
         "active Value $(active) is not in the selected HAVE boundary"))
     length(matches) == 1 || throw(ArgumentError(
         "active Value $(active) is ambiguous in the selected HAVE boundary"))
-    only(matches)
+    _ad_alias_index(kernel, only(matches))
 end
 
 function _ad_active_index(::_ADKernel, active)
@@ -1382,12 +1455,11 @@ _ad_active_selector(kernel::_ADKernel, active) =
     _ad_active_index(kernel, active)
 
 function _ad_validate_unique_haves(spec::KernelSpec)
-    graph = spec.graph
     haves = inputs(spec)
     first_name = Dict{ValueId,Symbol}()
     aliases = Pair{Symbol,Symbol}[]
     for input in haves
-        id = canon_id(graph, input.id)
+        id = input.id
         if haskey(first_name, id)
             push!(aliases, first_name[id] => input.name)
         else
@@ -1395,7 +1467,7 @@ function _ad_validate_unique_haves(spec::KernelSpec)
         end
     end
     isempty(aliases) || throw(ArgumentError(
-        "AD preparation requires unique default HAVE ports; aliased or " *
+        "AD preparation requires unique default HAVE ports; " *
         "duplicate boundaries: " *
         join((":$(left) aliases :$(right)" for (left, right) in aliases), ", ")))
     nothing
@@ -1759,10 +1831,13 @@ end
 # a reference. An operator that boxes its plan takes the reference itself, which
 # `_ad_box_plan` passes on unchanged, so a caller that keeps each label's plan in
 # one reference (ReactiveKernelsPPL's `_LabelPlans`) copies no plan per call
-# (snag `partition-gradie-38d830a4`). Any other operator takes the plan. The
-# choice is by the operator's type, so it folds at compile time.
-_ad_plan_argument(op::PreparedADOperator, ref::_PartitionPlanRef) =
+# (snag `partition-gradie-38d830a4`). Any other operator takes the plan, and so
+# does every operator for a plan `_ad_box_plan` never boxes: the `nothing` plan
+# of a body with nothing to plan. The choice is by the operator's and the plan's
+# types, so it folds at compile time.
+_ad_plan_argument(op::PreparedADOperator, ref::_PartitionPlanRef{<:NamedTuple}) =
     getfield(op, :resolver) isa _ADPlanBoxing ? ref : getfield(ref, :plan)
+_ad_plan_argument(op::PreparedADOperator, ref::_PartitionPlanRef) = getfield(ref, :plan)
 _ad_plan_argument(op, ref::_PartitionPlanRef) = getfield(ref, :plan)
 _ad_plan_argument(op, plan) = plan
 
@@ -3012,7 +3087,7 @@ end
 @inline _replica_ad_native_arg(arg, ::Type{T}, replica_index) where {T<:Number} =
     arg[replica_index]
 @inline _replica_ad_native_arg(arg, ::Type{T}, replica_index) where {T<:AbstractArray} =
-    copy(selectdim(arg, ndims(arg), replica_index))
+    _replicated_admit(T, copy(selectdim(arg, ndims(arg), replica_index)))
 
 function _replica_ad_scalar_args(
         ::_ReplicatedADKernel{B,BT}, args, replica_index) where {B,BT}

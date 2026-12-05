@@ -176,3 +176,66 @@ end
     @test alloc(kern, 1.0) == 0
     @test get!(st, b) == 4.0
 end
+
+@testset "shared reactive provenance, stale inputs and frozen cut points" begin
+    g = Graph()
+    x = value!(g, :x, Float64)
+    levels = [(value!(g, Symbol(:left, i), Float64),
+               value!(g, Symbol(:right, i), Float64)) for i in 1:8]
+    previous = (x, x)
+    for level in levels
+        for output in level
+            add!(g, previous => output, +)
+        end
+        previous = level
+    end
+    materialized = Tuple(v for level in levels for v in level)
+    st = ReactiveState(g; materialize = materialized)
+    set!(st, x, 1.0)
+    # Separate requests make each level depend on the previous materialized
+    # pair. Every pair shares the same ancestors, which are valid, not cycles.
+    for (i, level) in enumerate(levels)
+        @test get!(st, level) == (2.0^i, 2.0^i)
+    end
+    @test length(checkpoint(st, materialized)) == length(materialized)
+    @test get!(st, last(levels)) == (256.0, 256.0)
+
+    set!(st, x, 2.0)
+    # Existing checkpoint contract: stale values cannot be replayed as current.
+    @test_throws ErrorException checkpoint(st, last(levels))
+    @test get!(st, last(levels)) == (512.0, 512.0)
+    # Recomputing through all diamonds records the one actual HAVE leaf.
+    @test all(Set(keys(st.provenance[v.id])) == Set((x.id,)) for v in materialized)
+
+    left, right = levels[4]
+    freeze!(st, left, 10.0)
+    freeze!(st, right, 20.0)
+    set!(st, x, 3.0)
+    @test get!(st, last(levels)) == (240.0, 240.0)
+    set!(st, x, 4.0)
+    @test get!(st, last(levels)) == (240.0, 240.0)
+    unfreeze!(st, left)
+    @test_throws ErrorException checkpoint(st, last(levels))
+    @test get!(st, last(levels)) == (672.0, 672.0)
+end
+
+@testset "reactive provenance rejects cycles without retaining validity across reads" begin
+    g = Graph()
+    a = value!(g, :a, Float64)
+    b = value!(g, :b, Float64)
+    st = ReactiveState(g)
+    # Exercise malformed/cyclic provenance directly; an executable plan does
+    # not produce it. A completed shared dependency must not hide a cycle.
+    ReactiveKernels._install!(st, a.id, 1.0, :reactive)
+    ReactiveKernels._install!(st, b.id, 2.0, :reactive)
+    st.provenance[a.id] = Dict(b.id => st.versions[b.id])
+    st.provenance[b.id] = Dict(a.id => st.versions[a.id])
+    @test_throws ErrorException checkpoint(st, (a, b))
+    freeze!(st, b, 3.0)
+    st.provenance[a.id][b.id] = st.versions[b.id]
+    @test checkpoint(st, (a, b))[a.id] == 1.0
+    unfreeze!(st, b)
+    @test_throws ErrorException checkpoint(st, a)
+    st.provenance[a.id] = Dict(a.id => st.versions[a.id])
+    @test_throws ErrorException checkpoint(st, a)
+end

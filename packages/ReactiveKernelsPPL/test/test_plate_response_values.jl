@@ -149,6 +149,32 @@ end
     end
 end
 
+# A cell checks an undotted constructor's argument as a number. Under a link
+# the slot recognizes, that check moves onto the link's argument, so the
+# response keeps its link (above) and a whole vector under the link is still
+# refused as not a number, where Julia's `logistic(v)` or `exp(v)` would
+# throw a MethodError.
+@testset "a linked cell argument keeps its number check" begin
+    x = [0.2, -0.4, 0.6]
+    for (obs, values, rhs) in ((:y, [true, false, true], :(Bernoulli(logistic(v)))),
+            (:k, [1, 0, 2], :(Poisson(exp(v)))))
+        ast = quote
+            a ~ Normal(0, 1)
+        end
+        push!(ast.args, Expr(:macrocall, Symbol("@plate"), LineNumberNode(1),
+            Expr(:for, :(i = eachindex($obs)), Expr(:block, :(v = a .+ x), :($obs[i] ~ $rhs)))))
+        data = NamedTuple{(:x, obs)}((x, values))
+        err = try
+            bound = bind_data(lower_rkppl(ast, data; conditioned = (obs,), mod = @__MODULE__), data)
+            Base.invokelatest(prepare_query(build_kernel(bound), bound, :sampler), [0.1])
+            ""
+        catch e
+            sprint(showerror, e)
+        end
+        @test occursin("must be numbers", err)
+    end
+end
+
 # No row form: each entry reads every earlier one.
 _prv_field(grid, b) = b .* cumsum(grid) ./ length(grid)
 

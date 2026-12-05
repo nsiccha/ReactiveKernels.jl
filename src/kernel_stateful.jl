@@ -792,7 +792,8 @@ function _kernel_endpoint_lower_body(m::_KernelMethod, st::_KernelEndpointBuildS
             push!(block, rebuilt)
         else
             entries = Expr(:tuple, (Expr(:(=), k, v) for (k, v) in metadata)...)
-            push!(block, Expr(:macrocall, GlobalRef(@__MODULE__, Symbol("@recipe")),
+            # _kernel_recipe parses this form before any Julia macro expansion.
+            push!(block, Expr(:macrocall, Symbol("@recipe"),
                               LineNumberNode(0), entries, rebuilt))
         end
     end

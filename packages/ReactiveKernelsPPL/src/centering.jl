@@ -43,9 +43,13 @@ non-centered, one is centered. Both default to `0.0`. `target` describes the
 model's fixed coordinates; WarmupHMC adapts `source`. Unselected coordinates
 pass through, and sampling returns the original model coordinates.
 
-The selected latent must have an identity support transform. This condition
-concerns coordinates, not prior families (a real ICAR block, for example, can
-be selected). Locations and log-scales may read unselected latents and the
+The selected latent's support transform must act on each coordinate alone:
+identity, positive or bounded. Locations and log-scales are on the packed
+(unconstrained) scale, where the map acts: for `LR .~ LogNormal.(mu, sd)` the
+packed coordinates are `log.(LR)`, with location `mu` and log-scale `log(sd)`.
+A transform that mixes coordinates (simplex, ordered, Cholesky factors) is
+refused. This condition concerns coordinates, not prior families (a real ICAR
+block, for example, can be selected). Locations and log-scales may read unselected latents and the
 latents of other selected cells, but never their own cell's latent.
 
 A cell whose location or log-scale reads another selected cell's latent is
@@ -169,6 +173,11 @@ function _centering_kernel(built, plan, endpoints::Tuple; on_error)
     end
 end
 
+# Support transforms that act on each packed coordinate alone. A cell on such
+# a latent is affine in its packed (unconstrained) coordinates: its location and
+# log-scale are on that scale, and the transform and its Jacobian follow.
+const _CELL_TRANSFORMS = (:identity, :exp, :interval, :bounded, :floored, :upper)
+
 function _centering_cells(built, plan::StructuralPlan, cells::NamedTuple;
         u0, on_error)
     r = _centering_records(built, plan, cells; u0, on_error)
@@ -197,9 +206,10 @@ function _centering_records(built, plan::StructuralPlan, cells::NamedTuple;
         haskey(entries, name) || throw(ContractValidationError(
             "[centering] `$name` is not a packed latent parameter"))
         entry = entries[name]
-        entry.transform === :identity || throw(ContractValidationError(
-            "[centering] `$name` has a $(entry.transform) support transform; " *
-            "an affine cell must name identity-transformed real coordinates"))
+        entry.transform in _CELL_TRANSFORMS || throw(ContractValidationError(
+            "[centering] `$name` has a $(entry.transform) support transform, which " *
+            "mixes its coordinates; an affine cell must name coordinates whose support " *
+            "transform acts on each element alone (identity, positive or bounded)"))
         push!(selected, name)
     end
     RK = ReactiveKernels
@@ -224,7 +234,7 @@ function _centering_records(built, plan::StructuralPlan, cells::NamedTuple;
         shape, element_shapes = _parameter_shape(layout, entry, entry.size)
         element_shapes === nothing && prod(shape) == entry.size ||
             throw(ContractValidationError("[centering] `$name` needs a scalar or " *
-                "rectangular array of identity-transformed coordinates"))
+                "rectangular array of coordinates"))
         families = Int[]
         scalars = Bool[]
         for field in (:location, :log_scale)

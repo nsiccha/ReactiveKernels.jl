@@ -1,13 +1,12 @@
 # C++ source
 
-Use `cpp_source` to emit a complete C++17 translation unit for one scalar or
-vector query. Julia generates the source; a C++ compiler builds the resulting
-numerical function. The source string includes its runtime helpers.
+`cpp_source` emits a complete C++17 translation unit, including runtime helpers.
+A C++ compiler builds the numerical function. The portable runtime also supports
+tuple and matrix inputs/results and multiple requested outputs.
 
-Immediate recipe closures carry an inlining attribute on GCC, Clang and
-compatible frontends so their numerical bodies are visible together before
-ordinary Enzyme differentiation. On other frontends the hint expands to nothing.
-The exported ABI, runtime loops, bounds checks and error handling are preserved.
+Recipe closures use an inlining hint on GCC, Clang and compatible frontends
+for ordinary Enzyme differentiation. Elsewhere the hint is empty. The ABI,
+runtime loops, bounds checks and errors are preserved.
 
 ## Emit a recurrence
 
@@ -42,10 +41,8 @@ Input annotations supply concrete types. For untyped ports, pass
 An existing `Plan` can also be passed to `cpp_source`. `name` selects the C-linkage
 function name and must be a valid C identifier.
 
-The source text depends only on the plan and these arguments: the same plan
-emits the same bytes in any Julia process, whatever was built there earlier, so
-a hash of the source identifies it. Names the program generates are numbered in
-the order they are emitted.
+The same plan and arguments emit identical bytes across Julia processes,
+independent of earlier emissions. Generated names follow emission order.
 
 Declared argument types remain contracts, including unused arguments of a
 selected child call. The emitter proves these checks from the concrete ABI
@@ -53,17 +50,13 @@ and operation types; `types=` does not override an authored declaration.
 A mismatching type raises `CppEmissionError` rather than inserting a conversion.
 Runtime-failing authored type checks and arbitrary `input_check!` callbacks
 are not translated yet.
-Typed local assignments perform the declared conversion. `let` and loop-local
-bindings keep their scopes; an assignment expression returns its original right
-hand side. Locals bound only inside separate statement branches, and declarations
-in a `while` condition, remain unsupported.
+Local bindings follow Julia's scopes and conversions; see
+[C++ translations](cpp-translations.md#Locals).
 
 ## Call the compiled function
 
-The following authored C++ host program declares the exported interfaces,
-checks both queries and catches exceptions before returning to its caller.
-It compiles the complete source strings above without editing them. This
-example requires a C++17 compiler named `c++` on the build host.
+This C++ host checks both queries and catches exceptions. It compiles the
+emitted strings unchanged, using a C++17 compiler named `c++`.
 
 ```@example cpp
 host_source = raw"""
@@ -120,18 +113,31 @@ Expose captured or bound numerical data as HAVE inputs.
 
 ## Supported source and errors
 
-The initial emitter reads recipe source recorded by `@kernel` and
-`@traceable` helper bodies. Supported recipes can use scalar arithmetic and
-math, unit-range `for` loops, `while` loops, lazy branches, numerical tuples,
-fresh vector storage, explicit copies, reductions, plates and scans. Scans support scalar or numerical-tuple
-carries and numerical history storage. Empty sequences execute no cell or step.
-See [Sequential recurrences](scan.md) for the authored scan contract.
+Source recorded by `@kernel` and `@traceable` supports scalar math, unit-range
+`for` and `while` loops, lazy branches, numerical tuples, fresh vectors, copies,
+reductions, plates and [scans](scan.md). Scans carry scalars or numerical tuples
+with numerical history; empty sequences execute no cell or step.
+
+Construct and call a law or other method-bearing kernel inside a lazy branch
+or loop: `acc += normal(mu, sigma).cdf(x[i])`. A kernel whose loop makes this
+call can itself run inside another kernel's loop. Each
+loop keeps its runtime bounds, and a lazy endpoint branch runs only its
+selected arm.
+
+`LogExpFunctions.log1mexp(x)`, `log(1 - exp(x))`, translates to the library's
+own lazy choice between `log1p(-exp(x))` below `x = log(1/2)` and
+`log(-expm1(x))` from there on, so it keeps its relative accuracy near
+`x = 0` and far below it. Differentiating the emitted code differentiates only
+the selected form.
+
+[C++ translations](cpp-translations.md) covers `logaddexp`, `dot`, integer calls and locals.
 
 Scalar `ifelse` evaluates its condition and both value operands in source order
 before selecting a result. Its value operands must have the same supported
 scalar numerical type. Unlike a lazy `if`, an invalid unused operand still
-raises an error. Scalar `float` preserves Julia's result type, including
-`Float32` inputs and integer-to-`Float64` conversion.
+raises an error. Scalar `float` preserves `Float32` and converts integers to
+`Float64`. Typed `floor(T, x)` and `ceil(T, x)` round then perform checked
+integer conversion.
 Scalar `zero`, `one` and `floatmax` use the operand's type while retaining
 evaluation of an instance argument. Recorded helpers can provide fixed
 algorithm literals; numerical model settings still belong in runtime HAVEs.
@@ -140,29 +146,49 @@ With SpecialFunctions loaded, `loggamma`, `erf` and `erfc` of a floating-point
 operand translate to the C++ standard library's `lgamma`, `erf` and `erfc`.
 `gamma_inc(a, z)` of two `Float64` operands has no library counterpart; it
 emits ReactiveKernels' own lower series and upper continued fraction as
-runtime loops, so an AD compiler can differentiate it in the shape too. Its
+runtime loops. Static Enzyme uses generated adapters for the owned tail rules,
+whose joint cuts carry the shape partial through the value loop. Its
 values agree with SpecialFunctions to rounding rather than bit for bit, and a
-negative operand or the point (0, 0) is a math domain error. Other
-SpecialFunctions functions, such as `erfcx`, are not translated yet.
+negative operand or the point (0, 0) is a math domain error.
 
-An external AD compiler can introduce additional math-library symbols. For
-example, ordinary Enzyme reverse differentiation of an active `loggamma`
-call emits `digamma`; an R host can bind it to Rmath's `Rf_digamma`. Source
-emission does not provide a separate derivative implementation.
+`besselix(nu, x)`, the scaled modified Bessel function `exp(-x) I_nu(x)`, of
+a `Float64` argument and a `Float64` or integer order emits ReactiveKernels'
+own algorithm as well: a power series, Debye's uniform expansion in large
+order and a downward recurrence, the algorithm `jax_source` uses. The C++
+standard library's `std::cyl_bessel_i` has no scaled form, so it overflows
+above an argument of about 713, and it is not available in every standard
+library. An AD compiler differentiates the emitted code in the argument; the
+order is data. Values agree with SpecialFunctions to rounding. A negative or
+infinite order or argument is a math domain error, and a NaN operand gives
+NaN. `besseli` is not translated; where the unscaled value cannot overflow,
+write `exp(x) * besselix(nu, x)`. Other SpecialFunctions functions, such as
+`erfcx`, are not translated yet.
 
-Default runtime checks throw C++ exceptions for invalid input shapes, indices,
-domains or result capacities. Catch these in a C++ host wrapper before crossing
-a foreign-function boundary such as Julia `ccall` or R `.Call`. C linkage alone
-does not catch exceptions. Checks inside an inactive branch remain inactive.
+`digamma(::Float64)`, including calls in owned normalization rules, uses
+Boost.Math's `<boost/math/special_functions/digamma.hpp>`. Compilation needs
+Boost headers; emitted C++ and exported C retain their license notice.
+Special values and pole signs follow SpecialFunctions; negative infinity
+is a math domain error.
 
-Unsupported source raises `CppEmissionError` with recipe context. Both runtimes
-reject matrix or noncontiguous input layouts, multiple WANTs in one function,
-runtime callable arguments, dynamic tuple-field indices, named-column scan
-history and stepped ranges. Tuple indexing requires a literal field number.
-The default runtime also rejects owned-array alias assignment, array-valued
-tuple fields or scan carries, and Boolean scan history. Writes to borrowed
-inputs are rejected. Native Julia support for an operation does not establish
-support in this emitter.
+Owned scalar-result rules emit graph-derived reverse registrations in both
+runtimes. LLVM `opt` must run `preserve-nvvm,enzyme`; `enzyme` alone ignores
+them. Without Enzyme, compilation evaluates the primal. See the
+[derivative-rule guide](manual-derivative-rules.md) for supported types.
+
+External AD can introduce math-library symbols: ordinary Enzyme reverse of
+`loggamma` emits `digamma`, which an R host can bind to `Rf_digamma`.
+Translating authored `digamma` calls does not bind this external symbol.
+
+Default checks throw C++ exceptions for invalid shapes, indices, domains or
+capacities. A C++ wrapper must catch them before Julia `ccall` or R `.Call`;
+C linkage cannot. Inactive checks remain inactive.
+
+`CppEmissionError` identifies unsupported source and its recipe. Both runtimes
+reject noncontiguous inputs, runtime callables, dynamic tuple indices,
+named-column history, stepped ranges and writes to borrowed inputs.
+The exception runtime additionally rejects matrix/tuple inputs and outputs,
+multiple WANTs, owned aliases, locals holding both owned and borrowed arrays,
+array-valued tuple fields or scan carries, and Boolean scan history.
 
 ## Portable status interface
 
@@ -192,6 +218,22 @@ the graph.
 | 6 | Insufficient output capacity |
 | 7 | Inexact integer conversion |
 | 8 | Range or allocation-size overflow |
+| 9 | An [ODE solve](cpp-ode.md) failed |
+| 10 | Authored `ErrorException` or `AssertionError` |
+
+Authored `throw` maps `ArgumentError`/`DimensionMismatch` to status 1,
+`DomainError` to 4, `OverflowError` to 8, and `ErrorException`/`AssertionError`
+to 10; `error(message)` uses 10. Constructors take translated string messages;
+`DomainError` also evaluates its value. Construction alone succeeds. Guards
+remain lazy; the first failure stops subsequent work. The default runtime
+throws standard C++ exceptions. Other exception constructors and formatted
+`error` arguments remain unsupported.
+
+Portable tuple/matrix inputs or results, and multiple WANTs, use generated
+[aggregate records](cpp-aggregate.md). `cpp_header(source)` supplies the C
+declarations for both interfaces.
+
+## Portable scalar/vector example
 
 This example checks an inactive invalid access, two selected errors, recovery
 after a failed call, and the vector output interface. It compiles with C++
@@ -242,17 +284,18 @@ end
 
 Portable local owned arrays preserve aliases; `copy` allocates independent
 storage. Their allocations are released when the call returns, including an
-error return. Temporaries are retained until then, so allocation-heavy loops
-can increase peak memory. Scalar-element array scan carries are supported;
+error return. A loop also frees, as each iteration begins, what it allocated
+that no local assigned in it still holds (0.1.536 and later), so peak storage
+does not grow with the iteration count ([details](cpp-translations.md)).
+Scalar-element array scan carries are supported;
 owned buffers of tuples or nested arrays are rejected because their object
 lifetimes need additional lowering. Borrowed arrays remain read-only.
 
 The status contract describes the emitted primal. It does not establish how
 an external AD tool handles failure of its own shadow or tape allocations.
 
-`cpp_source` emits the primal computation. It does not compile a library,
-produce gradients or establish support in an external Enzyme/LLVM-CBE pipeline.
-Differentiate the emitted numerical function through the target's ordinary AD
-integration, and verify its values, gradients, errors and ownership for the
-intended graph. The [prepared differentiation guide](automatic-differentiation.md)
-covers Julia's separate preparation interface.
+See [C++ ODE solves](cpp-ode.md) for `rk_ode_rk45_tol`.
+
+`cpp_source` emits source, not a compiled library. Verify values, gradients,
+errors and ownership through the intended Enzyme/LLVM-CBE pipeline.
+See [prepared differentiation](automatic-differentiation.md) for Julia.

@@ -229,4 +229,48 @@ end
     end
     check(f, oracle)
 end
+
+# A literal infinite bound reads as infinite after the constructor's number
+# check wraps it (`_one_distribution_argument` wraps every argument written as
+# a name or a call, `Inf` included): the draws take the half-line transform,
+# beside a data bound, and the truncated density its one-sided normalizer.
+@testset "stochastic cell scans: literal infinite bounds" begin
+    data = (; y = [[0.3, 0.1, 0.4], [0.2, 0.5]], lo = -0.5)
+    f = build(quote
+        s ~ Exponential(1)
+        @plate for g in eachindex(y)
+            @scan begin
+                h[1] ~ restricted(Flat(), 0, Inf)
+                for t in 2:length(y[g])
+                    innovation ~ truncated(Normal(0, s), lo, Inf)
+                    h[t] = 0.5 * h[t - 1] + innovation
+                end
+            end
+            loc[g] = h
+            y[g] .~ Normal.(loc[g], 1)
+        end
+    end, data)
+    function oracle(u)
+        a = only(raw(f, u, :s))
+        s = exp(a)
+        prior, jac, likelihood = logpdf(Exponential(), s), a, 0.0
+        seeds = raw(f, u, :_rkppl_scan_h_seed_h_1)
+        draws = raw(f, u, :_rkppl_scan_h_draw_innovation)
+        k = 1
+        for g in eachindex(data.y)
+            h = [exp(seeds[g])]
+            jac += seeds[g]
+            for t in 2:length(data.y[g])
+                innovation = data.lo + exp(draws[k])
+                prior += logpdf(truncated(Normal(0, s), data.lo, Inf), innovation)
+                jac += draws[k]
+                push!(h, 0.5 * h[t - 1] + innovation)
+                k += 1
+            end
+            likelihood += sum(logpdf.(Normal.(h, 1), data.y[g]))
+        end
+        return (; prior, likelihood, jac)
+    end
+    check(f, oracle)
+end
 end

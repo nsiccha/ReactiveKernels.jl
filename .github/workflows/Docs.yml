@@ -24,19 +24,21 @@ jobs:
     env:
       JULIA_LOAD_PATH: '@:@stdlib'
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Configure git for private repos
         run: git config --global url."https://x-access-token:${{ secrets.PAT_TOKEN }}@github.com/".insteadOf "https://github.com/"
-      - uses: julia-actions/setup-julia@v2
+      - uses: julia-actions/setup-julia@v3
         with:
           # RuntimeGeneratedFunctions 0.5 currently fails under Julia 1.12's
           # stricter world-age semantics; match the package's tested baseline.
           version: '1.10'
       # Restore the depot/compiled-artifact cache BEFORE any Julia runs so every
       # step below reuses cached precompiles instead of recompiling on a cold depot.
-      - uses: julia-actions/cache@v2
-      - name: Install pinned documentation dependencies
-        run: julia --project=docs docs/instantiate.jl
+      - uses: julia-actions/cache@v3
+      # docs/Manifest.toml is the committed lock (written by pin-deps.sh); install
+      # exactly what it records instead of resolving or developing anything.
+      - name: Install locked documentation dependencies
+        run: julia --project=docs -e 'using Pkg; Pkg.instantiate()'
       - name: Build and deploy
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

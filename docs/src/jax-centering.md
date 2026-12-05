@@ -14,8 +14,10 @@ own (`benchmark/jax_chart_sharing.jl`).
 
 `cells` has the grammar of
 [`adaptive_centering_problem`](rkppl.md#Adaptive-partial-centering). Each entry
-names a whole identity-transformed real latent and gives its `location` and
-`log_scale`. Each is a `Real` constant or the name of a scalar or latent-shaped
+names a whole latent and gives its `location` and `log_scale`. The latent's
+support transform must act on each coordinate alone: identity, positive or
+bounded. The chart acts on its packed coordinates, so the endpoints are on that
+scale: for `level .~ LogNormal.(mu, sd)` they are `mu` and `log(sd)`. Each is a `Real` constant or the name of a scalar or latent-shaped
 value in the graph; append a missing one with `merge(model, quote … end)`.
 `target` is the centering `t` the model authors for the latent: `0.0`, the
 default, for a non-centred latent, and `1.0` for a centred one. A `source`
@@ -94,7 +96,7 @@ A location or log-scale may read another selected latent, as in a hierarchy
 whose unit effects are centred about their group's effect. It then reads that
 latent's model value. These reads order the cells into levels, and a level is
 mapped after the levels it reads. Reads of a cell's own latent, cycles and
-non-identity transforms are refused. `markov_chains` marks cannot be combined
+transforms that mix coordinates (simplex, ordered, Cholesky factors) are refused. `markov_chains` marks cannot be combined
 with `cells` yet. A selected latent's packed coordinates are chart coordinates,
 so a model whose generated program would still read them directly, rather than
 through the latent's model value, is refused with an error naming the read.

@@ -628,8 +628,17 @@ end
     end
     kernel = prepare(U.logged; type_stability = :error)
     @test kernel(0.1, y) ≈ sum((y .- 0.2) .^ 2)
-    @test_logs min_level = Base.CoreLogging.Warn prepare_ad(
-        kernel, backend, 0.1, y; active = :a, type_stability = :error)
+    # An unavailable derivative report has its own warning in :error mode;
+    # the logging exemption must introduce no additional warnings.
+    if DERIVATIVE_REPORT
+        @test_logs min_level = Base.CoreLogging.Warn prepare_ad(
+            kernel, backend, 0.1, y; active = :a, type_stability = :error)
+    else
+        missing_report_warning = (:warn,
+            r"ReactiveKernels does not check the derivative native Enzyme compiles for this preparation")
+        @test_logs missing_report_warning min_level = Base.CoreLogging.Warn prepare_ad(
+            kernel, backend, 0.1, y; active = :a, type_stability = :error)
+    end
 
     # The audit still reports the helper's own run-time dispatch beside its
     # logging, and names none of the logging.

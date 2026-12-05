@@ -45,6 +45,20 @@ An authored plate with only scalar operands evaluates one cell, following
 Julia's zero-axis broadcast. Rebinding the same source to array operands
 supplies broadcast axes normally.
 
+Native lowering composes adjacent plates when their declarations or operations
+establish an array axis or a numerical cell result. Collected loop indices
+(`collect(a:b)`, `collect(axes(x, d))`, and `collect(eachindex(x))`) count as axes,
+as do gathers through declared vector indices. A zero-dimensional `eachindex`
+iterator is also treated as an axis here: if its cell returns a collection,
+composition passes that collection as the cell value to its consumer.
+
+Nonescaping `fill`, concatenation, and supported arithmetic broadcasts can stay
+unmaterialized through an embedded kernel's concrete array argument check. The
+check uses the type of the dense array the expression represents; a rejected
+argument is reported as that dense array. Selecting the intermediate as a query
+result still returns its authored array, and user-defined checks retain access
+to its storage.
+
 A literal power also retains Julia's lowering: `x .^ -1` and `(^).(x, -1)`
 use `Base.literal_pow`, so integer entries produce floating-point inverses.
 An exponent supplied at runtime, or a call through an alias such as
@@ -65,6 +79,24 @@ parts = prepare(calibration; want=(:scaled, :prediction))
 A scalar `want` returns one value. A tuple of requested names returns a tuple in
 that order. Supplying `prediction` means the square query needs neither `x`
 nor the calibration coefficients.
+
+Distinct requested `have` names keep one positional argument each, in the
+requested order, even when identical computations or an explicit alias make
+them names for one graph value. Their supplied values must be the same object,
+or have the same type and be `isequal`; conflicting values raise an
+`ArgumentError` naming the ports. This includes a supplied value beside a bound
+alias. Binding one requested name removes only that argument. Binding all the
+names checks their agreement before caching the result.
+
+For example, if `left = sin(x)` and `right = sin(x)`, a reader requested with
+`have=(:left, :right, :scale)` takes three arguments. Both aliases represent
+one value: they do not become independent variables. In `prepare_ad`, either
+alias selects its first requested representative; selecting both as active
+would select the same input twice. Position batching still names each
+requested argument separately. Equal array copies are accepted without
+modifying them; checking their agreement reads their elements.
+Binding either alias fixes the shared value, so derivatives through the
+remaining consistency arguments are zero.
 
 ## Plan
 

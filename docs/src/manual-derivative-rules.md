@@ -63,4 +63,27 @@ reverse adapters from the authored branches too. Host data preparation uses
 the primal cut. See
 [JAX runtime and derivatives](jax-runtime.md).
 
+`cpp_source` emits the primal and registers generated augmented-forward and
+reverse functions with static Enzyme. Scalar rules retain their joint cut's
+partials; general rules retain the residuals of their staged reverse cut.
+The augmented forward returns them to Enzyme as its tape. A rule whose
+reverse reads no residual has no tape. One that reads only `Float64` or
+`Float32` scalars returns them by value: a single scalar as itself, several
+as a struct with one field per scalar. Enzyme keeps a value tape without an
+allocation of the rule's own. Any other set of residuals, such as a vector or
+an integer among them, is copied into one heap block per call, which the
+reverse frees. The reverse accumulates into the active input shadows.
+A struct tape needs static libEnzyme `d446e665` (the native `dogfood` line) or
+later; earlier builds stop `opt` on it (Enzyme snag
+`static-c-custom-1a9b45fd`).
+Both C++ runtimes support a `Float64` or `Float32` scalar result, numerical
+scalar inputs and vectors of those floating-point types or `Int64`/`Int32`.
+All operations in the selected cuts must have a C++ translation. Vector
+results and rules without a reverse branch are refused. Forward AD uses
+ordinary differentiation of the primal; it has no generated registration yet.
+
+With an explicit LLVM `opt` pipeline, run `preserve-nvvm,enzyme` to consume
+the registrations. Without Enzyme, the emitted function runs its primal.
+See [C++ source](cpp.md) for compilation dependencies and the portable ABI.
+
 For adapter and stage APIs, see the [core reference](api.md). The [bound-regression example](bound-regression.md) illustrates the same graph-selection principle for primal outputs.

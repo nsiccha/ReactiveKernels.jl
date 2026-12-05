@@ -185,7 +185,7 @@ wrapper's registry and local-source additions and before any precompile.
   admits, or to `RK_ENZYME_REGISTERED_VERSION` exactly when that is set (to
   replay a historical receipt's pin).
 - `dogfood` develops Enzyme and its in-tree EnzymeCore from the exact local
-  commit.
+  commit and provisions that commit's native library before precompilation.
 
 Both apply their Enzyme through the same targeted resolve at
 `PRESERVE_DIRECT`: the environment's other direct dependencies keep their
@@ -233,6 +233,13 @@ function select_enzyme!(variant::Variant)
             Pkg.develop([Pkg.PackageSpec(path = dogfood.path),
                          Pkg.PackageSpec(path = dogfood.core_path)]; preserve)
         end
+        # Use the maintained Enzyme setup contract for the selected commit and
+        # this Julia's LLVM version; source selection alone does not select its
+        # native compiler library. The helper also supports historical commits
+        # that do not declare a dogfood native build.
+        lib = joinpath(homedir(), "github", "nsiccha", "Claude", "lib-resolve.sh")
+        step = read(Cmd(["bash", "-c", "source \"\$1\" && dogfood_libenzyme_program", "_", lib]), String)
+        include_string(Main, step, "dogfood_libenzyme")
     end
     _verify_enzyme(variant)
     selection["enzyme_version"] = _manifest_entry("Enzyme")["version"]

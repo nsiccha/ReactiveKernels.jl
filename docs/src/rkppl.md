@@ -1,10 +1,10 @@
 # Probabilistic graphs
 
-Use ReactiveKernelsPPL to declare a model, bind its data and prepare a log-density query. The nested package supplies probabilistic authoring and coordinate transforms on top of the core graph compiler.
+ReactiveKernelsPPL adds probabilistic models and coordinate transforms to the graph compiler.
 
 ## Declaration and binding
 
-A model is a Julia block of sampling statements and deterministic assignments. Inputs such as prior scales and observations are supplied when binding, so their values remain data.
+A model contains sampling statements and deterministic assignments. Bind prior scales and observations as data.
 
 ```@example ppl
 using ReactiveKernelsPPL
@@ -26,14 +26,32 @@ density = prepare_query(built, bound, :sampler)
 density(u)
 ```
 
-The left side of `|` binds inputs. The right side observes declared variables and retains their densities as likelihood terms. An observed response whose element type admits `missing` is bound with a presence mask, however many entries are missing, so one program serves every absence pattern and the likelihood skips the absent entries. Supplying a declared variable directly as a model-call keyword pins it instead: that declaration and its density are removed. Choose the operation that expresses the intended probability model.
-
-Packages can reuse graph assembly across independent fits and precompile workloads.
+Bind inputs with `model(; inputs...)` and observe variables with `| (; observations...)`, retaining their densities. Responses and other entry-by-entry `.~` observations admitting `missing` use a presence mask: one program handles every absence pattern and skips absent likelihood entries. A model-call keyword naming a declared variable instead pins it, removing its declaration and density.
 
 ```@example ppl
 builds = KernelBuildCache()
 reopened = build_kernel(bound; cache=builds)
 coordinate_names(reopened.layout)
+```
+
+See [stratified vector laws](stratified-laws.md) for per-group laws and non-centred overlays.
+
+## Editing density factors
+
+`merge` edits definitions and their factors independently, leaving the original
+unchanged. The quoted `@remove_factor` directive retains the definition.
+Scoped targets such as `f.total` and submodel variants are supported.
+
+```@example ppl
+field = @rkppl begin
+    x[1:n] .~ Normal.(0, scale)
+    total = sum(x)
+    total ~ Normal(0, sum_scale)
+end
+broader = merge(field, :(total ~ Normal(0, 2 * sum_scale)))
+changed_total = merge(field, :(total = 2 * sum(x)))
+without_sum_factor = merge(field, :(@remove_factor total))
+without_sum_factor(; n=3, scale=1.0, sum_scale=0.1)
 ```
 
 ## Coordinates
@@ -55,7 +73,7 @@ contributions = pointwise(u).y
 (; contributions, sum=sum(contributions), likelihood=likelihood(u))
 ```
 
-See [finite integer parameters](integer-parameters.md) for conditional queries,
+See [integer parameters](integer-parameters.md) for conditional queries,
 exact marginalization and joint posterior recovery.
 
 ## Observation parameters
@@ -120,7 +138,7 @@ code_expr(q)
 
 ## Inspection
 
-A model view combines the generated program with graph inspection. It is derived from the built model and its binding, so it describes the program used by the queries above.
+The model view shows the bound model's generated program and graph.
 
 ```@example ppl
 using Main.Tutorials
@@ -128,6 +146,12 @@ Tutorials.html(model_view(built; bound))
 ```
 
 `prepare_query` returns a raw prepared callable. Calls made from an already compiled Julia function may require a world-age barrier; `prepare_sampler` supplies the managed sampler boundary. See the [PPL reference](ppl-api.md) for derivative, predictive and conditional-latent queries.
+
+`ReactiveKernels.prepare(built.spec; have, want)` accepts public per-cell columns
+such as `Symbol("cells.idx")` and `Symbol("cells.z")` in `have`, cutting their
+producers. Supply one value per authored iteration, in iterator order; values
+may be ragged arrays. Other live parameters can retain the fitted unconstrained
+point and its fitted packing inputs.
 
 ## Integrating out a linear-Gaussian recurrence
 
@@ -350,9 +374,9 @@ block or a symbol naming a scalar or latent-shaped array in the model graph.
 For a zero-centered block, use
 `cells = (z = (location = 0.0, log_scale = :z_log_scale),)`;
 the zero needs no declaration in the model. Graph values and their derivatives
-may depend on unselected latent parameters. The adapter selects identity-transformed real
-coordinates, without changing their priors. For example, a real ICAR block
-keeps its ICAR density and any soft sum constraint.
+may depend on unselected latent parameters. The adapter selects identity, positive or bounded
+coordinates, without changing their priors. A real ICAR block, for example, keeps its density
+and soft sum constraint.
 
 Any latent or definition can be named. Append a missing one before binding,
 without editing the model's text:

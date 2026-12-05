@@ -54,6 +54,50 @@
 struct _MaterializeStep end
 @inline (::_MaterializeStep)(bc) = Base.Broadcast.materialize(bc)
 
+# A function or `Val` operand of a broadcast, held as Base's `broadcastable`
+# holds one (`Ref(^)`, `Ref(Val(2))`), but immutable. Base's `Ref` is a mutable
+# cell, and the step program passes the `Broadcasted` it builds to the step
+# that fills a buffer, so the cells escape: `x .^ 2`, lowered to
+# `broadcasted(literal_pow, ^, x, Val(2))`, allocated two 8 B cells on every
+# evaluation. A zero-dimensional array broadcasts exactly as `Ref` does (both
+# are `DefaultArrayStyle{0}`), so the result and its type are unchanged.
+struct _BroadcastConstant{T} <: AbstractArray{T,0}
+    value::T
+end
+Base.size(::_BroadcastConstant) = ()
+Base.IndexStyle(::Type{<:_BroadcastConstant}) = IndexLinear()
+@inline Base.getindex(c::_BroadcastConstant) = c.value
+@inline Base.getindex(c::_BroadcastConstant, ::Int) = c.value
+
+# Wrap each operand of a `broadcasted` call in `ex` (Base's, or
+# `_native_broadcasted`, which forwards to it) that names a function or a
+# literal `Val` in a `_BroadcastConstant`. Run once the step program is final:
+# the stable rewrites match `literal_pow(^, x, Val(k))` as the source spells
+# it, and the static types read before then are those of the source.
+function _nonalloc_broadcast_constants(ex)
+    ex isa Expr || return ex
+    ex.head in (:quote, :inert) && return ex
+    args = Any[_nonalloc_broadcast_constants(a) for a in ex.args]
+    if ex.head === :call && !isempty(args) && args[1] isa GlobalRef &&
+       isdefined(args[1].mod, args[1].name) &&
+       getglobal(args[1].mod, args[1].name) in (Base.Broadcast.broadcasted, _native_broadcasted)
+        for i in 3:length(args)
+            _nonalloc_constant_operand(args[i]) || continue
+            args[i] = Expr(:call, GlobalRef(@__MODULE__, :_BroadcastConstant), args[i])
+        end
+    end
+    Expr(ex.head, args...)
+end
+function _nonalloc_constant_operand(arg)
+    if arg isa GlobalRef
+        isdefined(arg.mod, arg.name) && isconst(arg.mod, arg.name) || return false
+        v = getglobal(arg.mod, arg.name)
+        return v isa Function && Base.issingletontype(typeof(v))
+    end
+    Meta.isexpr(arg, :call, 2) && arg.args[1] == GlobalRef(Base, :Val) &&
+        arg.args[2] isa Int
+end
+
 "Concatenate arrays; in-place layers may copy segments into a destination."
 struct _ConcatenateStep{F}
     f::F
@@ -129,6 +173,31 @@ end
 _AccumulateStep(f::F, dims::Int) where {F} = _AccumulateStep{F,dims}(f)
 @inline (op::_AccumulateStep{F,D})(A) where {F,D} = op.f(A; dims = D)
 
+"""
+The reduction `logsumexp(A; dims)` starts with (LogExpFunctions'
+`_logsumexp(A, dims)`): one pass over each lane that keeps its running maximum
+and the sum of the exponentials scaled by it, as an array of pairs. The
+callable is that reduction as the package writes it. Into a destination of
+its own, `_logsumexp_pass!` runs the same pass as `LogExpFunctions.logsumexp!`
+runs into scratch it allocates. The decomposition finishes the value with the
+package's broadcast, `first(r) + log1p(last(r))`.
+"""
+struct _LogSumExpPass{D}
+    dims::D
+end
+@inline function (op::_LogSumExpPass)(A::AbstractArray{T}) where {T<:Number}
+    FT = float(T)
+    reduce(LogExpFunctions._logsumexp_onepass_op, A; dims = op.dims,
+           init = (FT(-Inf), zero(FT)))
+end
+
+# `reduce(op, A; dims, init)` fills a fresh array with `init` and runs
+# `Base.mapreducedim!` into it, as `Base.reducedim!` does into `R`.
+function _logsumexp_pass!(R::Array{Tuple{FT,FT}}, A::AbstractArray) where {FT}
+    fill!(R, (FT(-Inf), zero(FT)))
+    Base.reducedim!(LogExpFunctions._logsumexp_onepass_op, R, A)
+end
+
 "Slice or gather (`x[idx...]`); in-place layers may copy into a destination."
 struct _GatherStep end
 @inline (::_GatherStep)(x, idx...) = x[idx...]
@@ -167,7 +236,11 @@ mutable struct _StepProgram
     # The extension's `cache_apply` callable; `_nonalloc_destination`
     # dispatches on it to ask which steps fill an owned destination.
     cache_apply::Any
+    # The steps the loop rule placed in a loop's body (`_nonalloc_loop!`),
+    # which refill their buffers on every iteration.
+    loop_steps::Set{Int}
 end
+_StepProgram(ops, caches, cache_apply) = _StepProgram(ops, caches, cache_apply, Set{Int}())
 
 # --- cache ownership --------------------------------------------------------
 # A cache slot holds its step's first result, and every later call offers that
@@ -192,7 +265,7 @@ end
 _nonalloc_fresh_step(op) = false
 _nonalloc_fresh_step(::Union{_MaterializeStep,_GatherStep,_MatMulStep,
                              _ConcatenateStep,_FillConstructorStep,
-                             _RowReduceStep,_AccumulateStep}) = true
+                             _RowReduceStep,_AccumulateStep,_LogSumExpPass}) = true
 
 # Whether a step with operation `op`, inferred result type `T` and argument
 # types `argtypes` keeps a cache slot. The extension adds the method for its
@@ -367,6 +440,13 @@ function _emit_step!(ctx::_FusedDecomposition, op, ::Type{T}, args...) where {T}
     tmp
 end
 
+# The static type of a constant the program names or holds: `Type{Float64}`
+# for the type `Float64`, as inference types the constant in the call itself.
+# Its `typeof`, `DataType`, describes every type: `floatmin(Float64)` and
+# `Float64.(x .>= y)` inferred `Any` that way, and their steps kept `Ref{Any}`
+# slots that the program read back untyped.
+_nonalloc_constant_type(value) = Core.Typeof(value)
+
 # Decompose one source node. Returns `(expr, statictype)` or `nothing` when
 # the node is outside the supported grammar (the caller then falls back to the
 # whole-recipe cache step). `allow_lazy_broadcast` keeps a dotted child lazy
@@ -377,16 +457,16 @@ function _decompose(ctx::_FusedDecomposition, node, allow_lazy_broadcast::Bool)
             return (ctx.argmap[node], get(ctx.argtypes, node, Any))
         resolved = _nonalloc_resolve_const(ctx.mod, node)
         resolved === nothing && return nothing
-        return (GlobalRef(ctx.mod, node), typeof(something(resolved)))
+        return (GlobalRef(ctx.mod, node), _nonalloc_constant_type(something(resolved)))
     end
     # A generated source's global by `GlobalRef` (`LinearAlgebra.I`): the
     # constant it names, as a bare name resolves above.
     if node isa GlobalRef
         resolved = _nonalloc_resolve_const(node.mod, node.name)
         resolved === nothing && return nothing
-        return (node, typeof(something(resolved)))
+        return (node, _nonalloc_constant_type(something(resolved)))
     end
-    node isa Expr || return (node, typeof(node))
+    node isa Expr || return (node, _nonalloc_constant_type(node))
     if node.head === :vcat && !any(a -> Meta.isexpr(a, :row) || Meta.isexpr(a, :...), node.args)
         return _decompose_call(ctx, GlobalRef(@__MODULE__, :_native_vcat), node.args)
     end
@@ -572,7 +652,7 @@ function _decompose_call_resolved(ctx::_FusedDecomposition, callee, f, fref,
             init = _decompose(ctx, only(kwargs).args[2], false)
             init === nothing && return nothing
             kwtype = NamedTuple{(:init,),Tuple{init[2]}}
-            T = _static_type(Core.kwcall, kwtype, typeof(f), types...)
+            T = _static_type(Core.kwcall, kwtype, _nonalloc_constant_type(f), types...)
             isconcretetype(T) && isbitstype(T) || return nothing
             return (Expr(:call, fref,
                 Expr(:parameters, Expr(:kw, :init, init[1])), args...), T)
@@ -607,6 +687,29 @@ function _decompose_call_resolved(ctx::_FusedDecomposition, callee, f, fref,
         T = _static_dims_type(f, axis, only(types))
         T isa DataType && isconcretetype(T) && T <: Array || return nothing
         return (_emit_step!(ctx, _AccumulateStep(f, axis), T, args...), T)
+    end
+    if kwargs !== nothing && f === LogExpFunctions.logsumexp && length(positional) == 1 &&
+       isdefined(LogExpFunctions, :_logsumexp_onepass_op)
+        # LogExpFunctions' own two stages, each into a buffer of its own: the
+        # one-pass reduction to pairs, then `first(r) + log1p(last(r))`.
+        dimsval = _nonalloc_dims_const(only(kwargs))
+        dimsval === nothing && return nothing
+        decomposed = _decompose_arguments(ctx, positional, false)
+        decomposed === nothing && return nothing
+        args, types = decomposed
+        A = only(types)
+        A isa DataType && isconcretetype(A) && A <: Array{<:Base.IEEEFloat} ||
+            return nothing
+        pass = _LogSumExpPass(something(dimsval))
+        R = _static_type(pass, A)
+        T = _static_dims_type(f, pass.dims, A)
+        all(S -> S isa DataType && isconcretetype(S) && S <: Array, (R, T)) ||
+            return nothing
+        pairs = _emit_step!(ctx, pass, R, args...)
+        lanes(g, xs...) = Expr(:call, GlobalRef(Base.Broadcast, :broadcasted),
+                               GlobalRef(Base, g), xs...)
+        finish = lanes(:+, lanes(:first, pairs), lanes(:log1p, lanes(:last, pairs)))
+        return (_emit_step!(ctx, _MaterializeStep(), T, finish), T)
     end
     if kwargs !== nothing
         (f === Base.sum || f === Base.prod ||
@@ -830,7 +933,9 @@ function _traced_update_expr(ex, mod, bindings, target,
         resolved = _update_callee(mod, first(ex.args), bindings)
         resolved === nothing && return nothing
         f, ref = resolved
-        f in _TRACED_UPDATE_CALLS || return nothing
+        # logcosh is scalar math too: retaining its stable library call must
+        # not prevent a traced update from reusing its owned destination.
+        f in _TRACED_UPDATE_CALLS || f === LogExpFunctions.logcosh || return nothing
         args = map(lower, ex.args[2:end])
         any(isnothing, args) && return nothing
         if _kernel_literal_power(first(ex.args), ex.args[2:end])
@@ -1135,6 +1240,7 @@ end
 function _decompose_broadcast(ctx::_FusedDecomposition, f, fref::GlobalRef,
                               rawargs, allow_lazy_broadcast::Bool;
                               literal_power::Bool = false)
+    exponent_type = literal_power ? typeof(Val(rawargs[2])) : nothing
     if literal_power
         rawargs = Any[fref, rawargs[1],
             Expr(:call, GlobalRef(Base, :Val), rawargs[2])]
@@ -1149,6 +1255,10 @@ function _decompose_broadcast(ctx::_FusedDecomposition, f, fref::GlobalRef,
         push!(args, d[1])
         push!(types, d[2])
     end
+    # The source supplies an Int literal here. Inferring Val from Int alone
+    # forgets that literal, widening the broadcast's result and its cache slot.
+    # Keep the emitted Val call, but retain its exact type for preparation.
+    literal_power && (types[3] = exponent_type)
     # A softplus broadcast that is materialized by itself, over arrays or
     # vector-safe arithmetic of arrays, is a vector loop: it applies the
     # vector softplus (shared_softplus.jl). Fused into a larger broadcast it
@@ -1160,7 +1270,7 @@ function _decompose_broadcast(ctx::_FusedDecomposition, f, fref::GlobalRef,
     end
     bc = Expr(:call, GlobalRef(Base.Broadcast, :broadcasted),
               fref, args...)
-    BT = _static_type(Base.Broadcast.broadcasted, typeof(f), types...)
+    BT = _static_type(Base.Broadcast.broadcasted, _nonalloc_constant_type(f), types...)
     allow_lazy_broadcast && return (bc, BT)
     T = _static_type(Base.Broadcast.materialize, BT)
     isconcretetype(T) && isbitstype(T) &&
@@ -1546,15 +1656,350 @@ end
 # `lhs = (__callables__[i])(callargs...)` takes the step rule; everything else
 # (a constant's read, the inlined plates, scans and cells, lane-filling
 # sources, control flow) is kept.
+#
+# `types` follows the program statement by statement. A value of the plan
+# (`value_names`) keeps its planned type wherever the program assigns it. Any
+# other local, such as a scan's carry, its sequence element or a value of its
+# step body, is typed by the statement that assigns it: by that statement's
+# decomposition, or, for a statement kept as it is, by the static type of its
+# right-hand side (`_nonalloc_kept_type`). The steps of a scan's peeled first
+# step read such locals; untyped, each kept a `Ref{Any}` slot. A statement
+# that assigns such a local again (the carry's update, a loop) first drops its
+# type, since the new value's type may differ. A destructured tuple of values,
+# such as a scan step's `(carry, output) = (next, total)`, types each name by
+# its own value. A loop takes the loop rule (`_nonalloc_loop!`).
 function _nonalloc_statement!(prog::_StepProgram, recipes::Vector{Recipe},
-                              types::Dict{Symbol,Any}, stmt)
+                              types::Dict{Symbol,Any}, stmt, value_names::Set{Symbol})
+    Meta.isexpr(stmt, :for, 2) &&
+        return _nonalloc_loop!(prog, recipes, types, stmt, value_names)
+    _nonalloc_forget_locals!(types, value_names, stmt)
+    out = _nonalloc_statement_steps!(prog, recipes, types, stmt, value_names)
+    if length(out) == 1 && out[1] === stmt && Meta.isexpr(stmt, :(=), 2)
+        lhs, rhs = stmt.args
+        if lhs isa Symbol
+            lhs in value_names ||
+                _nonalloc_type_kept!(types, lhs, _nonalloc_kept_type(prog, recipes, types, rhs))
+        elseif Meta.isexpr(lhs, :tuple) && Meta.isexpr(rhs, :tuple, length(lhs.args))
+            # Every right-hand value is evaluated before any name is assigned.
+            kept = Any[_nonalloc_kept_type(prog, recipes, types, value) for value in rhs.args]
+            for (name, T) in zip(lhs.args, kept)
+                name isa Symbol && !(name in value_names) && _nonalloc_type_kept!(types, name, T)
+            end
+        end
+    end
+    out
+end
+_nonalloc_type_kept!(types::Dict{Symbol,Any}, name::Symbol, T) =
+    T isa Type && T !== Any && (types[name] = T)
+
+# The static type of the value a kept statement assigns: an inlined recipe's
+# result over its arguments' types, as the step rule types a recipe call
+# (`_nonalloc_step!`), or else the expression's own (`_nonalloc_expr_type`).
+function _nonalloc_kept_type(prog::_StepProgram, recipes::Vector{Recipe},
+                             types::Dict{Symbol,Any}, rhs)
+    inlined = _inline_statement_call(rhs)
+    inlined === nothing && return _nonalloc_expr_type(types, rhs)
+    i, args = inlined
+    1 <= i <= length(recipes) && length(args) == length(recipes[i].inputs) ||
+        return Any
+    _static_type(prog.ops[i], _nonalloc_argument_types(types, args)...)
+end
+
+# Drop the type of every local that `ex` assigns, other than the plan's values.
+function _nonalloc_forget_locals!(types::Dict{Symbol,Any}, value_names::Set{Symbol}, ex)
+    for name in _assigned_names!(Set{Symbol}(), ex, _REBINDING_HEADS)
+        name in value_names || delete!(types, name)
+    end
+    types
+end
+
+# --- loops ------------------------------------------------------------------
+# A loop's body runs once per iteration, so a step inside it fills its buffer
+# again on every iteration: a scan's steps allocate nothing after its first
+# call. That is sound only where no value still in use lives in the buffer
+# being refilled. The body's statements take the step rule as any other
+# statement does, and then every step it created is checked against what its
+# value reaches, by the storage each local may share (`_nonalloc_loop_origins!`):
+#
+# - a value that reaches a store (`out[i] = x`) or a statement the rule does
+#   not know may be retained past the iteration, so its step allocates afresh
+#   on every iteration, as before;
+# - a value the body carries into its next iteration (a scan's carry) is read
+#   there, after the iteration's steps may have refilled its buffer, so its
+#   step alternates between two buffers: an iteration writes the one the
+#   previous iteration did not. That holds while the carry lives for one
+#   iteration; a carry that can hold its own previous value (a tuple carry
+#   that shifts, a branch that keeps it) allocates instead;
+# - any other value lives within its iteration, and its step keeps one buffer.
+#
+# A loop that the rule does not cover stays whole, as it was: one with a loop,
+# a jump or a plate inside, one whose body changes a carried value's type
+# (its steps are then undone), and one with a step whose slot is not a plain
+# value slot.
+function _nonalloc_loop!(prog::_StepProgram, recipes::Vector{Recipe},
+                         types::Dict{Symbol,Any}, stmt::Expr, value_names::Set{Symbol})
+    entry = copy(types)
+    _nonalloc_forget_locals!(types, value_names, stmt)
+    kept = Any[stmt]
+    spec, body = stmt.args
+    Meta.isexpr(spec, :(=), 2) && spec.args[1] isa Symbol &&
+        Meta.isexpr(body, :block) && _nonalloc_loop_supported(body) || return kept
+    assigned = _assigned_names!(Set{Symbol}(), body, _REBINDING_HEADS)
+    isdisjoint(assigned, value_names) && !(spec.args[1] in value_names) || return kept
+    iterated = _nonalloc_expr_type(entry, spec.args[2])
+    iterated isa Type && iterated !== Any || return kept
+    # Every iteration's element has this type, not just the first one's.
+    element = iterated isa DataType ? eltype(iterated) : Any
+    element isa Type && isconcretetype(element) || return kept
+    carried = _nonalloc_exposed!(Set{Symbol}(), Set{Symbol}(), assigned, body)
+    localtypes = copy(types)
+    localtypes[spec.args[1]] = element
+    for name in carried
+        T = get(entry, name, Any)
+        T isa Type && isconcretetype(T) || return kept
+        localtypes[name] = T
+    end
+    ops0, caches0 = copy(prog.ops), copy(prog.caches)
+    undo() = (copy!(prog.ops, ops0); copy!(prog.caches, caches0); kept)
+    statements = Any[]
+    for st in body.args
+        append!(statements, _nonalloc_statement!(prog, recipes, localtypes, st, value_names))
+    end
+    # The body must leave every carried value the type it entered with.
+    for name in carried
+        T = get(localtypes, name, Any)
+        T isa Type && T <: entry[name] || return undo()
+    end
+    new_body = Expr(:block, statements...)
+    # One slot per call site: a step of a table entry that existed before the
+    # loop (a recipe's own call) may share that entry with a site outside the
+    # loop, such as the scan's peeled first step. The loop's site takes an
+    # entry of its own, and the shared one is restored.
+    sites = Dict{Int,Int}()
+    _nonalloc_map_steps!(new_body, length(prog.ops)) do j, call
+        j <= length(ops0) || return call
+        k = get!(sites, j) do
+            _step!(prog, prog.ops[j], prog.caches[j])
+        end
+        _step_call(k, call.args[4:end]...)
+    end
+    for j in keys(sites)
+        prog.ops[j], prog.caches[j] = ops0[j], caches0[j]
+    end
+    steps = Set{Int}()
+    _nonalloc_map_steps!((j, call) -> (push!(steps, j); call), new_body, length(prog.ops))
+    all(j -> _nonalloc_value_slot(prog.caches[j]), steps) || return undo()
+    # Where each step's value reaches.
+    origins = Dict{Symbol,Set{Any}}(name => Set{Any}([:carried]) for name in carried)
+    escaped = Set{Any}()
+    _nonalloc_loop_origins!(origins, escaped, localtypes, length(prog.ops), new_body)
+    carried_steps = Set{Int}()
+    recurrent = false
+    for name in carried
+        reached = get(origins, name, Set{Any}([:carried]))
+        recurrent |= :carried in reached
+        for j in reached
+            j isa Int && push!(carried_steps, j)
+        end
+    end
+    fresh = Set{Int}(j for j in escaped if j isa Int)
+    recurrent && union!(fresh, carried_steps)
+    alternating = setdiff(carried_steps, fresh)
+    parity = gensym(:loop_parity)
+    _nonalloc_map_steps!(new_body, length(prog.ops)) do j, call
+        args = call.args[4:end]
+        if j in fresh
+            prog.caches[j] = nothing
+            return _plain_call(j, args...)
+        end
+        j in alternating || return call
+        k = _step!(prog, prog.ops[j], typeof(prog.caches[j])(nothing))
+        Expr(:if, parity, call, _step_call(k, map(a -> a isa Expr ? copy(a) : a, args)...))
+    end
+    # A local the loop assigns leaves it with the type of its last assignment,
+    # or of its value before the loop, which it keeps when the loop runs no
+    # iteration.
+    for name in assigned
+        T = get(localtypes, name, Any)
+        T isa Type && T !== Any || continue
+        types[name] = haskey(entry, name) ? typejoin(entry[name], T) : T
+    end
+    _nonalloc_map_steps!((j, call) -> (push!(prog.loop_steps, j); call), new_body,
+                         length(prog.ops))
+    isempty(alternating) && return Any[Expr(:for, spec, new_body)]
+    pushfirst!(new_body.args, Expr(:(=), parity, Expr(:call, GlobalRef(Base, :!), parity)))
+    Any[Expr(:(=), parity, false), Expr(:for, spec, new_body)]
+end
+
+# Whether the loop rule covers a body: straight-line statements and branches,
+# without a nested loop, a jump out of the iteration, a nested function or a
+# plate's marked block (whose cell loop keeps its own storage).
+function _nonalloc_loop_supported(ex)
+    ex isa Expr || return true
+    ex.head in (:for, :while, :break, :continue, :return, :goto, :symbolicgoto,
+                :symboliclabel, :try, :function, :->, :global, :const, :macrocall) &&
+        return false
+    _is_plate_block(ex) && return false
+    all(_nonalloc_loop_supported, ex.args)
+end
+
+# A slot that holds one value of its step and nothing else, which a second
+# slot of the same type can stand in for.
+_nonalloc_value_slot(slot) = false
+_nonalloc_value_slot(slot::Base.RefValue{Union{Nothing,T}}) where {T} = slot[] === nothing
+
+# Rewrite every step call `__cache_apply__(__caches__[j], __callables__[j], …)`
+# in `ex`, innermost first, by `f(j, call)`.
+function _nonalloc_map_steps!(f, ex::Expr, ops_length::Int)
+    for (i, arg) in pairs(ex.args)
+        arg isa Expr || continue
+        _nonalloc_map_steps!(f, arg, ops_length)
+        j = _nonalloc_step_index(arg, ops_length)
+        j === nothing || (ex.args[i] = f(j, arg))
+    end
+    ex
+end
+
+# The locals of `assigned` that `ex` reads before it assigns them, in
+# evaluation order: those a loop body carries from one iteration into the next.
+# A name assigned in only one arm of a branch is not assigned after it.
+function _nonalloc_exposed!(exposed::Set{Symbol}, defined::Set{Symbol},
+                            assigned::Set{Symbol}, ex)
+    if ex isa Symbol
+        ex in assigned && !(ex in defined) && push!(exposed, ex)
+    elseif ex isa Expr
+        if ex.head === :(=) && length(ex.args) == 2
+            lhs, rhs = ex.args
+            _nonalloc_exposed!(exposed, defined, assigned, rhs)
+            if Meta.isexpr(lhs, :ref)
+                foreach(a -> _nonalloc_exposed!(exposed, defined, assigned, a), lhs.args)
+            else
+                _lhs_names!(defined, lhs)
+            end
+        elseif ex.head === :tuple
+            # A named tuple's field name is a label, not an assignment.
+            for a in ex.args
+                _nonalloc_exposed!(exposed, defined, assigned,
+                                   Meta.isexpr(a, :(=), 2) ? a.args[2] : a)
+            end
+        elseif ex.head === :if
+            _nonalloc_exposed!(exposed, defined, assigned, ex.args[1])
+            arms = Set{Symbol}[]
+            for arm in ex.args[2:end]
+                inner = copy(defined)
+                _nonalloc_exposed!(exposed, inner, assigned, arm)
+                push!(arms, inner)
+            end
+            length(arms) == 2 && union!(defined, intersect(arms...))
+        elseif !(ex.head in (:inbounds, :meta, :line, :boundscheck))
+            foreach(a -> _nonalloc_exposed!(exposed, defined, assigned, a), ex.args)
+        end
+    end
+    exposed
+end
+
+# The storage a loop body's locals may share, statement by statement:
+# `origins[name]` holds the steps whose buffers the value of `name` may be, or
+# share memory with, and `:carried` for the value a carried local entered the
+# iteration with. A value of a step is its own buffer; any other value may
+# share the storage of everything its expression reads, unless its type is a
+# bits type. `escaped` collects what a store or an unknown statement may keep.
+function _nonalloc_loop_origins!(origins::Dict{Symbol,Set{Any}}, escaped::Set{Any},
+                                 types::Dict{Symbol,Any}, ops_length::Int, ex)
+    ex isa Expr || return origins
+    if ex.head === :block
+        foreach(st -> _nonalloc_loop_origins!(origins, escaped, types, ops_length, st), ex.args)
+    elseif ex.head === :local && length(ex.args) == 1 && Meta.isexpr(ex.args[1], :(=), 2)
+        _nonalloc_loop_origins!(origins, escaped, types, ops_length, ex.args[1])
+    elseif ex.head === :(=) && length(ex.args) == 2
+        lhs, rhs = ex.args
+        # A store anywhere inside the value, as in a block, keeps what it
+        # stores, and so may a mutating call (`push!(v, x)`).
+        _nonalloc_has_store(rhs) && union!(escaped, _nonalloc_reached(origins, ops_length, rhs))
+        if lhs isa Symbol
+            origins[lhs] = _nonalloc_bits_local(types, lhs) ? Set{Any}() :
+                _nonalloc_reached(origins, ops_length, rhs)
+        elseif Meta.isexpr(lhs, :tuple) && Meta.isexpr(rhs, :tuple, length(lhs.args))
+            values = [_nonalloc_reached(origins, ops_length, v) for v in rhs.args]
+            for (name, reached) in zip(lhs.args, values)
+                name isa Symbol || (union!(escaped, reached); continue)
+                origins[name] = _nonalloc_bits_local(types, name) ? Set{Any}() : reached
+            end
+        elseif Meta.isexpr(lhs, :tuple)
+            reached = _nonalloc_reached(origins, ops_length, rhs)
+            for name in lhs.args
+                name isa Symbol ? (origins[name] = copy(reached)) : union!(escaped, reached)
+            end
+        else
+            # `x[i] = v` and anything else that writes into a value.
+            union!(escaped, _nonalloc_reached(origins, ops_length, ex))
+        end
+    elseif ex.head === :if
+        arms = Dict{Symbol,Set{Any}}[]
+        for arm in ex.args[2:end]
+            inner = Dict(k => copy(v) for (k, v) in origins)
+            _nonalloc_loop_origins!(inner, escaped, types, ops_length, arm)
+            push!(arms, inner)
+        end
+        length(arms) == 1 && push!(arms, origins)
+        for name in union(keys(arms[1]), keys(arms[2]))
+            origins[name] = union(get(arms[1], name, Set{Any}([:carried])),
+                                  get(arms[2], name, Set{Any}([:carried])))
+        end
+    elseif !(ex.head in (:inbounds, :meta, :line, :boundscheck))
+        union!(escaped, _nonalloc_reached(origins, ops_length, ex))
+    end
+    origins
+end
+
+# The storage the value of `ex` may share: its own buffer for a step's call,
+# everything its operands may share for any other expression.
+function _nonalloc_reached(origins::Dict{Symbol,Set{Any}}, ops_length::Int, ex)
+    reached = Set{Any}()
+    _nonalloc_reached!(reached, origins, ops_length, ex)
+    reached
+end
+function _nonalloc_reached!(reached::Set{Any}, origins, ops_length::Int, ex)
+    if ex isa Symbol
+        union!(reached, get(origins, ex, ()))
+    elseif ex isa Expr
+        j = _nonalloc_step_index(ex, ops_length)
+        if j !== nothing
+            push!(reached, j)
+        else
+            foreach(a -> _nonalloc_reached!(reached, origins, ops_length, a), ex.args)
+        end
+    end
+    reached
+end
+
+function _nonalloc_has_store(ex)
+    ex isa Expr || return false
+    ex.head === :(=) && length(ex.args) == 2 && Meta.isexpr(ex.args[1], :ref) &&
+        return true
+    ex.head in (:.=, :+=, :-=, :*=, :/=) && return true
+    if ex.head === :call && _nonalloc_step_index(ex, typemax(Int)) === nothing
+        f = first(ex.args)
+        name = f isa Symbol ? f : f isa GlobalRef ? f.name : nothing
+        name === nothing || endswith(String(name), "!") && return true
+    end
+    any(_nonalloc_has_store, ex.args)
+end
+
+function _nonalloc_bits_local(types::Dict{Symbol,Any}, name::Symbol)
+    T = get(types, name, Any)
+    T isa Type && isconcretetype(T) && isbitstype(T)
+end
+
+function _nonalloc_statement_steps!(prog::_StepProgram, recipes::Vector{Recipe},
+                                    types::Dict{Symbol,Any}, stmt, value_names::Set{Symbol})
     if _is_plate_block(stmt)
         # The marked block includes work shared by the entire plate. Give its
         # straight-line statements the usual destinations inside the existing
         # nonempty guard. The cell loop keeps its own storage protocol.
         body = Expr(:block, first(stmt.args))
         for statement in stmt.args[2:end]
-            append!(body.args, _nonalloc_statement!(prog, recipes, types, statement))
+            append!(body.args, _nonalloc_statement!(prog, recipes, types, statement, value_names))
         end
         return Any[body]
     end
@@ -1566,7 +2011,7 @@ function _nonalloc_statement!(prog::_StepProgram, recipes::Vector{Recipe},
             statements = Meta.isexpr(arm, :block) ? arm.args : Any[arm]
             body = Any[]
             for statement in statements
-                append!(body, _nonalloc_statement!(prog, recipes, localtypes, statement))
+                append!(body, _nonalloc_statement!(prog, recipes, localtypes, statement, value_names))
             end
             push!(arms, Expr(:block, body...))
             push!(armtypes, localtypes)
@@ -1666,14 +2111,30 @@ function _nonalloc_cell_broadcast!(prog::_StepProgram, types::Dict{Symbol,Any},
     stmts
 end
 
+# The expression an `@inbounds` read (`_inbounds_value`) evaluates, such as a
+# scan step's read of its sequence element: `nothing` for any other expression.
+function _inbounds_read(ex::Expr)
+    ex.head === :block || return nothing
+    args = filter(a -> !(a isa LineNumberNode), ex.args)
+    length(args) == 4 && Meta.isexpr(args[1], :inbounds) &&
+        Meta.isexpr(args[3], :inbounds) && Meta.isexpr(args[2], :local, 1) &&
+        Meta.isexpr(args[2].args[1], :(=), 2) &&
+        args[2].args[1].args[1] === args[4] || return nothing
+    args[2].args[1].args[2]
+end
+
 # The static type of a program expression over names of known value types:
 # `Any` when a name, a callee or a call's result is unknown.
 function _nonalloc_expr_type(types::Dict{Symbol,Any}, ex)
     ex isa Symbol && return get(types, ex, Any)
     ex isa GlobalRef && return isdefined(ex.mod, ex.name) && isconst(ex.mod, ex.name) ?
-        typeof(getglobal(ex.mod, ex.name)) : Any
-    ex isa QuoteNode && return typeof(ex.value)
-    ex isa Expr || return typeof(ex)
+        _nonalloc_constant_type(getglobal(ex.mod, ex.name)) : Any
+    ex isa QuoteNode && return _nonalloc_constant_type(ex.value)
+    ex isa Expr || return _nonalloc_constant_type(ex)
+    read = _inbounds_read(ex)
+    read === nothing || return _nonalloc_expr_type(types, read)
+    ex.head === :ref && return _static_type(getindex,
+        (_nonalloc_expr_type(types, a) for a in ex.args)...)
     ex.head === :call && ex.args[1] isa GlobalRef || return Any
     f = ex.args[1]
     isdefined(f.mod, f.name) && isconst(f.mod, f.name) || return Any
@@ -1963,7 +2424,7 @@ end
 function _nonalloc_static_type(x, types, definitions, constants, ops,
                                seen = Set{Symbol}())
     x isa Union{Number,Nothing,Colon} && return typeof(x)
-    x isa QuoteNode && return typeof(x.value)
+    x isa QuoteNode && return _nonalloc_constant_type(x.value)
     Meta.isexpr(x, :tuple) && return _nonalloc_static_type(
         Expr(:call, GlobalRef(Core, :tuple), x.args...), types, definitions, constants, ops, seen)
     if x isa Symbol
@@ -1974,7 +2435,7 @@ function _nonalloc_static_type(x, types, definitions, constants, ops,
                                      push!(seen, x))
     end
     slot = _constant_slot(x)
-    slot === nothing || return typeof(constants[slot])
+    slot === nothing || return _nonalloc_constant_type(constants[slot])
     x isa Expr && x.head === :call || return nothing
     f = _nonalloc_callee(first(x.args), ops)
     f === nothing && return nothing
@@ -2070,9 +2531,20 @@ function _nonalloc_header_call!(prog, call, owners, types, definitions, constant
 end
 
 # Only straight-line storage is shared between calls. A loop iteration may
-# retain its own array results. Its body and nested lexical scopes stay intact.
+# retain its own array results, and its body and nested lexical scopes stay
+# intact, except in the body of a loop the loop rule rewrote, whose steps
+# refill their buffers on every iteration (`_nonalloc_loop!`): there a header
+# over a step's buffer is shared between iterations too. Its value lives as
+# long as the buffer it reads, which the rule has already checked. A branch
+# reaches such a loop through its arms.
 function _nonalloc_headers!(prog, body, owners, types, definitions, constants)
     function rewrite(x)
+        if Meta.isexpr(x, :if)
+            # The loop rule's choice between a carried step's two buffers.
+            arms = map(rewrite, x.args[2:end])
+            all(splat(===), zip(arms, x.args[2:end])) && return x
+            return Expr(:if, x.args[1], arms...)
+        end
         Meta.isexpr(x, :call) || return x
         replacement = x
         for i in 2:length(x.args)
@@ -2084,6 +2556,17 @@ function _nonalloc_headers!(prog, body, owners, types, definitions, constants)
         _nonalloc_header_call!(prog, replacement, owners, types, definitions, constants)
     end
     for (i, st) in pairs(body.args)
+        if Meta.isexpr(st, :if) && !_has_plate_block(st)
+            for arm in st.args[2:end]
+                Meta.isexpr(arm, :block) &&
+                    _nonalloc_headers!(prog, arm, copy(owners), types, definitions, constants)
+            end
+            continue
+        elseif Meta.isexpr(st, :for, 2) && Meta.isexpr(st.args[2], :block) &&
+                _nonalloc_step_loop(prog, st.args[2])
+            _nonalloc_headers!(prog, st.args[2], copy(owners), types, definitions, constants)
+            continue
+        end
         Meta.isexpr(st, :(=), 2) && st.args[1] isa Symbol || continue
         name, rhs = st.args
         updated = rewrite(rhs)
@@ -2095,6 +2578,14 @@ function _nonalloc_headers!(prog, body, owners, types, definitions, constants)
             owners[name] = owners[rhs]
         end
     end
+end
+
+# Whether a loop's body holds a step the loop rule placed there.
+function _nonalloc_step_loop(prog, body)
+    found = false
+    _nonalloc_map_steps!((j, call) -> (found |= j in prog.loop_steps; call), body,
+                         length(prog.ops))
+    found
 end
 
 """
@@ -2155,8 +2646,11 @@ function _nonallocating_program(p::Plan; have_types = nothing,
     # The statement walker is shared across graph sizes; the executable tables
     # below still retain their exact tuple types.
     recipe_list = collect(Recipe, recipes)
+    # The plan's values keep their planned types; the walker types every other
+    # local by the statement that assigns it (`_nonalloc_statement!`).
+    value_names = Set{Symbol}(keys(types))
     for stmt in ast.args[2].args
-        append!(body.args, _nonalloc_statement!(prog, recipe_list, types, stmt))
+        append!(body.args, _nonalloc_statement!(prog, recipe_list, types, stmt, value_names))
     end
     # The same stable forms as `prepare` (`stable_rewrites.jl`). After the step
     # rule, whose decomposition spells out the fused sources `prepare` inlines:
@@ -2206,6 +2700,7 @@ function _nonallocating_program(p::Plan; have_types = nothing,
         push!(lanes, Expr(:(=), lane, Expr(:ref, _CACHES_ARG, j)))
     end
     prepend!(body.args, lanes)
+    body = _nonalloc_broadcast_constants(body)
     ports = ast.args[1].args[3:2 + length(lowered.have)]
     (_extract_plate_programs(Expr(:function,
         Expr(:tuple, _CONSTANTS_ARG, _CALLABLES_ARG, _CACHES_ARG,

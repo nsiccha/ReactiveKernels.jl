@@ -1,0 +1,103 @@
+Ordinary static Enzyme through the ODE solve that cpp_source emits
+
+ode_reverse.jl emits, in both runtimes, three kernels that call
+rk_ode_rk45_tol on a transit chain as long as its state (fresh storage in
+every evaluation of the right-hand side, a loop over a runtime length, a
+vector parameter). Native Julia runs the same kernel from the same file:
+- ode_reverse: tolerances and step limit written in the kernel, one output;
+- ode_reverse_outputs: output times, tolerances and step limit are inputs and
+  the whole solution is returned;
+- ode_reverse_rows: one solve per observation inside a data-length loop.
+ode_reverse.cpp differentiates the emitted kernels with respect to the rates
+through one ordinary __enzyme_autodiff call each, default options, no
+handwritten rule and no source rewriting. It compares every gradient with
+central differences of the same compiled solve, the two-state chain also with
+its closed form, and checks that the inputs are unchanged. Failure exits
+nonzero.
+
+Generate from a consumer environment resolving this checkout, then build
+(BOOST is a directory holding boost/numeric/odeint.hpp):
+  julia --project=/path/to/env benchmark/cpp_export/ode_reverse.jl /scratch/repro
+  cp benchmark/cpp_export/ode_reverse.cpp /scratch/repro/
+  cd /scratch/repro
+  clang++-21 -std=c++17 -O2 -fno-exceptions -fno-vectorize -fno-slp-vectorize \
+    -fno-unroll-loops -fno-builtin-fmax -fno-builtin-fmin -isystem BOOST \
+    '-DGENERATED="ode-reverse-portable.cpp"' -DPORTABLE \
+    -S -emit-llvm ode_reverse.cpp -o primal.ll
+  opt-21 -load-pass-plugin=/path/to/LLVMEnzyme-21.so -passes=enzyme \
+    -S primal.ll -o enzyme.ll
+  opt-21 '-passes=default<O2>' -S enzyme.ll -o optimized.ll
+  clang++-21 -O2 optimized.ll -lm -o ode-reverse
+  for which in fixed runtime rows shadow; do ./ode-reverse $which; done
+Native Julia's gradients, in an environment that also resolves
+OrdinaryDiffEqLowOrderRK, SciMLBase, SciMLSensitivity and Enzyme:
+  julia --project=/path/to/env benchmark/cpp_export/ode_reverse_native.jl
+For the default runtime drop -fno-exceptions and -DPORTABLE and name
+ode-reverse-exceptions.cpp. Run heavy commands through the site's
+compute-token wrapper where required.
+
+Results on 2026-12-02, x86_64 Linux, Clang/opt 21.1.8, Boost 1.90 headers,
+static Enzyme 71799732, 1150858c and 640ddd66 (the native dogfood tip that
+day; the same lines from all three):
+
+Portable runtime: the pass succeeds and all 27 lines pass.
+- fixed: 6 gradients of the two-state chain at T = 0.5, 5 and 9 within 1e-6
+  of the closed form and of central differences, and 5 of a five-state chain;
+- runtime: states 1, 2 and 5 at tolerances 1e-6, 1e-8 and 1e-10, worst
+  relative difference from central differences 6.3e-11;
+- rows: 0, 1, 3 and 40 solves in the loop, worst difference 2.9e-10;
+- shadow: the status-returning kernel differentiated with a shadow of its
+  result gives exactly the gradient of the scalar entry point.
+Native Julia's Enzyme gradient of the eleven `fixed` values
+(ode_reverse_native.jl: the same ode_reverse kernel prepared natively, with
+OrdinaryDiffEq's DP5() and the bridge's forward sensitivities) differs from
+the emitted code's by 4.6e-7 relative at worst (the two-state chain's first
+rate at T = 9) and by 2.2e-8 or less in nine of them. Each differentiates
+its own step sequence at tolerance 1e-8; the closed form of the two-state
+chain lies within 5.3e-7 of the emitted code's six values and within 6.9e-8
+of native's. One right-hand side serves both because its storage has the
+type of a product of its inputs; native evaluates it on dual numbers.
+
+Exported with export.py and the patched llvm-cbe (all eight patches,
+including the whole-vector select fix of llvm-cbe-compat.patch, which this
+module needed), the C (5.8 MB, no C++ runtime symbol) built by GCC 15.2 and
+by Clang 21 at -O2 prints the same 27 lines as LLVM's own code for the same
+IR.
+
+Default (exceptions) runtime, 2026-12-02: with all three builds the Enzyme
+pass fails at compile time,
+  Enzyme: Cannot deduce type of copy
+    tail call void @llvm.memcpy.p0.p0.i64(ptr align 8 %20, ptr align 8 %24, i64 %28, i1 false)
+in the copy constructor of boost::numeric::odeint::runge_kutta_dopri5 over
+std::vector<double>, which copies the stepper's still empty work vectors.
+This was Enzyme snag static-plugin-ca-8de13dd2. The solve is Stan's unchanged
+integrate_times call and stays as it is.
+
+Results on 2026-12-04: sources regenerated at RK 0.1.522 (6c18c3d9), the
+same tools, static Enzyme ea50a848 (native dogfood with the snag's repair,
+which reads the pointee types clang writes into pointer TBAA; the build
+command above satisfies its clang 20+, -O1+, strict-aliasing requirement):
+- default runtime: the pass succeeds (about 20 s, against about 4 s for the
+  portable runtime) and the 24 lines of fixed, runtime and rows pass.
+  Every printed line is byte-identical to the portable runtime's; shadow
+  does not apply to this runtime. The log warns 12 times that memmove is
+  differentiated as memcpy, which is right for copies between distinct
+  buffers and wrong for a shift within one (Enzyme todo 19b2klr); these
+  gradients agree with central differences as above.
+- controls: the same IR fails with "Cannot deduce type of copy" on ea50a848
+  with -enzyme-declared-pointee-types=0 and on 640ddd66;
+- portable runtime: all 27 lines pass, byte-identical to the 2026-12-02 run.
+
+Until 2026-12-02 the portable runtime needed its lambdas inlined, as
+RK_CPP_INLINE_LAMBDA requests: built with that attribute defined away, the
+pass refused the kernel with "Mismatched activity" on 71799732 and 640ddd66.
+Enzyme repaired this as native fee7ce81 (todo 0wprbp0). On ea50a848 the build
+without the attribute passes all 27 lines, byte-identical to the build with it.
+
+A second Enzyme defect, snag static-reverse-s-b8643f50, concerned the same
+retry loop: a hand-written driver of the same runtime text (a port of five
+ODE problems, not emitted by cpp_source) passed the Enzyme pass and crashed
+in the generated reverse code. It was a regression of libEnzyme 6290f193
+(packed dynamic caches) and is fixed in 640ddd66. None of the emitted
+kernels above reproduced the crash on any of the three builds. The emitted
+loop keeps the shape of Boost's own; it was not reshaped for Enzyme.

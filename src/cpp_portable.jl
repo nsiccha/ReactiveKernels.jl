@@ -2,8 +2,25 @@
 # All storage belongs to one call; numerical array handles are shallow aliases.
 const _CPP_MODE_KEY = gensym(:cpp_runtime)
 _cpp_is_portable(ctx) = get(ctx.locals, _CPP_MODE_KEY, :exceptions) === :portable
-_cpp_backend_type(ctx, T) = _cpp_is_portable(ctx) ?
-    replace(_cpp_type(T), "std::vector<" => "rk_cpp::array<") : _cpp_type(T)
+function _cpp_backend_type(ctx, T)
+    _cpp_is_portable(ctx) || return _cpp_type(T)
+    _cpp_exception_info(T) === nothing || return "int"
+    replace(_cpp_type(T), "std::vector<" => "rk_cpp::array<")
+end
+# Portable storage follows the value's structure: a tuple keeps per-field
+# ownership, owned arrays are call storage and borrowed arrays are views.
+function _cpp_portable_type(T, owned)
+    _cpp_exception_info(T) === nothing || return "int"
+    T <: Union{Tuple,NamedTuple} && return "std::tuple<" * join(
+        (_cpp_portable_type(fieldtype(T, i), _cpp_field_owned(owned, i)) for i in 1:fieldcount(T)), ", ") * ">"
+    if T <: AbstractArray && !(T <: AbstractUnitRange)
+        kind = T <: AbstractMatrix ? (owned ? "matrix" : "matrix_view") : (owned ? "array" : "view")
+        return "rk_cpp::$kind<$(_cpp_type(eltype(T)))>"
+    end
+    _cpp_type(T)
+end
+_cpp_result_type(ctx, T, owned) = _cpp_is_portable(ctx) && T !== Union{} ?
+    _cpp_portable_type(T, owned) : _cpp_backend_type(ctx, T)
 function _cpp_array_element(ctx, T)
     _cpp_is_portable(ctx) && !(T <: Union{AbstractFloat,Integer,Bool}) &&
         _cpp_error(ctx, "portable owned arrays currently require scalar numerical elements; ",
@@ -14,10 +31,10 @@ end
 function _cpp_wrap(ctx, lines, T; owned = true)
     body = join("  " .* lines, "\n")
     if _cpp_is_portable(ctx)
-        type = T <: AbstractVector && !(T <: AbstractUnitRange) && !owned ?
-            "rk_cpp::view<$(_cpp_type(eltype(T)))>" : _cpp_backend_type(ctx, T)
-        body = replace(body, "__RK_CPP_ERROR_RETURN__" => type * "{}")
-        return "([&]() RK_CPP_INLINE_LAMBDA -> $type {\n  if (rk_context.error) return $type{};\n" * body * "\n}())"
+        type = _cpp_result_type(ctx, T, owned)
+        returned = type == "void" ? "" : type * "{}"
+        body = replace(body, "__RK_CPP_ERROR_RETURN__" => returned)
+        return "([&]() RK_CPP_INLINE_LAMBDA -> $type {\n  if (rk_context.error) return $returned;\n" * body * "\n}())"
     end
     "([&]() RK_CPP_INLINE_LAMBDA {\n" * body * "\n}())"
 end
@@ -29,6 +46,7 @@ _cpp_portable_runtime() = _cpp_inline_hint() * raw"""
 #include <cstdint>
 #include <cstdlib>
 #include <cstddef>
+#include <cstring>
 #include <limits>
 #include <tuple>
 #include <type_traits>
@@ -49,6 +67,31 @@ inline void release(context& ctx) {
   }
   ctx.first = nullptr;
 }
+// Whether a value holds the call storage that starts at `p`: an array or
+// matrix handle, or a view of one, by its data pointer (every handle points at
+// its storage's start), a tuple by any field; anything else holds none.
+template<class T> bool holds(const T& value, const void* p);
+template<class T> auto holds_storage(const T& a, const void* p, int)
+    -> decltype(static_cast<const void*>(a.data), bool()) {
+  return static_cast<const void*>(a.data) == p;
+}
+template<class... T> bool holds_storage(const std::tuple<T...>& t, const void* p, int) {
+  return std::apply([p](const auto&... x) { return (holds(x, p) || ...); }, t);
+}
+template<class T> bool holds_storage(const T&, const void*, long) { return false; }
+template<class T> bool holds(const T& value, const void* p) { return holds_storage(value, p, 0); }
+// Frees what the call allocated after `mark` (the newest owners), except the
+// storage one of `roots` holds: a loop iteration's temporaries, while the
+// locals the loop carries keep their values. Owners stay in allocation order.
+template<class... R> void release_to(context& ctx, owner* mark, const R&... roots) {
+  owner** link = &ctx.first;
+  while (*link != mark) {
+    owner* current = *link;
+    if ((holds(roots, current->data) || ...)) { link = &current->next; continue; }
+    *link = current->next;
+    std::free(current->data); std::free(current);
+  }
+}
 template<class T> struct array;
 template<class T> struct view {
   const T* data; int64_t n;
@@ -64,6 +107,8 @@ template<class T> struct array {
   T* end() const { return n == 0 ? data : data + n; }
 };
 template<class T> view<T>::view(const array<T>& a) : data(a.data), n(a.n) {}
+template<class T> const T* data_of(const view<T>& a) { return a.data; }
+template<class T> const T* data_of(const array<T>& a) { return a.data; }
 struct range {
   int64_t first, last;
   struct iterator {
@@ -208,10 +253,10 @@ template<class T, class U> T convert_integer(context& ctx, U x) {
       ctx.error = 7; return T{};
     }
   } else {
-    const long double value = static_cast<long double>(x);
-    const long double lower = static_cast<long double>(std::numeric_limits<T>::min());
-    const long double upper = std::is_same<T, bool>::value ? 2 : -lower;
-    if (!std::isfinite(value) || std::trunc(value) != value || value < lower || value >= upper) {
+    // T's bounds are 0, 2 or powers of two, exact in U, so no wider type is needed.
+    const U lower = static_cast<U>(std::numeric_limits<T>::min());
+    const U upper = std::is_same<T, bool>::value ? U(2) : -lower;
+    if (!std::isfinite(x) || std::trunc(x) != x || x < lower || x >= upper) {
       ctx.error = 7; return T{};
     }
   }
@@ -277,6 +322,44 @@ function _cpp_guard!(ctx, condition, status, exception)
     end
 end
 
+# A portable loop frees each iteration's temporaries as the next begins: what
+# the call allocated after the loop's mark and no carried local holds
+# (`rk_cpp::release_to`). Peak storage then follows the values one iteration
+# keeps live, not the number of iterations. The exception runtime's
+# `std::vector` frees a value when nothing holds it.
+#
+# Only a loop whose lowered code (`code`, strings or vectors of lines) names
+# a runtime function that allocates call storage gets a mark: a loop of
+# scalars keeps its code. Helper bodies are inlined text, and generated rule
+# adapters own their context. A name missing from this list would only keep
+# that loop's storage until the call returns.
+const _CPP_ALLOCATING_CALLS = ("rk_cpp::filled", "rk_cpp::copy", "rk_cpp::array_values", "rk_cpp::ode_rk45")
+_cpp_may_allocate(code::AbstractString) = any(f -> occursin(f, code), _CPP_ALLOCATING_CALLS)
+_cpp_may_allocate(code) = any(_cpp_may_allocate, code)
+function _cpp_loop_mark!(ctx, code...)
+    _cpp_is_portable(ctx) && _cpp_may_allocate(code) || return nothing
+    mark = _cpp_name!(ctx, :loop_mark)
+    push!(ctx.lines, _cpp_loop_mark_line(mark))
+    mark
+end
+_cpp_loop_mark_line(mark) = "rk_cpp::owner* $mark = rk_context.first;"
+_cpp_loop_release(mark, roots = String[]) =
+    "rk_cpp::release_to(" * join(["rk_context"; mark; roots], ", ") * ");"
+# The C++ storage of the locals of `ctx` holding arrays that the loop `ex`
+# may assign, at any depth: the values an iteration carries to the next one
+# and past the loop. A name `ex` merely shadows only keeps storage longer.
+function _cpp_loop_roots(ctx, ex)
+    roots = String[]
+    for (name, v) in ctx.locals
+        name isa Symbol && v isa _CppValue && _cpp_has_array(v.T) && !(v.T <: AbstractUnitRange) &&
+            _cpp_assigns(ex, name) && !(v.code in roots) && push!(roots, v.code)
+    end
+    sort!(roots)
+end
+_cpp_assigns(ex, name) = ex isa Expr &&
+    ((ex.head in (:(=), :(+=), :(-=), :(*=), :(/=)) && name in _cpp_local_names(ex.args[1])) ||
+     any(x -> _cpp_assigns(x, name), ex.args))
+
 function _cpp_store!(ctx, array, index, value)
     _cpp_line!(ctx, _cpp_is_portable(ctx) ?
         "rk_cpp::store(rk_context, $array, $index, $value);" :
@@ -287,7 +370,8 @@ end
 # lowering pass over emitter-owned names, before the source leaves RK.
 function _cpp_portable_body(body)
     for name in ("at", "length", "filled", "copy", "prefix", "broadcast_length",
-                 "log", "log1p", "sqrt", "power", "convert_integer", "sin", "cos", "tan", "loggamma", "checked_size_add")
+                 "log", "log1p", "sqrt", "power", "convert_integer", "sin", "cos", "tan", "loggamma", "checked_size_add",
+                 "size", "filled_matrix", "ode_rk45")
         replacement = name == "at" ? "get" : name
         pattern = Regex("rk_cpp::" * name * "(<[^\\n]*?>)?\\(")
         body = replace(body, pattern => function(m)
@@ -328,6 +412,9 @@ function _cpp_portable_export(ctx, args, result, name)
     push!(lines, "}")
     push!(lines, "rk_cpp::release(rk_context);")
     push!(lines, "return rk_context.error;")
-    "// Generated by ReactiveKernels.cpp_source(runtime=:portable).\n" * _cpp_portable_runtime() *
+    prototype = "int $name(" * join(args, ", ") * ")"
+    header = _cpp_c_header("", prototype, name)
+    "// Generated by ReactiveKernels.cpp_source(runtime=:portable).\n" * _cpp_header_source(header) * _cpp_portable_runtime() *
+        _cpp_feature_runtime(ctx) * _cpp_portable_body(_cpp_helper_text(ctx)) *
         "\nextern \"C\" int $name(" * join(args, ", ") * ") {\n" * join("  " .* lines, "\n") * "\n}\n"
 end

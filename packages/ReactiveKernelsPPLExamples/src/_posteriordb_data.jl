@@ -1,7 +1,7 @@
 # Shared PosteriorDB data loader for the faithful posteriordb example modules.
 #
-# Each Example module sources its REAL, FULL data from the bundled posteriordb-1.0.0
-# artifact via `PosteriorDB.jl` (v0.6.x) instead of hand-inlined arrays. `_posteriordb_data`
+# Each Example module sources its REAL, FULL data from the bundled posteriordb
+# artifact via `PosteriorDB.jl` instead of hand-inlined arrays. `_posteriordb_data`
 # opens the database once and caches each posterior's loaded data Dict, so all ~90 modules
 # calling it at module TOP LEVEL (during precompilation) share one open database and never
 # re-parse a dataset.

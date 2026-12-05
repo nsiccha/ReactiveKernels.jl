@@ -6,6 +6,8 @@
 #
 # CGGibbs (coordinate slice-within-Gibbs, cached η) vs NUTS on the same posterior.
 # =============================================================================
+error("This historical comparison is retired: it depends on an excluded inference stack. See benchmark/README.md#retired-comparison-drivers.")
+
 include(joinpath(@__DIR__, "cggibbs.jl"))   # model + CGGibbs sampler (main() guarded)
 
 using AdvancedHMC

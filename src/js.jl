@@ -2506,6 +2506,8 @@ function _js_function_call(ir::_JsIR, f::Core.Builtin, args, T)
         end
         all(_js_isfloat, args) && return _js_fcall(ir, "Object.is", args, Bool)
         all(a -> _js_isint(a) || _js_isbool(a), args) && return _js_infix(ir, "===", _JS_EQ, a, b, Bool)
+        all(a -> _js_type(a) <: Array && (_js_isvector(a) || _js_ismatrix(a)), args) &&
+            return _js_infix(ir, "===", _JS_EQ, a, b, Bool)
     elseif f === Core.ifelse
         return _js_function_call(ir, ifelse, args, T)
     elseif f === Core.typeassert

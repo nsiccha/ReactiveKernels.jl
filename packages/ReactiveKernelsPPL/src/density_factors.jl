@@ -12,7 +12,7 @@ end
 
 _record_density!(::Nothing, args...; kwargs...) = nothing
 function _record_density!(sites::Vector{_DensitySite}, stmts, kind, site, total;
-        pointwise = nothing, count = 1, owner = site)
+        pointwise = nothing, count = 1, owner = site, positions = nothing)
     # A site of elementwise events is a plate site whatever its event count: a
     # binding with no events there (a plate over no rows) keeps the plate, so
     # the catalogue, and the query structures of its selections, are the same
@@ -24,8 +24,15 @@ function _record_density!(sites::Vector{_DensitySite}, stmts, kind, site, total;
         value = _dovar(1)
         # An identity plate exposes each atomic density to RK's cell/partition
         # lowering without duplicating any distribution or transform formula.
+        # Densities of a multi-axis array keep its axes (`_array_prior_stmts!`),
+        # but a partition runs over a one-dimensional plate domain. So their
+        # plate runs over `positions`, the events' linear positions, and reads
+        # each density there: RK computes the values a partition reads at the
+        # rows holding its positions (snag rkppl-plate-part-f3c55765).
+        inputs, cell = positions === nothing ? (Any[pointwise], value) :
+            (Any[positions, :(Ref($pointwise))], :($(_dovar(2))[$value]))
         append!(stmts, _plate_sum_stmts(name, Symbol(name, :_sum),
-            Any[pointwise], Expr(:block, value)))
+            inputs, Expr(:block, cell)))
         name
     end
     push!(sites, _DensitySite(kind, site, total, plate, count, 0, owner))
@@ -43,7 +50,12 @@ function _record_jacobian!(sites, stmts, e::LayoutEntry, total;
             _record_jacobian!(sites, stmts, b, node; site)
         end
     elseif e.kind === :array && _is_lkj_stack(e.transform)
-        pw = _lkj_vine_logjac(e.name, e.dims[1]; stacked = true, pointwise = true)
+        at, raw, weights = (_dovar(i) for i in 1:3)
+        pw = Symbol(:_ppl_density_jacobian_cells_, length(sites) + 1)
+        append!(stmts, _plate_sum_stmts(pw, Symbol(pw, :_sum),
+            Any[Symbol(:_ppl_lkj_windows_, e.name), :(Ref($(_lkj_array_raw(e.name)))),
+                :(Ref($(Symbol(:_ppl_lkj_weights_, e.name))))],
+            :($(GlobalRef(@__MODULE__, :_ppl_lkj_logjac))($raw[$at], $weights))))
         _record_density!(sites, stmts, :log_jacobian, site, total;
             pointwise = pw, count = e.dims[3], owner = e)
     elseif e.kind === :array && _is_slice_transform(e.transform)
@@ -89,6 +101,31 @@ function _record_jacobian!(sites, stmts, e::LayoutEntry, total;
         _record_density!(sites, stmts, :log_jacobian, site, total; owner = e)
     end
     nothing
+end
+
+# Select independent LKJ draws before computing their diagonals. The windows
+# are runtime data shared with the factor transform, so a density selection
+# reads only that factor's packed partials, including when K is bound data.
+function _density_lkj_stack_plate!(stmts, plan, p, K, S, eta, normalizer)
+    at, value, width, concentration, constant = (_dovar(i) for i in 1:5)
+    inputs = if p.name in plan.conditioned
+        Any[:(1:$S), :(Ref($(p.name))), :(Ref($K)), :(Ref($eta)), :(Ref($normalizer))]
+    else
+        Any[Symbol(:_ppl_lkj_windows_, p.name), :(Ref($(_lkj_array_raw(p.name)))),
+            :(Ref($K)), :(Ref($eta)), :(Ref($normalizer))]
+    end
+    diagonal = if p.name in plan.conditioned
+        :(diag($value[:, :, $at]))
+    else
+        :($(GlobalRef(@__MODULE__, :_ppl_lkj_logdiagonal))(
+            $value[$at], $width, $width * ($width - 1) ÷ 2))
+    end
+    density = GlobalRef(@__MODULE__, p.name in plan.conditioned ?
+        :_ppl_lkj_diagonal_density : :_ppl_lkj_logdiagonal_density)
+    cell = :($density($diagonal, $width, $concentration, $constant))
+    pw = Symbol(:_ppl_density_lkj_cells_, p.name)
+    append!(stmts, _plate_sum_stmts(pw, Symbol(pw, :_sum), inputs, cell))
+    pw
 end
 
 # One undotted multivariate draw per row/column. Slice before invoking the
@@ -139,6 +176,12 @@ function _density_slice_plate!(stmts, plan, p, density, dims)
                 _array_dims(plan, plan.array_parameters[parameter])
             flat = shape === nothing ? nothing : _array_flat_name(value, length(shape))
             push!(args, slice(rows ? :rows : :cols, value, shape; flat))
+        elseif Meta.isexpr(a, :call, 2) &&
+                a.args[1] == GlobalRef(@__MODULE__, :_SliceElements)
+            # Ordinary broadcast arguments supply one element per draw.
+            # The plate preserves singleton extrusion and Julia's shape checks.
+            push!(inputs, a.args[2])
+            push!(args, _dovar(length(inputs)))
         elseif a isa Number
             push!(args, a)
         else
@@ -148,7 +191,7 @@ function _density_slice_plate!(stmts, plan, p, density, dims)
     end
     cell = icar ? Expr(:call, GlobalRef(DistributionKernelSources,
         :icar_logdensity), variate, args...) :
-        Expr(:call, density.args[1], :(_SliceWhole()), variate, args...)
+        Expr(:call, _slice_density(Val(_slice_stem(p))), :(_SliceWhole()), variate, args...)
     pw = Symbol(:_ppl_density_slices_, p.name)
     append!(stmts, _plate_sum_stmts(pw, Symbol(pw, :_sum), inputs, cell))
     pw

@@ -186,7 +186,7 @@ end
     P = K * (K - 1) ÷ 2
     u = [cos(0.41i) for i in 1:P]
     weights = ReactiveKernelsPPL._ppl_lkj_weights(K, P)
-    @test ReactiveKernelsPPL._ppl_lkj_logjac(tanh.(u), weights) == lkj_chol_logjac(u, K)
+    @test ReactiveKernelsPPL._ppl_lkj_logjac(u, weights) == lkj_chol_logjac(u, K)
 end
 
 @testset "conditioned LKJ factors retain the same diagonal prior" begin
@@ -220,14 +220,13 @@ function _rlkj_stack_case(K, S)
     (; bound, built = build_kernel(bound))
 end
 
-# From K = 4 on, an entry multiplies at least two square roots, so a
-# different product order would change its last bits.
+# From K = 4 on, an entry accumulates at least two log scales, so a
+# different addition order would change its last bits.
 @testset "LKJ vine twins agree exactly with the host transform" begin
     for K in (3, 4, 6), S in (1, 3)
         fx = _rlkj_stack_case(K, S)
         u = [0.4 * sin(1.7i) for i in 1:fx.built.layout.total]
-        factor = Base.invokelatest(prepare, fx.built.spec;
-            have = :unconstrained, want = :L)
+        factor = prepare_query(fx.built, fx.bound, (:L,))
         G = Base.invokelatest(factor, u)
         entry = only(e for e in fx.built.layout.entries if e.name === :L)
         P = K * (K - 1) ÷ 2

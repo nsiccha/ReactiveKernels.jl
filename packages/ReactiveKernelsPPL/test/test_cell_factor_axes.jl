@@ -37,19 +37,32 @@ end
     @test_throws DimensionMismatch q(ones(2),ones(3),1)
     @test_throws BoundsError q(Float64[],Float64[],1)
 
-    # A later array domain must not make an authored scalar-only plate valid.
-    invalid = plate_cell(_CFADomains.scalarcheck, :cells; index=:i)
-    original = prepare(invalid; have=(:a,:b,:y,:i), want=:cells_cell, bound=(;y=ones(3)))
-    fbad = ReactiveKernels._cell_factor_graph(invalid, :cells_cell;
-        have=(:a,:b,:y,:i), bound=(;y=ones(3)))
-    factored = prepare(fbad.spec; have=(:a,:b,:y,:i), want=:cells_cell, bound=(;y=ones(3)))
-    for query in (original, factored)
-        err = try
-            query(0.2,0.3,1)
-        catch e
-            e
+    # The scalar-only producer evaluates one zero-axis cell. Its scalar result
+    # broadcasts over the later array domain, including when that array is bound.
+    scalar = plate_cell(_CFADomains.scalarcheck, :cells; index=:i)
+    original = prepare(scalar; have=(:a,:b,:y,:i), want=:cells_cell)
+    factor = ReactiveKernels._cell_factor_graph(scalar, :cells_cell; have=(:a,:b,:y,:i))
+    factored = prepare(factor.spec; have=(:a,:b,:y,:i), want=:cells_cell)
+    for y in (Float64[], [0.4], sin.(1:4), sin.(1:32))
+        bound_original = prepare(scalar; have=(:a,:b,:y,:i), want=:cells_cell, bound=(;y))
+        bound_factor = ReactiveKernels._cell_factor_graph(scalar, :cells_cell;
+            have=(:a,:b,:y,:i), bound=(;y))
+        bound_factored = prepare(bound_factor.spec;
+            have=(:a,:b,:y,:i), want=:cells_cell, bound=(;y))
+        for (a, b) in ((0.2, 0.3), (-0.7, 0.1))
+            intermediate = (+).(a, b)
+            expected = intermediate .- y
+            for i in eachindex(y)
+                @test original(a,b,y,i) ≈ expected[i]
+                @test factored(a,b,y,i) ≈ expected[i]
+                @test bound_original(a,b,i) ≈ expected[i]
+                @test bound_factored(a,b,i) ≈ expected[i]
+            end
         end
-        @test err isa MethodError && err.f === Base.Broadcast.combine_axes && isempty(err.args)
+        @test_throws BoundsError original(0.2,0.3,y,length(y)+1)
+        @test_throws BoundsError factored(0.2,0.3,y,length(y)+1)
+        @test_throws BoundsError bound_original(0.2,0.3,length(y)+1)
+        @test_throws BoundsError bound_factored(0.2,0.3,length(y)+1)
     end
 end
 

@@ -492,27 +492,27 @@ function _kernel_expr_latest(plan::StructuralPlan, layout::LayoutTable;
 end
 
 # An authored alias the lowering absorbed into the value it names keeps its
-# name (`plan.named_values`): a bare alias of that node. With the node's
-# declared type, RK collapses the alias onto it, so it adds no recipe and no
-# work. `defined` holds the kernel arguments and the statements the aliases
-# may read.
+# name (`plan.named_values`): a bare alias of that node. RK's canonical alias
+# inherits the source's type. Repeating that type as a local declaration would
+# instead ask Julia to convert the value, which need not be an identity for a
+# user-owned type. `defined` holds the arguments and statements the aliases
+# may read; it validates names without adding a conversion to an authored alias.
 function _named_value_statements(plan::StructuralPlan, defined::Vector{Expr})
     isempty(plan.named_values) && return Expr[]
-    types = Dict{Symbol,Any}()
+    names = Set{Symbol}()
     for ex in defined
         lhs = Meta.isexpr(ex, :(=), 2) ? ex.args[1] : ex
-        Meta.isexpr(lhs, :(::), 2) ? (types[lhs.args[1]] = lhs.args[2]) :
-            lhs isa Symbol && (types[lhs] = nothing)
+        Meta.isexpr(lhs, :(::), 2) && (lhs = lhs.args[1])
+        lhs isa Symbol && push!(names, lhs)
     end
     out = Expr[]
     for (name, node) in plan.named_values
-        haskey(types, name) && throw(ContractValidationError(
+        name in names && throw(ContractValidationError(
             "[generator] authored name $name is already a graph value"))
-        haskey(types, node) || throw(ContractValidationError(
+        node in names || throw(ContractValidationError(
             "[generator] authored name $name reads $node, which no statement defines"))
-        T = types[node]
-        push!(out, T === nothing ? :($name = $node) : :($name::$T = $node))
-        types[name] = T
+        push!(out, :($name = $node))
+        push!(names, name)
     end
     return out
 end
@@ -734,6 +734,22 @@ function _pointwise_concat_part(ex, values, bound_names)
         return _pointwise_call(ex, [part], bound_names)
     end
     return _pointwise_unknown(ex, values)
+end
+
+# The shape of a definition's value that keeps its statement. The number check
+# of a value an undotted law reads (a scalar factor's definition,
+# `beta_last = -sum(beta_free)`) returns a number unchanged and throws for
+# anything else, so a known scalar keeps its shape through it.
+function _pointwise_definition_state(rhs, values, bound_names)
+    if Meta.isexpr(rhs, :call, 3) &&
+            rhs.args[1] === GlobalRef(@__MODULE__, :_one_distribution_argument)
+        state = _pointwise_definition_state(rhs.args[2], values, bound_names)
+        return _OS.value_rank(state.info) === 0 ? state :
+            _pointwise_unknown(rhs, values)
+    end
+    state = _pointwise_concat_part(rhs, values, bound_names)
+    _pointwise_known(state) && return state
+    return _pointwise_call_leaf(rhs, values, bound_names)
 end
 
 function _pointwise_concat_state(rhs, values, bound_names)
@@ -1047,10 +1063,7 @@ function _pointwise_arithmetic_plates(plan::StructuralPlan, def::Expr)
             # keeps its statement; only its shape is recorded, so that dotted
             # arithmetic reading it (`pop .+ ranef` over `pop = X * b`) can
             # still lower to a plate.
-            state = _pointwise_concat_part(rhs, values, bound_names)
-            _pointwise_known(state) ||
-                (state = _pointwise_call_leaf(rhs, values, bound_names))
-            values[name] = state
+            values[name] = _pointwise_definition_state(rhs, values, bound_names)
         end
     end
     for (name, rhs) in gathers
@@ -1086,15 +1099,7 @@ function _conditioned_value_statements(plan)
         for p in plan.array_parameters
             p.name === name || continue
             nd = length(_array_dims(plan, p))
-            if p.family === :lkj_cholesky_stack
-                # Only the intrinsic factor width expands; a stack's data axis
-                # stays a vector read and reduction in the existing LKJ graph.
-                K = _array_dims(plan, p)[1]
-                for i in 2:K
-                    rhs = nd == 3 ? :($name[$i, $i, :]) : :($name[$i, $i])
-                    push!(stmts, :($(_rl_name(name, i, i)) = $rhs))
-                end
-            elseif nd > 1 && !_is_structured_array(p)
+            if nd > 1 && !_is_structured_array(p)
                 push!(stmts, :($(_array_flat_name(name, nd)) = vec($name)))
             end
         end
@@ -1428,14 +1433,14 @@ function _assignment_statements(plan::StructuralPlan;
         _selected_cell_value(plan, r, pred.name) || continue
         selected_scales[only(only(pred.terms).columns)] = _predictor_value_type(plan, pred)
     end
-    # Data definitions needed at bind (including reduced scales) were
-    # evaluated once and arrive as data arguments; the kernel never recomputes them.
-    computed = _bound_module_data_names(plan)
+    # Binding supplies cached data definitions (including reduced scales) as
+    # arguments. Keep their producers too: a query can cut at a cached result
+    # or compute it from its inputs without rebuilding the model.
     dataonly = Set{Symbol}(keys(plan.columns))
     order = Symbol[]
     rewritten = Dict{Symbol,Any}()
     for name in topological_order(plan)
-        (haskey(by_name, name) && name ∉ computed) || continue
+        haskey(by_name, name) || continue
         ex = _guard_missing_observation_argument(name, by_name[name].expr, plan, plan.columns)
         ex === by_name[name].expr || !_guarded_argument_is_bound(ex, plan.columns) ||
             (ex = _concrete_guarded_argument(ex))
@@ -1564,7 +1569,10 @@ end
 # (`_bind_plate_extents!`) iterates `1:extent`, a data lane, instead of the
 # live value's indices.
 function _bound_extent_indices(name::Symbol, ex, plan::StructuralPlan)
-    it = _value_plate_iterator(name, ex)
+    # Private cell-local columns share the public columns' authored domain.
+    # Reuse its bound extent here too, or a data-only private column would
+    # depend on a live value merely to obtain its indices.
+    it = _value_plate_iterator(name, ex; include_generated = true)
     it === nothing && return ex
     input = _value_extent_input(it)
     _symbol_haskey(plan.columns, input) && !_symbol_haskey(plan.columns, it.args[2]) || return ex
@@ -2163,6 +2171,14 @@ _selection_anchor(plan::StructuralPlan, r::LikelihoodSpec) =
 _range_index_expr(r::LikelihoodSpec) = r.range.args[2] === :(:) ?
     Expr(:call, :eachindex, r.response) : r.range.args[2]
 
+# The program's indices of a ranged response: the bound input when the loop
+# runs over the response's own indices (`_bind_response_range_indices!`).
+function _range_index_read(plan::StructuralPlan, r::LikelihoodSpec)
+    input = _response_range_input(r.label)
+    haskey(plan.columns, input) && return input
+    return :(collect($(_range_index_expr(r))))
+end
+
 # The bound values whose broadcast rows `_response_rows` measures: the
 # response (or its selection) and the per-observation columns its
 # broadcast domain reads; structured responses keep their row contract.
@@ -2274,7 +2290,17 @@ function _likelihood_statements(plan::StructuralPlan, layout; gathers,
         selected = observation === p.name ? p.name :
             Symbol(:_ppl_external_observed_, p.name)
         selection = observation === p.name ? Expr[] : Expr[:($selected = $observation)]
-        ps = _external_density_statements(p; observation=selected)
+        # Presence is bound data beside the owned observation
+        # (`_prepare_missing_external_observation!`), selected as it is.
+        present = _observed_mask_name(p.name)
+        if !haskey(plan.columns, present)
+            present = nothing
+        elseif observation !== p.name
+            mask = present
+            present = Symbol(:_ppl_external_present_, p.name)
+            push!(selection, :($present = $(Expr(:ref, mask, observation.args[2:end]...))))
+        end
+        ps = _external_density_statements(p; observation=selected, present)
         # Select the authored observation axis before entering a grouped
         # cell. Its inner observations must not reuse those outer indices.
         append!(stmts, selection)
@@ -2571,7 +2597,7 @@ function _cell_broadcast_group(plan::StructuralPlan, response::Symbol, node::Sym
     selected_lanes = Dict{Symbol,Symbol}()
     if selection !== nothing && selection.range isa Expr
         idx = Symbol(:_ppl_range_indices_, selection.label)
-        push!(selection_stmts, :($idx = collect($(_range_index_expr(selection)))))
+        push!(selection_stmts, :($idx = $(_range_index_read(plan, selection))))
         for (i, value) in enumerate(lanes)
             value !== response && _selected_cell_value(plan, selection, value) && continue
             selected = Symbol(:_ppl_range_group_, selection.label, :_, i)
@@ -2884,6 +2910,8 @@ function _indexed_row_operands(r, plan)
             r.mixture_scales..., r.mixture_trials...)
         if slot isa ScalePredictorRef
             push!(rows, slot.predictor)
+        elseif slot isa TrialsValue
+            push!(rows, slot.name)
         elseif slot isa Symbol
             push!(rows, slot)
         end
@@ -2933,7 +2961,7 @@ end
 function _ranged_response_stmts(r, plan, stmts)
     idx = Symbol(:_ppl_range_indices_, r.label)
     selected = Symbol(:_ppl_range_response_, r.label)
-    pre = Expr[:($idx = collect($(_range_index_expr(r))))]
+    pre = Expr[:($idx = $(_range_index_read(plan, r)))]
     push!(pre, Expr(:(=), selected, Expr(:ref, r.response, idx, r.range.args[3:end]...)))
     aliases = Dict{Symbol,Symbol}(r.response => selected)
     if r.response in plan.indexed_observations
@@ -4229,6 +4257,10 @@ function _thread_ref!(inputs::Vector{Any}, ref, as_int::Bool = false)
     end
     return as_int ? Int(ref) : Float64(ref)
 end
+# Trials read from the model's integer state: the cell reads that value as
+# it reads a data column, one entry per observation or one shared number.
+_thread_ref!(inputs::Vector{Any}, ref::TrialsValue, as_int::Bool = false) =
+    _thread_ref!(inputs, ref.name, as_int)
 
 # A weighted cell. A cell that is a lazy branch keeps the branch as its own
 # cell statement (`_ppl_arm = c ? a : b`) with the weight applied after it:
@@ -5744,7 +5776,7 @@ end
 # preserved verbatim from the host `lkj_corr_cholesky_logpdf`: constant
 # literal first, then per-diagonal terms in row order — `(K-i)*log(L[i,i])`
 # at `eta == 1.0`, else `a*log + b*log` with emission-time coefficients).
-# Reads the named `_ppl_rl_` diagonal scalars — no matrix materializes, and
+# Reads the named `_ppl_rlgd_` log-diagonal scalars — no matrix materializes, and
 # the scalar-only form keeps the native Enzyme reverse pass on the same
 # straight-line shape as every other prior. K=1 is the `0.0` literal
 # (Stan's K=1 LKJ term is ±0.0 — no diagonal, zero constant).
@@ -5756,8 +5788,8 @@ function _lkj_prior_terms(L::Symbol, K::Int, eta::Float64;
     K == 1 && return pointwise ? :(zeros($nstack)) : :(0.0)
     c = lkj_logconst(K, eta)
     terms = Any[pointwise ? :(fill($c, $nstack)) : nstack === nothing ? c : nstack * c]
-    lg(i) = nstack === nothing ? :(log($(_rl_name(L, i, i)))) :
-        pointwise ? :(log.($(_rl_name(L, i, i)))) : :(sum(log.($(_rl_name(L, i, i)))))
+    lg(i) = nstack === nothing ? _rlgd_name(L, i - 1, i) :
+        pointwise ? _rlgd_name(L, i - 1, i) : :(sum($(_rlgd_name(L, i - 1, i))))
     for i in 2:K
         push!(terms, _lkj_prior_diagonal(lg(i), K, i, eta))
     end
@@ -5777,8 +5809,8 @@ function _lkj_prior_terms(L::Symbol, K::Int, eta::Symbol;
     end
     rhs = nstack === nothing ? constant : :($nstack * $constant)
     for i in 2:K
-        diagonal = _rl_name(L, i, i)
-        term = nstack === nothing ? :(log($diagonal)) : :(sum(log.($diagonal)))
+        diagonal = _rlgd_name(L, i - 1, i)
+        term = nstack === nothing ? diagonal : :(sum($diagonal))
         rhs = :($rhs + ($(K - i) + 2 * $eta - 2) * $term)
     end
     return :(if isfinite($eta) && $eta > 0
@@ -5930,6 +5962,14 @@ function _family_logpdf_expr(family::Symbol, a, x; float64_variate::Bool = false
         isfinite($(a[1])) && isinteger($(a[1])) && $(a[1]) >= 0 &&
         isfinite($(a[2])) && 0 <= $(a[2]) && $(a[2]) <= 1) ?
         binomial(Int($(a[1])), $(_symbol_in(a[2], float64_args) ? a[2] : _float64_port(a[2]))).logpdf(Int($x)) : -Inf)
+    # The counts of unbounded support use the observation families' kernels,
+    # which hold the support check: a negative or fractional count has mass zero.
+    port(v) = _symbol_in(v, float64_args) ? v : _float64_port(v)
+    family === :poisson && return :(
+        $(GlobalRef(PPLGeneratedModels, :poisson))($(port(only(a)))).logpdf($x))
+    family === :negative_binomial && return :((isfinite($x) && floor($x) == $x) ?
+        $(GlobalRef(PPLGeneratedModels, :negative_binomial))($(port(a[1])), $(port(a[2]))).logpdf(Int($x)) :
+        -Inf)
     return _prior_endpoint_expr(family, a, :logpdf, x; float64_variate, float64_args)
 end
 

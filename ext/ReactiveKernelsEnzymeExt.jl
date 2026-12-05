@@ -80,6 +80,15 @@ function EnzymeRules.reverse(
     _reverse_shadows(dret.val, tape, args)
 end
 
+# Batch width W > 1: Enzyme seeds an active scalar result with one Active per
+# lane (Enzyme's `mixed_return_seed_type`), and each Active input takes one
+# cotangent per lane.
+function EnzymeRules.reverse(
+        ::RevConfig, ::Const{<:ScalarDerivativeRule}, dret::NTuple{W,Active}, tape,
+        args::Vararg{Annotation,N}) where {W,N}
+    _reverse_shadows(map(lane -> lane.val, dret), tape, args)
+end
+
 function EnzymeRules.reverse(
         config::RevConfig, ::Const{<:ScalarDerivativeRule}, ::Type{<:Const}, tape,
         args::Vararg{Annotation,N}) where {N}
@@ -435,11 +444,15 @@ end
 # batched arguments accumulate lane by lane.
 @inline function _reverse_lanes(::Val{W}, rule, ::Val{M}, dret, shadow, residuals, args::Tuple) where {W,M}
     lanes = ntuple(Val(W)) do w
-        ȳ = dret isa Active ? dret.val[w] : shadow[w]
-        stage_reverse(rule, Val(M), residuals, ȳ)
+        stage_reverse(rule, Val(M), residuals, _lane_covector(dret, shadow, w))
     end
     _apply_cotangent_lanes(args, lanes, Val(W))
 end
+# Lane `w`'s covector: an active scalar result is seeded with one Active per
+# lane (as for a scalar rule); a result with a shadow accumulates there.
+@inline _lane_covector(dret::Tuple{Vararg{Active}}, shadow, w) = dret[w].val
+@inline _lane_covector(dret::Active, shadow, w) = dret.val[w]
+@inline _lane_covector(dret, shadow, w) = shadow[w]
 
 @inline _apply_cotangents(::Tuple{}, ::Tuple) = ()
 @inline function _apply_cotangents(args::Tuple, cotangents::Tuple)

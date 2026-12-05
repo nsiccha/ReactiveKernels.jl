@@ -1,7 +1,7 @@
 #!/usr/bin/env julia
 
 # Native Normal log-density reduction benchmark. Writes a
-# `distribution-logdensity-v2` receipt; the checked-in v1 receipts also carry
+# `distribution-logdensity-v3` receipt; the checked-in v1 receipts also carry
 # historical Reactant cells, measured with ReactiveKernels' removed Reactant path.
 
 module DistributionComparison
@@ -12,7 +12,8 @@ using BenchmarkTools
 using Dates
 using Distributions
 using Printf
-using ProbabilityMeasures
+using WrenDists
+using DensityInterface: logdensityof
 using Random
 using ReactiveKernels
 using ReactiveKernelsDistributionKernels.DistributionKernelSources: normal
@@ -22,7 +23,6 @@ using TOML
 using .DistributionBenchmarkCases:
     NORMAL_SIZES, normal_observations, normal_parameters
 
-const PROBABILITY_MEASURES_SHA = "7cf3a6e112aaae2097b8d401b256d1bce635e03e"
 const DEFAULT_SIZES = NORMAL_SIZES
 const DEFAULT_ROUNDS = 5
 
@@ -55,17 +55,17 @@ const RK_AUTHORED_RETURN = prepare(benchmark_authored_normal_loglik)
 distributions_reduce(μ, σ, xs) =
     sum(Distributions.logpdf.(Distributions.Normal(μ, σ), xs))
 
-probability_measures_reduce(μ, σ, xs) =
-    sum(ProbabilityMeasures.logdensityof.(ProbabilityMeasures.Normal(μ, σ), xs))
+wren_dists_reduce(μ, σ, xs) =
+    sum(logdensityof.(Ref(WrenDists.Normal(μ, σ)), xs))
 
 function distributions_loop(μ, σ, xs)
     d = Distributions.Normal(μ, σ)
     mapreduce(x -> Distributions.logpdf(d, x), +, xs; init = 0.0)
 end
 
-function probability_measures_loop(μ, σ, xs)
-    d = ProbabilityMeasures.Normal(μ, σ)
-    mapreduce(x -> ProbabilityMeasures.logdensityof(d, x), +, xs; init = 0.0)
+function wren_dists_loop(μ, σ, xs)
+    d = WrenDists.Normal(μ, σ)
+    mapreduce(x -> logdensityof(d, x), +, xs; init = 0.0)
 end
 
 function hand_hoisted_reduce(μ, σ, xs)
@@ -142,9 +142,9 @@ function run_benchmark()
             RK_AUTHORED_RETURN(xs, μ, σ),
             RK_DIRECT_REDUCE(xs, μ, σ),
             distributions_reduce(μ, σ, xs),
-            probability_measures_reduce(μ, σ, xs),
+            wren_dists_reduce(μ, σ, xs),
             distributions_loop(μ, σ, xs),
-            probability_measures_loop(μ, σ, xs),
+            wren_dists_loop(μ, σ, xs),
         )
         all(value -> isapprox(value, reference; rtol = 1e-11), native_values) ||
             error("native value mismatch at N=$n")
@@ -163,12 +163,12 @@ function run_benchmark()
                 _measurement(RK_DIRECT_REDUCE, xs, μ, σ; rounds),
             "distributions_native" =>
                 _measurement(distributions_reduce, μ, σ, xs; rounds),
-            "probability_measures_native" =>
-                _measurement(probability_measures_reduce, μ, σ, xs; rounds),
+            "wren_dists_native" =>
+                _measurement(wren_dists_reduce, μ, σ, xs; rounds),
             "distributions_loop" =>
                 _measurement(distributions_loop, μ, σ, xs; rounds),
-            "probability_measures_loop" =>
-                _measurement(probability_measures_loop, μ, σ, xs; rounds),
+            "wren_dists_loop" =>
+                _measurement(wren_dists_loop, μ, σ, xs; rounds),
             "hand_hoisted" =>
                 _measurement(hand_hoisted_reduce, μ, σ, xs; rounds),
         )
@@ -177,13 +177,12 @@ function run_benchmark()
     end
 
     receipt = Dict{String,Any}(
-        "schema" => "distribution-logdensity-v2",
+        "schema" => "distribution-logdensity-v3",
         "generated_at" => string(now(UTC), "Z"),
         "pins" => Dict(
             "reactivekernels_sha" => _git(repo, "rev-parse", "HEAD"),
             "reactivekernels_dirty" => dirty,
-            "probability_measures_sha" => PROBABILITY_MEASURES_SHA,
-            "probability_measures_version" => string(Base.pkgversion(ProbabilityMeasures)),
+            "wren_dists_version" => string(Base.pkgversion(WrenDists)),
             "distributions_version" => string(Base.pkgversion(Distributions)),
             "julia_version" => string(VERSION),
         ),
@@ -202,8 +201,8 @@ function run_benchmark()
             "seconds_per_round" => 0.25,
             "native_distributions_spelling" =>
                 "sum(Distributions.logpdf.(Distributions.Normal(μ, σ), xs))",
-            "native_probability_measures_spelling" =>
-                "sum(ProbabilityMeasures.logdensityof.(ProbabilityMeasures.Normal(μ, σ), xs))",
+            "native_wren_dists_spelling" =>
+                "sum(logdensityof.(Ref(WrenDists.Normal(μ, σ)), xs))",
             "rk_shared_spelling" =>
                 "plate(normal.logpdf; have=(:x,:location,:scale), want=:logpdf, batched=(:x,))",
             "rk_authored_return_spelling" =>

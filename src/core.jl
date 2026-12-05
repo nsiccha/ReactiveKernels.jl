@@ -227,6 +227,9 @@ self-derive the DESTINATION contract (a port-call with one owned buffer + one ow
 `_KernelSplit`, `_KernelReduction`); `mod` the module the source's names resolve in
 (`nothing` for an operation built without one). A prepared kernel's callables table holds
 `f`, never this wrapper: the record is executable state, the wrapper is provenance.
+`source` retains a recipe's source when composition embeds its operation inside
+another source body. Translators recover that body's embedded originals from it;
+execution copies discard it along with the other build provenance.
 `IG` holds the captured source's throw-stripped twin, selected only by an
 explicit `on_error = :ignore` preparation; older internal fixtures use `nothing`.
 `CI` retains the callable and lowering mode of an exact positional call through
@@ -242,6 +245,7 @@ struct _KernelSourceOp{F,IG,CI}
     ignored_throws::IG
     call_identity::CI
     mod::Any
+    source::Any
 end
 
 # Every authored recipe creates source operations of new concrete types, and
@@ -252,10 +256,10 @@ Base.@nospecializeinfer function _KernelSourceOp(
         @nospecialize(token::Val), @nospecialize(form::Val),
         @nospecialize(f),
         @nospecialize(ignored_throws = nothing), @nospecialize(call_identity = nothing),
-        @nospecialize(mod = nothing))
+        @nospecialize(mod = nothing), @nospecialize(source = _NO_KERNEL_SOURCE))
     T = _KernelSourceOp{typeof(f), typeof(ignored_throws), typeof(call_identity)}
     _kernel_new_instance(T, (_val_parameter(token)::Symbol, _val_parameter(form)::Symbol,
-                             f, ignored_throws, call_identity, mod))::_KernelSourceOp
+                             f, ignored_throws, call_identity, mod, source))::_KernelSourceOp
 end
 
 Base.@nospecializeinfer _val_parameter(@nospecialize(value::Val)) =
@@ -509,7 +513,8 @@ function Base.deepcopy_internal(op::_KernelSourceOp, stackdict::IdDict)
                            Base.deepcopy_internal(getfield(op, :f), stackdict),
                            Base.deepcopy_internal(getfield(op, :ignored_throws), stackdict),
                            Base.deepcopy_internal(getfield(op, :call_identity), stackdict),
-                           getfield(op, :mod))
+                           getfield(op, :mod),
+                           _deepcopy_code(getfield(op, :source), stackdict))
     stackdict[op] = copy
 end
 
@@ -835,6 +840,13 @@ end
         if height == stride
             # Whole columns of `out` (then `row == 0`): one contiguous block.
             Base.unsafe_copyto!(out, column * stride + 1, a, 1, length(a))
+        elseif height == 1
+            # A row block has one element per column. A fixed copy length
+            # lets Julia inline each copy while the column loop stays runtime.
+            for j in 1:_native_cat_width(a)
+                Base.unsafe_copyto!(out, (column + j - 1) * stride + row + 1,
+                                    a, j, 1)
+            end
         else
             for j in 1:_native_cat_width(a)
                 Base.unsafe_copyto!(out, (column + j - 1) * stride + row + 1,
@@ -1037,6 +1049,46 @@ end
     m = size(A, 1)
     C = B isa AbstractVector ? zeros(T, m) : zeros(T, m, size(B, 2))
     _native_mul_accumulate!(C, A, B)
+end
+
+# The softmax of each column of a dense matrix. The exponentials are one pass
+# over the whole output: a loop per column is as short as the column, most of
+# it outside vector registers when the rows are a few categories. The output is
+# fresh. Other arrays, element types and dimensions keep LogExpFunctions'
+# dispatch. Measured by `benchmark/near_miss/softmax_rows.jl`.
+@inline _native_softmax(args...; kwargs...) = LogExpFunctions.softmax(args...; kwargs...)
+@inline function _native_softmax(x::Matrix{T}; dims=:) where {T<:Union{Float32,Float64}}
+    dims isa Integer && dims == 1 || return LogExpFunctions.softmax(x; dims)
+    # Keep the library's empty-reduction behavior, including its errors.
+    isempty(x) && return LogExpFunctions.softmax(x; dims)
+    _native_softmax_columns(x)
+end
+
+@inline function _native_softmax_columns(x::Matrix{T}) where {T<:Union{Float32,Float64}}
+    out = similar(x)
+    rows, columns = size(x)
+    for j in 1:columns
+        m = @inbounds x[1, j]
+        @inbounds for i in 2:rows
+            m = max(m, x[i, j])
+        end
+        @inbounds @simd for i in 1:rows
+            out[i, j] = x[i, j] - m
+        end
+    end
+    @inbounds @simd for i in eachindex(out)
+        out[i] = _native_scalar_exp(out[i])
+    end
+    for j in 1:columns
+        total = zero(T)
+        @inbounds @simd for i in 1:rows
+            total += out[i, j]
+        end
+        @inbounds @simd for i in 1:rows
+            out[i, j] /= total
+        end
+    end
+    out
 end
 
 # The per-step output type of a scan step applied to these argument types. An
@@ -1578,6 +1630,16 @@ end
 @inline function _lane_gathered(A::Union{Array,SubArray{<:Any,<:Any,<:Array}},
                                 I::Vararg{_LaneIndex})
     all(index -> index isa Integer, I) && return A[I...]
+    if A isa SubArray && length(I) == ndims(A)
+        # Keep the existing view as the parent. Flattening it with `view`
+        # indexes its parent indices, allocating a new index vector for a
+        # gather such as `view(x, 2:n)[rows]`. The nested view reads the same
+        # entries without that copy. One index per dimension needs no parent
+        # reshape; other arities keep Base.view's normalization below.
+        J = map(index -> Base.unalias(A, index), to_indices(A, I))
+        checkbounds(A, J...)
+        return Base.SubArray(A, J)
+    end
     view(A, I...)
 end
 
@@ -2634,9 +2696,19 @@ Base.@nospecializeinfer function _add_recipe!(g::Graph,
         end
     end
 
+    _push_recipe!(g, ins, outs, op, recipe_cost, cse_key, effectful, source)
+end
+
+# Append a recipe as given, with no structural CSE lookup. A copy of a whole
+# graph (`rename`) keeps apart the recipes its source keeps apart: its aliases
+# are copied first, so a lookup could join two recipes that the source added
+# before an alias made their inputs one class.
+Base.@nospecializeinfer function _push_recipe!(g::Graph, ins::Tuple, outs::Tuple,
+        @nospecialize(op), cost::Float64, @nospecialize(cse_key), effectful::Bool,
+        @nospecialize(source))
     for v in ins; _register!(g, v); end
     for v in outs; _register!(g, v); end
-    r = Recipe(length(g.recipes) + 1, ins, outs, op, recipe_cost, cse_key,
+    r = Recipe(length(g.recipes) + 1, ins, outs, op, cost, cse_key,
                effectful, source)
     push!(g.recipes, r)
     _index_producers!(g, r)

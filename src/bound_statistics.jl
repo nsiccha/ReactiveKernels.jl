@@ -365,6 +365,34 @@ _ls_index(S) = S[2]
 _ls_terms(S) = S[3]
 _ls_offsets(S) = S[4]
 
+# A coefficient that is the same number on every row: a literal, or an
+# operation over such coefficients. A bound column is data, whatever it holds.
+_ls_constant_coefficient(c::Real) = true
+_ls_constant_coefficient(c::Tuple) = first(c) !== :data &&
+    all(_ls_constant_coefficient, Base.tail(c))
+_ls_constant_coefficient(c) = false
+
+# Whether a location's design has dependent columns in every binding: two
+# terms, each a live value times its coefficient with no data matrix, whose
+# coefficients are both constant or are the same expression of bound data.
+# Their columns are then proportional on the rows of every block, whether the
+# live value is read as is or gathered through the index:
+#
+#     a .+ z[group]              a global intercept beside group intercepts
+#     b .* x .+ w[group] .* x    a slope beside the groups' slopes on one column
+#
+# The statistics of such a design are refused at every binding
+# (`_ls_statistics_mixed`, `_ls_block!`), and by a numerical rank test that
+# roundoff can mislead, so the plan does not try them: the plate stays an
+# ordinary plate. A term read through a data matrix, and columns that only
+# some data make dependent, are decided by the binding as before.
+function _ls_never_independent(S)
+    direct = Any[coefficient for (coefficient, _, matrix) in _ls_terms(S) if matrix == 0]
+    any(i -> any(j -> _ls_proportional(direct[i], direct[j]), 1:i-1), eachindex(direct))
+end
+_ls_proportional(a, b) =
+    (_ls_constant_coefficient(a) && _ls_constant_coefficient(b)) || a == b
+
 # A coefficient's value at row `i`: a number is the same on every row.
 @inline _ls_at(x::Number, i) = x
 @inline _ls_at(x::AbstractVector, i) = x[i]
@@ -1088,6 +1116,10 @@ function _partial_bound_statistics(p::Plan, bound_values::Vector{Value})
     for r in candidates
         total = _authored_plate_sum_recipe(p, r)
         rewrite = _ls_plate_rewrite(p, r, total, dataonly, wanted)
+        # No binding of such a design has usable statistics: no region, no
+        # fit at binding, and the rows keep what a plate without statistics
+        # has (their grouping by repeated rows among it).
+        rewrite !== nothing && _ls_never_independent(rewrite.S) && continue
         # A location that reads a matrix product or a gather keeps the lazy
         # location: its rows pay for that product or gather on every call.
         # One whose terms are live numbers times bound columns is a loop over
@@ -1241,6 +1273,49 @@ struct _LSRegion{K}
 end
 (r::_LSRegion)(args...) = r.kernel(args...)
 _embedded_kernel(r::_LSRegion) = r.kernel
+
+# The region of recipe `r` with the plates of its kept arm prepared at binding
+# (`_partial_plate_recipe`, as the inner-plate pass prepares a plate outside a
+# region): each reads its bound-only cell values from caches, which become
+# inputs of the region, bound in front of it by the caller. Without this the
+# kept arm ran every cell as written, checks included, while the same plate
+# outside a region had them decided at binding. Both arms take the caches, so
+# the region stays one program for a usable and a refused binding; the arm
+# with the statistics does not read them. The rebuilt region follows from the
+# plates' keys, never from the cached data, and is kept with them
+# (`_PlateRewrites`), as a closed marker's region is (`_ls_pending_close!`).
+# `nothing` when no plate of the kept arm has anything bound to prepare.
+function _ls_region_prepared(g::Graph, r::Recipe, known, rewrites, one_object::Set{ValueId})
+    region = r.op::_LSRegion
+    kept = Recipe[]
+    cache_values, cache_data, keys = Value[], Any[], Any[]
+    for q in region.literal.recipes
+        if q.op isa _AuthoredPlateOp
+            specialized = _partial_plate_recipe(g, q, known, q.op, rewrites, one_object)
+            # A plate whose whole result is a bind-time value stays as it is.
+            if specialized !== nothing && specialized.recipe !== nothing
+                push!(kept, specialized.recipe)
+                append!(cache_values, specialized.cache_values)
+                append!(cache_data, specialized.cache_data)
+                push!(keys, specialized.key)
+                continue
+            end
+        end
+        push!(kept, q)
+    end
+    isempty(keys) && return nothing
+    key = (:least_squares_region, r.id, Tuple(keys))
+    recipe = rewrites === nothing ? nothing : _plate_rewrite(rewrites, key)
+    if recipe === nothing
+        arm(q, recipes) = _partial_subplan(
+            Plan(g, q.have, q.want, q.recipes, q.producer, q.cost, q.candidates),
+            vcat(q.have, cache_values), q.want, recipes)
+        recipe = _ls_make_region(r.id, arm(region.fast, region.fast.recipes),
+            arm(region.literal, kept), region.statistics, r.cost, r.effectful)
+        rewrites === nothing || (recipe = _plate_rewrite!(rewrites, key, recipe))
+    end
+    (; recipe, cache_values, cache_data, key)
+end
 
 # Build one arm: usable locations replace their exclusive authored producers;
 # the literal arm drops the statistics calls and restores authored locations.
@@ -1494,8 +1569,12 @@ function _lower_bound_statistics_native(body::Expr, ops)
         end
         location === nothing && return ex
         args = copy(block.args)
-        args[at] = Expr(:(=), partial, Expr(:call, GlobalRef(@__MODULE__, :_plate_total_add), partial,
-            Expr(:call, GlobalRef(@__MODULE__, :_ls_rss), location)))
+        # The factoring guard also reads the cell term's type. Keep that
+        # binding when the statistics replace its loop.
+        term = Any[s for s in cellbody.args if !(s isa LineNumberNode)][end-1].args[1]
+        args[at] = Expr(:block,
+            Expr(:(=), term, Expr(:call, GlobalRef(@__MODULE__, :_ls_rss), location)),
+            Expr(:(=), partial, Expr(:call, GlobalRef(@__MODULE__, :_plate_total_add), partial, term)))
         Expr(:if, ex.args[1], Expr(:block, args...))
     end
 end
@@ -1533,10 +1612,37 @@ function _ls_factored_pair(cellbody::Expr, index::Symbol, partial::Symbol, root)
     t = value(term.args[2])
     _ls_is_call(t, Base.:^, 2) && t.args[3] == 2 || return nothing
     d = value(t.args[2])
-    _ls_is_call(d, Base.:-, 2) || return nothing
-    a, b = (x isa Symbol ? get(reads, x, nothing) : nothing for x in d.args[2:3])
-    a === nothing || b === nothing || a === b ? nothing : (a, b)
+    # `a - b`, or the same difference as two signed reads with unit
+    # coefficients, `1.0 * a + -1.0 * b` (RKPPL's `Float64` port adapters,
+    # `_float64_port`): each product by 1.0 or -1.0 and each `a + (-b)` is
+    # exact, so the square is `(a - b)^2` bit for bit.
+    terms = _ls_is_call(d, Base.:-, 2) ? ((d.args[2], 1), (d.args[3], -1)) :
+            _ls_is_call(d, Base.:+, 2) ? ((d.args[2], 1), (d.args[3], 1)) : nothing
+    terms === nothing && return nothing
+    signed = map(terms) do (x, s)
+        y, u = _ls_unit_signed(value(x), value)
+        (y isa Symbol ? get(reads, y, nothing) : nothing, s * u)
+    end
+    (a, sa), (b, sb) = signed
+    a === nothing || b === nothing || a === b || sa == sb ? nothing :
+        sa > 0 ? (a, b) : (b, a)
 end
+
+# `x` with the sign of a unit coefficient: `-x`, `c * x` or `x * c` with `c`
+# a literal 1 or -1 (or its negation) give `(x, ±1)`; anything else `(x, 1)`.
+function _ls_unit_signed(x, value)
+    _ls_is_call(x, Base.:-, 1) && return (value(x.args[2]), -1)
+    if _ls_is_call(x, Base.:*, 2)
+        for (c, y) in ((x.args[2], x.args[3]), (x.args[3], x.args[2]))
+            u = _ls_unit_sign(c)
+            u === nothing || return (value(y), u)
+        end
+    end
+    (x, 1)
+end
+_ls_unit_sign(c::Real) = isone(c) ? 1 : isone(-c) ? -1 : nothing
+_ls_unit_sign(c) = _ls_is_call(c, Base.:-, 1) ?
+    (u = _ls_unit_sign(c.args[2]); u === nothing ? nothing : -u) : nothing
 
 # The residual recipes without the constants that only a rewritten location
 # read: statistics an unusable binding's residual does not read, and the index

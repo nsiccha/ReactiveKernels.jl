@@ -313,6 +313,22 @@ function _kernel_signature_callable(
     _KernelSignatureCallable(target, signature)
 end
 
+_kernel_batched_signature_callable(target, signature) =
+    _kernel_signature_callable(target, signature)
+function _kernel_batched_signature_callable(
+    target, signature::_KernelCallSignature{P,K,M,T},
+) where {P,K,M,T}
+    batched = batched_ports(target)
+    # The outer signature resolves defaults/keywords for the whole call.
+    # Its scalar declaration checks still apply to shared inputs; batched
+    # inputs are checked by the unchanged scalar graph at each position.
+    # Keep this in the signature so copies and prepare_into retain the rule.
+    types = Tuple{(name in batched ? Any : T.parameters[index]
+                   for (index, name) in enumerate((P..., K...)))...}
+    lifted = _kernel_call_signature(Val(P), Val(K), Val(M), signature.defaults, types)
+    _kernel_signature_callable(target, lifted)
+end
+
 function Base.show(io::IO, spec::KernelSpec)
     have = join(string.(spec.have_names), ", ")
     want = join(string.(spec.want_names), ", ")
@@ -495,6 +511,20 @@ function _kernel_provenance_key(recipe::Recipe)
     end
     (:kernel_plain_op, op, recipe.cost, map(valtype, recipe.outputs))
 end
+
+# The key of one of the two identity recipes around a guarded call's private
+# boundary (`_kernel_add!`): `:entry` reads the child's result into the
+# boundary, `:exit` reads the boundary into the call's result. A splice of the
+# caller clones each with this key, so structural CSE merges it only with the
+# same recipe of another invocation over the same value, whose check then also
+# reads the merged boundary. Under the plain identity key the boundary's
+# synthesized inverse (`child_result = identity(boundary)`,
+# `_kernel_synthesize_inverse_edges!`) merged with the exit: the child's
+# unchecked result joined the call's result, the child's own producer then
+# computed that result without the boundary, and the plan left out the
+# argument check. The output type rides along as in the plain key.
+_call_boundary_key(role::Symbol, output::Value) =
+    (:authored_call_boundary, role, (valtype(output),))
 
 # Endpoint signature types are unique per generated endpoint view; these
 # checks need only the signature's kind.
@@ -681,12 +711,14 @@ Base.@nospecializeinfer function _kernel_add!(
                 # the caller's output has a different alternative producer.
                 boundary = value!(graph, gensym(:checked_call), valtype(result))
                 _add_recipe!(graph, (result,), (boundary,), identity, 0.0,
-                             nothing, false, Expr(:call, GlobalRef(Base, :identity), result.name))
+                             _call_boundary_key(:entry, boundary), false,
+                             Expr(:call, GlobalRef(Base, :identity), result.name))
                 push!(guard_anchors, boundary)
                 result = boundary
             end
             _add_recipe!(graph, (result,), (actual,), identity, guarded ? 0.0 : 1.0,
-                         nothing, false, Expr(:call, GlobalRef(Base, :identity), result.name))
+                         guarded ? _call_boundary_key(:exit, actual) : nothing, false,
+                         Expr(:call, GlobalRef(Base, :identity), result.name))
         elseif root in cloned_ids &&
            (result_type == valtype(graph.values[canon_id(graph, actual.id)]) ||
             result_type === Any && !(canon_id(child_graph, formal.id) in child_read))
@@ -1653,6 +1685,8 @@ function _kernel_scope_assignments!(names::Set{Symbol}, ex)
     names
 end
 
+# A caller without ports (a `@traceable` method) records no port types.
+_kernel_note_endpoint_port_type!(::Nothing, actual::Symbol, formal) = nothing
 function _kernel_note_endpoint_port_type!(local_types, actual::Symbol, formal)
     T = valtype(formal)
     # An untyped child formal places no type constraint on the caller port.
@@ -1865,7 +1899,16 @@ function _kernel_inline_endpoint_call(endpoint::KernelSpec, endpoint_name,
             # recipes spliced from a differently scoped child endpoint. A
             # validated bare function operation also keeps its defining module.
             actual_inputs = Any[expr_of[canon_id(g, v.id)] for v in r.inputs]
-            inlined = Expr(:call, QuoteNode(r.op), actual_inputs...)
+            # A nested operation's companion has execution copies of its
+            # embedded objects. Keep the recipe source on the provenance
+            # wrapper so source translators can recover those objects even
+            # after this recipe no longer belongs to the caller's plan.
+            op = r.op
+            if op isa _KernelSourceOp
+                op = _KernelSourceOp(Val(op.token), Val(op.form), op.f,
+                    op.ignored_throws, op.call_identity, op.mod, r.source)
+            end
+            inlined = Expr(:call, QuoteNode(op), actual_inputs...)
             outs = Symbol[bind_name(v) for v in r.outputs]
             for (v, temp) in zip(r.outputs, outs)
                 expr_of[canon_id(g, v.id)] = temp
@@ -1965,10 +2008,13 @@ end
 # Resolve a numerical graph call without confusing a callable caller port
 # with a same-named module binding. Generated object endpoints use this same
 # path, so argument lifting and child-value lifting have one graph boundary.
-function _kernel_called_spec(ex, mod, locals, nested_specs)
+# `scoped` are the names the enclosing loops, generators, closures and `let`
+# blocks bind: a callee one of them names is that value, as in Julia, and
+# never the module's graph of the same name.
+function _kernel_called_spec(ex, mod, locals, nested_specs, scoped = ())
     ex isa Expr && ex.head === :call && !isempty(ex.args) || return nothing
     callee = ex.args[1]
-    callee isa Symbol && callee in locals && return nothing
+    callee isa Symbol && (callee in locals || callee in scoped) && return nothing
     generated = callee isa Symbol ? get(nested_specs, callee, nothing) : nothing
     spec = generated === nothing ?
         (mod isa Module ? _kernel_resolve_binding(mod, callee) : nothing) : generated
@@ -2123,16 +2169,21 @@ end
 
 function _kernel_constructed_endpoint(ex, mod, locals::Set{Symbol},
                                       nested_specs::Dict{Symbol,Any},
-                                      local_types::Dict{Symbol,Any};
+                                      local_types::Union{Nothing,Dict{Symbol,Any}};
                                       context = "inside @kernel",
                                       materialized = Tuple{Symbol,Any,Any}[],
                                       cell_locals::Set{Symbol} = Set{Symbol}(),
                                       straight::Bool = true,
+                                      graph_body::Bool = false,
                                       scoped::Set{Symbol} = Set{Symbol}(),
                                       endpoint_cache = IdDict{Any,Dict{Any,KernelSpec}}(),
                                       lift_scope::Union{Nothing,Symbol} = nothing,
                                       boundary_types = Dict{Symbol,Vector{Any}}())
     ex isa Expr || return ex, nothing
+    # A recipe block executes its statements in order: lifting a child call
+    # out of it would read arguments before preceding local assignments.
+    # Only a plate's outer graph body declares independently planned recipes.
+    straight = straight && (graph_body || ex.head !== :block)
     # Nested endpoints recurse with different scopes. Infer each walk on its
     # own so Julia can retain its native code when building a package image.
     return Base.inferencebarrier(_kernel_constructed_endpoint)(
@@ -2386,7 +2437,7 @@ function _kernel_constructed_endpoint(ex::Expr, mod, locals, nested_specs, local
     child_types = Any[]
     child_scoped = _kernel_is_scope_expr(ex) ?
         _kernel_scope_binders!(copy(scoped), ex) : scoped
-    # A lazy branch block remains inside its recipe closure. Its assignments
+    # A structured block remains inside its recipe closure. Its assignments
     # are local values, not exposed caller ports, just like assignments in a
     # loop or `let` body. Keep endpoint arguments that read them in place.
     if !straight && ex.head === :block
@@ -2409,7 +2460,7 @@ function _kernel_constructed_endpoint(ex::Expr, mod, locals, nested_specs, local
         # no callable binding. A multi-output child lifts to its tuple value
         # (`child(x)[1]`). Lazy arms and deferred lexical scopes retain their
         # evaluation position (`_kernel_straight_child`).
-        child_spec = _kernel_called_spec(child, mod, locals, nested_specs)
+        child_spec = _kernel_called_spec(child, mod, locals, nested_specs, scoped)
         if straight && _kernel_straight_child(ex, i) && child_spec !== nothing
             endpoint_port = _kernel_lifted_port(locals, lift_scope,
                 _kernel_lifted_call_name(child.args[1], child_spec, nested_specs))
@@ -2421,7 +2472,7 @@ function _kernel_constructed_endpoint(ex::Expr, mod, locals, nested_specs, local
         push!(child_types, child_type)
     end
     rewritten_ex = Expr(ex.head, rewritten...)
-    spec = _kernel_called_spec(rewritten_ex, mod, locals, nested_specs)
+    spec = _kernel_called_spec(rewritten_ex, mod, locals, nested_specs, scoped)
     if straight && spec !== nothing &&
        all(arg -> !(arg isa Expr && arg.head in (:parameters, :kw, :(...))),
            rewritten[2:end])
@@ -2788,7 +2839,7 @@ function _kernel_plate_cell_spec(scalar_body, formals::Vector{Symbol},
     rewritten, inferred = _kernel_constructed_endpoint(
         scalar_body, mod, scope, nested_specs, local_types;
         context = "inside plate", materialized = materialized,
-        cell_locals = cell_locals, endpoint_cache = endpoint_cache)
+        cell_locals = cell_locals, graph_body = true, endpoint_cache = endpoint_cache)
     signature = Tuple{Symbol,Any}[
         (name, get(local_types, name, GlobalRef(Core, :Any))) for name in formals]
     scalar_graph_body = _kernel_expression_result_body(
@@ -3176,8 +3227,17 @@ end
 # generators and closures are not entered, and the parts apply the authored
 # operations to the same operands, so values are unchanged. `kernel` itself
 # when nothing splits.
+#
+# A step that owns a plate, a scan or an embedded kernel is not split. Scan
+# lowerings embed the step's own body, so `prepare` has already lowered that
+# nested region into it. Preparing the split step with one operation per recipe
+# would put the region back as a call of its fallback loop, and its sources no
+# longer pair with the step's recipes. The plan's operations decide this: a
+# lowered step's operation table can coincide with its recipe count.
 function _scan_split_shared(kernel, atomic, history::Bool)
     p = kernel.plan
+    any(r -> r.op isa _LoweredOnlyOp || _embedded_kernel(r.op) !== nothing,
+        p.recipes) && return kernel
     shared = Set{ValueId}(canon_id(p.graph, p.have[i].id)
                           for i in 2:(length(p.have) - history) if i in atomic)
     isempty(shared) && return kernel
@@ -3368,7 +3428,9 @@ end
 # scalar and mixed literals off the generic methods SparseArrays substitutes
 # for Base's (core.jl).  Base's `*` likewise calls `_native_mul`, which
 # computes a matrix product BLAS cannot take with a typed loop instead of
-# LinearAlgebra's generic `mul!` (core.jl).  A
+# LinearAlgebra's generic `mul!` (core.jl). LogExpFunctions' `softmax` calls
+# a dense column companion that retains other arrays and dimensions through
+# the original function, with its keyword arguments. A
 # callee that a port or local shadows keeps its own meaning, as does a
 # function that merely shares the name; bracket syntax always means Base's
 # functions, as in Julia.
@@ -3377,11 +3439,12 @@ function _kernel_native_calls(ex, mod, shadowed::Set{Symbol})
     ex.head in (:quote, :inert, :meta, :macrocall) && return ex
     ex.head in (:hcat, :vcat) && (ex = _array_literal_call(ex))
     args = Any[_kernel_native_calls(arg, mod, shadowed) for arg in ex.args]
-    if ex.head === :call && !isempty(args) &&
-           !any(arg -> arg isa Expr && arg.head === :parameters, args)
+    if ex.head === :call && !isempty(args)
         callee = ex.args[1]
         replacement = _native_callee_shadowed(callee, shadowed) ? nothing :
             _native_callee_replacement(callee, mod)
+        has_keywords = any(arg -> arg isa Expr && arg.head === :parameters, args)
+        has_keywords && replacement !== :_native_softmax && (replacement = nothing)
         replacement === nothing ||
             return Expr(:call, GlobalRef(@__MODULE__, replacement), args[2:end]...)
     end
@@ -3399,6 +3462,7 @@ _native_function_replacement(fn) =
     fn === Base.vcat ? :_native_vcat :
     fn === Base.hvcat ? :_native_hvcat :
     fn === Base.exp ? :_native_exp :
+    fn === LogExpFunctions.softmax ? :_native_softmax :
     fn === Base.:* ? :_native_mul : nothing
 function _native_callee_replacement(callee, mod)
     if callee isa GlobalRef
@@ -3587,6 +3651,16 @@ nested Base fold (the compiler page, "Lowering and emitted ABI"). The method's
 source is recorded for source-reading compilers ([`jax_source`](@ref)), and an
 `on_error = :ignore` preparation calls its throw-stripped twin.
 
+A call of a kernel-object endpoint (`normal(m, s).logpdf(x)`, or
+`standard_normal.logpdf(z)` for an object without owner ports) and a call of a
+kernel the module binds are lowered where they are written, as in a lazy arm
+or a loop of an `@kernel` body: the endpoint's recipes run at that position
+each time the method reaches it, natively and in the recorded source. The
+object or kernel is the one the module binds when the method is defined, and
+the owner and endpoint argument counts are checked then. A name the method
+binds (an argument, a local, a loop variable or a closure parameter) keeps its
+own meaning. Each argument value must have its endpoint port's declared type.
+
 Supported: positional arguments with optional defaults, a trailing Vararg
 argument (`args...`, `args::T...`, `args::Vararg{T,N}`, whose name the
 recorded source reads as the tuple of the trailing arguments, as the method
@@ -3677,11 +3751,40 @@ function _traceable_definition(def, mod::Module)
         parameter isa Expr && parameter.head in (:<:, :>:) && (parameter = parameter.args[1])
         parameter isa Symbol && push!(names, parameter)
     end
+    body = _traceable_graph_calls(body, mod, names)
     sourcebody = _traceable_tail_body(_traceable_without_hints(body), signature)
     native = Expr(def.head, def.args[1], _kernel_native_body(body, mod, names))
     ignored = _kernel_ignored_traceable_methods(callee, formals, wheres, body, mod, names)
     source = _traceable_source_method(callee, formals, wheres, sourcebody, mod)
     esc(Expr(:block, _documentable(native), ignored..., source..., callee))
+end
+
+# The graph calls of a `@traceable` body, lowered where they are written: a
+# constructed kernel-object endpoint (`normal(m, s).logpdf(x)`), an endpoint
+# of an object without owner ports (`standard_normal.logpdf(z)`) and a call of
+# a `KernelSpec` the module binds. A method has no recipe position to splice a
+# graph into, so every position is lowered as a lazy arm or a closure of an
+# `@kernel` body is (`_kernel_constructed_endpoint` with `straight = false`):
+# the endpoint's planned recipes become source at the call, which Julia
+# evaluates each time it reaches that position, and the same source is what
+# the method records for source readers. Without this the method ran Julia's
+# own `normal(m, s)`, which binds kernel-valued ports and rejects numbers.
+#
+# A method has no caller ports, so the walk takes none and records no port
+# types. `names` are the method's formals and `where` parameters. A callee one
+# of them or a name the body assigns shadows keeps its own meaning, as for the
+# native rewrites (`_kernel_native_body`), and so does one an inner loop,
+# closure or `let` binds; the first set is not flow-sensitive. An argument is
+# read in place whatever it names (a formal, a local or a module binding), as
+# in any method: every symbol of the body is a readable name.
+function _traceable_graph_calls(body, mod, names)
+    body isa Expr || return body
+    rewritten, _ = _kernel_constructed_endpoint(
+        body, mod, Set{Symbol}(), Dict{Symbol,Any}(), nothing;
+        context = "inside @traceable", straight = false,
+        scoped = _local_symbols!(Set{Symbol}(names), body),
+        cell_locals = _kernel_collect_symbols!(Set{Symbol}(), body))
+    rewritten
 end
 
 # The authored method, marked for a preceding docstring to document it.
@@ -4386,8 +4489,8 @@ end
 # or index, as `_kernel_hoist_cell_invariants` lifts) that reads some but
 # fewer of the expression's arguments than its nearest enclosing such
 # subexpression, and does work worth caching. A separate decomposition with
-# `factors=true` retains sums, indexed reads and eager broadcast operands
-# for cell factor queries. For any bound set, the maximal
+# `factors=true` retains sums, indexed reads, eager broadcast operands and the
+# broadcast operands of undotted array arithmetic for cell factor queries. For any bound set, the maximal
 # data-only subexpressions are exactly the split nodes whose arguments are all
 # bound and whose enclosing split node (or root) reads a live one.
 #
@@ -4509,6 +4612,17 @@ _cell_sum_source(ex) = ex isa Expr && ex.head === :call && length(ex.args) == 2 
 _cell_index_source(ex) = ex isa Expr && (ex.head === :ref ||
     ex.head === :call && _kernel_split_callee_name(ex.args[1]) === :getindex)
 
+# An operand of an undotted `+`, `-`, `*`, `/` or `\` that is a broadcast
+# (`-((t ./ theta) .^ omega)`, `s * (a .+ b)`) or another such call
+# (`s * a - a / s`): Base's elementwise array arithmetic reads it by name
+# (`_cell_arithmetic_form`), so a cell computes it at its rows once it is
+# outlined (`_cell_outline_nodes`). The call materializes a broadcast operand
+# either way, so no fusion is lost.
+_cell_arithmetic_call(ex) = ex isa Expr && ex.head === :call && !isempty(ex.args) &&
+    _symbol_in(_kernel_split_callee_name(ex.args[1]), (:+, :-, :*, :/, :\))
+_cell_arithmetic_operand(parent, child) = _cell_arithmetic_call(parent) &&
+    (_cell_dotted(child) || _cell_arithmetic_call(child))
+
 """
     _kernel_split_nodes(ex, ports; factors = false) -> nothing | (; root, nodes)
 
@@ -4554,6 +4668,7 @@ function _kernel_split_nodes(ex, ports::Vector{Symbol}; factors::Bool = false)
                 reduction = factors && (_cell_sum_source(e) || _cell_sum_source(child) ||
                     (in_sum && _cell_named_operand(e, child)) ||
                     (_cell_dotted(e) && !_cell_dotted(child)) ||
+                    _cell_arithmetic_operand(e, child) ||
                     _cell_index_source(e) || _cell_index_source(child))
                 fused_child = factors && _cell_dotted(e) && _cell_dotted(child)
                 if !fused_child && !isempty(reads) && issubset(reads, enclosing) &&
@@ -6018,15 +6133,17 @@ _kernel_shaped(::_KernelWantShape{S,N}, kernel) where {S,N} =
 @inline _kernel_shaped_call(kernel::_ShapedKernel, args, kwargs::NamedTuple) =
     _kernel_shape_result(kernel, kernel.target(args...; kwargs...))
 
-@generated function _kernel_shape_result(::_ShapedKernel{S,N}, out) where {S,N}
-    # A one-value boundary returns its value bare.
-    _kernel_shape_expr(S, N == 1 ? :((out,)) : :out)
-end
+# The generator runs in its definition world, so define its helpers first.
 _kernel_shape_expr(position::Int, flat) = :(getfield($flat, $position))
 _kernel_shape_expr(shape::Tuple, flat) =
     Expr(:tuple, (_kernel_shape_expr(x, flat) for x in shape)...)
 _kernel_shape_expr(shape::NamedTuple, flat) =
     :(NamedTuple{$(keys(shape))}($(_kernel_shape_expr(Tuple(shape), flat))))
+
+@generated function _kernel_shape_result(::_ShapedKernel{S,N}, out) where {S,N}
+    # A one-value boundary returns its value bare.
+    _kernel_shape_expr(S, N == 1 ? :((out,)) : :out)
+end
 
 inputs(kernel::_ShapedKernel) = inputs(kernel.target)
 outputs(kernel::_ShapedKernel) = outputs(kernel.target)
@@ -6138,6 +6255,10 @@ positional over the remaining HAVE ports in their selected order. The authored
 signature convenience layer (positional defaults and keywords) applies only to
 unbound default-boundary preparations.
 
+Names that alias one graph value may all be bound when their supplied values
+have the same type and are `isequal`; the value is bound once. Conflicting
+values for one graph value raise `ArgumentError`, including on a rebinding.
+
 `exemplars` follows [`prepare`](@ref) on a `Plan`: it opts into native type
 evidence for the remaining positional HAVE ports after binding.
 
@@ -6232,16 +6353,17 @@ function prepare_nonallocating(spec::KernelSpec, exemplars...;
                                have = _KERNEL_DEFAULT_BOUNDARY,
                                want = _KERNEL_DEFAULT_BOUNDARY, passes = (),
                                bound = NamedTuple(), simplify = nothing,
-                               bound_statistics = nothing)
+                               bound_statistics = nothing, type_stability = nothing,
+                               type_stability_level = nothing)
     isempty(bound) || return prepare_nonallocating(spec.graph, exemplars...;
         have = _kernel_selection(spec, have, spec.have_names, :have),
         want = _kernel_selection(spec, want, spec.want_names, :want),
         passes = passes, bound = _kernel_bound_pairs(spec, bound), simplify,
-        bound_statistics)
+        bound_statistics, type_stability, type_stability_level)
     prepared = prepare_nonallocating(spec.graph, exemplars...;
         have = _kernel_selection(spec, have, spec.have_names, :have),
         want = _kernel_selection(spec, want, spec.want_names, :want),
-        passes = passes, simplify)
+        passes = passes, simplify, type_stability, type_stability_level)
     have === _KERNEL_DEFAULT_BOUNDARY || return prepared
     _kernel_signature_callable(prepared, spec.call_signature)
 end
@@ -6260,12 +6382,12 @@ function replica(spec::KernelSpec;
     prepared = prepare(plan(spec; have = have, want = want); passes = passes)
     replicated = replica(prepared; batched = batched)
     have === _KERNEL_DEFAULT_BOUNDARY || return replicated
-    _kernel_signature_callable(replicated, spec.call_signature)
+    _kernel_batched_signature_callable(replicated, spec.call_signature)
 end
 
 function replica(callable::_KernelSignatureCallable; batched)
     replicated = _replica(callable.target, batched)
-    _kernel_signature_callable(replicated, callable.signature)
+    _kernel_batched_signature_callable(replicated, callable.signature)
 end
 
 """
@@ -6278,7 +6400,10 @@ carry one shared trailing batch axis; all other HAVE ports are shared by every
 position. A scalar batched port becomes a vector, a rank-`r` array batched port
 becomes rank-`r + 1`, and every selected output is stacked on the same trailing
 axis. Tuple and named-tuple trees preserve their structure and stack each
-numeric leaf. Untyped ports infer their rank from the actual batch container;
+number or array leaf. An array-valued cell keeps its shape and is copied into
+the outer stack: member arrays can differ in shape between members and
+positions. The outer array shape and element type must agree across positions.
+Untyped ports infer their rank from the actual batch container;
 known numeric annotations retain strict rank checks. `batched` may be one port
 name or a tuple of names; those names must be
 unique and agree on the batch length.
@@ -6359,7 +6484,7 @@ function prepare_batched(spec::KernelSpec;
         vectorize(prepared; batched, reuse, schedule)
     end
     have === _KERNEL_DEFAULT_BOUNDARY || return replicated
-    _kernel_signature_callable(replicated, spec.call_signature)
+    _kernel_batched_signature_callable(replicated, spec.call_signature)
 end
 
 """
@@ -6413,7 +6538,7 @@ end
 function vectorize(@nospecialize(callable::_KernelSignatureCallable); batched, reuse = false,
                    schedule = nothing, simplify = nothing)
     replicated = vectorize(callable.target; batched, reuse, schedule, simplify)
-    _kernel_signature_callable(replicated, callable.signature)
+    _kernel_batched_signature_callable(replicated, callable.signature)
 end
 
 "Names of HAVE ports carrying the shared trailing batch axis."
@@ -6757,7 +6882,15 @@ Base.@nospecializeinfer function rename(@nospecialize(spec::KernelSpec),
     end
     values = _kernel_clone_value_map!(graph, new_ports, spec, port_name)
     _kernel_clone_aliases!(graph, values, spec)
-    _kernel_clone_recipes!(graph, values, spec, _KeyedRecipes())
+    # The same recipes, each with its own `cse_key`. The provenance keys that a
+    # splice assigns (`_kernel_clone_recipes!`) would merge recipes this graph
+    # keeps apart: an authored call's checked boundary with its synthesized
+    # inverse, which joined the caller's value to the unchecked child result.
+    for recipe in spec.graph.recipes
+        _push_recipe!(graph, Tuple(values[v.id] for v in recipe.inputs),
+                      Tuple(values[v.id] for v in recipe.outputs), recipe.op,
+                      recipe.cost, recipe.cse_key, recipe.effectful, recipe.source)
+    end
     _kernel_clone_checks!(graph, values, spec.graph)
     _kernel_reindex_producers!(graph)
     KernelSpec(graph, new_ports, new_order,

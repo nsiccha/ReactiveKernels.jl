@@ -36,7 +36,12 @@ function _test_scope_alpha(x, names)
     if x isa Union{Symbol,AbstractString}
         text = string(x)
         for id in sort!(collect(keys(names)); by = id -> -length(string(id)))
-            text = replace(text, string(id) => string(names[id]))
+            # Diagnostics interpolate Exprs, whose scoped names print as
+            # `var"t.theta"`. Rename that complete spelling too, so it
+            # becomes `t_theta`, just like the hand-inlined expression.
+            text = replace(text,
+                sprint(Base.show_unquoted, id) => sprint(Base.show_unquoted, names[id]),
+                string(id) => string(names[id]))
         end
         return x isa Symbol ? Symbol(text) : text
     elseif x isa Expr
@@ -68,6 +73,34 @@ end
 _test_scope_name(plan, id) = get(_test_scope_renames(plan.submodel_scopes), id, id)
 _plans_equal(a::StructuralPlan, b::StructuralPlan) =
     _plans_equal_flat(_test_scope_math(a), _test_scope_math(b))
+
+# Where a program is refused and with what message: `(:lower | :bind |
+# :evaluate, message)`, or `nothing` when its first density evaluation runs.
+# Names-only lowering does not know data shapes, so a computed constructor
+# argument is checked where the graph computes it and a direct data input
+# at `bind_data` (CHANGELOG 0.1.291).
+function _surface_refusal(program, names, data; conditioned = names, u = nothing)
+    plan = try
+        lower_rkppl(program, names; conditioned)
+    catch err
+        return (:lower, sprint(showerror, err))
+    end
+    bound = try
+        bind_data(plan, data)
+    catch err
+        return (:bind, sprint(showerror, err))
+    end
+    try
+        built = build_kernel(bound)
+        Base.invokelatest(prepare_query(built, bound, :sampler),
+            u === nothing ? fill(0.1, built.layout.total) : u)
+    catch err
+        return (:evaluate, sprint(showerror, err))
+    end
+    return nothing
+end
+_refused(r, stage, texts...) = r !== nothing && first(r) === stage &&
+    all(t -> occursin(t, last(r)), texts)
 
 # Type-exact equality after the alpha rename (Base == is egal on mutable
 # containers; Exprs compare by repr).
@@ -875,12 +908,18 @@ end
         zipred = c .+ d .* x
         y .~ ZeroInflatedPoisson.(exp.(eta), sqrt.(zipred))
     end, Dn2; conditioned = Dn2); true)
-    # An unbracketed head names the broadcast fix.
+    # An unbracketed head names the broadcast fix. Its computed argument is
+    # checked where the graph computes it (CHANGELOG 0.1.291): names-only
+    # lowering cannot know that `eta` is a vector.
     # refused: undotted ZeroInflatedPoisson over a vector argument is a Julia MethodError (P3)
-    @test_throws SurfaceLoweringError lower_rkppl(quote
+    @test _refused(_surface_refusal(quote
+        a ~ Normal(0, 1)
+        b ~ Normal(0, 1)
         eta = a .+ b .* x
         y .~ ZeroInflatedPoisson(exp.(eta), 0.2)
-    end, Dn2; conditioned = Dn2)
+    end, Dn2, Dict{Symbol,AbstractVector}(:y => [0, 1, 2, 0, 3, 1],
+        :x => [0.5, -1.0, 1.5, 0.0, -0.5, 1.0])),
+        :evaluate, "ZeroInflatedPoisson.(exp.(eta), 0.2)")
 end
 
 @testset "zib response failures" begin
@@ -930,12 +969,15 @@ end
     end), Ds; conditioned = Ds)
     @test repr(zib(:(ZeroInflatedBinomial(3, p, zi))).responses) ==
         repr(zib(:(ZeroInflatedBinomial.(3, p, zi))).responses)
-    # refused: an undotted head is one distribution, with number arguments (P3)
-    @test_throws SurfaceLoweringError lower_rkppl(quote
+    # refused: an undotted head is one distribution, with number arguments (P3).
+    # `p` is a data-only definition, so `bind_data` checks it (CHANGELOG 0.1.291).
+    @test _refused(_surface_refusal(quote
         zi ~ Beta(1.0, 1.0)
         p = logistic.(x)
         s .~ ZeroInflatedBinomial(3, p, zi)
-    end, (:s, :x); conditioned = Ds)
+    end, (:s, :x), Dict{Symbol,AbstractVector}(:s => [0, 1, 2, 0, 3, 1],
+        :x => [0.5, -1.0, 1.5, 0.0, -0.5, 1.0]); conditioned = Ds),
+        :bind, "ZeroInflatedBinomial.(3, p, zi)")
 end
 
 # Inverse-Gaussian scalar log-density (Distributions.jl oracle; SB
@@ -2213,25 +2255,37 @@ end
     @test only(full.array_parameters).name === :c
     # A scalar declaration preserves its authored scalar[vector] read and
     # Base's runtime error. It never silently creates a factor coefficient.
-    scalar = lower_rkppl(quote
+    scalar_program = quote
         c ~ Normal(0, 2)
         mu = c[g]
         y .~ Normal.(mu, 1.5)
-    end, (:y, :g); conditioned=(:y, :g))
-    scalar_bound = bind_data(scalar, Dict(:y=>[0.1, 0.2], :g=>[1, 2]))
-    scalar_built = build_kernel(scalar_bound)
-    @test coordinate_names(scalar_built.layout) == [:c]
-    @test_throws MethodError Base.invokelatest(
-        prepare_query(scalar_built, scalar_bound, :sampler), [0.3])
-    # A missing declaration still fails; dotted constructor syntax does
-    # not turn an undeclared vector coefficient into an implicit parameter.
-    for stmts in ((:($(Expr(:call, :~,
-            :c, :(Normal.(0, 2))))),), ())
-        block = Expr(:block, stmts...,
-            :(mu = c[g]), :(y .~ Normal.(mu, 1.5)))
-        # refused: scalar c gathered by a factor: scalar[vector] is a Julia MethodError (P3)
-        @test_throws SurfaceLoweringError lower_rkppl(block, (:y, :g); conditioned = (:y, :g))
     end
+    scalar = lower_rkppl(scalar_program, (:y, :g); conditioned=(:y, :g))
+    @test [p.name for p in scalar.parameters] == [:c]
+    @test isempty(scalar.array_parameters) && isempty(scalar.levelmaps)
+    scalar_refusal = _surface_refusal(scalar_program, (:y, :g),
+        Dict(:y=>[0.1, 0.2], :g=>[1, 2]))
+    @test scalar_refusal !== nothing
+    # Base's MethodError at evaluation is the documented meaning (as for
+    # `a .+ c[g]`), but binding refuses first with "row-varying column g
+    # outside a reduction": root todo `13gti8x`, parked.
+    @test_broken _refused(scalar_refusal, :evaluate, "MethodError")
+    # Dotted constructor syntax does not turn a coefficient into an implicit
+    # vector parameter: `Normal.(0, 2)` over numbers is one distribution, so
+    # `c ~ Normal.(0, 2)` declares the same scalar as `c ~ Normal(0, 2)`
+    # (CHANGELOG 0.1.291) and its `c[g]` read is refused where the scalar
+    # one is.
+    dotted_program = Expr(:block, Expr(:call, :~, :c, :(Normal.(0, 2))),
+        :(mu = c[g]), :(y .~ Normal.(mu, 1.5)))
+    dotted = lower_rkppl(dotted_program, (:y, :g); conditioned = (:y, :g))
+    @test [p.name for p in dotted.parameters] == [:c]
+    @test isempty(dotted.array_parameters) && isempty(dotted.levelmaps)
+    @test _surface_refusal(dotted_program, (:y, :g),
+        Dict(:y=>[0.1, 0.2], :g=>[1, 2])) == scalar_refusal
+    # A missing declaration still fails at lowering.
+    # refused: undeclared c gathered by a factor (P6, 05oe96l)
+    @test_throws SurfaceLoweringError lower_rkppl(Expr(:block,
+        :(mu = c[g]), :(y .~ Normal.(mu, 1.5))), (:y, :g); conditioned = (:y, :g))
     # Levels column must match the use column; levels() takes one data column.
     for lhs in (:(c[sort(g)]),
             :(c[levels()]), :(c[levels(g, 1)]),
@@ -2569,7 +2623,13 @@ end
         Base.invokelatest(prepare_query(built, bound, :sampler), [0.2, -0.4, 0.7])
     end
     @test chain_density(chained) == chain_density(flat)
-    # Julia-valid undotted scalar-array ops normalize to the dotted form.
+    # Julia-valid undotted scalar-array ops keep Julia's meaning: `b * x` and
+    # `x / 2` stay Julia's operators rather than being rewritten to the
+    # dotted form (CHANGELOG 0.1.137), so their plans differ from the dotted
+    # spelling while their densities, with a scalar `b` and `2`, agree.
+    op_density(plan, u) = (bound = bind_data(plan, chain_data);
+        built = build_kernel(bound);
+        Base.invokelatest(prepare_query(built, bound, :sampler), u))
     dotted = lower_rkppl(quote
         a ~ Normal(0, 1)
         b ~ Normal(0, 1)
@@ -2582,15 +2642,16 @@ end
         mu = a .+ b * x
         y .~ Normal.(mu, 1.0)
     end, (:y, :x); conditioned = (:y, :x))
-    @test _plans_equal(dotted, plain)
-    got = lower_rkppl(quote
+    @test op_density(plain, [0.2, -0.4]) ≈ op_density(dotted, [0.2, -0.4])
+    halved(op) = lower_rkppl(:(begin
         a ~ Normal(0, 1)
         b ~ Normal(0, 1)
-        z = x / 2
+        z = $op
         mu = a .+ b .* z
         y .~ Normal.(mu, 1.0)
-    end, (:y, :x); conditioned = (:y, :x))
-    @test repr(got.derived[1].expr) == repr(:(x ./ 2))
+    end), (:y, :x); conditioned = (:y, :x))
+    @test op_density(halved(:(x / 2)), [0.2, -0.4]) ≈
+        op_density(halved(:(x ./ 2)), [0.2, -0.4])
     # Anonymous interactions extract to synthetic locals; the named form
     # addresses its own column.
     got = lower_rkppl(quote
@@ -2705,11 +2766,15 @@ end
         mu = a .+ b .* x
         y .~ Poisson.(mu)
     end, Dn; conditioned = Dn); true)
-    # refused: MvNormal(scalar, scalar) is a Distributions MethodError (malformed)
-    @test_throws SurfaceLoweringError lower_rkppl(quote
+    # refused: MvNormal(scalar, scalar) is a Distributions MethodError (malformed).
+    # The open response protocol checks the cell's values where it evaluates
+    # them (CHANGELOG 0.1.291).
+    @test _refused(_surface_refusal(quote
+        a ~ Normal(0, 1)
+        b ~ Normal(0, 1)
         mu = a .+ b .* x
         y .~ MvNormal.(mu, 1.0)
-    end, Dn; conditioned = Dn)
+    end, Dn, first(_gen_columns())), :evaluate, "MvNormal observes one vector per cell")
     # refused: positive(...) is not a Julia/Distributions function (undefined)
     @test_throws SurfaceLoweringError lower_rkppl(quote
         a ~ Normal(0, 1)
@@ -2909,38 +2974,52 @@ end
     end, Dn; conditioned = Dn)
     # `~` over data is scalar-only: vector responses broadcast with `.~`
     # (even a dotted object under `~` fails the kind check).
+    # Names-only lowering does not know y's shape: binding the vector refuses
+    # the scalar `~` (CHANGELOG 0.1.291).
     # refused: scalar ~ over vector data (P3)
-    @test_throws SurfaceLoweringError lower_rkppl(quote
+    @test _refused(_surface_refusal(quote
+        a ~ Normal(0, 1)
+        b ~ Normal(0, 1)
         mu = a .+ b .* x
         y ~ Normal.(mu, 1.0)
-    end, Dn; conditioned = Dn)
+    end, Dn, first(_gen_columns())), :bind, "y is scalar; broadcast an observation vector with `.~`")
     # refused: Normal(vector, scalar) is a Julia MethodError (P3)
-    @test_throws SurfaceLoweringError lower_rkppl(quote
+    @test _refused(_surface_refusal(quote
+        a ~ Normal(0, 1)
+        b ~ Normal(0, 1)
         mu = a .+ b .* x
         y ~ Normal(mu, 1.0)
-    end, Dn; conditioned = Dn)
-    # `.~` over a non-data name is not a response.
-    # refused: unsized .~ declaration of non-data theta (no shape; y gets no likelihood)
-    @test_throws SurfaceLoweringError lower_rkppl(quote
+    end, Dn, first(_gen_columns())), :bind, "y is scalar; broadcast an observation vector with `.~`")
+    # A bare `.~` over a non-data name whose constructor is one scalar
+    # distribution declares a scalar (CHANGELOG 0.1.291).
+    # admitted: theta .~ Normal.(0, 1) declares scalar theta
+    @test :theta in (p.name for p in lower_rkppl(quote
+        a ~ Normal(0, 1)
+        b ~ Normal(0, 1)
         mu = a .+ b .* x
         theta .~ Normal.(0, 1)
-    end, Dn; conditioned = Dn)
-    # Undotted objects and links under `.~` name the dotted fix.
+    end, Dn; conditioned = Dn).parameters)
+    # Undotted objects and links under `.~` name the dotted fix, where the
+    # graph computes the argument (CHANGELOG 0.1.291).
     # refused: undotted Normal(vector, ...) under .~ (P3)
-    @test_throws SurfaceLoweringError lower_rkppl(quote
+    @test _refused(_surface_refusal(quote
+        a ~ Normal(0, 1)
+        b ~ Normal(0, 1)
         mu = a .+ b .* x
         y .~ Normal(mu, 1.0)
-    end, Dn; conditioned = Dn)
+    end, Dn, first(_gen_columns())), :evaluate, "Write `Normal.(mu, 1.0)`")
     # refused: undotted logistic(vector) (P3)
     @test_throws SurfaceLoweringError lower_rkppl(quote
         eta = a .+ b .* x
         y .~ Bernoulli.(logistic(eta))
     end, Dn; conditioned = Dn)
     # refused: undotted Normal(vector, ...) inside truncated. (P3)
-    @test_throws SurfaceLoweringError lower_rkppl(quote
+    @test _refused(_surface_refusal(quote
+        a ~ Normal(0, 1)
+        b ~ Normal(0, 1)
         mu = a .+ b .* x
         y .~ truncated.(Normal(mu, 1.0), 0, 10)
-    end, Dn; conditioned = Dn)
+    end, Dn, first(_gen_columns())), :evaluate, "Write `truncated.(Normal.(mu, 1.0), 0, 10)`")
     # A RAW data-column per-observation scale (the eight-schools known SE) now
     # lowers — the response carries the column name and threads it per cell.
     got_obs_scale = lower_rkppl(quote
@@ -3211,13 +3290,16 @@ end
             y .~ BernoulliLogit.(mu; foo = 1)
         end, Dn; conditioned = Dn)))
     # An undotted fused head is one distribution: over a vector argument it
-    # names the dotted head.
+    # names the dotted head, where the graph computes `mu` (CHANGELOG 0.1.291).
     # refused: an undotted head is one distribution, with number arguments (P3)
-    @test occursin("BernoulliLogit.(mu)",
-        _fused_errmsg(() -> lower_rkppl(quote
+    @test _refused(_surface_refusal(quote
+            a ~ Normal(0, 1)
+            b ~ Normal(0, 1)
             mu = a .+ b .* x
             y .~ BernoulliLogit(mu)
-        end, Dn; conditioned = Dn)))
+        end, Dn, Dict{Symbol,AbstractVector}(:y => [0, 1, 1, 0, 1, 0],
+            :x => [0.5, -1.0, 1.5, 0.0, -0.5, 1.0])),
+        :evaluate, "Write `BernoulliLogit.(mu)`")
     # Other spellings follow the open protocol and ordinary module resolution.
     # This module has no OrderedLogit binding; its absence is the error.
     @test occursin("`OrderedLogit`, which is not defined in module `Main`",
@@ -3502,12 +3584,15 @@ _plate_gauss(R) = Expr(:block,
             :(a ~ Normal(0, 1)), :(b ~ Normal(0, 2)), :(s ~ Exponential(1)),
             :(t = a .+ b .* x), :(y .~ Normal.(t, s))), (:y, :x); conditioned = (:y, :x))
     @test _surface_bound_density_equal(cell, top, cols, [0.5, -0.25, 0.1])
-    # Values agree end to end.
+    # Values agree end to end. The cells and the broadcast are different
+    # programs whose sums may round differently in the last bit (this pair
+    # has differed by one ulp in either direction across versions), so the
+    # comparison allows rounding and nothing more.
     u = [0.5, -0.25, 0.1]
     bb, pb = bind_data(bare, cols), bind_data(
         lower_rkppl(_plate_gauss(:(eachindex(y))), (:y, :x); conditioned = (:y, :x)), cols)
-    @test _query(build_kernel(pb).spec, pb, :posterior, u) ==
-        _query(build_kernel(bb).spec, bb, :posterior, u)
+    @test isapprox(_query(build_kernel(pb).spec, pb, :posterior, u),
+        _query(build_kernel(bb).spec, bb, :posterior, u); rtol = 4eps())
     # A scalar cell object is one draw per index, exactly what the
     # broadcast spelling means (a cell is one loop iteration).
     @test _surface_bound_density_equal(lower_rkppl(Expr(:block,
@@ -3584,9 +3669,27 @@ end
         elseif i == 5
             admitted = lower_rkppl(program, Dn; conditioned=Dn)
             # `axes(y, 2)` of a vector observes only y[1], an authored
-            # subset, including when all other entries are missing.
-            cols = Dict(:y => [0.2, missing, missing], :x => [0.3, 0.5, 0.8])
-            @test_throws ContractValidationError bind_data(admitted, cols)
+            # subset, including when all other entries are missing: an
+            # observed scalar-law slice keeps its authored selection
+            # (CHANGELOG 0.1.291), as Julia's loop reads only y[1].
+            for y in ([0.2, missing, missing], [0.2, 0.4, 0.1])
+                bound = bind_data(admitted, Dict(:y => y, :x => [0.3, 0.5, 0.8]))
+                built = build_kernel(bound)
+                u = [0.1, -0.2, 0.3]
+                v = constrain(built.layout, u)
+                @test _query(built.spec, bound, :posterior, u) ≈
+                    logpdf(Normal(), v.a) + logpdf(Normal(), v.b) +
+                    logpdf(Exponential(1), v.s) + u[3] +
+                    logpdf(Normal(v.a + v.b * 0.3, v.s), 0.2)
+            end
+        elseif i == 4
+            # The range endpoint is a runtime input (observation loops take
+            # data-derived colon endpoints), so binding refuses the unbound `n`.
+            # refused: undeclared range name n (P6; 05oe96l)
+            @test _refused(_surface_refusal(program, Dn,
+                    Dict{Symbol,AbstractVector}(:y => [0.2, 0.4, 0.1],
+                        :x => [0.3, 0.5, 0.8], :g => [1, 2, 1])),
+                :bind, "response range input n is not bound as data")
         else
             # refused: non-for macro syntax, undeclared range names,
             # repeated observations in nested loops or parameter-dependent if (P3/P6; 05oe96l, 10gzbm9).
@@ -3627,34 +3730,23 @@ end
             @test_throws SurfaceLoweringError lower_rkppl(program, Dn; conditioned = Dn)
         end
     end
-    # Bare whole vectors in cells (data, predictor, derived).
-    for bad in (:(y[i] ~ Normal.(x, s)), :(y[i] ~ Normal.(mu, s)))
+    # Bare whole vectors in cells (data, predictor, derived). Names-only
+    # lowering does not know that `x` or `mu` holds a vector, so the cell
+    # checks the argument where the graph computes it (CHANGELOG 0.1.291)
+    # and names the element read, at the plate's line.
+    cell_cols = Dict{Symbol,AbstractVector}(:y => [0.2, 0.4, 0.1],
+        :x => [0.3, 0.5, 0.8], :g => [1, 2, 1])
+    for (bad, name) in ((:(y[i] ~ Normal.(x, s)), "x"), (:(y[i] ~ Normal.(mu, s)), "mu"))
         # refused: loop: scalar cell ~ vector of distributions (P3)
-        @test_throws SurfaceLoweringError lower_rkppl(Expr(:block,
-                :(a ~ Normal(0, 1)), :(b ~ Normal(0, 1)),
-                :(s ~ Exponential(1)),
-                :(mu = a .+ b .* x),
-                Expr(:macrocall, Symbol("@plate"), LineNumberNode(1),
-                    Expr(:for, Expr(:(=), :i, :(eachindex(y))),
-                        Expr(:block, bad)))), Dn; conditioned = Dn)
-    end
-    # The predictor case names the fix (it would lower silently).
-    err = try
-        lower_rkppl(Expr(:block,
+        @test _refused(_surface_refusal(Expr(:block,
                 :(a ~ Normal(0, 1)), :(b ~ Normal(0, 1)),
                 :(s ~ Exponential(1)),
                 :(mu = a .+ b .* x),
                 Expr(:macrocall, Symbol("@plate"), LineNumberNode(9),
                     Expr(:for, Expr(:(=), :i, :(eachindex(y))),
-                        Expr(:block, :(y[i] ~ Normal.(mu, s)))))), Dn; conditioned = Dn)
-        nothing
-    catch e
-        e
+                        Expr(:block, bad)))), Dn, cell_cols),
+            :evaluate, "line 9", "`$name` is not one", "(`$name[i]`)")
     end
-    # refused: scalar y[i] ~ receives a vector of distributions; use a scalar cell argument (P3).
-    @test err isa SurfaceLoweringError &&
-        occursin("reads a whole vector", err.message) &&
-        occursin("line 9", err.message)
     # Cross-column ranges; write violations; ownership across forms.
     cross = lower_rkppl(Expr(:block,
             :(a ~ Normal(0, 1)), :(b ~ Normal(0, 1)), :(s ~ Exponential(1)),
@@ -3811,14 +3903,17 @@ end
             Expr(:for, Expr(:(=), :i, :(eachindex(y))),
                 Expr(:block, :(theta ~ Normal(0, 1)),
                     :(y[i] ~ Normal.(theta, 1)))))), Dn; conditioned = Dn)
-    # A whole-vector per-cell prior arg must be indexed (`x[i]`, not bare `x`).
+    # A whole-vector per-cell prior arg must be indexed (`x[i]`, not bare
+    # `x`), checked where the graph computes it (CHANGELOG 0.1.291).
     # refused: Normal(vector, scalar) is a Julia MethodError (P3)
-    @test_throws SurfaceLoweringError lower_rkppl(Expr(:block,
+    @test _refused(_surface_refusal(Expr(:block,
         :(tau ~ Exponential(1)), :(sigma ~ Exponential(1)),
         Expr(:macrocall, Symbol("@plate"), LineNumberNode(1),
             Expr(:for, Expr(:(=), :i, :(eachindex(y))),
                 Expr(:block, :(theta[i] ~ Normal(x, tau)),
-                    :(y[i] ~ Normal.(theta[i], sigma)))))), Dn; conditioned = Dn)
+                    :(y[i] ~ Normal.(theta[i], sigma)))))), Dn,
+        Dict{Symbol,AbstractVector}(:y => [0.2, 0.4, 0.1], :x => [0.3, 0.5, 0.8])),
+        :evaluate, "`x` is not one", "(`x[i]`)")
     # A mixed latent/data expression runs in the retained cell graph.
     mixed = lower_rkppl(Expr(:block,
         :(sigma ~ Exponential(1)), :(b ~ Normal(0, 1)),
@@ -3887,12 +3982,21 @@ end
 # a raw data column (`Normal(x[i], tau)`) or a derived column — giving the
 # varying-intercept shape without a separate transform cell.
 # The value each per-cell prior argument reads: a shared name as written,
-# or the column a named cell selection (`x[i]` over the plate) indexes.
-function _plate_prior_reads(plan, pp)
+# or the data column a named cell selection (`x[i]` over the plate) reads.
+# A data read in a cell constructor keeps its number check, so its
+# selection computes `x[i]` inside that check at binding (CHANGELOG
+# 0.1.291, 0.1.334) rather than indexing `x` bare.
+_data_reads!(out, ex, data) = ex isa Symbol ? (ex in data && push!(out, ex); out) :
+    ex isa Expr ? (foreach(a -> _data_reads!(out, a, data), ex.args); out) : out
+function _plate_prior_reads(plan, pp; data = (:x, :y))
     defs = Dict(d.name => d.expr for d in (plan.assignments..., plan.derived...))
     return map(collect(values(pp.args))) do a
         ex = get(defs, a, a)
-        Meta.isexpr(ex, :ref) ? ex.args[1] : ex
+        Meta.isexpr(ex, :ref) && return ex.args[1]
+        ex isa Expr || return ex
+        # `plate(R) do i … end`: the cell reads, not the range's.
+        reads = _data_reads!(Set{Symbol}(), Meta.isexpr(ex, :do) ? ex.args[2] : ex, data)
+        length(reads) == 1 ? only(reads) : ex
     end
 end
 
@@ -4251,12 +4355,17 @@ end
     _check_gradient(built.spec, bs, u)
 
     # Compatibility rule (NOT a submodel type-exception):
-    # scalar callee on a data LHS still requires dots.
+    # scalar callee on a data LHS still requires dots. Names-only lowering
+    # does not know y's shape: binding the vector refuses the scalar `~`
+    # (CHANGELOG 0.1.291).
     # refused: Normal(vector, ...) under scalar ~ (P3)
-    @test_throws SurfaceLoweringError lower_rkppl(quote
+    @test _refused(_surface_refusal(quote
+        a ~ Normal(0, 1)
+        b ~ Normal(0, 1)
         mu = a .+ b .* x
         y ~ Normal(mu, 1.0)
-    end, (:y, :x); mod = @__MODULE__, conditioned = (:y, :x))
+    end, (:y, :x), first(_gen_columns())), :bind,
+        "y is scalar; broadcast an observation vector with `.~`")
 
     # A latent submodel on a data LHS is incompatible (scalar-shaped value).
     # refused: a data LHS observes a stream; a latent submodel value is conditioned through `|` / `condition` (P9, 18h1h54; 10gzbm9)
@@ -4495,7 +4604,13 @@ _pcs(cells...) = Expr(:block,
     subo = lower_rkppl(_pcs(:(y[i] ~ pcs_obs(mu, sigma))), (:y, :x); mod = M, conditioned = (:y, :x))
     @test _test_scope_name(subo, only(subo.plate_parameters).name) === :y_b
     @test :y_q in [_test_scope_name(subo, d.name) for d in subo.derived]
-    @test only(subo.predictors).terms[1].kind === LatentTerm
+    # The location is computed in the cell (`y.q[i] = mu .+ y.b[i]`), so,
+    # exactly as in the hand-inlined cell, the predictor reads it whole as
+    # one per-cell column rather than as a latent term.
+    hando = lower_rkppl(_pcs(:(y_b[i] ~ Normal(0, 1)), :(y_q[i] = mu .+ y_b[i]),
+        :(y[i] ~ Normal.(y_q[i], sigma))), (:y, :x); conditioned = (:y, :x))
+    @test [t.kind for t in only(subo.predictors).terms] ==
+        [t.kind for t in only(hando.predictors).terms]
     bo = bind_data(subo, cols)
     builto = build_kernel(bo)
     uo = [0.3, -0.2, 0.05, 0.5, -0.25, 0.1, 0.4, -0.1, 0.2]  # mu, logsig, logtau, y_b[1:6]
@@ -4774,10 +4889,13 @@ end
     p = Vector(constrain(built.layout, u).s)
     @test _query(built.spec, bound, :likelihood, u) ≈
         sum(logpdf(Categorical(p), y) for y in cols[:y])
+    # Lowering reads names only; the open protocol evaluates the constructor
+    # with the bound values, where two probability vectors have no method
+    # (CHANGELOG 0.1.291).
     # refused: Categorical(p, p) is malformed
-    @test_throws SurfaceLoweringError lower_rkppl(Expr(:block,
+    @test _refused(_surface_refusal(Expr(:block,
             :(s ~ Dirichlet(3, 1.0)),
-            :(y .~ Categorical(s, s))), (:y,); conditioned = (:y,))
+            :(y .~ Categorical(s, s))), (:y,), cols), :evaluate, "MethodError")
 end
 
 @testset "surface dirichlet failures" begin

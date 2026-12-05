@@ -23,6 +23,24 @@ end
 @kernel integer_conversion(x::Float64) = begin
     result = Int64(x)
 end
+@kernel integer_floor(x::Float64) = begin
+    result = floor(Int64, x)
+end
+@kernel small_integer_ceil(x::Float64) = begin
+    result = Int64(ceil(Int32, x))
+end
+@kernel exact_integer_floor(x::Int64) = begin
+    result = floor(Int64, x)
+end
+@kernel single_integer_conversion(x::Float32) = begin
+    result = Int64(x)
+end
+@kernel single_small_integer_conversion(x::Float32) = begin
+    result = Int64(Int32(x))
+end
+@kernel boolean_conversion(x::Float64) = begin
+    result = Int64(Bool(x))
+end
 @kernel integer_store(x::Float64, n::Int64) = begin
     result = begin
         values = zeros(Int64, n)
@@ -201,6 +219,85 @@ end
                 end
             finally
                 Libdl.dlclose(handle)
+            end
+        end
+    end
+end
+
+@testset "C++ typed rounding preserves range checks and integer precision" begin
+    compiler = Sys.which("c++")
+    if compiler === nothing
+        @test_skip "a C++17 compiler is needed for numerical ABI checks"
+    else
+        specs = ((integer_floor, :sem_floor, "double",
+                  (0.0, -0.0, 1.9, -1.9, prevfloat(2.0^63), -2.0^63,
+                   prevfloat(-2.0^63), 2.0^63, Inf, -Inf, NaN)),
+                 (small_integer_ceil, :sem_ceil, "double",
+                  (0.0, 1.9, -1.9, 2.0^31 - 1, -2.0^31, -2.0^31 - 0.25,
+                   -2.0^31 - 1, 2.0^31 - 0.25, Inf, -Inf, NaN)),
+                 (exact_integer_floor, :sem_exact_floor, "int64_t",
+                  (typemin(Int64), typemax(Int64), Int64(2)^53 + 1)),
+                 (integer_conversion, :sem_conversion, "double",
+                  (2.0^24 + 1, 2.0^53, 2.0^62 + 2.0^11, prevfloat(2.0^63), -2.0^63,
+                   2.0^63, 2.0^51 + 0.5, -0.0)),
+                 (single_integer_conversion, :sem_single_conversion, "float",
+                  (0.0f0, -0.0f0, 1.5f0, 2.0f0^24 + 2, prevfloat(2.0f0^63), -2.0f0^63,
+                   prevfloat(-2.0f0^63), 2.0f0^63, Inf32, -Inf32, NaN32)),
+                 (single_small_integer_conversion, :sem_single_small_conversion, "float",
+                  (0.5f0, prevfloat(2.0f0^31), 2.0f0^31, -2.0f0^31, prevfloat(-2.0f0^31))),
+                 (boolean_conversion, :sem_boolean_conversion, "double",
+                  (0.0, -0.0, 1.0, 0.5, 2.0, -1.0, Inf, NaN)))
+        for runtime in (:exceptions, :portable)
+            source = join(cpp_source(spec; want = :result, name, runtime)
+                          for (spec, name, _, _) in specs)
+            # `long double` is 64, 80 or 128 bits depending on the platform, and
+            # exported through LLVM it keeps the producer's x87 encoding, which
+            # C compilers elsewhere read differently (snag portable-c-long-47bc0a3f).
+            @test !occursin("long double", source)
+            if runtime === :exceptions
+                for (_, name, input, _) in specs
+                    source *= "\nextern \"C\" int checked_$name($input x, int64_t* out) {\n" *
+                              "  try { *out = $name(x); return 0; }\n" *
+                              "  catch (const std::domain_error&) { return 7; }\n}\n"
+                end
+            end
+            mktempdir() do dir
+                file = joinpath(dir, "rounding.cpp")
+                library = joinpath(dir, "rounding." * Libdl.dlext)
+                write(file, source)
+                flags = runtime === :portable ? ["-fno-exceptions"] : String[]
+                run(`$compiler -std=c++17 -O1 -fPIC -shared $flags $file -o $library`)
+                clang = Sys.which("clang++")
+                if clang !== nothing && Sys.ARCH === :x86_64
+                    ir = joinpath(dir, "rounding.ll")
+                    run(`$clang -std=c++17 -O2 -S -emit-llvm $flags $file -o $ir`)
+                    @test !occursin("x86_fp80", read(ir, String))
+                end
+                handle = Libdl.dlopen(library)
+                try
+                    for (spec, name, input, values) in specs
+                        native = prepare(spec; want = :result)
+                        fn = Libdl.dlsym(handle, runtime === :portable ? name : Symbol("checked_", name))
+                        call = input == "double" ?
+                            (x, out) -> ccall(fn, Cint, (Cdouble, Ref{Int64}), x, out) :
+                            input == "float" ?
+                            (x, out) -> ccall(fn, Cint, (Cfloat, Ref{Int64}), x, out) :
+                            (x, out) -> ccall(fn, Cint, (Int64, Ref{Int64}), x, out)
+                        for x in values
+                            expected = try
+                                native(x)
+                            catch err
+                                @test err isa InexactError
+                                nothing
+                            end
+                            out = Ref{Int64}(-77)
+                            @test call(x, out) == (expected === nothing ? 7 : 0)
+                            @test out[] == (expected === nothing ? -77 : expected)
+                        end
+                    end
+                finally
+                    Libdl.dlclose(handle)
+                end
             end
         end
     end

@@ -29,7 +29,7 @@ Treat mutable results as borrowed. A later call can overwrite a kernel-owned arr
 
 For a dense intermediate held in a kernel-owned buffer, a rank-changing `reshape` can also reuse the array header on repeated calls. Changing the requested shape or replacing the underlying storage creates a new header. Reshaping a caller's input preserves Julia's usual aliasing with that input.
 
-The interface selects the same mathematical recipes as ordinary preparation. It routes supported operations through reusable buffers. Operations without an in-place form can still allocate, so the name alone does not establish an allocation count for an arbitrary graph.
+The interface selects the same mathematical recipes as ordinary preparation. It routes supported operations through reusable buffers. Operations without an in-place form can still allocate, so the name alone does not establish an allocation count for an arbitrary graph. An authored `scan`'s step fills buffers of its own as the scan advances. After the first call, the arrays a step builds, such as a carry computed by a dotted call or a column `logsumexp(x; dims = 1)`, allocate nothing at any step, and a `vec` of such an array reuses its header. The carry alternates between two buffers, because a step reads the previous carry while it writes the next one. A step whose value outlives its iteration allocates afresh at every step instead: an array output that the scan collects, or a carry that holds its previous value beside the new one, such as a named tuple whose fields shift. So does every array of a step that contains another loop or a plate.
 
 A dotted expression over dense floating storage that later statements read entry by entry stays lazy: its reader computes each entry where it reads it. When two or more statements read such a value, the non-allocating program computes it once per call into a buffer they share instead, so an entry that gathers or sums several operands is not recomputed by each reader.
 
@@ -95,6 +95,8 @@ The generated expression makes the buffer boundary inspectable.
 using Main.Tutorials
 Tutorials.generated(run)
 ```
+
+This program reads values back from its buffers, so preparation checks its types on its own, as `prepare` checks the ordinary program: the same `type_stability` and `type_stability_level` keywords and preferences warn about a value or call it cannot infer, or refuse the preparation.
 
 Give each concurrent caller its own `prepare_nonallocating` object when
 consuming borrowed results directly. The prepared AD APIs differentiate those

@@ -87,4 +87,17 @@ end
     end
 end
 
+if Base.JLOptions().use_compiled_modules != 0
+    @testset "shaped WANT with source-only package loading" begin
+        # Loading a package image can hide a generated function's calls to
+        # helper methods defined later in the source. Exercise the same public
+        # queries in a fresh source-only process, including their inferred types.
+        julia = Base.julia_cmd()
+        project = dirname(Base.active_project())
+        source = abspath(@__FILE__)
+        command = `$julia --startup-file=no --project=$project --compiled-modules=no --compile=min -O0 $source`
+        @test success(pipeline(command; stdout, stderr))
+    end
+end
+
 end

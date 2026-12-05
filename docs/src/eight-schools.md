@@ -152,7 +152,7 @@ The example uses a finite, interior parameter point so every displayed component
 Run from the repository root. All displayed components and the figure are generated during this build.
 
 ```sh
-julia --project=docs docs/instantiate.jl
+julia --project=docs -e 'using Pkg; Pkg.instantiate()'
 julia --project=docs docs/make.jl
 ```
 

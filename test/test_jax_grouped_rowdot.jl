@@ -46,7 +46,9 @@ function grouped_rowdot_cases()
         R = length(g)
         PHI = reshape(sin.(1:R*K) .+ 0.1, R, K)
         w = cos.(1:R)
-        s = reshape(0.5 .+ 0.1 .* (1:G*K), G, K)
+        # A `Matrix`, as the kernel declares (a range's reshape is not one;
+        # RK 0.1.443 refuses it at the declared formal, as Julia does).
+        s = reshape(collect(0.5 .+ 0.1 .* (1:G*K)), G, K)
         z = reshape(0.3 .* cos.(1:G*K), G, K)
         push!(cases, (; z, s, PHI, g, w))
     end

@@ -40,7 +40,7 @@ agreement = [
 agreement
 ```
 
-Several ports can be batched together when their positions advance in lockstep. Their trailing lengths must agree. Shared arguments have no added batch axis. A scalar type annotation fixes the expected rank; an untyped numeric port derives its layout from the supplied value.
+Several ports can be batched together when their positions advance in lockstep. Their trailing lengths must agree. Shared arguments have no added batch axis. A scalar type annotation fixes the expected rank; an untyped numeric port derives its layout from the supplied value. A port declared as a concrete array type other than `Array` that a slice of the stack is not, such as a static vector, receives each slice through `convert`; element types are never converted, so an integer stack for a `Float64` declaration is refused as the scalar kernel would refuse it.
 
 ## Prepared boundaries
 
@@ -60,6 +60,39 @@ staged = apply_amount(units, 0.5)
 ```
 
 The caller owns the stage values and refreshes them when the positions or schedule change. Keep the stacked positions as runtime inputs to the lifted graph; binding them to its scalar source would give the port the wrong layout.
+
+## Array-valued members
+
+An array whose elements are arrays keeps its outer axes and gains one trailing
+position axis. Each element keeps its own shape, including empty members.
+Inner shapes may differ between members and positions; the outer shape and
+element type must agree across positions, as for numeric array outputs.
+
+```@example batching
+@kernel members(position, lengths) = begin
+    effects = plate(lengths, Ref(position)) do n, p
+        fill(p, n, 1)
+    end
+    total = sum(sum, effects)
+    return effects
+end
+
+build_members = vectorize(members; batched=:position, want=:effects)
+effects = build_members([1.0, 2.0], [2, 0, 3])
+read_members = vectorize(prepare(members; have=:effects, want=:total);
+    batched=:effects)
+totals = read_members(effects)
+@assert size(effects) == (3, 2)
+@assert totals == [5.0, 10.0]
+(; member_shapes=size.(effects), totals)
+```
+
+Storing each position copies its nested arrays, so changing an output member
+does not change another position or an input. An owning reader's results survive
+later calls. With `reuse=true`, the outer output buffers remain borrowed;
+use `deepcopy` to retain an entire nested result across calls. Scheduled readers
+use the same layout. Empty position batches still require declared output
+types and produce zero-sized original axes.
 
 Batching requires pure recipes. Hidden mutation or state carried from one position to another changes the semantics and is rejected. Empty batches require enough declared output information to establish a layout without a first result.
 

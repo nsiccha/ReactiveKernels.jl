@@ -115,6 +115,94 @@ end
     @test warm_bytes(actual, grad, [-0.6, 0.1, 0.45]) == 0
 end
 
+# Plate cells that call one helper filling a fresh `ones` vector and another
+# filling a fresh `zeros` matrix, both then overwritten by indexed stores. The
+# non-allocating program keeps each buffer in a `Ref{Union{Nothing,T}}` slot
+# and refills it with `fill!`. Enzyme before dogfood `3d12cdf5` (repair
+# `:union_payload_loads`) copied the constant `1.0` fill into the shadow, so the
+# buffered gradient gained the last cell's diagonal derivatives while the
+# primal and the ordinary gradient stayed right (snag `nested-fill-help-2499e909`,
+# Enzyme snag `union-ref-fill-o-cf1748eb`; Enzyme-only reproducer
+# `benchmark/repro_enzyme_union_ref_fill.jl`).
+@traceable function naad_cell_diagonal(z, K, P)
+    out = ones(Float64, K)
+    i, j, d = 1, 2, 1.0
+    for p in 1:P
+        d *= sqrt(1 - z[p]^2)
+        if i + 1 < j
+            i += 1
+        else
+            out[j] = d
+            i, j, d = 1, j + 1, 1.0
+        end
+    end
+    out
+end
+@traceable function naad_cell_factor(z, d, K, P)
+    out = zeros(Float64, K, K)
+    out[1, 1] = 1.0
+    i, j, w = 1, 2, 1.0
+    for p in 1:P
+        out[j, i] = z[p] * w
+        w = w * sqrt(1 - z[p]^2)
+        if i + 1 < j
+            i = i + 1
+        else
+            out[j, j] = d[j]
+            i, j, w = 1, j + 1, 1.0
+        end
+    end
+    out
+end
+
+@testset "reverse through plate cells of ones- and zeros-filled helpers" begin
+    spec = @kernel naad_nested_fill(u::Vector{Float64}, K::Int, S::Int) = begin
+        P = K * (K - 1) ÷ 2
+        windows = [collect(((s - 1) * P + 1):(s * P)) for s in 1:S]
+        cells = plate(windows, Ref(u), Ref(K), Ref(P)) do at, packed, width, count
+            z = tanh.(packed[at])
+            d = naad_cell_diagonal(z, width, count)
+            naad_cell_factor(z, d, width, count)
+        end
+        stacked = Base.stack(cells)
+        total = sum(stacked)
+    end
+    central(f, u) = map(eachindex(u)) do i
+        a, b = copy(u), copy(u)
+        a[i] += 1e-5
+        b[i] -= 1e-5
+        (f(a) - f(b)) / 2e-5
+    end
+    # Without the repair the buffered gradient is wrong on LLVM 18, and a zero
+    # fill can fail to compile on LLVM 15 (`Cannot deduce type of memset`), so
+    # it is not attempted.
+    repaired = isdefined(Enzyme, :has_dogfood_repair) &&
+        Enzyme.has_dogfood_repair(:union_payload_loads)
+    # The two shapes of the report: two cells of a 2×2 factor, one 3×3 cell.
+    for (K, S) in ((2, 2), (3, 1))
+        n = S * K * (K - 1) ÷ 2
+        u = 0.1 .* sin.(1:n)
+        plain = prepare(spec; have = (:u, :K, :S), want = :total)
+        buffered = prepare_nonallocating(plain, u, K, S)
+        expected = prepare_ad(plain, NA_AD_BACKEND, u, K, S; active = :u)
+        actual = repaired ? prepare_ad(buffered, NA_AD_BACKEND, u, K, S; active = :u) : nothing
+        grad, reference = similar(u), similar(u)
+        # Changed points through the same preparations, then the first again.
+        for point in (u, 0.7 .* cos.(1:n), -0.4 .* sin.(1:n) .+ 0.2, u)
+            oracle, _ = ad_value_and_gradient!(expected, reference, point, K, S)
+            @test buffered(point, K, S) ≈ oracle
+            @test reference ≈ central(x -> plain(x, K, S), point) rtol = 1e-6
+            if repaired
+                value, _ = ad_value_and_gradient!(actual, grad, point, K, S)
+                @test value ≈ oracle
+                @test grad ≈ reference
+            else
+                @test_skip false # needs Enzyme's repair :union_payload_loads
+            end
+        end
+    end
+end
+
 # NA gradients stay size-invariant on every Julia version, bounds checks on.
 # Registered Enzyme on Julia 1.12+ with `--check-bounds=yes` taped the shadow
 # of a cached buffer's `Memory` pointer once per element when a loop stored
@@ -1192,5 +1280,121 @@ const NA_AD_CONST_BACKEND = AutoEnzyme(; mode = Enzyme.Reverse,
                 @test DifferentiationInterface.gradient(k, NA_AD_BACKEND, u) ≈ g rtol = 1e-12
             @test k(u) == ordinary(u)
         end
+    end
+end
+
+# A forward recursion in log space whose steps refill buffers of their own as
+# the scan advances (`_nonalloc_loop!`). Its carry alternates between two of
+# them, and the taint walk keeps every step that reads the carry or the
+# sequence element (`_ad_na_walk_loop`). Its value and gradient are ordinary
+# preparation's, with its first step peeled (an integer seed) or not. A
+# gradient is prepared for its exemplar's shape, so each length has its own;
+# the shortest leave the second carry buffer unfilled by the seeding call.
+# In `DECAY`, the carry starts as a constant (`zeros(3)`), so a walk that read
+# the loop once took `0.5 .* carry` for a step free of every input and folded
+# it to the value its seeding call computed at the scan's last step.
+module NaadScanSteps
+using ReactiveKernels
+using ReactiveKernels: LogExpFunctions
+const logsumexp = LogExpFunctions.logsumexp
+const SPEC = @kernel naad_scan_steps(logtheta::Matrix{Float64}, w::Vector{Float64},
+                                     xs::Vector{Float64}, g0::Vector{Float64}) = begin
+    outs::Vector{Float64} = scan(xs; init = g0) do carry, x
+        emit = w .* x .- 0.5 .* x .* x
+        transitioned = carry .+ x .* logtheta
+        next = vec(logsumexp(transitioned; dims = 1)) .+ emit
+        (next, logsumexp(next))
+    end
+    total::Float64 = sum(outs)
+end
+const PEELED = @kernel naad_scan_steps_peeled(logtheta::Matrix{Float64},
+                                              w::Vector{Float64}, xs::Vector{Float64},
+                                              g0::Vector{Int}) = begin
+    outs::Vector{Float64} = scan(xs; init = g0) do carry, x
+        emit = w .* x .- 0.5 .* x .* x
+        transitioned = carry .+ x .* logtheta
+        next = vec(logsumexp(transitioned; dims = 1)) .+ emit
+        (next, logsumexp(next))
+    end
+    total::Float64 = sum(outs)
+end
+const DECAY = @kernel naad_scan_decay(w::Vector{Float64}, xs::Vector{Float64}) = begin
+    outs::Vector{Float64} = scan(xs; init = zeros(3)) do carry, x
+        decayed = 0.5 .* carry
+        next = decayed .+ w .* x
+        (next, sum(next))
+    end
+    total::Float64 = sum(outs)
+end
+end
+
+@testset "reverse through a scan whose steps refill their buffers" begin
+    K = 3
+    logtheta = [log(0.1 + 0.2i + 0.05j) for i in 1:K, j in 1:K]
+    w = [0.3, -0.2, 0.5]
+    have = (:logtheta, :w, :xs, :g0)
+    xsof(n) = [sin(0.7t) for t in 1:n]
+    for (spec, g0, active) in ((NaadScanSteps.SPEC, [-1.0, -1.2, -0.9], (:logtheta, :w, :g0)),
+                               (NaadScanSteps.PEELED, [0, 1, 0], (:logtheta, :w)))
+        ordinary = prepare(spec; have, want = :total)
+        nonallocating = prepare_nonallocating(spec; have, want = :total)
+        for n in (1, 2, 17)
+            args = (logtheta, w, xsof(n), g0)
+            reference = prepare_ad(ordinary, NA_AD_BACKEND, args...; active)
+            reverse = prepare_ad(nonallocating, NA_AD_BACKEND, args...; active)
+            value, gradient = ad_value_and_gradient(reference, args...)
+            @test ad_value_and_gradient(reverse, args...) == (value, gradient)
+            # A second call reads the buffers the first one left behind.
+            @test ad_value_and_gradient(reverse, args...) == (value, gradient)
+        end
+    end
+    ordinary = prepare(NaadScanSteps.DECAY; have = (:w, :xs), want = :total)
+    nonallocating = prepare_nonallocating(NaadScanSteps.DECAY; have = (:w, :xs), want = :total)
+    for n in (2, 17)
+        args = (w, xsof(n))
+        reference = prepare_ad(ordinary, NA_AD_BACKEND, args...; active = :w)
+        reverse = prepare_ad(nonallocating, NA_AD_BACKEND, args...; active = :w)
+        @test ad_value_and_gradient(reverse, args...) == ad_value_and_gradient(reference, args...)
+    end
+end
+
+module NaadLiteralPower
+using ReactiveKernels
+const TOP = @kernel naad_literal_power(x::Vector{Float64}, w::Vector{Float64}) = begin
+    e = w .* x .- 0.5 .* x .^ 2 .+ x .^ -1
+    total::Float64 = sum(e)
+end
+const SCAN = @kernel naad_literal_power_scan(w::Vector{Float64}, xs::Vector{Float64},
+                                             g0::Vector{Float64}) = begin
+    outs::Vector{Float64} = scan(xs; init = g0) do carry, x
+        next = 0.5 .* carry .+ w .* x .- 0.01 .* carry .^ 3
+        (next, sum(next .^ 2))
+    end
+    total::Float64 = sum(outs)
+end
+end
+
+@testset "reverse through dotted literal powers held without a Ref" begin
+    # The non-allocating program holds `x .^ 2`'s `^` and `Val(2)` in an
+    # immutable zero-dimensional array instead of Base's `Ref`s.
+    x = [0.1, 0.2, 0.3]
+    w = [1.0, 2.0, 3.0]
+    args = (x, w)
+    reference = prepare_ad(prepare(NaadLiteralPower.TOP; have = (:x, :w), want = :total),
+                           NA_AD_BACKEND, args...; active = (:x, :w))
+    reverse = prepare_ad(prepare_nonallocating(NaadLiteralPower.TOP; have = (:x, :w),
+                                               want = :total),
+                         NA_AD_BACKEND, args...; active = (:x, :w))
+    @test ad_value_and_gradient(reverse, args...) == ad_value_and_gradient(reference, args...)
+    have = (:w, :xs, :g0)
+    ordinary = prepare(NaadLiteralPower.SCAN; have, want = :total)
+    nonallocating = prepare_nonallocating(NaadLiteralPower.SCAN; have, want = :total)
+    for n in (1, 2, 17)
+        args = (w, [sin(0.7t) for t in 1:n], [0.1, -0.2, 0.3])
+        reference = prepare_ad(ordinary, NA_AD_BACKEND, args...; active = (:w, :g0))
+        reverse = prepare_ad(nonallocating, NA_AD_BACKEND, args...; active = (:w, :g0))
+        value, gradient = ad_value_and_gradient(reference, args...)
+        @test ad_value_and_gradient(reverse, args...) == (value, gradient)
+        @test ad_value_and_gradient(reverse, args...) == (value, gradient)
     end
 end

@@ -60,6 +60,54 @@ struct _PerSlice{O,A}
     value::A
 end
 
+# The elements of an ordinary broadcast argument. Ref-marked arguments
+# remain unwrapped, and eachrow/eachcol retain _PerSlice's orientation.
+struct _SliceElements{A}
+    value::A
+end
+_slice_vector(::_SliceRows, B, g) = B[g, :]
+_slice_vector(::_SliceCols, B, g) = B[:, g]
+_slice_vector(::_SliceWhole, B, g) = B
+_slice_argument(a, g, n) = a
+_slice_argument(a::_PerSlice, g, n) =
+    _slice_vector(a.orientation, a.value, _arg_count(a) == 1 ? 1 : g)
+_slice_argument(a::_SliceElements{<:Number}, g, n) = a.value
+function _slice_argument(a::_SliceElements, g, n)
+    values = a.value
+    Base.Broadcast.check_broadcast_axes((Base.OneTo(n),), values)
+    return values[length(values) == 1 ? firstindex(values) : g]
+end
+_slice_scalar_type(::Type{T}) where {T<:Number} = T
+_slice_scalar_type(::Type{<:AbstractArray{T}}) where {T} = _slice_scalar_type(T)
+_slice_scalar_type(::Type{_SliceElements{A}}) where {A} = _slice_scalar_type(A)
+_slice_scalar_type(::Type{_PerSlice{O,A}}) where {O,A} = _slice_scalar_type(A)
+
+# Each varying law is the existing one-vector law in a retained runtime loop.
+# This is a fixed family expansion, independent of all model dimensions.
+for (stem, args) in ((:mvnormal_cholesky, (:mu, :F)), (:mvnormal, (:mu, :Sigma)),
+        (:mvt_cholesky, (:nu, :mu, :F)), (:mvt, (:nu, :mu, :Sigma)),
+        (:dirichlet, (:alpha,)))
+    pointwise = Symbol(:_, stem, :_varying_slices_pointwise)
+    total = Symbol(:_, stem, :_varying_slices_logpdf)
+    density = Symbol(:_, stem, :_slices_logpdf)
+    selected = [:( _slice_argument($a, g, n) ) for a in args]
+    types = [:( _slice_scalar_type(typeof($a)) ) for a in args]
+    @eval begin
+        @traceable function $pointwise(o, B, $(args...))
+            n = _slice_count(o, B)
+            T = promote_type(Float64, eltype(B), $(types...))
+            out = Vector{T}(undef, n)
+            for g in 1:n
+                out[g] = $density(_SliceWhole(), _slice_vector(o, B, g), $(selected...))
+            end
+            return out
+        end
+        @traceable function $total(o, B, $(args...))
+            return sum($pointwise(o, B, $(args...)))
+        end
+    end
+end
+
 @inline _arg_entry(v::AbstractVector, g, i) = v[i]
 @inline _arg_entry(a::_PerSlice, g, i) =
     _slice_entry(a.orientation, a.value, _arg_count(a) == 1 ? 1 : g, i)
@@ -204,33 +252,13 @@ end
     return logdet
 end
 
-# The lower Cholesky factor of a K×K covariance (Cholesky–Banachiewicz) in
-# a fresh local buffer. Reads the lower triangle; the upper must agree to
-# Stan's symmetry tolerance (1e-8).
-@traceable function _covariance_cholesky_entry(Sigma, F, i, j)
-    s = Sigma[i, j]
-    for p in 1:size(Sigma, 1)
-        s = if p < j
-            s - F[i, p] * F[j, p]
-        else
-            s
-        end
-    end
-    if i == j
-        ReactiveKernels._runtime_check(s > 0,
-            ArgumentError("MvNormal covariance or MvTDist scale matrix is not positive definite"))
-        sqrt(s)
-    else
-        s / F[j, j]
-    end
-end
-
-@traceable function _covariance_cholesky(Sigma, k)
+# Covariance validation belongs to the distribution; RK supplies the numerical
+# storage adapter around LinearAlgebra. The upper triangle must agree with the
+# authoritative lower triangle to Stan's symmetry tolerance (1e-8).
+@traceable function _check_covariance(Sigma, k)
     size(Sigma) == (k, k) || throw(DimensionMismatch("MvNormal or MvTDist " *
         "slices have length $k, but the covariance or scale matrix has size " *
         "$(size(Sigma))"))
-    F = zeros(eltype(Sigma), k, k)
-    factor_entry = zero(eltype(Sigma))
     for i in 1:k
         for j in 1:k
             if j < i
@@ -238,61 +266,20 @@ end
                     ArgumentError("MvNormal covariance or MvTDist scale matrix is not symmetric"))
             end
         end
-        for j in 1:k
-            factor_entry = if j <= i
-                _covariance_cholesky_entry(Sigma, F, i, j)
-            else
-                F[i, j]
-            end
-            F[i, j] = factor_entry
-        end
     end
-    return F
+    return nothing
 end
 
-# The same factor over `Float64` storage, column by column (Cholesky–Crout),
-# with the triangular bounds the generic form above replaces by guarded
-# full-length loops: `k³/3` multiply-adds instead of `k³` branches, each
-# entry written once. Checks and messages are the generic form's. A
-# non-allocating kernel passes its previous factor as `F`
-# (`src/mutating.jl`). The fresh factor is zeroed for
-# the reason `_lower_solve_rows` gives: with `undef` storage an active
-# covariance's Reverse gradient is wrong.
-_covariance_cholesky(Sigma::AbstractMatrix{Float64}, k) =
-    _covariance_cholesky!(zeros(Float64, k, k), Sigma, k)
+@traceable function _covariance_cholesky(Sigma, k)
+    _check_covariance(Sigma, k)
+    return ReactiveKernels._cholesky_lower(Sigma,
+        ArgumentError("MvNormal covariance or MvTDist scale matrix is not positive definite"))
+end
 
 function _covariance_cholesky!(F::Matrix{Float64}, Sigma::AbstractMatrix{Float64}, k)
-    size(Sigma) == (k, k) || throw(DimensionMismatch("MvNormal or MvTDist " *
-        "slices have length $k, but the covariance or scale matrix has size " *
-        "$(size(Sigma))"))
-    for j in 1:k, i in (j + 1):k
-        ReactiveKernels._runtime_check(abs(Sigma[i, j] - Sigma[j, i]) <= 1e-8,
-            ArgumentError("MvNormal covariance or MvTDist scale matrix is not symmetric"))
-    end
-    # The upper triangle is zeroed before the factor loop, not inside it:
-    # stores to `F` between the loop's reads of `F` make native Enzyme reverse
-    # record those reads on its tape (704 B per gradient at k = 20).
-    for j in 2:k, i in 1:(j - 1)
-        F[i, j] = 0.0
-    end
-    @inbounds for j in 1:k
-        d = Sigma[j, j]
-        for p in 1:(j - 1)
-            d -= F[j, p] * F[j, p]
-        end
-        ReactiveKernels._runtime_check(d > 0,
-            ArgumentError("MvNormal covariance or MvTDist scale matrix is not positive definite"))
-        pivot = sqrt(d)
-        F[j, j] = pivot
-        for i in (j + 1):k
-            s = Sigma[i, j]
-            for p in 1:(j - 1)
-                s -= F[i, p] * F[j, p]
-            end
-            F[i, j] = s / pivot
-        end
-    end
-    return F
+    _check_covariance(Sigma, k)
+    return ReactiveKernels._cholesky_lower!(F, Sigma,
+        ArgumentError("MvNormal covariance or MvTDist scale matrix is not positive definite"))
 end
 
 @traceable function _mvnormal_slices_core(o, B, mu, F, logdet)

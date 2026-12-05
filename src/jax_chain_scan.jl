@@ -79,6 +79,8 @@ function _jax_chain_broadcast(ctx, f, args; broadcast = true)
     E = _jax_return_type(f, Any[v.T for v in scalars])
     E isa Type && E <: Number || return nothing
     scalar_fn = false
+    mark, effects = length(ctx.scope.lines), _JAX_EFFECTS[]
+    effects_mark = _jax_effects_mark()
     expr = if f === (*) || f === (^)
         _PyVal(_py_infix(f === (*) ? "*" : "**", names), E)
     elseif f isa Type && f <: Number && length(args) == 1
@@ -91,6 +93,17 @@ function _jax_chain_broadcast(ctx, f, args; broadcast = true)
         _PyVal(name * "(" * join(names, ", ") * ")", E)
     else
         return nothing
+    end
+    # A statement the expression emitted (`sqrt`'s domain check) would read
+    # the lambda's parameters outside it. A scalar function holds it in its
+    # body, on its own argument.
+    if length(ctx.scope.lines) > mark && !scalar_fn
+        resize!(ctx.scope.lines, mark)
+        _jax_restore_effects!(effects_mark)
+        f isa Function || return nothing
+        scalar_fn = true
+        name = _jax_scalar_function!(ctx, f, Any[v.T for v in scalars])
+        expr = _PyVal(name * "(" * join(names, ", ") * ")", E)
     end
     _jax_helper!(ctx, "_RKChainRows", _JAX_CHAIN_ROWS)
     lengths = [a.T <: Number ? "None" : isempty(a.extent) ? _py_atom(a.code) * ".shape[0]" :
@@ -198,13 +211,52 @@ function _jax_row_sources(ctx, extent::AbstractString)
 end
 
 # The prepared value holding the row lengths `extent`: a prepared lengths
-# vector, or the row layout `prepare_data` computes for a plate's output rows.
+# vector, the row layout `prepare_data` computes for a plate's output rows,
+# or the layout of such rows selected by a prepared one-based row index.
 _jax_padded_row_key(ctx, v::_PyVal) = _jax_padded_row_key(ctx, v.extent)
 function _jax_padded_row_key(ctx, extent::AbstractString)
     key = get(ctx.scope.prepared_keys, extent, nothing)
     key === nothing || return key
     sources = _jax_row_sources(ctx, extent)
-    sources === nothing ? nothing : _jax_prepared_bound!(ctx, :row_layout, sources...)
+    sources === nothing || return _jax_prepared_bound!(ctx, :row_layout, sources...)
+    selected = _jax_selected_row_operands(ctx, extent)
+    selected === nothing ? nothing : _jax_prepared_bound!(ctx, :row_layout, selected...)
+end
+
+# The prepared `[lengths, selector]` operands of row lengths `extent` that
+# select rows of another value by a prepared one-based index, or `nothing`.
+# A gather records them (`selected_lengths`), and a plate passes a cell's
+# selected row lengths out as `lengths[index - 1]` (`_jax_outer_extent`),
+# whose lengths can be a field of a tuple-valued plate's (`plate_lengths[1]`).
+# Rows a plate computed are read as the row layout `prepare_data` builds from
+# the prepared rows they broadcast.
+function _jax_selected_row_operands(ctx, extent::AbstractString)
+    selected = get(ctx.scope.selected_lengths, extent, nothing)
+    if selected === nothing
+        m = match(r"^(.+)\[([A-Za-z_]\w*) - 1\]$", extent)
+        m === nothing && return nothing
+        selected = (String(m.captures[1]), String(m.captures[2]), "")
+    end
+    rows, index, _ = selected
+    lengths = _jax_padded_row_key(ctx, rows)
+    indices = get(ctx.scope.prepared_keys, index, nothing)
+    lengths === nothing || indices === nothing ? nothing : [lengths, indices]
+end
+
+# A padded value gathered by a one-based row selector (`x[index - 1]`) is
+# recorded under its code with the source's code and the selector's, in the
+# scope that gathered it (`_jax_ragged_index`), and a name bound to it keeps
+# the record (`_jax_bound_alias!`). A padded row sum reads such an operand
+# from its source through the selector (`_rk_padded_row_sums`), so neither
+# the gathered block nor its cotangent is built.
+_jax_record_selected_source!(ctx, code::AbstractString, source::Tuple{String,String}) =
+    (ctx.mod.helper_names[(:selected_source, ctx.scope, String(code))] = source; nothing)
+function _jax_selected_source(ctx, code::AbstractString)
+    for scope in _jax_scope_chain(ctx.scope)
+        source = get(ctx.mod.helper_names, (:selected_source, scope, String(code)), nothing)
+        source === nothing || return source
+    end
+    nothing
 end
 
 function _jax_ragged_port(ctx, v)
@@ -219,9 +271,11 @@ const _JAX_PADDED_ROW_SUMS = raw"""
 def _rk_padded_row_sums(cell, args, axes, schedule, dtype):
     # Positions are in the logical broadcast of the rows. A computed array
     # can have a wider physical stride than a prepared array of the same rows.
+    # An event operand `(source, selector)` holds the rows `source[selector - 1]`.
     first = args[axes.index("event")]
     if schedule is None:
-        return jnp.zeros(first.shape[0], dtype=dtype)
+        rows = first[1] if isinstance(first, tuple) else first
+        return jnp.zeros(rows.shape[0], dtype=dtype)
     counts, owners, columns, selections, bound_columns = schedule
     if not owners.shape[0]:
         return jnp.zeros(counts.shape[0], dtype=dtype)
@@ -233,12 +287,23 @@ def _rk_padded_row_sums(cell, args, axes, schedule, dtype):
             selection, bound = next(operands)
             if bound is None:
                 row, col = (owners, columns) if selection is None else selection
+                # Each entry reads its own position, in order, unless its
+                # rows broadcast or select rows of a source, which can repeat.
+                direct = selection is None and not isinstance(value, tuple)
+                if isinstance(value, tuple):
+                    # Read the selected rows of the source itself.
+                    value, selector = value
+                    row = jnp.take(selector, row, axis=0) - 1
                 idx = row * value.shape[1] + col
                 dims = jax.lax.GatherDimensionNumbers((), (0,), (0,))
                 bound = jax.lax.gather(value.reshape(-1), idx[:, None], dims, (1,),
-                                       mode="promise_in_bounds", unique_indices=selection is None,
-                                       indices_are_sorted=selection is None)
+                                       mode="promise_in_bounds", unique_indices=direct,
+                                       indices_are_sorted=direct)
             values.append(bound)
+            batch_axes.append(0)
+        elif axis == "row":
+            # One value per row: each entry reads its own row's.
+            values.append(jnp.take(value, owners, axis=0))
             batch_axes.append(0)
         else:
             values.append(value)
@@ -252,13 +317,19 @@ def _rk_padded_row_sums(cell, args, axes, schedule, dtype):
 function _jax_chain_table(ctx, recipe, args, mapped; sum_rows = false, domains = String[])
     atomic = typeof(recipe.op).parameters[2]
     padded = ctx.mod.layout === :padded
+    # A row's own scalar (a subject's parameter) is read by each of the row's
+    # entries: a padded row sum gathers it by the entries' rows.
+    row_scalar(i) = padded && mapped[i] && args[i].T <: AbstractVector{<:Number} &&
+                    isempty(args[i].extent)
     # A scalar positional argument broadcasts just like a captured scalar.
-    each = [i for i in eachindex(args) if !(i in atomic) && !(padded && args[i].T <: Number)]
+    each = [i for i in eachindex(args)
+            if !(i in atomic) && !(padded && args[i].T <: Number) && !row_scalar(i)]
     isempty(each) && return nothing
     all(i -> mapped[i] && args[i].T <: AbstractVector{<:AbstractVector{<:Number}}, each) || return nothing
     if padded
-        sum_rows && isempty(domains) && all(i -> i in each || (!mapped[i] && args[i].T <: Number),
-                                            eachindex(args)) || return nothing
+        sum_rows && isempty(domains) &&
+            all(i -> i in each || row_scalar(i) || (!mapped[i] && args[i].T <: Number),
+                eachindex(args)) || return nothing
     end
     keys = [padded ? _jax_padded_row_key(ctx, args[i]) : _jax_chain_key(ctx, args[i]) for i in each]
     any(isnothing, keys) && return nothing
@@ -270,12 +341,14 @@ function _jax_chain_table(ctx, recipe, args, mapped; sum_rows = false, domains =
     # vector of row lengths. The table cell indexes the latter to read a row.
     group_rows = [extents[i] && (mapped[i] ? _jax_nested_rows(x.T) : _jax_group_rows(x))
                   for (i, x) in enumerate(args)]
-    before = _JAX_EFFECTS[]
+    before = _jax_effects_mark()
     cell, wants, _, _, _ = _jax_plan_function!(ctx, _jax_body_hint(ctx, recipe, :cell),
                                                recipe.op.kernel.plan, types; extents, group_rows)
     # One vmap can reorder effects from different rows. Retain the ordinary
-    # traversal if a cell has an observable effect or emits a runtime check.
-    padded && (recipe.effectful || _JAX_EFFECTS[] != before ||
+    # traversal if a cell has an observable effect or emits a runtime check
+    # whose outcome depends on its row (a static check raises the same error
+    # in every row).
+    padded && (recipe.effectful || _jax_ordered_effects_since(before) != 0 ||
                any(r -> r.effectful, recipe.op.kernel.plan.recipes)) && return nothing
     E = _jax_typeof(only(wants))
     E <: Number || _jax_number_fields(E) || return nothing
@@ -295,7 +368,10 @@ function _jax_chain_table(ctx, recipe, args, mapped; sum_rows = false, domains =
     for (i,x) in enumerate(args)
         axis = repr(i in each ? "event" : mapped[i] ? "row" : "shared")
         push!(axes, axis)
-        push!(columns, x.code)
+        # A computed column gathered by a row selector is read from its source.
+        source = padded && i in each && _jax_ragged_port(ctx, x) === nothing ?
+            _jax_selected_source(ctx, x.code) : nothing
+        push!(columns, source === nothing ? x.code : "(" * join(source, ", ") * ")")
         if extents[i]
             push!(axes, axis)
             push!(columns, x.extent)
@@ -515,6 +591,7 @@ function _jax_compact_plate(ctx, p, recipe, body, inputs, mapped)
     draft = _JaxScope(outer)
     draft.indent = outer.indent
     effects = _JAX_EFFECTS[]
+    effects_mark = _jax_effects_mark()
     guards = _jax_requested_layout() === :rounds ? String[] : nothing
     ctx.scope = draft
     result = try
@@ -533,7 +610,7 @@ function _jax_compact_plate(ctx, p, recipe, body, inputs, mapped)
     # this branch. Keep them and any remaining effects in subject order.
     if result === nothing || guarded && (recipe.effectful || _JAX_EFFECTS[] != effects ||
             !isempty(only(result).extent) || !(only(result).T <: AbstractVector{<:Number}))
-        _JAX_EFFECTS[] = effects
+        _jax_restore_effects!(effects_mark)
         return nothing
     end
     union!(outer.used, draft.used)

@@ -57,8 +57,12 @@ end
     src = jax_source(jax_two_row_mixture; have, want = :total)
     text = string(src)
     @test occursin("def _rk_broadcast_length(", text)
-    # No runtime check: one would be a host callback in every evaluation.
-    @test !occursin("_rk_check(", text)
+    # No domain check for the square root of a sum of squares, which cannot
+    # fail: a check would be a host callback in every evaluation (todo
+    # 0yvz74f). `sum(x + s)` keeps its length check, because Julia raises
+    # `DimensionMismatch` for rows of different lengths (tested below).
+    @test !occursin("DomainError: sqrt", text)
+    @test count("_rk_check(", text) == 1 + count("array arithmetic: dimensions must match", text) == 2
     singleton = jax_source(jax_two_row_singleton; have = (:a, :A, :B), want = :total)
     # Operands that pad different axes keep the refusal: their result's
     # padded axes are not known, and reading its padding is a wrong value.
@@ -78,6 +82,9 @@ end
         r = rk_jax_evaluate(src, "kernel", (m, X, S, x1, k, w); grad = true)
         @test r.value ≈ native(m, X, S, x1, k, w) rtol = 1e-12
         @test r.grad ≈ rk_fd_gradient(u -> native(u, X, S, x1, k, w), m) rtol = 1e-6 atol = 1e-9
+        # Rows of different lengths: `x + s` raises in Julia and in the module.
+        @test_throws DimensionMismatch native(m, [[0.5, 1.0]], [[0.2]], [0.1], k, w)
+        @test_throws Exception rk_jax_evaluate(src, "kernel", (m, [[0.5, 1.0]], [[0.2]], [0.1], k, w))
         # A row of length one broadcast against a longer one, at the padded
         # width of one and inside a wider padded row.
         native = prepare(jax_two_row_singleton; have = (:a, :A, :B), want = :total)

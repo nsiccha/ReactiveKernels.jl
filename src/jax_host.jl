@@ -143,7 +143,7 @@ function _host_lines!(ctx::_JaxContext, first::Int)
 end
 
 # NumPy prepares integers at their Julia width, independently of JAX's x64 mode.
-_host_dtype(@nospecialize(E)) = E isa Type && E <: Bool ? "np.bool_" :
+_host_dtype(@nospecialize(E)) = E === Char ? "np.uint32" : E isa Type && E <: Bool ? "np.bool_" :
     E isa Type && E <: Union{Integer,AbstractFloat} ? "np." * _jax_dtype_name(E) :
     "object"
 _host_is_numeric_array(@nospecialize(T)) = T isa Type && T <: AbstractArray && !_jax_ragged(T) &&
@@ -1315,6 +1315,14 @@ function _host_index(ctx::_JaxContext, x::_PyVal, indices)
         return _host_collected("[" * v * " for " * v * ", " * keep * " in zip(" * x.code * ", " *
                                i.code * ", strict=True) if " * keep * "]", E)
     end
+    r = _jax_rank(i.T)
+    if r > 1
+        # Julia's `V[I]` has `I`'s shape: a number list reads as its array.
+        (_jax_ragged(T) || !(E isa Type && E <: Number)) &&
+            _jax_error("a rank-", r, " index array into a list of `", E, "`", _jax_where(ctx))
+        return _PyVal(_host_collected(x.code, E).code * "[" * _host_position(ctx, i) * "]",
+                      Array{E,r}, true)
+    end
     k = _jax_fresh(ctx, :k)
     _host_collected("[" * _py_atom(x.code) * "[" * k * "] for " * k * " in " *
                     _host_position(ctx, i) * "]", E)
@@ -1644,7 +1652,7 @@ function _host_rewrite!(ctx::_JaxContext, f, ex)
     v
 end
 function _jax_call_positional(ctx::_JaxContext, ::typeof(isequal), args::Vector{_PyVal})
-    (ctx.host === nothing || length(args) != 2) &&
+    (ctx.host === nothing || length(args) != 2 || any(a -> _jax_eltype(a.T) === Char, args)) &&
         return _jax_function_call(ctx, isequal, args)
     name = _jax_helper!(ctx, "_rk_isequal", _HOST_ISEQUAL)
     _PyVal(name * "(" * _jax_args(args) * ")", Bool, true)
@@ -3042,6 +3050,21 @@ def _rk_keyword_inputs(data, names):
 # prep(labels)`) as the tuple of its fields, each read the same way. Returns
 # the expression; a named tuple's fields are read into a local first.
 function _host_input!(ctx::_JaxContext, code::AbstractString, @nospecialize(T))
+    if T === Char || T isa Type && T <: AbstractArray{Char}
+        helper = _jax_helper!(ctx, "_rk_char_input", raw"""
+def _rk_char_input(value):
+    # Raw character data are single-character Python strings. UInt32 values
+    # also accept Julia's packed storage, including malformed UTF-8.
+    if isinstance(value, np.uint32):
+        return value
+    if not isinstance(value, str) or len(value) != 1:
+        raise TypeError("a Char input must be one character or its np.uint32 storage")
+    return np.uint32(int.from_bytes(value.encode("utf-8", errors="surrogatepass").ljust(4, b"\0"), "big"))
+""")
+        T === Char && return helper * "(" * code * ")"
+        return "(np.asarray(" * code * ") if np.asarray(" * code * ").dtype == np.uint32 else " *
+               "np.vectorize(" * helper * ", otypes=[np.uint32])(np.asarray(" * code * ", dtype=object)))"
+    end
     _jax_nested_rows(T) && return "[[np.asarray(row, dtype=" * _host_dtype(_jax_nested_eltype(T)) *
         ") for row in group] for group in " * code * "]"
     _jax_ragged(T) && return "[np.asarray(a, dtype=" * _host_dtype(eltype(eltype(T))) *
@@ -3200,9 +3223,18 @@ function _jax_prepare_function!(mod::_JaxModule, split, raw_types, names, types;
                             ", " * _host_dtype(eltype(eltype(T))) * ", " * string(ndims(eltype(T))) * ")")
             push!(entries, "\"" * name * "\": " * padded, "\"" * name * "_lengths\": " * lengths,
                   "\"" * name * "_flat\": " * flat)
-        elseif _host_is_numeric_array(T)
+        elseif _host_is_numeric_array(T) || T isa Type && T <: AbstractArray{Char}
             push!(entries, "\"" * name * "\": np.asarray(" * v.code * ", dtype=" *
                            _host_dtype(eltype(T)) * ")")
+        elseif _jax_traceable_integer(T) && !(name in mod.static_scalars)
+            # A prepared integer scalar the functions read only in arithmetic
+            # is traced: a NumPy scalar of its dtype, which `PreparedData`
+            # packs into that dtype's array (`_JaxPreparedScalar`).
+            push!(mod.traced_entries, name)
+            push!(entries, "\"" * name * "\": np.asarray(" * v.code * ", dtype=" *
+                           _host_dtype(T) * ")[()]")
+        elseif T === Char
+            push!(entries, "\"" * name * "\": np.uint32(" * v.code * ")")
         elseif T isa Type && T <: Integer
             if !haskey(mod.helper_names, (:helper, "StaticInt"))
                 mod.helper_names[(:helper, "StaticInt")] = "StaticInt"

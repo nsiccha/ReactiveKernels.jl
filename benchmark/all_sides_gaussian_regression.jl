@@ -25,6 +25,8 @@
 # Self-contained: it builds a pinned temporary environment and re-execs the
 # body. Optional `AS_OUTPUT=<path.toml>` writes a machine-readable receipt.
 
+error("This historical comparison is retired: it depends on an excluded inference stack. See benchmark/README.md#retired-comparison-drivers.")
+
 import Pkg
 
 const _AS_INNER = "RK_ALL_SIDES_GAUSSIAN_INNER"

@@ -16,10 +16,10 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
-## 0.1.298
+## 0.1.347
 
-Requires ReactiveKernels 0.1.462 and ReactiveKernelsDistributionKernels
-0.1.22.
+Requires ReactiveKernels 0.1.541 and ReactiveKernelsDistributionKernels
+0.1.24.
 
 - An inverse link written in a parameter slot reaches the law in the
   coordinate the law declares for it, through one mechanism for every law and
@@ -86,6 +86,814 @@ Requires ReactiveKernels 0.1.462 and ReactiveKernelsDistributionKernels
 - An unweighted `LogNormal` response without censoring or truncation
   evaluates the part of its density that reads only the observations once at
   binding, as the count responses do.
+
+## 0.1.346
+
+An authored alias that the lowering absorbs into the value it names, such as
+`w = th`, is emitted as a bare alias of that value. Its declared type is no
+longer repeated as a local declaration, which asked Julia to convert the value
+and need not be an identity for a user-owned type. Alias identity, duplicate
+names and dangling names are checked as before.
+
+Requires ReactiveKernels 0.1.540. Its loop-marker repair lets a model that
+draws `pop ~ design_effects(Xm, 2)` run again, and its least-squares repairs
+restore the bound statistics of `y .~ Normal.(a .+ b .* x, sigma)`.
+
+## 0.1.345
+
+A plate cell's own data bounds (`x[i] ~ truncated(D, lo[i], hi[i])` and
+`restricted(D, lo[i], hi[i])`) are read from data per cell again, so entries
+that are infinite leave that cell unbounded on that side. Before, the layout
+did not recognise the cell's private bound column as data, gave every cell the
+finite interval transform, and refused the binding. A cell bound that reads a
+whole data vector (`restricted(Flat(), -Inf, upper)`) is now refused at
+binding, and the message asks for the cell's element (`upper[i]`); the binding
+accepted it before. Integer data bounds of a scalar truncation (`lo = 0`) bind
+and run; this needs ReactiveKernels 0.1.535, now the dependency floor.
+
+## 0.1.344
+
+`to_wren` and `wren_source` translate three submodel uses they refused
+before. A submodel called once per index of a `@plate`, `col[i] ~ sm(x[i])`,
+is one call per index in Wren, whose `col` is a vector of the calls'
+records (its values a vector of `VarNamedTuple`s; the program holds the same
+draws as columns, `col.t[i]`); the calls' return values, and each local the
+program reads (`col[i].b`, `col.b`), go into vectors of their own. A read of
+a local of a call made inside a call, `z.w.b`, is returned by `z`'s function
+beside its value as the field `w_b`. A variant whose edit or pin names a
+local of a call its body makes, `merge(sm, :(w.tau ~ D), (; var"w.b" = 0.25))`,
+calls the variant that `w`'s submodel's own `merge` makes of those edits; a
+name of the outer variant that an edit reads is passed to it as an argument.
+A submodel called once per step of a `@scan`, an observed submodel called per
+plate index, and an edit of a local of a per-index call remain refused by
+name.
+
+The model `to_wren` returns can be evaluated and differentiated in the
+function that called `to_wren`, with no `Base.invokelatest`: `to_wren` no
+longer defines a method at run time, but builds each translated function's
+model in one module the extension makes when it loads. Every body, a
+submodel's included, reads the names of the program's module, as `@rkppl`
+resolves a submodel's free names in its caller. Before, a submodel whose own
+module binds such a name differently was refused where the program's body
+read the name too, and otherwise translated with its own module's binding,
+unlike the program.
+
+## 0.1.343
+
+An undotted univariate law over a vector definition is refused: `~` scores
+one draw, so in `sums = C * phi; sums ~ Normal(0, 1)` the value `sums` must be
+a number. Lowering refuses a value it shapes as an array; otherwise the value
+is checked where the model computes it, natively and in `jax_source`. The
+`ContractValidationError` names `sums .~ Normal.(0, 1)` and the joint laws.
+Before, such a model bound and built, then failed at its first evaluation
+with a `MethodError` from a distribution kernel's argument check. A JAX
+emission whose undotted constructor argument is an array now raises its
+statement's own refusal, as native evaluation does.
+
+A data-only vector definition under a joint law,
+`ys = y .* 2; ys ~ MvNormal(fill(m, 6), S)`, is a derived response observed
+in `likelihood`; its tests now assert its density and gradient. Requires
+ReactiveKernels 0.1.534 for that gradient with a constant covariance.
+
+## 0.1.342
+
+`Ref([theta, 1 - theta])` mixture weights over a sampled `theta` again take
+the two logarithms once per call. Since 0.1.289 the arithmetic in a dotted
+constructor's argument reaches the response as Base's `-`, which the
+complement-pair spelling did not recognise. The weights then became a
+computed vector whose support was checked, and whose logarithms were taken,
+in every observation, and the lowering-time check that `theta`'s prior lies
+in `[0, 1]` was skipped. Values are unchanged. PosteriorDB `normal_mixture`
+(1000 observations) took 19.6 µs for the density and 45 µs for value and
+gradient on 0.1.341, and takes 3.0 µs and 9.3 µs again on 0.1.342 (gordito,
+Julia 1.10.12, Enzyme 0.13.221, bound statistics on).
+
+## 0.1.341
+
+A `@plate` cell reads the model's scalar parameters and its own scalar
+latents directly where a constructor needs numbers. Since 0.1.291 the cell
+check made each one, for example `mu`, `tau` and `sigma` in
+`theta[i] ~ Normal(mu, tau)` and `y[i] ~ Normal(theta[i], sigma)`, into a
+private column copied and checked in every cell. Their values are numbers by
+construction, so they no longer get the check. The same holds for a cell's
+single definitions of such numbers, `q = mu .+ theta[i]` read as `q` and
+`q[i] = mu .+ theta[i]` read as `q[i]` (the form an inlined submodel writes
+its locals in). Values are unchanged; the reverse gradient of that model at
+20,000 cells took half the time. Data and computed arguments (`x[i]`, `x`,
+`mu .+ v`) keep their check.
+
+In a cell or scan state, the refusal for an array argument of a `~`
+constructor now asks for one element (`x[i]`) and names the `@plate` line.
+It no longer suggests the dotted constructor, which `~` refuses as well.
+
+An indexed read of an unknown name in a cell's `~` (`theta[i] ~
+Normal(nope[i], tau)`) is refused at lowering under its authored name, as it
+was before 0.1.291, instead of at binding under a private column label.
+`conditioned` names that are not Symbols raise `SurfaceLoweringError`, as
+data names do, instead of a `MethodError`.
+
+## 0.1.340
+
+`to_wren` and `wren_source` translate programs that a Wren model states with
+constructs of its own, where they were refused before: latents drawn in a
+`@plate` (into an array of the plate's length), `@scan` recurrences (a loop
+after the seeds, with a step's draws in an array), arrays declared over labels
+(`c[levels(g)]`, `c[unique(g)]`, read at the labels' positions; a `levels(g)`
+axis is `DataAPI.levels(g)` as in the program, even where its module binds
+another `levels`), joint draws
+(`MvNormal`, `MvNormalCholesky`, `Dirichlet`, rows and columns of a matrix
+declared with its axes, and observed `Multinomial` rows of `hcat` columns),
+and submodel calls (one `@wren function` per submodel, observation streams,
+reads of a call's locals and `merge` variants included). Sizes stay runtime
+values: the translated function's text does not change with the data, and an
+empty plate or range is an empty loop. The program's draw names carry over,
+except that a scan the program packs into `_ppl_scan_z_<array>` names each
+step draw on its own in Wren. A `@plate` that draws latents, or reads its loop
+index other than as an index, is a plain loop rather than `@batch`. A latent count drawn in a
+`@plate` or a scan is held in a `Vector{Int}`. A joint draw or a slice that
+observes an array with `missing` entries is refused, since a distribution of
+vectors has no density at a missing entry. Distributions WrenDists lacks
+(`LKJCholesky`, `Ordered`, `MvTDist`) remain refused with that reason. The
+guide "Wren program constructs" lists each construct and what is not
+translated yet.
+
+## 0.1.339
+
+A row-by-level definition (`@plate for j in levels(g); c[j, 1:K] = …; end`,
+also as a merge overlay into a submodel) lowers in a model module that binds
+no function named `levels`. Its stacked rows count the axis with
+`DataAPI.levels(g)`, as every `levels(g)` axis reads, instead of calling
+whatever `levels` the model module binds; before, such a module failed with
+`definition c = … calls levels, which is not defined in module …`. A value
+call the model itself writes, such as `s[indexin(levels(g), g)]`, still calls
+the module's `levels`, as every function call in a definition does.
+
+## 0.1.338
+
+The trials of an observed `Binomial`, `BetaBinomial2` or
+`ZeroInflatedBinomial` array, or of `Binomial` mixture components, may be
+integer model state: a latent count shared by every observation
+(`detections .~ Binomial.(N, p)` with `N ~ Poisson(lam)`, the repeated
+detections of an N-mixture model), one count per observation from a
+declared array or a `@plate` cell, or a definition reading integer state
+and data. The value travels with the integer state of each evaluation,
+natively, in prepared samplers and in emitted JAX; an observed count above
+its trials has density `-Inf`, as in `Distributions`.
+`LikelihoodSpec.trials` may hold the new `TrialsValue`. Trials computed
+from a real-valued parameter are refused, and `Multinomial` trials remain
+data, because each row's counts must sum to them.
+
+## 0.1.337
+
+Labels under a `Categorical` whose probabilities are not a sampled simplex
+skip their missing entries, as a response's do: `y .~ Categorical(p)` over
+given probabilities, `y .~ Categorical.(ps)`, a plate's `y[i] ~ Categorical(p)`,
+and probabilities computed in a plate cell (`w[i] ~ Categorical(phi * theta[:, doc[i]])`)
+used to throw `MethodError: _ppl_categorical_logdensity(::Missing, …)` when
+evaluated. So does any caller-owned law observed entry by entry with `.~`
+(`y .~ LogDensity.(f, …)`). Binding holds such an array, when its type
+admits `missing`, as owned concrete storage beside a presence mask that the
+program reads, so one program serves every absence pattern; all-missing
+labels bind as `Int`. A law whose events span several entries cannot skip
+one: `bind_data` refuses missing entries under an undotted declaration
+(`y ~ MvNormal(…)`, `y ~ LogDensity(f, …)`), under `eachrow(Y) .~ …`, and
+inside an array per plate index, with a `ContractValidationError` naming the
+observation, where these failed when evaluated. The same arrays without
+missing entries bind as before.
+
+The Wren translation carries missing labels under a `Categorical` of given
+probabilities both ways, shared and per column.
+
+## 0.1.336
+
+`Poisson` and `NegativeBinomial` declarations are integer parameters: an
+unobserved count's value travels beside the real vector, like that of a
+`Binomial`, in every query that takes integer values, scalar, array or plate
+cell. A latent count can be the trials of a scalar observation
+(`detected ~ Binomial(N, p)`). `marginalize` and `prepare_gibbs` refuse a
+count by name, because its values have no upper bound; restricted to an
+interval with a finite data bound, it is enumerated.
+
+The Wren translation carries these counts both ways, `PoissonLog(l)` as
+`Poisson(exp(l))` and WrenDists' `Geometric(p)` as `NegativeBinomial(1, p)`.
+An observed array with missing entries translates both ways too: Wren
+observes each entry under `if !ismissing(y[i])`, which skips the entries an
+`@rkppl` response skips.
+
+## 0.1.335
+
+A computed bound of a broadcast array prior is its named definition, as a
+scalar prior's already is: `s[1:K] .~ restricted.(Normal(0, 2), max(0.0, lo),
+hi)` and `truncated.(D, lo + 1, hi)` lower as if `s_lower = max(0.0, lo)` were
+written first, instead of failing with `truncation bounds must be literals`.
+The bound may be a number shared by every element or an array with one bound
+per element (a literal array included); a data-only bound is computed at
+binding and a parameter-dependent one in the graph. A changed data bound needs
+no relowering, and its value is never written into the program; as for a bound
+written as a name, a shared bound's finiteness still selects the transform when
+the data are bound. Vector density factors (`d .~ restricted.(…)`) take the
+same bounds.
+
+## 0.1.334
+
+Scoped `merge` overrides can replace array rows with an explicit `@plate`
+whose outputs belong to one submodel call. The loop, lexical temporaries and
+multiple outputs stay together; nested calls and reusable submodel variants
+retain the same replacement semantics. This also lets a non-centred overlay
+preserve earlier observation-wise arithmetic when exact native-gradient
+continuation is required.
+
+## 0.1.333
+
+A `@plate` cell's observation keeps its inverse link again, as it did before
+0.1.290: `y[i] ~ Bernoulli(logistic(a + b * x[i]))`, the same link through cell
+locals (`p = logistic(eta); y[i] ~ Bernoulli(p)`), and `Poisson(exp(...))` lower
+with `LogitLink` and `LogLink`, so the density and its gradient use the stable
+linked form instead of `log(logistic(eta))`, which reached `-Inf` for a large
+`|eta|`. The cell's number check on the undotted constructor's argument now
+applies to the link's argument: it refuses the same values, a whole vector
+under the link included, with the "must be numbers" refusal instead of
+Julia's `MethodError`.
+
+A product with a design matrix in a definition (`P = X * B`, also when a
+submodel returns `X * beta`) is a per-observation value again, as it was before
+a definition over declared values took Base's operators. Its rows are the
+matrix's observation rows, so a column read `P[:, j]` in a cell is a view of
+the cell's row instead of a copy. Values are unchanged; a cell query of such a
+model takes about half the time and 64 fewer bytes.
+
+## 0.1.332
+
+Binding an explicitly indexed plate keeps private cell columns on the plate's
+own axis when its cell count differs from the response row count. Frozen
+preprocessing can replay without nested array training inputs: `FrozenValues`
+retains recursive type and shape descriptors, including ragged element shapes,
+and no training values. Supplied public cell values remain query boundaries.
+
+## 0.1.331
+
+Per-cell `LKJCholesky` JAX emission accepts the built-in lower and upper
+orientation characters. This uses ReactiveKernels' general character
+translation; the dependency floor is ReactiveKernels 0.1.514.
+
+## 0.1.330
+
+LKJ Cholesky transforms retain row scales in log space from the unconstrained
+coordinates. The prior and Jacobian remain accurate when `tanh(u)` rounds to
+±1, including for stacks and plate cells, and ordinary Enzyme derivatives
+remain finite in those tails. Supported JAX factor emission uses the same
+stable formulas. Factor entries use the same log scales. LKJ declarations
+over `levels(...)` again reach their stack lowering
+instead of the joint-cell rejection. Requires LogExpFunctions 0.3.6 or the
+already supported 1.x versions for `logcosh` (introduced in 0.3.6), and
+ReactiveKernels 0.1.513 to retain non-allocating factor storage.
+
+## 0.1.329
+
+Public per-cell values remain graph boundaries when preparing a HAVE/WANT
+query. Supplied submodel columns, including data-derived positions and ragged
+latent arrays, cut their original producers instead of recomputing them from
+fitted inputs. Shared private cell work remains shared, and plate composition
+runs after the query boundary is selected.
+
+## 0.1.328
+
+Multivariate Normal and Student-t covariance/scale factorizations use
+LinearAlgebra through RK's numerical adapter instead of separate handwritten
+loops. Element types, matrix results, symmetry and shape validation, and
+positive-definiteness errors are preserved. Float64 destination calls retain
+shape and alias checks. Requires ReactiveKernels 0.1.503.
+
+JAX emission also translates the existing preconstructed-observation density
+wrapper, preserving its shared law and covariance factor.
+
+## 0.1.327
+
+Discarded density-factor catalogues and queries no longer leave their graphs
+and data-prefix caches retained by a long-lived binding. Live queries keep
+their prepared values, and authored data definitions remain shared across
+graphs of the same binding. Requires ReactiveKernels 0.1.498.
+
+## 0.1.326
+
+`prepare_cell_factors` again exposes row terms for weighted observations of
+joint cell latents, with weights and indices in separate columns or in
+per-cell NamedTuples. Term values, packed-coordinate footprints and ordinary
+gradients support repeated indices and empty rows as data sizes change.
+Requires ReactiveKernels 0.1.493 for the bound-input composition repair.
+
+## 0.1.325
+
+`L[i] ~ LKJCholesky(K, eta)` declares one correlation factor per cell in
+`eachindex`, `axes`, and range plates. The same declaration works inside
+per-cell submodels, including nested calls. Dimensions and concentrations
+remain runtime inputs and may vary by index; factors with different widths
+pack their own triangular coordinate blocks. Lower and upper factors reuse
+the retained LKJ transforms and the RK distribution graph, with separate
+prior and Jacobian terms and nested draw names.
+
+## 0.1.324
+
+The structure read-out of `jax_source(built, plan; structure = true)` follows
+a declared matrix read with one index per axis. `z[g, 1]`, `b[g, 2]`,
+`b[2, h]` and `b[:, 3]` now state an `index` term whose positions are in the
+matrix's column-major order (`g .+ J` for the second column of a matrix with
+`J` rows). Before, each read as `everything`. A value computed from the
+matrix keeps its positions through arithmetic with scalars and with arrays
+whose declarations give the same axes. So a block of effects written
+`b = z .* tau[1]` and read as `b[level, 1]`, the form BayesianRegressionModels
+samples for a group-level block, states `index` terms for `z` and `tau`, also
+when a submodel returns the block and a call on the data computes `level`.
+
+Broadcasts whose operands do not share positions keep their dependence and
+linearity, but a gather from them reads as `everything`. Summing the whole
+broadcast still states a `shared` read, without inventing element weights.
+A block of a matrix (`b[g, 1:2]`), a product of two matrices, and a matrix
+whose rows are simplexes read as `everything`, as before. The module without
+`structure` is unchanged. Guide: "JAX structure read-out", section "Arrays of
+two axes".
+
+## 0.1.323
+
+A plate cell draws a multivariate law per slice of an array it owns, as a
+model states it for a declared array: `eachrow(v[i][1:n[i], 1:K]) .~
+MvNormalCholesky(mu, F)` draws each row of `v[i]`, `eachcol(v[i][1:K,
+1:n[i]]) .~ D(…)` each column and `v[i][1:K] ~ D(…)` one vector, for
+`MvNormal`, `MvNormalCholesky`, `MvTDist` and `MvTDistCholesky`. A submodel
+called per cell (`v[i] ~ law(n[i], K, L)`) may declare
+`eachrow(b[1:n, 1:K]) .~ MvNormalCholesky(zeros(K), L)` (and the column and
+vector forms) in its body, and a cell may declare its own bare local
+`eachrow(b[1:n[i], 1:K]) .~ …`. The law's arguments are that index's values,
+so a factor may come from the cell's own draws, `MvNormalCholesky(zeros(K),
+tau .* L)` with `tau[1:K] .~ Exponential.(1)` in the same body, and per-slice
+arguments broadcast as at model level (`MvNormalCholesky.(eachrow(M), Ref(L))`
+gives row `r` the mean `M[r, :]`, `MvNormalCholesky.(mus, Ref(L))` the mean
+`mus[r]`). Extents come
+from data per index; empty indices hold `0 × K` arrays. Coordinates are
+`v.b.<i>.<row>.<col>`, and `constrain(layout, u).v.b` holds one matrix per
+index.
+
+The cell adds the slices' density with that index's arguments, the density
+the model-level declaration uses, and the cells stay one retained plate
+iteration each. A scoped `merge` of the non-centred body per cell
+(`v[i].z[1:n[i], 1:2] .~ Normal.(0, 1)`, `v[i].b = v[i].z * transpose(L)`,
+0.1.309) replaces the declaration and gives the same coordinates and log
+density as the hand-written non-centred plate.
+
+Before, the submodel was refused, with and without the overlay: "submodel
+`law` is called per cell (…), so its body holds what a cell holds: … unsupported
+statement: `eachrow(b[1:n, 1:K]) .~ MvNormalCholesky(zeros(K), L)`". The
+hand-written cell was refused too: "cell responses sample `name[i]` exactly".
+Refused with what is supported: `Dirichlet`, `Ordered` and `ICAR` slices per
+index, cells over `levels(…)`, and axes other than `1:n`.
+
+## 0.1.322
+
+JAX `prepare_data` reconstructs a response's observation indices from the
+raw response when its plate uses `eachindex`, `axes`, or `:`. Python callers
+no longer need to supply an internal `_rkppl_range_*` binding column. The
+same generated module accepts changed data lengths, including empty and
+ragged latent cells.
+
+## 0.1.321
+
+The structure read-out of `jax_source(built, plan; structure = true)` lists
+every observed statement, and a statement's roles together read every
+parameter its density depends on. Before, only statements of built-in
+families were listed, each with only the parameters reaching the roles it
+describes (`location`, `scale`, `trials`, `nu`): a statement of a caller-owned
+law was missing from `STRUCTURE` and `observation_reads`, so "no observation
+reads this array" and "a statement was left out" looked the same.
+
+- A statement of a caller-owned law (`y .~ LogDensity.(f, x)`, a caller's own
+  distribution type) has the law's name as its `family`, no `link` (`None`)
+  and one role per argument that is a value of the model, named by position
+  as written (`argument_2` is `x` above) or by keyword. Where each observation
+  is scored with its own entry of the arguments (`.~` over a bound vector),
+  the reads are followed as a built-in family's are; inside a `@plate` loop
+  and for one law scoring a whole array they read as `everything`.
+- The role `other` reads the parameters a statement's density depends on
+  through no other role, such as the cutpoints of an ordinal family or a
+  zero-inflation probability: `everything` for an array, a `shared` read
+  without weights for a scalar. It has no `value`. A consumer that walks every
+  role of a statement needs no change; one that reads only `location` and
+  `scale` should also read `other`.
+- A statement the read-out does not describe, such as a declaration given an
+  observed value, is listed without a family (`None`) and with that role
+  alone.
+
+Modules of models whose roles already read every parameter keep their
+`STRUCTURE` and tables; the docstring of `observation_reads` states the rule.
+
+## 0.1.320
+
+`merge` replaces complete indexed declarations inside anonymous `@plate`
+blocks. A whole-name replacement or pin removes the old declaration, and a
+replacement plate matches its complete axes, even when its loop binder has
+a different name. Definitions and attached factors keep their separate roles
+introduced in 0.1.315; a pin removes both. Other statements survive. Plate
+outputs keep their array role before factor classification, so a dotted factor
+on a computed plate vector is neither a scalar draw nor an absent response.
+This lets a centered group law,
+`c[j, 1:K] ~ MvNormalCholesky(zeros(K), F[j])`, be replaced by the
+non-centred row definition `c[j, 1:K] = F[j] * z[j, :]` and a standard-normal
+law for `z`. The original coordinates and prior disappear. Existing scoped
+whole-name edits also reach these declarations.
+
+Multivariate row laws inside plates accept varying arguments. Dotted normal
+and Student-t slice constructors accept collections of mean vectors and
+factor or covariance matrices, with ordinary Julia broadcast pairing;
+`Ref` still marks a shared argument. Plate row definitions retain their row
+and width loops, and per-level LKJ stacks accept a bound positive `K`,
+including `K=1`. Their transforms and densities retain runtime iteration.
+Selected likelihood partitions read the selected groups and strata through
+these definitions. Independent LKJ density selections likewise read only
+the selected factors. The stratified-law tests compare densities and ordinary
+Enzyme gradients with independent references, including lower and upper LKJ
+factors, and check runtime dimensions and partition locality.
+
+Requires ReactiveKernels 0.1.487 for its row assembly operation.
+
+## 0.1.319
+
+The JAX structure read-out follows positional, single-output `@kernel`
+calls through their authored graph. A basis matrix computed inside a kernel
+and multiplied there by parameter coefficients now yields a `matrix` term,
+including nested basis kernels with data-only plates and tuple outputs.
+Parameter-dependent coefficient scales are named in `weight_reads`; their
+term has `weight = "none"`. Read tables compute the inner data values from
+each call's data arguments, so the module remains independent of data sizes
+and values. Operations the reader cannot follow retain conservative reads.
+
+## 0.1.318
+
+A scalar definition in a plate cell can carry a density factor, as it can
+at model scope: `t[i] = sum(x[i]); t[i] ~ Normal(0, width)` scores the
+computed value without allocating another parameter or Jacobian. A
+submodel called per cell can likewise write `t = sum(x); t ~ Normal(0,
+width)` and return either `t` or another local. Returning `t` selects its
+definition; the factor does not count as a second binding.
+
+The existing JAX refusal for a dotted latent whose distribution reads a
+sampled per-cell value still applies, including `x[1:n] .~ Normal.(0, s)`
+when `s` is sampled inside the cell. Factors on sums of ragged latents with
+data-only distribution arguments translate and use ordinary JAX reverse AD.
+
+## 0.1.317
+
+Loading a package that defines equality between its own type and a `Symbol`
+no longer invalidates construction through the Base-number syntax walker,
+scoped cell edits, cell gather checks or response-range binding. Those
+paths compare syntax names and immutable Symbol paths without calling
+generic equality on untyped expression fields or captured tuples.
+
+## 0.1.316
+
+A `@plate` cell reads its statements in dependency order, as a model does, so
+where a local is declared no longer changes the program. Before, a cell
+statement that read a local the cell declares further down, such as
+`b = z .* tau` above `z[1:n, 1:1] .~ Normal.(0, 1)` in a submodel called per
+cell, read `z` from its own per-index plate instead of the cell's local. Its
+native Enzyme gradient then differed in the last bit (8.9e-16) from the cell
+declaring `z` first, although coordinates and densities were equal. A scoped
+`merge` that declares a fresh per-cell local (`v[i].z[1:n[i], 1:1] .~ …`)
+places it at the end of the call's body, so the law plus its non-centred
+overlay hit this against the hand-written non-centred submodel. Each such
+declaration is now placed just before the first statement that reads it, and
+all three spellings lower to one program with bit-identical values and
+gradients. A cell that reads nothing before its declaration lowers exactly as
+before. Statements at model scope were already order-independent.
+
+## 0.1.315
+
+`merge` distinguishes a computed definition from its attached density factor.
+For `t = sum(x); t ~ Normal(0, s)`, overriding `t ~ ...` replaces only the
+factor, and overriding `t = ...` replaces only the definition. The quoted
+directive `merge(model, :(@remove_factor t))` removes the factor and keeps
+the computation. These edits support scalar and dotted factors, scoped paths
+such as `f.t`, and reusable submodel variants. For a call made in a plate
+cell, the removal names the factor as the cell reads the call:
+`merge(model, :(@remove_factor v[i].t))`. A NamedTuple pin removes both
+statements and binds the supplied value without density. Previously a valid
+definition-plus-factor pair was incorrectly rejected as a broken base.
+A returned computed vector with a dotted factor also remains a computed
+value when a submodel expands, rather than becoming a sampled output stream.
+
+## 0.1.314
+
+The structure read-out of `jax_source(built, plan; structure = true)` follows
+a definition that reads data alone as the data value it is, whatever computes
+it (a call, a kernel function, a plate), with the rank of the value the
+binding has. A design matrix built in the program, `X = hcat(ones(length(g)),
+x)` then `X * beta`, now states one `matrix` term of shape `(N, P)` for
+`beta`, as a bound `X` does. So do the product a submodel returns
+(`p ~ population_effects(X, 2)`, the form BayesianRegressionModels writes for
+a population part), the matrix written where it is multiplied, and a basis a
+kernel function computes (`PHI = basis(x)`, then `PHI * (tau .* z)`). Before,
+`beta` read as an `index` term whose `index` ran over `1:N`, past the
+array's `P` elements, and whose `weight` had shape `(N, P)` instead of the
+`(N,)` the form states.
+
+What else the read-out now states:
+
+- An array of one element that every observation reads (`theta[1:1]` in
+  `y .~ Normal.(theta, sigma)`) has the index 1 throughout. Before, its index
+  ran over `1:N`.
+- `X * (w .* beta)` with a data weight per coefficient states the matrix whose
+  column `j` is `w[j]` times column `j` of `X`. Before, `w` was applied as one
+  weight per observation.
+- A product of data, `X * w`, is the vector the program computes. Before, the
+  tables that read it computed the broadcast `X .* w`.
+- A data matrix broadcast against an array (`X .* z`), and a product with data
+  whose rank this binding does not give, read as `everything`.
+
+A call of a kernel function with a parameter among its arguments
+(`basis_product(x, z)`) reads as `everything`, as before: a product inside
+the function is not followed yet. The module without `structure` is
+unchanged. Guide: "JAX structure read-out", section "Data the program
+computes".
+
+## 0.1.313
+
+A binding without the observed array (a design binding for prediction, or a
+fit rebound without `y`) works when the observation loop runs over an
+authored range, `@plate for i in 1:N` or `1:3`, as it does over
+`eachindex(x)`. Before, when the observation's location read no per-index
+data (`y[i] ~ Normal(z[i], 0.5)` with a latent `z`), binding refused with
+`ContractValidationError: [y_resp] response slice :(y[1:N]) indexes outside
+(1,)`. The absent response now covers the range's selected entries, whose
+bounds are source literals or data: `predictive_targets(...).y.dims ==
+(N,)`, and predictive draws equal those of the fitted binding at the same
+seed and parameters. One program still serves the fitted and the absent
+binding.
+
+Three repairs to behaviour since 0.1.291 (`7d0f69c2d`, `919894f09`), each restoring what the
+tests and `rkppl-use` describe:
+
+- **A response loop over its own indices binds without the response.** In
+  `@plate for i in eachindex(y); y[i] .~ D.(…); end` (also `axes(y, d)` and `y[:]`) the
+  program read `y` to select the loop's other operands, so a binding without `y` refused
+  predictive queries ("this binding leaves `y` absent …, and this query reads it"). Binding
+  now supplies those indices as the internal input `_rkppl_range_<label>`, from `y` or
+  from its sized stand-in when `y` is absent. One program still serves both bindings.
+- **A dotted cell observed as one value per index draws one value per index.**
+  `predictive_targets` reported `kind = :cells` for every dotted cell, so `y[i] .~
+  Normal.(a + sum(times[rows[i]]), s)` with `y` absent drew one-entry vectors. A dotted
+  cell now draws arrays per index only when its response holds arrays (the bound value, or
+  the type the built program gives an absent one). When an opaque helper hides an array
+  location, drawing and the raw predictive cut again refuse with the error naming
+  `response_cell_ranks`, instead of drawing as if each index held one value. Densities keep
+  Julia's broadcasting.
+- **A latent prior's gathered argument is checked at binding again.**
+  `@plate for j in eachindex(index); z[j] ~ Normal(0, scale[index[j]]); end` with an
+  `index` entry outside `scale`'s declared positions bound silently and failed later with
+  `BoundsError`. Binding now refuses it ("… holds indices outside 1:2"), naming the
+  latent. Entries no cell selects are still not read. Conditional argument reads and cells
+  chosen by sampled values keep Julia's bounds check at evaluation.
+
+## 0.1.312
+
+Two computed data definitions that share a graph node, such as two calls to
+the same pure kernel with the same inputs, can both be bound by name. Queries
+and direct preparation of the built kernel no longer fail with a duplicate
+bound-port error. The computed definitions remain available as graph
+producers. Requires ReactiveKernels 0.1.481.
+
+## 0.1.311
+
+`jax_source(built, plan)` takes a data-only value the program computes with
+a helper neither `prepare_data` nor the functions translate as an input of
+`prepare_data`, named in `UNTRANSLATED`, also when nothing has run on the
+binding before. Binding leaves such a value to a query's preparation when a
+parameter-dependent call reads it, as BRM's program for
+`calibration = constant(opaque_scale(x))` does: `calibration` feeds the design
+`X_mu`, which `pop_mu ~ brm_population_effects(X_mu, …)` reads. Before,
+`jax_source` on a fresh binding raised `JAXEmissionError: … The recipe reads
+data alone, and prepare_data does not compute it on the host either`, and
+the same call after `prepare_query` or `frozen_values` on that binding
+emitted the module. Now `jax_source` evaluates each data-only definition the
+program computes that the binding does not hold yet, from the binding's data
+as `frozen_values` does, and the binding keeps the value: the module is the
+same whichever queries ran on the binding before. A definition that fails to
+evaluate raises `ContractValidationError`, naming it.
+
+## 0.1.310
+
+A model definition keeps the level axis of its value where its other operands
+are one entry per level read through a data-only helper, and a `@plate` cell
+reads it by label as a model-level gather does. With the data-only stratum of
+each level, `sg = s[indexin(levels(g), g)]`, a gather `tau[sg, 1]` has `sg`'s
+own axis, so `c = tau[sg, 1] .* z` keeps `z`'s `levels(g)` axis (as
+`c = 2 .* z` already did), and `c[g, :]` at model level and `c[g[i], :]` in a
+cell both look the labels up. Before, `c` had no axes: the model-level gather
+was refused as positional, and the cell read the label as a Julia position
+(`ArgumentError: invalid index: "a" of type String`). So a law stated per
+level, `c[levels(g), 1:1] .~ Normal.(0, tau[sg, 1])`, merged with the overlay
+`z[levels(g), 1:1] .~ Normal.(0, 1); c = tau[sg, 1] .* z`, lowers, and its
+values equal the per-observation non-centred body's (`b[i, 1:1] = tau[s[i], :]
+.* z[g[i], :]`). Its gradient sums each level's adjoints in another order, so it
+agrees to rounding, not bit for bit. A cell read of a definition whose axes are
+not inferred, or with one linear index into a two-axis value, still reads
+positions, as Julia does. A selected level subset reads zero at the omitted
+levels, in a cell as at model level. A `:` index in a prior argument
+(`Normal.(0, tau[sg, :])`) is no longer reported as an unknown name `:`.
+`test/test_definition_level_reads.jl` checks densities against Distributions
+and native Enzyme Reverse gradients against finite differences, with string
+labels and integer labels other than `1:G`, and that more rows, levels and
+strata leave the emitted kernel unchanged (snag `rkppl-stratified-c6ac425d`).
+
+## 0.1.309
+
+A scoped `merge` reaches a submodel called in a `@plate` cell. Name the
+call's locals as the cell reads them and its arguments as the cell passes
+them: for `@plate for i in eachindex(n)  v[i] ~ levels_law(n[i])  end`,
+
+```julia
+merge(model, quote
+    v[i].z[1:n[i]] .~ Normal.(0, 1)
+    v[i].b = v[i].z .* v[i].tau
+end)
+```
+
+re-spells `levels_law`'s `b[1:n] .~ Normal.(0, tau)` non-centred in every
+cell. The result lowers to the plan of the plate whose cell calls the
+non-centred law, with the same coordinates (`v.tau.1`, `v.z.1.1`, …) and
+density. As at model scope, a statement naming a local replaces its
+declaration, a statement naming no local declares one at the end of the
+call's body, and nested calls take longer paths (`v[i].s.w`). The index
+name binds the cell index, so `v[j].z` works too. A variant
+`merge(submodel, :(s.w ~ …))` now also applies its edits of nested calls in
+every cell of a plate that calls it; they were previously dropped there.
+
+Refused, with a message saying what to write: a per-cell local named
+without the cell index (`v.z`), a pin of a per-cell call's local
+(`var"v.tau" = 0.3`, or a variant's pin of a nested local called per cell,
+which was previously dropped), and a path indexed at a segment that is not a
+plate column.
+
+## 0.1.308
+
+NamedTuple fields in plate cells read their values without treating field
+labels as captured model names or lambda locals. This repairs binding a
+multi-history `@scan` inside a cell when only some of its named trajectories
+are needed, including the per-country Imperial renewal model. Authored
+NamedTuple cell values also retain their ordinary Julia captures, including
+`v -> (a = a * v,)` when `a` is shared outside the lambda.
+
+## 0.1.307
+
+A scalar model parameter used as a per-level prior argument stays shared:
+`@plate for k in levels(g); z[k] ~ Normal(a, s); end` lowers to the
+whole-array prior `z[levels(g)] .~ Normal.(a, s)` when `a` and `s` have
+scalar priors. Since 0.1.291, the constructor's number check had caused
+an unnecessary plate of identical copies for each such argument. Cell-local
+arguments and data whose shape is not proved retain their checks.
+
+## 0.1.306
+
+`jax_source(built, plan; structure = true)` adds the model's structure
+read-out to the module, for any bound model, hand-written or BRM-emitted. The
+constant `STRUCTURE` lists each observed statement with its family, link and
+roles (`location`, `scale`, `trials`, ...), what feeds each role (a parameter,
+data, a constant or a computed value with the parameters it reads and is
+linear in), and for each parameter array the form of each read term; and each
+named value that is linear in some parameter. `observation_reads(prepared)`
+returns which elements each observation reads, as `index` (an element per
+observation with its weight), `shared` (every element, with rank-one weights:
+a scalar parameter, a sum over an array), `matrix` (a data matrix) or
+`everything` (not followed); a weight that is not data is `None`. The tables
+are data-only definitions of the program, so `prepare_data` computes them from
+the data and one module serves every data set. `structure_values(u,
+**prepared)` (with `cells`, `(q, chart, **prepared)`) returns the role values
+and the linear named values at a point. Without `structure` the module is
+unchanged. Guide: "JAX structure read-out".
+
+Cells of `adaptive_centering_problem` and `jax_source(…; cells)` now accept a
+latent whose support transform acts on each coordinate alone (positive or
+bounded, besides identity). The map acts on its packed coordinates, so its
+location and log-scale are on that scale: for `level .~ LogNormal.(mu, sd)`,
+`mu` and `log(sd)`. A transform that mixes coordinates (simplex, ordered,
+Cholesky factors) is still refused, with a message saying so.
+
+## 0.1.305
+
+`prepare_partition` and `prepare_partition_sampler` evaluate a partition
+whose cells fill a component buffer, such as a whole-event `LogDensity`
+mixture whose components are built per event. Every value call and gradient
+used to throw `ArgumentError: this kernel was prepared from exemplar
+argument types (Vector{Float64}, Int64, Nothing) and was called with
+(Vector{Float64}, Int64, Float64)`: ReactiveKernels returned the partition's
+value as its plan. The floor is ReactiveKernels 0.1.477.
+
+## 0.1.304
+
+A density-factor query (`prepare_query` or `prepare_query_ad` of a
+`select_factors` selection) of a model with an elementwise two-axis array prior,
+such as the group block `z[levels(g), 1:K] .~ Normal.(0, 1)` that BRM emits,
+no longer throws `ArgumentError: plate_partition: a partition runs over a
+one-dimensional plate domain; this plate's domain has 2 dimensions`. Since
+0.1.291 such a prior's densities keep the array's axes, and the catalogue's
+plate of those events had the array's two-dimensional domain. Every selection
+reads each plate site of its catalogue, so every query of the model failed,
+whichever events it selected (BRM's learned SVI centring of a model with an
+authored vector the units own). The events' plate now runs over their linear
+(column-major) positions, as their entries are numbered, and reads each
+density there. Event identities and the sampler's program are unchanged.
+
+A query computes such a site's densities a whole first-axis row at a time, so
+a selection reads the rows its events lie in, and `factor_support` covers
+those rows. A selection of whole rows, as a BRM unit owns its level's row of a
+group block, is supported by exactly its own coordinates; one element of a
+row is supported by the whole row, where RKPPL 0.1.281, which flattened the
+array, gave the element alone. Its value and gradient are the element's own.
+
+## 0.1.303
+
+A `truncated` or `restricted` bound of a draw in a `@scan` lowers again when it
+is written as a name or as `Inf`. Since 0.1.291, `@scan` checks every argument
+of a draw's constructor as a number where the graph computes it, and the layout
+read that check in place of the bound:
+
+- in a `@plate` cell's `@scan`, a bound named by data or by a parameter
+  (`innovation ~ restricted(Normal(0.2 * h[t - 1], s), lo, hi)`,
+  `h[2] ~ restricted(Flat(), 0, ub)`) or a literal `Inf` was refused at
+  lowering: `truncation bounds must be literals (a finite Real or ±Inf)`;
+- in a model-level `@scan`, a literal infinite bound
+  (`e ~ truncated(Normal(0, sd), lo, Inf)`) failed in generation with
+  `unknown captured value Inf`, and adjacent seeds with the same named bounds
+  took one layout block each instead of sharing one.
+
+The layout reads each bound as written. The draw's density still checks it, so
+a bound that is not a number is refused where the graph computes it, as Julia's
+undotted constructor refuses it.
+
+## 0.1.302
+
+Data-only definitions retain their producers in the built model graph after
+binding. For example, a model with `groups = vcat(g1, g2)` now supports
+`prepare(built.spec; have = (:g1, :g2), want = :groups)` directly, including
+cuts through dependent definitions. These cuts accept changed inputs without
+rebinding the model and can partially evaluate definitions with `bound=`.
+Ordinary bound model queries continue to use their cached values.
+
+## 0.1.301
+
+A `@plate` cell reads Base's named numbers as the numbers they name, as the
+model level does: `w[i] ~ restricted(Normal(0, s[i]), 0.0, Inf)` leaves the
+upper side open, exactly as the Float64 `Inf` does, inline or in a submodel
+called per cell. Before, the name `Inf` as a cell prior's bound became a
+value computed in every cell, which the layout took for a finite upper bound,
+so the parameter took a bounded transform and the density was NaN. Julia
+prints the number `Inf` as `Inf`, so a program printed as text and parsed
+back now evaluates as the original. A keyword shorthand naming one in a
+cell, `f(x[i]; pi)`, passes the number, as Julia's `f(x[i]; pi = pi)` does. A
+model name or a model-module binding of the same spelling still shadows the
+number.
+
+## 0.1.300
+
+**Breaking:** the bracketed joint-response form is removed.
+`[y1, y2] ~ MvNormalCholesky([mu1, mu2], L)` is refused at lowering, and so
+is every other `~` or `.~` statement whose left-hand side is a vector
+literal. Write the rows the statement draws:
+`eachrow(hcat(y1, y2)) .~ MvNormalCholesky.(eachrow(hcat(mu1, mu2)), Ref(L))`.
+Since 0.1.293 that statement lowers to the same joint response and generates
+the same kernel. The refusal prints the refused statement respelled as rows.
+
+One model needs more than the respelling. `hcat` joins columns of one
+length, so a mean that is one number beside a mean with one value per row is
+written as a column, for example `fill(a, length(x))`. The bracketed form
+read each mean as a location that broadcast down the rows.
+
+`merge` refuses an override written in the bracketed form with the same
+message. A joint response is still replaced and pinned by its outcome
+columns, through its row statement.
+
+## 0.1.299
+
+Binding a model whose `@plate for` holds a data-only `@scan` (a recurrence
+over data within each subject) no longer raises
+`ContractValidationError: [bind] … unsupported expression head do in a data
+definition`. Such a column is evaluated as its kernel graph, as a column with
+a nested plate is, and the names its cell reads exclude the scan step's own
+formals and names.
+
+## 0.1.298
+
+A dotted `@plate` cell accepts a caller-owned law again:
+`y[i] .~ LogDensity.(score, loc[i], sigma)`, where `score` is a function or
+a `@kernel` of the model module. From 0.1.290 on, binding such a model
+failed with `array plate column reads unknown name score`, because the cell
+collected the law's name into a column of its own, as it does a model value.
+
+A dotted cell's argument that names a binding of the model module is one
+object for every index, as it is for a flat response
+(`y .~ LogDensity.(score, loc, sigma)`). This covers a function or kernel
+and any other constant that is neither a number nor an array (a type, a
+constant object), written bare or through a module path (`Laws.score`), in
+any argument position (`LogDensity.(score, SHIFT, loc[i], sigma)`). A model
+name still shadows a module binding of the same name, and a constant number
+or array is still read as an input.
 
 ## 0.1.297
 

@@ -2,11 +2,9 @@ module NestedPlateSharedBranchTests
 using ReactiveKernels, Enzyme, Test
 
 # A plate nested in another plate's cell receives the outer operands' elements.
-# A lazy branch of the nested cell whose condition reads only such a number
-# (`scale` below) takes the same arm at every nested cell, so the nested plate
-# decides it once per outer cell, as a top-level plate does with a shared
-# condition (`_plate_shared_branch`). The counter shows where the condition is
-# evaluated; nothing else in these cells has an effect.
+# Shared scalar operands alone do not make a condition invariant. This
+# predicate has an observable counter, so it must run for each nested cell,
+# as in scalar Julia (CONTRIBUTING.md, Lazy branches).
 const _CONDITIONS = Ref(0)
 _counted_positive(s) = (_CONDITIONS[] += 1; s > 0)
 
@@ -35,7 +33,7 @@ end
 gradient(kernel, args...) = last(first(Enzyme.autodiff(Enzyme.Reverse, Const(kernel),
     Active, (Const(a) for a in args[1:end-1])..., Active(last(args)))))
 
-@testset "nested shared branch is decided once per outer cell" begin
+@testset "nested shared operands preserve observable predicate calls" begin
     cases = (
         ([[1.0, 2.0, 3.0], Float64[], [0.5, -1.5]], [2.0, -3.0, 0.7]),
         ([[0.25, 4.0], [1.0, 1.0, 1.0, 2.0]], [3.0, 1.5]),
@@ -49,13 +47,13 @@ gradient(kernel, args...) = last(first(Enzyme.autodiff(Enzyme.Reverse, Const(ker
             prepare(_nested_guarded)
         args = bind ? (scales, 0.3) : (groups, scales, 0.3)
         value, slope = oracle(groups, scales, 0.3)
-        nonempty = count(!isempty, groups)
+        cells = sum(length, groups; init=0)
         _CONDITIONS[] = 0
         result = kernel(args...)
         @test result === value || result ≈ value
-        # Once per non-empty outer cell; never for an empty nested domain, and
+        # Once per nested cell; never for an empty nested domain, and
         # never the inactive arm's `log` of a non-positive scale.
-        @test _CONDITIONS[] == nonempty
+        @test _CONDITIONS[] == cells
         isfinite(value) && @test gradient(kernel, args...) ≈ slope
     end
     # A non-positive scale whose nested domain is non-empty selects the
@@ -67,7 +65,7 @@ gradient(kernel, args...) = last(first(Enzyme.autodiff(Enzyme.Reverse, Const(ker
         args = bind ? (scales, 0.3) : (groups, scales, 0.3)
         _CONDITIONS[] = 0
         @test kernel(args...) == -Inf
-        @test _CONDITIONS[] == 2
+        @test _CONDITIONS[] == sum(length, groups)
     end
 end
 

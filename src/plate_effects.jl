@@ -1,0 +1,144 @@
+# Shared operands do not establish that a condition is invariant: a predicate
+# can observe mutable state, throw, or select a different method on a later call.
+# Query Julia for the actual compiled signature and world, without executing the
+# condition. The generated answer keeps inference dependencies so later method
+# definitions invalidate it, just as they invalidate an ordinary caller.
+
+# Effects of the one method the concrete `signature` selects in `world`, with
+# its method instance and the worlds the lookup holds for; `nothing` where
+# that is not established.
+function _plate_condition_effects(@nospecialize(signature::Type), world::UInt;
+                                  refine_nothrow::Bool = false)
+    all(isconcretetype, signature.parameters) || return nothing
+    interp = Core.Compiler.NativeInterpreter(world)
+    found = Core.Compiler.findall(signature, Core.Compiler.method_table(interp))
+    (found === nothing || found === missing) && return nothing
+    lookup = VERSION < v"1.11" ? found.matches : found
+    (length(lookup.matches) == 1 && !lookup.ambig) || return nothing
+    match = only(lookup.matches)::Core.MethodMatch
+    match.fully_covers || return nothing
+    frame = Core.Compiler.typeinf_frame(interp, match.method, match.spec_types,
+                                        match.sparams, true)
+    frame === nothing && return nothing
+    method = Core.Compiler.specialize_method(match)
+    effects = frame.ipo_effects
+    nothrow = Core.Compiler.is_nothrow(effects)
+    if refine_nothrow && !nothrow && Core.Compiler.is_effect_free(effects) &&
+            Core.Compiler.is_terminates(effects)
+        # Inlining propagates the loop's @inbounds to array reads, but Julia
+        # 1.10's whole-call effects can retain the earlier checked-read result.
+        # Ask the compiler's statement analysis about that optimized code;
+        # no read is executed and no array implementation is assumed here.
+        ir = Core.Compiler.inflate_ir(frame.src, method)
+        # Newer IR retains disabled bounds-check blocks until code generation.
+        # Resolve only the checks already disabled by inlining, unless the
+        # process forces them on; compiler compaction removes their dead arms.
+        if Base.JLOptions().check_bounds != 1
+            for statement in ir.stmts
+                inst = statement[:inst]
+                if Meta.isexpr(inst, :boundscheck, 1) && inst.args[1] === false
+                    Core.Compiler.setindex!(statement, false, :inst)
+                    Core.Compiler.setindex!(statement, Core.Const(false), :type)
+                end
+            end
+            ir = Core.Compiler.compact!(ir, true)
+        end
+        lattice = Core.Compiler.optimizer_lattice(interp)
+        nothrow = all(ir.stmts) do statement
+            last(Core.Compiler.stmt_effect_flags(
+                lattice, statement[:inst], statement[:type], ir))
+        end
+    end
+    frame_worlds = hasfield(typeof(frame), :valid_worlds) ?
+        frame.valid_worlds : frame.world.valid_worlds
+    # Julia 1.12 can omit the inferred dependencies from a constant-return
+    # CodeInfo. Keep the inference frame's edges as well as optimized ones.
+    edges = Any[]
+    frame.src.edges === nothing || append!(edges, frame.src.edges)
+    hasfield(typeof(frame), :edges) && append!(edges, frame.edges)
+    (; effects, nothrow, method,
+       worlds = Core.Compiler.WorldRange(
+           max(lookup.valid_worlds.min_world, frame_worlds.min_world),
+           min(lookup.valid_worlds.max_world, frame_worlds.max_world)),
+       return_type = Core.Compiler.widenconst(frame.result.result),
+       edges)
+end
+
+function _plate_effects_answer(world, source, names, findings, answer)
+    lambda = Expr(:lambda, Any[Symbol("#self#"), names...],
+        Expr(Symbol("scope-block"), Expr(:block, Expr(:return, answer))))
+    code = @static if VERSION >= v"1.13.0-DEV"
+        Meta.lower(@__MODULE__, lambda)::Core.CodeInfo
+    else
+        ccall(:jl_expand, Any, (Any, Any), lambda, @__MODULE__)::Core.CodeInfo
+    end
+    # Both queries take their operands as varargs. From Julia 1.12 inference
+    # reads that layout from the generated CodeInfo (Base's own generated
+    # functions set it after lowering), not from the method. Left unset, it
+    # fails with "invalid `given_argtypes` for `mi`", and every caller of the
+    # query, the whole cell program included, then runs uninferred in the
+    # interpreter. Julia 1.10 and 1.11 pass a LineNumberNode here instead.
+    source isa Method && hasfield(Core.CodeInfo, :isva) &&
+        (code.isva = source.isva)
+    if any(isnothing, findings)
+        # Nothing to hang an edge on: the answer holds for this world only.
+        code.min_world = world
+        code.max_world = world
+    else
+        code.edges = Any[]
+        # Newer compilers can infer without caching this method instance.
+        # Preserve its direct dependencies as well as the method edge.
+        for found in findings
+            push!(code.edges, found.method)
+            found.edges === nothing || append!(code.edges, found.edges)
+        end
+        code.min_world = maximum(found.worlds.min_world for found in findings)
+        code.max_world = minimum(found.worlds.max_world for found in findings)
+    end
+    code
+end
+
+function _plate_condition_movable_generator(world::UInt, source, self, f, args)
+    @nospecialize
+    found = _plate_condition_effects(Tuple{f, args...}, world)
+    # Bool also proves that the enclosing `if` cannot itself throw before the
+    # first cell's preceding statements (an integer-valued condition can).
+    movable = found !== nothing && found.return_type <: Bool &&
+        Core.Compiler.is_foldable(found.effects) && Core.Compiler.is_nothrow(found.effects)
+    _plate_effects_answer(world, source, (:f,:args), (found,), movable)
+end
+
+# When the branch is the first recipe, these are the only cell operations
+# before its condition. Query their effects without performing the reads.
+# As in the cell loop, indices are in bounds in this nonempty domain.
+@inline _plate_first_reads(::Tuple{}, index) = nothing
+@inline function _plate_first_reads(arguments::Tuple, index)
+    @inbounds _plate_read(first(arguments), index)
+    _plate_first_reads(Base.tail(arguments), index)
+end
+function _plate_condition_at_entry_generator(world::UInt, source, self, f, reads, axes, args)
+    @nospecialize
+    found = _plate_condition_effects(Tuple{f,args...},world)
+    # The caller already proved the domain nonempty. Infer the reads at the
+    # coordinate type used by that loop; computing `first` here would ask
+    # inference to prove nonemptiness again without that value information.
+    coordinate = CartesianIndex{fieldcount(axes)}
+    prefix = _plate_condition_effects(Tuple{typeof(_plate_first_reads),reads,coordinate},world;
+                                      refine_nothrow = true)
+    movable = found !== nothing && prefix !== nothing &&
+        found.return_type <: Bool && Core.Compiler.is_foldable(found.effects) &&
+        Core.Compiler.is_effect_free(prefix.effects) &&
+        prefix.nothrow &&
+        Core.Compiler.is_terminates(prefix.effects)
+    _plate_effects_answer(world, source, (:f,:reads,:axes,:args), (found,prefix), movable)
+end
+
+# Install compiler generator metadata without evaluating generated source.
+macro _plate_effects_query(generator, definition)
+    pushfirst!(definition.args[2].args,
+        Expr(:meta, :generated_only),
+        Expr(:meta, :generated, getfield(__module__, generator)))
+    esc(definition)
+end
+@_plate_effects_query _plate_condition_movable_generator function _plate_condition_movable(f, args...) end
+@_plate_effects_query _plate_condition_at_entry_generator function _plate_condition_at_entry_movable(f, reads, axes, args...) end

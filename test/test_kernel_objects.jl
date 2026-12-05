@@ -246,10 +246,20 @@ end
         @test prepare(F.typed_data_owner)(data) == data
 
         # The endpoint's own values are named under the caller's result
-        # `logdensity`; its result keeps its name and joins `logdensity`.
-        named_outputs = outputs_of(plan(F.named_constructed_logpdf))
+        # `logdensity`; its result keeps its name, and the caller's typed
+        # assignment retains a conversion from `logpdf` to `logdensity`.
+        named_plan = plan(F.named_constructed_logpdf)
+        named_outputs = outputs_of(named_plan)
         @test named_outputs == [Symbol("logdensity.standardized"),
-                                Symbol("logdensity.standard.logpdf"), :logpdf]
+                                Symbol("logdensity.standard.logpdf"), :logpdf,
+                                :logdensity]
+        # Supplying the endpoint result directly must still perform the
+        # caller's Float64 assignment; graph type metadata is not a declaration.
+        endpoint_result = only(last(named_plan.recipes).inputs)
+        named_result = prepare(kernel_graph(F.named_constructed_logpdf);
+            have = (endpoint_result,), want = F.named_constructed_logpdf[:logdensity])
+        @test named_result(2) === 2.0
+        @test named_result(2.5f0) === 2.5
         @test length(plan(F.compatibility_factor_logpdf).recipes) == 1
         @test only(plan(F.compatibility_factor_logpdf).recipes).op isa PreparedKernel
         @test all(!(recipe.op isa PreparedKernel)

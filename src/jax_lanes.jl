@@ -299,7 +299,7 @@ function _jax_lane_partition(g::Graph, r::Recipe, dependent::Set{ValueId})
         body = first(body.recipes).op.kernel.plan
         cg = body.graph
         port_of = Dict(canon_id(cg, v.id) => i for (v, i) in zip(body.have, nested))
-        atomic_inputs = _jax_ragged_atomic(op, nested)
+        atomic_inputs = _jax_ragged_atomic(op, nested, valtype.(r.inputs))
     end
     # Each argument is shared (passed whole: a `Ref`, or a number), a lane
     # vector (its entries are the cells, which a pattern gathers), or of a
@@ -311,7 +311,7 @@ function _jax_lane_partition(g::Graph, r::Recipe, dependent::Set{ValueId})
         shared = i in atomic_inputs || V isa Type && V <: Number
         if !shared && V !== Any
             supported = nested === nothing ? V isa Type && V <: AbstractVector && eltype(V) <: Number :
-                                             _jax_lane_row_type(V)
+                                             (_jax_lane_row_type(V) || _jax_lane_scalar_row_type(V))
             supported || return nothing
         end
         canon_id(g, v.id) in dependent || continue
@@ -369,10 +369,11 @@ function _jax_recipe(ctx::_JaxContext, p::Plan, recipe::Recipe, op::_JaxLanePref
         _jax_error("a lane partition reads no vector of the plate's cells", _jax_where(ctx))
     params = Symbol[Symbol(:lane_input_, i) for i in eachindex(inputs)]
     if op.ragged
-        all(i -> mapped[i] ? _jax_lane_row_type(inputs[i].T) : _jax_unref(inputs[i].T) <: Number,
+        all(i -> mapped[i] ? (_jax_lane_row_type(inputs[i].T) || _jax_lane_scalar_row_type(inputs[i].T)) :
+                            _jax_unref(inputs[i].T) <: Number,
             eachindex(inputs)) || _jax_error("ragged lane conditions need scalar entries", _jax_where(ctx))
     end
-    types = Any[mapped[i] ? (op.ragged ? eltype(eltype(v.T)) : eltype(v.T)) :
+    types = Any[mapped[i] ? (op.ragged ? _jax_lane_entry_type(v.T) : eltype(v.T)) :
                             _jax_unref(v.T) for (i, v) in enumerate(inputs)]
     position = Dict(port => k for (k, port) in enumerate(op.inputs))
     fname, _ = _host_nested_function!(ctx, :lane_conditions, params, types, () -> begin
@@ -439,6 +440,7 @@ function _jax_recipe(ctx::_JaxContext, p::Plan, recipe::Recipe, op::_JaxLanePlat
     any(mapped) && all(_jax_lane_number_vector(v) for (i, v) in enumerate(base) if mapped[i]) ||
         return whole()
     mark, effects = length(ctx.scope.lines), _JAX_EFFECTS[]
+    effects_mark = _jax_effects_mark()
     parts = String[]
     E = Union{}
     for (j, pattern) in enumerate(op.patterns)
@@ -452,7 +454,7 @@ function _jax_recipe(ctx::_JaxContext, p::Plan, recipe::Recipe, op::_JaxLanePlat
         end)
         if !_jax_lane_number_vector(part)
             resize!(ctx.scope.lines, mark)
-            _JAX_EFFECTS[] = effects
+            _jax_restore_effects!(effects_mark)
             return whole()
         end
         push!(parts, _jax_bind!(ctx, :plate_part, part).code)

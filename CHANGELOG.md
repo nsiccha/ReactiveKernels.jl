@@ -16,7 +16,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.1.462
+## 0.1.541
 
 - A plate's run-time type guard reads a view of an `Array`, and a view of such
   a view, like the array itself: the element type comes from the storage's
@@ -234,6 +234,1265 @@ are recorded in the git history only.
   under a declaration of its name too (`mu::AbstractVector = …`). Since
   0.1.443, which keeps declarations in the program, the declared statement
   allocated its array on every call.
+
+## 0.1.540
+
+Repairs of behaviour that regressed with 0.1.442, 0.1.443 and 0.1.448.
+
+A value named `pop` or `inline` that depends on an earlier plate no longer
+throws `UndefVarError: pop not defined`. The names that a plate loop's
+`@inbounds` and `:meta` markers spell were taken for reads of that plate,
+which then ran before the value was bound. RKPPL models that draw
+`pop ~ design_effects(Xm, 2)` hit this.
+
+A dotted literal power in a cell, such as `sum(eta[r2[k]] .^ 2)`, is read by
+row again. Since 0.1.443 it keeps Julia's lowering
+`broadcasted(literal_pow, ^, x, Val(n))`, whose `^` and `Val(n)` were taken
+for row reads, so the cell had no row labels.
+
+Bound least-squares statistics apply to RKPPL's Normal regressions again.
+A residual written through unit coefficients, `1.0 * y + -1.0 * mu` (RKPPL's
+`Float64` port adapters), is read as `y - mu`, which it equals exactly, so
+`y .~ Normal.(a .+ b .* x, sigma)` takes the statistics again. Weighted
+least squares again reads undeclared and abstractly declared cells
+(`y::AbstractVector{Float64}`) at their run-time types: it binds a fit only
+for native `Float64` arrays and otherwise runs the authored rows with their
+checks.
+
+The rows that a bound-statistics region keeps are prepared at binding, like a
+plate outside a region. This is the arm that answers when a binding's
+statistics are not usable or a call's scale is refused. A cell value computed
+from bound data alone, such as RKPPL's `1.0 * y`, is cached per row, and its
+checks are decided once instead of on every call. Every binding gets the
+cache, so the prepared type still does not follow the bound values. A binding
+with refused statistics then runs its rows as the same binding does without
+statistics, except that a region's rows are not grouped where they repeat.
+
+The plan does not try least-squares statistics for a location whose design
+has dependent columns in every binding. These are two terms whose columns are
+proportional whatever the data: a global intercept beside group intercepts
+(`a .+ b .* x .+ z[group]`), or a slope beside the groups' slopes on the same
+column (`b .* x .+ w[group] .* x`). Their statistics were refused at every
+binding. Such a plate stays an ordinary plate: no fit at binding, and rows that
+repeat are visited once per distinct row. `b .* x .+ z[group]` keeps its
+statistics. A predictor read through a design matrix, and columns that only
+some data make dependent, are decided by the binding as before.
+
+A plate's runtime guard emits its type queries in plan order, as it already
+emitted its terms. Their order no longer depends on value-ID hashes, so a
+program built twice compiles once.
+
+The generated plate reverse (`with_plate_reverse(true)`) takes its rule again
+in these cases:
+
+- a summed plate ending in `_plate_finish_total`, also where it sums the
+  totals of plates nested in its cells;
+- a one-argument `_native_exp`, differentiated as `exp`;
+- an ordinary loop over a plate's owned cells, with an unrebound coordinate;
+- a cell whose arithmetic keeps an `identity` call from a checked source
+  boundary, both in the vectorized cell schedule and in a quotient's range
+  proof.
+
+The rule chooses its schedule (one pass or two, and its tape) by a branch
+plate's unswitched arms. The per-cell branch kept beside them since 0.1.494,
+which runs only where the condition is not proved invariant, no longer makes
+a likelihood such as `y .~ Normal.(a .+ x .+ sd .* z[group], sigma)` tape
+every entry of its gathered operand in one pass when there are more groups
+than rows.
+
+`plate_reverse_report` names the checked arm of a type-guarded plate
+(`_PR_CHECKED_ARM`) and leaves that arm to the backend. That arm runs only for
+argument types that a rule's `Float64` schedule never covers.
+
+A gather through an existing view, such as `view(x, 2:n)[rows]`, keeps that
+view as its parent instead of allocating a flattened index vector. A
+partitioned plate's footprint kernel prunes unused density work inside the
+conditional arms it keeps for row bookkeeping. Arms that write through aliases
+stay whole.
+
+Since 0.1.526 a plate inside another plate's cell takes the type-guarded loop
+on the same proof as a top-level plate. Native Enzyme reverse over such a plate
+whose outer cells run over tuple groups needs the Enzyme dogfood repair
+`:return_type_results` (`Enzyme.require_dogfood_repairs`). Measured on Julia
+1.10.12: earlier dogfood raised `EnzymeRuntimeActivityError` there, and dogfood
+`93fe0bca` with libEnzyme `9b12ed29` passes.
+`benchmark/repro_enzyme_nested_type_inference.jl` reproduces the case without
+ReactiveKernels. The nested-plate tests count the loops of each type guard's
+checked arm, the program as authored.
+
+## 0.1.539
+
+`cpp_source`'s checked conversion of a `Float64` or `Float32` to `Int64`,
+`Int32` or `Bool` compares in the source type instead of `long double`.
+Results are unchanged: the bounds are 0, 2 or powers of two, exact in either
+type. Exported to C through LLVM on x86_64, the `long double` became
+`x86_fp80`, which llvm-cbe writes with x87 constant bytes and rounds with
+`truncf`. That C reported a spurious inexact conversion (portable status 7)
+for an integer above 2^24 that `float` cannot hold, on every platform, and
+for 0 where `long double` has 64 bits (Apple Silicon, MSVC).
+`benchmark/cpp_export/export.py` now refuses IR that uses a long double type
+and names its functions.
+
+## 0.1.538
+
+`cpp_source` derivative-rule adapters whose reverse reads two or more
+`Float64`/`Float32` scalars return them to static Enzyme as a struct by value,
+instead of one `malloc` in the augmented forward and one `free` in the
+reverse on every rule call of every gradient. This covers
+`rk_affine_logistic` and the incomplete-gamma tail rules. On a sum of
+`rk_affine_logistic`, a gradient allocates nothing of the adapter's own and
+runs 3.9 times as fast as with the heap tape at n = 1000, and about twice as
+fast as ordinary Enzyme. In the portable runtime, a failed augmented forward
+returns a zero struct, and its reverse returns at once, giving an exact zero
+gradient. Rules with a vector or integer residual keep the heap tape, with
+unchanged code.
+
+- **Breaking:** compiling such an export with static Enzyme needs libEnzyme
+  `d446e665` (native `dogfood` line) or later. Earlier builds stop `opt`
+  (Enzyme snag `static-c-custom-1a9b45fd`; `9b12ed29` traps on two doubles
+  and aborts on three). Rebuild the `LLVMEnzyme` plugin from `dogfood` at
+  `d446e665` or later.
+
+## 0.1.537
+
+A dotted literal power such as `x .^ 2` allocates nothing under
+`prepare_nonallocating`. Julia lowers it to `broadcasted(literal_pow, ^, x,
+Val(2))`, and Base's `broadcastable` holds `^` and `Val(2)` in two mutable
+`Ref`s that escaped into the step's broadcast: 16 B each time the power ran,
+so inside a scan at every step. The program now holds each function or
+literal `Val` operand of a broadcast in an immutable zero-dimensional array,
+which broadcasts as `Ref` does. HmmGaussian and HmmExample in
+ReactiveKernelsPPLExamples allocated 16 B per scan step and now allocate
+nothing at any length. Values and gradients equal those of `prepare`, and the
+stable rewrite of `exp(x)^k` still applies.
+
+## 0.1.536
+
+`cpp_source(...; runtime = :portable)` frees a loop iteration's temporary
+arrays when the next iteration begins and after the loop, keeping the arrays
+that locals assigned in the loop still hold. Peak storage of one call then
+follows the arrays one iteration keeps live instead of growing with the
+iteration count. This covers authored `while` and `for` loops, scans, plates,
+generator reductions and broadcast element loops. Before, every array a loop
+allocated stayed allocated until the call returned: a `while` loop rebinding a
+1000-element vector held 8 MB after 1000 iterations, where it now holds three
+such vectors (24 KB), and an emitted NUTS transition kept every visited leaf's
+vectors. Values are unchanged, and each iteration still allocates its new
+arrays.
+
+## 0.1.535
+
+`rk_affine_logistic(lo, hi, u)` takes bounds of any real type, integers
+included, with the same `Float64` value and partials as the equal `Float64`
+bounds. Since 0.1.442 its declared argument check refused an integer bound
+(`MethodError` for `_AuthoredInputCheck{Float64, :lo}`), which broke
+ReactiveKernelsPPL's interval transform for integer data bounds such as
+`truncated(Normal(a, s), lo, hi)` with `lo = 0`.
+
+## 0.1.534
+
+Native Enzyme reverse differentiates a lower Cholesky factorization of a
+constant matrix again, such as an `MvNormal` with a sampled mean and a
+covariance given as data or as a literal (`Diagonal(ones(k))`). Since 0.1.503,
+which delegated the factorization to `LinearAlgebra.cholesky!`, preparing such
+a gradient with `AutoEnzyme(; mode = Enzyme.Reverse)` failed with
+`EnzymeRuntimeActivityError` in `_copy_cholesky!`; values were unaffected.
+
+## 0.1.533
+
+`cpp_source` declares a local first assigned in the arms of a conditional
+before that conditional, so a read after it resolves as in Julia, where `if`
+opens no scope. Every arm that completes must assign it one type; an arm that
+throws, or a statement arm that ends in `return`, `break` or `continue`, need
+not. The arms then assign that storage, as they assign a local assigned before
+the conditional. This holds for statement `if`/`elseif`/`else` chains,
+conditional expressions, nested conditionals and conditionals in loop bodies.
+In the portable runtime, an arm that keeps a borrowed vector and one that
+allocates share a borrowed local. Such reads raised `CppEmissionError:
+unresolved name`; ReactiveKernelMethods' portable NUTS transition assigns its
+trajectory endpoints this way (snag `portable-c-if-ar-4082ee78`). A read after
+the conditional of a local that some completing path leaves unassigned, where
+Julia raises `UndefVarError`, raises `CppEmissionError` saying so. So does a
+local assigned in the right operand of `&&` or `||`, and one the arms assign
+different types. The exception runtime does not yet declare a local that one
+arm borrows and another allocates.
+
+Assigning a borrowed array, such as a vector argument, to a local that holds an
+owned array now rebinds the local as in Julia: the local stores a copy, so the
+input is never written through it. The emitted C++ assigned a borrowed view to
+owned storage and did not compile in either runtime (the co-report on the same
+snag; ReactiveKernelMethods' NUTS stores the caller's position and supplied
+momentum in workspaces it allocated). The local's value then counts as
+borrowed, so writing it raises `CppEmissionError` as writing the input does,
+also after a conditional or loop on some path through which it may have been
+assigned the input; assigning it an owned array makes it writable again. Each
+such assignment allocates its copy, released when the call returns. In the
+exception runtime, assigning an owned array to a local that holds a borrowed
+one, which also did not compile, raises `CppEmissionError`.
+
+A kernel called inside another that rebinds its array parameter now leaves the
+caller's local alone, as Julia does. The emitted parameter was a reference to
+the caller's local, so the caller read the helper's new value afterwards (in
+both runtimes, already when the new value was owned). Such a parameter now
+has storage of its own. In the exception runtime that storage copies an owned
+vector, which Julia shares with the caller, so writing the parameter raises
+`CppEmissionError`. The C++ locals documentation moved to the Locals section of
+the C++ translations guide.
+
+## 0.1.532
+
+`cpp_source` rule adapters no longer allocate a tape when their reverse reads
+at most one scalar. The augmented forward of a `derivative_rule` or
+`scalar_derivative_rule` call returns its reverse's residuals to static Enzyme
+as the tape, and Enzyme keeps a returned value in its own caches: a rule whose
+reverse reads no residual now has no tape, and one whose reverse reads a
+single `Float64` or `Float32` scalar returns it by value. Each call used to copy
+its residuals into a heap block that the reverse freed, one `malloc`/`free`
+pair per call per gradient (snag `cpp-rule-adapter-613f32ed`). Of the six
+rules that snag names, `rk_log1pexp`, `logrising` and the `loggamma` of
+ReactiveKernelsDistributionKernels read one scalar. On a sum of `rk_log1pexp`
+over a vector the gradient now runs as fast as ordinary static Enzyme instead
+of 1.6 to 2 times as slow (`benchmark/cpp_export/enzyme_custom_rules/README.md`).
+Any other set of residuals, such as the three partials of `rk_affine_logistic`
+and of each incomplete gamma tail, keeps the heap block: static Enzyme does
+not yet accept a struct of scalars as the tape of a function returning `void`
+(Enzyme snag `static-c-custom-1a9b45fd`). In the portable runtime a failed
+augmented forward returns a zero tape, and its reverse returns at once on the
+caller's error status, so the reverse never runs on that tape.
+
+## 0.1.531
+
+- `rk_ode_bdf_tol` and `rk_ode_rk45_tol` differentiate the floating values
+  their RHS captures. Before, an RHS closure such as `(t, u) -> -p[1] .* u`
+  evaluated correctly, but ordinary Enzyme Reverse gave its captured `p` a
+  zero gradient (`0.0` where the analytic derivative is
+  `-0.8243611679791535`): the library's forward sensitivities differentiate
+  only the initial state and the parameter vector, and the adapter packed only
+  `args` into that vector. It now packs every floating value the RHS reads,
+  in `args` or in the fields of `f` (a closure's captured variables, nested
+  closures, `Core.Box`es of reassigned variables, named tuples, arrays of
+  such values, and structs whose type parameters are their fields' declared
+  types), and rebuilds `f` and `args` from the packed values at each RHS
+  evaluation, around dual numbers in the sensitivity solve. Values and
+  gradients of RHS functions that capture nothing are unchanged. Captured
+  floating data counts toward the gradient's dual solves, as `args` data does.
+  `args` accepts the same values as captures.
+- **Breaking** for code that differentiates an RHS capturing floating data
+  in a type that cannot hold a dual number, such as a struct with a `Float64`
+  field: its value is evaluated as before, but its gradient now throws
+  `ArgumentError` instead of silently dropping that data's derivative. Pass
+  those values in `args` as floating scalars, arrays, tuples or named tuples,
+  or capture those values themselves. With registered Enzyme 0.13.221 the
+  `rk_ode_rk45_tol` gradient raises Enzyme's `MixedReturnException` there
+  instead.
+- **Breaking** with registered Enzyme (0.13.221 measured) on Julia 1.10: an
+  `rk_ode_bdf_tol` gradient whose RHS reads an integer array beside floating
+  data, such as `args` holding `(rates = rates, order = [2, 1])` or a closure
+  capturing such a table, raises `EnzymeRuntimeActivityError` (static
+  activity: a `Vector{Int}` reloaded from a constant slot meets active
+  data; Enzyme snag `registered-enzym-dfd26381`). 0.1.525 differentiated the
+  `args` form. Enzyme's `dogfood` line differentiates both, measured at
+  `8d569e33` with its declared libEnzyme build; `rk_ode_rk45_tol`
+  differentiates both with either Enzyme.
+
+## 0.1.530
+
+A plate whose cells return arrays prepares type stable when its cell program
+has 32 or more steps. Each new shape of cell takes fresh tables over the cell
+kernel's slots, and that slot tuple was built with Base's `map`, which infers
+an abstract `Tuple` from 32 entries: the plate's driver then stored the tables
+with a call dispatched at run time, and `prepare_nonallocating` with
+`type_stability = :error` (as RKPPL's `prepare_sampler` and BRM's
+`rk_logdensity_problem` run it) refused the program with a
+`TypeInstabilityError` naming `_nested_plate_group`. Bruno's joint PK/QT model
+with an area-exposure endpoint block was refused so (snag
+`nested-plate-gro-76366d45`). The tables, a nested cell's slots, the reuse of
+a tuple or NamedTuple cell result and the buffer check of a tuple slot are now
+mapped one entry at a time, unrolled over the program's structure; values are
+unchanged.
+
+## 0.1.529
+
+`prepare_nonallocating` refills the buffers of an authored `scan`'s step as
+the scan advances. The arrays a step builds, such as a carry computed by a
+dotted call, were allocated afresh at every step, so a scan allocated in
+proportion to its length. HmmDrive0 in ReactiveKernelsPPLExamples allocated
+213,408 B per warm call over 416 steps and now allocates 400 B at any length:
+the model's five vector literals outside its scan. Values and gradients equal
+those of `prepare`.
+
+- Each array a step builds keeps one buffer across steps. The carry alternates
+  between two, since a step reads the previous carry while it writes the next.
+- A step whose value outlives its iteration still allocates at every step: an
+  array output the scan collects, or a carry that holds its previous value
+  beside the new one. So does every array of a step that contains another loop
+  or a plate.
+- `logsumexp(x; dims)` fills buffers of its own, by LogExpFunctions' own two
+  stages: its one-pass reduction, then `first(r) + log1p(last(r))`. Its value
+  is bit for bit the package's. A `vec` of a step's buffer reuses its header
+  inside a scan, as it does outside one.
+- A dotted literal power such as `x .^ 2` still allocates 16 B each time it
+  runs, so inside a scan it allocates at every step (HmmExample and
+  HmmGaussian: 16 B per step).
+- The gradient of a non-allocating kernel (`prepare_ad`) runs the same steps.
+  A step inside the scan that reads a value the scan assigns is never folded
+  to one step's value, even when that value derives from constants only.
+
+## 0.1.528
+
+`jax_source` with `plate_layout = :padded` sums an observation plate over
+per-subject rows as one map over the observed entries
+(`_rk_padded_row_sums`) when it reads location or scale rows that another
+plate computed and that it selects by its own indices: an earlier plate
+computes `loc[i]` for every subject, and the observation plate, over another
+column's indices (`for i in eachindex(g)`), reads `loc[i]`. Such a plate ran
+as a map over every selected subject's padded row: the module gathered each
+computed column into a block of selected subjects by longest row, mapped the
+cell over it, and built the block's cotangent in the gradient. The row sum
+now reads each such column from the value it was selected from, through the
+prepared row indices, so neither the block nor its cotangent is built. The
+rows of such a column are also resolved when the plate that computed them
+reads another plate's computed rows whole (`m[i] = mu[i] .+ e[i]`), reads
+the rows of its own cell locals (`c = …; m = mu[i] .+ c`), or passes them on
+under other indices (`loc[i] = m[i]`); a ragged row sum's proof of its row
+lengths reads them so too. Data whose selection is out of range still raise
+`DimensionMismatch` when the function runs.
+
+Where the selected subjects' longest response row was shorter than the
+longest computed row (an observation plate over some of the subjects), the
+map raised `ValueError: Incompatible shapes for broadcasting` in Python. The
+row sum gives Julia's value and gradient for such data. Under
+`plate_layout = :groups` such a plate is still mapped so, and still raises.
+Otherwise the emitted values and gradients are unchanged.
+
+## 0.1.527
+
+A probability defined with its predictor written inline,
+`p = logistic(a + b * x)`, read by `log(p)` and `log(1 - p)` in a plate cell
+or a kernel, now gives the exact value where it gave `NaN` or `-Inf`: from a
+predictor of about 37, `1 - p` rounds to zero. The same definition with the
+predictor on a line of its own (`eta = a + b * x; p = logistic(eta)`) was
+already exact, and the inline spelling now gets the same stable forms. The
+written logistic `1 / (1 + exp(w))`, read by `log` and `log1p(-p)`, takes its
+stable form for any exponent `w`, not only an inline `exp(-u)`:
+`v = -u; p = 1 / (1 + exp(v))` and `1 / (1 + exp(2u))` were `-Inf` from about
+`|u| = 750`. Values that were finite are unchanged.
+
+`softmax(x; dims=1)` of a dense `Float64` or `Float32` matrix takes one
+exponential pass over the whole output at every row count. Only 4-row
+matrices took it before. Over 2 to 64 rows the value is 1.1 to 3 times
+faster, and the reverse gradient takes the same time as before, apart from
+a million entries in `Float64`, where it is up to 22 % slower, as the 4-row
+shape already was (`benchmark/near_miss/softmax_rows.jl`). Values and
+gradients are unchanged.
+
+## 0.1.526
+
+Native lowering composes nonescaping array expressions through concrete array
+argument declarations without allocating the represented dense arrays. The
+checks retain the authored types and report the original dense arguments on
+failure. Queries and user-defined checks still observe the authored storage.
+Checked fills retain a concrete representation when composed together, including
+empty shapes; invalid dimensions still raise Base's original exception.
+
+Plate composition recognizes numerical cell results and collected loop indices,
+including gathers through those indices. Computed formal checks retain their
+ordering while native array views supply element-type evidence for guarded
+loops. These restore repeated-cell reductions and vectorized likelihood loops
+without changing the ordinary Enzyme reverse path. Collected `eachindex`
+iterators count as axes even for a zero-dimensional Cartesian iterator; if its
+cell returns a collection, composition passes that collection as the cell value.
+
+## 0.1.525
+
+`jax_source` modules trace a scalar index into an empty axis in code the
+module may never run: the body of a loop whose number of steps is data (a
+range with a data end, a padded or prepared-end range, a `while` loop with a
+data test), and an arm of a branch on data. JAX traces such a body even when
+the loop takes no step, and both arms of a `jax.lax.cond`, and a scalar index
+into an axis of size zero raised `IndexError` while tracing, although Julia
+runs no such access. RKPPL's LKJ weight loop over an empty packed vector
+under `jax.jit(jax.value_and_grad(...))` with a device-valued dimension
+failed so (snag `jax-gradient-fix-0ed7a8f5`). There, a plain array read or
+written by scalar indices is decided while JAX traces the one shape it
+compiles for: where those axes have entries it is the access emitted before;
+where one is empty, a write leaves the array unchanged, a read is a zero of
+its shape, and either raises `BoundsError: attempt to access an empty axis`
+wherever the module runs it, masked by the data guards it runs under, as a
+traced `throw` is. A loop over an empty vector with a data end therefore
+returns its initial carry, with an empty gradient, and one that takes a step
+raises as Julia's does. Code that runs wherever the module runs keeps its
+plain access, and so do padded, ragged and record arrays and gathers by index
+arrays. A bare `throw` in such a loop body still raises while tracing.
+
+## 0.1.524
+
+`prepare_nonallocating` gives a concretely typed buffer to two kinds of step
+that kept an untyped (`Ref{Any}`) cache slot, whose result the prepared
+program then read back through dynamic dispatch:
+
+- a dotted call that reads a type as a value, such as
+  `log.(max.(x, floatmin(Float64)))` (DistributionKernels' Dirichlet log
+  density) or `Float64.(c .>= r)`. The type was typed as `DataType` rather
+  than `Type{Float64}`, so the broadcast's result type was not inferred;
+- a dotted call in the first step of a `scan` that the native lowering runs
+  before its loop (when the step changes the carry's type, or its output type
+  is not inferred), reading the scan's carry or sequence element.
+
+The non-allocating programs of nine ReactiveKernelsPPLExamples ports
+(Covid19Imperial, DogsNonhierarchical, HierarchicalGP, HmmDrive0, HmmDrive1,
+HmmExample, HmmGaussian, IohmmReg and NormalMixtureK) and of the sampler's
+simplex-column and simplex-row models had such slots. The 0.1.519 check
+warned about each of them by default and refused it under
+`type_stability = :error`; they now read no value back untyped and pass it.
+A scan's steps still allocate the arrays they build, as in an ordinary
+`prepare` kernel.
+
+## 0.1.523
+
+`cpp_source` translates `LinearAlgebra.dot` of real vectors, a matrix times a
+vector, `transpose(p) * m` and `p' * m` of a real vector (read through `vec`),
+integer `<<`, `>>` and `div`, `isodd`, `iseven`, scalar `oftype`, and
+`LogExpFunctions.log1pexp` and `logaddexp`, each with Julia's semantics, in
+both runtimes where their types are supported (matrix inputs need
+`runtime=:portable`). Previously each raised `CppEmissionError`, except
+`m * p`, which emitted C++ that did not compile. So did vector sums,
+differences, negation and scaling by a number: these now emit loops with a
+length check (status 1). Other arithmetic with an array operand, such as a
+matrix product, raises `CppEmissionError` instead. `logaddexp` follows
+LogExpFunctions' dogfood branch, whose derivative at a finite tie is
+(1/2, 1/2).
+
+## 0.1.522
+
+Portable `cpp_source` supports concrete numerical tuple and named-tuple inputs
+and outputs, dense matrices, and multiple WANTs through generated C records.
+`cpp_header` exposes the matching declarations; the maintained C exporter retains
+them as `kernel.h`. Existing scalar/vector-only signatures are unchanged.
+Aggregate output publication validates every destination and stages array values
+before writing, permitting input-buffer reuse and preserving all outputs on failure.
+Tuple fields retain array ownership independently. Matrix allocation, copy and
+indexed writes share storage support with the ODE emitter and keep dimensions at runtime.
+Ordinary Enzyme reverse through a record call, guards included, needs native
+Enzyme `2d4e6132` or later; earlier builds stop with `Illegal updateAnalysis`.
+
+## 0.1.521
+
+A typed kernel reached through another kernel's call keeps its argument
+check, in a plate cell or not. When `outer` calls `middle`, which passes a
+computed value to `inner(x::Matrix{Float64})`, a value outside the declared
+type now raises the same `MethodError` as a direct `inner` call, also for an
+empty array and for each active cell of a plate. Previously that second splice
+merged the call's checked result with `inner`'s own result, so the plan computed
+it without the check and accepted, for example, a `Matrix{Float32}`. Accepted
+values, derivatives and empty plates are unchanged.
+
+## 0.1.520
+
+On Julia 1.12 and later, a plate cell whose `if` condition takes no operand
+or two or more operands is compiled again. Since 0.1.502, which asks the
+compiler whether such a condition can be evaluated once instead of per cell,
+inference of that query failed with Julia's internal error "invalid
+`given_argtypes` for `mi`", so the query, the cell program calling it and
+that program's gradient ran uninferred in Julia's interpreter. Values were
+correct, but preparing a gradient could take hours: the ReactiveKernelsPPL
+port of PosteriorDB `low_dim_gauss_mix` did not finish preparing in 84
+minutes and now prepares in two to three. Julia 1.10 and 1.11 were not
+affected.
+
+## 0.1.519
+
+`prepare_nonallocating` checks the non-allocating program as `prepare` checks
+its own: the types of its values and, at `type_stability_level = :rk` and
+`:all`, its code. It takes the same `type_stability` and
+`type_stability_level` keywords and preferences, so it warns by default and
+refuses under `type_stability = :error`. RKPPL's default non-allocating
+`prepare_sampler` is checked through it. Before, only the ordinary program was
+checked, although the non-allocating one reads its values back from its
+caches: two untyped cache reads once made every HMM emission cell dispatch at
+run time while `type_stability = "error"` passed (snag
+`default-non-allo-a0c23dd8`, repaired in 0.1.181). A kernel prepared with
+exemplars is checked over their types, the only ones it accepts. Concretely
+typed programs are unchanged; one whose code dispatches at run time now warns
+or refuses as `prepare` already did for its ordinary program.
+
+The check found one such call in ReactiveKernels itself: a nested
+non-allocating plate hashed its cell's buffer shapes with a fold that infers
+`Any` over the cell's differently typed slots, so storing each cell's hash
+dispatched at run time. That fold is now unrolled.
+
+## 0.1.518
+
+On Julia 1.13, AD preparation keeps its documented behavior when evaluating
+the prepared program at the exemplar throws: it warns with the original
+exception and its source frames, and the preparation continues. Before, the
+diagnostic itself threw `MethodError: no method matching
+stacktrace(::Vector{Base.StackTraces.StackFrame})`, which failed the
+preparation and hid the original exception (for example an Enzyme compilation
+error). Julia 1.10 to 1.12 were not affected.
+
+## 0.1.517
+
+Nonallocating nested plates retain each cell's nested array contents when
+equal-shaped cells reuse intermediate buffers. Previously, a later cell
+could overwrite an earlier cell's returned arrays, changing both values and
+gradients, including densities prepared by ReactiveKernelsPPL. Repeated calls
+reuse the independently owned arrays; AD caches also own their nested results.
+
+## 0.1.516
+
+Derivative warnings and refusals (`type_stability` at `:all`, `ad_allocations`)
+name the callers of a function Enzyme differentiates on its own. Before, a
+finding inside such a function called from several places listed source lines
+only up to that function, so a refusal did not say which statement reached it.
+Where the loaded Enzyme has the dogfood repair `derivative_report_call_sites`,
+the message now lists the finding's call sites under its frames, nested, each
+with its own source lines (an `@noinline` helper called from statements `u`
+and `w` names `rk:u:1` and `rk:w:1`). Call sites Enzyme shares between sites
+print once. With any other Enzyme the messages are unchanged. The
+`ADDerivativeReport` docstring and the AD guide describe a finding's
+`call_sites` and `Enzyme.call_chains`.
+
+## 0.1.515
+
+The type-stability audit follows a `Dict`'s lazy `get!` default callback.
+At the default `type_stability_level = :all`, this reports dynamic dispatch
+inside client functions reached through serial shared cells, even when their
+return types are concrete. Previously Julia's `get!` boundary hid those calls.
+Preparation still warns by default; `type_stability = :error` refuses them.
+The `:rk` and `:values` scopes and runtime dictionary lookups are unchanged.
+
+## 0.1.514
+
+`jax_source` translates character literals, comparisons and fixed-tuple
+membership using Julia's packed UTF-8 `UInt32` storage. `prepare_data` accepts
+single-character strings or packed `np.uint32` values, including arrays, so
+character data can pass through ordinary JAX compilation and batching while
+remaining distinct from strings and integers in Julia comparisons.
+
+## 0.1.513
+
+`prepare_nonallocating` retains owned destination buffers for traced indexed
+updates that call `LogExpFunctions.logcosh`. Stable LKJ row-scale loops can
+therefore reuse their factor and log-diagonal storage. Requires
+LogExpFunctions 0.3.6 or the already supported 1.x versions.
+
+## 0.1.512
+
+`prepare_ad(...; type_stability = :error)` keeps captured prepared children’s
+planning metadata out of the numerical operand boundary, avoiding spurious
+`Vector{Value}` findings in ordinary and nonallocating calls. The children’s
+numerical captures, including scalar-only captures, remain runtime operands;
+lazy endpoint branches keep their evaluation and derivative behavior.
+
+## 0.1.511
+
+A prepared integer or `Bool` scalar that a `jax_source` module's functions
+read only in arithmetic (`q * n`, `log(n + 1)`, `k * x`) is now a traced
+value of its dtype in `prepare_data`'s result, no longer a `StaticInt`. One
+jitted function serves every value; before, each new value retraced and
+recompiled. A scalar any of the module's functions needs while tracing (a
+size, a range or loop bound, an index, a branch or comparison, a helper's
+argument, a plate's extent) stays a `StaticInt` for all of them. So does a
+value `keep` names, which the caller reads outside the functions (RKPPL's
+`dimension(prepared)` and `parameters(prepared)`), and a 64-bit integer in a
+`float_type = Float32` module, where JAX would narrow a traced value to 32
+bits. **Breaking:** a traced key reads as a NumPy scalar (`np.int64`,
+`np.int32`, `np.uint8`, `np.bool_`), not a `StaticInt`; `int(...)` reads
+both. Your own code that needs one while JAX traces, such as a size inside
+your `jax.jit` step, should read it from the raw data or name it in `keep`.
+
+## 0.1.510
+
+`cpp_source` broadcasts supported scalar calls over scalars and vectors in kernels
+and recorded helpers, including fused dots, singleton expansion and `Ref` operands.
+Lengths remain runtime values. Both runtimes preserve element evaluation order
+and lazy guards; portable failures preserve caller outputs and release temporary
+storage through the existing call context.
+
+## 0.1.509
+
+Child kernel and object-endpoint calls in a recipe's `begin` block now read
+the local values at their authored call position. A call after a loop that
+reassigns its arguments observes the updated values, and calls before and after
+an assignment retain their separate reads. These calls use the existing
+in-place source lowering, retaining runtime loops and lazy branches for native
+execution and C++, JavaScript and JAX emission. A plate's outer graph block
+continues to declare independently planned recipes.
+
+## 0.1.508
+
+A JAX gather by a `Bool` mask (`x[mask]`, `x[x .> c]`) no longer raises
+`BoundsError: index outside selected row` when the mask selects a vector's
+first entry. The selected-row check of 0.1.497 compared the mask's zero-based
+positions as one-based indices; it now checks them against the row length
+as zero-based positions. Integer index vectors keep their one-based check.
+
+## 0.1.507
+
+Kernel endpoint bodies now accept statement-level `@recipe` metadata. The
+endpoint lowering preserves the statement parser's macro form, so `cost`,
+`cse_key` and `effectful` reach the graph and planner as they do at kernel
+top level.
+
+## 0.1.506
+
+`jax_source` preserves traceability when a nested expression converts a
+constant to a concrete numeric type, including Float32 `oftype(x, -Inf)`
+inside `ifelse`. Static conversions use host operations; conversions of
+runtime values stay in JAX. This prevents a NumPy scalar constructor from
+receiving a tracer during JIT compilation.
+
+## 0.1.505
+
+`cpp_source` translates authored `throw` of `ArgumentError`,
+`DimensionMismatch`, `DomainError`, `OverflowError`, `ErrorException`, and
+`AssertionError`, plus `error(message)`. Error guards retain lazy selection,
+argument evaluation order and early loop exits. The portable runtime uses
+its call-local status channel and leaves output buffers unchanged on failure;
+status 10 identifies authored generic and assertion failures. The default
+runtime throws standard C++ exceptions for an embedding wrapper to catch.
+
+## 0.1.504
+
+Native position batching accepts array-valued members, including ragged and
+empty inner arrays. Outputs retain their outer axes and gain the trailing
+position axis, so they can be supplied directly to a batched HAVE port.
+Nested output storage owns its member arrays independently of inputs and other
+positions, including with reusable buffers and native scheduling. The outer
+shape and element type still agree across positions; inner shapes remain
+runtime data.
+
+## 0.1.503
+
+`rk_cholesky_lower` delegates factorization to `LinearAlgebra.cholesky!`
+on owned storage. Its Float64 lower-triangular result, zero upper storage,
+lower-triangle input convention and invalid-pivot exceptions are unchanged.
+The internal element-preserving matrix adapter also has a JAX translation,
+for RKPPL's covariance and scale factorizations.
+
+## 0.1.502
+
+The native shared-branch optimization for authored plates no longer assumes
+that a predicate over shared operands returns the same answer at every row.
+Its compiled call selects the shared branch traversal only when Julia proves
+the actual condition invariant and safe to move. A pure condition that can
+throw may move from cell entry when the preceding input reads are proven
+effect-free and nonthrowing; otherwise each cell evaluates it in place.
+Alternating predicates and exceptions on later calls now match scalar Julia.
+The proof follows the concrete call signature and is invalidated when a
+relevant method changes. Per-cell branch expansion also preserves the original
+argument reads before the condition.
+
+## 0.1.501
+
+`jax_source` folds `sum` and `prod` of a fixed-length tuple, with or without a
+mapped function and `init`, in Julia's order from `init`: an empty tuple
+(`sum((); init = 0.0)`, an empty trailing Vararg) gives `init` instead of
+failing to emit, and small integers widen as Julia's `add_sum` and `mul_prod`
+widen them instead of overflowing. `prod(f, t)` of such a tuple translates.
+
+## 0.1.500
+
+Distinct requested HAVE names retain their positional arguments when structural
+common-subexpression elimination aliases them. Supplied aliases must be the same
+object or have the same type and be `isequal`; conflicts identify both names.
+Binding, preparation caches and batching retain the individual slots, while
+named AD selectors refer to the shared mathematical input. The source graph is
+unchanged. Binding any alias fixes the shared value for differentiation.
+JavaScript, JAX and C++ emit runtime consistency checks for supported
+numeric inputs.
+
+**Breaking:** readers requested with multiple names for one graph value now
+accept an argument for each distinct name, in requested order. Supply equal
+values for those names, or request only the one input you intend to supply.
+
+## 0.1.499
+
+JavaScript matrix, vector, dot and outer products preserve Julia's scalar
+Bool multiplication, including strong zeros for nonfinite values and signed
+zeros. Strided Float64 matrix products retain Julia's prior promotion of a
+`Vector{Bool}`; `BitVector` products retain generic Bool multiplication.
+Ordinary numeric product loops are unchanged.
+
+## 0.1.498
+
+Graphs can retain data-prefix caches for individual binding owners without
+keeping those owners alive. Discarding a graph releases its binding caches;
+the shared, value-independent preparation cache keeps its existing behavior.
+
+## 0.1.497
+
+JAX integer and Bool constructors, broadcasts and array stores check exactness
+and report `InexactError`, including signed/unsigned bounds. Selected padded
+row gathers check active column indices against the row's logical length;
+padding and inactive cells remain silent. `jax_source(spec)` without `want`
+or `functions` selects the kernel's declared outputs.
+
+## 0.1.496
+
+Position-batched readers preserve default and keyword argument signatures
+without checking whole batches against scalar declarations. Batched ports
+retain the scalar kernel's per-position checks, while shared ports retain
+their ordinary declaration checks. This covers `replica`, `vectorize`,
+`prepare_batched`, borrowed and scheduled readers, and `prepare_into`.
+
+## 0.1.495
+
+JAX `first`, `last` and scalar indexing select whole records from a plate,
+including nested records. Reads preserve each field's logical lengths;
+`last` and `end` use the record table's logical axis when it is padded.
+
+Vector literals with vector elements retain their Julia nesting for helper
+dispatch. Their row lengths travel with the stacked values through plates,
+so subsequent nested helpers and writes see the same structure as Julia.
+
+## 0.1.494
+
+`jax_source` keeps ragged lane sums when an inner observation plate reads
+one scalar per outer row, including a scalar captured from that row. Bound
+scalar columns can decide the lane branches alongside ragged data. Scalar
+columns broadcast over outer rows without constraining inner row lengths;
+an empty outer axis skips even an incompatible inner data row.
+
+This also keeps censored ReactiveKernelsPPL observations on the lane path
+with an ordinary scalar scale and the named upper bound `Inf`. Emitted
+source and trace bodies remain bounded as row counts and row lengths grow.
+
+## 0.1.493
+
+Cell factoring uses the types of bound inputs when composing producer plates.
+Weighted observations of joint cell latents now expose their gathered row
+terms through intervening plates. The composition proof uses input types;
+array lengths and values remain runtime data.
+
+## 0.1.492
+
+Nonallocating preparation retains the exact exponent type of a dotted literal
+power when inferring its reusable buffers. These buffers no longer acquire an
+`Any`-typed cache slot solely because inference saw `Val(::Int)` instead of the
+literal's `Val{n}`. The emitted power call and its Julia dispatch are unchanged.
+
+## 0.1.491
+
+`jax_source` with `plate_layout = :padded` sums an observation plate over
+per-subject rows as one map over the observed entries
+(`_rk_padded_row_sums`), or one map per data branch pattern
+(`_rk_ragged_lane_sum`), again in three cases that ran it as a map over every
+subject's padded row instead since 0.1.443:
+
+- a law call's authored-argument checks (`StudentT.(nu, loc, s)`). A static
+  check (one decided while JAX traces, such as an argument's dtype) raises the
+  same error in every row that reaches it, so it no longer keeps a plate in
+  subject order; a check on the values still does;
+- a scalar parameter in a dotted cell (`nu`), which ReactiveKernelsPPL passes
+  as one value per row: each entry reads its row's;
+- a plate over another column's indices (`for i in eachindex(Vc)`) that reads
+  a ragged data column at them (`pk_lloq[i]`). `prepare_data` now gathers
+  those rows, as `x[i]` does, where the functions gathered them before, so a
+  censored term's branches are decided from data again.
+
+The emitted values and gradients are unchanged.
+
+## 0.1.490
+
+Compiled reactive getters call shared dependency getters instead of copying
+their ancestor expressions at every input occurrence. Repeated inputs and
+reconvergent graphs no longer expand into an exponential getter body. Reads
+retain lazy validity checks, frozen cut points, input evaluation order and
+per-instance nonallocating buffers.
+
+## 0.1.489
+
+`cpp_source` generates static Enzyme reverse adapters for owned
+`scalar_derivative_rule` and `derivative_rule` calls with scalar results.
+The primal, augmented forward and reverse come from the rule's mathematical
+graph. Incomplete-gamma rules carry their shape partial through the value's
+loop instead of asking Enzyme to reverse that loop. Ordinary compilation
+continues to call the primal. Forward AD continues to differentiate the primal;
+no forward registration is emitted. Vector results remain unsupported.
+
+SpecialFunctions' `digamma(::Float64)` translates through Boost.Math, including
+its use in generated normalization rules. Such sources need Boost headers at
+C++ compilation time; the emitted C retains the Boost license notice. The
+C exporter runs Enzyme's `preserve-nvvm` pass before `enzyme`, so the generated
+registrations take effect. Native gamma evaluation remains unchanged.
+
+## 0.1.488
+
+`compose(graphs...)` preserves structural-CSE equivalences when independent
+fragments choose different canonical representatives. Opposite aliases no
+longer form a cycle, and overlapping alias classes no longer lose an
+equivalence through dictionary overwrite. Composition retains the original
+value identities and producer alternatives without mutating its input graphs.
+
+## 0.1.487
+
+Rectangular collections of row values can be assembled with runtime width
+and row count while retaining partition locality. The internal `_stack_rows`
+operation exposes its numerical loop and a row method, so a partition reads
+the selected producer cells before assembling them. Empty collections retain
+their declared width. RKPPL uses this operation for matrix-valued definitions
+written one row per plate cell.
+
+## 0.1.486
+
+`cpp_source` now emits a kernel whose loop calls another looping kernel,
+including a law endpoint that calls a sibling endpoint inside a lazy branch.
+This fixes EpiNow2's `gen_R` and `r` trajectory emission, which failed with
+"the embedded prepared kernel for standardized is an execution copy whose
+plan was discarded". Composed operations retain the source needed to recover
+their embedded children; native execution copies still discard that metadata.
+Nested loops keep their runtime bounds and branches keep their lazy behavior
+in both C++ runtimes.
+
+Typed integer rounding, `floor(T, x)` and `ceil(T, x)`, now uses the existing
+rounding and checked integer-conversion operations. EpiNow2's growth trajectory
+uses `floor(Int, x)`, which previously failed during emission with an argument
+count error. Nonfinite or out-of-range results keep the integer-conversion
+error (portable status 7).
+
+## 0.1.485
+
+JAX plates broadcast singleton axes of matching-rank mapped operands before
+calling their cell with `vmap`. A one-element parameter vector multiplied by
+an observation-length vector, such as `tau .* z[g]`, now repeats its element
+as Julia does instead of failing with inconsistent mapped lengths. The same
+mapping applies to matrix axes and record fields, and a scan reading a plate
+cell uses those broadcast operands too. Empty broadcast domains retain their
+shape without evaluating the cell; incompatible dimensions still raise.
+
+## 0.1.484
+
+`cpp_source` translates `rk_ode_rk45_tol` in both runtimes: Boost.odeint's
+Dormand–Prince 5(4) solve with dense output, taking the steps Stan's
+`ode_rk45_tol` takes. The emitted source includes
+`<boost/numeric/odeint.hpp>` only when the kernel makes that call, so other
+sources are unchanged and need no Boost headers. The right-hand side is a
+recorded `@traceable` function, and state and output counts stay runtime
+lengths. The result is the times-by-states matrix, which emitted code can now
+read: `values[i, j]`, `values[k]`, `size`, `length`, `sum` and iteration.
+Slices, writes, `copy` and a matrix WANT are not translated yet, and neither
+is `rk_ode_bdf_tol`.
+
+Values agree with native `DP5()` within the requested tolerances, and the two
+runtimes agree with each other bit for bit. A failed solve throws
+`rk_cpp::ode_solve_failure`, or returns the new status 9 in the portable
+runtime; invalid arguments use the existing errors and statuses. The default
+runtime makes Boost's `integrate_times` call. The portable runtime cannot,
+because that call reports failure only by throwing: it carries the same loop
+written over the same stepper.
+
+On 2026-12-02, static Enzyme `71799732` and `1150858c` differentiate the
+portable form with default options, and the differentiated code exports to C
+through the patched llvm-cbe (`benchmark/cpp_export/ode_reverse.txt`). The
+default runtime's gradient does not compile yet: Enzyme cannot deduce the type
+of a copy inside Boost's stepper (Enzyme snag `static-plugin-ca-8de13dd2`).
+
+## 0.1.483
+
+A `@traceable` method can call a kernel-object endpoint, such as
+`lognormal(a, b).logpdf(x)` or `standard_normal.logpdf(z)`, and a kernel its
+module binds. The call is lowered where it is written, as in a lazy arm or a
+loop of an `@kernel` body: the endpoint's recipes run at that position each
+time the method reaches it. The native method, its `on_error = :ignore` twin
+and the source recorded for `cpp_source`, `jax_source` and `js_source` all
+carry that lowering. Before, the native method raised `ArgumentError: kernel
+object :lognormal has 0 unbound kernel port(s), but received 2`, and the
+source compilers reported a call without a translation. The object or kernel
+is the one the module binds when the method is defined. Owner and endpoint
+argument counts are checked at the definition, and each argument value must
+have its port's declared type. A name the method binds keeps its own meaning.
+
+Inside an `@kernel` body, a loop variable, generator variable, closure
+parameter or `let` binding named as a kernel of the module is now that value.
+`sum(square(x) for square in (sin, cos))` used to call the module's kernel
+`square` on every iteration.
+
+## 0.1.482
+
+A positive scale with a restricted Student prior and a Normal likelihood now
+keeps the native sampler value and ordinary reverse gradient finite when
+`exp(u)` overflows. A guarded plate arm whose bound work has been cached keeps
+its checked residual graph visible to stable rewrites. The pass follows local
+definitions within that arm and rewrites division by a unit-scaled exponential,
+including a lazy conditional denominator. The numerator still runs once before
+the condition; inactive arms, local declarations and input checks stay in place.
+The regression compares coordinates 710 and 800 to a BigFloat density and
+analytic gradient, in both sampler allocation modes.
+
+
+A Student-t or Cauchy kernel at an exponential reads its logarithm again in a
+law RKPPL embeds in a plate cell: a half-Student prior on a positive vector,
+`w .~ restricted.(StudentT.(nu, 0, 1), 0, Inf)` with `w = exp.(u)`, computes
+its kernel from `u` (`_rk_at_exp_std`), as RK 0.1.204 introduced, and no
+longer through `exp` and `log1p`. Two things hid it from the stable rewrites:
+the plate read `w`'s entries with Base's broadcast read (`_broadcast_getindex`
+of `Broadcast.preprocess(nothing, broadcastable(w))`), which the pass now reads
+through to the operand's entry in the same form, and the law computed its
+parameters in each cell (`1.0 * nu`, RKPPL's Float64 port; literal location
+and scale), which the parameter-only part computed once before the cells now
+reads through.
+
+## 0.1.481
+
+Bound preparation accepts several names for one canonical graph value when
+the supplied values have the same type and are `isequal`. The boundary binds
+that value once, including aliases introduced by common-subexpression
+elimination. Conflicting values still raise `ArgumentError`, on every binding
+even when the prepared program is cached. This applies to `prepare`,
+`prepare!` and direct `partial_evaluation`.
+
+## 0.1.480
+
+Cached bound preparation respects `RK_READONLY_SLICES` when exemplars
+enable read-only slice lowering. Preparing the same graph with the setting
+changed now selects the requested copying or in-place program instead of
+reusing whichever was prepared first.
+
+## 0.1.479
+
+A partition plan holds a plate's row bookkeeping again when the plate's cells
+fill a fresh output buffer. The authored plate loop finishes such a buffer with
+`_plate_finish_output(marker, buffer)`, and the plan split read that call as
+possibly returning the marker's storage. Writing the buffer then forced the
+marker, and with it the label's lookup, its rows and their positions, into the
+body of every call. A partition whose cells fill a buffer, such as a
+whole-event `LogDensity` mixture, planned nothing, and `_pp_buffered_rows`
+recomputed `_cell_canonical_rows` per call. The finish steps
+(`_plate_finish_output`, `_plate_finish_total`) alias only the value the plate
+filled, not their marker, so those rows are computed once per label, as RK
+`94b5a3b4` intended.
+
+## 0.1.478
+
+The stable rewrites read a logarithm through a product with a literal one:
+`log(1.0 * exp(u))` is computed as `u` and `log(1.0 * logistic(u))` as
+`loglogistic(u)`, converted as the product converts (`_rk_log_unit_of`). This
+is the form RKPPL gives a law's argument it does not know to be `Float64`
+(`Normal.(0, s)` reads `1.0 * s`). Since RKPPL 0.1.289, which lowers a law
+under `.~` to a guarded plate cell, that port hid `s = exp(a)` from the
+`log(exp(u))` rule, and the native log density of `s = exp(a); y .~
+Normal.(0, s)` was `-Inf` where `exp(a)` overflows, as at `a = 800`. It is
+finite again. `jax_source` still translates such a law's term as written
+(`docs/src/jax-runtime.md`, "Stable rewrites").
+
+## 0.1.477
+
+`partition_plan` and `partition_plan_kernel` return `nothing` for a partition
+kernel whose body has nothing to plan: no statement varies with the label
+alone, or none that the rest of the body reads. Such a body reads no plan,
+and a caller that prepared it from exemplars typed its plan port `Nothing`.
+Plan mode used to return the body itself, so the plan was the partition's
+value. A call that then passed that plan to the kernel was refused with
+`ArgumentError: this kernel was prepared from exemplar argument types (…,
+Nothing) and was called with (…, Float64)`. Plan mode still runs the body and
+returns `nothing` in place of its value, so computing the plan refuses a label
+no cell has, or a key whose length is not its plate's, as before: in
+`partition_plan`, and in ReactiveKernelsPPL's `prepare_partition`, which
+computes every label's plan.
+
+A differentiated call takes a `nothing` plan as it is, not boxed in a
+reference, as its preparation did.
+
+## 0.1.476
+
+A product whose right operand is written inline keeps a cell's locality: a
+column of `b = z * transpose(tau .* L)` read at a cell's rows computes `b` at
+those rows only, as `Lt = transpose(tau .* L); b = z * Lt` always did. The
+product reads its right operand whole, so the cell lowering outlines that
+operand into a value of its own, and the product's row form then knows its
+shape. Before, the inline operand left the product's shape unknown at rows:
+`b` was computed whole, and `locality = :error` refused the cell
+(`PartitionLocalityError`: "has a row form, but the value's full shape is not
+known at rows"). A model with the product in a `@plate` cell, such as BRM's
+correlated non-centred group effects, no longer has to name the factor.
+
+## 0.1.475
+
+A value that a number's producer reads whole is `:shared` in a cell's
+locality report, also when a computation at the cell's rows reads that
+number. In `s::Float64 = sum(B); eta = rb[g] .+ s` every cell reads all of
+`s`, so the evaluation needs `B` whole, as the documented rule for `sum(x)`
+says. Before, the number counted as legitimately whole only when it was
+wanted or read in a non-row role, so `B` (and the values it reads) was
+reported `:whole`, `:unshaped`, "the value's full shape is not known at rows",
+and `locality = :error` refused the cell. Such a cell now prepares under
+`:error`, and `:warn` names nothing. This includes a copy that a row
+computation also reads: in `z = u[2:5]; total = sum(z); pool = z .- total / 4`,
+`z` is now `:shared`, where it was refused.
+
+A number that reads a value only at positions (`s::Float64 = a[1]`,
+`exp(a[1])`, or `a[k]` with an integer `k`) does not need the value whole:
+computed at rows, the value serves such a read. So a value with no row form
+that is read that way, and at rows by another reader, is still refused, as
+before. The number's type must be known, declared or inferred: an undeclared
+`s = sum(B)` whose type is not known is still refused, as `s` `:untyped`.
+What the cell computes is unchanged.
+
+## 0.1.474
+
+A cell or partition computes Base's undotted elementwise array arithmetic at
+its rows: `-a`, `+a`, `s * a`, `a / s`, `s \ a` and `a + b + c`, beside the
+`a + b` and `a - b` it already read that way, with `a` a dense standard array
+(`Array`, or a `SubArray` of one) and `s` a standard number. An operand that
+is a broadcast or another such call is computed at the rows too, so
+`growth = 1 .- exp.(-((t ./ theta) .^ omega))` (PosteriorDB's loss-curve
+model) prepares its per-observation partition with `locality = :error`.
+Before, it was refused with `PartitionLocalityError: … its producer
+-((t ./ theta) .^ omega) has no row form`, and `locality = :warn` computed the
+whole curve for every partition: one label of a 100,000-point series cost
+1.6 ms and 1.6 MB, against 0.13 µs and 160 bytes now at every length. As for
+`a ± b`, the call must dispatch to Base's own method: a custom array or
+number with its own arithmetic keeps no row form, and an abstractly typed
+operand is checked at run time (`ArgumentError` when it is not dense). The
+locality error now lists these forms.
+
+## 0.1.473
+
+`jax_source` no longer emits a runtime check that cannot fail, and a check no
+longer costs a scan, map or replayed step the structure Julia's failure order
+allows. A `sqrt` emits no domain check where its operand is nonnegative by
+its form (an even literal power, `abs2` or `abs` of floating-point values,
+`exp`, `sqrt`, and their sums, products, `max` and quotients by a positive
+literal, as in `sqrt.(ks' .^ 2 .+ s .^ 2)`), or where a data-dependent branch
+bounds it (`x > 0 ? sqrt(x) : …`, `sqrt(-x)` under `x < 0`), including the
+sign groups of an independent loop, which emit as `_rk_sign_groups` again. A
+scan step that runs other checks now also takes its guarded table reads as
+scanned row inputs, checking each read's index where the step makes it, so
+an earlier step's check still fails first; such a step no longer raises
+`IndexError` on an empty table while JAX traces. A table scan step whose only
+checks are array shape checks keeps its reverse-mode replay
+(`_rk_table_scan_step`); a step with a check on data still does not.
+
+## 0.1.472
+
+`cpp_source` translates `SpecialFunctions.besselix(nu, x)`, the scaled
+modified Bessel function of the first kind `exp(-x) I_nu(x)`, for a `Float64`
+argument and a `Float64` or integer order, in both runtimes. It emits
+ReactiveKernels' own algorithm, the one `jax_source` already uses: the power
+series below order 25 up to an argument of 30, Debye's uniform expansion from
+order 25, and that expansion followed by the downward recurrence otherwise.
+The harmonics of a periodic Gaussian process basis need it.
+
+The C++ standard library's `std::cyl_bessel_i` was measured first and does
+not serve: it has no scaled form, so its value is infinite above an argument
+of about 713; only libstdc++ provides it; and C generated from it needs the
+C++ runtime.
+
+Differentiated by Enzyme, the emitted code is within 1.1e-13 (value) and
+1.8e-13 (slope in the argument) of 60-digit references at 252 points with
+orders up to 250 and arguments from 0.001 to 100000, bit for bit the same as
+a native LLVM library and as C built with GCC and Clang. The order is treated
+as data. A negative or infinite order or argument is a math domain error, and
+a NaN operand gives NaN (SpecialFunctions 2.9.2 returns 0.0 for a NaN
+argument). `besseli` is refused with a message naming `besselix`. Native
+execution and `jax_source` are unchanged.
+
+## 0.1.471
+
+A cell's locality report no longer names a value as a root of its own when it
+is computed whole only because a reader of it is. The row analysis can first
+place a value at rows for one reader (`b` for `rV = b[:, 2]`) and then drop it
+because another reader (`rCL = b[:, 1]`) is computed whole behind a value with
+no row form. Such a value, and everything dropped behind it, is now a
+`:cascade` of that reader in `partition_locality`, and `PartitionLocalityError`
+lists only the root. Before, each was reported as `:unshaped`, "has a row
+form, but the value's full shape is not known at rows", although its shape was
+known: a correlated group effect `b = z * M` read by two predictors produced
+two such false roots beside the one real one (snag `partition-locali-a856f493`).
+A value becomes a cascade only of a reader the same cell reports as computed
+whole. A value dropped for any other reader (one at rows, the cell itself, a
+number such as `s::Float64 = sum(B)`, or a reader outside the cell) stays
+`:unshaped`, a root, so whether preparation succeeds is unchanged.
+
+## 0.1.470
+
+A plate whose whole output is passed to a declared `@kernel` argument keeps
+that argument's check. Composing the plate into the callee's plate used to
+drop the check, so a call such as `f(plate(xs) do x; 2x end)` with
+`f(scores::Vector{Int})` returned a value for `xs::Vector{Float64}` where it
+now throws `MethodError`, as it does without composition. The plate still
+composes when the types its inputs' declarations infer prove the check passes.
+
+Those inferred types also prove a producer plate's axis when the batched
+operand has no declaration of its own, as `1:length(weights)` with
+`weights::Vector{Float64}` (0.1.442 required a declaration on the operand
+itself). Base's `UnitRange`, `Base.OneTo` and `StepRange` operands of a
+primitive element type count as such evidence. A whole-event mixture law
+(`bernoulli_product_mixture_logdensity` and its binomial and logit forms)
+streams its component scores into `logsumexp` again instead of filling a
+vector per event.
+
+A plate cell that contains another plate and makes a declared call again
+computes its shared work, such as the weights' logs of a mixture over events,
+once before the cell loop rather than once per cell (0.1.442 had stopped this
+for every cell with a check). Work moves out of the loop only when the
+enclosing kernel's declarations prove the checks on the values it reads;
+otherwise it stays in the cell, after the checks, and an argument a check
+refuses still throws `MethodError` first.
+
+## 0.1.469
+
+`cpp_source` emits a law endpoint with lazy arms, such as a location-scale
+law's `cdf`, called inside an authored loop:
+
+```julia
+total = begin
+    acc = 0.0
+    for t in 1:n
+        acc += normal(mu, sigma).cdf(log(1.0 * t))
+    end
+    acc
+end
+```
+
+Before, such a kernel raised `CppEmissionError` ("conditional arms have
+different types: Float64 and Tuple{}"; "branch result types differ" with
+ReactiveKernelsDistributionKernels before 0.1.23), while the same call as a
+recipe of its own emitted and `jax_source` translated both. The call is
+spliced into the loop's recipe with the endpoint's operations embedded as
+objects, and the emitter read the recipe's generated body, in which a
+prepared kernel inside a lazy arm (the law's `standardized` child) has no
+plan. The body is now lowered with each such object taken from the recipe's
+source. The emitted C++ text of a kernel that emitted before is unchanged.
+
+One level deeper is not emitted yet: a kernel whose own loop makes such a
+call, called inside another kernel's loop. `cpp_source` now refuses it by
+name ("the embedded prepared kernel for `…` is an execution copy whose plan
+was discarded") instead of reporting mismatched arm types. Calling the inner
+kernel as a recipe of its own, outside the outer loop, emits.
+
+## 0.1.468
+
+A position-batched reader (`vectorize`, `prepare_batched`, `replica`, and
+`replica` of a prepared derivative) hands a port declared as a concrete
+non-`Array` array type that a slice of the stack is not, such as
+`SVector{3,Float64}`, each slice through Julia's `convert(T, slice)`. From
+0.1.442 the port's declaration refused every position, since a slice is an
+`Array` or a view. Element types are never converted: a `Matrix{Int}` stack
+for a `Vector{Float64}` port, or a `Float64` stack for an `SVector{3,Float32}`
+port, stays refused, as the scalar kernel refuses such a vector. Tuple and
+named-tuple ports convert their leaves the same way. Abstract, `Array` and
+untyped ports read the same code as before.
+
+## 0.1.467
+
+`jax_source` emits a scalar derivative rule called under a condition that
+depends on data, also when the rule's helpers run a runtime check: a square
+root's domain check, a declared argument of another rule it calls, or a
+prepared kernel's argument check such as the normal interval-mass rule's
+`location::Float64`. Such a call raised `JAXEmissionError` ("a throw that
+depends on data has no JAX translation", or "a runtime check in a helper
+called under a condition that depends on data"), as did RKPPL's censored and
+truncated laws with bounds from data (`truncated.(Normal.(mu, s), lo, hi)`,
+`interval_censored.(Normal.(mu, s), hi)`). The call now uses a variant of the
+rule's helpers that takes the call's activity as a last argument, `active`;
+its checks fail only where the call runs, as natively, and a lane the
+condition skips raises nothing. A rule whose helpers check nothing keeps the
+helpers every call site shares, so a module that emitted before keeps its
+text.
+
+## 0.1.466
+
+`cpp_source` translates `LogExpFunctions.log1mexp(x)`, `log(1 - exp(x))`, of a
+`Float64` or `Float32` operand, in both runtimes. It emits the library's own
+lazy choice between `log1p(-exp(x))` below `x = log(1/2)` and
+`log(-expm1(x))` from there on, so differentiating the emitted code with
+Enzyme differentiates only the selected form, and a positive operand reports
+a domain error as Julia's `log` does. ReactiveKernelsDistributionKernels'
+Weibull and exponential log CDFs call it from 0.1.23.
+
+## 0.1.465
+
+The two loops behind the incomplete gamma function are derivative rules:
+`_rk_gamma_log_lower` (log P(a, z) by the series, for `z < a + 1`) and
+`_rk_gamma_log_upper` (log Q(a, z) by the continued fraction, from there on),
+each over the shape, the argument and the log-gamma normalization. A rule
+returns its partials from the same pass as its value: the shape partial is
+carried through the loop, and the partial in the argument is the gamma density
+in closed form. Values are unchanged to the bit; the value cut is the loop that
+was there.
+
+Native Enzyme reverse through a rule takes 49 to 238 ns where differentiating
+the loop took 507 to 1974 ns, and its shape partial is within 1e-14 of a
+60-digit reference at integer shapes too, where reverse through the continued
+fraction reached 6e-8. `jax_source` generates its `custom_jvp` adapter from
+the same graph. `cpp_source` still emits a rule's value loop, which Enzyme
+differentiates as before; the joint pass it will call once it generates rule
+adapters takes 34 to 239 ns as emitted C++, against 133 to 1064 ns for static
+Enzyme's reverse over the loop.
+
+The C++ translation of `SpecialFunctions.gamma_inc` calls the two rules, with
+unchanged results.
+
+## 0.1.464
+
+A kernel renamed with `ReactiveKernels.rename` has the recipes of the kernel
+it renames. `rename` cloned them with the structural keys a nested call's
+splice uses, and inside one graph those merged recipes the original keeps
+apart: an authored call whose argument types the caller does not prove keeps
+a checked boundary, and its merge with the inverse identity synthesized for
+it joined the caller's value to the unchecked result, so the call's argument
+checks were skipped. ReactiveKernelsPPL serves a model's cached build through
+`rename`, while the model object is alive, so whether a build checked its
+calls depended on garbage collection; `jax_source` of the same program
+differed from one process state to another.
+
+`jax_source` modules:
+
+- check an authored argument once per scope, not before every statement of an
+  inlined call's body;
+- define `_rk_check(valid: ArrayLike, message: str) -> None` with annotations,
+  as a documented module's functions are;
+- translate an integer literal power such as `10^4`, whose lowering calls a
+  function passed as a value;
+- reduce an elementwise map of a row in a `plate_layout = :chains` cell
+  (`sum(abs2, r .- m)`), which raised `TypeError` in Python;
+- read a transposed vector as its matrix of one row in `sum`, `prod`,
+  `maximum`, `minimum`, `diff` and `dropdims` over `dims`, keep it transposed
+  in `cumsum`, compute a vector times a one-row matrix as Julia's outer
+  product, and translate the `[a; b]` and `[a b]` literals;
+- keep a `:chains` row broadcast's `sqrt` domain check inside its function,
+  where it read the broadcast's element variable outside its lambda
+  (`NameError: name 'x1' is not defined`);
+- type a broadcast square root of an array in host preparation
+  (`sqrt.(g.scale)` raised `ArgumentError: Union{} does not have elements`);
+- translate `x isa AbstractVector{<:Real}`, building its `TypeVar` and
+  `UnionAll` while emitting.
+
+## 0.1.463
+
+`jax_source` translates a gather by an integer index array of any rank. On the
+device and in `prepare_data`, `V[I]` with `I::Matrix{Int}` has `I`'s shape, as
+Julia's does; before, an index array of rank 2 or more raised
+`JAXEmissionError: a gather by a rank-2 index array`. A number list that
+`prepare_data` builds reads at an index matrix the same way, and a padded plate
+row in the `:chains` layout reads the matrix's column-major vector, reshaped.
+
+Indices that NumPy places otherwise than Julia now index each axis on its own,
+as Julia does, in reads and in writes: several index arrays (`M[J, K]` reads
+the product of `J` and `K`, where the module paired them) and an index array
+that a slice separates from an integer index (`A[2, :, J]` keeps the slice's
+axis first, where the module put `J`'s first). A write `A[2, :, J] = V` takes
+`V` in Julia's shape. Both were wrong translations before, for index arrays of
+rank 1 too: a value of another shape, or a NumPy shape error.
+
+Still refused, by name: an index array of rank 2 or more into a ragged array,
+and indices NumPy would place otherwise into a padded or ragged array.
+
+## 0.1.462
+
+`cpp_source` emits a law, or any method-bearing kernel, constructed and called
+inside a lazy branch arm, such as
+`x <= 0 ? 0.0 : normal(location, scale).cdf(log(x))`. Before, such a kernel
+raised `CppEmissionError` ("branch result types differ", or "conditional arms
+have different types: Float64 and Tuple{}" inside an endpoint), because the
+emitter read the branch through records in which the callee's prepared child
+had lost its plan. A branch recipe is now lowered from its recipe source, as
+`jax_source` lowers it; the arms stay lazy. The emitted C++ text of a kernel
+with branch recipes changes, its results do not: the EpiNow2 observation model
+re-emitted with this version gives the same values and gradients, bit for bit.
 
 ## 0.1.461
 

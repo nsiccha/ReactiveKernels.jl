@@ -336,6 +336,21 @@ struct MixtureWeightValue
     name::Symbol
 end
 
+"""
+    TrialsValue(name)
+
+Binomial-family trial counts read from the model rather than from data:
+`name` is an integer parameter (a count such as `N ~ Poisson(lam)`, one
+integer per observation from a declared array or a `@plate` cell), or a
+definition computed from integer state. Its values travel with the integer
+state of each evaluation, so binding checks no support against them; the
+density's own support guard gives `-Inf` where an observed count exceeds its
+trials, as `Distributions.Binomial` does.
+"""
+struct TrialsValue
+    name::Symbol
+end
+
 # A broadcast argument containing one data vector per observation. A Symbol
 # in LikelihoodSpec.thresholds instead denotes one shared threshold vector.
 struct ThresholdRows
@@ -371,8 +386,10 @@ column, a computed argument or a definition, and binding checks the rows the
 response observes. Model-valued inputs use the lazy density guard.
 `weights` is a
 frequency/power-objective column (D1); analytic/precision weights fail
-closed emitter-side. `trials` is the Binomial/BetaBinomial2 trial count
-(Int column or Int literal), `nothing` otherwise. `range` carries a literal
+closed emitter-side. `trials` is the Binomial, BetaBinomial2 or
+ZeroInflatedBinomial trial count (Int column or Int literal, or a
+[`TrialsValue`](@ref) naming integer model state), `nothing` otherwise.
+`range` carries a literal
 `y[1:N]` range, or the indexed response expression for `eachindex`, `axes`
 and `:` selections, including positive literal trailing indices.
 `nothing` means the whole column. Authored ranges and indexed expressions
@@ -434,9 +451,9 @@ scan-state precedent). A Gaussian-identity response may likewise name a
 mirror).
 
 
-Joint correlated-outcomes responses (`MvNormalCholeskyFam`, SB
-`[y1..yK] ~ MvNormalCholesky([mu1..muK], L)`) use the trailing joint
-fields, built with keywords (`extra_responses=`, `factor_scales=`,
+Joint correlated-outcomes responses (`MvNormalCholeskyFam`,
+`eachrow(hcat(y1, …, yK)) .~ MvNormalCholesky.(eachrow(hcat(mu1, …, muK)), Ref(L))`)
+use the trailing joint fields, built with keywords (`extra_responses=`, `factor_scales=`,
 `factor_corr=`); every other family leaves them at their defaults:
 
 - `extra_responses`: joint outcome columns after `response`
@@ -523,7 +540,7 @@ struct LikelihoodSpec
     weights::Union{Nothing,ColumnRef}
     evidence::ResponseEvidence
     label::Symbol
-    trials::Union{Nothing,ColumnRef,Int}
+    trials::Union{Nothing,ColumnRef,Int,TrialsValue}
     range::Union{Nothing,UnitRange{Int},Expr}
     n_levels::Union{Nothing,Int}
     thresholds::Union{Nothing,ParamName,ThresholdRows}
@@ -540,7 +557,7 @@ struct LikelihoodSpec
     mixture_locs::Vector{Union{Symbol,Real}}
     mixture_scales::Vector{Union{Nothing,Symbol,Real,ScalePredictorRef}}
     mixture_weights::Union{Nothing,Symbol,Vector{Float64},MixtureComplementWeights,MixtureWeightRows,MixtureWeightValue}
-    mixture_trials::Vector{Union{ColumnRef,Int}}
+    mixture_trials::Vector{Union{ColumnRef,Int,TrialsValue}}
     nu::Union{Nothing,ParamName,Real,ScalePredictorRef}
     zi::Union{Nothing,ParamName,Real,ScalePredictorRef}
     mi_jobs::Union{Nothing,ColumnRef}
@@ -565,7 +582,7 @@ LikelihoodSpec(family, link, response, predictor, scale, weights, evidence,
         ordinal_structure, discrimination, threshold_columns, threshold_coefs,
         extra_responses, factor_scales, factor_corr,
         mixture_family, mixture_locs, mixture_scales, mixture_weights,
-        Union{ColumnRef,Int}[], nu, zi, mi_jobs, interval, threshold_effects)
+        Union{ColumnRef,Int,TrialsValue}[], nu, zi, mi_jobs, interval, threshold_effects)
 
 LikelihoodSpec(family, link, response, predictor, scale, weights, evidence,
     label) =
@@ -595,7 +612,8 @@ function LikelihoodSpec(family, link, response, predictor, scale, weights,
         mixture_scales::Vector{Union{Nothing,Symbol,Real,ScalePredictorRef}} =
             Union{Nothing,Symbol,Real,ScalePredictorRef}[],
         mixture_weights::Union{Nothing,Symbol,Vector{Float64},MixtureComplementWeights,MixtureWeightRows,MixtureWeightValue} = nothing,
-        mixture_trials::Vector{Union{ColumnRef,Int}} = Union{ColumnRef,Int}[],
+        mixture_trials::Vector{Union{ColumnRef,Int,TrialsValue}} =
+            Union{ColumnRef,Int,TrialsValue}[],
         nu::Union{Nothing,ParamName,Real,ScalePredictorRef} = nothing,
         zi::Union{Nothing,ParamName,Real,ScalePredictorRef} = nothing,
         mi_jobs::Union{Nothing,ColumnRef} = nothing,
@@ -1094,8 +1112,10 @@ from a binding and [`bind_data`](@ref)'s `frozen` keyword binds in place of
 evaluating them. `values` holds each definition's value. `inputs` describes
 each data input those definitions read, as `(type, size)`: the type the
 program declares for it (`Vector{Float64}`, `Float64`, …) and its size, never
-its values. A binding that leaves such an input out binds it absent with that
-type and size, so the program is the one a binding with the input generates.
+its values. Arrays of arrays also record `elements`, the same descriptors
+recursively for their elements, retaining ragged shapes. A binding that leaves
+such an input out binds it absent with that type and size, so the program is
+the one a binding with the input generates.
 """
 struct FrozenValues
     values::NamedTuple
@@ -1111,7 +1131,7 @@ Base.hash(f::FrozenValues, h::UInt) = hash(f.inputs, hash(f.values, hash(FrozenV
 """
     CellGeometry
 
-The caller-owned geometry of an undotted `@plate` cell latent `c[i] ~ F(args…)`
+The geometry of an undotted `@plate` cell latent `c[i] ~ F(args…)`
 (`cell_latent.jl`): the authored name, the `ParameterGeometry` that
 `sampling_geometry(F, args, ())` returned at lowering, the definitions holding
 each index's constrained shape and packed block bounds, how the host reads each
@@ -1131,14 +1151,18 @@ struct CellGeometry
     prior::Symbol
 end
 
-struct _BindingData
-    lock::ReentrantLock
-    values::Dict{Symbol,Any}
-    graphs::IdDict{Any,Any}
-    response_cell_ranks::Dict{Symbol,Int}
+mutable struct _BindingData
+    const lock::ReentrantLock
+    const values::Dict{Symbol,Any}
+    # Neither the graph key nor the graph-owned policy cache is kept alive by
+    # the binding. Its separate cleanup token is the weak cache owner.
+    const graphs::WeakKeyDict{Graph,WeakRef}
+    const cache_owner::ReactiveKernels._GraphBindingOwner
+    const response_cell_ranks::Dict{Symbol,Int}
 end
 _BindingData(ranks = Dict{Symbol,Int}()) =
-    _BindingData(ReentrantLock(), Dict{Symbol,Any}(), IdDict{Any,Any}(), ranks)
+    _BindingData(ReentrantLock(), Dict{Symbol,Any}(), WeakKeyDict{Graph,WeakRef}(),
+        ReactiveKernels._GraphBindingOwner(), ranks)
 
 # The expanded author program is used only by native random queries. Density
 # planning, row counts and the numerical build cache do not read this field.
@@ -1700,6 +1724,8 @@ const SAMPLED_ARITY = Dict{Symbol,Int}(
     :bernoulli => 1,
     :categorical => 1,
     :discrete_uniform => 2,
+    :poisson => 1,
+    :negative_binomial => 2,
     :normal => 2,
     :cauchy => 2,
     :exponential => 1,
@@ -1722,6 +1748,8 @@ const SAMPLED_SUPPORT = Dict{Symbol,Symbol}(
     :bernoulli => :integer,
     :categorical => :integer,
     :discrete_uniform => :integer,
+    :poisson => :integer,
+    :negative_binomial => :integer,
     :normal => :real,
     :cauchy => :real,
     :flat => :real,
@@ -2003,6 +2031,8 @@ function _uncached_axis_exempt_columns(plan::StructuralPlan)
         if haskey(plan.columns, _observed_mask_name(r.response))))
     union!(modelvals, (_observed_mask_name(s.array) for s in _observed_selections(plan, plan.columns)
         if haskey(plan.columns, _observed_mask_name(s.array))))
+    union!(modelvals, (_observed_mask_name(p.name) for p in plan.external_observations
+        if haskey(plan.columns, _observed_mask_name(p.name))))
     return modelvals, managed
 end
 
@@ -2229,6 +2259,36 @@ end
 _response_range_source(r::LikelihoodSpec) = r.range.args[2] === :(:) ?
     r.response : r.range.args[2].args[1] === :(:) ? r.response : r.range.args[2].args[2]
 
+# `@plate for i in a:b` (`1:3`, `1:N`): the selected indices are written in
+# the source or read from data, never from the response.
+_authored_response_range(r::LikelihoodSpec) = r.range isa Expr &&
+    Meta.isexpr(r.range.args[2], :call, 3) && r.range.args[2].args[1] === :(:)
+
+# A loop over the response's own indices (`@plate for i in eachindex(y)`,
+# `axes(y, 1)`, `y[:]`) selects them at binding, from `y` when it is supplied
+# and from its sized stand-in when it is absent. The program then reads no
+# response to select its other operands, so one program serves a fitted
+# binding and a predictive one without `y`.
+_response_range_input(label::Symbol) = Symbol("_rkppl_range_", label)
+function _response_indexed_range(r::LikelihoodSpec)
+    r.range isa Expr || return false
+    index = r.range.args[2]
+    index === :(:) && return true
+    return Meta.isexpr(index, :call) && _symbol_in(index.args[1], (:eachindex, :axes)) &&
+        index.args[2] === r.response
+end
+
+function _bind_response_range_indices!(plan::StructuralPlan, columns)
+    for r in plan.responses
+        _response_indexed_range(r) && haskey(columns, r.response) || continue
+        input = _response_range_input(r.label)
+        haskey(columns, input) && _fail(r.label, "internal input $input " *
+            "holds the observation loop's indices — drop it from bind_data")
+        columns[input] = collect(Int, _response_range_indices(columns, r))
+    end
+    return columns
+end
+
 _response_range_indices(plan::StructuralPlan, r::LikelihoodSpec) =
     _response_range_indices(plan.columns, r)
 
@@ -2403,7 +2463,7 @@ function _read_only_by_selection(plan::StructuralPlan, name::Symbol)
         return nothing
     end
     for f in fieldnames(StructuralPlan)
-        f in (:columns, :roles, :n_obs, :submodel_scopes, :responses,
+        f in (:columns, :roles, :n_obs, :submodel_scopes, :responses, :external_observations,
             :indexed_observations, :cell_broadcasts, :frozen, :data_values, :draw_source, :documentation,
             :number_arguments, :observation_names) && continue
         visit(getfield(plan, f))
@@ -2412,6 +2472,14 @@ function _read_only_by_selection(plan::StructuralPlan, name::Symbol)
         f === :range && continue
         r.response === name && f in (:response, :label) && continue
         visit(getfield(r, f))
+    end
+    # A caller-owned law's own observation (`y .~ Categorical(p)`, or its
+    # selection `y[eachindex(y)]`) reads the array as that law's events.
+    for p in plan.external_observations
+        p.name === name || (visit(p); continue)
+        for (k, v) in pairs(p.args)
+            k === :observation || visit(v)
+        end
     end
     return !found
 end
@@ -2444,7 +2512,10 @@ Base.showerror(io::IO, e::AbsentObservationError) = print(io,
 struct _AbsentArray{T,N} <: AbstractArray{T,N}
     name::Symbol        # the absent observation this value comes from
     dims::NTuple{N,Int}
+    elements::Union{Nothing,Array} # nested type/shape descriptors, never values
 end
+_AbsentArray{T,N}(name::Symbol, dims::NTuple{N,Int}) where {T,N} =
+    _AbsentArray{T,N}(name, dims, nothing)
 struct _AbsentNumber{T<:Real} <: Real
     name::Symbol
 end
@@ -2472,15 +2543,21 @@ _absent_cells(name::Symbol, ::Type{A}, cells) where {A<:AbstractArray} =
 
 Base.size(a::_AbsentArray) = a.dims
 Base.IndexStyle(::Type{<:_AbsentArray}) = IndexCartesian()
-Base.getindex(a::_AbsentArray{T,N}, ::Vararg{Int,N}) where {T,N} =
-    throw(AbsentObservationError(a.name))
+function Base.getindex(a::_AbsentArray{T,N}, I::Vararg{Int,N}) where {T,N}
+    a.elements === nothing && throw(AbsentObservationError(a.name))
+    return _frozen_input_stub(a.name, a.elements[I...])
+end
 # Slicing reads no element: a selection of an absent value is absent, with
 # the selection's shape (an `@plate` observation measures its rows this way).
 function Base.getindex(a::_AbsentArray{T}, I...) where {T}
     J = to_indices(a, I)
-    all(j -> j isa Integer, J) && throw(AbsentObservationError(a.name))
+    if all(j -> j isa Integer, J)
+        a.elements === nothing && throw(AbsentObservationError(a.name))
+        return _frozen_input_stub(a.name, a.elements[J...])
+    end
     dims = map(length, Base.index_shape(J...))
-    return _AbsentArray{T,length(dims)}(a.name, dims)
+    elements = a.elements === nothing ? nothing : a.elements[J...]
+    return _AbsentArray{T,length(dims)}(a.name, dims, elements)
 end
 Base.show(io::IO, a::_AbsentArray) = print(io, "absent `", a.name, "` (",
     join(a.dims, "×"), " ", eltype(a), ")")
@@ -2686,10 +2763,13 @@ function _size_absent_responses!(plan::StructuralPlan, columns::AbstractDict)
             end
         end
         dims = isempty(shape) ? (1,) : map(length, shape)
-        # An `@plate` loop over another array (`y[eachindex(x)]`) selects
-        # its cells from the response: the stand-in covers them.
-        if r.range isa Expr && _response_range_source(r) !== r.response &&
-                get(columns, _response_range_source(r), nothing) isa AbstractArray
+        # An `@plate` loop over another array (`y[eachindex(x)]`) or over an
+        # authored range (`1:N`, `2:4`) selects its cells from the response:
+        # the stand-in covers them. The range's bounds are source literals or
+        # bound data, so they are known without the response.
+        if r.range isa Expr && (_authored_response_range(r) ||
+                _response_range_source(r) !== r.response &&
+                get(columns, _response_range_source(r), nothing) isa AbstractArray)
             rows = _response_range_indices(columns, r)
             # An empty selection supplies zero indices when no independent
             # operand sets an outer extent. The singleton is only a fallback.
@@ -2813,6 +2893,11 @@ end
 # and a Bool mask, retaining every axis. The neutral stored value is never an
 # observation: the generated plate guards density evaluation with the mask.
 function _prepare_missing_responses!(plan::StructuralPlan, columns::AbstractDict)
+    # A caller-owned law's observation may also be an array of arrays, whose
+    # element type does not admit `missing` itself.
+    for p in plan.external_observations
+        _prepare_missing_external_observation!(plan, columns, p)
+    end
     # Only a value that may hold `missing` changes here.
     any(v -> v isa AbstractArray && Missing <: eltype(v), values(columns)) || return columns
     names = Dict(r.response => r for r in plan.responses if r.mi_jobs === nothing)
@@ -2831,23 +2916,99 @@ function _prepare_missing_responses!(plan::StructuralPlan, columns::AbstractDict
                 "missing response $name is also read as a model value; automatic " *
                 "likelihood skipping does not define that value")
         end
-        T = Base.nonmissingtype(eltype(value))
-        # An all-Missing array carries no numeric type.
-        T === Union{} && (T = _valueless_response_eltype(r))
-        T <: Real && isconcretetype(T) || _fail(r.label,
-            "response $name needs a concrete numeric type beside Missing, got $(eltype(value))")
-        owned = Array{T}(undef, size(value))
-        map!(x -> ismissing(x) ? one(T) : convert(T, x), owned, value)
-        columns[name] = owned
-        # A response whose type admits `missing` has its presence mask however
-        # many entries are missing, none included: the program reads the mask,
-        # so one program serves every absence pattern of that type.
-        maskname = _observed_mask_name(name)
-        haskey(columns, maskname) && _fail(r.label, "data name $maskname is reserved for observation presence")
-        columns[maskname] = Array(present)
+        _own_present_entries!(columns, name, value, present,
+            _valueless_response_eltype(r), r.label, "response")
     end
     return columns
 end
+
+# The owned numeric storage and presence mask of an observed array whose type
+# admits `missing`: `valueless` is the element type of an array that carries
+# none (all entries `Missing`).
+function _own_present_entries!(columns::AbstractDict, name::Symbol, value::AbstractArray,
+        present::AbstractArray{Bool}, valueless::Type, label, what::String)
+    T = Base.nonmissingtype(eltype(value))
+    # An all-Missing array carries no numeric type.
+    T === Union{} && (T = valueless)
+    T <: Real && isconcretetype(T) || _fail(label,
+        "$what $name needs a concrete numeric type beside Missing, got $(eltype(value))")
+    owned = Array{T}(undef, size(value))
+    map!(x -> ismissing(x) ? one(T) : convert(T, x), owned, value)
+    columns[name] = owned
+    # An observation whose type admits `missing` has its presence mask however
+    # many entries are missing, none included: the program reads the mask,
+    # so one program serves every absence pattern of that type.
+    maskname = _observed_mask_name(name)
+    haskey(columns, maskname) && _fail(label, "data name $maskname is reserved for observation presence")
+    columns[maskname] = Array(present)
+    return columns
+end
+
+# A caller-owned law observed with `.~` scores every entry of its array as
+# one event: `y .~ Categorical(p)` over given probabilities (the
+# `LogDensity` route of `_vector_observation_rhs`), `y .~ Categorical.(ps)`,
+# a plate's `y[i] ~ Categorical(p)`, or `y .~ LogDensity.(f, …)`. Its
+# missing entries are skipped as a response's are: owned storage beside a
+# presence mask, which its density plate reads (`_external_density_statements`).
+# Its observation is the array itself or a selection of it (`y[2:4]`,
+# `y[eachindex(y)]`), whose entries are entries of that array.
+function _external_observation_maskable(plan::StructuralPlan, p)
+    p.args.broadcast || return false
+    _cell_broadcast_observation(plan, p.name) && return false
+    observation = get(p.args, :observation, p.name)
+    return observation === p.name ||
+        Meta.isexpr(observation, :ref) && observation.args[1] === p.name
+end
+
+# The element type of an external observation's array that carries no value:
+# a categorical law observes integer labels; another caller-owned law
+# receives Float64 values, as an absent observation does.
+_valueless_external_eltype(p) =
+    _mentions(p.args.rhs, GlobalRef(@__MODULE__, :_ppl_categorical_logdensity)) ? Int : Float64
+_mentions(ex, target) = ex == target || ex isa Expr && any(a -> _mentions(a, target), ex.args)
+
+function _prepare_missing_external_observation!(plan::StructuralPlan, columns::AbstractDict, p)
+    maskable = _external_observation_maskable(plan, p)
+    for name in _external_observation_names(p)
+        value = get(columns, name, nothing)
+        value isa AbstractArray || continue
+        if !(Missing <: eltype(value))
+            # An array of arrays (`words[m] .~ Categorical(q)` in a plate):
+            # presence covers the entries of the observed array, so an inner
+            # array's missing entry would reach the law.
+            _holds_missing(value) && _fail(p.label, "observation $name holds arrays " *
+                "with missing entries, which this observation cannot skip; bind only " *
+                "present entries")
+            continue
+        end
+        present = .!ismissing.(value)
+        if !maskable
+            # The law's events are not the array's entries here, so neither
+            # skipping a missing entry (which changes its event) nor dropping
+            # its event (which drops the event's present entries) observes
+            # what the statement says. Binding refuses instead of evaluating
+            # the law at `missing`.
+            all(present) && continue
+            _fail(p.label, "observation $name holds missing entries, but " *
+                _external_event_span(plan, p) * ", so a missing entry cannot be " *
+                "skipped on its own; observe the entries one by one with `.~` under " *
+                "a law of one entry, or bind only complete events")
+        end
+        all(present) || _read_only_by_selection(plan, name) || _fail(p.label,
+            "missing observation $name is also read as a model value; automatic " *
+            "likelihood skipping does not define that value")
+        _own_present_entries!(columns, name, value, present,
+            _valueless_external_eltype(p), p.label, "observation")
+    end
+    return columns
+end
+
+_external_event_span(plan, p) =
+    !p.args.broadcast ? "its undotted `~` scores the whole array as one event" :
+    _cell_broadcast_observation(plan, p.name) ?
+        "it is observed one array per index, each array one event" :
+        "its statement observes `$(get(p.args, :observation, p.name))`, " *
+        "whose events each span several entries"
 
 # Selected observation arguments have private gensym producers, one per
 # argument in _desugar_selected_plate. Their cell locals belong to that
@@ -3203,6 +3364,14 @@ function _value_iterator_length(plan::StructuralPlan, label,
     return k <= length(sizes) ? sizes[k] : 1
 end
 
+# Whether a definition's cell read `_ppl_axis_codes(g, X, j, n)` looks `g`'s
+# labels up on a level axis the plan infers for X (otherwise it reads positions).
+function _axis_codes_label_read(plan::StructuralPlan, x::Expr)
+    name, axis, n = x.args[3]::Symbol, x.args[4]::Int, x.args[5]::Int
+    axes = _gather_axes(plan, name)
+    return axes !== nothing && length(axes) == n && _is_levels_dim(axes[axis])
+end
+
 # Missing is a valid label, but remains invalid numeric evidence. Only
 # exempt a column when every read is a declared level axis or its gather.
 # A second, numeric read of that same column removes the exemption. Once per
@@ -3240,6 +3409,11 @@ function _uncached_label_only_columns(plan::StructuralPlan)
                          fn isa GlobalRef && isdefined(fn.mod, fn.name) &&
                             getfield(fn.mod, fn.name) in (Base.unique, DataAPI.levels))
                     push!(labels, x.args[2])
+                    return nothing
+                elseif fn === :_ppl_axis_codes && length(x.args) == 5 &&
+                        !_axis_codes_label_read(plan, x)
+                    # A definition read by positions (`_plate_column_gather_rewrite`).
+                    visit(x.args[2])
                     return nothing
                 elseif _symbol_in(fn, (:_ppl_codes, :_ppl_axis_codes))
                     push!(labels, x.args[2])
@@ -3888,7 +4062,7 @@ _assigned_symbols!(out::Set{Symbol}, lhs) = out
 # are not reads.
 function _collect_opaque_refs!(refs, ex, plan, label, bound::Bool)
     # An interpolated `nothing` or `missing` is Base's value, as its name is.
-    ex isa Union{Number,LineNumberNode,GlobalRef,QuoteNode,String,Nothing,Missing} &&
+    ex isa Union{Number,LineNumberNode,GlobalRef,QuoteNode,String,Char,Nothing,Missing} &&
         return nothing
     if ex isa Symbol
         # `:` in a positional read (`Z[:, 1]`) is a whole axis, and `end`
@@ -4043,6 +4217,25 @@ function _collect_plate_column_refs!(refs, ex, plan, label, bound::Bool)
             bound && haskey(plan.columns, inp) || push!(refs, inp)
         elseif inp isa Expr && inp.head === :call && inp.args[1] isa GlobalRef
             _collect_opaque_refs!(refs, inp, plan, label, bound)
+        elseif inp isa Expr && inp.head === :call && length(inp.args) == 5 &&
+                inp.args[1] === :_ppl_axis_codes
+            # A definition's read (`_plate_column_gather_rewrite`): codes on
+            # an inferred level axis, positions on any other.
+            g, name, axis, n = inp.args[2:end]
+            g isa Symbol && name isa Symbol && axis isa Int && n isa Int || _fail(label,
+                "array plate axis codes take a column, array name, axis and index count")
+            g, name, axis, n = g::Symbol, name::Symbol, axis::Int, n::Int
+            axes = _gather_axes(plan, name)
+            if axes !== nothing && length(axes) == n && _is_levels_dim(axes[axis])
+                d = axes[axis]
+                bound && _data_check(plan) do plan
+                    _validate_gather_axis(plan, name, label, d, g)
+                end
+            else
+                bound && !_symbol_haskey(plan.columns, g) && !_symbol_in(g, known) &&
+                    _fail(label, "array plate column reads unknown name $g")
+                bound && _symbol_haskey(plan.columns, g) || push!(refs, g)
+            end
         elseif inp isa Expr && inp.head === :call && length(inp.args) == 4 &&
                 inp.args[1] === :_ppl_axis_codes
             g, name, axis = inp.args[2:end]
@@ -4393,8 +4586,15 @@ function _is_matrix_value(ex, plan::StructuralPlan, active = Set{Symbol}())
     return any(a -> _is_matrix_value(a, plan, active), ex.args[2:end])
 end
 
+# Base's `+`, `-`, `*` and `/`, the heads `_whole_arithmetic_calls` gives
+# arithmetic over declared values. Beside a matrix value they are the
+# whole-value arithmetic the bare operator already denotes there.
+_base_arithmetic_head(fn) = fn isa GlobalRef && fn.mod === Base &&
+    fn.name in (:+, :-, :*, :/)
+
 _is_matrix_math(ex, plan) = ex isa Expr && ex.head === :call &&
-    !isempty(ex.args) && _symbol_in(ex.args[1], (:+, :-, :*, :/)) &&
+    !isempty(ex.args) && (_symbol_in(ex.args[1], (:+, :-, :*, :/)) ||
+        _base_arithmetic_head(ex.args[1])) &&
     any(a -> _is_matrix_value(a, plan), ex.args[2:end])
 
 # `A[:, j]`: every row of a per-observation value (a derived column such
@@ -6082,8 +6282,8 @@ function _validate_zib_response(r::LikelihoodSpec, plan::StructuralPlan)
     return nothing
 end
 
-# Joint correlated-outcomes responses (SB
-# `[y1..yK] ~ MvNormalCholesky([mu1..muK], L)`): K outcome columns (lead +
+# Joint correlated-outcomes responses (`eachrow(hcat(y1, …, yK)) .~
+# MvNormalCholesky.(eachrow(hcat(mu1, …, muK)), Ref(L))`): K outcome columns (lead +
 # tail) with K identity-link mean predictors (lead + `extra_predictors`,
 # reused from the CategoricalLogit shape) and one LKJ factor (scales +
 # Cholesky pieces linked explicitly). Widths are structural (K =
@@ -7651,6 +7851,7 @@ function _validate_trials_values(r::LikelihoodSpec, plan::StructuralPlan,
     # Absent counts have no support to check; the trials still validate.
     check_support &= _supplied(ycol)
     t = r.trials
+    t isa TrialsValue && return _validate_state_trials(r, plan, t, what)
     if t isa Int
         t >= 0 || _fail(r.label, "trials literal must be non-negative")
         (!check_support || r.evidence.kind in (:censored, :interval_censored) ||
@@ -7679,6 +7880,35 @@ function _validate_trials_values(r::LikelihoodSpec, plan::StructuralPlan,
     (!check_support || r.evidence.kind in (:censored, :interval_censored) ||
         all(ycol .<= observed_trials)) ||
         _fail(r.label, "$what exceeds trials in some row")
+    return nothing
+end
+
+# Trials read from the model: an integer parameter (a scalar, an array with
+# one entry per observation, a plate's per-index integers) or a definition.
+# Their values come with each evaluation's integer state, so the observed
+# counts' support against them is the density's own guard (`-Inf` above the
+# trials), not a binding check.
+function _validate_state_trials(r::LikelihoodSpec, plan::StructuralPlan,
+        t::TrialsValue, what::AbstractString)
+    for group in (plan.parameters, plan.array_parameters, plan.plate_parameters),
+            p in group
+        p.name === t.name || continue
+        _integer_parameter(p) && return nothing
+        _fail(r.label, "$what trials $(t.name) must hold integers: " *
+            "`$(t.name)` is a continuous parameter")
+    end
+    any(v -> v.name === t.name, plan.vector_parameters) &&
+        _fail(r.label, "$what trials $(t.name) must hold integers: " *
+            "`$(t.name)` is a vector parameter")
+    names = _all_name_set(plan)
+    t.name in names ||
+        _fail(r.label, "$what trials $(t.name) is not a model value")
+    # A definition holds integers only when it reads integer state and data,
+    # as a gather index does; a value computed from a real-valued parameter
+    # is no trial count.
+    _reads_integer_index(plan, t.name, names, Set{Symbol}()) ||
+        _fail(r.label, "$what trials $(t.name) must hold integers: it reads " *
+            "a real-valued parameter")
     return nothing
 end
 
@@ -7966,13 +8196,33 @@ function _plate_column_reads(ex)
     for st in body
         st isa LineNumberNode && continue
         if Meta.isexpr(st, :(=), 2) && st.args[1] isa Symbol
-            union!(reads, setdiff(_expr_value_symbols(st.args[2]), cell))
+            union!(reads, setdiff(_cell_statement_reads(st.args[2]), cell))
             push!(cell, st.args[1])
         else
-            union!(reads, setdiff(_expr_value_symbols(st), cell))
+            union!(reads, setdiff(_cell_statement_reads(st), cell))
         end
     end
     return reads
+end
+
+# The names a cell statement reads. A block a call takes in it (a `@scan`'s
+# step, `scan(…) do a_prev, k …`) binds its own formals and names: through it
+# the cell reads its call's arguments and its body's free names, as a plate
+# column's cell does.
+function _cell_statement_reads(st)
+    blocks = Expr[]
+    reads = _expr_value_symbols(_strip_do_blocks!(blocks, st))
+    foreach(b -> union!(reads, _plate_column_reads(b)), blocks)
+    reads
+end
+_strip_do_blocks!(blocks, ex) = ex
+function _strip_do_blocks!(blocks, ex::Expr)
+    if Meta.isexpr(ex, :do, 2) && Meta.isexpr(ex.args[1], :call) &&
+            Meta.isexpr(ex.args[2], :->) && !_is_plate_column_expr(ex)
+        push!(blocks, ex)
+        return nothing
+    end
+    Expr(ex.head, Any[_strip_do_blocks!(blocks, a) for a in ex.args]...)
 end
 
 # One lane value of a plate input at cell `k`: a `Ref` is shared by every cell.
@@ -8000,8 +8250,9 @@ function _eval_plate_cell(ex, cell, read, label)
     return _eval_value_expr(ex, read, label)
 end
 
-_contains_plate_column(ex) = ex isa Expr &&
-    (_is_plate_column_expr(ex) || any(_contains_plate_column, ex.args))
+# A block a call takes (a nested plate's cell, a `@scan`'s step): the
+# interpreter below evaluates no `do` block.
+_contains_do_block(ex) = ex isa Expr && (ex.head === :do || any(_contains_do_block, ex.args))
 
 _contains_endpoint_call(ex) = ex isa Expr &&
     (_constructed_endpoint_call(ex) || any(_contains_endpoint_call, ex.args))
@@ -8023,8 +8274,9 @@ function _eval_plate_column(ex, lookup, label)
     # below cannot infer the element type of an empty cell from its AST.
     # A cell that calls a constructed law's endpoint (`normal(0.0, 1.0).logpdf(x)`,
     # an observed scan's entry density whose law has only written numbers)
-    # is a kernel graph value, which the interpreter does not evaluate either.
-    if _contains_plate_column(ex.args[2]) || _contains_endpoint_call(ex.args[2])
+    # is a kernel graph value, which the interpreter does not evaluate either,
+    # and so is a cell holding a data-only `@scan` (`a[t] = 0.5a[t - 1] + x[t, j]`).
+    if _contains_do_block(ex.args[2]) || _contains_endpoint_call(ex.args[2])
         names = sort!(collect(_plate_column_reads(ex)))
         spec = _plate_column_kernel(ex, names)
         return Base.invokelatest(spec, map(lookup, names)...)
@@ -8114,9 +8366,11 @@ function _expr_value_symbols(ex, out::Set{Symbol} = Set{Symbol}())
             # reference indexes (`g[2:end]`), not names it reads; a nested
             # reference drops its own. Outside every reference (`2:end`
             # split from `P[2:end, :]`) they stay reads of no bound name, so
-            # such a piece is never a data-only value of its own.
+            # such a piece is never a data-only value of its own. A `:` index
+            # is a whole axis, not a name (`tau[sg, :]`).
             _expr_value_symbols(ex.args[1], out)
             for i in ex.args[2:end]
+                i === :(:) && continue
                 union!(out, filter!(!_is_endpoint, _expr_value_symbols(i)))
             end
         elseif ex.head === :generator
@@ -8755,9 +9009,22 @@ function _classify_reads!(whole::Set{Symbol}, per_obs::Set{Symbol}, ex,
                 ex.args[1] === :_ppl_codes
             visit(ex.args[2], inside)
             visit(ex.args[3], true)
+        elseif ex.head === :call && length(ex.args) == 5 &&
+                ex.args[1] === :_ppl_axis_codes
+            # A cell's read of a definition `X` by the column `g`
+            # (`_ppl_axis_codes(g, X, j, n)`): `g` has the cell's rows; X is
+            # consulted for its axes and read whole, as the cell reads it.
+            visit(ex.args[2], inside)
+            visit(ex.args[3], true)
         elseif _is_plate_column_expr(ex)
+            # An explicit iterator owns the plate's lane axis. Zipped local
+            # columns have one value per lane, independently of response
+            # rows, just like values captured whole by the cell. An implicit
+            # observation plate still inherits its consumer's row context.
+            lane_context = inside || _selected_plate_indices(ex) !== nothing ||
+                _level_plate_axis(ex) !== nothing
             for a in ex.args[1].args[2:end]
-                visit(a, inside)
+                visit(a, lane_context)
             end
             # The cell reads each value it closes over whole.
             for a in _plate_column_captures(ex)
@@ -9184,7 +9451,14 @@ _definition_read_orders(plan::StructuralPlan, supplied::Tuple = ()) =
 # its value.
 function _absent_definition_value(nm::Symbol, source::Symbol, exprs, vector_defs,
         plan::StructuralPlan, columns::AbstractDict; frozen::NamedTuple = (;))
-    surrogate(v::_AbsentArray) = ones(eltype(v), v.dims)
+    function surrogate(v::_AbsentArray)
+        v.elements === nothing && return ones(eltype(v), v.dims)
+        out = Array{eltype(v)}(undef, v.dims)
+        for i in eachindex(out)
+            out[i] = surrogate(_frozen_input_stub(v.name, v.elements[i]))
+        end
+        return out
+    end
     surrogate(v::_AbsentNumber{T}) where {T} = one(T)
     surrogate(v) = v
     memo = Dict{Symbol,Any}(pairs(frozen))
@@ -9205,7 +9479,7 @@ function _absent_definition_value(nm::Symbol, source::Symbol, exprs, vector_defs
             sprint(showerror, e) * ". Supply `$source`."))
     end
     v isa Real && return _AbsentNumber{typeof(v)}(source)
-    v isa AbstractArray && return _AbsentArray{eltype(v),ndims(v)}(source, size(v))
+    v isa AbstractArray && return _frozen_input_stub(source, _frozen_input_info(v))
     return v
 end
 
@@ -9256,7 +9530,7 @@ end
 function _eval_value_expr(ex, lookup, label; calls = nothing, kernels = nothing)
     # An array is a value lowering already folded (a literal concentration
     # in `length([1.0, 1.0])`); like any Julia constant it evaluates to itself.
-    ex isa Union{Number,String,AbstractArray} && return ex
+    ex isa Union{Number,String,Char,AbstractArray} && return ex
     ex isa QuoteNode && return ex.value
     ex isa GlobalRef && return getglobal(ex.mod, ex.name)
     # A bare `:` is Julia's whole-axis index (`X[:, 1]`), never a name.
@@ -9267,7 +9541,8 @@ function _eval_value_expr(ex, lookup, label; calls = nothing, kernels = nothing)
     _is_plate_column_expr(ex) && return _eval_plate_column(ex, lookup, label)
     ev(a) = _eval_value_expr(a, lookup, label; calls, kernels)
     h = ex.head
-    cached = h === :call && calls !== nothing && ex.args[1] isa GlobalRef
+    cached = h === :call && calls !== nothing &&
+        ex.args[1] isa Union{GlobalRef,ReactiveKernels.KernelSpec}
     cached && haskey(calls, ex) && return calls[ex]
     if h === :call
         f = _eval_callee(ex.args[1], label)
@@ -9383,6 +9658,9 @@ end
 
 function _eval_callee(fn, label)
     fn isa GlobalRef && return getglobal(fn.mod, fn.name)
+    # A kernel the expression holds itself: a boundary of a kernel function
+    # that the structure read-out states a data value by (`_sr_kernel_data`).
+    fn isa ReactiveKernels.KernelSpec && return fn
     fn isa Symbol || throw(ContractValidationError(
         "[bind] $label: unsupported call head $(repr(fn))"))
     s = string(fn)
@@ -9715,6 +9993,7 @@ Base.@nospecializeinfer function _bind_data_latest(input_plan::StructuralPlan,
     isempty(_bind_plate_extents!(_with(axis_plan; n_obs = n), columns)) ||
         _materialize_module_data!(plan, columns; already = computed,
             frozen = frozen.values)
+    _bind_response_range_indices!(plan, columns)
     maps = _eval_levelmaps(plan.levelmaps, columns)
     map_key = map(m -> (m.predictor, m.column, _sequence_id(plan, :level_values, m.values),
         m.source, m.subset), maps)
@@ -9730,6 +10009,7 @@ Base.@nospecializeinfer function _bind_data_latest(input_plan::StructuralPlan,
     _size_absent_conditioned_arrays!(bound)
     _validate_conditioned_values(bound)
     validate_data(bound)
+    _validate_cell_gathers(bound)
     return bound
 end
 
@@ -9817,8 +10097,8 @@ _value_plate_iterators(plan::StructuralPlan) =
 
 # The value iterator (`Base.eachindex(v)` / `Base.axes(v, d)`) of an
 # authored retained plate column (`_desugar_selected_plate`), or `nothing`.
-function _value_plate_iterator(name::Symbol, ex)
-    Base.isgensym(name) && return nothing
+function _value_plate_iterator(name::Symbol, ex; include_generated::Bool = false)
+    Base.isgensym(name) && !include_generated && return nothing
     it = _selected_plate_indices(ex)
     Meta.isexpr(it, :call) && it.args[2] isa Symbol || return nothing
     it.args[1] == GlobalRef(Base, :eachindex) && length(it.args) == 2 && return it
@@ -9838,9 +10118,21 @@ function _route_conditioned_values!(plan, columns)
             columns[input] = pop!(columns, name)
         end
         haskey(columns, input) || _fail(:condition, "missing observed value $name")
+        # A conditioned declaration (`y ~ MvNormal(m, S)`, `y ~ LogDensity(f, …)`,
+        # `y[1:n] .~ D`) observes its declared value whole: there are no
+        # presence lanes to skip a missing entry, and evaluating its law at
+        # `missing` defines no density.
+        _holds_missing(columns[input]) && _fail(name, "observation $name holds missing " *
+            "entries, but its declaration observes the whole value, so a missing entry " *
+            "cannot be skipped on its own; observe the entries one by one with `.~` " *
+            "under a law of one entry, or bind only complete values")
     end
     return columns
 end
+
+# `missing`, or an array holding it at any depth (`[[1, missing], [2]]`).
+_holds_missing(x) = x === missing || x isa AbstractArray &&
+    (Missing <: eltype(x) ? any(ismissing, x) : !(eltype(x) <: Number) && any(_holds_missing, x))
 
 function _validate_conditioned_values(plan::StructuralPlan)
     # Definitions already have a graph value and are validated as factors;

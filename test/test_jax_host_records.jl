@@ -1,7 +1,6 @@
 using ReactiveKernels, Test, Enzyme
 
 isdefined(@__MODULE__, :rk_jax_available) || include(joinpath(@__DIR__, "jax_python.jl"))
-_rk_py_input(rows::AbstractVector{<:Tuple}) = "[" * join(map(_rk_py_input, rows), ", ") * "]"
 
 @traceable function jhrec_rows(labels, values)
     labels == collect(labels) || error("collection changed labels")

@@ -45,6 +45,28 @@ _integer_support_expr(::Val{:bernoulli}, a) = :(0:1)
 _integer_support_expr(::Val{:categorical}, a) = :(1:length($(a.arg1)))
 _integer_support_expr(::Val{:discrete_uniform}, a) = Expr(:call,
     GlobalRef(@__MODULE__, :_discrete_uniform_support), a.arg1, a.arg2)
+# Counts: the nonnegative integers. Only a `restricted` interval with a finite
+# upper bound is enumerated (`_check_enumerable_support`).
+_integer_support_expr(::Val{:poisson}, a) = :(0:typemax(Int))
+_integer_support_expr(::Val{:negative_binomial}, a) = :(0:typemax(Int))
+
+# Poisson and NegativeBinomial counts have no upper bound. Their values are
+# integer state like any other, so every query that takes integer values
+# evaluates them. Summing one out and drawing it from its exact conditional
+# both enumerate its support, which needs a finite interval.
+const _UNBOUNDED_INTEGER_FAMILIES = (:poisson, :negative_binomial)
+const _UNBOUNDED_INTEGER_NAMES = Dict(:poisson => "Poisson",
+    :negative_binomial => "NegativeBinomial")
+function _check_enumerable_support(p, operation::AbstractString)
+    p.family in _UNBOUNDED_INTEGER_FAMILIES || return nothing
+    override = p.support_override
+    override isa Tuple && override[1] === :restricted &&
+        !(override[3] isa Real && isinf(override[3])) && return nothing
+    throw(ArgumentError("$operation enumerates the values of `$(p.name)`, and a " *
+        "$(_UNBOUNDED_INTEGER_NAMES[p.family]) count has no upper bound. Pass its " *
+        "integer value beside `u` to evaluate the model; a `restricted` interval " *
+        "with a finite upper bound read from data is enumerated"))
+end
 
 @traceable function _binomial_support(n)
     n isa Real && isfinite(n) && isinteger(n) && n >= 0 ||
@@ -56,6 +78,8 @@ end
     lo isa Real && hi isa Real && !isnan(lo) && !isnan(hi) && lo <= hi ||
         throw(ArgumentError("integer restriction needs ordered real bounds"))
     lower, upper = max(first(support), lo), min(last(support), hi)
+    upper < typemax(Int) || throw(ArgumentError(
+        "an enumerated integer support needs a finite upper bound, got $hi"))
     return lower > upper ? (1:0) : (ceil(Int, lower):floor(Int, upper))
 end
 

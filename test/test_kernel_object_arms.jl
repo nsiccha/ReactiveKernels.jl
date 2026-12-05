@@ -1,5 +1,5 @@
 module KernelObjectArmTests
-using ReactiveKernels, DifferentiationInterface, Enzyme, Test
+using ReactiveKernels, DifferentiationInterface, Enzyme, MutatingFunctions, Test
 
 # An endpoint call (a sibling, a bound child or an `inv`) in a lazy branch arm
 # of a kernel-object method is evaluated only when the arm is taken
@@ -165,7 +165,8 @@ end
                 expected = -sum(abs2, data) / scale^2 - n * log(scale)
                 @test unbound(data, scale) ≈ expected
                 @test bound(scale) ≈ expected
-                ad = prepare_ad(bound, backend, scale; active = :scale)
+                ad = prepare_ad(bound, backend, scale; active = :scale,
+                                type_stability = :error)
                 value, gradient = ad_value_and_gradient(ad, scale)
                 @test value ≈ expected
                 @test gradient ≈ 2sum(abs2, data) / scale^3 - n / scale
@@ -178,6 +179,14 @@ end
                 shape = regions(code_expr(bound))
                 @test shape[:for] + shape[:while] > 0
             end
+        end
+        # The same captured endpoints also cross the cache-backed AD entry.
+        cached = prepare_nonallocating(prepare(quadratic_scores; bound = (; data)), 1.0)
+        ad = prepare_ad(cached, backend, 1.0; active = :scale, type_stability = :error)
+        for scale in (1.0, 2.0)
+            value, gradient = ad_value_and_gradient(ad, scale)
+            @test value ≈ -sum(abs2, data) / scale^2 - n * log(scale)
+            @test gradient ≈ 2sum(abs2, data) / scale^3 - n / scale
         end
         @test data == saved
     end
@@ -206,7 +215,7 @@ end
     inactive = prepare(log_scores; bound = (data = [-1.0],))
     @test inactive(0.0) == -Inf # log(-Inf) in the untaken endpoint must not run.
     @test ad_value_and_gradient(prepare_ad(inactive, backend, 0.0;
-        active = :scale), 0.0) == (-Inf, 0.0)
+        active = :scale, type_stability = :error), 0.0) == (-Inf, 0.0)
     @test_throws DomainError inactive(1.0)
 
     # A lane-dependent condition uses the other arm-recovery entry point.
@@ -224,6 +233,44 @@ end
     last(boxed)(4.0)
     @test shared_cell(1.0) == 11.0
     @test shared_cell(-1.0) == -3.0
+end
+
+@kernel captured_scalar(x::Float64, coefficient::Float64) = begin
+    y::Float64 = coefficient * x^2
+end
+@kernel captured_array(x::Float64, coefficient::Float64, data::Vector{Float64}) = begin
+    y::Float64 = coefficient * x^2 + sum(abs2, data .- x)
+end
+function captured_parent(child)
+    @kernel parent(x::Float64) = begin
+        y::Float64 = x > 0 ? child(x) : 0.0
+    end
+end
+
+@testset "prepared child execution captures cross strict AD" begin
+    backend = AutoEnzyme(; mode = Enzyme.Reverse)
+    for data in (nothing, Float64[], [0.2, 0.7], collect(1.0:19.0)),
+            coefficient in (0.3, 1.7)
+        child = data === nothing ? prepare(captured_scalar; bound = (; coefficient)) :
+            prepare(captured_array; bound = (; coefficient, data))
+        kernel = prepare(captured_parent(child); type_stability = :error)
+        ad = prepare_ad(kernel, backend, 1.2; active = :x, type_stability = :error)
+        hidden = ReactiveKernels._ad_hidden_operands(ad)
+        # Cold planning vectors never enter the numeric operand ABI. Removing
+        # them must still leave a scalar-only child's coefficient at runtime.
+        @test !any(value -> value isa AbstractVector{<:Value}, hidden)
+        @test any(value -> value === coefficient, hidden)
+        for x in (0.5, 1.2, -1.0)
+            residual = data === nothing ? 0.0 : sum(abs2, data .- x)
+            slope = data === nothing ? 0.0 : 2sum(x .- data)
+            expected = x > 0 ? coefficient * x^2 + residual : 0.0
+            derivative = x > 0 ? 2coefficient * x + slope : 0.0
+            value, gradient = ad_value_and_gradient(ad, x)
+            @test kernel(x) ≈ expected
+            @test value ≈ expected
+            @test gradient ≈ derivative
+        end
+    end
 end
 
 end

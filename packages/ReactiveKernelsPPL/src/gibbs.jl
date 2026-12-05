@@ -53,6 +53,7 @@ function prepare_gibbs(built, plan::StructuralPlan, u0::AbstractVector;
         (isempty(plan.marginalized_integers) ? "integer parameter" :
             "integer parameter that is not marginalized; sample a fully " *
             "marginalized model with NUTS on its real coordinates")))
+    foreach(p -> _check_enumerable_support(p, "prepare_gibbs"), all_ps)
     ps = [p for p in all_ps if p isa SampledParameter]
     # A declared integer array and an integer `@plate` cell (`z[i] ~
     # Categorical(w)` in a loop) are both one array of integers.

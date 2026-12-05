@@ -9,6 +9,8 @@
 #   (4) the RK graph builds and `prepare(graph; have, want=:posterior, bound=bind(data))`
 #       succeeds on the full data (bound shapes flow through the graph).
 # It also confirms registry keys == the implemented posteriordb Example-module inventory.
+error("This historical comparison is retired: it depends on an excluded inference stack. See benchmark/README.md#retired-comparison-drivers.")
+
 import Pkg
 const ENV_DIR = joinpath(@__DIR__, "all80-env")
 Pkg.activate(ENV_DIR); Pkg.instantiate()

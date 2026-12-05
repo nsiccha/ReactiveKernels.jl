@@ -3,6 +3,8 @@
 # Reproducible native primal/AD comparison for the sum-to-zero sampler hot
 # loop.
 
+error("This historical comparison is retired: it depends on an excluded inference stack. See benchmark/README.md#retired-comparison-drivers.")
+
 import Pkg
 
 const _SUM_TO_ZERO_COMPARISON_INNER = "RK_SUM_TO_ZERO_COMPARISON_INNER"

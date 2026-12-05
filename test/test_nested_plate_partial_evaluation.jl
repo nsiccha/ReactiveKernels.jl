@@ -43,6 +43,26 @@ head_count(ex, head) = ex isa ReactiveKernels._PlateProgram ? head_count(ex.ast,
     head_count(ex.args[3], head) :
     ex isa Expr ?
     (ex.head === head) + sum(arg -> head_count(arg, head), ex.args; init=0) : 0
+# The `if` that selects a plate's variant from its arguments' runtime types
+# (`isconcretetype(T) && T <: D` for each authored check).
+type_guard(c) = Meta.isexpr(c, :&&) ? all(type_guard, c.args) :
+    Meta.isexpr(c, :call, 2) && occursin("isconcretetype", string(c.args[1])) ||
+    Meta.isexpr(c, :call, 3) && c.args[1] == GlobalRef(Core, :(<:))
+# `for` loops of the program as authored. Since RK 0.1.448 (CHANGELOG 0.1.447,
+# "Native plate lowering can select a dimensional loop from runtime type
+# evidence while retaining a checked fallback") a plate whose authored checks
+# its declared argument types cannot prove lowers to `if <types prove the
+# checks> <loops without them> else <checked loop> end`; the fast arm may
+# split its loop (direct reads, then a SIMD loop). Count the checked arm,
+# and of a spanning-axis branch only the loop it copies, as `head_count` does.
+function checked_arm_loops(ex)
+    ex isa ReactiveKernels._PlateProgram && return checked_arm_loops(ex.ast)
+    ex isa Expr || return 0
+    ex.head === :if && length(ex.args) == 3 &&
+        (type_guard(ex.args[1]) || _spans_check(ex.args[1])) &&
+        return checked_arm_loops(ex.args[3])
+    Int(ex.head === :for) + sum(checked_arm_loops, ex.args; init = 0)
+end
 scalar_caches(kernel) = [r.op.value for r in kernel.plan.recipes
     if r.op isa ReactiveKernels._BoundConstant && r.op.value isa Vector{Float64}]
 # Factor hoisting retains a fixed fallback loop beside the optimized loop.
@@ -312,7 +332,7 @@ end
             @test gradient ≈ slope
         end
         @test bound_calls[] == length(flat)
-        @test head_count(code_expr(kernel), :for) == 2
+        @test checked_arm_loops(code_expr(kernel)) == 2
         if first_kernel === nothing
             first_kernel = kernel
         else

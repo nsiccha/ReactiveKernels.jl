@@ -103,10 +103,40 @@ end
 
 # A `truncated` / `restricted` bound: an infinity literal is `±Inf`; any other
 # bound stays a value expression, which the layout requires to be fixed
-# across steps.
-_scan_bound(b) = b === :Inf ? Inf : b isa Real ? Float64(b) :
-    Meta.isexpr(b, :call, 2) && b.args[2] === :Inf && _symbol_in(b.args[1], (:-, :+)) ?
-        (b.args[1] === :- ? -Inf : Inf) : b
+# across steps. `_scan_parse_dist` checks each argument of the constructor
+# as a number where the graph computes it (`_one_distribution_argument`),
+# and that check wraps every argument that is not a number when written,
+# `Inf` included. A literal it wraps is that literal, since a number passes
+# the check unchanged; the layout reads it as written.
+function _scan_bound(b)
+    b === :Inf && return Inf
+    b isa Real && return Float64(b)
+    Meta.isexpr(b, :call, 2) && b.args[2] === :Inf && _symbol_in(b.args[1], (:-, :+)) &&
+        return b.args[1] === :- ? -Inf : Inf
+    checked = _checked_distribution_argument(b)
+    checked === nothing && return b
+    literal = _scan_bound(checked)
+    return literal isa Float64 ? literal : b
+end
+
+# The argument a constructor's number check holds
+# (`_one_distribution_argument(x, refusal)`), or `nothing`.
+_checked_distribution_argument(b) = Meta.isexpr(b, :call, 3) &&
+    b.args[1] === GlobalRef(@__MODULE__, :_one_distribution_argument) ?
+    b.args[2] : nothing
+
+# A seed's or step's support as the layout reads it: each bound as written, a
+# literal or a name, without the number check `_scan_parse_dist` wraps it in.
+# The layout then folds a data bound to its number, merges adjacent seeds with
+# the same bounds into one block, and a cell scan's draws lower their prior
+# (`name[1:n] .~ restricted.(Flat.(), lo, hi)`) as a model-level declaration,
+# whose bounds are literals or names. The check stays on the density, which
+# evaluates the bound where the graph computes it and refuses one that is not
+# a number, as the authored constructor does.
+_scan_layout_bound(b) = (checked = _checked_distribution_argument(b);
+    checked === nothing ? b : _scan_layout_bound(_scan_bound(checked)))
+_scan_layout_support(s) = s isa Tuple && length(s) == 3 ?
+    (s[1], _scan_layout_bound(s[2]), _scan_layout_bound(s[3])) : s
 
 """
     parse_scan_block(block; label = :scan) -> ScanSpec

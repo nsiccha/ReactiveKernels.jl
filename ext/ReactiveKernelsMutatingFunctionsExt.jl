@@ -7,14 +7,176 @@ using ReactiveKernels: RuntimeGeneratedFunctions
 import LinearAlgebra
 import MutatingFunctions
 
-mutable struct _NestedPlateCache{K,R}
+# The storage of a plate whose cells return arrays. The cell's program keeps
+# the buffers of its intermediates in the slots of its tables, and a slot holds
+# one buffer: if every cell used the same tables, a cell whose buffers differ
+# in shape from those of the cell before it would replace them, on every call.
+# So each cell names its tables, and cells whose buffers have the same shapes
+# share them: a plate of equal cells keeps one set of buffers, whatever its
+# length. `shapes` holds what the tables were chosen by, a hash of the shapes
+# of the buffers the cell filled. The choice only selects storage. Every step
+# still checks the buffer it reuses, so an outdated choice costs an allocation
+# and never changes a value. Neither the number of cells nor a shape enters a
+# type or the emitted code.
+#
+# `W` says whether a cell's stored result can be written into. The loop fills a
+# writable one again and replaces any other, such as an `SVector` or a range.
+mutable struct _NestedPlateCache{W,K,R,T,N}
     kernel::K
     result::R
+    tables::Array{T,N}
+    shapes::Array{UInt,N}
+end
+_NestedPlateCache{W}(kernel::K, result::R, tables::Array{T,N},
+        shapes::Array{UInt,N}) where {W,K,R,T,N} =
+    _NestedPlateCache{W,K,R,T,N}(kernel, result, tables, shapes)
+_NestedPlateCache{W}(kernel, result) where {W} = _NestedPlateCache{W}(kernel, result,
+    fill(getfield(kernel, :tables), size(result)), zeros(UInt, size(result)))
+
+# `similar` returns an array that can be written into. A type it gives back
+# unchanged is one; for an `SVector` it returns an `MVector`, for a range a
+# `Vector`.
+_nested_plate_writable(::Type{R}) where {R} = Base.promote_op(similar, R) === R
+
+# A cell can return an array containing the buffers of another plate. A
+# shallow copy retains those buffers, which the next cell is free to refill.
+# Keep the ordinary outer copy's representation and own its contents too.
+function _nested_plate_copy(value)
+    result = copy(value)
+    T = eltype(result)
+    (isbitstype(T) || T <: Number) && return result
+    _nested_plate_writable(typeof(result)) ||
+        return ReactiveKernels._replicated_snapshot(result)
+    for i in eachindex(result)
+        result[i] = ReactiveKernels._replicated_snapshot(result[i])
+    end
+    result
+end
+
+# `f` over the entries of tuples, one call per entry, unrolled. Base's `map`
+# over a tuple of 32 or more entries fills a `Vector{Any}` and splats it, so
+# its result is inferred as `Tuple`: a cell kernel's slot tuple is that long
+# once its program has 32 steps, and the plate's driver then dispatched at run
+# time (snag nested-plate-gro-76366d45). The count of entries is the program's
+# structure or the cell result's type, never data.
+@generated _tuple_map(f::F, t::T) where {F,T<:Tuple} =
+    Expr(:tuple, (:(f(getfield(t, $i))) for i in 1:fieldcount(T))...)
+@generated _tuple_map(f::F, a::T, b::T) where {F,T<:Tuple} =
+    Expr(:tuple, (:(f(getfield(a, $i), getfield(b, $i))) for i in 1:fieldcount(T))...)
+
+_nested_plate_reuse(destination, value) = ReactiveKernels._replicated_snapshot(value)
+function _nested_plate_reuse(destination::A, value::A) where {A<:AbstractArray}
+    _nested_plate_writable(A) && axes(destination) == axes(value) ?
+        _nested_plate_copyto!(destination, value) : ReactiveKernels._replicated_snapshot(value)
+end
+_nested_plate_reuse(destination::T, value::T) where {T<:Tuple} =
+    _tuple_map(_nested_plate_reuse, destination, value)
+_nested_plate_reuse(destination::NamedTuple{K,V}, value::NamedTuple{K,V}) where {K,V} =
+    NamedTuple{K}(_tuple_map(_nested_plate_reuse, Tuple(destination), Tuple(value)))
+
+function _nested_plate_copyto!(destination, value)
+    T = eltype(destination)
+    (isbitstype(T) || T <: Number) && return copyto!(destination, value)
+    for i in eachindex(destination, value)
+        destination[i] = isassigned(destination, i) ?
+            _nested_plate_reuse(destination[i], value[i]) :
+            ReactiveKernels._replicated_snapshot(value[i])
+    end
+    destination
+end
+
+@inline function _nested_plate_tables(cache, combined_axes)
+    axes(cache.tables) == combined_axes && return cache.tables, cache.shapes
+    tables = fill!(_authored_plate_array_cache(cache.tables, combined_axes),
+        getfield(cache.kernel, :tables))
+    # Zero: the cell has not chosen its tables yet.
+    tables, fill!(_authored_plate_array_cache(cache.shapes, combined_axes), zero(UInt))
+end
+
+# The tables of each cell, one per shape, in a new array: the loop's own array
+# stays as it was, so a reverse pass reads it instead of keeping copies. The
+# first cell of a shape keeps its tables unless another shape has them.
+@noinline function _nested_plate_group(tables::Array{T}, shapes) where {T}
+    grouped = similar(tables)
+    known, groups = UInt[], T[]
+    for index in eachindex(tables, shapes)
+        group = _nested_plate_position(known, shapes[index])
+        if group == 0
+            own = tables[index]
+            push!(known, shapes[index])
+            push!(groups, _nested_plate_position(groups, own) == 0 ? own :
+                _nested_plate_fresh_tables(own))
+            group = length(groups)
+        end
+        grouped[index] = groups[group]
+    end
+    grouped
+end
+
+function _nested_plate_position(entries, entry)
+    for position in eachindex(entries)
+        entries[position] === entry && return position
+    end
+    0
+end
+
+# The same constants and callables over empty slots.
+_nested_plate_fresh_tables(tables) = ReactiveKernels._NonallocTables(
+    tables.constants, tables.callables, _tuple_map(_nested_plate_fresh_slot, tables.caches),
+    tables.cache_apply)
+_nested_plate_fresh_slot(::Nothing) = nothing
+function _nested_plate_fresh_slot(slot::Base.RefValue{T}) where {T}
+    Nothing <: T && return Base.RefValue{T}(nothing)
+    Base.RefValue{T}(_nested_plate_fresh_value(slot[]))
+end
+_nested_plate_fresh_value(x) = ReactiveKernels._ad_na_owned_cell_value(x)
+_nested_plate_fresh_value(cache::_NestedPlateCache{W}) where {W} = _NestedPlateCache{W}(
+    _nested_plate_kernel(cache.kernel,
+        _tuple_map(_nested_plate_fresh_slot, getfield(cache.kernel, :caches))),
+    similar(cache.result, ntuple(_ -> 0, ndims(cache.result))))
+
+# The same program over other slots.
+_nested_plate_kernel(kernel::ReactiveKernels.NonAllocatingKernel{F,K,O,C,A,IN,OUT,S},
+        slots) where {F,K,O,C,A,IN,OUT,S} =
+    ReactiveKernels.NonAllocatingKernel{S}(getfield(kernel, :f),
+        getfield(kernel, :constants), getfield(kernel, :callables), slots,
+        getfield(kernel, :cache_apply), getfield(kernel, :inputs),
+        getfield(kernel, :outputs), getfield(kernel, :plan), getfield(kernel, :ast))
+
+# Two shape combinations with one hash would share slots, which only costs
+# allocations. Unrolled: `foldl` over a cell kernel's tuple of differently typed
+# slots iterates it and infers `Any`, so the plate stored each cell's hash with
+# a call dispatched at run time (the check of the non-allocating program).
+@generated function _buffer_shapes(slots::Tuple, h::UInt)
+    folds = [:(h = _buffer_shapes(slots[$i], h)) for i in 1:fieldcount(slots)]
+    quote
+        $(folds...)
+        h
+    end
+end
+function _buffer_shapes(slot::Base.RefValue{T}, h::UInt) where {T}
+    A = Base.nonnothingtype(T)
+    value = slot[]
+    value === nothing && return hash(h)
+    isconcretetype(A) && return _buffer_shapes(value, h)
+    # The rank of an unranked slot is not known here, its length is.
+    A <: Array ? hash(length(value), h) : hash(h)
+end
+_buffer_shapes(x, h::UInt) = hash(h)
+_buffer_shapes(x::AbstractArray, h::UInt) = hash(size(x), h)
+_buffer_shapes(x::LinearAlgebra.Cholesky, h::UInt) = hash(size(x), h)
+function _buffer_shapes(cache::_NestedPlateCache, h::UInt)
+    h = hash(size(cache.result), h)
+    for shape in cache.shapes
+        h = hash(shape, h)
+    end
+    h
 end
 
 # The step returns its owned result array. A following plate can use its
 # rank and element type even when the authored plate's fallback is opaque.
-ReactiveKernels._nested_plate_result_type(::Base.RefValue{_NestedPlateCache{K,R}}) where {K,R} =
+ReactiveKernels._nested_plate_result_type(
+        ::Base.RefValue{<:_NestedPlateCache{W,K,R}}) where {W,K,R} =
     ndims(R) == 0 ? eltype(R) : R
 
 function ReactiveKernels._nested_plate_cache(op::ReactiveKernels._AuthoredPlateOp{K,A},
@@ -33,11 +195,12 @@ function ReactiveKernels._nested_plate_cache(op::ReactiveKernels._AuthoredPlateO
     R = Base.promote_op(copy, T)
     isconcretetype(R) || return nothing
     result = Array{R,N}(undef, ntuple(_ -> 0, N)...)
-    Ref(_NestedPlateCache(cell, result))
+    Ref(_NestedPlateCache{_nested_plate_writable(R)}(cell, result))
 end
 
 @generated function cache_apply!(slot::Base.RefValue{C},
-        op::ReactiveKernels._AuthoredPlateOp{K,A}, args::Vararg{Any,N}) where {C<:_NestedPlateCache,K,A,N}
+        op::ReactiveKernels._AuthoredPlateOp{K,A},
+        args::Vararg{Any,N}) where {W,C<:_NestedPlateCache{W},K,A,N}
     wrapped = gensym.([Symbol(:plate_operand_, i) for i in 1:N])
     bindings = [:($(wrapped[i]) = args[$i]) for i in 1:N]
     # Ref operands have no broadcast axes and enter the cell unchanged.
@@ -58,23 +221,40 @@ end
     cell = gensym(:cell_kernel)
     F = fieldtype(fieldtype(C, :kernel), :f)
     body = ReactiveKernels._native_body_call_expr(F, :(getfield($cell, :f)),
-        Any[:(getfield($cell, :tables)), cellargs...])
+        Any[:(tables[$index]), cellargs...])
+    choose = quote
+        shapes[$index] = _buffer_shapes(tables[$index].caches, zero(UInt))
+        regroup = true
+    end
+    # A result that cannot be written into is stored again on every call, so it
+    # does not tell whether the cell has chosen its tables.
+    store = W ? quote
+        if isassigned(result, $index) && axes(result[$index]) == axes(value)
+            _nested_plate_copyto!(result[$index], value)
+        else
+            result[$index] = _nested_plate_copy(value)
+            $choose
+        end
+    end : quote
+        result[$index] = _nested_plate_copy(value)
+        iszero(shapes[$index]) && $choose
+    end
     quote
         $(Expr(:meta, :inline))
         $(bindings...)
         cache = slot[]
         combined_axes = $combined
         result = _authored_plate_array_cache(cache.result, combined_axes)
+        tables, shapes = _nested_plate_tables(cache, combined_axes)
         $cell = cache.kernel
+        regroup = false
         for $index in CartesianIndices(combined_axes)
             value = $body
-            if isassigned(result, $index) && axes(result[$index]) == axes(value)
-                copyto!(result[$index], value)
-            else
-                result[$index] = copy(value)
-            end
+            $store
         end
         cache.result = result
+        cache.tables = regroup ? _nested_plate_group(tables, shapes) : tables
+        cache.shapes = shapes
         isempty(combined_axes) ? result[] : result
     end
 end
@@ -159,7 +339,8 @@ end
 
 @inline _keeps_buffers(cache, result) = cache === result
 @inline _keeps_buffers(cache::T, result::T) where {T<:Tuple} =
-    all(map((c, r) -> isbits(c) || c === r, cache, result))
+    all(_tuple_map(_keeps_buffer, cache, result))
+@inline _keeps_buffer(cache, result) = isbits(cache) || cache === result
 
 # The differentiated program's driver (`ReactiveKernels._ad_na_cache_driver`):
 # its slots are seeded and read-only. `apply!!` fills the slot's buffer when
@@ -175,13 +356,26 @@ ReactiveKernels._ad_na_cache_driver(::typeof(cache_apply!)) = cache_fill!
 # The differentiated program's copy of a nested plate's slot: its own cell
 # arrays and an AD copy of the cell kernel (`ReactiveKernels._ad_na_owned_kernel`),
 # never the primal kernel's, which a primal call between gradients overwrites.
-function ReactiveKernels._ad_na_owned_seed(cache::_NestedPlateCache)
+function ReactiveKernels._ad_na_owned_seed(cache::_NestedPlateCache{W}) where {W}
     primal = cache.result
     result = similar(primal)
     for index in eachindex(primal)
-        isassigned(primal, index) && (result[index] = copy(primal[index]))
+        isassigned(primal, index) &&
+            (result[index] = ReactiveKernels._replicated_snapshot(primal[index]))
     end
-    _NestedPlateCache(ReactiveKernels._ad_na_owned_kernel(cache.kernel), result)
+    kernel = ReactiveKernels._ad_na_owned_kernel(cache.kernel)
+    T = typeof(getfield(kernel, :tables))
+    # Cells that share tables share the copy.
+    copies = IdDict{Any,T}()
+    tables = Array{T,ndims(primal)}(undef, size(primal))
+    for index in eachindex(tables)
+        shared = cache.tables[index]
+        tables[index] = get!(copies, shared) do
+            getfield(ReactiveKernels._ad_na_owned_kernel(
+                _nested_plate_kernel(cache.kernel, shared.caches)), :tables)
+        end
+    end
+    _NestedPlateCache{W}(kernel, result, tables, copy(cache.shapes))
 end
 ReactiveKernels._ad_na_owned_cell_value(cache::_NestedPlateCache) =
     ReactiveKernels._ad_na_owned_seed(cache)
@@ -329,7 +523,7 @@ const _LA = ReactiveKernels.LinearAlgebra
         op::typeof(ReactiveKernels.rk_cholesky_lower), A::StridedMatrix{<:Real})
     L = parent(cache)
     size(L) == size(A) && !Base.mightalias(L, A) || return op(A)
-    ReactiveKernels._rk_cholesky_lower!(fill!(L, 0.0), A)
+    ReactiveKernels._rk_cholesky_lower!(L, A)
 end
 
 @inline function MutatingFunctions.apply!!(cache::_LA.Cholesky{T,Matrix{T}},
@@ -418,67 +612,18 @@ end
     _vcat_copy_rows!(cache, row + rows, Base.tail(args))
 end
 
-# Elementwise `+`/`-` over dense arrays. `Base.+`/`Base.-` on arrays check
-# exact shape agreement and then broadcast (`arraymath.jl`), so on matching
-# shapes `broadcast!` into the cache computes bit-identical values with no
-# temporary; anything else (shape mismatch, mixed eltypes, exotic operands)
-# falls back to the twin call, preserving its exact result and errors. Only
-# `+` has an N-ary method (`-(a, b, c)` is a `MethodError`), so only `+` gets
-# the 3-argument and slurped forms. Restricted to exact `Array` operands: a
-# structured array could shadow the generic method with non-elementwise
-# semantics, and those stay on the allocating fallback.
-@inline function _add_destination_matches(cache::Array{T,N}, args) where {T,N}
-    length(args) >= 2 || return false
-    all(a -> a isa Array{T,N}, args) || return false
-    ax = axes(args[1])
-    all(a -> axes(a) == ax, args) || return false
-    axes(cache) == ax
-end
-
-@inline function MutatingFunctions.apply!!(
-        cache::Array{T,N}, ::typeof(+), a::Array{T,N}, b::Array{T,N}) where {T,N}
-    _add_destination_matches(cache, (a, b)) || return a + b
-    Base.Broadcast.broadcast!(+, cache, a, b)
-    cache
-end
-
-@inline function MutatingFunctions.apply!!(
-        cache::Array{T,N}, ::typeof(+),
-        a::Array{T,N}, b::Array{T,N}, c::Array{T,N}) where {T,N}
-    _add_destination_matches(cache, (a, b, c)) || return a + b + c
-    Base.Broadcast.broadcast!(+, cache, a, b, c)
-    cache
-end
-
-@inline function MutatingFunctions.apply!!(
-        cache::Array{T,N}, ::typeof(+),
-        a::Array{T,N}, b::Array{T,N}, c::Array{T,N}, d::Array{T,N},
-        rest::Array{T,N}...) where {T,N}
-    args = (a, b, c, d, rest...)
-    _add_destination_matches(cache, args) || return +(args...)
-    Base.Broadcast.broadcast!(+, cache, args...)
-    cache
-end
-
 # A square dense matrix plus a `UniformScaling` (`K + sigma * I`), into a
 # matching cache (`ReactiveKernels._uniform_add_into!`).
 @inline MutatingFunctions.apply!!(cache::Matrix{T}, ::typeof(+), A::Matrix{T},
         J::LinearAlgebra.UniformScaling) where {T} =
     ReactiveKernels._uniform_add_into!(cache, A, J)
 
-@inline function MutatingFunctions.apply!!(
-        cache::Array{T,N}, ::typeof(-), a::Array{T,N}, b::Array{T,N}) where {T,N}
-    _add_destination_matches(cache, (a, b)) || return a - b
-    Base.Broadcast.broadcast!(-, cache, a, b)
-    cache
-end
-
 # The unary minus of a dense array is its elementwise negation
 # (`broadcast_preserving_zero_d(-, A)`, `abstractarraymath.jl`), so into a
 # cache of the operand's own type and shape `broadcast!` computes the same
 # values with no temporary. An operand whose negation has another element
 # type (`Bool`) never meets such a cache, and a structured array or a view
-# keeps the allocating call, as for the two-operand forms above.
+# keeps the allocating call, as MutatingFunctions' two-operand forms do.
 @inline function MutatingFunctions.apply!!(
         cache::Array{T,N}, ::typeof(-), a::Array{T,N}) where {T,N}
     isconcretetype(T) && axes(cache) == axes(a) || return -a
@@ -710,6 +855,19 @@ end
     cache
 end
 
+# The first stage of `logsumexp(A; dims)`, one pass to pairs
+# (`ReactiveKernels._LogSumExpPass`), refilled in an owned array of the same
+# shape and pair type; anything else reseeds through the twin.
+@inline function MutatingFunctions.apply!!(
+        cache::Array{Tuple{FT,FT}}, op::ReactiveKernels._LogSumExpPass,
+        A::StridedArray{T}) where {FT,T<:Number}
+    FT === float(T) || return op(A)
+    axes(cache) == Base.reduced_indices(axes(A), getfield(op, :dims)) ||
+        return op(A)
+    ReactiveKernels._logsumexp_pass!(cache, A)
+    cache
+end
+
 @inline _rk_rowreduce_inplace!(::typeof(sum), r, A) = Base.sum!(r, A)
 @inline _rk_rowreduce_inplace!(::typeof(prod), r, A) = Base.prod!(r, A)
 @inline _rk_rowreduce_inplace!(::typeof(minimum), r, A) = Base.minimum!(r, A)
@@ -812,15 +970,21 @@ function ReactiveKernels.prepare_nonallocating(p::ReactiveKernels.Plan,
                                                exemplars...;
                                                passes = (), bound = (),
                                                simplify = nothing,
-                                               bound_statistics = nothing)
+                                               bound_statistics = nothing,
+                                               type_stability = nothing,
+                                               type_stability_level = nothing)
     ReactiveKernels._with_settings(simplify, bound_statistics) do
+    ReactiveKernels._with_type_stability(type_stability, type_stability_level) do
         # As ordinary `prepare`: cell-only producers compose before the bound split.
         fused = bound === () ? p :
             ReactiveKernels._fuse_authored_plate_chains(p; cells_only = true)
         applied = ReactiveKernels._partial_apply(fused, bound)
         have_types = ReactiveKernels._nonalloc_exemplar_types(applied, exemplars)
-        ReactiveKernels._prepare_nonallocating(applied, cache_apply!; have_types,
+        kernel = ReactiveKernels._prepare_nonallocating(applied, cache_apply!; have_types,
             exact_signature = have_types !== nothing, passes)
+        ReactiveKernels._check_nonallocating(kernel, have_types)
+        kernel
+    end
     end
 end
 
@@ -828,11 +992,14 @@ function ReactiveKernels.prepare_nonallocating(g::ReactiveKernels.Graph,
                                                 exemplars...;
                                                 have = (), want = (), passes = (),
                                                 bound = (), simplify = nothing,
-                                                bound_statistics = nothing)
+                                                bound_statistics = nothing,
+                                                type_stability = nothing,
+                                                type_stability_level = nothing)
     p = ReactiveKernels.plan(g; have = have, want = want)
     ReactiveKernels.prepare_nonallocating(p, exemplars...; passes = passes,
                                           bound = bound, simplify = simplify,
-                                          bound_statistics = bound_statistics)
+                                          bound_statistics = bound_statistics,
+                                          type_stability, type_stability_level)
 end
 
 # The natural consumer call after benchmarking an ordinary prepared kernel:
@@ -841,12 +1008,20 @@ end
 # template's other bindings (`_prepare_nonallocating_rebinding`).
 function ReactiveKernels.prepare_nonallocating(k::ReactiveKernels.PreparedKernel,
                                                 exemplars...; passes = (),
-                                                simplify = nothing)
+                                                simplify = nothing,
+                                                type_stability = nothing,
+                                                type_stability_level = nothing)
     ReactiveKernels._with_settings(simplify, nothing) do
+    ReactiveKernels._with_type_stability(type_stability, type_stability_level) do
         p = k.plan
         have_types = ReactiveKernels._nonalloc_exemplar_types(p, exemplars)
-        ReactiveKernels._prepare_nonallocating_rebinding(k, p, cache_apply!; have_types,
-            exact_signature = have_types !== nothing, passes)
+        # Every binding of a bound template is checked: they share the program,
+        # and each is a preparation the settings in force apply to.
+        kernel = ReactiveKernels._prepare_nonallocating_rebinding(k, p, cache_apply!;
+            have_types, exact_signature = have_types !== nothing, passes)
+        ReactiveKernels._check_nonallocating(kernel, have_types)
+        kernel
+    end
     end
 end
 

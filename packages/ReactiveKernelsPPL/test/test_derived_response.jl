@@ -101,7 +101,8 @@ end
                 mu = b1 .+ b2 .* x
                 ly ~ Normal(0, 1)
             end,
-            "needs a scalar definition"),
+            # `~` scores one draw (principle `julian-model-syntax`).
+            "Write `ly .~ Normal.(0, 1)` for one draw per element"),
     )
     for (label, prog, msg) in cases
         if label == "scalar definition"

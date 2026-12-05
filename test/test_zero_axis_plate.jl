@@ -98,4 +98,53 @@ nodes(ex) = 1
     @test nodes(code_expr(small)) == nodes(code_expr(large))
     @test occursin("CartesianIndices", string(code_expr(k)))
 end
+
+# A plate over an array's entries at a vector of indices (RKPPL's `z[group]`)
+# composes into its consumer when the indices are declared as a vector: every
+# such gather has their one axis. Undeclared indices might be one index, whose
+# gather is a number, so that plate stays whole.
+@kernel gathered_chain(q, idx::AbstractVector{Int}, s::Float64, y) = begin
+    gathered = ReactiveKernels._readonly_gather(q, idx)
+    scaled = plate(gathered) do a
+        s * a
+    end
+    cells = plate(scaled, y) do m, b
+        m * b
+    end
+    total = sum(cells)
+    return total
+end
+@kernel gathered_chain_undeclared(q, idx, s::Float64, y) = begin
+    gathered = ReactiveKernels._readonly_gather(q, idx)
+    scaled = plate(gathered) do a
+        s * a
+    end
+    cells = plate(scaled, y) do m, b
+        m * b
+    end
+    total = sum(cells)
+    return total
+end
+
+@testset "a plate over a gather at declared vector indices composes" begin
+    materialized(k) = occursin("_plate_finish_output", string(code_expr(k)))
+    q, s = [0.5, -1.0, 2.0, 0.25], 1.5
+    cases = (([1, 3, 3, 2], [1.0, 2.0, -1.0, 0.5]), (Int[], Float64[]), ([4], 2.0))
+    declared, undeclared = prepare(gathered_chain), prepare(gathered_chain_undeclared)
+    @test !materialized(declared)
+    @test materialized(undeclared)
+    for (idx, y) in cases
+        expected = sum((s .* q[idx]) .* y; init = 0.0)
+        @test declared(q, idx, s, y) == expected
+        @test undeclared(q, idx, s, y) == expected
+    end
+    # Bound indices carry their runs (`_readonly_gather_runs`).
+    for (idx, y) in cases
+        bound = prepare(gathered_chain; bound = (; idx))
+        @test !materialized(bound)
+        @test bound(q, s, y) == sum((s .* q[idx]) .* y; init = 0.0)
+    end
+    # One index gathers a number: Julia's broadcast then returns the cell.
+    @test undeclared(q, 2, s, 3.0) == s * q[2] * 3.0
+end
 end

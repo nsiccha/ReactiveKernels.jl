@@ -13,6 +13,8 @@
 # Self-contained: builds a pinned temporary environment and re-execs the body.
 # Optional AS_OUTPUT=<path.toml> writes a machine-readable receipt.
 
+error("This historical comparison is retired: it depends on an excluded inference stack. See benchmark/README.md#retired-comparison-drivers.")
+
 import Pkg
 
 const _INNER = "RK_FAIR_POSTERIORDB_MORE_INNER"

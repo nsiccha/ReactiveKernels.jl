@@ -36,6 +36,7 @@ include("core.jl")
 include("planner.jl")
 include("construction_iteration.jl")
 include("simplify_setting.jl")
+include("plate_effects.jl")
 include("codegen.jl")
 include("plate_folds.jl")
 include("native_scheduling.jl")
@@ -93,6 +94,7 @@ include("display.jl")
 include("beta_continued_fraction.jl")
 include("logrising.jl")
 include("gamma_incomplete.jl")
+include("bessel_modified.jl")
 include("expm_rule.jl")
 include("stable_rewrites.jl")
 include("symmetric_eigen_rules.jl")
@@ -107,6 +109,7 @@ include("native_ode.jl")
 include("streaming.jl")
 include("streaming_helpers.jl")
 include("jax.jl")
+include("jax_empty_axes.jl")
 include("jax_shared_scalars.jl")
 include("jax_chain_scan.jl")
 include("jax_optional.jl")
@@ -172,7 +175,7 @@ export explain, code_expr, inputs, outputs, valtype
 export compose, extract, PreparationCache, prepare!, canon_id
 export KernelSpec, KernelObjectSpec, @kernel, @node, @traceable, kernel_graph, kernel_revision, port
 export jax_source, JAXSource, JAXFunction, JAXEmissionError, TraceableSource, register_source_provider!
-export cpp_source, CppEmissionError
+export cpp_source, cpp_header, CppEmissionError
 export DAGVisualization, visualize, dot_source, save_visualization
 export recipe_kind, recipe_inventory
 # Reactive layer

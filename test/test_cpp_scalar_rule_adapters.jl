@@ -1,0 +1,160 @@
+module CppScalarRuleAdapterTests
+using ReactiveKernels, Test
+
+@kernel scalar_graph(x::Real, s::Real) = begin
+    y::Real = s * x * x
+    dx::Real = 2 * s * x
+    ds::Real = x * x
+end
+const scalar_rule = scalar_derivative_rule(scalar_graph; primal=:y,
+    partials=(x=:dx, s=:ds), name=:scalar_square)
+
+@kernel mixed_graph(x::Float64, n::Int64) = begin
+    y::Float64 = x * n
+    dx::Float64 = Float64(n)
+    dn::Float64 = x
+end
+const mixed_rule = scalar_derivative_rule(mixed_graph; primal=:y,
+    partials=(x=:dx, n=:dn), name=:mixed_integer_scale)
+@kernel mixed_model(x::Float64, n::Int64) = begin
+    y = mixed_rule(x, n)
+end
+
+@kernel scalar_model(q::Vector{Float64}, s::Float64) = begin
+    y = begin
+        v = 0.0
+        for i in 1:length(q)
+            v += scalar_rule(q[i], s)
+        end
+        v
+    end
+end
+@kernel scalar_model32(q::Vector{Float32}, s::Float32) = begin
+    y = begin
+        v = 0.0f0
+        for i in 1:length(q)
+            v += scalar_rule(q[i], s)
+        end
+        v
+    end
+end
+
+# One partial: the tape is that partial by value, in the input's precision.
+@kernel cube_graph(x::Real) = begin
+    y::Real = x * x * x
+    dx::Real = 3 * x * x
+end
+const cube_rule = scalar_derivative_rule(cube_graph; primal=:y,
+    partials=(x=:dx,), name=:scalar_cube)
+@kernel cube_model32(q::Vector{Float32}) = begin
+    y = begin
+        v = 0.0f0
+        for i in 1:length(q)
+            v += cube_rule(q[i])
+        end
+        v
+    end
+end
+
+@testset "C++ scalar rule graph adapters" begin
+    plugin = get(ENV, "RK_CPP_ENZYME_PLUGIN", "")
+    clang = Sys.which(get(ENV, "RK_CPP_ENZYME_CLANG", "clang++-21"))
+    opt = Sys.which(get(ENV, "RK_CPP_ENZYME_OPT", "opt-21"))
+    for runtime in (:exceptions, :portable)
+        source = cpp_source(scalar_model; want=:y, name=:scalar64, runtime)
+        source32 = cpp_source(scalar_model32; want=:y, name=:scalar32, runtime)
+        mixed = cpp_source(mixed_model; want=:y, name=:mixed, runtime)
+        cube32 = cpp_source(cube_model32; want=:y, name=:cube32, runtime)
+        @test occursin("__enzyme_register_gradient_", source)
+        @test occursin("_rule_scalar_square_augment", source)
+        @test occursin("_rule_scalar_square_reverse", source)
+        @test !occursin("__RK_CPP_ERROR_RETURN__", source)
+        # The tape (src/cpp_rules.jl, "Lifetimes"): two partials are a struct
+        # by value, in the inputs' precision; one partial, the integer input's
+        # being dropped, is the value.
+        @test occursin("struct rk_scalar64_rule_scalar_square_tape { double r0; double r1; };", source)
+        @test occursin("static rk_scalar64_rule_scalar_square_tape rk_scalar64_rule_scalar_square_augment(", source)
+        @test occursin("struct rk_scalar32_rule_scalar_square_tape { float r0; float r1; };", source32)
+        @test !occursin("tape_buffer", source) && !occursin("tape_buffer", source32)
+        @test occursin("static double rk_mixed_rule_mixed_integer_scale_augment(", mixed)
+        @test !occursin("tape_buffer", mixed)
+        @test occursin("static float rk_cube32_rule_scalar_cube_augment(", cube32)
+        @test source == cpp_source(scalar_model; want=:y, name=:scalar64, runtime)
+        if isempty(plugin) || clang === nothing || opt === nothing
+            @test_skip "static Enzyme needs RK_CPP_ENZYME_PLUGIN and LLVM 21 tools"
+            continue
+        end
+        call64 = runtime === :portable ?
+            "double v=0; if (scalar64(q,n,s,&v)) return 1e300; return v;" : "return scalar64(q,n,s);"
+        call32 = runtime === :portable ?
+            "float v=0; if (scalar32(q,n,(float)s,&v)) return 1e30; return v;" : "return scalar32(q,n,(float)s);"
+        callmixed = runtime === :portable ?
+            "double v=0; if (mixed(x,n,&v)) return 1e300; return v;" : "return mixed(x,n);"
+        callcube = runtime === :portable ?
+            "float v=0; if (cube32(q,n,&v)) return 1e30; return v;" : "return cube32(q,n);"
+        driver = """
+        #include <cstdio>
+        extern "C" { extern int enzyme_dup, enzyme_const;
+          double __enzyme_autodiff(void*, ...); }
+        static double f(const double* q, int64_t n, double s) { $call64 }
+        static double g(const float* q, int64_t n, double s) { $call32 }
+        static double h(double x, int64_t n) { $callmixed }
+        static double c(const float* q, int64_t n) { $callcube }
+        int main() {
+          double q[5]={1,-2,0.5,3,-4}; float p[5]={1,-2,0.5,3,-4};
+          for(int64_t n : {0,1,5}) {
+            double dq[5]={}; float dp[5]={};
+            double ds=__enzyme_autodiff((void*)f,enzyme_dup,q,dq,enzyme_const,n,1.3);
+            double dt=__enzyme_autodiff((void*)g,enzyme_dup,p,dp,enzyme_const,n,1.3);
+            std::printf("%lld %.17g %.17g",(long long)n,f(q,n,1.3),ds);
+            for(int i=0;i<5;++i) std::printf(" %.17g",dq[i]);
+            std::printf(" %.9g %.9g",(double)g(p,n,1.3f),(double)dt);
+            for(int i=0;i<5;++i) std::printf(" %.9g",(double)dp[i]);
+            std::puts("");
+          }
+          double dq[5]={};
+          __enzyme_autodiff((void*)f,enzyme_dup,q,dq,enzyme_const,(int64_t)5,enzyme_const,1.3);
+          for(int i=0;i<5;++i) std::printf("%.17g ",dq[i]);
+          std::puts("");
+          double dx=__enzyme_autodiff((void*)h,1.25,enzyme_const,(int64_t)7);
+          std::printf("%.17g %.17g\\n",h(1.25,7),dx);
+          float dc[5]={};
+          __enzyme_autodiff((void*)c,enzyme_dup,p,dc,enzyme_const,(int64_t)5);
+          std::printf("%.9g",c(p,5));
+          for(int i=0;i<5;++i) std::printf(" %.9g",(double)dc[i]);
+          std::puts("");
+        }
+        """
+        mktempdir() do dir
+            write(joinpath(dir,"driver.cpp"), source * source32 * mixed * cube32 * driver)
+            run(`$clang -std=c++17 -O2 -S -emit-llvm $(joinpath(dir,"driver.cpp")) -o $(joinpath(dir,"p.ll"))`)
+            ok = success(pipeline(`$opt -load-pass-plugin=$plugin -passes=preserve-nvvm,enzyme -S $(joinpath(dir,"p.ll")) -o $(joinpath(dir,"e.ll"))`;
+                stderr=joinpath(dir,"enzyme.log")))
+            if !ok
+                retained = mktempdir(; prefix="cpp-scalar-rule-failure-", cleanup=false)
+                cp(dir, joinpath(retained,"reproducer"))
+                error("static Enzyme failed; retained at $retained\n" * read(joinpath(dir,"enzyme.log"),String))
+            end
+            ir=read(joinpath(dir,"e.ll"),String)
+            @test occursin(r"call [^\n]*scalar_square_augment",ir)
+            @test occursin(r"call [^\n]*scalar_square_reverse",ir)
+            run(`$opt -passes=default\<O2\> $(joinpath(dir,"e.ll")) -o $(joinpath(dir,"o.bc"))`)
+            run(`$clang $(joinpath(dir,"o.bc")) -o $(joinpath(dir,"a.out"))`)
+            lines=readlines(`$(joinpath(dir,"a.out"))`)
+            @test length(lines)==6
+            q=[1.0,-2.0,0.5,3.0,-4.0]
+            for (line,n) in zip(lines[1:3],(0,1,5))
+                v=parse.(Float64,split(line))
+                expected=[1.3*sum(abs2,q[1:n]),sum(abs2,q[1:n]),
+                    [i<=n ? 2*1.3*q[i] : 0.0 for i in 1:5]...]
+                @test v[1]==n
+                @test v[2:8] ≈ expected
+                @test v[9:15] ≈ expected rtol=2e-6
+            end
+            @test parse.(Float64,split(lines[4])) ≈ 2*1.3 .* q
+            @test parse.(Float64,split(lines[5])) == [8.75,7.0]
+            @test parse.(Float64,split(lines[6])) ≈ [sum(q .^ 3); 3 .* q .^ 2] rtol=2e-6
+        end
+    end
+end
+end

@@ -15,8 +15,11 @@ using ReactiveKernels, DifferentiationInterface, Enzyme, Test
 end
 
 # A location plate feeding a density plate, the shape RKPPL emits for an
-# `@plate for` loop with a cell local and an observation.
-@kernel _cell_chain(x, y, s::Float64) = begin
+# `@plate for` loop with a cell local and an observation. `x` is declared a
+# vector: an undeclared `x` might be a scalar, and a plate over scalars returns
+# its cell value itself, so `loc` would not be composed into a `dens` cell
+# (RK 0.1.442, `_compose_authored_plates`).
+@kernel _cell_chain(x::AbstractVector{Float64}, y, s::Float64) = begin
     loc = plate(x) do xi
         exp(xi * s)
     end
@@ -566,7 +569,9 @@ end
 const _CELL_GUARD_CALLS = Ref(0)
 _cell_guard_value(x, scale) = (_CELL_GUARD_CALLS[] += 1; x * scale)
 
-@kernel _cell_guarded_chain(x, present, y, scale::Float64) = begin
+# `x` is declared a vector so that `loc` is composed into the queried cell
+# (see `_cell_chain`).
+@kernel _cell_guarded_chain(x::AbstractVector{Float64}, present, y, scale::Float64) = begin
     loc = plate(x, present) do xi, keep
         keep ? _cell_guard_value(xi, scale) : 0.0
     end
@@ -1746,6 +1751,228 @@ end
     @test occursin("its type is not known to be a number", sprint(showerror, err))
 end
 
+# A non-centred group effect `B = Z * C` read by two columns, one of them only
+# behind a value with no row form (snag `partition-locali-a856f493`: BRM's
+# correlated subject effect read by CL and V, CL behind an undotted `-CL`).
+# `rb` asks for `B` at rows, so `B` and `Z` are pushed; `ra` is computed whole
+# behind `walk`, so the fixpoint drops `B`, then `Z`. Both are cascades of
+# `walk`, not roots of their own: their shapes are known.
+@kernel _cell_dropped_cascade(u::AbstractVector{Float64}, C::AbstractMatrix{Float64},
+                              g::AbstractVector{Int}, w::AbstractVector{Float64}) = begin
+    zflat::AbstractVector{Float64} = view(u, 1:8)
+    Z::AbstractMatrix{Float64} = reshape(zflat, 4, 2)
+    B = Z * C
+    ra = B[:, 1]
+    rb = B[:, 2]
+    a = exp.(ra[g])
+    walk::Vector{Float64} = _cell_opaque_walk(a)
+    eta = walk .+ rb[g]
+    dens = plate(eta, w) do ei, wi
+        -(wi - ei)^2 / 2
+    end
+    total = sum(dens)
+    return total
+end
+# The same with the root given a row form (a dotted negation): every value
+# above runs at the cell's rows.
+@kernel _cell_dropped_rows(u::AbstractVector{Float64}, C::AbstractMatrix{Float64},
+                           g::AbstractVector{Int}, w::AbstractVector{Float64}) = begin
+    zflat::AbstractVector{Float64} = view(u, 1:8)
+    Z::AbstractMatrix{Float64} = reshape(zflat, 4, 2)
+    B = Z * C
+    ra = B[:, 1]
+    rb = B[:, 2]
+    a = exp.(ra[g])
+    eta = .-a .+ rb[g]
+    dens = plate(eta, w) do ei, wi
+        -(wi - ei)^2 / 2
+    end
+    total = sum(dens)
+    return total
+end
+
+# The same `B` read whole by a number that the row computation reads: every
+# cell reads all of `s`, so it needs `B` whole (todo `1adg55r`).
+@kernel _cell_dropped_scalar(u::AbstractVector{Float64}, C::AbstractMatrix{Float64},
+                             g::AbstractVector{Int}, w::AbstractVector{Float64}) = begin
+    zflat::AbstractVector{Float64} = view(u, 1:8)
+    Z::AbstractMatrix{Float64} = reshape(zflat, 4, 2)
+    B = Z * C
+    rb = B[:, 2]
+    s::Float64 = sum(B)
+    eta = rb[g] .+ s
+    dens = plate(eta, w) do ei, wi
+        -(wi - ei)^2 / 2
+    end
+    total = sum(dens)
+    return total
+end
+
+@testset "plate_cell: locality — a value dropped behind a whole reader is that reader's cascade" begin
+    have = (:u, :C, :g, :w, :i)
+    u = [0.1 * ((k * 7) % 5 - 1.5) + 0.02 * k for k in 1:8]
+    C = [1.0 0.0; 0.4 0.8]
+    g = [1, 3, 2, 4, 1, 3]
+    w = [0.2, -0.1, 0.4, 0.3, -0.2, 0.1]
+    err = try
+        prepare(plate_cell(_cell_dropped_cascade, :dens; index = :i, locality = :error);
+                have, want = :dens_cell)
+        nothing
+    catch e
+        e
+    end
+    @test err isa PartitionLocalityError
+    # Only the root is refused: before, `B` and `Z` were named as roots too,
+    # "the value's full shape is not known at rows".
+    @test [v.value for v in err.violations] == [:walk]
+    @test !occursin("full shape is not known", sprint(showerror, err))
+    k = prepare(plate_cell(_cell_dropped_cascade, :dens; index = :i, locality = :ignore);
+                have, want = :dens_cell)
+    report = partition_locality(k)
+    entry(name) = only(e for e in report if e.value === name)
+    @test entry(:walk).status === :whole && entry(:walk).reason === :no_form
+    @test entry(:B).status === :whole && entry(:B).reason === :cascade && entry(:B).reader === :ra
+    @test entry(:Z).status === :whole && entry(:Z).reason === :cascade && entry(:Z).reader === :B
+    @test entry(:ra).status === :whole && entry(:ra).reason === :cascade
+    full = prepare(_cell_dropped_cascade; have = (:u, :C, :g, :w), want = :dens)(u, C, g, w)
+    @test [k(u, C, g, w, i) for i in eachindex(w)] ≈ full
+
+    # Control: with a row form for the root, `B` and `Z` run at rows.
+    rows = prepare(plate_cell(_cell_dropped_rows, :dens; index = :i, locality = :error);
+                   have, want = :dens_cell)
+    report = partition_locality(rows)
+    @test all(e.status !== :whole for e in report)
+    @test only(e for e in report if e.value === :B).status === :rows
+    @test only(e for e in report if e.value === :Z).status === :rows
+    full = prepare(_cell_dropped_rows; have = (:u, :C, :g, :w), want = :dens)(u, C, g, w)
+    @test [rows(u, C, g, w, i) for i in eachindex(w)] ≈ full
+end
+
+# Without its declaration, `s` may be an array computed whole: refused as such.
+@kernel _cell_dropped_untyped(u::AbstractVector{Float64}, C::AbstractMatrix{Float64},
+                              g::AbstractVector{Int}, w::AbstractVector{Float64}) = begin
+    zflat::AbstractVector{Float64} = view(u, 1:8)
+    Z::AbstractMatrix{Float64} = reshape(zflat, 4, 2)
+    B = Z * C
+    rb = B[:, 2]
+    s = sum(B)
+    eta = rb[g] .+ s
+    dens = plate(eta, w) do ei, wi
+        -(wi - ei)^2 / 2
+    end
+    total = sum(dens)
+    return total
+end
+
+# A number that reads a value only at positions does not need it whole. `a`
+# has no row form (`cumsum`) and `ra = a[g]` asks for it at rows, so with a
+# literal (`a[1]`, also inside `exp(a[1])`) or a scalar-index (`a[k]`) read `a`
+# stays a violation; `sum(a)` needs all of it.
+@kernel _cell_number_literal(u::AbstractVector{Float64}, g::AbstractVector{Int},
+                             w::AbstractVector{Float64}) = begin
+    zflat::AbstractVector{Float64} = view(u, 1:4)
+    a::AbstractVector{Float64} = cumsum(zflat)
+    ra = a[g]
+    s::Float64 = a[1]
+    eta = ra .+ s
+    dens = plate(eta, w) do ei, wi
+        -(wi - ei)^2 / 2
+    end
+    return sum(dens)
+end
+@kernel _cell_number_inline(u::AbstractVector{Float64}, g::AbstractVector{Int},
+                            w::AbstractVector{Float64}) = begin
+    zflat::AbstractVector{Float64} = view(u, 1:4)
+    a::AbstractVector{Float64} = cumsum(zflat)
+    ra = a[g]
+    s::Float64 = exp(a[1])
+    eta = ra .+ s
+    dens = plate(eta, w) do ei, wi
+        -(wi - ei)^2 / 2
+    end
+    return sum(dens)
+end
+@kernel _cell_number_index(u::AbstractVector{Float64}, k::Int, g::AbstractVector{Int},
+                           w::AbstractVector{Float64}) = begin
+    zflat::AbstractVector{Float64} = view(u, 1:4)
+    a::AbstractVector{Float64} = cumsum(zflat)
+    ra = a[g]
+    s::Float64 = a[k]
+    eta = ra .+ s
+    dens = plate(eta, w) do ei, wi
+        -(wi - ei)^2 / 2
+    end
+    return sum(dens)
+end
+@kernel _cell_number_sum(u::AbstractVector{Float64}, g::AbstractVector{Int},
+                         w::AbstractVector{Float64}) = begin
+    zflat::AbstractVector{Float64} = view(u, 1:4)
+    a::AbstractVector{Float64} = cumsum(zflat)
+    ra = a[g]
+    s::Float64 = sum(a)
+    eta = ra .+ s
+    dens = plate(eta, w) do ei, wi
+        -(wi - ei)^2 / 2
+    end
+    return sum(dens)
+end
+
+@testset "plate_cell: locality — a value a number reads whole is shared, though a reader at rows reads the number" begin
+    have = (:u, :C, :g, :w, :i)
+    u = [0.1 * ((k * 7) % 5 - 1.5) + 0.02 * k for k in 1:8]
+    C = [1.0 0.0; 0.4 0.8]
+    g = [1, 3, 2, 4, 1, 3]
+    w = [0.2, -0.1, 0.4, 0.3, -0.2, 0.1]
+    # `B` is pushed for `rb` and dropped for `s = sum(B)`, a number that
+    # `eta = rb[g] .+ s` reads at every row. The evaluation needs `B` whole
+    # (as for `sum(x)` of an input): `:shared`, not a violation. Before, `B`
+    # was refused, "the value's full shape is not known at rows".
+    scalar = prepare(plate_cell(_cell_dropped_scalar, :dens; index = :i, locality = :error);
+                     have, want = :dens_cell)
+    report = partition_locality(scalar)
+    entry(name) = only(e for e in report if e.value === name)
+    @test all(e.status !== :whole for e in report)
+    @test entry(:s).status === :scalar
+    @test entry(:B).status === :shared && entry(:B).reason === :needed_whole
+    @test entry(:Z).status === :shared && entry(:Z).reason === :needed_whole
+    @test entry(:rb).status === :rows && entry(:eta).status === :rows
+    full = prepare(_cell_dropped_scalar; have = (:u, :C, :g, :w), want = :dens)(u, C, g, w)
+    @test [scalar(u, C, g, w, i) for i in eachindex(w)] ≈ full
+
+    # Control: the same `s` undeclared is refused, as `s` itself, `:untyped`.
+    err = try
+        prepare(plate_cell(_cell_dropped_untyped, :dens; index = :i, locality = :error);
+                have, want = :dens_cell)
+        nothing
+    catch e
+        e
+    end
+    @test err isa PartitionLocalityError
+    @test [(v.value, v.reason) for v in err.violations] == [(:s, :untyped)]
+
+    # A number reading `a` only at positions leaves `a`, which has no row
+    # form, a violation: with one, `a` at rows would serve the read.
+    refused(spec, have) = try
+        prepare(plate_cell(spec, :dens; index = :i, locality = :error); have, want = :dens_cell)
+        nothing
+    catch e
+        e
+    end
+    for (spec, have) in ((_cell_number_literal, (:u, :g, :w, :i)),
+                         (_cell_number_inline, (:u, :g, :w, :i)),
+                         (_cell_number_index, (:u, :k, :g, :w, :i)))
+        err = refused(spec, have)
+        @test err isa PartitionLocalityError
+        @test [(v.value, v.reason) for v in err.violations] == [(:a, :no_form)]
+    end
+    # `sum(a)` needs all of `a`: shared.
+    reduced = prepare(plate_cell(_cell_number_sum, :dens; index = :i, locality = :error);
+                      have = (:u, :g, :w, :i), want = :dens_cell)
+    @test only(e for e in partition_locality(reduced) if e.value === :a).status === :shared
+    full = prepare(_cell_number_sum; have = (:u, :g, :w), want = :dens)(u, g, w)
+    @test [reduced(u, g, w, i) for i in eachindex(w)] ≈ full
+end
+
 # The grouped field BRM emits for `hsgp(x; by = g)`: `vec(sum(PHI .* rows;
 # dims = 2))` over the whole rows `scaled_z[g, :]` of `scaled_z = z .*
 # transpose(weights)` (snag `run-brm-s-full-g-2dc0667a`). Three producers run
@@ -1904,6 +2131,85 @@ end
     end
     @test err isa ArgumentError
     @test occursin("axis 3 has length 2", sprint(showerror, err))
+end
+
+# A product reads its right operand whole, whether the operand is named or an
+# inline expression: `z * transpose(tau .* L)` keeps a column of the product at
+# the cell's rows, as `Lt = transpose(tau .* L); z * Lt` does. Before, the
+# inline operand left the product's shape unknown at rows (`:unshaped`), so
+# `locality = :error` refused the cell (todo `1i376yb`, from snag
+# `partition-locali-a856f493`). The product's left factor `z` is read at the
+# cell's group row only.
+@kernel _cell_inline_operand(z::Matrix{Float64}, tau::Vector{Float64},
+                             L::Matrix{Float64}, g::Vector{Int},
+                             y::Vector{Float64}) = begin
+    b = z * transpose(tau .* L)
+    first_column = b[:, 1]
+    eta = first_column[g]
+    dens = plate(eta, y) do ei, yi
+        -(yi - ei)^2 / 2
+    end
+    total = sum(dens)
+    return total
+end
+@kernel _cell_named_operand(z::Matrix{Float64}, tau::Vector{Float64},
+                            L::Matrix{Float64}, g::Vector{Int},
+                            y::Vector{Float64}) = begin
+    Lt = transpose(tau .* L)
+    b = z * Lt
+    first_column = b[:, 1]
+    eta = first_column[g]
+    dens = plate(eta, y) do ei, yi
+        -(yi - ei)^2 / 2
+    end
+    total = sum(dens)
+    return total
+end
+function _cell_operand_data(n; G = 4)
+    z = [0.1 * ((r * 7 + c * 3) % 5 - 2) + 0.05 * c for r in 1:G, c in 1:2]
+    tau = [0.7, 1.3]
+    L = [1.0 0.0; 0.6 0.8]
+    g = [mod1(3i, G) for i in 1:n]
+    y = [cos(i / 3) for i in 1:n]
+    (z, tau, L, g, y)
+end
+
+@testset "plate_cell: a product's inline right operand is read whole and keeps the product at rows" begin
+    have = (:z, :tau, :L, :g, :y)
+    args = _cell_operand_data(12)
+    z, tau, L, g, y = args
+    backend = AutoEnzyme(; mode = Enzyme.Reverse)
+    for kernel in (_cell_inline_operand, _cell_named_operand)
+        full = prepare(kernel; have, want = :dens)
+        dens = full(args...)
+        @test dens ≈ [-(y[i] - (z * transpose(tau .* L))[g[i], 1])^2 / 2 for i in eachindex(y)]
+        k = prepare(plate_cell(kernel, :dens; index = :i, locality = :error);
+                    have = (have..., :i), want = :dens_cell)
+        @test all(k(args..., i) ≈ dens[i] for i in eachindex(dens))
+        report = partition_locality(k)
+        entry(name) = only(e for e in report if e.value === name)
+        @test entry(:b).status === :rows && entry(:first_column).status === :rows
+        @test all(e.status !== :whole for e in report)
+        # The cell's cost does not grow with the groups of `z`.
+        allocated(G) = (a = _cell_operand_data(12; G); k(a..., 3); @allocated k(a..., 3))
+        @test allocated(4) == allocated(4_000)
+        # Native Reverse on `z` and `tau`: exact, and only the cell's group's row
+        # of `z` is read.
+        for i in (1, 6, 12)
+            ad = prepare_ad(k, backend, args..., i; active = (:z, :tau))
+            value, (dz, dtau) = ad_value_and_gradient(ad, args..., i)
+            @test value ≈ dens[i]
+            for c in CartesianIndices(z)
+                e = zeros(size(z)); e[c] = 1.0
+                @test dz[c] ≈ _cell_central(h -> full(z .+ h .* e, tau, L, g, y)[i], 0.0) atol = 1e-6
+            end
+            for c in eachindex(tau)
+                e = zeros(2); e[c] = 1.0
+                @test dtau[c] ≈ _cell_central(h -> full(z, tau .+ h .* e, L, g, y)[i], 0.0) atol = 1e-6
+            end
+            @test findall(r -> any(!iszero, dz[r, :]), axes(z, 1)) == [g[i]]
+        end
+    end
 end
 
 # A number among a `vcat`'s operands is that number, whichever number it is: an

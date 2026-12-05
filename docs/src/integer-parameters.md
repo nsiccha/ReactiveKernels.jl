@@ -1,9 +1,9 @@
-# Finite integer parameters
+# Integer parameters
 
-`Binomial`, `Bernoulli`, `Categorical` and `DiscreteUniform` declarations have
-integer state. Their named values travel beside the real vector `u`; they
-occupy no real coordinates and have no transformation Jacobian.
-Binomial trials, DiscreteUniform endpoints and restriction bounds read data.
+`Binomial`, `Bernoulli`, `Categorical`, `DiscreteUniform`, `Poisson` and
+`NegativeBinomial` declarations have integer state. Their named values travel
+beside the real vector `u`, with no real coordinates and no Jacobian.
+Binomial trials, DiscreteUniform endpoints and restriction bounds read data;
 Categorical probabilities may read a sampled simplex.
 
 ```@example integer
@@ -23,23 +23,66 @@ count_density = prepare_query(count_built, count_plan, :sampler)
    parameters = constrain(count_built.layout, u, discrete))
 ```
 
-`unconstrain` returns the continuous coordinates. Keep the integer values
-separately. Pass them after `u` when calling a prepared query, a predictive
-query or `predictive_laws`. For `prepare_sampler` and `prepare_query_ad`,
-supply `discrete` as a preparation keyword; derivatives are with respect to
-the real vector. `restore_draws(layout, U; discrete)` accepts either one
-named integer state for every draw or a vector of states, one per column
-of `U`, and preserves integer element types in the returned draws.
-`constrain` copies integer arrays, so a saved draw is independent of later
-changes to the supplied integer state.
+`unconstrain` returns the continuous coordinates. Pass the integer values
+after `u` to a prepared query, a predictive query or `predictive_laws`, and as
+the `discrete` keyword to `prepare_sampler` and `prepare_query_ad`, whose
+derivatives are with respect to `u`. `restore_draws(layout, U; discrete)`
+takes one integer state for every draw or one per column of `U`, and keeps
+integer element types. `constrain` copies integer arrays, so a saved draw is
+independent of later changes to the supplied state.
 
 Cell, partition, compact derivative, density-factor, slice, window and SMC
-preparations also take `discrete`. They retain a copy of that state for the
-prepared conditional query. Prepare again to change it: integer indices can
-change the row selections and coordinate footprints those queries cache.
-Nested submodels use nested names in the state, as in constrained draws.
-Normalized `truncated` integer laws are not implemented yet; `restricted`
-keeps the base mass on its declared integer interval.
+preparations also take `discrete` and keep a copy of it. Prepare again to
+change it: integer indices can change the rows and coordinates those queries
+cache. Nested submodels use nested names in the state. Normalized `truncated`
+integer laws are not implemented yet; `restricted` keeps the base mass on its
+integer interval.
+
+## Counts of unbounded support
+
+A `Poisson` or `NegativeBinomial` count is integer state like the finite
+laws. It can be the trials of an observation, as in an abundance model at one
+site:
+
+```@example integer
+abundance = @rkppl begin
+    lam ~ Gamma(2, 2)
+    p ~ Beta(2, 2)
+    N ~ Poisson(lam)
+    detected ~ Binomial(N, p)
+end
+abundance_plan = abundance() | (; detected = 4)
+abundance_built = build_kernel(abundance_plan)
+abundance_u = unconstrain(abundance_built.layout, (; lam = 6.0, p = 0.55, N = 8))
+abundance_density = prepare_query(abundance_built, abundance_plan, :sampler)
+(; N8 = abundance_density(abundance_u, (; N = 8)),
+   N3 = abundance_density(abundance_u, (; N = 3)))
+```
+
+The trials of an observed array read it too: one count shared by repeated
+visits, or one per row from a declared array or `@plate` cell.
+
+```@example integer
+visits = @rkppl begin
+    lam ~ Gamma(2, 2)
+    p ~ Beta(2, 2)
+    N ~ Poisson(lam)
+    detections .~ Binomial.(N, p)
+end
+visits_plan = visits() | (; detections = [3, 5, 4])
+visits_density = prepare_query(build_kernel(visits_plan), visits_plan, :sampler)
+(; N8 = visits_density(abundance_u, (; N = 8)),
+   N4 = visits_density(abundance_u, (; N = 4)))
+```
+
+A count below a detection gives `-Inf`. Trials reading a real-valued
+parameter are refused; `Multinomial` trials stay data.
+
+`marginalize` and `prepare_gibbs` enumerate an integer's values, which a count
+does not bound, so both refuse a count by name. `restricted(Poisson(lam), 0, K)`
+with data `K` is a finite support both enumerate.
+
+## Exact marginalization
 
 `marginalize(model, :k)` sums out a finite integer declaration exactly.
 The factor catalogue does not yet represent joint prior events after this
@@ -68,13 +111,12 @@ marginal log likelihood. An integer array is summed out element by element,
 as the mixture below shows.
 
 For supported observation laws, `prepare_predictive` on the marginalized
-model draws one joint integer state and then every response conditional on
-that state. `predictive_laws` returns each entry's marginal mixture law;
-sampling those laws separately would lose the shared-state dependence.
-Use `predictive_draws`, `predictive_draws!` or the prepared query for a joint
-draw. Like latent recovery, these queries condition on the supplied observed
-data. They require those responses even if the original, conditional model's
-predictive laws could be evaluated on an unobserved design.
+model draws one joint integer state, then every response conditional on it.
+`predictive_laws` returns each entry's marginal mixture law; sampling those
+separately would lose the shared state, so use `predictive_draws`,
+`predictive_draws!` or the prepared query for a joint draw. Like latent
+recovery, these queries condition on the observed data and require those
+responses, even where the conditional model could predict an unobserved design.
 
 If the model also has mixture or hidden Markov observation latents, the
 integer latent query retains their conditional posterior columns under
@@ -88,6 +130,8 @@ An authored value or `:observations` argument that reads an eliminated integer
 has no single value at the remaining `u`. Query it on the conditional model
 with explicit integer state. Independent named values remain available;
 joint predictive and discrete-latent queries recover their conditional laws.
+
+## Gibbs sampling
 
 For explicit scalar integer parameters, `prepare_gibbs` derives one finite
 conditional per declaration and one continuous conditional over all real
@@ -107,16 +151,16 @@ draws.parameters.k
 ```
 
 `initialize_gibbs` adapts the NUTS kernel during `warmup` sweeps (1000 by
-default). Each warm-up sweep draws the integers exactly and then moves the
-real coordinates with WarmupHMC's continuously adapting kernel, which follows
-the continuous conditional as the integers change. The chain then continues
-from the last warm-up state with that kernel fixed, so every saved sweep is an
-ordinary Markov chain transition. `state.warmup` reports the warm-up sweeps,
-their divergences and gradient evaluations. To supply the kernel instead,
-pass `stepsize` and optionally `metric`, a scale `L` with covariance `L*L'`;
-then no warm-up runs. `discard` only omits sweeps. `gibbs_step!(state)`
-advances one sweep and returns its divergence flag. Save multiple chains and check R-hat, bulk and tail ESS, and divergences
-before interpreting posterior summaries.
+default). Each draws the integers exactly, then moves the real coordinates
+with WarmupHMC's continuously adapting kernel, which follows the continuous
+conditional as the integers change. The chain then continues with that kernel
+fixed, so every saved sweep is an ordinary Markov chain transition.
+`state.warmup` reports the warm-up sweeps, their divergences and gradient
+evaluations. Passing `stepsize`, and optionally `metric` (a scale `L` with
+covariance `L*L'`), skips warm-up. `discard` only omits sweeps.
+`gibbs_step!(state)` advances one sweep and returns its divergence flag. Check
+R-hat, bulk and tail ESS and divergences over several chains before
+interpreting posterior summaries.
 
 Each conditional omits whole emitted density terms that do not read its
 block. For the RAG model, the integer conditional omits `p`'s prior, while
@@ -125,26 +169,21 @@ log densities differ from the full joint by block-constant terms. The driver
 checks that the initial state has finite full joint density.
 
 The default visits scalar integers separately in declaration order. For
-strongly coupled or deterministically linked integers, use a joint block,
-for example `blocks = ((:k, :z),)`. Every free integer must appear exactly
-once. A nested name is written `Symbol("child.k")`; the state still uses
-nested named tuples. A joint block enumerates the Cartesian product, so
-its cost grows with the product of support sizes. Single-site updates can
-be unable to move between valid states when integers are deterministically
-linked; joint updates can move them together.
+strongly coupled or deterministically linked integers, use a joint block such
+as `blocks = ((:k, :z),)`, naming every free integer exactly once (a nested one
+as `Symbol("child.k")`). A joint block enumerates the Cartesian product, so its
+cost grows with the product of support sizes, but it can move linked integers
+that single-site updates cannot.
 
-The chain owns its position, integer values and RNG streams. Integer values
-are stored as `Int`, including when the starting value has a narrower type.
-Saved positions and constrained draws remain unchanged by later steps.
-Prepare a separate problem for each concurrent chain. Purely discrete
-models use the same driver without an AD backend, metric or step size.
+The chain owns its position, integer values (stored as `Int`) and RNG
+streams; later steps leave saved positions and draws unchanged. Prepare a
+separate problem for each concurrent chain. Purely discrete models use the
+same driver without an AD backend, metric or step size.
 
-Some integers can be summed out while the others are updated: on
-`marginalize(model, :a)`, `prepare_gibbs` updates every remaining integer from
-its collapsed conditional, which sums over `a`, and the continuous step
+On `marginalize(model, :a)`, `prepare_gibbs` updates every remaining integer
+from its collapsed conditional, which sums over `a`, and the continuous step
 targets the density with `a` summed out. A model whose integers are all
-marginalized has nothing left to update; sample its real coordinates with
-NUTS instead.
+marginalized has nothing to update; sample its real coordinates with NUTS.
 
 ```@example integer
 collapsed = @rkppl begin
@@ -162,6 +201,8 @@ exact = [pdf(Binomial(4, 0.45), j) *
 exp.(vec(weights) .- maximum(weights)) ./ sum(exp.(vec(weights) .- maximum(weights))) ≈
     exact ./ sum(exact)
 ```
+
+## Integer arrays and mixtures
 
 An integer parameter indexes an array as Julia does, so a mixture assigns one
 component per observation:
@@ -194,10 +235,10 @@ Each declared integer array is a block of its own, after the scalar blocks.
 Here every density term that reads `z` sums cells that read only their own
 element, so the elements are conditionally independent: one evaluation of
 those cells per support value gives every element's log weight, and all
-elements are drawn together. A term that couples elements, such as one reading
-`sum(z)`, makes the driver draw the elements one after another, each from its
-exact conditional. Julia checks integer indices when the program runs, so an
-index outside the indexed array raises a `BoundsError`.
+elements are drawn together. A term that couples elements, such as `sum(z)`,
+makes the driver draw them one after another, each from its exact conditional.
+Julia checks integer indices at run time: an index outside the array raises a
+`BoundsError`.
 
 Each element may have its own support when a bound is read per element:
 `Binomial.(n, p)` with a vector of trials `n`, `DiscreteUniform.(lo, hi)`
@@ -256,13 +297,13 @@ known component centers read `y .~ Normal.(centers[z], s)`, and a scalar
 integer reads one entry (`centers[k]`).
 
 The assignments can instead be summed out, `marginalize(model, :z)`, when
-every density term that reads `z` sums cells that read only their own
-element, as in both spellings above. The density then holds each
-observation's log-sum-exp over the components, at a cost linear in the
-observations and the components, and equals the components written out as
-`MixtureModel.(…)` in value and gradient. Each element's posterior is under
-`parameters.elements`. A term that couples elements, such as one reading
-`sum(z)`, is refused: summing it out would enumerate every joint assignment.
+every term that reads `z` sums cells that read only their own element, as in
+both spellings above. The density then holds each observation's log-sum-exp
+over the components, at a cost linear in observations and components, and
+equals the components written out as `MixtureModel.(…)` in value and
+gradient. Each element's posterior is under `parameters.elements`. A coupling
+term such as `sum(z)` is refused: summing it out would enumerate every joint
+assignment.
 For each response entry, `predictive_laws` returns the mixture weighted by
 that element's posterior. A joint `predictive_draws` call draws the element's
 component once and uses it for every response that reads the element. In JAX,
@@ -281,8 +322,10 @@ law = MixtureModel(Normal.([-2.0, 2.0], 1.0), [0.5, 0.5])
    draw = discrete_latent_draws(assignments, summed_u, Xoshiro(1)).parameters.z)
 ```
 
-JAX execution is verified for all four families, including ordinary
-gradients, changed data sizes, integer-dependent observation trials, and
+## JAX
+
+JAX execution is verified for all six families, with ordinary gradients and
+changed data sizes, and for integer-dependent observation trials and
 Categorical matrices with empty axes. Pass named integer dictionaries beside
 `u`. Marginalized models execute in JAX too, one integer or several summed
 jointly: their density, ordinary gradients, recovered integer probabilities

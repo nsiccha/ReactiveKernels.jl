@@ -176,16 +176,24 @@ function _law_statement(r::LikelihoodSpec, stmts::Vector{Expr})
     return Expr(:(=), _law_name(r.label), plate_call)
 end
 
+# A dotted `@plate` cell draws one array per index only when its response
+# holds arrays: the bound value, or, for a response the binding leaves
+# absent, the value the built program types it as (`_absent_typed_as`).
+# A cell whose location is one number per index draws one value per index.
+_array_cell_response(plan::StructuralPlan, r::LikelihoodSpec) =
+    _cell_broadcast_response(plan, r) && _holds_arrays(get(plan.columns, r.response, nothing))
+
 # The predictive entry of a response: its law plate's cells as columns
 # (`_ppl_law_columns`), and the response entries a ranged observation's cells
 # belong to.
 function _law_entry(r::LikelihoodSpec, plan::StructuralPlan, rs::Vector{Expr})
     name = _law_name(r.label)
     any(st -> _assigned_name(st) === name, rs) || return nothing
-    columns = GlobalRef(@__MODULE__, :_ppl_law_columns)
+    columns = GlobalRef(@__MODULE__, _cell_broadcast_response(plan, r) &&
+        !_array_cell_response(plan, r) ? :_ppl_law_value_cells : :_ppl_law_columns)
     response = QuoteNode(r.response)
     indices = Symbol(:_ppl_range_indices_, r.label)
-    if r.range isa Expr && !_cell_broadcast_response(plan, r) &&
+    if r.range isa Expr && !_array_cell_response(plan, r) &&
             any(st -> _assigned_name(st) === indices, rs)
         return :((; $columns($name, $response)..., indices = $indices))
     end
@@ -216,6 +224,17 @@ function _ppl_law_columns(groups::AbstractVector{<:AbstractArray{<:NamedTuple,N}
     cells = isempty(groups) ? eltype(eltype(groups))[] : reduce(vcat, vec.(groups))
     return (; _ppl_law_columns(cells, response)..., sizes)
 end
+# The laws of a dotted cell the binding observes as one value per index:
+# one law per index, flattened, unless the cell broadcasts its law over
+# arrays the binding could not see (an opaque location).
+function _ppl_law_value_cells(groups::AbstractVector{<:AbstractArray{T}},
+        response::Symbol) where {T<:NamedTuple}
+    all(g -> length(g) == 1, groups) || _ppl_law_array_cells(response,
+        isempty(groups) ? () : Base.tail(fieldnames(eltype(first(groups)))))
+    return _ppl_law_columns(map(only, groups), response)
+end
+_ppl_law_value_cells(cells, response::Symbol) = _ppl_law_columns(cells, response)
+
 # An empty response, or one whose law plate yields no typed cells.
 function _ppl_law_columns(cells::Union{Tuple{},AbstractArray}, response::Symbol)
     isempty(cells) || all(isempty, cells) || throw(ContractValidationError(
@@ -368,7 +387,7 @@ function predictive_targets(built, plan::StructuralPlan)
     names = Symbol[_observation_name(plan, r.response) for r in plan.responses]
     targets = map(plan.responses) do r
         column = plan.columns[r.response]
-        if _cell_broadcast_response(program, r)
+        if _array_cell_response(program, r)
             dims = column isa _Absent ? nothing :
                 Tuple{Vararg{Int}}[size(c) for c in column]
             T = column isa _Absent ? _valueless_response_eltype(r) : eltype(eltype(column))

@@ -44,8 +44,13 @@ _rk_py(::Missing) = "None"
 _rk_py(x) = repr(string(x))
 _rk_py(x::AbstractArray) = ndims(x) == 1 ? "[" * join(map(_rk_py, x), ", ") * "]" :
     "[" * join((_rk_py(selectdim(x, 1, i)) for i in axes(x, 1)), ", ") * "]"
+# A `Float32` crosses as float32, as a caller of a module whose authored
+# formals declare `Float32` passes it: the module checks the declared dtype
+# (RK 0.1.443), as Julia refuses a `Float64` there.
+_rk_py_input(x::Float32) = "np.float32(" * _rk_py(x) * ")"
 _rk_py_input(x::AbstractArray{<:Number}) = "np.asarray(" * _rk_py(x) * ", dtype=" *
-    (eltype(x) <: Bool ? "bool" : eltype(x) <: Integer ? "np.int64" : "np.float64") * ")" *
+    (eltype(x) <: Bool ? "bool" : eltype(x) <: Integer ? "np.int64" :
+     eltype(x) === Float32 ? "np.float32" : "np.float64") * ")" *
     # An empty array of rank two or more (no ragged rows, padded to width 1)
     # prints as `[]`; it keeps its shape.
     (isempty(x) && ndims(x) > 1 ? ".reshape(" * _rk_py(collect(size(x))) * ")" : "")
@@ -57,6 +62,7 @@ _rk_py_input(x::AbstractVector{<:AbstractVector{<:Number}}) =
 _rk_py_input(x::NamedTuple) =
     "{" * join((repr(String(k)) * ": " * _rk_py_input(v) for (k, v) in pairs(x)), ", ") * "}"
 _rk_py_input(x::Tuple) = "(" * join(map(_rk_py_input, x), ", ") * (length(x) == 1 ? ",)" : ")")
+_rk_py_input(rows::AbstractVector{<:Tuple}) = "[" * join(map(_rk_py_input, rows), ", ") * "]"
 _rk_py_input(x) = _rk_py(x)
 
 # The args file of a call through `prepare_data`: `ARGS`, and `NAMES`, the

@@ -146,6 +146,30 @@ end
     end
 end
 
+@kernel jax_mapped_row_reduction(m::Float64, b::Vector{Vector{Float64}}) = begin
+    lp = plate(b, Ref(m)) do r, ms
+        -0.5 * sum(abs2, r .- ms) - length(r)
+    end
+    total = sum(lp)
+    return total
+end
+
+# A reduction of an elementwise map of a row reads the lazy row the map makes
+# in a `:chains` cell (todo 1t6balu: `jnp.where` received an `_RKChainRow`).
+@testset "A masked reduction reads a mapped chain row" begin
+    have = (:m, :b)
+    src = jax_source(jax_mapped_row_reduction; have, want = :total, data = (:b,), plate_layout = :chains)
+    ref = prepare(jax_mapped_row_reduction; have, want = :total)
+    if rk_jax_available()
+        for b in ([[1.0, 2.0, 3.0], [4.0]], [[1.0, 2.0, 3.0], Float64[], [4.0]])
+            r = rk_jax_evaluate(src, "kernel", (0.3, b); prepare = true, grad = true)
+            @test r.value ≈ ref(0.3, b)
+            # d/dm of -0.5 * sum((r .- m).^2) is the sum of the residuals.
+            @test r.grad ≈ sum(sum(x .- 0.3; init = 0.0) for x in b)
+        end
+    end
+end
+
 @kernel function jax_subject_reads(a::Float64, events::Vector{Vector{Int}},
                                    visits::Vector{Vector{Int}})
     subjects = plate(events, visits, Ref(a)) do row, reads, scale
@@ -391,6 +415,39 @@ end
         bad_shape = (0.5, zeros(3, 1), args[2:end]...)
         @test_throws DimensionMismatch native(bad_shape...)
         @test_throws "two weight rows required" rk_jax_evaluate(src, "kernel", bad_shape; prepare = :arguments)
+    else
+        @test_skip "RK_JAX_PYTHON not set"
+    end
+end
+
+@testset "Subject broadcasts use row lengths rather than storage capacities" begin
+    have = (:gain, :weights, :samples, :indices, :visits, :kinds)
+    native = prepare(jax_subject_weighted_history; have, want = :total)
+    emit(data) = jax_source(jax_subject_weighted_history; have, want = :total,
+                            data, plate_layout = :chains)
+    src = emit(Base.tail(have))
+    if rk_jax_available()
+        w = reshape([2.0, 1.0], 2, 1)
+        # Each subject has a singleton operand, although the two stored
+        # maximum widths do not broadcast. Grow both widths and subject count
+        # without specializing the emitted program to these data lengths.
+        for (n, m, copies) in ((2, 3, 1), (7, 11, 3))
+            samples = repeat([[1.0], [2.0]], copies)
+            indices = repeat([[1], [1]], copies)
+            for (visits, kinds) in (([ones(Int, n), [1]], [[1], ones(Int, m)]),
+                                     ([[1], ones(Int, m)], [ones(Int, n), [1]]),
+                                     ([Int[], ones(Int, n)], [[1], [1]]),
+                                     ([Int[], Int[]], [[1], [1]]))
+                visits, kinds = repeat(visits, copies), repeat(kinds, copies)
+                data = (; weights = w, samples, indices, visits, kinds)
+                @test string(emit(data)) == string(src)
+                r = rk_jax_evaluate(src, "kernel", (0.5, values(data)...);
+                                    prepare = :arguments, grad = true)
+                @test r.value == native(0.5, values(data)...)
+                # The entire authored model is linear in gain.
+                @test r.grad == native(1.0, values(data)...)
+            end
+        end
     else
         @test_skip "RK_JAX_PYTHON not set"
     end

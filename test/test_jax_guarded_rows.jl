@@ -37,6 +37,10 @@ end
     @test native([Float64[] for _ in 1:4], ones(4), [[Int[] for _ in 1:4], [Int[]]]) == 0
     @test_throws BoundsError native(table, weights, [[[1], [2], [3]]])
     @test_throws BoundsError native([Float64[] for _ in 1:4], ones(4), [[Int[], [1]]])
+    for column in (0, -1, 4, 5)
+        @test_throws BoundsError native(table, weights, [[[column], [1]]])
+    end
+    @test_throws BoundsError native([[1.0], table[2]], weights, [[[2], [1]]])
     if rk_jax_available()
         mktempdir() do dir
             paths = [joinpath(dir, "direct.py"), joinpath(dir, "bound.py")]

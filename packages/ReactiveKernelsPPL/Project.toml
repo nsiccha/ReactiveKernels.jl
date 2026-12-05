@@ -1,7 +1,7 @@
 name = "ReactiveKernelsPPL"
 uuid = "e266ea2a-6817-46cd-8bec-6238f0035f44"
 authors = ["Nikolas Siccha <nikolassiccha@gmail.com>"]
-version = "0.1.298"
+version = "0.1.347"
 
 [deps]
 Compat = "34da2185-b29b-5c13-b0c7-acf172513d20"
@@ -45,7 +45,7 @@ ReactiveKernelsPPLSamplerConstructionExt = ["WarmupHMC", "Enzyme"]
 ReactiveKernelsPPLWrenExt = ["WrenCore", "WrenDists"]
 
 [sources]
-MutatingFunctions = {url = "https://github.com/nsiccha/MutatingFunctions.jl.git", rev = "02eb981b9770e767f47a7fda287fcbfb9531d587"}
+MutatingFunctions = {url = "https://github.com/nsiccha/MutatingFunctions.jl.git", rev = "0a288a655832b7cd8fe45907cd5af6c8ba92c743"}
 
 [compat]
 CategoricalArrays = "0.10, 1"
@@ -55,14 +55,10 @@ DifferentiationInterface = "0.7"
 Distributions = "0.25"
 Enzyme = "0.13"
 ExpressionExplorer = "1"
-LinearAlgebra = "1"
-LogExpFunctions = "0.3, 1.0.2"
+LogExpFunctions = "0.3.6, 1.0.2"
 LogDensityProblems = "2"
-MutatingFunctions = "0.1"
-Random = "1"
+MutatingFunctions = "0.1.6"
 SequentialMonteCarlo = "0.7"
-Serialization = "1"
-SparseArrays = "1"
 Treebars = "0.1.5"
 WarmupHMC = "0.2.21, 0.3"
 WrenCore = "0.1.1, 0.2"
@@ -86,12 +82,14 @@ PrecompileTools = "1.2"
 # `loggamma` in the multivariate t slices' density (0.1.447).
 # A cell or partition query holds a row that is itself an array as one cell,
 # as a selected array-cell argument read at one row is (0.1.453).
-ReactiveKernels = "0.1.462"
-ReactiveKernelsDistributionKernels = "0.1.22"
+# A partition whose body has nothing to plan has the plan `nothing` (0.1.477).
+# Repeated computed data names can bind one canonical graph value.
+# Plate row definitions use the runtime row assembly operation (0.1.487).
+ReactiveKernels = "0.1.541"
+ReactiveKernelsDistributionKernels = "0.1.24"
 SpecialFunctions = "2"
 StaticArrays = "1"
 StatsFuns = "1, 2"
-Statistics = "1"
 julia = "1.10"
 
 [extras]

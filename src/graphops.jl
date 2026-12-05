@@ -1,5 +1,22 @@
 # Graph composition and preparation caching (gist §13, §17).
 
+# Composition joins equivalence classes, not directed alias dictionaries:
+# two valid fragments can choose opposite representatives of the same class.
+# Compress paths iteratively while joining so those choices cannot create a
+# cycle or make a long chain consume the call stack.
+function _compose_alias_root!(aliases::Dict{ValueId,ValueId}, id::ValueId)
+    root = id
+    while haskey(aliases, root)
+        root = aliases[root]
+    end
+    while id != root
+        parent = aliases[id]
+        aliases[id] = root
+        id = parent
+    end
+    root
+end
+
 """
     compose(graphs...) -> Graph
 
@@ -15,8 +32,15 @@ function compose(gs::Graph...)
         for value in values(g.values)
             _register!(out, value)
         end
-        merge!(out.aliases, g.aliases)
+        for (source, target) in g.aliases
+            source_root = _compose_alias_root!(out.aliases, source)
+            target_root = _compose_alias_root!(out.aliases, target)
+            source_root == target_root || (out.aliases[source_root] = target_root)
+        end
         append!(out.checks, g.checks)
+    end
+    for id in keys(out.aliases)
+        _compose_alias_root!(out.aliases, id)
     end
     for g in gs
         for r in g.recipes
@@ -91,6 +115,23 @@ Base.@nospecializeinfer function _sig(g::Graph, @nospecialize(vs))
     ids
 end
 _pass_key(pass) = Base.issingletontype(typeof(pass)) ? typeof(pass) : objectid(pass)
+
+function _have_sig(g::Graph, have, ports = have)
+    groups = _have_alias_groups(g, have)
+    requested = Set(v.id for group in values(groups) for v in group)
+    ids = ValueId[]
+    for v in _value_iter(ports)
+        cid = canon_id(g, v.id)
+        group = get(groups, cid, nothing)
+        id = if group === nothing || length(group) == 1
+            cid
+        else
+            v.id in requested ? v.id : first(group).id
+        end
+        push!(ids, id)
+    end
+    ids
+end
 
 """
     prepare!(cache, g; have, want, passes=(), bound=(), type_stability=nothing, type_stability_level=nothing) -> PreparedKernel
@@ -181,7 +222,7 @@ Base.@nospecializeinfer _unbound_key(g::Graph, graph_key, have_sig::Vector{Value
 function _prepare_unbound!(cache::PreparationCache, g::Graph, @nospecialize(haves),
                            @nospecialize(wants), @nospecialize(passes), graph_key;
                            on_error = nothing)
-    key = _unbound_key(g, graph_key, _sig(g, haves), _sig(g, wants), passes, on_error)
+    key = _unbound_key(g, graph_key, _have_sig(g, haves), _sig(g, wants), passes, on_error)
     @lock cache.lock begin
         kernel = get(cache.kernels, key, nothing)
         if kernel === nothing
@@ -193,27 +234,118 @@ function _prepare_unbound!(cache::PreparationCache, g::Graph, @nospecialize(have
     end
 end
 
+# WeakKeyDict's key finalizers retain the table itself. A table whose values
+# refer back to this graph would therefore root the graph for the binding's
+# lifetime. One cleanup token per binding instead holds weak references to
+# its payload slots. Registering a callback per graph would itself accumulate
+# finalizers on a long-lived binding, even after those graphs were collected.
+mutable struct _GraphBindingCaches
+    entries::Dict{UInt,Vector{Tuple{WeakRef,Base.RefValue{Any}}}}
+    cleanup_at::Int
+    identity::UInt
+end
+function _GraphBindingCaches()
+    table = _GraphBindingCaches(Dict{UInt,Vector{Tuple{WeakRef,Base.RefValue{Any}}}}(), 16, 0)
+    table.identity = objectid(table)
+    table
+end
+
+mutable struct _GraphBindingOwner
+    entries::Vector{WeakRef}
+    identity::UInt
+    cleanup_at::Int
+end
+
+function _release_graph_bindings!(owner::_GraphBindingOwner)
+    # Finalizers must not acquire locks or mutate the graph's dictionary.
+    for value_ref in owner.entries
+        value = value_ref.value
+        value === nothing || (value[] = nothing)
+    end
+    nothing
+end
+
+function _initialize_graph_binding_owner!(owner::_GraphBindingOwner)
+    empty!(owner.entries)
+    owner.identity = objectid(owner)
+    owner.cleanup_at = 16
+    finalizer(_release_graph_bindings!, owner)
+    owner
+end
+
+_GraphBindingOwner() =
+    _initialize_graph_binding_owner!(_GraphBindingOwner(WeakRef[], 0, 0))
+
 # The bound preparations plain `prepare(g; bound)` reuses, and the unbound
 # kernel a positional `KernelSpec` call runs. The graph holds them,
 # so they live exactly as long as it does, and a mutation (a new version)
-# starts afresh rather than keeping entries no lookup can reach. Their keys
+# starts afresh rather than keeping entries no lookup can reach. Program keys
 # leave out the graph's identity, which is implicit, and name each (singleton)
-# pass by its type: neither `objectid` survives serialization, and a graph
-# bound while a package image is produced keeps these entries in the image.
+# pass by its type, preserving those entries across package images.
 struct _GraphPreparations
     version::Int
     cache::PreparationCache
+    # Binding-owned values are separate from the value-independent program
+    # cache. The graph owns them; a dead binding must not keep its values here.
+    bindings::_GraphBindingCaches
 end
 
 const _GRAPH_PREPARATIONS_LOCK = ReentrantLock()
 
+function _graph_preparations_entry(g::Graph)
+    memo = g.preparations
+    memo isa _GraphPreparations && memo.version == g.version && return memo
+    g.preparations = _GraphPreparations(g.version, PreparationCache(), _GraphBindingCaches())
+end
+
 function _graph_preparations(g::Graph)
     lock(_GRAPH_PREPARATIONS_LOCK) do
-        memo = g.preparations
-        memo isa _GraphPreparations && memo.version == g.version && return memo.cache
-        cache = PreparationCache()
-        g.preparations = _GraphPreparations(g.version, cache)
-        cache
+        _graph_preparations_entry(g).cache
+    end
+end
+
+# The owner must not be referenced by the stored value. Graph references in
+# that value are safe: the graph/cache cycle has no external root once the
+# graph's consumer is discarded.
+function _graph_binding_cache(make, g::Graph, owner::_GraphBindingOwner)
+    lock(_GRAPH_PREPARATIONS_LOCK) do
+        owner.identity == objectid(owner) || _initialize_graph_binding_owner!(owner)
+        table = _graph_preparations_entry(g).bindings
+        # Identity keys and finalizers do not survive copying or serialization.
+        # Retake only these binding caches; the graph's program cache is intact.
+        if table.identity != objectid(table)
+            empty!(table.entries)
+            table.cleanup_at = 16
+            table.identity = objectid(table)
+        end
+        entries = get!(Vector{Tuple{WeakRef,Base.RefValue{Any}}}, table.entries, objectid(owner))
+        for (ref, value) in entries
+            ref.value === owner && return value[]
+        end
+        # A graph can also outlive many bindings. Amortize its weak-key sweep
+        # over registrations, not over every finalizer or cache hit.
+        if length(table.entries) >= table.cleanup_at
+            for (id, bucket) in table.entries
+                filter!(entry -> first(entry).value !== nothing, bucket)
+                isempty(bucket) && delete!(table.entries, id)
+            end
+            table.cleanup_at = max(16, 2length(table.entries))
+            entries = get!(Vector{Tuple{WeakRef,Base.RefValue{Any}}}, table.entries, objectid(owner))
+        else
+            # Recycled identities must not accumulate dead entries in a bucket.
+            filter!(entry -> first(entry).value !== nothing, entries)
+        end
+        value = Ref{Any}(make())
+        # Sweep only after enough registrations to pay for the traversal.
+        # Scanning on every miss would be quadratic for retained catalogues;
+        # doubling the live length gives amortized constant cleanup work.
+        if length(owner.entries) >= owner.cleanup_at
+            filter!(entry -> entry.value !== nothing, owner.entries)
+            owner.cleanup_at = max(16, 2length(owner.entries))
+        end
+        push!(owner.entries, WeakRef(value))
+        push!(entries, (WeakRef(owner), value))
+        value[]
     end
 end
 
@@ -274,18 +406,24 @@ function _prepare_bound!(cache::PreparationCache, g::Graph, @nospecialize(have),
     isempty(ports) && return prepare!(cache, g; have = have, want = want,
                                      passes = passes, on_error = on_error)
     _check_authored_bound(g, ports, data, _bound_declarations!(cache, g, graph_key))
+    ports, data = _partial_unique_bound(g, ports, data; have)
     # A binding checked under one set of type-stability settings never serves
     # another: its rebindings are not checked again. A partition's plan kernel
     # (`partition_plan_kernel`, lowered in plan mode) is another program of
     # the same graph and binding.
-    # With exemplars, lowering also runs eligible plates as matrix products
-    # unless `RK_BATCHED_PLATES=0` (`_plate_batching_enabled`).
-    key = (:bound, graph_key, g.version, _sig(g, have), _sig(g, want),
-           _sig(g, ports), Tuple(_pass_key(p) for p in passes), on_error,
+    # With exemplars, lowering also uses the read-only slice and plate
+    # batching settings. A program prepared under one setting must not
+    # serve a caller that requested the other.
+    key = (:bound, graph_key, g.version, _have_sig(g, have), _sig(g, want),
+           _have_sig(g, have, ports), Tuple(_pass_key(p) for p in passes), on_error,
            _type_stability(), _type_stability_level(), _plan_mode(), _simplify(), _branch_arms(),
            _bound_statistics(), _plate_reverse_enabled(), _bound_exemplar_key(exemplars),
-           exemplars !== nothing && _plate_batching_enabled())
+           exemplars !== nothing && _plate_batching_enabled(),
+           exemplars !== nothing && _readonly_slices_enabled())
     # Isolate both exemplar inference and bound row partitions per preparation.
+    # The bound pre-pass reads the exemplars' types as the uncached
+    # preparation's does (`_cell_group_numbers`); without exemplars it reads
+    # none, not an enclosing preparation's.
     _with_partial_exemplars(exemplars) do
         _with_row_groups() do
             _prepare_bound_entry!(cache, g, have, want, passes, ports, data, key, on_error,

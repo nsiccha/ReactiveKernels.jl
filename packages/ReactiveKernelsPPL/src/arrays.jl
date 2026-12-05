@@ -241,10 +241,10 @@ function _validate_array_parameters(plan::StructuralPlan)
             _validate_array_dim(p, d)
         end
         if stack
-            p.dims[1] isa Int && p.dims[1] >= 2 && p.dims[1] == p.dims[2] &&
+            p.dims[1] == p.dims[2] &&
                 _is_levels_dim(p.dims[3]) || _fail(p.label,
                 "per-level LKJCholesky factors $(p.name) have axes " *
-                "[K, K, levels(g)] with a literal K ≥ 2, got " *
+                "[K, K, levels(g)], got " *
                 "$(repr(p.dims))")
             _validate_lkj_args(p)
             eta = p.args.arg1
@@ -509,7 +509,11 @@ function _validate_array_slices(plan::StructuralPlan, p::ArrayParameter;
                 "$(p.name) cannot index its own ICAR edge list")
             continue
         end
-        if _is_slice_iterator(a)
+        if _is_slice_elements(a)
+            a = a.args[2]
+            _collect_array_value_refs!(Symbol[], a, plan, p.label, isbound(plan))
+            continue
+        elseif _is_slice_iterator(a)
             role === :vector && _slice_kind(p) !== :vector || _fail(p.label,
                 "array $(p.name): argument $k is shared by every slice, " *
                 "got the per-slice $(repr(a))")
@@ -592,6 +596,16 @@ function _validate_array_slices_data(plan::StructuralPlan, p::ArrayParameter,
     _slice_stem(p) === :icar && return _validate_icar_edges(plan, p, K)
     for (k, a) in pairs(p.args)
         role = roles[k]
+        if _is_slice_elements(a)
+            # The constructor broadcasts over these elements; their vector
+            # or matrix shapes are checked by the per-slice density.
+            sz = _slice_arg_size(plan, a.args[2])
+            sz === nothing || isempty(sz) ||
+                (first(sz) in (1, G) && all(==(1), Base.tail(sz))) ||
+                _fail(p.label, "array $(p.name) has $G slices, but its " *
+                    "broadcast argument $(repr(a.args[2])) has size $sz")
+            continue
+        end
         if role === :count
             a == K || _fail(p.label, "array $(p.name) has $(_slice_noun(p)) " *
                 "of length $K, but `Ordered` declares length $a")
@@ -1024,6 +1038,21 @@ function _value_metadata(plan::StructuralPlan, ex, seen::Set{Symbol},
         end
     end
     meta(a) = _value_metadata(plan, a, seen; data_axes, symbolic_data, throw_conflicts)
+    # A row declaration keeps the plate's authored label axis. Its assembly
+    # receives the declared width explicitly; no cell is run to discover it.
+    # These are model declaration axes, just like `_level_plate_axis` above.
+    if Meta.isexpr(ex, :call, 4) && ex.args[1] == GlobalRef(ReactiveKernels, :_stack_rows)
+        rows = _declared_dims(meta(ex.args[2]))
+        rows === nothing && return _OS.ValueInfo()
+        width = ex.args[3]
+        if Meta.isexpr(width, :call, 2) && width.args[1] == GlobalRef(Base, :length)
+            axis = width.args[2]
+            if Meta.isexpr(axis, :call, 3) && axis.args[1] === :(:) && axis.args[2] == 1
+                width = axis.args[3]
+            end
+        end
+        return _sampled_metadata(Any[first(rows), width])
+    end
     anchor = _matrix_intercept_anchor(ex)
     if anchor !== nothing
         a = _declared_dims(meta(anchor))
@@ -1100,6 +1129,12 @@ function _ref_metadata(plan::StructuralPlan, ex::Expr, meta, throw_conflicts::Bo
     _array_index_kind(plan, ex) === :gather || return _OS.ValueInfo()
     k = _gather_index_axis(plan, ex)
     rows = _OS.value_axes(meta(idx[k]))
+    # A data-only definition gathers by one label or position per entry
+    # (`sg = s[indexin(levels(g), g)]` in `tau[sg, 1]`): the gathered axis is
+    # the definition's own axis, as in Julia, even where the structure does
+    # not know its extent, which only the bound data decide.
+    rows === nothing && idx[k] isa Symbol && _is_data_only_assignment(plan, idx[k]) &&
+        (rows = (_OS.SymbolicAxis(:(axes($(idx[k]), 1))),))
     rows === nothing && return _OS.ValueInfo()
     length(idx) == 1 || _OS.value_rank(base) === length(idx) ||
         return _OS.ValueInfo()
@@ -1532,6 +1567,94 @@ function _validate_positional_gather(plan::StructuralPlan, name::Symbol,
     return nothing
 end
 
+# A latent prior's gathered argument (`scale[index[j]]` in a `@plate` cell)
+# is lowered as a retained plate over the loop's cells, each reading
+# `scale[vec(index)[i]]`. The index every selected cell reads must be a
+# position of `scale` (Julia's bounds), checked at binding as the whole-column
+# gather `scale[index]` is; entries no cell selects are never read.
+function _validate_cell_gathers(plan::StructuralPlan)
+    for d in _definitions(plan)
+        it = _selected_plate_indices(d.expr)
+        it === nothing && continue
+        # Cells chosen by sampled values are not known at binding: Julia's
+        # bounds check at evaluation applies to them.
+        names = _all_name_set(plan)
+        all(n -> _reads_data_only(plan, n, names, Set{Symbol}()),
+            _expr_value_symbols(it)) || continue
+        lambda = d.expr.args[2]
+        Meta.isexpr(lambda, :->) && Meta.isexpr(lambda.args[1], :tuple) &&
+            length(lambda.args[1].args) == 1 || continue
+        gathers = Tuple{Symbol,Symbol}[]
+        _cell_gathers!(gathers, Dict{Symbol,Symbol}(), lambda.args[2],
+            only(lambda.args[1].args), plan)
+        cells = nothing
+        for (name, g) in unique!(gathers)
+            axs = _value_axes(plan, name)
+            axs === nothing && continue
+            col = plan.columns[g]
+            _holds_integers(col) || continue
+            K = prod(_array_dim_size(plan, name, d.label, a) for a in axs)
+            cells === nothing && (cells = _bound_data_value(plan, it, d.label,
+                "the cells of $(d.label)"))
+            linear = vec(col)
+            selected = [linear[c] for c in cells if checkbounds(Bool, linear, c)]
+            _within_positions(selected, K) || _fail(_cell_gather_owner(plan, d),
+                "the prior argument `$name[$g[…]]` reads $g at the loop's cells, " *
+                "and $g holds indices outside 1:$K there")
+        end
+    end
+    return nothing
+end
+
+# The latent whose prior reads the retained cell definition `d`, for messages.
+function _cell_gather_owner(plan::StructuralPlan, d)
+    for p in plan.plate_parameters
+        any(a -> a === d.name, values(p.args)) && return p.label
+    end
+    return d.label
+end
+
+# `(array, column)` for each `array[column[i]]` the cell `i` reads, through a
+# local that linearizes the column (`l = vec(column)`).
+function _cell_gathers!(gathers, locals, ex, i::Symbol, plan::StructuralPlan)
+    ex isa Expr || return gathers
+    # Only the condition of a lazy expression is guaranteed to run. Checking
+    # either arm here would reject an invalid index that Julia never reads.
+    # Conditional assignments also make earlier local aliases uncertain.
+    if _is_lazy_value(ex)
+        _cell_gathers!(gathers, locals, first(ex.args), i, plan)
+        empty!(locals)
+        return gathers
+    end
+    # A nested scope may defer its body, run it zero times, or shadow `i`.
+    # Its gathers retain Julia's runtime bounds checks.
+    if Meta.isexpr(ex, (:->, :function, :quote, :for, :while, :try,
+            :generator, :comprehension, :let))
+        empty!(locals)
+        return gathers
+    end
+    if Meta.isexpr(ex, :(=), 2) && ex.args[1] isa Symbol
+        name = ex.args[1]::Symbol
+        rhs = ex.args[2]
+        source = rhs isa Symbol ? rhs : Meta.isexpr(rhs, :call, 2) &&
+            _authored_spelling(rhs.args[1]) === :vec && rhs.args[2] isa Symbol ?
+            rhs.args[2] : nothing
+        if _symbol_haskey(plan.columns, source)
+            locals[name] = source
+        else
+            delete!(locals, name)
+        end
+    end
+    if Meta.isexpr(ex, :ref, 2) && ex.args[1] isa Symbol &&
+            Meta.isexpr(ex.args[2], :ref, 2) && ex.args[2].args[2] === i
+        l = ex.args[2].args[1]
+        g = l isa Symbol ? get(locals, l, haskey(plan.columns, l) ? l : nothing) : nothing
+        g === nothing || push!(gathers, (ex.args[1], g))
+    end
+    foreach(a -> _cell_gathers!(gathers, locals, a, i, plan), ex.args)
+    return gathers
+end
+
 # Function barriers: one dispatch on the column's type, not one per test.
 _holds_integers(col::AbstractArray{T}) where {T} = T <: Integer && T !== Bool
 _within_positions(col::AbstractArray, K::Union{Int,Nothing}) =
@@ -1555,6 +1678,8 @@ function _collect_array_value_refs!(refs, ex, plan::StructuralPlan, label,
         # scalar assignment or an undotted module call.
         bound && haskey(plan.columns, ex) &&
             ex in _bound_model_level_input_set(plan) && return nothing
+        _is_derived(plan, ex) && ex in last(_bound_model_level_inputs(plan)) &&
+            return push!(refs, ex)
         _is_derived(plan, ex) && _fail(label, "derived column $ex is " *
             "per-observation — it does not combine with arrays here")
         bound && haskey(plan.columns, ex) && _fail(label, "column $ex is " *
@@ -1835,8 +1960,8 @@ function _array_layout_entries!(entries::Vector{LayoutEntry},
             offset += packed
         elseif p.family === :lkj_cholesky_stack
             # Level k's K(K-1)/2 vine partials are contiguous (`L.p.k`,
-            # P × S column-major): partial p of every level is a strided
-            # view, so one broadcast vine serves all S levels.
+            # P × S column-major). Each factor cell reads its own window;
+            # neither K nor S expands the generated program.
             K, S = dims[1], dims[3]
             P = K * (K - 1) ÷ 2
             transform = _lkj_uplo(p) === 'U' ? :lkj_stack_upper : :lkj_stack
@@ -2026,7 +2151,7 @@ _entry_axes(e::LayoutEntry) = something(e.axes, _is_slice_transform(e.transform)
 function _array_jacobian_term(e::LayoutEntry)
     e.size == 0 && e.positions === nothing && return nothing
     _is_lkj_stack(e.transform) &&
-        return _lkj_vine_logjac(e.name, e.dims[1]; stacked = true)
+        return _lkj_array_logjac(e.name)
     e.transform in (:simplex_rows, :simplex_cols) &&
         return :(_simplex_logjac_from_breaks($(_array_simplex_breaks(e.name))))
     if _is_slice_transform(e.transform)
@@ -2038,26 +2163,110 @@ function _array_jacobian_term(e::LayoutEntry)
     return jacobian_term(_array_flat_entry(e, flat))
 end
 
-# A per-level LKJ stack (`:lkj_stack`, dims `[K, K, S]`): the stacked
-# vine over partial p of every level (a strided view of its packed block,
-# core constraint 1: S never multiplies statements), then the value
-# `L::Array{Float64,3}` (`L[:, :, k]` is level k's factor) assembled from
-# the S-vector entries, column-major over (i, j).
+# A per-level LKJ stack retains both the factor-width and level loops.
+# Its packed block holds one contiguous set of partials per factor.
+_lkj_stack_cells(L::Symbol) = Symbol(:_ppl_lkj_cells_, L)
 function _lkj_stack_transform_statements(e::LayoutEntry)
-    K, S = e.dims[1], e.dims[3]
-    P = K * (K - 1) ÷ 2
-    read(p) = (lo = e.offset + p - 1;
-        :(view(unconstrained, $lo:$P:$(lo + (S - 1) * P))))
-    stmts = _lkj_vine_statements(e.name, K, read; stacked = true)
-    cols = Any[]
-    for j in 1:K, i in 1:K
-        row, col = _is_upper_lkj(e.transform) ? (j, i) : (i, j)
-        push!(cols, row == 1 && col == 1 ? :(fill(1.0, $S)) :
-            row >= col ? _rl_name(e.name, row, col) : :(zeros($S)))
+    L = e.name
+    K, P, S = e.axes === nothing ?
+        (e.dims[1], e.dims[1] * (e.dims[1] - 1) ÷ 2, e.dims[3]) : e.axes
+    raw, z = _lkj_array_raw(L), _lkj_array_coordinates(L)
+    diagonal, lj = _lkj_array_logdiagonal(L), _lkj_array_logjac(L)
+    weights = Symbol(:_ppl_lkj_weights_, L)
+    factor = GlobalRef(@__MODULE__, _is_upper_lkj(e.transform) ?
+        :_ppl_lkj_upper : :_ppl_lkj_lower)
+    windows, cells = Symbol(:_ppl_lkj_windows_, L), _lkj_stack_cells(L)
+    at, packed, width, count = (_dovar(i) for i in 1:4)
+    cell = _plate_closure(Any[windows, :(Ref($raw)), :(Ref($K)), :(Ref($P))],
+        Expr[:(z = $packed[$at]),
+            :(diagonal = $(GlobalRef(@__MODULE__, :_ppl_lkj_logdiagonal))(z, $width, $count)),
+            :($factor(z, diagonal, $width, $count))])
+    return Expr[
+        :($raw::AbstractVector{Float64} = $(_entry_view(e))),
+        :($z::AbstractMatrix{Float64} = reshape($raw, $P, $S)),
+        :($diagonal::Matrix{Float64} =
+            $(GlobalRef(@__MODULE__, :_ppl_lkj_stack_logdiagonal))($z, $K, $P, $S)),
+        :($windows = [collect(((s - 1) * $P + 1):(s * $P)) for s in 1:$S]),
+        :($cells::Vector{Matrix{Float64}} = $cell),
+        :($L::Array{Float64,3} = Base.stack($cells)),
+        :($weights::Vector{Float64} = $(GlobalRef(@__MODULE__, :_ppl_lkj_weights))($K, $P)),
+        :($lj::Float64 = $(GlobalRef(@__MODULE__, :_ppl_lkj_stack_logjac))($z, $weights)),
+    ]
+end
+
+@traceable function _ppl_lkj_stack_logdiagonal(u, K, P, S)
+    out = zeros(Float64, K, S)
+    for s in 1:S
+        i, j, logd = 1, 2, 0.0
+        for p in 1:P
+            logd -= LogExpFunctions.logcosh(u[p, s])
+            if i + 1 < j
+                i += 1
+            else
+                out[j, s] = logd
+                i, j, logd = 1, j + 1, 0.0
+            end
+        end
     end
-    push!(stmts, :($(e.name)::Array{Float64,3} =
-        reshape(permutedims(hcat($(cols...))), $K, $K, $S)))
-    return stmts
+    out
+end
+
+@traceable function _ppl_lkj_stack_jacobian_pointwise(u, weights)
+    out = zeros(Float64, size(u, 2))
+    for s in axes(u, 2)
+        for p in eachindex(weights)
+            out[s] += (-2 * weights[p]) * LogExpFunctions.logcosh(u[p, s])
+        end
+    end
+    out
+end
+
+@traceable _ppl_lkj_stack_logjac(u, weights) =
+    sum(_ppl_lkj_stack_jacobian_pointwise(u, weights))
+
+@traceable function _ppl_lkj_stack_diagonal_values(L, K, S)
+    out = Matrix{eltype(L)}(undef, K, S)
+    for s in 1:S
+        for i in 1:K
+            out[i, s] = L[i, i, s]
+        end
+    end
+    out
+end
+
+for (name, density) in ((:_ppl_lkj_stack_pointwise, :_ppl_lkj_diagonal_density),
+        (:_ppl_lkj_stack_logpointwise, :_ppl_lkj_logdiagonal_density))
+    @eval @traceable function $name(diagonal, K, eta, normalizer, S)
+        out = Vector{Float64}(undef, S)
+        for s in 1:S
+            out[s] = $density(view(diagonal, :, s), K, eta, normalizer)
+        end
+        out
+    end
+end
+
+@traceable function _ppl_lkj_logdiagonal_density(diagonal, K, eta, normalizer)
+    total = normalizer
+    if isfinite(eta) && eta > 0
+        for i in 2:K
+            ld = diagonal[i]
+            total += (K - i) * ld + (2 * eta - 2) * ld
+        end
+    end
+    total
+end
+
+# Observed factors have no unconstrained coordinates. Keep their logarithms
+# inside the eta guard, including factors outside the selected law's support.
+@traceable function _ppl_lkj_diagonal_density(diagonal, K, eta, normalizer)
+    total = normalizer
+    if isfinite(eta) && eta > 0
+        for i in 2:K
+            ld = log(diagonal[i])
+            total += (K - i) * ld + (2 * eta - 2) * ld
+        end
+    end
+    total
 end
 
 # Host edges of a per-level LKJ stack: level by level, the single-factor
@@ -2076,6 +2285,7 @@ function _lkj_stack_constrain(e::LayoutEntry, seg)
 end
 function _lkj_stack_unconstrain(e::LayoutEntry, X)
     K, S = e.dims[1], e.dims[3]
+    S == 0 && return Vector{_host_eltype(X)}()
     return reduce(vcat, [lkj_chol_unconstrain(
         _is_upper_lkj(e.transform) ? permutedims(X[:, :, k]) : X[:, :, k], K)
         for k in 1:S])
@@ -2084,7 +2294,7 @@ function _lkj_stack_logjac(e::LayoutEntry, seg)
     K, S = e.dims[1], e.dims[3]
     P = K * (K - 1) ÷ 2
     U = reshape(Vector{_host_eltype(seg)}(seg), P, S)
-    return sum(lkj_chol_logjac(U[:, k], K) for k in 1:S)
+    return sum((lkj_chol_logjac(U[:, k], K) for k in 1:S); init = 0.0)
 end
 
 # ── generator ────────────────────────────────────────────────────────
@@ -2092,52 +2302,52 @@ end
 # One triangular transform graph for every declared factor. Preparation fixes
 # K and the packed slice; neither a literal nor a data-derived K replicates
 # the body. The partials follow Stan's column-block order. Column block j
-# carries the running product of √(1 - z²) over its j - 1 partials, starting
-# at 1: entry i is its partial times the product so far, and the diagonal is
-# the final product. This is the left-associated order of the host
+# carries the sum of -logcosh(u) over its j - 1 coordinates, starting at
+# zero: entry i is tanh(u[i]) times the exponential of the sum so far,
+# and the diagonal is the exponential of the final sum. This is the order of the host
 # `lkj_chol_constrain`, so the two agree bit for bit. Each pass is one loop
 # over the K(K-1)/2 packed partials, carrying the entry's position (i, j);
 # the last partial of a column moves it to the next column. No iteration is
 # spent on a masked-out entry. The trip count is fixed at preparation, so a
 # compiled reverse pass keeps a statically sized tape, which a column loop
 # with an inner `1:(j - 1)` range does not.
-_lkj_array_partials(L::Symbol) = Symbol(:_ppl_lkj_partials_, L)
+_lkj_array_coordinates(L::Symbol) = Symbol(:_ppl_lkj_coordinates_, L)
 _lkj_array_raw(L::Symbol) = Symbol(:_ppl_lkj_raw_, L)
 _lkj_array_logjac(L::Symbol) = Symbol(:_ppl_lkj_logjac_, L)
-_lkj_array_diagonal(L::Symbol) = Symbol(:_ppl_lkj_diagonal_, L)
+_lkj_array_logdiagonal(L::Symbol) = Symbol(:_ppl_lkj_logdiagonal_, L)
 
 for (name, row, col) in ((:_ppl_lkj_lower, :j, :i), (:_ppl_lkj_upper, :i, :j))
-    @eval @traceable function $name(z, diagonal, K, P)
+    @eval @traceable function $name(u, logdiagonal, K, P)
         out = zeros(Float64, K, K)
         out[1, 1] = 1.0
-        i, j, w = 1, 2, 1.0
+        i, j, logw = 1, 2, 0.0
         for p in 1:P
-            out[$row, $col] = z[p] * w
-            w = w * sqrt(1 - z[p]^2)
+            out[$row, $col] = tanh(u[p]) * exp(logw)
+            logw = logw - LogExpFunctions.logcosh(u[p])
             if i + 1 < j
                 i = i + 1
             else
-                out[j, j] = diagonal[j]
-                i, j, w = 1, j + 1, 1.0
+                out[j, j] = exp(logdiagonal[j])
+                i, j, logw = 1, j + 1, 0.0
             end
         end
         out
     end
 end
 
-# The factor's diagonal by the same running product, entry j the final
-# product of column block j. Its own helper, like the factor, so a
+# The factor's log diagonal by the same running sum, entry j the final
+# sum of column block j. Its own helper, like the factor, so a
 # non-allocating preparation keeps one buffer for it across calls.
-@traceable function _ppl_lkj_diagonal(z, K, P)
-    out = ones(Float64, K)
-    i, j, d = 1, 2, 1.0
+@traceable function _ppl_lkj_logdiagonal(u, K, P)
+    out = zeros(Float64, K)
+    i, j, logd = 1, 2, 0.0
     for p in 1:P
-        d = d * sqrt(1 - z[p]^2)
+        logd = logd - LogExpFunctions.logcosh(u[p])
         if i + 1 < j
             i = i + 1
         else
-            out[j] = d
-            i, j, d = 1, j + 1, 1.0
+            out[j] = logd
+            i, j, logd = 1, j + 1, 0.0
         end
     end
     out
@@ -2157,10 +2367,10 @@ end
     weights
 end
 
-@traceable function _ppl_lkj_logjac(z, weights)
+@traceable function _ppl_lkj_logjac(u, weights)
     total = 0.0
-    for p in eachindex(z)
-        total += weights[p] * log(1 - z[p]^2)
+    for p in eachindex(u)
+        total += (-2 * weights[p]) * LogExpFunctions.logcosh(u[p])
     end
     total
 end
@@ -2172,31 +2382,31 @@ end
 # of every later block.
 _ppl_lkj_row_base(j) = (j - 1) * (j - 2) ÷ 2
 
-function _ppl_lkj_lower_rows(rows, z, diagonal, K, P)
+function _ppl_lkj_lower_rows(rows, u, logdiagonal, K, P)
     out = zeros(Float64, length(rows), K)
     for (k, r) in enumerate(rows)
         base = _ppl_lkj_row_base(r)
-        w = 1.0
+        logw = 0.0
         for i in 1:(r - 1)
-            out[k, i] = z[base + i] * w
-            w = w * sqrt(1 - z[base + i]^2)
+            out[k, i] = tanh(u[base + i]) * exp(logw)
+            logw = logw - LogExpFunctions.logcosh(u[base + i])
         end
-        out[k, r] = r == 1 ? 1.0 : diagonal[r]
+        out[k, r] = r == 1 ? 1.0 : exp(logdiagonal[r])
     end
     out
 end
 
-function _ppl_lkj_upper_rows(rows, z, diagonal, K, P)
+function _ppl_lkj_upper_rows(rows, u, logdiagonal, K, P)
     out = zeros(Float64, length(rows), K)
     for (k, r) in enumerate(rows)
-        out[k, r] = r == 1 ? 1.0 : diagonal[r]
+        out[k, r] = r == 1 ? 1.0 : exp(logdiagonal[r])
         for j in (r + 1):K
             base = _ppl_lkj_row_base(j)
-            w = 1.0
+            logw = 0.0
             for i in 1:(r - 1)
-                w = w * sqrt(1 - z[base + i]^2)
+                logw = logw - LogExpFunctions.logcosh(u[base + i])
             end
-            out[k, j] = z[base + r] * w
+            out[k, j] = tanh(u[base + r]) * exp(logw)
         end
     end
     out
@@ -2213,8 +2423,8 @@ function _lkj_array_transform_statements(e::LayoutEntry)
     # (`_lkj_axes_reads!`); a literal one spells both.
     K, P = e.axes === nothing ? (e.dims[1], e.dims[1] * (e.dims[1] - 1) ÷ 2) :
         (e.axes[1], e.axes[2])
-    z, lj = _lkj_array_partials(L), _lkj_array_logjac(L)
-    diagonal = _lkj_array_diagonal(L)
+    z, lj = _lkj_array_coordinates(L), _lkj_array_logjac(L)
+    diagonal = _lkj_array_logdiagonal(L)
     raw = _lkj_array_raw(L)
     weights = Symbol(:_ppl_lkj_weights_, L)
     return Expr[
@@ -2223,12 +2433,12 @@ function _lkj_array_transform_statements(e::LayoutEntry)
         # partition reading the packed vector would count the whole vector as
         # read (RK `partition_footprint`).
         :($raw::AbstractVector{Float64} = $(_entry_view(e))),
-        :($z::Vector{Float64} = tanh.($raw)),
+        :($z::AbstractVector{Float64} = $raw),
         # The diagonal is part of constructing the factor. Publish it as a
         # graph value so a guarded prior need not share the whole matrix with
         # response products. Each diagonal entry is still computed once.
         :($diagonal::Vector{Float64} =
-            $(GlobalRef(@__MODULE__, :_ppl_lkj_diagonal))($z, $K, $P)),
+            $(GlobalRef(@__MODULE__, :_ppl_lkj_logdiagonal))($z, $K, $P)),
         :($L::Matrix{Float64} = $(GlobalRef(@__MODULE__,
             _is_upper_lkj(e.transform) ? :_ppl_lkj_upper : :_ppl_lkj_lower))($z, $diagonal, $K, $P)),
         :($weights::Vector{Float64} = $(GlobalRef(@__MODULE__, :_ppl_lkj_weights))($K, $P)),
@@ -2242,7 +2452,7 @@ function _lkj_array_prior_terms(L::Symbol, K::Int, eta::Float64;
         diagonal::Union{Nothing,Symbol} = nothing)
     c = lkj_logconst(K, eta)
     entry = diagonal === nothing ? :($L[i, i]) : :($diagonal[i])
-    term = _lkj_prior_diagonal(:(log($entry)), K, :i, eta)
+    term = _lkj_prior_diagonal(diagonal === nothing ? :(log($entry)) : entry, K, :i, eta)
     return :(let
         total = $c
         for i in 2:$K
@@ -2256,19 +2466,17 @@ end
 # factor's diagonal. Preparation evaluates it once when eta is bound or
 # constant; live shapes retain their own loop and ordinary generated
 # derivatives. `K` is a literal or the name of a data read; a literal folds.
-function _lkj_normalizer_loop(K::Union{Int,Symbol}, eta)
-    lgamma = GlobalRef(DistributionKernelSources, :loggamma)
-    Km1 = _read_add(K, -1)
-    half = K isa Int ? 0.5 * (K - 1) : :(0.5 * $Km1)
-    return :(let
-        total = $Km1 * $lgamma($eta + $half)
-        for k in 1:$Km1
-            total = total - 0.5 * k * $(log(pi)) -
-                $lgamma($eta + 0.5 * ($Km1 - k))
-        end
-        total
-    end)
+@traceable function _ppl_lkj_normalizer(K, eta)
+    total = (K - 1) * DistributionKernelSources.loggamma(eta + 0.5 * (K - 1))
+    for k in 1:(K - 1)
+        total = total - 0.5 * k * log(pi) -
+            DistributionKernelSources.loggamma(eta + 0.5 * (K - 1 - k))
+    end
+    total
 end
+
+_lkj_normalizer_loop(K::Union{Int,Symbol}, eta) =
+    :($(GlobalRef(@__MODULE__, :_ppl_lkj_normalizer))($K, $eta))
 
 function _lkj_array_normalizer_terms(K::Union{Int,Symbol}, eta::Symbol)
     return :(if isfinite($eta) && $eta > 0
@@ -2283,10 +2491,10 @@ end
 # at `eta == 1`), and the diagonal keeps the literal prior's terms.
 _lkj_array_normalizer_terms(K::Symbol, eta::Float64) = _lkj_normalizer_loop(K, eta)
 
-function _lkj_array_diagonal_terms(L::Symbol, K::Symbol, eta::Float64;
+function _lkj_array_logdiagonal_terms(L::Symbol, K::Symbol, eta::Float64;
         intrinsic_pair::Bool = false, diagonal::Union{Nothing,Symbol} = nothing)
     entry = diagonal === nothing ? :($L[i, i]) : :($diagonal[i])
-    term = _lkj_prior_diagonal(:(log($entry)), K, :i, eta)
+    term = _lkj_prior_diagonal(diagonal === nothing ? :(log($entry)) : entry, K, :i, eta)
     return :(let
         total = 0.0
         for i in 2:$K
@@ -2296,15 +2504,15 @@ function _lkj_array_diagonal_terms(L::Symbol, K::Symbol, eta::Float64;
     end)
 end
 
-@traceable function _ppl_lkj_diagonal_logprior(diagonal, K, eta)
+@traceable function _ppl_lkj_logdiagonal_logprior(diagonal, K, eta)
     total = 0.0
     for i in 2:K
-        total += (K - i + 2 * eta - 2) * log(diagonal[i])
+        total += (K - i + 2 * eta - 2) * diagonal[i]
     end
     total
 end
 
-function _lkj_array_diagonal_terms(L::Symbol, K::Union{Int,Symbol}, eta::Symbol;
+function _lkj_array_logdiagonal_terms(L::Symbol, K::Union{Int,Symbol}, eta::Symbol;
         intrinsic_pair::Bool = false, diagonal::Union{Nothing,Symbol} = nothing)
     entry = diagonal === nothing ? :($L[i, i]) : :($diagonal[i])
     # A declared literal 2 × 2 factor has one diagonal contribution. Its
@@ -2313,15 +2521,16 @@ function _lkj_array_diagonal_terms(L::Symbol, K::Union{Int,Symbol}, eta::Symbol;
     # still uses the retained diagonal loop below.
     if intrinsic_pair
         pair_entry = diagonal === nothing ? :($L[2, 2]) : :($diagonal[2])
+        pair_log = diagonal === nothing ? :(log($pair_entry)) : pair_entry
         return :(if isfinite($eta) && $eta > 0
-            (2 * $eta - 2) * log($pair_entry)
+            (2 * $eta - 2) * $pair_log
         else
             0.0
         end)
     end
     if diagonal !== nothing
         return :(if isfinite($eta) && $eta > 0
-            $(GlobalRef(@__MODULE__, :_ppl_lkj_diagonal_logprior))($diagonal, $K, $eta)
+            $(GlobalRef(@__MODULE__, :_ppl_lkj_logdiagonal_logprior))($diagonal, $K, $eta)
         else
             0.0
         end)
@@ -2353,8 +2562,7 @@ function _array_gather_rewrite(ex, plan::StructuralPlan,
     ex isa Expr || return ex
     # An array-cell plate column: its inputs carry the level codes; the
     # cell body indexes by those codes and is RK's to plan.
-    _is_plate_column_expr(ex) && return Expr(:do,
-        _array_gather_rewrite(ex.args[1], plan, needed), ex.args[2])
+    _is_plate_column_expr(ex) && return _plate_column_gather_rewrite(ex, plan, needed)
     if ex.head === :call && length(ex.args) == 4 &&
             ex.args[1] === :_ppl_level_gather
         name, g, ld = ex.args[2:end]
@@ -2387,8 +2595,7 @@ function _array_gather_rewrite(ex, plan::StructuralPlan,
             _symbol_in(ex.args[1], (:_ppl_level_indices, :_ppl_level_values))
         g = ex.args[2]
         if ex.args[1] === :_ppl_level_indices
-            lv = _array_axis_levels(plan, g, :plan, g)
-            return :(collect(1:$(length(lv))))
+            return :(collect(1:length($(_axis_labels_expr(:levels, g, Colon())))))
         elseif ex.args[1] === :_ppl_level_values
             return _axis_labels_expr(:levels, g, Colon())
         end
@@ -2428,6 +2635,83 @@ function _array_gather_rewrite(ex, plan::StructuralPlan,
         (_array_gather_rewrite(a, plan, needed) for a in ex.args)...)
 end
 
+# The inputs of an array-cell plate column, `plate(inputs...) do lanes...`.
+# A definition's lane `_ppl_axis_codes(g, X, j, n)` (a cell read of X with
+# `n` indices, the label column `g` at index `j`) resolves on the axes the
+# plan infers for X: the codes of `g` on a `levels` axis, as the model-level
+# gather `X[g, :]` reads them; on any other axis, or with one linear index,
+# `g` itself, the positions Julia indexes by. On a selected level subset the
+# cell reads X behind one zero entry per omitted level, as the model-level
+# gather does, so its codes count from 2.
+function _plate_column_gather_rewrite(ex::Expr, plan::StructuralPlan,
+        needed::Set{Tuple{Symbol,Symbol,Int}})
+    call, lam = ex.args[1], ex.args[2]
+    params = lam.args[1]
+    lanes = Meta.isexpr(params, :tuple) ? params.args : Any[params]
+    pads = Dict{Symbol,Tuple{Symbol,Int,Int}}()
+    inputs = Any[]
+    for (i, inp) in enumerate(call.args[2:end])
+        if Meta.isexpr(inp, :call, 5) && inp.args[1] === :_ppl_axis_codes
+            g, X, j, n = inp.args[2]::Symbol, inp.args[3]::Symbol,
+                inp.args[4]::Int, inp.args[5]::Int
+            axs = _gather_axes(plan, X)
+            if axs === nothing || length(axs) != n || !_is_levels_dim(axs[j])
+                push!(inputs, g)
+                continue
+            end
+            push!(needed, (g, X, j))
+            codes = _array_level_index_name(g, X, j)
+            if _levels_subset(axs[j]) !== Colon()
+                pads[lanes[i]::Symbol] = (X, j, length(axs))
+                codes = Expr(:call, :.+, codes, 1)
+            end
+            push!(inputs, codes)
+        else
+            push!(inputs, _array_gather_rewrite(inp, plan, needed))
+        end
+    end
+    body = isempty(pads) ? lam.args[2] : _pad_subset_reads(lam.args[2], pads)
+    body = _lkj_stack_cell_reads(body, plan, Set(lanes))
+    return Expr(:do, Expr(call.head, call.args[1], inputs...), Expr(:->, params, body))
+end
+
+# A declared per-level factor read at a plate's scalar level code is the
+# corresponding factor cell. Keeping this draw boundary lets RK select its
+# packed partials before running the vine; whole-array readers still use L.
+function _lkj_stack_cell_reads(ex, plan, lanes)
+    ex isa Expr || return ex
+    if Meta.isexpr(ex, :ref, 4) && ex.args[1] isa Symbol &&
+            ex.args[2] === :(:) && ex.args[3] === :(:) &&
+            (ex.args[4] in lanes || ex.args[4] isa Integer)
+        name = ex.args[1]
+        p = findfirst(p -> p.name === name && p.family === :lkj_cholesky_stack,
+            plan.array_parameters)
+        if p !== nothing && name ∉ plan.conditioned
+            return Expr(:ref, _lkj_stack_cells(name), ex.args[4])
+        end
+    end
+    return Expr(ex.head, (_lkj_stack_cell_reads(a, plan, lanes) for a in ex.args)...)
+end
+
+# Reads `X[…, v, …]` of a lane `v` coding a selected level subset of X's
+# axis `j`: X behind one leading zero entry along that axis.
+function _pad_subset_reads(ex, pads::Dict{Symbol,Tuple{Symbol,Int,Int}})
+    ex isa Expr || return ex
+    args = Any[_pad_subset_reads(a, pads) for a in ex.args]
+    if ex.head === :ref && args[1] isa Symbol
+        for (j, a) in enumerate(args[2:end])
+            _symbol_haskey(pads, a) || continue
+            X, axis, nd = pads[a]
+            (X === args[1] && axis == j) || continue
+            args[1] = nd == 1 ? :(vcat(0.0, $X)) :
+                axis == 1 ? :(vcat(zeros(1, size($X, 2)), $X)) :
+                :(hcat(zeros(size($X, 1), 1), $X))
+            break
+        end
+    end
+    return Expr(ex.head, args...)
+end
+
 # The level-code vectors a plan's gathers read (data-only: `bound=` folds
 # them), keyed by an array value or a plate cell's levels column. The axis's
 # labels are a data-only value too (`_axis_labels_expr`), never a literal.
@@ -2449,7 +2733,8 @@ end
 function _lkj_prior_dim!(stmts::Vector{Expr}, layout, plan::StructuralPlan,
         p::ArrayParameter, K::Int)
     i = layout === nothing ? nothing :
-        findfirst(e -> e.name === p.name && e.kind === :cholesky_corr, layout.entries)
+        findfirst(e -> e.name === p.name &&
+            (e.kind === :cholesky_corr || _is_lkj_stack(e.transform)), layout.entries)
     i === nothing || return something(layout.entries[i].axes, Any[K])[1]
     p.name in plan.conditioned || return K
     return _named_read!(stmts, _lkj_axis_name(p.name),
@@ -2470,13 +2755,14 @@ function _array_prior_stmts!(stmts::Vector{Expr}, terms::Vector{Any},
             push!(pointwise, p.name => Symbol(p.args.broadcast ? :_ppl_pw_prior_ : :_ppl_prior_, p.name))
             _record_density!(density_sites, stmts, :prior, p.name, node;
                 pointwise = p.args.broadcast ? Symbol(:_ppl_pw_prior_, p.name) : nothing,
-                count = p.args.broadcast ? prod(dims) : 1)
+                count = p.args.broadcast ? prod(dims) : 1,
+                positions = p.args.broadcast ? _array_density_positions(layout, p, dims) : nothing)
             continue
         end
         # A data-sized array keeps one program for every extent: its density
         # plate is empty when it is.
         data_sized = !(p.name in plan.conditioned) &&
-            !(p.family in (:lkj_cholesky, :lkj_cholesky_stack)) && !all(d -> d isa Int, p.dims)
+            p.family !== :lkj_cholesky && !all(d -> d isa Int, p.dims)
         if prod(dims) == 0 && !data_sized
             # An elementwise declaration over no elements has no density
             # cells. Scalar priors elsewhere in the model remain intact.
@@ -2497,13 +2783,13 @@ function _array_prior_stmts!(stmts::Vector{Expr}, terms::Vector{Any},
         end
         if p.family === :lkj_cholesky
             factor_diagonal = p.name in plan.conditioned ? nothing :
-                _lkj_array_diagonal(p.name)
+                _lkj_array_logdiagonal(p.name)
             eta = p.args.arg1
             K = _lkj_prior_dim!(stmts, layout, context, p, dims[1])
             if eta isa Symbol || !(K isa Int)
                 normalizer, diagonal = Symbol(node, :_normalizer), Symbol(node, :_diagonal)
                 push!(stmts, :($normalizer::Float64 = $(_lkj_array_normalizer_terms(K, eta))),
-                    :($diagonal::Float64 = $(_lkj_array_diagonal_terms(p.name, K, eta;
+                    :($diagonal::Float64 = $(_lkj_array_logdiagonal_terms(p.name, K, eta;
                         intrinsic_pair = p.dims == Any[2, 2], diagonal = factor_diagonal))),
                     :($node::Float64 = $normalizer + $diagonal))
             else
@@ -2517,17 +2803,32 @@ function _array_prior_stmts!(stmts::Vector{Expr}, terms::Vector{Any},
             continue
         end
         if p.family === :lkj_cholesky_stack
-            push!(stmts, :($node::Float64 = $(_lkj_prior_terms(p.name,
-                dims[1], p.args.arg1; nstack = dims[3]))))
+            eta = p.args.arg1
+            K = _lkj_prior_dim!(stmts, layout, context, p, dims[1])
+            S = _named_read!(stmts, Symbol(:_ppl_stack_count_, p.name),
+                _array_dim_read(context, _read_tests(context), p.dims[3], dims[3]))
+            diagonal = _lkj_array_logdiagonal(p.name)
+            if p.name in plan.conditioned
+                push!(stmts, :($diagonal = $(GlobalRef(@__MODULE__,
+                    :_ppl_lkj_stack_diagonal_values))($(p.name), $K, $S)))
+            end
+            normalizer = Symbol(node, :_normalizer)
+            constant = K isa Int && eta isa Float64 ? lkj_logconst(K, eta) :
+                _lkj_array_normalizer_terms(K, eta)
+            value = Symbol(:_ppl_pointwise_, p.name)
+            density = GlobalRef(@__MODULE__, p.name in plan.conditioned ?
+                :_ppl_lkj_stack_pointwise : :_ppl_lkj_stack_logpointwise)
+            push!(stmts, :($normalizer::Float64 = $constant),
+                :($value = $density($diagonal, $K, $eta, $normalizer, $S)),
+                :($node::Float64 = sum($value)))
             push!(terms, node)
             # A stack is a broadcast of factor draws, one density per slice.
             if p.name in plan.conditioned || density_sites !== nothing
-                value = Symbol(:_ppl_pointwise_, p.name)
-                push!(stmts, :($value = $(_lkj_prior_terms(p.name,
-                    dims[1], Float64(p.args.arg1); nstack = dims[3], pointwise = true))))
                 push!(pointwise, p.name => value)
+                selected = density_sites === nothing ? value :
+                    _density_lkj_stack_plate!(stmts, plan, p, K, S, eta, normalizer)
                 _record_density!(density_sites, stmts, :prior, p.name, node;
-                    pointwise = value, count = dims[3])
+                    pointwise = selected, count = dims[3])
             end
             continue
         end
@@ -2607,9 +2908,24 @@ function _array_prior_stmts!(stmts::Vector{Expr}, terms::Vector{Any},
             float64_inputs, cell_names, shared_categorical)
         push!(pointwise, p.name => :(reshape($(Symbol(:_ppl_pw_prior_, p.name)), size($(p.name)))))
         _record_density!(density_sites, stmts, :prior, p.name, node;
-            pointwise = Symbol(:_ppl_pw_prior_, p.name), count = prod(dims))
+            pointwise = Symbol(:_ppl_pw_prior_, p.name), count = prod(dims),
+            positions = _array_density_positions(layout, p, dims))
     end
     return nothing
+end
+
+# The linear positions of a multi-axis array's density events, for their
+# catalogue plate (`_record_density!`): `1:n`, `n` read from data as the
+# program reads the array's axes (its packed block's, or a data array's own
+# length), never one binding's numbers. A one-axis array's densities are their
+# own plate domain (`nothing`).
+function _array_density_positions(layout, p::ArrayParameter, dims)
+    length(dims) > 1 || return nothing
+    i = layout === nothing ? nothing :
+        findfirst(e -> e.name === p.name && e.kind in (:array, :external), layout.entries)
+    n = i === nothing ? _read_length(p.name) :
+        foldl(_read_mul, _entry_axes(layout.entries[i]))
+    :(1:$n)
 end
 
 # The slice density of a slice array (`mv_slices.jl`), its arguments bound
@@ -2631,7 +2947,16 @@ function _slice_prior_call!(stmts::Vector{Expr}, p::ArrayParameter)
     for (i, (k, a)) in enumerate(pairs(p.args))
         roles[k] === :count && continue
         local_name = Symbol(:_ppl_parg_, p.name, :_, i)
-        if _is_slice_iterator(a)
+        if _is_slice_elements(a)
+            v = a.args[2]
+            if !(v isa Symbol)
+                # This is the collection of arguments, not one numeric
+                # argument: its elements may themselves be arrays.
+                push!(stmts, :($local_name = $v))
+                v = local_name
+            end
+            push!(vals, Expr(:call, GlobalRef(@__MODULE__, :_SliceElements), v))
+        elseif _is_slice_iterator(a)
             # The density call wraps the value itself: a data-only value
             # then reaches AD as an ordinary constant array operand, never
             # folded inside a wrapper whose fields AD cannot prove readonly.
@@ -2653,6 +2978,13 @@ function _slice_prior_call!(stmts::Vector{Expr}, p::ArrayParameter)
         end
     end
     o = _orientation_expr(_slice_orientation(_slice_kind(p)))
+    if any(_is_slice_elements, values(p.args))
+        stem = _slice_stem(p)
+        stem in (:mvnormal_cholesky, :mvnormal, :mvt_cholesky, :mvt, :dirichlet) ||
+            _fail(p.label, "per-slice elements are not lowered for $stem")
+        return Expr(:call, GlobalRef(@__MODULE__, Symbol(:_, stem, :_varying_slices_logpdf)),
+            o, p.name, vals...)
+    end
     return :($(_slice_density(Val(_slice_stem(p))))($o, $(p.name), $(vals...)))
 end
 
@@ -2665,7 +2997,10 @@ function _slice_pointwise_call(p::ArrayParameter, density::Expr)
         return Expr(:call, :_icar_slices_pointwise, o, density.args[2:end]...)
     end
     density = copy(density)
-    density.args[1] = Symbol(replace(string(density.args[1]), "_logpdf" => "_pointwise"))
+    head = density.args[1]
+    density.args[1] = head isa GlobalRef ?
+        GlobalRef(head.mod, Symbol(replace(string(head.name), "_logpdf" => "_pointwise"))) :
+        Symbol(replace(string(head), "_logpdf" => "_pointwise"))
     return density
 end
 

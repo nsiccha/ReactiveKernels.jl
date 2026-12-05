@@ -14,6 +14,7 @@ import Pkg
 const _PARTIAL_EVALUATION_COMPARISON_INNER = "RK_PARTIAL_EVALUATION_COMPARISON_INNER"
 
 include(joinpath(@__DIR__, "_repro_guard.jl"))
+include(joinpath(@__DIR__, "..", "deps", "source_dependencies.jl"))
 
 function _run_pinned_comparison()
     root = normpath(joinpath(@__DIR__, ".."))
@@ -21,16 +22,16 @@ function _run_pinned_comparison()
     mktempdir(prefix = "reactivekernels-partial-evaluation-comparison-") do environment
         Pkg.activate(environment)
         Pkg.add([
-            Pkg.PackageSpec(name = "BenchmarkTools", version = v"1.6.3"),
-            Pkg.PackageSpec(name = "MLDatasets", version = v"0.7.21"),
+            Pkg.PackageSpec(name = "BenchmarkTools", version = v"1.8.0"),
+            Pkg.PackageSpec(name = "MLDatasets", version = v"0.7.22"),
         ])
-        Pkg.develop([
+        Pkg.develop([Pkg.PackageSpec[
             Pkg.PackageSpec(path = root),
             Pkg.PackageSpec(path = joinpath(
                 root, "packages", "ReactiveKernelsDistributionKernels")),
             Pkg.PackageSpec(path = joinpath(
                 root, "packages", "ReactiveKernelsPPLExamples")),
-        ])
+        ]; rk_source_dependencies()])
         command = addenv(
             `$(Base.julia_cmd()) --startup-file=no --project=$environment $(joinpath(@__DIR__, "partial_evaluation_comparison_body.jl")) $(ARGS...)`,
             _PARTIAL_EVALUATION_COMPARISON_INNER => "1",

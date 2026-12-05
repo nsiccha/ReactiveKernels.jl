@@ -280,7 +280,10 @@ end
         p = plan(g; have = (x, d), want = (r,))
 
         @test_throws ArgumentError partial_evaluation(p, (e,), (1.0,))
-        @test_throws ArgumentError partial_evaluation(p, (d, d), (1.0, 1.0))
+        # Repeated equal values specify one binding; conflicting values
+        # cannot both supply the same graph node.
+        @test prepare(partial_evaluation(p, (d, d), (1.0, 1.0)))(2.0) == 3.0
+        @test_throws ArgumentError partial_evaluation(p, (d, d), (1.0, 2.0))
         @test_throws ArgumentError partial_evaluation(p, (d,), (1.0, 2.0))
         @test_throws ArgumentError prepare(p; bound = (d, 1.0))
     end

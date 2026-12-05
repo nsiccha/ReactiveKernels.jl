@@ -1,0 +1,92 @@
+# Aggregate C records
+
+With `runtime=:portable`, a tuple or matrix input/result, or multiple WANTs,
+selects a record interface:
+`int name(const name_inputs* inputs, name_outputs* outputs)`.
+Existing scalar/vector-only calls keep the signatures in [C++ source](cpp.md). Use
+`cpp_header(source)` for the matching C header, or
+`cpp_header(spec; kwargs...)` with the same options as `cpp_source`.
+
+```@example cppaggregate
+using ReactiveKernels
+
+@kernel pair_export(pair::Tuple{Float64,Vector{Float64}}) = begin
+    result = (pair[1] + sum(pair[2]), copy(pair[2]))
+end
+pair_source = cpp_source(pair_export; want=:result, name=:pair_value, runtime=:portable)
+pair_header = cpp_header(pair_source)
+print(pair_header)
+```
+
+Record fields follow HAVE/WANT order. Their names use an `rk_` prefix;
+unsupported identifier characters become `_`, with numbered suffixes to resolve
+collisions. Tuple fields are `item_1`, `item_2`, and so on. Named tuples retain
+their names with the same `rk_` prefix. The emitted header is authoritative.
+Empty tuples have a reserved byte that carries no Julia value.
+
+| Array record | Fields, in order |
+| --- | --- |
+| Input vector | `const T* data`, `int64_t length` |
+| Input matrix | `const T* data`, `int64_t rows`, `int64_t cols` |
+| Output vector | `T* data`, `int64_t capacity`, `int64_t length` |
+| Output matrix | `T* data`, `int64_t capacity`, `int64_t rows`, `int64_t cols` |
+
+Matrices are dense and column-major. Capacity counts elements. Initialize each
+output array's data pointer and capacity; the call writes scalar values and
+array dimensions on success. A null data pointer with zero capacity queries that
+field's dimensions while still evaluating the graph. Other fields may supply
+buffers in the same call. The input/output record pointers themselves must be
+non-null, even when a record contains no numerical fields.
+
+The caller owns every persistent buffer. All destinations are validated before
+any output is published. A failed call leaves every scalar, dimension and buffer
+unchanged. Output buffers may reuse input storage: all array results are staged
+before publication, so exchanging two input buffers is safe. Output buffers
+must not overlap each other or the output record; conflicting destinations
+cannot represent independent results and return status 1. This restriction does
+not prohibit input aliases. Invalid capacities return status 6.
+
+```@example cppaggregate
+pair_host = raw"""
+#include "pair.h"
+int main(void) {
+    double x[] = {1.0, 2.0};
+    pair_value_inputs inputs = {{3.0, {x, 2}}};
+    pair_value_outputs outputs = {0};
+    outputs.rk_result.item_2.data = x;
+    outputs.rk_result.item_2.capacity = 2;
+    if (pair_value(&inputs, &outputs) != 0) return 1;
+    return outputs.rk_result.item_1 == 6.0 &&
+        outputs.rk_result.item_2.length == 2 && x[1] == 2.0 ? 0 : 2;
+}
+"""
+mktempdir() do directory
+    write(joinpath(directory, "pair.cpp"), pair_source)
+    write(joinpath(directory, "pair.h"), pair_header)
+    write(joinpath(directory, "host.c"), pair_host)
+    compiler = Sys.which("c++")
+    compiler === nothing && error("this example requires a C++17 compiler")
+    cc = Sys.which("cc")
+    cc === nothing && error("this example requires a C compiler")
+    run(`$cc -std=c11 -I$directory -c $directory/host.c -o $directory/host.o`)
+    run(`$compiler -std=c++17 -fno-exceptions $directory/pair.cpp $directory/host.o -o $directory/check`)
+    run(`$directory/check`)
+end
+(; aggregate_record_checked=true)
+```
+
+Portable matrix storage supports `copy`, one- and two-index reads/writes,
+`size`, and `zeros`, `ones`, or `fill` with runtime dimensions. Tuple fields
+preserve their own array ownership; borrowed input fields remain read-only,
+and `copy` creates writable call-owned storage. Nested arrays and arrays of
+tuples still require additional object-lifetime lowering.
+
+Ordinary Enzyme reverse through the emitted record call, including its
+output-overlap checks, needs native Enzyme `2d4e6132` or later. Earlier builds
+stop in type analysis with `Illegal updateAnalysis` at the output record's
+`ptrtoint`. With native dogfood `8778f07b` for LLVM 21, the maintained
+exporter's ordinary reverse matches native Julia reverse for empty, singleton
+and longer inputs on both branches
+(`benchmark/cpp_export/aggregate_acceptance.md`). Keep the generated guards:
+the derivative needs no activity annotations, runtime activity or custom rule.
+

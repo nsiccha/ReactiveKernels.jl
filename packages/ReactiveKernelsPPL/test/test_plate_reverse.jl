@@ -217,15 +217,14 @@ end
         @test !isempty(report)
     end
 
-    @testset "a lazy cell broadcast of arrays only (Duplicated)" begin
-        # `mu = X * (beta .* s) .+ z` stays a lazy cell broadcast of the
-        # computed product and the latent vector. With no active scalar inside
-        # it, Enzyme passes it as `Duplicated`, with a shadow of the same lazy
-        # structure, which has no entries to add a cell's cotangent into:
-        # preparation failed with "setindex! not defined for _CellBroadcast"
-        # (PosteriorDB UKDrivers, snag generated-plate-56eaf6e3), or, under a
-        # registered Enzyme, with its readonly-proof exception. The program
-        # keeps the backend's reverse, and the report names why.
+    @testset "a materialized cell broadcast of arrays only (Duplicated)" begin
+        # The plate-condition proof reads the prepared operands, so the
+        # conservative cell-array analysis retains storage for
+        # `mu = X * (beta .* s) .+ z`. Nonallocating preparation fills a dense
+        # buffer before the likelihood plate, whose generated reverse can
+        # write its shadow. The lazy-array backstop below still guards the
+        # original failure: writing a cell cotangent into a _CellBroadcast
+        # shadow (PosteriorDB UKDrivers, snag generated-plate-56eaf6e3).
         rng = MersenneTwister(23)
         N, K = 40, 3
         X = randn(rng, N, K)
@@ -238,8 +237,8 @@ end
             y .~ Normal.(mu, sigma)
         end, Dict(:y => y, :X => X, :N => N, :K => K, :s => [0.5, 1.0, 2.0]), (:y, :X, :N, :K, :s))
         report = _prv_compare(built, bound)
-        @info "plate reverse: lazy cell broadcast of arrays" report
-        @test any(r -> first(r) === :_ppl_lik_y_resp && occursin("lazy cell array", last(r)), report)
+        @info "plate reverse: materialized cell broadcast of arrays" report
+        @test any(r -> first(r) === :_ppl_lik_y_resp && last(r) == "rule", report)
         # The adapter's backstop: a lazy cell array is never covered as a
         # batched operand, whatever the preparation decided.
         RK = ReactiveKernels
@@ -369,8 +368,13 @@ end
         if name in ("NegativeBinomial2", "truncated Normal", "interval censored Normal",
                     "censored counts")
             # Check every total, including each partition of the censored counts.
-            @test !isempty(report)
-            @test all(r -> last(r) == "rule", report)
+            # A plate whose authored checks its argument types cannot prove has
+            # a second, checked arm (RK 0.1.448), taken only for types the
+            # rule's schedule does not cover; the arm the test's `Float64`
+            # values take is the rule.
+            @test any(r -> last(r) == "rule", report)
+            @test all(r -> last(r) == "rule" ||
+                           last(r) == ReactiveKernels._PR_CHECKED_ARM, report)
         end
     end
 

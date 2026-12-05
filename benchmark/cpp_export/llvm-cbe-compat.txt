@@ -11,12 +11,14 @@ llvm-cbe-int-widths.patch (see llvm-cbe-int-widths.txt) may be applied as
 well; the patches after the compat patch apply in any order, each order gives
 the same source, and the script passes with and without it.
 The script regenerates C from cbe_compat.ll, cbe_freeze.ll, cbe_bit_counts.ll,
-cbe_bool_vectors.ll, cbe_aggregate_chains.ll, cbe_fpclass.ll and
-cbe_lowered_prototypes.ll; it never rewrites emitted C.
+cbe_bool_vectors.ll, cbe_aggregate_chains.ll, cbe_fpclass.ll,
+cbe_lowered_prototypes.ll, cbe_struct_pointers.ll and cbe_vector_select.ll;
+it never rewrites emitted C.
 It compares the freeze results, the bit counts, the vectors of i1, the
-insertvalue chains, the floating-point class tests and the calls after
-lowered intrinsics with LLVM's own code for the same module, built by clang-22
-(LLVM_REFERENCE_CLANG names another Clang). It also checks that a freeze, a
+insertvalue chains, the floating-point class tests, the calls after lowered
+intrinsics, the structs passed through pointers and the whole-vector selects
+with LLVM's own code for the same module, built by clang-22 (LLVM_REFERENCE_CLANG names another
+Clang). It also checks that a freeze, a
 llvm.experimental.cttz.elts, a bitcast of a vector of i1 or a llvm.is.fpclass
 that the exporter cannot lower reports its function and instruction in release
 builds, with a nonzero exit rather than a signal.
@@ -33,6 +35,26 @@ Fixes and demonstrated failures:
 - Local always_inline functions need static inline declarations/definitions
   to avoid GCC attribute diagnostics. External linkage is left unchanged;
   blanket addition of inline would change external symbol emission in C.
+- A struct-return call (sret) is written as an assignment of the call's
+  result, and a by-value argument (byval) as the struct its pointer names.
+  LLVM's pointers carry no type, so only the call knows the struct's.
+  Upstream CBE dereferenced the pointer as it stood, which compiles only when
+  the pointer is a local variable of exactly that type. For an element of an
+  array, a byte buffer or a pointer parameter every C compiler rejects the
+  result (incompatible types, or a dereferenced void pointer). Both are now
+  written through the type the call names and with the alignment it states,
+  as a load or a store is. On x86-64 a C++ function returns a struct larger
+  than 16 bytes this way, so T x[2] = {f(), f()} assigns both elements
+  through such calls.
+- A select with one condition between two whole vectors
+  (select i1 %c, <4 x i64> %a, <4 x i64> %b) is written as C's conditional
+  operator between the two vector structs. Upstream CBE wrote it as a call of
+  the helper it emits for a select with one condition for each element,
+  passing the single condition as that helper's vector of conditions; its own
+  assertion on the two forms has a TODO and is compiled out of release
+  builds. Every C compiler rejects the call, and for a vector type with no
+  vector of i1 of its length in the module also the helper's declaration.
+  The per-element form is unchanged.
 
 - Unsupported LLVM instructions reached llvm_unreachable after a diagnostic
   guarded by NDEBUG, so release builds emitted an unexplained SIGILL. The
@@ -191,8 +213,10 @@ compatibility patch, with or without the others):
   module's data layout is big-endian), and shares those bytes with the other
   type through a union, as every other bitcast here does. A bitcast of a
   scalable vector, or of a vector of i1 that is not a whole number of bytes,
-  is refused; llvm-cbe-int-widths.patch refuses the second first when it is
-  applied.
+  is refused. With llvm-cbe-int-widths.patch applied, the bitcast between a
+  vector of i1 and the integer of one bit per element is exported by that
+  patch for every element count that has no C integer of its own, such as
+  <2 x i1> and i2 (see llvm-cbe-int-widths.txt).
 - Upstream also exports a vector sext from i1 as a copy, so true becomes 1
   instead of all ones, and a vector trunc to i1 as a copy that keeps every
   bit. The scalar casts already follow LLVM (llvm-cbe-int-widths.patch for
@@ -371,6 +395,46 @@ standards:
 - Control: from the exporter without this patch the module's C does not build
   with any of the three compilers. Neither did the EpiNow2 observation
   gradient's C before this patch; the results above are with it.
+
+2026-12-02 struct-pointer evidence on x86_64 Linux, same compilers and
+standards:
+- check_cbe_compat.sh: cbe_struct_pointers.ll returns a struct of 24 bytes
+  into a local variable of its type, both elements of an array, a field, a
+  byte buffer and the caller's pointer, passes one by value from an array
+  element and from a parameter, and does both through a pointer stated as
+  aligned to one byte. All six builds print exactly what LLVM's own code
+  prints (60 lines).
+- Control: from the exporter without this fix the module's C does not build
+  with any of the three compilers (10 errors from GCC, 11 from each Clang).
+- The module that showed the fault, a static Enzyme gradient of five small
+  ODE problems solved with Boost.odeint's Dormand-Prince stepper on a state
+  struct of 24 bytes (optimized.ll, SHA-256 8068eb24...3879, 36 struct-return
+  calls), exports with this fix and the mask bitcast of
+  llvm-cbe-int-widths.patch. Before, the exporter refused its masks, and the
+  C of the same module optimized without loop vectorization had 28 compile
+  errors. Built by GCC 15.2 and Clang 21 at -O2, the C (SHA-256
+  28ddf032...e58b) prints the same 21 values and gradients, to 17
+  significant digits, as LLVM 21's own code for the same IR, and the same
+  results and failure statuses in 67 further solves.
+- The seven patches after the compat patch still apply in all 5040 orders
+  and give one source tree.
+
+2026-12-02 whole-vector select evidence on x86_64 Linux, same compilers and
+standards:
+- check_cbe_compat.sh: cbe_vector_select.ll selects with one condition
+  between two vectors of four integers, of two doubles and of sixteen i1,
+  nests one such select in another with a comparison as its condition, and
+  keeps one per-element select. All six builds print exactly what LLVM's own
+  code prints (75 lines).
+- Control: from the exporter without this fix the module's C does not build
+  (GCC: 5 errors).
+- The module that showed the fault is a static Enzyme gradient of the ODE
+  solve that cpp_source emits (ode_reverse.txt): its loop with one solve per
+  row has one such select over sixteen i1 after default<O2>. With this fix
+  its C (5.8 MB) builds with GCC 15.2 and Clang 21 at -O2 and prints the same
+  27 result lines as LLVM 21's own code for the same IR.
+- check_cbe_int_widths.sh passes unchanged, and the seven patches after the
+  compat patch still apply in all 5040 orders and give one source tree.
 
 All generated model C is exporter output without textual postprocessing.
 The isolated build did not replace the parent's existing cbe-build22.

@@ -2,6 +2,7 @@ using ReactiveKernels
 using DifferentiationInterface
 using Enzyme
 using LinearAlgebra
+using StaticArrays: SVector
 
 @kernel replica_transition(
         q::Vector{Float64}, p0::Vector{Float64}, u::Float64,
@@ -44,6 +45,40 @@ end
 
     @test_throws DimensionMismatch replicated(
         positions[:, 1], 0.3, log(1.2))
+end
+
+@kernel replica_static_logpdf(
+        x::SVector{2,Float64}, location::Float64, logscale::Float64) = begin
+    standardized = (x .- location) ./ exp(logscale)
+    total::Float64 = -0.5 * sum(abs2, standardized) - 2 * logscale - log(2π)
+    return total
+end
+
+@testset "replicated scalar AD converts each column to a static position" begin
+    positions = [0.0 0.5 1.0; 0.25 0.75 1.15]
+    for active in (:x, :location)
+        prepared = prepare_ad(
+            replica_static_logpdf, AutoEnzyme(mode = Enzyme.Reverse),
+            SVector(0.2, 0.7), 0.3, log(1.2); active, want = :total)
+        replicated = replica(prepared; batched = :x)
+        values, gradients = replicated(positions, 0.3, log(1.2))
+        for replica_index in axes(positions, 2)
+            column = SVector{2}(positions[:, replica_index])
+            scalar_value, scalar_gradient = ad_value_and_gradient(
+                prepared, column, 0.3, log(1.2))
+            @test values[replica_index] ≈ scalar_value
+            @test (active === :x ? gradients[:, replica_index] :
+                   gradients[replica_index]) ≈ scalar_gradient
+            reference = (column .- 0.3) ./ 1.2^2
+            @test scalar_gradient ≈ (active === :x ? -reference : sum(reference))
+        end
+        # The element type is never converted: an `Int` stack is refused as
+        # the prepared derivative refuses an `Int` vector.
+        @test_throws DifferentiationInterface.PreparationMismatchError ad_value_and_gradient(
+            prepared, [0, 1], 0.3, log(1.2))
+        @test_throws DifferentiationInterface.PreparationMismatchError replicated(
+            [0 1; 1 0], 0.3, log(1.2))
+    end
 end
 
 @testset "public position-batching surface" begin

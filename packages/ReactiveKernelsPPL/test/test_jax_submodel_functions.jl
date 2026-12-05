@@ -43,7 +43,10 @@ end
         @test count(r"(?m)^def jax_named_effect\w*\(", text) == 1
         @test occursin("Mean of the effect.", text)
         @test occursin("def model(", text)
-        @test count(" = prepared[\"a_loc\"]", text) == 1
+        input_names = first.(only(f for f in src.functions if f.name == "prepare_data").inputs)
+        # Preparation may pass a checked location under a derived key; the
+        # authored prior location must still be a runtime input.
+        @test "a_loc" in input_names
         @test count(r"mean\w* \+ spread\w* \* z\w*", text) == 1
         u = collect(range(-0.2, 0.3; length = built.layout.total))
         if rk_jax_available()
@@ -56,6 +59,19 @@ end
                                       native(u - 1e-5 .* (1:length(u) .== i))) / 2e-5
                                      for i in eachindex(u)]
                 @test got.grad ≈ finite_difference rtol = 2e-6 atol = 1e-7
+                if workflow === :prior && n == 3
+                    shifted_args = map(Tuple(input_names), args) do name, arg
+                        name == "a_loc" ? arg + 0.75 : arg
+                    end
+                    shifted_raw = NamedTuple{Tuple(Symbol.(input_names))}(shifted_args)
+                    shifted_plan = jax_named_model(;
+                        Base.structdiff(shifted_raw, (; y = shifted_raw.y))...) | (; shifted_raw.y)
+                    shifted_native = prepare_query(build_kernel(shifted_plan), shifted_plan, :prior)
+                    shifted = rk_jax_evaluate(reference_source, entry, (u, shifted_args...);
+                        prepare = :arguments)
+                    @test shifted.value ≈ shifted_native(u) atol = 1e-11
+                    @test !isapprox(shifted.value, got.value)
+                end
                 if workflow === :sampler && n == 3
                     sampler = prepare_sampler(built, plan, u;
                         backend = AutoEnzyme(; mode = Enzyme.Reverse))

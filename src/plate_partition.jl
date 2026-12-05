@@ -23,7 +23,10 @@
 # - `:shared` — computed whole because the evaluation genuinely needs it
 #   whole: a wanted value, or a value read whole by a reader that is itself
 #   at rows or legitimately whole (`sum(x)`, a simplex, the right operand of
-#   `A * w`, an index array);
+#   `A * w`, an index array). A number has no rows, so a value a number's
+#   producer reads whole (`s::Float64 = sum(B)`) is `:shared` even when a
+#   reader at rows reads the number (`eta = rb[g] .+ s`); one it reads at
+#   positions (`s::Float64 = a[1]`) is not: computed at rows, it serves them;
 # - `:whole` — a VIOLATION: a value a reader asked for at rows, computed
 #   whole. Its `reason` says why: `:no_form` (its producer has no row form),
 #   `:untyped` (no row form, and neither a declaration, bound data nor
@@ -61,7 +64,9 @@ function Base.showerror(io::IO, err::PartitionLocalityError)
     end
     print(io, "\n  A value is computed at a cell's rows only when its producer has a row ",
           "form (a dotted expression, a gather, a column read, hcat/vcat, a product ",
-          "with an array left factor, a literal range view or reshape, a reduction over ",
+          "with an array left factor, Base's undotted arithmetic of dense arrays and ",
+          "numbers (`a + b`, `a - b`, `-a`, `s * a`, `a / s`), a literal range view or ",
+          "reshape, a reduction over ",
           "the axes other than the first such as `vec(sum(x; dims = 2))`, a transposed ",
           "vector, an authored plate, a proved per-index helper comprehension or ",
           "per-position loop over vector or matrix rows, `vec` of a value with rows, a ",
@@ -110,6 +115,20 @@ end
 
 _locality_entry(; value, status, reason, reader, source, cell) =
     (; value, status, reason, reader, source, cell)
+
+# Whether `r` reads `cid` (its input `slots`) only at positions: literal ones,
+# however deep in its expression (`a[1]`, `A[1, 2]`, `exp(a[3])`), or one
+# scalar index (`v[i]`). With a row form, `cid` at rows serves such a read
+# (`_cell_scalar_reads`), so the read alone never needs `cid` whole.
+function _locality_position_read(r::Recipe, slots, cid, cidof, type_of)
+    literal = _footprint_literal_read(r)
+    literal === nothing || return first(literal) in slots
+    all(s -> _footprint_inline_positions(r, s) !== nothing, slots) && return true
+    analyzed = _cell_native(r)
+    analyzed === nothing && return false
+    read = _cell_scalar_index(analyzed..., r.inputs, type_of)
+    read !== nothing && cidof(read.array) == cid
+end
 
 """
     _cell_locality(p::Plan, d::_CellPushdowns) -> Vector{NamedTuple}
@@ -174,6 +193,15 @@ function _cell_locality(p::Plan, d::_CellPushdowns)
                 return any(s -> !_cell_row_role(f.roles[s]) ||
                                f.roles[s] === :sparse_operand && !(cid in d.pushed), slots)
             end
+            # A number has no rows, so a reader computing one needs what it
+            # reads whole (`s::Float64 = sum(B)` shares `B`), also when a
+            # reader at rows reads the number (`eta = rb[g] .+ s`). Not what
+            # it reads only at positions (`s::Float64 = a[1]`): with a row
+            # form, `cid` at rows serves those, so without one it stays a
+            # violation.
+            all(o -> static_type(o) <: Number, r.outputs) &&
+                !_locality_position_read(r, slots, cid, cidof, static_type) &&
+                return true
             all(whole_ok, outputs)
         end
         legit[cid] = ok
@@ -211,6 +239,10 @@ function _cell_locality(p::Plan, d::_CellPushdowns)
         for v in p.have
             cidof(v) in cone && pushfirst!(ordered, cidof(v))
         end
+        # Each value's status in this cell, and the entries of dropped values
+        # (with the outputs of the reader each was dropped for) settled below.
+        status_of = Dict{ValueId,Symbol}()
+        dropped_entries = Tuple{Int,Vector{ValueId}}[]
         for cid in unique!(ordered)
             r = producer(cid)
             requested = get(d.requests, cid, Tuple{Int,Symbol}[])
@@ -249,15 +281,33 @@ function _cell_locality(p::Plan, d::_CellPushdowns)
                 (:whole, untyped ? :untyped : d.refused[cid],
                  isempty(requested) ? cellname : asker(first(requested)[1]))
             elseif haskey(d.dropped, cid)
-                # Pushed, then dropped: a reader computed at rows reads it in a
-                # row role but cannot take it there (its full shape is not
-                # known in that role).
-                (:whole, :unshaped, asker(d.dropped[cid]))
+                # Pushed, then dropped for a reader. Settled once the cell's
+                # values are classified (below): a cascade of that reader when
+                # the reader is itself a violation of this cell.
+                dropper = d.dropped[cid]
+                q = findfirst(q -> q.id == dropper, p.recipes)
+                q === nothing ||
+                    push!(dropped_entries,
+                          (length(entries) + 1, ValueId[cidof(o) for o in p.recipes[q].outputs]))
+                (:whole, q === nothing ? :unshaped : :cascade, asker(dropper))
             else
                 (:whole, :cascade, cascade_reader())
             end
+            status_of[cid] = status
             push!(entries, _locality_entry(; value = name(cid), status, reason, reader,
                 source = r === nothing ? nothing : _locality_source(r), cell = cellname))
+        end
+        # A value dropped for a reader this cell computes whole (a violation:
+        # were that reader legitimately whole, the value would be `:shared`)
+        # is a cascade of it, not a root of its own (snag
+        # `partition-locali-a856f493`). Otherwise (a reader computed at rows,
+        # the cell itself, or a reader outside this cell) a reader reads it in
+        # a row role but cannot take it there: its full shape is not known in
+        # that role, and it stays a root. A value dropped for a number that
+        # reads it whole does not get here: it is `:shared` (`whole_ok`).
+        for (k, outputs) in dropped_entries
+            any(o -> get(status_of, o, nothing) === :whole, outputs) && continue
+            entries[k] = merge(entries[k], (; reason = :unshaped))
         end
     end
     entries
@@ -1690,17 +1740,26 @@ end
     "partition plan: the arguments' shapes differ from the plan's ($(current) against " *
     "$(planned)); compute the plan for arguments of these shapes (`partition_plan`)"))
 
-# The names a statement assigns anywhere inside it (plain and tuple
-# assignments, loop variables, locals).
-function _assigned_names!(names::Set{Symbol}, ex)
+# The names a statement assigns anywhere inside it (plain and destructuring
+# assignments, loop variables, locals), and with `heads =
+# _REBINDING_HEADS` also those an updating assignment (`x += y`) rebinds.
+function _assigned_names!(names::Set{Symbol}, ex, heads = (:(=), :local))
     ex isa Expr || return names
-    if ex.head === :(=) || ex.head === :local
-        lhs = ex.args[1]
-        lhs isa Symbol && push!(names, lhs)
-        Meta.isexpr(lhs, :tuple) && foreach(x -> x isa Symbol && push!(names, x), lhs.args)
-        Meta.isexpr(lhs, :(::), 2) && lhs.args[1] isa Symbol && push!(names, lhs.args[1])
+    ex.head in heads && !isempty(ex.args) && _lhs_names!(names, ex.args[1])
+    foreach(a -> _assigned_names!(names, a, heads), ex.args)
+    names
+end
+const _REBINDING_HEADS = (:(=), :local, :+=, :-=, :*=, :/=)
+# The names an assignment's left side binds, through nested and named
+# destructuring and type declarations. An indexed or field store binds none.
+function _lhs_names!(names::Set{Symbol}, lhs)
+    if lhs isa Symbol
+        push!(names, lhs)
+    elseif Meta.isexpr(lhs, :tuple) || Meta.isexpr(lhs, :parameters)
+        foreach(x -> _lhs_names!(names, x), lhs.args)
+    elseif Meta.isexpr(lhs, :(::), 2)
+        _lhs_names!(names, lhs.args[1])
     end
-    foreach(a -> _assigned_names!(names, a), ex.args)
     names
 end
 function _symbol_refs!(refs::Set{Symbol}, ex)
@@ -1710,10 +1769,13 @@ function _symbol_refs!(refs::Set{Symbol}, ex)
 end
 
 # References that may supply the storage returned by an expression. Fresh
-# owned allocations cannot alias their markers or dimensions. A conditional
-# can return either arm, but not its condition; writes made while evaluating
-# that condition are found independently by `_written_plan_symbols`.
-# Unknown calls remain conservative, even ones named like an owned allocator.
+# owned allocations cannot alias their markers or dimensions. A plate's finish
+# step returns the buffer or total its cells filled (`_plate_finish_output`,
+# `_plate_finish_total`, codegen.jl): its marker only selects the method, so it
+# aliases the rest of its arguments, not the marker. A conditional can return
+# either arm, but not its condition; writes made while evaluating that
+# condition are found independently by `_written_plan_symbols`. Unknown calls
+# remain conservative, even ones named like an owned allocator.
 function _plan_storage_alias_refs!(refs::Set{Symbol}, ex)
     ex isa Symbol && (push!(refs, ex); return refs)
     ex isa Expr || return refs
@@ -1721,6 +1783,10 @@ function _plan_storage_alias_refs!(refs::Set{Symbol}, ex)
             GlobalRef(@__MODULE__, :_plate_similar_output),
             GlobalRef(@__MODULE__, :_scan_similar_output))
         return refs
+    elseif ex.head === :call && length(ex.args) >= 3 && ex.args[1] in (
+            GlobalRef(@__MODULE__, :_plate_finish_output),
+            GlobalRef(@__MODULE__, :_plate_finish_total))
+        foreach(a -> _plan_storage_alias_refs!(refs, a), ex.args[3:end])
     elseif ex.head === :if
         foreach(a -> _plan_storage_alias_refs!(refs, a), ex.args[2:end])
     else
@@ -2022,18 +2088,22 @@ _declares_any(st, names::Set{Symbol}) =
 # split keeps them); and every statement that assigns no value of the body,
 # such as a row check, which may throw. A plain assignment nothing kept reads
 # is dropped, together with any check it held only for its own value.
-function _footprint_live_statements(body::Expr, ops)
-    statements = body.args
+# A retained conditional can define both recorded rows and an unwanted plate
+# total. Apply the same selection inside its arms, under the original guard.
+# Leave arms with object mutations intact: their aliases may escape the arm,
+# and this statement-level analysis does not prove which writes are dead.
+function _footprint_live_statements(body::Expr, ops;
+                                    wanted = Set{Symbol}(), outer = Set{Symbol}())
+    statements = copy(body.args)
     # The body's own values: every top-level assignment target (plain, tuple
     # or typed) and declared local. Names assigned only inside a statement
     # (a `let`'s or a loop's) are its own.
-    outer = Set{Symbol}()
+    outer = copy(outer)
     for st in statements
         Meta.isexpr(st, :(=)) &&
             _assigned_names!(outer, Expr(:(=), st.args[1], nothing))
         Meta.isexpr(st, :local) && _assigned_names!(outer, st)
     end
-    wanted = Set{Symbol}()
     keep = falses(length(statements))
     for k in reverse(eachindex(statements))
         st = statements[k]
@@ -2043,6 +2113,16 @@ function _footprint_live_statements(body::Expr, ops)
         if Meta.isexpr(st, :return) ||
            any(in(wanted), defines) || any(in(wanted), writes) ||
            (isempty(intersect(defines, outer)) && isempty(writes))
+            if Meta.isexpr(st, :if)
+                arms = map(st.args[2:end]) do arm
+                    Meta.isexpr(arm, :block) || return arm
+                    refs = _symbol_refs!(Set{Symbol}(), arm)
+                    isempty(_written_plan_symbols(arm.args, refs, ops; reassign = false)) ||
+                        return arm
+                    _footprint_live_statements(arm, ops; wanted = copy(wanted), outer)
+                end
+                st = statements[k] = Expr(:if, st.args[1], arms...)
+            end
             keep[k] = true
             _symbol_refs!(wanted, st)
         end
@@ -2080,8 +2160,9 @@ end
 # The body of a kernel whose partition has a plan port: in plan mode the plan's
 # statements returning the named tuple of plan fields; otherwise the rest of
 # the body reading those fields from the port, typed by the plan function's
-# inferred return type. `nothing` leaves the body as emitted (no plan port,
-# nothing to plan, or a plan whose type inference cannot name concretely).
+# inferred return type. `nothing` leaves the body as emitted (no plan port, or
+# nothing to plan outside plan mode). A port with nothing to plan has the plan
+# `nothing`: the body reads no field of it, and plan mode returns `nothing`.
 function _partition_plan_lowering(p::Plan, body::Expr, argexprs, runtime_ops, nm,
                                   plan_mode::Bool)
     cell = findfirst(r -> r.op isa _AuthoredPlateCellOp && r.op.plan !== nothing, p.recipes)
@@ -2097,7 +2178,15 @@ function _partition_plan_lowering(p::Plan, body::Expr, argexprs, runtime_ops, nm
     data = Symbol[nm(v) for v in p.have
                   if !(nm(v) in labels) && v.name !== port && !(v.name in constant)]
     split = _partition_plan_split(body, data, runtime_ops)
-    split === nothing && return nothing
+    # No statement of the body varies with the label alone, or none the rest
+    # reads. The body then reads no plan: it is the value kernel as emitted,
+    # whose port the caller types from the `nothing` it passes there. In plan
+    # mode the body still runs, so its checks refuse a label no plate has or a
+    # key whose length is not its plate's when the plan is computed, as they do
+    # when a plan has fields; it returns the plan `nothing` in place of the
+    # partition's value, a value of the wrong type for the port (a whole-event
+    # mixture's cells, whose component buffer keeps every statement in the body).
+    split === nothing && return plan_mode ? _partition_plan_nothing(body) : nothing
     plan, main, needed, fields = split
     # A plan belongs to its label. The label's table lookup is planned too,
     # so the body checks the caller's label before reading cached rows. Keep
@@ -2140,6 +2229,14 @@ function _partition_plan_lowering(p::Plan, body::Expr, argexprs, runtime_ops, nm
     end
     Expr(:block, reads..., _partition_separate_body(main)...)
 end
+
+# A body with nothing to plan, in plan mode: every statement runs, and each
+# `return value` returns the plan `nothing` after computing `value`. A nested
+# function's own returns are its own.
+_partition_plan_nothing(ex) = !(ex isa Expr) || ex.head in (:function, :->, :quote, :inert) ?
+    ex : ex.head === :return ?
+    Expr(:block, map(_partition_plan_nothing, ex.args)..., Expr(:return, nothing)) :
+    Expr(ex.head, map(_partition_plan_nothing, ex.args)...)
 
 _partition_plan_label(label, tables::Tuple) =
     (tables, map(table -> get(table, label, _PARTITION_NO_ROWS), tables))
@@ -2242,7 +2339,8 @@ const _PLAN_LOCK = ReentrantLock()
 The kernel [`partition_plan`](@ref) evaluates: called with `kernel`'s HAVE
 arguments (the plan port's own value is ignored; pass `nothing`), it returns
 the plan: the named tuple of label-constant bookkeeping and data the body reads
-from its plan port. `partition_plan` prepares and keeps one per kernel for the
+from its plan port, or `nothing` when the body has nothing to plan and reads
+no plan. `partition_plan` prepares and keeps one per kernel for the
 process; a caller evaluating many labels prepares it once here and holds it.
 A kernel prepared from exemplars has its plan lowered from the same argument
 types, with `nothing` at the plan port as `prepare` documents, so the plan
@@ -2275,7 +2373,7 @@ partition_plan_kernel(spec::KernelSpec; kwargs...) =
     task_local_storage(() -> prepare(spec; kwargs...), _PLAN_MODE, true)
 
 """
-    partition_plan(kernel::PreparedKernel, args...) -> NamedTuple
+    partition_plan(kernel::PreparedKernel, args...) -> Union{NamedTuple,Nothing}
 
 The plan of a partition kernel prepared with a plan port
 (`plate_partition(…; plan)`): the constant bookkeeping and data of the label among
@@ -2284,7 +2382,10 @@ port), computed from the bound data. The kernel's body reads it from the port
 instead of recomputing it per call, and a derivative carries none of it:
 `kernel(args..., label, partition_plan(kernel, args..., label, nothing))`.
 Compute it once per label and keep it; a label no plate has throws
-`ArgumentError` naming the keys.
+`ArgumentError` naming the keys. A body with nothing to plan (no statement
+that varies with the label alone) reads no plan: its plan is `nothing`. It is
+computed by running the body, so a label no plate has, or a key whose length is
+not its plate's, is refused here as for any other plan.
 """
 function partition_plan(kernel::PreparedKernel, args...)
     planner = lock(_PLAN_LOCK) do
