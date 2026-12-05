@@ -253,10 +253,10 @@ template<class T, class U> T convert_integer(context& ctx, U x) {
       ctx.error = 7; return T{};
     }
   } else {
-    const long double value = static_cast<long double>(x);
-    const long double lower = static_cast<long double>(std::numeric_limits<T>::min());
-    const long double upper = std::is_same<T, bool>::value ? 2 : -lower;
-    if (!std::isfinite(value) || std::trunc(value) != value || value < lower || value >= upper) {
+    // T's bounds are 0, 2 or powers of two, exact in U, so no wider type is needed.
+    const U lower = static_cast<U>(std::numeric_limits<T>::min());
+    const U upper = std::is_same<T, bool>::value ? U(2) : -lower;
+    if (!std::isfinite(x) || std::trunc(x) != x || x < lower || x >= upper) {
       ctx.error = 7; return T{};
     }
   }
