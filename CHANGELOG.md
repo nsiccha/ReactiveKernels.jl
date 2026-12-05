@@ -16,6 +16,20 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.536
+
+`cpp_source(...; runtime = :portable)` frees a loop iteration's temporary
+arrays when the next iteration begins and after the loop, keeping the arrays
+that locals assigned in the loop still hold. Peak storage of one call then
+follows the arrays one iteration keeps live instead of growing with the
+iteration count. This covers authored `while` and `for` loops, scans, plates,
+generator reductions and broadcast element loops. Before, every array a loop
+allocated stayed allocated until the call returned: a `while` loop rebinding a
+1000-element vector held 8 MB after 1000 iterations, where it now holds three
+such vectors (24 KB), and an emitted NUTS transition kept every visited leaf's
+vectors. Values are unchanged, and each iteration still allocates its new
+arrays.
+
 ## 0.1.535
 
 `rk_affine_logistic(lo, hi, u)` takes bounds of any real type, integers

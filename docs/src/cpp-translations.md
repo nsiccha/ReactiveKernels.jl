@@ -56,8 +56,9 @@ later). A local that holds an owned array and is assigned a borrowed input
 stores a copy, so the input is never written. Its value then counts as
 borrowed: writing it raises `CppEmissionError`, as writing the input does,
 also after a conditional or loop on some path through which it may have been
-assigned the input. Each such assignment allocates its copy, released when
-the call returns. The exception runtime has no local for an array that is
+assigned the input. Each such assignment allocates its copy. The portable
+runtime releases a copy made in a loop once no local assigned in the loop
+holds it (0.1.536 and later), any other when the call returns. The exception runtime has no local for an array that is
 owned on one path and borrowed on another, and refuses one.
 
 A called kernel that rebinds its array parameter rebinds only its own: the

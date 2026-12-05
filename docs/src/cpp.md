@@ -283,9 +283,15 @@ end
 ```
 
 Portable local owned arrays preserve aliases; `copy` allocates independent
-storage. Their allocations are released when the call returns, including an
-error return. Temporaries are retained until then, so allocation-heavy loops
-can increase peak memory. Scalar-element array scan carries are supported;
+storage. Their allocations belong to the call and are released when it
+returns, including an error return. A loop releases earlier (0.1.536 and
+later): when each iteration begins and after the loop, it frees what the loop
+has allocated that no local assigned in the loop still holds. That covers
+`while` and `for` loops, scans, plates, generator reductions and a broadcast's
+element loop, so peak storage follows the arrays one iteration keeps live,
+not the iteration count. Each iteration still allocates its new arrays, and
+storage allocated outside a loop stays until return. Scalar-element array
+scan carries are supported;
 owned buffers of tuples or nested arrays are rejected because their object
 lifetimes need additional lowering. Borrowed arrays remain read-only.
 

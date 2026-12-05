@@ -68,9 +68,11 @@ function _cpp_materialize(ctx, broadcast::_CppBroadcast)
         _cpp_line!(child, "$n = rk_cpp::broadcast_length($n, rk_cpp::length($(array.code)));")
     end
     _cpp_line!(child, "auto $out = rk_cpp::filled<$(_cpp_type(T))>($n, $(_cpp_type(T)){});")
+    mark = _cpp_loop_mark!(child)
     _cpp_line!(child, "for (int64_t $i = 1; $i <= $n; ++$i) {")
     append!(child.lines, cell.lines)
     _cpp_store!(child, out, i, value.code)
+    mark === nothing || push!(child.lines, _cpp_loop_release(mark))
     _cpp_line!(child, "}")
     _cpp_line!(child, "return $out;")
     _CppValue(_cpp_wrap(ctx, child.lines, Vector{T}), Vector{T}, true)
@@ -129,10 +131,12 @@ function _cpp_scan!(ctx, op::_AuthoredScanOp{K,A,I,H}, args) where {K,A,I,H}
         I && _cpp_store!(child, out, "1", args[1].code)
     end
     value = _cpp_name!(ctx, :step)
+    mark = _cpp_loop_mark!(child)
     _cpp_line!(child, "for (int64_t $i = 1; $i <= $n; ++$i) {")
     _cpp_line!(child, "  auto $value = $(step.code);")
     _cpp_line!(child, "  $carry = std::get<0>($value);")
     _cpp_store!(child, out, "$offset + $i", "std::get<1>($value)")
+    mark === nothing || push!(child.lines, "  " * _cpp_loop_release(mark, [carry]))
     _cpp_line!(child, "}")
     _cpp_line!(child, "return $out;")
     _CppValue(_cpp_wrap(ctx, child.lines, Vector{T}), Vector{T}, true)
@@ -160,8 +164,10 @@ function _cpp_plate!(ctx, op::_AuthoredPlateOp{K,A}, args) where {K,A}
     T = cell.T
     _cpp_array_element(ctx, T)
     _cpp_line!(child, "auto $out = rk_cpp::filled<$(_cpp_type(T))>($n, $(_cpp_type(T)){});")
+    mark = _cpp_loop_mark!(child)
     _cpp_line!(child, "for (int64_t $i = 1; $i <= $n; ++$i) {")
     _cpp_store!(child, out, i, cell.code)
+    mark === nothing || push!(child.lines, _cpp_loop_release(mark))
     _cpp_line!(child, "}")
     _cpp_line!(child, "return $out;")
     _CppValue(_cpp_wrap(ctx, child.lines, Vector{T}), Vector{T}, true)
@@ -187,15 +193,22 @@ function _cpp_generator_sum(ctx, generator, initial)
     name = _cpp_name!(ctx, :sum)
     init = initial === nothing ? "$(_cpp_type(T)){}" : initial.code
     _cpp_line!(child, "$(_cpp_type(T)) $name = $init;")
+    marks = Any[]
     for (index, sequence, setup) in loops
         append!(child.lines, setup)
         _cpp_line!(child, "for (const auto $index : $sequence) {")
+        push!(marks, _cpp_loop_mark!(child))
     end
     append!(child.lines, body.lines)
     _cpp_line!(child, T <: Integer ?
         "$name = rk_cpp::add<$(_cpp_type(T))>($name, $(value.code));" :
         "$name += $(value.code);")
-    foreach(_ -> _cpp_line!(child, "}"), loops)
+    # Each level's mark follows its index, so the next level's setup is freed
+    # with the iteration that allocated it.
+    for mark in reverse(marks)
+        mark === nothing || push!(child.lines, _cpp_loop_release(mark))
+        _cpp_line!(child, "}")
+    end
     _cpp_line!(child, "return $name;")
     _CppValue(_cpp_wrap(ctx, child.lines, T), T)
 end

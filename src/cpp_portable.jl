@@ -67,6 +67,31 @@ inline void release(context& ctx) {
   }
   ctx.first = nullptr;
 }
+// Whether a value holds the call storage that starts at `p`: an array or
+// matrix handle, or a view of one, by its data pointer (every handle points at
+// its storage's start), a tuple by any field; anything else holds none.
+template<class T> bool holds(const T& value, const void* p);
+template<class T> auto holds_storage(const T& a, const void* p, int)
+    -> decltype(static_cast<const void*>(a.data), bool()) {
+  return static_cast<const void*>(a.data) == p;
+}
+template<class... T> bool holds_storage(const std::tuple<T...>& t, const void* p, int) {
+  return std::apply([p](const auto&... x) { return (holds(x, p) || ...); }, t);
+}
+template<class T> bool holds_storage(const T&, const void*, long) { return false; }
+template<class T> bool holds(const T& value, const void* p) { return holds_storage(value, p, 0); }
+// Frees what the call allocated after `mark` (the newest owners), except the
+// storage one of `roots` holds: a loop iteration's temporaries, while the
+// locals the loop carries keep their values. Owners stay in allocation order.
+template<class... R> void release_to(context& ctx, owner* mark, const R&... roots) {
+  owner** link = &ctx.first;
+  while (*link != mark) {
+    owner* current = *link;
+    if ((holds(roots, current->data) || ...)) { link = &current->next; continue; }
+    *link = current->next;
+    std::free(current->data); std::free(current);
+  }
+}
 template<class T> struct array;
 template<class T> struct view {
   const T* data; int64_t n;
@@ -296,6 +321,34 @@ function _cpp_guard!(ctx, condition, status, exception)
         _cpp_line!(ctx, "if ($condition) throw $exception;")
     end
 end
+
+# A portable loop frees each iteration's temporaries as the next begins: what
+# the call allocated after the loop's mark and no carried local holds
+# (`rk_cpp::release_to`). Peak storage then follows the values one iteration
+# keeps live, not the number of iterations. The exception runtime's
+# `std::vector` frees a value when nothing holds it.
+function _cpp_loop_mark!(ctx)
+    _cpp_is_portable(ctx) || return nothing
+    mark = _cpp_name!(ctx, :loop_mark)
+    push!(ctx.lines, "rk_cpp::owner* $mark = rk_context.first;")
+    mark
+end
+_cpp_loop_release(mark, roots = String[]) =
+    "rk_cpp::release_to(" * join(["rk_context"; mark; roots], ", ") * ");"
+# The C++ storage of the locals of `ctx` holding arrays that the loop `ex`
+# may assign, at any depth: the values an iteration carries to the next one
+# and past the loop. A name `ex` merely shadows only keeps storage longer.
+function _cpp_loop_roots(ctx, ex)
+    roots = String[]
+    for (name, v) in ctx.locals
+        name isa Symbol && v isa _CppValue && _cpp_has_array(v.T) && !(v.T <: AbstractUnitRange) &&
+            _cpp_assigns(ex, name) && !(v.code in roots) && push!(roots, v.code)
+    end
+    sort!(roots)
+end
+_cpp_assigns(ex, name) = ex isa Expr &&
+    ((ex.head in (:(=), :(+=), :(-=), :(*=), :(/=)) && name in _cpp_local_names(ex.args[1])) ||
+     any(x -> _cpp_assigns(x, name), ex.args))
 
 function _cpp_store!(ctx, array, index, value)
     _cpp_line!(ctx, _cpp_is_portable(ctx) ?
