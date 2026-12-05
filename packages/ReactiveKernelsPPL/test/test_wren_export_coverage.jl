@@ -45,25 +45,23 @@ normal(x, m, s) = D.logpdf(D.Normal(m, s), x)
 
 # Each case: the program bound to each data set (a bound plan), its values in
 # Wren's names and in the program's names, and the independent density.
-# `to_wren` defines the model in a module of its own, after `check` began, so
-# its model is evaluated in the latest world.
 # `gradient = :broken` marks a translation Wren evaluates but Enzyme does not
 # differentiate.
 function check(case; gradient = true)
     sources = Expr[]
     for (data, wren_values, rkppl_values, reference) in case
         model = to_wren(data)
-        @test agrees(Base.invokelatest(wren_logjoint, model, wren_values), reference)
+        @test agrees(wren_logjoint(model, wren_values), reference)
         @test agrees(rkppl_logjoint(data, rkppl_values), reference)
         push!(sources, clean(wren_source(data)))
         isempty(wren_values) && continue
         if gradient === :broken
             @test_broken begin
-                g, fd = Base.invokelatest(wren_gradients, model, wren_values)
+                g, fd = wren_gradients(model, wren_values)
                 isapprox(g, fd; rtol = 1e-5, atol = 1e-6)
             end
         elseif gradient
-            g, fd = Base.invokelatest(wren_gradients, model, wren_values)
+            g, fd = wren_gradients(model, wren_values)
             @test isapprox(g, fd; rtol = 1e-5, atol = 1e-6)
         end
     end
@@ -839,9 +837,84 @@ end
     @test plan isa ReactiveKernelsPPL.StructuralPlan
     @test agrees(rkppl_logjoint(plan, values), reference)
     for program in (captured, plan)
-        @test agrees(Base.invokelatest(wren_logjoint, to_wren(program), values), reference)
+        @test agrees(wren_logjoint(to_wren(program), values), reference)
     end
     @test clean(wren_source(captured)) == clean(wren_source(plan))
+end
+
+# One function that translates a program, then evaluates and differentiates
+# the model: it is compiled before `to_wren` runs.
+function in_one_function(program, values)
+    model = to_wren(program)
+    joint = WrenCore.logjoint(model, vnt(values))
+    gradient, differences = wren_gradients(model, values)
+    return joint, gradient, differences
+end
+
+@testset "the function that calls to_wren evaluates its model" begin
+    # `to_wren` defines no method, so the function that called it evaluates
+    # the model it returns without `invokelatest`, submodels included.
+    y, x = [0.4, -0.1, 0.3], [0.2, -0.5, 0.1]
+    mu, tau, z = 0.2, 1.3, [0.1, -0.2, 0.3]
+    plate = normal(mu, 0, 1) + D.logpdf(D.Exponential(1), tau) +
+        sum(normal.(z, mu, tau)) + sum(normal.(y, z, 0.5))
+    sigma, m, k = (; t = 0.9), (; sd = (; t = 1.1, b = 0.2), m = (; a = -0.4)), (; a = 0.3)
+    calls = D.logpdf(D.truncated(D.Normal(0, 1.0), 0, Inf), sigma.t) +
+        D.logpdf(D.truncated(D.Normal(0, 2.0), 0, Inf), m.sd.t) + normal(m.sd.b, 0, 1) +
+        normal(m.m.a, 0, m.sd.t) + normal(k.a, 0, 0.5) +
+        sum(normal.(y, (m.m.a .+ [0.1, 0.2, 0.3]) .+ (k.a .+ [0.0, 0.5, 1.0]) .+ k.a, sigma.t))
+    t, b, a = [0.6, 0.7, 0.8], [-0.3, -0.1, 0.1], [0.05, 0.0, -0.05]
+    cells = D.logpdf(D.Exponential(1.0), 0.8) +
+        sum(D.logpdf.(D.truncated.(D.Normal.(0, 0.8), 0, Inf), t)) + sum(normal.(b, 0, 1)) +
+        sum(normal.(a, 0, 1.0)) + sum(normal.(y, (a .+ x) .+ b, t)) + normal(0.1, sum(b), 1.0)
+    for (program, values, reference) in (
+            (LATENT_PLATE() | (; y), (; mu, tau, z), plate),
+            (CALLS_ONLY | (; y), (; sigma, m, k), calls),
+            (CELL_CALLS(; x) | (; y), (; s = 0.8, col = [vnt((; t = t[i], b = b[i])) for i in 1:3],
+                m = [vnt((; a = a[i])) for i in 1:3], w = 0.1), cells))
+        joint, gradient, differences = in_one_function(program, values)
+        @test agrees(joint, reference)
+        @test isapprox(gradient, differences; rtol = 1e-5, atol = 1e-6)
+    end
+end
+
+# A submodel defined in another module, which binds `widen` to a function of
+# its own. `@rkppl` resolves a submodel's free names in its caller.
+module OtherWiden
+using ReactiveKernelsPPL
+widen(s) = 2.0 * s
+@rkppl wide(s) = begin
+    t ~ Normal(0, widen(s))
+    return t
+end
+end
+using .OtherWiden: wide
+widen(s) = 0.5 * s
+
+const OWN_NAMES = @rkppl begin
+    z ~ wide(1.5)
+    y .~ Normal.(z, widen(1.0))
+end
+
+@testset "a submodel's free names resolve in its caller" begin
+    # Both bodies call this module's `widen`, as the program does, not the
+    # submodel's module's: the translation's density is the program's.
+    case = map((0, 2, 5)) do n
+        y, t = [0.3 - 0.2 * i for i in 1:n], 0.4
+        reference = normal(t, 0, 0.5 * 1.5) + sum(normal.(y, t, 0.5); init = 0.0)
+        (OWN_NAMES() | (; y), (; z = (; t)), (; z = (; t)), reference)
+    end
+    @test check(case) == clean(quote
+        @wren function wide(s)
+            t ~ WrenDists.Normal(0, widen(s))
+            return t
+        end
+        @wren function model(y)
+            z_value = (z ~ wide(1.5))
+            @observe @iid y ~ WrenDists.Normal(z_value, widen(1.0))
+            return nothing
+        end
+    end)
 end
 
 # ── Integer and missing values in these constructs ─────────────────────────
@@ -872,7 +945,7 @@ end
         reference = D.logpdf(D.Gamma(2.0, 1.0), lam) +
             sum(D.logpdf.(D.Poisson(lam), c); init = 0.0) + sum(normal.(x, c, 1.0); init = 0.0)
         plan = PLATE_COUNTS() | (; x)
-        @test agrees(Base.invokelatest(wren_logjoint, to_wren(plan), (; lam, c)), reference)
+        @test agrees(wren_logjoint(to_wren(plan), (; lam, c)), reference)
         @test agrees(rkppl_logjoint(plan, (; lam, c); discrete = (; c)), reference)
         @test clean(wren_source(plan)) == clean(:(@wren function model(x)
             lam ~ WrenDists.Gamma(2.0, 1.0)
@@ -893,7 +966,7 @@ end
             sum(normal.(z, mu, tau)) +
             sum((normal(v, zi, 0.5) for (v, zi) in zip(y, z) if !ismissing(v)); init = 0.0)
         for program in (LATENT_PLATE | (; y), LATENT_PLATE() | (; y))
-            @test agrees(Base.invokelatest(wren_logjoint, to_wren(program), (; mu, tau, z)), reference)
+            @test agrees(wren_logjoint(to_wren(program), (; mu, tau, z)), reference)
             @test clean(wren_source(program)) == clean(:(@wren function model(y)
                 mu ~ WrenDists.Normal(0, 1)
                 tau ~ WrenDists.Exponential(1)
@@ -920,7 +993,7 @@ end
         y, m = [0.1 * k - 0.2 for k in 1:K], 0.4
         reference = normal(m, 0, 1) + D.logpdf(D.MvNormal(fill(m, K), S), y)
         plan = OBSERVED_JOINT(; K, S) | (; y)
-        @test agrees(Base.invokelatest(wren_logjoint, to_wren(plan), (; m)), reference)
+        @test agrees(wren_logjoint(to_wren(plan), (; m)), reference)
         @test agrees(rkppl_logjoint(plan, (; m)), reference)
         @test clean(wren_source(plan)) == clean(wren_source(OBSERVED_JOINT | (; K, S, y)))
         @test clean(wren_source(plan)) == clean(:(@wren function model(y, K, S)
@@ -937,7 +1010,7 @@ end
     x, mu, s = [0.1, 0.5, -0.2], 0.3, 0.7
     reference = normal(mu, 0, 1) + D.logpdf(D.Exponential(1), s) + sum(normal.(x, mu, s))
     plan = scalar() | (; x, mu)
-    @test agrees(Base.invokelatest(wren_logjoint, to_wren(plan), (; s)), reference)
+    @test agrees(wren_logjoint(to_wren(plan), (; s)), reference)
     @test agrees(rkppl_logjoint(plan, (; s)), reference)
     @test clean(wren_source(plan)) == clean(wren_source(scalar | (; x, mu)))
 end

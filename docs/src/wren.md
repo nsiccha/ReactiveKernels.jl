@@ -84,7 +84,7 @@ A dotted statement becomes a loop when its arguments are numbers and vectors, re
 
 [Wren program constructs](wren-constructs.md) covers latents drawn in a `@plate`, `@scan` recurrences, arrays over labels, joint draws and submodel calls.
 
-The function's arguments are the inputs the program reads, in the order its statements first name them. `to_wren` defines the function in a module of its own, in which the names its body reads are those of the program's module; `logistic`, `logit`, `log1pexp`, `logsumexp`, `logaddexp` and `log1mexp` resolve to LogExpFunctions when that module does not bind them. `wren_source` qualifies distribution constructors with `WrenDists`; pass `dists = :WD` for another prefix or `dists = nothing` for none.
+The function's arguments are the inputs the program reads, in the order its statements first name them. `to_wren` builds the model without defining a method, so the function that calls `to_wren` can evaluate and differentiate the model it returns, with no `Base.invokelatest`. Every function's body reads the names of the program's module, a submodel's function included, as `@rkppl` resolves a submodel's free names in its caller. `logistic`, `logit`, `log1pexp`, `logsumexp`, `logaddexp` and `log1mexp` resolve to LogExpFunctions when that module does not bind them. `wren_source` qualifies distribution constructors with `WrenDists`; pass `dists = :WD` for another prefix or `dists = nothing` for none.
 
 `rkppl_source` and `wren_source` return expressions without source lines, for reading. `from_wren` and `to_wren` return the models. WrenCore's `@batch` does not accept an expression whose macro calls carry no source line, so evaluate the printed text of a `wren_source`, or call `to_wren`.
 

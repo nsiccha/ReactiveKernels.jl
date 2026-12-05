@@ -1550,11 +1550,9 @@ function _arguments(t::RKPPLTranslation)
     return arguments
 end
 
-function _wren_function(t::RKPPLTranslation, name::Symbol, macro_name)
-    signature = Expr(:call, name, _arguments(t)...)
-    body = Expr(:block, t.statements..., Expr(:return, :nothing))
-    return _macrocall(macro_name, Expr(:function, signature, body))
-end
+# `function name(inputs...) statements...; return nothing end`.
+_function(t::RKPPLTranslation, name::Symbol) = Expr(:function, Expr(:call, name, _arguments(t)...),
+    Expr(:block, t.statements..., Expr(:return, :nothing)))
 
 const _Translatable = Union{RKPPLModel,RKPPLBoundModel,StructuralPlan}
 
@@ -1564,7 +1562,7 @@ _constructor(dists::Symbol) = name -> Expr(:., dists, QuoteNode(name))
 function wren_source(model::_Translatable; name::Symbol = :model,
         dists::Union{Nothing,Symbol} = :WrenDists)
     t = _translation(_program(model), _constructor(dists), :(WrenCore.independent))
-    main = _wren_function(t, name, Symbol("@wren"))
+    main = _macrocall(Symbol("@wren"), _function(t, name))
     isempty(t.submodels) && return _readable(main)
     # The submodels' functions, each before the functions that call it.
     return _readable(Expr(:block, (d[2] for d in t.submodels)..., main))
@@ -1588,52 +1586,134 @@ function _free_names!(names::Set{Symbol}, ex)
     return names
 end
 
-# Bind in `home` each name `body` reads that `mod` defines, or that
-# `_HOME_NAMES` supplies, other than `skip`. A name two defining modules bind
-# differently cannot be read by both from one module.
-function _bind_free_names!(home::Module, body, mod::Module, skip)
-    for symbol in _free_names!(Set{Symbol}(), body)
-        symbol in skip && continue
-        target = if isdefined(mod, symbol)
-            value = getglobal(mod, symbol)
-            any(m -> Base.isexported(m, symbol) && getglobal(m, symbol) === value, (Base, Core)) &&
-                continue
-            GlobalRef(mod, symbol)
-        elseif haskey(_HOME_NAMES, symbol)
-            _HOME_NAMES[symbol]
-        else
-            continue
-        end
-        if isdefined(home, symbol)
-            getglobal(home, symbol) === getglobal(target.mod, target.name) && continue
-            _refuse("`$symbol` names different values in the modules of the program " *
-                "and of its submodels")
-        end
-        Core.eval(home, Expr(:const, Expr(:(=), symbol, target)))
-    end
+# The module every model `to_wren` returns is evaluated in. WrenCore
+# evaluates a model with a RuntimeGeneratedFunction, whose module needs a
+# method that `RuntimeGeneratedFunctions.init` defines. Defined here, when the
+# extension loads, that method is older than any caller of `to_wren`, so the
+# caller can evaluate the model in the function that made it. The module binds
+# none of the names a model reads: each is a `GlobalRef` into the module that
+# defines it.
+module WrenHome end
+WrenCore.RuntimeGeneratedFunctions.init(WrenHome)
+
+# A translated `@wren` function, made without defining a method: called with
+# the function's arguments, it returns the model `@wren`'s function would.
+# `WrenCore._wren` builds a model's statements and evaluation function the
+# same way, then defines a method returning the model. A method defined at
+# run time is newer than the function that called `to_wren`, which could not
+# call it.
+struct _WrenFunction{N,S,F,C<:Val}
+    name::Symbol
+    statements::S
+    evaluation_fn::F
+    enzyme_copy_argnames::C
+end
+_WrenFunction{N}(name::Symbol, statements::S, evaluation_fn::F, copied::C) where {N,S,F,C} =
+    _WrenFunction{N,S,F,C}(name, statements, evaluation_fn, copied)
+(f::_WrenFunction{N})(args::Vararg{Any,K}) where {N,K} = WrenCore.Model(f.name,
+    NamedTuple{N}(args), f.statements, WrenHome; enzyme_copy_argnames = f.enzyme_copy_argnames,
+    _unsafe_reuse_evaluation_fn = f.evaluation_fn)
+
+# The `_WrenFunction` of `function name(args...) body end`, whose body reads
+# the names of `mod` and calls the functions in `functions`.
+function _wren_model_function(definition::Expr, mod::Module, functions::Dict{Symbol,Any})
+    signature, body = definition.args
+    name, argnames = signature.args[1], Tuple(Symbol[signature.args[2:end]...])
+    body = _called_functions(_home_reads(body, mod, functions, argnames), functions)
+    statements, copied = WrenCore.run_dataflow_analysis(
+        WrenCore.to_wren_exprs(body, WrenHome), Set{Symbol}(argnames))
+    evaluation_fn = WrenCore.make_evaluation_fn(argnames, statements, WrenHome)
+    # Sorted, as `@wren` sorts them, so that one set of names gives one type.
+    return _WrenFunction{argnames}(name, statements, evaluation_fn,
+        Val(Tuple(sort!(collect(Symbol, copied)))))
 end
 
-_qualified(definition::Expr) =
-    Expr(:macrocall, GlobalRef(WrenCore, Symbol("@wren")), definition.args[2:end]...)
+# `body` with each name it reads of `mod`, or of `_HOME_NAMES`, as a
+# `GlobalRef`. A name the function binds anywhere (an argument, a local, a
+# loop or closure variable) stays a name.
+function _home_reads(body, mod::Module, functions::Dict{Symbol,Any}, argnames)
+    bound = _bound_names!(Set{Symbol}(argnames), body)
+    reads = Dict{Symbol,Any}()
+    for symbol in _free_names!(Set{Symbol}(), body)
+        (symbol in bound || haskey(functions, symbol)) && continue
+        ref = _home_name(mod, symbol)
+        ref === nothing || (reads[symbol] = ref)
+    end
+    return _globalized(body, reads)
+end
+
+# `ex` with each name in `reads` replaced by its `GlobalRef` wherever it
+# names a value or a function, a qualified one's module included
+# (`DataAPI.levels(g)`); a keyword, a NamedTuple key, a macro or a field
+# keeps its name. A key written alone, `(; k)`, becomes `k = <GlobalRef>`.
+function _globalized(ex, reads::Dict{Symbol,Any})
+    ex isa Symbol && return get(reads, ex, ex)
+    ex isa Expr || return ex
+    sub(a) = _globalized(a, reads)
+    key(a) = Meta.isexpr(a, (:(=), :kw), 2) && a.args[1] isa Symbol ? Expr(a.head, a.args[1], sub(a.args[2])) :
+        a isa Symbol && haskey(reads, a) ? Expr(:kw, a, reads[a]) : sub(a)
+    ex.head === :macrocall && return Expr(:macrocall, ex.args[1], Any[sub(a) for a in ex.args[2:end]]...)
+    Meta.isexpr(ex, :kw, 2) && return Expr(:kw, ex.args[1], sub(ex.args[2]))
+    ex.head === :parameters && return Expr(:parameters, Any[key(a) for a in ex.args]...)
+    # `(a = v, …)`: a NamedTuple key is a name, not a value.
+    ex.head === :tuple && return Expr(:tuple, Any[a isa Symbol ? sub(a) : key(a) for a in ex.args]...)
+    return Expr(ex.head, Any[sub(a) for a in ex.args]...)
+end
+
+# The `GlobalRef` a name of `mod` is read through; `nothing` for a name Base
+# or Core exports with the same value, which every module reads alike.
+function _home_name(mod::Module, symbol::Symbol)
+    if isdefined(mod, symbol)
+        value = getglobal(mod, symbol)
+        any(m -> Base.isexported(m, symbol) && getglobal(m, symbol) === value, (Base, Core)) &&
+            return nothing
+        return GlobalRef(mod, symbol)
+    end
+    return get(_HOME_NAMES, symbol, nothing)
+end
+
+# Every name `ex` binds anywhere: what `=` and `~` assign, loop, generator
+# and `let` variables (each an `=`), and closure parameters.
+function _bound_names!(out::Set{Symbol}, ex)
+    ex isa Expr || return out
+    if Meta.isexpr(ex, :(=), 2)
+        _assigned_names!(out, ex.args[1])
+    elseif Meta.isexpr(ex, :call, 3) && ex.args[1] === :~
+        _assigned_names!(out, ex.args[2])
+    elseif Meta.isexpr(ex, :->, 2)
+        ReactiveKernelsPPL._param_names!(out, ex.args[1])
+    end
+    foreach(a -> _bound_names!(out, a), ex.args)
+    return out
+end
+_assigned_names!(out::Set{Symbol}, lhs::Symbol) = push!(out, lhs)
+function _assigned_names!(out::Set{Symbol}, lhs::Expr)
+    if lhs.head in (:ref, :(::)) && !isempty(lhs.args)
+        _assigned_names!(out, lhs.args[1])
+    elseif lhs.head in (:tuple, :parameters)
+        foreach(a -> _assigned_names!(out, a), lhs.args)
+    end
+    return out
+end
+_assigned_names!(out::Set{Symbol}, lhs) = out
+
+# `ex` with each call `f(args...)` of a function in `functions` a call of its
+# `_WrenFunction`.
+_called_functions(ex, functions::Dict{Symbol,Any}) = !(ex isa Expr) ? ex :
+    Meta.isexpr(ex, :call) && ex.args[1] isa Symbol && haskey(functions, ex.args[1]) ?
+        Expr(:call, functions[ex.args[1]], Any[_called_functions(a, functions) for a in ex.args[2:end]]...) :
+    Expr(ex.head, Any[_called_functions(a, functions) for a in ex.args]...)
 
 function to_wren(model::_Translatable; name::Symbol = :model)
     program = _program(model)
     t = _translation(program, name -> GlobalRef(WrenDists, name), GlobalRef(WrenCore, :independent))
-    definition = _wren_function(t, name, GlobalRef(WrenCore, Symbol("@wren")))
-    arguments = _arguments(t)
-    # The function is defined in a module of its own, where the names its body
-    # reads are the defining module's: evaluating into that module could
-    # replace a binding of the caller's, and fails in a precompiled package.
-    home = Module(:WrenTranslation)
-    # `@wren` evaluates its model's evaluation function into the module.
-    Core.eval(home, :(eval(x) = Core.eval($home, x)))
-    functions = Set{Symbol}(d[1] for d in t.submodels)
-    _bind_free_names!(home, Expr(:block, t.statements...), program.mod, union(functions, arguments))
-    for (_, sub, mod) in t.submodels
-        _bind_free_names!(home, sub, mod, functions)
+    # Each submodel's function before the functions that call it. Every body
+    # reads the names of the program's module: RKPPL resolves a submodel's
+    # free names in its caller, wherever the submodel is defined.
+    functions = Dict{Symbol,Any}()
+    for (f, definition, _) in t.submodels
+        functions[f] = _wren_model_function(definition.args[end], program.mod, functions)
     end
-    # Each submodel's function before the functions that call it.
-    foreach(d -> Core.eval(home, _qualified(d[2])), t.submodels)
-    Core.eval(home, definition)
-    return Base.invokelatest(getglobal(home, name), (program.values[k] for k in arguments)...)
+    main = _wren_model_function(_function(t, name), program.mod, functions)
+    return main((program.values[k] for k in _arguments(t))...)
 end
