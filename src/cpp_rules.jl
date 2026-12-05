@@ -22,16 +22,17 @@
 # every residual the reverse cut reads (the rule's `stage_residuals`: inputs,
 # the result or intermediates). Enzyme keeps a returned tape value in its own
 # caches until the reverse, so the tape costs no allocation of the rule's own
-# when it is a value: nothing when the reverse cut reads no residual, and the
-# residual itself when it reads one Float64 or Float32 scalar. Any other set of
-# residuals is copied into one heap block, which the reverse reads and frees: a
-# vector has no fixed size, and static Enzyme does not yet accept a struct of
-# several scalars returned as the tape of a function returning void (Enzyme
-# snag `static-c-custom-1a9b45fd`: two doubles are read as {tape, primal}, and a
-# larger struct passed to the reverse by pointer breaks its constant-argument
-# wrapper; reproducers in benchmark/cpp_export/enzyme_custom_rules). A failed
-# portable augmented forward returns a null heap tape, or a zero value tape,
-# and its reverse returns at once: on the null tape, or on the caller's context
+# when it is a value: nothing when the reverse cut reads no residual, the
+# residual itself when it reads one Float64 or Float32 scalar, and a struct of
+# them, one field per residual, when it reads several. The reverse takes the
+# value tape as its last argument, as the C ABI passes it. Static Enzyme accepts
+# a struct tape from libEnzyme `d446e665` (native `dogfood` line) on; earlier
+# builds stop `opt` (Enzyme snag `static-c-custom-1a9b45fd`; reproducers in
+# benchmark/cpp_export/enzyme_custom_rules). Any other set of residuals, a
+# vector or an integer among them, is copied into one heap block, which the
+# reverse reads and frees: a vector has no fixed size. A failed portable
+# augmented forward returns a null heap tape, or a zero value tape, and its
+# reverse returns at once: on the null tape, or on the caller's context
 # error, which the portable runtime never clears. The reverse takes the
 # result's cotangent from its shadow and zeroes the shadow. Scalar rules retain
 # the partials from their joint value/partials cut; reverse contracts these
@@ -60,6 +61,13 @@ function _cpp_rule_kind(T)
 end
 
 _cpp_operand(ctx, x) = _cpp_value(ctx, x isa _CppValue ? x : _cpp_literal(ctx, x))
+
+# The tape form for the residuals the reverse cut reads (see "Lifetimes").
+function _cpp_rule_tape_kind(residuals)
+    isempty(residuals) && return :none
+    all(r -> r.T in _CPP_RULE_SCALAR, residuals) || return :heap
+    length(residuals) == 1 ? :value : :struct
+end
 
 _cpp_rule_differentiable(::DerivativeRule{Name,N,Inputs,Primal,Forward,Reverse,Staged,
         PO,FO,RO,SO,LO,Result,D}) where
@@ -239,15 +247,26 @@ function _cpp_rule_functions!(ctx, rule, types)
             _cpp_line!(augment, "auto&& $n = $(r.code);")
             push!(residuals, _CppValue(n, r.T))
         end
-        # The tape (see "Lifetimes" above): none, one scalar by value, or a heap block.
-        tape_kind = isempty(residuals) ? :none :
-            length(residuals) == 1 && only(residuals).T in _CPP_RULE_SCALAR ? :value : :heap
-        tape_type, error_tape = tape_kind === :none ? ("void", "") :
-            tape_kind === :value ? (_cpp_type(only(residuals).T), _cpp_type(only(residuals).T) * "(0)") :
+        # The tape (see "Lifetimes" above): none, one scalar by value, a struct of
+        # scalars by value, or a heap block.
+        tape_kind = _cpp_rule_tape_kind(residuals)
+        tape_type, error_tape = if tape_kind === :none
+            ("void", "")
+        elseif tape_kind === :value
+            (_cpp_type(only(residuals).T), _cpp_type(only(residuals).T) * "(0)")
+        elseif tape_kind === :struct
+            record = _cpp_name!(ctx, Symbol(ctx.helpers.prefix, :_rule_, Name, :_tape))
+            fields = join(("$(_cpp_type(r.T)) r$(k - 1);" for (k, r) in enumerate(residuals)), " ")
+            push!(definitions, "struct $record { $fields };\n")
+            (record, record * "{}")
+        else
             ("void*", "nullptr")
+        end
         lines = String[]
         if tape_kind === :value
             push!(lines, "return $(only(residuals).code);")
+        elseif tape_kind === :struct
+            push!(lines, "return $tape_type{$(join(("$(_cpp_type(r.T))($(r.code))" for r in residuals), ", "))};")
         elseif tape_kind === :heap
             size = _cpp_name!(augment, :tape_bytes)
             push!(lines, "std::size_t $size = 0;")
@@ -302,6 +321,12 @@ function _cpp_rule_functions!(ctx, rule, types)
             e, n = element(r.T), _cpp_name!(reverse, name)
             push!(lines, "$e $n = $tape;")
             back.locals[name] = _CppValue(n, r.T)
+        elseif tape_kind === :struct
+            for (k, (name, r)) in enumerate(zip(signature, residuals))
+                e, n = element(r.T), _cpp_name!(reverse, name)
+                push!(lines, "$e $n = $tape.r$(k - 1);")
+                back.locals[name] = _CppValue(n, r.T)
+            end
         elseif tape_kind === :heap
             cursor = _cpp_name!(reverse, :tape_cursor)
             push!(lines, "const unsigned char* $cursor = static_cast<const unsigned char*>($tape);")

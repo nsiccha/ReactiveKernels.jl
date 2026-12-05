@@ -16,6 +16,26 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.538
+
+`cpp_source` derivative-rule adapters whose reverse reads two or more
+`Float64`/`Float32` scalars return them to static Enzyme as a struct by value,
+instead of one `malloc` in the augmented forward and one `free` in the
+reverse on every rule call of every gradient. This covers
+`rk_affine_logistic` and the incomplete-gamma tail rules. On a sum of
+`rk_affine_logistic`, a gradient allocates nothing of the adapter's own and
+runs 3.9 times as fast as with the heap tape at n = 1000, and about twice as
+fast as ordinary Enzyme. In the portable runtime, a failed augmented forward
+returns a zero struct, and its reverse returns at once, giving an exact zero
+gradient. Rules with a vector or integer residual keep the heap tape, with
+unchanged code.
+
+- **Breaking:** compiling such an export with static Enzyme needs libEnzyme
+  `d446e665` (native `dogfood` line) or later. Earlier builds stop `opt`
+  (Enzyme snag `static-c-custom-1a9b45fd`; `9b12ed29` traps on two doubles
+  and aborts on three). Rebuild the `LLVMEnzyme` plugin from `dogfood` at
+  `d446e665` or later.
+
 ## 0.1.537
 
 A dotted literal power such as `x .^ 2` allocates nothing under

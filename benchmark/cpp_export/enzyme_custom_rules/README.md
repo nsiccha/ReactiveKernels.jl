@@ -23,13 +23,17 @@ The historical results below used clang++-21, opt-21 and static libEnzyme `6290f
 - The tape is whatever the augmented forward returns; Enzyme caches it and
   passes it to the reverse as its last argument. One `double` returned by
   value works (`scalar_tape.cpp`), and a `void` augmented forward has no tape.
-  A struct of scalars returned by value fails with libEnzyme `9b12ed29`
-  (Enzyme snag `static-c-custom-1a9b45fd`): two doubles are read as
-  {tape, primal} and opt crashes (`struct_tape_two.cpp`); three, returned
-  through sret and passed to the reverse `byval`, break the constant-argument
-  wrapper (`Attribute 'readonly' applied to incompatible type!`,
-  `struct_tape_three.cpp`). RK's adapters therefore return no tape, one
-  scalar residual by value, or a heap block for any other residuals.
+  A struct of scalars returned by value works from libEnzyme `d446e665`
+  (native `dogfood` line; Enzyme snag `static-c-custom-1a9b45fd`) in every
+  C-ABI form: two doubles split into two registers (`struct_tape_two.cpp`),
+  three returned through sret and passed to the reverse `byval`
+  (`struct_tape_three.cpp`), and two floats packed into one register. Earlier
+  builds stop opt: with `9b12ed29`, two doubles are read as {tape, primal}
+  and opt traps, and three break the constant-argument wrapper
+  (`Attribute 'readonly' applied to incompatible type!`). RK's adapters
+  return no tape, one scalar residual by value, a struct of several scalar
+  residuals by value, or a heap block for any other residuals (a vector or
+  an integer among them).
 - Floating-point arguments by value fail in three cases (Enzyme snag
   `static-enzyme-c-80a1b07f`):
   - a constant argument (`case_two_const.cpp`): the module fails verification;
@@ -77,8 +81,8 @@ iterative solve.
 
 `tape_timing.jl` writes `l1pe.cpp`, a sum of `rk_log1pexp` over a vector: one
 registered call per element, whose reverse reads one scalar residual.
-`tape_timing.sh` times one gradient with the registration and without it and
-counts its mallocs (`malloc_counter.cpp`). Before RK 0.1.532 the adapter
+`tape_timing.sh <dir> <plugin> l1pe` times one gradient with the registration
+and without it and counts its mallocs (`malloc_counter.cpp`). Before RK 0.1.532 the adapter
 copied that scalar into a heap tape; since, it returns it by value. Median of
 the medians of three runs of 21 rounds of 2000 gradients, gordito, one CPU,
 host load about 31 on 32 CPUs (5 December 2026), libEnzyme `9b12ed29`
@@ -96,3 +100,28 @@ times as slow as ordinary Enzyme; the scalar tape allocates nothing of its
 own and is as fast as ordinary Enzyme within this host's noise. The remaining
 n + 2 mallocs are ordinary Enzyme's, the same with and without the rule.
 Gradients match the logistic function to 2.2e-16 in every build.
+
+## Struct tape by value
+
+`tape_timing.jl` also writes `affl.cpp`, a sum of
+`rk_affine_logistic(-1, 2, q[i])`: one registered call per element, whose
+reverse reads three scalar residuals (the partials in `lo`, `hi` and `u`).
+`tape_timing.sh <dir> <plugin> affl` times it. Before RK 0.1.538 the adapter
+copied the three partials into a heap tape; since, it returns them as a
+struct by value. The heap emission is RK 0.1.535's, and every build uses
+libEnzyme `d446e665` for LLVM 21. Median of the medians of three runs of 21
+rounds of 2000 gradients, gordito, one CPU, host load about 25 to 30 on 32
+CPUs (5 December 2026). Ordinary Enzyme pools the unregistered builds of both
+emissions.
+
+| n | Heap tape (ns) | Struct tape (ns) | Ordinary Enzyme (ns) | Mallocs per gradient |
+| ---: | ---: | ---: | ---: | --- |
+| 10 | 71.7 | 42.5 | 89.3 | 11, 1, 1 |
+| 100 | 1494 | 398 | 869 | 101, 1, 1 |
+| 1000 | 15749 | 4085 | 7850 | 1001, 1, 1 |
+
+The struct tape allocates nothing of its own: the remaining malloc is
+ordinary Enzyme's, the same with and without the rule. It is 1.7 to 3.9 times
+as fast as the heap tape, about 11.7 ns less per call at n = 1000, and about
+twice as fast as ordinary Enzyme, which differentiates the rule's primal.
+Gradients match the exact partial to 2.2e-16 in every build.

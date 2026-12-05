@@ -69,9 +69,13 @@ end
         @test occursin("_rule_scalar_square_augment", source)
         @test occursin("_rule_scalar_square_reverse", source)
         @test !occursin("__RK_CPP_ERROR_RETURN__", source)
-        # The tape (src/cpp_rules.jl, "Lifetimes"): two partials are a heap
-        # block; one partial, the integer input's being dropped, is the value.
-        @test occursin("static void* rk_scalar64_rule_scalar_square_augment(", source)
+        # The tape (src/cpp_rules.jl, "Lifetimes"): two partials are a struct
+        # by value, in the inputs' precision; one partial, the integer input's
+        # being dropped, is the value.
+        @test occursin("struct rk_scalar64_rule_scalar_square_tape { double r0; double r1; };", source)
+        @test occursin("static rk_scalar64_rule_scalar_square_tape rk_scalar64_rule_scalar_square_augment(", source)
+        @test occursin("struct rk_scalar32_rule_scalar_square_tape { float r0; float r1; };", source32)
+        @test !occursin("tape_buffer", source) && !occursin("tape_buffer", source32)
         @test occursin("static double rk_mixed_rule_mixed_integer_scale_augment(", mixed)
         @test !occursin("tape_buffer", mixed)
         @test occursin("static float rk_cube32_rule_scalar_cube_augment(", cube32)
