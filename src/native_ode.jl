@@ -62,25 +62,34 @@ inputs (an unsuccessful return code, or the limit exceeded) throws
 `ReactiveKernels.ODESolveFailure`, a `ReactiveKernels.NumericalFailure`: a
 sampler target may answer `-Inf` there, as Stan rejects such a proposal.
 
-The RHS returns a state-length vector and reads its arguments without mutating
-them. Extra arguments may be floating scalars or arrays, integer scalars or
-arrays, and tuples or named tuples of these. Inputs remain read-only, including
-on failure. Numeric states, times, and floating arguments are packed as Float64.
-The RHS must also accept dual-number states and floating arguments, because
-the solver's Newton Jacobian and the forward sensitivities below evaluate it
-with ForwardDiff numbers.
-The current adapter differentiates floating parameters packed through `args`.
-Active parameters captured only in `f` are unsupported: the scalar-decay
-reproducer `benchmark/repro_native_bdf_captured_rhs.jl` yields a zero gradient
-instead of its nonzero analytic derivative. A closure is valid for primal
-evaluation; move its active parameters into `args` for this adapter's Reverse.
+The RHS returns a state-length vector and reads its arguments and captured
+values without mutating them. Extra arguments may be floating scalars or
+arrays, integer scalars or arrays, and tuples or named tuples of these. `f`
+may be a closure or a callable struct. Every floating value the RHS reads,
+passed in `args` or captured by `f`, participates in differentiation: the
+adapter packs all of them into one parameter vector. Captured values, and
+passed ones, may also be closures, `Core.Box`es of reassigned variables,
+arrays of such values, and structs whose type parameters are the declared
+types of their fields; values without floating data are used as they are. A
+value of another type that holds floating data, such as a struct with a
+`Float64` field, is evaluated normally, but differentiating the call throws
+`ArgumentError` instead of dropping that value's derivative: pass its floating
+values in `args`, or capture those values themselves. Inputs remain read-only,
+including on failure. Numeric states, times, and floating arguments are packed
+as Float64, captured ones included: each RHS evaluation rebuilds `f` and
+`args` from those packed values, around dual numbers in the sensitivity
+solve, so the primal and sensitivity solves evaluate the same function. The RHS must also accept
+dual-number states and floating arguments, because the solver's Newton
+Jacobian and the forward sensitivities below evaluate it with ForwardDiff
+numbers.
 Ordinary native Enzyme Reverse uses SciMLSensitivity's
 `ForwardDiffSensitivity()`: the solver integrates the sensitivities with respect
 to the initial state and every packed floating value as dual numbers, and its
 error test covers them as well as the states. Gradient accuracy therefore
 follows the caller tolerances, comparably to CVODES with sensitivity error
 control. A gradient costs one dual solve per chunk of at most 12 packed
-floating values, data included, plus one per chunk of at most 12 states. No
+floating values, data and captured values included, plus one per chunk of at
+most 12 states. No
 consumer AD rule or activity setting is required. Initial and output times
 participate in differentiation.
 

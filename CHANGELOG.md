@@ -16,6 +16,41 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.531
+
+- `rk_ode_bdf_tol` and `rk_ode_rk45_tol` differentiate the floating values
+  their RHS captures. Before, an RHS closure such as `(t, u) -> -p[1] .* u`
+  evaluated correctly, but ordinary Enzyme Reverse gave its captured `p` a
+  zero gradient (`0.0` where the analytic derivative is
+  `-0.8243611679791535`): the library's forward sensitivities differentiate
+  only the initial state and the parameter vector, and the adapter packed only
+  `args` into that vector. It now packs every floating value the RHS reads,
+  in `args` or in the fields of `f` (a closure's captured variables, nested
+  closures, `Core.Box`es of reassigned variables, named tuples, arrays of
+  such values, and structs whose type parameters are their fields' declared
+  types), and rebuilds `f` and `args` from the packed values at each RHS
+  evaluation, around dual numbers in the sensitivity solve. Values and
+  gradients of RHS functions that capture nothing are unchanged. Captured
+  floating data counts toward the gradient's dual solves, as `args` data does.
+  `args` accepts the same values as captures.
+- **Breaking** for code that differentiates an RHS capturing floating data
+  in a type that cannot hold a dual number, such as a struct with a `Float64`
+  field: its value is evaluated as before, but its gradient now throws
+  `ArgumentError` instead of silently dropping that data's derivative. Pass
+  those values in `args` as floating scalars, arrays, tuples or named tuples,
+  or capture those values themselves. With registered Enzyme 0.13.221 the
+  `rk_ode_rk45_tol` gradient raises Enzyme's `MixedReturnException` there
+  instead.
+- **Breaking** with registered Enzyme (0.13.221 measured) on Julia 1.10: an
+  `rk_ode_bdf_tol` gradient whose RHS reads an integer array beside floating
+  data, such as `args` holding `(rates = rates, order = [2, 1])` or a closure
+  capturing such a table, raises `EnzymeRuntimeActivityError` (static
+  activity: a `Vector{Int}` reloaded from a constant slot meets active
+  data; Enzyme snag `registered-enzym-dfd26381`). 0.1.525 differentiated the
+  `args` form. Enzyme's `dogfood` line differentiates both, measured at
+  `8d569e33` with its declared libEnzyme build; `rk_ode_rk45_tol`
+  differentiates both with either Enzyme.
+
 ## 0.1.530
 
 A plate whose cells return arrays prepares type stable when its cell program

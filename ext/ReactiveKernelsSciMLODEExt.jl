@@ -75,6 +75,16 @@ SciMLBase.__init(prob::ODEProblem, budget::OutputBudget; kwargs...) =
 _primal(s::AbstractFloat) = Float64(s)
 _primal(s::Real) = Float64(SciMLBase.value(s))
 
+# Parameter packing. The library's sensitivity differentiates the solution with
+# respect to the initial state and the parameter vector `p` only: the RHS
+# function it is given is a constant to it, so a value the RHS captures would get
+# no derivative. The adapter therefore packs every floating value the RHS reads,
+# from `args` and from the fields of `f` itself (a closure's captured variables,
+# a callable struct's fields), into `p`, and the RHS reads them back from `p`.
+# Every evaluation rebuilds `f` and `args` from `p`, so the problem's RHS holds
+# no floating data of its own and the primal and sensitivity solves evaluate the
+# same function. Forward sensitivities evaluate it with dual-number `p`, which
+# rebuilds `f` around dual numbers.
 struct ScalarLayout
     offset::Int
 end
@@ -82,9 +92,81 @@ struct ArrayLayout{N}
     offset::Int
     dims::NTuple{N,Int}
 end
-struct IntegerLayout{T}
+# A value without floating data, used as it is.
+struct ConstantLayout{T}
     value::T
 end
+# An array of non-floating elements that may hold floating data (an array of
+# arrays or of named tuples), one layout per element.
+struct ElementsLayout{A}
+    layouts::A
+end
+# A struct of type `T`, a closure included, rebuilt from its fields' layouts.
+struct StructLayout{T,F}
+    fields::F
+end
+StructLayout{T}(fields::F) where {T,F} = StructLayout{T,F}(fields)
+# A closure's box of a reassigned captured variable, rebuilt around its contents.
+struct BoxLayout{L}
+    contents::L
+end
+# A value whose type the adapter cannot rebuild around dual numbers;
+# `floating` records whether it holds floating data the RHS could read.
+struct OpaqueLayout{T}
+    value::T
+    floating::Bool
+end
+
+# Whether a value of type `T` cannot hold floating data, decided from the type.
+_float_free(T::Type) = _float_free(T, Any[])
+function _float_free(@nospecialize(T::Type), seen::Vector{Any})
+    T <: AbstractFloat && return false
+    T <: Union{Integer,Symbol,AbstractString,AbstractChar,Nothing,Missing,Type,Module} &&
+        return true
+    Base.issingletontype(T) && return true
+    isconcretetype(T) || return false
+    T <: AbstractArray && return _float_free(eltype(T), seen)
+    T <: Core.Box && return false
+    isprimitivetype(T) && return true
+    any(S -> S === T, seen) && return true
+    push!(seen, T)
+    all(i -> _float_free(fieldtype(T, i), seen), 1:fieldcount(T))
+end
+
+# Whether a field declared with type `D` keeps its value's type when its struct
+# is rebuilt: a concrete declared type, other than a closure's box.
+_fixed(@nospecialize(D)) = isconcretetype(D) && D !== Core.Box
+
+# Whether a value of struct type `T` can be rebuilt around dual numbers: each
+# type parameter is the declared type of one of its fields, as for every field
+# of a closure, so the rebuilt fields determine the rebuilt type, and no field
+# of a fixed type holds floating data, which a dual number could not replace.
+function _rebuildable(@nospecialize(T::Type))
+    (isconcretetype(T) && isstructtype(T) && fieldcount(T) > 0) || return false
+    body = Base.unwrap_unionall(Base.typename(T).wrapper)
+    declared = fieldtypes(body)
+    all(P -> any(D -> D === P, declared), body.parameters) &&
+        all(D -> !_fixed(D) || _float_free(D), declared)
+end
+
+# Whether value `x` holds floating data, for a value the adapter cannot rebuild.
+_holds_float(x) = _holds_float(x, IdDict{Any,Nothing}())
+function _holds_float(x, seen::IdDict{Any,Nothing})
+    x isa AbstractFloat && return true
+    _float_free(typeof(x)) && return false
+    if ismutable(x)
+        haskey(seen, x) && return false
+        seen[x] = nothing
+    end
+    if x isa AbstractArray
+        for i in eachindex(x)
+            isassigned(x, i) && _holds_float(x[i], seen) && return true
+        end
+        return false
+    end
+    any(i -> isdefined(x, i) && _holds_float(getfield(x, i), seen), 1:nfields(x))
+end
+
 function _pack!(p, x::AbstractFloat)
     push!(p, x)
     ScalarLayout(length(p))
@@ -96,28 +178,82 @@ function _pack!(p, x::AbstractArray{<:AbstractFloat})
     end
     ArrayLayout(offset, size(x))
 end
-_pack!(p, x::Integer) = IntegerLayout(x)
-_pack!(p, x::AbstractArray{<:Integer}) = IntegerLayout(copy(x))
+_pack!(p, x::Integer) = ConstantLayout(x)
+_pack!(p, x::AbstractArray{<:Integer}) = ConstantLayout(copy(x))
 _pack!(p, x::Tuple) = map(v -> _pack!(p, v), x)
 _pack!(p, x::NamedTuple) = map(v -> _pack!(p, v), x)
+_pack!(p, x::Core.Box) = isdefined(x, :contents) ?
+    BoxLayout(_pack!(p, x.contents)) : OpaqueLayout(x, false)
+_pack_elements(p, x::AbstractArray) = map(v -> _pack!(p, v), x)
+# Every other value, decided by its type. A field of a fixed type keeps its
+# value, which holds no floating data; a closure's fields are all type
+# parameters, except the box of a reassigned variable.
+@generated function _pack!(p, x::T) where {T}
+    _float_free(T) && return :(ConstantLayout(x))
+    T <: AbstractArray && return :(ElementsLayout(_pack_elements(p, x)))
+    _rebuildable(T) || return :(OpaqueLayout(x, _holds_float(x)))
+    declared = fieldtypes(Base.unwrap_unionall(Base.typename(T).wrapper))
+    fields = map(1:fieldcount(T)) do i
+        _fixed(declared[i]) ? :(ConstantLayout(getfield(x, $i))) :
+            :(_pack!(p, getfield(x, $i)))
+    end
+    :(StructLayout{$T}(($(fields...),)))
+end
 
 _unpack(s::ScalarLayout, p) = p[s.offset]
 function _unpack(s::ArrayLayout, p)
     n = prod(s.dims)
     reshape(p[(s.offset + 1):(s.offset + n)], s.dims)
 end
-_unpack(s::IntegerLayout, p) = s.value
+_unpack(s::ConstantLayout, p) = s.value
+_unpack(s::ElementsLayout, p) = map(v -> _unpack(v, p), s.layouts)
 _unpack(s::Tuple, p) = map(v -> _unpack(v, p), s)
 _unpack(s::NamedTuple, p) = map(v -> _unpack(v, p), s)
+_unpack(s::StructLayout{T}, p) where {T} = _rebuild(T, _unpack(s.fields, p))
+_unpack(s::BoxLayout, p) = Core.Box(_unpack(s.contents, p))
+# Primal parameters read an opaque value as it is. Dual-number parameters, which
+# only a sensitivity solve passes, cannot reach its floating data.
+_unpack(s::OpaqueLayout, p::AbstractVector{Float64}) = s.value
+_unpack(s::OpaqueLayout, p) = s.floating ? _opaque_failure(s.value) : s.value
 
-struct NormalizedRHS{F,S}
-    f::F
+# Values of the fields, then the type, of struct type `T` rebuilt around `fields`.
+@generated function _rebuild(::Type{T}, fields::Tuple) where {T}
+    wrapper = Base.typename(T).wrapper
+    body = Base.unwrap_unionall(wrapper)
+    declared = fieldtypes(body)
+    types = fieldtypes(fields)
+    parameters = map(P -> types[findfirst(D -> D === P, declared)], body.parameters)
+    # A type without parameters, such as a closure whose only field is a box,
+    # is itself the rebuilt type.
+    R = isempty(parameters) ? T : try
+        wrapper{parameters...}
+    catch
+        return :(_rebuild_failure($T, fields))
+    end
+    all(i -> types[i] <: fieldtype(R, i), eachindex(types)) ||
+        return :(_rebuild_failure($T, fields))
+    Expr(:new, R, (:(fields[$i]) for i in eachindex(types))...)
+end
+
+@noinline _opaque_failure(value) = throw(ArgumentError(string(
+    "the native ODE gradient cannot differentiate the floating data in a value of type ",
+    typeof(value), " that the RHS captures or receives in args, because its type ",
+    "cannot be rebuilt around dual numbers; pass those values as floating scalars, ",
+    "arrays, tuples or named tuples in args, or capture those values themselves")))
+@noinline _rebuild_failure(::Type{T}, fields) where {T} = throw(ArgumentError(string(
+    "the native ODE gradient cannot rebuild a value of type ", T,
+    " around fields of types ", join(map(typeof, fields), ", "),
+    "; pass its floating values as floating scalars, arrays, tuples or named tuples ",
+    "in args, or capture those values themselves")))
+
+struct NormalizedRHS{S}
     layout::S
 end
 function (r::NormalizedRHS)(du, u, p, s)
     a, b = p[1], p[2]
     width = b - a
-    dy = r.f(a + s * width, u, _unpack(r.layout, p)...)
+    f, args = _unpack(r.layout, p)
+    dy = f(a + s * width, u, args...)
     dy isa AbstractVector && length(dy) == length(du) ||
         throw(DimensionMismatch("native ODE RHS must return a state-length vector"))
     for j in eachindex(du)
@@ -177,8 +313,7 @@ function _native_ode_tol(alg::SciMLBase.AbstractODEAlgorithm, f::F,
     name = _name(alg)
     _check(name, y0, t0, ts, rt, at, mx)
     p = Float64[t0, last(ts)]
-    layout = _pack!(p, args)
-    rhs = NormalizedRHS(f, layout)
+    rhs = NormalizedRHS(_pack!(p, (f, args)))
     # Packing both time endpoints into p exposes the affine domain map to the
     # library's existing parameter sensitivity. Query-time arithmetic below
     # then exposes every observation time to ordinary Reverse as well.
