@@ -66,12 +66,20 @@ program built twice compiles once.
 The generated plate reverse (`with_plate_reverse(true)`) takes its rule again
 in these cases:
 
-- a summed plate ending in `_plate_finish_total`;
+- a summed plate ending in `_plate_finish_total`, also where it sums the
+  totals of plates nested in its cells;
 - a one-argument `_native_exp`, differentiated as `exp`;
 - an ordinary loop over a plate's owned cells, with an unrebound coordinate;
 - a cell whose arithmetic keeps an `identity` call from a checked source
   boundary, both in the vectorized cell schedule and in a quotient's range
   proof.
+
+The rule chooses its schedule (one pass or two, and its tape) by a branch
+plate's unswitched arms. The per-cell branch kept beside them since 0.1.494,
+which runs only where the condition is not proved invariant, no longer makes
+a likelihood such as `y .~ Normal.(a .+ x .+ sd .* z[group], sigma)` tape
+every entry of its gathered operand in one pass when there are more groups
+than rows.
 
 `plate_reverse_report` names the checked arm of a type-guarded plate
 (`_PR_CHECKED_ARM`) and leaves that arm to the backend. That arm runs only for
