@@ -16,6 +16,19 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.537
+
+A dotted literal power such as `x .^ 2` allocates nothing under
+`prepare_nonallocating`. Julia lowers it to `broadcasted(literal_pow, ^, x,
+Val(2))`, and Base's `broadcastable` holds `^` and `Val(2)` in two mutable
+`Ref`s that escaped into the step's broadcast: 16 B each time the power ran,
+so inside a scan at every step. The program now holds each function or
+literal `Val` operand of a broadcast in an immutable zero-dimensional array,
+which broadcasts as `Ref` does. HmmGaussian and HmmExample in
+ReactiveKernelsPPLExamples allocated 16 B per scan step and now allocate
+nothing at any length. Values and gradients equal those of `prepare`, and the
+stable rewrite of `exp(x)^k` still applies.
+
 ## 0.1.536
 
 `cpp_source(...; runtime = :portable)` frees a loop iteration's temporary

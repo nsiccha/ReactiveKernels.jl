@@ -1353,3 +1353,44 @@ end
         @test ad_value_and_gradient(reverse, args...) == ad_value_and_gradient(reference, args...)
     end
 end
+
+module NaadLiteralPower
+using ReactiveKernels
+const TOP = @kernel naad_literal_power(x::Vector{Float64}, w::Vector{Float64}) = begin
+    e = w .* x .- 0.5 .* x .^ 2 .+ x .^ -1
+    total::Float64 = sum(e)
+end
+const SCAN = @kernel naad_literal_power_scan(w::Vector{Float64}, xs::Vector{Float64},
+                                             g0::Vector{Float64}) = begin
+    outs::Vector{Float64} = scan(xs; init = g0) do carry, x
+        next = 0.5 .* carry .+ w .* x .- 0.01 .* carry .^ 3
+        (next, sum(next .^ 2))
+    end
+    total::Float64 = sum(outs)
+end
+end
+
+@testset "reverse through dotted literal powers held without a Ref" begin
+    # The non-allocating program holds `x .^ 2`'s `^` and `Val(2)` in an
+    # immutable zero-dimensional array instead of Base's `Ref`s.
+    x = [0.1, 0.2, 0.3]
+    w = [1.0, 2.0, 3.0]
+    args = (x, w)
+    reference = prepare_ad(prepare(NaadLiteralPower.TOP; have = (:x, :w), want = :total),
+                           NA_AD_BACKEND, args...; active = (:x, :w))
+    reverse = prepare_ad(prepare_nonallocating(NaadLiteralPower.TOP; have = (:x, :w),
+                                               want = :total),
+                         NA_AD_BACKEND, args...; active = (:x, :w))
+    @test ad_value_and_gradient(reverse, args...) == ad_value_and_gradient(reference, args...)
+    have = (:w, :xs, :g0)
+    ordinary = prepare(NaadLiteralPower.SCAN; have, want = :total)
+    nonallocating = prepare_nonallocating(NaadLiteralPower.SCAN; have, want = :total)
+    for n in (1, 2, 17)
+        args = (w, [sin(0.7t) for t in 1:n], [0.1, -0.2, 0.3])
+        reference = prepare_ad(ordinary, NA_AD_BACKEND, args...; active = (:w, :g0))
+        reverse = prepare_ad(nonallocating, NA_AD_BACKEND, args...; active = (:w, :g0))
+        value, gradient = ad_value_and_gradient(reference, args...)
+        @test ad_value_and_gradient(reverse, args...) == (value, gradient)
+        @test ad_value_and_gradient(reverse, args...) == (value, gradient)
+    end
+end
