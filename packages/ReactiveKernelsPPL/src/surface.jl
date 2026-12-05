@@ -2256,14 +2256,20 @@ function _plan_rkppl(ast, nested_broadcasts::Set{Symbol}, input_data::Set{Symbol
             push!(paramsyms, p.name)
             continue
         end
-        detshape[s.lhs] === :scalar || _sfail(
-            "deterministic density factor $(s.lhs) needs a scalar definition; " *
-            "a vector definition takes an elementwise factor " *
-            "(`$(s.lhs) .~ Normal.(0, s)`) or a joint `MvNormal` / " *
-            "`MvNormalCholesky` / `MvTDist` / `MvTDistCholesky` factor, or " *
-            "`.~` observes a data-derived vector")
+        refusal = _univariate_factor_refusal(s)
+        detshape[s.lhs] === :scalar ||
+            _sfail("$refusal (`$(s.lhs)` is $(_shape_phrase(detshape[s.lhs])))")
         _external_rhs(s.rhs) && _sfail(
             "deterministic density factor $(s.lhs) needs an admitted scalar distribution")
+        # A model-level value lowering cannot prove to be a number
+        # (`sums = C * phi`) is checked where the graph computes it.
+        leaves = Symbol[]
+        canonmap[s.lhs] = _number_checked(canonmap[s.lhs], ctx, leaves,
+            QuoteNode(Symbol(refusal)))
+        for name in leaves
+            any(p -> first(p) === name, ctx.number_arguments) ||
+                push!(ctx.number_arguments, name => refusal)
+        end
         rhs = _scalar_prior_call(s.lhs, s.rhs, ctx)
         p = _lower_parameter(s.lhs, rhs, owned_coefs, ctx.matrices)
         push!(factor_params, p)
@@ -15062,6 +15068,17 @@ function _one_distribution_number(what, call::Expr, a, whole, ctx; named::Bool)
     return named ? _named_argument_value(_argument_value_calls(checked), ctx) :
         checked
 end
+
+# `~` scores one draw (principle `julian-model-syntax`; decision `0msbald`):
+# an undotted univariate law over a definition needs that definition to be a
+# number. The refusal names the elementwise and joint spellings of a law over
+# a vector.
+_univariate_factor_refusal(s) = _author_names(
+    "deterministic density factor $(s.lhs): `~` scores one draw, and " *
+    "`$(s.rhs)` draws one number, so `$(s.lhs)` must be a number. Write " *
+    "`$(s.lhs) .~ $(_dotted_spelling(s.rhs))` for one draw per element, or a " *
+    "joint law over the whole vector (`MvNormal`, `MvNormalCholesky`, " *
+    "`MvTDist`, `MvTDistCholesky`)")
 
 _shape_phrase(shape::Symbol) = shape === :vector ? "one value per observation" :
     shape === :matrix ? "a matrix" : shape === :array ? "an array" :

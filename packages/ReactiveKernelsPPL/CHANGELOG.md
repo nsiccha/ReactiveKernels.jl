@@ -16,6 +16,23 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.1.342
+
+An undotted univariate law over a vector definition is refused: `~` scores
+one draw, so in `sums = C * phi; sums ~ Normal(0, 1)` the value `sums` must be
+a number. Lowering refuses a value it shapes as an array; otherwise the value
+is checked where the model computes it, natively and in `jax_source`. The
+`ContractValidationError` names `sums .~ Normal.(0, 1)` and the joint laws.
+Before, such a model bound and built, then failed at its first evaluation
+with a `MethodError` from a distribution kernel's argument check. A JAX
+emission whose undotted constructor argument is an array now raises its
+statement's own refusal, as native evaluation does.
+
+A data-only vector definition under a joint law,
+`ys = y .* 2; ys ~ MvNormal(fill(m, 6), S)`, is a derived response observed
+in `likelihood`; its tests now assert its density and gradient. Requires
+ReactiveKernels 0.1.526 for that gradient with a constant covariance.
+
 ## 0.1.341
 
 A `@plate` cell reads the model's scalar parameters and its own scalar

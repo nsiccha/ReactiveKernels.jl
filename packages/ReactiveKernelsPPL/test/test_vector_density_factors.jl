@@ -20,6 +20,9 @@ const SCALES = [0.003, 0.004]
 const DATA = (; y = [0.2, -0.1, 0.3, 0.1, -0.2, 0.05], node1 = NODE1,
     node2 = NODE2, C = COMPONENTS, scales = SCALES,
     comp_start = [1, 4], comp_size = [3, 3], Sigma = [1.0 0.3; 0.3 2.0])
+# A data-only 6-vector and a dense covariance over it.
+const DATA6 = (; y = DATA.y,
+    Sigma6 = Matrix(SymTridiagonal(fill(1.5, 6), fill(0.4, 5))))
 
 icar(phi) = -0.5 * sum(abs2, phi[NODE1] .- phi[NODE2])
 sum_to_zero(phi) = sum(logpdf.(Normal.(0, SCALES), COMPONENTS * phi))
@@ -213,12 +216,35 @@ end
     end
     @test err isa SurfaceLoweringError
     @test occursin("response scaled", sprint(showerror, err))
-    # So is a joint law on a data-only vector definition.
-    @test_throws SurfaceLoweringError model(quote
-        m ~ Normal(0, 1)
-        ys = y .* 2
-        ys ~ MvNormal(fill(m, 6), Diagonal(ones(6)))
-    end; conditioned = ())
+    # `~` scores one whole event, and a data-only definition binds as a
+    # derived response (rkppl-use §2): a 6-vector is one draw of a
+    # 6-dimensional `MvNormal`, observed in the likelihood like `ys .~`.
+    ys = 2 .* DATA.y
+    for (S, covariance) in ((:(Diagonal(ones(6))), Diagonal(ones(6))),
+                            (:Sigma6, DATA6.Sigma6))
+        plan = bind_data(lower_rkppl(quote
+            m ~ Normal(0, 1)
+            ys = y .* 2
+            ys ~ MvNormal(fill(m, 6), $S)
+        end, keys(DATA6); mod = @__MODULE__, conditioned = ()), DATA6)
+        @test isempty(plan.factors)
+        @test [p.name for p in plan.external_observations] == [:ys]
+        built = build_kernel(plan)
+        @test built.layout.total == 1
+        q = prepare_sampler(built, plan, [0.0];
+            backend = DI.AutoEnzyme(; mode = Enzyme.Reverse))
+        for m in (0.0, 0.37, -1.2)
+            likelihood = logpdf(MvNormal(fill(m, 6), covariance), ys)
+            @test Base.invokelatest(prepare_query(built, plan, :prior), [m]) ≈
+                logpdf(Normal(), m) rtol = 1e-12
+            @test Base.invokelatest(prepare_query(built, plan, :likelihood), [m]) ≈
+                likelihood rtol = 1e-12
+            g = [0.0]
+            value, _ = sampler_value_and_gradient!(q, g, [m])
+            @test value ≈ logpdf(Normal(), m) + likelihood rtol = 1e-12
+            @test only(g) ≈ -m + sum(covariance \ (ys .- m)) rtol = 1e-10
+        end
+    end
     # One density per definition.
     @test_throws SurfaceLoweringError model(quote
         phi[1:6] ~ ICAR(node1, node2)
@@ -227,13 +253,72 @@ end
         sums ~ MvNormal(zeros(2), Diagonal(scales .^ 2))
         y .~ Normal.(phi, 1)
     end)
-    # A univariate law over a whole vector is the crossed spelling.
-    @test_throws SurfaceLoweringError model(quote
+end
+
+@testset "an undotted univariate factor scores one number" begin
+    # `~` scores one draw, and `Normal(0, 1)` draws one number: a univariate
+    # law over a whole vector is the crossed spelling, refused in favor of
+    # the elementwise `sums .~ Normal.(0, 1)` (principle
+    # `julian-model-syntax`; decision `0msbald`, which refuses
+    # `y ~ Normal(m, s)` over an observed vector). Julia shapes `C * phi`, so
+    # the value is checked where the model computes it, natively and in JAX.
+    plan = model(quote
         phi[1:6] ~ ICAR(node1, node2)
         sums = C * phi
         sums ~ Normal(0, 1)
         y .~ Normal.(phi, 1)
     end)
+    built = build_kernel(plan)
+    refusal = "Write `sums .~ Normal.(0, 1)` for one draw per element"
+    err = try
+        Base.invokelatest(prepare_query(built, plan, :prior), zeros(6))
+        nothing
+    catch e
+        e
+    end
+    @test err isa ContractValidationError
+    @test occursin(refusal, sprint(showerror, err))
+    @test occursin("2-element Vector{Float64}", sprint(showerror, err))
+    err = try
+        jax_source(built, plan)
+        nothing
+    catch e
+        e
+    end
+    @test err isa ContractValidationError
+    @test occursin(refusal, sprint(showerror, err))
+    # Where lowering proves a vector, it refuses with the same spelling.
+    err = try
+        model(quote
+            a ~ Normal(0, 1)
+            shifted = a .+ y
+            shifted ~ Normal(0, 1)
+        end; conditioned = ())
+        nothing
+    catch e
+        e
+    end
+    @test err isa SurfaceLoweringError
+    @test occursin("Write `shifted .~ Normal.(0, 1)`", sprint(showerror, err))
+    # Values that are numbers keep their scalar factor: a reduction and an
+    # index of the same vector.
+    for (body, value) in (
+            (quote
+                total = sum(phi)
+                total ~ Normal(0, 0.1)
+            end, phi -> sum(phi)),
+            (quote
+                first_sum = (C * phi)[1]
+                first_sum ~ Normal(0, 0.1)
+            end, phi -> (COMPONENTS * phi)[1]))
+        plan = model(quote
+            phi[1:6] ~ ICAR(node1, node2)
+            $(body.args...)
+            y .~ Normal.(phi, 1)
+        end)
+        check_field_model(plan;
+            prior = phi -> icar(phi) + logpdf(Normal(0, 0.1), value(phi)))
+    end
 end
 
 @testset "jax_source: vector density factors" begin
