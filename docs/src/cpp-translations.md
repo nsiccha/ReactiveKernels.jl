@@ -38,6 +38,12 @@ a math domain error. `isodd` and `iseven` take integer or Boolean operands.
 `oftype(x, y)` converts `y` to the type of the scalar `x` with `convert`'s
 checked integer conversion; like `zero(x)`, it reads only the type of `x`.
 
+## Random draws
+
+`random_uniform`, `random_normal` and the other counter-based draws of
+[Random draws](random.md) emit Random123's Threefry2x32 block with its BSD
+license notice and return the native draws.
+
 ## Locals
 
 Typed local assignments perform the declared conversion. `let` and loop-local
@@ -70,7 +76,7 @@ iteration count. Each iteration still allocates its new arrays, and a loop
 whose code allocates nothing gets no mark.
 
 The portable runtime also hands over storage that only one name holds at that
-name's last read (0.1.542 and later), where a copy would be the only other
+name's last read (0.1.543 and later), where a copy would be the only other
 holder. Such storage is a fresh allocation, like `zeros(n)` or a `copy`. It
 is held by a computed argument, by a local assigned once and read once in the
 same loop body or function, or by a plan value one recipe input reads. A

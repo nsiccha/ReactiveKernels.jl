@@ -1,7 +1,7 @@
 name = "ReactiveKernels"
 uuid = "78e9f072-d36b-4c73-b7a3-751b0eb26cf9"
 authors = ["Nikolas Siccha <nikolassiccha@gmail.com>"]
-version = "0.1.542"
+version = "0.1.543"
 
 [deps]
 DiffRules = "b552c78f-8df3-52c6-915a-8e097449b14b"
@@ -16,6 +16,7 @@ PrecompileTools = "aea7be01-6a6a-4083-8856-8a6e6704d82a"
 Preferences = "21216c6a-2e73-6563-6e65-726566657250"
 Profile = "9abbd945-dff8-562f-b5e8-e1ebf5ef1b79"
 Random = "9a3f8284-a2c9-5f02-9a11-845980a1fd5c"
+Random123 = "74087812-796a-5b5d-8853-05524746bad3"
 RuntimeGeneratedFunctions = "7e49a35a-f44a-4d26-94aa-eba1b4ca6b47"
 SLEEFPirates = "476501e8-09a2-5ece-8869-fb82de89a1fa"
 
@@ -68,6 +69,7 @@ OrdinaryDiffEqBDF = "2.4"
 OrdinaryDiffEqLowOrderRK = "2.2"
 PrecompileTools = "1.2"
 Preferences = "1"
+Random123 = "1.7"
 RuntimeGeneratedFunctions = "0.5"
 SLEEFPirates = "0.6.46"
 # Core does not use SciMLBase; current BDF and sensitivity weakdeps require 3.x.

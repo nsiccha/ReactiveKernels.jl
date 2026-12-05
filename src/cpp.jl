@@ -1866,6 +1866,7 @@ include("cpp_math.jl")
 include("cpp_ode.jl")
 include("cpp_rules.jl")
 include("cpp_calls.jl")
+include("cpp_random.jl")
 cpp_source(p::Plan; types = nothing, name = :kernel, runtime = :exceptions) =
     _translate_in_latest_world(() -> _cpp_source(p, types, name, runtime), String)
 function _cpp_source(p::Plan, types, name, runtime)
