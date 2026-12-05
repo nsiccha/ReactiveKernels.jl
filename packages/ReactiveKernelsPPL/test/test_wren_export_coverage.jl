@@ -45,25 +45,23 @@ normal(x, m, s) = D.logpdf(D.Normal(m, s), x)
 
 # Each case: the program bound to each data set (a bound plan), its values in
 # Wren's names and in the program's names, and the independent density.
-# `to_wren` defines the model in a module of its own, after `check` began, so
-# its model is evaluated in the latest world.
 # `gradient = :broken` marks a translation Wren evaluates but Enzyme does not
 # differentiate.
 function check(case; gradient = true)
     sources = Expr[]
     for (data, wren_values, rkppl_values, reference) in case
         model = to_wren(data)
-        @test agrees(Base.invokelatest(wren_logjoint, model, wren_values), reference)
+        @test agrees(wren_logjoint(model, wren_values), reference)
         @test agrees(rkppl_logjoint(data, rkppl_values), reference)
         push!(sources, clean(wren_source(data)))
         isempty(wren_values) && continue
         if gradient === :broken
             @test_broken begin
-                g, fd = Base.invokelatest(wren_gradients, model, wren_values)
+                g, fd = wren_gradients(model, wren_values)
                 isapprox(g, fd; rtol = 1e-5, atol = 1e-6)
             end
         elseif gradient
-            g, fd = Base.invokelatest(wren_gradients, model, wren_values)
+            g, fd = wren_gradients(model, wren_values)
             @test isapprox(g, fd; rtol = 1e-5, atol = 1e-6)
         end
     end
@@ -520,25 +518,36 @@ const CALLS_ONLY = @rkppl begin
     y .~ Normal.(m .+ k .+ k.a, sigma)
 end
 
-# Submodel uses not translated yet: a read of a local of a call made inside a
-# call, a variant that edits such a local, and a call per plate cell.
+# A read of a local of a call made inside a call: `m.sd.t` is the draw `t` of
+# the call `sd` that `scaled_shift`'s body makes.
 const NESTED_READ = @rkppl begin
-    m ~ scaled_shift([0.1, 0.2])
+    m ~ scaled_shift(x)
     y .~ Normal.(m, m.sd.t)
 end
 
-const scoped_variant = merge(scaled_shift, :(sd.t ~ HalfNormal(1.0)))
+# Variants that edit and pin locals of a call their body makes: `sd.t` and
+# `sd.b` are locals of the call `sd ~ half_scale(2.0)`. The second edit reads
+# `scaled_shift`'s argument `x`.
+const scoped_variant = merge(scaled_shift, :(sd.t ~ HalfNormal(1.0)), (; var"sd.b" = 0.25))
+const reading_variant = merge(scaled_shift, :(sd.b ~ Normal(sum(x), 1.0)))
 
 const SCOPED_VARIANT = @rkppl begin
-    m ~ scoped_variant([0.1, 0.2])
-    y .~ Normal.(m, 1.0)
+    m ~ scoped_variant(x)
+    v ~ reading_variant(x)
+    y .~ Normal.(m .+ v, 1.0)
 end
 
+# A submodel called once per plate cell. The program reads the calls'
+# values (`col[i]`, `m[i]`), one call's local in the cell (`col[i].b`) and the
+# column of that local after the plate (`col.b`).
 const CELL_CALLS = @rkppl begin
+    s ~ Exponential(1.0)
     @plate for i in eachindex(y)
-        col[i] ~ half_scale(1.0)
-        y[i] ~ Normal(0, col[i])
+        col[i] ~ half_scale(s)
+        m[i] ~ shifted(x[i], 1.0)
+        y[i] ~ Normal(m[i] + col[i].b, col[i])
     end
+    w ~ Normal(sum(col.b), 1.0)
 end
 
 @testset "submodels" begin
@@ -670,6 +679,151 @@ end
     end)
 end
 
+@testset "a read of a local of a call made inside a call" begin
+    # The function of each call returns the path its caller reads beside its
+    # value: `scaled_shift` returns `sd`'s `t` as the field `sd_t`.
+    halfnormal(x, s) = D.logpdf(D.truncated(D.Normal(0, s), 0, Inf), x)
+    case = map((0, 2, 5)) do n
+        x, y = [0.2 * i - 0.1 for i in 1:n], [0.4 - 0.1 * i for i in 1:n]
+        m = (; sd = (; t = 0.9, b = -0.3), m = (; a = 0.25))
+        reference = halfnormal(m.sd.t, 2.0) + normal(m.sd.b, 0, 1) + normal(m.m.a, 0, m.sd.t) +
+            sum(normal.(y, m.m.a .+ x, m.sd.t); init = 0.0)
+        values = (; m)
+        (NESTED_READ(; x) | (; y), values, values, reference)
+    end
+    @test check(case) == clean(quote
+        @wren function half_scale_with_t(s)
+            t ~ WrenDists.HalfNormal(0.0, s)
+            b ~ WrenDists.Normal(0, 1)
+            return (; value = t, t = t)
+        end
+        @wren function shifted(x, s)
+            a ~ WrenDists.Normal(0, s)
+            r = a .+ x
+            return r
+        end
+        @wren function scaled_shift_with_sd_t(x)
+            sd_parts = (sd ~ half_scale_with_t(2.0))
+            sd_value = sd_parts.value
+            m_value = (m ~ shifted(x, sd_value))
+            return (; value = m_value, sd_t = sd_parts.t)
+        end
+        @wren function model(x, y)
+            m_parts = (m ~ scaled_shift_with_sd_t(x))
+            m_value = m_parts.value
+            @batch for i = eachindex(y)
+                @observe y[i] ~ WrenDists.Normal(m_value[i], m_parts.sd_t)
+            end
+            return nothing
+        end
+    end)
+    x, y = [0.1, 0.4], [0.2, -0.3]
+    @test wren_source(NESTED_READ | (; x, y)) == wren_source(NESTED_READ(; x) | (; y))
+end
+
+@testset "variants that edit a local of a call their body makes" begin
+    # The call `sd` calls the variant of `half_scale` the edits make; the edit
+    # that reads `x` is passed `x`.
+    halfnormal(x, s) = D.logpdf(D.truncated(D.Normal(0, s), 0, Inf), x)
+    case = map((0, 2, 5)) do n
+        x, y = [0.2 * i - 0.1 for i in 1:n], [0.4 - 0.1 * i for i in 1:n]
+        m = (; sd = (; t = 0.9), m = (; a = 0.25))
+        v = (; sd = (; t = 1.3, b = 0.4), m = (; a = -0.15))
+        reference = halfnormal(m.sd.t, 1.0) + normal(m.m.a, 0, m.sd.t) +
+            halfnormal(v.sd.t, 2.0) + normal(v.sd.b, sum(x; init = 0.0), 1.0) +
+            normal(v.m.a, 0, v.sd.t) + sum(normal.(y, (m.m.a .+ x) .+ (v.m.a .+ x), 1.0); init = 0.0)
+        values = (; m, v)
+        (SCOPED_VARIANT(; x) | (; y), values, values, reference)
+    end
+    @test check(case) == clean(quote
+        @wren function half_scale(s)
+            t ~ WrenDists.HalfNormal(0.0, 1.0)
+            b = 0.25
+            return t
+        end
+        @wren function shifted(x, s)
+            a ~ WrenDists.Normal(0, s)
+            r = a .+ x
+            return r
+        end
+        @wren function scaled_shift(x)
+            sd_value = (sd ~ half_scale(2.0))
+            m_value = (m ~ shifted(x, sd_value))
+            return m_value
+        end
+        @wren function half_scale_(s, x)
+            t ~ WrenDists.HalfNormal(0.0, s)
+            b ~ WrenDists.Normal(sum(x), 1.0)
+            return t
+        end
+        @wren function scaled_shift_(x)
+            sd_value = (sd ~ half_scale_(2.0, x))
+            m_value = (m ~ shifted(x, sd_value))
+            return m_value
+        end
+        @wren function model(x, y)
+            m_value = (m ~ scaled_shift(x))
+            v_value = (v ~ scaled_shift_(x))
+            y_μ = m_value .+ v_value
+            @batch for i = eachindex(y)
+                @observe y[i] ~ WrenDists.Normal(y_μ[i], 1.0)
+            end
+            return nothing
+        end
+    end)
+    x, y = [0.1, 0.4], [0.2, -0.3]
+    @test wren_source(SCOPED_VARIANT | (; x, y)) == wren_source(SCOPED_VARIANT(; x) | (; y))
+end
+
+@testset "a submodel called per plate cell" begin
+    # Wren names each call's draws `col[i].t`, so `col` is an array of the
+    # calls' records; the program holds them as columns, `col.t[i]`.
+    halfnormal(x, s) = D.logpdf(D.truncated(D.Normal(0, s), 0, Inf), x)
+    case = map((0, 1, 4)) do n
+        x, y = [0.2 * i - 0.3 for i in 1:n], [0.5 - 0.15 * i for i in 1:n]
+        s, w = 0.8, 0.1
+        t, b = [0.5 + 0.1 * i for i in 1:n], [0.2 * i - 0.5 for i in 1:n]
+        a = [0.1 - 0.05 * i for i in 1:n]
+        reference = D.logpdf(D.Exponential(1.0), s) + sum(halfnormal.(t, s); init = 0.0) +
+            sum(normal.(b, 0, 1); init = 0.0) + sum(normal.(a, 0, 1.0); init = 0.0) +
+            sum(normal.(y, (a .+ x) .+ b, t); init = 0.0) + normal(w, sum(b; init = 0.0), 1.0)
+        wren = (; s, col = [vnt((; t = t[i], b = b[i])) for i in 1:n],
+            m = [vnt((; a = a[i])) for i in 1:n], w)
+        (CELL_CALLS(; x) | (; y), wren, (; s, col = (; t, b), m = (; a), w), reference)
+    end
+    @test check(case) == clean(quote
+        @wren function half_scale_with_b(s)
+            t ~ WrenDists.HalfNormal(0.0, s)
+            b ~ WrenDists.Normal(0, 1)
+            return (; value = t, b = b)
+        end
+        @wren function shifted(x, s)
+            a ~ WrenDists.Normal(0, s)
+            r = a .+ x
+            return r
+        end
+        @wren function model(y, x)
+            s ~ WrenDists.Exponential(1.0)
+            col = Vector{Any}(undef, length(y))
+            col_value = Vector{Float64}(undef, length(y))
+            col_b = Vector{Float64}(undef, length(y))
+            m = Vector{Any}(undef, length(y))
+            m_value = Vector{Float64}(undef, length(y))
+            for i = eachindex(y)
+                col_parts = (col[i] ~ half_scale_with_b(s))
+                col_value[i] = col_parts.value
+                col_b[i] = col_parts.b
+                m_value[i] = (m[i] ~ shifted(x[i], 1.0))
+                @observe y[i] ~ WrenDists.Normal(m_value[i] + col_b[i], col_value[i])
+            end
+            w ~ WrenDists.Normal(sum(col_b), 1.0)
+            return nothing
+        end
+    end)
+    x, y = [0.1, 0.4], [0.2, -0.3]
+    @test wren_source(CELL_CALLS | (; x, y)) == wren_source(CELL_CALLS(; x) | (; y))
+end
+
 @testset "a captured program and its bound plan translate alike" begin
     y = [0.4, -0.1, 0.3]
     sigma, m, k = (; t = 0.9), (; sd = (; t = 1.1, b = 0.2), m = (; a = -0.4)), (; a = 0.3)
@@ -683,9 +837,84 @@ end
     @test plan isa ReactiveKernelsPPL.StructuralPlan
     @test agrees(rkppl_logjoint(plan, values), reference)
     for program in (captured, plan)
-        @test agrees(Base.invokelatest(wren_logjoint, to_wren(program), values), reference)
+        @test agrees(wren_logjoint(to_wren(program), values), reference)
     end
     @test clean(wren_source(captured)) == clean(wren_source(plan))
+end
+
+# One function that translates a program, then evaluates and differentiates
+# the model: it is compiled before `to_wren` runs.
+function in_one_function(program, values)
+    model = to_wren(program)
+    joint = WrenCore.logjoint(model, vnt(values))
+    gradient, differences = wren_gradients(model, values)
+    return joint, gradient, differences
+end
+
+@testset "the function that calls to_wren evaluates its model" begin
+    # `to_wren` defines no method, so the function that called it evaluates
+    # the model it returns without `invokelatest`, submodels included.
+    y, x = [0.4, -0.1, 0.3], [0.2, -0.5, 0.1]
+    mu, tau, z = 0.2, 1.3, [0.1, -0.2, 0.3]
+    plate = normal(mu, 0, 1) + D.logpdf(D.Exponential(1), tau) +
+        sum(normal.(z, mu, tau)) + sum(normal.(y, z, 0.5))
+    sigma, m, k = (; t = 0.9), (; sd = (; t = 1.1, b = 0.2), m = (; a = -0.4)), (; a = 0.3)
+    calls = D.logpdf(D.truncated(D.Normal(0, 1.0), 0, Inf), sigma.t) +
+        D.logpdf(D.truncated(D.Normal(0, 2.0), 0, Inf), m.sd.t) + normal(m.sd.b, 0, 1) +
+        normal(m.m.a, 0, m.sd.t) + normal(k.a, 0, 0.5) +
+        sum(normal.(y, (m.m.a .+ [0.1, 0.2, 0.3]) .+ (k.a .+ [0.0, 0.5, 1.0]) .+ k.a, sigma.t))
+    t, b, a = [0.6, 0.7, 0.8], [-0.3, -0.1, 0.1], [0.05, 0.0, -0.05]
+    cells = D.logpdf(D.Exponential(1.0), 0.8) +
+        sum(D.logpdf.(D.truncated.(D.Normal.(0, 0.8), 0, Inf), t)) + sum(normal.(b, 0, 1)) +
+        sum(normal.(a, 0, 1.0)) + sum(normal.(y, (a .+ x) .+ b, t)) + normal(0.1, sum(b), 1.0)
+    for (program, values, reference) in (
+            (LATENT_PLATE() | (; y), (; mu, tau, z), plate),
+            (CALLS_ONLY | (; y), (; sigma, m, k), calls),
+            (CELL_CALLS(; x) | (; y), (; s = 0.8, col = [vnt((; t = t[i], b = b[i])) for i in 1:3],
+                m = [vnt((; a = a[i])) for i in 1:3], w = 0.1), cells))
+        joint, gradient, differences = in_one_function(program, values)
+        @test agrees(joint, reference)
+        @test isapprox(gradient, differences; rtol = 1e-5, atol = 1e-6)
+    end
+end
+
+# A submodel defined in another module, which binds `widen` to a function of
+# its own. `@rkppl` resolves a submodel's free names in its caller.
+module OtherWiden
+using ReactiveKernelsPPL
+widen(s) = 2.0 * s
+@rkppl wide(s) = begin
+    t ~ Normal(0, widen(s))
+    return t
+end
+end
+using .OtherWiden: wide
+widen(s) = 0.5 * s
+
+const OWN_NAMES = @rkppl begin
+    z ~ wide(1.5)
+    y .~ Normal.(z, widen(1.0))
+end
+
+@testset "a submodel's free names resolve in its caller" begin
+    # Both bodies call this module's `widen`, as the program does, not the
+    # submodel's module's: the translation's density is the program's.
+    case = map((0, 2, 5)) do n
+        y, t = [0.3 - 0.2 * i for i in 1:n], 0.4
+        reference = normal(t, 0, 0.5 * 1.5) + sum(normal.(y, t, 0.5); init = 0.0)
+        (OWN_NAMES() | (; y), (; z = (; t)), (; z = (; t)), reference)
+    end
+    @test check(case) == clean(quote
+        @wren function wide(s)
+            t ~ WrenDists.Normal(0, widen(s))
+            return t
+        end
+        @wren function model(y)
+            z_value = (z ~ wide(1.5))
+            @observe @iid y ~ WrenDists.Normal(z_value, widen(1.0))
+            return nothing
+        end
+    end)
 end
 
 # ── Integer and missing values in these constructs ─────────────────────────
@@ -716,7 +945,7 @@ end
         reference = D.logpdf(D.Gamma(2.0, 1.0), lam) +
             sum(D.logpdf.(D.Poisson(lam), c); init = 0.0) + sum(normal.(x, c, 1.0); init = 0.0)
         plan = PLATE_COUNTS() | (; x)
-        @test agrees(Base.invokelatest(wren_logjoint, to_wren(plan), (; lam, c)), reference)
+        @test agrees(wren_logjoint(to_wren(plan), (; lam, c)), reference)
         @test agrees(rkppl_logjoint(plan, (; lam, c); discrete = (; c)), reference)
         @test clean(wren_source(plan)) == clean(:(@wren function model(x)
             lam ~ WrenDists.Gamma(2.0, 1.0)
@@ -737,7 +966,7 @@ end
             sum(normal.(z, mu, tau)) +
             sum((normal(v, zi, 0.5) for (v, zi) in zip(y, z) if !ismissing(v)); init = 0.0)
         for program in (LATENT_PLATE | (; y), LATENT_PLATE() | (; y))
-            @test agrees(Base.invokelatest(wren_logjoint, to_wren(program), (; mu, tau, z)), reference)
+            @test agrees(wren_logjoint(to_wren(program), (; mu, tau, z)), reference)
             @test clean(wren_source(program)) == clean(:(@wren function model(y)
                 mu ~ WrenDists.Normal(0, 1)
                 tau ~ WrenDists.Exponential(1)
@@ -764,7 +993,7 @@ end
         y, m = [0.1 * k - 0.2 for k in 1:K], 0.4
         reference = normal(m, 0, 1) + D.logpdf(D.MvNormal(fill(m, K), S), y)
         plan = OBSERVED_JOINT(; K, S) | (; y)
-        @test agrees(Base.invokelatest(wren_logjoint, to_wren(plan), (; m)), reference)
+        @test agrees(wren_logjoint(to_wren(plan), (; m)), reference)
         @test agrees(rkppl_logjoint(plan, (; m)), reference)
         @test clean(wren_source(plan)) == clean(wren_source(OBSERVED_JOINT | (; K, S, y)))
         @test clean(wren_source(plan)) == clean(:(@wren function model(y, K, S)
@@ -781,7 +1010,7 @@ end
     x, mu, s = [0.1, 0.5, -0.2], 0.3, 0.7
     reference = normal(mu, 0, 1) + D.logpdf(D.Exponential(1), s) + sum(normal.(x, mu, s))
     plan = scalar() | (; x, mu)
-    @test agrees(Base.invokelatest(wren_logjoint, to_wren(plan), (; s)), reference)
+    @test agrees(wren_logjoint(to_wren(plan), (; s)), reference)
     @test agrees(rkppl_logjoint(plan, (; s)), reference)
     @test clean(wren_source(plan)) == clean(wren_source(scalar | (; x, mu)))
 end
@@ -803,27 +1032,6 @@ end
     @test occursin("the observed `y2` has missing entries",
         refusal(() -> OBSERVED_ROWS | (; S, y1, y2)))
     @test occursin("missing entries", refusal(() -> OBSERVED_ROWS(; S) | (; y1, y2)))
-end
-
-@testset "submodel uses not translated yet" begin
-    # A translation names what it does not state rather than dropping or
-    # approximating it (docs/src/wren-constructs.md, "Not translated yet").
-    # Each program is refused as captured and as a bound plan.
-    y = [0.3, 0.1]
-    refusal(program) = try
-        wren_source(program)
-        "translated"
-    catch e
-        e isa TranslationError ? sprint(showerror, e) : rethrow()
-    end
-    for program in (NESTED_READ | (; y), NESTED_READ() | (; y))
-        @test occursin("reads a local of a call made inside the call `m`", refusal(program))
-    end
-    for program in (SCOPED_VARIANT | (; y), SCOPED_VARIANT() | (; y))
-        @test occursin("names a local of a call its body makes", refusal(program))
-    end
-    @test occursin("called once per index of a `@plate`", refusal(CELL_CALLS | (; y)))
-    @test occursin("called in a `@plate` cell", refusal(CELL_CALLS() | (; y)))
 end
 
 end # module WrenExportCoverageTests
