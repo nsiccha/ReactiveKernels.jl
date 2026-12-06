@@ -608,12 +608,19 @@ end
     @test both_have(xs, location, scale, log(scale)) ≈ sum(reference)
     both_have_scalar = plate_body(first(plan(authored_normal_both_loglik).recipes))
     # An unproven typed endpoint needs a private checked invocation boundary.
-    # Its forwarding identities do not change the three authored recipes.
+    # Its forwarding identities do not change the authored recipes. The
+    # endpoint's typed local `z::Float64` is declared under its endpoint-scoped
+    # name; `standardized` carries no proof of `Float64` before the call
+    # check, so that declaration keeps its own single-input recipe.
     public_recipes = filter(both_have_scalar.recipes) do recipe
         !ReactiveKernels._generated_value_name(only(recipe.outputs).name)
     end
     @test [only(recipe.outputs).name for recipe in public_recipes] ==
-          [:standardized, Symbol("standard.logpdf"), :logpdf]
+          [:standardized, :logpdf__z, Symbol("standard.logpdf"), :logpdf]
+    typed_local = public_recipes[2]
+    @test [value.name for value in typed_local.inputs] == [:standardized]
+    @test only(typed_local.outputs).declaration.type === Float64
+    @test only(typed_local.outputs).declaration.role === :local
     @test all(recipe -> recipe.op === identity,
               setdiff(both_have_scalar.recipes, public_recipes))
     @test any(check -> check.f isa ReactiveKernels._AuthoredCallCheck,
