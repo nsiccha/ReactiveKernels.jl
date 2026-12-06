@@ -63,6 +63,33 @@ end
     vg = VG_SCALAR(x, y)
     d = vg[2]
 end
+# A sub-kernel that writes arrays it allocates: the broadcast and `zeros` are
+# arrays the sub-kernel owns, and a loop writes one from the other. Compiled
+# at -O2, clang freezes such an array's {data, length} pair, which static
+# Enzyme before libEnzyme 5cc55d77 cannot differentiate through.
+# lp = -2 Σ w q², so its gradient is -4 w q and a step multiplies q by 1 - 4 eps w.
+@kernel vg_owned(q::Vector{Float64}, w::Vector{Float64}) = begin
+    lp = begin
+        c = q .* 2.0
+        out = zeros(length(c))
+        for k in 1:length(c)
+            out[k] = w[k] * c[k] * c[k]
+        end
+        -0.5 * sum(out)
+    end
+end
+const VG_OWNED = ad_value_and_gradient_kernel(vg_owned, AutoEnzyme(); active = :q, want = :lp)
+@kernel vg_owned_steps(q0::Vector{Float64}, w::Vector{Float64}, steps::Int64, eps::Float64) = begin
+    moved = begin
+        q = copy(q0)
+        for step in 1:steps
+            vg = VG_OWNED(q, w)
+            q = q .+ eps .* vg[2]
+        end
+        q
+    end
+end
+owned_steps_closed_form(q0, w, steps, eps) = q0 .* (1 .- 4eps .* w) .^ steps
 
 function steps_reference(prepared, q0, scale, weights, n, steps, eps)
     q, total = copy(q0), 0.0
@@ -113,10 +140,35 @@ function check_library(library)
     end
 end
 
+function owned_steps_reference(prepared, q0, w, steps, eps)
+    q = copy(q0)
+    for _ in 1:steps
+        q = q .+ eps .* ad_gradient(prepared, q, w)
+    end
+    q
+end
+
+# The owned-array sub-kernel's steps, compiled, against native.
+function check_owned_library(library, expected)
+    handle = Libdl.dlopen(library)
+    try
+        moved, count = fill(NaN, 3), Ref(Int64(-1))
+        @test ccall(Libdl.dlsym(handle, :vgo), Cint,
+            (Ptr{Float64}, Int64, Ptr{Float64}, Int64, Int64, Float64, Ptr{Float64}, Int64, Ref{Int64}),
+            q, 3, weights, 3, 4, 0.01, moved, 3, count) == 0
+        @test count[] == 3
+        @test moved ≈ expected rtol = 1e-12
+    finally
+        Libdl.dlclose(handle)
+    end
+end
+
 @testset "ad_value_and_gradient_kernel" begin
     control = (; scale, weights)
     prepared = prepare_ad(vg_model, AutoEnzyme(), q, control, n; active = :q, want = :lp)
     reference = ad_value_and_gradient(prepared, q, control, n)
+    owned_prepared = prepare_ad(vg_owned, AutoEnzyme(), q, weights; active = :q, want = :lp)
+    owned_native = prepare(vg_owned_steps; want = :moved)(q, weights, 4, 0.01)
     @testset "native" begin
         @test VG(q, control, n) == reference
         @test @inferred(VG(q, control, n)) == reference
@@ -135,12 +187,18 @@ end
         @test_throws ArgumentError VG(q, control)
         constant = ad_value_and_gradient_kernel(vg_two, AutoEnzyme(); active = :q, want = :c)
         @test constant(q, 0.5) == (1.0, zeros(3))
+        # A sub-kernel writing arrays it allocates, also in a caller's loop.
+        @test VG_OWNED(q, weights) == ad_value_and_gradient(owned_prepared, q, weights)
+        @test VG_OWNED(q, weights)[2] ≈ -4 .* weights .* q rtol = 1e-14
+        @test owned_native == owned_steps_reference(owned_prepared, q, weights, 4, 0.01)
+        @test owned_native ≈ owned_steps_closed_form(q, weights, 4, 0.01) rtol = 1e-14
     end
 
     sources = (value = cpp_source(vg_outer; want = :value, name = :vgv, runtime = :portable),
                gradient = cpp_source(vg_outer; want = :gradient, name = :vgg, runtime = :portable),
                steps = cpp_source(vg_steps; want = :final, name = :vgs, runtime = :portable),
                scalar = cpp_source(vg_scalar_outer; want = :d, name = :vgd, runtime = :portable))
+    owned_source = cpp_source(vg_owned_steps; want = :moved, name = :vgo, runtime = :portable)
     @testset "C++ emission" begin
         # The sub-kernel is its own internal function with a static Enzyme
         # entry: the active vector duplicated, the record and count constant.
@@ -156,6 +214,10 @@ end
         # Enzyme's derivative of the sub-kernel's `lgamma` calls `digamma`.
         @test occursin("static double digamma(double x)", sources.value)
         @test sources.steps == cpp_source(vg_steps; want = :final, name = :vgs, runtime = :portable)
+        # The owned sub-kernel allocates its arrays itself.
+        owned_function = match(r"static int rk_vgo_lp_value_and_gradient\(.*?\n}\n"s, owned_source)
+        @test owned_function !== nothing
+        @test occursin("rk_cpp::filled<double>(", owned_function.match)
         @test_throws CppEmissionError cpp_source(vg_outer; want = :value, runtime = :exceptions)
         # Enzyme would differentiate a nested Enzyme call.
         @test_throws CppEmissionError cpp_source(vg_outer; want = :value, runtime = :portable, gradient = :q)
@@ -198,6 +260,29 @@ end
                 exported = joinpath(dir, "exported." * Libdl.dlext)
                 run(`$cc -O2 -fPIC -shared $(joinpath(out, "kernel.c")) -lm -o $exported`)
                 check_library(exported)
+            end
+        end
+        # `vg_owned_steps`, in a translation unit of its own: at -O2 clang
+        # freezes the {data, length} pair of an array the sub-kernel allocates
+        # and then writes. libEnzyme before 5cc55d77 aborts on that freeze
+        # (`cannot find deal with ptr that isnt arg`); the backend-only
+        # reproducer is benchmark/repro_enzyme_frozen_owned_pair.ll.
+        mktempdir() do dir
+            file = joinpath(dir, "vgo.cpp")
+            write(file, owned_source)
+            run(`$clang -std=c++17 -O2 -fPIC -fno-exceptions -S -emit-llvm $file -o $(joinpath(dir, "p.ll"))`)
+            @test occursin("freeze { ptr, i64 }", read(joinpath(dir, "p.ll"), String))
+            ok = success(pipeline(`$opt -load-pass-plugin=$plugin -passes=preserve-nvvm,enzyme -S $(joinpath(dir, "p.ll")) -o $(joinpath(dir, "e.ll"))`;
+                stderr = joinpath(dir, "enzyme.log")))
+            log = read(joinpath(dir, "enzyme.log"), String)
+            if !ok && occursin("cannot find deal with ptr that isnt arg", log)
+                @test_broken ok
+            else
+                ok || error("static Enzyme failed:\n" * log)
+                run(`$opt -passes=default\<O2\> $(joinpath(dir, "e.ll")) -o $(joinpath(dir, "o.bc"))`)
+                library = joinpath(dir, "vgo." * Libdl.dlext)
+                run(`$clang -shared -fPIC $(joinpath(dir, "o.bc")) -o $library`)
+                check_owned_library(library, owned_native)
             end
         end
     end

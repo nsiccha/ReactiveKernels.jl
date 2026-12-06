@@ -39,6 +39,15 @@ exporter (`benchmark/cpp_export/export.py`) runs that pass, and the C it
 writes needs no plugin. Static libEnzyme `d446e665` or later is required, as
 for the derivative-rule adapters.
 
+A kernel that allocates an array and then writes into it in a loop, such as
+`out = zeros(length(c))` filled from another array, needs libEnzyme `5cc55d77`
+or later when it is compiled at `-O2`. There, clang freezes the array's
+`{data, length}` pair after vectorizing the loop. Earlier builds then abort in
+`invertPointerM` with `cannot find deal with ptr that isnt arg`, or report
+`Shadow of instruction is not phi`. Clang leaves no such freeze with
+`-fno-vectorize`, which `export.py` passes for llvm-cbe's sake. A
+backend-only reproducer is `benchmark/repro_enzyme_frozen_owned_pair.ll`.
+
 Enzyme's derivative of `lgamma` calls a `digamma` function (`digammaf` for
 `float`) that no C library provides. When the kernel translates `loggamma`,
 the source with a gradient entry defines them for Enzyme, computed as the
