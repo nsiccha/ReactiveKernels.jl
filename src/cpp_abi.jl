@@ -79,7 +79,7 @@ function cpp_header(source::AbstractString)
 end
 cpp_header(spec::Union{KernelSpec,Plan}; kwargs...) = cpp_header(cpp_source(spec; kwargs...))
 
-function _cpp_source_portable(ctx, p, input_types, name)
+function _cpp_source_portable(ctx, p, input_types, name, ports = ())
     # These entry-point bindings are referenced while reconstructing inputs.
     # A user port called `inputs` must not shadow the record pointer.
     union!(ctx.taken, ("rk_inputs", "rk_outputs", "rk_pending", "rk_result_value", "rk_spans"))
@@ -113,8 +113,12 @@ function _cpp_source_portable(ctx, p, input_types, name)
             end
         end
         splice!(ctx.lines, 1:input_end, child.lines)
-        return _cpp_portable_export(ctx, args, only(outs), name)
+        gradient = isempty(ports) ? nothing :
+            (inputs = collect(zip(names, input_types, [v.name for v in p.have])), ports = ports)
+        return _cpp_portable_export(ctx, args, only(outs), name; gradient)
     end
+    isempty(ports) || _cpp_error(ctx, "a gradient entry needs scalar or vector inputs and one scalar WANT; ",
+        "tuple or matrix inputs and several WANTs use the record ABI, which has no gradient entry yet")
     outputs = _cpp_abi_record(ctx, getproperty.(p.want, :name), [v.T for v in outs], "$(name)_outputs")
     _cpp_aggregate_export(ctx, inputs, outputs, outs, name)
 end

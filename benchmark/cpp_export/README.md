@@ -2,7 +2,9 @@
 
 `export.py` runs the maintainer-side compiler pipeline on a supplied C++
 translation unit. That unit contains its primal and ordinary
-`__enzyme_autodiff` boundary. The driver retains compiler logs, LLVM IR,
+`__enzyme_autodiff` boundary: `cpp_source(...; gradient = ...)` emits one
+(the C++ gradient entries guide, `docs/src/cpp-gradient.md`), or the unit
+supplies its own. The driver retains compiler logs, LLVM IR,
 generated C, the preprocessed translation unit, exact commands, tool versions
 and SHA-256 provenance. It requires
 Python 3, matching Clang/opt/Enzyme versions, and llvm-cbe.

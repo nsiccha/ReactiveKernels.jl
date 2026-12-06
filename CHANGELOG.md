@@ -16,7 +16,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.1.546
+## 0.1.549
 
 - A plate's checked loop calls a lazy branch whose arm holds a rebuilt branch
   on concrete types. With bound observations, preparation rebuilds a branch
@@ -249,6 +249,42 @@ are recorded in the git history only.
   under a declaration of its name too (`mu::AbstractVector = …`). Since
   0.1.443, which keeps declarations in the program, the declared statement
   allocated its array on every call.
+
+## 0.1.547
+
+`jax_source`'s host `prepare_data` translates `unique` of a vector whose
+element type includes `Missing`, alone or beside real numbers or strings
+(`Vector{Union{Missing,String}}`, `Vector{Union{Missing,Float64}}`). The raw
+column crosses as a Python list with `None` for `missing`, and the result
+keeps the first value of each `isequal` class in order, as Julia's does: one
+`missing`, one NaN, `-0.0` apart from `0.0`, and integers compared exactly.
+`Base.nonmissingtype(T)` of a type known while emitting (`eltype` of such a
+column) now has a translation too; its own code split the `Union` with a `<:`
+call that had none. A traceable helper that deduplicates a column with
+missing labels, filters them out into
+`Vector{Base.nonmissingtype(eltype(source))}()` and sorts the rest therefore
+runs in `prepare_data`, which takes the raw column instead of derived level
+codes. Previously the module listed such definitions in `UNTRANSLATED` and
+took their values as inputs.
+
+## 0.1.546
+
+`cpp_source(spec; ..., runtime = :portable, gradient = :q)` also emits a
+value-and-gradient entry, `int name_gradient(<inputs>, T* value, T*
+q_gradient)`, beside the unchanged `name`. `gradient` names one HAVE port or
+an ordered tuple of them; their derivatives follow in that order. The entry
+returns the primal's status, writes the value and the derivatives, and on a
+nonzero status leaves the value unchanged and every derivative zero. It asks
+static Enzyme for the ordinary reverse derivative of the generated primal,
+with the named ports active and everything else constant, so the source
+compiles only with the Enzyme plugin (libEnzyme `d446e665` or later); the
+maintained exporter's C needs none. When the kernel translates `loggamma`, the
+source defines the `digamma` (and `digammaf`) that Enzyme's derivative of
+`lgamma` calls, with internal linkage, from the Boost.Math translation of
+`SpecialFunctions.digamma`. A consumer no longer writes its own
+`__enzyme_autodiff` entry or `digamma`. The exception runtime and the
+aggregate record ABI raise an error for `gradient`. See the C++ gradient
+entries guide.
 
 ## 0.1.545
 
