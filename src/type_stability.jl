@@ -493,11 +493,43 @@ _code_recursion(::Val{:all}) = m::Method -> !_julia_own_module(m.module)
 # The code findings of `f` over `argument_types` at `level`; none at `:values`,
 # or where an argument type is not concrete, which leaves inference nothing to
 # check.
+#
+# The audit infers the call's signature, `f`'s type and the argument types, in
+# the latest world, and reads nothing else of `f` or its arguments, so one
+# signature at one level has one answer in one world. Each binding of a bound
+# template is a kernel of the same type (`_bound_rebind`, `_nonalloc_rebind`),
+# and a sampler preparation audited the non-allocating program and its
+# differentiated call again for every binding: 20-35 ms each for the Wren
+# announcement models, almost all of a sampler preparation on a shared build.
+# So the findings are kept per level and signature, as `_inferred_return_type`
+# keeps return types: any other world empties the table, and nothing is kept
+# while Julia writes a package image, whose world is not the loaded process's.
 _level_code_findings(::Val{:values}, f, argument_types) = _CodeFinding[]
 function _level_code_findings(level::Val, @nospecialize(f), argument_types)
     all(isconcretetype, argument_types) || return _CodeFinding[]
-    _code_findings(f, Tuple(argument_types); recurse = _code_recursion(level))
+    argtypes = Tuple(argument_types)
+    retained = ccall(:jl_generating_output, Cint, ()) == 0
+    retained || return _code_findings(f, argtypes; recurse = _code_recursion(level))
+    world = Base.get_world_counter()
+    key = Tuple{typeof(level), Base.signature_type(f, argtypes)}
+    hit = @lock _CODE_FINDINGS_LOCK begin
+        _CODE_FINDINGS_WORLD[] == world ? get(_CODE_FINDINGS, key, nothing) : nothing
+    end
+    hit === nothing || return copy(hit::Vector{_CodeFinding})
+    found = _code_findings(f, argtypes; recurse = _code_recursion(level))
+    @lock _CODE_FINDINGS_LOCK begin
+        if _CODE_FINDINGS_WORLD[] != world || length(_CODE_FINDINGS) >= _CODE_FINDINGS_LIMIT
+            empty!(_CODE_FINDINGS)
+            _CODE_FINDINGS_WORLD[] = world
+        end
+        _CODE_FINDINGS[key] = found
+    end
+    copy(found)
 end
+const _CODE_FINDINGS = IdDict{Any,Any}()
+const _CODE_FINDINGS_WORLD = Ref{UInt}(0)
+const _CODE_FINDINGS_LOCK = ReentrantLock()
+const _CODE_FINDINGS_LIMIT = 1024
 Base.@nospecializeinfer _level_code_findings(level::Symbol, @nospecialize(f), argument_types) =
     _level_code_findings(Val(level), f, argument_types)
 
