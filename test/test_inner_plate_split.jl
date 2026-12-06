@@ -312,14 +312,16 @@ isdefined(@__MODULE__, :InnerPlateSplit) ||
         @test unbound(2.0) === expected
     end
 
-    # Its arm read only a cached value, so it could compile to a select, whose
-    # reverse multiplies the zero adjoint of the arm not taken by that value.
-    @testset "outside a plate, a nonfinite term stays in its arm" begin
+    # Pure nonfinite intermediates are valid constants. The guard keeps its
+    # value and ordinary derivative; Enzyme dogfood's select_nonfinite_products
+    # repair covers the backend's select lowering (see the plain reproducer
+    # under benchmark/enzyme_guarded_bound_constant.jl).
+    @testset "outside a plate, a cached nonfinite term preserves its guard" begin
         plain = prepare(C.top_nonfinite_factor)
         p = plan(C.top_nonfinite_factor; have = (:q, :y), want = :total)
         for prepared in (prepare(C.top_nonfinite_factor; bound = (; y = -1.0)),
                          prepare(partial_evaluation(p, (C.top_nonfinite_factor[:y],), (-1.0,))))
-            @test isempty(arm_parts(prepared.plan))
+            @test only(arm_parts(prepared.plan)).op.value == -Inf
             for x in (-1.0, 0.5)
                 @test prepared(x) === plain(x, -1.0)
                 @test scalar_gradient(prepared, x) === scalar_gradient(plain, x, -1.0)
@@ -333,7 +335,7 @@ isdefined(@__MODULE__, :InnerPlateSplit) ||
         # So does a guarded term whose datum the guard excludes.
         plain = prepare(C.top_live_guard)
         excluded = prepare(C.top_live_guard; bound = (; y = -1.0))
-        @test isempty(arm_parts(excluded.plan))
+        @test only(arm_parts(excluded.plan)).op.value == -Inf
         for x in (0.3, -6.0)
             @test excluded(x) === plain(x, -1.0) === -Inf
             @test scalar_gradient(excluded, x) === scalar_gradient(plain, x, -1.0)
@@ -398,9 +400,10 @@ isdefined(@__MODULE__, :InnerPlateSplit) ||
         xs = (q, -3 .* q, [2.0], Float64[])
         for df in (3.0, 0.5, Inf)
             expected = map(x -> plain(x, df), xs)
-            # Native Reverse over the authored cell gives NaN past its first
-            # vectorized cells at `df = Inf` (`x^2 / Inf`, as in plain Julia).
-            derivatives = df == Inf ? map(zero, xs) : map(x -> gradient(plain, x, df), xs)
+            derivatives = map(x -> gradient(plain, x, df), xs)
+            # At infinite degrees of freedom the authored cell is constant
+            # in q. Check ordinary reverse as well as that independent result.
+            df == Inf && @test derivatives == map(zero, xs)
             C.calls[] = 0
             bound = prepare(C.shared_scalar; have = (:q, :nu), want = :total,
                             bound = (; nu = df))

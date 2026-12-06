@@ -438,8 +438,7 @@ function _prepare_bound_entry!(cache::PreparationCache, g::Graph, @nospecialize(
     # types it captures (here the signatures in `key`, and below the hoisted
     # values), so it compiled once per program and width.
     # Speculative arm nodes whose evaluation threw on these values
-    # (`_partial_speculative_failures`) or gave a nonfinite value
-    # (`_partial_speculative_nonfinite`): such a binding uses the entry that
+    # (`_partial_speculative_failures`): such a binding uses the entry that
     # leaves them in their arms, kept beside the others under its own key.
     refused = Set{Any}()
     local entry, hoisted
@@ -459,17 +458,15 @@ function _prepare_bound_entry!(cache::PreparationCache, g::Graph, @nospecialize(
         hoisted = try
             _data_cache === nothing ? _bound_hoisted(entry, data) :
                 _data_prefix!(_data_cache, entry.plan, entry.boundary, data)
-        catch
+        catch err
+            err isa InterruptException && rethrow()
             failed = _partial_speculative_failures(entry.plan, entry.boundary, data,
                                                    entry.speculative)
             failed === nothing && rethrow()
             union!(refused, failed)
             continue
         end
-        nonfinite = _partial_speculative_nonfinite(entry.plan, entry.boundary, hoisted,
-                                                   entry.speculative)
-        nonfinite === nothing && break
-        union!(refused, nonfinite)
+        break
     end
     classes = _partial_plate_classes(entry.boundary, hoisted)
     _, specialized, signature = _bound_residual(entry, cache, hoisted, classes)
@@ -549,7 +546,6 @@ end
 for (f, types) in ((_bound_entry, (Plan, Any)), (_bound_entry, (Plan, Any, Set{Any})),
                    (_bound_hoisted, (_BoundEntry, Tuple)),
                    (_partial_speculative_failures, (Plan, _PartialBoundary, Tuple, Dict{Int,Any})),
-                   (_partial_speculative_nonfinite, (Plan, _PartialBoundary, Any, Dict{Int,Any})),
                    (_bound_residual, (_BoundEntry, PreparationCache, Any, Tuple)),
                    (_bound_fused_residual, (_BoundEntry, PreparationCache, Tuple)),
                    (_bound_build, (_BoundEntry, Any, Any, Any, Any)),

@@ -2304,8 +2304,8 @@ function partial_evaluation(p::Plan, bound, values; _data_cache = nothing)
     bound_values, value_tuple = _partial_unique_bound(p.graph, bound_values, value_tuple)
     _check_alias_bound(p.graph, bound_values, value_tuple)
     split = _partial_split_bound(p, bound_values)
-    # Speculative arm nodes whose evaluation threw on these values or gave a
-    # nonfinite value; each attempt splits without them.
+    # Speculative arm nodes whose evaluation threw on these values;
+    # each attempt splits without them.
     refused = Set{Any}()
     while true
         q, speculative = _partial_speculate_bound(split, bound_values, refused)
@@ -2315,15 +2315,11 @@ function partial_evaluation(p::Plan, bound, values; _data_cache = nothing)
         hoisted = try
             _data_cache === nothing ? _partial_hoisted(q, boundary, value_tuple) :
                 _data_prefix!(_data_cache, q, boundary, value_tuple)
-        catch
+        catch err
+            err isa InterruptException && rethrow()
             failed = _partial_speculative_failures(q, boundary, value_tuple, speculative)
             failed === nothing && rethrow()
             union!(refused, failed)
-            continue
-        end
-        nonfinite = _partial_speculative_nonfinite(q, boundary, hoisted, speculative)
-        if nonfinite !== nothing
-            union!(refused, nonfinite)
             continue
         end
         return last(_partial_residual(q, boundary, hoisted))
@@ -2449,28 +2445,6 @@ Base.@nospecializeinfer function _partial_speculative_failures(p::Plan, b::_Part
         end
     end
     isempty(failed) ? nothing : failed
-end
-
-# The refusal keys of the speculative nodes whose bind-time value in `hoisted`
-# is not finite, or `nothing`. Once its arm reads a cached value, the arm can
-# be cheap enough to compile to a select, whose reverse multiplies the zero
-# adjoint of an arm not taken by that value: `0 * Inf` gives a NaN derivative
-# where the authored branch gives zero. Such a node stays in its arm, as a
-# nested plate arm's does (`_partial_plate_recipe`).
-function _partial_speculative_nonfinite(p::Plan, b::_PartialBoundary,
-                                        @nospecialize(hoisted), speculative)
-    isempty(speculative) && return nothing
-    g = p.graph
-    nonfinite = Set{Any}()
-    for r in b.prefix
-        key = get(speculative, r.id, nothing)
-        key === nothing && continue
-        for (slot, v) in enumerate(b.constants)
-            any(w -> canon_id(g, w.id) == canon_id(g, v.id), r.outputs) || continue
-            _partial_nested_finite(hoisted[slot]) || push!(nonfinite, key)
-        end
-    end
-    isempty(nonfinite) ? nothing : nonfinite
 end
 
 # Binding any alias fixes the shared value. Remaining slots still check their

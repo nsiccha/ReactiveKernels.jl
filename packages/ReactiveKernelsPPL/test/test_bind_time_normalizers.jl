@@ -10,6 +10,8 @@ const backend = AutoEnzyme(; mode = Enzyme.Reverse)
 
 program(q) = sprint(print, Base.remove_linenums!(deepcopy(code_expr(q.kernel))))
 special_calls(q) = count(f -> occursin(f, program(q)), ("loggamma", "logbeta", "logabsgamma"))
+expression_size(x::Expr) = 1 + sum(expression_size, x.args; init = 0)
+expression_size(x) = 1
 
 # One sampler per binding, with its value and gradient at each point.
 function evaluations(model, points)
@@ -30,8 +32,10 @@ logistic(u) = inv(1 + exp(-u))
         theta ~ Beta(a, 1)
         k ~ Binomial(n, theta)
     end
+    compiled_types = Any[]
     for (n, k, a) in ((10, 3, 1.0), (20, 7, 2.5), (0, 0, 1.0))
         q, results = evaluations(counts(; n, a) | (; k), ([0.2], [-1.5]))
+        push!(compiled_types, typeof(q.kernel.f))
         @test special_calls(q) == 0
         for (u, value, g) in results
             theta = logistic(only(u))
@@ -40,6 +44,7 @@ logistic(u) = inv(1 + exp(-u))
             @test only(g) ≈ (k + a) * (1 - theta) - (n - k + 1) * theta
         end
     end
+    @test all(==(first(compiled_types)), compiled_types)
     # A Beta prior over parameters keeps its normalizer in the program.
     shapes = @rkppl begin
         a ~ LogNormal(0, 1)
@@ -59,15 +64,27 @@ end
     end
     reference(nu, u) = sum(x -> logpdf(TDist(nu), exp(x)) + x, u; init = 0.0)
     derivative(nu, u) = 1 - (nu + 1) * exp(2u) / (nu + exp(2u))
-    for (nu, K) in ((3.0, 50), (7.5, 1), (3.0, 0))
+    structures = Int[]
+    compiled_types = Any[]
+    for (nu, K) in ((3.0, 5), (3.0, 50), (7.5, 1), (3.0, 0))
         points = ([0.4 * sin(i) for i in 1:K], [-0.3 * cos(i) for i in 1:K])
         q, results = evaluations(scales(; K, nu), points)
         @test special_calls(q) == 0
+        if K in (5, 50)
+            expr = Base.remove_linenums!(deepcopy(code_expr(q.kernel)))
+            push!(structures, expression_size(expr))
+            push!(compiled_types, typeof(q.kernel.f))
+            @test occursin("for ", sprint(print, expr))
+        end
         for (u, value, g) in results
             @test value ≈ reference(nu, u)
             @test g ≈ derivative.(nu, u)
         end
     end
+    # Increasing the live plate extent retains iteration in RK's emitted
+    # primal instead of copying its cell body for each data element.
+    @test structures[1] == structures[2]
+    @test compiled_types[1] === compiled_types[2]
     # Degrees of freedom that are a parameter keep the normalizer.
     free = @rkppl begin
         nu ~ LogNormal(1, 0.5)
