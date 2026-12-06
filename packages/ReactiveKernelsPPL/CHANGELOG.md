@@ -16,6 +16,21 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.1.347
+
+A `MixtureModel` observation whose continuous components name different
+single-family constructors (`Normal`, `Gamma`, `Beta`), such as
+`MixtureModel.(vcat.(Normal.(mu, s), Gamma.(k, theta)), Ref(w))`, now lowers
+through the component graphs that other heterogeneous components use. Before,
+it was refused with "mixture components must share one family". Components
+keep their Distributions.jl parameterization (`Gamma(shape, scale)`), and a
+component whose support excludes an observation contributes zero density
+there. `Beta` has no component graph yet, so a mixture of `Beta` with another
+family is now refused with "mixture component k needs a
+sampling_distribution_graph mapping". Mixtures over different discrete
+families, and link-named spellings (`GammaLog`, `BetaLogit`), keep the
+single-family lowering and its refusal.
+
 ## 0.1.346
 
 An authored alias that the lowering absorbs into the value it names, such as
