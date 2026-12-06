@@ -12,14 +12,16 @@ function _cpp_random_call(ctx, name, T, args)
     length(args) == 2 || _cpp_error(ctx, "$name takes a key and a counter")
     values = _cpp_value.(Ref(ctx), args)
     for value in values
-        value.T in (Int64, Int32) || _cpp_error(ctx, "$name is translated for Int64 or Int32 ",
-            "keys and counters, got ", Any[v.T for v in values])
+        value.T in _CPP_INTEGER_TYPES || _cpp_error(ctx, "$name is translated for ",
+            join(_CPP_INTEGER_TYPES, ", ", " or "), " keys and counters, got ", Any[v.T for v in values])
     end
     get!(ctx.helpers.cache, :random_runtime) do
         push!(ctx.helpers.definitions, _cpp_random_runtime())
         true
     end
-    _CppValue("rk_cpp::$name(int64_t($(values[1].code)), int64_t($(values[2].code)))", T)
+    # An integer's bits modulo 2^64, as `x % UInt64` reads them natively: a
+    # signed one sign-extends and an unsigned one zero-extends.
+    _CppValue("rk_cpp::$name(static_cast<int64_t>($(values[1].code)), static_cast<int64_t>($(values[2].code)))", T)
 end
 
 _cpp_random_runtime() = raw"""

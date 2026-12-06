@@ -37,7 +37,9 @@ are recorded in the git history only.
   `max`, `ifelse`, `zero`, `one`, `inv` and `float` take unsigned operands.
   `div`, `rem`, `min` and `max` of a signed and an unsigned integer raise
   `CppEmissionError`; checked conversions such as `UInt64(a)` are an
-  `InexactError` when the value does not fit.
+  `InexactError` when the value does not fit. `random_fold`,
+  `random_uniform` and the draws built on them take `UInt64` and `UInt32`
+  keys and counters, read as their bits as natively.
 
 Comparisons of a 64-bit integer with a float, or of a 32-bit integer with a
 `Float32`, compare values in both runtimes, as Julia's do. Before, C++
