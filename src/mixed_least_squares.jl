@@ -13,6 +13,15 @@
 # of it, and its rows enter the shared design unprojected. Its norm, cross row
 # and centre are zero, which gives exactly that term (and a zero adjoint) in
 # the sum below. The shared design alone then fits those rows.
+#
+# A shared column that is, in every group, an exact multiple `kappa[g]` of the
+# local column (a group-level covariate beside group intercepts) has no
+# direction of its own: on group g's rows the location reads
+# `local[i] * (alpha[g] + kappa[g] * theta[c])`. It is left out of the shared
+# fit (a zero factor column, centre 0) and its projection coefficient is
+# `kappa[g]` exactly, so the group's term above reads
+# `norms[g] * (alpha[g] + kappa[g] * theta[c] - alpha_hat[g])`, its value for
+# every value of both.
 struct _LSMixedStatistics
     shared::_LSStatistics
     groups::Vector{Int}
@@ -39,6 +48,42 @@ end
     ph, pl = _ls_two_prod(q, bh)
     rh, rl = _ls_dd_add(ah, al, -ph, -(pl + q*bl))
     _ls_two_sum(q, (rh + rl) / bh)
+end
+
+# `kappa[g]` with `column[i] == kappa[g] * local_column[i]` exactly on every
+# row of every group `g` (the product checked without rounding), or `nothing`.
+# A row whose local entry is zero needs a zero entry.
+function _ls_group_multiples(rowgroup::Vector{Int}, ng::Int, local_column, column)
+    kappa = zeros(ng)
+    known = falses(ng)
+    for i in eachindex(rowgroup, column)
+        g, l, x = rowgroup[i], Float64(local_column[i]), Float64(column[i])
+        if iszero(l)
+            iszero(x) || return nothing
+            continue
+        end
+        if !known[g]
+            kappa[g] = x / l
+            known[g] = true
+        end
+        ph, pl = _ls_two_prod(kappa[g], l)
+        ph == x && iszero(pl) && isfinite(kappa[g]) || return nothing
+    end
+    kappa
+end
+
+# The dense statistics of the `kept` columns of `k`, read as statistics of all
+# `k`: the other columns have zero factor entries and centre 0, and follow the
+# kept ones in the pivot.
+function _ls_embed_dense(s::_LSStatistics, kept::Vector{Int}, k::Int)
+    length(kept) == k && return s
+    factor = zeros(1, k, k)
+    factor[1, 1:s.k, 1:s.k] .= view(s.factor, 1, :, :)
+    perm = reshape(vcat(kept[vec(s.perm)], setdiff(1:k, kept)), 1, k)
+    hi, lo = zeros(1, k), zeros(1, k)
+    hi[1, kept] .= view(s.hi, 1, :)
+    lo[1, kept] .= view(s.lo, 1, :)
+    _LSStatistics(k, 1, factor, perm, hi, lo, Int[], s.rss0, s.rows, s.usable)
 end
 
 function _ls_statistics_mixed(index, local_column, shared_design, response, scales)
@@ -94,25 +139,43 @@ function _ls_statistics_mixed(index, local_column, shared_design, response, scal
             hi[c, g], lo[c, g] = _ls_ratio(hi[c, g], lo[c, g], hi[end, g], lo[end, g])
         end
     end
-    residual = Matrix{Float64}(undef, n, k + 1)
+    # Shared columns that are exact multiples of the local column in every
+    # group: their projection coefficients are those multiples.
+    kept = Int[]
+    for c in 1:k
+        kappa = _ls_group_multiples(rowgroup, ng, local_column, view(shared_design, :, c))
+        if kappa === nothing
+            push!(kept, c)
+            continue
+        end
+        for g in 1:ng
+            present[g] || continue
+            hi[c, g], lo[c, g] = kappa[g], 0.0
+        end
+    end
+    isempty(kept) && return _ls_mixed_unusable(n)
+    read = vcat(kept, k + 1)
+    residual = Matrix{Float64}(undef, n, length(read))
     max_column = 0.0
     for i in 1:n
         g = rowgroup[i]
         w = scales === nothing ? 1.0 : scales[i]
-        for c in 1:k+1
+        for (j, c) in enumerate(read)
             v = columns[i, c]
             c <= k && (max_column = max(max_column, abs(v / w)))
             ph, pl = _ls_two_prod(local_column[i], hi[c, g])
             rh, rl = _ls_dd_add(v, 0.0, -ph, -(pl + local_column[i]*lo[c, g]))
-            residual[i, c] = rh + rl
+            residual[i, j] = rh + rl
         end
     end
-    shared = _ls_statistics_dense(view(residual, :, 1:k), view(residual, :, k+1), scales)
-    shared.usable || return _ls_mixed_unusable(n)
+    kr = length(kept)
+    fitted = _ls_statistics_dense(view(residual, :, 1:kr), view(residual, :, kr+1), scales)
+    fitted.usable || return _ls_mixed_unusable(n)
     # A shared column in the span of the grouped ones is a null direction
     # even if projecting it left a tiny, apparently full-rank residual.
-    minimum(svdvals(view(shared.factor, 1, :, :))) > n*eps(Float64)*max_column ||
+    minimum(svdvals(view(fitted.factor, 1, :, :))) > n*eps(Float64)*max_column ||
         return _ls_mixed_unusable(n)
+    shared = _ls_embed_dense(fitted, kept, k)
     local_hi = copy(hi[k+1, :])
     local_lo = copy(lo[k+1, :])
     for g in 1:ng, c in 1:k

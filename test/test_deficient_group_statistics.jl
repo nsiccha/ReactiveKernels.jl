@@ -143,6 +143,41 @@ end
     end
 end
 
+@testset "a group-level shared column beside group intercepts" begin
+    # `u` is constant within each group, so `alpha[g] .+ b[1] .* u` has no
+    # direction of its own for `b[1]`; `f` does.
+    J = 16
+    (; idx, f, y) = deficient_design(J)
+    n = length(y)
+    u = (2 .+ randn(RNG, J))[idx]
+    for scaled in (false, true), shift in (0.0, 1e4)
+        w = scaled ? 0.5 .+ rand(RNG, n) : ones(n)
+        ys = y .+ shift
+        s = RK._ls_statistics_mixed(idx, ones(n), [u f], ys, scaled ? w : nothing)
+        @test s.usable
+        # Without the group-level column the shared fit is that of `f` alone.
+        alpha = 1.3 .+ shift .+ randn(RNG, J)
+        b = [0.4, 0.5] .+ 0.1 .* randn(RNG, 2)
+        ref, da_ref, db_ref = big256() do
+            r = (big.(ys) .- (big.(alpha[idx]) .+ big(b[1]) .* big.(u) .+ big(b[2]) .* big.(f))) ./ big.(w)
+            da = zeros(BigFloat, J)
+            for i in 1:n
+                da[idx[i]] -= 2r[i] / w[i]
+            end
+            (sum(abs2, r), da, [-2sum(r .* u ./ w), -2sum(r .* f ./ w)])
+        end
+        row = sum(abs2, (ys .- (alpha[idx] .+ b[1] .* u .+ b[2] .* f)) ./ w)
+        rss(a, b) = RK._ls_rss_mixed(s, a, (b,))
+        @test relerr(rss(alpha, b), ref) <= max(4 * relerr(row, ref), 1e-15)
+        da, db = zero(alpha), zero(b)
+        Enzyme.autodiff(Enzyme.Reverse, Const(rss), Active, Duplicated(alpha, da), Duplicated(b, db))
+        g, g_ref = vcat(da, db), vcat(da_ref, db_ref)
+        @test Float64(norm(big.(g) .- g_ref) / norm(g_ref)) <= 1e-10
+    end
+    # Every shared column group-level: no shared fit, the statistics refuse.
+    @test !RK._ls_statistics_mixed(idx, ones(n), reshape(u, n, 1), y, nothing).usable
+end
+
 # --- prepared kernels ------------------------------------------------------------
 
 @kernel dg_slope(idx::Vector{Int}, f::Vector{Float64}, y::Vector{Float64},
@@ -157,6 +192,18 @@ end
 @kernel dg_intercept_slope(idx::Vector{Int}, f::Vector{Float64}, y::Vector{Float64},
                            alpha::Vector{Float64}, beta::Vector{Float64}, sigma::Float64) = begin
     mu = alpha[idx] .+ f .* beta[idx]
+    lp = plate(y, mu) do yi, mi
+        normal(mi, sigma).logpdf(yi)
+    end
+    total::Float64 = sum(lp)
+    return total
+end
+
+# Group intercepts beside a group-level column `u` and a row-level column `f`.
+@kernel dg_group_level(idx::Vector{Int}, u::Vector{Float64}, f::Vector{Float64},
+                       y::Vector{Float64}, alpha::Vector{Float64}, b1::Float64, b2::Float64,
+                       sigma::Float64) = begin
+    mu = alpha[idx] .+ b1 .* u .+ b2 .* f
     lp = plate(y, mu) do yi, mi
         normal(mi, sigma).logpdf(yi)
     end
@@ -209,6 +256,33 @@ _fits(k) = [v for v in k.constants if v isa Union{RK._LSStatistics,RK._LSMixedSt
         @test allequal(typeof.(kernels))
         @test allequal(_shape.(kernels))
     end
+end
+
+@testset "a prepared program with a group-level column reads its statistics" begin
+    J = 16
+    kernels = Any[]
+    for per in (6, 60)
+        data = deficient_design(J; per)
+        u = (2 .+ randn(RNG, J))[data.idx]
+        bound = (; data.idx, u, data.f, data.y)
+        k = prepare(dg_group_level; bound)
+        literal = prepare(dg_group_level; bound, bound_statistics = false)
+        push!(kernels, k)
+        @test _collapsed(k)
+        @test !isempty(_fits(k)) && all(s -> s.usable, _fits(k))
+        args = (1.3 .+ randn(RNG, J), 0.4, 0.5)
+        for sigma in (0.7, 3.0)
+            v, g = _value_gradient(k, args..., sigma)
+            vl, gl = _value_gradient(literal, args..., sigma)
+            @test v ≈ vl rtol = 1e-12
+            for (a, b) in zip(g, gl)
+                @test _agree(a, b; rtol = 1e-10)
+            end
+        end
+        @test_throws BoundsError k(args[1][1:J-1], args[2:end]..., 0.7)
+    end
+    @test allequal(typeof.(kernels))
+    @test allequal(_shape.(kernels))
 end
 
 @testset "an empty binding" begin
