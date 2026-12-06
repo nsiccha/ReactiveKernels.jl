@@ -651,4 +651,21 @@ end
     @test !occursin("shouldlog", message)
 end
 
+@testset "the code audit of a signature is kept until the world changes" begin
+    m = Module(gensym(:AuditMemo))
+    Core.eval(m, :(g(x) = x + 1))
+    g = getglobal(m, :g)
+    audit() = Base.invokelatest(ReactiveKernels._level_code_findings, Val(:all), g, (Float64,))
+    @test isempty(audit())
+    key = Tuple{Val{:all}, Base.signature_type(g, (Float64,))}
+    @test haskey(ReactiveKernels._CODE_FINDINGS, key)
+    # A redefinition is another world: the same signature is audited again.
+    Core.eval(m, :(g(x) = Base.inferencebarrier(x) + 1))
+    found = audit()
+    @test any(f -> f.kind === :dynamic, found)
+    # A caller owns the vector it receives.
+    push!(found, first(found))
+    @test length(audit()) == length(found) - 1
+end
+
 end # module

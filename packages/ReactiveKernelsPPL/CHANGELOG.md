@@ -16,7 +16,7 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
-## 0.1.353
+## 0.1.355
 
 Requires ReactiveKernels 0.1.554 and ReactiveKernelsDistributionKernels
 0.1.24.
@@ -86,6 +86,33 @@ Requires ReactiveKernels 0.1.554 and ReactiveKernelsDistributionKernels
 - An unweighted `LogNormal` response without censoring or truncation
   evaluates the part of its density that reads only the observations once at
   binding, as the count responses do.
+
+## 0.1.354
+
+A design that omits an observation written in a plate of its own,
+`@plate for i in eachindex(y)`, now binds one cell per index of the values
+that plate gathers at its index: values another plate wrote per index
+(`loc[i]` from `@plate for i in eachindex(x)`, as BRM emits a kernel cell's
+law arguments) or bound data (`z[i]`). Before, the absent
+`y` held one cell whatever the design's length, so the observation plate
+iterated one index. This affected a caller-owned law,
+`y[i] .~ LogDensity.(f, loc[i], ref[i], s)`, and a family whose argument
+composes such values, `y[i] .~ Normal.(loc[i] .- ref[i], s)`. A family that
+reads one such value as it is (`Normal.(loc[i], s)`) was already sized.
+Values gathered at that plate's index with different numbers of indices are
+refused at binding ("reads per index"). The operands of a family's or a
+caller-owned law's absent response already follow this rule.
+
+## 0.1.353
+
+Samplers on builds from one `KernelBuildCache` now share their preparation.
+When builds replay the same program with the same Julia functions and child
+kernels, [`prepare_sampler`](@ref) prepares on one private copy of that
+program, assembled at the first sampler, and later samplers reuse its prepared
+density and gradient for their own data, as they already did on a retained
+`@rkppl` model. This holds for separately translated or lowered models too. A
+build whose graph has been edited prepares its own sampler. The handle keeps
+that copy, and the functions it calls, for its most recent such program.
 
 ## 0.1.352
 

@@ -418,3 +418,79 @@ end
         conditioned = (:y,), mod = @__MODULE__), (; y = [0.1, 0.2]);
         response_cell_ranks = (y = 1,))
 end
+
+# An observation may sit in a plate of its own over `eachindex(y)` and read
+# per index values another plate wrote, as BRM emits a kernel cell's law
+# arguments (snag rkppl-caller-law-f0096ff4). The omitted `y` cannot size
+# that plate, so it takes the indices of the values it gathers at its own
+# index, for a caller-owned law and a family alike, whether the cell reads
+# them as they are or composes them.
+_aps_two_plates(law) = quote
+    a ~ Normal(0, 0.7)
+    sigma ~ Exponential(0.9)
+    @plate for i in eachindex(x)
+        loc = x[i] .* a
+        retained = reference[i] .* (1 + a)
+        locs[i] = loc
+        arg1[i] = loc
+        arg2[i] = retained
+        diff[i] = loc .- retained
+    end
+    @plate for i in eachindex(y)
+        $law
+    end
+end
+
+@testset "an omitted observation in a plate over its own indices counts the cells it reads" begin
+    train = (; x = [[0.2, 0.5], [0.1], [0.7, -0.3, 0.4]],
+        reference = [[0.1, 0.4], [0.0], [-0.2, 0.3, 0.1]],
+        y = [[0.1, 0.4], [-0.1], [-0.2, 0.2, 0.5]])
+    # The control reads one value another plate wrote, which was sized
+    # before this snag.
+    control_source = _aps_two_plates(:(y[i] .~ Normal.(diff[i], sigma)))
+    sources = (
+        caller = _aps_two_plates(:(y[i] .~ LogDensity.(_aps_shifted, arg1[i], arg2[i], sigma))),
+        caller_composed = _aps_two_plates(
+            :(y[i] .~ LogDensity.(_aps_shifted, arg1[i] .+ 0.0, arg2[i], sigma))),
+        # Bound data the cell gathers at its index counts too.
+        caller_data = _aps_two_plates(
+            :(y[i] .~ LogDensity.(_aps_shifted, x[i] .* a, reference[i], sigma))),
+        family_composed = _aps_two_plates(:(y[i] .~ Normal.(arg1[i] .- arg2[i], sigma))))
+    u = [0.3, log(0.8)]
+    designs = ((; x = [[0.3, 0.6, 0.9]], reference = [[0.0, 0.1, 0.2]]),
+        (; x = [[0.3, 0.6, 0.9], [0.2]], reference = [[0.0, 0.1, 0.2], [0.3]]),
+        (; x = [[0.3, 0.6], Float64[], [0.5, 0.1, 0.4, 0.2], [0.7]],
+            reference = [[0.0, 0.1], Float64[], [0.1, 0.2, 0.3, 0.4], [0.5]]))
+    @testset "$label" for (label, source) in pairs(sources)
+        fit = bind_data(lower_rkppl(source, train; conditioned = (:y,), mod = @__MODULE__), train)
+        built = build_kernel(fit)
+        for design in designs
+            unbound = lower_rkppl(source, design; conditioned = (:y,), mod = @__MODULE__)
+            control = bind_data(lower_rkppl(control_source, design; conditioned = (:y,),
+                mod = @__MODULE__), design; response_cell_ranks = (y = 1,))
+            @test length(control.columns[:y]) == length(design.x)
+            for bound in (bind_data(unbound, design), bind_data(fit, design))
+                y = bound.columns[:y]
+                @test y isa ReactiveKernelsPPL._AbsentCells{Vector{Float64}}
+                @test length(y) == length(design.x)
+                # Data read at the index gives each cell its extent; a value
+                # the graph computes leaves a one-entry cell of its rank, as
+                # the control's.
+                @test size.(y) == (label === :caller_data ? size.(design.x) :
+                    size.(control.columns[:y]))
+                cut = Base.invokelatest(ReactiveKernels.prepare, built.spec;
+                    have = (:unconstrained, _aps_ports(bound)...), want = :locs)
+                @test Base.invokelatest(cut, u, _aps_data(bound)...) ≈ design.x .* u[1]
+            end
+        end
+    end
+    # Values gathered at the plate's index with different numbers of
+    # indices leave the omitted response's indices undetermined. This is the
+    # rule the operands of a family's or a caller-owned law's absent response
+    # already follow (`_size_absent_responses!`'s broadcast-shape refusals),
+    # applied to a plate over the response's own indices.
+    mismatched = _aps_two_plates(:(y[i] .~ Normal.(arg1[i] .+ z[i], sigma)))
+    design = (; x = [[0.3], [0.2]], reference = [[0.0], [0.3]], z = [0.1, 0.2, 0.3])
+    @test_throws "reads per index" bind_data(lower_rkppl(mismatched, design;
+        conditioned = (:y,), mod = @__MODULE__), design)
+end
