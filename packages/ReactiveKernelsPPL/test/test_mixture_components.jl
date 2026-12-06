@@ -97,11 +97,14 @@ function oracle(fx,u)
             fx.data.weights[2]
         first_weight = fx.rowweights || fx.sharedweights !== :none ? 1-w : fx.data.weights[1]
         log(first_weight*D.pdf(D.Normal(mu,fx.data.scale),fx.data.y[i]) +
-            w*D.pdf(law,fx.data.y[i]))
+            w*density(law,fx.data.y[i]))
     end
     prior = sum(D.logpdf(D.Normal(),v) for v in u)
     (;points,prior,total=prior+sum(points;init=0.0))
 end
+# The oracle's density, zero off the support: Distributions.jl's
+# `pdf(InverseGamma(...), x)` throws a DomainError at a negative `x`.
+density(law,y) = D.insupport(law,y) ? D.pdf(law,y) : 0.0
 function finite_gradient(f,u)
     map(eachindex(u)) do i
         p,m = copy(u),copy(u)
@@ -232,7 +235,7 @@ end
     @test mixture(-1.0) == -Inf
     @test mixture(0.0) == -Inf
     @test mixture(1.5) ≈ sum(y -> log(0.5D.pdf(D.Normal(0.1, 1), y) +
-        0.5D.pdf(D.Gamma(2.0, 1.5), y)), data.y)
+        0.5density(D.Gamma(2.0, 1.5), y)), data.y)
     @test_throws ReactiveKernelsPPL.SurfaceLoweringError lower_rkppl(quote
         mu ~ Normal(0, 1)
         y .~ MixtureModel.(vcat.(Normal.(mu, 1.0), Gamma.(2.0, 1.0, 3.0)), Ref([0.5, 0.5]))
@@ -267,7 +270,7 @@ end
     cases = (
         (FlatPPLShapes.dissimilar(), (; y = [7.23, 5.13, 1.20, -0.33, 0.23, 12.11]), v ->
             sum(y -> log(v.p * D.pdf(D.Normal(v.mu, sqrt(v.sigma_sq)), y) +
-                (1 - v.p) * D.pdf(D.Gamma(v.shape, 1 / v.rate), y)), [7.23, 5.13, 1.20, -0.33, 0.23, 12.11])),
+                (1 - v.p) * density(D.Gamma(v.shape, 1 / v.rate), y)), [7.23, 5.13, 1.20, -0.33, 0.23, 12.11])),
         (FlatPPLShapes.counting(; K = 2, exposure = [1.6, 0.7], dataset = [1, 1, 2, 2, 2],
                 peak_location = 100.0, peak_scale = 2.0),
             (; E = [32.3, 99.1, 7.9, 101.8, 3.3]), v -> begin
@@ -284,7 +287,7 @@ end
         sampler = prepare_sampler(built, bound, zeros(length(coordinate_names(built.layout)));
             backend=DI.AutoEnzyme(;mode=Enzyme.Reverse))
         for shift in (-0.2, 0.0, 0.3)
-            u = shift .+ 0.1 .* (1:length(coordinate_names(built.layout)))
+            u = collect(shift .+ 0.1 .* (1:length(coordinate_names(built.layout))))
             draws = restore_draws(built.layout, reshape(u, :, 1))
             values = map(x -> size(x, 1) == 1 ? x[1] : x[:, 1], draws)
             @test Base.invokelatest(likelihood, u) ≈ oracle(values) rtol=1e-12
