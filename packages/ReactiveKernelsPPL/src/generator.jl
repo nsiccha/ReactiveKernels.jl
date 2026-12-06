@@ -433,7 +433,7 @@ function _kernel_expr(plan::StructuralPlan, layout::LayoutTable; name::Symbol = 
     end
     # The finishing passes read the model's bindings too (the callee of a
     # call they type): behind the same barrier.
-    return Base.invokelatest(_finished_kernel_expr, plan, def)
+    return Base.invokelatest(_finished_kernel_expr, plan, def)::Expr
 end
 
 function _finished_kernel_expr(plan::StructuralPlan, def::Expr)

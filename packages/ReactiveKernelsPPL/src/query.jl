@@ -398,7 +398,7 @@ function _check_built_program(built, plan::StructuralPlan)
     # laws), which can be newer than the caller: a caller that evaluates a
     # model and prepares it in one function. `build_kernel` generates behind
     # the same barrier (`_build_kernel_latest`).
-    program = Base.invokelatest(_binding_program, plan, built.program)
+    program = Base.invokelatest(_binding_program, plan, built.program)::Expr
     _same_program(program, built.program) || throw(ContractValidationError(
         "[query] this binding generates a " *
         "different program than the one this graph was built from, so it " *
