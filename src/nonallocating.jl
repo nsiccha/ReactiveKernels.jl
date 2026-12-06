@@ -509,6 +509,9 @@ function _decompose(ctx::_FusedDecomposition, node, allow_lazy_broadcast::Bool)
     if node.head === :vcat && !any(a -> Meta.isexpr(a, :row) || Meta.isexpr(a, :...), node.args)
         return _decompose_call(ctx, GlobalRef(@__MODULE__, :_native_vcat), node.args)
     end
+    # A vector literal of numbers fills a buffer; any other literal keeps the
+    # whole-recipe fallback.
+    _nonalloc_vect_operand(node) && return _decompose_vcat_numbers(ctx, Any[node])
     if node.head === :call && !isempty(node.args)
         callee = node.args[1]
         callee isa Symbol || callee isa Expr || callee isa GlobalRef ||
@@ -781,6 +784,16 @@ function _decompose_call_resolved(ctx::_FusedDecomposition, callee, f, fref,
     args, types = decomposed
     T = _static_type(f, types...)
     _nonalloc_is_lazy(f) && return (Expr(:call, fref, args...), T)
+    # A vector literal of numbers (`[w, 1 - w]`, which RKPPL computes once for
+    # the cells that share it) is `vcat` of those numbers: the same element
+    # type and values, filled into a buffer as `_decompose_vcat_numbers` fills
+    # a literal operand of `vcat`.
+    if f === Base.vect && !isempty(types) &&
+            all(t -> t isa Type && isconcretetype(t) && t <: Number, types) &&
+            T isa DataType && isconcretetype(T) && T <: Vector && isbitstype(eltype(T)) &&
+            _static_type(_native_vcat, types...) === T
+        return (_emit_step!(ctx, _ConcatenateStep(_native_vcat), T, args...), T)
+    end
     wrap = _row_product_wrapper(f, types)
     if wrap !== nothing
         buffer = _emit_step!(ctx, _row_product_parent, Vector{eltype(types[1])}, args...)
@@ -1731,12 +1744,17 @@ end
 _nonalloc_type_kept!(types::Dict{Symbol,Any}, name::Symbol, T) =
     T isa Type && T !== Any && (types[name] = T)
 
-# The static type of the value a kept statement assigns: an inlined recipe's
-# result over its arguments' types, as the step rule types a recipe call
-# (`_nonalloc_step!`), or else the expression's own (`_nonalloc_expr_type`).
+# The static type of the value a kept statement assigns: a direct or inlined
+# recipe's result over its arguments' types, as the step rule types a recipe
+# call (`_nonalloc_step!`), or else the expression's own. Hoisted calls retain
+# their types too, so a broadcast reading them can use a typed buffer.
 function _nonalloc_kept_type(prog::_StepProgram, recipes::Vector{Recipe},
                              types::Dict{Symbol,Any}, rhs)
     inlined = _inline_statement_call(rhs)
+    if inlined === nothing && Meta.isexpr(rhs, :call)
+        slot = _callable_slot(rhs.args[1])
+        slot === nothing || (inlined = (slot, rhs.args[2:end]))
+    end
     inlined === nothing && return _nonalloc_expr_type(types, rhs)
     i, args = inlined
     1 <= i <= length(recipes) && length(args) == length(recipes[i].inputs) ||
@@ -2649,7 +2667,10 @@ function _nonallocating_program(p::Plan; have_types = nothing,
     # the table rather than its inlined source. Tables of work reused across
     # an enclosing plate's cells (`_lower_indexed_invariants`) keep lane slots
     # too (`table_lanes`).
+    # The plates inside the cells of plates and inside spliced prepared kernels
+    # keep plate lanes (`plate_lanes`), typed from these value types.
     table_lanes = Pair{Symbol,Symbol}[]
+    plate_lanes = _PlateLanes(Pair{Symbol,Type}[], values, lowered.graph)
     value_ids = Dict{Symbol,ValueId}()
     ast, constants, callables, recipes = _lower_with_ops(lowered;
                                         exemplar_types = have_types,
@@ -2659,7 +2680,8 @@ function _nonallocating_program(p::Plan; have_types = nothing,
                                         plate_element_types = true,
                                         plate_programs = true,
                                         inline_sources = false,
-                                        indexed_lanes = table_lanes)
+                                        indexed_lanes = table_lanes,
+                                        plate_lanes)
     isempty(passes) || (ast = transform(ast, passes...))
     types = Dict{Symbol,Any}(name => values[cid] for (name, cid) in value_ids
                              if haskey(values, cid))
@@ -2719,6 +2741,13 @@ function _nonallocating_program(p::Plan; have_types = nothing,
         slot = A isa Type && A <: Array && isconcretetype(A) ?
             Base.RefValue{Union{Nothing,A}}(nothing) : Ref{Any}(nothing)
         j = _step!(prog, _NonallocLane(), slot)
+        push!(lanes, Expr(:(=), lane, Expr(:ref, _CACHES_ARG, j)))
+    end
+    # A plate lane's slot is typed by its value's array type, so the program
+    # reads it concretely (`_lane_reuse`).
+    for (lane, A) in plate_lanes.lanes
+        lane in mentioned || continue
+        j = _step!(prog, _NonallocPlateLane(), Base.RefValue{Union{Nothing,A}}(nothing))
         push!(lanes, Expr(:(=), lane, Expr(:ref, _CACHES_ARG, j)))
     end
     prepend!(body.args, lanes)

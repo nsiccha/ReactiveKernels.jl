@@ -1346,11 +1346,34 @@ end
 @inline function _lane_release!(result, slots::Vararg{Base.RefValue{Any},N}) where {N}
     isbits(result) && return result
     foreach(slots) do slot
-        buffer = slot[]
-        buffer === nothing || !_lane_may_reference(result, buffer) || (slot[] = nothing)
+        _lane_release_slot!(result, slot)
     end
     result
 end
+# The plate lanes of a non-allocating program (`_nonallocating_program`),
+# typed by their values' array types, are released the same way. An unused
+# slot passed as `nothing` has nothing to release.
+@inline function _lane_release!(result, slots::Vararg{Any,N}) where {N}
+    isbits(result) && return result
+    _lane_release_slots!(result, slots)
+    result
+end
+@inline _lane_release_slots!(result, ::Tuple{}) = nothing
+@inline function _lane_release_slots!(result, slots::Tuple)
+    _lane_release_slot!(result, first(slots))
+    _lane_release_slots!(result, Base.tail(slots))
+end
+@inline function _lane_release_slot!(result, slot::Base.RefValue{Any})
+    buffer = slot[]
+    buffer === nothing || !_lane_may_reference(result, buffer) || (slot[] = nothing)
+    nothing
+end
+@inline function _lane_release_slot!(result, slot::Base.RefValue{Union{Nothing,A}}) where {A<:Array}
+    buffer = slot[]
+    buffer === nothing || !_lane_may_reference(result, buffer) || (slot[] = nothing)
+    nothing
+end
+@inline _lane_release_slot!(result, ::Nothing) = nothing
 
 # The lane slots of an RK-owned callee called from a position residual
 # (`_lane_call`): one state per call site, kept in that site's slot. A value

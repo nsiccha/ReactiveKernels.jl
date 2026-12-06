@@ -4872,6 +4872,10 @@ end
 # The plates of the cell's own lowering keep per-cell tables as well: `tables`
 # names them, which the collection gains for binding, and the outer cell's
 # result releases them (`_lane_tables_release!`).
+# Within a lowering that collects plate lanes instead (`plate_lanes`, a
+# non-allocating program), every plate of the cell other than its result
+# keeps a lane slot across cells (`_plate_lane_values`), and `slots` names
+# them the same way; its other values keep their own storage.
 Base.@nospecializeinfer function _plate_nested_native!(
         runtime_ops, runtime_recipes, @nospecialize(kernel), @nospecialize(input_types),
         @nospecialize(atomic), @nospecialize(callvalues); result_slot::Bool = false,
@@ -4906,20 +4910,49 @@ Base.@nospecializeinfer function _plate_nested_native!(
         end
         append!(cell_slots, (last(pair) for pair in recycle))
     end
+    outer_lanes = cell_slots === nothing ?
+        get(task_local_storage(), _PLATE_LANES, nothing) : nothing
+    plate_lanes = nothing
+    laned = Pair{ValueId,Pair{Symbol,Type}}[]
+    if outer_lanes !== nothing
+        # The cell's ports receive one cell of each operand, typed from the
+        # enclosing lowering's values.
+        cell_types = Dict{ValueId,Any}()
+        for (position, v) in enumerate(inner.have)
+            T = _plate_cell_value_type(_plate_lane_type(outer_lanes, callvalues[position]),
+                                       position in atomic)
+            T === Any || (cell_types[canon_id(scalar.graph, v.id)] = T)
+        end
+        value_types, laned = _plate_lane_types(scalar,
+            Any[get(cell_types, canon_id(scalar.graph, v.id), valtype(v)) for v in scalar.have])
+        plate_lanes = _PlateLanes(outer_lanes, scalar, value_types)
+        append!(recycle, (cid => first(lane) for (cid, lane) in laned))
+    end
     # The cell's shared calls read tables the plate loop carries, passed in
     # after the lane slots.
     shares = Pair{Int,Symbol}[r.id => gensym(:shared_call_table)
                               for r in scalar.recipes if r.op isa _SharedCall]
+    # Plate lanes leave the cell's lowering as it is without them: it pushes
+    # values down into its own plates' cells and outlines what blocks that.
+    pushdowns = plate_lanes === nothing ? isempty(recycle) : true
     ast, constants, callables, recipes = _lower_with_ops(scalar; type_hints, recycle,
-        cell_slots, cell_tables, shares,
+        pushdowns, outline = pushdowns, cell_slots, cell_tables, plate_lanes, shares,
         cell_have_types = _nested_cell_have_types(inner, scalar, atomic, callvalues))
     cell_tables === nothing || append!(cell_slots, cell_tables)
+    # A plate lane the cell's body never reads (its plate streams into a total)
+    # keeps no buffer: the cell receives `nothing` for it.
+    slot_arguments = Any[last(pair) for pair in recycle]
+    slots = Symbol[last(pair) for pair in recycle]
+    if plate_lanes !== nothing
+        slot_arguments = Any[_lane_argument(ast, slot) for slot in slots]
+        slots = Symbol[slot for slot in slot_arguments if slot isa Symbol]
+        append!(plate_lanes.lanes, (lane for (_, lane) in laned if first(lane) in slots))
+    end
     offset = length(runtime_ops)
     append!(runtime_ops, _table_ops(constants, callables, recipes))
     append!(runtime_recipes, recipes)
     T = types[canon_id(inner.graph, only(inner.want).id)]
-    (; ast, offset, type = T, inputs = scalar.have,
-       slots = Symbol[last(pair) for pair in recycle],
+    (; ast, offset, type = T, inputs = scalar.have, slots, slot_arguments,
        shares = Int[first(pair) for pair in shares],
        tables = cell_tables === nothing ? Symbol[] : cell_tables,
        invariants = hoisted === nothing ? Int[] : hoisted.moved,
@@ -5384,9 +5417,12 @@ Base.@nospecializeinfer function _lower_authored_plate_loop_native!(
             (total_lhs === nothing || total_fold === sum) ? _plate_reduction_plan(
         inner, inner_kernel, dependencies, root_positions, atomic, callvalues,
         pointwise_lhs) : nothing
+    # Cells on several threads would share a plate lane (`_PLATE_LANES`), which
+    # one kernel owns for one call at a time.
     parallel_cells = get(task_local_storage(), _SCHEDULED_PREFIX_LOWERING, false) &&
         reduction === nothing && cells && pointwise_lhs !== nothing &&
-        total_lhs === nothing && cell_slots === nothing && !into && recycled === nothing
+        total_lhs === nothing && cell_slots === nothing && !into && recycled === nothing &&
+        get(task_local_storage(), _PLATE_LANES, nothing) === nothing
     slotted = Pair{Int,Symbol}[]
     # The arguments each shared call borrows (shared_cell_calls.jl), by recipe id.
     borrowed_inputs = Dict{Int,Vector{Bool}}()
@@ -5540,7 +5576,7 @@ Base.@nospecializeinfer function _lower_authored_plate_loop_native!(
         input_types = _bind_native_type_exprs!(loopbody, nested.input_types)
         append!(loopbody.args,
             _embedded_statements(nested.ast,
-                                 [args; nested.slots; Any[shares[id] for id in nested.shares];
+                                 [args; nested.slot_arguments; Any[shares[id] for id in nested.shares];
                                   input_types],
                                  nested_result, nested.offset))
     end
@@ -7160,6 +7196,41 @@ function _plate_inferred_values(g::Graph, values, scalar_types; rank_types = not
     result
 end
 
+# The plate lanes a non-allocating program collects (`plate_lanes` of
+# `_lower_with_ops`): each lane's slot name with the array type of its value,
+# shared by every nested lowering, and the value types of the plan the current
+# lowering lowers, by identity in `graph`, which type the cells and the
+# spliced kernels it holds (`_plate_lane_types`).
+struct _PlateLanes
+    lanes::Vector{Pair{Symbol,Type}}
+    types::Dict{ValueId,Any}
+    graph::Graph
+end
+# The lanes of a nested lowering of `p`, whose values have `types`.
+_PlateLanes(outer::_PlateLanes, p::Plan, types::Dict{ValueId,Any}) =
+    _PlateLanes(outer.lanes, types, p.graph)
+# The type of `v`, a value of the plan the current lowering lowers: its
+# inferred type, else its declared one.
+function _plate_lane_type(lanes::_PlateLanes, v::Value)
+    T = get(lanes.types, canon_id(lanes.graph, v.id), Any)
+    T isa Type && T !== Any ? T : valtype(v)
+end
+# The value types of `p` when its HAVE values have `have_types`, and the lane
+# slots of its plates other than its WANT and HAVE values (`_plate_lane_values`)
+# whose type is a concrete array: a non-allocating program types each slot by
+# it (`_nonallocating_program`). Any other plate allocates its output.
+function _plate_lane_types(p::Plan, have_types)
+    types = _nonalloc_value_types(p, have_types)
+    laned = Pair{ValueId,Pair{Symbol,Type}}[]
+    for v in _plate_lane_values(p)
+        cid = canon_id(p.graph, v.id)
+        A = get(types, cid, Any)
+        A isa Type && A <: Array && isconcretetype(A) || continue
+        push!(laned, cid => (gensym(Symbol(v.name, :_plate_lane)) => A))
+    end
+    types, laned
+end
+
 # `recycle` lists (value id => argument name) pairs, appended to the signature
 # after the HAVE ports: each argument is `nothing` or a buffer that the value's
 # authored plate or scan may fill instead of allocating its output (the
@@ -7183,6 +7254,12 @@ end
 # `cell_tables` collects, the same way, the per-cell tables of the plates at
 # this lowering's own top level (`_lane_cell_take!`); a cell's own lowering
 # collects those of its own plates (`_plate_nested_native!`).
+# `plate_lanes` (`_PlateLanes`) collects, outside a position residual, the
+# lane slots of the plates computed inside a plate's cell or inside a spliced
+# prepared kernel (`_plate_nested_native!`, `_embedded_lane_statements`): a
+# non-allocating program binds each to a buffer of its value's type that it
+# owns (`_nonallocating_program`). Every other lowering collects none, and
+# those plates allocate their outputs.
 #
 # Lowering recurses: plate cells, parts and partial-evaluation arms lower
 # their own plans through this function, with keywords of other types.
@@ -7193,13 +7270,16 @@ end
 # barrier each lowering is inferred on its own, and an image keeps its code.
 function _lower_with_ops(p::Plan; cell_slots::Union{Nothing,Vector{Symbol}} = nothing,
                          cell_tables::Union{Nothing,Vector{Symbol}} = nothing,
+                         plate_lanes::Union{Nothing,_PlateLanes} = nothing,
                          indexed_lanes::Union{Nothing,Vector{Pair{Symbol,Symbol}}} = nothing,
                          kwargs...)
     depth = get(task_local_storage(), _INDEXED_INVARIANT_DEPTH, 0)
     result = task_local_storage(_INDEXED_INVARIANT_DEPTH, depth + 1) do
         task_local_storage(_CELL_TABLES, cell_tables) do
             task_local_storage(_CELL_SLOTS, cell_slots) do
-                Base.inferencebarrier(_lower_with_ops_collecting)(p; kwargs...)::Tuple{Expr,Tuple,Tuple,Tuple}
+                task_local_storage(_PLATE_LANES, plate_lanes) do
+                    Base.inferencebarrier(_lower_with_ops_collecting)(p; kwargs...)::Tuple{Expr,Tuple,Tuple,Tuple}
+                end
             end
         end
     end
@@ -7217,6 +7297,7 @@ function _lower_with_ops(p::Plan; cell_slots::Union{Nothing,Vector{Symbol}} = no
 end
 const _CELL_SLOTS = :ReactiveKernels_cell_slots
 const _CELL_TABLES = :ReactiveKernels_cell_tables
+const _PLATE_LANES = :ReactiveKernels_plate_lanes
 const _INDEXED_INVARIANT_DEPTH = :ReactiveKernels_indexed_invariant_depth
 
 # Whether a plate keeps per-cell tables (`_lane_cell_take!`): a plate of a
@@ -7244,6 +7325,25 @@ function _lane_slot_recipes(p::Plan, excluded)
 end
 _lane_slot_values(p::Plan, excluded) =
     Value[only(p.recipes[position].outputs) for position in _lane_slot_recipes(p, excluded)]
+
+# The values of `p`, the plan of a plate's cell or of a spliced prepared kernel,
+# that keep a plate lane (`plate_lanes` of `_lower_with_ops`): the output of
+# each authored plate other than a WANT or HAVE of `p`. Such a value lives
+# until the cell or the kernel returns, unless its result holds it, which the
+# result's release (`_lane_release!`) finds out. A value a shared call keys
+# stays in that call's table for the whole plate (`_shared_keyed_values`), so
+# it keeps its own allocation. Every other value keeps its storage: a scan's
+# history buffer, for one, would also stop the scan from being read through
+# one slice (`_authored_scan_slice_demand`), which needs no buffer at all.
+function _plate_lane_values(p::Plan)
+    g = p.graph
+    excluded = Set(canon_id(g, v.id) for v in vcat(p.want, p.have))
+    union!(excluded, _shared_keyed_values(p))
+    Value[only(r.outputs) for r in p.recipes
+          if r.op isa _AuthoredPlateOp && length(r.outputs) == 1 &&
+             !(canon_id(g, only(r.outputs).id) in excluded) &&
+             get(p.producer, canon_id(g, only(r.outputs).id), nothing) === r]
+end
 
 function _lower_with_ops_collecting(p::Plan;
                          inline_embedded::Bool = true,
@@ -7897,12 +7997,24 @@ function _lower_with_ops_collecting(p::Plan;
                 destination
             push!(body.args, Expr(:(=), lhs, call))
         else
-            inner_ast = embedded.ast
-            op_offset = length(runtime_ops)
-            append!(runtime_ops, _kernel_ops(embedded))
-            append!(runtime_recipes, embedded.lowered_recipes)
-            append!(body.args,
-                    _embedded_statements(inner_ast, callargs, lhs, op_offset))
+            lanes = get(task_local_storage(), _PLATE_LANES, nothing)
+            laned = lanes === nothing ? nothing :
+                _embedded_lane_statements(embedded, callargs,
+                    Any[_plate_lane_type(lanes, v) for v in r.inputs], lhs,
+                    length(runtime_ops), lanes; plate_programs)
+            if laned === nothing
+                inner_ast = embedded.ast
+                op_offset = length(runtime_ops)
+                append!(runtime_ops, _kernel_ops(embedded))
+                append!(runtime_recipes, embedded.lowered_recipes)
+                append!(body.args,
+                        _embedded_statements(inner_ast, callargs, lhs, op_offset))
+            else
+                statements, ops, recipes = laned
+                append!(runtime_ops, ops)
+                append!(runtime_recipes, recipes)
+                append!(body.args, statements)
+            end
         end
     end
     body = outer_body
@@ -10230,6 +10342,63 @@ _externalize_bound_value(value::Union{Tuple,NamedTuple},
 # an opaque nested callback.
 _embedded_kernel(kernel::PreparedKernel) = kernel
 
+# Only re-lower an embedded kernel when its prepared body and tables are the
+# ordinary lowering of that plan. A source pass may change the computation;
+# the plan alone cannot reproduce it. Compare with plate programs expanded
+# and generated locals normalized, so preparation's fresh names do not matter.
+function _plate_lane_source(kernel::PreparedKernel, p::Plan)
+    ast, constants, callables, recipes = _sharing_cell_plans() do
+        _lower_with_ops(p; plate_programs = true, plate_lanes = nothing)
+    end
+    _simplify() && (ast = _stable_rewrites(ast, recipes; vectorize_cells = true))
+    ast = _extract_plate_programs(ast)
+    callables = _native_table(ast, callables)
+    isequal(constants, kernel.constants) && isequal(callables, kernel.callables) ||
+        return false
+    expand(node, call, declared) = _inline_plate_program(call, declared)
+    normalize(body) = _canonical_locals(_inline_plate_programs(body; expand))
+    isequal(normalize(ast), normalize(kernel.ast))
+end
+
+# A prepared kernel spliced into a lowering that collects plate lanes
+# (`_PLATE_LANES`, a non-allocating program): its plan lowered again as its
+# preparation lowers it (`_prepare_plan_body`), with a lane slot for each of
+# its plates (`_plate_lane_values`) and plate lanes for its plates' cells, so
+# that a kernel called in every cell of a plate (a mixture law's component
+# scores) fills buffers the program owns. The result releases its slots
+# (`_lane_release!`): a result that holds one of their buffers takes it, and
+# the next call allocates afresh. Returns the statements, operation table and
+# recipes, or `nothing` to splice the prepared body: for a kernel that owns
+# no plate, scan or array-valued kernel, which its plan's lowering gives no
+# buffer to keep, for a result of several names, and when the prepared body
+# differs from the plan's ordinary lowering (`_plate_lane_source`).
+function _embedded_lane_statements(kernel::PreparedKernel, callargs, argument_types,
+                                   lhs, offset::Int, lanes::_PlateLanes;
+                                   plate_programs::Bool = false)
+    lhs isa Symbol && _owns_array_regions(kernel.plan) || return nothing
+    p = _lowering_plan(kernel.plan)
+    length(p.have) == length(argument_types) || return nothing
+    _plate_lane_source(kernel, p) || return nothing
+    types, laned = _plate_lane_types(p, argument_types)
+    recycle = Pair{ValueId,Symbol}[cid => first(lane) for (cid, lane) in laned]
+    ast, constants, callables, recipes = _sharing_cell_plans() do
+        _lower_with_ops(p; recycle, pushdowns = true, outline = true,
+                        plate_lanes = _PlateLanes(lanes, p, types), plate_programs)
+    end
+    slot_arguments = Any[_lane_argument(ast, last(pair)) for pair in recycle]
+    slots = Symbol[slot for slot in slot_arguments if slot isa Symbol]
+    append!(lanes.lanes, (lane for (_, lane) in laned if first(lane) in slots))
+    statements = _embedded_statements(ast, Any[callargs; slot_arguments], lhs, offset)
+    isempty(slots) || push!(statements, :($lhs = $(GlobalRef(@__MODULE__, :_lane_release!))(
+        $lhs, $(slots...))))
+    statements, _table_ops(constants, callables, recipes), recipes
+end
+
+# The argument a lowered body (`ast`, from `_lower_with_ops`) receives for its
+# plate lane `slot`: the slot, or `nothing` when the body never reads it.
+_lane_argument(ast::Expr, slot::Symbol) =
+    _mentions_symbol(ast.args[2], slot) ? slot : nothing
+
 # Whether a plan owns a plate, a scan over live inputs, or an embedded kernel
 # that does. `prepare` then keeps its body in an `_ArrayFunction`, and its
 # lowering declares typed locals (`_declare_typed_output!`).
@@ -10922,6 +11091,16 @@ NonAllocatingKernel{S}(f::F, constants::K, callables::O, caches::C, cache_apply:
         Any[:($(GlobalRef(@__MODULE__, :_nonalloc_differentiated_tables))(k)), positional...])
     :($(GlobalRef(EnzymeCore, :within_autodiff))() ? $differentiated : $primal)
 end
+
+# A plate lane: the kernel-owned buffer of a plate computed inside another
+# plate's cell or inside a spliced prepared kernel (`plate_lanes` of
+# `_lower_with_ops`, bound by `_nonallocating_program`). Each execution of the
+# plate fills it when it holds a buffer of the right element type and axes,
+# and keeps a new allocation otherwise; the value that leaves the cell or the
+# kernel releases it if it may hold the buffer (`_lane_release!`). The
+# slot is typed by the inferred array type; element counts stay runtime data.
+# Its operation-table entry is never called.
+struct _NonallocPlateLane end
 
 # The tables a differentiated call reads: the kernel's constants, callables and
 # driver, and a fresh slot for each of its slots. The body reads them by field
