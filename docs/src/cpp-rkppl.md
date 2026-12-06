@@ -76,6 +76,15 @@ such as `lnrm`, every other entry takes as an input. The entry
 and pass what it returns to the entries that read the parameters. A model with
 no such definition has no data entry, and `want = :data` is refused.
 
+## Gradients
+
+An entry carries no derivative code of its own, as no `cpp_source` output
+does: compile it with static Enzyme to differentiate the `:sampler` density
+with respect to `unconstrained` (`clang++ -S -emit-llvm`, then `opt` with the
+Enzyme plugin and `-passes=enzyme`). ReactiveKernelsPPL's `test_cpp_source.jl`
+does so, and the gradient matches native finite differences. A gradient entry
+emitted beside the value entry is not available yet.
+
 ## What is not translated yet
 
 Each of these refuses with a `ContractValidationError` or a `CppEmissionError`

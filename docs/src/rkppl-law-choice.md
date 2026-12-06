@@ -42,6 +42,10 @@ own density, so a `truncated` law is normalized and a `restricted` one is not.
 A scalar declaration's law may be chosen so, including an observed scalar and
 a density factor on a definition. A `@plate` cell, a declared array, an
 element of an ordered vector and a recurrence step are refused at lowering, as
-is a choice of a law of integers. `prepare_prior` draws from the selected law.
+is a choice of a law of integers. An observed vector,
+`y .~ c ? Normal.(m, s) : Cauchy.(m, s)`, is not this construct: with
+Distributions loaded, native evaluation scores the law the condition selects
+through Distributions, and `cpp_source` refuses it, naming the Distributions
+call. `prepare_prior` draws from the selected law.
 `jax_source` and `cpp_source` emit the branch, so a C++ entry of the model
 scores either law ([C++ of a probabilistic program](cpp-rkppl.md)).
