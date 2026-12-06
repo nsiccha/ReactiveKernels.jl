@@ -256,7 +256,7 @@ evaluate the wrong program for it. The preparation itself is
 world-age safe (callable from compiled functions), but the RAW returned
 kernel closes over build-time eval'd code: call it from top level, wrap
 the call in `Base.invokelatest`, or use [`SamplerQuery`](@ref), whose
-call paths carry the barrier.
+calls cross that barrier only for a caller older than the query.
 
 # Runtime inputs
 
@@ -527,10 +527,15 @@ end
 Reusable sampler-space density + gradient over a built program: the prepared
 `:posterior` value kernel plus its `prepare_ad` gradient preparation.
 Construct with [`prepare_sampler`](@ref); not thread-safe (one per caller).
-The call paths below carry a `Base.invokelatest` barrier.
 
-The barrier copies nothing: a gradient call allocates only what the prepared
-gradient itself allocates, and a value call adds one boxed `Float64`.
+The density and gradient calls enter the prepared kernel and gradient
+directly, so they allocate only what the kernel or gradient itself allocates
+and take no world-age barrier. That holds for a caller in the world the query
+was prepared in, or a later one. A caller still running in an older world,
+such as a function that built and prepared the query after the build (or the
+caller itself) had defined new methods, calls through `Base.invokelatest`
+instead: its compiled code cannot see those methods. That path boxes the
+density value (16 bytes per call) and is otherwise the same.
 
 With `LogDensityProblems` loaded, a query is a first-order LogDensityProblems
 target over all `layout.total` packed coordinates, for WarmupHMC, Pathfinder
@@ -552,8 +557,12 @@ mutable struct SamplerQuery{K,P,L,D}
     const layout::L
     discrete::D
     value::Float64
+    # The world the query was prepared in: everything its kernel and gradient
+    # call is defined there (`_sampler_direct`).
+    world::UInt
 end
-SamplerQuery(kernel, ad, layout, discrete = nothing) = SamplerQuery(kernel, ad, layout, discrete, NaN)
+SamplerQuery(kernel, ad, layout, discrete = nothing) =
+    SamplerQuery(kernel, ad, layout, discrete, NaN, Base.get_world_counter())
 
 # Per-evaluation calls cross the world-age barrier with references only.
 # `Base.invokelatest` passes each argument as a boxed reference, so a prepared
@@ -573,6 +582,23 @@ function _latest_value(f::F, query, args::Vararg{Any,N}) where {F,N}
     Base.invokelatest(_store_value!, f, query, args...)
     return query.value
 end
+
+# The world the running task executes in: its compiled code sees the methods
+# defined up to this world and no later ones.
+@static if isdefined(Base, :tls_world_age)
+    _caller_world() = Base.tls_world_age()
+else
+    _caller_world() = ccall(:jl_get_tls_world_age, UInt, ())
+end
+
+# Whether a `SamplerQuery` call from the running task may enter the prepared
+# kernel and gradient directly. Everything they call was defined by the end of
+# their preparation, the world the query recorded, so a caller in that world
+# or a later one sees it, a method redefined since included, as
+# `Base.invokelatest` would. A caller in an older world, such as a function
+# that built and prepared the query after the build or the caller itself
+# defined methods, cannot see them and crosses `Base.invokelatest` instead.
+@inline _sampler_direct(q::SamplerQuery) = _caller_world() >= q.world
 
 """
     prepare_sampler(built, plan, u0::AbstractVector{<:Real}; backend, on_error = nothing, retain = (), warm = false, native_forward_batch = false, nonallocating = :auto) -> SamplerQuery
@@ -753,12 +779,14 @@ Posterior value at unconstrained `u`. Zero-copy for `Vector{Float64}` (the
 HMC-loop case); any other real vector is converted. `u` must have
 `q.layout.total` entries.
 """
-# The generated kernel is scalar-valued, but invokelatest itself infers Any.
-# Assert the public density contract after crossing the world-age barrier.
+# `invokelatest` infers `Any`, so assert the public density contract after it.
+# Each path returns on its own: joined first, the direct value would be boxed
+# into the barrier's `Any`.
 # A numerical failure (`ReactiveKernels.NumericalFailure`) is a point outside
 # the support: `-Inf`. Anything else is not, so it propagates.
 function (q::SamplerQuery)(u::Vector{Float64})
     try
+        _sampler_direct(q) && return _sampler_density(q, u)::Float64
         return Base.invokelatest(_sampler_density, q, u)::Float64
     catch err
         err isa ReactiveKernels.NumericalFailure || rethrow()
@@ -780,7 +808,8 @@ with `NaN`; every other exception propagates.
 """
 function sampler_value_and_gradient!(q::SamplerQuery, g::AbstractVector, u::Vector{Float64})
     value = try
-        _latest_value(_sampler_gradient!, q, g, u)
+        _sampler_direct(q) ? convert(Float64, _sampler_gradient!(q, g, u)) :
+            _latest_value(_sampler_gradient!, q, g, u)
     catch err
         err isa ReactiveKernels.NumericalFailure || rethrow()
         fill!(g, NaN)
@@ -1017,7 +1046,7 @@ The log density of one cell of the plates that observe the selected
 observations: for an `@plate for i in …` loop, the densities its iteration `i`
 observes; for an elementwise observation (`y .~ …`), the density of entry `i`.
 Construct with [`prepare_cell_query`](@ref) and call `q(u, i)`. The call paths
-carry the `Base.invokelatest` barrier, as `SamplerQuery`'s do. Not thread-safe:
+carry the `Base.invokelatest` barrier. Not thread-safe:
 prepare one per thread.
 """
 mutable struct CellQuery{K,L,C,I,S}
