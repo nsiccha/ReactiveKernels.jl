@@ -27,7 +27,9 @@ also inside loops, and each backend supplies the derivative with its own AD.
 Natively the DifferentiationInterface `backend` differentiates the kernel
 `prepare` runs; a call prepares nothing, so threads may share it, and its
 result type is inferred, also when more than 16 inactive operands cross as
-one packed constant. `jax_source` emits `jax.value_and_grad` of the
+one packed constant; at `type_stability_level = :all` the check of a body
+that calls it also audits the backend, whose first call Enzyme.jl's dogfood
+line dispatches at run time. `jax_source` emits `jax.value_and_grad` of the
 sub-kernel's translation. `cpp_source(runtime = :portable)` emits the
 sub-kernel as a static function with a static Enzyme entry (the active port
 `enzyme_dup`, the rest `enzyme_const`) and calls it; its status is the

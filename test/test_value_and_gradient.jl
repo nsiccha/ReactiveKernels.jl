@@ -188,8 +188,12 @@ end
         @test reference[2] ≈ vg_gradient(q, scale, weights, n) rtol = 1e-13
         # A call prepares nothing, so tasks on several threads share one.
         @test all(==(reference), fetch.([Threads.@spawn(VG(q, control, n)) for _ in 1:8]))
-        # In a body the call's type is inferred: no run-time dispatch warning.
-        outer = @test_logs min_level = Base.CoreLogging.Warn prepare(vg_outer; want = (:value, :gradient))
+        # In a body the call's type is inferred and its call into the backend
+        # is dispatched statically, with a concrete result: no warning at
+        # `:rk`. `:all` also audits the backend's own code, which Enzyme.jl's
+        # dogfood line dispatches at run time on a derivative's first call.
+        outer = @test_logs min_level = Base.CoreLogging.Warn prepare(vg_outer; want = (:value, :gradient),
+                                                                     type_stability_level = :rk)
         @test (@test_logs min_level = Base.CoreLogging.Warn outer(q, scale, weights, n)) == reference
         steps = prepare(vg_steps; want = :final)
         @test steps(q, scale, weights, n, 4, 0.01) == steps_reference(prepared, q, scale, weights, n, 4, 0.01)
@@ -209,7 +213,8 @@ end
         many_prepared = prepare_ad(vg_many, AutoEnzyme(), q, many...; active = :q, want = :lp)
         @test @inferred(VG_MANY(q, many...)) == ad_value_and_gradient(many_prepared, q, many...)
         @test VG_MANY(q, many...)[2] ≈ -2 * sum(many) .* q rtol = 1e-14
-        many_outer = @test_logs min_level = Base.CoreLogging.Warn prepare(vg_many_outer; want = :gradient)
+        many_outer = @test_logs min_level = Base.CoreLogging.Warn prepare(vg_many_outer; want = :gradient,
+                                                                          type_stability_level = :rk)
         @test (@test_logs min_level = Base.CoreLogging.Warn many_outer(q, many...)) ==
               VG_MANY(q, many...)[2]
     end
