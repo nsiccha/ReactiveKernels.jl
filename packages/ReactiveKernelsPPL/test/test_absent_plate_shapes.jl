@@ -473,7 +473,11 @@ end
                 y = bound.columns[:y]
                 @test y isa ReactiveKernelsPPL._AbsentCells{Vector{Float64}}
                 @test length(y) == length(design.x)
-                @test size.(y) == size.(control.columns[:y])
+                # Data read at the index gives each cell its extent; a value
+                # the graph computes leaves a one-entry cell of its rank, as
+                # the control's.
+                @test size.(y) == (label === :caller_data ? size.(design.x) :
+                    size.(control.columns[:y]))
                 cut = Base.invokelatest(ReactiveKernels.prepare, built.spec;
                     have = (:unconstrained, _aps_ports(bound)...), want = :locs)
                 @test Base.invokelatest(cut, u, _aps_data(bound)...) ≈ design.x .* u[1]
