@@ -134,10 +134,13 @@ end
     @test !occursin("_log_exp_sum", string(code_expr(ragged)))
     rows = [Float64[], [0.0], [-0.5, 1.0, 0.5]]
     @test ragged(rows) ≈ log(3.0) + log(exp(-0.5) + 2exp(0.5))
-    stable = prepare(two_terms)
-    @test !occursin("_log_exp_sum", string(code_expr(stable)))
-    @test stable([1000.0, -1000.0]) ≈ 2000.0
-    @test reverse_gradient(stable, [1000.0, -1000.0]) ≈ [1.0, -1.0]
+    for stable in (prepare(two_terms), prepare_nonallocating(two_terms, x0))
+        # Two exponentials keep their stable form, as vector code.
+        @test !occursin("_log_exp_sum", string(code_expr(stable)))
+        @test occursin("_vector_log_add_of", string(code_expr(stable))) == wide
+        @test stable([1000.0, -1000.0]) ≈ 2000.0
+        @test reverse_gradient(stable, [1000.0, -1000.0]) ≈ [1.0, -1.0]
+    end
     nested = prepare(nested_log)
     @test nested([1000.0]) ≈ 0.0 atol=eps()
     @test only(reverse_gradient(nested, [1000.0])) ≈ 0.0 atol=eps()
@@ -259,6 +262,66 @@ mutable_exp = exp
             @test outcome(rewritten, NegativeExp(), 0.0) === outcome(written, NegativeExp(), 0.0)
         end
     end
+end
+
+@testset "two exponentials: the stable form as vector code" begin
+    f = RK._vector_log_add_of
+    reference = RK._tie_exact_logaddexp
+    points = ((0.3, -0.2), (-0.2, 0.3), (0.7, 0.7), (1000.0, -1000.0), (-800.0, -790.0),
+              (-Inf, 0.4), (0.4, -Inf), (-Inf, -Inf), (Inf, 0.0), (0.0, Inf), (Inf, Inf),
+              (-Inf, Inf), (NaN, 0.0), (0.0, NaN), (floatmax(), floatmax()))
+    for (a, b) in points
+        value, expected = f(exp, a, exp, b), reference(a, b)
+        # The value of `_tie_exact_logaddexp` to rounding, non-finite included.
+        @test isequal(value, expected) || isapprox(value, expected; rtol=4eps(), atol=0)
+    end
+    # Any other operands keep the helper's own method.
+    @test f(exp, 0.3f0, exp, -0.2f0) === RK._rk_log_add_of(exp, 0.3f0, exp, -0.2f0)
+    gradient(a, b) = Enzyme.autodiff(Enzyme.Reverse, (x, y) -> f(exp, x, exp, y), Enzyme.Active,
+                                     Enzyme.Active(a), Enzyme.Active(b))[1]
+    for (a, b) in ((0.3, -0.2), (-0.2, 0.3), (1000.0, -1000.0), (-800.0, -790.0))
+        s = exp(a - max(a, b)) + exp(b - max(a, b))
+        @test collect(gradient(a, b)) ≈ [exp(a - max(a, b)) / s, exp(b - max(a, b)) / s]
+    end
+    # A finite tie splits the derivative, as the tie-exact form does.
+    @test collect(gradient(0.7, 0.7)) == [0.5, 0.5]
+    # Both -Inf: the derivative of the argument `max` selects, not NaN.
+    @test all(isfinite, gradient(-Inf, -Inf))
+    @test sum(gradient(-Inf, -Inf)) == 1
+
+    # The stable rewrites' helper call in a cell becomes the vector form.
+    ref = GlobalRef
+    call = :($(ref(RK, :_rk_log_add_of))($(ref(Base, :exp)), x, $(ref(Base, :exp)), y))
+    body = Expr(:block, call)
+    transformed = RK._vectorize_cell(body)
+    @test (transformed !== body) == (RK._vector_doubles() >= 2)
+    @test !occursin("_rk_log_add_of", string(transformed)) == (RK._vector_doubles() >= 2)
+    # A function that is not an exponential keeps the helper.
+    other = Expr(:block, :($(ref(RK, :_rk_log_add_of))($(ref(Base, :abs)), x, $(ref(Base, :exp)), y)))
+    @test RK._vectorize_cell(other) === other
+end
+
+@testset "a table call in a cell is read through its function" begin
+    ref = GlobalRef
+    table_call = Expr(:call, Expr(:ref, RK._CALLABLES_ARG, 1), :x)
+    body = Expr(:block, :(t = $table_call),
+        :($(ref(Base, :log))($(ref(Base, :+))($(ref(Base, :exp))(t), $(ref(Base, :exp))(y), $(ref(Base, :exp))(z)))))
+    # A callee nothing names keeps the cell scalar.
+    @test RK._vectorize_cell(body) === body
+    @test RK._vectorize_cell(body, Returns(nothing)) === body
+    # A call boundary runs `identity`: the cell is vector code.
+    boundary(callee) = callee == Expr(:ref, RK._CALLABLES_ARG, 1) ? Some(identity) : nothing
+    @test (RK._vectorize_cell(body, boundary) !== body) == (RK._vector_doubles() >= 2)
+    # A finite predicate is vector arithmetic even though summing its Bool
+    # results into a Float64 may compile as conditional scalar additions.
+    finite_body = Expr(:block, :(finite = $(ref(Base, :isfinite))(x)),
+        :($(ref(Base, :log))($(ref(Base, :+))(
+            $(ref(Base, :exp))($(ref(Base, :ifelse))(finite, x, 0.0)),
+            $(ref(Base, :exp))(y), $(ref(Base, :exp))(z)))))
+    @test (RK._vectorize_cell(finite_body) !== finite_body) == (RK._vector_doubles() >= 2)
+    # A function that keeps the loop scalar keeps the cell as it is.
+    opaque(callee) = callee == Expr(:ref, RK._CALLABLES_ARG, 1) ? Some(Base.Fix1(println, devnull)) : nothing
+    @test RK._vectorize_cell(body, opaque) === body
 end
 
 end # module

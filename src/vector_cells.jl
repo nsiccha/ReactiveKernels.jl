@@ -140,11 +140,12 @@ const _VECTOR_HELPER_TWINS = (
     (_rk_log1m_sigmoid, _vector_log1m_sigmoid, 3, _rw_is_exp))
 
 # Every function a vector loop calls in place of a softplus beyond the two
-# first twins, for code that reads a prepared program by function identity:
-# the generated plate reverse expands each into the method its operands select
+# first twins, and in place of the stable log-sum of two exponentials, for code
+# that reads a prepared program by function identity: the generated plate
+# reverse expands each into the method its operands select
 # (`_pr_expand_stable_helper`, `src/plate_reverse.jl`).
 const _RK_VECTOR_HELPERS = (map(row -> row[2], _VECTOR_HELPER_TWINS)...,
-    _vector_loglogistic, _vector_log1mlogistic)
+    _vector_loglogistic, _vector_log1mlogistic, _vector_log_add_of)
 
 # The twin of the helper call `f(arguments...)` whose method is a softplus, or
 # `nothing`.
@@ -191,6 +192,11 @@ function _vector_cell_forms(ex, doubles)
         proven = _exp_sum_with_sign_proof(sum)
         return proven === nothing ? ex : Expr(:call, _rw_helper(:_log_exp_sum), proven)
     end
+    # Two exponentials, which the stable rewrites have named.
+    if f === _rk_log_add_of && length(ex.args) == 5 &&
+       _rw_is_exp(_vector_log_callee(ex.args[2])) && _rw_is_exp(_vector_log_callee(ex.args[4]))
+        return Expr(:call, _rw_helper(:_vector_log_add_of), ex.args[2:end]...)
+    end
     (f === nothing || doubles < _VECTOR_SOFTPLUS_DOUBLES) && return ex
     twin = _vector_softplus_twin(f, doubles)
     twin === nothing || return Expr(:call, _rw_helper(twin), ex.args[2:end]...)
@@ -202,10 +208,12 @@ end
 # call of it can be: the cell with its vector forms in place when nothing else
 # in it keeps the loop scalar, and the cell as it stands otherwise, because
 # one call that stays scalar makes each vector form the slower one.
-function _vectorize_cell(body)
+# `callable(callee)` answers the function a table call (`__callables__[k]`)
+# runs, as `_vector_safe_cell` takes it, or `nothing`.
+function _vectorize_cell(body, callable = Returns(nothing))
     doubles = _vector_doubles()
     doubles >= 2 || return body
     candidate = _vector_cell_forms(body, doubles)
     candidate === body && return body
-    _vector_safe_cell(candidate, Returns(nothing), _vector_cell_safe) ? candidate : body
+    _vector_safe_cell(candidate, callable, _vector_cell_safe) ? candidate : body
 end
