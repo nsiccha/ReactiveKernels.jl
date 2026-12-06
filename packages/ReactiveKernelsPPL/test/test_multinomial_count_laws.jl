@@ -70,24 +70,13 @@ end
     N = vec(sum(rows; dims = 2))
     oracle(a) = sum(D.logpdf(D.Multinomial(6, softmax3(a)), r) for r in eachrow(rows))
     spellings = (
-        (quote
-            eachrow(C) .~ Multinomial.(N, Ref(p))
-        end, (; N), (; C = rows)),
-        (quote
-            eachrow(C) .~ Multinomial.(6, Ref(p))
-        end, (;), (; C = rows)),
-        (quote
-            eachrow(C) .~ Multinomial(6, p)
-        end, (;), (; C = rows)),
-        (quote
-            eachrow(C) .~ Ref(Multinomial(6, p))
-        end, (;), (; C = rows)),
-        (quote
-            eachrow(hcat(c1, c2, c3)) .~ Multinomial.(N, Ref(p))
-        end, (; N), (; c1 = rows[:, 1], c2 = rows[:, 2], c3 = rows[:, 3])),
-        (quote
-            eachrow(C) .~ Multinomial.(N, eachrow(P))
-        end, (; N), (; C = rows)),
+        (:(eachrow(C) .~ Multinomial.(N, Ref(p))), (; N), (; C = rows)),
+        (:(eachrow(C) .~ Multinomial.(6, Ref(p))), (;), (; C = rows)),
+        (:(eachrow(C) .~ Multinomial(6, p)), (;), (; C = rows)),
+        (:(eachrow(C) .~ Ref(Multinomial(6, p))), (;), (; C = rows)),
+        (:(eachrow(hcat(c1, c2, c3)) .~ Multinomial.(N, Ref(p))), (; N),
+            (; c1 = rows[:, 1], c2 = rows[:, 2], c3 = rows[:, 3])),
+        (:(eachrow(C) .~ Multinomial.(N, eachrow(P))), (; N), (; C = rows)),
     )
     for (statement, inputs, observed) in spellings
         ast = quote
@@ -204,13 +193,10 @@ end
     @test err isa ReactiveKernelsPPL.SurfaceLoweringError
     @test occursin("observes the rows of data C", sprint(showerror, err))
     @test !occursin("slice declaration", sprint(showerror, err))
-    # Counts that are not supplied are not observed: the refusal says how to
-    # observe them instead of describing a slice declaration's shape.
-    counts = @rkppl begin
-        eachrow(C) .~ Multinomial.(6, Ref(p))
-    end
+    # Rows of a name that is not data are not observed: the refusal says how
+    # to observe them instead of describing a slice declaration's shape.
     err = try
-        build_kernel(counts(; p = [0.2, 0.5, 0.3]))
+        lower_rkppl(Expr(:block, :(eachrow(C) .~ Multinomial.(6, Ref(p)))), (:p,))
         nothing
     catch e
         e
@@ -218,5 +204,20 @@ end
     @test err isa ReactiveKernelsPPL.SurfaceLoweringError
     @test occursin("C is not data", sprint(showerror, err))
     @test occursin("| (; C = ...)", sprint(showerror, err))
+    # Under `@rkppl`, counts that are not supplied are absent, as another
+    # observation is: a query that reads them names them.
+    counts = @rkppl begin
+        eachrow(C) .~ Multinomial.(6, Ref(p))
+    end
+    plan = counts(; p = [0.2, 0.5, 0.3])
+    built = build_kernel(plan)
+    err = try
+        query(built, plan, :likelihood, Float64[])
+        nothing
+    catch e
+        e
+    end
+    @test err isa ReactiveKernelsPPL.ContractValidationError
+    @test occursin("leaves `C` absent", sprint(showerror, err))
 end
 end
