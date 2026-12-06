@@ -465,22 +465,29 @@ function _lower_indexed_invariants(ast::Expr, recipes::Vector{Recipe}; lanes = n
         delete!(definitions, name)
         delete!(statements, name)
     end
-    function rewrite(ex, available)
+    # `bound` holds the names bound before the node being rewritten: the
+    # arguments, then each plain assignment that precedes it in an enclosing
+    # node. Only a loop reads them (`_indexed_loop`), as a set made for it; a
+    # node drops its own assignments when it returns. A copy of the set at
+    # every node made this pass quadratic in the program's size.
+    bound = Symbol[]
+    function rewrite(ex)
         ex isa Expr || return ex
         ex.head in (:quote, :inert) && return ex
         if ex.head === :for
-            replacement = _indexed_loop(ex, available, definitions, statements, recipes,
-                                        data_guard, lanes)
+            replacement = _indexed_loop(ex, Set{Symbol}(bound), definitions, statements,
+                                        recipes, data_guard, lanes)
             replacement === nothing || return replacement
         end
-        locals = copy(available)
+        depth = length(bound)
         args = Any[]
         for child in ex.args
-            push!(args, rewrite(child, locals))
+            push!(args, rewrite(child))
             if child isa Expr && child.head === :(=) && child.args[1] isa Symbol
-                push!(locals, child.args[1])
+                push!(bound, child.args[1])
             end
         end
+        resize!(bound, depth)
         Expr(ex.head, args...)
     end
     available = Set{Symbol}()
@@ -493,5 +500,6 @@ function _lower_indexed_invariants(ast::Expr, recipes::Vector{Recipe}; lanes = n
     end
     data = sort!(collect(setdiff(available, Set((:__callables__,)))); by=string)
     data_guard = Expr(:call, GlobalRef(@__MODULE__, :_indexed_data_safe), Expr(:tuple,data...))
-    rewrite(ast, available)
+    append!(bound, available)
+    rewrite(ast)
 end
