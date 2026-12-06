@@ -11,6 +11,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 
 # LLVM's long double types. C has no type with one of these formats on every
 # platform: `long double` is binary64 on Apple Silicon and with MSVC, x87
@@ -40,6 +41,65 @@ def long_double_uses(ir):
     return {kind: list(owners) for kind, owners in uses.items()}
 
 
+# The C library's allocation functions. Every integer parameter of these is a
+# size_t, which has the width of the target's pointers.
+_SIZE_FUNCTIONS = ("malloc", "calloc", "realloc", "aligned_alloc")
+_IR_SIZE_CALL = re.compile(r"@(" + "|".join(_SIZE_FUNCTIONS) + r")\(")
+_IR_DATALAYOUT = re.compile(r'^target datalayout = "([^"]*)"', re.MULTILINE)
+
+
+def pointer_bits(ir):
+    """The width of address space 0's pointers in LLVM IR text's data layout."""
+    layout = _IR_DATALAYOUT.search(ir)
+    for spec in (layout.group(1).split("-") if layout else ()):
+        if spec.startswith(("p:", "p0:")):
+            return int(spec.split(":")[1])
+    return 64  # LLVM's default when the layout names no pointer size
+
+
+def _arguments(text, start):
+    """Split the parenthesised list opening before text[start] at its top-level commas."""
+    depth, items, item = 1, [], ""
+    for char in text[start:]:
+        depth += {"(": 1, ")": -1}.get(char, 0)
+        if depth == 0:
+            break
+        if char == "," and depth == 1:
+            items.append(item)
+            item = ""
+        else:
+            item += char
+    return [item.strip() for item in items + [item] if item.strip()]
+
+
+def size_type_mismatches(ir):
+    """Map each C allocation function that LLVM IR text declares or calls with an
+    integer type of another width than the target's size_t to that type and to
+    where it occurs: the declaration, or the functions calling it so."""
+    size_type = f"i{pointer_bits(ir)}"
+    found = {}
+    function = None
+    for line in ir.splitlines():
+        if match := _IR_FUNCTION.match(line):
+            function = match.group(1)
+        code = _IR_STRING_OR_COMMENT.sub("", line)
+        for call in _IR_SIZE_CALL.finditer(code):
+            for argument in _arguments(code, call.end()):
+                kind = argument.split()[0]
+                if re.fullmatch(r"i\d+", kind) and kind != size_type:
+                    owner = "declaration" if code.startswith("declare") else function
+                    found.setdefault("@" + call.group(1), {}).setdefault(kind, {})[owner] = None
+        if line.startswith("}"):
+            function = None
+    return {name: {kind: list(owners) for kind, owners in kinds.items()}
+            for name, kinds in found.items()}
+
+
+def _describe_size_mismatches(mismatches):
+    return "\n".join(f"  {name} with {kind}: {', '.join(owners)}"
+                     for name, kinds in mismatches.items() for kind, owners in kinds.items())
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("input", type=Path)
@@ -47,14 +107,60 @@ def main():
     parser.add_argument("--clang", default="clang++")
     parser.add_argument("--opt", default="opt")
     parser.add_argument("--enzyme", required=True, type=Path)
-    parser.add_argument("--cbe", required=True)
+    parser.add_argument("--cbe", help="llvm-cbe, which writes kernel.c; required without --target")
     parser.add_argument("--define", action="append", default=[])
     parser.add_argument("--isystem", action="append", default=[], type=Path,
                         help="system include directory of the translation unit, such as "
                              "the Boost headers an emitted ODE solve includes")
+    target = parser.add_argument_group(
+        "target", "Compile for another target and write its object kernel.o instead of C.")
+    target.add_argument("--target", choices=["wasm32-wasip1"],
+                        help="target triple; needs --sysroot")
+    target.add_argument("--sysroot", type=Path,
+                        help="the target's wasi-sdk sysroot (layout of wasi-sdk 34)")
+    target.add_argument("--link", metavar="NAME",
+                        help="also link kernel.o and the --link-input files into the module "
+                             "NAME in the output directory, without an entry point")
+    target.add_argument("--wasm-ld", default="wasm-ld", help="the linker of --link")
+    target.add_argument("--link-input", action="append", default=[], type=Path, metavar="FILE",
+                        help="object or library linked after kernel.o, in the order given")
+    target.add_argument("--export", action="append", default=[], metavar="SYMBOL",
+                        help="symbol the module exports")
+    target.add_argument("--link-flag", action="append", default=[], metavar="FLAG",
+                        help="further linker argument, such as --link-flag=-zstack-size=8388608")
     args = parser.parse_args()
+    if args.target:
+        if args.sysroot is None:
+            parser.error("--target needs --sysroot")
+        if args.cbe is not None:
+            parser.error("--cbe writes C, which --target does not: leave it out")
+        if args.link is None and (args.link_input or args.export or args.link_flag):
+            parser.error("--link-input, --export and --link-flag need --link")
+        if args.link is not None and (Path(args.link).name != args.link or args.link in (
+                "translation-unit.ii", "primal.ll", "enzyme.ll", "optimized.ll", "kernel.o",
+                "kernel.h", "commands.json", "manifest.json") or args.link.endswith(".log")):
+            parser.error(f"--link names a new file in the output directory, not {args.link!r}")
+    else:
+        if args.cbe is None:
+            parser.error("--cbe is required without --target")
+        if (args.sysroot or args.link or args.link_input or args.export or args.link_flag
+                or args.wasm_ld != "wasm-ld"):
+            parser.error("--sysroot and the link options need --target")
     source = args.input.resolve(strict=True)
     enzyme = args.enzyme.resolve(strict=True)
+    # The target's C++ library: wasi-sdk 34 keeps one libc++ per exception
+    # model below include/<triple>, where clang 21 does not find either.
+    # Kernels throw nothing, so they take the build without exceptions.
+    target_flags, cxx_target_flags = [], []
+    if args.target:
+        sysroot = args.sysroot.resolve(strict=True)
+        libcxx = sysroot / "include" / args.target / "noeh" / "c++" / "v1"
+        if not libcxx.is_dir():
+            raise SystemExit(f"--sysroot {sysroot} has no {libcxx.relative_to(sysroot)}: "
+                             "expected a wasi-sdk 34 sysroot for " + args.target)
+        target_flags = ["--target=" + args.target, "--sysroot=" + str(sysroot)]
+        cxx_target_flags = [*target_flags, "-nostdinc++", "-isystem", str(libcxx), "-fno-exceptions"]
+    link_inputs = [path.resolve(strict=True) for path in args.link_input]
     output = args.output.resolve()
     output.mkdir(parents=True, exist_ok=False)
     commands = []
@@ -79,50 +185,90 @@ def main():
     # Compile that snapshot so later edits cannot change this run's input.
     includes = [flag for directory in args.isystem
                 for flag in ("-isystem", str(directory.resolve(strict=True)))]
-    run([args.clang, *flags, *["-D" + define for define in args.define], *includes,
-         "-E", "-C", str(source), "-o", str(output / "translation-unit.ii")],
+    run([args.clang, *cxx_target_flags, *flags, *["-D" + define for define in args.define],
+         *includes, "-E", "-C", str(source), "-o", str(output / "translation-unit.ii")],
         "preprocess.log")
     if digest(source) != input_digest:
         raise RuntimeError("input source changed during preprocessing; retained translation-unit.ii records the actual compiler input")
     # Current llvm-cbe cannot lower llvm.{min,max}num. The flags above preserve
     # standard library calls with their NaN/signed-zero semantics.
-    run([args.clang, *flags, "-S", "-emit-llvm", str(output / "translation-unit.ii"),
-         "-o", str(output / "primal.ll")],
+    run([args.clang, *cxx_target_flags, *flags, "-S", "-emit-llvm",
+         str(output / "translation-unit.ii"), "-o", str(output / "primal.ll")],
         "clang.log")
     run([args.opt, "-load-pass-plugin=" + str(enzyme), "-passes=preserve-nvvm,enzyme", "-S",
          str(output / "primal.ll"), "-o", str(output / "enzyme.ll")], "enzyme.log")
+    if args.target:
+        # A call through a declaration whose size_t is wider than the target's
+        # passes a value the library function does not take; wasm-ld turns
+        # every such call into a trap.
+        for stage, culprit in (("primal.ll", "the translation unit"),
+                               ("enzyme.ll", f"the Enzyme plugin {enzyme}")):
+            ir = (output / stage).read_text()
+            if mismatches := size_type_mismatches(ir):
+                raise SystemExit(
+                    f"refusing to compile {stage} for {args.target}: its size_t is "
+                    f"i{pointer_bits(ir)}, but {culprit} uses C allocation functions with "
+                    "another size type, and a link turns those calls into traps:\n" +
+                    _describe_size_mismatches(mismatches))
     run([args.opt, "-passes=default<O2>", "-S", str(output / "enzyme.ll"),
          "-o", str(output / "optimized.ll")], "optimize.log")
-    uses = long_double_uses((output / "optimized.ll").read_text())
-    if uses:
-        raise SystemExit(
-            "refusing to export optimized.ll: it uses long double types, whose C "
-            "representation differs between platforms (compute in double or float):\n" +
-            "\n".join(f"  {kind}: {', '.join(owners)}" for kind, owners in uses.items()))
-    run([args.cbe, str(output / "optimized.ll"), "-o", str(output / "kernel.c")],
-        "cbe.log")
-    # LLVM IR does not carry source comments. Preserve the emitter's complete
-    # third-party notices in the C source too, once per distinct notice even
-    # when the translation unit includes several emitted kernels.
-    notices = dict.fromkeys(re.findall(
-        r"/\* RK_CPP_THIRD_PARTY_NOTICE\b.*?\*/",
-        (output / "translation-unit.ii").read_text(), flags=re.DOTALL))
-    if notices:
-        kernel = output / "kernel.c"
-        kernel.write_text("\n\n".join(notices) + "\n\n" + kernel.read_text())
+    if args.target:
+        # The target's own code generator, in place of the C backend.
+        run([args.clang, *target_flags, "-O2", "-c", str(output / "optimized.ll"),
+             "-o", str(output / "kernel.o")], "codegen.log")
+        product = "kernel.o"
+    else:
+        uses = long_double_uses((output / "optimized.ll").read_text())
+        if uses:
+            raise SystemExit(
+                "refusing to export optimized.ll: it uses long double types, whose C "
+                "representation differs between platforms (compute in double or float):\n" +
+                "\n".join(f"  {kind}: {', '.join(owners)}" for kind, owners in uses.items()))
+        run([args.cbe, str(output / "optimized.ll"), "-o", str(output / "kernel.c")],
+            "cbe.log")
+        # LLVM IR does not carry source comments. Preserve the emitter's complete
+        # third-party notices in the C source too, once per distinct notice even
+        # when the translation unit includes several emitted kernels.
+        notices = dict.fromkeys(re.findall(
+            r"/\* RK_CPP_THIRD_PARTY_NOTICE\b.*?\*/",
+            (output / "translation-unit.ii").read_text(), flags=re.DOTALL))
+        if notices:
+            kernel = output / "kernel.c"
+            kernel.write_text("\n\n".join(notices) + "\n\n" + kernel.read_text())
+        product = "kernel.c"
     # Kept in comments through preprocessing, from the very layout that emits
     # the entry point. Consumers include this header in a separate C unit;
     # llvm-cbe's internal type names are not part of the public interface.
     headers = dict.fromkeys(re.findall(
         r"/\* RK_CPP_C_HEADER\n(.*?)\*/",
         (output / "translation-unit.ii").read_text(), flags=re.DOTALL))
-    artifacts = ["translation-unit.ii", "primal.ll", "enzyme.ll", "optimized.ll", "kernel.c"]
+    artifacts = ["translation-unit.ii", "primal.ll", "enzyme.ll", "optimized.ll", product]
     if headers:
         (output / "kernel.h").write_text("\n".join(headers))
         artifacts.append("kernel.h")
+    tools = [("clang", args.clang), ("opt", args.opt)]
+    if args.link:
+        # Recorded before the link and checked after it, so that the digests
+        # name what was linked.
+        link = {"module": args.link,
+                "inputs": [{"path": str(path), "sha256": digest(path)} for path in link_inputs],
+                "exports": args.export, "flags": args.link_flag}
+        run([args.wasm_ld, "--no-entry", *["--export=" + name for name in args.export],
+             *args.link_flag, "-o", str(output / args.link), str(output / "kernel.o"),
+             *map(str, link_inputs)], "link.log")
+        if [{"path": str(path), "sha256": digest(path)} for path in link_inputs] != link["inputs"]:
+            raise RuntimeError("a --link-input file changed during the link")
+        # wasm-ld prints nothing on a clean link; show what it warned about.
+        if warnings := (output / "link.log").read_text():
+            print(warnings, end="", file=sys.stderr)
+        artifacts.append(args.link)
+        product = args.link
+        tools.append(("wasm-ld", args.wasm_ld))
+    if not args.target:
+        tools.append(("cbe", args.cbe))
     versions = {}
     tool_binaries = {}
-    for name, tool in (("clang", args.clang), ("opt", args.opt), ("cbe", args.cbe)):
+    for name, tool in tools:
         versions[name] = subprocess.check_output([tool, "--version"], text=True,
                                                   stderr=subprocess.STDOUT)
         binary = Path(shutil.which(tool)).resolve(strict=True)
@@ -130,13 +276,21 @@ def main():
     manifest = {
         "input": str(source), "input_sha256": input_digest,
         "enzyme_plugin": str(enzyme), "enzyme_plugin_sha256": digest(enzyme),
+    }
+    if args.target:
+        manifest |= {"target": args.target, "sysroot": str(sysroot)}
+        if args.link:
+            manifest["link"] = link
+    manifest |= {
         "versions": versions, "tool_binaries": tool_binaries, "commands": commands,
         "artifacts": {name: digest(output / name)
                       for name in artifacts},
-        "acceptance": "Source export only; numerical, error, ABI and platform checks are separate.",
+        "acceptance": ("Object and module export only; numerical, error and ABI checks are "
+                       "separate." if args.target else
+                       "Source export only; numerical, error, ABI and platform checks are separate."),
     }
     (output / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
-    print(output / "kernel.c")
+    print(output / product)
 
 
 if __name__ == "__main__":

@@ -4201,6 +4201,71 @@ Base.@nospecializeinfer function _kernel_source_function(@nospecialize(f), sourc
         T = _KernelSource{typeof(captures),Nothing,typeof(native)}
         return _kernel_new_instance(T, (captures, nothing, native))::_KernelSource
     end
+    companion = compile(_kernel_hygienic_source(source, names, params, mod))
+    T = _KernelSource{typeof(captures),typeof(companion),Nothing}
+    _kernel_new_instance(T, (captures, companion, nothing))::_KernelSource
+end
+
+# The companion's source with its globals qualified by Julia's own hygiene, the
+# capture fields bound from a leading environment argument.
+#
+# The hygiene pass runs in Julia's front end and cost about 0.6 ms per source:
+# one build of the Wren announcement model `mnist_batch` passed 345 sources
+# here, 103 of them distinct, and spent about 200 ms of a 357 ms build in it
+# (finding `44fd2ae2`). For a source without a macro call the pass only
+# renames locals and qualifies free names in `mod`: its result is a
+# function of the source, the capture names and the module, whatever the world
+# and the module's bindings. It is kept per such key and copied for each
+# caller. Each build still compiles its companion (`compile` reads the current
+# bindings) and holds its own captures. Gensyms the pass made are the first
+# expansion's; `compile` spells them canonically in every build. A source
+# matches a kept one only exactly (`_ExactSource`). A macro's expansion depends
+# on the world, so a source holding a macro call anywhere, such as in a quote's
+# interpolation (`_kernel_source_native_scope` sends the others to Julia's own
+# lowering), is expanded each time. Nothing is kept while Julia
+# writes a package image, whose `Dict` would hash the module key by an identity
+# the loaded image does not keep.
+const _HYGIENIC_SOURCES = Dict{Tuple{Any,Tuple,Module},Expr}()
+const _HYGIENIC_SOURCES_LOCK = ReentrantLock()
+const _HYGIENIC_SOURCES_LIMIT = 4096
+
+# An expression compared exactly: the same tree with every leaf egal (`===`).
+# `isequal` takes `1` for `1.0`, and two arrays with equal contents for each
+# other, so an `isequal` hit could hand one source another's literal.
+struct _ExactSource
+    source::Expr
+    hash::UInt
+end
+_ExactSource(source::Expr) = _ExactSource(source, _exact_hash(source, zero(UInt)))
+Base.hash(key::_ExactSource, h::UInt) = hash(key.hash, h)
+Base.isequal(a::_ExactSource, b::_ExactSource) =
+    a.hash == b.hash && _exact_equal(a.source, b.source)
+
+function _exact_hash(x::Expr, h::UInt)
+    h = hash(x.head, h)
+    for arg in x.args
+        h = _exact_hash(arg, h)
+    end
+    hash(length(x.args), h)
+end
+_exact_hash(x::QuoteNode, h::UInt) = _exact_hash(x.value, hash(QuoteNode, h))
+_exact_hash(x, h::UInt) = hash(objectid(x), h)
+
+_exact_equal(x::Expr, y::Expr) = x.head === y.head &&
+    length(x.args) == length(y.args) &&
+    all(i -> _exact_equal(x.args[i], y.args[i]), eachindex(x.args))
+_exact_equal(x::QuoteNode, y::QuoteNode) = _exact_equal(x.value, y.value)
+_exact_equal(x, y) = x === y
+
+_has_macrocall(ex) = ex isa Expr && (ex.head === :macrocall || any(_has_macrocall, ex.args))
+
+function _kernel_hygienic_source(source::Expr, names::Tuple, params, mod::Module)
+    retained = ccall(:jl_generating_output, Cint, ()) == 0 && !_has_macrocall(source)
+    key = (_ExactSource(source), names, mod)
+    if retained
+        hit = @lock _HYGIENIC_SOURCES_LOCK get(_HYGIENIC_SOURCES, key, nothing)
+        hit === nothing || return copy(hit)
+    end
     environment = gensym(:captures)
     bindings = [Expr(:(=), name, Expr(:call, GlobalRef(Core, :getfield),
         environment, QuoteNode(name))) for name in names]
@@ -4211,9 +4276,15 @@ Base.@nospecializeinfer function _kernel_source_function(@nospecialize(f), sourc
     # readers of the companion's type and the JAX translation bind (`compile`
     # then spells a gensym among them canonically, the same in every build).
     qualified = _native_parameter_names(runtime_source, qualified)
-    companion = compile(qualified)
-    T = _KernelSource{typeof(captures),typeof(companion),Nothing}
-    _kernel_new_instance(T, (captures, companion, nothing))::_KernelSource
+    retained || return qualified
+    # The key holds its own copy of the tree, its leaves the same objects: a
+    # caller may edit its source afterwards.
+    stored = (_ExactSource(copy(source), first(key).hash), names, mod)
+    @lock _HYGIENIC_SOURCES_LOCK begin
+        length(_HYGIENIC_SOURCES) >= _HYGIENIC_SOURCES_LIMIT && empty!(_HYGIENIC_SOURCES)
+        _HYGIENIC_SOURCES[stored] = copy(qualified)
+    end
+    qualified
 end
 
 # Julia lowers a closure it owns (above) itself, and each evaluation of one

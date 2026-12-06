@@ -164,29 +164,46 @@ function _cpp_array_arithmetic(ctx, f, args)
         " write other elementwise arithmetic with dotted operators")
 end
 
-# Julia's shifts of a signed integer: a count at or beyond the width shifts
-# every bit out (`<<` gives 0, `>>` the sign), and a negative count shifts the
-# other way. Unsigned arithmetic keeps every case defined in C++17; the
-# result's conversion back wraps as `add` does.
+# Julia's shifts of an integer: a count at or beyond the width shifts every
+# bit out (`<<` and `>>>` give 0, `>>` the sign, which is 0 for an unsigned
+# integer), and a negative count shifts the other way. `>>>` shifts in zeros
+# whatever the sign. Unsigned arithmetic keeps every case defined in C++17;
+# the result's conversion back wraps as `add` does.
 _cpp_shift_runtime() = raw"""
 #ifndef REACTIVEKERNELS_CPP_SHIFT_HPP
 #define REACTIVEKERNELS_CPP_SHIFT_HPP
 namespace rk_cpp {
+template<class N> bool negative_count(N n) {
+  if constexpr (std::is_signed<N>::value) return n < 0;
+  else return false;
+}
 template<class T> T shift_left_by(T x, uint64_t k) {
   using U = typename std::make_unsigned<T>::type;
   return k >= sizeof(T) * 8 ? T(0) : static_cast<T>(static_cast<U>(static_cast<U>(x) << k));
 }
 template<class T> T shift_right_by(T x, uint64_t k) {
-  if (k >= sizeof(T) * 8) k = sizeof(T) * 8 - 1;
-  return x < 0 ? static_cast<T>(~(~x >> k)) : static_cast<T>(x >> k);
+  if constexpr (std::is_signed<T>::value) {
+    if (k >= sizeof(T) * 8) k = sizeof(T) * 8 - 1;
+    return x < 0 ? static_cast<T>(~(~x >> k)) : static_cast<T>(x >> k);
+  } else {
+    return k >= sizeof(T) * 8 ? T(0) : static_cast<T>(x >> k);
+  }
+}
+template<class T> T shift_right_logical_by(T x, uint64_t k) {
+  using U = typename std::make_unsigned<T>::type;
+  return k >= sizeof(T) * 8 ? T(0) : static_cast<T>(static_cast<U>(x) >> k);
 }
 template<class T, class N> T shift_left(T x, N n) {
-  return n >= 0 ? shift_left_by(x, static_cast<uint64_t>(n))
-                : shift_right_by(x, uint64_t(0) - static_cast<uint64_t>(n));
+  return !negative_count(n) ? shift_left_by(x, static_cast<uint64_t>(n))
+                            : shift_right_by(x, uint64_t(0) - static_cast<uint64_t>(n));
 }
 template<class T, class N> T shift_right(T x, N n) {
-  return n >= 0 ? shift_right_by(x, static_cast<uint64_t>(n))
-                : shift_left_by(x, uint64_t(0) - static_cast<uint64_t>(n));
+  return !negative_count(n) ? shift_right_by(x, static_cast<uint64_t>(n))
+                            : shift_left_by(x, uint64_t(0) - static_cast<uint64_t>(n));
+}
+template<class T, class N> T shift_right_logical(T x, N n) {
+  return !negative_count(n) ? shift_right_logical_by(x, static_cast<uint64_t>(n))
+                            : shift_left_by(x, uint64_t(0) - static_cast<uint64_t>(n));
 }
 }
 #endif
@@ -195,25 +212,121 @@ template<class T, class N> T shift_right(T x, N n) {
 function _cpp_shift(ctx, f, args)
     length(args) == 2 || _cpp_error(ctx, "`", f, "` takes two operands")
     x, n = _cpp_value.(Ref(ctx), args)
-    x.T in (Int64, Int32) && n.T in (Int64, Int32) || _cpp_error(ctx,
-        "`", f, "` is translated for Int64 or Int32 operands, got ", Any[x.T, n.T])
+    x.T in _CPP_INTEGER_TYPES && n.T in _CPP_INTEGER_TYPES || _cpp_error(ctx,
+        "`", f, "` is translated for Int64, Int32, UInt64 or UInt32 operands, got ", Any[x.T, n.T])
     get!(ctx.helpers.cache, :shift_runtime) do
         push!(ctx.helpers.definitions, _cpp_shift_runtime())
         true
     end
-    name = f === (<<) ? "shift_left" : "shift_right"
+    name = f === (<<) ? "shift_left" : f === (>>) ? "shift_right" : "shift_right_logical"
     _CppValue("rk_cpp::$name<$(_cpp_type(x.T))>($(x.code), $(n.code))", x.T)
 end
 
-# Integer `div`, truncated toward zero as C++ integer division is. Julia's
-# `DivideError` (a zero divisor, or the minimum divided by -1) is a math
-# domain error, status 4.
-function _cpp_integer_div(ctx, args)
-    length(args) == 2 || _cpp_error(ctx, "div with ", length(args),
+# Whether integer operands mix signed and unsigned types. Julia's arithmetic
+# on them wraps in the promoted type, as C++'s does, but its comparisons are
+# exact and its `div`, `rem`, `min` and `max` follow their own rules.
+_cpp_mixed_signedness(values) = any(v -> v.T <: Signed, values) && any(v -> v.T <: Unsigned, values)
+
+# Comparisons of a signed with an unsigned integer compare their values, as
+# Julia's do (`-1 < 0x01`), where C++ would first convert the signed operand
+# to unsigned; so do those of an integer with a float (below).
+_cpp_mixed_comparison_runtime() = raw"""
+#ifndef REACTIVEKERNELS_CPP_MIXED_COMPARISON_HPP
+#define REACTIVEKERNELS_CPP_MIXED_COMPARISON_HPP
+namespace rk_cpp {
+template<class A, class B> bool integer_less(A a, B b) {
+  if constexpr (std::is_signed<A>::value == std::is_signed<B>::value) return a < b;
+  else if constexpr (std::is_signed<A>::value)
+    return a < 0 || static_cast<typename std::make_unsigned<A>::type>(a) < b;
+  else return b >= 0 && a < static_cast<typename std::make_unsigned<B>::type>(b);
+}
+template<class A, class B> bool integer_equal(A a, B b) {
+  if constexpr (std::is_signed<A>::value == std::is_signed<B>::value) return a == b;
+  else if constexpr (std::is_signed<A>::value)
+    return a >= 0 && static_cast<typename std::make_unsigned<A>::type>(a) == b;
+  else return b >= 0 && a == static_cast<typename std::make_unsigned<B>::type>(b);
+}
+// The order of the integer i and the float f by value, as Julia compares
+// them: -1, 0 or 1, and 2 when f is NaN. I's bounds are 0 or minus a power
+// of two, and a power of two above its maximum, all exact in F; a float
+// between them truncates to a value of I.
+template<class I, class F> int integer_float_order(I i, F f) {
+  if (std::isnan(f)) return 2;
+  const F lower = static_cast<F>(std::numeric_limits<I>::min());
+  const F upper = static_cast<F>(std::numeric_limits<I>::max() / 2 + 1) * F(2);
+  if (f < lower) return 1;
+  if (f >= upper) return -1;
+  const F t = std::trunc(f);
+  const I n = static_cast<I>(t);
+  if (i != n) return i < n ? -1 : 1;
+  return f > t ? -1 : f < t ? 1 : 0;
+}
+// `i op f` for op 0 to 5: <, <=, >, >=, ==, !=.
+template<class I, class F> bool integer_float_compare(I i, F f, int op) {
+  const int o = integer_float_order(i, f);
+  switch (op) {
+    case 0: return o == -1;
+    case 1: return o == -1 || o == 0;
+    case 2: return o == 1;
+    case 3: return o == 0 || o == 1;
+    case 4: return o == 0;
+    default: return o != 0;
+  }
+}
+}
+#endif
+"""
+
+function _cpp_mixed_comparison(ctx, f, values)
+    f in (<, <=, >, >=, ==, !=) && length(values) == 2 || return nothing
+    _cpp_mixed_signedness(values) || return _cpp_integer_float_comparison(ctx, f, values)
+    _cpp_mixed_comparison_helpers!(ctx)
+    a, b = (v.code for v in values)
+    code = f === (<) ? "rk_cpp::integer_less($a, $b)" :
+           f === (>) ? "rk_cpp::integer_less($b, $a)" :
+           f === (<=) ? "(!rk_cpp::integer_less($b, $a))" :
+           f === (>=) ? "(!rk_cpp::integer_less($a, $b))" :
+           f === (==) ? "rk_cpp::integer_equal($a, $b)" : "(!rk_cpp::integer_equal($a, $b))"
+    _CppValue(code, Bool)
+end
+_cpp_mixed_comparison_helpers!(ctx) = get!(ctx.helpers.cache, :mixed_comparison_runtime) do
+    push!(ctx.helpers.definitions, _cpp_mixed_comparison_runtime())
+    true
+end
+
+# Julia compares an integer with a float by value (`typemax(Int64) < 2.0^63`),
+# where C++ first rounds the integer to the float. The two agree when the
+# float type holds every value of the integer type (a 32-bit integer and a
+# Float64), or when the integer is a literal it holds; other pairs compare
+# through `integer_float_order`.
+function _cpp_integer_float_comparison(ctx, f, values)
+    a, b = values
+    integer, float = a.T <: AbstractFloat ? (b, a) : (a, b)
+    integer.T in _CPP_INTEGER_TYPES && float.T in (Float64, Float32) || return nothing
+    digits = float.T === Float64 ? 53 : 24
+    8 * sizeof(integer.T) - (integer.T <: Signed) <= digits && return nothing
+    literal = match(r"^u?int(?:32|64)_t\((-?[0-9]+)U?(?:LL)?\)$", integer.code)
+    literal === nothing || abs(parse(Int128, literal[1])) > Int128(2)^digits || return nothing
+    _cpp_mixed_comparison_helpers!(ctx)
+    # With the float first, the comparison reads the order the other way.
+    g = integer === a ? f : f === (<) ? (>) : f === (>) ? (<) : f === (<=) ? (>=) : f === (>=) ? (<=) : f
+    op = findfirst(h -> h === g, (<, <=, >, >=, ==, !=)) - 1
+    _CppValue("rk_cpp::integer_float_compare($(integer.code), $(float.code), $op)", Bool)
+end
+
+# Integer `div` and `rem`, truncated toward zero as C++ integer division is.
+# Julia's `DivideError` (a zero divisor, or for `div` the minimum divided by
+# -1) is a math domain error, status 4; `rem` of the minimum by -1 is 0.
+# Julia divides a signed by an unsigned integer by its own rules, which are
+# not translated.
+function _cpp_integer_division(ctx, f, args)
+    length(args) == 2 || _cpp_error(ctx, f, " with ", length(args),
         " operands is not translated yet; the two-operand form is")
     a, b = _cpp_value.(Ref(ctx), args)
-    a.T in (Int64, Int32) && b.T in (Int64, Int32) || _cpp_error(ctx,
-        "div is translated for Int64 or Int32 operands, got ", Any[a.T, b.T])
+    a.T in _CPP_INTEGER_TYPES && b.T in _CPP_INTEGER_TYPES || _cpp_error(ctx,
+        f, " is translated for Int64, Int32, UInt64 or UInt32 operands, got ", Any[a.T, b.T])
+    _cpp_mixed_signedness((a, b)) && _cpp_error(ctx, f, " of a signed and an unsigned integer",
+        " is not translated yet; convert the operands to one integer type first")
     T = promote_type(a.T, b.T)
     type = _cpp_type(T)
     names = String[]
@@ -223,16 +336,43 @@ function _cpp_integer_div(ctx, args)
         push!(names, name)
     end
     x, y = names
-    _cpp_guard!(ctx, "$y == 0 || ($x == std::numeric_limits<$type>::min() && $y == -1)", 4,
-                "std::domain_error(\"RK integer division\")")
-    _CppValue("($x / $y)", T)
+    overflow = T <: Signed && f === div ? " || ($x == std::numeric_limits<$type>::min() && $y == -1)" : ""
+    _cpp_guard!(ctx, "$y == 0$overflow", 4, "std::domain_error(\"RK integer division\")")
+    f === div && return _CppValue("($x / $y)", T)
+    T <: Signed ? _CppValue("($y == -1 ? $type(0) : $x % $y)", T) : _CppValue("($x % $y)", T)
+end
+
+# `rem(x, T)`, also spelled `x % T`, converts the integer `x` to the integer
+# type `T` modulo its width, without a check: C++'s conversion to an unsigned
+# type, and GCC's and Clang's to a signed one. `x % Bool` is its lowest bit.
+# `unsigned(x)` and `signed(x)` are such a conversion to the same width.
+function _cpp_wrapping_conversion(ctx, f, x, T)
+    value = _cpp_value(ctx, x)
+    value.T in _CPP_INTEGER_TYPES || value.T === Bool || _cpp_error(ctx,
+        f, " of a ", value.T, " is translated for an integer operand, not yet for this one")
+    T === Bool && return _CppValue("(($(value.code) & 1) != 0)", Bool)
+    T in _CPP_INTEGER_TYPES || _cpp_error(ctx, "conversion of an integer to ", T, " modulo its width",
+        " is translated for Int64, Int32, UInt64 or UInt32, not yet for this type")
+    value.T === T && return value
+    _CppValue("static_cast<$(_cpp_type(T))>($(value.code))", T)
+end
+function _cpp_rem(ctx, args)
+    length(args) == 2 && args[2] isa Type && return _cpp_wrapping_conversion(ctx, rem, args[1], args[2])
+    _cpp_integer_division(ctx, rem, args)
+end
+function _cpp_signedness(ctx, f, args)
+    length(args) == 1 || _cpp_error(ctx, "`", f, "` takes one operand")
+    value = _cpp_value(ctx, only(args))
+    value.T in _CPP_INTEGER_TYPES || _cpp_error(ctx,
+        "`", f, "` is translated for Int64, Int32, UInt64 or UInt32 operands, got ", value.T)
+    _cpp_wrapping_conversion(ctx, f, value, f(value.T))
 end
 
 function _cpp_parity(ctx, f, args)
     length(args) == 1 || _cpp_error(ctx, "`", f, "` takes one operand")
     value = _cpp_value(ctx, only(args))
-    value.T in (Int64, Int32, Bool) || _cpp_error(ctx,
-        "`", f, "` is translated for Int64, Int32 or Bool operands, got ", value.T)
+    value.T in (_CPP_INTEGER_TYPES..., Bool) || _cpp_error(ctx,
+        "`", f, "` is translated for Int64, Int32, UInt64, UInt32 or Bool operands, got ", value.T)
     _CppValue("(($(value.code) & 1) $(f === isodd ? "!=" : "==") 0)", Bool)
 end
 
@@ -243,8 +383,8 @@ function _cpp_oftype(ctx, args)
     length(args) == 2 || _cpp_error(ctx, "oftype takes two operands")
     x, y = _cpp_value.(Ref(ctx), args)
     T = x.T
-    T in (Float64, Float32, Int64, Int32, Bool) && y.T in (Float64, Float32, Int64, Int32, Bool) ||
-        _cpp_error(ctx, "oftype is translated for scalar Float64, Float32, Int64, Int32 or Bool",
+    T in _CPP_SCALAR_TYPES && y.T in _CPP_SCALAR_TYPES ||
+        _cpp_error(ctx, "oftype is translated for scalar Float64, Float32, Int64, Int32, UInt64, UInt32 or Bool",
                    " operands, got ", Any[x.T, y.T])
     y.T === T ? y : _cpp_call(ctx, T, Any[y])
 end
@@ -308,8 +448,10 @@ function _cpp_library_call(ctx, f, args)
     f === LinearAlgebra.dot && return _cpp_dot(ctx, args)
     f in (transpose, adjoint) && return _cpp_transpose(ctx, f, args)
     f === vec && return _cpp_vec(ctx, args)
-    f in (<<, >>) && return _cpp_shift(ctx, f, args)
-    f === div && return _cpp_integer_div(ctx, args)
+    f in (<<, >>, >>>) && return _cpp_shift(ctx, f, args)
+    f === div && return _cpp_integer_division(ctx, div, args)
+    f === rem && return _cpp_rem(ctx, args)
+    f in (unsigned, signed) && return _cpp_signedness(ctx, f, args)
     f in (isodd, iseven) && return _cpp_parity(ctx, f, args)
     f === oftype && return _cpp_oftype(ctx, args)
     f === LogExpFunctions.log1pexp && return _cpp_log1pexp(ctx, args)

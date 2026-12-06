@@ -37,11 +37,18 @@ _CppHelpers() = _CppHelpers(String[], Dict{Any,Any}(), "kernel")
 # (`_cpp_set_owned!`). One emission shares the storage ownership of each local
 # whose value's ownership departed from it, and the C++ names of the locals
 # whose ownership changed, in order.
+# The portable runtime also tracks storage that only one name holds:
+# `fresh` is the code of each expression that allocates new storage every
+# time it runs, and `expiring` names a C++ local whose storage no other name
+# holds and whose next read is its last (`_cpp_pass_storage!`). That read may
+# take the storage instead of copying it.
 struct _CppOwnership
     storage::Dict{String,Any}
     changes::Vector{String}
+    fresh::Set{String}
+    expiring::Set{String}
 end
-_CppOwnership() = _CppOwnership(Dict{String,Any}(), String[])
+_CppOwnership() = _CppOwnership(Dict{String,Any}(), String[], Set{String}(), Set{String}())
 
 mutable struct _CppContext
     locals::Dict{Symbol,Any}
@@ -88,6 +95,10 @@ function _cpp_name!(ctx, name)
     push!(ctx.taken, candidate)
     candidate
 end
+# The integer and scalar types both C++ runtimes represent. Unsigned integers
+# are C++'s fixed-width unsigned types, whose arithmetic wraps as Julia's does.
+const _CPP_INTEGER_TYPES = (Int64, Int32, UInt64, UInt32)
+const _CPP_SCALAR_TYPES = (Float64, Float32, _CPP_INTEGER_TYPES..., Bool)
 function _cpp_type(T)
     T === Union{} && return "void"
     exception = _cpp_exception_info(T)
@@ -96,6 +107,8 @@ function _cpp_type(T)
     T === Float32 && return "float"
     T === Int64 && return "int64_t"
     T === Int32 && return "int32_t"
+    T === UInt64 && return "uint64_t"
+    T === UInt32 && return "uint32_t"
     T === Bool && return "bool"
     T === Nothing && return "void"
     T <: AbstractUnitRange && return "rk_cpp::range"
@@ -108,8 +121,11 @@ end
 function _cpp_literal(ctx, x)
     x isa Bool && return _CppValue(x ? "true" : "false", Bool)
     if x isa Integer
-        typeof(x) in (Int64, Int32) || _cpp_error(ctx, "integer literal type ", typeof(x), " is not translated yet")
-        return _CppValue(_cpp_type(typeof(x)) * "(" * string(x) * ")", typeof(x))
+        typeof(x) in _CPP_INTEGER_TYPES || _cpp_error(ctx, "integer literal type ", typeof(x), " is not translated yet")
+        # An unsigned literal keeps its value: its decimal digits with the
+        # unsigned suffix, whatever the width of C++'s `long`.
+        digits = x isa Unsigned ? string(x; base = 10) * (x isa UInt64 ? "ULL" : "U") : string(x)
+        return _CppValue(_cpp_type(typeof(x)) * "(" * digits * ")", typeof(x))
     end
     if x isa AbstractFloat
         code = isnan(x) ? "std::numeric_limits<double>::quiet_NaN()" :
@@ -195,6 +211,9 @@ function _cpp_lambda(ctx, body; locals = nothing, mod = ctx.source_module,
                      captures = ctx.captures, arguments = Symbol[])
     body = _kernel_native_broadcasts(body)
     child = _cpp_subcontext(ctx; locals, mod, captures)
+    # A new source body (its own locals) reads its names once or more; a block
+    # or an arm keeps the analysis of the body around it.
+    locals === nothing || (child.locals[_CPP_LAST_READS_KEY] = _cpp_last_reads(body, arguments))
     for name in arguments
         operand = child.locals[name]
         operand isa _CppValue || continue
@@ -205,6 +224,7 @@ function _cpp_lambda(ctx, body; locals = nothing, mod = ctx.source_module,
         declaration = operand.T <: AbstractArray && !rebound ? "auto&& " : "auto "
         _cpp_line!(child, declaration * binding * " = " * operand.code * ";")
         child.locals[name] = _CppValue(binding, operand.T, operand.owned)
+        _cpp_pass_storage!(child, operand.code, binding, name in _cpp_last_read_names(child))
         # The exception runtime's own storage copies an owned vector, which Julia
         # shares with the caller: writing the copy refuses, as for a copied input.
         rebound && !_cpp_is_portable(ctx) && _cpp_set_owned!(child, name, _cpp_borrowed(operand.T))
@@ -226,7 +246,97 @@ function _cpp_lambda(ctx, body; locals = nothing, mod = ctx.source_module,
     all(==(T), types) || _cpp_error(ctx, "source body returns incompatible types ", types)
     owned = _cpp_common_owned(T, [v.owned for v in escaping if v isa _CppValue && v.T == T])
     code = _cpp_wrap(ctx, child.lines, T; owned)
+    # Returning an allocation that no local holds returns new storage too. A
+    # local's storage may also be held by a name outside the lambda.
+    isempty(child.returns) && value isa _CppValue && value.code in ctx.ownership.fresh &&
+        push!(ctx.ownership.fresh, code)
     _CppValue(code, T, owned)
+end
+# Storage that only one name holds passes from name to name. Where `from` is
+# a fresh allocation, or an expiring local read for the last time, and `to` is
+# read once (`last`), `to` takes the storage; a later `copy` of it is then the
+# storage itself (`_cpp_call`). Any read of an expiring local ends its
+# expiry, so a stale mark cannot outlive the read the analysis counted.
+function _cpp_pass_storage!(ctx, from, to, last)
+    _cpp_is_portable(ctx) || return nothing
+    marks = ctx.ownership
+    passed = from in marks.fresh || from in marks.expiring
+    delete!(marks.expiring, from)
+    passed && last && push!(marks.expiring, to)
+    nothing
+end
+_cpp_end_expiry!(ctx, value) = (value isa _CppValue && delete!(ctx.ownership.expiring, value.code); nothing)
+const _CPP_LAST_READS_KEY = gensym(:cpp_last_reads)
+_cpp_last_read_names(ctx) = get(ctx.locals, _CPP_LAST_READS_KEY, Set{Symbol}())
+# Constructs whose body may run more than once for one value of a name read in it.
+const _CPP_REPEATED_HEADS = (:for, :while, :function, :(->), :do, :generator, :comprehension,
+                             :typed_comprehension, :flatten)
+# The names whose one read in `body` is the last use of their value: a
+# parameter (`params`) read once and outside any loop or function, or a local
+# assigned once, as a statement, then read once in the same loop body or
+# function as that assignment. Every other occurrence of a name, a write to an
+# element or a declaration included, counts as a read, so a name that occurs
+# anywhere else in the body, in any scope, is not one. A declared-type check
+# (`_cpp_type_check`) reads no runtime value, and a keyword's or named tuple
+# field's name is no read of a local: neither is counted.
+function _cpp_last_reads(body, params)
+    seen = Dict{Symbol,Vector{Tuple{Bool,Any}}}()
+    note!(name, assigned, region) = push!(get!(Vector{Tuple{Bool,Any}}, seen, name), (assigned, region))
+    function statement(ex, region)
+        if ex isa Expr && ex.head === :(=)
+            target = ex.args[1]
+            target isa Expr && target.head === :(::) && (visit(target.args[2], region); target = target.args[1])
+            if target isa Symbol
+                visit(ex.args[2], region)
+                return note!(target, true, region)
+            end
+        end
+        visit(ex, region)
+    end
+    function visit(ex, region)
+        ex isa Symbol && return note!(ex, false, region)
+        ex isa Expr && !_cpp_type_check(ex) || return
+        region = ex.head in _CPP_REPEATED_HEADS ? ex : region
+        if ex.head === :block
+            foreach(x -> statement(x, region), ex.args)
+        elseif ex.head === :let
+            header = ex.args[1]
+            header isa Expr && header.head === :block ?
+                foreach(x -> statement(x, region), header.args) : statement(header, region)
+            foreach(x -> visit(x, region), ex.args[2:end])
+        elseif ex.head === :kw
+            # A keyword's name is not a read of a local of that name.
+            foreach(x -> visit(x, region), ex.args[2:end])
+        elseif ex.head === :tuple
+            # Nor is a named tuple's field name: `(positions = p,)` reads `p`.
+            for x in ex.args
+                x isa Expr && x.head === :(=) && x.args[1] isa Symbol ?
+                    visit(x.args[2], region) : visit(x, region)
+            end
+        else
+            foreach(x -> visit(x, region), ex.args)
+        end
+    end
+    statement(body, nothing)
+    names = Set{Symbol}()
+    for (name, uses) in seen
+        if name in params
+            uses == [(false, nothing)] && push!(names, name)
+        elseif length(uses) == 2
+            (assigned, region), (read, at) = uses
+            assigned && !read && region === at && push!(names, name)
+        end
+    end
+    names
+end
+# A call of an authored type check, as a source holds it (`_input_check(check,
+# x)` or the check object itself), which the C++ backend proves from types.
+function _cpp_type_check(ex)
+    ex.head === :call && !isempty(ex.args) || return false
+    f = ex.args[1]
+    f isa QuoteNode && (f = f.value)
+    f isa GlobalRef && (f = isdefined(f.mod, f.name) ? getfield(f.mod, f.name) : nothing)
+    f === _input_check || _authored_check(f)
 end
 # Whether `body` may assign `name` itself rather than an element, at any depth
 # but a nested function's: a loop or conditional assigns an enclosing local.
@@ -308,10 +418,12 @@ function _cpp_bind!(ctx, name::Symbol, value::_CppValue)
         ctx.locals[name] isa _CppValue || (_cpp_line!(ctx, old.code * " = " * value.code * ";"); return old)
         storage = _cpp_storage_owned(ctx, old)
         _cpp_line!(ctx, old.code * " = " * _cpp_stored(ctx, name, storage, value) * ";")
+        _cpp_pass_storage!(ctx, value.code, old.code, false)
         return _cpp_set_owned!(ctx, name, _cpp_common_owned(old.T, (storage, value.owned)))
     end
     code = _cpp_name!(ctx, name)
     _cpp_line!(ctx, "auto " * code * " = " * value.code * ";")
+    _cpp_pass_storage!(ctx, value.code, code, name in _cpp_last_read_names(ctx))
     ctx.locals[name] = _CppValue(code, value.T, value.owned)
 end
 function _cpp_assign!(ctx, lhs, value)
@@ -696,7 +808,15 @@ function _cpp_expr(ctx, ex)
             end
             return _cpp_generator_sum(ctx, ex.args[generator], initial)
         end
+        # A declared-type check is proved from its operands' types and reads
+        # no runtime value: it neither binds an operand nor ends its storage.
+        if f === _input_check || _authored_check(f)
+            return _cpp_call(ctx, f, Any[_cpp_expr(ctx, x) for x in ex.args[2:end]])
+        end
         args = Any[]
+        # An argument whose storage only it holds passes that storage to a
+        # callee that binds it once and runs once (`_cpp_takes_storage`).
+        takes = _cpp_takes_storage(f)
         for x in ex.args[2:end]
             value = _cpp_expr(ctx, x)
             _cpp_is_bottom(value) && return _cpp_bottom!(ctx, value)
@@ -704,6 +824,7 @@ function _cpp_expr(ctx, ex)
                 name = _cpp_name!(ctx, :argument)
                 kind = value.T <: AbstractArray ? "auto&& " : "auto "
                 _cpp_line!(ctx, kind * name * " = " * value.code * ";")
+                _cpp_pass_storage!(ctx, value.code, name, takes)
                 value = _CppValue(name, value.T, value.owned)
                 ctx.locals[gensym(:cpp_argument)] = value
             end
@@ -775,9 +896,10 @@ function _cpp_expr(ctx, ex)
         end
         child = _cpp_subcontext(ctx)
         child.locals[:end] = _CppValue("rk_cpp::length(" * array.code * ")", Int64)
-        index = _cpp_index(child, _cpp_expr(child, ex.args[2]))
+        index = _cpp_expr(child, ex.args[2])
         append!(ctx.lines, child.lines)
-        code = "rk_cpp::at(" * array.code * ", " * index * ")"
+        _cpp_is_slice_index(index) && return _cpp_slice(ctx, array, Any[index])
+        code = "rk_cpp::at(" * array.code * ", " * _cpp_index(ctx, index) * ")"
         eltype(array.T) === Bool && (code = "static_cast<bool>($code)")
         return _CppValue(code, eltype(array.T))
     elseif ex.head === :tuple
@@ -850,6 +972,12 @@ function _cpp_expr(ctx, ex)
         i = findfirst(==(field), fieldnames(value.T))
         i === nothing && _cpp_error(ctx, "no field `$field` in ", value.T)
         return _CppValue("std::get<$(i-1)>(" * value.code * ")", fieldtype(value.T, i), _cpp_field_owned(value.owned, i))
+    elseif ex.head === :comprehension
+        return _cpp_comprehension(ctx, only(ex.args), nothing)
+    elseif ex.head === :typed_comprehension
+        T = _cpp_expr(ctx, ex.args[1])
+        T isa Type || _cpp_error(ctx, "a typed comprehension's element type must resolve to a type")
+        return _cpp_comprehension(ctx, ex.args[2], T)
     elseif ex.head === :macrocall
         name = ex.args[1]
         name in (Symbol("@inbounds"), Symbol("@simd")) && return _cpp_expr(ctx, ex.args[end])
@@ -934,6 +1062,8 @@ function _cpp_call(ctx, f, args)
     library === nothing || return library
     if f in (+, -, *, /, <, <=, >, >=, ==, !=, &, |, xor)
         values = _cpp_value.(Ref(ctx), args)
+        comparison = _cpp_mixed_comparison(ctx, f, values)
+        comparison === nothing || return comparison
         op = f === xor ? "^" : string(nameof(f))
         code = length(values) == 1 ? "(" * op * only(values).code * ")" :
                "(" * join((v.code for v in values), " " * op * " ") * ")"
@@ -962,7 +1092,7 @@ function _cpp_call(ctx, f, args)
         _cpp_boolean(ctx, condition)
         left.T === right.T || _cpp_error(ctx,
             "ifelse operands have different types: ", left.T, " and ", right.T)
-        left.T in (Float64, Float32, Int64, Int32, Bool) || _cpp_error(ctx,
+        left.T in _CPP_SCALAR_TYPES || _cpp_error(ctx,
             "ifelse result representation for ", left.T, " is not translated yet")
         # Every call operand is eager, including callers that bypass source
         # expression lowering. Bind in Julia order before the value selection;
@@ -989,6 +1119,7 @@ function _cpp_call(ctx, f, args)
         T = f in (isfinite, isnan, isinf) ? Bool :
             f in (abs, floor, ceil) ? value.T : float(value.T)
         f in (floor, ceil) && value.T <: Integer && return value
+        f === abs && value.T <: Unsigned && return value
         f === abs && value.T <: Integer && return _CppValue("rk_cpp::absolute<$(_cpp_type(value.T))>($(value.code))", value.T)
         prefix = f in (log, log1p, sqrt, sin, cos, tan) ? "rk_cpp::" : "std::"
         return _CppValue(prefix * name * "(" * value.code * ")", T)
@@ -1000,6 +1131,10 @@ function _cpp_call(ctx, f, args)
         return _CppValue("rk_cpp::power(" * join((v.code for v in values), ", ") * ")", values[1].T)
     elseif f in (min, max)
         values = _cpp_value.(Ref(ctx), args)
+        # Julia converts each operand to the promoted type, so a negative
+        # signed operand beside an unsigned one is an InexactError there.
+        _cpp_mixed_signedness(values) && _cpp_error(ctx, "`", f, "` of signed and unsigned integers",
+            " is not translated yet; convert the operands to one integer type first")
         T = promote_type((v.T for v in values)...)
         return _CppValue("rk_cpp::" * string(nameof(f)) * "<" * _cpp_type(T) * ">({" *
                          join((v.code for v in values), ", ") * "})", T)
@@ -1037,12 +1172,20 @@ function _cpp_call(ctx, f, args)
         matrix = length(dims) == 2
         matrix && push!(ctx.features, :matrix)
         operation = matrix ? "filled_matrix" : "filled"
-        return _CppValue("rk_cpp::$operation<" * _cpp_array_element(ctx, T) * ">(" * n * ", " * value.code * ")", matrix ? Matrix{T} : Vector{T}, true)
+        code = "rk_cpp::$operation<" * _cpp_array_element(ctx, T) * ">(" * n * ", " * value.code * ")"
+        push!(ctx.ownership.fresh, code)
+        return _CppValue(code, matrix ? Matrix{T} : Vector{T}, true)
     elseif f === copy
         a = _cpp_value(ctx, only(args))
         a.T <: AbstractUnitRange && return a
         a.T <: AbstractMatrix && push!(ctx.features, :matrix)
-        return _CppValue("rk_cpp::copy(" * a.code * ")", a.T <: AbstractMatrix ? Matrix{eltype(a.T)} : Vector{eltype(a.T)}, true)
+        T = a.T <: AbstractMatrix ? Matrix{eltype(a.T)} : Vector{eltype(a.T)}
+        # Storage nothing else holds, read for the last time, is already the
+        # copy: a callee copying a fresh argument before writing it takes it.
+        a.owned === true && a.code in ctx.ownership.expiring && return _CppValue(a.code, T, true)
+        code = "rk_cpp::copy(" * a.code * ")"
+        push!(ctx.ownership.fresh, code)
+        return _CppValue(code, T, true)
     elseif f === sum || f === prod
         a = _cpp_value(ctx, only(args))
         T = Base.promote_op(f === sum ? Base.add_sum : Base.mul_prod, eltype(a.T), eltype(a.T))
@@ -1058,6 +1201,7 @@ function _cpp_call(ctx, f, args)
             return _CppValue("std::get<$(i-1)>(" * a.code * ")", fieldtype(a.T, i), _cpp_field_owned(a.owned, i))
         end
         a.T <: AbstractMatrix && return _cpp_matrix_at(ctx, a, args[2:end])
+        length(args) == 2 && _cpp_is_slice_index(index) && return _cpp_slice(ctx, a, Any[index])
         code = "rk_cpp::at(" * a.code * ", " * _cpp_index(ctx, index) * ")"
         eltype(a.T) === Bool && (code = "static_cast<bool>($code)")
         return _CppValue(code, eltype(a.T))
@@ -1068,14 +1212,15 @@ function _cpp_call(ctx, f, args)
     elseif f in (zero, one, floatmax)
         a = only(args)
         T = a isa Type ? a : _cpp_value(ctx, a).T
-        supported = f === floatmax ? (Float32, Float64) : (Float32, Float64, Int32, Int64, Bool)
+        f === zero && !(a isa Type) && T <: AbstractArray && return _cpp_zero_array(ctx, _cpp_value(ctx, a))
+        supported = f === floatmax ? (Float32, Float64) : _CPP_SCALAR_TYPES
         T in supported || _cpp_error(ctx, "", f, " operand representation for ", T,
             " is not translated yet")
         # These Base operations depend on the scalar type, not its runtime value.
         return _cpp_literal(ctx, f(T))
     elseif f === inv
         a = _cpp_value(ctx, only(args))
-        a.T in (Float32, Float64, Int32, Int64, Bool) || _cpp_error(ctx,
+        a.T in _CPP_SCALAR_TYPES || _cpp_error(ctx,
             "inv operand representation for ", a.T, " is not translated yet")
         return _cpp_call(ctx, /, Any[_cpp_literal(ctx, one(a.T)), a])
     elseif f in (first, last)
@@ -1086,7 +1231,7 @@ function _cpp_call(ctx, f, args)
         return _cpp_call(ctx, getindex, Any[a, _cpp_literal(ctx, index)])
     elseif f === float
         a = _cpp_value(ctx, only(args))
-        a.T in (Float64, Float32, Int64, Int32, Bool) || _cpp_error(ctx,
+        a.T in _CPP_SCALAR_TYPES || _cpp_error(ctx,
             "float operand representation for ", a.T, " is not translated yet")
         return _cpp_call(ctx, float(a.T), args)
     elseif f isa Type && f <: Union{AbstractFloat,Integer}
@@ -1095,6 +1240,13 @@ function _cpp_call(ctx, f, args)
         return _CppValue(convert * "<" * _cpp_type(f) * ">(" * a.code * ")", f)
     elseif f === identity
         return only(args)
+    elseif f === eltype || f === typeof
+        # Both read only the operand's static representation; the operand
+        # itself was already evaluated in order.
+        a = only(args)
+        T = a isa Type ? a : _cpp_value(ctx, a).T
+        f === typeof && a isa Type && _cpp_error(ctx, "typeof of a type is not translated yet")
+        return f === eltype ? eltype(T) : T
     elseif f isa _KernelSource
         return _cpp_source_call(ctx, f, args)
     elseif f isa _KernelSourceOp
@@ -1208,6 +1360,15 @@ function _cpp_rule_region!(child, region::_RuleRegion, outputs, operands)
     child
 end
 
+# Whether a call binds each argument once and runs once, so an argument whose
+# storage only it holds may hand that storage over (`_cpp_pass_storage!`): a
+# kernel or authored source, `copy` and `identity`. A loop over a body, an ODE
+# right-hand side or a lazy branch may read an argument again, and keeps it.
+_cpp_takes_storage(f) = f === copy || f === identity
+_cpp_takes_storage(::Union{_KernelSource,PreparedKernel,_KernelPreparedChild,KernelSpec}) = true
+_cpp_takes_storage(op::_KernelSourceOp) = _cpp_takes_storage(op.f)
+_cpp_takes_storage(f::Union{_KernelSplit,_KernelReduction}) = _cpp_takes_storage(f.call)
+
 # A recipe operation of a plan or a rule cut.
 function _cpp_op_call(ctx, op, args)
     op isa _BoundConstant && _cpp_error(ctx, "bound numerical data must remain runtime HAVE inputs")
@@ -1317,8 +1478,14 @@ end
 
 # A source record is lowered from its generated body, the code native runs.
 # `source` is the recipe source that body was compiled from, when the record
-# is a recipe's own operation.
+# is a recipe's own operation. A source Julia must own (a comprehension, a
+# generator, a local function or an exception scope) has no generated body:
+# its recipe source is lowered instead (`_cpp_source_recipe`), as `jax_source`
+# lowers every recipe source.
 function _cpp_source_call(ctx, f::_KernelSource, args, source = _NO_KERNEL_SOURCE)
+    getfield(f, :companion) === nothing && _cpp_error(ctx, "an embedded operation whose source ",
+        "Julia owns (a comprehension, a generator, a local function or an exception scope) ",
+        "has no generated body, and no recipe source reached it")
     params, body, captures = _jax_op_body(f)
     source === _NO_KERNEL_SOURCE || (body = _embedded_originals(body, source))
     _cpp_lambda(ctx, body; locals = Dict{Symbol,Any}(zip(params, args)),
@@ -1334,6 +1501,17 @@ end
 # copy replaced by its object (`_embedded_originals`). The lowered code is
 # otherwise the generated body's, as before.
 function _cpp_source_recipe(ctx, recipe::Recipe, op::_KernelSourceOp, args)
+    # A split or reduction wraps the source record it decomposes; its recipe
+    # source is the whole computation.
+    f = op.f isa Union{_KernelSplit,_KernelReduction} ? op.f.call : op.f
+    if f isa _KernelSource && getfield(f, :companion) === nothing && recipe.source isa Expr
+        names = _recipe_source_names(recipe)
+        length(names) == length(args) || _cpp_error(ctx,
+            "a recipe source's names differ in number from its inputs")
+        return _cpp_lambda(ctx, recipe.source; locals = Dict{Symbol,Any}(zip(names, args)),
+                           mod = _kernel_endpoint_source_module(op), captures = getfield(f, :captures),
+                           arguments = names)
+    end
     _cpp_source_operation(ctx, op, args, recipe.source)
 end
 
@@ -1385,11 +1563,22 @@ function _cpp_plan_body!(ctx, plan::Plan, values)
             deleteat!(pending, findfirst(c -> c === check, pending))
         end
     end
+    # A value whose storage only it holds passes that storage on where one
+    # recipe input, and no WANT, reads it (`_cpp_pass_storage!`). A check is
+    # proved from types (`_cpp_authored_check`) and reads no runtime value.
+    reads = Dict{ValueId,Int}()
+    read!(v) = (id = canon_id(plan.graph, v.id); reads[id] = get(reads, id, 0) + 1)
+    foreach(r -> foreach(read!, r.inputs), plan.recipes)
+    foreach(read!, plan.want)
+    for (id, value) in values
+        get(reads, id, 0) == 1 || _cpp_end_expiry!(ctx, value)
+    end
     check_ready!()
     for recipe in plan.recipes
         push!(ctx.stack, join(string.(getproperty.(recipe.outputs, :name)), ", "))
         args = Any[values[canon_id(plan.graph, v.id)] for v in recipe.inputs]
         op = recipe.op
+        _cpp_takes_storage(op) || foreach(a -> _cpp_end_expiry!(ctx, a), args)
         value = if op isa _BoundConstant
             _cpp_error(ctx, "bound numerical data must remain runtime HAVE inputs")
         elseif op isa _KernelSourceOp
@@ -1410,6 +1599,8 @@ function _cpp_plan_body!(ctx, plan::Plan, values)
         end
         name = _cpp_name!(ctx, first(recipe.outputs).name)
         _cpp_line!(ctx, "auto " * name * " = " * value.code * ";")
+        _cpp_pass_storage!(ctx, value.code, name, length(recipe.outputs) == 1 &&
+            get(reads, canon_id(plan.graph, only(recipe.outputs).id), 0) == 1)
         for (i, output) in enumerate(recipe.outputs)
             values[canon_id(plan.graph, output.id)] = length(recipe.outputs) == 1 ?
                 _CppValue(name, value.T, value.owned) :
@@ -1502,15 +1693,24 @@ template<class T> auto tan(T x) {
   if (std::isinf(x)) throw std::domain_error("RK tan domain");
   return std::tan(x);
 }
+// Whether the integer x is a value of the integer type T, compared by value
+// whatever the signedness of either type.
+template<class T, class U> bool integer_fits(U x) {
+  if constexpr (std::is_signed<U>::value) {
+    if (x < 0) return std::is_signed<T>::value &&
+      static_cast<intmax_t>(x) >= static_cast<intmax_t>(std::numeric_limits<T>::min());
+  }
+  return static_cast<uintmax_t>(x) <= static_cast<uintmax_t>(std::numeric_limits<T>::max());
+}
 template<class T, class U> T convert_integer(U x) {
   if constexpr (std::is_integral<U>::value) {
-    if (static_cast<intmax_t>(x) < static_cast<intmax_t>(std::numeric_limits<T>::min()) ||
-        static_cast<intmax_t>(x) > static_cast<intmax_t>(std::numeric_limits<T>::max()))
-      throw std::domain_error("RK inexact integer conversion");
+    if (!integer_fits<T>(x)) throw std::domain_error("RK inexact integer conversion");
   } else {
-    // T's bounds are 0, 2 or powers of two, exact in U, so no wider type is needed.
+    // T's bounds are 0, 2 or powers of two, exact in U, so no wider type is
+    // needed: the upper bound is twice the power of two that half of T's
+    // maximum rounds up to (2 for bool, 2^63 for int64_t, 2^64 for uint64_t).
     const U lower = static_cast<U>(std::numeric_limits<T>::min());
-    const U upper = std::is_same<T, bool>::value ? U(2) : -lower;
+    const U upper = static_cast<U>(std::numeric_limits<T>::max() / 2 + 1) * U(2);
     if (!std::isfinite(x) || std::trunc(x) != x || x < lower || x >= upper)
       throw std::domain_error("RK inexact integer conversion");
     if constexpr (std::is_same<T, bool>::value)
@@ -1724,6 +1924,7 @@ include("cpp_math.jl")
 include("cpp_ode.jl")
 include("cpp_rules.jl")
 include("cpp_calls.jl")
+include("cpp_random.jl")
 cpp_source(p::Plan; types = nothing, name = :kernel, runtime = :exceptions) =
     _translate_in_latest_world(() -> _cpp_source(p, types, name, runtime), String)
 function _cpp_source(p::Plan, types, name, runtime)

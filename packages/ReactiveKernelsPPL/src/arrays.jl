@@ -829,13 +829,20 @@ _position_metadata(i) = i === :(:) ? _OS.known_info(Colon()) :
 # broadcasts over all of them, so its entries take the largest rank any is
 # proven to have; `nothing` when none is proven to hold arrays.
 function _computed_cell_rank(plan::StructuralPlan, r::LikelihoodSpec)
-    reads = get(plan.cell_broadcasts, r.response, nothing)
-    reads === nothing && return nothing
     _is_simplex_family(r.family) && return nothing  # probability vectors are whole law arguments
-    whole = _whole_cell_arguments(r)
+    return _computed_cell_rank(plan, r.response, _whole_cell_arguments(r))
+end
+
+# A caller-owned law's dotted cell (`y[i] .~ LogDensity.(f, loc[i], s)`)
+# broadcasts its law over every argument it reads per index, as a family's
+# cell does.
+function _computed_cell_rank(plan::StructuralPlan, response::Symbol,
+        whole::Set{Symbol} = Set{Symbol}())
+    reads = get(plan.cell_broadcasts, response, nothing)
+    reads === nothing && return nothing
     rank = nothing
     for name in reads
-        (name === r.response || name in whole) && continue
+        (name === response || name in whole) && continue
         n = _cell_argument_rank(plan, name)
         n === nothing || (rank = max(something(rank, n), n))
     end

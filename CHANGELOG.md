@@ -16,7 +16,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.1.542
+## 0.1.546
 
 - A plate's checked loop calls a lazy branch whose arm holds a rebuilt branch
   on concrete types. With bound observations, preparation rebuilds a branch
@@ -234,6 +234,94 @@ are recorded in the git history only.
   under a declaration of its name too (`mu::AbstractVector = …`). Since
   0.1.443, which keeps declarations in the program, the declared statement
   allocated its array on every call.
+
+## 0.1.545
+
+The maintained C++ exporter, `benchmark/cpp_export/export.py`, compiles for
+WebAssembly. `--target wasm32-wasip1 --sysroot DIR` runs its pipeline (C++,
+LLVM IR, Enzyme, `default<O2>`) for wasm32 against a wasi-sdk 34 sysroot and
+writes the object `kernel.o` in place of llvm-cbe C, with the same IR, logs,
+`kernel.h` and `manifest.json`. `--link NAME` also links the module `NAME`
+with wasm-ld from that object and the caller's `--link-input` objects and
+libraries, `--export` symbols and `--link-flag` arguments; the manifest
+records each link input's SHA-256. The exporter refuses IR that declares or
+calls `malloc`, `calloc`, `realloc` or `aligned_alloc` with another integer
+width than the target's `size_t`, such as the `realloc(ptr, i64)` of Enzyme up
+to `d446e665`, which a wasm32 link turns into traps, and names the Enzyme
+plugin that introduced it. Without `--target`, the C export is byte-for-byte
+unchanged. See `benchmark/cpp_export/README.md`.
+
+## 0.1.544
+
+`cpp_source` translates, in both runtimes, forms it refused before:
+
+- Slices of vectors and matrices by colons and unit ranges (`a[:, j]`,
+  `a[i, :]`, `a[2:end, 1:j]`, `a[:]`, `v[i:j]`): a fresh array holding a copy
+  of the selected elements, with Julia's bounds checks (status 3).
+- Comprehensions `[f(x) for x in xs]`, typed `T[...]` ones and two-iterator
+  ones, which give a matrix, as runtime loops. A comprehension's kernel no
+  longer needs a generated body: its recipe source is lowered, as
+  `jax_source` lowers it. Filtered comprehensions and nested `for` clauses
+  still raise `CppEmissionError`.
+- `eltype(x)` and `typeof(x)`, which read the static type; `zero(a)` of a
+  numerical vector or matrix; `size(v)` and `size(v, d)` of a vector.
+- `UInt64` and `UInt32` scalars, inputs, outputs, vectors and literals.
+  Arithmetic wraps as in Julia, signed-unsigned comparisons compare values,
+  and `>>>`, `rem` (`a % b`, `x % T`), `unsigned` and `signed` are
+  translated. `<<`, `>>`, `div`, `isodd`, `iseven`, `oftype`, `abs`, `min`,
+  `max`, `ifelse`, `zero`, `one`, `inv` and `float` take unsigned operands.
+  `div`, `rem`, `min` and `max` of a signed and an unsigned integer raise
+  `CppEmissionError`; checked conversions such as `UInt64(a)` are an
+  `InexactError` when the value does not fit. `random_fold`,
+  `random_uniform` and the draws built on them take `UInt64` and `UInt32`
+  keys and counters, read as their bits as natively.
+
+Comparisons of a 64-bit integer with a float, or of a 32-bit integer with a
+`Float32`, compare values in both runtimes, as Julia's do. Before, C++
+rounded the integer to the float first, so `typemax(Int64) < 2.0^63` was
+false and `typemax(Int64) == 2.0^63` true. Integer literals the float holds
+exactly, such as the `0` in `x > 0`, keep the plain comparison.
+
+## 0.1.543
+
+The portable C++ runtime (`cpp_source(...; runtime=:portable)`) holds an array
+it returns, or hands to a kernel that writes a copy, once instead of two or
+three times. Values are unchanged.
+
+- The record ABI publishes an array result the call allocated straight from
+  that storage. It copies only a result that reads an input, before any
+  output is written, so an output buffer may still reuse an input buffer.
+- Storage that only one name holds is handed over at that name's last read.
+  Such storage is a fresh allocation like `zeros(n)` or a `copy`, held by a
+  computed argument, a local assigned once and read once, or a plan value one
+  recipe reads. A kernel, authored source, `copy` or `identity` takes it, and
+  `copy` of it returns the storage itself. A kernel that copies a fresh
+  workspace before writing it in place, as a resolved method's segment does,
+  now writes the caller's allocation.
+
+A name read again, read in a loop or closure that its value comes from
+outside of, or passed to a loop body, an ODE right-hand side or a branch keeps
+its copy (`docs/src/cpp-translations.md`). On a toy kernel that fills
+`zeros(n)` through a sub-kernel and returns it, the call's peak allocation
+falls from 24 to 8 bytes per element.
+
+## 0.1.542
+
+New exports draw random numbers inside kernels as pure functions of a 64-bit
+key and a 64-bit counter: `random_uniform(key, counter)` on (0, 1),
+`random_normal`, `random_bool`, the vector fills `random_uniforms(key, start,
+n)` and `random_normals`, and `random_fold(key, data)`, which derives a key
+for a label such as a chain or a transition. Each draw is one Threefry2x32-20
+block (Random123.jl natively, a new dependency); the normal is AS 241's
+inverse distribution function of the uniform. `cpp_source` emits Random123's
+block with its BSD notice in both runtimes, and `jax_source` calls JAX's
+`threefry_2x32`, so both return the native folds, uniforms and Bools bit for
+bit. C++ normals are bit for bit when compiled with `-ffp-contract=off`
+(GCC and Clang fuse multiply-adds by default on targets that have them),
+except where the math library's `log` and `sqrt` round differently; JAX
+normals agree to rounding, since XLA fuses multiply-adds. A JAX fill's length must be known when JAX traces, a
+`float_type = Float32` JAX module rejects the draws, and `js_source` does not
+translate them yet. See the new guide page Random draws.
 
 ## 0.1.541
 

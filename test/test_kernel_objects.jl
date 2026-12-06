@@ -438,3 +438,36 @@ end
         @test calls[] == 0
     end
 end
+
+# An object's full spec is kept per object for the world the calling task runs
+# in (`_kernel_object_full_spec`). Each extraction still answers a graph and
+# port containers of its own, and a world with a redefined method builds it
+# again.
+module KeptFullSpecFixture
+using ReactiveKernels
+shift(x) = x + 1.0
+@kernel shifted() = begin
+    value(z::Float64) = shift(z)
+end
+end
+
+@testset "kept object full specs" begin
+    RK = ReactiveKernels
+    object = KeptFullSpecFixture.shifted
+    first_view = extract(object; want = :value)
+    kept = RK._OBJECT_FULL_SPECS[object]
+    again = extract(object; want = :value)
+    @test RK._OBJECT_FULL_SPECS[object] === kept
+    @test first_view.graph !== again.graph
+    @test first_view.graph.recipes !== again.graph.recipes
+    @test first_view.ports !== again.ports
+    recipes = length(again.graph.recipes)
+    empty!(first_view.graph.recipes)
+    empty!(first_view.ports)
+    @test length(extract(object; want = :value).graph.recipes) == recipes
+    @test Base.invokelatest(prepare(again), 2.0) == 3.0
+    Core.eval(KeptFullSpecFixture, :(shift(x) = x + 10.0))
+    redefined = Base.invokelatest(extract, object; want = :value)
+    @test first(RK._OBJECT_FULL_SPECS[object]) != first(kept)
+    @test Base.invokelatest(Base.invokelatest(prepare, redefined), 2.0) == 12.0
+end

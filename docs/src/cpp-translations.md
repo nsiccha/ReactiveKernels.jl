@@ -28,15 +28,63 @@ and sums and differences of vectors. Mismatched lengths are a
 product or a transposed matrix, raises `CppEmissionError`; write elementwise
 work with dotted operators. Matrix inputs need the portable runtime.
 
+## Slices and comprehensions
+
+From 0.1.544, indexing a vector or matrix with colons and unit ranges
+(`a[:, j]`, `a[i, :]`, `a[2:end, 1:j]`, `a[:]`, `v[i:j]`) gives a fresh array
+holding a copy of the selected elements, as Julia's `getindex` does: a vector
+when one axis is kept, a matrix when two are. Writing it leaves the source
+unchanged. Every index is checked before anything is read: an integer index
+must lie in its axis even when the kept axis is empty, and an empty range may
+lie anywhere, so `v[5:4]` is empty and `v[0:1]` is a `BoundsError` (status 3).
+
+A comprehension `[f(x) for x in xs]`, or the typed `T[f(x) for x in xs]`,
+gives a fresh array of the sequence's shape; two iterators,
+`[f(x, y) for x in xs, y in ys]`, give a matrix whose first axis follows the
+first iterator. The element type is the element expression's, or `T`, also
+for an empty comprehension. Each axis is a runtime loop over a vector, a
+matrix or a unit range. A filtered comprehension, whose length depends on the
+data, nested `for` clauses and more than two iterators raise
+`CppEmissionError`.
+
+`eltype(x)` and `typeof(x)` read only the static type of `x`, for example in
+`zeros(eltype(v), length(v))`. `zero(a)` of a numerical vector or matrix is a
+fresh array of zeros of its shape. `size(v)` of a vector is `(length(v),)`,
+and `size(v, d)` is its length for `d == 1`, 1 for a later dimension, and an
+error for `d < 1` (status 3, as for a matrix).
+
 ## Integers and conversions
 
-Integer `<<` and `>>` of `Int64` or `Int32` keep Julia's semantics: a count
-at or beyond the width shifts every bit out (`<<` gives zero, `>>` the sign),
-and a negative count shifts the other way. Integer `div` truncates toward
-zero; a zero divisor or the minimum divided by `-1` is Julia's `DivideError`,
-a math domain error. `isodd` and `iseven` take integer or Boolean operands.
+`UInt64` and `UInt32` are scalar types of both runtimes and both ABIs
+(0.1.544 and later), as `uint64_t` and `uint32_t`; unsigned literals such as
+`0x9e3779b97f4a7c15` keep their values. Integer arithmetic wraps as Julia's
+does, also between signed and unsigned operands, whose result has Julia's
+promoted type. Comparisons of a signed with an unsigned integer, or of an
+integer with a float, compare their values (`-1 < 0x01` and
+`typemax(Int64) < 2.0^63` are true), where C++ would first convert one
+operand.
+
+Integer `<<`, `>>` and `>>>` of `Int64`, `Int32`, `UInt64` or `UInt32` keep
+Julia's semantics: a count at or beyond the width shifts every bit out (`<<`
+and `>>>` give zero, `>>` the sign, which is zero for an unsigned integer),
+and a negative count shifts the other way; `>>>` shifts in zeros whatever the
+sign. Integer `div` and `rem` (also `a % b`) truncate toward zero; a zero
+divisor, or for `div` the signed minimum divided by `-1`, is Julia's
+`DivideError`, a math domain error, and `rem` of the minimum by `-1` is 0.
+`div`, `rem`, `min` and `max` of a signed and an unsigned integer follow
+rules of their own in Julia and raise `CppEmissionError`; convert the operands
+to one type first. Checked conversions such as `UInt64(a)` or `Int64(u)` are
+an `InexactError` when the value does not fit, while `x % T` (`rem(x, T)`),
+`unsigned(x)` and `signed(x)` convert modulo the width of `T`, as in Julia.
+`isodd` and `iseven` take integer or Boolean operands.
 `oftype(x, y)` converts `y` to the type of the scalar `x` with `convert`'s
 checked integer conversion; like `zero(x)`, it reads only the type of `x`.
+
+## Random draws
+
+`random_uniform`, `random_normal` and the other counter-based draws of
+[Random draws](random.md) emit Random123's Threefry2x32 block with its BSD
+license notice and return the native draws.
 
 ## Locals
 
@@ -68,6 +116,21 @@ it, such as the new value of a rebound local or an alias of its previous
 one. Peak storage then follows the arrays one iteration keeps live, not the
 iteration count. Each iteration still allocates its new arrays, and a loop
 whose code allocates nothing gets no mark.
+
+The portable runtime also hands over storage that only one name holds at that
+name's last read (0.1.543 and later), where a copy would be the only other
+holder. Such storage is a fresh allocation, like `zeros(n)` or a `copy`. It
+is held by a computed argument, by a local assigned once and read once in the
+same loop body or function, or by a plan value one recipe input reads. A
+kernel, authored source, `copy` or `identity` takes it, and so does a kernel
+parameter read once outside any loop or closure. A `copy` of storage taken
+this way is that storage: a kernel that copies a fresh workspace before
+writing it writes the caller's allocation, and returns the same values with
+one array fewer. Everything else keeps its copy, including a name read again
+or read in a loop or closure its value comes from outside of, a value the
+kernel also returns, and an argument of a loop body, an ODE right-hand side or
+a branch, which may read it again. A declared-type check reads no runtime
+value and does not count. The exception runtime copies as before.
 
 A called kernel that rebinds its array parameter rebinds only its own: the
 caller's local keeps its value. In the exception runtime the parameter then

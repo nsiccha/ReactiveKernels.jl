@@ -5,7 +5,7 @@ struct _CppABI
     cname::String
     fields::Vector{Pair{String,_CppABI}}
 end
-_cpp_abi_scalar(T) = T in (Float64, Float32, Int64, Int32, Bool)
+_cpp_abi_scalar(T) = T in _CPP_SCALAR_TYPES
 _cpp_abi_legacy(T) = _cpp_abi_scalar(T) || (T <: Vector && _cpp_abi_scalar(eltype(T)))
 function _cpp_abi_fields(names)
     taken = Set{String}()
@@ -148,6 +148,11 @@ end
 
 # Output ranges must not conflict with each other or the output record itself.
 # Integer range comparisons avoid pointer arithmetic outside caller objects.
+# `abi_stage` readies an array result for publication. A borrowed handle
+# (`view`, `matrix_view`: `const T*` data) may read an input buffer that an
+# output reuses, so it is copied before any output is written. An owned handle
+# (`array`, `matrix`) is this call's own storage, which no caller buffer can
+# overlap, so it is published from where it is, without a second copy.
 _cpp_abi_runtime() = raw"""
 #ifndef REACTIVEKERNELS_CPP_ABI_RUNTIME_HPP
 #define REACTIVEKERNELS_CPP_ABI_RUNTIME_HPP
@@ -156,6 +161,12 @@ struct abi_span { uintptr_t start; size_t bytes; };
 inline bool abi_span_valid(abi_span a) { return a.bytes <= UINTPTR_MAX - a.start; }
 inline bool abi_overlap(abi_span a, abi_span b) {
   return a.bytes && b.bytes && a.start < b.start + b.bytes && b.start < a.start + a.bytes;
+}
+template<class A> auto abi_stage(context& ctx, const A& a) {
+  if constexpr (std::is_const<typename std::remove_pointer<decltype(a.data)>::type>::value)
+    return copy(ctx, a);
+  else
+    return a;
 }
 }
 #endif
@@ -204,10 +215,11 @@ function _cpp_aggregate_export(ctx, inputs, outputs, outs, name)
     push!(lines, "if (!rk_context.error) for (size_t i = 0; i < sizeof(rk_spans) / sizeof(*rk_spans); ++i) {")
     push!(lines, "  if (!rk_cpp::abi_span_valid(rk_spans[i])) rk_context.error = 1;")
     push!(lines, "  for (size_t j = 0; j < i; ++j) if (rk_cpp::abi_overlap(rk_spans[i], rk_spans[j])) rk_context.error = 1;", "}")
-    # Snapshot all array results before publication, including borrowed inputs.
-    # This permits a caller to reuse its input buffers for the next checkpoint.
+    # Snapshot every borrowed array result before publication, so a caller may
+    # reuse its input buffers for the next checkpoint; an owned result is
+    # published from the call's own storage (`rk_cpp::abi_stage`).
     for (dest, source, n, query, stage) in arrays
-        push!(lines, "auto $stage = (!$query && !rk_context.error) ? rk_cpp::copy(rk_context, $source) : decltype(rk_cpp::copy(rk_context, $source)){};")
+        push!(lines, "auto $stage = (!$query && !rk_context.error) ? rk_cpp::abi_stage(rk_context, $source) : decltype(rk_cpp::abi_stage(rk_context, $source)){};")
     end
     push!(lines, "if (!rk_context.error) {")
     for (dest, source, n, query, stage) in arrays

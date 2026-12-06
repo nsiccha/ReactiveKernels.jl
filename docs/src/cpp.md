@@ -102,8 +102,9 @@ The interface follows the selected HAVE order:
 | Scalar WANT | The function returns its scalar value |
 | Vector WANT | Append `T*` output storage and `int64_t` capacity; the function returns the written length |
 
-Scalar types are `Float64`, `Float32`, `Int64`, `Int32` and `Bool`. Vector inputs
-use contiguous, one-based storage; their data is borrowed for the call.
+Scalar types are `Float64`, `Float32`, `Int64`, `Int32`, `UInt64`, `UInt32`
+and `Bool`. Vector inputs use contiguous, one-based storage, borrowed for the
+call.
 The caller owns vector output storage. A null output pointer with zero capacity
 queries the length without copying; it still evaluates the graph and can fail.
 
@@ -282,7 +283,7 @@ end
 (; portable_statuses_checked=true, outputs_preserved_on_error=true)
 ```
 
-Portable local owned arrays preserve aliases; `copy` allocates independent
+Portable local owned arrays preserve aliases; `copy` returns independent
 storage. Their allocations are released when the call returns, including an
 error return. A loop also frees, as each iteration begins, what it allocated
 that no local assigned in it still holds (0.1.536 and later), so peak storage
