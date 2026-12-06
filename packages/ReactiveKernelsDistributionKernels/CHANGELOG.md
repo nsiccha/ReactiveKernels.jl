@@ -4,14 +4,16 @@
 
 - The hidden Markov probability laws (`hmm_logdensity`,
   `normal_hmm_logdensity` and `exponential_hmm_logdensity`) weigh each
-  forward step in probability space. A step shifts the previous step's log
-  weights by their largest value m, takes their K `exp` once, and gives state
-  j the term `m + log(sum_i transition[i, j] * exp(alpha_i - m))`: K `exp`
-  and K `log` per step, where the log-space fold took K(K - 1) `exp`/`log1p`
-  pairs, and no transition weight is taken to the log scale. A destination
-  whose shifted sum falls below 2^-1000 (an underflowed term may be missing)
-  or is not finite, and every destination of a step with no finite log
-  weight, keeps the exact log-space fold over the logarithms of its weights.
+  forward step in probability space. Beside each log weight the forward
+  scan keeps its scaled weight `exp(alpha - c)`, with the step's shift `c`
+  fixed before the step (the previous step's largest log weight plus the
+  step's largest log emission), and gives state j the term
+  `c + log(sum_i transition[i, j] * scaled_i)`: K `exp` and K `log` per step,
+  where the log-space fold took K(K - 1) `exp`/`log1p` pairs, and no
+  transition weight is taken to the log scale. A destination whose shifted
+  sum falls below 2^-1000 (an underflowed term may be missing) or is not
+  finite, and every destination of a step whose shift is not finite, keeps
+  the exact log-space fold over the logarithms of its weights.
   Values agree with the log-weights twins at the logarithms of the weights to
   rounding (no longer to the bit), and gradients to rounding. At a zero
   transition weight the gradient in that weight is now finite: the log-space
