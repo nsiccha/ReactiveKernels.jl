@@ -16,6 +16,23 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.554
+
+Bound least-squares statistics stay usable for a grouped design in which some
+groups are deficient. A group whose columns are dependent (a column zero or
+constant within the group, or a single observation) keeps its own rows, equal
+design rows merged into one weighted residual term, while the other groups
+keep their factors. Before, one such group refused the statistics of every
+group. In a location such as `alpha[g] .+ b1 .* u .+ b2 .* f`, a group whose
+local column is zero contributes no local direction, and a shared column that
+is an exact multiple of the local column in every group (a group-level
+covariate) folds into the group terms instead of refusing the fit. Grouped
+factors are stored block first, and each block's triangle is unrolled for the
+location's number of gathered terms; blocks and kept rows remain runtime
+loops. Values and gradients agree with the per-row plate to rounding as
+before. A dense design without independent columns, and a location whose
+shared columns are all group-level, still keep the per-row plate.
+
 ## 0.1.553
 
 `ad_value_and_gradient_kernel(spec, backend; active, want)` returns a
