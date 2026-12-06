@@ -114,6 +114,9 @@ _build_literal(x::Union{LineNumberNode,String,Nothing}) = true
 _build_literal(x::Number) = isprimitivetype(typeof(x)) || x isa Bool
 _build_literal(x::Module) = _build_module(x)
 _build_literal(x::Union{DataType,UnionAll}) = _build_module(parentmodule(x))
+# A real scalar input admits its value type or the matching absence marker
+# (`_data_arg`). Every member type and parameter must be package-owned.
+_build_literal(x::Union) = _build_type(x)
 
 _build_binding(globals, ref::GlobalRef) =
     _build_binding(globals, ref, ref.mod, ref.name, _build_literal)

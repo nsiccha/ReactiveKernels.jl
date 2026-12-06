@@ -16,6 +16,16 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.1.350
+
+Repeated bindings of a retained `@rkppl` model whose data include a real
+scalar, such as `model(; P = 3, s0 = 2.0, X)` or a value pinned at binding
+time, again reuse the construction of the model's most recent program, and
+their samplers share its preparation. Since 0.1.291 declared each generated
+real scalar input as its value type or the matching absence marker, every such
+binding had built its graph anew. A scalar of a number type that neither Julia
+nor the ReactiveKernels packages define still gets a fresh build.
+
 ## 0.1.349
 
 A product whose matrix lowering already knows (an `hcat` definition, a value
