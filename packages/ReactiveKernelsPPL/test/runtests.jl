@@ -379,6 +379,7 @@ const _PPL_TEST_FILES = (
     "test_frozen_definitions.jl",
     "test_lowering_cache.jl",
     "test_bound_data_reuse.jl",
+    "test_bind_time_normalizers.jl",
     "test_duplicate_cells.jl",
     "test_predictive_draws.jl",
     "test_absent_plate_shapes.jl",
