@@ -298,7 +298,7 @@ end
     @test_throws BoundsError k(alpha[1:J-1], beta, 0.5)
 end
 
-@testset "rank-deficient gathered blocks use the authored fallback" begin
+@testset "rank-deficient gathered blocks keep their own rows" begin
     cache = PreparationCache()
     kernels = []
     # Include a full-rank control, a constant column, and a singleton group.
@@ -313,7 +313,10 @@ end
         k = prepare!(cache, ls_gathered; bound = (; idx, f, y))
         push!(kernels, k)
         s = only(filter(x -> x isa RK._LSStatistics, k.constants))
-        @test s.usable == (kind === :independent)
+        # The deficient group is one kept row; the others keep their factors.
+        @test s.usable
+        @test s.rowgroups == (kind === :independent ? Int[] : kind === :constant ? [3] : [4])
+        @test s.groups == (kind === :singleton ? [1, 2, 3] : kind === :constant ? [1, 2] : [1, 2, 3])
         literal = prepare(ls_gathered; bound = (; idx, f, y), bound_statistics = false)
         v, g = _value_gradient(k, alpha, beta, 0.7)
         vl, gl = _value_gradient(literal, alpha, beta, 0.7)

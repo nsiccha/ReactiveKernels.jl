@@ -7,6 +7,12 @@
 #
 # norms holds local column norms. Each row of cross is the shared design's
 # projection on that unit column. Group IDs and column counts stay data.
+#
+# A group whose local column is zero on every row has no local direction: its
+# coefficient multiplies zero on its rows, so its term is zero for every value
+# of it, and its rows enter the shared design unprojected. Its norm, cross row
+# and centre are zero, which gives exactly that term (and a zero adjoint) in
+# the sum below. The shared design alone then fits those rows.
 struct _LSMixedStatistics
     shared::_LSStatistics
     groups::Vector{Int}
@@ -60,19 +66,33 @@ function _ls_statistics_mixed(index, local_column, shared_design, response, scal
     columns = hcat(shared_design, response, local_column)
     hi = zeros(k + 2, ng)
     lo = zero(hi)
+    # Whether a group's local column has a nonzero entry; a product that
+    # underflows does not make it zero.
+    present = falses(ng)
     for i in 1:n
         g = rowgroup[i]
         w = scales === nothing ? 1.0 : scales[i]
         t = local_column[i] / w
+        iszero(local_column[i]) || (present[g] = true)
         for c in axes(columns, 2)
             ph, pl = _ls_two_prod(t, columns[i, c] / w)
             hi[c, g], lo[c, g] = _ls_dd_add(hi[c, g], lo[c, g], ph, pl)
         end
     end
     norm2 = hi[end, :] .+ lo[end, :]
-    all(x -> isfinite(x) && x >= floatmin(Float64), norm2) || return _ls_mixed_unusable(n)
-    for g in 1:ng, c in 1:k+1
-        hi[c, g], lo[c, g] = _ls_ratio(hi[c, g], lo[c, g], hi[end, g], lo[end, g])
+    all(g -> !present[g] || isfinite(norm2[g]) && norm2[g] >= floatmin(Float64), 1:ng) ||
+        return _ls_mixed_unusable(n)
+    for g in 1:ng
+        if !present[g]
+            # No local direction: nothing to project off, a zero term.
+            norm2[g] = 0.0
+            hi[:, g] .= 0.0
+            lo[:, g] .= 0.0
+            continue
+        end
+        for c in 1:k+1
+            hi[c, g], lo[c, g] = _ls_ratio(hi[c, g], lo[c, g], hi[end, g], lo[end, g])
+        end
     end
     residual = Matrix{Float64}(undef, n, k + 1)
     max_column = 0.0
@@ -91,13 +111,13 @@ function _ls_statistics_mixed(index, local_column, shared_design, response, scal
     shared.usable || return _ls_mixed_unusable(n)
     # A shared column in the span of the grouped ones is a null direction
     # even if projecting it left a tiny, apparently full-rank residual.
-    minimum(svdvals(view(shared.factor, :, :, 1))) > n*eps(Float64)*max_column ||
+    minimum(svdvals(view(shared.factor, 1, :, :))) > n*eps(Float64)*max_column ||
         return _ls_mixed_unusable(n)
     local_hi = copy(hi[k+1, :])
     local_lo = copy(lo[k+1, :])
     for g in 1:ng, c in 1:k
-        ph, pl = _ls_two_prod(hi[c, g], shared.hi[c, 1])
-        pl += hi[c, g]*shared.lo[c, 1] + lo[c, g]*shared.hi[c, 1]
+        ph, pl = _ls_two_prod(hi[c, g], shared.hi[1, c])
+        pl += hi[c, g]*shared.lo[1, c] + lo[c, g]*shared.hi[1, c]
         local_hi[g], local_lo[g] = _ls_dd_add(local_hi[g], local_lo[g], -ph, -pl)
     end
     all(isfinite, local_hi) && all(isfinite, local_lo) || return _ls_mixed_unusable(n)
@@ -109,7 +129,7 @@ function _ls_statistics_mixed(index, local_column, shared_design, response, scal
 end
 
 @inline function _ls_mixed_delta(s, shared, c)
-    (_ls_dense_entry(shared, c) - s.shared.hi[c, 1]) - s.shared.lo[c, 1]
+    (_ls_dense_entry(shared, c) - s.shared.hi[1, c]) - s.shared.lo[1, c]
 end
 function _ls_rss_mixed(s::_LSMixedStatistics, local_source, shared::Tuple)
     total = _ls_rss_dense(s.shared, shared)
