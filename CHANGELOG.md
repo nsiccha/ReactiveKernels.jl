@@ -16,6 +16,22 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.544
+
+The maintained C++ exporter, `benchmark/cpp_export/export.py`, compiles for
+WebAssembly. `--target wasm32-wasip1 --sysroot DIR` runs its pipeline (C++,
+LLVM IR, Enzyme, `default<O2>`) for wasm32 against a wasi-sdk 34 sysroot and
+writes the object `kernel.o` in place of llvm-cbe C, with the same IR, logs,
+`kernel.h` and `manifest.json`. `--link NAME` also links the module `NAME`
+with wasm-ld from that object and the caller's `--link-input` objects and
+libraries, `--export` symbols and `--link-flag` arguments; the manifest
+records each link input's SHA-256. The exporter refuses IR that declares or
+calls `malloc`, `calloc`, `realloc` or `aligned_alloc` with another integer
+width than the target's `size_t`, such as the `realloc(ptr, i64)` of Enzyme up
+to `d446e665`, which a wasm32 link turns into traps, and names the Enzyme
+plugin that introduced it. Without `--target`, the C export is byte-for-byte
+unchanged. See `benchmark/cpp_export/README.md`.
+
 ## 0.1.543
 
 The portable C++ runtime (`cpp_source(...; runtime=:portable)`) holds an array

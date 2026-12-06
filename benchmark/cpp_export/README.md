@@ -144,7 +144,8 @@ paths after rebuilding the generated C with each target compiler.
 The C keeps the data layout of the target Clang compiled for, the host: on
 x86_64, 64-bit pointers and sizes, little-endian byte order and x86_64's field
 offsets. A target with another layout, such as wasm32, needs IR compiled for
-it, which this driver does not produce. `long double` differs even between
+it: `--target`, [below](#webassembly), writes such a target's object instead
+of C. `long double` differs even between
 64-bit little-endian targets: binary64 on Apple Silicon and with MSVC, x87
 extended precision on x86 Linux, binary128 on Linux aarch64. llvm-cbe writes
 long double constants in the producer's byte layout and leaves the C function
@@ -180,3 +181,72 @@ backend-only regression and exact replay commands are in
 [repro_cpp_aggregate_pointer.md](../repro_cpp_aggregate_pointer.md). The
 passing run with native `8778f07b` is recorded in
 [aggregate_acceptance.md](aggregate_acceptance.md).
+
+## WebAssembly
+
+`--target wasm32-wasip1 --sysroot DIR` compiles the translation unit for
+WebAssembly and writes the object `kernel.o` in place of C. It runs the
+commands above with the target and the sysroot added: preprocessing, LLVM IR,
+the Enzyme pass and `default<O2>`. Clang then generates `kernel.o` from
+`optimized.ll`. The directory keeps the same IR, logs, `commands.json`,
+`kernel.h` and `manifest.json`, which also names the target and the sysroot.
+No llvm-cbe runs, so `--cbe` is refused, and the long double refusal, which
+concerns C, does not apply. `kernel.o` keeps wasm32's own data layout:
+32-bit pointers and `size_t`.
+
+The sysroot is wasi-sdk 34's. It holds one libc++ per exception model, under
+`include/wasm32-wasip1/noeh/c++/v1` and `include/wasm32-wasip1/eh/c++/v1`,
+where Clang 21 does not look. The driver therefore passes `-nostdinc++`, the
+`noeh` headers and `-fno-exceptions`; RK's emitted kernels throw nothing.
+
+Enzyme grows its reverse-pass caches with `realloc`. Enzyme up to `d446e665`
+declares it as `realloc(ptr, i64)` whatever the target, and wasm-ld turns
+every call through that declaration into a trap, because wasm32's `realloc`
+takes an `i32`. The driver refuses IR that declares or calls `malloc`,
+`calloc`, `realloc` or `aligned_alloc` with an integer of another width than
+the target's pointers. When the Enzyme pass introduced such a call, the
+message names the plugin. Enzyme `bd648461` and later declare `realloc` with
+wasm32's `size_t`.
+
+`--link NAME` also links the module `NAME` in the output directory, with
+`wasm-ld` or the linker that `--wasm-ld` names. The module has no entry point
+(`--no-entry`): JavaScript calls its exports. Its inputs are `kernel.o` and
+then each `--link-input` file, an object or a library, in the order given:
+where a math library and libc both define a function, the one named first
+provides it. `--export
+SYMBOL` exports a symbol, and `--link-flag` passes any other linker argument,
+written with `=` because it starts with a dash. The driver chooses none of
+these: the caller compiles its own C, such as the code that reads its data
+and calls the entry points, for the same target and sysroot, and names every
+library, such as the math library, compiler-rt builtins and wasi-libc. The
+manifest records each link input's path and SHA-256, checked again after the
+link, the exports, the flags and the module's digest. wasm-ld prints nothing
+on a clean link; the driver repeats any warning it gives.
+
+```sh
+python3 benchmark/cpp_export/export.py model.cpp /scratch/new-export \
+  --clang /usr/lib/llvm-21/bin/clang++ \
+  --opt /usr/lib/llvm-21/bin/opt \
+  --enzyme /path/to/LLVMEnzyme-21.so \
+  --target wasm32-wasip1 --sysroot /path/to/wasi-sysroot-34.0 \
+  --link model.wasm --wasm-ld /usr/lib/llvm-21/bin/wasm-ld \
+  --link-input caller.o --link-input /path/to/libopenlibm.a \
+  --link-input /path/to/wasi-sysroot-34.0/lib/wasm32-wasip1/libc.a \
+  --export model_gradient --export malloc --export free \
+  --link-flag=-zstack-size=8388608
+```
+
+`check_export_wasm32.py` checks the size type test on LLVM IR text and the
+option combinations the driver refuses. Given Clang, opt, an Enzyme plugin, the
+sysroot, wasm-ld and Node, it also exports a toy gradient whose loop grows
+Enzyme's cache with `realloc`, links it with wasi-libc, and compares its
+values and gradients in Node with a forward-mode reference. With
+`--refused-enzyme` naming a plugin that declares `realloc(ptr, i64)`, it
+checks that the export refuses it:
+
+```sh
+python3 benchmark/cpp_export/check_export_wasm32.py \
+  --clang clang++-21 --opt opt-21 --enzyme /path/to/LLVMEnzyme-21.so \
+  --sysroot /path/to/wasi-sysroot-34.0 --wasm-ld wasm-ld-21 --node node \
+  --refused-enzyme /path/to/LLVMEnzyme-21-d446e665.so
+```
