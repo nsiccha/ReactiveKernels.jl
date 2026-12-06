@@ -75,7 +75,9 @@ end
                 sprint(Base.show_unquoted, expr) * "\n"
             replay = Module(gensym(:RestrictionReplay))
             Base.include_string(replay, source)
-            rp = replay.model(; lo=data.lo, hi=data.hi) | (;y=data.y)
+            # Julia 1.13 versions module bindings as well as methods. Enter
+            # the world in which include_string created the replay model.
+            rp = Base.invokelatest(() -> replay.model(; lo=data.lo, hi=data.hi) | (;y=data.y))
             rb = build_kernel(rp)
             @test coordinate_names(rb.layout) == coordinate_names(r.built.layout)
             rq = prepare_sampler(rb, rp, r.u;
