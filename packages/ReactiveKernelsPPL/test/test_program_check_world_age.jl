@@ -11,8 +11,9 @@ using DifferentiationInterface: AutoEnzyme
 # announce an error in later versions; under `--depwarn=error`, `isdefined`
 # already answers `false` there, so such a read takes the binding for absent.
 # `prepare_query` printed it: the check generated the program in the caller's
-# world. `build_kernel` generates it behind `Base.invokelatest`, and so does
-# the check now.
+# world, and `kernel_expr` ran its finishing passes there. `build_kernel`
+# generates it behind `Base.invokelatest`, and so do the check, `kernel_expr`
+# and `density_factors` now.
 
 const BACKDATED = "in a world prior to its definition world"
 const BACKEND = AutoEnzyme(; mode = Enzyme.Reverse)
@@ -57,14 +58,16 @@ function older_world_preparations(good)
     Core.eval(scope, :(helper() = 1))
     control = stderr_text(() -> refusal(() -> getglobal(scope, :helper)))
 
-    a, b, c, d = (caller_evaluated(1.0) for _ in 1:4)
+    a, b, c, d, e = (caller_evaluated(1.0) for _ in 1:5)
     other = caller_evaluated(2.0)
     query = stderr_text(() -> prepare_query(a.built, a.plan, :sampler))
     sampler = stderr_text(() -> prepare_sampler(b.built, b.plan, good; backend = BACKEND))
     factors = stderr_text(() -> density_factors(c.built, c.plan))
     # A binding that generates another program is still refused.
     refused = stderr_text(() -> refusal(() -> prepare_query(d.built, other.plan, :sampler)))
-    return (; control, query, sampler, factors, refused)
+    # The generator itself, which the check and `model_view` call.
+    program = stderr_text(() -> kernel_expr(e.plan, e.built.layout))
+    return (; control, query, sampler, factors, refused, program)
 end
 
 @testset "an older-world caller prepares without reading the model's bindings in its world" begin
@@ -73,7 +76,7 @@ end
     if VERSION >= v"1.12"
         @test occursin(BACKDATED, r.control.text) || r.control.result isa UndefVarError
     end
-    for step in (:query, :sampler, :factors, :refused)
+    for step in (:query, :sampler, :factors, :refused, :program)
         @test !occursin(BACKDATED, getproperty(r, step).text)
     end
     @test r.refused.result isa ContractValidationError
@@ -94,6 +97,8 @@ end
     value, returned = Base.invokelatest(sampler_value_and_gradient!, q, g, failing)
     @test value == -Inf && all(isnan, returned)
     @test [f.site for f in select_factors(r.factors.result)] == [:mu]
+    @test ReactiveKernelsPPL._same_program(ReactiveKernelsPPL._program_identity(r.program.result),
+        caller_evaluated(1.0).built.program)
 end
 
 end
