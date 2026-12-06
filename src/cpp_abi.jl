@@ -102,25 +102,21 @@ function _cpp_source_portable(ctx, p, input_types, name, ports = ())
     if all(_cpp_abi_legacy, input_types) && legacy_output
         # Preserve the established scalar/vector ABI, using the same body.
         child = _cpp_subcontext(ctx)
-        args = String[]
-        for (n, T) in zip(names, input_types)
-            if T <: Vector
-                push!(args, "const $(_cpp_type(eltype(T)))* $(n)_data", "int64_t $(n)_size")
-                _cpp_guard!(child, "$(n)_size < 0 || ($(n)_size != 0 && $(n)_data == nullptr)", 1, "")
-                _cpp_line!(child, "rk_cpp::view<$(_cpp_type(eltype(T)))> $n{$(n)_data, $(n)_size};")
-            else
-                push!(args, "$(_cpp_type(T)) $n")
-            end
+        entry_inputs = [_CppEntryInput(v.name, n, T) for (v, n, T) in zip(p.have, names, input_types)]
+        for input in entry_inputs
+            cname, T = input.cname, input.T
+            T <: Vector || continue
+            _cpp_guard!(child, "$(cname)_size < 0 || ($(cname)_size != 0 && $(cname)_data == nullptr)", 1, "")
+            _cpp_line!(child, "rk_cpp::view<$(_cpp_type(eltype(T)))> $cname{$(cname)_data, $(cname)_size};")
         end
         splice!(ctx.lines, 1:input_end, child.lines)
-        gradient = isempty(ports) ? nothing :
-            (inputs = collect(zip(names, input_types, [v.name for v in p.have])), ports = ports)
-        return _cpp_portable_export(ctx, args, only(outs), name; gradient)
+        return _cpp_portable_export(ctx, entry_inputs, only(outs), name, only(p.want).name, ports)
     end
     isempty(ports) || _cpp_error(ctx, "a gradient entry needs scalar or vector inputs and one scalar WANT; ",
         "tuple or matrix inputs and several WANTs use the record ABI, which has no gradient entry yet")
     outputs = _cpp_abi_record(ctx, getproperty.(p.want, :name), [v.T for v in outs], "$(name)_outputs")
-    _cpp_aggregate_export(ctx, inputs, outputs, outs, name)
+    CppEntry(Symbol(name), _cpp_aggregate_export(ctx, inputs, outputs, outs, name), _CppEntryInput[],
+             :_, nothing, ("", "", ""), Pair{Symbol,String}[], (inputs, outputs))
 end
 
 function _cpp_abi_input!(ctx, layout, code)

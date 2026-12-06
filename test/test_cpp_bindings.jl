@@ -1,0 +1,552 @@
+module CppBindingsTests
+# R `.Call` and WebAssembly/JavaScript bindings of portable C++ entries
+# (src/cpp_entry.jl, src/cpp_bindings.jl) and the vendoring tools beside
+# benchmark/cpp_export/export.py. Text checks always run. The compiled checks
+# need their tools and are skipped without them:
+# - R: an R package built from the emitted C++ by R itself (value entries),
+#   installed, called, and checked in isolation by check_binary.py;
+# - R gradient entries: `export.py` (RK_CPP_ENZYME_PLUGIN, RK_CPP_CBE, LLVM 21)
+#   and `vendor.py` into a package registered through Rcpp;
+# - WebAssembly: RK_WASI_SYSROOT (a wasi-sysroot), clang-21, wasm-ld and Node;
+#   gradient entries also through RK_WASM_ENZYME_PLUGIN (else
+#   RK_CPP_ENZYME_PLUGIN). Results are compared with native Julia.
+using ReactiveKernels, Test, Libdl, SHA
+
+@kernel cb_density(q::Vector{Float64}, w::Float64, n::Int64, on::Bool) = begin
+    lp = begin
+        s = 0.0
+        for i in 1:length(q)
+            s += w * q[i] * q[i]
+        end
+        on ? s - n * log(q[1]) : s
+    end
+end
+@kernel cb_scan(x::Vector{Float64}, a::Float64) = begin
+    ys = scan(x; init = 0.0) do carry, item
+        next = a * carry + item
+        (next, next)
+    end
+end
+@kernel cb_mixed(v::Vector{Int64}, s::Int32, f::Vector{Float32}, b::Vector{Bool}, flag::Bool) = begin
+    total = begin
+        t = 0.0
+        for i in 1:length(v)
+            t += b[i] ? v[i] * s * 1.0 : f[i] * 1.0
+        end
+        flag ? t : -t
+    end
+end
+@kernel cb_single(x::Vector{Float32}, c::Float32) = begin
+    y = begin
+        s = 0.0f0
+        for i in 1:length(x)
+            s += c * x[i] * x[i]
+        end
+        s
+    end
+end
+@kernel cb_range(n::Int64) = begin
+    indices = 2:n
+end
+@kernel cb_int32(a::Int32, b::Int32) = begin
+    r = a + b
+end
+@kernel cb_sign(x::Float64) = begin
+    positive = x > 0.0
+end
+@traceable cb_integer_sum(x) = sum(item for item in x)
+@kernel cb_count(v::Vector{Int64}) = begin
+    total = cb_integer_sum(v)
+end
+@kernel cb_uint64(x::Vector{UInt64}, offset::UInt64) = begin
+    y = x .+ offset
+end
+@kernel cb_uint32(x::Vector{UInt32}, offset::UInt32) = begin
+    y = x .+ offset
+end
+@kernel cb_record(t::Tuple{Float64,Float64}) = begin
+    y = t[1] * t[2]
+end
+
+const NATIVE = Dict{Any,Any}()
+native(spec, want, args...) = get!(() -> prepare(spec; want), NATIVE, (spec, want))(args...)
+
+value_entries() = [
+    cpp_entry(cb_density; want = :lp, name = :cb_density),
+    cpp_entry(cb_scan; want = :ys, name = :cb_scan),
+    cpp_entry(cb_mixed; want = :total, name = :cb_mixed),
+    cpp_entry(cb_single; want = :y, name = :cb_single),
+    cpp_entry(cb_range; want = :indices, name = :cb_range),
+    cpp_entry(cb_int32; want = :r, name = :cb_int32),
+    cpp_entry(cb_sign; want = :positive, name = :cb_sign),
+    cpp_entry(cb_count; want = :total, name = :cb_count),
+    cpp_entry(cb_uint64; want = :y, name = :cb_uint64),
+    cpp_entry(cb_uint32; want = :y, name = :cb_uint32),
+]
+gradient_entries() = [
+    cpp_entry(cb_density; want = :lp, name = :cb_density, gradient = (:q, :w)),
+    cpp_entry(cb_single; want = :y, name = :cb_single, gradient = (:x, :c)),
+]
+
+const EXPORT = joinpath(pkgdir(ReactiveKernels), "benchmark", "cpp_export")
+
+# Parse an R/Node result line value: hex floats, integers, logicals, or text.
+parse_value(s) = s == "TRUE" ? true : s == "FALSE" ? false : parse(Float64, s)
+parse_values(s) = isempty(s) ? Float64[] : [parse_value(x) for x in split(s, ",")]
+
+function run_logged(command, log)
+    ok = success(pipeline(command; stdout = log, stderr = log))
+    ok || error("command failed: $command\n" * read(log, String))
+end
+
+const R_HELPERS = raw"""
+args <- commandArgs(trailingOnly = TRUE)
+ns <- asNamespace(args[1])
+call <- function(f, inputs) .Call(get(f, envir = ns), inputs)
+show <- function(x) {
+  if (is.logical(x)) return(paste(ifelse(x, "TRUE", "FALSE"), collapse = ","))
+  paste(sprintf("%a", as.numeric(x)), collapse = ",")
+}
+out <- function(key, x) cat(key, "|", show(x), "|", class(x)[1], "\n", sep = "")
+fails <- function(key, expr) cat(key, "|", tryCatch({ force(expr); "NO ERROR" },
+  error = function(e) conditionMessage(e)), "\n", sep = "")
+"""
+
+const R_VALUE_CHECKS = raw"""
+out("density", call("rk_r_cb_density", list(q = c(0.5, 1.5, 2.5), w = 2, n = 4L, on = TRUE)))
+out("density_named", call("rk_r_cb_density", list(on = TRUE, extra = "ignored", n = 4, w = 2L, q = c(0.5, 1.5, 2.5))))
+out("density_positional", call("rk_r_cb_density", list(c(0.5, 1.5, 2.5), 2, 4L, TRUE)))
+out("density_integer_q", call("rk_r_cb_density", list(q = c(1L, 2L), w = 0.5, n = 3L, on = FALSE)))
+out("density_off", call("rk_r_cb_density", list(q = c(0.5, 1.5, 2.5), w = 2, n = 4L, on = 0)))
+fails("density_domain", call("rk_r_cb_density", list(q = c(-1, 1), w = 2, n = 4L, on = TRUE)))
+fails("density_missing", call("rk_r_cb_density", list(q = 1, w = 2, on = TRUE)))
+fails("density_inexact", call("rk_r_cb_density", list(q = 1, w = 2, n = 1.5, on = TRUE)))
+fails("density_na_bool", call("rk_r_cb_density", list(q = 1, w = 2, n = 1L, on = NA)))
+fails("density_bool_two", call("rk_r_cb_density", list(q = 1, w = 2, n = 1L, on = 2)))
+fails("density_length", call("rk_r_cb_density", list(q = 1, w = c(2, 3), n = 1L, on = TRUE)))
+fails("density_positional_count", call("rk_r_cb_density", list(1, 2)))
+fails("density_not_list", call("rk_r_cb_density", c(q = 1)))
+fails("density_character", call("rk_r_cb_density", list(q = "a", w = 2, n = 1L, on = TRUE)))
+out("scan", call("rk_r_cb_scan", list(x = c(1, 2, 3), a = 0.5)))
+out("scan_empty", call("rk_r_cb_scan", list(x = numeric(0), a = 0.5)))
+out("mixed", call("rk_r_cb_mixed", list(v = c(1, 2, 3), s = 2L, f = c(0.25, 0.5, 0.75), b = c(TRUE, FALSE, TRUE), flag = FALSE)))
+out("mixed_numeric_bool", call("rk_r_cb_mixed", list(v = 4L, s = -3, f = 0.1, b = 1, flag = TRUE)))
+fails("mixed_bounds", call("rk_r_cb_mixed", list(v = c(1, 2, 3), s = 2L, f = c(0.25, 0.5, 0.75), b = TRUE, flag = FALSE)))
+fails("mixed_int32", call("rk_r_cb_mixed", list(v = 1, s = 2^31, f = 1, b = TRUE, flag = FALSE)))
+fails("mixed_int64_na", call("rk_r_cb_mixed", list(v = NA_integer_, s = 1L, f = 1, b = TRUE, flag = FALSE)))
+out("single", call("rk_r_cb_single", list(x = c(0.5, 1.5), c = 3)))
+out("range", call("rk_r_cb_range", list(n = 5L)))
+out("range_empty", call("rk_r_cb_range", list(n = 1L)))
+out("int32", call("rk_r_cb_int32", list(a = 3L, b = 4L)))
+fails("int32_na", call("rk_r_cb_int32", list(a = 2147483647L, b = 1L)))
+out("sign_negative", call("rk_r_cb_sign", list(x = -1)))
+out("sign_positive", call("rk_r_cb_sign", list(x = 2)))
+out("count", call("rk_r_cb_count", list(v = c(1, 2, 3))))
+out("uint64", call("rk_r_cb_uint64", list(x = c(2^53, 2^63), offset = 0)))
+out("uint32", call("rk_r_cb_uint32", list(x = c(2^32 - 1, 0), offset = 1)))
+out("count_large_exact", call("rk_r_cb_count", list(v = c(2^53, 2))))
+fails("uint64_negative", call("rk_r_cb_uint64", list(x = -1, offset = 0)))
+fails("uint64_rounded", call("rk_r_cb_uint64", list(x = 2^53, offset = 1)))
+fails("uint32_range", call("rk_r_cb_uint32", list(x = 2^32, offset = 0)))
+q <- c(0.5, 1.5, 2.5); before <- serialize(q, NULL)
+call("rk_r_cb_density", list(q = q, w = 2, n = 4L, on = TRUE))
+cat("inputs_unchanged|", identical(serialize(q, NULL), before), "\n", sep = "")
+"""
+
+const R_GRADIENT_CHECKS = raw"""
+show_gradient <- function(key, r) {
+  stopifnot(identical(names(r), c("value", "gradient")))
+  out(paste0(key, "_value"), r$value)
+  for (port in names(r$gradient)) out(paste0(key, "_d", port), r$gradient[[port]])
+}
+f <- function(name) get(paste0(".rk_", name), envir = ns)
+out("density", f("cb_density")(list(q = c(0.5, 1.5, 2.5), w = 2, n = 4L, on = TRUE)))
+show_gradient("density", f("cb_density_gradient")(list(q = c(0.5, 1.5, 2.5), w = 2, n = 4L, on = TRUE)))
+show_gradient("density_empty", f("cb_density_gradient")(list(q = numeric(0), w = 2, n = 4L, on = FALSE)))
+fails("density_domain", f("cb_density_gradient")(list(q = c(-1, 1), w = 2, n = 4L, on = TRUE)))
+show_gradient("single", f("cb_single_gradient")(list(x = c(0.5, 1.5), c = 3)))
+"""
+
+# Lines `key|value|class` or `key|message` from an R or Node check.
+function results(text)
+    table = Dict{String,Vector{String}}()
+    for line in split(chomp(text), "\n")
+        parts = split(line, "|")
+        table[parts[1]] = parts[2:end]
+    end
+    table
+end
+number(table, key) = only(parse_values(table[key][1]))
+numbers(table, key) = parse_values(table[key][1])
+
+@testset "cpp_source bindings" begin
+    values = value_entries()
+    gradients = gradient_entries()
+    e = gradients[1]
+    @test e isa CppEntry && e.name === :cb_density
+    @test e.source == cpp_source(cb_density; want = :lp, name = :cb_density, runtime = :portable, gradient = (:q, :w))
+    @test values[1].source == cpp_source(cb_density; want = :lp, name = :cb_density, runtime = :portable)
+    @test cpp_header(e) == cpp_header(e.source)
+    @test occursin("int cb_density(const double* rk_q_data, int64_t rk_q_size, double rk_w, int64_t rk_n, bool rk_on, double* rk_result_data);", cpp_header(e))
+    @test sprint(show, e) == "CppEntry(:cb_density, 4 inputs, gradient = (q, w))"
+
+    r = cpp_r_bindings(gradients)
+    @test occursin("SEXP rk_r_cb_density(SEXP inputs) {", r)
+    @test occursin("SEXP rk_r_cb_density_gradient(SEXP inputs) {", r)
+    @test occursin(cpp_header(e), r)
+    @test count("#ifndef RK_R_BINDINGS_RUNTIME_H", r) == 1
+    @test cpp_r_bindings(cb_scan; want = :ys, name = :cb_scan) == cpp_r_bindings(values[2])
+    registration = cpp_r_registration(gradients; package = "rk.test")
+    @test occursin("void R_init_rk_test(DllInfo *dll) {", registration)
+    @test occursin("{\"rk_r_cb_single_gradient\", (DL_FUNC) &rk_r_cb_single_gradient, 1},", registration)
+    rcpp = cpp_r_registration(gradients; package = "rktest", rcpp = true)
+    @test occursin("// [[Rcpp::export(name = \".rk_cb_density_gradient\")]]\nSEXP rk_rcpp_cb_density_gradient(SEXP inputs) {\n" *
+        "    return Rcpp::unwindProtect([&] { return rk_r_cb_density_gradient(inputs); });\n}", rcpp)
+    wasm = cpp_wasm_bindings(gradients)
+    @test occursin("__attribute__((export_name(\"cb_density_gradient\"))) int rk_wasm_cb_density_gradient(const double* rk_q_data, int64_t rk_q_size, double rk_w, int64_t rk_n, bool rk_on, double* rk_result_data, double* rk_q_gradient, double* rk_w_gradient) {", wasm.c)
+    @test occursin("[\"cb_density\"]: { inputs: [[\"q\", \"f64\", true], [\"w\", \"f64\", false], [\"n\", \"i64\", false], [\"on\", \"bool\", false]], result: \"f64\", vector: false, gradient: [\"q\", \"w\"] },", wasm.js)
+    @test cpp_wasm_bindings(cb_range; want = :indices, name = :cb_range).js == cpp_wasm_bindings(values[5]).js
+
+    record = cpp_entry(cb_record; want = :y, name = :cb_record)
+    @test record.record !== nothing
+    @test record.source == cpp_source(cb_record; want = :y, name = :cb_record, runtime = :portable)
+    @test_throws ArgumentError cpp_r_bindings(record)
+    @test_throws ArgumentError cpp_wasm_bindings([values[1], record])
+    @test_throws ArgumentError cpp_r_bindings([values[1], gradients[1]])
+    # Generated symbols must remain distinct in C and the JS export table.
+    @test_throws ArgumentError cpp_wasm_bindings([gradients[1],
+        cpp_entry(cb_sign; want = :positive, name = :cb_density_gradient)])
+    @test_throws ArgumentError cpp_r_bindings(CppEntry[])
+    @test_throws ArgumentError cpp_r_registration(values; package = "1bad")
+
+    # The vendoring tool refuses an export whose files differ from its manifest.
+    python = Sys.which("python3")
+    if python !== nothing
+        mktempdir() do dir
+            export_dir, package = joinpath(dir, "export"), joinpath(dir, "pkg")
+            mkpath(export_dir); mkpath(package)
+            write(joinpath(package, "DESCRIPTION"), "Package: rkvendortest\nVersion: 0.0.1\n")
+            write(joinpath(export_dir, "kernel.c"), "/* RK_CPP_THIRD_PARTY_NOTICE x */\nint f(void) { return 0; }\n")
+            write(joinpath(export_dir, "kernel.h"), "int f(void);\n")
+            digest(path) = bytes2hex(open(sha256, path))
+            manifest(artifacts) = write(joinpath(export_dir, "manifest.json"), """{"input_sha256": "i",
+                "enzyme_plugin_sha256": "e", "versions": {}, "tool_binaries": {}, "artifacts": {$artifacts}}""")
+            manifest("\"kernel.c\": \"$(digest(joinpath(export_dir, "kernel.c")))\", \"kernel.h\": \"0\"")
+            vendor = `$python $(joinpath(EXPORT, "vendor.py")) $export_dir $package --package rkvendortest`
+            log = joinpath(dir, "vendor.log")
+            @test !success(pipeline(vendor; stdout = log, stderr = log))
+            @test occursin("kernel.h differs from the export manifest", read(log, String))
+            manifest(join(("\"$f\": \"$(digest(joinpath(export_dir, f)))\"" for f in ("kernel.c", "kernel.h")), ", "))
+            run_logged(vendor, log)
+            @test read(joinpath(package, "src", "rk_kernel.c")) == read(joinpath(export_dir, "kernel.c"))
+            @test read(joinpath(package, "inst", "rk", "NOTICE"), String) == "/* RK_CPP_THIRD_PARTY_NOTICE x */\n"
+            @test isfile(joinpath(package, "inst", "rk", "licences", "ReactiveKernels-LICENSE.txt"))
+            run_logged(`$vendor --verify-against $(joinpath(package, "inst", "rk", "provenance.json"))`, log)
+            @test occursin("VENDOR_VERIFY_PASS", read(log, String))
+            # Producer tool paths may move; the tool bytes and vendored C may not.
+            m = joinpath(export_dir, "manifest.json")
+            write(m, replace(read(m, String), "\"versions\": {}" => "\"tool_path\": \"/relocated/clang\", \"versions\": {}"))
+            run_logged(`$vendor --verify-against $(joinpath(package, "inst", "rk", "provenance.json"))`, log)
+            @test occursin("VENDOR_VERIFY_PASS", read(log, String))
+            write(joinpath(export_dir, "kernel.h"), "int f(void); /* changed */\n")
+            manifest(join(("\"$f\": \"$(digest(joinpath(export_dir, f)))\"" for f in ("kernel.c", "kernel.h")), ", "))
+            @test !success(pipeline(`$vendor --verify-against $(joinpath(package, "inst", "rk", "provenance.json"))`; stdout = log, stderr = log))
+            @test occursin("regeneration differs in files", read(log, String))
+
+            git = Sys.which("git")
+            if git !== nothing
+                # Record real tracked bytes, then consume the inventory from a
+                # source copy without its Git metadata, as on a build host.
+                root = joinpath(dir, "tools")
+                scripts = joinpath(root, "benchmark", "cpp_export")
+                mkpath(scripts)
+                write(joinpath(root, "Project.toml"), "name = \"ReactiveKernels\"\nversion = \"0.0.1\"\n")
+                cp(joinpath(pkgdir(ReactiveKernels), "LICENSE"), joinpath(root, "LICENSE"))
+                for file in ("export.py", "vendor.py", "tool_inventory.py")
+                    cp(joinpath(EXPORT, file), joinpath(scripts, file))
+                end
+                run_logged(`$git -C $root init`, log)
+                run_logged(`$git -C $root add .`, log)
+                run_logged(`$git -C $root -c user.name=RK -c user.email=rk@example.invalid -c commit.gpgsign=false commit -m fixture`, log)
+                inventory = joinpath(dir, "inventory.toml")
+                inventory_cmd = `$python $(joinpath(scripts, "tool_inventory.py")) $root $inventory`
+                run_logged(inventory_cmd, log)
+                mv(joinpath(root, ".git"), joinpath(dir, "git-metadata"))
+                inventoried = `$python $(joinpath(scripts, "vendor.py")) $export_dir $package --package rkvendortest --tool-inventory $inventory`
+                run_logged(inventoried, log)
+                open(io -> write(io, "\n# changed tool\n"), joinpath(scripts, "export.py"), "a")
+                @test !success(pipeline(inventoried; stdout = log, stderr = log))
+                @test occursin("export.py differs from the tool inventory", read(log, String))
+                mv(joinpath(dir, "git-metadata"), joinpath(root, ".git"))
+                @test !success(pipeline(inventory_cmd; stdout = log, stderr = log))
+                @test occursin("tool checkout must be clean", read(log, String))
+            end
+        end
+    end
+
+    R = Sys.which("R")
+    if R === nothing
+        @test_skip "R bindings need R"
+    else
+        # Preserve R's default user library as well as explicitly configured
+        # libraries when selecting the scratch installation.
+        r_libraries = split(read(`Rscript --vanilla -e "cat(.libPaths(), sep='\n')"`, String), '\n'; keepempty = false)
+        r_library_path(library) = join([library; r_libraries], Sys.iswindows() ? ';' : ':')
+        mktempdir() do dir
+            package, library = joinpath(dir, "rkbindvalue"), joinpath(dir, "library")
+            mkpath(joinpath(package, "src")); mkpath(library)
+            write(joinpath(package, "DESCRIPTION"),
+                "Package: rkbindvalue\nVersion: 0.0.1\nTitle: Test\nDescription: Test.\nLicense: MIT\nAuthor: RK\nMaintainer: RK <rk@example.invalid>\n")
+            write(joinpath(package, "NAMESPACE"), "useDynLib(rkbindvalue, .registration = TRUE)\n")
+            write(joinpath(package, "src", "Makevars"), "CXX_STD = CXX17\nPKG_CXXFLAGS = -fno-exceptions\n")
+            write(joinpath(package, "src", "kernels.cpp"), join(getfield.(values, :source), "\n"))
+            write(joinpath(package, "src", "bindings.c"), cpp_r_bindings(values))
+            write(joinpath(package, "src", "registration.c"), cpp_r_registration(values; package = "rkbindvalue"))
+            log = joinpath(dir, "install.log")
+            run_logged(Cmd(`$R CMD INSTALL --build --library=$library $package`; dir), log)
+            script = joinpath(dir, "check.R")
+            write(script, R_HELPERS * R_VALUE_CHECKS)
+            text = withenv("R_LIBS_USER" => r_library_path(library)) do
+                read(`Rscript --vanilla $script rkbindvalue`, String)
+            end
+            t = results(text)
+            q = [0.5, 1.5, 2.5]
+            expected = native(cb_density, :lp, q, 2.0, 4, true)
+            @test number(t, "density") ≈ expected rtol = 1e-14
+            @test t["density"][2] == "numeric"
+            @test number(t, "density_named") == number(t, "density") == number(t, "density_positional")
+            @test number(t, "density_integer_q") ≈ native(cb_density, :lp, [1.0, 2.0], 0.5, 3, false) rtol = 1e-14
+            @test number(t, "density_off") ≈ native(cb_density, :lp, q, 2.0, 4, false) rtol = 1e-14
+            @test t["density_domain"][1] == "RK entry 'cb_density' failed with status 4 (domain)"
+            @test t["density_missing"][1] == "cb_density: missing input 'n'"
+            @test t["density_inexact"][1] == "cb_density: input 'n' must hold integers representable as Int64"
+            @test t["density_na_bool"][1] == "cb_density: input 'on' cannot represent NA as Bool"
+            @test t["density_bool_two"][1] == "cb_density: input 'on' must be TRUE, FALSE, zero or one"
+            @test t["density_length"][1] == "cb_density: input 'w' must have length one"
+            @test t["density_positional_count"][1] == "cb_density: an unnamed input list holds the entry's 4 inputs in order, not 2"
+            @test t["density_not_list"][1] == "cb_density: the inputs must be a list"
+            @test t["density_character"][1] == "cb_density: input 'q' must be a numeric vector"
+            @test numbers(t, "scan") ≈ native(cb_scan, :ys, [1.0, 2.0, 3.0], 0.5) rtol = 1e-15
+            @test numbers(t, "scan_empty") == Float64[] && t["scan_empty"][2] == "numeric"
+            @test number(t, "mixed") ≈ native(cb_mixed, :total, [1, 2, 3], Int32(2), Float32[0.25, 0.5, 0.75], [true, false, true], false) rtol = 1e-15
+            @test number(t, "mixed_numeric_bool") ≈ native(cb_mixed, :total, [4], Int32(-3), Float32[0.1], [true], true) rtol = 1e-15
+            @test t["mixed_bounds"][1] == "RK entry 'cb_mixed' failed with status 3 (bounds)"
+            @test t["mixed_int32"][1] == "cb_mixed: input 's' must hold integers representable as Int32"
+            @test t["mixed_int64_na"][1] == "cb_mixed: input 'v' cannot represent NA as Int64"
+            @test number(t, "single") == Float64(native(cb_single, :y, Float32[0.5, 1.5], 3.0f0))
+            @test numbers(t, "range") == [2.0, 3.0, 4.0, 5.0] && t["range"][2] == "numeric"
+            @test numbers(t, "range_empty") == Float64[]
+            @test number(t, "int32") == 7 && t["int32"][2] == "integer"
+            @test t["int32_na"][1] == "cb_int32: the Int32 result -2147483648 is R's integer NA"
+            @test t["sign_negative"][1] == "FALSE" && t["sign_positive"][1] == "TRUE" && t["sign_positive"][2] == "logical"
+            @test number(t, "count") == 6
+            @test t["inputs_unchanged"][1] == "TRUE"
+            @test numbers(t, "uint64") == [2.0^53, 2.0^63]
+            @test numbers(t, "uint32") == [0, 1]
+            @test number(t, "count_large_exact") == 2.0^53 + 2
+            @test occursin("representable as UInt64", t["uint64_negative"][1])
+            @test occursin("no exact R double", t["uint64_rounded"][1])
+            @test occursin("representable as UInt32", t["uint32_range"][1])
+
+            # The built binary installs and runs with network and compilers blocked.
+            python = Sys.which("python3")
+            if python === nothing || Sys.which("bwrap") === nothing || Sys.which("strace") === nothing
+                @test_skip "check_binary.py needs python3, bwrap and strace"
+            else
+                archive = only(filter(f -> startswith(f, "rkbindvalue_") && endswith(f, ".tar.gz"), readdir(dir)))
+                check = joinpath(dir, "isolated.R")
+                input = joinpath(dir, "input with 'quotes'.txt")
+                write(input, "fixture\n")
+                write(check, "library(rkbindvalue)\nstopifnot(.Call(rkbindvalue:::rk_r_cb_count, list(v = c(1, 2))) == 3)\n" *
+                    "stopifnot(identical(readLines(commandArgs(trailingOnly = TRUE)), 'fixture'))\ncat('ISOLATED_OK\\n')\n")
+                run_logged(`$python $(joinpath(EXPORT, "check_binary.py")) $(joinpath(dir, archive)) $(joinpath(library, "rkbindvalue")) $(joinpath(dir, "isolation")) --package rkbindvalue --check $check --input $input`, log)
+                @test occursin("BINARY_ISOLATION_PASS", read(log, String))
+                @test occursin("ISOLATED_OK", read(joinpath(dir, "isolation", "check.log"), String))
+            end
+        end
+
+        plugin = get(ENV, "RK_CPP_ENZYME_PLUGIN", "")
+        cbe = get(ENV, "RK_CPP_CBE", "")
+        python = Sys.which("python3")
+        clang = Sys.which(get(ENV, "RK_CPP_ENZYME_CLANG", "clang++-21"))
+        opt = Sys.which(get(ENV, "RK_CPP_ENZYME_OPT", "opt-21"))
+        if isempty(plugin) || isempty(cbe) || python === nothing || clang === nothing || opt === nothing
+            @test_skip "R gradient bindings need RK_CPP_ENZYME_PLUGIN, RK_CPP_CBE, python3 and LLVM 21"
+        else
+            mktempdir() do dir
+                unit = joinpath(dir, "unit.cpp")
+                write(unit, join(getfield.(gradients, :source), "\n"))
+                log = joinpath(dir, "export.log")
+                run_logged(`$python $(joinpath(EXPORT, "export.py")) $unit $(joinpath(dir, "export")) --clang $clang --opt $opt --enzyme $plugin --cbe $cbe`, log)
+                package, library = joinpath(dir, "rkbindgrad"), joinpath(dir, "library")
+                mkpath(package); mkpath(library)
+                write(joinpath(package, "DESCRIPTION"),
+                    "Package: rkbindgrad\nVersion: 0.0.1\nTitle: Test\nDescription: Test.\nLicense: MIT\nAuthor: RK\nMaintainer: RK <rk@example.invalid>\nImports: Rcpp\nLinkingTo: Rcpp\n")
+                write(joinpath(package, "NAMESPACE"), "useDynLib(rkbindgrad, .registration = TRUE)\nimportFrom(Rcpp, sourceCpp)\n")
+                write(joinpath(dir, "rk_bindings.c"), cpp_r_bindings(gradients))
+                write(joinpath(dir, "rk_registration.cpp"), cpp_r_registration(gradients; package = "rkbindgrad", rcpp = true))
+                run_logged(`$python $(joinpath(EXPORT, "vendor.py")) $(joinpath(dir, "export")) $package --package rkbindgrad --source $(joinpath(dir, "rk_bindings.c")) --source $(joinpath(dir, "rk_registration.cpp"))`, log)
+                provenance = joinpath(package, "inst", "rk", "provenance.json")
+                @test occursin("\"src/rk_kernel.c\"", read(provenance, String))
+                run_logged(`$python $(joinpath(EXPORT, "vendor.py")) $(joinpath(dir, "export")) $package --package rkbindgrad --source $(joinpath(dir, "rk_bindings.c")) --source $(joinpath(dir, "rk_registration.cpp")) --verify-against $provenance`, log)
+                @test occursin("VENDOR_VERIFY_PASS", read(log, String))
+                run_logged(`Rscript --vanilla -e "Rcpp::compileAttributes('$package')"`, log)
+                run_logged(`$R CMD INSTALL --library=$library $package`, joinpath(dir, "install.log"))
+                script = joinpath(dir, "check.R")
+                write(script, R_HELPERS * R_GRADIENT_CHECKS)
+                text = withenv("R_LIBS_USER" => r_library_path(library)) do
+                    read(`Rscript --vanilla $script rkbindgrad`, String)
+                end
+                t = results(text)
+                q, w, n = [0.5, 1.5, 2.5], 2.0, 4
+                @test number(t, "density") ≈ native(cb_density, :lp, q, w, n, true) rtol = 1e-14
+                @test number(t, "density_value") == number(t, "density")
+                @test numbers(t, "density_dq") ≈ [2w * q[i] - (i == 1 ? n / q[1] : 0.0) for i in 1:3] rtol = 1e-14
+                @test number(t, "density_dw") ≈ sum(abs2, q) rtol = 1e-14
+                @test number(t, "density_empty_value") == 0 && numbers(t, "density_empty_dq") == Float64[]
+                @test t["density_domain"][1] == "RK entry 'cb_density_gradient' failed with status 4 (domain)"
+                x, c = Float32[0.5, 1.5], 3.0f0
+                @test number(t, "single_value") == Float64(native(cb_single, :y, x, c))
+                @test numbers(t, "single_dx") ≈ Float64.(2c .* x) rtol = 1e-7
+                @test number(t, "single_dc") ≈ Float64(sum(abs2, x)) rtol = 1e-7
+            end
+        end
+    end
+
+    sysroot = get(ENV, "RK_WASI_SYSROOT", "")
+    node = Sys.which("node")
+    wclang, wclangxx = Sys.which("clang-21"), Sys.which("clang++-21")
+    wasmld = something(Sys.which("wasm-ld-21"), Sys.which("wasm-ld"), Some(nothing))
+    if isempty(sysroot) || node === nothing || wclang === nothing || wclangxx === nothing || wasmld === nothing
+        @test_skip "WebAssembly bindings need RK_WASI_SYSROOT, clang-21, wasm-ld and Node"
+    else
+        wplugin = get(ENV, "RK_WASM_ENZYME_PLUGIN", get(ENV, "RK_CPP_ENZYME_PLUGIN", ""))
+        wopt = Sys.which("opt-21")
+        with_gradient = !isempty(wplugin) && wopt !== nothing
+        with_gradient || @test_skip "WebAssembly gradient bindings need an Enzyme plugin (RK_WASM_ENZYME_PLUGIN)"
+        mktempdir() do dir
+            target = ["--target=wasm32-wasip1", "--sysroot=$sysroot"]
+            cxx = [target; "-nostdinc++"; "-isystem"; joinpath(sysroot, "include", "wasm32-wasip1", "noeh", "c++", "v1");
+                   "-fno-exceptions"; "-std=c++17"; "-O2"]
+            # The value entries; the gradient entries replace two of them.
+            entries = with_gradient ? [gradients; values[[2, 3, 5, 6, 7, 8, 9, 10]]] : values
+            push!(entries, cpp_entry(cb_sign; want = :positive, name = :__proto__))
+            unit = joinpath(dir, "unit.cpp")
+            write(unit, join(getfield.(entries, :source), "\n"))
+            log = joinpath(dir, "build.log")
+            objects = String[]
+            if with_gradient
+                run_logged(`$wclangxx $cxx -S -emit-llvm $unit -o $(joinpath(dir, "primal.ll"))`, log)
+                run_logged(`$wopt -load-pass-plugin=$wplugin -passes=preserve-nvvm,enzyme -S $(joinpath(dir, "primal.ll")) -o $(joinpath(dir, "enzyme.ll"))`, log)
+                run_logged(`$wopt -passes=default\<O2\> $(joinpath(dir, "enzyme.ll")) -o $(joinpath(dir, "optimized.bc"))`, log)
+                run_logged(`$wclang $target -O2 -c $(joinpath(dir, "optimized.bc")) -o $(joinpath(dir, "kernel.o"))`, log)
+            else
+                run_logged(`$wclangxx $cxx -c $unit -o $(joinpath(dir, "kernel.o"))`, log)
+            end
+            bindings = cpp_wasm_bindings(entries)
+            write(joinpath(dir, "shim.c"), bindings.c)
+            write(joinpath(dir, "bindings.mjs"), bindings.js)
+            run_logged(`$wclang $target -O2 -c $(joinpath(dir, "shim.c")) -o $(joinpath(dir, "shim.o"))`, log)
+            module_path = joinpath(dir, "module.wasm")
+            run_logged(`$wasmld --no-entry -o $module_path $(joinpath(dir, "kernel.o")) $(joinpath(dir, "shim.o")) $(joinpath(sysroot, "lib", "wasm32-wasip1", "libc.a"))`, log)
+            driver = joinpath(dir, "driver.mjs")
+            write(driver, raw"""
+import { readFileSync } from 'node:fs';
+import { bind, entries, RKEntryError } from './bindings.mjs';
+const bytes = readFileSync(process.argv[2]);
+const module = await WebAssembly.compile(bytes);
+const imports = {};
+for (const { module: m, name } of WebAssembly.Module.imports(module)) {
+  imports[m] ??= {};
+  imports[m][name] = () => { throw new Error(`import ${m}.${name} called`); };
+}
+const instance = await WebAssembly.instantiate(module, imports);
+const rk = bind(instance.exports);
+const hex = (x) => {
+  if (typeof x === 'boolean') return x ? 'TRUE' : 'FALSE';
+  if (typeof x === 'bigint') return x.toString();
+  if (Number.isNaN(x)) return 'NaN';
+  const v = new DataView(new ArrayBuffer(8)); v.setFloat64(0, x);
+  return '0x' + v.getBigUint64(0).toString(16);
+};
+const show = (x) => (x !== null && typeof x === 'object' && 'length' in x) ? Array.from(x, hex).join(',') : hex(x);
+const out = (key, x) => console.log(`${key}|${show(x)}|${Array.isArray(x) ? 'Array' : x?.constructor?.name ?? typeof x}`);
+const fails = (key, f) => {
+  try { f(); console.log(`${key}|NO ERROR`); }
+  catch (e) { console.log(`${key}|${e.message}|${e instanceof RKEntryError ? e.status : e.name}`); }
+};
+const gradient = 'cb_density_gradient' in rk;
+out('density', rk.cb_density({ q: [0.5, 1.5, 2.5], w: 2, n: 4n, on: true }));
+out('density_positional', rk.cb_density([new Float64Array([0.5, 1.5, 2.5]), 2, 4, true]));
+fails('density_domain', () => rk.cb_density({ q: [-1, 1], w: 2, n: 4, on: true }));
+fails('density_missing', () => rk.cb_density({ q: [1], w: 2, on: true }));
+fails('density_inexact', () => rk.cb_density({ q: [1], w: 2, n: 1.5, on: true }));
+out('scan', rk.cb_scan({ x: [1, 2, 3], a: 0.5 }));
+out('scan_empty', rk.cb_scan({ x: [], a: 0.5 }));
+out('mixed', rk.cb_mixed({ v: [1, 2, 3], s: 2, f: [0.25, 0.5, 0.75], b: [true, false, true], flag: false }));
+fails('mixed_bounds', () => rk.cb_mixed({ v: [1, 2, 3], s: 2, f: [0.25, 0.5, 0.75], b: [true], flag: false }));
+fails('mixed_int32', () => rk.cb_mixed({ v: [1], s: 2 ** 31, f: [1], b: [1], flag: 0 }));
+out('single', rk.cb_single({ x: [0.5, 1.5], c: 3 }));
+out('range', rk.cb_range({ n: 5 }));
+out('int32', rk.cb_int32({ a: 2147483647, b: 1 }));
+out('sign', rk.cb_sign({ x: -1 }));
+out('prototype_name', rk.__proto__({ x: 1 }));
+out('count', rk.cb_count({ v: [1n, 2n, 3n] }));
+out('uint64', rk.cb_uint64({ x: new BigUint64Array([2n ** 64n - 1n, 0n]), offset: 1n }));
+out('uint32', rk.cb_uint32({ x: new Uint32Array([2 ** 32 - 1, 0]), offset: 1 }));
+fails('uint64_negative', () => rk.cb_uint64({ x: [-1n], offset: 0n }));
+fails('uint32_range', () => rk.cb_uint32({ x: [2 ** 32], offset: 0 }));
+fails('invalid_length', () => rk.cb_scan({ x: { length: -1 }, a: 1 }));
+fails('oversize_buffer', () => rk.cb_scan({ x: { length: 2 ** 30 }, a: 1 }));
+console.log(`entries|${Object.keys(entries).join(',')}`);
+if (gradient) {
+  const r = rk.cb_density_gradient({ q: [0.5, 1.5, 2.5], w: 2, n: 4, on: true });
+  out('density_value', r.value); out('density_dq', r.gradient.q); out('density_dw', r.gradient.w);
+  fails('density_gradient_domain', () => rk.cb_density_gradient({ q: [-1, 1], w: 2, n: 4, on: true }));
+  const s = rk.cb_single_gradient({ x: [0.5, 1.5], c: 3 });
+  out('single_value', s.value); out('single_dx', s.gradient.x); out('single_dc', s.gradient.c);
+}
+""")
+            text = read(`$node $driver $module_path`, String)
+            t = results(text)
+            q = [0.5, 1.5, 2.5]
+            bits(key) = [reinterpret(Float64, parse(UInt64, x)) for x in split(t[key][1], ",") if !isempty(x)]
+            @test only(bits("density")) ≈ native(cb_density, :lp, q, 2.0, 4, true) rtol = 1e-14
+            @test bits("density_positional") == bits("density")
+            @test t["density_domain"][1] == "RK entry 'cb_density' failed with status 4 (domain)" && t["density_domain"][2] == "4"
+            @test t["density_missing"][1] == "cb_density: missing input 'n'"
+            @test t["density_inexact"][1] == "cb_density: input 'n' must hold integers representable as Int64"
+            @test bits("scan") ≈ native(cb_scan, :ys, [1.0, 2.0, 3.0], 0.5) rtol = 1e-15
+            @test t["scan"][2] == "Float64Array" && t["scan_empty"][1] == ""
+            @test only(bits("mixed")) ≈ native(cb_mixed, :total, [1, 2, 3], Int32(2), Float32[0.25, 0.5, 0.75], [true, false, true], false) rtol = 1e-15
+            @test t["mixed_bounds"][1] == "RK entry 'cb_mixed' failed with status 3 (bounds)"
+            @test t["mixed_int32"][1] == "cb_mixed: input 's' must hold integers representable as Int32"
+            @test only(bits("single")) == Float64(native(cb_single, :y, Float32[0.5, 1.5], 3.0f0))
+            @test t["range"][1] == "2,3,4,5" && t["range"][2] == "BigInt64Array"
+            @test t["int32"][1] == "0x" * string(reinterpret(UInt64, Float64(typemin(Int32))); base = 16)
+            @test t["sign"][1] == "FALSE"
+            @test t["prototype_name"][1] == "TRUE"
+            @test t["count"][1] == "6"
+            @test t["uint64"] == ["0,1", "BigUint64Array"]
+            @test bits("uint32") == [0, 1] && t["uint32"][2] == "Uint32Array"
+            @test occursin("representable as UInt64", t["uint64_negative"][1])
+            @test occursin("representable as UInt32", t["uint32_range"][1])
+            # Negative/fractional lengths and buffers exceeding wasm32 must not
+            # wrap the allocator's i32 byte count and permit out-of-bounds writes.
+            @test t["invalid_length"][2] == "RangeError"
+            @test t["oversize_buffer"][2] == "RangeError"
+            @test t["entries"][1] == join(string.(getfield.(entries, :name)), ",")
+            if with_gradient
+                @test only(bits("density_value")) ≈ native(cb_density, :lp, q, 2.0, 4, true) rtol = 1e-14
+                @test bits("density_dq") ≈ [4.0 * q[i] - (i == 1 ? 4 / q[1] : 0.0) for i in 1:3] rtol = 1e-14
+                @test only(bits("density_dw")) ≈ sum(abs2, q) rtol = 1e-14
+                @test t["density_gradient_domain"][1] == "RK entry 'cb_density_gradient' failed with status 4 (domain)"
+                x = Float32[0.5, 1.5]
+                @test only(bits("single_value")) == Float64(native(cb_single, :y, x, 3.0f0))
+                @test bits("single_dx") ≈ Float64.(6.0f0 .* x) rtol = 1e-7
+                @test only(bits("single_dc")) ≈ Float64(sum(abs2, x)) rtol = 1e-7
+            end
+        end
+    end
+end
+end

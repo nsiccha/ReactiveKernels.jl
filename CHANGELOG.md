@@ -16,6 +16,29 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.548
+
+`cpp_entry(spec; have, want, types, name, gradient)` translates a cut once
+with the portable runtime and returns a `CppEntry`: its `source` is the text
+`cpp_source(...; runtime = :portable)` returns, and it records the entry's C
+argument layout, from which `cpp_header` and three new generators write.
+`cpp_r_bindings(entries)` writes C functions for R's `.Call`, one per entry
+(`rk_r_name`, and `rk_r_name_gradient` for a gradient entry), each taking one
+list of inputs named by HAVE port or in order, converting R values with range
+checks, returning the WANT or `list(value, gradient)`, and raising an R error
+that names the entry and the status on a nonzero status.
+`cpp_r_registration(entries; package, rcpp)` registers them, by its own
+`R_init_<package>` or by Rcpp attributes beside a package's existing
+registration. `cpp_wasm_bindings(entries)` returns a C export shim for a
+wasm32 module and an ES module whose `bind(instance.exports)` calls each
+entry from JavaScript, throwing `RKEntryError` on a nonzero status. Entries
+that use aggregate records have no bindings yet (`ArgumentError`).
+`benchmark/cpp_export` gains `vendor.py` (copy an export and its bindings,
+notices, licences and provenance into any R package, or verify a
+regeneration), `tool_inventory.py` and `check_binary.py` (install and check a
+built package with network and compilers blocked). See
+`docs/src/cpp-bindings.md`. `cpp_source`'s output is unchanged.
+
 ## 0.1.546
 
 `cpp_source(spec; ..., runtime = :portable, gradient = :q)` also emits a

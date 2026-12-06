@@ -52,22 +52,22 @@ end
 _cpp_gradient_float(T) = T === Float64 || T === Float32
 _cpp_gradient_port_type(T) = _cpp_gradient_float(T) || (T <: Vector && _cpp_gradient_float(eltype(T)))
 
-# `inputs` are the primal's `(C name, type, port)` in ABI order, `ports` the
-# active port names and `value` the primal's result parameter, whose name the
-# entry reuses. Returns the prototype and the definitions.
+# `inputs` are the primal's `_CppEntryInput`s in ABI order, `ports` the active
+# port names and `value` the primal's result parameter, whose name the entry
+# reuses. Returns the derivative parameters (port => C name, in `ports` order),
+# the prototype and the definitions.
 function _cpp_gradient_entry(ctx, name, inputs, ports, result_T, value)
     _cpp_gradient_float(result_T) || _cpp_error(ctx,
         "a gradient entry needs one Float64 or Float32 scalar WANT; this one is ", result_T)
-    for (_, T, port) in inputs
-        port in ports && !_cpp_gradient_port_type(T) && _cpp_error(ctx, "gradient port `", port,
-            "` has type ", T, "; an active port is a Float64 or Float32 scalar or Vector")
+    for input in inputs
+        input.port in ports && !_cpp_gradient_port_type(input.T) && _cpp_error(ctx, "gradient port `",
+            input.port, "` has type ", input.T, "; an active port is a Float64 or Float32 scalar or Vector")
     end
     value_type = _cpp_type(result_T)
     status = _cpp_name!(ctx, :gradient_status)
     seed = _cpp_name!(ctx, :gradient_seed)
     index = _cpp_name!(ctx, :gradient_index)
     call = "rk_$(name)_gradient_call"
-    params = String[]        # the entry's parameters
     helper_params = String[] # the helper's: scalars by pointer
     primal_args = String[]   # the helper's call of the primal
     activity = String[]      # the entry's Enzyme arguments
@@ -75,17 +75,17 @@ function _cpp_gradient_entry(ctx, name, inputs, ports, result_T, value)
     derivatives = Dict{Symbol,String}() # the entry's derivative parameters
     checks = String[]
     zero = String[]
-    for (n, T, port) in inputs
+    for input in inputs
+        n, T, port = input.cname, input.T, input.port
         active = port in ports
         if T <: Vector
             element = _cpp_type(eltype(T))
             data, size = n * "_data", n * "_size"
-            push!(params, "const $element* $data", "int64_t $size")
             push!(helper_params, "const $element* $data", "int64_t $size")
             push!(primal_args, data, size)
             if active
                 d = _cpp_name!(ctx, Symbol(port, :_gradient))
-                derivatives[port] = "$element* $d"
+                derivatives[port] = d
                 push!(checks, "if ($size > 0 && $d == nullptr) return 1;")
                 push!(zero, "for (int64_t $index = 0; $index < $size; ++$index) $d[$index] = 0;")
                 push!(activity, "enzyme_dup, $data, $d", "enzyme_const, $size")
@@ -95,13 +95,12 @@ function _cpp_gradient_entry(ctx, name, inputs, ports, result_T, value)
         else
             scalar = _cpp_type(T)
             copy = _cpp_name!(ctx, Symbol(port, :_input))
-            push!(params, "$scalar $n")
             push!(helper_params, "const $scalar* $n")
             push!(primal_args, "*$n")
             push!(locals, "$scalar $copy = $n;")
             if active
                 d = _cpp_name!(ctx, Symbol(port, :_gradient))
-                derivatives[port] = "$scalar* $d"
+                derivatives[port] = d
                 push!(checks, "if ($d == nullptr) return 1;")
                 push!(zero, "*$d = 0;")
                 push!(activity, "enzyme_dup, &$copy, $d")
@@ -111,8 +110,8 @@ function _cpp_gradient_entry(ctx, name, inputs, ports, result_T, value)
         end
     end
     # The derivatives follow the order `gradient` names the ports in.
-    entry_params = [params; "$value_type* $value"; [derivatives[port] for port in ports]]
-    prototype = "int $(name)_gradient(" * join(entry_params, ", ") * ")"
+    ordered = Pair{Symbol,String}[port => derivatives[port] for port in ports]
+    prototype = _cpp_entry_gradient_prototype(name, inputs, result_T, value, ordered)
     helper = "static void $call(" * join([helper_params; "$value_type* $value"; "int* $status"], ", ") *
         ") {\n  *$status = $name(" * join([primal_args; value], ", ") * ");\n}\n"
     lines = String[]
@@ -128,7 +127,7 @@ function _cpp_gradient_entry(ctx, name, inputs, ports, result_T, value)
     push!(lines, "}", "return $status;")
     definition = _cpp_enzyme_declarations() * helper *
         "extern \"C\" $prototype {\n" * join("  " .* lines, "\n") * "\n}\n"
-    prototype, definition
+    ordered, prototype, definition
 end
 
 _cpp_enzyme_declarations() = """
