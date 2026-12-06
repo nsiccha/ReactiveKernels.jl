@@ -3,8 +3,8 @@ using Test, ReactiveKernels, ReactiveKernelsPPL, Enzyme
 using DifferentiationInterface: AutoEnzyme
 
 # `q(u)` and `sampler_value_and_gradient!(q, g, u)` enter the prepared kernel
-# and gradient directly when the caller runs in the world the query was
-# prepared in, or a later one: no `Base.invokelatest` and no boxed value. A
+# and gradient directly when the caller runs in the latest world:
+# no `Base.invokelatest` and no boxed value. A
 # caller in an older world cannot see what the build or the caller itself
 # defined after it started, so it keeps the `invokelatest` path; the direct
 # path must never be taken there. Both answer `-Inf` (gradient `NaN`) at a
@@ -42,7 +42,7 @@ _kernel_allocations(q, u) = _measure(() -> q.kernel(u))
 _gradient_allocations(q, g, u) = _measure(() -> sampler_value_and_gradient!(q, g, u))
 _ad_allocations(q, g, u) = _measure(() -> ad_value_and_gradient!(q.ad, g, u))
 
-@testset "sampler calls from the query's world allocate nothing of their own" begin
+@testset "sampler calls from the latest world allocate nothing of their own" begin
     cases = (
         RATE(; n = 12) | (; k = 5),
         NONCENTRED(; J = 4, sigma = [1.5, 0.8, 2.0, 1.1]) | (; y = [0.4, -1.2, 2.3, 0.1]),
@@ -79,7 +79,7 @@ function _caller_evaluated(u, failing)
     plan = model() | (; y = [0.3, -0.1, 0.5])
     built = build_kernel(plan)
     q = prepare_sampler(built, plan, u; backend = BACKEND)
-    older = PPL._caller_world() < q.world
+    older = !PPL._sampler_direct(q)
     g = zeros(1)
     value, _ = sampler_value_and_gradient!(q, g, u)
     gradient = copy(g)
@@ -131,6 +131,69 @@ _hidden_value_density(u) = Base.inferencebarrier(u[1]^2)
           Base.invokelatest(_ad_allocations, q, g, u)
 end
 
+# Hiding the whole pair also hides the layout of its unboxed Float64 field.
+# Extracting it through dynamically dispatched `first` would add another box.
+struct HiddenPairGradient end
+Base.@noinline function ReactiveKernels.ad_value_and_gradient!(::HiddenPairGradient, g, u)
+    g[1] = 2u[1]
+    return Base.inferencebarrier((u[1]^2, g))
+end
+
+@testset "an uninferred pair adds no value box" begin
+    q = SamplerQuery(_hidden_value_density, HiddenPairGradient(), (; total = 1))
+    u, g = [0.4], zeros(1)
+    value, returned = Base.invokelatest(sampler_value_and_gradient!, q, g, u)
+    @test value === 0.4^2
+    @test returned === g
+    @test g == [0.8]
+    @test Base.invokelatest(_gradient_allocations, q, g, u) <=
+          Base.invokelatest(_ad_allocations, q, g, u)
+end
+
+# The value field on the old barrier path converted other real types. Keep
+# that behavior on the direct path, including an uninferred return value.
+struct Float32ValueGradient end
+function ReactiveKernels.ad_value_and_gradient!(::Float32ValueGradient, g, u)
+    g[1] = 2u[1]
+    return (Base.inferencebarrier(Float32(u[1]^2)), g)
+end
+
+@testset "the direct gradient preserves value conversion" begin
+    q = SamplerQuery(_hidden_value_density, Float32ValueGradient(), (; total = 1))
+    u, g = [0.4], zeros(1)
+    value, returned = Base.invokelatest(sampler_value_and_gradient!, q, g, u)
+    @test value === Float64(Float32(u[1]^2))
+    @test returned === g
+    @test g == [0.8]
+end
+
+# A caller may still be in the preparation world after redefining a helper.
+# It must see the latest method just as the original public barrier did.
+_changed_in_caller(u) = u[1]^2
+struct ChangedInCallerGradient end
+function ReactiveKernels.ad_value_and_gradient!(::ChangedInCallerGradient, g, u)
+    g[1] = 2u[1]
+    return (_changed_in_caller(u), g)
+end
+function _redefine_and_call(q, u)
+    @eval _changed_in_caller(u) = throw(
+        ReactiveKernels.ODESolveFailure("test solver", :Unstable, u[1]))
+    g = zeros(length(u))
+    value, _ = sampler_value_and_gradient!(q, g, u)
+    return (; direct = PPL._sampler_direct(q), density = q(u), value, g)
+end
+
+@testset "a still-running caller sees a post-preparation redefinition" begin
+    q = SamplerQuery(_changed_in_caller, ChangedInCallerGradient(), (; total = 1))
+    u = [0.4]
+    @test q(u) == u[1]^2
+    result = _redefine_and_call(q, u)
+    @test !result.direct
+    @test result.density == -Inf
+    @test result.value == -Inf
+    @test all(isnan, result.g)
+end
+
 # Folds over a generator inside a plate cell and inside a scan step: at this
 # version the build evaluates them as closures, which defines methods newer
 # than the function that builds, prepares and calls.
@@ -156,7 +219,7 @@ end
 function _built_and_called(plan, u)
     built = build_kernel(plan)
     q = prepare_sampler(built, plan, u; backend = BACKEND)
-    older = PPL._caller_world() < q.world
+    older = !PPL._sampler_direct(q)
     g = zeros(length(u))
     value, _ = sampler_value_and_gradient!(q, g, u)
     return (; q, older, density = q(u), value, gradient = copy(g))

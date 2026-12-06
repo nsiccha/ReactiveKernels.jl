@@ -530,11 +530,12 @@ Construct with [`prepare_sampler`](@ref); not thread-safe (one per caller).
 
 The density and gradient calls enter the prepared kernel and gradient
 directly, so they allocate only what the kernel or gradient itself allocates
-and take no world-age barrier. That holds for a caller in the world the query
-was prepared in, or a later one. A caller still running in an older world,
+and take no world-age barrier. That holds for a caller in the latest world.
+A caller still running in an older world,
 such as a function that built and prepared the query after the build (or the
 caller itself) had defined new methods, calls through `Base.invokelatest`
-instead: its compiled code cannot see those methods. That path boxes the
+instead: its compiled code cannot see those methods. This also preserves
+redefinitions made after preparation. That path boxes the
 density value (16 bytes per call) and is otherwise the same.
 
 With `LogDensityProblems` loaded, a query is a first-order LogDensityProblems
@@ -557,12 +558,9 @@ mutable struct SamplerQuery{K,P,L,D}
     const layout::L
     discrete::D
     value::Float64
-    # The world the query was prepared in: everything its kernel and gradient
-    # call is defined there (`_sampler_direct`).
-    world::UInt
 end
 SamplerQuery(kernel, ad, layout, discrete = nothing) =
-    SamplerQuery(kernel, ad, layout, discrete, NaN, Base.get_world_counter())
+    SamplerQuery(kernel, ad, layout, discrete, NaN)
 
 # Per-evaluation calls cross the world-age barrier with references only.
 # `Base.invokelatest` passes each argument as a boxed reference, so a prepared
@@ -592,13 +590,12 @@ else
 end
 
 # Whether a `SamplerQuery` call from the running task may enter the prepared
-# kernel and gradient directly. Everything they call was defined by the end of
-# their preparation, the world the query recorded, so a caller in that world
-# or a later one sees it, a method redefined since included, as
-# `Base.invokelatest` would. A caller in an older world, such as a function
-# that built and prepared the query after the build or the caller itself
-# defined methods, cannot see them and crosses `Base.invokelatest` instead.
-@inline _sampler_direct(q::SamplerQuery) = _caller_world() >= q.world
+# kernel and gradient directly. Only the latest world sees everything that
+# `Base.invokelatest` would. Comparing with the preparation world is not
+# enough: a still-running caller can redefine a helper after preparation and
+# must see that redefinition too. Read the counter at each call; no query-local
+# world survives a later definition or a package-image restore.
+@inline _sampler_direct(::SamplerQuery) = _caller_world() == Base.get_world_counter()
 
 """
     prepare_sampler(built, plan, u0::AbstractVector{<:Real}; backend, on_error = nothing, retain = (), warm = false, native_forward_batch = false, nonallocating = :auto) -> SamplerQuery
@@ -811,7 +808,7 @@ with `NaN`; every other exception propagates.
 # type inference cannot see.
 function sampler_value_and_gradient!(q::SamplerQuery, g::AbstractVector, u::Vector{Float64})
     value = try
-        _sampler_direct(q) ? convert(Float64, _sampler_gradient!(q, g, u))::Float64 :
+        _sampler_direct(q) ? _sampler_gradient!(q, g, u) :
             _latest_value(_sampler_gradient!, q, g, u)
     catch err
         err isa ReactiveKernels.NumericalFailure || rethrow()
@@ -822,7 +819,17 @@ function sampler_value_and_gradient!(q::SamplerQuery, g::AbstractVector, u::Vect
 end
 sampler_value_and_gradient!(q::SamplerQuery, g::AbstractVector, u::AbstractVector) =
     sampler_value_and_gradient!(q, g, Vector{Float64}(u))
-_sampler_gradient!(q::SamplerQuery, g, u) = first(ad_value_and_gradient!(q.ad, g, u, _discrete_args(q.discrete)...))
+# A declared return type avoids dynamically dispatching `convert` when an
+# uninferred AD value is already Float64, while preserving conversion of other
+# real values just as assignment to `query.value` does on the latest path.
+function _sampler_gradient!(q::SamplerQuery, g, u)::Float64
+    result = ad_value_and_gradient!(q.ad, g, u, _discrete_args(q.discrete)...)
+    # An uninferred pair also makes `first` a dynamic call, which boxes its
+    # Float64 result. Narrow the ordinary pair before reading its value; other
+    # result/value types retain the conversion above.
+    result isa Tuple{Float64,typeof(g)} && return first(result)
+    return first(result)
+end
 
 """
     ReactiveKernels.ad_cost_profile(q::SamplerQuery, u; kwargs...)
