@@ -16,6 +16,87 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.550
+
+A declared value that a plate's cells read entry by entry
+(`mu::AbstractVector = f.(eta)`, as RKPPL declares a response's mean) fills a
+buffer of its own in a non-allocating product where its broadcast is
+materialized, as an undeclared one does. Since 0.1.442 converted typed local
+assignments in kernels with plates, the declaration hid the broadcast from that
+step, and each call allocated a fresh row-length vector, for the value and
+again for its gradient. The declaration still converts the value as authored.
+
+## 0.1.549
+
+`cpp_source` keeps `&`, `|` and `xor` of two `Bool` operands a C++ `bool`,
+in both runtimes. C++ promotes `bool & bool` to `int`, so such a value, a
+`Bool` in Julia, failed to compile wherever its C++ type is deduced: under
+`runtime=:portable`, storing it into a `Bool` vector, from a broadcast such as
+`(a .> 0.5) .& (b .> 0.5)` or an indexed write `m[i] = x & y`, stopped the
+compiler with `no matching function for call to 'store'`. The emitted
+expression is now cast back to `bool`. Both operands are still evaluated, as
+Julia's `&` and `|` do; a `Bool` combined with an integer keeps the integer
+result, unchanged.
+
+## 0.1.548
+
+`cpp_entry(spec; have, want, types, name, gradient)` translates a cut once
+with the portable runtime and returns a `CppEntry`: its `source` is the text
+`cpp_source(...; runtime = :portable)` returns, and it records the entry's C
+argument layout, from which `cpp_header` and three new generators write.
+`cpp_r_bindings(entries)` writes C functions for R's `.Call`, one per entry
+(`rk_r_name`, and `rk_r_name_gradient` for a gradient entry), each taking one
+list of inputs named by HAVE port or in order, converting R values with range
+checks, returning the WANT or `list(value, gradient)`, and raising an R error
+that names the entry and the status on a nonzero status.
+`cpp_r_registration(entries; package, rcpp)` registers them, by its own
+`R_init_<package>` or by Rcpp attributes beside a package's existing
+registration. `cpp_wasm_bindings(entries)` returns a C export shim for a
+wasm32 module and an ES module whose `bind(instance.exports)` calls each
+entry from JavaScript, throwing `RKEntryError` on a nonzero status. Entries
+that use aggregate records have no bindings yet (`ArgumentError`).
+`benchmark/cpp_export` gains `vendor.py` (copy an export and its bindings,
+notices, licences and provenance into any R package, or verify a
+regeneration), `tool_inventory.py` and `check_binary.py` (install and check a
+built package with network and compilers blocked). See
+`docs/src/cpp-bindings.md`. `cpp_source`'s output is unchanged.
+
+## 0.1.547
+
+`jax_source`'s host `prepare_data` translates `unique` of a vector whose
+element type includes `Missing`, alone or beside real numbers or strings
+(`Vector{Union{Missing,String}}`, `Vector{Union{Missing,Float64}}`). The raw
+column crosses as a Python list with `None` for `missing`, and the result
+keeps the first value of each `isequal` class in order, as Julia's does: one
+`missing`, one NaN, `-0.0` apart from `0.0`, and integers compared exactly.
+`Base.nonmissingtype(T)` of a type known while emitting (`eltype` of such a
+column) now has a translation too; its own code split the `Union` with a `<:`
+call that had none. A traceable helper that deduplicates a column with
+missing labels, filters them out into
+`Vector{Base.nonmissingtype(eltype(source))}()` and sorts the rest therefore
+runs in `prepare_data`, which takes the raw column instead of derived level
+codes. Previously the module listed such definitions in `UNTRANSLATED` and
+took their values as inputs.
+
+## 0.1.546
+
+`cpp_source(spec; ..., runtime = :portable, gradient = :q)` also emits a
+value-and-gradient entry, `int name_gradient(<inputs>, T* value, T*
+q_gradient)`, beside the unchanged `name`. `gradient` names one HAVE port or
+an ordered tuple of them; their derivatives follow in that order. The entry
+returns the primal's status, writes the value and the derivatives, and on a
+nonzero status leaves the value unchanged and every derivative zero. It asks
+static Enzyme for the ordinary reverse derivative of the generated primal,
+with the named ports active and everything else constant, so the source
+compiles only with the Enzyme plugin (libEnzyme `d446e665` or later); the
+maintained exporter's C needs none. When the kernel translates `loggamma`, the
+source defines the `digamma` (and `digammaf`) that Enzyme's derivative of
+`lgamma` calls, with internal linkage, from the Boost.Math translation of
+`SpecialFunctions.digamma`. A consumer no longer writes its own
+`__enzyme_autodiff` entry or `digamma`. The exception runtime and the
+aggregate record ABI raise an error for `gradient`. See the C++ gradient
+entries guide.
+
 ## 0.1.545
 
 The maintained C++ exporter, `benchmark/cpp_export/export.py`, compiles for

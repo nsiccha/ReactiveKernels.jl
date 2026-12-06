@@ -16,7 +16,7 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
-## 0.1.349
+## 0.1.350
 
 A `MixtureModel` component named by an unqualified continuous constructor
 (`Gamma`, `Exponential`, `LogNormal`, `Beta`, `InverseGamma`, `Weibull`,
@@ -29,13 +29,35 @@ module that loads only ReactiveKernelsPPL can therefore write
 Before, those components needed a module binding for `Gamma` or
 `Exponential` (in practice `using Distributions`) and were otherwise refused
 with "sampling RHS y calls `Gamma`, which is not defined in module". A mixture
-of `Beta` with another family, refused in 0.1.348, now lowers too. Components
+of `Beta` with another family, refused through 0.1.349, now lowers too. Components
 keep Distributions.jl's parameterization and positional defaults
 (`Gamma(shape, scale)`, `Exponential()`, `Beta(a)`); a scale, shape or degrees
 of freedom outside its domain makes the observation's density zero, and a
 wrong argument count is refused when the model is lowered. A qualified
 constructor (`D.TDist`) or a caller-owned type keeps its
 `sampling_distribution_graph` mapping.
+
+## 0.1.349
+
+A product whose matrix lowering already knows (an `hcat` definition, a value
+computed from one, an inline `hcat`, or the matrix whose columns a
+declaration's coefficients span, as in `B[axes(Xd, 2), 1:2]`) keeps Julia's
+bare `*` in a fully declared definition. `P = X * B` is again a value with the
+matrix's observation rows, and `y1 .~ Normal.(P[:, 1], 1)` reads its column in
+place instead of copying it. Every other undotted operator of such a definition
+is still Base's, as 0.1.346 resolves it.
+
+Base's undotted `+`, `-`, `*` and `/` inside a dotted producer join its plate
+where Julia computes them entry by entry over operands of known shape: a
+negation, a sum or difference of equal ranks, a product with at most one
+vector, and a quotient by a number. `mu = effects[idx] .* exp.(-((x ./ scale) .^
+power))` is again one plate that reads `effects` through a borrowed gather,
+instead of a row-length vector per call. The authored statement is unchanged.
+
+Requires ReactiveKernels 0.1.550, whose non-allocating sampler gives a declared
+response mean (`_ppl_mu_y::AbstractVector = logistic.(eta)`) a buffer of its own
+again, so a beta-binomial likelihood allocates no row vector for its value or
+gradient.
 
 ## 0.1.348
 

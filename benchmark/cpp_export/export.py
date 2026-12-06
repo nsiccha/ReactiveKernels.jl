@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Maintainer-side C++ / ordinary Enzyme / C source experiment.
 
-The input translation unit supplies its own __enzyme_autodiff entry point.
+The input translation unit contains its __enzyme_autodiff entry point:
+cpp_source(...; gradient=...) emits one, or the unit supplies its own.
 No derivative, model, or runtime-error policy is added by this driver.
 """
 import argparse
