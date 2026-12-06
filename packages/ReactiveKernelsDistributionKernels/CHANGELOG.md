@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.1.24
+
+- `multinomial(n, p)`, exported from `DistributionKernelSources` with its
+  extracted `multinomial_logdensity(observed, n, p)`: the law of
+  `Distributions.Multinomial(n, p)` over a vector of counts, multinomial
+  coefficient included. `p` must be nonnegative and sum to one (an integer
+  `p` is that many equally likely categories) and `n` nonnegative, else
+  `DomainError`; counts that are not nonnegative integers or do not sum to
+  `n` have log density `-Inf`, and counts of another length than `p` throw
+  `DimensionMismatch`. A zero count takes a constant arm, so a zero
+  probability observed zero times contributes `0 log(0) = 0` with a finite
+  derivative. The count-only coefficient reads no probability, so many
+  events sharing `p` keep it out of the probability-dependent cells.
+
 ## 0.1.23
 
 - Every continuous law's probability tails (`cdf`, `ccdf`, `logcdf`,
