@@ -1357,8 +1357,15 @@ Base.@nospecializeinfer function _partial_plate_recipe(
         index in atomic_inputs || haskey(known, canon_id(g, input.id)) ||
             _partial_plate_live_domain(valtype(input), bound_axes)
     end
-    # No possible batched axis: preserve the ordinary rejection.
-    isempty(bound_axes) && return nothing
+    # No possible batched axis: preserve the ordinary rejection. Bound
+    # scalars beside a live array (a law's shared degrees of freedom) have no
+    # axis of their own: the live array gives the domain, and the cell's work
+    # over the bound scalars alone is one value every cell shares. As for any
+    # domain the bound axes do not fix, an exception computing it keeps the
+    # original plate, which an empty live domain would leave unevaluated.
+    isempty(bound_axes) && all(eachindex(recipe.inputs)) do index
+        index in atomic_inputs || haskey(known, canon_id(g, recipe.inputs[index].id))
+    end && return nothing
 
     original_arguments = arguments
     # Speculative arm nodes whose evaluation threw; each attempt splits
@@ -2296,13 +2303,31 @@ function partial_evaluation(p::Plan, bound, values; _data_cache = nothing)
     _check_authored_bound(p.graph, bound_values, value_tuple)
     bound_values, value_tuple = _partial_unique_bound(p.graph, bound_values, value_tuple)
     _check_alias_bound(p.graph, bound_values, value_tuple)
-    p = _partial_split_bound(p, bound_values)
-    p = _partial_bound_statistics(p, bound_values)
-    p = _partial_index_runs(p, bound_values)
-    boundary = _partial_boundary(p, bound_values)
-    hoisted = _data_cache === nothing ? _partial_hoisted(p, boundary, value_tuple) :
-        _data_prefix!(_data_cache, p, boundary, value_tuple)
-    last(_partial_residual(p, boundary, hoisted))
+    split = _partial_split_bound(p, bound_values)
+    # Speculative arm nodes whose evaluation threw on these values or gave a
+    # nonfinite value; each attempt splits without them.
+    refused = Set{Any}()
+    while true
+        q, speculative = _partial_speculate_bound(split, bound_values, refused)
+        q = _partial_bound_statistics(q, bound_values)
+        q = _partial_index_runs(q, bound_values)
+        boundary = _partial_boundary(q, bound_values)
+        hoisted = try
+            _data_cache === nothing ? _partial_hoisted(q, boundary, value_tuple) :
+                _data_prefix!(_data_cache, q, boundary, value_tuple)
+        catch
+            failed = _partial_speculative_failures(q, boundary, value_tuple, speculative)
+            failed === nothing && rethrow()
+            union!(refused, failed)
+            continue
+        end
+        nonfinite = _partial_speculative_nonfinite(q, boundary, hoisted, speculative)
+        if nonfinite !== nothing
+            union!(refused, nonfinite)
+            continue
+        end
+        return last(_partial_residual(q, boundary, hoisted))
+    end
 end
 
 """
@@ -2338,6 +2363,114 @@ function _partial_split_bound(p::Plan, bound_values::Vector{Value})
     bound = Set{ValueId}(canon_id(p.graph, v.id) for v in bound_values)
     p = _partial_alias_representatives(p, bound)
     _partial_split_recipes(p, bound, Set{Int}(), Dict{Int,Any}())
+end
+
+# `p` (as `_partial_split_bound` returns it) with each top-level recipe whose
+# branch condition reads a live value rebuilt around the data-only nodes of its
+# arms (`_partial_speculate_recipes`), and the refusal key of each node recipe
+# by its id. A scalar `~` statement's density behind a validity check that
+# reads the parameter is such a branch: a Binomial count's log coefficient
+# reads the bound count and trials alone, a Beta prior's `logbeta(a, b)` its
+# bound shapes alone. The prefix then computes each such node once per
+# binding, speculatively, and the arm reads its value where it is taken and
+# computes everything else exactly where the authored arm does. A node whose
+# evaluation throws on a binding's values stays in its arm: its key joins
+# `refused` (`_partial_speculative_failures`) and the split is made again
+# without it. A function of the bound port set and `refused`, like the
+# boundary computed from its result.
+function _partial_speculate_bound(p::Plan, bound_values::Vector{Value}, refused)
+    isempty(bound_values) && return p, Dict{Int,Any}()
+    bound = Set{ValueId}(canon_id(p.graph, v.id) for v in bound_values)
+    _partial_speculate_recipes(p, bound, Set{Int}(), Dict{Int,Any}(), refused)
+end
+
+# The refusal keys of the speculative nodes (`_partial_speculate_bound`) whose
+# evaluation throws on the bound `data`, after the prefix of boundary `b`
+# threw; `nothing` when none does, and the prefix's own exception stands. The
+# rest of the prefix computes the nodes' operands first, compiled as it is
+# without them, and an exception there is the binding's own. Each node then
+# runs alone, in prefix order, as the plate pass runs a cell's
+# (`_partial_plate_recipe`). A node reading a failed node's value is not run:
+# it returns to its arm with that node. Nothing here is on a kernel's call
+# path, so it is compiled once for every plan and binding.
+Base.@nospecializeinfer function _partial_speculative_failures(p::Plan, b::_PartialBoundary,
+                                                               @nospecialize(data::Tuple),
+                                                               speculative)
+    isempty(speculative) && return nothing
+    g = p.graph
+    nodes = Recipe[r for r in b.prefix if haskey(speculative, r.id)]
+    isempty(nodes) && return nothing
+    produced = Set{ValueId}(canon_id(g, v.id) for r in nodes for v in r.outputs)
+    known = Dict{ValueId,Any}()
+    for (v, x) in zip(b.bound, data)
+        known[canon_id(g, v.id)] = x
+    end
+    operands = Value[]
+    for r in nodes, v in r.inputs
+        cid = canon_id(g, v.id)
+        cid in produced || haskey(known, cid) || any(w -> canon_id(g, w.id) == cid, operands) ||
+            push!(operands, g.values[cid])
+    end
+    if !isempty(operands)
+        needed = Set{ValueId}(canon_id(g, v.id) for v in operands)
+        strict = Recipe[]
+        for r in Iterators.reverse(b.prefix)
+            haskey(speculative, r.id) && continue
+            any(v -> canon_id(g, v.id) in needed, r.outputs) || continue
+            push!(strict, r)
+            union!(needed, (canon_id(g, v.id) for v in r.inputs))
+        end
+        reverse!(strict)
+        values = try
+            _partial_prefix_values(operands,
+                _prepare_plan(_partial_subplan(p, b.bound, operands, strict))(data...))
+        catch err
+            err isa InterruptException && rethrow()
+            return nothing
+        end
+        for (v, x) in zip(operands, values)
+            known[canon_id(g, v.id)] = x
+        end
+    end
+    failed = Set{Any}()
+    skipped = Set{ValueId}()
+    for r in nodes
+        if any(v -> canon_id(g, v.id) in skipped, r.inputs)
+            foreach(v -> push!(skipped, canon_id(g, v.id)), r.outputs)
+            continue
+        end
+        args = Tuple(known[canon_id(g, v.id)] for v in r.inputs)
+        try
+            known[canon_id(g, only(r.outputs).id)] = Base.invokelatest(r.op, args...)
+        catch err
+            err isa InterruptException && rethrow()
+            push!(failed, speculative[r.id])
+            foreach(v -> push!(skipped, canon_id(g, v.id)), r.outputs)
+        end
+    end
+    isempty(failed) ? nothing : failed
+end
+
+# The refusal keys of the speculative nodes whose bind-time value in `hoisted`
+# is not finite, or `nothing`. Once its arm reads a cached value, the arm can
+# be cheap enough to compile to a select, whose reverse multiplies the zero
+# adjoint of an arm not taken by that value: `0 * Inf` gives a NaN derivative
+# where the authored branch gives zero. Such a node stays in its arm, as a
+# nested plate arm's does (`_partial_plate_recipe`).
+function _partial_speculative_nonfinite(p::Plan, b::_PartialBoundary,
+                                        @nospecialize(hoisted), speculative)
+    isempty(speculative) && return nothing
+    g = p.graph
+    nonfinite = Set{Any}()
+    for r in b.prefix
+        key = get(speculative, r.id, nothing)
+        key === nothing && continue
+        for (slot, v) in enumerate(b.constants)
+            any(w -> canon_id(g, w.id) == canon_id(g, v.id), r.outputs) || continue
+            _partial_nested_finite(hoisted[slot]) || push!(nonfinite, key)
+        end
+    end
+    isempty(nonfinite) ? nothing : nonfinite
 end
 
 # Binding any alias fixes the shared value. Remaining slots still check their
@@ -2769,14 +2902,20 @@ struct _BoundEntry
     templates::Dict{Any,Any}
     # Per plate-class tuple, the inner-plate pass's plate rewrites.
     rewrites::Dict{Any,Any}
+    # The refusal key of each speculative arm node in the prefix, by recipe id
+    # (`_partial_speculate_bound`).
+    speculative::Dict{Int,Any}
 end
 
-function _bound_entry(p::Plan, @nospecialize(ports))
+# The entry of a bound port set whose speculative arm nodes in `refused` stay
+# in their arms (`_partial_speculate_bound`).
+function _bound_entry(p::Plan, @nospecialize(ports), refused = Set{Any}())
     # Keep a cell's single-use argument producer inside the cell before bound
     # specialization can split a guarded producer into materialized arms.
     p = _fuse_authored_plate_chains(p; cells_only = true)
     bound_values = _alias_bound_ports(p, _value_vector(ports))
     p = _partial_split_bound(p, bound_values)
+    p, speculative = _partial_speculate_bound(p, bound_values, refused)
     p = _partial_bound_statistics(p, bound_values)
     p = _partial_index_runs(p, bound_values)
     boundary = _partial_boundary(p, bound_values)
@@ -2784,7 +2923,7 @@ function _bound_entry(p::Plan, @nospecialize(ports))
              _prepare_plan(_partial_prefix_plan(p, boundary))
     plates = any(r -> r.op isa _AuthoredPlateOp, boundary.residual)
     _BoundEntry(p, boundary, prefix, plates, _partial_index_run_slots(p.graph,boundary),
-                Dict{Any,Vector{Recipe}}(), Dict{Any,Any}(), Dict{Any,Any}())
+                Dict{Any,Vector{Recipe}}(), Dict{Any,Any}(), Dict{Any,Any}(), speculative)
 end
 
 _bound_hoisted(entry::_BoundEntry, @nospecialize(data::Tuple)) =
