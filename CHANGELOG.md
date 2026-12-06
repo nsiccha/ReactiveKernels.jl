@@ -16,6 +16,23 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.546
+
+`jax_source`'s host `prepare_data` translates `unique` of a vector whose
+element type includes `Missing`, alone or beside real numbers or strings
+(`Vector{Union{Missing,String}}`, `Vector{Union{Missing,Float64}}`). The raw
+column crosses as a Python list with `None` for `missing`, and the result
+keeps the first value of each `isequal` class in order, as Julia's does: one
+`missing`, one NaN, `-0.0` apart from `0.0`, and integers compared exactly.
+`Base.nonmissingtype(T)` of a type known while emitting (`eltype` of such a
+column) now has a translation too; its own code split the `Union` with a `<:`
+call that had none. A traceable helper that deduplicates a column with
+missing labels, filters them out into
+`Vector{Base.nonmissingtype(eltype(source))}()` and sorts the rest therefore
+runs in `prepare_data`, which takes the raw column instead of derived level
+codes. Previously the module listed such definitions in `UNTRANSLATED` and
+took their values as inputs.
+
 ## 0.1.545
 
 The maintained C++ exporter, `benchmark/cpp_export/export.py`, compiles for

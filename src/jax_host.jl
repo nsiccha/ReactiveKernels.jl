@@ -1490,13 +1490,23 @@ end
 _host_orderable(T) = T <: Real || T <: AbstractString ||
     T <: Tuple && isconcretetype(T) && all(_host_orderable, fieldtypes(T))
 
+_host_uniqueable(T) = T <: Union{Missing,Real} || T <: Union{Missing,AbstractString} ||
+    _host_orderable(T)
+function _host_unique_eltype(ctx::_JaxContext, @nospecialize(T))
+    E = T isa Type && T <: AbstractVector ? eltype(T) : nothing
+    E isa Type && _host_uniqueable(E) && return E
+    _host_ordered_eltype(ctx, unique, T)
+end
+
 # `sort(v)`, `unique(v)` and `sortperm(v)` in Julia's default order (no
 # keywords); `sortperm` returns the positions, `Int`s.
 function _host_order_call(ctx::_JaxContext, f, which::Symbol, args::Vector{_PyVal})
     length(args) == 1 ||
         _jax_error("`", f, "` with ", length(args), " arguments has no host translation",
                    _jax_where(ctx))
-    E = _host_ordered_eltype(ctx, f, args[1].T)
+    E = which === :unique ? _host_unique_eltype(ctx, args[1].T) :
+        _host_ordered_eltype(ctx, f, args[1].T)
+    which === :unique && Missing <: E && return _host_unique_list(ctx, args[1])
     E <: Tuple && return _host_tuple_order(ctx, which, args[1])
     _PyVal(_host_order_helper!(ctx, which) * "(" * args[1].code * ")",
            which === :sortperm ? Vector{Int} : Vector{E}, true)
