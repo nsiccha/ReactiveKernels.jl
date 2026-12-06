@@ -71,6 +71,9 @@ const _DISTRIBUTION_ROLES = Dict{Symbol,Tuple{Vararg{Symbol}}}(
     :Dirichlet => (:concentration,), :ICAR => (:node1, :node2),
 )
 
+# The roles above whose constructor requires a positive value.
+const _POSITIVE_DISTRIBUTION_ROLES = (:scale, :shape, :nu, :alpha, :beta)
+
 # The role of argument `position` of `head(args...)` with `nargs` authored
 # arguments, or `nothing`. One-argument forms keep `_distribution_args`'
 # meaning: `VonMises(k)` is a concentration and `Beta(k)` both shapes.

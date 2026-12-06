@@ -10153,20 +10153,38 @@ function _distinct_plain_component_families(components)
     return length(unique(heads)) > 1
 end
 
+# An unqualified continuous constructor of RKPPL's prior vocabulary
+# (`Gamma`, `Exponential`, `Beta`, ...) is RKPPL's own family in a component,
+# as it is in every other sampling statement: it needs no module binding and
+# evaluates the RK distribution kernel. A qualified or caller-owned
+# constructor keeps its `sampling_distribution_graph` mapping.
+_builtin_mixture_component(head::Symbol) =
+    _symbol_haskey(_PARAM_FAMILIES, head) &&
+        SAMPLED_SUPPORT[_PARAM_FAMILIES[head]] !== :integer
+_builtin_mixture_component(head) = false
+
 function _lower_graph_mixture_response(lhs, components, wraw, range, weights,
         evidence, ctx, predictors, pred_idx, coefuse)
     graphs = NamedTuple[]
     for (k, component) in enumerate(components)
         _is_dotted_call(component) || _sfail("response $lhs: mixture component $k needs a dotted constructor")
         head = component.args[1]
-        builtin = head isa Symbol && head in (:Normal, :Cauchy, :StudentT) ? head : nothing
+        builtin = _builtin_mixture_component(head) ? head : nothing
         args = if builtin === nothing
             _external_parameter(lhs, component, (), ctx.mod, ctx.taken;
                 observed=true, broadcast=true)
         else
-            call = Expr(:call, head, component.args[2].args...)
-            _plain_args(call, string(head))
-            (;rhs=call, geometry=nothing, broadcast=true, constructor_broadcast=true)
+            # The constructor's positional defaults (`Exponential()`,
+            # `Beta(a)`), then the family's complete argument list.
+            authored = _plain_args(Expr(:call, head, component.args[2].args...), "`$head`")
+            arguments = _mixture_component_context(lhs, k) do
+                _distribution_args(head, authored)
+            end
+            arity = SAMPLED_ARITY[_PARAM_FAMILIES[head]]
+            length(arguments) == arity || _sfail("response $lhs: mixture " *
+                "component $k: `$head` takes $arity arguments, got $(length(authored))")
+            (;rhs=Expr(:call, head, arguments...), geometry=nothing, broadcast=true,
+                constructor_broadcast=true)
         end
         builtin === nothing && _external_graph_density(args) === nothing &&
             _sfail("response $lhs: mixture component $k needs a sampling_distribution_graph mapping")

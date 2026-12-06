@@ -1,8 +1,9 @@
 module MixtureComponentTests
 using Test, ReactiveKernels, ReactiveKernelsPPL
 using ReactiveKernelsDistributionKernels.DistributionKernelSources: normal
+# Distributions.jl is only the oracle here. The module binds no unqualified
+# family constructor: a component's `Gamma` or `Exponential` is RKPPL's own.
 import Distributions as D
-using Distributions: Gamma # unqualified, as a model names the single-family constructor
 import DifferentiationInterface as DI
 import Enzyme
 include(joinpath(pkgdir(ReactiveKernels), "test", "type_stability_audit.jl"))
@@ -37,6 +38,28 @@ ReactiveKernelsPPL.sampling_distribution_graph(::Type{CountedLaw}, args::Tuple) 
 
 observations(n) = (; x = [0.2sin(i) for i in 1:n], y = [0.4cos(i) for i in 1:n])
 
+# The second component of each fixture kind and its oracle law at `(mu, s)`.
+# Unqualified constructors are RKPPL families, with Distributions.jl's
+# parameterization and defaults; a positive-support family has density zero
+# at the negative observations, where the Normal component carries them.
+const FAMILIES = Dict(
+    :builtin => (:(Cauchy.(mu, exp(s))), (mu, s) -> D.Cauchy(mu, exp(s))),
+    :student => (:(D.TDist.(exp(s))), (mu, s) -> D.TDist(exp(s))),
+    :tdist => (:(TDist.(exp(s))), (mu, s) -> D.TDist(exp(s))),
+    :studentt => (:(StudentT.(exp(s), mu, 0.5)), (mu, s) -> mu + 0.5 * D.TDist(exp(s))),
+    :gamma => (:(Gamma.(exp(s), 1.5)), (mu, s) -> D.Gamma(exp(s), 1.5)),
+    :gamma_default => (:(Gamma.(exp(s))), (mu, s) -> D.Gamma(exp(s))),
+    :exponential => (:(Exponential.(exp(s))), (mu, s) -> D.Exponential(exp(s))),
+    :lognormal => (:(LogNormal.(mu, exp(s))), (mu, s) -> D.LogNormal(mu, exp(s))),
+    :beta => (:(Beta.(exp(s), 2.0)), (mu, s) -> D.Beta(exp(s), 2.0)),
+    :beta_default => (:(Beta.(exp(s))), (mu, s) -> D.Beta(exp(s))),
+    :inverse_gamma => (:(InverseGamma.(exp(s), 0.5)), (mu, s) -> D.InverseGamma(exp(s), 0.5)),
+    :weibull => (:(Weibull.(exp(s), 0.8)), (mu, s) -> D.Weibull(exp(s), 0.8)),
+    :laplace => (:(Laplace.(mu, exp(s))), (mu, s) -> D.Laplace(mu, exp(s))),
+    :logistic => (:(Logistic.(mu, exp(s))), (mu, s) -> D.Logistic(mu, exp(s))),
+    :uniform => (:(Uniform.(-0.5, exp(s))), (mu, s) -> D.Uniform(-0.5, exp(s))),
+)
+
 function fixture(n; kind=:builtin, shared=false, weights=[0.8,0.2], scale=0.7,
         rowweights=false, sharedweights=:none)
     (; x, y) = observations(n)
@@ -46,11 +69,8 @@ function fixture(n; kind=:builtin, shared=false, weights=[0.8,0.2], scale=0.7,
         sharedweights === :parameter ? :(Ref([1-logistic(b), logistic(b)])) :
         sharedweights === :data ? :(Ref(weights ./ sum(weights))) : :(Ref(weights))
     location = shared ? :a : :(a .+ b .* curved)
-    other = kind === :builtin ? :(Cauchy.(mu, exp(s))) :
-        kind === :student ? :(D.TDist.(exp(s))) :
-        kind === :gamma ? :(Gamma.(exp(s), 1.5)) :
-        kind === :custom ? :(ShiftedLaw.(mu, s, b, 0.3)) :
-        :(KeywordLaw.(mu; scale=exp(s)))
+    other = kind === :custom ? :(ShiftedLaw.(mu, s, b, 0.3)) :
+        kind === :keyword ? :(KeywordLaw.(mu; scale=exp(s))) : first(FAMILIES[kind])
     ast = quote
         a ~ Normal(0,1)
         b ~ Normal(0,1)
@@ -68,11 +88,8 @@ function oracle(fx,u)
     a,b,s = u
     points = map(eachindex(fx.data.y)) do i
         mu = fx.shared ? a : a+b*sin(fx.data.x[i])
-        law = fx.kind === :builtin ? D.Cauchy(mu,exp(s)) :
-            fx.kind === :student ? D.TDist(exp(s)) :
-            fx.kind === :gamma ? D.Gamma(exp(s), 1.5) : # density 0 at the negative observations
-            fx.kind === :custom ? D.Normal(mu+sin(b),sqrt(exp(2s)+0.3^2)) :
-            D.Normal(mu,exp(s))
+        law = fx.kind === :custom ? D.Normal(mu+sin(b),sqrt(exp(2s)+0.3^2)) :
+            fx.kind === :keyword ? D.Normal(mu,exp(s)) : last(FAMILIES[fx.kind])(mu,s)
         # An independent probability sum suffices for these moderate toy values.
         w = fx.rowweights ? inv(1+exp(-b-fx.data.x[i])) :
             fx.sharedweights === :parameter ? inv(1+exp(-b)) :
@@ -80,11 +97,14 @@ function oracle(fx,u)
             fx.data.weights[2]
         first_weight = fx.rowweights || fx.sharedweights !== :none ? 1-w : fx.data.weights[1]
         log(first_weight*D.pdf(D.Normal(mu,fx.data.scale),fx.data.y[i]) +
-            w*D.pdf(law,fx.data.y[i]))
+            w*density(law,fx.data.y[i]))
     end
     prior = sum(D.logpdf(D.Normal(),v) for v in u)
     (;points,prior,total=prior+sum(points;init=0.0))
 end
+# The oracle's density, zero off the support: Distributions.jl's
+# `pdf(InverseGamma(...), x)` throws a DomainError at a negative `x`.
+density(law,y) = D.insupport(law,y) ? D.pdf(law,y) : 0.0
 function finite_gradient(f,u)
     map(eachindex(u)) do i
         p,m = copy(u),copy(u)
@@ -182,6 +202,99 @@ end
         reverse=true)
     invalid = fixture(3;scale=-0.1)
     @test Base.invokelatest(query(invalid,:likelihood),invalid.u) == -Inf
+end
+
+@testset "unqualified continuous families are RKPPL components" begin
+    # No binding in this module supplies them: lowering never resolves them.
+    for name in (:Normal, :Cauchy, :StudentT, :TDist, :Gamma, :Exponential, :LogNormal,
+            :Beta, :InverseGamma, :Weibull, :Laplace, :Logistic, :Uniform)
+        @test !isdefined(@__MODULE__, name)
+    end
+    for kind in (:tdist, :studentt, :gamma_default, :exponential, :lognormal, :beta,
+            :beta_default, :inverse_gamma, :weibull, :laplace, :logistic, :uniform)
+        check(fixture(5; kind); reverse=true)
+    end
+    for kind in (:exponential, :beta)
+        check(fixture(0; kind))
+        check(fixture(5; kind, shared=true))
+        check(fixture(5; kind, rowweights=true); reverse=true)
+        small, large = fixture(3; kind), fixture(19; kind)
+        @test recipe_count(small.built.spec) == recipe_count(large.built.spec)
+    end
+    # A shape or scale outside its domain makes the observation impossible,
+    # as for the Normal component's scale above.
+    data = (; y = [0.2, -0.3, 0.5])
+    mixture(theta) = begin
+        observed = merge(data, (; theta))
+        bound = bind_data(lower_rkppl(quote
+            mu ~ Normal(0, 1)
+            y .~ MixtureModel.(vcat.(Normal.(mu, 1.0), Gamma.(2.0, theta)), Ref([0.5, 0.5]))
+        end, observed; mod=@__MODULE__, conditioned=(:y,)), observed)
+        Base.invokelatest(prepare_query(build_kernel(bound), bound, :likelihood), [0.1])
+    end
+    @test mixture(-1.0) == -Inf
+    @test mixture(0.0) == -Inf
+    @test mixture(1.5) ≈ sum(y -> log(0.5D.pdf(D.Normal(0.1, 1), y) +
+        0.5density(D.Gamma(2.0, 1.5), y)), data.y)
+    @test_throws ReactiveKernelsPPL.SurfaceLoweringError lower_rkppl(quote
+        mu ~ Normal(0, 1)
+        y .~ MixtureModel.(vcat.(Normal.(mu, 1.0), Gamma.(2.0, 1.0, 3.0)), Ref([0.5, 0.5]))
+    end, data; mod=@__MODULE__, conditioned=(:y,))
+end
+
+# FlatPPL's dissimilar-mixture and signal-background-counting examples
+# (flatppl/flatppl-examples, MIT), in a module that loads only RKPPL.
+module FlatPPLShapes
+using ReactiveKernelsPPL
+const dissimilar = @rkppl begin
+    p ~ Beta(2.0, 2.0)
+    mu ~ Normal(0.0, 1.0)
+    sigma_sq ~ InverseGamma(2.0, 2.0)
+    shape ~ Gamma(2.0, 2.0)
+    rate ~ Gamma(2.0, 2.0)
+    y .~ MixtureModel.(vcat.(Normal.(mu, sqrt(sigma_sq)), Gamma.(shape, 1 / rate)), Ref([p, 1 - p]))
+end
+const counting = @rkppl begin
+    S ~ Gamma(2.0, 2.0)
+    lam ~ Gamma(2.0, 20.0)
+    B[1:K] .~ Gamma.(2.0, 1.0)
+    nu_B = exposure .* B
+    nu_S = exposure .* S
+    w = nu_S[dataset] ./ (nu_B[dataset] .+ nu_S[dataset])
+    E .~ MixtureModel.(vcat.(Exponential.(lam), Normal.(peak_location, peak_scale)), vcat.(1 .- w, w))
+end
+end
+
+@testset "FlatPPL's heterogeneous mixtures lower with RKPPL alone" begin
+    @test !isdefined(FlatPPLShapes, :Gamma) && !isdefined(FlatPPLShapes, :Exponential)
+    cases = (
+        (FlatPPLShapes.dissimilar(), (; y = [7.23, 5.13, 1.20, -0.33, 0.23, 12.11]), v ->
+            sum(y -> log(v.p * D.pdf(D.Normal(v.mu, sqrt(v.sigma_sq)), y) +
+                (1 - v.p) * density(D.Gamma(v.shape, 1 / v.rate), y)), [7.23, 5.13, 1.20, -0.33, 0.23, 12.11])),
+        (FlatPPLShapes.counting(; K = 2, exposure = [1.6, 0.7], dataset = [1, 1, 2, 2, 2],
+                peak_location = 100.0, peak_scale = 2.0),
+            (; E = [32.3, 99.1, 7.9, 101.8, 3.3]), v -> begin
+                nu_B, nu_S = [1.6, 0.7] .* v.B, [1.6, 0.7] .* v.S
+                w = nu_S[[1, 1, 2, 2, 2]] ./ (nu_B[[1, 1, 2, 2, 2]] .+ nu_S[[1, 1, 2, 2, 2]])
+                sum(log.((1 .- w) .* D.pdf.(D.Exponential(v.lam), [32.3, 99.1, 7.9, 101.8, 3.3]) .+
+                    w .* D.pdf.(D.Normal(100.0, 2.0), [32.3, 99.1, 7.9, 101.8, 3.3])))
+            end),
+    )
+    for (model, observed, oracle) in cases
+        bound = model | observed
+        built = build_kernel(bound)
+        likelihood = prepare_query(built, bound, :likelihood)
+        sampler = prepare_sampler(built, bound, zeros(length(coordinate_names(built.layout)));
+            backend=DI.AutoEnzyme(;mode=Enzyme.Reverse))
+        for shift in (-0.2, 0.0, 0.3)
+            u = collect(shift .+ 0.1 .* (1:length(coordinate_names(built.layout))))
+            draws = restore_draws(built.layout, reshape(u, :, 1))
+            values = map(x -> size(x, 1) == 1 ? x[1] : x[:, 1], draws)
+            @test Base.invokelatest(likelihood, u) ≈ oracle(values) rtol=1e-12
+            value, gradient = sampler_value_and_gradient!(sampler, similar(u), u)
+            @test gradient ≈ finite_gradient(v -> Base.invokelatest(sampler, v), u) atol=1e-6 rtol=1e-6
+        end
+    end
 end
 
 @testset "heterogeneous mixture evidence" begin

@@ -16,6 +16,27 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.1.352
+
+A `MixtureModel` component named by an unqualified continuous constructor
+(`Gamma`, `Exponential`, `LogNormal`, `Beta`, `InverseGamma`, `Weibull`,
+`Laplace`, `Logistic`, `Uniform`, `TDist`, as well as `Normal`, `Cauchy` and
+`StudentT`) is now RKPPL's own family, evaluated by the RK distribution
+kernel, as the same constructor is in every other sampling statement. A model
+module that loads only ReactiveKernelsPPL can therefore write
+`MixtureModel.(vcat.(Normal.(mu, s), Gamma.(k, theta)), Ref([p, 1 - p]))` or
+`MixtureModel.(vcat.(Exponential.(lam), Normal.(m, s)), vcat.(1 .- w, w))`.
+Before, those components needed a module binding for `Gamma` or
+`Exponential` (in practice `using Distributions`) and were otherwise refused
+with "sampling RHS y calls `Gamma`, which is not defined in module". A mixture
+of `Beta` with another family, refused since 0.1.348, now lowers too. Components
+keep Distributions.jl's parameterization and positional defaults
+(`Gamma(shape, scale)`, `Exponential()`, `Beta(a)`); a scale, shape or degrees
+of freedom outside its domain makes the observation's density zero, and a
+wrong argument count is refused when the model is lowered. A qualified
+constructor (`D.TDist`) or a caller-owned type keeps its
+`sampling_distribution_graph` mapping.
+
 ## 0.1.351
 
 `cpp_source(built, plan; want, name, runtime)` and `cpp_header(built, plan)`
