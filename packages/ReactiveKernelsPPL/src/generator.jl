@@ -2033,6 +2033,12 @@ end
 # Keep the authored broadcast axes of each affine block. Beside a factor,
 # declared parameters are read directly. A legacy PopulationPrior owns a
 # packed block, so each of its terms reads the next coordinates of that block.
+# A declared scalar parameter (an intercept or a column's slope) is read by
+# its own name everywhere: it is the coordinate the packed block would hold
+# (`_affine_coefficient_statements`), and its declared local keeps its number
+# type, which a read of the block's `AbstractVector{Float64}` loses. Bound
+# statistics read such a location as linear in that number
+# (`_ls_affine_of`); `Intercept .+ X * b` kept its rows before.
 function _affine_block_terms!(pre, plan, pred, shape)
     has_factors = _has_factor_terms(pred)
     coef = has_factors ? block_name(pred.name) : _affine_block_name(pred)
@@ -2040,8 +2046,12 @@ function _affine_block_terms!(pre, plan, pred, shape)
     offset = 0
     for (i, (t, b)) in enumerate(zip(pred.terms, shape.blocks))
         t.kind in (InterceptTerm, ContinuousTerm, FactorTerm, MatrixTerm) || continue
-        declared = has_factors && _parameter_term(t)
+        declared = _parameter_term(t) &&
+            (has_factors || t.kind in (InterceptTerm, ContinuousTerm))
         value = if declared
+            # Without a factor the block packs every term, so the legacy
+            # terms after this one still read past its coordinates.
+            has_factors || (offset = _read_add(offset, b.width))
             t.options.parameter
         elseif t.kind === FactorTerm && b.width == 0
             # A zero-width legacy block has no packed layout entry.
