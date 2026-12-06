@@ -47,7 +47,7 @@ clang-21 derivative.ll enzyme_const.c -o derivative
 ./derivative
 ```
 
-Native Enzyme `5cc55d77` repairs both gaps, in `DifferentialUseAnalysis.cpp`
+Native Enzyme `cb5597b1` repairs both gaps, in `DifferentialUseAnalysis.cpp`
 and in the generated reverse rules. On 2026-12-06 the same commands with an
 LLVM 21 plugin built from `a17a6bea`, whose code is identical to `5cc55d77`
 (SHA256 `b6f9acf9423f934264cea769707008d7447595d2ef0701f5f3c747cd3c0d5a3b`),

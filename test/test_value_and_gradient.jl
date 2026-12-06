@@ -66,7 +66,7 @@ end
 # A sub-kernel that writes arrays it allocates: the broadcast and `zeros` are
 # arrays the sub-kernel owns, and a loop writes one from the other. Compiled
 # at -O2 with the allocation's call out of line, clang freezes such an array's
-# {data, length} pair, which static Enzyme before libEnzyme 5cc55d77 cannot
+# {data, length} pair, which static Enzyme before libEnzyme cb5597b1 cannot
 # differentiate through.
 # lp = -2 Σ w q², so its gradient is -4 w q and a step multiplies q by 1 - 4 eps w.
 @kernel vg_owned(q::Vector{Float64}, w::Vector{Float64}) = begin
@@ -293,7 +293,7 @@ end
         # In a large sub-kernel, one with dozens of allocations, the call stays
         # out of line at clang's default inline threshold (225), which inlines
         # it into this small one; -mllvm -inline-threshold=150 keeps it out of
-        # line here too. libEnzyme before 5cc55d77 aborts on that freeze
+        # line here too. libEnzyme before cb5597b1 aborts on that freeze
         # (`cannot find deal with ptr that isnt arg`); the backend-only
         # reproducer is benchmark/repro_enzyme_frozen_owned_pair.ll.
         mktempdir() do dir

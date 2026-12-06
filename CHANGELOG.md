@@ -36,7 +36,7 @@ sub-kernel as a static function with a static Enzyme entry (the active port
 caller's, and helper names start with the entry's name. `js_source`,
 `runtime = :exceptions` and a source with its own `gradient` entry raise an
 error. A kernel that allocates an array and then writes into it in a loop,
-compiled at `-O2`, needs libEnzyme `5cc55d77` or later, for the
+compiled at `-O2`, needs libEnzyme `cb5597b1` or later, for the
 construct's sub-kernel as for a `gradient` entry; earlier builds can abort on the
 array's frozen `{data, length}` pair (C++ gradient entries guide).
 

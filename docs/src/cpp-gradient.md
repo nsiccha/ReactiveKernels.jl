@@ -40,7 +40,7 @@ writes needs no plugin. Static libEnzyme `d446e665` or later is required, as
 for the derivative-rule adapters.
 
 A kernel that allocates an array and then writes into it in a loop, such as
-`out = zeros(length(c))` filled from another array, needs libEnzyme `5cc55d77`
+`out = zeros(length(c))` filled from another array, needs libEnzyme `cb5597b1`
 or later when it is compiled at `-O2`. When clang keeps the allocation's call
 out of line, as it does in a large kernel, and vectorizes the loop, it freezes
 the array's `{data, length}` pair. Earlier builds then abort in
