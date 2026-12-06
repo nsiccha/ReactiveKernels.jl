@@ -16,6 +16,25 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.551
+
+`cpp_r_bindings`, `cpp_r_registration` and `cpp_wasm_bindings` bind
+record-ABI entries (tuple, named tuple or matrix inputs or results, or several
+WANTs), which they refused with `ArgumentError`. In R a tuple or named tuple
+is a list, named by field (`item_k` for a tuple) or in order, and a matrix an
+R matrix; in JavaScript a tuple or named tuple is an object keyed by field or
+an array in order, and a matrix `{ data, rows, cols }`. A binding returns the
+WANT, or a list or object named by WANT for several WANTs, and accepts its
+results back as inputs. The wasm shim checks the record layouts the
+JavaScript addresses with static assertions.
+
+Each bound function now remembers the sizes of its vector and matrix results
+from its last successful call and allocates them, so a repeated call evaluates
+the entry once. The first call, and one whose result outgrows them, query the
+sizes first, as every call of a vector result did before. A vector result
+whose length changed between the query and the call is no longer an error
+when it fits.
+
 ## 0.1.550
 
 A declared value that a plate's cells read entry by entry

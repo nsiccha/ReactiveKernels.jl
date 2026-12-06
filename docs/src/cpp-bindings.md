@@ -39,9 +39,9 @@ print(cpp_header(entry))
 `cpp_r_bindings` and `cpp_wasm_bindings` also accept a kernel with
 `cpp_source`'s arguments in place of the entries, as `cpp_header` does.
 
-Bindings cover the scalar and vector ABI. An entry that uses
-[aggregate records](cpp-aggregate.md) (tuple or matrix inputs, or several
-WANTs) raises `ArgumentError`.
+Entries that use [aggregate records](cpp-aggregate.md) (tuple, named tuple
+or matrix inputs or results, or several WANTs) are bound as well, from
+ReactiveKernels 0.1.551; see [Records](#Records) below.
 
 ## R
 
@@ -125,6 +125,37 @@ what it allocated. A vector result is a typed array (`Float64Array`,
 `Float32Array`, `BigInt64Array`, `BigUint64Array`, `Int32Array`, `Uint32Array`) or an array of booleans. A
 nonzero status throws `RKEntryError`, whose `entry` and `status` name the
 call. The module also exports `entries`, the ports and types it binds.
+
+## Records
+
+A record entry takes the same inputs, keyed by HAVE port. Within a port, a
+tuple, named tuple or matrix is written as follows; the scalars and vectors
+inside it follow the tables above.
+
+| Julia type | R | JavaScript |
+| --- | --- | --- |
+| tuple | list named `item_1`, `item_2`, ..., or unnamed in order | object keyed `item_1`, `item_2`, ..., or array in order |
+| named tuple | list named by field, or unnamed in order | object keyed by field, or array in order |
+| `Matrix` | R matrix | `{ data, rows, cols }`, `data` an array or typed array in column-major order |
+
+Named lists and objects may hold other elements, which are ignored. The
+binding returns the WANT, or with several WANTs a list (R) or object
+(JavaScript) named by WANT. A named tuple becomes a named list or an object,
+a tuple an unnamed list or an array, and a matrix an R matrix or
+`{ data, rows, cols }` whose `data` is a typed array, or an array of booleans
+for `Bool`. A result can be passed back as an input. Record entries have no
+gradient entry.
+
+## Result sizes
+
+An entry writes a vector or matrix result into a buffer its caller allocates,
+so the binding must size it before the call. Each bound function remembers
+the sizes its last successful call returned and allocates them (at least one
+element), so a call whose results are no larger evaluates the entry once. The
+first call, and a call whose result outgrows the remembered size, which the
+entry refuses with status 6 and no result, query the sizes first: the entry is
+evaluated once more. In R, a `Float64` result is written directly into the
+vector the binding returns while its size is unchanged.
 
 ## Vendoring into a package
 

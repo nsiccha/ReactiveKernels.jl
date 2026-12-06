@@ -1,7 +1,14 @@
 # R `.Call` and WebAssembly/JavaScript bindings of portable C++ entries,
 # written from the ABI layout each entry's translation recorded (`CppEntry`).
-# They bind the scalar/vector ABI: one numerical scalar or vector result, or a
-# gradient entry's value and derivatives. Record entries are refused.
+# They bind the scalar/vector ABI (one numerical scalar or vector result, or a
+# gradient entry's value and derivatives) and the record ABI (tuple, named
+# tuple or matrix inputs and results, several WANTs).
+#
+# An array result is written into a buffer the binding allocates, so its size
+# must be known before the call. Each bound function remembers the sizes of its
+# last successful call and allocates them; only its first call, or a call whose
+# results have grown (status 6, nothing published), asks the entry for the
+# sizes first, which evaluates it once more.
 
 const _CPP_STATUS_MEANINGS = ("success", "input shape", "length", "bounds", "domain",
     "allocation", "output capacity", "inexact conversion", "integer overflow",
@@ -19,9 +26,24 @@ function _cpp_binding_entries(entries)
         isempty(e.gradient) || push!(symbols, string(e.name, "_gradient"))
     end
     allunique(symbols) || throw(ArgumentError("entry names and generated gradient names must be distinct"))
-    for e in list
-        e.record === nothing || throw(ArgumentError("entry `$(e.name)` uses the record ABI " *
-            "(tuple or matrix inputs, or several WANTs), which has no generated bindings yet"))
+    list
+end
+
+# Record-ABI layouts. A record (the inputs, the outputs, a tuple or a named
+# tuple) is keyed by its Julia field names: HAVE and WANT ports at the top
+# level, a named tuple's names, and `item_1`, `item_2`, ... for a tuple, as the
+# C header names them.
+_cpp_record_keys(layout::_CppABI) = layout.T <: NamedTuple ? String.(collect(fieldnames(layout.T))) :
+    ["item_$i" for i in eachindex(layout.fields)]
+_cpp_record_array(layout::_CppABI) = layout.T <: AbstractArray
+_cpp_record_member(path, field) = isempty(path) ? field : "$path.$field"
+# Every array of a layout, depth first, with its C member path: the arrays
+# whose buffers a call sizes.
+function _cpp_record_arrays!(list, layout::_CppABI, path = "")
+    if _cpp_record_array(layout)
+        push!(list, (layout, path))
+    elseif !_cpp_abi_scalar(layout.T)
+        foreach(((n, f),) -> _cpp_record_arrays!(list, f, _cpp_record_member(path, n)), layout.fields)
     end
     list
 end
@@ -53,6 +75,7 @@ const _CPP_R_RUNTIME = raw"""
 #include <stdint.h>
 #include <stdbool.h>
 #include <stddef.h>
+#include <limits.h>
 #include <math.h>
 #include <string.h>
 
@@ -74,6 +97,47 @@ static SEXP rk_r_input(SEXP inputs, R_xlen_t position, R_xlen_t count,
             return VECTOR_ELT(inputs, j);
     Rf_error("%s: missing input '%s'", entry, name);
     return R_NilValue;
+}
+/* A nested input record (a tuple or named tuple) is a list. */
+static SEXP rk_r_list(SEXP x, const char *path, const char *entry) {
+    if (TYPEOF(x) != VECSXP) Rf_error("%s: input '%s' must be a list", entry, path);
+    return x;
+}
+/* A field of a nested input record: by name in a named list (the first
+   match), or by position in an unnamed list holding exactly its fields. */
+static SEXP rk_r_member(SEXP list, R_xlen_t position, R_xlen_t count, const char *name,
+                        const char *path, const char *entry) {
+    SEXP names = Rf_getAttrib(list, R_NamesSymbol);
+    if (TYPEOF(names) != STRSXP) {
+        if (XLENGTH(list) != count)
+            Rf_error("%s: an unnamed list for input '%s' holds its %lld fields in order, not %lld",
+                     entry, path, (long long)count, (long long)XLENGTH(list));
+        return VECTOR_ELT(list, position);
+    }
+    for (R_xlen_t j = 0; j < XLENGTH(list); ++j)
+        if (STRING_ELT(names, j) != NA_STRING && strcmp(CHAR(STRING_ELT(names, j)), name) == 0)
+            return VECTOR_ELT(list, j);
+    Rf_error("%s: missing input '%s.%s'", entry, path, name);
+    return R_NilValue;
+}
+/* The dimensions of a matrix input: an R matrix (two dimensions). */
+static void rk_r_matrix(SEXP x, const char *name, const char *entry, int64_t *rows, int64_t *cols) {
+    SEXP dim = Rf_getAttrib(x, R_DimSymbol);
+    if (TYPEOF(dim) != INTSXP || XLENGTH(dim) != 2)
+        Rf_error("%s: input '%s' must be a matrix", entry, name);
+    *rows = INTEGER(dim)[0];
+    *cols = INTEGER(dim)[1];
+}
+/* Give an R result vector the dimensions of a matrix result. */
+static void rk_r_set_dim(SEXP x, int64_t rows, int64_t cols, const char *entry) {
+    if (rows > INT_MAX || cols > INT_MAX)
+        Rf_error("%s: the result dimensions %lld x %lld exceed R's matrix limits", entry,
+                 (long long)rows, (long long)cols);
+    SEXP dim = PROTECT(Rf_allocVector(INTSXP, 2));
+    INTEGER(dim)[0] = (int)rows;
+    INTEGER(dim)[1] = (int)cols;
+    Rf_setAttrib(x, R_DimSymbol, dim);
+    UNPROTECT(1);
 }
 static void rk_r_numeric(SEXP x, const char *name, const char *entry) {
     if (TYPEOF(x) != REALSXP && TYPEOF(x) != INTSXP)
@@ -334,19 +398,42 @@ function _cpp_r_entry_bindings(e::CppEntry)
     if T <: AbstractVector
         element = eltype(T)
         ct = _cpp_type(element)
-        push!(lines, "    int64_t n = 0, filled = 0;",
-            "    rk_r_status($(call(name, ["NULL", "0", "&n"])), $entry);",
-            "    R_xlen_t length = rk_r_result_length(n, sizeof($ct), $entry);")
-        if element === Float64
-            push!(lines, "    SEXP result = PROTECT(Rf_allocVector(REALSXP, length)); ++protections;",
-                "    if (length) rk_r_status($(call(name, ["REAL(result)", "n", "&filled"])), $entry);")
+        # The result is sized by the length of the last successful call (-1
+        # before the first): one evaluation while it fits. Otherwise, the
+        # entry's length query, then the call.
+        capacity = "rk_r_$(name)_capacity"
+        pushfirst!(lines, "static int64_t $capacity = -1;")
+        double = element === Float64
+        push!(lines, "    int64_t n = 0, filled = 0;", "    int status = 6;",
+            double ? "    SEXP result = R_NilValue;" : "    $ct *buffer = NULL;",
+            "    if ($capacity >= 0) {",
+            "        int64_t c = $capacity > 0 ? $capacity : 1;",
+            "        R_xlen_t length = rk_r_result_length(c, sizeof($ct), $entry);")
+        if double
+            push!(lines, "        result = PROTECT(Rf_allocVector(REALSXP, length)); ++protections;",
+                "        status = $(call(name, ["REAL(result)", "c", "&filled"]));")
         else
-            push!(lines, "    $ct *buffer = ($ct *)rk_r_buffer(n, sizeof($ct));",
-                "    if (length) rk_r_status($(call(name, ["buffer", "n", "&filled"])), $entry);")
-            _cpp_r_fill!(lines, "result", element, "buffer", "length", entry)
+            push!(lines, "        (void)length;", "        buffer = ($ct *)rk_r_buffer(c, sizeof($ct));",
+                "        status = $(call(name, ["buffer", "c", "&filled"]));")
         end
-        push!(lines, "    if (length && filled != n)",
-            "        Rf_error(\"%s: the result length changed between the length query and the call\", $entry);")
+        push!(lines, "        if (status != 6) rk_r_status(status, $entry);", "        n = filled;", "    }",
+            "    if (status == 6) {",
+            "        rk_r_status($(call(name, ["NULL", "0", "&n"])), $entry);",
+            "        R_xlen_t length = rk_r_result_length(n, sizeof($ct), $entry);")
+        if double
+            push!(lines, "        result = PROTECT(Rf_allocVector(REALSXP, length)); ++protections;",
+                "        if (length) { rk_r_status($(call(name, ["REAL(result)", "n", "&filled"])), $entry); n = filled; }")
+        else
+            push!(lines, "        buffer = ($ct *)rk_r_buffer(n, sizeof($ct));",
+                "        if (length) { rk_r_status($(call(name, ["buffer", "n", "&filled"])), $entry); n = filled; }")
+        end
+        push!(lines, "    }", "    $capacity = n;")
+        if double
+            push!(lines, "    if (XLENGTH(result) != (R_xlen_t)n) {",
+                "        result = PROTECT(Rf_xlengthgets(result, (R_xlen_t)n)); ++protections;", "    }")
+        else
+            _cpp_r_fill!(lines, "result", element, "buffer", "(R_xlen_t)n", entry)
+        end
     else
         ct = _cpp_type(T)
         push!(lines, "    $ct value = 0;",
@@ -355,6 +442,154 @@ function _cpp_r_entry_bindings(e::CppEntry)
     end
     push!(lines, "    UNPROTECT(protections);", "    return result;", "}")
     isempty(e.gradient) || append!(lines, _cpp_r_gradient_binding(e, args))
+    lines
+end
+
+# Read the R value `x` into `dest`, a field of the input record: a scalar or
+# vector as the scalar/vector ABI reads it, a matrix from an R matrix, and a
+# tuple or named tuple from a list.
+function _cpp_r_record_read!(lines, layout::_CppABI, dest, x, port, entry, indent)
+    T, p = layout.T, _cpp_c_literal(port)
+    if _cpp_abi_scalar(T)
+        reader = T === Float32 ? "(float)rk_r_double" : "rk_r_$(_CPP_R_KIND[T])"
+        push!(lines, indent * "$dest = $reader($x, $p, $entry);")
+    elseif T <: Vector
+        push!(lines, indent * "$dest.data = rk_r_$(_CPP_R_KIND[eltype(T)])_vector($x, $p, $entry, &$dest.length, protections);")
+    elseif T <: Matrix
+        push!(lines, indent * "{", indent * "    SEXP rk_m = $x;", indent * "    int64_t rk_n = 0;",
+            indent * "    rk_r_matrix(rk_m, $p, $entry, &$dest.rows, &$dest.cols);",
+            indent * "    $dest.data = rk_r_$(_CPP_R_KIND[eltype(T)])_vector(rk_m, $p, $entry, &rk_n, protections);",
+            indent * "}")
+    else
+        list = "rk_l$(length(indent))"
+        push!(lines, indent * "{", indent * "    SEXP $list = rk_r_list($x, $p, $entry);")
+        isempty(layout.fields) && push!(lines, indent * "    (void)$list;")
+        count = length(layout.fields)
+        for (k, ((field, child), key)) in enumerate(zip(layout.fields, _cpp_record_keys(layout)))
+            member = "rk_r_member($list, $(k - 1), $count, $(_cpp_c_literal(key)), $p, $entry)"
+            _cpp_r_record_read!(lines, child, "$dest.$field", member, "$port.$key", entry, indent * "    ")
+        end
+        push!(lines, indent * "}")
+    end
+end
+
+# Build the R value of `source`, a field of the output record, and return the
+# C variable holding it (protected). The `j`-th array leaf is in `rk_keep[j]`
+# (a `Float64` R vector of its capacity) or in its record buffer.
+function _cpp_r_record_value!(lines, layout::_CppABI, source, leaf::Ref{Int}, entry)
+    T = layout.T
+    # Named after the lines so far: unique, as each value adds lines.
+    v = "rk_v$(length(lines))"
+    if _cpp_abi_scalar(T)
+        push!(lines, "    SEXP $v = PROTECT($(_cpp_r_scalar(T, source, entry))); ++protections;")
+    elseif _cpp_record_array(layout)
+        j = leaf[]
+        leaf[] += 1
+        n = T <: Matrix ? "(R_xlen_t)($source.rows * $source.cols)" : "(R_xlen_t)$source.length"
+        if eltype(T) === Float64
+            # Written in place: kept unless the result is shorter than its buffer.
+            push!(lines, "    SEXP $v = rk_keep[$j];",
+                "    if (XLENGTH($v) != $n) { $v = PROTECT(Rf_xlengthgets($v, $n)); ++protections; }")
+        else
+            _cpp_r_fill!(lines, v, eltype(T), "$source.data", n, entry)
+        end
+        T <: Matrix && push!(lines, "    rk_r_set_dim($v, $source.rows, $source.cols, $entry);")
+    else
+        values = [_cpp_r_record_value!(lines, f, "$source.$field", leaf, entry) for (field, f) in layout.fields]
+        v = "rk_v$(length(lines))"  # after its fields' names
+        _cpp_r_list!(lines, v, T <: NamedTuple ? _cpp_record_keys(layout) : nothing, values)
+    end
+    v
+end
+
+# A list `v` of the protected values `values`, named by `labels` (unnamed for
+# `nothing`, as a tuple).
+function _cpp_r_list!(lines, v, labels, values)
+    n = length(values)
+    if labels === nothing
+        push!(lines, "    SEXP $v = PROTECT(Rf_allocVector(VECSXP, $n)); ++protections;")
+    else
+        push!(lines, "    static const char *const $(v)_labels[] = {" *
+            (isempty(labels) ? "\"\"" : join(_cpp_c_literal.(labels), ", ")) * "};",
+            "    SEXP $v = rk_r_named_list($n, $(v)_labels, &protections);")
+    end
+    for (k, x) in enumerate(values)
+        push!(lines, "    SET_VECTOR_ELT($v, $(k - 1), $x);")
+    end
+end
+
+# The R binding of a record-ABI entry: `rk_r_name(inputs)` fills the input
+# record from the list `inputs`, sizes each array result by the last call, and
+# returns the WANT (a list for a tuple or named tuple, an R matrix for a
+# matrix), or a list named by WANT for several WANTs.
+function _cpp_r_record_bindings(e::CppEntry)
+    name = string(e.name)
+    entry = _cpp_c_literal(name)
+    (; inputs, outputs, have, want) = e.record
+    lines = String[]
+    # The inputs.
+    push!(lines, "static void rk_r_$(name)_read(SEXP inputs, $(inputs.cname) *a, int *protections) {")
+    isempty(inputs.fields) && push!(lines, "    (void)inputs; (void)a; (void)protections;")
+    count = length(inputs.fields)
+    for (k, ((field, layout), port)) in enumerate(zip(inputs.fields, have))
+        x = "rk_r_input(inputs, $(k - 1), $count, $(_cpp_c_literal(port)), $entry)"
+        _cpp_r_record_read!(lines, layout, "a->$field", x, string(port), entry, "    ")
+    end
+    push!(lines, "}")
+    # The buffers of the array results: a `Float64` result is written into the
+    # R vector it is returned in; other element types are converted after the call.
+    arrays = _cpp_record_arrays!(Any[], outputs)
+    k = length(arrays)
+    out = "$(outputs.cname)"
+    push!(lines, "static int64_t rk_r_$(name)_sizes[$(max(k, 1))];", "static int rk_r_$(name)_sized = $(k == 0 ? 1 : 0);",
+        "static void rk_r_$(name)_buffers($out *o, const int64_t *sizes, SEXP *keep, int *protections) {",
+        "    memset(o, 0, sizeof *o);")
+    k == 0 && push!(lines, "    (void)sizes; (void)keep; (void)protections;")
+    for (j, (layout, path)) in enumerate(arrays)
+        ct = _cpp_type(eltype(layout.T))
+        push!(lines, "    {", "        int64_t c = sizes[$(j - 1)] > 0 ? sizes[$(j - 1)] : 1;",
+            "        R_xlen_t length = rk_r_result_length(c, sizeof($ct), $entry);")
+        if eltype(layout.T) === Float64
+            push!(lines, "        keep[$(j - 1)] = PROTECT(Rf_allocVector(REALSXP, length)); ++*protections;",
+                "        o->$path.data = REAL(keep[$(j - 1)]);")
+        else
+            push!(lines, "        keep[$(j - 1)] = R_NilValue;", "        o->$path.data = ($ct *)rk_r_buffer(length, sizeof($ct));")
+        end
+        push!(lines, "        o->$path.capacity = c;", "    }")
+    end
+    push!(lines, "}", "static void rk_r_$(name)_measure(const $out *o, int64_t *sizes) {")
+    k == 0 && push!(lines, "    (void)o; (void)sizes;")
+    for (j, (layout, path)) in enumerate(arrays)
+        push!(lines, "    sizes[$(j - 1)] = " * (layout.T <: Matrix ? "o->$path.rows * o->$path.cols;" : "o->$path.length;"))
+    end
+    push!(lines, "}")
+    # The call: one evaluation while the remembered sizes fit; otherwise the
+    # entry's size query (null buffers, zero capacity), then the call.
+    push!(lines, "SEXP rk_r_$name(SEXP inputs) {", "    int protections = 0;",
+        "    $(inputs.cname) rk_r_record_in;", "    memset(&rk_r_record_in, 0, sizeof rk_r_record_in);",
+        "    rk_r_$(name)_read(inputs, &rk_r_record_in, &protections);",
+        "    $out rk_r_record_out;", "    SEXP rk_keep[$(max(k, 1))];", "    int status = 6;",
+        "    if (rk_r_$(name)_sized) {",
+        "        rk_r_$(name)_buffers(&rk_r_record_out, rk_r_$(name)_sizes, rk_keep, &protections);",
+        "        status = $name(&rk_r_record_in, &rk_r_record_out);", "    }",
+        "    if (status == 6) {", "        int64_t sizes[$(max(k, 1))];",
+        "        memset(&rk_r_record_out, 0, sizeof rk_r_record_out);",
+        "        rk_r_status($name(&rk_r_record_in, &rk_r_record_out), $entry);",
+        "        rk_r_$(name)_measure(&rk_r_record_out, sizes);",
+        "        rk_r_$(name)_buffers(&rk_r_record_out, sizes, rk_keep, &protections);",
+        "        status = $name(&rk_r_record_in, &rk_r_record_out);", "    }",
+        "    rk_r_status(status, $entry);",
+        "    rk_r_$(name)_measure(&rk_r_record_out, rk_r_$(name)_sizes);", "    rk_r_$(name)_sized = 1;")
+    k == 0 && push!(lines, "    (void)rk_keep;")
+    # The result.
+    leaf = Ref(0)
+    values = [_cpp_r_record_value!(lines, f, "rk_r_record_out.$field", leaf, entry) for (field, f) in outputs.fields]
+    if length(values) == 1
+        push!(lines, "    SEXP result = $(only(values));")
+    else
+        _cpp_r_list!(lines, "result", string.(want), values)
+    end
+    push!(lines, "    UNPROTECT(protections);", "    return result;", "}")
     lines
 end
 
@@ -428,18 +663,30 @@ Scalar inputs have length one; vector inputs are R vectors of any length.
 
 The value binding returns the WANT: an R double for `Float64`, `Float32`,
 `Int64`, `UInt64` and `UInt32` (refusing integers not exactly representable
-as doubles), an R integer for `Int32`, and a logical for `Bool`, as a scalar or a vector. A vector result is sized by the
-entry's length query before the call. The gradient binding returns
+as doubles), an R integer for `Int32`, and a logical for `Bool`, as a scalar or a vector. The gradient binding returns
 `list(value = ..., gradient = list(<port> = ...))`, one derivative per active
 port. A nonzero status raises an R error naming the entry, its status and
 the status's meaning.
+
+A record-ABI entry (tuple, named tuple or matrix inputs or results, or
+several WANTs) takes the same list. Within it a tuple or named tuple is a
+list, named by field (`item_1`, `item_2`, ... for a tuple; other elements are
+ignored) or unnamed in field order, and a matrix is an R matrix. Its binding
+returns the WANT, or a list named by WANT for several WANTs; a named tuple is
+a named list, a tuple an unnamed list and a matrix an R matrix.
+
+A vector or matrix result is written into a buffer of the size the same
+binding's last successful call returned, so a repeated call evaluates the
+entry once. The first call, and a call whose result outgrows that size,
+query the entry for the sizes first (an evaluation of its own). A `Float64`
+result is written directly into the R vector the binding returns while its
+size is unchanged.
 
 The source embeds each entry's C header, so it compiles alone as C against
 R's headers and links with the entry's exported C (`kernel.c` of
 `benchmark/cpp_export/export.py`). Several binding sources can share a
 package: their runtime is static, and the header guards are shared with
-`kernel.h`. Record-ABI entries (tuple or matrix inputs, several WANTs) are
-refused with an `ArgumentError`.
+`kernel.h`.
 """
 function cpp_r_bindings(entries)
     list = _cpp_binding_entries(entries)
@@ -447,7 +694,8 @@ function cpp_r_bindings(entries)
         "entr" * (length(list) == 1 ? "y " : "ies ") * join(string.(getfield.(list, :name)), ", ") * ". */\n",
         _cpp_r_runtime()]
     for e in list
-        push!(parts, cpp_header(e), join(_cpp_r_entry_bindings(e), "\n") * "\n")
+        bindings = e.record === nothing ? _cpp_r_entry_bindings(e) : _cpp_r_record_bindings(e)
+        push!(parts, cpp_header(e), join(bindings, "\n") * "\n")
     end
     join(parts)
 end
@@ -527,9 +775,28 @@ function _cpp_wasm_shim(list)
         __attribute__((weak, export_name("rk_wasm_free"))) void rk_wasm_free(void *p) { free(p); }
         #endif
         """]
+    any(e -> e.record !== nothing, list) && push!(parts, "#include <stddef.h>\n",
+        "_Static_assert(sizeof(void *) == 4, \"the record bindings address wasm32 memory\");\n")
     for e in list
         push!(parts, cpp_header(e))
         name = string(e.name)
+        if e.record !== nothing
+            (; inputs, outputs) = e.record
+            # The JavaScript table addresses the records' fields by these offsets.
+            checks = String[]
+            for (layout, output) in ((inputs, false), (outputs, true))
+                fields = Pair{String,Int}[]
+                _, size = _cpp_wasm_node!(fields, layout, output, 0, "", nothing)
+                push!(checks, "_Static_assert(sizeof($(layout.cname)) == $size, \"wasm32 layout of $(layout.cname)\");")
+                for (member, at) in fields
+                    push!(checks, "_Static_assert(offsetof($(layout.cname), $member) == $at, \"wasm32 layout of $(layout.cname)\");")
+                end
+            end
+            push!(parts, join(checks, "\n") * "\n",
+                "__attribute__((export_name(\"$name\"))) int rk_wasm_$name(const $(inputs.cname) *inputs, " *
+                "$(outputs.cname) *outputs) {\n  return $name(inputs, outputs);\n}\n")
+            continue
+        end
         primal = _cpp_entry_prototype("rk_wasm_$name", e.inputs, e.result, e.result_names)
         args = [_cpp_entry_arg_names(e.inputs); _cpp_entry_result_arg_names(e)]
         push!(parts, "__attribute__((export_name(\"$name\"))) $primal {\n  return $name(" * join(args, ", ") * ");\n}\n")
@@ -546,8 +813,62 @@ end
 
 _cpp_js_string(x) = repr(string(x))  # a JSON-compatible double-quoted string
 
+# The wasm32 size and alignment of a layout: pointers take 4 bytes, `int64_t`,
+# `uint64_t` and `double` 8 aligned to 8, as clang's wasm32 C ABI lays them out.
+function _cpp_wasm_extent(layout::_CppABI, output::Bool)
+    T = layout.T
+    _cpp_abi_scalar(T) && return (sizeof(T), sizeof(T))
+    # data (padded to 8), capacity for an output, then length or rows and cols
+    _cpp_record_array(layout) && return (8 * (1 + output + (T <: Matrix ? 2 : 1)), 8)
+    isempty(layout.fields) && return (1, 1)  # uint8_t reserved
+    at, align = 0, 1
+    for (_, f) in layout.fields
+        size, a = _cpp_wasm_extent(f, output)
+        at = cld(at, a) * a + size
+        align = max(align, a)
+    end
+    (cld(at, align) * align, align)
+end
+
+# The JavaScript description of a layout at byte offset `at` in its record:
+# `{ kind, at }` for a scalar, `{ kind, at, dims }` for a vector (1) or matrix
+# (2), and `{ tuple, fields: [[key, ...], ...] }` for a record, keyed by
+# `keys` (the field keys when `nothing`). Pushes each leaf's C member and
+# offset to `members`; returns the description's text and the layout's size.
+function _cpp_wasm_node!(members, layout::_CppABI, output, at, path, keys)
+    T = layout.T
+    size, _ = _cpp_wasm_extent(layout, output)
+    if _cpp_abi_scalar(T)
+        push!(members, path => at)
+        return "{ kind: $(repr(_CPP_JS_KIND[T])), at: $at }", size
+    elseif _cpp_record_array(layout)
+        names = ["data"; output ? ["capacity"] : String[]; T <: Matrix ? ["rows", "cols"] : ["length"]]
+        append!(members, ["$path.$n" => at + (j == 1 ? 0 : 8 * (j - 1)) for (j, n) in enumerate(names)])
+        return "{ kind: $(repr(_CPP_JS_KIND[eltype(T)])), at: $at, dims: $(T <: Matrix ? 2 : 1) }", size
+    end
+    fields = String[]
+    offset = at
+    for ((field, f), key) in zip(layout.fields, something(keys, _cpp_record_keys(layout)))
+        fsize, falign = _cpp_wasm_extent(f, output)
+        offset = at + cld(offset - at, falign) * falign
+        text, _ = _cpp_wasm_node!(members, f, output, offset, _cpp_record_member(path, field), nothing)
+        push!(fields, "[" * _cpp_js_string(key) * ", " * text * "]")
+        offset += fsize
+    end
+    "{ tuple: $(keys === nothing && T <: Tuple), fields: [" * join(fields, ", ") * "] }", size
+end
+
+function _cpp_js_record(e::CppEntry)
+    (; inputs, outputs, have, want) = e.record
+    input, isize = _cpp_wasm_node!(Pair{String,Int}[], inputs, false, 0, "", string.(have))
+    output, osize = _cpp_wasm_node!(Pair{String,Int}[], outputs, true, 0, "", string.(want))
+    "  [" * _cpp_js_string(e.name) * "]: { record: { inputs: " * input * ", outputs: " * output *
+        ", sizes: [$isize, $osize] }, gradient: [] },"
+end
+
 function _cpp_js_table(list)
     entries = map(list) do e
+        e.record === nothing || return _cpp_js_record(e)
         inputs = join(("[" * _cpp_js_string(i.port) * ", " * repr(_CPP_JS_KIND[_cpp_entry_element(i.T)]) *
             ", " * string(i.T <: Vector) * "]" for i in e.inputs), ", ")
         "  [" * _cpp_js_string(e.name) * "]: { inputs: [" * inputs * "], result: " *
@@ -624,9 +945,9 @@ function result(kind, values) {
   return kind === 'bool' ? Array.from(values, (x) => x !== 0) : values.slice();
 }
 
-function call(ex, name, entry, inputs, gradient) {
-  const owned = [];
-  const alloc = (bytes) => {
+// Allocations of one call, freed when it returns.
+function allocator(ex, name, owned) {
+  return (bytes) => {
     if (!Number.isSafeInteger(bytes) || bytes < 0 || bytes > 0xffffffff)
       throw new RangeError(`${name}: buffer size ${bytes} does not fit wasm32`);
     const ptr = ex.rk_wasm_alloc(bytes) >>> 0;
@@ -634,9 +955,173 @@ function call(ex, name, entry, inputs, gradient) {
     owned.push(ptr);
     return ptr;
   };
-  const check = (f, status) => {
-    if (status !== 0) throw new RKEntryError(f, status);
-  };
+}
+
+function check(f, status) {
+  if (status !== 0) throw new RKEntryError(f, status);
+}
+
+// The length of a vector input.
+function extent(value, port, entry) {
+  if (value === null || typeof value !== 'object' || typeof value.length !== 'number')
+    throw new TypeError(`${entry}: input '${port}' must be an array or typed array`);
+  const n = value.length;
+  if (!Number.isSafeInteger(n) || n < 0)
+    throw new RangeError(`${entry}: invalid length for input '${port}'`);
+  return n;
+}
+
+// Copy `n` elements of a vector input into a fresh buffer (none if empty).
+function store(ex, alloc, kind, value, n, port, entry) {
+  if (!n) return 0;
+  const ptr = alloc(n * SIZE[kind]);
+  const target = view(ex, kind, ptr, n);
+  for (let j = 0; j < n; j++) target[j] = element(kind, value[j], port, entry);
+  return ptr;
+}
+
+// A field of a nested input record: an array in field order, or an object
+// keyed by field (`item_1`, `item_2`, ... for a tuple).
+function member(value, key, position, count, path, entry) {
+  if (Array.isArray(value) || (ArrayBuffer.isView(value) && !(value instanceof DataView))) {
+    if (value.length !== count)
+      throw new TypeError(`${entry}: an array for input '${path}' holds its ${count} fields in order, not ${value.length}`);
+    return value[position];
+  }
+  if (value === null || typeof value !== 'object')
+    throw new TypeError(`${entry}: input '${path}' must be an object or an array`);
+  if (!Object.hasOwn(value, key)) throw new TypeError(`${entry}: missing input '${path}.${key}'`);
+  return value[key];
+}
+
+const ACCESS = {
+  f64: ['getFloat64', 'setFloat64'], f32: ['getFloat32', 'setFloat32'], i64: ['getBigInt64', 'setBigInt64'],
+  u64: ['getBigUint64', 'setBigUint64'], i32: ['getInt32', 'setInt32'], u32: ['getUint32', 'setUint32'],
+  bool: ['getUint8', 'setUint8'], ptr: ['getUint32', 'setUint32'],
+};
+
+// Convert an input of record layout `node`, copying its arrays into fresh
+// buffers; its scalar fields are queued in `writes` as [kind, offset, value].
+function gather(ex, alloc, node, value, path, entry, writes) {
+  if (node.fields) {
+    node.fields.forEach(([key, child], k) =>
+      gather(ex, alloc, child, member(value, key, k, node.fields.length, path, entry), `${path}.${key}`, entry, writes));
+    return;
+  }
+  if (!node.dims) {
+    writes.push([node.kind, node.at, element(node.kind, value, path, entry)]);
+    return;
+  }
+  if (node.dims === 1) {
+    const n = extent(value, path, entry);
+    writes.push(['ptr', node.at, store(ex, alloc, node.kind, value, n, path, entry)], ['i64', node.at + 8, BigInt(n)]);
+    return;
+  }
+  if (value === null || typeof value !== 'object')
+    throw new TypeError(`${entry}: input '${path}' must be a matrix { data, rows, cols }`);
+  const dims = ['rows', 'cols'].map((key) => {
+    if (!Object.hasOwn(value, key)) throw new TypeError(`${entry}: missing input '${path}.${key}'`);
+    const d = value[key];
+    if (!Number.isSafeInteger(d) || d < 0) throw new RangeError(`${entry}: invalid ${key} for input '${path}'`);
+    return d;
+  });
+  if (!Object.hasOwn(value, 'data')) throw new TypeError(`${entry}: missing input '${path}.data'`);
+  const n = extent(value.data, `${path}.data`, entry);
+  if (n !== dims[0] * dims[1])
+    throw new RangeError(`${entry}: input '${path}' holds ${n} elements, not ${dims[0]} x ${dims[1]}`);
+  writes.push(['ptr', node.at, store(ex, alloc, node.kind, value.data, n, path, entry)],
+    ['i64', node.at + 8, BigInt(dims[0])], ['i64', node.at + 16, BigInt(dims[1])]);
+}
+
+// The arrays of an output layout, depth first.
+function arrays(node, list = []) {
+  if (node.fields) for (const [, child] of node.fields) arrays(child, list);
+  else if (node.dims) list.push(node);
+  return list;
+}
+
+// The value of output layout `node` in the record at `base`: a named tuple is
+// an object, a tuple an array and a matrix `{ data, rows, cols }`; arrays are copied out.
+function emit(ex, memory, node, base) {
+  if (node.fields) {
+    if (node.tuple) return node.fields.map(([, child]) => emit(ex, memory, child, base));
+    const out = {};
+    for (const [key, child] of node.fields)
+      Object.defineProperty(out, key, { value: emit(ex, memory, child, base), enumerable: true, writable: true, configurable: true });
+    return out;
+  }
+  const at = base + node.at;
+  if (!node.dims) {
+    const x = memory[ACCESS[node.kind][0]](at, true);
+    return node.kind === 'bool' ? x !== 0 : x;
+  }
+  const ptr = memory.getUint32(at, true);
+  if (node.dims === 1) return result(node.kind, view(ex, node.kind, ptr, Number(memory.getBigInt64(at + 16, true))));
+  const rows = Number(memory.getBigInt64(at + 16, true)), cols = Number(memory.getBigInt64(at + 24, true));
+  return { data: result(node.kind, view(ex, node.kind, ptr, rows * cols)), rows, cols };
+}
+
+// A record-ABI call. Its array results are written into buffers of the sizes
+// the bound function's last successful call returned (`state.sizes`): one
+// evaluation while they fit. The first call, and one whose results outgrew
+// them (status 6), query the sizes first (null buffers of capacity zero).
+function record(ex, name, entry, inputs, state) {
+  const owned = [];
+  const alloc = allocator(ex, name, owned);
+  try {
+    const { inputs: shape, outputs, sizes: [inputSize, outputSize] } = entry.record;
+    const writes = [];
+    shape.fields.forEach(([port, node], k) =>
+      gather(ex, alloc, node, pick(inputs, port, k, shape.fields.length, name), port, name, writes));
+    const input = alloc(inputSize), output = alloc(outputSize);
+    // Allocation may grow the memory, which detaches earlier views of it.
+    new Uint8Array(ex.memory.buffer, input, inputSize).fill(0);
+    const memory = new DataView(ex.memory.buffer);
+    for (const [kind, at, x] of writes) memory[ACCESS[kind][1]](input + at, x, true);
+    const prepare = (sizes) => {
+      const buffers = sizes ? state.arrays.map((node, j) => alloc(Math.max(1, sizes[j]) * SIZE[node.kind])) : [];
+      new Uint8Array(ex.memory.buffer, output, outputSize).fill(0);
+      const m = new DataView(ex.memory.buffer);
+      buffers.forEach((ptr, j) => {
+        m.setUint32(output + state.arrays[j].at, ptr, true);
+        m.setBigInt64(output + state.arrays[j].at + 8, BigInt(Math.max(1, sizes[j])), true);
+      });
+    };
+    const measure = () => {
+      const m = new DataView(ex.memory.buffer);
+      return state.arrays.map((node) => {
+        const at = output + node.at + 16;
+        const n = node.dims === 2 ? m.getBigInt64(at, true) * m.getBigInt64(at + 8, true) : m.getBigInt64(at, true);
+        if (n < 0n || n > BigInt(Number.MAX_SAFE_INTEGER)) throw new RangeError(`${name}: result size ${n}`);
+        return Number(n);
+      });
+    };
+    let status = 6;
+    if (state.sizes) {
+      prepare(state.sizes);
+      status = ex[name](input, output);
+    }
+    if (status === 6) {
+      prepare(null);
+      check(name, ex[name](input, output));
+      prepare(measure());
+      status = ex[name](input, output);
+    }
+    check(name, status);
+    state.sizes = measure();
+    const value = emit(ex, new DataView(ex.memory.buffer), outputs, output);
+    return outputs.fields.length === 1 ? value[outputs.fields[0][0]] : value;
+  } finally {
+    for (const ptr of owned) ex.rk_wasm_free(ptr);
+  }
+}
+
+// A scalar/vector-ABI call. A vector result is written into a buffer of the
+// length the bound function's last successful call returned (`state.length`),
+// as `record` sizes its arrays.
+function call(ex, name, entry, inputs, gradient, state) {
+  const owned = [];
+  const alloc = allocator(ex, name, owned);
   try {
     const args = [];
     const lengths = new Map();
@@ -646,18 +1131,9 @@ function call(ex, name, entry, inputs, gradient) {
         args.push(element(kind, value, port, name));
         return;
       }
-      if (value === null || typeof value !== 'object' || typeof value.length !== 'number')
-        throw new TypeError(`${name}: input '${port}' must be an array or typed array`);
-      const n = value.length;
-      if (!Number.isSafeInteger(n) || n < 0)
-        throw new RangeError(`${name}: invalid length for input '${port}'`);
-      const ptr = n ? alloc(n * SIZE[kind]) : 0;
-      if (n) {
-        const target = view(ex, kind, ptr, n);
-        for (let j = 0; j < n; j++) target[j] = element(kind, value[j], port, name);
-      }
+      const n = extent(value, port, name);
       lengths.set(port, n);
-      args.push(ptr, BigInt(n));
+      args.push(store(ex, alloc, kind, value, n, port, name), BigInt(n));
     });
     const scalar = (kind, ptr) => {
       const x = view(ex, kind, ptr, 1)[0];
@@ -688,12 +1164,21 @@ function call(ex, name, entry, inputs, gradient) {
       if (n < 0n || n > BigInt(Number.MAX_SAFE_INTEGER)) throw new RangeError(`${name}: result length ${n}`);
       return Number(n);
     };
-    check(name, ex[name](...args, 0, 0n, slot));
+    let out = 0, status = 6;
+    if (state.length !== undefined) {
+      const capacity = Math.max(1, state.length);
+      out = alloc(capacity * SIZE[entry.result]);
+      status = ex[name](...args, out, BigInt(capacity), slot);
+    }
+    if (status === 6) {
+      check(name, ex[name](...args, 0, 0n, slot));
+      const n = length();
+      out = n ? alloc(n * SIZE[entry.result]) : 0;
+      status = n ? ex[name](...args, out, BigInt(n), slot) : 0;
+    }
+    check(name, status);
     const n = length();
-    if (n === 0) return result(entry.result, view(ex, entry.result, 0, 0));
-    const out = alloc(n * SIZE[entry.result]);
-    check(name, ex[name](...args, out, BigInt(n), slot));
-    if (length() !== n) throw new RangeError(`${name}: the result length changed between the length query and the call`);
+    state.length = n;
     return result(entry.result, view(ex, entry.result, out, n));
   } finally {
     for (const ptr of owned) ex.rk_wasm_free(ptr);
@@ -704,6 +1189,7 @@ function call(ex, name, entry, inputs, gradient) {
  * Bind the entries to a WebAssembly instance's exports (wasm32): for each
  * entry `name`, `name(inputs)` and, with a gradient entry, `name_gradient(inputs)`.
  * `inputs` is an object keyed by HAVE port, or an array in the entry's order.
+ * Each bound function remembers the sizes of its array results.
  */
 export function bind(exports) {
   for (const f of ['memory', 'rk_wasm_alloc', 'rk_wasm_free'])
@@ -713,8 +1199,15 @@ export function bind(exports) {
     const names = entry.gradient.length ? [name, `${name}_gradient`] : [name];
     for (const f of names)
       if (typeof exports[f] !== 'function') throw new TypeError(`the module does not export ${f}`);
-    bound[name] = (inputs) => call(exports, name, entry, inputs, false);
-    if (entry.gradient.length) bound[`${name}_gradient`] = (inputs) => call(exports, name, entry, inputs, true);
+    if (entry.record) {
+      const list = arrays(entry.record.outputs);
+      const state = { sizes: list.length ? null : [], arrays: list };
+      bound[name] = (inputs) => record(exports, name, entry, inputs, state);
+      continue;
+    }
+    const state = { length: undefined };
+    bound[name] = (inputs) => call(exports, name, entry, inputs, false, state);
+    if (entry.gradient.length) bound[`${name}_gradient`] = (inputs) => call(exports, name, entry, inputs, true, null);
   }
   return bound;
 }
@@ -749,6 +1242,21 @@ typed array; a vector result is a `Float64Array`, `Float32Array`,
 of booleans. A gradient call returns `{ value, gradient: { <port>: ... } }`. A nonzero status throws
 `RKEntryError`, whose `entry` and `status` name the call. The module also
 exports `entries`, the bound entries' ports and types.
+
+A record-ABI entry (tuple, named tuple or matrix inputs or results, or
+several WANTs) takes the same `inputs`. Within it a tuple or named tuple is an
+object keyed by field (`item_1`, `item_2`, ... for a tuple) or an array in
+field order, and a matrix is `{ data, rows, cols }` with `data` an array or
+typed array in column-major order. Its function returns the WANT, or an object
+keyed by WANT for several WANTs; a named tuple is an object, a tuple an array
+and a matrix `{ data, rows, cols }` with `data` as a vector result. A result
+can be passed back as an input.
+
+A vector or matrix result is written into a buffer of the size the same bound
+function's last successful call returned, so a repeated call evaluates the
+entry once. The first call, and a call whose result outgrows that size, query
+the entry for the sizes first (an evaluation of its own). The shim checks the
+record layouts the JavaScript addresses with static assertions.
 """
 function cpp_wasm_bindings(entries)
     list = _cpp_binding_entries(entries)
