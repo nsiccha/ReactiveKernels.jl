@@ -16,6 +16,19 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.1.355
+
+A Normal regression whose location adds a declared scalar to a design
+product, `y .~ Normal.(Intercept .+ X * b, sigma)`, now reads the bound
+least-squares statistics, as `X * b` alone and `Intercept .+ x .* b` already
+did. The lowering read each declared scalar coefficient of such a location
+from its packed parameter block, an entry of a vector view that inference
+cannot prove a number, so the statistics refused the intercept and the binding
+kept its per-row plate. The location now reads the declared parameter itself.
+Values and derivatives agree with the per-row plate to rounding. A design
+whose columns already hold a constant column repeats the intercept, so the
+rank guard keeps that binding's per-row plate.
+
 ## 0.1.354
 
 A design that omits an observation written in a plate of its own,
