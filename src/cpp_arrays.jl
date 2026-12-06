@@ -120,6 +120,36 @@ function _cpp_zero_array(ctx, value)
     _cpp_call(ctx, zeros, Any[E, dims...])
 end
 
+# `view(v, a:b)` of a vector: its contiguous elements `a` to `b`, read in
+# place. An index outside `v` is the bounds error (status 3; `out_of_range` in
+# the exception runtime) where native `view` throws a `BoundsError`; an empty
+# range reads nothing. The portable runtime's view reads the parent's storage;
+# the exception runtime's vectors are `std::vector`, so there it copies the
+# range. Either way the slice is borrowed: a write through it is refused as
+# writing an input is, so no copy can stand in for a write Julia's view would
+# make to its parent.
+function _cpp_view(ctx, args)
+    length(args) == 2 || _cpp_error(ctx,
+        "a view of ", length(args) - 1, " indices is not translated yet; `view(v, a:b)` of a vector is")
+    array = _cpp_value(ctx, args[1])
+    array.T <: AbstractVector && !(array.T <: AbstractRange) || _cpp_error(ctx,
+        "a view of a ", array.T, " is not translated yet; `view(v, a:b)` of a vector is")
+    range = _cpp_value(ctx, args[2])
+    range.T <: AbstractUnitRange{<:Integer} || _cpp_error(ctx,
+        "a view by a ", range.T, " index is not translated yet; a unit range `a:b` is")
+    E = eltype(array.T)
+    parent, r, n = _cpp_name!(ctx, :view_parent), _cpp_name!(ctx, :view_range), _cpp_name!(ctx, :view_length)
+    _cpp_line!(ctx, "auto&& $parent = $(array.code);")
+    _cpp_line!(ctx, "const rk_cpp::range $r = $(range.code);")
+    _cpp_line!(ctx, "const int64_t $n = rk_cpp::length($r);")
+    _cpp_guard!(ctx, "$n > 0 && ($r.first < 1 || $r.last > rk_cpp::length($parent))", 3,
+                "std::out_of_range(\"RK view index\")")
+    start = "rk_cpp::data_of($parent) + ($n == 0 ? 0 : $r.first - 1)"
+    code = _cpp_is_portable(ctx) ? "rk_cpp::view<$(_cpp_type(E))>{$start, $n}" :
+        "std::vector<$(_cpp_type(E))>($start, $start + $n)"
+    _CppValue(code, Vector{E}, false)
+end
+
 function _cpp_matrix_size(ctx, args)
     length(args) in (1, 2) || _cpp_error(ctx, "size takes an array and at most one dimension")
     array = _cpp_value(ctx, first(args))

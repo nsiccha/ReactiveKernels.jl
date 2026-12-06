@@ -58,6 +58,13 @@ end
 # Substitute only the distribution constructor. Parameters, keywords and
 # caller-owned constructors keep their Julia meaning in the defining module.
 function _generation_law(rhs, mod, names, site)
+    if Meta.isexpr(rhs, :if)
+        # A law chosen by a condition draws from the law it selects.
+        conditions, laws = _law_branches(rhs, "draw at `$site`")
+        return _law_branch_expr(
+            Any[_resolve_module_calls(c, mod, names, site) for c in conditions],
+            Any[_generation_law(law, mod, names, site) for law in laws])
+    end
     dotted = _is_dotted_call(rhs)
     if Meta.isexpr(rhs, :call) || dotted
         head = first(rhs.args)

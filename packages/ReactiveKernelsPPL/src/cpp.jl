@@ -1,0 +1,206 @@
+# Portable C++ of built `@rkppl` programs (snag `rkppl-portable-c-480e6ade`,
+# decision `0iahc5y`). As `jax_source(built, plan)` does for JAX, the program
+# is translated over the sampler boundary (`_query_have`) and the data stay
+# inputs, so one source serves every binding of the program. An entry takes the
+# model's own data names. What the binding derives from them, the data-only
+# definitions it evaluates, is computed in the graph by the `want = :data`
+# entry, once per data set, and every other entry takes it as an input.
+
+"""
+    cpp_source(built, plan; want = :sampler, name = :kernel, runtime = :portable) -> String
+
+C++17 source of one entry of the `build_kernel` output `built`, through
+`ReactiveKernels.cpp_source`. `plan` is a binding of the same program, as for
+[`prepare_query`](@ref); its values only type the inputs, and the data stay
+run-time inputs, so one source serves every data set of the program.
+
+`want` selects what the entry computes:
+
+- a preset of [`WORKFLOW_WANTS`](@ref): `:sampler` (the log density a sampler
+  targets: prior, likelihood and log Jacobian), `:prior`, `:likelihood`,
+  `:log_jacobian`;
+- any other value of the program by name: a parameter, or a definition such
+  as a trajectory `traj = exp.(eta)`;
+- a tuple of those, or a named tuple, whose names then name the fields of the
+  output record;
+- `:data`, the data entry (below).
+
+The entry takes `unconstrained`, the packed unconstrained parameters in the
+order of `coordinate_names(built.layout)`, then the model's data by the names
+the model reads them, in sorted order; the declarations
+`ReactiveKernels.cpp_header` returns name them. Lengths and extents stay
+run-time values: a declared array `b[1:K]` reads `K` from its argument, and the
+length of `unconstrained` must be the layout's total for that data, else the
+entry returns status 2, the length error, as native evaluation throws.
+
+What binding computes from the data, the model's data-only definitions such as
+`lnrm = log(sum(cases) / length(cases))`, every entry takes as inputs too,
+after the data. The data entry, `want = :data`, computes them in the graph
+from the data alone: call it once per data set and pass what it returns to the
+other entries, which then compute only what reads the parameters. A model with
+no such definition has no data entry.
+
+`runtime = :portable` (the default) returns an integer status and writes its
+result through caller-owned pointers; `runtime = :exceptions` returns the
+value and throws. See `ReactiveKernels.cpp_source` for both C ABIs: one scalar
+or vector output takes plain arguments, while several outputs, or a matrix,
+use the input and output records `cpp_header` declares.
+
+Not translated yet, each refused naming it: integer parameters, a response
+with missing entries, and a definition whose
+computation in the graph reads a function with no C++ translation.
+"""
+ReactiveKernels.cpp_source(built::NamedTuple, plan::StructuralPlan; want = :sampler,
+                           name = :kernel, runtime = :portable) =
+    # In the latest world, as `ReactiveKernels.cpp_source` translates: a
+    # program built in the caller's own function call has methods its world
+    # does not see.
+    ReactiveKernels._translate_in_latest_world(String) do
+        _cpp_source_of(built, plan, want, name, runtime)
+    end
+
+"""
+    cpp_header(built, plan; kwargs...) -> String
+
+The C declarations of `cpp_source(built, plan; kwargs...)`.
+"""
+ReactiveKernels.cpp_header(built::NamedTuple, plan::StructuralPlan; kwargs...) =
+    ReactiveKernels.cpp_header(ReactiveKernels.cpp_source(built, plan; kwargs...))
+
+# The entries' boundary, from the sampler boundary `base`. `inputs` pairs each
+# input port with the name the caller passes it by: a scalar datum `s` reaches
+# the program as its bound copy `_rkppl_value_s` (`s = _bound_value(...)` is a
+# definition the graph computes), and the observed value of a conditioned
+# declaration `y` as `_rkppl_conditioned_y`. `derived` are the ports binding
+# computes from the data: data-only definitions, presence masks, plate extents
+# and response ranges. Frozen values stay inputs by their own names: they come
+# from another binding.
+function _cpp_boundary(plan::StructuralPlan, base)
+    exprs, _ = _definition_exprs(plan)
+    frozen = Set{Symbol}(_frozen_graph_names(plan))
+    conditioned = _conditioned_inputs(plan)
+    internal = Set{Symbol}(_observed_mask_name(nm) for nm in base)
+    for (_, iterator) in _value_plate_iterators(plan)
+        push!(internal, _value_extent_input(iterator))
+    end
+    for r in plan.responses
+        _response_indexed_range(r) && push!(internal, _response_range_input(r.label))
+    end
+    inputs = Pair{Symbol,Symbol}[]
+    derived = Symbol[]
+    for nm in base
+        str = String(nm)
+        authored = startswith(str, "_rkppl_value_") ? Symbol(chopprefix(str, "_rkppl_value_")) :
+            startswith(str, "_rkppl_conditioned_") ? Symbol(chopprefix(str, "_rkppl_conditioned_")) :
+            nothing
+        if nm === :unconstrained || nm in frozen
+            push!(inputs, nm => nm)
+        elseif nm === :_ppl_discrete
+            throw(ContractValidationError("[cpp] a model with integer parameters has no " *
+                "C++ entry yet; its continuous parameters' queries do (`prepare_query`)"))
+        elseif authored !== nothing && startswith(str, "_rkppl_value_") &&
+                _is_bound_value_call(get(exprs, authored, nothing))
+            push!(inputs, nm => authored)
+        elseif authored !== nothing && authored in conditioned &&
+                _conditioned_input(authored) === nm && !(authored in base)
+            push!(inputs, nm => authored)
+        elseif haskey(exprs, nm)
+            # A bound value's own definition reads its copy above.
+            _is_bound_value_call(exprs[nm]) || push!(derived, nm)
+        elseif nm in internal
+            push!(derived, nm)
+        else
+            push!(inputs, nm => nm)
+        end
+    end
+    # `unconstrained` first, then the data by the names the caller passes,
+    # then what the data entry computes, each in sorted order.
+    sort!(inputs; by = p -> (first(p) !== :unconstrained, last(p)))
+    inputs, sort!(derived)
+end
+
+# A selection's value ports, with the name each takes in an output record.
+_cpp_want(w::Symbol) = get(WORKFLOW_WANTS, w, w)
+_cpp_wants(w::Symbol) = [_cpp_want(w) => w]
+_cpp_wants(w::Tuple) = [_cpp_want(x) => x for x in w]
+_cpp_wants(w::NamedTuple) = [_cpp_want(x) => k for (k, x) in pairs(w)]
+_cpp_wants(w) = throw(ArgumentError("[cpp] `want` is a value's name, a preset, " *
+    "`:data`, or a tuple or named tuple of names and presets; got $(repr(w))"))
+
+_cpp_relabel(v::ReactiveKernels.Value{T}, labels) where {T} =
+    ReactiveKernels.Value{T}(v.id, get(labels, v.name, v.name), v.declaration)
+
+function _cpp_source_of(built, plan, want, name, runtime)
+    built = _binding_build(built, plan)
+    isbound(plan) || throw(ContractValidationError(
+        "[cpp] cpp_source requires a bound plan (bind_data first)"))
+    _check_built_program(built, plan)
+    spec = built.spec
+    inputs, derived = _cpp_boundary(plan, _query_have(plan))
+    data = _query_bound(plan)
+    types = merge((; unconstrained = Vector{Float64}),
+                  NamedTuple{keys(data)}(map(typeof, Tuple(data))))
+    data_inputs = Tuple(first(p) for p in inputs if first(p) !== :unconstrained)
+    # The data entry's cut: every derived input from the data alone. A derived
+    # input the graph cannot compute from the data (the presence mask of a
+    # response with missing entries) has no C++ entry yet, also for the
+    # entries that read it.
+    if !isempty(derived)
+        try
+            _absent_refusal(plan, spec, data_inputs, Tuple(derived)) do
+                ReactiveKernels.plan(spec; have = data_inputs, want = Tuple(derived))
+            end
+        catch e
+            e isa ReactiveKernels.PlanningError || rethrow()
+            missing_ = [d for d in derived if !_cpp_plans(spec, data_inputs, d)]
+            throw(ContractValidationError("[cpp] the program cannot compute " *
+                join(("`$d`" for d in missing_), ", ") * " from the data in the graph, " *
+                "so it has no C++ entry yet; binding computes it on the host"))
+        end
+    end
+    if want === :data
+        isempty(derived) && throw(ContractValidationError("[cpp] this model computes " *
+            "nothing from its data before its entries: they take the data as given, " *
+            "so it has no `want = :data` entry"))
+        have, wants = data_inputs, [d => d for d in derived]
+    else
+        have, wants = (first.(inputs)..., derived...), _cpp_wants(want)
+    end
+    p = _absent_refusal(plan, spec, have, Tuple(first.(wants))) do
+        ReactiveKernels.plan(spec; have, want = Tuple(first.(wants)))
+    end
+    input_types = Any[types[v.name] for v in p.have]
+    # The entry's C names are the caller's: the model's data names, and the
+    # selection's names for the output record.
+    labels = Dict{Symbol,Symbol}(inputs)
+    outputs = Dict{Symbol,Symbol}(wants)
+    entry = ReactiveKernels.Plan(p.graph, [_cpp_relabel(v, labels) for v in p.have],
+        [_cpp_relabel(v, outputs) for v in p.want], p.recipes, p.producer, p.cost,
+        p.candidates, p.checks)
+    ReactiveKernels.cpp_source(entry; types = input_types, name, runtime)
+end
+
+_cpp_plans(spec, have, want) =
+    try
+        ReactiveKernels.plan(spec; have, want = (want,))
+        true
+    catch e
+        e isa ReactiveKernels.PlanningError || rethrow()
+        false
+    end
+
+# A bound copy is its value (`_bound_value(_rkppl_value_s)` reads `s`).
+ReactiveKernels._cpp_external_call(ctx,
+        ::Union{typeof(_bound_value),typeof(_bound_array_value)}, args) =
+    ReactiveKernels._cpp_value(ctx, only(args))
+
+# The program's check of its packed point (`_ppl_check_packed`): the length of
+# `unconstrained` is the binding's packed total, else the length error
+# (status 2; `std::length_error` in the exception runtime), where native
+# evaluation throws a `ContractValidationError`.
+function ReactiveKernels._cpp_external_call(ctx, ::typeof(_ppl_check_packed), args)
+    point, total = (ReactiveKernels._cpp_value(ctx, a) for a in args)
+    ReactiveKernels._cpp_guard!(ctx, "rk_cpp::length($(point.code)) != $(total.code)", 2,
+        "std::length_error(\"[layout] packed length differs from the layout total\")")
+    ReactiveKernels._CppValue("", Nothing)
+end
