@@ -1,0 +1,223 @@
+module ValueAndGradientTests
+# `ad_value_and_gradient_kernel(kernel, backend; active, want)`: a scalar
+# sub-kernel's value and gradient as a callable a kernel body calls, whose
+# derivative each backend's own AD supplies (natively DifferentiationInterface,
+# `jax_source` `jax.value_and_grad`, `cpp_source(runtime = :portable)` static
+# Enzyme). The gradients are checked against `prepare_ad` and against their
+# closed forms. The compiled checks run only when `RK_CPP_ENZYME_PLUGIN` names
+# an LLVM 21 Enzyme plugin (`RK_CPP_BOOST_INCLUDE`: Boost's headers for
+# `digamma`), the exported-C check only when `RK_CPP_CBE` names llvm-cbe, and
+# the JAX checks only when `RK_JAX_PYTHON` names a Python with jax
+# (`jax_python.jl`).
+using ReactiveKernels, DifferentiationInterface, Enzyme, SpecialFunctions, Test, Libdl
+include("jax_python.jl")
+
+# The sub-kernel: a record of constants beside the active vector.
+@kernel vg_model(q::Vector{Float64}, control::NamedTuple{(:scale, :weights),Tuple{Float64,Vector{Float64}}},
+                 n::Int64) = begin
+    lp = begin
+        s = 0.0
+        for i in 1:length(q)
+            s += control.weights[i] * loggamma(q[i] + 3.0) - control.scale * n * q[i] * q[i]
+        end
+        s
+    end
+end
+vg_value(q, scale, weights, n) = sum(weights[i] * loggamma(q[i] + 3) - scale * n * q[i]^2 for i in eachindex(q))
+vg_gradient(q, scale, weights, n) = [weights[i] * digamma(q[i] + 3) - 2scale * n * q[i] for i in eachindex(q)]
+const VG = ad_value_and_gradient_kernel(vg_model, AutoEnzyme(); active = :q, want = :lp)
+
+# One call, its value and gradient as two WANTs.
+@kernel vg_outer(q::Vector{Float64}, scale::Float64, weights::Vector{Float64}, n::Int64) = begin
+    control = (scale = scale, weights = weights)
+    vg = VG(q, control, n)
+    value = vg[1]
+    gradient = vg[2]
+end
+# Calls in a loop of the caller, each at the point the previous step moved to.
+@kernel vg_steps(q0::Vector{Float64}, scale::Float64, weights::Vector{Float64}, n::Int64,
+                 steps::Int64, eps::Float64) = begin
+    final = begin
+        control = (scale = scale, weights = weights)
+        q = copy(q0)
+        total = 0.0
+        for step in 1:steps
+            vg = VG(q, control, n)
+            total += vg[1]
+            q = q .+ eps .* vg[2]
+        end
+        total + sum(q)
+    end
+end
+# A scalar active port.
+@kernel vg_scalar(x::Float64, y::Float64) = begin
+    f = x * x * y + sin(x)
+end
+const VG_SCALAR = ad_value_and_gradient_kernel(vg_scalar, AutoEnzyme(); active = :x, want = :f)
+# A WANT the active port does not reach: its gradient is zero.
+@kernel vg_two(q::Vector{Float64}, s::Float64) = begin
+    lp = -s * sum(abs2, q)
+    c = 2.0 * s
+end
+@kernel vg_scalar_outer(x::Float64, y::Float64) = begin
+    vg = VG_SCALAR(x, y)
+    d = vg[2]
+end
+
+function steps_reference(prepared, q0, scale, weights, n, steps, eps)
+    q, total = copy(q0), 0.0
+    for _ in 1:steps
+        v, g = ad_value_and_gradient(prepared, q, (; scale, weights), n)
+        total += v
+        q = q .+ eps .* g
+    end
+    total + sum(q)
+end
+
+const q, scale, weights, n = [0.5, 1.5, -0.25], 0.75, [2.0, 1.0, 0.5], 3
+
+# Values and gradients of a compiled library against native, an error's status,
+# and the loop.
+function check_library(library)
+    handle = Libdl.dlopen(library)
+    try
+        control = (; scale, weights)
+        reference = VG(q, control, n)
+        value = Ref(NaN)
+        @test ccall(Libdl.dlsym(handle, :vgv), Cint,
+            (Ptr{Float64}, Int64, Float64, Ptr{Float64}, Int64, Int64, Ref{Float64}),
+            q, 3, scale, weights, 3, n, value) == 0
+        @test value[] ≈ reference[1] rtol = 1e-14
+        gradient, count = fill(NaN, 3), Ref(Int64(-1))
+        @test ccall(Libdl.dlsym(handle, :vgg), Cint,
+            (Ptr{Float64}, Int64, Float64, Ptr{Float64}, Int64, Int64, Ptr{Float64}, Int64, Ref{Int64}),
+            q, 3, scale, weights, 3, n, gradient, 3, count) == 0
+        @test count[] == 3
+        @test gradient ≈ reference[2] rtol = 1e-13
+        # The sub-kernel's error is the caller's status: log-gamma of -0.5 has
+        # a negative gamma.
+        @test ccall(Libdl.dlsym(handle, :vgv), Cint,
+            (Ptr{Float64}, Int64, Float64, Ptr{Float64}, Int64, Int64, Ref{Float64}),
+            [-3.5, 1.0, 1.0], 3, scale, weights, 3, n, value) == 4
+        final = Ref(NaN)
+        @test ccall(Libdl.dlsym(handle, :vgs), Cint,
+            (Ptr{Float64}, Int64, Float64, Ptr{Float64}, Int64, Int64, Int64, Float64, Ref{Float64}),
+            q, 3, scale, weights, 3, n, 4, 0.01, final) == 0
+        prepared = prepare_ad(vg_model, AutoEnzyme(), q, control, n; active = :q, want = :lp)
+        @test final[] ≈ steps_reference(prepared, q, scale, weights, n, 4, 0.01) rtol = 1e-12
+        d = Ref(NaN)
+        @test ccall(Libdl.dlsym(handle, :vgd), Cint, (Float64, Float64, Ref{Float64}), 0.3, 2.0, d) == 0
+        @test d[] ≈ 2 * 0.3 * 2.0 + cos(0.3) rtol = 1e-14
+    finally
+        Libdl.dlclose(handle)
+    end
+end
+
+@testset "ad_value_and_gradient_kernel" begin
+    control = (; scale, weights)
+    prepared = prepare_ad(vg_model, AutoEnzyme(), q, control, n; active = :q, want = :lp)
+    reference = ad_value_and_gradient(prepared, q, control, n)
+    @testset "native" begin
+        @test VG(q, control, n) == reference
+        @test @inferred(VG(q, control, n)) == reference
+        @test reference[1] ≈ vg_value(q, scale, weights, n) rtol = 1e-14
+        @test reference[2] ≈ vg_gradient(q, scale, weights, n) rtol = 1e-13
+        # A call prepares nothing, so tasks on several threads share one.
+        @test all(==(reference), fetch.([Threads.@spawn(VG(q, control, n)) for _ in 1:8]))
+        # In a body the call's type is inferred: no run-time dispatch warning.
+        outer = @test_logs min_level = Base.CoreLogging.Warn prepare(vg_outer; want = (:value, :gradient))
+        @test (@test_logs min_level = Base.CoreLogging.Warn outer(q, scale, weights, n)) == reference
+        steps = prepare(vg_steps; want = :final)
+        @test steps(q, scale, weights, n, 4, 0.01) == steps_reference(prepared, q, scale, weights, n, 4, 0.01)
+        @test prepare(vg_scalar_outer; want = :d)(0.3, 2.0) ≈ 2 * 0.3 * 2.0 + cos(0.3)
+        @test_throws ArgumentError ad_value_and_gradient_kernel(vg_model, AutoEnzyme();
+                                                                active = :n2, want = :lp)
+        @test_throws ArgumentError VG(q, control)
+        constant = ad_value_and_gradient_kernel(vg_two, AutoEnzyme(); active = :q, want = :c)
+        @test constant(q, 0.5) == (1.0, zeros(3))
+    end
+
+    sources = (value = cpp_source(vg_outer; want = :value, name = :vgv, runtime = :portable),
+               gradient = cpp_source(vg_outer; want = :gradient, name = :vgg, runtime = :portable),
+               steps = cpp_source(vg_steps; want = :final, name = :vgs, runtime = :portable),
+               scalar = cpp_source(vg_scalar_outer; want = :d, name = :vgd, runtime = :portable))
+    @testset "C++ emission" begin
+        # The sub-kernel is its own internal function with a static Enzyme
+        # entry: the active vector duplicated, the record and count constant.
+        for source in sources
+            @test occursin("__enzyme_autodiff_rk_gradient(", source)
+        end
+        # Helper names start with the entry's, so the sources share one
+        # translation unit below.
+        @test occursin("static int rk_vgv_lp_value_and_gradient(", sources.value)
+        @test occursin("static int rk_vgg_lp_value_and_gradient(", sources.gradient)
+        @test occursin(r"enzyme_dup, rk_q\w*_data, rk_q\w*_gradient, enzyme_const, rk_q\w*_size, enzyme_const, rk_control\w*_pointer, enzyme_const, rk_n\w*_pointer",
+                       sources.value)
+        # Enzyme's derivative of the sub-kernel's `lgamma` calls `digamma`.
+        @test occursin("static double digamma(double x)", sources.value)
+        @test sources.steps == cpp_source(vg_steps; want = :final, name = :vgs, runtime = :portable)
+        @test_throws CppEmissionError cpp_source(vg_outer; want = :value, runtime = :exceptions)
+        # Enzyme would differentiate a nested Enzyme call.
+        @test_throws CppEmissionError cpp_source(vg_outer; want = :value, runtime = :portable, gradient = :q)
+    end
+    @testset "JavaScript refuses" begin
+        @test_throws ReactiveKernels.JSEmissionError ReactiveKernels.js_source(vg_outer; want = :value)
+    end
+
+    plugin = get(ENV, "RK_CPP_ENZYME_PLUGIN", "")
+    clang = Sys.which(get(ENV, "RK_CPP_ENZYME_CLANG", "clang++-21"))
+    opt = Sys.which(get(ENV, "RK_CPP_ENZYME_OPT", "opt-21"))
+    if isempty(plugin) || clang === nothing || opt === nothing
+        @test_skip "static Enzyme needs RK_CPP_ENZYME_PLUGIN and LLVM 21 tools"
+    else
+        boost = get(ENV, "RK_CPP_BOOST_INCLUDE", "")
+        flags = isempty(boost) ? String[] : ["-isystem", boost]
+        mktempdir() do dir
+            file = joinpath(dir, "vg.cpp")
+            write(file, join(sources))
+            run(`$clang -std=c++17 -O2 -fPIC -fno-exceptions $flags -S -emit-llvm $file -o $(joinpath(dir, "p.ll"))`)
+            ok = success(pipeline(`$opt -load-pass-plugin=$plugin -passes=preserve-nvvm,enzyme -S $(joinpath(dir, "p.ll")) -o $(joinpath(dir, "e.ll"))`;
+                stderr = joinpath(dir, "enzyme.log")))
+            ok || error("static Enzyme failed:\n" * read(joinpath(dir, "enzyme.log"), String))
+            ir = read(joinpath(dir, "e.ll"), String)
+            @test !occursin(r"call [^\n]*@__enzyme_autodiff", ir)
+            @test !occursin(r"declare [^\n]*@digamma\(", ir)
+            run(`$opt -passes=default\<O2\> $(joinpath(dir, "e.ll")) -o $(joinpath(dir, "o.bc"))`)
+            library = joinpath(dir, "vg." * Libdl.dlext)
+            run(`$clang -shared -fPIC $(joinpath(dir, "o.bc")) -o $library`)
+            check_library(library)
+            cbe = get(ENV, "RK_CPP_CBE", "")
+            if isempty(cbe)
+                @test_skip "the exported-C check needs RK_CPP_CBE (llvm-cbe)"
+            else
+                # The maintained exporter's plain C needs no Enzyme to compile.
+                export_py = joinpath(@__DIR__, "..", "benchmark", "cpp_export", "export.py")
+                out = joinpath(dir, "export")
+                run(`python3 $export_py $file $out --clang $clang --opt $opt --enzyme $plugin --cbe $cbe $(isempty(boost) ? String[] : ["--isystem", boost])`)
+                cc = something(Sys.which("clang-21"), Sys.which("cc"))
+                exported = joinpath(dir, "exported." * Libdl.dlext)
+                run(`$cc -O2 -fPIC -shared $(joinpath(out, "kernel.c")) -lm -o $exported`)
+                check_library(exported)
+            end
+        end
+    end
+
+    if rk_jax_available()
+        @testset "JAX" begin
+            for (want, expected) in ((:value, reference[1]), (:gradient, reference[2]))
+                src = jax_source(vg_outer; want)
+                @test occursin("jax.value_and_grad(", string(src))
+                @test rk_jax_evaluate(src, :kernel, (q, scale, weights, n)).value ≈ expected rtol = 1e-12
+            end
+            src = jax_source(vg_steps; want = :final)
+            @test rk_jax_evaluate(src, :kernel, (q, scale, weights, n, 4, 0.01)).value ≈
+                steps_reference(prepared, q, scale, weights, n, 4, 0.01) rtol = 1e-12
+            @test rk_jax_evaluate(jax_source(vg_scalar_outer; want = :d), :kernel, (0.3, 2.0)).value ≈
+                2 * 0.3 * 2.0 + cos(0.3) rtol = 1e-14
+        end
+    else
+        @test_skip "JAX parity needs RK_JAX_PYTHON"
+    end
+end
+
+end

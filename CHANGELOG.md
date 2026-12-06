@@ -16,6 +16,24 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.553
+
+`ad_value_and_gradient_kernel(spec, backend; active, want)` returns a
+callable for the value of the scalar WANT `want` and its gradient with
+respect to the HAVE port `active`: `g(args...)` takes the HAVE values of
+`extract(spec; want)` in order and returns `(value, gradient)`, every other
+argument constant. Defined once as a constant, it is called in kernel bodies,
+also inside loops, and each backend supplies the derivative with its own AD.
+Natively the DifferentiationInterface `backend` differentiates the kernel
+`prepare` runs; a call prepares nothing, so threads may share it, and its
+result type is inferred. `jax_source` emits `jax.value_and_grad` of the
+sub-kernel's translation. `cpp_source(runtime = :portable)` emits the
+sub-kernel as a static function with a static Enzyme entry (the active port
+`enzyme_dup`, the rest `enzyme_const`) and calls it; its status is the
+caller's, and helper names start with the entry's name. `js_source`,
+`runtime = :exceptions` and a source with its own `gradient` entry raise an
+error.
+
 ## 0.1.552
 
 `cpp_source` translates `view(v, a:b)` of a vector, which a ReactiveKernelsPPL

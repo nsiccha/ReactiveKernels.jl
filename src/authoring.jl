@@ -6244,7 +6244,13 @@ end
 # holding `prepare(spec)` skips the lookup too.
 (spec::KernelSpec)(arg, args...) = _kernel_direct_callable(spec)(arg, args...)
 
-Base.@nospecializeinfer function _kernel_direct_callable(@nospecialize(spec::KernelSpec))
+Base.@nospecializeinfer _kernel_direct_callable(@nospecialize(spec::KernelSpec)) =
+    _kernel_signature_callable(_kernel_direct_kernel(spec), getfield(spec, :call_signature))
+
+# The prepared kernel of the default boundary, from the graph's cache: the one
+# positional application runs (and `ad_value_and_gradient(spec, …)`
+# differentiates), prepared at the first call per graph version and setting.
+Base.@nospecializeinfer function _kernel_direct_kernel(@nospecialize(spec::KernelSpec))
     g = getfield(spec, :graph)
     cache = _graph_preparations(g)
     # The key `_prepare_unbound!` computes, read from the port table without
@@ -6261,7 +6267,7 @@ Base.@nospecializeinfer function _kernel_direct_callable(@nospecialize(spec::Ker
         _kernel_selected_values(spec, _KERNEL_DEFAULT_BOUNDARY, spec.have_names, :have),
         _kernel_selected_values(spec, _KERNEL_DEFAULT_BOUNDARY, spec.want_names, :want),
         (), nothing))
-    _kernel_signature_callable(kernel, getfield(spec, :call_signature))
+    kernel
 end
 
 # `_sig` of the named ports, or `nothing` when one is missing (the full path

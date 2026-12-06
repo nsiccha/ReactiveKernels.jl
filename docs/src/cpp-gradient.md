@@ -55,6 +55,25 @@ in the last bits: for EpiNow2's density at 354 points the values were
 identical and 31 of 6663 gradient coordinates differed, by at most
 1.1e-15 × (1 + |∂|).
 
+## A sub-kernel's gradient
+
+A body that calls an `ad_value_and_gradient_kernel` callable, translated with
+`runtime = :portable`, emits the sub-kernel as a function of its own with the
+same kind of static Enzyme entry, and calls that entry where the body calls
+the callable (ReactiveKernels 0.1.553 and later). The active port is
+`enzyme_dup`, every other argument `enzyme_const`, so Enzyme differentiates
+only the sub-kernel, also inside the caller's loops. The other arguments,
+including a record of model data, cross by pointer without a copy. A nonzero
+status of the sub-kernel becomes the caller's status.
+
+Both functions are `static`, and their names start with the entry's name,
+such as `rk_step_lp_value_and_gradient` for an entry `step` and a WANT `lp`.
+Several emitted sources can therefore share one translation unit. Such a
+source compiles only with the Enzyme plugin, and `export.py` turns it into C
+that compiles without one. A source with its own `gradient` entry cannot call
+the callable: Enzyme would differentiate a nested Enzyme call. The active port
+and the WANT are `Float64` or `Float32` scalars or vectors, as for the entry.
+
 ## Limits
 
 The entry needs the portable runtime; Enzyme through C++ exceptions is not
