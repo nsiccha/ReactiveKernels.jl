@@ -755,6 +755,36 @@ function _pointwise_concat_state(rhs, values, bound_names)
     return _pointwise_call(rhs, parts, bound_names)
 end
 
+# The scalar operator a cell computes for an arithmetic call, or `nothing`.
+# A dotted call is elementwise by its spelling. An undotted call of Base's
+# arithmetic (`Base.:-(v)`, as the surface qualifies `-v` in a declared
+# definition, `_whole_arithmetic_calls`) is elementwise exactly where Julia
+# defines it entry by entry over the operands' known shapes: a negation, a sum
+# or difference of equal ranks, a product with at most one vector, and a
+# quotient by a number. Any other undotted call (a matrix product `X * b`, an
+# operand of unknown shape) is not one, and stays a leaf evaluated once.
+function _pointwise_operator(ex, values, indices, gathers, bound_names)
+    Meta.isexpr(ex, :call) && !isempty(ex.args) || return nothing
+    fn = ex.args[1]
+    if _symbol_haskey(_POINTWISE_ARITHMETIC, fn)
+        length(ex.args) in (2, 3) || _symbol_in(fn, _POINTWISE_NARY) || return nothing
+        return _POINTWISE_ARITHMETIC[fn::Symbol]
+    end
+    _base_arithmetic_head(fn) || return nothing
+    ranks = Int[]
+    for a in ex.args[2:end]
+        Meta.isexpr(a, (:kw, :parameters, :...)) && return nothing
+        state = _pointwise_shape(a, values, indices, gathers, bound_names)
+        _pointwise_known(state) || return nothing
+        push!(ranks, _OS.value_rank(state.info))
+    end
+    n, op = length(ranks), fn.name
+    elementwise = n >= 1 && (op in (:+, :-) ? (op === :+ || n <= 2) && allequal(ranks) :
+        op === :* ? n == 2 && count(==(1), ranks) <= 1 :
+        n == 2 && ranks[2] == 0)
+    return elementwise ? op : nothing
+end
+
 function _pointwise_tree!(inputs, formals, ex, values, indices, gathers, bound_names,
         columns = Dict{Tuple{Symbol,Int},Symbol}())
     if ex isa Symbol && haskey(gathers, ex)
@@ -769,9 +799,8 @@ function _pointwise_tree!(inputs, formals, ex, values, indices, gathers, bound_n
         _pointwise_known(result) || return nothing, result
         return Expr(:call, :exp, term), result
     end
-    if Meta.isexpr(ex, :call) && !isempty(ex.args) &&
-            _symbol_haskey(_POINTWISE_ARITHMETIC, ex.args[1]) &&
-            (length(ex.args) in (2, 3) || _symbol_in(ex.args[1], _POINTWISE_NARY))
+    op = _pointwise_operator(ex, values, indices, gathers, bound_names)
+    if op !== nothing
         terms = Any[]
         states = _PointwiseValue[]
         for a in ex.args[2:end]
@@ -783,7 +812,6 @@ function _pointwise_tree!(inputs, formals, ex, values, indices, gathers, bound_n
         end
         result = _pointwise_call(ex, states, bound_names)
         _pointwise_known(result) || return nothing, result
-        op = _POINTWISE_ARITHMETIC[ex.args[1]::Symbol]
         return foldl((acc, t) -> Expr(:call, op, acc, t), terms[3:end];
             init = Expr(:call, op, terms[1:min(end, 2)]...)), result
     end
@@ -824,7 +852,8 @@ function _pointwise_shape(ex, values, indices, gathers, bound_names)
         return _pointwise_call(ex, _PointwiseValue[shape(a) for a in ex.args[2].args],
             bound_names)
     elseif Meta.isexpr(ex, :call) && !isempty(ex.args) &&
-            _symbol_haskey(_POINTWISE_ARITHMETIC, ex.args[1])
+            (_symbol_haskey(_POINTWISE_ARITHMETIC, ex.args[1]) ||
+             _pointwise_operator(ex, values, indices, gathers, bound_names) !== nothing)
         return _pointwise_call(ex, _PointwiseValue[shape(a) for a in ex.args[2:end]],
             bound_names)
     end
