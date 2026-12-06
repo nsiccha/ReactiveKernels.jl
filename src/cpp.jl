@@ -1271,6 +1271,8 @@ function _cpp_call(ctx, f, args)
         _cpp_error(ctx, "`rk_ode_bdf_tol` (FBDF) has no C++ translation yet; `rk_ode_rk45_tol` has one")
     elseif f isa Union{ScalarDerivativeRule,DerivativeRule}
         return _cpp_derivative_rule_call(ctx, f, args)
+    elseif f isa ADValueAndGradientKernel
+        return _cpp_value_and_gradient(ctx, f, args)
     end
     external = _cpp_external_call(ctx, f, args)
     external === nothing || return external
@@ -1954,6 +1956,7 @@ include("cpp_random.jl")
 include("cpp_gradient.jl")
 include("cpp_entry.jl")
 include("cpp_bindings.jl")
+include("cpp_value_and_gradient.jl")
 cpp_source(p::Plan; types = nothing, name = :kernel, runtime = :exceptions, gradient = ()) =
     _translate_in_latest_world(() -> _cpp_source(p, types, name, runtime, gradient), String)
 # A portable translation records its entry (`CppEntry`); `entry = true` returns

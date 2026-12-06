@@ -54,14 +54,20 @@ _cpp_gradient_port_type(T) = _cpp_gradient_float(T) || (T <: Vector && _cpp_grad
 
 # `inputs` are the primal's `_CppEntryInput`s in ABI order, `ports` the active
 # port names and `value` the primal's result parameter, whose name the entry
-# reuses. Returns the derivative parameters (port => C name, in `ports` order),
-# the prototype and the definitions.
-function _cpp_gradient_entry(ctx, name, inputs, ports, result_T, value)
+# reuses. A `_CppPointerInput` is passed as a pointer to its C++ value and is
+# constant: an `ad_value_and_gradient` sub-kernel's tuple, record or borrowed
+# array (`cpp_value_and_gradient.jl`). `linkage` prefixes the entry:
+# `extern "C"` for a cut's public entry, `static` for a sub-kernel's. Returns
+# the derivative parameters (port => C name, in `ports` order), the prototype
+# and the definitions.
+function _cpp_gradient_entry(ctx, name, inputs, ports, result_T, value;
+                             linkage = "extern \"C\" ")
     _cpp_gradient_float(result_T) || _cpp_error(ctx,
         "a gradient entry needs one Float64 or Float32 scalar WANT; this one is ", result_T)
     for input in inputs
-        input.port in ports && !_cpp_gradient_port_type(input.T) && _cpp_error(ctx, "gradient port `",
-            input.port, "` has type ", input.T, "; an active port is a Float64 or Float32 scalar or Vector")
+        input.port in ports && (input isa _CppPointerInput || !_cpp_gradient_port_type(input.T)) &&
+            _cpp_error(ctx, "gradient port `", input.port, "` has type ", input.T,
+                       "; an active port is a Float64 or Float32 scalar or Vector")
     end
     value_type = _cpp_type(result_T)
     status = _cpp_name!(ctx, :gradient_status)
@@ -78,7 +84,11 @@ function _cpp_gradient_entry(ctx, name, inputs, ports, result_T, value)
     for input in inputs
         n, T, port = input.cname, input.T, input.port
         active = port in ports
-        if T <: Vector
+        if input isa _CppPointerInput
+            push!(helper_params, "const $(input.cpp_type)* $n")
+            push!(primal_args, n)
+            push!(activity, "enzyme_const, $n")
+        elseif T <: Vector
             element = _cpp_type(eltype(T))
             data, size = n * "_data", n * "_size"
             push!(helper_params, "const $element* $data", "int64_t $size")
@@ -112,6 +122,7 @@ function _cpp_gradient_entry(ctx, name, inputs, ports, result_T, value)
     # The derivatives follow the order `gradient` names the ports in.
     ordered = Pair{Symbol,String}[port => derivatives[port] for port in ports]
     prototype = _cpp_entry_gradient_prototype(name, inputs, result_T, value, ordered)
+    linkage == "static " && (prototype = linkage * prototype)
     helper = "static void $call(" * join([helper_params; "$value_type* $value"; "int* $status"], ", ") *
         ") {\n  *$status = $name(" * join([primal_args; value], ", ") * ");\n}\n"
     lines = String[]
@@ -126,7 +137,7 @@ function _cpp_gradient_entry(ctx, name, inputs, ports, result_T, value)
     append!(lines, "  " .* zero)
     push!(lines, "}", "return $status;")
     definition = _cpp_enzyme_declarations() * helper *
-        "extern \"C\" $prototype {\n" * join("  " .* lines, "\n") * "\n}\n"
+        (linkage == "static " ? "" : linkage) * "$prototype {\n" * join("  " .* lines, "\n") * "\n}\n"
     ordered, prototype, definition
 end
 
@@ -150,6 +161,8 @@ function _cpp_enzyme_digamma!(ctx)
         true
     end
     for T in types
+        haskey(ctx.helpers.cache, (:enzyme_digamma, T)) && continue
+        ctx.helpers.cache[(:enzyme_digamma, T)] = true
         f, t, body = T === Float64 ? ("digamma", "double", "rk_cpp::digamma(x)") :
             ("digammaf", "float", "static_cast<float>(rk_cpp::digamma(static_cast<double>(x)))")
         guard = "RK_CPP_ENZYME_" * uppercase(f)

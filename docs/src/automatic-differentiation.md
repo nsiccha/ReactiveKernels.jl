@@ -43,6 +43,37 @@ value, returned = ad_value_and_gradient!(ad, buffer, q, data, scale)
 
 A prepared pullback handles an output cotangent for scalar, array or selected multiple outputs. Pushforwards and Hessian-vector products have separate preparation APIs. Their supported active structures and backend requirements are stated in the [differentiation reference](api.md); choose the operator needed rather than constructing a dense Jacobian unnecessarily.
 
+## A sub-kernel's gradient in a kernel
+
+A kernel body can use the value and gradient of another kernel, as a sampler's transition uses its target's. `ad_value_and_gradient_kernel` returns a callable for one scalar WANT and one active HAVE port. Define it once as a constant, then call it with the sub-kernel's HAVE values in order; it returns `(value, gradient)`, and every other argument is constant.
+
+```@example gradients
+const density_gradient = ad_value_and_gradient_kernel(objective, backend;
+    active=:q, want=:density)
+
+@kernel ascent(q0::Vector{Float64}, data::Vector{Float64}, scale::Float64, steps::Int64) = begin
+    moved = begin
+        x = copy(q0)
+        for step in 1:steps
+            vg = density_gradient(x, data, scale)
+            x = x .+ 0.1 .* vg[2]
+        end
+        x
+    end
+end
+
+expected = let x = copy(q)
+    for step in 1:3
+        x = x .+ 0.1 .* ad_gradient(ad, x, data, scale)
+    end
+    x
+end
+@assert ascent(q, data, scale, 3) ≈ expected
+(; moved=ascent(q, data, scale, 3), expected)
+```
+
+Natively the backend differentiates the kernel `prepare` runs. A call prepares nothing, so threads can share the callable, and its result type is inferred inside a body. The derivative is always the backend's own. Preparing a body that calls the callable checks, at `type_stability_level = :rk`, that its call into the backend is dispatched statically and returns a concrete type. The default `:all` also audits the backend's own code. Enzyme.jl's dogfood line compiles a derivative when it is first called and dispatches that path at run time, so with it `:all` reports findings inside Enzyme, warned once per process. `jax_source` emits `jax.value_and_grad` of the sub-kernel's translation, and `cpp_source(runtime = :portable)` emits a static Enzyme entry for the sub-kernel ([C++ gradient entries](cpp-gradient.md)). `js_source` refuses the call.
+
 ## Where the gradient's time goes
 
 `ad_cost_profile(ad, q, data, scale)` times warm calls of the prepared program and of its gradient, then splits both by the program's statements under Julia's sampling profiler. Every program ReactiveKernels compiles runs each assigning statement in a source scope named after the value it assigns, and native Enzyme keeps those scopes in the reverse pass, so the parts add up to the measured gradient. Each part reports its value time, gradient time, their ratio, its Julia heap bytes, the share of its gradient time spent managing memory (allocating, freeing, zero-filling or copying, including native Enzyme's tape `malloc`/`free`) and the package function it spends its time in when it calls one. Garbage collection is reported as its own part, whichever statement's allocation started it. With `threshold = 4.0` it profiles only a program whose gradient costs more than four times its value. The [differentiation reference](api.md) documents the result.

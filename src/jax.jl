@@ -4553,6 +4553,7 @@ function _jax_expr(ctx::_JaxContext, ::Val{:call}, ex)
     end
     f = head isa Symbol && _jax_has_local(ctx, head) ? _jax_local_callable(ctx, head) :
         _jax_resolve(ctx, head)
+    f isa ADValueAndGradientKernel && return _jax_value_and_gradient(ctx, f, positional, kwargs)
     if isempty(kwargs) && isempty(ctx.locals)
         structural = _jax_structural_call(ctx, f, positional)
         structural === nothing || return structural

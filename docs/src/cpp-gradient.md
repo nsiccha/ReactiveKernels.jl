@@ -39,6 +39,16 @@ exporter (`benchmark/cpp_export/export.py`) runs that pass, and the C it
 writes needs no plugin. Static libEnzyme `d446e665` or later is required, as
 for the derivative-rule adapters.
 
+A kernel that allocates an array and then writes into it in a loop, such as
+`out = zeros(length(c))` filled from another array, needs libEnzyme `cb5597b1`
+or later when it is compiled at `-O2`. When clang keeps the allocation's call
+out of line, as it does in a large kernel, and vectorizes the loop, it freezes
+the array's `{data, length}` pair. Earlier builds then abort in
+`invertPointerM` with `cannot find deal with ptr that isnt arg`, or report
+`Shadow of instruction is not phi`. Clang leaves no such freeze with
+`-fno-vectorize`, which `export.py` passes for llvm-cbe's sake. A
+backend-only reproducer is `benchmark/repro_enzyme_frozen_owned_pair.ll`.
+
 Enzyme's derivative of `lgamma` calls a `digamma` function (`digammaf` for
 `float`) that no C library provides. When the kernel translates `loggamma`,
 the source with a gradient entry defines them for Enzyme, computed as the
@@ -54,6 +64,25 @@ that links the same `digamma`, such as R's Rmath. Boost's and Rmath's differ
 in the last bits: for EpiNow2's density at 354 points the values were
 identical and 31 of 6663 gradient coordinates differed, by at most
 1.1e-15 × (1 + |∂|).
+
+## A sub-kernel's gradient
+
+A body that calls an `ad_value_and_gradient_kernel` callable, translated with
+`runtime = :portable`, emits the sub-kernel as a function of its own with the
+same kind of static Enzyme entry, and calls that entry where the body calls
+the callable (ReactiveKernels 0.1.553 and later). The active port is
+`enzyme_dup`, every other argument `enzyme_const`, so Enzyme differentiates
+only the sub-kernel, also inside the caller's loops. The other arguments,
+including a record of model data, cross by pointer without a copy. A nonzero
+status of the sub-kernel becomes the caller's status.
+
+Both functions are `static`, and their names start with the entry's name,
+such as `rk_step_lp_value_and_gradient` for an entry `step` and a WANT `lp`.
+Several emitted sources can therefore share one translation unit. Such a
+source compiles only with the Enzyme plugin, and `export.py` turns it into C
+that compiles without one. A source with its own `gradient` entry cannot call
+the callable: Enzyme would differentiate a nested Enzyme call. The active port
+and the WANT are `Float64` or `Float32` scalars or vectors, as for the entry.
 
 ## Limits
 

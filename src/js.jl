@@ -1532,6 +1532,12 @@ end
 
 function _js_call!(ir::_JsIR, f, args::Vector{Any}, T)
     mod = ir.fn.mod
+    # A sub-kernel's value and gradient needs the backend's own AD, which no
+    # JavaScript module has (`ad_value_and_gradient_kernel`).
+    f isa ADValueAndGradientKernel && throw(JSEmissionError(
+        "an ad_value_and_gradient_kernel has no JavaScript translation: a JavaScript " *
+        "module has no automatic differentiation; jax_source and " *
+        "cpp_source(runtime = :portable) translate it"))
     v = _js_function_call(ir, f, args, T)
     v === nothing || return v
     if f === Core.kwcall && length(args) >= 2 && _js_type(args[1]) <: NamedTuple &&
