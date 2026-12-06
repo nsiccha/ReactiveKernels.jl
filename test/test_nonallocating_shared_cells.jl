@@ -224,10 +224,15 @@ end
         args = (x, y, 0.3)
         k = prepare_nonallocating(spec, args...; have=(:x, :y, :a), want=:total)
         code = string(code_expr(k))
-        # `mu` is one step's buffer in both spellings.
-        @test occursin(name === :declared ?
-            r"\bmu = ReactiveKernels\._cell_array_as\(AbstractVector, __cache_apply__\(" :
-            r"\bmu = __cache_apply__\(", code)
+        # `mu`'s broadcast is one step's buffer in both spellings; declared,
+        # the declaration converts that step's value
+        # (`_nonalloc_declared_broadcast!`, RK 0.1.550).
+        if name === :declared
+            m = match(r"\bmu = ReactiveKernels\._cell_array_as\(AbstractVector, (var\"[^\"]+\"|[^\s(),]+)\)", code)
+            @test m !== nothing && occursin(m.captures[1] * " = __cache_apply__(", code)
+        else
+            @test occursin(r"\bmu = __cache_apply__\(", code)
+        end
         @test k(args...) ≈ stored_value(args...) atol=1e-12
         @test k(args...) ≈ prepare(spec)(args...) atol=1e-12
         da = prepare_ad(k, backend, args...; active=:a)
