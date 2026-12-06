@@ -354,22 +354,29 @@ end
         reference = [[0.0, 0.1, 0.2], [0.3], Float64[]])
     u = [0.3, log(0.8)]
     a = u[1]
-    computed = _aps_law_cell(:(retained = reference[i] .* (1 + a)),
-        :(y[i] .~ LogDensity.(_aps_shifted, loc, retained, sigma)))
+    computed_cell(law) = _aps_law_cell(:(retained = reference[i] .* (1 + a)), law)
+    computed = (computed_cell(:(y[i] .~ LogDensity.(_aps_shifted, loc, retained, sigma))),
+        computed_cell(:(y[i] .~ Normal.(loc .- retained, sigma))))
     # A reader's cells as the law argument.
-    reader = quote
+    reader_cell(law) = quote
         a ~ Normal(0, 0.7)
         sigma ~ Exponential(0.9)
         locs = _aps_reader(x, a)
         @plate for i in eachindex(x)
-            y[i] .~ LogDensity.(_aps_shifted, locs[i], 0.0, sigma)
+            $law
         end
     end
-    # The same law reading its per-index data directly: they shape each cell.
-    direct = _aps_law_cell(:(y[i] .~ LogDensity.(_aps_shifted, x[i] .* a, reference[i], sigma)))
-    for source in (computed, reader, direct)
+    reader = (reader_cell(:(y[i] .~ LogDensity.(_aps_shifted, locs[i], 0.0, sigma))),
+        reader_cell(:(y[i] .~ Normal.(locs[i], sigma))))
+    # Direct per-index arguments may themselves lower to collected plates.
+    # Compare against the equivalent family rather than assuming that the
+    # absent stand-in carries the law's eventual runtime cell dimensions.
+    direct = (_aps_law_cell(:(y[i] .~ LogDensity.(_aps_shifted, x[i] .* a, reference[i], sigma))),
+        _aps_law_cell(:(y[i] .~ Normal.(x[i] .* a .- reference[i], sigma))))
+    @testset "$label" for (label, (source, family)) in
+            ((:computed, computed), (:reader, reader), (:direct, direct))
         # The reader's model reads no reference values.
-        train, design = source === reader ?
+        train, design = label === :reader ?
             (Base.structdiff(train0, (; reference = 0)), Base.structdiff(design0, (; reference = 0))) :
             (train0, design0)
         base = lower_rkppl(source, train; conditioned = (:y,), mod = @__MODULE__)
@@ -377,29 +384,28 @@ end
         built = build_kernel(fit)
         @test fit.columns[:y] == train.y
         unbound = lower_rkppl(source, design; conditioned = (:y,), mod = @__MODULE__)
+        family_unbound = lower_rkppl(family, design; conditioned = (:y,), mod = @__MODULE__)
+        # Declare the control's known vector rank: a family may not infer
+        # a helper's array result when its location is an identity read.
+        # All three caller-law routes below must establish that rank.
+        control = bind_data(family_unbound, design; response_cell_ranks = (y = 1,))
         for bound in (bind_data(unbound, design; response_cell_ranks = Dict(:y => 1)),
                 bind_data(unbound, design), bind_data(fit, design))
             y = bound.columns[:y]
             @test y isa ReactiveKernelsPPL._AbsentCells{Vector{Float64}}
             @test length(y) == length(design.x)
-            source === direct && @test size.(y) == size.(design.x)
+            @test typeof(y) === typeof(control.columns[:y])
+            @test size.(y) == size.(control.columns[:y])
             # The fit's graph declares one vector per index for `y` and
             # accepts the stand-in: its cell values evaluate on the design.
             cut = Base.invokelatest(ReactiveKernels.prepare, built.spec;
                 have = (:unconstrained, _aps_ports(bound)...), want = :locs)
             @test Base.invokelatest(cut, u, _aps_data(bound)...) ≈ design.x .* a
         end
-        # A declared rank above the per-index data's pads their shapes; one
-        # below them is refused, as for a family's cell.
-        if source === direct
-            padded = bind_data(unbound, design; response_cell_ranks = (y = 2,))
-            @test size.(padded.columns[:y]) == [(3, 1), (1, 1), (0, 1)]
-            matrices = (; x = [reshape(xi, :, 1) for xi in design.x],
-                reference = [reshape(r, :, 1) for r in design.reference])
-            @test_throws "exceed the declared cell rank 1" bind_data(
-                lower_rkppl(source, matrices; conditioned = (:y,), mod = @__MODULE__),
-                matrices; response_cell_ranks = (y = 1,))
-        end
+        padded = bind_data(unbound, design; response_cell_ranks = (y = 2,))
+        family_padded = bind_data(family_unbound, design; response_cell_ranks = (y = 2,))
+        @test padded.columns[:y] isa ReactiveKernelsPPL._AbsentCells{Matrix{Float64}}
+        @test size.(padded.columns[:y]) == size.(family_padded.columns[:y])
         @test_throws "rank-2 array" bind_data(base, train; response_cell_ranks = (y = 2,))
         @test_throws "dotted plate" bind_data(unbound, design; response_cell_ranks = (locs = 1,))
     end
