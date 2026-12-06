@@ -9,12 +9,15 @@ Its `main` returns 0 exactly when that derivative is 3.
 Clang `-O2` leaves such a freeze in RK's portable C++. A kernel allocates an
 array with `rk_cpp::filled`, which returns `{nullptr, 0}` on an error path,
 and a later loop writes into it, for example `out = zeros(length(c))` written
-from another array the kernel owns. The InstCombine run after the loop
-vectorizer then freezes the whole returned pair (`freeze { ptr, i64 }`), and
-the loop's stores reach the data through that freeze. With `-fno-vectorize`
-clang leaves no such freeze. `test/test_value_and_gradient.jl` compiles an
-`ad_value_and_gradient_kernel` sub-kernel of this shape at `-O2` and checks
-that the freeze is there.
+from another array the kernel owns. When the call to `rk_cpp::filled` stays
+out of line, as it does in a large kernel, the loop vectorizer compares the
+data pointer with the other array's at run time. The InstCombine run after it
+then freezes the whole returned pair (`freeze { ptr, i64 }`), and the loop's
+stores reach the data through that freeze. With `-fno-vectorize` clang leaves
+no such freeze. `test/test_value_and_gradient.jl` compiles an
+`ad_value_and_gradient_kernel` sub-kernel of this shape at `-O2`, with
+`-mllvm -inline-threshold=150` so that its small kernel keeps the call out of
+line too, and checks that the freeze is there.
 
 On 2026-12-06, `opt-21` (Ubuntu LLVM 21.1.8) with a Release LLVM 21 plugin
 built from native Enzyme dogfood `d446e66557f6cdb37fce2f3e4f5267a171b77884`

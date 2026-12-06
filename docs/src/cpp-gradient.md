@@ -41,8 +41,9 @@ for the derivative-rule adapters.
 
 A kernel that allocates an array and then writes into it in a loop, such as
 `out = zeros(length(c))` filled from another array, needs libEnzyme `5cc55d77`
-or later when it is compiled at `-O2`. There, clang freezes the array's
-`{data, length}` pair after vectorizing the loop. Earlier builds then abort in
+or later when it is compiled at `-O2`. When clang keeps the allocation's call
+out of line, as it does in a large kernel, and vectorizes the loop, it freezes
+the array's `{data, length}` pair. Earlier builds then abort in
 `invertPointerM` with `cannot find deal with ptr that isnt arg`, or report
 `Shadow of instruction is not phi`. Clang leaves no such freeze with
 `-fno-vectorize`, which `export.py` passes for llvm-cbe's sake. A

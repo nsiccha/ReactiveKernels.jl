@@ -65,8 +65,9 @@ end
 end
 # A sub-kernel that writes arrays it allocates: the broadcast and `zeros` are
 # arrays the sub-kernel owns, and a loop writes one from the other. Compiled
-# at -O2, clang freezes such an array's {data, length} pair, which static
-# Enzyme before libEnzyme 5cc55d77 cannot differentiate through.
+# at -O2 with the allocation's call out of line, clang freezes such an array's
+# {data, length} pair, which static Enzyme before libEnzyme 5cc55d77 cannot
+# differentiate through.
 # lp = -2 Σ w q², so its gradient is -4 w q and a step multiplies q by 1 - 4 eps w.
 @kernel vg_owned(q::Vector{Float64}, w::Vector{Float64}) = begin
     lp = begin
@@ -281,15 +282,19 @@ end
                 check_library(exported)
             end
         end
-        # `vg_owned_steps`, in a translation unit of its own: at -O2 clang
-        # freezes the {data, length} pair of an array the sub-kernel allocates
-        # and then writes. libEnzyme before 5cc55d77 aborts on that freeze
+        # `vg_owned_steps`, in a translation unit of its own. At -O2 clang
+        # freezes the {data, length} pair `rk_cpp::filled` returns when the
+        # call stays out of line and the loop writing the array vectorizes.
+        # In a large sub-kernel, one with dozens of allocations, the call stays
+        # out of line at clang's default inline threshold (225), which inlines
+        # it into this small one; -mllvm -inline-threshold=150 keeps it out of
+        # line here too. libEnzyme before 5cc55d77 aborts on that freeze
         # (`cannot find deal with ptr that isnt arg`); the backend-only
         # reproducer is benchmark/repro_enzyme_frozen_owned_pair.ll.
         mktempdir() do dir
             file = joinpath(dir, "vgo.cpp")
             write(file, owned_source)
-            run(`$clang -std=c++17 -O2 -fPIC -fno-exceptions -S -emit-llvm $file -o $(joinpath(dir, "p.ll"))`)
+            run(`$clang -std=c++17 -O2 -mllvm -inline-threshold=150 -fPIC -fno-exceptions -S -emit-llvm $file -o $(joinpath(dir, "p.ll"))`)
             @test occursin("freeze { ptr, i64 }", read(joinpath(dir, "p.ll"), String))
             ok = success(pipeline(`$opt -load-pass-plugin=$plugin -passes=preserve-nvvm,enzyme -S $(joinpath(dir, "p.ll")) -o $(joinpath(dir, "e.ll"))`;
                 stderr = joinpath(dir, "enzyme.log")))
