@@ -56,6 +56,17 @@ function sources(runtime)
      for (name, spec) in pairs(merge(MASKS, SCALARS))]
 end
 
+# Outputs start as values the call must overwrite. `ccall` argument types are
+# static, so each element type takes its own method.
+sentinel(expected::Vector{Bool}) = .!expected
+sentinel(expected::Vector{Float64}) = fill(-99.0, length(expected))
+portable_mask(pointer, a, b, out::Vector{T}, count) where {T} = ccall(pointer, Cint,
+    (Ptr{Cdouble}, Int64, Ptr{Cdouble}, Int64, Ptr{T}, Int64, Ref{Int64}),
+    a, length(a), b, length(b), out, length(out), count)
+exception_mask(pointer, a, b, out::Vector{T}) where {T} = ccall(pointer, Int64,
+    (Ptr{Cdouble}, Int64, Ptr{Cdouble}, Int64, Ptr{T}, Int64),
+    a, length(a), b, length(b), out, length(out))
+
 function compiled(f, runtime)
     compiler = Sys.which("c++")
     compiler === nothing && return @test_skip "a C++17 compiler is needed for compiled Bool operator checks"
@@ -75,17 +86,13 @@ end
 
 @testset "C++ Bool &, | and xor keep Julia's Bool" begin
     # The C++ operation is cast back to bool, as Julia's result type.
-    @test occursin("static_cast<bool>((", cpp_source(scalar_and; want=:result, runtime=:portable))
+    @test occursin(r"static_cast<bool>\(\w+ & \w+\)", cpp_source(scalar_and; want=:result, runtime=:portable))
 
     compiled(:portable) do handle
         for (name, spec) in pairs(MASKS), (a, b) in FIXTURES
-            pointer = Libdl.dlsym(handle, Symbol(:bp_, name))
             expected = prepare(spec; want=:result)(a, b)
-            T = eltype(expected)
-            out, count = fill(T === Bool ? true : -99.0, length(expected)), Ref(Int64(-1))
-            @test ccall(pointer, Cint,
-                (Ptr{Cdouble}, Int64, Ptr{Cdouble}, Int64, Ptr{T}, Int64, Ref{Int64}),
-                a, length(a), b, length(b), out, length(out), count) == 0
+            out, count = sentinel(expected), Ref(Int64(-1))
+            @test portable_mask(Libdl.dlsym(handle, Symbol(:bp_, name)), a, b, out, count) == 0
             @test count[] == length(expected)
             @test out == expected
         end
@@ -101,11 +108,8 @@ end
     compiled(:exceptions) do handle
         for (name, spec) in pairs(MASKS), (a, b) in FIXTURES
             expected = prepare(spec; want=:result)(a, b)
-            T = eltype(expected)
-            out = fill(T === Bool ? true : -99.0, length(expected))
-            @test ccall(Libdl.dlsym(handle, Symbol(:be_, name)), Int64,
-                (Ptr{Cdouble}, Int64, Ptr{Cdouble}, Int64, Ptr{T}, Int64),
-                a, length(a), b, length(b), out, length(out)) == length(expected)
+            out = sentinel(expected)
+            @test exception_mask(Libdl.dlsym(handle, Symbol(:be_, name)), a, b, out) == length(expected)
             @test out == expected
         end
         for (name, spec) in pairs(SCALARS), x in (false, true), y in (false, true)
