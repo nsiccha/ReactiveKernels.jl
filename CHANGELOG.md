@@ -28,6 +28,21 @@ are recorded in the git history only.
   in the checked loop and each cell boxed it. The arm's function now holds the
   body of that call: the same condition, the same one arm, the same fallback
   for a condition that is no `Bool`.
+- A plan leaves out a call's argument check where it proves the arguments:
+  each is declared with a subtype of the formal's type, or a selected check of
+  a call whose body holds this call asserts it. A typed local of an endpoint
+  (`z::Float64 = standardized(x)` in a law's `logpdf`) is declared under the
+  name the endpoint's body gives it (`logpdf__z`), as a typed local of any
+  kernel is, so a call that takes it is proven too. An endpoint's call of a
+  typed kernel with an owner value or such a local is guarded where the
+  endpoint's own graph is built, where neither carries a declaration; its
+  check ran in every cell of a plate over the object and kept the plate's
+  checked loop, and a plan that proves the arguments now drops it. Like a
+  caller's typed assignment of a call's result, such a local keeps its
+  conversion from that result: a plan lists it as one recipe (`logpdf__z`),
+  and the program shows the conversion. A check whose argument is not proven,
+  such as a `Matrix{Float32}` that reaches a `Matrix{Float64}` formal through
+  a middle kernel, still runs.
 
 - When several requested outputs share only supplied inputs, the planner
   searches their independent recipe graphs separately. Preparing a density
