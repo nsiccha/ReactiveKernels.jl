@@ -4331,23 +4331,42 @@ end
 
 # Static evidence starts before broadcastable; runtime guard reflection starts
 # after it. Do not infer the projected type from the source container alone.
-function _plate_contract_argument_type(T, atomic::Bool)
+function _plate_contract_argument_type(T, atomic::Bool; elide_read::Bool = false)
     atomic && return T
     T isa Type || return Any
     element = _plate_guard_argument_type(T)
     element === Any && (element = _plate_contract_range_element(T))
-    element === Any && (element = _plate_contract_array_element(T))
+    if element === Any
+        element = _plate_contract_array_element(T)
+        elide_read && element !== Any && !_plate_contract_array_read_elidable(T) &&
+            return Any
+    end
     element === Any && return Any
     _promote_op(Base.broadcastable, T) === T ? element : Any
 end
 
-# A native `Array` with a concrete element type holds elements of exactly that
-# type, read from its parameter, as a ragged data column `Vector{Vector{Bool}}`
-# gives each cell a `Vector{Bool}`. Static evidence only: the runtime guard
-# reflection (`_plate_guard_argument_type`) still admits primitive numbers.
+# An Array's parameter describes its storage, not a custom getindex method.
+# Infer the actual Cartesian read without reading a representative element.
+# This proves only the returned type: an otherwise correctly typed read can
+# still throw (including an uninitialized reference slot) or have effects.
 _plate_contract_array_element(::Type) = Any
-_plate_contract_array_element(::Type{Array{E,N}}) where {E,N} =
-    isconcretetype(E) ? E : Any
+function _plate_contract_array_element(::Type{Array{E,N}}) where {E,N}
+    isconcretetype(E) || return Any
+    _promote_op(_plate_read, Array{E,N}, CartesianIndex{N}) === E ? E : Any
+end
+
+# The dimensional scheduler may omit an unused cell input along with its
+# redundant check. Only do that when its in-bounds read is itself removable;
+# otherwise the embedded cell binds its arguments before entering the body.
+# Composition can still use the returned-type evidence above for ragged data.
+function _plate_contract_array_read_elidable(::Type{Array{E,N}}) where {E,N}
+    found = _plate_condition_effects(
+        Tuple{typeof(_plate_first_reads),Tuple{Array{E,N}},CartesianIndex{N}},
+        Base.get_world_counter(); refine_nothrow = true)
+    found !== nothing && found.nothrow &&
+        Core.Compiler.is_effect_free(found.effects) &&
+        Core.Compiler.is_terminates(found.effects)
+end
 
 # Base's integer-indexed ranges are covered explicitly by static evidence: a
 # cell reads one element of the range's element type, read from the type's
@@ -5726,7 +5745,10 @@ Base.@nospecializeinfer function _plate_cell_types!(
     # with declarations inside its execution scope.
     arguments = contract_types === nothing ? nothing :
         Any[_plate_contract_argument_type(T, i in atomic) for (i, T) in enumerate(contract_types)]
-    nested = (!_plate_guards_proven(inner, arguments) ||
+    guard_arguments = contract_types === nothing ? nothing :
+        Any[_plate_contract_argument_type(T, i in atomic; elide_read = true)
+            for (i, T) in enumerate(contract_types)]
+    nested = (!_plate_guards_proven(inner, guard_arguments) ||
               any(r -> r.op isa _AuthoredPlateOp, inner.recipes)) ?
         _plate_nested_native!(runtime_ops, runtime_recipes, inner_kernel,
             Any[plate_type_exprs[canon_id(inner.graph, v.id)] for v in inner.have],
