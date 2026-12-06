@@ -225,12 +225,32 @@ end
 # at its original call site (including its exceptions and dispatch).
 # The lowering keeps this work inside the nonempty-plate guard. Lazy cell
 # arms retain their original helper, so reverse mode never multiplies an
-# unused overflowing exponential by a zero adjoint.
+# unused overflowing exponential by a zero adjoint; a lazy denominator's arm
+# reads only a finite part (`_rk_div_by_unit_scale`, below).
 @_record_source @inline _rk_div_by_scale(f, x) = nothing
 @_record_source @inline _rk_div_by_scale(f::_RwExp, x::Base.IEEEFloat) = _rk_inv_of(f, x)
 @_record_source @inline _rk_div_by_of(y, f, x, scale) = _rk_div_by_of(y, f, x)
 @_record_source @inline _rk_div_by_of(y::Real, ::_RwExp, x::Base.IEEEFloat,
                                     scale::Base.IEEEFloat) = y * scale
+
+# A unit-scaled reciprocal `1 / (c * exp(x))` runs before a plate's cells
+# only where it is finite: there `ok`, and each cell reads `scale`, the same
+# number its own call computes. Elsewhere each cell computes its own
+# reciprocal, as the literal does. In a lazy denominator's arm
+# (`_rw_div_conditional`) only the cells that select the arm read it, so when
+# none does, reverse mode multiplies a zero adjoint by a finite number, never
+# by an overflowed exponential. Built-in floats only.
+@_record_source @inline _rk_div_by_unit_scale(c, f, x) = nothing
+@_record_source @inline _rk_div_by_unit_scale(c::Real, ::_RwExp, x::Base.IEEEFloat) =
+    _rk_finite_exp(-convert(_rw_float(c, x), x))
+# `exp(t)` where it is finite: `log(floatmax)` itself may round up, so the
+# bound is strict, and a NaN `t` is not below it.
+@_record_source @inline _rk_finite_exp(t::Base.IEEEFloat) =
+    t < log(floatmax(t)) ? (ok = true, scale = exp(t)) : (ok = false, scale = zero(t))
+@_record_source @inline _rk_div_by_unit_of(y, c, f, x, part) = _rk_div_by_unit_of(y, c, f, x)
+@_record_source @inline _rk_div_by_unit_of(y::Real, c::Real, f::_RwExp, x::Real,
+                                         part::NamedTuple{(:ok, :scale)}) =
+    part.ok ? y * part.scale / c : _rk_div_by_unit_of(y, c, f, x)
 
 # `f(x)^k`: a literal integer power as Julia lowers it (`literal_pow`), any
 # other power as a call of `^`.
@@ -1004,7 +1024,9 @@ function _rw_rule_inv(outer::_RwView, ctx, env)
     hit = _rw_unary(only(outer.args), ctx, env, outer, _rw_is_exp)
     hit === nothing ? nothing : _rw_emit(ctx, outer, :_rk_inv_of, _rw_ref(hit[1].f), hit[2])
 end
-function _rw_rule_div(outer::_RwView, ctx, env)
+# `lazy` is the context around a lazy denominator's choice
+# (`_rw_div_conditional`), whose arm is `outer`.
+function _rw_rule_div(outer::_RwView, ctx, env; lazy = nothing)
     length(outer.args) == 2 || return nothing
     conditional = _rw_div_conditional(outer, ctx, env)
     conditional === nothing || return conditional
@@ -1018,8 +1040,16 @@ function _rw_rule_div(outer::_RwView, ctx, env)
                                       (inner.args[2], inner.args[1])
         unit = _rw_unary(y, ctx, env, outer, _rw_is_exp)
         unit !== nothing && _rw_movable(unit[2], def, ctx, env) || return nothing
-        return _rw_emit(ctx, outer, :_rk_div_by_unit_of, outer.args[1], c,
-                        _rw_ref(unit[1].f), unit[2])
+        f = _rw_ref(unit[1].f)
+        # The reciprocal's finite part before the nearest plate's cells
+        # (`_rk_div_by_unit_scale`), that plate's as seen around a lazy
+        # denominator's choice in its arm.
+        around = lazy === nothing ? ctx : lazy
+        part = outer.broadcast || !around.parts ? nothing :
+            _rw_loop_part(around, env, :_rk_div_by_unit_scale, Any[c, f, unit[2]])
+        return part === nothing ?
+            _rw_emit(ctx, outer, :_rk_div_by_unit_of, outer.args[1], c, f, unit[2]) :
+            _rw_emit(ctx, outer, :_rk_div_by_unit_of, outer.args[1], c, f, unit[2], part)
     end
     f, x = _rw_ref(hit[1].f), hit[2]
     scale = outer.broadcast ? nothing : _rw_loop_scale(ctx, env, f, x)
@@ -1030,7 +1060,9 @@ end
 # Distribute a division over its inline lazy denominator only when an arm
 # has a stable rewrite. Evaluate the numerator first and once, as the call
 # did, and retain the condition and each denominator inside its own arm.
-# No arm's reciprocal may move before this choice.
+# No arm's reciprocal may move before this choice, except a unit-scaled
+# exponential's where it is finite (`_rk_div_by_unit_scale`): the cells
+# that select its arm then read it, and the others never computed it.
 function _rw_div_conditional(outer::_RwView, ctx, env)
     outer.broadcast && return nothing
     denominator = outer.args[2]
@@ -1047,7 +1079,7 @@ function _rw_div_conditional(outer::_RwView, ctx, env)
     localctx = _RwContext(ctx.recipes, ctx.counts, ctx.params, ctx.reads,
                           ctx.hoisted, _RwLoop[_rw_barrier()], ctx.parts,
                           ctx.vectorize_cells, ctx.named)
-    rewritten = Any[_rw_rule_div(_RwView(/, Any[name, arm], false), localctx, env)
+    rewritten = Any[_rw_rule_div(_RwView(/, Any[name, arm], false), localctx, env; lazy = ctx)
                     for arm in arms]
     all(isnothing, rewritten) && return nothing
     results = Any[r === nothing ? Expr(:call, GlobalRef(Base, :/), name, arm) : r
