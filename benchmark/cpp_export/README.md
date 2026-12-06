@@ -221,7 +221,9 @@ and calls the entry points, for the same target and sysroot, and names every
 library, such as the math library, compiler-rt builtins and wasi-libc. The
 manifest records each link input's path and SHA-256, checked again after the
 link, the exports, the flags and the module's digest. wasm-ld prints nothing
-on a clean link; the driver repeats any warning it gives.
+on a clean link; the driver repeats any warning it gives. wasm-ld also writes
+`NAME` into the module's `name` section, so the same inputs give the same
+bytes only under the same `NAME`.
 
 ```sh
 python3 benchmark/cpp_export/export.py model.cpp /scratch/new-export \
