@@ -16,6 +16,18 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.549
+
+`cpp_source` keeps `&`, `|` and `xor` of two `Bool` operands a C++ `bool`,
+in both runtimes. C++ promotes `bool & bool` to `int`, so such a value, a
+`Bool` in Julia, failed to compile wherever its C++ type is deduced: under
+`runtime=:portable`, storing it into a `Bool` vector, from a broadcast such as
+`(a .> 0.5) .& (b .> 0.5)` or an indexed write `m[i] = x & y`, stopped the
+compiler with `no matching function for call to 'store'`. The emitted
+expression is now cast back to `bool`. Both operands are still evaluated, as
+Julia's `&` and `|` do; a `Bool` combined with an integer keeps the integer
+result, unchanged.
+
 ## 0.1.548
 
 `cpp_entry(spec; have, want, types, name, gradient)` translates a cut once
