@@ -16,6 +16,25 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.546
+
+`cpp_source(spec; ..., runtime = :portable, gradient = :q)` also emits a
+value-and-gradient entry, `int name_gradient(<inputs>, T* value, T*
+q_gradient)`, beside the unchanged `name`. `gradient` names one HAVE port or
+an ordered tuple of them; their derivatives follow in that order. The entry
+returns the primal's status, writes the value and the derivatives, and on a
+nonzero status leaves the value unchanged and every derivative zero. It asks
+static Enzyme for the ordinary reverse derivative of the generated primal,
+with the named ports active and everything else constant, so the source
+compiles only with the Enzyme plugin (libEnzyme `d446e665` or later); the
+maintained exporter's C needs none. When the kernel translates `loggamma`, the
+source defines the `digamma` (and `digammaf`) that Enzyme's derivative of
+`lgamma` calls, with internal linkage, from the Boost.Math translation of
+`SpecialFunctions.digamma`. A consumer no longer writes its own
+`__enzyme_autodiff` entry or `digamma`. The exception runtime and the
+aggregate record ABI raise an error for `gradient`. See the C++ gradient
+entries guide.
+
 ## 0.1.545
 
 The maintained C++ exporter, `benchmark/cpp_export/export.py`, compiles for
