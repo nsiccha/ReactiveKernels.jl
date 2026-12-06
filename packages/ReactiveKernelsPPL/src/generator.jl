@@ -3334,16 +3334,18 @@ function _mixture_graph_component_call(component, inputs, y)
         ports = _float64_port.(ports)
         y = _float64_port(y)
         head = component.builtin
-        if _symbol_in(head, (:Normal, :Cauchy))
-            length(ports) <= 2 || throw(ContractValidationError("$head takes at most two arguments"))
-            mu = isempty(ports) ? 0.0 : ports[1]
-            sigma = length(ports) < 2 ? 1.0 : ports[2]
-            object = head === :Normal ? :normal : :cauchy
-            return Expr[:($sigma > 0 ? $object($mu, $sigma).logpdf($y) : -Inf)]
-        end
-        length(ports) == 3 || throw(ContractValidationError("StudentT takes degrees of freedom, location and scale"))
-        nu, mu, sigma = ports
-        return Expr[:($nu > 0 && $sigma > 0 ? student_t($nu, $mu, $sigma).logpdf($y) : -Inf)]
+        family = _PARAM_FAMILIES[head]
+        length(ports) == SAMPLED_ARITY[family] || throw(ContractValidationError(
+            "$head takes $(SAMPLED_ARITY[family]) arguments, got $(length(ports))"))
+        density = _family_logpdf_expr(family, ports, y;
+            float64_variate = true, float64_args = ports)
+        # A scale, shape or degrees of freedom outside its domain makes the
+        # whole mixture impossible; the guard is lazy, so the kernel never
+        # sees it.
+        guards = [:($port > 0) for (j, port) in enumerate(ports)
+            if _distribution_role(head, j, length(ports)) in _POSITIVE_DISTRIBUTION_ROLES]
+        isempty(guards) && return Expr[density]
+        return Expr[:($(foldl((a, b) -> :($a && $b), guards)) ? $density : -Inf)]
     end
     graph = _external_graph_density(args)
     return _external_graph_density_call(graph,
