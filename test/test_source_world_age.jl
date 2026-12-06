@@ -327,4 +327,68 @@ end
         end
     end
 end
+
+# Julia's hygiene qualification of a recipe source is kept per source, capture
+# names and module (`_kernel_hygienic_source`); each build still compiles its
+# companion and reads the bindings of its own time. A name the module defines
+# only after a first build, and a global rebound between builds, are read anew.
+module LateSourceBindings end
+
+function late_source_kernel()
+    Core.eval(LateSourceBindings, Expr(:macrocall,
+        GlobalRef(ReactiveKernels, Symbol("@kernel")), LineNumberNode(1),
+        :(late_source(x) = begin
+            result = late_scale(x) + late_offset
+            return result
+        end)))
+end
+
+has_leaf(ex, value) = ex === value || (ex isa Expr && any(a -> has_leaf(a, value), ex.args))
+
+@testset "kept source qualification reads current bindings" begin
+    Core.eval(LateSourceBindings, :(late_scale(x) = 2 * x))
+    Core.eval(LateSourceBindings, :(late_offset = 1.0))
+    first_kernel = Base.invokelatest(prepare, Base.invokelatest(late_source_kernel))
+    @test Base.invokelatest(first_kernel, 3.0) == 7.0
+    kept = length(ReactiveKernels._HYGIENIC_SOURCES)
+    # Authoring the same source again expands no new source.
+    again = Base.invokelatest(prepare, Base.invokelatest(late_source_kernel))
+    @test length(ReactiveKernels._HYGIENIC_SOURCES) == kept
+    @test Base.invokelatest(again, 3.0) == 7.0
+    # A global rebound between builds (no new world) and a method redefined
+    # (a new world) reach the next build, and the kernel prepared before.
+    Core.eval(LateSourceBindings, :(late_offset = -1.0))
+    Core.eval(LateSourceBindings, :(late_scale(x) = 3 * x))
+    rebound = Base.invokelatest(prepare, Base.invokelatest(late_source_kernel))
+    @test Base.invokelatest(rebound, 3.0) == 8.0
+    @test only(only(Base.invokelatest(Enzyme.autodiff, Enzyme.Reverse, rebound,
+        Enzyme.Active, Enzyme.Active(3.0)))) == 3.0
+    @test Base.invokelatest(first_kernel, 3.0) == 8.0
+    # A kept entry is the expansion's own: editing the authored source
+    # afterwards changes no later build of the original source.
+    source = :((x,) -> late_scale(x) + late_offset)
+    original = copy(source)
+    kept_source = ReactiveKernels._kernel_hygienic_source(source, (), Any[:x],
+                                                          LateSourceBindings)
+    source.args[2] = :(late_offset)
+    @test isequal(ReactiveKernels._kernel_hygienic_source(
+        original, (), Any[:x], LateSourceBindings), kept_source)
+    # A source that merely has the same `isequal` tree is not the kept one.
+    integer = ReactiveKernels._kernel_hygienic_source(
+        :((x,) -> x + 1), (), Any[:x], LateSourceBindings)
+    float = ReactiveKernels._kernel_hygienic_source(
+        :((x,) -> x + 1.0), (), Any[:x], LateSourceBindings)
+    @test has_leaf(float, 1.0) && !has_leaf(float, 1)
+    @test has_leaf(integer, 1) && !has_leaf(integer, 1.0)
+    # A macro's expansion depends on the world: one in a quote's interpolation
+    # is expanded again after the macro is redefined.
+    Core.eval(LateSourceBindings, :(macro late_macro(x) esc(:($x + 1)) end))
+    quoted = :((x,) -> $(Expr(:quote, :(y + $(Expr(:$, :(@late_macro x)))))))
+    before = Base.invokelatest(ReactiveKernels._kernel_hygienic_source,
+                               quoted, (), Any[:x], LateSourceBindings)
+    Core.eval(LateSourceBindings, :(macro late_macro(x) esc(:($x + 2)) end))
+    after = Base.invokelatest(ReactiveKernels._kernel_hygienic_source,
+                              quoted, (), Any[:x], LateSourceBindings)
+    @test occursin("+ 1", string(before)) && occursin("+ 2", string(after))
+end
 end

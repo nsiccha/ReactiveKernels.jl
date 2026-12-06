@@ -1034,7 +1034,55 @@ end
 
 kernel_spec(obj::KernelObjectSpec) = _kernel_object_owner_spec(obj)
 
+# The full spec of a kernel object: every endpoint template and bound child
+# kernel merged into one graph.
+#
+# Building it compiles the templates' source companions and prepares their
+# branch arms: about 60 ms for the location-scale `Normal` law that the Wren
+# announcement models' priors use, more than half of building one of those
+# models, and every build of a model that uses a law built it again. The spec
+# is a function of the object, which is immutable, and of the methods its
+# templates call (a bound kernel reaches it only as a bound object's endpoint,
+# read from that object's spec), so it is kept per object for the world the
+# calling task runs in; another world builds it again. Each caller gets the spec with graph and
+# port containers of its own (`_kernel_spec_own_containers`), so what one
+# caller adds to them leaves the others', and `extract` still answers a new
+# graph for every call. They share the recipes, values and operations, all
+# immutable, as builds replayed from one `KernelBuildCache` share theirs.
+# Nothing is kept while Julia writes a package image.
+const _OBJECT_FULL_SPECS = IdDict{Any,Tuple{UInt,KernelSpec}}()
+const _OBJECT_FULL_SPECS_LOCK = ReentrantLock()
+const _OBJECT_FULL_SPECS_LIMIT = 256
+
 Base.@nospecializeinfer function _kernel_object_full_spec(@nospecialize(object))
+    ccall(:jl_generating_output, Cint, ()) == 0 ||
+        return _kernel_object_built_full_spec(object)
+    world = _task_world()
+    kept = @lock _OBJECT_FULL_SPECS_LOCK get(_OBJECT_FULL_SPECS, object, nothing)
+    kept !== nothing && first(kept) == world &&
+        return _kernel_spec_own_containers(last(kept))
+    full = _kernel_object_built_full_spec(object)
+    @lock _OBJECT_FULL_SPECS_LOCK begin
+        length(_OBJECT_FULL_SPECS) >= _OBJECT_FULL_SPECS_LIMIT && empty!(_OBJECT_FULL_SPECS)
+        _OBJECT_FULL_SPECS[object] = (world, full)
+    end
+    _kernel_spec_own_containers(full)
+end
+
+# `spec` with graph and port containers of its own over the same values and
+# recipes, and with no bound preparations yet.
+Base.@nospecializeinfer function _kernel_spec_own_containers(@nospecialize(spec::KernelSpec))
+    g = spec.graph
+    graph = Graph(copy(g.values), copy(g.recipes),
+                  Dict{ValueId,Vector{Int}}(id => copy(indices) for (id, indices) in g.producers),
+                  copy(g.aliases), g.version, nothing, copy(g.checks))
+    signature = spec.call_signature
+    _kernel_new_instance(KernelSpec{typeof(signature)},
+        (graph, copy(spec.ports), copy(spec.port_order), copy(spec.have_names),
+         copy(spec.want_names), signature, _KernelSpecIdentity()))::KernelSpec
+end
+
+Base.@nospecializeinfer function _kernel_object_built_full_spec(@nospecialize(object))
     skel = _kernel_object_skeleton(object)
     bindings = _kernel_object_bindings(object)
     templates = _kernel_endpoint_templates(skel)

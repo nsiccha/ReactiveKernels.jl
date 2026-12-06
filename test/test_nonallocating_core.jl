@@ -179,3 +179,27 @@ end
         @test get!(inst, statevalue(inst, ss)) == 6.0
     end
 end
+
+# Non-allocating preparation types its statements with `_static_type`, which
+# keeps each signature's inferred type for the world the calling task runs in
+# (`_inferred_return_type`). A call keeps one world throughout: a method it
+# defines answers only through `invokelatest`, and the call's own world keeps
+# its earlier answer afterwards.
+module StaticTypeWorlds
+retyped(x) = x
+end
+
+function retype_within_one_call(f)
+    before = ReactiveKernels._static_type(f, Int)
+    Core.eval(StaticTypeWorlds, :(retyped(x::Int) = Float64(x)))
+    (before, Base.invokelatest(ReactiveKernels._static_type, f, Int),
+     ReactiveKernels._static_type(f, Int))
+end
+
+@testset "static types follow the world they are asked in" begin
+    f = StaticTypeWorlds.retyped
+    @test ReactiveKernels._static_type(f, Int) === Int
+    @test retype_within_one_call(f) === (Int, Float64, Int)
+    @test Base.invokelatest(ReactiveKernels._static_type, f, Int) === Float64
+    @test Base.invokelatest(ReactiveKernels._static_type, f, Any) === Any
+end

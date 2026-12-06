@@ -10036,7 +10036,8 @@ function _lower_mixture_response(lhs, call, range, weights, evidence, ctx,
             !(c.args[1] isa Symbol && c.args[1] in (:Normal, :Bernoulli, :BernoulliLogit,
                 :Poisson, :PoissonLog, :Binomial, :BinomialLogit,
                 :NegativeBinomial2, :NegativeBinomial2Log, :Gamma, :GammaLog,
-                :Beta, :BetaLogit)), components)
+                :Beta, :BetaLogit)), components) ||
+            _distinct_plain_component_families(components)
         return _lower_graph_mixture_response(lhs, components, wraw, range,
             weights, evidence, ctx, predictors, pred_idx, coefuse)
     end
@@ -10122,6 +10123,21 @@ end
 # Graph-backed components have independent argument boundaries. Keep those
 # boundaries in the plan and compose the existing constructor mapping at
 # emission, exactly as for a standalone caller-owned density.
+# Continuous components that name different single-family constructors
+# (`Normal` with `Gamma`) have no one-family lowering; they compose through
+# their component graphs, as other heterogeneous components do. Link-named
+# spellings (`GammaLog`, `BetaLogit`) keep the single-family lowering, and
+# mixtures over discrete families keep its refusal: a probability mass and a
+# density do not mix.
+function _distinct_plain_component_families(components)
+    heads = Symbol[]
+    for c in components
+        _is_dotted_call(c) && c.args[1] in (:Normal, :Gamma, :Beta) || return false
+        push!(heads, c.args[1])
+    end
+    return length(unique(heads)) > 1
+end
+
 function _lower_graph_mixture_response(lhs, components, wraw, range, weights,
         evidence, ctx, predictors, pred_idx, coefuse)
     graphs = NamedTuple[]
