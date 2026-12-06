@@ -2,6 +2,7 @@ module MixtureComponentTests
 using Test, ReactiveKernels, ReactiveKernelsPPL
 using ReactiveKernelsDistributionKernels.DistributionKernelSources: normal
 import Distributions as D
+using Distributions: Gamma # unqualified, as a model names the single-family constructor
 import DifferentiationInterface as DI
 import Enzyme
 include(joinpath(pkgdir(ReactiveKernels), "test", "type_stability_audit.jl"))
@@ -47,6 +48,7 @@ function fixture(n; kind=:builtin, shared=false, weights=[0.8,0.2], scale=0.7,
     location = shared ? :a : :(a .+ b .* curved)
     other = kind === :builtin ? :(Cauchy.(mu, exp(s))) :
         kind === :student ? :(D.TDist.(exp(s))) :
+        kind === :gamma ? :(Gamma.(exp(s), 1.5)) :
         kind === :custom ? :(ShiftedLaw.(mu, s, b, 0.3)) :
         :(KeywordLaw.(mu; scale=exp(s)))
     ast = quote
@@ -68,6 +70,7 @@ function oracle(fx,u)
         mu = fx.shared ? a : a+b*sin(fx.data.x[i])
         law = fx.kind === :builtin ? D.Cauchy(mu,exp(s)) :
             fx.kind === :student ? D.TDist(exp(s)) :
+            fx.kind === :gamma ? D.Gamma(exp(s), 1.5) : # density 0 at the negative observations
             fx.kind === :custom ? D.Normal(mu+sin(b),sqrt(exp(2s)+0.3^2)) :
             D.Normal(mu,exp(s))
         # An independent probability sum suffices for these moderate toy values.
@@ -149,7 +152,7 @@ end
 @testset "native heterogeneous component graphs" begin
     @test Base.get_extension(ReactiveKernels,:ReactiveKernelsEnzymeExt) !== nothing
     @test Base.get_extension(ReactiveKernelsPPL,:ReactiveKernelsPPLDistributionsExt) !== nothing
-    for kind in (:builtin,:student,:custom,:keyword), shared in (false,true)
+    for kind in (:builtin,:student,:custom,:keyword,:gamma), shared in (false,true)
         for n in (0,1,5)
             check(fixture(n;kind,shared);reverse=n==5)
         end
