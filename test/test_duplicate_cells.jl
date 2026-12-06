@@ -159,6 +159,9 @@ const Y = repeat([true, false, false], 40)
     counts = only(multiplicities(k))
     @test sum(counts) == length(x)
     @test length(counts) == length(unique(zip(x, y)))
+    # Grouping adds only a scalar count * value. It must not hide a
+    # straight-line cell from the softplus vectorization pass.
+    @test occursin("_vector_log1pexp", string(code_expr(k))) == (RK._vector_doubles() >= 4)
     verify(k, coef, rows_oracle(coef, x, y))
     verify(k, [-1.2, 0.4], rows_oracle([-1.2, 0.4], x, y))
     @test x == X && y == Y

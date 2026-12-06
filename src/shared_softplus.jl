@@ -174,7 +174,7 @@ _vector_safe_function(f) = f === (+) || f === (-) || f === (*) || f === (/) ||
     f === (<) || f === (<=) || f === (>) || f === (>=) || f === (==) || f === (!=) ||
     f === (!) || f === (&) || f === (|) || f === xor ||
     f === Base.CartesianIndex || f === Base.Broadcast._broadcast_getindex ||
-    f === _plate_read || f === _plate_total_add ||
+    f === _plate_read || f === _plate_total_add || f === _cell_multiplicity_weighted ||
     f === rk_log1pexp || f === LogExpFunctions.log1pexp ||
     f === _vector_rk_log1pexp || f === _vector_log1pexp ||
     f === _vector_loglogistic || f === _vector_log1mlogistic
