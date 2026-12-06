@@ -58,8 +58,9 @@ end
 
 # Outputs start as values the call must overwrite. `ccall` argument types are
 # static, so each element type takes its own method.
-sentinel(expected::Vector{Bool}) = .!expected
-sentinel(expected::Vector{Float64}) = fill(-99.0, length(expected))
+# (Native `.&` gives a BitVector; the C ABI writes one `bool` per element.)
+sentinel(expected::AbstractVector{Bool}) = Vector{Bool}(.!expected)
+sentinel(expected::AbstractVector{Float64}) = fill(-99.0, length(expected))
 portable_mask(pointer, a, b, out::Vector{T}, count) where {T} = ccall(pointer, Cint,
     (Ptr{Cdouble}, Int64, Ptr{Cdouble}, Int64, Ptr{T}, Int64, Ref{Int64}),
     a, length(a), b, length(b), out, length(out), count)
