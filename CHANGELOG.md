@@ -16,7 +16,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.1.542
+## 0.1.544
 
 `cpp_source` translates, in both runtimes, forms it refused before:
 
@@ -44,6 +44,46 @@ Comparisons of a 64-bit integer with a float, or of a 32-bit integer with a
 rounded the integer to the float first, so `typemax(Int64) < 2.0^63` was
 false and `typemax(Int64) == 2.0^63` true. Integer literals the float holds
 exactly, such as the `0` in `x > 0`, keep the plain comparison.
+
+## 0.1.543
+
+The portable C++ runtime (`cpp_source(...; runtime=:portable)`) holds an array
+it returns, or hands to a kernel that writes a copy, once instead of two or
+three times. Values are unchanged.
+
+- The record ABI publishes an array result the call allocated straight from
+  that storage. It copies only a result that reads an input, before any
+  output is written, so an output buffer may still reuse an input buffer.
+- Storage that only one name holds is handed over at that name's last read.
+  Such storage is a fresh allocation like `zeros(n)` or a `copy`, held by a
+  computed argument, a local assigned once and read once, or a plan value one
+  recipe reads. A kernel, authored source, `copy` or `identity` takes it, and
+  `copy` of it returns the storage itself. A kernel that copies a fresh
+  workspace before writing it in place, as a resolved method's segment does,
+  now writes the caller's allocation.
+
+A name read again, read in a loop or closure that its value comes from
+outside of, or passed to a loop body, an ODE right-hand side or a branch keeps
+its copy (`docs/src/cpp-translations.md`). On a toy kernel that fills
+`zeros(n)` through a sub-kernel and returns it, the call's peak allocation
+falls from 24 to 8 bytes per element.
+
+## 0.1.542
+
+New exports draw random numbers inside kernels as pure functions of a 64-bit
+key and a 64-bit counter: `random_uniform(key, counter)` on (0, 1),
+`random_normal`, `random_bool`, the vector fills `random_uniforms(key, start,
+n)` and `random_normals`, and `random_fold(key, data)`, which derives a key
+for a label such as a chain or a transition. Each draw is one Threefry2x32-20
+block (Random123.jl natively, a new dependency); the normal is AS 241's
+inverse distribution function of the uniform. `cpp_source` emits Random123's
+block with its BSD notice in both runtimes, and `jax_source` calls JAX's
+`threefry_2x32`, so both return the native folds, uniforms and Bools bit for
+bit. C++ normals are bit for bit except where the math library's `log` and
+`sqrt` round differently; JAX normals agree to rounding, since XLA fuses
+multiply-adds. A JAX fill's length must be known when JAX traces, a
+`float_type = Float32` JAX module rejects the draws, and `js_source` does not
+translate them yet. See the new guide page Random draws.
 
 ## 0.1.541
 

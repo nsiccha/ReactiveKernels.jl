@@ -40,8 +40,10 @@ non-null, even when a record contains no numerical fields.
 
 The caller owns every persistent buffer. All destinations are validated before
 any output is published. A failed call leaves every scalar, dimension and buffer
-unchanged. Output buffers may reuse input storage: all array results are staged
-before publication, so exchanging two input buffers is safe. Output buffers
+unchanged. Output buffers may reuse input storage: an array result that reads
+an input is copied before any output is written, so exchanging two input
+buffers is safe. An array result the call allocated is published from that
+storage without another copy (0.1.543 and later). Output buffers
 must not overlap each other or the output record; conflicting destinations
 cannot represent independent results and return status 1. This restriction does
 not prohibit input aliases. Invalid capacities return status 6.

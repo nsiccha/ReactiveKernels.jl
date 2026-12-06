@@ -18,6 +18,7 @@ const SITE_PAGES = [
         "C++ translations" => "cpp-translations.md",
         "Aggregate C records" => "cpp-aggregate.md",
         "C++ ODE solves" => "cpp-ode.md",
+        "Random draws" => "random.md",
         "JAX source" => "jax.md",
         "JAX helpers and submodels" => "jax-helpers.md",
         "JAX host preparation" => "jax-host.md",

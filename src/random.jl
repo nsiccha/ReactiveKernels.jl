@@ -1,0 +1,183 @@
+# Counter-based random draws inside kernels (snag portable-cpp-rng-bcd9879c,
+# user decision 1f5aydo): each draw is a pure function of a 64-bit key and a
+# 64-bit counter, so a kernel that draws stays a pure graph and every backend
+# computes the same numbers.
+#
+# One block of Threefry2x32 with 20 rounds (Salmon, Moraes, Dror and Shaw,
+# "Parallel random numbers: as easy as 1, 2, 3", SC11) maps the key and the
+# counter, each split into its high and low 32-bit words, to two output words,
+# joined high word first. The block comes from established implementations:
+# Random123.jl natively, a transcription of D. E. Shaw Research's Random123
+# `threefry.h` in emitted C++ (`src/cpp_random.jl`), and JAX's own
+# `threefry_2x32`, its default generator, in `jax_source`
+# (`src/jax_random.jl`). The tests check all three against Random123's
+# known-answer vectors.
+#
+# `random_fold` and `random_uniform` are the two primitives each backend
+# translates; the normal and Bool draws and the vector fills are recorded
+# source over them, so every emitter translates the same arithmetic.
+
+# A 64-bit integer's high and low 32-bit words, as Threefry2x32 takes a key or
+# a counter. `x % UInt64` reads an `Int64` as its two's-complement bits.
+@inline function _random_words(x::Integer)
+    bits = x % UInt64
+    ((bits >> 32) % UInt32, bits % UInt32)
+end
+
+# The block's two output words joined high word first.
+@inline function _random_bits(key::Integer, counter::Integer)
+    high, low = Random123.threefry(_random_words(key), _random_words(counter), Val(20))
+    (UInt64(high) << 32) | UInt64(low)
+end
+
+# The top 52 bits `m` of a block as `(m + 1/2) / 2^52`: an odd multiple of
+# 2^-53 from 2^-53 to 1 - 2^-53, computed exactly (with 53 bits, `m + 1/2`
+# would round to 2^53 at the largest `m`, giving 1).
+@inline _random_unit(bits::UInt64) = (Float64(bits >> 12) + 0.5) * 0x1.0p-52
+
+"""
+    random_fold(key, data) -> Int64
+
+A new key derived from `key` and the integer `data`: the 64 bits of one
+Threefry2x32-20 block of `key` at counter `data`, read as an `Int64`. Fold a
+chain index, a transition or any other label into a key to give each its own
+stream of draws, as JAX's `fold_in` does: for `0 <= data < 2^32`,
+`random_fold(key, data)` equals the key data of `jax.random.fold_in` of the raw
+Threefry key whose high and low words are those of `key`.
+
+Keys and counters are 64-bit integers: an `Int64` stands for its
+two's-complement bits, so any seed works and `random_fold` results are keys
+too. Natively any `Integer` works the same way, read modulo `2^64`.
+
+See also [`random_uniform`](@ref), [`random_normal`](@ref).
+"""
+random_fold(key::Integer, data::Integer) = _random_bits(key, data) % Int64
+
+"""
+    random_uniform(key, counter) -> Float64
+
+A uniform draw on the open interval (0, 1), a pure function of the 64-bit
+`key` and `counter`: the top 52 bits `m` of one Threefry2x32-20 block give
+`(m + 1/2) / 2^52`, from `2^-53` to `1 - 2^-53`. Every value is exact, so
+native Julia, `cpp_source` and `jax_source` return the same `Float64` for the
+same key and counter.
+
+Different counters under one key, and different keys, give independent draws;
+the same key and counter always give the same draw. A kernel that needs `n`
+draws reads `n` distinct counters, or folds a label into its key with
+[`random_fold`](@ref).
+
+```
+@kernel draws(seed::Int64, t::Int64) = begin
+    key = random_fold(seed, t)
+    u = random_uniform(key, 0)
+    z = random_normal(key, 1)
+end
+```
+
+`js_source` does not translate the random functions yet.
+"""
+random_uniform(key::Integer, counter::Integer) = _random_unit(_random_bits(key, counter))
+
+# The standard normal quantile of `p` in (0, 1): Wichura's Algorithm AS 241
+# (PPND16; Applied Statistics 37, 477-484, 1988), the algorithm R's `qnorm`
+# uses, with its coefficients as StatsFuns' `_qnorm_ker1`/`_qnorm_ker2` carry
+# them. Each polynomial is written out as separate products and sums, without
+# `muladd`, so a backend that does not contract them into fused multiply-adds
+# rounds every step as native Julia does. Only the tails, `abs(p - 0.5) >
+# 0.425`, call `log` and `sqrt`.
+@_record_source function _random_normal_quantile(p)
+    q = p - 0.5
+    if abs(q) <= 0.425
+        r = 0.180625 - q * q
+        numerator = ((((((2509.0809287301226727 * r + 33430.575583588128105) * r +
+            67265.770927008700853) * r + 45921.953931549871457) * r +
+            13731.693765509461125) * r + 1971.5909503065514427) * r +
+            133.14166789178437745) * r + 3.387132872796366608
+        denominator = ((((((5226.495278852545925 * r + 28729.085735721942674) * r +
+            39307.89580009271061) * r + 21213.794301586595867) * r +
+            5394.1960214247511077) * r + 687.1870074920579083) * r +
+            42.313330701600911252) * r + 1.0
+        return q * numerator / denominator
+    end
+    tail = sqrt(-log(q < 0 ? p : 1.0 - p))
+    value = if tail <= 5.0
+        s = tail - 1.6
+        (((((((0.00077454501427834140764 * s + 0.0227238449892691845833) * s +
+            0.24178072517745061177) * s + 1.27045825245236838258) * s +
+            3.64784832476320460504) * s + 5.7694972214606914055) * s +
+            4.6303378461565452959) * s + 1.42343711074968357734) /
+        (((((((1.05075007164441684324e-9 * s + 0.0005475938084995344946) * s +
+            0.0151986665636164571966) * s + 0.14810397642748007459) * s +
+            0.68976733498510000455) * s + 1.6763848301838038494) * s +
+            2.05319162663775882187) * s + 1.0)
+    else
+        s = tail - 5.0
+        (((((((2.01033439929228813265e-7 * s + 2.71155556874348757815e-5) * s +
+            0.0012426609473880784386) * s + 0.026532189526576123093) * s +
+            0.29656057182850489123) * s + 1.7848265399172913358) * s +
+            5.4637849111641143699) * s + 6.6579046435011037772) /
+        (((((((2.04426310338993978564e-15 * s + 1.4215117583164458887e-7) * s +
+            1.8463183175100546818e-5) * s + 0.0007868691311456132591) * s +
+            0.0148753612908506148525) * s + 0.13692988092273580531) * s +
+            0.59983220655588793769) * s + 1.0)
+    end
+    return q < 0 ? -value : value
+end
+
+"""
+    random_normal(key, counter) -> Float64
+
+A standard normal draw, a pure function of the 64-bit `key` and `counter`:
+the inverse normal distribution function (Wichura's AS 241, as R's `qnorm`)
+of [`random_uniform(key, counter)`](@ref random_uniform). One counter gives
+one normal, so a run can be split or resumed at any counter.
+
+`cpp_source` and `jax_source` evaluate the same arithmetic. In C++, a draw
+whose uniform lies within 0.425 of 1/2 (about 85% of them) uses only products,
+sums and one division and agrees bit for bit where the compiler does not fuse
+a multiply and an add (GCC's ISO `-std=c++17` default; Clang needs
+`-ffp-contract=off`); the other draws also call `log` and `sqrt`, whose last
+bit can differ between math libraries. XLA fuses multiply-adds where the
+processor has them, so `jax_source` normals agree to rounding.
+"""
+@_record_source random_normal(key, counter) = _random_normal_quantile(random_uniform(key, counter))
+
+"""
+    random_bool(key, counter) -> Bool
+
+A fair Bool draw, a pure function of the 64-bit `key` and `counter`: the top
+bit of the block [`random_uniform`](@ref) reads, that is
+`random_uniform(key, counter) >= 0.5`. Use a counter of its own; the same
+counter's uniform is not independent of it.
+"""
+@_record_source random_bool(key, counter) = random_uniform(key, counter) >= 0.5
+
+"""
+    random_uniforms(key, start, n) -> Vector{Float64}
+
+`n` uniform draws, `random_uniform(key, start + i - 1)` for `i` in `1:n`.
+In `jax_source`, `n` must be known when JAX traces, such as an input's length.
+"""
+@_record_source function random_uniforms(key, start, n)
+    values = zeros(n)
+    for i in 1:n
+        values[i] = random_uniform(key, start + (i - 1))
+    end
+    return values
+end
+
+"""
+    random_normals(key, start, n) -> Vector{Float64}
+
+`n` standard normal draws, `random_normal(key, start + i - 1)` for `i` in
+`1:n`. In `jax_source`, `n` must be known when JAX traces, such as an input's
+length.
+"""
+@_record_source function random_normals(key, start, n)
+    values = zeros(n)
+    for i in 1:n
+        values[i] = random_normal(key, start + (i - 1))
+    end
+    return values
+end
