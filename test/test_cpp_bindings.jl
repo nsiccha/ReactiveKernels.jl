@@ -67,6 +67,12 @@ end
 @kernel cb_record(t::Tuple{Float64,Float64}) = begin
     y = t[1] * t[2]
 end
+# Record-ABI entries: tuples, named tuples, matrices and several WANTs.
+include("fixtures/cpp_aggregate_kernels.jl")
+@kernel cb_mask(a::Matrix{Float64}, b::Matrix{Bool}, t::Float64) = begin
+    above = [x > t for x in a]
+    flipped = [!x for x in b]
+end
 
 const NATIVE = Dict{Any,Any}()
 native(spec, want, args...) = get!(() -> prepare(spec; want), NATIVE, (spec, want))(args...)
@@ -82,6 +88,12 @@ value_entries() = [
     cpp_entry(cb_count; want = :total, name = :cb_count),
     cpp_entry(cb_uint64; want = :y, name = :cb_uint64),
     cpp_entry(cb_uint32; want = :y, name = :cb_uint32),
+]
+record_entries() = [
+    cpp_entry(aggregate_transition; want = (:result, :score), name = :agg_transition),
+    cpp_entry(aggregate_named; want = :result, name = :agg_named),
+    cpp_entry(aggregate_matrix; want = :result, name = :agg_matrix),
+    cpp_entry(cb_mask; want = (:above, :flipped), name = :cb_mask),
 ]
 gradient_entries() = [
     cpp_entry(cb_density; want = :lp, name = :cb_density, gradient = (:q, :w)),
@@ -153,6 +165,57 @@ call("rk_r_cb_density", list(q = q, w = 2, n = 4L, on = TRUE))
 cat("inputs_unchanged|", identical(serialize(q, NULL), before), "\n", sep = "")
 """
 
+# Record entries, after R_VALUE_CHECKS (which call cb_scan twice). The package
+# counts the evaluations of agg_matrix and cb_scan in RK_CALLS_<entry>.
+const R_RECORD_CHECKS = raw"""
+calls <- function(f) as.integer(Sys.getenv(paste0("RK_CALLS_", f), "0"))
+flag <- function(key, x) cat(key, "|", isTRUE(x), "\n", sep = "")
+bank <- matrix(c(0, 1, 2, 3, 4, 5), 3, 2)
+transition <- function(...) {
+  inputs <- list(pair = list(3, c(1, 2, 3)), bank = bank, steps = 4L, active = TRUE, row = 1L, theta = 2)
+  changes <- list(...)
+  inputs[names(changes)] <- changes
+  call("rk_r_agg_transition", inputs)
+}
+tr <- transition()
+out("transition_state", tr$result[[1]][[1]])
+out("transition_bank", tr$result[[1]][[2]])
+out("transition_total", tr$result[[2]]$total)
+out("transition_values", tr$result[[2]]$values)
+out("transition_score", tr$score)
+flag("transition_shape", identical(names(tr), c("result", "score")) && is.null(names(tr$result)) &&
+  is.null(names(tr$result[[1]])) && identical(names(tr$result[[2]]), c("total", "values")) &&
+  identical(dim(tr$result[[1]][[2]]), c(3L, 2L)))
+tr2 <- call("rk_r_agg_transition", list(theta = 2, row = 1, active = 1, steps = 4, bank = tr$result[[1]][[2]],
+  pair = list(item_2 = tr$result[[2]]$values, extra = "ignored", item_1 = tr$result[[1]][[1]])))
+out("transition_again", tr2$result[[1]][[2]])
+fails("transition_missing", transition(pair = list(item_1 = 3)))
+fails("transition_count", transition(pair = list(3)))
+fails("transition_not_list", transition(pair = c(3, 1)))
+fails("transition_not_matrix", transition(bank = c(1, 2)))
+fails("transition_domain", transition(theta = -1))
+named <- call("rk_r_agg_named", list(x = list(flag = TRUE, small = -4L, value = 0.5)))
+flag("named", identical(named, list(flag = TRUE, small = -4L, value = 0.5, empty = list())))
+flag("named_again", identical(call("rk_r_agg_named", list(x = named)), named))
+fails("named_missing", call("rk_r_agg_named", list(x = list(flag = TRUE, value = 0.5))))
+mask <- call("rk_r_cb_mask", list(a = matrix(c(1, 5, 2, 6), 2, 2), b = matrix(c(TRUE, FALSE, FALSE, TRUE), 2, 2), t = 1.5))
+out("mask_above", mask$above)
+out("mask_flipped", mask$flipped)
+flag("mask_shape", identical(names(mask), c("above", "flipped")) && identical(dim(mask$flipped), c(2L, 2L)))
+sizes <- list(c(2, 3), c(2, 3), c(1, 2), c(3, 3), c(0, 3), c(0, 3))
+m <- lapply(sizes, function(d) list(call("rk_r_agg_matrix", list(rows = d[1], cols = d[2], theta = 0.5)), calls("agg_matrix")))
+cat("matrix_calls|", paste(sapply(m, `[[`, 2), collapse = ","), "\n", sep = "")
+out("matrix_small", m[[3]][[1]])
+out("matrix_large", m[[4]][[1]])
+cat("matrix_dims|", paste(sapply(m, function(r) paste(dim(r[[1]]), collapse = "x")), collapse = ","), "\n", sep = "")
+before <- calls("cb_scan")
+s <- lapply(list(c(1, 2, 3), c(1, 2, 3), c(1, 2), numeric(0), c(1, 2, 3, 4)),
+  function(x) list(call("rk_r_cb_scan", list(x = x, a = 0.5)), calls("cb_scan") - before))
+cat("scan_calls|", paste(sapply(s, `[[`, 2), collapse = ","), "\n", sep = "")
+out("scan_shrunk", s[[3]][[1]])
+out("scan_grown", s[[5]][[1]])
+"""
+
 const R_GRADIENT_CHECKS = raw"""
 show_gradient <- function(key, r) {
   stopifnot(identical(names(r), c("value", "gradient")))
@@ -179,8 +242,39 @@ end
 number(table, key) = only(parse_values(table[key][1]))
 numbers(table, key) = parse_values(table[key][1])
 
+# The record checks shared by R and Node, against native Julia. Booleans and
+# hex floats print alike; structure checks print TRUE or FALSE.
+function record_checks(t, host)
+    @testset "$host record bindings" begin
+        bank = [0.0 3.0; 1.0 4.0; 2.0 5.0]
+        (state, (total, values)), score = native(aggregate_transition, (:result, :score), (3.0, [1.0, 2.0, 3.0]), bank, 4, true, 1, 2.0)
+        @test number(t, "transition_state") == state[1]
+        @test numbers(t, "transition_bank") == vec(state[2])
+        @test number(t, "transition_total") == total && numbers(t, "transition_values") == values
+        @test number(t, "transition_score") == score
+        @test t["transition_shape"][1] == "TRUE"
+        again = native(aggregate_transition, (:result, :score), (state[1], values), state[2], 4, true, 1, 2.0)
+        @test numbers(t, "transition_again") == vec(again[1][1][2])
+        @test t["transition_missing"][1] == "agg_transition: missing input 'pair.item_2'"
+        @test t["transition_domain"][1] == "RK entry 'agg_transition' failed with status 4 (domain)"
+        @test t["named"][1] == "TRUE" && t["named_again"][1] == "TRUE"
+        @test t["named_missing"][1] == "agg_named: missing input 'x.small'"
+        above, flipped = native(cb_mask, (:above, :flipped), [1.0 2.0; 5.0 6.0], [true false; false true], 1.5)
+        @test parse_values(t["mask_above"][1]) == vec(above) && parse_values(t["mask_flipped"][1]) == vec(flipped)
+        # Remembered sizes: a repeated or smaller call evaluates once; the
+        # first and a larger one query first. Cumulative counts.
+        @test t["matrix_calls"][1] == "2,3,4,7,8,9"
+        @test t["matrix_dims"][1] == "2x3,2x3,1x2,3x3,0x3,0x3"
+        @test numbers(t, "matrix_small") == vec(native(aggregate_matrix, :result, 1, 2, 0.5))
+        @test numbers(t, "matrix_large") == vec(native(aggregate_matrix, :result, 3, 3, 0.5))
+        @test numbers(t, "scan_shrunk") ≈ native(cb_scan, :ys, [1.0, 2.0], 0.5) rtol = 1e-15
+        @test numbers(t, "scan_grown") ≈ native(cb_scan, :ys, [1.0, 2.0, 3.0, 4.0], 0.5) rtol = 1e-15
+    end
+end
+
 @testset "cpp_source bindings" begin
     values = value_entries()
+    records = record_entries()
     gradients = gradient_entries()
     e = gradients[1]
     @test e isa CppEntry && e.name === :cb_density
@@ -208,10 +302,25 @@ numbers(table, key) = parse_values(table[key][1])
     @test cpp_wasm_bindings(cb_range; want = :indices, name = :cb_range).js == cpp_wasm_bindings(values[5]).js
 
     record = cpp_entry(cb_record; want = :y, name = :cb_record)
-    @test record.record !== nothing
+    @test record.record.have == [:t] && record.record.want == [:y]
+    @test sprint(show, record) == "CppEntry(:cb_record, record ABI)"
     @test record.source == cpp_source(cb_record; want = :y, name = :cb_record, runtime = :portable)
-    @test_throws ArgumentError cpp_r_bindings(record)
-    @test_throws ArgumentError cpp_wasm_bindings([values[1], record])
+    r = cpp_r_bindings(record)
+    @test occursin(cpp_header(record), r) && occursin("SEXP rk_r_cb_record(SEXP inputs) {", r)
+    @test occursin("{\"rk_r_cb_record\", (DL_FUNC) &rk_r_cb_record, 1},", cpp_r_registration(record; package = "rktest"))
+    wasm = cpp_wasm_bindings([values[1], record])
+    @test occursin("__attribute__((export_name(\"cb_record\"))) int rk_wasm_cb_record(const cb_record_inputs *inputs, " *
+        "cb_record_outputs *outputs) {\n  return cb_record(inputs, outputs);\n}", wasm.c)
+    @test occursin("_Static_assert(offsetof(cb_record_inputs, rk_t.item_2) == 8, ", wasm.c)
+    # The table addresses wasm32 offsets: a 4-byte data pointer padded to 8.
+    @test occursin("[\"cb_record\"]: { record: { inputs: { tuple: false, fields: [[\"t\", { tuple: true, fields: " *
+        "[[\"item_1\", { kind: \"f64\", at: 0 }], [\"item_2\", { kind: \"f64\", at: 8 }]] }]] }, " *
+        "outputs: { tuple: false, fields: [[\"y\", { kind: \"f64\", at: 0 }]] }, sizes: [16, 8] }, gradient: [] },", wasm.js)
+    named = cpp_wasm_bindings(record_entries()[2]).js
+    @test occursin("[\"x\", { tuple: false, fields: [[\"flag\", { kind: \"bool\", at: 0 }], " *
+        "[\"small\", { kind: \"i32\", at: 4 }], [\"value\", { kind: \"f32\", at: 8 }]] }]", named)
+    @test occursin("[\"empty\", { tuple: true, fields: [] }]", named)
+    @test occursin("{ kind: \"f64\", at: 0, dims: 2 }", cpp_wasm_bindings(record_entries()[3]).js)
     @test_throws ArgumentError cpp_r_bindings([values[1], gradients[1]])
     # Generated symbols must remain distinct in C and the JS export table.
     @test_throws ArgumentError cpp_wasm_bindings([gradients[1],
@@ -299,17 +408,47 @@ numbers(table, key) = parse_values(table[key][1])
                 "Package: rkbindvalue\nVersion: 0.0.1\nTitle: Test\nDescription: Test.\nLicense: MIT\nAuthor: RK\nMaintainer: RK <rk@example.invalid>\n")
             write(joinpath(package, "NAMESPACE"), "useDynLib(rkbindvalue, .registration = TRUE)\n")
             write(joinpath(package, "src", "Makevars"), "CXX_STD = CXX17\nPKG_CXXFLAGS = -fno-exceptions\n")
-            write(joinpath(package, "src", "kernels.cpp"), join(getfield.(values, :source), "\n"))
-            write(joinpath(package, "src", "bindings.c"), cpp_r_bindings(values))
-            write(joinpath(package, "src", "registration.c"), cpp_r_registration(values; package = "rkbindvalue"))
+            bound = [values; records]
+            # agg_matrix and cb_scan are renamed and called through counters.
+            counted = [bound[findfirst(e -> e.name === f, bound)] for f in (:agg_matrix, :cb_scan)]
+            write(joinpath(package, "src", "kernels.cpp"), "#define agg_matrix agg_matrix_impl\n#define cb_scan cb_scan_impl\n" *
+                join(getfield.(bound, :source), "\n"))
+            write(joinpath(package, "src", "counting.c"), "#define _POSIX_C_SOURCE 200809L\n#include <stdio.h>\n#include <stdlib.h>\n" *
+                join(cpp_header.(counted)) * raw"""
+                int agg_matrix_impl(const agg_matrix_inputs *, agg_matrix_outputs *);
+                int cb_scan_impl(const double *, int64_t, double, double *, int64_t, int64_t *);
+                static void count(const char *name) {
+                    char key[64], value[32];
+                    snprintf(key, sizeof key, "RK_CALLS_%s", name);
+                    const char *old = getenv(key);
+                    snprintf(value, sizeof value, "%d", (old ? atoi(old) : 0) + 1);
+                    setenv(key, value, 1);
+                }
+                int agg_matrix(const agg_matrix_inputs *a, agg_matrix_outputs *b) {
+                    count("agg_matrix");
+                    return agg_matrix_impl(a, b);
+                }
+                int cb_scan(const double *x, int64_t n, double a, double *y, int64_t c, int64_t *length) {
+                    count("cb_scan");
+                    return cb_scan_impl(x, n, a, y, c, length);
+                }
+                """)
+            write(joinpath(package, "src", "bindings.c"), cpp_r_bindings(bound))
+            write(joinpath(package, "src", "registration.c"), cpp_r_registration(bound; package = "rkbindvalue"))
             log = joinpath(dir, "install.log")
             run_logged(Cmd(`$R CMD INSTALL --build --library=$library $package`; dir), log)
             script = joinpath(dir, "check.R")
-            write(script, R_HELPERS * R_VALUE_CHECKS)
+            write(script, R_HELPERS * R_VALUE_CHECKS * R_RECORD_CHECKS)
             text = withenv("R_LIBS_USER" => r_library_path(library)) do
                 read(`Rscript --vanilla $script rkbindvalue`, String)
             end
             t = results(text)
+            record_checks(t, "R")
+            @test t["transition_count"][1] == "agg_transition: an unnamed list for input 'pair' holds its 2 fields in order, not 1"
+            @test t["transition_not_list"][1] == "agg_transition: input 'pair' must be a list"
+            @test t["transition_not_matrix"][1] == "agg_transition: input 'bank' must be a matrix"
+            # cb_scan's size was remembered as 0 by R_VALUE_CHECKS.
+            @test t["scan_calls"][1] == "3,4,5,6,9"
             q = [0.5, 1.5, 2.5]
             expected = native(cb_density, :lp, q, 2.0, 4, true)
             @test number(t, "density") ≈ expected rtol = 1e-14
@@ -429,7 +568,7 @@ numbers(table, key) = parse_values(table[key][1])
             cxx = [target; "-nostdinc++"; "-isystem"; joinpath(sysroot, "include", "wasm32-wasip1", "noeh", "c++", "v1");
                    "-fno-exceptions"; "-std=c++17"; "-O2"]
             # The value entries; the gradient entries replace two of them.
-            entries = with_gradient ? [gradients; values[[2, 3, 5, 6, 7, 8, 9, 10]]] : values
+            entries = [with_gradient ? [gradients; values[[2, 3, 5, 6, 7, 8, 9, 10]]] : values; records]
             push!(entries, cpp_entry(cb_sign; want = :positive, name = :__proto__))
             unit = joinpath(dir, "unit.cpp")
             write(unit, join(getfield.(entries, :source), "\n"))
@@ -499,6 +638,50 @@ fails('uint32_range', () => rk.cb_uint32({ x: [2 ** 32], offset: 0 }));
 fails('invalid_length', () => rk.cb_scan({ x: { length: -1 }, a: 1 }));
 fails('oversize_buffer', () => rk.cb_scan({ x: { length: 2 ** 30 }, a: 1 }));
 console.log(`entries|${Object.keys(entries).join(',')}`);
+const flag = (key, x) => console.log(`${key}|${x ? 'TRUE' : 'FALSE'}`);
+const bank = { data: [0, 1, 2, 3, 4, 5], rows: 3, cols: 2 };
+const transition = (changes) => rk.agg_transition({ pair: [3, [1, 2, 3]], bank, steps: 4, active: true, row: 1, theta: 2, ...changes });
+const tr = transition({});
+out('transition_state', tr.result[0][0]);
+out('transition_bank', tr.result[0][1].data);
+out('transition_total', tr.result[1].total);
+out('transition_values', tr.result[1].values);
+out('transition_score', tr.score);
+flag('transition_shape', Object.keys(tr).join() === 'result,score' && Array.isArray(tr.result) && Array.isArray(tr.result[0]) &&
+  Object.keys(tr.result[1]).join() === 'total,values' && tr.result[0][1].rows === 3 && tr.result[0][1].cols === 2);
+const tr2 = rk.agg_transition({ theta: 2, row: 1n, active: 1, steps: 4, bank: tr.result[0][1],
+  pair: { item_2: tr.result[1].values, extra: 'ignored', item_1: tr.result[0][0] } });
+out('transition_again', tr2.result[0][1].data);
+const positional = rk.agg_transition([[3, new Float64Array([1, 2, 3])], { data: new Float64Array(bank.data), rows: 3, cols: 2 }, 4n, true, 1, 2]);
+out('transition_positional', positional.result[0][1].data);
+fails('transition_missing', () => transition({ pair: { item_1: 3 } }));
+fails('transition_count', () => transition({ pair: [3] }));
+fails('transition_not_object', () => transition({ pair: 3 }));
+fails('transition_matrix_size', () => transition({ bank: { data: [1, 2], rows: 3, cols: 2 } }));
+fails('transition_matrix_missing', () => transition({ bank: [1, 2] }));
+fails('transition_domain', () => transition({ theta: -1 }));
+const named = rk.agg_named({ x: { flag: true, small: -4, value: 0.5 } });
+flag('named', JSON.stringify(named) === '{"flag":true,"small":-4,"value":0.5,"empty":[]}');
+flag('named_again', JSON.stringify(rk.agg_named({ x: named })) === JSON.stringify(named));
+fails('named_missing', () => rk.agg_named({ x: { flag: true, value: 0.5 } }));
+const mask = rk.cb_mask({ a: { data: [1, 5, 2, 6], rows: 2, cols: 2 }, b: { data: new Uint8Array([1, 0, 0, 1]), rows: 2, cols: 2 }, t: 1.5 });
+out('mask_above', mask.above.data);
+out('mask_flipped', mask.flipped.data);
+flag('mask_shape', Object.keys(mask).join() === 'above,flipped' && mask.flipped.rows === 2 && mask.flipped.cols === 2);
+// Count the evaluations behind a fresh binding.
+const calls = { agg_matrix: 0, cb_scan: 0 };
+const counted = { ...instance.exports };
+for (const f of Object.keys(calls)) counted[f] = (...a) => { calls[f]++; return instance.exports[f](...a); };
+const rc = bind(counted);
+const m = [[2, 3], [2, 3], [1, 2], [3, 3], [0, 3], [0, 3]].map(([rows, cols]) => [rc.agg_matrix({ rows, cols, theta: 0.5 }), calls.agg_matrix]);
+console.log(`matrix_calls|${m.map(([, k]) => k).join(',')}`);
+out('matrix_small', m[2][0].data);
+out('matrix_large', m[3][0].data);
+console.log(`matrix_dims|${m.map(([r]) => `${r.rows}x${r.cols}`).join(',')}`);
+const s = [[1, 2, 3], [1, 2, 3], [1, 2], [], [1, 2, 3, 4]].map((x) => [rc.cb_scan({ x, a: 0.5 }), calls.cb_scan]);
+console.log(`scan_calls|${s.map(([, k]) => k).join(',')}`);
+out('scan_shrunk', s[2][0]);
+out('scan_grown', s[4][0]);
 if (gradient) {
   const r = rk.cb_density_gradient({ q: [0.5, 1.5, 2.5], w: 2, n: 4, on: true });
   out('density_value', r.value); out('density_dq', r.gradient.q); out('density_dw', r.gradient.w);
@@ -536,6 +719,19 @@ if (gradient) {
             @test t["invalid_length"][2] == "RangeError"
             @test t["oversize_buffer"][2] == "RangeError"
             @test t["entries"][1] == join(string.(getfield.(entries, :name)), ",")
+            for key in ("transition_state", "transition_bank", "transition_total", "transition_values", "transition_score",
+                        "transition_again", "transition_positional", "matrix_small", "matrix_large", "scan_shrunk", "scan_grown")
+                t[key][1] = join(bits(key), ",")  # hex bit patterns, as R prints them
+            end
+            record_checks(t, "Node")
+            @test t["transition_positional"] == t["transition_bank"]
+            @test t["transition_count"][1] == "agg_transition: an array for input 'pair' holds its 2 fields in order, not 1"
+            @test t["transition_not_object"][1] == "agg_transition: input 'pair' must be an object or an array"
+            @test t["transition_matrix_size"][1] == "agg_transition: input 'bank' holds 2 elements, not 3 x 2" &&
+                t["transition_matrix_size"][2] == "RangeError"
+            @test t["transition_matrix_missing"][1] == "agg_transition: missing input 'bank.rows'"
+            @test t["transition_domain"][2] == "4"
+            @test t["scan_calls"][1] == "2,3,4,5,8"
             if with_gradient
                 @test only(bits("density_value")) ≈ native(cb_density, :lp, q, 2.0, 4, true) rtol = 1e-14
                 @test bits("density_dq") ≈ [4.0 * q[i] - (i == 1 ? 4 / q[1] : 0.0) for i in 1:3] rtol = 1e-14

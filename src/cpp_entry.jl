@@ -33,7 +33,9 @@ struct CppEntry
     result_names::NTuple{3,String}
     # Active port => derivative parameter, in the order `gradient` names them.
     gradient::Vector{Pair{Symbol,String}}
-    # `(inputs, outputs)` record layouts of a record-ABI entry, else `nothing`.
+    # A record-ABI entry's `(; inputs, outputs, have, want)`: the input and
+    # output record layouts and the HAVE and WANT port names of their top-level
+    # fields, in order. `nothing` for the scalar/vector ABI.
     record::Any
 end
 
