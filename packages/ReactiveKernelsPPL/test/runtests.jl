@@ -93,6 +93,7 @@ const _PPL_TEST_FILES = (
     "test_jax_compact_observations.jl",
     "test_jax_partition.jl",
     "test_jax_world_age.jl",
+    "test_program_check_world_age.jl",
     "test_integer_jax.jl",
     "test_integer_marginal_jax.jl",
     "test_js_query.jl",
