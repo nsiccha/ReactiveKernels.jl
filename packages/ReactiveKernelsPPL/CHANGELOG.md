@@ -22,7 +22,7 @@ A design that omits an observation written in a plate of its own,
 `@plate for i in eachindex(y)`, now binds one cell per index of the values
 that plate gathers at its index: values another plate wrote per index
 (`loc[i]` from `@plate for i in eachindex(x)`, as BRM emits a kernel cell's
-law arguments), a scan's states, or bound data (`z[i]`). Before, the absent
+law arguments) or bound data (`z[i]`). Before, the absent
 `y` held one cell whatever the design's length, so the observation plate
 iterated one index. This affected a caller-owned law,
 `y[i] .~ LogDensity.(f, loc[i], ref[i], s)`, and a family whose argument
