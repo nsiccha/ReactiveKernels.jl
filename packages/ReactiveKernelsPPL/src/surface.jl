@@ -4202,8 +4202,11 @@ function _observation_call_definitions(ast::Expr, data::Set{Symbol},
             if any(in(data), observed) || st.args[2] isa Symbol && _symbol_in(st.args[2], conditioned) ||
                     any(n -> haskey(definitions, n) &&
                     _data_only(definitions[n], data, definitions), observed)
+                lhs = st.args[2]
+                count_columns = Meta.isexpr(lhs, :call, 2) && lhs.args[1] === :eachrow &&
+                    _is_hcat_def(lhs.args[2])
                 rhs = _vector_observation_rhs(st.args[3]; broadcast=_is_broadcast_sample(st),
-                    simplex_parameters)
+                    simplex_parameters, count_columns)
                 rhs === nothing || (st = Expr(:call, st.args[1], st.args[2], rhs))
             end
         end
@@ -7837,6 +7840,14 @@ function _array_slices_lhs(lhs, rhs, bc::Bool, tilde, data::Set{Symbol},
     if lhs isa Expr && lhs.head === :call && length(lhs.args) >= 1 &&
             _symbol_in(lhs.args[1], (:eachrow, :eachcol))
         it = lhs.args[1]
+        # Rows or columns of supplied data are observed events, never a
+        # declaration: only their law can be wrong here.
+        length(lhs.args) == 2 && lhs.args[2] isa Symbol && _symbol_in(lhs.args[2], data) &&
+            _sfail("`$(repr(lhs))` observes the $(it === :eachrow ? "rows" : "columns") " *
+                "of data $(lhs.args[2]), each one event of a law of one vector " *
+                "(`$it(C) .~ Multinomial.(N, Ref(p))`, " *
+                "`$it(Y) .~ MvNormal.($it(M), Ref(S))`, `LogDensity` or another " *
+                "caller-owned law); `$(repr(rhs))` is not such a law")
         length(lhs.args) == 2 && lhs.args[2] isa Expr &&
             lhs.args[2].head === :ref && length(lhs.args[2].args) == 3 &&
             lhs.args[2].args[1] isa Symbol || _sfail("slice declaration " *

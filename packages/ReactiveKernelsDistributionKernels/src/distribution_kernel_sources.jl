@@ -1857,6 +1857,7 @@ Endpoints: `logpdf(observed)`, `logkernel(observed)`,
 const zero_inflated_binomial_logit_zi = _OTHER_DISTRIBUTION_BINDINGS[23]
 
 include("dirichlet_multinomial.jl")
+include("multinomial.jl")
 include("positive_families.jl")
 include("discrete_adapters.jl")
 
