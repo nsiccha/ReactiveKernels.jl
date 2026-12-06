@@ -2715,13 +2715,17 @@ function _size_absent_responses!(plan::StructuralPlan, columns::AbstractDict)
     # one cell per iterator index, so use that domain rather than walking
     # through the cell's shared captures as aligned observation operands.
     plate_axes = Dict{Symbol,Tuple}()
+    over_absent = Any[]
     for d in _definitions(axis_plan)
         indices = _selected_plate_indices(d.expr)
         indices === nothing && continue
         # An absent response still has a provisional singleton stand-in;
         # it is not independent evidence of a plate's domain.
-        Meta.isexpr(indices, :call) && length(indices.args) >= 2 &&
-            get(columns, indices.args[2], nothing) isa _Absent && continue
+        if Meta.isexpr(indices, :call) && length(indices.args) >= 2 &&
+                get(columns, indices.args[2], nothing) isa _Absent
+            push!(over_absent, d)
+            continue
+        end
         ax = _OS.value_axes(_value_metadata(axis_plan, d.expr, Set([d.name]);
             data_axes = true))
         ax === nothing || (plate_axes[d.name] = ax)
@@ -2738,6 +2742,14 @@ function _size_absent_responses!(plan::StructuralPlan, columns::AbstractDict)
         for a in s.states
             plate_axes[a] = (Base.OneTo(T),)
         end
+    end
+    # A plate over the absent response's own indices (`@plate for i in
+    # eachindex(y)`) gathers at them what another plate, a scan or the data
+    # hold per index (`loc[i]`), so it has their indices, as the response
+    # it observes does (snag rkppl-caller-law-f0096ff4).
+    for d in over_absent
+        ax = _plate_domain_over_absent(d.expr, plate_axes, columns)
+        ax === nothing || (plate_axes[d.name] = ax)
     end
     plates = Set(keys(plate_axes))
     operands = union(perobs, plates)
@@ -2810,6 +2822,59 @@ function _size_absent_responses!(plan::StructuralPlan, columns::AbstractDict)
         columns[nm] = _absent_cells(nm, Array{eltype(columns[nm]),_absent_cell_rank(cells)}, cells)
     end
     return columns
+end
+
+# The linear views a plate cell's lowering binds to bound data it reads at
+# its index: `local => data` for each `local = Base.vec(data)`.
+function _linear_data_locals(body)
+    out = Dict{Symbol,Symbol}()
+    stmts = Meta.isexpr(body, :block) ? body.args : Any[body]
+    for st in stmts
+        Meta.isexpr(st, :(=), 2) && st.args[1] isa Symbol || continue
+        rhs = st.args[2]
+        Meta.isexpr(rhs, :call, 2) && rhs.args[2] isa Symbol || continue
+        f = rhs.args[1]
+        f == GlobalRef(Base, :vec) || f == :(Base.vec) || continue
+        out[st.args[1]] = rhs.args[2]
+    end
+    return out
+end
+
+# The domain of the plate column `ex` that iterates an absent response's
+# indices: one index per entry of the values its cell gathers at its own
+# index (`loc[i]`: another plate's column, a scan state, a bound array,
+# whether or not other statements read that array whole) or zips with it,
+# among those with a known extent; `nothing` when none has one (`sigma`
+# read whole in every cell). Disagreeing extents are refused, as they are
+# for the operands of a family's or a caller-owned law's absent response.
+function _plate_domain_over_absent(ex::Expr, plate_axes::AbstractDict,
+        columns::AbstractDict)
+    lam = ex.args[2]
+    params = lam.args[1]
+    index = first(Meta.isexpr(params, :tuple) ? params.args : Any[params])
+    reads = _cell_index_reads(lam.args[2], index)
+    union!(reads, Iterators.filter(a -> a isa Symbol, ex.args[1].args[3:end]))
+    linear = _linear_data_locals(lam.args[2])
+    shape = nothing
+    for c in sort!(collect(reads))
+        # Bound data a cell reads at its index is read through its linear
+        # view (`_ppl_linear_z[i]`, `_ppl_linear_z = vec(z)`).
+        source = get(linear, c, c)
+        v = get(columns, source, nothing)
+        ax = haskey(plate_axes, c) ? plate_axes[c] :
+            !(v isa AbstractArray) || v isa _Absent ? continue :
+            source === c ? axes(v) : (Base.OneTo(length(v)),)
+        isempty(ax) && continue
+        shape = shape === nothing ? (first(ax),) : try
+            Base.Broadcast.broadcast_shape(shape, (first(ax),))
+        catch e
+            e isa DimensionMismatch || rethrow()
+            _fail(c, "has $(length(first(ax))) indices, and the other values " *
+                "a plate over $(_selected_plate_indices(ex)) reads per index " *
+                "have $(length(only(shape))): " * sprint(showerror, e))
+        end
+    end
+    return shape
 end
 
 # The cells of the absent dotted-cell observation `name`. The program needs
