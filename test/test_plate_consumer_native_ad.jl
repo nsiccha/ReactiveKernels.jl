@@ -2,6 +2,18 @@ module PlateConsumerNativeADTests
 using ReactiveKernels, DifferentiationInterface, Enzyme, Test
 using ReactiveKernelsDistributionKernels.DistributionKernelSources: gamma
 
+# Three testsets below take ordinary native Reverse derivatives that registered
+# Enzyme refuses with `EnzymeRuntimeActivityError` and Enzyme dogfood
+# differentiates: empty gathers on Julia 1.10 (todo `1topf9b`), cells that
+# return storage of an unbound argument (Enzyme snag fresh-container-48e64a0f,
+# dogfood 4a38751), and a taken constant arm (snag activity-mixed-l-d8bdaffe).
+function require_enzyme_dogfood(requester, repairs::Symbol...)
+    isdefined(Enzyme, :require_dogfood_repairs) ||
+        error("$requester needs Enzyme dogfood")
+    isempty(repairs) || Enzyme.require_dogfood_repairs(repairs...; requester)
+    nothing
+end
+
 pack_lanes(lanes) = vec(stack(lanes))
 @kernel weighted_columns(q, X, weights) = begin
     lanes = plate(eachcol(X)) do xs
@@ -65,9 +77,11 @@ end
         end
         @test kernel(arguments(0.0)...) == -Inf
     end
-    # Both response lengths may change without duplicating either loop body.
-    # Each plate's shared `s > 0` guard is decided once per call, so each plate
-    # has one cell loop per arm.
+    # Both response lengths may change without duplicating the emitted loop
+    # bodies. Each plate has one cell loop per arm, taken when its shared
+    # `s > 0` guard is decided once at entry (`_plate_condition_movable`,
+    # `_plate_condition_at_entry_movable`), and one loop that branches per
+    # cell when the guard cannot move; none depends on those lengths.
     # A summed plate's loop has a direct-read copy taken when its arrays span
     # the plate (`ReactiveKernels._plate_direct_read_loop`): the same loop, so
     # only the loop it copies is counted.
@@ -90,7 +104,8 @@ end
     large = generated_code_tree(prepare(guarded_gamma_plates;
         bound=(; y1=repeat(y1, 7), y2=repeat(y2, 5))))
     loops(parts) = sum(length(collect(eachmatch(r"(?m)^\s*for ", code))) for code in parts)
-    @test loops(small) == loops(large) == 4
+    @test loops(small) > 0
+    @test loops(small) == loops(large)
 end
 
 @testset "bound split-arm plates under unannotated native Reverse" begin
@@ -265,6 +280,8 @@ gathered_loop(base, slope, level) =
 stepped_loop(base, slope, level) = base + slope * (level / 2.0)
 
 @testset "Base scalar-array operations over empty gathers under native Reverse" begin
+    VERSION < v"1.11-" && require_enzyme_dogfood(
+        "native Reverse over empty gathers on Julia 1.10")
     backend = AutoEnzyme(; mode=Enzyme.Reverse)
     for (spec, location) in ((gathered_groups, gathered_loop), (stepped_groups, stepped_loop)),
         idxs in ([[1, 2], [3], [2, 4]], [[1, 2], Int[], Int[]],
@@ -277,19 +294,15 @@ stepped_loop(base, slope, level) = base + slope * (level / 2.0)
         k = prepare(spec; bound=(; groups, times, idxs, ys))
         @test k(q) ≈ located_groups_loop(location, q, times, idxs, ys)
         ad = prepare_ad(k, backend, q; active=:q)
-        if VERSION < v"1.11-" && any(isempty, idxs)
-            @test_broken (ad_value_and_gradient(ad, q); true)
-        else
-            value, gradient = ad_value_and_gradient(ad, q)
-            @test value ≈ located_groups_loop(location, q, times, idxs, ys)
-            step = 1e-6
-            central = map(eachindex(q)) do j
-                e = zeros(length(q)); e[j] = step
-                (located_groups_loop(location, q .+ e, times, idxs, ys) -
-                 located_groups_loop(location, q .- e, times, idxs, ys)) / 2step
-            end
-            @test gradient ≈ central atol=1e-7
+        value, gradient = ad_value_and_gradient(ad, q)
+        @test value ≈ located_groups_loop(location, q, times, idxs, ys)
+        step = 1e-6
+        central = map(eachindex(q)) do j
+            e = zeros(length(q)); e[j] = step
+            (located_groups_loop(location, q .+ e, times, idxs, ys) -
+             located_groups_loop(location, q .- e, times, idxs, ys)) / 2step
         end
+        @test gradient ≈ central atol=1e-7
         @test q == collect(range(0.1, 0.9; length=3groups))
         @test (times, idxs, ys) == saved
     end
@@ -409,10 +422,11 @@ end
         @test value ≈ expected
         @test gradient ≈ flat
     end
-    # The same cells over an unbound argument: the backend boundary.
+    # The same cells over an unbound argument retain the ordinary derivative.
+    require_enzyme_dogfood("native Reverse through cells returning unbound storage")
     for (spec, data) in ((identity_cells, groups), (bare_cells, groups),
                          (field_cells, subjects))
-        @test_broken (gradient_of(spec, data)[2] ≈ flat)
+        @test gradient_of(spec, data)[2] ≈ flat
     end
     @test groups == saved
     @test [s.xs for s in subjects] == saved
@@ -554,49 +568,31 @@ picked_gradient(x, idx, n) = n == 0 ? [0.0, 0.0] :
     [sum(2 * (x[1] * t + x[2]) * t for t in idx), sum(2 * (x[1] * t + x[2]) for t in idx)]
 
 @testset "a lazy branch whose arms differ in activity under native Reverse" begin
+    require_enzyme_dogfood("native Reverse through a taken constant arm",
+                           :typed_array_zero_shadow)
     backend = AutoEnzyme(; mode=Enzyme.Reverse)
     x = [0.3, -0.2]
     configurations = Any[]
     for (idx, n) in (([1, 3, 2], 3), ([1, 2], 0))
         push!(configurations, (picked_squares, (idx, n), (; idx, n),
-            picked_value(x, idx, n), picked_gradient(x, idx, n), n == 0))
+            picked_value(x, idx, n), picked_gradient(x, idx, n)))
     end
     for (idxs, ns) in (([[1, 3, 2], [2]], [3, 2]),
                        ([[1, 3, 2], [1, 2], [2]], [3, 0, 2]))
         push!(configurations, (picked_groups, (idxs, ns), (; idxs, ns),
             sum(picked_value(x, i, n) for (i, n) in zip(idxs, ns)),
-            sum(picked_gradient(x, i, n) for (i, n) in zip(idxs, ns)),
-            any(iszero, ns)))
+            sum(picked_gradient(x, i, n) for (i, n) in zip(idxs, ns))))
     end
-    for (spec, data, bound, value, gradient, constant_arm) in configurations,
+    for (spec, data, bound, value, gradient) in configurations,
             bind in (false, true)
         saved = deepcopy(data)
         k = bind ? prepare(spec; bound) : prepare(spec)
         args = bind ? () : data
         @test k(x, args...) ≈ value
         ad = prepare_ad(k, backend, x, args...; active=:x)
-        if constant_arm
-            # Registered Enzyme refuses the taken constant arm (snag
-            # activity-mixed-l-d8bdaffe; issue #47 is the scan-carry form).
-            # Enzyme dogfood from d2892e7 differentiates it: there these pins
-            # report Unexpected Pass and the gradient is checked.
-            result = try
-                ad_value_and_gradient(ad, x, args...)
-            catch err
-                err
-            end
-            @test_broken !(result isa Exception)
-            if result isa Exception
-                @test nameof(typeof(result)) === :EnzymeRuntimeActivityError
-            else
-                @test result[1] ≈ value
-                @test result[2] ≈ gradient
-            end
-        else
-            v, g = ad_value_and_gradient(ad, x, args...)
-            @test v ≈ value
-            @test g ≈ gradient
-        end
+        v, g = ad_value_and_gradient(ad, x, args...)
+        @test v ≈ value
+        @test g ≈ gradient
         @test data == saved
         @test x == [0.3, -0.2]
     end
