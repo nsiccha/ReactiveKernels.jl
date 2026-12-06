@@ -16,6 +16,37 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.544
+
+`cpp_source` translates, in both runtimes, forms it refused before:
+
+- Slices of vectors and matrices by colons and unit ranges (`a[:, j]`,
+  `a[i, :]`, `a[2:end, 1:j]`, `a[:]`, `v[i:j]`): a fresh array holding a copy
+  of the selected elements, with Julia's bounds checks (status 3).
+- Comprehensions `[f(x) for x in xs]`, typed `T[...]` ones and two-iterator
+  ones, which give a matrix, as runtime loops. A comprehension's kernel no
+  longer needs a generated body: its recipe source is lowered, as
+  `jax_source` lowers it. Filtered comprehensions and nested `for` clauses
+  still raise `CppEmissionError`.
+- `eltype(x)` and `typeof(x)`, which read the static type; `zero(a)` of a
+  numerical vector or matrix; `size(v)` and `size(v, d)` of a vector.
+- `UInt64` and `UInt32` scalars, inputs, outputs, vectors and literals.
+  Arithmetic wraps as in Julia, signed-unsigned comparisons compare values,
+  and `>>>`, `rem` (`a % b`, `x % T`), `unsigned` and `signed` are
+  translated. `<<`, `>>`, `div`, `isodd`, `iseven`, `oftype`, `abs`, `min`,
+  `max`, `ifelse`, `zero`, `one`, `inv` and `float` take unsigned operands.
+  `div`, `rem`, `min` and `max` of a signed and an unsigned integer raise
+  `CppEmissionError`; checked conversions such as `UInt64(a)` are an
+  `InexactError` when the value does not fit. `random_fold`,
+  `random_uniform` and the draws built on them take `UInt64` and `UInt32`
+  keys and counters, read as their bits as natively.
+
+Comparisons of a 64-bit integer with a float, or of a 32-bit integer with a
+`Float32`, compare values in both runtimes, as Julia's do. Before, C++
+rounded the integer to the float first, so `typemax(Int64) < 2.0^63` was
+false and `typemax(Int64) == 2.0^63` true. Integer literals the float holds
+exactly, such as the `0` in `x > 0`, keep the plain comparison.
+
 ## 0.1.543
 
 The portable C++ runtime (`cpp_source(...; runtime=:portable)`) holds an array

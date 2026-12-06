@@ -147,7 +147,7 @@ end
     result = copy(values)[1, 1]
 end
 @kernel cpp_ode_vector_size(times::Vector{Float64}) = begin
-    result = size(times, 1)
+    result = times[size(times, 1)] + size(times, 2)
 end
 
 const VECTOR = (Ptr{Cdouble}, Int64)
@@ -176,6 +176,8 @@ const KERNELS = (
         "const double* ts, int64_t m, int64_t row, int64_t column", "ts, m, row, column"),
     (cpp_ode_write, :result, "write", VECTOR, "const double* ts, int64_t m", "ts, m"),
     (cpp_ode_copy, :result, "copy", VECTOR, "const double* ts, int64_t m", "ts, m"),
+    (cpp_ode_slice, :column, "slice", VECTOR, "const double* ts, int64_t m", "ts, m"),
+    (cpp_ode_vector_size, :result, "vector_size", VECTOR, "const double* ts, int64_t m", "ts, m"),
 )
 scalar_want(want) = want === :result
 
@@ -243,9 +245,7 @@ end
                     (cpp_ode_untraced_rhs, :result, "the right-hand side of `rk_ode_rk45_tol`"),
                     (cpp_ode_scalar_rhs, :result, "it returns a `Float64`"),
                     (cpp_ode_float_limit, :result, "the step limit of `rk_ode_rk45_tol` has type `Float64`"),
-                    (cpp_ode_scalar_state, :result, "the initial state of `rk_ode_rk45_tol` has type `Float64`"),
-                    (cpp_ode_slice, :column, "a matrix slice is not translated yet"),
-                    (cpp_ode_vector_size, :result, "size of a Vector{Float64} is not translated yet"))
+                    (cpp_ode_scalar_state, :result, "the initial state of `rk_ode_rk45_tol` has type `Float64`"))
                 error = try
                     cpp_source(kernel; want, name = :refused, runtime)
                     nothing
@@ -338,6 +338,11 @@ end
                     copy_status, copy_value = both("copy", times)
                     @test copy_status == 0
                     @test isapprox(copy_value, exp(-0.5); rtol = 1e-6)
+                    # A column of the solution is a fresh vector, as in Julia.
+                    slice_status, column = both("slice", times)
+                    @test slice_status == 0
+                    @test isapprox(column, exp.(-times); rtol = 1e-6)
+                    @test both("vector_size", times) == (0, 3.0)
                     status, flat = both("oscillation", [1.0, 0.0], 0.0, times, 1.5, 1e-8, 1e-8, 100000)
                     status, summary = both("shape", [1.0, 0.0], times, 1.5)
                     @test status == 0

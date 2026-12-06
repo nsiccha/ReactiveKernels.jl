@@ -5,7 +5,7 @@ struct _CppABI
     cname::String
     fields::Vector{Pair{String,_CppABI}}
 end
-_cpp_abi_scalar(T) = T in (Float64, Float32, Int64, Int32, Bool)
+_cpp_abi_scalar(T) = T in _CPP_SCALAR_TYPES
 _cpp_abi_legacy(T) = _cpp_abi_scalar(T) || (T <: Vector && _cpp_abi_scalar(eltype(T)))
 function _cpp_abi_fields(names)
     taken = Set{String}()

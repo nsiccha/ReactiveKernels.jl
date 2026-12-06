@@ -29,7 +29,8 @@ one counter gives one normal. The Bool is the top bit.
 
 Keys and counters are `Int64` values standing for their two's-complement bits:
 any seed is a key, negative values included. Natively any integer is read
-modulo `2^64`; emitted code takes `Int64` and `Int32` values.
+modulo `2^64`; emitted code takes `Int64` and `Int32` values, and `cpp_source`
+also `UInt64` and `UInt32` ones (0.1.544 and later).
 
 Give each purpose its own key with `random_fold(key, data)`: fold a chain
 index into a seed, then a transition index into the chain's key. Within one

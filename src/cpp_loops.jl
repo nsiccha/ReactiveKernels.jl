@@ -213,3 +213,86 @@ function _cpp_generator_sum(ctx, generator, initial)
     _cpp_line!(child, "return $name;")
     _CppValue(_cpp_wrap(ctx, child.lines, T), T)
 end
+
+# `[f(x) for x in xs]` and `[f(x, y) for x in xs, y in ys]`, and their typed
+# form `T[...]`: a fresh array filled in Julia's iteration order. One iterator
+# gives an array of its sequence's shape (a vector, or a matrix for a matrix),
+# two give a matrix whose first axis follows the first iterator, which runs
+# fastest. Each sequence is evaluated once, before any element; the element
+# type is the element expression's (converted to `T` in the typed form), as
+# Julia infers it for a type-stable body, so an empty comprehension has it
+# too. Every axis stays a runtime loop. A filter's data-dependent length,
+# nested `for` clauses and more than two iterators are not translated yet.
+function _cpp_comprehension(ctx, generator, T)
+    generator isa Expr && generator.head === :generator || _cpp_error(ctx,
+        "a comprehension with nested `for` clauses is not translated yet")
+    iterators = generator.args[2:end]
+    any(x -> x isa Expr && x.head === :filter, iterators) && _cpp_error(ctx,
+        "a filtered comprehension has a data-dependent length; it is not translated yet")
+    length(iterators) in (1, 2) || _cpp_error(ctx,
+        "a comprehension over more than two iterators is not translated yet")
+    child = _cpp_subcontext(ctx)
+    sequences = _CppValue[]
+    for iterator in iterators
+        iterator isa Expr && iterator.head === :(=) && iterator.args[1] isa Symbol ||
+            _cpp_error(ctx, "a destructured comprehension iterator is not translated yet")
+        sequence = _cpp_value(child, _cpp_expr(child, iterator.args[2]))
+        sequence.T <: AbstractArray || _cpp_error(ctx, "a comprehension over a ", sequence.T,
+            " is not translated yet; one over a vector, a matrix or a unit range is")
+        length(iterators) == 2 && sequence.T <: AbstractMatrix && _cpp_error(ctx,
+            "a comprehension over two iterators of which one is a matrix is not translated yet")
+        name = _cpp_name!(ctx, :sequence)
+        _cpp_line!(child, "const auto& $name = $(sequence.code);")
+        push!(sequences, _CppValue(name, sequence.T, sequence.owned))
+    end
+    body = _cpp_subcontext(child)
+    _cpp_shadow_locals!(body, generator.args[1])
+    elements = String[]
+    for (iterator, sequence) in zip(iterators, sequences)
+        element = _cpp_name!(ctx, iterator.args[1])
+        push!(elements, element)
+        delete!(body.declarations, iterator.args[1])
+        body.locals[iterator.args[1]] = _CppValue(element, eltype(sequence.T))
+    end
+    value = _cpp_value(body, _cpp_expr(body, generator.args[1]))
+    _cpp_is_bottom(value) && _cpp_error(ctx,
+        "a comprehension whose element expression never returns is not translated yet")
+    if T !== nothing && value.T !== T
+        value = _cpp_value(body, _cpp_call(body, T, Any[value]))
+    end
+    E = value.T
+    E in _CPP_SCALAR_TYPES || _cpp_error(ctx, "a comprehension of ", E, " elements is not translated yet; ",
+        "one of numerical scalars is")
+    type = _cpp_array_element(ctx, E)
+    matrix = length(sequences) == 2 || first(sequences).T <: AbstractMatrix
+    matrix && push!(ctx.features, :matrix)
+    out = _cpp_name!(ctx, :comprehension)
+    dims = length(sequences) == 2 ?
+        ["rk_cpp::length($(s.code))" for s in sequences] :
+        matrix ? ["rk_cpp::size($(only(sequences).code), int64_t($d))" for d in 1:2] :
+        ["rk_cpp::length($(only(sequences).code))"]
+    _cpp_line!(child, "auto $out = rk_cpp::" * (matrix ? "filled_matrix" : "filled") *
+               "<$type>(" * join(dims, ", ") * ", $type{});")
+    positions = String[_cpp_name!(ctx, :comprehension_position) for _ in sequences]
+    # The outermost loop is the last iterator's; its mark frees each
+    # iteration's temporaries, the inner loop's mark those of its own.
+    marks = Any[]
+    for k in reverse(eachindex(sequences))
+        sequence, element, position = sequences[k], elements[k], positions[k]
+        S = eltype(sequence.T)
+        iterator_type = S <: Union{AbstractFloat,Integer,Bool} ? _cpp_type(S) : "auto&"
+        _cpp_line!(child, "int64_t $position = 0;")
+        push!(marks, _cpp_loop_mark!(child, body.lines, value.code))
+        _cpp_line!(child, "for (const $iterator_type $element : $(sequence.code)) {")
+        _cpp_line!(child, "++$position;")
+    end
+    append!(child.lines, body.lines)
+    _cpp_store!(child, out, length(sequences) == 2 ? join(positions, ", ") : only(positions), value.code)
+    for mark in reverse(marks)
+        mark === nothing || push!(child.lines, _cpp_loop_release(mark))
+        _cpp_line!(child, "}")
+    end
+    _cpp_line!(child, "return $out;")
+    R = matrix ? Matrix{E} : Vector{E}
+    _CppValue(_cpp_wrap(ctx, child.lines, R), R, true)
+end

@@ -36,6 +36,14 @@ end
     b = random_bool(key, counter)
 end
 
+# Unsigned keys and counters read as their bits, natively and in C++.
+@kernel random_unsigned_kernel(key::UInt64, counter::UInt32) = begin
+    folded = random_fold(key, counter)
+    u = random_uniform(key, counter)
+end
+const UNSIGNED_KEYS = UInt64[0, 1, 0x9e3779b97f4a7c15, typemax(UInt64)]
+const UNSIGNED_COUNTERS = UInt32[0, 7, 0x80000000, typemax(UInt32)]
+
 # Four variate tapes from one seed, a range of transitions [start, start + count):
 # each tape folds its own label into the seed.
 @kernel random_tapes(seed::Int64, start::Int64, count::Int64) = begin
@@ -148,6 +156,8 @@ end
         cpp_source(random_draw_kernel; want = :z, name = Symbol(:normal_, runtime), runtime),
         cpp_source(random_draw_kernel; want = :b, name = Symbol(:bool_, runtime), runtime),
         cpp_source(random_tapes; want = :normals_a, name = Symbol(:tape_, runtime), runtime),
+        cpp_source(random_unsigned_kernel; want = :folded, name = Symbol(:ufold_, runtime), runtime),
+        cpp_source(random_unsigned_kernel; want = :u, name = Symbol(:uuniform_, runtime), runtime),
     ]
     default, portable = entries(:exceptions), entries(:portable)
     # The Threefry block is emitted once per translation unit, with Random123's notice.
@@ -186,6 +196,12 @@ end
             @test ccall(tape, Int64, (Int64, Int64, Int64, Ptr{Cdouble}, Int64), seed, start, n, values, n) == n
             @test all(same_normal(values[i], random_fold(seed, 1), start + i - 1) for i in 1:n)
         end
+        ufold = Libdl.dlsym(handle, :ufold_exceptions)
+        uuniform = Libdl.dlsym(handle, :uuniform_exceptions)
+        for key in UNSIGNED_KEYS, counter in UNSIGNED_COUNTERS
+            @test ccall(ufold, Int64, (UInt64, UInt32), key, counter) == random_fold(key, counter)
+            @test ccall(uuniform, Cdouble, (UInt64, UInt32), key, counter) == random_uniform(key, counter)
+        end
     end
 
     @test all(s -> !occursin("throw ", s), portable)
@@ -207,6 +223,14 @@ end
         @test all(same_normal(values[i], random_fold(11, 1), i - 1) for i in 1:64)
         @test ccall(tape, Cint, (Int64, Int64, Int64, Ptr{Cdouble}, Int64, Ref{Int64}),
             11, 0, -1, values, 64, written) == 2
+        ufold = Libdl.dlsym(handle, :ufold_portable)
+        uuniform = Libdl.dlsym(handle, :uuniform_portable)
+        for key in UNSIGNED_KEYS, counter in UNSIGNED_COUNTERS
+            @test ccall(ufold, Cint, (UInt64, UInt32, Ref{Int64}), key, counter, folded) == 0
+            @test folded[] == random_fold(key, counter)
+            @test ccall(uuniform, Cint, (UInt64, UInt32, Ref{Cdouble}), key, counter, u) == 0
+            @test u[] == random_uniform(key, counter)
+        end
     end
 
     # All four tapes from one call, through the portable aggregate records.

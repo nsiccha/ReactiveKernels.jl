@@ -102,8 +102,9 @@ The interface follows the selected HAVE order:
 | Scalar WANT | The function returns its scalar value |
 | Vector WANT | Append `T*` output storage and `int64_t` capacity; the function returns the written length |
 
-Scalar types are `Float64`, `Float32`, `Int64`, `Int32` and `Bool`. Vector inputs
-use contiguous, one-based storage; their data is borrowed for the call.
+Scalar types are `Float64`, `Float32`, `Int64`, `Int32`, `UInt64`, `UInt32`
+and `Bool`. Vector inputs use contiguous, one-based storage, borrowed for the
+call.
 The caller owns vector output storage. A null output pointer with zero capacity
 queries the length without copying; it still evaluates the graph and can fail.
 

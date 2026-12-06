@@ -245,17 +245,25 @@ template<class T> T max(std::initializer_list<T> args) {
   }
   return value;
 }
+// Whether the integer x is a value of the integer type T, compared by value
+// whatever the signedness of either type.
+template<class T, class U> bool integer_fits(U x) {
+  if constexpr (std::is_signed<U>::value) {
+    if (x < 0) return std::is_signed<T>::value &&
+      static_cast<intmax_t>(x) >= static_cast<intmax_t>(std::numeric_limits<T>::min());
+  }
+  return static_cast<uintmax_t>(x) <= static_cast<uintmax_t>(std::numeric_limits<T>::max());
+}
 template<class T, class U> T convert_integer(context& ctx, U x) {
   if (ctx.error) return T{};
   if constexpr (std::is_integral<U>::value) {
-    if (static_cast<intmax_t>(x) < static_cast<intmax_t>(std::numeric_limits<T>::min()) ||
-        static_cast<intmax_t>(x) > static_cast<intmax_t>(std::numeric_limits<T>::max())) {
-      ctx.error = 7; return T{};
-    }
+    if (!integer_fits<T>(x)) { ctx.error = 7; return T{}; }
   } else {
-    // T's bounds are 0, 2 or powers of two, exact in U, so no wider type is needed.
+    // T's bounds are 0, 2 or powers of two, exact in U, so no wider type is
+    // needed: the upper bound is twice the power of two that half of T's
+    // maximum rounds up to (2 for bool, 2^63 for int64_t, 2^64 for uint64_t).
     const U lower = static_cast<U>(std::numeric_limits<T>::min());
-    const U upper = std::is_same<T, bool>::value ? U(2) : -lower;
+    const U upper = static_cast<U>(std::numeric_limits<T>::max() / 2 + 1) * U(2);
     if (!std::isfinite(x) || std::trunc(x) != x || x < lower || x >= upper) {
       ctx.error = 7; return T{};
     }
