@@ -184,9 +184,16 @@ def _rk_tuple_sortperm(x):
 """)
         return _PyVal(helper * "(" * x.code * ")", Vector{Int}, true)
     end
+    _host_unique_list(ctx, x)
+end
+
+# Deduplication needs equality, not ordering. Reuse the dictionary's keys
+# for tuple rows and missing-valued columns, retaining the first original
+# value of each class without NumPy coercing the column's element types.
+function _host_unique_list(ctx::_JaxContext, x::_PyVal)
     _jax_module_helper!(ctx.mod, "_RKDict", _HOST_DICT)
-    helper = _jax_helper!(ctx, "_rk_tuple_unique", """
-def _rk_tuple_unique(x):
+    helper = _jax_helper!(ctx, "_rk_unique_list", """
+def _rk_unique_list(x):
     seen = set()
     result = []
     for value in x:
@@ -196,7 +203,8 @@ def _rk_tuple_unique(x):
             result.append(value)
     return result
 """)
-    result = _jax_bind!(ctx, :unique_rows, _PyVal(helper * "(" * x.code * ")", x.T, true))
+    result = _jax_bind!(ctx, :unique_values,
+                        _PyVal(helper * "(" * x.code * ")", Vector{eltype(x.T)}, true))
     push!(ctx.host.safe, result.code)
     push!(ctx.host.lists, result.code)
     result

@@ -7636,6 +7636,16 @@ function _jax_call_positional(ctx::_JaxContext, ::typeof(isa), args::Vector{_PyV
 end
 _jax_call_positional(ctx::_JaxContext, ::typeof(promote_type), args::Vector{_PyVal}) =
     _jax_type_value(promote_type(map(_jax_type_of, args)...))
+# `Base.nonmissingtype(eltype(labels))`, a column's element type without
+# `Missing`. Its own code splits the `Union` with `<:` on type values, which
+# has no translation, so it runs now.
+function _jax_call_positional(ctx::_JaxContext, ::typeof(Base.nonmissingtype),
+                              args::Vector{_PyVal})
+    T = length(args) == 1 ? _jax_type_of_value(only(args)) : nothing
+    T isa Type || _jax_error("`nonmissingtype` of `", join((a.T for a in args), ", "),
+                             "`, which is not one type", _jax_where(ctx))
+    _jax_type_value(Base.nonmissingtype(T))
+end
 function _jax_call_positional(ctx::_JaxContext, ::typeof(floatmax), args::Vector{_PyVal})
     # `floatmax(T)` of a type, or `floatmax(x)` of a value's type.
     T = isempty(args) ? Float64 :

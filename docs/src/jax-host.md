@@ -4,6 +4,13 @@
 
 ## Data-only functions
 
+`unique` accepts real/string vectors including `Missing` (`None` in Python;
+RK 0.1.547). It retains first-occurrence `isequal` classes: one missing, one
+NaN, distinct signed zeros. `Base.nonmissingtype` of a type runs while
+emitting, so traceable helpers can deduplicate, filter into
+`Vector{Base.nonmissingtype(eltype(source))}()`, then sort. Callers supply raw
+columns, including empty/all-missing columns.
+
 `Char` inputs accept single-character Python strings or `np.uint32` packed
 UTF-8 (`reinterpret(UInt32,c)`); arrays accept lists. Prepared/device values
 use `uint32`, preserving malformed characters and Julia comparisons.
@@ -12,7 +19,17 @@ use `uint32`, preserving malformed characters and Julia comparisons.
 
 RK 0.1.286 adds `findall(vector)`/`findall(predicate, vector)`: every matching one-based position, possibly empty. Predicates run in order and return `Bool`. `Dict(zip(keys, values))`, including `eachindex(rows)` values, supports indexing, `get` and `haskey` in host plates. Zip is reusable and stops at its shortest input. Repeated keys keep their last value; equality follows `isequal` (NaNs, signed zero). These operations also translate in data-only `definitions`.
 
-Host preparation also orders vectors of numbers, strings or tuples of them as Julia's `isless` does (-0.0 before 0.0, every NaN last): `sort`, `unique` (and `sort!`, `unique!` of a list built with `push!`), `searchsortedfirst` and `searchsortedlast` (one-based), and `sortperm(v)`, whose one-based positions keep equal values in ascending position. The two searches look for a number or a string, not a tuple. `invperm(p)` of a vector of integers is the inverse permutation and raises `ArgumentError: argument is not a permutation` as Julia does. A data-only definition such as `pos = invperm(vcat(rows_a, rows_b))` therefore runs in `prepare_data`. `sort`, `sort!` and `sortperm` take `by` as a projection onto tuple fields (`by = r -> (r[2], r[1])`); any other `by`, and `rev` and `lt`, have no translation. In the JAX functions these calls have none either: a recipe that also reads a parameter (`theta[sortperm(rows)]`) raises `JAXEmissionError` naming the function, so give the permutation a definition of its own that reads data alone.
+Host preparation orders number, string or tuple vectors by Julia's `isless`
+(-0.0 before 0.0, NaNs last): `sort`, `sortperm`, and `sort!` on local lists.
+`sortperm` returns stable one-based positions. `unique` and local `unique!`
+retain first occurrences. `searchsortedfirst`/`searchsortedlast` return
+one-based boundaries for numbers or strings. `invperm` inverts integer
+permutations, preserving Julia's `ArgumentError: argument is not a permutation`.
+These operations also run in data-only definitions.
+`sort`, `sort!` and `sortperm` accept tuple-field projections
+(`by = r -> (r[2], r[1])`); other `by`, `rev` and `lt` have no translation.
+Parameter-dependent ordering (`theta[sortperm(rows)]`) raises `JAXEmissionError`;
+give the permutation its own data-only definition.
 
 `collect(zip(a, b))` is a vector of tuples whose fields keep their types: an integer label beside a float stays an integer. Tuples are dictionary keys, also in a generator (`Dict(key => i for (i, key) in enumerate(keys))`) and a broadcast lookup (`getindex.(Ref(lookup), keys)`); a `Set` takes a generator too. `all(predicate, values)` and `any(predicate, values)` call a `Bool` predicate in order and stop at the first element that decides the result. `==` and `!=` of two numerical arrays compare their shapes and values, integers exactly.
 
