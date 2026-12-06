@@ -234,3 +234,100 @@ end
     end
     @test builds[1] === builds[2]
 end
+
+@noinline function _rp_cached_build(cache)
+    plan = _rp_plan(13)
+    built = build_kernel(plan; cache)
+    prepare_sampler(built, plan, zeros(3); backend = _RP_BACKEND)
+    WeakRef(built.spec.graph)
+end
+
+@testset "samplers on builds of one KernelBuildCache share a private build" begin
+    PPL = ReactiveKernelsPPL
+    cache = KernelBuildCache()
+    models = (deepcopy(_RP_MODEL), deepcopy(_RP_MODEL))
+    binding(m, n) = (d = _rp_data(n); m(; P=3, s0=2.0, X=d.X) | (; y=d.y))
+    # Bindings of two separately captured models generate one program.
+    plans = [binding(models[1], 27), binding(models[2], 41), binding(models[1], 7)]
+    builds = [build_kernel(p; cache) for p in plans]
+    @test haskey(cache.entry, :definition)
+    @test cache.shared === nothing
+    u = zeros(3)
+    samplers = [prepare_sampler(b, p, u; backend = _RP_BACKEND) for (b, p) in zip(builds, plans)]
+    shared = PPL._sampler_build(builds[1], plans[1]).spec
+    @test cache.shared.spec === shared
+    @test all(PPL._sampler_build(b, p).spec === shared for (b, p) in zip(builds, plans))
+    @test all(b -> b.spec !== shared, builds)
+    points = ([0.3, -0.2, 1.1], [-1.0, 0.4, 0.0])
+    for (s, p) in zip(samplers, plans)
+        own = prepare_sampler(_rp_fresh_build(p), p, u; backend = _RP_BACKEND)
+        for x in points
+            v1, g1 = LogDensityProblems.logdensity_and_gradient(s, x)
+            v2, g2 = LogDensityProblems.logdensity_and_gradient(own, x)
+            @test v1 === v2
+            @test g1 == g2
+        end
+    end
+    # The samplers share one non-allocating program; each owns its buffers.
+    steps = [_rp_nonallocating(PPL._sampler_build(b, p), p, u) for (b, p) in zip(builds, plans)]
+    for k in steps[2:end]
+        @test getfield(k, :ast) === getfield(first(steps), :ast)
+        @test all(zip(getfield(k, :caches), getfield(first(steps), :caches))) do (a, b)
+            a === nothing || a !== b
+        end
+    end
+
+    # An edited public graph prepares its own sampler; the others keep sharing.
+    ReactiveKernels.input_check!(builds[2].spec, :unconstrained, _rp_extra_check, :unconstrained)
+    @test PPL._sampler_build(builds[2], plans[2]).spec === builds[2].spec
+    @test_throws "this build requires one coordinate" begin
+        edited = prepare_sampler(builds[2], plans[2], u; backend = _RP_BACKEND)
+        edited(u)
+    end
+    @test prepare_sampler(builds[3], plans[3], u; backend = _RP_BACKEND)(u) == samplers[3](u)
+
+    # Once the handle holds another program, an old build shares the private
+    # build it already has, and none is assembled for the old program again.
+    other = @rkppl begin
+        a ~ Normal(0, 1)
+        y ~ Normal(a, 1)
+    end
+    otherplan = other() | (; y = 0.5)
+    otherbuild = build_kernel(otherplan; cache)
+    @test PPL._sampler_build(builds[1], plans[1]).spec === shared
+    q = prepare_sampler(otherbuild, otherplan, [0.2]; backend = _RP_BACKEND)
+    @test q([0.2]) ≈ logpdf(Normal(), 0.2) + logpdf(Normal(0.2, 1), 0.5)
+    @test cache.shared.spec !== shared
+    @test PPL._sampler_build(builds[1], plans[1]).spec === builds[1].spec
+    @test samplers[1](u) == prepare_sampler(builds[1], plans[1], u; backend = _RP_BACKEND)(u)
+
+    # The record of a dropped build goes with its graph.
+    graph = _rp_cached_build(KernelBuildCache())
+    GC.gc(true)
+    @test graph.value === nothing
+end
+
+@testset "a cached build calling other functions prepares on another private build" begin
+    PPL = ReactiveKernelsPPL
+    cache = KernelBuildCache()
+    source = quote
+        a ~ Normal(0, 1)
+        mu = adjustment(a)
+        y ~ Normal(mu, 1)
+    end
+    data = (; y = 0.0)
+    specs = map((1.0, 4.0, 1.0)) do shift
+        mod = Module(gensym(:CachedSampler))
+        Core.eval(mod, :(const adjustment = $(ReactiveKernels.compile(:(x -> x + $shift)))))
+        plan = bind_data(lower_rkppl(source, data; mod, conditioned = (:y,)), data)
+        built = build_kernel(plan; cache)
+        q = prepare_sampler(built, plan, [0.5]; backend = _RP_BACKEND)
+        for a in (0.5, -1.25)
+            v, g = LogDensityProblems.logdensity_and_gradient(q, [a])
+            @test v ≈ -log(2pi) - (a^2 + (a + shift)^2) / 2
+            @test only(g) ≈ -a - (a + shift)
+        end
+        PPL._sampler_build(built, plan).spec
+    end
+    @test specs[1] !== specs[2] && specs[2] !== specs[3]
+end

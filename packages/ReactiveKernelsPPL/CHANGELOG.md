@@ -16,6 +16,17 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.1.353
+
+Samplers on builds from one `KernelBuildCache` now share their preparation.
+When builds replay the same program with the same Julia functions and child
+kernels, [`prepare_sampler`](@ref) prepares on one private copy of that
+program, assembled at the first sampler, and later samplers reuse its prepared
+density and gradient for their own data, as they already did on a retained
+`@rkppl` model. This holds for separately translated or lowered models too. A
+build whose graph has been edited prepares its own sampler. The handle keeps
+that copy, and the functions it calls, for its most recent such program.
+
 ## 0.1.352
 
 A `MixtureModel` component named by an unqualified continuous constructor
