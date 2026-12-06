@@ -8,6 +8,7 @@ using LinearAlgebra: Cholesky, LowerTriangular, Symmetric, cholesky, norm
 using LogExpFunctions: log1pexp
 using ReactiveKernels: @kernel, KernelObjectSpec, KernelSpec, ad_gradient, canon_id, code_expr,
     explain, extract, plan, plate, prepare, prepare_ad
+import ReactiveKernels
 using ReactiveKernelsDistributionKernels: DistributionKernelSources
 using ReactiveKernelsDistributionKernels.DistributionKernelSources:
     LOCATION_SCALE_SOURCE,
@@ -187,8 +188,13 @@ end
 
         @test :log_scale in outputs_of(scale_plan)
         @test !(:scale in outputs_of(scale_plan))
+        # `logpdf`'s typed local `z::Float64 = standardized(x)` is declared
+        # under its endpoint-scoped name and keeps its conversion from the
+        # call's result, as a caller's typed assignment of a call does.
         @test outputs_of(scale_plan)[1:end-1] ==
-              [:log_scale, :standardized__z, Symbol("standard.logpdf")]
+              [:log_scale, :standardized__z, :logpdf__z, Symbol("standard.logpdf")]
+        @test only(scale_plan.recipes[3].outputs).declaration.type === Float64
+        @test only(scale_plan.recipes[3].outputs).declaration.role === :local
         @test :scale in density_inputs(scale_plan)
         # A supplied log scale converts nothing: the density multiplies the
         # residual by the reciprocal scale, which is the value of the helper
@@ -196,8 +202,21 @@ end
         # kernel `_representable_link` names (the first value: a plate whose
         # cells share the log scale holds it before its cells and decides the
         # density's selection on it once).
-        @test outputs_of(logscale_plan)[1:end-1] ==
-              [:value, :value, :logpdf__product, Symbol("standard.logpdf")]
+        # The two helper calls take `log_scale`, an owner value without a
+        # declaration in `logpdf`'s own graph, so each keeps the private
+        # identity boundary of a guarded call (a generated `checked_call`
+        # value); the plan proves the argument and runs no call check. The
+        # typed locals `representable`, `reciprocal` and `linked` keep their
+        # conversions from the calls' results, as `z` does above.
+        generated(recipe) = ReactiveKernels._generated_value_name(only(recipe.outputs).name)
+        @test [only(recipe.outputs).name for recipe in logscale_plan.recipes
+               if !generated(recipe)][1:end-1] ==
+              [:value, :logpdf__representable, :value, :logpdf__reciprocal,
+               :logpdf__product, Symbol("standard.logpdf"), :logpdf__linked]
+        @test count(generated, logscale_plan.recipes) == 2
+        @test all(recipe -> recipe.op === identity, filter(generated, logscale_plan.recipes))
+        @test !any(check -> ReactiveKernels._call_check_types(check) !== nothing,
+                   logscale_plan.checks)
         @test logscale_plan.recipes[1].op === DistributionKernelSources._representable_log_scale
         @test :log_scale in density_inputs(logscale_plan)
         @test !(:scale in density_inputs(logscale_plan))
