@@ -29,7 +29,7 @@ module that loads only ReactiveKernelsPPL can therefore write
 Before, those components needed a module binding for `Gamma` or
 `Exponential` (in practice `using Distributions`) and were otherwise refused
 with "sampling RHS y calls `Gamma`, which is not defined in module". A mixture
-of `Beta` with another family, refused through 0.1.350, now lowers too. Components
+of `Beta` with another family, refused since 0.1.348, now lowers too. Components
 keep Distributions.jl's parameterization and positional defaults
 (`Gamma(shape, scale)`, `Exponential()`, `Beta(a)`); a scale, shape or degrees
 of freedom outside its domain makes the observation's density zero, and a
