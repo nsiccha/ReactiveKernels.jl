@@ -7,7 +7,8 @@
 # entry, once per data set, and every other entry takes it as an input.
 
 """
-    cpp_source(built, plan; want = :sampler, name = :kernel, runtime = :portable) -> String
+    cpp_source(built, plan; want = :sampler, name = :kernel, runtime = :portable,
+               gradient = ()) -> String
 
 C++17 source of one entry of the `build_kernel` output `built`, through
 `ReactiveKernels.cpp_source`. `plan` is a binding of the same program, as for
@@ -46,17 +47,26 @@ value and throws. See `ReactiveKernels.cpp_source` for both C ABIs: one scalar
 or vector output takes plain arguments, while several outputs, or a matrix,
 use the input and output records `cpp_header` declares.
 
+`gradient = :unconstrained` adds the entry's value-and-gradient function
+`name_gradient`, as `ReactiveKernels.cpp_source`'s `gradient` does: it takes
+the entry's inputs, writes the value, and writes the derivative of the value
+with respect to `unconstrained`, a buffer of its length. Static Enzyme
+computes it, so the source then compiles only with the Enzyme plugin. It
+needs `runtime = :portable` and one scalar `want`, such as `:sampler`. The
+derivative is with respect to the packed parameters only: naming a data input,
+or asking a gradient of the data entry, is refused.
+
 Not translated yet, each refused naming it: integer parameters, a response
 with missing entries, and a definition whose
 computation in the graph reads a function with no C++ translation.
 """
 ReactiveKernels.cpp_source(built::NamedTuple, plan::StructuralPlan; want = :sampler,
-                           name = :kernel, runtime = :portable) =
+                           name = :kernel, runtime = :portable, gradient = ()) =
     # In the latest world, as `ReactiveKernels.cpp_source` translates: a
     # program built in the caller's own function call has methods its world
     # does not see.
     ReactiveKernels._translate_in_latest_world(String) do
-        _cpp_source_of(built, plan, want, name, runtime)
+        _cpp_source_of(built, plan, want, name, runtime, gradient)
     end
 
 """
@@ -130,13 +140,16 @@ _cpp_wants(w) = throw(ArgumentError("[cpp] `want` is a value's name, a preset, "
 _cpp_relabel(v::ReactiveKernels.Value{T}, labels) where {T} =
     ReactiveKernels.Value{T}(v.id, get(labels, v.name, v.name), v.declaration)
 
-function _cpp_source_of(built, plan, want, name, runtime)
+function _cpp_source_of(built, plan, want, name, runtime, gradient)
     built = _binding_build(built, plan)
     isbound(plan) || throw(ContractValidationError(
         "[cpp] cpp_source requires a bound plan (bind_data first)"))
     _check_built_program(built, plan)
     spec = built.spec
     inputs, derived = _cpp_boundary(plan, _query_have(plan))
+    # RK's own reading of `gradient`: a name or a tuple of names, none twice.
+    ports = ReactiveKernels._cpp_gradient_ports(gradient)
+    _cpp_check_gradient(ports, want, inputs, derived)
     data = _query_bound(plan)
     types = merge((; unconstrained = Vector{Float64}),
                   NamedTuple{keys(data)}(map(typeof, Tuple(data))))
@@ -177,7 +190,29 @@ function _cpp_source_of(built, plan, want, name, runtime)
     entry = ReactiveKernels.Plan(p.graph, [_cpp_relabel(v, labels) for v in p.have],
         [_cpp_relabel(v, outputs) for v in p.want], p.recipes, p.producer, p.cost,
         p.candidates, p.checks)
-    ReactiveKernels.cpp_source(entry; types = input_types, name, runtime)
+    ReactiveKernels.cpp_source(entry; types = input_types, name, runtime, gradient = ports)
+end
+
+# A gradient entry differentiates with respect to the packed parameters. The
+# data, what the data entry computes from them, and frozen values (data-only
+# definitions of another binding) stay constant, so naming one is refused
+# here. RK checks every other name against the entry's inputs, which carry the
+# caller's names (`labels` above), so an internal port is not an input, and
+# refuses a runtime, WANT or port type its gradient entry does not support.
+function _cpp_check_gradient(ports, want, inputs, derived)
+    isempty(ports) && return nothing
+    want === :data && throw(ContractValidationError("[cpp] the data entry " *
+        "(`want = :data`) computes from the data alone, so it has no gradient entry; " *
+        "ask `gradient = :unconstrained` of an entry that reads the parameters, " *
+        "such as `want = :sampler`"))
+    data = Set{Symbol}(last(p) for p in inputs if first(p) !== :unconstrained)
+    union!(data, derived)
+    for port in ports
+        port in data && throw(ContractValidationError("[cpp] `gradient` names `$port`, " *
+            "a data input: a gradient entry differentiates with respect to " *
+            "`unconstrained`, the packed parameters, and keeps the data constant"))
+    end
+    nothing
 end
 
 _cpp_plans(spec, have, want) =
