@@ -25,8 +25,9 @@ value, and writes the derivative of the value with respect to
 `unconstrained` into a buffer of its length; on a nonzero status, such as 2
 for a point of the wrong length, the value is unchanged and the derivative
 zero. Static Enzyme computes the derivative, so the source compiles only with
-the Enzyme plugin (libEnzyme `cb5597b1` or later at `-O2` for an entry that
-fills an array in a loop). The data stay constant: naming a data input, or a
+the Enzyme plugin: libEnzyme `d446e665` or later, and `cb5597b1` for an
+array filled in a loop at `-O2` in the case ReactiveKernels'
+`docs/src/cpp-gradient.md` describes. The data stay constant: naming a data input, or a
 value the data entry computes, in `gradient`, or asking the data entry
 (`want = :data`) for a gradient, is refused with a `ContractValidationError`
 naming it. ReactiveKernels' own refusals pass through: the exception runtime,

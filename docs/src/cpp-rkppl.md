@@ -99,10 +99,12 @@ scalar `want`, such as `:sampler` or `:prior`.
 ReactiveKernels writes no derivative here: static Enzyme differentiates the
 entry's own code, so the source compiles only with the Enzyme plugin
 (`clang++ -S -emit-llvm`, then `opt` with the plugin and
-`-passes=preserve-nvvm,enzyme`). An entry that fills an array in a loop, as
-`eta` above, needs libEnzyme `cb5597b1` or later at `-O2`.
-ReactiveKernelsPPL's `test_cpp_source.jl` compiles this model's entry, and a
-law chosen by a condition, and checks both against native Enzyme gradients.
+`-passes=preserve-nvvm,enzyme`), libEnzyme `d446e665` or later. An entry
+that allocates an array and fills it in a loop, as `eta` above, can need
+`cb5597b1` or later at `-O2`; [C++ gradient entries](cpp-gradient.md) says
+when. ReactiveKernelsPPL's `test_cpp_source.jl` compiles this model's entry,
+and a law chosen by a condition, and checks both against native Enzyme
+gradients.
 
 ## What is not translated yet
 
