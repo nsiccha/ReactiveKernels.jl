@@ -49,6 +49,10 @@ const FIXTURES = (
     ([0.0, 1.0, -1.0], [0.9]),
     (Float64[], Float64[]),
 )
+# The indexed write reads `b[i]` for each `i` of `a`, so it takes equal lengths;
+# the broadcasts also take a length-1 operand on either side.
+fixtures(spec) = spec === mask_written ?
+    filter(((a, b),) -> length(a) == length(b), FIXTURES) : FIXTURES
 
 function sources(runtime)
     prefix = runtime === :portable ? :bp_ : :be_
@@ -90,7 +94,7 @@ end
     @test occursin(r"static_cast<bool>\(\w+ & \w+\)", cpp_source(scalar_and; want=:result, runtime=:portable))
 
     compiled(:portable) do handle
-        for (name, spec) in pairs(MASKS), (a, b) in FIXTURES
+        for (name, spec) in pairs(MASKS), (a, b) in fixtures(spec)
             expected = prepare(spec; want=:result)(a, b)
             out, count = sentinel(expected), Ref(Int64(-1))
             @test portable_mask(Libdl.dlsym(handle, Symbol(:bp_, name)), a, b, out, count) == 0
@@ -107,7 +111,7 @@ end
     end
 
     compiled(:exceptions) do handle
-        for (name, spec) in pairs(MASKS), (a, b) in FIXTURES
+        for (name, spec) in pairs(MASKS), (a, b) in fixtures(spec)
             expected = prepare(spec; want=:result)(a, b)
             out = sentinel(expected)
             @test exception_mask(Libdl.dlsym(handle, Symbol(:be_, name)), a, b, out) == length(expected)
