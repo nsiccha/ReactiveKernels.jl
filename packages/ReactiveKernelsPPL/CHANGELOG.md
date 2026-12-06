@@ -33,7 +33,7 @@ vector, and a quotient by a number. `mu = effects[idx] .* exp.(-((x ./ scale) .^
 power))` is again one plate that reads `effects` through a borrowed gather,
 instead of a row-length vector per call. The authored statement is unchanged.
 
-Requires ReactiveKernels 0.1.542, whose non-allocating sampler gives a declared
+Requires ReactiveKernels 0.1.546, whose non-allocating sampler gives a declared
 response mean (`_ppl_mu_y::AbstractVector = logistic.(eta)`) a buffer of its own
 again, so a beta-binomial likelihood allocates no row vector for its value or
 gradient.
