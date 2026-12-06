@@ -422,6 +422,8 @@ function _cpp_portable_export(ctx, inputs, result, name, want, ports = ())
     entry = ""
     derivatives = Pair{Symbol,String}[]
     if !isempty(ports)
+        :value_and_gradient in ctx.features && _cpp_error(ctx, "a source with a gradient entry ",
+            "cannot call an ad_value_and_gradient_kernel: Enzyme would differentiate a nested Enzyme call")
         derivatives, gradient_prototype, entry = _cpp_gradient_entry(ctx, name, inputs, ports, result.T, output)
         prototypes *= ";\n" * gradient_prototype
         _cpp_enzyme_digamma!(ctx)

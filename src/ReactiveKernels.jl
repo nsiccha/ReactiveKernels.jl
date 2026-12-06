@@ -83,6 +83,7 @@ include("ad.jl")
 include("derivative_stability.jl")
 include("ad_accumulation.jl")
 include("ad_cost.jl")
+include("ad_value_and_gradient_kernel.jl")
 include("plate_reverse.jl")
 include("derivative_rules.jl")
 include("kernel_stateful.jl")
@@ -118,6 +119,7 @@ include("jax_optional.jl")
 include("jax_polynomial.jl")
 include("jax_value_ports.jl")
 include("jax_derivative_rules.jl")
+include("jax_value_and_gradient.jl")
 include("jax_buffers.jl")
 include("jax_regions.jl")
 include("jax_history.jl")
@@ -149,7 +151,8 @@ export PartitionLocalityError, PartitionSeparabilityError, partition_locality, p
 export PreparedADOperator, PreparedADPushforward, PreparedADHVP, PreparedADThird
 export value, value!, add!, plan, prepare, prepare_into, prepare_nonallocating, plate, scan, @plate, @scan
 export partial_evaluation
-export prepare_ad, ad_gradient, ad_value_and_gradient, ad_value_and_gradient!
+export prepare_ad, ad_gradient, ad_value_and_gradient, ad_value_and_gradient!,
+    ad_value_and_gradient_kernel
 export ad_cost_profile, ADCostProfile, ADCostPart
 export ad_derivative_report, ADDerivativeReport
 export PreparedADAccumulator, prepare_ad_accumulator, ad_accumulator_storage, ad_accumulate!
