@@ -16,7 +16,7 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
-## 0.1.350
+## 0.1.351
 
 A `MixtureModel` component named by an unqualified continuous constructor
 (`Gamma`, `Exponential`, `LogNormal`, `Beta`, `InverseGamma`, `Weibull`,
@@ -29,13 +29,23 @@ module that loads only ReactiveKernelsPPL can therefore write
 Before, those components needed a module binding for `Gamma` or
 `Exponential` (in practice `using Distributions`) and were otherwise refused
 with "sampling RHS y calls `Gamma`, which is not defined in module". A mixture
-of `Beta` with another family, refused through 0.1.349, now lowers too. Components
+of `Beta` with another family, refused through 0.1.350, now lowers too. Components
 keep Distributions.jl's parameterization and positional defaults
 (`Gamma(shape, scale)`, `Exponential()`, `Beta(a)`); a scale, shape or degrees
 of freedom outside its domain makes the observation's density zero, and a
 wrong argument count is refused when the model is lowered. A qualified
 constructor (`D.TDist`) or a caller-owned type keeps its
 `sampling_distribution_graph` mapping.
+
+## 0.1.350
+
+Repeated bindings of a retained `@rkppl` model whose data include a real
+scalar, such as `model(; P = 3, s0 = 2.0, X)` or a value pinned at binding
+time, again reuse the construction of the model's most recent program, and
+their samplers share its preparation. Since 0.1.291 declared each generated
+real scalar input as its value type or the matching absence marker, every such
+binding had built its graph anew. A scalar of a number type that neither Julia
+nor the ReactiveKernels packages define still gets a fresh build.
 
 ## 0.1.349
 

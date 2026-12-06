@@ -346,8 +346,13 @@ function Base.iterate(c::DensityFactors, state = (1, 1))
     nothing
 end
 
-function _density_factor_spec(plan, layout, sites)
-    def = Base.invokelatest(_kernel_expr_latest, plan, layout; density_sites = sites)
+# Generating and evaluating the program read the model's own bindings, which
+# can be newer than the caller: in the latest world, as `build_kernel` does.
+_density_factor_spec(plan, layout, sites) =
+    Base.invokelatest(_density_factor_spec_latest, plan, layout, sites)
+
+function _density_factor_spec_latest(plan, layout, sites)
+    def = _kernel_expr_latest(plan, layout; density_sites = sites)
     spec = _eval_kernel_def(_finish_kernel_expr(plan, def))
     _register_packed_check!(spec, layout)
     spec
