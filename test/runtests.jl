@@ -327,6 +327,7 @@ const _MATRIX_CORE_TESTS = (
     "test_cpp_scalar_rule_adapters.jl",
     "test_cpp_digamma.jl",
     "test_random.jl",
+    "test_cpp_gradient_entry.jl",
     "test_logrising.jl",
     "test_js_source.jl",
     "test_js_run.jl",
