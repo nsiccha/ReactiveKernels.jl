@@ -94,9 +94,11 @@ function _multinomial_observation_rhs(law, args; dotted::Bool, broadcast::Bool,
         _is_ref_call(args[2]) && args[2].args[2] isa Symbol &&
         args[2].args[2] in simplex_parameters && return nothing
     length(args) == 2 && !any(a -> Meta.isexpr(a, (:parameters, :kw)), args) ||
-        _sfail("`Multinomial` takes the trials and one probability vector, " *
-            "`Multinomial.(N, Ref(p))` over count rows or `Multinomial(N, p)` " *
-            "for one count vector; got $(length(args)) argument(s)")
+        _sfail("`Multinomial` takes the trials and one probability vector: " *
+            "observe count rows with `eachrow(C) .~ Multinomial.(N, Ref(p))`, " *
+            "count columns with `eachrow(hcat(c1, c2, ...)) .~ " *
+            "Multinomial.(N, Ref(p))` and one count vector with " *
+            "`c ~ Multinomial(N, p)`; got $(length(args)) argument(s)")
     dotted && return Expr(:., law, Expr(:tuple, _MULTINOMIAL_LOGDENSITY, args...))
     # One law. Under `.~` every observed count vector shares it, as Julia
     # broadcasts a distribution as a scalar: its arguments are spelled
