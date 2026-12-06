@@ -136,9 +136,10 @@ one normal, so a run can be split or resumed at any counter.
 `cpp_source` and `jax_source` evaluate the same arithmetic. In C++, a draw
 whose uniform lies within 0.425 of 1/2 (about 85% of them) uses only products,
 sums and one division and agrees bit for bit where the compiler does not fuse
-a multiply and an add (GCC's ISO `-std=c++17` default; Clang needs
-`-ffp-contract=off`); the other draws also call `log` and `sqrt`, whose last
-bit can differ between math libraries. XLA fuses multiply-adds where the
+a multiply and an add. GCC and Clang both fuse by default in C++ when the target
+has fused multiply-add instructions (arm64, or x86-64 with `-march=native`), so
+compile with `-ffp-contract=off`; baseline x86-64 has none. The other draws also
+call `log` and `sqrt`, whose last bit can differ between math libraries. XLA fuses multiply-adds where the
 processor has them, so `jax_source` normals agree to rounding.
 """
 @_record_source random_normal(key, counter) = _random_normal_quantile(random_uniform(key, counter))

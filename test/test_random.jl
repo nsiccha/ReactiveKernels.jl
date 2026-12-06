@@ -114,14 +114,17 @@ end
     @test draw(-1, 5) == random_normal(-1, 5)
 end
 
-# Compile emitted entries with the host's C++17 compiler; `extra` adds flags.
+# Compile emitted entries with the host's C++17 compiler; `flags` adds flags.
+# GCC and Clang fuse multiply-adds by default in C++ on targets that have them
+# (arm64, x86-64 with FMA enabled), which changes the normals' last bits;
+# `-ffp-contract=off` is the documented condition for bit-for-bit normals.
 function compile_cpp(f, sources, flags)
     compiler = Sys.which("c++")
     compiler === nothing && return @test_skip "a C++17 compiler is needed to check emitted draws"
     mktempdir() do dir
         file, library = joinpath(dir, "random.cpp"), joinpath(dir, "random." * Libdl.dlext)
         write(file, join(sources, "\n"))
-        run(`$compiler -std=c++17 -O2 -fPIC -shared $flags $file -o $library`)
+        run(`$compiler -std=c++17 -O2 -ffp-contract=off -fPIC -shared $flags $file -o $library`)
         handle = Libdl.dlopen(library)
         try
             f(handle)

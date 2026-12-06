@@ -77,9 +77,11 @@ them, so every backend evaluates the same arithmetic.
 Folds, uniforms and Bools agree bit for bit across the three. In C++, a normal
 whose uniform lies within 0.425 of 1/2, about 85% of them, uses only
 products, sums and one division, and agrees bit for bit where the compiler
-does not fuse a multiply and an add: GCC's ISO modes such as `-std=c++17` do
-not, and Clang needs `-ffp-contract=off`. The other normals also call `log`
-and `sqrt`, whose last bit can differ between math libraries. XLA fuses
+does not fuse a multiply and an add. GCC and Clang both fuse by default in C++
+when the target has fused multiply-add instructions (arm64, or x86-64 with
+`-march=native`), so compile with `-ffp-contract=off`; baseline x86-64 has
+none. The other normals also call `log` and `sqrt`, whose last bit can differ
+between math libraries. XLA fuses
 multiply-adds where the processor has them, so `jax_source` normals agree with
 native Julia to rounding (within a few units in the last place), not bit for
 bit.
