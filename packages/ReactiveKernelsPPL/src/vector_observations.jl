@@ -99,9 +99,10 @@ function _multinomial_observation_rhs(law, args; dotted::Bool, broadcast::Bool,
             "for one count vector; got $(length(args)) argument(s)")
     dotted && return Expr(:., law, Expr(:tuple, _MULTINOMIAL_LOGDENSITY, args...))
     # One law. Under `.~` every observed count vector shares it, as Julia
-    # broadcasts a distribution as a scalar.
+    # broadcasts a distribution as a scalar: its arguments are spelled
+    # shared, `Ref(a)`, as an authored dotted call shares them.
     broadcast && return Expr(:., law, Expr(:tuple, _MULTINOMIAL_LOGDENSITY,
-        (Expr(:call, GlobalRef(Base, :Ref), a) for a in args)...))
+        (Expr(:call, :Ref, a) for a in args)...))
     return Expr(:call, law, _MULTINOMIAL_LOGDENSITY, args...)
 end
 
