@@ -1068,6 +1068,10 @@ function _cpp_call(ctx, f, args)
         code = length(values) == 1 ? "(" * op * only(values).code * ")" :
                "(" * join((v.code for v in values), " " * op * " ") * ")"
         T = Base.promote_op(f, (v.T for v in values)...)
+        # C++ promotes `bool & bool` (and `|`, `^`) to `int`; Julia keeps Bool.
+        # Cast back so a store, binding or deduced template sees Julia's type.
+        # Both operands are still evaluated, as Julia's `&` and `|` do.
+        f in (&, |, xor) && T === Bool && (code = "static_cast<bool>" * code)
         if f in (+, -, *) && T <: Integer
             operation = f === (+) ? "add" : f === (-) ? "subtract" : "multiply"
             if length(values) == 1
