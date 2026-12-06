@@ -90,6 +90,17 @@ const VG_OWNED = ad_value_and_gradient_kernel(vg_owned, AutoEnzyme(); active = :
     end
 end
 owned_steps_closed_form(q0, w, steps, eps) = q0 .* (1 .- 4eps .* w) .^ steps
+# More inactive operands than cross one by one (`_AD_UNPACKED_OPERANDS`):
+# they cross as one packed constant, and the call stays inferred.
+const MANY = Tuple(Symbol(:a, i) for i in 1:(ReactiveKernels._AD_UNPACKED_OPERANDS + 4))
+@eval @kernel vg_many(q::Vector{Float64}, $((:($a::Float64) for a in MANY)...)) = begin
+    lp = -$(Expr(:call, :+, MANY...)) * sum(abs2, q)
+end
+const VG_MANY = ad_value_and_gradient_kernel(vg_many, AutoEnzyme(); active = :q, want = :lp)
+@eval @kernel vg_many_outer(q::Vector{Float64}, $((:($a::Float64) for a in MANY)...)) = begin
+    vg = VG_MANY(q, $(MANY...))
+    gradient = vg[2]
+end
 
 function steps_reference(prepared, q0, scale, weights, n, steps, eps)
     q, total = copy(q0), 0.0
@@ -192,6 +203,14 @@ end
         @test VG_OWNED(q, weights)[2] ≈ -4 .* weights .* q rtol = 1e-14
         @test owned_native == owned_steps_reference(owned_prepared, q, weights, 4, 0.01)
         @test owned_native ≈ owned_steps_closed_form(q, weights, 4, 0.01) rtol = 1e-14
+        # Packed inactive operands: inferred, also in a body.
+        many = Tuple(i / 10 for i in eachindex(MANY))
+        many_prepared = prepare_ad(vg_many, AutoEnzyme(), q, many...; active = :q, want = :lp)
+        @test @inferred(VG_MANY(q, many...)) == ad_value_and_gradient(many_prepared, q, many...)
+        @test VG_MANY(q, many...)[2] ≈ -2 * sum(many) .* q rtol = 1e-14
+        many_outer = @test_logs min_level = Base.CoreLogging.Warn prepare(vg_many_outer; want = :gradient)
+        @test (@test_logs min_level = Base.CoreLogging.Warn many_outer(q, many...)) ==
+              VG_MANY(q, many...)[2]
     end
 
     sources = (value = cpp_source(vg_outer; want = :value, name = :vgv, runtime = :portable),

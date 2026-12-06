@@ -96,9 +96,12 @@ function (g::ADValueAndGradientKernel{I,P})(args::Vararg{Any,N}) where {I,P,N}
 end
 
 # `_ad_packed_operands_call` for operand types known when the call compiles.
+# Past `_AD_UNPACKED_OPERANDS` inactive operands the wrapper's type is
+# concrete here, so the call constructs it directly: inferred, and without
+# allocating it on every call.
 @generated function _ad_value_and_gradient_kernel_call(
         call::C, ::Val{I}, operands::A) where {C,I,A<:Tuple}
     packed = _ad_packed_ordinals(I, Tuple(A.parameters))
     isempty(packed) && return :call
-    :(_kernel_new_instance(_ADPackedOperandsCall{$packed,C}, (call,)))
+    :(_ADPackedOperandsCall{$packed,C}(call))
 end
