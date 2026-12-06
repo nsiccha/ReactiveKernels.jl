@@ -48,8 +48,8 @@ Declared argument types remain contracts, including unused arguments of a
 selected child call. The emitter proves these checks from the concrete ABI
 and operation types; `types=` does not override an authored declaration.
 A mismatching type raises `CppEmissionError` rather than inserting a conversion.
-Runtime-failing authored type checks and arbitrary `input_check!` callbacks
-are not translated yet.
+Runtime-failing authored type checks and untranslated `input_check!`
+callbacks refuse ([C++ translations](cpp-translations.md#Input-checks)).
 Local bindings follow Julia's scopes and conversions; see
 [C++ translations](cpp-translations.md#Locals).
 

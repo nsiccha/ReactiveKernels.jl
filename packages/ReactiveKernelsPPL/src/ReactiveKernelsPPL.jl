@@ -200,6 +200,7 @@ include("chains.jl")
 # After the scan lowerings: it translates their helpers.
 include("jax.jl")
 include("jax_partition.jl")
+include("cpp.jl")
 include("mutating.jl")
 include("translation.jl")
 

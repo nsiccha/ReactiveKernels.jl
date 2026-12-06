@@ -16,9 +16,9 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
-## 0.1.350
+## 0.1.353
 
-Requires ReactiveKernels 0.1.552 and ReactiveKernelsDistributionKernels
+Requires ReactiveKernels 0.1.554 and ReactiveKernelsDistributionKernels
 0.1.24.
 
 - An inverse link written in a parameter slot reaches the law in the
@@ -86,6 +86,62 @@ Requires ReactiveKernels 0.1.552 and ReactiveKernelsDistributionKernels
 - An unweighted `LogNormal` response without censoring or truncation
   evaluates the part of its density that reads only the observations once at
   binding, as the count responses do.
+
+## 0.1.352
+
+A `MixtureModel` component named by an unqualified continuous constructor
+(`Gamma`, `Exponential`, `LogNormal`, `Beta`, `InverseGamma`, `Weibull`,
+`Laplace`, `Logistic`, `Uniform`, `TDist`, as well as `Normal`, `Cauchy` and
+`StudentT`) is now RKPPL's own family, evaluated by the RK distribution
+kernel, as the same constructor is in every other sampling statement. A model
+module that loads only ReactiveKernelsPPL can therefore write
+`MixtureModel.(vcat.(Normal.(mu, s), Gamma.(k, theta)), Ref([p, 1 - p]))` or
+`MixtureModel.(vcat.(Exponential.(lam), Normal.(m, s)), vcat.(1 .- w, w))`.
+Before, those components needed a module binding for `Gamma` or
+`Exponential` (in practice `using Distributions`) and were otherwise refused
+with "sampling RHS y calls `Gamma`, which is not defined in module". A mixture
+of `Beta` with another family, refused since 0.1.348, now lowers too. Components
+keep Distributions.jl's parameterization and positional defaults
+(`Gamma(shape, scale)`, `Exponential()`, `Beta(a)`); a scale, shape or degrees
+of freedom outside its domain makes the observation's density zero, and a
+wrong argument count is refused when the model is lowered. A qualified
+constructor (`D.TDist`) or a caller-owned type keeps its
+`sampling_distribution_graph` mapping.
+
+## 0.1.351
+
+`cpp_source(built, plan; want, name, runtime)` and `cpp_header(built, plan)`
+emit portable C++ of a `build_kernel` output, as `jax_source(built, plan)`
+emits JAX. One source serves every data set of the program: an entry takes
+`unconstrained`, then the model's data by its own names, and lengths, extents
+and the number of coordinates are run-time values. `want` selects the
+`:sampler` density, `:prior`, `:likelihood`, `:log_jacobian`, any value by name
+(a trajectory definition), or several of them as one output record. The data
+entry, `want = :data`, computes the model's data-only definitions from the data,
+once per data set, and the other entries take them as inputs. An
+`unconstrained` of the wrong length returns status 2, the length error. Integer
+parameters and responses with missing entries are refused, naming them.
+
+A law chosen by a condition, `x ~ c ? A : B` or `if`/`elseif`/`else` in the
+law's place, is a scalar declaration's law. The laws must share one support,
+which gives `x` its transform; supports are compared as written, through the
+definitions they read, and laws whose supports differ are refused, naming both.
+The density is a lazy branch over the laws, each scored as its own declaration
+would be, and `prepare_prior` draws from the selected law. Before, every such
+law was refused.
+
+Requires ReactiveKernels 0.1.552, for C++ of `view(v, a:b)` and of the packed
+point's check.
+
+## 0.1.350
+
+Repeated bindings of a retained `@rkppl` model whose data include a real
+scalar, such as `model(; P = 3, s0 = 2.0, X)` or a value pinned at binding
+time, again reuse the construction of the model's most recent program, and
+their samplers share its preparation. Since 0.1.291 declared each generated
+real scalar input as its value type or the matching absence marker, every such
+binding had built its graph anew. A scalar of a number type that neither Julia
+nor the ReactiveKernels packages define still gets a fresh build.
 
 ## 0.1.349
 

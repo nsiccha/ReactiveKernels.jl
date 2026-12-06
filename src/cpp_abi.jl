@@ -116,7 +116,9 @@ function _cpp_source_portable(ctx, p, input_types, name, ports = ())
         "tuple or matrix inputs and several WANTs use the record ABI, which has no gradient entry yet")
     outputs = _cpp_abi_record(ctx, getproperty.(p.want, :name), [v.T for v in outs], "$(name)_outputs")
     CppEntry(Symbol(name), _cpp_aggregate_export(ctx, inputs, outputs, outs, name), _CppEntryInput[],
-             :_, nothing, ("", "", ""), Pair{Symbol,String}[], (inputs, outputs))
+             :_, nothing, ("", "", ""), Pair{Symbol,String}[],
+             (inputs = inputs, outputs = outputs, have = Symbol[v.name for v in p.have],
+              want = Symbol[v.name for v in p.want]))
 end
 
 function _cpp_abi_input!(ctx, layout, code)

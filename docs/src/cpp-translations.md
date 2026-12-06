@@ -53,6 +53,20 @@ fresh array of zeros of its shape. `size(v)` of a vector is `(length(v),)`,
 and `size(v, d)` is its length for `d == 1`, 1 for a later dimension, and an
 error for `d < 1` (status 3, as for a matrix).
 
+`view(v, a:b)` of a vector reads elements `a` to `b` (ReactiveKernels
+0.1.552 and later): in place in the portable runtime, where `v[a:b]` copies,
+and as a copy in the exception runtime. The slice is read-only in both: a
+write through it raises `CppEmissionError`. A range outside `v` is the bounds
+error (status 3, or `std::out_of_range`); an empty range reads nothing. A view
+by other indices or of a matrix raises `CppEmissionError`.
+
+## Input checks
+
+An `input_check!` callback runs in C++ when its package translates it
+(ReactiveKernels 0.1.552 and later): ReactiveKernelsPPL's check of the packed
+point returns status 2 on a wrong length. Any other callback raises
+`CppEmissionError` naming it, so no plan is emitted without its check.
+
 ## Integers and conversions
 
 `UInt64` and `UInt32` are scalar types of both runtimes and both ABIs

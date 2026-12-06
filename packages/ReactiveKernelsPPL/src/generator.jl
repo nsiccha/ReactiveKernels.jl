@@ -114,6 +114,9 @@ _build_literal(x::Union{LineNumberNode,String,Nothing}) = true
 _build_literal(x::Number) = isprimitivetype(typeof(x)) || x isa Bool
 _build_literal(x::Module) = _build_module(x)
 _build_literal(x::Union{DataType,UnionAll}) = _build_module(parentmodule(x))
+# A real scalar input admits its value type or the matching absence marker
+# (`_data_arg`). Every member type and parameter must be package-owned.
+_build_literal(x::Union) = _build_type(x)
 
 _build_binding(globals, ref::GlobalRef) =
     _build_binding(globals, ref, ref.mod, ref.name, _build_literal)
@@ -3434,16 +3437,18 @@ function _mixture_graph_component_call(component, inputs, y)
         ports = _float64_port.(ports)
         y = _float64_port(y)
         head = component.builtin
-        if _symbol_in(head, (:Normal, :Cauchy))
-            length(ports) <= 2 || throw(ContractValidationError("$head takes at most two arguments"))
-            mu = isempty(ports) ? 0.0 : ports[1]
-            sigma = length(ports) < 2 ? 1.0 : ports[2]
-            object = head === :Normal ? :normal : :cauchy
-            return Expr[:($sigma > 0 ? $object($mu, $sigma).logpdf($y) : -Inf)]
-        end
-        length(ports) == 3 || throw(ContractValidationError("StudentT takes degrees of freedom, location and scale"))
-        nu, mu, sigma = ports
-        return Expr[:($nu > 0 && $sigma > 0 ? student_t($nu, $mu, $sigma).logpdf($y) : -Inf)]
+        family = _PARAM_FAMILIES[head]
+        length(ports) == SAMPLED_ARITY[family] || throw(ContractValidationError(
+            "$head takes $(SAMPLED_ARITY[family]) arguments, got $(length(ports))"))
+        density = _family_logpdf_expr(family, ports, y;
+            float64_variate = true, float64_args = ports)
+        # A scale, shape or degrees of freedom outside its domain makes the
+        # whole mixture impossible; the guard is lazy, so the kernel never
+        # sees it.
+        guards = [:($port > 0) for (j, port) in enumerate(ports)
+            if _distribution_role(head, j, length(ports)) in _POSITIVE_DISTRIBUTION_ROLES]
+        isempty(guards) && return Expr[density]
+        return Expr[:($(foldl((a, b) -> :($a && $b), guards)) ? $density : -Inf)]
     end
     graph = _external_graph_density(args)
     return _external_graph_density_call(graph,
@@ -6062,6 +6067,7 @@ end
 # One normalized scalar prior body, shared by parameter and hyper-prior slots.
 function _sampled_prior_expr(p::SampledParameter; pre::Vector{Expr} = Expr[], conditioned = false,
         float64_args = ())
+    p.family === :branch && return _branch_prior_expr(p; conditioned, float64_args)
     argvals = Any[v for v in values(p.args)]
     if p.support_override === :positive && p.family in (:normal, :cauchy) &&
             argvals[1] isa Real && iszero(argvals[1])
@@ -6084,6 +6090,23 @@ function _sampled_prior_expr(p::SampledParameter; pre::Vector{Expr} = Expr[], co
     rhs = corr === nothing ? base : :($base + $corr)
     return guarded ? _conditioned_support_guard(p.name, p.support_override,
         isempty(local_pre) ? rhs : Expr(:block, local_pre..., rhs)) : rhs
+end
+
+# A law chosen by a condition: a lazy branch over its arms, each arm's density
+# exactly an ordinary declaration's, so only the selected arm runs and is
+# differentiated. The arms share the parameter's support and transform.
+function _branch_prior_expr(p::SampledParameter; conditioned = false, float64_args = ())
+    density(law) = begin
+        pre = Expr[]
+        body = _sampled_prior_expr(law; pre, conditioned, float64_args)
+        _untyped_branch_locals(isempty(pre) ? body : Expr(:block, pre..., body))
+    end
+    (_, fallback) = last(p.arms)
+    expr = density(fallback)
+    for (condition, law) in Iterators.reverse(p.arms[1:end-1])
+        expr = Expr(:if, condition, density(law), expr)
+    end
+    return expr
 end
 
 # Sampling transforms enforce support; observations use a lazy density guard.
