@@ -77,6 +77,10 @@ to one type first. Checked conversions such as `UInt64(a)` or `Int64(u)` are
 an `InexactError` when the value does not fit, while `x % T` (`rem(x, T)`),
 `unsigned(x)` and `signed(x)` convert modulo the width of `T`, as in Julia.
 `isodd` and `iseven` take integer or Boolean operands.
+`&`, `|` and `xor` of two `Bool`s give a `bool`, as Julia's `Bool`, where
+C++ would promote them to `int` (0.1.546 and later), so masks such as
+`(a .> 0.5) .& (b .> 0.5)` are stored as `Bool` vectors in both runtimes;
+both operands are evaluated, as in Julia.
 `oftype(x, y)` converts `y` to the type of the scalar `x` with `convert`'s
 checked integer conversion; like `zero(x)`, it reads only the type of `x`.
 
