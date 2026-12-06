@@ -7848,6 +7848,12 @@ function _array_slices_lhs(lhs, rhs, bc::Bool, tilde, data::Set{Symbol},
                 "(`$it(C) .~ Multinomial.(N, Ref(p))`, " *
                 "`$it(Y) .~ MvNormal.($it(M), Ref(S))`, `LogDensity` or another " *
                 "caller-owned law); `$(repr(rhs))` is not such a law")
+        length(lhs.args) == 2 && lhs.args[2] isa Symbol &&
+            _sfail("`$(repr(lhs))`: $(lhs.args[2]) is not data, so its " *
+                "$(it === :eachrow ? "rows" : "columns") are not observed. " *
+                "Supply it to observe them (`model(...) | (; $(lhs.args[2]) = ...)`); " *
+                "a slice declaration names a parameter array's two axes " *
+                "(`$it(B[levels(g), 1:K]) .~ MvNormalCholesky(mu, F)`)")
         length(lhs.args) == 2 && lhs.args[2] isa Expr &&
             lhs.args[2].head === :ref && length(lhs.args[2].args) == 3 &&
             lhs.args[2].args[1] isa Symbol || _sfail("slice declaration " *

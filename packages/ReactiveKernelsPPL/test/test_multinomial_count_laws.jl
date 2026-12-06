@@ -204,5 +204,19 @@ end
     @test err isa ReactiveKernelsPPL.SurfaceLoweringError
     @test occursin("observes the rows of data C", sprint(showerror, err))
     @test !occursin("slice declaration", sprint(showerror, err))
+    # Counts that are not supplied are not observed: the refusal says how to
+    # observe them instead of describing a slice declaration's shape.
+    counts = @rkppl begin
+        eachrow(C) .~ Multinomial.(6, Ref(p))
+    end
+    err = try
+        build_kernel(counts(; p = [0.2, 0.5, 0.3]))
+        nothing
+    catch e
+        e
+    end
+    @test err isa ReactiveKernelsPPL.SurfaceLoweringError
+    @test occursin("C is not data", sprint(showerror, err))
+    @test occursin("| (; C = ...)", sprint(showerror, err))
 end
 end
