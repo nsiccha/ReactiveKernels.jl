@@ -1838,8 +1838,10 @@ end
 
 # Register the packed point's check on a program's graph.
 _register_packed_check!(spec, layout::LayoutTable) =
+    _register_packed_check!(spec, layout.packed_total)
+_register_packed_check!(spec, packed_total::Union{Int,Symbol}) =
     ReactiveKernels.input_check!(spec, :unconstrained, _ppl_check_packed,
-        :unconstrained, layout.packed_total)
+        :unconstrained, packed_total)
 
 # A compact overlay computes the packed point from a base the caller passes
 # (`_compact_cell_point(base, active, slots)`, as long as `base`), so the cut

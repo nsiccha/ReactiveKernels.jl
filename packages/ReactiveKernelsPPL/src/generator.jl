@@ -35,12 +35,23 @@ truncated prior, is reused while its binding and graph revision are unchanged.
 Quoted arrays and callables
 with mutable captures use ordinary construction. The handle holds the last eligible
 assembly program. A consumer can release or evict it by dropping the handle.
+
+Samplers on builds assembled from the same program with the same Julia
+functions and child kernels share one preparation: the first
+[`prepare_sampler`](@ref) assembles a private copy of that program, and later
+samplers reuse its prepared density and gradient for their own data, as on a
+retained model. The handle keeps that copy and the functions it calls for the
+most recent such program. A build whose graph has been edited prepares its
+own.
 """
 mutable struct KernelBuildCache
     const lock::ReentrantLock
     entry::Union{Nothing,NamedTuple}
+    # The private build samplers of `entry`'s replays prepare on
+    # (`_replayed_sampler_spec`), or `nothing` before the first.
+    shared::Any
 end
-KernelBuildCache() = KernelBuildCache(ReentrantLock(), nothing)
+KernelBuildCache() = KernelBuildCache(ReentrantLock(), nothing, nothing)
 
 """
     build_kernel(plan; cache=nothing) -> (; spec, layout, program)
@@ -63,6 +74,8 @@ inputs on every build.
 
 Fresh models can share the lowered instructions for building a graph.
 Each call supplies its own recipe sources, helper bindings and data.
+Samplers on unedited builds from one [`KernelBuildCache`](@ref) that call the
+same functions share their preparation, as on a retained model.
 Concurrent tasks can call `build_kernel` independently.
 
 The returned spec closes over build-time
@@ -88,8 +101,9 @@ function _build_kernel_latest(plan::StructuralPlan, cache=nothing)
     layout = assign_layout(plan)
     def = _kernel_expr(plan, layout; validated = true)
     if cache !== nothing
-        spec = _cached_build_spec(cache, def)
+        spec, replay = _cached_build_spec(cache, def)
         _register_packed_check!(spec, layout)
+        replay === nothing || _record_replayed_build!(cache, replay, spec, layout)
         return (; spec, layout, program = _program_identity(def))
     end
     owner = _structural_cache(plan).model_builds.value
@@ -366,12 +380,115 @@ function _cached_build_spec(cache, def)
         end
         cache.entry = (; definition=ReactiveKernels._deepcopy_code(template, IdDict()), globals, constructor)
     end
-    entry === nothing && return _build_with_current_operands(cache, def, template)
+    entry === nothing && return _build_with_current_operands(cache, def, template), nothing
     try
-        ReactiveKernels._replay_build(entry.constructor, PPLGeneratedModels, calls)
+        ReactiveKernels._replay_build(entry.constructor, PPLGeneratedModels, calls),
+            _BuildReplay(entry, calls, Any[_call_revision(f) for (_, f) in calls])
     catch err
         err isa ReactiveKernels._UnsupportedConstructor || rethrow()
-        _eval_kernel_def(def)
+        _eval_kernel_def(def), nothing
+    end
+end
+
+# A replay of a cache entry's constructor: the entry, the calls it spliced and
+# the revision of each child kernel among them when it did. Two replays of one
+# entry with the same calls, unedited children and the same packed check
+# assemble the same graph.
+struct _BuildReplay
+    entry::NamedTuple
+    calls::Vector{Tuple{Expr,Any}}
+    revisions::Vector{Any}
+end
+_call_revision(f) = f isa KernelSpec ? kernel_revision(f) : nothing
+_same_replay(a::_BuildReplay, b::_BuildReplay) = a.entry === b.entry &&
+    length(a.calls) == length(b.calls) &&
+    all(((x, y),) -> x[1] == y[1] && x[2] === y[2], zip(a.calls, b.calls)) &&
+    a.revisions == b.revisions
+
+# The private build the samplers of a cache's replays prepare on, and the
+# graph version it had when it was assembled (its packed check included).
+struct _SharedReplay
+    replay::_BuildReplay
+    packed_total::Union{Int,Symbol}
+    spec::KernelSpec
+    version::Int
+end
+
+# A public build of a cache, as it was returned.
+struct _ReplayedBuild
+    cache::KernelBuildCache
+    replay::_BuildReplay
+    packed_total::Union{Int,Symbol}
+    version::Int
+    ports::Dict{Symbol,Value}
+end
+
+# Public builds by graph: `objectid(graph) => [(weak graph, record)]`. A
+# public graph alone keeps its record; a collected one is swept now and then.
+const _REPLAYED_BUILDS = Dict{UInt,Vector{Tuple{WeakRef,_ReplayedBuild}}}()
+const _REPLAYED_BUILDS_LOCK = ReentrantLock()
+const _REPLAYED_BUILDS_ADDED = Ref(0)
+
+function _record_replayed_build!(cache, replay::_BuildReplay, spec::KernelSpec, layout)
+    # A package-image workload keeps its handle in that image: as for a model
+    # owner, its example graphs stay out of the runtime lookup.
+    ReactiveKernels._image_target_module() === nothing || return nothing
+    record = _ReplayedBuild(cache, replay, layout.packed_total, spec.graph.version,
+        copy(spec.ports))
+    graph = spec.graph
+    lock(_REPLAYED_BUILDS_LOCK) do
+        push!(get!(Vector{Tuple{WeakRef,_ReplayedBuild}}, _REPLAYED_BUILDS, objectid(graph)),
+            (WeakRef(graph), record))
+        if (_REPLAYED_BUILDS_ADDED[] += 1) % 256 == 0
+            for (k, b) in _REPLAYED_BUILDS
+                filter!(e -> e[1].value !== nothing, b)
+                isempty(b) && delete!(_REPLAYED_BUILDS, k)
+            end
+        end
+    end
+    nothing
+end
+
+function _replayed_build(graph::Graph)
+    lock(_REPLAYED_BUILDS_LOCK) do
+        for (ref, record) in get(_REPLAYED_BUILDS, objectid(graph), ())
+            ref.value === graph && return record
+        end
+        nothing
+    end
+end
+
+# The private build a sampler of the unedited public build `spec` prepares
+# on: the cache's, when it was replayed from the same entry with the same calls
+# and children, or a new one replayed from the record when the cache still
+# holds that entry with its bindings, and the children are unedited since.
+function _replayed_sampler_spec(spec::KernelSpec)
+    ReactiveKernels._image_target_module() === nothing || return nothing
+    record = _replayed_build(spec.graph)
+    record === nothing && return nothing
+    record.version == spec.graph.version && record.ports == spec.ports || return nothing
+    cache = record.cache
+    lock(cache.lock) do
+        shared = cache.shared
+        shared isa _SharedReplay && shared.packed_total === record.packed_total &&
+            shared.spec.graph.version == shared.version &&
+            _same_replay(shared.replay, record.replay) && return shared.spec
+        entry = record.replay.entry
+        cache.entry === entry &&
+            all(p -> _staged_binding_current(p.first, p.second), entry.globals) &&
+            Any[_call_revision(f) for (_, f) in record.replay.calls] == record.replay.revisions ||
+            return nothing
+        private = try
+            ReactiveKernels._replay_build(entry.constructor, PPLGeneratedModels,
+                record.replay.calls)
+        catch err
+            err isa ReactiveKernels._UnsupportedConstructor || rethrow()
+            return nothing
+        end
+        _register_packed_check!(private, record.packed_total)
+        cache.shared = _SharedReplay(record.replay, record.packed_total, private,
+            private.graph.version)
+        private
     end
 end
 
@@ -400,20 +517,25 @@ end
 
 # Only the sampler's symbolic boundary can use the owner's preparation. Direct
 # graph queries keep the value identities of their public build. A graph edit
-# (e.g. input_check!) must always prepare the caller's own graph.
+# (e.g. input_check!) must always prepare the caller's own graph. A build
+# replayed from a `KernelBuildCache` shares the cache's private build instead.
 function _sampler_build(built, plan)
-    owner = _structural_cache(plan).model_builds.value
-    owner isa _ModelBuilds && built isa NamedTuple && haskey(built, :spec) &&
-        built.spec isa KernelSpec || return built
+    built isa NamedTuple && haskey(built, :spec) && built.spec isa KernelSpec || return built
+    shared = _owner_sampler_spec(_structural_cache(plan).model_builds.value, built.spec)
+    shared === nothing && (shared = _replayed_sampler_spec(built.spec))
+    shared === nothing ? built : merge(built, (; spec = shared))
+end
+
+_owner_sampler_spec(owner, spec) = nothing
+function _owner_sampler_spec(owner::_ModelBuilds, spec::KernelSpec)
     lock(owner.lock) do
         entry = owner.entry
-        entry isa _ModelBuildEntry && entry.spec.graph.version == entry.version || return built
-        spec = built.spec
+        entry isa _ModelBuildEntry && entry.spec.graph.version == entry.version || return nothing
         stamp = get(entry.public_graphs, spec.graph, nothing)
-        stamp === nothing && return built
+        stamp === nothing && return nothing
         version, ports = stamp
-        version == spec.graph.version && ports == spec.ports || return built
-        merge(built, (; spec = entry.spec))
+        version == spec.graph.version && ports == spec.ports || return nothing
+        entry.spec
     end
 end
 
