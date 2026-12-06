@@ -181,8 +181,8 @@ end
 end
 
 
-# The probability laws weigh each step in probability space, shifted by the
-# step's largest log weight, and fall back to the log-space fold where the
+# With more than two states the probability laws weigh each step in
+# probability space, shifted before the step, and fall back to the log-space fold where the
 # shifted sum underflows. Against the log-weights law at the logarithms of the
 # weights (the same paths, summed in log space): values to 1e-12 relative and
 # Enzyme Reverse gradients to 1e-10, where that law's gradient is finite (at a
@@ -250,9 +250,10 @@ end
     @test_throws DomainError law(zeros(3, 2), [1.2 -0.2; 0.5 0.5], [0.5, 0.5])
     @test_throws DomainError law(zeros(3, 2), [0.8 0.2; 0.5 0.5], [-0.5, 0.5])
 
-    # The pass keeps one scan whose body does not depend on the step count.
-    bound = [prepare(hmm_logdensity; bound = (log_emissions = zeros(T, 2),))
-             for T in (0, 3, 37)]
+    # State and step counts select a pass at runtime; neither scan's body
+    # grows with the data, including across the small-state boundary.
+    bound = [prepare(hmm_logdensity; bound = (log_emissions = zeros(T, K),))
+             for T in (0, 3, 37), K in (1, 2, 3, 7)]
     @test allequal(code_expr.(bound))
 end
 

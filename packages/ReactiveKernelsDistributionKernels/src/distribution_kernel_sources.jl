@@ -2047,8 +2047,8 @@ end
 # `log_transition` and `log_initial` on the log scale, as a model whose weights
 # are defined there (a per-step log-softmax, say) states them: no probability
 # is formed, so it is neither rounded nor taken back to the log scale. The
-# probability laws weigh each step in probability space instead (below,
-# `_hmm_forward`) and agree with their twins at the logarithms of their
+# probability laws with more than two states weigh each step in probability
+# space instead (below, `_hmm_forward`) and agree with their twins at the logarithms of their
 # weights to rounding; their state posteriors are the twins' at those
 # logarithms.
 #
@@ -2230,8 +2230,16 @@ end
     K = length(initial)
     T = size(log_emissions, 1)
     log_initial = log.(initial)
-    forward = _hmm_forward(log_emissions, transition, log_initial)
-    return T == 0 ? 0.0 : _hmm_total(forward.alpha, (T - 1) * K, K)
+    # For K <= 2 the pairwise fold already uses at most K exp/log1p pairs
+    # per step. Scaling cannot reduce that work, and would add a second
+    # history column and the maximum reductions. Keep the smaller pass.
+    # K remains a runtime input, and only the selected scan executes.
+    return if K <= 2
+        hmm_log_weights_logdensity(log_emissions, log.(transition), log_initial)
+    else
+        forward = _hmm_forward(log_emissions, transition, log_initial)
+        T == 0 ? 0.0 : _hmm_total(forward.alpha, (T - 1) * K, K)
+    end
 end
 
 # The state path's posterior. Each law sums the weights of every state path;
