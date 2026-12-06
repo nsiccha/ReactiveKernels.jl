@@ -1068,6 +1068,10 @@ function _cpp_call(ctx, f, args)
         code = length(values) == 1 ? "(" * op * only(values).code * ")" :
                "(" * join((v.code for v in values), " " * op * " ") * ")"
         T = Base.promote_op(f, (v.T for v in values)...)
+        # C++ promotes `bool & bool` (and `|`, `^`) to `int`; Julia keeps Bool.
+        # Cast back so a store, binding or deduced template sees Julia's type.
+        # Both operands are still evaluated, as Julia's `&` and `|` do.
+        f in (&, |, xor) && T === Bool && (code = "static_cast<bool>" * code)
         if f in (+, -, *) && T <: Integer
             operation = f === (+) ? "add" : f === (-) ? "subtract" : "multiply"
             if length(values) == 1
@@ -1935,9 +1939,13 @@ include("cpp_rules.jl")
 include("cpp_calls.jl")
 include("cpp_random.jl")
 include("cpp_gradient.jl")
+include("cpp_entry.jl")
+include("cpp_bindings.jl")
 cpp_source(p::Plan; types = nothing, name = :kernel, runtime = :exceptions, gradient = ()) =
     _translate_in_latest_world(() -> _cpp_source(p, types, name, runtime, gradient), String)
-function _cpp_source(p::Plan, types, name, runtime, gradient = ())
+# A portable translation records its entry (`CppEntry`); `entry = true` returns
+# that, and `cpp_source` its source.
+function _cpp_source(p::Plan, types, name, runtime, gradient = (); entry = false)
     runtime in (:exceptions, :portable) || throw(ArgumentError("unknown C++ runtime `$runtime`"))
     occursin(r"^[A-Za-z_][A-Za-z0-9_]*$", String(name)) || throw(ArgumentError("invalid C++ function name `$name`"))
     ports = _cpp_check_gradient_ports(p, _cpp_gradient_ports(gradient), runtime)
@@ -1949,7 +1957,10 @@ function _cpp_source(p::Plan, types, name, runtime, gradient = ())
     input_types = types === nothing ? Any[valtype(v) for v in p.have] :
         types isa NamedTuple ? Any[get(types, v.name, valtype(v)) for v in p.have] : Any[types...]
     length(input_types) == length(p.have) || throw(ArgumentError("one type is required per HAVE input"))
-    _cpp_is_portable(ctx) && return _cpp_source_portable(ctx, p, input_types, name, ports)
+    if _cpp_is_portable(ctx)
+        e = _cpp_source_portable(ctx, p, input_types, name, ports)
+        return entry ? e : e.source
+    end
     args = String[]
     values = Dict{ValueId,Any}()
     for (v, T) in zip(p.have, input_types)
@@ -1972,7 +1983,6 @@ function _cpp_source(p::Plan, types, name, runtime, gradient = ())
     length(outs) == 1 || _cpp_error(ctx, "the C ABI currently returns one WANT")
     result = only(outs)
     _cpp_is_bottom(result) && _cpp_error(ctx, "the C ABI output has no returning numerical type")
-    _cpp_is_portable(ctx) && return _cpp_portable_export(ctx, args, result, name)
     if result.T <: AbstractVector && eltype(result.T) <: Union{AbstractFloat,Integer,Bool}
         data = _cpp_name!(ctx, :result_data)
         capacity = _cpp_name!(ctx, :result_capacity)

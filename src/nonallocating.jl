@@ -2090,21 +2090,8 @@ function _nonalloc_statement_steps!(prog::_StepProgram, recipes::Vector{Recipe},
     call.args[1] == GlobalRef(@__MODULE__, :_cell_array_broadcast) &&
         length(call.args) == 2 &&
         return _nonalloc_cell_broadcast!(prog, types, stmt.args[1], call.args[2])
-    # The same broadcast under its name's declaration
-    # (`mu::AbstractVector = …`, kept as `_cell_array_as(D, …)` by
-    # `_lower_cell_arrays_native`): the broadcast takes the destination it
-    # takes undeclared, and the declaration converts that value as authored.
-    if call.args[1] == GlobalRef(@__MODULE__, :_cell_array_as) && length(call.args) == 3 &&
-            Meta.isexpr(call.args[3], :call, 2) &&
-            call.args[3].args[1] == GlobalRef(@__MODULE__, :_cell_array_broadcast)
-        lhs = stmt.args[1]
-        stmts = _nonalloc_cell_broadcast!(prog, types, lhs, call.args[3].args[2])
-        value = pop!(stmts)::Expr
-        D, T = call.args[2], get(types, lhs, Any)
-        types[lhs] = D isa Type && T isa Type ? _static_type(_cell_array_as, Type{D}, T) : Any
-        push!(stmts, Expr(:(=), lhs, Expr(:call, call.args[1], D, value.args[2])))
-        return stmts
-    end
+    _nonalloc_declared_broadcast(call) &&
+        return _nonalloc_declared_broadcast!(prog, types, stmt.args[1], call)
     i = _callable_slot(call.args[1])
     i !== nothing && 1 <= i <= length(recipes) &&
         length(recipes[i].outputs) == 1 || return Any[stmt]
@@ -2150,6 +2137,27 @@ function _nonalloc_cell_broadcast!(prog::_StepProgram, types::Dict{Symbol,Any},
     j = _step!(prog, _MaterializeStep(), _nonalloc_slot(T))
     push!(stmts, Expr(:(=), lhs, _step_call(j,
         Expr(:call, GlobalRef(@__MODULE__, :_cell_array_materialize), bc))))
+    stmts
+end
+
+# A declared value (`mu::AbstractVector = logistic.(eta)`) is spelled
+# `_cell_array_as(T, _cell_array_broadcast(bc))` (`_lower_cell_arrays_native`):
+# the declaration converts the broadcast's value as authored. Its broadcast
+# takes the step an undeclared one takes, a buffer of its own where it
+# materializes, and the declaration converts that step's value. A conversion
+# the value already satisfies returns it; any other returns a converted copy,
+# as the authored statement does.
+_nonalloc_declared_broadcast(call::Expr) =
+    call.args[1] == GlobalRef(@__MODULE__, :_cell_array_as) && length(call.args) == 3 &&
+        Meta.isexpr(call.args[3], :call, 2) &&
+        call.args[3].args[1] == GlobalRef(@__MODULE__, :_cell_array_broadcast)
+function _nonalloc_declared_broadcast!(prog::_StepProgram, types::Dict{Symbol,Any},
+                                       lhs::Symbol, call::Expr)
+    value = gensym(:declared_broadcast)
+    stmts = _nonalloc_cell_broadcast!(prog, types, value, call.args[3].args[2])
+    rhs = Expr(:call, call.args[1], call.args[2], value)
+    push!(stmts, Expr(:(=), lhs, rhs))
+    _nonalloc_type_kept!(types, lhs, _nonalloc_expr_type(types, rhs))
     stmts
 end
 

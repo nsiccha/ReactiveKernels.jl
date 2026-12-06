@@ -512,7 +512,11 @@ end
 # A design product and a matrix-column gather, the spelling BRM emits for a
 # varying intercept (`pop = X * beta`, `ranef = b[g_level, 1]`). The product
 # stays one BLAS product; the column gather borrows a view of the column, and
-# their sum fuses into the likelihood plate.
+# their sum fuses into the likelihood plate. `X` is bound data, which
+# names-only lowering does not know to be a matrix, so the definition keeps
+# Base's `*` (`_whole_arithmetic_calls`, decision `1dikyy9`): `pop` is one
+# model-level value, and the sum is the composed predictor's plate over it and
+# the borrowed gather.
 @testset "a design product plus a matrix-column gather joins the likelihood plate" begin
     model = @rkppl begin
         beta[1:2] .~ Normal.(0, 1)
@@ -535,7 +539,9 @@ end
         source = sprint(show, Base.remove_linenums!(deepcopy(kernel_expr(plan, built.layout))))
         @test occursin("_ppl_column_b_1 = Base.view(b, :, 1)", source)
         @test occursin("ranef = ReactiveKernels._readonly_gather(_ppl_column_b_1, gi)", source)
-        @test occursin(r"_ppl_offset_mu = plate\(pop, ReactiveKernels\._readonly_gather\(", source)
+        @test occursin("_rkppl_leaf_1 = pop", source)
+        @test occursin("_ppl_offset_mu = ranef", source)
+        @test occursin(r"\bmu = plate\(_ppl_offset_mu, _rkppl_leaf_1\) do", source)
         params = (; beta = [0.4, -0.7], sd = 1.2, Z = reshape([0.3, -0.2, 0.1, 0.5], 4, 1))
         u = collect(Float64, unconstrain(built.layout, params))
         sampler = prepare_sampler(built, plan, u; backend = AutoEnzyme(; mode = Enzyme.Reverse))

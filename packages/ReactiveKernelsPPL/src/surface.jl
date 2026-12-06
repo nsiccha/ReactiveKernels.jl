@@ -1895,9 +1895,24 @@ function _plan_rkppl(ast, nested_broadcasts::Set{Symbol}, input_data::Set{Symbol
     arithmetic_values = union(data, arithmetic_parameters,
         Set{Symbol}(nm for (nm, _, _, _) in plate_specs),
         Set{Symbol}(st for s in scans for st in s.states))
+    # A product whose matrix lowering already knows keeps its bare `*`: an
+    # `hcat` definition, a value computed from one, an inline `hcat`, or the
+    # matrix whose columns a declaration's coefficients span
+    # (`B[axes(Xd, 2), 1:2]`). It is the design-matrix product of the shape
+    # and read rules, whose result has the matrix's observation rows
+    # (`P = Xd * B`, read `P[:, j]` in place), not a question of shape that
+    # names-only lowering leaves open.
+    arithmetic_matrices = _product_matrix_closure(det, union(
+        Set{Symbol}(nm for (nm, rhs) in det if _is_hcat_call(rhs)),
+        Set{Symbol}(s.matrix for s in sample if s.matrix !== nothing),
+        Set{Symbol}(d.args[2] for s in sample if s.dims !== nothing
+            for d in s.dims if Meta.isexpr(d, :call, 3) &&
+                _symbol_in(d.args[1], (:axes,)) && d.args[2] isa Symbol &&
+                d.args[3] == 2)))
     det = Pair{Symbol,Any}[nm => (_data_only(rhs, arithmetic_values, arithmetic_defs) &&
         !_sampling_number(rhs, arithmetic_numbers, arithmetic_arrays,
-            arithmetic_defs, data, mod) ? _whole_arithmetic_calls(rhs) : rhs)
+            arithmetic_defs, data, mod) ?
+            _whole_arithmetic_calls(rhs; matrices = arithmetic_matrices) : rhs)
         for (nm, rhs) in det]
     # A data-only module value a response reads per observation is that
     # observation column or matrix (user decision `0z5bsqi`, prong
@@ -11009,11 +11024,15 @@ function _broadcast_argument_arithmetic(a, ctx)
     return _whole_arithmetic_calls(a)
 end
 
-function _whole_arithmetic_calls(ex)
+# `matrices`: the names whose product `M * v` keeps the bare `*`
+# (`_matrix_product_operand`); `nothing` resolves every product.
+function _whole_arithmetic_calls(ex; matrices::Union{Nothing,AbstractSet{Symbol}} = nothing)
     ex isa Expr || return ex
-    args = Any[_whole_arithmetic_calls(a) for a in ex.args]
+    args = Any[_whole_arithmetic_calls(a; matrices) for a in ex.args]
     if ex.head === :call && !isempty(args) &&
-            _symbol_in(args[1], (:+, :-, :*, :/, :^, :%, :abs2))
+            _symbol_in(args[1], (:+, :-, :*, :/, :^, :%, :abs2)) &&
+            !(matrices !== nothing && args[1] === :* && length(args) == 3 &&
+                _matrix_product_operand(ex.args[2], matrices))
         args[1] = GlobalRef(Base, args[1])
     end
     return Expr(ex.head, args...)

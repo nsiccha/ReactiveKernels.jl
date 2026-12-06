@@ -16,9 +16,9 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
-## 0.1.349
+## 0.1.350
 
-Requires ReactiveKernels 0.1.549 and ReactiveKernelsDistributionKernels
+Requires ReactiveKernels 0.1.552 and ReactiveKernelsDistributionKernels
 0.1.24.
 
 - An inverse link written in a parameter slot reaches the law in the
@@ -86,6 +86,28 @@ Requires ReactiveKernels 0.1.549 and ReactiveKernelsDistributionKernels
 - An unweighted `LogNormal` response without censoring or truncation
   evaluates the part of its density that reads only the observations once at
   binding, as the count responses do.
+
+## 0.1.349
+
+A product whose matrix lowering already knows (an `hcat` definition, a value
+computed from one, an inline `hcat`, or the matrix whose columns a
+declaration's coefficients span, as in `B[axes(Xd, 2), 1:2]`) keeps Julia's
+bare `*` in a fully declared definition. `P = X * B` is again a value with the
+matrix's observation rows, and `y1 .~ Normal.(P[:, 1], 1)` reads its column in
+place instead of copying it. Every other undotted operator of such a definition
+is still Base's, as 0.1.346 resolves it.
+
+Base's undotted `+`, `-`, `*` and `/` inside a dotted producer join its plate
+where Julia computes them entry by entry over operands of known shape: a
+negation, a sum or difference of equal ranks, a product with at most one
+vector, and a quotient by a number. `mu = effects[idx] .* exp.(-((x ./ scale) .^
+power))` is again one plate that reads `effects` through a borrowed gather,
+instead of a row-length vector per call. The authored statement is unchanged.
+
+Requires ReactiveKernels 0.1.550, whose non-allocating sampler gives a declared
+response mean (`_ppl_mu_y::AbstractVector = logistic.(eta)`) a buffer of its own
+again, so a beta-binomial likelihood allocates no row vector for its value or
+gradient.
 
 ## 0.1.348
 

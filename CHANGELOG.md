@@ -16,7 +16,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.1.549
+## 0.1.552
 
 - A plate's checked loop calls a lazy branch whose arm holds a rebuilt branch
   on concrete types. With bound observations, preparation rebuilds a branch
@@ -244,11 +244,51 @@ are recorded in the git history only.
   its elementwise negation). The negation of a view, of a structured array
   and of an array whose negation has another element type (`Bool`) is
   Julia's call, as before.
-- A non-allocating program gives a broadcast it stores (one over a call the
-  composition does not take as total arithmetic, such as `erfc`) its buffer
-  under a declaration of its name too (`mu::AbstractVector = …`). Since
-  0.1.443, which keeps declarations in the program, the declared statement
-  allocated its array on every call.
+
+## 0.1.550
+
+A declared value that a plate's cells read entry by entry
+(`mu::AbstractVector = f.(eta)`, as RKPPL declares a response's mean) fills a
+buffer of its own in a non-allocating product where its broadcast is
+materialized, as an undeclared one does. Since 0.1.442 converted typed local
+assignments in kernels with plates, the declaration hid the broadcast from that
+step, and each call allocated a fresh row-length vector, for the value and
+again for its gradient. The declaration still converts the value as authored.
+
+## 0.1.549
+
+`cpp_source` keeps `&`, `|` and `xor` of two `Bool` operands a C++ `bool`,
+in both runtimes. C++ promotes `bool & bool` to `int`, so such a value, a
+`Bool` in Julia, failed to compile wherever its C++ type is deduced: under
+`runtime=:portable`, storing it into a `Bool` vector, from a broadcast such as
+`(a .> 0.5) .& (b .> 0.5)` or an indexed write `m[i] = x & y`, stopped the
+compiler with `no matching function for call to 'store'`. The emitted
+expression is now cast back to `bool`. Both operands are still evaluated, as
+Julia's `&` and `|` do; a `Bool` combined with an integer keeps the integer
+result, unchanged.
+
+## 0.1.548
+
+`cpp_entry(spec; have, want, types, name, gradient)` translates a cut once
+with the portable runtime and returns a `CppEntry`: its `source` is the text
+`cpp_source(...; runtime = :portable)` returns, and it records the entry's C
+argument layout, from which `cpp_header` and three new generators write.
+`cpp_r_bindings(entries)` writes C functions for R's `.Call`, one per entry
+(`rk_r_name`, and `rk_r_name_gradient` for a gradient entry), each taking one
+list of inputs named by HAVE port or in order, converting R values with range
+checks, returning the WANT or `list(value, gradient)`, and raising an R error
+that names the entry and the status on a nonzero status.
+`cpp_r_registration(entries; package, rcpp)` registers them, by its own
+`R_init_<package>` or by Rcpp attributes beside a package's existing
+registration. `cpp_wasm_bindings(entries)` returns a C export shim for a
+wasm32 module and an ES module whose `bind(instance.exports)` calls each
+entry from JavaScript, throwing `RKEntryError` on a nonzero status. Entries
+that use aggregate records have no bindings yet (`ArgumentError`).
+`benchmark/cpp_export` gains `vendor.py` (copy an export and its bindings,
+notices, licences and provenance into any R package, or verify a
+regeneration), `tool_inventory.py` and `check_binary.py` (install and check a
+built package with network and compilers blocked). See
+`docs/src/cpp-bindings.md`. `cpp_source`'s output is unchanged.
 
 ## 0.1.547
 
