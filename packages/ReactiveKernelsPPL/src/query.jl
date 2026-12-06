@@ -394,8 +394,11 @@ function _check_built_program(built, plan::StructuralPlan)
     # method does not invalidate this untyped call (snag downstream-workl-75f8cba4).
     :program in propertynames(built) || return nothing
     _checked_program(plan, built.program) && return nothing
-    typed = _absent_typed_as(plan, built.program)
-    program = _program_identity(kernel_expr(typed, assign_layout(typed)))
+    # Generating reads the model's own bindings (its helper functions and
+    # laws), which can be newer than the caller: a caller that evaluates a
+    # model and prepares it in one function. `build_kernel` generates behind
+    # the same barrier (`_build_kernel_latest`).
+    program = Base.invokelatest(_binding_program, plan, built.program)::Expr
     _same_program(program, built.program) || throw(ContractValidationError(
         "[query] this binding generates a " *
         "different program than the one this graph was built from, so it " *
@@ -403,6 +406,13 @@ function _check_built_program(built, plan::StructuralPlan)
         _program_difference(built.program, program)))
     _record_checked_program!(plan, built.program)
     return nothing
+end
+
+# The program the binding `plan` generates, in the form a build records it:
+# its absent inputs typed as in `program`, the build's.
+function _binding_program(plan::StructuralPlan, program::Expr)
+    typed = _absent_typed_as(plan, program)
+    return _program_identity(kernel_expr(typed, assign_layout(typed)))
 end
 
 # A binding generates its program from its own fields and bound values, which

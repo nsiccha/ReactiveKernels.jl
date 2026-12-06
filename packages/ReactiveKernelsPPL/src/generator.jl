@@ -431,6 +431,12 @@ function _kernel_expr(plan::StructuralPlan, layout::LayoutTable; name::Symbol = 
     def = ReactiveKernels._within_kernel_names(name) do
         Base.invokelatest(_kernel_expr_latest, plan, layout; name, validated)
     end
+    # The finishing passes read the model's bindings too (the callee of a
+    # call they type): behind the same barrier.
+    return Base.invokelatest(_finished_kernel_expr, plan, def)::Expr
+end
+
+function _finished_kernel_expr(plan::StructuralPlan, def::Expr)
     def = _finish_kernel_expr(plan, def)
     return isempty(plan.marginalized_integers) ? def : _integer_marginal_program(plan, def)
 end
