@@ -100,13 +100,35 @@ end
     @test r.gradient ≈ [-mu + sum(2 .* (y .- 2mu))]
     @test r.failed_density == -Inf
     @test r.failed_value == -Inf && all(isnan, r.failed_gradient)
-    # From the latest world the same query enters directly.
+    # From the latest world the same query enters directly and allocates
+    # nothing of its own. This gradient allocates, so compare with it.
     @test r.q(u) == r.density
-    @test Base.invokelatest(_density_allocations, r.q, u) ==
+    @test Base.invokelatest(_density_allocations, r.q, u) <=
           Base.invokelatest(_kernel_allocations, r.q, u)
     g = zeros(1)
-    @test Base.invokelatest(_gradient_allocations, r.q, g, u) ==
+    @test Base.invokelatest(_gradient_allocations, r.q, g, u) <=
           Base.invokelatest(_ad_allocations, r.q, g, u)
+end
+
+# A kernel and gradient whose value type inference cannot see: the public calls
+# still return a `Float64` value, as the barrier path's `value` field made them.
+struct HiddenValueGradient end
+function ReactiveKernels.ad_value_and_gradient!(::HiddenValueGradient, g, u)
+    g[1] = 2u[1]
+    return (Base.inferencebarrier(u[1]^2), g)
+end
+_hidden_value_density(u) = Base.inferencebarrier(u[1]^2)
+
+@testset "an uninferred value still returns a Float64" begin
+    q = SamplerQuery(_hidden_value_density, HiddenValueGradient(), (; total = 1))
+    u, g = [0.4], zeros(1)
+    @test Base.return_types(q, (Vector{Float64},)) == [Float64]
+    @test Base.return_types(sampler_value_and_gradient!,
+        (typeof(q), Vector{Float64}, Vector{Float64})) == [Tuple{Float64,Vector{Float64}}]
+    @test q(u) == 0.4^2
+    @test sampler_value_and_gradient!(q, g, u) == (0.4^2, [0.8])
+    @test Base.invokelatest(_gradient_allocations, q, g, u) <=
+          Base.invokelatest(_ad_allocations, q, g, u)
 end
 
 # Folds over a generator inside a plate cell and inside a scan step: at this

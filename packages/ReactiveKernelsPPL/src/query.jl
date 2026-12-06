@@ -806,9 +806,12 @@ unless it already is one. Where a numerical method cannot evaluate the model
 (`ReactiveKernels.NumericalFailure`) the value is `-Inf` and `g` is filled
 with `NaN`; every other exception propagates.
 """
+# The value is a `Float64` on both paths, as the query's `value` field makes it
+# on the barrier path, so the result type does not follow a gradient whose value
+# type inference cannot see.
 function sampler_value_and_gradient!(q::SamplerQuery, g::AbstractVector, u::Vector{Float64})
     value = try
-        _sampler_direct(q) ? convert(Float64, _sampler_gradient!(q, g, u)) :
+        _sampler_direct(q) ? convert(Float64, _sampler_gradient!(q, g, u))::Float64 :
             _latest_value(_sampler_gradient!, q, g, u)
     catch err
         err isa ReactiveKernels.NumericalFailure || rethrow()
