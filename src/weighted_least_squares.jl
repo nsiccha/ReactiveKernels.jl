@@ -296,7 +296,9 @@ _ls_centre_bound(fit::_LSStatistics) = max(
     maximum(abs, fit.hi; init=0.0) + maximum(abs, fit.lo; init=0.0),
     maximum(abs, fit.rowhi; init=0.0) + maximum(abs, fit.rowlo; init=0.0))
 _ls_factor_bound(fit::_LSMixedStatistics) = _ls_factor_bound(fit.shared) +
-    norm(fit.norms) + sqrt(fit.shared.k) * norm(fit.cross)
+    norm(fit.norms) + sqrt(fit.shared.k) * (
+        norm(view(fit.cross, :, fit.projected)) +
+        norm(fit.norms .* view(fit.cross, :, fit.folded)))
 function _ls_weighted_statistics(fit, scales)
     lo, hi = extrema(scales)
     centre = _ls_centre_bound(fit)

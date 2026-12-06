@@ -21,7 +21,11 @@
 # fit (a zero factor column, centre 0) and its projection coefficient is
 # `kappa[g]` exactly, so the group's term above reads
 # `norms[g] * (alpha[g] + kappa[g] * theta[c] - alpha_hat[g])`, its value for
-# every value of both.
+# every value of both. Those coefficients are stored unscaled in `cross` at
+# `folded`; the other columns, `projected`, keep their scaled projections.
+# Combine the folded terms with alpha before subtracting the centre or
+# multiplying by the norm. Scaling the terms separately can leave a residual
+# in an exact null direction, even when the authored location is exactly y.
 struct _LSMixedStatistics
     shared::_LSStatistics
     groups::Vector{Int}
@@ -30,6 +34,8 @@ struct _LSMixedStatistics
     consecutive::Bool
     norms::Vector{Float64}
     cross::Matrix{Float64}
+    folded::Vector{Int}
+    projected::Vector{Int}
     hi::Vector{Float64}
     lo::Vector{Float64}
     rows::Int
@@ -38,7 +44,7 @@ end
 
 function _ls_mixed_unusable(n)
     _LSMixedStatistics(_ls_unusable(0, 0, Int[], n), Int[], 0, -1, false, Float64[],
-        zeros(0, 0), Float64[], Float64[], n, false)
+        zeros(0, 0), Int[], Int[], Float64[], Float64[], n, false)
 end
 
 # Compensated division. The numerator and denominator are dot products of
@@ -141,13 +147,14 @@ function _ls_statistics_mixed(index, local_column, shared_design, response, scal
     end
     # Shared columns that are exact multiples of the local column in every
     # group: their projection coefficients are those multiples.
-    kept = Int[]
+    kept, folded = Int[], Int[]
     for c in 1:k
         kappa = _ls_group_multiples(rowgroup, ng, local_column, view(shared_design, :, c))
         if kappa === nothing
             push!(kept, c)
             continue
         end
+        push!(folded, c)
         for g in 1:ng
             present[g] || continue
             hi[c, g], lo[c, g] = kappa[g], 0.0
@@ -186,9 +193,12 @@ function _ls_statistics_mixed(index, local_column, shared_design, response, scal
     all(isfinite, local_hi) && all(isfinite, local_lo) || return _ls_mixed_unusable(n)
     norms = sqrt.(norm2)
     cross = [norms[g] * hi[c, g] for g in 1:ng, c in 1:k]
+    for c in folded, g in 1:ng
+        cross[g, c] = hi[c, g]
+    end
     all(isfinite, cross) || return _ls_mixed_unusable(n)
     _LSMixedStatistics(shared, groups, first_group, last_group, consecutive,
-        norms, cross, local_hi, local_lo, n, true)
+        norms, cross, folded, kept, local_hi, local_lo, n, true)
 end
 
 @inline function _ls_mixed_delta(s, shared, c)
@@ -198,10 +208,31 @@ function _ls_rss_mixed(s::_LSMixedStatistics, local_source, shared::Tuple)
     total = _ls_rss_dense(s.shared, shared)
     checkbounds(local_source, s.min_group)
     checkbounds(local_source, s.max_group)
+    if !isempty(s.folded)
+        return total + (s.consecutive ?
+            _ls_mixed_folded_group_sum(s, local_source, s.min_group:s.max_group, shared) :
+            _ls_mixed_folded_group_sum(s, local_source, s.groups, shared))
+    end
     if s.consecutive
         return total + _ls_mixed_group_sum(s, local_source, s.min_group:s.max_group, shared)
     end
     total + _ls_mixed_group_sum(s, local_source, s.groups, shared)
+end
+
+function _ls_mixed_folded_group_sum(s, local_source, groups, shared::Tuple)
+    total = 0.0
+    @inbounds for g in eachindex(groups)
+        location = local_source[groups[g]]
+        for c in s.folded
+            location += s.cross[g, c] * _ls_dense_entry(shared, c)
+        end
+        d = s.norms[g] * ((location - s.hi[g]) - s.lo[g])
+        for c in s.projected
+            d = muladd(s.cross[g, c], _ls_mixed_delta(s, shared, c), d)
+        end
+        total += d * d
+    end
+    total
 end
 
 function _ls_mixed_group_sum(s, local_source, groups, shared::Tuple{Float64})

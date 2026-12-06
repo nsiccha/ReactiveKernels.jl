@@ -113,7 +113,8 @@ end
         bindings = (data(240), data(3), data(240; constant = true), data(240; shift = 2.0),
                     data(3; shift = -1.0))
         kernels = map(bound -> prepare!(preparations, spec; bound), bindings)
-        @test map(k -> statistics(k).usable, kernels) == (true, false, false, true, false)
+        @test map(k -> statistics(k).usable, kernels) ==
+            (true, false, spec === shifted_gathered, true, false)
         @test all(k -> k.f === first(kernels).f, kernels)
         for (k, bound) in zip(kernels, bindings)
             @test only(bound_caches(k)) == 1.0 .* bound.y

@@ -178,6 +178,33 @@ end
     @test !RK._ls_statistics_mixed(idx, ones(n), reshape(u, n, 1), y, nothing).usable
 end
 
+@testset "folded shared columns preserve exact null directions" begin
+    for per in (6, 8, 10), groups in (1:4, [1, 3, 7, 9]),
+            scaled in (false, true), reversed in (false, true)
+        idx = repeat(collect(groups); inner = per)
+        n = length(idx)
+        f = repeat([-1.0, 1.0], n ÷ 2)
+        u = repeat([1.0, 2.0, -1.0, 0.5]; inner = per)
+        y = ones(n)
+        w = scaled ? repeat([0.5, 1.0], n ÷ 2) : ones(n)
+        design = reversed ? [f u] : [u f]
+        s = RK._ls_statistics_mixed(idx, ones(n), design, y, scaled ? w : nothing)
+        @test s.usable
+        alpha = zeros(maximum(groups) + 1)
+        alpha[collect(groups)] .= 1.0 .- 1e14 .* [1.0, 2.0, -1.0, 0.5]
+        b = reversed ? [0.0, 1e14] : [1e14, 0.0]
+        # The local and folded shared terms cancel before centring/scaling.
+        @test iszero(sum(abs2, (y .- (alpha[idx] .+ 1e14 .* u)) ./ w))
+        rss(a, b) = RK._ls_rss_mixed(s, a, (b,))
+        @test iszero(rss(alpha, b))
+        da, db = zero(alpha), zero(b)
+        Enzyme.autodiff(Enzyme.Reverse, Const(rss), Active,
+            Duplicated(alpha, da), Duplicated(b, db))
+        @test all(iszero, da)
+        @test all(iszero, db)
+    end
+end
+
 # --- prepared kernels ------------------------------------------------------------
 
 @kernel dg_slope(idx::Vector{Int}, f::Vector{Float64}, y::Vector{Float64},
