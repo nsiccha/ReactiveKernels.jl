@@ -32,6 +32,7 @@ testfiles = [joinpath(@__DIR__, "test_nonallocating.jl"),
              joinpath(@__DIR__, "test_nonallocating_plate_reverse.jl"),
              joinpath(@__DIR__, "test_scan_plate_nonallocating.jl"),
              joinpath(@__DIR__, "test_reactive_nonallocating.jl"),
+             joinpath(@__DIR__, "test_stable_rewrites_nonallocating.jl"),
              joinpath(root, "packages", "ReactiveKernelsBatchingExamples",
                       "test", "test_batched_nonallocating.jl")]
 
@@ -41,8 +42,10 @@ mktempdir() do env
     # the integration environment also needs the AD and benchmarking stack.
     # test_ppl_design_product_nonallocating_ad.jl needs the PPL surface plus Distributions
     # oracles for its independent references.
+    # test_stable_rewrites_nonallocating.jl runs test_stable_rewrites.jl, whose
+    # BigFloat oracles call SpecialFunctions.
     Pkg.add(["DifferentiationInterface", "Enzyme", "BenchmarkTools",
-             "Distributions", "StaticArrays"])
+             "Distributions", "StaticArrays", "SpecialFunctions"])
     Pkg.develop([PackageSpec(path = root); rk_source_dependencies()])
     # test_nonallocating_mnist.jl runs the real MNIST example graph. Julia 1.10
     # ignores [sources], so the nested example packages are developed by path.
