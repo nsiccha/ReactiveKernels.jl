@@ -2457,7 +2457,9 @@ Graph(values, recipes, producers, aliases, version, preparations) =
 Graph() = Graph(Dict{ValueId,Value}(), Recipe[], Dict{ValueId,Vector{Int}}(),
                 Dict{ValueId,ValueId}(), 0)
 
-_register!(g::Graph, v::Value) = (g.values[v.id] = v; v)
+# One method for every value type: a cached plate rewrite registers its cache
+# values, whatever their types, at every rebinding (`_partial_plate_recipe`).
+_register!(g::Graph, @nospecialize(v::Value)) = (g.values[v.id] = v; v)
 
 """
     canon_id(g, id) -> ValueId

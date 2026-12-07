@@ -946,6 +946,46 @@ Base.isequal(a::_PlateAnalysisKey, b::_PlateAnalysisKey) =
     a.recipe == b.recipe && a.inputs == b.inputs && isequal(a.types, b.types) &&
     isequal(a.refused, b.refused)
 
+# A cache key whose type follows a model's structure: a plate rewrite's key
+# (its residual's recipe ids, its cache columns and their types, `_plate_rewrite`),
+# a residual's plate classes, a compiled residual's signature of rewrite keys
+# (`_prepare_bound_entry!`). A table compares the key it finds with `isequal`,
+# and a tuple's `isequal` is compiled once per concrete tuple type: unwrapped,
+# the first rebinding of each plate structure in every process compiled two
+# (with `_register!`, 40 to 71 ms of a first rebinding that otherwise compiles
+# nothing). Wrapped, every structure is compared by one method kept in the
+# package image: tuples field by field, a field identical to the stored one
+# (`===`: integers, symbols, types, value identities, shared objects) at once,
+# and any other by its own `isequal`. Only the containers the keys copy reach
+# that call, and their few types (`_SHAPE_KEY_LEAVES`) are kept in the image
+# too. Equal exactly when the wrapped keys are `isequal`; the hash is computed
+# once, when the key is made. The tables these keys index hold nothing else, so
+# a key stored unwrapped fails to convert instead of compiling its comparison.
+struct _ShapeKey
+    key::Any
+    hash::UInt
+    _ShapeKey(@nospecialize(key)) = new(key, hash(key))
+end
+Base.hash(k::_ShapeKey, h::UInt) = hash(k.hash, h)
+Base.isequal(a::_ShapeKey, b::_ShapeKey) = a.hash === b.hash && _shape_isequal(a.key, b.key)
+Base.@nospecializeinfer function _shape_isequal(@nospecialize(a), @nospecialize(b))
+    a === b && return true
+    if a isa Tuple
+        b isa Tuple && nfields(a) == nfields(b) || return false
+    elseif a isa NamedTuple
+        b isa NamedTuple && fieldnames(typeof(a)) === fieldnames(typeof(b)) || return false
+    else
+        return isequal(a, b)::Bool
+    end
+    for i in 1:nfields(a)
+        _shape_isequal(getfield(a, i), getfield(b, i)) || return false
+    end
+    true
+end
+# The containers the shape keys copy: a plate rewrite's bound values, exclusions
+# and refusals, and a partition's lane classes (`_partition_plate_recipe`).
+const _SHAPE_KEY_LEAVES = (Set{ValueId}, Set{Int}, Set{Any}, Vector{Tuple{Bool,Bool}})
+
 # Expose a nested cell's data-only work to the enclosing plate's binding pass.
 # Shared work remains scalar; indexed work becomes a map over the bound axes.
 # The nested loop itself stays in the residual. Every
@@ -2819,17 +2859,17 @@ end
 # (per plate recipe id) and `analyses` keep the decisions a rewrite follows
 # from (`_plate_exclusions`, `_plate_analysis`).
 struct _PlateRewrites
-    rewrites::Dict{Any,Any}
+    rewrites::Dict{_ShapeKey,Any}
     exclusions::Dict{Int,Any}
     analyses::Dict{_PlateAnalysisKey,Any}
     lock::ReentrantLock
 end
-_PlateRewrites() = _PlateRewrites(Dict{Any,Any}(), Dict{Int,Any}(),
+_PlateRewrites() = _PlateRewrites(Dict{_ShapeKey,Any}(), Dict{Int,Any}(),
                                   Dict{_PlateAnalysisKey,Any}(), ReentrantLock())
 _plate_rewrite(r::_PlateRewrites, @nospecialize(key)) =
-    lock(() -> get(r.rewrites, _untyped(key), nothing), r.lock)
+    lock(() -> get(r.rewrites, _ShapeKey(key), nothing), r.lock)
 _plate_rewrite!(r::_PlateRewrites, @nospecialize(key), @nospecialize(rewrite)) =
-    lock(() -> get!(r.rewrites, _untyped(key), rewrite), r.lock)
+    lock(() -> get!(r.rewrites, _ShapeKey(key), rewrite), r.lock)
 
 # A plate's value-independent decisions, its cell's exclusions and its
 # `_partial_plate_analysis`, are computed once per key of a cached entry: the
@@ -2979,15 +3019,15 @@ struct _BoundEntry
     index_run_slots::Vector{Int} # finite flat/grouped policy constants
     # Per plate-class tuple, the residual recipe tail after value-independent
     # plate-chain fusion. No binding's constant recipes or values are retained.
-    fused::Dict{Any,Vector{Recipe}}
+    fused::Dict{_ShapeKey,Vector{Recipe}}
     # Per (plate classes, index-run schedule classes, plate-rewrite
     # signature): a `_BoundTemplate`; the kernel itself when it has no
     # constant slots; or `nothing` (a residual whose read constants do not
     # fill exactly their own operation-table slots: the per-binding path). An
     # absent key is unbuilt.
-    templates::Dict{Any,Any}
+    templates::Dict{_ShapeKey,Any}
     # Per plate-class tuple, the inner-plate pass's plate rewrites.
-    rewrites::Dict{Any,Any}
+    rewrites::Dict{_ShapeKey,_PlateRewrites}
     # The refusal key of each speculative arm node in the prefix, by recipe id
     # (`_partial_speculate_bound`).
     speculative::Dict{Int,Any}
@@ -3009,7 +3049,8 @@ function _bound_entry(p::Plan, @nospecialize(ports), refused = Set{Any}())
              _prepare_plan(_partial_prefix_plan(p, boundary))
     plates = any(r -> r.op isa _AuthoredPlateOp, boundary.residual)
     _BoundEntry(p, boundary, prefix, plates, _partial_index_run_slots(p.graph,boundary),
-                Dict{Any,Vector{Recipe}}(), Dict{Any,Any}(), Dict{Any,Any}(), speculative)
+                Dict{_ShapeKey,Vector{Recipe}}(), Dict{_ShapeKey,Any}(),
+                Dict{_ShapeKey,_PlateRewrites}(), speculative)
 end
 
 _bound_hoisted(entry::_BoundEntry, @nospecialize(data::Tuple)) =
@@ -3022,7 +3063,7 @@ _bound_hoisted(entry::_BoundEntry, @nospecialize(data::Tuple)) =
 function _bound_fused_residual(entry::_BoundEntry, cache,
                                @nospecialize(classes::Tuple))
     lock(cache.lock) do
-        get!(entry.fused, classes) do
+        get!(entry.fused, _ShapeKey(classes)) do
             b = entry.boundary
             narrowed = _partial_narrow_plate_inputs(entry.plan, b, classes)
             skeleton = _partial_subplan(entry.plan, vcat(b.remaining, b.constants),
@@ -3040,7 +3081,7 @@ function _bound_residual(entry::_BoundEntry, cache,
     b = entry.boundary
     residual = _partial_residual_plan(entry.plan, b, hoisted,
                                       _bound_fused_residual(entry, cache, classes))
-    rewrites = lock(() -> get!(_PlateRewrites, entry.rewrites, classes), cache.lock)
+    rewrites = lock(() -> get!(_PlateRewrites, entry.rewrites, _ShapeKey(classes)), cache.lock)
     specialized, signature = _partial_inner_plates(residual,
         _partial_known_values(entry.plan, b, hoisted), rewrites, b.one_object)
     residual, specialized, signature
