@@ -97,7 +97,7 @@ end
 @inline function _pr_group_view(buffer::_PRRaggedBuffer, i::Int)
     view(buffer.values, buffer.offsets[i]+1:buffer.offsets[i+1])
 end
-function _pr_check_shadow(s::_PRRaggedBuffer, rows::Vector{Vector{Float64}})
+function _pr_check_shadow(s::_PRRaggedBuffer, rows::AbstractVector{<:AbstractVector})
     length(s.offsets) == length(rows) + 1 &&
         all(i -> s.offsets[i+1] - s.offsets[i] == length(rows[i]), eachindex(rows)) ||
         throw(DimensionMismatch("ragged plate shadow has different row lengths"))
@@ -172,19 +172,19 @@ _pr_group_projections_cover(projections, types) =
 
 function _pr_group_projection_covers(p::_PRGroupProjection{D}, types) where {D}
     source = types[p.parent]
-    source <: Union{Vector,SubArray{<:Any,1,<:Vector}} || return false
+    source <: Union{Vector,SubArray{<:Any,1,<:Array}} || return false
     indices = p.grouped ? eltype(types[p.rows]) : types[p.rows]
     # A typed assignment may convert the indexed result. An integer index
     # returns the element. A vector of indices can return a vector or a view.
     if D !== Any
-        result = indices === Int ? eltype(source) : AbstractVector{eltype(source)}
+        result = indices <: Base.BitInteger ? eltype(source) : AbstractVector{eltype(source)}
         result <: D || return false
     end
-    if indices === Int
+    if indices <: Base.BitInteger
         return p.batched ? source <: Vector{<:Vector{<:Union{Float32,Float64}}} :
                            eltype(source) <: AbstractFloat
     end
-    p.batched && indices <: Union{Vector{Int},UnitRange{Int},Base.OneTo{Int}}
+    p.batched && indices <: Union{Array{<:Base.BitInteger,1},AbstractUnitRange{<:Base.BitInteger}}
 end
 
 # Expose the two leaves of a lazy scalar-plus-vector broadcast at the rule
@@ -195,18 +195,67 @@ struct _PRGroupBroadcastRule{Positions,F,R} <: Function
     expanded::R
 end
 
-const _PRScalarPlusVector = _CellBroadcast{T,1,B} where
-    {T<:Union{Float32,Float64},B<:Base.Broadcast.Broadcasted{
-        Base.Broadcast.DefaultArrayStyle{1},<:Any,typeof(+),Tuple{T,Vector{T}}}}
+const _PRBroadcastVector{T} = Union{Vector{T},SubArray{T,1,<:Array}}
+
+# Decompose a 1-D affine `_CellBroadcast` over one vector leaf `v` into
+# `(vector_expr, shift_expr, scale_expr)` such that each entry equals
+# `shift + scale * v[i]` (`-zero(T)` is the IEEE-754 additive identity).
+function _pr_affine_scaled_vector(::Type{B}, ::Type{T}, ex) where {B,T}
+    B <: Base.Broadcast.Broadcasted{Base.Broadcast.DefaultArrayStyle{1}} || return nothing
+    F, Args = B.parameters[3], B.parameters[4]
+    Args <: Tuple || return nothing
+    ps = Args.parameters
+    if length(ps) == 1 && F === typeof(-) && ps[1] <: _PRBroadcastVector{T}
+        return (:(getfield($ex.args, 1)), -one(T))
+    elseif length(ps) == 2 && F === typeof(*)
+        if ps[1] === T && ps[2] <: _PRBroadcastVector{T}
+            return (:(getfield($ex.args, 2)), :(getfield($ex.args, 1)))
+        elseif ps[1] <: _PRBroadcastVector{T} && ps[2] === T
+            return (:(getfield($ex.args, 1)), :(getfield($ex.args, 2)))
+        end
+    end
+    nothing
+end
+
+function _pr_affine_broadcast_parts(::Type{C}, cells_ex) where {C}
+    C <: _CellBroadcast{<:Union{Float32,Float64},1} || return nothing
+    T, B = C.parameters[1], C.parameters[3]
+    B <: Base.Broadcast.Broadcasted{Base.Broadcast.DefaultArrayStyle{1}} || return nothing
+    bc = :($cells_ex.broadcast)
+    scaled = _pr_affine_scaled_vector(B, T, bc)
+    scaled === nothing || return (scaled[1], -zero(T), scaled[2])
+    F, Args = B.parameters[3], B.parameters[4]
+    Args <: Tuple && length(Args.parameters) == 2 && (F === typeof(+) || F === typeof(-)) ||
+        return nothing
+    A1, A2 = Args.parameters[1], Args.parameters[2]
+    neg = F === typeof(-)
+    a1, a2 = :(getfield($bc.args, 1)), :(getfield($bc.args, 2))
+    if A1 === T
+        if A2 <: _PRBroadcastVector{T}
+            return (a2, a1, neg ? -one(T) : one(T))
+        end
+        sv = _pr_affine_scaled_vector(A2, T, a2)
+        sv === nothing || return (sv[1], a1, neg ? :(-($(sv[2]))) : sv[2])
+    elseif A2 === T
+        shift = neg ? :(-$a2) : a2
+        if A1 <: _PRBroadcastVector{T}
+            return (a1, shift, one(T))
+        end
+        sv = _pr_affine_scaled_vector(A1, T, a1)
+        sv === nothing || return (sv[1], shift, sv[2])
+    end
+    nothing
+end
 
 @inline _pr_broadcast_type(::Val{T}) where {T} = T
 
 function _pr_expand_group_reads(ast, positions)
     params = ast.args[1].args
-    shared = Dict(params[i] => gensym(:broadcast_scalar) for i in positions)
+    shifts = Dict(params[i] => gensym(:broadcast_shift) for i in positions)
+    scales = Dict(params[i] => gensym(:broadcast_scale) for i in positions)
     original_types = Dict(params[i] => gensym(:broadcast_type) for i in positions)
     function expand(ex)
-        ex isa Symbol && haskey(shared, ex) && _pr_fail(
+        ex isa Symbol && haskey(shifts, ex) && _pr_fail(
             "a group broadcast has a use other than a scalar index")
         ex isa Expr && ex.head !== :quote || return ex
         if Meta.isexpr(ex, :call, 2) &&
@@ -220,10 +269,12 @@ function _pr_expand_group_reads(ast, positions)
                 if Meta.isexpr(stmt, :(=), 2) && Meta.isexpr(stmt.args[2], :ref, 2)
                     rhs = stmt.args[2]
                     parent, index = rhs.args
-                    if haskey(shared, parent) && index isa Symbol
+                    if haskey(shifts, parent) && index isa Symbol
                         entry = gensym(:group_entry)
+                        scaled = gensym(:group_scaled)
                         push!(stmts, :($entry = $parent[$index]),
-                              Expr(:(=), stmt.args[1], Expr(:call, GlobalRef(Base, :+), shared[parent], entry)))
+                              Expr(:(=), scaled, Expr(:call, GlobalRef(Base, :*), scales[parent], entry)),
+                              Expr(:(=), stmt.args[1], Expr(:call, GlobalRef(Base, :+), shifts[parent], scaled)))
                         continue
                     end
                 end
@@ -233,7 +284,7 @@ function _pr_expand_group_reads(ast, positions)
         end
         Expr(ex.head, map(expand, ex.args)...)
     end
-    scalars = [shared[params[i]] for i in positions]
+    scalars = [[shifts[params[i]] for i in positions]; [scales[params[i]] for i in positions]]
     types = [original_types[params[i]] for i in positions]
     Expr(:function, Expr(:tuple, params..., types..., scalars...), expand(ast.args[2])), scalars
 end
@@ -243,26 +294,34 @@ function _pr_group_broadcast_expr(positions, projections, types, dispatch)
     count = length(types) - sited
     extra = dispatch === :_pr_rule_applies ? (:check,) : ()
     original = :($dispatch(rule.original, args, $(extra...)))
-    all(i -> types[i] <: _PRScalarPlusVector, positions) || return original
+    parts = Any[_pr_affine_broadcast_parts(types[i], :(getfield(args, $i))) for i in positions]
+    any(isnothing, parts) && return original
     for p in projections
         p.parent in positions || continue
         indices = p.grouped ? eltype(types[p.rows]) : types[p.rows]
-        !p.batched && indices === Int || return original
+        !p.batched && indices <: Base.BitInteger || return original
     end
     leaves = Any[:(getfield(args, $i)) for i in 1:count]
     checks = Any[]
-    for i in positions
+    shifts = Any[]
+    scales = Any[]
+    for (idx, i) in enumerate(positions)
         cells = leaves[i]
-        vector = :(getfield($cells.broadcast.args, 2))
+        vector, shift, scale = parts[idx]
         push!(checks, :(axes($cells) == axes($vector)))
         leaves[i] = vector
         push!(leaves, :(Val(typeof($cells))))
+        push!(shifts, shift)
+        push!(scales, scale)
     end
-    append!(leaves, (:(getfield(getfield(args, $i).broadcast.args, 1)) for i in positions))
+    append!(leaves, shifts)
+    append!(leaves, scales)
     # The expanded call keeps its site record, or the original call is made.
     if sited
         length(leaves) < _PLATE_CALL_MAX_ARGUMENTS || return original
         push!(leaves, :(getfield(args, $(count + 1))))
+    else
+        length(leaves) <= _PLATE_CALL_MAX_ARGUMENTS || return original
     end
     condition = foldl((a, b) -> :($a && $b), checks)
     :($condition ? $dispatch(rule.expanded, ($(leaves...),), $(extra...)) : $original)
