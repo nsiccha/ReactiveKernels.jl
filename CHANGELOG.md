@@ -22,7 +22,7 @@ are recorded in the git history only.
 the arms assign first before the conditional, it lowered the arms a first time
 only to learn the local's type, so a conditional nested d deep was lowered
 2^d times: 12 deep, 16,381 bodies and 53,245 minted C++ names for the 95 the
-source keeps, and 20 deep about five minutes. Now the local's declaration and
+source keeps, and 16 deep 262,141 bodies in 21 s. Now the local's declaration and
 names are settled when the source is assembled: 20 deep lowers 41 bodies in
 milliseconds and mints only the names the source keeps. PreWarmupHMC's online
 step entry (141,083 lines) mints 51,459 names instead of 2,740,719 and emits
