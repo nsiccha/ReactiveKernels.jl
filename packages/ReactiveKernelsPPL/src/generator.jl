@@ -2986,10 +2986,14 @@ ReactiveKernels._cell_row_method(::typeof(_ppl_rows)) =
 
 # Ordinary observation operands selected at the loop index. Categorical logit
 # matrices have a separate slice axis; simplex and covariance values are shared.
-function _indexed_row_operands(r, plan)
+_indexed_row_operands(r, plan) = _row_operands(r, () -> _location_node(r, plan))
+
+# The names of a response's law arguments that hold one entry per
+# observation row; `location()` names its location's value.
+function _row_operands(r, location)
     rows = Set{Symbol}()
     if !_categorical_logit_slices(r) && r.family ∉ (CategoricalFam, MultinomialFam)
-        push!(rows, _location_node(r, plan))
+        push!(rows, location())
         union!(rows, r.extra_predictors)
     end
     for slot in (r.scale, r.nu, r.zi, r.discrimination, r.weights, r.trials,
