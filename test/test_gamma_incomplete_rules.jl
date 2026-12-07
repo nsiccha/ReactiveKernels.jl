@@ -137,3 +137,25 @@ end
         end
     end
 end
+
+@testset "Incomplete-beta continued fraction converges early with bit-exact cut parity" begin
+    rule = ReactiveKernels._rk_beta_inc_cf
+    # Include integer and half-integer shapes `b` where an even numerator vanishes
+    # while shape partials still accumulate.
+    for (a, b, x) in ((0.5, 1.5, 0.2), (1.5, 0.5, 0.3), (2.5, 3.0, 0.25),
+                      (1.0, 4.0, 0.15), (8.2, 9.1, 0.4), (50.0, 0.5, 0.9))
+        value = rule(a, b, x)
+        cut = derivative_cut(rule, (true, true, true), a, b, x)
+        @test value === ReactiveKernels._beta_cf_value(a, b, x)
+        @test cut[1] === value
+        # Regularized incomplete beta I_x(a, b) = x^a (1 - x)^b / (a B(a, b)) * h
+        front = exp(a * log(x) + b * log1p(-x) - GammaIncompleteRuleTests.SpecialFunctions.logbeta(a, b)) / a
+        @test front * value ≈ GammaIncompleteRuleTests.SpecialFunctions.beta_inc(a, b, x)[1] rtol = 1e-13
+        fd_a = (rule(a + 1e-6, b, x) - rule(a - 1e-6, b, x)) / 2e-6
+        fd_b = (rule(a, b + 1e-6, x) - rule(a, b - 1e-6, x)) / 2e-6
+        fd_x = (rule(a, b, x + 1e-6) - rule(a, b, x - 1e-6)) / 2e-6
+        @test cut[2] ≈ fd_a rtol = 1e-6 atol = 1e-8
+        @test cut[3] ≈ fd_b rtol = 1e-6 atol = 1e-8
+        @test cut[4] ≈ fd_x rtol = 1e-6 atol = 1e-8
+    end
+end
