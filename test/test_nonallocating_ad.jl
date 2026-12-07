@@ -111,6 +111,109 @@ end
     @test warm_bytes(actual, grad, [-0.6, 0.1, 0.45]) == 0
 end
 
+# The same updates written in a `@kernel` body, as a statement whose value is a
+# `begin … end` block: the array is owned storage too, for the primal and for
+# its reverse shadow (snag `zeros-buffers-fi-1bd9d2e4`: an epidemiological
+# model's convolution, renewal and delay kernels allocated their `zeros`
+# results, and their shadows, on every gradient). A size may be a scalar
+# expression, and scalar statements may come before the array is made, in a
+# block as in a `@traceable` helper.
+@traceable function naad_centred_levels(x, w, n)
+    centre = 0.0
+    for t in 1:n
+        centre += x[t]
+    end
+    centre /= n
+    path = zeros(length(w) > 0 ? n + 1 : 0)
+    for t in eachindex(path)
+        path[t] = (t <= n ? x[t] : x[n]) - centre + w[1]
+    end
+    path
+end
+
+@testset "reverse through @kernel block statements that fill zeros by stores" begin
+    convolution = @kernel naad_block_convolution(x::Vector{Float64},
+            w::Vector{Float64}, n::Int) = begin
+        reports = begin
+            out = zeros(n)
+            for day in 1:n
+                total = 0.0
+                for lag in 0:min(length(w) - 1, day - 1)
+                    total += x[day - lag] * w[length(w) - lag]
+                end
+                out[day] = total
+            end
+            out
+        end
+        score = sum(abs2, reports)
+    end
+    centred = @kernel naad_block_centred(x::Vector{Float64},
+            w::Vector{Float64}, n::Int) = begin
+        levels = begin
+            # Scalar statements first, then a size computed from the inputs.
+            centre = 0.0
+            for t in 1:n
+                centre += x[t]
+            end
+            centre /= n
+            path = zeros(length(w) > 0 ? n + 1 : 0)
+            for t in eachindex(path)
+                path[t] = (t <= n ? x[t] : x[n]) - centre + w[1]
+            end
+            path
+        end
+        score = sum(abs2, levels) + levels[1]
+    end
+    helper = @kernel naad_helper_centred(x::Vector{Float64},
+            w::Vector{Float64}, n::Int) = begin
+        levels = naad_centred_levels(x, w, n)
+        score = sum(abs2, levels) + levels[1]
+    end
+    for spec in (convolution, centred, helper)
+        x, w = 2.0 .+ sin.(1:6), [0.2, 0.3, 0.5]
+        plain = prepare(spec; have = (:x, :w, :n), want = :score)
+        buffered = prepare_nonallocating(plain, x, w, 6)
+        @test count(op -> op isa ReactiveKernels._FillForUpdate, buffered.callables) == 1
+        expected = prepare_ad(plain, NA_AD_BACKEND, x, w, 6; active = :x)
+        actual = prepare_ad(buffered, NA_AD_BACKEND, x, w, 6; active = :x)
+        grad, reference = similar(x), similar(x)
+        for point in (x, 1.0 .- cos.(1:6), x)
+            @test buffered(point, w, 6) == plain(point, w, 6)
+            value, _ = ad_value_and_gradient!(actual, grad, point, w, 6)
+            oracle, _ = ad_value_and_gradient!(expected, reference, point, w, 6)
+            @test value == oracle
+            @test grad ≈ reference
+        end
+        # A changed size makes a fresh array of that size.
+        y = 1.5 .+ cos.(1:9)
+        @test buffered(y, w, 9) == plain(y, w, 9)
+        @test buffered(x, w, 6) == plain(x, w, 6)
+        warm_value(k, x) = (k(x, w, 6); @allocated k(x, w, 6))
+        warm_bytes(prep, g, x) = (ad_value_and_gradient!(prep, g, x, w, 6);
+                                  @allocated ad_value_and_gradient!(prep, g, x, w, 6))
+        @test warm_value(buffered, x) == 0
+        @test warm_bytes(actual, grad, x) == 0
+    end
+    # Only an integer is a dimension, as for `zeros` itself: a size that is not
+    # one fails rather than being converted.
+    halves = @kernel naad_block_halves(x::Vector{Float64}, n::Int) = begin
+        filled = begin
+            out = zeros(n > 0 ? n : 0.5)
+            for t in 1:n
+                out[t] = x[t]
+            end
+            out
+        end
+        score = sum(filled)
+    end
+    plain = prepare(halves; have = (:x, :n), want = :score)
+    buffered = prepare_nonallocating(plain, [1.0, 2.0], 2)
+    @test any(op -> op isa ReactiveKernels._FillForUpdate, buffered.callables)
+    @test buffered([1.0, 2.0], 2) == plain([1.0, 2.0], 2) == 3.0
+    @test_throws MethodError plain([1.0, 2.0], 0)
+    @test_throws MethodError buffered([1.0, 2.0], 0)
+end
+
 # Plate cells that call one helper filling a fresh `ones` vector and another
 # filling a fresh `zeros` matrix, both then overwritten by indexed stores. The
 # non-allocating program keeps each buffer in a `Ref{Union{Nothing,T}}` slot
