@@ -76,6 +76,70 @@ _rp_nonallocating(built, plan, u) = Base.invokelatest(ReactiveKernels.prepare_no
     @test all(op -> typeof(op.call) === typeof(first(operators).call), operators)
 end
 
+# Bounds with finite and infinite entries split the transform's plates by
+# which arms each element takes. A binding whose elements take the same arms,
+# whichever elements and however many, reuses the same three programs: the
+# arm programs are kept per arms taken, and the lanes, the gathered bounds and
+# the lane counts are bound data (snag rkppl-prepare-sa-d2494734: EpiNow2's
+# `params .~ restricted.(Flat.(), params_lower, params_upper)` prepared its
+# whole sampler again for every daily binding, 3-5 s each).
+const _RP_BOUNDED = @rkppl begin
+    theta[1:P] .~ restricted.(Normal.(0, 2), lo, hi)
+    y .~ Normal.(theta[g], 1.0)
+end
+_rp_bounded_plan(lo, hi, g) =
+    _RP_BOUNDED(; P = length(lo), lo, hi, g) | (; y = 0.25 .* sin.(1:length(g)))
+
+@testset "bindings whose bounds take the same arms share the sampler's programs" begin
+    # Each binding has unbounded, lower-bounded, upper-bounded and two-sided
+    # elements, in another order and number.
+    bindings = (
+        ([-Inf, 0.0, -Inf, -1.0], [Inf, Inf, 2.0, 1.0], [1, 2, 3, 4, 4, 1]),
+        ([0.5, -Inf, -2.0, -Inf, -Inf, 0.0], [Inf, 1.0, 3.0, Inf, Inf, 4.0],
+         [6, 5, 4, 3, 2, 1, 1, 2]),
+        ([-1.0, -Inf, -Inf, 2.0, -Inf], [1.0, 0.0, Inf, Inf, Inf], [5, 1, 3]))
+    point(lo, hi) = [isfinite(l) && isfinite(h) ? 0.3 : isfinite(l) ? -0.4 :
+                     isfinite(h) ? 0.6 : 1.2 for (l, h) in zip(lo, hi)]
+    built = build_kernel(_rp_bounded_plan(first(bindings)...))
+    kernels = Any[]
+    nonallocating = Any[]
+    for (lo, hi, g) in bindings
+        plan = _rp_bounded_plan(lo, hi, g)
+        u = zeros(length(lo))
+        rebound = prepare_sampler(built, plan, u; backend = _RP_BACKEND)
+        own = prepare_sampler(_rp_fresh_build(plan), plan, u; backend = _RP_BACKEND)
+        for x in (u, point(lo, hi), -point(lo, hi))
+            v1, g1 = LogDensityProblems.logdensity_and_gradient(rebound, x)
+            v2, g2 = LogDensityProblems.logdensity_and_gradient(own, x)
+            @test v1 === v2
+            @test g1 == g2
+        end
+        push!(kernels, ReactiveKernels._kernel_latest_prepared(
+            prepare_query(built, plan, :sampler; exemplars = (u,))))
+        push!(nonallocating, _rp_nonallocating(built, plan, u))
+    end
+    @test first(kernels).rebinding !== nothing
+    @test all(k -> k.rebinding === first(kernels).rebinding, kernels)
+    @test all(k -> k.f === first(kernels).f, kernels)
+    @test all(k -> getfield(k, :f) === getfield(first(nonallocating), :f), nonallocating)
+    operators = [Base.invokelatest(prepare_ad, k, _RP_BACKEND, zeros(length(lo));
+                                   active = :unconstrained)
+                 for (k, (lo, _, _)) in zip(nonallocating, bindings)]
+    @test all(op -> typeof(op.call) === typeof(first(operators).call), operators)
+
+    # Elements that are all unbounded take one arm: another program, still
+    # the rebound build's values.
+    lo, hi, g = fill(-Inf, 3), fill(Inf, 3), [1, 2, 3]
+    plan = _rp_bounded_plan(lo, hi, g)
+    x = [0.2, -0.1, 0.4]
+    v1, g1 = LogDensityProblems.logdensity_and_gradient(
+        prepare_sampler(built, plan, zeros(3); backend = _RP_BACKEND), x)
+    v2, g2 = LogDensityProblems.logdensity_and_gradient(
+        prepare_sampler(_rp_fresh_build(plan), plan, zeros(3); backend = _RP_BACKEND), x)
+    @test v1 === v2
+    @test g1 == g2
+end
+
 @testset "a retained regression build refreshes bound response scales" begin
     model = @rkppl begin
         a ~ Normal(0, 1)
