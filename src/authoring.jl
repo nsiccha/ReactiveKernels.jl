@@ -6437,8 +6437,12 @@ function prepare(spec::KernelSpec; have = _KERNEL_DEFAULT_BOUNDARY,
                  bound = NamedTuple(), on_error = nothing,
                  exemplars = nothing, type_stability = nothing,
                  type_stability_level = nothing, branch_arms = nothing,
-                 simplify = nothing, bound_statistics = nothing, _data_cache = nothing)
+                 simplify = nothing, bound_statistics = nothing, _data_cache = nothing,
+                 _nonallocating = nothing)
     flat_want, shape = _kernel_want_shape(want)
+    # A shaped WANT and the default boundary wrap the kernel they prepare; a
+    # non-allocating one is prepared only where it is returned as it is.
+    selection = shape === nothing && have !== _KERNEL_DEFAULT_BOUNDARY ? _nonallocating : nothing
     _kernel_shaped(shape, _with_branch_arms(branch_arms) do
     _with_settings(simplify, bound_statistics) do
         _with_type_stability(type_stability, type_stability_level) do
@@ -6446,9 +6450,9 @@ function prepare(spec::KernelSpec; have = _KERNEL_DEFAULT_BOUNDARY,
                 have = _kernel_selected_values(spec, have, spec.have_names, :have),
                 want = _kernel_selected_values(spec, flat_want, spec.want_names, :want),
                 passes = passes, bound = _kernel_bound_pairs(spec, bound),
-                on_error = on_error, exemplars, _data_cache)
+                on_error = on_error, exemplars, _data_cache, _nonallocating = selection)
             prepared = prepare(plan(spec; have = have, want = flat_want); passes = passes,
-                               on_error = on_error, exemplars)
+                               on_error = on_error, exemplars, _nonallocating = selection)
             have === _KERNEL_DEFAULT_BOUNDARY || return prepared
             _kernel_signature_callable(prepared, spec.call_signature)
         end

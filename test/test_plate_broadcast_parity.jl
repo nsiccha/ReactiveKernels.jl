@@ -138,6 +138,13 @@ function _pbp_prepared(spec, args)
     end
     @test ReactiveKernels._runs_batched_plates(k)
     @test !ReactiveKernels._runs_batched_plates(baseline)
+    # A preparation selecting the non-allocating program decides before
+    # lowering whether a plate may batch (`_may_batch_plates`): it sees the
+    # batched form the lowering plans, and none with the cell loop.
+    may() = ReactiveKernels._may_batch_plates(
+        ReactiveKernels._lowering_plan(ReactiveKernels.plan(spec)), map(typeof, args))
+    @test may()
+    @test !withenv(may, "RK_BATCHED_PLATES" => "0")
     k, baseline
 end
 
