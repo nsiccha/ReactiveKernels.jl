@@ -87,7 +87,8 @@ end
         end
     end)
     rewritten = RK._stable_rewrites(ast, ())
-    @test eval(rewritten)(800.0, events) == 0.0
+    # The closure is defined in a world newer than this testset's.
+    @test Base.invokelatest(eval(rewritten), 800.0, events) == 0.0
     @test events == [1, 2]
 end
 
@@ -889,8 +890,8 @@ end
     before = RK._stable_rewrites(_reassigned_complement(:before), ())
     @test _calls_to(RK._rk_one_minus_of, after) == 1
     @test _calls_to(RK._rk_one_minus_of, before) == 0
-    @test eval(after)(39.0) ≈ Float64(_complement(80.0)) rtol = 1e-13
-    @test eval(before)(3.0) == 1 - logistic(4.0)
+    @test Base.invokelatest(eval(after), 39.0) ≈ Float64(_complement(80.0)) rtol = 1e-13
+    @test Base.invokelatest(eval(before), 3.0) == 1 - logistic(4.0)
     y, kappa = [0.2, 0.7, 0.4], 5.0
     for (kernel, eta_of) in ((stable_complement_plate_output, (u, x) -> u .+ x),
                              (stable_complement_inline, (u, x) -> u .+ 2.0 .* x))
@@ -936,13 +937,13 @@ const _rwas = GlobalRef(RK, :_cell_array_as)
         :(p = $(GlobalRef(Base.Broadcast, :materialize))(
             $(GlobalRef(Base.Broadcast, :broadcasted))($_rwlg, u)))), ())
     @test _mentions(RK._rk_one_minus_of, scalar) == 1
-    @test eval(scalar)(40.0) isa Float64
-    @test _close(eval(scalar)(40.0), _complement(40.0))
+    @test Base.invokelatest(eval(scalar), 40.0) isa Float64
+    @test _close(Base.invokelatest(eval(scalar), 40.0), _complement(40.0))
     for T in (AbstractVector, AbstractArray, Vector, Vector{Float64})
         declared = RK._stable_rewrites(_complement_program((:u,),
             :(m = $_rwlazy($_rwbc($_rwlg, u))), :(p = $_rwas($T, m))), ())
         @test _mentions(RK._rk_one_minus_of, declared) == 1
-        @test all(_close.(eval(declared)([40.0, -3.0]), _complement.([40.0, -3.0])))
+        @test all(_close.(Base.invokelatest(eval(declared), [40.0, -3.0]), _complement.([40.0, -3.0])))
     end
     # A declaration that converts the entries keeps the written complement.
     float32 = RK._stable_rewrites(_complement_program((:u,),
@@ -955,9 +956,9 @@ const _rwas = GlobalRef(RK, :_cell_array_as)
                 $_rwbc($_rwlg, $_rwbc($plus, u, $gather(z, pos)))))), ())
         @test _mentions(RK._rk_one_minus_of, gathered) == 1
         z, pos = [0.0, 1.0, -2.0], [1, 2, 3, 1]
-        @test all(_close.(eval(gathered)(39.0, z, pos), _complement.(39.0 .+ z[pos])))
+        @test all(_close.(Base.invokelatest(eval(gathered), 39.0, z, pos), _complement.(39.0 .+ z[pos])))
         # The gather still raises the error its indexing raises.
-        @test_throws BoundsError eval(gathered)(39.0, z, [4])
+        @test_throws BoundsError Base.invokelatest(eval(gathered), 39.0, z, [4])
     end
 end
 
@@ -1113,7 +1114,7 @@ end
     end)
     rewritten = RK._stable_rewrites(ast, ())
     @test !occursin("#stable_scale#", string(rewritten))
-    @test eval(rewritten)(1.0, 3) ≈ 3 * (exp(-2.0) + student_log1p(3.0, exp(1.5)))
+    @test Base.invokelatest(eval(rewritten), 1.0, 3) ≈ 3 * (exp(-2.0) + student_log1p(3.0, exp(1.5)))
 end
 
 end # module

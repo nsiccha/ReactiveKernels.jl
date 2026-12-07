@@ -225,12 +225,50 @@ end
 # at its original call site (including its exceptions and dispatch).
 # The lowering keeps this work inside the nonempty-plate guard. Lazy cell
 # arms retain their original helper, so reverse mode never multiplies an
-# unused overflowing exponential by a zero adjoint.
+# unused overflowing exponential by a zero adjoint; a lazy denominator's arm
+# reads a part only in the copy of its plate where that part is finite
+# (`_rk_div_by_unit_scale`, below).
 @_record_source @inline _rk_div_by_scale(f, x) = nothing
 @_record_source @inline _rk_div_by_scale(f::_RwExp, x::Base.IEEEFloat) = _rk_inv_of(f, x)
 @_record_source @inline _rk_div_by_of(y, f, x, scale) = _rk_div_by_of(y, f, x)
 @_record_source @inline _rk_div_by_of(y::Real, ::_RwExp, x::Base.IEEEFloat,
                                     scale::Base.IEEEFloat) = y * scale
+
+# A unit-scaled reciprocal `1 / (c * exp(x))` runs before a plate's cells
+# only where it is finite (`ok`). The plate then runs in two copies
+# (`_rw_versioned_loop`): where `ok`, each cell reads `scale`, the same number
+# its own call computes; elsewhere each cell computes its own reciprocal, as
+# the literal does. In a lazy denominator's arm (`_rw_div_conditional`) only
+# the cells that select the arm read it, so when none does, reverse mode
+# multiplies a zero adjoint by a finite number, never by an overflowed
+# exponential. No cell branches on `ok`: that branch, on a value the loop
+# never changes but inside the lazy denominator's own per-cell choice, made
+# Enzyme's reverse of a 62-row Normal plate take 214 ns against 25 ns for the
+# two copies, with the same primal time (Enzyme 0.13.221; todo 1l11ff9, snag
+# `enzyme-reverse-n-4cdd4852`). The two copies are RK's plate policy for a
+# condition the loop never changes (`_plate_shared_branch`). Built-in floats
+# only.
+@_record_source @inline _rk_div_by_unit_scale(c, f, x) = nothing
+@_record_source @inline _rk_div_by_unit_scale(c::Real, ::_RwExp, x::Base.IEEEFloat) =
+    _rk_finite_exp(-convert(_rw_float(c, x), x))
+# `exp(t)` where it is finite: `log(floatmax)` itself may round up, so the
+# bound is strict, and a NaN `t` is not below it.
+@_record_source @inline _rk_finite_exp(t::Base.IEEEFloat) =
+    t < log(floatmax(t)) ? (ok = true, scale = exp(t)) : (ok = false, scale = zero(t))
+# The reciprocal a plain (not lazy) unit division's every cell reads, the same
+# number its own call computes, as `_rk_div_by_scale` is for `_rk_div_by_of`.
+@_record_source @inline _rk_div_by_unit_inv(c, f, x) = nothing
+@_record_source @inline _rk_div_by_unit_inv(c::Real, ::_RwExp, x::Base.IEEEFloat) =
+    exp(-convert(_rw_float(c, x), x))
+# Whether such a part selects the copy whose cells read it, and what they read.
+@_record_source @inline _rk_part_ok(part) = false
+@_record_source @inline _rk_part_ok(part::NamedTuple{(:ok, :scale)}) = part.ok
+@_record_source @inline _rk_part_scale(part) = nothing
+@_record_source @inline _rk_part_scale(part::NamedTuple{(:ok, :scale)}) = part.scale
+# A cell of the copy that reads the scale, and (`nothing`) of the other.
+@_record_source @inline _rk_div_by_unit_of(y, c, f, x, scale) = _rk_div_by_unit_of(y, c, f, x)
+@_record_source @inline _rk_div_by_unit_of(y::Real, c::Real, ::_RwExp, x::Real,
+                                         scale::Base.IEEEFloat) = y * scale / c
 
 # `f(x)^k`: a literal integer power as Julia lowers it (`literal_pow`), any
 # other power as a call of `^`.
@@ -337,6 +375,7 @@ struct _RwLoop
     scales::Dict{Any,Symbol}
     prelude::Vector{Any}
     hoist::Bool                 # a plate loop, whose prelude runs before its cells
+    versions::Vector{Pair{Symbol,Symbol}}  # cell operand => its prelude part (`_rw_loop_version`)
 end
 
 struct _RwContext
@@ -349,11 +388,12 @@ struct _RwContext
     parts::Bool                 # a kernel's parameter part may be computed once (native)
     vectorize_cells::Bool       # native preparation, after stable cell rewrites
     named::Vector{Any}          # definitions whose operands were given names (`_RwNamed`)
+    program::Any                # the whole body's assignment and read counts, before rewriting
 end
 
 # A loop or branch the walk is inside, where nothing can be computed once
 # before the cells: a plate loop's `available` names are readable before it.
-_rw_barrier() = _RwLoop(Set{Symbol}(), Dict{Any,Symbol}(), Any[], false)
+_rw_barrier() = _RwLoop(Set{Symbol}(), Dict{Any,Symbol}(), Any[], false, Pair{Symbol,Symbol}[])
 
 # A name defined outside the loop being rewritten, under `hoisted`: readable
 # there, but its definition is not, so no rewrite moves the work that computed
@@ -1004,7 +1044,9 @@ function _rw_rule_inv(outer::_RwView, ctx, env)
     hit = _rw_unary(only(outer.args), ctx, env, outer, _rw_is_exp)
     hit === nothing ? nothing : _rw_emit(ctx, outer, :_rk_inv_of, _rw_ref(hit[1].f), hit[2])
 end
-function _rw_rule_div(outer::_RwView, ctx, env)
+# `lazy` is the context around a lazy denominator's choice
+# (`_rw_div_conditional`), whose arm is `outer`.
+function _rw_rule_div(outer::_RwView, ctx, env; lazy = nothing)
     length(outer.args) == 2 || return nothing
     conditional = _rw_div_conditional(outer, ctx, env)
     conditional === nothing || return conditional
@@ -1018,8 +1060,19 @@ function _rw_rule_div(outer::_RwView, ctx, env)
                                       (inner.args[2], inner.args[1])
         unit = _rw_unary(y, ctx, env, outer, _rw_is_exp)
         unit !== nothing && _rw_movable(unit[2], def, ctx, env) || return nothing
-        return _rw_emit(ctx, outer, :_rk_div_by_unit_of, outer.args[1], c,
-                        _rw_ref(unit[1].f), unit[2])
+        f = _rw_ref(unit[1].f)
+        # The reciprocal before the nearest plate's cells: every cell reads it
+        # (`_rk_div_by_unit_inv`), or, in a lazy denominator's arm, the cells
+        # of that plate's copy where it is finite do (`_rk_div_by_unit_scale`,
+        # `_rw_loop_version`), the plate as seen around the arm's choice.
+        part = outer.broadcast ? nothing :
+            lazy === nothing ? (ctx.parts ?
+                _rw_loop_part(ctx, env, :_rk_div_by_unit_inv, Any[c, f, unit[2]]) : nothing) :
+            lazy.parts ? _rw_loop_version(lazy, env, :_rk_div_by_unit_scale, Any[c, f, unit[2]]) :
+            nothing
+        return part === nothing ?
+            _rw_emit(ctx, outer, :_rk_div_by_unit_of, outer.args[1], c, f, unit[2]) :
+            _rw_emit(ctx, outer, :_rk_div_by_unit_of, outer.args[1], c, f, unit[2], part)
     end
     f, x = _rw_ref(hit[1].f), hit[2]
     scale = outer.broadcast ? nothing : _rw_loop_scale(ctx, env, f, x)
@@ -1030,7 +1083,10 @@ end
 # Distribute a division over its inline lazy denominator only when an arm
 # has a stable rewrite. Evaluate the numerator first and once, as the call
 # did, and retain the condition and each denominator inside its own arm.
-# No arm's reciprocal may move before this choice.
+# No arm's reciprocal may move before this choice, except a unit-scaled
+# exponential's in the copy of the plate where it is finite
+# (`_rk_div_by_unit_scale`, `_rw_versioned_loop`): the cells that select its
+# arm then read it, and the others never use it.
 function _rw_div_conditional(outer::_RwView, ctx, env)
     outer.broadcast && return nothing
     denominator = outer.args[2]
@@ -1046,8 +1102,8 @@ function _rw_div_conditional(outer::_RwView, ctx, env)
     name = Symbol("#stable_numerator#", ctx.reads[] += 1)
     localctx = _RwContext(ctx.recipes, ctx.counts, ctx.params, ctx.reads,
                           ctx.hoisted, _RwLoop[_rw_barrier()], ctx.parts,
-                          ctx.vectorize_cells, ctx.named)
-    rewritten = Any[_rw_rule_div(_RwView(/, Any[name, arm], false), localctx, env)
+                          ctx.vectorize_cells, ctx.named, ctx.program)
+    rewritten = Any[_rw_rule_div(_RwView(/, Any[name, arm], false), localctx, env; lazy = ctx)
                     for arm in arms]
     all(isnothing, rewritten) && return nothing
     results = Any[r === nothing ? Expr(:call, GlobalRef(Base, :/), name, arm) : r
@@ -1182,7 +1238,7 @@ end
 function _rw_plate_expr(ex, plate, ctx, env)
     assigned = keys(_rw_count!(Dict{Symbol,Int}(), ex))
     loop = _RwLoop(setdiff(union(ctx.params, keys(env)), assigned),
-                   Dict{Any,Symbol}(), Any[], true)
+                   Dict{Any,Symbol}(), Any[], true, Pair{Symbol,Symbol}[])
     push!(ctx.loops, loop)
     inner = ctx.hoisted ? Dict{Symbol,Any}(name => _RwOuter() for name in keys(env)) :
             copy(env)
@@ -1197,7 +1253,8 @@ function _rw_plate_expr(ex, plate, ctx, env)
     rewritten = Any[_rw_expr(body,
                              _RwContext(ctx.recipes, _rw_cell_counts(body, ctx.counts),
                                         ctx.params, ctx.reads, ctx.hoisted, ctx.loops,
-                                        ctx.parts, ctx.vectorize_cells, ctx.named),
+                                        ctx.parts, ctx.vectorize_cells, ctx.named,
+                                        ctx.program),
                              copy(inner)) for body in plate.bodies]
     pop!(ctx.loops)
     # Before the cell's vector forms are chosen: they read its final statements.
@@ -1207,6 +1264,7 @@ function _rw_plate_expr(ex, plate, ctx, env)
     end
     result = plate.replace(rewritten)
     isempty(loop.prelude) && return result
+    isempty(loop.versions) || (result = _rw_versioned_loop(result, ex, loop.versions, ctx))
     has_cells = Expr(:call, GlobalRef(Base, :!), Expr(:call, GlobalRef(Base, :isempty),
         Expr(:call, GlobalRef(Base, :CartesianIndices), plate.axes)))
     Expr(:if, has_cells, Expr(:block, loop.prelude..., result))
@@ -1270,6 +1328,49 @@ function _rw_loop_part(ctx::_RwContext, env, helper::Symbol, operands)
         push!(loop.prelude, Expr(:(=), name, call))
         name
     end
+end
+
+# A cell operand for a part computed once before the nearest plate's cells
+# (`_rw_loop_part`) that only some calls of it allow: the plate then runs in
+# two copies (`_rw_versioned_loop`), whose cells read `_rk_part_scale(part)`
+# where `_rk_part_ok(part)` holds and `nothing` elsewhere for the operand. One
+# operand serves every use of the same part in that loop.
+function _rw_loop_version(ctx::_RwContext, env, helper::Symbol, operands)
+    part = _rw_loop_part(ctx, env, helper, operands)
+    part === nothing && return nothing
+    loop = last(ctx.loops)
+    for (operand, p) in loop.versions
+        p === part && return operand
+    end
+    operand = Symbol("#stable_operand#", ctx.reads[] += 1)
+    push!(loop.versions, operand => part)
+    operand
+end
+
+# The plate loop `result` (rewritten from `original`) in its two copies
+# (`_rw_loop_version`): where every versioned part allows it, the cells read
+# each part's value; elsewhere they read `nothing` and compute what the source
+# does. The second copy names its own locals, as a plate's direct copy does
+# (`_plate_direct_local`): a name assigned in both copies would no longer be
+# one definition. A name the program also assigns or reads outside the loop
+# (its running total, a flag declared above it) is the same in both copies.
+function _rw_versioned_loop(result, original, versions, ctx::_RwContext)
+    own_counts = _rw_count!(Dict{Symbol,Int}(), original)
+    own_reads = _rw_reads!(Dict{Symbol,Int}(), original)
+    mapping = Dict{Symbol,Any}()
+    for name in keys(_rw_count!(Dict{Symbol,Int}(), result))
+        _lowering_gensym(name) || continue
+        _symbol_get(ctx.program.counts, name, 0) == _symbol_get(own_counts, name, 0) &&
+            _symbol_get(ctx.program.reads, name, 0) == _symbol_get(own_reads, name, 0) ||
+            continue
+        mapping[name] = Symbol(name, "#fallback")
+    end
+    foreach(((operand, _),) -> mapping[operand] = nothing, versions)
+    ok = foldl((a, b) -> Expr(:&&, a, b),
+               Any[Expr(:call, _rw_helper(:_rk_part_ok), part) for (_, part) in versions])
+    fast = Expr(:block, Any[Expr(:(=), operand, Expr(:call, _rw_helper(:_rk_part_scale), part))
+                            for (operand, part) in versions]..., result)
+    Expr(:if, ok, fast, Expr(:block, _substitute_symbols(result, mapping)))
 end
 
 # An operand of such a part as the prelude reads it: a literal, a constant, a
@@ -1852,8 +1953,9 @@ function _stable_rewrites(ast::Expr, recipes::Tuple,
                arg isa Expr && arg.head === :(::) && arg.args[1] isa Symbol ? arg.args[1] : nothing
         name === nothing || _symbol_get(counts, name, 0) == 0 && push!(params, name)
     end
+    program = (; counts = copy(counts), reads = _rw_reads!(Dict{Symbol,Int}(), ast.args[2]))
     ctx = _RwContext(recipes, counts, params, Ref(0), hoisted, _RwLoop[], parts, vectorize_cells,
-                     Any[])
+                     Any[], program)
     body = _rw_expr(ast.args[2], ctx, copy(definitions))
     body isa Expr && body.head === :block || return ast
     _rw_restore_named!(body, ctx)

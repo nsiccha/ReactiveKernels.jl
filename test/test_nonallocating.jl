@@ -1352,3 +1352,92 @@ ReactiveKernels.input_check!(_nonallocating_checked, :x, nonallocating_input_len
     @test_throws "packed length" reused([x3; 4.0])
     @test_throws "packed length" reused(x3[1:2])
 end
+
+function materialize_allocations(cache, bc)
+    MutatingFunctions.apply!!(cache, ReactiveKernels._MaterializeStep(), bc)
+    @allocated MutatingFunctions.apply!!(cache, ReactiveKernels._MaterializeStep(), bc)
+end
+
+# A materialize step that calls the vector softplus, and whose array operands
+# all have its buffer's axes, reads each at the buffer's own index
+# (`ReactiveKernels._materialize_direct!`): Base's loop chooses each operand's
+# index cell by cell, and over a view (a nonallocating program's parameter)
+# the vector softplus then stayed scalar code, at twice the cost of Base's
+# softplus (todo 1l11ff9). Every other broadcast keeps Base's loop.
+@testset "a materialize step reads unextruded operands at its own index" begin
+    BC = Base.Broadcast
+    RK = ReactiveKernels
+    step = RK._MaterializeStep()
+    direct(dest, bc) = RK._direct_broadcast(dest, BC.instantiate(bc))
+    coordinates = collect(range(-40.0, 40.0; length = 259))
+    m = reshape(collect(-6.0:5.0), 3, 4)
+    zero_dim = fill(2.5)
+    softplus = RK._vector_log1pexp
+    sp(x) = BC.broadcasted(softplus, x)
+    for b in (view(coordinates, 3:259), view(coordinates, 3:14), view(coordinates, 3:5), coordinates)
+        shapes = Any[
+            sp(b),
+            BC.broadcasted(+, 0.3, sp(BC.broadcasted(*, Ref(1.7), b))),
+            BC.broadcasted(*, sp(b), RK._BroadcastConstant(2.0)),
+            BC.broadcasted(Base.literal_pow, RK._BroadcastConstant(^), sp(b), RK._BroadcastConstant(Val(2))),
+            BC.broadcasted(convert, BC.broadcastable(Float64), BC.broadcasted(*, sp(b), 2)),
+            BC.broadcasted(-, b, BC.broadcasted(RK._vector_loglogistic, b)),
+        ]
+        for bc in shapes
+            expected = BC.materialize(BC.instantiate(bc))
+            cache = similar(expected)
+            @test direct(cache, bc)
+            @test MutatingFunctions.apply!!(cache, step, bc) === cache
+            @test isequal(cache, expected)
+        end
+    end
+    for bc in (BC.broadcasted(-, m, sp(m)), BC.broadcasted(+, sp(view(m, :, 2:3)), zero_dim),
+               sp(view(coordinates, 1:0)))
+        expected = BC.materialize(BC.instantiate(bc))
+        cache = similar(expected)
+        @test direct(cache, bc)
+        @test MutatingFunctions.apply!!(cache, step, bc) === cache
+        @test isequal(cache, expected)
+    end
+    # The destination itself, read where each cell writes.
+    x = collect(-2.0:2.0)
+    expected = softplus.(x)
+    @test direct(x, sp(x))
+    @test MutatingFunctions.apply!!(x, step, sp(x)) == expected
+    # Base's loop: a broadcast without the vector softplus, an operand sharing
+    # the buffer's memory, an extruded operand, and a tuple operand.
+    b = view(coordinates, 3:14)
+    @test !direct(zeros(12), BC.broadcasted(*, b, 2.0))
+    @test MutatingFunctions.apply!!(zeros(12), step, BC.broadcasted(*, b, 2.0)) == b .* 2.0
+    y = collect(1.0:6.0)
+    shifted = view(y, 2:6)
+    cache = view(y, 1:5)
+    expected = softplus.(shifted)
+    @test !direct(cache, sp(shifted))
+    @test MutatingFunctions.apply!!(cache, step, sp(shifted)) == expected
+    row = [1.0 2.0 3.0 4.0]
+    @test !direct(zeros(3, 4), BC.broadcasted(+, sp(m), row))
+    @test MutatingFunctions.apply!!(zeros(3, 4), step, BC.broadcasted(+, sp(m), row)) ==
+        softplus.(m) .+ row
+    @test !direct(zeros(3), BC.broadcasted(+, (1.0, 2.0, 3.0), sp(zeros(3))))
+    @test MutatingFunctions.apply!!(zeros(3), step, BC.broadcasted(+, (1.0, 2.0, 3.0), sp(zeros(3)))) ==
+        [1.0, 2.0, 3.0] .+ softplus.(zeros(3))
+    # Over a parameter view the step allocates nothing, and where the vector
+    # softplus is chosen at all its loop over the view is vector code.
+    cache = zeros(length(b))
+    @test materialize_allocations(cache, sp(b)) == 0
+    @test materialize_allocations(cache, BC.broadcasted(+, 0.3, sp(BC.broadcasted(*, Ref(1.7), b)))) == 0
+    # Its loop folds its last cells into a masked vector step only where this
+    # process's compiler makes that vector code (`_vector_folds`); either loop
+    # gives the same values.
+    cell = RK._direct_hoist(BC.instantiate(sp(b)))
+    @test isequal(RK._direct_fill_folded!(zeros(12), cell, Base.OneTo(12)),
+                  RK._direct_fill!(zeros(12), cell, Base.OneTo(12)))
+    if RK._vector_softplus_twin(LogExpFunctions.log1pexp) !== nothing
+        llvm(f) = sprint(io -> RK.InteractiveUtils.code_llvm(io, f,
+            (typeof(cache), typeof(cell), Base.OneTo{Int}); debuginfo = :none))
+        @test occursin(r"<\d+ x double>", llvm(RK._direct_fill!))
+        @test occursin(r"<\d+ x double>", llvm(RK._direct_fill_folded!)) == RK._vector_folds()
+        @test RK._VECTOR_FOLDS[] in (1, 2)
+    end
+end

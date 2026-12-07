@@ -92,6 +92,7 @@ function __init__()
     # This process measures its own vector width (shared_softplus.jl) and asks
     # its own compiler which calls stay vector code (vector_cells.jl).
     _VECTOR_DOUBLES[] = 0
+    _VECTOR_FOLDS[] = 0
     @lock _VECTOR_COMPILED_LOCK empty!(_VECTOR_COMPILED)
     # This process reads its own project's type-stability preferences.
     foreach(_clear_preference!, _TYPE_STABILITY_PREFERENCES)
