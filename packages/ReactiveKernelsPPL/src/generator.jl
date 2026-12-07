@@ -1250,7 +1250,13 @@ function _conditioned_value_statements(plan)
     stmts = Expr[]
     for name in sort!(collect(_conditioned_inputs(plan)))
         input = _conditioned_input(name)
-        value = any(p -> p.name === name, plan.parameters) ?
+        # Reading a conditioned scalar refuses its absence marker
+        # (`_conditioned_scalar_value`). An array input's signature admits no
+        # such marker, so an array-valued declaration (`y ~ LogDensity(f, …)`
+        # observing a whole vector) is the input itself: an alias of its port,
+        # which a query binds by the declaration's name (`bound = (; y)`).
+        value = any(p -> p.name === name, plan.parameters) &&
+                !(get(plan.columns, input, nothing) isa AbstractArray) ?
             Expr(:call, GlobalRef(@__MODULE__, :_conditioned_scalar_value), input) : input
         push!(stmts, :($name = $value))
         for p in plan.array_parameters
