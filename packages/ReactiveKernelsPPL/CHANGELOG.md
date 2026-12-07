@@ -16,6 +16,17 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.1.356
+
+The rows of an array gathered per observation times a vector,
+`mu = a .+ b[g, :] * sd` or `B[:, g]' * w`, in a definition or directly in a
+response argument, are again Julia's matrix-vector product with one value per
+observation, and binding checks the gathered index again: a positional gather
+refuses a non-integer or non-positive index with a `ContractValidationError`.
+Since 0.1.290 such a product in arithmetic over declared values took Base's
+`*` and was read as one model-level call, so its index went unchecked and the
+model was later refused at lowering ("derived column is scalar-valued").
+
 ## 0.1.355
 
 A `Bool` or integer zero-inflation column, `y .~ ZeroInflatedPoisson.(rate, z)`

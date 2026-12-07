@@ -1908,10 +1908,14 @@ function _plan_rkppl(ast, nested_broadcasts::Set{Symbol}, input_data::Set{Symbol
             for d in s.dims if Meta.isexpr(d, :call, 3) &&
                 _symbol_in(d.args[1], (:axes,)) && d.args[2] isa Symbol &&
                 d.args[3] == 2)))
+    # The rows of a declared array or a definition gathered per observation
+    # (`z[g, :] * v`) are the matrix of their product too.
+    arithmetic_rows = _RowGatherOperands(arithmetic_arrays, data, arithmetic_defs)
     det = Pair{Symbol,Any}[nm => (_data_only(rhs, arithmetic_values, arithmetic_defs) &&
         !_sampling_number(rhs, arithmetic_numbers, arithmetic_arrays,
             arithmetic_defs, data, mod) ?
-            _whole_arithmetic_calls(rhs; matrices = arithmetic_matrices) : rhs)
+            _whole_arithmetic_calls(rhs; matrices = arithmetic_matrices,
+                rows = arithmetic_rows) : rhs)
         for (nm, rhs) in det]
     # A data-only module value a response reads per observation is that
     # observation column or matrix (user decision `0z5bsqi`, prong
@@ -10988,21 +10992,55 @@ function _broadcast_argument_arithmetic(a, ctx)
     a isa Expr && !_proven_number_result(a, ctx) || return a
     declared = union(ctx.data, ctx.prior_names, ctx.plate_names, ctx.scan_states)
     _data_only(a, declared, ctx.detmap) || return a
-    return _whole_arithmetic_calls(a)
+    rows = _RowGatherOperands(ctx.prior_names, ctx.data, ctx.detmap)
+    return _whole_arithmetic_calls(a; rows)
+end
+
+# The rows of an array gathered per observation, as the plan reads them
+# (`_row_gather_ref`): `X[g, :]`, or `X[:, g]'` in the authored adjoint
+# orientation, over a declared array among `arrays` or a definition in
+# `detmap`, by an index `g` that is data or a definition of data only.
+# Their product `X[g, :] * v` is the matrix-vector product of the read rules
+# (`_is_data_matvec`), which check `g` against the gathered axis at binding;
+# under Base's `*` it would be read as one model-level call instead.
+struct _RowGatherOperands
+    arrays::Set{Symbol}
+    data::Set{Symbol}
+    detmap::Dict{Symbol,Any}
 end
 
 # `matrices`: the names whose product `M * v` keeps the bare `*`
 # (`_matrix_product_operand`); `nothing` resolves every product.
-function _whole_arithmetic_calls(ex; matrices::Union{Nothing,AbstractSet{Symbol}} = nothing)
+# `rows`: the rows gathered per observation whose product keeps it too
+# (`_is_row_gather_operand`); `nothing` resolves those products.
+function _whole_arithmetic_calls(ex; matrices::Union{Nothing,AbstractSet{Symbol}} = nothing,
+        rows::Union{Nothing,_RowGatherOperands} = nothing)
     ex isa Expr || return ex
-    args = Any[_whole_arithmetic_calls(a; matrices) for a in ex.args]
+    args = Any[_whole_arithmetic_calls(a; matrices, rows) for a in ex.args]
     if ex.head === :call && !isempty(args) &&
             _symbol_in(args[1], (:+, :-, :*, :/, :^, :%, :abs2)) &&
-            !(matrices !== nothing && args[1] === :* && length(args) == 3 &&
-                _matrix_product_operand(ex.args[2], matrices))
+            !(args[1] === :* && length(args) == 3 &&
+                (matrices !== nothing && _matrix_product_operand(ex.args[2], matrices) ||
+                    rows !== nothing && _is_row_gather_operand(ex.args[2], rows)))
         args[1] = GlobalRef(Base, args[1])
     end
     return Expr(ex.head, args...)
+end
+
+function _is_row_gather_operand(ex, rows::_RowGatherOperands)
+    if Meta.isexpr(ex, Symbol("'"), 1)
+        ref = ex.args[1]
+        Meta.isexpr(ref, :ref, 3) && ref.args[2] === :(:) || return false
+        X, g = ref.args[1], ref.args[3]
+    else
+        Meta.isexpr(ex, :ref, 3) && ex.args[3] === :(:) || return false
+        X, g = ex.args[1], ex.args[2]
+    end
+    (_symbol_in(X, rows.arrays) || _symbol_haskey(rows.detmap, X)) &&
+        g isa Symbol || return false
+    _symbol_in(g, rows.data) && return true
+    return _symbol_haskey(rows.detmap, g) &&
+        _data_only(rows.detmap[g], rows.data, rows.detmap)
 end
 
 # The distribution a broadcast wrapper wraps: one per element when dotted,

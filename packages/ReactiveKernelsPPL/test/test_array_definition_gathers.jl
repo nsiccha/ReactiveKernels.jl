@@ -128,3 +128,25 @@ end
         end
     end
 end
+
+@testset "array definition gathers: gathered rows times a vector inside a response argument" begin
+    # The `:opaque_rows` product written directly as the location argument:
+    # Julia's matrix-vector product of the rows `b[g, :]`, with the same
+    # bind-time checks of `g` as the named definition.
+    plan = lower_rkppl(quote
+        a ~ Normal(0, 5)
+        sd[1:2] .~ Normal.(0, 1)
+        z[levels(h), 1:2] .~ Normal.(0, 1)
+        b = passthrough(z)
+        y .~ Normal.(a .+ b[g, :] * sd, 0.7)
+    end, (:y, :g, :h); mod = ArrayDefinitionGatherModels, conditioned = (:y, :g, :h))
+    cols = _adg_columns(:opaque_rows, 2, 6)
+    bound = bind_data(plan, cols)
+    built = build_kernel(bound)
+    fx = (; cols, bound, built, kind = :opaque_rows)
+    Base.invokelatest(_adg_native, fx, [0.3 * sin(1.2i) for i in 1:built.layout.total])
+    for bad in (fill("level_1", 6), fill(1.5, 6), fill(0, 6))
+        # refused: positional indices must be positive integers.
+        @test_throws ContractValidationError bind_data(plan, merge(cols, Dict(:g => bad)))
+    end
+end
