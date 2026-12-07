@@ -1,4 +1,8 @@
 using DifferentiationInterface, Distributions, Enzyme, ReactiveKernels, ReactiveKernelsPPL, Test
+# Run through runtests.jl (`RKPPL_TEST_FILES=test_auxiliary_data.jl`): this file
+# reuses `_student_plan` and `_zip_plan` (test_contract.jl) and
+# `_distributional_check` (test_distributional_links.jl), which earlier files
+# define at top level.
 
 # The legacy raw IR fixtures retain every authored prior, including an
 # auxiliary parameter whose response slot is replaced by fixed data.
@@ -205,8 +209,16 @@ _aux_student_density(x,y,nu,u) = sum(logpdf.(TDist.(nu),y .- u .* x))
     @test occursin("zi data z must be finite real numerics",
         something(_aux_message(ast,(; x,y=counts,z=first_row(NaN,0.3))),""))
     # A Bool or integer probability column keeps its ordinary meaning.
-    @test _aux_likelihood(ast,(; x,y=counts,z=Bool[1,0,1,0,0,1]),u) ≈
-        _aux_zip_density(x,counts,Bool[1,0,1,0,0,1],u)
+    for z in (Bool[1,0,1,0,0,1], [1,0,1,0,0,1])
+        @test _aux_likelihood(ast,(; x,y=counts,z),u) ≈ _aux_zip_density(x,counts,z,u)
+    end
+    @test _aux_likelihood(:(begin
+            a ~ Normal(0,1)
+            y .~ ZeroInflatedBinomial.(8,logistic.(a .* x),z)
+        end),(; x,y=counts,z=Bool[1,0,1,0,0,1]),u) ≈ sum(eachindex(counts)) do i
+        z, p = i in (1,3,6), 1/(1+exp(-u*x[i]))
+        counts[i] == 0 ? log(z+(1-z)*(1-p)^8) : log1p(-z)+logpdf(Binomial(8,p),counts[i])
+    end
     # The scalar and per-row forms refuse alike.
     @test occursin("zi data z must lie in [0, 1]",
         something(_aux_message(ast,(; x,y=counts,z=2.0)),""))

@@ -3577,12 +3577,25 @@ function _mixture_graph_component_call(component, inputs, y)
         Any[y, ports[graph.first_argument:end]...], keywords)
 end
 
+# A support guard whose cell arguments are all model-level values, computed
+# once before the plate: scalars, and a whole value every cell reads
+# (`Ref(name)`, such as a computed shared probability vector). RK moves a
+# cell's branch above the row loop only when Julia proves its condition
+# invariant, and a check that loops over a vector is never proved, so left in
+# the cell it would keep every component's shared work in the rows. The guard
+# is the cell's first test, before any cell statement binds a name, so the
+# other names it reads (`isfinite`, `AbstractVector`) mean the same before the
+# plate.
 function _shared_mixture_guard(valid, inputs, plan, pre)
     refs = _expr_value_symbols(valid)
     replacements = Dict{Symbol,Symbol}()
     for (i, input) in enumerate(inputs)
         ref = _dovar(i)
         ref in refs || continue
+        if _is_shared_input(input) && input.args[2] isa Symbol
+            replacements[ref] = input.args[2]
+            continue
+        end
         input isa Symbol || return nothing
         scalar = any(p -> p.name === input, plan.parameters) ||
             get(plan.columns, input, nothing) isa Number ||
@@ -3595,7 +3608,6 @@ function _shared_mixture_guard(valid, inputs, plan, pre)
         scalar || return nothing
         replacements[ref] = input
     end
-    length(replacements) == length(refs) || return nothing
     return _subst_syms(valid, replacements)
 end
 
@@ -4643,7 +4655,7 @@ function _zip_plate_stmts(r::LikelihoodSpec, plan::StructuralPlan, node::Symbol,
     port, input = _response_coordinate!(pre, r, plan, :zero_inflated_poisson, :rate)
     inputs = Any[y, input]
     yv, value = _dovar(1), _dovar(2)
-    ziref = _thread_ref!(inputs, ziarg)
+    ziref = _float64_slot_port(plan, ziarg, _thread_ref!(inputs, ziarg))
     dist = _law_object(:zero_inflated_poisson, port => value, :zi => ziref)
     valid = :(($ziref >= 0) & ($ziref <= 1))
     port === :rate && (valid = :($value >= 0 && $valid))
@@ -4820,7 +4832,7 @@ function _zib_plate_stmts(r::LikelihoodSpec, plan::StructuralPlan, node::Symbol,
     yv = _dovar(1)
     nref = _thread_ref!(inputs, r.trials, true)
     pref = _thread_ref!(inputs, p)
-    ziref = _thread_ref!(inputs, ziarg)
+    ziref = _float64_slot_port(plan, ziarg, _thread_ref!(inputs, ziarg))
     zi_port = zi_logit === nothing ? :zi : :zi_logit
     dist = _law_object(family, :n => nref, port => pref, zi_port => ziref)
     law = function (method)
@@ -6078,6 +6090,15 @@ const _PRIOR_ENDPOINTS = Dict{Symbol,Symbol}(
 # prior argument, `Float64` array elements, a sampled scalar), are read as they are.
 _float64_port(v) = :(1.0 * $v)
 _float64_port(v::Union{Bool,Base.BitInteger,Base.IEEEFloat}) = 1.0 * v
+
+# A probability slot's threaded `ref` at an owned kernel's `Float64` port. A
+# bound column of another real type (`z = Bool[1, 0, 1]`, `z = [1, 0, 1]`)
+# keeps its ordinary meaning through the same promotion; a `Float64` column,
+# a literal (`_thread_ref!` inlines it as a `Float64`) and a computed value
+# are read as they are.
+_float64_slot_port(plan::StructuralPlan, value, ref) =
+    value isa Symbol && haskey(plan.columns, value) &&
+        eltype(_value_type(plan.columns[value])) !== Float64 ? _float64_port(ref) : ref
 
 # The names among `values` the kernel reads as `Float64`: a sampled scalar
 # with a built-in transform (its constrained value) or bound `Float64` array

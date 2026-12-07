@@ -7858,11 +7858,41 @@ end
 # A generated name means nothing to the author of a computed argument: a
 # refusal says what they wrote.
 function _slot_value_label(plan::StructuralPlan, name::Symbol)
-    startswith(String(name), "_rkppl_") || return String(name)
+    _generated_value_name(name) || return String(name)
     ex = get(first(_definition_exprs(plan)), name, nothing)
     ex === nothing && return String(name)
-    _is_plate_column_expr(ex) && return "computed in a plate cell"
+    if _is_plate_column_expr(ex)
+        column = _selected_column_read(ex)
+        return column === nothing ? "computed in a plate cell" : String(column)
+    end
     return "`$(_authored_spelling(ex))`"
+end
+
+# Lowering's own names: `_rkppl_…`, and the generated `##_rkppl_selected#…`
+# columns of a cell's arguments (`ReactiveKernels._kernel_gensym`).
+_generated_value_name(name::Symbol) = startswith(String(name), "_rkppl_") ||
+    Base.isgensym(name) && occursin("_rkppl_", String(name))
+
+# The data column a selected argument column reads at each authored index, or
+# `nothing`: `z[i]` in `y[i] ~ ZeroInflatedPoisson(rate, z[i])`, which the cell
+# checks as one number (`_one_distribution_argument`). Its plate cell reads
+# `_ppl_linear_z = Base.vec(z)` at the cell's position (`_plate_column_expr`).
+function _selected_column_read(ex)
+    _selected_plate_indices(ex) === nothing && return nothing
+    lam = ex.args[2]
+    params = Meta.isexpr(lam.args[1], :tuple) ? lam.args[1].args : Any[lam.args[1]]
+    body = Any[a for a in lam.args[2].args if !(a isa LineNumberNode)]
+    length(body) == 2 || return nothing
+    shared, value = body
+    checked = _checked_distribution_argument(value)
+    checked === nothing || (value = checked)
+    Meta.isexpr(shared, :(=), 2) && Meta.isexpr(shared.args[2], :call, 2) &&
+        shared.args[2].args[1] == GlobalRef(Base, :vec) || return nothing
+    column = shared.args[2].args[2]
+    column isa Symbol && Meta.isexpr(value, :ref, 2) &&
+        value.args[1] === shared.args[1] && value.args[2] === first(params) ||
+        return nothing
+    return column
 end
 
 # The value of a predictor-fed slot whose definition reads no coefficient

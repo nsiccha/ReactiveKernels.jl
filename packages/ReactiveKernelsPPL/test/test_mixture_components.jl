@@ -346,4 +346,61 @@ end
         end
     end
 end
+
+# The literal weights above fold away. A computed probability vector that
+# every row shares is checked once per evaluation, before the rows: a check
+# that loops over a vector is never proved the same at every row, so inside
+# the row it kept each component's shared work in the row loop.
+@testset "computed shared probabilities keep component work shared" begin
+    for n in (0,1,6), scope in (:shared,:row), form in (:inline,:named,:data,:three)
+        data = (;x=[0.1i for i in 1:n], y=[0.2sin(i) for i in 1:n], mass=[3.0,7.0])
+        scale = scope === :shared ? :s : :(s .+ x)
+        weights = form === :inline ? :(Ref([1 .- w, w])) :
+            form in (:named,:data) ? :(Ref(p)) : :(Ref([w/2, w/2, 1 .- w]))
+        components = Any[:(Normal.(0.0,1.0)), :(CountedLaw.(0.0,$scale))]
+        form === :three && push!(components, :(Normal.(1.0,2.0)))
+        ast = quote
+            s ~ Normal(0,1)
+            t ~ Normal(0,1)
+            w = logistic(t)
+        end
+        form === :named && push!(ast.args, :(p = [1 - w, w]))
+        form === :data && push!(ast.args, :(p = mass ./ sum(mass)))
+        push!(ast.args, :(y .~ MixtureModel.(vcat.($(components...)), $weights)))
+        bound = bind_data(lower_rkppl(ast,data;mod=@__MODULE__,conditioned=(:y,)),data)
+        built = build_kernel(bound)
+        likelihood = prepare_query(built,bound,:likelihood)
+        for (s,t) in ((0.3,-0.4),(-0.2,1.1))
+            u = unconstrain(built.layout,(;s,t))
+            w = inv(1+exp(-t))
+            probabilities = form === :three ? [w/2,w/2,1-w] :
+                form === :data ? data.mass ./ sum(data.mass) : [1-w,w]
+            expected = sum(eachindex(data.y);init=0.0) do i
+                laws = [D.Normal(0,1), D.Normal(0,exp(scope === :shared ? s : s+data.x[i])),
+                    D.Normal(1,2)][eachindex(probabilities)]
+                log(sum(probabilities .* D.pdf.(laws,data.y[i])))
+            end
+            NORMALIZERS[] = 0
+            @test Base.invokelatest(likelihood,u) ≈ expected rtol=1e-12 atol=1e-12
+            # Shared work runs once per evaluation; with no rows, at most once.
+            calls = NORMALIZERS[]
+            @test scope === :row ? calls == n : n == 0 ? calls <= 1 : calls == 1
+        end
+    end
+    # Invalid probabilities still evaluate no component.
+    data = (;y=[0.2sin(i) for i in 1:6])
+    bound = bind_data(lower_rkppl(quote
+        s ~ Normal(0,1)
+        t ~ Normal(0,1)
+        y .~ MixtureModel.(vcat.(Normal.(0.0,1.0),CountedLaw.(0.0,s)),Ref([t, 1 .- t]))
+    end,data;mod=@__MODULE__,conditioned=(:y,)),data)
+    built = build_kernel(bound)
+    likelihood = prepare_query(built,bound,:likelihood)
+    for (t,valid) in ((0.3,true),(1.5,false),(NaN,false))
+        NORMALIZERS[] = 0
+        value = Base.invokelatest(likelihood,unconstrain(built.layout,(;s=0.2,t)))
+        @test valid ? isfinite(value) : value == -Inf
+        @test NORMALIZERS[] == (valid ? 1 : 0)
+    end
+end
 end

@@ -236,18 +236,25 @@ end
     end
     @test err isa ReactiveKernelsPPL.SurfaceLoweringError
     @test occursin("undotted", sprint(showerror, err))
-    # refused: the same per-entry broadcast over a whole column.
+    # refused: the same per-entry broadcast over a whole column of numbers.
+    # A whole-column `Y .~ MvNormal.(M, Ref(S))` broadcasts one law per entry
+    # as Julia does (RKPPL `244c597a1`, `test_vector_broadcast.jl`), so it
+    # lowers; `MvNormal.(a, 1.0)` over numbers then fails where Julia's own
+    # broadcast fails, when it is evaluated, naming one vector per entry.
     flat = quote
         a ~ Normal(0, 1)
         yf .~ MvNormal.(a, 1.0)
     end
+    data = (; yf = [0.1, 0.2])
+    bound = bind_data(lower_rkppl(flat, data; conditioned = (:yf,)), data)
+    built = build_kernel(bound)
     err = try
-        lower_rkppl(flat, (; yf = [0.1, 0.2]); conditioned = (:yf,)); nothing
+        _cmv_q(built, bound, :likelihood, [0.3]); nothing
     catch e
         e
     end
-    @test err isa ReactiveKernelsPPL.SurfaceLoweringError
-    @test occursin("@plate", sprint(showerror, err))
+    @test err isa ArgumentError
+    @test occursin("one vector per index", sprint(showerror, err))
 end
 
 @testset "in-cell MvNormal: predictive draws (not built yet)" begin

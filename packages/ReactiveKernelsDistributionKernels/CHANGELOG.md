@@ -2,7 +2,7 @@
 
 ## 0.1.24
 
-Requires ReactiveKernels 0.1.554.
+Requires ReactiveKernels 0.1.555.
 
 - More laws take a parameter in link space, each as a recipe from a named
   port that `ReactiveKernels.kernel_input_port` finds: `gamma` gains `log_mu`

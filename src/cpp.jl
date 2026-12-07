@@ -56,6 +56,9 @@ mutable struct _CppContext
     captures::Any
     lines::Vector{String}
     taken::Set{String}
+    # The number `_cpp_name!` last gave each base, shared with `taken`: the
+    # next fresh name of a base starts its search there.
+    numbers::Dict{String,Int}
     stack::Vector{String}
     returns::Vector{Any}
     declarations::Dict{Symbol,Any}
@@ -69,7 +72,7 @@ mutable struct _CppContext
     ownership::_CppOwnership
 end
 _CppContext(mod::Module = Main) = _CppContext(Dict{Symbol,Any}(), mod, nothing,
-    String[], Set{String}(), String[], Any[], Dict{Symbol,Any}(), Set{Symbol}(), _CppHelpers(),
+    String[], Set{String}(), Dict{String,Int}(), String[], Any[], Dict{Symbol,Any}(), Set{Symbol}(), _CppHelpers(),
     Dict{Symbol,String}(), _CppOwnership())
 
 _cpp_error(ctx, parts...) = throw(CppEmissionError(string(parts...) *
@@ -84,14 +87,21 @@ end
 # A fresh C++ identifier for `name`. A generated name drops its process-wide
 # gensym counter (`_stable_generated_name`): one plan emits one source text in
 # any process, and a repeated name is numbered in emission order instead.
+# The name is `base` or `base_n` for the least `n` not yet taken. `taken` only
+# grows, so every number below the one this base last got is still taken and
+# the search starts there: minting k names of one base takes k lookups, not
+# k^2/2 (snag `cpp-name-quadrat-6ee3ae1a`). It still steps past a name taken
+# otherwise, such as another base's `base_2` or a name the entry reserves.
 function _cpp_name!(ctx, name)
     base = replace(_stable_generated_name(name), r"[^a-zA-Z0-9_]" => "_")
     base = "rk_" * base
-    candidate, n = base, 1
+    n = get(ctx.numbers, base, 1)
+    candidate = n == 1 ? base : base * "_" * string(n)
     while candidate in ctx.taken
         n += 1
         candidate = base * "_" * string(n)
     end
+    ctx.numbers[base] = n
     push!(ctx.taken, candidate)
     candidate
 end
@@ -204,7 +214,7 @@ function _cpp_subcontext(ctx; mod = ctx.source_module, captures = ctx.captures,
     unbound = locals === nothing ? copy(ctx.unbound) : Dict{Symbol,String}()
     locals === nothing && (locals = copy(ctx.locals))
     locals[_CPP_MODE_KEY] = get(ctx.locals, _CPP_MODE_KEY, :exceptions)
-    _CppContext(locals, mod, captures, String[], ctx.taken, ctx.stack, Any[], declarations,
+    _CppContext(locals, mod, captures, String[], ctx.taken, ctx.numbers, ctx.stack, Any[], declarations,
                 ctx.features, ctx.helpers, unbound, ctx.ownership)
 end
 function _cpp_lambda(ctx, body; locals = nothing, mod = ctx.source_module,
