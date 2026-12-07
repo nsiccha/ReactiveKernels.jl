@@ -11078,6 +11078,12 @@ end
 function _whole_arithmetic_calls(ex; matrices::Union{Nothing,AbstractSet{Symbol}} = nothing,
         rows::Union{Nothing,_RowGatherOperands} = nothing)
     ex isa Expr || return ex
+    # An index is a position, read by the position rules as written
+    # (`_is_endpoint_position`, `_is_value_position`), which evaluate its
+    # integer arithmetic with Base's operators: `Z[end - 2, end]` stays
+    # `end - 2`. Only the indexed value is arithmetic.
+    ex.head === :ref && !isempty(ex.args) && return Expr(:ref,
+        _whole_arithmetic_calls(ex.args[1]; matrices, rows), ex.args[2:end]...)
     args = Any[_whole_arithmetic_calls(a; matrices, rows) for a in ex.args]
     if ex.head === :call && !isempty(args) &&
             _symbol_in(args[1], (:+, :-, :*, :/, :^, :%, :abs2)) &&

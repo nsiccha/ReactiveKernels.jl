@@ -16,6 +16,15 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.1.373
+
+An index written as integer arithmetic over `end` or `begin` inside a
+definition is a position again: `loc = b .* x .- Z[end - (1 + 1), end]` reads
+`Z[1, 2]` of a 3×2 `Z`. Since commit `55f787f33` resolved a definition's
+operators to Base's, the index's `-` became `Base.:-`, and lowering refused
+it: "indexing `Z[end - 2, end]` reads array Z by positions …". Index positions
+are now left as written; only the indexed value's arithmetic is resolved.
+
 ## 0.1.372
 
 A declaration observing a whole array through a caller-owned law and
