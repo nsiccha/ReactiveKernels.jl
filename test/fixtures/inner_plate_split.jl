@@ -210,6 +210,42 @@ end
     total::Float64 = sum(pointwise)
 end
 
+# Outside a plate: a scalar validity check that reads the live value guards a
+# data-only term, as a count likelihood's normalizer is guarded.
+@kernel top_live_guard(q::Float64, y::Float64) = begin
+    total::Float64 = (y >= 0) & (q > -5) ? y * q - counted_term(y) : -Inf
+end
+
+# The same guard over a data-only term that throws where the arm is not taken.
+@kernel top_live_guard_domain(q::Float64, y::Float64) = begin
+    total::Float64 = (y >= 0) & (q > -5) ? q * counted_root(y) : 0.0
+end
+
+# Two independent arm nodes, only one of which throws on negative data.
+@kernel top_two_nodes(q::Float64, y::Float64, n::Float64) = begin
+    total::Float64 = q > 0 ? q * counted_root(y) + counted_term(n) : q
+end
+
+# A bound scalar beside a live array, as a law's shared degrees of freedom:
+# its normalizer, behind a data-only branch, is one value every cell reads.
+@kernel shared_scalar(q, nu) = begin
+    pointwise = plate(q, nu) do parameter, df
+        normalizer = df == Inf ? 0.0 : counted_term(df)
+        normalizer - log1p(parameter^2 / df)
+    end
+    total::Float64 = sum(pointwise)
+end
+
+# A data-only factor that is infinite where its arm is not taken.
+@kernel top_nonfinite_factor(q::Float64, y::Float64) = begin
+    total::Float64 = q > 0 ? q * counted_term(y) : 0.0
+end
+
+# An endpoint arm graph outside a plate.
+@kernel top_guarded_endpoint(q::Float64, y::Float64) = begin
+    total::Float64 = q > -0.5 ? endpoint(q).value(y) : 0.0
+end
+
 @kernel data_result_arm(q, y) = begin
     pointwise = plate(y, q) do d, parameter
         if parameter > 0

@@ -16,6 +16,16 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.556
+
+Bound preparation computes pure data-only terms inside parameter-dependent
+branches once per binding and stores them in runtime constants. This includes
+scalar distribution normalizers and normalizers shared by a plate whose
+iteration domain comes from a live array. Rebinding recomputes these terms;
+data values and plate lengths remain runtime values. Required guards and
+runtime loops are retained. If a speculative term throws for the bound data,
+it stays in its original branch, including when a live plate may be empty.
+
 ## 0.1.555
 
 `cpp_source` translates a gather of a vector at a vector of integer positions:

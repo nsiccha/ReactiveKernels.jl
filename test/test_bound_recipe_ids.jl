@@ -23,6 +23,12 @@ unique_ids(p) = length(unique(r.id for r in p.recipes)) == length(p.recipes)
     cell = plate_cell(split_cells, :cells; index=:i, locality=:error)
     have = (:z, :d, :indices, :i)
     p = plan(cell; have, want=:cells_cell)
+    # Negative IDs are valid for synthetic live recipes. Seed them explicitly:
+    # fusion may otherwise leave exp.(z) inside a positive-ID recipe, removing
+    # the collision this regression is meant to exercise.
+    negative_recipes = Recipe[Recipe(-r.id, r.inputs, r.outputs, r.op, r.cost,
+                                    r.cse_key, r.effectful, r.source) for r in p.recipes]
+    p = ReactiveKernels._partial_subplan(p, p.have, p.want, negative_recipes)
     cache = PreparationCache()
     structures = Int[]
     for n in (4, 400)
@@ -32,7 +38,7 @@ unique_ids(p) = length(unique(r.id for r in p.recipes)) == length(p.recipes)
         snapshot = deepcopy((z, d, indices))
         bound = (; d, indices)
         residual = partial_evaluation(p, (cell[:d], cell[:indices]), (d, indices))
-        # Splitting leaves a live negative-id recipe for exp.(z). Previously
+        # A live negative-id recipe remains after splitting. Previously
         # the first hoisted constant reused its id, corrupting cell-form lookup.
         @test any(r -> r.id < 0 && !isempty(r.inputs), residual.recipes)
         @test unique_ids(residual)
