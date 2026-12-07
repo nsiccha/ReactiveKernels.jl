@@ -583,36 +583,28 @@ _ordered_slices_unconstrain(::_SliceCols, X) =
 @traceable _simplex_from_columns(::_SliceCols, P) = P
 @traceable _simplex_from_columns(::_SliceRows, P) = permutedims(P)
 
-# Both projections read the same break fractions and log remaining fractions.
-@traceable function _simplex_slices_breaks(o, U)
+# Both projections read the same log simplex columns: Stan's transform, as
+# `simplex_constrain` computes it for one vector, with its square roots in the
+# coordinates' number type, as there. A zero-width packed simplex is the
+# one-entry simplex `[1.0]` of every column.
+@traceable function _simplex_slices_log(o, U)
     coordinates = _simplex_columns(o, U)
-    n = size(coordinates, 1)
-    remaining = n:-1:1
-    offsets = log.(remaining)
-    z = 1.0 ./ (1.0 .+ exp.(.-(coordinates .+ offsets)))
-    return z, log1p.(.-z), remaining
+    j = 1:size(coordinates, 1)
+    w = coordinates ./ sqrt.(j .* (j .+ one(eltype(coordinates))))
+    z = vcat(zeros(1, size(coordinates, 2)), .-(cumsum(w; dims = 1) .+ j .* w))
+    return z .- logsumexp(z; dims = 1)
 end
 
-@traceable function _simplex_value_from_breaks(o, breaks)
-    z, log_remaining, _ = breaks
-    groups = size(z, 2)
-    # A zero-width packed simplex has just the initial stick, of mass one.
-    log_stick = cumsum(vcat(zeros(1, groups), log_remaining); dims = 1)
-    p = exp.(log_stick) .* vcat(z, ones(1, groups))
-    return _simplex_from_columns(o, p)
-end
+@traceable _simplex_value_from_log(o, L) = _simplex_from_columns(o, exp.(L))
 
-@traceable function _simplex_logjac_from_breaks(breaks)
-    z, log_remaining, remaining = breaks
-    # Break j's log remaining fraction occurs in its own Jacobian term
-    # and once in each later log stick length, for n + 1 - j copies.
-    return sum(log.(z) .+ remaining .* log_remaining)
-end
+# Each simplex of K entries adds `Σ log(s) + log(K) / 2`.
+@traceable _simplex_logjac_from_log(L) =
+    sum(L) + size(L, 2) * log(size(L, 1) * one(eltype(L))) / 2
 
 @traceable _simplex_slices_constrain(o, U) =
-    _simplex_value_from_breaks(o, _simplex_slices_breaks(o, U))
+    _simplex_value_from_log(o, _simplex_slices_log(o, U))
 @traceable _simplex_slices_logjac(o, U) =
-    _simplex_logjac_from_breaks(_simplex_slices_breaks(o, U))
+    _simplex_logjac_from_log(_simplex_slices_log(o, U))
 
 # Host inverse: per slice, the vector `simplex_unconstrain`.
 _simplex_slices_unconstrain(::_SliceRows, X) =

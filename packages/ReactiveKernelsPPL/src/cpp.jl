@@ -298,10 +298,11 @@ function ReactiveKernels._cpp_external_call(ctx, ::typeof(_check_slice_vector_ar
     ReactiveKernels._CppValue("", Nothing)
 end
 
-# The simplex of `u[lo:hi]` and its log-Jacobian, step for step as
-# `_simplex_constrain_logjac_native!` (`layout.jl`) and `_JAX_SIMPLEX` compute
-# them. Both are named before the tuple reads them, so reading the tuple twice
-# computes them once.
+# The simplex of `u[lo:hi]` and its log-Jacobian, Stan's transform step for
+# step as `_simplex_constrain_logjac_native!` (`layout.jl`) and `_JAX_SIMPLEX`
+# compute them: the log weights relative to the first into the result, their
+# `logsumexp` from the largest, then the simplex in place. Both are named
+# before the tuple reads them, so reading the tuple twice computes them once.
 function ReactiveKernels._cpp_external_call(ctx, ::typeof(_simplex_constrain_logjac_kernel), args)
     length(args) == 3 || ReactiveKernels._cpp_error(ctx, "`_simplex_constrain_logjac_kernel` takes three operands")
     u, lo, hi = (ReactiveKernels._cpp_value(ctx, a) for a in args)
@@ -309,23 +310,34 @@ function ReactiveKernels._cpp_external_call(ctx, ::typeof(_simplex_constrain_log
         "the simplex transform of ", (u.T, lo.T, hi.T), " is not translated; of a Float64 vector and two Int64 is")
     name(s) = ReactiveKernels._cpp_name!(ctx, s)
     line(s) = ReactiveKernels._cpp_line!(ctx, s)
-    point, first, n, p, jac, lr, j, z, l = name.((:simplex_point, :simplex_first, :simplex_free,
-        :simplex, :simplex_logjac, :simplex_log_rest, :simplex_position, :simplex_break, :simplex_log_remaining))
+    point, first, n, p, jac, total, top, r, j, w, z, l = name.((:simplex_point, :simplex_first,
+        :simplex_free, :simplex, :simplex_logjac, :simplex_total, :simplex_top, :simplex_log_norm,
+        :simplex_position, :simplex_step, :simplex_log_weight, :simplex_log_entry))
     line("auto&& $point = $(u.code);")
     line("const int64_t $first = $(lo.code);")
     line("const int64_t $n = $(hi.code) - $first + 1;")
     line("auto $p = rk_cpp::filled<double>($n + 1, 0.0);")
-    line("double $jac = 0.0;")
-    line("double $lr = 0.0;")
+    line("double $total = 0.0;")
+    line("double $top = 0.0;")
     line("for (int64_t $j = 1; $j <= $n; ++$j) {")
-    line("  const double $z = 1.0 / (1.0 + std::exp(-(rk_cpp::at($point, $first + $j - 1) + " *
-         "rk_cpp::log(static_cast<double>($n + 1 - $j)))));")
-    line("  const double $l = rk_cpp::log1p(-$z);")
-    ReactiveKernels._cpp_store!(ctx, p, j, "std::exp($lr) * $z")
-    line("  $jac += ($lr + rk_cpp::log($z)) + $l;")
-    line("  $lr += $l;")
+    line("  const double $w = rk_cpp::at($point, $first + $j - 1) / " *
+         "rk_cpp::sqrt(static_cast<double>($j) * static_cast<double>($j + 1));")
+    line("  $total += $w;")
+    line("  const double $z = -($total + static_cast<double>($j) * $w);")
+    ReactiveKernels._cpp_store!(ctx, p, "$j + 1", z)
+    line("  $top = std::max($top, $z);")
     line("}")
-    ReactiveKernels._cpp_store!(ctx, p, "$n + 1", "std::exp($lr)")
+    line("double $r = 0.0;")
+    line("for (int64_t $j = 1; $j <= $n + 1; ++$j) {")
+    line("  $r += std::exp(rk_cpp::at($p, $j) - $top);")
+    line("}")
+    line("$r = $top + rk_cpp::log($r);")
+    line("double $jac = 0.5 * rk_cpp::log(static_cast<double>($n + 1));")
+    line("for (int64_t $j = 1; $j <= $n + 1; ++$j) {")
+    line("  const double $l = rk_cpp::at($p, $j) - $r;")
+    line("  $jac += $l;")
+    ReactiveKernels._cpp_store!(ctx, p, j, "std::exp($l)")
+    line("}")
     ReactiveKernels._CppValue("std::make_tuple($p, $jac)", Tuple{Vector{Float64},Float64}, (true, false))
 end
 

@@ -72,14 +72,15 @@ positions, `b[rows]` or `z[1:n]`, read those positions when the entry runs; a
 position outside the array returns status 3, the bounds error (from
 ReactiveKernelsPPL 0.1.357 and ReactiveKernels 0.1.555).
 
-The transforms are Stan's for the scalar bounds: a lower bound `lo` gives
-`lo + exp(u)`, an upper bound `hi - exp(u)`, an interval
-`lo + (hi - lo) * logistic(u)`, and a positive law `exp(u)`, each with its log
-Jacobian in `:sampler` and `:log_jacobian`. A point a Stan program samples
-therefore maps onto `unconstrained` by its coordinate names. A simplex,
-`w ~ Dirichlet(alpha)`, is the exception (ReactiveKernelsPPL 0.1.357 and
-later): its transform is RKPPL's stick-breaking `simplex_constrain`, not
-Stan's, and its density calls `loggamma`, whose rules need the Boost headers
+The transforms are Stan's: a lower bound `lo` gives `lo + exp(u)`, an upper
+bound `hi - exp(u)`, an interval `lo + (hi - lo) * logistic(u)`, a positive
+law `exp(u)`, and a simplex, `w ~ Dirichlet(alpha)` (ReactiveKernelsPPL
+0.1.357 and later), the softmax of the isometric sum-to-zero map of its
+`length(alpha) - 1` coordinates, as Stan 2.37 and later samples it
+(`simplex_constrain`, ReactiveKernelsPPL 0.1.373 and later). Each comes with
+its log Jacobian in `:sampler` and `:log_jacobian`. A point a Stan program
+samples therefore maps onto `unconstrained` by its coordinate names. A
+simplex's density calls `loggamma`, whose rules need the Boost headers
 ([C++ source](cpp.md)).
 
 An ordered vector, `c ~ Ordered(Normal(0, 2), n)` (ReactiveKernelsPPL 0.1.371

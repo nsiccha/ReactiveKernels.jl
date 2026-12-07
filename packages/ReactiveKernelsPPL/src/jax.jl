@@ -1066,14 +1066,16 @@ end
 
 const _JAX_SIMPLEX = """
 def _rk_simplex_constrain_logjac(u, lo, hi):
-    # RKPPL stick-breaking simplex of u[lo:hi] and its log-Jacobian.
+    # Stan's simplex of u[lo:hi] and its log-Jacobian, as RKPPL's
+    # simplex_constrain: the softmax of the isometric sum-to-zero map,
+    # taken relative to its first entry.
     v = u[lo - 1:hi]
     K = hi - lo + 2
-    z = 1.0 / (1.0 + jnp.exp(-(v + jnp.log((K - jnp.arange(1, K)).astype(v.dtype)))))
-    l = jnp.log1p(-z)
-    lr = jnp.cumsum(jnp.concatenate([jnp.zeros(1, dtype=v.dtype), l]))
-    return (jnp.exp(lr) * jnp.concatenate([z, jnp.ones(1, dtype=v.dtype)]),
-            jnp.sum(lr[:K - 1] + jnp.log(z) + l))
+    j = jnp.arange(1, K).astype(v.dtype)
+    w = v / jnp.sqrt(j * (j + 1))
+    z = jnp.concatenate([jnp.zeros(1, dtype=v.dtype), -(jnp.cumsum(w) + j * w)])
+    lp = z - jsp.logsumexp(z)
+    return (jnp.exp(lp), jnp.sum(lp) + 0.5 * jnp.log(jnp.asarray(K, dtype=v.dtype)))
 """
 function ReactiveKernels._jax_function_call(ctx::ReactiveKernels._JaxContext,
         ::typeof(_ordered_constrain_kernel), args::Vector{ReactiveKernels._PyVal})

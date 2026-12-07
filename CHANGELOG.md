@@ -16,6 +16,17 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.570
+
+`jax_source` translates `logsumexp(x; dims = d)` over a known axis of an
+unpadded array, keeping that axis of length one as LogExpFunctions does: a
+traced value through the module's `_rk_logsumexp(x, axis)`, which shifts each
+lane by its own maximum and keeps the derivative 0 where every entry of a lane
+is `-Inf`, as the whole-array form does; a host or static value through
+SciPy's. Before, the call was refused at emission ("keyword arguments to
+`logsumexp` have no JAX translation"). ReactiveKernelsPPL 0.1.373's simplex
+slices use it.
+
 ## 0.1.569
 
 A top-level lazy branch (`if`/`elseif`/`else`, `c ? a : b`) whose arm calls a
