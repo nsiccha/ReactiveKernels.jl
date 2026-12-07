@@ -1696,19 +1696,28 @@ function _kernel_scope_assignments!(names::Set{Symbol}, ex)
 end
 
 # A caller without ports (a `@traceable` method) records no port types.
-_kernel_note_endpoint_port_type!(::Nothing, actual::Symbol, formal) = nothing
-function _kernel_note_endpoint_port_type!(local_types, actual::Symbol, formal)
+_kernel_note_endpoint_port_type!(::Nothing, actual::Symbol, formal; checked::Bool = false) =
+    nothing
+# Records `(type, checked)`. `checked`: every call that reads `actual` here is
+# spliced, so the call checks its typed arguments (`_AuthoredCallCheck` in
+# `_kernel_add!`), as a composed kernel's call does. Such a formal then types
+# only a caller value the caller has not declared (`_kernel_endpoint_type`).
+function _kernel_note_endpoint_port_type!(local_types, actual::Symbol, formal;
+                                          checked::Bool = false)
     T = valtype(formal)
     # An untyped child formal places no type constraint on the caller port.
     # In particular, it must not redeclare an explicitly typed owner input.
     T === Any && return
-    if haskey(local_types, actual) && local_types[actual] != T
-        throw(ArgumentError(
+    if haskey(local_types, actual)
+        previous, previously_checked = local_types[actual]
+        previous == T || throw(ArgumentError(
             "plate do-block argument :$actual is used with incompatible " *
-            "endpoint types $(local_types[actual]) and $T"))
+            "endpoint types $previous and $T"))
+        checked &= previously_checked
     end
-    local_types[actual] = T
+    local_types[actual] = (T, checked)
 end
+_kernel_endpoint_type(note) = first(note)
 
 # Expression heads that bind names or otherwise cannot be relocated into a
 # branch arm by substitution. A recipe source containing any of these (at any
@@ -2416,7 +2425,7 @@ function _kernel_constructed_endpoint(ex::Expr, mod, locals, nested_specs, local
                 if straight
                     for (actual, formal) in zip(actuals, inputs(endpoint))
                         _kernel_note_endpoint_port_type!(
-                            local_types, actual, formal)
+                            local_types, actual, formal; checked = true)
                     end
                     generated = _kernel_gensym(Symbol(endpoint_name, :_endpoint))
                     retargeted = _kernel_endpoint_call_signature(
@@ -2863,7 +2872,8 @@ function _kernel_plate_cell_spec(scalar_body, formals::Vector{Symbol},
         context = "inside plate", materialized = materialized,
         cell_locals = cell_locals, graph_body = true, endpoint_cache = endpoint_cache)
     signature = Tuple{Symbol,Any}[
-        (name, get(local_types, name, GlobalRef(Core, :Any))) for name in formals]
+        (name, haskey(local_types, name) ? _kernel_endpoint_type(local_types[name]) :
+            GlobalRef(Core, :Any)) for name in formals]
     scalar_graph_body = _kernel_expression_result_body(
         _KERNEL_PLATE_VALUE_PORT, signature, rewritten, true)
     scalar_graph_body = _kernel_implicit_plate_result_body(scalar_graph_body)
@@ -5486,8 +5496,13 @@ function _kernel_expand(block, signature_inputs = Tuple{Symbol,Any}[],
                       (:recipe, Tuple{Symbol,Any}[(name, T)], rhs,
                        Dict{Symbol,Any}(), nothing, false))
             end
-            for (name, T) in local_types
+            for (name, (T, checked)) in local_types
                 name in materialized_names && continue
+                # A declared port keeps its declaration (a HAVE port's is the
+                # kernel's boundary): a spliced endpoint call checks it
+                # against the formal's type when it runs, as Julia's call
+                # would, rather than redeclaring the port.
+                checked && haskey(authored_types, name) && continue
                 push!(annotations[name], T)
             end
             # `inferred` types the whole RHS value; a destructured `(a,)` binds
