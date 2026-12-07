@@ -4219,7 +4219,7 @@ function _zip_plate_stmts(r::LikelihoodSpec, plan::StructuralPlan, node::Symbol,
     loc = r.link === LogLink ? lp : _response_value_node!(pre, r, plan)
     inputs = Any[y, loc]
     yv, etav = _dovar(1), _dovar(2)
-    ziref = _thread_ref!(inputs, ziarg)
+    ziref = _float64_slot_port(plan, ziarg, _thread_ref!(inputs, ziarg))
     # All-keyword: the object constructor cannot mix positional and named
     # owner bindings (matches the `:observed/:log_rate/:zi` HAVE ports).
     cell = if r.link === LogLink
@@ -4481,7 +4481,7 @@ function _zib_plate_stmts(r::LikelihoodSpec, plan::StructuralPlan, node::Symbol,
     yv = _dovar(1)
     nref = _thread_ref!(inputs, r.trials, true)
     pref = _thread_ref!(inputs, p)
-    ziref = _thread_ref!(inputs, ziarg)
+    ziref = _float64_slot_port(plan, ziarg, _thread_ref!(inputs, ziarg))
     law = zi_logit !== nothing ?
         (logit ?
             (m -> :(zero_inflated_binomial_logit_zi(;
@@ -5969,6 +5969,15 @@ const _PRIOR_ENDPOINTS = Dict{Symbol,Symbol}(
 # prior argument, `Float64` array elements, a sampled scalar), are read as they are.
 _float64_port(v) = :(1.0 * $v)
 _float64_port(v::Union{Bool,Base.BitInteger,Base.IEEEFloat}) = 1.0 * v
+
+# A probability slot's threaded `ref` at an owned kernel's `Float64` port. A
+# bound column of another real type (`z = Bool[1, 0, 1]`, `z = [1, 0, 1]`)
+# keeps its ordinary meaning through the same promotion; a `Float64` column,
+# a literal (`_thread_ref!` inlines it as a `Float64`) and a computed value
+# are read as they are.
+_float64_slot_port(plan::StructuralPlan, value, ref) =
+    value isa Symbol && haskey(plan.columns, value) &&
+        eltype(_value_type(plan.columns[value])) !== Float64 ? _float64_port(ref) : ref
 
 # The names among `values` the kernel reads as `Float64`: a sampled scalar
 # with a built-in transform (its constrained value) or bound `Float64` array

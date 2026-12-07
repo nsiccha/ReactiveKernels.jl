@@ -16,6 +16,19 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.1.355
+
+A `Bool` or integer zero-inflation column, `y .~ ZeroInflatedPoisson.(rate, z)`
+or `ZeroInflatedBinomial.(n, p, z)` with `z = Bool[1, 0, 1]` or `[1, 0, 1]`,
+is again a probability of one or zero. Since the declared `Float64` argument
+of the distribution kernels refused other number types (RK 0.1.442), such a
+binding failed with a `MethodError`. A `Float64` column's program is unchanged.
+
+A bind-time support refusal for a column a `@plate` cell reads at its index,
+`y[i] ~ ZeroInflatedPoisson(rate, z[i])` or `StudentT(nuc[i], mu, s)`, names
+the column again (`zi data z must lie in [0, 1]`) rather than an internal
+`##_rkppl_selected#…` name.
+
 ## 0.1.354
 
 A design that omits an observation written in a plate of its own,
