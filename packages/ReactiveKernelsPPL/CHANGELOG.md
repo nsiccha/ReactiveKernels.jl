@@ -25,6 +25,14 @@ operators to Base's, the index's `-` became `Base.:-`, and lowering refused
 it: "indexing `Z[end - 2, end]` reads array Z by positions …". Index positions
 are now left as written; only the indexed value's arithmetic is resolved.
 
+A data-only call is evaluated by `bind_data` again, once, and its value is a
+bound column, when a parameter-dependent definition reads it through
+arithmetic: with `vx = column_variances(X)`, `k = sum(vx)` and
+`s_eff = sigma * k`, `bound.columns[:vx]` holds the variances. Since
+`55f787f33`, `sigma * k` held `Base.:*`, which counted as a module call, so
+binding left `vx` for preparation to compute instead. Base's arithmetic
+operators are no module calls for that decision.
+
 ## 0.1.372
 
 A declaration observing a whole array through a caller-owned law and
