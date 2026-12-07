@@ -3507,7 +3507,7 @@ function _mixture_graph_component_call(component, inputs, y)
         # inputs and caller-owned graph components retain their types.
         ports = _float64_port.(ports)
         y = _float64_port(y)
-        head = component.builtin
+        head = component.builtin::Symbol
         family = _PARAM_FAMILIES[head]
         length(ports) == SAMPLED_ARITY[family] || throw(ContractValidationError(
             "$head takes $(SAMPLED_ARITY[family]) arguments, got $(length(ports))"))

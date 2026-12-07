@@ -218,13 +218,24 @@ end
             lower_rkppl(ast, data; conditioned = data), Dict{Symbol,Any}(pairs(data)))
     end
     ast = quote
+        z[1:0] .~ Normal.([0.0, 1.0], 1)
+        a ~ Normal(0, 1)
+        y .~ Normal.(a, 1)
+    end
+    # refused: a per-element prior vector whose length does not broadcast to
+    # its array's (Julia's DimensionMismatch, `zeros(0) .+ [0.0, 1.0]`).
+    @test_throws ContractValidationError bind_data(
+        lower_rkppl(ast, data; conditioned = data), Dict{Symbol,Any}(pairs(data)))
+    # A length-one vector extends across the array, an empty one included,
+    # as `zeros(0) .+ [0.0]` does (Julia broadcast axes, RKPPL `b73d621a7`).
+    ast = quote
         z[1:0] .~ Normal.([0.0], 1)
         a ~ Normal(0, 1)
         y .~ Normal.(a, 1)
     end
-    # refused: a per-element prior vector has a different length from its array.
-    @test_throws ContractValidationError bind_data(
-        lower_rkppl(ast, data; conditioned = data), Dict{Symbol,Any}(pairs(data)))
+    singleton = build_kernel(bind_data(lower_rkppl(ast, data; conditioned = data),
+        Dict{Symbol,Any}(pairs(data))))
+    @test singleton.layout.total == 1
     ast = quote
         z[1:length(levels(g)) - 2] .~ Normal.(0, 1)
         a ~ Normal(0, 1)

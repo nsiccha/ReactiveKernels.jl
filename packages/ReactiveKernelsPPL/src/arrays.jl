@@ -2690,7 +2690,7 @@ function _lkj_stack_cell_reads(ex, plan, lanes)
         name = ex.args[1]
         p = findfirst(p -> p.name === name && p.family === :lkj_cholesky_stack,
             plan.array_parameters)
-        if p !== nothing && name ∉ plan.conditioned
+        if p !== nothing && !_symbol_in(name, plan.conditioned)
             return Expr(:ref, _lkj_stack_cells(name), ex.args[4])
         end
     end

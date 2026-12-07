@@ -136,13 +136,15 @@ const KINDS = (:unused, :nested, :unavailable, :alias, :named, :vector, :matrix,
             u = [0.2sin(i) for i in eachindex(names)]
             kernel = prepare_query(built, bound, :sampler)
             other = prepare_query(fixed, control, :sampler)
-            # Diff the emitted density against the explicit-count workaround,
-            # rather than attributing a density or performance cost to it.
-            @test ReactiveKernels._canonical_locals(code_expr(kernel)) ==
-                ReactiveKernels._canonical_locals(code_expr(other))
-            @test ReactiveKernels._canonical_locals(code_expr(kernel)) ==
-                ReactiveKernels._canonical_locals(code_expr(
-                    prepare_query(named_built, named_bound, :sampler)))
+            # The emitted density is the explicit-count workaround's, rather
+            # than one with a density or performance cost of its own: one
+            # compiled body, whose id the prepared kernel's type carries (the
+            # `RuntimeGeneratedFunction` that `_compile` makes of the canonical
+            # program). Its display (`code_expr`) is no measure of that: an
+            # embedded plate program (`_PlateProgram`, RK 0.1.112) keeps the
+            # generated names of its own build.
+            @test typeof(kernel) == typeof(other)
+            @test typeof(kernel) == typeof(prepare_query(named_built, named_bound, :sampler))
             ad = prepare_ad(kernel, BACKEND, u; active = :unconstrained)
             for w in (u, u .+ 0.13)
                 oracle = v -> reference(kind, data, names, v)

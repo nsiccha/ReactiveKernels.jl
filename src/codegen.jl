@@ -3907,7 +3907,7 @@ Base.@nospecializeinfer function _plate_lane_branch_slots!(
         nothing
     else
         armplan = _plate_arm_shared_plan(spec, shared)
-        fits = all(port -> port.name in names, armplan.have) &&
+        fits = all(port -> (name = port.name; name isa Symbol && name in names), armplan.have) &&
             !any(port -> canon_id(armplan.graph, port.id) ==
                          canon_id(armplan.graph, only(armplan.want).id),
                  armplan.have) &&

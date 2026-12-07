@@ -16,6 +16,18 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.560
+
+`js_source` translates a call to a prepared kernel whose plan was discarded:
+an execution copy that a composed call splices into a branch arm, such as a
+law's `standardized` child inside the `x == Inf ? … : …` arms of a
+location-scale law's `cdf` and `logcdf`. Its call is translated from the
+compiled body Julia runs, inlined where it is called, instead of raising
+`JSEmissionError: … its source plan was discarded`. So an RKPPL response
+`y .~ interval_censored.(TDist.(exp(a)), 1.7)`, which stopped translating once
+DK 0.1.23 moved `standardized` into those arms, translates again, and so does
+the Cauchy one.
+
 ## 0.1.559
 
 `prepare_nonallocating` reuses storage for numeric vector literals and for

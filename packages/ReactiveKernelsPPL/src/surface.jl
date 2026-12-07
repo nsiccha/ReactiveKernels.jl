@@ -610,7 +610,7 @@ function Base.merge(m::RKPPLModel, override::Expr)
             match = _merge_declaration_for(matches, !remove && st.head === :(=))
             _merge_check_lhs(_merge_array_lhs(lhs), match.lhs)
             if match.position == 0
-                out = _merge_remove_declarations(out, Set((nm,)); definition=match.definition)
+                out = _merge_remove_declarations(out, Set{Symbol}((nm,)); definition=match.definition)
                 remove || push!(out, raw)
             elseif remove
                 deleteat!(out, match.position)
@@ -752,7 +752,7 @@ function _merge_plate_override!(out, raw, fixed)
         match = _merge_declaration_for(matches, d.definition)
         _merge_check_lhs(lhs, match.lhs)
         if match.position == 0
-            kept = _merge_remove_declarations(out, Set((nm,)); definition=match.definition)
+            kept = _merge_remove_declarations(out, Set{Symbol}((nm,)); definition=match.definition)
             empty!(out)
             append!(out, kept)
         else
@@ -1908,10 +1908,14 @@ function _plan_rkppl(ast, nested_broadcasts::Set{Symbol}, input_data::Set{Symbol
             for d in s.dims if Meta.isexpr(d, :call, 3) &&
                 _symbol_in(d.args[1], (:axes,)) && d.args[2] isa Symbol &&
                 d.args[3] == 2)))
+    # The rows of a declared array or a definition gathered per observation
+    # (`z[g, :] * v`) are the matrix of their product too.
+    arithmetic_rows = _RowGatherOperands(arithmetic_arrays, data, arithmetic_defs)
     det = Pair{Symbol,Any}[nm => (_data_only(rhs, arithmetic_values, arithmetic_defs) &&
         !_sampling_number(rhs, arithmetic_numbers, arithmetic_arrays,
             arithmetic_defs, data, mod) ?
-            _whole_arithmetic_calls(rhs; matrices = arithmetic_matrices) : rhs)
+            _whole_arithmetic_calls(rhs; matrices = arithmetic_matrices,
+                rows = arithmetic_rows) : rhs)
         for (nm, rhs) in det]
     # A data-only module value a response reads per observation is that
     # observation column or matrix (user decision `0z5bsqi`, prong
@@ -6544,13 +6548,13 @@ function _emit_cell_values!(out, values::_CellValues, plate_defs)
     # shared tuple made before HAVE is known can otherwise copy a public
     # value's producer past a cut of that value. Cell locals get private
     # columns, so separate public outputs still share their computation.
-    holding = Dict(e.position + 1 => e.name for e in entries if e.holds)
+    holding = Dict{Int,Symbol}(e.position + 1 => e.name for e in entries if e.holds)
     columns = [haskey(holding, k) ? holding[k] :
         ReactiveKernels._kernel_gensym(:_rkppl_local) for k in eachindex(statements)]
-    outputs = Set(e.name for e in entries if e.output)
+    outputs = Set{Symbol}(e.name for e in entries if e.output)
     needed = Set{Symbol}()
     function readcolumn(ex)
-        Meta.isexpr(ex, :ref, 2) && ex.args[1] in outputs && ex.args[2] === ivar &&
+        Meta.isexpr(ex, :ref, 2) && _symbol_in(ex.args[1], outputs) && ex.args[2] === ivar &&
             return Expr(:_ppl_cell_read, ex.args[1])
         return ex isa Expr ? Expr(ex.head, map(readcolumn, ex.args)...) : ex
     end
@@ -6618,7 +6622,7 @@ end
 # would read a parameter and stop being data-only.
 _needed_cell_locals(locals, rhs) = locals[_needed_cell_local_indices(locals, rhs)]
 
-function _needed_cell_local_indices(locals, rhs)
+function _needed_cell_local_indices(locals, rhs)::Vector{Int}
     needed = _cell_free_syms!(Set{Symbol}(), rhs)
     keep = falses(length(locals))
     for k in reverse(eachindex(locals))
@@ -10164,7 +10168,7 @@ end
 function _distinct_plain_component_families(components)
     heads = Symbol[]
     for c in components
-        _is_dotted_call(c) && c.args[1] in (:Normal, :Gamma, :Beta) || return false
+        _is_dotted_call(c) && _symbol_in(c.args[1], (:Normal, :Gamma, :Beta)) || return false
         push!(heads, c.args[1])
     end
     return length(unique(heads)) > 1
@@ -10197,7 +10201,7 @@ function _lower_graph_mixture_response(lhs, components, wraw, range, weights,
             arguments = _mixture_component_context(lhs, k) do
                 _distribution_args(head, authored)
             end
-            arity = SAMPLED_ARITY[_PARAM_FAMILIES[head]]
+            arity = SAMPLED_ARITY[_PARAM_FAMILIES[head::Symbol]]
             length(arguments) == arity || _sfail("response $lhs: mixture " *
                 "component $k: `$head` takes $arity arguments, got $(length(authored))")
             (;rhs=Expr(:call, head, arguments...), geometry=nothing, broadcast=true,
@@ -11005,21 +11009,55 @@ function _broadcast_argument_arithmetic(a, ctx)
     a isa Expr && !_proven_number_result(a, ctx) || return a
     declared = union(ctx.data, ctx.prior_names, ctx.plate_names, ctx.scan_states)
     _data_only(a, declared, ctx.detmap) || return a
-    return _whole_arithmetic_calls(a)
+    rows = _RowGatherOperands(ctx.prior_names, ctx.data, ctx.detmap)
+    return _whole_arithmetic_calls(a; rows)
+end
+
+# The rows of an array gathered per observation, as the plan reads them
+# (`_row_gather_ref`): `X[g, :]`, or `X[:, g]'` in the authored adjoint
+# orientation, over a declared array among `arrays` or a definition in
+# `detmap`, by an index `g` that is data or a definition of data only.
+# Their product `X[g, :] * v` is the matrix-vector product of the read rules
+# (`_is_data_matvec`), which check `g` against the gathered axis at binding;
+# under Base's `*` it would be read as one model-level call instead.
+struct _RowGatherOperands
+    arrays::Set{Symbol}
+    data::Set{Symbol}
+    detmap::Dict{Symbol,Any}
 end
 
 # `matrices`: the names whose product `M * v` keeps the bare `*`
 # (`_matrix_product_operand`); `nothing` resolves every product.
-function _whole_arithmetic_calls(ex; matrices::Union{Nothing,AbstractSet{Symbol}} = nothing)
+# `rows`: the rows gathered per observation whose product keeps it too
+# (`_is_row_gather_operand`); `nothing` resolves those products.
+function _whole_arithmetic_calls(ex; matrices::Union{Nothing,AbstractSet{Symbol}} = nothing,
+        rows::Union{Nothing,_RowGatherOperands} = nothing)
     ex isa Expr || return ex
-    args = Any[_whole_arithmetic_calls(a; matrices) for a in ex.args]
+    args = Any[_whole_arithmetic_calls(a; matrices, rows) for a in ex.args]
     if ex.head === :call && !isempty(args) &&
             _symbol_in(args[1], (:+, :-, :*, :/, :^, :%, :abs2)) &&
-            !(matrices !== nothing && args[1] === :* && length(args) == 3 &&
-                _matrix_product_operand(ex.args[2], matrices))
+            !(args[1] === :* && length(args) == 3 &&
+                (matrices !== nothing && _matrix_product_operand(ex.args[2], matrices) ||
+                    rows !== nothing && _is_row_gather_operand(ex.args[2], rows)))
         args[1] = GlobalRef(Base, args[1])
     end
     return Expr(ex.head, args...)
+end
+
+function _is_row_gather_operand(ex, rows::_RowGatherOperands)
+    if Meta.isexpr(ex, Symbol("'"), 1)
+        ref = ex.args[1]
+        Meta.isexpr(ref, :ref, 3) && ref.args[2] === :(:) || return false
+        X, g = ref.args[1], ref.args[3]
+    else
+        Meta.isexpr(ex, :ref, 3) && ex.args[3] === :(:) || return false
+        X, g = ex.args[1], ex.args[2]
+    end
+    (_symbol_in(X, rows.arrays) || _symbol_haskey(rows.detmap, X)) &&
+        g isa Symbol || return false
+    _symbol_in(g, rows.data) && return true
+    return _symbol_haskey(rows.detmap, g) &&
+        _data_only(rows.detmap[g], rows.data, rows.detmap)
 end
 
 # The distribution a broadcast wrapper wraps: one per element when dotted,

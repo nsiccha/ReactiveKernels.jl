@@ -16,6 +16,36 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.1.363
+
+The rows of an array gathered per observation times a vector,
+`mu = a .+ b[g, :] * sd` or `B[:, g]' * w`, in a definition or directly in a
+response argument, are again Julia's matrix-vector product with one value per
+observation, and binding checks the gathered index again: a positional gather
+refuses a non-integer or non-positive index with a `ContractValidationError`.
+Since 0.1.290 such a product in arithmetic over declared values took Base's
+`*` and was read as one model-level call, so its index went unchecked and the
+model was later refused at lowering ("derived column is scalar-valued").
+
+A `@plate` cell's bound that is a model value, the same number in every cell
+and every binding, is one bound again, as a literal is:
+`w[i] ~ restricted(Normal(0, s[i]), 0.0, c)` with `c = 2.0`, or with a
+model's own `Inf = 2.0` that shadows Base's (0.1.301), takes the interval
+transform on (0, 2). Since 0.1.345 such a bound was one copy per cell, which
+took the per-element transform: the same values, but its layout entry's
+transform was `:bounded` instead of `:interval`. A cell's own bounds
+(`lo[i]`) and a bound read from data (`h`) still take the per-element
+transform, which the program reads per binding, so one program serves every
+value.
+
+A cell argument read from a data column that is shorter than the cell's
+range, `n2` with three entries in `k2[i] ~ Binomial(n2[i], theta)` over
+`eachindex(k2)` with five, is refused at binding as "indexed operand n2 does
+not cover the authored response range" again. Since the cell checks such an
+argument as one number in a private column of its own (0.1.289), the
+refusal was `data definition ##_rkppl_selected#… failed to evaluate:
+BoundsError…`, which named neither the column nor the range.
+
 ## 0.1.362
 
 A `SamplerQuery`'s `q(u)` and `sampler_value_and_gradient!(q, g, u)` call the

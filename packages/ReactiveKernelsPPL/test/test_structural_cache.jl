@@ -404,6 +404,41 @@ end
     @test _scache_program(bound) == _scache_program(reference)
 end
 
+# A response holding one array per index is checked one index at a time, on
+# the plan narrowed to that index. That narrowed structure is the same at every
+# index and in every binding, so its analyses are computed once. Before, each
+# index of each binding added four entries keyed by fields nothing read again:
+# 160 more per binding of 40 indices, and with 1,100 indices the cache started
+# over on every binding (todo 0qhsjnc). The check recomputes every hit, so an
+# analysis one index shares with another must equal its own.
+@testset "structural cache: a response holding arrays adds no analyses per index" begin
+    src = quote
+        a ~ Normal(0, 1)
+        s ~ Exponential(1)
+        @plate for i in eachindex(y)
+            y[i] .~ Normal.(a .+ x[i], s)
+        end
+    end
+    _SCACHE._STRUCTURAL_CACHE_CHECK[] = true
+    try
+        counts = map((3, 40)) do n
+            x = [collect(range(0.0, 1.0; length = 2 + i % 3)) for i in 1:n]
+            fit = Dict{Symbol,Any}(:x => x, :y => [zeros(length(v)) for v in x])
+            plan = lower_rkppl(src, fit; conditioned = (:y,), mod = @__MODULE__)
+            bind_data(plan, fit)
+            entries = length(_scache_entries(plan))
+            for _ in 1:3
+                bind_data(plan, fit)
+            end
+            @test length(_scache_entries(plan)) == entries
+            entries
+        end
+        @test counts[1] == counts[2]
+    finally
+        _SCACHE._STRUCTURAL_CACHE_CHECK[] = false
+    end
+end
+
 # A layout holds one label per packed coordinate. Those of a declared array
 # or vector are made from its name and shape, so the layout keeps that
 # recipe and builds the labels when they are first read: reading parameter

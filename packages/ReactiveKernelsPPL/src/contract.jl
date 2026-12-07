@@ -4893,7 +4893,7 @@ function _support_canonical(ex, definitions, seen = Set{Symbol}())
     end
     ex isa Expr || return ex
     if Meta.isexpr(ex, :call) && length(ex.args) == 2 && ex.args[2] === :Inf &&
-            ex.args[1] in (:-, :+)
+            _symbol_in(ex.args[1], (:-, :+))
         return ex.args[1] === :- ? -Inf : Inf
     end
     # A call's function stays itself; one resolved to Base's binding (`max`
@@ -4902,7 +4902,7 @@ function _support_canonical(ex, definitions, seen = Set{Symbol}())
         getglobal(f.mod, f.name) === getglobal(Base, f.name) ? f.name : f
     args = Any[ex.head === :call && i == 1 ? callee(a) : _support_canonical(a, definitions, seen)
         for (i, a) in enumerate(ex.args) if !(a isa LineNumberNode)]
-    if ex.head === :call && length(args) == 3 && args[1] in (:max, :min)
+    if ex.head === :call && length(args) == 3 && _symbol_in(args[1], (:max, :min))
         a, b = args[2], args[3]
         a isa Real && b isa Real && return args[1] === :max ? max(a, b) : min(a, b)
         return Expr(:call, args[1], sort!(Any[a, b]; by = repr)...)
@@ -7313,10 +7313,16 @@ function _validate_cell_broadcast_data(plan::StructuralPlan, r::LikelihoodSpec)
             columns[r.thresholds] = fill(columns[r.thresholds], size(columns[r.response]))
             checked = _with(checked; thresholds = ThresholdRows(r.thresholds))
         end
+        # The narrowed structure is the same at every index and in every
+        # binding of this lowering: interned, as binding interns the fields it
+        # rebuilds, the analyses keyed by it are computed once instead of
+        # adding entries per index on every binding until the cache starts
+        # over. Its columns are this index's alone, so axes recorded for them
+        # would never be read again.
         current = _with(plan; columns = Dict{Symbol,ColumnData}(columns),
-            responses = [checked], indexed_observations = setdiff(plan.indexed_observations, (r.response,)))
-        # `current` is this index's alone (its `responses` and columns are
-        # new), so axes recorded for it would never be read again.
+            responses = _interned(plan, :responses, [checked]),
+            indexed_observations = _interned_names(plan, :indexed_observations,
+                setdiff(plan.indexed_observations, (r.response,))))
         _without_data_facts(_validate_response_cell, plan, r, checked, current, cell)
     end
     return nothing
@@ -7919,6 +7925,20 @@ function _selected_column_read(ex)
         value.args[1] === shared.args[1] && value.args[2] === first(params) ||
         return nothing
     return column
+end
+
+# A cell argument's private column (`n2[i]` in `k2[i] ~ Binomial(n2[i], p)`,
+# `_selected_column_read`) reads its data column at each index of the cell's
+# authored range, so a `BoundsError` there is that column not covering the
+# range: the refusal names the column, as the response's own operand check
+# does, not the generated name of the column that read it.
+function _selected_column_bounds(exprs, nm::Symbol, e)
+    e isa BoundsError && _generated_value_name(nm) || return nothing
+    ex = get(exprs, nm, nothing)
+    ex !== nothing && _is_plate_column_expr(ex) || return nothing
+    column = _selected_column_read(ex)
+    column === nothing && return nothing
+    _fail(:bind, "indexed operand $column does not cover the authored response range")
 end
 
 # The value of a predictor-fed slot whose definition reads no coefficient
@@ -9584,6 +9604,7 @@ function _materialize_module_data!(plan::StructuralPlan,
                     columns; frozen)
         catch e
             e isa ContractValidationError && rethrow()
+            _selected_column_bounds(exprs, nm, e)
             throw(ContractValidationError(
                 "[bind] data definition $nm failed to evaluate: " *
                 sprint(showerror, e)))
