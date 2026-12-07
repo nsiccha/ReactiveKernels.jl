@@ -30,44 +30,8 @@ work with dotted operators. Matrix inputs need the portable runtime.
 
 ## Slices and comprehensions
 
-From 0.1.544, indexing a vector or matrix with colons and unit ranges
-(`a[:, j]`, `a[i, :]`, `a[2:end, 1:j]`, `a[:]`, `v[i:j]`) gives a fresh array
-holding a copy of the selected elements, as Julia's `getindex` does: a vector
-when one axis is kept, a matrix when two are. Writing it leaves the source
-unchanged. Every index is checked before anything is read: an integer index
-must lie in its axis even when the kept axis is empty, and an empty range may
-lie anywhere, so `v[5:4]` is empty and `v[0:1]` is a `BoundsError` (status 3).
-
-A comprehension `[f(x) for x in xs]`, or the typed `T[f(x) for x in xs]`,
-gives a fresh array of the sequence's shape; two iterators,
-`[f(x, y) for x in xs, y in ys]`, give a matrix whose first axis follows the
-first iterator. The element type is the element expression's, or `T`, also
-for an empty comprehension. Each axis is a runtime loop over a vector, a
-matrix or a unit range. A filtered comprehension, whose length depends on the
-data, nested `for` clauses and more than two iterators raise
-`CppEmissionError`.
-
-A vector literal `[x, y]` gives a fresh vector of its elements, converted to
-their promoted type as Julia converts them. The typed literal `T[x, y]`
-(0.1.570 and later) converts each element to `T`: `Float64[x, n, true]` holds
-three `Float64`s, and an element that `T` cannot hold exactly, such as `2.5`
-in `Int64[…]`, is an `InexactError`, as for a checked conversion. `T[]` is an
-empty `Vector{T}`, while the untyped `[]` has no element type and raises
-`CppEmissionError`, as do the typed concatenations `T[a; b]` and `T[a b]`.
-
-`eltype(x)` and `typeof(x)` read only the static type of `x`, for example in
-`zeros(eltype(v), length(v))`. `zero(a)` of a numerical vector or matrix is a
-fresh array of zeros of its shape. `size(v)` of a vector is `(length(v),)`,
-and `size(v, d)` is its length for `d == 1`, 1 for a later dimension, and an
-error for `d < 1` (status 3, as for a matrix).
-
-`v[idx]` at a vector of integer positions copies `v[idx[k]]` in order, and
-`all(v)` and `any(v)` of a Boolean vector are Julia's (0.1.555 and later).
-`view(v, a:b)` (0.1.552 and later) reads `v[a:b]` in place (portable runtime)
-or as a copy (exception runtime); `view(v, idx)` reads `v[idx]`. Views are
-read-only: writing through one raises `CppEmissionError`. A position outside
-`v` is the bounds error (status 3, or `std::out_of_range`); an empty range
-reads nothing. Matrix views and Boolean masks raise `CppEmissionError`.
+Slices, comprehensions, vector literals, views and static type queries are in
+[C++ arrays](cpp-arrays.md).
 
 ## Input checks
 

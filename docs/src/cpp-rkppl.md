@@ -93,8 +93,9 @@ of levels.
 Scalar priors of one family, such as `a ~ Normal(0, 1)` and `b ~ Normal(0, 2)`,
 share one prior: a plate over the parameters packed in a tuple, `(a, b)`, with
 settings in typed vector literals, `Float64[0.0, 0.0]` and `Float64[1.0, 2.0]`.
-Such a program translates from ReactiveKernels 0.1.570; before that,
-`cpp_source` refused it with a `CppEmissionError` naming the settings.
+Such a program translates from ReactiveKernels 0.1.570 ([C++ arrays](cpp-arrays.md));
+before that, `cpp_source` refused it with a `CppEmissionError` naming the
+settings.
 
 ## The data entry
 

@@ -42,6 +42,10 @@ With both, an `@rkppl` program with scalar priors of one family, such as
 their settings in typed vector literals (`Float64[0.0, 0.0]`) and runs one
 prior plate over the parameters packed in a tuple, `(a, b)`.
 
+A new guide, C++ arrays (`docs/src/cpp-arrays.md`), documents both. Slices,
+comprehensions, views and static type queries move there from C++
+translations, which was at the guides' 1500-word limit.
+
 ## 0.1.569
 
 A top-level lazy branch (`if`/`elseif`/`else`, `c ? a : b`) whose arm calls a
