@@ -16,6 +16,27 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.1.367
+
+A `@plate` cell's local computed from data alone, and read only by the cell's
+observation arguments, is skipped at a missing observation's row, as the
+arguments themselves are:
+
+```julia
+@plate for i in eachindex(y)
+    s = sqrt(x[i])
+    y[i] ~ Normal(b * s, 1.3)
+end
+```
+
+with `y[2] = missing` no longer evaluates `sqrt(x[2])`, so `x[2] = -1.0` no
+longer throws a `DomainError` while binding. Since 0.1.329 such a local has
+had a column of its own, which binding computed at every row. It still has
+that column and is still computed once, at preparation, at the rows where an
+observation reads it. A local that a public value or a latent prior's
+argument also reads is computed at every row, as the authored loop computes
+it there.
+
 ## 0.1.366
 
 A top-level `@scan` seed or step takes a function passed as a value and a
