@@ -16,6 +16,28 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.1.359
+
+Observed `Multinomial` counts take any probability vector. Rows of a count
+matrix, `eachrow(C) .~ Multinomial.(N, Ref(p))`, count columns,
+`eachrow(hcat(c1, c2, c3)) .~ Multinomial.(N, Ref(p))`, and one count vector,
+`c ~ Multinomial(N, p)`, lower with `p` given as data, a definition, a sampled
+simplex or computed in the statement (`Ref(probs(cuts, eta[1]))`), shared
+(`Ref(p)`, or an undotted `Multinomial(N, p)` under `.~`) or per row
+(`eachrow(P)`). They compose ReactiveKernelsDistributionKernels' `multinomial`
+law (0.1.24) in the observation plate, multinomial coefficient included, with
+ordinary native reverse derivatives. Before, only count columns over a
+declared Dirichlet simplex lowered, and the rows of a count matrix were
+refused as "slice declaration `eachrow(C)` takes one two-axis array". Count
+columns over a declared Dirichlet simplex keep the structural shared-simplex
+response. Probabilities that are not nonnegative or do not sum to one raise
+`DomainError`, as `Categorical`'s do; a count row that does not sum to its
+trials, or a positive count at probability zero, has likelihood `-Inf`.
+Rows or columns of data observed with a law that is not one vector's (such as
+`eachrow(C) .~ Normal.(a, 1)`) are now refused as observations naming that
+law, not as slice declarations. Requires ReactiveKernelsDistributionKernels
+0.1.24.
+
 ## 0.1.358
 
 A design that omits a response whose law argument is a matrix product of

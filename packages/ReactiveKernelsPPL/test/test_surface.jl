@@ -4858,15 +4858,31 @@ end
     ll = sum(logpdf(Multinomial(3, p), [a, b, c])
         for (a, b, c) in zip(cols[:c1], cols[:c2], cols[:c3]))
     @test _query(built.spec, bound, :likelihood, u) ≈ ll
-    # An undeclared simplex fails at plan validation (not silently).
+    # An undeclared simplex fails naming it (not silently). Probabilities
+    # that are not a declared simplex take the general count law (RKPPL
+    # 0.1.359), whose unknown name fails when the kernel is built, as every
+    # caller-owned law's does (`y .~ Categorical(q)`).
     # refused: undeclared simplex s (P6, 05oe96l)
-    @test_throws ContractValidationError lower_rkppl(Expr(:block,
-            :(eachrow(hcat(c1, c2, c3)) .~ Multinomial.(N, Ref(s)))), (:c1, :c2, :c3, :N); conditioned = (:c1, :c2, :c3, :N))
-    # Non-symbol probs and missing trials fail at lowering.
+    undeclared = bind_data(lower_rkppl(Expr(:block,
+            :(eachrow(hcat(c1, c2, c3)) .~ Multinomial.(3, Ref(s)))), (:c1, :c2, :c3); conditioned = (:c1, :c2, :c3)), cols)
+    err = try
+        build_kernel(undeclared)
+        nothing
+    catch e
+        e
+    end
+    @test err isa ContractValidationError
+    @test occursin("unknown name s", sprint(showerror, err))
+    # A computed probability vector is the general count law's (RKPPL
+    # 0.1.359); one that does not sum to one raises when evaluated, as
+    # Distributions.Multinomial's constructor and Categorical's do.
     # refused: s .+ 1 does not sum to 1 (invalid probabilities)
-    @test_throws SurfaceLoweringError lower_rkppl(Expr(:block,
+    computed = bind_data(lower_rkppl(Expr(:block,
             :(s ~ Dirichlet(3, 1.0)),
-            :(eachrow(hcat(c1, c2, c3)) .~ Multinomial.(N, Ref(s .+ 1)))), (:c1, :c2, :c3, :N); conditioned = (:c1, :c2, :c3, :N))
+            :(eachrow(hcat(c1, c2, c3)) .~ Multinomial.(3, Ref(s .+ 1)))), (:c1, :c2, :c3); conditioned = (:c1, :c2, :c3)), cols)
+    @test_throws DomainError _query(build_kernel(computed).spec, computed, :likelihood, u)
+    @test_throws DomainError Multinomial(3, p .+ 1)
+    # Missing trials fail at lowering.
     # refused: Multinomial without trials (malformed)
     @test_throws SurfaceLoweringError lower_rkppl(Expr(:block,
             :(s ~ Dirichlet(3, 1.0)),

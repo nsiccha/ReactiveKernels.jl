@@ -788,6 +788,7 @@ include("test_tail_boundaries.jl")
 include("test_lognormal_moments.jl")
 include("test_lognormal_docs_source.jl")
 include("test_dirichlet_multinomial.jl")
+include("test_multinomial.jl")
 include("test_js_source.jl")
 include("test_law_docs.jl")
 
