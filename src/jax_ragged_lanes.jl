@@ -106,6 +106,7 @@ def _rk_ragged_group(cell, operands):
         from jax.extend.core import ClosedJaxpr, Literal, jaxpr_as_fun
     except ImportError:
         return serial()
+    import itertools
 
     # Recognize arithmetic in the cell and in the programs it calls.
     elementwise = {
@@ -124,13 +125,16 @@ def _rk_ragged_group(cell, operands):
         if not check_jvp:
             return True
         # A derivative can check an index or run a loop that its primal does
-        # not. A unary rule has just the active and inactive input cases.
+        # not. Check every active/inactive combination up to a bounded arity.
         thunk = params.get("jvp_jaxpr_fun")
-        if len(eq.invars) - params["num_consts"] != 1 or not hasattr(thunk, "call_wrapped"):
+        n_active = len(eq.invars) - params["num_consts"]
+        if not (1 <= n_active <= 6) or not hasattr(thunk, "call_wrapped"):
             return False
-        for zero in ((False, True) if params["symbolic_zeros"] else (False,)):
+        zero_cases = (itertools.product((False, True), repeat=n_active)
+                      if params["symbolic_zeros"] else ((False,) * n_active,))
+        for zeros in zero_cases:
             try:
-                derivative, _, _ = thunk.call_wrapped(zero)
+                derivative, _, _ = thunk.call_wrapped(*zeros)
             except Exception:
                 # A rule may only support its primal or one activity.
                 return False
