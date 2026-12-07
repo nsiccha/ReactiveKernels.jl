@@ -25,6 +25,10 @@
   the softmax derivative `(1/2, 1/2)`. A negative transition weight throws a
   `DomainError` as before. The log-weights twins and every state posterior
   are unchanged.
+- The compat floor is ReactiveKernels 0.1.569. The probability laws choose
+  between the two passes with a lazy branch, and that release lowers the
+  branch's arms with the enclosing kernel's buffers. With an older
+  ReactiveKernels, every call of these laws allocates.
 
 ## 0.1.24
 

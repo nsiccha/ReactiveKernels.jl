@@ -1844,8 +1844,9 @@ function _nonalloc_value_types(p::Plan, argument_types)
             length(recipe.outputs) == 1 ? valtype(only(recipe.outputs)) : Any))
     end
     for r in p.recipes
-        r.op isa _LSRegion || continue
-        for arm in (r.op.fast, r.op.literal)
+        arms = _region_arms(r.op)
+        arms === nothing && continue
+        for arm in arms
             inputs = [get(types, canon_id(p.graph, v.id), Any) for v in arm.have]
             for (id, T) in _nonalloc_value_types(arm, inputs)
                 types[id] = haskey(types, id) ? typejoin(types[id], T) : T
@@ -1919,14 +1920,14 @@ function _nonalloc_nested_plates(p::Plan, types::AbstractDict)
     g = p.graph
     changed = false
     recipes = map(p.recipes) do r
-        if r.op isa _LSRegion
-            op = r.op
-            fast, literal = _nonalloc_nested_plates(op.fast, types),
-                            _nonalloc_nested_plates(op.literal, types)
-            fast === op.fast && literal === op.literal && return r
+        arms = _region_arms(r.op)
+        if arms !== nothing
+            first, second = _nonalloc_nested_plates(arms[1], types),
+                            _nonalloc_nested_plates(arms[2], types)
+            first === arms[1] && second === arms[2] && return r
             changed = true
             return Recipe(r.id, r.inputs, r.outputs,
-                _LSRegion(fast, literal, op.statistics, op.kernel), r.cost,
+                _region_with_arms(r.op, first, second), r.cost,
                 r.cse_key, r.effectful, r.source)
         end
         r.op isa _AuthoredPlateOp && length(r.outputs) == 1 || return r
@@ -1957,8 +1958,9 @@ function _nonalloc_lanes(p::Plan, types::AbstractDict)
     have_ids = Set(canon_id(g, v.id) for v in p.have)
     recycle = Pair{ValueId,Symbol}[]
     for r in p.recipes
-        if r.op isa _LSRegion
-            for arm in (r.op.fast, r.op.literal), pair in _nonalloc_lanes(arm, types)
+        arms = _region_arms(r.op)
+        if arms !== nothing
+            for arm in arms, pair in _nonalloc_lanes(arm, types)
                 any(p -> first(p) == first(pair), recycle) || push!(recycle, pair)
             end
             continue
@@ -2932,7 +2934,7 @@ slots are appended to the callables and caches, which share one index.
 """
 function _nonallocating_program(p::Plan; have_types = nothing,
                                 cache_apply = nothing, passes = ())
-    lowered = _lowering_plan(p)
+    lowered = _branch_regions(_lowering_plan(p))
     argument_types = have_types === nothing ?
         map(valtype, Tuple(lowered.have)) : have_types
     values = _nonalloc_value_types(lowered, argument_types)

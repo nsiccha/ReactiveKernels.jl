@@ -16,6 +16,33 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.569
+
+A top-level lazy branch (`if`/`elseif`/`else`, `c ? a : b`) whose arm calls a
+kernel holding a scan or a plate is lowered from its arms' own graphs, in
+`prepare` and in `prepare_nonallocating`. The program runs the taken arm's
+recipes inline, inside the branch, instead of calling the arm as one closure
+that applies the child kernel prepared on its own. Only the taken arm runs, as
+before. The arm's scans, plates and dotted calls, and the plates inside its
+plates' cells, take the buffers they would take outside a branch. Before, each
+call allocated the child's scan history and intermediate arrays afresh. An arm
+may pass computed arguments to the child (`child(log.(x))`): they are bound to
+locals of the arm first, as in `t = log.(x); child(t)`. On toy kernels whose
+arms hold a 64-step scan, the non-allocating primal went from 1152 bytes to
+none per call and the gradient from 3120 to 1584 bytes. The gradient of a
+kernel with such a branch keeps that fixed allocation, whatever the input's
+length and whichever arm runs. A hidden Markov law that selects its forward
+pass by the number of states is one such kernel. Values and derivatives are
+unchanged. Plate-cell branches and the JAX, C++ and partial-evaluation
+lowerings keep the branch operation.
+
+A gradient prepared from a non-allocating kernel (`prepare_ad`) reads each arm
+of a conditional in its program from the state before it. One arm computing a
+local from the active input and the other setting it to a constant made the
+local read as free of the inputs, and a later step reading only that local was
+folded to its value at the preparation point: a wrong value and a zero
+derivative, with no error.
+
 ## 0.1.568
 
 A record entry's gradient (`cpp_source(...; runtime = :portable, gradient)`
