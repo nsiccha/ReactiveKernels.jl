@@ -53,12 +53,13 @@ fresh array of zeros of its shape. `size(v)` of a vector is `(length(v),)`,
 and `size(v, d)` is its length for `d == 1`, 1 for a later dimension, and an
 error for `d < 1` (status 3, as for a matrix).
 
-`view(v, a:b)` of a vector reads elements `a` to `b` (ReactiveKernels
-0.1.552 and later): in place in the portable runtime, where `v[a:b]` copies,
-and as a copy in the exception runtime. The slice is read-only in both: a
-write through it raises `CppEmissionError`. A range outside `v` is the bounds
-error (status 3, or `std::out_of_range`); an empty range reads nothing. A view
-by other indices or of a matrix raises `CppEmissionError`.
+`v[idx]` at a vector of integer positions copies `v[idx[k]]` in order, and
+`all(v)` and `any(v)` of a Boolean vector are Julia's (0.1.554 and later).
+`view(v, a:b)` (0.1.552 and later) reads `v[a:b]` in place (portable runtime)
+or as a copy (exception runtime); `view(v, idx)` reads `v[idx]`. Views are
+read-only: writing through one raises `CppEmissionError`. A position outside
+`v` is the bounds error (status 3, or `std::out_of_range`); an empty range
+reads nothing. Matrix views and Boolean masks raise `CppEmissionError`.
 
 ## Input checks
 

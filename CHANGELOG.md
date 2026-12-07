@@ -16,6 +16,24 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.554
+
+`cpp_source` translates a gather of a vector at a vector of integer positions:
+`v[idx]` gives a fresh vector of `v[idx[k]]`, the positions repeated or in any
+order, and `view(v, idx)` and the graph's read-only gather
+(`_readonly_gather`, as ReactiveKernelsPPL reads `b[rows]`) read the same
+entries read-only. A position outside `v` returns status 3, the bounds error,
+where Julia throws a `BoundsError`. Before, each raised `CppEmissionError`
+("vector indexing with Vector{Int64} is not translated", or "call to
+`_readonly_gather` ... has no C++ translation"). An output of the record ABI
+that is a unit range of integers, such as `1:n`, is now published as an output
+vector of its elements, as a one-output entry already returned it; before, the
+entry raised "unsupported aggregate ABI type UnitRange{Int64}". That refusal,
+for any other type, now names the record field it belongs to. `all(v)` and
+`any(v)` of a Boolean vector are translated, as Julia evaluates them, and as
+ReactiveKernelsPPL's Dirichlet prior checks its concentration; before, they
+raised `CppEmissionError`.
+
 ## 0.1.553
 
 `ad_value_and_gradient_kernel(spec, backend; active, want)` returns a
