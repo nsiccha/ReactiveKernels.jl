@@ -16,6 +16,16 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.554
+
+`cpp_source` names the C++ locals of one emission in time linear in their
+number. A fresh name of a base (`rk_argument`, `rk_argument_2`, …) searched
+for the base's least free number from 1, so minting k names of one base took
+about k²/2 lookups: a portable entry that inlines many source calls, and mints
+1.69M `rk_argument` names, ran for hours without emitting. The search now
+starts at the number the base last got. The emitted source is unchanged, byte
+for byte.
+
 ## 0.1.553
 
 `ad_value_and_gradient_kernel(spec, backend; active, want)` returns a

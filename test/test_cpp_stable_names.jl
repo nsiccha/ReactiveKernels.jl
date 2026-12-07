@@ -53,4 +53,49 @@ emit(spec, runtime) = cpp_source(spec; want = :total, name = :checked_total, run
     end
 end
 
+# `_cpp_name!` searched for a base's least free number from 1 on every call,
+# so minting k names of one base took k^2/2 lookups: an emission that minted
+# 1.69M `rk_argument` names ran for hours (snag `cpp-name-quadrat-6ee3ae1a`).
+# The search now starts at the number the base last got, and gives the same
+# names: `taken` only grows, so every number below it is still taken.
+@testset "cpp_source mints a fresh name in constant time, as the scan from 1 named it" begin
+    function scanned!(taken, name)
+        base = "rk_" * replace(ReactiveKernels._stable_generated_name(name), r"[^a-zA-Z0-9_]" => "_")
+        candidate, n = base, 1
+        while candidate in taken
+            n += 1
+            candidate = base * "_" * string(n)
+        end
+        push!(taken, candidate)
+        candidate
+    end
+    ctx, taken = ReactiveKernels._CppContext(), Set{String}()
+    reserve!(names...) = (push!(ctx.taken, names...); push!(taken, names...))
+    # Names taken outside `_cpp_name!` before and between the minted ones, and
+    # bases whose own names are another base's numbered names (`x_2`, `x_3`).
+    reserve!("rk_context", "rk_argument_3", "rk_x_3")
+    sequence = Any[:argument, :x, :argument, :x_2, :x, :argument, :argument_2, gensym(:x), :x,
+                   :argument, :x, :x_3, :x, gensym(:argument), :argument]
+    minted = String[]
+    for (i, name) in enumerate(sequence)
+        i == 8 && reserve!("rk_argument_6", "rk_x_7")
+        push!(minted, ReactiveKernels._cpp_name!(ctx, name))
+        @test minted[end] == scanned!(taken, name)
+    end
+    @test allunique(minted)
+    @test ctx.taken == taken
+    # Positive control: the sequence reaches past reserved and colliding names.
+    @test "rk_argument_7" in minted && "rk_x_8" in minted && "rk_x_3_2" in minted
+
+    # 50,000 names of one base: the scan from 1 took minutes (1.25e9 lookups;
+    # 20,000 names took 54 s on gordito), now about a tenth of a second.
+    ctx = ReactiveKernels._CppContext()
+    ReactiveKernels._cpp_name!(ctx, :argument)
+    elapsed = @elapsed for _ in 2:50_000
+        ReactiveKernels._cpp_name!(ctx, :argument)
+    end
+    @test ReactiveKernels._cpp_name!(ctx, :argument) == "rk_argument_50001"
+    @test elapsed < 10
+end
+
 end
