@@ -54,6 +54,96 @@
 struct _MaterializeStep end
 @inline (::_MaterializeStep)(bc) = Base.Broadcast.materialize(bc)
 
+# Filling a destination from an instantiated broadcast that calls a vector
+# softplus (`_vector_softplus_twins`) and none of whose array operands is
+# extruded: each has the destination's axes, so every cell reads each
+# operand at the destination's own index, and the loop below reads it there
+# directly. A nonallocating program applies the vector softplus to a
+# broadcast materialized by itself on the premise that its loop is vector
+# code (`_vector_safe_broadcast`). Base's loop chooses each operand's index
+# cell by cell (`Base.Broadcast.Extruded`), and over a view, a nonallocating
+# program's parameter, it stays scalar code: the vector softplus over a
+# 1000-element view took 18 ns a cell there and 2.4 ns here, over the vector
+# itself 3.1 ns there (Julia 1.13.1, znver5; todo 1l11ff9). Any other
+# broadcast keeps Base's loop, which unrolls cheap cells further. Each cell
+# makes the calls Base's loop makes, on the same elements, in the same
+# order. Base's loop first copies an operand that may share memory with the
+# destination, so such an operand keeps it, except the destination itself,
+# which each cell reads where it writes.
+_direct_broadcast(dest, bc::Base.Broadcast.Broadcasted) =
+    _direct_softplus(bc) && _direct_operands(dest, axes(dest), bc.args)
+@inline _direct_softplus(x::Base.Broadcast.Broadcasted) =
+    _vector_softplus_source(x.f) !== x.f || _direct_softplus_args(x.args)
+@inline _direct_softplus(x) = false
+@inline _direct_softplus_args(::Tuple{}) = false
+@inline _direct_softplus_args(args::Tuple) =
+    _direct_softplus(first(args)) || _direct_softplus_args(Base.tail(args))
+@inline _direct_operands(dest, ax, ::Tuple{}) = true
+@inline _direct_operands(dest, ax, args::Tuple) =
+    _direct_operand(dest, ax, first(args)) && _direct_operands(dest, ax, Base.tail(args))
+@inline _direct_operand(dest, ax, ::Union{Number,Ref}) = true
+@inline _direct_operand(dest, ax, ::AbstractArray{<:Any,0}) = true
+@inline _direct_operand(dest, ax, x::AbstractArray) =
+    axes(x) == ax && (x === dest || !Base.mightalias(dest, x))
+@inline _direct_operand(dest, ax, x::Base.Broadcast.Broadcasted) =
+    _direct_operands(dest, ax, x.args)
+@inline _direct_operand(dest, ax, x) = false
+
+# A cell's calls with its scalar operands read once, before the loop, as Base
+# reads a `Ref` or a zero-dimensional array whatever the index.
+struct _DirectCall{F,A<:Tuple}
+    f::F
+    args::A
+end
+struct _DirectScalar{T}
+    value::T
+end
+@inline _direct_hoist(x::Base.Broadcast.Broadcasted) = _DirectCall(x.f, map(_direct_hoist, x.args))
+@inline _direct_hoist(x::Union{Ref,AbstractArray{<:Any,0}}) = _DirectScalar(x[])
+@inline _direct_hoist(::Ref{Type{T}}) where {T} = _DirectScalar{Type{T}}(T)
+@inline _direct_hoist(x) = x
+Base.@propagate_inbounds _direct_at(x::_DirectCall, I) = x.f(_direct_args(x.args, I)...)
+Base.@propagate_inbounds _direct_args(::Tuple{}, I) = ()
+Base.@propagate_inbounds _direct_args(args::Tuple, I) =
+    (_direct_at(first(args), I), _direct_args(Base.tail(args), I)...)
+Base.@propagate_inbounds _direct_at(x::AbstractArray, I) = x[I]
+@inline _direct_at(x::_DirectScalar, I) = x.value
+@inline _direct_at(x::Number, I) = x
+
+# `dest .= bc` for an instantiated `bc` with `dest`'s axes that
+# `_direct_broadcast` accepts. Out of line: inlined into a nonallocating
+# program's body, the vector softplus's loop over a 12-element view stayed
+# scalar code (a toy Binomial-logit density took 246 ns there, 138 ns with
+# this barrier, before folding).
+@noinline function _materialize_direct!(dest, bc::Base.Broadcast.Broadcasted)
+    cell = _direct_hoist(bc)
+    _VECTOR_FOLDS[] == 1 ? _direct_fill_folded!(dest, cell, eachindex(bc)) :
+        _direct_fill!(dest, cell, eachindex(bc))
+end
+@inline function _direct_fill!(dest, cell, indices)
+    @inbounds @simd for I in indices
+        dest[I] = _direct_at(cell, I)
+    end
+    dest
+end
+# Over one axis, where this process's compiler folds the loop's last cells
+# into one masked vector step (LLVM's tail folding; `_vector_folds`), not one
+# cell at a time. The vector softplus costs about twice Base's softplus a
+# cell when run alone, so a short loop lost to the scalar one: over a
+# 12-element view, 61 ns folded against 112 ns unfolded and 89 ns for Base's
+# `log1pexp`, and 2.5 us either way over 1000 cells (Julia 1.13.1, znver5).
+# With AVX2 (znver3) the folded loop stays scalar code, at 217 ns against
+# 65 ns unfolded (todo 1l11ff9).
+@eval @inline function _direct_fill_folded!(dest, cell, indices::AbstractUnitRange)
+    @inbounds for i in indices
+        dest[i] = _direct_at(cell, i)
+        $(Expr(:loopinfo, Symbol("julia.simdloop"),
+               (Symbol("llvm.loop.vectorize.predicate.enable"), true)))
+    end
+    dest
+end
+@inline _direct_fill_folded!(dest, cell, indices) = _direct_fill!(dest, cell, indices)
+
 # A function or `Val` operand of a broadcast, held as Base's `broadcastable`
 # holds one (`Ref(^)`, `Ref(Val(2))`), but immutable. Base's `Ref` is a mutable
 # cell, and the step program passes the `Broadcasted` it builds to the step
@@ -1306,6 +1396,8 @@ function _decompose_broadcast(ctx::_FusedDecomposition, f, fref::GlobalRef,
     if twin !== nothing && _vector_safe_broadcast(types)
         f = getglobal(@__MODULE__, twin)
         fref = GlobalRef(@__MODULE__, twin)
+        # Whether its loop folds (`_materialize_direct!`), read before it runs.
+        _vector_folds()
     end
     bc = Expr(:call, GlobalRef(Base.Broadcast, :broadcasted),
               fref, args...)

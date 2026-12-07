@@ -132,6 +132,27 @@ function _vector_doubles()
     _VECTOR_DOUBLES[] = maximum(widths; init = 1)
 end
 
+# Whether this process's compiler runs the materialize step's folded loop
+# (`_direct_fill_folded!`) of the vector softplus over a view as vector code:
+# AVX-512 does (masked vector steps), AVX2 leaves it scalar. Read once per
+# process from that compiled loop, as `_vector_doubles` is, when a program
+# first applies the vector softplus to a broadcast; 0 means not read yet,
+# and a step then runs the unfolded loop (`__init__` resets it), 1 folds,
+# 2 does not.
+const _VECTOR_FOLDS = Ref(0)
+function _vector_folds()
+    folds = _VECTOR_FOLDS[]
+    folds == 0 || return folds == 1
+    view_type = SubArray{Float64,1,Vector{Float64},Tuple{UnitRange{Int}},true}
+    io = IOBuffer()
+    InteractiveUtils.code_llvm(io, _direct_fill_folded!,
+        Tuple{Vector{Float64},_DirectCall{typeof(_vector_log1pexp),Tuple{view_type}},Base.OneTo{Int}};
+        debuginfo = :none)
+    vector = occursin(r"<\d+ x double>", String(take!(io)))
+    _VECTOR_FOLDS[] = vector ? 1 : 2
+    vector
+end
+
 # The vector softplus costs about twice the scalar one a cell, so it pays off
 # only where a vector holds at least four cells: per cell of a summed loop,
 # 1.8 ns against 11.7 ns with eight (Zen 5) and 5.3 ns against 9.6 ns with
@@ -205,17 +226,12 @@ function _vector_safe_cell(ex, callable = Returns(nothing), safe_function = _vec
 end
 
 # Whether a broadcast of a softplus over operands of these types is vector
-# code once materialized: each operand is a number or an array other than a
-# view, or a lazy broadcast of `_vector_safe_function`s over such operands.
-# Base's broadcast loop reads a view's elements one at a time: a Float64
-# softplus over 256 elements of a view of a vector takes 17.6 ns each, against
-# 3.1 ns over the vector itself and 2.4 ns in a loop that indexes the view
-# (Julia 1.13.1). The vector softplus called one number at a time is twice as
-# slow as Base's, so a nonallocating program, whose parameters are views of
-# its coordinate vector, keeps the source's softplus there (todo 1l11ff9).
+# code once materialized: each operand is an array or a number, or a lazy
+# broadcast of `_vector_safe_function`s over such operands. A nonallocating
+# program's step reads its operands at its own index, its parameter views
+# included (`_materialize_direct!`).
 _vector_safe_broadcast(types) = all(_vector_safe_operand, types)
-_vector_safe_operand(T) = T isa Type && (T <: Number ||
-    T <: AbstractArray{<:Number} && !(T <: SubArray) ||
+_vector_safe_operand(T) = T isa Type && (T <: Union{Number,AbstractArray{<:Number}} ||
     T isa DataType && T <: Base.Broadcast.Broadcasted && length(T.parameters) == 4 &&
     _vector_safe_broadcast_function(T.parameters[3]) &&
     T.parameters[4] isa DataType && T.parameters[4] <: Tuple &&

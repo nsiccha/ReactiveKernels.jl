@@ -279,9 +279,6 @@ _ulps(a, b) = a == b ? 0.0 : abs(a - b) / eps(abs(b))
     logged = typeof(Base.Broadcast.broadcasted(log, x0))
     @test operand((Vector{Float64},)) && operand((Vector{Float64}, Float64)) && operand((negated,))
     @test !operand((logged,)) && !operand((Vector{Any},))
-    # Base's broadcast loop reads a view one element at a time.
-    viewed = view(x0, 1:2)
-    @test !operand((typeof(viewed),)) && !operand((typeof(Base.Broadcast.broadcasted(-, viewed)),))
     @test !operand((typeof(Base.Broadcast.broadcasted(+, x0, Base.Broadcast.broadcasted(log, x0))),))
 
     backend = AutoEnzyme(; mode = Enzyme.Reverse)
