@@ -2486,7 +2486,14 @@ Base.@nospecializeinfer function _value_iter(@nospecialize(vs))
     list = _value_list(vs)
     list isa AbstractVector ? list : _astuple(list)
 end
-Base.@nospecializeinfer _value_vector(@nospecialize(vs)) = collect(Value, _value_iter(vs))
+# `collect(Value, …)` of the vector or tuple `_value_iter` returns is a
+# `Vector{Value}`. Inferred for an untyped argument, it could be an `Array{Value}`
+# of any rank, and calls on it reached methods for other arrays: the planner's
+# `any(f, want)` reached LinearAlgebra's `any` of a transposed matrix, so
+# SparseArrays' `_any` for its matrices, loaded with RKPPL, invalidated the
+# image's `_kernel_constructed_endpoint` (todo 0rb1oyw).
+Base.@nospecializeinfer _value_vector(@nospecialize(vs)) =
+    collect(Value, _value_iter(vs))::Vector{Value}
 
 Base.@nospecializeinfer function _bound_list(@nospecialize(bound))
     bound isa Tuple && nfields(bound) > 0 || return bound
