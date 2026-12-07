@@ -265,9 +265,21 @@ _reaches_body(@nospecialize(T)) =
 # An array's (or memory's) elements are not fields.
 @static if isdefined(Core, :GenericMemory)
     _stores_elements(@nospecialize(x)) = x isa Union{Array,Core.GenericMemory}
+    _element_store(@nospecialize(T)) = T <: Union{Array,Core.GenericMemory}
 else
     _stores_elements(@nospecialize(x)) = x isa Array
+    _element_store(@nospecialize(T)) = T <: Array
 end
+# Elements whose type says everything about them, so that none is read: bits
+# values that hold no compiled body, and arrays of such elements, such as a
+# non-allocating kernel's per-cell buffers (one `Vector{Float64}` per cell). A
+# concrete element type is every element's own type, which the array's type
+# check has already read. Reading 2048 such cells one by one made the check of
+# a non-allocating program about 3 ms dearer than that of its ordinary program,
+# which holds none.
+_plain_elements(@nospecialize(T)) =
+    isbitstype(T) ? !_reaches_body(T) :
+    isconcretetype(T) && _element_store(T) && _plain_elements(eltype(T))
 _failure_free_elements(scan::_FailureScan, @nospecialize(x)) =
-    isbitstype(eltype(x)) && !_reaches_body(eltype(x)) ||
+    _plain_elements(eltype(x)) ||
     all(i -> !isassigned(x, i) || _failure_free(scan, x[i]), eachindex(x))
