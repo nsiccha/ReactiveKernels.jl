@@ -622,10 +622,18 @@ using ReactiveKernelsDistributionKernels.DistributionKernelSources: _normal_logc
     end
     inv(standardized_log, z::Float64)::Float64 = exp(location + scale * z)
 
+    # Off the support (x <= 0) the density is the constant -Inf in every
+    # parameter, so its slope there is zero. With log(x) = -Inf the normal law's
+    # standardized value had an infinite slope in the location and scale, which
+    # a mixture weighs by the component's zero weight (0 * Inf = NaN). The
+    # density is computed at a finite placeholder log(x) = 0 there instead and
+    # not selected. The selection, not arithmetic, supplies the -Inf: a
+    # zero-scale normal law is +Inf at its location, so `density - Inf` would be
+    # NaN at location 0.
     logpdf(x::Float64)::Float64 = begin
-        log_x::Float64 = x <= 0 ? -Inf : log(x)
-        jacobian::Float64 = x <= 0 ? 0.0 : log_x
-        normal(location, scale).logpdf(log_x) - jacobian
+        log_x::Float64 = x <= 0 ? 0.0 : log(x)
+        density::Float64 = normal(location, scale).logpdf(log_x) - log_x
+        x <= 0 ? -Inf : density
     end
     cdf(x::Float64)::Float64 = begin
         log_x::Float64 = x <= 0 ? -Inf : log(x)

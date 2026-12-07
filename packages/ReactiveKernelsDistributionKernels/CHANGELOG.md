@@ -1,5 +1,30 @@
 # Changelog
 
+## 0.1.26
+
+- `lognormal(location, scale).logpdf(x)` has a zero derivative in `x`,
+  `location` and `scale` at `x <= 0`, where it is the constant `-Inf`.
+  Ordinary reverse differentiation gave infinite slopes there, although the
+  value was right: `logpdf` passed `log(x) = -Inf` to the normal law, whose
+  standardized value `(log(x) - location) / scale` then has an infinite slope
+  in the location and scale. A mixture weighs a component's slope by that
+  component's weight, which is zero where its density is, so a `MixtureModel`
+  with a `LogNormal` component and an observation at or below zero had a NaN
+  gradient in every parameter (`0 * Inf`). `logpdf` now evaluates the normal
+  law at a finite placeholder `log(x) = 0` off the support and then selects
+  `-Inf` at `x <= 0`, so nothing infinite reaches the derivative. Values are
+  unchanged, including at zero scale.
+
+  A `LogNormal` likelihood plate is slower: the selection reads each cell, so
+  the plate is no longer taken out of its sum as `n * a + c * sum(t)`
+  (`summed_plate_factors.jl`). Timed in one process with the previous law,
+  rotating through both for nine rounds on a loaded host, density and gradient
+  took 4-5% and 13-14% longer at n = 100 and 25-32% and 31-43% longer at
+  n = 1000 (one run on this release's base, one on an earlier one). Taking the
+  `-Inf` from arithmetic instead keeps that factoring but is wrong at zero
+  scale: a zero-scale normal law is `+Inf` at its location, so `density - Inf`
+  is NaN at location 0.
+
 ## 0.1.25
 
 - The hidden Markov probability laws (`hmm_logdensity`,
