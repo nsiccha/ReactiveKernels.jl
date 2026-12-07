@@ -16,6 +16,35 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.1.363
+
+`SamplerQuery` is an immutable struct, and a query whose program cannot fail
+numerically calls its kernel and gradient without an exception handler. On
+small models the two cost the public calls about 3 to 15 ns over calling the
+prepared kernel and gradient directly.
+
+- **Breaking:** `SamplerQuery` is no longer mutable: `ismutable(q)` is
+  `false`, and `===` compares contents. Its kernel, gradient and layout travel
+  with it, so a caller holding it in a local variable or an immutable field
+  passes them to each call as they are; a mutable holder made every call
+  gather the kernel's heap pointers again. `q.discrete = values` still sets the
+  integer state, which lives in a mutable cell the query shares with its
+  copies; `deepcopy` still gives an independent query. A caller that keeps a
+  query in a field of its own mutable struct now pays that gathering for the
+  whole query: keep it in an immutable holder. The query's internal `value`
+  field is gone.
+- `prepare_sampler` (and the Gibbs continuous target) decides whether the
+  program can throw a `ReactiveKernels.NumericalFailure`. It cannot when every
+  function, type and module the prepared program calls or holds (its compiled
+  body, operations and constants, and the closures the build defines for the
+  model) belongs to Base, the standard libraries, ReactiveKernels,
+  ReactiveKernelsPPL, ReactiveKernelsDistributionKernels, their extensions or
+  the packages they use, and it calls no ODE solve. A helper function or law
+  of the caller's (`LogDensity.(f, …)`), or a value of the caller's type, keeps
+  the handler and the `-Inf` / `NaN` answer. So does a query built from its
+  parts with `SamplerQuery(kernel, ad, layout)`. The check reads the program
+  once per preparation (milliseconds on small models).
+
 ## 0.1.362
 
 A `SamplerQuery`'s `q(u)` and `sampler_value_and_gradient!(q, g, u)` call the

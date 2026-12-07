@@ -1,0 +1,252 @@
+# Whether a prepared program can throw a `ReactiveKernels.NumericalFailure`.
+#
+# A `SamplerQuery` answers `-Inf` (gradient `NaN`) where its program throws a
+# `NumericalFailure`, and to catch one Julia enters an exception handler on
+# every call: 2-8 ns on small models, as much as some whole densities.
+# Julia's own exception inference cannot rule the failure out, since it answers
+# `Any` for every prepared density and gradient. So `prepare_sampler` decides
+# from what the prepared program can call, and a query whose program cannot
+# fail enters no handler (`_InfallibleSampler`).
+#
+# Only code that can see `ReactiveKernels` can construct a `NumericalFailure`.
+# Within ReactiveKernels, ReactiveKernelsPPL and ReactiveKernelsDistributionKernels,
+# only the ODE solves throw one (`ODESolveFailure`, from RK's ODE extensions,
+# reached through the entries in `_ODE_FUNCTIONS`); `test_sampler_direct_calls`
+# pins that. Any other package that depends on RK, such as the caller's model
+# module (a helper function, a caller-owned law `LogDensity.(f, …)`), may
+# throw one. A package that does not depend on RK, Base included, could only
+# pass one on from a function value the program hands it, and every such value
+# is part of what is checked here. (A method added to a package's function for
+# a package's types, type piracy, is outside this argument.)
+#
+# So a program cannot fail numerically when every module, function and type it
+# references or holds belongs to one of `_numerical_failure_free_roots()` and
+# no function is an ODE entry. The check walks what runs: a prepared kernel's
+# compiled body (the `RuntimeGeneratedFunction`'s expression, whose bare names
+# and `A.b` paths it resolves in the function's module), its operation table
+# and its bound constants, into embedded kernels, closures' captured values and
+# the fields of every other value, and the methods of what the build defined
+# for the model (`_generated_scope`). Anything it does not recognize keeps the
+# handler.
+
+# Root modules whose code throws no `NumericalFailure` of its own: Base and
+# Core, the standard libraries and packages these three packages use, none of
+# which depends on ReactiveKernels, and the three packages themselves and their
+# loaded extensions (the ODE entries and extensions aside). An extension is its
+# own root module; Julia names it `uuid5(package uuid, extension name)`.
+function _numerical_failure_free_roots()
+    roots = Base.IdSet{Module}()
+    for m in (Core, Base, ReactiveKernels, @__MODULE__,
+              parentmodule(DistributionKernelSources),
+              ReactiveKernels.LinearAlgebra, ReactiveKernels.Random,
+              ReactiveKernels.LogExpFunctions, ReactiveKernels.RuntimeGeneratedFunctions,
+              ReactiveKernels.OutputSignatures, ReactiveKernels.Random123,
+              ReactiveKernels.DifferentiationInterface, ReactiveKernels.EnzymeCore,
+              ReactiveKernels.DiffRules, ReactiveKernels.SLEEFPirates,
+              parentmodule(ReactiveKernels.inverse), SpecialFunctions, DataAPI,
+              MutatingFunctions, parentmodule(mean), parentmodule(sparsevec))
+        push!(roots, Base.moduleroot(m))
+    end
+    isdefined(LogExpFunctions, :IrrationalConstants) &&
+        push!(roots, Base.moduleroot(LogExpFunctions.IrrationalConstants))
+    packages = map(p -> Base.PkgId(p).uuid,
+                   (ReactiveKernels, @__MODULE__, parentmodule(DistributionKernelSources)))
+    for m in Base.loaded_modules_array()
+        nameof(m) in _ODE_EXTENSIONS && continue
+        uuid = Base.PkgId(m).uuid
+        uuid === nothing && continue
+        any(p -> Base.uuid5(p, String(nameof(m))) == uuid, packages) && push!(roots, m)
+    end
+    return roots
+end
+# ReactiveKernels' ODE entries and the adapter behind them (`native_ode.jl`):
+# their methods, in RK's ODE extensions, throw `ODESolveFailure`.
+const _ODE_FUNCTIONS = (ReactiveKernels.rk_ode_bdf_tol, ReactiveKernels.rk_ode_rk45_tol,
+    ReactiveKernels._native_ode_tol, ReactiveKernels._native_ode_steps_to_outputs,
+    ReactiveKernels._native_ode_controller)
+const _ODE_NAMES = map(nameof, _ODE_FUNCTIONS)
+const _ODE_TYPES = map(typeof, _ODE_FUNCTIONS)
+# The extensions that define their methods.
+const _ODE_EXTENSIONS = (:ReactiveKernelsSciMLODEExt, :ReactiveKernelsBDFExt,
+                         :ReactiveKernelsLowOrderRKExt)
+
+"""
+    _numerical_failure_possible(kernels...) -> Bool
+
+Whether calling any of the prepared `kernels` (or differentiating it) may
+throw a `ReactiveKernels.NumericalFailure`: `false` only when the check above
+finds nothing that could. `_numerical_failure_witness` names the first thing
+it found.
+"""
+# The check only spares a handler: if reading a program fails, the query keeps
+# it, as before the check existed, and the failure is reported once.
+function _numerical_failure_possible(kernels...)
+    witness = try
+        _numerical_failure_witness(kernels...)
+    catch err
+        @warn "ReactiveKernelsPPL could not read a prepared program to rule out a \
+               `ReactiveKernels.NumericalFailure`; its query keeps the exception handler" exception = (err, catch_backtrace()) maxlog = 1
+        return true
+    end
+    return witness !== nothing
+end
+
+# In the latest world: a build defines the closures and globals its program
+# reads just before it is prepared, often within the caller's own function.
+_numerical_failure_witness(kernels...) = Base.invokelatest(_latest_failure_witness, kernels...)
+
+function _latest_failure_witness(kernels...)
+    scan = _FailureScan(_numerical_failure_free_roots(), Base.IdSet{Any}(), Ref{Any}(nothing))
+    all(k -> _failure_free(scan, k), kernels) && return nothing
+    return something(scan.witness[])
+end
+
+struct _FailureScan
+    roots::Base.IdSet{Module}
+    seen::Base.IdSet{Any}
+    witness::Base.RefValue{Any}
+end
+
+# Record what keeps the handler: the first module, type or function found.
+_rejects(scan::_FailureScan, @nospecialize(x)) =
+    (scan.witness[] === nothing && (scan.witness[] = Some{Any}(x)); false)
+
+_failure_free_module(scan::_FailureScan, m::Module) = Base.moduleroot(m) in scan.roots
+
+function _failure_free_type(scan::_FailureScan, @nospecialize(T))
+    T === Union{} && return true
+    T isa TypeVar && return _failure_free_type(scan, T.lb) && _failure_free_type(scan, T.ub)
+    T isa UnionAll && return _failure_free_type(scan, T.var) && _failure_free_type(scan, T.body)
+    T isa Union && return _failure_free_type(scan, T.a) && _failure_free_type(scan, T.b)
+    T isa DataType || return _rejects(scan, T)
+    _failure_free_module(scan, T.name.module) || return _rejects(scan, T)
+    # An ODE entry, also where it travels as a type (a singleton in a tuple).
+    any(F -> T === F, _ODE_TYPES) && return _rejects(scan, T)
+    _generated_scope(T.name.module) && !_failure_free_methods(scan, T) && return false
+    # Parameters: types, and the values a type can carry (symbols, numbers,
+    # tuples of them, a function's singleton instance).
+    return all(p -> p isa Type || p isa TypeVar ? _failure_free_type(scan, p) :
+                    _failure_free(scan, p), T.parameters)
+end
+
+# Values whose own type says everything about them.
+_failure_free(scan::_FailureScan, ::Union{Nothing,Missing,Char,String,LineNumberNode}) = true
+_failure_free(scan::_FailureScan, x::Number) =
+    isbits(x) ? _failure_free_type(scan, typeof(x)) : _rejects(scan, x)
+_failure_free(scan::_FailureScan, x::Symbol) = !(x in _ODE_NAMES) || _rejects(scan, x)
+_failure_free(scan::_FailureScan, x::Module) = _failure_free_module(scan, x) || _rejects(scan, x)
+_failure_free(scan::_FailureScan, x::Type) = _failure_free_type(scan, x)
+_failure_free(scan::_FailureScan, x::TypeVar) = _failure_free_type(scan, x)
+_failure_free(scan::_FailureScan, x::QuoteNode) = _failure_free(scan, x.value)
+_failure_free(scan::_FailureScan, x::Expr) = all(a -> _failure_free(scan, a), x.args)
+
+# A global the compiled body reads, in any module: what runs is the function or
+# other value bound there, checked as such. RKPPL resolves names the model
+# writes in the model's module (`Main.:(:)` for `2:H`), where they are often
+# bindings of Base's functions. A binding that can change, or is not defined
+# yet, may later hold anything.
+function _failure_free(scan::_FailureScan, x::GlobalRef)
+    !(x.name in _ODE_NAMES) && isdefined(x.mod, x.name) && isconst(x.mod, x.name) ||
+        return _rejects(scan, x)
+    return _failure_free(scan, getglobal(x.mod, x.name))
+end
+
+# A prepared kernel runs its compiled body over its constants and operation
+# table (and a non-allocating one over its buffers); its plan and lowering are
+# provenance.
+_failure_free(scan::_FailureScan, k::ReactiveKernels.PreparedKernel) =
+    _failure_free_value(scan, k, (k.f, k.constants, k.callables))
+_failure_free(scan::_FailureScan, k::ReactiveKernels.NonAllocatingKernel) =
+    _failure_free_value(scan, k, (k.f, k.constants, k.callables, k.caches, k.cache_apply))
+
+# A compiled body keeps its expression in RuntimeGeneratedFunctions' cache, not
+# in a field. Its names resolve in the module its context tag belongs to.
+function _failure_free(scan::_FailureScan, f::ReactiveKernels.RuntimeGeneratedFunctions.RuntimeGeneratedFunction)
+    T = typeof(f)
+    _failure_free_type(scan, T) || return false
+    T in scan.seen && return true
+    push!(scan.seen, T)
+    context = parentmodule(T.parameters[3])
+    return _failure_free_body(scan, context, ReactiveKernels.RuntimeGeneratedFunctions.get_expression(f))
+end
+
+function _failure_free_body(scan::_FailureScan, context::Module, @nospecialize(x))
+    x isa Symbol && return _failure_free(scan, x) &&
+        (!isdefined(context, x) || _failure_free(scan, GlobalRef(context, x)))
+    x isa Expr || return _failure_free(scan, x)
+    # `A.b` with `A` a module reads a global of `A`.
+    if x.head === :. && length(x.args) == 2 && x.args[2] isa QuoteNode &&
+       x.args[2].value isa Symbol
+        m = _body_module(context, x.args[1])
+        m === nothing || return _failure_free(scan, GlobalRef(m, x.args[2].value))
+    end
+    return all(a -> _failure_free_body(scan, context, a), x.args)
+end
+
+# The build evaluates a model's own code (its recipe closures and generator
+# folds) in `PPLGeneratedModels`, not in the package: a function or closure
+# defined there can call whatever the model names, so the code of its methods
+# is read as well. The build defines only such callables there.
+_generated_scope(m::Module) =
+    m === PPLGeneratedModels || (p = parentmodule(m); p !== m && _generated_scope(p))
+
+function _failure_free_methods(scan::_FailureScan, @nospecialize(T::DataType))
+    T in scan.seen && return true
+    push!(scan.seen, T)
+    matches = Base._methods_by_ftype(Tuple{T,Vararg{Any}}, -1, Base.get_world_counter())
+    matches isa Vector || return _rejects(scan, T)
+    return all(match -> _failure_free_method(scan, match.method), matches)
+end
+
+function _failure_free_method(scan::_FailureScan, m::Method)
+    m in scan.seen && return true
+    push!(scan.seen, m)
+    # Code a generator writes per call, or that has no source, is not read.
+    Base.hasgenerator(m) && return _rejects(scan, m)
+    isdefined(m, :source) && m.source !== nothing || return _rejects(scan, m)
+    return all(s -> _failure_free_body(scan, m.module, s), Base.uncompressed_ast(m).code)
+end
+
+# The module a body expression names, if it names one through constant bindings.
+function _body_module(context::Module, @nospecialize(x))
+    x isa Module && return x
+    ref = x isa Symbol ? GlobalRef(context, x) : x isa GlobalRef ? x :
+        x isa Expr && x.head === :. && length(x.args) == 2 && x.args[2] isa QuoteNode &&
+        x.args[2].value isa Symbol ?
+            (m = _body_module(context, x.args[1]); m === nothing ? nothing : GlobalRef(m, x.args[2].value)) :
+        nothing
+    ref === nothing && return nothing
+    isdefined(ref.mod, ref.name) && isconst(ref.mod, ref.name) || return nothing
+    value = getglobal(ref.mod, ref.name)
+    return value isa Module ? value : nothing
+end
+
+_failure_free(scan::_FailureScan, @nospecialize(x)) =
+    _failure_free_value(scan, x, ntuple(i -> isdefined(x, i) ? getfield(x, i) : nothing,
+                                        nfields(x)))
+
+function _failure_free_value(scan::_FailureScan, @nospecialize(x), @nospecialize(parts::Tuple))
+    _failure_free_type(scan, typeof(x)) || return false
+    isbits(x) && !_reaches_body(typeof(x)) && return true
+    x in scan.seen && return true
+    push!(scan.seen, x)
+    _stores_elements(x) && return _failure_free_elements(scan, x)
+    return all(p -> _failure_free(scan, p), parts)
+end
+
+# A bits value's type says everything about it, except a compiled body it
+# holds: a `RuntimeGeneratedFunction` is bits, and its type carries only the
+# body's id.
+_reaches_body(@nospecialize(T)) =
+    T <: ReactiveKernels.RuntimeGeneratedFunctions.RuntimeGeneratedFunction ||
+    T isa DataType && !isprimitivetype(T) && any(_reaches_body, fieldtypes(T))
+
+# An array's (or memory's) elements are not fields.
+@static if isdefined(Core, :GenericMemory)
+    _stores_elements(@nospecialize(x)) = x isa Union{Array,Core.GenericMemory}
+else
+    _stores_elements(@nospecialize(x)) = x isa Array
+end
+_failure_free_elements(scan::_FailureScan, @nospecialize(x)) =
+    isbitstype(eltype(x)) && !_reaches_body(eltype(x)) ||
+    all(i -> !isassigned(x, i) || _failure_free(scan, x[i]), eachindex(x))
