@@ -10232,7 +10232,9 @@ _externalize_bound_array_body(f, positions, values) = nothing
 function _externalize_bound_array_body(
         f::Union{RuntimeGeneratedFunctions.RuntimeGeneratedFunction,
                  _PrecompileWarmFunction}, positions, values)
-    ast = deepcopy(_program_expression(f))
+    # A program may hold a module as a value (an update's `^` reads
+    # `Core.getglobal(<module>, :^)`), which `deepcopy` refuses.
+    ast = _deepcopy_code(_program_expression(f), IdDict())
     operands = Symbol[]
     loads = Dict{Int,Any}()
     for (index, value) in zip(positions, values)

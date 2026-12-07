@@ -1056,12 +1056,23 @@ end
 # copy or to the update's scalar locals (`assignable`, their translated
 # names). Preserve the loop's lexical binding, iteration order and bounds
 # checks. An integer power keeps the `literal_pow` Julia lowers `x^2` to.
+# A name that is none of these may read a `const` number (`pi`, `NaN`). A
+# call outside `_TRACED_UPDATE_CALLS` (a special function, a distribution's
+# CDF) is translated too and pushed to `calls`: the update keeps it only if
+# each of its arguments is a bits value (`_update_calls_typed`), which the
+# call can neither keep nor write.
 function _traced_update_expr(ex, mod, bindings, target,
-                             assignable::Set{Symbol} = Set{Symbol}())
-    ex isa Symbol && return get(bindings, ex, nothing)
+                             assignable::Set{Symbol} = Set{Symbol}(),
+                             calls::Vector{Any} = Any[])
+    if ex isa Symbol
+        haskey(bindings, ex) && return bindings[ex]
+        value = _nonalloc_resolve_const(mod, ex)
+        return value !== nothing && something(value) isa Number &&
+            isbits(something(value)) ? GlobalRef(mod, ex) : nothing
+    end
     ex isa Union{Number,LineNumberNode} && return ex
     ex isa Expr || return nothing
-    lower(arg) = _traced_update_expr(arg, mod, bindings, target, assignable)
+    lower(arg) = _traced_update_expr(arg, mod, bindings, target, assignable, calls)
     local_name(name) = name isa Symbol &&
         get(bindings, name, nothing) in assignable
     if Meta.isexpr(ex, :for, 2)
@@ -1073,18 +1084,22 @@ function _traced_update_expr(ex, mod, bindings, target,
         range === nothing && return nothing
         index = gensym(name)
         locals = merge(bindings, Dict(name => index))
-        store = _traced_update_expr(body, mod, locals, target, assignable)
+        store = _traced_update_expr(body, mod, locals, target, assignable, calls)
         store === nothing && return nothing
         return Expr(:for, Expr(:(=), index, range), store)
     elseif ex.head === :call
         resolved = _update_callee(mod, first(ex.args), bindings)
         resolved === nothing && return nothing
         f, ref = resolved
-        # logcosh is scalar math too: retaining its stable library call must
-        # not prevent a traced update from reusing its owned destination.
-        f in _TRACED_UPDATE_CALLS || f === LogExpFunctions.logcosh || return nothing
         args = map(lower, ex.args[2:end])
         any(isnothing, args) && return nothing
+        # logcosh is scalar math too: retaining its stable library call must
+        # not prevent a traced update from reusing its owned destination.
+        if !(f in _TRACED_UPDATE_CALLS || f === LogExpFunctions.logcosh)
+            call = Expr(:call, ref, args...)
+            push!(calls, call)
+            return call
+        end
         if _kernel_literal_power(first(ex.args), ex.args[2:end])
             return Expr(:call, GlobalRef(Base, :literal_pow), ref, args[1],
                         Expr(:call, GlobalRef(Base, :Val), ex.args[3]))
@@ -1111,6 +1126,122 @@ function _traced_update_expr(ex, mod, bindings, target,
     any(isnothing, args) ? nothing : Expr(ex.head, args...)
 end
 
+# The static type of a translated update expression, by `_static_type` over
+# its parts: a name by `env` (the update's operands, its array, its locals),
+# a constant by its value. `Union{}` for a value not yet typed, `Any` when
+# unknown.
+function _update_expr_type(ex, env)
+    ex isa Symbol && return get(env, ex, Any)
+    ex isa GlobalRef &&
+        return isdefined(ex.mod, ex.name) ? Core.Typeof(getglobal(ex.mod, ex.name)) : Any
+    ex isa QuoteNode && return Core.Typeof(ex.value)
+    ex isa Expr || return Core.Typeof(ex)
+    if ex.head === :call
+        callee = first(ex.args)
+        callee == GlobalRef(Base, :Val) && length(ex.args) == 2 &&
+            ex.args[2] isa Integer && return Val{ex.args[2]}
+        f = if callee isa GlobalRef
+            isdefined(callee.mod, callee.name) ? getglobal(callee.mod, callee.name) : nothing
+        elseif Meta.isexpr(callee, :call, 3) && callee.args[1] == GlobalRef(Core, :getglobal)
+            getglobal(callee.args[2], callee.args[3].value)
+        end
+        f === nothing && return Any
+        return _update_call_type(f, Any[_update_expr_type(a, env) for a in ex.args[2:end]])
+    elseif ex.head === :ref
+        return _update_call_type(getindex, Any[_update_expr_type(a, env) for a in ex.args])
+    elseif ex.head === :if || ex.head === :elseif
+        arms = Any[_update_expr_type(a, env) for a in ex.args[2:end]]
+        length(arms) == 1 && push!(arms, Nothing)
+        return Union{arms...}
+    elseif ex.head === :&& || ex.head === :||
+        return Union{Bool, _update_expr_type(ex.args[2], env)}
+    elseif ex.head === :tuple
+        parts = Any[_update_expr_type(a, env) for a in ex.args]
+        any(==(Union{}), parts) && return Union{}
+        return Tuple{parts...}
+    end
+    Any
+end
+
+function _update_call_type(f, types)
+    any(==(Union{}), types) && return Union{}
+    _static_type(f, types...)
+end
+
+_update_bits_type(T) = T isa Type && T !== Union{} && all(isbitstype, Base.uniontypes(T))
+
+# Whether every call outside `_TRACED_UPDATE_CALLS` that an update makes takes
+# only bits values. The types of the update's locals, loop indices and computed
+# sizes come from one flow-insensitive pass over its translated code: each
+# name takes the union of every value assigned to it, repeated until no type
+# changes. An update whose types do not settle is refused.
+function _update_calls_typed(calls, code, env)
+    isempty(calls) && return true
+    # Every name the code assigns starts untyped, so a read the pass meets
+    # before the name's assignment does not widen it to `Any`.
+    function seed(ex)
+        ex isa Expr || return
+        if Meta.isexpr(ex, :for, 2)
+            env[ex.args[1].args[1]] = Union{}
+        elseif ex.head in (:(=), :(+=), :(-=), :(*=), :(/=))
+            lhs = ex.args[1]
+            for name in (lhs isa Symbol ? (lhs,) : Meta.isexpr(lhs, :tuple) ? lhs.args : ())
+                env[name] = Union{}
+            end
+        end
+        foreach(seed, ex.args)
+    end
+    foreach(seed, code)
+    function widen!(name, T, changed)
+        old = env[name]
+        new = old === Union{} ? T : T === Union{} ? old : Union{old, T}
+        new == old || (env[name] = new; changed[] = true)
+    end
+    function visit(ex, changed)
+        ex isa Expr || return
+        if Meta.isexpr(ex, :for, 2)
+            index, range = ex.args[1].args
+            R = _update_expr_type(range, env)
+            widen!(index, R === Union{} ? Union{} :
+                   R isa Type && R !== Any ? eltype(R) : Any, changed)
+            visit(ex.args[2], changed)
+        elseif ex.head === :(=) && ex.args[1] isa Symbol
+            widen!(ex.args[1], _update_expr_type(ex.args[2], env), changed)
+        elseif ex.head === :(=) && Meta.isexpr(ex.args[1], :tuple)
+            lhs, rhs = ex.args
+            if Meta.isexpr(rhs, :tuple, length(lhs.args))
+                for (name, value) in zip(lhs.args, rhs.args)
+                    widen!(name, _update_expr_type(value, env), changed)
+                end
+            else
+                R = _update_expr_type(rhs, env)
+                for (k, name) in enumerate(lhs.args)
+                    widen!(name, R === Union{} ? Union{} :
+                        R isa DataType && R <: Tuple && isconcretetype(R) &&
+                        k <= fieldcount(R) ? fieldtype(R, k) : Any, changed)
+                end
+            end
+        elseif ex.head in (:(+=), :(-=), :(*=), :(/=)) && ex.args[1] isa Symbol
+            op = ex.head === :(+=) ? (+) : ex.head === :(-=) ? (-) :
+                 ex.head === :(*=) ? (*) : (/)
+            name = ex.args[1]
+            widen!(name, _update_call_type(op, Any[get(env, name, Union{}),
+                                                   _update_expr_type(ex.args[2], env)]),
+                   changed)
+        else
+            foreach(a -> visit(a, changed), ex.args)
+        end
+    end
+    settled = false
+    for _ in 1:32
+        changed = Ref(false)
+        foreach(ex -> visit(ex, changed), code)
+        changed[] || (settled = true; break)
+    end
+    settled && all(call -> all(a -> _update_bits_type(_update_expr_type(a, env)),
+                               call.args[2:end]), calls)
+end
+
 # The step that gives an update its private array, from the statement that
 # creates it: `copy(A)` of a dense argument (`_CopyForUpdate`), or a `Float64`
 # `zeros`/`ones` (`_FillForUpdate`), written with or without the element type.
@@ -1122,7 +1253,7 @@ end
 # stores may read; the size statements compute the dimensions that are
 # expressions, and run before the step.
 function _update_initial_step(ctx, f, types, names, resolved, call_args, bindings,
-                              target)
+                              target, calls)
     init = first(resolved)
     if init === copy && length(call_args) == 1
         array = only(call_args)
@@ -1156,7 +1287,8 @@ function _update_initial_step(ctx, f, types, names, resolved, call_args, binding
         else
             # Read-only: a dimension assigns nothing, and reads no array the
             # update has not made yet.
-            value = _traced_update_expr(d, ctx.mod, bindings, target)
+            value = _traced_update_expr(d, ctx.mod, bindings, target,
+                                        Set{Symbol}(), calls)
             value === nothing && return nothing
             size = gensym(:fill_dimension)
             push!(sizes, Expr(:(=), size, value))
@@ -1202,11 +1334,13 @@ function _decompose_copy_update!(ctx, statements, result, f, types, names, shado
     # A local can shadow a global function too.
     resolved = _update_callee(ctx.mod, first(call.args), bindings)
     resolved === nothing && return nothing
+    calls = Any[]
     preamble = isempty(before) ? nothing :
-        _traced_update_expr(Expr(:block, before...), ctx.mod, bindings, result, assignable)
+        _traced_update_expr(Expr(:block, before...), ctx.mod, bindings, result,
+                            assignable, calls)
     isempty(before) || preamble !== nothing || return nothing
     initial = _update_initial_step(ctx, f, types, names, resolved,
-                                   call.args[2:end], bindings, result)
+                                   call.args[2:end], bindings, result, calls)
     initial === nothing && return nothing
     op, T, operands, argtypes, sizes = initial
     # All storage the update can read is visible to the runtime alias check.
@@ -1217,8 +1351,15 @@ function _decompose_copy_update!(ctx, statements, result, f, types, names, shado
     dest = gensym(:updated)
     bindings[result] = dest
     stores = _traced_update_expr(Expr(:block, updates...), ctx.mod, bindings,
-                                 result, assignable)
+                                 result, assignable, calls)
     stores === nothing && return nothing
+    env = Dict{Symbol,Any}(dest => T)
+    for (name, operand) in ctx.argmap
+        operand isa Symbol && (env[operand] = get(ctx.argtypes, name, Any))
+    end
+    code = Any[sizes..., stores]
+    preamble === nothing || pushfirst!(code, preamble)
+    _update_calls_typed(calls, code, env) || return nothing
     preamble === nothing || push!(ctx.stmts, preamble)
     append!(ctx.stmts, sizes)
     tmp = _emit_step!(ctx, op, T, operands...)

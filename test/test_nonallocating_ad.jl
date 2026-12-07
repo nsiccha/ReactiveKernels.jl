@@ -131,6 +131,9 @@ end
     path
 end
 
+const NAAD_KEPT = Vector{Float64}[]
+naad_keep(v) = (push!(NAAD_KEPT, v); 0.0)
+
 @testset "reverse through @kernel block statements that fill zeros by stores" begin
     convolution = @kernel naad_block_convolution(x::Vector{Float64},
             w::Vector{Float64}, n::Int) = begin
@@ -169,7 +172,23 @@ end
         levels = naad_centred_levels(x, w, n)
         score = sum(abs2, levels) + levels[1]
     end
-    for spec in (convolution, centred, helper)
+    weights = @kernel naad_block_weights(x::Vector{Float64},
+            w::Vector{Float64}, n::Int) = begin
+        spectrum = begin
+            # Constants (`pi`, `NaN`), a call outside the update's own
+            # arithmetic (`sin`) on scalars, and a power that is not a
+            # literal integer.
+            out = zeros(n)
+            rho = w[1] + w[2]
+            for j in 1:n
+                scaled = sin(j * pi * rho / n) * x[j]
+                out[j] = n > 0 ? rho * scaled + abs(scaled)^1.5 : NaN
+            end
+            out
+        end
+        score = sum(abs2, spectrum)
+    end
+    for spec in (convolution, centred, helper, weights)
         x, w = 2.0 .+ sin.(1:6), [0.2, 0.3, 0.5]
         plain = prepare(spec; have = (:x, :w, :n), want = :score)
         buffered = prepare_nonallocating(plain, x, w, 6)
@@ -194,6 +213,26 @@ end
         @test warm_value(buffered, x) == 0
         @test warm_bytes(actual, grad, x) == 0
     end
+    # With `w` bound data, as a sampler binds it, the gradient's program loads
+    # the bound array directly; the program it copies to do so holds the
+    # module `^` is read from.
+    let x = 2.0 .+ sin.(1:6), w = [0.2, 0.3, 0.5]
+        plain = prepare(weights; want = :score, bound = (; w))
+        buffered = prepare_nonallocating(plain, x, 6)
+        @test count(op -> op isa ReactiveKernels._FillForUpdate, buffered.callables) == 1
+        expected = prepare_ad(plain, NA_AD_BACKEND, x, 6; active = :x)
+        actual = prepare_ad(buffered, NA_AD_BACKEND, x, 6; active = :x)
+        grad, reference = similar(x), similar(x)
+        for point in (x, 1.0 .- cos.(1:6))
+            value, _ = ad_value_and_gradient!(actual, grad, point, 6)
+            oracle, _ = ad_value_and_gradient!(expected, reference, point, 6)
+            @test value == oracle
+            @test grad ≈ reference
+        end
+        warm_bound(prep, g, x) = (ad_value_and_gradient!(prep, g, x, 6);
+                                  @allocated ad_value_and_gradient!(prep, g, x, 6))
+        @test warm_bound(actual, grad, x) == 0
+    end
     # Only an integer is a dimension, as for `zeros` itself: a size that is not
     # one fails rather than being converted.
     halves = @kernel naad_block_halves(x::Vector{Float64}, n::Int) = begin
@@ -212,6 +251,26 @@ end
     @test buffered([1.0, 2.0], 2) == plain([1.0, 2.0], 2) == 3.0
     @test_throws MethodError plain([1.0, 2.0], 0)
     @test_throws MethodError buffered([1.0, 2.0], 0)
+    # A call that is passed an array may keep it. Were that array the reused
+    # buffer, the next call would overwrite what the callee kept, so such an
+    # update keeps its fresh array.
+    kept = @kernel naad_block_kept(x::Vector{Float64}, n::Int) = begin
+        filled = begin
+            out = zeros(n)
+            for t in 1:n
+                out[t] = x[t] + naad_keep(out)
+            end
+            out
+        end
+        score = sum(filled)
+    end
+    plain = prepare(kept; have = (:x, :n), want = :score)
+    buffered = prepare_nonallocating(plain, [1.0, 2.0], 2)
+    @test !any(op -> op isa ReactiveKernels._FillForUpdate, buffered.callables)
+    empty!(NAAD_KEPT)
+    @test buffered([1.0, 2.0], 2) == plain([1.0, 2.0], 2) == 3.0
+    @test buffered([5.0, 7.0], 2) == 12.0
+    @test NAAD_KEPT[1] == [1.0, 2.0] && NAAD_KEPT[end] == [5.0, 7.0]
 end
 
 # Plate cells that call one helper filling a fresh `ones` vector and another

@@ -27,10 +27,18 @@ are recorded in the git history only.
   every call. In both places the size may now be a scalar expression
   (`zeros(length(x) + 1)`, `zeros(n > 0 ? n : 0)`), scalar statements may
   come before the array is made (`centre = 0.0; for t in 1:n; centre +=
-  x[t]; end; centre /= n`), and the stores may use `/=`. A size that is not an
-  integer fails as `zeros` does. A block outside this form (an array made
-  inside a loop, a call other than index arithmetic and scalar math, a second
-  array) keeps the allocating call.
+  x[t]; end; centre /= n`), and the stores may use `/=`, a `const` number
+  (`pi`, `NaN`), and any other function called on scalars only
+  (`SpecialFunctions.besselix(j, a)`). A call that is passed an array, or a
+  value whose type the update cannot infer, keeps the allocating call: an
+  array a call can keep must not be a buffer the next call overwrites. A size
+  that is not an integer fails as `zeros` does. A block outside this form (an
+  array made inside a loop, a store into an array other than the result)
+  keeps the allocating call.
+- A non-allocating gradient over bound data no longer fails with `deepcopy of
+  Modules not supported` when its program reads `^` for a power that is not a
+  literal integer (`x^1.5`): the program it copies to load bound arrays
+  directly is copied as other code is, sharing the modules it holds.
 
 ## 0.1.564
 
