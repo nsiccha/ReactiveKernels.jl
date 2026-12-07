@@ -1068,13 +1068,15 @@ const _JAX_SIMPLEX = """
 def _rk_simplex_constrain_logjac(u, lo, hi):
     # Stan's simplex of u[lo:hi] and its log-Jacobian, as RKPPL's
     # simplex_constrain: the softmax of the isometric sum-to-zero map,
-    # taken relative to its first entry.
+    # taken relative to its first entry. The normalizer is RK's
+    # _rk_logsumexp, of plain primitives: JAX's own is a custom_jvp, which
+    # the partitioned (indexed) evaluation has no row rule for.
     v = u[lo - 1:hi]
     K = hi - lo + 2
     j = jnp.arange(1, K).astype(v.dtype)
     w = v / jnp.sqrt(j * (j + 1))
     z = jnp.concatenate([jnp.zeros(1, dtype=v.dtype), -(jnp.cumsum(w) + j * w)])
-    lp = z - jsp.logsumexp(z)
+    lp = z - _rk_logsumexp(z)
     return (jnp.exp(lp), jnp.sum(lp) + 0.5 * jnp.log(jnp.asarray(K, dtype=v.dtype)))
 """
 function ReactiveKernels._jax_function_call(ctx::ReactiveKernels._JaxContext,
@@ -1084,6 +1086,7 @@ function ReactiveKernels._jax_function_call(ctx::ReactiveKernels._JaxContext,
 end
 function ReactiveKernels._jax_function_call(ctx::ReactiveKernels._JaxContext,
         ::typeof(_simplex_constrain_logjac_kernel), args::Vector{ReactiveKernels._PyVal})
+    ReactiveKernels._jax_helper!(ctx, "_rk_logsumexp", ReactiveKernels._JAX_PRELUDE["_rk_logsumexp"])
     name = ReactiveKernels._jax_helper!(ctx, "_rk_simplex_constrain_logjac", _JAX_SIMPLEX)
     ReactiveKernels._PyVal(name * "(" * ReactiveKernels._jax_args(args) * ")",
                            Tuple{Vector{Float64},Float64})
