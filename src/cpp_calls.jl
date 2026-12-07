@@ -91,11 +91,24 @@ function _cpp_dot(ctx, args)
     _cpp_call(ctx, _cpp_linear_dot, Any[x, y, total])
 end
 
+# The portable runtime has the product as `rk_cpp::matrix_vector`: the same
+# sums in the same order, one shape check, then loops over the storage. The
+# recorded loop checks every element access and the error status; on EpiNow2's
+# density at t = 761 its 760 x 760 product took 88% of the time under g++ -O2
+# (snag `emitted-cpp-valu-97b4fb9a`). A range operand, and the exception
+# runtime, keep the recorded loop.
 function _cpp_matrix_vector(ctx, m, x)
     _cpp_real_array(ctx, "a matrix-vector product", m)
     _cpp_real_array(ctx, "a matrix-vector product", x)
-    _cpp_call(ctx, _cpp_linear_matrix_vector,
-              Any[m, x, _cpp_literal(ctx, zero(_cpp_product_eltype(m, x)))])
+    E = _cpp_product_eltype(m, x)
+    if _cpp_is_portable(ctx) && !(x.T <: AbstractRange)
+        push!(ctx.features, :matrix)
+        m, x = _cpp_matrix_operand!(ctx, m), _cpp_matrix_operand!(ctx, x)
+        out = _cpp_name!(ctx, :product)
+        _cpp_line!(ctx, "auto $out = rk_cpp::matrix_vector<$(_cpp_type(E))>(rk_context, $(m.code), $(x.code));")
+        return _CppValue(out, Vector{E}, true)
+    end
+    _cpp_call(ctx, _cpp_linear_matrix_vector, Any[m, x, _cpp_literal(ctx, zero(E))])
 end
 
 function _cpp_vector_matrix(ctx, x, m)

@@ -1961,15 +1961,22 @@ function _cpp_plan_call(ctx, plan, args)
     _CppValue(_cpp_wrap(ctx, child.lines, result.T; owned = result.owned), result.T, result.owned)
 end
 
+# `RK_CPP_ALWAYS_INLINE` marks the portable runtime's small accessors. The
+# immediate closures are inlined into one entry function, and on a large one
+# GCC stops inlining calls when the function's growth limit is reached
+# (`--param large-function-growth`), even for an accessor declared `inline`: at
+# `-O2` every element access was then an out-of-line call.
 _cpp_inline_hint() = raw"""
 #ifndef REACTIVEKERNELS_CPP_INLINE_HINT_HPP
 #define REACTIVEKERNELS_CPP_INLINE_HINT_HPP
 #if defined(__GNUC__) || defined(__clang__)
 #define RK_CPP_INLINE_LAMBDA __attribute__((always_inline))
 #define RK_CPP_NOINLINE __attribute__((noinline))
+#define RK_CPP_ALWAYS_INLINE __attribute__((always_inline)) inline
 #else
 #define RK_CPP_INLINE_LAMBDA
 #define RK_CPP_NOINLINE
+#define RK_CPP_ALWAYS_INLINE inline
 #endif
 #endif
 """

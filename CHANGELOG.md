@@ -16,6 +16,34 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.566
+
+The portable C++ runtime's small accessors (element reads and writes,
+lengths, checked arithmetic and math) are declared `RK_CPP_ALWAYS_INLINE`,
+which is `__attribute__((always_inline)) inline` on GCC and Clang and plain
+`inline` elsewhere. An entry's closures are inlined into one function, and in
+a function that large GCC stops inlining ordinary calls once its growth limit
+(`--param large-function-growth`) is reached: at `-O2` every element access of
+EpiNow2's density was an out-of-line call. A matrix times a vector in the
+portable runtime calls the new `rk_cpp::matrix_vector`, which checks the
+shapes once (status 1, as before) and reads the storage directly, four
+columns per pass over the result and two rows a step. Each entry still adds its
+terms column by column from zero, as LinearAlgebra's generic method does, so
+the values are those of the element-by-element loop it replaces. The
+exception runtime and a range operand keep that loop.
+
+EpiNow2's value entry for London with the week effect (snag
+`emitted-cpp-valu-97b4fb9a`; 132, 280 and 887 coordinates at t = 100, 230
+and 761) took 3.1, 6.2 and 12.5 times as long as Stan's `bs_log_density`
+under g++ -O2, the level an R package build gets, and 1.0 to 2.8 times under
+g++ -O3 and Clang 21 -O2/-O3 (0.1.565; medians of three interleaved runs).
+The 760 x 760 basis product alone was 88% of 0.1.564's g++ -O2 time at t = 761.
+With this release it takes 0.88, 1.04 and 1.06 times Stan's under g++ -O2,
+and 0.89 to 1.08 times at the other three levels; its densities are
+bit-identical to those of 0.1.565's source at all four levels. In that source
+the product's call site is the only body that changes; the others differ only
+in the numbering of their locals.
+
 ## 0.1.565
 
 Code that `cpp_source(...; runtime = :portable)` emits allocates each
