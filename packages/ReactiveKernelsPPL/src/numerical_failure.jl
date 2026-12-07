@@ -123,10 +123,37 @@ function _failure_free_type(scan::_FailureScan, @nospecialize(T))
     # An ODE entry, also where it travels as a type (a singleton in a tuple).
     any(F -> T === F, _ODE_TYPES) && return _rejects(scan, T)
     _generated_scope(T.name.module) && !_failure_free_methods(scan, T) && return false
-    # Parameters: types, and the values a type can carry (symbols, numbers,
-    # tuples of them, a function's singleton instance).
-    return all(p -> p isa Type || p isa TypeVar ? _failure_free_type(scan, p) :
-                    _failure_free(scan, p), T.parameters)
+    T <: _CompiledBody && return _failure_free_compiled_body(scan, T)
+    return all(p -> _failure_free_parameter(scan, p), T.parameters)
+end
+
+# A type parameter: a type, or a value a type can carry (symbols, numbers,
+# tuples of them, a function's singleton instance).
+_failure_free_parameter(scan::_FailureScan, @nospecialize(p)) =
+    p isa Type || p isa TypeVar ? _failure_free_type(scan, p) : _failure_free(scan, p)
+
+const _CompiledBody = ReactiveKernels.RuntimeGeneratedFunctions.RuntimeGeneratedFunction
+
+# A compiled body's type names its expression (by `id`, in the cache of the
+# cache tag's module) and the module its names resolve in (the context tag's,
+# whose `generated_callfunc` method splices the expression in). The two tags
+# mark modules and run nothing; the expression is what runs. RK compiles a body
+# in its own module, except while a package image that prepares models
+# precompiles: then the image's package holds the body, with every global
+# qualified (RK's `_compile`). Such a body keeps the handler only if its
+# expression calls something of the caller's. Read from the type, so a body
+# counts wherever its type travels.
+function _failure_free_compiled_body(scan::_FailureScan, T::DataType)
+    T in scan.seen && return true
+    push!(scan.seen, T)
+    argnames, cache_tag, context_tag, id, B = T.parameters
+    all(p -> _failure_free_parameter(scan, p), (argnames, id, B)) || return false
+    cache_tag isa DataType && context_tag isa DataType && argnames isa Tuple ||
+        return _rejects(scan, T)
+    body = ReactiveKernels.RuntimeGeneratedFunctions._lookup_body(cache_tag, id)
+    body === nothing && return _rejects(scan, T)
+    return _failure_free_body(scan, parentmodule(context_tag),
+        Expr(:->, Expr(:tuple, argnames...), body))
 end
 
 # Values whose own type says everything about them.
@@ -160,15 +187,9 @@ _failure_free(scan::_FailureScan, k::ReactiveKernels.NonAllocatingKernel) =
     _failure_free_value(scan, k, (k.f, k.constants, k.callables, k.caches, k.cache_apply))
 
 # A compiled body keeps its expression in RuntimeGeneratedFunctions' cache, not
-# in a field. Its names resolve in the module its context tag belongs to.
-function _failure_free(scan::_FailureScan, f::ReactiveKernels.RuntimeGeneratedFunctions.RuntimeGeneratedFunction)
-    T = typeof(f)
-    _failure_free_type(scan, T) || return false
-    T in scan.seen && return true
-    push!(scan.seen, T)
-    context = parentmodule(T.parameters[3])
-    return _failure_free_body(scan, context, ReactiveKernels.RuntimeGeneratedFunctions.get_expression(f))
-end
+# in a field: its type check reads it (`_failure_free_compiled_body`).
+_failure_free(scan::_FailureScan, f::_CompiledBody) =
+    _failure_free_type(scan, typeof(f))
 
 function _failure_free_body(scan::_FailureScan, context::Module, @nospecialize(x))
     x isa Symbol && return _failure_free(scan, x) &&
@@ -238,7 +259,7 @@ end
 # holds: a `RuntimeGeneratedFunction` is bits, and its type carries only the
 # body's id.
 _reaches_body(@nospecialize(T)) =
-    T <: ReactiveKernels.RuntimeGeneratedFunctions.RuntimeGeneratedFunction ||
+    T <: _CompiledBody ||
     T isa DataType && !isprimitivetype(T) && any(_reaches_body, fieldtypes(T))
 
 # An array's (or memory's) elements are not fields.

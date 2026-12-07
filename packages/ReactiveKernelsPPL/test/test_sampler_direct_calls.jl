@@ -348,6 +348,22 @@ end
     @test PPL._numerical_failure_possible((calls_helper,))
     @test PPL._numerical_failure_possible(Tuple{typeof(calls_helper)})
     @test !PPL._numerical_failure_possible((plain,))
+    # A body compiled in a caller's module (as RK compiles every prepared body
+    # while a package image that prepares models precompiles) carries that
+    # module in its type's two tags. The tags run nothing: only the body, with
+    # its names resolved in that module, decides.
+    caller = Module(:SamplerDirectCallsCaller)
+    Core.eval(caller, :(_caller_helper(x) = x + 1))
+    RGFs = ReactiveKernels.RuntimeGeneratedFunctions
+    RGFs.init(caller)
+    base_only = RGFs.RuntimeGeneratedFunction(caller, caller,
+        :(x -> 2 * x + $(GlobalRef(Base, :exp))(x)))
+    calls_caller = RGFs.RuntimeGeneratedFunction(caller, caller, :(x -> _caller_helper(x)))
+    @test PPL._numerical_failure_witness(base_only) === nothing
+    @test !PPL._numerical_failure_possible(Tuple{typeof(base_only)})
+    @test PPL._numerical_failure_possible(calls_caller)
+    @test PPL._numerical_failure_possible(Tuple{typeof(calls_caller)})
+    @test occursin("_caller_helper", repr(PPL._numerical_failure_witness(calls_caller)))
     # A query built from its parts keeps the handler.
     @test SamplerQuery(_hidden_value_density, HiddenValueGradient(), (; total = 1)) isa
           PPL._FallibleSampler
