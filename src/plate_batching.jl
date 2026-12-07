@@ -86,16 +86,17 @@ _reads_batch_tile(program::_PlateProgram) = _reads_batch_tile(program.ast)
 # tiles only from `_plate_batch_plan` over the plan its cell rewrites leave
 # (`_lowering_cell_rewrites`) and that plan's `_readonly_value_types`: for an
 # authored plate, and for a partition's cell over its plate. Only a region's
-# arms (`_LSRegion`) are lowered with exemplar types of their own. So `false`,
-# when none of those plates has a batched form and no region is present,
-# proves the lowered program reads no `_PLATE_BATCH_TILE`; `true` is only
-# "may": the lowering decides.
+# arms (`_region_arms`: a statistics region's, and a lazy branch's that
+# `_branch_regions` made) are lowered with exemplar types of their own. So
+# `false`, when none of those plates has a batched form and no region is
+# present, proves the lowered program reads no `_PLATE_BATCH_TILE`; `true` is
+# only "may": the lowering decides.
 function _may_batch_plates(p::Plan, exemplar_types)
     (exemplar_types === nothing || !_plate_batching_enabled()) && return false
     q, _ = _lowering_cell_rewrites(p, exemplar_types; pushdowns = true, outline = true)
     types = nothing
     for r in q.recipes
-        r.op isa _LSRegion && return true
+        _region_arms(r.op) === nothing || return true
         plate, inputs = r.op isa _AuthoredPlateOp ? (r.op, r.inputs) :
             r.op isa _AuthoredPlateCellOp ? (r.op.plate, r.inputs[2:end]) : (nothing, nothing)
         plate isa _AuthoredPlateOp && _plate_batch_candidate(plate) || continue

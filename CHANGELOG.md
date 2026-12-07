@@ -24,8 +24,9 @@ products. ReactiveKernelsPPL's sampler under `nonallocating = :auto` does so.
 Whether a plate would batch is decided before the ordinary program is lowered:
 its plates' batched forms are planned from the plan and the exemplars' types,
 as the lowering plans them. Only where one of those plates has a batched form,
-or a statistics region lowers arms of its own, is the program lowered to
-decide. In neither case is the ordinary program compiled or checked, since
+or a region (a statistics region, or a lazy branch over plate or scan
+children) lowers arms of its own, is the program lowered to decide. In
+neither case is the ordinary program compiled or checked, since
 nothing runs it. Bindings of one bound template share the non-allocating
 program, whether it was prepared this way or from their ordinary kernels
 (`prepare_nonallocating`). The request is an internal keyword, and `prepare`'s

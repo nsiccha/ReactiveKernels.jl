@@ -123,6 +123,24 @@ end
     return out
 end
 
+# A lazy branch whose arm calls a kernel holding a plate that batches: the arm
+# becomes a branch region (`_branch_regions`), lowered from its own plan.
+@kernel summed_plus(W::Matrix{Float64}, x::Vector{Vector{Float64}},
+                    d::Vector{Vector{Float64}}) = begin
+    out = plate(x, d) do v, z
+        p = W * v
+        q = p + z
+        sum(q)
+    end
+    return sum(out)
+end
+
+@kernel branched_plus(W::Matrix{Float64}, x::Vector{Vector{Float64}},
+                      d::Vector{Vector{Float64}}, k::Int) = begin
+    total = k > 0 ? summed_plus(W, x, d) : 0.0
+    return total
+end
+
 end
 
 const PBP = PlateBroadcastParityKernels
@@ -268,6 +286,28 @@ end
     @test_throws DimensionMismatch [sum(W * v + z) for (v, z) in zip(x, shifted)]
     @test_throws DimensionMismatch baseline(W, x, shifted)
     @test_throws DimensionMismatch k(W, x, shifted)
+end
+
+# A branch region's arms are lowered with exemplar types of their own, so the
+# pre-pass cannot plan their plates' batched forms from the enclosing plan; it
+# leaves the decision to the lowering, and a selecting preparation keeps the
+# ordinary program wherever an arm runs its plate as matrix products.
+@testset "a lazy branch's arm may batch its plate: the pre-pass leaves it to the lowering" begin
+    W = [0.3 -0.2 0.5; 0.1 0.4 -0.3]
+    x, d = _pbp_cells(20), _pbp_offsets(20, 2)
+    args = (W, x, d, 1)
+    k = prepare(PBP.branched_plus; exemplars = args)
+    @test ReactiveKernels._runs_batched_plates(k)
+    lowered = ReactiveKernels._branch_regions(
+        ReactiveKernels._lowering_plan(ReactiveKernels.plan(PBP.branched_plus)))
+    @test any(r -> r.op isa ReactiveKernels._BranchRegion, lowered.recipes)
+    @test ReactiveKernels._may_batch_plates(lowered, map(typeof, args))
+    selected = prepare(ReactiveKernels.plan(PBP.branched_plus); exemplars = args,
+        _nonallocating = ReactiveKernels._NonallocatingSelection(Returns(true)))
+    @test selected isa ReactiveKernels.PreparedKernel
+    @test ReactiveKernels._runs_batched_plates(selected)
+    @test selected(args...) ≈ sum(sum(W * v + z) for (v, z) in zip(x, d))
+    @test selected(W, x, d, 0) == 0.0
 end
 
 end # plate broadcast parity
