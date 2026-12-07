@@ -352,8 +352,9 @@ end
     # while a package image that prepares models precompiles) carries that
     # module in its type's two tags. The tags run nothing: only the body, with
     # its names resolved in that module, decides.
-    caller = Module(:SamplerDirectCallsCaller)
-    Core.eval(caller, :(_caller_helper(x) = x + 1))
+    caller = Core.eval(@__MODULE__, :(module SamplerDirectCallsCaller
+        _caller_helper(x) = x + 1
+    end))
     RGFs = ReactiveKernels.RuntimeGeneratedFunctions
     RGFs.init(caller)
     base_only = RGFs.RuntimeGeneratedFunction(caller, caller,
