@@ -6053,7 +6053,7 @@ function _desugar_selected_plate(cells, ivar, rkind, line, data, plate_defs; mod
                 isdisjoint(last(_cell_value_reads(ex, locals, ivar)), indexedlocals) ||
                     (key = nothing)
                 if key === nothing
-                    _cell_value!(out, values, nm, locals, ex)
+                    _cell_value!(out, values, nm, locals, ex; observation = !latent)
                 else
                     _keyed_cell_value!(out, values, nm, locals, ex, ivar,
                         indices, key, plate_defs)
@@ -6561,11 +6561,13 @@ _cell_statement!(values::_CellValues, st::Pair) = push!(values.statements, st)
 # Record a per-index value at its place in `out`. `locals` are the
 # statements its own plate would run; `holds` marks a value the cell also
 # binds as the local `name` (its next statement); `output` an indexed output
-# that later cells read as `name[i]`.
+# that later cells read as `name[i]`; `observation` an argument of an
+# observed statement, which binding guards with the observation's presence
+# (`_guard_missing_observation_argument`).
 function _cell_value!(out, values::_CellValues, name::Symbol, locals, rhs;
-        holds::Bool = false, output::Bool = false)
+        holds::Bool = false, output::Bool = false, observation::Bool = false)
     push!(values.entries, (; name, locals = copy(locals), rhs, holds, output,
-        position = length(values.statements)))
+        observation, position = length(values.statements)))
     push!(out, Expr(:_rkppl_cell_value, length(values.entries)))
     return name
 end
@@ -6596,21 +6598,36 @@ function _emit_cell_values!(out, values::_CellValues, plate_defs)
     # missing row would compute it. A local several columns read keeps its
     # column, computed once per row; a data-only local keeps its column, which
     # binding computes once.
+    #
+    # A data-only local that only observation arguments read, directly or
+    # through other such locals, belongs to those observations: an
+    # observation's missing cell skips it too, as it skips the argument. Its
+    # column carries the selected-argument marker, so binding computes it
+    # under their presence (`_guard_missing_observation_argument`).
     readers = zeros(Int, length(statements))
-    count_reads!(locals, rhs) =
-        foreach(k -> readers[k] += 1, _needed_cell_local_indices(aliases(locals), readcolumn(rhs)))
+    observed = trues(length(statements))
+    count_reads!(locals, rhs, observation) =
+        foreach(_needed_cell_local_indices(aliases(locals), readcolumn(rhs))) do k
+            readers[k] += 1
+            observed[k] &= observation
+        end
     for st in out
         Meta.isexpr(st, :_rkppl_cell_value, 1) || continue
         e = entries[st.args[1]]
-        count_reads!(e.locals, e.rhs)
+        count_reads!(e.locals, e.rhs, e.observation)
     end
     for k in reverse(eachindex(statements))
         haskey(holding, k) && continue
-        readers[k] > 0 && count_reads!(statements[1:k-1], last(statements[k]))
+        readers[k] > 0 && count_reads!(statements[1:k-1], last(statements[k]), observed[k])
     end
-    inline = [!haskey(holding, k) && readers[k] == 1 &&
-        !issubset(first(_cell_value_reads(last(statements[k]), statements[1:k-1], ivar)), data)
+    dataonly = [issubset(first(_cell_value_reads(last(statements[k]), statements[1:k-1], ivar)), data)
         for k in eachindex(statements)]
+    inline = [!haskey(holding, k) && readers[k] == 1 && !dataonly[k]
+        for k in eachindex(statements)]
+    for k in eachindex(statements)
+        !haskey(holding, k) && readers[k] > 0 && observed[k] && dataonly[k] &&
+            (columns[k] = ReactiveKernels._kernel_gensym(:_rkppl_selected_local))
+    end
     function column(name, locals, rhs)
         bindings = Pair{Symbol,Any}[inline[k] ? first(binding) => readcolumn(last(binding)) :
             first(binding) => Expr(:_ppl_cell_read, columns[k])
