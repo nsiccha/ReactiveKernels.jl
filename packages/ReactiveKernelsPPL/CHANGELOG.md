@@ -16,6 +16,19 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.1.366
+
+A top-level `@scan` seed or step takes a function passed as a value and a
+dotted call, as Julia and a `@scan` in a `@plate` cell do:
+`p[t] = r * sum(abs2, p[(t - 2):(t - 1)])`, `sum(exp.(p[(t - 2):(t - 1)]))`,
+`map(logistic, …)` and `sum(Base.abs2, …)`, in seeds, steps, centered steps
+(`h[t] ~ Normal(sum(abs2, …), s)`) and an innovation's argument. Before,
+`build_kernel` refused them with ``step leaf `abs2` is not a scalar parameter
+or definition or supplied data value``. The function is the one a call of
+that name calls; `logistic` passed as a value is the inverse link, as when
+called. A model value of the same name still shadows it, and a name that is
+neither a model value nor a function is still refused by name.
+
 ## 0.1.365
 
 A caller-owned law (`LogDensity(f, …)`, a type with a `sampling_logdensity`

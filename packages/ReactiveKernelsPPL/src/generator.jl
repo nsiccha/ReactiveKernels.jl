@@ -6331,31 +6331,36 @@ function _subst_scan_lags(ex, state::Symbol, loopvar::Symbol, dovar::Dict{Int,Sy
 end
 
 # Value symbols in a (lag-substituted) recurrence arg that must be threaded as
-# plate inputs: captured scalars (params/assignments). Excludes call heads,
-# keyword names (`_scan_value_args`), generator variables and the
-# already-substituted lag do-vars (`_ppl_c…`).
-function _scan_cell_caps!(caps::Vector{Symbol}, ex, bound = Set{Symbol}())
+# plate inputs: captured scalars (params/assignments). Excludes call heads (a
+# dotted call's function too), keyword names (`_scan_value_args`), generator
+# variables, the already-substituted lag do-vars (`_ppl_c…`) and a module path
+# passed as a function (`_scan_function_path`; `isvalue` names the model
+# values that shadow a module).
+function _scan_cell_caps!(caps::Vector{Symbol}, ex, bound = Set{Symbol}();
+        isvalue = Returns(false))
     if ex isa Symbol
         (startswith(string(ex), "_ppl_c") || ex in caps || ex in bound) ||
             push!(caps, ex)
         return nothing
     end
     ex isa Expr || return nothing
+    _scan_function_path(ex, n -> n in bound || isvalue(n)) === nothing || return nothing
     if ex.head === :generator
         clauses, conds = _scan_generator_clauses(ex)
         inner = copy(bound)
         for (v, rng) in clauses
-            _scan_cell_caps!(caps, rng, inner)
+            _scan_cell_caps!(caps, rng, inner; isvalue)
             v isa Symbol && push!(inner, v)
         end
         for c in (ex.args[1], conds...)
-            _scan_cell_caps!(caps, c, inner)
+            _scan_cell_caps!(caps, c, inner; isvalue)
         end
         return nothing
     end
-    args = ex.head === :call ? ex.args[2:end] : ex.args
+    args = ex.head === :call ? ex.args[2:end] :
+        _is_dotted_call(ex) ? ex.args[2].args : ex.args
     for a in _scan_value_args(args)
-        _scan_cell_caps!(caps, a, bound)
+        _scan_cell_caps!(caps, a, bound; isvalue)
     end
     return nothing
 end
@@ -6425,16 +6430,24 @@ end
 _scan_init_name(a::Symbol, k::Int) = Symbol(:_ppl_scan_init_, a, :_, k)
 
 # Translate a seed expression: an earlier seed `a[j]` becomes its value name;
-# every other leaf must be a scalar parameter or definition. A keyword
-# argument's name is no leaf (`_scan_map_values`).
+# every other leaf must be a scalar parameter or definition, or a function
+# passed as a value (`_scan_function_leaf`, `_scan_function_path`). A keyword
+# argument's name is no leaf (`_scan_map_values`), nor is a dotted call's
+# function.
 function _scan_translate_seed(ex, s::ScanSpec, scalars)
     if ex isa Symbol
-        ex in scalars || throw(ContractValidationError(
+        ex in scalars && return ex
+        f = _scan_function_leaf(ex)
+        f === nothing || return f
+        throw(ContractValidationError(
             "$(_scan_where(s)): seed leaf `$(ex)` is not a scalar parameter " *
-            "or definition"))
-        return ex
+            "or definition, or a function"))
     end
     ex isa Expr || return ex
+    _scan_function_path(ex, n -> n in scalars || _symbol_in(n, s.states)) ===
+        nothing || return ex
+    _is_dotted_call(ex) &&
+        return _scan_translate_dotted(ex, a -> _scan_translate_seed(a, s, scalars))
     if ex.head === :ref && length(ex.args) == 2 && _symbol_in(ex.args[1], s.states) &&
             ex.args[2] isa Int
         return _scan_init_name(ex.args[1], ex.args[2])
@@ -6457,6 +6470,42 @@ _scan_computed_head(h) = h isa Expr &&
 _scan_translate_head(h, translate) = _scan_computed_head(h) ? translate(h) :
     h === :logistic ? :_ppl_logistic : h
 
+# A bare name a seed or step passes as a value when no model value has that
+# name (`sum(abs2, p[(t - 2):(t - 1)])`, `map(exp, …)`) is the function a
+# call of that name calls, as in Julia: the generated PPL scope's, where the
+# scan's call heads resolve (`_resolve_scan`), with `logistic` the inverse
+# link. `nothing` when it names no function there.
+_scan_function_leaf(ex::Symbol) =
+    ex === :logistic || (isdefined(PPLGeneratedModels, ex) &&
+        getfield(PPLGeneratedModels, ex) isa Function) ?
+    _scan_translate_head(ex, identity) : nothing
+
+# A module path passed as a value (`sum(Base.abs2, x)`) is the function it
+# names in the same scope, as the path does as a call head
+# (`_scan_computed_head`), unless its first name is a model value (`isvalue`),
+# which shadows the module as in Julia. `nothing` when it names no function.
+function _scan_function_path(ex::Expr, isvalue)
+    root = ex
+    while Meta.isexpr(root, :., 2) && root.args[2] isa QuoteNode &&
+            root.args[2].value isa Symbol
+        root = root.args[1]
+    end
+    (root isa Symbol && root !== ex && !isvalue(root)) || return nothing
+    return _scan_path_value(ex) isa Function ? ex : nothing
+end
+_scan_path_value(ex::Symbol) =
+    isdefined(PPLGeneratedModels, ex) ? getfield(PPLGeneratedModels, ex) : nothing
+function _scan_path_value(ex::Expr)
+    m, name = _scan_path_value(ex.args[1]), ex.args[2].value::Symbol
+    return m isa Module && isdefined(m, name) ? getfield(m, name) : nothing
+end
+
+# A dotted call `f.(args...)`: `f` is a call head and only `args` are values.
+function _scan_translate_dotted(ex, translate)
+    head = _scan_translate_head(ex.args[1], translate)
+    return Expr(:., head, Expr(:tuple, _scan_map_values(translate, ex.args[2].args)...))
+end
+
 # The carry window: each carried array read at backward lags keeps its last
 # `L` values as `<state>_lag1 … <state>_lagL` fields of a NamedTuple carry.
 _scan_lag_field(a::Symbol, k::Int) = Symbol(a, :_lag, k)
@@ -6473,7 +6522,9 @@ end
 # trajectory so far), a read of a `completed` array an index into its finished
 # trajectory, a local its in-step
 # binding, and every other leaf must be a scalar parameter or definition,
-# which the step reads by closing over it. Generator variables are local to
+# which the step reads by closing over it, or a function passed as a value
+# (`_scan_function_leaf`, `_scan_function_path`); a dotted call's function is
+# a call head, as in a `:call`. Generator variables are local to
 # their generator. A keyword argument's name is no leaf: only the value it
 # passes is translated (`_scan_map_values`), so `sum(…; init = 0.0)` keeps
 # its keyword. The contract never inspects step expressions, so these
@@ -6487,12 +6538,18 @@ function _scan_translate_step(ex, s::ScanSpec, env, scalars)
         ex in s.states && throw(ContractValidationError(
             "$where: bare read of the carried array `$(ex)` — read the " *
             "backward lag `$(ex)[$(s.loopvar) - 1]`"))
-        ex in scalars || throw(ContractValidationError(
+        ex in scalars && return ex
+        f = _scan_function_leaf(ex)
+        f === nothing || return f
+        throw(ContractValidationError(
             "$where: step leaf `$(ex)` is not a scalar parameter or " *
-            "definition or supplied data value"))
-        return ex
+            "definition or supplied data value, or a function"))
     end
     ex isa Expr || return ex
+    _scan_function_path(ex, n -> haskey(env.binders, n) || haskey(env.locals, n) ||
+        _symbol_in(n, s.states) || n in scalars) === nothing || return ex
+    _is_dotted_call(ex) &&
+        return _scan_translate_dotted(ex, a -> _scan_translate_step(a, s, env, scalars))
     if ex.head === :generator
         clauses, _ = _scan_generator_clauses(ex)
         for (v, _) in clauses
@@ -6837,13 +6894,13 @@ function _scan_prior_statements(plan::StructuralPlan, layout::LayoutTable;
         end
         caps = Symbol[]
         for a in _scan_reads(step)
-            _scan_cell_caps!(caps, cellarg(a))
+            _scan_cell_caps!(caps, cellarg(a); isvalue = n -> n in scalars || n === state)
         end
         sc.loopvar in caps && throw(ContractValidationError(
             "[generator] scan $(state): the recurrence uses the loop index " *
             "`$(sc.loopvar)` directly — not supported in slice 1"))
         for c in caps
-            (c in scalars || (history && c === state)) ||
+            (c in scalars || (history && c === state) || _scan_function_leaf(c) === c) ||
                 throw(ContractValidationError("$(_scan_where(sc)): unknown captured value $c"))
         end
         recnode = Symbol(:_ppl_scan_rec_, state)
