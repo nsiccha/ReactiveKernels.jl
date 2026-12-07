@@ -94,12 +94,33 @@ entry that computes more than one value returns them in a record
 
 ## Gradients
 
-An entry carries no derivative code of its own, as no `cpp_source` output
-does: compile it with static Enzyme to differentiate the `:sampler` density
-with respect to `unconstrained` (`clang++ -S -emit-llvm`, then `opt` with the
-Enzyme plugin and `-passes=enzyme`). ReactiveKernelsPPL's `test_cpp_source.jl`
-does so, and the gradient matches native finite differences. A gradient entry
-emitted beside the value entry is not available yet.
+`gradient = :unconstrained` adds a value-and-gradient entry beside the value
+entry (ReactiveKernelsPPL 0.1.360 and later), as
+[C++ gradient entries](cpp-gradient.md) describes for `cpp_source(spec; …)`:
+
+```@example cppppl
+with_gradient = cpp_source(built, bound; name = :log_density, gradient = :unconstrained)
+print(cpp_header(with_gradient))
+```
+
+`log_density_gradient` takes the inputs of `log_density`, writes the value,
+and writes the derivative of the value with respect to `unconstrained` into a
+buffer of its length. It returns the value entry's status; on a nonzero status,
+such as status 2 for a point of the wrong length, the value is unchanged and
+the derivative is zero. The data, and what the data entry computes from them,
+stay constant, so naming one of them in `gradient`, or asking the data entry
+for a gradient, is refused. The entry needs `runtime = :portable` and one
+scalar `want`, such as `:sampler` or `:prior`.
+
+ReactiveKernels writes no derivative here: static Enzyme differentiates the
+entry's own code, so the source compiles only with the Enzyme plugin
+(`clang++ -S -emit-llvm`, then `opt` with the plugin and
+`-passes=preserve-nvvm,enzyme`), libEnzyme `d446e665` or later. An entry
+that allocates an array and fills it in a loop, as `eta` above, can need
+`cb5597b1` or later at `-O2`; [C++ gradient entries](cpp-gradient.md) says
+when. ReactiveKernelsPPL's `test_cpp_source.jl` compiles this model's entry,
+and a law chosen by a condition, and checks both against native Enzyme
+gradients.
 
 ## What is not translated yet
 

@@ -16,6 +16,24 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.1.360
+
+`cpp_source(built, plan; gradient = :unconstrained)` adds a value-and-gradient
+entry `name_gradient` beside the entry, as ReactiveKernels'
+`cpp_source(spec; gradient)` does. It takes the entry's inputs, writes the
+value, and writes the derivative of the value with respect to
+`unconstrained` into a buffer of its length; on a nonzero status, such as 2
+for a point of the wrong length, the value is unchanged and the derivative
+zero. Static Enzyme computes the derivative, so the source compiles only with
+the Enzyme plugin: libEnzyme `d446e665` or later, and `cb5597b1` for an
+array filled in a loop at `-O2` in the case ReactiveKernels'
+`docs/src/cpp-gradient.md` describes. The data stay constant: naming a data input, or a
+value the data entry computes, in `gradient`, or asking the data entry
+(`want = :data`) for a gradient, is refused with a `ContractValidationError`
+naming it. ReactiveKernels' own refusals pass through: the exception runtime,
+a WANT that is not one scalar, and a name that is no input. Before, a consumer
+differentiated the value entry with a hand-written Enzyme call.
+
 ## 0.1.359
 
 Observed `Multinomial` counts take any probability vector. Rows of a count

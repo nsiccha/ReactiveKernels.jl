@@ -1,4 +1,5 @@
 using ReactiveKernels, ReactiveKernelsPPL, Test, Libdl
+using DifferentiationInterface, Enzyme
 using ReactiveKernels: cpp_source, cpp_header
 
 # Portable C++ of built `@rkppl` programs (snag `rkppl-portable-c-480e6ade`,
@@ -296,57 +297,169 @@ end
     end
 end
 
-# Static Enzyme over the emitted entry, as `test_cpp_authored_errors_ad.jl`
-# runs it in ReactiveKernels: the gradient matches the native one.
-@testset "cpp_source of a built @rkppl program: static Enzyme gradient" begin
+# A law chosen by a condition: the ternary of `test_law_branches.jl`. The
+# data entry computes the condition, so the gradient entry differentiates the
+# selected branch with the condition constant.
+const CPP_LAW = @rkppl begin
+    x ~ fam == 1 ? LogNormal(a, b) : restricted(Normal(a, b), 0, Inf)
+    y .~ Normal.(x, 1.0)
+end
+const CPP_LAW_Y = [1.2, 0.7, 1.9]
+
+# The reference: native evaluation's ordinary Enzyme reverse gradient.
+function cpp_native_gradient(built, bound, u)
+    sampler = prepare_sampler(built, bound, u; backend = AutoEnzyme(; mode = Enzyme.Reverse))
+    g = similar(u)
+    value, _ = sampler_value_and_gradient!(sampler, g, u)
+    value, g
+end
+
+# `gradient = :unconstrained` adds the value-and-gradient entry, which static
+# Enzyme differentiates (ReactiveKernels `docs/src/cpp-gradient.md`).
+@testset "cpp_source of a built @rkppl program: gradient entry" begin
+    bound = cpp_toy()
+    built = build_kernel(bound)
+    source = cpp_source(built, bound; name = :toy_lp, gradient = :unconstrained)
+    header = cpp_header(source)
+    # The value entry, and beside it the gradient entry: the same inputs, the
+    # value, then the derivative with respect to `unconstrained`.
+    @test occursin("int toy_lp(const double* rk_unconstrained_data, int64_t rk_unconstrained_size, " *
+        "int64_t rk_K, const double* rk_cases_data, int64_t rk_cases_size, double rk_hi, " *
+        "double rk_lo, const double* rk_x_data, int64_t rk_x_size, const double* rk_y_data, " *
+        "int64_t rk_y_size, double rk_lnrm, double* rk_result_data);", header)
+    @test occursin("int toy_lp_gradient(const double* rk_unconstrained_data, int64_t rk_unconstrained_size, " *
+        "int64_t rk_K, const double* rk_cases_data, int64_t rk_cases_size, double rk_hi, " *
+        "double rk_lo, const double* rk_x_data, int64_t rk_x_size, const double* rk_y_data, " *
+        "int64_t rk_y_size, double rk_lnrm, double* rk_result_data, " *
+        "double* rk_unconstrained_gradient);", header)
+    @test !occursin("_rkppl_", header)
+    # The packed point is active and every other input constant.
+    @test occursin("enzyme_dup, rk_unconstrained_data, rk_unconstrained_gradient, " *
+        "enzyme_const, rk_unconstrained_size, enzyme_const, &rk_K_input", source)
+    # One source serves every data set of the program.
+    other = cpp_toy(; n = 7, K = 4)
+    @test cpp_source(build_kernel(other), other; name = :toy_lp, gradient = :unconstrained) == source
+
+    # The derivative is with respect to the packed parameters, so a data
+    # input, a value the data entry computes, and the data entry are refused.
+    @test_throws ContractValidationError cpp_source(built, bound; gradient = :x)
+    @test_throws r"`gradient` names `x`, a data input" cpp_source(built, bound; gradient = :x)
+    @test_throws r"`gradient` names `lnrm`, a data input" cpp_source(built, bound;
+        gradient = (:unconstrained, :lnrm))
+    @test_throws ContractValidationError cpp_source(built, bound; want = :data,
+        gradient = :unconstrained)
+    @test_throws r"the data entry \(`want = :data`\) .* has no gradient entry" cpp_source(built,
+        bound; want = :data, gradient = :unconstrained)
+    # ReactiveKernels' own refusals pass through: a name no input carries (a
+    # parameter), a name twice, the exception runtime, a vector WANT and
+    # several WANTs.
+    @test_throws r"`gradient` port `sigma` is not a HAVE input" cpp_source(built, bound;
+        gradient = :sigma)
+    @test_throws ArgumentError cpp_source(built, bound; gradient = (:unconstrained, :unconstrained))
+    @test_throws r"needs `runtime = :portable`" cpp_source(built, bound; runtime = :exceptions,
+        gradient = :unconstrained)
+    @test_throws CppEmissionError cpp_source(built, bound; want = :traj, gradient = :unconstrained)
+    @test_throws CppEmissionError cpp_source(built, bound; want = (:sampler, :prior),
+        gradient = :unconstrained)
+
     plugin = get(ENV, "RK_CPP_ENZYME_PLUGIN", "")
     clang = Sys.which(get(ENV, "RK_CPP_ENZYME_CLANG", "clang++-21"))
     opt = Sys.which(get(ENV, "RK_CPP_ENZYME_OPT", "opt-21"))
     if isempty(plugin) || clang === nothing || opt === nothing
         @test_skip "static Enzyme needs RK_CPP_ENZYME_PLUGIN and LLVM 21 tools"
     else
-        bound = cpp_toy()
-        built = build_kernel(bound)
-        u = collect(range(-0.3, 0.4; length = 6))
-        driver = """
-        #include <cstdio>
-        #include <cstdint>
-        #include <cmath>
-        extern "C" { extern int enzyme_dup; extern int enzyme_const; void __enzyme_autodiff(void*, ...); }
-        static const double X[] = {$(join(bound.columns[:x], ", "))};
-        static const double Y[] = {$(join(bound.columns[:y], ", "))};
-        static const double C[] = {$(join(bound.columns[:cases], ", "))};
-        static double f(const double* u, int64_t n, double lnrm) {
-          double out = 0;
-          int status = toy_lp(u, n, 3, C, 3, 2.0, 0.1, X, 5, Y, 5, lnrm, &out);
-          return status ? NAN : out;
-        }
-        int main() {
-          double u[] = {$(join(u, ", "))}, du[6] = {0};
-          double lnrm = $(repr(log(sum(bound.columns[:cases]) / 3)));
-          __enzyme_autodiff((void*)f, enzyme_dup, u, du, enzyme_const, (int64_t)6, enzyme_const, lnrm);
-          for (double g : du) std::printf("%.17g\\n", g);
-        }
-        """
+        law = CPP_LAW(; fam = 1, a = 0.5, b = 0.8) | (; y = CPP_LAW_Y)
+        law_built = build_kernel(law)
+        unit = join((source, cpp_source(built, bound; want = :data, name = :toy_data),
+                     cpp_source(law_built, law; name = :law_lp, gradient = :unconstrained),
+                     cpp_source(law_built, law; want = :data, name = :law_data)), "\n")
         mktempdir() do dir
-            source = joinpath(dir, "toy.cpp")
-            write(source, cpp_source(built, bound; name = :toy_lp) * driver)
-            primal, differentiated, executable =
-                joinpath(dir, "primal.ll"), joinpath(dir, "reverse.ll"), joinpath(dir, "toy")
-            run(`$clang -std=c++17 -O2 -fno-exceptions -S -emit-llvm $source -o $primal`)
-            run(pipeline(`$opt -load-pass-plugin=$plugin -passes=preserve-nvvm,enzyme -S $primal -o $differentiated`;
-                stderr = devnull))
-            run(`$clang -O2 $differentiated -o $executable`)
-            gradient = parse.(Float64, split(strip(read(`$executable`, String))))
-            q = prepare_query(built, bound, :sampler)
-            fd = map(eachindex(u)) do i
-                h = 1e-6
-                up, dn = copy(u), copy(u)
-                up[i] += h
-                dn[i] -= h
-                (q(up) - q(dn)) / 2h
+            file, library = joinpath(dir, "entries.cpp"), joinpath(dir, "entries." * Libdl.dlext)
+            primal, reverse, optimized = (joinpath(dir, f) for f in ("p.ll", "e.ll", "o.bc"))
+            write(file, unit)
+            # At -O2, as a consumer compiles it. The toy's `eta` is an array
+            # the entry allocates and fills in a loop; at -O2 such a loop can
+            # need libEnzyme cb5597b1 or later (RK `docs/src/cpp-gradient.md`).
+            run(`$clang -std=c++17 -O2 -fPIC -fno-exceptions -S -emit-llvm $file -o $primal`)
+            log = joinpath(dir, "enzyme.log")
+            success(pipeline(`$opt -load-pass-plugin=$plugin -passes=preserve-nvvm,enzyme -S $primal -o $reverse`;
+                stderr = log)) || error("static Enzyme failed:\n" * read(log, String))
+            run(`$opt -passes=default\<O2\> $reverse -o $optimized`)
+            run(`$clang -shared -fPIC $optimized -o $library`)
+            handle = Libdl.dlopen(library)
+            try
+                lp, lp_gradient, data =
+                    (Libdl.dlsym(handle, s) for s in (:toy_lp, :toy_lp_gradient, :toy_data))
+                # Two data sets of different sizes from the one library.
+                for (n, K) in ((5, 3), (7, 4))
+                    b = cpp_toy(; n, K)
+                    c = b.columns
+                    x, y, cases = Vector{Float64}(c[:x]), Vector{Float64}(c[:y]), Vector{Float64}(c[:cases])
+                    lnrm = Ref(NaN)
+                    @test ccall(data, Cint, (Int64, Ptr{Cdouble}, Int64, Cdouble, Cdouble,
+                        Ptr{Cdouble}, Int64, Ptr{Cdouble}, Int64, Ref{Cdouble}),
+                        K, cases, length(cases), 2.0, 0.1, x, n, y, n, lnrm) == 0
+                    toy_value(u, value) = ccall(lp, Cint, (Ptr{Cdouble}, Int64, Int64, Ptr{Cdouble},
+                        Int64, Cdouble, Cdouble, Ptr{Cdouble}, Int64, Ptr{Cdouble}, Int64, Cdouble,
+                        Ref{Cdouble}), u, length(u), K, cases, length(cases), 2.0, 0.1, x, n, y, n,
+                        lnrm[], value)
+                    toy_gradient(u, value, du) = ccall(lp_gradient, Cint, (Ptr{Cdouble}, Int64, Int64,
+                        Ptr{Cdouble}, Int64, Cdouble, Cdouble, Ptr{Cdouble}, Int64, Ptr{Cdouble},
+                        Int64, Cdouble, Ref{Cdouble}, Ptr{Cdouble}), u, length(u), K, cases,
+                        length(cases), 2.0, 0.1, x, n, y, n, lnrm[], value, du)
+                    bb = build_kernel(b)
+                    for u in (collect(range(-0.3, 0.4; length = 3 + K)),
+                              collect(range(0.6, -0.5; length = 3 + K)))
+                        value, du, primal = Ref(NaN), fill(NaN, length(u)), Ref(NaN)
+                        @test toy_gradient(u, value, du) == 0
+                        @test toy_value(u, primal) == 0
+                        # The gradient entry's value is the value entry's.
+                        @test value[] === primal[]
+                        native_value, native_du = cpp_native_gradient(bb, b, u)
+                        @test value[] ≈ native_value rtol = 1e-13
+                        @test du ≈ native_du rtol = 1e-12
+                    end
+                    # A point of another binding's length is the length error:
+                    # the value is kept and the derivatives are zero.
+                    u = collect(range(-0.3, 0.4; length = 2 + K))
+                    value, du = Ref(7.0), fill(7.0, length(u))
+                    @test toy_gradient(u, value, du) == 2
+                    @test value[] == 7.0
+                    @test du == zeros(length(u))
+                end
+
+                law_lp_gradient, law_data = (Libdl.dlsym(handle, s) for s in (:law_lp_gradient, :law_data))
+                law_gradient(u, condition, fam, value, du) = ccall(law_lp_gradient, Cint, (Ptr{Cdouble},
+                    Int64, Cdouble, Cdouble, Int64, Ptr{Cdouble}, Int64, Bool, Ref{Cdouble},
+                    Ptr{Cdouble}), u, length(u), 0.5, 0.8, fam, CPP_LAW_Y, length(CPP_LAW_Y),
+                    condition, value, du)
+                # One library differentiates either law: the data entry
+                # computes the condition from `fam`.
+                for fam in (0, 1)
+                    b = CPP_LAW(; fam, a = 0.5, b = 0.8) | (; y = CPP_LAW_Y)
+                    bb = build_kernel(b)
+                    condition = Ref(false)
+                    @test ccall(law_data, Cint, (Cdouble, Cdouble, Int64, Ptr{Cdouble}, Int64, Ref{Bool}),
+                        0.5, 0.8, fam, CPP_LAW_Y, length(CPP_LAW_Y), condition) == 0
+                    for u in ([-0.4], [0.3])
+                        value, du = Ref(NaN), [NaN]
+                        @test law_gradient(u, condition[], fam, value, du) == 0
+                        native_value, native_du = cpp_native_gradient(bb, b, u)
+                        @test value[] ≈ native_value rtol = 1e-13
+                        @test du ≈ native_du rtol = 1e-12
+                        # The selected law's derivative in closed form, as
+                        # `test_law_branches.jl` states it.
+                        x = exp(u[1])
+                        prior = fam == 1 ? -1 - (u[1] - 0.5) / 0.8^2 : -(x - 0.5) / 0.8^2 * x
+                        @test du[1] ≈ prior + 1 + sum((CPP_LAW_Y .- x) .* x) rtol = 1e-12
+                    end
+                    value, du = Ref(7.0), [7.0, 7.0]
+                    @test law_gradient([0.1, 0.2], condition[], fam, value, du) == 2
+                    @test value[] == 7.0 && du == [0.0, 0.0]
+                end
+            finally
+                Libdl.dlclose(handle)
             end
-            @test gradient ≈ fd rtol = 1e-6
         end
     end
 end
