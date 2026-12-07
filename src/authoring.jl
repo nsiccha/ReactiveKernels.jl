@@ -4243,10 +4243,6 @@ end
 # lowering), is expanded each time. Nothing is kept while Julia
 # writes a package image, whose `Dict` would hash the module key by an identity
 # the loaded image does not keep.
-const _HYGIENIC_SOURCES = Dict{Tuple{Any,Tuple,Module},Expr}()
-const _HYGIENIC_SOURCES_LOCK = ReentrantLock()
-const _HYGIENIC_SOURCES_LIMIT = 4096
-
 # An expression compared exactly: the same tree with every leaf egal (`===`).
 # `isequal` takes `1` for `1.0`, and two arrays with equal contents for each
 # other, so an `isequal` hit could hand one source another's literal.
@@ -4255,6 +4251,13 @@ struct _ExactSource
     hash::UInt
 end
 _ExactSource(source::Expr) = _ExactSource(source, _exact_hash(source, zero(UInt)))
+# Keyed by concrete types (the parameter names are `fieldnames`, Symbols, kept
+# as a vector): a lookup under an abstract key type, or a tuple of any length,
+# compares its parts as `Any`, and a package that defines `==` between its own
+# type and a Symbol invalidates the walk that looks a source up (todo 0rb1oyw).
+const _HYGIENIC_SOURCES = Dict{Tuple{_ExactSource,Vector{Symbol},Module},Expr}()
+const _HYGIENIC_SOURCES_LOCK = ReentrantLock()
+const _HYGIENIC_SOURCES_LIMIT = 4096
 Base.hash(key::_ExactSource, h::UInt) = hash(key.hash, h)
 Base.isequal(a::_ExactSource, b::_ExactSource) =
     a.hash == b.hash && _exact_equal(a.source, b.source)
@@ -4279,7 +4282,7 @@ _has_macrocall(ex) = ex isa Expr && (ex.head === :macrocall || any(_has_macrocal
 
 function _kernel_hygienic_source(source::Expr, names::Tuple, params, mod::Module)
     retained = ccall(:jl_generating_output, Cint, ()) == 0 && !_has_macrocall(source)
-    key = (_ExactSource(source), names, mod)
+    key = (_ExactSource(source), collect(Symbol, names), mod)
     if retained
         hit = @lock _HYGIENIC_SOURCES_LOCK get(_HYGIENIC_SOURCES, key, nothing)
         hit === nothing || return copy(hit)
@@ -4297,7 +4300,7 @@ function _kernel_hygienic_source(source::Expr, names::Tuple, params, mod::Module
     retained || return qualified
     # The key holds its own copy of the tree, its leaves the same objects: a
     # caller may edit its source afterwards.
-    stored = (_ExactSource(copy(source), first(key).hash), names, mod)
+    stored = (_ExactSource(copy(source), first(key).hash), key[2], mod)
     @lock _HYGIENIC_SOURCES_LOCK begin
         length(_HYGIENIC_SOURCES) >= _HYGIENIC_SOURCES_LIMIT && empty!(_HYGIENIC_SOURCES)
         _HYGIENIC_SOURCES[stored] = copy(qualified)

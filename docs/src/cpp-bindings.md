@@ -38,6 +38,8 @@ print(cpp_header(entry))
 
 `cpp_r_bindings` and `cpp_wasm_bindings` also accept a kernel with
 `cpp_source`'s arguments in place of the entries, as `cpp_header` does.
+For a model built with `@rkppl`, `cpp_entry(built, plan; want, name, gradient)`
+returns an entry ([C++ of a probabilistic program](cpp-rkppl.md)).
 
 Entries that use [aggregate records](cpp-aggregate.md) (tuple, named tuple
 or matrix inputs or results, or several WANTs) are bound as well, from
@@ -143,8 +145,9 @@ binding returns the WANT, or with several WANTs a list (R) or object
 (JavaScript) named by WANT. A named tuple becomes a named list or an object,
 a tuple an unnamed list or an array, and a matrix an R matrix or
 `{ data, rows, cols }` whose `data` is a typed array, or an array of booleans
-for `Bool`. A result can be passed back as an input. Record entries have no
-gradient entry.
+for `Bool`. A result can be passed back as an input. A record entry's
+gradient binding (ReactiveKernels 0.1.564 and later) takes the same inputs
+and returns the value and the derivatives as for the scalar and vector ABI.
 
 ## Result sizes
 

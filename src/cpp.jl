@@ -42,14 +42,16 @@ _CppHelpers() = _CppHelpers(String[], Dict{Any,Any}(), "kernel")
 # `fresh` is the code of each expression that allocates new storage every
 # time it runs, and `expiring` names a C++ local whose storage no other name
 # holds and whose next read is its last (`_cpp_pass_storage!`). That read may
-# take the storage instead of copying it.
+# take the storage instead of copying it. `loops` holds the loops being
+# lowered, the outermost first (`_cpp_loop!`).
 struct _CppOwnership
     storage::Dict{String,Any}
     changes::Vector{String}
     fresh::Set{String}
     expiring::Set{String}
+    loops::Vector{Any}
 end
-_CppOwnership() = _CppOwnership(Dict{String,Any}(), String[], Set{String}(), Set{String}())
+_CppOwnership() = _CppOwnership(Dict{String,Any}(), String[], Set{String}(), Set{String}(), Any[])
 
 mutable struct _CppContext
     locals::Dict{Symbol,Any}
@@ -67,17 +69,21 @@ mutable struct _CppContext
     # every subcontext of one emission: only those parts join the runtime text.
     features::Set{Symbol}
     helpers::_CppHelpers
-    # Locals a branch leaves without one storage on every path (`_cpp_branch_locals!`),
+    # Locals a branch leaves without one storage on every path (`_cpp_branch_close!`),
     # with the reason a read of them after the branch refuses.
     unbound::Dict{Symbol,String}
     ownership::_CppOwnership
+    # Locals the arms of an enclosing conditional assign first and this path
+    # has not assigned yet, with that conditional's `_CppBranchLocal`.
+    pending::Dict{Symbol,Any}
 end
 _CppContext(mod::Module = Main) = _CppContext(Dict{Symbol,Any}(), mod, nothing,
     String[], Set{String}(), Dict{String,Int}(), String[], Any[], Dict{Symbol,Any}(), Set{Symbol}(), _CppHelpers(),
-    Dict{Symbol,String}(), _CppOwnership())
+    Dict{Symbol,String}(), _CppOwnership(), Dict{Symbol,Any}())
 
-_cpp_error(ctx, parts...) = throw(CppEmissionError(string(parts...) *
-    (isempty(ctx.stack) ? "" : " (in " * join(reverse(ctx.stack), ", called from ") * ")")))
+_cpp_error_text(ctx, parts...) = string(parts...) *
+    (isempty(ctx.stack) ? "" : " (in " * join(reverse(ctx.stack), ", called from ") * ")")
+_cpp_error(ctx, parts...) = throw(CppEmissionError(_cpp_error_text(ctx, parts...)))
 function _cpp_line!(ctx, s)
     push!(ctx.lines, s)
     if _cpp_is_portable(ctx) && (endswith(strip(s), ";") || endswith(strip(s), "{") || strip(s) == "}")
@@ -156,7 +162,8 @@ end
 function _cpp_lookup(ctx, x::Symbol)
     haskey(ctx.locals, x) && return ctx.locals[x]
     haskey(ctx.unbound, x) && _cpp_error(ctx, "local `$x` ", ctx.unbound[x])
-    haskey(ctx.declarations, x) && _cpp_error(ctx, "local `$x` is read before assignment")
+    # A name an enclosing conditional's arms assign first is local there too.
+    (haskey(ctx.declarations, x) || haskey(ctx.pending, x)) && _cpp_error(ctx, "local `$x` is read before assignment")
     if ctx.captures !== nothing && hasproperty(ctx.captures, x)
         value = getproperty(ctx.captures, x)
         value isa Union{Number,AbstractArray} && _cpp_error(ctx,
@@ -213,13 +220,16 @@ function _cpp_subcontext(ctx; mod = ctx.source_module, captures = ctx.captures,
                          locals = nothing)
     declarations = locals === nothing ? copy(ctx.declarations) : Dict{Symbol,Any}()
     unbound = locals === nothing ? copy(ctx.unbound) : Dict{Symbol,String}()
+    pending = locals === nothing ? copy(ctx.pending) : Dict{Symbol,Any}()
     locals === nothing && (locals = copy(ctx.locals))
     locals[_CPP_MODE_KEY] = get(ctx.locals, _CPP_MODE_KEY, :exceptions)
     _CppContext(locals, mod, captures, String[], ctx.taken, ctx.numbers, ctx.stack, Any[], declarations,
-                ctx.features, ctx.helpers, unbound, ctx.ownership)
+                ctx.features, ctx.helpers, unbound, ctx.ownership, pending)
 end
+# `completed(child)` runs where the body completes, before it returns its value
+# (`_cpp_body!`).
 function _cpp_lambda(ctx, body; locals = nothing, mod = ctx.source_module,
-                     captures = ctx.captures, arguments = Symbol[])
+                     captures = ctx.captures, arguments = Symbol[], completed = nothing)
     body = _kernel_native_broadcasts(body)
     child = _cpp_subcontext(ctx; locals, mod, captures)
     # A new source body (its own locals) reads its names once or more; a block
@@ -242,11 +252,22 @@ function _cpp_lambda(ctx, body; locals = nothing, mod = ctx.source_module,
     end
     borrowed_names = Set(v.code for v in values(child.locals) if v isa _CppValue && v.T <: AbstractArray)
     mark = length(ctx.ownership.changes)
-    value = _cpp_body!(child, body; result = true)
+    levels = length(_cpp_branch_locals(ctx))
+    value = _cpp_body!(child, body; result = true, completed)
     _cpp_settle_owned!(ctx, mark)
     escaping = Any[child.returns...; value]
-    !_cpp_is_portable(ctx) && any(v -> v isa _CppValue && v.T <: AbstractArray && v.owned && v.code in borrowed_names, escaping) &&
-        _cpp_error(ctx, "returning an existing owned-array alias from a source helper is not translated yet")
+    if !_cpp_is_portable(ctx)
+        alias = "returning an existing owned-array alias from a source helper is not translated yet"
+        for v in escaping
+            v isa _CppValue && v.T <: AbstractArray && v.owned || continue
+            v.code in borrowed_names && _cpp_error(ctx, alias)
+            # A local of an enclosing conditional's arms may live in storage
+            # declared outside this body; that is known once the source is.
+            level = _cpp_branch_level(ctx, v.code)
+            level === nothing ||
+                push!(_cpp_branch_escapes(ctx), (level, levels, CppEmissionError(_cpp_error_text(ctx, alias))))
+        end
+    end
     types = Any[v.T for v in child.returns if v.T !== Union{}]
     value isa _CppValue && value.T !== Nothing && value.T !== Union{} && push!(types, value.T)
     if isempty(types) && (_cpp_is_bottom(value) || any(_cpp_is_bottom, child.returns))
@@ -396,8 +417,9 @@ function _cpp_stored(ctx, name, storage, value)
 end
 # Paths not merged one by one (a lambda's body, a let, a loop's iterations) may
 # have changed the ownership of an existing local since `mark`: its value is
-# borrowed after them. Returns whether any local was demoted.
-function _cpp_settle_owned!(ctx, mark)
+# borrowed after them. Returns whether any local was demoted, and pushes each
+# one's name to `found`.
+function _cpp_settle_owned!(ctx, mark, found = nothing)
     changed = Set(@view ctx.ownership.changes[mark+1:end])
     isempty(changed) && return false
     demoted = false
@@ -406,6 +428,7 @@ function _cpp_settle_owned!(ctx, mark)
         v isa _CppValue && v.code in changed || continue
         _cpp_owned_differs(v.T, v.owned, _cpp_borrowed(v.T)) || continue
         _cpp_set_owned!(ctx, name, _cpp_borrowed(v.T))
+        found === nothing || push!(found, name)
         demoted = true
     end
     demoted
@@ -431,6 +454,18 @@ function _cpp_bind!(ctx, name::Symbol, value::_CppValue)
         _cpp_line!(ctx, old.code * " = " * _cpp_stored(ctx, name, storage, value) * ";")
         _cpp_pass_storage!(ctx, value.code, old.code, false)
         return _cpp_set_owned!(ctx, name, _cpp_common_owned(old.T, (storage, value.owned)))
+    end
+    pending = get(ctx.pending, name, nothing)
+    if pending !== nothing
+        # The first assignment on this path of a local the arms of an
+        # enclosing conditional assign first: its storage, declared before
+        # that conditional or here, is known once the conditional's arms are.
+        local level = _cpp_branch_local!(ctx, name, pending; T = value.T, owned = value.owned)
+        code = _cpp_branch_code(level)
+        _cpp_line!(ctx, _cpp_branch_token('a', level) * code * " = " * value.code * ";")
+        delete!(ctx.pending, name)
+        _cpp_pass_storage!(ctx, value.code, code, name in _cpp_last_read_names(ctx))
+        return ctx.locals[name] = _CppValue(code, value.T, value.owned)
     end
     code = _cpp_name!(ctx, name)
     _cpp_line!(ctx, "auto " * code * " = " * value.code * ";")
@@ -517,6 +552,7 @@ function _cpp_shadow_locals!(ctx, body; keep = Set{Symbol}())
             delete!(ctx.locals, name)
             delete!(ctx.declarations, name)
             delete!(ctx.unbound, name)
+            delete!(ctx.pending, name)
         end
     end
     foreach(x -> _cpp_shadow_locals!(ctx, x; keep), body.args)
@@ -580,34 +616,112 @@ function _cpp_local_type(ctx, T, owned)
     _cpp_type(T)
 end
 # Julia's conditional opens no scope: a local first assigned in its arms is
-# defined after it wherever an arm assigned it. Lower the arms once to learn the
-# type each completing arm gives such a local; when every completing arm assigns
-# it one type, declare it before the conditional, so the arms then assign that
-# storage as they assign an existing local. A local some completing path leaves
-# unassigned (Julia's UndefVarError there) or typed differently refuses where it
-# is read after the conditional. `arms` holds each arm's body, `nothing` for a
-# path that runs no arm; `value` lowers them as a conditional expression's arms.
-function _cpp_branch_locals!(ctx, arms; value = false)
-    fresh = Symbol[]
-    for arm in arms, name in _cpp_assigned_names!(Symbol[], arm)
-        haskey(ctx.locals, name) || name in fresh || push!(fresh, name)
+# defined after it wherever an arm assigned it. When every completing arm of a
+# conditional with two arms assigns such a local one type, the local is declared
+# before the conditional, and the arms assign that storage as they assign an
+# existing local. A local some completing path leaves unassigned (Julia's
+# UndefVarError there) or types differently refuses where it is read after the
+# conditional.
+#
+# Each arm is lowered once. Lowering the arms a first time only to learn these
+# types lowered a conditional nested d deep 2^d times, and minted 50 names for
+# every name the source kept (snag `cpp-name-quadrat-6ee3ae1a`). So the arms
+# are lowered before the local's type is known, and its C++ name, its
+# declaration and each first assignment of it are tokens that the finished
+# source resolves in one pass (`_cpp_resolve_branch_locals`). A
+# `_CppBranchLocal` is a conditional's local (`slot`), or one first assignment
+# of it on a path through an arm; `parent` is the local of the nearest
+# enclosing conditional whose arms assign it first. Each lives in the storage
+# of the nearest enclosing one that has storage, when the two agree on type and
+# ownership, so a declared local is assigned in place. Otherwise it has
+# storage of its own: an `auto` local for an assignment, and a declaration
+# before the conditional for a conditional's local that every completing arm
+# assigns. When the arms disagree on an array's ownership, the declared local
+# borrows, as before; an arm that assigned an owned array keeps it in a local of
+# its own, writable there, and stores it in the declared one where it completes.
+mutable struct _CppBranchLocal
+    name::Symbol
+    id::Int
+    parent::Any
+    slot::Bool
+    T::Any
+    owned::Any
+    # A conditional's local: its C++ declaration type, once every completing
+    # arm assigns it one type this runtime has a local for.
+    type::Union{Nothing,String}
+    # The conditional's local whose arm completes with this one's value.
+    into::Any
+    # Once resolved: `nothing` or the storage's code, type, ownership and
+    # the id of the branch local declaring it, whether that is this one, and
+    # the storage the branch locals under this one may live in.
+    resolved::Bool
+    storage::Any
+    own::Bool
+    visible::Any
+end
+_cpp_branch_locals(ctx) = get!(() -> _CppBranchLocal[], ctx.helpers.cache, :branch_locals)::Vector{_CppBranchLocal}
+# The branch locals a lambda returns, with the number of branch locals before
+# its body: one whose storage an earlier one declared is an existing local.
+_cpp_branch_escapes(ctx) = get!(() -> Any[], ctx.helpers.cache, :branch_escapes)::Vector{Any}
+function _cpp_branch_local!(ctx, name, parent; slot = false, T = nothing, owned = nothing)
+    levels = _cpp_branch_locals(ctx)
+    level = _CppBranchLocal(name, length(levels) + 1, parent, slot, T, owned, nothing, nothing, false, nothing, false, nothing)
+    push!(levels, level)
+    level
+end
+# `n`: the C++ name; `a`: an assignment's `auto`; `d`: a conditional's
+# declaration line; `e`: the line storing an arm's value where it completes.
+_cpp_branch_token(kind, level) = string('\x01', kind, level.id, '\x02')
+_cpp_branch_code(level) = _cpp_branch_token('n', level)
+# The branch local whose C++ name `code` is, if it is one.
+function _cpp_branch_level(ctx, code)
+    m = match(r"^\x01n(\d+)\x02$", code)
+    m === nothing ? nothing : _cpp_branch_locals(ctx)[parse(Int, m[1])]
+end
+# Whether `code` names a C++ local, a branch local's included.
+_cpp_is_local_name(ctx, code) = occursin(r"^[A-Za-z_][A-Za-z0-9_]*$", code) || _cpp_branch_level(ctx, code) !== nothing
+
+const _CPP_SOME_PATHS = "is assigned on only some paths through a conditional and read after it, " *
+    "where Julia raises UndefVarError on the others; C++ emission does not translate that yet"
+# The locals the arms of a conditional with two arms may assign first, each with
+# its declaration's token before the conditional; the arms see them pending.
+function _cpp_branch_open!(ctx, arms)
+    names = Symbol[]
+    foreach(arm -> _cpp_assigned_names!(names, arm), arms)
+    slots = _CppBranchLocal[]
+    for name in names
+        haskey(ctx.locals, name) && continue
+        slot = _cpp_branch_local!(ctx, name, get(ctx.pending, name, nothing); slot = true)
+        push!(ctx.lines, _cpp_branch_token('d', slot))
+        push!(slots, slot)
     end
-    isempty(fresh) && return nothing
-    completing = Dict{Symbol,Any}[]
-    for arm in arms
-        arm === nothing && (push!(completing, Dict{Symbol,Any}()); continue)
-        child = _cpp_subcontext(ctx)
-        result = value ? _cpp_body!(child, _kernel_native_broadcasts(arm); result = true) :
-            _cpp_body!(child, arm)
-        _cpp_is_bottom(result) || (!value && _cpp_exits(arm)) || push!(completing, child.locals)
+    foreach(slot -> ctx.pending[slot.name] = slot, slots)
+    slots
+end
+# Where an arm completes, each of the conditional's locals it assigned is stored
+# in the local's storage, if the arm kept it apart.
+function _cpp_branch_epilogue!(ctx, slots)
+    for slot in slots
+        value = get(ctx.locals, slot.name, nothing)
+        level = value isa _CppValue ? _cpp_branch_level(ctx, value.code) : nothing
+        level === nothing && continue
+        level.into = slot
+        push!(ctx.lines, _cpp_branch_token('e', level))
     end
-    for name in fresh
+end
+# After the arms: `completing` holds the locals of each arm that completes. A
+# local every completing arm assigned one type that this runtime has a C++
+# local for is defined after the conditional; any other stays unassigned, and a
+# read of it refuses with the reason.
+function _cpp_branch_close!(ctx, slots, completing)
+    for slot in slots
+        name = slot.name
+        slot.parent === nothing ? delete!(ctx.pending, name) : (ctx.pending[name] = slot.parent)
         values = Any[get(locals, name, missing) for locals in completing]
         isempty(values) && continue
         delete!(ctx.unbound, name)
         if any(ismissing, values)
-            ctx.unbound[name] = "is assigned on only some paths through a conditional and read after it, " *
-                "where Julia raises UndefVarError on the others; C++ emission does not translate that yet"
+            ctx.unbound[name] = _CPP_SOME_PATHS
             continue
         end
         # `_cpp_assign!` binds only numerical values.
@@ -630,28 +744,182 @@ function _cpp_branch_locals!(ctx, arms; value = false)
                 "this runtime has no C++ local for it yet"
             continue
         end
-        code = _cpp_name!(ctx, name)
-        _cpp_line!(ctx, type * " " * code * "{};")
-        ctx.locals[name] = _CppValue(code, T, owned)
+        slot.T, slot.owned, slot.type = T, owned, type
+        delete!(ctx.pending, name)
+        ctx.locals[name] = _CppValue(_cpp_branch_code(slot), T, owned)
     end
-    nothing
 end
-# Lower a loop by `lower` until the ownership of the existing locals at its head
-# is stable. A local whose value an iteration may leave borrowed, or owned
+# A conditional with one arm (`if` without `else`, `&&`, `||`) leaves the locals
+# its arm assigns first unassigned on the path that skips the arm.
+function _cpp_branch_unbound!(ctx, arm)
+    for name in _cpp_assigned_names!(Symbol[], arm)
+        haskey(ctx.locals, name) || (ctx.unbound[name] = _CPP_SOME_PATHS)
+    end
+end
+
+# The storage a branch local lives in: that of the nearest enclosing one with
+# storage when they agree on type and ownership, else its own. A conditional's
+# local that no storage holds passes on what its own parent offers.
+function _cpp_branch_resolve!(ctx, level)
+    level.resolved && return level
+    inherited = level.parent === nothing ? nothing : _cpp_branch_resolve!(ctx, level.parent).visible
+    if level.slot && level.type === nothing
+        level.storage, level.visible = nothing, inherited
+    elseif inherited !== nothing && inherited[2] == level.T && !_cpp_owned_differs(level.T, inherited[3], level.owned)
+        level.storage = level.visible = inherited
+    else
+        level.storage = level.visible = (_cpp_name!(ctx, level.name), level.T, level.owned, level.id)
+        level.own = true
+    end
+    level.resolved = true
+    level
+end
+_cpp_branch_storage(ctx, level) = _cpp_branch_resolve!(ctx, level).storage
+function _cpp_branch_text(ctx, kind, level)
+    storage = _cpp_branch_storage(ctx, level)
+    kind == 'a' && return level.own ? "auto " : ""
+    kind == 'd' && return level.own ? level.type * " " * storage[1] * "{};" : ""
+    storage === nothing && throw(CppEmissionError("C++ local `$(level.name)` has no storage"))
+    kind == 'n' && return storage[1]
+    # An arm's local kept apart from the conditional's declared one.
+    into = level.into === nothing ? nothing : _cpp_branch_storage(ctx, level.into)
+    into === nothing || into[1] == storage[1] ? "" : into[1] * " = " * storage[1] * ";"
+end
+# The finished source with every branch local's token resolved. A declaration or
+# store that resolves to nothing drops its line.
+function _cpp_resolve_branch_locals(ctx, source::String)
+    bytes = codeunits(source)
+    findfirst(==(0x01), bytes) === nothing && return source
+    levels = _cpp_branch_locals(ctx)
+    out = IOBuffer(; sizehint = length(bytes))
+    i = 1
+    while (j = findnext(==(0x01), bytes, i)) !== nothing
+        k = findnext(==(0x02), bytes, j)
+        kind = Char(bytes[j+1])
+        text = _cpp_branch_text(ctx, kind, levels[parse(Int, String(bytes[j+2:k-1]))])
+        stop = j - 1
+        if isempty(text) && kind in ('d', 'e')
+            s = stop
+            while s >= i && bytes[s] == UInt8(' ')
+                s -= 1
+            end
+            s >= i && bytes[s] == UInt8('\n') && (stop = s - 1)
+        end
+        write(out, SubString(source, i, stop), text)
+        i = k + 1
+    end
+    write(out, SubString(source, i))
+    for (level, before, error) in _cpp_branch_escapes(ctx)
+        level.resolved && level.storage !== nothing && level.storage[4] <= before && throw(error)
+    end
+    String(take!(out))
+end
+# Lower a loop `ex` by `lower` until the ownership of the existing locals at its
+# head is stable. A local whose value an iteration may leave borrowed, or owned
 # again, is borrowed at the head and after the loop, so no statement writes
 # what a later iteration may have made an input.
-function _cpp_loop!(lower, ctx)
-    while true
-        mark = length(ctx.ownership.changes)
-        lowered = lower()
-        _cpp_settle_owned!(ctx, mark) || return lowered
-    end
+#
+# A loop nest settles in passes of its outermost loop. A loop that settled on
+# its own would be lowered again on every pass of each loop around it, and
+# settle again each time, so a nest d deep whose every level carries such a
+# local lowered its innermost loop 2^d times (todo `06s4lpg`). Instead a loop
+# inside another is lowered once per pass of the outermost loop: it first
+# demotes at its head the locals its earlier passes demoted (`_CppLoopNode`),
+# and a local it demotes anew makes the outermost loop lower the nest again.
+# Each pass lowers each loop of the nest once, and the nest takes one pass more
+# than its longest chain of demotions that cause one another. A demotion found
+# in an earlier pass holds in a later one, whose locals are no less borrowed,
+# so the nest settles as it did loop by loop. A loop is the same loop in a later
+# pass when it is the same child, in order, of the same loop, with the same
+# signature (`_cpp_loop_signature`); should a later pass lower other loops,
+# every loop of the nest settles on its own again (`alone`).
+mutable struct _CppLoopNode
+    signature::Any
+    # The locals at its head that its passes demoted, by name, in order.
+    demoted::Vector{Symbol}
+    children::Vector{_CppLoopNode}
+    # How many children its current pass has lowered.
+    next::Int
+    # The outermost loop's: its pass, whether a loop inside demoted a local
+    # anew in it, and whether every loop of the nest settles on its own.
+    pass::Int
+    dirty::Bool
+    alone::Bool
 end
-function _cpp_body!(ctx, body; result = false)
+_CppLoopNode(signature) = _CppLoopNode(signature, Symbol[], _CppLoopNode[], 0, 0, false, false)
+# What tells a loop from its siblings in every pass: its kind, its iterator or
+# condition, and the first source line of its body.
+function _cpp_loop_signature(ex)
+    body = ex.args[end]
+    line = body isa Expr && body.head === :block ? findfirst(x -> x isa LineNumberNode, body.args) : nothing
+    (ex.head, ex.args[1], line === nothing ? nothing : body.args[line])
+end
+function _cpp_loop!(lower, ctx, ex)
+    loops = ctx.ownership.loops
+    signature = _cpp_loop_signature(ex)
+    if isempty(loops)
+        root = _CppLoopNode(signature)
+        push!(loops, root)
+        try
+            while true
+                root.pass += 1
+                root.next, root.dirty = 0, false
+                mark = length(ctx.ownership.changes)
+                lowered = lower()
+                demoted = _cpp_settle_owned!(ctx, mark)
+                demoted || root.dirty || return lowered
+            end
+        finally
+            pop!(loops)
+        end
+    end
+    root = first(loops)::_CppLoopNode
+    node = root.alone ? nothing : _cpp_loop_node!(root, last(loops)::_CppLoopNode, signature)
+    if node === nothing
+        root.alone = true
+        while true
+            mark = length(ctx.ownership.changes)
+            lowered = lower()
+            _cpp_settle_owned!(ctx, mark) || return lowered
+        end
+    end
+    for name in node.demoted
+        v = get(ctx.locals, name, nothing)
+        v isa _CppValue && _cpp_set_owned!(ctx, name, _cpp_borrowed(v.T))
+    end
+    node.next = 0
+    mark = length(ctx.ownership.changes)
+    push!(loops, node)
+    lowered = try
+        lower()
+    finally
+        pop!(loops)
+    end
+    _cpp_settle_owned!(ctx, mark, node.demoted) && (root.dirty = true)
+    lowered
+end
+# The node of the next loop `parent`'s pass lowers: the child of that place in
+# the first pass, or nothing when the nest's loops changed.
+function _cpp_loop_node!(root, parent, signature)
+    parent.next += 1
+    if parent.next <= length(parent.children)
+        node = parent.children[parent.next]
+        return node.signature == signature ? node : nothing
+    end
+    root.pass == 1 || return nothing
+    node = _CppLoopNode(signature)
+    push!(parent.children, node)
+    node
+end
+# `completed(ctx)` runs where the body completes, before it returns its value.
+function _cpp_body!(ctx, body; result = false, completed = nothing)
     _cpp_collect_declarations!(ctx, body)
     statements = body isa Expr && body.head === :block ?
         Any[x for x in body.args if !(x isa LineNumberNode)] : Any[body]
-    isempty(statements) && return _CppValue("", Nothing)
+    if isempty(statements)
+        completed === nothing || completed(ctx)
+        return _CppValue("", Nothing)
+    end
     for statement in statements[1:end-1]
         value = _cpp_statement!(ctx, statement)
         _cpp_is_bottom(value) && return value
@@ -660,11 +928,13 @@ function _cpp_body!(ctx, body; result = false)
     if result && !(last isa Expr && last.head in (:return, :for, :while, :break, :continue))
         value = _cpp_value(ctx, _cpp_expr(ctx, last))
         _cpp_is_bottom(value) && return _cpp_bottom!(ctx, value)
+        completed === nothing || completed(ctx)
         value.T !== Nothing && _cpp_line!(ctx, "return " * value.code * ";")
         return value
     end
     value = _cpp_statement!(ctx, last)
     _cpp_is_bottom(value) && return value
+    completed === nothing || completed(ctx)
     _CppValue("", Nothing)
 end
 function _cpp_statement!(ctx, ex)
@@ -694,28 +964,29 @@ function _cpp_statement!(ctx, ex)
             return
         elseif ex.head in (:if, :elseif)
             condition = _cpp_boolean(ctx, _cpp_expr(ctx, ex.args[1]))
-            _cpp_branch_locals!(ctx, (ex.args[2], length(ex.args) == 3 ? ex.args[3] : nothing))
+            arms = ex.args[2:end]
+            length(arms) == 1 && _cpp_branch_unbound!(ctx, only(arms))
+            slots = length(arms) == 2 ? _cpp_branch_open!(ctx, arms) : _CppBranchLocal[]
             _cpp_line!(ctx, "if (" * condition * ") {")
-            child = _cpp_subcontext(ctx)
-            left = _cpp_body!(child, ex.args[2])
-            append!(ctx.lines, "  " .* child.lines)
-            append!(ctx.returns, child.returns)
             paths = Dict{Symbol,Any}[]
-            _cpp_is_bottom(left) || _cpp_exits(ex.args[2]) || push!(paths, child.locals)
-            right = nothing
-            if length(ex.args) == 3
-                _cpp_line!(ctx, "} else {")
+            bottom = length(arms) == 2
+            for (i, arm) in enumerate(arms)
+                i == 2 && _cpp_line!(ctx, "} else {")
                 child = _cpp_subcontext(ctx)
-                right = _cpp_body!(child, ex.args[3])
+                value = _cpp_body!(child, arm)
+                bottom &= _cpp_is_bottom(value)
+                if !(_cpp_is_bottom(value) || _cpp_exits(arm))
+                    _cpp_branch_epilogue!(child, slots)
+                    push!(paths, child.locals)
+                end
                 append!(ctx.lines, "  " .* child.lines)
                 append!(ctx.returns, child.returns)
-                _cpp_is_bottom(right) || _cpp_exits(ex.args[3]) || push!(paths, child.locals)
-            else
-                push!(paths, copy(ctx.locals))
             end
+            length(arms) == 1 && push!(paths, copy(ctx.locals))
             _cpp_line!(ctx, "}")
+            _cpp_branch_close!(ctx, slots, paths)
             _cpp_merge_owned!(ctx, paths)
-            return _cpp_is_bottom(left) && _cpp_is_bottom(right) ? _CppValue("", Union{}) : nothing
+            return bottom ? _CppValue("", Union{}) : nothing
         elseif ex.head === :for
             iterator = ex.args[1]
             iterator isa Expr && iterator.head === :(=) && iterator.args[1] isa Symbol ||
@@ -729,11 +1000,12 @@ function _cpp_statement!(ctx, ex)
             element = eltype(iterable.T)
             iterator_type = element <: Union{AbstractFloat,Integer,Bool} ? _cpp_type(element) : "auto&"
             _cpp_line!(ctx, "for (const " * iterator_type * " " * name * " : " * sequence * ") {")
-            child = _cpp_loop!(ctx) do
+            child = _cpp_loop!(ctx, ex) do
                 local child = _cpp_subcontext(ctx)
                 _cpp_shadow_locals!(child, ex.args[2]; keep = Set([iterator.args[1]]))
                 delete!(child.locals, iterator.args[1])
                 delete!(child.declarations, iterator.args[1])
+                delete!(child.pending, iterator.args[1])
                 _cpp_collect_declarations!(child, ex.args[2])
                 local iteration = _CppValue(name, eltype(iterable.T))
                 if haskey(child.declarations, iterator.args[1]) &&
@@ -763,7 +1035,7 @@ function _cpp_statement!(ctx, ex)
             _cpp_collect_declarations!(declarations, ex.args[1])
             isempty(declarations.declarations) || _cpp_error(ctx,
                 "local declarations in a while condition are not translated yet")
-            condition, child = _cpp_loop!(ctx) do
+            condition, child = _cpp_loop!(ctx, ex) do
                 local condition = _cpp_boolean(ctx, _cpp_lambda(ctx, ex.args[1]))
                 local child = _cpp_subcontext(ctx)
                 _cpp_shadow_locals!(child, ex.args[2])
@@ -868,6 +1140,7 @@ function _cpp_expr(ctx, ex)
                     push!(bound, name)
                     delete!(child.locals, name)
                     delete!(child.declarations, name)
+                    delete!(child.pending, name)
                     haskey(declared.declarations, name) &&
                         (child.declarations[name] = declared.declarations[name])
                 end
@@ -887,14 +1160,20 @@ function _cpp_expr(ctx, ex)
     elseif ex.head in (:if, :elseif)
         length(ex.args) == 3 || _cpp_error(ctx, "an if used as a value must have an else arm")
         condition = _cpp_boolean(ctx, _cpp_expr(ctx, ex.args[1]))
-        _cpp_branch_locals!(ctx, (ex.args[2], ex.args[3]); value = true)
-        left = _cpp_lambda(ctx, ex.args[2])
-        right = _cpp_lambda(ctx, ex.args[3])
+        slots = _cpp_branch_open!(ctx, (ex.args[2], ex.args[3]))
+        completing = Dict{Symbol,Any}[]
+        completed = isempty(slots) ? nothing : function (child)
+            _cpp_branch_epilogue!(child, slots)
+            push!(completing, child.locals)
+        end
+        left = _cpp_lambda(ctx, ex.args[2]; completed)
+        right = _cpp_lambda(ctx, ex.args[3]; completed)
+        _cpp_branch_close!(ctx, slots, completing)
         return _cpp_conditional(ctx, condition, left, right)
     elseif ex.head in (:&&, :||)
         left = _cpp_boolean(ctx, _cpp_expr(ctx, ex.args[1]))
         # The right operand runs on one path only, so its locals stay unassigned on the other.
-        _cpp_branch_locals!(ctx, (ex.args[2], nothing); value = true)
+        _cpp_branch_unbound!(ctx, ex.args[2])
         right = _cpp_boolean(ctx, _cpp_lambda(ctx, ex.args[2]))
         return _CppValue("(" * left * " " * string(ex.head) * " " * right * ")", Bool)
     elseif ex.head === :ref
@@ -1682,15 +1961,22 @@ function _cpp_plan_call(ctx, plan, args)
     _CppValue(_cpp_wrap(ctx, child.lines, result.T; owned = result.owned), result.T, result.owned)
 end
 
+# `RK_CPP_ALWAYS_INLINE` marks the portable runtime's small accessors. The
+# immediate closures are inlined into one entry function, and on a large one
+# GCC stops inlining calls when the function's growth limit is reached
+# (`--param large-function-growth`), even for an accessor declared `inline`: at
+# `-O2` every element access was then an out-of-line call.
 _cpp_inline_hint() = raw"""
 #ifndef REACTIVEKERNELS_CPP_INLINE_HINT_HPP
 #define REACTIVEKERNELS_CPP_INLINE_HINT_HPP
 #if defined(__GNUC__) || defined(__clang__)
 #define RK_CPP_INLINE_LAMBDA __attribute__((always_inline))
 #define RK_CPP_NOINLINE __attribute__((noinline))
+#define RK_CPP_ALWAYS_INLINE __attribute__((always_inline)) inline
 #else
 #define RK_CPP_INLINE_LAMBDA
 #define RK_CPP_NOINLINE
+#define RK_CPP_ALWAYS_INLINE inline
 #endif
 #endif
 """
@@ -2005,7 +2291,7 @@ function _cpp_source(p::Plan, types, name, runtime, gradient = (); entry = false
         types isa NamedTuple ? Any[get(types, v.name, valtype(v)) for v in p.have] : Any[types...]
     length(input_types) == length(p.have) || throw(ArgumentError("one type is required per HAVE input"))
     if _cpp_is_portable(ctx)
-        e = _cpp_source_portable(ctx, p, input_types, name, ports)
+        e = _cpp_resolve_branch_locals(ctx, _cpp_source_portable(ctx, p, input_types, name, ports))
         return entry ? e : e.source
     end
     args = String[]
@@ -2050,8 +2336,11 @@ function _cpp_source(p::Plan, types, name, runtime, gradient = (); entry = false
     end
     prototype = return_type * " " * string(name) * "(" * join(args, ", ") * ")"
     header = _cpp_c_header("", prototype, name)
-    "// Generated by ReactiveKernels.cpp_source.\n" * _cpp_header_source(header) * _cpp_runtime() * _cpp_feature_runtime(ctx) * _cpp_helper_text(ctx) *
+    _cpp_resolve_branch_locals(ctx, "// Generated by ReactiveKernels.cpp_source.\n" * _cpp_header_source(header) *
+        _cpp_runtime() * _cpp_feature_runtime(ctx) * _cpp_helper_text(ctx) *
         "\nextern \"C\" " *
         return_type * " " * string(name) * "(" * join(args, ", ") * ") {\n" *
-        join("  " .* _cpp_with_rule_slots(ctx.lines), "\n") * "\n}\n"
+        join("  " .* _cpp_with_rule_slots(ctx.lines), "\n") * "\n}\n")
 end
+_cpp_resolve_branch_locals(ctx, e::CppEntry) = CppEntry(e.name, _cpp_resolve_branch_locals(ctx, e.source),
+    e.inputs, e.want, e.result, e.result_names, e.gradient, e.record)

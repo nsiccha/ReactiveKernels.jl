@@ -16,9 +16,9 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
-## 0.1.363
+## 0.1.372
 
-Requires ReactiveKernels 0.1.560 and ReactiveKernelsDistributionKernels
+Requires ReactiveKernels 0.1.569 and ReactiveKernelsDistributionKernels
 0.1.25.
 
 - An inverse link written in a parameter slot reaches the law in the
@@ -91,6 +91,183 @@ Requires ReactiveKernels 0.1.560 and ReactiveKernelsDistributionKernels
 - An unweighted `LogNormal` response without censoring or truncation
   evaluates the part of its density that reads only the observations once at
   binding, as the count responses do.
+
+## 0.1.371
+
+`cpp_source` translates an ordered vector, `c ~ Ordered(d, n)`, which it
+refused before with a `CppEmissionError` naming `_ordered_constrain_kernel`.
+The C++ is Stan's ordered transform, step for step as native execution:
+`c[1] = u[1]`, `c[i] = c[i - 1] + exp(u[i])` in one loop whose length the
+entry reads when it runs, with the log Jacobian `sum(u[2:end])`. A length that
+is data, such as `n` or `length(levels(y)) - 1`, now keeps the transform, its
+Jacobian and its element prior at every length, 0 included, so the bindings of
+one program emit one source for every `n`; a binding with `n = 0` emitted
+another program before. Native values and gradients are unchanged.
+
+## 0.1.370
+
+A `@plate` cell's local computed from data alone, and read only by the cell's
+observation arguments, is skipped at a missing observation's row, as the
+arguments themselves are:
+
+```julia
+@plate for i in eachindex(y)
+    s = sqrt(x[i])
+    y[i] ~ Normal(b * s, 1.3)
+end
+```
+
+with `y[2] = missing` no longer evaluates `sqrt(x[2])`, so `x[2] = -1.0` no
+longer throws a `DomainError` while binding. Since 0.1.329 such a local has
+had a column of its own, which binding computed at every row. It still has
+that column and is still computed once, at preparation, at the rows where an
+observation reads it. A local that a public value or a latent prior's
+argument also reads is computed at every row, as the authored loop computes
+it there.
+
+## 0.1.369
+
+A simplex whose length is data, `w ~ Dirichlet(ones(K))` or `w ~
+Dirichlet(alpha)` with `alpha` bound, is one program for every length,
+1 included: a binding of length 1 runs the simplex transform of its zero
+coordinates, which gives `[1.0]` with log-Jacobian 0, instead of the constant
+`[1.0]`. Before, that binding's program had no transform, so the C++ source
+`cpp_source` emitted from it differed from every longer binding's and could
+not serve the program's other data sets. `cpp_source`, `jax_source` and
+`kernel_expr` now agree across lengths. A simplex of literal length 1,
+`Dirichlet([2.0])`, is still the constant. Values and gradients are unchanged.
+
+## 0.1.368
+
+`SamplerQuery` is an immutable struct, and a query whose program cannot fail
+numerically calls its kernel and gradient without an exception handler. On
+small models the two cost the public calls about 3 to 15 ns over calling the
+prepared kernel and gradient directly.
+
+- **Breaking:** `SamplerQuery` is no longer mutable: `ismutable(q)` is
+  `false`, and `===` compares contents. Its kernel, gradient and layout travel
+  with it, so a caller holding it in a local variable or an immutable field
+  passes them to each call as they are; a mutable holder made every call
+  gather the kernel's heap pointers again. `q.discrete = values` still sets the
+  integer state, which lives in a mutable cell the query shares with its
+  copies; `deepcopy` still gives an independent query. A caller that keeps a
+  query in a field of its own mutable struct now pays that gathering for the
+  whole query: keep it in an immutable holder. The query's internal `value`
+  field is gone.
+- `prepare_sampler` (and the Gibbs continuous target) decides whether the
+  program can throw a `ReactiveKernels.NumericalFailure`. It cannot when every
+  function, type and module the prepared program calls or holds (its compiled
+  body, operations and constants, and the closures the build defines for the
+  model) belongs to Base, the standard libraries, ReactiveKernels,
+  ReactiveKernelsPPL, ReactiveKernelsDistributionKernels, their extensions or
+  the packages they use, and it calls no ODE solve. A helper function or law
+  of the caller's (`LogDensity.(f, …)`), or a value of the caller's type, keeps
+  the handler and the `-Inf` / `NaN` answer. So does a query built from its
+  parts with `SamplerQuery(kernel, ad, layout)`. The check reads the program
+  once per preparation (milliseconds on small models).
+
+## 0.1.367
+
+The `:observations` query returns a number that a dotted `@plate` cell shares
+across its indices as that number again. Over a ragged plate,
+`y[i] .~ Normal.(m, sigma)` gives `obs.y.scale == sigma`, and
+`y[i] .~ Normal.(a, sigma)` gives a number for both `location` and `scale`,
+as do Student t and LogNormal cells and a number bound as data. Named
+parameters computed from such a number are numbers too:
+`y[i] .~ BernoulliLogit.(a)` gives a number for `logit` and `probability`,
+and `t[i] .~ Exponential.(s)` one for `scale`. From 0.1.290 on, the cell
+read every argument through a per-index column so that a shared vector
+broadcasts against each index's response, and these arguments came back as
+one copy per index: `[0.8, 0.8, 0.8]` for three indices, an empty
+vector for none. An argument that varies by index (`m`, `dose[i] * sigma`)
+keeps one value per index, and so does a shared array. Densities, their
+derivatives and the other queries are unchanged.
+
+Because the shared number no longer comes through a column over the
+response's indices, a binding that leaves the cell's response absent now
+answers `:observations`, as its refusal of the other presets advises: a
+prediction design that omits `yraw`, for a `y` gathered from it, gives the
+per-index locations and the shared scale. Before, the column read the absent
+`y`, and the query refused.
+
+## 0.1.366
+
+A top-level `@scan` seed or step takes a function passed as a value and a
+dotted call, as Julia and a `@scan` in a `@plate` cell do:
+`p[t] = r * sum(abs2, p[(t - 2):(t - 1)])`, `sum(exp.(p[(t - 2):(t - 1)]))`,
+`map(logistic, …)` and `sum(Base.abs2, …)`, in seeds, steps, centered steps
+(`h[t] ~ Normal(sum(abs2, …), s)`) and an innovation's argument. Before,
+`build_kernel` refused them with ``step leaf `abs2` is not a scalar parameter
+or definition or supplied data value``. The function is the one a call of
+that name calls; `logistic` passed as a value is the inverse link, as when
+called. A model value of the same name still shadows it, and a name that is
+neither a model value nor a function is still refused by name.
+
+## 0.1.365
+
+A caller-owned law (`LogDensity(f, …)`, a type with a `sampling_logdensity`
+method, a `@kernel` density) on a definition that reads a sampled value and
+no observed data is a density factor, as a built-in family there already is
+(user decision `1bbkgdx`): `d ~ LogDensity(f, a)` adds `f(d, a)` to `prior`,
+and `d .~ LogDensity.(f, a)` adds the sum over `d`'s entries, whatever shape
+the graph computes for `d`. `density_factors` catalogues it as a `:prior`
+event at site `d`. Conditioning `d` by name (`lower_rkppl(…; conditioned =
+(:d,))`, or `bind_data(plan, data; conditioned = (:d,))`) counts it in
+`likelihood` and `:pointwise` instead. A change-of-variables term, a soft
+constraint or a penalty on a derived value is so stated in `prior`.
+
+**Breaking:** such a statement counted in `likelihood` and `:pointwise`
+before, and its dotted form was refused unless lowering proved `d` a vector
+from data shapes (`d = b .+ x`). A model that needs the old role conditions
+`d` by name. A definition of data alone, or one that reads observed data, is
+observed as before, and so is a caller-owned law on bound data.
+`from_wren` conditions the term of a top-level `@addloglikelihood` that reads
+a parameter, so it still counts in `likelihood`, as in Wren; such a
+translation is a bound plan even when the model observes nothing else, so
+`bind_data(from_wren(model))` fails there with a `MethodError`. Pass the
+result to `build_kernel` and the `prepare_*` queries, which take either.
+
+## 0.1.364
+
+`cpp_entry(built, plan; want, name, gradient)` returns the portable C++ entry
+of a built `@rkppl` program as a `ReactiveKernels.CppEntry`, translated once:
+its `source` is what `cpp_source(built, plan; want, name, gradient)` returns,
+and ReactiveKernels' `cpp_header`, `cpp_r_bindings`, `cpp_r_registration` and
+`cpp_wasm_bindings` write its header and its R `.Call` and WebAssembly
+bindings from it, as for a kernel's entry. `plan` may also be the binding, as
+for `cpp_source`. `cpp_r_bindings(built, plan; kwargs...)` and
+`cpp_wasm_bindings(built, plan; kwargs...)` bind one entry directly.
+`cpp_source(built, plan)` is unchanged.
+
+## 0.1.363
+
+The rows of an array gathered per observation times a vector,
+`mu = a .+ b[g, :] * sd` or `B[:, g]' * w`, in a definition or directly in a
+response argument, are again Julia's matrix-vector product with one value per
+observation, and binding checks the gathered index again: a positional gather
+refuses a non-integer or non-positive index with a `ContractValidationError`.
+Since 0.1.290 such a product in arithmetic over declared values took Base's
+`*` and was read as one model-level call, so its index went unchecked and the
+model was later refused at lowering ("derived column is scalar-valued").
+
+A `@plate` cell's bound that is a model value, the same number in every cell
+and every binding, is one bound again, as a literal is:
+`w[i] ~ restricted(Normal(0, s[i]), 0.0, c)` with `c = 2.0`, or with a
+model's own `Inf = 2.0` that shadows Base's (0.1.301), takes the interval
+transform on (0, 2). Since 0.1.345 such a bound was one copy per cell, which
+took the per-element transform: the same values, but its layout entry's
+transform was `:bounded` instead of `:interval`. A cell's own bounds
+(`lo[i]`) and a bound read from data (`h`) still take the per-element
+transform, which the program reads per binding, so one program serves every
+value.
+
+A cell argument read from a data column that is shorter than the cell's
+range, `n2` with three entries in `k2[i] ~ Binomial(n2[i], theta)` over
+`eachindex(k2)` with five, is refused at binding as "indexed operand n2 does
+not cover the authored response range" again. Since the cell checks such an
+argument as one number in a private column of its own (0.1.289), the
+refusal was `data definition ##_rkppl_selected#… failed to evaluate:
+BoundsError…`, which named neither the column nor the range.
 
 ## 0.1.362
 

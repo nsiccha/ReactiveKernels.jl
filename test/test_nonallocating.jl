@@ -1214,41 +1214,42 @@ end
     end
 
     @testset "partitioned lane gathers reuse their cache" begin
-        gather = ReactiveKernels._LaneGather(4)
+        gather = ReactiveKernels._LaneGather()
+        n = Ref(4)
         x = [10.0, 20.0, 30.0, 40.0]
         lanes = [3, 1, 4]
         cache = Vector{Float64}(undef, 3)
-        out = MutatingFunctions.apply!!(cache, gather, x, lanes)
+        out = MutatingFunctions.apply!!(cache, gather, x, lanes, n)
         @test out === cache
         @test out == x[lanes]
         # A singleton argument fills (the twin's `x[ones(...)]` branch),
         # even for out-of-range lane indices that would throw on a gather.
         solo = [7.0]
         fill_cache = Vector{Float64}(undef, 2)
-        filled = MutatingFunctions.apply!!(fill_cache, gather, solo, [9, 9])
+        filled = MutatingFunctions.apply!!(fill_cache, gather, solo, [9, 9], n)
         @test filled === fill_cache
         @test filled == [7.0, 7.0]
         # A lane-count change resizes the owned destination.
         wrong = Vector{Float64}(undef, 1)
-        @test MutatingFunctions.apply!!(wrong, gather, x, lanes) === wrong
+        @test MutatingFunctions.apply!!(wrong, gather, x, lanes, n) === wrong
         @test wrong == x[lanes]
-        @test MutatingFunctions.apply!!(wrong, gather, solo, [9, 9]) === wrong
+        @test MutatingFunctions.apply!!(wrong, gather, solo, [9, 9], n) === wrong
         @test wrong == [7.0, 7.0]
         # The twin's errors survive the rule unchanged.
         @test_throws DimensionMismatch MutatingFunctions.apply!!(
-            cache, gather, [1.0, 2.0], lanes)
-        @test_throws DimensionMismatch gather([1.0, 2.0], lanes)
+            cache, gather, [1.0, 2.0], lanes, n)
+        @test_throws DimensionMismatch gather([1.0, 2.0], lanes, n)
         oob_cache = Vector{Float64}(undef, 2)
         @test_throws BoundsError MutatingFunctions.apply!!(
-            oob_cache, gather, x, [1, 99])
+            oob_cache, gather, x, [1, 99], n)
         # Bool lanes take the twin's mask selection, never positional indexing.
         mask = [true, false, true, false]
-        @test MutatingFunctions.apply!!(cache, gather, x, mask) ==
-            gather(x, mask) == [10.0, 30.0]
+        @test MutatingFunctions.apply!!(cache, gather, x, mask, n) ==
+            gather(x, mask, n) == [10.0, 30.0]
         # Scalar arguments pass through untouched.
-        @test MutatingFunctions.apply!!(cache, gather, 2.0, lanes) == 2.0
+        @test MutatingFunctions.apply!!(cache, gather, 2.0, lanes, n) == 2.0
         # Steady-state reuse allocates nothing.
-        @test (@allocated MutatingFunctions.apply!!(cache, gather, x, lanes)) == 0
+        @test (@allocated MutatingFunctions.apply!!(cache, gather, x, lanes, n)) == 0
     end
 
     @testset "read-only parameter gathers never become writable caches" begin

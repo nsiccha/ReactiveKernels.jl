@@ -104,7 +104,7 @@ function prepare_gibbs(built, plan::StructuralPlan, u0::AbstractVector;
             have=_query_have(plan), want=:_ppl_gibbs_density,
             bound=_query_bound(plan), exemplars=exemplar, on_error)
         prep = Base.invokelatest(prepare_ad, kern, backend, exemplar...; active=:unconstrained)
-        SamplerQuery(kern, prep, layout, deepcopy(discrete))
+        _sampler_query(kern, prep, layout, deepcopy(discrete), _numerical_failure_possible(kern))
     end
     integers = map(groups) do group
         indices = [only(findall(==(name), authored)) for name in group]

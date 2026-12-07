@@ -4167,7 +4167,7 @@ _plate_lane_branch_names_fit(names) = allunique(names)
 # over shared values alone run at the first cell that takes the arm.
 function _plate_lane_arm_form(spec, names, shared)
     armplan = _plate_arm_shared_plan(spec, shared)
-    fits = all(port -> port.name in names, armplan.have) &&
+    fits = all(port -> (name = port.name; name isa Symbol && name in names), armplan.have) &&
         !any(port -> canon_id(armplan.graph, port.id) ==
                      canon_id(armplan.graph, only(armplan.want).id),
              armplan.have) &&
@@ -10966,7 +10966,9 @@ _externalize_bound_array_body(f, positions, values) = nothing
 function _externalize_bound_array_body(
         f::Union{RuntimeGeneratedFunctions.RuntimeGeneratedFunction,
                  _PrecompileWarmFunction}, positions, values)
-    ast = deepcopy(_program_expression(f))
+    # A program may hold a module as a value (an update's `^` reads
+    # `Core.getglobal(<module>, :^)`), which `deepcopy` refuses.
+    ast = _deepcopy_code(_program_expression(f), IdDict())
     operands = Symbol[]
     loads = Dict{Int,Any}()
     for (index, value) in zip(positions, values)

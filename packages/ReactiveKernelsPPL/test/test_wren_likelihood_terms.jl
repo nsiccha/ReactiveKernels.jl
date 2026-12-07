@@ -32,14 +32,21 @@ using .WrenOnly: likelihood_terms, score
         definitions = [s.args[1] for s in source.args if Meta.isexpr(s, :(=), 2)]
         @test length(definitions) == length(unique(definitions))
         @test :_wren_loglikelihood_1 ∉ definitions
-        bound = bind_data(from_wren(model))
+        # Each term reading `x` is a factor on its value, conditioned so it
+        # counts in `likelihood` as in Wren; the data-only `offset` is an
+        # observation already.
+        bound = from_wren(model)
+        @test count(f -> f.name in bound.conditioned, bound.factors) == 2
         built = build_kernel(bound)
         @test coordinate_names(built.layout) == [:x]
         push!(programs, Base.remove_linenums!(deepcopy(kernel_expr(bound, built.layout))))
-        queries = map(cut -> prepare_query(built, bound, cut), (:sampler, :prior, :likelihood))
+        queries = map(cut -> prepare_query(built, bound, cut),
+            (:sampler, :prior, :likelihood, :pointwise))
         for x in (-0.3, 0.6)
             u = unconstrain(built.layout, (; x))
-            joint, prior, likelihood = map(q -> Base.invokelatest(q, u), queries)
+            joint, prior, likelihood, pointwise = map(q -> Base.invokelatest(q, u), queries)
+            @test length(pointwise) == 3
+            @test sum(values(pointwise)) ≈ likelihood rtol=1e-12
             expected_likelihood = score(x, y) - 0.7 - abs2(x + 0.2)
             reference = WrenCore.logjoint(model, WrenCore.VarNamedTuple(; x))
             @test joint ≈ reference rtol=1e-12

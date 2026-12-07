@@ -1330,7 +1330,15 @@ function _rw_plate_expr(ex, plate, ctx, env)
     # Before the cell's vector forms are chosen: they read its final statements.
     foreach(body -> _rw_restore_named!(body, ctx), rewritten)
     if ctx.vectorize_cells && plate.simd
-        map!(_vectorize_cell, rewritten, rewritten)
+        # Native tables hold each recipe's callable; the nonallocating
+        # lowering also appends its decomposition steps as callables directly.
+        function callable(callee)
+            k = _callable_slot(callee)
+            k !== nothing && 1 <= k <= length(ctx.recipes) || return nothing
+            r = ctx.recipes[k]
+            Some(r isa Recipe ? _recipe_table_entry(r) : r)
+        end
+        map!(body -> _vectorize_cell(body, callable), rewritten, rewritten)
     end
     result = plate.replace(rewritten)
     isempty(loop.prelude) && return result
@@ -2055,7 +2063,9 @@ function _stable_rewrites(ast::Expr, recipes::Tuple,
     _rw_restore_named!(body, ctx)
     body == ast.args[2] && return ast
     # A cell counts its own names (`_rw_cell_counts`).
-    foreach(group -> foreach(name -> counts[name] = 1, group.names), ctx.named)
+    for group in ctx.named, name in (group::_RwNamed).names
+        counts[name] = 1
+    end
     while _rw_drop_dead!(body, ctx, _rw_reads!(Dict{Symbol,Int}(), body))
     end
     Expr(ast.head, ast.args[1], body)

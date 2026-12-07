@@ -172,3 +172,75 @@ end
         @test Base.invokelatest(prepare_query(built, changed, :pointwise), [0.3]).y ≈ expected
     end
 end
+
+@testset "a missing observation's cell skips the data-only locals of its arguments" begin
+    # `s` reads data only, so it keeps a column of its own that binding computes
+    # once ("a data-only cell local is computed once, at preparation",
+    # test_cell_query.jl). Only the observation's argument reads it, so a
+    # missing cell skips it, as it skips the parameter-dependent local of the
+    # testset above: x[2] = -1.0 has no square root.
+    model = @rkppl begin
+        b ~ Normal(0, 1)
+        @plate for i in eachindex(y)
+            s = sqrt(x[i])
+            t = 2 * s
+            y[i] ~ Normal(b * t, 1.3)
+        end
+    end
+    backend = AutoEnzyme(; mode = Enzyme.Reverse)
+    normal_logpdf(y, mu, sigma) = -log(2pi) / 2 - log(sigma) - (y - mu)^2 / (2sigma^2)
+    n = 5
+    x = collect(range(0.2, 1.4; length = n))
+    x[2] = -1.0
+    y = Union{Missing,Float64}[0.1i for i in 1:n]
+    y[2] = missing
+    u = [0.3]
+    expected(x, y) = [ismissing(y[i]) ? 0.0 : normal_logpdf(y[i], 2u[1] * sqrt(x[i]), 1.3)
+        for i in eachindex(y)]
+    plan = model(; x) | (; y)
+    built = build_kernel(plan)
+    @test Base.invokelatest(prepare_query(built, plan, :pointwise), u).y ≈ expected(x, y)
+    sampler = prepare_sampler(built, plan, u; backend)
+    g = similar(u)
+    value, _ = sampler_value_and_gradient!(sampler, g, u)
+    @test value ≈ normal_logpdf(u[1], 0.0, 1.0) + sum(expected(x, y))
+    @test g[1] ≈ -u[1] + sum((y[i] - 2u[1] * sqrt(x[i])) * 2sqrt(x[i]) / 1.3^2
+        for i in 1:n if i != 2)
+    cell = prepare_cell_sampler(built, plan, :y, u; backend)
+    @test [first(cell_value_and_gradient!(cell, g, u, i)) for i in 1:n] ≈ expected(x, y)
+    # The guard reads the bound mask: a changed mask keeps the program, and its
+    # new missing row skips the invalid square root instead.
+    changed_x, changed_y = copy(x), copy(y)
+    changed_x[2], changed_x[4] = 0.5, -1.0
+    changed_y[2], changed_y[4] = 0.2, missing
+    changed = model(; x = changed_x) | (; y = changed_y)
+    @test ReactiveKernelsPPL._same_program(built.program, build_kernel(changed).program)
+    @test Base.invokelatest(prepare_query(built, changed, :pointwise), u).y ≈
+        expected(changed_x, changed_y)
+
+    # A local that holds a vector per cell keeps concrete storage: the skipped
+    # rows hold a present row's vector, which no reader reads.
+    model_vector = @rkppl begin
+        c ~ Normal(0, 1)
+        @plate for i in eachindex(y)
+            v = q[i] .* 2
+            y[i] ~ Normal(c * sum(v), 1.3)
+        end
+    end
+    q = [collect(0.1 .* (1:k)) for k in (2, 3, 1, 2, 2)]
+    vector_plan = model_vector(; q) | (; y)
+    exprs, vector_defs = ReactiveKernelsPPL._definition_exprs(vector_plan)
+    lookup = ReactiveKernelsPPL._definition_lookup(vector_plan, vector_plan.columns,
+        exprs, vector_defs, Dict{Symbol,Any}())
+    local_column = only(d.name for d in vector_plan.derived if haskey(exprs, d.name) &&
+        ReactiveKernelsPPL._is_observed_cell_local(d.name))
+    @test lookup(local_column) isa Vector{Vector{Float64}}
+    vector_expected = [ismissing(y[i]) ? 0.0 :
+        normal_logpdf(y[i], u[1] * sum(2 .* q[i]), 1.3) for i in 1:n]
+    vector_built = build_kernel(vector_plan)
+    @test Base.invokelatest(prepare_query(vector_built, vector_plan, :pointwise), u).y ≈
+        vector_expected
+    vector_sampler = prepare_sampler(vector_built, vector_plan, u; backend)
+    @test first(sampler_value_and_gradient!(vector_sampler, g, u)) ≈
+        normal_logpdf(u[1], 0.0, 1.0) + sum(vector_expected)
+end

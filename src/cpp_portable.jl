@@ -52,9 +52,16 @@ _cpp_portable_runtime() = _cpp_inline_hint() * raw"""
 #include <type_traits>
 #include <initializer_list>
 namespace rk_cpp {
+// Small accessors are RK_CPP_ALWAYS_INLINE: an entry inlines its closures into
+// one large function, where GCC would otherwise leave each access a call.
+// Each array the call allocates is one block: this owner header, padded to the
+// strictest fundamental alignment, then the elements (`data`). One allocation
+// and one free per array; the owners link the call's blocks newest first.
 struct owner { void* data; owner* next; };
 struct context { int error; owner* first; };
-inline int64_t checked_size_add(context& ctx, int64_t a, int64_t b) {
+constexpr size_t owner_header = (sizeof(owner) + alignof(std::max_align_t) - 1)
+                                / alignof(std::max_align_t) * alignof(std::max_align_t);
+RK_CPP_ALWAYS_INLINE int64_t checked_size_add(context& ctx, int64_t a, int64_t b) {
   if (ctx.error) return 0;
   if (a < 0 || b < 0 || a > INT64_MAX - b) { ctx.error = 8; return 0; }
   return a + b;
@@ -63,7 +70,7 @@ inline void release(context& ctx) {
   owner* current = ctx.first;
   while (current) {
     owner* next = current->next;
-    std::free(current->data); std::free(current); current = next;
+    std::free(current); current = next;
   }
   ctx.first = nullptr;
 }
@@ -89,7 +96,7 @@ template<class... R> void release_to(context& ctx, owner* mark, const R&... root
     owner* current = *link;
     if ((holds(roots, current->data) || ...)) { link = &current->next; continue; }
     *link = current->next;
-    std::free(current->data); std::free(current);
+    std::free(current);
   }
 }
 template<class T> struct array;
@@ -107,8 +114,8 @@ template<class T> struct array {
   T* end() const { return n == 0 ? data : data + n; }
 };
 template<class T> view<T>::view(const array<T>& a) : data(a.data), n(a.n) {}
-template<class T> const T* data_of(const view<T>& a) { return a.data; }
-template<class T> const T* data_of(const array<T>& a) { return a.data; }
+template<class T> RK_CPP_ALWAYS_INLINE const T* data_of(const view<T>& a) { return a.data; }
+template<class T> RK_CPP_ALWAYS_INLINE const T* data_of(const array<T>& a) { return a.data; }
 struct range {
   int64_t first, last;
   struct iterator {
@@ -120,35 +127,35 @@ struct range {
   iterator begin() const { return {first, last, last < first}; }
   iterator end() const { return {0, 0, true}; }
 };
-template<class T> int64_t length(context&, const view<T>& a) { return a.n; }
-template<class T> int64_t length(context&, const array<T>& a) { return a.n; }
-inline int64_t length(context& ctx, const range& a) {
+template<class T> RK_CPP_ALWAYS_INLINE int64_t length(context&, const view<T>& a) { return a.n; }
+template<class T> RK_CPP_ALWAYS_INLINE int64_t length(context&, const array<T>& a) { return a.n; }
+RK_CPP_ALWAYS_INLINE int64_t length(context& ctx, const range& a) {
   if (ctx.error || a.last < a.first) return 0;
   uint64_t d = static_cast<uint64_t>(a.last) - static_cast<uint64_t>(a.first);
   if (d >= static_cast<uint64_t>(INT64_MAX)) { ctx.error = 8; return 0; }
   return static_cast<int64_t>(d) + 1;
 }
-inline int64_t broadcast_length(context& ctx, int64_t a, int64_t b) {
+RK_CPP_ALWAYS_INLINE int64_t broadcast_length(context& ctx, int64_t a, int64_t b) {
   if (ctx.error) return 0;
   if (a == b || b == 1) return a;
   if (a == 1) return b;
   ctx.error = 1; return 0;
 }
-template<class T> T get(context& ctx, const view<T>& a, int64_t i) {
+template<class T> RK_CPP_ALWAYS_INLINE T get(context& ctx, const view<T>& a, int64_t i) {
   if (ctx.error) return T{};
   if (i < 1 || i > a.n) { ctx.error = 3; return T{}; }
   return a.data[i-1];
 }
-template<class T> T get(context& ctx, const array<T>& a, int64_t i) {
+template<class T> RK_CPP_ALWAYS_INLINE T get(context& ctx, const array<T>& a, int64_t i) {
   return get(ctx, view<T>{a.data, a.n}, i);
 }
-inline int64_t get(context& ctx, const range& a, int64_t i) {
+RK_CPP_ALWAYS_INLINE int64_t get(context& ctx, const range& a, int64_t i) {
   int64_t n = length(ctx, a);
   if (ctx.error) return 0;
   if (i < 1 || i > n) { ctx.error = 3; return 0; }
   return a.first + (i - 1);
 }
-template<class T> void store(context& ctx, const array<T>& a, int64_t i, T value) {
+template<class T> RK_CPP_ALWAYS_INLINE void store(context& ctx, const array<T>& a, int64_t i, T value) {
   if (ctx.error) return;
   if (i < 1 || i > a.n) { ctx.error = 3; return; }
   a.data[i-1] = value;
@@ -159,10 +166,12 @@ template<class T> array<T> filled(context& ctx, int64_t n, T value) {
     ctx.error = 2; return {nullptr, 0};
   }
   if (n == 0) return {nullptr, 0};
-  owner* slot = static_cast<owner*>(std::malloc(sizeof(owner)));
-  if (!slot) { ctx.error = 5; return {nullptr, 0}; }
-  T* data = static_cast<T*>(std::malloc(static_cast<size_t>(n) * sizeof(T)));
-  if (!data) { std::free(slot); ctx.error = 5; return {nullptr, 0}; }
+  size_t bytes = static_cast<size_t>(n) * sizeof(T);
+  if (bytes > SIZE_MAX - owner_header) { ctx.error = 2; return {nullptr, 0}; }
+  unsigned char* block = static_cast<unsigned char*>(std::malloc(owner_header + bytes));
+  if (!block) { ctx.error = 5; return {nullptr, 0}; }
+  owner* slot = reinterpret_cast<owner*>(block);
+  T* data = reinterpret_cast<T*>(block + owner_header);
   slot->data = data; slot->next = ctx.first; ctx.first = slot;
   for (int64_t i = 0; i < n; ++i) data[i] = value;
   return {data, n};
@@ -181,27 +190,27 @@ template<class T> array<T> copy(context& ctx, const view<T>& a) {
 template<class T> array<T> copy(context& ctx, const array<T>& a) {
   return copy(ctx, view<T>{a.data, a.n});
 }
-template<class T> view<T> prefix(context& ctx, const array<T>& a, int64_t n) {
+template<class T> RK_CPP_ALWAYS_INLINE view<T> prefix(context& ctx, const array<T>& a, int64_t n) {
   if (ctx.error) return {nullptr, 0};
   if (n < 0 || n > a.n) { ctx.error = 3; return {nullptr, 0}; }
   return {a.data, n};
 }
-template<class T, class A, class B> T add(A a, B b) {
+template<class T, class A, class B> RK_CPP_ALWAYS_INLINE T add(A a, B b) {
   using U = typename std::make_unsigned<T>::type;
   return static_cast<T>(static_cast<U>(a) + static_cast<U>(b));
 }
-template<class T, class A, class B> T subtract(A a, B b) {
+template<class T, class A, class B> RK_CPP_ALWAYS_INLINE T subtract(A a, B b) {
   using U = typename std::make_unsigned<T>::type;
   return static_cast<T>(static_cast<U>(a) - static_cast<U>(b));
 }
-template<class T, class A, class B> T multiply(A a, B b) {
+template<class T, class A, class B> RK_CPP_ALWAYS_INLINE T multiply(A a, B b) {
   if constexpr (std::is_same<T, bool>::value) return a && b;
   else {
     using U = typename std::make_unsigned<T>::type;
     return static_cast<T>(static_cast<U>(a) * static_cast<U>(b));
   }
 }
-template<class T> T absolute(T x) {
+template<class T> RK_CPP_ALWAYS_INLINE T absolute(T x) {
   if constexpr (std::is_same<T, bool>::value) return x;
   else return x < 0 ? subtract<T>(0, x) : x;
 }
@@ -221,7 +230,7 @@ template<class T, class A> T prod(const A& a) {
   }
   return result;
 }
-template<class T> T min(std::initializer_list<T> args) {
+template<class T> RK_CPP_ALWAYS_INLINE T min(std::initializer_list<T> args) {
   auto it = args.begin(); T value = *it++;
   for (; it != args.end(); ++it) {
     if constexpr (std::is_floating_point<T>::value) {
@@ -233,7 +242,7 @@ template<class T> T min(std::initializer_list<T> args) {
   }
   return value;
 }
-template<class T> T max(std::initializer_list<T> args) {
+template<class T> RK_CPP_ALWAYS_INLINE T max(std::initializer_list<T> args) {
   auto it = args.begin(); T value = *it++;
   for (; it != args.end(); ++it) {
     if constexpr (std::is_floating_point<T>::value) {
@@ -247,14 +256,14 @@ template<class T> T max(std::initializer_list<T> args) {
 }
 // Whether the integer x is a value of the integer type T, compared by value
 // whatever the signedness of either type.
-template<class T, class U> bool integer_fits(U x) {
+template<class T, class U> RK_CPP_ALWAYS_INLINE bool integer_fits(U x) {
   if constexpr (std::is_signed<U>::value) {
     if (x < 0) return std::is_signed<T>::value &&
       static_cast<intmax_t>(x) >= static_cast<intmax_t>(std::numeric_limits<T>::min());
   }
   return static_cast<uintmax_t>(x) <= static_cast<uintmax_t>(std::numeric_limits<T>::max());
 }
-template<class T, class U> T convert_integer(context& ctx, U x) {
+template<class T, class U> RK_CPP_ALWAYS_INLINE T convert_integer(context& ctx, U x) {
   if (ctx.error) return T{};
   if constexpr (std::is_integral<U>::value) {
     if (!integer_fits<T>(x)) { ctx.error = 7; return T{}; }
@@ -270,48 +279,48 @@ template<class T, class U> T convert_integer(context& ctx, U x) {
   }
   return static_cast<T>(x);
 }
-template<class T, class U> T power(context& ctx, T x, U y) {
+template<class T, class U> RK_CPP_ALWAYS_INLINE T power(context& ctx, T x, U y) {
   if (ctx.error) return T{};
   if (x < 0 && std::trunc(y) != y) { ctx.error = 4; return T{}; }
   return std::pow(x, y);
 }
-template<class T> auto log(context& ctx, T x) {
+template<class T> RK_CPP_ALWAYS_INLINE auto log(context& ctx, T x) {
   using R = decltype(std::log(x));
   if (ctx.error) return R{};
   if (x < 0) { ctx.error = 4; return R{}; }
   return std::log(x);
 }
-template<class T> auto log1p(context& ctx, T x) {
+template<class T> RK_CPP_ALWAYS_INLINE auto log1p(context& ctx, T x) {
   using R = decltype(std::log1p(x));
   if (ctx.error) return R{};
   if (x < -1) { ctx.error = 4; return R{}; }
   return std::log1p(x);
 }
-template<class T> auto sqrt(context& ctx, T x) {
+template<class T> RK_CPP_ALWAYS_INLINE auto sqrt(context& ctx, T x) {
   using R = decltype(std::sqrt(x));
   if (ctx.error) return R{};
   if (x < 0) { ctx.error = 4; return R{}; }
   return std::sqrt(x);
 }
-template<class T> auto sin(context& ctx, T x) {
+template<class T> RK_CPP_ALWAYS_INLINE auto sin(context& ctx, T x) {
   using R = decltype(std::sin(x));
   if (ctx.error) return R{};
   if (std::isinf(x)) { ctx.error = 4; return R{}; }
   return std::sin(x);
 }
-template<class T> auto cos(context& ctx, T x) {
+template<class T> RK_CPP_ALWAYS_INLINE auto cos(context& ctx, T x) {
   using R = decltype(std::cos(x));
   if (ctx.error) return R{};
   if (std::isinf(x)) { ctx.error = 4; return R{}; }
   return std::cos(x);
 }
-template<class T> auto tan(context& ctx, T x) {
+template<class T> RK_CPP_ALWAYS_INLINE auto tan(context& ctx, T x) {
   using R = decltype(std::tan(x));
   if (ctx.error) return R{};
   if (std::isinf(x)) { ctx.error = 4; return R{}; }
   return std::tan(x);
 }
-template<class T> auto loggamma(context& ctx, T x) {
+template<class T> RK_CPP_ALWAYS_INLINE auto loggamma(context& ctx, T x) {
   using R = decltype(std::lgamma(x));
   if (ctx.error) return R{};
   if (x < 0 && std::floor(x) != x && std::signbit(std::tgamma(x))) { ctx.error = 4; return R{}; }
@@ -341,7 +350,8 @@ end
 # scalars keeps its code. Helper bodies are inlined text, and generated rule
 # adapters own their context. A name missing from this list would only keep
 # that loop's storage until the call returns.
-const _CPP_ALLOCATING_CALLS = ("rk_cpp::filled", "rk_cpp::copy", "rk_cpp::array_values", "rk_cpp::ode_rk45")
+const _CPP_ALLOCATING_CALLS = ("rk_cpp::filled", "rk_cpp::copy", "rk_cpp::array_values", "rk_cpp::ode_rk45",
+                                "rk_cpp::matrix_vector")
 _cpp_may_allocate(code::AbstractString) = any(f -> occursin(f, code), _CPP_ALLOCATING_CALLS)
 _cpp_may_allocate(code) = any(_cpp_may_allocate, code)
 function _cpp_loop_mark!(ctx, code...)
@@ -422,8 +432,7 @@ function _cpp_portable_export(ctx, inputs, result, name, want, ports = ())
     entry = ""
     derivatives = Pair{Symbol,String}[]
     if !isempty(ports)
-        :value_and_gradient in ctx.features && _cpp_error(ctx, "a source with a gradient entry ",
-            "cannot call an ad_value_and_gradient_kernel: Enzyme would differentiate a nested Enzyme call")
+        _cpp_gradient_nested_check(ctx)
         derivatives, gradient_prototype, entry = _cpp_gradient_entry(ctx, name, inputs, ports, result.T, output)
         prototypes *= ";\n" * gradient_prototype
         _cpp_enzyme_digamma!(ctx)

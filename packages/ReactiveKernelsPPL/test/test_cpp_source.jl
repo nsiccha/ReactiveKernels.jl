@@ -115,6 +115,14 @@ end
     gbuilt = build_kernel(gathers)
     alpha, sx = [1.0, 2.0, 3.0, 0.5], [0.5, 1.0, 2.0, -1.0]
     simplex = CPP_SIMPLEX(; alpha, x = sx) | (; y)
+    # A simplex of data length 1 is the same program: its transform reads
+    # `length(alpha) - 1` coordinates, here none, and gives `[1.0]` (snag
+    # `rkppl-cpp-simple-93bbe419`; it was the constant `[1.0]` before).
+    single = CPP_SIMPLEX(; alpha = [2.0], x = [0.7]) | (; y)
+    @test cpp_source(build_kernel(single), single; name = :simplex_lp) ==
+        cpp_source(build_kernel(simplex), simplex; name = :simplex_lp)
+    @test prepare_query(build_kernel(single), single, :sampler)(Float64[]) ≈
+        sum(@. -(y - 0.7)^2 / 2 - log(2π) / 2) rtol = 1e-13
     # Two positions the binding computes, `1:(on != 0 ? K : 0)` and `1:n`: the
     # data entry returns them as integer vectors in a record, and the other
     # entries take them as integer vectors.
@@ -210,6 +218,11 @@ end
                     @test call(u, alpha) == 0
                     @test value[] ≈ native(u) rtol = 1e-13
                 end
+                # The same entry for a simplex of length 1: no coordinates.
+                @test ccall(simplex_lp, Cint, (Ptr{Cdouble}, Int64, Ptr{Cdouble}, Int64,
+                    Ptr{Cdouble}, Int64, Ptr{Cdouble}, Int64, Ref{Cdouble}),
+                    Float64[], 0, [2.0], 1, [0.7], 1, y, length(y), value) == 0
+                @test value[] ≈ prepare_query(build_kernel(single), single, :sampler)(Float64[]) rtol = 1e-13
                 # An entry that underflows to 0 gives `0 * log(0)`, NaN, as natively.
                 @test call([-800.0, 2.0, 0.1], alpha) == 0
                 @test isnan(value[]) && isnan(native([-800.0, 2.0, 0.1]))
@@ -293,6 +306,141 @@ end
             finally
                 Libdl.dlclose(handle)
             end
+        end
+    end
+end
+
+# The entry of a built program as a `CppEntry`, from which ReactiveKernels
+# writes the R and WebAssembly bindings (snag `rkppl-cpp-entry-0fcd19c2`): the
+# cut `cpp_source` translates, translated once.
+@testset "cpp_entry of a built @rkppl program: entries and bindings" begin
+    bound = cpp_toy()
+    built = build_kernel(bound)
+    lp = cpp_entry(built, bound; name = :toy_lp, gradient = :unconstrained)
+    traj = cpp_entry(built, bound; want = :traj, name = :toy_traj)
+    data = cpp_entry(built, bound; want = :data, name = :toy_data)
+    @test lp isa CppEntry && traj isa CppEntry && data isa CppEntry
+    # Its source is `cpp_source`'s, for every kind of entry.
+    @test lp.source == cpp_source(built, bound; name = :toy_lp, gradient = :unconstrained)
+    @test traj.source == cpp_source(built, bound; want = :traj, name = :toy_traj)
+    @test data.source == cpp_source(built, bound; want = :data, name = :toy_data)
+    @test cpp_header(lp) == cpp_header(built, bound; name = :toy_lp, gradient = :unconstrained)
+    # The inputs are the model's own names, as the header's, and the gradient
+    # is with respect to `unconstrained`.
+    @test [i.port for i in lp.inputs] == [:unconstrained, :K, :cases, :hi, :lo, :x, :y, :lnrm]
+    @test first.(lp.gradient) == [:unconstrained]
+    @test lp.want === :sampler && traj.want === :traj
+    # A binding is the plan `bind_data` lowers it to.
+    binding = CPP_BOUNDS(; lo = [0.0, 0.1], hi = [Inf, 2.0], y = [0.3, 0.5])
+    @test cpp_entry(build_kernel(binding), binding; name = :bounds_lp).source ==
+        cpp_entry(build_kernel(binding), bind_data(binding); name = :bounds_lp).source ==
+        cpp_source(build_kernel(binding), binding; name = :bounds_lp)
+    # Several outputs are a record entry, its fields named by the selection.
+    both = cpp_entry(built, bound; want = (log_density = :sampler, traj = :traj), name = :toy_both)
+    @test both.record.want == [:log_density, :traj]
+    # `cpp_source`'s refusals.
+    @test_throws r"the data entry \(`want = :data`\) .* has no gradient entry" cpp_entry(built,
+        bound; want = :data, gradient = :unconstrained)
+    @test_throws r"`gradient` names `x`, a data input" cpp_entry(built, bound; gradient = :x)
+    scalar = CPP_SCALAR(; m0 = 0.5) | (; y = [0.3, -0.1, 0.8])
+    @test_throws ContractValidationError cpp_entry(build_kernel(scalar), scalar; want = :data)
+
+    # The bindings of one entry from `cpp_entry`'s arguments, and of several.
+    @test cpp_r_bindings(built, bound; name = :toy_lp, gradient = :unconstrained) == cpp_r_bindings(lp)
+    @test cpp_wasm_bindings(built, bound; want = :traj, name = :toy_traj) == cpp_wasm_bindings(traj)
+    rsource = cpp_r_bindings([data, lp, traj])
+    @test occursin("SEXP rk_r_toy_lp_gradient(SEXP inputs)", rsource)
+    @test occursin("{\"rk_r_toy_lp_gradient\", (DL_FUNC) &rk_r_toy_lp_gradient, 1},",
+        cpp_r_registration([data, lp, traj]; package = "rktoy"))
+    @test occursin("[\"toy_lp\"]: { inputs: [[\"unconstrained\", \"f64\", true], [\"K\", \"i64\", false], ",
+        cpp_wasm_bindings(lp).js)
+    # The data entry of positions returns them in a record, whose fields are
+    # the inputs of that name of the other entries.
+    gathers = CPP_GATHERS(; K = 4, rows = [3, 1, 3], on = 1, n = 2) | (; y = [0.3, 0.5])
+    gbuilt = build_kernel(gathers)
+    gdata = cpp_entry(gbuilt, gathers; want = :data, name = :gathers_data)
+    glp = cpp_entry(gbuilt, gathers; name = :gathers_lp)
+    @test gdata.record.want == [:_rkppl_index_1, :_rkppl_index_2]
+    @test [i.port for i in glp.inputs][end-1:end] == gdata.record.want
+    @test occursin("SEXP rk_r_gathers_data(SEXP inputs)", cpp_r_bindings(gdata))
+
+    R = Sys.which("R")
+    if R === nothing
+        @test_skip "R bindings need R"
+    else
+        # An R package of the program's value entries: the data entry, then
+        # the density and the trajectory with what it returned, for two data
+        # sets of different sizes; and the record of positions passed back.
+        entries = [data, cpp_entry(built, bound; name = :toy_lp), traj, gdata, glp]
+        rlit(v::AbstractVector) = "c(" * join(repr.(v), ", ") * ")"
+        rlit(v::Integer) = string(v, "L")
+        rlit(v::Real) = repr(Float64(v))
+        rlist(nt) = "list(" * join(("$k = $(rlit(v))" for (k, v) in pairs(nt)), ", ") * ")"
+        sets = [(; n = 5, K = 3), (; n = 7, K = 4)]
+        script = IOBuffer()
+        print(script, raw"""
+            args <- commandArgs(trailingOnly = TRUE)
+            ns <- asNamespace(args[1])
+            call <- function(f, inputs) .Call(get(f, envir = ns), inputs)
+            out <- function(key, x) cat(key, "|", paste(sprintf("%a", as.numeric(x)), collapse = ","), "\n", sep = "")
+            fails <- function(key, expr) cat(key, "|", tryCatch({ force(expr); "NO ERROR" },
+              error = function(e) conditionMessage(e)), "\n", sep = "")
+            """)
+        points = Dict{Int,Vector{Float64}}()
+        for (i, (; n, K)) in enumerate(sets)
+            c = cpp_toy(; n, K).columns
+            u = points[i] = collect(range(-0.3, 0.4; length = 3 + K))
+            d = (; K, cases = Vector{Float64}(c[:cases]), hi = 2.0, lo = 0.1,
+                x = Vector{Float64}(c[:x]), y = Vector{Float64}(c[:y]))
+            println(script, "d <- ", rlist(d))
+            println(script, "lnrm <- call(\"rk_r_toy_data\", d)")
+            println(script, "out(\"lnrm_$i\", lnrm)")
+            println(script, "inputs <- c(list(unconstrained = $(rlit(u))), d, list(lnrm = lnrm))")
+            println(script, "out(\"lp_$i\", call(\"rk_r_toy_lp\", inputs))")
+            println(script, "out(\"traj_$i\", call(\"rk_r_toy_traj\", inputs))")
+            println(script, "inputs\$unconstrained <- inputs\$unconstrained[-1]")
+            println(script, "fails(\"lp_length_$i\", call(\"rk_r_toy_lp\", inputs))")
+        end
+        g = (; K = 4, n = 2, on = 1, rows = [3, 1, 3], y = [0.3, 0.5])
+        ug = [-0.4, 0.1, 0.25, 0.5]
+        println(script, "g <- ", rlist(g))
+        println(script, "positions <- call(\"rk_r_gathers_data\", g)")
+        println(script, "cat(\"positions|\", paste(names(positions), collapse = \",\"), \"\\n\", sep = \"\")")
+        println(script, "out(\"index_1\", positions[[1]])")
+        println(script, "out(\"index_2\", positions[[2]])")
+        println(script, "out(\"gathers_lp\", call(\"rk_r_gathers_lp\", c(list(unconstrained = $(rlit(ug))), g, positions)))")
+        hexes(s) = [parse(Float64, h) for h in split(s, ",")]
+        mktempdir() do dir
+            package, library = joinpath(dir, "rkpplbind"), joinpath(dir, "library")
+            mkpath(joinpath(package, "src")); mkpath(library)
+            write(joinpath(package, "DESCRIPTION"), "Package: rkpplbind\nVersion: 0.0.1\nTitle: Test\n" *
+                "Description: Test.\nLicense: MIT\nAuthor: RK\nMaintainer: RK <rk@example.invalid>\n")
+            write(joinpath(package, "NAMESPACE"), "useDynLib(rkpplbind, .registration = TRUE)\n")
+            write(joinpath(package, "src", "Makevars"), "CXX_STD = CXX17\nPKG_CXXFLAGS = -fno-exceptions\n")
+            write(joinpath(package, "src", "entries.cpp"), join(getfield.(entries, :source), "\n"))
+            write(joinpath(package, "src", "bindings.c"), cpp_r_bindings(entries))
+            write(joinpath(package, "src", "registration.c"), cpp_r_registration(entries; package = "rkpplbind"))
+            install_log = joinpath(dir, "install.log")
+            success(pipeline(Cmd(`$R CMD INSTALL --library=$library $package`; dir); stdout = install_log,
+                stderr = install_log)) || error("R CMD INSTALL failed:\n" * read(install_log, String))
+            file = joinpath(dir, "check.R")
+            write(file, String(take!(script)))
+            libraries = split(read(`Rscript --vanilla -e "cat(.libPaths(), sep='\n')"`, String), '\n'; keepempty = false)
+            text = withenv("R_LIBS_USER" => join([library; libraries], ':')) do
+                read(`Rscript --vanilla $file rkpplbind`, String)
+            end
+            t = Dict(first(p) => last(p) for p in (split(l, "|"; limit = 2) for l in split(chomp(text), "\n")))
+            for (i, (; n, K)) in enumerate(sets)
+                b = cpp_toy(; n, K)
+                bb, u, c = build_kernel(b), points[i], b.columns
+                @test only(hexes(t["lnrm_$i"])) == log(sum(c[:cases]) / length(c[:cases]))
+                @test only(hexes(t["lp_$i"])) ≈ prepare_query(bb, b, :sampler)(u) rtol = 1e-13
+                @test hexes(t["traj_$i"]) ≈ prepare_query(bb, b, (:traj,))(u) rtol = 1e-13
+                @test t["lp_length_$i"] == "RK entry 'toy_lp' failed with status 2 (length)"
+            end
+            @test t["positions"] == "_rkppl_index_1,_rkppl_index_2"
+            @test hexes(t["index_1"]) == 1:4 && hexes(t["index_2"]) == 1:2
+            @test only(hexes(t["gathers_lp"])) ≈ prepare_query(gbuilt, gathers, :sampler)(ug) rtol = 1e-13
         end
     end
 end
@@ -456,6 +604,236 @@ end
                     value, du = Ref(7.0), [7.0, 7.0]
                     @test law_gradient([0.1, 0.2], condition[], fam, value, du) == 2
                     @test value[] == 7.0 && du == [0.0, 0.0]
+                end
+            finally
+                Libdl.dlclose(handle)
+            end
+        end
+    end
+end
+
+# A data-only matrix that a parameter vector multiplies, as a basis times its
+# coefficients: binding computes the basis (it is a kernel's array operand),
+# so the entries take their inputs as a record, and so does the gradient entry
+# (ReactiveKernels 0.1.564; snag `cpp-source-gradi-ca37cee2`).
+@kernel cpp_rec_cos_basis(t::Vector{Float64}, m::Int64) = begin
+    table = begin
+        out = zeros(length(t), m)
+        for j in 1:m
+            for i in 1:length(t)
+                out[i, j] = cos(t[i] * j)
+            end
+        end
+        out
+    end
+end
+@kernel cpp_rec_basis_noise(basis::Matrix{Float64}, b::Vector{Float64}) = begin
+    noise = basis * b
+end
+const CPP_REC_BASIS = @rkppl begin
+    sigma ~ restricted(Normal(0, 1), 0, Inf)
+    b[1:K] .~ Normal.(0, 1)
+    basis = cpp_rec_cos_basis(t, K)
+    eta = cpp_rec_basis_noise(basis, b)
+    y .~ Normal.(eta, sigma)
+end
+cpp_rec_basis(; n = 4, K = 3) = CPP_REC_BASIS(; t = collect(range(0.1, 1.5; length = n)), K) |
+    (; y = collect(range(1.0, -0.5; length = n)))
+
+# The C layout of `rec_lp_inputs` (its header).
+struct CppRecVector
+    data::Ptr{Float64}
+    length::Int64
+end
+struct CppRecMatrix
+    data::Ptr{Float64}
+    rows::Int64
+    cols::Int64
+end
+struct CppRecInputs
+    unconstrained::CppRecVector
+    K::Int64
+    t::CppRecVector
+    y::CppRecVector
+    basis::CppRecMatrix
+end
+
+@testset "cpp_source of a built @rkppl program: record gradient entry" begin
+    bound = cpp_rec_basis()
+    built = build_kernel(bound)
+    source = cpp_source(built, bound; name = :rec_lp, gradient = :unconstrained)
+    header = cpp_header(source)
+    @test occursin("int rec_lp(const rec_lp_inputs* rk_inputs, rec_lp_outputs* rk_outputs);\n" *
+        "int rec_lp_gradient(const rec_lp_inputs* rk_inputs, double* rk_result_data, " *
+        "double* rk_unconstrained_gradient);", header)
+    @test occursin("  rec_lp_inputs_rk_basis rk_basis;\n} rec_lp_inputs;", header)
+    # The packed point is active; the basis and the other data are constant.
+    @test occursin("enzyme_dup, rk_inputs->rk_unconstrained.data, rk_unconstrained_gradient, " *
+        "enzyme_const, rk_inputs->rk_unconstrained.length, ", source)
+    @test occursin("enzyme_const, rk_inputs->rk_basis.data, enzyme_const, rk_inputs->rk_basis.rows, " *
+        "enzyme_const, rk_inputs->rk_basis.cols, ", source)
+    @test sprint(show, cpp_entry(built, bound; name = :rec_lp, gradient = :unconstrained)) ==
+        "CppEntry(:rec_lp, record ABI, gradient = (unconstrained))"
+    other = cpp_rec_basis(; n = 6, K = 2)
+    @test cpp_source(build_kernel(other), other; name = :rec_lp, gradient = :unconstrained) == source
+    @test_throws r"`gradient` names `basis`, a data input" cpp_source(built, bound; gradient = :basis)
+
+    plugin = get(ENV, "RK_CPP_ENZYME_PLUGIN", "")
+    clang = Sys.which(get(ENV, "RK_CPP_ENZYME_CLANG", "clang++-21"))
+    opt = Sys.which(get(ENV, "RK_CPP_ENZYME_OPT", "opt-21"))
+    if isempty(plugin) || clang === nothing || opt === nothing
+        @test_skip "static Enzyme needs RK_CPP_ENZYME_PLUGIN and LLVM 21 tools"
+    else
+        mktempdir() do dir
+            file, library = joinpath(dir, "entries.cpp"), joinpath(dir, "entries." * Libdl.dlext)
+            primal, reverse, optimized = (joinpath(dir, f) for f in ("p.ll", "e.ll", "o.bc"))
+            write(file, source)
+            run(`$clang -std=c++17 -O2 -fPIC -fno-exceptions -S -emit-llvm $file -o $primal`)
+            log = joinpath(dir, "enzyme.log")
+            success(pipeline(`$opt -load-pass-plugin=$plugin -passes=preserve-nvvm,enzyme -S $primal -o $reverse`;
+                stderr = log)) || error("static Enzyme failed:\n" * read(log, String))
+            run(`$opt -passes=default\<O2\> $reverse -o $optimized`)
+            run(`$clang -shared -fPIC $optimized -o $library`)
+            handle = Libdl.dlopen(library)
+            try
+                lp, lp_gradient = Libdl.dlsym(handle, :rec_lp), Libdl.dlsym(handle, :rec_lp_gradient)
+                record(u, t, y, basis, K) = CppRecInputs(CppRecVector(pointer(u), length(u)), K,
+                    CppRecVector(pointer(t), length(t)), CppRecVector(pointer(y), length(y)),
+                    CppRecMatrix(pointer(basis), size(basis)...))
+                rec_value(u, t, y, basis, K, value) = GC.@preserve u t y basis value ccall(lp, Cint,
+                    (Ref{CppRecInputs}, Ptr{Cdouble}), record(u, t, y, basis, K), value)
+                rec_gradient(u, t, y, basis, K, value, du) = GC.@preserve u t y basis value du ccall(lp_gradient,
+                    Cint, (Ref{CppRecInputs}, Ptr{Cdouble}, Ptr{Cdouble}), record(u, t, y, basis, K), value, du)
+                # Two data sets of different sizes from the one library.
+                for (n, K) in ((4, 3), (6, 2))
+                    b = cpp_rec_basis(; n, K)
+                    bb, c = build_kernel(b), b.columns
+                    t, y = Vector{Float64}(c[:t]), Vector{Float64}(c[:y])
+                    # What binding computed, as the data entry returns it.
+                    basis = Matrix{Float64}(c[:basis])
+                    @test basis == [cos(t[i] * j) for i in 1:n, j in 1:K]
+                    for u in (collect(range(-0.3, 0.4; length = 1 + K)),
+                              collect(range(0.6, -0.5; length = 1 + K)))
+                        value, du, primal = [NaN], fill(NaN, length(u)), [NaN]
+                        @test rec_gradient(u, t, y, basis, K, value, du) == 0
+                        @test rec_value(u, t, y, basis, K, primal) == 0
+                        @test value[1] === primal[1]
+                        native_value, native_du = cpp_native_gradient(bb, b, u)
+                        @test value[1] ≈ native_value rtol = 1e-13
+                        @test du ≈ native_du rtol = 1e-12
+                    end
+                    # A point of another binding's length is the length error:
+                    # the value is kept and the derivatives are zero.
+                    u = collect(range(-0.3, 0.4; length = K))
+                    value, du = [7.0], fill(7.0, K)
+                    @test rec_gradient(u, t, y, basis, K, value, du) == 2
+                    @test value == [7.0] && du == zeros(K)
+                end
+            finally
+                Libdl.dlclose(handle)
+            end
+        end
+    end
+end
+
+# An ordered vector, `c ~ Ordered(d, n)`, is Stan's ordered transform, step for
+# step as native execution: `c[1] = u[1]`, `c[i] = c[i - 1] + exp(u[i])`, with
+# the log Jacobian `sum(u[2:end])`. Its length is data that the entry reads
+# when it runs, so one source serves every `n`, 0 and 1 included.
+const CPP_ORDERED = @rkppl begin
+    c ~ Ordered(Normal(0, 2), n)
+    y .~ Normal.(sum(c) + 0.5, 1.0)
+end
+const CPP_ORDERED_Y = [0.1, 0.2, -0.3]
+cpp_ordered(n) = CPP_ORDERED(; n) | (; y = CPP_ORDERED_Y)
+
+# The density in closed form: the element priors, the Jacobian and the
+# likelihood of the ordered vector `u` maps to.
+function cpp_ordered_density(u)
+    normal(x, m, s) = -log(sqrt(2pi)) - log(s) - ((x - m) / s)^2 / 2
+    c = isempty(u) ? Float64[] : cumsum([u[1]; exp.(u[2:end])])
+    sum(normal.(c, 0, 2); init = 0.0) + sum(u[2:end]; init = 0.0) +
+        sum(normal.(CPP_ORDERED_Y, sum(c; init = 0.0) + 0.5, 1); init = 0.0)
+end
+
+@testset "cpp_source of a built @rkppl program: ordered vectors" begin
+    ns = (0, 1, 2, 5)
+    sources = [cpp_source(build_kernel(cpp_ordered(n)), cpp_ordered(n); name = :ordered_lp,
+        gradient = :unconstrained) for n in ns]
+    @test allequal(sources)
+    @test allequal(cpp_source(build_kernel(cpp_ordered(n)), cpp_ordered(n); name = :ordered_lp)
+        for n in ns)
+    @test occursin("int ordered_lp(const double* rk_unconstrained_data, int64_t rk_unconstrained_size, " *
+        "int64_t rk_n, const double* rk_y_data, int64_t rk_y_size, double* rk_result_data);",
+        cpp_header(first(sources)))
+    # The origin, inside, and far out of the transform, at each length.
+    points(n) = (zeros(n), [-0.7 + 0.5 * (i - 1) for i in 1:n], [3.0 * (-1)^i for i in 1:n])
+    y = CPP_ORDERED_Y
+    compiler = Sys.which("c++")
+    if compiler === nothing
+        @test_skip "a C++17 compiler is needed to call the emitted entries"
+    else
+        source = cpp_source(build_kernel(cpp_ordered(0)), cpp_ordered(0); name = :ordered_lp)
+        mktempdir() do dir
+            file, library = joinpath(dir, "ordered.cpp"), joinpath(dir, "ordered." * Libdl.dlext)
+            write(file, source)
+            run(`$compiler -std=c++17 -O1 -fPIC -shared -fno-exceptions $file -o $library`)
+            handle = Libdl.dlopen(library)
+            try
+                ordered_lp, value = Libdl.dlsym(handle, :ordered_lp), Ref(NaN)
+                call(u, n) = ccall(ordered_lp, Cint, (Ptr{Cdouble}, Int64, Int64, Ptr{Cdouble},
+                    Int64, Ref{Cdouble}), u, length(u), n, y, length(y), value)
+                for n in ns
+                    b = cpp_ordered(n)
+                    native = prepare_query(build_kernel(b), b, :sampler)
+                    for u in points(n)
+                        @test call(u, n) == 0
+                        @test value[] ≈ native(u) rtol = 1e-13
+                        @test value[] ≈ cpp_ordered_density(u) rtol = 1e-13
+                    end
+                    # A point of another length: the length error.
+                    value[] = 7.0
+                    @test call(zeros(n + 1), n) == 2
+                    @test value[] == 7.0
+                end
+            finally
+                Libdl.dlclose(handle)
+            end
+        end
+    end
+
+    plugin = get(ENV, "RK_CPP_ENZYME_PLUGIN", "")
+    clang = Sys.which(get(ENV, "RK_CPP_ENZYME_CLANG", "clang++-21"))
+    opt = Sys.which(get(ENV, "RK_CPP_ENZYME_OPT", "opt-21"))
+    if isempty(plugin) || clang === nothing || opt === nothing
+        @test_skip "static Enzyme needs RK_CPP_ENZYME_PLUGIN and LLVM 21 tools"
+    else
+        mktempdir() do dir
+            file, library = joinpath(dir, "ordered.cpp"), joinpath(dir, "ordered." * Libdl.dlext)
+            primal, reverse, optimized = (joinpath(dir, f) for f in ("p.ll", "e.ll", "o.bc"))
+            write(file, first(sources))
+            run(`$clang -std=c++17 -O2 -fPIC -fno-exceptions -S -emit-llvm $file -o $primal`)
+            log = joinpath(dir, "enzyme.log")
+            success(pipeline(`$opt -load-pass-plugin=$plugin -passes=preserve-nvvm,enzyme -S $primal -o $reverse`;
+                stderr = log)) || error("static Enzyme failed:\n" * read(log, String))
+            run(`$opt -passes=default\<O2\> $reverse -o $optimized`)
+            run(`$clang -shared -fPIC $optimized -o $library`)
+            handle = Libdl.dlopen(library)
+            try
+                lp_gradient = Libdl.dlsym(handle, :ordered_lp_gradient)
+                gradient(u, n, value, du) = ccall(lp_gradient, Cint, (Ptr{Cdouble}, Int64, Int64,
+                    Ptr{Cdouble}, Int64, Ref{Cdouble}, Ptr{Cdouble}), u, length(u), n, y, length(y),
+                    value, du)
+                for n in ns
+                    b = cpp_ordered(n)
+                    bb = build_kernel(b)
+                    for u in points(n)
+                        value, du = Ref(NaN), fill(NaN, n)
+                        @test gradient(u, n, value, du) == 0
+                        native_value, native_du = cpp_native_gradient(bb, b, u)
+                        @test value[] ≈ native_value rtol = 1e-13
+                        @test du ≈ native_du rtol = 1e-12
+                    end
                 end
             finally
                 Libdl.dlclose(handle)

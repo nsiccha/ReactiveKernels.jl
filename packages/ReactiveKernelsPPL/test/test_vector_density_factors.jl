@@ -28,8 +28,8 @@ icar(phi) = -0.5 * sum(abs2, phi[NODE1] .- phi[NODE2])
 sum_to_zero(phi) = sum(logpdf.(Normal.(0, SCALES), COMPONENTS * phi))
 likelihood(phi) = sum(logpdf.(Normal.(phi, 1), DATA.y))
 
-model(body; conditioned = (:y,)) = bind_data(lower_rkppl(body, keys(DATA);
-    mod = @__MODULE__, conditioned), DATA)
+model(body; conditioned = (:y,), data = DATA) = bind_data(lower_rkppl(body,
+    keys(data); mod = @__MODULE__, conditioned), data)
 
 function fd_check(q, u; step = 1e-6)
     g = similar(u)
@@ -321,6 +321,91 @@ end
     end
 end
 
+# Caller-owned laws on such a value make the same factor, whatever law
+# states it (snag rkppl-caller-own-ad0a4fed, user decision `1bbkgdx`): a
+# `LogDensity` of a function or of a `@kernel` law, or a type with a
+# `sampling_logdensity` method; `~` scores the value whole, `.~` entrywise,
+# whatever shape the graph computes.
+soft(v, s) = -0.5 * abs2(v / s)
+soft_all(v, s) = sum(soft.(v, s))
+struct SoftZero{T}
+    scale::T
+end
+ReactiveKernelsPPL.sampling_logdensity(d::SoftZero, v) = soft(v, d.scale)
+@kernel soft_kernel(value, s) = begin
+    return -0.5 * (value / s)^2
+end
+# A module call: lowering cannot see its value's shape.
+opaque_sums(phi) = COMPONENTS * phi
+soft_sums(phi) = soft_all(COMPONENTS * phi, SCALES)
+
+@testset "caller-owned laws on a parameter-derived value" begin
+    # The reporter's form: a slice, to a length bound as data, of a module
+    # call's value.
+    sliced = merge(DATA, (; K = 2))
+    for (sums, law, data) in (
+            (:(C * phi), :(sums .~ LogDensity.(soft, scales)), DATA),
+            (:(C * phi), :(sums .~ LogDensity.(soft_kernel, scales)), DATA),
+            (:(C * phi), :(sums .~ SoftZero.(scales)), DATA),
+            (:(C * phi), :(sums ~ LogDensity(soft_all, scales)), DATA),
+            (:(opaque_sums(phi)[1:K] .* 1.0), :(sums .~ LogDensity.(soft, scales)), sliced),
+            (:(opaque_sums(phi)[1:K] .* 1.0), :(sums ~ LogDensity(soft_all, scales)), sliced))
+        plan = model(quote
+            phi[1:6] ~ ICAR(node1, node2)
+            sums = $sums
+            $law
+            y .~ Normal.(phi, 1)
+        end; data)
+        factor = only(plan.factors)
+        @test factor.name === :sums && factor.family === :external
+        @test isempty(plan.external_observations)
+        built = check_field_model(plan; prior = phi -> icar(phi) + soft_sums(phi))
+        catalogue = density_factors(built, plan)
+        @test (:prior, :sums) in [(f.kind, f.site) for f in catalogue]
+        u = 0.3 .* randn(Xoshiro(7), 6)
+        @test Base.invokelatest(prepare_query(built, plan,
+            select_factors(catalogue; site = :sums)), u) ≈ soft_sums(u) rtol = 1e-12
+        @test keys(Base.invokelatest(prepare_query(built, plan, :pointwise), u)) == (:y,)
+        # Conditioned by name, the same density enters `likelihood` and
+        # `:pointwise`: one entry per element under `.~`, one number under `~`.
+        observed = model(quote
+            phi[1:6] ~ ICAR(node1, node2)
+            sums = $sums
+            $law
+            y .~ Normal.(phi, 1)
+        end; conditioned = (:y, :sums), data)
+        @test :sums in observed.conditioned
+        built = build_kernel(observed)
+        @test Base.invokelatest(prepare_query(built, observed, :prior), u) ≈ icar(u) rtol = 1e-12
+        @test Base.invokelatest(prepare_query(built, observed, :likelihood), u) ≈
+            likelihood(u) + soft_sums(u) rtol = 1e-12
+        pointwise = Base.invokelatest(prepare_query(built, observed, :pointwise), u)
+        @test sum(pointwise.sums) ≈ soft_sums(u) rtol = 1e-12
+        @test length(pointwise.sums) == (law.args[1] === :.~ ? 2 : 1)
+    end
+    # A data-only value, or one reading observed data, keeps its observation.
+    for (body, conditioned, value) in (
+            (quote
+                a ~ Normal(0, 1)
+                ys = y .* 2
+                ys .~ LogDensity.(soft, 1.0)
+            end, (), a -> soft_all(2 .* DATA.y, 1.0)),
+            (quote
+                a ~ Normal(0, 1)
+                scaled = y .* a
+                scaled .~ LogDensity.(soft, 1.0)
+            end, (:y,), a -> soft_all(DATA.y .* a, 1.0)))
+        plan = model(body; conditioned)
+        @test isempty(plan.factors)
+        @test [p.name for p in plan.external_observations] == [body.args[end].args[2]]
+        built = build_kernel(plan)
+        @test Base.invokelatest(prepare_query(built, plan, :likelihood), [0.4]) ≈
+            value(0.4) rtol = 1e-12
+        @test Base.invokelatest(prepare_query(built, plan, :prior), [0.4]) ≈
+            logpdf(Normal(), 0.4) rtol = 1e-12
+    end
+end
+
 @testset "jax_source: vector density factors" begin
     for body in (
             quote
@@ -333,6 +418,13 @@ end
                 phi[1:6] ~ ICAR(node1, node2)
                 sums = C * phi
                 sums ~ MvNormal([0.1, -0.2], Sigma)
+                y .~ Normal.(phi, 1)
+            end,
+            # A caller-owned `@kernel` law translates as its graph does.
+            quote
+                phi[1:6] ~ ICAR(node1, node2)
+                sums = C * phi
+                sums .~ LogDensity.(soft_kernel, scales)
                 y .~ Normal.(phi, 1)
             end)
         plan = model(body)

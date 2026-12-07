@@ -85,15 +85,17 @@ cpp_header(spec::Union{KernelSpec,Plan}; kwargs...) = cpp_header(cpp_source(spec
 function _cpp_source_portable(ctx, p, input_types, name, ports = ())
     # These entry-point bindings are referenced while reconstructing inputs.
     # A user port called `inputs` must not shadow the record pointer.
-    union!(ctx.taken, ("rk_inputs", "rk_outputs", "rk_pending", "rk_result_value", "rk_spans"))
+    union!(ctx.taken, ("rk_inputs", "rk_outputs", "rk_pending", "rk_result_value", "rk_spans",
+                       _cpp_abi_body_name(name)))
     inputs = _cpp_abi_record(ctx, getproperty.(p.have, :name), input_types, "$(name)_inputs")
     values = Dict{ValueId,Any}()
     names = String[]
+    leaves = _CppGradientArgument[] # the record body's parameters
     for (v, T, (field, layout)) in zip(p.have, input_types, inputs.fields)
         isconcretetype(T) || _cpp_error(ctx, "HAVE `", v.name, "` requires a concrete type")
         n = _cpp_name!(ctx, v.name)
         push!(names, n)
-        expression = _cpp_abi_input!(ctx, layout, "rk_inputs->$field")
+        expression = _cpp_abi_input!(ctx, leaves, layout, field, v.name, v.name)
         _cpp_line!(ctx, "auto $n = $expression;")
         values[canon_id(p.graph, v.id)] = _CppValue(n, T)
     end
@@ -115,34 +117,76 @@ function _cpp_source_portable(ctx, p, input_types, name, ports = ())
         splice!(ctx.lines, 1:input_end, child.lines)
         return _cpp_portable_export(ctx, entry_inputs, only(outs), name, only(p.want).name, ports)
     end
-    isempty(ports) || _cpp_error(ctx, "a gradient entry needs scalar or vector inputs and one scalar WANT; ",
-        "tuple or matrix inputs and several WANTs use the record ABI, which has no gradient entry yet")
+    isempty(ports) || length(outs) == 1 || _cpp_error(ctx, "a gradient entry needs one scalar WANT; ",
+        "this cut has ", length(outs), " WANTs")
     # A unit range of integers crosses as the vector of its elements, as the
     # one-output ABI above publishes it.
     outs = Any[out.T <: AbstractUnitRange{<:Integer} ? _cpp_range_vector(ctx, out) : out for out in outs]
     outputs = _cpp_abi_record(ctx, getproperty.(p.want, :name), [v.T for v in outs], "$(name)_outputs")
-    CppEntry(Symbol(name), _cpp_aggregate_export(ctx, inputs, outputs, outs, name), _CppEntryInput[],
-             :_, nothing, ("", "", ""), Pair{Symbol,String}[],
-             (inputs = inputs, outputs = outputs, have = Symbol[v.name for v in p.have],
-              want = Symbol[v.name for v in p.want]))
+    have = Symbol[v.name for v in p.have]
+    record = (inputs = inputs, outputs = outputs, have = have, want = Symbol[v.name for v in p.want])
+    isempty(ports) && return CppEntry(Symbol(name), _cpp_aggregate_export(ctx, inputs, outputs, outs, name, leaves),
+        _CppEntryInput[], :_, nothing, ("", "", ""), Pair{Symbol,String}[], record)
+    # The gradient entry takes the input record, as the primal does, and its
+    # one scalar WANT as `T* value`.
+    _cpp_gradient_nested_check(ctx)
+    result_T = only(outs).T
+    value = _cpp_name!(ctx, :result_data)
+    derivatives, prototype, definition =
+        _cpp_record_gradient_entry(ctx, name, inputs, outputs, have, leaves, ports, result_T, value)
+    _cpp_enzyme_digamma!(ctx)
+    source = _cpp_aggregate_export(ctx, inputs, outputs, outs, name, leaves; gradient = (prototype, definition))
+    CppEntry(Symbol(name), source, _CppEntryInput[], only(p.want).name, result_T, (value, "", ""),
+             derivatives, record)
 end
 
-function _cpp_abi_input!(ctx, layout, code)
+# The record entry's body, `static int rk_name_body(<leaves>, name_outputs*
+# rk_outputs)`, takes each numerical leaf of the input record as a parameter
+# of its own: a scalar, or an array's data pointer and extents. The public
+# entry passes it the fields of the caller's record, and the gradient helper
+# (`cpp_gradient.jl`) its own arguments, so the code static Enzyme
+# differentiates builds no input record. A record would hold the active
+# port's pointer beside the constant data's, and Enzyme can prove such a slot
+# constant only for a small record whose every use it follows; past that it
+# stops with a mixed-activity error, or with the error off adds derivatives
+# into the constant data (snag `record-gradient-709eb418`).
+_cpp_abi_body_name(name) = "rk_$(name)_body"
+
+# The C++ value of the input record's field at `path` (its `layout`), read
+# from the record body's parameters, which it adds to `leaves` in ABI order:
+# `entry` is the field the public entry reads (`rk_inputs->path`), `helper`
+# the body's parameter names. `port` is the HAVE port of a top-level field and
+# `nothing` inside one; `label` names the parameters.
+function _cpp_abi_input!(ctx, leaves, layout, path, label, port)
     T = layout.T
-    _cpp_abi_scalar(T) && return code
-    if T <: AbstractArray
+    if _cpp_abi_scalar(T)
+        h = _cpp_name!(ctx, Symbol(label, :_value))
+        push!(leaves, _CppGradientArgument(port, label, T, nothing, ["rk_inputs->$path"], [h]))
+        return h
+    elseif T <: AbstractArray
         matrix = T <: Matrix
-        dims = matrix ? ["$code.rows", "$code.cols"] : ["$code.length"]
+        fields = matrix ? ["data", "rows", "cols"] : ["data", "length"]
+        h = [_cpp_name!(ctx, Symbol(label, :_, f)) for f in fields]
+        push!(leaves, _CppGradientArgument(port, label, T, nothing, ["rk_inputs->$path.$f" for f in fields], h))
+        data, dims = h[1], h[2:end]
         negative = join(("$d < 0" for d in dims), " || ")
         matrix && (negative *= " || ($(dims[1]) != 0 && $(dims[2]) > INT64_MAX / $(dims[1]))")
         _cpp_guard!(ctx, negative, 1, "")
         n = join(dims, " * ")
-        _cpp_guard!(ctx, "static_cast<uint64_t>($n) > SIZE_MAX / sizeof($(_cpp_type(eltype(T)))) || (($n) != 0 && $code.data == nullptr)", 1, "")
+        _cpp_guard!(ctx, "static_cast<uint64_t>($n) > SIZE_MAX / sizeof($(_cpp_type(eltype(T)))) || (($n) != 0 && $data == nullptr)", 1, "")
         kind = matrix ? "matrix_view" : "view"
-        return "rk_cpp::$kind<$(_cpp_type(eltype(T)))>{$code.data, " * join(dims, ", ") * "}"
+        return "rk_cpp::$kind<$(_cpp_type(eltype(T)))>{$data, " * join(dims, ", ") * "}"
     end
-    "std::make_tuple(" * join((_cpp_abi_input!(ctx, f, "$code.$n") for (n, f) in layout.fields), ", ") * ")"
+    "std::make_tuple(" * join((_cpp_abi_input!(ctx, leaves, f, "$path.$n", Symbol(label, :_, chopprefix(n, "rk_")), nothing)
+                               for (n, f) in layout.fields), ", ") * ")"
 end
+
+# The record body's parameters, `const T* data` and `int64_t` extents for an
+# array and a scalar by value, and the arguments a caller passes them by: `at`
+# maps each leaf to its C expressions.
+_cpp_abi_body_params(leaves) = reduce(vcat, (_cpp_abi_scalar(a.T) ? ["$(_cpp_type(a.T)) $(only(a.helper))"] :
+    ["const $(_cpp_type(eltype(a.T)))* $(a.helper[1])"; "int64_t " .* a.helper[2:end]] for a in leaves); init = String[])
+_cpp_abi_body_arguments(at, leaves) = reduce(vcat, (at(a) for a in leaves); init = String[])
 
 function _cpp_abi_leaves!(leaves, layout, destination, source)
     if _cpp_abi_scalar(layout.T) || layout.T <: AbstractArray
@@ -180,19 +224,23 @@ template<class A> auto abi_stage(context& ctx, const A& a) {
 #endif
 """
 
-function _cpp_aggregate_export(ctx, inputs, outputs, outs, name)
+# `input_leaves`: the record body's parameters (`_cpp_abi_input!`).
+# `gradient`: the prototype and definitions of the gradient entry, if any,
+# which the header declares and the source defines after the primal.
+function _cpp_aggregate_export(ctx, inputs, outputs, outs, name, input_leaves; gradient = nothing)
     declarations = String[]
     _cpp_abi_declarations!(declarations, inputs, false)
     _cpp_abi_declarations!(declarations, outputs, true)
     prototype = "int $name(const $(inputs.cname)* rk_inputs, $(outputs.cname)* rk_outputs)"
-    header = _cpp_c_header(join(declarations, "\n"), prototype, name)
+    prototypes = gradient === nothing ? prototype : prototype * ";\n" * first(gradient)
+    header = _cpp_c_header(join(declarations, "\n"), prototypes, name)
     result = _cpp_tuple(outs)
     _cpp_line!(ctx, "return $(result.code);")
     value = _cpp_portable_body(_cpp_wrap(ctx, ctx.lines, result.T; owned = result.owned))
     leaves = Any[]
     _cpp_abi_leaves!(leaves, outputs, "rk_pending", "rk_result_value")
-    lines = ["if (rk_inputs == nullptr || rk_outputs == nullptr) return 1;",
-             "rk_cpp::context rk_context{0, nullptr};", "auto rk_result_value = $value;",
+    # The body: its callers pass a non-null output record.
+    lines = ["rk_cpp::context rk_context{0, nullptr};", "auto rk_result_value = $value;",
              "$(outputs.cname) rk_pending{};"]
     # First preflight every destination. No public field changes on any error.
     spans = String["{reinterpret_cast<uintptr_t>(rk_outputs), sizeof(*rk_outputs)}"]
@@ -234,8 +282,13 @@ function _cpp_aggregate_export(ctx, inputs, outputs, outs, name)
         push!(lines, "  if (!$query) for (int64_t i = 0; i < $n; ++i) $dest.data[i] = $stage.data[i];")
     end
     push!(lines, "  *rk_outputs = rk_pending;", "}", "rk_cpp::release(rk_context);", "return rk_context.error;")
+    body = _cpp_abi_body_name(name)
+    params = [_cpp_abi_body_params(input_leaves); "$(outputs.cname)* rk_outputs"]
+    call = "return $body(" * join([_cpp_abi_body_arguments(a -> a.entry, input_leaves); "rk_outputs"], ", ") * ");"
     "// Generated by ReactiveKernels.cpp_source(runtime=:portable).\n" * _cpp_header_source(header) *
         _cpp_portable_runtime() * _cpp_feature_runtime(ctx) * _cpp_abi_runtime() *
-        _cpp_portable_body(_cpp_helper_text(ctx)) * "\nextern \"C\" $prototype {\n" *
-        join("  " .* _cpp_with_rule_slots(lines), "\n") * "\n}\n"
+        _cpp_portable_body(_cpp_helper_text(ctx)) * "\nstatic int $body(" * join(params, ", ") * ") {\n" *
+        join("  " .* _cpp_with_rule_slots(lines), "\n") * "\n}\n" * "extern \"C\" $prototype {\n" *
+        "  if (rk_inputs == nullptr || rk_outputs == nullptr) return 1;\n  $call\n}\n" *
+        (gradient === nothing ? "" : last(gradient))
 end

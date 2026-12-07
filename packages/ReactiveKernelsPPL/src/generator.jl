@@ -478,9 +478,13 @@ function _replayed_sampler_spec(spec::KernelSpec)
             all(p -> _staged_binding_current(p.first, p.second), entry.globals) &&
             Any[_call_revision(f) for (_, f) in record.replay.calls] == record.replay.revisions ||
             return nothing
+        # Replaying resolves the program's calls in the model's module, whose
+        # bindings (a caller's helper function) can be newer than a caller that
+        # defines a model and prepares it in one function. `build_kernel`
+        # replays behind the same barrier (`_build_kernel_latest`).
         private = try
-            ReactiveKernels._replay_build(entry.constructor, PPLGeneratedModels,
-                record.replay.calls)
+            Base.invokelatest(ReactiveKernels._replay_build, entry.constructor,
+                PPLGeneratedModels, record.replay.calls)::KernelSpec
         catch err
             err isa ReactiveKernels._UnsupportedConstructor || rethrow()
             return nothing
@@ -2716,6 +2720,7 @@ function _cell_broadcast_group(plan::StructuralPlan, response::Symbol, node::Sym
     shared_argument_pre = Expr[]
     group_argument_pre = Expr[]
     argument_pergroup = copy(pergroup)
+    numbers = Dict{Symbol,Any}()
     if arguments !== nothing
         # A predictor proven scalar may be shared even though the density
         # cell treats every response predictor as an index-axis input.
@@ -2733,6 +2738,15 @@ function _cell_broadcast_group(plan::StructuralPlan, response::Symbol, node::Sym
             isempty(intersect(used, argument_pergroup)) ||
                 union!(argument_pergroup, names)
         end
+        # A number every index shares reaches the cell through a per-index
+        # column (`_shared_cell_argument`). The arguments read the number
+        # itself: computed from it alone, an argument is shared.
+        for name in argument_pergroup
+            value = _shared_cell_argument(plan, name, pergroup)
+            value === nothing || (numbers[name] = value)
+        end
+        setdiff!(argument_pergroup, keys(numbers))
+        computed = Set{Symbol}(keys(numbers))
         for st in body[1:end-1]
             name = _assigned_name(st)
             name === nothing && throw(ContractValidationError(
@@ -2742,7 +2756,7 @@ function _cell_broadcast_group(plan::StructuralPlan, response::Symbol, node::Sym
                 push!(argument_pergroup, name)
                 push!(group_argument_pre, deepcopy(st))
             else
-                push!(shared_argument_pre, deepcopy(st))
+                push!(shared_argument_pre, _shared_argument_statement(st, numbers, computed))
             end
         end
     end
@@ -2836,6 +2850,10 @@ function _cell_broadcast_group(plan::StructuralPlan, response::Symbol, node::Sym
         push!(result, :($law = $(groupplate_on(sub, lawcell, lawvalue))))
     end
     if arguments !== nothing
+        # A number shared by every index is one argument value, not one
+        # copy per index.
+        arguments = Pair{Symbol,Any}[field =>
+            deepcopy(_hsubst(value, numbers; shadow = true)) for (field, value) in arguments]
         grouped(x) = x isa Symbol && x in argument_pergroup
         append!(result, shared_argument_pre)
         groupfields = filter(p -> grouped(last(p)), arguments)
@@ -2867,6 +2885,58 @@ function _cell_broadcast_group(plan::StructuralPlan, response::Symbol, node::Sym
         push!(result, :($argument_node = $(_observation_tuple(arguments))))
     end
     return Expr[selection_stmts..., result...]
+end
+
+# A dotted cell reads each argument through a per-index column, so that a
+# shared vector broadcasts whole against each index's response
+# (`_desugar_selected_plate`). A column whose cell reads neither its index nor
+# a per-index value holds the same value at every index. When that value is
+# a proven number (`sigma` in `y[i] .~ Normal.(m, sigma)`), this gives the
+# number, and the observation query returns it, as for a flat response,
+# instead of one copy per index. A predictor that only offsets such a column
+# (`a` in `Normal.(a, sigma)`) gives it too. Anything else, a shared array
+# included, keeps its per-index value: `nothing`.
+_shared_cell_argument(plan::StructuralPlan, value, pergroup::Set{Symbol}) = nothing
+function _shared_cell_argument(plan::StructuralPlan, value::Symbol,
+        pergroup::Set{Symbol})
+    name = value
+    p = findfirst(p -> p.name === name, plan.predictors)
+    if p !== nothing
+        terms = plan.predictors[p].terms
+        length(terms) == 1 && only(terms).kind === OffsetTerm &&
+            length(only(terms).columns) == 1 || return nothing
+        name = only(only(terms).columns)
+    end
+    exprs, _ = _definition_exprs(plan)
+    ex = get(exprs, name, nothing)
+    _selected_plate_indices(ex) === nothing && return nothing
+    # `plate(collect(indices)) do (index,); body end`: one lane, the index.
+    length(ex.args[1].args) == 2 && Meta.isexpr(ex.args[2], :->, 2) || return nothing
+    lanes, body = ex.args[2].args
+    Meta.isexpr(lanes, :tuple, 1) && only(lanes.args) isa Symbol &&
+        Meta.isexpr(body, :block) || return nothing
+    index = only(lanes.args)
+    statements = Any[a for a in body.args if !(a isa LineNumberNode)]
+    length(statements) == 1 || return nothing
+    shared = only(statements)
+    reads = _statement_value_reads!(Set{Symbol}(), shared)
+    index in reads && return nothing
+    isdisjoint(reads, pergroup) || return nothing
+    _proven_scalar(plan, shared) || return nothing
+    return deepcopy(shared)
+end
+
+# An argument statement that reads no per-index value, computed once outside
+# the index plate. One that reads a shared number's column (`numbers`), or a
+# value `computed` from it, reads the number instead. Its declaration, which
+# typed the per-index column (`::AbstractVector`), does not apply to it.
+function _shared_argument_statement(st::Expr, numbers::Dict{Symbol,Any},
+        computed::Set{Symbol})
+    used = _statement_value_reads!(Set{Symbol}(), st.args[2])
+    isdisjoint(used, computed) && return deepcopy(st)
+    name = _assigned_name(st)
+    push!(computed, name)
+    return Expr(:(=), name, deepcopy(_hsubst(st.args[2], numbers; shadow = true)))
 end
 
 # The ordinary statements declare array types for values on the response's
@@ -3383,9 +3453,43 @@ function _response_likelihood_stmts_full(r::LikelihoodSpec, plan::StructuralPlan
     end
 end
 
+# The log-sum-exp of K terms as one max-shifted sum: K `exp` and one `log`,
+# where a chain of K - 1 `logaddexp` calls takes K - 1 `exp`/`log1p` pairs one
+# after another. Its value is the chain's to rounding, non-finite terms
+# included. A finite maximum shifts every term; where the maximum is not finite
+# (every term -Inf, a +Inf term, a NaN) each shifted term is zero and the
+# result is that maximum, as `_tie_exact_logaddexp` gives, with the
+# derivative of the term `max` selects in place of 0/0. The ordinary
+# derivative is the softmax: the shift's own terms cancel, so finite ties
+# split equally. In a summed plate's cell RK runs the logarithm of the sum
+# as vector code (`_vectorize_cell`). The maximum and the sum are binary
+# calls, as the categorical normalizer writes them, which every backend's
+# `max` and `+` take.
+#
+# One term is itself. Two terms stay one `logaddexp`, which is already their
+# max-shifted log-sum-exp (the larger plus `log1pexp` of the difference): its
+# reverse is Enzyme's own `exp` and `log1p` rules, where the shifted sum's
+# vector logarithm is an RK derivative rule whose reverse stages a tape in
+# every row, so in a two-component mixture over rows the shifted form's
+# gradient was the slower one.
+function _logsumexp_terms(terms)
+    length(terms) == 1 && return only(terms)
+    length(terms) == 2 && return :(logaddexp($(terms[1]), $(terms[2])))
+    names = Symbol[ReactiveKernels._kernel_gensym(:_ppl_lse_term) for _ in terms]
+    shift = ReactiveKernels._kernel_gensym(:_ppl_lse_max)
+    finite = ReactiveKernels._kernel_gensym(:_ppl_lse_finite)
+    shifted = [:(exp(ifelse($finite, $name - $shift, 0.0))) for name in names]
+    return Expr(:block,
+        (:($name = $term) for (name, term) in zip(names, terms))...,
+        :($shift = $(foldl((a, b) -> :(max($a, $b)), names))),
+        :($finite = isfinite($shift)),
+        :($shift + log($(foldl((a, b) -> :($a + $b), shifted)))))
+end
+
 # Finite-mixture likelihood (SB `MixtureModel` mirror): K same-family
 # components over dedicated slots lower to ONE plate; each row contributes
-# a stable logaddexp fold over `logw_k + lpdf_k` (linear in K).
+# the log-sum-exp of `logw_k + lpdf_k` (`_logsumexp_terms`: max-shifted from
+# three components, one `logaddexp` for two; linear in K).
 # Predictor locations ride their LP nodes
 # (link-space, inverted per the component link like the single-family
 # builders); sampled params thread scalar (broadcast) and literals inline
@@ -3495,7 +3599,7 @@ function _mixture_plate_stmts(r::LikelihoodSpec, plan::StructuralPlan,
         push!(terms, :($logw_k + $lpdf))
         push!(logweights, logw_k)
     end
-    cell = foldl((a, b) -> :(logaddexp($a, $b)), terms)
+    cell = _logsumexp_terms(terms)
     function tail(b, upper, logspace=false)
         pieces = map(eachindex(distributions)) do k
             dist = distributions[k]
@@ -3508,7 +3612,7 @@ function _mixture_plate_stmts(r::LikelihoodSpec, plan::StructuralPlan,
             logspace ? :($(logweights[k]) + $(_evidence_logtail(t))) :
                 :(exp($(logweights[k])) * $t)
         end
-        logspace ? foldl((a, b) -> :(logaddexp($a, $b)), pieces) :
+        logspace ? _logsumexp_terms(pieces) :
             foldl((a, b) -> :($a + $b), pieces)
     end
     cell = _wrap_evidence!(r, plan, pre, inputs, cell;
@@ -3562,7 +3666,7 @@ function _mixture_graph_component_call(component, inputs, y)
         # inputs and caller-owned graph components retain their types.
         ports = _float64_port.(ports)
         y = _float64_port(y)
-        head = component.builtin
+        head = component.builtin::Symbol
         family = _PARAM_FAMILIES[head]
         length(ports) == SAMPLED_ARITY[family] || throw(ContractValidationError(
             "$head takes $(SAMPLED_ARITY[family]) arguments, got $(length(ports))"))
@@ -5792,6 +5896,17 @@ function _factor_density_statements!(stmts, terms, plan; context = plan,
         pointwise = nothing, density_sites = nothing)
     for factor in plan.factors
         node = Symbol(:_ppl_factor_, factor.name)
+        if factor.family === :external
+            # A caller-owned law over the definition's graph value: one
+            # whole-event density under `~`, one per entry under `.~`.
+            pw = Symbol(:_ppl_pw_factor_, factor.name)
+            append!(stmts, _external_density_statements(factor; node, pointwise = pw))
+            push!(terms, node)
+            pointwise === nothing ||
+                push!(pointwise, factor.name => (factor.args.broadcast ? pw : node))
+            _record_density!(density_sites, stmts, :prior, factor.name, node; owner = nothing)
+            continue
+        end
         if factor isa ArrayParameter
             value = _vector_factor_statements!(stmts, factor, context, node)
             push!(terms, node)
@@ -6311,7 +6426,12 @@ function _vector_parameter_prior_stmts!(stmts::Vector{Expr}, terms::Vector{Any},
         "(bind_data infers it)"))
     node = Symbol(:_ppl_prior_, p.name)
     if haskey(_VECTOR_ELEMENT_FAMILIES, p.family)
-        if m == 0
+        # An ordered vector whose length is data keeps its element prior at
+        # every length, 0 included, as it keeps its transform (`layout.jl`):
+        # one program serves every binding.
+        data_length = _is_ordered_parameter(p.family) &&
+            !(_vector_length_read(_read_tests(plan), p) isa Int)
+        if m == 0 && !data_length
             push!(stmts, :($node::Float64 = 0.0))
             push!(terms, node)
             return nothing
@@ -6385,31 +6505,36 @@ function _subst_scan_lags(ex, state::Symbol, loopvar::Symbol, dovar::Dict{Int,Sy
 end
 
 # Value symbols in a (lag-substituted) recurrence arg that must be threaded as
-# plate inputs: captured scalars (params/assignments). Excludes call heads,
-# keyword names (`_scan_value_args`), generator variables and the
-# already-substituted lag do-vars (`_ppl_c…`).
-function _scan_cell_caps!(caps::Vector{Symbol}, ex, bound = Set{Symbol}())
+# plate inputs: captured scalars (params/assignments). Excludes call heads (a
+# dotted call's function too), keyword names (`_scan_value_args`), generator
+# variables, the already-substituted lag do-vars (`_ppl_c…`) and a module path
+# passed as a function (`_scan_function_path`; `isvalue` names the model
+# values that shadow a module).
+function _scan_cell_caps!(caps::Vector{Symbol}, ex, bound = Set{Symbol}();
+        isvalue = Returns(false))
     if ex isa Symbol
         (startswith(string(ex), "_ppl_c") || ex in caps || ex in bound) ||
             push!(caps, ex)
         return nothing
     end
     ex isa Expr || return nothing
+    _scan_function_path(ex, n -> n in bound || isvalue(n)) === nothing || return nothing
     if ex.head === :generator
         clauses, conds = _scan_generator_clauses(ex)
         inner = copy(bound)
         for (v, rng) in clauses
-            _scan_cell_caps!(caps, rng, inner)
+            _scan_cell_caps!(caps, rng, inner; isvalue)
             v isa Symbol && push!(inner, v)
         end
         for c in (ex.args[1], conds...)
-            _scan_cell_caps!(caps, c, inner)
+            _scan_cell_caps!(caps, c, inner; isvalue)
         end
         return nothing
     end
-    args = ex.head === :call ? ex.args[2:end] : ex.args
+    args = ex.head === :call ? ex.args[2:end] :
+        _is_dotted_call(ex) ? ex.args[2].args : ex.args
     for a in _scan_value_args(args)
-        _scan_cell_caps!(caps, a, bound)
+        _scan_cell_caps!(caps, a, bound; isvalue)
     end
     return nothing
 end
@@ -6479,16 +6604,24 @@ end
 _scan_init_name(a::Symbol, k::Int) = Symbol(:_ppl_scan_init_, a, :_, k)
 
 # Translate a seed expression: an earlier seed `a[j]` becomes its value name;
-# every other leaf must be a scalar parameter or definition. A keyword
-# argument's name is no leaf (`_scan_map_values`).
+# every other leaf must be a scalar parameter or definition, or a function
+# passed as a value (`_scan_function_leaf`, `_scan_function_path`). A keyword
+# argument's name is no leaf (`_scan_map_values`), nor is a dotted call's
+# function.
 function _scan_translate_seed(ex, s::ScanSpec, scalars)
     if ex isa Symbol
-        ex in scalars || throw(ContractValidationError(
+        ex in scalars && return ex
+        f = _scan_function_leaf(ex)
+        f === nothing || return f
+        throw(ContractValidationError(
             "$(_scan_where(s)): seed leaf `$(ex)` is not a scalar parameter " *
-            "or definition"))
-        return ex
+            "or definition, or a function"))
     end
     ex isa Expr || return ex
+    _scan_function_path(ex, n -> n in scalars || _symbol_in(n, s.states)) ===
+        nothing || return ex
+    _is_dotted_call(ex) &&
+        return _scan_translate_dotted(ex, a -> _scan_translate_seed(a, s, scalars))
     if ex.head === :ref && length(ex.args) == 2 && _symbol_in(ex.args[1], s.states) &&
             ex.args[2] isa Int
         return _scan_init_name(ex.args[1], ex.args[2])
@@ -6511,6 +6644,42 @@ _scan_computed_head(h) = h isa Expr &&
 _scan_translate_head(h, translate) = _scan_computed_head(h) ? translate(h) :
     h === :logistic ? :_ppl_logistic : h
 
+# A bare name a seed or step passes as a value when no model value has that
+# name (`sum(abs2, p[(t - 2):(t - 1)])`, `map(exp, …)`) is the function a
+# call of that name calls, as in Julia: the generated PPL scope's, where the
+# scan's call heads resolve (`_resolve_scan`), with `logistic` the inverse
+# link. `nothing` when it names no function there.
+_scan_function_leaf(ex::Symbol) =
+    ex === :logistic || (isdefined(PPLGeneratedModels, ex) &&
+        getfield(PPLGeneratedModels, ex) isa Function) ?
+    _scan_translate_head(ex, identity) : nothing
+
+# A module path passed as a value (`sum(Base.abs2, x)`) is the function it
+# names in the same scope, as the path does as a call head
+# (`_scan_computed_head`), unless its first name is a model value (`isvalue`),
+# which shadows the module as in Julia. `nothing` when it names no function.
+function _scan_function_path(ex::Expr, isvalue)
+    root = ex
+    while Meta.isexpr(root, :., 2) && root.args[2] isa QuoteNode &&
+            root.args[2].value isa Symbol
+        root = root.args[1]
+    end
+    (root isa Symbol && root !== ex && !isvalue(root)) || return nothing
+    return _scan_path_value(ex) isa Function ? ex : nothing
+end
+_scan_path_value(ex::Symbol) =
+    isdefined(PPLGeneratedModels, ex) ? getfield(PPLGeneratedModels, ex) : nothing
+function _scan_path_value(ex::Expr)
+    m, name = _scan_path_value(ex.args[1]), ex.args[2].value::Symbol
+    return m isa Module && isdefined(m, name) ? getfield(m, name) : nothing
+end
+
+# A dotted call `f.(args...)`: `f` is a call head and only `args` are values.
+function _scan_translate_dotted(ex, translate)
+    head = _scan_translate_head(ex.args[1], translate)
+    return Expr(:., head, Expr(:tuple, _scan_map_values(translate, ex.args[2].args)...))
+end
+
 # The carry window: each carried array read at backward lags keeps its last
 # `L` values as `<state>_lag1 … <state>_lagL` fields of a NamedTuple carry.
 _scan_lag_field(a::Symbol, k::Int) = Symbol(a, :_lag, k)
@@ -6527,7 +6696,9 @@ end
 # trajectory so far), a read of a `completed` array an index into its finished
 # trajectory, a local its in-step
 # binding, and every other leaf must be a scalar parameter or definition,
-# which the step reads by closing over it. Generator variables are local to
+# which the step reads by closing over it, or a function passed as a value
+# (`_scan_function_leaf`, `_scan_function_path`); a dotted call's function is
+# a call head, as in a `:call`. Generator variables are local to
 # their generator. A keyword argument's name is no leaf: only the value it
 # passes is translated (`_scan_map_values`), so `sum(…; init = 0.0)` keeps
 # its keyword. The contract never inspects step expressions, so these
@@ -6541,12 +6712,18 @@ function _scan_translate_step(ex, s::ScanSpec, env, scalars)
         ex in s.states && throw(ContractValidationError(
             "$where: bare read of the carried array `$(ex)` — read the " *
             "backward lag `$(ex)[$(s.loopvar) - 1]`"))
-        ex in scalars || throw(ContractValidationError(
+        ex in scalars && return ex
+        f = _scan_function_leaf(ex)
+        f === nothing || return f
+        throw(ContractValidationError(
             "$where: step leaf `$(ex)` is not a scalar parameter or " *
-            "definition or supplied data value"))
-        return ex
+            "definition or supplied data value, or a function"))
     end
     ex isa Expr || return ex
+    _scan_function_path(ex, n -> haskey(env.binders, n) || haskey(env.locals, n) ||
+        _symbol_in(n, s.states) || n in scalars) === nothing || return ex
+    _is_dotted_call(ex) &&
+        return _scan_translate_dotted(ex, a -> _scan_translate_step(a, s, env, scalars))
     if ex.head === :generator
         clauses, _ = _scan_generator_clauses(ex)
         for (v, _) in clauses
@@ -6891,13 +7068,13 @@ function _scan_prior_statements(plan::StructuralPlan, layout::LayoutTable;
         end
         caps = Symbol[]
         for a in _scan_reads(step)
-            _scan_cell_caps!(caps, cellarg(a))
+            _scan_cell_caps!(caps, cellarg(a); isvalue = n -> n in scalars || n === state)
         end
         sc.loopvar in caps && throw(ContractValidationError(
             "[generator] scan $(state): the recurrence uses the loop index " *
             "`$(sc.loopvar)` directly — not supported in slice 1"))
         for c in caps
-            (c in scalars || (history && c === state)) ||
+            (c in scalars || (history && c === state) || _scan_function_leaf(c) === c) ||
                 throw(ContractValidationError("$(_scan_where(sc)): unknown captured value $c"))
         end
         recnode = Symbol(:_ppl_scan_rec_, state)

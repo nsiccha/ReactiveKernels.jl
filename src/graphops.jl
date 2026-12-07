@@ -133,25 +133,6 @@ function _have_sig(g::Graph, have, ports = have)
     ids
 end
 
-"""
-    prepare!(cache, g; have, want, passes=(), bound=(), type_stability=nothing, type_stability_level=nothing) -> PreparedKernel
-
-Like `prepare`, but reuses a cached kernel when the same graph version and
-effective have/want/pass signature has been prepared before under the same
-`type_stability` and `type_stability_level` (see [`prepare`](@ref)).
-
-With a non-empty `bound` (one `Value => data` pair or an iterable of them, as
-for `prepare`), the returned kernel is the same residual kernel `prepare(g;
-have, want, passes, bound)` builds, over the remaining HAVE ports. The cache
-keeps everything that does not depend on the bound values — the plan, the
-prepared prefix and the compiled residual — so repeating the call with new
-data for the same ports runs only the prefix on that data. A residual whose
-inner authored plates cache bound-only cell values shares its compiled body
-across bindings with the same caching decisions. If every row selects one
-branch arm, bindings selecting that arm can also share the residual. A plate
-split across multiple arms or folded to a bind-time value still specializes
-the residual per binding.
-"""
 # Set while `partition_plan_kernel(spec; …)` prepares: the lowering emits the
 # plan's body instead of the kernel's.
 const _PLAN_MODE = :ReactiveKernels_partition_plan_mode
@@ -180,6 +161,25 @@ function _plan_typed_exemplars(types, record::_PlanExemplars)
     Tuple(i == position ? T : t for (i, t) in enumerate(types))
 end
 
+"""
+    prepare!(cache, g; have, want, passes=(), bound=(), type_stability=nothing, type_stability_level=nothing) -> PreparedKernel
+
+Like `prepare`, but reuses a cached kernel when the same graph version and
+effective have/want/pass signature has been prepared before under the same
+`type_stability` and `type_stability_level` (see [`prepare`](@ref)).
+
+With a non-empty `bound` (one `Value => data` pair or an iterable of them, as
+for `prepare`), the returned kernel is the same residual kernel `prepare(g;
+have, want, passes, bound)` builds, over the remaining HAVE ports. The cache
+keeps everything that does not depend on the bound values — the plan, the
+prepared prefix and the compiled residual — so repeating the call with new
+data for the same ports runs only the prefix on that data. A residual whose
+inner authored plates cache bound-only cell values shares its compiled body
+across bindings with the same caching decisions. A plate split by a
+data-bound branch shares it across bindings whose rows take the same arms,
+whatever rows take them and however many there are. A plate folded to a
+bind-time value still specializes the residual per binding.
+"""
 function prepare!(cache::PreparationCache, g::Graph; have = (), want = (),
                   passes = (), bound = (), on_error = nothing, type_stability = nothing,
                   type_stability_level = nothing, branch_arms = nothing, simplify = nothing,
@@ -210,12 +210,21 @@ end
 # Explicit preparations continue to key on the effective preference.
 _unbound_plate_mode(graph_key) = _plate_reverse_enabled()
 _unbound_plate_mode(::Nothing) = get(task_local_storage(), _PLATE_REVERSE_SCOPE, nothing)
+# The type of every key `_unbound_key` builds, written once. The key asserts
+# it and the `isequal` directives below are built from it, so a field added
+# to the key without its type here fails every preparation instead of leaving
+# the directives a field short: the bound key's directive missed two fields
+# that way, and a process's first rebinding compiled the key comparison.
+# `G` is the graph key, `P` the pass keys, `O` the error policy and `M` the
+# plate mode.
+const _UnboundKey{G,P,O,M} = Tuple{G,Int,Vector{ValueId},Vector{ValueId},P,O,
+                                   Symbol,Symbol,Bool,Bool,Symbol,M}
 Base.@nospecializeinfer _unbound_key(g::Graph, graph_key, have_sig::Vector{ValueId},
                                      want_sig::Vector{ValueId}, @nospecialize(passes),
                                      on_error) =
     (graph_key, g.version, have_sig, want_sig, Tuple(_pass_key(p) for p in passes),
      on_error, _type_stability(), _type_stability_level(), _plan_mode(), _simplify(),
-     _branch_arms(), _unbound_plate_mode(graph_key))
+     _branch_arms(), _unbound_plate_mode(graph_key))::_UnboundKey
 
 # The unbound kernel of `g` for one boundary, prepared at the first lookup of
 # its key.
@@ -383,8 +392,10 @@ _bound_exemplar_key(@nospecialize(exemplars)) = throw(ArgumentError(
 # rebinding of 40 declared ports on a graph of 881 values, and 7.8 of 8.9 ms
 # with 160 ports and 1121 values (snag rk-prepare-rebin-ce03e635). `graph_key`
 # as for `_prepare_bound!`.
+# Its key's type, as `_UnboundKey` is the unbound key's.
+const _DeclarationKey{G} = Tuple{G,Int}
 function _bound_declarations!(cache::PreparationCache, g::Graph, graph_key)
-    key = (graph_key, g.version)
+    key = (graph_key, g.version)::_DeclarationKey
     @lock cache.lock begin
         declarations = get(cache.declarations, key, nothing)
         if declarations === nothing
@@ -394,6 +405,13 @@ function _bound_declarations!(cache::PreparationCache, g::Graph, graph_key)
         declarations
     end
 end
+
+# The type of every key `_prepare_bound!` builds, as `_UnboundKey` is the
+# unbound key's: `G` is the graph key, `P` the pass keys, `O` the error policy
+# and `E` the exemplars' signature (`_bound_exemplar_key`).
+const _BoundKey{G,P,O,E} = Tuple{Symbol,G,Int,Vector{ValueId},Vector{ValueId},
+                                 Vector{ValueId},P,O,Symbol,Symbol,Bool,Bool,Symbol,
+                                 Bool,Bool,E,Bool,Bool}
 
 # `graph_key` names the graph in a caller-owned cache (its `objectid`), and is
 # `nothing` in the graph's own cache. `exemplars`, one value per remaining
@@ -419,7 +437,7 @@ function _prepare_bound!(cache::PreparationCache, g::Graph, @nospecialize(have),
            _type_stability(), _type_stability_level(), _plan_mode(), _simplify(), _branch_arms(),
            _bound_statistics(), _plate_reverse_enabled(), _bound_exemplar_key(exemplars),
            exemplars !== nothing && _plate_batching_enabled(),
-           exemplars !== nothing && _readonly_slices_enabled())
+           exemplars !== nothing && _readonly_slices_enabled())::_BoundKey
     # Isolate both exemplar inference and bound row partitions per preparation.
     # The bound pre-pass reads the exemplars' types as the uncached
     # preparation's does (`_cell_group_numbers`); without exemplars it reads
@@ -481,7 +499,7 @@ function _prepare_bound_entry!(cache::PreparationCache, g::Graph, @nospecialize(
     # cell values stay runtime constants.
     run_classes = _bound_index_run_classes(entry.index_run_slots, entry.boundary.constants,
                                           specialized, hoisted)
-    template_key = (classes, run_classes, signature)
+    template_key = _ShapeKey((classes, run_classes, signature))
     fresh = nothing
     template = @lock cache.lock begin
         current = get(entry.templates, template_key, _UnbuiltTemplate())
@@ -513,29 +531,31 @@ for on_error in (Nothing, Symbol)
         error("no _prepare_bound_entry! method for a $on_error error policy")
 end
 # A cache hit compares its key with the stored one. Signatures are vectors, so
-# one key type serves every port count (here without passes). These tuple
-# types follow the settings in the keys above. The unbound key
-# with no graph identity is a positional `KernelSpec` call's: without it here,
-# a process's first repeated call compiled the comparison.
+# one key type serves every port count (here without passes). The key types
+# are the ones each key asserts (`_BoundKey`, `_UnboundKey`), so they follow
+# every setting a key gains. The unbound key with no graph identity is a
+# positional `KernelSpec` call's: without it here, a process's first repeated
+# call compiled the comparison.
+function _precompile_key_isequal(K::Type, what)
+    # An abstract field would leave the comparison of the concrete key the
+    # cache holds uncompiled.
+    isconcretetype(K) || error("the $what key type $K is not concrete")
+    precompile(isequal, (K, K)) || error("no isequal method for $what key $K")
+end
 for on_error in (Nothing, Symbol)
-    S = Vector{ValueId}
     for graph_key in (Nothing, UInt64), exemplars in (Nothing, DataType)
-        K = Tuple{Symbol,graph_key,Int,S,S,S,Tuple{},on_error,Symbol,Symbol,Bool,Bool,Symbol,Bool,Bool,
-                  exemplars}
-        precompile(isequal, (K, K)) || error("no isequal method for bound key $K")
+        _precompile_key_isequal(_BoundKey{graph_key,Tuple{},on_error,exemplars}, "bound")
     end
     for (graph_key, mode) in ((Nothing, Nothing), (Nothing, Bool), (UInt64, Bool))
-        K = Tuple{graph_key,Int,S,S,Tuple{},on_error,Symbol,Symbol,Bool,Bool,Symbol,mode}
-        precompile(isequal, (K, K)) || error("no isequal method for cache key $K")
+        _precompile_key_isequal(_UnboundKey{graph_key,Tuple{},on_error,mode}, "cache")
     end
 end
 # The declaration index of a graph version is looked up under its own key, and
 # the check against it is one body for every tuple of bound values.
 for graph_key in (Nothing, UInt64)
-    K = Tuple{graph_key,Int}
     precompile(_bound_declarations!, (PreparationCache, Graph, graph_key)) ||
         error("no _bound_declarations! method for a $graph_key graph key")
-    precompile(isequal, (K, K)) || error("no isequal method for declaration key $K")
+    _precompile_key_isequal(_DeclarationKey{graph_key}, "declaration")
 end
 precompile(_check_authored_bound, (Graph, Vector{Value}, Tuple, _AuthoredDeclarationIndex)) ||
     error("no _check_authored_bound method for an indexed binding")
@@ -563,6 +583,12 @@ for (f, types) in ((_bound_entry, (Plan, Any)), (_bound_entry, (Plan, Any, Set{A
                                       Dict{ValueId,Any})),
                    (hash, (_PlateAnalysisKey, UInt)),
                    (isequal, (_PlateAnalysisKey, _PlateAnalysisKey)),
+                   (_ShapeKey, (Any,)),
+                   (hash, (_ShapeKey, UInt)),
+                   (isequal, (_ShapeKey, _ShapeKey)),
+                   (_shape_isequal, (Any, Any)),
+                   # a cached rewrite's cache values, of every value type
+                   (_register!, (Graph, Value)),
                    # what comparing two analysis keys' cell types dispatches to
                    (isequal, (Type, Type)),
                    (_bound_constants, (Plan,)),
@@ -576,6 +602,9 @@ for (f, types) in ((_bound_entry, (Plan, Any)), (_bound_entry, (Plan, Any, Set{A
                    (_executed_prepared_kernel,
                     (Any, Tuple, Tuple, Tuple, Tuple, Plan, Expr, Tuple, Type, Any, Bool)))
     precompile(f, types) || error("no $f method for $types")
+end
+for leaf in _SHAPE_KEY_LEAVES
+    precompile(isequal, (leaf, leaf)) || error("no isequal method for a $leaf shape key field")
 end
 for value in (Any, Number, Tuple, AbstractArray)
     precompile(_bound_plate_class, (value,)) ||

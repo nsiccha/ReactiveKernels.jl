@@ -56,6 +56,9 @@ needs `runtime = :portable` and one scalar `want`, such as `:sampler`. The
 derivative is with respect to the packed parameters only: naming a data input,
 or asking a gradient of the data entry, is refused.
 
+`cpp_entry(built, plan; ...)` returns the portable entry with its argument
+layout, from which ReactiveKernels writes its R and WebAssembly bindings.
+
 Not translated yet, each refused naming it: integer parameters, a response
 with missing entries, and a definition whose
 computation in the graph reads a function with no C++ translation.
@@ -77,12 +80,41 @@ The C declarations of `cpp_source(built, plan; kwargs...)`.
 ReactiveKernels.cpp_header(built::NamedTuple, plan::StructuralPlan; kwargs...) =
     ReactiveKernels.cpp_header(ReactiveKernels.cpp_source(built, plan; kwargs...))
 
+"""
+    cpp_entry(built, plan; want = :sampler, name = :kernel, gradient = ()) -> CppEntry
+
+The portable C++ entry `cpp_source(built, plan; want, name, gradient)` writes,
+translated once and returned as a `ReactiveKernels.CppEntry`: its `source` is
+that source, and `cpp_header(entry)`, `cpp_r_bindings`, `cpp_r_registration`
+and `cpp_wasm_bindings` write its header and its R and WebAssembly bindings
+from the argument layout the translation recorded, as for a kernel's entry.
+`want`, `name` and `gradient` are `cpp_source`'s, with its refusals; the
+runtime is the portable one.
+
+`cpp_r_bindings(built, plan; kwargs...)` and
+`cpp_wasm_bindings(built, plan; kwargs...)` bind the one entry these keywords
+select. To bind several entries of a program in one file, such as the data
+entry and the density, pass their entries together.
+"""
+ReactiveKernels.cpp_entry(built::NamedTuple, plan::StructuralPlan; want = :sampler,
+                          name = :kernel, gradient = ()) =
+    ReactiveKernels._translate_in_latest_world(ReactiveKernels.CppEntry) do
+        entry, types, ports = _cpp_entry_plan(built, plan, want, gradient)
+        ReactiveKernels.cpp_entry(entry; types, name, gradient = ports)
+    end
+
 # A binding, or a model with nothing to bind, is the plan `bind_data` lowers it
 # to, as for every other entry point that reads a bound plan (`_bound_plan`).
 ReactiveKernels.cpp_source(built::NamedTuple, m::_PlanSource; kwargs...) =
     ReactiveKernels.cpp_source(built, _bound_plan(m); kwargs...)
 ReactiveKernels.cpp_header(built::NamedTuple, m::_PlanSource; kwargs...) =
     ReactiveKernels.cpp_header(built, _bound_plan(m); kwargs...)
+ReactiveKernels.cpp_entry(built::NamedTuple, m::_PlanSource; kwargs...) =
+    ReactiveKernels.cpp_entry(built, _bound_plan(m); kwargs...)
+ReactiveKernels.cpp_r_bindings(built::NamedTuple, plan::Union{StructuralPlan,_PlanSource}; kwargs...) =
+    ReactiveKernels.cpp_r_bindings(ReactiveKernels.cpp_entry(built, plan; kwargs...))
+ReactiveKernels.cpp_wasm_bindings(built::NamedTuple, plan::Union{StructuralPlan,_PlanSource}; kwargs...) =
+    ReactiveKernels.cpp_wasm_bindings(ReactiveKernels.cpp_entry(built, plan; kwargs...))
 
 # The entries' boundary, from the sampler boundary `base`. `inputs` pairs each
 # input port with the name the caller passes it by: a scalar datum `s` reaches
@@ -148,6 +180,14 @@ _cpp_relabel(v::ReactiveKernels.Value{T}, labels) where {T} =
     ReactiveKernels.Value{T}(v.id, get(labels, v.name, v.name), v.declaration)
 
 function _cpp_source_of(built, plan, want, name, runtime, gradient)
+    entry, types, ports = _cpp_entry_plan(built, plan, want, gradient)
+    ReactiveKernels.cpp_source(entry; types, name, runtime, gradient = ports)
+end
+
+# The one cut both `cpp_source` and `cpp_entry` translate: RK's plan of the
+# entry, its inputs and outputs named by the caller's names, the types of its
+# inputs, and the gradient ports.
+function _cpp_entry_plan(built, plan, want, gradient)
     built = _binding_build(built, plan)
     isbound(plan) || throw(ContractValidationError(
         "[cpp] cpp_source requires a bound plan (bind_data first)"))
@@ -197,7 +237,7 @@ function _cpp_source_of(built, plan, want, name, runtime, gradient)
     entry = ReactiveKernels.Plan(p.graph, [_cpp_relabel(v, labels) for v in p.have],
         [_cpp_relabel(v, outputs) for v in p.want], p.recipes, p.producer, p.cost,
         p.candidates, p.checks)
-    ReactiveKernels.cpp_source(entry; types = input_types, name, runtime, gradient = ports)
+    entry, input_types, ports
 end
 
 # A gradient entry differentiates with respect to the packed parameters. The
@@ -287,6 +327,34 @@ function ReactiveKernels._cpp_external_call(ctx, ::typeof(_simplex_constrain_log
     line("}")
     ReactiveKernels._cpp_store!(ctx, p, "$n + 1", "std::exp($lr)")
     ReactiveKernels._CppValue("std::make_tuple($p, $jac)", Tuple{Vector{Float64},Float64}, (true, false))
+end
+
+# The ordered vector of `u[lo:hi]`, step for step as `_ordered_constrain_native!`
+# (`layout.jl`) and `_JAX_ORDERED` compute it: `y[1] = u[lo]`, then
+# `y[i] = y[i - 1] + exp(u[lo + i - 1])`. Its length is read when the entry
+# runs, so one source serves every length, 0 and 1 included. The
+# log-Jacobian, `sum(u[lo + 1:hi])`, is the graph's own sum over the tail.
+function ReactiveKernels._cpp_external_call(ctx, ::typeof(_ordered_constrain_kernel), args)
+    length(args) == 3 || ReactiveKernels._cpp_error(ctx, "`_ordered_constrain_kernel` takes three operands")
+    u, lo, hi = (ReactiveKernels._cpp_value(ctx, a) for a in args)
+    u.T <: AbstractVector{Float64} && lo.T === Int64 && hi.T === Int64 || ReactiveKernels._cpp_error(ctx,
+        "the ordered transform of ", (u.T, lo.T, hi.T), " is not translated; of a Float64 vector and two Int64 is")
+    name(s) = ReactiveKernels._cpp_name!(ctx, s)
+    line(s) = ReactiveKernels._cpp_line!(ctx, s)
+    point, first, n, y, i = name.((:ordered_point, :ordered_first, :ordered_length,
+        :ordered, :ordered_position))
+    line("auto&& $point = $(u.code);")
+    line("const int64_t $first = $(lo.code);")
+    line("const int64_t $n = $(hi.code) - $first + 1;")
+    line("auto $y = rk_cpp::filled<double>($n, 0.0);")
+    line("if ($n >= 1) {")
+    ReactiveKernels._cpp_store!(ctx, y, "1", "rk_cpp::at($point, $first)")
+    line("}")
+    line("for (int64_t $i = 2; $i <= $n; ++$i) {")
+    ReactiveKernels._cpp_store!(ctx, y, i,
+        "rk_cpp::at($y, $i - 1) + std::exp(rk_cpp::at($point, $first + $i - 1))")
+    line("}")
+    ReactiveKernels._CppValue(y, Vector{Float64}, true)
 end
 
 # A bound copy is its value (`_bound_value(_rkppl_value_s)` reads `s`).

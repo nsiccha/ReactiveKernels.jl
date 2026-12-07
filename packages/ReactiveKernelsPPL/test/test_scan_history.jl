@@ -561,6 +561,204 @@ end
     @test ReactiveKernelsPPL._subst_syms(:(f(h; s)), Dict(:t => :_ppl_c2)) == :(f(h; s))
 end
 
+# A function passed as a value (`sum(abs2, x)`) and a dotted call
+# (`exp.(x)`) in a seed or step are Julia's: the function is the one a call
+# of that name calls, not a model value, as a `@scan` in a `@plate` cell
+# already reads them. A name that is neither still fails by name.
+@testset "scan history: functions passed as values and dotted calls in seeds and steps" begin
+    # The two reported steps, at two lengths: the value of an independent loop
+    # and the native Enzyme Reverse gradient, one RK scan whose structure no
+    # length changes.
+    for (step, oracle_step) in (
+            (:(p[t] = r * sum(abs2, p[(t - 2):(t - 1)])),
+                (p, r, t) -> r * (p[t - 2]^2 + p[t - 1]^2)),
+            (:(p[t] = r * sum(exp.(p[(t - 2):(t - 1)])) / 10),
+                (p, r, t) -> r * (exp(p[t - 2]) + exp(p[t - 1])) / 10))
+        shapes = map((5, 6)) do T
+            y = _HIST_Y[1:T]
+            f = _hist_sampler(quote
+                r ~ LogNormal(0, 0.3)
+                i0 ~ Exponential(1)
+                @scan begin
+                    p[1] = i0
+                    p[2] = i0
+                    for t in 3:T
+                        $step
+                    end
+                end
+                y .~ Normal.(p, 0.5)
+            end, Dict{Symbol,Any}(:y => y, :T => T))
+            _hist_check(f, function (u)
+                r, i0 = exp(u[1]), exp(u[2])
+                p = fill(i0, T)
+                for t in 3:T
+                    p[t] = oracle_step(p, r, t)
+                end
+                logpdf(LogNormal(0, 0.3), r) + u[1] + logpdf(Exponential(1), i0) + u[2] +
+                    sum(logpdf.(Normal.(p, 0.5), y))
+            end)
+            @test _hist_scans(f.built.spec) == 1
+            _hist_structure(f.built.spec)
+        end
+        @test allequal(shapes)
+    end
+
+    T = 8
+    w = _HIST_SI
+    y = _HIST_Y[1:T]
+    data = Dict{Symbol,Any}(:y => y, :T => T, :w => w)
+    # Seeds with both forms, a step mapping a function over a slice, and
+    # `logistic` passed as a value, which is the inverse link as when called.
+    f = _hist_sampler(quote
+        r ~ LogNormal(0, 0.3)
+        i0 ~ Exponential(1)
+        @scan begin
+            p[1] = i0 * sum(abs2, w[1:2])
+            p[2] = i0 * sum(exp.(w[1:2])) / 4
+            for t in 3:T
+                p[t] = r * sum(map(logistic, p[(t - 2):(t - 1)])) + sum(tanh.(w[1:2]))
+            end
+        end
+        y .~ Normal.(p, 1.0)
+    end, data)
+    _hist_check(f, function (u)
+        r, i0 = exp(u[1]), exp(u[2])
+        lg(x) = 1 / (1 + exp(-x))
+        p = zeros(T)
+        p[1] = i0 * (w[1]^2 + w[2]^2)
+        p[2] = i0 * (exp(w[1]) + exp(w[2])) / 4
+        for t in 3:T
+            p[t] = r * (lg(p[t - 2]) + lg(p[t - 1])) + tanh(w[1]) + tanh(w[2])
+        end
+        logpdf(LogNormal(0, 0.3), r) + u[1] + logpdf(Exponential(1), i0) + u[2] +
+            sum(logpdf.(Normal.(p, 1.0), y))
+    end)
+
+    # A centered step reads both forms the same way.
+    f = _hist_sampler(quote
+        sigma ~ LogNormal(0, 0.3)
+        @scan begin
+            h[1] ~ Normal(0, 1)
+            h[2] ~ Normal(0, 1)
+            for t in 3:T
+                h[t] ~ Normal(0.2 * sum(abs2, (h[t - 1], h[t - 2])) + 0.1 * sum(tanh.((h[t - 1], h[t - 2]))), sigma)
+            end
+        end
+        y .~ Normal.(h, 1.0)
+    end, data)
+    _hist_check(f, function (u)
+        sigma, h = exp(u[1]), u[2:end]
+        lp = logpdf(LogNormal(0, 0.3), sigma) + u[1] + logpdf(Normal(), h[1]) +
+            logpdf(Normal(), h[2])
+        for t in 3:T
+            m = 0.2 * (h[t - 1]^2 + h[t - 2]^2) + 0.1 * (tanh(h[t - 1]) + tanh(h[t - 2]))
+            lp += logpdf(Normal(m, sigma), h[t])
+        end
+        lp + sum(logpdf.(Normal.(h, 1.0), y))
+    end)
+
+    # So does an innovation's argument.
+    f = _hist_sampler(quote
+        phi ~ Normal(0, 0.5)
+        @scan begin
+            h[1] ~ Normal(0, 1)
+            h[2] ~ Normal(0, 1)
+            for t in 3:T
+                e ~ Normal(0, exp(0.1 * sum(abs2, h[(t - 2):(t - 1)]) - 0.05 * sum(tanh.(h[(t - 2):(t - 1)]))))
+                h[t] = phi * h[t - 1] + e
+            end
+        end
+        y .~ Normal.(h, 1.0)
+    end, data)
+    _hist_check(f, function (u)
+        phi, z = u[1], u[2:end]
+        lp = logpdf(Normal(0, 0.5), phi) + logpdf(Normal(), z[1]) + logpdf(Normal(), z[2])
+        h = [z[1]; z[2]; zeros(T - 2)]
+        for t in 3:T
+            s = exp(0.1 * (h[t - 2]^2 + h[t - 1]^2) - 0.05 * (tanh(h[t - 2]) + tanh(h[t - 1])))
+            lp += logpdf(Normal(0, s), z[t])
+            h[t] = phi * h[t - 1] + z[t]
+        end
+        lp + sum(logpdf.(Normal.(h, 1.0), y))
+    end)
+
+    # A module path passed as a value is the function it names, as it is as a
+    # call head: in a seed, a step and a centered step.
+    f = _hist_sampler(quote
+        r ~ LogNormal(0, 0.3)
+        i0 ~ Exponential(1)
+        @scan begin
+            p[1] = i0 * sum(Base.abs2, w[1:2])
+            p[2] = i0
+            for t in 3:T
+                p[t] = r * sum(Base.abs2, p[(t - 2):(t - 1)]) / 4 +
+                    sum(Base.Math.exp.(w[1:2])) / 10
+            end
+        end
+        y .~ Normal.(p, 0.5)
+    end, data)
+    _hist_check(f, function (u)
+        r, i0 = exp(u[1]), exp(u[2])
+        p = zeros(T)
+        p[1] = i0 * (w[1]^2 + w[2]^2)
+        p[2] = i0
+        for t in 3:T
+            p[t] = r * (p[t - 2]^2 + p[t - 1]^2) / 4 + (exp(w[1]) + exp(w[2])) / 10
+        end
+        logpdf(LogNormal(0, 0.3), r) + u[1] + logpdf(Exponential(1), i0) + u[2] +
+            sum(logpdf.(Normal.(p, 0.5), y))
+    end)
+    f = _hist_sampler(quote
+        sigma ~ LogNormal(0, 0.3)
+        @scan begin
+            h[1] ~ Normal(0, 1)
+            h[2] ~ Normal(0, 1)
+            for t in 3:T
+                h[t] ~ Normal(0.2 * sum(Base.abs2, (h[t - 1], h[t - 2])), sigma)
+            end
+        end
+        y .~ Normal.(h, 1.0)
+    end, data)
+    _hist_check(f, function (u)
+        sigma, h = exp(u[1]), u[2:end]
+        lp = logpdf(LogNormal(0, 0.3), sigma) + u[1] + logpdf(Normal(), h[1]) +
+            logpdf(Normal(), h[2])
+        for t in 3:T
+            lp += logpdf(Normal(0.2 * (h[t - 1]^2 + h[t - 2]^2), sigma), h[t])
+        end
+        lp + sum(logpdf.(Normal.(h, 1.0), y))
+    end)
+
+    # A name that is neither a model value nor a function still fails by name,
+    # in a step and in a seed; so does a module path that names no function.
+    for (seed, step, name) in (
+            (:(p[1] = i0), :(p[t] = r * sum(_hist_no_such_function, p[(t - 1):(t - 1)])),
+                "_hist_no_such_function"),
+            (:(p[1] = i0 * _hist_no_such_value), :(p[t] = r * p[t - 1]),
+                "_hist_no_such_value"),
+            (:(p[1] = i0), :(p[t] = r * sum(Base.pi, p[(t - 1):(t - 1)])), "Base"))
+        plan = bind_data(lower_rkppl(quote
+            r ~ LogNormal(0, 0.3)
+            i0 ~ Exponential(1)
+            @scan begin
+                $seed
+                for t in 2:T
+                    $step
+                end
+            end
+            y .~ Normal.(p, 0.5)
+        end, (:y, :T); conditioned = (:y,)), Dict{Symbol,Any}(:y => y, :T => T))
+        err = try
+            build_kernel(plan)
+            nothing
+        catch e
+            e
+        end
+        @test err isa ContractValidationError
+        @test occursin("`$name`", sprint(showerror, err))
+    end
+end
+
 # A `@scan` in a `@plate` cell runs one recurrence per index: an RK scan
 # retained inside the plate cell.
 _hist_window_columns(deaths, first_day, last_day) =

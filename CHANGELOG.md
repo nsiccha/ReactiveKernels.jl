@@ -16,7 +16,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.1.560
+## 0.1.569
 
 - A plate's checked loop calls a lazy branch whose arm holds a rebuilt branch
   on concrete types. With bound observations, preparation rebuilds a branch
@@ -244,6 +244,180 @@ are recorded in the git history only.
   its elementwise negation). The negation of a view, of a structured array
   and of an array whose negation has another element type (`Bool`) is
   Julia's call, as before.
+
+## 0.1.568
+
+A record entry's gradient (`cpp_source(...; runtime = :portable, gradient)`
+or `cpp_entry` of a cut with a tuple or matrix input, since 0.1.564) compiles
+under static Enzyme whatever the record's size. The function Enzyme
+differentiates rebuilt the input record from its arguments and passed it to
+the primal. When clang kept the primal out of line, as it does for a large
+program, that record held the active port's pointer beside the constant data
+pointers, and Enzyme stopped with `Mismatched activity` because it proves such
+a record's constant fields constant only for a small record. With that error
+turned off, the gradient was right but derivatives were added into the
+caller's constant data. A test record holding a 130-tuple stopped this way
+with the landed plugin (`cb5597b1`) and with the candidate from Enzyme snag
+`static-enzyme-ty-c74d1b08`. EpiNow2's `@rkppl` sampler, whose record has 95
+fields and 137 numerical leaves, stopped this way with that candidate, the
+plugin that gets past its earlier type-analysis stop (snag
+`record-gradient-709eb418`). The record entry's work is now a static function,
+`static int rk_name_body(...)`, that takes each numerical field of the record
+as a parameter of its own. The public entry passes it the caller's record
+fields, and the gradient helper passes its own arguments, so the
+differentiated code builds no input record. The C ABI, the header and the
+bindings are unchanged. The source of every record entry, value-only
+included, now holds that body beside its public entry.
+
+## 0.1.567
+
+The portable C++ runtime's small accessors (element reads and writes,
+lengths, checked arithmetic and math) are declared `RK_CPP_ALWAYS_INLINE`,
+which is `__attribute__((always_inline)) inline` on GCC and Clang and plain
+`inline` elsewhere. An entry's closures are inlined into one function, and in
+a function that large GCC stops inlining ordinary calls once its growth limit
+(`--param large-function-growth`) is reached: at `-O2` every element access of
+EpiNow2's density was an out-of-line call. A matrix times a vector in the
+portable runtime calls the new `rk_cpp::matrix_vector`, which checks the
+shapes once (status 1, as before) and reads the storage directly, four
+columns per pass over the result and two rows a step. Each entry still adds its
+terms column by column from zero, as LinearAlgebra's generic method does, so
+the values are those of the element-by-element loop it replaces. The
+exception runtime and a range operand keep that loop.
+
+EpiNow2's value entry for London with the week effect (snag
+`emitted-cpp-valu-97b4fb9a`; 132, 280 and 887 coordinates at t = 100, 230
+and 761) took 3.1, 6.2 and 12.5 times as long as Stan's `bs_log_density`
+under g++ -O2, the level an R package build gets, and 1.0 to 2.8 times under
+g++ -O3 and Clang 21 -O2/-O3 (0.1.565; medians of three interleaved runs).
+The 760 x 760 basis product alone was 88% of 0.1.564's g++ -O2 time at t = 761.
+With this release it takes 0.88, 1.04 and 1.06 times Stan's under g++ -O2,
+and 0.89 to 1.08 times at the other three levels; its densities are
+bit-identical to those of 0.1.565's source at all four levels. In that source
+the product's call site is the only body that changes; the others differ only
+in the numbering of their locals.
+
+## 0.1.566
+
+- `prepare_nonallocating`, and so `prepare_sampler`'s default non-allocating
+  sampler, reuses the array a `@kernel` statement makes with `zeros` or
+  `ones` and fills by indexed stores, as it already did for a `@traceable`
+  helper (0.1.356): a statement whose value is a `begin … end` block such as
+  `reports = begin out = zeros(n); for day in 1:n; …; out[day] = total;
+  end; out end`. The array and its Enzyme Reverse shadow no longer allocate on
+  every call. In both places the size may now be a scalar expression
+  (`zeros(length(x) + 1)`, `zeros(n > 0 ? n : 0)`), scalar statements may
+  come before the array is made (`centre = 0.0; for t in 1:n; centre +=
+  x[t]; end; centre /= n`), and the stores may use `/=`, a `const` number
+  (`pi`, `NaN`), and any other function called on scalars only
+  (`SpecialFunctions.besselix(j, a)`). A call that is passed an array, or a
+  value whose type the update cannot infer, keeps the allocating call: an
+  array a call can keep must not be a buffer the next call overwrites. A size
+  that is not an integer fails as `zeros` does. A block outside this form (an
+  array made inside a loop, a store into an array other than the result)
+  keeps the allocating call.
+- A non-allocating gradient over bound data no longer fails with `deepcopy of
+  Modules not supported` when its program reads `^` for a power that is not a
+  literal integer (`x^1.5`): the program it copies to load bound arrays
+  directly is copied as other code is, sharing the modules it holds.
+
+## 0.1.565
+
+Code that `cpp_source(...; runtime = :portable)` emits allocates each
+temporary array with one `malloc` and releases it with one `free`, instead of
+two each: the array's bookkeeping header now sits in the same block, in front
+of the elements. Emitted signatures, results, status codes and the release of
+each loop iteration's temporaries are unchanged, and peak storage is the same
+on 64-bit hosts (the 16-byte header replaces a separate 16-byte record). An
+array whose size plus that header overflows `size_t` returns status 2, like
+an array too large for its element count. On EpiNow2's exported model the
+value call makes 19-41 `malloc` calls instead of 38-82, its gradient about
+10% fewer allocator calls in all, and gradient time falls to a geometric mean
+of 0.95 of before over 42 cases; values and gradients are bit-identical.
+
+## 0.1.564
+
+`cpp_source(...; runtime = :portable, gradient)` and `cpp_entry` write a
+gradient entry for a cut whose inputs use the record ABI, a tuple or matrix
+input: `int name_gradient(const name_inputs* rk_inputs, T* rk_result_data,
+T* rk_<port>_gradient...)` takes the primal's input record. Before, such a cut
+raised `CppEmissionError` ("record ABI … has no gradient entry yet"). An
+`@rkppl` program whose data entry computes a matrix, such as a basis that a
+coefficient vector multiplies, makes its sampler entry a record entry, so its
+`gradient = :unconstrained` was refused: EpiNow2's product-form GP program
+now emits its gradient entry (snag `cpp-source-gradi-ca37cee2`). Static Enzyme
+differentiates a helper that takes each numerical field of the record as an
+argument of its own, so each field has its port's activity and a constant
+matrix gets no shadow. An active port is a top-level `Float64` or `Float32`
+scalar or vector field, and the WANT one `Float64` or `Float32` scalar.
+Several WANTs, or an active tuple, matrix or field inside one, still raise
+`CppEmissionError`. `cpp_r_bindings` and `cpp_wasm_bindings` bind the record
+gradient entry: R's `.Call` and the JavaScript `name_gradient` take the same
+inputs as the value entry and return the value and the gradient by port name.
+Scalar/vector gradient entries and every value-only source are unchanged by
+this release.
+
+## 0.1.563
+
+`cpp_source` settles a loop nest in passes of its outermost loop. A loop whose
+iterations may leave a local it carries borrowed was lowered again until that
+local's ownership at its head was stable, and every pass lowered the loops
+inside it again, each settling anew: a nest d deep whose every level carries
+such a local took 2^(d+1) - 2 loop passes, 510 at depth 8 and 60 s of emission
+at depth 16. Now each pass lowers each loop of the nest once, a loop inside
+another first demoting the locals its earlier passes demoted: 2d passes, 16 at
+depth 8 and 35 ms at depth 16. The emitted C++ is the same program, its
+names numbered without the gaps the discarded passes left; every source the
+`test_cpp_*` files emit is unchanged.
+
+## 0.1.562
+
+`cpp_source` lowers each arm of a conditional once. To declare a local that
+the arms assign first before the conditional, it lowered the arms a first time
+only to learn the local's type, so a conditional nested d deep was lowered
+2^d times: 12 deep, 16,381 bodies and 53,245 minted C++ names for the 95 the
+source keeps, and 16 deep 262,141 bodies in 21 s. Now the local's declaration and
+names are settled when the source is assembled: 20 deep lowers 41 bodies in
+milliseconds and mints only the names the source keeps. PreWarmupHMC's online
+step entry (141,083 lines) mints 51,459 names instead of 2,740,719 and emits
+in 327 s instead of 502 s on one loaded CPU. The emitted C++ declares the
+same locals with the same types; names are numbered without the gaps the
+discarded lowering left. Where the arms of a portable conditional disagree on
+whether an array local owns its array, the local still borrows after the
+conditional, and an arm that allocated keeps its array in a local of its own,
+writable there, until it completes. A read of a local in an arm before the arm
+assigns it now refuses with `local … is read before assignment`.
+
+## 0.1.561
+
+A plate that a data-bound branch splits into several arms no longer makes
+its bound preparation specialize per binding. The arm programs are kept per
+arms taken, and the lanes, the bound arguments gathered onto them, the lane
+order and the plate's lane count are the binding's bound constants. So
+`prepare!`, a plain `prepare(…; bound)` and RKPPL's `prepare_sampler(built,
+other, u)` on a binding whose rows take the same arms, whichever rows and
+however many, rebind the compiled residual and reuse its non-allocating and
+differentiated programs. A binding whose rows take other arms prepares its
+own program, as before; `branch_arms = :all` keeps one program whatever arms
+the rows take. EpiNow2's bounded parameter vectors, whose transform splits on
+finite and infinite bounds, keep one compiled sampler across days. On one host
+at like load (one CPU), the first `prepare_sampler` on a new day's plan took
+0.77–1.11 s, 0.05–0.09 s of it compiling, instead of at least 2.4–3.0 s, and
+preparing one again on the same plan took 0.21–0.24 s instead of 1.8–2.3 s,
+with bitwise equal values and gradients (snag `rkppl-prepare-sa-d2494734`).
+The rest of a new day's first preparation is per-binding work, not compiling.
+
+## 0.1.560
+
+`js_source` translates a call to a prepared kernel whose plan was discarded:
+an execution copy that a composed call splices into a branch arm, such as a
+law's `standardized` child inside the `x == Inf ? … : …` arms of a
+location-scale law's `cdf` and `logcdf`. Its call is translated from the
+compiled body Julia runs, inlined where it is called, instead of raising
+`JSEmissionError: … its source plan was discarded`. So an RKPPL response
+`y .~ interval_censored.(TDist.(exp(a)), 1.7)`, which stopped translating once
+DK 0.1.23 moved `standardized` into those arms, translates again, and so does
+the Cauchy one.
 
 ## 0.1.559
 

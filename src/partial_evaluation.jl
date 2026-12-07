@@ -1023,6 +1023,46 @@ Base.isequal(a::_PlateAnalysisKey, b::_PlateAnalysisKey) =
     a.recipe == b.recipe && a.inputs == b.inputs && isequal(a.types, b.types) &&
     isequal(a.refused, b.refused)
 
+# A cache key whose type follows a model's structure: a plate rewrite's key
+# (its residual's recipe ids, its cache columns and their types, `_plate_rewrite`),
+# a residual's plate classes, a compiled residual's signature of rewrite keys
+# (`_prepare_bound_entry!`). A table compares the key it finds with `isequal`,
+# and a tuple's `isequal` is compiled once per concrete tuple type: unwrapped,
+# the first rebinding of each plate structure in every process compiled two
+# (with `_register!`, 40 to 71 ms of a first rebinding that otherwise compiles
+# nothing). Wrapped, every structure is compared by one method kept in the
+# package image: tuples field by field, a field identical to the stored one
+# (`===`: integers, symbols, types, value identities, shared objects) at once,
+# and any other by its own `isequal`. Only the containers the keys copy reach
+# that call, and their few types (`_SHAPE_KEY_LEAVES`) are kept in the image
+# too. Equal exactly when the wrapped keys are `isequal`; the hash is computed
+# once, when the key is made. The tables these keys index hold nothing else, so
+# a key stored unwrapped fails to convert instead of compiling its comparison.
+struct _ShapeKey
+    key::Any
+    hash::UInt
+    _ShapeKey(@nospecialize(key)) = new(key, hash(key))
+end
+Base.hash(k::_ShapeKey, h::UInt) = hash(k.hash, h)
+Base.isequal(a::_ShapeKey, b::_ShapeKey) = a.hash === b.hash && _shape_isequal(a.key, b.key)
+Base.@nospecializeinfer function _shape_isequal(@nospecialize(a), @nospecialize(b))
+    a === b && return true
+    if a isa Tuple
+        b isa Tuple && nfields(a) == nfields(b) || return false
+    elseif a isa NamedTuple
+        b isa NamedTuple && fieldnames(typeof(a)) === fieldnames(typeof(b)) || return false
+    else
+        return isequal(a, b)::Bool
+    end
+    for i in 1:nfields(a)
+        _shape_isequal(getfield(a, i), getfield(b, i)) || return false
+    end
+    true
+end
+# The containers the shape keys copy: a plate rewrite's bound values, exclusions
+# and refusals, and a partition's lane classes (`_partition_plate_recipe`).
+const _SHAPE_KEY_LEAVES = (Set{ValueId}, Set{Int}, Set{Any}, Vector{Tuple{Bool,Bool}})
+
 # Expose a nested cell's data-only work to the enclosing plate's binding pass.
 # Shared work remains scalar; indexed work becomes a map over the bound axes.
 # The nested loop itself stays in the residual. Every
@@ -1666,7 +1706,7 @@ end
 # sizes only change shapes.
 
 """
-    _LaneGather(n)
+    _LaneGather()
 
 Selects a live plate argument onto one arm's lanes: a lane-length vector is
 indexed by the arm's (bound) lane indices, a singleton array is repeated over
@@ -1675,14 +1715,21 @@ lanes through a view instead of copying the live array; tracing backends may
 materialize the indexed result. Both native array branches return views, so
 native Enzyme does not face a copy-versus-alias return split. Any other shape
 cannot belong to the partitioned one-dimensional domain and is rejected.
+
+The plate's lane count is a bound operand `count[]`, like the lanes: the
+operation holds no binding's extent, so one partitioned program serves every
+binding whose lanes take the same arms (`_PartitionArms`). It is held in a
+`Ref` because a rebinding finds a binding's constants by identity
+(`_read_bound_constants`, `_rebind_table`), which a bare `Int` equal to
+another table entry does not have.
 """
-struct _LaneGather
-    n::Int
-end
-@inline (::_LaneGather)(x::Number, lanes) = x
-@inline function (gather::_LaneGather)(x::AbstractArray, lanes)
+struct _LaneGather end
+@inline (::_LaneGather)(x::Number, lanes, count::Base.RefValue{Int}) = x
+@inline function (gather::_LaneGather)(x::AbstractArray, lanes,
+                                       count::Base.RefValue{Int})
+    n = count[]
     length(x) == 1 && return _lane_view(x, ones(Int, length(lanes)))
-    ndims(x) == 1 && length(x) == gather.n || _lane_gather_mismatch(x, gather.n)
+    ndims(x) == 1 && length(x) == n || _lane_gather_mismatch(x, n)
     _lane_view(x, lanes)
 end
 # Base's `view` unaliases its index vector against the parent, and native
@@ -1713,11 +1760,11 @@ end
 # the view into a copy through Base's `unalias`, whose alias-or-copy result
 # native Enzyme reverse rejects for an inactive argument
 # (`EnzymeRuntimeActivityError`).
-function _lane_gather_type(n::Int, ::Type{T}) where {T}
-    R = Base.promote_op(_LaneGather(n), T, Vector{Int})
+function _lane_gather_type(::Type{T}) where {T}
+    R = Base.promote_op(_LaneGather(), T, Vector{Int}, Base.RefValue{Int})
     R === Union{} ? Any : R
 end
-(::_LaneGather)(x, lanes) = throw(ArgumentError("a partitioned plate " *
+(::_LaneGather)(x, lanes, count) = throw(ArgumentError("a partitioned plate " *
     "argument must be a number or a lane vector, got $(typeof(x))"))
 # Callable structs have no `nameof`, so without these the readable
 # Generated-kernel pane would render the partition's sourceless lane recipes
@@ -1798,7 +1845,8 @@ end
 function _single_partition(recipe, arm, fresh)
     plate = Recipe(fresh(), recipe.inputs, recipe.outputs, arm.op, recipe.cost,
                    nothing, false, recipe.source)
-    (; expansion = Recipe[plate], rewrite = nothing, arm_rewrites = arm.rewrites)
+    (; expansion = Recipe[plate], rewrite = nothing, arm_rewrites = arm.rewrites,
+     key = nothing, plate_rewrites = nothing)
 end
 
 _partition_plate_recipe(g, recipe, known, op, pending, want, fresh, lane_lengths, rewrites) = nothing
@@ -1950,33 +1998,203 @@ Base.@nospecializeinfer function _partition_plate_recipe(
         push!(lane_values, cid)
     end
     # Arm construction below depends on the selected branch, which roots are
-    # bound, and which roots vary by lane. A single-arm partition embeds no
-    # gathered data, lane indices or length. Decide the condition anew, then
-    # reuse the arm program only when those structural decisions match.
+    # bound, and which roots vary by lane. Decide the condition anew, then
+    # reuse the arm programs only when those structural decisions match.
     single = length(arms) == 1
-    arm_key = if single && rewrites !== nothing
+    sides = Tuple(first(arm) for arm in arms)
+    pointwise = only(recipe.outputs)
+    # How the arms of several combine: a sole `sum(pointwise)` consumer becomes
+    # a sum of per-arm sums (each fuses into its arm's loop); otherwise the
+    # pointwise vector is reassembled in lane order.
+    total, summed = if single
+        nothing, false
+    else
+        pid = canon_id(g, pointwise.id)
+        consumers = [r for r in pending
+                     if any(inp -> canon_id(g, inp.id) == pid, r.inputs)]
+        sole = _partition_sum_consumer(consumers)
+        sole, sole !== nothing && length(consumers) == 1 &&
+            !any(w -> canon_id(g, w.id) == pid, want)
+    end
+    # A single-arm partition embeds no gathered data, lane indices or length.
+    # A multi-arm partition embeds them only as bound constants (each arm's
+    # lanes, the bound arguments gathered onto them, the lane order and the
+    # plate's lane count), so another binding whose lanes take the same arms,
+    # and whose bound arguments have the same types, has the same plan up to
+    # those constants: it reuses the arm programs and the values they read
+    # (`_PartitionArms`), and the template key records them (snag
+    # rkppl-prepare-sa-d2494734: a bounded parameter vector with finite and
+    # infinite bounds prepared its whole sampler again on every binding).
+    key = if rewrites === nothing
+        nothing
+    else
         classes = map(inner.have) do v
             id = canon_id(inner.graph, v.id)
             (haskey(bound, id), id in lane_values)
         end
-        (:partition_arm, recipe.id, _SameObject{Any}(op), recipe.inputs,
-         branch_recipe.id, first(only(arms)), classes)
+        single ?
+            (:partition_arm, recipe.id, _SameObject{Any}(op), recipe.inputs,
+             branch_recipe.id, only(sides), classes) :
+            (:partition_arms, recipe.id, _SameObject{Any}(op), recipe.inputs,
+             branch_recipe.id, sides, classes,
+             Tuple(Any[_partition_bound_type(known, g, v) for v in recipe.inputs]),
+             summed ? total.id : nothing, all_arms)
     end
-    if arm_key !== nothing
-        arm = _plate_rewrite(rewrites, arm_key)
-        arm === nothing || return _single_partition(recipe, arm, fresh)
+    memo = key === nothing ? nothing : _plate_rewrite(rewrites, key)
+    if memo === nothing
+        plates = _partition_arm_plates(inner, op, atomic_inputs, recipe, branch_recipe,
+                                       bound, lane_values, sides)
+        memo = if single
+            arm = (; op = only(plates), rewrites = key === nothing ? nothing : _PlateRewrites())
+            key === nothing ? arm : _plate_rewrite!(rewrites, key, arm)
+        else
+            arms_memo = _PartitionArms(Dict{Symbol,Any}(side => (; op = plate,
+                                           rewrites = key === nothing ? nothing : _PlateRewrites())
+                                       for (side, plate) in zip(sides, plates)),
+                                       Dict{Any,Value}(), ReentrantLock())
+            key === nothing ? arms_memo : _plate_rewrite!(rewrites, key, arms_memo)
+        end
     end
+    single && return _single_partition(recipe, memo, fresh)
+    memo = memo::_PartitionArms
+    # A memo built without a key is this binding's alone.
+    kept = key === nothing ? nothing : memo
+
+    expansion = Recipe[]
+    arm_outputs = Value[]
+    lanes_value = Dict{Symbol,Value}()
+    count_value = Ref{Union{Nothing,Value}}(nothing)
+    for (side, lanes) in arms
+        arm = memo.arms[side]
+        # The arm's plate arguments: shared/scalar arguments pass unchanged,
+        # bound lane vectors are gathered now, live ones at run time.
+        arguments = Value[]
+        for (index, outer) in enumerate(recipe.inputs)
+            cid = canon_id(g, outer.id)
+            if index in atomic_inputs
+                push!(arguments, outer)
+            elseif haskey(known, cid)
+                data = known[cid]
+                if data isa AbstractArray && length(data) == n
+                    gathered = data[lanes]
+                    v = _partition_value!(g, kept, (:bound, side, index),
+                                          Symbol(:lane_, side, :_, outer.name),
+                                          typeof(gathered))
+                    push!(expansion, Recipe(fresh(), (), (v,),
+                        _BoundConstant(gathered), 0.0, nothing, false))
+                    known[canon_id(g, v.id)] = gathered
+                    push!(arguments, v)
+                else
+                    push!(arguments, outer)
+                end
+            else
+                idx = get!(lanes_value, side::Symbol) do
+                    v = _partition_value!(g, kept, (:lanes, side),
+                                          Symbol(:plate_lanes_, side), Vector{Int})
+                    push!(expansion, Recipe(fresh(), (), (v,),
+                        _BoundConstant(lanes), 0.0, nothing, false))
+                    known[canon_id(g, v.id)] = lanes
+                    v
+                end
+                if count_value[] === nothing
+                    c = _partition_value!(g, kept, :count, :plate_lane_count,
+                                          Base.RefValue{Int})
+                    count = Ref(n)
+                    push!(expansion, Recipe(fresh(), (), (c,),
+                        _BoundConstant(count), 0.0, nothing, false))
+                    known[canon_id(g, c.id)] = count
+                    count_value[] = c
+                end
+                v = _partition_value!(g, kept, (:live, side, index),
+                                      Symbol(:lane_, side, :_, outer.name),
+                                      _lane_gather_type(valtype(outer)))
+                lane_lengths[canon_id(g, v.id)] = length(lanes)
+                push!(expansion, Recipe(fresh(), (outer, idx, count_value[]::Value), (v,),
+                    _LaneGather(), 0.0, nothing, false))
+                push!(arguments, v)
+            end
+        end
+        output = _partition_value!(g, kept, (:output, side),
+                                   Symbol(pointwise.name, :_, side), valtype(pointwise))
+        push!(expansion, Recipe(fresh(), Tuple(arguments), (output,), arm.op,
+            recipe.cost, nothing, false, recipe.source))
+        push!(arm_outputs, output)
+    end
+
+    # Each arm plate is examined again with its own cell cache.
+    plate_rewrites = kept === nothing ? nothing :
+        IdDict{Any,Any}(arm.op => arm.rewrites for arm in values(memo.arms))
+    if summed
+        totals = Value[]
+        for (side, output) in zip(sides, arm_outputs)
+            t = _partition_value!(g, kept, (:total, side), Symbol(output.name, :_total),
+                                  valtype(only(total.outputs)))
+            push!(expansion, Recipe(fresh(), (output,), (t,), sum, 0.0, nothing,
+                false, Expr(:call, :sum, output.name)))
+            push!(totals, t)
+        end
+        combined = Recipe(total.id, Tuple(totals), total.outputs, +, 0.0,
+            nothing, false, Expr(:call, :+, (t.name for t in totals)...))
+        return (; expansion, rewrite = total.id => combined, arm_rewrites = nothing,
+                key = kept, plate_rewrites)
+    end
+    order = invperm(reduce(vcat, (last(arm) for arm in arms)))
+    order_value = _partition_value!(g, kept, :order, :plate_lane_order, Vector{Int})
+    push!(expansion, Recipe(fresh(), (), (order_value,), _BoundConstant(order),
+        0.0, nothing, false))
+    known[canon_id(g, order_value.id)] = order
+    push!(expansion, Recipe(fresh(), (order_value, arm_outputs...), (pointwise,),
+        _LaneAssemble{all_arms}(), 0.0, nothing, false))
+    (; expansion, rewrite = nothing, arm_rewrites = nothing, key = kept, plate_rewrites)
+end
+
+# A multi-arm partition's arm plates (`op`, with the cell cache `rewrites` each
+# is examined with next) and the values its expansion introduces, kept per
+# partition key in the cached entry's plate rewrites. They hold no binding's
+# lanes or data: those enter as bound constants.
+struct _PartitionArms
+    arms::Dict{Symbol,Any}
+    values::Dict{Any,Value}
+    lock::ReentrantLock
+end
+
+# A value of a partition's expansion: the kept one of `key` when the partition
+# is kept, registered in this binding's graph copy, else a fresh one.
+function _partition_value!(g::Graph, ::Nothing, @nospecialize(key), name::Symbol,
+                           ::Type{T}) where {T}
+    value!(g, name, T)
+end
+function _partition_value!(g::Graph, memo::_PartitionArms, @nospecialize(key),
+                           name::Symbol, ::Type{T}) where {T}
+    v = @lock memo.lock get!(() -> Value{T}(_next_value_id(), name, nothing),
+                            memo.values, key)
+    haskey(g.values, v.id) || (_register!(g, v); g.version += 1)
+    v
+end
+
+# A plate argument's bound type, or `nothing` for a live one: the gathered
+# constants' types follow from it.
+function _partition_bound_type(known, g::Graph, v::Value)
+    cid = canon_id(g, v.id)
+    haskey(known, cid) ? typeof(known[cid]) : nothing
+end
+
+# The plate of each arm in `sides`: the cell with its branch recipe running
+# that arm alone (a nested branch arm stays a `_KernelBranch` and partitions
+# again). They follow from the cell, the branch and which roots are bound or
+# vary by lane, never from a binding's lanes or values.
+Base.@nospecializeinfer function _partition_arm_plates(
+        inner::Plan, @nospecialize(op::_AuthoredPlateOp), atomic_inputs,
+        recipe::Recipe, branch_recipe::Recipe, bound::Dict{ValueId,Any},
+        lane_values::Set{ValueId}, sides)
+    lane_values = copy(lane_values)
     for r in inner.recipes
         any(v -> canon_id(inner.graph, v.id) in lane_values, r.inputs) &&
             push!(lane_values, canon_id(inner.graph, only(r.outputs).id))
     end
-
+    native = getfield(branch_recipe.op, :f)
     token = kernel_sourceop_token(branch_recipe.op)
     form = kernel_sourceop_form(branch_recipe.op)
-    pointwise = only(recipe.outputs)
-    lanes_value = Dict{Symbol,Value}()
-    expansion = Recipe[]
-    arm_outputs = Value[]
     # An arm with its own graph that holds work over shared plate arguments or
     # bound values runs as that graph's recipes, as the native shared-condition
     # lowering runs it (`_plate_shared_branch`), so that work runs once, above
@@ -2001,9 +2219,8 @@ Base.@nospecializeinfer function _partition_plate_recipe(
     cell_ids = Set(r.id for r in inner.recipes)
     readable = _dict_from(Dict{Int,Any}, (r.id => source for (r, source) in
                           zip(inner.recipes, op.kernel.lowered_recipes)))
-    for (side, lanes) in arms
-        # The arm's scalar body: the branch recipe runs only this arm (a
-        # nested branch arm stays a `_KernelBranch` and partitions again).
+    map(sides) do side
+        # The arm's scalar body: the branch recipe runs only this arm.
         positions = typeof(native).parameters[side === :then ? 2 : 3]
         arm_f = getfield(native, side === :then ? :then_arm : :else_arm)
         arm_inputs = Value[branch_recipe.inputs[i] for i in positions]
@@ -2042,83 +2259,8 @@ Base.@nospecializeinfer function _partition_plate_recipe(
                 Tuple(get(readable, r.id, source) for (r, source) in
                       zip(prepared.plan.recipes, prepared.lowered_recipes)))
         end
-        arm_plate = _authored_plate_op(kernel, atomic_inputs, op.axis_checks)
-        if single
-            arm = arm_key === nothing ? (; op = arm_plate, rewrites = nothing) :
-                _plate_rewrite!(rewrites, arm_key, (; op = arm_plate, rewrites = _PlateRewrites()))
-            return _single_partition(recipe, arm, fresh)
-        end
-
-        # The arm's plate arguments: shared/scalar arguments pass unchanged,
-        # bound lane vectors are gathered now, live ones at run time.
-        arguments = Value[]
-        for (index, outer) in enumerate(recipe.inputs)
-            cid = canon_id(g, outer.id)
-            if index in atomic_inputs
-                push!(arguments, outer)
-            elseif haskey(known, cid)
-                data = known[cid]
-                if data isa AbstractArray && length(data) == n
-                    gathered = data[lanes]
-                    v = value!(g, Symbol(:lane_, side, :_, outer.name),
-                               typeof(gathered))
-                    push!(expansion, Recipe(fresh(), (), (v,),
-                        _BoundConstant(gathered), 0.0, nothing, false))
-                    known[canon_id(g, v.id)] = gathered
-                    push!(arguments, v)
-                else
-                    push!(arguments, outer)
-                end
-            else
-                idx = get!(lanes_value, side::Symbol) do
-                    v = value!(g, Symbol(:plate_lanes_, side), Vector{Int})
-                    push!(expansion, Recipe(fresh(), (), (v,),
-                        _BoundConstant(lanes), 0.0, nothing, false))
-                    known[canon_id(g, v.id)] = lanes
-                    v
-                end
-                v = value!(g, Symbol(:lane_, side, :_, outer.name),
-                           _lane_gather_type(n, valtype(outer)))
-                lane_lengths[canon_id(g, v.id)] = length(lanes)
-                push!(expansion, Recipe(fresh(), (outer, idx), (v,),
-                    _LaneGather(n), 0.0, nothing, false))
-                push!(arguments, v)
-            end
-        end
-        output = value!(g, Symbol(pointwise.name, :_, side), valtype(pointwise))
-        push!(expansion, Recipe(fresh(), Tuple(arguments), (output,), arm_plate,
-            recipe.cost, nothing, false, recipe.source))
-        push!(arm_outputs, output)
+        _authored_plate_op(kernel, atomic_inputs, op.axis_checks)
     end
-
-    # Combine the arms. A sole `sum(pointwise)` consumer becomes a sum of
-    # per-arm sums (each fuses into its arm's loop); otherwise the pointwise
-    # vector is reassembled in lane order.
-    pid = canon_id(g, pointwise.id)
-    consumers = [r for r in pending
-                 if any(inp -> canon_id(g, inp.id) == pid, r.inputs)]
-    total = _partition_sum_consumer(consumers)
-    wanted = any(w -> canon_id(g, w.id) == pid, want)
-    if total !== nothing && length(consumers) == 1 && !wanted
-        totals = Value[]
-        for output in arm_outputs
-            t = value!(g, Symbol(output.name, :_total), valtype(only(total.outputs)))
-            push!(expansion, Recipe(fresh(), (output,), (t,), sum, 0.0, nothing,
-                false, Expr(:call, :sum, output.name)))
-            push!(totals, t)
-        end
-        combined = Recipe(total.id, Tuple(totals), total.outputs, +, 0.0,
-            nothing, false, Expr(:call, :+, (t.name for t in totals)...))
-        return (; expansion, rewrite = total.id => combined, arm_rewrites = nothing)
-    end
-    order = invperm(reduce(vcat, (last(arm) for arm in arms)))
-    order_value = value!(g, :plate_lane_order, Vector{Int})
-    push!(expansion, Recipe(fresh(), (), (order_value,), _BoundConstant(order),
-        0.0, nothing, false))
-    known[canon_id(g, order_value.id)] = order
-    push!(expansion, Recipe(fresh(), (order_value, arm_outputs...), (pointwise,),
-        _LaneAssemble{all_arms}(), 0.0, nothing, false))
-    (; expansion, rewrite = nothing, arm_rewrites = nothing)
 end
 
 # Whether a spliced arm runs less per lane than its closure: one of its recipes
@@ -2179,6 +2321,9 @@ function _partial_inner_plates(p::Plan, known, rewrites, one_object::Set{ValueId
     weighted = any(_grouped_sum_choice, p.recipes) ? Set{ValueId}() : nothing
     pending = copy(p.recipes)
     next_rewrites = rewrites
+    # The cell cache of each arm plate a kept multi-arm partition emitted, by
+    # its operation (`_PartitionArms`).
+    arm_rewrites = IdDict{Any,Any}()
     # The open statistics marker (`_LSPendingStatistics`,
     # weighted_least_squares.jl), if any, and the signature's length when it
     # opened. The marker is found again by identity: grouping a plate deletes
@@ -2231,9 +2376,9 @@ function _partial_inner_plates(p::Plan, known, rewrites, one_object::Set{ValueId
             end
             continue
         end
-        # A single arm is next in the worklist and has its own cell cache.
-        # A multi-arm partition can embed a data-sized gather operation.
-        cell_rewrites = next_rewrites
+        # A single arm is next in the worklist and has its own cell cache, as
+        # has each plate of a kept multi-arm partition.
+        cell_rewrites = get(arm_rewrites, r.op, next_rewrites)
         next_rewrites = keyed ? rewrites : nothing
         specialized = _partial_plate_recipe(copied, r, known, r.op, cell_rewrites, one_object)
         specialized === nothing && (specialized = _nested_group_bound_only(copied, r, known, cell_rewrites))
@@ -2281,10 +2426,14 @@ function _partial_inner_plates(p::Plan, known, rewrites, one_object::Set{ValueId
         end
         changed = true
         next_rewrites = partitioned.arm_rewrites
-        if next_rewrites === nothing
-            keyed = false
-        else
+        if next_rewrites !== nothing
             push!(signature, next_rewrites)
+        elseif partitioned.key !== nothing
+            # A kept multi-arm partition: its key's arm programs and values.
+            push!(signature, partitioned.key)
+            merge!(arm_rewrites, partitioned.plate_rewrites)
+        else
+            keyed = false
         end
         if partitioned.rewrite !== nothing
             id, combined = partitioned.rewrite
@@ -2783,8 +2932,11 @@ end
 # gets the same plan up to its `_BoundConstant` values: the template key
 # includes those decisions (the pass's signature), and the template records
 # where every constant sits in the operation table. A single selected branch
-# arm keeps its own cell rewrites. Multi-arm partitions and whole-plate folds
-# still specialize per binding on the cached plan and prefix. Every other
+# arm keeps its own cell rewrites; a partition into several arms keeps its arm
+# plates and the values they read per arms taken (`_PartitionArms`), its
+# lanes, gathered bound arguments, lane order and lane count being bound
+# constants. Whole-plate folds still specialize per binding on the cached plan
+# and prefix. Every other
 # binding shares the template of its plate classes
 # (`_partial_plate_classes`) and rewrites, whatever its values' element types
 # or array extents. A plate lowers differently for a scalar, vector, rank-N or
@@ -2813,25 +2965,25 @@ end
 # (per plate recipe id) and `analyses` keep the decisions a rewrite follows
 # from (`_plate_exclusions`, `_plate_analysis`).
 struct _PlateRewrites
-    rewrites::Dict{Any,Any}
+    rewrites::Dict{_ShapeKey,Any}
     exclusions::Dict{Int,Any}
     analyses::Dict{_PlateAnalysisKey,Any}
     lock::ReentrantLock
 end
-_PlateRewrites() = _PlateRewrites(Dict{Any,Any}(), Dict{Int,Any}(),
+_PlateRewrites() = _PlateRewrites(Dict{_ShapeKey,Any}(), Dict{Int,Any}(),
                                   Dict{_PlateAnalysisKey,Any}(), ReentrantLock())
 _plate_rewrite(r::_PlateRewrites, @nospecialize(key)) =
-    lock(() -> get(r.rewrites, _untyped(key), nothing), r.lock)
+    lock(() -> get(r.rewrites, _ShapeKey(key), nothing), r.lock)
 _plate_rewrite!(r::_PlateRewrites, @nospecialize(key), @nospecialize(rewrite)) =
-    lock(() -> get!(r.rewrites, _untyped(key), rewrite), r.lock)
+    lock(() -> get!(r.rewrites, _ShapeKey(key), rewrite), r.lock)
 
 # A plate's value-independent decisions, its cell's exclusions and its
 # `_partial_plate_analysis`, are computed once per key of a cached entry: the
 # inner-plate pass otherwise repeated them for every binding, ~1 ms of each
 # rebinding of a simulator graph whose two rewritten plates cache one
 # subject's design (snag rebinding-a-prep-661c4370). They hold plans, recipes
-# and types, never a binding's values. Without a cache (an uncached `prepare`,
-# or the plates a multi-arm partition emitted) they are computed every time.
+# and types, never a binding's values. Without a cache (an uncached `prepare`)
+# they are computed every time.
 # `nothing` is a decision too, so an absent one is `_NotKept`.
 struct _NotKept end
 _plate_kept(r::_PlateRewrites, table::Dict, key) =
@@ -2974,15 +3126,15 @@ struct _BoundEntry
     index_run_slots::Vector{Int} # finite flat/grouped policy constants
     # Per plate-class tuple, the residual recipe tail after value-independent
     # plate-chain fusion. No binding's constant recipes or values are retained.
-    fused::Dict{Any,Vector{Recipe}}
+    fused::Dict{_ShapeKey,Vector{Recipe}}
     # Per (plate classes, index-run schedule classes, plate-rewrite
     # signature): a `_BoundTemplate`; the kernel itself when it has no
     # constant slots; or `nothing` (a residual whose read constants do not
     # fill exactly their own operation-table slots: the per-binding path). An
     # absent key is unbuilt.
-    templates::Dict{Any,Any}
+    templates::Dict{_ShapeKey,Any}
     # Per plate-class tuple, the inner-plate pass's plate rewrites.
-    rewrites::Dict{Any,Any}
+    rewrites::Dict{_ShapeKey,_PlateRewrites}
     # The refusal key of each speculative arm node in the prefix, by recipe id
     # (`_partial_speculate_bound`).
     speculative::Dict{Int,Any}
@@ -3004,7 +3156,8 @@ function _bound_entry(p::Plan, @nospecialize(ports), refused = Set{Any}())
              _prepare_plan(_partial_prefix_plan(p, boundary))
     plates = any(r -> r.op isa _AuthoredPlateOp || _grouped_sum_choice(r), boundary.residual)
     _BoundEntry(p, boundary, prefix, plates, _partial_index_run_slots(p.graph,boundary),
-                Dict{Any,Vector{Recipe}}(), Dict{Any,Any}(), Dict{Any,Any}(), speculative)
+                Dict{_ShapeKey,Vector{Recipe}}(), Dict{_ShapeKey,Any}(),
+                Dict{_ShapeKey,_PlateRewrites}(), speculative)
 end
 
 _bound_hoisted(entry::_BoundEntry, @nospecialize(data::Tuple)) =
@@ -3017,7 +3170,7 @@ _bound_hoisted(entry::_BoundEntry, @nospecialize(data::Tuple)) =
 function _bound_fused_residual(entry::_BoundEntry, cache,
                                @nospecialize(classes::Tuple))
     lock(cache.lock) do
-        get!(entry.fused, classes) do
+        get!(entry.fused, _ShapeKey(classes)) do
             b = entry.boundary
             narrowed = _partial_narrow_plate_inputs(entry.plan, b, classes)
             skeleton = _partial_subplan(entry.plan, vcat(b.remaining, b.constants),
@@ -3035,7 +3188,7 @@ function _bound_residual(entry::_BoundEntry, cache,
     b = entry.boundary
     residual = _partial_residual_plan(entry.plan, b, hoisted,
                                       _bound_fused_residual(entry, cache, classes))
-    rewrites = lock(() -> get!(_PlateRewrites, entry.rewrites, classes), cache.lock)
+    rewrites = lock(() -> get!(_PlateRewrites, entry.rewrites, _ShapeKey(classes)), cache.lock)
     specialized, signature = _partial_inner_plates(residual,
         _partial_known_values(entry.plan, b, hoisted), rewrites, b.one_object)
     residual, specialized, signature

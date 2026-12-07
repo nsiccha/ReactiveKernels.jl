@@ -288,6 +288,39 @@ end
     end
 end
 
+# Conditionals nested `depth` deep in one body: level k first assigns `y_k` in
+# both arms, and its first arm holds level k + 1 and builds `y_k` from
+# `y_(k+1)`. With `vector`, the first arm allocates `y_k` and writes it, and the
+# second keeps the borrowed input: the arms of every level disagree on the
+# local's ownership, so the declared local borrows, and the first arm keeps the
+# array it allocated, writable, in a local of its own until it completes.
+function nested_arms(name, depth; vector = false)
+    y(k) = Symbol(:y, k)
+    body = :(if c > $depth; $(y(depth)) = $(vector ? :(x .* 2.0) : :(x * 2.0)); else; $(y(depth)) = x; end)
+    for k in depth-1:-1:1
+        first = vector ? quote
+            $body
+            $(y(k)) = $(y(k + 1)) .+ 1.0
+            $(y(k))[1] = $(Float64(k))
+        end : quote
+            $body
+            $(y(k)) = $(y(k + 1)) + 1.0
+        end
+        second = vector ? :($(y(k)) = x) : :($(y(k)) = x - $(Float64(k)))
+        body = :(if c > $k; $first; else; $second; end)
+    end
+    T = vector ? :(Vector{Float64}) : :Float64
+    Core.eval(@__MODULE__, :(@kernel $name(x::$T, c::Int64) = begin
+        result = begin
+            $body
+            $(vector ? :(sum(y1)) : :(y1 * 1.0))
+        end
+    end))
+end
+nested_arms(:nested_scalar, 6)
+nested_arms(:nested_vector, 6; vector = true)
+nested_arms(:deep_scalar, 20)
+
 # Scalar losses through a reassigned local, for reverse mode.
 @kernel reassigned_loss(x::Vector{Float64}, flag::Bool) = begin
     result = begin
@@ -527,6 +560,62 @@ const REASSIGNED_CASES = (
                         e = Libdl.dlsym(handles[2], Symbol("exceptions_", name))
                         @test exceptions_vector_call(e, x, rest...) == expected
                     end
+                end
+            finally
+                Libdl.dlclose.(handles)
+            end
+        end
+    end
+end
+
+# Lowering each arm a first time only to learn the types of the locals it
+# assigns first lowered a conditional nested d deep 2^d times (todo 0t5i0ox).
+@testset "C++ conditionals nested deep lower each arm once" begin
+    for runtime in (:portable, :exceptions)
+        source = cpp_source(nested_scalar; want=:result, runtime)
+        # Each level declares its local once, before its conditional, and both
+        # arms assign that storage.
+        for k in 1:6
+            @test count(Regex("double rk__?y$(k)\\{\\};"), source) == 1
+            @test count(Regex("\\brk__?y$(k) = "), source) == 2
+        end
+        @test !occursin(r"auto rk__?y", source)
+    end
+    # The declared local of arms that disagree on ownership borrows; the arm
+    # that allocated stores its own array in it where it completes.
+    source = cpp_source(nested_vector; want=:result, runtime=:portable)
+    for k in 1:6
+        @test count(Regex("rk_cpp::view<double> rk__?y$(k)\\{\\};"), source) == 1
+        @test occursin(Regex("\\b(rk__?y$(k)) = \\1_2;"), source)
+    end
+    @test_throws CppEmissionError cpp_source(nested_vector; want=:result, runtime=:exceptions)
+
+    # Lowering 2^20 innermost arms took minutes; each arm once takes milliseconds.
+    elapsed = @elapsed source = cpp_source(deep_scalar; want=:result, runtime=:portable)
+    @test elapsed < 10
+    @test count(r"double rk__?y\d+\{\};", source) == 20
+
+    if Sys.which("c++") === nothing
+        @test_skip "a C++17 compiler is needed for execution checks"
+    else
+        mktempdir() do dir
+            portable = compile([cpp_source(nested_scalar; want=:result, runtime=:portable, name=:portable_scalar),
+                                cpp_source(nested_vector; want=:result, runtime=:portable, name=:portable_vector)],
+                               dir, "portable")
+            exceptions = compile([cpp_source(nested_scalar; want=:result, runtime=:exceptions, name=:exceptions_scalar)],
+                                 dir, "exceptions")
+            handles = Libdl.dlopen.((portable, exceptions))
+            try
+                scalar, vector = prepare(nested_scalar; want=:result), prepare(nested_vector; want=:result)
+                for c in 0:7
+                    @test scalar_call(Libdl.dlsym(handles[1], :portable_scalar), 1.25, c) === (Cint(0), scalar(1.25, c))
+                    @test exceptions_call(Libdl.dlsym(handles[2], :exceptions_scalar), 1.25, c) === scalar(1.25, c)
+                    x = [1.25, -0.5]
+                    out = Ref(NaN)
+                    status = ccall(Libdl.dlsym(handles[1], :portable_vector), Cint,
+                                   (Ptr{Cdouble}, Int64, Int64, Ref{Cdouble}), x, length(x), c, out)
+                    @test (status, out[]) === (Cint(0), vector(copy(x), c))
+                    @test x == [1.25, -0.5]
                 end
             finally
                 Libdl.dlclose.(handles)

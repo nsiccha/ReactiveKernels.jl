@@ -11,7 +11,7 @@ isdefined(@__MODULE__, :BranchPartition) ||
     C = BranchPartition
     allocation(f::F, args::Vararg{Any,N}) where {F,N} =
         (f(args...); @allocated f(args...))
-    lane_sum(x, lanes) = sum(ReactiveKernels._LaneGather(length(x))(x, lanes))
+    lane_sum(x, lanes) = sum(ReactiveKernels._LaneGather()(x, lanes, Ref(length(x))))
     values = collect(0.5:0.5:4.0)
     packed = vcat(11.0, values, 13.0)
     matrix = hcat(fill(11.0, 8), values, fill(13.0, 8))
@@ -21,7 +21,7 @@ isdefined(@__MODULE__, :BranchPartition) ||
         gathered = Base.SubArray(parent, (groups,))
         lanes = reverse(collect(1:2:n))
         before = deepcopy((parent, groups, lanes))
-        selected = RK._LaneGather(n)(gathered, lanes)
+        selected = RK._LaneGather()(gathered, lanes, Ref(n))
         @test collect(selected) == parent[groups[lanes]]
         @test (parent, groups, lanes) == before
         # A singleton may broadcast to an arbitrary number of lanes; its
@@ -811,4 +811,68 @@ end
     @test kernels[1].rebinding === kernels[3].rebinding
     @test kernels[2].rebinding === kernels[4].rebinding
     @test kernels[1].rebinding !== kernels[2].rebinding
+end
+
+# A binding whose lanes take both arms keeps its partition's arm programs too:
+# the lanes, the bound arguments gathered onto them, the lane order and the
+# plate's lane count are bound constants, so another binding taking the same
+# arms rebinds the template (snag rkppl-prepare-sa-d2494734: EpiNow2's bounded
+# parameter vector, with finite and infinite bounds, prepared its whole sampler
+# again on every binding).
+@testset "rebind a multi-arm partition" begin
+    RK = ReactiveKernels
+    C = BranchPartition
+    backend = AutoEnzyme(; mode = Enzyme.Reverse)
+    cell(xi, yi) = yi > 0 ? log(xi * yi) : xi - 1.0
+    gradient(x, y) = [yi > 0 ? inv(xi) : 1.0 for (xi, yi) in zip(x, y)]
+    mixed = ([2.0, -1.0, 3.0], [-1.0, 4.0], [1.0, -2.0, 0.5, -1.0, 2.0, -0.5, 1.5],
+             [-3.0, -1.0, 2.0, 5.0])
+    one_arm = ([1.0, 2.0], [-1.0, -3.0, -2.0], Float64[])
+    for want in (:total, :pointwise)
+        cache = PreparationCache()
+        kernels = [prepare!(cache, C.guarded; have = (:x, :y), want, bound = (; y))
+                   for y in (mixed..., one_arm...)]
+        first_mixed = first(kernels)
+        for (k, y) in zip(kernels, (mixed..., one_arm...))
+            x = collect(range(0.5, 2.5; length = length(y)))
+            C.arm_calls[] = 0
+            @test k(x) ≈ (want === :total ? sum(cell.(x, y); init = 0.0) : cell.(x, y))
+            @test C.arm_calls[] == count(>(0), y)
+            # The lane count is the binding's, not the template's.
+            any(>(0), y) && any(<=(0), y) &&
+                @test_throws DimensionMismatch k(ones(length(y) + 1))
+        end
+        # Every mixed binding rebinds one compiled residual.
+        @test first_mixed.rebinding !== nothing
+        for k in kernels[2:length(mixed)]
+            @test k.rebinding === first_mixed.rebinding
+            @test k.f === first_mixed.f && k.ast === first_mixed.ast
+        end
+        # A binding whose lanes take one arm has another program.
+        for k in kernels[length(mixed)+1:end]
+            @test k.f !== first_mixed.f
+        end
+        # Ordinary reverse through each rebound kernel.
+        want === :total || continue
+        for (k, y) in zip(kernels[1:length(mixed)], mixed)
+            x = collect(range(0.5, 2.5; length = length(y)))
+            value, g = RK.ad_value_and_gradient!(prepare_ad(k, backend, x; active = :x),
+                                                 similar(x), x)
+            @test value ≈ sum(cell.(x, y))
+            @test g ≈ gradient(x, y)
+        end
+    end
+    # With `branch_arms = :all` every binding takes both arms, an empty domain
+    # and a domain whose lanes take one arm included: one residual for all.
+    ys = (mixed..., one_arm...)
+    kernels = [prepare(C.guarded; have = (:x, :y), want = :total, bound = (; y),
+                       branch_arms = :all) for y in ys]
+    @test all(k -> k.rebinding === first(kernels).rebinding !== nothing, kernels)
+    @test all(k -> k.f === first(kernels).f, kernels)
+    for (k, y) in zip(kernels, ys)
+        x = collect(range(0.5, 2.5; length = length(y)))
+        C.arm_calls[] = 0
+        @test k(x) ≈ sum(cell.(x, y); init = 0.0)
+        @test C.arm_calls[] == count(>(0), y)
+    end
 end

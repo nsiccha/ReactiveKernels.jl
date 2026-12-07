@@ -521,6 +521,18 @@ function _elide_long_arrays(x; limit = 20)
         string(length(v) - 8) * " more), " * shown(length(v) - 1:length(v)) * ">"
 end
 
+# The state a query's calls change: the integer state Gibbs reassigns, and the
+# value a gradient call stores on the barrier path (`_latest_value`). It also
+# holds the kernel and gradient, so the barrier path crosses with this one
+# reference: `Base.invokelatest` would copy an immutable query to the heap on
+# every call.
+mutable struct _SamplerCell{K,P,D}
+    const kernel::K
+    const ad::P
+    discrete::D
+    value::Float64
+end
+
 """
     SamplerQuery
 
@@ -550,26 +562,66 @@ its solver cannot integrate there (`ReactiveKernels.NumericalFailure`, for
 example `ReactiveKernels.ODESolveFailure`), is outside the target's support:
 the value is `-Inf` and the gradient is filled with `NaN`, as Stan rejects a
 proposal whose ODE solve fails. Every other exception propagates. The query
-evaluates the next point as usual afterwards.
+evaluates the next point as usual afterwards. A query whose program cannot
+reach such a failure (no ODE solve, and nothing but the packages' own code and
+the caller's data: no helper function or law of the caller's) skips the
+exception handler on every call; [`prepare_sampler`](@ref) decides that.
+
+A query is an immutable value: its kernel, gradient and layout travel with it,
+so a caller holding the query in a local variable or an immutable field passes
+them to the call as they are. A caller that keeps it in a field of a mutable
+struct makes every call gather them from the heap again (about 1 to 7 ns on
+small models): keep the query in an immutable holder where that matters. What
+a query changes, its integer state `q.discrete` (which Gibbs reassigns,
+`q.discrete = values`), lives in a mutable cell the query shares with its
+copies; `deepcopy` gives an independent query.
 """
-mutable struct SamplerQuery{K,P,L,D}
-    const kernel::K
-    const ad::P
-    const layout::L
-    discrete::D
-    value::Float64
+struct SamplerQuery{K,P,L,D,F}
+    kernel::K
+    ad::P
+    layout::L
+    cell::_SamplerCell{K,P,D}
+    # `F` is whether the program may throw a `ReactiveKernels.NumericalFailure`
+    # (`_numerical_failure_possible`): only then do the calls enter a handler.
+    function SamplerQuery{K,P,L,D,F}(kernel::K, ad::P, layout::L,
+                                     cell::_SamplerCell{K,P,D}) where {K,P,L,D,F}
+        F isa Bool || throw(ArgumentError("SamplerQuery: `F` must be a Bool; got $(repr(F))"))
+        new{K,P,L,D,F}(kernel, ad, layout, cell)
+    end
 end
+
+# A query built from its parts may fail numerically unless the caller knows
+# its program cannot (`prepare_sampler`, `_numerical_failure_possible`).
 SamplerQuery(kernel, ad, layout, discrete = nothing) =
-    SamplerQuery(kernel, ad, layout, discrete, NaN)
+    _sampler_query(kernel, ad, layout, discrete, true)
+_sampler_query(kernel::K, ad::P, layout::L, discrete::D, may_fail::Bool) where {K,P,L,D} =
+    SamplerQuery{K,P,L,D,may_fail}(kernel, ad, layout,
+                                   _SamplerCell{K,P,D}(kernel, ad, discrete, NaN))
+
+const _FallibleSampler = SamplerQuery{<:Any,<:Any,<:Any,<:Any,true}
+const _InfallibleSampler = SamplerQuery{<:Any,<:Any,<:Any,<:Any,false}
+
+# `q.discrete` and `q.discrete = values` read and write the shared cell.
+@inline function Base.getproperty(q::SamplerQuery, name::Symbol)
+    name === :discrete && return getfield(getfield(q, :cell), :discrete)
+    return getfield(q, name)
+end
+function Base.setproperty!(q::SamplerQuery, name::Symbol, x)
+    name === :discrete && return setproperty!(getfield(q, :cell), :discrete, x)
+    return setfield!(q, name, x)
+end
+Base.propertynames(::SamplerQuery, private::Bool = false) =
+    private ? (:kernel, :ad, :layout, :discrete, :cell) : (:kernel, :ad, :layout, :discrete)
 
 # Per-evaluation calls cross the world-age barrier with references only.
 # `Base.invokelatest` passes each argument as a boxed reference, so a prepared
 # kernel or AD operator stored inline in an immutable query was copied to the
 # heap on every call (1.1-2.5 KB per sampler gradient of a small model). The
-# query types are mutable: the query itself crosses uncopied. A value call
+# other query types are mutable, so the query itself crosses uncopied;
+# `SamplerQuery` crosses with its mutable cell instead. A value call
 # returns its value through the barrier, which keeps it differentiable through
 # the query (callers differentiate `q(u, i)`). A gradient call instead stores
-# its value in the query's `value` field rather than returning a boxed
+# its value in the query's (or cell's) `value` field rather than returning a boxed
 # `(value, gradient)` tuple; queries are one per caller, so the field is never
 # shared. The helpers specialize on their function and argument count; an
 # unspecialized vararg method called dynamically would allocate and dispatch
@@ -714,6 +766,9 @@ function prepare_sampler(built, plan::StructuralPlan, u0::AbstractVector{<:Real}
         !ReactiveKernels._runs_batched_plates(kern))
     # A factored sampled covariance differentiates the ordinary program.
     ordinary_gradient = nonallocating && isempty(wants) && _factors_covariance(kern)
+    # Read from the programs as prepared: a non-allocating kernel and the
+    # gradient run the same operations.
+    may_fail = _numerical_failure_possible(kern, gradient_kernel)
     if nonallocating
         density_kernel = Base.invokelatest(ReactiveKernels.prepare_nonallocating, kern, exemplar...)
         ordinary_gradient || (gradient_kernel = isempty(wants) ? density_kernel :
@@ -727,7 +782,7 @@ function prepare_sampler(built, plan::StructuralPlan, u0::AbstractVector{<:Real}
             backend, gradient_kernel, u))
     prep = Base.invokelatest(prepare_ad, gradient_kernel, backend,
         exemplar...; active = :unconstrained, retain = wants, warm, forward...)
-    return SamplerQuery(kern, prep, layout, discrete)
+    return _sampler_query(kern, prep, layout, discrete, may_fail)
 end
 
 # `nonallocating = :auto` (decision `0nxki1e`): the non-allocating sampler
@@ -769,6 +824,12 @@ function _retained_wants(retain::Tuple)
     end
 end
 
+# `invokelatest` infers `Any`, so assert the public density contract after it.
+# Each path returns on its own: joined first, the direct value would be boxed
+# into the barrier's `Any`.
+# A numerical failure (`ReactiveKernels.NumericalFailure`) is a point outside
+# the support: `-Inf`. Anything else is not, so it propagates. A program that
+# cannot fail numerically enters no handler: Julia sets one up on every call.
 """
     (q::SamplerQuery)(u) -> Float64
 
@@ -776,23 +837,26 @@ Posterior value at unconstrained `u`. Zero-copy for `Vector{Float64}` (the
 HMC-loop case); any other real vector is converted. `u` must have
 `q.layout.total` entries.
 """
-# `invokelatest` infers `Any`, so assert the public density contract after it.
-# Each path returns on its own: joined first, the direct value would be boxed
-# into the barrier's `Any`.
-# A numerical failure (`ReactiveKernels.NumericalFailure`) is a point outside
-# the support: `-Inf`. Anything else is not, so it propagates.
-function (q::SamplerQuery)(u::Vector{Float64})
+function (q::_FallibleSampler)(u::Vector{Float64})
     try
         _sampler_direct(q) && return _sampler_density(q, u)::Float64
-        return Base.invokelatest(_sampler_density, q, u)::Float64
+        return Base.invokelatest(_sampler_density, getfield(q, :cell), u)::Float64
     catch err
         err isa ReactiveKernels.NumericalFailure || rethrow()
         return -Inf
     end
 end
+function (q::_InfallibleSampler)(u::Vector{Float64})
+    _sampler_direct(q) && return _sampler_density(q, u)::Float64
+    return Base.invokelatest(_sampler_density, getfield(q, :cell), u)::Float64
+end
 (q::SamplerQuery)(u::AbstractVector{<:Real}) = q(Vector{Float64}(u))
-_sampler_density(q::SamplerQuery, u) = q.kernel(u, _discrete_args(q.discrete)...)
+_sampler_density(q::Union{SamplerQuery,_SamplerCell}, u) =
+    q.kernel(u, _discrete_args(q.discrete)...)
 
+# The value is a `Float64` on both paths, as the query's `value` field makes it
+# on the barrier path, so the result type does not follow a gradient whose value
+# type inference cannot see.
 """
     sampler_value_and_gradient!(q::SamplerQuery, g::AbstractVector, u)
 
@@ -803,13 +867,9 @@ unless it already is one. Where a numerical method cannot evaluate the model
 (`ReactiveKernels.NumericalFailure`) the value is `-Inf` and `g` is filled
 with `NaN`; every other exception propagates.
 """
-# The value is a `Float64` on both paths, as the query's `value` field makes it
-# on the barrier path, so the result type does not follow a gradient whose value
-# type inference cannot see.
-function sampler_value_and_gradient!(q::SamplerQuery, g::AbstractVector, u::Vector{Float64})
+function sampler_value_and_gradient!(q::_FallibleSampler, g::AbstractVector, u::Vector{Float64})
     value = try
-        _sampler_direct(q) ? _sampler_gradient!(q, g, u) :
-            _latest_value(_sampler_gradient!, q, g, u)
+        _sampler_value_and_gradient!(q, g, u)
     catch err
         err isa ReactiveKernels.NumericalFailure || rethrow()
         fill!(g, NaN)
@@ -817,12 +877,17 @@ function sampler_value_and_gradient!(q::SamplerQuery, g::AbstractVector, u::Vect
     end
     return (value, g)
 end
+sampler_value_and_gradient!(q::_InfallibleSampler, g::AbstractVector, u::Vector{Float64}) =
+    (_sampler_value_and_gradient!(q, g, u), g)
 sampler_value_and_gradient!(q::SamplerQuery, g::AbstractVector, u::AbstractVector) =
     sampler_value_and_gradient!(q, g, Vector{Float64}(u))
+@inline _sampler_value_and_gradient!(q::SamplerQuery, g, u) =
+    _sampler_direct(q) ? _sampler_gradient!(q, g, u) :
+        _latest_value(_sampler_gradient!, getfield(q, :cell), g, u)
 # A declared return type avoids dynamically dispatching `convert` when an
 # uninferred AD value is already Float64, while preserving conversion of other
 # real values just as assignment to `query.value` does on the latest path.
-function _sampler_gradient!(q::SamplerQuery, g, u)::Float64
+function _sampler_gradient!(q::Union{SamplerQuery,_SamplerCell}, g, u)::Float64
     result = ad_value_and_gradient!(q.ad, g, u, _discrete_args(q.discrete)...)
     # An uninferred pair also makes `first` a dynamic call, which boxes its
     # Float64 result. Narrow the ordinary pair before reading its value; other
@@ -868,9 +933,9 @@ this call throws that `ReactiveKernels.NumericalFailure` instead of answering
 function sampler_value_gradient_and_retained!(q::SamplerQuery, g::AbstractVector,
         u::AbstractVector)
     v = u isa Vector{Float64} ? u : Vector{Float64}(u)
-    return Base.invokelatest(_sampler_retained!, q, g, v)
+    return Base.invokelatest(_sampler_retained!, getfield(q, :cell), g, v)
 end
-_sampler_retained!(q::SamplerQuery, g, u) = ad_value_gradient_and_retained!(q.ad, g, u, _discrete_args(q.discrete)...)
+_sampler_retained!(q::_SamplerCell, g, u) = ad_value_gradient_and_retained!(q.ad, g, u, _discrete_args(q.discrete)...)
 
 """
     QueryAD

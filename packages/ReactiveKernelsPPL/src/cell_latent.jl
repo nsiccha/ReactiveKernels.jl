@@ -46,7 +46,7 @@ function _cell_numbers(ivar::Symbol, body, scalars::Set{Symbol}, data::Set{Symbo
         if Meta.isexpr(ex, :(=), 2) || _is_sample(ex) || _is_broadcast_sample(ex)
             lhs = ex.head === :(=) ? ex.args[1] : ex.args[2]
             name = lhs isa Symbol ? lhs :
-                Meta.isexpr(lhs, :ref) && lhs.args[1] isa Symbol ? lhs.args[1] : nothing
+                Meta.isexpr(lhs, :ref) && lhs.args[1] isa Symbol ? lhs.args[1]::Symbol : nothing
             name === nothing || push!(rebound, name)
         end
         foreach(visit, ex.args)
@@ -62,7 +62,7 @@ function _cell_numbers(ivar::Symbol, body, scalars::Set{Symbol}, data::Set{Symbo
         if Meta.isexpr(st, :(=), 2)
             lhs = st.args[1]
             name = lhs isa Symbol ? lhs :
-                Meta.isexpr(lhs, :ref) && lhs.args[1] isa Symbol ? lhs.args[1] : nothing
+                Meta.isexpr(lhs, :ref) && lhs.args[1] isa Symbol ? lhs.args[1]::Symbol : nothing
             name === nothing && continue
             assigned[name] = get(assigned, name, 0) + 1
             lhs isa Symbol && (definitions[name] = st.args[2])
@@ -106,8 +106,8 @@ function _cell_proven_number(ex, numbers::_CellNumbers, active = Set{Symbol}())
         return ex in numbers.scalars
     end
     ex isa Expr || return false
-    Meta.isexpr(ex, :ref, 2) && return ex.args[1] isa Symbol &&
-        ex.args[1] in numbers.latents && ex.args[2] === numbers.ivar
+    Meta.isexpr(ex, :ref, 2) &&
+        return _symbol_in(ex.args[1], numbers.latents) && ex.args[2] === numbers.ivar
     head, args = if Meta.isexpr(ex, :call) && !isempty(ex.args)
         (ex.args[1], ex.args[2:end])
     elseif _is_dotted_call(ex)

@@ -4,9 +4,9 @@
 A C++ compiler builds the numerical function. The portable runtime also supports
 tuple and matrix inputs/results and multiple requested outputs.
 
-Recipe closures use an inlining hint on GCC, Clang and compatible frontends
-for ordinary Enzyme differentiation. Elsewhere the hint is empty. The ABI,
-runtime loops, bounds checks and errors are preserved.
+Recipe closures (for Enzyme) and the runtime's small accessors carry inlining
+hints only on GCC, Clang and compatible frontends. The ABI, runtime loops,
+bounds checks and errors are preserved.
 
 ## Emit a recurrence
 

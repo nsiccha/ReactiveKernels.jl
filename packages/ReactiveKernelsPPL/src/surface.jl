@@ -384,7 +384,11 @@ end
 condition(m::RKPPLBoundModel; kwargs...) =
     bind_data(RKPPLBoundModel(condition(m.model; kwargs...), copy(m.data)))
 Base.:|(m::Union{RKPPLModel,RKPPLBoundModel}, data::NamedTuple) = condition(m; data...)
-function condition(plan::StructuralPlan; kwargs...)
+condition(plan::StructuralPlan; kwargs...) = _condition(plan; observations = kwargs)
+
+# Bind `plan` again with `observations` and with its density `factors` (names
+# of definitions, which have no caller value) conditioned too.
+function _condition(plan::StructuralPlan; observations = (), factors = ())
     aliases = Dict(Symbol(join(path, ".")) => nm for (nm, path) in
         _scope_name_paths(plan.submodel_scopes))
     names = Set{Symbol}(p.name for ps in (plan.parameters, plan.array_parameters,
@@ -412,8 +416,8 @@ function condition(plan::StructuralPlan; kwargs...)
         end
         delete!(columns, maskname)
     end
-    observing = copy(plan.conditioned)
-    for (key, value) in kwargs
+    observing = union(plan.conditioned, factors)
+    for (key, value) in pairs(observations)
         name = get(aliases, key, key)
         if name in names
             input = _conditioned_input(name)
@@ -610,7 +614,7 @@ function Base.merge(m::RKPPLModel, override::Expr)
             match = _merge_declaration_for(matches, !remove && st.head === :(=))
             _merge_check_lhs(_merge_array_lhs(lhs), match.lhs)
             if match.position == 0
-                out = _merge_remove_declarations(out, Set((nm,)); definition=match.definition)
+                out = _merge_remove_declarations(out, Set{Symbol}((nm,)); definition=match.definition)
                 remove || push!(out, raw)
             elseif remove
                 deleteat!(out, match.position)
@@ -752,7 +756,7 @@ function _merge_plate_override!(out, raw, fixed)
         match = _merge_declaration_for(matches, d.definition)
         _merge_check_lhs(lhs, match.lhs)
         if match.position == 0
-            kept = _merge_remove_declarations(out, Set((nm,)); definition=match.definition)
+            kept = _merge_remove_declarations(out, Set{Symbol}((nm,)); definition=match.definition)
             empty!(out)
             append!(out, kept)
         else
@@ -1840,9 +1844,11 @@ function _plan_rkppl(ast, nested_broadcasts::Set{Symbol}, input_data::Set{Symbol
         plate_specs, scans, intersect(observing, data))
     # A vector factor conditioned by name enters `likelihood`, as a
     # conditioned scalar factor does. Its `.~` is no conditioned declaration
-    # before this classification (a `.~` over data-only values observes them).
+    # before this classification (a `.~` over data-only values observes them),
+    # and neither is a caller-owned law's `~` (`_conditioned_declarations`).
     conditioned = union(conditioned, intersect(observing,
-        Set{Symbol}(s.lhs for s in factors if s.broadcast || s.slices === :vector)))
+        Set{Symbol}(s.lhs for s in factors
+            if s.broadcast || s.slices === :vector || _external_rhs(s.rhs))))
     for name in conditioned
         any(f -> f.lhs === name, factors) && continue
         input = _conditioned_input(name)
@@ -1909,10 +1915,14 @@ function _plan_rkppl(ast, nested_broadcasts::Set{Symbol}, input_data::Set{Symbol
             for d in s.dims if Meta.isexpr(d, :call, 3) &&
                 _symbol_in(d.args[1], (:axes,)) && d.args[2] isa Symbol &&
                 d.args[3] == 2)))
+    # The rows of a declared array or a definition gathered per observation
+    # (`z[g, :] * v`) are the matrix of their product too.
+    arithmetic_rows = _RowGatherOperands(arithmetic_arrays, data, arithmetic_defs)
     det = Pair{Symbol,Any}[nm => (_data_only(rhs, arithmetic_values, arithmetic_defs) &&
         !_sampling_number(rhs, arithmetic_numbers, arithmetic_arrays,
             arithmetic_defs, data, mod) ?
-            _whole_arithmetic_calls(rhs; matrices = arithmetic_matrices) : rhs)
+            _whole_arithmetic_calls(rhs; matrices = arithmetic_matrices,
+                rows = arithmetic_rows) : rhs)
         for (nm, rhs) in det]
     # A data-only module value a response reads per observation is that
     # observation column or matrix (user decision `0z5bsqi`, prong
@@ -2267,6 +2277,19 @@ function _plan_rkppl(ast, nested_broadcasts::Set{Symbol}, input_data::Set{Symbol
     prepend!(arrays, declared_arrays)
     factor_params = Union{SampledParameter,ArrayParameter}[]
     for s in factors
+        if _external_rhs(s.rhs)
+            # A caller-owned law scores the definition's graph value exactly
+            # as it scores observed data of that shape: whole under `~`,
+            # entrywise under `.~`. It adds no coordinate, so it has no
+            # geometry, whatever the value's shape.
+            args = _external_parameter(s.lhs, s.rhs, (), mod, ctx.taken;
+                observed = true, broadcast = s.broadcast)
+            p = SampledParameter(s.lhs, :external, args, nothing, s.lhs)
+            push!(factor_params, p)
+            push!(paramsyms, p.name)
+            union!(paramsyms, _value_symbols(args.rhs))
+            continue
+        end
         if s.broadcast || s.slices === :vector
             # A vector definition's elementwise or joint density: the
             # arguments of a declared array's prior, over the value.
@@ -2282,8 +2305,6 @@ function _plan_rkppl(ast, nested_broadcasts::Set{Symbol}, input_data::Set{Symbol
         refusal = _univariate_factor_refusal(s)
         detshape[s.lhs] === :scalar ||
             _sfail("$refusal (`$(s.lhs)` is $(_shape_phrase(detshape[s.lhs])))")
-        _external_rhs(s.rhs) && _sfail(
-            "deterministic density factor $(s.lhs) needs an admitted scalar distribution")
         # A model-level value lowering cannot prove to be a number
         # (`sums = C * phi`) is checked where the graph computes it.
         leaves = Symbol[]
@@ -4442,11 +4463,14 @@ _gathered_value(ex) = ex isa Expr &&
 # transform. Structure data (an incidence matrix, index vectors) may enter
 # the value. An undotted joint law on such a definition
 # (`d ~ MvNormal(m, S)`) is the one-vector slice density of its value; it
-# takes the multivariate prior's argument naming. A definition of data alone
-# stays an observation (a derived response), and one reading observed data
-# (`observed`: the conditioned data names) together with a sampled value
-# keeps the observation contract's refusal: a likelihood term on
-# transformed observations is not a prior factor.
+# takes the multivariate prior's argument naming. A caller-owned law makes
+# the same factor, `~` scoring the value whole and `.~` entrywise, whatever
+# shape the graph computes. A definition of data alone stays an observation
+# (a derived response), and one reading observed data (`observed`: the
+# conditioned data names) together with a sampled value keeps its
+# observation role: the observation contract refuses it under a built-in
+# family, and a caller-owned law observes it as the graph computes it. A
+# likelihood term on transformed observations is not a prior factor.
 function _vector_density_factors(sample, factors, det, data, plate_specs, scans,
         observed::Set{Symbol})
     detmap = Dict{Symbol,Any}(nm => rhs for (nm, rhs) in det)
@@ -4459,10 +4483,15 @@ function _vector_density_factors(sample, factors, det, data, plate_specs, scans,
         !_reads_values_any(detmap[nm], observed, detmap)
     keep = SampleStmt[]
     for s in sample
-        if s.broadcast && s.lhs ∉ data && s.range === nothing &&
+        # Whatever law states it: a caller-owned law (`LogDensity`, a
+        # `sampling_logdensity` type, a `@kernel` density) on such a value
+        # is a factor as a built-in family is, dotted or undotted (user
+        # decision `1bbkgdx`). `_partition_statements` set an undotted one
+        # aside as a whole observation before data could classify it.
+        if s.lhs ∉ data && s.range === nothing &&
                 s.levels === nothing && s.matrix === nothing &&
                 s.dims === nothing && s.slices === nothing &&
-                !_external_rhs(s.rhs) && factor_value(s.lhs)
+                (s.broadcast || _external_rhs(s.rhs)) && factor_value(s.lhs)
             any(f -> f.lhs === s.lhs, factors) && _sfail(
                 "deterministic density factor $(s.lhs) is stated twice")
             push!(factors, s)
@@ -4907,7 +4936,10 @@ function _partition_statements(ast::Expr, data::Set{Symbol};
                 # A caller-owned law observes a definition as one whole
                 # event (`ys = log.(raw); ys ~ LogDensity(f, m)`), exactly as
                 # it observes the same value bound as data; `.~` broadcasts
-                # the same law over the value's entries instead.
+                # the same law over the value's entries instead. On a value
+                # of the model's values it is a density factor instead,
+                # which `_vector_density_factors` decides once every
+                # statement is known.
                 (_symbol_in(lhs, derived_observed) || _symbol_in(lhs, factored)) && _sfail(
                     "$lhs is already observed (one observation per definition)")
                 _symbol_in(lhs, seen) || _claim!(seen, seelines, lhs, line)
@@ -6074,7 +6106,7 @@ function _desugar_selected_plate(cells, ivar, rkind, line, data, plate_defs; mod
                 isdisjoint(last(_cell_value_reads(ex, locals, ivar)), indexedlocals) ||
                     (key = nothing)
                 if key === nothing
-                    _cell_value!(out, values, nm, locals, ex)
+                    _cell_value!(out, values, nm, locals, ex; observation = !latent)
                 else
                     _keyed_cell_value!(out, values, nm, locals, ex, ivar,
                         indices, key, plate_defs)
@@ -6582,11 +6614,13 @@ _cell_statement!(values::_CellValues, st::Pair) = push!(values.statements, st)
 # Record a per-index value at its place in `out`. `locals` are the
 # statements its own plate would run; `holds` marks a value the cell also
 # binds as the local `name` (its next statement); `output` an indexed output
-# that later cells read as `name[i]`.
+# that later cells read as `name[i]`; `observation` an argument of an
+# observed statement, which binding guards with the observation's presence
+# (`_guard_missing_observation_argument`).
 function _cell_value!(out, values::_CellValues, name::Symbol, locals, rhs;
-        holds::Bool = false, output::Bool = false)
+        holds::Bool = false, output::Bool = false, observation::Bool = false)
     push!(values.entries, (; name, locals = copy(locals), rhs, holds, output,
-        position = length(values.statements)))
+        observation, position = length(values.statements)))
     push!(out, Expr(:_rkppl_cell_value, length(values.entries)))
     return name
 end
@@ -6597,13 +6631,13 @@ function _emit_cell_values!(out, values::_CellValues, plate_defs)
     # shared tuple made before HAVE is known can otherwise copy a public
     # value's producer past a cut of that value. Cell locals get private
     # columns, so separate public outputs still share their computation.
-    holding = Dict(e.position + 1 => e.name for e in entries if e.holds)
+    holding = Dict{Int,Symbol}(e.position + 1 => e.name for e in entries if e.holds)
     columns = [haskey(holding, k) ? holding[k] :
         ReactiveKernels._kernel_gensym(:_rkppl_local) for k in eachindex(statements)]
-    outputs = Set(e.name for e in entries if e.output)
+    outputs = Set{Symbol}(e.name for e in entries if e.output)
     needed = Set{Symbol}()
     function readcolumn(ex)
-        Meta.isexpr(ex, :ref, 2) && ex.args[1] in outputs && ex.args[2] === ivar &&
+        Meta.isexpr(ex, :ref, 2) && _symbol_in(ex.args[1], outputs) && ex.args[2] === ivar &&
             return Expr(:_ppl_cell_read, ex.args[1])
         return ex isa Expr ? Expr(ex.head, map(readcolumn, ex.args)...) : ex
     end
@@ -6617,21 +6651,36 @@ function _emit_cell_values!(out, values::_CellValues, plate_defs)
     # missing row would compute it. A local several columns read keeps its
     # column, computed once per row; a data-only local keeps its column, which
     # binding computes once.
+    #
+    # A data-only local that only observation arguments read, directly or
+    # through other such locals, belongs to those observations: an
+    # observation's missing cell skips it too, as it skips the argument. Its
+    # column carries the selected-argument marker, so binding computes it
+    # under their presence (`_guard_missing_observation_argument`).
     readers = zeros(Int, length(statements))
-    count_reads!(locals, rhs) =
-        foreach(k -> readers[k] += 1, _needed_cell_local_indices(aliases(locals), readcolumn(rhs)))
+    observed = trues(length(statements))
+    count_reads!(locals, rhs, observation) =
+        foreach(_needed_cell_local_indices(aliases(locals), readcolumn(rhs))) do k
+            readers[k] += 1
+            observed[k] &= observation
+        end
     for st in out
         Meta.isexpr(st, :_rkppl_cell_value, 1) || continue
         e = entries[st.args[1]]
-        count_reads!(e.locals, e.rhs)
+        count_reads!(e.locals, e.rhs, e.observation)
     end
     for k in reverse(eachindex(statements))
         haskey(holding, k) && continue
-        readers[k] > 0 && count_reads!(statements[1:k-1], last(statements[k]))
+        readers[k] > 0 && count_reads!(statements[1:k-1], last(statements[k]), observed[k])
     end
-    inline = [!haskey(holding, k) && readers[k] == 1 &&
-        !issubset(first(_cell_value_reads(last(statements[k]), statements[1:k-1], ivar)), data)
+    dataonly = [issubset(first(_cell_value_reads(last(statements[k]), statements[1:k-1], ivar)), data)
         for k in eachindex(statements)]
+    inline = [!haskey(holding, k) && readers[k] == 1 && !dataonly[k]
+        for k in eachindex(statements)]
+    for k in eachindex(statements)
+        !haskey(holding, k) && readers[k] > 0 && observed[k] && dataonly[k] &&
+            (columns[k] = ReactiveKernels._kernel_gensym(:_rkppl_selected_local))
+    end
     function column(name, locals, rhs)
         bindings = Pair{Symbol,Any}[inline[k] ? first(binding) => readcolumn(last(binding)) :
             first(binding) => Expr(:_ppl_cell_read, columns[k])
@@ -6671,7 +6720,7 @@ end
 # would read a parameter and stop being data-only.
 _needed_cell_locals(locals, rhs) = locals[_needed_cell_local_indices(locals, rhs)]
 
-function _needed_cell_local_indices(locals, rhs)
+function _needed_cell_local_indices(locals, rhs)::Vector{Int}
     needed = _cell_free_syms!(Set{Symbol}(), rhs)
     keep = falses(length(locals))
     for k in reverse(eachindex(locals))
@@ -10217,7 +10266,7 @@ end
 function _distinct_plain_component_families(components)
     heads = Symbol[]
     for c in components
-        _is_dotted_call(c) && c.args[1] in (:Normal, :Gamma, :Beta) || return false
+        _is_dotted_call(c) && _symbol_in(c.args[1], (:Normal, :Gamma, :Beta)) || return false
         push!(heads, c.args[1])
     end
     return length(unique(heads)) > 1
@@ -10250,7 +10299,7 @@ function _lower_graph_mixture_response(lhs, components, wraw, range, weights,
             arguments = _mixture_component_context(lhs, k) do
                 _distribution_args(head, authored)
             end
-            arity = SAMPLED_ARITY[_PARAM_FAMILIES[head]]
+            arity = SAMPLED_ARITY[_PARAM_FAMILIES[head::Symbol]]
             length(arguments) == arity || _sfail("response $lhs: mixture " *
                 "component $k: `$head` takes $arity arguments, got $(length(authored))")
             (;rhs=Expr(:call, head, arguments...), geometry=nothing, broadcast=true,
@@ -11056,21 +11105,55 @@ function _broadcast_argument_arithmetic(a, ctx)
     a isa Expr && !_proven_number_result(a, ctx) || return a
     declared = union(ctx.data, ctx.prior_names, ctx.plate_names, ctx.scan_states)
     _data_only(a, declared, ctx.detmap) || return a
-    return _whole_arithmetic_calls(a)
+    rows = _RowGatherOperands(ctx.prior_names, ctx.data, ctx.detmap)
+    return _whole_arithmetic_calls(a; rows)
+end
+
+# The rows of an array gathered per observation, as the plan reads them
+# (`_row_gather_ref`): `X[g, :]`, or `X[:, g]'` in the authored adjoint
+# orientation, over a declared array among `arrays` or a definition in
+# `detmap`, by an index `g` that is data or a definition of data only.
+# Their product `X[g, :] * v` is the matrix-vector product of the read rules
+# (`_is_data_matvec`), which check `g` against the gathered axis at binding;
+# under Base's `*` it would be read as one model-level call instead.
+struct _RowGatherOperands
+    arrays::Set{Symbol}
+    data::Set{Symbol}
+    detmap::Dict{Symbol,Any}
 end
 
 # `matrices`: the names whose product `M * v` keeps the bare `*`
 # (`_matrix_product_operand`); `nothing` resolves every product.
-function _whole_arithmetic_calls(ex; matrices::Union{Nothing,AbstractSet{Symbol}} = nothing)
+# `rows`: the rows gathered per observation whose product keeps it too
+# (`_is_row_gather_operand`); `nothing` resolves those products.
+function _whole_arithmetic_calls(ex; matrices::Union{Nothing,AbstractSet{Symbol}} = nothing,
+        rows::Union{Nothing,_RowGatherOperands} = nothing)
     ex isa Expr || return ex
-    args = Any[_whole_arithmetic_calls(a; matrices) for a in ex.args]
+    args = Any[_whole_arithmetic_calls(a; matrices, rows) for a in ex.args]
     if ex.head === :call && !isempty(args) &&
             _symbol_in(args[1], (:+, :-, :*, :/, :^, :%, :abs2)) &&
-            !(matrices !== nothing && args[1] === :* && length(args) == 3 &&
-                _matrix_product_operand(ex.args[2], matrices))
+            !(args[1] === :* && length(args) == 3 &&
+                (matrices !== nothing && _matrix_product_operand(ex.args[2], matrices) ||
+                    rows !== nothing && _is_row_gather_operand(ex.args[2], rows)))
         args[1] = GlobalRef(Base, args[1])
     end
     return Expr(ex.head, args...)
+end
+
+function _is_row_gather_operand(ex, rows::_RowGatherOperands)
+    if Meta.isexpr(ex, Symbol("'"), 1)
+        ref = ex.args[1]
+        Meta.isexpr(ref, :ref, 3) && ref.args[2] === :(:) || return false
+        X, g = ref.args[1], ref.args[3]
+    else
+        Meta.isexpr(ex, :ref, 3) && ex.args[3] === :(:) || return false
+        X, g = ex.args[1], ex.args[2]
+    end
+    (_symbol_in(X, rows.arrays) || _symbol_haskey(rows.detmap, X)) &&
+        g isa Symbol || return false
+    _symbol_in(g, rows.data) && return true
+    return _symbol_haskey(rows.detmap, g) &&
+        _data_only(rows.detmap[g], rows.data, rows.detmap)
 end
 
 # The distribution a broadcast wrapper wraps: one per element when dotted,

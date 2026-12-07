@@ -100,7 +100,7 @@ The function's arguments are the inputs the program reads, in the order its stat
 | `@observe @iid y ~ D(a, b)` | `y .~ D(a, b)`, observed |
 | `for i in R … end`, `@batch for i in R … end` | dotted statements, or `@plate for i in R … end` |
 | `name = value`, `@track name = value` | `name = value` |
-| top-level `@addloglikelihood value` | `score = value; score ~ LogDensity(Base.identity)`, with a fresh name |
+| top-level `@addloglikelihood value` | `score = value; score ~ LogDensity(Base.identity)`, with a fresh name, conditioned |
 | flat prior on `x`, then `@observe x ~ D(a, b)` | `x ~ D(a, b)`, or `x ~ restricted(D(a, b), lo, hi)` on a bounded flat prior |
 | `x ~ independent(D.(a, b))` | `x[axes(a, 1)] .~ D.(a, b)`, a vector among `a`, `b` |
 | `x ~ iid(D(a, b), n)` | `x[1:n] .~ D(a, b)` |

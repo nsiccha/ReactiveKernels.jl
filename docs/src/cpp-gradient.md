@@ -22,6 +22,25 @@ unchanged and every derivative is zero. A null value pointer, or a null
 derivative buffer for a port with elements, returns status 1. Derivative
 buffers must not overlap the inputs, the value or each other.
 
+## Record inputs
+
+A cut with a tuple or matrix input uses [aggregate records](cpp-aggregate.md).
+With one scalar WANT it has a gradient entry too (ReactiveKernels 0.1.564 and
+later). The entry takes the input record, as the primal does, and writes the
+value through a pointer:
+
+```c
+int name(const name_inputs* rk_inputs, name_outputs* rk_outputs);
+int name_gradient(const name_inputs* rk_inputs, double* rk_result_data, double* rk_q_gradient);
+```
+
+Each named port is a top-level `Float64` or `Float32` scalar or vector field
+of the record, and a vector port's derivative has that field's length. Every
+other field is constant, a matrix or a tuple included. A data matrix times a
+parameter vector is the typical case: a basis `Matrix` that the data entry of
+an `@rkppl` program computes is an input of its sampler entry. A null input
+record returns status 1, as the other null pointers do.
+
 ## How the derivative is computed
 
 The entry calls static Enzyme on the generated primal: each named port is
@@ -29,8 +48,17 @@ active (`enzyme_dup`), every other argument is constant (`enzyme_const`), and
 nothing else is annotated. This is the ordinary reverse derivative of the
 authored program, with no runtime activity and no derivative written by
 ReactiveKernels; derivative rules the kernel calls keep their registered
-adapters. The call uses Enzyme's entry name `__enzyme_autodiff_rk_gradient`,
-so a caller's own `__enzyme_autodiff` declaration in the same translation
+adapters. For a record entry, the function Enzyme differentiates takes each
+numerical field of the record as an argument of its own, an array as its data
+pointer and extents, and passes them to the primal's body, which takes the
+same fields as its parameters (the public entry passes it the fields of the
+caller's record). Each field therefore has its port's activity, Enzyme makes
+no shadow of a constant matrix, and no memory in the differentiated code
+holds the active pointer beside constant ones. Enzyme proves such memory
+constant only for a small record, so before ReactiveKernels 0.1.568 a large
+program, such as EpiNow2's `@rkppl` sampler with 95 record fields, stopped
+with `Mismatched activity` where the entry rebuilt the record. The
+call uses Enzyme's entry name `__enzyme_autodiff_rk_gradient`, so a caller's own `__enzyme_autodiff` declaration in the same translation
 unit does not conflict with it.
 
 A source with a gradient entry therefore compiles only with the Enzyme
@@ -87,6 +115,6 @@ and the WANT are `Float64` or `Float32` scalars or vectors, as for the entry.
 ## Limits
 
 The entry needs the portable runtime; Enzyme through C++ exceptions is not
-established. It covers the scalar and vector ABI: a kernel with tuple or
-matrix inputs, or several WANTs, uses [aggregate records](cpp-aggregate.md),
-which have no gradient entry yet, and `cpp_source` raises `CppEmissionError`.
+established. Several WANTs, a WANT that is not a `Float64` or `Float32`
+scalar, and an active port that is a matrix, a tuple or a field inside one
+raise `CppEmissionError`.

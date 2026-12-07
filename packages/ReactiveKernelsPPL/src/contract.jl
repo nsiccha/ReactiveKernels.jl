@@ -3162,8 +3162,10 @@ _external_event_span(plan, p) =
 
 # Selected observation arguments have private gensym producers, one per
 # argument in _desugar_selected_plate. Their cell locals belong to that
-# observation. Guard those producers at binding and generation; public value
-# definitions and latent prior arguments retain their ordinary evaluation.
+# observation, and so does a data-only local with a column of its own that
+# only they read (`_emit_cell_values!`). Guard those producers at binding and
+# generation; public value definitions and latent prior arguments retain their
+# ordinary evaluation.
 function _guard_missing_observation_argument(name, ex, plan, columns)
     indices = _selected_plate_indices(ex)
     indices === nothing && return ex
@@ -3172,8 +3174,16 @@ function _guard_missing_observation_argument(name, ex, plan, columns)
     # reading a synthetic column, instead of keeping its plate in the term.
     private(name) || any(p -> private(p.name) &&
         any(t -> name in t.columns, p.terms), plan.predictors) || return ex
-    readers = [r for r in plan.responses if name in
-        _response_reads(plan, r, Set{Symbol}([name]))]
+    # A cell local that only observation arguments read is skipped where all
+    # of their observations are: an argument's plate reads the local whole,
+    # so the observations are those of the arguments it feeds.
+    targets = Set{Symbol}([name])
+    if _is_observed_cell_local(name)
+        targets = _observed_local_arguments(plan, name, columns)
+        (targets === nothing || isempty(targets)) && return ex
+    end
+    readers = [r for r in plan.responses if
+        !isdisjoint(targets, _response_reads(plan, r, targets))]
     isempty(readers) && return ex
     present = nothing
     for r in readers
@@ -3217,19 +3227,59 @@ function _guard_missing_observation_argument(name, ex, plan, columns)
     return guarded
 end
 
-_guarded_argument_is_bound(ex, columns) =
-    all(inp -> _expr_value_symbols(inp) ⊆ Set{Symbol}(keys(columns)), ex.args[1].args[2:end]) &&
-    _plate_column_captures(ex) ⊆ Set{Symbol}(keys(columns))
+# A cell local that only observation arguments read, directly or through
+# other such locals, carries their marker (`_emit_cell_values!`).
+_is_observed_cell_local(name::Symbol) =
+    Base.isgensym(name) && occursin("_rkppl_selected_local", String(name))
 
-# A guarded data-only cell can return a numeric value or its integer neutral
-# arm. Its ordinary preparation-time result needs promoted concrete storage
-# before becoming an RK bound operand.
-function _concrete_guarded_numeric_storage(value)
-    if value isa AbstractArray{<:Real} && !isconcretetype(eltype(value)) && !isempty(value)
-        T = foldl((t, v) -> promote_type(t, typeof(v)), value; init=Union{})
-        isconcretetype(T) && return T.(value)
+# The observation arguments an observed cell local feeds, through other such
+# locals, or `nothing` when a definition that reads it is not guarded: that
+# definition would read the local's skipped arm.
+function _observed_local_arguments(plan, name::Symbol, columns)
+    exprs, _ = _definition_exprs(plan)
+    arguments = Set{Symbol}()
+    for (reader, def) in exprs
+        (reader === name || !_expr_has_sym(def, name)) && continue
+        _guard_missing_observation_argument(reader, def, plan, columns) === def &&
+            return nothing
+        if _is_observed_cell_local(reader)
+            inner = _observed_local_arguments(plan, reader, columns)
+            inner === nothing && return nothing
+            union!(arguments, inner)
+        else
+            push!(arguments, reader)
+        end
     end
-    return value
+    return arguments
+end
+
+# Whether a guarded cell reads only bound values. An observed cell local is
+# data-only by construction (`_emit_cell_values!`), so binding computes it too.
+function _guarded_argument_is_bound(ex, columns)
+    bound(names) = all(s -> haskey(columns, s) || _is_observed_cell_local(s), names)
+    return all(inp -> bound(_expr_value_symbols(inp)), ex.args[1].args[2:end]) &&
+        bound(_plate_column_captures(ex))
+end
+
+# A guarded data-only cell returns its value, or its integer neutral arm at a
+# skipped row. Its preparation-time result needs concrete storage before
+# becoming an RK bound operand. Numbers promote the neutral arm. Values of
+# another type (a vector per row) hold a present row's value at the skipped
+# rows instead: no reader reads them, since each is guarded by a presence the
+# cell's own includes.
+function _concrete_guarded_numeric_storage(value)
+    value isa AbstractArray && !isconcretetype(eltype(value)) && !isempty(value) ||
+        return value
+    if all(v -> v isa Real, value)
+        T = foldl((t, v) -> promote_type(t, typeof(v)), value; init=Union{})
+        return isconcretetype(T) ? T.(value) : value
+    end
+    skipped(v) = v isa Int && iszero(v)
+    present = Iterators.filter(!skipped, value)
+    T = mapreduce(typeof, typejoin, present)
+    isconcretetype(T) && !(T <: Real) || return value
+    filler = first(present)
+    return T[skipped(v) ? filler : v for v in value]
 end
 
 _concrete_guarded_argument(ex) = Expr(:call,
@@ -4782,11 +4832,18 @@ end
 
 function _validate_parameters(plan::StructuralPlan)
     names = _union_names(plan)
-    for p in (plan.parameters..., plan.factors...)
-        # A vector factor validates as the density of a value
-        # (`_validate_factors`).
-        p isa ArrayParameter && continue
+    for p in plan.parameters
         _validate_sampled_parameter(plan, p, names)
+    end
+    for p in plan.factors
+        # A vector factor validates as the density of a value
+        # (`_validate_factors`). A caller-owned factor scores a definition's
+        # value as an observation does: it has no coordinate, hence no
+        # geometry.
+        p isa ArrayParameter && continue
+        p.family === :external ?
+            _validate_external_parameter(plan, p; observation = true) :
+            _validate_sampled_parameter(plan, p, names)
     end
     return nothing
 end
@@ -4910,7 +4967,7 @@ function _support_canonical(ex, definitions, seen = Set{Symbol}())
     end
     ex isa Expr || return ex
     if Meta.isexpr(ex, :call) && length(ex.args) == 2 && ex.args[2] === :Inf &&
-            ex.args[1] in (:-, :+)
+            _symbol_in(ex.args[1], (:-, :+))
         return ex.args[1] === :- ? -Inf : Inf
     end
     # A call's function stays itself; one resolved to Base's binding (`max`
@@ -4919,7 +4976,7 @@ function _support_canonical(ex, definitions, seen = Set{Symbol}())
         getglobal(f.mod, f.name) === getglobal(Base, f.name) ? f.name : f
     args = Any[ex.head === :call && i == 1 ? callee(a) : _support_canonical(a, definitions, seen)
         for (i, a) in enumerate(ex.args) if !(a isa LineNumberNode)]
-    if ex.head === :call && length(args) == 3 && args[1] in (:max, :min)
+    if ex.head === :call && length(args) == 3 && _symbol_in(args[1], (:max, :min))
         a, b = args[2], args[3]
         a isa Real && b isa Real && return args[1] === :max ? max(a, b) : min(a, b)
         return Expr(:call, args[1], sort!(Any[a, b]; by = repr)...)
@@ -7330,10 +7387,16 @@ function _validate_cell_broadcast_data(plan::StructuralPlan, r::LikelihoodSpec)
             columns[r.thresholds] = fill(columns[r.thresholds], size(columns[r.response]))
             checked = _with(checked; thresholds = ThresholdRows(r.thresholds))
         end
+        # The narrowed structure is the same at every index and in every
+        # binding of this lowering: interned, as binding interns the fields it
+        # rebuilds, the analyses keyed by it are computed once instead of
+        # adding entries per index on every binding until the cache starts
+        # over. Its columns are this index's alone, so axes recorded for them
+        # would never be read again.
         current = _with(plan; columns = Dict{Symbol,ColumnData}(columns),
-            responses = [checked], indexed_observations = setdiff(plan.indexed_observations, (r.response,)))
-        # `current` is this index's alone (its `responses` and columns are
-        # new), so axes recorded for it would never be read again.
+            responses = _interned(plan, :responses, [checked]),
+            indexed_observations = _interned_names(plan, :indexed_observations,
+                setdiff(plan.indexed_observations, (r.response,))))
         _without_data_facts(_validate_response_cell, plan, r, checked, current, cell)
     end
     return nothing
@@ -7936,6 +7999,20 @@ function _selected_column_read(ex)
         value.args[1] === shared.args[1] && value.args[2] === first(params) ||
         return nothing
     return column
+end
+
+# A cell argument's private column (`n2[i]` in `k2[i] ~ Binomial(n2[i], p)`,
+# `_selected_column_read`) reads its data column at each index of the cell's
+# authored range, so a `BoundsError` there is that column not covering the
+# range: the refusal names the column, as the response's own operand check
+# does, not the generated name of the column that read it.
+function _selected_column_bounds(exprs, nm::Symbol, e)
+    e isa BoundsError && _generated_value_name(nm) || return nothing
+    ex = get(exprs, nm, nothing)
+    ex !== nothing && _is_plate_column_expr(ex) || return nothing
+    column = _selected_column_read(ex)
+    column === nothing && return nothing
+    _fail(:bind, "indexed operand $column does not cover the authored response range")
 end
 
 # The value of a predictor-fed slot whose definition reads no coefficient
@@ -9601,6 +9678,7 @@ function _materialize_module_data!(plan::StructuralPlan,
                     columns; frozen)
         catch e
             e isa ContractValidationError && rethrow()
+            _selected_column_bounds(exprs, nm, e)
             throw(ContractValidationError(
                 "[bind] data definition $nm failed to evaluate: " *
                 sprint(showerror, e)))
