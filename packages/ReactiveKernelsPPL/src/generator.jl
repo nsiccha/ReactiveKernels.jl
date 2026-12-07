@@ -2654,6 +2654,7 @@ function _cell_broadcast_group(plan::StructuralPlan, response::Symbol, node::Sym
     shared_argument_pre = Expr[]
     group_argument_pre = Expr[]
     argument_pergroup = copy(pergroup)
+    numbers = Dict{Symbol,Any}()
     if arguments !== nothing
         # A predictor proven scalar may be shared even though the density
         # cell treats every response predictor as an index-axis input.
@@ -2671,6 +2672,15 @@ function _cell_broadcast_group(plan::StructuralPlan, response::Symbol, node::Sym
             isempty(intersect(used, argument_pergroup)) ||
                 union!(argument_pergroup, names)
         end
+        # A number every index shares reaches the cell through a per-index
+        # column (`_shared_cell_argument`). The arguments read the number
+        # itself: computed from it alone, an argument is shared.
+        for name in argument_pergroup
+            value = _shared_cell_argument(plan, name, pergroup)
+            value === nothing || (numbers[name] = value)
+        end
+        setdiff!(argument_pergroup, keys(numbers))
+        computed = Set{Symbol}(keys(numbers))
         for st in body[1:end-1]
             name = _assigned_name(st)
             name === nothing && throw(ContractValidationError(
@@ -2680,7 +2690,7 @@ function _cell_broadcast_group(plan::StructuralPlan, response::Symbol, node::Sym
                 push!(argument_pergroup, name)
                 push!(group_argument_pre, deepcopy(st))
             else
-                push!(shared_argument_pre, deepcopy(st))
+                push!(shared_argument_pre, _shared_argument_statement(st, numbers, computed))
             end
         end
     end
@@ -2774,6 +2784,10 @@ function _cell_broadcast_group(plan::StructuralPlan, response::Symbol, node::Sym
         push!(result, :($law = $(groupplate_on(sub, lawcell, lawvalue))))
     end
     if arguments !== nothing
+        # A number shared by every index is one argument value, not one
+        # copy per index.
+        arguments = Pair{Symbol,Any}[field =>
+            deepcopy(_hsubst(value, numbers; shadow = true)) for (field, value) in arguments]
         grouped(x) = x isa Symbol && x in argument_pergroup
         append!(result, shared_argument_pre)
         groupfields = filter(p -> grouped(last(p)), arguments)
@@ -2805,6 +2819,58 @@ function _cell_broadcast_group(plan::StructuralPlan, response::Symbol, node::Sym
         push!(result, :($argument_node = $(_observation_tuple(arguments))))
     end
     return Expr[selection_stmts..., result...]
+end
+
+# A dotted cell reads each argument through a per-index column, so that a
+# shared vector broadcasts whole against each index's response
+# (`_desugar_selected_plate`). A column whose cell reads neither its index nor
+# a per-index value holds the same value at every index. When that value is
+# a proven number (`sigma` in `y[i] .~ Normal.(m, sigma)`), this gives the
+# number, and the observation query returns it, as for a flat response,
+# instead of one copy per index. A predictor that only offsets such a column
+# (`a` in `Normal.(a, sigma)`) gives it too. Anything else, a shared array
+# included, keeps its per-index value: `nothing`.
+_shared_cell_argument(plan::StructuralPlan, value, pergroup::Set{Symbol}) = nothing
+function _shared_cell_argument(plan::StructuralPlan, value::Symbol,
+        pergroup::Set{Symbol})
+    name = value
+    p = findfirst(p -> p.name === name, plan.predictors)
+    if p !== nothing
+        terms = plan.predictors[p].terms
+        length(terms) == 1 && only(terms).kind === OffsetTerm &&
+            length(only(terms).columns) == 1 || return nothing
+        name = only(only(terms).columns)
+    end
+    exprs, _ = _definition_exprs(plan)
+    ex = get(exprs, name, nothing)
+    _selected_plate_indices(ex) === nothing && return nothing
+    # `plate(collect(indices)) do (index,); body end`: one lane, the index.
+    length(ex.args[1].args) == 2 && Meta.isexpr(ex.args[2], :->, 2) || return nothing
+    lanes, body = ex.args[2].args
+    Meta.isexpr(lanes, :tuple, 1) && only(lanes.args) isa Symbol &&
+        Meta.isexpr(body, :block) || return nothing
+    index = only(lanes.args)
+    statements = Any[a for a in body.args if !(a isa LineNumberNode)]
+    length(statements) == 1 || return nothing
+    shared = only(statements)
+    reads = _statement_value_reads!(Set{Symbol}(), shared)
+    index in reads && return nothing
+    isdisjoint(reads, pergroup) || return nothing
+    _proven_scalar(plan, shared) || return nothing
+    return deepcopy(shared)
+end
+
+# An argument statement that reads no per-index value, computed once outside
+# the index plate. One that reads a shared number's column (`numbers`), or a
+# value `computed` from it, reads the number instead. Its declaration, which
+# typed the per-index column (`::AbstractVector`), does not apply to it.
+function _shared_argument_statement(st::Expr, numbers::Dict{Symbol,Any},
+        computed::Set{Symbol})
+    used = _statement_value_reads!(Set{Symbol}(), st.args[2])
+    isdisjoint(used, computed) && return deepcopy(st)
+    name = _assigned_name(st)
+    push!(computed, name)
+    return Expr(:(=), name, deepcopy(_hsubst(st.args[2], numbers; shadow = true)))
 end
 
 # The ordinary statements declare array types for values on the response's

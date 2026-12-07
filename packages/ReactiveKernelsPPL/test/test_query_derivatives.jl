@@ -294,6 +294,18 @@ end
         prepare_query(shared.built, shared.bound, :observations), shared_u)
     @test shared_obs.y.location ≈ 0.2
     @test shared_obs.y.scale ≈ 0.8
+    # A number bound as data is shared the same way.
+    data_scale = _qd_build(quote
+        a ~ Normal(0, 1)
+        @plate for i in eachindex(y)
+            y[i] .~ Normal.(a, s)
+        end
+    end, Dict(:y => data[:y], :s => 0.8))
+    data_scale_obs = Base.invokelatest(
+        prepare_query(data_scale.built, data_scale.bound, :observations),
+        unconstrain(data_scale.built.layout, (; a = 0.2)))
+    @test data_scale_obs.y.location ≈ 0.2
+    @test data_scale_obs.y.scale ≈ 0.8
 
     # More groups retain the same RK plate structure in the argument query.
     larger_data = Dict(k => vcat(v, v, v) for (k, v) in data)
