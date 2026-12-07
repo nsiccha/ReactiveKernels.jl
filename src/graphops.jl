@@ -147,10 +147,10 @@ keeps everything that does not depend on the bound values — the plan, the
 prepared prefix and the compiled residual — so repeating the call with new
 data for the same ports runs only the prefix on that data. A residual whose
 inner authored plates cache bound-only cell values shares its compiled body
-across bindings with the same caching decisions. If every row selects one
-branch arm, bindings selecting that arm can also share the residual. A plate
-split across multiple arms or folded to a bind-time value still specializes
-the residual per binding.
+across bindings with the same caching decisions. A plate split by a
+data-bound branch shares it across bindings whose rows take the same arms,
+whatever rows take them and however many there are. A plate folded to a
+bind-time value still specializes the residual per binding.
 """
 # Set while `partition_plan_kernel(spec; …)` prepares: the lowering emits the
 # plan's body instead of the kernel's.

@@ -16,6 +16,42 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.1.365
+
+A caller-owned law (`LogDensity(f, …)`, a type with a `sampling_logdensity`
+method, a `@kernel` density) on a definition that reads a sampled value and
+no observed data is a density factor, as a built-in family there already is
+(user decision `1bbkgdx`): `d ~ LogDensity(f, a)` adds `f(d, a)` to `prior`,
+and `d .~ LogDensity.(f, a)` adds the sum over `d`'s entries, whatever shape
+the graph computes for `d`. `density_factors` catalogues it as a `:prior`
+event at site `d`. Conditioning `d` by name (`lower_rkppl(…; conditioned =
+(:d,))`, or `bind_data(plan, data; conditioned = (:d,))`) counts it in
+`likelihood` and `:pointwise` instead. A change-of-variables term, a soft
+constraint or a penalty on a derived value is so stated in `prior`.
+
+**Breaking:** such a statement counted in `likelihood` and `:pointwise`
+before, and its dotted form was refused unless lowering proved `d` a vector
+from data shapes (`d = b .+ x`). A model that needs the old role conditions
+`d` by name. A definition of data alone, or one that reads observed data, is
+observed as before, and so is a caller-owned law on bound data.
+`from_wren` conditions the term of a top-level `@addloglikelihood` that reads
+a parameter, so it still counts in `likelihood`, as in Wren; such a
+translation is a bound plan even when the model observes nothing else, so
+`bind_data(from_wren(model))` fails there with a `MethodError`. Pass the
+result to `build_kernel` and the `prepare_*` queries, which take either.
+
+## 0.1.364
+
+`cpp_entry(built, plan; want, name, gradient)` returns the portable C++ entry
+of a built `@rkppl` program as a `ReactiveKernels.CppEntry`, translated once:
+its `source` is what `cpp_source(built, plan; want, name, gradient)` returns,
+and ReactiveKernels' `cpp_header`, `cpp_r_bindings`, `cpp_r_registration` and
+`cpp_wasm_bindings` write its header and its R `.Call` and WebAssembly
+bindings from it, as for a kernel's entry. `plan` may also be the binding, as
+for `cpp_source`. `cpp_r_bindings(built, plan; kwargs...)` and
+`cpp_wasm_bindings(built, plan; kwargs...)` bind one entry directly.
+`cpp_source(built, plan)` is unchanged.
+
 ## 0.1.363
 
 The rows of an array gathered per observation times a vector,

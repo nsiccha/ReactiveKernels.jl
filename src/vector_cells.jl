@@ -202,10 +202,12 @@ end
 # call of it can be: the cell with its vector forms in place when nothing else
 # in it keeps the loop scalar, and the cell as it stands otherwise, because
 # one call that stays scalar makes each vector form the slower one.
-function _vectorize_cell(body)
+# `callable(callee)` answers the function a table call (`__callables__[k]`)
+# runs, as `_vector_safe_cell` takes it, or `nothing`.
+function _vectorize_cell(body, callable = Returns(nothing))
     doubles = _vector_doubles()
     doubles >= 2 || return body
     candidate = _vector_cell_forms(body, doubles)
     candidate === body && return body
-    _vector_safe_cell(candidate, Returns(nothing), _vector_cell_safe) ? candidate : body
+    _vector_safe_cell(candidate, callable, _vector_cell_safe) ? candidate : body
 end

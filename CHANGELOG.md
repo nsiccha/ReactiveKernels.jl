@@ -16,7 +16,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.1.561
+## 0.1.562
 
 `cpp_source` lowers each arm of a conditional once. To declare a local that
 the arms assign first before the conditional, it lowered the arms a first time
@@ -26,13 +26,30 @@ source keeps, and 20 deep about five minutes. Now the local's declaration and
 names are settled when the source is assembled: 20 deep lowers 41 bodies in
 milliseconds and mints only the names the source keeps. PreWarmupHMC's online
 step entry (141,083 lines) mints 51,459 names instead of 2,740,719 and emits
-in 327 s instead of 502 s on one loaded CPU. The emitted C++
-declares the same locals with the same types; names are numbered without the
-gaps the discarded lowering left. Where the arms of a portable conditional
-disagree on whether an array local owns its array, the local still borrows
-after the conditional, and an arm that allocated keeps its array in a local of
-its own, writable there, until it completes. A read of a local in an arm before
-the arm assigns it now refuses with `local … is read before assignment`.
+in 327 s instead of 502 s on one loaded CPU. The emitted C++ declares the
+same locals with the same types; names are numbered without the gaps the
+discarded lowering left. Where the arms of a portable conditional disagree on
+whether an array local owns its array, the local still borrows after the
+conditional, and an arm that allocated keeps its array in a local of its own,
+writable there, until it completes. A read of a local in an arm before the arm
+assigns it now refuses with `local … is read before assignment`.
+
+## 0.1.561
+
+A plate that a data-bound branch splits into several arms no longer makes
+its bound preparation specialize per binding. The arm programs are kept per
+arms taken, and the lanes, the bound arguments gathered onto them, the lane
+order and the plate's lane count are the binding's bound constants. So
+`prepare!`, a plain `prepare(…; bound)` and RKPPL's `prepare_sampler(built,
+other, u)` on a binding whose rows take the same arms, whichever rows and
+however many, rebind the compiled residual and reuse its non-allocating and
+differentiated programs. A binding whose rows take other arms prepares its
+own program, as before; `branch_arms = :all` keeps one program whatever arms
+the rows take. EpiNow2's bounded parameter vectors, whose transform splits on
+finite and infinite bounds, rebound a sampler for a new day's data in
+0.28–0.37 s instead of 2.4–3.0 s, and prepared one again on the same data in
+0.21–0.24 s instead of 1.8–2.3 s (one CPU on one host at like load), with
+bitwise equal values and gradients (snag `rkppl-prepare-sa-d2494734`).
 
 ## 0.1.560
 

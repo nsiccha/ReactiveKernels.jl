@@ -801,16 +801,17 @@ end
 # (~17.6 bytes/element measured), defeating the non-allocating gradient.
 @inline function MutatingFunctions.apply!!(
         cache::Vector{T}, gather::ReactiveKernels._LaneGather,
-        x::AbstractVector{T}, lanes::AbstractVector{<:Integer}) where {T}
-    eltype(lanes) === Bool && return copy(gather(x, lanes))
+        x::AbstractVector{T}, lanes::AbstractVector{<:Integer},
+        count::Base.RefValue{Int}) where {T}
+    eltype(lanes) === Bool && return copy(gather(x, lanes, count))
     if length(x) == 1
         length(cache) == length(lanes) || resize!(cache, length(lanes))
         fill!(cache, x[1])
         return cache
     end
-    ndims(x) == 1 && length(x) == gather.n || return copy(gather(x, lanes))
+    n = count[]
+    ndims(x) == 1 && length(x) == n || return copy(gather(x, lanes, count))
     length(cache) == length(lanes) || resize!(cache, length(lanes))
-    n = length(x)
     @inbounds for (i, lane) in enumerate(lanes)
         (1 <= lane <= n) || throw(BoundsError(x, lane))
         cache[i] = x[lane]

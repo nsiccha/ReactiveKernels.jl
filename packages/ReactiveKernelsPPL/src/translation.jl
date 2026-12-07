@@ -26,7 +26,12 @@ arguments and observe what the Wren model observes: its `@observe` statements
 and its conditioned values. The result is what
 `program(; inputs...) | (; observations...)` returns: a bound plan, or the
 binding when the model observes nothing. `build_kernel` and the `prepare_*`
-queries take either. The program is [`rkppl_source`](@ref).
+queries take either. The program is [`rkppl_source`](@ref). A top-level
+`@addloglikelihood value` is `score = value; score ~ LogDensity(identity)`; a
+`value` reading a parameter makes `score` a density factor, which the plan
+conditions by name (as `lower_rkppl(...; conditioned)` would), so it counts in
+`likelihood` and `:pointwise`, as in Wren. Such a model is a bound plan even
+when it observes nothing else.
 
 The translated program states the same joint density as the Wren model at the
 same parameter values, under the same parameter names. It uses RKPPL's own

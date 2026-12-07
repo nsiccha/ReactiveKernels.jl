@@ -10,7 +10,7 @@
 # | `@batch for …`                                 | as `for`                              |
 # | `name = value`, `@track name = value`          | `name = value`                        |
 # | `a, b = value`                                 | `(a, b) = value`                      |
-# | `@addloglikelihood value`                      | `score = value; score ~ LogDensity(identity)` |
+# | `@addloglikelihood value`                      | `score = value; score ~ LogDensity(identity)`, conditioned |
 # | `return nothing`                               | (ends the program)                    |
 # | flat prior on `x`, then `@observe x ~ D(a, b)` | `x ~ D(a, b)` on the flat support     |
 # | `x ~ independent(D.(a, b))`                    | `x[axes(a, 1)] .~ D.(a, b)`           |
@@ -527,11 +527,13 @@ end
 _statement(p::Plate) = _macrocall(Symbol("@plate"),
     Expr(:for, Expr(:(=), p.index, p.range), Expr(:block, p.body...)))
 
+# The program, and the names its likelihood terms take.
 function _block(t::WrenTranslation)
     # Include later declarations and all expression reads before choosing a
     # name. Repeated translations are stable and cannot capture an authored
     # input, definition or parameter with the same spelling.
     taken = Set{Symbol}(keys(t.values))
+    terms = Symbol[]
     for s in t.statements
         s === nothing && continue
         _mentioned!(taken, s isa LikelihoodTerm ? s.value : _statement(s))
@@ -548,6 +550,7 @@ function _block(t::WrenTranslation)
                 name = Symbol(:_wren_loglikelihood_, index)
             end
             push!(taken, name)
+            push!(terms, name)
             push!(statements, Expr(:(=), name, s.value))
             push!(statements, Expr(:call, :~, name,
                 Expr(:call, GlobalRef(ReactiveKernelsPPL, :LogDensity),
@@ -556,7 +559,7 @@ function _block(t::WrenTranslation)
             push!(statements, _statement(s))
         end
     end
-    return Expr(:block, statements...)
+    return Expr(:block, statements...), terms
 end
 
 function _mentioned!(names::Set{Symbol}, ex)
@@ -566,16 +569,25 @@ function _mentioned!(names::Set{Symbol}, ex)
 end
 
 function rkppl_source(model::WrenCore.Model; kwargs...)
-    return _readable(_block(_translation(model; kwargs...)))
+    return _readable(first(_block(_translation(model; kwargs...))))
 end
 
 function from_wren(model::WrenCore.Model; kwargs...)
     t = _translation(model; kwargs...)
-    block = _block(t)
+    block, terms = _block(t)
     mentioned = _mentioned!(Set{Symbol}(), block)
     inputs = (; (k => v for (k, v) in pairs(t.values)
         if k in mentioned && !haskey(t.parameters, k) && k ∉ t.observed)...)
     observations = (; (k => t.values[k] for k in t.observed)...)
     binding = RKPPLModel(block, t.mod)(; inputs...)
-    return isempty(observations) ? binding : binding | observations
+    bound = isempty(observations) ? binding : binding | observations
+    isempty(terms) && return bound
+    # `@addloglikelihood` adds to Wren's likelihood. A term reading a
+    # parameter is a density factor on its value, which `@rkppl` counts in
+    # `prior` unless conditioned; a term of data alone is an observation
+    # already. Condition the factors, so each term is counted in
+    # `likelihood` and `:pointwise`, as in Wren.
+    plan = ReactiveKernelsPPL._bound_plan(bound)
+    factors = [name for name in terms if any(f -> f.name === name, plan.factors)]
+    return isempty(factors) ? bound : ReactiveKernelsPPL._condition(plan; factors)
 end
