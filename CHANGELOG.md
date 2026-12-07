@@ -16,6 +16,24 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.562
+
+`cpp_source` lowers each arm of a conditional once. To declare a local that
+the arms assign first before the conditional, it lowered the arms a first time
+only to learn the local's type, so a conditional nested d deep was lowered
+2^d times: 12 deep, 16,381 bodies and 53,245 minted C++ names for the 95 the
+source keeps, and 16 deep 262,141 bodies in 21 s. Now the local's declaration and
+names are settled when the source is assembled: 20 deep lowers 41 bodies in
+milliseconds and mints only the names the source keeps. PreWarmupHMC's online
+step entry (141,083 lines) mints 51,459 names instead of 2,740,719 and emits
+in 327 s instead of 502 s on one loaded CPU. The emitted C++ declares the
+same locals with the same types; names are numbered without the gaps the
+discarded lowering left. Where the arms of a portable conditional disagree on
+whether an array local owns its array, the local still borrows after the
+conditional, and an arm that allocated keeps its array in a local of its own,
+writable there, until it completes. A read of a local in an arm before the arm
+assigns it now refuses with `local … is read before assignment`.
+
 ## 0.1.561
 
 A plate that a data-bound branch splits into several arms no longer makes

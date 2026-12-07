@@ -1,7 +1,7 @@
 # Dense matrix operations shared by ordinary kernels and the ODE bridge.
 # A matrix operand that is read more than once is bound to a name first.
 function _cpp_matrix_operand!(ctx, array)
-    occursin(r"^[A-Za-z_][A-Za-z0-9_]*$", array.code) && return array
+    _cpp_is_local_name(ctx, array.code) && return array
     name = _cpp_name!(ctx, :matrix)
     _cpp_line!(ctx, "auto&& $name = $(array.code);")
     _CppValue(name, array.T, array.owned)
