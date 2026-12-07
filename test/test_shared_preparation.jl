@@ -417,7 +417,9 @@ end
 # rebinding in a FRESH process must compile nothing too: the path is in the
 # package image, not compiled by whichever rebinding comes first (snag
 # first-rebinding-64d82bfc: 41 ms and 0.55 MB once per process on the ShinyRK
-# simulation graph, for a residual with or without an authored plate).
+# simulation graph, for a residual with or without an authored plate). Neither
+# does a second plate structure: its plate keys are compared by the method that
+# compares every structure's (`_ShapeKey`), not by one compiled for its own.
 @testset "the first rebinding in a fresh process compiles nothing" begin
     fixture = raw"""
         using ReactiveKernels
@@ -438,7 +440,18 @@ end
             total = sum(values)
             return total
         end
-        spec = ARGS[1] == "plated" ? plated : plain
+        # Another plate structure: two cached columns and a longer cell.
+        @kernel plated2(data, q) = begin
+            b = square(data)
+            c = exp.(data)
+            observations::UnitRange{Int} = 1:length(b)
+            values::Vector{Float64} = plate(observations) do t
+                b[t] * q[t] + c[t] * q[t]^2 - log(q[t])
+            end
+            total = sum(values)
+            return total
+        end
+        spec = Dict("plain" => plain, "plated" => plated, "plated2" => plated2)[ARGS[1]]
         function first_rebinding(spec)
             q = [1.0, 2.0, 3.0]
             k1 = prepare(spec; bound = (; data = [1.0, 2.0, 3.0]))
@@ -460,14 +473,18 @@ end
         @test_skip "package-image native code is not in use"
     else
         project = Base.active_project()
-        for (name, plates) in (("plain", false), ("plated", true))
+        squares = (1.0 + 8.0 + 27.0, 9.0 + 8.0 + 3.0)
+        for (name, plates, expected) in
+            (("plain", false, squares), ("plated", true, squares),
+             ("plated2", true, (36 + exp(1) + 4exp(2) + 9exp(3) - log(6),
+                                20 + exp(3) + 4exp(2) + 9exp(1) - log(6))))
             out = read(`$(Base.julia_cmd()) --startup-file=no --project=$project -e $fixture $name`,
                        String)
             compile_ns, shared, value1, value2, has_plates = split(out, ",")
             @test parse(Int, compile_ns) == 0
             @test shared == "true"
-            @test parse(Float64, value1) == 1.0 + 8.0 + 27.0
-            @test parse(Float64, value2) == 9.0 + 8.0 + 3.0
+            @test parse(Float64, value1) ≈ first(expected)
+            @test parse(Float64, value2) ≈ last(expected)
             @test has_plates == string(plates)
         end
     end

@@ -494,8 +494,8 @@ function _prepare_bound_entry!(cache::PreparationCache, g::Graph, @nospecialize(
     # Bindings with the same plate classes, finite loop schedules and plate
     # rewrites share a compiled residual. Extents, index patterns and cached
     # cell values stay runtime constants.
-    template_key = (classes, _bound_index_run_classes(entry.index_run_slots, hoisted),
-                    signature)
+    template_key = _ShapeKey((classes, _bound_index_run_classes(entry.index_run_slots, hoisted),
+                              signature))
     fresh = nothing
     template = @lock cache.lock begin
         current = get(entry.templates, template_key, _UnbuiltTemplate())
@@ -579,6 +579,12 @@ for (f, types) in ((_bound_entry, (Plan, Any)), (_bound_entry, (Plan, Any, Set{A
                                       Dict{ValueId,Any})),
                    (hash, (_PlateAnalysisKey, UInt)),
                    (isequal, (_PlateAnalysisKey, _PlateAnalysisKey)),
+                   (_ShapeKey, (Any,)),
+                   (hash, (_ShapeKey, UInt)),
+                   (isequal, (_ShapeKey, _ShapeKey)),
+                   (_shape_isequal, (Any, Any)),
+                   # a cached rewrite's cache values, of every value type
+                   (_register!, (Graph, Value)),
                    # what comparing two analysis keys' cell types dispatches to
                    (isequal, (Type, Type)),
                    (_bound_constants, (Plan,)),
@@ -592,6 +598,9 @@ for (f, types) in ((_bound_entry, (Plan, Any)), (_bound_entry, (Plan, Any, Set{A
                    (_executed_prepared_kernel,
                     (Any, Tuple, Tuple, Tuple, Tuple, Plan, Expr, Tuple, Type, Any)))
     precompile(f, types) || error("no $f method for $types")
+end
+for leaf in _SHAPE_KEY_LEAVES
+    precompile(isequal, (leaf, leaf)) || error("no isequal method for a $leaf shape key field")
 end
 for value in (Any, Number, Tuple, AbstractArray)
     precompile(_bound_plate_class, (value,)) ||
