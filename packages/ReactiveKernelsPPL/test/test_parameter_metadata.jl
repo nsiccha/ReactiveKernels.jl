@@ -138,15 +138,16 @@ end
         LayoutEntry(:sampled, nothing, :s, [:s], 2, 1, :identity),
         LayoutEntry(:coefficient, :beta, :beta_last, [:b2, :b3], 3, 2, :identity),
         LayoutEntry(:plate, nothing, :plate, [:p1, :p2], 5, 2, :identity),
-        LayoutEntry(:glm, nothing, :glm, [:g1], 7, 1, :identity),
-        LayoutEntry(:scan, nothing, :scan, [:t1, :t2], 8, 2, :identity),
-        LayoutEntry(:vector, nothing, :simplex, [:q1, :q2], 10, 2, :simplex),
-        LayoutEntry(:vector, nothing, :ordered, Symbol[], 12, 0, :ordered),
-        LayoutEntry(:cholesky_corr, nothing, :L, [:l1], 12, 1, :lkj),
-        LayoutEntry(:array, nothing, :stack, [:l2, :l3], 13, 2, :lkj_stack,
+        # No `:glm` entry: RKPPL 0.1.245 removed the fused GLM statements and
+        # their layout kind (`6ef21637b`, user decision 02qiqax).
+        LayoutEntry(:scan, nothing, :scan, [:t1, :t2], 7, 2, :identity),
+        LayoutEntry(:vector, nothing, :simplex, [:q1, :q2], 9, 2, :simplex),
+        LayoutEntry(:vector, nothing, :ordered, Symbol[], 11, 0, :ordered),
+        LayoutEntry(:cholesky_corr, nothing, :L, [:l1], 11, 1, :lkj),
+        LayoutEntry(:array, nothing, :stack, [:l2, :l3], 12, 2, :lkj_stack,
             NaN, NaN, [2, 2, 2]),
     ]
-    layout = LayoutTable(entries, 14, Dict{Symbol,Tuple{Vararg{Symbol}}}(
+    layout = LayoutTable(entries, 13, Dict{Symbol,Tuple{Vararg{Symbol}}}(
         :beta => (:a, :beta), :s => (:b, :s), :plate => (:a, :plate)))
     bypath = _metadata_check(layout)
     @test bypath[(:a, :beta)].shape == (3,)
