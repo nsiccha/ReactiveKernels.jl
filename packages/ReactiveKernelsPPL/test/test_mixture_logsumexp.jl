@@ -1,10 +1,11 @@
 module MixtureLogSumExpTests
-# A K-component mixture cell is one max-shifted log-sum-exp of its K terms
-# (`_logsumexp_terms`, generator.jl), not a chain of K - 1 `logaddexp`
-# calls. Its value is the chain's to rounding, also with a component at
-# -Inf, with every component at -Inf, at ties and with one component; its
-# gradient is the ordinary derivative of that primal; and the observation
-# loop is not unrolled over the data.
+# From three components a mixture cell is one max-shifted log-sum-exp of its
+# K terms (`_logsumexp_terms`, generator.jl), not a chain of K - 1
+# `logaddexp` calls; two components stay one `logaddexp`, one is its own
+# term. The value is the chain's to rounding, also with a component at -Inf,
+# with every component at -Inf, at ties and with one component; the gradient
+# is the ordinary derivative of that primal; and the observation loop is not
+# unrolled over the data.
 using ReactiveKernels, ReactiveKernelsPPL, Test
 using ReactiveKernelsPPL: build_kernel, prepare_sampler, sampler_value_and_gradient!
 using DifferentiationInterface: AutoEnzyme
@@ -26,11 +27,16 @@ const NORMAL2 = :(begin
     m1 ~ Flat(); m2 ~ Flat()
     y .~ MixtureModel.(vcat.(Normal.(m1, 1.0), Normal.(m2, 1.0)), Ref([0.3, 0.7]))
 end)
-# Both components give y = 1 probability zero: every term of such a row is
+# Every component gives y = 1 probability zero: every term of such a row is
 # -Inf, and the density with it.
 const BERNOULLI2 = :(begin
     p ~ Uniform(0, 1)
     y .~ MixtureModel.(vcat.(Bernoulli.(0.0), Bernoulli.(0.0)), Ref([p, 1 - p]))
+end)
+const BERNOULLI3 = :(begin
+    p ~ Uniform(0, 1)
+    y .~ MixtureModel.(vcat.(Bernoulli.(0.0), Bernoulli.(0.0), Bernoulli.(0.0)),
+        Ref([p / 2, p / 2, 1 - p]))
 end)
 
 normal_logpdf(y, m, s) = -0.5 * log(2π) - log(s) - 0.5 * abs2((y - m) / s)
@@ -55,12 +61,14 @@ function normal3(cell, u, y, weights)
     total
 end
 
-function bernoulli2(cell, u, y)
+# The posterior of BERNOULLI2 (K = 2) or BERNOULLI3 (K = 3) at u = logit(p).
+function bernoulli(cell, K, u, y)
     p = inv(1 + exp(-u[1]))
     total = log(p) + log1p(-p)
     for yi in y
         lp = yi == 1 ? -Inf : 0.0
-        total += cell((log(p) + lp, log1p(-p) + lp))
+        total += cell(K == 2 ? (log(p) + lp, log1p(-p) + lp) :
+                      (log(p / 2) + lp, log(p / 2) + lp, log1p(-p) + lp))
     end
     total
 end
@@ -123,21 +131,23 @@ program_text(q) = sprint(show, Base.remove_linenums!(deepcopy(code_expr(q.kernel
         @test g[1:3] ≈ fill(sum(y .- 0.4) / 3, 3) atol = 1e-12
         @test g[4:6] ≈ fill(1 + (sum(abs2, y .- 0.4) - length(y)) / 3, 3) atol = 1e-12
     end
-    @testset "every component at -Inf" begin
+    for (K, program, cell) in ((3, BERNOULLI3, shifted), (2, BERNOULLI2, chained))
+    @testset "every component at -Inf, K = $K" begin
         for y in ([0, 1, 0], [1, 1])
-            q, _ = prepared(BERNOULLI2, Dict{Symbol,AbstractVector}(:y => y))
+            q, _ = prepared(program, Dict{Symbol,AbstractVector}(:y => y))
             u = [0.3]
             value, g = value_and_gradient(q, u)
             @test value === -Inf
             @test Base.invokelatest(q, u) === -Inf
             @test all(isfinite, g)
-            @test g ≈ ordinary_gradient(v -> bernoulli2(shifted, v, y), u) atol = 1e-12
+            @test g ≈ ordinary_gradient(v -> bernoulli(cell, K, v, y), u) atol = 1e-12
         end
         # Without such a row the density is finite and the chain's.
-        q, _ = prepared(BERNOULLI2, Dict{Symbol,AbstractVector}(:y => [0, 0]))
+        q, _ = prepared(program, Dict{Symbol,AbstractVector}(:y => [0, 0]))
         value, g = value_and_gradient(q, [0.3])
-        @test value ≈ bernoulli2(chained, [0.3], [0, 0]) atol = 1e-14
-        @test g ≈ ordinary_gradient(v -> bernoulli2(chained, v, [0, 0]), [0.3]) atol = 1e-12
+        @test value ≈ bernoulli(chained, K, [0.3], [0, 0]) atol = 1e-14
+        @test g ≈ ordinary_gradient(v -> bernoulli(chained, K, v, [0, 0]), [0.3]) atol = 1e-12
+    end
     end
     @testset "one component is its own term" begin
         q, _ = prepared(NORMAL1, Dict{Symbol,AbstractVector}(:y => y))
@@ -148,7 +158,7 @@ program_text(q) = sprint(show, Base.remove_linenums!(deepcopy(code_expr(q.kernel
         @test g ≈ ordinary_gradient(reference, u) atol = 1e-12
         @test !occursin("_ppl_lse_max", program_text(q))
     end
-    @testset "two components retain the vector form" begin
+    @testset "two components stay one logaddexp" begin
         q, _ = prepared(NORMAL2, Dict{Symbol,AbstractVector}(:y => y))
         u = [-0.4, 0.2]
         reference(v) = sum(yi -> chained((log(0.3) + normal_logpdf(yi, v[1], 1.0),
@@ -156,7 +166,9 @@ program_text(q) = sprint(show, Base.remove_linenums!(deepcopy(code_expr(q.kernel
         value, g = value_and_gradient(q, u)
         @test value ≈ reference(u) rtol = 0 atol = 1e-12
         @test g ≈ ordinary_gradient(reference, u) atol = 1e-12
-        @test occursin("_vector_log_add_of", program_text(q)) == (ReactiveKernels._vector_doubles() >= 2)
+        text = program_text(q)
+        @test occursin("logaddexp", text)
+        @test !occursin("_ppl_lse_max", text)
     end
     @testset "the observation loop is not unrolled over the data" begin
         program = Meta.parse(replace(NORMAL3, "WEIGHTS" => repr([0.2, 0.3, 0.5])))

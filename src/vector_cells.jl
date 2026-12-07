@@ -140,12 +140,11 @@ const _VECTOR_HELPER_TWINS = (
     (_rk_log1m_sigmoid, _vector_log1m_sigmoid, 3, _rw_is_exp))
 
 # Every function a vector loop calls in place of a softplus beyond the two
-# first twins, and in place of the stable log-sum of two exponentials, for code
-# that reads a prepared program by function identity: the generated plate
-# reverse expands each into the method its operands select
+# first twins, for code that reads a prepared program by function identity:
+# the generated plate reverse expands each into the method its operands select
 # (`_pr_expand_stable_helper`, `src/plate_reverse.jl`).
 const _RK_VECTOR_HELPERS = (map(row -> row[2], _VECTOR_HELPER_TWINS)...,
-    _vector_loglogistic, _vector_log1mlogistic, _vector_log_add_of)
+    _vector_loglogistic, _vector_log1mlogistic)
 
 # The twin of the helper call `f(arguments...)` whose method is a softplus, or
 # `nothing`.
@@ -191,11 +190,6 @@ function _vector_cell_forms(ex, doubles)
         Meta.isexpr(sum, :call) && length(sum.args) >= 3 || return ex
         proven = _exp_sum_with_sign_proof(sum)
         return proven === nothing ? ex : Expr(:call, _rw_helper(:_log_exp_sum), proven)
-    end
-    # Two exponentials, which the stable rewrites have named.
-    if f === _rk_log_add_of && length(ex.args) == 5 &&
-       _rw_is_exp(_vector_log_callee(ex.args[2])) && _rw_is_exp(_vector_log_callee(ex.args[4]))
-        return Expr(:call, _rw_helper(:_vector_log_add_of), ex.args[2:end]...)
     end
     (f === nothing || doubles < _VECTOR_SOFTPLUS_DOUBLES) && return ex
     twin = _vector_softplus_twin(f, doubles)

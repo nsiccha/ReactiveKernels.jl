@@ -27,23 +27,6 @@ const _vector_log = scalar_derivative_rule(_vector_log_graph;
 @inline _log_exp_sum(t) = log(t[1])
 @inline _log_exp_sum(t::Tuple{Float64,Bool}) = t[2] ? _vector_log(t[1]) : log(t[1])
 
-# `log(exp(a) + exp(b))` as the stable rewrites name it (`_rk_log_add_of`), as
-# vector code for two `Float64`s. The larger argument shifts both, so the
-# shifted sum lies in [1, 2], and its logarithm is the vector one. Its values
-# are those of `_tie_exact_logaddexp` to rounding, non-finite arguments
-# included: where the larger argument is not finite (both -Inf, a +Inf, a NaN)
-# each shifted term is one and the result is that argument. The ordinary
-# derivative is the softmax: (1/2, 1/2) at a finite tie, and the derivative of
-# the argument `max` selects where both are -Inf. Any other operands keep the
-# helper's own method.
-@inline _vector_log_add_of(f::F, a, g::G, b) where {F,G} = _rk_log_add_of(f, a, g, b)
-@inline function _vector_log_add_of(::_RwExp, a::Float64, ::_RwExp, b::Float64)
-    m = max(a, b)
-    finite = isfinite(m)
-    m + _vector_log(_native_scalar_exp(ifelse(finite, a - m, 0.0)) +
-                    _native_scalar_exp(ifelse(finite, b - m, 0.0)))
-end
-
 # Match resolved constant bindings only. In particular a mutable global
 # holding exp at preparation can name an entirely different function later.
 _vector_log_callee(f::GlobalRef) = _rw_binding(f.mod, f.name)
