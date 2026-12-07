@@ -7,7 +7,9 @@ using SpecialFunctions: loggamma
 # the density had become slower than its own gradient:
 # - Normal rows over a positive scale: the law's lazy zero-scale denominator
 #   computed `exp(-u)` in every row; it is now computed once before the rows,
-#   where it is finite (`_rk_div_by_unit_scale`).
+#   and the rows run in the copy that reads it where it is finite
+#   (`_rk_div_by_unit_scale`). No row branches on that: a branch per row made
+#   Enzyme's reverse, and so the gradient, slower than before.
 # - Bernoulli-logit rows whose bound covariates repeat: the grouped cell's
 #   count weight kept the cell's softplus scalar; the cell is vector code again.
 # - Binomial-logit rows on a vector parameter: the nonallocating density
@@ -113,9 +115,12 @@ end
         order = round.(Int, unconstrain(s0.layout, (; a = 1.0, b = 2.0, s = exp(3.0))))
         @test sort(order) == [1, 2, 3]
         ast = D.program(s0.q)
-        # One reciprocal before the rows; every row reads it.
+        # One reciprocal before the rows, and the choice of the rows' copy
+        # there too; every row of the copy where it is finite reads it.
         scales = D.calls(ast, :_rk_div_by_unit_scale)
         @test !isempty(scales) && all(c -> c[2] == 0, scales)
+        copies = D.calls(ast, :_rk_part_ok)
+        @test !isempty(copies) && all(c -> c[2] == 0, copies)
         divisions = D.calls(ast, :_rk_div_by_unit_of)
         @test !isempty(divisions) && all(c -> c[1] == 5, divisions)
         for (a, b, s) in ((0.1, 0.5, 0.7), (-1.3, 2.0, 0.05), (0.4, -0.2, 30.0))

@@ -84,6 +84,10 @@ end
 function inventory(ast)
     heads = Dict{Symbol,Int}()
     scales = Int[]
+    # Where a plate's two copies are chosen (`_rk_part_ok`), and how many
+    # cells read `nothing` for their scale (the copy that computes its own).
+    versions = Int[]
+    fallback = Ref(0)
     # Divisions that compute their exponential where they stand.
     unscaled = Ref(0)
     function visit(ex, depth)
@@ -92,9 +96,13 @@ function inventory(ast)
         ex.head in (:quote, :inert, :meta, :line) && return
         heads[ex.head] = get(heads, ex.head, 0) + 1
         if ex.head === :call && first(ex.args) in (GlobalRef(RK, :_rk_div_by_scale),
-                                                    GlobalRef(RK, :_rk_div_by_unit_scale))
+                                                    GlobalRef(RK, :_rk_div_by_unit_scale),
+                                                    GlobalRef(RK, :_rk_div_by_unit_inv))
             push!(scales, depth)
         end
+        ex.head === :call && first(ex.args) == GlobalRef(RK, :_rk_part_ok) && push!(versions, depth)
+        ex.head === :call && first(ex.args) == GlobalRef(RK, :_rk_div_by_unit_of) &&
+            length(ex.args) == 6 && ex.args[6] === nothing && (fallback[] += 1)
         ex.head === :call && first(ex.args) == GlobalRef(RK, :_rk_div_by_of) &&
             length(ex.args) == 4 && (unscaled[] += 1)
         ex.head === :call && first(ex.args) == GlobalRef(RK, :_rk_div_by_unit_of) &&
@@ -102,7 +110,7 @@ function inventory(ast)
         foreach(a -> visit(a, depth + (ex.head in (:for, :while))), ex.args)
     end
     visit(ast, 0)
-    (; heads, scales, unscaled = unscaled[])
+    (; heads, scales, versions, fallback = fallback[], unscaled = unscaled[])
 end
 
 @testset "one reciprocal exponential per evaluation, including bound data" begin
@@ -246,8 +254,9 @@ end
 
 # Todo 1l11ff9: a Normal law's lazy denominator computed `exp(-u)` in every
 # cell of a density whose gradient was cheaper. Each cell now reads one
-# reciprocal computed before the cells, where that is finite: in the lazy arm,
-# and in the arm the plate unswitches where the scale is not zero.
+# reciprocal computed before the cells: in the arm the plate unswitches where
+# the scale is not zero, always; in the lazy arm, in the copy of the plate
+# where the reciprocal is finite, and no cell branches on that.
 # Where the scale is a positive Float64, the value and its derivative in `u`.
 function lazy_oracle(u, m, x)
     z = (big.(x) .- big(m)) .* exp(-big(u))
@@ -267,6 +276,11 @@ end
                 report = inventory(code_expr(candidate))
                 n == 0 || @test !isempty(report.scales) && all(iszero, report.scales)
                 @test report.unscaled == 0
+                # The lazy arm's plate runs in two copies, chosen outside every loop.
+                @test all(iszero, report.versions)
+                kernel === unit_divisor && @test isempty(report.versions) && report.fallback == 0
+                kernel === lazy_unit_divisor && n > 0 &&
+                    @test !isempty(report.versions) && report.fallback > 0
                 ad = prepare_ad(candidate, backend, 0.3, 0.1; active = :u)
                 # At 800 the reciprocal underflows to a finite zero.
                 for u in (-2.0, 0.3, 3.0, 800.0), m in (0.1, 0.251)
@@ -291,21 +305,29 @@ end
     k = prepare(lazy_unit_divisor; bound = (; x = [0.5, 0.5]))
     ad = prepare_ad(k, backend, -800.0, 0.5; active = :u)
     @test ad_value_and_gradient(ad, -800.0, 0.5) == (0.0, 0.0)
-    # The part and the helper given it agree with the helper alone.
+    # What each copy's cells read agrees with the helper alone: the part's
+    # scale where it is usable, `nothing` elsewhere, and a plain division's
+    # reciprocal everywhere.
     for T in (Float16, Float32, Float64), u in (-800, -746, -88, -11, 0.3, 11, 88, 800)
         U = T(u)
         part = RK._rk_div_by_unit_scale(1.0, exp, U)
         # The literal Float64 unit promotes the reciprocal even for a
         # Float16/Float32 coordinate, just as the four-argument helper does.
         @test part.ok == isfinite(exp(-Float64(U)))
+        @test RK._rk_part_ok(part) == part.ok
         for y in (T(0.7), T(-2.5), 0.7)
-            @test isequal(RK._rk_div_by_unit_of(y, 1.0, exp, U, part),
-                          RK._rk_div_by_unit_of(y, 1.0, exp, U))
+            alone = RK._rk_div_by_unit_of(y, 1.0, exp, U)
+            part.ok && @test isequal(RK._rk_div_by_unit_of(y, 1.0, exp, U, RK._rk_part_scale(part)), alone)
+            @test isequal(RK._rk_div_by_unit_of(y, 1.0, exp, U, nothing), alone)
+            @test isequal(RK._rk_div_by_unit_of(y, 1.0, exp, U, RK._rk_div_by_unit_inv(1.0, exp, U)), alone)
         end
     end
     @test RK._rk_div_by_unit_scale(1.0, exp, big"0.3") === nothing
+    @test RK._rk_div_by_unit_inv(1.0, exp, big"0.3") === nothing
+    @test !RK._rk_part_ok(nothing) && RK._rk_part_scale(nothing) === nothing
     @test !RK._rk_div_by_unit_scale(1.0, exp, NaN).ok
-    @test isequal(RK._rk_div_by_unit_of(0.7, 1.0, exp, NaN, RK._rk_div_by_unit_scale(1.0, exp, NaN)), NaN)
+    @test !RK._rk_part_ok(RK._rk_div_by_unit_scale(1.0, exp, NaN))
+    @test isequal(RK._rk_div_by_unit_of(0.7, 1.0, exp, NaN, RK._rk_div_by_unit_inv(1.0, exp, NaN)), NaN)
     @test RK._rk_div_by_unit_of(0.7, 1.0, exp, big"0.3", nothing) == RK._rk_div_by_unit_of(0.7, 1.0, exp, big"0.3")
 end
 
