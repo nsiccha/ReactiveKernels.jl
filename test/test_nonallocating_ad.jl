@@ -213,11 +213,27 @@ naad_keep(v) = (push!(NAAD_KEPT, v); 0.0)
         @test warm_value(buffered, x) == 0
         @test warm_bytes(actual, grad, x) == 0
     end
-    # With `w` bound data, as a sampler binds it, the gradient's program loads
-    # the bound array directly; the program it copies to do so holds the
-    # module `^` is read from.
-    let x = 2.0 .+ sin.(1:6), w = [0.2, 0.3, 0.5]
-        plain = prepare(weights; want = :score, bound = (; w))
+    # Over structured bound data, as a sampler binds it, the gradient's
+    # program is rewritten to load the bound arrays directly, from a copy of
+    # the program; the copy holds the module `^` is read from (`x^1.5`), which
+    # `deepcopy` refuses. (`x .* data.v` keeps `data` structured; its own
+    # broadcast allocates, so warm bytes are checked above, not here.)
+    bound_weights = @kernel naad_block_weights_bound(x::Vector{Float64}, data,
+            n::Int) = begin
+        w = data.w
+        spectrum = begin
+            out = zeros(n)
+            rho = w[1] + w[2]
+            for j in 1:n
+                scaled = sin(j * pi * rho / n) * x[j]
+                out[j] = n > 0 ? rho * scaled + abs(scaled)^1.5 : NaN
+            end
+            out
+        end
+        score = sum(abs2, spectrum) + sum(x .* data.v)
+    end
+    let x = 2.0 .+ sin.(1:6), data = (; w = [0.2, 0.3, 0.5], v = collect(1.0:6.0))
+        plain = prepare(bound_weights; want = :score, bound = (; data))
         buffered = prepare_nonallocating(plain, x, 6)
         @test count(op -> op isa ReactiveKernels._FillForUpdate, buffered.callables) == 1
         expected = prepare_ad(plain, NA_AD_BACKEND, x, 6; active = :x)
@@ -229,9 +245,6 @@ naad_keep(v) = (push!(NAAD_KEPT, v); 0.0)
             @test value == oracle
             @test grad ≈ reference
         end
-        warm_bound(prep, g, x) = (ad_value_and_gradient!(prep, g, x, 6);
-                                  @allocated ad_value_and_gradient!(prep, g, x, 6))
-        @test warm_bound(actual, grad, x) == 0
     end
     # Only an integer is a dimension, as for `zeros` itself: a size that is not
     # one fails rather than being converted.
