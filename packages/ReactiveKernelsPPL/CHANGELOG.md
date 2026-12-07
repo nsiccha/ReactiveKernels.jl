@@ -16,6 +16,18 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.1.364
+
+A simplex whose length is data, `w ~ Dirichlet(ones(K))` or `w ~
+Dirichlet(alpha)` with `alpha` bound, is one program for every length,
+1 included: a binding of length 1 runs the simplex transform of its zero
+coordinates, which gives `[1.0]` with log-Jacobian 0, instead of the constant
+`[1.0]`. Before, that binding's program had no transform, so the C++ source
+`cpp_source` emitted from it differed from every longer binding's and could
+not serve the program's other data sets. `cpp_source`, `jax_source` and
+`kernel_expr` now agree across lengths. A simplex of literal length 1,
+`Dirichlet([2.0])`, is still the constant. Values and gradients are unchanged.
+
 ## 0.1.363
 
 The rows of an array gathered per observation times a vector,

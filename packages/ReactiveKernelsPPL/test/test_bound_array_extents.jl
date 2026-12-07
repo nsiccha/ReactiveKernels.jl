@@ -489,8 +489,11 @@ end
         # The simplex has its concentration's length. The program reads that
         # length both to pack the coordinates and to check the concentration,
         # so 3 and 4 levels are one program (snag `rkppl-dirichlet-09d87c95`).
+        # So are 2 levels: a simplex of length 1 is its transform of zero
+        # coordinates, not the constant `[1.0]` (snag `rkppl-cpp-simple-93bbe419`).
         data = [(alpha = [1.0, 2.0], k = [1, 3, 2], y = [0.1, -0.2, 0.4]),
-            (alpha = [1.0, 2.0, 1.5], k = [1, 4, 2], y = [0.1, -0.2, 0.4])]
+            (alpha = [1.0, 2.0, 1.5], k = [1, 4, 2], y = [0.1, -0.2, 0.4]),
+            (alpha = [1.5], k = [1, 2, 2], y = [0.1, -0.2, 0.4])]
         steps(beta, s, k) = beta .* cumsum(vcat(0.0, s))[k]
         programs = _extent_check(quote
                 b ~ Normal(0, 1)

@@ -115,6 +115,14 @@ end
     gbuilt = build_kernel(gathers)
     alpha, sx = [1.0, 2.0, 3.0, 0.5], [0.5, 1.0, 2.0, -1.0]
     simplex = CPP_SIMPLEX(; alpha, x = sx) | (; y)
+    # A simplex of data length 1 is the same program: its transform reads
+    # `length(alpha) - 1` coordinates, here none, and gives `[1.0]` (snag
+    # `rkppl-cpp-simple-93bbe419`; it was the constant `[1.0]` before).
+    single = CPP_SIMPLEX(; alpha = [2.0], x = [0.7]) | (; y)
+    @test cpp_source(build_kernel(single), single; name = :simplex_lp) ==
+        cpp_source(build_kernel(simplex), simplex; name = :simplex_lp)
+    @test prepare_query(build_kernel(single), single, :sampler)(Float64[]) ≈
+        sum(@. -(y - 0.7)^2 / 2 - log(2π) / 2) rtol = 1e-13
     # Two positions the binding computes, `1:(on != 0 ? K : 0)` and `1:n`: the
     # data entry returns them as integer vectors in a record, and the other
     # entries take them as integer vectors.
@@ -210,6 +218,11 @@ end
                     @test call(u, alpha) == 0
                     @test value[] ≈ native(u) rtol = 1e-13
                 end
+                # The same entry for a simplex of length 1: no coordinates.
+                @test ccall(simplex_lp, Cint, (Ptr{Cdouble}, Int64, Ptr{Cdouble}, Int64,
+                    Ptr{Cdouble}, Int64, Ptr{Cdouble}, Int64, Ref{Cdouble}),
+                    Float64[], 0, [2.0], 1, [0.7], 1, y, length(y), value) == 0
+                @test value[] ≈ prepare_query(build_kernel(single), single, :sampler)(Float64[]) rtol = 1e-13
                 # An entry that underflows to 0 gives `0 * log(0)`, NaN, as natively.
                 @test call([-800.0, 2.0, 0.1], alpha) == 0
                 @test isnan(value[]) && isnan(native([-800.0, 2.0, 0.1]))
