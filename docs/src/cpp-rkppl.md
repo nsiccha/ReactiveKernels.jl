@@ -82,6 +82,14 @@ later): its transform is RKPPL's stick-breaking `simplex_constrain`, not
 Stan's, and its density calls `loggamma`, whose rules need the Boost headers
 ([C++ source](cpp.md)).
 
+An ordered vector, `c ~ Ordered(Normal(0, 2), n)` (ReactiveKernelsPPL 0.1.371
+and later), is Stan's ordered transform too: `c[1] = u[1]` and
+`c[i] = c[i - 1] + exp(u[i])`, with the log Jacobian `sum(u[2:end])`. Its
+length `n` is data the entry reads when it runs, so one source serves every
+`n`, 0 and 1 included: cutpoints of an ordinal response,
+`Ordered(Normal(0, 1), length(levels(y)) - 1)`, have one source for any number
+of levels.
+
 ## The data entry
 
 What binding computes from the data alone, the model's data-only definitions

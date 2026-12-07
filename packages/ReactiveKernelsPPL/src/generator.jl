@@ -6327,7 +6327,12 @@ function _vector_parameter_prior_stmts!(stmts::Vector{Expr}, terms::Vector{Any},
         "(bind_data infers it)"))
     node = Symbol(:_ppl_prior_, p.name)
     if haskey(_VECTOR_ELEMENT_FAMILIES, p.family)
-        if m == 0
+        # An ordered vector whose length is data keeps its element prior at
+        # every length, 0 included, as it keeps its transform (`layout.jl`):
+        # one program serves every binding.
+        data_length = _is_ordered_parameter(p.family) &&
+            !(_vector_length_read(_read_tests(plan), p) isa Int)
+        if m == 0 && !data_length
             push!(stmts, :($node::Float64 = 0.0))
             push!(terms, node)
             return nothing

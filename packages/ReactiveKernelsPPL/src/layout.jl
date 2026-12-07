@@ -2644,10 +2644,11 @@ _vector_ordered_tail_first(e::LayoutEntry) = Symbol(:_ppl_first_ordered_tail_, e
 # Size specializations
 # (empty packs emit nothing — their consumers never read them; a one-element
 # ordered vector is its coordinate; a 1-simplex is the constant `[1.0]`)
-# are finite shape cases, never per-level expansion. The last two apply only
-# at a literal length: a vector read at its binding's positions keeps its
-# transform at every length, so one program serves every binding (a simplex of
-# data length 1 is the transform of zero coordinates, `[1.0]`).
+# are finite shape cases, never per-level expansion. For an ordered vector or
+# a simplex they apply only at a literal length: a vector read at its binding's
+# positions keeps its transform at every length, so one program serves every
+# binding (an ordered vector of data length 0 is a loop over no coordinates; a
+# simplex of data length 1 is the transform of zero coordinates, `[1.0]`).
 #
 # `:exp` entries are the joint-factor scales, whose size is the joint
 # outcome count — program structure, not data — and whose readers are the
@@ -2671,7 +2672,7 @@ function _vector_transform_statements(e::LayoutEntry)
             unconstrained[$range])]
     end
     if e.transform === :ordered
-        e.size == 0 && return Expr[]
+        e.size == 0 && e.positions === nothing && return Expr[]
         e.size == 1 && e.positions === nothing &&
             return Expr[:($(e.name)::AbstractVector{Float64} = view(unconstrained, $range))]
         f = GlobalRef(@__MODULE__, :_ordered_constrain_kernel)
@@ -2815,8 +2816,9 @@ function jacobian_term(e::LayoutEntry)
         if e.transform === :ordered
             # Σ u[2:end] over one packed slice (the host `ordered_logjac`),
             # read by its own transform statement. A vector read at its
-            # binding's positions has one program for every length.
-            e.size < (e.positions === nothing ? 2 : 1) && return nothing
+            # binding's positions has one program for every length, 0
+            # included, where the tail is empty and its sum is 0.
+            e.positions === nothing && e.size < 2 && return nothing
             return :(sum($(_vector_ordered_tail(e))))
         end
         # So has a simplex: its transform, and so its log-Jacobian (zero for
