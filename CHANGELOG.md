@@ -81,10 +81,12 @@ however many, rebind the compiled residual and reuse its non-allocating and
 differentiated programs. A binding whose rows take other arms prepares its
 own program, as before; `branch_arms = :all` keeps one program whatever arms
 the rows take. EpiNow2's bounded parameter vectors, whose transform splits on
-finite and infinite bounds, rebound a sampler for a new day's data in
-0.28–0.37 s instead of 2.4–3.0 s, and prepared one again on the same data in
-0.21–0.24 s instead of 1.8–2.3 s (one CPU on one host at like load), with
-bitwise equal values and gradients (snag `rkppl-prepare-sa-d2494734`).
+finite and infinite bounds, keep one compiled sampler across days. On one host
+at like load (one CPU), the first `prepare_sampler` on a new day's plan took
+0.77–1.11 s, 0.05–0.09 s of it compiling, instead of at least 2.4–3.0 s, and
+preparing one again on the same plan took 0.21–0.24 s instead of 1.8–2.3 s,
+with bitwise equal values and gradients (snag `rkppl-prepare-sa-d2494734`).
+The rest of a new day's first preparation is per-binding work, not compiling.
 
 ## 0.1.560
 
