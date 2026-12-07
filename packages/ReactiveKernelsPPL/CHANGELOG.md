@@ -16,6 +16,18 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.1.362
+
+A `SamplerQuery`'s `q(u)` and `sampler_value_and_gradient!(q, g, u)` call the
+prepared kernel and gradient directly when the caller runs in the latest
+world. The density call no longer boxes its value (16 bytes per call), and
+neither call crosses `Base.invokelatest`. A
+caller in an older world, such as one function that defines code, then
+builds, prepares and calls, still goes through `Base.invokelatest`, which it
+needs to see that code, including redefinitions after preparation. Values,
+gradients and the `-Inf` / `NaN` answer at a
+`ReactiveKernels.NumericalFailure` are unchanged.
+
 ## 0.1.361
 
 A Normal regression whose location adds a declared scalar to a design

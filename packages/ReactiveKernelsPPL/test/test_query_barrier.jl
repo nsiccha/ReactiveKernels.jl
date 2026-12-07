@@ -12,6 +12,9 @@ using Test
 # `Float64` (16 bytes) and keeps the call differentiable. Before, the inline
 # kernel or operator was copied to the heap on every call (1.1-2.5 KB per
 # sampler gradient of these models) and the `(value, gradient)` result boxed.
+# A `SamplerQuery` crosses the barrier only for a caller older than the query
+# and otherwise calls its kernel directly (`test_sampler_direct_calls.jl`),
+# so the bounds below hold for both of its paths.
 
 const _BARRIER_BACKEND = AutoEnzyme(; mode = Enzyme.Reverse)
 
