@@ -71,4 +71,26 @@ end
         end
     end
 end
+
+# A whole vector observed through a caller-owned law and conditioned with `|`
+# is an alias of its input port, so a query binds it by the declaration's
+# name, as the docs example `changepoint.jl` does (`bound = (; y)`). Only a
+# conditioned scalar's read refuses an absence marker
+# (`_conditioned_scalar_value`); an array input's signature admits none.
+@testset "a conditioned array declaration binds by its name" begin
+    src = quote
+        a ~ Normal(0, 1)
+        y ~ LogDensity(storage_logdensity, a)
+        s = sum(y) + a
+    end
+    y = [0.2, -0.1, 0.4]
+    fit = bind_data(lower_rkppl(src, (:y,); conditioned=(:y,), mod=@__MODULE__), (; y))
+    built, u = build_kernel(fit), [0.3]
+    @test Base.invokelatest(prepare_query(built, fit, (:s,)), u) ≈ sum(y) + only(u)
+    for yy in (y, [1.0, 2.0, -0.5])
+        query = ReactiveKernels.prepare(built.spec; have = built.spec.have_names,
+            want = (:s,), bound = (; y = yy))
+        @test Base.invokelatest(query, u) ≈ sum(yy) + only(u)
+    end
+end
 end

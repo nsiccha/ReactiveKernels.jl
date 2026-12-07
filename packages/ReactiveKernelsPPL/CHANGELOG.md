@@ -16,6 +16,26 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.1.371
+
+A declaration observing a whole array through a caller-owned law and
+conditioned with `|` (`y ~ LogDensity(f, early, late)`, `model() | (; y)`) is
+again an alias of its input port, so a query of the built program binds it by
+the declaration's name:
+
+```julia
+switch = ReactiveKernels.prepare(built.spec; have = built.spec.have_names,
+    want = (:switch,), bound = (; y))
+```
+
+Since 0.1.291 such a binding threw `bound port y is not in the plan's HAVE
+boundary`, which broke the changepoint example the discrete-latents tests run
+(`test/discrete_latent_examples/changepoint.jl`): the absence check
+that reading a conditioned scalar makes (`AbsentObservationError`) was applied
+to array-valued declarations too, whose inputs never hold an absence marker,
+and it made the declaration a computed value instead of the input. Conditioned
+scalars keep the check.
+
 ## 0.1.370
 
 A `@plate` cell's local computed from data alone, and read only by the cell's
