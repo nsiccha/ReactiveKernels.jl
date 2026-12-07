@@ -16,6 +16,16 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.559
+
+`prepare_nonallocating` reuses storage for numeric vector literals and for
+intermediate authored plates inside plate cells and eligible embedded
+prepared kernels. Cells with matching axes reuse one buffer; changing axes
+replaces it, and a result retaining an intermediate takes that buffer out of
+the reusable slot. Preparations and their prepared gradients own separate
+storage. Embedded kernels with custom source transformations preserve their
+prepared bodies. Cell counts and shapes remain runtime data.
+
 ## 0.1.558
 
 Bound least-squares statistics stay usable for a grouped design in which some
