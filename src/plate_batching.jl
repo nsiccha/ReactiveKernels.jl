@@ -243,6 +243,9 @@ function _plate_batch_step(q::Recipe, index::Int, output::ValueId, ins, kinds)
         return nothing
     end
     mod isa Module || return nothing
+    expanded = _batch_expand_dot(source, mod)
+    expanded === nothing && return nothing
+    source = expanded
     context = _BatchContext(mod, Dict{Symbol,Tuple{Symbol,Any}}(
         params[j] => kinds[ins[j]] for j in eachindex(params)), 0)
     batched = _batch_expr(context, source)
@@ -262,7 +265,13 @@ function _plate_batch_step(q::Recipe, index::Int, output::ValueId, ins, kinds)
                     context.products)
 end
 
-# `GlobalRef` to a function's own binding, or `nothing`.
+function _batch_expand_dot(ex, mod::Module)
+    expanded = _lane_expand_dot(ex, mod)
+    expanded === nothing && return nothing
+    expanded isa Expr || return expanded
+    args = Any[_batch_expand_dot(a, mod) for a in expanded.args]
+    any(isnothing, args) ? nothing : Expr(expanded.head, args...)
+end
 function _batch_function_ref(f::Function)
     m, name = parentmodule(f), nameof(f)
     isdefined(m, name) && getglobal(m, name) === f ? GlobalRef(m, name) : nothing
@@ -287,6 +296,9 @@ function _batch_expr(c::_BatchContext, ex)
     end
     ex isa Number && return (:number, ex, typeof(ex))
     ex isa Expr || return nothing
+    if ex.head === Symbol("'") && length(ex.args) == 1
+        return _batch_call(c, GlobalRef(Base, :adjoint), Base.adjoint, ex.args)
+    end
     if ex.head === :. && length(ex.args) == 2 && Meta.isexpr(ex.args[2], :tuple)
         f = _batch_callee(c, ex.args[1])
         f === nothing && return nothing
@@ -399,14 +411,68 @@ function _batch_result(f, types)
     R isa Type && isconcretetype(R) ? R : nothing
 end
 
+# `vec(transpose(v) * A)` or `vec(v' * A)` of a real cell vector `v` and shared
+# matrix `A` equals `transpose(A) * v` per cell, i.e. `V * A` over the tile.
+function _batch_vec_row_product(c::_BatchContext, ex)
+    Meta.isexpr(ex, :call, 3) && _batch_callee(c, ex.args[1]) === Base.:* || return nothing
+    lhs, rhs = ex.args[2], ex.args[3]
+    vec_arg = if Meta.isexpr(lhs, Symbol("'"), 1)
+        lhs.args[1]
+    elseif Meta.isexpr(lhs, :call, 2) &&
+            _batch_callee(c, lhs.args[1]) in (Base.transpose, Base.adjoint)
+        lhs.args[2]
+    else
+        return nothing
+    end
+    v = _batch_expr(c, vec_arg)
+    m = _batch_expr(c, rhs)
+    v !== nothing && m !== nothing && first(v) === :vector && first(m) === :invmat ||
+        return nothing
+    Ev = _batch_eltype(:vector, v[3])
+    Ev !== nothing && Ev <: Real || return nothing
+    E = _batch_promote(Base.:*, m, v)
+    c.products += 1
+    (:vector, Expr(:call, GlobalRef(Base, :*), v[2], m[2]), _batch_vector_type(E))
+end
+
+function _plate_batch_dot(a, b)
+    axes(a, 2) == axes(b, 2) || throw(DimensionMismatch(
+        "dot operands have different lengths: $(size(a, 2)) and $(size(b, 2))"))
+    vec(sum(a .* b; dims = 2))
+end
+function _plate_batch_dot_inv(V, u)
+    size(V, 2) == length(u) && !Base.has_offset_axes(u) || throw(DimensionMismatch(
+        "dot operands have different axes: $(axes(V, 2)) and $(axes(u, 1))"))
+    V * u
+end
+
 # An undotted call over the tile.
 function _batch_call(c::_BatchContext, callee, f, args)
     # `sum(f, v)` names its function, which is no value of the cell.
     f === Base.sum && return _batch_sum(c, args)
+    if f === Base.vec && length(args) == 1
+        row_prod = _batch_vec_row_product(c, only(args))
+        row_prod === nothing || return row_prod
+    end
     parts = _batch_parts(c, args)
     parts === nothing && return nothing
     if !any(part -> _batch_varies(first(part)), parts)
         return _batch_shared_call(f, Expr(:call, callee, (part[2] for part in parts)...), parts)
+    end
+    f === Base.vec && length(parts) == 1 && first(parts[1]) === :vector && return parts[1]
+    if f === LinearAlgebra.dot && length(parts) == 2
+        a, b = parts
+        ka, kb = first(a), first(b)
+        Ea, Eb = _batch_eltype(ka, a[3]), _batch_eltype(kb, b[3])
+        if Ea !== nothing && Eb !== nothing && Ea <: Real && Eb <: Real
+            E = _batch_result(LinearAlgebra.dot, Any[Vector{Ea}, Vector{Eb}])
+            ka === :vector && kb === :vector &&
+                return (:scalar, Expr(:call, GlobalRef(@__MODULE__, :_plate_batch_dot), a[2], b[2]), E)
+            ka === :vector && kb === :invvec &&
+                return (:scalar, Expr(:call, GlobalRef(@__MODULE__, :_plate_batch_dot_inv), a[2], b[2]), E)
+            ka === :invvec && kb === :vector &&
+                return (:scalar, Expr(:call, GlobalRef(@__MODULE__, :_plate_batch_dot_inv), b[2], a[2]), E)
+        end
     end
     f === Base.:* && return foldl((a, b) -> a === nothing ? nothing : _batch_times(c, a, b),
                                   parts[2:end]; init = parts[1])
@@ -521,23 +587,41 @@ function _batch_ref(c::_BatchContext, array, indices)
     a = _batch_expr(c, array)
     a === nothing && return nothing
     integer(part) = part !== nothing && last(part) isa Type && last(part) <: Integer
-    colon(ex) = ex === :(:)
+    colon(ex) = ex === :(:) || _cell_colon(ex, c.mod)
     if _symbol_in(first(a), (:invmat, :invvec))
         length(indices) in (1, 2) || return nothing
-        i = indices[1] isa Symbol && _symbol_haskey(c.env, indices[1]) ? _batch_expr(c, indices[1]) : nothing
-        i !== nothing && first(i) === :scalar && integer(i) || return nothing
         E = a[3] isa Type ? eltype(a[3]) : nothing
         if length(indices) == 1
             first(a) === :invvec || return nothing
+            colon(indices[1]) && return nothing
+            i = _batch_expr(c, indices[1])
+            i !== nothing && first(i) === :scalar && integer(i) || return nothing
             return (:scalar, Expr(:ref, a[2], i[2]), E)
         end
         first(a) === :invmat || return nothing
-        colon(indices[2]) && return (:vector, Expr(:ref, a[2], i[2], :(:)), _batch_vector_type(E))
-        j = _batch_expr(c, indices[2])
-        j !== nothing && first(j) === :number && integer(j) || return nothing
-        return (:scalar, Expr(:ref, a[2], i[2], j[2]), E)
+        c1, c2 = colon(indices[1]), colon(indices[2])
+        if !c1 && c2
+            i = _batch_expr(c, indices[1])
+            i !== nothing && first(i) === :scalar && integer(i) || return nothing
+            return (:vector, Expr(:ref, a[2], i[2], :(:)), _batch_vector_type(E))
+        elseif c1 && !c2
+            j = _batch_expr(c, indices[2])
+            j !== nothing && first(j) === :scalar && integer(j) || return nothing
+            return (:vector, Expr(:call, GlobalRef(Base, :permutedims),
+                                  Expr(:ref, a[2], :(:), j[2])), _batch_vector_type(E))
+        elseif !c1 && !c2
+            i = _batch_expr(c, indices[1])
+            j = _batch_expr(c, indices[2])
+            integer(i) && integer(j) || return nothing
+            if (first(i) === :scalar && first(j) === :number) ||
+               (first(i) === :number && first(j) === :scalar)
+                return (:scalar, Expr(:ref, a[2], i[2], j[2]), E)
+            end
+        end
+        return nothing
     end
     if first(a) === :vector && length(indices) == 1
+        colon(only(indices)) && return a
         k = _batch_expr(c, only(indices))
         k !== nothing && first(k) === :number && integer(k) || return nothing
         return (:scalar, Expr(:ref, a[2], :(:), k[2]), _batch_eltype(:vector, a[3]))
@@ -572,7 +656,7 @@ end
 function _plate_batch_rows(x::AbstractVector, rows::AbstractUnitRange{Int})
     v = x[first(rows)]
     n = length(v)
-    out = similar(v, eltype(v), (length(rows), n))
+    out = Matrix{eltype(v)}(undef, length(rows), n)
     t = 0
     for k in rows
         t += 1

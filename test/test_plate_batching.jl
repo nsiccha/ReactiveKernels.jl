@@ -8,7 +8,7 @@ import Enzyme
 # another order. Every shape the batched form does not cover keeps the cell loop,
 # and the tests below pin both directions.
 module PlateBatchingKernels
-using ReactiveKernels, LinearAlgebra
+using ReactiveKernels, LinearAlgebra, StaticArrays
 
 # A random-Fourier-feature field per cell and a Gaussian density of it: the
 # reported shape, with the cell's arithmetic written as RK statements.
@@ -117,6 +117,31 @@ end
         sum(M * u)
     end
     return out
+end
+
+@kernel field_siblings(θ::Vector{Float64}, frequency::Matrix{Float64},
+                       coordinates::Vector{SVector{2,Float64}},
+                       y_cols::Matrix{Float64}, order::Vector{Int}, idx::Vector{Int}, C::Int) = begin
+    D = size(frequency, 1)
+    F = size(frequency, 2)
+    nz = 2 * F * C
+    lengths = exp.(θ[(nz + 1):(nz + D)])
+    amplitude = exp(θ[nz + D + 1])
+    correlation = reshape(θ[(nz + D + 2):(nz + D + 1 + C * C)], C, C)
+    Z = reshape(θ[1:nz], C, 2 * F)
+    Zc = Z[:, 1:2:(2 * F)]
+    Zs = Z[:, 2:2:(2 * F)]
+    scale = amplitude / sqrt(F)
+    Fscaled = frequency ./ lengths
+    dens = plate(idx, coordinates) do i, c
+        phase = vec(transpose(c) * Fscaled)
+        raw = Zc * (@. cos(phase)) .+ Zs * (@. sin(phase))
+        value = (correlation * raw) .* scale
+        diff = @. value - y_cols[:, order[i]]
+        -0.5 * dot(diff, diff)
+    end
+    total = sum(dens)
+    return total
 end
 end
 
@@ -257,4 +282,24 @@ end
     @test !_batched(matrices)
     @test matrices(u, x) == [sum(reshape(v, 2, 2) * u) for v in x]
     @test !_batched(prepare(B.field))
+end
+
+@testset "SVector coordinates, vec(transpose(c) * A), column slices, indirect indices, @., and dot batch" begin
+    args = _field_arguments(; rows = 80)
+    θ, frequency, coords_vec, y, idx, C = args
+    coords_svec = [B.StaticArrays.SVector{2,Float64}(c[1], c[2]) for c in coords_vec]
+    order = reverse(collect(1:80))
+    y_cols = permutedims(y[order, :])
+    sib_args = (θ, frequency, coords_svec, y_cols, order, idx, C)
+    prepared = prepare(B.field_siblings; exemplars = sib_args)
+    baseline = _baseline(() -> prepare(B.field_siblings; exemplars = sib_args))
+    @test _batched(prepared)
+    @test !_batched(baseline)
+    @test prepared(sib_args...) ≈ baseline(sib_args...) rtol = 1e-12
+    ad = prepare_ad(prepared, BACKEND, sib_args...; active = :θ)
+    ad_baseline = prepare_ad(baseline, BACKEND, sib_args...; active = :θ)
+    val, grad = ad_value_and_gradient(ad, sib_args...)
+    val_b, grad_b = ad_value_and_gradient(ad_baseline, sib_args...)
+    @test val ≈ val_b rtol = 1e-12
+    @test _close(grad, grad_b; rtol = 1e-10)
 end
