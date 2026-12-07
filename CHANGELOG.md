@@ -16,6 +16,30 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.566
+
+- `prepare_nonallocating`, and so `prepare_sampler`'s default non-allocating
+  sampler, reuses the array a `@kernel` statement makes with `zeros` or
+  `ones` and fills by indexed stores, as it already did for a `@traceable`
+  helper (0.1.356): a statement whose value is a `begin … end` block such as
+  `reports = begin out = zeros(n); for day in 1:n; …; out[day] = total;
+  end; out end`. The array and its Enzyme Reverse shadow no longer allocate on
+  every call. In both places the size may now be a scalar expression
+  (`zeros(length(x) + 1)`, `zeros(n > 0 ? n : 0)`), scalar statements may
+  come before the array is made (`centre = 0.0; for t in 1:n; centre +=
+  x[t]; end; centre /= n`), and the stores may use `/=`, a `const` number
+  (`pi`, `NaN`), and any other function called on scalars only
+  (`SpecialFunctions.besselix(j, a)`). A call that is passed an array, or a
+  value whose type the update cannot infer, keeps the allocating call: an
+  array a call can keep must not be a buffer the next call overwrites. A size
+  that is not an integer fails as `zeros` does. A block outside this form (an
+  array made inside a loop, a store into an array other than the result)
+  keeps the allocating call.
+- A non-allocating gradient over bound data no longer fails with `deepcopy of
+  Modules not supported` when its program reads `^` for a power that is not a
+  literal integer (`x^1.5`): the program it copies to load bound arrays
+  directly is copied as other code is, sharing the modules it holds.
+
 ## 0.1.565
 
 Code that `cpp_source(...; runtime = :portable)` emits allocates each
