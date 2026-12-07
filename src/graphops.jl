@@ -210,12 +210,21 @@ end
 # Explicit preparations continue to key on the effective preference.
 _unbound_plate_mode(graph_key) = _plate_reverse_enabled()
 _unbound_plate_mode(::Nothing) = get(task_local_storage(), _PLATE_REVERSE_SCOPE, nothing)
+# The type of every key `_unbound_key` builds, written once. The key asserts
+# it and the `isequal` directives below are built from it, so a field added
+# to the key without its type here fails every preparation instead of leaving
+# the directives a field short: the bound key's directive missed two fields
+# that way, and a process's first rebinding compiled the key comparison.
+# `G` is the graph key, `P` the pass keys, `O` the error policy and `M` the
+# plate mode.
+const _UnboundKey{G,P,O,M} = Tuple{G,Int,Vector{ValueId},Vector{ValueId},P,O,
+                                   Symbol,Symbol,Bool,Bool,Symbol,M}
 Base.@nospecializeinfer _unbound_key(g::Graph, graph_key, have_sig::Vector{ValueId},
                                      want_sig::Vector{ValueId}, @nospecialize(passes),
                                      on_error) =
     (graph_key, g.version, have_sig, want_sig, Tuple(_pass_key(p) for p in passes),
      on_error, _type_stability(), _type_stability_level(), _plan_mode(), _simplify(),
-     _branch_arms(), _unbound_plate_mode(graph_key))
+     _branch_arms(), _unbound_plate_mode(graph_key))::_UnboundKey
 
 # The unbound kernel of `g` for one boundary, prepared at the first lookup of
 # its key.
@@ -383,8 +392,10 @@ _bound_exemplar_key(@nospecialize(exemplars)) = throw(ArgumentError(
 # rebinding of 40 declared ports on a graph of 881 values, and 7.8 of 8.9 ms
 # with 160 ports and 1121 values (snag rk-prepare-rebin-ce03e635). `graph_key`
 # as for `_prepare_bound!`.
+# Its key's type, as `_UnboundKey` is the unbound key's.
+const _DeclarationKey{G} = Tuple{G,Int}
 function _bound_declarations!(cache::PreparationCache, g::Graph, graph_key)
-    key = (graph_key, g.version)
+    key = (graph_key, g.version)::_DeclarationKey
     @lock cache.lock begin
         declarations = get(cache.declarations, key, nothing)
         if declarations === nothing
@@ -394,6 +405,13 @@ function _bound_declarations!(cache::PreparationCache, g::Graph, graph_key)
         declarations
     end
 end
+
+# The type of every key `_prepare_bound!` builds, as `_UnboundKey` is the
+# unbound key's: `G` is the graph key, `P` the pass keys, `O` the error policy
+# and `E` the exemplars' signature (`_bound_exemplar_key`).
+const _BoundKey{G,P,O,E} = Tuple{Symbol,G,Int,Vector{ValueId},Vector{ValueId},
+                                 Vector{ValueId},P,O,Symbol,Symbol,Bool,Bool,Symbol,
+                                 Bool,Bool,E,Bool,Bool}
 
 # `graph_key` names the graph in a caller-owned cache (its `objectid`), and is
 # `nothing` in the graph's own cache. `exemplars`, one value per remaining
@@ -419,7 +437,7 @@ function _prepare_bound!(cache::PreparationCache, g::Graph, @nospecialize(have),
            _type_stability(), _type_stability_level(), _plan_mode(), _simplify(), _branch_arms(),
            _bound_statistics(), _plate_reverse_enabled(), _bound_exemplar_key(exemplars),
            exemplars !== nothing && _plate_batching_enabled(),
-           exemplars !== nothing && _readonly_slices_enabled())
+           exemplars !== nothing && _readonly_slices_enabled())::_BoundKey
     # The bound pre-pass reads the exemplars' types as the uncached
     # preparation's does (`_cell_group_numbers`); without exemplars it reads
     # none, not an enclosing preparation's.
@@ -509,29 +527,31 @@ for on_error in (Nothing, Symbol)
         error("no _prepare_bound_entry! method for a $on_error error policy")
 end
 # A cache hit compares its key with the stored one. Signatures are vectors, so
-# one key type serves every port count (here without passes). These tuple
-# types follow the settings in the keys above. The unbound key
-# with no graph identity is a positional `KernelSpec` call's: without it here,
-# a process's first repeated call compiled the comparison.
+# one key type serves every port count (here without passes). The key types
+# are the ones each key asserts (`_BoundKey`, `_UnboundKey`), so they follow
+# every setting a key gains. The unbound key with no graph identity is a
+# positional `KernelSpec` call's: without it here, a process's first repeated
+# call compiled the comparison.
+function _precompile_key_isequal(K::Type, what)
+    # An abstract field would leave the comparison of the concrete key the
+    # cache holds uncompiled.
+    isconcretetype(K) || error("the $what key type $K is not concrete")
+    precompile(isequal, (K, K)) || error("no isequal method for $what key $K")
+end
 for on_error in (Nothing, Symbol)
-    S = Vector{ValueId}
     for graph_key in (Nothing, UInt64), exemplars in (Nothing, DataType)
-        K = Tuple{Symbol,graph_key,Int,S,S,S,Tuple{},on_error,Symbol,Symbol,Bool,Bool,Symbol,Bool,Bool,
-                  exemplars}
-        precompile(isequal, (K, K)) || error("no isequal method for bound key $K")
+        _precompile_key_isequal(_BoundKey{graph_key,Tuple{},on_error,exemplars}, "bound")
     end
     for (graph_key, mode) in ((Nothing, Nothing), (Nothing, Bool), (UInt64, Bool))
-        K = Tuple{graph_key,Int,S,S,Tuple{},on_error,Symbol,Symbol,Bool,Bool,Symbol,mode}
-        precompile(isequal, (K, K)) || error("no isequal method for cache key $K")
+        _precompile_key_isequal(_UnboundKey{graph_key,Tuple{},on_error,mode}, "cache")
     end
 end
 # The declaration index of a graph version is looked up under its own key, and
 # the check against it is one body for every tuple of bound values.
 for graph_key in (Nothing, UInt64)
-    K = Tuple{graph_key,Int}
     precompile(_bound_declarations!, (PreparationCache, Graph, graph_key)) ||
         error("no _bound_declarations! method for a $graph_key graph key")
-    precompile(isequal, (K, K)) || error("no isequal method for declaration key $K")
+    _precompile_key_isequal(_DeclarationKey{graph_key}, "declaration")
 end
 precompile(_check_authored_bound, (Graph, Vector{Value}, Tuple, _AuthoredDeclarationIndex)) ||
     error("no _check_authored_bound method for an indexed binding")
