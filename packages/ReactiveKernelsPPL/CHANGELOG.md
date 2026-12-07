@@ -33,6 +33,13 @@ vector for none. An argument that varies by index (`m`, `dose[i] * sigma`)
 keeps one value per index, and so does a shared array. Densities, their
 derivatives and the other queries are unchanged.
 
+Because the shared number no longer comes through a column over the
+response's indices, a binding that leaves the cell's response absent now
+answers `:observations`, as its refusal of the other presets advises: a
+prediction design that omits `yraw`, for a `y` gathered from it, gives the
+per-index locations and the shared scale. Before, the column read the absent
+`y`, and the query refused.
+
 ## 0.1.365
 
 A caller-owned law (`LogDensity(f, …)`, a type with a `sampling_logdensity`
