@@ -909,6 +909,7 @@ function _cpp_expr(ctx, ex)
         index = _cpp_expr(child, ex.args[2])
         append!(ctx.lines, child.lines)
         _cpp_is_slice_index(index) && return _cpp_slice(ctx, array, Any[index])
+        _cpp_is_gather_index(index) && return _cpp_gather(ctx, array, index)
         code = "rk_cpp::at(" * array.code * ", " * _cpp_index(ctx, index) * ")"
         eltype(array.T) === Bool && (code = "static_cast<bool>($code)")
         return _CppValue(code, eltype(array.T))
@@ -1202,6 +1203,8 @@ function _cpp_call(ctx, f, args)
         a = _cpp_value(ctx, only(args))
         T = Base.promote_op(f === sum ? Base.add_sum : Base.mul_prod, eltype(a.T), eltype(a.T))
         return _CppValue("rk_cpp::" * string(nameof(f)) * "<$(_cpp_type(T))>(" * a.code * ")", T)
+    elseif (f === all || f === any) && length(args) == 1
+        return _cpp_all_any(ctx, f, only(args))
     elseif f === getindex
         a = _cpp_value(ctx, args[1])
         index = args[2]
@@ -1214,6 +1217,7 @@ function _cpp_call(ctx, f, args)
         end
         a.T <: AbstractMatrix && return _cpp_matrix_at(ctx, a, args[2:end])
         length(args) == 2 && _cpp_is_slice_index(index) && return _cpp_slice(ctx, a, Any[index])
+        length(args) == 2 && _cpp_is_gather_index(index) && return _cpp_gather(ctx, a, index)
         code = "rk_cpp::at(" * a.code * ", " * _cpp_index(ctx, index) * ")"
         eltype(a.T) === Bool && (code = "static_cast<bool>($code)")
         return _CppValue(code, eltype(a.T))

@@ -107,6 +107,86 @@ function _cpp_slice(ctx, array, indices)
     _CppValue(_cpp_wrap(ctx, child.lines, R), R, true)
 end
 
+# A gather index: a vector of integer positions. A range is a slice
+# (`_cpp_slice`) and a Boolean vector a mask, so neither is one.
+_cpp_is_gather_index(index) = index isa _CppValue && index.T <: AbstractVector &&
+    !(index.T <: AbstractRange) && eltype(index.T) <: Integer && eltype(index.T) !== Bool
+
+# `v[I]` of a vector at a vector of integer positions, as Julia's `getindex`
+# gives it: a fresh vector of `length(I)` holding `v[I[k]]` in order, the
+# positions repeated or in any order. A position outside `v` is the bounds
+# error (status 3; `out_of_range` in the exception runtime) where Julia's
+# `checkbounds` throws a `BoundsError`; no output is published on an error, so
+# reading up to the first such position has the same outcome as checking every
+# position first. The copy is one runtime loop. `owned = false` is a read-only
+# gather (`_readonly_gather`, `view(v, I)`), a view natively: the copy is then
+# borrowed, so a write through it is refused, as one through `view(v, a:b)` is.
+function _cpp_gather(ctx, array, indices; owned = true)
+    array, indices = _cpp_value(ctx, array), _cpp_value(ctx, indices)
+    array.T <: AbstractVector && !(array.T <: AbstractRange) || _cpp_error(ctx,
+        "a gather of a ", array.T, " is not translated yet; `v[I]` of a numerical vector is")
+    E = eltype(array.T)
+    E in _CPP_SCALAR_TYPES || _cpp_error(ctx, "a gather of a ", array.T, " is not translated yet; ",
+        "gathers of numerical vectors are")
+    type = _cpp_array_element(ctx, E)
+    parent, positions = _cpp_name!(ctx, :gather_parent), _cpp_name!(ctx, :gather_positions)
+    _cpp_line!(ctx, "auto&& $parent = $(array.code);")
+    _cpp_line!(ctx, "auto&& $positions = $(indices.code);")
+    child = _cpp_subcontext(ctx)
+    n, k, out = _cpp_name!(ctx, :gather_length), _cpp_name!(ctx, :gather_position), _cpp_name!(ctx, :gather)
+    _cpp_line!(child, "const int64_t $n = rk_cpp::length($positions);")
+    _cpp_line!(child, "auto $out = rk_cpp::filled<$type>($n, $type{});")
+    _cpp_line!(child, "for (int64_t $k = 1; $k <= $n; ++$k) {")
+    read = "rk_cpp::at($parent, static_cast<int64_t>(rk_cpp::at($positions, $k)))"
+    E === Bool && (read = "static_cast<bool>($read)")
+    _cpp_store!(child, out, k, read)
+    _cpp_line!(child, "}")
+    _cpp_line!(child, "return $out;")
+    R = Vector{E}
+    _CppValue(_cpp_wrap(ctx, child.lines, R; owned), R, owned)
+end
+
+# A unit range as a dense vector of its elements, as `collect` gives it. The
+# record ABI publishes a vector from its storage, and a range has none: a
+# range-valued output is published as the vector a binding holds for it (an
+# index `1:n` RKPPL computes from the data).
+function _cpp_range_vector(ctx, value)
+    E = eltype(value.T)
+    type = _cpp_array_element(ctx, E)
+    child = _cpp_subcontext(ctx)
+    r, n, k, out = _cpp_name!(ctx, :range), _cpp_name!(ctx, :range_length),
+        _cpp_name!(ctx, :range_position), _cpp_name!(ctx, :range_values)
+    _cpp_line!(child, "const rk_cpp::range $r = $(value.code);")
+    _cpp_line!(child, "const int64_t $n = rk_cpp::length($r);")
+    _cpp_line!(child, "auto $out = rk_cpp::filled<$type>($n, $type{});")
+    _cpp_line!(child, "for (int64_t $k = 1; $k <= $n; ++$k) {")
+    _cpp_store!(child, out, k, "static_cast<$type>(rk_cpp::at($r, $k))")
+    _cpp_line!(child, "}")
+    _cpp_line!(child, "return $out;")
+    _CppValue(_cpp_wrap(ctx, child.lines, Vector{E}), Vector{E}, true)
+end
+
+# `all(v)` and `any(v)` of a Boolean vector, as Julia's: `true` and `false`
+# for an empty vector, and no entry read after the first that decides the
+# value (ReactiveKernelsPPL's Dirichlet prior checks its concentration so).
+function _cpp_all_any(ctx, f, x)
+    v = _cpp_value(ctx, x)
+    v.T <: AbstractVector{Bool} || _cpp_error(ctx, "`", f, "` of a ", v.T,
+        " is not translated yet; of a Boolean vector it is")
+    values = _cpp_name!(ctx, :truth_values)
+    _cpp_line!(ctx, "auto&& $values = $(v.code);")
+    child = _cpp_subcontext(ctx)
+    n, k, out = _cpp_name!(ctx, :truth_length), _cpp_name!(ctx, :truth_position), _cpp_name!(ctx, :truth)
+    entry = "static_cast<bool>(rk_cpp::at($values, $k))"
+    _cpp_line!(child, "const int64_t $n = rk_cpp::length($values);")
+    _cpp_line!(child, "bool $out = $(f === all);")
+    _cpp_line!(child, "for (int64_t $k = 1; $k <= $n && $out == $(f === all); ++$k) {")
+    _cpp_line!(child, "  $out = $entry;")
+    _cpp_line!(child, "}")
+    _cpp_line!(child, "return $out;")
+    _CppValue(_cpp_wrap(ctx, child.lines, Bool), Bool)
+end
+
 # `zero(a)` of a numerical array: a fresh array of `a`'s shape and element
 # type, filled with zeros, as Julia's `zero` gives it (a range's is a vector).
 function _cpp_zero_array(ctx, value)
@@ -135,8 +215,11 @@ function _cpp_view(ctx, args)
     array.T <: AbstractVector && !(array.T <: AbstractRange) || _cpp_error(ctx,
         "a view of a ", array.T, " is not translated yet; `view(v, a:b)` of a vector is")
     range = _cpp_value(ctx, args[2])
+    # `view(v, I)` at integer positions reads `v[I]` without writing it.
+    _cpp_is_gather_index(range) && return _cpp_gather(ctx, array, range; owned = false)
     range.T <: AbstractUnitRange{<:Integer} || _cpp_error(ctx,
-        "a view by a ", range.T, " index is not translated yet; a unit range `a:b` is")
+        "a view by a ", range.T, " index is not translated yet; a unit range `a:b` ",
+        "or a vector of integer positions is")
     E = eltype(array.T)
     parent, r, n = _cpp_name!(ctx, :view_parent), _cpp_name!(ctx, :view_range), _cpp_name!(ctx, :view_length)
     _cpp_line!(ctx, "auto&& $parent = $(array.code);")

@@ -39,6 +39,146 @@ function ReactiveKernels._cpp_external_call(ctx, ::typeof(require_nonempty), arg
     ReactiveKernels._CppValue("", Nothing)
 end
 
+# `x[idx]` at a vector of integer positions (snag `rkppl-cpp-source-b9316b01`):
+# RKPPL reads a parameter's entries picked by data, `b[rows]`, through
+# `_readonly_gather`, a view natively.
+@kernel gather_sum(x::Vector{Float64}, idx::Vector{Int64}) = begin
+    y = sum(x[idx])
+end
+
+@kernel gather_scaled(x::Vector{Float64}, idx::Vector{Int64}) = begin
+    z = 2.0 .* ReactiveKernels._readonly_gather(x, idx)
+end
+
+@kernel gather_view_sum(x::Vector{Float64}, idx::Vector{Int64}) = begin
+    y = sum(view(x, idx))
+end
+
+@kernel gather_copy_write(x::Vector{Float64}, idx::Vector{Int64}) = begin
+    y = begin
+        w = x[idx]
+        w[1] = 0.0
+        sum(w)
+    end
+end
+
+@kernel gather_view_write(x::Vector{Float64}, idx::Vector{Int64}) = begin
+    y = begin
+        w = view(x, idx)
+        w[1] = 0.0
+        sum(w)
+    end
+end
+
+# `all` and `any` of a Boolean vector, as RKPPL's Dirichlet prior checks its
+# concentration.
+@kernel all_positive(x::Vector{Float64}) = begin
+    y = all(x .> 0.0)
+end
+
+@kernel any_negative(x::Vector{Float64}) = begin
+    y = any(x .< 0.0)
+end
+
+# Several outputs use the record ABI; a range among them crosses as the vector
+# of its elements.
+@kernel range_and_total(n::Int64, x::Vector{Float64}) = begin
+    r = 1:n
+    t = sum(x)
+end
+
+struct RangeTotalInputs
+    n::Int64
+    x::Ptr{Cdouble}
+    x_length::Int64
+end
+struct RangeTotalOutputs
+    r::Ptr{Int64}
+    r_capacity::Int64
+    r_length::Int64
+    t::Cdouble
+end
+
+@testset "C++ gather of a vector at integer positions, all/any, and a range output" begin
+    # A write through a read-only gather would write `x` natively: refused.
+    @test_throws CppEmissionError cpp_source(gather_view_write; want=:y, runtime=:portable)
+    header = cpp_header(range_and_total; want=(:r, :t), name=:range_total, runtime=:portable)
+    @test occursin("int64_t* data;", header) && !occursin("range", replace(header, "range_total" => ""))
+    compiler = Sys.which("c++")
+    if compiler === nothing
+        @test_skip "a C++17 compiler is needed to call the emitted functions"
+    else
+        unit = join((cpp_source(gather_sum; want=:y, name=:gather_sum, runtime=:portable),
+                     cpp_source(gather_scaled; want=:z, name=:gather_scaled, runtime=:portable),
+                     cpp_source(gather_view_sum; want=:y, name=:gather_view_sum, runtime=:portable),
+                     cpp_source(gather_copy_write; want=:y, name=:gather_copy_write, runtime=:portable),
+                     cpp_source(range_and_total; want=(:r, :t), name=:range_total, runtime=:portable),
+                     cpp_source(all_positive; want=:y, name=:all_positive, runtime=:portable),
+                     cpp_source(any_negative; want=:y, name=:any_negative, runtime=:portable)), "\n")
+        mktempdir() do dir
+            file, library = joinpath(dir, "gather.cpp"), joinpath(dir, "gather." * Libdl.dlext)
+            write(file, unit)
+            run(`$compiler -std=c++17 -O1 -fPIC -shared -fno-exceptions $file -o $library`)
+            handle = Libdl.dlopen(library)
+            try
+                x = [0.5, -1.25, 2.0, 3.5, 4.0]
+                saved = copy(x)
+                total, scaled, viewed, written = (Libdl.dlsym(handle, s) for s in
+                    (:gather_sum, :gather_scaled, :gather_view_sum, :gather_copy_write))
+                call(f, idx, out) = ccall(f, Cint, (Ptr{Cdouble}, Int64, Ptr{Int64}, Int64, Ref{Cdouble}),
+                    x, length(x), idx, length(idx), out)
+                out = Ref(NaN)
+                # Repeated, unordered and no positions.
+                for idx in ([3, 1, 3, 5], [5], Int64[])
+                    # Writing into a fresh copy is allowed; its first entry
+                    # exists only for a nonempty gather.
+                    for (f, kernel) in ((total, gather_sum), (viewed, gather_view_sum),
+                                        (written, gather_copy_write))
+                        f === written && isempty(idx) && continue
+                        @test call(f, idx, out) == 0
+                        @test out[] == prepare(kernel; want=:y)(x, idx)
+                    end
+                    z, n = zeros(4), Ref{Int64}(-1)
+                    @test ccall(scaled, Cint, (Ptr{Cdouble}, Int64, Ptr{Int64}, Int64, Ptr{Cdouble},
+                        Int64, Ref{Int64}), x, length(x), idx, length(idx), z, length(z), n) == 0
+                    @test n[] == length(idx) && z[1:n[]] == 2.0 .* x[idx]
+                end
+                @test x == saved
+                # A position outside `x`: the bounds error, where Julia throws.
+                for idx in ([2, 6], [0], [1, -1])
+                    @test_throws BoundsError prepare(gather_sum; want=:y)(x, idx)
+                    for f in (total, viewed, written)
+                        out[] = 7.0
+                        @test call(f, idx, out) == 3
+                        @test out[] == 7.0
+                    end
+                end
+                for (f, kernel) in ((Libdl.dlsym(handle, :all_positive), all_positive),
+                                    (Libdl.dlsym(handle, :any_negative), any_negative))
+                    for v in ([0.5, 2.0], [0.5, -1.0, 2.0], [-1.0, -2.0], Float64[])
+                        truth = Ref(false)
+                        @test ccall(f, Cint, (Ptr{Cdouble}, Int64, Ref{Bool}), v, length(v), truth) == 0
+                        @test truth[] === prepare(kernel; want=:y)(v)
+                    end
+                end
+                range_total = Libdl.dlsym(handle, :range_total)
+                for n in (0, 1, 4)
+                    r = fill(Int64(-1), 4)
+                    inputs = Ref(RangeTotalInputs(n, pointer(x), length(x)))
+                    outputs = Ref(RangeTotalOutputs(pointer(r), length(r), -1, NaN))
+                    status = GC.@preserve x r ccall(range_total, Cint,
+                        (Ref{RangeTotalInputs}, Ref{RangeTotalOutputs}), inputs, outputs)
+                    @test status == 0
+                    @test outputs[].r_length == n && r[1:n] == collect(1:n)
+                    @test outputs[].t == sum(x)
+                end
+            finally
+                Libdl.dlclose(handle)
+            end
+        end
+    end
+end
+
 @testset "C++ view of a vector and translated input checks" begin
     @test_throws CppEmissionError cpp_source(window_write; want=:y, runtime=:portable)
     compiler = Sys.which("c++")

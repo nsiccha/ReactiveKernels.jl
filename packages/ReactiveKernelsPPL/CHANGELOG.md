@@ -16,6 +16,38 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.1.357
+
+`cpp_source(built, plan)` emits C++ for more `@rkppl` programs
+(ReactiveKernels 0.1.555 and later):
+
+- per-element bounds on a declared array,
+  `p[1:length(lo)] .~ restricted.(Flat.(), lo, hi)`: a bound whose size
+  differs from the array's returns status 1, the dimension error, where
+  native evaluation throws a `DimensionMismatch`. Before, every entry that read
+  such a parameter raised `CppEmissionError` naming
+  `_array_prior_cells_mismatch`;
+- entries picked by data positions, `picked = b[rows]`, `b[1:(on != 0 ? K : 0)]`
+  and `z[1:n]` of a derived vector: a position outside the array returns status
+  3, the bounds error. Before, these raised `CppEmissionError` naming
+  `_readonly_gather` or "vector indexing with Vector{Int64}";
+- a data entry (`want = :data`) that computes several values, one of them
+  positions such as `1:n`: it returns those positions as a vector of
+  integers, as binding holds them and the other entries take them. Before, it
+  raised "unsupported aggregate ABI type UnitRange{Int64}";
+- a simplex, `w ~ Dirichlet(alpha)`: its stick-breaking transform, as
+  `simplex_constrain` computes it, and the checks of its concentration. A
+  concentration that is not finite and positive, which binding refuses, gives
+  the graph's density of -Inf. Before, the entry raised `CppEmissionError`
+  naming `_arg_length`, `all` or `_simplex_constrain_logjac_kernel`. The
+  length check of another multivariate slice prior's vector argument shared
+  by every slice is translated too (status 1); an argument given per slice
+  still raises `CppEmissionError`.
+
+`cpp_source` and `cpp_header` also take a binding, `model(; data...)`, or a
+model with nothing to bind, as the plan `bind_data` lowers it to, as the other
+entry points that read a bound plan do. Before, that was a `MethodError`.
+
 ## 0.1.356
 
 A mixture whose probability vector is computed from parameters and shared
