@@ -700,8 +700,8 @@ function _external_observation_names(p)
     return sort!(collect(names))
 end
 
-function _external_density_statements(p; observation = p.name, present = nothing)
-    node = Symbol(:_ppl_prior_, p.name)
+function _external_density_statements(p; observation = p.name, present = nothing,
+        node = Symbol(:_ppl_prior_, p.name), pointwise = Symbol(:_ppl_pw_prior_, p.name))
     density = GlobalRef(@__MODULE__, :sampling_logdensity)
     graph_density = _external_graph_density(p.args)
     # Only an entry-wise observation has presence; binding refuses missing
@@ -765,5 +765,5 @@ function _external_density_statements(p; observation = p.name, present = nothing
         cell = Expr(:if, _dovar(length(inputs)),
             cell isa Expr ? cell : Expr(:block, cell...), 0.0)
     end
-    return vcat(pre, _plate_sum_stmts(Symbol(:_ppl_pw_prior_, p.name), node, inputs, cell))
+    return vcat(pre, _plate_sum_stmts(pointwise, node, inputs, cell))
 end

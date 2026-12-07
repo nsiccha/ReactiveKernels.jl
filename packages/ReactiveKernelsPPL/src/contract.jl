@@ -4765,11 +4765,18 @@ end
 
 function _validate_parameters(plan::StructuralPlan)
     names = _union_names(plan)
-    for p in (plan.parameters..., plan.factors...)
-        # A vector factor validates as the density of a value
-        # (`_validate_factors`).
-        p isa ArrayParameter && continue
+    for p in plan.parameters
         _validate_sampled_parameter(plan, p, names)
+    end
+    for p in plan.factors
+        # A vector factor validates as the density of a value
+        # (`_validate_factors`). A caller-owned factor scores a definition's
+        # value as an observation does: it has no coordinate, hence no
+        # geometry.
+        p isa ArrayParameter && continue
+        p.family === :external ?
+            _validate_external_parameter(plan, p; observation = true) :
+            _validate_sampled_parameter(plan, p, names)
     end
     return nothing
 end

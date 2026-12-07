@@ -5693,6 +5693,17 @@ function _factor_density_statements!(stmts, terms, plan; context = plan,
         pointwise = nothing, density_sites = nothing)
     for factor in plan.factors
         node = Symbol(:_ppl_factor_, factor.name)
+        if factor.family === :external
+            # A caller-owned law over the definition's graph value: one
+            # whole-event density under `~`, one per entry under `.~`.
+            pw = Symbol(:_ppl_pw_factor_, factor.name)
+            append!(stmts, _external_density_statements(factor; node, pointwise = pw))
+            push!(terms, node)
+            pointwise === nothing ||
+                push!(pointwise, factor.name => (factor.args.broadcast ? pw : node))
+            _record_density!(density_sites, stmts, :prior, factor.name, node; owner = nothing)
+            continue
+        end
         if factor isa ArrayParameter
             value = _vector_factor_statements!(stmts, factor, context, node)
             push!(terms, node)

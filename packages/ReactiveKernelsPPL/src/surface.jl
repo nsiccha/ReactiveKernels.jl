@@ -384,7 +384,11 @@ end
 condition(m::RKPPLBoundModel; kwargs...) =
     bind_data(RKPPLBoundModel(condition(m.model; kwargs...), copy(m.data)))
 Base.:|(m::Union{RKPPLModel,RKPPLBoundModel}, data::NamedTuple) = condition(m; data...)
-function condition(plan::StructuralPlan; kwargs...)
+condition(plan::StructuralPlan; kwargs...) = _condition(plan; observations = kwargs)
+
+# Bind `plan` again with `observations` and with its density `factors` (names
+# of definitions, which have no caller value) conditioned too.
+function _condition(plan::StructuralPlan; observations = (), factors = ())
     aliases = Dict(Symbol(join(path, ".")) => nm for (nm, path) in
         _scope_name_paths(plan.submodel_scopes))
     names = Set{Symbol}(p.name for ps in (plan.parameters, plan.array_parameters,
@@ -412,8 +416,8 @@ function condition(plan::StructuralPlan; kwargs...)
         end
         delete!(columns, maskname)
     end
-    observing = copy(plan.conditioned)
-    for (key, value) in kwargs
+    observing = union(plan.conditioned, factors)
+    for (key, value) in pairs(observations)
         name = get(aliases, key, key)
         if name in names
             input = _conditioned_input(name)
@@ -1839,9 +1843,11 @@ function _plan_rkppl(ast, nested_broadcasts::Set{Symbol}, input_data::Set{Symbol
         plate_specs, scans, intersect(observing, data))
     # A vector factor conditioned by name enters `likelihood`, as a
     # conditioned scalar factor does. Its `.~` is no conditioned declaration
-    # before this classification (a `.~` over data-only values observes them).
+    # before this classification (a `.~` over data-only values observes them),
+    # and neither is a caller-owned law's `~` (`_conditioned_declarations`).
     conditioned = union(conditioned, intersect(observing,
-        Set{Symbol}(s.lhs for s in factors if s.broadcast || s.slices === :vector)))
+        Set{Symbol}(s.lhs for s in factors
+            if s.broadcast || s.slices === :vector || _external_rhs(s.rhs))))
     for name in conditioned
         any(f -> f.lhs === name, factors) && continue
         input = _conditioned_input(name)
@@ -2259,6 +2265,19 @@ function _plan_rkppl(ast, nested_broadcasts::Set{Symbol}, input_data::Set{Symbol
     prepend!(arrays, declared_arrays)
     factor_params = Union{SampledParameter,ArrayParameter}[]
     for s in factors
+        if _external_rhs(s.rhs)
+            # A caller-owned law scores the definition's graph value exactly
+            # as it scores observed data of that shape: whole under `~`,
+            # entrywise under `.~`. It adds no coordinate, so it has no
+            # geometry, whatever the value's shape.
+            args = _external_parameter(s.lhs, s.rhs, (), mod, ctx.taken;
+                observed = true, broadcast = s.broadcast)
+            p = SampledParameter(s.lhs, :external, args, nothing, s.lhs)
+            push!(factor_params, p)
+            push!(paramsyms, p.name)
+            union!(paramsyms, _value_symbols(args.rhs))
+            continue
+        end
         if s.broadcast || s.slices === :vector
             # A vector definition's elementwise or joint density: the
             # arguments of a declared array's prior, over the value.
@@ -2274,8 +2293,6 @@ function _plan_rkppl(ast, nested_broadcasts::Set{Symbol}, input_data::Set{Symbol
         refusal = _univariate_factor_refusal(s)
         detshape[s.lhs] === :scalar ||
             _sfail("$refusal (`$(s.lhs)` is $(_shape_phrase(detshape[s.lhs])))")
-        _external_rhs(s.rhs) && _sfail(
-            "deterministic density factor $(s.lhs) needs an admitted scalar distribution")
         # A model-level value lowering cannot prove to be a number
         # (`sums = C * phi`) is checked where the graph computes it.
         leaves = Symbol[]
@@ -4389,11 +4406,14 @@ _gathered_value(ex) = ex isa Expr &&
 # transform. Structure data (an incidence matrix, index vectors) may enter
 # the value. An undotted joint law on such a definition
 # (`d ~ MvNormal(m, S)`) is the one-vector slice density of its value; it
-# takes the multivariate prior's argument naming. A definition of data alone
-# stays an observation (a derived response), and one reading observed data
-# (`observed`: the conditioned data names) together with a sampled value
-# keeps the observation contract's refusal: a likelihood term on
-# transformed observations is not a prior factor.
+# takes the multivariate prior's argument naming. A caller-owned law makes
+# the same factor, `~` scoring the value whole and `.~` entrywise, whatever
+# shape the graph computes. A definition of data alone stays an observation
+# (a derived response), and one reading observed data (`observed`: the
+# conditioned data names) together with a sampled value keeps its
+# observation role: the observation contract refuses it under a built-in
+# family, and a caller-owned law observes it as the graph computes it. A
+# likelihood term on transformed observations is not a prior factor.
 function _vector_density_factors(sample, factors, det, data, plate_specs, scans,
         observed::Set{Symbol})
     detmap = Dict{Symbol,Any}(nm => rhs for (nm, rhs) in det)
@@ -4406,10 +4426,15 @@ function _vector_density_factors(sample, factors, det, data, plate_specs, scans,
         !_reads_values_any(detmap[nm], observed, detmap)
     keep = SampleStmt[]
     for s in sample
-        if s.broadcast && s.lhs ∉ data && s.range === nothing &&
+        # Whatever law states it: a caller-owned law (`LogDensity`, a
+        # `sampling_logdensity` type, a `@kernel` density) on such a value
+        # is a factor as a built-in family is, dotted or undotted (user
+        # decision `1bbkgdx`). `_partition_statements` set an undotted one
+        # aside as a whole observation before data could classify it.
+        if s.lhs ∉ data && s.range === nothing &&
                 s.levels === nothing && s.matrix === nothing &&
                 s.dims === nothing && s.slices === nothing &&
-                !_external_rhs(s.rhs) && factor_value(s.lhs)
+                (s.broadcast || _external_rhs(s.rhs)) && factor_value(s.lhs)
             any(f -> f.lhs === s.lhs, factors) && _sfail(
                 "deterministic density factor $(s.lhs) is stated twice")
             push!(factors, s)
@@ -4854,7 +4879,10 @@ function _partition_statements(ast::Expr, data::Set{Symbol};
                 # A caller-owned law observes a definition as one whole
                 # event (`ys = log.(raw); ys ~ LogDensity(f, m)`), exactly as
                 # it observes the same value bound as data; `.~` broadcasts
-                # the same law over the value's entries instead.
+                # the same law over the value's entries instead. On a value
+                # of the model's values it is a density factor instead,
+                # which `_vector_density_factors` decides once every
+                # statement is known.
                 (_symbol_in(lhs, derived_observed) || _symbol_in(lhs, factored)) && _sfail(
                     "$lhs is already observed (one observation per definition)")
                 _symbol_in(lhs, seen) || _claim!(seen, seelines, lhs, line)
