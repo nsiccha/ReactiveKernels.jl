@@ -4850,7 +4850,7 @@ function _support_canonical(ex, definitions, seen = Set{Symbol}())
     end
     ex isa Expr || return ex
     if Meta.isexpr(ex, :call) && length(ex.args) == 2 && ex.args[2] === :Inf &&
-            ex.args[1] in (:-, :+)
+            _symbol_in(ex.args[1], (:-, :+))
         return ex.args[1] === :- ? -Inf : Inf
     end
     # A call's function stays itself; one resolved to Base's binding (`max`
@@ -4859,7 +4859,7 @@ function _support_canonical(ex, definitions, seen = Set{Symbol}())
         getglobal(f.mod, f.name) === getglobal(Base, f.name) ? f.name : f
     args = Any[ex.head === :call && i == 1 ? callee(a) : _support_canonical(a, definitions, seen)
         for (i, a) in enumerate(ex.args) if !(a isa LineNumberNode)]
-    if ex.head === :call && length(args) == 3 && args[1] in (:max, :min)
+    if ex.head === :call && length(args) == 3 && _symbol_in(args[1], (:max, :min))
         a, b = args[2], args[3]
         a isa Real && b isa Real && return args[1] === :max ? max(a, b) : min(a, b)
         return Expr(:call, args[1], sort!(Any[a, b]; by = repr)...)

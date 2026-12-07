@@ -58,7 +58,7 @@ const _UNBOUNDED_INTEGER_FAMILIES = (:poisson, :negative_binomial)
 const _UNBOUNDED_INTEGER_NAMES = Dict(:poisson => "Poisson",
     :negative_binomial => "NegativeBinomial")
 function _check_enumerable_support(p, operation::AbstractString)
-    p.family in _UNBOUNDED_INTEGER_FAMILIES || return nothing
+    _symbol_in(p.family, _UNBOUNDED_INTEGER_FAMILIES) || return nothing
     override = p.support_override
     override isa Tuple && override[1] === :restricted &&
         !(override[3] isa Real && isinf(override[3])) && return nothing

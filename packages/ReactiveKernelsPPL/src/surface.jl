@@ -610,7 +610,7 @@ function Base.merge(m::RKPPLModel, override::Expr)
             match = _merge_declaration_for(matches, !remove && st.head === :(=))
             _merge_check_lhs(_merge_array_lhs(lhs), match.lhs)
             if match.position == 0
-                out = _merge_remove_declarations(out, Set((nm,)); definition=match.definition)
+                out = _merge_remove_declarations(out, Set{Symbol}((nm,)); definition=match.definition)
                 remove || push!(out, raw)
             elseif remove
                 deleteat!(out, match.position)
@@ -752,7 +752,7 @@ function _merge_plate_override!(out, raw, fixed)
         match = _merge_declaration_for(matches, d.definition)
         _merge_check_lhs(lhs, match.lhs)
         if match.position == 0
-            kept = _merge_remove_declarations(out, Set((nm,)); definition=match.definition)
+            kept = _merge_remove_declarations(out, Set{Symbol}((nm,)); definition=match.definition)
             empty!(out)
             append!(out, kept)
         else
@@ -6548,10 +6548,10 @@ function _emit_cell_values!(out, values::_CellValues, plate_defs)
     holding = Dict(e.position + 1 => e.name for e in entries if e.holds)
     columns = [haskey(holding, k) ? holding[k] :
         ReactiveKernels._kernel_gensym(:_rkppl_local) for k in eachindex(statements)]
-    outputs = Set(e.name for e in entries if e.output)
+    outputs = Set{Symbol}(e.name for e in entries if e.output)
     needed = Set{Symbol}()
     function readcolumn(ex)
-        Meta.isexpr(ex, :ref, 2) && ex.args[1] in outputs && ex.args[2] === ivar &&
+        Meta.isexpr(ex, :ref, 2) && _symbol_in(ex.args[1], outputs) && ex.args[2] === ivar &&
             return Expr(:_ppl_cell_read, ex.args[1])
         return ex isa Expr ? Expr(ex.head, map(readcolumn, ex.args)...) : ex
     end
@@ -6619,7 +6619,7 @@ end
 # would read a parameter and stop being data-only.
 _needed_cell_locals(locals, rhs) = locals[_needed_cell_local_indices(locals, rhs)]
 
-function _needed_cell_local_indices(locals, rhs)
+function _needed_cell_local_indices(locals, rhs)::Vector{Int}
     needed = _cell_free_syms!(Set{Symbol}(), rhs)
     keep = falses(length(locals))
     for k in reverse(eachindex(locals))
@@ -10151,7 +10151,7 @@ end
 function _distinct_plain_component_families(components)
     heads = Symbol[]
     for c in components
-        _is_dotted_call(c) && c.args[1] in (:Normal, :Gamma, :Beta) || return false
+        _is_dotted_call(c) && _symbol_in(c.args[1], (:Normal, :Gamma, :Beta)) || return false
         push!(heads, c.args[1])
     end
     return length(unique(heads)) > 1
@@ -10184,7 +10184,7 @@ function _lower_graph_mixture_response(lhs, components, wraw, range, weights,
             arguments = _mixture_component_context(lhs, k) do
                 _distribution_args(head, authored)
             end
-            arity = SAMPLED_ARITY[_PARAM_FAMILIES[head]]
+            arity = SAMPLED_ARITY[_PARAM_FAMILIES[head::Symbol]]
             length(arguments) == arity || _sfail("response $lhs: mixture " *
                 "component $k: `$head` takes $arity arguments, got $(length(authored))")
             (;rhs=Expr(:call, head, arguments...), geometry=nothing, broadcast=true,

@@ -4225,10 +4225,6 @@ end
 # lowering), is expanded each time. Nothing is kept while Julia
 # writes a package image, whose `Dict` would hash the module key by an identity
 # the loaded image does not keep.
-const _HYGIENIC_SOURCES = Dict{Tuple{Any,Tuple,Module},Expr}()
-const _HYGIENIC_SOURCES_LOCK = ReentrantLock()
-const _HYGIENIC_SOURCES_LIMIT = 4096
-
 # An expression compared exactly: the same tree with every leaf egal (`===`).
 # `isequal` takes `1` for `1.0`, and two arrays with equal contents for each
 # other, so an `isequal` hit could hand one source another's literal.
@@ -4237,6 +4233,13 @@ struct _ExactSource
     hash::UInt
 end
 _ExactSource(source::Expr) = _ExactSource(source, _exact_hash(source, zero(UInt)))
+# Keyed by concrete types (the parameter names are `fieldnames`, Symbols): a
+# lookup under an abstract key type compares its parts as `Any`, and a package
+# that defines `==` between its own type and a Symbol invalidates the walk
+# that looks a source up (todo 0rb1oyw).
+const _HYGIENIC_SOURCES = Dict{Tuple{_ExactSource,Tuple{Vararg{Symbol}},Module},Expr}()
+const _HYGIENIC_SOURCES_LOCK = ReentrantLock()
+const _HYGIENIC_SOURCES_LIMIT = 4096
 Base.hash(key::_ExactSource, h::UInt) = hash(key.hash, h)
 Base.isequal(a::_ExactSource, b::_ExactSource) =
     a.hash == b.hash && _exact_equal(a.source, b.source)
