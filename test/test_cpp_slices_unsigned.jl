@@ -1,7 +1,8 @@
 module CppSlicesUnsignedTests
 
-# Slices, comprehensions, vector literals, static type queries, `zero` of
-# arrays, the size of a vector, and 64- and 32-bit unsigned integers in `cpp_source`
+# Slices, comprehensions, vector literals, plates over tuples, static type
+# queries, `zero` of arrays, the size of a vector, and 64- and 32-bit unsigned
+# integers in `cpp_source`
 # (src/cpp_arrays.jl, src/cpp_loops.jl, src/cpp_calls.jl). Each emitted kernel
 # is compiled and compared with the native `prepare` of the same kernel, in
 # both runtimes where the exception runtime's ABI supports the types, errors
@@ -71,6 +72,20 @@ end
 @kernel lit_mixed(x::Float64, n::Int64) = begin result = [x, n] end
 @kernel lit_typed_vcat(x::Float64) = begin result = Float64[x; x] end
 @kernel lit_typed_hcat(x::Float64) = begin result = Float64[x x] end
+
+# A plate over a tuple runs over the tuple's elements, as Julia's broadcast
+# does, and returns a fresh vector; lengths broadcast as a vector's do. A
+# tuple of numbers of different types would need a cell type per element.
+@kernel plate_tuple(x::Float64, y::Float64, v::Vector{Float64}) = begin
+    result = plate((x, y), v) do a, b
+        a * b + 1.0
+    end
+end
+@kernel plate_tuple_mixed(x::Float64, n::Int64) = begin
+    result = plate((x, n)) do a
+        a + 1.0
+    end
+end
 
 # Static type queries, `zero` of an array and the size of a vector.
 @kernel type_of(a::Int64, n::Int64) = begin result = zeros(typeof(a), n) end
@@ -166,6 +181,7 @@ const FLAT = (
     (lit_typed_integer, :lit_typed_integer, (Float64, Int64), Vector{Int64}),
     (lit_typed_empty, :lit_typed_empty, (Float64,), Float64),
     (lit_mixed, :lit_mixed, (Float64, Int64), Vector{Float64}),
+    (plate_tuple, :plate_tuple, (Float64, Float64, Vector{Float64}), Vector{Float64}),
     (type_of, :type_of, (Int64, Int64), Vector{Int64}),
     (size_dimension, :size_dimension, (Vector{Float64}, Int64), Int64),
     (size_tuple, :size_tuple, (Vector{Float64},), Int64),
@@ -280,6 +296,8 @@ function status_of(err, runtime)
     # 1.13; a bounds error in both runtimes, as for a matrix.
     err isa ErrorException && occursin("dimension out of range", err.msg) && return 3
     err isa DivideError && return 4
+    # Plate lengths that do not broadcast: an invalid argument.
+    err isa DimensionMismatch && return 1
     # InexactError: status 7 in the portable runtime, a domain_error in the
     # exception runtime.
     err isa InexactError && return runtime === :portable ? 7 : 4
@@ -295,7 +313,7 @@ function check(fn, runtime, spec, name, args...)
     expected = try
         native(spec, args...)
     catch err
-        err isa Union{BoundsError,DivideError,InexactError,ErrorException} || rethrow()
+        err isa Union{BoundsError,DivideError,InexactError,ErrorException,DimensionMismatch} || rethrow()
         err
     end
     status, value = call(Val(name), fn, args...)
@@ -376,6 +394,10 @@ function check_flat(handle, runtime)
             check(fn(:lit_typed_integer), runtime, lit_typed_integer, :lit_typed_integer, NaN, n)
         end
         foreach(x -> check(fn(:lit_typed_empty), runtime, lit_typed_empty, :lit_typed_empty, x), (-1.5, 0.0, 2.0))
+        # Plate lengths 2 and 1 broadcast; 0 and 7 are a DimensionMismatch.
+        for v in [vectors(); [[0.5, -2.0]]]
+            check(fn(:plate_tuple), runtime, plate_tuple, :plate_tuple, -1.5, 3.0, v)
+        end
     end
 
     @testset "sizes of vectors ($runtime)" begin
@@ -538,9 +560,12 @@ const AGGREGATE = ((gap_column, :gap_column), (mat_column, :mat_column), (mat_ro
     # instead of producing source that computes something else. A filter
     # gives a data-dependent length, nested `for` clauses a flattened one,
     # Julia's `div` and `min` of a signed and an unsigned integer follow their
-    # own rules (a negative operand of `min` is an InexactError), and the
-    # typed concatenations `T[a; b]` and `T[a b]` are not vector literals.
-    for spec in (comp_filtered, comp_nested, u_mixed_div, u_mixed_min, lit_typed_vcat, lit_typed_hcat)
+    # own rules (a negative operand of `min` is an InexactError), the typed
+    # concatenations `T[a; b]` and `T[a b]` are not vector literals, and a
+    # plate over a tuple of numbers of different types needs a cell type per
+    # element.
+    for spec in (comp_filtered, comp_nested, u_mixed_div, u_mixed_min, lit_typed_vcat, lit_typed_hcat,
+                 plate_tuple_mixed)
         @test_throws CppEmissionError cpp_source(spec; want = :result, runtime = :portable)
     end
     # Unsigned integers are scalars of both ABIs.
