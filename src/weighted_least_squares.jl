@@ -286,10 +286,19 @@ end
 _ls_positive_scale(x) = isfinite(x) && x > 0
 _ls_rss0(fit::_LSStatistics) = fit.rss0
 _ls_rss0(fit::_LSMixedStatistics) = fit.shared.rss0
-_ls_factor_bound(fit::_LSStatistics) = norm(fit.factor)*sqrt(fit.k)
+# A kept row adds `√W |a's - ȳ| ≤ √W (‖a‖₁ + 1) (m + |ȳ|)` for live values of
+# magnitude at most `m` (`_LSStatistics`); its centre is bounded with the fit's.
+_ls_factor_bound(fit::_LSStatistics) = norm(fit.factor)*sqrt(fit.k) +
+    sqrt(sum(j -> fit.rowweight[j] * (sum(abs, view(fit.rowcoef, j, :)) + 1)^2,
+             eachindex(fit.rowweight); init = 0.0))
 _ls_centre_bound(fit) = maximum(abs, fit.hi; init=0.0) + maximum(abs, fit.lo; init=0.0)
+_ls_centre_bound(fit::_LSStatistics) = max(
+    maximum(abs, fit.hi; init=0.0) + maximum(abs, fit.lo; init=0.0),
+    maximum(abs, fit.rowhi; init=0.0) + maximum(abs, fit.rowlo; init=0.0))
 _ls_factor_bound(fit::_LSMixedStatistics) = _ls_factor_bound(fit.shared) +
-    norm(fit.norms) + sqrt(fit.shared.k) * norm(fit.cross)
+    norm(fit.norms) + sqrt(fit.shared.k) * (
+        norm(view(fit.cross, :, fit.projected)) +
+        norm(fit.norms .* view(fit.cross, :, fit.folded)))
 function _ls_weighted_statistics(fit, scales)
     lo, hi = extrema(scales)
     centre = _ls_centre_bound(fit)
@@ -573,8 +582,10 @@ _ls_blocks_pay(n::Int, k::Int, blocks::Int) = n >= _ls_block_rows(k) * blocks
 _ls_fit(w::_LSWeightedStatistics) = w.fit
 _ls_fit(fit::Union{_LSStatistics,_LSMixedStatistics}) = fit
 _ls_fit(x) = nothing
+# A kept row is priced as a factor row of `k + 1` entries: its coefficients
+# and its weighted square.
 _ls_statistics_cost(fit::_LSStatistics) =
-    _LS_ENTRY_COST * fit.blocks * (fit.k * (fit.k + 1) ÷ 2)
+    _LS_ENTRY_COST * (fit.blocks * (fit.k * (fit.k + 1) ÷ 2) + length(fit.rowgroups) * (fit.k + 1))
 _ls_statistics_cost(fit::_LSMixedStatistics) = _ls_statistics_cost(fit.shared) +
     length(fit.norms) * (_LS_LEVEL_COST + _LS_LEVEL_COLUMN_COST * size(fit.cross, 2))
 _ls_row_terms(fit::_LSStatistics) = fit.k

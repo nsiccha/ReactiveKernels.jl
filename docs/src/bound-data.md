@@ -69,9 +69,13 @@ through one bound index, each times bound coefficients, plus bound offsets),
 the sum of squared residuals is a quadratic polynomial whose coefficients are
 sums over the bound rows. A bound preparation computes least-squares
 statistics of the rows once (a triangular factor of the design and the
-least-squares solution carried at extended precision). Each call then costs
-time in the number of parameters instead of the number of rows, in the value
-and in its ordinary reverse derivative.
+least-squares solution carried at extended precision). Factored blocks then
+cost time in their number of parameters instead of their number of rows,
+in the value and in its ordinary reverse derivative. A group whose columns
+are dependent keeps its own rows while the other groups keep their factors.
+Equal design rows within that group share one weighted residual term; a
+group with a zero or constant column, or a single observation, can therefore
+still be cheap to evaluate. Retained rows and groups remain runtime loops.
 
 ```@example binding
 using ReactiveKernelsDistributionKernels.DistributionKernelSources: normal
@@ -98,16 +102,21 @@ Values and derivatives agree with the per-row plate to rounding. They are
 more accurate where the response is far from zero, where the per-row sum
 itself loses digits. A runtime guard selects the per-row plate when the data
 do not fit: fewer rows than twice the parameters per block, a non-finite
-entry, or data of another shape. With unchanged input types, crossing this
-boundary keeps the same compiled program type. The plate's own loop also still runs where
-the factored sum is not used, for example at a scale of zero. Per-row and
+entry, a deficient dense design, or data of another shape. Retained rows
+also count toward the cost of the statistics. With unchanged input types,
+crossing this boundary keeps the same compiled program type. The plate's own
+loop also still runs where the factored sum is not used, for example at a
+scale of zero. Per-row and
 per-cell queries keep the per-row plate. One gathered term may stand beside
 values that every row shares, as in `alpha[g] .+ f .* beta` with a scalar
-`beta`, `alpha .+ f .* beta[g]`, or `alpha[g] .+ X * beta`. The guard then
-also selects the per-row plate when the gathered term already accounts for a
-shared column, as a shared intercept beside one intercept per index value
-does. A location keeps the per-row plate when it gathers through two
-different indices, reads several gathered terms beside shared values, or
+`beta`, `alpha .+ f .* beta[g]`, or `alpha[g] .+ X * beta`. A zero gathered
+column in one group contributes no local parameter direction; its rows still
+enter the shared fit. A shared column that is an exact multiple of the local
+column in every group folds into the group terms, provided the remaining
+shared columns have an independent fit. The guard keeps the per-row plate
+when no shared columns remain or that fit is deficient. A location keeps the
+per-row plate when it gathers through two different indices, reads several
+gathered terms beside shared values, or
 reads a shared value as one position of a vector (`beta[1] .* x`). A
 gathered source may itself be computed, as a noncentred
 `alpha = m .+ s .* alpha_raw` is. `bound_statistics = false` on a
