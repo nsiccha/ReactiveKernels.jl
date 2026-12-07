@@ -1,0 +1,163 @@
+module CppCalledFunctionsTests
+
+using ReactiveKernels, Test, Libdl
+using ReactiveKernels: cpp_source
+
+# The portable runtime emits a called source body once, as a C++ function of
+# its argument signature, and every call of it calls that function: the
+# emitted text follows the size of the source, not the number of places that
+# call it (snag `cpp-inlines-ever-b479821e`). Before, each call inlined the
+# body as an `always_inline` lambda, and a body inside a body called at k
+# places was emitted k times for each copy of its caller.
+
+@traceable function called_term(x, mu)
+    d = x - mu
+    -0.5 * d * d + log(1.0 + d * d)
+end
+
+@traceable called_pair(x, mu) = called_term(x, mu) + called_term(mu, x)
+
+@kernel called_terms(x::Float64, mu::Float64) = begin
+    total = called_pair(x, mu) + called_pair(2.0 * x, mu) + called_pair(x, 3.0 * mu)
+end
+
+@kernel called_child(y::Float64, mu::Float64) = begin
+    lp = (mu - y) * (y - mu) + log(1.0 + mu * mu)
+end
+
+@kernel calls_child(y::Float64, mu::Float64) = begin
+    near = called_child(y, mu)
+    far = called_child(y, 2.0 * mu)
+    total = near + far
+end
+
+# A body whose `log` refuses a negative operand: the error the called function
+# sets is the entry's status.
+@traceable called_log(x, s) = log(x - s)
+
+@kernel called_errors(x::Float64, s::Float64) = begin
+    total = called_log(x, s) + called_log(x, 2.0 * s)
+end
+
+# A function that allocates, called in a loop: the loop still releases each
+# iteration's storage (`_cpp_loop_mark!` sees through the call).
+@traceable function called_scaled(x, a)
+    y = zeros(length(x))
+    for i in eachindex(x)
+        y[i] = a * x[i]
+    end
+    y
+end
+
+@kernel called_in_loop(x::Vector{Float64}, n::Int64) = begin
+    total = begin
+        s = 0.0
+        for k in 1:n
+            s += sum(called_scaled(x, Float64(k)))
+        end
+        s
+    end
+end
+
+# A function that copies its argument and writes the copy, called on a
+# borrowed input and on an owned local that is read again afterwards: neither
+# call may write the storage its argument names.
+@traceable function called_bumped(v)
+    w = copy(v)
+    w[1] += 1.0
+    w
+end
+
+@kernel called_copies(x::Vector{Float64}) = begin
+    total = begin
+        a = called_bumped(x)
+        b = called_bumped(a)
+        sum(a) + sum(b) + x[1]
+    end
+end
+
+# The numbered names a body's lowering mints (`rk_d_3`) are unique per
+# emission; a function definition is found by its parameter list.
+definitions(src) = count(m -> true, eachmatch(r"^static [^\n(]+ rk_\w+\(rk_cpp::context& rk_context"m, src))
+
+@testset "cpp_source emits a called body once as a function" begin
+    src = cpp_source(called_terms; want = :total, name = :called_terms, runtime = :portable)
+    # `called_term`'s body (its `log`) is in the source once, called four
+    # times by `called_pair`'s one body, which the kernel's recipe `total`
+    # (a function too) calls three times.
+    @test count("rk_cpp::log(", src) == 1
+    @test definitions(src) == 3
+    @test count(r"rk_\w*called_term\(rk_context, ", src) == 2
+    @test count(r"rk_\w*called_pair\(rk_context, ", src) == 3
+    @test !occursin("RK_CPP_INLINE_LAMBDA -> double {\n  if (rk_context.error) return double{};\n  auto rk_x", src)
+    child = cpp_source(calls_child; want = :total, name = :calls_child, runtime = :portable)
+    # The child kernel's plan and its recipe `lp`, each once, for two calls.
+    @test count("rk_cpp::log(", child) == 1
+    @test definitions(child) == 2
+    # A statement that cannot reach the context (a copy, arithmetic, a
+    # literal) is not followed by an error check.
+    for s in (src, child)
+        @test !occursin(r"auto rk_\w+ = rk_\w+;\n\s*if \(rk_context\.error\)", s)
+        @test !occursin(r"return [^\n]*;\n\s*if \(rk_context\.error\)", s)
+    end
+    # The exception runtime is unchanged: it inlines each call.
+    exceptions = cpp_source(called_terms; want = :total, name = :called_terms_x)
+    @test !occursin("rk_context", exceptions)
+end
+
+@testset "called functions compute what native does" begin
+    sources = [
+        cpp_source(called_terms; want = :total, name = :called_terms, runtime = :portable),
+        cpp_source(calls_child; want = :total, name = :calls_child, runtime = :portable),
+        cpp_source(called_errors; want = :total, name = :called_errors, runtime = :portable),
+        cpp_source(called_in_loop; want = :total, name = :called_in_loop, runtime = :portable),
+        cpp_source(called_copies; want = :total, name = :called_copies, runtime = :portable),
+    ]
+    @test occursin("rk_cpp::release_to", sources[4])
+    compiler = Sys.which("c++")
+    if compiler === nothing
+        @test_skip "a C++17 compiler is needed for portable ABI checks"
+        return
+    end
+    terms = prepare(called_terms; want = :total)
+    child = prepare(calls_child; want = :total)
+    in_loop = prepare(called_in_loop; want = :total)
+    copies = prepare(called_copies; want = :total)
+    mktempdir() do dir
+        file, library = joinpath(dir, "called.cpp"), joinpath(dir, "called." * Libdl.dlext)
+        write(file, join(sources, "\n"))
+        run(`$compiler -std=c++17 -O1 -fPIC -shared -fno-exceptions -Wall -Werror=unused-function $file -o $library`)
+        handle = Libdl.dlopen(library)
+        try
+            output = Ref(-99.0)
+            for x in (-1.5, 0.0, 2.0), mu in (-0.5, 1.0)
+                @test ccall(Libdl.dlsym(handle, :called_terms), Cint, (Cdouble, Cdouble, Ref{Cdouble}),
+                            x, mu, output) == 0
+                @test output[] ≈ terms(x, mu)
+                @test ccall(Libdl.dlsym(handle, :calls_child), Cint, (Cdouble, Cdouble, Ref{Cdouble}),
+                            x, mu, output) == 0
+                @test output[] ≈ child(x, mu)
+            end
+            errors = Libdl.dlsym(handle, :called_errors)
+            @test ccall(errors, Cint, (Cdouble, Cdouble, Ref{Cdouble}), 3.0, 1.0, output) == 0
+            @test output[] ≈ log(2.0) + log(1.0)
+            # The second call's operand is negative: its function sets status 4.
+            @test ccall(errors, Cint, (Cdouble, Cdouble, Ref{Cdouble}), 3.0, 2.0, output) == 4
+            loop = Libdl.dlsym(handle, :called_in_loop)
+            for x in ([1.0, 2.0, 3.0], Float64[]), n in (0, 1, 4)
+                @test ccall(loop, Cint, (Ptr{Cdouble}, Int64, Int64, Ref{Cdouble}),
+                            x, length(x), n, output) == 0
+                @test output[] ≈ in_loop(x, n)
+            end
+            copied = Libdl.dlsym(handle, :called_copies)
+            x = [1.0, 2.0, 3.0]
+            @test ccall(copied, Cint, (Ptr{Cdouble}, Int64, Ref{Cdouble}), x, length(x), output) == 0
+            @test output[] ≈ copies(x)
+            @test x == [1.0, 2.0, 3.0]
+        finally
+            Libdl.dlclose(handle)
+        end
+    end
+end
+
+end

@@ -46,8 +46,32 @@
 # mode is not registered: static Enzyme's forward mode differentiates the
 # generated primal function as ordinary code.
 
-_cpp_helper_text(ctx) = isempty(ctx.helpers.definitions) ? "" :
-    "\n" * join(ctx.helpers.definitions, "\n")
+# The helper definitions the emitted code calls, in order. A source body's
+# function that no kept code calls is left out: a conditional's arms and a
+# loop's body may be lowered more than once (`_cpp_branch_locals!`,
+# `_cpp_loop!`), and a pass whose result is discarded may have defined one for
+# a signature no kept call has. A definition calls only those before it, so one
+# pass from the last keeps exactly the functions `roots` reach.
+function _cpp_helper_text(ctx, roots...)
+    definitions = ctx.helpers.definitions
+    isempty(definitions) && return ""
+    functions = ctx.helpers.functions
+    # The called functions of a portable source that its roots (the entry's
+    # lines, a gradient entry) reach; without roots, every definition.
+    if !isempty(functions) && !isempty(roots)
+        called = Set{String}()
+        calls!(text) = foreach(m -> push!(called, m.match), eachmatch(r"\brk_\w+(?=\()", text))
+        foreach(calls!, roots)
+        keep = trues(length(definitions))
+        for i in reverse(eachindex(definitions))
+            name = get(functions, i, nothing)
+            name === nothing || name in called || (keep[i] = false; continue)
+            calls!(definitions[i])
+        end
+        definitions = definitions[keep]
+    end
+    "\n" * join(definitions, "\n")
+end
 
 const _CPP_RULE_SCALAR = (Float64, Float32)
 const _CPP_RULE_INTEGER = (Int64, Int32, Bool)

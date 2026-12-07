@@ -16,6 +16,18 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.570
+
+Portable `cpp_source` and `cpp_entry` emit each called body once. A called
+`@traceable` function, kernel, recipe body, scan step or plate cell becomes one
+`static` C++ function per argument signature, which every call of it calls.
+Before, every call was lowered in place as a forced-inline lambda, so a body
+called at k places appeared k times inside each copy of its caller, and the
+source grew with the product of the call depths: an entry calling a density
+and its gradient from several places of a sampler step was one function of
+about 140,000 lines. An error check now follows only a statement that can set
+the status, where every statement had one. The exception runtime is unchanged.
+
 ## 0.1.569
 
 A top-level lazy branch (`if`/`elseif`/`else`, `c ? a : b`) whose arm calls a
