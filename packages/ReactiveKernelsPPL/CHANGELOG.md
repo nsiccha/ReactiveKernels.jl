@@ -16,6 +16,22 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.1.356
+
+A mixture whose probability vector is computed from parameters and shared
+by every row (`MixtureModel.(comps, Ref([1 .- w, w]))` or a named `Ref(p)`,
+with `w = logistic(a)`) again computes each component's row-invariant work
+once per evaluation. Its support check (finite, nonnegative entries summing
+to one) is now one model-level `Bool` computed before the rows, as a check
+over scalar parameters already was. Since ReactiveKernels 0.1.494 a plate
+decides a branch above its row loop only when Julia proves the condition the
+same at every row, which a check that loops over a vector never is, so the
+check, each component's shared work (a normalizer's `log(scale)`, a
+skewness's shape) and the branch ran once per row. Values, gradients and the
+`-Inf` of an invalid vector are unchanged; a component still runs only when
+the vector is valid. A vector computed from data alone is checked at binding
+and was not affected. Probabilities given per row keep a check per row.
+
 ## 0.1.355
 
 A `Bool` or integer zero-inflation column, `y .~ ZeroInflatedPoisson.(rate, z)`
