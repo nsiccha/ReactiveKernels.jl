@@ -337,4 +337,56 @@ end
     end
 end
 
+@testset "an intercept beside a design product reads the statistics" begin
+    # `Intercept .+ X * b` is linear in the intercept and the coefficients, as
+    # `X * b` alone is: the design's statistics replace the rows. A constant
+    # column repeats the intercept's, so the rank guard refuses that design
+    # and its binding keeps the rows.
+    fits(k) = filter(!isnothing, map(ReactiveKernels._ls_fit, collect(k.constants)))
+    model = @rkppl begin
+        b[axes(X, 2)] .~ Flat()
+        Intercept ~ Flat()
+        sigma ~ restricted(Flat(), 0, Inf)
+        mu = Intercept .+ X * b
+        y .~ Normal.(mu, sigma)
+    end
+    n = 2000
+    full = hcat(cos.(1:n), sin.(3 .* (1:n)), cos.(7 .* (1:n)) .^ 2)
+    deficient = hcat(full[:, 1:2], ones(n))
+    a, b, sigma = 7.9, [0.4, -0.1, 0.2], 0.8
+    for (X, usable) in ((full, true), (deficient, false))
+        y = 8 .+ X * [0.5, -0.2, 0.1] .+ 0.7 .* sin.(11 .* (1:n))
+        fit = model(; X) | (; y)
+        built = build_kernel(fit)
+        named(a, b, sigma) = (; b, Intercept = a, sigma)
+        u = collect(Float64, unconstrain(built.layout, named(a, b, sigma)))
+        at(moved) = findfirst(!iszero, collect(Float64, unconstrain(built.layout, moved)) .- u)
+        ia, is = at(named(a + 1, b, sigma)), at(named(a, b, 2sigma))
+        ib = [at(named(a, b .+ (1:3 .== j), sigma)) for j in 1:3]
+        k = prepare_query(built, fit, :sampler; exemplars = (u,))
+        @test occursin("ReactiveKernels._ls_rss(", string(code_expr(k)))
+        @test only(fits(k)).usable == usable
+        residual = y .- a .- X * b
+        reference = sum(-log(2pi) / 2 .- log(sigma) .- (residual ./ sigma) .^ 2 ./ 2) +
+            log(sigma)
+        expected = zeros(length(u))
+        expected[ia] = sum(residual) / sigma^2
+        expected[ib] = X' * residual ./ sigma^2
+        expected[is] = sum((residual ./ sigma) .^ 2 .- 1) + 1
+        q = prepare_sampler(built, fit, u; backend)
+        literal = with_bound_statistics(false) do
+            prepare_sampler(build_kernel(fit), fit, u; backend)
+        end
+        gradient, rows = similar(u), similar(u)
+        value, _ = sampler_value_and_gradient!(q, gradient, u)
+        row_value, _ = sampler_value_and_gradient!(literal, rows, u)
+        @test value ≈ reference rtol = 1e-12
+        @test q(u) ≈ reference rtol = 1e-12
+        @test value ≈ row_value rtol = 1e-12
+        @test gradient ≈ expected rtol = 1e-10
+        @test gradient ≈ rows rtol = 1e-10
+        @test gradient_bytes(q, u) == 0
+    end
+end
+
 end # module
