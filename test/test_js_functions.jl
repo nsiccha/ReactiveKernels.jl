@@ -319,6 +319,18 @@ end
         @test occursin("return 4;", body(source, "js_fixed_second"))
     end
 
+    @testset "mapped reductions stream without allocating an intermediate array" begin
+        source = ReactiveKernels.js_source(js_fn_reductions; have = (:x, :y, :c),
+                                           want = (:rms, :twice, :scaled, :nan_total, :largest_size, :least_offset, :any_nan, :all_nan),
+                                           types = (; x = V, y = V, c = Float64))
+        for fn in ("js_twice", "js_scaled", "js_nan_total", "js_largest_size",
+                   "js_least_offset", "js_any_nan", "js_all_nan")
+            @test !occursin("new Array(", body(source, fn))
+        end
+        # `js_rms` materializes `x .- y` once, then reduces `abs2` over it with no second array.
+        @test count("new Array(", body(source, "js_rms")) == 1
+    end
+
     @testset "a bound range read at a position stays module data" begin
         sources = String[]
         for window in (2:5, 11:40)
