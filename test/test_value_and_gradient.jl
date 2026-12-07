@@ -285,6 +285,22 @@ end
                 exported = joinpath(dir, "exported." * Libdl.dlext)
                 run(`$cc -O2 -fPIC -shared $(joinpath(out, "kernel.c")) -lm -o $exported`)
                 check_library(exported)
+                # --enzyme-option reaches the plugin: libEnzyme e1fb0f5d's pool
+                # of Enzyme's own memory, whose C calls glibc (cpp-gradient.md).
+                # `vgs` calls the gradient repeatedly, from the filled pool.
+                help = read(ignorestatus(`$opt -load-pass-plugin=$plugin --help-hidden`), String)
+                if !Sys.islinux() || !occursin("-enzyme-pool-allocations", help)
+                    @test_skip "the pooled export needs Linux and libEnzyme e1fb0f5d or later"
+                else
+                    pooled = joinpath(dir, "export-pool")
+                    run(`python3 $export_py $file $pooled --clang $clang --opt $opt --enzyme $plugin --cbe $cbe --enzyme-option=-enzyme-pool-allocations $(isempty(boost) ? String[] : ["--isystem", boost])`)
+                    @test occursin("\"enzyme_options\": [\n    \"-enzyme-pool-allocations\"\n  ]",
+                        read(joinpath(pooled, "manifest.json"), String))
+                    @test occursin("__enzyme_pool1_alloc(", read(joinpath(pooled, "kernel.c"), String))
+                    exported_pool = joinpath(dir, "exported_pool." * Libdl.dlext)
+                    run(`$cc -O2 -fPIC -shared $(joinpath(pooled, "kernel.c")) -lm -o $exported_pool`)
+                    check_library(exported_pool)
+                end
             end
         end
         # `vg_owned_steps`, in a translation unit of its own. At -O2 clang

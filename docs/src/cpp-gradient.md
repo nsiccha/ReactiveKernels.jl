@@ -67,6 +67,20 @@ exporter (`benchmark/cpp_export/export.py`) runs that pass, and the C it
 writes needs no plugin. Static libEnzyme `d446e665` or later is required, as
 for the derivative-rule adapters.
 
+A program that calls the gradient entry many times, such as a sampler, can
+let Enzyme reuse the memory it allocates for a call, from ReactiveKernels
+0.1.569 and libEnzyme `e1fb0f5d` on. `export.py
+--enzyme-option=-enzyme-pool-allocations` passes the plugin that option.
+Enzyme then takes its own caches and shadows from a per-thread pool that
+keeps freed blocks for the thread's next call, instead of calling `malloc`
+and `free` for each. The program's own arrays keep `malloc`, and the
+gradients are unchanged. For EpiNow2's `@rkppl` sampler at 100, 230 and 761
+days, the gradient took 0.85 to 0.96 times as long, with values and
+gradients equal bit for bit. The exported C then calls glibc's
+`malloc_usable_size` and `__cxa_thread_atexit_impl`, so it builds on Linux
+only: leave the option out of C meant for other platforms, such as an R
+source package.
+
 A kernel that allocates an array and then writes into it in a loop, such as
 `out = zeros(length(c))` filled from another array, needs libEnzyme `cb5597b1`
 or later when it is compiled at `-O2`. When clang keeps the allocation's call

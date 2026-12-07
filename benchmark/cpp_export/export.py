@@ -108,6 +108,10 @@ def main():
     parser.add_argument("--clang", default="clang++")
     parser.add_argument("--opt", default="opt")
     parser.add_argument("--enzyme", required=True, type=Path)
+    parser.add_argument("--enzyme-option", action="append", default=[], metavar="OPTION",
+                        help="option of the Enzyme plugin, given to the opt run that loads it, "
+                             "in the order given, such as "
+                             "--enzyme-option=-enzyme-pool-allocations")
     parser.add_argument("--cbe", help="llvm-cbe, which writes kernel.c; required without --target")
     parser.add_argument("--define", action="append", default=[])
     parser.add_argument("--isystem", action="append", default=[], type=Path,
@@ -196,7 +200,8 @@ def main():
     run([args.clang, *cxx_target_flags, *flags, "-S", "-emit-llvm",
          str(output / "translation-unit.ii"), "-o", str(output / "primal.ll")],
         "clang.log")
-    run([args.opt, "-load-pass-plugin=" + str(enzyme), "-passes=preserve-nvvm,enzyme", "-S",
+    run([args.opt, "-load-pass-plugin=" + str(enzyme), *args.enzyme_option,
+         "-passes=preserve-nvvm,enzyme", "-S",
          str(output / "primal.ll"), "-o", str(output / "enzyme.ll")], "enzyme.log")
     if args.target:
         # A call through a declaration whose size_t is wider than the target's
@@ -277,6 +282,7 @@ def main():
     manifest = {
         "input": str(source), "input_sha256": input_digest,
         "enzyme_plugin": str(enzyme), "enzyme_plugin_sha256": digest(enzyme),
+        "enzyme_options": args.enzyme_option,
     }
     if args.target:
         manifest |= {"target": args.target, "sysroot": str(sysroot)}
