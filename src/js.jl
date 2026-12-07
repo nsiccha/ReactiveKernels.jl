@@ -2875,10 +2875,12 @@ _js_bound(mod::_JsModule, x, hint) = _js_static(x)
 function _js_function_call(ir::_JsIR, k::PreparedKernel, args, T)
     mod = ir.fn.mod
     p = k.plan
-    # An execution copy keeps the callable and its real ports but discards
-    # the plan this translator reads (_execution_copy_object).
-    p === _EXECUTION_PLAN && _js_error(mod, "cannot translate the embedded prepared kernel for `",
-        join((v.name for v in outputs(k)), ", "), "` to JavaScript because its source plan was discarded")
+    # An execution copy (`_execution_copy_object`: a law's prepared
+    # `standardized` child spliced into a composed call's branch arm) keeps
+    # its compiled body, constants and callables but discards the plan this
+    # function reads. Its call is then translated as any other callable
+    # object's: the body Julia runs, inlined where it is called (`_js_call!`).
+    p === _EXECUTION_PLAN && return nothing
     length(p.have) == length(args) ||
         _js_error(mod, "a prepared kernel of ", length(p.have), " inputs called with ", length(args))
     argtypes = Any[_js_argtype(a) for a in args]
