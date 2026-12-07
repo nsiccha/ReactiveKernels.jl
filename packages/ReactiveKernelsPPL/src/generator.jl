@@ -3512,12 +3512,25 @@ function _mixture_graph_component_call(component, inputs, y)
         Any[y, ports[graph.first_argument:end]...], keywords)
 end
 
+# A support guard whose cell arguments are all model-level values, computed
+# once before the plate: scalars, and a whole value every cell reads
+# (`Ref(name)`, such as a computed shared probability vector). RK moves a
+# cell's branch above the row loop only when Julia proves its condition
+# invariant, and a check that loops over a vector is never proved, so left in
+# the cell it would keep every component's shared work in the rows. The guard
+# is the cell's first test, before any cell statement binds a name, so the
+# other names it reads (`isfinite`, `AbstractVector`) mean the same before the
+# plate.
 function _shared_mixture_guard(valid, inputs, plan, pre)
     refs = _expr_value_symbols(valid)
     replacements = Dict{Symbol,Symbol}()
     for (i, input) in enumerate(inputs)
         ref = _dovar(i)
         ref in refs || continue
+        if _is_shared_input(input) && input.args[2] isa Symbol
+            replacements[ref] = input.args[2]
+            continue
+        end
         input isa Symbol || return nothing
         scalar = any(p -> p.name === input, plan.parameters) ||
             get(plan.columns, input, nothing) isa Number ||
@@ -3530,7 +3543,6 @@ function _shared_mixture_guard(valid, inputs, plan, pre)
         scalar || return nothing
         replacements[ref] = input
     end
-    length(replacements) == length(refs) || return nothing
     return _subst_syms(valid, replacements)
 end
 
