@@ -305,8 +305,12 @@ function _cpp_integer_float_comparison(ctx, f, values)
     integer.T in _CPP_INTEGER_TYPES && float.T in (Float64, Float32) || return nothing
     digits = float.T === Float64 ? 53 : 24
     8 * sizeof(integer.T) - (integer.T <: Signed) <= digits && return nothing
-    literal = match(r"^u?int(?:32|64)_t\((-?[0-9]+)U?(?:LL)?\)$", integer.code)
-    literal === nothing || abs(parse(Int128, literal[1])) > Int128(2)^digits || return nothing
+    lit = integer.literal
+    if lit === nothing
+        matched = match(r"^u?int(?:32|64)_t\((-?[0-9]+)U?(?:LL)?\)$", integer.code)
+        matched === nothing || (lit = parse(Int128, matched[1]))
+    end
+    lit === nothing || abs(Int128(lit)) > Int128(2)^digits || return nothing
     _cpp_mixed_comparison_helpers!(ctx)
     # With the float first, the comparison reads the order the other way.
     g = integer === a ? f : f === (<) ? (>) : f === (>) ? (<) : f === (<=) ? (>=) : f === (>=) ? (<=) : f

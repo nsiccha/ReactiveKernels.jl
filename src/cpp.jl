@@ -12,8 +12,9 @@ struct _CppValue
     # A tuple keeps ownership per field: an owned array beside a scalar or a
     # borrowed array must neither lose write access nor acquire it by accident.
     owned::Union{Bool,Tuple}
+    literal::Any
 end
-_CppValue(code, T) = _CppValue(code, T, false)
+_CppValue(code, T, owned = false) = _CppValue(code, T, owned, nothing)
 _cpp_field_owned(owned::Bool, i) = owned
 _cpp_field_owned(owned::Tuple, i) = owned[i]
 _cpp_common_owned(T, values) = T <: Union{Tuple,NamedTuple} ?
@@ -125,7 +126,7 @@ function _cpp_literal(ctx, x)
         # An unsigned literal keeps its value: its decimal digits with the
         # unsigned suffix, whatever the width of C++'s `long`.
         digits = x isa Unsigned ? string(x; base = 10) * (x isa UInt64 ? "ULL" : "U") : string(x)
-        return _CppValue(_cpp_type(typeof(x)) * "(" * digits * ")", typeof(x))
+        return _CppValue(_cpp_type(typeof(x)) * "(" * digits * ")", typeof(x), false, x)
     end
     if x isa AbstractFloat
         code = isnan(x) ? "std::numeric_limits<double>::quiet_NaN()" :
@@ -825,7 +826,7 @@ function _cpp_expr(ctx, ex)
                 kind = value.T <: AbstractArray ? "auto&& " : "auto "
                 _cpp_line!(ctx, kind * name * " = " * value.code * ";")
                 _cpp_pass_storage!(ctx, value.code, name, takes)
-                value = _CppValue(name, value.T, value.owned)
+                value = _CppValue(name, value.T, value.owned, value.literal)
                 ctx.locals[gensym(:cpp_argument)] = value
             end
             push!(args, value)
@@ -892,9 +893,15 @@ function _cpp_expr(ctx, ex)
         array.T <: AbstractMatrix && return _cpp_matrix_ref(ctx, array, ex.args[2:end])
         length(ex.args) == 2 || _cpp_error(ctx, "only vector indexing is translated yet")
         if array.T <: Union{Tuple,NamedTuple}
-            return _cpp_call(ctx, getindex, Any[array, _cpp_expr(ctx, ex.args[2])])
+            child = _cpp_subcontext(ctx)
+            child.locals[:begin] = _cpp_literal(ctx, 1)
+            child.locals[:end] = _cpp_literal(ctx, fieldcount(array.T))
+            index = _cpp_expr(child, ex.args[2])
+            append!(ctx.lines, child.lines)
+            return _cpp_call(ctx, getindex, Any[array, index])
         end
         child = _cpp_subcontext(ctx)
+        child.locals[:begin] = _cpp_literal(ctx, Int64(1))
         child.locals[:end] = _CppValue("rk_cpp::length(" * array.code * ")", Int64)
         index = _cpp_expr(child, ex.args[2])
         append!(ctx.lines, child.lines)
@@ -1147,7 +1154,7 @@ function _cpp_call(ctx, f, args)
         value.T <: Union{Tuple,NamedTuple} && return _cpp_literal(ctx, fieldcount(value.T))
         return _CppValue("rk_cpp::length(" * _cpp_code(ctx, only(args)) * ")", Int64)
     elseif f === firstindex
-        return _CppValue("int64_t(1)", Int64)
+        return _cpp_literal(ctx, Int64(1))
     elseif f === isempty
         return _CppValue("(rk_cpp::length(" * _cpp_code(ctx, only(args)) * ") == 0)", Bool)
     elseif f === eachindex
@@ -1198,9 +1205,13 @@ function _cpp_call(ctx, f, args)
         a = _cpp_value(ctx, args[1])
         index = args[2]
         if a.T <: Union{Tuple,NamedTuple}
-            matched = index isa _CppValue ? match(r"^int(?:32|64)_t\((-?[0-9]+)\)$", index.code) : nothing
-            matched === nothing && _cpp_error(ctx, "tuple index must be structural")
-            i = parse(Int, matched.captures[1])
+            lit = index isa _CppValue ? index.literal : nothing
+            if lit === nothing
+                matched = index isa _CppValue ? match(r"^int(?:32|64)_t\((-?[0-9]+)\)$", index.code) : nothing
+                matched === nothing || (lit = parse(Int, matched.captures[1]))
+            end
+            lit isa Integer || _cpp_error(ctx, "tuple index must be structural")
+            i = Int(lit)
             1 <= i <= fieldcount(a.T) || _cpp_error(ctx, "tuple index ", i, " is outside its structural fields")
             return _CppValue("std::get<$(i-1)>(" * a.code * ")", fieldtype(a.T, i), _cpp_field_owned(a.owned, i))
         end
