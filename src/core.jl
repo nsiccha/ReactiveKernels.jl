@@ -1243,18 +1243,24 @@ Base.axes(h::_ScanHistory) = axes(h.outputs)
 Base.IndexStyle(::Type{<:_ScanHistory{T,A}}) where {T,A} = IndexStyle(A)
 Base.@propagate_inbounds Base.getindex(h::_ScanHistory, i::Int...) = h.outputs[i...]
 
-function _scan_history_buffer(xs, fill::Number)
-    buffer = similar(xs, typeof(fill))
-    fill!(buffer, fill)
-end
-function _scan_history_buffer(xs, leading::AbstractVector)
-    T = eltype(leading)
-    buffer = similar(xs, T, length(leading) + length(xs))
-    fill!(buffer, zero(T))
-    copyto!(buffer, firstindex(buffer), leading, firstindex(leading), length(leading))
-end
+_scan_history_buffer(xs, fill::Number) =
+    _scan_history_refill!(similar(xs, typeof(fill)), fill)
+_scan_history_buffer(xs, leading::AbstractVector) = _scan_history_refill!(
+    similar(xs, eltype(leading), length(leading) + length(xs)), leading)
 _scan_history_buffer(xs, columns::NamedTuple) =
     map(column -> _scan_history_buffer(xs, column), columns)
+
+# Every call starts a history buffer the same way, fresh or recycled: the
+# outputs not yet written read `fill`, or the leading entries and then zeros.
+_scan_history_refill!(buffer, fill::Number) = fill!(buffer, fill)
+function _scan_history_refill!(buffer, leading::AbstractVector)
+    fill!(buffer, zero(eltype(leading)))
+    copyto!(buffer, firstindex(buffer), leading, firstindex(leading), length(leading))
+end
+# The axes of one history column's buffer.
+_scan_history_axes(xs, ::Number) = axes(xs)
+_scan_history_axes(xs, leading::AbstractVector) =
+    (Base.OneTo(length(leading) + length(xs)),)
 
 # Where step outputs start in a history buffer.
 _scan_history_offset(::Number) = 0
@@ -1484,6 +1490,9 @@ _lane_may_reference(result, @nospecialize(buffer)) = true
 _lane_may_reference(value::Number, @nospecialize(buffer)) = !isbitstype(typeof(value))
 function _lane_may_reference(result::AbstractArray, @nospecialize(buffer))
     buffer isa _LaneCalleeState && return _lane_state_may_reference(result, buffer)
+    # A history's named columns (`_scan_history_columns`) share one slot.
+    buffer isa NamedTuple &&
+        return any(column -> _lane_may_reference(result, column), values(buffer))
     _lane_mightalias(result, buffer) && return true
     _replicated_may_contain_array(eltype(result)) || return false
     for item in result
@@ -1765,18 +1774,56 @@ end
     fill!(buffer, value)
 end
 
-_scan_history_buffer(recycled, xs, fill::Number) = fill!(
-    _lane_acquire(recycled, typeof(fill), axes(xs), _scan_history_buffer, xs, fill),
-    fill)
-function _scan_history_buffer(recycled, xs, leading::AbstractVector)
-    T = eltype(leading)
-    buffer = _lane_acquire(recycled, T,
-        (Base.OneTo(length(leading) + length(xs)),), _scan_history_buffer, xs,
-        leading)
-    fill!(buffer, zero(T))
-    copyto!(buffer, firstindex(buffer), leading, firstindex(leading), length(leading))
-end
+_scan_history_buffer(recycled, xs, fill::Number) = _scan_history_refill!(
+    _lane_acquire(recycled, typeof(fill), _scan_history_axes(xs, fill),
+                  _scan_history_buffer, xs, fill), fill)
+_scan_history_buffer(recycled, xs, leading::AbstractVector) = _scan_history_refill!(
+    _lane_acquire(recycled, eltype(leading), _scan_history_axes(xs, leading),
+                  _scan_history_buffer, xs, leading), leading)
+# A history of named columns, `history = (alpha = 0.0, scaled = 0.0)`, keeps the
+# named tuple of its column vectors in one lane slot, and each column is
+# refilled as a one-column history's buffer is.
+_scan_history_buffer(recycled, xs, columns::NamedTuple) =
+    map(_scan_history_refill!, _scan_history_columns(recycled, xs, columns), columns)
 _scan_history_buffer(recycled, xs, fill) = _scan_history_buffer(xs, fill)
+
+# The type `_scan_history_buffer(xs, columns)` returns for a vector `xs`, as a
+# constant, so the slot's checks compile away.
+@generated _scan_history_columns_type(::Type{C}) where {C<:NamedTuple} =
+    _scan_history_result_type(C)
+_scan_history_columns_fit(buffers::NamedTuple{names}, xs,
+                          columns::NamedTuple{names}) where {names} =
+    all(values(map((buffer, column) -> axes(buffer) == _scan_history_axes(xs, column),
+                   buffers, columns)))
+
+# As `_lane_acquire` for one buffer: not inlined where a fresh and a reused
+# value can meet, kept when `recycled` is a `Ref{Any}` lane slot, and only
+# read from the concretely typed slot of a differentiated program.
+@noinline function _scan_history_columns(recycled, xs, columns::NamedTuple)
+    buffers = _lane_reuse_columns(recycled, xs, columns)
+    buffers === nothing ? _lane_keep!(recycled, _scan_history_buffer(xs, columns)) : buffers
+end
+@inline _scan_history_columns(::Nothing, xs, columns::NamedTuple) =
+    _scan_history_buffer(xs, columns)
+@inline function _scan_history_columns(slot::Base.RefValue{B}, xs,
+                                       columns::NamedTuple) where {B<:NamedTuple}
+    buffers = slot[]
+    buffers isa _scan_history_columns_type(typeof(columns)) &&
+        _scan_history_columns_fit(buffers, xs, columns) ||
+        _lane_columns_changed(buffers, xs, columns)
+    buffers
+end
+@inline _lane_reuse_columns(recycled, xs, columns) = nothing
+@inline function _lane_reuse_columns(slot::Base.RefValue{Any}, xs, columns::NamedTuple)
+    B = _scan_history_columns_type(typeof(columns))
+    buffers = slot[]
+    buffers isa B && _scan_history_columns_fit(buffers, xs, columns) ? buffers::B : nothing
+end
+@noinline _lane_columns_changed(buffers, xs, columns) = throw(ArgumentError(
+    "a non-allocating gradient fills a history's columns into the buffers it " *
+    "prepared from the exemplar call, a $(typeof(buffers)) with axes " *
+    "$(map(axes, buffers)); this call's history `$(columns)` runs over " *
+    "$(length(xs)) steps. Prepare the gradient again for the new shape"))
 _scan_history_buffer(xs, fill) = throw(ArgumentError(
     "a scan's `history =` value must be a number (it fills the outputs not yet " *
     "written and fixes their element type), a vector of leading entries, " *

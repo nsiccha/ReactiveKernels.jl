@@ -1063,8 +1063,12 @@ Base.@nospecializeinfer _ad_na_concretize_cache(::Nothing, step::Int,
 Base.@nospecializeinfer function _ad_na_concretize_cache(
         @nospecialize(slot::Base.RefValue), step::Int, ::_NonallocLane)
     seeded = slot[]
-    seeded isa Array || return nothing
-    Base.RefValue{typeof(seeded)}(copy(seeded))
+    seeded isa Array && return Base.RefValue{typeof(seeded)}(copy(seeded))
+    # A history's named columns (`_scan_history_columns`), each copied.
+    seeded isa NamedTuple && all(column -> column isa Array, values(seeded)) ||
+        return nothing
+    owned = map(copy, seeded)
+    Base.RefValue{typeof(owned)}(owned)
 end
 
 # A plate lane (`_NonallocPlateLane`) is refilled by every cell of the plate

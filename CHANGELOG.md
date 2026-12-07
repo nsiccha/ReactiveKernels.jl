@@ -43,6 +43,13 @@ local read as free of the inputs, and a later step reading only that local was
 folded to its value at the preparation point: a wrong value and a zero
 derivative, with no error.
 
+A non-allocating program keeps a scan history with named columns,
+`history = (alpha = 0.0, scaled = 0.0)`, in one lane slot and refills its
+columns on each call, as it already did for a one-column history. Before,
+every call allocated the columns afresh: 5008 bytes per call for a three-state,
+100-step hidden Markov probability law. A gradient prepared from it reads an
+owned copy of the columns and refuses a call of another length.
+
 ## 0.1.568
 
 A record entry's gradient (`cpp_source(...; runtime = :portable, gradient)`
