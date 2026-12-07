@@ -52,8 +52,13 @@ _cpp_portable_runtime() = _cpp_inline_hint() * raw"""
 #include <type_traits>
 #include <initializer_list>
 namespace rk_cpp {
+// Each array the call allocates is one block: this owner header, padded to the
+// strictest fundamental alignment, then the elements (`data`). One allocation
+// and one free per array; the owners link the call's blocks newest first.
 struct owner { void* data; owner* next; };
 struct context { int error; owner* first; };
+constexpr size_t owner_header = (sizeof(owner) + alignof(std::max_align_t) - 1)
+                                / alignof(std::max_align_t) * alignof(std::max_align_t);
 inline int64_t checked_size_add(context& ctx, int64_t a, int64_t b) {
   if (ctx.error) return 0;
   if (a < 0 || b < 0 || a > INT64_MAX - b) { ctx.error = 8; return 0; }
@@ -63,7 +68,7 @@ inline void release(context& ctx) {
   owner* current = ctx.first;
   while (current) {
     owner* next = current->next;
-    std::free(current->data); std::free(current); current = next;
+    std::free(current); current = next;
   }
   ctx.first = nullptr;
 }
@@ -89,7 +94,7 @@ template<class... R> void release_to(context& ctx, owner* mark, const R&... root
     owner* current = *link;
     if ((holds(roots, current->data) || ...)) { link = &current->next; continue; }
     *link = current->next;
-    std::free(current->data); std::free(current);
+    std::free(current);
   }
 }
 template<class T> struct array;
@@ -159,10 +164,12 @@ template<class T> array<T> filled(context& ctx, int64_t n, T value) {
     ctx.error = 2; return {nullptr, 0};
   }
   if (n == 0) return {nullptr, 0};
-  owner* slot = static_cast<owner*>(std::malloc(sizeof(owner)));
-  if (!slot) { ctx.error = 5; return {nullptr, 0}; }
-  T* data = static_cast<T*>(std::malloc(static_cast<size_t>(n) * sizeof(T)));
-  if (!data) { std::free(slot); ctx.error = 5; return {nullptr, 0}; }
+  size_t bytes = static_cast<size_t>(n) * sizeof(T);
+  if (bytes > SIZE_MAX - owner_header) { ctx.error = 2; return {nullptr, 0}; }
+  unsigned char* block = static_cast<unsigned char*>(std::malloc(owner_header + bytes));
+  if (!block) { ctx.error = 5; return {nullptr, 0}; }
+  owner* slot = reinterpret_cast<owner*>(block);
+  T* data = reinterpret_cast<T*>(block + owner_header);
   slot->data = data; slot->next = ctx.first; ctx.first = slot;
   for (int64_t i = 0; i < n; ++i) data[i] = value;
   return {data, n};

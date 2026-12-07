@@ -16,6 +16,20 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.565
+
+Code that `cpp_source(...; runtime = :portable)` emits allocates each
+temporary array with one `malloc` and releases it with one `free`, instead of
+two each: the array's bookkeeping header now sits in the same block, in front
+of the elements. Emitted signatures, results, status codes and the release of
+each loop iteration's temporaries are unchanged, and peak storage is the same
+on 64-bit hosts (the 16-byte header replaces a separate 16-byte record). An
+array whose size plus that header overflows `size_t` returns status 2, like
+an array too large for its element count. On EpiNow2's exported model the
+value call makes 19-41 `malloc` calls instead of 38-82, its gradient about
+10% fewer allocator calls in all, and gradient time falls to a geometric mean
+of 0.95 of before over 42 cases; values and gradients are bit-identical.
+
 ## 0.1.564
 
 `cpp_source(...; runtime = :portable, gradient)` and `cpp_entry` write a
