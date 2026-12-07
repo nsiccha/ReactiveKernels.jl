@@ -67,6 +67,17 @@ end
 @kernel cb_record(t::Tuple{Float64,Float64}) = begin
     y = t[1] * t[2]
 end
+# A record-ABI gradient entry: a data matrix times the active vector.
+@kernel cb_basis(q::Vector{Float64}, basis::Matrix{Float64}, s::Float64) = begin
+    lp = begin
+        noise = basis * q
+        t = 0.0
+        for i in 1:length(noise)
+            t += noise[i] * noise[i]
+        end
+        -0.5 * s * t
+    end
+end
 # Record-ABI entries: tuples, named tuples, matrices and several WANTs.
 include("fixtures/cpp_aggregate_kernels.jl")
 @kernel cb_mask(a::Matrix{Float64}, b::Matrix{Bool}, t::Float64) = begin
@@ -98,6 +109,7 @@ record_entries() = [
 gradient_entries() = [
     cpp_entry(cb_density; want = :lp, name = :cb_density, gradient = (:q, :w)),
     cpp_entry(cb_single; want = :y, name = :cb_single, gradient = (:x, :c)),
+    cpp_entry(cb_basis; want = :lp, name = :cb_basis, gradient = (:q, :s)),
 ]
 
 const EXPORT = joinpath(pkgdir(ReactiveKernels), "benchmark", "cpp_export")
@@ -228,6 +240,10 @@ show_gradient("density", f("cb_density_gradient")(list(q = c(0.5, 1.5, 2.5), w =
 show_gradient("density_empty", f("cb_density_gradient")(list(q = numeric(0), w = 2, n = 4L, on = FALSE)))
 fails("density_domain", f("cb_density_gradient")(list(q = c(-1, 1), w = 2, n = 4L, on = TRUE)))
 show_gradient("single", f("cb_single_gradient")(list(x = c(0.5, 1.5), c = 3)))
+basis <- matrix(c(0.5, 1.5, -2, 0.1, -1, 0.25, 1, 0.2, 2, -0.5, 0.75, 0.3), 4, 3)
+out("basis", f("cb_basis")(list(q = c(0.3, -1.2, 0.8), basis = basis, s = 1.5)))
+show_gradient("basis", f("cb_basis_gradient")(list(q = c(0.3, -1.2, 0.8), basis = basis, s = 1.5)))
+fails("basis_shape", f("cb_basis_gradient")(list(q = c(1, 2), basis = basis, s = 1)))
 """
 
 # Lines `key|value|class` or `key|message` from an R or Node check.
@@ -270,6 +286,17 @@ function record_checks(t, host)
         @test numbers(t, "scan_shrunk") ≈ native(cb_scan, :ys, [1.0, 2.0], 0.5) rtol = 1e-15
         @test numbers(t, "scan_grown") ≈ native(cb_scan, :ys, [1.0, 2.0, 3.0, 4.0], 0.5) rtol = 1e-15
     end
+end
+
+# The record-ABI gradient binding of `cb_basis`, against the closed forms.
+const BASIS = [0.5 -1.0 2.0; 1.5 0.25 -0.5; -2.0 1.0 0.75; 0.1 0.2 0.3]
+function check_basis(t, number, numbers)
+    q, s = [0.3, -1.2, 0.8], 1.5
+    @test number(t, "basis") ≈ native(cb_basis, :lp, q, BASIS, s) rtol = 1e-14
+    @test number(t, "basis_value") == number(t, "basis")
+    @test numbers(t, "basis_dq") ≈ -s .* (BASIS' * (BASIS * q)) rtol = 1e-13
+    @test number(t, "basis_ds") ≈ -0.5 * sum(abs2, BASIS * q) rtol = 1e-14
+    @test t["basis_shape"][1] == "RK entry 'cb_basis_gradient' failed with status 1 (input shape)"
 end
 
 @testset "cpp_source bindings" begin
@@ -321,6 +348,17 @@ end
         "[\"small\", { kind: \"i32\", at: 4 }], [\"value\", { kind: \"f32\", at: 8 }]] }]", named)
     @test occursin("[\"empty\", { tuple: true, fields: [] }]", named)
     @test occursin("{ kind: \"f64\", at: 0, dims: 2 }", cpp_wasm_bindings(record_entries()[3]).js)
+    # A record entry's gradient binding takes the same input record.
+    rb = cpp_r_bindings(gradients[3])
+    @test occursin("SEXP rk_r_cb_basis_gradient(SEXP inputs) {\n    int protections = 0;\n    cb_basis_inputs a;\n" *
+        "    memset(&a, 0, sizeof a);\n    rk_r_cb_basis_read(inputs, &a, &protections);", rb)
+    @test occursin("    rk_r_status(cb_basis_gradient(&a, &value, d0, &d1), \"cb_basis_gradient\");", rb)
+    @test occursin("{\"rk_r_cb_basis_gradient\", (DL_FUNC) &rk_r_cb_basis_gradient, 1},",
+        cpp_r_registration(gradients[3]; package = "rktest"))
+    wb = cpp_wasm_bindings(gradients[3])
+    @test occursin("__attribute__((export_name(\"cb_basis_gradient\"))) int rk_wasm_cb_basis_gradient(const cb_basis_inputs *inputs, " *
+        "double* value, double* rk_q_gradient, double* rk_s_gradient) {\n  return cb_basis_gradient(inputs, value, rk_q_gradient, rk_s_gradient);\n}", wb.c)
+    @test occursin("sizes: [48, 8] }, gradient: [\"q\", \"s\"] },", wb.js)
     @test_throws ArgumentError cpp_r_bindings([values[1], gradients[1]])
     # Generated symbols must remain distinct in C and the JS export table.
     @test_throws ArgumentError cpp_wasm_bindings([gradients[1],
@@ -548,6 +586,7 @@ end
                 @test number(t, "single_value") == Float64(native(cb_single, :y, x, c))
                 @test numbers(t, "single_dx") ≈ Float64.(2c .* x) rtol = 1e-7
                 @test number(t, "single_dc") ≈ Float64(sum(abs2, x)) rtol = 1e-7
+                check_basis(t, number, numbers)
             end
         end
     end
@@ -688,6 +727,11 @@ if (gradient) {
   fails('density_gradient_domain', () => rk.cb_density_gradient({ q: [-1, 1], w: 2, n: 4, on: true }));
   const s = rk.cb_single_gradient({ x: [0.5, 1.5], c: 3 });
   out('single_value', s.value); out('single_dx', s.gradient.x); out('single_dc', s.gradient.c);
+  const basis = { data: [0.5, 1.5, -2, 0.1, -1, 0.25, 1, 0.2, 2, -0.5, 0.75, 0.3], rows: 4, cols: 3 };
+  out('basis', rk.cb_basis({ q: [0.3, -1.2, 0.8], basis, s: 1.5 }));
+  const b = rk.cb_basis_gradient({ q: [0.3, -1.2, 0.8], basis, s: 1.5 });
+  out('basis_value', b.value); out('basis_dq', b.gradient.q); out('basis_ds', b.gradient.s);
+  fails('basis_shape', () => rk.cb_basis_gradient({ q: [1, 2], basis, s: 1 }));
 }
 """)
             text = read(`$node $driver $module_path`, String)
@@ -741,6 +785,7 @@ if (gradient) {
                 @test only(bits("single_value")) == Float64(native(cb_single, :y, x, 3.0f0))
                 @test bits("single_dx") ≈ Float64.(6.0f0 .* x) rtol = 1e-7
                 @test only(bits("single_dc")) ≈ Float64(sum(abs2, x)) rtol = 1e-7
+                check_basis(t, (t, key) -> only(bits(key)), (t, key) -> bits(key))
             end
         end
     end

@@ -40,6 +40,57 @@ end
 @kernel ge_tuple(t::Tuple{Float64,Float64}) = begin
     y = t[1] * t[2]
 end
+# Record-ABI entries (a matrix or tuple input): a data matrix times the active
+# vector, as an `@rkppl` program's GP basis times its coefficients (snag
+# cpp-source-gradi-ca37cee2), and an active vector beside a tuple.
+@kernel ge_basis(q::Vector{Float64}, basis::Matrix{Float64}, s::Float64) = begin
+    lp = begin
+        noise = basis * q
+        t = 0.0
+        for i in 1:length(noise)
+            t += noise[i] * noise[i]
+        end
+        -0.5 * s * t
+    end
+end
+@kernel ge_pair(pair::Tuple{Float64,Vector{Float64}}, q::Vector{Float64}, on::Bool) = begin
+    lp = begin
+        t = 0.0
+        for i in 1:length(q)
+            t += pair[2][i] * q[i] * q[i]
+        end
+        on ? pair[1] * t : t
+    end
+end
+@kernel ge_two(q::Vector{Float64}, basis::Matrix{Float64}) = begin
+    a = sum(q)
+    b = sum(basis * q)
+end
+
+# The C layouts of the record entries' inputs and outputs (cpp_header).
+struct GeVector
+    data::Ptr{Float64}
+    length::Int64
+end
+struct GeMatrix
+    data::Ptr{Float64}
+    rows::Int64
+    cols::Int64
+end
+struct GeBasisInputs
+    q::GeVector
+    basis::GeMatrix
+    s::Float64
+end
+struct GePair
+    item_1::Float64
+    item_2::GeVector
+end
+struct GePairInputs
+    pair::GePair
+    q::GeVector
+    on::Bool
+end
 
 const GE_PREPARED = Dict{Any,Any}()
 native(spec, args...) = get!(() -> prepare(spec; want = :lp), GE_PREPARED, spec)(args...)
@@ -81,6 +132,34 @@ ge_dq(q, w, n, on) = [w * digamma(q[i] + 3) - (on && i == 1 ? 2n * q[1] : 0.0) f
     @test_throws CppEmissionError cpp_source(ge_vector; want = :r, runtime = :portable, gradient = :q)
     @test_throws CppEmissionError cpp_source(ge_tuple; want = :y, runtime = :portable, gradient = :t)
 
+    # Record inputs: the gradient entry takes the primal's input record, and
+    # the helper Enzyme differentiates takes each field of it as its own
+    # argument, the matrix constant.
+    basis = cpp_source(ge_basis; want = :lp, name = :geb, runtime = :portable, gradient = (:q, :s))
+    gradient_line = "int geb_gradient(const geb_inputs* rk_inputs, double* rk_result_data, double* rk_q_gradient, double* rk_s_gradient);"
+    @test occursin("int geb(const geb_inputs* rk_inputs, geb_outputs* rk_outputs);\n" * gradient_line, cpp_header(basis))
+    @test occursin("enzyme_dup, rk_inputs->rk_q.data, rk_q_gradient, enzyme_const, rk_inputs->rk_q.length, " *
+        "enzyme_const, rk_inputs->rk_basis.data, enzyme_const, rk_inputs->rk_basis.rows, " *
+        "enzyme_const, rk_inputs->rk_basis.cols, enzyme_dup, &rk_s_input, rk_s_gradient, ", basis)
+    @test occursin("if (rk_inputs == nullptr) return 1;", basis)
+    # The primal is the value-only source's, unchanged.
+    primal = cpp_source(ge_basis; want = :lp, name = :geb, runtime = :portable)
+    k = findfirst("#ifndef RK_CPP_ENZYME_GRADIENT_DECLARATIONS", basis)
+    @test replace(basis[1:(first(k) - 1)], gradient_line * "\n" => "") == primal
+    @test basis == cpp_source(ge_basis; want = :lp, name = :geb, runtime = :portable, gradient = (:q, :s))
+    e = cpp_entry(ge_basis; want = :lp, name = :geb, gradient = (:q, :s))
+    @test e.source == basis && sprint(show, e) == "CppEntry(:geb, record ABI, gradient = (q, s))"
+    @test e.gradient == [:q => "rk_q_gradient", :s => "rk_s_gradient"]
+    pair = cpp_source(ge_pair; want = :lp, name = :gpair, runtime = :portable, gradient = :q)
+    @test occursin("int gpair_gradient(const gpair_inputs* rk_inputs, double* rk_result_data, double* rk_q_gradient);", cpp_header(pair))
+    @test occursin("enzyme_const, &rk_pair_item_1_input, enzyme_const, rk_inputs->rk_pair.item_2.data, " *
+        "enzyme_const, rk_inputs->rk_pair.item_2.length, enzyme_dup, rk_inputs->rk_q.data, rk_q_gradient, ", pair)
+    # An active matrix or tuple, several WANTs and a matrix WANT are refused.
+    @test_throws CppEmissionError cpp_source(ge_basis; want = :lp, runtime = :portable, gradient = :basis)
+    @test_throws CppEmissionError cpp_source(ge_pair; want = :lp, runtime = :portable, gradient = :pair)
+    @test_throws CppEmissionError cpp_source(ge_two; want = (:a, :b), runtime = :portable, gradient = :q)
+    @test_throws CppEmissionError cpp_source(ge_pair; want = :lp, runtime = :portable, gradient = :on)
+
     plugin = get(ENV, "RK_CPP_ENZYME_PLUGIN", "")
     clang = Sys.which(get(ENV, "RK_CPP_ENZYME_CLANG", "clang++-21"))
     opt = Sys.which(get(ENV, "RK_CPP_ENZYME_OPT", "opt-21"))
@@ -93,7 +172,7 @@ ge_dq(q, w, n, on) = [w * digamma(q[i] + 3) - (on && i == 1 ? 2n * q[1] : 0.0) f
     mktempdir() do dir
         file = joinpath(dir, "entries.cpp")
         # The sources are one translation unit, as a consumer includes them.
-        write(file, model * ordered * model32 * plain)
+        write(file, model * ordered * model32 * plain * basis * pair)
         run(`$clang -std=c++17 -O2 -fPIC -fno-exceptions $flags -S -emit-llvm $file -o $(joinpath(dir, "p.ll"))`)
         ok = success(pipeline(`$opt -load-pass-plugin=$plugin -passes=preserve-nvvm,enzyme -S $(joinpath(dir, "p.ll")) -o $(joinpath(dir, "e.ll"))`;
             stderr = joinpath(dir, "enzyme.log")))
@@ -109,7 +188,8 @@ ge_dq(q, w, n, on) = [w * digamma(q[i] + 3) - (on && i == 1 ? 2n * q[1] : 0.0) f
         # Nothing but the entries is exported: the `digamma`s stay internal.
         exported = filter(l -> occursin(r" T ", l), readlines(`nm -D --defined-only $library`))
         @test sort!([split(l)[end] for l in exported]) ==
-            ["ge", "ge32", "ge32_gradient", "ge_gradient", "gp", "gp_gradient", "gw", "gw_gradient"]
+            ["ge", "ge32", "ge32_gradient", "ge_gradient", "geb", "geb_gradient", "gp", "gp_gradient",
+             "gpair", "gpair_gradient", "gw", "gw_gradient"]
         handle = Libdl.dlopen(library)
         try
             ge, ge_gradient = Libdl.dlsym(handle, :ge), Libdl.dlsym(handle, :ge_gradient)
@@ -165,6 +245,60 @@ ge_dq(q, w, n, on) = [w * digamma(q[i] + 3) - (on && i == 1 ? 2n * q[1] : 0.0) f
             @test value[] == native(ge_plain, q, s)
             @test dq == 2s .* q
             @test ds[] ≈ sum(abs2, q) rtol = 1e-15
+
+            # Record inputs, against the closed forms and the primal.
+            geb, geb_gradient = Libdl.dlsym(handle, :geb), Libdl.dlsym(handle, :geb_gradient)
+            B = [0.5 -1.0 2.0; 1.5 0.25 -0.5; -2.0 1.0 0.75; 0.1 0.2 0.3]
+            for (q, s) in (([0.3, -1.2, 0.8], 1.5), ([1.0, 2.0, -3.0], 0.25))
+                inputs = GC.@preserve q B Ref(GeBasisInputs(GeVector(pointer(q), 3), GeMatrix(pointer(B), 4, 3), s))
+                value, dq, ds, out = Ref(NaN), fill(NaN, 3), Ref(NaN), Ref(NaN)
+                GC.@preserve q B begin
+                    @test ccall(geb_gradient, Cint, (Ref{GeBasisInputs}, Ref{Float64}, Ptr{Float64}, Ref{Float64}),
+                        inputs, value, dq, ds) == 0
+                    @test ccall(geb, Cint, (Ref{GeBasisInputs}, Ref{Float64}), inputs, out) == 0
+                end
+                @test value[] === out[]
+                @test value[] ≈ native(ge_basis, q, B, s) rtol = 1e-14
+                @test dq ≈ -s .* (B' * (B * q)) rtol = 1e-13
+                @test ds[] ≈ -0.5 * sum(abs2, B * q) rtol = 1e-14
+            end
+            # Empty extents: no rows, then no coefficients.
+            for (q, E) in ((Float64[1.0, 2.0], zeros(0, 2)), (Float64[], zeros(3, 0)))
+                inputs = GC.@preserve q E Ref(GeBasisInputs(GeVector(pointer(q), length(q)), GeMatrix(pointer(E), size(E)...), 2.0))
+                value, dq, ds = Ref(NaN), fill(NaN, length(q)), Ref(NaN)
+                GC.@preserve q E @test ccall(geb_gradient, Cint, (Ref{GeBasisInputs}, Ref{Float64}, Ptr{Float64}, Ref{Float64}),
+                    inputs, value, dq, ds) == 0
+                @test value[] == 0.0 && all(iszero, dq) && ds[] == 0.0
+            end
+            # A product of mismatched sizes: the shape error, the value kept,
+            # the derivatives zero; a null input record or value: status 1.
+            q = [1.0, 2.0]
+            inputs = GC.@preserve q B Ref(GeBasisInputs(GeVector(pointer(q), 2), GeMatrix(pointer(B), 4, 3), 1.0))
+            value, dq, ds = Ref(-1.0), fill(7.0, 2), Ref(7.0)
+            status = GC.@preserve q B ccall(geb_gradient, Cint, (Ref{GeBasisInputs}, Ref{Float64}, Ptr{Float64}, Ref{Float64}),
+                inputs, value, dq, ds)
+            @test status != 0 && value[] == -1.0 && dq == [0.0, 0.0] && ds[] == 0.0
+            @test ccall(geb_gradient, Cint, (Ptr{Cvoid}, Ref{Float64}, Ptr{Float64}, Ref{Float64}),
+                C_NULL, value, dq, ds) == 1
+            @test GC.@preserve q B ccall(geb_gradient, Cint, (Ref{GeBasisInputs}, Ptr{Float64}, Ptr{Float64}, Ref{Float64}),
+                inputs, C_NULL, dq, ds) == 1
+
+            gpair_gradient = Libdl.dlsym(handle, :gpair_gradient)
+            p2, q = [0.5, -1.0, 2.0], [1.5, 0.25, -0.75]
+            for on in (true, false)
+                inputs = GC.@preserve p2 q Ref(GePairInputs(GePair(3.0, GeVector(pointer(p2), 3)), GeVector(pointer(q), 3), on))
+                value, dq = Ref(NaN), fill(NaN, 3)
+                GC.@preserve p2 q @test ccall(gpair_gradient, Cint, (Ref{GePairInputs}, Ref{Float64}, Ptr{Float64}),
+                    inputs, value, dq) == 0
+                @test value[] ≈ native(ge_pair, (3.0, p2), q, on) rtol = 1e-15
+                @test dq ≈ (on ? 3.0 : 1.0) .* 2 .* p2 .* q rtol = 1e-15
+            end
+            # Past the tuple's vector: the bounds error.
+            inputs = GC.@preserve p2 q Ref(GePairInputs(GePair(3.0, GeVector(pointer(p2), 2)), GeVector(pointer(q), 3), true))
+            value, dq = Ref(-1.0), fill(7.0, 3)
+            GC.@preserve p2 q @test ccall(gpair_gradient, Cint, (Ref{GePairInputs}, Ref{Float64}, Ptr{Float64}),
+                inputs, value, dq) == 3
+            @test value[] == -1.0 && dq == zeros(3)
         finally
             Libdl.dlclose(handle)
         end

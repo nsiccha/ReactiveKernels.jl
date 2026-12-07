@@ -5,7 +5,9 @@ selects a record interface:
 `int name(const name_inputs* inputs, name_outputs* outputs)`.
 Existing scalar/vector-only calls keep the signatures in [C++ source](cpp.md). Use
 `cpp_header(source)` for the matching C header, or
-`cpp_header(spec; kwargs...)` with the same options as `cpp_source`.
+`cpp_header(spec; kwargs...)` with the same options as `cpp_source`. With one
+scalar WANT, `gradient` adds an entry that takes the same input record
+([C++ gradient entries](cpp-gradient.md#Record-inputs)).
 
 ```@example cppaggregate
 using ReactiveKernels

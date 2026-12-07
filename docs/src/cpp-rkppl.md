@@ -110,7 +110,10 @@ such as status 2 for a point of the wrong length, the value is unchanged and
 the derivative is zero. The data, and what the data entry computes from them,
 stay constant, so naming one of them in `gradient`, or asking the data entry
 for a gradient, is refused. The entry needs `runtime = :portable` and one
-scalar `want`, such as `:sampler` or `:prior`.
+scalar `want`, such as `:sampler` or `:prior`. A matrix the data entry
+computes, such as a basis that a parameter vector multiplies, makes the
+entries take their inputs as a record; the gradient entry then takes that
+record too (ReactiveKernels 0.1.564 and later).
 
 ReactiveKernels writes no derivative here: static Enzyme differentiates the
 entry's own code, so the source compiles only with the Enzyme plugin
