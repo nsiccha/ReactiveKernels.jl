@@ -16,6 +16,30 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.1.367
+
+The `:observations` query returns a number that a dotted `@plate` cell shares
+across its indices as that number again. Over a ragged plate,
+`y[i] .~ Normal.(m, sigma)` gives `obs.y.scale == sigma`, and
+`y[i] .~ Normal.(a, sigma)` gives a number for both `location` and `scale`,
+as do Student t and LogNormal cells and a number bound as data. Named
+parameters computed from such a number are numbers too:
+`y[i] .~ BernoulliLogit.(a)` gives a number for `logit` and `probability`,
+and `t[i] .~ Exponential.(s)` one for `scale`. From 0.1.290 on, the cell
+read every argument through a per-index column so that a shared vector
+broadcasts against each index's response, and these arguments came back as
+one copy per index: `[0.8, 0.8, 0.8]` for three indices, an empty
+vector for none. An argument that varies by index (`m`, `dose[i] * sigma`)
+keeps one value per index, and so does a shared array. Densities, their
+derivatives and the other queries are unchanged.
+
+Because the shared number no longer comes through a column over the
+response's indices, a binding that leaves the cell's response absent now
+answers `:observations`, as its refusal of the other presets advises: a
+prediction design that omits `yraw`, for a `y` gathered from it, gives the
+per-index locations and the shared scale. Before, the column read the absent
+`y`, and the query refused.
+
 ## 0.1.366
 
 A top-level `@scan` seed or step takes a function passed as a value and a
