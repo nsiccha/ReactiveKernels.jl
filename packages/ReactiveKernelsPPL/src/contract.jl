@@ -7270,10 +7270,16 @@ function _validate_cell_broadcast_data(plan::StructuralPlan, r::LikelihoodSpec)
             columns[r.thresholds] = fill(columns[r.thresholds], size(columns[r.response]))
             checked = _with(checked; thresholds = ThresholdRows(r.thresholds))
         end
+        # The narrowed structure is the same at every index and in every
+        # binding of this lowering: interned, as binding interns the fields it
+        # rebuilds, the analyses keyed by it are computed once instead of
+        # adding entries per index on every binding until the cache starts
+        # over. Its columns are this index's alone, so axes recorded for them
+        # would never be read again.
         current = _with(plan; columns = Dict{Symbol,ColumnData}(columns),
-            responses = [checked], indexed_observations = setdiff(plan.indexed_observations, (r.response,)))
-        # `current` is this index's alone (its `responses` and columns are
-        # new), so axes recorded for it would never be read again.
+            responses = _interned(plan, :responses, [checked]),
+            indexed_observations = _interned_names(plan, :indexed_observations,
+                setdiff(plan.indexed_observations, (r.response,))))
         _without_data_facts(_validate_response_cell, plan, r, checked, current, cell)
     end
     return nothing

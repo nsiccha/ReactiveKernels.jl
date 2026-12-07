@@ -505,6 +505,8 @@ function _interned(plan::StructuralPlan, id::Tuple, value)
 end
 _interned(plan::StructuralPlan, kind::Symbol, items::Vector, value = items) =
     _interned(plan, (kind, _sequence_id(plan, kind, items)), value)
+_interned_names(plan::StructuralPlan, kind::Symbol, names::AbstractSet{Symbol}) =
+    _interned(plan, (kind, _names_id(plan, names)), names)
 
 # ── Values of one binding ───────────────────────────────────────────
 #
