@@ -647,4 +647,50 @@ end
     wc = prepare(copy_read_whole; have = ports, want = :density, bound)
     @test [kc(u, cell) for cell in eachindex(y)] ≈ wc(u)
 end
+
+function sim_len_helper(x, s)
+    out = similar(x, length(x))
+    for i in firstindex(x):lastindex(x)
+        out[i] = sin(x[i] * s)
+    end
+    out
+end
+function sim_typed_mat_helper(M, s)
+    out = similar(M, Float64, size(M, 1), 2)
+    for g in axes(M, 1)
+        out[g, :] = [M[g, 1] + s, M[g, 2] * s]
+    end
+    out
+end
+function multi_eachindex_helper(x, y)
+    out = similar(x, Float64, length(x))
+    for i in eachindex(x, y)
+        out[i] = x[i] - 2 * y[i]
+    end
+    out
+end
+@kernel sim_len_kernel(x::Vector{Float64}, y::Vector{Float64}, M::Matrix{Float64},
+                       idx::Vector{Int}, s::Float64) = begin
+    a = sim_len_helper(x, s)
+    b = multi_eachindex_helper(x, y)
+    c = sim_typed_mat_helper(M, s)
+    vals = plate(idx) do i
+        a[i] + b[i] + c[i, 1] + c[i, 2]
+    end
+    return vals
+end
+
+@testset "similar(x, [T,] length(x), m...), firstindex:lastindex, and multi-arg eachindex" begin
+    @test RK._cell_position_proof(typeof(sim_len_helper), Any[Vector{Float64}, Float64]) !== nothing
+    @test RK._cell_position_proof(typeof(sim_typed_mat_helper), Any[Matrix{Float64}, Float64]) !== nothing
+    @test RK._cell_position_proof(typeof(multi_eachindex_helper), Any[Vector{Float64}, Vector{Float64}]) !== nothing
+    x, y = [0.2, -0.5, 1.1, 0.7], [0.4, 0.1, -0.3, 0.9]
+    M = [1.0 2.0; -0.5 0.3; 0.8 -1.2; 0.4 0.5]
+    idx = [1, 2, 3, 4]
+    cell_spec = plate_cell(sim_len_kernel, :vals; index = :cell, locality = :error)
+    kc = prepare(cell_spec; exemplars = (x, y, M, idx, 1.3, 1))
+    kw = prepare(sim_len_kernel)
+    @test isapprox([kc(x, y, M, idx, 1.3, i) for i in eachindex(idx)], kw(x, y, M, idx, 1.3))
+    @test_throws DimensionMismatch kc(x, y[1:3], M, idx, 1.3, 1)
+end
 end

@@ -63,7 +63,12 @@ struct _CellPositionMap
     # The result's axes after its rows, for an array result built row by row:
     # `(:const, m)` or `(:size, input, axis)`. Empty for a vector result.
     extents::Vector{Tuple{Symbol,Vararg{Int}}}
+    # Whether every source must share one axis length (`eachindex(x, y...)`),
+    # throwing `DimensionMismatch` on mismatch instead of `zip`'s minimum.
+    equal_sources::Bool
 end
+_CellPositionMap(sources, checks, matrices, extents) =
+    _CellPositionMap(sources, checks, matrices, extents, false)
 
 struct _PMFail <: Exception end
 struct _PMRestart <: Exception end
@@ -90,15 +95,20 @@ _PMValue(kind::Symbol) = _PMValue(kind, nothing)
 Base.:(==)(a::_PMValue, b::_PMValue) = a.kind === b.kind && isequal(a.data, b.data)
 Base.hash(a::_PMValue, h::UInt) = hash(a.data, hash(a.kind, hash(:_PMValue, h)))
 
-# Iterator descriptors: `(:positions, j)`, `(:over, j)`, `(:enumerate, d)` and
-# `(:zip, ds)`. The sources are the arguments whose positions are iterated.
+# Iterator descriptors: `(:positions, j)`, `(:eachindex_many, js)`, `(:over, j)`,
+# `(:enumerate, d)` and `(:zip, ds)`. The sources are the arguments whose
+# positions are iterated.
 _pm_sources(d) = _symbol_in(d[1], (:positions, :over)) ? Int[d[2]] :
+    d[1] === :eachindex_many ? unique(Int[j for j in d[2]]) :
     d[1] === :enumerate ? _pm_sources(d[2]) :
     unique!(reduce(vcat, map(_pm_sources, d[2]); init = Int[])::Vector{Int})
-_pm_element(d) = d[1] === :positions ? _PMValue(:pos) :
+_pm_element(d) = _symbol_in(d[1], (:positions, :eachindex_many)) ? _PMValue(:pos) :
     d[1] === :over ? _PMValue(:elem, d[2]) :
     d[1] === :enumerate ? _PMValue(:tuple, Any[_PMValue(:pos), _pm_element(d[2])]) :
     _PMValue(:tuple, Any[_pm_element(x) for x in d[2]])
+_pm_equal_sources(d) = d[1] === :eachindex_many ||
+    (d[1] === :enumerate && _pm_equal_sources(d[2])) ||
+    (d[1] === :zip && any(_pm_equal_sources, d[2]))
 
 mutable struct _PMState
     types::Vector{Any}         # the analyzed helper's argument types
@@ -444,6 +454,13 @@ function _pm_call(st::_PMState, fr::_PMFrame, f::_PMValue, args::Vector{_PMValue
     fr.iteration ? _pm_iteration_call(st, fr, fv, args) : _pm_outer_call(st, fr, fv, args)
 end
 
+function _pm_similar_dims(args::Vector{_PMValue})
+    length(args) >= 2 || return nothing
+    has_type = _pm_typelike(args[2]) && !(args[2].kind === :const && args[2].data isa Integer)
+    dims = has_type ? @view(args[3:end]) : @view(args[2:end])
+    !isempty(dims) && dims[1].kind === :len ? (has_type, dims) : nothing
+end
+
 # Outside an iteration: the iterator, the closure, the result's construction
 # and wrappers. Anything else has no proven row form.
 function _pm_outer_call(st::_PMState, fr::_PMFrame, fv, args::Vector{_PMValue})
@@ -452,12 +469,24 @@ function _pm_outer_call(st::_PMState, fr::_PMFrame, fv, args::Vector{_PMValue})
     if fv === Base.eachindex && n == 1 && param(1)
         _pm_linear_iterated!(st, args[1].data)
         return _PMValue(:iter, (:positions, args[1].data))
+    elseif fv === Base.eachindex && n >= 2 && all(k -> param(k), 1:n)
+        js = Int[args[k].data for k in 1:n]
+        foreach(j -> _pm_linear_iterated!(st, j), js)
+        return _PMValue(:iter, (:eachindex_many, js))
     elseif fv === Base.axes && n == 2 && param(1) && args[2].kind === :const && args[2].data == 1
         _pm_iterated!(st, args[1].data)
         return _PMValue(:iter, (:positions, args[1].data))
     elseif fv === Base.length && n == 1 && param(1)
         # A matrix's length is not its row count.
         _pm_matrix(st, args[1].data) && return _pm_shared_call!(st, fv, args)
+        return _PMValue(:len, args[1].data)
+    elseif fv === Base.firstindex && n == 1 && param(1) && !_pm_matrix(st, args[1].data)
+        _pm_position!(st, args[1].data)
+        _pm_require!(st, args[1].data, :standard)
+        return _PMValue(:const, 1)
+    elseif fv === Base.lastindex && n == 1 && param(1) && !_pm_matrix(st, args[1].data)
+        _pm_position!(st, args[1].data)
+        _pm_require!(st, args[1].data, :standard)
         return _PMValue(:len, args[1].data)
     elseif fv === Base.:(:) && n == 2 && args[1].kind === :const && args[1].data === 1 &&
             args[2].kind === :len
@@ -494,11 +523,22 @@ function _pm_outer_call(st::_PMState, fr::_PMFrame, fv, args::Vector{_PMValue})
         j = args[1].data
         _pm_position!(st, j)
         return _pm_prealloc!(st, j, _pm_matrix(st, j) ? [_PMValue(:extent, (j, 2))] : (), false)
-    elseif fv === Base.similar && n in (2, 3) && args[end].kind === :len &&
-            (n == 2 || _pm_typelike(args[2]))
-        args[1].kind === :param && _pm_whole!(st, args[1].data)
-        args[1].kind in (:param, :const, :typeval) || _pm_fail()
-        return _pm_prealloc!(st, args[end].data, (), false)
+    elseif fv === Base.similar && _pm_similar_dims(args) !== nothing
+        has_type, dims = _pm_similar_dims(args)
+        if args[1].kind === :param
+            j1 = args[1].data
+            if !(j1 in st.whole)
+                if j1 == dims[1].data || j1 in st.iterated
+                    _pm_position!(st, j1)
+                    has_type || _pm_require!(st, j1, :eltype)
+                else
+                    _pm_whole!(st, j1)
+                end
+            end
+        elseif !(args[1].kind in (:const, :typeval))
+            _pm_fail()
+        end
+        return _pm_prealloc!(st, dims[1].data, @view(dims[2:end]), false)
     elseif fv in (Base.zeros, Base.ones) && n >= 1
         # `zeros(T, size(x, 1), m...)`: every entry holds its fill value.
         dims = _pm_typelike(args[1]) && !(args[1].kind === :const && args[1].data isa Integer) ?
@@ -827,7 +867,11 @@ function _pm_loop(st::_PMState, fr::_PMFrame)
     accumulator = get(fr.slots, acc, nothing)
     accumulator !== nothing && accumulator.kind === :acc || _pm_fail()
     prealloc = accumulator.data isa Tuple
-    prealloc && _pm_sources(desc) != Int[accumulator.data[2]] && _pm_fail()
+    if prealloc
+        srcs = _pm_sources(desc)
+        (_pm_equal_sources(desc) ? (accumulator.data[2] in srcs) : (srcs == Int[accumulator.data[2]])) ||
+            _pm_fail()
+    end
     body = head+1:step-1
     # The head's element and state; the step's state is the head's.
     fr.ssa[head] = state
@@ -981,7 +1025,8 @@ function _cell_position_proof(F, types::Vector{Any})
             first(found) === method || return nothing
         end
         return (; positions, sources, checks = sort!(collect(st.checks)), matrices,
-                extents = collect(Tuple{Symbol,Vararg{Int}}, extents))
+                extents = collect(Tuple{Symbol,Vararg{Int}}, extents),
+                equal_sources = _pm_equal_sources(desc))
     end
     nothing
 end
@@ -1010,7 +1055,7 @@ function _cell_position_form(r::Recipe, input_types; outlined = false)
     indices = [Int[] for _ in 1:n]
     _CellForm(:position_map, roles, zeros(Int, n), sources, 0, indices, Any[],
         _cell_direct_reads(indices), nothing, Any[nothing for _ in 1:n], nothing,
-        _CellPositionMap(sources, checks, matrices, extents))
+        _CellPositionMap(sources, checks, matrices, extents, proof.equal_sources))
 end
 
 # ------------------------------------------------------------------ runtime
@@ -1020,6 +1065,13 @@ end
 @inline _cell_position_shape(shape::Tuple) = (Base.OneTo(length(first(shape))),)
 @inline _cell_position_shape(first_shape::Tuple, shapes::Tuple...) =
     (Base.OneTo(minimum(s -> length(first(s)), (first_shape, shapes...))),)
+@inline _cell_position_shape_equal(shape::Tuple) = (Base.OneTo(length(first(shape))),)
+@inline function _cell_position_shape_equal(first_shape::Tuple, shapes::Tuple...)
+    n = length(first(first_shape))
+    all(s -> length(first(s)) == n, shapes) ||
+        throw(DimensionMismatch("all inputs to eachindex must have the same indices"))
+    (Base.OneTo(n),)
+end
 # An array result's full axes: its rows, then its trailing extents.
 @inline _cell_position_extents(shape::Tuple, extents::Tuple) =
     (first(shape), map(Base.OneTo, extents)...)
@@ -1106,7 +1158,8 @@ end
 # (`parts`), then, for an array result, each trailing extent from a literal or
 # an input's shape (`input_shape`, by input id).
 function _cell_position_shape_expr!(e, r::Recipe, f, parts, input_shape)
-    rows = Expr(:call, _cell_ref(:_cell_position_shape), parts...)
+    shape_fn = f.rowmap.equal_sources ? :_cell_position_shape_equal : :_cell_position_shape
+    rows = Expr(:call, _cell_ref(shape_fn), parts...)
     isempty(f.rowmap.extents) && return rows
     d = e.pushdowns
     extents = map(f.rowmap.extents) do x
