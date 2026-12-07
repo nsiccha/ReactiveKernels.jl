@@ -31,6 +31,8 @@ testfiles = [joinpath(@__DIR__, "test_nonallocating.jl"),
              joinpath(@__DIR__, "test_nonallocating_throwing_exemplar.jl"),
              joinpath(@__DIR__, "test_nonallocating_plate_reverse.jl"),
              joinpath(@__DIR__, "test_scan_plate_nonallocating.jl"),
+             joinpath(@__DIR__, "test_branch_regions_nonallocating.jl"),
+             joinpath(@__DIR__, "test_scan_history_columns_nonallocating.jl"),
              joinpath(@__DIR__, "test_reactive_nonallocating.jl"),
              joinpath(root, "packages", "ReactiveKernelsBatchingExamples",
                       "test", "test_batched_nonallocating.jl")]

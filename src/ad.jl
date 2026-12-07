@@ -835,6 +835,9 @@ function _ad_na_walk(node, tainted::Set{Symbol}, have_free::Set{Symbol},
     Meta.isexpr(node, :for, 2) &&
         return _ad_na_walk_loop(node, tainted, have_free, constants, ops, caches,
                                 elided, fold_values)
+    (Meta.isexpr(node, :if) || Meta.isexpr(node, :elseif)) && length(node.args) >= 2 &&
+        return _ad_na_walk_branch(node, tainted, have_free, constants, ops, caches,
+                                  elided, fold_values)
     node_tainted = false
     node_free = true
     new_args = Any[]
@@ -847,6 +850,65 @@ function _ad_na_walk(node, tainted::Set{Symbol}, have_free::Set{Symbol},
         node_free = node_free && arg_free
     end
     Expr(node.head, new_args...), node_tainted, node_free
+end
+
+# A conditional runs one of its arms (a lazy branch lowered from its arms,
+# branch_regions.jl, or a statistics region's two plans). Read in sequence, an
+# arm would start from the locals the other arm left, and after the conditional
+# a local both arms assign would be tainted or free as the arm read last left
+# it: a branch result that one arm computes from the active input and the other
+# sets to a constant would read as free of the inputs, and a step reading only
+# that result would be folded to the value of the seeding call. Each arm is
+# walked from the state after the condition instead. After the conditional, a
+# local an arm assigns is tainted if some arm leaves it tainted or the
+# condition reads the active input, and free of the inputs only if the
+# condition and every arm, and the state before when there is no else arm,
+# leave it free: as for the branch's one operation over all its inputs.
+function _ad_na_walk_branch(node::Expr, tainted::Set{Symbol}, have_free::Set{Symbol},
+                            constants::Tuple, ops::Tuple, caches::Tuple,
+                            elided::Set{Int}, fold_values::Vector{Any})
+    condition, condition_tainted, condition_free =
+        _ad_na_walk(node.args[1], tainted, have_free, constants, ops, caches,
+                    elided, fold_values)
+    assigned = Set{Symbol}()
+    foreach(arm -> _ad_na_assigned!(assigned, arm), node.args[2:end])
+    states = Tuple{Set{Symbol},Set{Symbol}}[]
+    new_args = Any[condition]
+    node_tainted, node_free = condition_tainted, condition_free
+    for arm in node.args[2:end]
+        arm_tainted, arm_free = copy(tainted), copy(have_free)
+        new_arm, arm_value_tainted, arm_value_free =
+            _ad_na_walk(arm, arm_tainted, arm_free, constants, ops, caches,
+                        elided, fold_values)
+        push!(new_args, new_arm)
+        push!(states, (arm_tainted, arm_free))
+        node_tainted = node_tainted || arm_value_tainted
+        node_free = node_free && arm_value_free
+    end
+    length(node.args) == 2 && push!(states, (copy(tainted), copy(have_free)))
+    for name in assigned
+        if condition_tainted || any(state -> name in state[1], states)
+            push!(tainted, name)
+        else
+            delete!(tainted, name)
+        end
+        if condition_free && all(state -> name in state[2], states)
+            push!(have_free, name)
+        else
+            delete!(have_free, name)
+        end
+    end
+    Expr(node.head, new_args...), node_tainted, node_free
+end
+
+# The locals `node` assigns, at any depth.
+_ad_na_assigned!(names::Set{Symbol}, node) = names
+function _ad_na_assigned!(names::Set{Symbol}, node::Expr)
+    node.head === :(=) && node.args[1] isa Symbol && push!(names, node.args[1])
+    node.head === :(=) && Meta.isexpr(node.args[1], :tuple) &&
+        foreach(arg -> arg isa Symbol && push!(names, arg), node.args[1].args)
+    foreach(arg -> _ad_na_assigned!(names, arg), node.args)
+    names
 end
 
 # A loop runs its body once per iteration; the walk of `_ad_na_walk` reads it
@@ -1001,8 +1063,12 @@ Base.@nospecializeinfer _ad_na_concretize_cache(::Nothing, step::Int,
 Base.@nospecializeinfer function _ad_na_concretize_cache(
         @nospecialize(slot::Base.RefValue), step::Int, ::_NonallocLane)
     seeded = slot[]
-    seeded isa Array || return nothing
-    Base.RefValue{typeof(seeded)}(copy(seeded))
+    seeded isa Array && return Base.RefValue{typeof(seeded)}(copy(seeded))
+    # A history's named columns (`_scan_history_columns`), each copied.
+    seeded isa NamedTuple && all(column -> column isa Array, values(seeded)) ||
+        return nothing
+    owned = map(copy, seeded)
+    Base.RefValue{typeof(owned)}(owned)
 end
 
 # A plate lane (`_NonallocPlateLane`) is refilled by every cell of the plate

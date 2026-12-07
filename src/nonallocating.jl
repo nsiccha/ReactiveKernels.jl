@@ -1844,8 +1844,9 @@ function _nonalloc_value_types(p::Plan, argument_types)
             length(recipe.outputs) == 1 ? valtype(only(recipe.outputs)) : Any))
     end
     for r in p.recipes
-        r.op isa _LSRegion || continue
-        for arm in (r.op.fast, r.op.literal)
+        arms = _region_arms(r.op)
+        arms === nothing && continue
+        for arm in arms
             inputs = [get(types, canon_id(p.graph, v.id), Any) for v in arm.have]
             for (id, T) in _nonalloc_value_types(arm, inputs)
                 types[id] = haskey(types, id) ? typejoin(types[id], T) : T
@@ -1919,14 +1920,14 @@ function _nonalloc_nested_plates(p::Plan, types::AbstractDict)
     g = p.graph
     changed = false
     recipes = map(p.recipes) do r
-        if r.op isa _LSRegion
-            op = r.op
-            fast, literal = _nonalloc_nested_plates(op.fast, types),
-                            _nonalloc_nested_plates(op.literal, types)
-            fast === op.fast && literal === op.literal && return r
+        arms = _region_arms(r.op)
+        if arms !== nothing
+            first, second = _nonalloc_nested_plates(arms[1], types),
+                            _nonalloc_nested_plates(arms[2], types)
+            first === arms[1] && second === arms[2] && return r
             changed = true
             return Recipe(r.id, r.inputs, r.outputs,
-                _LSRegion(fast, literal, op.statistics, op.kernel), r.cost,
+                _region_with_arms(r.op, first, second), r.cost,
                 r.cse_key, r.effectful, r.source)
         end
         r.op isa _AuthoredPlateOp && length(r.outputs) == 1 || return r
@@ -1952,13 +1953,23 @@ end
 # its first allocation otherwise. Its operation-table entry is never called.
 struct _NonallocLane end
 
+# A lane's slot, typed by its value's inferred type so that the program reads it
+# concretely: a dense array (`_lane_reuse`), or the named tuple of a history's
+# column arrays (`_scan_history_columns`). A value of any other or of an
+# uninferred type keeps a `Ref{Any}`, whose read infers `Any`.
+_nonalloc_lane_slot(@nospecialize(A)) = _nonalloc_typed_lane(A) ?
+    Base.RefValue{Union{Nothing,A}}(nothing) : Ref{Any}(nothing)
+_nonalloc_typed_lane(@nospecialize(A)) = A isa DataType && isconcretetype(A) &&
+    (A <: Array || A <: NamedTuple && all(T -> T <: Array, fieldtypes(A)))
+
 function _nonalloc_lanes(p::Plan, types::AbstractDict)
     g = p.graph
     have_ids = Set(canon_id(g, v.id) for v in p.have)
     recycle = Pair{ValueId,Symbol}[]
     for r in p.recipes
-        if r.op isa _LSRegion
-            for arm in (r.op.fast, r.op.literal), pair in _nonalloc_lanes(arm, types)
+        arms = _region_arms(r.op)
+        if arms !== nothing
+            for arm in arms, pair in _nonalloc_lanes(arm, types)
                 any(p -> first(p) == first(pair), recycle) || push!(recycle, pair)
             end
             continue
@@ -2932,7 +2943,7 @@ slots are appended to the callables and caches, which share one index.
 """
 function _nonallocating_program(p::Plan; have_types = nothing,
                                 cache_apply = nothing, passes = ())
-    lowered = _lowering_plan(p)
+    lowered = _branch_regions(_lowering_plan(p))
     argument_types = have_types === nothing ?
         map(valtype, Tuple(lowered.have)) : have_types
     values = _nonalloc_value_types(lowered, argument_types)
@@ -3000,12 +3011,7 @@ function _nonallocating_program(p::Plan; have_types = nothing,
     lane_slots = Dict{ValueId,Int}()
     for (cid, lane) in recycle
         lane in mentioned || continue
-        # Typed by the value's inferred array type, so the program reads it
-        # concretely (`_lane_reuse`); an uninferred value keeps a `Ref{Any}`.
-        A = get(values, cid, Any)
-        slot = A isa Type && A <: Array && isconcretetype(A) ?
-            Base.RefValue{Union{Nothing,A}}(nothing) : Ref{Any}(nothing)
-        j = _step!(prog, _NonallocLane(), slot)
+        j = _step!(prog, _NonallocLane(), _nonalloc_lane_slot(get(values, cid, Any)))
         lane_slots[cid] = j
         push!(lanes, Expr(:(=), lane, Expr(:ref, _CACHES_ARG, j)))
     end
@@ -3019,9 +3025,7 @@ function _nonallocating_program(p::Plan; have_types = nothing,
         lane in mentioned || continue
         R = _nonalloc_static_type(root, types, definitions, constants, prog.ops)
         A = R === nothing ? Any : Base.promote_op(_indexed_table, R)
-        slot = A isa Type && A <: Array && isconcretetype(A) ?
-            Base.RefValue{Union{Nothing,A}}(nothing) : Ref{Any}(nothing)
-        j = _step!(prog, _NonallocLane(), slot)
+        j = _step!(prog, _NonallocLane(), _nonalloc_lane_slot(A))
         push!(lanes, Expr(:(=), lane, Expr(:ref, _CACHES_ARG, j)))
     end
     # A plate lane's slot is typed by its value's array type, so the program
