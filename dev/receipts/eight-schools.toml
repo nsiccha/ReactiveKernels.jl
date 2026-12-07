@@ -1,4 +1,4 @@
-reactivekernels_version = "0.1.554"
+reactivekernels_version = "0.1.558"
 julia_version = "1.10.14"
 page = "eight-schools"
 source_sha256 = "2bcdaf7ec747053cfdda02b172e63f6bbf592e5ac9b524af3a7a3c28e53a2db0"
