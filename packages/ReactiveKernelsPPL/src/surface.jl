@@ -6545,7 +6545,7 @@ function _emit_cell_values!(out, values::_CellValues, plate_defs)
     # shared tuple made before HAVE is known can otherwise copy a public
     # value's producer past a cut of that value. Cell locals get private
     # columns, so separate public outputs still share their computation.
-    holding = Dict(e.position + 1 => e.name for e in entries if e.holds)
+    holding = Dict{Int,Symbol}(e.position + 1 => e.name for e in entries if e.holds)
     columns = [haskey(holding, k) ? holding[k] :
         ReactiveKernels._kernel_gensym(:_rkppl_local) for k in eachindex(statements)]
     outputs = Set{Symbol}(e.name for e in entries if e.output)
