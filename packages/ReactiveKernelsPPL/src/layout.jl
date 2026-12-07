@@ -2644,7 +2644,10 @@ _vector_ordered_tail_first(e::LayoutEntry) = Symbol(:_ppl_first_ordered_tail_, e
 # Size specializations
 # (empty packs emit nothing — their consumers never read them; a one-element
 # ordered vector is its coordinate; a 1-simplex is the constant `[1.0]`)
-# are finite shape cases, never per-level expansion.
+# are finite shape cases, never per-level expansion. The last two apply only
+# at a literal length: a vector read at its binding's positions keeps its
+# transform at every length, so one program serves every binding (a simplex of
+# data length 1 is the transform of zero coordinates, `[1.0]`).
 #
 # `:exp` entries are the joint-factor scales, whose size is the joint
 # outcome count — program structure, not data — and whose readers are the
@@ -2684,7 +2687,8 @@ function _vector_transform_statements(e::LayoutEntry)
     end
     # :simplex — stick-breaking (thin-layer-owned, not Stan's ILR).
     K = e.size + 1
-    K == 1 && return Expr[:($(e.name)::AbstractVector{Float64} = ones(1))]
+    K == 1 && e.positions === nothing &&
+        return Expr[:($(e.name)::AbstractVector{Float64} = ones(1))]
     pair, jac = _vector_simplex_pair(e), _vector_simplex_logjac(e)
     f = GlobalRef(@__MODULE__, :_simplex_constrain_logjac_kernel)
     block = _vector_block(e)
@@ -2815,6 +2819,10 @@ function jacobian_term(e::LayoutEntry)
             e.size < (e.positions === nothing ? 2 : 1) && return nothing
             return :(sum($(_vector_ordered_tail(e))))
         end
+        # So has a simplex: its transform, and so its log-Jacobian (zero for
+        # zero coordinates), is there at every length, 1 included.
+        e.transform === :simplex && e.positions !== nothing &&
+            return _vector_simplex_logjac(e)
         if e.transform === :exp
             # :exp — Σ u (the exp log-Jacobian is the unconstrained value).
             e.size < 1 && return nothing

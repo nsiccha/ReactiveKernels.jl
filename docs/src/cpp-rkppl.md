@@ -59,7 +59,10 @@ the data entry computes. Their types are the types the binding gave them: a
 vector is a pointer and a length, an integer `K` an `int64_t`.
 
 The declared array `b[1:K]` reads `K` when the entry runs, so a data set with
-another `K`, or other lengths, calls the same compiled code. The length of
+another `K`, or other lengths, calls the same compiled code. So does a simplex
+of data length, `w ~ Dirichlet(alpha)`: its transform reads `length(alpha) - 1`
+coordinates at every length, none at length 1, where it gives `[1.0]`
+(ReactiveKernelsPPL 0.1.369 and later). The length of
 `unconstrained` must be the number of coordinates for that data; another
 length returns status 2, the length error, where native evaluation throws.
 Per-element bounds, `p[1:length(lo)] .~ restricted.(Flat.(), lo, hi)`, must
