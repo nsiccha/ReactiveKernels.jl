@@ -320,27 +320,27 @@ template<class T> struct matrix {
   T* end() const { return rows * cols == 0 ? data : data + rows * cols; }
 };
 template<class T> matrix_view<T>::matrix_view(const matrix<T>& a) : data(a.data), rows(a.rows), cols(a.cols) {}
-template<class T> int64_t length(context&, const matrix_view<T>& a) { return a.rows * a.cols; }
-template<class T> int64_t length(context&, const matrix<T>& a) { return a.rows * a.cols; }
-template<class T> T get(context& ctx, const matrix_view<T>& a, int64_t i) {
+template<class T> RK_CPP_ALWAYS_INLINE int64_t length(context&, const matrix_view<T>& a) { return a.rows * a.cols; }
+template<class T> RK_CPP_ALWAYS_INLINE int64_t length(context&, const matrix<T>& a) { return a.rows * a.cols; }
+template<class T> RK_CPP_ALWAYS_INLINE T get(context& ctx, const matrix_view<T>& a, int64_t i) {
   if (ctx.error) return T{};
   if (i < 1 || i > a.rows * a.cols) { ctx.error = 3; return T{}; }
   return a.data[i - 1];
 }
-template<class T> T get(context& ctx, const matrix_view<T>& a, int64_t i, int64_t j) {
+template<class T> RK_CPP_ALWAYS_INLINE T get(context& ctx, const matrix_view<T>& a, int64_t i, int64_t j) {
   if (ctx.error) return T{};
   if (i < 1 || i > a.rows || j < 1 || j > a.cols) { ctx.error = 3; return T{}; }
   return a.data[(j - 1) * a.rows + i - 1];
 }
-template<class T, class... I> T get(context& ctx, const matrix<T>& a, I... i) {
+template<class T, class... I> RK_CPP_ALWAYS_INLINE T get(context& ctx, const matrix<T>& a, I... i) {
   return get(ctx, matrix_view<T>{a}, i...);
 }
-template<class T> int64_t size(context& ctx, const matrix_view<T>& a, int64_t d) {
+template<class T> RK_CPP_ALWAYS_INLINE int64_t size(context& ctx, const matrix_view<T>& a, int64_t d) {
   if (ctx.error) return 0;
   if (d < 1) { ctx.error = 3; return 0; }
   return d == 1 ? a.rows : d == 2 ? a.cols : 1;
 }
-template<class T> int64_t size(context& ctx, const matrix<T>& a, int64_t d) {
+template<class T> RK_CPP_ALWAYS_INLINE int64_t size(context& ctx, const matrix<T>& a, int64_t d) {
   return size(ctx, matrix_view<T>{a}, d);
 }
 template<class T> matrix<T> filled_matrix(context& ctx, int64_t rows, int64_t cols, T value) {
@@ -357,15 +357,75 @@ template<class T> matrix<T> copy(context& ctx, const matrix_view<T>& a) {
 template<class T> matrix<T> copy(context& ctx, const matrix<T>& a) {
   return copy(ctx, matrix_view<T>{a});
 }
-template<class T> void store(context& ctx, const matrix<T>& a, int64_t i, T value) {
+template<class T> RK_CPP_ALWAYS_INLINE void store(context& ctx, const matrix<T>& a, int64_t i, T value) {
   if (ctx.error) return;
   if (i < 1 || i > a.rows * a.cols) { ctx.error = 3; return; }
   a.data[i - 1] = value;
 }
-template<class T> void store(context& ctx, const matrix<T>& a, int64_t i, int64_t j, T value) {
+template<class T> RK_CPP_ALWAYS_INLINE void store(context& ctx, const matrix<T>& a, int64_t i, int64_t j, T value) {
   if (ctx.error) return;
   if (i < 1 || i > a.rows || j < 1 || j > a.cols) { ctx.error = 3; return; }
   a.data[(j - 1) * a.rows + i - 1] = value;
+}
+// `m * x` as LinearAlgebra's generic matrix-vector product: entry i is
+// ((zero + m[i,1] x[1]) + m[i,2] x[2]) + ..., the columns in order. One shape
+// check (status 1, Julia's DimensionMismatch), then the loops read storage
+// directly. Four columns share a pass over the result, so each entry is loaded
+// and stored once per four products, and the pass takes two rows a step, whose
+// identical statements GCC's -O2 vectorizer pairs (it vectorizes no loop whose
+// count is unknown). Every entry keeps its order of additions, and each product
+// is its own statement, so no multiply-add is contracted that the per-element
+// form did not allow. T is the product's element type: integer arithmetic
+// wraps, as Julia's does.
+template<class T, class A, class X> RK_CPP_ALWAYS_INLINE T matrix_vector_term(A a, X x) {
+  if constexpr (std::is_integral<T>::value) return multiply<T>(a, x);
+  else return static_cast<T>(a * x);
+}
+template<class T> RK_CPP_ALWAYS_INLINE T matrix_vector_add(T total, T term) {
+  if constexpr (std::is_integral<T>::value) return add<T>(total, term);
+  else return total + term;
+}
+template<class T, class C, class X>
+RK_CPP_ALWAYS_INLINE T matrix_vector_four(T total, const C* c0, const C* c1, const C* c2, const C* c3,
+                                          int64_t i, X x0, X x1, X x2, X x3) {
+  const T t0 = matrix_vector_term<T>(c0[i], x0); total = matrix_vector_add<T>(total, t0);
+  const T t1 = matrix_vector_term<T>(c1[i], x1); total = matrix_vector_add<T>(total, t1);
+  const T t2 = matrix_vector_term<T>(c2[i], x2); total = matrix_vector_add<T>(total, t2);
+  const T t3 = matrix_vector_term<T>(c3[i], x3); total = matrix_vector_add<T>(total, t3);
+  return total;
+}
+template<class T, class M, class V> array<T> matrix_vector(context& ctx, const M& m, const V& x) {
+  if (ctx.error) return {nullptr, 0};
+  if (m.cols != x.n) { ctx.error = 1; return {nullptr, 0}; }
+  auto result = filled<T>(ctx, m.rows, T{});
+  if (ctx.error) return {nullptr, 0};
+  T* r = result.data;
+  const auto* a = m.data;
+  const auto* v = x.data;
+  const int64_t rows = m.rows, cols = m.cols;
+  int64_t j = 0;
+  for (; j + 4 <= cols; j += 4) {
+    const auto* c0 = a + j * rows; const auto* c1 = c0 + rows;
+    const auto* c2 = c1 + rows; const auto* c3 = c2 + rows;
+    const auto x0 = v[j], x1 = v[j + 1], x2 = v[j + 2], x3 = v[j + 3];
+    int64_t i = 0;
+    for (; i + 2 <= rows; i += 2) {
+      const T first = matrix_vector_four<T>(r[i], c0, c1, c2, c3, i, x0, x1, x2, x3);
+      const T second = matrix_vector_four<T>(r[i + 1], c0, c1, c2, c3, i + 1, x0, x1, x2, x3);
+      r[i] = first;
+      r[i + 1] = second;
+    }
+    for (; i < rows; ++i) r[i] = matrix_vector_four<T>(r[i], c0, c1, c2, c3, i, x0, x1, x2, x3);
+  }
+  for (; j < cols; ++j) {
+    const auto* c = a + j * rows;
+    const auto xj = v[j];
+    for (int64_t i = 0; i < rows; ++i) {
+      const T t = matrix_vector_term<T>(c[i], xj);
+      r[i] = matrix_vector_add<T>(r[i], t);
+    }
+  }
+  return result;
 }
 }
 #endif

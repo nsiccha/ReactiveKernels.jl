@@ -279,7 +279,7 @@ end
 
                     if runtime === :portable
                         @testset "matrix products through aggregate records" begin
-                            for (rows, cols) in ((3, 2), (1, 4), (0, 2), (3, 0), (5, 5))
+                            for (rows, cols) in ((3, 2), (1, 4), (0, 2), (3, 0), (5, 5), (4, 11))
                                 m = reshape(collect(range(-1.0; step = 0.31, length = rows * cols)), rows, cols)
                                 p = collect(range(0.25; step = 0.6, length = rows))
                                 status, values = call_product(symbol(:lib_row_matrix), m, p, cols)
@@ -289,6 +289,15 @@ end
                                 status, values = call_product(symbol(:lib_matrix_vector), m, q, rows)
                                 @test status == 0
                                 @test values ≈ native(lib_matrix_vector, m, q)
+                                # Each entry adds its terms column by column from zero, as
+                                # LinearAlgebra's generic method does (docs/src/cpp-translations.md),
+                                # also in `rk_cpp::matrix_vector`'s passes of four columns and two
+                                # rows; (4, 11) has a remainder column and (5, 5) a remainder row.
+                                generic = zeros(rows)
+                                for j in 1:cols, i in 1:rows
+                                    generic[i] += m[i, j] * q[j]
+                                end
+                                @test values == generic
                             end
                             # The vector's length must match the matrix: DimensionMismatch, status 1.
                             m = ones(3, 2)
