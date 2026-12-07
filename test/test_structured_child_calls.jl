@@ -214,4 +214,179 @@ print('structured child-call JAX parity and runtime iteration passed')
     end
 end
 
+# A child without HAVE ports called with no arguments (`nullary()`) is its
+# value wherever a body calls it, as a straight-line recipe splices it.
+# Outside a kernel body, `spec()` is the `extract` graph view. A lazy arm, loop
+# or closure used to keep that view: the native kernel returned a `KernelSpec`
+# or failed on one, `cpp_source` evaluated the child and `jax_source` refused
+# it (snag a-kernel-body-th-07868907).
+@traceable nullary_offset(x) = x + 2.5
+@kernel nullary() = begin
+    offset = nullary_offset(0.0)
+end
+# A child holding a plate is prepared once and applied, not inlined.
+@kernel nullary_cells() = begin
+    total = sum(plate(1:3) do i
+        0.5 * i
+    end)
+end
+@kernel nullary_straight(x::Float64, y::Float64, count::Int64) = begin
+    result = x * nullary() + y
+end
+@kernel nullary_arm(x::Float64, y::Float64, count::Int64) = begin
+    result = x > 0 ? x * nullary() : y
+end
+@kernel nullary_loop(x::Float64, y::Float64, count::Int64) = begin
+    result = begin
+        total = y
+        for i in 1:count
+            total += x * nullary()
+        end
+        total
+    end
+end
+@kernel nullary_cells_arm(x::Float64, y::Float64, count::Int64) = begin
+    result = x > 0 ? x * nullary_cells() : y
+end
+@kernel unary(u::Float64) = begin
+    w = u + 1
+end
+
+const NULLARY_CASES = (
+    (:nullary_straight, nullary_straight, (x, y, n) -> 2.5x + y, (x, y, n) -> (2.5, 1.0)),
+    (:nullary_arm, nullary_arm, (x, y, n) -> x > 0 ? 2.5x : y,
+     (x, y, n) -> x > 0 ? (2.5, 0.0) : (0.0, 1.0)),
+    (:nullary_loop, nullary_loop, (x, y, n) -> y + max(n, 0) * 2.5x,
+     (x, y, n) -> (2.5max(n, 0), 1.0)),
+    (:nullary_cells_arm, nullary_cells_arm, (x, y, n) -> x > 0 ? 3.0x : y,
+     (x, y, n) -> x > 0 ? (3.0, 0.0) : (0.0, 1.0)),
+)
+
+_nullary_construction_error(body) = try
+    Core.eval(@__MODULE__, body)
+    nothing
+catch err
+    err isa LoadError ? err.error : err
+end
+
+@testset "a child called with no arguments is its value at every position" begin
+    for (name, spec, reference, gradient) in NULLARY_CASES
+        k = prepare(spec; want=:result)
+        for (x, y, n) in POINTS
+            @test @inferred(k(x, y, n)) ≈ reference(x, y, n)
+            dx, dy, _ = only(Enzyme.autodiff(Enzyme.Reverse, k, Enzyme.Active,
+                Enzyme.Active(x), Enzyme.Active(y), Enzyme.Const(n)))
+            @test (dx, dy) == gradient(x, y, n)
+        end
+    end
+    # A child with HAVE ports needs its arguments in a lazy arm as on a
+    # straight line: both refuse `unary()` when the caller is defined.
+    messages = map((:(r = unary()), :(r = u > 0 ? unary() : 0.0))) do recipe
+        err = _nullary_construction_error(:(@kernel nullary_refused(u::Float64) = begin
+            $recipe
+        end))
+        @test err isa ArgumentError
+        sprint(showerror, err)
+    end
+    @test allequal(messages)
+    @test occursin("nested KernelSpec call has 0 argument(s), but its default HAVE " *
+                   "boundary has 1 port(s)", first(messages))
+    # A kernel that reaches C++ emission called with no arguments is the graph
+    # view native Julia returns for `spec()`, so it has no value to emit.
+    err = try
+        ReactiveKernels._cpp_call(ReactiveKernels._CppContext(), nullary, Any[])
+        nothing
+    catch e
+        e
+    end
+    @test err isa CppEmissionError
+    @test occursin("called with no arguments is a graph view, not a value", sprint(showerror, err))
+end
+
+@testset "C++ values of a child called with no arguments" begin
+    compiler = Sys.which("c++")
+    if compiler === nothing
+        @test_skip "a C++17 compiler is needed"
+    else
+        for runtime in (:exceptions, :portable)
+            source = join(cpp_source(spec; want=:result, name, runtime)
+                          for (name, spec, _, _) in NULLARY_CASES)
+            mktempdir() do dir
+                file = joinpath(dir, "nullary.cpp")
+                library = joinpath(dir, "nullary." * Libdl.dlext)
+                write(file, source)
+                flags = runtime === :portable ? ["-fno-exceptions"] : String[]
+                run(`$compiler -std=c++17 -O1 -fPIC -shared $flags $file -o $library`)
+                handle = Libdl.dlopen(library)
+                try
+                    for (name, spec, _, _) in NULLARY_CASES
+                        fn = Libdl.dlsym(handle, name)
+                        native = prepare(spec; want=:result)
+                        for (x, y, n) in POINTS
+                            out = Ref(NaN)
+                            value = if runtime === :portable
+                                @test ccall(fn, Cint, (Cdouble, Cdouble, Int64, Ref{Cdouble}), x, y, n, out) == 0
+                                out[]
+                            else
+                                ccall(fn, Cdouble, (Cdouble, Cdouble, Int64), x, y, n)
+                            end
+                            @test value ≈ native(x, y, n)
+                        end
+                    end
+                finally
+                    Libdl.dlclose(handle)
+                end
+            end
+        end
+    end
+end
+
+@testset "JavaScript and JAX values of a child called with no arguments" begin
+    # A prepared child in a lazy arm has no JavaScript translation yet, with
+    # or without arguments ("its source plan was discarded"; todo 0g9iqq0 on
+    # ReactiveKernels:main-regressions); the other cases run.
+    for (name, spec, reference, _) in NULLARY_CASES
+        name === :nullary_cells_arm && continue
+        source = ReactiveKernels.js_source(spec; want=:result)
+        if ReactiveKernels._js_default_node() === nothing
+            @test_skip "Node is needed"
+        else
+            for (p, result) in zip(POINTS, ReactiveKernels.js_run(source, :kernel, POINTS))
+                @test result.error === nothing
+                @test result.value ≈ reference(p...)
+            end
+        end
+    end
+    mktempdir() do dir
+        for (name, spec, _, _) in NULLARY_CASES
+            write(joinpath(dir, "$name.py"), jax_source(spec; want=:result))
+        end
+        if !rk_jax_available()
+            @test_skip "RK_JAX_PYTHON is needed"
+        else
+            write(joinpath(dir, "check.py"), raw"""
+import importlib
+import jax
+import jax.numpy as jnp
+import numpy as np
+
+references = {
+    'nullary_straight': lambda x, y, n: 2.5*x + y,
+    'nullary_arm': lambda x, y, n: 2.5*x if x > 0 else y,
+    'nullary_loop': lambda x, y, n: y + max(n, 0)*2.5*x,
+    'nullary_cells_arm': lambda x, y, n: 3.0*x if x > 0 else y,
+}
+for name, reference in references.items():
+    f = jax.jit(importlib.import_module(name).kernel)
+    for x, y in ((1., 2.), (-3., 4.)):
+        for n in (-1, 0, 1, 2, 5, 64):
+            np.testing.assert_allclose(f(jnp.array(x), jnp.array(y), jnp.array(n)),
+                                       reference(x, y, n))
+print('no-argument child JAX values passed')
+""")
+            @test success(`$RK_JAX_PYTHON $(joinpath(dir, "check.py"))`)
+        end
+    end
+end
+
 end

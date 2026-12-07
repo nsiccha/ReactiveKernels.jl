@@ -16,7 +16,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.1.555
+## 0.1.559
 
 - A plate's checked loop calls a lazy branch whose arm holds a rebuilt branch
   on concrete types. With bound observations, preparation rebuilds a branch
@@ -244,6 +244,64 @@ are recorded in the git history only.
   its elementwise negation). The negation of a view, of a structured array
   and of an array whose negation has another element type (`Bool`) is
   Julia's call, as before.
+
+## 0.1.558
+
+Bound least-squares statistics stay usable for a grouped design in which some
+groups are deficient. A group whose columns are dependent (a column zero or
+constant within the group, or a single observation) keeps its own rows, equal
+design rows merged into one weighted residual term, while the other groups
+keep their factors. Before, one such group refused the statistics of every
+group. In a location such as `alpha[g] .+ b1 .* u .+ b2 .* f`, a group whose
+local column is zero contributes no local direction, and a shared column that
+is an exact multiple of the local column in every group (a group-level
+covariate) folds into the group terms instead of refusing the fit. Grouped
+factors are stored block first, and each block's triangle is unrolled for the
+location's number of gathered terms; blocks and kept rows remain runtime
+loops. Values and gradients agree with the per-row plate to rounding as
+before. A dense design without independent columns, and a location whose
+shared columns are all group-level, still keep the per-row plate.
+
+## 0.1.557
+
+In a kernel body, a child kernel called with no arguments (`child()`) in a
+lazy arm, a loop or a closure is applied as on a straight line: a child
+without HAVE ports is its value, and one with HAVE ports is refused when the
+caller is defined (`nested KernelSpec call has 0 argument(s), but its default
+HAVE boundary has 1 port(s)`). Those positions used to keep `child()` as
+Julia's `extract(child)`, the graph view `spec()` is outside a kernel body:
+the native kernel returned a `KernelSpec` or failed on one, `cpp_source`
+evaluated the child and `jax_source` refused it. Outside a kernel body
+`spec()` is still the graph view, and `cpp_source` now refuses a kernel that
+reaches it called with no arguments, as `jax_source` does.
+
+## 0.1.556
+
+Bound preparation computes pure data-only terms inside parameter-dependent
+branches once per binding and stores them in runtime constants. This includes
+scalar distribution normalizers and normalizers shared by a plate whose
+iteration domain comes from a live array. Rebinding recomputes these terms;
+data values and plate lengths remain runtime values. Required guards and
+runtime loops are retained. If a speculative term throws for the bound data,
+it stays in its original branch, including when a live plate may be empty.
+
+## 0.1.555
+
+`cpp_source` translates a gather of a vector at a vector of integer positions:
+`v[idx]` gives a fresh vector of `v[idx[k]]`, the positions repeated or in any
+order, and `view(v, idx)` and the graph's read-only gather
+(`_readonly_gather`, as ReactiveKernelsPPL reads `b[rows]`) read the same
+entries read-only. A position outside `v` returns status 3, the bounds error,
+where Julia throws a `BoundsError`. Before, each raised `CppEmissionError`
+("vector indexing with Vector{Int64} is not translated", or "call to
+`_readonly_gather` ... has no C++ translation"). An output of the record ABI
+that is a unit range of integers, such as `1:n`, is now published as an output
+vector of its elements, as a one-output entry already returned it; before, the
+entry raised "unsupported aggregate ABI type UnitRange{Int64}". That refusal,
+for any other type, now names the record field it belongs to. `all(v)` and
+`any(v)` of a Boolean vector are translated, as Julia evaluates them, and as
+ReactiveKernelsPPL's Dirichlet prior checks its concentration; before, they
+raised `CppEmissionError`.
 
 ## 0.1.554
 

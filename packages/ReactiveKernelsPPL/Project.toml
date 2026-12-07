@@ -1,7 +1,7 @@
 name = "ReactiveKernelsPPL"
 uuid = "e266ea2a-6817-46cd-8bec-6238f0035f44"
 authors = ["Nikolas Siccha <nikolassiccha@gmail.com>"]
-version = "0.1.357"
+version = "0.1.363"
 
 [deps]
 Compat = "34da2185-b29b-5c13-b0c7-acf172513d20"
@@ -85,8 +85,9 @@ PrecompileTools = "1.2"
 # A partition whose body has nothing to plan has the plan `nothing` (0.1.477).
 # Repeated computed data names can bind one canonical graph value.
 # Plate row definitions use the runtime row assembly operation (0.1.487).
-ReactiveKernels = "0.1.555"
-ReactiveKernelsDistributionKernels = "0.1.24"
+# A C++ entry reads entries picked by data positions (0.1.555).
+ReactiveKernels = "0.1.559"
+ReactiveKernelsDistributionKernels = "0.1.25"
 SpecialFunctions = "2"
 StaticArrays = "1"
 StatsFuns = "1, 2"

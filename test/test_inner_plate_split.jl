@@ -305,6 +305,158 @@ isdefined(@__MODULE__, :InnerPlateSplit) ||
         @test C.calls[] == 2
     end
 
+    # Outside a plate a scalar recipe's live branch speculates the same way: the
+    # data-only node of its arm is a bind-time constant, read where the arm is
+    # taken (a count likelihood or a Beta prior beside its validity check).
+    arm_parts(p) = filter(r -> r.op isa RK._BoundConstant &&
+        occursin("_arm_part", String(only(r.outputs).name)), p.recipes)
+    scalar_gradient(f, x, data...) =
+        Enzyme.autodiff(Enzyme.Reverse, Const(f), Active, Active(x), map(Const, data)...)[1][1]
+
+    @testset "outside a plate, a live guard's data-only arm term runs once per binding" begin
+        plain = prepare(C.top_live_guard)
+        xs = (0.3, -2.0, -6.0)
+        for datum in (2.0, 0.0)
+            expected = map(x -> plain(x, datum), xs)
+            derivatives = map(x -> scalar_gradient(plain, x, datum), xs)
+            C.calls[] = 0
+            bound = prepare(C.top_live_guard; bound = (; y = datum))
+            @test C.calls[] == 1
+            @test only(arm_parts(bound.plan)).op.value == log(datum + 1.0)
+            @test !occursin("counted_term", actual_code(bound))
+            @test map(bound, xs) === expected
+            @test map(x -> scalar_gradient(bound, x), xs) === derivatives
+            @test C.calls[] == 1
+        end
+        # The uncached pass gives the same residual values.
+        p = plan(C.top_live_guard; have = (:q, :y), want = :total)
+        expected = plain(0.3, 2.0)
+        C.calls[] = 0
+        residual = partial_evaluation(p, (C.top_live_guard[:y],), (2.0,))
+        @test C.calls[] == 1
+        @test prepare(residual)(0.3) === expected
+        # A live count leaves the recipe as it is.
+        @test expected === 0.6 - log(3.0)
+        unbound = prepare(C.top_live_guard; bound = (; q = 0.3))
+        @test isempty(arm_parts(unbound.plan))
+        @test unbound(2.0) === expected
+    end
+
+    # Pure nonfinite intermediates are valid constants. The guard keeps its
+    # value and ordinary derivative; Enzyme dogfood's select_nonfinite_products
+    # repair covers the backend's select lowering (see the plain reproducer
+    # under benchmark/enzyme_guarded_bound_constant.jl).
+    @testset "outside a plate, a cached nonfinite term preserves its guard" begin
+        plain = prepare(C.top_nonfinite_factor)
+        p = plan(C.top_nonfinite_factor; have = (:q, :y), want = :total)
+        for prepared in (prepare(C.top_nonfinite_factor; bound = (; y = -1.0)),
+                         prepare(partial_evaluation(p, (C.top_nonfinite_factor[:y],), (-1.0,))))
+            @test only(arm_parts(prepared.plan)).op.value == -Inf
+            for x in (-1.0, 0.5)
+                @test prepared(x) === plain(x, -1.0)
+                @test scalar_gradient(prepared, x) === scalar_gradient(plain, x, -1.0)
+            end
+            @test scalar_gradient(prepared, -1.0) === 0.0
+        end
+        finite = prepare(C.top_nonfinite_factor; bound = (; y = 1.0))
+        @test only(arm_parts(finite.plan)).op.value == log(2.0)
+        @test scalar_gradient(finite, -1.0) === 0.0
+        @test scalar_gradient(finite, 0.5) === log(2.0)
+        # So does a guarded term whose datum the guard excludes.
+        plain = prepare(C.top_live_guard)
+        excluded = prepare(C.top_live_guard; bound = (; y = -1.0))
+        @test only(arm_parts(excluded.plan)).op.value == -Inf
+        for x in (0.3, -6.0)
+            @test excluded(x) === plain(x, -1.0) === -Inf
+            @test scalar_gradient(excluded, x) === scalar_gradient(plain, x, -1.0)
+        end
+    end
+
+    @testset "outside a plate, a speculative term that throws stays in its arm" begin
+        plain = prepare(C.top_live_guard_domain)
+        for prepared in (prepare(C.top_live_guard_domain; bound = (; y = -1.0)),
+                         prepare(partial_evaluation(
+                             plan(C.top_live_guard_domain; have = (:q, :y), want = :total),
+                             (C.top_live_guard_domain[:y],), (-1.0,))))
+            @test isempty(arm_parts(prepared isa PreparedKernel ? prepared.plan : prepared))
+            C.calls[] = 0
+            @test prepared(0.5) === plain(0.5, -1.0) === 0.0
+            @test C.calls[] == 0
+        end
+        # Another binding of the same entry still caches its valid datum, and
+        # the refused one keeps its own.
+        derivative = scalar_gradient(plain, 0.5, 4.0)
+        C.calls[] = 0
+        valid = prepare(C.top_live_guard_domain; bound = (; y = 4.0))
+        @test C.calls[] == 1
+        @test only(arm_parts(valid.plan)).op.value == 2.0
+        @test valid(0.5) === 1.0
+        @test valid(-6.0) === 0.0
+        @test scalar_gradient(valid, 0.5) === derivative
+        @test C.calls[] == 1
+        @test isempty(arm_parts(prepare(C.top_live_guard_domain; bound = (; y = -4.0)).plan))
+
+        # Only the throwing node returns to its arm; the other stays cached.
+        plain = prepare(C.top_two_nodes)
+        C.calls[] = 0
+        bound = prepare(C.top_two_nodes; bound = (; y = -1.0, n = 2.0))
+        @test only(arm_parts(bound.plan)).op.value == log(3.0)
+        C.calls[] = 0
+        @test bound(-0.5) === -0.5
+        @test C.calls[] == 0
+        @test_throws DomainError bound(0.5)
+        @test_throws DomainError plain(0.5, -1.0, 2.0)
+        both = prepare(C.top_two_nodes; bound = (; y = 4.0, n = 2.0))
+        @test length(arm_parts(both.plan)) == 2
+        @test both(0.5) === plain(0.5, 4.0, 2.0)
+        @test scalar_gradient(both, 0.5) === scalar_gradient(plain, 0.5, 4.0, 2.0)
+    end
+
+    @testset "outside a plate, an endpoint arm's data-only prefix runs once" begin
+        plain = prepare(C.top_guarded_endpoint)
+        C.calls[] = 0
+        bound = prepare(C.top_guarded_endpoint; bound = (; y = 2.0))
+        @test C.calls[] == 1
+        xs = (0.3, -0.4, -2.0)
+        values = map(bound, xs)
+        derivatives = map(x -> scalar_gradient(bound, x), xs)
+        @test C.calls[] == 1
+        @test values === map(x -> plain(x, 2.0), xs)
+        @test derivatives === map(x -> scalar_gradient(plain, x, 2.0), xs)
+    end
+
+    @testset "a bound scalar beside a live array is computed once" begin
+        plain = prepare(C.shared_scalar; have = (:q, :nu), want = :total)
+        xs = (q, -3 .* q, [2.0], Float64[])
+        for df in (3.0, 0.5, Inf)
+            expected = map(x -> plain(x, df), xs)
+            derivatives = map(x -> gradient(plain, x, df), xs)
+            # At infinite degrees of freedom the authored cell is constant
+            # in q. Check ordinary reverse as well as that independent result.
+            df == Inf && @test derivatives == map(zero, xs)
+            C.calls[] = 0
+            bound = prepare(C.shared_scalar; have = (:q, :nu), want = :total,
+                            bound = (; nu = df))
+            @test C.calls[] == Int(df != Inf)
+            @test !occursin("counted_term", actual_code(bound))
+            @test map(bound, xs) == expected
+            @test map(x -> gradient(bound, x), xs) == derivatives
+            @test C.calls[] == Int(df != Inf)
+        end
+        # A normalizer that throws keeps the plate: an empty live array
+        # evaluates nothing, as the original plate does.
+        invalid = prepare(C.shared_scalar; have = (:q, :nu), want = :total,
+                          bound = (; nu = -2.0))
+        @test isempty(caches(invalid.plan))
+        @test invalid(Float64[]) == plain(Float64[], -2.0) == 0.0
+        @test_throws DomainError invalid([0.5])
+        # A live scalar beside bound data leaves its cells as they are.
+        live = prepare(C.shared_scalar; have = (:q, :nu), want = :total,
+                       bound = (; q))
+        @test occursin("counted_term", actual_code(live))
+        @test live(3.0) == plain(q, 3.0)
+    end
+
     @testset "uncacheable and throwing graph prefixes keep their guard" begin
         data = [4.0, -1.0, 9.0]
         for spec in (C.uncacheable_arm, C.throwing_arm)

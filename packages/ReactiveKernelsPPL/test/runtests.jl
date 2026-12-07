@@ -120,6 +120,7 @@ const _PPL_TEST_FILES = (
     "test_query_inputs.jl",
     "test_sampler_logdensity.jl",
     "test_sampler_numerical_failure.jl",
+    "test_sampler_direct_calls.jl",
     "test_model_view.jl",
     "test_emitted_names.jl",
     "test_native_generator_capture.jl",
@@ -217,6 +218,7 @@ const _PPL_TEST_FILES = (
     "test_external_geometry_derivatives.jl",
     "test_dirichlet_multinomial_adapter.jl",
     "test_dirichlet_multinomial_graph.jl",
+    "test_multinomial_count_laws.jl",
     "test_distribution_graph_mapping.jl",
     "test_discrete_graph_mapping.jl",
     "test_external_argument_sharing.jl",
@@ -380,6 +382,7 @@ const _PPL_TEST_FILES = (
     "test_frozen_definitions.jl",
     "test_lowering_cache.jl",
     "test_bound_data_reuse.jl",
+    "test_bind_time_normalizers.jl",
     "test_duplicate_cells.jl",
     "test_predictive_draws.jl",
     "test_absent_plate_shapes.jl",
@@ -441,6 +444,7 @@ const _PPL_TEST_FILES = (
     "test_cell_batch.jl",
     "test_logistic_values.jl",
     "test_plate_reverse.jl",
+    "test_density_kernel_reductions.jl",
 )
 
 include("sharding.jl")

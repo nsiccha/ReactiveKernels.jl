@@ -1,5 +1,6 @@
 module IndexedInvariantTests
 using ReactiveKernels, Test, Enzyme, DifferentiationInterface
+import LogExpFunctions
 using LogExpFunctions: log1pexp
 
 @kernel indexed_log_choices(events, p::Matrix{Float64}) = begin
@@ -327,6 +328,89 @@ end
     set!(state,statevalue(program,indexed_state.events),[Bool[],Bool[]])
     @test get!(state,wanted) == 0.0
     @test p == reshape([0.3,0.7],2,1)
+end
+
+@kernel indexed_rk_softplus_choices(events, p) = begin
+    event_terms = plate(events) do event
+        components = plate(axes(p, 2)) do k
+            cells = plate(eachindex(event)) do j
+                value = p[j,k]
+                -rk_log1pexp(ifelse(event[j], -value, value))
+            end
+            sum(cells)
+        end
+        sum(components)
+    end
+    total = sum(event_terms)
+    return total
+end
+
+@kernel indexed_qualified_softplus_choices(events, p) = begin
+    event_terms = plate(events) do event
+        components = plate(axes(p, 2)) do k
+            cells = plate(eachindex(event)) do j
+                value = p[j,k]
+                -LogExpFunctions.log1pexp(ifelse(event[j], -value, value))
+            end
+            sum(cells)
+        end
+        sum(components)
+    end
+    total = sum(event_terms)
+    return total
+end
+
+@kernel indexed_exp_choices(events, p) = begin
+    event_terms = plate(events) do event
+        components = plate(axes(p, 2)) do k
+            cells = plate(eachindex(event)) do j
+                value = p[j,k]
+                event[j] ? exp(value) : exp(-value)
+            end
+            sum(cells)
+        end
+        sum(components)
+    end
+    total = sum(event_terms)
+    return total
+end
+
+@testset "rk_log1pexp, qualified log1pexp, exp, and passive view/range containers reuse tables" begin
+    backend = AutoEnzyme(; mode=Enzyme.Reverse)
+    events = [Bool[true, false, true], Bool[false, true, true], Bool[true, true, false]]
+    full_p = [-0.4 0.3 0.9; 0.2 -0.7 0.5; 0.8 0.1 -0.2]
+    p = copy(full_p[:, 1:2])
+    p_view = view(full_p, :, 1:2)
+    exp_ref(mat) = sum(sum(sum(ev[j] ? exp(mat[j, k]) : exp(-mat[j, k]) for j in eachindex(ev))
+                           for k in axes(mat, 2)) for ev in events)
+
+    for spec in (indexed_rk_softplus_choices, indexed_qualified_softplus_choices)
+        k = prepare(spec)
+        @test table_depths!(Int[], code_expr(k)) == [0, 0]
+        expected, expected_grad = reference_gradient(p, events, true)
+        ad = prepare_ad(k, backend, events, p; active=:p)
+        actual, grad = ad_value_and_gradient(ad, events, p)
+        @test actual ≈ expected
+        @test grad ≈ expected_grad
+        @test k(events, p_view) ≈ expected
+    end
+
+    k_exp = prepare(indexed_exp_choices)
+    @test table_depths!(Int[], code_expr(k_exp)) == [0, 0]
+    @test k_exp(events, p) ≈ exp_ref(p)
+    @test k_exp(events, p_view) ≈ exp_ref(p)
+    ad_exp = prepare_ad(k_exp, backend, events, p; active=:p)
+    grad_ref = zero(p)
+    Enzyme.autodiff(Enzyme.Reverse, exp_ref, Active, Duplicated(copy(p), grad_ref))
+    @test ad_gradient(ad_exp, events, p) ≈ grad_ref
+
+    # Float32 rk_log1pexp preserves its Float64 element result via safe fallback.
+    p32 = Float32.(p)
+    k32 = prepare(indexed_rk_softplus_choices)
+    @test k32(events, p32) isa Float64
+    @test k32(events, p32) ≈ reference(Float64.(p32), events, true)
+
+    @test ReactiveKernels._indexed_data_safe((:tag, "label", 1:2:9, range(0.0, 1.0; length=4), p_view))
 end
 
 end

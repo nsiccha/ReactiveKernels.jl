@@ -31,16 +31,20 @@
 # is the gathered entries at that value. Rows need not be sorted or contiguous.
 #
 # Admission. The statistics are usable only when every bound entry is finite
-# and pass a row-count cost heuristic (`_LS_MINIMUM_ROWS_PER_PARAMETER`), and
-# each block has numerically independent columns. A deficient block keeps the
-# authored rows: roundoff in its QR factor can turn a null-space direction
-# into a nonzero residual, and refinement can amplify an unstable fitted centre.
-# This is an optimization guard, not a restriction on accepted input data. An
-# unusable binding stores `usable = false` and `rss₀ = NaN`, with a zero factor,
-# so an evaluation returns NaN with finite intermediate values: a caller that
-# falls back to its own loop on a non-finite result differentiates a zero
-# adjoint through finite values only. Whether to use them is decided by the
-# data at binding; the compiled program is the same for every binding.
+# and pass a row-count cost heuristic (`_LS_MINIMUM_ROWS_PER_PARAMETER`). A
+# block without numerically independent columns is not factored: roundoff in
+# its QR factor can turn a null-space direction into a nonzero residual, and
+# refinement can amplify an unstable fitted centre. The one block of a dense
+# location then keeps the authored rows. A grouped block keeps its own rows
+# instead, merged where they are equal (`_ls_distinct_rows!`): a group whose
+# column is zero or constant, or that has a single row, is one row, weighted by
+# its row count, at the mean of its responses. The other blocks keep their
+# factors. This is an optimization guard, not a restriction on accepted input
+# data. An unusable binding stores `usable = false` and `rss₀ = NaN`, with a
+# zero factor, so an evaluation returns NaN with finite intermediate values: a
+# caller that falls back to its own loop on a non-finite result differentiates
+# a zero adjoint through finite values only. Whether to use them is decided by
+# the data at binding; the compiled program is the same for every binding.
 
 # --- compensated arithmetic --------------------------------------------------
 
@@ -79,12 +83,24 @@ const _LS_REFINEMENTS = 3
 """
     _LSStatistics
 
-Bound-data least-squares statistics of `blocks` blocks of `k` parameters.
-Block `j`'s factor is `factor[:, :, j]` (upper triangular `R_p` of a
-column-pivoted QR, `A[:, perm] = Q * R_p`), its pivot `perm[:, j]`, its
-solution `hi[:, j] + lo[:, j]`. `groups[j]` is the index value block `j`
-gathers its parameters at (empty for one dense block). `rss0` is the minimum
-residual sum of squares over every block, `rows` the bound row count.
+Bound-data least-squares statistics of `blocks` factored blocks of `k`
+parameters, stored block first, so that one entry of every block is
+contiguous. Block `j`'s factor is `factor[j, :, :]` (upper triangular `R_p` of
+a column-pivoted QR, `A[:, perm] = Q * R_p`), its pivot `perm[j, :]`, its
+solution `hi[j, :] + lo[j, :]`. `groups[j]` is the index value block `j`
+gathers its parameters at (empty for one dense block); a grouped block's
+factor is triangular in the order of its sources, with `perm[j, :] == 1:k`
+(`_ls_block!`), and `consecutive` says that `groups` is the range of its first
+and last value.
+
+A grouped block whose columns are not independent is kept as its distinct rows
+(`_ls_distinct_rows!`): row `j` gathers at `rowgroups[j]`, has the coefficients
+`rowcoef[j, :]`, the weight `rowweight[j]` (its count of equal rows, or the sum
+of their inverse squared scales) and the weighted mean response
+`rowhi[j] + rowlo[j]`. `first_group` and `last_group` bound every index value
+read, of blocks and rows (`last_group < first_group` when none is). `rss0` is
+the minimum residual sum of squares over every block and row, `rows` the bound
+row count.
 """
 struct _LSStatistics
     k::Int
@@ -94,15 +110,43 @@ struct _LSStatistics
     hi::Matrix{Float64}
     lo::Matrix{Float64}
     groups::Vector{Int}
+    consecutive::Bool
+    first_group::Int
+    last_group::Int
+    rowgroups::Vector{Int}
+    rowcoef::Matrix{Float64}
+    rowweight::Vector{Float64}
+    rowhi::Vector{Float64}
+    rowlo::Vector{Float64}
     rss0::Float64
     rows::Int
     usable::Bool
 end
 
+# Statistics without kept rows: one dense block (`groups` empty) or factored
+# groups only.
+function _LSStatistics(k::Int, blocks::Int, factor::Array{Float64,3}, perm::Matrix{Int},
+                       hi::Matrix{Float64}, lo::Matrix{Float64}, groups::Vector{Int},
+                       rss0::Float64, rows::Int, usable::Bool)
+    _LSStatistics(k, blocks, factor, perm, hi, lo, groups, Int[], zeros(0, k),
+                  Float64[], Float64[], Float64[], rss0, rows, usable)
+end
+function _LSStatistics(k::Int, blocks::Int, factor::Array{Float64,3}, perm::Matrix{Int},
+                       hi::Matrix{Float64}, lo::Matrix{Float64}, groups::Vector{Int},
+                       rowgroups::Vector{Int}, rowcoef::Matrix{Float64},
+                       rowweight::Vector{Float64}, rowhi::Vector{Float64},
+                       rowlo::Vector{Float64}, rss0::Float64, rows::Int, usable::Bool)
+    consecutive = !isempty(groups) && widen(last(groups)) - first(groups) == length(groups) - 1
+    read = isempty(rowgroups) ? groups : vcat(groups, rowgroups)
+    first_group, last_group = isempty(read) ? (1, 0) : extrema(read)
+    _LSStatistics(k, blocks, factor, perm, hi, lo, groups, consecutive, first_group,
+                  last_group, rowgroups, rowcoef, rowweight, rowhi, rowlo, rss0, rows, usable)
+end
+
 function _ls_unusable(k::Int, blocks::Int, groups::Vector{Int}, rows::Int)
-    perm = repeat(collect(1:k), 1, blocks)
-    _LSStatistics(k, blocks, zeros(k, k, blocks), perm, zeros(k, blocks),
-        zeros(k, blocks), groups, NaN, rows, false)
+    perm = Int[c for _ in 1:blocks, c in 1:k]
+    _LSStatistics(k, blocks, zeros(blocks, k, k), perm, zeros(blocks, k),
+        zeros(blocks, k), groups, NaN, rows, false)
 end
 
 # Refine a weighted QR solution against the original, unscaled rows.
@@ -138,24 +182,42 @@ function _ls_independent_factor(R, rows)
 end
 
 # One block: fill block `j` from the rows of `A` and `b`; return its rss₀ as a
-# double-double (hi, lo) pair, or `nothing` when the factor cannot safely
-# represent independent parameter directions.
+# double-double (hi, lo) pair, `:deficient` when the factor cannot safely
+# represent independent parameter directions (`_ls_independent_factor`), or
+# `nothing` when a scaled entry is not finite. With `original_order`, the
+# factor stored is triangular in the columns' own order: `R_p * P'`, the
+# pivoted factor with its columns put back, is factored once more,
+# `R_p * P' = Q₀ * R₀`, so `‖R₀ * d‖ = ‖R_p * (P' * d)‖` for every `d` and the
+# evaluation reads no pivot.
 function _ls_block!(factor::Array{Float64,3}, perm::Matrix{Int}, hi::Matrix{Float64},
-                    lo::Matrix{Float64}, j::Int, A::Matrix{Float64}, b::Vector{Float64}, scales)
+                    lo::Matrix{Float64}, j::Int, A::Matrix{Float64}, b::Vector{Float64}, scales;
+                    original_order::Bool = false)
     n, k = size(A)
     design = scales === nothing ? A : A ./ scales
     response = scales === nothing ? b : b ./ scales
     all(isfinite, design) && all(isfinite, response) || return nothing
     F = qr(design, ColumnNorm())
     R = F.R
-    _ls_independent_factor(R, n) || return nothing
-    @inbounds for c in 1:k, r in 1:min(n, k, c)
-        factor[r, c, j] = R[r, c]
+    _ls_independent_factor(R, n) || return :deficient
+    if original_order
+        unpivoted = zeros(k, k)
+        @inbounds for c in 1:k, r in 1:c
+            unpivoted[r, F.p[c]] = R[r, c]
+        end
+        R0 = qr(unpivoted).R
+        @inbounds for c in 1:k, r in 1:c
+            factor[j, r, c] = R0[r, c]
+        end
+        perm[j, :] .= 1:k
+    else
+        @inbounds for c in 1:k, r in 1:min(n, k, c)
+            factor[j, r, c] = R[r, c]
+        end
+        perm[j, :] .= F.p
     end
-    perm[:, j] .= F.p
     θh, θl = _ls_refined_solution(F, A, b, response, scales)
-    hi[:, j] .= θh
-    lo[:, j] .= θl
+    hi[j, :] .= θh
+    lo[j, :] .= θl
     # Σ (rh + rl)², compensated.
     sh, sl = 0.0, 0.0
     for i in 1:n
@@ -188,14 +250,70 @@ function _ls_statistics_dense(A::AbstractMatrix{<:Real}, b::AbstractVector{<:Rea
     usable = k >= 1 && n >= _LS_MINIMUM_ROWS_PER_PARAMETER * k &&
         _ls_finite(Af) && _ls_finite(bf)
     usable || return _ls_unusable(k, 1, Int[], n)
-    factor = zeros(k, k, 1)
-    perm = Matrix{Int}(undef, k, 1)
-    hi = zeros(k, 1)
-    lo = zeros(k, 1)
+    factor = zeros(1, k, k)
+    perm = Matrix{Int}(undef, 1, k)
+    hi = zeros(1, k)
+    lo = zeros(1, k)
     result = _ls_block!(factor, perm, hi, lo, 1, Af, bf, scales)
-    result === nothing && return _ls_unusable(k, 1, Int[], n)
+    result isa Tuple || return _ls_unusable(k, 1, Int[], n)
     sh, sl = result
     _LSStatistics(k, 1, factor, perm, hi, lo, Int[], sh + sl, n, true)
+end
+
+# The rows of a grouped block without independent columns, as entries of the
+# kept rows (`_LSStatistics`): rows with equal coefficients are one entry, of
+# weight `W = Σ wᵢ⁻²` (`wᵢ = 1` without scales) at the weighted mean `ȳ` of
+# their responses. Then `Σ wᵢ⁻² (bᵢ - s)² = W (s - ȳ)² + Σ wᵢ⁻² (bᵢ - ȳ)²` for
+# every value `s` of their common location, exactly: the first term is what an
+# evaluation adds, the second is returned as this block's part of rss₀, a
+# double-double (hi, lo) pair. `ȳ` is carried as a double-double, so the term
+# reads `(s - hi) - lo` as a fitted block does. A single row has `W = 1` and
+# `ȳ = bᵢ` without scales: its term is the authored square. `nothing` where a
+# weight or mean is not finite.
+function _ls_distinct_rows!(rowgroups::Vector{Int}, rowcoef::Vector{Vector{Float64}},
+                            rowweight::Vector{Float64}, rowhi::Vector{Float64},
+                            rowlo::Vector{Float64}, group::Int, A::Matrix{Float64},
+                            b::Vector{Float64}, scales)
+    slot = Dict{Vector{Float64},Int}()
+    members = Vector{Int}[]
+    for i in axes(A, 1)
+        j = get!(slot, A[i, :]) do
+            push!(members, Int[])
+            length(members)
+        end
+        push!(members[j], i)
+    end
+    sh, sl = 0.0, 0.0
+    for rows in members
+        # Σ wᵢ⁻² and Σ wᵢ⁻² bᵢ, compensated.
+        wh, wl, th, tl = 0.0, 0.0, 0.0, 0.0
+        for i in rows
+            u = scales === nothing ? 1.0 : inv(scales[i])^2
+            wh, wl = _ls_dd_add(wh, wl, u, 0.0)
+            ph, pl = _ls_two_prod(u, b[i])
+            th, tl = _ls_dd_add(th, tl, ph, pl)
+        end
+        weight = wh + wl
+        isfinite(weight) && weight > 0 || return nothing
+        mh, ml = length(rows) == 1 ? (b[only(rows)], 0.0) : _ls_ratio(th, tl, wh, wl)
+        isfinite(mh) && isfinite(ml) || return nothing
+        for i in rows
+            rh, rl = _ls_dd_add(b[i], 0.0, -mh, -ml)
+            if scales !== nothing
+                rh, rl = rh / scales[i], rl / scales[i]
+            end
+            ph, pl = _ls_two_prod(rh, rh)
+            pl += 2 * rh * rl
+            sh, sl = _ls_dd_add(sh, sl, ph, pl)
+        end
+        push!(rowgroups, group)
+        push!(rowcoef, A[first(rows), :])
+        push!(rowweight, weight)
+        push!(rowhi, mh)
+        push!(rowlo, ml)
+    end
+    isfinite(sh) && isfinite(sl) || return nothing
+    (sh, sl)
 end
 
 """
@@ -223,23 +341,26 @@ function _ls_statistics_grouped(index::AbstractVector{<:Integer},
     # need ordering; their rows already have a stable bind-time partition.
     block_order = issorted(labels) ? eachindex(labels) : sortperm(labels)
     row_order = isempty(partition.order) ? Base.OneTo(n) : partition.order
-    _ls_grouped_blocks(partition, labels, block_order, row_order, columns, b, scales, derived)
+    _ls_bind_grouped_blocks(partition, labels, block_order, row_order, columns, b, scales,
+                            derived)
 end
 
 # The block loop specializes on both orderings. Contiguous groups use a
 # range of physical rows, and shuffled groups use a view of their permutation.
-function _ls_grouped_blocks(partition, labels, block_order, row_order, columns, b, scales,
-                            derived::Bool)
+function _ls_bind_grouped_blocks(partition, labels, block_order, row_order, columns, b,
+                                 scales, derived::Bool)
     n, k = length(b), length(columns)
     groups = Int[labels[g] for g in block_order]
     blocks = length(groups)
     usable = k >= 1 && n >= _LS_MINIMUM_ROWS_PER_PARAMETER * k * blocks &&
         (!derived || _ls_blocks_pay(n, k, blocks)) && all(_ls_finite, columns) && _ls_finite(b)
     usable || return _ls_unusable(k, blocks, groups, n)
-    factor = zeros(k, k, blocks)
-    perm = Matrix{Int}(undef, k, blocks)
-    hi = zeros(k, blocks)
-    lo = zeros(k, blocks)
+    factor = zeros(blocks, k, k)
+    perm = Matrix{Int}(undef, blocks, k)
+    hi = zeros(blocks, k)
+    lo = zeros(blocks, k)
+    factored = falses(blocks)
+    rowgroups, rowcoef, rowweight, rowhi, rowlo = Int[], Vector{Float64}[], Float64[], Float64[], Float64[]
     sh, sl = 0.0, 0.0
     for j in 1:blocks
         g = block_order[j]
@@ -250,12 +371,23 @@ function _ls_grouped_blocks(partition, labels, block_order, row_order, columns, 
             A[r, c] = column[i]
         end
         bj = Float64[b[i] for i in rows]
-        result = _ls_block!(factor, perm, hi, lo, j, A, bj, scales === nothing ? nothing : view(scales, rows))
+        sj = scales === nothing ? nothing : view(scales, rows)
+        result = _ls_block!(factor, perm, hi, lo, j, A, bj, sj; original_order = true)
+        if result === :deficient
+            # This group keeps its own rows; the other blocks keep their factors.
+            result = _ls_distinct_rows!(rowgroups, rowcoef, rowweight, rowhi, rowlo,
+                groups[j], A, bj, sj)
+        else
+            factored[j] = true
+        end
         result === nothing && return _ls_unusable(k, blocks, groups, n)
         bh, bl = result
         sh, sl = _ls_dd_add(sh, sl, bh, bl)
     end
-    _LSStatistics(k, blocks, factor, perm, hi, lo, groups, sh + sl, n, true)
+    keep = findall(factored)
+    coef = isempty(rowcoef) ? zeros(0, k) : permutedims(reduce(hcat, rowcoef))
+    _LSStatistics(k, length(keep), factor[keep, :, :], perm[keep, :], hi[keep, :], lo[keep, :],
+        groups[keep], rowgroups, coef, rowweight, rowhi, rowlo, sh + sl, n, true)
 end
 
 include("mixed_least_squares.jl")
@@ -275,14 +407,6 @@ include("mixed_least_squares.jl")
 end
 @inline _ls_sources_length(::Tuple{}) = 0
 @inline _ls_sources_length(s::Tuple) = _ls_source_length(first(s)) + _ls_sources_length(Base.tail(s))
-# Entry `g` of every source of a tuple of gathered sources. Each read keeps
-# its bounds check, so an index value beyond a source raises as the row-wise
-# gather does.
-@inline _ls_group_entries(::Tuple{}, g) = ()
-@inline _ls_group_entries(s::Tuple, g) = (first(s)[g], _ls_group_entries(Base.tail(s), g)...)
-# Entry `j` of those: a single source has only one.
-@inline _ls_tuple_entry(t::Tuple{Any}, j) = first(t)
-@inline _ls_tuple_entry(t::Tuple, j) = @inbounds t[j]
 
 # ‖R_p * (θ[perm] - θ̂[perm])‖² of block `b`, `θ` read by `entry(c)`. Only the
 # statistics' own arrays are read in bounds: a live source keeps its bounds
@@ -293,10 +417,10 @@ end
     for r in 1:k
         u = 0.0
         for c in r:k
-            p = @inbounds s.perm[c, b]
+            p = @inbounds s.perm[b, c]
             x = entry(p)
-            d = (x - @inbounds(s.hi[p, b])) - @inbounds(s.lo[p, b])
-            u += @inbounds(s.factor[r, c, b]) * d
+            d = (x - @inbounds(s.hi[b, p])) - @inbounds(s.lo[b, p])
+            u += @inbounds(s.factor[b, r, c]) * d
         end
         total += u * u
     end
@@ -319,18 +443,89 @@ end
     _ls_rss_grouped(s, sources)
 
 The residual sum of squares when block `j` reads `source[s.groups[j]]` of each
-gathered source, in the order the statistics' columns were given.
+gathered source, and kept row `j` reads `source[s.rowgroups[j]]`, in the order
+the statistics' columns were given.
 """
-function _ls_rss_grouped(s::_LSStatistics, sources::Tuple)
-    length(sources) == s.k || throw(DimensionMismatch(
-        "least-squares statistics of $(s.k) gathered sources read $(length(sources))"))
+function _ls_rss_grouped(s::_LSStatistics, sources::NTuple{K,Any}) where {K}
+    K == s.k || throw(DimensionMismatch(
+        "least-squares statistics of $(s.k) gathered sources read $K"))
+    # Every index value read lies between these two, so each source raises for
+    # an index value beyond it, as the row-wise gather does, before any read.
+    s.first_group <= s.last_group &&
+        _ls_check_gathers(sources, s.first_group, s.last_group)
     total = s.rss0
-    for b in 1:s.blocks
-        g = @inbounds s.groups[b]
-        # One read per source and block. The block's triangle reads each entry
-        # once per row, through `perm`, which holds positions of this tuple.
-        entries = _ls_group_entries(sources, g)
-        total += _ls_block_norm(s, b, j -> _ls_tuple_entry(entries, j))
+    if s.blocks > 0
+        total += s.consecutive ?
+            _ls_grouped_blocks(s, sources, first(s.groups) - 1) :
+            _ls_grouped_blocks(s, sources, s.groups)
+    end
+    isempty(s.rowgroups) || (total += _ls_grouped_rows(s, sources))
+    total
+end
+
+@inline _ls_check_gathers(::Tuple{}, lo::Int, hi::Int) = nothing
+@inline function _ls_check_gathers(sources::Tuple, lo::Int, hi::Int)
+    checkbounds(first(sources), lo)
+    checkbounds(first(sources), hi)
+    _ls_check_gathers(Base.tail(sources), lo, hi)
+end
+
+# Block `b`'s ‖R (θ - θ̂)‖², `θ` the entries at index value `g` of the `K`
+# sources and `R` triangular in their order (`_ls_block!` with
+# `original_order`). `K`, the location's gathered terms, is fixed by its
+# spelling, so the block's products are written out; the blocks remain a loop
+# over the bound index values.
+@generated function _ls_grouped_block(factor::Array{Float64,3}, hi::Matrix{Float64},
+                                      lo::Matrix{Float64}, sources::NTuple{K,Any},
+                                      b::Int, g::Int) where {K}
+    d = [Symbol(:d, j) for j in 1:K]
+    body = Any[:(Base.@_inline_meta)]
+    for j in 1:K
+        push!(body, :($(d[j]) = (@inbounds(sources[$j][g]) - @inbounds(hi[b, $j])) -
+                                @inbounds(lo[b, $j])))
+    end
+    push!(body, :(total = 0.0))
+    for r in 1:K
+        u = :(@inbounds(factor[b, $r, $r]) * $(d[r]))
+        for c in r+1:K
+            u = :($u + @inbounds(factor[b, $r, $c]) * $(d[c]))
+        end
+        push!(body, :(u = $u), :(total += u * u))
+    end
+    push!(body, :total)
+    Expr(:block, body...)
+end
+
+# `offset + b` for consecutive index values, else `groups[b]`.
+@inline _ls_block_group(offset::Int, b::Int) = offset + b
+@inline _ls_block_group(groups::Vector{Int}, b::Int) = @inbounds groups[b]
+
+function _ls_grouped_blocks(s::_LSStatistics, sources::Tuple, groups::G) where {G}
+    factor, hi, lo = s.factor, s.hi, s.lo
+    total = 0.0
+    @simd for b in 1:s.blocks
+        total += _ls_grouped_block(factor, hi, lo, sources, b, _ls_block_group(groups, b))
+    end
+    total
+end
+
+# A kept row's location: its coefficients times the entries at its index value.
+@generated function _ls_grouped_row(coef::Matrix{Float64}, sources::NTuple{K,Any},
+                                    j::Int, g::Int) where {K}
+    v = :(@inbounds(coef[j, 1]) * @inbounds(sources[1][g]))
+    for c in 2:K
+        v = :($v + @inbounds(coef[j, $c]) * @inbounds(sources[$c][g]))
+    end
+    Expr(:block, :(Base.@_inline_meta), v)
+end
+
+function _ls_grouped_rows(s::_LSStatistics, sources::Tuple)
+    groups, coef, weight, hi, lo = s.rowgroups, s.rowcoef, s.rowweight, s.rowhi, s.rowlo
+    total = 0.0
+    @simd for j in eachindex(groups)
+        g = @inbounds groups[j]
+        e = (_ls_grouped_row(coef, sources, j, g) - @inbounds(hi[j])) - @inbounds(lo[j])
+        total += @inbounds(weight[j]) * (e * e)
     end
     total
 end

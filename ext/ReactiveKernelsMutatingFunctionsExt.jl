@@ -512,6 +512,8 @@ end
     if Base.axes(cache) == Base.axes(instantiated) &&
        Base.Broadcast.combine_eltypes(instantiated.f, instantiated.args) ===
        eltype(cache)
+        ReactiveKernels._direct_broadcast(cache, instantiated) &&
+            return ReactiveKernels._materialize_direct!(cache, instantiated)
         return Base.Broadcast.materialize!(cache, instantiated)
     end
     Base.Broadcast.materialize(instantiated)

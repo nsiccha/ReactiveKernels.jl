@@ -16,10 +16,10 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
-## 0.1.357
+## 0.1.363
 
-Requires ReactiveKernels 0.1.555 and ReactiveKernelsDistributionKernels
-0.1.24.
+Requires ReactiveKernels 0.1.559 and ReactiveKernelsDistributionKernels
+0.1.25.
 
 - An inverse link written in a parameter slot reaches the law in the
   coordinate the law declares for it, through one mechanism for every law and
@@ -74,7 +74,12 @@ Requires ReactiveKernels 0.1.555 and ReactiveKernelsDistributionKernels
   failed with `type Nothing has no field args`.
 - A broadcast regression over a design matrix with a separate intercept,
   `y .~ Normal.(a .+ X * beta, sigma)`, keeps its bound least-squares
-  statistics.
+  statistics. Without a factor term its location reads the declared
+  coefficients as positions of its view of the packed point, not as the
+  declared parameters themselves, which the `Intercept .+ X * b` entry below
+  describes: the statistics read a position of a live vector
+  as a live coefficient, and a partitioned cell query of `a .+ z[id] .* grid`
+  then caches only the shared coordinates its density reads.
 - A Binomial regression with a logit link emits its summed plate beside the
   whole-vector formula. Binding takes the sum when it weighted that plate by
   row multiplicity and the formula otherwise. One built model serves a
@@ -86,6 +91,119 @@ Requires ReactiveKernels 0.1.555 and ReactiveKernelsDistributionKernels
 - An unweighted `LogNormal` response without censoring or truncation
   evaluates the part of its density that reads only the observations once at
   binding, as the count responses do.
+
+## 0.1.362
+
+A `SamplerQuery`'s `q(u)` and `sampler_value_and_gradient!(q, g, u)` call the
+prepared kernel and gradient directly when the caller runs in the latest
+world. The density call no longer boxes its value (16 bytes per call), and
+neither call crosses `Base.invokelatest`. A
+caller in an older world, such as one function that defines code, then
+builds, prepares and calls, still goes through `Base.invokelatest`, which it
+needs to see that code, including redefinitions after preparation. Values,
+gradients and the `-Inf` / `NaN` answer at a
+`ReactiveKernels.NumericalFailure` are unchanged.
+
+## 0.1.361
+
+A Normal regression whose location adds a declared scalar to a design
+product, `y .~ Normal.(Intercept .+ X * b, sigma)`, now reads the bound
+least-squares statistics, as `X * b` alone and `Intercept .+ x .* b` already
+did. The lowering read each declared scalar coefficient of such a location
+from its packed parameter block, an entry of a vector view that inference
+cannot prove a number, so the statistics refused the intercept and the binding
+kept its per-row plate. The location now reads the declared parameter itself.
+Values and derivatives agree with the per-row plate to rounding. A design
+whose columns already hold a constant column repeats the intercept, so the
+rank guard keeps that binding's per-row plate.
+
+## 0.1.360
+
+`cpp_source(built, plan; gradient = :unconstrained)` adds a value-and-gradient
+entry `name_gradient` beside the entry, as ReactiveKernels'
+`cpp_source(spec; gradient)` does. It takes the entry's inputs, writes the
+value, and writes the derivative of the value with respect to
+`unconstrained` into a buffer of its length; on a nonzero status, such as 2
+for a point of the wrong length, the value is unchanged and the derivative
+zero. Static Enzyme computes the derivative, so the source compiles only with
+the Enzyme plugin: libEnzyme `d446e665` or later, and `cb5597b1` for an
+array filled in a loop at `-O2` in the case ReactiveKernels'
+`docs/src/cpp-gradient.md` describes. The data stay constant: naming a data input, or a
+value the data entry computes, in `gradient`, or asking the data entry
+(`want = :data`) for a gradient, is refused with a `ContractValidationError`
+naming it. ReactiveKernels' own refusals pass through: the exception runtime,
+a WANT that is not one scalar, and a name that is no input. Before, a consumer
+differentiated the value entry with a hand-written Enzyme call.
+
+## 0.1.359
+
+Observed `Multinomial` counts take any probability vector. Rows of a count
+matrix, `eachrow(C) .~ Multinomial.(N, Ref(p))`, count columns,
+`eachrow(hcat(c1, c2, c3)) .~ Multinomial.(N, Ref(p))`, and one count vector,
+`c ~ Multinomial(N, p)`, lower with `p` given as data, a definition, a sampled
+simplex or computed in the statement (`Ref(probs(cuts, eta[1]))`), shared
+(`Ref(p)`, or an undotted `Multinomial(N, p)` under `.~`) or per row
+(`eachrow(P)`). They compose ReactiveKernelsDistributionKernels' `multinomial`
+law (0.1.24) in the observation plate, multinomial coefficient included, with
+ordinary native reverse derivatives. Before, only count columns over a
+declared Dirichlet simplex lowered, and the rows of a count matrix were
+refused as "slice declaration `eachrow(C)` takes one two-axis array". Count
+columns over a declared Dirichlet simplex keep the structural shared-simplex
+response. Probabilities that are not nonnegative or do not sum to one raise
+`DomainError`, as `Categorical`'s do; a count row that does not sum to its
+trials, or a positive count at probability zero, has likelihood `-Inf`.
+Rows or columns of data observed with a law that is not one vector's (such as
+`eachrow(C) .~ Normal.(a, 1)`) are now refused as observations naming that
+law, not as slice declarations. Requires ReactiveKernelsDistributionKernels
+0.1.24.
+
+## 0.1.358
+
+A design that omits a response whose law argument is a matrix product of
+bound data and declared coefficients, `y .~ Normal.(X * b, s)` or
+`eta = X * b; y .~ Normal.(eta, s)`, now binds the response with the
+matrix's rows, `size(X, 1)`. This holds for the location, a link's argument
+(`Poisson.(exp.(X * b))`) and a scale (`Normal.(0, exp.(X * b))`). Before, no
+per-observation column carried those rows, so the absent `y` held one entry:
+`prepare_predictive` on the fit's build was refused as a different program,
+on the design's own build as reading `y`, and the assigned spelling failed
+with `DimensionMismatch` (the observation laws have shape (n,), which does
+not broadcast to the response's shape (1,)). Every law argument whose rows
+the bound data decide now sizes an absent response, as a per-observation
+column already did; rows that disagree with such a column are refused at
+binding ("this law argument of the absent response y has … rows").
+
+## 0.1.357
+
+`cpp_source(built, plan)` emits C++ for more `@rkppl` programs
+(ReactiveKernels 0.1.555 and later):
+
+- per-element bounds on a declared array,
+  `p[1:length(lo)] .~ restricted.(Flat.(), lo, hi)`: a bound whose size
+  differs from the array's returns status 1, the dimension error, where
+  native evaluation throws a `DimensionMismatch`. Before, every entry that read
+  such a parameter raised `CppEmissionError` naming
+  `_array_prior_cells_mismatch`;
+- entries picked by data positions, `picked = b[rows]`, `b[1:(on != 0 ? K : 0)]`
+  and `z[1:n]` of a derived vector: a position outside the array returns status
+  3, the bounds error. Before, these raised `CppEmissionError` naming
+  `_readonly_gather` or "vector indexing with Vector{Int64}";
+- a data entry (`want = :data`) that computes several values, one of them
+  positions such as `1:n`: it returns those positions as a vector of
+  integers, as binding holds them and the other entries take them. Before, it
+  raised "unsupported aggregate ABI type UnitRange{Int64}";
+- a simplex, `w ~ Dirichlet(alpha)`: its stick-breaking transform, as
+  `simplex_constrain` computes it, and the checks of its concentration. A
+  concentration that is not finite and positive, which binding refuses, gives
+  the graph's density of -Inf. Before, the entry raised `CppEmissionError`
+  naming `_arg_length`, `all` or `_simplex_constrain_logjac_kernel`. The
+  length check of another multivariate slice prior's vector argument shared
+  by every slice is translated too (status 1); an argument given per slice
+  still raises `CppEmissionError`.
+
+`cpp_source` and `cpp_header` also take a binding, `model(; data...)`, or a
+model with nothing to bind, as the plan `bind_data` lowers it to, as the other
+entry points that read a bound plan do. Before, that was a `MethodError`.
 
 ## 0.1.356
 

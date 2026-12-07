@@ -1,8 +1,8 @@
 # Changelog
 
-## 0.1.24
+## 0.1.25
 
-Requires ReactiveKernels 0.1.555.
+Requires ReactiveKernels 0.1.559.
 
 - More laws take a parameter in link space, each as a recipe from a named
   port that `ReactiveKernels.kernel_input_port` finds: `gamma` gains `log_mu`
@@ -58,6 +58,20 @@ Requires ReactiveKernels 0.1.555.
   as it does given `r` (0.1.19). It shifts the shape by one only where the
   shape is below the smallest normal number, so an ordinary shape costs the
   two log-gammas of a long count and no more.
+
+## 0.1.24
+
+- `multinomial(n, p)`, exported from `DistributionKernelSources` with its
+  extracted `multinomial_logdensity(observed, n, p)`: the law of
+  `Distributions.Multinomial(n, p)` over a vector of counts, multinomial
+  coefficient included. `p` must be nonnegative and sum to one (an integer
+  `p` is that many equally likely categories) and `n` nonnegative, else
+  `DomainError`; counts that are not nonnegative integers or do not sum to
+  `n` have log density `-Inf`, and counts of another length than `p` throw
+  `DimensionMismatch`. A zero count takes a constant arm, so a zero
+  probability observed zero times contributes `0 log(0) = 0` with a finite
+  derivative. The count-only coefficient reads no probability, so many
+  events sharing `p` keep it out of the probability-dependent cells.
 
 ## 0.1.23
 

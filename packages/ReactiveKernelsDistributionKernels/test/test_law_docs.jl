@@ -188,6 +188,9 @@ const CASES = Dict{Symbol,Any}(
     :dirichlet_multinomial => (params = (6, [0.2, 0.5, 0.3]),
         doc = "Distributions.DirichletMultinomial(n, alpha)", xs = [[2, 3, 1], [0, 6, 0]],
         ref = (n, a, y) -> D.logpdf(D.DirichletMultinomial(n, a), y)),
+    :multinomial => (params = (6, [0.2, 0.5, 0.3]),
+        doc = "Distributions.Multinomial(n, p)", xs = [[2, 3, 1], [0, 6, 0]],
+        ref = (n, p, y) -> D.logpdf(D.Multinomial(n, p), y)),
 )
 
 # The two truncated-moment objects have no density; their endpoints are the

@@ -74,6 +74,11 @@ end
     total = integer_generator_sum(x)
 end
 
+@kernel broadcast_int_cmp(x::Vector{Float64}) = begin
+    pos = x .> 0
+    total = Float64(sum(pos)) + (1.0, 2.5, 4.0)[end] + (1.0, 2.5, 4.0)[begin]
+end
+
 @testset "Portable C++ status and call-owned storage" begin
     sources = [
         cpp_source(aliases; want = :result, name = :portable_aliases, runtime = :portable),
@@ -168,6 +173,25 @@ end
                         n, 0.5, result, length(result), count) == 0
                     @test result == collect(2:n)
                 end
+            finally
+                Libdl.dlclose(handle)
+            end
+        end
+    end
+    cmp_src = cpp_source(broadcast_int_cmp; want = :total, name = :portable_cmp, runtime = :portable)
+    @test !occursin("integer_float_compare", cmp_src)
+    if compiler !== nothing
+        mktempdir() do dir
+            file, library = joinpath(dir, "cmp.cpp"), joinpath(dir, "cmp." * Libdl.dlext)
+            write(file, cmp_src)
+            run(`$compiler -std=c++17 -O1 -fPIC -shared -fno-exceptions $file -o $library`)
+            handle = Libdl.dlopen(library)
+            try
+                ptr = Libdl.dlsym(handle, :portable_cmp)
+                x = [-1.5, 0.0, 2.0, 3.5]
+                out = Ref(-99.0)
+                @test ccall(ptr, Cint, (Ptr{Cdouble}, Int64, Ref{Cdouble}), x, length(x), out) == 0
+                @test out[] == prepare(broadcast_int_cmp; want = :total)(x)
             finally
                 Libdl.dlclose(handle)
             end

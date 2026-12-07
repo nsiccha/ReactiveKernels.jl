@@ -9,8 +9,9 @@ lengths and the number of coordinates.
 ## Emit the entries
 
 `cpp_source(built, plan; want, name, runtime)` translates one entry of a
-`build_kernel` output. `plan` is any binding of the program; its values only
-type the inputs.
+`build_kernel` output. `plan` is any binding of the program, `model(; data...)`
+or the plan `bind_data` lowers it to (ReactiveKernelsPPL 0.1.357 and later
+for the former); its values only type the inputs.
 
 ```@example cppppl
 using ReactiveKernels, ReactiveKernelsPPL
@@ -61,12 +62,22 @@ The declared array `b[1:K]` reads `K` when the entry runs, so a data set with
 another `K`, or other lengths, calls the same compiled code. The length of
 `unconstrained` must be the number of coordinates for that data; another
 length returns status 2, the length error, where native evaluation throws.
+Per-element bounds, `p[1:length(lo)] .~ restricted.(Flat.(), lo, hi)`, must
+have the array's size: another size returns status 1, the dimension error,
+where native evaluation throws a `DimensionMismatch`. Entries picked by data
+positions, `b[rows]` or `z[1:n]`, read those positions when the entry runs; a
+position outside the array returns status 3, the bounds error (from
+ReactiveKernelsPPL 0.1.357 and ReactiveKernels 0.1.555).
 
 The transforms are Stan's for the scalar bounds: a lower bound `lo` gives
 `lo + exp(u)`, an upper bound `hi - exp(u)`, an interval
 `lo + (hi - lo) * logistic(u)`, and a positive law `exp(u)`, each with its log
 Jacobian in `:sampler` and `:log_jacobian`. A point a Stan program samples
-therefore maps onto `unconstrained` by its coordinate names.
+therefore maps onto `unconstrained` by its coordinate names. A simplex,
+`w ~ Dirichlet(alpha)`, is the exception (ReactiveKernelsPPL 0.1.357 and
+later): its transform is RKPPL's stick-breaking `simplex_constrain`, not
+Stan's, and its density calls `loggamma`, whose rules need the Boost headers
+([C++ source](cpp.md)).
 
 ## The data entry
 
@@ -75,15 +86,41 @@ such as `lnrm`, every other entry takes as an input. The entry
 `want = :data` computes them in C++ from the data: call it once per data set,
 and pass what it returns to the entries that read the parameters. A model with
 no such definition has no data entry, and `want = :data` is refused.
+Positions the model computes from the data, such as `1:n` in `z[1:n]`, are
+among these values: the data entry returns each as the vector of its
+positions, as binding holds it, and the other entries take it so. A data
+entry that computes more than one value returns them in a record
+([Aggregate C records](cpp-aggregate.md)).
 
 ## Gradients
 
-An entry carries no derivative code of its own, as no `cpp_source` output
-does: compile it with static Enzyme to differentiate the `:sampler` density
-with respect to `unconstrained` (`clang++ -S -emit-llvm`, then `opt` with the
-Enzyme plugin and `-passes=enzyme`). ReactiveKernelsPPL's `test_cpp_source.jl`
-does so, and the gradient matches native finite differences. A gradient entry
-emitted beside the value entry is not available yet.
+`gradient = :unconstrained` adds a value-and-gradient entry beside the value
+entry (ReactiveKernelsPPL 0.1.360 and later), as
+[C++ gradient entries](cpp-gradient.md) describes for `cpp_source(spec; …)`:
+
+```@example cppppl
+with_gradient = cpp_source(built, bound; name = :log_density, gradient = :unconstrained)
+print(cpp_header(with_gradient))
+```
+
+`log_density_gradient` takes the inputs of `log_density`, writes the value,
+and writes the derivative of the value with respect to `unconstrained` into a
+buffer of its length. It returns the value entry's status; on a nonzero status,
+such as status 2 for a point of the wrong length, the value is unchanged and
+the derivative is zero. The data, and what the data entry computes from them,
+stay constant, so naming one of them in `gradient`, or asking the data entry
+for a gradient, is refused. The entry needs `runtime = :portable` and one
+scalar `want`, such as `:sampler` or `:prior`.
+
+ReactiveKernels writes no derivative here: static Enzyme differentiates the
+entry's own code, so the source compiles only with the Enzyme plugin
+(`clang++ -S -emit-llvm`, then `opt` with the plugin and
+`-passes=preserve-nvvm,enzyme`), libEnzyme `d446e665` or later. An entry
+that allocates an array and fills it in a loop, as `eta` above, can need
+`cb5597b1` or later at `-O2`; [C++ gradient entries](cpp-gradient.md) says
+when. ReactiveKernelsPPL's `test_cpp_source.jl` compiles this model's entry,
+and a law chosen by a condition, and checks both against native Enzyme
+gradients.
 
 ## What is not translated yet
 

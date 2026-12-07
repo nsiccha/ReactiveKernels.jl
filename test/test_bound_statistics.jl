@@ -322,7 +322,7 @@ end
     @test_throws BoundsError k(alpha[1:J-1], beta, 0.5)
 end
 
-@testset "rank-deficient gathered blocks use the authored fallback" begin
+@testset "rank-deficient gathered blocks keep their own rows" begin
     cache = PreparationCache()
     kernels = []
     # Include a full-rank control, a constant column, and a singleton group.
@@ -337,7 +337,10 @@ end
         k = prepare!(cache, ls_gathered; bound = (; idx, f, y))
         push!(kernels, k)
         s = only(filter(x -> x isa RK._LSStatistics, k.constants))
-        @test s.usable == (kind === :independent)
+        # The deficient group is one kept row; the others keep their factors.
+        @test s.usable
+        @test s.rowgroups == (kind === :independent ? Int[] : kind === :constant ? [3] : [4])
+        @test s.groups == (kind === :singleton ? [1, 2, 3] : kind === :constant ? [1, 2] : [1, 2, 3])
         literal = prepare(ls_gathered; bound = (; idx, f, y), bound_statistics = false)
         v, g = _value_gradient(k, alpha, beta, 0.7)
         vl, gl = _value_gradient(literal, alpha, beta, 0.7)
@@ -383,8 +386,9 @@ end
     @test isempty(findings(RK._ls_statistics_grouped, map(typeof, args); recurse = _ -> false))
     partition = RK._bound_row_groups((index,))
     for order in (Base.OneTo(2), [2, 1])
-        args = (partition, index, order, order, cols, ones(2), ones(2))
-        @test isempty(findings(RK._ls_grouped_blocks, map(typeof, args); recurse = _ -> false))
+        args = (partition, index, order, order, cols, ones(2), ones(2), false)
+        @test hasmethod(RK._ls_bind_grouped_blocks, map(typeof, args))
+        @test isempty(findings(RK._ls_bind_grouped_blocks, map(typeof, args); recurse = _ -> false))
     end
     for idx in (repeat(Int32[1, 3], 8), fill(UInt8(2), 12), 1:3, 1:0,
                 -3:-1, fill(big(typemax(Int)) + 100, 12))

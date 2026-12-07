@@ -92,6 +92,7 @@ function __init__()
     # This process measures its own vector width (shared_softplus.jl) and asks
     # its own compiler which calls stay vector code (vector_cells.jl).
     _VECTOR_DOUBLES[] = 0
+    _VECTOR_FOLDS[] = 0
     @lock _VECTOR_COMPILED_LOCK empty!(_VECTOR_COMPILED)
     # This process reads its own project's type-stability preferences.
     foreach(_clear_preference!, _TYPE_STABILITY_PREFERENCES)
@@ -561,9 +562,11 @@ end
 end
 # One position (a gather at one row, read as a number): that element.
 @inline _gather_copy(array::AbstractVector, index::Integer) = array[index]
+const _ReadOnlyContiguousSubVector = SubArray{<:Any,1,<:Array,
+    <:Tuple{Vararg{Union{Base.BitInteger,AbstractUnitRange{<:Base.BitInteger},Base.Slice}}},true}
 @inline function _readonly_gather(
-        array::Union{Vector,SubArray{Float64,1,Vector{Float64},Tuple{UnitRange{Int}},true}},
-        indices::Vector{Int})
+        array::Union{Vector,_ReadOnlyContiguousSubVector},
+        indices::Array{<:Base.BitInteger,1})
     checkbounds(array, indices)
     return Base.SubArray(array, (indices,))
 end

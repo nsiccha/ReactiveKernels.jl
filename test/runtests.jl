@@ -57,6 +57,7 @@ const _MATRIX_CORE_TESTS = (
     "test_bound_statistics_runtime.jl",
     "test_statistics_region_kept_arm.jl",
     "test_statistics_never_independent.jl",
+    "test_deficient_group_statistics.jl",
     "test_inner_plate_partial_evaluation.jl",
     "test_nested_plate_partial_evaluation.jl",
     "test_branch_partition.jl",

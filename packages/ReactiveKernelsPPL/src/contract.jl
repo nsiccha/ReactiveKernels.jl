@@ -2787,6 +2787,21 @@ function _size_absent_responses!(plan::StructuralPlan, columns::AbstractDict)
                     "$(r.response): " * sprint(showerror, e))
             end
         end
+        # A law argument whose rows the data decide without any per-
+        # observation column, such as a design matrix times declared
+        # coefficients (`Normal.(X * b, s)`: `size(X, 1)` rows), gives the
+        # response those rows, as broadcasting it does when `y` is supplied
+        # (snag rkppl-absent-res-61909bf1).
+        for (c, ax) in _absent_law_rows(axis_plan, r)
+            shape = try
+                Base.Broadcast.broadcast_shape(shape, ax)
+            catch e
+                e isa DimensionMismatch || rethrow()
+                _fail(c, "this law argument of the absent response " *
+                    "$(r.response) has $(length(only(ax))) rows, which do not " *
+                    "broadcast with its other operands: " * sprint(showerror, e))
+            end
+        end
         dims = isempty(shape) ? (1,) : map(length, shape)
         # An `@plate` loop over another array (`y[eachindex(x)]`) or over an
         # authored range (`1:N`, `2:4`) selects its cells from the response:
@@ -2839,6 +2854,32 @@ function _size_absent_responses!(plan::StructuralPlan, columns::AbstractDict)
         columns[nm] = _absent_cells(nm, Array{eltype(columns[nm]),_absent_cell_rank(cells)}, cells)
     end
     return columns
+end
+
+# The rows bound data give an absent response's law arguments: `name =>
+# (rows,)` for each argument `_row_operands` names whose value has known
+# integer axes, the first being its observation rows. A predictor gives the
+# value of each composed or one-column term (`X * b` for an inline location).
+# Arguments the binding leaves absent, scalars and values of unknown shape
+# give nothing. An array-per-index cell response takes its cells from
+# `_absent_cell_shapes` instead.
+function _absent_law_rows(plan::StructuralPlan, r::LikelihoodSpec)
+    out = Pair{Symbol,Tuple{Base.OneTo{Int}}}[]
+    _cell_broadcast_response(plan, r) && return out
+    for name in sort!(collect(_row_operands(r, () -> r.predictor)))
+        get(plan.columns, name, nothing) isa _Absent && continue
+        i = findfirst(p -> p.name === name, plan.predictors)
+        values = i === nothing ? Any[name] : Any[
+            t.kind === ComposedTerm ? _composed_expr(plan, plan.predictors[i], t) :
+                only(t.columns)
+            for t in plan.predictors[i].terms
+            if t.kind === ComposedTerm || t.kind === OffsetTerm && length(t.columns) == 1]
+        for v in values
+            a = _known_axes(plan, v)
+            a === nothing || push!(out, name => (Base.OneTo(first(a)::Int),))
+        end
+    end
+    return out
 end
 
 # The linear views a plate cell's lowering binds to bound data it reads at
@@ -3068,10 +3109,12 @@ function _external_observation_maskable(plan::StructuralPlan, p)
 end
 
 # The element type of an external observation's array that carries no value:
-# a categorical law observes integer labels; another caller-owned law
-# receives Float64 values, as an absent observation does.
+# a categorical law observes integer labels and a multinomial law integer
+# counts; another caller-owned law receives Float64 values, as an absent
+# observation does.
 _valueless_external_eltype(p) =
-    _mentions(p.args.rhs, GlobalRef(@__MODULE__, :_ppl_categorical_logdensity)) ? Int : Float64
+    _mentions(p.args.rhs, GlobalRef(@__MODULE__, :_ppl_categorical_logdensity)) ||
+        _mentions(p.args.rhs, _MULTINOMIAL_LOGDENSITY) ? Int : Float64
 _mentions(ex, target) = ex == target || ex isa Expr && any(a -> _mentions(a, target), ex.args)
 
 function _prepare_missing_external_observation!(plan::StructuralPlan, columns::AbstractDict, p)

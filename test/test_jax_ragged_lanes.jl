@@ -141,6 +141,30 @@ for trace in traces:
 for op in ("sqrt", "log"):
     assert traces[1][op] <= traces[0][op], (op, traces)
 
+# Multi-argument custom_jvp rules whose primal and JVP are elementwise also batch without scan.
+@jax.custom_jvp
+def scaled_root(x, s):
+    return s * jnp.sqrt(x)
+
+@scaled_root.defjvp
+def scaled_root_jvp(primals, tangents):
+    x, s = primals
+    dx, ds = tangents
+    r = jnp.sqrt(x)
+    return s * r, ds * r + s * dx / (2 * r)
+
+def binary_nested_sum(xs, s):
+    cell = lambda x, scale: jax.lax.cond(x > 0, lambda: scaled_root(x, scale), lambda: scaled_root(-x, scale))
+    return live._rk_ragged_group(cell, (xs, jnp.broadcast_to(s, xs.shape))).sum()
+
+xs_bin = np.array([0.25, -4.0, 9.0])
+val_bin, (grad_xs_bin, grad_s_bin) = jax.jit(jax.value_and_grad(binary_nested_sum, (0, 1)))(xs_bin, 2.0)
+np.testing.assert_allclose(val_bin, 2.0 * (0.5 + 2.0 + 3.0))
+np.testing.assert_allclose(grad_s_bin, 0.5 + 2.0 + 3.0)
+np.testing.assert_allclose(grad_xs_bin, np.array([2.0, -0.5, 1.0 / 3.0]))
+trace_bin = inventory(jax.make_jaxpr(jax.value_and_grad(binary_nested_sum, (0, 1)))(xs_bin, 2.0))
+assert trace_bin["scan"] == 0, trace_bin
+
 # The primal alone cannot establish that the derivative is safe to batch.
 @jax.custom_jvp
 def checked_root(x):

@@ -69,9 +69,13 @@ through one bound index, each times bound coefficients, plus bound offsets),
 the sum of squared residuals is a quadratic polynomial whose coefficients are
 sums over the bound rows. A bound preparation computes least-squares
 statistics of the rows once (a triangular factor of the design and the
-least-squares solution carried at extended precision). Each call then costs
-time in the number of parameters instead of the number of rows, in the value
-and in its ordinary reverse derivative.
+least-squares solution carried at extended precision). Factored blocks then
+cost time in their number of parameters instead of their number of rows,
+in the value and in its ordinary reverse derivative. A group whose columns
+are dependent keeps its own rows while the other groups keep their factors.
+Equal design rows within that group share one weighted residual term; a
+group with a zero or constant column, or a single observation, can therefore
+still be cheap to evaluate. Retained rows and groups remain runtime loops.
 
 ```@example binding
 using ReactiveKernelsDistributionKernels.DistributionKernelSources: normal
@@ -107,15 +111,23 @@ a matrix product, fixed positions such as `beta[1]` and `beta[2]`, or
 elements of a tuple such as `(beta, -gamma)`. A gathered vector can itself
 be computed, as in `alpha = m .+ s .* alpha_raw`.
 
-The fit requires independent local columns in every observed group and
-independent shared columns after projection. For example, if `f` is zero
-throughout a group, that group's slope is undetermined. If a shared column
-is constant within every group, the group intercepts already account for it.
-These bindings use the per-row evaluation. So do crossed grouping indices,
-insufficient observations, nonfinite data, and scales that fail the
-evaluation guard. Binding can also choose rows when evaluating them costs
-less than reading the factors. Rebindings that select the same program can
-reuse its compiled callable across observation counts.
+Retained rows of a group with dependent columns count toward the cost of the
+statistics. With one gathered term beside shared values, as in
+`alpha[g] .+ X * beta`, a group whose gathered column is zero
+contributes no local direction and its rows still enter the shared fit, and a
+shared column that is an exact multiple of the gathered column in every group,
+such as a group-level covariate beside group intercepts, folds into the group
+terms. The shared columns that remain must have an independent fit after
+projection; with several gathered terms beside shared values, so must every
+observed group's local columns. Bindings that do not fit use the per-row
+evaluation: a deficient dense design or remaining shared design, crossed
+grouping indices, insufficient observations, nonfinite data, and scales that
+fail the evaluation guard. Binding can also choose rows when evaluating them
+costs less than reading the factors. With unchanged input types, crossing this
+boundary keeps the same compiled program type, and rebindings that select the
+same program can reuse its compiled callable across observation counts. The
+plate's own loop also still runs where the factored sum is not used, for
+example at a scale of zero.
 
 Per-row and per-cell queries use the original plate. To keep that evaluation
 for all bindings, pass `bound_statistics = false` to preparation or set it

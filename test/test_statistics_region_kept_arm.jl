@@ -76,10 +76,13 @@ const CASES = (
 @testset "a region's kept arm reads its bound-only cell values from a cache" begin
     for (spec, data, live) in CASES
         # Usable statistics, fewer rows than they would cost, and a design
-        # without independent columns.
+        # without independent columns: refused for the dense block, while a
+        # gathered design's deficient group keeps its own rows beside the
+        # other groups' statistics.
         bindings = (data(240), data(3), data(240; constant = true))
         kernels = map(bound -> prepare(spec; bound), bindings)
-        @test map(k -> statistics(k).usable, kernels) == (true, false, false)
+        @test map(k -> statistics(k).usable, kernels) ==
+            (true, false, spec === shifted_gathered)
         for (k, bound) in zip(kernels, bindings)
             rows = length(bound.y)
             # One cache per row, bound in front of the region, read by the
@@ -110,7 +113,8 @@ end
         bindings = (data(240), data(3), data(240; constant = true), data(240; shift = 2.0),
                     data(3; shift = -1.0))
         kernels = map(bound -> prepare!(preparations, spec; bound), bindings)
-        @test map(k -> statistics(k).usable, kernels) == (true, false, false, true, false)
+        @test map(k -> statistics(k).usable, kernels) ==
+            (true, false, spec === shifted_gathered, true, false)
         @test all(k -> k.f === first(kernels).f, kernels)
         for (k, bound) in zip(kernels, bindings)
             @test only(bound_caches(k)) == 1.0 .* bound.y

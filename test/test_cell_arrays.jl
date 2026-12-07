@@ -557,6 +557,16 @@ end
     # Everything else keeps Base's view: a boolean mask and a range index.
     @test ReactiveKernels._readonly_gather(source, [true, false, true, false]) == [10.0, 30.0]
     @test ReactiveKernels._readonly_gather(source, 2:3) == [20.0, 30.0]
+    # Narrower bit integers and contiguous 1-D SubArray parents share the zero-copy path.
+    rows32 = Int32[4, 1, 1]
+    @test ReactiveKernels._readonly_gather(source, rows32) == [40.0, 10.0, 10.0]
+    for sub in (view(source, 1:4), view(source, Base.OneTo(4)), view(reshape(source, 4, 1), :, 1))
+        @test ReactiveKernels._readonly_gather(sub, rows) == [40.0, 10.0, 10.0]
+        @test ReactiveKernels._readonly_gather(sub, rows32) == [40.0, 10.0, 10.0]
+        @test (@allocated ReactiveKernels._readonly_gather(sub, rows)) == 0
+        @test (@allocated ReactiveKernels._readonly_gather(sub, rows32)) == 0
+        @test_throws BoundsError ReactiveKernels._readonly_gather(sub, [1, 5])
+    end
 end
 
 # A broadcast that a nested plate reads as one of its lanes composes into that
@@ -1361,6 +1371,62 @@ end
         ad = prepare_ad(k, AutoEnzyme(; mode=Enzyme.Reverse), xs, y, off, q;
                         active=:q, type_stability=:error)
         @test ad_gradient(ad, xs, y, off, q) ≈ wide_lane_q(xs, y, off, q)
+    end
+end
+
+@kernel literal_row_gather(P::Vector{Matrix{Float64}}, y::Vector{Vector{Float64}},
+                           len::Vector{Int}, s::Float64) = begin
+    values = plate(eachindex(P)) do t
+        Pt = P[t]
+        r = Pt[1, 1:len[t]]
+        m = s .* r
+        terms = plate(m, y[t]) do mi, yi
+            abs2(yi - mi)
+        end
+        sum(terms)
+    end
+    total = sum(values)
+    return total
+end
+@kernel rank3_gather(A::Array{Float64,3}, idx, y::Vector{Vector{Float64}}, s::Float64) = begin
+    values = plate(eachindex(y)) do g
+        r = A[idx[g], 1, 2]
+        m = s .* r
+        terms = plate(m, y[g]) do mi, yi
+            abs2(yi - mi)
+        end
+        sum(terms)
+    end
+    total = sum(values)
+    return total
+end
+
+@testset "literal-row, higher-rank, and narrower-integer gathers borrow in place" begin
+    k_row = prepare(literal_row_gather; type_stability=:error)
+    @test occursin("_cell_array_gather", string(code_expr(k_row)))
+    P = [reshape(collect(0.1:0.1:1.2), 2, 6), reshape(collect(-0.5:0.1:0.6), 2, 6)]
+    len = [5, 3]
+    y = [[0.2, -0.1, 0.4, 0.3, -0.2], [0.5, 0.1, -0.3]]
+    s = 0.7
+    expected_row = sum(sum(abs2, y[t] .- s .* P[t][1, 1:len[t]]) for t in eachindex(P))
+    @test k_row(P, y, len, s) ≈ expected_row
+    ad_row = prepare_ad(k_row, AutoEnzyme(; mode=Enzyme.Reverse), P, y, len, s; active=:s)
+    expected_grad_row = sum(-2sum(P[t][1, 1:len[t]] .* (y[t] .- s .* P[t][1, 1:len[t]]))
+                            for t in eachindex(P))
+    @test ad_gradient(ad_row, P, y, len, s) ≈ expected_grad_row
+    @test_throws BoundsError k_row(P, [[0.1 for _ in 1:7], y[2]], [7, 3], s)
+
+    k_r3 = prepare(rank3_gather; type_stability=:error)
+    @test occursin("_cell_array_gather", string(code_expr(k_r3)))
+    A = reshape(collect(0.05:0.05:1.2), 4, 2, 3)
+    for idx in ([[1, 3, 4], [2, 1]], [Base.OneTo(3), Base.OneTo(2)], [1:3, 2:4])
+        yg = [[0.1 * j for j in 1:length(idx[g])] for g in eachindex(idx)]
+        expected = sum(sum(abs2, yg[g] .- s .* A[idx[g], 1, 2]) for g in eachindex(idx))
+        @test k_r3(A, idx, yg, s) ≈ expected
+        ad_r3 = prepare_ad(k_r3, AutoEnzyme(; mode=Enzyme.Reverse), A, idx, yg, s; active=:s)
+        expected_grad = sum(-2sum(A[idx[g], 1, 2] .* (yg[g] .- s .* A[idx[g], 1, 2]))
+                            for g in eachindex(idx))
+        @test ad_gradient(ad_r3, A, idx, yg, s) ≈ expected_grad
     end
 end
 end

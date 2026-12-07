@@ -22,20 +22,25 @@ function _shared_vector_constructor(rhs; broadcast::Bool=false)
         (a isa Number ? a : a.args[2] for a in args)...)
 end
 
-function _vector_observation_rhs(rhs; broadcast::Bool, simplex_parameters=Set{Symbol}())
+function _vector_observation_rhs(rhs; broadcast::Bool, simplex_parameters=Set{Symbol}(),
+        count_columns::Bool=false)
     rhs = _shared_vector_constructor(rhs; broadcast)
     if _is_ref_call(rhs)
         # Ref shares the resulting law, not each of its constructor inputs.
         # Only a plain constructor is necessarily one law here.
         (!broadcast || _is_dotted_call(rhs.args[2])) && return nothing
-        return _vector_observation_rhs(rhs.args[2]; broadcast, simplex_parameters)
+        return _vector_observation_rhs(rhs.args[2]; broadcast, simplex_parameters,
+            count_columns)
     end
     dotted = _is_dotted_call(rhs)
     (dotted || Meta.isexpr(rhs, :call)) && !isempty(rhs.args) || return nothing
     head = rhs.args[1]
-    _symbol_in(head, (:Categorical, :MvNormal, :MvNormalCholesky)) || return nothing
+    _symbol_in(head, (:Categorical, :MvNormal, :MvNormalCholesky, :Multinomial)) ||
+        return nothing
     args = dotted ? rhs.args[2].args : rhs.args[2:end]
     law = GlobalRef(@__MODULE__, :LogDensity)
+    head === :Multinomial && return _multinomial_observation_rhs(law, args;
+        dotted, broadcast, simplex_parameters, count_columns)
     if _symbol_in(head, (:MvNormal, :MvNormalCholesky)) && !dotted
         constructor = head === :MvNormal ? :_ppl_mvnormal_observation :
             :_ppl_mvnormal_cholesky_observation
@@ -70,6 +75,37 @@ function _vector_observation_rhs(rhs; broadcast::Bool, simplex_parameters=Set{Sy
     f = GlobalRef(@__MODULE__, density)
     return dotted ? Expr(:., law, Expr(:tuple, f, args...)) :
         Expr(:call, law, f, args...)
+end
+
+# Observed Multinomial counts take RK's owned `multinomial` law, whose graph
+# composes in the observation plate: rows of a count matrix
+# (`eachrow(C) .~ Multinomial.(N, Ref(p))`), count columns, and a whole count
+# vector (`c ~ Multinomial(N, p)`), with probabilities that are data, a
+# definition, a sampled simplex or computed in the statement. The structural
+# shared-simplex response keeps count columns over a declared Dirichlet
+# simplex, `eachrow(hcat(c1, ...)) .~ Multinomial.(N, Ref(s))`, with its
+# simplex metadata and prediction.
+const _MULTINOMIAL_LOGDENSITY =
+    GlobalRef(DistributionKernelSources, :multinomial_logdensity)
+
+function _multinomial_observation_rhs(law, args; dotted::Bool, broadcast::Bool,
+        simplex_parameters, count_columns::Bool)
+    dotted && broadcast && count_columns && length(args) == 2 &&
+        _is_ref_call(args[2]) && args[2].args[2] isa Symbol &&
+        args[2].args[2] in simplex_parameters && return nothing
+    length(args) == 2 && !any(a -> Meta.isexpr(a, (:parameters, :kw)), args) ||
+        _sfail("`Multinomial` takes the trials and one probability vector: " *
+            "observe count rows with `eachrow(C) .~ Multinomial.(N, Ref(p))`, " *
+            "count columns with `eachrow(hcat(c1, c2, ...)) .~ " *
+            "Multinomial.(N, Ref(p))` and one count vector with " *
+            "`c ~ Multinomial(N, p)`; got $(length(args)) argument(s)")
+    dotted && return Expr(:., law, Expr(:tuple, _MULTINOMIAL_LOGDENSITY, args...))
+    # One law. Under `.~` every observed count vector shares it, as Julia
+    # broadcasts a distribution as a scalar: its arguments are spelled
+    # shared, `Ref(a)`, as an authored dotted call shares them.
+    broadcast && return Expr(:., law, Expr(:tuple, _MULTINOMIAL_LOGDENSITY,
+        (Expr(:call, :Ref, a) for a in args)...))
+    return Expr(:call, law, _MULTINOMIAL_LOGDENSITY, args...)
 end
 
 _ppl_categorical_probabilities(n::Integer) =

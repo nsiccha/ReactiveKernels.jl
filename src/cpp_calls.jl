@@ -305,8 +305,12 @@ function _cpp_integer_float_comparison(ctx, f, values)
     integer.T in _CPP_INTEGER_TYPES && float.T in (Float64, Float32) || return nothing
     digits = float.T === Float64 ? 53 : 24
     8 * sizeof(integer.T) - (integer.T <: Signed) <= digits && return nothing
-    literal = match(r"^u?int(?:32|64)_t\((-?[0-9]+)U?(?:LL)?\)$", integer.code)
-    literal === nothing || abs(parse(Int128, literal[1])) > Int128(2)^digits || return nothing
+    lit = integer.literal
+    if lit === nothing
+        matched = match(r"^u?int(?:32|64)_t\((-?[0-9]+)U?(?:LL)?\)$", integer.code)
+        matched === nothing || (lit = parse(Int128, matched[1]))
+    end
+    lit === nothing || abs(Int128(lit)) > Int128(2)^digits || return nothing
     _cpp_mixed_comparison_helpers!(ctx)
     # With the float first, the comparison reads the order the other way.
     g = integer === a ? f : f === (<) ? (>) : f === (>) ? (<) : f === (<=) ? (>=) : f === (>=) ? (<=) : f
@@ -427,6 +431,22 @@ function _cpp_log1pexp(ctx, args)
     _cpp_call(ctx, _cpp_log1pexp_float, Any[value, thresholds...])
 end
 
+# The graph's gathers (core.jl): `_readonly_gather(v, I)`, a read-only view of
+# `v[I]` natively, as RKPPL reads `b[rows]`; `_readonly_gather_runs`, the same
+# gather with the index runs a binding found in `I` (only a cell plan reads
+# them); and `_gather_copy(v, I)`, a fresh copy. At one integer position each
+# is that entry. A vector of positions is `_cpp_gather`'s copy, borrowed for
+# the read-only two, and a unit range of a read-only one is `view(v, a:b)`.
+function _cpp_gather_call(ctx, f, args)
+    length(args) == (f === _readonly_gather_runs ? 3 : 2) || _cpp_error(ctx,
+        "`", f, "` takes ", f === _readonly_gather_runs ? "three" : "two", " operands")
+    array, index = _cpp_value(ctx, args[1]), _cpp_value(ctx, args[2])
+    readonly = f !== _gather_copy
+    _cpp_is_gather_index(index) && return _cpp_gather(ctx, array, index; owned = !readonly)
+    readonly && index.T <: AbstractUnitRange && return _cpp_view(ctx, Any[array, index])
+    _cpp_call(ctx, getindex, Any[array, index])
+end
+
 function _cpp_logaddexp(ctx, args)
     length(args) == 2 || _cpp_error(ctx, "logaddexp takes two operands")
     a, b = _cpp_value.(Ref(ctx), args)
@@ -448,6 +468,7 @@ function _cpp_library_call(ctx, f, args)
     f === LinearAlgebra.dot && return _cpp_dot(ctx, args)
     f in (transpose, adjoint) && return _cpp_transpose(ctx, f, args)
     f === vec && return _cpp_vec(ctx, args)
+    f in (_readonly_gather, _readonly_gather_runs, _gather_copy) && return _cpp_gather_call(ctx, f, args)
     f in (<<, >>, >>>) && return _cpp_shift(ctx, f, args)
     f === div && return _cpp_integer_division(ctx, div, args)
     f === rem && return _cpp_rem(ctx, args)

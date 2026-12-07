@@ -440,18 +440,37 @@ function _prepare_bound_entry!(cache::PreparationCache, g::Graph, @nospecialize(
     # Locked blocks, not `lock(...) do` closures: a closure's type holds the
     # types it captures (here the signatures in `key`, and below the hoisted
     # values), so it compiled once per program and width.
-    entry = @lock cache.lock begin
-        existing = get(cache.bound, _untyped(key), nothing)
-        if existing === nothing
-            existing = _bound_entry(
-                _kernel_error_policy(plan(g; have = have, want = want), on_error), ports)
-            cache.bound[_untyped(key)] = existing
+    # Speculative arm nodes whose evaluation threw on these values
+    # (`_partial_speculative_failures`): such a binding uses the entry that
+    # leaves them in their arms, kept beside the others under its own key.
+    refused = Set{Any}()
+    local entry, hoisted
+    while true
+        entry_key = isempty(refused) ? key : (key, copy(refused))
+        entry = @lock cache.lock begin
+            existing = get(cache.bound, _untyped(entry_key), nothing)
+            if existing === nothing
+                existing = _bound_entry(
+                    _kernel_error_policy(plan(g; have = have, want = want), on_error), ports,
+                    copy(refused))
+                cache.bound[_untyped(entry_key)] = existing
+            end
+            existing
         end
-        existing
+        # The per-binding mathematics runs outside the lock.
+        hoisted = try
+            _data_cache === nothing ? _bound_hoisted(entry, data) :
+                _data_prefix!(_data_cache, entry.plan, entry.boundary, data)
+        catch err
+            err isa InterruptException && rethrow()
+            failed = _partial_speculative_failures(entry.plan, entry.boundary, data,
+                                                   entry.speculative)
+            failed === nothing && rethrow()
+            union!(refused, failed)
+            continue
+        end
+        break
     end
-    # The per-binding mathematics runs outside the lock.
-    hoisted = _data_cache === nothing ? _bound_hoisted(entry, data) :
-        _data_prefix!(_data_cache, entry.plan, entry.boundary, data)
     classes = _partial_plate_classes(entry.boundary, hoisted)
     _, specialized, signature = _bound_residual(entry, cache, hoisted, classes)
     # Multi-arm partitions and whole-plate folds still prepare their own
@@ -528,7 +547,9 @@ for residual in (Plan, Nothing)
     precompile(_bound_residual_plan, (_BoundEntry, residual, Any)) ||
         error("no _bound_residual_plan method for a $residual residual")
 end
-for (f, types) in ((_bound_entry, (Plan, Any)), (_bound_hoisted, (_BoundEntry, Tuple)),
+for (f, types) in ((_bound_entry, (Plan, Any)), (_bound_entry, (Plan, Any, Set{Any})),
+                   (_bound_hoisted, (_BoundEntry, Tuple)),
+                   (_partial_speculative_failures, (Plan, _PartialBoundary, Tuple, Dict{Int,Any})),
                    (_bound_residual, (_BoundEntry, PreparationCache, Any, Tuple)),
                    (_bound_fused_residual, (_BoundEntry, PreparationCache, Tuple)),
                    (_bound_build, (_BoundEntry, Any, Any, Any, Any)),

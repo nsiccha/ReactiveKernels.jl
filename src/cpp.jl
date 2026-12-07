@@ -12,8 +12,9 @@ struct _CppValue
     # A tuple keeps ownership per field: an owned array beside a scalar or a
     # borrowed array must neither lose write access nor acquire it by accident.
     owned::Union{Bool,Tuple}
+    literal::Any
 end
-_CppValue(code, T) = _CppValue(code, T, false)
+_CppValue(code, T, owned = false) = _CppValue(code, T, owned, nothing)
 _cpp_field_owned(owned::Bool, i) = owned
 _cpp_field_owned(owned::Tuple, i) = owned[i]
 _cpp_common_owned(T, values) = T <: Union{Tuple,NamedTuple} ?
@@ -135,7 +136,7 @@ function _cpp_literal(ctx, x)
         # An unsigned literal keeps its value: its decimal digits with the
         # unsigned suffix, whatever the width of C++'s `long`.
         digits = x isa Unsigned ? string(x; base = 10) * (x isa UInt64 ? "ULL" : "U") : string(x)
-        return _CppValue(_cpp_type(typeof(x)) * "(" * digits * ")", typeof(x))
+        return _CppValue(_cpp_type(typeof(x)) * "(" * digits * ")", typeof(x), false, x)
     end
     if x isa AbstractFloat
         code = isnan(x) ? "std::numeric_limits<double>::quiet_NaN()" :
@@ -835,7 +836,7 @@ function _cpp_expr(ctx, ex)
                 kind = value.T <: AbstractArray ? "auto&& " : "auto "
                 _cpp_line!(ctx, kind * name * " = " * value.code * ";")
                 _cpp_pass_storage!(ctx, value.code, name, takes)
-                value = _CppValue(name, value.T, value.owned)
+                value = _CppValue(name, value.T, value.owned, value.literal)
                 ctx.locals[gensym(:cpp_argument)] = value
             end
             push!(args, value)
@@ -902,13 +903,20 @@ function _cpp_expr(ctx, ex)
         array.T <: AbstractMatrix && return _cpp_matrix_ref(ctx, array, ex.args[2:end])
         length(ex.args) == 2 || _cpp_error(ctx, "only vector indexing is translated yet")
         if array.T <: Union{Tuple,NamedTuple}
-            return _cpp_call(ctx, getindex, Any[array, _cpp_expr(ctx, ex.args[2])])
+            child = _cpp_subcontext(ctx)
+            child.locals[:begin] = _cpp_literal(ctx, 1)
+            child.locals[:end] = _cpp_literal(ctx, fieldcount(array.T))
+            index = _cpp_expr(child, ex.args[2])
+            append!(ctx.lines, child.lines)
+            return _cpp_call(ctx, getindex, Any[array, index])
         end
         child = _cpp_subcontext(ctx)
+        child.locals[:begin] = _cpp_literal(ctx, Int64(1))
         child.locals[:end] = _CppValue("rk_cpp::length(" * array.code * ")", Int64)
         index = _cpp_expr(child, ex.args[2])
         append!(ctx.lines, child.lines)
         _cpp_is_slice_index(index) && return _cpp_slice(ctx, array, Any[index])
+        _cpp_is_gather_index(index) && return _cpp_gather(ctx, array, index)
         code = "rk_cpp::at(" * array.code * ", " * _cpp_index(ctx, index) * ")"
         eltype(array.T) === Bool && (code = "static_cast<bool>($code)")
         return _CppValue(code, eltype(array.T))
@@ -1155,7 +1163,7 @@ function _cpp_call(ctx, f, args)
         value.T <: Union{Tuple,NamedTuple} && return _cpp_literal(ctx, fieldcount(value.T))
         return _CppValue("rk_cpp::length(" * _cpp_code(ctx, only(args)) * ")", Int64)
     elseif f === firstindex
-        return _CppValue("int64_t(1)", Int64)
+        return _cpp_literal(ctx, Int64(1))
     elseif f === isempty
         return _CppValue("(rk_cpp::length(" * _cpp_code(ctx, only(args)) * ") == 0)", Bool)
     elseif f === eachindex
@@ -1202,18 +1210,25 @@ function _cpp_call(ctx, f, args)
         a = _cpp_value(ctx, only(args))
         T = Base.promote_op(f === sum ? Base.add_sum : Base.mul_prod, eltype(a.T), eltype(a.T))
         return _CppValue("rk_cpp::" * string(nameof(f)) * "<$(_cpp_type(T))>(" * a.code * ")", T)
+    elseif (f === all || f === any) && length(args) == 1
+        return _cpp_all_any(ctx, f, only(args))
     elseif f === getindex
         a = _cpp_value(ctx, args[1])
         index = args[2]
         if a.T <: Union{Tuple,NamedTuple}
-            matched = index isa _CppValue ? match(r"^int(?:32|64)_t\((-?[0-9]+)\)$", index.code) : nothing
-            matched === nothing && _cpp_error(ctx, "tuple index must be structural")
-            i = parse(Int, matched.captures[1])
+            lit = index isa _CppValue ? index.literal : nothing
+            if lit === nothing
+                matched = index isa _CppValue ? match(r"^int(?:32|64)_t\((-?[0-9]+)\)$", index.code) : nothing
+                matched === nothing || (lit = parse(Int, matched.captures[1]))
+            end
+            lit isa Integer || _cpp_error(ctx, "tuple index must be structural")
+            i = Int(lit)
             1 <= i <= fieldcount(a.T) || _cpp_error(ctx, "tuple index ", i, " is outside its structural fields")
             return _CppValue("std::get<$(i-1)>(" * a.code * ")", fieldtype(a.T, i), _cpp_field_owned(a.owned, i))
         end
         a.T <: AbstractMatrix && return _cpp_matrix_at(ctx, a, args[2:end])
         length(args) == 2 && _cpp_is_slice_index(index) && return _cpp_slice(ctx, a, Any[index])
+        length(args) == 2 && _cpp_is_gather_index(index) && return _cpp_gather(ctx, a, index)
         code = "rk_cpp::at(" * a.code * ", " * _cpp_index(ctx, index) * ")"
         eltype(a.T) === Bool && (code = "static_cast<bool>($code)")
         return _CppValue(code, eltype(a.T))
@@ -1274,6 +1289,12 @@ function _cpp_call(ctx, f, args)
     elseif f isa _KernelPreparedChild
         return _cpp_prepared_call(ctx, f.kernel, args)
     elseif f isa KernelSpec
+        # Called with no arguments, a kernel is the `extract` graph view
+        # native Julia returns, not a value; a kernel body applies its own
+        # `child()` before this point (`_kernel_unspliced_call_lowering`).
+        # `jax_source` refuses the call likewise.
+        isempty(args) && _cpp_error(ctx, "the kernel `", f, "` called with no arguments is a ",
+                                    "graph view, not a value")
         return _cpp_plan_call(ctx, plan(f), args)
     elseif f === rk_ode_rk45_tol
         return _cpp_ode_rk45(ctx, args)

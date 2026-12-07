@@ -20,22 +20,25 @@ function _cpp_abi_fields(names)
         candidate
     end
 end
-function _cpp_abi_layout(ctx, T, cname)
+# `label` names the record field the type belongs to, for the refusal.
+function _cpp_abi_layout(ctx, T, cname, label = cname)
     if _cpp_abi_scalar(T)
         return _CppABI(T, _cpp_type(T), Pair{String,_CppABI}[])
     elseif T <: Union{Tuple,NamedTuple}
         names = T <: NamedTuple ? _cpp_abi_fields(fieldnames(T)) : ["item_$i" for i in 1:fieldcount(T)]
-        fields = [n => _cpp_abi_layout(ctx, fieldtype(T, i), cname * "_" * n) for (i, n) in enumerate(names)]
+        fields = [n => _cpp_abi_layout(ctx, fieldtype(T, i), cname * "_" * n, label * "." * n)
+                  for (i, n) in enumerate(names)]
         return _CppABI(T, cname, fields)
     elseif T <: Union{Vector,Matrix} && _cpp_abi_scalar(eltype(T))
         T <: Matrix && push!(ctx.features, :matrix)
         return _CppABI(T, cname, Pair{String,_CppABI}[])
     end
-    _cpp_error(ctx, "unsupported aggregate ABI type ", T,
-        "; use numerical scalars, dense vectors/matrices, or concrete numerical tuples")
+    _cpp_error(ctx, "unsupported aggregate ABI type ", T, " of `", label,
+        "`; use numerical scalars, dense vectors/matrices, or concrete numerical tuples")
 end
 function _cpp_abi_record(ctx, names, types, cname)
-    fields = [n => _cpp_abi_layout(ctx, T, cname * "_" * n) for (n, T) in zip(_cpp_abi_fields(names), types)]
+    fields = [n => _cpp_abi_layout(ctx, T, cname * "_" * n, String(name))
+              for (n, name, T) in zip(_cpp_abi_fields(names), names, types)]
     _CppABI(Tuple{types...}, cname, fields)
 end
 function _cpp_abi_declarations!(lines, layout, output)
@@ -114,6 +117,9 @@ function _cpp_source_portable(ctx, p, input_types, name, ports = ())
     end
     isempty(ports) || _cpp_error(ctx, "a gradient entry needs scalar or vector inputs and one scalar WANT; ",
         "tuple or matrix inputs and several WANTs use the record ABI, which has no gradient entry yet")
+    # A unit range of integers crosses as the vector of its elements, as the
+    # one-output ABI above publishes it.
+    outs = Any[out.T <: AbstractUnitRange{<:Integer} ? _cpp_range_vector(ctx, out) : out for out in outs]
     outputs = _cpp_abi_record(ctx, getproperty.(p.want, :name), [v.T for v in outs], "$(name)_outputs")
     CppEntry(Symbol(name), _cpp_aggregate_export(ctx, inputs, outputs, outs, name), _CppEntryInput[],
              :_, nothing, ("", "", ""), Pair{Symbol,String}[],

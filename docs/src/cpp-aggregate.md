@@ -31,7 +31,9 @@ Empty tuples have a reserved byte that carries no Julia value.
 | Output vector | `T* data`, `int64_t capacity`, `int64_t length` |
 | Output matrix | `T* data`, `int64_t capacity`, `int64_t rows`, `int64_t cols` |
 
-Matrices are dense and column-major. Capacity counts elements. Initialize each
+Matrices are dense and column-major. An output unit range of integers, such
+as `1:n`, is an output vector of its elements (ReactiveKernels 0.1.555 and
+later), as a one-output entry returns it. Capacity counts elements. Initialize each
 output array's data pointer and capacity; the call writes scalar values and
 array dimensions on success. A null data pointer with zero capacity queries that
 field's dimensions while still evaluating the graph. Other fields may supply
