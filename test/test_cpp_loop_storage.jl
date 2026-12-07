@@ -237,4 +237,81 @@ int64_t rk_storage_live_bytes(void) { return static_cast<int64_t>(rk_storage_liv
     end
 end
 
+# A nest `depth` loops deep whose every level carries a local some iterations
+# leave borrowed: loop l rebinds y(l-1), defined outside it, to the input.
+function borrowed_nest(name, depth)
+    inner = "y$(depth-1) = i$(depth) > 2 ? y$(depth-1) .* 0.5 .+ 1.0 : x"
+    for level in depth:-1:1
+        head = level == depth ? "" : "y$(level) = y$(level-1) .+ 0.0\n"
+        tail = level == depth ? "" : "\ny$(level-1) = i$(level) > 2 ? y$(level-1) .+ sum(y$(level)) : x"
+        inner = "for i$(level) in 1:n\n$(head)$(inner)$(tail)\nend"
+    end
+    Core.eval(@__MODULE__, Meta.parse("""
+    @kernel $name(x::Vector{Float64}, n::Int64) = begin
+        result = begin
+            y0 = x .+ 0.0
+            $inner
+            sum(y0)
+        end
+    end"""))
+end
+borrowed_nest(:nest_borrowed, 3)
+borrowed_nest(:nest_deep, 16)
+
+# Demotions that cause one another across the loops of a nest: once the second
+# inner loop leaves `b` borrowed, the first one's `a` may be `b`, so `a` is
+# borrowed too, at both inner heads and at the outer one.
+@kernel nest_chain(x::Vector{Float64}, n::Int64) = begin
+    result = begin
+        a = x .+ 0.0
+        b = x .+ 0.0
+        total = 0.0
+        for i in 1:n
+            for j in 1:2
+                a = j > 1 ? b : a .+ 1.0
+            end
+            for k in 1:2
+                b = k > 1 ? x : b .* 0.5
+            end
+            total += sum(a) + sum(b)
+        end
+        total
+    end
+end
+
+# A nest settles in passes of its outermost loop, each lowering every loop once
+# (todo `06s4lpg`): settling loop by loop lowered the innermost loop of
+# `nest_deep` 2^16 times.
+@testset "Portable C++ loop nests settle in passes of their outermost loop" begin
+    elapsed = @elapsed deep = cpp_source(nest_deep; want = :result, name = :nest_deep, runtime = :portable)
+    @test elapsed < 10
+    @test count("for (const int64_t", deep) == 16
+    specs = (nest_borrowed, nest_chain)
+    names = [:nest_borrowed, :nest_chain]
+    sources = [cpp_source(spec; want = :result, name, runtime = :portable) for (spec, name) in zip(specs, names)]
+    compiler = Sys.which("c++")
+    compiler === nothing && @test_skip "a C++17 compiler is needed for portable loop nest checks"
+    compiler === nothing || mktempdir() do dir
+        file, library = joinpath(dir, "nests.cpp"), joinpath(dir, "nests." * Libdl.dlext)
+        write(file, join(sources, "\n"))
+        run(`$compiler -std=c++17 -O1 -fPIC -shared $file -o $library`)
+        handle = Libdl.dlopen(library)
+        try
+            for (spec, name) in zip(specs, names)
+                f = Libdl.dlsym(handle, name)
+                native = prepare(spec; want = :result)
+                for n in 0:4, x0 in ([1.25, -0.5], [0.5, 2.0, -1.0])
+                    x, output = copy(x0), Ref(NaN)
+                    @test ccall(f, Cint, (Ptr{Cdouble}, Int64, Int64, Ref{Cdouble}), x, length(x), n, output) == 0
+                    @test output[] ≈ native(copy(x0), n)
+                    # No iteration writes the input it may have borrowed.
+                    @test x == x0
+                end
+            end
+        finally
+            Libdl.dlclose(handle)
+        end
+    end
+end
+
 end

@@ -42,14 +42,16 @@ _CppHelpers() = _CppHelpers(String[], Dict{Any,Any}(), "kernel")
 # `fresh` is the code of each expression that allocates new storage every
 # time it runs, and `expiring` names a C++ local whose storage no other name
 # holds and whose next read is its last (`_cpp_pass_storage!`). That read may
-# take the storage instead of copying it.
+# take the storage instead of copying it. `loops` holds the loops being
+# lowered, the outermost first (`_cpp_loop!`).
 struct _CppOwnership
     storage::Dict{String,Any}
     changes::Vector{String}
     fresh::Set{String}
     expiring::Set{String}
+    loops::Vector{Any}
 end
-_CppOwnership() = _CppOwnership(Dict{String,Any}(), String[], Set{String}(), Set{String}())
+_CppOwnership() = _CppOwnership(Dict{String,Any}(), String[], Set{String}(), Set{String}(), Any[])
 
 mutable struct _CppContext
     locals::Dict{Symbol,Any}
@@ -415,8 +417,9 @@ function _cpp_stored(ctx, name, storage, value)
 end
 # Paths not merged one by one (a lambda's body, a let, a loop's iterations) may
 # have changed the ownership of an existing local since `mark`: its value is
-# borrowed after them. Returns whether any local was demoted.
-function _cpp_settle_owned!(ctx, mark)
+# borrowed after them. Returns whether any local was demoted, and pushes each
+# one's name to `found`.
+function _cpp_settle_owned!(ctx, mark, found = nothing)
     changed = Set(@view ctx.ownership.changes[mark+1:end])
     isempty(changed) && return false
     demoted = false
@@ -425,6 +428,7 @@ function _cpp_settle_owned!(ctx, mark)
         v isa _CppValue && v.code in changed || continue
         _cpp_owned_differs(v.T, v.owned, _cpp_borrowed(v.T)) || continue
         _cpp_set_owned!(ctx, name, _cpp_borrowed(v.T))
+        found === nothing || push!(found, name)
         demoted = true
     end
     demoted
@@ -810,16 +814,102 @@ function _cpp_resolve_branch_locals(ctx, source::String)
     end
     String(take!(out))
 end
-# Lower a loop by `lower` until the ownership of the existing locals at its head
-# is stable. A local whose value an iteration may leave borrowed, or owned
+# Lower a loop `ex` by `lower` until the ownership of the existing locals at its
+# head is stable. A local whose value an iteration may leave borrowed, or owned
 # again, is borrowed at the head and after the loop, so no statement writes
 # what a later iteration may have made an input.
-function _cpp_loop!(lower, ctx)
-    while true
-        mark = length(ctx.ownership.changes)
-        lowered = lower()
-        _cpp_settle_owned!(ctx, mark) || return lowered
+#
+# A loop nest settles in passes of its outermost loop. A loop that settled on
+# its own would be lowered again on every pass of each loop around it, and
+# settle again each time, so a nest d deep whose every level carries such a
+# local lowered its innermost loop 2^d times (todo `06s4lpg`). Instead a loop
+# inside another is lowered once per pass of the outermost loop: it first
+# demotes at its head the locals its earlier passes demoted (`_CppLoopNode`),
+# and a local it demotes anew makes the outermost loop lower the nest again.
+# Each pass lowers each loop of the nest once, and the nest takes one pass more
+# than its longest chain of demotions that cause one another. A demotion found
+# in an earlier pass holds in a later one, whose locals are no less borrowed,
+# so the nest settles as it did loop by loop. A loop is the same loop in a later
+# pass when it is the same child, in order, of the same loop, with the same
+# signature (`_cpp_loop_signature`); should a later pass lower other loops,
+# every loop of the nest settles on its own again (`alone`).
+mutable struct _CppLoopNode
+    signature::Any
+    # The locals at its head that its passes demoted, by name, in order.
+    demoted::Vector{Symbol}
+    children::Vector{_CppLoopNode}
+    # How many children its current pass has lowered.
+    next::Int
+    # The outermost loop's: its pass, whether a loop inside demoted a local
+    # anew in it, and whether every loop of the nest settles on its own.
+    pass::Int
+    dirty::Bool
+    alone::Bool
+end
+_CppLoopNode(signature) = _CppLoopNode(signature, Symbol[], _CppLoopNode[], 0, 0, false, false)
+# What tells a loop from its siblings in every pass: its kind, its iterator or
+# condition, and the first source line of its body.
+function _cpp_loop_signature(ex)
+    body = ex.args[end]
+    line = body isa Expr && body.head === :block ? findfirst(x -> x isa LineNumberNode, body.args) : nothing
+    (ex.head, ex.args[1], line === nothing ? nothing : body.args[line])
+end
+function _cpp_loop!(lower, ctx, ex)
+    loops = ctx.ownership.loops
+    signature = _cpp_loop_signature(ex)
+    if isempty(loops)
+        root = _CppLoopNode(signature)
+        push!(loops, root)
+        try
+            while true
+                root.pass += 1
+                root.next, root.dirty = 0, false
+                mark = length(ctx.ownership.changes)
+                lowered = lower()
+                demoted = _cpp_settle_owned!(ctx, mark)
+                demoted || root.dirty || return lowered
+            end
+        finally
+            pop!(loops)
+        end
     end
+    root = first(loops)::_CppLoopNode
+    node = root.alone ? nothing : _cpp_loop_node!(root, last(loops)::_CppLoopNode, signature)
+    if node === nothing
+        root.alone = true
+        while true
+            mark = length(ctx.ownership.changes)
+            lowered = lower()
+            _cpp_settle_owned!(ctx, mark) || return lowered
+        end
+    end
+    for name in node.demoted
+        v = get(ctx.locals, name, nothing)
+        v isa _CppValue && _cpp_set_owned!(ctx, name, _cpp_borrowed(v.T))
+    end
+    node.next = 0
+    mark = length(ctx.ownership.changes)
+    push!(loops, node)
+    lowered = try
+        lower()
+    finally
+        pop!(loops)
+    end
+    _cpp_settle_owned!(ctx, mark, node.demoted) && (root.dirty = true)
+    lowered
+end
+# The node of the next loop `parent`'s pass lowers: the child of that place in
+# the first pass, or nothing when the nest's loops changed.
+function _cpp_loop_node!(root, parent, signature)
+    parent.next += 1
+    if parent.next <= length(parent.children)
+        node = parent.children[parent.next]
+        return node.signature == signature ? node : nothing
+    end
+    root.pass == 1 || return nothing
+    node = _CppLoopNode(signature)
+    push!(parent.children, node)
+    node
 end
 # `completed(ctx)` runs where the body completes, before it returns its value.
 function _cpp_body!(ctx, body; result = false, completed = nothing)
@@ -910,7 +1000,7 @@ function _cpp_statement!(ctx, ex)
             element = eltype(iterable.T)
             iterator_type = element <: Union{AbstractFloat,Integer,Bool} ? _cpp_type(element) : "auto&"
             _cpp_line!(ctx, "for (const " * iterator_type * " " * name * " : " * sequence * ") {")
-            child = _cpp_loop!(ctx) do
+            child = _cpp_loop!(ctx, ex) do
                 local child = _cpp_subcontext(ctx)
                 _cpp_shadow_locals!(child, ex.args[2]; keep = Set([iterator.args[1]]))
                 delete!(child.locals, iterator.args[1])
@@ -945,7 +1035,7 @@ function _cpp_statement!(ctx, ex)
             _cpp_collect_declarations!(declarations, ex.args[1])
             isempty(declarations.declarations) || _cpp_error(ctx,
                 "local declarations in a while condition are not translated yet")
-            condition, child = _cpp_loop!(ctx) do
+            condition, child = _cpp_loop!(ctx, ex) do
                 local condition = _cpp_boolean(ctx, _cpp_lambda(ctx, ex.args[1]))
                 local child = _cpp_subcontext(ctx)
                 _cpp_shadow_locals!(child, ex.args[2])
