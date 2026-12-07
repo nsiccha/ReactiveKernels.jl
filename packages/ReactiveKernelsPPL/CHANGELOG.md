@@ -16,6 +16,34 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.1.381
+
+A named tuple's field names and a typed array literal are Julia values on
+every value path: a definition, a top-level `@scan` seed or step, a centered
+step, and a `@scan` in a `@plate` cell.
+
+```julia
+q = sum((a = w[1], b = w[2]))
+@scan begin
+    p[1] = i0
+    p[2] = i0
+    for t in 3:T
+        p[t] = r * sum(Float64[p[t - 1], p[t - 2]]) / 2
+    end
+end
+```
+
+Before, a definition refused `sum((a = w[1], b = w[2]))` and the plain
+`sum((w[1], w[2]))` ("unsupported expression head tuple"), a top-level step
+refused a field name as a leaf, and a top-level step and a `@plate`-cell
+`@scan` refused `Float64[...]` ("step leaf `Float64`", "array plate column
+reads unknown name Float64"). A field name labels a value, whatever a model
+value of that name is: in `(r = p[t - 1], b = p[t - 2])` the label `r` is not
+the parameter `r`. A type's name is its type, unless a model value or a local
+of that name shadows it. A leaf that is neither a model value nor a function
+or type still fails by name; the message now ends "or a function or type".
+A data-only named tuple is computed at binding as the `NamedTuple` it spells.
+
 ## 0.1.379
 
 Queries on builds from one `KernelBuildCache` now share their preparation, as

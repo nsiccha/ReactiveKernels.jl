@@ -4047,6 +4047,31 @@ _is_plate_param(plan::StructuralPlan, name::Symbol) =
 _tuple_field_value(ex) = Meta.isexpr(ex, :(=), 2) && ex.args[1] isa Symbol ?
     ex.args[2] : ex
 
+# A named tuple literal's fields, `name => value expression` in order:
+# `(a = x, b = y)`, `(; a = x)`, and the shorthand `(; a)` for `a = a`.
+# `nothing` for a positional tuple.
+function _named_tuple_fields(ex::Expr)
+    fields = Pair{Symbol,Any}[]
+    for a in ex.args
+        if Meta.isexpr(a, :(=), 2) && a.args[1] isa Symbol
+            push!(fields, a.args[1] => a.args[2])
+        elseif Meta.isexpr(a, :parameters)
+            for p in a.args
+                if Meta.isexpr(p, :kw, 2) && p.args[1] isa Symbol
+                    push!(fields, p.args[1] => p.args[2])
+                elseif p isa Symbol
+                    push!(fields, p => p)
+                else
+                    return nothing
+                end
+            end
+        else
+            return nothing
+        end
+    end
+    return isempty(fields) ? nothing : fields
+end
+
 function _collect_assignment_refs!(refs, ex, plan, label, bound::Bool)
     ex isa Number && return nothing
     ex isa LineNumberNode && return nothing
@@ -4565,6 +4590,10 @@ function _collect_vector_refs!(refs, ex, plan, label, bound::Bool)
                                           "derived columns keep n_obs " *
                                           "(gathers take one row-varying " *
                                           "index: `v[c]`)")
+    # A tuple literal is one whole value, as a vector literal (`Base.vect`,
+    # a module call) is: `sum((a, b))` reduces it, and its fields, named or
+    # not, hold whole values (`_collect_opaque_refs!`).
+    head === :tuple && return _collect_opaque_refs!(refs, ex, plan, label, bound)
     head === :(=) && return _fail(label, "nested assignment does not lower")
     return _fail(label, "unsupported expression head $head in a vector expression")
 end
@@ -9940,7 +9969,9 @@ function _eval_value_expr(ex, lookup, label; calls = nothing, kernels = nothing)
     elseif h === :vect
         return Base.vect(map(ev, ex.args)...)
     elseif h === :tuple
-        return Tuple(map(ev, ex.args))
+        fields = _named_tuple_fields(ex)
+        fields === nothing && return Tuple(map(ev, ex.args))
+        return NamedTuple{Tuple(first.(fields))}(Tuple(ev(last(f)) for f in fields))
     elseif h === :if || h === :elseif
         # Lazy, as Julia's: only the selected arm runs.
         ev(ex.args[1]) && return ev(ex.args[2])

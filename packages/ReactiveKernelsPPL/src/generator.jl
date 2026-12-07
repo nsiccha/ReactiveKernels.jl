@@ -6535,7 +6535,7 @@ function _scan_translate_seed(ex, s::ScanSpec, scalars)
         f === nothing || return f
         throw(ContractValidationError(
             "$(_scan_where(s)): seed leaf `$(ex)` is not a scalar parameter " *
-            "or definition, or a function"))
+            "or definition, or a function or type"))
     end
     ex isa Expr || return ex
     _scan_function_path(ex, n -> n in scalars || _symbol_in(n, s.states)) ===
@@ -6566,18 +6566,20 @@ _scan_translate_head(h, translate) = _scan_computed_head(h) ? translate(h) :
 
 # A bare name a seed or step passes as a value when no model value has that
 # name (`sum(abs2, p[(t - 2):(t - 1)])`, `map(exp, …)`) is the function a
-# call of that name calls, as in Julia: the generated PPL scope's, where the
-# scan's call heads resolve (`_resolve_scan`), with `logistic` the inverse
-# link. `nothing` when it names no function there.
+# call of that name calls, and a type's name its type (`Float64[a, b]`), as in
+# Julia: the generated PPL scope's, where the scan's call heads resolve
+# (`_resolve_scan`), with `logistic` the inverse link. `nothing` when it
+# names neither there.
 _scan_function_leaf(ex::Symbol) =
     ex === :logistic || (isdefined(PPLGeneratedModels, ex) &&
-        getfield(PPLGeneratedModels, ex) isa Function) ?
+        getfield(PPLGeneratedModels, ex) isa Union{Function,Type}) ?
     _scan_translate_head(ex, identity) : nothing
 
-# A module path passed as a value (`sum(Base.abs2, x)`) is the function it
-# names in the same scope, as the path does as a call head
-# (`_scan_computed_head`), unless its first name is a model value (`isvalue`),
-# which shadows the module as in Julia. `nothing` when it names no function.
+# A module path passed as a value (`sum(Base.abs2, x)`, `Core.Float64[a, b]`)
+# is the function or type it names in the same scope, as the path does as a
+# call head (`_scan_computed_head`), unless its first name is a model value
+# (`isvalue`), which shadows the module as in Julia. `nothing` when it names
+# neither.
 function _scan_function_path(ex::Expr, isvalue)
     root = ex
     while Meta.isexpr(root, :., 2) && root.args[2] isa QuoteNode &&
@@ -6585,7 +6587,7 @@ function _scan_function_path(ex::Expr, isvalue)
         root = root.args[1]
     end
     (root isa Symbol && root !== ex && !isvalue(root)) || return nothing
-    return _scan_path_value(ex) isa Function ? ex : nothing
+    return _scan_path_value(ex) isa Union{Function,Type} ? ex : nothing
 end
 _scan_path_value(ex::Symbol) =
     isdefined(PPLGeneratedModels, ex) ? getfield(PPLGeneratedModels, ex) : nothing
@@ -6637,7 +6639,7 @@ function _scan_translate_step(ex, s::ScanSpec, env, scalars)
         f === nothing || return f
         throw(ContractValidationError(
             "$where: step leaf `$(ex)` is not a scalar parameter or " *
-            "definition or supplied data value, or a function"))
+            "definition or supplied data value, or a function or type"))
     end
     ex isa Expr || return ex
     _scan_function_path(ex, n -> haskey(env.binders, n) || haskey(env.locals, n) ||

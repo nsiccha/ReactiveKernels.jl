@@ -759,6 +759,168 @@ end
     end
 end
 
+# A named tuple's field names (`(a = x, b = y)`) and a typed array literal
+# (`Float64[x, y]`) are Julia values on every value path: a definition, a
+# top-level `@scan` seed or step, a centered step, and a `@scan` in a `@plate`
+# cell. A field name labels a value, whatever a model value of that name is;
+# a type's name is its type. A plain tuple in a definition is one value too.
+@testset "scan history: named tuple fields and typed array literals on every value path" begin
+    T = 6
+    w = _HIST_SI
+    y = _HIST_Y[1:T]
+    data = Dict{Symbol,Any}(:y => y, :w => w)
+    # Definitions: read by the kernel (over a parameter) and computed at
+    # binding (data only, named or not). The field `s` labels a value; the
+    # scale `s` is the parameter.
+    for (def, oracle_q) in (
+            (:(q = sum((s = mu * w[1], b = w[2]))), mu -> mu * w[1] + w[2]),
+            (:(q = mu + sum((a = w[1], b = w[2]))), mu -> mu + w[1] + w[2]),
+            (:(q = mu * sum((w[1], w[2]))), mu -> mu * (w[1] + w[2])),
+            (:(q = sum(Float64[mu, w[2]])), mu -> mu + w[2]),
+            (:(q = mu + sum(Float64[w[1], w[2]])), mu -> mu + w[1] + w[2]))
+        f = _hist_sampler(quote
+            mu ~ Normal(0, 1)
+            s ~ LogNormal(0, 0.3)
+            $def
+            y .~ Normal.(q, s)
+        end, data)
+        _hist_check(f, function (u)
+            mu, s = u[1], exp(u[2])
+            logpdf(Normal(0, 1), mu) + logpdf(LogNormal(0, 0.3), s) + u[2] +
+                sum(logpdf.(Normal.(oracle_q(mu), s), y))
+        end)
+    end
+    # A data-only named tuple read by its own name, then by a parameter's sum.
+    f = _hist_sampler(quote
+        mu ~ Normal(0, 1)
+        s ~ LogNormal(0, 0.3)
+        d = sum((a = w[1], b = w[2] / 2))
+        q = mu + d
+        y .~ Normal.(q, s)
+    end, data)
+    _hist_check(f, function (u)
+        mu, s = u[1], exp(u[2])
+        logpdf(Normal(0, 1), mu) + logpdf(LogNormal(0, 0.3), s) + u[2] +
+            sum(logpdf.(Normal.(mu + w[1] + w[2] / 2, s), y))
+    end)
+
+    # Top-level steps, at two lengths: the fields `r` and `i0` label values, not
+    # the parameters of those names. One RK scan whose structure no length
+    # changes.
+    for (step, oracle_step) in (
+            (:(p[t] = r * sum((r = p[t - 1], i0 = p[t - 2])) / 2),
+                (p, r, t) -> r * (p[t - 1] + p[t - 2]) / 2),
+            (:(p[t] = r * sum(Float64[p[t - 1], p[t - 2]]) / 2),
+                (p, r, t) -> r * (p[t - 1] + p[t - 2]) / 2))
+        shapes = map((5, 6)) do T
+            y = _HIST_Y[1:T]
+            f = _hist_sampler(quote
+                r ~ LogNormal(0, 0.3)
+                i0 ~ Exponential(1)
+                @scan begin
+                    p[1] = i0
+                    p[2] = i0
+                    for t in 3:T
+                        $step
+                    end
+                end
+                y .~ Normal.(p, 0.5)
+            end, Dict{Symbol,Any}(:y => y, :T => T))
+            _hist_check(f, function (u)
+                r, i0 = exp(u[1]), exp(u[2])
+                p = fill(i0, T)
+                for t in 3:T
+                    p[t] = oracle_step(p, r, t)
+                end
+                logpdf(LogNormal(0, 0.3), r) + u[1] + logpdf(Exponential(1), i0) + u[2] +
+                    sum(logpdf.(Normal.(p, 0.5), y))
+            end)
+            @test _hist_scans(f.built.spec) == 1
+            _hist_structure(f.built.spec)
+        end
+        @test allequal(shapes)
+    end
+
+    # Seeds with both forms, and the `(; a)` shorthand reading the value `a`.
+    data = Dict{Symbol,Any}(:y => y, :T => T, :w => w)
+    f = _hist_sampler(quote
+        r ~ LogNormal(0, 0.3)
+        i0 ~ Exponential(1)
+        @scan begin
+            p[1] = i0 * sum((r = w[1], b = w[2]))
+            p[2] = sum(Float64[i0, w[1]])
+            for t in 3:T
+                p[t] = r * p[t - 1] / 2 + sum((; i0)) / 4
+            end
+        end
+        y .~ Normal.(p, 0.5)
+    end, data)
+    _hist_check(f, function (u)
+        r, i0 = exp(u[1]), exp(u[2])
+        p = zeros(T)
+        p[1] = i0 * (w[1] + w[2])
+        p[2] = i0 + w[1]
+        for t in 3:T
+            p[t] = r * p[t - 1] / 2 + i0 / 4
+        end
+        logpdf(LogNormal(0, 0.3), r) + u[1] + logpdf(Exponential(1), i0) + u[2] +
+            sum(logpdf.(Normal.(p, 0.5), y))
+    end)
+
+    # A centered step: the field `sigma` labels a lag, the scale `sigma` is the
+    # parameter.
+    f = _hist_sampler(quote
+        sigma ~ LogNormal(0, 0.3)
+        @scan begin
+            h[1] ~ Normal(0, 1)
+            h[2] ~ Normal(0, 1)
+            for t in 3:T
+                h[t] ~ Normal(0.2 * sum((sigma = h[t - 1], b = h[t - 2])) +
+                    0.1 * sum(Float64[h[t - 1], h[t - 2]]), sigma)
+            end
+        end
+        y .~ Normal.(h, 1.0)
+    end, data)
+    _hist_check(f, function (u)
+        sigma, h = exp(u[1]), u[2:end]
+        lp = logpdf(LogNormal(0, 0.3), sigma) + u[1] + logpdf(Normal(), h[1]) +
+            logpdf(Normal(), h[2])
+        for t in 3:T
+            lp += logpdf(Normal(0.3 * (h[t - 1] + h[t - 2]), sigma), h[t])
+        end
+        lp + sum(logpdf.(Normal.(h, 1.0), y))
+    end)
+
+    # A `@scan` in a `@plate` cell: the field `r` labels a lag.
+    M = 2
+    ym = [_HIST_Y[1:T] .+ 0.1m for m in 1:M]
+    f = _hist_sampler(quote
+        r ~ LogNormal(0, 0.3)
+        i0 ~ Exponential(1)
+        @plate for m in eachindex(y)
+            @scan begin
+                p[1] = i0
+                p[2] = i0
+                for t in 3:T
+                    p[t] = r * (sum((r = p[t - 1], b = p[t - 2])) +
+                        sum(Float64[p[t - 1], p[t - 2]])) / 4
+                end
+            end
+            loc[m] = p
+            y[m] .~ Normal.(loc[m], 0.5)
+        end
+    end, Dict{Symbol,Any}(:y => ym, :T => T))
+    _hist_check(f, function (u)
+        r, i0 = exp(u[1]), exp(u[2])
+        p = fill(i0, T)
+        for t in 3:T
+            p[t] = r * (p[t - 1] + p[t - 2]) / 2
+        end
+        logpdf(LogNormal(0, 0.3), r) + u[1] + logpdf(Exponential(1), i0) + u[2] +
+            sum(sum(logpdf.(Normal.(p, 0.5), ym[m])) for m in 1:M)
+    end)
+end
+
 # A `@scan` in a `@plate` cell runs one recurrence per index: an RK scan
 # retained inside the plate cell.
 _hist_window_columns(deaths, first_day, last_day) =
