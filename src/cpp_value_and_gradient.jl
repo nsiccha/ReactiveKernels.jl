@@ -77,6 +77,8 @@ struct _CppPointerInput
     cpp_type::String
 end
 _cpp_entry_params(input::_CppPointerInput) = ["const $(input.cpp_type)* $(input.cname)"]
+_cpp_gradient_argument(input::_CppPointerInput) =
+    _CppGradientArgument(input.port, input.port, input.T, input.cpp_type, [input.cname], [input.cname])
 
 # The sub-kernel's function and its static Enzyme entry, among the helpers.
 # Returns its name and its value's type.

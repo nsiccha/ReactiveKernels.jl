@@ -16,6 +16,28 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.564
+
+`cpp_source(...; runtime = :portable, gradient)` and `cpp_entry` write a
+gradient entry for a cut whose inputs use the record ABI, a tuple or matrix
+input: `int name_gradient(const name_inputs* rk_inputs, T* rk_result_data,
+T* rk_<port>_gradient...)` takes the primal's input record. Before, such a cut
+raised `CppEmissionError` ("record ABI … has no gradient entry yet"). An
+`@rkppl` program whose data entry computes a matrix, such as a basis that a
+coefficient vector multiplies, makes its sampler entry a record entry, so its
+`gradient = :unconstrained` was refused: EpiNow2's product-form GP program
+now emits its gradient entry (snag `cpp-source-gradi-ca37cee2`). Static Enzyme
+differentiates a helper that takes each numerical field of the record as an
+argument of its own, so each field has its port's activity and a constant
+matrix gets no shadow. An active port is a top-level `Float64` or `Float32`
+scalar or vector field, and the WANT one `Float64` or `Float32` scalar.
+Several WANTs, or an active tuple, matrix or field inside one, still raise
+`CppEmissionError`. `cpp_r_bindings` and `cpp_wasm_bindings` bind the record
+gradient entry: R's `.Call` and the JavaScript `name_gradient` take the same
+inputs as the value entry and return the value and the gradient by port name.
+Scalar/vector gradient entries and every value-only source are unchanged by
+this release.
+
 ## 0.1.563
 
 `cpp_source` settles a loop nest in passes of its outermost loop. A loop whose

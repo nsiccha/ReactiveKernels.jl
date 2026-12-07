@@ -44,6 +44,11 @@ Base.show(io::IO, e::CppEntry) = print(io, "CppEntry(:", e.name, ", ",
     isempty(e.gradient) ? "" : ", gradient = (" * join(first.(e.gradient), ", ") * ")", ")")
 
 _cpp_entry_element(T) = T <: Vector ? eltype(T) : T
+# A gradient entry's helper reads the input by its parameter names.
+function _cpp_gradient_argument(input::_CppEntryInput)
+    names = input.T <: Vector ? [input.cname * "_data", input.cname * "_size"] : [input.cname]
+    _CppGradientArgument(input.port, input.port, input.T, nothing, names, names)
+end
 _cpp_entry_params(input::_CppEntryInput) = input.T <: Vector ?
     ["const $(_cpp_type(eltype(input.T)))* $(input.cname)_data", "int64_t $(input.cname)_size"] :
     ["$(_cpp_type(input.T)) $(input.cname)"]

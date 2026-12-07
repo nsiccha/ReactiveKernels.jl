@@ -145,8 +145,9 @@ binding returns the WANT, or with several WANTs a list (R) or object
 (JavaScript) named by WANT. A named tuple becomes a named list or an object,
 a tuple an unnamed list or an array, and a matrix an R matrix or
 `{ data, rows, cols }` whose `data` is a typed array, or an array of booleans
-for `Bool`. A result can be passed back as an input. Record entries have no
-gradient entry.
+for `Bool`. A result can be passed back as an input. A record entry's
+gradient binding (ReactiveKernels 0.1.564 and later) takes the same inputs
+and returns the value and the derivatives as for the scalar and vector ABI.
 
 ## Result sizes
 

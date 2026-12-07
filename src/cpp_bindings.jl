@@ -441,7 +441,15 @@ function _cpp_r_entry_bindings(e::CppEntry)
             "    SEXP result = PROTECT($(_cpp_r_scalar(T, "value", entry))); ++protections;")
     end
     push!(lines, "    UNPROTECT(protections);", "    return result;", "}")
-    isempty(e.gradient) || append!(lines, _cpp_r_gradient_binding(e, args))
+    if !isempty(e.gradient)
+        position = Dict(input.port => k - 1 for (k, input) in enumerate(e.inputs))
+        active = map(e.gradient) do (port, _)
+            input, field = e.inputs[position[port] + 1], "a.rk_$(position[port])"
+            (_cpp_entry_element(input.T), input.T <: Vector, "$(field)_n")
+        end
+        read = ["    rk_r_$(name)_inputs a;", "    rk_r_$(name)_read(inputs, &a, &protections);"]
+        append!(lines, _cpp_r_gradient_binding(e, read, args, active))
+    end
     lines
 end
 
@@ -590,38 +598,49 @@ function _cpp_r_record_bindings(e::CppEntry)
         _cpp_r_list!(lines, "result", string.(want), values)
     end
     push!(lines, "    UNPROTECT(protections);", "    return result;", "}")
+    if !isempty(e.gradient)
+        # The gradient entry takes the same input record; each derivative has
+        # its port's length.
+        fields = Dict(zip(have, first.(inputs.fields)))
+        types = Dict(zip(have, getfield.(last.(inputs.fields), :T)))
+        active = map(e.gradient) do (port, _)
+            T = types[port]
+            (_cpp_entry_element(T), T <: Vector, "a.$(fields[port]).length")
+        end
+        read = ["    $(inputs.cname) a;", "    memset(&a, 0, sizeof a);",
+            "    rk_r_$(name)_read(inputs, &a, &protections);"]
+        append!(lines, _cpp_r_gradient_binding(e, read, ["&a"], active))
+    end
     lines
 end
 
-function _cpp_r_gradient_binding(e::CppEntry, args)
+# The R binding of a gradient entry. `read` are the lines that read the list
+# `inputs` into `a`, `args` the entry's input arguments, and `active` the
+# element type, vector-ness and C length expression of each active port, in
+# the order the entry takes their derivatives.
+function _cpp_r_gradient_binding(e::CppEntry, read, args, active)
     name = string(e.name)
     gname = _cpp_c_literal(name * "_gradient")
     value_type = _cpp_type(e.result)
     k = length(e.gradient)
-    lines = String["SEXP rk_r_$(name)_gradient(SEXP inputs) {",
-        "    int protections = 0;", "    rk_r_$(name)_inputs a;",
-        "    rk_r_$(name)_read(inputs, &a, &protections);",
+    lines = String["SEXP rk_r_$(name)_gradient(SEXP inputs) {", "    int protections = 0;", read...,
         "    $value_type value = 0;",
         "    static const char *const ports[] = {" * join((_cpp_c_literal(p) for (p, _) in e.gradient), ", ") * "};",
         "    SEXP gradient = rk_r_named_list($k, ports, &protections);"]
     pointers = String[]
     after = String[]
-    position = Dict(input.port => i - 1 for (i, input) in enumerate(e.inputs))
-    for (j, (port, _)) in enumerate(e.gradient)
-        input = e.inputs[position[port] + 1]
-        field = "a.rk_$(position[port])"
-        element = _cpp_entry_element(input.T)
+    for (j, (element, vector, n)) in enumerate(active)
         ct = _cpp_type(element)
         d = "d$(j - 1)"
-        if input.T <: Vector
+        if vector
             if element === Float64
-                push!(lines, "    SEXP $(d)_r = Rf_allocVector(REALSXP, (R_xlen_t)$(field)_n);",
+                push!(lines, "    SEXP $(d)_r = Rf_allocVector(REALSXP, (R_xlen_t)$n);",
                     "    SET_VECTOR_ELT(gradient, $(j - 1), $(d)_r);",
-                    "    double *$d = $(field)_n ? REAL($(d)_r) : NULL;")
+                    "    double *$d = $n ? REAL($(d)_r) : NULL;")
             else
-                push!(lines, "    $ct *$d = ($ct *)rk_r_buffer($(field)_n, sizeof($ct));")
+                push!(lines, "    $ct *$d = ($ct *)rk_r_buffer($n, sizeof($ct));")
                 fill = String[]
-                _cpp_r_fill!(fill, "$(d)_r", element, d, "$(field)_n", gname)
+                _cpp_r_fill!(fill, "$(d)_r", element, d, n, gname)
                 append!(after, fill)
                 push!(after, "    SET_VECTOR_ELT(gradient, $(j - 1), $(d)_r);")
             end
@@ -795,6 +814,14 @@ function _cpp_wasm_shim(list)
             push!(parts, join(checks, "\n") * "\n",
                 "__attribute__((export_name(\"$name\"))) int rk_wasm_$name(const $(inputs.cname) *inputs, " *
                 "$(outputs.cname) *outputs) {\n  return $name(inputs, outputs);\n}\n")
+            if !isempty(e.gradient)
+                types = Dict(zip(e.record.have, getfield.(last.(inputs.fields), :T)))
+                params = ["const $(inputs.cname) *inputs"; "$(_cpp_type(e.result))* value";
+                          ["$(_cpp_type(_cpp_entry_element(types[port])))* $d" for (port, d) in e.gradient]]
+                push!(parts, "__attribute__((export_name(\"$(name)_gradient\"))) int rk_wasm_$(name)_gradient(" *
+                    join(params, ", ") * ") {\n  return $(name)_gradient(" *
+                    join(["inputs"; "value"; last.(e.gradient)], ", ") * ");\n}\n")
+            end
             continue
         end
         primal = _cpp_entry_prototype("rk_wasm_$name", e.inputs, e.result, e.result_names)
@@ -863,7 +890,7 @@ function _cpp_js_record(e::CppEntry)
     input, isize = _cpp_wasm_node!(Pair{String,Int}[], inputs, false, 0, "", string.(have))
     output, osize = _cpp_wasm_node!(Pair{String,Int}[], outputs, true, 0, "", string.(want))
     "  [" * _cpp_js_string(e.name) * "]: { record: { inputs: " * input * ", outputs: " * output *
-        ", sizes: [$isize, $osize] }, gradient: [] },"
+        ", sizes: [$isize, $osize] }, gradient: [" * join(_cpp_js_string.(first.(e.gradient)), ", ") * "] },"
 end
 
 function _cpp_js_table(list)
@@ -1065,19 +1092,27 @@ function emit(ex, memory, node, base) {
 // the bound function's last successful call returned (`state.sizes`): one
 // evaluation while they fit. The first call, and one whose results outgrew
 // them (status 6), query the sizes first (null buffers of capacity zero).
+// The input record of a record-ABI call, filled from `inputs` in fresh memory.
+function fill(ex, alloc, name, entry, inputs) {
+  const { inputs: shape, sizes: [inputSize] } = entry.record;
+  const writes = [];
+  shape.fields.forEach(([port, node], k) =>
+    gather(ex, alloc, node, pick(inputs, port, k, shape.fields.length, name), port, name, writes));
+  const input = alloc(inputSize);
+  // Allocation may grow the memory, which detaches earlier views of it.
+  new Uint8Array(ex.memory.buffer, input, inputSize).fill(0);
+  const memory = new DataView(ex.memory.buffer);
+  for (const [kind, at, x] of writes) memory[ACCESS[kind][1]](input + at, x, true);
+  return input;
+}
+
 function record(ex, name, entry, inputs, state) {
   const owned = [];
   const alloc = allocator(ex, name, owned);
   try {
-    const { inputs: shape, outputs, sizes: [inputSize, outputSize] } = entry.record;
-    const writes = [];
-    shape.fields.forEach(([port, node], k) =>
-      gather(ex, alloc, node, pick(inputs, port, k, shape.fields.length, name), port, name, writes));
-    const input = alloc(inputSize), output = alloc(outputSize);
-    // Allocation may grow the memory, which detaches earlier views of it.
-    new Uint8Array(ex.memory.buffer, input, inputSize).fill(0);
-    const memory = new DataView(ex.memory.buffer);
-    for (const [kind, at, x] of writes) memory[ACCESS[kind][1]](input + at, x, true);
+    const { outputs, sizes: [, outputSize] } = entry.record;
+    const input = fill(ex, alloc, name, entry, inputs);
+    const output = alloc(outputSize);
     const prepare = (sizes) => {
       const buffers = sizes ? state.arrays.map((node, j) => alloc(Math.max(1, sizes[j]) * SIZE[node.kind])) : [];
       new Uint8Array(ex.memory.buffer, output, outputSize).fill(0);
@@ -1116,6 +1151,45 @@ function record(ex, name, entry, inputs, state) {
   }
 }
 
+function scalar(ex, kind, ptr) {
+  const x = view(ex, kind, ptr, 1)[0];
+  return kind === 'bool' ? x !== 0 : x;
+}
+
+// A gradient call: `args` are the entry's input arguments, `kind` the
+// value's kind and `derivatives` the active ports, each `{ port, kind,
+// vector, n }`, in the order the entry takes their buffers.
+function differentiate(ex, alloc, name, args, kind, derivatives) {
+  const value = alloc(8);
+  for (const d of derivatives) d.ptr = d.n ? alloc(d.n * SIZE[d.kind]) : 0;
+  const f = `${name}_gradient`;
+  check(f, ex[f](...args, value, ...derivatives.map((d) => d.ptr)));
+  const out = { value: scalar(ex, kind, value), gradient: Object.create(null) };
+  for (const d of derivatives)
+    out.gradient[d.port] = d.vector ? result(d.kind, view(ex, d.kind, d.ptr, d.n)) : scalar(ex, d.kind, d.ptr);
+  return out;
+}
+
+// The gradient call of a record-ABI entry: it takes the input record, and
+// each vector derivative has the length of its port in it.
+function recordGradient(ex, name, entry, inputs) {
+  const owned = [];
+  const alloc = allocator(ex, name, owned);
+  try {
+    const { inputs: shape, outputs } = entry.record;
+    const input = fill(ex, alloc, name, entry, inputs);
+    const memory = new DataView(ex.memory.buffer);
+    const derivatives = entry.gradient.map((port) => {
+      const [, node] = shape.fields.find(([key]) => key === port);
+      const n = node.dims ? Number(memory.getBigInt64(input + node.at + 8, true)) : 1;
+      return { port, kind: node.kind, vector: node.dims === 1, n };
+    });
+    return differentiate(ex, alloc, name, [input], outputs.fields[0][1].kind, derivatives);
+  } finally {
+    for (const ptr of owned) ex.rk_wasm_free(ptr);
+  }
+}
+
 // A scalar/vector-ABI call. A vector result is written into a buffer of the
 // length the bound function's last successful call returned (`state.length`),
 // as `record` sizes its arrays.
@@ -1135,28 +1209,17 @@ function call(ex, name, entry, inputs, gradient, state) {
       lengths.set(port, n);
       args.push(store(ex, alloc, kind, value, n, port, name), BigInt(n));
     });
-    const scalar = (kind, ptr) => {
-      const x = view(ex, kind, ptr, 1)[0];
-      return kind === 'bool' ? x !== 0 : x;
-    };
     if (gradient) {
-      const value = alloc(8);
       const derivatives = entry.gradient.map((port) => {
         const [, kind, vector] = entry.inputs.find((input) => input[0] === port);
-        const n = vector ? lengths.get(port) : 1;
-        return { port, kind, vector, n, ptr: n ? alloc(n * SIZE[kind]) : 0 };
+        return { port, kind, vector, n: vector ? lengths.get(port) : 1 };
       });
-      const f = `${name}_gradient`;
-      check(f, ex[f](...args, value, ...derivatives.map((d) => d.ptr)));
-      const out = { value: scalar(entry.result, value), gradient: Object.create(null) };
-      for (const d of derivatives)
-        out.gradient[d.port] = d.vector ? result(d.kind, view(ex, d.kind, d.ptr, d.n)) : scalar(d.kind, d.ptr);
-      return out;
+      return differentiate(ex, alloc, name, args, entry.result, derivatives);
     }
     if (!entry.vector) {
       const value = alloc(8);
       check(name, ex[name](...args, value));
-      return scalar(entry.result, value);
+      return scalar(ex, entry.result, value);
     }
     const slot = alloc(8);
     const length = () => {
@@ -1203,6 +1266,7 @@ export function bind(exports) {
       const list = arrays(entry.record.outputs);
       const state = { sizes: list.length ? null : [], arrays: list };
       bound[name] = (inputs) => record(exports, name, entry, inputs, state);
+      if (entry.gradient.length) bound[`${name}_gradient`] = (inputs) => recordGradient(exports, name, entry, inputs);
       continue;
     }
     const state = { length: undefined };
