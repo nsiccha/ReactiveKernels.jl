@@ -13,7 +13,7 @@ using DifferentiationInterface: AutoEnzyme
 # `prepare_query` printed it: the check generated the program in the caller's
 # world, and `kernel_expr` ran its finishing passes there. `build_kernel`
 # generates it behind `Base.invokelatest`, and so do the check, `kernel_expr`
-# and `density_factors` now.
+# and `density_factors` now, and `prepare_sampler`'s replay of a cached build.
 
 const BACKDATED = "in a world prior to its definition world"
 const BACKEND = AutoEnzyme(; mode = Enzyme.Reverse)
@@ -50,14 +50,19 @@ catch err
     err
 end
 
-# Every preparation runs in this function's world, older than its models.
-function older_world_preparations(good)
-    # The capture sees the warning when there is one: an older-world read of
-    # a binding defined after it.
+# The capture sees the warning when there is one: an older-world read of a
+# binding defined after this function's world.
+function backdated_control()
     scope = Module(gensym(:BackdatedControl))
     Core.eval(scope, :(helper() = 1))
-    control = stderr_text(() -> refusal(() -> getglobal(scope, :helper)))
+    stderr_text(() -> refusal(() -> getglobal(scope, :helper)))
+end
+backdated_seen(control) = VERSION < v"1.12" ||
+    occursin(BACKDATED, control.text) || control.result isa UndefVarError
 
+# Every preparation runs in this function's world, older than its models.
+function older_world_preparations(good)
+    control = backdated_control()
     a, b, c, d, e = (caller_evaluated(1.0) for _ in 1:5)
     other = caller_evaluated(2.0)
     query = stderr_text(() -> prepare_query(a.built, a.plan, :sampler))
@@ -73,9 +78,7 @@ end
 @testset "an older-world caller prepares without reading the model's bindings in its world" begin
     good, failing = [0.4], [2.0]
     r = older_world_preparations(good)
-    if VERSION >= v"1.12"
-        @test occursin(BACKDATED, r.control.text) || r.control.result isa UndefVarError
-    end
+    @test backdated_seen(r.control)
     for step in (:query, :sampler, :factors, :refused, :program)
         @test !occursin(BACKDATED, getproperty(r, step).text)
     end
@@ -99,6 +102,54 @@ end
     @test [f.site for f in select_factors(r.factors.result)] == [:mu]
     @test ReactiveKernelsPPL._same_program(ReactiveKernelsPPL._program_identity(r.program.result),
         caller_evaluated(1.0).built.program)
+end
+
+# A sampler of a build from a `KernelBuildCache` prepares on the cache's private
+# build, which `prepare_sampler` replays (`_replayed_sampler_spec`). The replay
+# resolves the program's call of the caller's helper in the model's module, and
+# ran in the caller's world: `test_rebinding_preparation.jl`'s cached build
+# that calls other functions printed the warning for `adjustment`. Under
+# `--depwarn=error` the sampler prepared on its public build instead.
+const CACHED_SOURCE = quote
+    a ~ Normal(0, 1)
+    mu = adjustment(a)
+    y ~ Normal(mu, 1)
+end
+
+# One binding of a cached build calling `adjustment(a) = a + shift`, from its
+# lowering to its sampler's density and gradient at each of `points`, all in
+# this function's world, older than the model's module.
+function older_world_cached_sampler(shift, cache, points)
+    mod = Module(gensym(:CachedSamplerWorldAge))
+    Core.eval(mod, :(const adjustment = $(ReactiveKernels.compile(:(x -> x + $shift)))))
+    data = (; y = 0.0)
+    stderr_text() do
+        plan = bind_data(lower_rkppl(CACHED_SOURCE, data; mod, conditioned = (:y,)), data)
+        built = build_kernel(plan; cache)
+        q = prepare_sampler(built, plan, [0.5]; backend = BACKEND)
+        evaluations = map(points) do a
+            value, gradient = sampler_value_and_gradient!(q, zeros(1), [a])
+            (; a, density = q([a]), value, gradient)
+        end
+        (; plan, built, evaluations)
+    end
+end
+
+@testset "an older-world caller prepares a cached build's sampler on its private build" begin
+    @test backdated_seen(backdated_control())
+    cache = KernelBuildCache()
+    for shift in (1.0, 4.0, 1.0)
+        r = older_world_cached_sampler(shift, cache, (0.5, -1.25))
+        @test !occursin(BACKDATED, r.text)
+        (; plan, built, evaluations) = r.result
+        shared = ReactiveKernelsPPL._sampler_build(built, plan).spec
+        @test shared === cache.shared.spec && shared !== built.spec
+        for e in evaluations
+            expected = -log(2π) - (e.a^2 + (e.a + shift)^2) / 2
+            @test e.density ≈ expected && e.value ≈ expected
+            @test only(e.gradient) ≈ -e.a - (e.a + shift)
+        end
+    end
 end
 
 end

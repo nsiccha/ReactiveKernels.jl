@@ -478,9 +478,13 @@ function _replayed_sampler_spec(spec::KernelSpec)
             all(p -> _staged_binding_current(p.first, p.second), entry.globals) &&
             Any[_call_revision(f) for (_, f) in record.replay.calls] == record.replay.revisions ||
             return nothing
+        # Replaying resolves the program's calls in the model's module, whose
+        # bindings (a caller's helper function) can be newer than a caller that
+        # defines a model and prepares it in one function. `build_kernel`
+        # replays behind the same barrier (`_build_kernel_latest`).
         private = try
-            ReactiveKernels._replay_build(entry.constructor, PPLGeneratedModels,
-                record.replay.calls)
+            Base.invokelatest(ReactiveKernels._replay_build, entry.constructor,
+                PPLGeneratedModels, record.replay.calls)::KernelSpec
         catch err
             err isa ReactiveKernels._UnsupportedConstructor || rethrow()
             return nothing
