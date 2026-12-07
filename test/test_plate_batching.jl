@@ -150,6 +150,15 @@ const BACKEND = AutoEnzyme(; mode = Enzyme.Reverse)
 _batched(kernel) = occursin("_PLATE_BATCH_TILE", sprint(print, code_expr(kernel)))
 _baseline(f) = withenv(f, "RK_BATCHED_PLATES" => "0")
 _close(a, b; rtol = 1e-12) = all(isapprox.(a, b; rtol, atol = rtol * maximum(x -> maximum(abs, x), b)))
+# A preparation that takes a plan's non-allocating program wherever its ordinary
+# one runs no plate as matrix products (ReactiveKernelsPPL's `:auto` sampler)
+# decides before lowering whether a plate may batch (`_may_batch_plates`). Over a
+# batched plate it keeps the ordinary, batched kernel.
+function _selecting(spec, exemplars; kwargs...)
+    selection = ReactiveKernels._NonallocatingSelection(Returns(true))
+    kernel = prepare(ReactiveKernels.plan(spec; kwargs...); exemplars, _nonallocating = selection)
+    kernel isa ReactiveKernels.PreparedKernel && _batched(kernel)
+end
 
 function _field_arguments(; rows = 40, C = 3, F = 8, D = 2, seed = 7)
     state = UInt64(seed)
@@ -171,6 +180,7 @@ end
         baseline = _baseline(() -> prepare(B.field; exemplars = args))
         @test _batched(prepared)
         @test !_batched(baseline)
+        @test _selecting(B.field, args)
         θ = copy(args[1])
         @test prepared(args...) ≈ baseline(args...) rtol = 1e-12
         @test args[1] == θ
@@ -189,6 +199,7 @@ end
     prepared = prepare(B.rows; exemplars = rowargs)
     baseline = _baseline(() -> prepare(B.rows; exemplars = rowargs))
     @test _batched(prepared)
+    @test _selecting(B.rows, rowargs)
     values, expected = prepared(rowargs...), baseline(rowargs...)
     @test values isa Vector{Vector{Float64}}
     @test length(values) == length(expected)
@@ -204,6 +215,7 @@ end
     prepared = prepare(B.mixed; exemplars = args)
     baseline = _baseline(() -> prepare(B.mixed; exemplars = args))
     @test _batched(prepared)
+    @test _selecting(B.mixed, args)
     @test _close(prepared(args...), baseline(args...))
 end
 
@@ -217,6 +229,7 @@ end
     baseline = _baseline(() -> prepare(spec; have, want = :partition_total, exemplars))
     @test _batched(k)
     @test !_batched(baseline)
+    @test _selecting(spec, exemplars; have, want = :partition_total)
     whole = prepare(B.labelled; exemplars = (args..., label))
     ad = prepare_ad(k, BACKEND, exemplars...; active = :θ)
     ad_baseline = prepare_ad(baseline, BACKEND, exemplars...; active = :θ)
@@ -255,6 +268,7 @@ end
     viewed = prepare(B.mixed; exemplars = (W, u, x, s, 2))
     viewed_baseline = _baseline(() -> prepare(B.mixed; exemplars = (W, u, x, s, 2)))
     @test _batched(viewed)
+    @test _selecting(B.mixed, (W, u, x, s, 2))
     @test _close(viewed(W, u, x, s, 2), viewed_baseline(W, u, x, s, 2))
 end
 
@@ -264,6 +278,7 @@ end
     y = [isodd(i) ? 0.2i : -1.0 for i in 1:300]
     helper = prepare(B.helper; exemplars = (W, x))
     @test _batched(helper)
+    @test _selecting(B.helper, (W, x))
     @test _close(helper(W, x), [sum(B.pick(W * v)) for v in x])
     # A lane branch: the cell loop.
     branched = prepare(B.branched; exemplars = (W, x, y))
@@ -295,6 +310,7 @@ end
     baseline = _baseline(() -> prepare(B.field_siblings; exemplars = sib_args))
     @test _batched(prepared)
     @test !_batched(baseline)
+    @test _selecting(B.field_siblings, sib_args)
     @test prepared(sib_args...) ≈ baseline(sib_args...) rtol = 1e-12
     ad = prepare_ad(prepared, BACKEND, sib_args...; active = :θ)
     ad_baseline = prepare_ad(baseline, BACKEND, sib_args...; active = :θ)
