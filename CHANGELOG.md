@@ -16,6 +16,30 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.568
+
+A record entry's gradient (`cpp_source(...; runtime = :portable, gradient)`
+or `cpp_entry` of a cut with a tuple or matrix input, since 0.1.564) compiles
+under static Enzyme whatever the record's size. The function Enzyme
+differentiates rebuilt the input record from its arguments and passed it to
+the primal. When clang kept the primal out of line, as it does for a large
+program, that record held the active port's pointer beside the constant data
+pointers, and Enzyme stopped with `Mismatched activity` because it proves such
+a record's constant fields constant only for a small record. With that error
+turned off, the gradient was right but derivatives were added into the
+caller's constant data. A test record holding a 130-tuple stopped this way
+with the landed plugin (`cb5597b1`) and with the candidate from Enzyme snag
+`static-enzyme-ty-c74d1b08`. EpiNow2's `@rkppl` sampler, whose record has 95
+fields and 137 numerical leaves, stopped this way with that candidate, the
+plugin that gets past its earlier type-analysis stop (snag
+`record-gradient-709eb418`). The record entry's work is now a static function,
+`static int rk_name_body(...)`, that takes each numerical field of the record
+as a parameter of its own. The public entry passes it the caller's record
+fields, and the gradient helper passes its own arguments, so the
+differentiated code builds no input record. The C ABI, the header and the
+bindings are unchanged. The source of every record entry, value-only
+included, now holds that body beside its public entry.
+
 ## 0.1.567
 
 The portable C++ runtime's small accessors (element reads and writes,

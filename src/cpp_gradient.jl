@@ -18,11 +18,14 @@
 # input by pointer: a C variadic call promotes `float` to `double` and `bool`
 # to `int`, which static Enzyme refuses to cast back to the primal's argument.
 # For a record primal the helper takes each numerical leaf of the record as
-# its own argument (an array as its data pointer and extents) and rebuilds the
-# record from them, so each leaf has its own activity: the active ports'
-# data `enzyme_dup`, every other leaf `enzyme_const`, as for the scalar and
-# vector ABI. A pointer to the caller's record would make Enzyme ask for a
-# shadow of every array the record reaches.
+# its own argument (an array as its data pointer and extents) and passes them
+# to the primal's body, which takes the same leaves (`_cpp_abi_input!`), so
+# each leaf has its own activity: the active ports' data `enzyme_dup`, every
+# other leaf `enzyme_const`, as for the scalar and vector ABI. A pointer to
+# the caller's record would make Enzyme ask for a shadow of every array the
+# record reaches, and a record the helper rebuilt would hold the active
+# pointer beside the constant ones, which Enzyme proves constant only in a
+# small record (snag `record-gradient-709eb418`).
 # Enzyme recognizes `__enzyme_autodiff_rk_gradient` as its reverse-mode entry
 # by prefix; the private name cannot clash with a caller's own declaration of
 # `__enzyme_autodiff` in the same translation unit.
@@ -74,7 +77,9 @@ _cpp_gradient_port_error(ctx, port, T) = _cpp_error(ctx, "gradient port `", port
 # the data pointer, then each extent; the pointer), `helper` the helper's
 # parameter names in the same order. `port` is the HAVE port the argument is,
 # which `gradient` may name active, and `nothing` for a field inside a record
-# port; `label` names the entry's local copy of a scalar.
+# port; `label` names the entry's local copy of a scalar. The leaves of a
+# record entry's input record are its body's parameters in the same form
+# (`_cpp_abi_input!`), `helper` their names.
 struct _CppGradientArgument
     port::Union{Symbol,Nothing}
     label::Symbol
@@ -107,39 +112,23 @@ end
 # The gradient entry of a record-ABI primal `int name(const name_inputs*,
 # name_outputs*)` with one scalar WANT: `int name_gradient(const name_inputs*
 # rk_inputs, T* value, <derivatives>)`. `inputs` and `outputs` are the record
-# layouts, `have` the HAVE port of each top-level input field. An active port
-# is a top-level `Float64` or `Float32` scalar or vector field.
-function _cpp_record_gradient_entry(ctx, name, inputs::_CppABI, outputs::_CppABI, have, ports, result_T, value)
-    arguments = _CppGradientArgument[]
-    assign = String[] # the helper's: each leaf into its rebuilt input record
-    record = _cpp_name!(ctx, :gradient_inputs)
-    result = _cpp_name!(ctx, :gradient_outputs)
-    function leaf!(layout, path, port, label)
-        T = layout.T
-        if _cpp_abi_scalar(T)
-            h = _cpp_name!(ctx, Symbol(label, :_value))
-            push!(arguments, _CppGradientArgument(port, label, T, nothing, ["rk_inputs->$path"], [h]))
-            push!(assign, "$record.$path = *$h;")
-        elseif T <: AbstractArray
-            extents = T <: Matrix ? ["rows", "cols"] : ["length"]
-            fields = ["data"; extents]
-            h = [_cpp_name!(ctx, Symbol(label, :_, f)) for f in fields]
-            push!(arguments, _CppGradientArgument(port, label, T, nothing, ["rk_inputs->$path.$f" for f in fields], h))
-            append!(assign, ["$record.$path.$f = $x;" for (f, x) in zip(fields, h)])
-        else
-            for (field, child) in layout.fields
-                leaf!(child, "$path.$field", nothing, Symbol(label, :_, chopprefix(field, "rk_")))
-            end
-        end
-    end
-    for ((field, layout), port) in zip(inputs.fields, have)
+# layouts, `have` the HAVE port of each top-level input field and `leaves`
+# the record body's parameters (`_cpp_abi_input!`), which are the helper's
+# arguments: the helper calls the body with them, so it builds no input
+# record. An active port is a top-level `Float64` or `Float32` scalar or
+# vector field.
+function _cpp_record_gradient_entry(ctx, name, inputs::_CppABI, outputs::_CppABI, have, leaves, ports, result_T, value)
+    for ((_, layout), port) in zip(inputs.fields, have)
         port in ports && !_cpp_gradient_port_type(layout.T) && _cpp_gradient_port_error(ctx, port, layout.T)
-        leaf!(layout, field, port, port)
     end
+    result = _cpp_name!(ctx, :gradient_outputs)
     (want, _), = outputs.fields
-    call(status) = ["$(inputs.cname) $record{};"; assign; "$(outputs.cname) $result{};";
-        "*$status = $name(&$record, &$result);"; "if (*$status == 0) *$value = $result.$want;"]
-    _cpp_gradient_definition(ctx, name, arguments, ports, result_T, value,
+    # The helper takes a scalar by pointer, the body by value.
+    arguments = _cpp_abi_body_arguments(a -> _cpp_abi_scalar(a.T) ? "*" .* a.helper : a.helper, leaves)
+    call(status) = ["$(outputs.cname) $result{};";
+        "*$status = $(_cpp_abi_body_name(name))(" * join([arguments; "&$result"], ", ") * ");";
+        "if (*$status == 0) *$value = $result.$want;"]
+    _cpp_gradient_definition(ctx, name, leaves, ports, result_T, value,
         ["const $(inputs.cname)* rk_inputs"], call; guards = ["if (rk_inputs == nullptr) return 1;"])
 end
 

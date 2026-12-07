@@ -50,8 +50,14 @@ authored program, with no runtime activity and no derivative written by
 ReactiveKernels; derivative rules the kernel calls keep their registered
 adapters. For a record entry, the function Enzyme differentiates takes each
 numerical field of the record as an argument of its own, an array as its data
-pointer and extents, and rebuilds the record for the primal, so each field
-has its port's activity and Enzyme makes no shadow of a constant matrix. The
+pointer and extents, and passes them to the primal's body, which takes the
+same fields as its parameters (the public entry passes it the fields of the
+caller's record). Each field therefore has its port's activity, Enzyme makes
+no shadow of a constant matrix, and no memory in the differentiated code
+holds the active pointer beside constant ones. Enzyme proves such memory
+constant only for a small record, so before ReactiveKernels 0.1.568 a large
+program, such as EpiNow2's `@rkppl` sampler with 95 record fields, stopped
+with `Mismatched activity` where the entry rebuilt the record. The
 call uses Enzyme's entry name `__enzyme_autodiff_rk_gradient`, so a caller's own `__enzyme_autodiff` declaration in the same translation
 unit does not conflict with it.
 
