@@ -181,10 +181,10 @@ end
 # not read `root`, and plates over such operands whose cells capture nothing
 # else that reads it. `root` may also be several names holding the same
 # elements in the same order (an array and its column-major `vec`).
-function _gibbs_elementwise(statements, root, dependent)
+function _gibbs_elementwise(statements, root, dependent,
+        positions = _gibbs_position_names(statements))
     roots = root isa Symbol ? (root,) : Tuple(root)
     elementwise = Set{Symbol}(roots)
-    positions = _gibbs_position_names(statements)
     for st in statements
         name = _assigned_name(st)
         (name === nothing || _symbol_in(name, roots) || !_symbol_in(name, dependent)) && continue
@@ -193,9 +193,28 @@ function _gibbs_elementwise(statements, root, dependent)
     end
     return elementwise
 end
-# Names the program binds to every position of a vector, in order.
-_gibbs_position_names(statements) = Set{Symbol}(_assigned_name(st) for st in statements
-    if _assigned_name(st) !== nothing && _gibbs_all_positions(st.args[2]))
+# Names the program binds to every position of a vector, in order. A loop
+# over its response's own indices (`@plate for i in eachindex(y)`) reads them
+# from a bound input (`_range_index_read`, RKPPL 0.1.297), which binding fills
+# with `collect(_range_index_expr(r))` (`_bind_response_range_indices!`): the
+# input and its aliases hold every position when that expression does.
+function _gibbs_position_names(statements, plan = nothing)
+    positions = Set{Symbol}()
+    if plan !== nothing
+        for r in plan.responses
+            r.range isa Expr && _gibbs_all_positions(_range_index_expr(r)) &&
+                push!(positions, _response_range_input(r.label))
+        end
+    end
+    for st in statements
+        name = _assigned_name(st)
+        name === nothing && continue
+        rhs = st.args[2]
+        (_gibbs_all_positions(rhs) || rhs isa Symbol && rhs in positions) &&
+            push!(positions, name)
+    end
+    return positions
+end
 function _gibbs_elementwise_expr(ex, elementwise, dependent, positions=Set{Symbol}())
     ex isa Symbol && return ex in elementwise
     ex isa Expr || return false
@@ -271,7 +290,8 @@ end
 # The plate a density term sums when its cells read the array elementwise: the
 # term is `sum(P)`, `P` is a plate whose operands read the array only through
 # elementwise names, and whose cell body captures nothing that reads it.
-function _gibbs_elementwise_plate(statements, term, elementwise, dependent)
+function _gibbs_elementwise_plate(statements, term, elementwise, dependent,
+        positions = _gibbs_position_names(statements))
     term isa Symbol || return nothing
     st = _named_statement(statements, term)
     st === nothing && return nothing
@@ -281,8 +301,8 @@ function _gibbs_elementwise_plate(statements, term, elementwise, dependent)
     pst = _named_statement(statements, rhs.args[2])
     pst === nothing && return nothing
     _gibbs_plate_parts(pst.args[2]) === nothing && return nothing
-    _gibbs_elementwise_expr(pst.args[2], elementwise, dependent,
-        _gibbs_position_names(statements)) || return nothing
+    _gibbs_elementwise_expr(pst.args[2], elementwise, dependent, positions) ||
+        return nothing
     return rhs.args[2]
 end
 
@@ -293,8 +313,10 @@ function _gibbs_array_block(plan, p, def, statements, terms, layout, exemplar, o
         "prepare_gibbs found no program value for the integer array $(p.name)"))
     dependent = _gibbs_dependents(statements, (p.name,))
     selected = filter(t -> _gibbs_reads(t, dependent), terms)
-    elementwise = _gibbs_elementwise(statements, p.name, dependent)
-    plates = [_gibbs_elementwise_plate(statements, t, elementwise, dependent) for t in selected]
+    positions = _gibbs_position_names(statements, plan)
+    elementwise = _gibbs_elementwise(statements, p.name, dependent, positions)
+    plates = [_gibbs_elementwise_plate(statements, t, elementwise, dependent, positions)
+        for t in selected]
     separable = !isempty(plates) && all(!isnothing, plates)
     support = _integer_support_expr(p)
     bound, have = _query_bound(plan), _query_have(plan)
