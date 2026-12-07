@@ -389,13 +389,16 @@ const merge_scoped_nested_variant = Base.merge(merge_scoped_nested, quote
     s.t = exp(s.w)
 end)
 
-# A plate cell's unnamed shared value is named by `_kernel_gensym`, whose
-# name carries the fingerprint of its model's source, so two models that
-# lower to the same plan name it differently. Plans compare after numbering
-# those names in order of appearance.
+# A plate cell's unnamed values are named by `_kernel_gensym`, whose names
+# carry the fingerprint of their model's source, so two models that lower to
+# the same plan name them differently: a selected argument
+# (`_rkppl_selected`), a private cell local's column (`_rkppl_local`, RKPPL
+# 0.1.329, 40918c062) and an observed data-only local's column
+# (`_rkppl_selected_local`, 0.1.370, d0498fbf3). Plans compare after
+# numbering those names in order of appearance, each keeping its kind.
 function _selected_names!(found, x)
     if x isa Symbol
-        for m in eachmatch(r"##_rkppl_selected#\d+", String(x))
+        for m in eachmatch(r"##_rkppl_(?:selected|local|selected_local)#\d+", String(x))
             Symbol(m.match) in found || push!(found, Symbol(m.match))
         end
     elseif x isa Expr
@@ -412,7 +415,8 @@ function _selected_names!(found, x)
     end
     return found
 end
-_selected_canon(plan) = _test_scope_alpha(plan, Dict(s => Symbol("##selected#", k)
+_selected_canon(plan) = _test_scope_alpha(plan, Dict(
+    s => Symbol(replace(String(s), r"^##_rkppl_(\w+)#\d+$" => s"##\1#"), k)
     for (k, s) in enumerate(_selected_names!(Symbol[], plan))))
 _merge_plans_equal(a, b) = _plans_equal(_selected_canon(a), _selected_canon(b))
 
