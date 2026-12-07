@@ -16,6 +16,22 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.1.355
+
+A design that omits a response whose law argument is a matrix product of
+bound data and declared coefficients, `y .~ Normal.(X * b, s)` or
+`eta = X * b; y .~ Normal.(eta, s)`, now binds the response with the
+matrix's rows, `size(X, 1)`. This holds for the location, a link's argument
+(`Poisson.(exp.(X * b))`) and a scale (`Normal.(0, exp.(X * b))`). Before, no
+per-observation column carried those rows, so the absent `y` held one entry:
+`prepare_predictive` on the fit's build was refused as a different program,
+on the design's own build as reading `y`, and the assigned spelling failed
+with `DimensionMismatch` (the observation laws have shape (n,), which does
+not broadcast to the response's shape (1,)). Every law argument whose rows
+the bound data decide now sizes an absent response, as a per-observation
+column already did; rows that disagree with such a column are refused at
+binding ("this law argument of the absent response y has … rows").
+
 ## 0.1.354
 
 A design that omits an observation written in a plate of its own,

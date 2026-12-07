@@ -1,4 +1,5 @@
 using DifferentiationInterface, Distributions, Enzyme, ReactiveKernels, ReactiveKernelsPPL, Statistics, Test
+using Random: Xoshiro
 
 # Absent observations (snag rkppl-bind-a-des-e6cfca75; user pick on design
 # decision `1spnf7v`: omit the value). A binding that supplies no value for
@@ -695,6 +696,79 @@ end
     u = unconstrain(built.layout, (rho = 0.5, level = 1.1))
     @test _ao_eval(prepare_query(built, design, (:m,)), u) ≈
         1.1 .+ _ao_scan_state(0.5, X) rtol = 1e-12
+end
+
+# A law argument over a design matrix (`X * b`) has `size(X, 1)` rows while
+# no per-observation column carries them: the matrix is read whole by the
+# product. An absent response takes those rows, so the design binds the fit's
+# program and draws one value per design row (snag rkppl-absent-res-61909bf1).
+@testset "absent observations: a law argument over a design-matrix product" begin
+    B = [0.25, -0.4]
+    fitX = [1.0 2.0; 3.0 4.0; 5.0 6.0]
+    cases = (
+        "inline location" => (quote
+            b[1:K] .~ Normal.(0, 1)
+            y .~ Normal.(X * b, 1)
+        end, [-1.0, 0.5, 2.0], X -> (mean = X * B, std = ones(size(X, 1)))),
+        "assigned location" => (quote
+            b[1:K] .~ Normal.(0, 1)
+            eta = X * b
+            y .~ Normal.(eta, 1)
+        end, [-1.0, 0.5, 2.0], X -> (mean = X * B, std = ones(size(X, 1)))),
+        "location plus a sampled intercept" => (quote
+            b[1:K] .~ Normal.(0, 1)
+            a ~ Normal(0, 1)
+            y .~ Normal.(a .+ X * b, 1)
+        end, [-1.0, 0.5, 2.0], X -> (mean = 0.5 .+ X * B, std = ones(size(X, 1)))),
+        "log-link rate" => (quote
+            b[1:K] .~ Normal.(0, 1)
+            y .~ Poisson.(exp.(X * b))
+        end, [1, 0, 3], X -> (mean = exp.(X * B), std = sqrt.(exp.(X * B)))),
+        "scale" => (quote
+            b[1:K] .~ Normal.(0, 1)
+            y .~ Normal.(0, exp.(X * b))
+        end, [-1.0, 0.5, 2.0], X -> (mean = zeros(size(X, 1)), std = exp.(X * B))),
+    )
+    for (label, (src, Y, oracle)) in cases
+        @testset "$label" begin
+            data = Dict{Symbol,Any}(:X => fitX, :K => 2, :y => Y)
+            fit = bind_data(lower_rkppl(src, data; conditioned = (:y,), mod = @__MODULE__), data)
+            built = build_kernel(fit)
+            u = unconstrain(built.layout, occursin("intercept", label) ?
+                (; a = 0.5, b = B) : (; b = B))
+            for X in ([2.0 -1.0; 0.5 3.0], [2.0 -1.0; 0.5 3.0; 1.0 1.0; -2.0 0.5; 0.0 1.0])
+                n = size(X, 1)
+                design = bind_data(fit, Dict{Symbol,Any}(:X => X, :K => 2))
+                @test ReactiveKernelsPPL._absent_observations(design) == [:y]
+                @test size(design.columns[:y]) == (n,)
+                expected = oracle(X)
+                for graph in (built, build_kernel(design))
+                    pred = prepare_predictive(graph, design)
+                    laws = predictive_laws(pred, u).y
+                    @test size(laws) == (n,)
+                    @test mean.(laws) ≈ expected.mean rtol = 1e-12
+                    @test std.(laws) ≈ expected.std rtol = 1e-12
+                    @test size(pred(u, Xoshiro(3)).y) == (n,)
+                end
+            end
+        end
+    end
+    # Rows a per-observation column gives must agree with the matrix's.
+    src = quote
+        b[1:K] .~ Normal.(0, 1)
+        y .~ Normal.(X * b .+ x, 1)
+    end
+    data = Dict{Symbol,Any}(:X => fitX, :x => [1.0, 2.0, 3.0], :K => 2, :y => [-1.0, 0.5, 2.0])
+    fit = bind_data(lower_rkppl(src, data; conditioned = (:y,), mod = @__MODULE__), data)
+    @test size(bind_data(fit, Dict{Symbol,Any}(:X => fitX[1:2, :], :x => [1.0, 2.0],
+        :K => 2)).columns[:y]) == (2,)
+    e = try
+        bind_data(fit, Dict{Symbol,Any}(:X => fitX[1:2, :], :x => [1.0, 2.0, 3.0], :K => 2))
+    catch err
+        err
+    end
+    @test e isa ContractValidationError
+    @test occursin("law argument of the absent response y has 2 rows", sprint(showerror, e))
 end
 
 @testset "absent observations: what stays refused" begin
