@@ -598,3 +598,127 @@ end
         end
     end
 end
+
+# A data-only matrix that a parameter vector multiplies, as a basis times its
+# coefficients: binding computes the basis (it is a kernel's array operand),
+# so the entries take their inputs as a record, and so does the gradient entry
+# (ReactiveKernels 0.1.564; snag `cpp-source-gradi-ca37cee2`).
+@kernel cpp_rec_cos_basis(t::Vector{Float64}, m::Int64) = begin
+    table = begin
+        out = zeros(length(t), m)
+        for j in 1:m
+            for i in 1:length(t)
+                out[i, j] = cos(t[i] * j)
+            end
+        end
+        out
+    end
+end
+@kernel cpp_rec_basis_noise(basis::Matrix{Float64}, b::Vector{Float64}) = begin
+    noise = basis * b
+end
+const CPP_REC_BASIS = @rkppl begin
+    sigma ~ restricted(Normal(0, 1), 0, Inf)
+    b[1:K] .~ Normal.(0, 1)
+    basis = cpp_rec_cos_basis(t, K)
+    eta = cpp_rec_basis_noise(basis, b)
+    y .~ Normal.(eta, sigma)
+end
+cpp_rec_basis(; n = 4, K = 3) = CPP_REC_BASIS(; t = collect(range(0.1, 1.5; length = n)), K) |
+    (; y = collect(range(1.0, -0.5; length = n)))
+
+# The C layout of `rec_lp_inputs` (its header).
+struct CppRecVector
+    data::Ptr{Float64}
+    length::Int64
+end
+struct CppRecMatrix
+    data::Ptr{Float64}
+    rows::Int64
+    cols::Int64
+end
+struct CppRecInputs
+    unconstrained::CppRecVector
+    K::Int64
+    t::CppRecVector
+    y::CppRecVector
+    basis::CppRecMatrix
+end
+
+@testset "cpp_source of a built @rkppl program: record gradient entry" begin
+    bound = cpp_rec_basis()
+    built = build_kernel(bound)
+    source = cpp_source(built, bound; name = :rec_lp, gradient = :unconstrained)
+    header = cpp_header(source)
+    @test occursin("int rec_lp(const rec_lp_inputs* rk_inputs, rec_lp_outputs* rk_outputs);\n" *
+        "int rec_lp_gradient(const rec_lp_inputs* rk_inputs, double* rk_result_data, " *
+        "double* rk_unconstrained_gradient);", header)
+    @test occursin("  rec_lp_inputs_rk_basis rk_basis;\n} rec_lp_inputs;", header)
+    # The packed point is active; the basis and the other data are constant.
+    @test occursin("enzyme_dup, rk_inputs->rk_unconstrained.data, rk_unconstrained_gradient, " *
+        "enzyme_const, rk_inputs->rk_unconstrained.length, ", source)
+    @test occursin("enzyme_const, rk_inputs->rk_basis.data, enzyme_const, rk_inputs->rk_basis.rows, " *
+        "enzyme_const, rk_inputs->rk_basis.cols, ", source)
+    @test sprint(show, cpp_entry(built, bound; name = :rec_lp, gradient = :unconstrained)) ==
+        "CppEntry(:rec_lp, record ABI, gradient = (unconstrained))"
+    other = cpp_rec_basis(; n = 6, K = 2)
+    @test cpp_source(build_kernel(other), other; name = :rec_lp, gradient = :unconstrained) == source
+    @test_throws r"`gradient` names `basis`, a data input" cpp_source(built, bound; gradient = :basis)
+
+    plugin = get(ENV, "RK_CPP_ENZYME_PLUGIN", "")
+    clang = Sys.which(get(ENV, "RK_CPP_ENZYME_CLANG", "clang++-21"))
+    opt = Sys.which(get(ENV, "RK_CPP_ENZYME_OPT", "opt-21"))
+    if isempty(plugin) || clang === nothing || opt === nothing
+        @test_skip "static Enzyme needs RK_CPP_ENZYME_PLUGIN and LLVM 21 tools"
+    else
+        mktempdir() do dir
+            file, library = joinpath(dir, "entries.cpp"), joinpath(dir, "entries." * Libdl.dlext)
+            primal, reverse, optimized = (joinpath(dir, f) for f in ("p.ll", "e.ll", "o.bc"))
+            write(file, source)
+            run(`$clang -std=c++17 -O2 -fPIC -fno-exceptions -S -emit-llvm $file -o $primal`)
+            log = joinpath(dir, "enzyme.log")
+            success(pipeline(`$opt -load-pass-plugin=$plugin -passes=preserve-nvvm,enzyme -S $primal -o $reverse`;
+                stderr = log)) || error("static Enzyme failed:\n" * read(log, String))
+            run(`$opt -passes=default\<O2\> $reverse -o $optimized`)
+            run(`$clang -shared -fPIC $optimized -o $library`)
+            handle = Libdl.dlopen(library)
+            try
+                lp, lp_gradient = Libdl.dlsym(handle, :rec_lp), Libdl.dlsym(handle, :rec_lp_gradient)
+                record(u, t, y, basis, K) = CppRecInputs(CppRecVector(pointer(u), length(u)), K,
+                    CppRecVector(pointer(t), length(t)), CppRecVector(pointer(y), length(y)),
+                    CppRecMatrix(pointer(basis), size(basis)...))
+                rec_value(u, t, y, basis, K, value) = GC.@preserve u t y basis value ccall(lp, Cint,
+                    (Ref{CppRecInputs}, Ptr{Cdouble}), record(u, t, y, basis, K), value)
+                rec_gradient(u, t, y, basis, K, value, du) = GC.@preserve u t y basis value du ccall(lp_gradient,
+                    Cint, (Ref{CppRecInputs}, Ptr{Cdouble}, Ptr{Cdouble}), record(u, t, y, basis, K), value, du)
+                # Two data sets of different sizes from the one library.
+                for (n, K) in ((4, 3), (6, 2))
+                    b = cpp_rec_basis(; n, K)
+                    bb, c = build_kernel(b), b.columns
+                    t, y = Vector{Float64}(c[:t]), Vector{Float64}(c[:y])
+                    # What binding computed, as the data entry returns it.
+                    basis = Matrix{Float64}(c[:basis])
+                    @test basis == [cos(t[i] * j) for i in 1:n, j in 1:K]
+                    for u in (collect(range(-0.3, 0.4; length = 1 + K)),
+                              collect(range(0.6, -0.5; length = 1 + K)))
+                        value, du, primal = [NaN], fill(NaN, length(u)), [NaN]
+                        @test rec_gradient(u, t, y, basis, K, value, du) == 0
+                        @test rec_value(u, t, y, basis, K, primal) == 0
+                        @test value[1] === primal[1]
+                        native_value, native_du = cpp_native_gradient(bb, b, u)
+                        @test value[1] ≈ native_value rtol = 1e-13
+                        @test du ≈ native_du rtol = 1e-12
+                    end
+                    # A point of another binding's length is the length error:
+                    # the value is kept and the derivatives are zero.
+                    u = collect(range(-0.3, 0.4; length = K))
+                    value, du = [7.0], fill(7.0, K)
+                    @test rec_gradient(u, t, y, basis, K, value, du) == 2
+                    @test value == [7.0] && du == zeros(K)
+                end
+            finally
+                Libdl.dlclose(handle)
+            end
+        end
+    end
+end
