@@ -56,13 +56,15 @@ for transform, inputs in ((jax.grad, u), (lambda f: jax.vmap(jax.grad(f)), point
     got = jax.jit(transform(wrapped))(inputs)
     expected = jax.jit(transform(ordinary))(inputs)
     np.testing.assert_allclose(got, expected, rtol=2e-10, atol=1e-12)
-    new_scans = [e for e in equations(jax.make_jaxpr(transform(wrapped))(inputs))
-                 if e.primitive.name == "scan"]
+    new_jaxpr = jax.make_jaxpr(transform(wrapped))(inputs)
+    new_scans = [e for e in equations(new_jaxpr) if e.primitive.name == "scan"]
+    new_loops = [e for e in equations(new_jaxpr)
+                 if e.primitive.name in ("scan", "while", "call_hi_primitive")]
     old_scans = [e for e in equations(jax.make_jaxpr(transform(ordinary))(inputs))
                  if e.primitive.name == "scan"]
-    assert new_scans and all(not e.params["reverse"] for e in new_scans)
+    assert new_loops and all(not e.params["reverse"] for e in new_scans)
     assert any(e.params["reverse"] for e in old_scans)
     # The ordinary reverse retains a time axis; the generated rule carries
-    # only values/partials through its forward scan, also under outer vmap.
-    assert all(300 not in v.aval.shape for e in new_scans for v in e.outvars)
+    # only values/partials through its forward loop, also under outer vmap.
+    assert all(300 not in v.aval.shape for e in new_loops for v in e.outvars)
 print("scalar rule: all activity masks, forward/reverse, Hessian, vmap, and bounded first-gradient tape passed")

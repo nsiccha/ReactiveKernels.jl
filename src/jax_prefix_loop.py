@@ -42,6 +42,8 @@ if _rk_loop_ad is not None:
             return pullback(self._dense(cotangents))
 
         def batch(self, axis, args, dims):
+            if all(d is None for d in jax.tree.leaves(dims)):
+                return self(*args), jax.tree.map(lambda _: None, self.out_aval)
             out_dims = jax.tree.map(lambda _: 0, self.out_aval)
             run = _rk_loop_ad.vmap_rule(axis, self.expand, dims, out_dims)
             bounded = _rk_loop_ad.vmap_rule(axis, self.bounded, dims, out_dims)
@@ -127,8 +129,9 @@ def _rk_cuda_prefix(run, args, initial):
 # untaken arm's loop would otherwise iterate on operands it was never meant
 # for, to its own exit or the range's end. The bounded schedule is unchanged.
 def _rk_prefix_fori(start, stop, body, initial, running_slot, last_step, live=None):
+    _fori = jax.lax.fori_loop
     if _rk_loop_ad is None:
-        return jax.lax.fori_loop(start, stop, body, initial)
+        return _fori(start, stop, body, initial)
     if live is not None and jnp.ndim(live):
         live = jnp.any(live)
 

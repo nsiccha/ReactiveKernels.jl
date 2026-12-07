@@ -157,6 +157,34 @@ end
     total = sum(field)
     return total
 end
+@kernel indexed_row(z::AbstractVector{Float64}, frequency::Matrix{Float64}, block::Vector{Int},
+                    coordinate::Vector{Float64}, blocks::Int) = begin
+    coefficients = reshape(z, blocks, length(z) ÷ blocks)
+    field = plate(eachindex(block)) do s
+        row = coefficients[block[s], :]
+        wave(frequency, row, coordinate[s])
+    end
+    total = sum(field)
+    return total
+end
+@kernel computed_range(z::AbstractVector{Float64}, block::Vector{Int}, coordinate::Vector{Float64},
+                       blocks::Int) = begin
+    coefficients = reshape(z, blocks, length(z) ÷ blocks)
+    field = plate(eachindex(block)) do s
+        part = coefficients[block[s], 2:3]
+        total_of(part) * coordinate[s]
+    end
+    total = sum(field)
+    return total
+end
+@kernel gathers_int32(z::Vector{Float64}, groups::Vector{Vector{Int32}}, coordinate::Vector{Float64}) = begin
+    field = plate(eachindex(groups)) do s
+        gathered = z[groups[s]]
+        total_of(gathered) * coordinate[s]
+    end
+    total = sum(field)
+    return total
+end
 # A slice nested in a call is one recipe with that call here, so it keeps its
 # copy. `@rkppl` splits it into a recipe of its own.
 @kernel nested_slice(z::AbstractVector{Float64}, frequency::Matrix{Float64}, block::Vector{Int},
@@ -323,7 +351,10 @@ end
     @testset "$name" for (name, args, in_place) in (
             (:columns, (z, frequency, [mod1(s, 6) for s in 1:n], coordinate, 2), true),
             (:gathers, (z, [[1, 3], [2], Int[], [4, 5, 6], [7], [8, 9]], coordinate), true),
+            (:gathers_int32, (z, [Int32[1, 3], Int32[2], Int32[], Int32[4, 5, 6], Int32[7], Int32[8, 9]], coordinate), true),
             (:row_range, (z, block, coordinate, 2), true),
+            (:indexed_row, (z, frequency, block, coordinate, 2), true),
+            (:computed_range, (z, block, coordinate, 2), true),
             (:nested_slice, (z, frequency, block, coordinate, 2), false),
             (:scalars, (z, block, coordinate, 2), false),
             (:cell_result, (z, block, 2), false))

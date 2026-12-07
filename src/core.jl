@@ -562,9 +562,11 @@ end
 end
 # One position (a gather at one row, read as a number): that element.
 @inline _gather_copy(array::AbstractVector, index::Integer) = array[index]
+const _ReadOnlyContiguousSubVector = SubArray{<:Any,1,<:Array,
+    <:Tuple{Vararg{Union{Base.BitInteger,AbstractUnitRange{<:Base.BitInteger},Base.Slice}}},true}
 @inline function _readonly_gather(
-        array::Union{Vector,SubArray{Float64,1,Vector{Float64},Tuple{UnitRange{Int}},true}},
-        indices::Vector{Int})
+        array::Union{Vector,_ReadOnlyContiguousSubVector},
+        indices::Array{<:Base.BitInteger,1})
     checkbounds(array, indices)
     return Base.SubArray(array, (indices,))
 end

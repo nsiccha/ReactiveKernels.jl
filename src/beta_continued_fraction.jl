@@ -6,7 +6,7 @@ const _BETA_CF_ITERS = 300
 const _BETA_CF_FPMIN = 1e-300
 
 @_record_source function _beta_cf_step(q, qa, qb, qx, c, ca, cb, cx,
-        d, da, db, dx, h, ha, hb, hx, partials::Bool)
+        d, da, db, dx, h, ha, hb, hx, settled::Int, calm::Int, partials::Bool)
     dn = 1 + q * d
     cn = 1 + q / c
     if partials
@@ -25,16 +25,30 @@ const _BETA_CF_FPMIN = 1e-300
     end
     d = inv(ifelse(abs(dn) < _BETA_CF_FPMIN, _BETA_CF_FPMIN, dn))
     c = ifelse(abs(cn) < _BETA_CF_FPMIN, _BETA_CF_FPMIN, cn)
+    delta = d * c
     if partials
         da = -(da * d) * d
         db = -(db * d) * d
         dx = -(dx * d) * d
-        ha = ha * d * c + h * (da * c + d * ca)
-        hb = hb * d * c + h * (db * c + d * cb)
-        hx = hx * d * c + h * (dx * c + d * cx)
+        ha_next = ha * delta + h * (da * c + d * ca)
+        hb_next = hb * delta + h * (db * c + d * cb)
+        hx_next = hx * delta + h * (dx * c + d * cx)
+        moving = (abs(ha_next - ha) > 4e-16 * (1 + abs(ha_next))) |
+                 (abs(hb_next - hb) > 4e-16 * (1 + abs(hb_next))) |
+                 (abs(hx_next - hx) > 4e-16 * (1 + abs(hx_next)))
+        ha = ha_next
+        hb = hb_next
+        hx = hx_next
+        # A NaN increment counts as calm: an overflowed partial cannot keep the
+        # loop iterating once the continued-fraction value has settled.
+        calm = ifelse(moving, 0, calm + 1)
     end
-    h = h * d * c
-    return c, ca, cb, cx, d, da, db, dx, h, ha, hb, hx
+    # Freeze the value once settled so a cut requesting partials returns the
+    # exact same floating-point bits as the value-only cut.
+    active = settled < 16
+    h = ifelse(active, h * delta, h)
+    settled = ifelse(active, ifelse(abs(delta - 1) <= 4e-16, settled + 1, 0), settled)
+    return c, ca, cb, cx, d, da, db, dx, h, ha, hb, hx, settled, calm
 end
 
 @_record_source function _beta_cf_math(a, b, x, partials::Bool)
@@ -65,9 +79,9 @@ end
     qa = zero(h)
     qb = zero(h)
     qx = zero(h)
-    i = 0
-    while i < _BETA_CF_ITERS
-        m = i + 1
+    settled = 0
+    calm = 0
+    for m in 1:_BETA_CF_ITERS
         m2 = 2 * m
         den = (qam + m2) * (a + m2)
         q = m * (b - m) * x / den
@@ -76,9 +90,9 @@ end
             qb = m * x / den
             qx = m * (b - m) / den
         end
-        c, ca, cb, cx, d, da, db, dx, h, ha, hb, hx =
+        c, ca, cb, cx, d, da, db, dx, h, ha, hb, hx, settled, calm =
             _beta_cf_step(q, qa, qb, qx, c, ca, cb, cx,
-                          d, da, db, dx, h, ha, hb, hx, partials)
+                          d, da, db, dx, h, ha, hb, hx, settled, calm, partials)
         den = (a + m2) * (qap + m2)
         q = -(a + m) * (qab + m) * x / den
         if partials
@@ -86,10 +100,12 @@ end
             qb = -(a + m) * x / den
             qx = -(a + m) * (qab + m) / den
         end
-        c, ca, cb, cx, d, da, db, dx, h, ha, hb, hx =
+        c, ca, cb, cx, d, da, db, dx, h, ha, hb, hx, settled, calm =
             _beta_cf_step(q, qa, qb, qx, c, ca, cb, cx,
-                          d, da, db, dx, h, ha, hb, hx, partials)
-        i = i + 1
+                          d, da, db, dx, h, ha, hb, hx, settled, calm, partials)
+        if ifelse(partials, (settled >= 16) & (calm >= 4), settled >= 16)
+            break
+        end
     end
     return h, ha, hb, hx
 end

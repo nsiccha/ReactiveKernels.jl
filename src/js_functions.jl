@@ -88,9 +88,9 @@ function _js_empty_mapreduction(op, g, x)
 end
 
 # `sum(f, v)`, `maximum(f, v)` or `minimum(f, v)`: `f` of every element in
-# order into a new vector, then Julia's reduction of it.
+# order without allocating an intermediate vector, reduced as Julia does.
 function _js_mapreduce!(ir::_JsIR, op, g, x, T)
-    mod = ir.fn.mod
+    mod, fn = ir.fn.mod, ir.fn
     ET = _js_elementtype(x)
     RT = _js_return_type(g, Any[ET])
     RT <: _JsNumber || RT === Bool ||
@@ -100,21 +100,96 @@ function _js_mapreduce!(ir::_JsIR, op, g, x, T)
         _js_error(mod, "`", op, "(", _js_callable_name(g), ", …)` gives a `", T,
                   "`; a translated reduction gives a Float64, an Int64 or a Bool")
     empty = _js_empty_mapreduction(op, g, x)
-    v = _js_simple!(ir, _js_materialize!(ir, _JsBroadcast(g, Any[x], Nothing), Vector{RT}), "y")
+    bc = _js_bcvalues(mod, _JsBroadcast(g, Any[x], Nothing))
+    leaves = _js_leaves!(Any[], bc)
+    for l in leaves
+        t = _js_type(l)
+        (l isa _JsVal && (l.static || t <: Union{Number,Bool} || _js_isanyvector(l) || _js_isrange(l) ||
+                          t <: Base.RefValue)) ||
+            _js_error(mod, "a broadcast over a `", t, "` has no JavaScript translation (scalars, vectors and ranges are supported)")
+    end
+    arrays = filter(l -> l isa _JsVal && ((!l.static && _js_isanyvector(l)) || _js_isrange(l)), leaves)
+    names = Dict{Any,_JsVal}()
+    for l in arrays
+        haskey(names, l) && continue
+        names[l] = _js_isrange(l) ? _js_range!(ir, l, "x") : _js_simple!(ir, l, "x")
+    end
     _js_flush!(ir)
-    if op === sum
-        whole = RT === Bool ? v.code * ".reduce((s, b) => b ? s + 1 : s, 0)" : _js_use!(mod, :_rk_sum) * "(" * v.code * ")"
-    else
-        pick = RT === Bool ? (op === maximum ? "(a, b) => a || b" : "(a, b) => a && b") :
-            (op === maximum ? "Math.max" : "Math.min")
-        whole = _js_use!(mod, :_rk_extremum) * "(" * pick * ", " * v.code * ", null)"
+    lengths = unique([_js_isrange(l) ? _js_range_length(names[l]) : names[l].code * ".length" for l in arrays])
+    single = length(lengths) == 1
+    n = _js_local!(fn, "n")
+    _js_line!(fn, "const " * n * " = " * (single ? lengths[1] :
+              _js_use!(mod, :_rk_bclen) * "(" * join(lengths, ", ") * ")") * ";")
+    function emit_element!(idx_var)
+        elements = Dict{Any,String}()
+        for l in arrays
+            a = names[l]
+            elements[l] = _js_isrange(l) ?
+                (single ? "(" * _js_range_start(a) * " + " * idx_var * ")" :
+                 "(" * _js_range_start(a) * " + (" * _js_range_length(a) * " === 1 ? 0 : " * idx_var * "))") :
+                single ? a.code * "[" * idx_var * "]" : _js_use!(mod, :_rk_bcat) * "(" * a.code * ", " * idx_var * ")"
+        end
+        _js_runtime(mod, _js_element!(ir, bc, elements, idx_var)).code
     end
+    res = _js_local!(fn, "r")
     if empty isa Exception
-        _js_line!(ir.fn, "if (" * v.code * ".length === 0) throw " * _js_exception(mod, empty) * ";")
-        return _js_rt(whole, T)
+        _js_line!(fn, "if (" * n * " === 0) throw " * _js_exception(mod, empty) * ";")
+        _js_line!(fn, "let " * res * ";")
+    else
+        lit = _js_runtime(mod, _js_static(convert(T, empty)))
+        _js_line!(fn, "let " * res * ";")
+        _js_line!(fn, "if (" * n * " === 0) { " * res * " = " * lit.code * "; } else {")
+        fn.indent += 1
     end
-    lit = _js_runtime(mod, _js_static(convert(T, empty)))
-    _js_rt(v.code * ".length === 0 ? " * _js_code(mod, lit, _JS_COND) * " : " * whole, T; prec = _JS_COND)
+    if op === sum && RT === Bool
+        s, i, yi = _js_local!(fn, "s"), _js_local!(fn, "i"), _js_local!(fn, "y")
+        _js_line!(fn, "let " * s * " = 0;")
+        _js_line!(fn, "for (let " * i * " = 0; " * i * " < " * n * "; " * i * "++) {")
+        fn.indent += 1
+        _js_line!(fn, "const " * yi * " = " * emit_element!(i) * ";")
+        _js_line!(fn, "if (" * yi * ") " * s * " += 1;")
+        fn.indent -= 1
+        _js_line!(fn, "}")
+        _js_line!(fn, res * " = " * s * ";")
+    elseif op === sum
+        pw, lo, hi, mid, s, i, yi = (_js_local!(fn, h) for h in ("pw", "lo", "hi", "mid", "s", "i", "y"))
+        _js_line!(fn, "const " * pw * " = (" * lo * ", " * hi * ") => {")
+        fn.indent += 1
+        _js_line!(fn, "if (" * hi * " - " * lo * " < 1024) {")
+        fn.indent += 1
+        _js_line!(fn, "let " * s * " = 0;")
+        _js_line!(fn, "for (let " * i * " = " * lo * "; " * i * " <= " * hi * "; " * i * "++) {")
+        fn.indent += 1
+        _js_line!(fn, "const " * yi * " = " * emit_element!(i) * ";")
+        _js_line!(fn, s * " = " * i * " === " * lo * " ? " * yi * " : " * s * " + " * yi * ";")
+        fn.indent -= 1
+        _js_line!(fn, "}")
+        _js_line!(fn, "return " * s * ";")
+        fn.indent -= 1
+        _js_line!(fn, "}")
+        _js_line!(fn, "const " * mid * " = " * lo * " + Math.floor((" * hi * " - " * lo * ") / 2);")
+        _js_line!(fn, "return " * pw * "(" * lo * ", " * mid * ") + " * pw * "(" * mid * " + 1, " * hi * ");")
+        fn.indent -= 1
+        _js_line!(fn, "};")
+        _js_line!(fn, res * " = " * pw * "(0, " * n * " - 1);")
+    else
+        m, i, yi = _js_local!(fn, "m"), _js_local!(fn, "i"), _js_local!(fn, "y")
+        _js_line!(fn, "let " * m * ";")
+        _js_line!(fn, "for (let " * i * " = 0; " * i * " < " * n * "; " * i * "++) {")
+        fn.indent += 1
+        _js_line!(fn, "const " * yi * " = " * emit_element!(i) * ";")
+        step = RT === Bool ? (op === maximum ? "(" * m * " || " * yi * ")" : "(" * m * " && " * yi * ")") :
+            (op === maximum ? "Math.max(" : "Math.min(") * m * ", " * yi * ")"
+        _js_line!(fn, m * " = " * i * " === 0 ? " * yi * " : " * step * ";")
+        fn.indent -= 1
+        _js_line!(fn, "}")
+        _js_line!(fn, res * " = " * m * ";")
+    end
+    if !(empty isa Exception)
+        fn.indent -= 1
+        _js_line!(fn, "}")
+    end
+    _js_rt(res, T; ref = true)
 end
 
 # A named tuple read field by field, bound to a name first when it is a

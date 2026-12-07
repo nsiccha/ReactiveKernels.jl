@@ -42,7 +42,7 @@ function _cpp_broadcast_element(ctx, x::_CppBroadcast, index)
             name = _cpp_name!(ctx, :broadcast_argument)
             kind = value.T <: AbstractArray ? "auto&& " : "auto "
             _cpp_line!(ctx, kind * name * " = " * value.code * ";")
-            value = _CppValue(name, value.T, value.owned)
+            value = _CppValue(name, value.T, value.owned, value.literal)
         end
         push!(args, value)
     end

@@ -49,7 +49,7 @@ _readonly_slices_enabled() = get(ENV, "RK_READONLY_SLICES", "1") != "0"
 # by a `Vector{Int}` takes `_readonly_gather`, which does not materialize
 # `range[indices]` to flatten a pair of views.
 @inline _readonly_slice(A, I...) = view(A, I...)
-@inline _readonly_slice(A::AbstractVector, I::Vector{Int}) = _readonly_gather(A, I)
+@inline _readonly_slice(A::AbstractVector, I::Array{<:Base.BitInteger,1}) = _readonly_gather(A, I)
 # A cell window (`_CellWindow`) resolves its row as its own `getindex` does, then
 # views its data. That view's parent need not be the type the proof ran over, and
 # the proof still holds: what a callee writes or returns does not depend on the
@@ -384,11 +384,70 @@ end
 _readonly_source_holds(ex, name) = ex === name ||
     ex isa Expr && any(a -> _readonly_source_holds(a, name), ex.args)
 
+struct _ReadOnlyIndexExpr
+    expr::Any
+end
+
+const _READONLY_INDEX_CALLEES = (Base.getindex, Colon(), Colon, +, -, *, ÷, div, cld, fld,
+    mod, mod1, rem, min, max, abs, Int, Int32, Int64, UnitRange, Base.OneTo,
+    first, last, firstindex, lastindex, length, size, axes)
+_readonly_index_callee(@nospecialize(f)) = any(g -> f === g, _READONLY_INDEX_CALLEES)
+
+_readonly_index_container_type(@nospecialize(T)) =
+    T isa Type && isconcretetype(T) &&
+    (T <: Union{Array,BitArray,Tuple,NamedTuple,AbstractRange} ||
+     T <: SubArray{<:Any,<:Any,<:Array})
+_readonly_index_arg_type(@nospecialize(T)) =
+    T isa Type && isconcretetype(T) &&
+    T <: Union{Integer,Colon,AbstractRange{<:Integer},Array{<:Integer,1}}
+
+function _readonly_index_type(ex, input_types, params, mod)
+    if ex isa Symbol
+        ex in (:begin, :end) && return nothing
+        k = findfirst(==(ex), params)
+        return k === nothing ? nothing : input_types[k]
+    end
+    ex isa Integer && return typeof(ex)
+    (ex === :(:) || _cell_colon(ex, mod)) && return Colon
+    ex isa Expr || return nothing
+    if ex.head === :ref && length(ex.args) >= 2
+        any(a -> Meta.isexpr(a, :...), @view ex.args[2:end]) && return nothing
+        arr_T = _readonly_index_type(ex.args[1], input_types, params, mod)
+        _readonly_index_container_type(arr_T) || return nothing
+        idx_Ts = Any[_readonly_index_type(a, input_types, params, mod) for a in @view ex.args[2:end]]
+        all(_readonly_index_arg_type, idx_Ts) || return nothing
+        T = Core.Compiler.return_type(Base.getindex, Tuple{arr_T,idx_Ts...})
+        return isconcretetype(T) ? T : nothing
+    elseif ex.head === :call && length(ex.args) >= 2
+        any(a -> Meta.isexpr(a, :...) || Meta.isexpr(a, :parameters) || Meta.isexpr(a, :kw),
+            @view ex.args[2:end]) && return nothing
+        ex.args[1] isa Symbol && ex.args[1] in params && return nothing
+        f = _cell_binding(ex.args[1], mod)
+        _readonly_index_callee(f) || return nothing
+        arg_Ts = Any[_readonly_index_type(a, input_types, params, mod) for a in @view ex.args[2:end]]
+        any(isnothing, arg_Ts) && return nothing
+        if f === Base.getindex
+            _readonly_index_container_type(arg_Ts[1]) &&
+                all(_readonly_index_arg_type, @view arg_Ts[2:end]) || return nothing
+        elseif f in (first, last, firstindex, lastindex, length, size, axes)
+            _readonly_index_container_type(arg_Ts[1]) &&
+                all(T -> T isa Type && T <: Integer, @view arg_Ts[2:end]) || return nothing
+        else
+            all(T -> T isa Type && T <: Integer, arg_Ts) || return nothing
+        end
+        T = Core.Compiler.return_type(f, Tuple{arg_Ts...})
+        return isconcretetype(T) ? T : nothing
+    end
+    nothing
+end
+
 # The parts of a recipe whose whole source is one slice `A[i...]` of its inputs:
 # the input position of `A`, and per index an input position (`Int`), the whole
-# axis (`Colon()`) or a literal (`Some`). `nothing` for any other recipe,
-# including an `end`/`begin` in an index and every source over captures.
+# axis (`Colon()`), a literal (`Some`) or a pure index expression
+# (`_ReadOnlyIndexExpr`). `nothing` for any other recipe, including an
+# `end`/`begin` in an index and every source over captures.
 function _readonly_slice_form(r::Recipe)
+    r.effectful && return nothing
     length(r.outputs) == 1 || return nothing
     closure = _lane_source_closure(r)
     closure === nothing && return nothing
@@ -398,6 +457,7 @@ function _readonly_slice_form(r::Recipe)
     position(name) = name isa Symbol ? findfirst(==(name), params) : nothing
     array = position(source.args[1])
     array === nothing && return nothing
+    probe_ctx = nothing
     parts = Any[]
     for index in @view source.args[2:end]
         k = position(index)
@@ -407,16 +467,23 @@ function _readonly_slice_form(r::Recipe)
             push!(parts, Colon())
         elseif index isa Integer
             push!(parts, Some(index))
+        elseif index isa Expr && !_cell_array_has(index, Set((:begin, :end)))
+            probe_ctx === nothing &&
+                (probe_ctx = _LaneSourceContext(mod, Dict{Symbol,Any}(p => p for p in params)))
+            _lane_source_node(probe_ctx, index, nothing) === nothing && return nothing
+            push!(parts, _ReadOnlyIndexExpr(index))
         else
             return nothing
         end
     end
-    (; array, parts)
+    (; array, parts, params, mod)
 end
 
-_readonly_part_type(part::Int, input_types) = input_types[part]
-_readonly_part_type(::Colon, input_types) = Colon
-_readonly_part_type(part::Some, input_types) = typeof(something(part))
+_readonly_part_type(part::Int, input_types, form) = input_types[part]
+_readonly_part_type(::Colon, input_types, form) = Colon
+_readonly_part_type(part::Some, input_types, form) = typeof(something(part))
+_readonly_part_type(part::_ReadOnlyIndexExpr, input_types, form) =
+    _readonly_index_type(part.expr, input_types, form.params, form.mod)
 
 # Whether the cell of plate recipe `r` holds a recipe that is one slice, so that
 # typing the program can be skipped when none does.
@@ -461,7 +528,7 @@ function _readonly_cell_slices(p::Plan, r::Recipe, types)
         A isa Type && isconcretetype(A) && A <: AbstractArray && isbitstype(eltype(A)) ||
             (_readonly_keeps_copy(q, "its array's type is not a concrete array of bits " *
                 "values (a preparation without `exemplars` types none)"; array = A); continue)
-        index_types = Any[_readonly_part_type(part, types_of_q) for part in form.parts]
+        index_types = Any[_readonly_part_type(part, types_of_q, form) for part in form.parts]
         all(T -> T isa Type && isconcretetype(T), index_types) ||
             (_readonly_keeps_copy(q, "an index type is not concrete"; index_types); continue)
         # A scalar read is a number, not a slice.
@@ -550,9 +617,23 @@ function _readonly_slice_statements!(body, recipe::Recipe, args, out)
     form = _readonly_slice_form(recipe)
     names = Any[gensym(:plate_slice_argument) for _ in args]
     _push_each!(body.args, (Expr(:(=), name, arg) for (name, arg) in zip(names, args)))
-    parts = Any[part isa Int ? names[part] :
-                part isa Colon ? Expr(:call, GlobalRef(Base, :Colon)) : something(part)
-                for part in form.parts]
+    ctx = nothing
+    parts = Any[]
+    for part in form.parts
+        if part isa Int
+            push!(parts, names[part])
+        elseif part isa Colon
+            push!(parts, Expr(:call, GlobalRef(Base, :Colon)))
+        elseif part isa Some
+            push!(parts, something(part))
+        else
+            ctx === nothing &&
+                (ctx = _LaneSourceContext(form.mod, Dict{Symbol,Any}(zip(form.params, names))))
+            idx_name = gensym(:plate_slice_index)
+            push!(body.args, Expr(:(=), idx_name, _lane_source_node(ctx, part.expr, nothing)))
+            push!(parts, idx_name)
+        end
+    end
     push!(body.args, Expr(:(=), out, Expr(:call, GlobalRef(@__MODULE__, :_readonly_slice),
                                           names[form.array], parts...)))
     body
