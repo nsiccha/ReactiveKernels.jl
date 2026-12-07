@@ -108,8 +108,11 @@ end
 # build, which `prepare_sampler` replays (`_replayed_sampler_spec`). The replay
 # resolves the program's call of the caller's helper in the model's module, and
 # ran in the caller's world: `test_rebinding_preparation.jl`'s cached build
-# that calls other functions printed the warning for `adjustment`. Under
-# `--depwarn=error` the sampler prepared on its public build instead.
+# that calls other functions printed the warning for `adjustment`. Julia prints
+# it by default and under `--depwarn=yes`, which `Pkg.test` passes, so this
+# testset checks the printed text. Under `--depwarn=error` the read throws
+# instead, and the replay still returned a build whose sampler gave the same
+# values: this testset passes there with or without the barrier.
 const CACHED_SOURCE = quote
     a ~ Normal(0, 1)
     mu = adjustment(a)
