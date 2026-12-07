@@ -399,6 +399,39 @@ end
     end
 end
 
+@testset "a plate cell's bound that is the same in every cell" begin
+    # A cell bound read from scalar data is read per binding, one value per
+    # cell, so one program serves every value of `h`.
+    datasets = [(h = 2.0, y = [0.4, 0.3, 1.2]), (h = 0.5, y = [0.1, -0.2]),
+        (h = 3.0, y = Float64[])]
+    function want(u, built, d; jacobian_only = false)
+        x, jac = _interval(0.0, d.h, _coords(built, u, :x))
+        jacobian_only && return jac
+        sum(D.logpdf.(D.Normal(0, 2), x); init = 0.0) +
+            sum(D.logpdf.(D.Normal.(x, 1), d.y); init = 0.0) + jac
+    end
+    _elementwise_check(quote
+        @plate for i in eachindex(y)
+            x[i] ~ restricted(Normal(0, 2), 0.0, h)
+            y[i] ~ Normal(x[i], 1)
+        end
+    end, datasets, d -> (x = fill(d.h / 2, length(d.y)),), want; conditioned = (:y,))
+    # A model value is one bound, as a literal is: the interval transform on
+    # (0, c). Since RKPPL 0.1.345 it was one copy per cell, the per-element
+    # transform (`test_base_value_names.jl`, a model's own `Inf = 2.0`).
+    data = (y = first(datasets).y,)
+    plan = lower_rkppl(quote
+        c = 2.0
+        @plate for i in eachindex(y)
+            x[i] ~ restricted(Normal(0, 2), 0.0, c)
+            y[i] ~ Normal(x[i], 1)
+        end
+    end, data; conditioned = (:y,))
+    built = build_kernel(bind_data(plan, data))
+    e = only(filter(e -> e.name === :x, built.layout.entries))
+    @test (e.transform, e.lo, e.hi) === (:interval, 0.0, 2.0)
+end
+
 @testset "per-element bounds are refused where they do not apply" begin
     refusal(source, data; conditioned = ()) = try
         build_kernel(bind_data(lower_rkppl(source, data; conditioned), data))

@@ -90,7 +90,20 @@ function _layout_bound(plan::StructuralPlan, x; elementwise::Bool = false)
         all(r -> isdata(r, union(seen, Set([nm]))), reads(exprs[nm]))
     end
     all(isdata, refs) || return x
-    v = _eval_value_expr(x, lookup, :truncation_bound)
+    # Whether a name reads data the binding supplies, through definitions.
+    function supplied(nm, seen = Set{Symbol}())
+        haskey(plan.columns, nm) && return true
+        (nm in seen || !haskey(exprs, nm)) && return false
+        return any(r -> supplied(r, union(seen, Set([nm]))), reads(exprs[nm]))
+    end
+    # A cell's checked bound that reads no supplied data (a model value
+    # `c = 2.0`, or a model's own `Inf = 2.0`) is the same number in every
+    # cell and every binding: one bound, as a literal is. A bound that reads
+    # data keeps its column, one value per cell that the program reads.
+    cell = _invariant_plate_cell(x isa Symbol ? get(exprs, x, x) : x)
+    v = cell === nothing || any(supplied, _value_symbols(cell)) ?
+        _eval_value_expr(x, lookup, :truncation_bound) :
+        _eval_plate_cell(cell, Dict{Symbol,Any}(), lookup, :truncation_bound)
     if v isa AbstractArray
         elementwise || throw(ContractValidationError(
             "[layout] truncation bound `$(x)` is an array ($(summary(v))); " *
@@ -105,6 +118,19 @@ function _layout_bound(plan::StructuralPlan, x; elementwise::Bool = false)
     v isa Real && !isnan(v) || throw(ContractValidationError(
         "[layout] truncation bound must be a number, got $(summary(v))"))
     return Float64(v)
+end
+
+# The cell of a plate column that reads none of its formals
+# (`plate(…) do i; _one_distribution_argument(c, …) end`, a cell's checked
+# bound `c`), which holds the same value in every cell; else `nothing`.
+function _invariant_plate_cell(ex)
+    _is_plate_column_expr(ex) || return nothing
+    lam = ex.args[2]
+    body = lam.args[2]
+    (_contains_do_block(body) || _contains_endpoint_call(body)) && return nothing
+    formals = Meta.isexpr(lam.args[1], :tuple) ? lam.args[1].args : Any[lam.args[1]]
+    any(f -> _expr_has_sym(body, f), formals) && return nothing
+    return body
 end
 
 # Whether a bound side constrains: `:none` for an infinite number or an array

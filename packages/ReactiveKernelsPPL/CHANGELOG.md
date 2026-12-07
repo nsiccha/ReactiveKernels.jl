@@ -16,6 +16,19 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.1.357
+
+A `@plate` cell's bound that is a model value, the same number in every cell
+and every binding, is one bound again, as a literal is:
+`w[i] ~ restricted(Normal(0, s[i]), 0.0, c)` with `c = 2.0`, or with a
+model's own `Inf = 2.0` that shadows Base's (0.1.301), takes the interval
+transform on (0, 2). Since 0.1.345 such a bound was one copy per cell, which
+took the per-element transform: the same values, but its layout entry's
+transform was `:bounded` instead of `:interval`. A cell's own bounds
+(`lo[i]`) and a bound read from data (`h`) still take the per-element
+transform, which the program reads per binding, so one program serves every
+value.
+
 ## 0.1.356
 
 The rows of an array gathered per observation times a vector,
