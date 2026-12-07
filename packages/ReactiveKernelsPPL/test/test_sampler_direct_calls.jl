@@ -282,4 +282,165 @@ end
     @test isfinite(Base.invokelatest(q, [0.4]))
 end
 
+
+# A comment line between a docstring and its method makes Julia parse the
+# docstring apart from it; the API page links both calls.
+@testset "the public calls keep their docstrings" begin
+    meta = Base.Docs.meta(ReactiveKernelsPPL)
+    @test haskey(meta, Base.Docs.Binding(ReactiveKernelsPPL, :sampler_value_and_gradient!))
+    calls = meta[Base.Docs.Binding(ReactiveKernelsPPL, :SamplerQuery)].docs
+    @test any(sig -> sig <: Tuple{Vector{Float64}}, keys(calls))
+end
+
+# Only a program that can throw a `ReactiveKernels.NumericalFailure` enters an
+# exception handler on every call (decision `0xyo6ia`). Package code alone
+# cannot throw one; a helper or law of the caller's can, and keeps the handler
+# with its -Inf / NaN answer, as the tests above show.
+_law_shift(y, a) = -(y - a)^2 / 2 - log(2pi) / 2
+const REGRESSION = @rkppl begin
+    a ~ Normal(0, 1)
+    b ~ Normal(0, 1)
+    s ~ Exponential(1)
+    y .~ Normal.(a .+ b .* x, s)
+end
+const LAW = @rkppl begin
+    a ~ Normal(0, 1)
+    y .~ LogDensity.(_law_shift, a)
+end
+
+function _prepared(plan)
+    built = build_kernel(plan)
+    return prepare_sampler(built, plan, zeros(built.layout.total); backend = BACKEND)
+end
+
+@testset "only a program that can fail numerically enters a handler" begin
+    for plan in (RATE(; n = 12) | (; k = 5),
+                 NONCENTRED(; J = 4, sigma = [1.5, 0.8, 2.0, 1.1]) | (; y = [0.4, -1.2, 2.3, 0.1]),
+                 GROUPS(; sigma = [1.5, 0.8, 2.0]) | (; y = [0.4, -1.2, 2.3]),
+                 # Its gradient reads bound statistics from RKPPL's Enzyme extension.
+                 REGRESSION(; x = [0.1, 0.5, 0.9, 1.3]) | (; y = [0.2, 0.4, 1.1, 1.0]))
+        q = _prepared(plan)
+        @test q isa PPL._InfallibleSampler
+        @test PPL._numerical_failure_witness(q.kernel) === nothing
+    end
+    y = [0.3, -0.1, 0.5]
+    for (plan, helper) in ((REDEFINED() | (; y), "_redefined_location"),
+                           (LAW() | (; y), "_law_shift"))
+        q = _prepared(plan)
+        @test q isa PPL._FallibleSampler
+        # What keeps the handler is the caller's function.
+        @test occursin(helper, repr(PPL._numerical_failure_witness(q.kernel)))
+    end
+    # The ODE entries throw `ODESolveFailure`, however a program names them.
+    for f in PPL._ODE_FUNCTIONS
+        @test PPL._numerical_failure_possible((f,))
+        @test PPL._numerical_failure_possible(Tuple{typeof(f)})
+        @test PPL._numerical_failure_possible(GlobalRef(ReactiveKernels, nameof(f)))
+        @test PPL._numerical_failure_possible(Expr(:call, nameof(f), :x))
+    end
+    @test !PPL._numerical_failure_possible(:(Base.exp(x) + y), (1.0, [2.0]))
+    # What the build defines for a model, in `PPLGeneratedModels`, is the
+    # model's code: its methods are read, also where it travels as a type.
+    calls_helper = Core.eval(PPL.PPLGeneratedModels,
+                             :(x -> $(GlobalRef(@__MODULE__, :_law_shift))(x, 0.0)))
+    plain = Core.eval(PPL.PPLGeneratedModels, :(x -> 2x))
+    @test PPL._numerical_failure_possible(calls_helper)
+    @test PPL._numerical_failure_possible((calls_helper,))
+    @test PPL._numerical_failure_possible(Tuple{typeof(calls_helper)})
+    @test !PPL._numerical_failure_possible((plain,))
+    # A body compiled in a caller's module (as RK compiles every prepared body
+    # while a package image that prepares models precompiles) carries that
+    # module in its type's two tags. The tags run nothing: only the body, with
+    # its names resolved in that module, decides.
+    caller = Core.eval(@__MODULE__, :(module SamplerDirectCallsCaller
+        _caller_helper(x) = x + 1
+    end))
+    RGFs = ReactiveKernels.RuntimeGeneratedFunctions
+    RGFs.init(caller)
+    base_only = RGFs.RuntimeGeneratedFunction(caller, caller,
+        :(x -> 2 * x + $(GlobalRef(Base, :exp))(x)))
+    calls_caller = RGFs.RuntimeGeneratedFunction(caller, caller, :(x -> _caller_helper(x)))
+    @test PPL._numerical_failure_witness(base_only) === nothing
+    @test !PPL._numerical_failure_possible(Tuple{typeof(base_only)})
+    @test PPL._numerical_failure_possible(calls_caller)
+    @test PPL._numerical_failure_possible(Tuple{typeof(calls_caller)})
+    @test occursin("_caller_helper", repr(PPL._numerical_failure_witness(calls_caller)))
+    # A query built from its parts keeps the handler.
+    @test SamplerQuery(_hidden_value_density, HiddenValueGradient(), (; total = 1)) isa
+          PPL._FallibleSampler
+end
+
+# The check's premise: in ReactiveKernels, ReactiveKernelsPPL and
+# ReactiveKernelsDistributionKernels only the ODE entries in
+# `_ODE_FUNCTIONS` throw a `NumericalFailure`, and `ODESolveFailure` is the only
+# one. A new failure type, a new place that throws one or a new ODE entry fails
+# here, until the check knows it.
+_jl_files(dir) = isdir(dir) ? [joinpath(root, f) for (root, _, files) in walkdir(dir)
+                                for f in files if endswith(f, ".jl")] : String[]
+
+@testset "only the ODE entries throw a numerical failure" begin
+    @test ReactiveKernels.InteractiveUtils.subtypes(ReactiveKernels.NumericalFailure) ==
+          [ReactiveKernels.ODESolveFailure]
+    rk = pkgdir(ReactiveKernels)
+    files = vcat(_jl_files(joinpath(rk, "src")), _jl_files(joinpath(rk, "ext")),
+                 _jl_files(joinpath(pkgdir(ReactiveKernelsPPL), "src")),
+                 _jl_files(joinpath(pkgdir(ReactiveKernelsPPL), "ext")),
+                 _jl_files(joinpath(rk, "packages", "ReactiveKernelsDistributionKernels", "src")))
+    throwing = filter(f -> occursin(r"throw\(\s*(ReactiveKernels\.)?ODESolveFailure\(", read(f, String)),
+                      files)
+    @test basename.(throwing) == ["ReactiveKernelsSciMLODEExt.jl"]
+    # The functions of ReactiveKernels that file implements are the ODE entries.
+    source = read(only(throwing), String)
+    imported = Symbol.(split(only(match(r"import ReactiveKernels:([^\n]*(?:\n\s+[^\n]*)*)",
+                                        source).captures), r"[\s,]+"; keepempty = false))
+    @test all(name -> !(getglobal(ReactiveKernels, name) isa Function) ||
+                      name in PPL._ODE_NAMES, imported)
+    stubs = Symbol.(m.captures[1] for m in eachmatch(r"^function (\w+) end$"m,
+                                                     read(joinpath(rk, "src", "native_ode.jl"), String)))
+    @test Set(stubs) == Set(PPL._ODE_NAMES)
+    # The extensions that implement them are the ones the check does not trust.
+    ode_files = filter(files) do f
+        source = read(f, String)
+        any(name -> occursin(Regex("\\b" * String(name) * "\\b"), source), PPL._ODE_NAMES)
+    end
+    @test Set(Symbol.(first.(splitext.(basename.(filter(f -> occursin("/ext/", f), ode_files)))))) ==
+          Set(PPL._ODE_EXTENSIONS)
+end
+
+# An immutable query: its kernel travels with it, and what it changes lives in
+# a cell its copies share. The older-world barrier crosses with that cell.
+@testset "an immutable query with a shared cell" begin
+    plan = NONCENTRED(; J = 4, sigma = [1.5, 0.8, 2.0, 1.1]) | (; y = [0.4, -1.2, 2.3, 0.1])
+    q = _prepared(plan)
+    @test !ismutable(q)
+    @test q.discrete === nothing
+    @test :discrete in propertynames(q) && !(:cell in propertynames(q))
+    u, g = [0.1 * sin(k) for k in 1:q.layout.total], zeros(q.layout.total)
+    copied = deepcopy(q)
+    @test copied.cell !== q.cell
+    @test copied(u) == q(u)
+    @test sampler_value_and_gradient!(copied, zeros(length(u)), u) ==
+          sampler_value_and_gradient!(q, g, u)
+    # The same program with the handler allocates nothing of its own either.
+    fallible = PPL._sampler_query(q.kernel, q.ad, q.layout, nothing, true)
+    @test fallible isa PPL._FallibleSampler
+    @test fallible(u) == q(u)
+    @test Base.invokelatest(_density_allocations, fallible, u) == 0
+    @test Base.invokelatest(_gradient_allocations, fallible, g, u) == 0
+    # A caller in an older world crosses the barrier with the cell: the density
+    # boxes its value, and the gradient allocates nothing of its own.
+    function _older_calls(q, u, g)
+        @eval _older_world_marker() = nothing
+        direct = PPL._sampler_direct(q)
+        return (; direct, density = q(u), gradient = sampler_value_and_gradient!(q, g, u)[1],
+                density_bytes = @allocated(q(u)),
+                gradient_bytes = @allocated(sampler_value_and_gradient!(q, g, u)))
+    end
+    r = _older_calls(q, u, g)
+    @test !r.direct
+    @test r.density == q(u) && r.gradient == q(u)
+    @test r.density_bytes <= 16
+    @test r.gradient_bytes <= Base.invokelatest(_ad_allocations, q, g, u)
+end
+
 end
