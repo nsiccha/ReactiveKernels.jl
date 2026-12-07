@@ -133,25 +133,6 @@ function _have_sig(g::Graph, have, ports = have)
     ids
 end
 
-"""
-    prepare!(cache, g; have, want, passes=(), bound=(), type_stability=nothing, type_stability_level=nothing) -> PreparedKernel
-
-Like `prepare`, but reuses a cached kernel when the same graph version and
-effective have/want/pass signature has been prepared before under the same
-`type_stability` and `type_stability_level` (see [`prepare`](@ref)).
-
-With a non-empty `bound` (one `Value => data` pair or an iterable of them, as
-for `prepare`), the returned kernel is the same residual kernel `prepare(g;
-have, want, passes, bound)` builds, over the remaining HAVE ports. The cache
-keeps everything that does not depend on the bound values — the plan, the
-prepared prefix and the compiled residual — so repeating the call with new
-data for the same ports runs only the prefix on that data. A residual whose
-inner authored plates cache bound-only cell values shares its compiled body
-across bindings with the same caching decisions. A plate split by a
-data-bound branch shares it across bindings whose rows take the same arms,
-whatever rows take them and however many there are. A plate folded to a
-bind-time value still specializes the residual per binding.
-"""
 # Set while `partition_plan_kernel(spec; …)` prepares: the lowering emits the
 # plan's body instead of the kernel's.
 const _PLAN_MODE = :ReactiveKernels_partition_plan_mode
@@ -180,6 +161,25 @@ function _plan_typed_exemplars(types, record::_PlanExemplars)
     Tuple(i == position ? T : t for (i, t) in enumerate(types))
 end
 
+"""
+    prepare!(cache, g; have, want, passes=(), bound=(), type_stability=nothing, type_stability_level=nothing) -> PreparedKernel
+
+Like `prepare`, but reuses a cached kernel when the same graph version and
+effective have/want/pass signature has been prepared before under the same
+`type_stability` and `type_stability_level` (see [`prepare`](@ref)).
+
+With a non-empty `bound` (one `Value => data` pair or an iterable of them, as
+for `prepare`), the returned kernel is the same residual kernel `prepare(g;
+have, want, passes, bound)` builds, over the remaining HAVE ports. The cache
+keeps everything that does not depend on the bound values — the plan, the
+prepared prefix and the compiled residual — so repeating the call with new
+data for the same ports runs only the prefix on that data. A residual whose
+inner authored plates cache bound-only cell values shares its compiled body
+across bindings with the same caching decisions. A plate split by a
+data-bound branch shares it across bindings whose rows take the same arms,
+whatever rows take them and however many there are. A plate folded to a
+bind-time value still specializes the residual per binding.
+"""
 function prepare!(cache::PreparationCache, g::Graph; have = (), want = (),
                   passes = (), bound = (), on_error = nothing, type_stability = nothing,
                   type_stability_level = nothing, branch_arms = nothing, simplify = nothing,
