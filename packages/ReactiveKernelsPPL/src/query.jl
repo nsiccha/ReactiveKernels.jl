@@ -325,7 +325,7 @@ end
 # Prepare the built graph over the sampler boundary for one WANT node or a
 # tuple of them (a tuple-WANT kernel returns a tuple in that order).
 function _prepare_wants(built, plan::StructuralPlan, want;
-        on_error = nothing, exemplars = nothing, inputs = ())
+        on_error = nothing, exemplars = nothing, inputs = (), nonallocating = nothing)
     isbound(plan) || throw(ContractValidationError(
         "[query] prepare_query requires a bound plan (bind_data first)"))
     _check_built_program(built, plan)
@@ -339,7 +339,8 @@ function _prepare_wants(built, plan::StructuralPlan, want;
     have = _query_have(plan)
     return _absent_refusal(plan, built.spec, have, want) do
         Base.invokelatest(_prepare_cached, plan, built.spec; have,
-            want, bound = _query_bound(plan), on_error, exemplars)
+            want, bound = _query_bound(plan), on_error, exemplars,
+            _nonallocating = nonallocating)
     end
 end
 
@@ -748,8 +749,20 @@ function prepare_sampler(built, plan::StructuralPlan, u0::AbstractVector{<:Real}
     u = Vector{Float64}(u0)
     discrete = _query_integer_state(plan, layout, discrete)
     exemplar = (u, _discrete_args(discrete)...)
-    kern = ReactiveKernels._kernel_latest_prepared(
-        prepare_query(built, plan, :sampler; on_error, exemplars = exemplar))
+    # `:auto` takes the non-allocating program wherever the checks below would
+    # (`_sampler_selects_nonallocating`), and ReactiveKernels then prepares no
+    # more of the ordinary program than that decision needs: nothing runs it.
+    selection = choice === :auto && nonallocating ?
+        ReactiveKernels._NonallocatingSelection(_sampler_selects_nonallocating) : nothing
+    kern = _prepare_wants(built, plan, workflow_wants(:sampler); on_error,
+        exemplars = exemplar, nonallocating = selection)
+    if kern isa ReactiveKernels.NonAllocatingKernel
+        prep = Base.invokelatest(prepare_ad, kern, backend, exemplar...;
+            active = :unconstrained, retain = (), warm)
+        # Read from the program as prepared, which the gradient also runs.
+        return _sampler_query(kern, prep, layout, discrete, _numerical_failure_possible(kern))
+    end
+    kern = ReactiveKernels._kernel_latest_prepared(kern)
     gradient_kernel, wants = if isempty(retain)
         kern, ()
     else
@@ -784,6 +797,13 @@ function prepare_sampler(built, plan::StructuralPlan, u0::AbstractVector{<:Real}
         exemplar...; active = :unconstrained, retain = wants, warm, forward...)
     return _sampler_query(kern, prep, layout, discrete, may_fail)
 end
+
+# The residual plans whose sampler `:auto` prepares non-allocating, given that
+# their ordinary program runs no plate as matrix products: a plan a
+# non-allocating kernel takes, which factors no sampled covariance (whose
+# gradient differentiates the ordinary program).
+_sampler_selects_nonallocating(p::ReactiveKernels.Plan) =
+    ReactiveKernels._nonallocating_plan_supported(p) && !_factors_covariance(p)
 
 # `nonallocating = :auto` (decision `0nxki1e`): the non-allocating sampler
 # wherever it applies, the ordinary one where the request needs it.
