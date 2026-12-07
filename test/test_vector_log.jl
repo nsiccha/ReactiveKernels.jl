@@ -261,4 +261,27 @@ mutable_exp = exp
     end
 end
 
+@testset "a table call in a cell is read through its function" begin
+    ref = GlobalRef
+    table_call = Expr(:call, Expr(:ref, RK._CALLABLES_ARG, 1), :x)
+    body = Expr(:block, :(t = $table_call),
+        :($(ref(Base, :log))($(ref(Base, :+))($(ref(Base, :exp))(t), $(ref(Base, :exp))(y), $(ref(Base, :exp))(z)))))
+    # A callee nothing names keeps the cell scalar.
+    @test RK._vectorize_cell(body) === body
+    @test RK._vectorize_cell(body, Returns(nothing)) === body
+    # A call boundary runs `identity`: the cell is vector code.
+    boundary(callee) = callee == Expr(:ref, RK._CALLABLES_ARG, 1) ? Some(identity) : nothing
+    @test (RK._vectorize_cell(body, boundary) !== body) == (RK._vector_doubles() >= 2)
+    # A finite predicate is vector arithmetic even though summing its Bool
+    # results into a Float64 may compile as conditional scalar additions.
+    finite_body = Expr(:block, :(finite = $(ref(Base, :isfinite))(x)),
+        :($(ref(Base, :log))($(ref(Base, :+))(
+            $(ref(Base, :exp))($(ref(Base, :ifelse))(finite, x, 0.0)),
+            $(ref(Base, :exp))(y), $(ref(Base, :exp))(z)))))
+    @test (RK._vectorize_cell(finite_body) !== finite_body) == (RK._vector_doubles() >= 2)
+    # A function that keeps the loop scalar keeps the cell as it is.
+    opaque(callee) = callee == Expr(:ref, RK._CALLABLES_ARG, 1) ? Some(Base.Fix1(println, devnull)) : nothing
+    @test RK._vectorize_cell(body, opaque) === body
+end
+
 end # module

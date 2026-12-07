@@ -3328,9 +3328,43 @@ function _response_likelihood_stmts_full(r::LikelihoodSpec, plan::StructuralPlan
     end
 end
 
+# The log-sum-exp of K terms as one max-shifted sum: K `exp` and one `log`,
+# where a chain of K - 1 `logaddexp` calls takes K - 1 `exp`/`log1p` pairs one
+# after another. Its value is the chain's to rounding, non-finite terms
+# included. A finite maximum shifts every term; where the maximum is not finite
+# (every term -Inf, a +Inf term, a NaN) each shifted term is zero and the
+# result is that maximum, as `_tie_exact_logaddexp` gives, with the
+# derivative of the term `max` selects in place of 0/0. The ordinary
+# derivative is the softmax: the shift's own terms cancel, so finite ties
+# split equally. In a summed plate's cell RK runs the logarithm of the sum
+# as vector code (`_vectorize_cell`). The maximum and the sum are binary
+# calls, as the categorical normalizer writes them, which every backend's
+# `max` and `+` take.
+#
+# One term is itself. Two terms stay one `logaddexp`, which is already their
+# max-shifted log-sum-exp (the larger plus `log1pexp` of the difference): its
+# reverse is Enzyme's own `exp` and `log1p` rules, where the shifted sum's
+# vector logarithm is an RK derivative rule whose reverse stages a tape in
+# every row, so in a two-component mixture over rows the shifted form's
+# gradient was the slower one.
+function _logsumexp_terms(terms)
+    length(terms) == 1 && return only(terms)
+    length(terms) == 2 && return :(logaddexp($(terms[1]), $(terms[2])))
+    names = Symbol[ReactiveKernels._kernel_gensym(:_ppl_lse_term) for _ in terms]
+    shift = ReactiveKernels._kernel_gensym(:_ppl_lse_max)
+    finite = ReactiveKernels._kernel_gensym(:_ppl_lse_finite)
+    shifted = [:(exp(ifelse($finite, $name - $shift, 0.0))) for name in names]
+    return Expr(:block,
+        (:($name = $term) for (name, term) in zip(names, terms))...,
+        :($shift = $(foldl((a, b) -> :(max($a, $b)), names))),
+        :($finite = isfinite($shift)),
+        :($shift + log($(foldl((a, b) -> :($a + $b), shifted)))))
+end
+
 # Finite-mixture likelihood (SB `MixtureModel` mirror): K same-family
 # components over dedicated slots lower to ONE plate; each row contributes
-# a stable logaddexp fold over `logw_k + lpdf_k` (linear in K).
+# the log-sum-exp of `logw_k + lpdf_k` (`_logsumexp_terms`: max-shifted from
+# three components, one `logaddexp` for two; linear in K).
 # Predictor locations ride their LP nodes
 # (link-space, inverted per the component link like the single-family
 # builders); sampled params thread scalar (broadcast) and literals inline
@@ -3440,7 +3474,7 @@ function _mixture_plate_stmts(r::LikelihoodSpec, plan::StructuralPlan,
         push!(terms, :($logw_k + $lpdf))
         push!(logweights, logw_k)
     end
-    cell = foldl((a, b) -> :(logaddexp($a, $b)), terms)
+    cell = _logsumexp_terms(terms)
     function tail(b, upper, logspace=false)
         pieces = map(eachindex(distributions)) do k
             dist = distributions[k]
@@ -3453,7 +3487,7 @@ function _mixture_plate_stmts(r::LikelihoodSpec, plan::StructuralPlan,
             logspace ? :($(logweights[k]) + $(_evidence_logtail(t))) :
                 :(exp($(logweights[k])) * $t)
         end
-        logspace ? foldl((a, b) -> :(logaddexp($a, $b)), pieces) :
+        logspace ? _logsumexp_terms(pieces) :
             foldl((a, b) -> :($a + $b), pieces)
     end
     cell = _wrap_evidence!(r, plan, pre, inputs, cell;

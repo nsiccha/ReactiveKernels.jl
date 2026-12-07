@@ -161,6 +161,7 @@ const _PPL_TEST_FILES = (
     "test_mixture_complement.jl",
     "test_mixture_shared_scales.jl",
     "test_mixture_weight_rows.jl",
+    "test_mixture_logsumexp.jl",
     "test_occupancy.jl",
     "test_composed.jl",
     "test_values_compose.jl",
