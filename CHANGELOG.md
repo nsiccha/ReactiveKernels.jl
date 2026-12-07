@@ -16,6 +16,19 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.563
+
+`cpp_source` settles a loop nest in passes of its outermost loop. A loop whose
+iterations may leave a local it carries borrowed was lowered again until that
+local's ownership at its head was stable, and every pass lowered the loops
+inside it again, each settling anew: a nest d deep whose every level carries
+such a local took 2^(d+1) - 2 loop passes, 510 at depth 8 and 60 s of emission
+at depth 16. Now each pass lowers each loop of the nest once, a loop inside
+another first demoting the locals its earlier passes demoted: 2d passes, 16 at
+depth 8 and 35 ms at depth 16. The emitted C++ is the same program, its
+names numbered without the gaps the discarded passes left; every source the
+`test_cpp_*` files emit is unchanged.
+
 ## 0.1.562
 
 `cpp_source` lowers each arm of a conditional once. To declare a local that
