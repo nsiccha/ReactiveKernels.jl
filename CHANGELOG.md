@@ -16,6 +16,19 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.554
+
+In a kernel body, a child kernel called with no arguments (`child()`) in a
+lazy arm, a loop or a closure is applied as on a straight line: a child
+without HAVE ports is its value, and one with HAVE ports is refused when the
+caller is defined (`nested KernelSpec call has 0 argument(s), but its default
+HAVE boundary has 1 port(s)`). Those positions used to keep `child()` as
+Julia's `extract(child)`, the graph view `spec()` is outside a kernel body:
+the native kernel returned a `KernelSpec` or failed on one, `cpp_source`
+evaluated the child and `jax_source` refused it. Outside a kernel body
+`spec()` is still the graph view, and `cpp_source` now refuses a kernel that
+reaches it called with no arguments, as `jax_source` does.
+
 ## 0.1.553
 
 `ad_value_and_gradient_kernel(spec, backend; active, want)` returns a

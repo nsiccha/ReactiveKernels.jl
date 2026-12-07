@@ -579,6 +579,21 @@ function _kernel_assignment_identity(graph::Graph, target::Value, source::Value)
         _kernel_source_proves(graph, source, T)
 end
 
+# The boundary a positional nested call must match wherever a kernel body
+# lowers it: spliced into a straight-line recipe (`_kernel_add!`) or applied
+# in a lazy arm, loop or closure (`_kernel_unspliced_call_lowering`).
+Base.@nospecializeinfer function _kernel_check_nested_call(
+        @nospecialize(spec::KernelSpec), argument_count::Int)
+    _kernel_inline_signature_supported(getfield(spec, :call_signature)) || throw(ArgumentError(
+        "nested KernelSpec calls currently require a positional-only boundary; " *
+        "prepare kernels with keyword inputs separately"))
+    port_count = length(inputs(spec))
+    argument_count == port_count || throw(ArgumentError(
+        "nested KernelSpec call has $argument_count argument(s), but its default HAVE " *
+        "boundary has $port_count port(s)"))
+    nothing
+end
+
 """
 Splice a direct stateless `KernelSpec` call into its caller's graph.
 
@@ -599,16 +614,11 @@ Base.@nospecializeinfer function _kernel_add!(
         throw(ArgumentError(
             "nested KernelSpec calls do not accept call-site @recipe metadata; " *
             "put cost, cse_key, or effectful metadata on the nested kernel's recipes"))
-    _kernel_inline_signature_supported(getfield(spec, :call_signature)) || throw(ArgumentError(
-        "nested KernelSpec calls currently require a positional-only boundary; " *
-        "prepare kernels with keyword inputs separately"))
 
     child_inputs = inputs(spec)
     child_outputs = outputs(spec)
     call_inputs = _kernel_inline_call_inputs(ins, source, getfield(spec, :call_signature))
-    length(call_inputs) == length(child_inputs) || throw(ArgumentError(
-        "nested KernelSpec call has $(length(call_inputs)) argument(s), but its default HAVE " *
-        "boundary has $(length(child_inputs)) port(s)"))
+    _kernel_check_nested_call(spec, length(call_inputs))
 
     # A multi-output child bound to ONE name (`t = child(x)`, or a strict
     # subexpression `child(x)[1]` lifted into a generated port) is the tuple
@@ -2028,7 +2038,15 @@ end
 # without a plate or scan region. `:prepared` applies the child as before but
 # prepares it once, when the caller is defined (`_KernelPreparedChild`).
 # `nothing` keeps the runtime `KernelSpec` application: a generated endpoint,
-# keyword or splatted arguments, or `child()`, which is a graph view.
+# or keyword or splatted arguments.
+#
+# `child()` is applied to no arguments, as a straight-line recipe splices it:
+# a child without HAVE ports is its value, and one with HAVE ports is refused
+# when the caller is defined. Left as the runtime call it would be
+# `extract(child)`, the graph view `spec()` is outside a kernel body, so a
+# lazy arm returned a `KernelSpec`, a loop failed on it, `cpp_source`
+# evaluated the child and `jax_source` refused it (snag
+# a-kernel-body-th-07868907).
 function _kernel_unspliced_call_lowering(call::Expr, spec::KernelSpec,
                                          nested_specs)
     callee = call.args[1]
@@ -2039,9 +2057,9 @@ function _kernel_unspliced_call_lowering(call::Expr, spec::KernelSpec,
     signature = spec.call_signature
     signature isa _KernelEndpointCallSignature && return nothing
     args = call.args[2:end]
-    isempty(args) && return nothing
     any(arg -> arg isa Expr && arg.head in (:parameters, :kw, :(...)), args) &&
         return nothing
+    isempty(args) && _kernel_check_nested_call(spec, 0)
     inlinable = _kernel_inline_signature_supported(signature) &&
         length(args) == length(inputs(spec)) && length(outputs(spec)) == 1 &&
         all(plan(spec).recipes) do r

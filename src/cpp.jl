@@ -1264,6 +1264,12 @@ function _cpp_call(ctx, f, args)
     elseif f isa _KernelPreparedChild
         return _cpp_prepared_call(ctx, f.kernel, args)
     elseif f isa KernelSpec
+        # Called with no arguments, a kernel is the `extract` graph view
+        # native Julia returns, not a value; a kernel body applies its own
+        # `child()` before this point (`_kernel_unspliced_call_lowering`).
+        # `jax_source` refuses the call likewise.
+        isempty(args) && _cpp_error(ctx, "the kernel `", f, "` called with no arguments is a ",
+                                    "graph view, not a value")
         return _cpp_plan_call(ctx, plan(f), args)
     elseif f === rk_ode_rk45_tol
         return _cpp_ode_rk45(ctx, args)
