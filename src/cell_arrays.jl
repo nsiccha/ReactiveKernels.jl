@@ -216,9 +216,11 @@ end
 # over ordinary floating storage. Every other runtime type keeps materialization.
 _cell_array_operand(x) = false
 _cell_array_operand(x::Union{Float32,Float64,Array{Float32},Array{Float64},_CellArray}) = true
-_cell_array_operand(x::SubArray{<:Union{Float32,Float64},<:Any,<:Array}) =
-    all(i -> i isa Union{Int,Base.Slice{Base.OneTo{Int}},UnitRange{Int},Vector{Int}}, x.indices)
-_cell_array_operand(x::Union{Int,Int32,Bool}) = true
+const _CellSubArrayIndex = Union{Int,Base.Slice{Base.OneTo{Int}},
+    UnitRange{Int},Base.OneTo{Int},Vector{Int}}
+_cell_array_operand(::SubArray{<:Union{Float32,Float64},<:Any,<:Array,
+    <:Tuple{Vararg{_CellSubArrayIndex}}}) = true
+_cell_array_operand(x::Union{Base.BitInteger,Bool}) = true
 _cell_array_operand(x::Base.Broadcast.Broadcasted) =
     _cell_total_function(x.f) && _cell_array_operands(x.args)
 # `all` over a tuple splats it, which Julia stops specializing past 32 operands.
@@ -330,11 +332,11 @@ const _CELL_FUSED_OPERAND_DEPTH = 2
 # compose over it as over the copy. Positions alone read one entry. Every
 # other source or index (a mask, a stepped range, one index into a matrix,
 # integers of another width, a view) is Julia's indexing, unchanged.
-const _CellGatherIndex = Union{Int,Colon,UnitRange{Int},Vector{Int}}
+const _CellGatherIndex = Union{Base.BitInteger,Colon,UnitRange{Int},Base.OneTo{Int},Vector{Int}}
 @inline _cell_array_gather(x, I...) = x[I...]
 @inline function _cell_array_gather(x::Union{Array{Float32,N},Array{Float64,N}},
                                     I::Vararg{_CellGatherIndex,N}) where {N}
-    I isa Tuple{Vararg{Int}} && return x[I...]
+    I isa Tuple{Vararg{Base.BitInteger}} && return x[I...]
     J = to_indices(x, I)
     checkbounds(x, J...)
     Base.SubArray(x, J)
@@ -351,6 +353,11 @@ _cell_array_has(x, names) = x isa Symbol ? x in names :
     x isa Expr && !(x.head in (:quote, :inert)) && any(a -> _cell_array_has(a, names), x.args)
 function _cell_array_function(x)
     x isa GlobalRef && isdefined(x.mod, x.name) && return getglobal(x.mod, x.name)
+    if Meta.isexpr(x, :., 2) && x.args[2] isa QuoteNode && x.args[2].value isa Symbol
+        owner = x.args[1] isa Module ? x.args[1] : _cell_array_function(x.args[1])
+        owner isa Module && isdefined(owner, x.args[2].value) &&
+            return getglobal(owner, x.args[2].value)
+    end
     nothing
 end
 
@@ -603,13 +610,13 @@ end
 function _cell_array_statement_producer(x)
     producer = _cell_array_producer(x)
     producer === nothing || return producer
-    x isa Expr && x.head === :ref && length(x.args) in (2, 3) || return nothing
+    x isa Expr && x.head === :ref && length(x.args) >= 2 || return nothing
     indices = x.args[2:end]
     any(i -> Meta.isexpr(i, :...) || _cell_array_has(i, Set((:end, :begin))), indices) &&
         return nothing
-    # A literal first position is one entry or one row, and the program's
-    # tables are read whole.
-    first(indices) isa Integer && return nothing
+    # Scalar literal positions alone read one entry, and the program's tables
+    # are read whole.
+    all(i -> i isa Integer, indices) && return nothing
     _symbol_in(x.args[1], (:__constants__, :__callables__)) && return nothing
     Expr(:call, _cell_array_ref(:_cell_array_gather), x.args[1], indices...)
 end
