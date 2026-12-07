@@ -12,8 +12,8 @@
 # transforms are bit-identical to Stan's (affine-logistic interval,
 # exp positive, identity real) with identical log-Jacobians, and
 # Uniform/Beta/Gamma/Dirichlet prior densities match Stan's
-# propto=false forms. The simplex is Stan's too (ReactiveKernelsPPL
-# 0.1.370, snag rkppl-simplex-co-e8d1963b): the softmax of the isometric
+# propto=false forms. The simplex is Stan's too (snag
+# rkppl-simplex-co-e8d1963b): the softmax of the isometric
 # sum-to-zero map. So every leg, the mixtures' simplex coordinates
 # included, compares DIRECTLY at the same u: the banked value, and the
 # simplex Stan's param_constrain gave at that u.
