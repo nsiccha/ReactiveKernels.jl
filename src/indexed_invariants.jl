@@ -9,13 +9,26 @@
 # traversing a dense vector of ordinary dense rows on every call.
 _indexed_passive_type(T::Type) =
     T isa Union && all(_indexed_passive_type, Base.uniontypes(T))
-_indexed_passive_type(::Type{T}) where {T<:Union{Nothing,Bool,Int8,Int16,Int32,Int64,
-    Int128,UInt8,UInt16,UInt32,UInt64,UInt128,Float16,Float32,Float64,Char}} = true
+_indexed_passive_type(::Type{T}) where {T<:Union{Nothing,Missing,Bool,Int8,Int16,Int32,Int64,
+    Int128,UInt8,UInt16,UInt32,UInt64,UInt128,Float16,Float32,Float64,Char,Symbol,String}} = true
 _indexed_passive_type(::Type{Array{T,N}}) where {T,N} = _indexed_passive_type(T)
 _indexed_passive_type(::Type{BitArray{N}}) where N = true
 _indexed_passive_type(::Type{CartesianIndex{N}}) where N = true
 _indexed_passive_type(::Type{UnitRange{T}}) where T = _indexed_passive_type(T)
 _indexed_passive_type(::Type{Base.OneTo{T}}) where T = _indexed_passive_type(T)
+_indexed_passive_type(::Type{StepRange{T,S}}) where {T,S} =
+    _indexed_passive_type(T) && _indexed_passive_type(S)
+_indexed_passive_type(::Type{Base.TwicePrecision{T}}) where T = _indexed_passive_type(T)
+_indexed_passive_type(::Type{StepRangeLen{T,R,S,L}}) where {T,R,S,L} =
+    _indexed_passive_type(T) && _indexed_passive_type(R) &&
+    _indexed_passive_type(S) && _indexed_passive_type(L)
+_indexed_passive_type(::Type{LinRange{T,L}}) where {T,L} =
+    _indexed_passive_type(T) && _indexed_passive_type(L)
+_indexed_passive_type(::Type{Base.Slice{T}}) where T = _indexed_passive_type(T)
+_indexed_passive_type(::Type{SubArray{T,N,P,I,L}}) where {T,N,P<:Array,I,L} =
+    _indexed_passive_type(P) && _indexed_passive_type(I)
+_indexed_passive_type(::Type{Base.ReshapedArray{T,N,P,MI}}) where {T,N,P<:Array,MI} =
+    _indexed_passive_type(P) && _indexed_passive_type(MI)
 _indexed_passive_type(::Type{Base.RefValue{T}}) where T = _indexed_passive_type(T)
 function _indexed_passive_type(::Type{T}) where {T<:Union{Tuple,NamedTuple}}
     isconcretetype(T) && all(_indexed_passive_type, fieldtypes(T))
@@ -29,9 +42,12 @@ end
 function _indexed_formula_expr(formula, x)
     formula === :input && return x
     name, child = formula
-    f = name === :log1pexp ? GlobalRef(LogExpFunctions, name) : GlobalRef(Base, name)
+    f = name === :rk_log1pexp ? GlobalRef(@__MODULE__, :rk_log1pexp) :
+        name === :log1pexp ? GlobalRef(LogExpFunctions, name) : GlobalRef(Base, name)
     Expr(:call, f, _indexed_formula_expr(child, x))
 end
+_indexed_formula_has(formula, target::Symbol) =
+    formula isa Tuple && (first(formula) === target || _indexed_formula_has(last(formula), target))
 
 @generated function _indexed_apply(::Val{F}, x) where F
     _indexed_formula_expr(F, :x)
@@ -54,15 +70,18 @@ function _indexed_formula_guard(formula, x, strict)
     :($guard && $domain && $finite)
 end
 
-@generated function _indexed_scalar_safe(::Val{F}, x::Union{Float32,Float64},
-                                         ::Val{Bound}) where {F,Bound}
+@generated function _indexed_scalar_safe(::Val{F}, x::T,
+                                         ::Val{Bound}) where {F,T<:Union{Float32,Float64},Bound}
+    T === Float32 && _indexed_formula_has(F, :rk_log1pexp) && return :(false)
     _indexed_formula_guard(F, :x, !Bound)
 end
 _indexed_scalar_safe(formula, x, bound) = false
 
 _indexed_safe(formula, array, bound) = false
-function _indexed_safe(formula, array::Union{Array{Float32},Array{Float64},_CellArray},
-                       ::Val{Bound}) where Bound
+function _indexed_safe(formula,
+        array::Union{Array{Float32},Array{Float64},
+                     SubArray{<:Union{Float32,Float64},<:Any,<:Array},_CellArray},
+        ::Val{Bound}) where Bound
     Bound isa Bool || return false
     _cell_array_operand(array) || return false
     for x in array
@@ -80,7 +99,7 @@ end
 
 function _indexed_map(formula, array)
     result = Array{eltype(array)}(undef, size(array))
-    @inbounds for i in eachindex(array)
+    @inbounds for i in eachindex(result, array)
         result[i] = _indexed_apply(formula, array[i])
     end
     result
@@ -92,7 +111,7 @@ end
 # overwritten in full, and any other allocates afresh and is kept.
 function _indexed_map(formula, array, lane)
     result = _lane_acquire(lane, eltype(array), axes(array), _indexed_table, array)
-    @inbounds for i in eachindex(array)
+    @inbounds for i in eachindex(result, array)
         result[i] = _indexed_apply(formula, array[i])
     end
     result
@@ -104,9 +123,15 @@ function _indexed_formula(source, argument)
     source isa Expr && source.head === :call && length(source.args) == 2 || return nothing
     # A summed plate's cell calls the vector twin of a softplus; a table of
     # it holds the softplus itself.
-    f = _vector_softplus_source(_cell_array_function(source.args[1]))
-    name = f === (-) ? :- : f === log ? :log : f === log1p ? :log1p :
-        f === exp ? :exp : f === LogExpFunctions.log1pexp ? :log1pexp : nothing
+    raw = _cell_array_function(source.args[1])
+    name = if raw === rk_log1pexp || raw === _vector_rk_log1pexp
+        :rk_log1pexp
+    else
+        f = _vector_softplus_source(raw)
+        f === (-) ? :- : f === log ? :log : f === log1p ? :log1p :
+            (f === exp || f === _native_exp || f === _native_scalar_exp) ? :exp :
+            f === LogExpFunctions.log1pexp ? :log1pexp : nothing
+    end
     name === nothing && return nothing
     child = _indexed_formula(source.args[2], argument)
     child === nothing ? nothing : (name, child)
@@ -248,7 +273,7 @@ function _indexed_assigned!(names, ex)
     names
 end
 
-_indexed_scalar_indices(indices...) = all(i -> i isa Int || i isa CartesianIndex, indices)
+_indexed_scalar_indices(indices...) = all(i -> i isa Base.BitInteger || i isa CartesianIndex, indices)
 
 function _indexed_mentions(x, name)
     x === name && return true
