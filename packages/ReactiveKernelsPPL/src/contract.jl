@@ -7878,6 +7878,20 @@ function _selected_column_read(ex)
     return column
 end
 
+# A cell argument's private column (`n2[i]` in `k2[i] ~ Binomial(n2[i], p)`,
+# `_selected_column_read`) reads its data column at each index of the cell's
+# authored range, so a `BoundsError` there is that column not covering the
+# range: the refusal names the column, as the response's own operand check
+# does, not the generated name of the column that read it.
+function _selected_column_bounds(exprs, nm::Symbol, e)
+    e isa BoundsError && _generated_value_name(nm) || return nothing
+    ex = get(exprs, nm, nothing)
+    ex !== nothing && _is_plate_column_expr(ex) || return nothing
+    column = _selected_column_read(ex)
+    column === nothing && return nothing
+    _fail(:bind, "indexed operand $column does not cover the authored response range")
+end
+
 # The value of a predictor-fed slot whose definition reads no coefficient
 # (`zz = z .- 0.1`, offsets only), over the rows its response observes, or
 # `nothing` for a predictor whose value depends on the query or on an input
@@ -9541,6 +9555,7 @@ function _materialize_module_data!(plan::StructuralPlan,
                     columns; frozen)
         catch e
             e isa ContractValidationError && rethrow()
+            _selected_column_bounds(exprs, nm, e)
             throw(ContractValidationError(
                 "[bind] data definition $nm failed to evaluate: " *
                 sprint(showerror, e)))

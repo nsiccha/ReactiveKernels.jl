@@ -16,6 +16,16 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.1.358
+
+A cell argument read from a data column that is shorter than the cell's
+range, `n2` with three entries in `k2[i] ~ Binomial(n2[i], theta)` over
+`eachindex(k2)` with five, is refused at binding as "indexed operand n2 does
+not cover the authored response range" again. Since the cell checks such an
+argument as one number in a private column of its own (0.1.289), the
+refusal was `data definition ##_rkppl_selected#… failed to evaluate:
+BoundsError…`, which named neither the column nor the range.
+
 ## 0.1.357
 
 A `@plate` cell's bound that is a model value, the same number in every cell
