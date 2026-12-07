@@ -122,6 +122,42 @@ when. ReactiveKernelsPPL's `test_cpp_source.jl` compiles this model's entry,
 and a law chosen by a condition, and checks both against native Enzyme
 gradients.
 
+## R and WebAssembly bindings
+
+`cpp_entry(built, plan; want, name, gradient)` translates the same entry and
+returns it as a `CppEntry` (ReactiveKernelsPPL 0.1.364 and later). Its
+`source` is the text `cpp_source` returns for those arguments, and the
+[R and WebAssembly bindings](cpp-bindings.md) are written from it, as for a
+kernel's entry. Translate each entry of a program once and bind them together:
+
+```@example cppppl
+model_entries = [cpp_entry(built, bound; want = :data, name = :prepare),
+                 cpp_entry(built, bound; name = :log_density, gradient = :unconstrained),
+                 cpp_entry(built, bound; want = :traj, name = :trajectory)]
+r_bindings = cpp_r_bindings(model_entries)
+print(cpp_r_registration(model_entries; package = "mypackage", rcpp = true))
+```
+
+An R function calls the data entry once per data set and passes what it
+returns to the other entries under its name:
+
+```text
+data <- list(K = 2L, cases = c(3, 5, 4), hi = 2, lo = 0.1,
+             x = c(0.1, 0.4, 0.9), y = c(1.2, 1.9, 2.4))
+inputs <- c(list(unconstrained = u), data, list(lnrm = .rk_prepare(data)))
+lp <- .rk_log_density(inputs)
+g <- .rk_log_density_gradient(inputs)$gradient$unconstrained
+```
+
+A data entry that computes several values returns a named list, which `c`
+joins to the inputs in the same way. `cpp_r_bindings(built, plan; kwargs...)`
+and `cpp_wasm_bindings(built, plan; kwargs...)` bind one entry from these
+arguments. A package with a gradient entry compiles the C that
+`benchmark/cpp_export/export.py` writes and vendors it with `vendor.py`, as
+the bindings guide describes. ReactiveKernelsPPL's `test_cpp_source.jl`
+builds an R package from this model's value entries and checks them against
+native evaluation.
+
 ## What is not translated yet
 
 Each of these refuses with a `ContractValidationError` or a `CppEmissionError`

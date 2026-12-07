@@ -297,6 +297,141 @@ end
     end
 end
 
+# The entry of a built program as a `CppEntry`, from which ReactiveKernels
+# writes the R and WebAssembly bindings (snag `rkppl-cpp-entry-0fcd19c2`): the
+# cut `cpp_source` translates, translated once.
+@testset "cpp_entry of a built @rkppl program: entries and bindings" begin
+    bound = cpp_toy()
+    built = build_kernel(bound)
+    lp = cpp_entry(built, bound; name = :toy_lp, gradient = :unconstrained)
+    traj = cpp_entry(built, bound; want = :traj, name = :toy_traj)
+    data = cpp_entry(built, bound; want = :data, name = :toy_data)
+    @test lp isa CppEntry && traj isa CppEntry && data isa CppEntry
+    # Its source is `cpp_source`'s, for every kind of entry.
+    @test lp.source == cpp_source(built, bound; name = :toy_lp, gradient = :unconstrained)
+    @test traj.source == cpp_source(built, bound; want = :traj, name = :toy_traj)
+    @test data.source == cpp_source(built, bound; want = :data, name = :toy_data)
+    @test cpp_header(lp) == cpp_header(built, bound; name = :toy_lp, gradient = :unconstrained)
+    # The inputs are the model's own names, as the header's, and the gradient
+    # is with respect to `unconstrained`.
+    @test [i.port for i in lp.inputs] == [:unconstrained, :K, :cases, :hi, :lo, :x, :y, :lnrm]
+    @test first.(lp.gradient) == [:unconstrained]
+    @test lp.want === :sampler && traj.want === :traj
+    # A binding is the plan `bind_data` lowers it to.
+    binding = CPP_BOUNDS(; lo = [0.0, 0.1], hi = [Inf, 2.0], y = [0.3, 0.5])
+    @test cpp_entry(build_kernel(binding), binding; name = :bounds_lp).source ==
+        cpp_entry(build_kernel(binding), bind_data(binding); name = :bounds_lp).source ==
+        cpp_source(build_kernel(binding), binding; name = :bounds_lp)
+    # Several outputs are a record entry, its fields named by the selection.
+    both = cpp_entry(built, bound; want = (log_density = :sampler, traj = :traj), name = :toy_both)
+    @test both.record.want == [:log_density, :traj]
+    # `cpp_source`'s refusals.
+    @test_throws r"the data entry \(`want = :data`\) .* has no gradient entry" cpp_entry(built,
+        bound; want = :data, gradient = :unconstrained)
+    @test_throws r"`gradient` names `x`, a data input" cpp_entry(built, bound; gradient = :x)
+    scalar = CPP_SCALAR(; m0 = 0.5) | (; y = [0.3, -0.1, 0.8])
+    @test_throws ContractValidationError cpp_entry(build_kernel(scalar), scalar; want = :data)
+
+    # The bindings of one entry from `cpp_entry`'s arguments, and of several.
+    @test cpp_r_bindings(built, bound; name = :toy_lp, gradient = :unconstrained) == cpp_r_bindings(lp)
+    @test cpp_wasm_bindings(built, bound; want = :traj, name = :toy_traj) == cpp_wasm_bindings(traj)
+    rsource = cpp_r_bindings([data, lp, traj])
+    @test occursin("SEXP rk_r_toy_lp_gradient(SEXP inputs)", rsource)
+    @test occursin("{\"rk_r_toy_lp_gradient\", (DL_FUNC) &rk_r_toy_lp_gradient, 1},",
+        cpp_r_registration([data, lp, traj]; package = "rktoy"))
+    @test occursin("[\"toy_lp\"]: { inputs: [[\"unconstrained\", \"f64\", true], [\"K\", \"i64\", false], ",
+        cpp_wasm_bindings(lp).js)
+    # The data entry of positions returns them in a record, whose fields are
+    # the inputs of that name of the other entries.
+    gathers = CPP_GATHERS(; K = 4, rows = [3, 1, 3], on = 1, n = 2) | (; y = [0.3, 0.5])
+    gbuilt = build_kernel(gathers)
+    gdata = cpp_entry(gbuilt, gathers; want = :data, name = :gathers_data)
+    glp = cpp_entry(gbuilt, gathers; name = :gathers_lp)
+    @test gdata.record.want == [:_rkppl_index_1, :_rkppl_index_2]
+    @test [i.port for i in glp.inputs][end-1:end] == gdata.record.want
+    @test occursin("SEXP rk_r_gathers_data(SEXP inputs)", cpp_r_bindings(gdata))
+
+    R = Sys.which("R")
+    if R === nothing
+        @test_skip "R bindings need R"
+    else
+        # An R package of the program's value entries: the data entry, then
+        # the density and the trajectory with what it returned, for two data
+        # sets of different sizes; and the record of positions passed back.
+        entries = [data, cpp_entry(built, bound; name = :toy_lp), traj, gdata, glp]
+        rlit(v::AbstractVector) = "c(" * join(repr.(v), ", ") * ")"
+        rlit(v::Integer) = string(v, "L")
+        rlit(v::Real) = repr(Float64(v))
+        rlist(nt) = "list(" * join(("$k = $(rlit(v))" for (k, v) in pairs(nt)), ", ") * ")"
+        sets = [(; n = 5, K = 3), (; n = 7, K = 4)]
+        script = IOBuffer()
+        print(script, raw"""
+            args <- commandArgs(trailingOnly = TRUE)
+            ns <- asNamespace(args[1])
+            call <- function(f, inputs) .Call(get(f, envir = ns), inputs)
+            out <- function(key, x) cat(key, "|", paste(sprintf("%a", as.numeric(x)), collapse = ","), "\n", sep = "")
+            fails <- function(key, expr) cat(key, "|", tryCatch({ force(expr); "NO ERROR" },
+              error = function(e) conditionMessage(e)), "\n", sep = "")
+            """)
+        points = Dict{Int,Vector{Float64}}()
+        for (i, (; n, K)) in enumerate(sets)
+            c = cpp_toy(; n, K).columns
+            u = points[i] = collect(range(-0.3, 0.4; length = 3 + K))
+            d = (; K, cases = Vector{Float64}(c[:cases]), hi = 2.0, lo = 0.1,
+                x = Vector{Float64}(c[:x]), y = Vector{Float64}(c[:y]))
+            println(script, "d <- ", rlist(d))
+            println(script, "lnrm <- call(\"rk_r_toy_data\", d)")
+            println(script, "out(\"lnrm_$i\", lnrm)")
+            println(script, "inputs <- c(list(unconstrained = $(rlit(u))), d, list(lnrm = lnrm))")
+            println(script, "out(\"lp_$i\", call(\"rk_r_toy_lp\", inputs))")
+            println(script, "out(\"traj_$i\", call(\"rk_r_toy_traj\", inputs))")
+            println(script, "inputs\$unconstrained <- inputs\$unconstrained[-1]")
+            println(script, "fails(\"lp_length_$i\", call(\"rk_r_toy_lp\", inputs))")
+        end
+        g = (; K = 4, n = 2, on = 1, rows = [3, 1, 3], y = [0.3, 0.5])
+        ug = [-0.4, 0.1, 0.25, 0.5]
+        println(script, "g <- ", rlist(g))
+        println(script, "positions <- call(\"rk_r_gathers_data\", g)")
+        println(script, "cat(\"positions|\", paste(names(positions), collapse = \",\"), \"\\n\", sep = \"\")")
+        println(script, "out(\"index_1\", positions[[1]])")
+        println(script, "out(\"index_2\", positions[[2]])")
+        println(script, "out(\"gathers_lp\", call(\"rk_r_gathers_lp\", c(list(unconstrained = $(rlit(ug))), g, positions)))")
+        hexes(s) = [parse(Float64, h) for h in split(s, ",")]
+        mktempdir() do dir
+            package, library = joinpath(dir, "rkpplbind"), joinpath(dir, "library")
+            mkpath(joinpath(package, "src")); mkpath(library)
+            write(joinpath(package, "DESCRIPTION"), "Package: rkpplbind\nVersion: 0.0.1\nTitle: Test\n" *
+                "Description: Test.\nLicense: MIT\nAuthor: RK\nMaintainer: RK <rk@example.invalid>\n")
+            write(joinpath(package, "NAMESPACE"), "useDynLib(rkpplbind, .registration = TRUE)\n")
+            write(joinpath(package, "src", "Makevars"), "CXX_STD = CXX17\nPKG_CXXFLAGS = -fno-exceptions\n")
+            write(joinpath(package, "src", "entries.cpp"), join(getfield.(entries, :source), "\n"))
+            write(joinpath(package, "src", "bindings.c"), cpp_r_bindings(entries))
+            write(joinpath(package, "src", "registration.c"), cpp_r_registration(entries; package = "rkpplbind"))
+            install_log = joinpath(dir, "install.log")
+            success(pipeline(Cmd(`$R CMD INSTALL --library=$library $package`; dir); stdout = install_log,
+                stderr = install_log)) || error("R CMD INSTALL failed:\n" * read(install_log, String))
+            file = joinpath(dir, "check.R")
+            write(file, String(take!(script)))
+            libraries = split(read(`Rscript --vanilla -e "cat(.libPaths(), sep='\n')"`, String), '\n'; keepempty = false)
+            text = withenv("R_LIBS_USER" => join([library; libraries], ':')) do
+                read(`Rscript --vanilla $file rkpplbind`, String)
+            end
+            t = Dict(first(p) => last(p) for p in (split(l, "|"; limit = 2) for l in split(chomp(text), "\n")))
+            for (i, (; n, K)) in enumerate(sets)
+                b = cpp_toy(; n, K)
+                bb, u, c = build_kernel(b), points[i], b.columns
+                @test only(hexes(t["lnrm_$i"])) == log(sum(c[:cases]) / length(c[:cases]))
+                @test only(hexes(t["lp_$i"])) ≈ prepare_query(bb, b, :sampler)(u) rtol = 1e-13
+                @test hexes(t["traj_$i"]) ≈ prepare_query(bb, b, (:traj,))(u) rtol = 1e-13
+                @test t["lp_length_$i"] == "RK entry 'toy_lp' failed with status 2 (length)"
+            end
+            @test t["positions"] == "_rkppl_index_1,_rkppl_index_2"
+            @test hexes(t["index_1"]) == 1:4 && hexes(t["index_2"]) == 1:2
+            @test only(hexes(t["gathers_lp"])) ≈ prepare_query(gbuilt, gathers, :sampler)(ug) rtol = 1e-13
+        end
+    end
+end
+
 # A law chosen by a condition: the ternary of `test_law_branches.jl`. The
 # data entry computes the condition, so the gradient entry differentiates the
 # selected branch with the condition constant.

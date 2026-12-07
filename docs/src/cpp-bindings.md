@@ -38,6 +38,8 @@ print(cpp_header(entry))
 
 `cpp_r_bindings` and `cpp_wasm_bindings` also accept a kernel with
 `cpp_source`'s arguments in place of the entries, as `cpp_header` does.
+For a model built with `@rkppl`, `cpp_entry(built, plan; want, name, gradient)`
+returns an entry ([C++ of a probabilistic program](cpp-rkppl.md)).
 
 Entries that use [aggregate records](cpp-aggregate.md) (tuple, named tuple
 or matrix inputs or results, or several WANTs) are bound as well, from

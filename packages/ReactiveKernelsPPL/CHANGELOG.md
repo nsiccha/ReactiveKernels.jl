@@ -16,6 +16,18 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.1.364
+
+`cpp_entry(built, plan; want, name, gradient)` returns the portable C++ entry
+of a built `@rkppl` program as a `ReactiveKernels.CppEntry`, translated once:
+its `source` is what `cpp_source(built, plan; want, name, gradient)` returns,
+and ReactiveKernels' `cpp_header`, `cpp_r_bindings`, `cpp_r_registration` and
+`cpp_wasm_bindings` write its header and its R `.Call` and WebAssembly
+bindings from it, as for a kernel's entry. `plan` may also be the binding, as
+for `cpp_source`. `cpp_r_bindings(built, plan; kwargs...)` and
+`cpp_wasm_bindings(built, plan; kwargs...)` bind one entry directly.
+`cpp_source(built, plan)` is unchanged.
+
 ## 0.1.363
 
 The rows of an array gathered per observation times a vector,
