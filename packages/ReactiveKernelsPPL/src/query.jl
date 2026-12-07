@@ -769,6 +769,11 @@ function _retained_wants(retain::Tuple)
     end
 end
 
+# `invokelatest` infers `Any`, so assert the public density contract after it.
+# Each path returns on its own: joined first, the direct value would be boxed
+# into the barrier's `Any`.
+# A numerical failure (`ReactiveKernels.NumericalFailure`) is a point outside
+# the support: `-Inf`. Anything else is not, so it propagates.
 """
     (q::SamplerQuery)(u) -> Float64
 
@@ -776,11 +781,6 @@ Posterior value at unconstrained `u`. Zero-copy for `Vector{Float64}` (the
 HMC-loop case); any other real vector is converted. `u` must have
 `q.layout.total` entries.
 """
-# `invokelatest` infers `Any`, so assert the public density contract after it.
-# Each path returns on its own: joined first, the direct value would be boxed
-# into the barrier's `Any`.
-# A numerical failure (`ReactiveKernels.NumericalFailure`) is a point outside
-# the support: `-Inf`. Anything else is not, so it propagates.
 function (q::SamplerQuery)(u::Vector{Float64})
     try
         _sampler_direct(q) && return _sampler_density(q, u)::Float64
@@ -793,6 +793,9 @@ end
 (q::SamplerQuery)(u::AbstractVector{<:Real}) = q(Vector{Float64}(u))
 _sampler_density(q::SamplerQuery, u) = q.kernel(u, _discrete_args(q.discrete)...)
 
+# The value is a `Float64` on both paths, as the query's `value` field makes it
+# on the barrier path, so the result type does not follow a gradient whose value
+# type inference cannot see.
 """
     sampler_value_and_gradient!(q::SamplerQuery, g::AbstractVector, u)
 
@@ -803,9 +806,6 @@ unless it already is one. Where a numerical method cannot evaluate the model
 (`ReactiveKernels.NumericalFailure`) the value is `-Inf` and `g` is filled
 with `NaN`; every other exception propagates.
 """
-# The value is a `Float64` on both paths, as the query's `value` field makes it
-# on the barrier path, so the result type does not follow a gradient whose value
-# type inference cannot see.
 function sampler_value_and_gradient!(q::SamplerQuery, g::AbstractVector, u::Vector{Float64})
     value = try
         _sampler_direct(q) ? _sampler_gradient!(q, g, u) :
