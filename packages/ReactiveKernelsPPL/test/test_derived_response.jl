@@ -626,14 +626,29 @@ _drw_model(def, law) = Expr(:block, :(m ~ Normal(0, 5)), def, :(ys ~ $law))
             _drw_prior(m) + _drw_whole(log.(_DRW_RAW), m) rtol = 1e-12
     end
     @test _DRWhole.calls[] == 1
-    # A parameter-dependent definition is observed as the graph computes it,
-    # as under `.~` with a caller-owned law.
-    live = _drw_queries(_drw_model(:(ys = log.(raw) .* m), :(LogDensity(whole, 0.3))),
-        (; raw = copy(_DRW_RAW)); conditioned = ())
-    @test :ys ∉ keys(live.bound.columns)
-    for m in (0.7, -1.3)
-        @test live.likelihood(unconstrain(live.built.layout, (; m))) ≈
-            _drw_whole(log.(_DRW_RAW) .* m, 0.3) rtol = 1e-12
+    # A parameter-dependent definition takes the law's density of its value
+    # as the graph computes it, in `prior` as under a built-in family (user
+    # decision `1bbkgdx`); conditioned by name, in `likelihood`.
+    for conditioned in ((), (:ys,))
+        live = _drw_queries(_drw_model(:(ys = log.(raw) .* m), :(LogDensity(whole, 0.3))),
+            (; raw = copy(_DRW_RAW)); conditioned)
+        @test :ys ∉ keys(live.bound.columns)
+        @test [f.name for f in live.bound.factors] == [:ys]
+        @test isempty(live.bound.external_observations)
+        for m in (0.7, -1.3)
+            u = unconstrain(live.built.layout, (; m))
+            density = _drw_whole(log.(_DRW_RAW) .* m, 0.3)
+            if isempty(conditioned)
+                @test live.prior(u) ≈ _drw_prior(m) + density rtol = 1e-12
+                @test live.likelihood(u) == 0
+                @test isempty(keys(live.pointwise(u)))
+            else
+                @test live.prior(u) ≈ _drw_prior(m) rtol = 1e-12
+                @test live.likelihood(u) ≈ density rtol = 1e-12
+                @test live.pointwise(u).ys ≈ density rtol = 1e-14
+            end
+            @test live.sampler(u) ≈ _drw_prior(m) + density rtol = 1e-12
+        end
     end
     # refused: caller data shadows a value the model derives (single assignment, P3).
     shadow = try

@@ -12,7 +12,9 @@ using ..RuntimeObservationRangeTests
     for n in (0, 1, 4)
         y = [0.4, -0.1, 0.8, 0.2][1:n]
         model = WrenLikelihoodTermTests.likelihood_terms(y, -0.7, 0.2)
-        bound = bind_data(from_wren(model))
+        # Its additive terms read `x`, so they are density factors the
+        # translation conditions: the result is already a bound plan.
+        bound = from_wren(model)
         built = build_kernel(bound)
         u = [0.3]
         sampler = prepare_sampler(built, bound, u; backend)
