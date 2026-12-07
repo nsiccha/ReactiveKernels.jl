@@ -19,6 +19,14 @@ import Enzyme
     return n == 0 ? 0.0 : columns.a[n] + columns.b[n]
 end
 
+# The columns in one arm of a lazy branch, as the hidden Markov probability laws
+# select their forward pass by the number of states. The branch region splices
+# the child's scan into the program (`_BranchRegion`), so its columns take a
+# lane slot of the enclosing program, whichever arm the call takes.
+@kernel columns_or_sum(x, k) = begin
+    return k > 2 ? two_columns(x) : sum(x)
+end
+
 # A column with leading entries, from an input, beside a plain one.
 @kernel leading_columns(x, seed) = begin
     n = length(x)
@@ -67,11 +75,17 @@ gradient!(prep, g, args...) = ad_value_and_gradient!(prep, g, args...)
 
 const BACKEND = AutoEnzyme(; mode = Enzyme.Reverse)
 
+# Prepared with `type_stability = :error`, as the four-PPL harness prepares
+# every model: the columns' lane slot is read concretely. Typed only for an
+# `Array` value, the slot was a `Ref{Any}` and its read inferred `Any`, so the
+# strict preparation of every hidden Markov probability law was refused.
+const STRICT = (; type_stability = :error)
+
 @testset "named history columns keep their buffers" begin
     for n in (1, 5, 40)
         x = collect(range(-0.6; step = 0.13, length = n))
         saved = copy(x)
-        run = prepare_nonallocating(two_columns, x)
+        run = prepare_nonallocating(two_columns, x; STRICT...)
         @test run(x) ≈ reference(x)
         @test bytes(run, x) == 0
         other = reverse(x)
@@ -91,11 +105,28 @@ const BACKEND = AutoEnzyme(; mode = Enzyme.Reverse)
     end
 end
 
+@testset "columns in a branch arm prepare type stable and keep their buffers" begin
+    x = collect(range(-0.6; step = 0.13, length = 40))
+    other = reverse(x)
+    for k in (2, 3)
+        value_of(point) = k > 2 ? reference(point) : sum(point)
+        run = prepare_nonallocating(columns_or_sum, x, k; STRICT...)
+        @test run(x, k) ≈ value_of(x)
+        @test run(other, k) ≈ value_of(other)
+        @test bytes(run, x, k) == 0
+        prep = prepare_ad(run, BACKEND, x, k; active = :x)
+        g = zero(x)
+        value, _ = ad_value_and_gradient!(prep, g, x, k)
+        @test value ≈ value_of(x)
+        @test isapprox(g, dreference(value_of, x); rtol = 1e-6, atol = 1e-8)
+    end
+end
+
 @testset "a column with leading entries keeps its buffer" begin
     seed = [1.0]
     for n in (1, 40)
         x = collect(range(-0.6; step = 0.13, length = n))
-        run = prepare_nonallocating(leading_columns, x, seed)
+        run = prepare_nonallocating(leading_columns, x, seed; STRICT...)
         @test run(x, seed) ≈ reference(x)
         @test bytes(run, x, seed) == 0
         @test run(x, [2.0]) ≈ reference([x[1] + 0.5; x[2:end]])

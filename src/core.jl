@@ -1341,9 +1341,12 @@ end
 end
 # Record a freshly allocated buffer in a slot; other recycled values (WANT
 # scratch, destination columns, `nothing`) are owned by the position driver.
+# A typed slot (`_nonalloc_lane_slot`) holds a dense array or a history's
+# named columns, and keeps only a value of its type.
 @inline _lane_keep!(recycled, value) = value
 @inline _lane_keep!(slot::Base.RefValue{Any}, value) = (slot[] = value; value)
-@inline _lane_keep!(slot::Base.RefValue{Union{Nothing,A}}, value) where {A<:Array} =
+@inline _lane_keep!(slot::Base.RefValue{Union{Nothing,A}},
+                    value) where {A<:Union{Array,NamedTuple}} =
     (value isa A && (slot[] = value); value)
 
 # The intermediates of a plate cell in a position residual keep lane slots
@@ -1377,7 +1380,8 @@ end
     buffer === nothing || !_lane_may_reference(result, buffer) || (slot[] = nothing)
     nothing
 end
-@inline function _lane_release_slot!(result, slot::Base.RefValue{Union{Nothing,A}}) where {A<:Array}
+@inline function _lane_release_slot!(result,
+        slot::Base.RefValue{Union{Nothing,A}}) where {A<:Union{Array,NamedTuple}}
     buffer = slot[]
     buffer === nothing || !_lane_may_reference(result, buffer) || (slot[] = nothing)
     nothing
@@ -1815,6 +1819,16 @@ end
 end
 @inline _lane_reuse_columns(recycled, xs, columns) = nothing
 @inline function _lane_reuse_columns(slot::Base.RefValue{Any}, xs, columns::NamedTuple)
+    B = _scan_history_columns_type(typeof(columns))
+    buffers = slot[]
+    buffers isa B && _scan_history_columns_fit(buffers, xs, columns) ? buffers::B : nothing
+end
+# A non-allocating program's slot typed by the columns' type
+# (`_nonalloc_lane_slot`): the same reuse, read concretely. Read from a
+# `Ref{Any}`, the columns inferred as `Any`, and a preparation with
+# `type_stability = :error` refused the program.
+@inline function _lane_reuse_columns(slot::Base.RefValue{Union{Nothing,A}}, xs,
+                                     columns::NamedTuple) where {A<:NamedTuple}
     B = _scan_history_columns_type(typeof(columns))
     buffers = slot[]
     buffers isa B && _scan_history_columns_fit(buffers, xs, columns) ? buffers::B : nothing

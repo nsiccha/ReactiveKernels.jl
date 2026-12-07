@@ -1953,6 +1953,15 @@ end
 # its first allocation otherwise. Its operation-table entry is never called.
 struct _NonallocLane end
 
+# A lane's slot, typed by its value's inferred type so that the program reads it
+# concretely: a dense array (`_lane_reuse`), or the named tuple of a history's
+# column arrays (`_scan_history_columns`). A value of any other or of an
+# uninferred type keeps a `Ref{Any}`, whose read infers `Any`.
+_nonalloc_lane_slot(@nospecialize(A)) = _nonalloc_typed_lane(A) ?
+    Base.RefValue{Union{Nothing,A}}(nothing) : Ref{Any}(nothing)
+_nonalloc_typed_lane(@nospecialize(A)) = A isa DataType && isconcretetype(A) &&
+    (A <: Array || A <: NamedTuple && all(T -> T <: Array, fieldtypes(A)))
+
 function _nonalloc_lanes(p::Plan, types::AbstractDict)
     g = p.graph
     have_ids = Set(canon_id(g, v.id) for v in p.have)
@@ -3002,12 +3011,7 @@ function _nonallocating_program(p::Plan; have_types = nothing,
     lane_slots = Dict{ValueId,Int}()
     for (cid, lane) in recycle
         lane in mentioned || continue
-        # Typed by the value's inferred array type, so the program reads it
-        # concretely (`_lane_reuse`); an uninferred value keeps a `Ref{Any}`.
-        A = get(values, cid, Any)
-        slot = A isa Type && A <: Array && isconcretetype(A) ?
-            Base.RefValue{Union{Nothing,A}}(nothing) : Ref{Any}(nothing)
-        j = _step!(prog, _NonallocLane(), slot)
+        j = _step!(prog, _NonallocLane(), _nonalloc_lane_slot(get(values, cid, Any)))
         lane_slots[cid] = j
         push!(lanes, Expr(:(=), lane, Expr(:ref, _CACHES_ARG, j)))
     end
@@ -3021,9 +3025,7 @@ function _nonallocating_program(p::Plan; have_types = nothing,
         lane in mentioned || continue
         R = _nonalloc_static_type(root, types, definitions, constants, prog.ops)
         A = R === nothing ? Any : Base.promote_op(_indexed_table, R)
-        slot = A isa Type && A <: Array && isconcretetype(A) ?
-            Base.RefValue{Union{Nothing,A}}(nothing) : Ref{Any}(nothing)
-        j = _step!(prog, _NonallocLane(), slot)
+        j = _step!(prog, _NonallocLane(), _nonalloc_lane_slot(A))
         push!(lanes, Expr(:(=), lane, Expr(:ref, _CACHES_ARG, j)))
     end
     # A plate lane's slot is typed by its value's array type, so the program
