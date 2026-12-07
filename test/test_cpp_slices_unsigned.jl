@@ -1,7 +1,7 @@
 module CppSlicesUnsignedTests
 
-# Slices, comprehensions, static type queries, `zero` of arrays, the size of
-# a vector, and 64- and 32-bit unsigned integers in `cpp_source`
+# Slices, comprehensions, vector literals, static type queries, `zero` of
+# arrays, the size of a vector, and 64- and 32-bit unsigned integers in `cpp_source`
 # (src/cpp_arrays.jl, src/cpp_loops.jl, src/cpp_calls.jl). Each emitted kernel
 # is compiled and compared with the native `prepare` of the same kernel, in
 # both runtimes where the exception runtime's ABI supports the types, errors
@@ -59,6 +59,18 @@ end
 @kernel comp_slices(v::Vector{Float64}, n::Int64) = begin result = sum([sum(v[1:k]) for k in 1:n]) end
 @kernel comp_filtered(v::Vector{Float64}) = begin result = [x for x in v if x > 0] end
 @kernel comp_nested(v::Vector{Float64}) = begin result = [x * y for x in v for y in v] end
+
+# Vector literals. The typed `T[x, y, …]` is `getindex(T, x, y, …)`: Julia
+# converts each element to `T`, so an integer or Boolean element becomes a
+# `Float64`, and a `Float64` that is not an integer is an InexactError in an
+# `Int64[…]`. `T[]` is an empty `Vector{T}`. The untyped `[x, n]` converts its
+# elements to their promoted type.
+@kernel lit_typed(x::Float64, n::Int64) = begin result = Float64[x, n, true] end
+@kernel lit_typed_integer(x::Float64, n::Int64) = begin result = Int64[x, n] end
+@kernel lit_typed_empty(x::Float64) = begin result = sum(Float64[]) + x end
+@kernel lit_mixed(x::Float64, n::Int64) = begin result = [x, n] end
+@kernel lit_typed_vcat(x::Float64) = begin result = Float64[x; x] end
+@kernel lit_typed_hcat(x::Float64) = begin result = Float64[x x] end
 
 # Static type queries, `zero` of an array and the size of a vector.
 @kernel type_of(a::Int64, n::Int64) = begin result = zeros(typeof(a), n) end
@@ -150,6 +162,10 @@ const FLAT = (
     (comp_product_sum, :comp_product_sum, (Vector{Float64}, Vector{Float64}), Float64),
     (comp_in_loop, :comp_in_loop, (Vector{Float64}, Int64), Float64),
     (comp_slices, :comp_slices, (Vector{Float64}, Int64), Float64),
+    (lit_typed, :lit_typed, (Float64, Int64), Vector{Float64}),
+    (lit_typed_integer, :lit_typed_integer, (Float64, Int64), Vector{Int64}),
+    (lit_typed_empty, :lit_typed_empty, (Float64,), Float64),
+    (lit_mixed, :lit_mixed, (Float64, Int64), Vector{Float64}),
     (type_of, :type_of, (Int64, Int64), Vector{Int64}),
     (size_dimension, :size_dimension, (Vector{Float64}, Int64), Int64),
     (size_tuple, :size_tuple, (Vector{Float64},), Int64),
@@ -350,6 +366,18 @@ function check_flat(handle, runtime)
         end
     end
 
+    @testset "vector literals ($runtime)" begin
+        for x in (-1.5, -0.0, 0.0, 2.0, 2.0^63, Inf), n in (typemin(Int64), -2, 0, 7)
+            for (spec, name) in ((lit_typed, :lit_typed), (lit_typed_integer, :lit_typed_integer),
+                                 (lit_mixed, :lit_mixed))
+                check(fn(name), runtime, spec, name, x, n)
+            end
+            # A NaN element: an InexactError in `Int64[…]`.
+            check(fn(:lit_typed_integer), runtime, lit_typed_integer, :lit_typed_integer, NaN, n)
+        end
+        foreach(x -> check(fn(:lit_typed_empty), runtime, lit_typed_empty, :lit_typed_empty, x), (-1.5, 0.0, 2.0))
+    end
+
     @testset "sizes of vectors ($runtime)" begin
         for v in vectors()
             # A dimension below 1 is an error; later ones have size 1.
@@ -508,10 +536,11 @@ const AGGREGATE = ((gap_column, :gap_column), (mat_column, :mat_column), (mat_ro
 @testset "C++ slices, comprehensions and unsigned integers" begin
     # Forms whose result is not translated yet: the emitter names them
     # instead of producing source that computes something else. A filter
-    # gives a data-dependent length, nested `for` clauses a flattened one, and
+    # gives a data-dependent length, nested `for` clauses a flattened one,
     # Julia's `div` and `min` of a signed and an unsigned integer follow their
-    # own rules (a negative operand of `min` is an InexactError).
-    for spec in (comp_filtered, comp_nested, u_mixed_div, u_mixed_min)
+    # own rules (a negative operand of `min` is an InexactError), and the
+    # typed concatenations `T[a; b]` and `T[a b]` are not vector literals.
+    for spec in (comp_filtered, comp_nested, u_mixed_div, u_mixed_min, lit_typed_vcat, lit_typed_hcat)
         @test_throws CppEmissionError cpp_source(spec; want = :result, runtime = :portable)
     end
     # Unsigned integers are scalars of both ABIs.

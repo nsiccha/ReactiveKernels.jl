@@ -47,6 +47,14 @@ matrix or a unit range. A filtered comprehension, whose length depends on the
 data, nested `for` clauses and more than two iterators raise
 `CppEmissionError`.
 
+A vector literal `[x, y]` gives a fresh vector of its elements, converted to
+their promoted type as Julia converts them. The typed literal `T[x, y]`
+(0.1.570 and later) converts each element to `T`: `Float64[x, n, true]` holds
+three `Float64`s, and an element that `T` cannot hold exactly, such as `2.5`
+in `Int64[…]`, is an `InexactError`, as for a checked conversion. `T[]` is an
+empty `Vector{T}`, while the untyped `[]` has no element type and raises
+`CppEmissionError`, as do the typed concatenations `T[a; b]` and `T[a b]`.
+
 `eltype(x)` and `typeof(x)` read only the static type of `x`, for example in
 `zeros(eltype(v), length(v))`. `zero(a)` of a numerical vector or matrix is a
 fresh array of zeros of its shape. `size(v)` of a vector is `(length(v),)`,

@@ -1177,7 +1177,10 @@ function _cpp_expr(ctx, ex)
         right = _cpp_boolean(ctx, _cpp_lambda(ctx, ex.args[2]))
         return _CppValue("(" * left * " " * string(ex.head) * " " * right * ")", Bool)
     elseif ex.head === :ref
-        array = _cpp_value(ctx, _cpp_expr(ctx, ex.args[1]))
+        head = _cpp_expr(ctx, ex.args[1])
+        # `T[x, y, …]` is Julia's typed vector literal, `getindex(T, x, y, …)`.
+        head isa Type && return _cpp_vector_literal(ctx, ex.args[2:end], head)
+        array = _cpp_value(ctx, head)
         _cpp_is_bottom(array) && return _cpp_bottom!(ctx, array)
         array.T <: AbstractMatrix && return _cpp_matrix_ref(ctx, array, ex.args[2:end])
         length(ex.args) == 2 || _cpp_error(ctx, "only vector indexing is translated yet")
@@ -1225,21 +1228,7 @@ function _cpp_expr(ctx, ex)
         tuple = _cpp_tuple(values)
         return named ? _CppValue(tuple.code, NamedTuple{Tuple(names),tuple.T}, tuple.owned) : tuple
     elseif ex.head === :vect
-        values = Any[]
-        for x in ex.args
-            value = _cpp_value(ctx, _cpp_expr(ctx, x))
-            _cpp_is_bottom(value) && return _cpp_bottom!(ctx, value)
-            name = _cpp_name!(ctx, :literal_element)
-            _cpp_line!(ctx, "auto $name = $(value.code);")
-            push!(values, _CppValue(name, value.T, value.owned))
-        end
-        isempty(values) && _cpp_error(ctx, "an untyped empty vector has no C++ element type")
-        T = promote_type((x.T for x in values)...)
-        _cpp_array_element(ctx, T)
-        code = _cpp_is_portable(ctx) ? "rk_cpp::array_values<$(_cpp_type(T))>(rk_context, {" * join((x.code for x in values), ", ") * "})" :
-            "std::vector<" * _cpp_type(T) * ">{" * join((x.code for x in values), ", ") * "}"
-        return _CppValue(code,
-                         Vector{T}, true)
+        return _cpp_vector_literal(ctx, ex.args, nothing)
     elseif ex.head === :(::)
         value = _cpp_value(ctx, _cpp_expr(ctx, ex.args[1]))
         T = _cpp_expr(ctx, ex.args[2])
@@ -1280,6 +1269,38 @@ function _cpp_expr(ctx, ex)
         name in (Symbol("@inbounds"), Symbol("@simd")) && return _cpp_expr(ctx, ex.args[end])
     end
     _cpp_error(ctx, "source construct `", ex.head, "` is not translated yet: ", ex)
+end
+
+# A vector literal: `[x, y, …]` (`T === nothing`) or the typed `T[x, y, …]`.
+# The elements run in order. Julia then converts each to the element type, the
+# promoted type of the elements or `T`, so a converted element is that type's
+# `T(x)` translation and the C++ element type is the recorded one. `T[]` is an
+# empty `Vector{T}`; an untyped `[]` has no element type.
+function _cpp_vector_literal(ctx, args, T)
+    values = Any[]
+    for x in args
+        value = _cpp_value(ctx, _cpp_expr(ctx, x))
+        _cpp_is_bottom(value) && return _cpp_bottom!(ctx, value)
+        name = _cpp_name!(ctx, :literal_element)
+        _cpp_line!(ctx, "auto $name = $(value.code);")
+        push!(values, _CppValue(name, value.T, value.owned))
+    end
+    if T === nothing
+        isempty(values) && _cpp_error(ctx, "an untyped empty vector has no C++ element type")
+        T = promote_type((x.T for x in values)...)
+    end
+    return _cpp_vector_of(ctx, values, T)
+end
+
+# A fresh `Vector{T}` of `values`, each converted to `T` by its `T(x)`
+# translation.
+function _cpp_vector_of(ctx, values, T)
+    values = Any[x.T === T ? x : _cpp_value(ctx, _cpp_call(ctx, T, Any[x])) for x in values]
+    _cpp_array_element(ctx, T)
+    elements = join((x.code for x in values), ", ")
+    code = _cpp_is_portable(ctx) ? "rk_cpp::array_values<$(_cpp_type(T))>(rk_context, {" * elements * "})" :
+        "std::vector<" * _cpp_type(T) * ">{" * elements * "}"
+    return _CppValue(code, Vector{T}, true)
 end
 
 function _cpp_boolean(ctx, value)
