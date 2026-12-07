@@ -16,6 +16,18 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.1.371
+
+`cpp_source` translates an ordered vector, `c ~ Ordered(d, n)`, which it
+refused before with a `CppEmissionError` naming `_ordered_constrain_kernel`.
+The C++ is Stan's ordered transform, step for step as native execution:
+`c[1] = u[1]`, `c[i] = c[i - 1] + exp(u[i])` in one loop whose length the
+entry reads when it runs, with the log Jacobian `sum(u[2:end])`. A length that
+is data, such as `n` or `length(levels(y)) - 1`, now keeps the transform, its
+Jacobian and its element prior at every length, 0 included, so the bindings of
+one program emit one source for every `n`; a binding with `n = 0` emitted
+another program before. Native values and gradients are unchanged.
+
 ## 0.1.370
 
 A `@plate` cell's local computed from data alone, and read only by the cell's

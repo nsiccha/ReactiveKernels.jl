@@ -735,3 +735,109 @@ end
         end
     end
 end
+
+# An ordered vector, `c ~ Ordered(d, n)`, is Stan's ordered transform, step for
+# step as native execution: `c[1] = u[1]`, `c[i] = c[i - 1] + exp(u[i])`, with
+# the log Jacobian `sum(u[2:end])`. Its length is data that the entry reads
+# when it runs, so one source serves every `n`, 0 and 1 included.
+const CPP_ORDERED = @rkppl begin
+    c ~ Ordered(Normal(0, 2), n)
+    y .~ Normal.(sum(c) + 0.5, 1.0)
+end
+const CPP_ORDERED_Y = [0.1, 0.2, -0.3]
+cpp_ordered(n) = CPP_ORDERED(; n) | (; y = CPP_ORDERED_Y)
+
+# The density in closed form: the element priors, the Jacobian and the
+# likelihood of the ordered vector `u` maps to.
+function cpp_ordered_density(u)
+    normal(x, m, s) = -log(sqrt(2pi)) - log(s) - ((x - m) / s)^2 / 2
+    c = isempty(u) ? Float64[] : cumsum([u[1]; exp.(u[2:end])])
+    sum(normal.(c, 0, 2); init = 0.0) + sum(u[2:end]; init = 0.0) +
+        sum(normal.(CPP_ORDERED_Y, sum(c; init = 0.0) + 0.5, 1); init = 0.0)
+end
+
+@testset "cpp_source of a built @rkppl program: ordered vectors" begin
+    ns = (0, 1, 2, 5)
+    sources = [cpp_source(build_kernel(cpp_ordered(n)), cpp_ordered(n); name = :ordered_lp,
+        gradient = :unconstrained) for n in ns]
+    @test allequal(sources)
+    @test allequal(cpp_source(build_kernel(cpp_ordered(n)), cpp_ordered(n); name = :ordered_lp)
+        for n in ns)
+    @test occursin("int ordered_lp(const double* rk_unconstrained_data, int64_t rk_unconstrained_size, " *
+        "int64_t rk_n, const double* rk_y_data, int64_t rk_y_size, double* rk_result_data);",
+        cpp_header(first(sources)))
+    # The origin, inside, and far out of the transform, at each length.
+    points(n) = (zeros(n), [-0.7 + 0.5 * (i - 1) for i in 1:n], [3.0 * (-1)^i for i in 1:n])
+    y = CPP_ORDERED_Y
+    compiler = Sys.which("c++")
+    if compiler === nothing
+        @test_skip "a C++17 compiler is needed to call the emitted entries"
+    else
+        source = cpp_source(build_kernel(cpp_ordered(0)), cpp_ordered(0); name = :ordered_lp)
+        mktempdir() do dir
+            file, library = joinpath(dir, "ordered.cpp"), joinpath(dir, "ordered." * Libdl.dlext)
+            write(file, source)
+            run(`$compiler -std=c++17 -O1 -fPIC -shared -fno-exceptions $file -o $library`)
+            handle = Libdl.dlopen(library)
+            try
+                ordered_lp, value = Libdl.dlsym(handle, :ordered_lp), Ref(NaN)
+                call(u, n) = ccall(ordered_lp, Cint, (Ptr{Cdouble}, Int64, Int64, Ptr{Cdouble},
+                    Int64, Ref{Cdouble}), u, length(u), n, y, length(y), value)
+                for n in ns
+                    b = cpp_ordered(n)
+                    native = prepare_query(build_kernel(b), b, :sampler)
+                    for u in points(n)
+                        @test call(u, n) == 0
+                        @test value[] ≈ native(u) rtol = 1e-13
+                        @test value[] ≈ cpp_ordered_density(u) rtol = 1e-13
+                    end
+                    # A point of another length: the length error.
+                    value[] = 7.0
+                    @test call(zeros(n + 1), n) == 2
+                    @test value[] == 7.0
+                end
+            finally
+                Libdl.dlclose(handle)
+            end
+        end
+    end
+
+    plugin = get(ENV, "RK_CPP_ENZYME_PLUGIN", "")
+    clang = Sys.which(get(ENV, "RK_CPP_ENZYME_CLANG", "clang++-21"))
+    opt = Sys.which(get(ENV, "RK_CPP_ENZYME_OPT", "opt-21"))
+    if isempty(plugin) || clang === nothing || opt === nothing
+        @test_skip "static Enzyme needs RK_CPP_ENZYME_PLUGIN and LLVM 21 tools"
+    else
+        mktempdir() do dir
+            file, library = joinpath(dir, "ordered.cpp"), joinpath(dir, "ordered." * Libdl.dlext)
+            primal, reverse, optimized = (joinpath(dir, f) for f in ("p.ll", "e.ll", "o.bc"))
+            write(file, first(sources))
+            run(`$clang -std=c++17 -O2 -fPIC -fno-exceptions -S -emit-llvm $file -o $primal`)
+            log = joinpath(dir, "enzyme.log")
+            success(pipeline(`$opt -load-pass-plugin=$plugin -passes=preserve-nvvm,enzyme -S $primal -o $reverse`;
+                stderr = log)) || error("static Enzyme failed:\n" * read(log, String))
+            run(`$opt -passes=default\<O2\> $reverse -o $optimized`)
+            run(`$clang -shared -fPIC $optimized -o $library`)
+            handle = Libdl.dlopen(library)
+            try
+                lp_gradient = Libdl.dlsym(handle, :ordered_lp_gradient)
+                gradient(u, n, value, du) = ccall(lp_gradient, Cint, (Ptr{Cdouble}, Int64, Int64,
+                    Ptr{Cdouble}, Int64, Ref{Cdouble}, Ptr{Cdouble}), u, length(u), n, y, length(y),
+                    value, du)
+                for n in ns
+                    b = cpp_ordered(n)
+                    bb = build_kernel(b)
+                    for u in points(n)
+                        value, du = Ref(NaN), fill(NaN, n)
+                        @test gradient(u, n, value, du) == 0
+                        native_value, native_du = cpp_native_gradient(bb, b, u)
+                        @test value[] ≈ native_value rtol = 1e-13
+                        @test du ≈ native_du rtol = 1e-12
+                    end
+                end
+            finally
+                Libdl.dlclose(handle)
+            end
+        end
+    end
+end

@@ -329,6 +329,34 @@ function ReactiveKernels._cpp_external_call(ctx, ::typeof(_simplex_constrain_log
     ReactiveKernels._CppValue("std::make_tuple($p, $jac)", Tuple{Vector{Float64},Float64}, (true, false))
 end
 
+# The ordered vector of `u[lo:hi]`, step for step as `_ordered_constrain_native!`
+# (`layout.jl`) and `_JAX_ORDERED` compute it: `y[1] = u[lo]`, then
+# `y[i] = y[i - 1] + exp(u[lo + i - 1])`. Its length is read when the entry
+# runs, so one source serves every length, 0 and 1 included. The
+# log-Jacobian, `sum(u[lo + 1:hi])`, is the graph's own sum over the tail.
+function ReactiveKernels._cpp_external_call(ctx, ::typeof(_ordered_constrain_kernel), args)
+    length(args) == 3 || ReactiveKernels._cpp_error(ctx, "`_ordered_constrain_kernel` takes three operands")
+    u, lo, hi = (ReactiveKernels._cpp_value(ctx, a) for a in args)
+    u.T <: AbstractVector{Float64} && lo.T === Int64 && hi.T === Int64 || ReactiveKernels._cpp_error(ctx,
+        "the ordered transform of ", (u.T, lo.T, hi.T), " is not translated; of a Float64 vector and two Int64 is")
+    name(s) = ReactiveKernels._cpp_name!(ctx, s)
+    line(s) = ReactiveKernels._cpp_line!(ctx, s)
+    point, first, n, y, i = name.((:ordered_point, :ordered_first, :ordered_length,
+        :ordered, :ordered_position))
+    line("auto&& $point = $(u.code);")
+    line("const int64_t $first = $(lo.code);")
+    line("const int64_t $n = $(hi.code) - $first + 1;")
+    line("auto $y = rk_cpp::filled<double>($n, 0.0);")
+    line("if ($n >= 1) {")
+    ReactiveKernels._cpp_store!(ctx, y, "1", "rk_cpp::at($point, $first)")
+    line("}")
+    line("for (int64_t $i = 2; $i <= $n; ++$i) {")
+    ReactiveKernels._cpp_store!(ctx, y, i,
+        "rk_cpp::at($y, $i - 1) + std::exp(rk_cpp::at($point, $first + $i - 1))")
+    line("}")
+    ReactiveKernels._CppValue(y, Vector{Float64}, true)
+end
+
 # A bound copy is its value (`_bound_value(_rkppl_value_s)` reads `s`).
 ReactiveKernels._cpp_external_call(ctx,
         ::Union{typeof(_bound_value),typeof(_bound_array_value)}, args) =
