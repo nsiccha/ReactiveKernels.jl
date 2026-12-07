@@ -156,7 +156,8 @@ end
                 sum(logpdf.(Normal.(0, scales), q.c)) +
                 logpdf(Beta(1, 1), q.R2) +
                 logpdf(Dirichlet([1.0, 1.0]), q.phi),
-            jac = log(q.R2 * (1 - q.R2)) + sum(log, q.phi))
+            # Stan's simplex: sum(log, phi) + log(K) / 2.
+            jac = log(q.R2 * (1 - q.R2)) + sum(log, q.phi) + log(2) / 2)
     end)
 end
 
