@@ -33,6 +33,14 @@ The interface selects the same mathematical recipes as ordinary preparation. It 
 
 A dotted expression over dense floating storage that later statements read entry by entry stays lazy: its reader computes each entry where it reads it. When two or more statements read such a value, the non-allocating program computes it once per call into a buffer they share instead, so an entry that gathers or sums several operands is not recomputed by each reader.
 
+An intermediate authored plate inside another plate's cell can reuse a dense
+buffer owned by the kernel. Consecutive cells with matching axes reuse that
+storage; a different shape replaces it. If a cell's result retains the buffer,
+including through a view or tuple, the next cell allocates fresh storage.
+Eligible plates inside embedded prepared kernels use the same mechanism.
+Numeric vector literals also use reusable storage. Each preparation owns its
+buffers independently; runtime cell counts and shapes remain changeable.
+
 ## Caller-owned outputs
 
 Use [`prepare_into`](@ref) when the caller already owns the output storage.
@@ -103,6 +111,16 @@ consuming borrowed results directly. The prepared AD APIs differentiate those
 kernels with derivative storage they reuse. Plain Enzyme, including
 `Enzyme.Const(kernel)`, gives the same derivatives: inside differentiation the
 kernel runs over fresh buffers and allocates as a `prepare` kernel does.
+
+On Julia 1.13.1 with Enzyme 0.13.221, a direct reverse call with an active
+vector beside an inactive vector of vectors can raise
+`EnzymeRuntimeActivityError` when the call packs its arguments into a tuple.
+The same failure occurs without RK; see
+`benchmark/enzyme_mixed_tuple_arguments.jl`. Enzyme dogfood with the
+`constant_field_array_elements` repair (`347a2444` or later;
+`Enzyme.has_dogfood_repair(:constant_field_array_elements)`) differentiates
+these shapes without copying the inactive vectors. The prepared-gradient path
+is checked separately against the ordinary kernel's reverse derivative.
 
 A prepared reverse gradient reuses its buffers' derivative storage across calls. For Enzyme differentiation through a matrix product's buffer, use the `blas_overwritten_output` repair (dogfood `cb2b2b1e` or later). Registered Enzyme keeps a non-finite adjoint in that storage, so after one call whose gradient is not finite, later gradients from the same preparation can also be `NaN`. The non-allocating acceptance suite checks that a gradient after such a call equals the first one bit for bit.
 

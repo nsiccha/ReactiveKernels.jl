@@ -86,7 +86,7 @@ PrecompileTools = "1.2"
 # Repeated computed data names can bind one canonical graph value.
 # Plate row definitions use the runtime row assembly operation (0.1.487).
 # A C++ entry reads entries picked by data positions (0.1.555).
-ReactiveKernels = "0.1.559"
+ReactiveKernels = "0.1.560"
 ReactiveKernelsDistributionKernels = "0.1.25"
 SpecialFunctions = "2"
 StaticArrays = "1"

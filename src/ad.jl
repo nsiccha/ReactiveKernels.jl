@@ -1053,6 +1053,13 @@ Base.@nospecializeinfer function _ad_na_concretize_cache(
     Base.RefValue{typeof(seeded)}(copy(seeded))
 end
 
+# A plate lane (`_NonallocPlateLane`) is refilled by every cell of the plate
+# whose cells compute it, and released by the value that leaves the cell. The
+# differentiated program owns the same kind of slot: it can replace its
+# buffer when a later cell has different axes, or release a retained result.
+Base.@nospecializeinfer _ad_na_concretize_cache(@nospecialize(slot::Base.RefValue),
+    step::Int, ::_NonallocPlateLane) = _ad_na_owned_slot(slot)
+
 # The cache driver of the differentiated program. Its slots are the owned
 # copies above, seeded by the exemplar call, and there they are read-only, as
 # lane slots are (`_lane_acquire`): a step fills its slot's buffer in place

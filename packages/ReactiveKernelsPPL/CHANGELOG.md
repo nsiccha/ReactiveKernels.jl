@@ -18,7 +18,7 @@ are recorded in the git history only.
 
 ## 0.1.363
 
-Requires ReactiveKernels 0.1.559 and ReactiveKernelsDistributionKernels
+Requires ReactiveKernels 0.1.560 and ReactiveKernelsDistributionKernels
 0.1.25.
 
 - An inverse link written in a parameter slot reaches the law in the

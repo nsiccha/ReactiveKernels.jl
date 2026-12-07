@@ -16,7 +16,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.1.559
+## 0.1.560
 
 - A plate's checked loop calls a lazy branch whose arm holds a rebuilt branch
   on concrete types. With bound observations, preparation rebuilds a branch
@@ -244,6 +244,16 @@ are recorded in the git history only.
   its elementwise negation). The negation of a view, of a structured array
   and of an array whose negation has another element type (`Bool`) is
   Julia's call, as before.
+
+## 0.1.559
+
+`prepare_nonallocating` reuses storage for numeric vector literals and for
+intermediate authored plates inside plate cells and eligible embedded
+prepared kernels. Cells with matching axes reuse one buffer; changing axes
+replaces it, and a result retaining an intermediate takes that buffer out of
+the reusable slot. Preparations and their prepared gradients own separate
+storage. Embedded kernels with custom source transformations preserve their
+prepared bodies. Cell counts and shapes remain runtime data.
 
 ## 0.1.558
 
