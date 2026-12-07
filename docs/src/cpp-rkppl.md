@@ -9,8 +9,9 @@ lengths and the number of coordinates.
 ## Emit the entries
 
 `cpp_source(built, plan; want, name, runtime)` translates one entry of a
-`build_kernel` output. `plan` is any binding of the program; its values only
-type the inputs.
+`build_kernel` output. `plan` is any binding of the program, `model(; data...)`
+or the plan `bind_data` lowers it to (ReactiveKernelsPPL 0.1.355 and later
+for the former); its values only type the inputs.
 
 ```@example cppppl
 using ReactiveKernels, ReactiveKernelsPPL
@@ -61,12 +62,22 @@ The declared array `b[1:K]` reads `K` when the entry runs, so a data set with
 another `K`, or other lengths, calls the same compiled code. The length of
 `unconstrained` must be the number of coordinates for that data; another
 length returns status 2, the length error, where native evaluation throws.
+Per-element bounds, `p[1:length(lo)] .~ restricted.(Flat.(), lo, hi)`, must
+have the array's size: another size returns status 1, the dimension error,
+where native evaluation throws a `DimensionMismatch`. Entries picked by data
+positions, `b[rows]` or `z[1:n]`, read those positions when the entry runs; a
+position outside the array returns status 3, the bounds error (from
+ReactiveKernelsPPL 0.1.355 and ReactiveKernels 0.1.554).
 
 The transforms are Stan's for the scalar bounds: a lower bound `lo` gives
 `lo + exp(u)`, an upper bound `hi - exp(u)`, an interval
 `lo + (hi - lo) * logistic(u)`, and a positive law `exp(u)`, each with its log
 Jacobian in `:sampler` and `:log_jacobian`. A point a Stan program samples
-therefore maps onto `unconstrained` by its coordinate names.
+therefore maps onto `unconstrained` by its coordinate names. A simplex,
+`w ~ Dirichlet(alpha)`, is the exception (ReactiveKernelsPPL 0.1.355 and
+later): its transform is RKPPL's stick-breaking `simplex_constrain`, not
+Stan's, and its density calls `loggamma`, whose rules need the Boost headers
+([C++ source](cpp.md)).
 
 ## The data entry
 
@@ -75,6 +86,11 @@ such as `lnrm`, every other entry takes as an input. The entry
 `want = :data` computes them in C++ from the data: call it once per data set,
 and pass what it returns to the entries that read the parameters. A model with
 no such definition has no data entry, and `want = :data` is refused.
+Positions the model computes from the data, such as `1:n` in `z[1:n]`, are
+among these values: the data entry returns each as the vector of its
+positions, as binding holds it, and the other entries take it so. A data
+entry that computes more than one value returns them in a record
+([Aggregate C records](cpp-aggregate.md)).
 
 ## Gradients
 

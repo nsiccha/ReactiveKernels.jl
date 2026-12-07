@@ -67,6 +67,13 @@ The C declarations of `cpp_source(built, plan; kwargs...)`.
 ReactiveKernels.cpp_header(built::NamedTuple, plan::StructuralPlan; kwargs...) =
     ReactiveKernels.cpp_header(ReactiveKernels.cpp_source(built, plan; kwargs...))
 
+# A binding, or a model with nothing to bind, is the plan `bind_data` lowers it
+# to, as for every other entry point that reads a bound plan (`_bound_plan`).
+ReactiveKernels.cpp_source(built::NamedTuple, m::_PlanSource; kwargs...) =
+    ReactiveKernels.cpp_source(built, _bound_plan(m); kwargs...)
+ReactiveKernels.cpp_header(built::NamedTuple, m::_PlanSource; kwargs...) =
+    ReactiveKernels.cpp_header(built, _bound_plan(m); kwargs...)
+
 # The entries' boundary, from the sampler boundary `base`. `inputs` pairs each
 # input port with the name the caller passes it by: a scalar datum `s` reaches
 # the program as its bound copy `_rkppl_value_s` (`s = _bound_value(...)` is a
@@ -188,6 +195,64 @@ _cpp_plans(spec, have, want) =
         e isa ReactiveKernels.PlanningError || rethrow()
         false
     end
+
+# A per-element bound whose size differs from its declared array's
+# (`_array_prior_cells`): the dimension error, status 1
+# (`std::invalid_argument` in the exception runtime), where native evaluation
+# throws a `DimensionMismatch`. The message names no sizes, which the C++
+# message does not format.
+ReactiveKernels._cpp_external_call(ctx, ::typeof(_array_prior_cells_mismatch), args) =
+    ReactiveKernels._cpp_throw!(ctx, Any[ReactiveKernels._cpp_exception(ctx, DimensionMismatch,
+        Any[ReactiveKernels._cpp_literal(ctx, "a per-element prior argument does not match " *
+            "the size of its array")])])
+
+# The length check of a multivariate slice prior's vector argument
+# (`_check_slice_vector_arg`), such as a Dirichlet's concentration: a vector
+# shared by every slice must have the slices' length, else the dimension error
+# as above. An argument given per slice is not translated yet.
+function ReactiveKernels._cpp_external_call(ctx, ::typeof(_check_slice_vector_arg), args)
+    length(args) == 4 || ReactiveKernels._cpp_error(ctx, "`_check_slice_vector_arg` takes four operands")
+    a = ReactiveKernels._cpp_value(ctx, args[2])
+    a.T <: AbstractVector || ReactiveKernels._cpp_error(ctx, "a multivariate slice prior's ",
+        "argument given per slice (", a.T, ") is not translated yet; a vector shared by every slice is")
+    k = ReactiveKernels._cpp_value(ctx, args[4])
+    message = ReactiveKernels._cpp_string_literal("a slice prior's vector argument does not " *
+        "have the length of its slices")
+    ReactiveKernels._cpp_guard!(ctx, "rk_cpp::length($(a.code)) != $(k.code)", 1,
+        "std::invalid_argument($message)")
+    ReactiveKernels._CppValue("", Nothing)
+end
+
+# The simplex of `u[lo:hi]` and its log-Jacobian, step for step as
+# `_simplex_constrain_logjac_native!` (`layout.jl`) and `_JAX_SIMPLEX` compute
+# them. Both are named before the tuple reads them, so reading the tuple twice
+# computes them once.
+function ReactiveKernels._cpp_external_call(ctx, ::typeof(_simplex_constrain_logjac_kernel), args)
+    length(args) == 3 || ReactiveKernels._cpp_error(ctx, "`_simplex_constrain_logjac_kernel` takes three operands")
+    u, lo, hi = (ReactiveKernels._cpp_value(ctx, a) for a in args)
+    u.T <: AbstractVector{Float64} && lo.T === Int64 && hi.T === Int64 || ReactiveKernels._cpp_error(ctx,
+        "the simplex transform of ", (u.T, lo.T, hi.T), " is not translated; of a Float64 vector and two Int64 is")
+    name(s) = ReactiveKernels._cpp_name!(ctx, s)
+    line(s) = ReactiveKernels._cpp_line!(ctx, s)
+    point, first, n, p, jac, lr, j, z, l = name.((:simplex_point, :simplex_first, :simplex_free,
+        :simplex, :simplex_logjac, :simplex_log_rest, :simplex_position, :simplex_break, :simplex_log_remaining))
+    line("auto&& $point = $(u.code);")
+    line("const int64_t $first = $(lo.code);")
+    line("const int64_t $n = $(hi.code) - $first + 1;")
+    line("auto $p = rk_cpp::filled<double>($n + 1, 0.0);")
+    line("double $jac = 0.0;")
+    line("double $lr = 0.0;")
+    line("for (int64_t $j = 1; $j <= $n; ++$j) {")
+    line("  const double $z = 1.0 / (1.0 + std::exp(-(rk_cpp::at($point, $first + $j - 1) + " *
+         "rk_cpp::log(static_cast<double>($n + 1 - $j)))));")
+    line("  const double $l = rk_cpp::log1p(-$z);")
+    ReactiveKernels._cpp_store!(ctx, p, j, "std::exp($lr) * $z")
+    line("  $jac += ($lr + rk_cpp::log($z)) + $l;")
+    line("  $lr += $l;")
+    line("}")
+    ReactiveKernels._cpp_store!(ctx, p, "$n + 1", "std::exp($lr)")
+    ReactiveKernels._CppValue("std::make_tuple($p, $jac)", Tuple{Vector{Float64},Float64}, (true, false))
+end
 
 # A bound copy is its value (`_bound_value(_rkppl_value_s)` reads `s`).
 ReactiveKernels._cpp_external_call(ctx,
