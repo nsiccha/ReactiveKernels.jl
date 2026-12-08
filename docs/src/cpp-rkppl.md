@@ -98,6 +98,14 @@ Such a program translates from ReactiveKernels 0.1.573 ([C++ arrays](cpp-arrays.
 before that, `cpp_source` refused it with a `CppEmissionError` naming the
 settings.
 
+A vector literal the program defines, `v = [a, b]` or `v = Float64[a, b]`, or
+passes to a kernel, `f([a, b], [K])`, translates from ReactiveKernels 0.1.585
+and ReactiveKernelsPPL 0.1.383, with the checks it reaches. Observation rows
+are the broadcast of the lengths beside them, read when the entry runs: two
+other lengths are status 1. A location is filled from a number or a vector.
+An undotted constructor's argument that a kernel computes must be a number,
+as in Julia.
+
 ## The data entry
 
 What binding computes from the data alone, the model's data-only definitions
