@@ -4412,6 +4412,16 @@ function _plate_sum_stmts(pointwise::Symbol, node::Symbol, inputs::Vector{Any},
     return Expr[:($pointwise = $doex), :($node::Float64 = sum($pointwise))]
 end
 
+# The data-only normalizer sums of likelihood `label`: the plate split's
+# (`_additive_plate_stmts!`, a count law or one whose
+# `observation_logdensity_split` holds) and the fused Binomial form's
+# (`_binomial_wholevec_stmts`). Preparation folds each to one constant, and the
+# C++ entries take it as an input their data entry computes
+# (`_entry_normalizers`).
+_normalizer_name(label) = Symbol(:_ppl_lnorm_, label)
+_lchoose_name(label) = Symbol(:_ppl_lchoose_, label)
+_normalizer_names(label) = (_normalizer_name(label), _lchoose_name(label))
+
 # A likelihood whose distribution object splits `logpdf` into the
 # parameter-dependent `logkernel` and the data-only `lognormalizer`.
 # `law(method)` is the cell's density call through that endpoint, over
@@ -4452,12 +4462,12 @@ function _additive_plate_stmts!(pre::Vector{Expr}, r::LikelihoodSpec,
     # Each sum is its own statement: a plate whose only consumer is `sum`
     # reduces in place, and the data-only normalizer sum folds by itself.
     pwk, kern = Symbol(:_ppl_pwk_, r.label), Symbol(:_ppl_kernel_, r.label)
-    pwn, norm = Symbol(:_ppl_pwn_, r.label), Symbol(:_ppl_lnorm_, r.label)
+    pwn, norm = Symbol(:_ppl_pwn_, r.label), _normalizer_name(r.label)
     return Expr[stmts[1],
         :($pwk = $(_plate_closure(inputs, kernel isa Expr ? Expr[kernel] : kernel))),
         :($kern::Float64 = sum($pwk)),
         :($pwn = $(_plate_closure(ninputs, Expr[normalizer]))),
-        :($norm = sum($pwn)),
+        :($norm::Float64 = sum($pwn)),
         :($node::Float64 = $kern + $norm)]
 end
 
@@ -4715,7 +4725,7 @@ function _binomial_wholevec_stmts(r::LikelihoodSpec, plan::StructuralPlan, node:
     lp = _location_node(r, plan)
     yf = _yfloat_name(r.label)
     nf = Symbol(:_ppl_nf_, r.label)
-    cterm = Symbol(:_ppl_lchoose_, r.label)
+    cterm = _lchoose_name(r.label)
     scalar = r.trials isa Int || get(plan.columns, r.trials, nothing) isa Number
     trials = r.trials isa Int ? Float64(r.trials) :
         scalar ? :(Float64($(r.trials))) : :(Float64.($(r.trials)))
@@ -4732,7 +4742,7 @@ function _binomial_wholevec_stmts(r::LikelihoodSpec, plan::StructuralPlan, node:
     out = Expr[plate[1:point]...,
         :($yf = Float64.($yi)),
         :($nf = $trials),
-        :($cterm = sum(loggamma.($nf .+ 1.0) .- loggamma.($yf .+ 1.0) .-
+        :($cterm::Float64 = sum(loggamma.($nf .+ 1.0) .- loggamma.($yf .+ 1.0) .-
             loggamma.($nf .- $yf .+ 1.0))),
         :($node::Float64 = dot($yf, $lp) - $tail + $cterm),
     ]
