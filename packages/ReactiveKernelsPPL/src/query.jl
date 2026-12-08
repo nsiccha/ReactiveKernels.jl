@@ -291,7 +291,7 @@ value). Bind such values with `bind_data`. A value pinned in the model call
 """
 function prepare_query(built, plan::StructuralPlan, preset::Symbol;
         on_error = nothing, exemplars = nothing, inputs = ())
-    return _prepare_wants(built, plan, workflow_wants(preset);
+    return _prepare_wants(_query_build(built, inputs), plan, workflow_wants(preset);
         on_error, exemplars, inputs)
 end
 
@@ -319,7 +319,8 @@ function prepare_query(built, plan::StructuralPlan, values::Tuple{Vararg{Symbol}
             "[query] $name is a workflow preset, not an authored value; query it as " *
             "`prepare_query(built, plan, :$name)`"))
     end
-    return _prepare_wants(built, plan, values; on_error, exemplars, inputs)
+    return _prepare_wants(_query_build(built, inputs), plan, values;
+        on_error, exemplars, inputs)
 end
 
 # Prepare the built graph over the sampler boundary for one WANT node or a

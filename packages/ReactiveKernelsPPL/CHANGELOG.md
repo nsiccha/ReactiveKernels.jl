@@ -16,6 +16,17 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.1.379
+
+Queries on builds from one `KernelBuildCache` now share their preparation, as
+the builds' samplers do (0.1.353). [`prepare_query`](@ref) with a workflow
+preset or with authored value names prepares on the cache's private copy of
+the program, and the same query on a later build reuses that preparation for
+its own data. On the Wren announcement models, a cached build's `:sampler`
+query takes about a tenth of the preparation time it took. Values are
+unchanged. A build whose graph has been edited, and a query with runtime
+`inputs`, still prepare on the caller's own build.
+
 ## 0.1.378
 
 A top-level `@scan` seed or step may call a function of the model module that
