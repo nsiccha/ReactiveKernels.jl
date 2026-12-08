@@ -1504,12 +1504,7 @@ function _cpp_expr(ctx, ex)
         object = _cpp_expr(ctx, ex.args[1])
         field = ex.args[2] isa QuoteNode ? ex.args[2].value : ex.args[2]
         object isa Module && return _cpp_lookup(_cpp_subcontext(ctx; mod = object, locals = Dict{Symbol,Any}()), field)
-        value = _cpp_value(ctx, object)
-        _cpp_is_bottom(value) && return _cpp_bottom!(ctx, value)
-        value.T <: NamedTuple || _cpp_error(ctx, "field access on ", value.T)
-        i = findfirst(==(field), fieldnames(value.T))
-        i === nothing && _cpp_error(ctx, "no field `$field` in ", value.T)
-        return _CppValue("std::get<$(i-1)>(" * value.code * ")", fieldtype(value.T, i), _cpp_field_owned(value.owned, i))
+        return _cpp_field(ctx, _cpp_value(ctx, object), field)
     elseif ex.head === :comprehension
         return _cpp_comprehension(ctx, only(ex.args), nothing)
     elseif ex.head === :typed_comprehension
@@ -1591,6 +1586,20 @@ function _cpp_alias_equal(ctx, a::_CppValue, b::_CppValue)
     end
     _cpp_error(ctx, "alias consistency for ", a.T, " is not translated yet")
 end
+
+# The field `field` of a record, the named tuple a kernel body reads as
+# `record.field` and `record_input` reads for a port: the element at its
+# position.
+function _cpp_field(ctx, value::_CppValue, field::Symbol)
+    _cpp_is_bottom(value) && return _cpp_bottom!(ctx, value)
+    value.T <: NamedTuple || _cpp_error(ctx, "field access on ", value.T)
+    i = findfirst(==(field), fieldnames(value.T))
+    i === nothing && _cpp_error(ctx, "no field `$field` in ", value.T)
+    _CppValue("std::get<$(i-1)>(" * value.code * ")", fieldtype(value.T, i),
+              _cpp_field_owned(value.owned, i))
+end
+_cpp_call(ctx, ::_RecordField{Name}, args) where {Name} =
+    _cpp_field(ctx, _cpp_value(ctx, only(args)), Name)
 
 function _cpp_call(ctx, ::_AliasInputs{Names}, args) where {Names}
     values = _cpp_value.(Ref(ctx), args)

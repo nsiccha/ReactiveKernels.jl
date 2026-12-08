@@ -16,6 +16,23 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.1.380
+
+[`entry_data`](@ref) and [`entry_kernel`](@ref) give a Julia caller the
+boundary the C++ entries take. `entry_data(plan)` is a binding's data as one
+named tuple, under the names the model reads them and in the order
+`cpp_header` declares the inputs after `unconstrained`: the data in sorted
+order, then what binding computed from them (data-only definitions, presence
+masks, plate extents and response ranges), in sorted order. `derived = false`
+leaves out what binding computed. `entry_kernel(built, plan; want = :sampler)`
+is the cut `cpp_entry` translates, as a kernel of `(unconstrained, data)` that
+evaluates no source: prepare it, differentiate it with respect to
+`unconstrained`, or call it from another kernel, whose `cpp_source` translates
+it. One kernel serves every data set of the program. `want = :data` takes the
+data alone and returns what binding computes from them. A program value named
+like the record's input (`record`, `:data` by default) is refused, naming the
+keyword. Requires ReactiveKernels 0.1.581.
+
 ## 0.1.379
 
 Queries on builds from one `KernelBuildCache` now share their preparation, as

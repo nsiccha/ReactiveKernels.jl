@@ -16,6 +16,20 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.581
+
+`ReactiveKernels.record_input(spec, name => fields)` returns a fresh kernel
+that takes some of its inputs as the fields of one named-tuple input `name`.
+`fields` lists `field => port` pairs, or port names for fields named like
+their ports. The record may carry more fields than the kernel reads, and
+takes the place of the first listed port among the inputs. Each port reads
+its field as a kernel body's `record.field` does, so native evaluation,
+`ad_value_and_gradient_kernel` with respect to the other inputs, `cpp_source`
+and `jax_source` treat the kernel as one written with those reads. Building
+it evaluates no source. An unknown port, a port that is not an input, a port
+or field listed twice, and a record name that is already a port are refused
+with an `ArgumentError`. It is not exported, like `rename`.
+
 ## 0.1.580
 
 A composed call's generated code names every value under the caller's name.
