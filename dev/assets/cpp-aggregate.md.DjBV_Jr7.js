@@ -9,6 +9,10 @@ import{at as e,it as t,n,yt as r}from"./chunks/framework.Dcnsl_Bc.js";var i=JSON
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">#define RK_CPP_C_HEADER_pair_value_INCLUDED</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">#include &lt;stdint.h&gt;</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">#include &lt;stdbool.h&gt;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">#ifndef RK_CPP_WORKSPACE_TYPEDEF</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">#define RK_CPP_WORKSPACE_TYPEDEF</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">typedef struct rk_cpp_workspace rk_cpp_workspace;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">#endif</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">typedef struct pair_value_inputs_rk_pair_item_2 {</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  const double* data;</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  int64_t length;</span></span>
@@ -36,6 +40,9 @@ import{at as e,it as t,n,yt as r}from"./chunks/framework.Dcnsl_Bc.js";var i=JSON
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">extern &quot;C&quot; {</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">#endif</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">int pair_value(const pair_value_inputs* rk_inputs, pair_value_outputs* rk_outputs);</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">int pair_value_ws(rk_cpp_workspace* rk_workspace, const pair_value_inputs* rk_inputs, pair_value_outputs* rk_outputs);</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">rk_cpp_workspace* pair_value_workspace_new(void);</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">void pair_value_workspace_free(rk_cpp_workspace* rk_workspace);</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">#ifdef __cplusplus</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">}</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">#endif</span></span>
