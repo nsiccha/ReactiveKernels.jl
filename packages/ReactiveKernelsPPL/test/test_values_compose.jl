@@ -153,7 +153,7 @@ function _vc_cases(n)
             q.a .- 2 .* q.b .* m .* x .+ sum(m)
         end,
         prior = (q, u) -> logpdf(Normal(), q.a) + logpdf(Normal(), q.b) +
-            logpdf(Dirichlet([1.0, 1.0]), q.s) + sum(log.(q.s))),
+            logpdf(Dirichlet([1.0, 1.0]), q.s) + sum(log.(q.s)) + log(2) / 2),
         (label = "derived grouping and indicator", ast = quote
             h = g .+ 1
             z[levels(h)] .~ Normal.(0, 1)

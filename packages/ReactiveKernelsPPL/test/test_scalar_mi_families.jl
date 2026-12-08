@@ -113,7 +113,7 @@ function _scalar_mi_fixture(kind,n; selected_range=nothing, variant=:plain)
             kind===:stopping || (jacobian=log(q.cuts[2]-q.cuts[1]))
         elseif kind===:categorical
             prior+=logpdf(Dirichlet([1.2,2.0,1.4]),q.s)
-            jacobian=sum(log.(q.s))
+            jacobian=sum(log.(q.s))+log(3)/2 # Stan's simplex: sum(log, s) + log(K)/2
         end
         prior+jacobian
     end

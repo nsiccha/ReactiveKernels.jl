@@ -147,7 +147,8 @@ end
         reference(v) = begin
             phi = constrain(built.layout, v).phi
             m = cumsum(vcat(0.0, phi))[data.c]
-            logpdf(Dirichlet([1.0, 2.0]), phi) + sum(log.(phi)) +
+            # Stan's simplex log-Jacobian: sum(log, phi) + log(K) / 2.
+            logpdf(Dirichlet([1.0, 2.0]), phi) + sum(log.(phi)) + log(2) / 2 +
                 sum(logpdf.(Normal.(m, 0.5), data.y))
         end
         q = prepare_sampler(built, bound, u; backend = _QS_BACKEND)

@@ -12,56 +12,20 @@
 # transforms are bit-identical to Stan's (affine-logistic interval,
 # exp positive, identity real) with identical log-Jacobians, and
 # Uniform/Beta/Gamma/Dirichlet prior densities match Stan's
-# propto=false forms — so G6/G7 compare DIRECTLY at the same u, and
-# mixture mus/sigmas ride identical coords. The ONE structural gap: RK
-# simplex is stick-breaking, Stan's is ILR/softmax (Helmert contrasts —
-# confirmed: hand-derived prediction matched machine-read
-# param_constrain to 5 digits). Mixture legs therefore translate the
-# probe (u_RK* = same mus/sigmas, w-block = stick-breaking inverse of
-# w_SB) and assert
-#   RK_value(u_RK*) - SB_banked == RK_stick_jac - SB_ILR_jac
-# with SB_ILR_jac = sum(log, w) + 0.5*log(K) — confirmed empirically
-# against BOTH banked M1 (gap closes exactly) and M2 (matches to ~1e-4
-# by hand). Both directions of the stick map are hand-rolled below
-# (independent of the implementation under test); the value assertions
-# still catch implementation bugs because kern() runs the real maps.
-# (`_check_gradient` / `_GEN_BACKEND` come from test_generator.jl.)
+# propto=false forms. The simplex is Stan's too (snag
+# rkppl-simplex-co-e8d1963b): the softmax of the isometric
+# sum-to-zero map. So every leg, the mixtures' simplex coordinates
+# included, compares DIRECTLY at the same u: the banked value, and the
+# simplex Stan's param_constrain gave at that u.
 using Distributions: Normal, Dirichlet, Beta, Gamma, Binomial, Poisson,
     Bernoulli, Cauchy, logpdf
 using ReactiveKernels
 using ReactiveKernelsPPL
 using Test
 
-# ---- Hand-rolled stick-breaking pair (independent of layout.jl) ----
 _sb_logistic(x) = 1.0 / (1.0 + exp(-x))
 
-# Inverse: simplex -> K-1 logits (z_j = w_j / remaining).
-function _sb_unconstrain(w::AbstractVector)
-    K = length(w)
-    u = Vector{Float64}(undef, K - 1)
-    remaining = 1.0
-    for j in 1:(K - 1)
-        z = w[j] / remaining
-        u[j] = log(z) - log1p(-z) - log(K - j)
-        remaining -= w[j]
-    end
-    return u
-end
-
-# Forward log-Jacobian: sum over breaks of log(r) + log(z) + log1p(-z).
-function _sb_logjac(u::AbstractVector)
-    K = length(u) + 1
-    lr, acc = 0.0, 0.0
-    for j in 1:(K - 1)
-        z = _sb_logistic(u[j] + log(K - j))
-        l = log1p(-z)
-        acc += lr + log(z) + l
-        lr += l
-    end
-    return acc
-end
-
-# Stan ILR simplex log-Jacobian (empirically confirmed, see header).
+# Stan's simplex log-Jacobian at the simplex w: sum(log, w) + log(K) / 2.
 _stan_simplex_logjac(w::AbstractVector) = sum(log, w) + 0.5 * log(length(w))
 
 # Stable K-term log-sum-exp over a vector of log terms.
@@ -98,17 +62,12 @@ _sb_posterior(kern, lay, u) = Base.invokelatest(kern, u)
     bound, built, kern, lay = _sb_query(prog, cols)
     names = coordinate_names(lay)
     w_sb = [0.5, 0.5]
-    uw = _sb_unconstrain(w_sb)
-    @test length(uw) == 1 && abs(uw[1]) < 1e-15
-    widx = findall(n -> !(n in (:mu1, :mu2)), names)
-    @test length(widx) == 1
+    @test length(names) == 3
     u = zeros(length(names))
-    u[widx] .= uw
+    @test constrain(lay, u).w ≈ w_sb atol = 1e-15
     got = _sb_posterior(kern, lay, u)
     sb_val = -19.003522156056047
-    # Cross-parity: same constrained point, Jacobian difference only.
-    @test abs((got - sb_val) -
-              (_sb_logjac(uw) - _stan_simplex_logjac(w_sb))) < 1e-12
+    @test abs(got - sb_val) < 1e-12
     # Independent oracle at the RK probe (self-consistency).
     pr = logpdf(Normal(0, 10), 0.0) + logpdf(Normal(0, 10), 0.0) +
          logpdf(Dirichlet([1.0, 1.0]), w_sb)
@@ -116,7 +75,7 @@ _sb_posterior(kern, lay, u) = Base.invokelatest(kern, u)
         _sb_logsumexp([log(w_sb[1]) + logpdf(Normal(0, 1), v),
             log(w_sb[2]) + logpdf(Normal(0, 1), v)])
     end
-    @test abs(got - (pr + lik + _sb_logjac(uw))) < 1e-12
+    @test abs(got - (pr + lik + _stan_simplex_logjac(w_sb))) < 1e-12
     _check_gradient(built.spec, bound, u)
 end
 
@@ -147,16 +106,12 @@ end
     names = coordinate_names(lay)
     w_sb = [0.31350412057955673, 0.20511041318944392, 0.17560848639229368,
         0.15866512050066742, 0.14711185933803816]
-    uw = _sb_unconstrain(w_sb)
-    rest = [:mu1, :mu2, :mu3, :mu4, :mu5, :s1, :s2, :s3, :s4, :s5]
-    widx = findall(n -> !(n in rest), names)
-    @test length(widx) == 4
-    u = [n in rest ? 0.3 : 0.0 for n in names]
-    u[widx] .= uw
+    @test length(names) == 14
+    u = fill(0.3, length(names))
+    @test constrain(lay, u).w ≈ w_sb atol = 1e-15
     got = _sb_posterior(kern, lay, u)
     sb_val = -43.83833258031802
-    @test abs((got - sb_val) -
-              (_sb_logjac(uw) - _stan_simplex_logjac(w_sb))) < 1e-12
+    @test abs(got - sb_val) < 1e-12
     # Independent oracle at the RK probe (self-consistency).
     s_at = 10.0 * _sb_logistic(0.3)
     pr = sum(logpdf(Normal(0, 10), 0.3) for _ in 1:5) + 5 * (-log(10.0)) +
@@ -166,7 +121,7 @@ end
                        for k in 1:5])
     end
     ijac = log(s_at) + log(10.0 - s_at) - log(10.0)
-    @test abs(got - (pr + lik + 5 * ijac + _sb_logjac(uw))) < 1e-12
+    @test abs(got - (pr + lik + 5 * ijac + _stan_simplex_logjac(w_sb))) < 1e-12
     _check_gradient(built.spec, bound, u)
 end
 
@@ -177,7 +132,7 @@ end
     # PROBE ERRATUM: the partner brief table says u=zeros, but the banked
     # value is at 0.3^5 (their reruns script; at zeros sigma=0 makes the
     # density non-finite, while 0.3^5 reconstructs the banked value).
-    # w_SB = Stan K=2 ILR at z=0.3 (partner-validated simplex2).
+    # w_SB = Stan's K=2 simplex at 0.3 (partner-validated simplex2).
     # M4 (low_dim_gauss_mix_collapse) is banked IDENTICAL (m4=m3 in the
     # partner script, same value) — this leg covers both.
     prog = Meta.parse("""begin
@@ -193,23 +148,19 @@ end
     bound, built, kern, lay = _sb_query(prog, cols)
     names = coordinate_names(lay)
     w_sb = [0.6045031524689135, 0.3954968475310864]
-    uw = _sb_unconstrain(w_sb)
-    rest = [:mu1, :mu2, :s1, :s2]
-    widx = findall(n -> !(n in rest), names)
-    @test length(widx) == 1
-    u = [n in rest ? 0.3 : 0.0 for n in names]
-    u[widx] .= uw
+    @test length(names) == 5
+    u = fill(0.3, length(names))
+    @test constrain(lay, u).w ≈ w_sb atol = 1e-15
     got = _sb_posterior(kern, lay, u)
     sb_val = -41.77127219940857
-    @test abs((got - sb_val) -
-              (_sb_logjac(uw) - _stan_simplex_logjac(w_sb))) < 1e-12
+    @test abs(got - sb_val) < 1e-12
     pr = sum(logpdf(Normal(0, 2), 0.3) for _ in 1:4) +
          logpdf(Dirichlet([5.0, 5.0]), w_sb)
     lik = sum(y) do v
         _sb_logsumexp([log(w_sb[1]) + logpdf(Normal(0.3, 0.3), v),
             log(w_sb[2]) + logpdf(Normal(0.3, 0.3), v)])
     end
-    @test abs(got - (pr + lik + _sb_logjac(uw))) < 1e-12
+    @test abs(got - (pr + lik + _stan_simplex_logjac(w_sb))) < 1e-12
     _check_gradient(built.spec, bound, u)
 end
 

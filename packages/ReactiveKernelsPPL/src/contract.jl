@@ -803,7 +803,8 @@ thresholds, or a shared simplex), packed as one contiguous block:
   `c ~ Ordered(Flat(), n)` and `t[1:n] .~ Flat.()` thresholds.
 - `:simplex_dirichlet` — a simplex with a `Dirichlet(arg1)` prior
   (`arg1` a literal concentration vector — frozen data, the
-  coefficient-prior precedent) + the stick-breaking Jacobian.
+  coefficient-prior precedent) + the log-Jacobian of Stan's simplex
+  transform (`simplex_constrain`).
 - `:positive_exponential` — a positive K-vector with an elementwise
   `Exponential(arg1)` prior (the joint factor's scales; `arg1` a
   finite positive literal or a scalar parameter/assignment name —

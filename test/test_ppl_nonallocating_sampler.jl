@@ -75,14 +75,14 @@ _na_bounded = @rkppl begin
     y .~ Normal.(mu, sigma)
 end
 
-# A simplex: its stick-breaking transform returns the weights and their
-# log-Jacobian together.
+# A simplex: its transform (Stan's, RKPPL's `simplex_constrain`) returns the
+# weights and their log-Jacobian together.
 _na_simplex = @rkppl begin
     w ~ Dirichlet(4, 1.5)
     z .~ Categorical(w)
 end
 
-# Simplex slices: one stick-broken simplex per column or per row of a matrix
+# Simplex slices: one simplex per column or per row of a matrix
 # parameter, read by a categorical plate. Their transform and log-Jacobian
 # are RKPPL's `@traceable` slice sources, which the non-allocating kernel
 # decomposes into steps with buffers of their own.
@@ -344,7 +344,7 @@ end
 
 # Simplex slices whose likelihood reads entries, not slices: what the warmed
 # density and gradient allocate does not grow with the number of slices, so
-# the stick-breaking transform, its log-Jacobian and the Dirichlet density run
+# the simplex transform, its log-Jacobian and the Dirichlet density run
 # in buffers of their own (snag `posteriordb-port-e9e2c1d4`: before, each
 # allocated its arrays fresh on every call, in proportion to the number of
 # slices).

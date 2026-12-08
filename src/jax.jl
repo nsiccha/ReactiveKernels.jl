@@ -4830,6 +4830,25 @@ function _jax_call_keywords(ctx::_JaxContext, ::typeof(cumsum), args::Vector{_Py
     _PyVal(np * "cumsum(" * x.code * ", axis=" * _py_infix("-", [d.code, "1"]) * ")", x.T)
 end
 
+# `logsumexp(x; dims = d)` over a known axis `d` of an unpadded array, kept of
+# length one as LogExpFunctions keeps it: a traced value takes the module's
+# `_rk_logsumexp` along that axis, a host or static one SciPy's, as the
+# positional call does (`_jax_function_call(::typeof(logsumexp))`).
+function _jax_call_keywords(ctx::_JaxContext, f::typeof(LogExpFunctions.logsumexp),
+                            args::Vector{_PyVal}, kw)
+    isempty(kw) && return _jax_call_positional(ctx, f, args)
+    first.(kw) == [:dims] || _jax_error("keyword arguments ", join(first.(kw), ", "),
+        " to `logsumexp` have no JAX translation", _jax_where(ctx))
+    x, d = only(args), last(only(kw))
+    _jax_is_array(x.T) && isempty(x.extent) && !_jax_ragged(x.T) && !_jax_adjoint_vector(x.T) &&
+        _jax_known(ctx, d) && d.T isa Type && d.T <: Integer ||
+        _jax_error("`logsumexp` over `dims` of a `", x.T, "`", _jax_where(ctx))
+    axis = _py_infix("-", [d.code, "1"])
+    !x.static && ctx.host === nothing && return _PyVal(_jax_helper!(ctx, "_rk_logsumexp",
+        _JAX_PRELUDE["_rk_logsumexp"]) * "(" * x.code * ", " * axis * ")", x.T)
+    _PyVal("jsp.logsumexp(" * x.code * ", axis=" * axis * ", keepdims=True)", x.T)
+end
+
 # `diff(x; dims = d)` along a literal axis `d`: a vector's differences
 # (`_jax_function_call(::typeof(diff))`, which Base's `diff(x)` calls), or an
 # unpadded array's along that axis.
@@ -5054,14 +5073,17 @@ def _rk_logaddexp(x, y):
     # gives the derivative 0, as native Enzyme's of `logsumexp` is, where
     # `jsp.logsumexp`'s is NaN. The shift is differentiated, so at finite
     # entries its two terms cancel to the softmax. The unselected sum sees
-    # no infinite exponent, so it never makes a NaN.
+    # no infinite exponent, so it never makes a NaN. Over an `axis`, each
+    # lane is shifted by its own maximum and the axis is kept, of length
+    # one, as `logsumexp(x; dims)` keeps it.
     "_rk_logsumexp" => """
-def _rk_logsumexp(x):
+def _rk_logsumexp(x, axis=None):
     # log(sum(exp(x))), shifted by the maximum.
-    top = jnp.max(x, initial=-jnp.inf)
+    keep = axis is not None
+    top = jnp.max(x, axis=axis, keepdims=keep, initial=-jnp.inf)
     finite = jnp.isfinite(top)
     shift = jnp.where(finite, top, 0.0)
-    total = jnp.sum(jnp.exp(jnp.where(finite, x - shift, -jnp.inf)))
+    total = jnp.sum(jnp.exp(jnp.where(finite, x - shift, -jnp.inf)), axis=axis, keepdims=keep)
     edge = jnp.where(top > 0, jnp.inf, jnp.where(top < 0, -jnp.inf, jnp.nan))
     return jnp.where(finite, shift + jnp.log(jnp.where(finite, total, 1.0)), edge)
 """,

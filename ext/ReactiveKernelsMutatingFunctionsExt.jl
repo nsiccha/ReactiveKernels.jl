@@ -646,8 +646,8 @@ end
     ReactiveKernels._native_vcat_copy!(cache, n, 0, args)
 end
 
-# A row-wise simplex supplies a transpose view of its column-wise breaks.
-# The block copy reads its entries in logical column order, as for a matrix.
+# An operand may be a transpose view of a matrix. The block copy reads its
+# entries in logical column order, as for a matrix.
 const _BufferedHcatOperand = Union{ReactiveKernels._NativeCatOperand,
     LinearAlgebra.Transpose{<:Any,<:ReactiveKernels._NativeMatrix}}
 

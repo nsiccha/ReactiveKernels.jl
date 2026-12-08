@@ -196,7 +196,7 @@ end
 
 # A traced helper returning a tuple of arrays, destructured by another one,
 # whose pieces are a running sum along rows of a `hcat`, a column read with
-# `end`, and a broadcast: the shape of RKPPL's simplex-slice transforms.
+# `end`, and a broadcast.
 module TracedTupleFixture
 using ReactiveKernels
 @traceable function running_parts(U)

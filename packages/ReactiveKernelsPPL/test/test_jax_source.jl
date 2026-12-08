@@ -285,7 +285,7 @@ const _JAX_CASES = (
         s ~ Exponential(1)
         y .~ Normal.(B[1, g] .+ B[2, g] .* x .+ C[g, 1], s)
     end))(; x = _JAX_X, g = _JAX_G, S = [1.0 0.3; 0.3 2.0]) | (; y = _JAX_Y),
-    # Simplex slices (stick-breaking per column or row, a data concentration)
+    # Simplex slices (Stan's transform per column or row, a data concentration)
     # and ordered slices: RKPPL's slice transforms and their log-Jacobians.
     simplex_slices = () -> (@rkppl(begin
         eachcol(S[1:3, 1:4]) .~ Dirichlet(alpha)

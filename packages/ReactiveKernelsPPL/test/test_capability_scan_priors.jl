@@ -12,6 +12,9 @@ function _csi_findiff(f, u)
         for e in eachcol(Matrix{Float64}(I, length(u), length(u)))]
 end
 
+# The log-Jacobian of Stan's simplex transform at the simplex p.
+_csi_simplex_logjac(p) = sum(log, p) + log(length(p)) / 2
+
 const _CSI_PRIOR_ONLY = quote
     sigma ~ Exponential(1)
     c ~ Ordered(Normal(0, 1), 2)
@@ -21,7 +24,7 @@ function _csi_prior_oracle(layout, u)
     th = constrain(layout, u)
     return logpdf(Exponential(1), th.sigma) + sum(logpdf.(Normal(), th.c)) +
         logpdf(Dirichlet([2.0, 3.0]), th.p) + log(th.sigma) +
-        log(th.c[2]-th.c[1]) + sum(log, th.p)
+        log(th.c[2]-th.c[1]) + _csi_simplex_logjac(th.p)
 end
 
 const _CSI_SHARED_MONOTONIC = quote
@@ -42,7 +45,7 @@ function _csi_mo_oracle(layout, u, data)
     th = constrain(layout, u)
     m = cumsum(vcat(0.0, th.s))[data.c]
     return logpdf(Normal(), th.a) + logpdf(Normal(), th.b) + logpdf(Normal(), th.d) +
-        logpdf(Dirichlet([2.0, 3.0]), th.s) + sum(log, th.s) +
+        logpdf(Dirichlet([2.0, 3.0]), th.s) + _csi_simplex_logjac(th.s) +
         sum(logpdf.(Normal.(th.a .+ th.b .* m, 1), data.y)) +
         sum(logpdf.(Normal.(th.d .+ m, 1), data.z))
 end

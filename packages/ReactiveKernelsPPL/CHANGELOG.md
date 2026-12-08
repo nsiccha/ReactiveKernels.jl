@@ -16,6 +16,33 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.1.377
+
+**Breaking:** a simplex, `p ~ Dirichlet(alpha)` and the simplex slices
+`eachrow(P[…]) .~ Dirichlet(…)` / `eachcol(…)`, samples Stan's unconstrained
+coordinates (Stan 2.37 and later): the softmax of the isometric sum-to-zero
+map of its K − 1 coordinates, with log-Jacobian `Σ log(p) + log(K) / 2`.
+Before, it sampled RKPPL's own stick-breaking coordinates,
+`z[j] = logistic(u[j] + log(K - j))`, which are neither Stan's current nor its
+older transform. A Stan point of a model with a simplex now maps onto
+`unconstrained` by its coordinate names, as every other coordinate already
+did, so a matched check against Stan needs no simplex adapter (snag
+rkppl-simplex-co-e8d1963b, decision `1a8gypm`). The origin `u = 0` is now the
+uniform simplex; before, it was skewed towards the first entry (for K = 3,
+`[0.667, 0.167, 0.167]`).
+
+The constrained simplex, its prior and the likelihood at a given simplex are
+unchanged. What changes is which coordinates name it, and the log-Jacobian:
+`simplex_constrain`, `simplex_unconstrain` and `simplex_logjac`, the native
+and non-allocating kernels, the slices, `jax_source` and `cpp_source` all use
+the new transform. To change: unconstrained draws, inits or points of a
+simplex model stored before this version no longer name the same simplex.
+Map them through the old constrained values: `unconstrain(layout, nt)` of the
+`constrain`ed draw from the earlier version gives the new coordinates. Code
+that hand-writes RKPPL's stick-breaking map, to pair RKPPL coordinates with
+Stan's, pairs them by name now. The ReactiveKernels floor is 0.1.574, whose
+`jax_source` translates the slices' `logsumexp(z; dims = 1)`.
+
 ## 0.1.376
 
 `prepare_sampler` under `nonallocating = :auto` no longer lowers and compiles

@@ -167,8 +167,13 @@ end
         backend=AutoEnzyme(; mode=Enzyme.Reverse), discrete=state, nonallocating=false)
     value, gradient = sampler_value_and_gradient!(sampler, zeros(2), u)
     @test value ≈ expected
-    @test gradient ≈ [alpha[1] - (sum(alpha)+1)*theta[1],
-        alpha[2]+1 - (alpha[2]+alpha[3]+1)*theta[2]/(1-theta[1])]
+    # The value is sum(c .* log.(theta)) + const with c = alpha + e_k, and
+    # theta = softmax(V * u) for Stan's simplex, whose log-weights relative
+    # to the first are z[m+1] = -(sum(w[1:m]) + m * w[m]), w[j] = u[j] / sqrt(j(j+1)).
+    # So the gradient is V' * (c - theta * sum(c)).
+    V = [j > m ? 0.0 : -(1 + m * (j == m)) / sqrt(j * (j + 1)) for m in 0:2, j in 1:2]
+    c = alpha .+ [0.0, 1.0, 0.0]
+    @test gradient ≈ V' * (c .- theta .* sum(c))
 end
 
 @testset "RAG model with an integer cheater count" begin

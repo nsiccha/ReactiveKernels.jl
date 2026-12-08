@@ -248,12 +248,13 @@ function _wva_vector_case(kind,n=2)
         data = Dict{Symbol,Any}(:x1=>[0.3+0.1i for i in 1:n],:y=>[0.2sin(i) for i in 1:n])
         coords = [:a,:sigma,Symbol("phi.1")]
         parts = q -> begin
-            f = 1/(1+exp(-q[Symbol("phi.1")]))
+            # Stan's simplex for K = 2: the softmax of (u, -u) / sqrt(2).
+            f = 1/(1+exp(-sqrt(2)*q[Symbol("phi.1")]))
             phi = [f,1-f]; sigma = exp(q[:sigma])
             prior = logpdf(Normal(0,5),q[:a]) + logpdf(Dirichlet([1.,1.]),phi) +
                 logpdf(Exponential(1),sigma)
             likelihood = sum(logpdf.(Normal.(q[:a] .+ phi .* data[:x1],sigma),data[:y]))
-            (;prior,likelihood,jac=q[:sigma]+log(f)+log1p(-f))
+            (;prior,likelihood,jac=q[:sigma]+log(f)+log1p(-f)+log(2)/2)
         end
     else
         ast = quote c ~ Ordered(Normal(0,1),2); mu = c .* x; y2 .~ Normal.(mu,1) end
