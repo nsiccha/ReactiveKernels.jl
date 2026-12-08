@@ -96,6 +96,18 @@ the array's `{data, length}` pair. Earlier builds then abort in
 `-fno-vectorize`, which `export.py` passes for llvm-cbe's sake. A
 backend-only reproducer is `benchmark/repro_enzyme_frozen_owned_pair.ll`.
 
+A kernel that allocates arrays of different element types, such as `Float64`
+values beside `Int64` indices, needs libEnzyme `8d0630fb` or later when clang
+keeps the allocation's call out of line, as it does in a large kernel such as
+EpiNow2's `@rkppl` sampler. The portable runtime keeps each array of a call as
+one block, a header that links it to the call's other blocks through a
+`void*` field, then the elements (ReactiveKernels 0.1.565 and later). Earlier
+builds merge the element types of every block reached through that list and
+stop with `Illegal updateAnalysis` in `rk_cpp::filled<long>`. libEnzyme
+`221d36ac` repairs only the layout of earlier ReactiveKernels versions, where
+the header and the elements were two allocations (Enzyme snag
+`static-enzyme-ty-c74d1b08`).
+
 The portable runtime emits each called body as a function of its own
 (ReactiveKernels 0.1.578 and later), which clang may keep out of line. Static
 Enzyme needs two more fixes for such functions. Without the fix for Enzyme snag
@@ -141,6 +153,13 @@ source compiles only with the Enzyme plugin, and `export.py` turns it into C
 that compiles without one. A source with its own `gradient` entry cannot call
 the callable: Enzyme would differentiate a nested Enzyme call. The active port
 and the WANT are `Float64` or `Float32` scalars or vectors, as for the entry.
+
+Until libEnzyme repairs Enzyme snag `static-reverse-s-ca12c41c`, a constant
+record holding a matrix that the sub-kernel multiplies by the active vector is
+not safe: the reverse pass adds the derivative with respect to the matrix into
+the caller's matrix, without a diagnostic, and later calls read the changed
+matrix. `benchmark/repro_enzyme_const_record_matrix_view.md` reproduces it
+without Julia.
 
 ## Limits
 

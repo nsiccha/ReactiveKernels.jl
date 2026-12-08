@@ -22,11 +22,12 @@ _cpp_value(ctx, ::_CppRowVector) = _cpp_error(ctx,
 
 const _CPP_REAL_ELEMENTS = (Float64, Float32, Int64, Int32)
 
-_cpp_is_array(a) = a isa _CppRowVector || (a isa _CppValue && a.T <: AbstractArray)
+_cpp_is_array(a) = a isa Union{_CppRowVector,_CppTransposedMatrix} || (a isa _CppValue && a.T <: AbstractArray)
 _cpp_is_vector(a) = a isa _CppValue && a.T <: AbstractVector
 _cpp_is_matrix(a) = a isa _CppValue && a.T <: AbstractMatrix
 _cpp_is_number(a) = a isa _CppValue && a.T <: Number
 _cpp_operand_type(a) = a isa _CppRowVector ? Transpose{eltype(a.vector.T),a.vector.T} :
+    a isa _CppTransposedMatrix ? _cpp_transposed_type(a) :
     a isa _CppValue ? a.T : Core.Typeof(a)
 
 function _cpp_real_array(ctx, name, value)
@@ -98,6 +99,7 @@ end
 # (snag `emitted-cpp-valu-97b4fb9a`). A range operand, and the exception
 # runtime, keep the recorded loop.
 function _cpp_matrix_vector(ctx, m, x)
+    _cpp_structure(m) == 0 || return _cpp_linalg_product(ctx, m, x)
     _cpp_real_array(ctx, "a matrix-vector product", m)
     _cpp_real_array(ctx, "a matrix-vector product", x)
     E = _cpp_product_eltype(m, x)
@@ -122,11 +124,13 @@ function _cpp_transpose(ctx, f, args)
     length(args) == 1 || _cpp_error(ctx, f, " takes one operand")
     a = only(args)
     a isa _CppRowVector && return a.vector
+    a isa _CppTransposedMatrix && return a.matrix
     value = _cpp_value(ctx, a)
     value.T <: Real && return value
     _cpp_is_vector(value) && eltype(value.T) <: Real && return _CppRowVector(value)
+    _cpp_is_matrix(value) && eltype(value.T) <: Real && return _CppTransposedMatrix(value)
     _cpp_error(ctx, "`", f, "` of a ", value.T,
-               " is not translated yet; a real number's or a real vector's is")
+               " is not translated yet; a real number's, vector's or matrix's is")
 end
 
 function _cpp_vec(ctx, args)
@@ -150,6 +154,9 @@ function _cpp_array_arithmetic(ctx, f, args)
     if f === (*) && length(args) == 2
         a, b = args
         _cpp_is_matrix(a) && _cpp_is_vector(b) && return _cpp_matrix_vector(ctx, a, b)
+        (_cpp_is_matrix(a) || a isa _CppTransposedMatrix) &&
+            (_cpp_is_vector(b) || _cpp_is_matrix(b) || b isa _CppTransposedMatrix) &&
+            return _cpp_linalg_product(ctx, a, b)
         if a isa _CppRowVector
             _cpp_is_matrix(b) && return _CppRowVector(_cpp_vector_matrix(ctx, a.vector, b))
             _cpp_is_vector(b) && return _cpp_dot(ctx, Any[a.vector, b])
@@ -172,8 +179,8 @@ function _cpp_array_arithmetic(ctx, f, args)
         return _cpp_materialize(ctx, _CppBroadcast(f, operands))
     end
     _cpp_error(ctx, "`", f, "` with operands of types ", Any[_cpp_operand_type(a) for a in args],
-        " is not translated yet. Products of a matrix or a transposed vector with a vector",
-        " or matrix, vectors scaled by a number, and sums and differences of vectors are;",
+        " is not translated yet. Products of a matrix, a transposed matrix or a transposed vector",
+        " with a vector or matrix, vectors scaled by a number, and sums and differences of vectors are;",
         " write other elementwise arithmetic with dotted operators")
 end
 
@@ -474,6 +481,8 @@ end
 
 # The translation of one of these calls, or `nothing` for any other call.
 function _cpp_library_call(ctx, f, args)
+    linalg = _cpp_linalg_call(ctx, f, args)
+    linalg === nothing || return linalg
     if f in (+, -, *, /, <, <=, >, >=, ==, !=, &, |, xor)
         any(_cpp_is_array, args) && return _cpp_array_arithmetic(ctx, f, args)
         return nothing

@@ -11,10 +11,10 @@ end
 # ownership, owned arrays are call storage and borrowed arrays are views.
 function _cpp_portable_type(T, owned)
     _cpp_exception_info(T) === nothing || return "int"
-    T <: Union{Tuple,NamedTuple} && return "std::tuple<" * join(
-        (_cpp_portable_type(fieldtype(T, i), _cpp_field_owned(owned, i)) for i in 1:fieldcount(T)), ", ") * ">"
-    if T <: AbstractArray && !(T <: AbstractUnitRange)
-        kind = T <: AbstractMatrix ? (owned ? "matrix" : "matrix_view") : (owned ? "array" : "view")
+    _cpp_is_record(T) && return "std::tuple<" * join(
+        (_cpp_portable_type(_cpp_record_type(T, i), _cpp_field_owned(owned, i)) for i in eachindex(_cpp_record_types(T))), ", ") * ">"
+    if (T <: AbstractArray && !(T <: AbstractUnitRange)) || _cpp_is_qr_q(T)
+        kind = T <: AbstractMatrix || _cpp_is_qr_q(T) ? (owned ? "matrix" : "matrix_view") : (owned ? "array" : "view")
         return "rk_cpp::$kind<$(_cpp_type(eltype(T)))>"
     end
     _cpp_type(T)
@@ -419,7 +419,7 @@ end
 # adapters own their context. A name missing from this list would only keep
 # that loop's storage until the call returns.
 const _CPP_ALLOCATING_CALLS = ("rk_cpp::filled", "rk_cpp::copy", "rk_cpp::array_values", "rk_cpp::ode_rk45",
-                                "rk_cpp::matrix_vector")
+                                "rk_cpp::matrix_vector", "rk_cpp::linalg_")
 # A call of a source body's function (`_cpp_function_call`) allocates where
 # that function's body may.
 _cpp_may_allocate(ctx, code::AbstractString) = any(f -> occursin(f, code), _CPP_ALLOCATING_CALLS) ||

@@ -16,7 +16,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.1.580
+## 0.1.584
 
 On Julia 1.12 and later, `cpp_source` translates a kernel's `for` loop again,
 authored in the kernel or in a kernel it embeds. From 1.12 on, macro hygiene
@@ -29,6 +29,71 @@ the analyses that read a compiled body see the same loop on every Julia
 version. A loop over several iterations (`for i in a, j in b`) keeps its block.
 Test: `test/test_loop_iterations.jl`, which builds the block form by hand so it
 runs on every Julia version.
+
+## 0.1.583
+
+`cpp_source` translates dense linear algebra, the calls `jax_source` already
+translates. Products of real matrices and vectors (`M * N`,
+`transpose(M) * v`, `M' * N`, `M * transpose(N)`, and products with a
+`LowerTriangular` or `UpperTriangular` operand) and `Matrix(transpose(M))`
+emit loops, and postfix `x'` is `adjoint(x)`; a matrix product used to raise
+`CppEmissionError`. The portable runtime also translates `rk_cholesky_lower`
+and PPL's covariance factor, `LowerTriangular` and `UpperTriangular` with
+their solves `L \ b` and `L \ B` (transposed factors too), `Symmetric`,
+`qr` read as `F.R` and `Matrix(F.Q)`, and `eigen` and `eigvals` of a
+`Symmetric` matrix. These calls use Eigen, a header-only C++ library under
+the Mozilla Public License 2.0: compiling such a source needs Eigen's headers,
+and a WebAssembly module also links wasi's `noeh/libc++abi.a`. Values agree
+with native Julia to rounding and failures return the status of Julia's
+exception; eigenvector signs are Eigen's. An allocation failure inside Eigen
+ends the process instead of returning status 5. Static Enzyme differentiates
+the products and solves but not yet Eigen's Cholesky factorization (Enzyme
+snag `static-enzyme-ei-246a6a7a`, reproduced by `benchmark/cpp_eigen_enzyme/`),
+and the C exporter cannot yet export a source that includes Eigen. Guide:
+`docs/src/cpp-linear-algebra.md`.
+
+## 0.1.582
+
+A portable `cpp_source` or `cpp_entry` translates a program in which two
+called bodies, or two constant arguments, differ only in a number's type, such
+as a literal `0` and a law's constant arm `0.0`. RK 0.1.578 found each called
+body's C++ function by value with `isequal`, which holds for `0`, `false` and
+`0.0`, so the body lowered second called the first one's function and took its
+type. Emission then stopped with `CppEmissionError: conditional arms have
+different types: Int64 and Float64`, or with `authored argument ... requires
+Int64`: for example EpiNow2's `R_adj = cori_rt(infections, seeding_time,
+gt_rev_pmf, 0)`, whose literal `0` met the normal law's `cdf` arm `0.0` in the
+parametric delays. Bodies and constant arguments now share a function only
+when they are equal in value and in the type of every literal. Every entry
+that emitted before emits the same text.
+
+## 0.1.581
+
+`ReactiveKernels.record_input(spec, name => fields)` returns a fresh kernel
+that takes some of its inputs as the fields of one named-tuple input `name`.
+`fields` lists `field => port` pairs, or port names for fields named like
+their ports. The record may carry more fields than the kernel reads, and
+takes the place of the first listed port among the inputs. Each port reads
+its field as a kernel body's `record.field` does, so native evaluation,
+`ad_value_and_gradient_kernel` with respect to the other inputs, `cpp_source`
+and `jax_source` treat the kernel as one written with those reads. Building
+it evaluates no source. An unknown port, a port that is not an input, a port
+or field listed twice, and a record name that is already a port are refused
+with an `ArgumentError`. It is not exported, like `rename`.
+
+## 0.1.580
+
+A composed call's generated code names every value under the caller's name.
+Where a declared local converts the child's result on assignment, or a child
+with typed formals (every object endpoint) checks its arguments, the child's
+result and the call's boundary are values of their own. They used to show as
+a bare child name numbered per call (`logpdf_11`, `total_9`), as `__return__`,
+and as a gensym (`var"#checked_call#160115"`). They are now named under the
+caller's value: `var"lp.logpdf"`, `var"z.__return__"` and
+`var"lp.checked_call"`. `code_expr`, `cpp_source` and `jax_source` show those
+names, and they no longer depend on what the process built before
+(`cpp_source` emits `rk_lp_checked_call`). Only names change: the conversion
+and the argument check run as before.
 
 ## 0.1.579
 

@@ -116,6 +116,82 @@ ReactiveKernels.cpp_r_bindings(built::NamedTuple, plan::Union{StructuralPlan,_Pl
 ReactiveKernels.cpp_wasm_bindings(built::NamedTuple, plan::Union{StructuralPlan,_PlanSource}; kwargs...) =
     ReactiveKernels.cpp_wasm_bindings(ReactiveKernels.cpp_entry(built, plan; kwargs...))
 
+"""
+    entry_data(plan; derived = true) -> NamedTuple
+
+The data of the binding `plan` as one record, as the entries of
+[`cpp_source`](@ref) and [`entry_kernel`](@ref) take them: a `NamedTuple` of
+the model's data under the names the model reads them, in sorted order, then
+what binding computed from them (data-only definitions, presence masks, plate
+extents and response ranges), in sorted order. These are the inputs
+`cpp_header` declares after `unconstrained`, in its order. `derived = false`
+leaves out what binding computed: the record the data entry (`want = :data`)
+takes.
+
+`plan` is a bound plan, a model bound to its data, or a model with nothing to
+bind, as for `cpp_source`. The values are the binding's. Values from another
+binding of the same program form that binding's record, so one kernel or C++
+entry serves both. Integer parameters are refused, as `cpp_source` refuses
+them.
+"""
+entry_data(m::_PlanSource; kwargs...) = entry_data(_bound_plan(m); kwargs...)
+function entry_data(plan::StructuralPlan; derived::Bool = true)
+    isbound(plan) || throw(ContractValidationError(
+        "[cpp] entry_data requires a bound plan (bind_data first)"))
+    inputs, computed = _cpp_boundary(plan, _query_have(plan))
+    raw = [p for p in inputs if first(p) !== :unconstrained]
+    ports = Symbol[first.(raw); derived ? computed : Symbol[]]
+    names = Symbol[last.(raw); derived ? computed : Symbol[]]
+    bound = _query_bound(plan)
+    NamedTuple{Tuple(names)}(Tuple(bound[p] for p in ports))
+end
+
+"""
+    entry_kernel(built, plan; want = :sampler, record = :data) -> KernelSpec
+
+The entry `cpp_entry(built, plan; want)` translates, as a kernel. Its inputs
+are `unconstrained`, the packed unconstrained parameters in the order of
+`coordinate_names(built.layout)`, and `data`, a record such as
+[`entry_data`](@ref) returns. Its outputs are the selection `want`, read as
+`cpp_source` reads it: a preset of [`WORKFLOW_WANTS`](@ref) such as `:sampler`,
+a value of the program by name, or a tuple or named tuple of those. The
+outputs are their ports, in that order (`workflow_wants(:sampler)` for
+`:sampler`). `want = :data` is the data entry: its only input is the record of
+the data alone (`entry_data(plan; derived = false)`), and it returns what
+binding computes from them, in `entry_data`'s order.
+
+The kernel reads each datum from the record by its name, and the record is a
+run-time input, so one kernel serves every data set of the program, as one
+C++ source does. Prepare it, differentiate it with respect to `unconstrained`,
+or call it from another kernel, whose `cpp_source` then translates it as
+`cpp_entry` does:
+
+    data = entry_data(bound)
+    k = entry_kernel(built, bound)
+    prepare(k)(u, data)       # the log density a sampler targets, at u
+    ReactiveKernels.ad_value_and_gradient_kernel(k, AutoEnzyme();
+        active = :unconstrained, want = workflow_wants(:sampler))
+
+It is built with `ReactiveKernels.record_input` and evaluates no source.
+`plan` is as for `cpp_entry`, and so are the refusals. `record` names the
+record's input; a program value of that name is refused, naming the keyword.
+"""
+entry_kernel(built::NamedTuple, m::_PlanSource; kwargs...) =
+    entry_kernel(built, _bound_plan(m); kwargs...)
+function entry_kernel(built::NamedTuple, plan::StructuralPlan; want = :sampler,
+                      record::Symbol = :data)
+    _, spec, inputs, derived = _entry_boundary(built, plan, "entry_kernel")
+    haskey(getfield(spec, :ports), record) && throw(ContractValidationError(
+        "[cpp] the program has a value `$record`, the name of the data record's input; " *
+        "name the record another way with `record`"))
+    have, wants, _ = _entry_selection(plan, spec, inputs, derived, want)
+    # Each datum by the caller's name, each derived value by its own.
+    labels = Dict{Symbol,Symbol}(inputs)
+    fields = [get(labels, port, port) => port for port in have if port !== :unconstrained]
+    k = ReactiveKernels.extract(spec; have, want = Tuple(first.(wants)))
+    ReactiveKernels.record_input(k, record => fields)
+end
+
 # The entries' boundary, from the sampler boundary `base`. `inputs` pairs each
 # input port with the name the caller passes it by: a scalar datum `s` reaches
 # the program as its bound copy `_rkppl_value_s` (`s = _bound_value(...)` is a
@@ -184,22 +260,44 @@ function _cpp_source_of(built, plan, want, name, runtime, gradient)
     ReactiveKernels.cpp_source(entry; types, name, runtime, gradient = ports)
 end
 
-# The one cut both `cpp_source` and `cpp_entry` translate: RK's plan of the
-# entry, its inputs and outputs named by the caller's names, the types of its
-# inputs, and the gradient ports.
+# The one cut `cpp_source`, `cpp_entry` and `entry_kernel` take: RK's plan of
+# the entry, its inputs and outputs named by the caller's names, the types of
+# its inputs, and the gradient ports.
 function _cpp_entry_plan(built, plan, want, gradient)
-    built = _binding_build(built, plan)
-    isbound(plan) || throw(ContractValidationError(
-        "[cpp] cpp_source requires a bound plan (bind_data first)"))
-    _check_built_program(built, plan)
-    spec = built.spec
-    inputs, derived = _cpp_boundary(plan, _query_have(plan))
+    built, spec, inputs, derived = _entry_boundary(built, plan, "cpp_source")
     # RK's own reading of `gradient`: a name or a tuple of names, none twice.
     ports = ReactiveKernels._cpp_gradient_ports(gradient)
     _cpp_check_gradient(ports, want, inputs, derived)
     data = _query_bound(plan)
     types = merge((; unconstrained = Vector{Float64}),
                   NamedTuple{keys(data)}(map(typeof, Tuple(data))))
+    have, wants, p = _entry_selection(plan, spec, inputs, derived, want)
+    input_types = Any[types[v.name] for v in p.have]
+    # The entry's C names are the caller's: the model's data names, and the
+    # selection's names for the output record.
+    labels = Dict{Symbol,Symbol}(inputs)
+    outputs = Dict{Symbol,Symbol}(wants)
+    entry = ReactiveKernels.Plan(p.graph, [_cpp_relabel(v, labels) for v in p.have],
+        [_cpp_relabel(v, outputs) for v in p.want], p.recipes, p.producer, p.cost,
+        p.candidates, p.checks)
+    entry, input_types, ports
+end
+
+# The build of a bound `plan` and the entries' boundary over it
+# (`_cpp_boundary`), checked as every entry checks it; `what` names the caller
+# in the refusal of an unbound plan.
+function _entry_boundary(built, plan, what)
+    built = _binding_build(built, plan)
+    isbound(plan) || throw(ContractValidationError(
+        "[cpp] $what requires a bound plan (bind_data first)"))
+    _check_built_program(built, plan)
+    inputs, derived = _cpp_boundary(plan, _query_have(plan))
+    built, built.spec, inputs, derived
+end
+
+# An entry's HAVE ports, its WANT (port => name in an output record) and RK's
+# plan of the cut, refused as every entry refuses it.
+function _entry_selection(plan, spec, inputs, derived, want)
     data_inputs = Tuple(first(p) for p in inputs if first(p) !== :unconstrained)
     # The data entry's cut: every derived input from the data alone. A derived
     # input the graph cannot compute from the data (the presence mask of a
@@ -229,15 +327,7 @@ function _cpp_entry_plan(built, plan, want, gradient)
     p = _absent_refusal(plan, spec, have, Tuple(first.(wants))) do
         ReactiveKernels.plan(spec; have, want = Tuple(first.(wants)))
     end
-    input_types = Any[types[v.name] for v in p.have]
-    # The entry's C names are the caller's: the model's data names, and the
-    # selection's names for the output record.
-    labels = Dict{Symbol,Symbol}(inputs)
-    outputs = Dict{Symbol,Symbol}(wants)
-    entry = ReactiveKernels.Plan(p.graph, [_cpp_relabel(v, labels) for v in p.have],
-        [_cpp_relabel(v, outputs) for v in p.want], p.recipes, p.producer, p.cost,
-        p.candidates, p.checks)
-    entry, input_types, ports
+    have, wants, p
 end
 
 # A gradient entry differentiates with respect to the packed parameters. The
