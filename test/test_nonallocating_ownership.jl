@@ -1,6 +1,6 @@
 using ReactiveKernels
 using MutatingFunctions
-using LinearAlgebra: Symmetric, cholesky, PosDefException
+using LinearAlgebra: Hermitian, Symmetric, cholesky, PosDefException
 using Test
 using ReactiveKernels: plate, scan
 
@@ -183,6 +183,37 @@ end
         @test_throws PosDefException lower([-1.0;;])
         @test_throws PosDefException chol([-1.0;;], :U)
         @test lower([9.0;;])[1, 1] == chol([9.0;;], :U).L[1, 1] == 3.0
+    end
+
+    @testset "Hermitian Cholesky reuses the selected triangle's workspace" begin
+        spec = @kernel hermitian_factor(A) = begin
+            factor = cholesky(A)
+        end
+        for T in (Float32, Float64, ComplexF32, ComplexF64)
+            A = T[5 1; 2 6]
+            if T <: Complex
+                A .+= im .* [3 1; 2 4]
+            end
+            original = copy(A)
+            run = prepare_nonallocating(spec, Hermitian(A); want=:factor)
+            storage = run(Hermitian(A)).factors
+            for uplo in (:L, :U)
+                input = Hermitian(A, uplo)
+                @test run(input).factors === storage
+                @test run(input).U == cholesky(input).U
+                @test A == original
+            end
+            # The returned buffer may come back as a later input.
+            copyto!(storage, A)
+            alias = Hermitian(storage, :L)
+            result = run(alias)
+            @test result.factors !== storage
+            @test result.L == cholesky(alias).L
+            @test storage == original
+            @test isempty(run(Hermitian(zeros(T, 0, 0))).factors)
+            @test_throws PosDefException run(Hermitian(fill(-one(T), 1, 1)))
+            @test run(Hermitian(A)).U == cholesky(Hermitian(A)).U
+        end
     end
 
     @testset "indexed writes fill an independent copy" begin

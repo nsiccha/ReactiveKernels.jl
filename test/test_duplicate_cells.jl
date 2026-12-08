@@ -3,6 +3,7 @@
 module DuplicateCellAcceptance
 using ReactiveKernels, Enzyme, DifferentiationInterface, Test
 using LogExpFunctions: log1pexp, logistic, logsumexp, logaddexp
+using LinearAlgebra: dot
 include("type_stability_audit.jl")
 include("prepared_structure.jl")
 using .TypeStabilityAudit: findings, ad_call_findings
@@ -31,6 +32,17 @@ end
     total::Float64 = sum(terms)
     return total
 end
+# A direct total and its optional sum of equal cells are two producers of
+# the same port. The direct calculation also works without a binding.
+@kernel alternative_total(q::Float64, x::Vector{Float64}) = begin
+    total::Float64 = sum(abs2, x .+ q)
+    cells = plate(x) do xi
+        abs2(xi + q)
+    end
+    total::Float64 = ReactiveKernels._grouped_sum(cells)
+    return total
+end
+
 # Intercepts gathered through a bound group index.
 @kernel logit_groups(q::Vector{Float64}, idx::Vector{Int}, x::Vector{Float64},
                      y::Vector{Bool}) = begin
@@ -48,6 +60,75 @@ end
     terms = plate(z, x, y) do a, w, o
         eta = a + w
         -log1pexp(ifelse(o, -eta, eta))
+    end
+    total::Float64 = sum(terms)
+    return total
+end
+
+@kernel label_rows(coef::Vector{Float64}, labels, target) = begin
+    terms = plate(labels, Ref(target)) do label, reference
+        ifelse(isequal(label, reference), coef[1], coef[2])
+    end
+    total::Float64 = sum(terms)
+    return total
+end
+
+pick_by_identity(label, reference, a, b) = ifelse(label === reference, a, b)
+@kernel identity_rows(coef::Vector{Float64}, labels, target) = begin
+    terms = plate(labels, Ref(target)) do label, reference
+        pick_by_identity(label, reference, coef[1], coef[2])
+    end
+    total::Float64 = sum(terms)
+    return total
+end
+
+# The cell itself asks which array a row is, directly and through a value
+# that is the row under another name.
+@kernel same_array_rows(coef::Vector{Float64}, labels, target) = begin
+    terms = plate(labels, Ref(target)) do label, reference
+        ifelse(label === reference, coef[1], coef[2])
+    end
+    total::Float64 = sum(terms)
+    return total
+end
+@kernel followed_array_rows(coef::Vector{Float64}, labels, target) = begin
+    terms = plate(labels, Ref(target)) do label, reference
+        kept = vec(label)
+        ifelse(kept === reference, coef[1], coef[2])
+    end
+    total::Float64 = sum(terms)
+    return total
+end
+
+struct FixedPair <: AbstractVector{Int}
+    entries::NTuple{2,Int}
+end
+Base.size(::FixedPair) = (2,)
+Base.getindex(v::FixedPair, i::Int) = v.entries[i]
+
+@kernel transformed_rows(coef::Vector{Float64}, x::Vector{Float64}, y::Vector{Int}) = begin
+    a::Float64 = coef[1]
+    b::Float64 = coef[2]
+    location = plate(x) do z
+        a + b*z
+    end
+    rate::Vector{Float64} = exp.(-(exp.(location)))
+    terms = plate(y, rate) do o, r
+        o*log1p(r)
+    end
+    total::Float64 = sum(terms)
+    return total
+end
+
+flipped(x) = x
+Base.Broadcast.broadcasted(::typeof(flipped), xs::Vector{Float64}) = reverse(xs)
+@kernel reversed_rows(coef::Vector{Float64}, x::Vector{Float64}, y::Vector{Int}) = begin
+    location = plate(x) do z
+        coef[1] + coef[2] * z
+    end
+    flipped_location = flipped.(location)
+    terms = plate(y, flipped_location) do o, z
+        o * z
     end
     total::Float64 = sum(terms)
     return total
@@ -302,9 +383,246 @@ end
     k = prepare(logit_latent; bound = (; x, y))
     @test !grouped(k)
     @test k(z) ≈ sum(-log1pexp((y[i] ? -1 : 1) * (z[i] + x[i])) for i in eachindex(x))
-    # Signed zeros stay apart; NaNs compare equal.
+    # Repeated NaNs with identical bits share a row.
     @test RK._cell_group_lanes(([0.0, -0.0, 0.0, -0.0], trues(4))) == ([1, 2], [2, 2])
     @test RK._cell_group_lanes(([NaN, 1.0, NaN],)) == ([1, 2], [2, 1])
+end
+
+@testset "identity-sensitive floating-point row labels" begin
+    # A cell can distinguish signed zero and the payload of a NaN with ===.
+    # Each distinct bit pattern intentionally retains its own representative.
+    n1, n2 = reinterpret.(Float64, (0x7ff8000000000001, 0x7ff8000000000002))
+    labels = repeat([0.0, -0.0, n1, n2], 4)
+    q = [0.8, -0.5]
+    for target in (0.0, n2)
+        k = prepare(identity_rows; bound = (; labels, target))
+        @test only(multiplicities(k)) == fill(4, 4)
+        verify(k, q, (4q[1] + 12q[2], [4.0, 12.0]))
+    end
+end
+
+@testset "bound row labels keep their values and multiplicities" begin
+    coef = [0.8, -0.5]
+    cache = PreparationCache()
+    for (labels, target) in ((["a", "b", "a", "b", "a"], "a"),
+                             ([:b, :a, :b, :a, :b], :a),
+                             (Union{Missing,Int}[1, missing, 1, missing, 1], missing),
+                             (FixedPair.([(1, 2), (2, 1), (1, 2), (2, 1), (1, 2)]), FixedPair((2, 1))))
+        k = prepare!(cache, label_rows; bound = (; labels, target))
+        @test grouped(k)
+        n = count(isequal(target), labels)
+        g = Float64[n, length(labels) - n]
+        verify(k, coef, (sum(coef .* g), g))
+    end
+end
+
+@testset "a cell that asks which array a row is keeps each array as its own row" begin
+    a = [1, 2]
+    b = copy(a)
+    labels = [a, b, a, b, a]
+    q = [0.8, -0.5]
+    backend = AutoEnzyme(; mode = Enzyme.Reverse)
+    for spec in (same_array_rows, followed_array_rows)
+        # The reference arrives with each call, so the comparison stays in the
+        # cell: two arrays, three and two rows, whatever their contents.
+        k = prepare(spec; bound = (; labels))
+        @test grouped(k)
+        @test only(multiplicities(k)) == [3, 2]
+        for (target, counts) in ((a, [3.0, 2.0]), (b, [2.0, 3.0]), (copy(a), [0.0, 5.0]))
+            @test k(q, target) ≈ sum(q .* counts)
+            ad = prepare_ad(k, backend, q, target; active = :coef, native_forward_batch = false)
+            value, gradient = ad_value_and_gradient(ad, q, target)
+            @test value ≈ sum(q .* counts)
+            @test gradient ≈ counts
+        end
+    end
+end
+
+# A row that is an array, used whole by functions of Base and LinearAlgebra,
+# through a value built from it, and by a nested plate.
+@kernel array_rows(coef::Vector{Float64}, rows::Vector{Vector{Float64}}) = begin
+    terms = plate(rows) do row
+        table = hcat(fill(coef[1], length(row)), row)
+        cells = plate(eachindex(row)) do i
+            abs2(table[i, 1] - table[i, 2])
+        end
+        sum(cells) + coef[2] * (sum(abs2, row) + dot(row, row) + sum(row .* row))
+    end
+    total::Float64 = sum(terms)
+    return total
+end
+function array_rows_oracle(coef, rows)
+    value = sum(sum(abs2, coef[1] .- row; init = 0.0) + 3coef[2] * sum(abs2, row; init = 0.0)
+                for row in rows; init = 0.0)
+    da = sum(2 * sum(coef[1] .- row; init = 0.0) for row in rows; init = 0.0)
+    value, [da, 3 * sum(sum(abs2, row; init = 0.0) for row in rows; init = 0.0)]
+end
+# A row handed whole to a function of this module, and passed on by `|>`.
+row_score(row, a) = a * sum(row)
+@kernel scored_rows(coef::Vector{Float64}, rows::Vector{Vector{Float64}}) = begin
+    terms = plate(rows) do row
+        row_score(row, coef[1]) + coef[2]
+    end
+    total::Float64 = sum(terms)
+    return total
+end
+@kernel forwarded_rows(coef::Vector{Float64}, rows::Vector{Vector{Float64}}) = begin
+    terms = plate(rows) do row
+        (row |> sum) * coef[1] + coef[2]
+    end
+    total::Float64 = sum(terms)
+    return total
+end
+
+@testset "equal rows in separate arrays are one row" begin
+    coef = [0.3, -0.7]
+    distinct = [[0.2, -0.4], Float64[], [0.7], [1.0, 0.5, -0.3]]
+    # Every row its own array: twelve rows, four distinct contents.
+    rows = [copy(distinct[1 + mod(i, 4)]) for i in 1:12]
+    before = deepcopy(rows)
+    k = prepare(array_rows; bound = (; rows))
+    @test grouped(k)
+    @test sort(only(multiplicities(k))) == fill(3, 4)
+    verify(k, coef, array_rows_oracle(coef, rows))
+    @test rows == before
+    # The program does not depend on how many rows repeat a content.
+    longer = prepare(array_rows; bound = (; rows = [copy(r) for r in repeat(rows, 5)]))
+    @test prepared_structure(code_expr(k)) == prepared_structure(code_expr(longer))
+    verify(longer, coef, array_rows_oracle(coef, repeat(rows, 5)))
+    # Signed zeros stay apart, as for scalar rows.
+    zeros_apart = prepare(array_rows; bound = (; rows = [[0.0], [-0.0], [0.0], [-0.0]]))
+    @test only(multiplicities(zeros_apart)) == [2, 2]
+    # A function the cell hands the row to reads its contents, whatever its
+    # module and however the row reaches it.
+    reference = sum(coef[1] * sum(row; init = 0.0) + coef[2] for row in rows; init = 0.0)
+    gradient = [sum(sum(row; init = 0.0) for row in rows; init = 0.0), Float64(length(rows))]
+    for spec in (scored_rows, forwarded_rows)
+        k = prepare(spec; bound = (; rows))
+        @test grouped(k)
+        @test sort(only(multiplicities(k))) == fill(3, 4)
+        verify(k, coef, (reference, gradient))
+    end
+end
+
+@testset "a computed row inherits its bound inputs' grouping" begin
+    @test RK._cell_broadcast_wrapper(-, Vector{Float64})
+    @test !RK._cell_broadcast_wrapper(reverse, Vector{Float64})
+    cache = PreparationCache()
+    coef = [0.2, -0.8]
+    for n in (50, 500)
+        x, y = Float64.(mod.(1:n, 5)), mod.(1:n, 2)
+        intensity = exp.(coef[1] .+ coef[2] .* x)
+        rate = exp.(-intensity)
+        partials = -y .* intensity .* rate ./ (1 .+ rate)
+        value = sum(y .* log1p.(rate))
+        k = prepare!(cache, transformed_rows; bound = (; x, y))
+        @test grouped(k)
+        @test length(only(multiplicities(k))) == 10
+        verify(k, coef, (value, [sum(partials), sum(partials .* x)]))
+        both = prepare!(cache, transformed_rows; bound = (; x, y),
+                        want = (:rate, :total))
+        rr, v = both(coef)
+        @test rr ≈ rate
+        @test v ≈ value
+    end
+    # These dotted calls have an overload that reads other rows.
+    x = [1., 1., 3., 1., 3., 3., 3.]
+    y = [0, 0, 0, 1, 0, 1, 0]
+    k = prepare!(cache, reversed_rows; bound = (; x, y))
+    @test !grouped(k)
+    g = Float64[sum(y), sum(y .* reverse(x))]
+    verify(k, coef, (sum(coef .* g), g))
+end
+
+@testset "a grouped sum competes with the direct producer on each binding" begin
+    cache = PreparationCache()
+    program = plan(alternative_total)
+    q = 0.5
+    for (x, weighted) in ((repeat([3., 1., 2.], 10), true), (collect(1.:30), false),
+                          (repeat([-1., 4.], 150), true), (Float64[], false))
+        want = abs2.(x .+ q)
+        @test prepare(program)(q, x) ≈ sum(want)
+        for k in (prepare!(cache, alternative_total; bound = (; x)),
+                  prepare(program; bound = program.have[2] => x))
+            @test grouped(k) == weighted
+            @test k(q) ≈ sum(want)
+            @test !any(RK._grouped_sum_choice, k.plan.recipes)
+        end
+        query = prepare!(cache, alternative_total; bound = (; x), want = (:cells, :total))
+        cells, total = query(q)
+        @test cells ≈ want
+        @test total ≈ sum(want)
+    end
+end
+
+# One score per row under a log-sum-exp, and the same cell under a sum.
+@kernel logsum_rows(coef::Vector{Float64}, x::Vector{Float64}, s::Vector{Float64}) = begin
+    alpha::Float64 = coef[1]
+    beta::Float64 = coef[2]
+    scores = plate(alpha, beta, x, s) do a, b, z, o
+        cell::Float64 = o - log1pexp(a + b * z)
+        cell
+    end
+    total::Float64 = logsumexp(scores)
+    return total
+end
+@kernel sum_rows(coef::Vector{Float64}, x::Vector{Float64}, s::Vector{Float64}) = begin
+    alpha::Float64 = coef[1]
+    beta::Float64 = coef[2]
+    scores = plate(alpha, beta, x, s) do a, b, z, o
+        cell::Float64 = o - log1pexp(a + b * z)
+        cell
+    end
+    total::Float64 = sum(scores)
+    return total
+end
+
+@testset "a log-sum-exp total weights fewer copies on larger plates" begin
+    coef = [0.3, -0.7]
+    function oracle(x, s)
+        eta = coef[1] .+ coef[2] .* x
+        cells = s .- log1pexp.(eta)
+        total = logsumexp(cells)
+        share = exp.(cells .- total)
+        total, [-sum(share .* logistic.(eta)), -sum(share .* logistic.(eta) .* x)]
+    end
+    # `distinct` rows, each `pattern[i]` times in turn, in order or interleaved.
+    function rows_of(distinct, pattern, interleave)
+        rows = reduce(vcat, (fill(i, pattern[1 + mod(i - 1, length(pattern))]) for i in 1:distinct))
+        interleave ? rows[sortperm([mod(7i, length(rows)) for i in eachindex(rows)])] : rows
+    end
+    # Each removed cell removes an exponential of the total, and the weighted
+    # form costs a fixed amount per call: 200 rows over 160 distinct ones are
+    # weighted, 40 over 32 are not, 40 over 27 are, and two rows per distinct
+    # row are weighted at any size.
+    for (distinct, pattern, interleave, weighted) in (
+            (160, (1, 1, 1, 2), false, true), (160, (1, 1, 1, 2), true, true),
+            (32, (1, 1, 1, 2), false, false), (27, (1, 2), true, true),
+            (8, (1, 1, 1, 2), false, false), (5, (2,), true, true), (9, (1,), false, false))
+        rows = rows_of(distinct, pattern, interleave)
+        bx, bs = collect(range(-1.5, 2.0; length = distinct)), sin.(1:distinct)
+        x, s = bx[rows], bs[rows]
+        @test RK._logsum_weight_pays(length(rows), distinct) == weighted
+        k = prepare(logsum_rows; bound = (; x, s))
+        counts = multiplicities(k)
+        @test length(counts) == weighted
+        if weighted
+            @test length(only(counts)) == distinct && sum(only(counts)) == length(rows)
+            @test any(r -> r.op === RK._plate_repeated_logsumexp, k.plan.recipes) ||
+                  any(op -> op === RK._plate_repeated_logsumexp, RK._kernel_ops(k))
+        end
+        verify(k, coef, oracle(x, s))
+    end
+    # The same cell under a sum has no such exponential to save: 200 rows
+    # over 160 keep their loop, two rows per distinct row are weighted.
+    rows = rows_of(160, (1, 1, 1, 2), false)
+    bx, bs = collect(range(-1.5, 2.0; length = 160)), sin.(1:160)
+    x, s = bx[rows], bs[rows]
+    k = prepare(sum_rows; bound = (; x, s))
+    @test !grouped(k) && isempty(multiplicities(k))
+    @test k(coef) ≈ sum(s .- log1pexp.(coef[1] .+ coef[2] .* x)) rtol = 1e-12
+    k = prepare(sum_rows; bound = (; x = [x; x], s = [s; s]))
+    @test grouped(k) && sum(only(multiplicities(k))) == 2 * length(x)
 end
 
 @testset "duplicate cells: retained loops across data sizes" begin

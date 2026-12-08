@@ -128,3 +128,31 @@ end
         end
     end
 end
+
+_affine_gradient_bytes(sampler, u) = (g = similar(u);
+    minimum(@allocated(sampler_value_and_gradient!(sampler, g, u)) for _ in 1:3))
+
+@testset "a negated coefficient vector allocates nothing per gradient" begin
+    n = 60
+    x, z, y = sin.(1:n), cos.(1:n), isodd.(1:n)
+    softplus(t) = log1p(exp(-abs(t))) + max(t, 0.0)
+    for (definition, eta) in (
+            (:(mu = -(X * b)), u -> -(u[1] .* x .+ u[2] .* z)),
+            (:(mu = .-(X * b)), u -> -(u[1] .* x .+ u[2] .* z)))
+        ast = quote
+            X = hcat(x, z)
+            b[axes(X, 2)] .~ Normal.(0, 1)
+        end
+        push!(ast.args, definition, :(y .~ BernoulliLogit.(mu)))
+        plan, built = _affine_model(ast; x, z, y)
+        oracle = u -> sum(logpdf.(Normal(), u)) -
+            sum(softplus.(ifelse.(y, -1.0, 1.0) .* eta(u)))
+        u = [0.4, -0.2]
+        sampler = prepare_sampler(built, plan, u; backend = _GEN_BACKEND)
+        grad = similar(u)
+        val, _ = sampler_value_and_gradient!(sampler, grad, u)
+        @test val ≈ oracle(u)
+        @test grad ≈ _findiff_grad(oracle, u) rtol = 1e-5 atol = 1e-7
+        @test _affine_gradient_bytes(sampler, u) == 0
+    end
+end

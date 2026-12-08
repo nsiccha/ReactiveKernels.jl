@@ -5065,27 +5065,47 @@ def _rk_logaddexp(x, y):
     low = jnp.where(tie, 0.0, jnp.where(first, y, x))
     return jnp.where(tie, x, high + jnp.log1p(jnp.exp(low - high)))
 """,
-    # The value of `LogExpFunctions.logsumexp`, shifted by the maximum as
-    # ReactiveKernels' `_rk_logsumexp` (src/stable_rewrites.jl) is, and the
-    # maximum itself when that is not finite (-inf for no entries). That
-    # maximum is rebuilt from comparisons, so it has no derivative: every
-    # entry -inf (a hand-written forward pass over a state no move reaches)
-    # gives the derivative 0, as native Enzyme's of `logsumexp` is, where
-    # `jsp.logsumexp`'s is NaN. The shift is differentiated, so at finite
-    # entries its two terms cancel to the softmax. The unselected sum sees
-    # no infinite exponent, so it never makes a NaN. Over an `axis`, each
-    # lane is shifted by its own maximum and the axis is kept, of length
-    # one, as `logsumexp(x; dims)` keeps it.
+    # The value of `LogExpFunctions.logsumexp`. One maximum stays outside the
+    # log, and that occurrence leaves the remaining mass, so a finite tie
+    # shares the softmax derivative. The first +Inf supplies its derivative,
+    # while all -Inf and NaN return constants: every entry -inf (a hand-written
+    # forward pass over a state no move reaches) gives the derivative 0, as
+    # native Enzyme's of `logsumexp` is, where `jsp.logsumexp`'s is NaN.
+    # `counts` (`_plate_repeated_logsumexp`) holds each entry's multiplicity.
+    # Over an `axis`, each lane keeps its own first maximum outside the log,
+    # and the axis is kept, of length one, as `logsumexp(x; dims)` keeps it.
     "_rk_logsumexp" => """
-def _rk_logsumexp(x, axis=None):
-    # log(sum(exp(x))), shifted by the maximum.
-    keep = axis is not None
-    top = jnp.max(x, axis=axis, keepdims=keep, initial=-jnp.inf)
+def _rk_logsumexp(x, axis=None, counts=None):
+    if axis is not None:
+        x = jnp.asarray(x)
+        axis = axis % x.ndim
+        if x.shape[axis] == 0:
+            return jnp.full(x.shape[:axis] + (1,) + x.shape[axis + 1:], -jnp.inf, dtype=x.dtype)
+        first = jnp.expand_dims(jnp.argmax(x, axis=axis), axis)
+        top = jnp.take_along_axis(x, first, axis=axis)
+        finite = jnp.isfinite(top)
+        shift = jnp.where(finite, top, 0.0)
+        lane = jnp.arange(x.shape[axis]).reshape((-1,) + (1,) * (x.ndim - axis - 1))
+        rest = finite & (lane != first)
+        tail = jnp.sum(jnp.exp(jnp.where(rest, x - shift, -jnp.inf)), axis=axis, keepdims=True)
+        edge = jnp.where(top > 0, top, jnp.where(top < 0, -jnp.inf, jnp.nan))
+        return jnp.where(finite, shift + jnp.log1p(tail), edge)
+    flat = jnp.ravel(x, order="F")
+    if flat.size == 0:
+        return jnp.asarray(-jnp.inf, dtype=flat.dtype)
+    first = jnp.argmax(flat)
+    top = flat[first]
     finite = jnp.isfinite(top)
     shift = jnp.where(finite, top, 0.0)
-    total = jnp.sum(jnp.exp(jnp.where(finite, x - shift, -jnp.inf)), axis=axis, keepdims=keep)
-    edge = jnp.where(top > 0, jnp.inf, jnp.where(top < 0, -jnp.inf, jnp.nan))
-    return jnp.where(finite, shift + jnp.log(jnp.where(finite, total, 1.0)), edge)
+    rest = finite & (jnp.arange(flat.size) != first)
+    mass = jnp.exp(jnp.where(rest, flat - shift, -jnp.inf))
+    if counts is None:
+        tail = jnp.sum(mass)
+    else:
+        copies = jnp.ravel(counts, order="F")
+        tail = (copies[first] - 1) + jnp.sum(copies * mass)
+    edge = jnp.where(top > 0, top, jnp.where(top < 0, -jnp.inf, jnp.nan))
+    return jnp.where(finite, shift + jnp.log1p(tail), edge)
 """,
     "_rk_log1mexp" => """
 def _rk_log1mexp(x):
@@ -6423,13 +6443,17 @@ function _jax_stable_rewrite(ctx::_JaxContext, p::Plan, view, operands, inputs; 
         append!(values, d[3])
     end
     alone || !isempty(definitions) || return nothing
+    body = _jax_stable_body(view, params, definitions)
+    body === nothing ? nothing : (expr = body, names = params, values = values, mod = view.mod)
+end
+
+function _jax_stable_body(view, params, definitions = Dict{Symbol,Any}())
     ast = Expr(:->, Expr(:tuple, params...), Expr(:block, _jax_stable_lazy(view)))
     rewritten = _stable_rewrites(ast, (), definitions; parts = false)
     rewritten === ast && return nothing
     body = rewritten.args[2]
     body = length(body.args) == 1 ? only(body.args) : body
-    (expr = _jax_unqualify(_jax_stable_dotted(body), view.mod, view.assigned, view.names),
-     names = params, values = values, mod = view.mod)
+    _jax_unqualify(_jax_stable_dotted(body), view.mod, view.assigned, view.names)
 end
 
 # The rules read a dotted call at its lazy node, as the native lowering spells
@@ -6796,6 +6820,12 @@ function _jax_function_call(ctx::_JaxContext, ::typeof(LogExpFunctions.logsumexp
     _jax_result(LogExpFunctions.logsumexp, args,
                 name * "(" * _jax_collection_code(x; float = true) * ")")
 end
+function _jax_function_call(ctx::_JaxContext, ::typeof(_plate_repeated_logsumexp), args::Vector{_PyVal})
+    x, counts = args
+    name = _jax_helper!(ctx, "_rk_logsumexp", _JAX_PRELUDE["_rk_logsumexp"])
+    _PyVal(name * "(" * _jax_masked(x, "-jnp.inf") * ", counts=" * _jax_masked(counts, "0") * ")",
+           eltype(x.T))
+end
 function _jax_function_call(ctx::_JaxContext, ::typeof(length), args::Vector{_PyVal})
     x = only(args)
     ctx.host === nothing || return _host_length(ctx, x)
@@ -7022,8 +7052,13 @@ function _jax_function_call(ctx::_JaxContext, ::typeof(convert), args::Vector{_P
     _jax_traceable_or_lowered(ctx, convert, args)
 end
 function _jax_function_call(ctx::_JaxContext, ::typeof(LinearAlgebra.dot), args::Vector{_PyVal})
-    _jax_result(LinearAlgebra.dot, args,
-                "jnp.vdot(" * join((_jax_masked(a, "0") for a in args), ", ") * ")")
+    # Julia pairs linear indices when the shapes differ. NumPy's default
+    # flattening order pairs different entries of a matrix and a vector.
+    function linear(a)
+        code = _jax_masked(a, "0")
+        _jax_is_array(a.T) && ndims(a.T) > 1 ? "jnp.ravel($code, order=\"F\")" : code
+    end
+    _jax_result(LinearAlgebra.dot, args, "jnp.vdot(" * join(linear.(args), ", ") * ")")
 end
 # `sizehint!(x, n)` only reserves room: Julia returns `x` itself.
 function _jax_function_call(ctx::_JaxContext, ::typeof(sizehint!), args::Vector{_PyVal})
@@ -8122,6 +8157,13 @@ function _jax_source_call(ctx::_JaxContext,
     length(params) == length(args) ||
         _jax_error("an embedded operation takes ", length(params), " arguments, not ",
                    length(args), _jax_where(ctx))
+    # A spliced endpoint calls its scalar operations directly, including the
+    # arms of a nested branch. These calls bypass recipe-level simplification.
+    root = _kernel_branch_unwrap(body)
+    if _simplify() && captures isa NamedTuple && isempty(captures) && _kernel_call_tree(root)
+        stable = _jax_stable_body(_jax_stable_view(root, params, mod), params)
+        stable === nothing || (body = stable)
+    end
     ctx.host === nothing ||
         return _jax_bind!(ctx, :value, _jax_source_expr(ctx, body, params, args, mod, captures))
     # The spliced body is translated in place as authored code is: its value
@@ -10057,6 +10099,16 @@ function _jax_recipe(ctx::_JaxContext, p::Plan, recipe::Recipe, op::_KernelSourc
     f isa _KernelBranch && return _jax_split_outputs(ctx, recipe,
         _jax_branch(ctx, p, recipe, f, inputs))
     _has_source(recipe) || _jax_error("a source operation without its source", _jax_where(ctx))
+    # The JAX plate is already a batched array. Use its native reduction
+    # when the resolved mapper, operator and seed have the same sum type.
+    if length(inputs) == 1 && _jax_is_array(only(inputs).T)
+        plate = get(p.producer, canon_id(p.graph, only(recipe.inputs).id), nothing)
+        if plate !== nothing && plate.op isa _AuthoredPlateOp
+            fold = _plate_fold_description(recipe)
+            fold !== nothing && _plate_fold_matches_sum(fold, eltype(only(inputs).T)) &&
+                return _jax_split_outputs(ctx, recipe, _jax_call(ctx, sum, inputs))
+        end
+    end
     # A partitioned plate's decided branches take their arm before rewriting.
     recipe = _jax_lane_pruned(recipe)
     # Row products with table rows gathered by a prepared index read each

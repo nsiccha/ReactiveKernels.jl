@@ -530,12 +530,15 @@ end
 
 @inline function MutatingFunctions.apply!!(cache::_LA.Cholesky{T,Matrix{T}},
         op::ReactiveKernels._CholeskyStep,
-        A::_LA.Symmetric{T,<:StridedMatrix{T}}) where {T<:Union{Float32,Float64}}
+        A::ReactiveKernels._StridedSelfAdjoint) where {T<:_LA.BlasFloat}
     factors = cache.factors
-    size(factors) == size(A) && !Base.mightalias(factors, parent(A)) || return op(A)
-    workspace = _LA.Symmetric(factors, A.uplo == 'U' ? :U : :L)
+    eltype(A) === T && size(factors) == size(A) &&
+        !Base.mightalias(factors, parent(A)) || return op(A)
+    triangle = A.uplo == 'U' ? :U : :L
+    workspace = A isa _LA.Symmetric ? _LA.Symmetric(factors, triangle) :
+                                     _LA.Hermitian(factors, triangle)
     # Match the allocating cholcopy: newer LinearAlgebra copies just the
-    # selected triangle, older releases materialize the symmetric matrix.
+    # selected triangle, older releases materialize the full matrix.
     @static if isdefined(_LA, :copytrito!)
         copyto!(workspace, A)
     else
@@ -616,6 +619,19 @@ end
 @inline MutatingFunctions.apply!!(cache::Matrix{T}, ::typeof(+), A::Matrix{T},
         J::LinearAlgebra.UniformScaling) where {T} =
     ReactiveKernels._uniform_add_into!(cache, A, J)
+
+# The unary minus of a dense array is its elementwise negation
+# (`broadcast_preserving_zero_d(-, A)`, `abstractarraymath.jl`), so into a
+# cache of the operand's own type and shape `broadcast!` computes the same
+# values with no temporary. An operand whose negation has another element
+# type (`Bool`) never meets such a cache, and a structured array or a view
+# keeps the allocating call, as MutatingFunctions' two-operand forms do.
+@inline function MutatingFunctions.apply!!(
+        cache::Array{T,N}, ::typeof(-), a::Array{T,N}) where {T,N}
+    isconcretetype(T) && axes(cache) == axes(a) || return -a
+    Base.Broadcast.broadcast!(-, cache, a)
+    cache
+end
 
 @inline function MutatingFunctions.apply!!(
         cache::Array{T,N}, op::ReactiveKernels._ConcatenateStep{typeof(vcat)},

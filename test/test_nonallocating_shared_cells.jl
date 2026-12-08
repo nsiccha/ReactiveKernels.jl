@@ -9,6 +9,7 @@ import Enzyme
 # complement of a beta-binomial's second shape, ran twice per row).
 module SharedCellFixture
 using ReactiveKernels
+import ReactiveKernelsDistributionKernels
 const logistic = ReactiveKernels.LogExpFunctions.logistic
 # A link the composition does not take as total arithmetic, as RKPPL's
 # `_ppl_logistic` is not: its broadcast is stored, in a buffer of its own.
@@ -22,6 +23,43 @@ shared_link(x) = exp(-ReactiveKernels.LogExpFunctions.log1pexp(-x))
     second_shape = exp.(.-eta) .* phi
     terms = plate(y, first_shape, second_shape) do yi, ai, bi
         yi * log(ai) - bi
+    end
+    total = sum(terms)
+    return total
+end
+# A plate computes a part of its cell that one lane decides once per change of
+# that lane (`a - 1` of the Beta law given `a`). For that it asks the lane
+# whether it is an axis and whether its coordinate moved, and its loop function
+# takes the lane under its own name. None of these reads an entry.
+const beta_law = ReactiveKernelsDistributionKernels.DistributionKernelSources.beta
+@kernel scheduled_lanes(u::Float64, x::Vector{Float64}, y::Vector{Float64},
+                        kappa::Float64) = begin
+    mu = logistic.(u .+ 2.0 .* x)
+    a = mu .* kappa
+    b = (1 .- mu) .* kappa
+    lp = plate(y, a, b) do yi, ai, bi
+        beta_law(ai, bi).logpdf(yi)
+    end
+    total = sum(lp)
+    return total
+end
+# A stored broadcast under a declaration of its name, as RKPPL writes a
+# response's mean (`mu::AbstractVector = 0.5 .* erfc.(.-eta ./ sqrt(2))`), and
+# the same statement without one.
+@kernel declared_stored(x::Vector{Float64}, y::Vector{Float64}, a::Float64) = begin
+    eta = a .+ 2.0 .* x
+    mu::AbstractVector = shared_link.(eta)
+    terms = plate(y, mu) do yi, mi
+        yi * log(mi)
+    end
+    total = sum(terms)
+    return total
+end
+@kernel undeclared_stored(x::Vector{Float64}, y::Vector{Float64}, a::Float64) = begin
+    eta = a .+ 2.0 .* x
+    mu = shared_link.(eta)
+    terms = plate(y, mu) do yi, mi
+        yi * log(mi)
     end
     total = sum(terms)
     return total
@@ -144,6 +182,69 @@ const SHARED_HAVE = (:B, :I, :h, :y, :a, :phi)
     @test lane(B, I, h, 0.3) ≈ sum(abs2, eta) atol=1e-12
     dl = prepare_ad(lane, AutoEnzyme(; mode=Enzyme.Reverse), B, I, h, 0.3; active=:a)
     @test ad_gradient(dl, B, I, h, 0.3) ≈ 2sum(eta) atol=1e-12
+end
+
+# The plate's scheduling queries of a lane are not readers: both shapes of a
+# Beta with a logit mean stay entries the plate computes, as in the allocating
+# program. Counted as readers they were stored, one more pass and one buffer
+# per shape on every call.
+@testset "a plate's scheduling queries of a lane are not its readers" begin
+    F = SharedCellFixture
+    x, y, kappa = [0.0, 0.5, -0.25], [0.2, 0.7, 0.4], 5.0
+    k = prepare_nonallocating(F.scheduled_lanes)
+    code = string(code_expr(k))
+    # The queries are there, so this pins what it says it pins.
+    @test occursin("_plate_dependency_changed", code)
+    @test occursin(r"\ba = ReactiveKernels\._cell_array_broadcast", code)
+    @test occursin(r"\bb = ReactiveKernels\._cell_array_broadcast", code)
+    @test !occursin("_cell_broadcast_recipe", code)
+    allocating = prepare(F.scheduled_lanes)
+    backend = AutoEnzyme(; mode=Enzyme.Reverse)
+    for u in (-0.4, 0.0, 0.3)
+        @test k(u, x, y, kappa) ≈ allocating(u, x, y, kappa) rtol=1e-13
+        dk = prepare_ad(k, backend, u, x, y, kappa; active=:u)
+        da = prepare_ad(allocating, backend, u, x, y, kappa; active=:u)
+        @test ad_gradient(dk, u, x, y, kappa) ≈ ad_gradient(da, u, x, y, kappa) rtol=1e-12
+    end
+end
+
+# A broadcast the composition stores takes its buffer under a declaration of
+# its name too. Since declarations are kept in the program (RK 0.1.443) the
+# declared statement is the conversion of that broadcast, which the step
+# program left as it was: a fresh array at every call and one more for its
+# cotangent (RKPPL's probit mean, 1,088 B per gradient at 60 rows).
+@testset "a stored broadcast keeps its buffer under a declaration" begin
+    F = SharedCellFixture
+    backend = AutoEnzyme(; mode=Enzyme.Reverse)
+    stored_value(x, y, a) = sum(y .* log.(F.shared_link.(a .+ 2.0 .* x)); init=0.0)
+    bytes = Dict{Symbol,Vector{Tuple{Int,Int}}}()
+    for (name, spec) in ((:declared, F.declared_stored), (:undeclared, F.undeclared_stored)),
+            n in (9, 40)
+        x, y = [0.1 * sin(i) for i in 1:n], [0.2 * cos(i) for i in 1:n]
+        args = (x, y, 0.3)
+        k = prepare_nonallocating(spec, args...; have=(:x, :y, :a), want=:total)
+        code = string(code_expr(k))
+        # `mu`'s broadcast is one step's buffer in both spellings; declared,
+        # the declaration converts that step's value
+        # (`_nonalloc_declared_broadcast!`, RK 0.1.550).
+        if name === :declared
+            m = match(r"\bmu = ReactiveKernels\._cell_array_as\(AbstractVector, (var\"[^\"]+\"|[^\s(),]+)\)", code)
+            @test m !== nothing && occursin(m.captures[1] * " = __cache_apply__(", code)
+        else
+            @test occursin(r"\bmu = __cache_apply__\(", code)
+        end
+        @test k(args...) ≈ stored_value(args...) atol=1e-12
+        @test k(args...) ≈ prepare(spec)(args...) atol=1e-12
+        da = prepare_ad(k, backend, args...; active=:a)
+        @test ad_gradient(da, args...) ≈
+            sum(y .* (1 .- F.logistic.(args[3] .+ 2.0 .* x)); init=0.0) atol=1e-12
+        k(args...); ad_gradient(da, args...)
+        push!(get!(bytes, name, Tuple{Int,Int}[]),
+            ((@allocated k(args...)), (@allocated ad_gradient(da, args...))))
+    end
+    # Nothing more for more rows, and the declaration costs nothing.
+    @test bytes[:declared][1] == bytes[:declared][2]
+    @test bytes[:declared] == bytes[:undeclared]
 end
 
 # A whole column of a product read as its own statement is read in place, as

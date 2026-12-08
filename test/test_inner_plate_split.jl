@@ -246,6 +246,36 @@ isdefined(@__MODULE__, :InnerPlateSplit) ||
         @test C.calls[] == 2
     end
 
+    # A number written in an arm is no data: the arm keeps it as a literal,
+    # so its code stays specialized on it, while a computation on it and on
+    # bound data is still prepared. Read from a prepared slot the number
+    # would be a run-time value (a count likelihood with a written
+    # precision beside a shared mean lost 3 to 8 % that way).
+    @testset "a written number an arm reads stays in the arm" begin
+        plain = prepare(C.written_number_arm; have = (:q, :y), want = :total)
+        expected = [plain(x, y) for x in (q, -3 .* q, 2 .* q)]
+        derivatives = [gradient(plain, x, y) for x in (q, -3 .* q, 2 .* q)]
+        C.calls[] = 0
+        bound = prepare(C.written_number_arm; have = (:q, :y), want = :total, bound = (; y))
+        @test C.calls[] == length(y)
+        @test any(c -> c.op.value == log.(y .+ 3.0), caches(bound.plan))
+        # The taken arm's own program: it holds the number as a recipe of no
+        # inputs and takes the parameter, the datum and the prepared term.
+        plate = only(r for r in bound.plan.recipes if r.op isa RK._AuthoredPlateOp)
+        root = only(r for r in getfield(plate.op, :kernel).plan.recipes
+            if r.op isa RK._KernelSourceOp && getfield(r.op, :f) isa RK._KernelBranch)
+        arm = getfield(getfield(root.op, :f), :then_spec)
+        @test any(r -> isempty(r.inputs) && r.source == 3.0, arm.recipes)
+        @test length(arm.have) == 3
+        for (x, reference, derivative) in zip((q, -3 .* q, 2 .* q), expected, derivatives)
+            @test bound(x) == reference
+            @test gradient(bound, x) == derivative
+        end
+        @test C.calls[] == length(y)
+        @test prepare(C.written_number_arm; have = (:q, :y), want = :total,
+                      bound = (; y = Float64[]))(Float64[]) == 0.0
+    end
+
     @testset "a refused node nested under two live guards keeps both" begin
         data = [4.0, -1.0, 9.0]
         plain = prepare(C.guarded_nested_domain)

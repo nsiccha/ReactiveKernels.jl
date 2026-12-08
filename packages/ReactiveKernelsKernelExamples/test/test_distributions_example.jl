@@ -7,7 +7,7 @@ using LogExpFunctions: logistic
 using ReactiveKernelsDistributionKernels: DistributionKernelSources
 using ReactiveKernelsKernelExamples.DistributionExamples
 using ReactiveKernels: KernelObjectSpec, KernelSpec, PreparedKernel, @kernel,
-    code_expr, ad_gradient, extract, inputs, plan, plate, prepare, prepare_ad
+    canon_id, code_expr, ad_gradient, extract, inputs, plan, plate, prepare, prepare_ad
 
 const NORMAL_LOGSCALE_KERNEL = prepare(NORMAL_LOGDENSITY;
     have = (:x, :location, :log_scale), want = :logpdf)
@@ -43,9 +43,11 @@ const DISTRIBUTION_ENZYME_BACKEND = AutoEnzyme(; mode = Enzyme.Reverse)
         location = -0.2
         scale = 1.3
         log_scale = log(scale)
-        for (spec, reference) in (
-                (NORMAL_LOGDENSITY, logpdf(Normal(location, scale), x)),
-                (CAUCHY_LOGDENSITY, logpdf(Cauchy(location, scale), x)))
+        residual = x - location
+        for (spec, reference, slope) in (
+                (NORMAL_LOGDENSITY, logpdf(Normal(location, scale), x), -residual / scale^2),
+                (CAUCHY_LOGDENSITY, logpdf(Cauchy(location, scale), x),
+                 -2residual / (scale^2 + residual^2)))
             scale_kernel = prepare(spec;
                 have = (:x, :location, :scale), want = :logpdf)
             logscale_kernel = prepare(spec;
@@ -81,24 +83,37 @@ const DISTRIBUTION_ENZYME_BACKEND = AutoEnzyme(; mode = Enzyme.Reverse)
             both_outputs = recipe_outputs(both_plan)
             @test :log_scale in scale_outputs
             @test !(:scale in scale_outputs)
-            @test :scale in logscale_outputs
+            # A supplied log scale standardizes directly: neither coordinate
+            # is converted into the other.
+            @test !(:scale in logscale_outputs)
             @test !(:log_scale in logscale_outputs)
             @test !(:scale in both_outputs)
             @test !(:log_scale in both_outputs)
-            @test all(outputs -> :standardized in outputs,
-                      (scale_outputs, logscale_outputs, both_outputs))
-            @test all(outputs -> last(outputs) === :logpdf,
-                      (scale_outputs, logscale_outputs, both_outputs))
-            @test all(outputs -> length(outputs) == length(unique(outputs)),
-                      (scale_outputs, logscale_outputs, both_outputs))
+            for (selected, kernel, args) in (
+                    (scale_plan, scale_kernel, (x, location, scale)),
+                    (logscale_plan, logscale_kernel, (x, location, log_scale)),
+                    (both_plan, both_kernel, (x, location, scale, log_scale)))
+                logpdf_id = canon_id(selected.graph, only(selected.want).id)
+                @test last(selected.recipes) === selected.producer[logpdf_id]
+                # Helper kernels can each call their result `value`. Look for
+                # repeated computation using the graph's value identities.
+                @test allunique(canon_id(selected.graph, out.id)
+                                for r in selected.recipes for out in r.outputs)
+                prepared = prepare_ad(kernel, DISTRIBUTION_ENZYME_BACKEND, args...; active = :x)
+                @test ad_gradient(prepared, args...) ≈ slope
+            end
             @test Symbol("standard.logpdf") in scale_outputs
         end
 
         joint = extract(normal;
             have = (:x, :location, :scale), want = (:logpdf, :cdf))
         joint_plan = plan(joint)
-        @test count(recipe -> only(recipe.outputs).name === :standardized,
-                    joint_plan.recipes) == 1
+        # Both endpoints read one standardized value, whichever recipe of the
+        # law states it for the supplied scale coordinate.
+        standardized = canon_id(joint_plan.graph, joint.ports[:standardized].id)
+        @test count(joint_plan.recipes) do recipe
+            any(v -> canon_id(joint_plan.graph, v.id) == standardized, recipe.outputs)
+        end == 1
         @test all(isapprox.(prepare(joint)(x, location, scale),
             (logpdf(Normal(location, scale), x),
              cdf(Normal(location, scale), x))))

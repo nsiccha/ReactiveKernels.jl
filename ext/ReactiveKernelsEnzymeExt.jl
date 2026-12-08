@@ -37,9 +37,21 @@ using Enzyme.EnzymeRules: FwdConfig, RevConfig, AugmentedReturn, needs_primal,
 
 # ---------------------------------------------------------------- reverse ----
 
-# Activity patterns are read off the argument TYPES, so they are literal
-# tuples at code-generation time and every cut selection folds statically.
-@generated _reverse_active(args::Tuple) = Tuple(T <: Active for T in args.parameters)
+# The activity pattern as a TYPE: the mask of the cut, bit `i` set when
+# argument `i` is Active, read off the annotation types at code generation.
+# The cut and the branch without a derivative are then selected by dispatch.
+# A pattern held as a value (a tuple of Bool) selected them by constant
+# propagation, which inference skips for a large rule type: the augmented
+# primal of a rule over four inputs returned a Union of tapes wherever its
+# first input was not active, and the reverse pass compiled against it ended
+# in "fatal error in type inference (type bound)".
+@generated function _scalar_reverse_mask(args::Tuple)
+    mask = 0
+    for (i, T) in enumerate(args.parameters)
+        T <: Active && (mask |= 1 << (i - 1))
+    end
+    :(Val{$mask}())
+end
 
 function EnzymeRules.augmented_primal(
         config::RevConfig, rule::Const{<:ScalarDerivativeRule}, ::Type{RT},
@@ -47,17 +59,19 @@ function EnzymeRules.augmented_primal(
     RT <: Union{Const,Active} || throw(ArgumentError(
         "ScalarDerivativeRule reverse rule: unsupported return activity $(RT); " *
         "a real scalar result is Const or Active"))
-    active = _reverse_active(args)
-    values = _values(args)
-    if any(active) && RT <: Active
-        cut = derivative_cut(rule.val, active, values...)
-        primal = first(cut)
-        tape = Base.tail(cut)
-    else
-        primal = rule.val(values...)
-        tape = nothing
-    end
+    primal, tape = _scalar_augmented(rule.val, RT, _scalar_reverse_mask(args), _values(args))
     AugmentedReturn(needs_primal(config) ? primal : nothing, nothing, tape)
+end
+
+# The primal and the tape: the partials of the active inputs, in input order,
+# or `nothing` where the result is constant or no input is active.
+@inline _scalar_augmented(rule, ::Type{<:Const}, ::Val, values::Tuple) =
+    (rule(values...), nothing)
+@inline _scalar_augmented(rule, ::Type{<:Active}, ::Val{0}, values::Tuple) =
+    (rule(values...), nothing)
+@inline function _scalar_augmented(rule, ::Type{<:Active}, mask::Val, values::Tuple)
+    cut = ReactiveKernels._derivative_cut_call(rule, mask, values...)
+    (first(cut), Base.tail(cut))
 end
 
 function EnzymeRules.reverse(

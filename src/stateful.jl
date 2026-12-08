@@ -318,9 +318,9 @@ struct _StableRecipeOp{F,K,O}
 end
 @inline (op::_StableRecipeOp)(args...) = op.f(op.constants, op.callables, args...)
 
-# What the getters call for recipe `r`: `r.op`, or the rewritten source when
-# the rewrites change it.
-function _reactive_stable_op(r::Recipe)
+# The original operation, or a callable for the recipe's rewritten body.
+# Reactive getters and JavaScript emission both evaluate one recipe at a time.
+function _stable_recipe_op(r::Recipe)
     params = Any[Symbol("#reactive_input#", i) for i in eachindex(r.inputs)]
     inlined = _inline_source_form(r, params, 1)
     inlined === nothing && return r.op
@@ -365,7 +365,7 @@ function _reactive_ops(plan::Plan, index, mutating_slots::Set{Int})
             get(index, canon_id(graph, only(recipe.outputs).id), 0) in mutating_slots
         in_place ? recipe.op :
             recipe.op isa _LoweredOnlyOp ? _reactive_native_op(plan, recipe) :
-            _simplify() ? _reactive_stable_op(recipe) : recipe.op
+            _simplify() ? _stable_recipe_op(recipe) : recipe.op
     end for recipe in plan.recipes)
 end
 

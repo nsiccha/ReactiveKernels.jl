@@ -20,6 +20,10 @@ end
         @test isapprox(density(x,shape,1.2),
             Distributions.logpdf(Distributions.Gamma(shape,1/1.2),x);nans=true)
     end
+    for parameter in (:mu, :scale)
+        from_value = prepare(extract(DKS.gamma; have = (:x, :shape, parameter), want = :logpdf))
+        @test from_value(0.7, 2.0, -1.0) == -Inf
+    end
     xs = [0.1,0.5,3.0]
     saved = copy(xs)
     f = prepare(gamma_events;bound=(;xs))
@@ -38,6 +42,113 @@ end
     unit = prepare(unit_shape_density)
     for x in (0.0,0.7)
         @test DI.gradient(unit,backend,[x,log(1.2)]) ≈ [-1.2,1-1.2x]
+    end
+end
+
+@testset "Gamma's formula beyond a representable rate differentiates as its text" begin
+    # The formula's partials are stated in its graph. At an ordinary point
+    # they are what the backend's ordinary reverse pass reads off the text.
+    text(x, shape, log_rate, log_shape_gamma) =
+        shape * (log_rate + log(x)) - log(x) - log_shape_gamma - exp(log_rate + log(x))
+    rule = DKS._gamma_beyond_logpdf
+    for point in ((0.5, 2.0, 0.3, 0.1), (3.0, 0.5, -1.2, 0.7), (1e-3, 4.0, 5.0, 1.8))
+        @test rule(point...) ≈ text(point...) rtol=1e-13
+        for mask in 1:15
+            arguments = ntuple(i -> (mask >> (i - 1)) & 1 == 1 ? Enzyme.Active(point[i]) :
+                Enzyme.Const(point[i]), 4)
+            stated = only(Enzyme.autodiff(Enzyme.Reverse, Enzyme.Const(rule), Enzyme.Active,
+                arguments...))
+            ordinary = only(Enzyme.autodiff(Enzyme.Reverse, Enzyme.Const(text), Enzyme.Active,
+                arguments...))
+            for i in 1:4
+                if stated[i] === nothing
+                    @test ordinary[i] === nothing
+                else
+                    @test stated[i] ≈ ordinary[i] rtol=1e-12
+                end
+            end
+        end
+    end
+end
+
+@testset "Unit-shape Gamma observation gradients across rate overflow" begin
+    density = plate(DKS.gamma.logpdf; have = (:x, :shape, :log_rate),
+        want = :logpdf, batched = (:x,))
+    xs = [nextfloat(0.0), 1e-300]
+    backend = DI.AutoEnzyme(; mode = Enzyme.Reverse)
+    prepared = prepare_ad(density, backend, xs, 1.0, 709.0; active = :x)
+    for log_rate in (709.0, 710.0)
+        # At shape one the log density is log_rate - rate*x. It stays finite
+        # at these observations even where its slope overflows Float64.
+        rate = exp(BigFloat(log_rate))
+        expected = Float64(sum(x -> log_rate - rate * x, xs))
+        @test density(xs, 1.0, log_rate) ≈ expected rtol=1e-12
+        gradient = ad_gradient(prepared, xs, 1.0, log_rate)
+        @test axes(gradient) == axes(xs)
+        for slope in gradient
+            @test slope ≈ Float64(-rate) rtol=1e-12
+        end
+    end
+end
+
+@testset "Gamma observation slopes when the two terms overflow before subtraction" begin
+    density = plate(DKS.gamma.logpdf; have = (:x, :shape, :log_rate),
+        want = :logpdf, batched = :x)
+    tiny = nextfloat(0.0)
+    observations = [tiny, 2tiny, 4tiny, 1e-300, 1.0]
+    backend = DI.AutoEnzyme(; mode = Enzyme.Reverse)
+    slopes = prepare_ad(density, backend, observations, 1.0, 709.0; active = :x)
+    for shape in (prevfloat(1.0), 1.0, 1 + 4eps(), 1 + 5eps()),
+        log_rate in (0.0, 672.0, 673.0, 709.0, 710.0)
+        rate = exp(BigFloat(log_rate))
+        expected = [Float64((BigFloat(shape) - 1) / x - rate) for x in observations]
+        actual = ad_gradient(slopes, observations, shape, log_rate)
+        @test axes(actual) == axes(expected)
+        @test all(isapprox.(actual, expected; rtol = 1e-12))
+    end
+    # The rate derivative stays finite across overflow for these tiny observations.
+    xs = observations[1:3]
+    shape = 1 + 5eps()
+    rate_slope = prepare_ad(density, backend, xs, shape, 709.0; active = :log_rate)
+    for log_rate in (709.0, 710.0)
+        expected = sum(x -> BigFloat(shape) - exp(BigFloat(log_rate)) * x, xs)
+        @test ad_gradient(rate_slope, xs, shape, log_rate) ≈ Float64(expected) rtol=1e-12
+    end
+end
+
+@testset "Unit-shape Gamma observation gradients at subnormal rates" begin
+    density = plate(DKS.gamma.logpdf; have = (:x, :shape, :log_rate),
+        want = :logpdf, batched = :x)
+    xs = [1e-300, 0.01, 1.0]
+    prepared = prepare_ad(density, DI.AutoEnzyme(; mode = Enzyme.Reverse),
+        xs, 1.0, -710.0; active = :x)
+    for log_rate in (-710.0, -720.0, -740.0)
+        # At unit shape the slope is the same at every positive observation,
+        # even when multiplying the rate by the observation rounds to zero.
+        expected = Float64(-exp(BigFloat(log_rate)))
+        slopes = ad_gradient(prepared, xs, 1.0, log_rate)
+        @test axes(slopes) == axes(xs)
+        for slope in slopes
+            @test slope ≈ expected rtol=1e-12 atol=eps(0.0)
+        end
+    end
+end
+
+@testset "Gamma log density and log-rate gradient near product overflow" begin
+    density = plate(DKS.gamma.logpdf; have = (:x, :shape, :log_rate),
+        want = :logpdf, batched = (:x,))
+    log_rate = 971.7923471450433
+    x = ldexp(1.0, -378)
+    xs = [x]
+    prepared = prepare_ad(density, DI.AutoEnzyme(; mode = Enzyme.Reverse),
+        xs, 1.0, log_rate; active = :log_rate)
+    # At shape one the rate itself overflows. Its product with x is just
+    # below floatmax(), and its product with 2x genuinely overflows.
+    for observation in (x / 2, x, 2x)
+        xs[1] = observation
+        product = exp(BigFloat(log_rate)) * observation
+        @test density(xs, 1.0, log_rate) ≈ Float64(log_rate - product) rtol=1e-12
+        @test ad_gradient(prepared, xs, 1.0, log_rate) ≈ Float64(1 - product) rtol=1e-12
     end
 end
 end

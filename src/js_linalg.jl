@@ -244,6 +244,10 @@ function _js_linalg_call(ir, f, args, T)
     fresh(name, xs) = _js_fcall(ir, use(name), Any[xs...], T; pure = false)
     if f === Core.kwcall
         return _js_kwcall(ir, args, T)
+    elseif f === LinearAlgebra.dot && n == 2 && all(a -> _js_isflatvector(a) || _js_matlike(a), args)
+        vectors = Any[_js_matlike(a) ? _js_fcall(ir, use(:_rk_vec), Any[a], Vector{eltype(_js_type(a))}) :
+                      a for a in args]
+        return _js_fcall(ir, use(:_rk_dot), vectors, T)
     elseif f === vec && n == 1 && _js_isvector(args[1]) && T === _js_type(args[1])
         # Julia's vec(::AbstractVector) returns the vector itself, including
         # nested vectors; it does not flatten its entries or copy them.

@@ -17,6 +17,22 @@ rss_ref(A, y, t) = setprecision(BigFloat, 256) do
 end
 rowwise(A, y, t) = sum(abs2, y .- A * t)
 
+@testset "stable partitions of bound coordinates" begin
+    for keys in (([typemax(UInt128), 0, typemax(UInt128)],),
+                 (big(2)^150 .+ [3, 0, 3],),
+                 (Int32[2, 1, 2, 1, 2], Int8[1, 2, 1, 1, 2]))
+        RK._with_row_groups() do
+            p = RK._bound_row_groups(keys)
+            @test p === RK._bound_row_groups(keys)
+            tuples = collect(zip(keys...))
+            @test tuples[p.lanes] == unique(tuples)
+            for (j, row) in enumerate(p.lanes)
+                @test RK._group_rows(p, j) == findall(isequal(tuples[row]), tuples)
+            end
+        end
+    end
+end
+
 @testset "bound-data least-squares statistics" begin
     rng = Xoshiro(20261112)
 
@@ -151,6 +167,14 @@ end
         normal(mi, sigma).logpdf(yi)
     end
     total::Float64 = sum(lp)
+    return total
+end
+@kernel ls_keyed(idx, y::Vector{Float64}, a::Vector{Float64}) = begin
+    mu = ReactiveKernels._readonly_gather(a, idx)
+    terms = plate(y, mu) do yi, mi
+        normal(mi, 1.0).logpdf(yi)
+    end
+    total::Float64 = sum(terms)
     return total
 end
 # The live vector is computed for the location alone: its producer stays.
@@ -351,6 +375,59 @@ end
         @test _collapsed(k)
         @test k(beta, 0.9) ≈ literal(beta, 0.9) rtol = 1e-12
     end
+end
+
+@testset "grouped statistics use the binding's current coordinates" begin
+    cache = PreparationCache()
+    a = [0.8, -0.5, 0.3]
+    index = Int32[1, 2]
+    cols = (ones(2), ones(2))
+    args = (index, cols, ones(2), ones(2))
+    @test isempty(findings(RK._ls_statistics_grouped, map(typeof, args); recurse = _ -> false))
+    partition = RK._bound_row_groups((index,))
+    for order in (Base.OneTo(2), [2, 1])
+        args = (partition, index, order, order, cols, ones(2), ones(2), false)
+        @test hasmethod(RK._ls_bind_grouped_blocks, map(typeof, args))
+        @test isempty(findings(RK._ls_bind_grouped_blocks, map(typeof, args); recurse = _ -> false))
+    end
+    for idx in (repeat(Int32[1, 3], 8), fill(UInt8(2), 12), 1:3, 1:0,
+                -3:-1, fill(big(typemax(Int)) + 100, 12))
+        y = cos.(eachindex(idx))
+        k = prepare!(cache, ls_keyed; bound = (; idx, y))
+        s = only(filter(x -> x isa RK._LSStatistics, k.constants))
+        if all(i -> typemin(Int) <= i <= typemax(Int), idx)
+            # The established machine-Int binding is the statistics reference.
+            ref = RK._ls_statistics_grouped(Int.(idx), (ones(length(y)),), y)
+            @test all(name -> isequal(getfield(s, name), getfield(ref, name)),
+                      fieldnames(typeof(s)))
+        else
+            @test !s.usable # the statistic cannot represent this level
+        end
+        if all(i -> 1 <= i <= length(a), idx)
+            grad = zero(a)
+            for (i, z) in zip(idx, y)
+                grad[i] += z - a[i]
+            end
+            v, (g,) = _value_gradient(k, a)
+            @test v ≈ sum(z -> -0.5 * (log(2π) + z^2), y .- a[idx]; init = 0.0)
+            @test g ≈ grad
+        else
+            @test_throws BoundsError k(a)
+        end
+    end
+
+    idx = repeat(Int32[1, 3], inner = 8)
+    y = sin.(eachindex(idx))
+    before = prepare!(cache, ls_keyed; bound = (; idx, y))
+    v1, (g1,) = _value_gradient(before, a)
+    perm = vec(permutedims(reshape(1:length(idx), 8, 2)))
+    idx .= idx[perm]
+    y .= y[perm]
+    after = prepare!(cache, ls_keyed; bound = (; idx, y))
+    v2, (g2,) = _value_gradient(after, a)
+    @test after.f === before.f
+    @test v2 ≈ v1
+    @test g2 ≈ g1
 end
 
 @testset "an unusable binding selects authored arithmetic at runtime" begin
@@ -666,8 +743,14 @@ end
         statistics || @test _shape(k) == _shape(literal)
         check(k, x, y)
     end
-    # Rows that repeat: the authored arm visits one row per distinct row, so
-    # the distinct rows decide, in the region's authored arm too.
+    # Rows that repeat: a plate without statistics visits one row per distinct
+    # row, so the distinct rows decide. Where they cost less than the
+    # statistics, the binding keeps them, grouped. Where the statistics cost
+    # less than the rows as written and than the distinct rows alike, the
+    # plate runs only where the fit is refused and stays as written: it binds
+    # no compacted column and no row count, which every call would be handed
+    # without reading them.
+    columns(k) = count(c -> c isa Vector{Float64}, k.constants)
     for (distinct, repeats, statistics) in ((4, 100, false), (16, 25, false), (200, 2, true),
                                             (400, 10, true))
         rows = repeat(1:distinct, repeats)[randperm(RNG, distinct * repeats)]
@@ -675,13 +758,14 @@ end
         k = prepare(ls_columns; bound = (; x, y))
         literal = prepare(ls_columns; bound = (; x, y), bound_statistics = false)
         @test multiplicities(literal) == [distinct]
-        @test multiplicities(k) == [distinct]
+        @test multiplicities(k) == (statistics ? Int[] : [distinct])
+        @test columns(k) == 2
         @test length(_weighted_fits(k)) == statistics
         statistics || @test _shape(k) == _shape(literal)
         check(k, x, y)
         statistics || continue
-        # The guard refuses these scales: the grouped rows answer, as the
-        # plan without the rewrite does.
+        # The guard refuses these scales: the rows as written answer. They
+        # are the cells the grouped plan weights, added in the authored order.
         for s in (0.0, 1e-170, 1e170, Inf)
             v, ref = k(a, b, s), literal(a, b, s)
             @test isequal(v, ref) || isapprox(v, ref; rtol = 1e-12)
@@ -740,6 +824,140 @@ end
     end
     total::Float64 = sum(lp)
     return total
+end
+
+@kernel ls_positions(idx::Vector{Int}, u::Vector{Float64}, f::Vector{Float64},
+                    y::Vector{Float64}, alpha::Vector{Float64}, beta::Vector{Float64},
+                    sigma::Float64) = begin
+    mu = alpha[idx] .+ beta[1] .* u .+ beta[2] .* f
+    lp = plate(y, mu) do yi, mi
+        normal(mi, sigma).logpdf(yi)
+    end
+    total::Float64 = sum(lp)
+    return total
+end
+
+@kernel ls_two_gathered(idx::Vector{Int}, u::Vector{Float64}, f::Vector{Float64},
+                       y::Vector{Float64}, alpha::Vector{Float64}, beta::Vector{Float64},
+                       gamma::Float64, sigma::Float64) = begin
+    mu = alpha[idx] .+ f .* beta[idx] .+ u .* gamma
+    lp = plate(y, mu) do yi, mi
+        normal(mi, sigma).logpdf(yi)
+    end
+    total::Float64 = sum(lp)
+    return total
+end
+
+@kernel ls_rkppl_tuple(idx::Vector{Int}, u::Vector{Float64}, f::Vector{Float64},
+                      y::Vector{Float64}, raw::Vector{Float64}, centre::Float64,
+                      spread::Float64, beta::Float64, gamma::Float64, sigma::Float64) = begin
+    alpha = plate(centre, spread, raw) do centre, spread, raw
+        centre + spread * raw
+    end
+    gathered = ReactiveKernels._readonly_gather(alpha, idx)
+    coefficients = (beta, -gamma)
+    mu = plate(gathered, coefficients[1], f, coefficients[2], u) do gathered, slope, f, other, u
+        gathered + slope * f + other * u
+    end
+    lp = plate(y, mu, sigma) do yi, mi, sigma
+        normal(mi, sigma).logpdf(yi)
+    end
+    total::Float64 = sum(lp)
+    return total
+end
+
+@kernel ls_rkppl_position(idx::Vector{Int}, f::Vector{Float64}, y::Vector{Float64},
+                         theta::Vector{Float64}, raw::Vector{Float64}, sigma::Float64) = begin
+    intercept::AbstractVector{Float64} = view(theta, 1:1)
+    slopes = plate(f, ReactiveKernels._readonly_gather(raw, idx)) do f, value
+        f * value
+    end
+    mu = plate(intercept[1], slopes) do intercept, slopes
+        intercept + slopes
+    end
+    lp = plate(y, mu, sigma) do yi, mi, sigma
+        normal(mi, sigma).logpdf(yi)
+    end
+    total::Float64 = sum(lp)
+    return total
+end
+
+@testset "gathered coefficients with shared scalar projections" begin
+    # Two intercept and slope columns in every observed group, in shuffled order.
+    idx = shuffle(RNG, repeat([2, 4, 7], 100))
+    n = length(idx)
+    subset_rows = idx .!= 4
+    u, f, y = randn(RNG, n), randn(RNG, n), randn(RNG, n)
+    alpha, beta = randn(RNG, 7), randn(RNG, 7)
+    sigma = 0.7
+    for (kernel, bound, live, fit_type) in (
+            (ls_positions, (; idx, u, f, y), (alpha, [0.1, -0.3], sigma), RK._LSMixedStatistics),
+            (ls_two_gathered, (; idx, u, f, y), (alpha, beta, 0.2, sigma), RK._LSMixedBlockStatistics),
+            (ls_rkppl_tuple, (; idx, u, f, y), (alpha, 1.3, 0.5, 0.2, 0.4, sigma), RK._LSMixedStatistics),
+            (ls_rkppl_position, (; idx, f, y), ([1.3], beta, sigma), RK._LSMixedStatistics))
+        cache = PreparationCache()
+        prepared = prepare!(cache, kernel; bound)
+        rows = prepare(kernel; bound, bound_statistics = false)
+        fit = only(v for v in prepared.constants if v isa fit_type)
+        @test fit.usable
+        @test _collapsed(prepared)
+        # Removing one group changes both the row count and the factor sizes.
+        # The same compiled callable accepts the new binding.
+        subset = map(column -> column[subset_rows], bound)
+        rebound = prepare!(cache, kernel; bound = subset)
+        @test rebound.f === prepared.f
+        @test rebound(live...) ≈ prepare(kernel; bound = subset, bound_statistics = false)(live...)
+        empty_kernel = prepare!(cache, kernel; bound = map(empty, bound))
+        empty_value, empty_gradient = _value_gradient(empty_kernel, live...)
+        @test iszero(empty_value)
+        @test all(iszero, empty_gradient)
+        value, grad = _value_gradient(prepared, live...)
+        reference, dref = _value_gradient(rows, live...)
+        @test value ≈ reference rtol = 1e-12
+        @test all(isapprox(a, b; rtol = 1e-10, atol = 1e-12) for (a, b) in zip(grad, dref))
+    end
+    for optimized in (false, true)
+        k = prepare(ls_positions; bound = (; idx, u, f, y), bound_statistics = optimized)
+        @test_throws BoundsError k(alpha, [0.1], sigma)
+    end
+
+    # Check the weighted multi-column projection near a large fitted centre.
+    # The 256-bit reference reads the original rows in their shuffled order.
+    w = 0.5 .+ rand(RNG, n)
+    alpha_shifted = alpha .+ 1e6
+    response = alpha_shifted[idx] .+ f .* beta[idx] .+ 0.2 .* u .+ y
+    fit = RK._ls_statistics_mixed(idx, (ones(n), f), reshape(u, :, 1), response, w)
+    @test fit.usable
+    residual = RK._ls_rss_mixed(fit, (alpha_shifted, beta), (0.2,))
+    reference = setprecision(256) do
+        sum(eachindex(response)) do i
+            mu = big(alpha_shifted[idx[i]]) + big(f[i])*beta[idx[i]] + big(u[i])*0.2
+            ((big(response[i]) - mu) / w[i])^2
+        end
+    end
+    @test residual ≈ reference rtol = 1e-13
+
+    # A finite design can overflow during QR. Binding must still succeed,
+    # including at zero live slopes where every native row is finite.
+    extreme = (; idx, f = fill(floatmax(), n), u, y)
+    k = prepare(ls_two_gathered; bound = extreme)
+    rows = prepare(ls_two_gathered; bound = extreme, bound_statistics = false)
+    @test !only(v for v in k.constants if v isa RK._LSMixedBlockStatistics).usable
+    @test k(alpha, zero(beta), 0.2, sigma) ≈ rows(alpha, zero(beta), 0.2, sigma)
+
+    # A missing within-group slope and a shared column in the span of the
+    # gathered intercepts both require the row evaluation at this binding.
+    for (x, z) in ((ifelse.(idx .== 4, 0.0, f), u), (f, Float64.(idx)))
+        bound = (; idx, f = x, u = z, y)
+        k = prepare(ls_two_gathered; bound)
+        @test !only(v for v in k.constants if v isa RK._LSMixedBlockStatistics).usable
+        rows = prepare(ls_two_gathered; bound, bound_statistics = false)
+        args = (alpha, beta, -2.0, sigma)
+        v, g = _value_gradient(k, args...)
+        vr, gr = _value_gradient(rows, args...)
+        @test v ≈ vr
+        @test all(isapprox.(g, gr))
+    end
 end
 
 @testset "one grouped coefficient and a shared design" begin
@@ -842,6 +1060,65 @@ end
             _, grad = _value_gradient(k, b, sigma)
             _, ref = _value_gradient(literal, b, sigma)
             @test collect(grad) ≈ collect(ref)
+        end
+    end
+end
+
+# The hand-written regressions of the examples package: each coefficient is a
+# named position of one live vector, the location a plate over those names,
+# and the scale is defined after them (`earn_height.jl`).
+@kernel ls_named_positions(unconstrained::Vector{Float64}, x::Vector{Float64},
+                           y::Vector{Float64}) = begin
+    beta1::Float64 = unconstrained[1]
+    beta2::Float64 = unconstrained[2]
+    log_sigma::Float64 = unconstrained[3]
+    sigma::Float64 = exp(log_sigma)
+    mu = plate(x, beta1, beta2) do xi, b1, b2
+        b1 + b2 * xi
+    end
+    lp = plate(y, mu, sigma) do yi, mi, s
+        normal(mi, s).logpdf(yi)
+    end
+    total::Float64 = sum(lp) + log_sigma
+    return total
+end
+# The same with untyped names and the log scale as an input of its own.
+@kernel ls_untyped_positions(beta::Vector{Float64}, log_sigma::Float64, x::Vector{Float64},
+                             y::Vector{Float64}) = begin
+    beta1 = beta[1]
+    beta2 = beta[2]
+    sigma::Float64 = exp(log_sigma)
+    mu = plate(x, beta1, beta2) do xi, b1, b2
+        b1 + b2 * xi
+    end
+    lp = plate(y, mu, sigma) do yi, mi, s
+        normal(mi, s).logpdf(yi)
+    end
+    total::Float64 = sum(lp) + log_sigma
+    return total
+end
+
+@testset "a named position of a live vector is a live coefficient" begin
+    rng = Xoshiro(20261123)
+    n = 300
+    # Distinct rows, so no grouping of equal rows costs less than the fit.
+    x = 60 .+ 10 .* rand(rng, n)
+    y = 3 .+ 0.5 .* x .+ 0.8 .* randn(rng, n)
+    for (kernel, point) in ((ls_named_positions, ([0.3, 0.45, -0.2],)),
+                            (ls_untyped_positions, ([0.3, 0.45], -0.2)))
+        k = prepare(kernel; bound = (; x, y))
+        literal = prepare(kernel; bound = (; x, y), bound_statistics = false)
+        # The plate reads the fit: read as positions of the vector, the names
+        # were producers of the location, the guard of the later scale could
+        # not start before them, and the plate kept its rows.
+        @test length(_weighted_fits(k)) == 1
+        @test all(s -> s.fit.usable, _weighted_fits(k))
+        @test isempty(_weighted_fits(literal))
+        @test k(point...) ≈ literal(point...) rtol = 1e-12
+        _, grad = _value_gradient(k, point...)
+        _, ref = _value_gradient(literal, point...)
+        for (g, r) in zip(grad, ref)
+            @test collect(g) ≈ collect(r) rtol = 1e-10
         end
     end
 end

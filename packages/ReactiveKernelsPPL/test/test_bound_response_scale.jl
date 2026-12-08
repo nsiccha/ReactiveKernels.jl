@@ -97,10 +97,11 @@ end
     end
 
     @testset "written parameters" begin
-        # Base's `log` over a literal folds in the arm's closure, which stays.
+        # A written scale is prepared once. Its logarithm stays out of the
+        # row loop whether the selected arm remains a closure or is inlined.
         written = B.query(:(begin a ~ Normal(0, 1); y .~ Normal.(a, 0.2) end), (; y))
-        @test isempty(B.cached(written))
-        @test length(plate_body(only(B.plates(written))).recipes) == 1
+        @test any(v -> v isa Real && v ≈ log(0.2), B.cached(written))
+        @test last(B.scale_log_bindings(code_expr(written))) == 0
         @test Base.invokelatest(written, u) ≈
               logpdf(Normal(0, 1), u[1]) + sum(logpdf.(Normal(u[1], 0.2), y))
         # A written response's `log(y)` reads bound data alone.
@@ -112,6 +113,9 @@ end
         # Storing that value during preparation also avoids per-row work.
         student = :(begin a ~ Normal(0, 1); y .~ StudentT.(4.0, a, 0.2) end)
         q = B.query(student, (; y))
+        # The Student-t normalizer calls a special function on fixed degrees
+        # of freedom. A new sampler position can reuse the prepared value.
+        @test any(v -> v isa Real && v ≈ logpdf(TDist(4), 0.0), B.cached(q))
         outside, inside = B.scale_log_bindings(code_expr(q))
         @test outside > 0 || any(v -> v isa Real && v ≈ log(0.2), q.constants)
         @test inside == 0

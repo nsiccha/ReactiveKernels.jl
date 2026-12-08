@@ -218,6 +218,41 @@ end
         points = ([0.3, -0.4, 0.1, 0.5, -0.2, 0.3],))
 end
 
+# The forward law prepares the logarithm of every scale once and binds each
+# emission cell with the scale and with its logarithm. The cell's density reads
+# both: it divides by the scale and takes no exponential. A model of this shape
+# was a third slower while the cell converted the log scale instead.
+@testset "exponential emission cells read the scales and their logarithms" begin
+    data = (; s1 = streams[:, 1], s2 = streams[:, 2])
+    bound = bind_data(lower_rkppl(quote
+        theta1 ~ Dirichlet([4.0, 2.0])
+        theta2 ~ Dirichlet([2.0, 4.0])
+        phi1 ~ restricted(Normal(0, 1), 0, Inf)
+        phi2 ~ restricted(Normal(3, 1), phi1, Inf)
+        lambda1 ~ restricted(Normal(0, 1), 0, Inf)
+        lambda2 ~ restricted(Normal(3, 1), lambda1, Inf)
+        Gamma = permutedims(hcat(theta1, theta2))
+        scales = hcat(1 ./ [phi1, phi2], 1 ./ [lambda1, lambda2])
+        streams = hcat(s1, s2)
+        streams ~ LogDensity(exponential_hmm_logdensity, scales, Gamma, [1.0, 1.0])
+    end, data; mod = @__MODULE__, conditioned = (:s1,)), data)
+    built = build_kernel(bound)
+    likelihood = prepare_query(built, bound, :likelihood)
+    program = string(Base.remove_linenums!(ReactiveKernels.code_expr(likelihood)))
+    # Each cell reads one entry of the law's prepared scales and one of their
+    # logarithms (the values it binds have other names where the program
+    # evaluates the cell inline).
+    entry(prepared) = occursin(Regex("_hmm_at\\(var\"[^\"]*\\.log_emissions\\.$prepared\","), program)
+    @test entry("checked_scales")
+    @test entry("log_scales")
+    u = [0.3, -0.4, 0.1, 0.5, -0.2, 0.3]
+    c = constrain(built.layout, u)
+    @test Base.invokelatest(likelihood, u) ≈ path_sum((t, k) ->
+            logpdf(Exponential(1 / (c.phi1, c.phi2)[k]), streams[t, 1]) +
+            logpdf(Exponential(1 / (c.lambda1, c.lambda2)[k]), streams[t, 2]),
+        (i, j, t) -> rows(c.theta1, c.theta2)[i, j], [1.0, 1.0], size(streams, 1)) rtol=1e-11
+end
+
 @testset "two Gaussian streams with per-stream scales" begin
     check_model(quote
         theta1 ~ Dirichlet([4.0, 2.0])

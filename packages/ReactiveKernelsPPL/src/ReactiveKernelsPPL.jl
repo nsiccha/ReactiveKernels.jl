@@ -130,6 +130,7 @@ export prepare_filter, initialize_filter, filter_step, filter_stream,
 export prepare_filter_smc, tune_filter_smc, initialize_filter_smc
 export sampling_logdensity, sampling_geometry, sampling_fragment, LogDensity, ParameterGeometry
 export sampling_distribution_graph
+export observation_logdensity_split
 export RKPPLModel, RKPPLBoundModel, RKPPLSubmodel, lower_rkppl, condition, @rkppl, SurfaceLoweringError
 export marginalize, prepare_marginalized_latents, MarginalizedLatentQuery,
     marginalized_latent_draws, markov_chains

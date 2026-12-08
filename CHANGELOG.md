@@ -16,6 +16,235 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.586
+
+- A plate's checked loop calls a lazy branch whose arm holds a rebuilt branch
+  on concrete types. With bound observations, preparation rebuilds a branch
+  around the parts it computes from them and makes an arm it cuts there a
+  function of its own; a branch inside that arm which was rebuilt in turn (a
+  count law's density in the arm of a hurdle cell) was called there as one
+  object, which entered the generated branch call a second time beneath the
+  first. Julia's inference widens that recursion, so the cell's value was `Any`
+  in the checked loop and each cell boxed it. The arm's function now holds the
+  body of that call: the same condition, the same one arm, the same fallback
+  for a condition that is no `Bool`.
+- A plan leaves out a call's argument check where it proves the arguments:
+  each is declared with a subtype of the formal's type, or a selected check of
+  a call whose body holds this call asserts it. A typed local of an endpoint
+  (`z::Float64 = standardized(x)` in a law's `logpdf`) is declared under the
+  name the endpoint's body gives it (`logpdf__z`), as a typed local of any
+  kernel is, so a call that takes it is proven too. An endpoint's call of a
+  typed kernel with an owner value or such a local is guarded where the
+  endpoint's own graph is built, where neither carries a declaration; its
+  check ran in every cell of a plate over the object and kept the plate's
+  checked loop, and a plan that proves the arguments now drops it. Like a
+  caller's typed assignment of a call's result, such a local keeps its
+  conversion from that result: a plan lists it as one recipe (`logpdf__z`),
+  and the program shows the conversion. A check whose argument is not proven,
+  such as a `Matrix{Float32}` that reaches a `Matrix{Float64}` formal through
+  a middle kernel, still runs.
+
+- When several requested outputs share only supplied inputs, the planner
+  searches their independent recipe graphs separately. Preparing a density
+  catalogue with a choice of Normal formulas at each independent site no
+  longer explores combinations across sites. Recipes with shared computed
+  inputs or multiple requested outputs are still costed together.
+
+- A plate reduced by an additive fold is evaluated through the summed-plate
+  passes in more spellings than `sum(p)`: `sum(p; init = 0.0)`,
+  `sum(identity, p)`, `reduce(+, p)`, `mean(p)`, `dot(w, p)` with a dense
+  array of `Float32` or `Float64` weights, `logsumexp(p)`, a sum over a
+  matrix of cells and a sum of nested row sums. The cells are not
+  materialized. With bound operands identical cells are grouped and counted,
+  and `mean` divides by the original number of cells. Two selected totals of
+  one plate are computed in one traversal. A streamed `logsumexp` carries the
+  maximum and the remaining exponential mass, so tied cells keep their weights
+  in the derivative, and a cell of zero mass leaves both unchanged.
+  `foldl`, `reduce` with another operator, `sum(abs2, p)`, `prod`, `maximum`,
+  a seed of another type than the cells (`init = 0` over `Float64` cells),
+  `dot` with integer, complex or non-dense weights and a requested pointwise
+  output keep the authored reduction over the materialized cells.
+- The summed-plate factor pass decides a guard on shared values once per call
+  wherever the cell writes it: inside an expression as before, as a statement
+  of its own (`scale = s == 0 && x == mu ? 1.0 : s`) and as an eager `ifelse`
+  with one shared operand. A shared
+  condition is assumed only where every cell evaluates it. One written in a
+  branch arm or behind another short-circuit operand was evaluated once
+  before the loop: `xi > mu && (sqrt(s) > 1 && xi < 3)` raised `DomainError`
+  for a negative `s` when no cell exceeded `mu`.
+- A summed plate whose cells carry a written coefficient other than a sign
+  (`-0.5 * ((y - mu) / s)^2 - log(s)` with a scalar `mu`) again takes what its
+  cells share out of the sum: the scale's logarithm, the normalizing constant
+  and a decided guard. Each cell's term keeps the coefficient, so the sum of
+  unweighted squares, which can overflow where the weighted sum is finite, is
+  never formed. Since 0.1.493 such a plate kept its whole loop for that
+  reason, the shared terms included. A guard written as a statement of the
+  cell is read again where the cell's lowering writes its literal arm in
+  place of a call.
+- `prepare_ad` holds an input constant unless the active inputs determine it:
+  a parameter of a law can be differentiated with the observations held
+  constant, and one natural parameter beside the other (a Beta law's `a`
+  beside `b`, a Gamma law's shape beside its rate). Before, an input that
+  was merely reachable from an active one through the law's recipes was
+  refused (`inactive HAVE port … is transitively downstream of active
+  port …`). A parameter beside its own logarithm is still refused, because
+  either determines the other.
+- A function can declare the part of its work that only some of its arguments
+  decide, through a method of the internal `ReactiveKernels._rk_shared_part`;
+  the laws that standardize by a log scale declare their reciprocal scale
+  this way. In a plate whose cells all pass the same operands there, that
+  part is computed once before the cells, and a summed plate takes it out of
+  the sum where the call is a product with it. A call whose operands differ by
+  cell, one in a lazy branch of the cell and one outside a plate run as
+  written. A factor that the factor pass writes back into a cell with two
+  parts is computed once and used only while it is a normal number; the
+  plate's own loop runs otherwise. A LogNormal plate of two rows at their
+  location with a scale of 1e-160 returned `NaN`.
+- A difference of log-gammas whose arguments differ by a small whole count,
+  `loggamma(a + m) - loggamma(a)`, is evaluated as the logarithm of a rising
+  factorial where that is faster for both the value and its derivative
+  (`Float64` shapes below 256 with counts through 32), also inside a branch
+  arm that binding compiles. A shape of another number type keeps the
+  difference as written, with its result type. For shapes of at least 256 a
+  difference with a whole count of any size goes through the shared rising
+  factorial, which keeps
+  the increment where the two log-gammas cancel (0.1.431): at shape 2^60 the
+  subtraction returns zero for a count of one, and the new value agrees with
+  a 256-bit reference to 2e-15. The shared rising factorial that the count
+  laws call multiplies through 32 factors below a shape of 256 and takes the
+  two log-gammas beyond; from 256 on it multiplies through 64, and at a
+  shape beyond the product's range a whole count through 64 takes a
+  two-term series in place of the differenced Stirling expansion.
+- Rows that share bound keys are grouped once per binding by one stable
+  partition, read by gather runs, duplicate-row weighting (flat and nested)
+  and the grouped and the mixed least-squares statistics. A plate whose only
+  reader is its additive or log-sum-exp total is weighted by row multiplicity
+  when its rows
+  repeat in every bound vector the cell reads, in its gather indices and in
+  the bound inputs of pure row-wise producers of its live operands. Any bound
+  vector without offset axes is a key column, compared with `===` (labels,
+  `missing`, static vectors; numeric row arrays by content where the cell
+  only indexes them). A plate without gather runs under a sum is weighted
+  when `(n - groups) * max(1, cell cost) >= groups`: from two rows per
+  distinct row for a cell of one step, as before, and from fewer for a
+  costlier cell. Under a log-sum-exp total it is weighted from two rows per
+  distinct row, whatever its size and its cell, and below that when
+  `5 * (n - groups) >= groups + 35` (from 175 rows at 1.25 rows per distinct
+  row, from 36 rows at 1.5), where the exponentials it removes outweigh the
+  fixed cost of the weighted form. A plate whose gathers have runs is
+  weighted from two rows per distinct row, as before. A plate that bound
+  least-squares statistics replace at the binding, as written and weighted
+  alike, stays as written: its rows run only where the fit is refused, and
+  weighted they would bind compacted columns and row counts that every call
+  is handed without reading them (a regression of 1,192 rows, PosteriorDB
+  `earnings-logearn_logheight_male`: nine bound constants against five, and
+  65.3 ns per value with gradient against 62.5). A weighted plate keeps
+  gather runs over consecutive representatives with one key; before,
+  weighting dropped a plate's runs. Gather runs take any integer key type; a
+  `Bool` index, an offset axis and a unit range keep the flat loop. Rows are
+  never reordered, and a plate with an observable pointwise output keeps
+  every row.
+- `ReactiveKernels.kernel_input_port(object, output, operation)` returns the
+  owner port from which a pure unary call to `operation` produces `output`,
+  or `nothing`. The operation is matched by identity, in graph order, also on
+  a specialized kernel object. A law states a link-space input as such a
+  recipe.
+- `ReactiveKernels.@additive_endpoints total (live, offset) (fixed_input, ...)
+  @kernel definition` exposes two scalar projections of a kernel's `total`
+  endpoint: `offset` holds the additive terms that read only the listed
+  inputs, `live` the others. A law derives its `logkernel` and
+  `lognormalizer` from its authored `logpdf` this way.
+- `rk_expm1(x)` computes `exp(x) - 1` and shares one exponential between the
+  value and the reverse derivative.
+- In a plate branch that binding selects, a costly computation whose inputs
+  are all written literals is prepared once, as work over bound data already
+  was. A Student-t cell with written degrees of freedom and scale no longer
+  evaluates its normalizer on every call.
+- A bound Gaussian location can combine several coefficients gathered through
+  one index with shared scalar or matrix coefficients. A shared scalar can be
+  a fixed position of a live vector (`beta[1]`) or an element of a written
+  tuple. Binding uses the rows when a group's local design loses rank or the
+  local columns already explain a shared column.
+- Planning prunes a recipe route when an alternative already has every input
+  it needs, and bounds the work of comparing competing routes. The chosen
+  plans are unchanged.
+- With MutatingFunctions loaded, a prepared `cholesky` of a strided
+  `Hermitian` matrix, real or complex, reuses its factor storage, as a
+  `Symmetric` input did.
+- `js_source` iterates plates over homogeneous tuple axes with the broadcast
+  rules of native plates, applies the shared scalar rewrites to authored
+  recipes, and keeps each prepared kernel's rewrite setting. `jax_source`
+  applies those rewrites inside spliced endpoint calls.
+- A gradient prepared for a kernel with bound values no longer costs more for
+  an endpoint that a lazy branch arm calls in place. Such an endpoint is
+  prepared once where its caller is defined, and it was read as bound data:
+  its plan's arrays crossed the backend as hidden operands, the body rebuilt
+  it from them on every call, and the tables that hold it were part of the
+  differentiated callable, for every byte of which a reverse call pays
+  whether or not the arm runs. The prepared endpoint now stays in the table
+  and the callable reaches the backend as one reference. A regression model
+  whose density keeps a formula of its own for one arm took 157 ns per
+  gradient where its one-arm twin took 143, and takes the twin's time. The
+  operands of a gradient call are unchanged.
+- A scalar derivative rule over four inputs differentiates in reverse mode
+  with Enzyme whichever inputs are active. The adapter selected the cut of the
+  rule's graph from the activity pattern held as a value, which inference does
+  not resolve for a rule type of that size: with the first input inactive the
+  reverse pass ended in `fatal error in type inference (type bound)`. It now
+  reads the pattern from the argument types, as the adapter of the vector
+  rules does.
+- A prepared derivative of a plate whose operations carry data (a law's
+  derivative rule, a lazy branch with its arms) no longer pays a fixed cost
+  per call for them. The differentiated call held its tables of constants and
+  callables by value, a kilobyte or more for such a plate, and the backend's
+  compiled derivative received them with every call: the gradient of a plate
+  of one cell took about 70 ns where its arithmetic takes 6. The call now
+  holds both tables behind one reference. Values and derivatives are
+  unchanged.
+- An authored plate, `plate(...) do`, decides a cell's lazy branch once per
+  call also where the branch reads, as its whole condition, a `Bool` the cell
+  names (`positive::Bool = s > 0`) and no batched argument decides. Until now
+  it decided only a condition written over the plate's shared arguments
+  themselves, so a cell that named its test kept the branch in every cell.
+  The named value is computed where the plate computed it before: once, after
+  the statements ahead of it that no batched argument decides, and only for a
+  plate that has cells. The cells of an arm then run alone where every
+  statement of that arm stays in its place and every statement of the cell
+  still has a reader. An arm with work that no batched argument decides keeps
+  the cells as written, which run that work at the first cell that takes the
+  arm; so does an arm that does not read some statement of the cell, which
+  the cell runs whichever arm is taken; and so does a value that is not a
+  `Bool` when the plate runs. A value that only its own decision read is no
+  such statement, so a cell with two such branches has both decided. Results, exceptions and the order of calls are those
+  of the cell that keeps its branch. A condition that calls anything on the
+  value (`!positive`) and a value some batched argument decides keep their
+  branch in every cell. In an ordinary plate, a shared multiplication such
+  as `2s` before the condition can be computed before the selected traversal.
+- A summed plate whose cells run one at a time, because a cell calls a
+  function the compiler does not inline, calls the exponentials among its
+  invariants (the statements it runs once, above the row loop) and no longer
+  compiles them inline. A call then stands before the row loop, where the
+  compiler clears wide-register state once. Without one it did so before the
+  cell's call in every row: a Student-t plate over a shared log scale had
+  nine `vzeroupper` at the heads of its row loops, and has none. A plate
+  whose cells are vector code keeps its exponentials inline.
+- A non-allocating program (`prepare_nonallocating`, and the sampler RKPPL
+  prepares) no longer stores a composed vector because a plate schedules a
+  part of its cell by it. A plate that computes a part one lane decides once
+  per change of that lane (`a - 1` of the Beta law given `a`) asks the lane
+  whether it is an axis and whether its coordinate moved, and its loop
+  function takes the lane under its own name. The reader count of 0.1.432
+  took each of these for a read of the lane's entries, so a lane only the
+  plate reads was stored first: one more pass and one buffer per call. They
+  are counted as the shape queries they are, and both shapes of a Beta with a
+  logit mean stay entries the plate computes, as in the allocating program.
+- A non-allocating program negates a dense array into a buffer of its own:
+  `-x`, `-A` and `-(X * b)` no longer allocate the negated copy on every
+  call, with the same values (Julia defines the unary minus of an array as
+  its elementwise negation). The negation of a view, of a structured array
+  and of an array whose negation has another element type (`Bool`) is
+  Julia's call, as before.
+
 ## 0.1.585
 
 `cpp_source` translates a vector literal that is a value of its own in a

@@ -46,6 +46,84 @@ throwing_shared(x::Float64) = x < 0 ? error("shared second") : x
     return cells
 end
 
+# A kernel with two ports for one quantity, as a law has its rate and the
+# rate's logarithm. Entered at the logarithm it assigns its declared formal.
+@kernel twin_ports(rate::Float64) = begin
+    log_rate::Float64 = log(rate)
+    rate::Float64 = exp(log_rate)
+    logpdf(y::Float64)::Float64 = y * log_rate - rate
+end
+@kernel twin_rows(xs::Vector{Float64}, shift::Float64) = begin
+    cells = plate(xs) do x
+        linked = x + shift
+        twin_ports(; log_rate = linked).logpdf(x)
+    end
+    return cells
+end
+@kernel twin_throwing_rows(xs::Vector{Float64}) = begin
+    cells = plate(xs) do x
+        argument = throwing_argument(x)
+        twin_ports(; log_rate = argument).logpdf(x)
+    end
+    return cells
+end
+# The same kernel with a second formal that one statement of its body reads
+# alone: that statement does not wait for the other argument.
+@kernel twin_and_root(rate::Float64, other::Float64) = begin
+    log_rate::Float64 = log(rate)
+    rate::Float64 = exp(log_rate)
+    logpdf(y::Float64)::Float64 = y * log_rate - rate + sqrt(other)
+end
+@kernel twin_root_rows(xs::Vector{Float64}, shared::Float64) = begin
+    cells = plate(xs) do x
+        first = throwing_argument(x)
+        second = throwing_shared(shared)
+        twin_and_root(; log_rate = first, other = second).logpdf(x)
+    end
+    return cells
+end
+
+# A cell as a hurdle count regression has it: a lazy branch on the live
+# parameters, in its arm a branch on the observation, and in that one's arm a
+# law whose own density is a lazy branch. With the observations bound,
+# preparation rebuilds each branch around the parts it computes from them, the
+# law's inside the function of the arm that calls it. The typed rate gives the
+# cell a check of its own, so the plate has a checked loop.
+branch_log_normalizer(observed) = sum(log, 1:Int(observed); init = 0.0)
+@kernel branch_count_law(rate::Float64) = begin
+    log_rate::Float64 = log(rate)
+    rate::Float64 = exp(log_rate)
+    logpdf(observed::Real)::Float64 = begin
+        lp::Float64 = observed >= 0 ?
+            (observed == 0 ? -rate :
+                observed * log_rate - rate - branch_log_normalizer(observed)) : -Inf
+        lp
+    end
+end
+@kernel branch_count_rate(log_rate::Float64) = exp(log_rate)
+@kernel branch_rows(etas, ys, p0::Float64) = begin
+    cells = plate(etas, ys) do eta, y
+        rate = branch_count_rate(eta)
+        rate > 0 && ((p0 >= 0) & (p0 <= 1)) ?
+            (y == 0 ? log(p0) :
+                log1p(-p0) + branch_count_law(; log_rate = eta).logpdf(y) -
+                log(-expm1(-rate))) : -Inf
+    end
+    total = sum(cells)
+    return total
+end
+branch_reference(eta, y, p0) = y == 0 ? log(p0) :
+    log1p(-p0) + y * eta - exp(eta) - branch_log_normalizer(y) - log(-expm1(-exp(eta)))
+# `Float64` cells in a container the run-time guard does not read
+# (`_plate_guard_argument_type`): the checked loop runs for it.
+struct OpaqueProofVector <: AbstractVector{Float64}
+    values::Vector{Float64}
+end
+Base.size(x::OpaqueProofVector) = size(x.values)
+Base.IndexStyle(::Type{OpaqueProofVector}) = IndexLinear()
+Base.@propagate_inbounds Base.getindex(x::OpaqueProofVector, i::Int) = x.values[i]
+call_bytes(k, etas, p0) = @allocated k(etas, p0)
+
 cell(spec) = only(r.op.kernel.plan for r in plan(spec).recipes if r.op isa RK._AuthoredPlateOp)
 nodes(ex::Expr) = 1 + sum(nodes, ex.args; init = 0)
 nodes(ex) = 1
@@ -191,5 +269,72 @@ end
     @test occursin("argument first", error_text(() -> arguments([-1.0], -1.0)))
     @test occursin("shared second", error_text(() -> arguments([1.0], -1.0)))
     @test isempty(arguments(Float64[], -1.0))
+end
+
+# A formal the called kernel computes itself is checked inside the call. It is
+# no argument of the call, so it does not keep the checked loop: the call's
+# own check orders the recipe that produces it behind the call's arguments.
+@testset "a formal its own kernel computes leaves the argument order to the call" begin
+    inner = cell(twin_rows)
+    produced = [c for c in inner.checks if c.f isa RK._AuthoredInputCheck &&
+        !(RK.canon_id(inner.graph, c.input) in Set(RK.canon_id(inner.graph, v.id) for v in inner.have))]
+    # The plan does check the formal it computes.
+    @test !isempty(produced)
+    @test RK._plate_guards_ordered(inner)
+    @test RK._plate_guards_proven(inner, [Float64 for _ in inner.have])
+    k = prepare(twin_rows)
+    @test !occursin("_AuthoredCallCheck", string(code_expr(k)))
+    xs = [-0.5, 0.0, 0.75]
+    @test k(xs, 0.25) ≈ [x * (x + 0.25) - exp(x + 0.25) for x in xs] rtol = 1e-15
+    @test isempty(k(Float64[], 0.25))
+
+    # A call argument that can throw still comes before the body: every
+    # statement of the body reads it, the assignment of the formal among them.
+    @test RK._plate_guards_ordered(cell(twin_throwing_rows))
+    throwing = prepare(twin_throwing_rows)
+    @test occursin("argument first", error_text(() -> throwing([-1.0])))
+    @test throwing([0.5]) ≈ [0.25 - exp(0.5)]
+    # Two independent arguments that can throw, and a statement of the body
+    # that reads one of them alone: the call keeps its checked order, with or
+    # without a formal the kernel computes.
+    @test !RK._plate_guards_ordered(cell(twin_root_rows))
+    root = prepare(twin_root_rows)
+    @test occursin("argument first", error_text(() -> root([-1.0], -1.0)))
+    @test occursin("shared second", error_text(() -> root([1.0], -1.0)))
+    @test root([0.5], 4.0) ≈ [0.25 - exp(0.5) + 2.0]
+end
+
+# The checked loop calls the cell's branch as one object. A rebuilt branch that
+# an arm's function called as an object in turn entered the generated branch
+# call a second time beneath the first; Julia's inference widens that
+# recursion, so the cell's value was `Any` and every cell boxed it (two
+# allocations per cell). The arm's function now holds the body of that call
+# (`_partial_expand_rebuilt_branches`).
+@testset "the checked loop calls a branch whose arm holds a rebuilt branch on concrete types" begin
+    @test RK._plate_guard_argument_type(OpaqueProofVector) === Any
+    backend = AutoEnzyme(; mode = Enzyme.Reverse)
+    for n in (0, 6, 60)
+        ys = [mod(i, 4) for i in 1:n]
+        etas = [0.1 * mod(i, 7) - 0.2 for i in 1:n]
+        opaque = OpaqueProofVector(etas)
+        k = prepare(branch_rows; bound = (ys = ys,))
+        # The cell's check is not proven for an undeclared operand: the program
+        # keeps the checked loop beside the loop without checks.
+        @test occursin("_AuthoredCallCheck", string(code_expr(k)))
+        expected = sum(Float64[branch_reference(eta, y, 0.3) for (eta, y) in zip(etas, ys)])
+        @test k(etas, 0.3) ≈ expected rtol = 1e-14
+        @test k(opaque, 0.3) ≈ expected rtol = 1e-14
+        call_bytes(k, etas, 0.3), call_bytes(k, opaque, 0.3)
+        @test call_bytes(k, etas, 0.3) == 0
+        @test call_bytes(k, opaque, 0.3) == 0
+        # Its derivative and its check are those of the loop without checks.
+        slope = count(iszero, ys) / 0.3 - count(!iszero, ys) / 0.7
+        @test ad_gradient(prepare_ad(k, backend, etas, 0.3; active = :p0), etas, 0.3) ≈ slope
+        @test ad_gradient(prepare_ad(k, backend, opaque, 0.3; active = :p0), opaque, 0.3) ≈ slope
+        n == 0 && continue
+        @test_throws MethodError k(Float32.(etas), 0.3)
+        @test k(etas, 1.5) == -Inf
+        @test k(opaque, 1.5) == -Inf
+    end
 end
 end

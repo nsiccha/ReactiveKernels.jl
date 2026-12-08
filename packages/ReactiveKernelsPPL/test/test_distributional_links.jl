@@ -151,6 +151,47 @@ end
 
     x = [-0.4, 0.1, 0.6]
     y = [0.7, 1.2, 2.3]
+    @testset "named and inline scale predictors retain the same link" begin
+        for named in (true, false)
+            ast = quote
+                a ~ Normal(0, 1)
+                b ~ Normal(0, 1)
+            end
+            inner = :(a .+ b .* x)
+            named && push!(ast.args, :(scale_eta = $inner))
+            arg = named ? :scale_eta : inner
+            push!(ast.args, :(y .~ Normal.(0, Base.exp.($arg))))
+            model = _distributional_model(ast, (; x, y))
+            ref = only(model.plan.responses).scale
+            @test ref isa ScalePredictorRef
+            @test ref.link === LogLink
+            oracle = u -> sum(logpdf.(Normal.(0, exp.(u[1] .+ u[2] .* x)), y)) +
+                sum(logpdf.(Normal(), u))
+            _distributional_check(model, oracle, [0.2, -0.3])
+        end
+    end
+    # A definition the model names is one value. The law that takes it as a
+    # scale reads its argument in link space, and the response that takes it
+    # as a location reads `s`, the inverse link over that same argument.
+    @testset "a named inverse link also supplies its natural value to another response" begin
+        ast = quote
+            a ~ Normal(0, 1)
+            b ~ Normal(0, 1)
+            eta_s = a .+ b .* x
+            s = exp.(eta_s)
+            y .~ Normal.(0, s)
+            z .~ Normal.(s, 1)
+        end
+        z = [0.3, 0.8, 1.7]
+        model = _distributional_model(ast, (; x, y, z); conditioned = (:y, :z))
+        @test first(model.plan.responses).scale == ScalePredictorRef(:eta_s, LogLink)
+        oracle = u -> begin
+            s = exp.(u[1] .+ u[2] .* x)
+            sum(logpdf.(Normal.(0, s), y)) + sum(logpdf.(Normal.(s, 1), z)) +
+                sum(logpdf.(Normal(), u))
+        end
+        _distributional_check(model, oracle, [0.2, -0.3])
+    end
     @testset "one value in location, scale and nu" begin
         fixture = _distributional_shared_fixture(3)
         model = _distributional_model(fixture.ast, fixture.data)

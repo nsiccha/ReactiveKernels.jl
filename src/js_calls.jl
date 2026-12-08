@@ -15,7 +15,7 @@ const _JS_FAMILY_FUNCTIONS = (
     hvcat, hcat, Base.typed_hvcat, Base.typed_hcat, _native_hvcat, _native_hcat, setindex!,
     collect, reduce, sum, maximum, minimum, count, any, all, isempty, argmin, argmax, findmin, findmax, filter,
     Base.Iterators.filter, Core.kwcall,
-    vec, LinearAlgebra.diag, transpose, adjoint, permutedims, *, /, +, -, prod, zeros, ones, fill,
+    vec, LinearAlgebra.dot, LinearAlgebra.diag, transpose, adjoint, permutedims, *, /, +, -, prod, zeros, ones, fill,
     findfirst, findlast, isnothing, merge, abs2, _JS_FIX2_COMPARISONS...)
 
 for F in _JS_FAMILY_FUNCTIONS

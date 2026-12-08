@@ -3,6 +3,8 @@ import Enzyme
 import LinearAlgebra
 using InteractiveUtils: code_llvm
 using ReactiveKernelsDistributionKernels.DistributionKernelSources: bernoulli
+import ReactiveKernelsDistributionKernels.DistributionKernelSources as BoundaryLaws
+import SpecialFunctions
 
 include("test_authored_plate_chains_ad.jl")
 include("test_plate_fusion_reconvergence_ad.jl")
@@ -388,6 +390,92 @@ _test_ad_backend_value_gradient_allocated(prepared, gradient, q, data) =
             kernel, TEST_AD_BACKEND, 3.0, 2.0;
             active = :active_derived,
         ) ≈ 4.0
+
+        # Determined means computable, not reachable. A graph that holds two
+        # coordinates of one quantity links its inputs through recipes that
+        # need both: `second_part` is reachable from `first_part`, and no
+        # recipe computes it without reading it. Each stays an input of its
+        # own beside the other.
+        graph = Graph()
+        first_part = value!(graph, :first_part, Float64)
+        second_part = value!(graph, :second_part, Float64)
+        whole = value!(graph, :whole, Float64)
+        share = value!(graph, :share, Float64)
+        density = value!(graph, :density, Float64)
+        add!(graph, (first_part, second_part) => whole, +)
+        add!(graph, (first_part, whole) => share, /)
+        add!(graph, (whole, share) => second_part, (w, s) -> w * (1 - s))
+        add!(graph, (first_part, second_part) => density, (p, q) -> p^2 * q)
+        kernel = prepare(graph; have = (first_part, second_part), want = density)
+        @test ad_gradient(kernel, TEST_AD_BACKEND, 2.0, 3.0; active = :first_part) ≈ 12.0
+        @test ad_gradient(kernel, TEST_AD_BACKEND, 2.0, 3.0; active = :second_part) ≈ 4.0
+    end
+
+    # The laws hold such graphs. A Beta law knows its mean and precision
+    # (`precision = a + b`, `b = precision * (1 - mu)`), a Gamma law its mean
+    # (`rate = shape / mu`, `mu = shape / rate`), and a location-scale law
+    # inverts its standardization (`x = location + scale * z`). One natural
+    # parameter is differentiated with the other held constant, and a scale
+    # with the observations held constant, which is the ordinary case. A
+    # parameter beside its own logarithm stays refused: either determines the
+    # other.
+    @testset "a law's parameter is active beside its other inputs" begin
+        digamma = SpecialFunctions.digamma
+        function gradient(law, have, inputs, active)
+            kernel = plate(getproperty(law, :logpdf); have, want = :logpdf,
+                batched = (first(have),))
+            arguments = map(name -> getproperty(inputs, name), have)
+            prepared = prepare_ad(kernel, TEST_AD_BACKEND, arguments...; active)
+            ad_gradient(prepared, arguments...)
+        end
+        refused(law, have, inputs, active) = try
+            gradient(law, have, inputs, active)
+            ""
+        catch exception
+            exception isa ArgumentError || rethrow()
+            sprint(showerror, exception)
+        end
+
+        x = [0.2, 0.55, 0.7, 0.35]
+        a, b = 2.5, 1.5
+        @test gradient(BoundaryLaws.beta, (:x, :a, :b), (; x, a, b), :a) ≈
+              sum(log, x) - 4 * digamma(a) + 4 * digamma(a + b)
+        @test gradient(BoundaryLaws.beta, (:x, :a, :b), (; x, a, b), :b) ≈
+              sum(log1p, -x) - 4 * digamma(b) + 4 * digamma(a + b)
+
+        y = [0.4, 1.3, 2.2, 0.9]
+        shape, rate = 2.5, 1.7
+        @test gradient(BoundaryLaws.gamma, (:x, :shape, :rate), (; x = y, shape, rate), :shape) ≈
+              sum(log, y) + 4 * log(rate) - 4 * digamma(shape)
+        @test gradient(BoundaryLaws.gamma, (:x, :shape, :rate), (; x = y, shape, rate), :rate) ≈
+              4 * shape / rate - sum(y)
+
+        counts = [0, 3, 5, 2]
+        n, alpha, beta = 5, 1.4, 2.3
+        @test gradient(BoundaryLaws.beta_binomial, (:observed, :n, :alpha, :beta),
+                  (; observed = counts, n, alpha, beta), :alpha) ≈
+              sum(digamma, counts .+ alpha) - 4 * digamma(n + alpha + beta) -
+              4 * digamma(alpha) + 4 * digamma(alpha + beta)
+
+        # The observation of a location-scale law is reachable from its scale
+        # through the inverse of the standardization, and not computable
+        # without the observation itself.
+        r = [0.4, -1.3, 0.7, 2.2]
+        location, scale = 0.3, 1.2
+        @test gradient(BoundaryLaws.normal, (:x, :location, :scale), (; x = r, location, scale), :scale) ≈
+              sum(@. -1 / scale + (r - location)^2 / scale^3)
+        @test gradient(BoundaryLaws.cauchy, (:x, :location, :scale), (; x = r, location, scale), :scale) ≈
+              sum(@. -1 / scale + 2 * (r - location)^2 /
+                  (scale^3 * (1 + ((r - location) / scale)^2)))
+
+        both = (; x = r, location, scale, log_scale = log(scale))
+        message = refused(BoundaryLaws.normal, (:x, :location, :scale, :log_scale), both, :scale)
+        @test occursin(":log_scale", message) && occursin("transitively downstream", message)
+        message = refused(BoundaryLaws.normal, (:x, :location, :scale, :log_scale), both, :log_scale)
+        @test occursin(":scale", message) && occursin("transitively downstream", message)
+        message = refused(BoundaryLaws.gamma, (:x, :shape, :rate, :log_rate),
+            (; x = y, shape, rate, log_rate = log(rate)), :rate)
+        @test occursin(":log_rate", message) && occursin("transitively downstream", message)
     end
 
     @testset "structured active storage and prepared reverse pullbacks" begin
@@ -579,6 +667,30 @@ _test_ad_backend_value_gradient_allocated(prepared, gradient, q, data) =
         # direct backend call; on runtimes where the backend is allocation-free,
         # this remains the original exact zero-allocation sentinel.
         @test rk_allocated <= backend_allocated
+    end
+
+    @testset "the differentiated call holds its operation tables behind one reference" begin
+        # An operation that carries data, here a lazy branch with its arms,
+        # makes the tables of constants and callables a by-value aggregate.
+        # Handed to the backend's compiled derivative with every call, it cost
+        # the gradient of a plate of one cell tens of nanoseconds more than
+        # its arithmetic. The call object is one reference wider than its
+        # native body, whatever the tables hold.
+        @kernel guarded_objective(q::Vector{Float64}, scale::Float64) = begin
+            pointwise = plate(q, scale) do qi, s
+                s > 0 ? qi * s - 0.5 * qi^2 : -Inf
+            end
+            objective::Float64 = sum(pointwise)
+        end
+        kernel = prepare(guarded_objective; have = (:q, :scale), want = :objective)
+        q = [0.2, -0.4, 0.7]
+        prepared = prepare_ad(kernel, TEST_AD_BACKEND, q, 1.5; active = :q)
+        call = prepared.call
+        @test call isa ReactiveKernels._ADNativeKernelCall
+        @test sizeof(typeof(call.constants)) + sizeof(typeof(call.callables)) > sizeof(Int)
+        @test sizeof(typeof(call)) <= sizeof(typeof(call.native)) + sizeof(Int)
+        @test ad_gradient(prepared, q, 1.5) ≈ 1.5 .- q
+        @test ad_gradient(prepared, q, -1.5) == zero(q)
     end
 
     @testset "authored plate AD: captured enclosing parameters" begin

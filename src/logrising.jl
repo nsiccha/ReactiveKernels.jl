@@ -1,15 +1,16 @@
 # The log rising factorial log((a)_m) = loggamma(a + m) - loggamma(a): the
 # shape-plus-count difference of the overdispersed count laws (beta-binomial,
 # negative binomial, Dirichlet-multinomial). For a whole count
-# 0 <= m <= _LOGRISING_PRODUCT_MAX it is log Π_{j<m} (a + j), and its partial
-# in `a`, Σ_{j<m} 1/(a + j) = P'/P, comes from the same pass. Each chunk
-# carries four interleaved product/derivative recurrences and costs one
-# `log` and one division. Outside that range a shape of at least
-# _LOGRISING_STIRLING_MIN takes the differenced Stirling expansion below,
-# where subtracting two log-gammas or digammas loses the increment; other
-# counts and shapes take the `loggamma`/`digamma` difference. The partial in
-# `m` is digamma(a + m); a count is data, so ordinary AD selects only the
-# `a` cut.
+# 0 <= m <= _LOGRISING_PRODUCT_MAX it is log Π_{j<m} (a + j), with partial
+# Σ_{j<m} 1/(a + j). In the ordinary shape range each chunk carries four
+# interleaved product/derivative recurrences and costs one log and one
+# division. For large shapes, both values use the summed log1p correction
+# below. Longer whole counts, and fractional counts, of a shape of at least
+# _LOGRISING_STIRLING_MIN use a differenced Stirling expansion, where
+# subtracting the two log-gammas or digammas loses the increment; other
+# counts and shapes take the `loggamma`/`digamma` difference.
+# The partial in `m` is digamma(a + m). A count is data, so ordinary AD
+# selects only the `a` cut.
 # These are algorithm-selection thresholds, justified by the product overflow
 # and Stirling remainder bounds below, not model configuration or input sizes.
 # Record their single source so every backend can read the same owned primal.
@@ -17,12 +18,28 @@
 @_record_source @inline _logrising_shape_max() = 1073741824.0
 @_record_source @inline _logrising_float32_max() = floatmax(Float32)
 @_record_source @inline _logrising_stirling_min() = 256
+# For all admitted counts, (m/a)^3 <= eps(T)/8 beyond these thresholds:
+# 2 * _logrising_product_max() / cbrt(eps(T)) for Float64 and for Float32,
+# written out as the literals every backend reads. Both are Float64 (the
+# second is the Float32 threshold exactly), so the selection below has one
+# type in both arms; a Float32 shape compares with it exactly.
+@_record_source @inline _logrising_large64() = 2.113796759703306e7
+@_record_source @inline _logrising_large32() = 26007.978515625
 
 # Keep the existing native aliases for consumers of these internal names.
 const _LOGRISING_PRODUCT_MAX = _logrising_product_max()
 const _LOGRISING_SHAPE_MAX = _logrising_shape_max()
 const _LOGRISING_FLOAT32_MAX = _logrising_float32_max()
 const _LOGRISING_STIRLING_MIN = _logrising_stirling_min()
+const _LOGRISING_LARGE64 = _logrising_large64()
+const _LOGRISING_LARGE32 = Float32(_logrising_large32())
+
+@_record_source @inline _logrising_product_limit(a) = _logrising_shape_max()
+@_record_source @inline _logrising_product_limit(a::Union{Float32, Float64}) =
+    floatmax(a) > _logrising_float32_max() ? _logrising_large64() : _logrising_large32()
+@_record_source @inline _logrising_large_shape(a) = false
+@_record_source @inline _logrising_large_shape(a::Union{Float32, Float64}) =
+    a > _logrising_product_limit(a)
 
 # Subtract the Stirling expansions (DLMF 5.11.1–2) at a and a+m. log1p(m/a)
 # retains their separation even if a+m rounds to a. The correction uses
@@ -45,6 +62,22 @@ const _LOGRISING_STIRLING_MIN = _logrising_stirling_min()
     value = q * (log(a) - one(a) + growth) + (a - half) * growth - correction
     slope = partial ? growth + d * (half + (lo + hi) * (twelfth - squares / 120)) : zero(a)
     return value, slope
+end
+
+# For a bounded count, write log(a+j) as log(a) + log1p(j/a). Summing the
+# first two correction terms gives q*u*(1/2-v/12), with u=(q-1)/a and v=(2q-1)/a.
+# The omitted value is bounded by q*(q/a)^3/3. The reciprocal expansion
+# for the shape partial has relative remainder at most (1+q/a)*(q/a)^3.
+# Both are below floating-point rounding in the admitted large-shape range.
+@_record_source @inline function _logrising_large(a, m, partial::Bool)
+    m > _logrising_product_max() && return _logrising_stirling(a, m, partial)
+    m == 0 && return (zero(a), zero(a))
+    q = zero(a) + m
+    u = (q - 1) / a
+    v = (2 * q - 1) / a
+    correction = (q * u) * (one(a) / 2 - v / 12)
+    slope = partial ? (q / a) * (one(a) - u / 2 + (u * v) / 6) : zero(a)
+    return q * log(a) + correction, slope
 end
 
 # The product runs over a fixed _LOGRISING_PRODUCT_MAX = 64 factors a + j:
@@ -143,13 +176,36 @@ function _logrising_gamma_value end
 function _logrising_gamma_difference end
 function _logrising_count_partial end
 
-@_record_source @inline function _logrising_product_domain(a, m)
-    return (m >= 0) & (m <= _logrising_product_max()) & (m == floor(m)) &
-        (a > 0) & (a <= _logrising_shape_max())
+@_record_source @inline _logrising_count_domain(m) =
+    (m >= 0) & (m <= _logrising_product_max()) & (m == floor(m))
+@_record_source @inline _logrising_product_domain(a, m) =
+    _logrising_count_domain(m) & (a > 0) & (a <= _logrising_product_limit(a))
+@_record_source @inline _logrising_large_domain(a, m) =
+    _logrising_large_shape(a) & isfinite(a) & _logrising_count_domain(m)
+@_record_source @inline function _logrising_large_domain(
+        a::T, m::Union{T,Base.BitInteger}) where {T<:Union{Float32,Float64}}
+    return (a >= _logrising_stirling_min()) & isfinite(a) &
+        (m >= 0) & (m == floor(m)) & isfinite(zero(a) + m)
 end
 
+# Below `_LOGRISING_STIRLING_MIN` the product runs through one chunk of
+# `_LOGRISING_SHORT_MAX` factors, which costs one logarithm and is no slower
+# than two log-gammas whatever the counts. A second chunk is slower for the
+# value where the counts vary from cell to cell, so a longer count takes the
+# two log-gammas, which are accurate at these shapes. From
+# `_LOGRISING_STIRLING_MIN` on, their difference starts to lose the increment
+# and the product keeps the whole range. The value and the value with its
+# slope use one range, so both return the same value.
+@_record_source @inline _logrising_short_max() = 32
+const _LOGRISING_SHORT_MAX = _logrising_short_max()
+@_record_source @inline _logrising_multiply_domain(a, m) =
+    _logrising_product_domain(a, m) &
+        ((m <= _logrising_short_max()) | (a >= _logrising_stirling_min()))
+
 # The expansion holds for any finite count m >= 0 once both a and a + m are
-# at least _LOGRISING_STIRLING_MIN; whole counts are not required.
+# at least _LOGRISING_STIRLING_MIN; whole counts are not required. It takes
+# what `_logrising_large_domain` leaves: a fractional count, and a shape of a
+# number type that has no large-shape threshold of its own.
 @_record_source @inline function _logrising_stirling_domain(a, m)
     return (a >= _logrising_stirling_min()) & isfinite(a) &
         (m >= 0) & isfinite(zero(a) + m)
@@ -158,21 +214,23 @@ end
 # The product reads `count`, zero off its domain, so an evaluation of both
 # arms (a vectorized backend's select) multiplies no factor out of range.
 @_record_source @inline function _logrising_value(a, m)
-    product = _logrising_product_domain(a, m)
+    product = _logrising_multiply_domain(a, m)
     count = product ? m : zero(m)
     rising = first(_logrising_product(a, count, false))
-    return product ? rising : (_logrising_stirling_domain(a, m) ?
-        first(_logrising_stirling(a, m, false)) : _logrising_gamma_value(a, m))
+    return product ? rising : (_logrising_large_domain(a, m) ?
+        first(_logrising_large(a, m, false)) : (_logrising_stirling_domain(a, m) ?
+            first(_logrising_stirling(a, m, false)) : _logrising_gamma_value(a, m)))
 end
 
 # Keep the gamma partial outside the primal's reachable call graph. Backends
 # that emit only values need not translate an unused digamma calculation.
 @_record_source @inline function _logrising_joint(a, m)
-    product = _logrising_product_domain(a, m)
+    product = _logrising_multiply_domain(a, m)
     count = product ? m : zero(m)
     rising = _logrising_product(a, count, true)
-    return product ? rising : (_logrising_stirling_domain(a, m) ?
-        _logrising_stirling(a, m, true) : _logrising_gamma_difference(a, m))
+    return product ? rising : (_logrising_large_domain(a, m) ?
+        _logrising_large(a, m, true) : (_logrising_stirling_domain(a, m) ?
+            _logrising_stirling(a, m, true) : _logrising_gamma_difference(a, m)))
 end
 
 # Shapes retain their arithmetic type (including Float32's shorter product
@@ -187,3 +245,41 @@ end
 const _rk_logrising = scalar_derivative_rule(
     _rk_logrising_graph; primal = :y, partials = (a = :dy_da, m = :dy_dm),
     name = :logrising)
+
+# The fallback preserves the authored additions and subtractions for types
+# with their own arithmetic, and the evaluation order of any domain errors.
+@_record_source @inline function _gamma_increment_literal(f::F, a, m, count_first, reverse) where {F}
+    if reverse
+        low = f(a)
+        return low - f(count_first ? m + a : a + m)
+    end
+    return f(count_first ? m + a : a + m) - f(a)
+end
+
+@_record_source @inline _rk_gamma_increment(f::F, a, m, count_first, reverse) where {F} =
+    _gamma_increment_literal(f, a, m, count_first, reverse)
+
+# The cutoff includes the cost of chunking the product.
+@_record_source @inline _gamma_increment_affordable(a::Float64, m) = m <= 32
+
+# A literal difference can lose the increment on either side of the product
+# cutoff. Go through the shared graph for these shapes, also on the reverse path.
+@_record_source function _gamma_increment_fallback(f::F, a, m, count_first, reverse) where {F}
+    if _logrising_large_domain(a, m)
+        step = _rk_logrising(a, m)
+        return reverse ? zero(step) - step : step
+    end
+    return _gamma_increment_literal(f, a, m, count_first, reverse)
+end
+
+# Only a Float64 shape takes the shared graph: it publishes Float64 values and
+# partials whatever the shape's type (0.1.444), so a shape of another number
+# type keeps the authored difference, with its result type and its errors.
+@_record_source @inline function _rk_gamma_increment(f::F, a::Float64,
+        m::Union{Float64,Base.BitInteger}, count_first, reverse) where {F}
+    # Off support the reverse spelling evaluates the unshifted gamma first.
+    _gamma_increment_affordable(a, m) && (!reverse || a > 0) ||
+        return _gamma_increment_fallback(f, a, m, count_first, reverse)
+    step = _rk_logrising(a, m)
+    return reverse ? zero(step) - step : step
+end

@@ -14,6 +14,38 @@ const ExtremeValue = Laws.gumbel
     logpdf(y::Float64)::Float64 = student_t(exp(logdf), location, scale).logpdf(y)
 end
 
+# `y::Real`: a declared argument type constrains its value without conversion
+# (ReactiveKernels 0.1.443), and the test below binds Float32 observations too.
+# The owned Normal takes a Float64.
+ReactiveKernels.@additive_endpoints logpdf (logkernel, lognormalizer) (y,) @kernel transformed_normal(location::Float64, scale::Float64) = begin
+    logpdf(y::Real)::Float64 =
+        Laws.normal(location, scale).logpdf(1.0 * asinh(y)) - log(hypot(1.0, y))
+end
+ReactiveKernelsPPL.observation_logdensity_split(law::typeof(transformed_normal), ::Type{Float64}) =
+    law === transformed_normal
+
+@testset "a location-scale law supplies its observation-only split" begin
+    @test observation_logdensity_split(Laws.lognormal, Float64)
+    @test !observation_logdensity_split(transformed_normal, Float32)
+    @test !observation_logdensity_split(Laws.lognormal, Rational{Int})
+    model = @rkppl begin
+        a ~ Normal(0, 1)
+        y .~ transformed_normal.(a, 1.0)
+    end
+    u = [0.2]
+    for (data, folds) in (([-2.0, 0.0, 1.5], true), (Float32[-2, 0, 1.5], false))
+        fit = model() | (; y = data)
+        q = prepare_sampler(build_kernel(fit), fit, u; backend = AutoEnzyme(; mode = Enzyme.Reverse))
+        value, gradient = sampler_value_and_gradient!(q, zero(u), u)
+        @test any(r -> r.op isa ReactiveKernels._BoundConstant &&
+            any(v -> startswith(string(v.name), "_ppl_lnorm_"), r.outputs), q.kernel.plan.recipes) == folds
+        expected = D.logpdf(D.Normal(), only(u)) +
+            sum(y -> D.logpdf(D.Normal(only(u), 1.0), asinh(y)) - log(hypot(1.0, y)), data)
+        @test value ≈ expected rtol=1e-7
+        @test only(gradient) ≈ sum(asinh.(data) .- only(u)) - only(u) rtol=1e-6
+    end
+end
+
 const backend = AutoEnzyme(; mode = Enzyme.Reverse)
 
 function check_response(head, distribution, x, y; standardized = false)

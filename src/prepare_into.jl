@@ -35,7 +35,8 @@ function _into_program(k::PreparedKernel)
     deferred === nothing && return k
     ast = Expr(:function, signature, Expr(:block, body.args[1:end-2]..., Expr(:return, deferred)))
     _prepared_kernel(compile(ast), k.constants, k.callables, k.inputs, k.outputs,
-                     k.plan, ast, k.lowered_recipes; exact_signature = _exact_signature(k))
+                     k.plan, ast, k.lowered_recipes; exact_signature = _exact_signature(k),
+                     simplify = k.simplify)
 end
 
 mutable struct _IntoScratch{S,K}

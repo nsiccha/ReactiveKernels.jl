@@ -1682,35 +1682,39 @@ end
     end
 end
 
-# A law's term on a value computed outside it: native reads `a` for
-# `Normal(0, s)`'s `log(s)` of `s = exp(a)`. In JAX the cell's arm calls the
-# law's endpoint, which is translated from its compiled lowered code, and the
-# stable rewrites do not read lowered code yet, so where `exp(a)` overflows the
-# module gives -Inf (docs/src/jax.md, "Stable rewrites").
-@testset "jax_source(built, plan): stable rewrites in a law's term" begin
-    plan = (@rkppl(begin
+# The Normal law reads the log scale of a scale written through `exp`, so both
+# backends keep the density where constructing the scale would overflow. That
+# holds for the link written in the slot and for a scale the model names,
+# which is split into its argument and the link.
+@testset "jax_source(built, plan): an exponential scale in the Normal tail" begin
+    inline = @rkppl begin
+        a ~ Normal(0, 1)
+        y .~ Normal.(0, exp(a))
+    end
+    named = @rkppl begin
         a ~ Normal(0, 1)
         s = exp(a)
         y .~ Normal.(0, s)
-    end))() | (; y = [0.1, -0.3])
-    built = build_kernel(plan)
-    src = jax_source(built, plan)
-    query = prepare_query(built, plan, :sampler)
-    # Where `exp(a)` overflows, native reads `a` for `log(s)` and stays finite,
-    # also behind the law's Float64 port `1.0 * s` in its guarded plate cell
-    # (todo 0y7sma9).
-    @test query([800.0]) ≈ -0.5 * log(2π) - 0.5 * 800.0^2 + 2 * (-0.5 * log(2π) - 800.0) rtol = 1e-12
-    if rk_jax_available()
-        r = rk_jax_evaluate(src, "log_density", ([1.0], jax_raw_data(plan, src)...);
-                            grad = true, prepare = true)
-        @test r.value ≈ query([1.0]) rtol = 1e-12
-        @test r.grad ≈ rk_fd_gradient(query, [1.0]) rtol = 1e-6
-        r = rk_jax_evaluate(src, "log_density", ([800.0], jax_raw_data(plan, src)...);
-                            grad = true, prepare = true)
-        # The module translates the law's endpoint from its compiled code,
-        # which the rewrites do not read yet (`docs/src/jax-runtime.md`,
-        # "Stable rewrites"), so it is -Inf there.
-        @test_broken isfinite(r.value)
+    end
+    # The sum of squared standardized observations rounds to zero.
+    expected = -1.5 * log(2pi) - 800.0^2 / 2 - 2 * 800.0
+    for model in (inline, named)
+        plan = model() | (; y = [0.1, -0.3])
+        @test only(plan.responses).scale isa ReactiveKernelsPPL.ScalePredictorRef
+        built = build_kernel(plan)
+        src = jax_source(built, plan)
+        query = prepare_query(built, plan, :sampler)
+        @test query([800.0]) ≈ expected rtol = 1e-12
+        if rk_jax_available()
+            r = rk_jax_evaluate(src, "log_density", ([1.0], jax_raw_data(plan, src)...);
+                                grad = true, prepare = true)
+            @test r.value ≈ query([1.0]) rtol = 1e-12
+            @test r.grad ≈ rk_fd_gradient(query, [1.0]) rtol = 1e-6
+            r = rk_jax_evaluate(src, "log_density", ([800.0], jax_raw_data(plan, src)...);
+                                grad = true, prepare = true)
+            @test r.value ≈ expected rtol = 1e-12
+            @test only(r.grad) ≈ -802.0 rtol = 1e-12
+        end
     end
 end
 

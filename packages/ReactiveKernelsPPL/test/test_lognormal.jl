@@ -278,3 +278,45 @@ _ln_sb_vec(names, pairs) = [Dict(pairs)[n] for n in names]
         @test maximum(abs.(g .- want)) < 1e-10
     end
 end
+
+@testset "LogNormal sampler folds its observation Jacobian" begin
+    prog = quote
+        a ~ Normal(0, 1)
+        b ~ Normal(0, 1)
+        mu = a .+ b .* x
+        y .~ LogNormal.(mu, 0.7)
+    end
+    for observed in (_LN_Y, 2 .* _LN_Y, Float64[], [Inf])
+        predictor = _LN_X[1:length(observed)]
+        cols = Dict{Symbol,AbstractVector}(:x => predictor, :y => observed)
+        bound, built, _, _ = _ln_query(prog, cols)
+        u = [0.3, -0.2]
+        q = prepare_sampler(built, bound, u; backend = _GEN_BACKEND)
+        oracle = logpdf.(LogNormal.(u[1] .+ u[2] .* predictor, 0.7), observed)
+        @test q(u) ≈ sum(oracle) + sum(logpdf.(Normal(), u))
+        pw = prepare_query(built, bound, :pointwise)
+        @test only(values(pw(u))) ≈ oracle
+        if !isempty(observed) && all(isfinite, observed)
+            @test any(r -> r.op isa ReactiveKernels._BoundConstant &&
+                any(v -> startswith(string(v.name), "_ppl_lnorm_"), r.outputs), q.kernel.plan.recipes)
+            dmu = (log.(observed) .- u[1] .- u[2] .* predictor) ./ 0.7^2
+            g = similar(u)
+            sampler_value_and_gradient!(q, g, u)
+            @test g ≈ [sum(dmu), sum(dmu .* predictor)] .- u
+        end
+    end
+end
+
+@testset "LogNormal weights multiply the complete cell" begin
+    weighted = quote
+        a ~ Normal(0, 1)
+        y .~ weighted.(LogNormal.(a, sd), w)
+    end
+    cols = Dict{Symbol,AbstractVector}(:y => [exp(-500.0)], :sd => [exp(500.0)],
+                                      :w => [4e306])
+    bound, built, _, _ = _ln_query(weighted, cols)
+    likelihood = prepare_query(built, bound, :likelihood)
+    expected = only(cols[:w]) * logpdf(LogNormal(-500.0, exp(500.0)), only(cols[:y]))
+    @test isfinite(expected)
+    @test likelihood([-500.0]) ≈ expected
+end

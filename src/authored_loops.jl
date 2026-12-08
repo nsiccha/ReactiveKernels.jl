@@ -382,7 +382,7 @@ Return `domain` after checking that every array a `@plate for` loop reads at
 its index has exactly the loop's indices, so the arrays zip with the domain
 cell by cell and none is repeated across it.
 """
-function _plate_loop_axes(::Val{names}, domain, arrays...) where {names}
+function _plate_loop_axes(::Val{names}, domain, arrays::Vararg{Any,N}) where {names,N}
     for (name, array) in zip(names, arrays)
         eachindex(array) == domain || throw(DimensionMismatch(
             "`@plate for` reads `$name` at the loop index, so its indices " *

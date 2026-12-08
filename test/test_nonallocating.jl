@@ -512,6 +512,70 @@ end
         @test small <= 512
     end
 
+    @testset "the negation of a dense array fills a buffer of its own" begin
+        # Julia's `-A` is the elementwise negation of `A`
+        # (`broadcast_preserving_zero_d(-, A)`): of a vector, a matrix and a
+        # product it reuses one buffer, as a recipe of its own and inside a
+        # composed one. A view's negation is Julia's call.
+        steady(k, args...) = (k(args...); k(args...); @allocated k(args...))
+        product = @kernel negated_product(X::Matrix{Float64}, b::Vector{Float64}) = begin
+            mu::Vector{Float64} = -(X * b)
+            total::Float64 = sum(abs2, mu)
+        end
+        vector = @kernel negated_vector(x::Vector{Float64}) = begin
+            m = -x
+            total::Float64 = sum(abs2, m)
+        end
+        matrix = @kernel negated_matrix(A::Matrix{Float64}) = begin
+            m::Matrix{Float64} = -A
+            total::Float64 = sum(m)
+        end
+        integers = @kernel negated_integers(x::Vector{Int}) = begin
+            m::Vector{Int} = -x
+            total::Int = sum(m)
+        end
+        for (spec, have, small, large) in (
+                (product, (:X, :b), (rand(8, 3), rand(3)), (rand(200, 3), rand(3))),
+                (vector, (:x,), (rand(8),), (rand(200),)),
+                (matrix, (:A,), (rand(4, 3),), (rand(40, 30),)),
+                (integers, (:x,), (collect(1:8),), (collect(1:200),)))
+            ordinary = prepare(spec; have, want = :total)
+            k = prepare_nonallocating(spec; have, want = :total)
+            @test k(small...) == ordinary(small...)
+            @test k(large...) == ordinary(large...)
+            @test steady(k, small...) == steady(k, large...) <= 16
+            @test steady(ordinary, large...) > 1000
+        end
+        # The negated array itself, returned and handed back as the argument.
+        returned = prepare_nonallocating(
+            @kernel(negation_returned(x::Vector{Float64}) = begin
+                m::Vector{Float64} = -x
+            end); have = (:x,), want = :m)
+        x = [1.0, -2.0, 3.0]
+        m = returned(x)
+        @test m == [-1.0, 2.0, -3.0] && x == [1.0, -2.0, 3.0]
+        @test returned(m) == [1.0, -2.0, 3.0]
+        # A zero-dimensional array keeps its type; a view and a `Bool` array
+        # keep Julia's call and its result.
+        zero_dimensional = prepare_nonallocating(
+            @kernel(negation_zero_dimensional(x::Array{Float64,0}) = begin
+                m = -x
+            end); have = (:x,), want = :m)
+        @test zero_dimensional(fill(2.0)) == fill(-2.0)
+        @test zero_dimensional(fill(2.0)) isa Array{Float64,0}
+        bools = prepare_nonallocating(
+            @kernel(negation_bools(x::Vector{Bool}) = begin
+                m = -x
+            end); have = (:x,), want = :m)
+        @test bools([true, false]) == [-1, 0] && bools([true, false]) isa Vector{Int}
+        viewed = prepare_nonallocating(
+            @kernel(negation_viewed(x::Vector{Float64}) = begin
+                m = -view(x, 2:length(x))
+                total::Float64 = sum(m)
+            end); have = (:x,), want = :total)
+        @test viewed([1.0, 2.0, 3.0]) == -5.0
+    end
+
     @testset "qualified callees decompose like bare names" begin
         spec = @kernel qualified_calls(x::Vector{Float64}) = begin
             l::Vector{Float64} = QualifiedCalleeFixture.logistic.(x)

@@ -412,6 +412,15 @@ function _lv_beta_oracle(eta::BigFloat)
         SpecialFunctions.loggamma(a) - SpecialFunctions.loggamma(b) +
         SpecialFunctions.loggamma(big(5.0)) for p in _LV_PROP)
 end
+# Two Beta components over one mean, with precisions 5 and 9 and equal weights.
+function _lv_beta_component(p, eta::BigFloat, kappa)
+    a = kappa / (1 + exp(-eta)); b = kappa / (1 + exp(eta))
+    exp((a - 1) * log(big(p)) + (b - 1) * log1p(-big(p)) - SpecialFunctions.loggamma(a) -
+        SpecialFunctions.loggamma(b) + SpecialFunctions.loggamma(big(kappa)))
+end
+_lv_beta_mixture_oracle(eta::BigFloat) = -eta^2 / (2 * big(1000.0)^2) +
+    sum(log((_lv_beta_component(p, eta, 5.0) + _lv_beta_component(p, eta, 9.0)) / 2)
+        for p in _LV_PROP)
 _lv_slope(oracle, eta) = (h = big(1e-40); (oracle(eta + h) - oracle(eta - h)) / 2h)
 
 @testset "a logit mean's complement stays accurate in the tails" begin
@@ -427,6 +436,15 @@ _lv_slope(oracle, eta) = (h = big(1e-40); (oracle(eta + h) - oracle(eta - h)) / 
                 a ~ Normal(0, 1000)
                 m = logistic.(a .+ x)
                 prop .~ Beta.(m .* 5.0, (1 .- m) .* 5.0)
+            end), (; prop = _LV_PROP, x = zeros(5)), (:prop, :x)),
+            # The same mean in both components of a mixture, whose cells bind
+            # the law as the response above does. Both components lose their
+            # mass in the tails together, so the sum shows either one's error.
+            (_lv_beta_mixture_oracle, :(begin
+                a ~ Normal(0, 1000)
+                m = logistic.(a .+ x)
+                prop .~ MixtureModel.(vcat.(Beta.(m .* 5.0, (1 .- m) .* 5.0),
+                    Beta.(m .* 9.0, (1 .- m) .* 9.0)), Ref([0.5, 0.5]))
             end), (; prop = _LV_PROP, x = zeros(5)), (:prop, :x)),
             # A scalar mean beside vector data, as every intercept-only model
             # has it (snag `rk-0-1-409-logis-00ccd623`): a scalar parameter,

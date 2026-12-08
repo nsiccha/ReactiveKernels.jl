@@ -1125,7 +1125,10 @@ function _ref_metadata(plan::StructuralPlan, ex::Expr, meta, throw_conflicts::Bo
     base = meta(ex.args[1])
     idx = ex.args[2:end]
     if all(i -> _is_index_position(plan, i) || _is_integer_position(plan, i), idx)
-        _OS.value_rank(base) === length(idx) || return _OS.ValueInfo()
+        # One index into an array of any rank is Julia's linear index: one
+        # position reads one element (`Z[end]` of a matrix is a scalar).
+        length(idx) == 1 || _OS.value_rank(base) === length(idx) ||
+            return _OS.ValueInfo()
         position(i) = _is_integer_position(plan, i) ? meta(i) : _position_metadata(i)
         return _metadata_result(_OS.infer_call(getindex,
             _OS.ValueInfo[base; map(position, idx)]), ex, throw_conflicts)

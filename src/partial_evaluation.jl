@@ -777,7 +777,11 @@ function _partial_speculate_recipe(r::Recipe, reads::Vector{Bool}, refused;
         plan(k) = k in chosen ? (:value, slot[k]) :
             holds[k] ? (:split, k, Tuple(plan(c) for c in split.nodes[k].kids)) :
             (:whole, k)
-        plans[leaf.path] = (; plan = Tuple(plan(k) for k in split.root.kids), slots)
+        positions = Tuple(vcat(leaf.positions, count .+ slots))
+        residual = _partial_stable_leaf(leaf, mapping, names, positions, r.op)
+        plans[leaf.path] = residual === nothing ?
+            (; plan = Tuple(plan(k) for k in split.root.kids), slots) :
+            (; native = residual, positions, spec = nothing)
     end
     isempty(nodes) && return nothing
     native2 = _partial_rebuild_branch(native, (), plans, count, length(nodes), Tuple(names))
@@ -786,6 +790,34 @@ function _partial_speculate_recipe(r::Recipe, reads::Vector{Bool}, refused;
                          _kernel_endpoint_source_module(r.op))
     (; nodes, op, source = _kernel_split_replace(r.source, mapping))
 end
+
+# A split arm normally calls its remaining operators through the split
+# callable. Once that callable is installed in the branch, the native
+# simplifier cannot see compositions inside it. Simplify the actual residual
+# with cached values as independent inputs, before installing the arm.
+function _partial_stable_leaf(leaf, mapping, names, positions, op)
+    _simplify() && _inline_sources_enabled() || return nothing
+    record = _source_record(leaf.native)
+    record isa _KernelSource && _source_native(record) === nothing &&
+        isempty(_source_captures(record)) || return nothing
+    root = _kernel_branch_unwrap(_kernel_split_replace(leaf.source, mapping))
+    _kernel_call_tree(root) || return nothing
+    args = Symbol[names[i] for i in positions]
+    allunique(args) || return nothing
+    mod = _kernel_endpoint_source_module(op)
+    native = _kernel_native_body(root, mod, Set(args))
+    # Every name must be an argument or a constant from the authored module.
+    qualified = _inline_qualify(native, mod, Dict(n => n for n in args))
+    qualified === nothing && return nothing
+    ast = Expr(:->, Expr(:tuple, args...), Expr(:block, Expr(:return, qualified)))
+    rewritten = _stable_rewrites(ast, ())
+    rewritten === ast ? nothing : compile(rewritten)
+end
+
+# A number written in the kernel's source: a recipe of no inputs whose source
+# is the number itself.
+_partial_written_literal(r::Recipe) =
+    isempty(r.inputs) && r.op isa _KernelSourceOp && r.source isa Number
 
 # Inline endpoints and sequential arm bindings already have an authored graph.
 # Its dependency edges distinguish bound expressions from live locals without
@@ -832,6 +864,15 @@ Base.@nospecializeinfer function _partial_speculate_graph_arm!(nodes, plans, nam
     canon_id(arm.graph, only(arm.want).id) in owned && return
     frontier = filter(v -> !(canon_id(g, v.id) in bound),
                       _partial_constants(arm, owned, residual))
+    # A written literal the arm reads stays a literal in the arm, as it does
+    # in a cell: read from a slot it would be a run-time value, and the arm's
+    # code would no longer be specialized on it. Its producer stays in the
+    # prefix as well, where it can feed a prepared computation.
+    literals = Dict{ValueId,Recipe}(canon_id(arm.graph, only(q.outputs).id) => q
+        for q in prefix if _partial_written_literal(q) && !haskey(speculative, q.id))
+    written = Recipe[literals[canon_id(arm.graph, v.id)] for v in frontier
+                     if haskey(literals, canon_id(arm.graph, v.id))]
+    filter!(v -> !haskey(literals, canon_id(arm.graph, v.id)), frontier)
     isempty(frontier) && return
     selected = _partial_frontier_prefix(arm, prefix, frontier)
     available = Dict(canon_id(arm.graph, v.id) => positions[v.name::Symbol] for v in arm.have)
@@ -853,6 +894,7 @@ Base.@nospecializeinfer function _partial_speculate_graph_arm!(nodes, plans, nam
     mapped(v) = get(renamed, canon_id(ag, v.id), v)
     recipes = Recipe[Recipe(q.id, Tuple(mapped(v) for v in q.inputs), q.outputs,
         q.op, q.cost, nothing, false, q.source) for q in residual]
+    prepend!(recipes, written)
     template = Plan(copied, arm.have, arm.want, arm.recipes, arm.producer,
                     arm.cost, arm.candidates)
     cut = _partial_subplan(template, Value[arm.have..., mapped.(frontier)...],
@@ -870,6 +912,15 @@ end
 # Like the containing native plate, its body honors authored output
 # declarations. This keeps nested calls concrete under Julia's recursive
 # inference heuristic.
+#
+# A branch the arm holds that was rebuilt in turn (`_partial_rebuild_branch`:
+# a law's own lazy branch inside the arm's graph) is expanded where the arm
+# calls it (`_partial_expand_rebuilt_branches`). Called as an object it enters
+# the generated call method of `_KernelBranchCall` beneath the call of the
+# branch this arm belongs to, with another signature. Julia's inference widens
+# such a recursive call, the outer branch then infers `Any` wherever it is
+# called as one object (a plate's checked loop, a type query), and each number
+# that crosses it is boxed.
 function _partial_arm_function(p::Plan)
     ast, constants, callables, _ = _lower_with_ops(p; inline_embedded = false, declare = true)
     popfirst!(ast.args[1].args) # the two tables become literals
@@ -878,8 +929,34 @@ function _partial_arm_function(p::Plan)
         ex === _CALLABLES_ARG ? QuoteNode(callables) :
         ex isa Expr && !(ex.head in (:quote, :inert)) ?
             Expr(ex.head, map(bind, ex.args)...) : ex
-    ast.args[2] = bind(ast.args[2])
+    ast.args[2] = bind(_partial_expand_rebuilt_branches(ast.args[2], callables))
     compile(ast)
+end
+
+# `ex` with each call of a rebuilt branch of `callables` replaced by the body
+# of that call (`_branch_call_body`, the body of the generated method itself)
+# over the call's arguments, evaluated once and in order as the call evaluates
+# them: the same condition, the same arm and the same fallback for a condition
+# that is no `Bool`, without the method.
+function _partial_expand_rebuilt_branches(ex, callables::Tuple)
+    ex isa Expr || return ex
+    ex.head in (:quote, :inert) && return ex
+    args = Any[_partial_expand_rebuilt_branches(a, callables) for a in ex.args]
+    if ex.head === :call && !isempty(args)
+        callee = args[1]
+        if callee isa Expr && callee.head === :ref && length(callee.args) == 2 &&
+                callee.args[1] === _CALLABLES_ARG && callee.args[2] isa Int
+            branch = callables[callee.args[2]]
+            if branch isa _KernelBranch && getfield(branch, :call) isa _KernelBranchCall &&
+                    !any(a -> a isa Expr && a.head in (:parameters, :kw, :...), args)
+                count = length(args) - 1
+                return Expr(:let, Expr(:(=), :args, Expr(:tuple, args[2:end]...)),
+                    _branch_call_body(:(getfield($callee, :call)),
+                        typeof(getfield(branch, :call)), Tuple(1:count), ""))
+            end
+        end
+    end
+    Expr(ex.head, args...)
 end
 
 # The split metadata of one arm and its decomposition from the arm's source,
@@ -1232,6 +1309,13 @@ Base.@nospecializeinfer function _partial_plate_analysis(
         for r in selected
             cid = canon_id(inner.graph, only(r.outputs).id)
             T = cell_types[cid]
+            # A written literal can feed a cached computation and still be
+            # inlined in the live cell without reading a cache slot.
+            if cid in frontier_ids && cid != want_id && _partial_written_literal(r) &&
+                    !haskey(speculative, r.id)
+                push!(uncached, r.id)
+                continue
+            end
             cid in frontier_ids && !_partial_plate_cacheable(T) &&
                 !(haskey(nested_speculative, r.id) && _partial_nested_cacheable(T)) &&
                 !(cid != want_id && cid in derived && _partial_plate_record(T)) &&
@@ -1726,7 +1810,11 @@ _lane_whole_part(n, parts::Vararg{Any,N}) where {N} =
 _readable_callee(::_LaneAssemble) = :lane_assemble
 _opname(::_LaneAssemble) = "lane_assemble"
 
-# Whether retaining this branch would hide work over bound inputs from the
+# A computation on written literals that arm preparation can cache. Apply the
+# same test when choosing a branch representation and when preparing its arms.
+_partition_literal_work(op, source) = _shared_call_op(op) && _kernel_split_worthwhile(source)
+
+# Whether retaining this branch would hide work on fixed values from the
 # existing arm preparation. Analyze the split only; evaluate neither arm.
 function _partition_branch_has_bound_work(r::Recipe, inner::Plan, bound)
     reads = Bool[haskey(bound, canon_id(inner.graph, v.id)) for v in r.inputs]
@@ -1739,11 +1827,14 @@ function _partition_branch_has_bound_work(r::Recipe, inner::Plan, bound)
         return true
     split = _partial_speculate_recipe(r, reads, Set{Any}(); bound_guards = true)
     split === nothing && return false
-    derived = copy(reads)
+    # Positions beyond the original inputs name earlier split nodes. Any
+    # node that reads a bound input settles the question immediately.
+    literals = falses(length(reads))
     for node in split.nodes
-        from_bound = any(i -> derived[i], node.inputs)
-        from_bound && return true
-        push!(derived, false)
+        any(i -> get(reads, i, false), node.inputs) && return true
+        literal = all(i -> literals[i], node.inputs)
+        literal && _partition_literal_work(node.native, node.source) && return true
+        push!(literals, literal)
     end
     false
 end
@@ -2186,11 +2277,13 @@ function _partition_arm_hoists(variant::Plan, cell_ids, lane_roots, shared_roots
     any(eachindex(variant.recipes)) do i
         q = variant.recipes[i]
         q.id in cell_ids && return false
-        isempty(roots[i]) ? _shared_call_op(q.op) && _kernel_split_worthwhile(q.source) :
+        isempty(roots[i]) ? _partition_literal_work(q.op, q.source) :
             isdisjoint(roots[i], lane_roots) || issubset(roots[i], bound_roots)
     end
 end
 
+# These consumers merge arm partials by + or multiply a repeated cell by
+# its count. A log-sum-exp needs a different operation for both steps.
 function _partition_sum_consumer(consumers)
     length(consumers) == 1 || return nothing
     r = only(consumers)
@@ -2205,7 +2298,8 @@ _partial_inner_plates(p::Plan, known, one_object::Set{ValueId}) =
 # `rewrites` (every later binding with the same signature then has the same
 # plan up to its `_BoundConstant` values), and `nothing` otherwise.
 function _partial_inner_plates(p::Plan, known, rewrites, one_object::Set{ValueId})
-    any(r -> r.op isa Union{_AuthoredPlateOp,_LSPendingStatistics,_LSRegion}, p.recipes) || return p, ()
+    any(r -> r.op isa Union{_AuthoredPlateOp,_LSPendingStatistics,_LSRegion} ||
+            _grouped_sum_choice(r), p.recipes) || return p, ()
     # A shallow structural copy preserves public Value identities and recipe
     # operations. Only its value registry is extended; no shared graph changes.
     g = p.graph
@@ -2224,6 +2318,7 @@ function _partial_inner_plates(p::Plan, known, rewrites, one_object::Set{ValueId
     # A worklist: an arm plate emitted by the branch partition is examined
     # again (a nested arm or a further branch in its cell), and a rewritten
     # `sum` consumer replaces the original later in the queue.
+    weighted = any(_grouped_sum_choice, p.recipes) ? Set{ValueId}() : nothing
     pending = copy(p.recipes)
     next_rewrites = rewrites
     # The cell cache of each arm plate a kept multi-arm partition emitted, by
@@ -2237,6 +2332,12 @@ function _partial_inner_plates(p::Plan, known, rewrites, one_object::Set{ValueId
     marker_signature = 0
     while !isempty(pending)
         r = popfirst!(pending)
+        if _grouped_sum_choice(r)
+            chosen = _select_grouped_sum!(p, copied, recipes, pending, r, weighted)
+            push!(signature, (:grouped_sum, r.id, chosen))
+            changed = true
+            continue
+        end
         # A statistics region keeps its authored plates in an arm of its own,
         # where the worklist does not reach them. They are prepared here as
         # the same plates are outside a region, for every binding alike: the
@@ -2280,12 +2381,13 @@ function _partial_inner_plates(p::Plan, known, rewrites, one_object::Set{ValueId
         cell_rewrites = get(arm_rewrites, r.op, next_rewrites)
         next_rewrites = keyed ? rewrites : nothing
         specialized = _partial_plate_recipe(copied, r, known, r.op, cell_rewrites, one_object)
+        specialized === nothing && (specialized = _nested_group_bound_only(copied, r, known, cell_rewrites))
         if specialized !== nothing
             changed = true
             push!(signature, specialized.key)
             # A summed plate nested in the cell runs once per distinct row of
             # its caches (`nested_duplicate_cells.jl`).
-            if specialized.recipe !== nothing
+            if specialized.recipe !== nothing && !haskey(specialized, :directly_grouped)
                 nested = _nested_cell_group_recipe(copied, specialized.recipe, known,
                     specialized.cache_values, specialized.cache_data,
                     cell_rewrites)
@@ -2311,12 +2413,13 @@ function _partial_inner_plates(p::Plan, known, rewrites, one_object::Set{ValueId
             # A summed plate whose rows repeat runs once per distinct row,
             # weighted by its row count (`duplicate_cells.jl`).
             grouped = _cell_group_recipe(copied, p.have, r, known, r.op, recipes,
-                pending, p.want, fresh, cell_rewrites)
+                pending, p.want, fresh, cell_rewrites, marker)
             if grouped === nothing
                 push!(recipes, r)
             else
                 changed = true
                 push!(signature, grouped.key)
+                weighted === nothing || push!(weighted, canon_id(copied, only(r.outputs).id))
                 append!(recipes, grouped.expansion)
             end
             continue
@@ -2452,26 +2555,29 @@ function partial_evaluation(p::Plan, bound, values; _data_cache = nothing)
     _check_authored_bound(p.graph, bound_values, value_tuple)
     bound_values, value_tuple = _partial_unique_bound(p.graph, bound_values, value_tuple)
     _check_alias_bound(p.graph, bound_values, value_tuple)
-    split = _partial_split_bound(p, bound_values)
+    p = _fuse_authored_plate_chains(_grouped_sum_candidates(p, bound_values); cells_only = true)
+    split = _partial_split_bound(_normalize_plate_folds(p), bound_values)
     # Speculative arm nodes whose evaluation threw on these values;
     # each attempt splits without them.
     refused = Set{Any}()
-    while true
-        q, speculative = _partial_speculate_bound(split, bound_values, refused)
-        q = _partial_bound_statistics(q, bound_values)
-        q = _partial_index_runs(q, bound_values)
-        boundary = _partial_boundary(q, bound_values)
-        hoisted = try
-            _data_cache === nothing ? _partial_hoisted(q, boundary, value_tuple) :
-                _data_prefix!(_data_cache, q, boundary, value_tuple)
-        catch err
-            err isa InterruptException && rethrow()
-            failed = _partial_speculative_failures(q, boundary, value_tuple, speculative)
-            failed === nothing && rethrow()
-            union!(refused, failed)
-            continue
+    _with_row_groups() do
+        while true
+            q, speculative = _partial_speculate_bound(split, bound_values, refused)
+            q = _partial_bound_statistics(q, bound_values)
+            q = _partial_index_runs(q, bound_values)
+            boundary = _partial_boundary(q, bound_values)
+            hoisted = try
+                _data_cache === nothing ? _partial_hoisted(q, boundary, value_tuple) :
+                    _data_prefix!(_data_cache, q, boundary, value_tuple)
+            catch err
+                err isa InterruptException && rethrow()
+                failed = _partial_speculative_failures(q, boundary, value_tuple, speculative)
+                failed === nothing && rethrow()
+                union!(refused, failed)
+                continue
+            end
+            return last(_partial_residual(q, boundary, hoisted))
         end
-        return last(_partial_residual(q, boundary, hoisted))
     end
 end
 
@@ -2986,6 +3092,7 @@ struct _BoundTemplate
     read::Vector{Int}     # the positions, among the plan's constants, of those it reads
     count::Int            # the plan's number of constants
     exact_signature::Type # the exemplar call signature (`Nothing` without exemplars)
+    simplify::Bool
 end
 
 # A class's template before its first binding the inner-plate pass left alone.
@@ -3046,16 +3153,16 @@ end
 function _bound_entry(p::Plan, @nospecialize(ports), refused = Set{Any}())
     # Keep a cell's single-use argument producer inside the cell before bound
     # specialization can split a guarded producer into materialized arms.
-    p = _fuse_authored_plate_chains(p; cells_only = true)
     bound_values = _alias_bound_ports(p, _value_vector(ports))
-    p = _partial_split_bound(p, bound_values)
+    p = _fuse_authored_plate_chains(_grouped_sum_candidates(p, bound_values); cells_only = true)
+    p = _partial_split_bound(_normalize_plate_folds(p), bound_values)
     p, speculative = _partial_speculate_bound(p, bound_values, refused)
     p = _partial_bound_statistics(p, bound_values)
     p = _partial_index_runs(p, bound_values)
     boundary = _partial_boundary(p, bound_values)
     prefix = isempty(boundary.constants) ? nothing :
              _prepare_plan(_partial_prefix_plan(p, boundary))
-    plates = any(r -> r.op isa _AuthoredPlateOp, boundary.residual)
+    plates = any(r -> r.op isa _AuthoredPlateOp || _grouped_sum_choice(r), boundary.residual)
     _BoundEntry(p, boundary, prefix, plates, _partial_index_run_slots(p.graph,boundary),
                 Dict{_ShapeKey,Vector{Recipe}}(), Dict{_ShapeKey,Any}(),
                 Dict{_ShapeKey,_PlateRewrites}(), speculative,
@@ -3170,7 +3277,7 @@ function _bound_build(entry::_BoundEntry, @nospecialize(residual),
     callables = Any[kernel.callables...]
     _BoundTemplate(kernel.f, table, callables, kernel.inputs, kernel.outputs, kernel.ast,
                    lowered, vectorizations, read, length(constants),
-                   _exact_signature(kernel)), kernel
+                   _exact_signature(kernel), kernel.simplify), kernel
 end
 
 # `kernel`, linked to the vectorizations its template's bindings share.
@@ -3179,7 +3286,7 @@ function _rebinding_kernel(@nospecialize(kernel::PreparedKernel),
     _prepared_kernel(kernel.f, kernel.constants, kernel.callables, kernel.inputs,
                      kernel.outputs, kernel.plan, kernel.ast, kernel.lowered_recipes;
                      exact_signature = _exact_signature(kernel),
-                     rebinding = vectorizations)
+                     rebinding = vectorizations, simplify = kernel.simplify)
 end
 
 # A later binding of a residual whose constants do not fill their own slots:
@@ -3216,7 +3323,7 @@ function _bound_rebind(entry::_BoundEntry, template::_BoundTemplate,
     lowered = _rebound_table(template.lowered, constants)
     _executed_prepared_kernel(template.f, table, callables, template.inputs,
                               template.outputs, plan, template.ast, Tuple(lowered),
-                              template.exact_signature, template.vectorizations)
+                              template.exact_signature, template.vectorizations, template.simplify)
 end
 
 # `prepare_nonallocating` of a prepared kernel. A kernel a bound template

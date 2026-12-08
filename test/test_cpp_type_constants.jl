@@ -28,6 +28,13 @@ const MODEL_CONFIGURATION = 3.5
     @test ReactiveKernels._LOGRISING_SHAPE_MAX == ReactiveKernels._logrising_shape_max() == 1073741824.0
     @test ReactiveKernels._LOGRISING_FLOAT32_MAX === ReactiveKernels._logrising_float32_max() === floatmax(Float32)
     @test ReactiveKernels._LOGRISING_STIRLING_MIN == ReactiveKernels._logrising_stirling_min() == 256
+    @test ReactiveKernels._LOGRISING_SHORT_MAX == ReactiveKernels._logrising_short_max() == 32
+    @test ReactiveKernels._LOGRISING_LARGE64 === ReactiveKernels._logrising_large64() ===
+        2 * ReactiveKernels._logrising_product_max() / cbrt(eps(Float64))
+    @test ReactiveKernels._LOGRISING_LARGE32 ===
+        2 * ReactiveKernels._logrising_product_max() / cbrt(eps(Float32))
+    # The recorded literal is the Float32 threshold as a Float64.
+    @test ReactiveKernels._logrising_large32() === Float64(ReactiveKernels._LOGRISING_LARGE32)
     compiler = Sys.which("c++")
     if compiler === nothing
         @test_skip "a C++17 compiler is needed for numerical ABI checks"

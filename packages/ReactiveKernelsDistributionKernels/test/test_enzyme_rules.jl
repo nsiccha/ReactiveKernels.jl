@@ -90,9 +90,11 @@ end
 end
 
 # `logrising(a, m) = loggamma(a + m) - loggamma(a)`, the log rising factorial.
-# Whole small counts take the product path (value and `d/da` from one pass),
-# other counts at shapes of at least 256 the differenced Stirling expansion,
-# every other input the loggamma/digamma difference; BigFloat is the oracle.
+# Whole counts through 64 take the product path (value and `d/da` from one
+# pass) or, at a shape beyond its range, a two-term series; longer and
+# fractional counts at shapes of at least 256 the differenced Stirling
+# expansion; every other input the loggamma/digamma difference. BigFloat is
+# the oracle.
 _logrising_ref(a, m) = Float64(SpecialFunctions.loggamma(big(a) + m) -
                                SpecialFunctions.loggamma(big(a)))
 _logrising_dref(a, m) = Float64(digamma(big(a) + m) - digamma(big(a)))
@@ -110,14 +112,8 @@ _logrising_dref(a, m) = Float64(digamma(big(a) + m) - digamma(big(a)))
             m in (0, 1, 2, 5, 31, 32, 33, 64, 65, 400)
         value, slope = derivative_cut(_DKS.logrising, (true, false), a, m)
         @test value == _DKS.logrising(a, m)
-        if m <= 64 && a <= 2.0^30 || a >= 256
-            @test value ≈ _logrising_ref(a, m) rtol = 1e-14 atol = 1e-14
-            @test slope ≈ _logrising_dref(a, m) rtol = 1e-13
-        else
-            # The gamma difference, exactly: accurate at these small shapes.
-            @test value == SpecialFunctions.loggamma(a + m) - SpecialFunctions.loggamma(a)
-            @test slope == digamma(a + m) - digamma(a)
-        end
+        @test value ≈ _logrising_ref(a, m) rtol = 1e-14 atol = 1e-14
+        @test slope ≈ _logrising_dref(a, m) rtol = 1e-13
     end
     # Shapes far beyond the product range, where loggamma(a + m) - loggamma(a)
     # loses every digit (at a = 1e20 the two log-gammas are about 4.5e21 and
@@ -141,7 +137,7 @@ _logrising_dref(a, m) = Float64(digamma(big(a) + m) - digamma(big(a)))
     value, da, dm = derivative_cut(_DKS.logrising, (true, true), 2.5, 3.0)
     @test (value, da) == derivative_cut(_DKS.logrising, (true, false), 2.5, 3.0)
     @test dm == digamma(5.5)
-    # m = 0 is exactly zero, also at a shape the product path refuses.
+    # The empty product has zero log value and slope at both shape scales.
     @test _DKS.logrising(4.0, 0) == 0.0
     @test derivative_cut(_DKS.logrising, (true, false), 3e9, 0) == (0.0, 0.0)
 
