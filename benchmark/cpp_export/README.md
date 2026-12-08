@@ -203,6 +203,22 @@ No llvm-cbe runs, so `--cbe` is refused, and the long double refusal, which
 concerns C, does not apply. `kernel.o` keeps wasm32's own data layout:
 32-bit pointers and `size_t`.
 
+The target compiles with WebAssembly's fixed-width SIMD, whose 128-bit
+instructions work on two doubles at once: the three Clang calls pass
+`-msimd128`. Every function then carries the `simd128` target feature, so the
+`default<O2>` after the Enzyme pass vectorises loops, the derivative's
+included. The first two calls keep `-fno-vectorize -fno-slp-vectorize`, so
+the Enzyme pass still receives scalar IR. The value entry of EpiNow2's London
+model at t = 761, for example, takes 0.70 to 0.74 times as long in Node as
+without SIMD, and agrees with the native library to within 1e-13 either way.
+Such a module runs in Chrome and Edge 91 or later, Firefox 89, Safari 16.4
+and Node 16.4. An engine without fixed-width SIMD refuses it at
+`WebAssembly.compile` with a validation error; it never computes with it. For
+such an engine, `--no-simd` compiles with `-mno-simd128` instead. The
+manifest records the choice as `"simd128": true` or `false`. Relaxed SIMD
+(`-mrelaxed-simd`), a later extension that Safari does not run, stays off
+either way.
+
 The sysroot is wasi-sdk 34's. It holds one libc++ per exception model, under
 `include/wasm32-wasip1/noeh/c++/v1` and `include/wasm32-wasip1/eh/c++/v1`,
 where Clang 21 does not look. The driver therefore passes `-nostdinc++`, the
@@ -249,15 +265,19 @@ python3 benchmark/cpp_export/export.py model.cpp /scratch/new-export \
 
 `check_export_wasm32.py` checks the size type test on LLVM IR text and the
 option combinations the driver refuses. Given Clang, opt, an Enzyme plugin, the
-sysroot, wasm-ld and Node, it also exports a toy gradient whose loop grows
-Enzyme's cache with `realloc`, links it with wasi-libc, and compares its
-values and gradients in Node with a forward-mode reference. With
-`--refused-enzyme` naming a plugin that declares `realloc(ptr, i64)`, it
-checks that the export refuses it:
+sysroot, wasm-ld, llvm-objdump and Node, it also exports two toy gradients,
+links them with wasi-libc, and compares their values and gradients in Node
+with references: one whose loop grows Enzyme's cache with `realloc`, and a
+61 × 61 column-major matrix-vector product. It exports them twice. With SIMD,
+the IR the Enzyme pass reads and writes must hold no `<2 x double>`, and the
+module must contain `f64x2` instructions; with `--no-simd`, the module must
+contain no SIMD instruction. With `--refused-enzyme` naming a plugin that
+declares `realloc(ptr, i64)`, it checks that the export refuses it:
 
 ```sh
 python3 benchmark/cpp_export/check_export_wasm32.py \
   --clang clang++-21 --opt opt-21 --enzyme /path/to/LLVMEnzyme-21.so \
-  --sysroot /path/to/wasi-sysroot-34.0 --wasm-ld wasm-ld-21 --node node \
+  --sysroot /path/to/wasi-sysroot-34.0 --wasm-ld wasm-ld-21 \
+  --objdump llvm-objdump-21 --node node \
   --refused-enzyme /path/to/LLVMEnzyme-21-d446e665.so
 ```

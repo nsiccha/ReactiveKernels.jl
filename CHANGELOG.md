@@ -16,6 +16,24 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.575
+
+The maintained C++ exporter, `benchmark/cpp_export/export.py`, compiles its
+wasm32 target (`--target wasm32-wasip1`) with WebAssembly's fixed-width SIMD:
+its three Clang calls pass `-msimd128`, so the `default<O2>` after the Enzyme
+pass vectorises the code, the derivative included, while the Enzyme pass
+still receives scalar IR. The value entry of EpiNow2's London model at t = 761
+takes 0.70 to 0.74 times as long in Node as without SIMD, with the same
+accuracy. `--no-simd` compiles with `-mno-simd128` instead and writes the
+module the exporter wrote before, byte for byte in that model's case.
+`manifest.json` records `"simd128": true` or `false`. The C export (no
+`--target`) is unchanged.
+
+- **Breaking** for an engine without fixed-width SIMD, such as Safari before
+  16.4: it refuses a module built with the default at `WebAssembly.compile`.
+  Export with `--no-simd` for it. Chrome and Edge 91, Firefox 89, Safari 16.4
+  and Node 16.4 or later run the module.
+
 ## 0.1.574
 
 `jax_source` translates `logsumexp(x; dims = d)` over a known axis of an
