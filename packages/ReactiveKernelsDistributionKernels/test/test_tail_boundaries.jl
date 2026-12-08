@@ -52,6 +52,49 @@ const BOUNDARY = (cdf = (0.0, 1.0), ccdf = (1.0, 0.0),
     end
 end
 
+# At a finite x outside a law's support its log density is the constant -Inf,
+# so its ordinary reverse gradient is zero. A mixture weighs each component's
+# slope by that component's weight, which is zero where the component's
+# density is: an infinite slope gave 0 * Inf = NaN. The lognormal passed
+# log(x) = -Inf to the normal law, whose standardized value has an infinite
+# slope in the location and scale.
+const OUTSIDE = (
+    (:lognormal, (:location, :scale), (0.3, 0.8), (-1.0, -0.0, 0.0)),
+    (:exponential, (:scale,), (0.8,), (-1.0,)),
+    (:weibull, (:k, :theta), (1.7, 0.8), (-1.0,)),
+    (:gamma, (:shape, :rate), (1.7, 0.8), (-1.0,)),
+    (:inverse_gamma, (:shape, :scale), (1.7, 0.8), (-1.0, 0.0)),
+    (:rayleigh, (:scale,), (0.8,), (-1.0,)),
+    (:chi, (:nu,), (2.5,), (-1.0,)),
+    (:chi_squared, (:nu,), (2.5,), (-1.0,)),
+    (:inverse_gaussian, (:mu, :lambda), (1.3, 0.8), (-1.0, 0.0)),
+    (:beta_prime, (:alpha, :beta), (1.7, 2.3), (-1.0,)),
+    (:f_dist, (:nu1, :nu2), (3.0, 5.0), (-1.0,)),
+    (:beta, (:a, :b), (1.7, 2.3), (-1.0, 2.0)),
+    (:uniform, (:lower, :upper), (0.3, 1.8), (0.0, 2.0)),
+)
+
+@testset "log densities outside the support" begin
+    for (name, haves, params, points) in OUTSIDE
+        f = prepare(getproperty(S, name).logpdf; have = (:x, haves...), want = :logpdf)
+        @testset "$name logpdf at x = $x" for x in points
+            @test f(x, params...) == -Inf
+            gradient = only(Enzyme.autodiff(Enzyme.Reverse, f, Enzyme.Active,
+                Enzyme.Active(x), Enzyme.Active.(params)...))
+            @test all(iszero, gradient)
+        end
+    end
+    # A zero-scale normal law is +Inf at its location, so the lognormal cannot
+    # take its -Inf off the support from arithmetic on a placeholder log(x):
+    # at location 0 that would be Inf - Inf. Its value there is -Inf as well.
+    f = prepare(S.lognormal.logpdf; have = (:x, :location, :scale), want = :logpdf)
+    @testset "lognormal(0, 0) logpdf at x = $x" for x in (-Inf, -1.0, -0.0, 0.0)
+        @test f(x, 0.0, 0.0) == -Inf
+    end
+    @test f(1.0, 0.0, 0.0) == Inf
+    @test f(2.0, 0.0, 0.0) == -Inf
+end
+
 # `log(-expm1(-u))` rounds to zero once exp(-u) is below half an ulp of one;
 # `log1mexp(-u)` keeps the relative accuracy of a log probability near zero.
 # Rounding u itself costs a relative error of about u * eps in exp(-u), so the

@@ -20,7 +20,9 @@ function endpoints(constructor, arguments)
         normalized::Float64 = restricted - normalizer
         return density
     end))
-    getglobal(@__MODULE__,name)
+    # Core.eval defined `name` in a newer world than this call's; from Julia
+    # 1.12 a binding is visible only in the world that defined it or later.
+    Base.invokelatest(getglobal,@__MODULE__,name)
 end
 
 @testset "resolved distribution graphs preserve base-family arguments" begin
