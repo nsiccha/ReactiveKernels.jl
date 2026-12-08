@@ -11505,13 +11505,20 @@ text as written: backslashes and quotes are escaped in the Python source.
 a tuple in HAVE order; by default the ports' declared types are used, and
 they must be concrete. Value ranks follow from these types, so the module is
 generic in array sizes: one module serves every size of the same program.
+A tuple or named-tuple HAVE is passed as a Python tuple in field order, a
+nested record as a nested tuple. The module converts its numeric array
+fields, at any depth, to JAX arrays on entry, as it converts an array input,
+so the caller may pass NumPy arrays there that a loop reads by a traced
+index. Other fields keep the value passed, except floats in a `Float32`
+module (below).
 
 `float_type` (`Float64`, the default, or `Float32`) is the dtype of every
 float value the program does not type `Float32` itself: Julia's default
 `Float64` values, the inputs and data among them, are `float32` in a module
 emitted with `float_type = Float32`, for an accelerator whose float64 is slow.
-Such a module casts its float inputs to `float32`, `prepare_data` returns
-`float32` data, and the dtype metadata says so. It does not turn on JAX's
+Such a module casts its float inputs, a record input's float fields included,
+to `float32`, `prepare_data` returns `float32` data, and the dtype metadata
+says so. It does not turn on JAX's
 64-bit mode (`jax_enable_x64`) unless it rounds an `fma` once, which takes
 a float64 product. With that mode off, 64-bit integer dtypes become their
 32-bit counterparts. Narrower integer dtypes keep their width and signedness.
@@ -12411,6 +12418,24 @@ function _jax_input_dtype(@nospecialize(T))
     _jax_float_type() === Float64 && return ""
     E isa Type && E <: AbstractFloat ? ", dtype=" * _jax_dtype(E) : ""
 end
+# A tuple or named-tuple input crosses as a Python tuple in field order, and a
+# field read indexes it (`_jax_record_field`). The input rebuilt with each leaf
+# converted as a top-level input of its type is, at any depth: a numeric array,
+# since a caller's NumPy array cannot be indexed by a traced index, and in a
+# `float_type = Float32` module a float, cast as a float input is. Other
+# scalars, ragged fields and arrays of tuples keep the value the caller passed.
+# `nothing` when the record has no such leaf.
+function _jax_record_entry(code::AbstractString, @nospecialize(T))
+    _jax_is_array(T) && return eltype(T) <: Union{Number,Char} ?
+        "jnp.asarray(" * code * _jax_input_dtype(T) * ")" : nothing
+    T isa Type && T <: AbstractFloat && return isempty(_jax_input_dtype(T)) ? nothing :
+        "jnp.asarray(" * code * _jax_input_dtype(T) * ")"
+    _jax_is_tuple(T) || return nothing
+    reads = [code * "[" * string(k - 1) * "]" for k in 1:fieldcount(T)]
+    fields = [_jax_record_entry(r, F) for (r, F) in zip(reads, fieldtypes(T))]
+    all(isnothing, fields) && return nothing
+    "(" * join(map(something, fields, reads), ", ") * (length(fields) == 1 ? ",)" : ")")
+end
 # The dtype a column of an input vector of tuples is cast to, or `None`.
 _jax_column_dtype(@nospecialize(F)) = (d = _jax_input_dtype(F); isempty(d) ? "None" : chopprefix(d, ", dtype="))
 
@@ -12578,6 +12603,10 @@ function _jax_function!(mod::_JaxModule, fname, p::Plan, types, w; reserve::Bool
             _jax_emit!(ctx, param * " = " * helper * "(" * param * ", (" * dtypes * ")" * convert * ")")
             record_lengths && _jax_emit!(ctx, extent * " = tuple(None if n is None else " *
                                               "jnp.asarray(n) for n in " * extent * ")")
+        elseif _jax_is_tuple(T) && (record = _jax_record_entry(param, T)) !== nothing
+            # A tuple or named-tuple input: its array fields, nested records'
+            # included, are converted as a top-level input is.
+            _jax_emit!(ctx, param * " = " * record)
         elseif T isa Type && T <: AbstractFloat && !isempty(_jax_input_dtype(T))
             _jax_emit!(ctx, param * " = jnp.asarray(" * param * _jax_input_dtype(T) * ")")
         end
