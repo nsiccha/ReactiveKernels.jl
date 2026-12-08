@@ -30,7 +30,11 @@ of a sampler step, was one C++ function of 139,456 lines; its source is now
 14 s instead of 755 s on one loaded CPU, with values matching native as before.
 An error check now follows only a statement that can set the status, where
 every statement had one (4,233 checks there instead of 69,374). The exception
-runtime is unchanged.
+runtime is unchanged. A gradient entry now needs static libEnzyme `7d840bbb`
+or later: clang keeps some of these functions out of line, and older builds,
+`bd648461` included, can stop with a division by zero when such a function's
+inner loop runs fewer iterations than clang's unroll factor, or none (Enzyme
+snag `reverse-cache-si-a9d3a3c2`, `docs/src/cpp-gradient.md`).
 
 ## 0.1.569
 
