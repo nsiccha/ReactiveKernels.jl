@@ -6624,9 +6624,11 @@ function _emit_cell_values!(out, values::_CellValues, plate_defs)
     # need a skipped arm of the local's type in the per-evaluation program,
     # which a vector-valued local does not have. One that several
     # observations read keeps its column, computed once per row (a cell query
-    # of both computes it once), at every row. A data-only one keeps its
-    # column, which carries the selected-argument marker, so binding computes
-    # it under their presence (`_guard_missing_observation_argument`).
+    # of both computes it once). Its column carries the shared-local marker:
+    # a row where all of those observations are missing computes it at a row
+    # where one is present instead (`_guard_missing_observation_argument`). A
+    # data-only one keeps its column, which carries the selected-argument
+    # marker, so binding computes it under their presence.
     readers = zeros(Int, length(statements))
     observed = trues(length(statements))
     observations = [Set{Any}() for _ in statements]
@@ -6653,8 +6655,11 @@ function _emit_cell_values!(out, values::_CellValues, plate_defs)
               (readers[k] == 1 || observed[k] && length(observations[k]) == 1)
         for k in eachindex(statements)]
     for k in eachindex(statements)
-        !haskey(holding, k) && readers[k] > 0 && observed[k] && dataonly[k] &&
-            (columns[k] = ReactiveKernels._kernel_gensym(:_rkppl_selected_local))
+        !haskey(holding, k) && readers[k] > 0 && observed[k] || continue
+        dataonly[k] ?
+            (columns[k] = ReactiveKernels._kernel_gensym(:_rkppl_selected_local)) :
+        inline[k] ||
+            (columns[k] = ReactiveKernels._kernel_gensym(:_rkppl_shared_local))
     end
     function column(name, locals, rhs)
         bindings = Pair{Symbol,Any}[inline[k] ? first(binding) => readcolumn(last(binding)) :

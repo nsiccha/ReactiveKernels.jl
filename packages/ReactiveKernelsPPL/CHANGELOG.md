@@ -16,6 +16,31 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.1.382
+
+A `@plate` cell's local that reads a parameter and that arguments of several
+observations read is no longer evaluated with the data of a row where all of
+those observations are missing:
+
+```julia
+@plate for i in eachindex(y1)
+    m = a * sqrt(x[i])
+    y1[i] ~ Normal(m, 1)
+    y2[i] ~ Normal(2m, 1)
+end
+```
+
+with `y1[2]` and `y2[2]` both `missing` no longer evaluates `sqrt(x[2])`, so
+`x[2] = -1.0` no longer throws a `DomainError` when the model is prepared or
+evaluated, in Julia or through `jax_source`. The local keeps its one column,
+so a cell query of both observations still computes it once. At such a row
+the column computes the local at a row where one of the observations is
+present: no observation reads that value, and it has the local's type, so the
+column stays concretely typed for a vector-valued local too. Other cell
+columns the local reads are read at that same row. Rows where at least one of
+the observations is present, and a column with no present row, are computed
+as before.
+
 ## 0.1.381
 
 A binding (`RKPPLBoundModel`), or a captured model with no inputs, is now
