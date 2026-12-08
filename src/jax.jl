@@ -8771,8 +8771,8 @@ function _jax_named_lowered_call(ctx::_JaxContext, f, args::Vector{_PyVal})
                              "from its Julia definition")
 end
 
-# Julia's own functions (Base, Core, the standard libraries) and those of the
-# packages of ReactiveKernels' repository and their extensions: translated in
+# Julia's own functions (Base, Core, the standard libraries) and those of
+# ReactiveKernels' packages and their extensions: translated in
 # place, or, with recorded source (a stable rewrite's `_rk_div_by_of`), a
 # private helper.
 _jax_internal_function(f) = _jax_internal_module(parentmodule(typeof(f)))

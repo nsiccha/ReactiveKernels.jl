@@ -16,6 +16,20 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.576
+
+ReactiveKernelsPPL stays one of ReactiveKernels' own packages once it lives in
+its own repository, nsiccha/ReactiveKernelsPPL.jl, and ReactiveKernels' tree no
+longer has `packages/ReactiveKernelsPPL`. ReactiveKernels names it by its
+UUID, beside the packages it reads from `packages/`, and knows each
+package's extensions by Julia's identity of them (the extension's name and
+`uuid5` of its package's UUID), so an extension ReactiveKernelsPPL declares
+in its own repository counts too. `jax_source` keeps translating
+ReactiveKernelsPPL's helpers in place, so a model emits the module text it
+emits today, and `type_stability_level = :rk` keeps auditing their code.
+The packages under `packages/` and the extensions they declare count as
+before.
+
 ## 0.1.575
 
 The maintained C++ exporter, `benchmark/cpp_export/export.py`, compiles its
