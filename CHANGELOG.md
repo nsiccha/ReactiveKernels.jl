@@ -16,6 +16,16 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.588
+
+The portable runtime that `cpp_source(...; runtime = :portable)` and
+`cpp_entry` emit now includes `<algorithm>`, so emitted code calling
+`std::max` compiles against libc++, LLVM's C++ standard library (macOS's, and
+the one in wasi-sdk's wasm32 sysroot). ReactiveKernelsPPL's simplex transform
+(`w ~ Dirichlet(alpha)`) calls it. GCC's libstdc++ also declares `std::max`
+through `<cmath>`, so only builds against libstdc++ compiled such a source;
+against libc++ it failed with "no member named 'max' in namespace 'std'".
+
 ## 0.1.587
 
 A kernel that calls a callable object by its bare name, such as

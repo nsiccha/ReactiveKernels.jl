@@ -1285,3 +1285,77 @@ end
         end
     end
 end
+
+# The compiler and flags of a libc++ build, or `nothing`: wasi-sdk's libc++
+# (`RK_WASI_SYSROOT` with clang++-21, as ReactiveKernels'
+# `test/test_cpp_bindings.jl` compiles for wasm32), else the host's
+# `clang++ -stdlib=libc++` if it has that library. libstdc++'s `<cmath>`
+# brings `std::max` and the rest of `<bits/stl_algobase.h>` with it and
+# libc++'s does not, so a source naming a facility of a header the portable
+# runtime does not include compiles natively and fails there (snag
+# `portable-cpp-std-f7843efc`: the simplex transform's `std::max`).
+function cpp_libcxx()
+    sysroot, clang = get(ENV, "RK_WASI_SYSROOT", ""), Sys.which("clang++-21")
+    if !isempty(sysroot) && clang !== nothing
+        libcxx = joinpath(sysroot, "include", "wasm32-wasip1", "noeh", "c++", "v1")
+        return `$clang --target=wasm32-wasip1 --sysroot=$sysroot -nostdinc++ -isystem $libcxx -fno-exceptions -std=c++17`
+    end
+    clang = Sys.which("clang++")
+    clang === nothing && return nothing
+    compiler = `$clang -stdlib=libc++ -fno-exceptions -std=c++17`
+    mktempdir() do dir
+        probe = joinpath(dir, "probe.cpp")
+        write(probe, "#include <cmath>\n")
+        success(pipeline(`$compiler -fsyntax-only $probe`; stdout = devnull, stderr = devnull)) ? compiler : nothing
+    end
+end
+
+@testset "cpp_source of a built @rkppl program: compiles against libc++" begin
+    compiler = cpp_libcxx()
+    if compiler === nothing
+        @test_skip "a libc++ (RK_WASI_SYSROOT, or clang++ -stdlib=libc++) is needed"
+    else
+        toy, gathers = cpp_toy(), CPP_GATHERS(; K = 4, rows = [3, 1, 3], on = 1, n = 2) | (; y = [0.3, 0.5])
+        bounds = CPP_BOUNDS(; lo = [0.0, 0.1], hi = [Inf, 2.0], y = [0.3, 0.5])
+        law, same = CPP_LAW(; fam = 1, a = 0.5, b = 0.8) | (; y = CPP_LAW_Y), cpp_same_family(first(first(CPP_SAME_FAMILY)))
+        vect = first(CPP_VECT[3])(; K = 3) | (; y = CPP_VECT_Y)
+        rows = CPP_VECT_ROWS(; x = [0.5, -1.0, 2.0]) | (; y = CPP_VECT_Y)
+        sources = [
+            "toy" => cpp_source(build_kernel(toy), toy; name = :toy_lp, gradient = :unconstrained),
+            "toy data" => cpp_source(build_kernel(toy), toy; want = :data, name = :toy_data),
+            "bounds" => cpp_source(build_kernel(bounds), bounds; name = :bounds_lp),
+            "gathers" => cpp_source(build_kernel(gathers), gathers; name = :gathers_lp),
+            "gathers data" => cpp_source(build_kernel(gathers), gathers; want = :data, name = :gathers_data),
+            "law" => cpp_source(build_kernel(law), law; name = :law_lp, gradient = :unconstrained),
+            "record" => cpp_source(build_kernel(cpp_rec_basis()), cpp_rec_basis(); name = :rec_lp,
+                gradient = :unconstrained),
+            "ordered" => cpp_source(build_kernel(cpp_ordered(2)), cpp_ordered(2); name = :ordered_lp,
+                gradient = :unconstrained),
+            "same family" => cpp_source(build_kernel(same), same; name = :same_lp, gradient = :unconstrained),
+            "vector literal" => cpp_source(build_kernel(vect), vect; name = :vect_lp, gradient = :unconstrained),
+            "vector literal data" => cpp_source(build_kernel(vect), vect; want = :data, name = :vect_data),
+            "vector literal rows" => cpp_source(build_kernel(rows), rows; name = :rows_lp, gradient = :unconstrained)]
+        # A Dirichlet prior's `loggamma` brings Boost.Math's digamma, whose
+        # headers `RK_CPP_BOOST_INCLUDE` names when the compiler lacks them.
+        boost = get(ENV, "RK_CPP_BOOST_INCLUDE", "")
+        flags = isempty(boost) ? String[] : ["-isystem", boost]
+        mktempdir() do dir
+            probe = joinpath(dir, "boost.cpp")
+            write(probe, "#include <boost/math/special_functions/digamma.hpp>\n")
+            if success(pipeline(`$compiler -fsyntax-only $flags $probe`; stdout = devnull, stderr = devnull))
+                simplex = CPP_SIMPLEX(; alpha = [1.0, 2.0, 3.0, 0.5], x = [0.5, 1.0, 2.0, -1.0]) | (; y = [0.3, 0.5])
+                push!(sources, "simplex" => cpp_source(build_kernel(simplex), simplex; name = :simplex_lp,
+                    gradient = :unconstrained))
+            else
+                @test_skip "Boost.Math headers are needed to compile a Dirichlet entry against libc++"
+            end
+            for (label, source) in sources
+                file, buildlog = joinpath(dir, "unit.cpp"), joinpath(dir, "build.log")
+                write(file, source)
+                compiled = success(pipeline(`$compiler -fsyntax-only $flags $file`; stdout = buildlog, stderr = buildlog))
+                compiled || @info "libc++ build of the $label entry failed" log = read(buildlog, String)
+                @test compiled
+            end
+        end
+    end
+end
