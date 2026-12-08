@@ -16,6 +16,24 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.1.394
+
+Requires ReactiveKernels 0.1.610 and ReactiveKernelsDistributionKernels
+0.1.27.
+
+Rebuilding one model now shares its query preparation and accepts more models.
+Without a `KernelBuildCache`, the builds of one `@rkppl` model's bindings
+already shared its last eligible build and sampler preparation. Now
+[`prepare_query`](@ref) with a workflow preset or with authored value names
+prepares on that private build too, and the same query on a later binding
+reuses that preparation for its own data. A model whose program reaches a
+library function through its own module, such as `size` or, with `using
+LogExpFunctions`, `softmax`, is now eligible: before, any such name gave every
+binding a fresh build. The model's own functions, other captured values and
+names without a binding still do. Values are unchanged. A build whose graph
+has been edited, and a query with runtime `inputs`, still prepare on the
+caller's own build.
+
 ## 0.1.393
 
 A distribution constructor written as a value in a definition or a plate

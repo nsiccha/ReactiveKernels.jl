@@ -279,6 +279,44 @@ _rp_extra_check(u) = length(u) == 1 || throw(ArgumentError("this build requires 
     @test !PPL._build_source!(Dict{GlobalRef,Any}(), Expr(:call,GlobalRef(Module(gensym()),:f),1))
 end
 
+# A model lowered in its author's module calls library functions through that
+# module (`M.size`, and `M.softmax` with `using LogExpFunctions`). Those are the
+# libraries' own functions, so its bindings share the owner's build and sampler
+# as a package-only model's do. Before, any such name gave every binding a fresh
+# build: Wren's announcement models paid their whole preparation on each one.
+@testset "library functions reached through the model's module keep the owner's build" begin
+    PPL = ReactiveKernelsPPL
+    scope = Module(gensym(:LibraryNames))
+    Core.eval(scope, :(using Distributions, ReactiveKernels, ReactiveKernelsPPL, LogExpFunctions))
+    model = Core.eval(scope, :(@rkppl begin
+        a ~ Normal(0.0, 1.0)
+        n = size(x, 1)
+        p = softmax(a .* x)
+        y .~ Normal.(n .* p, 1.0)
+    end))
+    binding(n) = (x = sin.(1:n); model(; x) | (; y = cos.(1:n)))
+    plans = [binding(n) for n in (5, 9)]
+    builds = [build_kernel(p) for p in plans]
+    shared = PPL._sampler_build(builds[1], plans[1]).spec
+    @test shared === model.builds.entry.spec
+    @test PPL._sampler_build(builds[2], plans[2]).spec === shared
+    @test builds[1].spec !== builds[2].spec
+    for (b, p) in zip(builds, plans), a in (-0.4, 0.9)
+        own = prepare_sampler(_rp_fresh_build(p), p, [a]; backend = _RP_BACKEND)
+        sampler = prepare_sampler(b, p, [a]; backend = _RP_BACKEND)
+        value, gradient = LogDensityProblems.logdensity_and_gradient(sampler, [a])
+        expected, expected_gradient = LogDensityProblems.logdensity_and_gradient(own, [a])
+        @test value ≈ expected rtol = 1e-12
+        @test gradient ≈ expected_gradient rtol = 1e-12
+    end
+    # Only a constant naming a library's own singleton function qualifies: the
+    # author's functions and other values keep their evaluation and lifetime.
+    Core.eval(scope, :(own(v) = 2v; alias = sin))
+    accepts(name) = PPL._build_source!(Dict{GlobalRef,Any}(), GlobalRef(scope, name))
+    @test accepts(:size) && accepts(:softmax)
+    @test !accepts(:own) && !accepts(:alias) && !accepts(:unbound_name)
+end
+
 @testset "a rebound caller-owned kernel is evaluated in its defining module" begin
     scope = Module(gensym(:Rebinding))
     Core.eval(scope, :(using Distributions, ReactiveKernels, ReactiveKernelsPPL))
@@ -435,6 +473,38 @@ end
     @test_throws "this build requires one coordinate" Base.invokelatest(edited, first(points))
     prepare_query(builds[3], plans[3], :sampler)
     @test made(builds[3].spec.graph) == 0
+end
+
+# Without a cache, the builds of one model's bindings share its owner's private
+# build (`_model_build_spec`), and their queries prepare there as their
+# samplers do: each binding rebinds the preparation the first one made.
+@testset "queries on builds of one model owner share its private build" begin
+    model = deepcopy(_RP_MODEL)
+    binding(n) = (d = _rp_data(n); model(; P=3, s0=2.0, X=d.X) | (; y=d.y))
+    plans = [binding(n) for n in (27, 41, 7)]
+    builds = [build_kernel(p) for p in plans]
+    owner = model.builds.entry.spec
+    made(graph) = length(ReactiveKernels._graph_preparations(graph).bound)
+    points = ([0.3, -0.2, 1.1], [-1.0, 0.4, 0.0])
+    for (k, want) in enumerate((:sampler, :pointwise, (:beta,)))
+        queries = [prepare_query(b, p, want) for (b, p) in zip(builds, plans)]
+        @test made(owner.graph) == k
+        @test all(b -> made(b.spec.graph) == 0, builds)
+        for (q, p) in zip(queries, plans)
+            own = prepare_query(_rp_fresh_build(p), p, want)
+            @test all(x -> isequal(Base.invokelatest(q, x), Base.invokelatest(own, x)), points)
+        end
+    end
+
+    ReactiveKernels.input_check!(builds[2].spec, :unconstrained, _rp_extra_check, :unconstrained)
+    edited = prepare_query(builds[2], plans[2], :sampler)
+    @test made(builds[2].spec.graph) == 1
+    @test_throws "this build requires one coordinate" Base.invokelatest(edited, first(points))
+    prepare_query(builds[3], plans[3], :sampler)
+    @test made(builds[3].spec.graph) == 0
+    # Runtime inputs derive ports of the caller's own build, never the owner's.
+    prepare_query(builds[3], plans[3], :sampler; inputs = (:X,))
+    @test made(owner.graph) == 3
 end
 
 @testset "a cached build calling other functions prepares on another private build" begin
