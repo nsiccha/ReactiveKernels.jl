@@ -92,8 +92,6 @@ functions, and numerical parameters remain runtime inputs.
 
 Pass the read-only `PreparedData` from `prepare_data` as one argument (`jax.jit(lambda u, d: f(u, **d))(u, prepared)`) so its arrays become runtime inputs, one array per dtype; edit a `dict(prepared)` copy. Each prepared array is converted to a JAX array on entry, so a plate cell can index it by its traced index. A prepared vector of numeric tuples of one element type, or of named numbers (a per-cell shape, `[(minimum(r), maximum(r)) for r in R]`), is the tuple of its columns, one array per field; the functions raise a `TypeError` for a list of its rows.
 
-A tuple or named-tuple input crosses to a module function as a Python tuple in field order, a nested record as a nested tuple. Its numeric array fields, at any depth, are converted to JAX arrays on entry, as an array input is, so a caller may pass NumPy arrays in the record that a loop reads by its traced index (`control.w[i]`); a `float_type = Float32` module casts its float fields, arrays and scalars, to `float32`, as it casts its float inputs. Other scalar fields keep the value passed.
-
 A dotted cell latent, `v[i] .~ D.(args…)` with a length per index that data decide, has its dimensions, packed offsets, block table and argument entries computed in `prepare_data` when its arguments read data, scalar parameters or a shared array; an argument that reads a sampled array at the index, or an array of rank 2 or more at each index, raises `JAXEmissionError` for now.
 
 Translation errors identify an unsupported operation instead of substituting a different computation. JAX compilation, device placement and differentiation belong to the Python consumer.

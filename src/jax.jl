@@ -11505,13 +11505,20 @@ text as written: backslashes and quotes are escaped in the Python source.
 a tuple in HAVE order; by default the ports' declared types are used, and
 they must be concrete. Value ranks follow from these types, so the module is
 generic in array sizes: one module serves every size of the same program.
+A tuple or named-tuple HAVE is passed as a Python tuple in field order, a
+nested record as a nested tuple. The module converts its numeric array
+fields, at any depth, to JAX arrays on entry, as it converts an array input,
+so the caller may pass NumPy arrays there that a loop reads by a traced
+index. Other fields keep the value passed, except floats in a `Float32`
+module (below).
 
 `float_type` (`Float64`, the default, or `Float32`) is the dtype of every
 float value the program does not type `Float32` itself: Julia's default
 `Float64` values, the inputs and data among them, are `float32` in a module
 emitted with `float_type = Float32`, for an accelerator whose float64 is slow.
-Such a module casts its float inputs to `float32`, `prepare_data` returns
-`float32` data, and the dtype metadata says so. It does not turn on JAX's
+Such a module casts its float inputs, a record input's float fields included,
+to `float32`, `prepare_data` returns `float32` data, and the dtype metadata
+says so. It does not turn on JAX's
 64-bit mode (`jax_enable_x64`) unless it rounds an `fma` once, which takes
 a float64 product. With that mode off, 64-bit integer dtypes become their
 32-bit counterparts. Narrower integer dtypes keep their width and signedness.
