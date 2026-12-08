@@ -107,7 +107,7 @@ end
 # receives the prepared arguments it reads rather than unbound names.
 function _scheduled_prefix_loop!(runtime_ops, runtime_recipes, body, invariants,
         declarations, loopbody, callargs, index, previous, first_coordinate,
-        shares, output_axes; deferred = nothing)
+        shares, output_axes; deferred = nothing, held = ())
     domain, range, linear = gensym(:domain), gensym(:range), gensym(:linear)
     chunk = Expr(:block, :($previous = nothing), :($first_coordinate = true),
         declarations...,
@@ -124,6 +124,8 @@ function _scheduled_prefix_loop!(runtime_ops, runtime_recipes, body, invariants,
         end
     end
     _local_symbols!(bound, invariants)
+    # The invariants an enclosing shared-branch decision holds (`held`).
+    union!(bound, held)
     for arg in callargs
         _source_symbols!(bound, arg)
     end

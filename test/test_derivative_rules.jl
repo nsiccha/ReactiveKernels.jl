@@ -315,6 +315,20 @@ end
 const two_input = scalar_derivative_rule(
     two_input_graph; primal = :y, partials = (a = :dy_da, b = :dy_db),
     name = :two_input)
+
+# Four real inputs: fifteen cuts, which the rule's type carries.
+@kernel four_input_graph(a::Float64, b::Float64, c::Float64, d::Float64) = begin
+    s::Float64 = c + log(a)
+    e::Float64 = exp(s)
+    y::Float64 = b * s - d - e
+    dy_da::Float64 = (b - e) / a
+    dy_db::Float64 = s
+    dy_dc::Float64 = b - e
+    dy_dd::Float64 = -1.0
+    return y, dy_da, dy_db, dy_dc, dy_dd
+end
+const four_input = scalar_derivative_rule(four_input_graph; primal = :y,
+    partials = (a = :dy_da, b = :dy_db, c = :dy_dc, d = :dy_dd), name = :four_input)
 end # module
 
 const _DRG = DerivativeRuleTestGraphs
@@ -567,6 +581,42 @@ end
 end # module
 
 const _DRV = DerivativeRuleVectorGraphs
+
+@testset "generated Enzyme adapter: every activity pattern of a four-input rule" begin
+    # The reverse adapter selects the cut from the annotation types. Selected
+    # from a tuple of Bool, the cut of a rule this size was not resolved
+    # wherever the first input was inactive, and the reverse pass ended in
+    # "fatal error in type inference (type bound)".
+    rule = _DRG.four_input
+    values = (0.5, 2.0, 0.3, 0.1)
+    s = values[3] + log(values[1])
+    e = exp(s)
+    partials = ((values[2] - e) / values[1], s, values[2] - e, -1.0)
+    @test rule(values...) ≈ values[2] * s - values[4] - e
+    for mask in 1:15
+        active = ntuple(i -> (mask >> (i - 1)) & 1 == 1, 4)
+        args = ntuple(i -> active[i] ? Active(values[i]) : Const(values[i]), 4)
+        got = only(Enzyme.autodiff(Reverse, Const(rule), Active, args...))
+        for i in 1:4
+            if active[i]
+                @test got[i] ≈ partials[i]
+            else
+                @test got[i] === nothing
+            end
+        end
+        tangents = ntuple(i -> active[i] ? Duplicated(values[i], 1.0) : Const(values[i]), 4)
+        @test only(Enzyme.autodiff(Forward, Const(rule), Duplicated, tangents...)) ≈
+            sum(partials[i] for i in 1:4 if active[i])
+    end
+    # The shape a law has: the rule inside a function of one later input.
+    @test only(Enzyme.gradient(Reverse, x -> _DRG.four_input(0.5, 2.0, x, 0.1), 0.3)) ≈
+        partials[3]
+    @test only(Enzyme.gradient(Reverse, x -> _DRG.four_input(0.5, x, 0.3, 0.1), 2.0)) ≈
+        partials[2]
+    # A constant result still has numeric zero cotangents for Active inputs.
+    @test only(Enzyme.autodiff(Reverse, Const(rule), Const, Const(0.5), Active(2.0),
+        Active(0.3), Const(0.1))) == (nothing, 0.0, 0.0, nothing)
+end
 
 @testset "vector derivative rule: one graph, authored forward and reverse branches" begin
     matvec = derivative_rule(_DRV.matvec_rule; primal = :y,

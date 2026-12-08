@@ -8,7 +8,17 @@ using DifferentiationInterface, Distributions, Enzyme, ReactiveKernels,
 
 const backend = AutoEnzyme(; mode = Enzyme.Reverse)
 
-program(q) = sprint(print, Base.remove_linenums!(deepcopy(code_expr(q.kernel))))
+expression_text(x) = sprint(print, Base.remove_linenums!(deepcopy(x)))
+# The program, and the arms of each branch it calls: a `~` statement's density
+# behind its validity check can be a branch callable whose arms are lowered
+# apart from the program, so its normalizer is written there.
+function program(q)
+    k = q.kernel
+    arms = (expression_text(code_expr(spec)) for c in k.callables
+            if c isa ReactiveKernels._KernelBranch
+            for spec in (c.then_spec, c.else_spec) if spec !== nothing)
+    join((expression_text(code_expr(k)), arms...), '\n')
+end
 special_calls(q) = count(f -> occursin(f, program(q)), ("loggamma", "logbeta", "logabsgamma"))
 expression_size(x::Expr) = 1 + sum(expression_size, x.args; init = 0)
 expression_size(x) = 1

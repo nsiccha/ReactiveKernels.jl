@@ -768,15 +768,24 @@ function _kernel_endpoint_let_assigned!(names::Set{Symbol}, x)
     names
 end
 
-function _kernel_endpoint_lower_body(m::_KernelMethod, st::_KernelEndpointBuildState,
-                                     inverse)
-    statements, result = _kernel_endpoint_body_parts(m.body, m.name)
+# The endpoint's own locals, each renamed under the endpoint's name so that two
+# endpoints' locals of one name stay apart in the owner's graph; owner names,
+# endpoint names and the endpoint's formals keep theirs.
+function _kernel_endpoint_local_renames(m::_KernelMethod, st::_KernelEndpointBuildState,
+                                        statements)
     formals = Set(first.(st.endpoint_formals[m.name]))
     protected = union(st.owner_set, st.endpoint_names, formals)
     renames = Dict{Symbol,Symbol}()
     for name in _kernel_endpoint_assignment_names(statements)
         name in protected || (renames[name] = Symbol(m.name, "__", name))
     end
+    renames
+end
+
+function _kernel_endpoint_lower_body(m::_KernelMethod, st::_KernelEndpointBuildState,
+                                     inverse)
+    statements, result = _kernel_endpoint_body_parts(m.body, m.name)
+    renames = _kernel_endpoint_local_renames(m, st, statements)
     statements = Any[_kernel_endpoint_rename(x, renames) for x in statements]
     result = _kernel_endpoint_rename(result, renames)
 
@@ -893,8 +902,15 @@ function _kernel_endpoint_templates_expr(signature_inputs, recipe_stmts,
         end
         append!(signature, endpoint_formals[name])
         original_statements = m.body isa Expr && m.body.head === :block ? m.body.args : Any[m.body]
-        authored_declarations = _kernel_enclosing_declarations(
-            original_statements, endpoint_formals[name])
+        # A typed local of the endpoint is declared under the name its body
+        # gives it (`_kernel_endpoint_local_renames`), as a typed local of
+        # any kernel is: a call that takes it is then proven to receive the
+        # declared type.
+        renames = _kernel_endpoint_local_renames(
+            m, state, first(_kernel_endpoint_body_parts(m.body, m.name)))
+        authored_declarations = Tuple{Symbol,Any}[
+            (get(renames, local_name, local_name), T) for (local_name, T) in
+            _kernel_enclosing_declarations(original_statements, endpoint_formals[name])]
         endpoint_exprs[name] = _kernel_expand(
             body, signature, nothing, mod; nested_specs = copy(state.nested_specs),
             authored_declarations)
@@ -967,6 +983,7 @@ kernel_spec(skel::_KernelObjectSkeleton) =
 # Immutable port metadata surface (the authored field/port names, a Tuple).
 kernel_port_names(skel::_KernelObjectSkeleton) =
     _kernel_snapshot_port_names(getfield(_kernel_pure_skeleton(skel), :spec_snapshot))
+
 kernel_endpoint_names(skel::_KernelObjectSkeleton) =
     getfield(_kernel_endpoint_templates(skel), :method_names)
 _kernel_endpoint_templates(skel::_KernelObjectSkeleton) =
@@ -1033,6 +1050,35 @@ Base.@nospecializeinfer function _kernel_object_owner_spec(@nospecialize(object)
 end
 
 kernel_spec(obj::KernelObjectSpec) = _kernel_object_owner_spec(obj)
+
+"""
+    kernel_input_port(object, output, operation)
+
+Return an owner port from which a pure unary call to `operation` produces
+`output`, or `nothing` when the graph declares no such coordinate. The
+operation is compared by callable identity, including synthesized inverses.
+An owner port is a named value of the object graph that can be supplied or
+derived when constructing the object. The first matching recipe in graph order wins.
+"""
+Base.@nospecializeinfer function kernel_input_port(
+        @nospecialize(object::Union{_KernelObjectSkeleton,KernelObjectSpec}),
+        output::Symbol, @nospecialize(operation))
+    spec = kernel_spec(object)
+    haskey(spec.ports, output) || return nothing
+    target = canon_id(spec.graph, spec.ports[output].id)
+    for recipe in spec.graph.recipes
+        recipe.effectful && continue
+        length(recipe.inputs) == length(recipe.outputs) == 1 || continue
+        canon_id(spec.graph, only(recipe.outputs).id) == target || continue
+        _kernel_operation_identity(recipe) === operation || continue
+        input = only(recipe.inputs)
+        for name in spec.port_order
+            canon_id(spec.graph, spec.ports[name].id) ==
+                canon_id(spec.graph, input.id) && return name
+        end
+    end
+    return nothing
+end
 
 # The full spec of a kernel object: every endpoint template and bound child
 # kernel merged into one graph.

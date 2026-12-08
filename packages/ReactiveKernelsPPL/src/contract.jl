@@ -183,6 +183,23 @@ struct _LocationScaleFamily
     ports::Tuple{Vararg{Symbol}}
 end
 const _ResponseFamily = Union{LikelihoodFamily,_LocationScaleFamily}
+
+"""
+    observation_logdensity_split(law, ::Type{T}) -> Bool
+
+Whether the location-scale law's `logpdf(y)` can be summed as separate
+`logkernel(y)` and `lognormalizer(y)` plates for unweighted observations of
+element type `T`. The normalizer must require only the observation and be
+safe to evaluate even on rows with invalid live parameters. Laws opt in for
+the observation types on which their split has those properties.
+"""
+observation_logdensity_split(law, ::Type) = false
+function observation_logdensity_split(law::typeof(DistributionKernelSources.lognormal),
+        ::Type{T}) where {T<:Union{Base.IEEEFloat,Base.BitInteger,Bool,BigFloat,BigInt}}
+    # Its guarded observation logarithm is defined independently of the scale.
+    return law === DistributionKernelSources.lognormal
+end
+
 const _LOCATION_SCALE_ENUMS = (normal = GaussianFam, lognormal = LogNormalFam,
     student_t = StudentTFam, cauchy = CauchyFam)
 
@@ -1704,7 +1721,7 @@ const _VALUE_LINK_FAMILIES = (GaussianFam, BernoulliLogitFam, PoissonLogFam,
     BinomialLogitFam, NegativeBinomial2Fam, GammaLogFam, BetaLogitFam,
     StudentTFam, HurdlePoissonFam, ZeroInflatedPoissonFam, InverseGaussianFam,
     BetaBinomial2Fam, VonMisesFam, NegativeBinomialFam, ExponentialLogFam,
-    LogNormalFam, WeibullFam, ZeroInflatedBinomialFam)
+    LogNormalFam, WeibullFam, GammaValueFam, ZeroInflatedBinomialFam)
 const ADMITTED_TRIPLES = Tuple((family, link, predictor_link)
     for (family, canonical, _) in (_CANONICAL_TRIPLES...,
         (ZeroInflatedBinomialFam, IdentityLink, IdentityLink))

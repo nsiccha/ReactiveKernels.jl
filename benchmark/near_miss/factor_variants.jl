@@ -1,11 +1,12 @@
 # Matched models for checking the contribution of a factor to a predictor.
 # The bound-matrix and hcat cases use exactly the same two columns.
-function factor_case(law, form, x, z, groups, response)
-    axis = form === :reference ? :(levels(g)[2:end]) : :(levels(g))
+function factor_case(law, form, x, z, groups, response; declared_levels = nothing)
+    axis = declared_levels !== nothing ? :(1:nlevels) :
+        form === :reference ? :(levels(g)[2:end]) : :(levels(g))
     statements = Any[:(m ~ Normal(0, 5)), :(t ~ Exponential(1.0)),
         :(alpha[$axis] .~ Normal.(m, t))]
     g = form === :missing ? replace(groups, 1 => missing) : groups
-    inputs = (; g, x)
+    inputs = declared_levels === nothing ? (; g, x) : (; g, x, nlevels = declared_levels)
     obs = (; y = response)
     if form in (:bound_matrix, :hcat)
         if form === :hcat
@@ -36,6 +37,9 @@ function factor_case(law, form, x, z, groups, response)
         push!(statements, :(y .~ BernoulliLogit.($eta)))
     elseif law === :poisson
         push!(statements, :(y .~ Poisson.(exp.($eta))))
+    elseif law === :student
+        push!(statements, :(sigma ~ Exponential(1.0)), :(nu ~ Gamma(2, 0.1)),
+            :(y .~ StudentT.(nu, $eta, sigma)))
     else
         error("unknown factor probe law $law")
     end

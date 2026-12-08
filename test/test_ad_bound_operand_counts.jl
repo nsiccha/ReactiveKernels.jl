@@ -218,3 +218,66 @@ end)
         @test retained.scale_sum ≈ sum(s)
     end
 end
+
+# A density that keeps a formula of its own for one arm and calls its standard
+# density there in place, as a law given a log scale does for a scale beyond
+# the floats. The endpoint called in the lazy arm is a prepared child.
+@kernel _lazy_arm_standard() = begin
+    logpdf(z::Float64)::Float64 = -0.5 * z^2
+end
+@kernel _lazy_arm_law(standard, location::Float64, width::Float64) = begin
+    logpdf(x::Float64)::Float64 = begin
+        z::Float64 = (x - location) / width
+        central::Float64 = standard.logpdf(z)
+        width < 1.0e300 ? central : standard.logpdf(x - location) - 690.0
+    end
+end
+@kernel _lazy_arm_unit = _lazy_arm_law(_lazy_arm_standard)
+@kernel _lazy_arm_total(q::Vector{Float64}, data::Vector{Float64}, width::Float64) = begin
+    cells = plate(1:length(data)) do i
+        _lazy_arm_unit(q[1], width).logpdf(data[i])
+    end
+    density::Float64 = q[2] + sum(cells)
+end
+
+# Whether `value` holds a prepared child, in a field at any depth.
+function _holds_prepared_child(value, depth = 6)
+    value isa ReactiveKernels._KernelPreparedChild && return true
+    (depth == 0 || value isa Union{AbstractArray,Number,Symbol,AbstractString,Module,Type}) &&
+        return false
+    any(i -> isdefined(value, i) && _holds_prepared_child(getfield(value, i), depth - 1),
+        1:nfields(value))
+end
+
+@testset "a prepared child in a lazy arm is neither an operand nor part of the callable" begin
+    # A child is code. Read as bound data, each one sent its plan's arrays
+    # across as five hidden operands, and the tables that hold it by value
+    # (208 bytes each time) were part of the callable, whose every byte a
+    # reverse call pays for whether or not the arm runs.
+    backend = AutoEnzyme(; mode = Enzyme.Reverse)
+    data = [0.4, -1.1, 0.7, 2.0]
+    q = [0.3, -0.7]
+    for width in (1.7, 1.0e301)
+        kernel = prepare(_lazy_arm_total; want = :density, bound = (; data, width))
+        prepared = prepare_ad(kernel, backend, q; active = :q)
+        externalized = prepared.call.kernel.call.value
+        @test _holds_prepared_child(externalized.constants) ||
+              _holds_prepared_child(externalized.callables)
+        # Numbers and arrays of numbers alone cross as operands, none of them
+        # the child's, and the callable is the reference to its tables.
+        pack = only(prepared.external_values)
+        @test all(v -> v isa Union{Number,AbstractArray{<:Number}}, values(pack))
+        @test !any(name -> occursin("prepared", String(name)), keys(pack))
+        @test sizeof(prepared.call) == sizeof(Int)
+        central = width < 1.0e300
+        expected = q[2] + sum(x -> central ? -0.5 * ((x - q[1]) / width)^2 :
+                                             -0.5 * (x - q[1])^2 - 690.0, data)
+        derivative = [sum(x -> central ? (x - q[1]) / width^2 : x - q[1], data), 1.0]
+        gradient = zeros(2)
+        value, returned = ad_value_and_gradient!(prepared, gradient, q)
+        @test value ≈ expected
+        @test returned === gradient
+        @test gradient ≈ derivative
+        @test kernel(q) ≈ expected
+    end
+end

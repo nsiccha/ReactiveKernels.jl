@@ -587,4 +587,43 @@ end
         @test last(only(plate_reverse_report(prepare(kernel), 1))) == "rule"
     end
 end
+
+# `exp(-ls)` reads only the shared scalar, so each plate computes it once,
+# above its row loop.
+@kernel called_scale(ls::Float64, x::Vector{Float64}) = begin
+    cells = plate(x) do xi
+        log1p(abs2(xi * exp(-ls)))
+    end
+    total::Float64 = sum(cells)
+    return total
+end
+@kernel inline_scale(ls::Float64, x::Vector{Float64}) = begin
+    cells = plate(x) do xi
+        abs2(xi * exp(-ls)) + (xi * exp(-ls))^2
+    end
+    total::Float64 = sum(cells)
+    return total
+end
+
+@testset "a plate invariant's exponential is called where the cells run one at a time" begin
+    # Beside a cell that calls a function (Base's `log1p`) the exponential is
+    # a call, which then stands before the row loop (`_plate_invariant_exp`).
+    # Beside a cell the compiler turns into vector code it stays inline.
+    x = collect(range(-2.0, 2.0; length = 257)); ls = 0.3
+    called, inline = prepare(called_scale), prepare(inline_scale)
+    text(k) = string(code_expr(k))
+    @test count("_plate_invariant_exp", text(called)) == 1
+    @test !occursin("_native_exp(", text(called)) && !occursin("_native_scalar_exp(", text(called))
+    vectors = ReactiveKernels._vector_doubles() >= 2
+    @test occursin("_plate_invariant_exp", text(inline)) == !vectors
+    r = exp(-ls)
+    @test called(ls, x) ≈ sum(xi -> log1p(abs2(xi * r)), x) rtol = 1e-14
+    @test inline(ls, x) ≈ sum(xi -> 2 * abs2(xi * r), x) rtol = 1e-14
+    # Its derivative is the exponential's, whichever way it is compiled.
+    backend = AutoEnzyme(; mode = Enzyme.Reverse)
+    ad = prepare_ad(called, backend, ls, x; active = :ls)
+    value, gradient = ad_value_and_gradient(ad, ls, x)
+    @test value == called(ls, x)
+    @test only(gradient) ≈ sum(xi -> -2 * abs2(xi * r) / (1 + abs2(xi * r)), x) rtol = 1e-12
+end
 end

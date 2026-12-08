@@ -105,7 +105,11 @@ regions(kernel) = count(r -> r.op isa ReactiveKernels._BranchRegion,
     ReactiveKernels._branch_regions(ReactiveKernels._lowering_plan(kernel.plan)).recipes)
 plate_lanes(kernel) = count(op -> op isa ReactiveKernels._NonallocPlateLane, kernel.callables)
 gradient!(prep, g, args...) = ad_value_and_gradient!(prep, g, args...)
-function bytes(f, args...)
+# Specialized on its arguments, so it counts what the call allocates. Julia
+# does not specialize a Vararg that is only passed on: the splat is then
+# dynamic and boxes each immutable argument per call (an `Int` here, or a whole
+# prepared gradient), so the count grew with the size of the prepared object.
+function bytes(f::F, args::Vararg{Any,N}) where {F,N}
     for _ in 1:3
         f(args...)
     end

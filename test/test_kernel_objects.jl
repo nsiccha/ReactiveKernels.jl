@@ -215,9 +215,16 @@ end
         @test !(:log_scale in outputs_of(logscale_plan))
         @test !(:scale in outputs_of(both_plan))
         @test !(:log_scale in outputs_of(both_plan))
+        # `logpdf`'s typed local `z::Float64 = standardized(x)` is declared
+        # under its endpoint-scoped name and, like the caller's typed
+        # `logdensity` below, keeps its conversion from the call's result.
         @test outputs_of(scale_plan) ==
-              [:log_scale, :standardized, Symbol("standard.logpdf"), :logpdf]
+              [:log_scale, :standardized, :logpdf__z, Symbol("standard.logpdf"), :logpdf]
         @test allunique(outputs_of(scale_plan))
+        typed_local = scale_plan.recipes[3]
+        @test [value.name for value in typed_local.inputs] == [:standardized]
+        @test only(typed_local.outputs).declaration.type === Float64
+        @test only(typed_local.outputs).declaration.role === :local
 
         expected_normal(x, location, scale) =
             -0.5 * log(2π) - log(scale) - 0.5 * ((x - location) / scale)^2
@@ -248,10 +255,12 @@ end
         # The endpoint's own values are named under the caller's result
         # `logdensity`. The caller's typed assignment retains a conversion
         # from the endpoint's `logpdf` to `logdensity`, so that result is a
-        # value of its own, named under `logdensity` too.
+        # value of its own, named under `logdensity` too, as the endpoint's
+        # typed local `z` retains one from `standardized` (`logpdf__z`).
         named_plan = plan(F.named_constructed_logpdf)
         named_outputs = outputs_of(named_plan)
         @test named_outputs == [Symbol("logdensity.standardized"),
+                                Symbol("logdensity.logpdf__z"),
                                 Symbol("logdensity.standard.logpdf"),
                                 Symbol("logdensity.logpdf"), :logdensity]
         # Supplying the endpoint result directly must still perform the

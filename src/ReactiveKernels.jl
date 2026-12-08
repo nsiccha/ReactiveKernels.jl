@@ -39,6 +39,7 @@ include("construction_iteration.jl")
 include("simplify_setting.jl")
 include("plate_effects.jl")
 include("codegen.jl")
+include("plate_folds.jl")
 include("native_scheduling.jl")
 include("shared_cell_calls.jl")
 include("inverse_edges.jl")
@@ -47,6 +48,7 @@ include("bound_shapes.jl")
 include("gather_maps.jl")
 include("bound_vectorize.jl")
 include("position_cells.jl")
+include("bound_row_groups.jl")
 include("index_runs.jl")
 include("duplicate_cells.jl")
 include("nested_duplicate_cells.jl")
@@ -86,6 +88,7 @@ include("ad_value_and_gradient_kernel.jl")
 include("plate_reverse.jl")
 include("derivative_rules.jl")
 include("kernel_stateful.jl")
+include("additive_endpoints.jl")
 include("reactive.jl")
 include("stateful.jl")
 include("stateful_cells.jl")
@@ -100,6 +103,7 @@ include("stable_rewrites.jl")
 include("symmetric_eigen_rules.jl")
 include("affine_logistic.jl")
 include("shared_softplus.jl")
+include("shared_expm1.jl")
 include("vector_log.jl")
 include("vector_cells.jl")
 include("cholesky.jl")
@@ -161,7 +165,7 @@ export ScalarDerivativeRule, scalar_derivative_rule, derivative_cut
 export DerivativeRule, derivative_rule, forward_cut, reverse_cut, reverse_residuals
 export rk_expm, rk_symmetric_eigvals, rk_symmetric_eigvecs
 export rk_affine_logistic
-export rk_log1pexp
+export rk_log1pexp, rk_expm1
 export rk_cholesky_lower
 export rk_ode_bdf_tol, rk_ode_rk45_tol
 export random_fold, random_uniform, random_normal, random_bool, random_uniforms, random_normals

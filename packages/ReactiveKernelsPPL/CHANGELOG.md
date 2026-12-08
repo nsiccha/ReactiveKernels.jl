@@ -16,6 +16,82 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.1.384
+
+Requires ReactiveKernels 0.1.586 and ReactiveKernelsDistributionKernels
+0.1.27.
+
+- An inverse link written in a parameter slot reaches the law in the
+  coordinate the law declares for it, through one mechanism for every law and
+  slot. New are the mean of `Gamma` (in `exp.(eta) ./ alpha`),
+  `NegativeBinomial2`, `InverseGaussian`, `Beta` and the beta-binomial, the
+  scale of `Gamma`, `Exponential` and the location-scale laws, the shape of
+  `Weibull`, the `r` of `NegativeBinomial`, and a Bernoulli or Binomial
+  probability under `cexpexp`. `Poisson`, `Bernoulli`, `Binomial`, the
+  Weibull scale and the zero-inflated forms already did. A parameter that
+  differs by row is then spared the inverse link and the logarithm that undid
+  it: `y .~ Gamma.(alpha, exp.(eta))`, which was evaluated at the converted
+  scale, now passes the scale in its log coordinate. A slot for which the law
+  declares no coordinate (a Gamma shape, a precision, Student-t `nu`) is
+  converted as before, and a link written in a slot whose argument the
+  predictor lowering cannot read keeps its value route.
+- A positive linked parameter that is one value for every row costs one
+  inverse link per call, as before. For `Normal`, `StudentT`, `Laplace`,
+  `Cauchy`, `Logistic` and `LogNormal` the rows share one reciprocal scale. A
+  positive parameter of another law (a sampled scalar under `exp`, a scalar
+  expression, an intercept-only predictor) is converted once per call while
+  the converted value lies between 2^-256 and 2^256, and is passed in link
+  space outside that range, where the converted value would lose the density
+  or its derivative. A Beta or beta-binomial mean that is one value for every
+  row is converted once: beside a precision that is one too, to the law's two
+  shapes; beside a precision per row, to the mean and its complement, from
+  which each row forms its shapes. The law derives them from the log odds
+  without the loss of the complement that a converted mean has, so a mean
+  near one keeps its density and its derivative.
+- A Beta or beta-binomial mean that reaches the law as a value, as in
+  `m = logistic.(eta)` followed by `prop .~ Beta.(m .* kappa, (1 .- m) .* kappa)`,
+  is bound with its complement `1 .- m`. The complement is a statement before
+  the plate, where ReactiveKernels' stable rewrites compute
+  `1 .- logistic.(eta)` from `eta`, and the law takes the log odds from the
+  two. The density and its derivative hold in the tails as they did when the
+  model's two shapes reached the law. Valid means are those with a positive
+  mean and a positive complement.
+- A definition the model names and a law reads through its inverse link runs
+  the program of the link written in the slot, in every slot. Beside a law's
+  first slot the definition is split as its author could have written it:
+  `sd = exp.(c .+ d .* z)` followed by `y .~ Normal.(mu, sd)` is lowered as
+  `log_sd = c .+ d .* z` and `sd = exp.(log_sd)`. The law reads `log_sd` in
+  link space; `sd` stays a value of the model, computed from the same
+  `log_sd` for every other reader and read by its name in the observation
+  record. The new name carries the link's prefix (`log_`, `logit_`) and a
+  number where the model already uses it; a definition whose argument is
+  already a name gets none. The density program of such a model shows
+  `log_sd = …` where it showed `sd = …`. Before, the law read `sd` in its
+  natural coordinate and took its logarithm in every row. A named inverse
+  link in a law's first slot keeps the link-space likelihood, as before.
+- A location that reads a named linked scale inside a sum
+  (`sd = exp.(c .+ d .* z)` followed by `y .~ Normal.(a .+ b .* sd, sd)`)
+  failed with `type Nothing has no field args`.
+- A broadcast regression over a design matrix with a separate intercept,
+  `y .~ Normal.(a .+ X * beta, sigma)`, keeps its bound least-squares
+  statistics. Without a factor term its location reads the declared
+  coefficients as positions of its view of the packed point, not as the
+  declared parameters themselves, which the `Intercept .+ X * b` entry below
+  describes: the statistics read a position of a live vector
+  as a live coefficient, and a partitioned cell query of `a .+ z[id] .* grid`
+  then caches only the shared coordinates its density reads.
+- A Binomial regression with a logit link emits its summed plate beside the
+  whole-vector formula. Binding takes the sum when it weighted that plate by
+  row multiplicity and the formula otherwise. One built model serves a
+  rebinding from repeated to distinct rows and back, and bindings that choose
+  alike share their compiled program. A probit inverse link (a response
+  without a probit coordinate, an auxiliary parameter) no longer allocates a
+  row-sized array per gradient call, and a negated coefficient vector no
+  longer allocates a copy of itself.
+- An unweighted `LogNormal` response without censoring or truncation
+  evaluates the part of its density that reads only the observations once at
+  binding, as the count responses do.
+
 ## 0.1.383
 
 `cpp_source` and `cpp_entry` translate programs with a vector literal of their

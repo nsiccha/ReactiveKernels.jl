@@ -156,6 +156,49 @@ end
             exp(sum(p.L[2, :]) + (p.sd .* p.L)'[2, 2] - p.Z[3, 2])), d.y)))
 end
 
+@testset "one index into a two-axis array reads one element" begin
+    # Julia's linear index: `Z[end]` of a matrix is its last element and `Z[2]`
+    # the second of its first column, one number wherever it is read. Under an
+    # inverse link, written in the slot or named, the argument reaches the law
+    # in link space as a predictor with one offset, and binding has to know
+    # that the read is a scalar: it refused these models with "term references
+    # missing column".
+    g = [1, 2, 2, 3, 1]
+    positive = abs.(y) .+ 0.2
+    prior(p) = sum(logpdf.(Normal(0, 1), p.Z)) + logpdf(Normal(0, 1), p.b)
+    for (index, element) in ((:(Z[end]), p -> p.Z[3, 2]), (:(Z[2]), p -> p.Z[2, 1]),
+            (:(Z[end - 1]), p -> p.Z[2, 2]), (:(2 * Z[end] - b), p -> 2 * p.Z[3, 2] - p.b))
+        named = quote
+            Z[levels(g), 1:2] .~ Normal.(0, 1)
+            b ~ Normal(0, 1)
+            sc = exp($index)
+            y .~ Normal.(b .* x, sc)
+        end
+        inline = quote
+            Z[levels(g), 1:2] .~ Normal.(0, 1)
+            b ~ Normal(0, 1)
+            y .~ Normal.(b .* x, exp($index))
+        end
+        data = (; g, x, y)
+        for ast in (named, inline)
+            plan = lowered(ast, data)
+            # The scale is linked, so this is the route that was refused.
+            @test only(plan.responses).scale isa ReactiveKernelsPPL.ScalePredictorRef
+            check(plan, data, (p, d) -> prior(p) +
+                sum(logpdf.(Normal.(p.b .* d.x, exp(element(p))), d.y)))
+        end
+        # The same argument in the generic law plate.
+        gamma = quote
+            Z[levels(g), 1:2] .~ Normal.(0, 1)
+            b ~ Normal(0, 1)
+            y .~ Gamma.(2.0, exp($index))
+        end
+        data = (; g, y = positive)
+        check(lowered(gamma, data), data, (p, d) -> prior(p) +
+            sum(logpdf.(Gamma(2.0, exp(element(p))), d.y)))
+    end
+end
+
 @testset "end in ranges over data, gather indices and computed arrays" begin
     # A range reading `end` holds positions of the array it indexes, read
     # from that array when the model runs: `w[1:(end - 1)]` of data, `v[2:end]`

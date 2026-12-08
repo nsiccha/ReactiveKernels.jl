@@ -81,6 +81,45 @@ Base.getindex(x::Vector{CustomElement}, i::Int) = (checkbounds(x, i); 1)
 end
 native_constant_custom(x::CustomElement) = 1.0
 
+struct ObservedElement end
+struct ThrowingElement end
+const storage_reads = Ref(0)
+function Base.getindex(x::Vector{ObservedElement}, i::Int)
+    checkbounds(x, i)
+    storage_reads[] += 1
+    ObservedElement()
+end
+function Base.getindex(x::Vector{ThrowingElement}, i::Int)
+    checkbounds(x, i)
+    storage_reads[] += 1
+    error("observable storage read")
+end
+@kernel constant_observed(x::ObservedElement) = 1.0
+@kernel constant_throwing(x::ThrowingElement) = 1.0
+@kernel observed_storage_rows(xs::Vector{ObservedElement}) = begin
+    result = plate(xs) do x
+        constant_observed(x)
+    end
+    return result
+end
+@kernel throwing_storage_rows(xs::Vector{ThrowingElement}) = begin
+    result = plate(xs) do x
+        constant_throwing(x)
+    end
+    return result
+end
+native_constant_observed(x::ObservedElement) = 1.0
+native_constant_throwing(x::ThrowingElement) = 1.0
+
+@kernel constant_ragged(x::Vector{Bool}) = 1.0
+@kernel unused_ragged_rows(xs::Vector{Vector{Bool}}) = begin
+    result = plate(xs) do x
+        constant_ragged(x)
+    end
+    return result
+end
+native_constant_ragged(x::Vector{Bool}) = 1.0
+
 @testset "type guards add no observable container type queries" begin
     @test RK._plate_guard_argument_type(Vector{Float64}) === Float64
     @test RK._plate_guard_argument_type(Base.RefValue{Float64}) === Float64
@@ -92,6 +131,23 @@ native_constant_custom(x::CustomElement) = 1.0
     @test RK._plate_guard_argument_type(Base.RefValue{CustomElement}) === Any
     @test RK._plate_guard_argument_type(Tuple{CustomElement}) === Any
     @test RK._plate_guard_argument_type(QueryVector, true) === QueryVector
+    # A view of an `Array`, and a view of such a view, is the array's storage:
+    # its cells are read from the type parameters like the array's own. A view
+    # of anything else is not read.
+    storage = collect(1.0:12.0)
+    block = view(storage, 3:10)
+    gathered = view(block, [1, 3, 3, 8])
+    @test RK._plate_guard_argument_type(typeof(block)) === Float64
+    @test RK._plate_guard_argument_type(typeof(gathered)) === Float64
+    @test RK._plate_guard_argument_type(typeof(view([1, 2, 3], 1:2))) === Int
+    @test RK._plate_guard_argument_type(typeof(view(reshape(storage, 3, 4), :, 2))) === Float64
+    @test RK._plate_guard_argument_type(typeof(view(1:5, [1, 2]))) === Any
+    @test RK._plate_guard_argument_type(typeof(view(Any[1.0, 2.0], 1:2))) === Any
+    @test RK._plate_guard_argument_type(typeof(view(CustomElement[], 1:0))) === Any
+    @test RK._plate_guard_argument_type(
+        typeof(view(QueryVector(storage, Ref(0), false), 1:2))) === Any
+    @test RK._plate_guard_argument_type(SubArray) === Any
+    @test RK._plate_guard_argument_type(typeof(gathered), true) === typeof(gathered)
     for (spec, reference_spec, native) in (
             (unused_rows, unused_reference_rows, native_first),
             (used_rows, used_reference_rows, native_add))
@@ -126,7 +182,33 @@ native_constant_custom(x::CustomElement) = 1.0
         end
     end
     custom = prepare(custom_storage_rows)
+    @test isempty(custom(CustomElement[]))
     @test_throws MethodError custom(fill(CustomElement(), 3))
     @test_throws MethodError native_constant_custom.(fill(CustomElement(), 3))
+    for (spec, native, E) in (
+            (observed_storage_rows, native_constant_observed, ObservedElement),
+            (throwing_storage_rows, native_constant_throwing, ThrowingElement))
+        storage_reads[] = 0
+        prepared = prepare(spec)
+        @test storage_reads[] == 0
+        for n in (0, 3)
+            values = fill(E(), n)
+            storage_reads[] = 0
+            actual = capture(() -> prepared(values))
+            actual_reads = storage_reads[]
+            storage_reads[] = 0
+            expected = capture(() -> native.(values))
+            @test actual == expected
+            @test actual_reads == storage_reads[]
+            @test storage_reads[] == (n == 0 ? 0 : E === ThrowingElement ? 1 : n)
+        end
+    end
+    ragged = prepare(unused_ragged_rows)
+    for values in (Vector{Bool}[], [Bool[], [true], [false, true]])
+        @test ragged(values) == native_constant_ragged.(values)
+    end
+    missing = Vector{Vector{Bool}}(undef, 3)
+    @test_throws UndefRefError ragged(missing)
+    @test_throws UndefRefError native_constant_ragged.(missing)
 end
 end

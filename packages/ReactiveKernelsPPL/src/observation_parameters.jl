@@ -59,10 +59,44 @@ function _observation_port(name::Symbol, bindings, port::Symbol)
     cid(v) = ReactiveKernels.canon_id(graph, v.id)
     needed = ReactiveKernels._needed_have(graph, selected, Set(cid.(selected.have)))
     ids = Set(cid.(needed))
-    names = [v.name for v in selected.have if cid(v) in ids]
+    names = Symbol[v.name for v in selected.have if cid(v) in ids]
     callee = Expr(:call, GlobalRef(@__MODULE__, :_observation_parameter_graph),
         QuoteNode(name), Expr(:tuple, QuoteNode.(names)...), QuoteNode(port))
     return Expr(:call, callee, (deepcopy(bindings[n]) for n in names)...)
+end
+
+function _observation_bindings(fields, positional)
+    bindings = Dict{Symbol,Any}()
+    for field in fields[2:end]
+        key, value = field.args
+        index = findfirst(j -> key === Symbol(:_, j), eachindex(positional))
+        bindings[index === nothing ? key : positional[index]] = value
+    end
+    return bindings
+end
+
+# Prediction consumes the law's ordinary constructor arguments. Derive them
+# from the same graph used for the query's public parameter fields so a new
+# density coordinate needs no matching inverse in the sampling extension.
+function _predictive_fields(endpoint)
+    fields = _law_fields(endpoint)
+    fields === nothing && return nothing
+    ctor = endpoint.args[1]
+    name = ctor isa GlobalRef ? ctor.name : ctor
+    schema = _symbol_get(_OBSERVATION_PARAMETERS, name, nothing)
+    positional = if schema === nothing
+        # Location-scale laws may use their own parameter names and order.
+        any(a -> Meta.isexpr(a, :parameters), endpoint.args) || return fields
+        isdefined(DistributionKernelSources, name) || return fields
+        law = _location_scale_law(GlobalRef(DistributionKernelSources, name))
+        law === nothing && return fields
+        law.ports
+    else
+        first(schema)
+    end
+    bindings = _observation_bindings(fields, positional)
+    return Any[first(fields); [Expr(:(=), Symbol(:_, i), _observation_port(name, bindings, port))
+        for (i, port) in enumerate(positional)]]
 end
 
 function _observation_parameter_stmts(r::LikelihoodSpec, stmts::Vector{Expr})
@@ -89,6 +123,7 @@ function _observation_parameter_stmts(r::LikelihoodSpec, stmts::Vector{Expr})
             final = pop!(locals).args[2]
         end
     end
+    final = _link_space_arms(final, _converted_cell_arguments(params, lanes))
     endpoint = _endpoint_density(final, first(params), r.evidence.kind)
     endpoint === nothing && return Expr[]
     fields = _law_fields(endpoint)
@@ -98,12 +133,7 @@ function _observation_parameter_stmts(r::LikelihoodSpec, stmts::Vector{Expr})
     schema = _symbol_get(_OBSERVATION_PARAMETERS, name, nothing)
     schema === nothing && return Expr[]
     positional, public = schema
-    bindings = Dict{Symbol,Any}()
-    for field in fields[2:end]
-        key, value = field.args
-        index = findfirst(j -> key === Symbol(:_, j), eachindex(positional))
-        bindings[index === nothing ? key : positional[index]] = value
-    end
+    bindings = _observation_bindings(fields, positional)
     result, values = Expr[], Pair{Symbol,Any}[]
     for (field, port) in public
         node = Symbol(:_ppl_obsarg_, r.label, :_, field)

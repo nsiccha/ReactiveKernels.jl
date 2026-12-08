@@ -1838,7 +1838,8 @@ function _plan_rkppl(ast, nested_broadcasts::Set{Symbol}, input_data::Set{Symbol
         value_defs::Set{Symbol} = Set{Symbol}(),
         shared_defs::Set{Symbol} = Set{Symbol}(),
         array_entries::Set{Symbol} = Set{Symbol}(),
-        observing::Set{Symbol} = Set{Symbol}())
+        observing::Set{Symbol} = Set{Symbol}(),
+        value_slots::Set{Symbol} = Set{Symbol}())
     # `data` is reassigned below and captured by closures, so Julia boxes it;
     # declared, its uses stay typed (an untyped `union(data, …)` takes Base's
     # vector path, which a package adding `lastindex` invalidates).
@@ -2153,6 +2154,13 @@ function _plan_rkppl(ast, nested_broadcasts::Set{Symbol}, input_data::Set{Symbol
         leaf_exprs = Dict{Any,Symbol}(),
         # Definitions a reader folded into itself (`_inlined_computed_defs`).
         inlined = Set{Symbol}(),
+        # Definitions a law consumed through their inverse link while their
+        # argument was still an expression (`_split_linked_definitions`).
+        linked_defs = Set{Symbol}(),
+        # The leaves a linked argument's predictor made, by the argument's
+        # slot (`_linked_slot`), and the slots whose leaves the contract
+        # refused on an earlier pass: those keep the value route.
+        linked_leaves = Dict{Symbol,Symbol}(), value_slots,
         # Inline factor references inside compositions (`sg .* z[g]`)
         # intern as synthetic sub-predictors, one per `(base, index)`,
         # exactly like the named alias `zg = z[g]`.
@@ -2366,6 +2374,14 @@ function _plan_rkppl(ast, nested_broadcasts::Set{Symbol}, input_data::Set{Symbol
             end
         end
     end
+    # A definition a law consumed through its inverse link is split into its
+    # argument and the link over it; lowering starts again on that program.
+    if !isempty(ctx.linked_defs)
+        split = _split_linked_definitions(ast, ctx.linked_defs, mod, data)
+        split == ast || return _lower_rkppl_once(split, input_data, mod;
+            submodel_scopes, conditioned, value_defs, shared_defs, array_entries,
+            observing, value_slots)
+    end
     # Kernel LP definitions absorb exactly like response locations.
     skip = _absorbed_skip(det, canonmap, responses, paramsyms, ctx.absorbed,
         used_locs)
@@ -2427,7 +2443,7 @@ function _plan_rkppl(ast, nested_broadcasts::Set{Symbol}, input_data::Set{Symbol
     if !isempty(retained)
         return _plan_rkppl(ast, nested_broadcasts, input_data, mod; observation_names, gathered_owners,
             submodel_scopes, conditioned, value_defs = union(value_defs, retained),
-            shared_defs, array_entries, observing)
+            shared_defs, array_entries, observing, value_slots)
     end
     # A definition with no coefficient structure (`mu = base .* rise(base)`
     # over a retained `base`) is one value, not a predictor over a column
@@ -2441,7 +2457,7 @@ function _plan_rkppl(ast, nested_broadcasts::Set{Symbol}, input_data::Set{Symbol
     if !isempty(whole)
         return _plan_rkppl(ast, nested_broadcasts, input_data, mod; observation_names, gathered_owners,
             submodel_scopes, conditioned, value_defs = union(value_defs, whole),
-            shared_defs, array_entries, observing)
+            shared_defs, array_entries, observing, value_slots)
     end
     # A predictor location inlines the definitions it reads. As in Julia,
     # a computed definition is instead one named value that its readers
@@ -2457,7 +2473,7 @@ function _plan_rkppl(ast, nested_broadcasts::Set{Symbol}, input_data::Set{Symbol
             submodel_scopes, conditioned,
             value_defs = union(value_defs, columns),
             shared_defs = union(shared_defs, setdiff(shared, columns)), array_entries,
-            observing)
+            observing, value_slots)
     end
     assigns = AssignmentSpec[]
     derived = VectorAssignmentSpec[]
@@ -2562,6 +2578,30 @@ function _plan_rkppl(ast, nested_broadcasts::Set{Symbol}, input_data::Set{Symbol
     isempty(ctx.number_arguments) ||
         (plan = _with(plan; number_arguments = ctx.number_arguments))
     _confirm_whole_value_data(plan, rawdata; whole)
+    # The predictor lowering takes fewer spellings than the value route, and
+    # its trial (`_lowering_admits`) cannot ask the contract, which reads the
+    # plan. So the contract's own assignment rule is asked here about each
+    # leaf a linked argument's predictor made: an argument with a leaf it
+    # refuses is lowered again as the value it is written as, which reads any
+    # expression Julia evaluates. The set only grows. A leaf another
+    # predictor asks for as well is refused on that pass too, by the
+    # validation below.
+    refused = Set{Symbol}()
+    for a in plan.assignments
+        slot = _symbol_get(ctx.linked_leaves, a.name, nothing)
+        slot === nothing && continue
+        try
+            _collect_assignment_refs!(Symbol[], a.expr, plan, a.label, false)
+        catch err
+            err isa ContractValidationError || rethrow()
+            push!(refused, slot)
+        end
+    end
+    if !isempty(refused)
+        return _plan_rkppl(ast, nested_broadcasts, input_data, mod; observation_names,
+            submodel_scopes, conditioned, value_defs, shared_defs, array_entries,
+            observing, value_slots = union(value_slots, refused))
+    end
     validate_structure(plan)
     return plan
 end
@@ -4257,6 +4297,19 @@ function _observation_call_definitions(ast::Expr, data::Set{Symbol},
                     # Base's numbers are literals here too, so the predictor
                     # analysis reads `exp.(ifelse.(f, -Inf, 0.0))` as written.
                     value = _base_number_literals(value, mod, names)
+                    # An inverse link written as the whole argument stays in
+                    # its slot under the name the value vocabulary has for it:
+                    # `Base.exp.(eta)` is the spelling `exp.(eta)`, not a
+                    # definition the model names. Calls inside its argument
+                    # are named as any other.
+                    link = _inverse_link_call(value, mod)
+                    if link !== nothing
+                        inner = _bind_module_calls(link.arg) do call
+                            name!(call, stem, nothing)
+                        end
+                        return link.dotted ? Expr(:., link.head, Expr(:tuple, inner)) :
+                            Expr(:call, link.head, inner)
+                    end
                     _bind_module_calls(value) do call
                         role = call === value ?
                             _argument_role(head, position, nargs) : nothing
@@ -10023,7 +10076,7 @@ const _LINK_SLOTS = Dict{Symbol,Int}(:Bernoulli => 1, :Binomial => 2,
     :Poisson => 1, :NegativeBinomial2 => 1, :NegativeBinomial => 1,
     :HurdlePoisson => 1, :ZeroInflatedPoisson => 1,
     :ZeroInflatedBinomial => 2, :InverseGaussian => 1, :Exponential => 1,
-    :BetaBinomial2 => 2, :Weibull => 2)
+    :BetaBinomial2 => 2, :Weibull => 2, :Gamma => 2)
 
 # An undotted inverse link in a link slot is the function applied to its
 # argument whole, as in Julia: over a scalar it is the dotted link's value,
@@ -11073,8 +11126,6 @@ function _dot2call_spine_arg(lhs, f, i, a, whole, ctx)
     if _symbol_get(_LINK_SLOTS, f, 0) == i
         return _dot2call_nested_link(lhs, a, f)
     end
-    # Gamma position 2 (`exp.(eta) ./ alpha`) passes through; the
-    # response branch matches the `./` structure (link + alpha identity).
     return a
 end
 
@@ -11500,7 +11551,8 @@ function _lower_response_base(lhs, rhs::Expr, ctx)
             return GammaLogFam, link, link, loc, scale, nothing, nothing,
             nothing, nothing
         end
-        return GammaValueFam, IdentityLink, IdentityLink, div, a1,
+        link, loc = _lower_slot_link(lhs, div)
+        return GammaValueFam, link, IdentityLink, loc, a1,
         nothing, nothing, nothing, nothing
     elseif fam === :Beta
         bfam, blink, plink, loc, scale = _lower_beta_args(lhs, args, ctx)
@@ -11915,24 +11967,178 @@ function _named_argument_value(rhs, ctx)
     end
 end
 
+# The name of one argument slot of one response, which is the name of the
+# predictor a linked argument there lowers as.
+_linked_slot(lhs, slot) = Symbol(lhs, :_, slot, :_eta)
+
+# The argument of an inverse link as a predictor in link space, or `nothing`
+# when it is not one (a data-only value, a scan state).
+function _lower_linked_argument!(lhs, slot, call, ctx, predictors, pred_idx,
+        coefuse)
+    inner = call.arg
+    link = _AUXILIARY_LINKS[call.head]
+    if inner isa Symbol && _is_scale_predictor_def(inner, ctx, true)
+        pname = _lower_scale_predictor(lhs, inner, link, ctx,
+            predictors, pred_idx, coefuse)
+        return ScalePredictorRef(pname, link)
+    end
+    if _canon_shape(inner, ctx) in (:scalar, :vector, :array) &&
+            !_data_only(inner, ctx.data, ctx.detmap)
+        pname = _lower_argument_predictor!(lhs, inner, ctx, predictors,
+            pred_idx, coefuse, _linked_slot(lhs, slot))
+        # Scan states are direct values rather than PredictorSpec entries.
+        haskey(pred_idx, pname) && return ScalePredictorRef(pname, link)
+    end
+    return nothing
+end
+
+# A copy of the lowering's state: its containers, down to the names,
+# expressions and specifications they hold, which lowering never changes in
+# place. The state holds no data.
+_lowering_state_copy(x, seen::IdDict{Any,Any}) = x
+_lowering_state_copy(x::Union{Tuple,NamedTuple}, seen::IdDict{Any,Any}) =
+    map(v -> _lowering_state_copy(v, seen), x)
+function _lowering_state_copy(x::Union{AbstractDict,AbstractSet,Vector,Base.RefValue},
+        seen::IdDict{Any,Any})
+    return get!(seen, x) do
+        if x isa Base.RefValue
+            typeof(x)(_lowering_state_copy(x[], seen))
+        elseif x isa AbstractDict
+            fresh = empty(x)
+            for (k, v) in x
+                fresh[k] = _lowering_state_copy(v, seen)
+            end
+            fresh
+        elseif x isa AbstractSet
+            copy(x)
+        else
+            fresh = copy(x)
+            for i in eachindex(fresh)
+                isassigned(fresh, i) && (fresh[i] = _lowering_state_copy(fresh[i], seen))
+            end
+            fresh
+        end
+    end
+end
+
+# Whether a lowering step goes through. It runs on a copy of the state, so a
+# step that is refused leaves nothing behind: no interned name, definition or
+# predictor of the attempt reaches the plan.
+function _lowering_admits(step, ctx, predictors, pred_idx, coefuse)
+    state = (; ctx, predictors, pred_idx, coefuse)
+    # A container is copied as its own type, so the copy has the state's type.
+    # Stating it keeps the trial on the lowering compiled for that state: read
+    # through the untyped table of copies, inference took the copied context
+    # for an unknown one and compiled the lowering a second time, where every
+    # shape test compares an unknown value with Symbols
+    # (`ReactiveKernels._symbol_in`, construction_iteration.jl).
+    trial = _lowering_state_copy(state, IdDict{Any,Any}())::typeof(state)
+    try
+        step(trial.ctx, trial.predictors, trial.pred_idx, trial.coefuse)
+        return true
+    catch err
+        err isa SurfaceLoweringError || rethrow()
+        return false
+    end
+end
+
+# A definition the model names and a law consumes through its inverse link
+# (`sd = exp.(0.1 .* a .* x)` read as a scale) keeps its name as a value of
+# the graph, as every intermediate quantity does, while the law reads the
+# argument in link space. The definition is split as its author could have
+# written it: the argument becomes a definition of its own, named after the
+# definition and the link (`log_sd = 0.1 .* a .* x`), and the definition its
+# inverse link (`sd = exp.(log_sd)`). The argument is then one value that the
+# law's predictor and the definition both read, computed once whoever else
+# reads either, and the observation record reads the definition by its name.
+const _LINK_ARGUMENT_PREFIXES = Dict(:exp => :log, :logistic => :logit,
+    :normcdf => :probit, :cexpexp => :cloglog)
+
+function _split_linked_definitions(ast::Expr, names::Set{Symbol}, mod::Module,
+        data::Set{Symbol})
+    taken = union(data, _expr_names(ast))
+    out = Any[]
+    for st in ast.args
+        call = Meta.isexpr(st, :(=), 2) && _symbol_in(st.args[1], names) ?
+            _inverse_link_call(st.args[2], mod) : nothing
+        if call === nothing || call.arg isa Symbol
+            push!(out, st)
+            continue
+        end
+        name = st.args[1]
+        base = Symbol(_LINK_ARGUMENT_PREFIXES[call.head], :_, name)
+        argument, k = base, 1
+        while argument in taken
+            k += 1
+            argument = Symbol(base, :_, k)
+        end
+        push!(taken, argument)
+        rhs = st.args[2]
+        push!(out, Expr(:(=), argument, call.arg),
+            Expr(:(=), name, _is_dotted_call(rhs) ?
+                Expr(:., rhs.args[1], Expr(:tuple, argument)) :
+                Expr(:call, rhs.args[1], argument)))
+    end
+    return Expr(:block, out...)
+end
+
 function _lower_argument_use(lhs, slot, value, ctx, predictors, pred_idx,
         coefuse)
     value === nothing && return nothing
+    # A definition the model names is read through what it is: an inverse link
+    # over an argument reaches the law in link space, as the same link written
+    # in the slot does, so naming a value does not change the density code.
+    argument = value isa Symbol ?
+        _symbol_get(ctx.detmap, _alias_target(value, ctx), nothing) : value
+    call = _inverse_link_call(argument, ctx.mod)
+    # A named definition whose argument is an expression is split, so the
+    # argument is computed once (`_split_linked_definitions`). Where it could
+    # not be split and another reader keeps the definition as a value, the law
+    # reads that value by its name: a predictor lowered from the argument
+    # would compute it a second time.
+    target = value isa Symbol ? _alias_target(value, ctx) : nothing
+    retained = call !== nothing && target !== nothing &&
+        _symbol_in(target, ctx.value_defs) && !(call.arg isa Symbol)
+    if call !== nothing && !retained && !_symbol_in(_linked_slot(lhs, slot), ctx.value_slots) &&
+            (call.dotted || _canon_shape(call.arg, ctx) === :scalar)
+        # `exp.(eta)` written in the slot over a named predictor has always
+        # been the link spelling: what the predictor refuses, it refuses.
+        established = value isa Expr && call.dotted && call.arg isa Symbol &&
+            _is_scale_predictor_def(call.arg, ctx, true)
+        # Every other spelling (a named `s = exp.(…)`, a scalar `exp(t)`, an
+        # inline expression) is an ordinary value that reaches the law in
+        # link space when its argument lowers as a predictor. The value route below takes any
+        # expression Julia evaluates; the predictor lowering takes fewer. An
+        # argument it refuses keeps the value route, so no spelling is
+        # refused for having an inverse link around it.
+        admitted = established ||
+            _lowering_admits(ctx, predictors, pred_idx, coefuse) do c, p, i, u
+                _lower_linked_argument!(lhs, slot, call, c, p, i, u)
+            end
+        if admitted
+            made = length(ctx.synth_assigns)
+            linked = _lower_linked_argument!(lhs, slot, call, ctx, predictors,
+                pred_idx, coefuse)
+            # The leaves this argument's predictor made are the argument's own
+            # until the contract has taken them (`_plan_rkppl`). The link
+            # spelling over a named predictor keeps the predictor's refusals.
+            if !established
+                for k in made+1:length(ctx.synth_assigns)
+                    ctx.linked_leaves[ctx.synth_assigns[k].name] = _linked_slot(lhs, slot)
+                end
+            end
+            if linked !== nothing
+                target === nothing || call.arg isa Symbol ||
+                    push!(ctx.linked_defs, target)
+                return linked
+            end
+        end
+    end
     if value isa Symbol &&
             _is_scale_predictor_def(value, ctx, false)
         pname = _lower_scale_predictor(lhs, value, IdentityLink, ctx,
             predictors, pred_idx, coefuse)
         return ScalePredictorRef(pname, IdentityLink)
-    end
-    if _is_dotted_call(value) && _symbol_haskey(_AUXILIARY_LINKS, value.args[1]) &&
-            length(value.args[2].args) == 1
-        inner = only(value.args[2].args)
-        if inner isa Symbol && _is_scale_predictor_def(inner, ctx, true)
-            link = _AUXILIARY_LINKS[value.args[1]::Symbol]
-            pname = _lower_scale_predictor(lhs, inner, link, ctx,
-                predictors, pred_idx, coefuse)
-            return ScalePredictorRef(pname, link)
-        end
     end
     return _lower_argument_value(lhs, slot, value, ctx)
 end
@@ -13095,10 +13301,14 @@ function _extract_composed_tree(pname, node, ctx, subs::Vector{Symbol},
         lhs = length(args) == 2 ? args[1] :
             Expr(:call, :*, args[1:end-1]...)
         # Julia's product with a value that may be an array (`D * w`) is
-        # one per-observation value, read as a column like a gather.
+        # one per-observation value, read as a column like a gather. So is a
+        # product of two arrays (`B * v` contracts `v` with the columns of
+        # `B`): only a product with a scalar scales elementwise, and what is
+        # combined inside `v` has the column length, not the observations'.
         if any(x -> _canon_shape(x, ctx) === :scalar &&
                 _maybe_array_operand(x, ctx.detmap, ctx.shape_env),
-                (lhs, args[end]))
+                (lhs, args[end])) ||
+                all(x -> _canon_shape(x, ctx) !== :scalar, (lhs, args[end]))
             column = _extract_column(pname, Expr(:call, :*, lhs, args[end]), ctx)
             push!(datas, column)
             return column

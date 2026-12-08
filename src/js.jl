@@ -691,7 +691,7 @@ _js_tuple_length(v::_JsVal) = v.static ? length(v.value) : fieldcount(v.T)
 _js_runtime_type(T) = T isa DataType && isconcretetype(T) &&
     (T <: Union{_JsNumber,Bool} || _js_isvector_type(T) || _js_ismatrix_type(T) ||
      (T <: Tuple && !(T <: NamedTuple) && all(_js_runtime_type, fieldtypes(T))))
-_js_uniform_tuple(S, T) = S <: Tuple && !(S <: NamedTuple) && isconcretetype(S) && fieldcount(S) > 0 &&
+_js_uniform_tuple(S, T = eltype(S)) = S <: Tuple && !(S <: NamedTuple) && isconcretetype(S) && fieldcount(S) > 0 &&
     _js_runtime_type(T) && all(==(T), fieldtypes(S))
 # A nonempty tuple whose elements all have the number type `T`.
 _js_number_tuple(S, T) = T <: _JsNumber && _js_uniform_tuple(S, T)
@@ -711,7 +711,8 @@ _js_isanyvector_type(T) = _js_isvector_type(T) || (T isa DataType && T <: Vector
 _js_isanyvector(v) = _js_isanyvector_type(_js_type(v))
 _js_vector_view(v) = v isa _JsStruct && v.T === view && length(v.fields) == 2
 _js_gather_view(v) = v isa _JsStruct && v.T === _readonly_gather
-_js_plate_vector(v) = _js_isanyvector(v) || _js_vector_view(v) || _js_gather_view(v)
+_js_plate_axis(v) = _js_isanyvector(v) || _js_vector_view(v) || _js_gather_view(v) || _js_isrange(v) ||
+    (_js_istuple(v) && _js_uniform_tuple(_js_type(v)))
 _js_plate_length(v) = _js_isrange(v) ? _js_range_length(v) :
     _js_vector_view(v) ? _js_range_length(v.fields[2]) :
     _js_gather_view(v) ? v.fields[2].code * ".length" : v.code * ".length"
@@ -2692,6 +2693,26 @@ _js_returns(w::Tuple) = "[" * join(map(_js_returns, w), ", ") * "]"
 _js_returns(w::NamedTuple) =
     "{ " * join((_js_string_literal(k) * ": " * _js_returns(v) for (k, v) in pairs(w)), ", ") * " }"
 
+# A plate is already an array in emitted JavaScript. Lower an admitted
+# additive fold through the same whole-array sum and original element count.
+function _js_plate_fold!(ir, p, r, inputs)
+    length(inputs) == 1 || return nothing
+    x = only(inputs)
+    _js_isflatvector(x) || _js_matlike(x) || return nothing
+    plate = get(p.producer, canon_id(p.graph, only(r.inputs).id), nothing)
+    plate !== nothing && plate.op isa _AuthoredPlateOp || return nothing
+    fold = _plate_fold_description(r)
+    fold === nothing && return nothing
+    T = eltype(_js_type(x))
+    counted = _plate_counted_fold(fold.reducer) && T === Float64
+    counted || _plate_fold_matches_sum(fold, T) || return nothing
+    S = typeof(Base.reduce_empty(Base.add_sum, T))
+    total = _js_call!(ir, sum, inputs, S)
+    counted || return total, S
+    n = _js_call!(ir, length, inputs, Int)
+    _js_call!(ir, /, Any[total, n], Float64), Float64
+end
+
 # The recipes of a plan, in order, in the current function; `values` holds its
 # HAVE values. Returns its WANT values.
 function _js_plan_body!(fn::_JsFn, p::Plan, values::Dict{ValueId,Any}; checks = p.checks)
@@ -2724,7 +2745,11 @@ function _js_plan_body!(fn::_JsFn, p::Plan, values::Dict{ValueId,Any}; checks = 
         hint = length(recipe.outputs) == 1 ? string(only(recipe.outputs).name) : "outputs"
         start = length(fn.lines)
         before = copy(fn.taken)
-        result, RT = if op isa _LSRegion
+        fold = _js_plate_fold!(kir, p, recipe, inputs)
+        result, RT = if fold !== nothing
+            _js_flush!(kir)
+            fold
+        elseif op isa _LSRegion
             # Emit the authored rows. The containing plan runs their input checks.
             body = op.literal
             args = Dict{ValueId,Any}(canon_id(body.graph, v.id) => a for (v, a) in zip(body.have, inputs))
@@ -2741,7 +2766,8 @@ function _js_plan_body!(fn::_JsFn, p::Plan, values::Dict{ValueId,Any}; checks = 
             # bound data: known while translating, emitted where read at run time
             _js_bound(mod, op.value, hint), typeof(op.value)
         elseif op isa _KernelSourceOp
-            _js_inline!(fn, getfield(op, :f), inputs, hint)
+            stable = _simplify() ? _stable_recipe_op(recipe) : op
+            _js_inline!(fn, stable === op ? getfield(op, :f) : stable, inputs, hint)
         elseif op isa _AuthoredPlateOp
             _js_plate!(fn, op, inputs, hint)
         elseif op isa _AuthoredScanOp
@@ -2858,8 +2884,14 @@ function _js_bound(mod::_JsModule, x::Union{Float64,Int64,Bool,UnitRange{Int64},
     push!(mod.defs, "const " * name * " = " * code * ";")
     _js_rt(name, typeof(x); ref = true)
 end
-_js_bound(mod::_JsModule, x::Union{Tuple,NamedTuple}, hint) =
-    _JsTuple(Any[_js_bound(mod, v, string(hint, "_", k)) for (k, v) in pairs(x)], typeof(x))
+function _js_bound(mod::_JsModule, x::Union{Tuple,NamedTuple}, hint)
+    t = _JsTuple(Any[_js_bound(mod, v, string(hint, "_", k)) for (k, v) in pairs(x)], typeof(x))
+    # Store a bound tuple axis once, independently of the trip count of the loop that reads it.
+    x isa Tuple && _js_uniform_tuple(typeof(x)) || return t
+    name = _js_module_name!(mod, "_rk_bound_", hint)
+    push!(mod.defs, "const " * name * " = Object.freeze(" * _js_runtime(mod, t).code * ");")
+    _js_rt(name, typeof(x); ref = true)
+end
 _js_bound(mod::_JsModule, x::Union{Vector,BitVector,Matrix}, hint) =
     _js_isvector_type(typeof(x)) || (x isa Matrix && eltype(x) <: _JsMatrixElement) ?
     _js_constant(mod, x, "_rk_bound_", hint; frozen = true) : _js_static(x)
@@ -2895,7 +2927,9 @@ function _js_function_call(ir::_JsIR, k::PreparedKernel, args, T)
         name = _js_module_name!(mod, "_rk_prepared_", hint)
         shape = length(p.want) == 1 ? only(p.want).name : Tuple(v.name for v in p.want)
         push!(mod.stack, "prepared kernel `" * string(hint) * "`")
-        code, out_types = _js_plan_function!(mod, name, p, argtypes, shape; exported = false)
+        code, out_types = _with_simplify(k.simplify) do
+            _js_plan_function!(mod, name, p, argtypes, shape; exported = false)
+        end
         pop!(mod.stack)
         push!(mod.defs, code)
         RT = length(out_types) == 1 ? only(out_types) : Tuple{out_types...}
@@ -2915,10 +2949,10 @@ function _js_plate!(fn::_JsFn, op::_AuthoredPlateOp{K,A}, inputs, hint) where {K
     mod = fn.mod
     body = op.kernel.plan
     length(body.want) == 1 || _js_error(mod, "a plate whose cell computes several values has no JavaScript translation yet")
-    mapped = Bool[!(i in A) && (_js_plate_vector(v) || _js_isrange(v)) for (i, v) in enumerate(inputs)]
+    mapped = Bool[!(i in A) && _js_plate_axis(v) for (i, v) in enumerate(inputs)]
     for (i, v) in enumerate(inputs)
         !(i in A) && !mapped[i] && !(_js_type(v) <: Union{Number,Bool}) &&
-            _js_error(mod, "a plate over a `", _js_type(v), "` has no JavaScript translation (vectors and ranges are)")
+            _js_error(mod, "a plate over a `", _js_type(v), "` has no JavaScript translation (supported axes include vectors, ranges and homogeneous tuples)")
     end
     if !any(mapped)
         cell = Dict{ValueId,Any}()
@@ -2930,8 +2964,13 @@ function _js_plate!(fn::_JsFn, op::_AuthoredPlateOp{K,A}, inputs, hint) where {K
         return value, _js_value_type(value)
     end
     kir = _js_ir(fn, only(Base.code_lowered(_js_noop, Tuple{})), 0)
-    args = Any[!mapped[i] ? inputs[i] : _js_isrange(inputs[i]) ? _js_range!(kir, inputs[i], "x") :
-               _js_simple!(kir, inputs[i], "x") for i in eachindex(inputs)]
+    args = map(eachindex(inputs)) do i
+        v = inputs[i]
+        mapped[i] || return v
+        _js_isrange(v) && return _js_range!(kir, v, "x")
+        # Materialize a constructed tuple once, before its length and elements are read.
+        _js_simple!(kir, _js_istuple(v) ? _js_runtime(mod, v) : v, "x")
+    end
     lengths = unique([_js_plate_length(a) for (i, a) in enumerate(args) if mapped[i]])
     single = length(lengths) == 1
     n = _js_local!(fn, "n")
@@ -3118,7 +3157,7 @@ functions use JavaScript's `Math` and products sum in their own order, so
 results may differ from Julia's in the last bits.
 """
 function js_source(spec::KernelSpec; have = _KERNEL_DEFAULT_BOUNDARY,
-                   want = _KERNEL_DEFAULT_BOUNDARY, types = nothing, name = :kernel)
+                   want = _kernel_default_want_shape(spec), types = nothing, name = :kernel)
     p = plan(spec; have, want = _kernel_want_leaves(want))
     js_source(p; types, name, shape = want)
 end
@@ -3174,10 +3213,15 @@ computes. `types` defaults to the exemplar types the kernel was prepared
 with, if any. A recipe of another kernel may call such a kernel too; its
 function is then translated from the kernel's plan the same way.
 """
-function js_source(k::PreparedKernel; types = nothing, name = :kernel)
+js_source(k::PreparedKernel; types = nothing, name = :kernel) =
+    _js_prepared_source(k; types, name)
+
+function _js_prepared_source(k::PreparedKernel; types, kwargs...)
     S = _exact_signature(k)
     types === nothing && S !== Nothing && (types = Tuple(fieldtypes(S)))
-    js_source(k.plan; types, name)
+    _with_simplify(k.simplify) do
+        js_source(k.plan; types, kwargs...)
+    end
 end
 
 function js_source(k::_ShapedKernel{S}; types = nothing, name = :kernel) where {S}
@@ -3185,11 +3229,7 @@ function js_source(k::_ShapedKernel{S}; types = nothing, name = :kernel) where {
     target isa PreparedKernel || throw(ArgumentError(
         "js_source: this kernel fills keyword arguments or defaults of its signature; " *
         "prepare it with an explicit `have` to emit it"))
-    p = target.plan
-    shape = _js_want_names(S, p)
-    T = _exact_signature(target)
-    types === nothing && T !== Nothing && (types = Tuple(fieldtypes(T)))
-    js_source(p; types, name, shape)
+    _js_prepared_source(target; types, name, shape = _js_want_names(S, target.plan))
 end
 
 # A shaped kernel's shape (positions in its flat WANT) as names of that WANT.

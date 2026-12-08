@@ -209,9 +209,8 @@ end
     cache = PreparationCache()
     q = [0.1, -0.4, 0.3]
     shapes = Dict{Bool,Vector{Any}}(true => [], false => [])
-    # Mean runs of 8 and more group (`_INDEX_RUN_MINIMUM_MEAN_LENGTH`), with
-    # unequal runs and a group that reappears; shorter, empty and one-cell
-    # data keep the flat loop.
+    # Long and unequal groups, including a repeated key; the short, empty
+    # and one-cell cases exercise the flat loop.
     for idx in (repeat([1, 2, 3], inner = 8), repeat([1, 2, 3], inner = 64),
                 [fill(2, 17); fill(1, 8); fill(3, 9); fill(1, 13)],
                 repeat([3, 1], inner = 256), Int[], [2], repeat([1, 2, 3], inner = 2))
@@ -250,6 +249,177 @@ end
     for head in (:for, :while, :if)
         @test all(s -> get(s, head, 0) == get(first(shapes[true]), head, 0), shapes[true])
     end
+end
+
+# A function that declares the part of its work its second argument decides
+# (`_rk_shared_part`), and the product it is while that part is the whole of
+# it. Its limit is well inside the range of `exp`, so the formula beyond it is
+# exercised with ordinary numbers.
+const PART_LIMIT = 30.0
+part_applies(t) = abs(t) <= PART_LIMIT
+reciprocal_part(t) = exp(clamp(-t, -PART_LIMIT, PART_LIMIT))
+beyond_limit(d, t) = d == 0 ? zero(d) : sign(d) * exp(log(abs(d)) - t)
+scaled(d, t) = part_applies(t) ? d * exp(-t) : beyond_limit(d, t)
+scaled(d, t, part) = part_applies(t) ? d * part : beyond_limit(d, t)
+RK._rk_shared_part(::typeof(scaled)) = (part = reciprocal_part, positions = (2,), arity = 2,
+    product = (condition = part_applies, cell = 1))
+
+# Every cell passes the same `t`: a sum whose cells read their own location, a
+# sum with one location for all of them, and a plate that keeps its values.
+@kernel shared_part_sum(t::Float64, m::Vector{Float64}, x::Vector{Float64}) = begin
+    cells = plate(m, x) do mi, xi
+        -0.5 * scaled(xi - mi, t)^2 - t
+    end
+    total = sum(cells)
+    return total
+end
+@kernel shared_part_location(t::Float64, mu::Float64, x::Vector{Float64}) = begin
+    cells = plate(x) do xi
+        -0.5 * scaled(xi - mu, t)^2 - t
+    end
+    total = sum(cells)
+    return total
+end
+@kernel shared_part_values(t::Float64, x::Vector{Float64}) = begin
+    cells = plate(x) do xi
+        scaled(xi, t)
+    end
+    return cells
+end
+# The operand differs by cell, and the call sits in a lazy arm of the cell.
+@kernel varying_part(t::Vector{Float64}, x::Vector{Float64}) = begin
+    cells = plate(t, x) do ti, xi
+        -0.5 * scaled(xi, ti)^2 - ti
+    end
+    total = sum(cells)
+    return total
+end
+@kernel guarded_part(t::Float64, x::Vector{Float64}) = begin
+    cells = plate(x) do xi
+        xi > 0 ? scaled(xi, t) : 0.0
+    end
+    total = sum(cells)
+    return total
+end
+
+# Calls of `f` in a program, as (loop depth, number of arguments).
+function calls_of(f, ast)
+    found = Tuple{Int,Int}[]
+    function visit(ex, depth)
+        ex isa RK._PlateProgram && return visit(ex.ast, depth)
+        ex isa Expr || return
+        ex.head in (:quote, :inert, :meta, :line) && return
+        ex.head === :call && RK._rw_resolve(first(ex.args), RK) === f &&
+            push!(found, (depth, length(ex.args) - 1))
+        foreach(a -> visit(a, depth + (ex.head in (:for, :while))), ex.args)
+    end
+    visit(ast, 0)
+    found
+end
+
+# Calls whose last argument is a local assigned from a call of `part`, as
+# (loop depth, number of arguments): where the value computed once is read. It
+# finds a call whatever its callee is, so also one made through a plate's
+# callable slot, which `calls_of` cannot name.
+function reads_of(part, ast)
+    locals, found = Set{Symbol}(), Tuple{Int,Int}[]
+    function collect_locals(ex)
+        ex isa RK._PlateProgram && return collect_locals(ex.ast)
+        ex isa Expr || return
+        ex.head in (:quote, :inert, :meta, :line) && return
+        ex.head === :(=) && ex.args[1] isa Symbol && ex.args[2] isa Expr &&
+            ex.args[2].head === :call && RK._rw_resolve(first(ex.args[2].args), RK) === part &&
+            push!(locals, ex.args[1])
+        foreach(collect_locals, ex.args)
+    end
+    function visit(ex, depth)
+        ex isa RK._PlateProgram && return visit(ex.ast, depth)
+        ex isa Expr || return
+        ex.head in (:quote, :inert, :meta, :line) && return
+        ex.head === :call && length(ex.args) > 1 && last(ex.args) in locals &&
+            push!(found, (depth, length(ex.args) - 1))
+        foreach(a -> visit(a, depth + (ex.head in (:for, :while))), ex.args)
+    end
+    collect_locals(ast)
+    visit(ast, 0)
+    found
+end
+
+@testset "a declared shared part runs once before the cells" begin
+    backend = AutoEnzyme(; mode = Enzyme.Reverse)
+    m = [0.1, -0.4, 0.3, 0.0, 1.2]
+    x = [0.25, 0.5, -1.0, 0.0, 1.7]
+    density(t, loc, obs) = sum(-0.5 .* ((obs .- loc) .* exp(-t)) .^ 2 .- t; init = 0.0)
+    slope(t, loc, obs) = sum(((obs .- loc) .* exp(-t)) .^ 2 .- 1; init = 0.0)
+
+    for (kernel, location) in ((shared_part_sum, m), (shared_part_location, 0.2))
+        k = prepare(kernel)
+        code = code_expr(k)
+        # The part is computed outside every loop, and no cell computes the
+        # exponential the two-argument method holds: a loop calls the method
+        # that takes the part, or multiplies by it.
+        parts = calls_of(reciprocal_part, code)
+        @test !isempty(parts) && all(==((0, 1)), parts)
+        @test all(c -> first(c) > 0 && last(c) == 3, calls_of(scaled, code))
+        # The sum decides the condition once and its factored cells multiply.
+        @test any(c -> first(c) == 0, calls_of(part_applies, code))
+        @test occursin("#factored", string(code))
+        literal = prepare(kernel; simplify = false)
+        @test isempty(calls_of(reciprocal_part, code_expr(literal)))
+        @test all(c -> first(c) > 0 && last(c) == 2, calls_of(scaled, code_expr(literal)))
+        @test !isempty(calls_of(scaled, code_expr(literal)))
+        ad = prepare_ad(k, backend, 0.3, location, x; active = :t)
+        for t in (-2.0, 0.3, 3.0, 29.5, -29.5)
+            @test k(t, location, x) ≈ density(t, location, x) rtol = 1e-13
+            @test k(t, location, x) ≈ literal(t, location, x) rtol = 1e-13
+            value, derivative = ad_value_and_gradient(ad, t, location, x)
+            @test value ≈ density(t, location, x) rtol = 1e-13
+            @test derivative ≈ slope(t, location, x) rtol = 1e-12
+        end
+        # Beyond the limit the product is not the function: the plate's own
+        # loop runs, and its cells read the other formula.
+        for t in (31.0, -31.0, 45.0)
+            expected = Float64(sum(-0.5 .* ((big.(x) .- big.(location)) .* exp(-big(t))) .^ 2 .- t))
+            @test k(t, location, x) ≈ expected rtol = 1e-13
+            @test k(t, location, x) ≈ literal(t, location, x) rtol = 1e-14
+            value, derivative = ad_value_and_gradient(ad, t, location, x)
+            @test value ≈ expected rtol = 1e-13
+            @test derivative ≈ Float64(sum(((big.(x) .- big.(location)) .* exp(-big(t))) .^ 2 .- 1)) rtol = 1e-12
+        end
+    end
+    # An empty plate evaluates neither the condition's part nor a cell.
+    empty_ad = prepare_ad(prepare(shared_part_sum), backend, 0.3, Float64[], Float64[]; active = :t)
+    @test ad_value_and_gradient(empty_ad, -800.0, Float64[], Float64[]) == (0.0, 0.0)
+
+    # A plate that keeps its values has no sum to decide the condition in:
+    # each cell calls the method that takes the part. Its body is one bare
+    # call, which the plate makes through its callable slot, so the call is
+    # found by the value it reads.
+    kept = prepare(shared_part_values)
+    code = code_expr(kept)
+    parts = calls_of(reciprocal_part, code)
+    @test !isempty(parts) && all(==((0, 1)), parts)
+    readers = reads_of(reciprocal_part, code)
+    @test !isempty(readers) && all(c -> first(c) > 0 && last(c) == 3, readers)
+    @test isempty(calls_of(scaled, code))
+    for t in (0.3, -29.5, 31.0, -45.0)
+        @test kept(t, x) == scaled.(x, t)
+    end
+
+    # An operand that differs by cell, and a call a cell may not reach, stay
+    # as written.
+    for (kernel, t) in ((varying_part, [0.3, -0.2, 0.5, 31.0, -1.0]), (guarded_part, 0.3))
+        code = code_expr(prepare(kernel))
+        @test isempty(calls_of(reciprocal_part, code))
+        @test isempty(calls_of(part_applies, code))
+        @test all(c -> last(c) == 2, calls_of(scaled, code))
+    end
+    varying = prepare(varying_part)
+    t = [0.3, -0.2, 0.5, 31.0, -1.0]
+    @test varying(t, x) ≈ sum(-0.5 .* scaled.(x, t) .^ 2 .- t)
+    guarded = prepare(guarded_part)
+    @test guarded(0.3, x) ≈ sum(xi -> xi > 0 ? scaled(xi, 0.3) : 0.0, x)
+    @test guarded(-800.0, [-1.0, -2.0]) == 0.0
 end
 
 # Todo 1l11ff9: a Normal law's lazy denominator computed `exp(-u)` in every

@@ -23,19 +23,20 @@ const PROBE_FILTER = length(ARGS) >= 3 ? Regex(ARGS[3]) : r""
 struct Skipped end
 report(::Skipped, nrows) = nothing
 
-function probe(family, name, model, inputs, observed; seed = 1)
+function probe(family, name, model, inputs, observed; seed = 1, retain = ())
     occursin(PROBE_FILTER, name) || return Skipped()
     try
         plan = model(; inputs...) | observed
         built = build_kernel(plan)
         n = built.layout.total
         u = 0.1 .* randn(MersenneTwister(seed), n)
-        q = prepare_sampler(built, plan, u; backend = BACKEND)
+        q = prepare_sampler(built, plan, u; backend = BACKEND, retain)
         g = similar(u)
         v = q(u)
-        sampler_value_and_gradient!(q, g, u)
+        gradient! = isempty(retain) ? sampler_value_and_gradient! : sampler_value_gradient_and_retained!
+        gradient!(q, g, u)
         bd = @b $q($u) seconds = 0.5
-        bg = @b sampler_value_and_gradient!($q, $g, $u) seconds = 0.5
+        bg = @b $gradient!($q, $g, $u) seconds = 0.5
         ProbeResult(family, name, n, v, norm(g), bd.time * 1e9, bg.time * 1e9, Int(bg.allocs), "")
     catch err
         msg = sprint(showerror, err)

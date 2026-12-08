@@ -97,7 +97,14 @@ end
                 if enabled
                     @test any(r -> last(r) == "rule", report)
                     if model === :regression
-                        @test (:_ppl_lik_y_resp => "rule") in report
+                        # The likelihood over a design matrix is summed from
+                        # bound least-squares statistics. Its row loop stays
+                        # as the arm a binding without usable statistics
+                        # evaluates, under a generated name that ends in the
+                        # plate's, and that arm has the rule.
+                        likelihood = [last(r) for r in report
+                                      if occursin("_ppl_lik_y_resp", String(first(r)))]
+                        @test "rule" in likelihood
                     end
                 end
                 if n != 0

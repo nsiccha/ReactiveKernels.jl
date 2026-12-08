@@ -5,43 +5,40 @@
 # Only the finite flat/grouped schedule class distinguishes compiled templates.
 
 const _IndexRunData = Tuple{Vector{Int},Vector{Int},Int,Bool}
-# Grouped cost is per cell plus per run; flat cost is per cell only. On the
-# production-path synthetic (centered hierarchical intercept, n=4096) the
-# crossover is a mean run of about 5 for the density and 2 for Reverse, and a
-# mean of 8 wins both by more than 20% (evidence: run-length benchmark evidence).
-const _INDEX_RUN_MINIMUM_MEAN_LENGTH = 8
+# A run reads its gathered value once: one read saved per extra row and per
+# gather sharing the run, against a setup per run. With 2,000 sorted rows and
+# a squared residual around a gathered intercept, value and gradient under
+# ordinary Reverse crossed over between 286 and 250 groups (seven and eight
+# rows): at 250 groups 1.93 against 2.15 µs flat, the same with a live or a
+# bound covariate. Density alone favored the flat loop there. Through an
+# RKPPL sampler a cell with further live operands crosses over later (a
+# Laplace cell with a shared slope and scale between 12 and 16 rows), and a
+# Student-t cell stays 5 to 15% slower with runs at 8 to 400 rows per group.
+_index_run_gain(n, ng, reads) = (n - ng) * reads - 7 * ng
+_index_run_data(starts, stops, n) = (starts, stops, n, true)
+_flat_index_runs(n) = (Int[], Int[], n, false)
 
-# Unknown index representations retain the original gather and loop. A concrete
-# return type also keeps concretely typed client programs concrete.
-_index_run_metadata(indices) = (Int[],Int[],0,false)
-# Choose one schedule for the entire reduction. Mixed grouped/flat spans
-# introduce an inner policy branch and were slower in native primal controls.
-# The mean-run threshold conservatively amortizes the outer-loop overhead;
-# data patterns below it retain the original flat reduction.
-function _index_run_metadata(indices::Vector{Int})
+_index_run_metadata(indices) = _flat_index_runs(0)
+function _index_run_metadata(indices::AbstractVector{<:Integer})
     n = length(indices)
-    # `n ÷ runs >= minimum` is `runs <= n ÷ minimum`. Count first: a rejected
-    # schedule allocates nothing, and counting stops once rejection is certain.
-    limit = n ÷ _INDEX_RUN_MINIMUM_MEAN_LENGTH
-    runs = min(n, 1)
-    @inbounds for i in 2:n
-        indices[i] == indices[i - 1] && continue
-        runs += 1
-        runs > limit && return (Int[], Int[], n, false)
+    (n == 0 || eltype(indices) <: Bool || Base.has_offset_axes(indices) ||
+        indices isa AbstractUnitRange) && return _flat_index_runs(n)
+    # The metadata describes one gather. A summed cell can score all its gathers.
+    groups = _bound_row_groups((indices,))
+    _index_run_gain(n, length(groups.lanes), 1) >= 0 || return _flat_index_runs(n)
+    if isempty(groups.order)
+        return _index_run_data(groups.starts, groups.starts .+ groups.counts .- 1, n)
     end
-    (runs == 0 || runs > limit) && return (Int[], Int[], n, false)
-    starts = Vector{Int}(undef, runs)
-    stops = Vector{Int}(undef, runs)
-    r = 1
-    @inbounds starts[1] = 1
+    # A caller with live per-row operands can still use long consecutive
+    # runs in the original layout, even if a key reappears later.
+    starts = [1]
     @inbounds for i in 2:n
-        indices[i] == indices[i - 1] && continue
-        stops[r] = i - 1
-        r += 1
-        starts[r] = i
+        indices[i] == indices[i-1] && continue
+        push!(starts, i)
+        _index_run_gain(n, length(starts), 1) >= 0 || return _flat_index_runs(n)
     end
-    @inbounds stops[runs] = n
-    (starts, stops, n, true)
+    stops = [(@view starts[2:end]) .- 1; n]
+    _index_run_data(starts, stops, n)
 end
 
 # The extra dependency is compiler metadata only. The semantic fallback returns
@@ -59,11 +56,24 @@ function _partial_index_run_slots(g::Graph, b::_PartialBoundary)
     [i for (i,v) in enumerate(b.constants) if canon_id(g,v.id) in ids]
 end
 
-function _bound_index_run_classes(slots::Vector{Int}, @nospecialize(hoisted))
+function _bound_index_run_classes(slots::Vector{Int}, constants, specialized, @nospecialize(hoisted))
     isempty(slots) && return ()
-    classes=Vector{Bool}(undef,length(slots))
-    for (i,slot) in enumerate(slots)
-        classes[i]=hoisted[slot][4]
+    # A plate that arranged its bound rows has new run metadata, and its
+    # rewrite already keys that schedule. Its *original* row order no longer
+    # distinguishes executable templates. Keep the classes of other readers.
+    specialized === nothing && return Tuple(hoisted[slot][4] for slot in slots)
+    retained = Set(canon_id(specialized.graph, r.inputs[3].id) for r in specialized.recipes
+                   if r.op === _readonly_gather_runs)
+    enabled = Dict{ValueId,Bool}()
+    for r in specialized.recipes
+        r.op isa _BoundConstant && length(r.outputs) == 1 || continue
+        id = canon_id(specialized.graph, only(r.outputs).id)
+        id in retained && (enabled[id] = r.op.value[4])
+    end
+    classes = Bool[]
+    for slot in slots
+        id = canon_id(specialized.graph, constants[slot].id)
+        id in retained && push!(classes, get(enabled, id, hoisted[slot][4]))
     end
     Tuple(classes)
 end
@@ -75,7 +85,8 @@ Base.@nospecializeinfer _index_run_gather(@nospecialize(op)) = op === _readonly_
 function _partial_index_runs(p::Plan,bound_values::Vector{Value})
     isempty(bound_values) && return p
     g=p.graph
-    # Limit metadata construction to ancestors of a visible total-only plate.
+    # Each run accumulates a partial by addition. A retained output needs
+    # the individual gather reads, and a log total cannot add these partials.
     wanted=Set(canon_id(g,w.id) for w in p.want)
     needed=Set{ValueId}()
     for r in p.recipes
@@ -315,7 +326,7 @@ function _lower_index_runs_native(body::Expr,ops)
         shared=Dict(s=>Symbol(s,:_index_run_value_,k) for s in selected)
         part,run,lo,hi,linear=(Symbol(metadata,:_,s,:_,k) for s in (:run_partial,:run,:run_lo,:run_hi,:run_linear))
         grouped_body=_index_run_replace(cellbody) do cell
-            if _index_run_read(cell) && cell.args[3]==index && _symbol_haskey(shared, cell.args[2])
+            if _index_run_read(cell) && cell.args[3]===index && _symbol_haskey(shared, cell.args[2])
                 return shared[cell.args[2]::Symbol]
             end
             cell

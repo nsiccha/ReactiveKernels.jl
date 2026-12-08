@@ -35,7 +35,31 @@ deepcopy(x) = x                    # NOT Base.deepcopy
 macro node(ex); esc(ex); end       # NOT ReactiveKernels.@node
 end
 
+@kernel WidthFixture(width::Float64) = begin
+    predictor::Float64 = log(width)
+    density(x::Float64)::Float64 = -predictor - x / width
+end
+
+@kernel TwoWidthCoordinates(first_input::Float64, second_input::Float64) = begin
+    width::Float64 = exp(first_input)
+    width::Float64 = exp(second_input)
+    scaled(x::Float64)::Float64 = x / width
+end
+
+baremodule OtherOperations
+exp(x) = x
+end
+
 @testset "method-bearing @kernel objects" begin
+    @testset "owner input of a unary operation" begin
+        @test RKS.kernel_input_port(WidthFixture, :width, exp) === :predictor
+        @test RKS.kernel_input_port(WidthFixture, :predictor, log) === :width
+        specialized = KernelObjectSpec(WidthFixture, NamedTuple())
+        @test RKS.kernel_input_port(specialized, :width, exp) === :predictor
+        @test RKS.kernel_input_port(TwoWidthCoordinates, :width, exp) === :first_input
+        @test RKS.kernel_input_port(WidthFixture, :width, OtherOperations.exp) === nothing
+        @test RKS.kernel_input_port(WidthFixture, :missing, exp) === nothing
+    end
     @testset "(3) methodless @kernel unchanged — routes to the stateless path" begin
         @kernel plain(f, x) = begin
             y = f(x)

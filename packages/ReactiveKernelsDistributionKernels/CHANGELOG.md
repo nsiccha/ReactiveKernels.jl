@@ -1,5 +1,64 @@
 # Changelog
 
+## 0.1.27
+
+Requires ReactiveKernels 0.1.586.
+
+- More laws take a parameter in link space, each as a recipe from a named
+  port that `ReactiveKernels.kernel_input_port` finds: `gamma` gains `log_mu`
+  and `log_scale`, with `mu` as a parameter of its own; `weibull` `log_k`;
+  `negative_binomial2` and `inverse_gaussian` `log_mu`; `negative_binomial`
+  `log_r`; `beta` and `beta_binomial` `logit_mu`, with `mu`, `precision` and
+  `mu_complement`, the complement of the mean as the log odds supply it;
+  `bernoulli` and `binomial` `cloglog`. `beta` and `beta_binomial` derive the
+  mean, its complement and both shapes from the log odds without subtracting
+  rounded values. Bound with `mu` and `mu_complement` together, they take the
+  log odds as `log(mu) - log(mu_complement)`, which is finite where the mean
+  has rounded to one; from `mu` alone the log odds are `logit(mu)`, as before.
+  No port or endpoint is removed.
+- A location-scale law given `log_scale` standardizes as `(x - location) *
+  exp(-log_scale)` and no longer computes `scale`; values can differ from the
+  division in the last places, and a log scale whose exponential overflows or
+  underflows still gives the law's value. Observations in a plate that share
+  the log scale share one reciprocal scale. `exponential` given `log_scale`
+  alone and `gamma` given `log_rate` alone multiply by `exp(-log_scale)` and
+  by `exp(log_rate)` in the same way, one exponential per call for
+  observations that share the coordinate, and keep their own formulas for a
+  coordinate whose exponential is not representable. `bernoulli`, `binomial`
+  and the zero-inflated binomials derive `p` from a supplied `logit` with
+  `LogExpFunctions.logistic`.
+- A density given a log coordinate names its test of that coordinate as a
+  value of its graph, which the reciprocal and the selection of the tail
+  formula both read (the helper kernel `_representable_link` for the
+  location-scale laws and `exponential`; `representable` in Gamma's). A plan
+  from `log_scale` or `log_rate` lists that value as one recipe more. A plate
+  whose cells share the coordinate holds the value before its cells and
+  decides the selection once per call, a batched plate
+  (`plate(spec; have, want, batched)`) as well as an authored one, so the
+  cells of the ordinary formula hold no statement of the tails.
+- The Gamma log density uses a scalar derivative rule in the log-rate tails.
+  Native reverse mode preserves the unit-shape slope `-exp(log_rate)` at a
+  finite positive observation even when the rate-observation product underflows.
+  At large positive log rates, it also preserves finite observation gradients
+  when the shape term divided by a subnormal observation overflows before
+  the rate is subtracted.
+  CPU JAX still gives a zero observation slope at log rate −740.
+- A law given a parameter and that parameter's logarithm together reads both,
+  as in 0.1.17 (Normal, Cauchy, Laplace, Logistic, Student-t, LogNormal,
+  Exponential, Gamma with a rate): the route of the log coordinate states its
+  cost, so it is taken only where the logarithm is supplied alone.
+- `lognormal` gains the endpoints `logkernel` and `lognormalizer`. It,
+  `poisson`, `binomial` and `negative_binomial2` derive both from their
+  authored `logpdf` with `ReactiveKernels.@additive_endpoints` instead of
+  writing them beside it.
+- `beta_binomial` given `logit_mu` and `precision` is the same three rising
+  factorials at every trial count and precision as given its shapes
+  (0.1.18), from shapes of the smallest normal number on.
+  `negative_binomial` given `log_r` takes the rising factorial of its shape
+  as it does given `r` (0.1.19). It shifts the shape by one only where the
+  shape is below the smallest normal number, so an ordinary shape costs the
+  two log-gammas of a long count and no more.
+
 ## 0.1.26
 
 - `lognormal(location, scale).logpdf(x)` has a zero derivative in `x`,

@@ -268,7 +268,7 @@ end
 # values do not give them binds no usable fit.
 struct _LSWeightedBind{S,W,R} end
 @generated function (::_LSWeightedBind{S,W,R})(response, args...) where {S,W,R}
-    missing = _ls_mixed(S) ? :(_ls_mixed_unusable(n)) : :(_ls_unusable(0, 0, Int[], n))
+    missing = _ls_missing_fit(S)
     quote
         data = args
         n = response isa AbstractVector ? length(response) : 0
@@ -285,16 +285,19 @@ struct _LSWeightedBind{S,W,R} end
 end
 _ls_positive_scale(x) = isfinite(x) && x > 0
 _ls_rss0(fit::_LSStatistics) = fit.rss0
-_ls_rss0(fit::_LSMixedStatistics) = fit.shared.rss0
+_ls_rss0(fit::Union{_LSMixedStatistics,_LSMixedBlockStatistics}) = fit.shared.rss0
 # A kept row adds `√W |a's - ȳ| ≤ √W (‖a‖₁ + 1) (m + |ȳ|)` for live values of
 # magnitude at most `m` (`_LSStatistics`); its centre is bounded with the fit's.
 _ls_factor_bound(fit::_LSStatistics) = norm(fit.factor)*sqrt(fit.k) +
     sqrt(sum(j -> fit.rowweight[j] * (sum(abs, view(fit.rowcoef, j, :)) + 1)^2,
              eachindex(fit.rowweight); init = 0.0))
-_ls_centre_bound(fit) = maximum(abs, fit.hi; init=0.0) + maximum(abs, fit.lo; init=0.0)
-_ls_centre_bound(fit::_LSStatistics) = max(
-    maximum(abs, fit.hi; init=0.0) + maximum(abs, fit.lo; init=0.0),
-    maximum(abs, fit.rowhi; init=0.0) + maximum(abs, fit.rowlo; init=0.0))
+_ls_centre_bound(hi, lo) = maximum(abs, hi; init=0.0) + maximum(abs, lo; init=0.0)
+_ls_centre_bound(fit::_LSStatistics) = max(_ls_centre_bound(fit.hi, fit.lo),
+    _ls_centre_bound(fit.rowhi, fit.rowlo))
+_ls_centre_bound(fit::_LSMixedStatistics) = max(_ls_centre_bound(fit.hi, fit.lo), _ls_centre_bound(fit.shared))
+_ls_centre_bound(fit::_LSMixedBlockStatistics) = max(_ls_centre_bound(fit.grouped), _ls_centre_bound(fit.shared))
+_ls_factor_bound(fit::_LSMixedBlockStatistics) = _ls_factor_bound(fit.shared) +
+    _ls_factor_bound(fit.grouped) + sqrt(fit.shared.k) * norm(fit.cross)
 _ls_factor_bound(fit::_LSMixedStatistics) = _ls_factor_bound(fit.shared) +
     norm(fit.norms) + sqrt(fit.shared.k) * (
         norm(view(fit.cross, :, fit.projected)) +
@@ -302,7 +305,6 @@ _ls_factor_bound(fit::_LSMixedStatistics) = _ls_factor_bound(fit.shared) +
 function _ls_weighted_statistics(fit, scales)
     lo, hi = extrema(scales)
     centre = _ls_centre_bound(fit)
-    fit isa _LSMixedStatistics && (centre = max(centre, _ls_centre_bound(fit.shared)))
     _LSWeightedStatistics(fit, sum(log, scales), lo, hi, _ls_factor_bound(fit), centre)
 end
 
@@ -368,7 +370,7 @@ function _ls_weighted_rewrite(p, plate, total, dataonly, wanted, next_start)
         scale === nothing && continue
         length(scale.terms) == 1 && isempty(scale.offsets) || continue
         (c, shared, mat, group) = only(scale.terms)
-        mat === nothing && group === nothing || continue
+        mat === nothing && group === nothing && shared isa ValueId || continue
         sigma = p.graph.values[shared]
         valtype(sigma) === Float64 || continue
         m = only(setdiff(eachindex(ids), (s, y)))
@@ -404,9 +406,10 @@ function _ls_weighted_rewrite(p, plate, total, dataonly, wanted, next_start)
         any(q -> any(v -> canon_id(p.graph,v.id) in checked, q.outputs), selected) && continue
         any(q -> q.effectful || (q !== plate && q.op isa _AuthoredPlateOp &&
             _authored_plate_sum_recipe(p, q) !== nothing), selected) && continue
-        scalars = Tuple(i for (i, (_, l, matrix, index)) in enumerate(loc.terms) if
+        slot(l) = something(findfirst(==(_ls_read_owner(l)), live))
+        scalars = Tuple(slot(l) for (_, l, matrix, index) in loc.terms if l isa ValueId &&
                         matrix === nothing && index === nothing && valtype(p.graph.values[l]) === Any)
-        product_slots = Int[i + 1 for (i, t) in enumerate(loc.terms) if _ls_has_live_product(t[1].tree)]
+        product_slots = unique!(Int[slot(t[2]) + 1 for t in loc.terms if _ls_has_live_product(t[1].tree)])
         _ls_has_live_product(c.tree) && pushfirst!(product_slots, 1)
         products = Tuple(product_slots)
         factor = _ls_row_factor(isempty(_ls_data_ids(c)),
@@ -580,7 +583,7 @@ _ls_block_rows(k::Int) = k <= 2 ? 5 : k == 3 ? 6 : 64
 _ls_blocks_pay(n::Int, k::Int, blocks::Int) = n >= _ls_block_rows(k) * blocks
 
 _ls_fit(w::_LSWeightedStatistics) = w.fit
-_ls_fit(fit::Union{_LSStatistics,_LSMixedStatistics}) = fit
+_ls_fit(fit::Union{_LSStatistics,_LSMixedStatistics,_LSMixedBlockStatistics}) = fit
 _ls_fit(x) = nothing
 # A kept row is priced as a factor row of `k + 1` entries: its coefficients
 # and its weighted square.
@@ -590,6 +593,9 @@ _ls_statistics_cost(fit::_LSMixedStatistics) = _ls_statistics_cost(fit.shared) +
     length(fit.norms) * (_LS_LEVEL_COST + _LS_LEVEL_COLUMN_COST * size(fit.cross, 2))
 _ls_row_terms(fit::_LSStatistics) = fit.k
 _ls_row_terms(fit::_LSMixedStatistics) = fit.shared.k + 1
+_ls_statistics_cost(fit::_LSMixedBlockStatistics) = _ls_statistics_cost(fit.shared) +
+    _ls_statistics_cost(fit.grouped) + _LS_LEVEL_COLUMN_COST * length(fit.cross)
+_ls_row_terms(fit::_LSMixedBlockStatistics) = fit.shared.k + fit.grouped.k
 
 # Whether a binding's statistics arm costs less than its `rows` authored
 # rows. A fit that can never be used (`usable = false`) never does.
@@ -612,15 +618,76 @@ function _ls_pending_rows(g::Graph, cold::Vector{Recipe}, known)
     rows, grouped = 0, false
     for r in cold
         r.op isa _AuthoredPlateOp || continue
-        longest = 0
-        for v in r.inputs
-            data = get(known, canon_id(g, v.id), nothing)
-            data isa AbstractVector && (longest = max(longest, length(data)))
-        end
-        rows += longest
+        rows += _ls_plate_rows(g, r, known)
         grouped |= _ls_grouped_plate(r)
     end
     rows, grouped
+end
+# The rows one plate visits at this binding: its longest bound vector.
+function _ls_plate_rows(g::Graph, r::Recipe, known)
+    longest = 0
+    for v in r.inputs
+        data = get(known, canon_id(g, v.id), nothing)
+        data isa AbstractVector && (longest = max(longest, length(data)))
+    end
+    longest
+end
+
+# A recipe between a marker and its total that a region can hold.
+_ls_pending_admits(r::Recipe) = r.op isa _BoundConstant ||
+    !(r.effectful || r.op isa Union{_LSRegion,_LSPendingStatistics})
+
+# The values the statistics arm of the marker at `recipes[at]` reads that
+# nothing in front of the marker provides, each to be bound again from this
+# binding's data (a bound vector the grouping replaced); `nothing` where one
+# of them is not bound.
+function _ls_pending_unready(g::Graph, have, recipes::Vector{Recipe}, known, at::Int,
+                             op::_LSPendingStatistics)
+    ready = Set{ValueId}(canon_id(g, v.id) for v in have)
+    for r in view(recipes, 1:at-1), v in r.outputs
+        push!(ready, canon_id(g, v.id))
+    end
+    arm = op.guard === nothing ? op.fast : Recipe[op.guard; op.fast]
+    made = Set(canon_id(g, v.id) for r in arm for v in r.outputs)
+    unready = ValueId[]
+    for r in arm, v in r.inputs
+        id = canon_id(g, v.id)
+        (id in made || id in ready) && continue
+        haskey(known, id) || return nothing
+        push!(unready, id)
+        push!(ready, id)
+    end
+    unready
+end
+
+# Whether the open `marker` takes the statistics whatever the duplicate-row
+# grouping makes of `plate`: the plate's `total` is the total the marker waits
+# for, the fit costs less than the plate's rows as written and less than its
+# `groups` weighted rows, and nothing between the marker and that total makes
+# the close abandon it (`_ls_pending_close!`). Such a plate is the arm that
+# runs only where the fit is refused, so the grouping leaves it as written.
+# Grouped, it would bind its compacted columns and its row counts beside the
+# columns the statistics arm reads, and an ordinary reverse pays for each
+# bound operand it is handed, whether or not the arm that reads it runs. A
+# regression of 1,192 rows on two columns whose rows barely repeat
+# (PosteriorDB `earnings-logearn_logheight_male`) bound nine constants with
+# its unused rows grouped and binds five with them as written; its value with
+# gradient took 65.3 ns against 62.5, its density 27.8 against 27.6 (median
+# batches of one process taking turns).
+function _ls_pending_replaces(g::Graph, have, recipes::Vector{Recipe}, pending::Vector{Recipe},
+                              known, marker::Recipe, plate::Recipe, total::Recipe, groups::Int)
+    _ls_pending_closes(g, marker, total) || return false
+    op = marker.op::_LSPendingStatistics
+    fit = _ls_fit(get(known, canon_id(g, first(marker.inputs).id), nothing))
+    fit === nothing && return false
+    _ls_prefers_statistics(fit, _ls_plate_rows(g, plate, known), false, op.factor) &&
+        _ls_prefers_statistics(fit, groups, true, op.factor) || return false
+    at = findfirst(r -> r === marker, recipes)
+    stop = findfirst(r -> r === total, pending)
+    (at === nothing || stop === nothing) && return false
+    all(_ls_pending_admits, view(recipes, at+1:length(recipes))) &&
+        all(_ls_pending_admits, view(pending, 1:stop)) || return false
+    _ls_pending_unready(g, have, recipes, known, at, op) !== nothing
 end
 
 # Remove an open marker and the fit only it read: the plan without the rewrite.
@@ -667,27 +734,16 @@ function _ls_pending_close!(g::Graph, p::Plan, recipes::Vector{Recipe}, pending:
     inside = recipes[at+1:end]
     constants = Recipe[r for r in inside if r.op isa _BoundConstant]
     cold = Recipe[r for r in inside if !(r.op isa _BoundConstant)]
-    any(r -> r.effectful || r.op isa Union{_LSRegion,_LSPendingStatistics}, cold) && return abandon()
+    all(_ls_pending_admits, cold) || return abandon()
     rows, grouped = _ls_pending_rows(g, cold, known)
     _ls_prefers_statistics(fit, rows, grouped, op.factor) || return abandon()
     # Every value the statistics arm reads is ready in front of the marker: a
     # HAVE port, or the output of an earlier recipe. A bound vector the
     # grouping replaced is bound again from this binding's data.
-    ready = Set{ValueId}(canon_id(g, v.id) for v in p.have)
-    for r in view(recipes, 1:at-1), v in r.outputs
-        push!(ready, canon_id(g, v.id))
-    end
-    arm = op.guard === nothing ? op.fast : Recipe[op.guard; op.fast]
-    made = Set(canon_id(g, v.id) for r in arm for v in r.outputs)
-    restored = Recipe[]
-    for r in arm, v in r.inputs
-        id = canon_id(g, v.id)
-        (id in made || id in ready) && continue
-        haskey(known, id) || return abandon()
-        push!(restored, Recipe(fresh(), (), (g.values[id],), _BoundConstant(known[id]),
-                               0.0, nothing, false))
-        push!(ready, id)
-    end
+    unready = _ls_pending_unready(g, p.have, recipes, known, at, op)
+    unready === nothing && return abandon()
+    restored = Recipe[Recipe(fresh(), (), (g.values[id],), _BoundConstant(known[id]),
+                             0.0, nothing, false) for id in unready]
     region = rewrites === nothing ? nothing : _plate_rewrite(rewrites, key)
     if region === nothing
         region = _ls_pending_region(g, p, pending, marker, cold)

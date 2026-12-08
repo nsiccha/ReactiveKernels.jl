@@ -38,12 +38,16 @@ end
         L = cholesky(Symmetric(A)).L
         score = L[1, 1] + L[2, 1] + L[2, 2]
     end
+    hermitian = @kernel hermitian_factor_entry(A) = begin
+        L = cholesky(Hermitian(A)).L
+        score = L[1, 1] + L[2, 1] + L[2, 2]
+    end
     lower = @kernel lower_factor_entry(A) = begin
         L = rk_cholesky_lower(A)
         score = L[1, 1] + L[2, 1] + L[2, 2]
     end
     A = [6.0 1.0; 2.0 8.0]
-    for spec in (standard, lower)
+    for spec in (standard, hermitian, lower)
         plain = prepare(spec; have=:A, want=:score)
         buffered = prepare_nonallocating(plain, A)
         expected = prepare_ad(plain, NA_AD_BACKEND, A; active=:A)
@@ -410,9 +414,9 @@ end
 # The differentiated program's constants table and hidden operands. Bound and
 # folded values leave the table as placeholders and cross as the pack.
 naad_ad_constants(prepared) = prepared.call.constants === nothing ?
-    prepared.call.f.call.constants : prepared.call.constants
+    prepared.call.f.call.value.constants : prepared.call.constants
 naad_ad_callables(prepared) = prepared.call.callables === nothing ?
-    prepared.call.f.call.callables : prepared.call.callables
+    prepared.call.f.call.value.callables : prepared.call.callables
 naad_hidden(prepared) =
     ReactiveKernels._ad_hidden_operands(prepared.call, prepared.external_values)
 

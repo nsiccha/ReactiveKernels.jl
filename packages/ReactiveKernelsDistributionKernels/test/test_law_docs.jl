@@ -88,7 +88,7 @@ const CASES = Dict{Symbol,Any}(
         alts = ((:log_scale, :scale, (nu, l, s) -> log(s)),)),
     :bernoulli => (params = (0.37,), doc = "Distributions.Bernoulli(p)",
         xs = [true, false], ref = (p, y) -> D.logpdf(D.Bernoulli(p), y),
-        alts = ((:logit, :p, p -> log(p / (1 - p))),)),
+        alts = ((:logit, :p, p -> log(p / (1 - p))), (:cloglog, :p, p -> log(-log1p(-p))))),
     :lognormal => (params = (0.3, 0.8), doc = "Distributions.LogNormal(location, scale)",
         xs = [0.4, 1.4, 3.0], ref = (l, s, x) -> D.logpdf(D.LogNormal(l, s), x),
         alts = ((:log_scale, :scale, (l, s) -> log(s)),)),
@@ -122,22 +122,32 @@ const CASES = Dict{Symbol,Any}(
         alts = ((:log_rate, :rate, r -> log(r)),)),
     :gamma => (params = (2.5, 1.5), doc = "Distributions.Gamma(shape, 1 / rate)",
         xs = [0.3, 1.2, 4.0], ref = (a, r, x) -> D.logpdf(D.Gamma(a, 1 / r), x),
-        alts = ((:scale, :rate, (a, r) -> 1 / r), (:log_rate, :rate, (a, r) -> log(r)))),
+        alts = ((:scale, :rate, (a, r) -> 1 / r),
+            (:log_scale, :rate, (a, r) -> -log(r)),
+            (:log_rate, :rate, (a, r) -> log(r)),
+            (:mu, :rate, (a, r) -> a / r), (:log_mu, :rate, (a, r) -> log(a / r)))),
     :beta => (params = (2.0, 3.5), doc = "Distributions.Beta(a, b)",
-        xs = [0.1, 0.5, 0.9], ref = (a, b, x) -> D.logpdf(D.Beta(a, b), x)),
+        xs = [0.1, 0.5, 0.9], ref = (a, b, x) -> D.logpdf(D.Beta(a, b), x),
+        routes = (((:mu, :precision), (a, b) -> (a / (a + b), a + b)),
+            ((:logit_mu, :precision), (a, b) -> (log(a / b), a + b)))),
     :binomial => (params = (7, 0.35), doc = "Distributions.Binomial(n, p)",
         xs = [0, 3, 7], ref = (n, p, y) -> D.logpdf(D.Binomial(n, p), y),
-        alts = ((:logit, :p, (n, p) -> log(p / (1 - p))),)),
+        alts = ((:logit, :p, (n, p) -> log(p / (1 - p))),
+                (:cloglog, :p, (n, p) -> log(-log1p(-p))))),
     :negative_binomial2 => (params = (3.2, 1.7),
         doc = "Distributions.NegativeBinomial(phi, phi / (mu + phi))", xs = [0, 2, 9],
-        ref = (mu, phi, y) -> D.logpdf(D.NegativeBinomial(phi, phi / (mu + phi)), y)),
+        ref = (mu, phi, y) -> D.logpdf(D.NegativeBinomial(phi, phi / (mu + phi)), y),
+        alts = ((:log_mu, :mu, (mu, phi) -> log(mu)),)),
     :negative_binomial => (params = (2.5, 0.4), doc = "Distributions.NegativeBinomial(r, p)",
-        xs = [0, 2, 9], ref = (r, p, y) -> D.logpdf(D.NegativeBinomial(r, p), y)),
+        xs = [0, 2, 9], ref = (r, p, y) -> D.logpdf(D.NegativeBinomial(r, p), y),
+        alts = ((:log_r, :r, (r, p) -> log(r)),)),
     :weibull => (params = (1.6, 2.2), doc = "Distributions.Weibull(k, theta)",
         xs = [0.3, 1.0, 4.0], ref = (k, t, x) -> D.logpdf(D.Weibull(k, t), x),
-        alts = ((:log_theta, :theta, (k, t) -> log(t)),)),
+        alts = ((:log_theta, :theta, (k, t) -> log(t)), (:log_k, :k, (k, t) -> log(k)))),
     :beta_binomial => (params = (7, 1.5, 2.5), doc = "Distributions.BetaBinomial(n, alpha, beta)",
-        xs = [0, 3, 7], ref = (n, a, b, y) -> D.logpdf(D.BetaBinomial(n, a, b), y)),
+        xs = [0, 3, 7], ref = (n, a, b, y) -> D.logpdf(D.BetaBinomial(n, a, b), y),
+        routes = (((:n, :mu, :precision), (n, a, b) -> (n, a / (a + b), a + b)),
+            ((:n, :logit_mu, :precision), (n, a, b) -> (n, log(a / b), a + b)))),
     :inverse_gamma => (params = (3.0, 2.0), doc = "Distributions.InverseGamma(shape, scale)",
         xs = [0.3, 1.0, 4.0], ref = (a, s, x) -> D.logpdf(D.InverseGamma(a, s), x),
         alts = ((:log_scale, :scale, (a, s) -> log(s)),)),
@@ -169,7 +179,8 @@ const CASES = Dict{Symbol,Any}(
     :chi => (params = (3.5,), doc = "Distributions.Chi(nu)",
         xs = [0.3, 1.0, 4.0], ref = (nu, x) -> D.logpdf(D.Chi(nu), x)),
     :inverse_gaussian => (params = (1.5, 2.0), doc = "Distributions.InverseGaussian(mu, lambda)",
-        xs = [0.3, 1.0, 4.0], ref = (m, l, x) -> D.logpdf(D.InverseGaussian(m, l), x)),
+        xs = [0.3, 1.0, 4.0], ref = (m, l, x) -> D.logpdf(D.InverseGaussian(m, l), x),
+        alts = ((:log_mu, :mu, (mu, lambda) -> log(mu)),)),
     :beta_prime => (params = (2.0, 3.0), doc = "Distributions.BetaPrime(alpha, beta)",
         xs = [0.3, 1.0, 4.0], ref = (a, b, x) -> D.logpdf(D.BetaPrime(a, b), x)),
     :f_dist => (params = (4.0, 6.0), doc = "Distributions.FDist(nu1, nu2)",
@@ -242,7 +253,10 @@ const MOMENTS = Dict{Symbol,Any}(
             documented = Set(Symbol(m.captures[1]) for m in
                 eachmatch(r"`([A-Za-z_][A-Za-z_0-9]*)`", _paragraph(doc, "Named bindings")))
             alts = get(case, :alts, ())
-            checked = Set(alt[1] for alt in alts)
+            checked = Set{Symbol}(alt[1] for alt in alts)
+            for (fields, _) in get(case, :routes, ())
+                union!(checked, setdiff(fields, owner))
+            end
             replaced = Set(alt[2] for alt in alts)
             @test checked ⊆ documented
             @test documented ⊆ union(checked, replaced)
@@ -262,6 +276,9 @@ end
             i === nothing && continue
             push!(routes, (Base.setindex(formals, alt, i),
                 Base.setindex(case.params, value(case.params...), i)))
+        end
+        for (fields, values) in get(case, :routes, ())
+            push!(routes, (fields, values(case.params...)))
         end
         @testset "$name via $(route[1])" for route in routes
             density = prepare(extract(law; have = (route[1]..., explicit...), want = :logpdf))

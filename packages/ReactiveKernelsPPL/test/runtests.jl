@@ -66,6 +66,7 @@ const _PPL_TEST_FILES = (
     "test_ordinal_scale.jl",
     "test_vscale.jl",
     "test_distributional_links.jl",
+    "test_link_coordinates.jl",
     "test_auxiliary_data.jl",
     "test_probability_values.jl",
     "test_distributional_primary.jl",

@@ -1,81 +1,75 @@
 # Duplicate cells of a summed plate over bound data (snag
 # `summed-plates-ov-67f319ae`).
 #
-# A plate whose total is its only use adds one value per cell. When every
-# operand that varies across cells is bound data, or a gather of a live array
-# through a bound index, two cells whose operands are equal have the same value
-# and the same partial derivatives at every parameter point. Many likelihoods
-# repeat a few such cells: a Bernoulli-logit regression on one discrete
-# covariate (`vote .~ BernoulliLogit.(alpha .+ beta .* income)`, 1179 rows and
-# 10 distinct `(income, vote)` pairs), or a hierarchical logistic regression
-# whose rows share their group indices, covariates and response (11566 rows,
-# 2185 distinct). The plate then needs one cell per distinct operand tuple,
-# weighted by the number of rows that carry it:
+# Rows of a pure plate whose only reader is its additive or log-sum-exp total
+# (`_plate_fold_description`) can share the work of its cell when every
+# row-dependent operand has the same value and derivatives. At binding,
+# partition rows by the bound columns the cell reads, its gather indices,
+# and the source columns of its pointwise producers. Untyped live scalars
+# are shared when the preparation exemplars prove their type. Include
+# every gather index even when the cell ignores its value: the original
+# gather still checks bounds. Unread bound columns only set the row count.
+# Dense bound operands of several axes are read as columns when they all
+# have the same axes and the plate has no gather and no row-wise producer.
 #
-#     sum(f(x[i], a[k[i]], y[i]) for i in rows) ==
-#         sum(count[g] * f(x[lane[g]], a[k[lane[g]]], y[lane[g]]) for g in groups)
+# A weighted plate uses the first row of each group. Under an additive total
+# the cell is multiplied by its multiplicity; under a log-sum-exp the total
+# takes the multiplicity as exponential mass (`_plate_repeated_logsumexp`)
+# and the cell is unchanged. Its representatives keep their order, and a
+# gather shares its read across each stretch of consecutive representatives
+# with one key. Rows are never moved to create runs (measurements at
+# `_cell_gather_schedule`).
+# The reduction preserves the original values up to summation roundoff.
+# Pointwise readers elsewhere retain their original binding.
 #
-# with `lane[g]` the first row of group `g`. The forward and the reverse pass
-# both run over the groups; ordinary reverse differentiates the weighted cell.
+# Row counts, representative rows and run boundaries are bound constants.
+# Bindings can share compiled code across lengths, multiplicities and row
+# orders when they choose the same operations and operand types.
 #
-# How. Per binding, in the inner-plate pass (`_partial_inner_plates`), after
-# the bound-only work of the cell was cached (`_partial_plate_recipe`) and the
-# data-bound branches were partitioned (`_partition_plate_recipe`): a plate
-# whose sole reader is a plain `sum`, which is no WANT, whose cell is pure, and
-# each of whose non-atomic operands is
+# Weighting adds a multiply and a count load per retained cell. In the
+# family-C row loops the weighted squared residual won at two rows per group;
+# log/exp cells already cost several times the weighting overhead. Charge one
+# unit per retained cell and credit each eliminated cell's planned recipe cost.
+# A log-sum-exp total has its own account (`_logsum_weight_pays`).
+_cell_weight_pays(n, groups, cell::Plan, log_mass::Bool = false) =
+    log_mass ? _logsum_weight_pays(n, groups) :
+    groups > 0 && (n - groups) * max(1.0, cell.cost) >= groups
+# Under a log-sum-exp each removed cell removes an exponential of the total,
+# and the weighted form (`_plate_repeated_logsumexp` over the stored cells)
+# costs a fixed amount per call. Forced on and off for the same rows (native
+# kernels, 21 pinned pairs, ordinary Reverse), weighted time over unweighted
+# for the density and for the value with gradient, squared-residual cell:
 #
-# - a number: a bound number, or a live value whose declared type, or whose
-#   type inferred from the preparation's exemplars (`_cell_group_numbers`), is
-#   a `Number`;
-# - a bound vector of primitive numbers, or of dense arrays of them (one
-#   observation vector per cell, such as a capture history), of one length
-#   `n` for every such operand (a bound singleton broadcasts and is shared);
-#   or
-# - a gather (`_readonly_gather`, with or without index runs) of any array
-#   through a bound index vector of that length,
+#   rows per distinct row   10 rows       40 rows       200 rows      2,000 rows
+#   1.25                    1.50, 1.17    1.13, 0.92    0.97, 0.84    0.74, 0.68
+#   1.5                     1.39, 1.07    0.99, 0.78    0.83, 0.70    0.61, 0.57
+#   2                       1.24, 0.80    0.79, 0.62    0.63, 0.53    0.46, 0.44
 #
-# is grouped by its gather indices and the bound vectors its cell reads
-# (`_cell_group_lanes`). A bound vector the cell no longer reads, such as a
-# lane index whose bound gather preparation already cached, still sets the
-# plate's domain: it is compacted like the others but does not tell rows
-# apart. A gather always does: it reads its array before any cell runs,
-# whether or not the cell uses the value, so rows with different indices
-# keep their own reads (and an out-of-range index still throws).
-# When the rows repeat often enough (`_CELL_GROUP_MINIMUM_MULTIPLICITY`), the
-# plate is replaced by the same cell over the first row of each group, times
-# the group's row count:
-#
-# - each bound vector `x` becomes the bind-time constant `x[lanes]`;
-# - each gather `a[k]` becomes the gather `a[k[lanes]]`, `k[lanes]` a
-#   bind-time constant (its index runs, if any, no longer apply);
-# - the cell takes one more operand, the row count, and returns
-#   `count * value` (`_cell_multiplicity_weighted`).
-#
-# The lanes, counts and compacted vectors are ordinary `_BoundConstant`s,
-# recomputed when data is rebound, so the group count stays runtime data and
-# the cell loop is the plate's ordinary loop over it. Bindings that group the
-# same plates share one compiled template (the pass's signature names the
-# grouped plates), as bindings with the same index-run schedules do.
-#
-# Admission. The grouped total is the same real number as the plate's sum and
-# agrees with it to rounding: `count * value` is rounded once where the sum
-# added `count` copies, and the groups add in first-row order. Every cell the
-# grouped plate evaluates is a cell the plate evaluated, so no exception moves
-# and no branch arm runs that did not; an out-of-range gather index is still
-# read. Rows compare with `isequal`, so `-0.0` and `0.0` stay apart. The pass
-# runs with the stable rewrites (`simplify`, on by default); `simplify = false`
-# keeps the plate's own loop. A plate over no rows, or one whose rows repeat
-# less, keeps its own loop as well.
-#
-# Not covered yet: a plate whose cells are also read one by one (its pointwise
-# vector would be expanded from the groups), a `logsumexp` total, a plate of
-# several axes, and an operand computed from bound data by a plate that was
-# not fused into this one.
-
-# Grouping replaces `n` cells by `G` weighted cells and drops any index runs
-# of the plate's gathers. Require at least two rows per group on average, so a
-# binding whose rows barely repeat keeps the plate's own loop.
-const _CELL_GROUP_MINIMUM_MULTIPLICITY = 2
+# The same cell with a gathered operand loses and wins at the same sizes
+# (1.36, 1.16 at 10 rows and 1.25; 0.96, 0.89 at 200), and 12,000 rows read
+# as 2,000. In the density an unweighted cell costs 3.2 ns and the weighted
+# form 3.1 to 3.9 ns per retained cell plus 23 ns per call. So, in units of
+# that difference per retained cell, a removed cell is worth five and the
+# call costs 35: a plate is weighted from 1.25 rows per distinct row at 175
+# rows and from 1.5 at 36. From two rows per distinct row it is
+# weighted at any size, as the fold lowering had it: there the gradient wins
+# from 10 rows, although the density still loses below about 20. A cell that
+# takes a logarithm or an exponential itself won everywhere (0.87 and 0.89 at
+# 10 rows and 1.25), which the planned cell cost does not show (1.0 for both
+# cells).
+_logsum_weight_pays(n, groups) =
+    groups > 0 && (n >= 2 * groups || 5 * (n - groups) >= groups + 35)
+# A plate whose gathers already have runs in the authored order is weighted
+# only when its rows repeat twice on average. Forced both ways on the same
+# 12,000 sorted rows through RKPPL samplers, weighted time over unweighted
+# for the density and for the value with ordinary Reverse: a Normal cell with
+# intercept and slope through one map, 15 rows per group, 1.24 and 1.08 at
+# 1.5 rows per distinct row, 1.07 and 0.95 at 1.75, 0.93 and 0.86 at 2; with
+# a shared intercept, 150 rows per group, 1.24 and 0.98 at 1.25 and 1.02 and
+# 0.79 at 1.75. Nothing measured loses from 2 up. A cell that takes a
+# logarithm or an exponential per row gains at every ratio (Bernoulli-logit
+# 0.81 at 1.25, 0.68 at 1.5), which the planned cell cost does not show.
+_cell_weight_over_runs_pays(n, groups) = n >= 2 * groups
 
 # The exemplar types `prepare` received for the plan's remaining HAVE ports,
 # while it applies the bound pre-pass (`_prepare_plan_body`). The lowering
@@ -87,45 +81,178 @@ _partial_exemplar_types() = get(task_local_storage(), _PARTIAL_EXEMPLARS, nothin
 _with_partial_exemplars(f, exemplars) = task_local_storage(f, _PARTIAL_EXEMPLARS,
     exemplars isa Tuple ? map(typeof, exemplars) : nothing)
 
-# A bound per-cell vector of primitive numbers, or of dense arrays of them,
-# which rows compare by value (`isequal`, elementwise).
-_cell_group_column(@nospecialize(data)) = data isa AbstractVector &&
-    !Base.has_offset_axes(data) && _cell_group_element(eltype(data))
-_cell_group_element(@nospecialize(T)) = T <: _PartialPlateScalar ||
-    (T isa DataType && isconcretetype(T) && T <: DenseArray &&
-     eltype(T) <: _PartialPlateScalar)
+_cell_group_column(@nospecialize(data)) = data isa AbstractVector && !Base.has_offset_axes(data)
+# The key of a row that is an array of numbers: its type, shape and elements
+# (`_cell_content_key` says when). Elements compare with === to retain signed
+# zero and NaN payloads, which a downstream scalar operation can observe.
+struct _BoundArrayContents{A}
+    data::A
+end
+function Base.isequal(a::_BoundArrayContents, b::_BoundArrayContents)
+    x, y = a.data, b.data
+    typeof(x) === typeof(y) && size(x) == size(y) && all(i -> x[i] === y[i], eachindex(x))
+end
+Base.hash(k::_BoundArrayContents, h::UInt) = hash((typeof(k.data), k.data), h)
 
-# The first row of each distinct row of `columns` (in row order) and the
-# number of rows equal to it. Rows compare with `isequal`.
-function _cell_group_lanes(columns::Tuple{Vararg{AbstractVector}})
-    Base.require_one_based_indexing(columns...)
-    n = length(first(columns))
-    slots = Dict{Tuple{map(eltype, columns)...},Int}()
-    group = Vector{Int}(undef, n)
-    lanes = Int[]
-    @inbounds for i in 1:n
-        key = map(column -> column[i], columns)
-        g = get(slots, key, 0)
-        if g == 0
-            push!(lanes, i)
-            g = length(lanes)
-            slots[key] = g
+# Rows that are arrays of numbers compare by their contents, so equal rows in
+# separately allocated arrays are one row. The exception is a cell that can be
+# seen to ask which object a row is: it applies one of the operations below to
+# the row, or to a value that may be the row or hold it. Such a cell keeps
+# each array as its own row. A function the cell hands the row to is taken to
+# read its contents, whatever its module.
+const _CELL_ROW_OBSERVERS = Any[===, !==, objectid, pointer, pointer_from_objref,
+    Base.dataids, Base.mightalias, Base.unsafe_convert, Base.cconvert, unsafe_wrap]
+const _CELL_ROW_DIMENSIONS = (length, size, axes, eachindex, firstindex, lastindex,
+    keys, isempty, ndims)
+# The values a call passes: a keyword's value, the entries of a parameter list.
+_cell_call_values(a) = Meta.isexpr(a, :kw, 2) ? (a.args[2],) :
+    Meta.isexpr(a, :parameters) ?
+        Tuple(Iterators.flatten(_cell_call_values(b) for b in a.args)) : (a,)
+
+# How expression `x` of a cell uses the row known under the names `name`:
+# `nothing` when it applies an identity-observing operation to a value that
+# may be the row, `:carries` when its own value may be the row or hold it,
+# and `:none` otherwise. A local the row is assigned to joins `name`.
+function _cell_row_use(x, name::Set{Symbol}, params, names, mod, ctx)
+    x isa Symbol && return x in name ? :carries : :none
+    x isa Expr || return :none
+    x.head in (:inert, :quote) && return :none
+    use(a) = _cell_row_use(a, name, params, names, mod, ctx)
+    # The parts in order, so a later one sees an earlier assignment.
+    function parts(arguments)
+        carried = false
+        for a in arguments
+            a isa LineNumberNode && continue
+            u = use(a)
+            u === nothing && return nothing
+            carried |= u === :carries
         end
-        group[i] = g
+        carried
     end
-    counts = zeros(Int, length(lanes))
-    @inbounds for g in group
-        counts[g] += 1
+    if x.head === :call
+        callee = x.args[1]
+        carried = parts(Iterators.flatten(_cell_call_values(a) for a in x.args[2:end]))
+        carried === nothing && return nothing
+        use(callee) === nothing && return nothing
+        carried || return :none
+        if !_native_callee_shadowed(callee, params)
+            f = _cell_binding(callee, mod)
+            any(g -> f === g, _CELL_ROW_OBSERVERS) && return nothing
+        end
+        # A number, a range or a tuple of them cannot be the row.
+        T = _bound_shape_expr_type(x, names, mod, ctx)
+        return T isa Type && isbitstype(T) ? :none : :carries
+    elseif x.head === :ref
+        carried = parts(x.args)
+        carried === nothing && return nothing
+        # An index read of an array of numbers yields a number or a copy.
+        T = _bound_shape_expr_type(first(x.args), names, mod, ctx)
+        return carried && !(T isa Type && T <: AbstractArray && eltype(T) <: Number) ?
+            :carries : :none
+    elseif x.head === :comparison
+        carried = parts(x.args[1:2:end])
+        carried === nothing && return nothing
+        carried && any(op -> _symbol_in(op, (:(===), :(!==), :≡, :≢)), x.args[2:2:end]) &&
+            return nothing
+        return :none
+    elseif x.head === :(=) && first(x.args) isa Symbol
+        u = use(last(x.args))
+        u === :carries && push!(name, first(x.args))
+        return u
+    elseif x.head === :block
+        last_use = :none
+        for a in x.args
+            a isa LineNumberNode && continue
+            last_use = use(a)
+            last_use === nothing && return nothing
+        end
+        return last_use
     end
-    lanes, counts
+    carried = parts(x.args)
+    carried === nothing ? nothing : carried ? :carries : :none
+end
+
+# Whether cell plan `p` can be seen to observe which object the value `id` is
+# (`nothing`), and otherwise whether a WANT of `p` may be that value or hold
+# it (`:carries` or `:none`). A recipe whose value may be the row is followed
+# to its readers; one without readable source is taken to read contents.
+function _cell_row_fate(p::Plan, id::ValueId, ctx, seen::Set{ValueId})
+    id in seen && return :none
+    push!(seen, id)
+    fate = any(v -> canon_id(p.graph, v.id) == id, p.want) ? :carries : :none
+    for r in p.recipes, j in eachindex(r.inputs)
+        canon_id(p.graph, r.inputs[j].id) == id || continue
+        use = if r.op isa _AuthoredPlateOp
+            atomic = _plate_atomic(r.op)
+            j in atomic || continue # the inner cell sees individual numbers
+            child = _plate_cell_kernel(r.op).plan
+            below = Dict{ValueId,Any}()
+            for (k, v) in enumerate(r.inputs)
+                T = _bound_shape_type(ctx, v)
+                below[canon_id(child.graph, child.have[k].id)] =
+                    k in atomic || !(T <: AbstractArray) ? T : eltype(T)
+            end
+            _cell_row_fate(child, canon_id(child.graph, child.have[j].id),
+                           _bound_shape_context(child, below), Set{ValueId}())
+        else
+            length(r.inputs) == 1 && any(op -> r.op === op, _CELL_ROW_DIMENSIONS) && continue
+            body = _cell_native(r; outlined = true, branches = true)
+            if body === nothing
+                :carries
+            else
+                native, params, mod = body
+                name = params[j]
+                names = Dict{Symbol,Value}(zip(params, r.inputs))
+                names[Symbol("##", name)] = r.inputs[j]
+                _cell_row_use(native, Set((name, Symbol("##", name))), params, names, mod, ctx)
+            end
+        end
+        use === nothing && return nothing
+        use === :carries || continue
+        for out in r.outputs
+            T = _bound_shape_type(ctx, out)
+            T isa Type && isbitstype(T) && continue
+            sub = _cell_row_fate(p, canon_id(p.graph, out.id), ctx, seen)
+            sub === nothing && return nothing
+            sub === :carries && (fate = :carries)
+        end
+    end
+    fate
+end
+function _cell_content_key(column, p, port)
+    T = eltype(column)
+    isconcretetype(T) && T <: Array{<:_PartialPlateScalar} || return false
+    id = canon_id(p.graph, p.have[port].id)
+    _cell_row_fate(p, id, _bound_shape_context(p, Dict{ValueId,Any}(id => T)), Set{ValueId}()) !== nothing
+end
+_bound_array_contents(x) = _BoundArrayContents(x)
+function _cell_group_lanes(values::Tuple, indices::Tuple = (), contents::Tuple = ())
+    # Gather coordinates compare numerically, and only proven content reads
+    # may compare arrays by their elements. Column roles are structural.
+    columns = (indices..., values..., contents...)
+    projections = (map(_ -> identity, indices)..., map(_bound_value_projection, values)...,
+                   map(_ -> _bound_array_contents, contents)...)
+    groups = _bound_row_groups(columns, projections)
+    groups.lanes, groups.counts
 end
 
 # The weighted cell's last step: the row count times the cell's value.
 @inline _cell_multiplicity_weighted(count, value) = count * value
+# sum widens unsigned entries narrower than a machine word to UInt.
+# UInt32 is already UInt on a 32-bit host; the same product covers both.
+@inline _cell_multiplicity_weighted(count, value::Union{UInt8,UInt16,UInt32}) = UInt(count) * value
+function _cell_multiplicity_type(T)
+    isconcretetype(T) ? Base.promote_op(_cell_multiplicity_weighted, Int, T) : T
+end
 
 # The plate's cell with one more operand, the row count, returning the count
 # times the cell's value. Its other operands and their positions are unchanged.
-Base.@nospecializeinfer function _cell_group_kernel(@nospecialize(op::_AuthoredPlateOp))
+_cell_group_kernel(op::_AuthoredPlateOp) =
+    _weighted_cell_kernel(op, :cell_multiplicity, Int, _cell_multiplicity_weighted,
+                          _cell_multiplicity_type(valtype(only(op.kernel.plan.want))))
+
+Base.@nospecializeinfer function _weighted_cell_kernel(@nospecialize(op::_AuthoredPlateOp),
+        name, @nospecialize(weight_type), @nospecialize(weight_cell), @nospecialize(result_type))
     cell = _plate_cell_kernel(op)
     inner = cell.plan::Plan
     readable = _dict_from(Dict{Int,Any}, (r.id => source for (r, source) in
@@ -134,16 +261,16 @@ Base.@nospecializeinfer function _cell_group_kernel(@nospecialize(op::_AuthoredP
     ig = Graph(copy(ig.values), copy(ig.recipes), copy(ig.producers),
                copy(ig.aliases), ig.version, nothing, copy(ig.checks))
     value = only(inner.want)
-    count = value!(ig, :cell_multiplicity, Int)
-    weighted = value!(ig, Symbol(value.name, :_weighted), valtype(value))
+    weight = value!(ig, name, weight_type)
+    weighted = value!(ig, Symbol(value.name, :_weighted), result_type)
     id = minimum((r.id for r in inner.recipes); init = 0) - 1
-    step = Recipe(id, (count, value), (weighted,), _cell_multiplicity_weighted,
-                  0.0, nothing, false, Expr(:call, :*, count.name, value.name))
+    step = Recipe(id, (weight, value), (weighted,), weight_cell,
+                  0.0, nothing, false, Expr(:call, :*, weight.name, value.name))
     readable[id] = step
     recipes = Recipe[inner.recipes..., step]
     template = Plan(ig, inner.have, inner.want, inner.recipes, inner.producer,
                     inner.cost, inner.candidates)
-    cell_plan = _partial_subplan(template, Value[inner.have..., count],
+    cell_plan = _partial_subplan(template, Value[inner.have..., weight],
                                  Value[weighted], recipes)
     kernel = _prepare(cell_plan, _lower_with_ops(cell_plan; inline_embedded = false)...)
     kernel = _prepared_kernel(kernel.f, kernel.constants, kernel.callables,
@@ -158,20 +285,209 @@ _cell_group_gather(r::Recipe) = length(r.outputs) == 1 &&
     (r.op === _readonly_gather_runs ? length(r.inputs) == 3 :
      _index_run_gather(r.op) && length(r.inputs) == 2)
 
-# Whether the exemplars' types prove each live operand of `recipe` at
-# `positions` a number, as the lowering infers them.
-function _cell_group_numbers(g::Graph, have::Vector{Value}, recipes::Vector{Recipe},
-                             recipe::Recipe, positions::Vector{Int})
+# Maximal stretches of consecutive rows that agree in every key.
+function _consecutive_run_starts(keys::Tuple, n)
+    starts = [1]
+    for i in 2:n
+        all(k -> @inbounds(k[i] == k[i-1]), keys) || push!(starts, i)
+    end
+    starts
+end
+
+# Which gathers of a weighted plate share a run over its representatives,
+# compared by the reads they save. A refinement (crossed keys) earns another
+# shared read but also splits runs. All other gathers keep reading one index
+# per row.
+#
+# Runs are the stretches of consecutive representatives with one key, as
+# `_index_run_metadata` takes them from the authored rows: a key that returns
+# later starts another run. Rows are never moved into runs. That was measured
+# through RKPPL samplers under ordinary Reverse (4,000 rows, value and
+# gradient of the forced run schedule divided by the flat loop over the same
+# shuffled rows): Bernoulli-logit 1.06 and Student-t 1.07 to 1.09 at 40 and
+# 400 rows per group; Normal and Laplace with an intercept and a slope
+# gathered through one map 1.26 to 1.63 at 8 to 32 rows; Laplace with one
+# gather 1.09 to 1.11 below 32 rows and 0.34 at 32. The flat loop over
+# scattered rows has no repeated scatter target for a run to remove, so only
+# that last form gains, where the run loop vectorizes. Neither the planned
+# cell cost (2.0 for Laplace, Bernoulli and Student-t) nor the operand counts
+# tell it apart at binding.
+function _cell_gather_schedule(gathers, index_data, n)
+    isempty(gathers) && return nothing
+    by_map = Dict{ValueId,Vector{Int}}()
+    maps = unique(q.inputs[2].id for (_, q) in gathers)
+    columns = Dict(q.inputs[2].id => index_data(q) for (_, q) in gathers)
+    for (index, q) in gathers
+        push!(get!(Vector{Int}, by_map, q.inputs[2].id), index)
+    end
+    chosen = ValueId[]
+    positions = Int[]
+    best = nothing
+    gain = typemin(Int)
+    while length(chosen) < length(maps)
+        candidate = nothing
+        next_gain = gain
+        for id in maps
+            id in chosen && continue
+            keys = (map(i -> columns[i], chosen)..., columns[id])
+            starts = _consecutive_run_starts(keys, n)
+            score = _index_run_gain(n, length(starts), length(positions) + length(by_map[id]))
+            score > next_gain || continue
+            next_gain, candidate = score, (id, starts)
+        end
+        candidate === nothing && break
+        id, best = candidate
+        push!(chosen, id)
+        append!(positions, by_map[id])
+        gain = next_gain
+    end
+    gain >= 0 ? (; starts = best, positions = Tuple(sort!(positions))) : nothing
+end
+
+# Infer shared scalar operands from the preparation's exemplar types.
+function _cell_group_types(g::Graph, have::Vector{Value}, recipes::Vector{Recipe}, recipe::Recipe)
     exemplars = _partial_exemplar_types()
-    exemplars === nothing && return false
-    length(exemplars) == length(have) || return false
+    exemplars !== nothing && length(exemplars) == length(have) || return Dict{ValueId,Any}()
     selected = Recipe[recipes..., recipe]
     p = Plan(g, have, Value[], selected, Dict{ValueId,Recipe}(), 0.0, selected)
-    types = _plate_inferred_input_types(p; exemplar_types = exemplars)
-    all(positions) do index
-        T = get(types, canon_id(g, recipe.inputs[index].id), Any)
-        T isa Type && T !== Union{} && T <: Number
+    _plate_inferred_input_types(p; exemplar_types = exemplars)
+end
+
+# A dotted call may dispatch to an overload that acts on an entire array.
+# Base's ordinary lazy constructor (including its style dispatch) keeps
+# each row dependent only on the corresponding input rows.
+function _cell_lazy_broadcast(f, types)
+    BC = Base.Broadcast
+    all(T -> isconcretetype(T) && T <: Union{_PartialPlateScalar,Vector,BC.Broadcasted}, types) ||
+        return Any
+    fn = BC.broadcasted
+    refs = map(_ -> Vector{Float64}, types)
+    hasmethod(fn, Tuple{typeof(f), types...}) || return Any
+    which(fn, (typeof(f), types...)) === which(fn, (typeof(identity), refs...)) || return Any
+    T = Base.promote_op(fn, typeof(f), types...)
+    isconcretetype(T) && T <: BC.Broadcasted{<:BC.DefaultArrayStyle} || return Any
+    style = T.parameters[1]
+    hasmethod(fn, Tuple{style, typeof(f), types...}) || return Any
+    which(fn, (style, typeof(f), types...)) ===
+        which(fn, (style, typeof(identity), refs...)) ? T : Any
+end
+
+# Some ordinary array calls are themselves broadcasts (for example, Base's
+# negation of an array). Recognize the selected method's single broadcast,
+# using the actual dense operand type. A specialized whole-array overload
+# with different semantics keeps its original rows.
+function _cell_broadcast_wrapper(f, T)
+    f isa Function && !(f isa Core.Builtin) && T <: Vector && hasmethod(f, Tuple{T}) || return false
+    method = which(f, (T,))
+    !isdefined(method, :generator) && isdefined(method, :source) && method.source !== nothing || return false
+    code = Base.uncompressed_ast(method).code
+    length(code) == 2 || return false
+    call, ret = code
+    Meta.isexpr(call, :call, 3) && call.args[1] === GlobalRef(Base, :broadcast_preserving_zero_d) &&
+        call.args[2] isa GlobalRef && call.args[3] === Core.SlotNumber(2) &&
+        ret isa Core.ReturnNode && ret.val === Core.SSAValue(1) || return false
+    op = call.args[2]
+    isconst(op.mod, op.name) && _cell_lazy_broadcast(getglobal(op.mod, op.name), (T,)) !== Any
+end
+
+# A typed broadcast tree can contain such an array call inside a dotted
+# operand. Only the row inputs are replaced; execution keeps the original
+# recipe, with the same method dispatch. A constant scalar expression (such
+# as sqrt(2)) contributes no row coordinate.
+function _cell_group_broadcast_inputs(r, ctx)
+    source = _cell_native(r)
+    source === nothing && return nothing
+    native, params, mod = source
+    leaves = Int[]
+    function infer(ex)
+        if ex isa Symbol
+            i = findfirst(==(ex), params)
+            if i !== nothing
+                push!(leaves, i)
+                v = r.inputs[i]
+                T = get(ctx.types, canon_id(ctx.g, v.id), Any)
+                return isconcretetype(T) ? T : _bound_shape_type(ctx, v)
+            end
+        end
+        if _cell_materialize(ex)
+            T = infer(ex.args[2])
+            return T === Any ? Any : Base.promote_op(Base.materialize, T)
+        end
+        if _cell_broadcasted(ex)
+            f = _cell_binding(ex.args[2], mod)
+            f isa Function && !_native_callee_shadowed(ex.args[2], params) || return Any
+            return _cell_lazy_broadcast(f, map(infer, ex.args[3:end]))
+        end
+        t = _cell_constant_number(ex, params, mod)
+        t === nothing || return t
+        Meta.isexpr(ex, :call, 2) && !_native_callee_shadowed(ex.args[1], params) || return Any
+        f = _cell_binding(ex.args[1], mod)
+        T = infer(ex.args[2])
+        isconcretetype(T) && _cell_broadcast_wrapper(f, T) ? Base.promote_op(f, T) : Any
     end
+    T = infer(native)
+    isconcretetype(T) && T <: Vector && !isempty(leaves) ? unique!(leaves) : nothing
+end
+
+# A row computed pointwise from bound columns and shared values has the same
+# value and partials whenever its source rows agree. Keep the producer as a
+# separate recipe, evaluated over the compact columns. Whole-array readers
+# elsewhere still consume the original recipe and binding.
+function _cell_group_sources(g, have, recipes, recipe, positions, known)
+    leaves = Value[]
+    steps = Pair{Recipe,Vector{Int}}[]
+    roots = Int[]
+    isempty(positions) && return (; leaves, steps, roots)
+    types = _cell_group_types(g, have, recipes, recipe)
+    producer = Dict(canon_id(g, v.id) => r for r in recipes for v in r.outputs)
+    ctx = (; g, types, producers = producer)
+    memo = Dict{ValueId,Bool}()
+    # true: compact this row source; false: pass the shared scalar unchanged;
+    # nothing: the row's dependence on the model position is unproven.
+    function trace(v)
+        id = canon_id(g, v.id)
+        haskey(memo, id) && return memo[id]
+        T = get(types, id, valtype(v))
+        T isa Type && T !== Union{} && T <: Number && return false
+        if haskey(known, id)
+            data = known[id]
+            data isa Number && return false
+            # Rebinding a broadcast must preserve its operands' dispatch.
+            data isa Vector || return nothing
+            length(data) == 1 && return false
+            push!(leaves, v)
+        else
+            r = get(producer, id, nothing)
+            (r === nothing || r.effectful || length(r.outputs) != 1) && return nothing
+            batched = if r.op isa _AuthoredPlateOp
+                any(q -> q.effectful, _plate_cell_kernel(r.op).plan.recipes) && return nothing
+                [j for j in eachindex(r.inputs) if !(j in _plate_atomic(r.op))]
+            else
+                if r.source isa Symbol && _cell_identity_form(r) !== nothing
+                    [1]
+                else
+                    used = _cell_group_broadcast_inputs(r, ctx)
+                    used === nothing && return nothing
+                    used
+                end
+            end
+            changed = Int[]
+            for j in batched
+                result = trace(r.inputs[j])
+                result === nothing && return nothing
+                result && push!(changed, j)
+            end
+            isempty(changed) && return nothing
+            push!(steps, r => changed)
+        end
+        memo[id] = true
+    end
+    for i in positions
+        result = trace(recipe.inputs[i])
+        result === nothing && return nothing
+        result && push!(roots, i)
+    end
+    (; leaves, steps, roots)
 end
 
 # Drop the recipes of `recipes` that produce one of `stale` and that nothing
@@ -197,12 +513,15 @@ function _cell_group_drop_unread!(g::Graph, recipes::Vector{Recipe}, readers,
     end
 end
 
-_cell_group_recipe(g, have, recipe, known, op, recipes, pending, want, fresh, rewrites) =
-    nothing
+_cell_group_recipe(g, have, recipe, known, op, recipes, pending, want, fresh, rewrites,
+                   marker = nothing) = nothing
 # Like the passes beside it, this consumes the operation metadata dynamically.
+# `marker` is the open statistics marker the plate stands behind, if any
+# (`_LSPendingStatistics`, weighted_least_squares.jl).
 Base.@nospecializeinfer function _cell_group_recipe(
         g, have::Vector{Value}, recipe::Recipe, known, @nospecialize(op::_AuthoredPlateOp),
-        recipes::Vector{Recipe}, pending::Vector{Recipe}, want, fresh, rewrites)
+        recipes::Vector{Recipe}, pending::Vector{Recipe}, want, fresh, rewrites,
+        marker::Union{Nothing,Recipe} = nothing)
     _simplify() || return nothing
     length(recipe.outputs) == 1 || return nothing
     recipe.effectful && return nothing
@@ -218,14 +537,31 @@ Base.@nospecializeinfer function _cell_group_recipe(
     pid = canon_id(g, pointwise.id)
     any(w -> canon_id(g, w.id) == pid, want) && return nothing
     consumers = [r for r in pending if any(v -> canon_id(g, v.id) == pid, r.inputs)]
-    _partition_sum_consumer(consumers) === nothing && return nothing
+    length(consumers) == 1 || return nothing
+    total = only(consumers)
+    fold = _plate_fold_description(total)
+    reducer = _plate_raw_reducer(fold)
+    reducer === nothing && return nothing
+    # A joint total needs one count action for each of its accumulators.
+    fold.multiplicity === :separate && return nothing
+    log_mass = fold.multiplicity === :mass
+    if log_mass
+        # The grouped reducer uses the real floating-point peak and mass
+        # accumulator. Use the cell's return contract, or its inferred type
+        # for these actual bound operands and declared live arguments.
+        T = _fold_cell_type(recipe) do v
+            id = canon_id(g, v.id)
+            haskey(known, id) ? typeof(known[id]) : valtype(v)
+        end
+        T in (Float32, Float64) || return nothing
+    end
 
-    # Every operand that varies across cells is a bound vector or a gather
-    # through a bound index; anything else (a live per-cell array) is not
-    # grouped.
+    # Collect bound columns and gather indices. Trace remaining live operands
+    # to shared scalars or row-wise producers over bound columns.
     columns = Pair{Int,Any}[]      # operand position => bound vector
     gathers = Pair{Int,Recipe}[]   # operand position => its gather recipe
     shared = Int[]                 # live operands to prove numbers
+    linear_axes = nothing
     for index in eachindex(recipe.inputs)
         index in atomic_inputs && continue
         outer = recipe.inputs[index]
@@ -233,6 +569,13 @@ Base.@nospecializeinfer function _cell_group_recipe(
         if haskey(known, cid)
             data = known[cid]
             data isa Number && continue
+            if data isa Array && ndims(data) > 1
+                # A complete scalar fold visits all coordinates. Dense
+                # operands with the same axes can expose that traversal
+                # as columns to the existing row grouping.
+                linear_axes = axes(data)
+                data = vec(data)
+            end
             _cell_group_column(data) || return nothing
             push!(columns, index => data)
             continue
@@ -242,24 +585,38 @@ Base.@nospecializeinfer function _cell_group_recipe(
         if at !== nothing && _cell_group_gather(recipes[at])
             q = recipes[at]
             indices = get(known, canon_id(g, q.inputs[2].id), nothing)
-            if indices isa AbstractVector{<:Integer} && _cell_group_column(indices)
+            if indices isa AbstractVector{<:Integer} && !(eltype(indices) <: Bool) && _cell_group_column(indices)
                 push!(gathers, index => q)
                 continue
             end
         end
         push!(shared, index)
     end
-    isempty(gathers) && isempty(columns) && return nothing
+    sources = _cell_group_sources(g, have, recipes, recipe, shared, known)
+    sources === nothing && return nothing
+    isempty(gathers) && isempty(columns) && isempty(sources.leaves) && return nothing
+    if linear_axes !== nothing
+        # Different broadcast shapes can have the same length. Flattening
+        # them separately would pair different cells or suppress a shape
+        # error. An indexed gather has its own vector traversal, and so has
+        # a row-wise producer over bound vectors.
+        isempty(gathers) && isempty(sources.leaves) && isempty(op.axis_checks) || return nothing
+        all(columns) do column
+            id = canon_id(g, recipe.inputs[first(column)].id)
+            axes(known[id]) == linear_axes
+        end || return nothing
+    end
     index_data(q) = known[canon_id(g, q.inputs[2].id)]
+    bound_data(v) = known[canon_id(g, v.id)]
     n = max(maximum((length(last(c)) for c in columns); init = 0),
-            maximum((length(index_data(last(q))) for q in gathers); init = 0))
+            maximum((length(index_data(last(q))) for q in gathers); init = 0),
+            maximum((length(bound_data(v)) for v in sources.leaves); init = 0))
     n == 0 && return nothing
     # A bound singleton broadcasts to every cell: it is shared, not a column.
     filter!(c -> !(length(last(c)) == 1 && n != 1), columns)
     all(c -> length(last(c)) == n, columns) || return nothing
     all(q -> length(index_data(last(q))) == n, gathers) || return nothing
-    isempty(shared) || _cell_group_numbers(g, have, recipes, recipe, shared) ||
-        return nothing
+    all(v -> length(bound_data(v)) == n, sources.leaves) || return nothing
 
     # Rows differ in their gather indices and in the bound vectors the cell
     # reads; a bound vector it does not read only sets the domain.
@@ -269,19 +626,52 @@ Base.@nospecializeinfer function _cell_group_recipe(
             union!(read, (canon_id(inner.graph, v.id) for v in r.inputs))
     end
     reads(index) = canon_id(inner.graph, inner.have[index].id) in read
-    keys = Any[last(c) for c in columns if reads(first(c))]
-    foreach(q -> push!(keys, index_data(last(q))), gathers)
-    lanes, counts = isempty(keys) ? ([1], [n]) : _cell_group_lanes(Tuple(keys))
-    length(lanes) * _CELL_GROUP_MINIMUM_MULTIPLICITY <= n || return nothing
+    indices_key = Tuple(index_data(q) for (_, q) in gathers)
+    keys, contents = AbstractVector[], AbstractVector[]
+    for (i, data) in columns
+        reads(i) || continue
+        push!(_cell_content_key(data, inner, i) ? contents : keys, data)
+    end
+    append!(keys, bound_data(v) for v in sources.leaves)
+    lanes, counts = isempty(indices_key) && isempty(keys) && isempty(contents) ?
+        ([1], [n]) : _cell_group_lanes(Tuple(keys), indices_key, Tuple(contents))
+    weighted = _cell_weight_pays(n, length(lanes), inner, log_mass)
+    # Weighting removes duplicate rows; gather runs can still share loads
+    # and reverse accumulations among the representatives of different rows.
+    # A plate whose gathers already have runs needs more copies to pay
+    # (`_cell_weight_over_runs_pays`): on 12,573 Radon rows with 8,311
+    # distinct ones, weighting plus runs cost 9 to 14% in the density.
+    original_runs = any(gathers) do (_, q)
+        q.op === _readonly_gather_runs && known[canon_id(g, q.inputs[3].id)][4]
+    end
+    if weighted && original_runs && !_cell_weight_over_runs_pays(n, length(lanes))
+        weighted = false
+    end
+    # Rows that differ keep the plate as it is, with the runs its gathers
+    # already have in the authored order.
+    weighted || return nothing
+    # So does a plate that bound statistics replace at this binding, grouped
+    # or not: its rows run only where the fit is refused.
+    marker !== nothing && _ls_pending_replaces(g, have, recipes, pending, known, marker,
+        recipe, total, length(lanes)) && return nothing
+    indices(q) = view(index_data(q), lanes)
+    # A run adds its rows into a partial, which only an additive total can
+    # take (`_partial_index_runs`): under a log-sum-exp every gather reads
+    # one index per representative.
+    schedule = log_mass ? nothing : _cell_gather_schedule(gathers, indices, length(lanes))
+    selected = schedule === nothing ? () : schedule.positions
 
     # The rewrite follows from the plate's operation and which operands are
     # vectors and gathers, never from the data, so later bindings that group
     # this plate alike share it (and their compiled template).
-    key = (:cell_groups, recipe.id, objectid(op), Tuple(first.(columns)),
-           Tuple(first.(gathers)))
+    key = (:cell_groups, recipe.id, objectid(op), reducer, linear_axes !== nothing,
+           Tuple(first.(columns)), Tuple(first.(gathers)), selected,
+           Tuple(eltype(last(c)) for c in columns), Tuple(eltype(index_data(q)) for (_, q) in gathers),
+           Tuple((v.id, eltype(bound_data(v))) for v in sources.leaves),
+           Tuple((r.id, Tuple(used)) for (r, used) in sources.steps))
     rewrite = rewrites === nothing ? nothing : _plate_rewrite(rewrites, key)
     if rewrite === nothing
-        replacement = _cell_group_kernel(op)
+        replacement = log_mass ? op : _cell_group_kernel(op)
         compact = Dict{ValueId,Value}()
         for (index, data) in columns
             outer = recipe.inputs[index]
@@ -300,16 +690,36 @@ Base.@nospecializeinfer function _cell_group_recipe(
                 value!(g, Symbol(:grouped_, outer.name), valtype(outer))
             end
         end
-        weight = value!(g, Symbol(pointwise.name, :_multiplicity), Vector{Int})
-        rewrite = (; replacement, compact, gathered, weight)
+        for v in sources.leaves
+            get!(compact, canon_id(g, v.id)) do
+                value!(g, Symbol(:grouped_, v.name), Vector{eltype(bound_data(v))})
+            end
+        end
+        for (r, _) in sources.steps
+            v = only(r.outputs)
+            compact[canon_id(g, v.id)] = value!(g, Symbol(:grouped_, v.name), valtype(v))
+        end
+        multiplicity = value!(g, Symbol(pointwise.name, :_multiplicity), Vector{Int})
+        runs = isempty(selected) ? nothing : value!(g, Symbol(pointwise.name, :_index_runs), _IndexRunData)
+        output = linear_axes === nothing ? pointwise : value!(g, Symbol(pointwise.name, :_linear), Any)
+        rewrite = (; replacement, compact, gathered, multiplicity, runs, output)
         rewrites === nothing || (rewrite = _plate_rewrite!(rewrites, key, rewrite))
     end
-    (; replacement, compact, gathered, weight) = rewrite
-    for value in (values(compact)..., values(gathered)..., weight)
+    (; replacement, compact, gathered, multiplicity, runs, output) = rewrite
+    for value in (values(compact)..., values(gathered)..., multiplicity, runs, output)
+        value === nothing && continue
         haskey(g.values, value.id) || (_register!(g, value); g.version += 1)
     end
 
     expansion = Recipe[]
+    function add_constant!(v, data)
+        push!(expansion, Recipe(fresh(), (), (v,), _BoundConstant(data), 0.0, nothing, false))
+        known[canon_id(g, v.id)] = data
+    end
+    if runs !== nothing
+        starts = schedule.starts
+        add_constant!(runs, _index_run_data(starts, [(@view starts[2:end]) .- 1; length(lanes)], length(lanes)))
+    end
     emitted = Set{ValueId}()
     stale = Set{ValueId}()
     function constant!(source::Value, data)
@@ -317,10 +727,8 @@ Base.@nospecializeinfer function _cell_group_recipe(
         push!(stale, canon_id(g, source.id))
         canon_id(g, v.id) in emitted && return v
         push!(emitted, canon_id(g, v.id))
-        lane_data = data[lanes]
-        push!(expansion, Recipe(fresh(), (), (v,), _BoundConstant(lane_data),
-                                0.0, nothing, false))
-        known[canon_id(g, v.id)] = lane_data
+        lane_data = eltype(data)[data[i] for i in lanes]
+        add_constant!(v, lane_data)
         v
     end
     arguments = Value[recipe.inputs...]
@@ -335,19 +743,151 @@ Base.@nospecializeinfer function _cell_group_recipe(
             push!(emitted, canon_id(g, v.id))
             source = q.inputs[2]
             lane_indices = constant!(source, index_data(q))
-            gather = q.op === _readonly_gather_runs ? _readonly_gather : q.op
-            push!(expansion, Recipe(fresh(), (q.inputs[1], lane_indices), (v,),
-                gather, q.cost, nothing, false,
-                Expr(:call, :_readonly_gather, q.inputs[1].name, lane_indices.name)))
+            run = index in selected
+            args = run ? (q.inputs[1], lane_indices, runs) : (q.inputs[1], lane_indices)
+            gather = run ? _readonly_gather_runs :
+                q.op === _readonly_gather_runs ? _readonly_gather : q.op
+            source_expr = gather === q.op ? q.source : _NO_KERNEL_SOURCE
+            push!(expansion, Recipe(fresh(), args, (v,), gather, q.cost, nothing, false, source_expr))
         end
         arguments[index] = v
     end
-    push!(expansion, Recipe(fresh(), (), (weight,), _BoundConstant(counts),
-                            0.0, nothing, false))
-    known[canon_id(g, weight.id)] = counts
-    push!(expansion, Recipe(recipe.id, (arguments..., weight), recipe.outputs,
+    for v in sources.leaves
+        constant!(v, bound_data(v))
+    end
+    for (r, used) in sources.steps
+        args = Tuple(j in used ? compact[canon_id(g, v.id)] : v for (j, v) in enumerate(r.inputs))
+        id = canon_id(g, only(r.outputs).id)
+        push!(expansion, Recipe(fresh(), args, (compact[id],), r.op, r.cost, nothing, false, r.source))
+        push!(stale, id)
+    end
+    for i in sources.roots
+        arguments[i] = compact[canon_id(g, recipe.inputs[i].id)]
+    end
+    # The multiplicity is the last constant, where the plate reads it last: a
+    # plate this pass already weighted keeps its bound slots, and with them
+    # its prepared program.
+    add_constant!(multiplicity, counts)
+    if log_mass
+        # Keep the pointwise values numeric. The consumer folds their counts
+        # as mass, so all calls in the rewritten plan are executable directly.
+        at = findfirst(q -> q === total, pending)
+        pending[at] = Recipe(total.id, (output, multiplicity), total.outputs,
+            _plate_repeated_logsumexp, total.cost, nothing, false)
+    else
+        push!(arguments, multiplicity)
+        if output !== pointwise
+            at = findfirst(q -> q === total, pending)
+            pending[at] = Recipe(total.id, (output,), total.outputs, sum,
+                total.cost, nothing, false, Expr(:call, :sum, output.name))
+        end
+    end
+    push!(expansion, Recipe(recipe.id, Tuple(arguments), (output,),
         replacement, recipe.cost, nothing, false, recipe.source))
     # The replaced gathers and bound vectors, and what only they read.
     _cell_group_drop_unread!(g, recipes, vcat(expansion, pending), want, stale)
     (; expansion, key)
+end
+
+# An optional sum producer of a port that also has a direct formula. The
+# planner uses its ordinary preferences without bound data. Binding may use
+# this producer if the plate actually acquired multiplicity weights.
+_grouped_sum(xs) = sum(xs)
+_grouped_sum(xs, offset) = sum(xs) + offset
+
+# These dependencies keep both ordinary producers available during binding.
+# The third value is the sum before an optional offset.
+_grouped_sum_default(direct, grouped, subtotal) = direct
+_grouped_sum_choice(r) = r.op === _grouped_sum_default
+
+function _grouped_sum_candidates(p::Plan, bound::Vector{Value})
+    (_simplify() && !isempty(bound)) || return p
+    p.candidates === p.recipes && return p
+    # Dominance pruning can omit the alternative sum when the direct formula
+    # reads only HAVE. Its cell is still present among its reachable inputs.
+    g = p.graph
+    optional(r) = _kernel_operation_identity(r) === _grouped_sum && length(r.inputs) in (1, 2)
+    first_option = findfirst(optional, g.recipes)
+    first_option === nothing && return p
+    cid(v) = canon_id(g, v.id)
+    # A candidate must be a single authored plate over inputs already
+    # available to the direct formula. Never speculate another upstream cut.
+    have = Set(cid(v) for v in p.have)
+    by_result = Dict{ValueId,Tuple{Recipe,Recipe}}()
+    claimed = Set{ValueId}()
+    for i in first_option:length(g.recipes)
+        alt = g.recipes[i]
+        optional(alt) && length(alt.outputs) == 1 || continue
+        result, rows = cid(only(alt.outputs)), cid(first(alt.inputs))
+        selected = get(p.producer, result, nothing)
+        selected === nothing && continue
+        !selected.effectful && length(selected.outputs) == 1 && selected.id != alt.id || continue
+        (rows in have || rows in claimed || haskey(p.producer, rows) || haskey(by_result, result)) && continue
+        plates = filter(r -> r.op isa _AuthoredPlateOp && !r.effectful &&
+            length(r.outputs) == 1 && cid(only(r.outputs)) == rows, p.candidates)
+        length(plates) == 1 || continue
+        by_result[result] = (only(plates), alt)
+        push!(claimed, rows)
+    end
+    isempty(by_result) && return p
+    copied = Graph(copy(g.values), copy(g.recipes), copy(g.producers),
+                   copy(g.aliases), g.version, nothing, copy(g.checks))
+    available = copy(have)
+    dataonly = Set(cid(v) for v in bound)
+    recipes = Recipe[]
+    next_id = minimum((r.id for r in p.recipes); init = 0) - 1
+    for r in p.recipes
+        choice = length(r.outputs) == 1 ? get(by_result, cid(only(r.outputs)), nothing) : nothing
+        if choice !== nothing
+            plate, alt = choice
+            if all(v -> cid(v) in available, plate.inputs) &&
+                    all(v -> cid(v) in dataonly, Base.tail(alt.inputs)) &&
+                    any(v -> !(cid(v) in dataonly), plate.inputs)
+                result = only(r.outputs)
+                direct = value!(copied, Symbol(result.name, :_direct), valtype(result))
+                total = value!(copied, Symbol(result.name, :_grouped_sum), valtype(result))
+                rows = only(plate.outputs)
+                # Keep the direct producer first so its bound constants have the
+                # original slots if binding selects it.
+                push!(recipes, Recipe(r.id, r.inputs, (direct,), r.op, r.cost, r.cse_key,
+                                      r.effectful, r.source))
+                push!(recipes, plate, Recipe(alt.id, (rows,), (total,), sum, alt.cost,
+                    nothing, false, Expr(:call, :sum, rows.name)))
+                subtotal = total
+                if length(alt.inputs) == 2
+                    offset = last(alt.inputs)
+                    total = value!(copied, Symbol(result.name, :_offset_sum), valtype(result))
+                    push!(recipes, Recipe(next_id, (subtotal, offset), (total,), +, 0.0,
+                        nothing, false, Expr(:call, :+, subtotal.name, offset.name)))
+                    next_id -= 1
+                end
+                r = Recipe(next_id, (direct, total, subtotal), r.outputs, _grouped_sum_default, 0.0, nothing, false)
+                next_id -= 1
+            end
+        end
+        push!(recipes, r)
+        union!(available, cid(v) for v in r.outputs)
+        all(v -> cid(v) in dataonly, r.inputs) && union!(dataonly, cid(v) for v in r.outputs)
+    end
+    length(recipes) == length(p.recipes) && return p
+    template = Plan(copied, p.have, p.want, p.recipes, p.producer, p.cost, p.candidates)
+    _partial_subplan(template, p.have, p.want, recipes)
+end
+
+# Restore the chosen producer on the original port. A shared predictor or a
+# requested pointwise value remains reachable from its other readers.
+function _select_grouped_sum!(p, g, recipes, pending, r, weighted)
+    direct, alt, subtotal = r.inputs
+    sum_recipe = p.producer[canon_id(g, subtotal.id)]
+    chosen = _plain_sum_recipe(sum_recipe) && canon_id(g, only(sum_recipe.inputs).id) in weighted
+    use, discard = chosen ? (alt, direct) : (direct, alt)
+    at = findlast(q -> use in q.outputs, recipes)::Int
+    producer = recipes[at]
+    recipes[at] = Recipe(producer.id, producer.inputs, r.outputs, producer.op, producer.cost,
+                         producer.cse_key, producer.effectful, producer.source)
+    stale = Set((canon_id(g, discard.id),))
+    kept = Value[p.want...]
+    append!(kept, (a for c in p.checks for a in c.args if a isa Value))
+    _cell_group_drop_unread!(g, recipes, pending, kept, stale)
+    chosen
 end
