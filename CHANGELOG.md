@@ -16,6 +16,15 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.583
+
+`cpp_source` translates a vector literal that is a value of its own in a
+built graph: the call `Base.vect(x, y)` or `getindex(T, x, y)` Julia lowers
+`[x, y]` and `T[x, y]` to, as the source forms translate (0.1.573). An
+`@rkppl` program holds one where it binds a literal to a name, `v = [a, b]`,
+or passes one to a kernel, `f([a, b], [K])`; `cpp_source` refused it before
+with `call to vect ... has no C++ translation`.
+
 ## 0.1.582
 
 A portable `cpp_source` or `cpp_entry` translates a program in which two
