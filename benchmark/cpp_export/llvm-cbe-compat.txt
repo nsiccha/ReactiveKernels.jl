@@ -3,8 +3,9 @@ Upstream base: a13fcf3b27079f4989902594b7c72f81f75c5357
 
 Apply llvm-cbe-compat.patch, then llvm-cbe-freeze.patch,
 llvm-cbe-bit-counts.patch, llvm-cbe-bool-vectors.patch,
-llvm-cbe-aggregate-chains.patch, llvm-cbe-fpclass.patch and
-llvm-cbe-lowered-prototypes.patch to a separate upstream checkout, rebuild its
+llvm-cbe-aggregate-chains.patch, llvm-cbe-fpclass.patch,
+llvm-cbe-lowered-prototypes.patch and llvm-cbe-thread-locals.patch to a
+separate upstream checkout, rebuild its
 llvm-cbe executable, then run:
   bash check_cbe_compat.sh /path/to/llvm-cbe NEW_OUTPUT_DIR gcc clang-21 clang-22
 llvm-cbe-int-widths.patch (see llvm-cbe-int-widths.txt) may be applied as
@@ -12,12 +13,13 @@ well; the patches after the compat patch apply in any order, each order gives
 the same source, and the script passes with and without it.
 The script regenerates C from cbe_compat.ll, cbe_freeze.ll, cbe_bit_counts.ll,
 cbe_bool_vectors.ll, cbe_aggregate_chains.ll, cbe_fpclass.ll,
-cbe_lowered_prototypes.ll, cbe_struct_pointers.ll and cbe_vector_select.ll;
-it never rewrites emitted C.
+cbe_lowered_prototypes.ll, cbe_struct_pointers.ll, cbe_vector_select.ll,
+cbe_thread_locals.ll and cbe_thread_locals_other.ll; it never rewrites
+emitted C.
 It compares the freeze results, the bit counts, the vectors of i1, the
 insertvalue chains, the floating-point class tests, the calls after lowered
-intrinsics, the structs passed through pointers and the whole-vector selects
-with LLVM's own code for the same module, built by clang-22 (LLVM_REFERENCE_CLANG names another
+intrinsics, the structs passed through pointers, the whole-vector selects and
+the thread-local and linkonce variables with LLVM's own code for the same module, built by clang-22 (LLVM_REFERENCE_CLANG names another
 Clang). It also checks that a freeze, a
 llvm.experimental.cttz.elts, a bitcast of a vector of i1 or a llvm.is.fpclass
 that the exporter cannot lower reports its function and instruction in release
@@ -435,6 +437,105 @@ standards:
   27 result lines as LLVM 21's own code for the same IR.
 - check_cbe_int_widths.sh passes unchanged, and the seven patches after the
   compat patch still apply in all 5040 orders and give one source tree.
+
+thread-local and linkonce variables (llvm-cbe-thread-locals.patch; it also
+applies to upstream alone and to upstream with only the compatibility patch):
+- Clang writes every access to a C or C++ thread-local variable as a call of
+  llvm.threadlocal.address, which returns the calling thread's instance of
+  the variable. Upstream CBE hands the intrinsic to IntrinsicLowering, which
+  aborts ("Code generator does not support intrinsic function
+  'llvm.threadlocal.address.p0'", exit 134). The intrinsic's operand is
+  always a thread-local global variable
+  (https://llvm.org/docs/LangRef.html#llvm-threadlocal-address-intrinsic),
+  and in C the address of a thread-local variable, taken where the call is,
+  is the calling thread's instance; the patch writes the call as that
+  address.
+- Upstream CBE writes every global variable twice: a declaration in the
+  declarations section and then the definition. For a thread-local variable
+  defined in the module, the declaration of an internal one is static
+  __thread T x; and of a linkonce or weak one __thread T x;. GCC 15.2 takes
+  such a declaration as a tentative definition in C17 but as a definition in
+  C23, its default dialect, and rejects the second one ("redefinition of
+  'x'"). Clang 21 and 22 accept both. Enzyme's allocation pool
+  (-enzyme-pool-allocations) keeps its state in
+  @__enzyme_pool1_state = linkonce_odr thread_local global ptr null, so no
+  pooled gradient's C built with GCC.
+- The patch gives an internal thread-local variable no declaration, only its
+  definition. Nothing before the definition refers to it: function
+  prototypes refer to no variable, and the address of a thread-local
+  variable is not a constant that a static initializer could hold. Other
+  thread-local definitions are declared extern, as external definitions
+  already were.
+- A linkonce variable may be defined by every module, and the linker keeps
+  one. Upstream CBE marks its definition __attribute__((common)). GCC 15.2
+  and Clang 21 and 22 ignore that attribute on a definition with an
+  initializer, and Clang also on a thread-local one, so the definition is an
+  ordinary one and two exported files that both define the variable fail to
+  link ("multiple definition"). This holds for the pool's state in two
+  pooled gradients and for any initialized linkonce_odr variable, such as
+  the type information of a C++ exception class. The patch keeps common for
+  a zero-initialized variable that is not thread-local, where it works, and
+  defines every other linkonce variable as a weak one is defined:
+  __ATTRIBUTE_WEAK__ and an explicit initializer.
+- Not changed: upstream's header defines __ATTRIBUTE_WEAK__ as empty where
+  the compiler defines __APPLE_CC__, which Clang does for every macOS
+  target. On macOS a weak or linkonce variable, thread-local or not, and a
+  weak or linkonce function therefore remain ordinary definitions: one
+  exported file per program links, two that define the same such symbol do
+  not (ld64.lld: "duplicate symbol"). With __APPLE_CC__ undefined, the same
+  C of the two regression modules links into one macOS dylib. Turning weak
+  on for macOS would also make every linkonce function weak there, which a
+  C compiler does not inline; that cost was not measured. The thread-local
+  model that LLVM names (localdynamic, initialexec, localexec) is not
+  written; C's default model is correct in every case.
+
+2026-12-08 thread-local evidence on x86_64 Linux, same compilers and
+standards, the exporter built with all nine patches (SHA-256
+2727015a...f8e5; without llvm-cbe-int-widths.patch b666ba3e...14c3):
+- check_cbe_compat.sh: cbe_thread_locals.ll has thread-local variables of
+  every linkage (an external declaration the driver defines, external and
+  internal definitions with and without an initializer, two linkonce_odr in
+  a comdat, one weak_odr), reaches each through llvm.threadlocal.address
+  and loads each directly, and has two linkonce_odr variables that are not
+  thread-local. cbe_thread_locals_other.ll defines the same shared variables
+  and an internal one of the same name. The driver links the C of both
+  modules into one program, reads every variable from the main thread
+  before and after changing them and from four more threads, and checks
+  each value against the modules' definition. All six builds print exactly
+  what LLVM's own code prints (112 lines), with and without
+  llvm-cbe-int-widths.patch. check_cbe_int_widths.sh still passes.
+- Controls: the exporter with the other eight patches aborts on the module
+  (llvm.threadlocal.address). With those calls replaced by the variables
+  themselves it exports, and none of the six builds links: GCC in C23
+  rejects five redefinitions, and the other five builds fail with "multiple
+  definition" of linkonce variables: GCC in C17 of the two initialized ones,
+  Clang also of the zero-initialized thread-local one. The generated C with
+  one internal variable made an ordinary global fails the driver, because
+  the five threads then share it, and with the second module's weak_odr
+  variable made static it fails in both modules.
+- The reproduction from Enzyme snag portable-c-expor-1064ffd9 (a 20-line
+  pooled gradient, optimized-pool.ll, SHA-256 badc7217...5a7a): its C now
+  builds with GCC 15.2 and Clang 21 in gnu17 and gnu23, and a harness of
+  100 gradients matches central differences to 2.48e-10, as without the
+  pool. Two of its exports, with renamed entry points, link into one shared
+  object with GCC and with Clang, and __enzyme_pool1_state is one weak
+  symbol in it.
+- The pooled GP gradient (gp/fused-pool optimized.ll, SHA-256
+  b09daf99...61e8): the C from the exporter with and without this patch
+  differs in two lines, the declaration and the definition of
+  __enzyme_pool1_state. GCC 15.2 -O2 compiles the new C in gnu17 and gnu23
+  (13.6 and 18.4 s); the old C fails in gnu23 ("redefinition of
+  '__enzyme_pool1_state'"). No function body changed, so its values were not
+  rerun.
+- Other targets, compiled by Clang 21 with -ffreestanding and linked by lld,
+  not run: for x86_64-w64-windows-gnu, the C of both regression modules
+  links into one DLL, the linkonce and weak variables becoming COFF weak
+  externals; the C that the exporter without this patch writes for the
+  modules without llvm.threadlocal.address does not ("duplicate symbol").
+  For arm64-apple-macos11, see "Not changed" above.
+- The patch applies before and after every subset of the seven patches
+  after the compat patch and gives the same tree both ways (128 subsets),
+  so all orders of the eight give one source tree.
 
 All generated model C is exporter output without textual postprocessing.
 The isolated build did not replace the parent's existing cbe-build22.

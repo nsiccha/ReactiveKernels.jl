@@ -359,3 +359,32 @@ for cc in "${compilers[@]}"; do
     printf '%s: PASS, output equals the LLVM reference\n' "$name"
   done
 done
+# Thread-local variables and linkonce_odr variables. Each thread-local
+# variable must be defined once in the generated C, which GCC 15.2 in C23 mode
+# needs, and accesses through llvm.threadlocal.address must reach the calling
+# thread's variable. The C of the two modules, linked into one program, must
+# define each shared variable once, and print what LLVM's own code for the
+# modules prints from the main thread and from four more.
+"$cbe" "$source_root/cbe_thread_locals.ll" -o "$output/thread-locals.c"
+"$cbe" "$source_root/cbe_thread_locals_other.ll" -o "$output/thread-locals-other.c"
+"$reference_clang" -O2 -c "$source_root/cbe_thread_locals.ll" \
+  -o "$output/thread-locals-reference.o" > "$output/thread-locals-reference-build.log" 2>&1
+"$reference_clang" -O2 -c "$source_root/cbe_thread_locals_other.ll" \
+  -o "$output/thread-locals-other-reference.o" >> "$output/thread-locals-reference-build.log" 2>&1
+"$reference_clang" -std=c17 -O2 -pthread "$source_root/cbe_thread_locals_driver.c" \
+  "$output/thread-locals-reference.o" "$output/thread-locals-other-reference.o" \
+  -o "$output/thread-locals-reference" >> "$output/thread-locals-reference-build.log" 2>&1
+"$output/thread-locals-reference" > "$output/thread-locals-reference.out"
+for cc in "${compilers[@]}"; do
+  for standard in c17 c23; do
+    name="$(basename -- "$cc")-$standard-thread-locals"
+    "$cc" "-std=$standard" -O2 -pthread -Werror=attributes "$output/thread-locals.c" \
+      "$output/thread-locals-other.c" "$source_root/cbe_thread_locals_driver.c" \
+      -o "$output/$name" > "$output/$name-build.log" 2>&1 || {
+      cat "$output/$name-build.log" >&2; echo "$name: the generated C does not build" >&2; exit 1; }
+    "$output/$name" > "$output/$name.out" 2> "$output/$name.err"
+    cmp "$output/thread-locals-reference.out" "$output/$name.out" || {
+      echo "$name: output differs from the LLVM reference" >&2; exit 1; }
+    printf '%s: PASS, output equals the LLVM reference\n' "$name"
+  done
+done
