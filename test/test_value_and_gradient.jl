@@ -63,6 +63,19 @@ end
     vg = VG_SCALAR(x, y)
     d = vg[2]
 end
+# `vg_outer`'s call in a child that a caller applies under a lazy arm, as
+# ReactiveKernelMethods' methods apply model kernels: the child calls `VG` by
+# its bare name, and the inlined arm calls that object (snag
+# ad-kernel-by-bar-10aff382).
+@kernel vg_child(q::Vector{Float64}, scale::Float64, weights::Vector{Float64}, n::Int64) = begin
+    control = (scale = scale, weights = weights)
+    vg = VG(q, control, n)
+    gradient = vg[2]
+end
+@kernel vg_arm(q::Vector{Float64}, scale::Float64, weights::Vector{Float64}, n::Int64,
+               flag::Bool) = begin
+    armed = flag ? vg_child(q, scale, weights, n) : zeros(length(q))
+end
 # A sub-kernel that writes arrays it allocates: the broadcast and `zeros` are
 # arrays the sub-kernel owns, and a loop writes one from the other. Compiled
 # at -O2 with the allocation's call out of line, clang freezes such an array's
@@ -160,6 +173,15 @@ function check_library(library)
         d = Ref(NaN)
         @test ccall(Libdl.dlsym(handle, :vgd), Cint, (Float64, Float64, Ref{Float64}), 0.3, 2.0, d) == 0
         @test d[] ≈ 2 * 0.3 * 2.0 + cos(0.3) rtol = 1e-14
+        # The lazy arm's inlined call, taken and not taken.
+        for flag in (true, false)
+            armed, count = fill(NaN, 3), Ref(Int64(-1))
+            @test ccall(Libdl.dlsym(handle, :vga), Cint,
+                (Ptr{Float64}, Int64, Float64, Ptr{Float64}, Int64, Int64, Bool, Ptr{Float64}, Int64, Ref{Int64}),
+                q, 3, scale, weights, 3, n, flag, armed, 3, count) == 0
+            @test count[] == 3
+            @test armed ≈ (flag ? reference[2] : zeros(3)) rtol = 1e-12
+        end
     finally
         Libdl.dlclose(handle)
     end
@@ -211,6 +233,9 @@ end
         steps = prepare(vg_steps; want = :final)
         @test steps(q, scale, weights, n, 4, 0.01) == steps_reference(prepared, q, scale, weights, n, 4, 0.01)
         @test prepare(vg_scalar_outer; want = :d)(0.3, 2.0) ≈ 2 * 0.3 * 2.0 + cos(0.3)
+        armed = prepare(vg_arm; want = :armed)
+        @test armed(q, scale, weights, n, true) == reference[2]
+        @test armed(q, scale, weights, n, false) == zeros(3)
         @test_throws ArgumentError ad_value_and_gradient_kernel(vg_model, AutoEnzyme();
                                                                 active = :n2, want = :lp)
         @test_throws ArgumentError VG(q, control)
@@ -235,7 +260,8 @@ end
     sources = (value = cpp_source(vg_outer; want = :value, name = :vgv, runtime = :portable),
                gradient = cpp_source(vg_outer; want = :gradient, name = :vgg, runtime = :portable),
                steps = cpp_source(vg_steps; want = :final, name = :vgs, runtime = :portable),
-               scalar = cpp_source(vg_scalar_outer; want = :d, name = :vgd, runtime = :portable))
+               scalar = cpp_source(vg_scalar_outer; want = :d, name = :vgd, runtime = :portable),
+               armed = cpp_source(vg_arm; want = :armed, name = :vga, runtime = :portable))
     owned_source = cpp_source(vg_owned_steps; want = :moved, name = :vgo, runtime = :portable)
     @testset "C++ emission" begin
         # The sub-kernel is its own internal function with a static Enzyme
@@ -361,6 +387,10 @@ end
                 steps_reference(prepared, q, scale, weights, n, 4, 0.01) rtol = 1e-12
             @test rk_jax_evaluate(jax_source(vg_scalar_outer; want = :d), :kernel, (0.3, 2.0)).value ≈
                 2 * 0.3 * 2.0 + cos(0.3) rtol = 1e-14
+            src = jax_source(vg_arm; want = :armed)
+            @test occursin("jax.value_and_grad(", string(src))
+            @test rk_jax_evaluate(src, :kernel, (q, scale, weights, n, true)).value ≈ reference[2] rtol = 1e-12
+            @test all(iszero, rk_jax_evaluate(src, :kernel, (q, scale, weights, n, false)).value)
         end
     else
         @test_skip "JAX parity needs RK_JAX_PYTHON"

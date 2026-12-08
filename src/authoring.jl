@@ -1830,6 +1830,23 @@ Base.@nospecializeinfer _kernel_endpoint_source_module(@nospecialize(op::_Kernel
 Base.@nospecializeinfer _kernel_endpoint_source_module(@nospecialize(op::_KernelSplit)) =
     _kernel_endpoint_source_module(getfield(op, :call))
 
+# Whether a recipe is a bare exact call `y = f(a, b)` of a callable object (an
+# `ad_value_and_gradient_kernel`, a prepared kernel, a functor). Its operation
+# is the object `f` named where the body was written (`_kernel_operation_body`
+# keeps it raw), whose type's module need not bind `f`: the module that wrote
+# the body is not recorded, and resolving `f` in the type's module refused
+# `PB(q, w)` with `PB` an `ad_value_and_gradient_kernel` defined in `Main`
+# (snag ad-kernel-by-bar-10aff382). The arm calls the object itself, as it
+# calls a bare function operation.
+function _kernel_bare_object_call(r::Recipe, known)
+    source = r.source
+    source isa Expr && source.head === :call || return false
+    callee = source.args[1]
+    callee isa Symbol && !(callee in known) || return false
+    length(source.args) == length(r.inputs) + 1 &&
+        all(arg -> arg isa Symbol, @view source.args[2:end])
+end
+
 # Render a constructed-endpoint call as source for a branch-arm position.
 # `actuals` are the call-site binding sources in the endpoint HAVE order
 # (owner actuals, then explicit arguments). The used HAVE sources and each
@@ -1926,12 +1943,13 @@ function _kernel_inline_endpoint_call(endpoint::KernelSpec, endpoint_name,
                                   "it contains a plate or scan")
         r.source === _NO_KERNEL_SOURCE && _kernel_inline_reject(
             endpoint_name, context, "one recipe has no source")
-        if r.op isa Union{_KernelSourceOp,Function}
+        if r.op isa Union{_KernelSourceOp,Function} || _kernel_bare_object_call(r, known)
             # Authored operations already retain their defining module and
             # body. Calling that operation inside the arm
             # preserves globals, port order and lazy evaluation, including
             # recipes spliced from a differently scoped child endpoint. A
-            # validated bare function operation also keeps its defining module.
+            # validated bare function operation also keeps its defining module,
+            # and a bare call of a callable object is that object.
             actual_inputs = Any[expr_of[canon_id(g, v.id)] for v in r.inputs]
             # A nested operation's companion has execution copies of its
             # embedded objects. Keep the recipe source on the provenance
@@ -2140,6 +2158,8 @@ end
 
 _kernel_inline_callee_name(callee::Symbol) = callee
 _kernel_inline_callee_name(callee::GlobalRef) = callee.name
+# A spliced kernel (`$child(x)`) has no name in the body.
+_kernel_inline_callee_name(callee::KernelSpec) = :kernel
 _kernel_inline_callee_name(callee) = Symbol(string(callee))
 
 # A composed graph called as a strict subexpression is lifted into its own
@@ -5126,6 +5146,12 @@ Base.@nospecializeinfer _kernel_resolve_graph_constructor(
 function _kernel_resolve_binding(mod::Module, callee)
     if callee isa Symbol
         isdefined(mod, callee) ? getglobal(mod, callee) : nothing
+    elseif callee isa KernelSpec
+        # A kernel spliced into a body (`$child(x)`) is that kernel, so its
+        # call lowers as a named child's does. As a runtime application it was
+        # prepared at its first call, inside a differentiated caller too, where
+        # native Enzyme refused it (snag ad-kernel-by-bar-10aff382).
+        callee
     elseif Meta.isexpr(callee, :call) && !isempty(callee.args)
         f = _kernel_resolve_binding(mod, first(callee.args))
         spec = Base.invokelatest(_kernel_resolve_graph_constructor,
