@@ -1,7 +1,7 @@
 name = "ReactiveKernels"
 uuid = "78e9f072-d36b-4c73-b7a3-751b0eb26cf9"
 authors = ["Nikolas Siccha <nikolassiccha@gmail.com>"]
-version = "0.1.580"
+version = "0.1.584"
 
 [deps]
 DiffRules = "b552c78f-8df3-52c6-915a-8e097449b14b"
@@ -56,6 +56,7 @@ ChainRulesCore = "1"
 DiffRules = "1.15"
 DifferentiationInterface = "0.7"
 Distributions = "0.25"
+Eigen_jll = "5.0.1"
 Enzyme = "0.13"
 EnzymeCore = "0.8.1"
 Enzyme_jll = "0.0.0 - 0.0.301, 0.0.303 - 0.0"
@@ -85,6 +86,7 @@ julia = "1.10"
 BenchmarkTools = "6e4b80f9-dd63-53aa-95a3-0cdb28fa8baf"
 ChainRulesCore = "d360d2e6-b24c-11e9-a2a3-2a2ae2dbcce4"
 Distributions = "31c24e10-a181-5473-b8eb-7969acd0382f"
+Eigen_jll = "bc6bbf8a-a594-5541-9c57-10b0d0312c70"
 Enzyme = "7da242da-08ed-463a-9acd-ee780be4f1d9"
 InteractiveUtils = "b77e0a4c-d291-57a0-90e8-8db25a27a240"
 LambertW = "984bce1d-4616-540c-a9ee-88d1112d94c9"
@@ -103,4 +105,4 @@ TOML = "fa267f1f-6049-4f14-aa54-33bafae1ed76"
 Test = "8dfed614-e22c-5e08-85e1-65c5234f0b40"
 
 [targets]
-test = ["BenchmarkTools", "ChainRulesCore", "Distributions", "Enzyme", "InteractiveUtils", "LambertW", "Libdl", "LinearAlgebra", "Pkg", "SHA", "SparseArrays", "SpecialFunctions", "StableRNGs", "StaticArrays", "Statistics", "TOML", "Test"]
+test = ["BenchmarkTools", "ChainRulesCore", "Distributions", "Eigen_jll", "Enzyme", "InteractiveUtils", "LambertW", "Libdl", "LinearAlgebra", "Pkg", "SHA", "SparseArrays", "SpecialFunctions", "StableRNGs", "StaticArrays", "Statistics", "TOML", "Test"]

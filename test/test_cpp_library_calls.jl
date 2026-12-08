@@ -30,7 +30,6 @@ end
 @kernel lib_negate(x::Vector{Float64}) = begin result = -x end
 @kernel lib_row_matrix(m::Matrix{Float64}, p::Vector{Float64}) = begin result = vec(transpose(p) * m) end
 @kernel lib_matrix_vector(m::Matrix{Float64}, p::Vector{Float64}) = begin result = m * p end
-@kernel lib_matrix_product(m::Matrix{Float64}) = begin result = m * m end
 @kernel lib_matrix_transpose(m::Matrix{Float64}) = begin result = transpose(m) end
 
 # Scalar objectives for ordinary reverse: each product reaches the result
@@ -154,11 +153,10 @@ function negate(fn, runtime, x)
 end
 
 @testset "C++ translations of Base, LinearAlgebra and LogExpFunctions calls" begin
-    # `m * m` and `transpose(m)` of a matrix are not translated: emitting the
-    # call would apply a C++ operator the runtime does not define, so the
-    # emitter names the unsupported call instead of producing source that
-    # fails to compile.
-    @test_throws CppEmissionError cpp_source(lib_matrix_product; want = :result, runtime = :portable)
+    # A transposed matrix is read in place as an operand (matrix products are
+    # checked in test_cpp_linear_algebra.jl); as a value of its own it has no
+    # storage, so the emitter names it instead of producing source that fails
+    # to compile.
     @test_throws CppEmissionError cpp_source(lib_matrix_transpose; want = :result, runtime = :portable)
 
     compiler = Sys.which("c++")

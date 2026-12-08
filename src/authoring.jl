@@ -672,19 +672,29 @@ Base.@nospecializeinfer function _kernel_add!(
     # The call owns a lexical namespace under the caller's name for its result:
     # the child's values are named `result.name`, as a bound child endpoint's
     # are `standard.name`, so an argument RK passes through a hygienic port
-    # reads as `result.formal`. The child's results keep their own names: they
-    # join the caller's result classes below and are shown by the caller's
-    # names. A generated result name (a lifted subexpression) or several
-    # results scope nothing.
+    # reads as `result.formal`. A result that joins the caller's result class
+    # below keeps its own name and is shown by the caller's. One the call keeps
+    # apart, behind an argument check or a conversion the child's own
+    # declarations do not prove (as `_kernel_assignment_identity` decides below
+    # for the clone), is a value of its own: it is scoped too, the returned
+    # `__return__` included (`lp.logpdf`, `z.__return__`), rather than shown
+    # by a bare child name that every call of the child shares. A generated
+    # result name (a lifted subexpression) or several results scope nothing.
     scope = length(outs) == 1 && !_generated_value_name(first(outs).name) ?
         first(outs).name : nothing
     results = Set{ValueId}(canon_id(child_graph, v.id) for v in child_outputs)
+    apart = Set{ValueId}(canon_id(child_graph, result.id)
+                         for (actual, result) in zip(outs, child_outputs)
+                         if guarded || !_kernel_assignment_identity(child_graph, actual, result))
     cloned = Dict{ValueId,Value}()
     for id in sort!(collect(keys(child_graph.values)))
         value = child_graph.values[id]
-        name = scope === nothing || canon_id(child_graph, id) in results ||
-               _generated_value_name(value.name) ? value.name :
-            _kernel_scoped_port(scope, value.name)
+        class = canon_id(child_graph, id)
+        name = scope === nothing ? value.name :
+            class in apart && (value.name === _KERNEL_RETURN_PORT ||
+                               !_generated_value_name(value.name)) ||
+            !(class in results) && !_generated_value_name(value.name) ?
+                _kernel_scoped_port(scope, value.name) : value.name
         # Formal contracts belong to this invocation, not to every parent
         # cut that happens to take the same actual as an input.
         declaration = canon_id(child_graph, id) in child_have ? nothing : value.declaration
@@ -719,7 +729,11 @@ Base.@nospecializeinfer function _kernel_add!(
             if guarded
                 # A private boundary identifies this invocation even when
                 # the caller's output has a different alternative producer.
-                boundary = value!(graph, gensym(:checked_call), valtype(result))
+                # Its identity is its own; its name is the caller's
+                # (`lp.checked_call`), so the program reads the same whatever
+                # the process built before it.
+                boundary = value!(graph, _kernel_scoped_port(actual.name, :checked_call),
+                                  valtype(result))
                 _add_recipe!(graph, (result,), (boundary,), identity, 0.0,
                              _call_boundary_key(:entry, boundary), false,
                              Expr(:call, GlobalRef(Base, :identity), result.name))
@@ -7125,5 +7139,104 @@ function _kernel_rename_signature(::_KernelEndpointCallSignature{I,E}, port_name
     rename_name(x) = x isa Symbol ? port_name(x) : x
     _kernel_endpoint_call_signature(Val(map(rename_name, I)), Val(map(rename_name, E)))
 end
+
+# The field `Name` of a record: the operation `record_input` gives each port it
+# reads from a record. Native evaluation calls it, and `cpp_source` and
+# `jax_source` translate it as they translate a kernel body's `record.Name`.
+struct _RecordField{Name} end
+@inline (::_RecordField{Name})(record) where {Name} = getfield(record, Name)
+Base.show(io::IO, ::_RecordField{Name}) where {Name} = print(io, "record.", Name)
+
+"""
+    ReactiveKernels.record_input(spec::KernelSpec, name => fields) -> KernelSpec
+
+Create a fresh kernel that takes the input ports `fields` lists as the fields
+of one input `name`, a `NamedTuple`. `fields` is a tuple or vector of
+`field => port` pairs, or of port names for a field named like its port. Each
+listed port is read from its field and is no longer an input; `name` takes the
+place of the first of them among the inputs. The other inputs, the ports, the
+recipes, the outputs and `spec` itself are unchanged.
+
+Use it to pass the data a kernel reads under many names as one value:
+
+    k = ReactiveKernels.record_input(model, :data => (:cases => :cases, :s => :s_value))
+    prepare(k)(u, (; cases, s))
+
+A record may have more fields than the kernel reads. Each read is the field
+read `record.field` a kernel body writes, so native evaluation,
+differentiation with respect to the other inputs, `cpp_source` and
+`jax_source` treat the kernel as one written with those reads. Building it
+evaluates no source, so it also works while a downstream package image is
+generated. Each listed port must be an input of `spec`, listed once, the
+fields must be distinct, and `name` must not name a port of `spec`. The new
+kernel is called positionally over its inputs. `record_input` is not exported.
+"""
+Base.@nospecializeinfer function record_input(@nospecialize(spec::KernelSpec),
+                                              @nospecialize(input::Pair))
+    name, fields = input
+    name isa Symbol || throw(ArgumentError(
+        "a record input is `name => fields` with a Symbol name; got $(repr(name))"))
+    ports = getfield(spec, :ports)
+    order = getfield(spec, :port_order)
+    have = getfield(spec, :have_names)
+    haskey(ports, name) && throw(ArgumentError(
+        "cannot take a record input :$name: the kernel has a port :$name; " *
+        "give the record another name"))
+    reads = Pair{Symbol,Symbol}[_record_field_pair(f) for f in fields]
+    isempty(reads) && throw(ArgumentError("the record input :$name reads no field"))
+    read = Symbol[]
+    for (field, port) in reads
+        haskey(ports, port) || throw(ArgumentError(
+            "cannot read :$port from the record :$name: the kernel has no port :$port; " *
+            "available ports: " * join(string.(order), ", ")))
+        port in have || throw(ArgumentError(
+            "cannot read :$port from the record :$name: it is not an input of the kernel; " *
+            "its inputs are " * join(string.(have), ", ")))
+        port in read && throw(ArgumentError(
+            "cannot read :$port from the record :$name twice"))
+        push!(read, port)
+    end
+    fieldnames_ = first.(reads)
+    allunique(fieldnames_) || throw(ArgumentError(
+        "the record input :$name reads the field :" *
+        string(first(f for f in fieldnames_ if count(==(f), fieldnames_) > 1)) *
+        " for two ports; each field feeds one port"))
+
+    graph = Graph()
+    new_ports = Dict{Symbol,Value}()
+    new_order = Symbol[]
+    anchor = first(p for p in order if p in read)
+    for port in order
+        port === anchor && _kernel_declare!(graph, new_ports, new_order, name, NamedTuple)
+        _kernel_declare!(graph, new_ports, new_order, port, valtype(ports[port]),
+                         ports[port].declaration)
+    end
+    values = _kernel_clone_value_map!(graph, new_ports, spec)
+    _kernel_clone_aliases!(graph, values, spec)
+    # The same recipes, each with its own `cse_key`, as `rename` copies them.
+    for recipe in spec.graph.recipes
+        _push_recipe!(graph, Tuple(values[v.id] for v in recipe.inputs),
+                      Tuple(values[v.id] for v in recipe.outputs), recipe.op,
+                      recipe.cost, recipe.cse_key, recipe.effectful, recipe.source)
+    end
+    record = new_ports[name]
+    for (field, port) in reads
+        _push_recipe!(graph, (record,), (new_ports[port],), _RecordField{field}(),
+                      0.0, nothing, false, _NO_KERNEL_SOURCE)
+    end
+    _kernel_clone_checks!(graph, values, spec.graph)
+    _kernel_reindex_producers!(graph)
+    new_have = Symbol[]
+    for port in have
+        port in read ? (name in new_have || push!(new_have, name)) : push!(new_have, port)
+    end
+    KernelSpec(graph, new_ports, new_order, new_have,
+               copy(getfield(spec, :want_names)), nothing)
+end
+
+_record_field_pair(read::Pair{Symbol,Symbol}) = read
+_record_field_pair(port::Symbol) = port => port
+_record_field_pair(read) = throw(ArgumentError(
+    "a record field is `field => port` or a port name; got $(repr(read))"))
 
 include("kernel_constructors.jl")
