@@ -6,9 +6,15 @@ using Test
 
 # A composed child kernel or object endpoint keeps the caller's names: the
 # value the caller assigns keeps its name, child formals read the caller's
-# values (no `identity` aliases), the child's result is not `__return__`, the
-# child's own values are scoped under the caller's name, and arguments RK
-# materializes into hygienic ports show as their values in `code_expr`.
+# values (no `identity` aliases), the child's own values are scoped under the
+# caller's name, and arguments RK materializes into hygienic ports show as
+# their values in `code_expr`. Where Julia's semantics put a step between the
+# child's result and the caller's value (a declared local converts on
+# assignment; a child with typed formals checks its arguments, both since
+# 3acce0958), that step is an `identity` recipe, and the child's result and
+# the call boundary are named under the caller too (`z.__return__`,
+# `lp_s.logpdf`, `lp_s.checked_call`): never a gensym, a bare `__return__`,
+# or a child name numbered per call.
 
 const _DKS = DistributionKernelSources
 
@@ -142,17 +148,25 @@ _names_priors_reference(u) = _names_exponential(exp(u[1]), 4.0) +
 _names_text(spec) = string(code_expr(plan(spec)))
 # A binding of an inline statement: `var"#name#opk" = value`.
 _binds(name, value) = Regex("var\"#$(name)#op\\d+\" = $(value)")
-_names_identity_recipes(spec) =
-    count(recipe -> recipe.op === identity, kernel_graph(spec).recipes)
+# Each `identity` recipe as `input => output` names; every identity recipe
+# also has its synthesized inverse edge (`output => input`).
+_names_identity_edges(spec) =
+    Set(only(recipe.inputs).name => only(recipe.outputs).name
+        for recipe in kernel_graph(spec).recipes if recipe.op === identity)
+_names_both_ways(edges...) = Set(Iterators.flatten((edge, reverse(edge)) for edge in edges))
 
 @testset "composed kernels keep the caller's names" begin
     @testset "unannotated child boundaries read the caller's values" begin
-        @test _names_identity_recipes(names_parent) == 0
+        # The child is untyped, so its result is not proven a `Float64`: the
+        # declared `z` converts on assignment (3acce0958), and that is the
+        # only identity recipe. The child's result is `z`'s own `__return__`.
+        @test _names_identity_edges(names_parent) ==
+              _names_both_ways(Symbol("z.__return__") => :z)
         text = _names_text(names_parent)
         # The child's formals are bound to the caller's values.
-        @test occursin(r"z = let var\"#[^\"]+#op\d+\" = x, var\"#[^\"]+#op\d+\" = y", text)
-        @test !occursin("__return__", text)
-        @test !occursin("identity(", text)
+        @test occursin(r"var\"z\.__return__\" = let var\"#[^\"]+#op\d+\" = x, var\"#[^\"]+#op\d+\" = y", text)
+        @test occursin(r"local z::Float64\n\s*z = Base\.identity\(var\"z\.__return__\"\)", text)
+        @test !occursin(r"(?<![.\w])__return__", text)
         @test prepare(names_parent)(1.5, 2.0) == 2 * (1.5 * 2.0 + 1.0)
     end
 
@@ -175,6 +189,7 @@ _names_identity_recipes(spec) =
         @test !occursin("_binding", text)
         @test !occursin("_argument", text)
         @test !occursin("__return__", text)
+        @test !occursin("checked_call#", text)
         @test !occursin(r"\b(logpdf|log_scale|constrain)_\d+\b", text)
         # The child's own values are named under the caller's result name, so
         # the two `exponential(4.0)` calls stay distinguishable without ids. A
@@ -184,7 +199,11 @@ _names_identity_recipes(spec) =
         # `log(scale)` is a bare call, so it is called through the table.
         @test occursin(r"var\"lp_s\.log_scale\" = [A-Za-z_][\w.]*\(var\"lp_s\.scale\"\)", text)
         @test occursin(r"var\"lp_t\.log_scale\" = [A-Za-z_][\w.]*\(var\"lp_t\.scale\"\)", text)
-        @test occursin(r"lp_s = let var\"#[^\"]+#op\d+\" = s, var\"#[^\"]+#op\d+\" = var\"lp_s\.log_scale\", var\"#[^\"]+#op\d+\" = var\"lp_s\.scale\"", text)
+        # The endpoint's typed formals check their arguments (3acce0958), so
+        # its result passes the call boundary: both are `lp_s`'s, by name.
+        @test occursin(r"var\"lp_s\.logpdf\" = let var\"#[^\"]+#op\d+\" = s, var\"#[^\"]+#op\d+\" = var\"lp_s\.log_scale\", var\"#[^\"]+#op\d+\" = var\"lp_s\.scale\"", text)
+        @test occursin("var\"lp_s.checked_call\" = Base.identity(var\"lp_s.logpdf\")\n", text)
+        @test occursin("lp_s = Base.identity(var\"lp_s.checked_call\")\n", text)
         @test occursin("var\"lp_t.x\" = ", text)
         # A bound child endpoint's scoped port reads its own value, not
         # `var"standard.z"`.
@@ -243,15 +262,23 @@ _names_identity_recipes(spec) =
 
     @testset "a typed child formal reads the caller's value in place" begin
         # The unannotated `w` and the computed argument take the formal's
-        # declared type, so neither boundary needs an `identity` recipe.
-        @test _names_identity_recipes(names_typed_parent) == 0
+        # declared type, and the child's formals read them in place. Neither
+        # is declared, so each call checks its arguments (3acce0958): its
+        # boundary is the only identity, `r.names_typed_child.checked_call`
+        # between the child's `total` and the caller's value.
+        boundary(call) = (Symbol(call, ".total") => Symbol(call, ".checked_call"),
+                          Symbol(call, ".checked_call") => call)
+        @test _names_identity_edges(names_typed_parent) == _names_both_ways(
+            boundary(Symbol("r.names_typed_child"))...,
+            boundary(Symbol("r.names_typed_child_2"))...)
         @test ReactiveKernels.valtype(names_typed_parent.ports[:w]) ===
               AbstractVector{Float64}
         text = _names_text(names_typed_parent)
-        @test occursin(r"var\"r\.names_typed_child\" = let var\"#[^\"]+#op\d+\" = w, var\"#[^\"]+#op\d+\" = var\"r\.names_typed_child\.s\"", text)
+        @test occursin(r"var\"r\.names_typed_child\.total\" = let var\"#[^\"]+#op\d+\" = w, var\"#[^\"]+#op\d+\" = var\"r\.names_typed_child\.s\"", text)
         @test occursin(r"var\"r\.names_typed_child_2\.v\" = let var\"#[^\"]+#op\d+\" = a", text)
-        @test occursin(r"var\"r\.names_typed_child_2\" = let var\"#[^\"]+#op\d+\" = var\"r\.names_typed_child_2\.v\", var\"#[^\"]+#op\d+\" = var\"r\.names_typed_child_2\.s\"", text)
-        @test !occursin("identity(", text)
+        @test occursin(r"var\"r\.names_typed_child_2\.total\" = let var\"#[^\"]+#op\d+\" = var\"r\.names_typed_child_2\.v\", var\"#[^\"]+#op\d+\" = var\"r\.names_typed_child_2\.s\"", text)
+        @test occursin("var\"r.names_typed_child_2\" = Base.identity(var\"r.names_typed_child_2.checked_call\")\n", text)
+        @test !occursin(r"\btotal_\d+\b", text)
         @test !occursin("##", text)
         kernel = prepare(names_typed_parent)
         a = [0.3, -0.2, 0.7]

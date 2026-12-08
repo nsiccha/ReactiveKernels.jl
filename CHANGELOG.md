@@ -16,6 +16,20 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.572
+
+A composed call's generated code names every value under the caller's name.
+Where a declared local converts the child's result on assignment, or a child
+with typed formals (every object endpoint) checks its arguments, the child's
+result and the call's boundary are values of their own. They used to show as
+a bare child name numbered per call (`logpdf_11`, `total_9`), as `__return__`,
+and as a gensym (`var"#checked_call#160115"`). They are now named under the
+caller's value: `var"lp.logpdf"`, `var"z.__return__"` and
+`var"lp.checked_call"`. `code_expr`, `cpp_source` and `jax_source` show those
+names, and they no longer depend on what the process built before
+(`cpp_source` emits `rk_lp_checked_call`). Only names change: the conversion
+and the argument check run as before.
+
 ## 0.1.571
 
 A dependant can ask `prepare` for a plan's non-allocating program in place of
