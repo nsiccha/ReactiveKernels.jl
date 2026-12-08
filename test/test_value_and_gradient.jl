@@ -116,6 +116,66 @@ const VG_MANY = ad_value_and_gradient_kernel(vg_many, AutoEnzyme(); active = :q,
     gradient = vg[2]
 end
 
+# A record of constant data holding a matrix, beside the active vector, and two
+# calls on the same (x, data). The record crosses to the sub-kernel's Enzyme
+# entry as one `enzyme_const` pointer; its matrix must stay unchanged.
+@traceable function vg_mat_chain(M, x)
+    u = copy(x)
+    for _ in 1:2
+        v = M * u
+        u2 = copy(u)
+        for i in 1:length(u)
+            u2[i] = u[i] + 0.1 * v[i]
+        end
+        u = u2
+    end
+    M * u
+end
+@kernel vg_record_matrix(x, data) = begin
+    v = vg_mat_chain(data.M, x)
+    s = data.a1 + data.a2 + data.v1[1] + data.v2[1]
+    loss = sum(v .* v) + 0.0 * s
+end
+const VG_RECORD_MATRIX = ad_value_and_gradient_kernel(vg_record_matrix, AutoEnzyme(); active = :x, want = :loss)
+@traceable function vg_record_matrix_twice_values(x, data)
+    r1 = VG_RECORD_MATRIX(x, data)
+    r2 = VG_RECORD_MATRIX(x, data)
+    out = zeros(2)
+    out[1] = r1[1]
+    out[2] = r2[1]
+    out
+end
+@kernel vg_record_matrix_twice(x, data) = begin
+    vals = vg_record_matrix_twice_values(x, data)
+end
+const RECORD_MATRIX = [1.0 2.0 3.0; -0.5 0.25 1.5; 0.7 -1.2 0.4; 2.1 0.3 -0.8]
+const RECORD_X = [0.4, -0.7, 0.2]
+record_matrix_data(M) = (; a1 = 1.0, a2 = 2.0, a3 = 3.0, a4 = 4.0, a5 = 5.0,
+    b1 = 1, b2 = 2, b3 = 3, b4 = 4, b5 = 5,
+    v1 = [1.0, 2.0], v2 = [3.0, 4.0], v3 = [5.0, 6.0], v4 = [7.0, 8.0],
+    i1 = [1, 2], i2 = [3, 4], i3 = [5, 6], i4 = [7, 8],
+    f1 = true, f2 = false, M)
+# Fills the entry's input record as `record_matrix_data` does, with `M` the
+# caller's buffer, and calls the entry once.
+const RECORD_MATRIX_DRIVER = raw"""
+extern "C" int vgm_check(double* M, double* vals) {
+  double x[3] = {0.4, -0.7, 0.2};
+  double v1[2] = {1.0, 2.0}, v2[2] = {3.0, 4.0}, v3[2] = {5.0, 6.0}, v4[2] = {7.0, 8.0};
+  int64_t i1[2] = {1, 2}, i2[2] = {3, 4}, i3[2] = {5, 6}, i4[2] = {7, 8};
+  vgm_inputs in{};
+  in.rk_x = {x, 3};
+  in.rk_data.rk_a1 = 1.0; in.rk_data.rk_a2 = 2.0; in.rk_data.rk_a3 = 3.0; in.rk_data.rk_a4 = 4.0; in.rk_data.rk_a5 = 5.0;
+  in.rk_data.rk_b1 = 1; in.rk_data.rk_b2 = 2; in.rk_data.rk_b3 = 3; in.rk_data.rk_b4 = 4; in.rk_data.rk_b5 = 5;
+  in.rk_data.rk_v1 = {v1, 2}; in.rk_data.rk_v2 = {v2, 2}; in.rk_data.rk_v3 = {v3, 2}; in.rk_data.rk_v4 = {v4, 2};
+  in.rk_data.rk_i1 = {i1, 2}; in.rk_data.rk_i2 = {i2, 2}; in.rk_data.rk_i3 = {i3, 2}; in.rk_data.rk_i4 = {i4, 2};
+  in.rk_data.rk_f1 = true; in.rk_data.rk_f2 = false;
+  in.rk_data.rk_M = {M, 4, 3};
+  vgm_outputs out{};
+  out.rk_vals = {vals, 2, 0};
+  return vgm(&in, &out);
+}
+"""
+
 function steps_reference(prepared, q0, scale, weights, n, steps, eps)
     q, total = copy(q0), 0.0
     for _ in 1:steps
@@ -194,6 +254,7 @@ end
     reference = ad_value_and_gradient(prepared, q, control, n)
     owned_prepared = prepare_ad(vg_owned, AutoEnzyme(), q, weights; active = :q, want = :lp)
     owned_native = prepare(vg_owned_steps; want = :moved)(q, weights, 4, 0.01)
+    record_value = sum(abs2, vg_mat_chain(RECORD_MATRIX, RECORD_X))
     @testset "native" begin
         @test VG(q, control, n) == reference
         @test @inferred(VG(q, control, n)) == reference
@@ -230,6 +291,13 @@ end
                                                                           type_stability_level = :rk)
         @test (@test_logs min_level = Base.CoreLogging.Warn many_outer(q, many...)) ==
               VG_MANY(q, many...)[2]
+        # A constant record holding a matrix: both calls give the value, and the
+        # matrix is unchanged.
+        record_data = record_matrix_data(copy(RECORD_MATRIX))
+        record_values = prepare(vg_record_matrix_twice; want = :vals)(RECORD_X, record_data)
+        @test record_values[1] ≈ record_value rtol = 1e-14
+        @test record_values[2] == record_values[1]
+        @test record_data.M == RECORD_MATRIX
     end
 
     sources = (value = cpp_source(vg_outer; want = :value, name = :vgv, runtime = :portable),
@@ -237,6 +305,8 @@ end
                steps = cpp_source(vg_steps; want = :final, name = :vgs, runtime = :portable),
                scalar = cpp_source(vg_scalar_outer; want = :d, name = :vgd, runtime = :portable))
     owned_source = cpp_source(vg_owned_steps; want = :moved, name = :vgo, runtime = :portable)
+    record_matrix_source = cpp_source(vg_record_matrix_twice; have = (:x, :data), want = :vals, name = :vgm,
+        types = (; x = Vector{Float64}, data = typeof(record_matrix_data(RECORD_MATRIX))), runtime = :portable)
     @testset "C++ emission" begin
         # The sub-kernel is its own internal function with a static Enzyme
         # entry: the active vector duplicated, the record and count constant.
@@ -345,6 +415,38 @@ end
                 library = joinpath(dir, "vgo." * Libdl.dlext)
                 run(`$clang -shared -fPIC $(joinpath(dir, "o.bc")) -o $library`)
                 check_owned_library(library, owned_native)
+            end
+        end
+        # The record-matrix sub-kernel, called twice from one entry (snag
+        # `ad-vg-record-mat-eb39ffd0`). Its entry passes the record as one
+        # `enzyme_const` pointer. libEnzyme holds clang's copy of the record's
+        # matrix view active and fills the copy's shadow from the record itself,
+        # so the reverse pass adds the derivative with respect to the matrix
+        # into the caller's matrix, and the second call reads the changed one.
+        # Measured with libEnzyme dogfood 71aa0424 and with ee46b407; the dogfood
+        # commits since, through 3935fd78, leave activity analysis unchanged
+        # (Enzyme snag `static-reverse-s-ca12c41c`; backend-only reproducer
+        # benchmark/repro_enzyme_const_record_matrix_view.md). Turn the
+        # `@test_broken`s into `@test`s with the libEnzyme build that repairs it.
+        mktempdir() do dir
+            file = joinpath(dir, "vgm.cpp")
+            write(file, record_matrix_source * RECORD_MATRIX_DRIVER)
+            run(`$clang -std=c++17 -O2 -fPIC -fno-exceptions -S -emit-llvm $file -o $(joinpath(dir, "p.ll"))`)
+            ok = success(pipeline(`$opt -load-pass-plugin=$plugin -passes=preserve-nvvm,enzyme -S $(joinpath(dir, "p.ll")) -o $(joinpath(dir, "e.ll"))`;
+                stderr = joinpath(dir, "enzyme.log")))
+            ok || error("static Enzyme failed:\n" * read(joinpath(dir, "enzyme.log"), String))
+            run(`$opt -passes=default\<O2\> $(joinpath(dir, "e.ll")) -o $(joinpath(dir, "o.bc"))`)
+            library = joinpath(dir, "vgm." * Libdl.dlext)
+            run(`$clang -shared -fPIC $(joinpath(dir, "o.bc")) -o $library`)
+            handle = Libdl.dlopen(library)
+            try
+                M, vals = copy(RECORD_MATRIX), fill(NaN, 2)
+                @test ccall(Libdl.dlsym(handle, :vgm_check), Cint, (Ptr{Float64}, Ptr{Float64}), M, vals) == 0
+                @test vals[1] ≈ record_value rtol = 1e-14
+                @test_broken M == RECORD_MATRIX
+                @test_broken vals[2] == vals[1]
+            finally
+                Libdl.dlclose(handle)
             end
         end
     end
