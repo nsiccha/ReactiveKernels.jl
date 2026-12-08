@@ -16,6 +16,21 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.582
+
+A portable `cpp_source` or `cpp_entry` translates a program in which two
+called bodies, or two constant arguments, differ only in a number's type, such
+as a literal `0` and a law's constant arm `0.0`. RK 0.1.578 found each called
+body's C++ function by value with `isequal`, which holds for `0`, `false` and
+`0.0`, so the body lowered second called the first one's function and took its
+type. Emission then stopped with `CppEmissionError: conditional arms have
+different types: Int64 and Float64`, or with `authored argument ... requires
+Int64`: for example EpiNow2's `R_adj = cori_rt(infections, seeding_time,
+gt_rev_pmf, 0)`, whose literal `0` met the normal law's `cdf` arm `0.0` in the
+parametric delays. Bodies and constant arguments now share a function only
+when they are equal in value and in the type of every literal. Every entry
+that emitted before emits the same text.
+
 ## 0.1.581
 
 `ReactiveKernels.record_input(spec, name => fields)` returns a fresh kernel

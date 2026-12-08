@@ -518,10 +518,10 @@ function _cpp_function_hint(ctx)
     names = collect(eachmatch(r"[A-Za-z_][A-Za-z0-9_]*", head))
     isempty(names) ? "call" : last(names).match
 end
-# One number per distinct body, found by the body object first; equal bodies
-# (`==` on the expression) share it.
+# One number per distinct body, found by the body object first; bodies equal
+# in value and in the type of every literal (`_CppEqual`) share it.
 _cpp_body_id!(ctx, body) = get!(ctx.helpers.bodies, body) do
-    get!(ctx.helpers.shapes, body, length(ctx.helpers.shapes) + 1)
+    get!(ctx.helpers.shapes, _CppEqual(body), length(ctx.helpers.shapes) + 1)
 end
 # A plan or kernel keyed by the object itself.
 struct _CppSame
@@ -529,13 +529,29 @@ struct _CppSame
 end
 Base.:(==)(a::_CppSame, b::_CppSame) = a.x === b.x
 Base.hash(a::_CppSame, h::UInt) = hash(objectid(a.x), h)
-# Captures and constant arguments keyed by value, the same object found
+# Bodies, captures and constant arguments keyed by value, the same object found
 # without comparing its contents (bound data is compared once per new object).
+# Equal values must also have equal types, element by element: `isequal` holds
+# for `0`, `false` and `0.0`, in an expression's literals and in a tuple's
+# elements too, but each lowers to a C++ value of its own type, so a body or
+# constant argument that differs only so must not reuse another's function
+# (snag `cpp-conditional-9ae31fcc`: the normal law's `0.0` arm took the
+# function of a body `0` and its `Int64` result). Values equal so are
+# `isequal`, so their hashes agree.
 struct _CppEqual
     x::Any
 end
-Base.:(==)(a::_CppEqual, b::_CppEqual) = a.x === b.x || isequal(a.x, b.x)
+Base.:(==)(a::_CppEqual, b::_CppEqual) = a.x === b.x || _cpp_same_value(a.x, b.x)
 Base.hash(a::_CppEqual, h::UInt) = hash(a.x, h)
+_cpp_same_value(a, b) = typeof(a) === typeof(b) && _cpp_same_typed(a, b)
+_cpp_same_typed(a::Expr, b::Expr) = a.head === b.head && length(a.args) == length(b.args) &&
+    all(i -> _cpp_same_value(a.args[i], b.args[i]), eachindex(a.args))
+_cpp_same_typed(a::QuoteNode, b::QuoteNode) = _cpp_same_value(a.value, b.value)
+_cpp_same_typed(a::Union{Tuple,NamedTuple}, b) = all(i -> _cpp_same_value(a[i], b[i]), 1:length(a))
+# An array of one bits type holds only that type: bound data compares as before.
+_cpp_same_typed(a::AbstractArray, b) = isbitstype(eltype(a)) ? isequal(a, b) :
+    size(a) == size(b) && all(i -> _cpp_same_value(a[i], b[i]), eachindex(a, b))
+_cpp_same_typed(a, b) = isequal(a, b)
 # Storage that only one name holds passes from name to name. Where `from` is
 # a fresh allocation, or an expiring local read for the last time, and `to` is
 # read once (`last`), `to` takes the storage; a later `copy` of it is then the
