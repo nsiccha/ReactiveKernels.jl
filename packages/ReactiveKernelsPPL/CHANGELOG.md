@@ -16,6 +16,29 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.1.378
+
+A top-level `@scan` seed or step may call a function of the model module that
+the generated PPL scope does not define, such as the caller's own helper, as a
+definition may: as a call head, inside a generator fold with or without
+`init`, and passed by name (`sum(f, p[(t - 2):(t - 1)])`):
+
+```julia
+double(x) = 2x
+@scan begin
+    p[1] = i0
+    for t in 2:T
+        p[t] = r * sum(double(p[s]) * w[t - s] for s in 1:(t - 1))
+    end
+end
+```
+
+Its name reached the generated program bare, where it is undefined, so the
+first evaluation failed with ``UndefVarError: `double` not defined``. Lowering
+now resolves such a name to the model module's binding. A name the generated
+scope defines (`exp`, `sum`, `logistic`, `logaddexp`) keeps that scope's
+meaning, and every program that built before is unchanged.
+
 ## 0.1.377
 
 **Breaking:** a simplex, `p ~ Dirichlet(alpha)` and the simplex slices

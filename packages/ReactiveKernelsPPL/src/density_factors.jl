@@ -900,6 +900,10 @@ function _prepare_factor_query_ad(prepare_operator, built, plan, selection, back
     QueryAD(prepared, built.layout)
 end
 
+# Mutable, as the other query types are (`SamplerQuery`): `Base.invokelatest`
+# passes each argument as a boxed reference, so an immutable query was copied to
+# the heap with its prepared operator on every call (9 KB and 12× the direct
+# call's time for a three-coordinate factor). A mutable query crosses uncopied.
 """
     FactorQueryAD
 
@@ -909,10 +913,6 @@ ReactiveKernels derivative verbs take `(base, active)` last, where `base` is the
 read-only full point and `active` supplies these coordinates. Directions and
 gradient outputs have the compact length. Prepare one operator per caller.
 """
-# Mutable, as the other query types are (`SamplerQuery`): `Base.invokelatest`
-# passes each argument as a boxed reference, so an immutable query was copied to
-# the heap with its prepared operator on every call (9 KB and 12× the direct
-# call's time for a three-coordinate factor). A mutable query crosses uncopied.
 mutable struct FactorQueryAD{P,L,C}
     const prepared::P
     const layout::L

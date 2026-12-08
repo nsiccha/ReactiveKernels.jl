@@ -1912,14 +1912,6 @@ end
 
 # ------------------------------------------------------------- partitions
 
-"""
-    PartitionQuery
-
-The summed log density of one partition of the observations named at
-preparation: all cells whose key equals a label, as one compiled pass
-(RK `plate_partition`). Construct with [`prepare_partition`](@ref); call as
-`q(u, label)`. Not thread-safe: prepare one per thread.
-"""
 # Each label's plan, by label: a dictionary of the labels' positions and a
 # vector of the plans. A plan is a named tuple of a few hundred bytes, and a
 # `Dict{Any,T}` keeps about two slots of it per label (snag
@@ -1962,6 +1954,14 @@ end
 _partition_plan_argument(ad, plans::_LabelPlans, label) =
     ReactiveKernels._ad_plan_argument(_partition_ad(ad, label), _label_plan_ref(plans, label))
 
+"""
+    PartitionQuery
+
+The summed log density of one partition of the observations named at
+preparation: all cells whose key equals a label, as one compiled pass
+(RK `plate_partition`). Construct with [`prepare_partition`](@ref); call as
+`q(u, label)`. Not thread-safe: prepare one per thread.
+"""
 mutable struct PartitionQuery{K,L,T,C,S}
     const kernel::K
     const layout::L
