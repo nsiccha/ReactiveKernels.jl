@@ -126,7 +126,7 @@ end
 
 # The record's scalar fields. An array field of a named-tuple input reaches the
 # module unconverted and fails under a traced index, in a kernel written with
-# `control.w[i]` as here; that JAX limitation is tracked on its own.
+# `control.w[i]` as here; that JAX limitation is ReactiveKernels todo `06u353d`.
 @testset "record_input: jax_source reads the record's fields" begin
     q, scale, weights, n = [0.3, -0.2, 0.5], 0.7, [1.0, 2.0, -0.5], 3
     k = ReactiveKernels.record_input(ri_model, :control => (:scale, :n))
