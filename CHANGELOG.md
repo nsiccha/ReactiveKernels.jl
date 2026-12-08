@@ -16,6 +16,26 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.587
+
+A kernel that calls a callable object by its bare name, such as
+`vg = g(q, data)` with `const g = ad_value_and_gradient_kernel(...)`, a
+prepared kernel or a functor, now also works where another kernel calls it in
+a lazy arm, a loop or a closure, as ReactiveKernelMethods' methods call model
+kernels. The inlined arm calls the object itself. Before, it looked the name
+up in the module that defines the object's type, and the caller was refused
+with `endpoint :… cannot be evaluated in place under a branch arm, loop,
+generator or closure (… :g is neither an endpoint port nor a Base/Core
+global)`. The workaround was to splice the object, `$g(q, data)`.
+
+A kernel spliced into a body, `$child(x)`, now lowers as the named call
+`child(x)` does: a straight-line recipe splices the child's recipes, a lazy
+arm, loop or closure inlines them, and a `@traceable` method prepares a child
+with several outputs once, when it is defined. Before, the spliced call
+prepared the child at its first call, and native Enzyme reverse over a kernel
+reaching that call failed with `IllegalTypeAnalysisException` in
+`parse_toplevel(::Base.TOML.Parser)`.
+
 ## 0.1.586
 
 - A plate's checked loop calls a lazy branch whose arm holds a rebuilt branch
