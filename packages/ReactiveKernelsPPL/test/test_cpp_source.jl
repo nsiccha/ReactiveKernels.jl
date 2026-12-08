@@ -310,6 +310,156 @@ end
     end
 end
 
+# The reference: native evaluation's ordinary Enzyme reverse gradient.
+function cpp_native_gradient(built, bound, u)
+    sampler = prepare_sampler(built, bound, u; backend = AutoEnzyme(; mode = Enzyme.Reverse))
+    g = similar(u)
+    value, _ = sampler_value_and_gradient!(sampler, g, u)
+    value, g
+end
+
+# The entries' boundary for a Julia caller (snag `rkppl-public-cpp-a03c1520`,
+# user pick on decision `1yzknqt`): `entry_data` is a binding's data as one
+# record under the names `cpp_header` declares, and `entry_kernel` the cut
+# `cpp_entry` translates, as a kernel of `(unconstrained, data)`.
+const ENTRY_TOY = cpp_toy()
+const ENTRY_BUILT = build_kernel(ENTRY_TOY)
+const ENTRY_K = entry_kernel(ENTRY_BUILT, ENTRY_TOY)
+const ENTRY_VG = ReactiveKernels.ad_value_and_gradient_kernel(
+    ENTRY_K, AutoEnzyme(); active = :unconstrained, want = workflow_wants(:sampler))
+
+# A kernel calling the model's entry, whose C++ translates the call.
+@kernel entry_caller(u::Vector{Float64}, data) = begin
+    twice = 2.0 * ENTRY_K(u, data)
+end
+
+# A kernel calling the model's value and gradient, as an online entry does.
+@kernel entry_outer(u::Vector{Float64}, data) = begin
+    vg = ENTRY_VG(u, data)
+    value = vg[1]
+    gradient = vg[2]
+end
+
+# A program with a value named like the record's default input.
+const ENTRY_NAMED_DATA = @rkppl begin
+    mu ~ Normal(0, 1)
+    data .~ Normal.(mu, 1.0)
+end
+
+# The input record `cpp_header` declares for the toy's record entry.
+struct EntryVector
+    data::Ptr{Cdouble}
+    length::Int64
+end
+struct EntryToyData
+    K::Int64
+    cases::EntryVector
+    hi::Cdouble
+    lo::Cdouble
+    x::EntryVector
+    y::EntryVector
+    lnrm::Cdouble
+end
+struct EntryToyInputs
+    unconstrained::EntryVector
+    data::EntryToyData
+end
+
+@testset "entry_data and entry_kernel: the entries' boundary for Julia" begin
+    data = entry_data(ENTRY_TOY)
+    # The record's fields are the entries' inputs after `unconstrained`, in the
+    # order `cpp_header` declares them (the first testset above).
+    @test keys(data) == (:K, :cases, :hi, :lo, :x, :y, :lnrm)
+    @test keys(entry_data(ENTRY_TOY; derived = false)) == (:K, :cases, :hi, :lo, :x, :y)
+    c = ENTRY_TOY.columns
+    @test data.K == 3 && data.lo == 0.1 && data.hi == 2.0
+    @test data.cases == c[:cases] && data.x == c[:x] && data.y == c[:y]
+    # What binding computed from the data.
+    @test data.lnrm == log(sum(c[:cases]) / length(c[:cases]))
+    # A binding and the plan `bind_data` lowers it to give one record.
+    binding = CPP_BOUNDS(; lo = [0.0, 0.1], hi = [Inf, 2.0], y = [0.3, 0.5])
+    @test entry_data(binding) == entry_data(bind_data(binding)) ==
+          (; hi = [Inf, 2.0], lo = [0.0, 0.1], y = [0.3, 0.5])
+
+    k = ENTRY_K
+    @test k.have_names == [:unconstrained, :data]
+    @test k.want_names == [workflow_wants(:sampler)]
+    entry = prepare(k)
+    data_entry = prepare(entry_kernel(ENTRY_BUILT, ENTRY_TOY; want = :data))
+    traj = prepare(entry_kernel(ENTRY_BUILT, ENTRY_TOY; want = :traj))
+    outer = prepare(entry_outer; have = (:u, :data), want = (:value, :gradient))
+    # One kernel serves every data set of the program, as one C++ source does.
+    for (n, K) in ((5, 3), (7, 4))
+        b = cpp_toy(; n, K)
+        bb = build_kernel(b)
+        d = entry_data(b)
+        u = collect(range(-0.3, 0.4; length = 3 + K))
+        @test entry(u, d) ≈ prepare_query(bb, b, :sampler)(u) rtol = 1e-13
+        @test traj(u, d) ≈ prepare_query(bb, b, (:traj,))(u) rtol = 1e-13
+        # The data entry computes what binding computed.
+        @test data_entry(entry_data(b; derived = false)) == d.lnrm
+        value, gradient = outer(u, d)
+        reference, g = cpp_native_gradient(bb, b, u)
+        @test value ≈ reference rtol = 1e-13
+        @test gradient ≈ g rtol = 1e-12
+    end
+
+    # The record entry's C++ value is `cpp_entry`'s.
+    compiler = Sys.which("c++")
+    if compiler === nothing
+        @test_skip "a C++17 compiler is needed to call the emitted entry"
+    else
+        types = (; unconstrained = Vector{Float64}, data = typeof(data))
+        source = cpp_source(k; types, name = :toy_record, runtime = :portable)
+        @test occursin("toy_record_inputs", cpp_header(source))
+        # One source serves every data set of the program.
+        other = cpp_toy(; n = 7, K = 4)
+        @test cpp_source(entry_kernel(build_kernel(other), other); types, name = :toy_record,
+                         runtime = :portable) == source
+        caller = cpp_source(entry_caller; have = (:u, :data), want = :twice,
+                            types = (; u = Vector{Float64}, data = typeof(data)),
+                            name = :toy_caller, runtime = :portable)
+        mktempdir() do dir
+            file, library = joinpath(dir, "record.cpp"), joinpath(dir, "record." * Libdl.dlext)
+            write(file, join((source, caller), "\n"))
+            run(`$compiler -std=c++17 -O1 -fPIC -shared -fno-exceptions $file -o $library`)
+            handle = Libdl.dlopen(library)
+            try
+                u = collect(range(-0.3, 0.4; length = 6))
+                vec(x) = EntryVector(pointer(x), length(x))
+                call(f) = begin
+                    value = Ref(NaN)
+                    status = GC.@preserve u data ccall(Libdl.dlsym(handle, f), Cint,
+                        (Ref{EntryToyInputs}, Ref{Cdouble}),
+                        EntryToyInputs(vec(u), EntryToyData(data.K, vec(data.cases), data.hi,
+                            data.lo, vec(data.x), vec(data.y), data.lnrm)), value)
+                    status, value[]
+                end
+                status, value = call(:toy_record)
+                @test status == 0
+                @test value ≈ entry(u, data) rtol = 1e-13
+                status, value = call(:toy_caller)
+                @test status == 0
+                @test value ≈ 2 * entry(u, data) rtol = 1e-13
+            finally
+                Libdl.dlclose(handle)
+            end
+        end
+    end
+
+    # refused: a value named like the record's input would be two ports of one
+    # name (decision `1yzknqt`); `record` names the record another way.
+    named = ENTRY_NAMED_DATA() | (; data = [0.2, -0.1])
+    built = build_kernel(named)
+    @test_throws ContractValidationError entry_kernel(built, named)
+    renamed = entry_kernel(built, named; record = :inputs)
+    @test renamed.have_names == [:unconstrained, :inputs]
+    @test prepare(renamed)([0.3], entry_data(named)) ≈
+          prepare_query(built, named, :sampler)([0.3]) rtol = 1e-13
+    # refused: the entries' data are those of a binding, as for `cpp_source`.
+    @test_throws ContractValidationError entry_data(CPP_TOY())
+end
+
 # The entry of a built program as a `CppEntry`, from which ReactiveKernels
 # writes the R and WebAssembly bindings (snag `rkppl-cpp-entry-0fcd19c2`): the
 # cut `cpp_source` translates, translated once.
@@ -453,14 +603,6 @@ const CPP_LAW = @rkppl begin
     y .~ Normal.(x, 1.0)
 end
 const CPP_LAW_Y = [1.2, 0.7, 1.9]
-
-# The reference: native evaluation's ordinary Enzyme reverse gradient.
-function cpp_native_gradient(built, bound, u)
-    sampler = prepare_sampler(built, bound, u; backend = AutoEnzyme(; mode = Enzyme.Reverse))
-    g = similar(u)
-    value, _ = sampler_value_and_gradient!(sampler, g, u)
-    value, g
-end
 
 # `gradient = :unconstrained` adds the value-and-gradient entry, which static
 # Enzyme differentiates (ReactiveKernels `docs/src/cpp-gradient.md`).

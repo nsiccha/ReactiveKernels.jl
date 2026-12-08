@@ -181,6 +181,32 @@ the bindings guide describes. ReactiveKernelsPPL's `test_cpp_source.jl`
 builds an R package from this model's value entries and checks them against
 native evaluation.
 
+## The entries in Julia
+
+`entry_data(plan)` is a binding's data as the entries take them, one named
+tuple in the order `cpp_header` declares them after `unconstrained`, with what
+binding computed last; `derived = false` leaves that out
+(ReactiveKernelsPPL 0.1.380 and later). `entry_kernel(built, plan; want)` is
+the cut `cpp_entry` translates, as a kernel of `unconstrained` and that
+record:
+
+```@example cppppl
+data = entry_data(bound)
+log_density = prepare(entry_kernel(built, bound))
+log_density([0.1, 0.2, -0.3, 0.4], data)
+```
+
+The kernel reads each datum from the record by its name, so one kernel serves
+every data set of the program. Differentiate it with respect to
+`unconstrained` with `ReactiveKernels.ad_value_and_gradient_kernel`, or call it
+from another kernel: that kernel's `cpp_source` translates the call, the data
+crossing as one record ([Aggregate C records](cpp-aggregate.md)).
+`want = :data` takes `entry_data(plan; derived = false)` and returns what
+binding computes. A program value named `data` is refused; pass another
+`record` name. The kernel is built with
+`ReactiveKernels.record_input(spec, name => fields)`, which takes any
+kernel's inputs as the fields of one record.
+
 ## What is not translated yet
 
 Each of these refuses with a `ContractValidationError` or a `CppEmissionError`
