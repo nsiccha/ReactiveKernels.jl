@@ -3138,6 +3138,14 @@ struct _BoundEntry
     # The refusal key of each speculative arm node in the prefix, by recipe id
     # (`_partial_speculate_bound`).
     speculative::Dict{Int,Any}
+    # Per template key, the non-allocating programs its bindings share, those
+    # prepared from its ordinary kernels and those a selecting caller prepared
+    # in their place.
+    vectorizations::Dict{_ShapeKey,_BoundVectorizations}
+    # The `(select, template key)` pairs whose bindings take the non-allocating
+    # program: a caller selecting with `select` (`_NonallocatingSelection`)
+    # chose it before any ordinary template of the key was built.
+    selected::Set{Any}
 end
 
 # The entry of a bound port set whose speculative arm nodes in `refused` stay
@@ -3157,7 +3165,8 @@ function _bound_entry(p::Plan, @nospecialize(ports), refused = Set{Any}())
     plates = any(r -> r.op isa _AuthoredPlateOp || _grouped_sum_choice(r), boundary.residual)
     _BoundEntry(p, boundary, prefix, plates, _partial_index_run_slots(p.graph,boundary),
                 Dict{_ShapeKey,Vector{Recipe}}(), Dict{_ShapeKey,Any}(),
-                Dict{_ShapeKey,_PlateRewrites}(), speculative)
+                Dict{_ShapeKey,_PlateRewrites}(), speculative,
+                Dict{_ShapeKey,_BoundVectorizations}(), Set{Any}())
 end
 
 _bound_hoisted(entry::_BoundEntry, @nospecialize(data::Tuple)) =
@@ -3227,15 +3236,30 @@ function _read_bound_constants(@nospecialize(kernel::PreparedKernel),
     read
 end
 
+# A template key whose bindings take the non-allocating program, chosen by a
+# selecting caller (`_NonallocatingSelection`) before its ordinary program was
+# built (`_BoundEntry.selected`): later bindings place their constants in the
+# non-allocating template `vectorizations` keeps, and the ordinary program is
+# never lowered again.
+struct _NonallocatingChoice
+    vectorizations::_BoundVectorizations
+end
+
 # The first binding of a template key: the ordinary preparation, capturing
 # the template when each of the constants its kernel reads fills exactly its
 # own operation-table slot. Returns the template (or `nothing`) and this
-# binding's kernel.
+# binding's kernel. `vectorizations` are the key's, shared with any
+# non-allocating program its bindings prepare. Where `selection` takes the
+# non-allocating program (`prepare`'s `_nonallocating`), it returns that
+# choice and the non-allocating kernel.
 function _bound_build(entry::_BoundEntry, @nospecialize(residual),
                       @nospecialize(hoisted), @nospecialize(passes),
-                      @nospecialize(exemplars))
+                      @nospecialize(exemplars), vectorizations::_BoundVectorizations,
+                      @nospecialize(selection))
     plan = _bound_residual_plan(entry, residual, hoisted)
-    kernel = prepare(plan; passes = passes, exemplars)
+    kernel = prepare(plan; passes = passes, exemplars, _nonallocating = selection === nothing ?
+        nothing : _NonallocatingSelection(selection.select, vectorizations))
+    kernel isa NonAllocatingKernel && return _NonallocatingChoice(vectorizations), kernel
     constants = _bound_constants(plan)
     read = _read_bound_constants(kernel, constants)
     read === nothing && return nothing, kernel
@@ -3248,7 +3272,6 @@ function _bound_build(entry::_BoundEntry, @nospecialize(residual),
     lowered === nothing && return nothing, kernel
     table = _constants_rebind_table(kernel, lowered.slots, used)
     table === nothing && return nothing, kernel
-    vectorizations = _BoundVectorizations()
     kernel = _rebinding_kernel(kernel, vectorizations)
     isempty(constants) && return kernel, kernel
     callables = Any[kernel.callables...]
@@ -3273,6 +3296,12 @@ function _bound_rebind(entry::_BoundEntry, ::Nothing, @nospecialize(residual),
                        @nospecialize(exemplars))
     prepare(_bound_residual_plan(entry, residual, hoisted); passes = passes, exemplars)
 end
+
+# A later binding of a key whose bindings take the non-allocating program.
+_bound_rebind(entry::_BoundEntry, choice::_NonallocatingChoice, @nospecialize(residual),
+              @nospecialize(hoisted), @nospecialize(passes), @nospecialize(exemplars)) =
+    _prepare_selected_nonallocating(_NonallocatingSelection(nothing, choice.vectorizations),
+        _bound_residual_plan(entry, residual, hoisted), exemplars, passes)
 
 # A residual that reads no hoisted value is one kernel for every binding.
 _bound_rebind(::_BoundEntry, @nospecialize(kernel::PreparedKernel), @nospecialize(residual),
@@ -3303,10 +3332,18 @@ end
 # first binding lowers and compiles it, and keeps it without its constants
 # when each constant its program reads fills exactly its own slot; later
 # bindings place their constants there. Any other kernel prepares afresh.
-function _prepare_nonallocating_rebinding(@nospecialize(k::PreparedKernel), p::Plan,
-                                          cache_apply; have_types = nothing,
-                                          exact_signature::Bool = false, passes = ())
-    vectorizations = getfield(k, :rebinding)
+_prepare_nonallocating_rebinding(@nospecialize(k::PreparedKernel), p::Plan, cache_apply;
+                                 have_types = nothing, exact_signature::Bool = false,
+                                 passes = ()) =
+    _prepare_nonallocating_shared(getfield(k, :rebinding), p, cache_apply; have_types,
+                                  exact_signature, passes)
+
+# The non-allocating program of `p`, shared through `vectorizations` (a bound
+# template's `_BoundVectorizations`) with the template's other bindings, or
+# prepared afresh without them.
+function _prepare_nonallocating_shared(@nospecialize(vectorizations), p::Plan, cache_apply;
+                                       have_types = nothing, exact_signature::Bool = false,
+                                       passes = ())
     vectorizations isa _BoundVectorizations &&
         all(pass -> Base.issingletontype(typeof(pass)), passes) ||
         return _prepare_nonallocating(p, cache_apply; have_types, exact_signature, passes)

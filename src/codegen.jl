@@ -7842,6 +7842,36 @@ function _plate_lane_values(p::Plan)
              get(p.producer, canon_id(g, only(r.outputs).id), nothing) === r]
 end
 
+# The plan a lowering reads after its cell rewrites, and the cells they
+# window (`nothing` without): with `folds`, an additive fold over a plate first
+# expressed as the sum the row passes consume (`_normalize_plate_folds`,
+# plate_folds.jl), which can give a weighted fold a plate of its own; with
+# `pushdowns`, the values plate cells read only at their own row computed there
+# (`_cell_pushdowns`, cell_windows.jl), first outlining with `outline` the
+# inline subexpressions that block that (`_cell_outlined_pushdowns`); without,
+# a plate several cells read that fusion left for this lowering composed into
+# those cells (`_cell_compose_shared`).
+# The lowering below, and the batching pre-pass (`_may_batch_plates`) that
+# decides from the same plan without lowering it.
+function _lowering_cell_rewrites(p::Plan, exemplar_types; folds::Bool, pushdowns::Bool,
+                                 outline::Bool)
+    folds && (p = _normalize_plate_folds(p))
+    if pushdowns
+        pushdowns_of(q) = _cell_compose_unpushed(q, _cell_pushdowns(q;
+            argument_types = exemplar_types)) do composed
+            pushdowns_of(composed)
+        end
+        p, cells = outline ? _cell_outlined_pushdowns(p; argument_types = exemplar_types) :
+            pushdowns_of(p)
+        # A value a cell reads at rows but would compute whole is refused or
+        # reported by name (`locality`, plate_partition.jl).
+        cells === nothing || _cell_locality_check!(p, cells)
+        return p, cells
+    end
+    any(r -> r.op isa _AuthoredPlateCellOp, p.recipes) && return _cell_compose_shared(p), nothing
+    p, nothing
+end
+
 function _lower_with_ops_collecting(p::Plan;
                          inline_embedded::Bool = true,
                          native_passes::Bool = true,
@@ -7890,21 +7920,8 @@ function _lower_with_ops_collecting(p::Plan;
     # The input checks of the plan as given: the cell rewrites below may
     # rebuild it over a copied graph, which carries no checks.
     input_checks = p.checks
-    inline_embedded && (p = _normalize_plate_folds(p))
-    cells = nothing
-    if inline_embedded && pushdowns && type_hints === nothing
-        pushdowns_of(q) = _cell_compose_unpushed(q, _cell_pushdowns(q;
-            argument_types = exemplar_types)) do composed
-            pushdowns_of(composed)
-        end
-        p, cells = outline ? _cell_outlined_pushdowns(p; argument_types = exemplar_types) :
-            pushdowns_of(p)
-        # A value a cell reads at rows but would compute whole is refused or
-        # reported by name (`locality`, plate_partition.jl).
-        cells === nothing || _cell_locality_check!(p, cells)
-    elseif any(r -> r.op isa _AuthoredPlateCellOp, p.recipes)
-        p = _cell_compose_shared(p)
-    end
+    p, cells = _lowering_cell_rewrites(p, exemplar_types; folds = inline_embedded,
+        pushdowns = inline_embedded && pushdowns && type_hints === nothing, outline)
     g = p.graph
     contract_value_types = nothing
     names = _varnames(p)
@@ -12126,12 +12143,16 @@ nested ones included, and cached preparations are kept per setting.
 function prepare(p::Plan; passes = (), bound = (), on_error = nothing,
                  exemplars = nothing, type_stability = nothing,
                  type_stability_level = nothing, branch_arms = nothing,
-                 simplify = nothing, bound_statistics = nothing, _data_cache = nothing)
+                 simplify = nothing, bound_statistics = nothing, _data_cache = nothing,
+                 _nonallocating = nothing)
     _with_branch_arms(branch_arms) do
     _with_settings(simplify, bound_statistics) do
         _with_type_stability(type_stability, type_stability_level) do
             kernel = _prepare_plan(p; passes = passes, bound = bound, on_error = on_error,
-                                   exemplars, _data_cache)
+                                   exemplars, _data_cache, _nonallocating)
+            kernel isa _NonallocatingSelected &&
+                return _prepare_selected_nonallocating(_nonallocating, kernel.plan,
+                                                       exemplars, passes)
             _check_uninferred_values(kernel)
             kernel
         end
@@ -12139,19 +12160,60 @@ function prepare(p::Plan; passes = (), bound = (), on_error = nothing,
     end
 end
 
+# A caller that runs the non-allocating program of a plan in place of its
+# ordinary one wherever `select(plan)` accepts the plan and the ordinary
+# program runs no plate as matrix products (`_runs_batched_plates`):
+# ReactiveKernelsPPL's sampler under `nonallocating = :auto`. `prepare`'s
+# internal `_nonallocating` keyword takes it. Nothing runs the ordinary program
+# then: it is not lowered where the plan shows no plate can batch
+# (`_may_batch_plates`), and otherwise lowered to decide but neither compiled
+# nor checked.
+# `vectorizations` (a `_BoundVectorizations`, or `nothing`) holds the
+# non-allocating programs a bound template's bindings share
+# (`_prepare_nonallocating_shared`).
+struct _NonallocatingSelection{F}
+    select::F
+    vectorizations::Any
+end
+_NonallocatingSelection(select) = _NonallocatingSelection(select, nothing)
+
+# What `_prepare_plan` returns for a selected plan in place of a kernel.
+struct _NonallocatingSelected
+    plan::Plan
+end
+
+_selects(::Nothing, p::Plan) = false
+_selects(selection::_NonallocatingSelection, p::Plan) = selection.select(p)::Bool
+
+# The non-allocating kernel of a selected plan, prepared as
+# `prepare_nonallocating(kernel, exemplars...)` prepares it from the ordinary
+# kernel of `plan`, outside the bound pre-pass's exemplar context, which that
+# call never sees.
+function _prepare_selected_nonallocating(selection::_NonallocatingSelection, plan::Plan,
+                                         @nospecialize(exemplars), @nospecialize(passes))
+    task_local_storage(_PARTIAL_EXEMPLARS, nothing) do
+        _bound_prepare_nonallocating(selection.vectorizations, plan,
+                                     something(exemplars, ()); passes)
+    end
+end
+
+# The MutatingFunctions extension supplies the method.
+_bound_prepare_nonallocating(args...; kwargs...) = prepare_nonallocating(args...; kwargs...)
+
 # `prepare` without the type-stability check, for a program RK runs once while
 # it prepares another (the data-only prefix of a bound preparation): its values
 # feed the checked program as bound data of their runtime types.
 function _prepare_plan(p::Plan; passes = (), bound = (), on_error = nothing,
-                       exemplars = nothing, _data_cache = nothing)
+                       exemplars = nothing, _data_cache = nothing, _nonallocating = nothing)
     on_error === nothing || return task_local_storage(_INLINE_SOURCES_OFF, true) do
-        _prepare_plan_body(p; passes, bound, on_error, exemplars, _data_cache)
+        _prepare_plan_body(p; passes, bound, on_error, exemplars, _data_cache, _nonallocating)
     end
-    _prepare_plan_body(p; passes, bound, on_error, exemplars, _data_cache)
+    _prepare_plan_body(p; passes, bound, on_error, exemplars, _data_cache, _nonallocating)
 end
 
 function _prepare_plan_body(p::Plan; passes = (), bound = (), on_error = nothing,
-                            exemplars = nothing, _data_cache = nothing)
+                            exemplars = nothing, _data_cache = nothing,
+                            _nonallocating = nothing)
     p = _kernel_error_policy(p, on_error)
     # The bound pre-pass uses the same exemplars to type the remaining HAVE ports.
     unbound = p
@@ -12174,11 +12236,20 @@ function _prepare_plan_body(p::Plan; passes = (), bound = (), on_error = nothing
     end
     lowered_plan = _branch_regions(_lowering_plan(p))
     record = _plan_exemplar_record(exemplars)
+    # A caller selecting the non-allocating program takes it where the ordinary
+    # program runs no plate as matrix products, which is decided before that
+    # program is lowered (`_may_batch_plates`), or else by its lowering, which
+    # alone places every batched plate's tiles; nothing later is needed.
+    selected = _selects(_nonallocating, p)
+    selected && !_sharing_cell_plans(() -> _with_plan_exemplars(
+        () -> _may_batch_plates(lowered_plan, exemplar_types), record)) &&
+        return _NonallocatingSelected(p)
     native_ast, constants, callables, recipes = _sharing_cell_plans() do
         _with_plan_exemplars(record) do
             _lower_with_ops(lowered_plan; exemplar_types, plate_programs = true)
         end
     end
+    selected && !_reads_batch_tile(native_ast) && return _NonallocatingSelected(p)
     # A plan port typed on the exemplars is called with plans of that type.
     exemplar_types = _plan_typed_exemplars(exemplar_types, record)
     exact_signature = exemplar_types === nothing ? Nothing : Tuple{exemplar_types...}
@@ -12204,7 +12275,8 @@ end
 function prepare(g::Graph; have = (), want = (), passes = (), bound = (),
                  on_error = nothing, exemplars = nothing, type_stability = nothing,
                  type_stability_level = nothing, branch_arms = nothing,
-                 simplify = nothing, bound_statistics = nothing, _data_cache = nothing)
+                 simplify = nothing, bound_statistics = nothing, _data_cache = nothing,
+                 _nonallocating = nothing)
     # One type for every selection's width before the closure captures them.
     haves, wants, binding = _value_list(have), _value_list(want), _bound_list(bound)
     _with_branch_arms(branch_arms) do
@@ -12212,10 +12284,10 @@ function prepare(g::Graph; have = (), want = (), passes = (), bound = (),
         _with_type_stability(type_stability, type_stability_level) do
             _reuses_bound_preparation(binding, passes) &&
                 return _graph_bound_preparation(g, haves, wants, passes, binding, on_error;
-                    _data_cache, exemplars)
+                    _data_cache, exemplars, _nonallocating)
             p = plan(g; have = haves, want = wants)
             prepare(p; passes = passes, bound = binding, on_error = on_error, exemplars,
-                _data_cache)
+                _data_cache, _nonallocating)
         end
     end
     end

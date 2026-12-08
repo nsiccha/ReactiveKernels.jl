@@ -16,10 +16,10 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
-## 0.1.373
+## 0.1.378
 
-Requires ReactiveKernels 0.1.570 and ReactiveKernelsDistributionKernels
-0.1.26.
+Requires ReactiveKernels 0.1.575 and ReactiveKernelsDistributionKernels
+0.1.27.
 
 - An inverse link written in a parameter slot reaches the law in the
   coordinate the law declares for it, through one mechanism for every law and
@@ -91,6 +91,103 @@ Requires ReactiveKernels 0.1.570 and ReactiveKernelsDistributionKernels
 - An unweighted `LogNormal` response without censoring or truncation
   evaluates the part of its density that reads only the observations once at
   binding, as the count responses do.
+
+## 0.1.377
+
+**Breaking:** a simplex, `p ~ Dirichlet(alpha)` and the simplex slices
+`eachrow(P[…]) .~ Dirichlet(…)` / `eachcol(…)`, samples Stan's unconstrained
+coordinates (Stan 2.37 and later): the softmax of the isometric sum-to-zero
+map of its K − 1 coordinates, with log-Jacobian `Σ log(p) + log(K) / 2`.
+Before, it sampled RKPPL's own stick-breaking coordinates,
+`z[j] = logistic(u[j] + log(K - j))`, which are neither Stan's current nor its
+older transform. A Stan point of a model with a simplex now maps onto
+`unconstrained` by its coordinate names, as every other coordinate already
+did, so a matched check against Stan needs no simplex adapter (snag
+rkppl-simplex-co-e8d1963b, decision `1a8gypm`). The origin `u = 0` is now the
+uniform simplex; before, it was skewed towards the first entry (for K = 3,
+`[0.667, 0.167, 0.167]`).
+
+The constrained simplex, its prior and the likelihood at a given simplex are
+unchanged. What changes is which coordinates name it, and the log-Jacobian:
+`simplex_constrain`, `simplex_unconstrain` and `simplex_logjac`, the native
+and non-allocating kernels, the slices, `jax_source` and `cpp_source` all use
+the new transform. To change: unconstrained draws, inits or points of a
+simplex model stored before this version no longer name the same simplex.
+Map them through the old constrained values: `unconstrain(layout, nt)` of the
+`constrain`ed draw from the earlier version gives the new coordinates. Code
+that hand-writes RKPPL's stick-breaking map, to pair RKPPL coordinates with
+Stan's, pairs them by name now. The ReactiveKernels floor is 0.1.574, whose
+`jax_source` translates the slices' `logsumexp(z; dims = 1)`.
+
+## 0.1.376
+
+`prepare_sampler` under `nonallocating = :auto` no longer lowers and compiles
+the ordinary density it then discards. Where the non-allocating sampler
+applies, ReactiveKernels decides whether the ordinary program would run a
+plate as matrix products without preparing it. The sampler, its values and its
+gradient are unchanged, and so is which requests keep the ordinary sampler.
+Requires ReactiveKernels 0.1.571.
+
+## 0.1.375
+
+An index written as integer arithmetic over `end` or `begin` inside a
+definition is a position again: `loc = b .* x .- Z[end - (1 + 1), end]` reads
+`Z[1, 2]` of a 3×2 `Z`. Since commit `55f787f33` resolved a definition's
+operators to Base's, the index's `-` became `Base.:-`, and lowering refused
+it: "indexing `Z[end - 2, end]` reads array Z by positions …". Index positions
+are now left as written; only the indexed value's arithmetic is resolved.
+
+A data-only call is evaluated by `bind_data` again, once, and its value is a
+bound column, when a parameter-dependent definition reads it through
+arithmetic: with `vx = column_variances(X)`, `k = sum(vx)` and
+`s_eff = sigma * k`, `bound.columns[:vx]` holds the variances. Since
+`55f787f33`, `sigma * k` held `Base.:*`, which counted as a module call, so
+binding left `vx` for preparation to compute instead. Base's arithmetic
+operators are no module calls for that decision.
+
+## 0.1.374
+
+A `@plate` cell's local that reads a parameter and that several arguments
+of one observation read is skipped at that observation's missing row:
+
+```julia
+@plate for i in eachindex(y)
+    m = a * sqrt(x[i])
+    y[i] ~ Normal(m, exp(m))
+end
+```
+
+with `y[2] = missing` no longer evaluates `sqrt(x[2])`, so `x[2] = -1.0` no
+longer throws a `DomainError` when the model is evaluated. Each argument that
+reads the local computes it under the observation's missing-data guard, as a
+single reader already did. The local no longer has a column of its own, so it
+is computed once per reading argument at a present row, not once per row.
+
+A local that arguments of several observations read (`y1[i] ~ Normal(m, s)`
+and `y2[i] ~ Normal(2m, s)`) keeps its column, computed once per row, so a
+cell query of both observations still computes it once. It is still computed
+at a row where all of those observations are missing.
+
+## 0.1.373
+
+An integer array declared by a `@plate` loop's cells, which each read it only
+at their own element, is elementwise again for `prepare_gibbs` and
+`marginalize`:
+
+```julia
+@plate for i in eachindex(y)
+    z[i] ~ Categorical(w)
+    y[i] ~ Normal(mu[z[i]], 1.0)
+end
+```
+
+`prepare_gibbs` draws all of `z` together and exactly again, as it does for
+the declared array `z[axes(y, 1)] .~ Categorical(w)`, instead of one element
+after another. `marginalize(model, :z)` sums it out element by element again
+instead of refusing with "the likelihood of `y` reads several of its
+elements together". Since 0.1.297 a loop over its response's own indices
+reads them from an input that binding fills, and the analysis did not
+recognise that input as holding every position.
 
 ## 0.1.372
 

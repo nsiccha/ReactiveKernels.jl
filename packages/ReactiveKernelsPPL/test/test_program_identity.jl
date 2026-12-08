@@ -244,3 +244,58 @@ end
     @test first(sampler_value_and_gradient!(vector_sampler, g, u)) ≈
         normal_logpdf(u[1], 0.0, 1.0) + sum(vector_expected)
 end
+
+@testset "a missing observation's cell skips a parameter-dependent local several of its arguments read" begin
+    # `m` reads a parameter, and both the mean and the scale read it. Each
+    # computes it under its own missing-data guard, so the missing cell skips
+    # it: x[2] = -1.0 has no square root.
+    model = @rkppl begin
+        a ~ Normal(0, 1)
+        @plate for i in eachindex(y)
+            m = a * sqrt(x[i])
+            y[i] ~ Normal(m, exp(m))
+        end
+    end
+    backend = AutoEnzyme(; mode = Enzyme.Reverse)
+    normal_logpdf(y, mu, sigma) = -log(2pi) / 2 - log(sigma) - (y - mu)^2 / (2sigma^2)
+    x = [0.2, -1.0, 0.6, 1.4]
+    y = Union{Missing,Float64}[0.1, missing, 0.3, 0.4]
+    u = [0.3]
+    m(i) = u[1] * sqrt(x[i])
+    expected = [ismissing(y[i]) ? 0.0 : normal_logpdf(y[i], m(i), exp(m(i))) for i in eachindex(y)]
+    plan = model(; x) | (; y)
+    built = build_kernel(plan)
+    @test Base.invokelatest(prepare_query(built, plan, :pointwise), u).y ≈ expected
+    sampler = prepare_sampler(built, plan, u; backend)
+    g = similar(u)
+    value, _ = sampler_value_and_gradient!(sampler, g, u)
+    @test value ≈ normal_logpdf(u[1], 0.0, 1.0) + sum(expected)
+    # d/dm of log N(y | m, exp(m)) is -1 + (y - m) / exp(2m) + (y - m)^2 / exp(2m).
+    @test g[1] ≈ -u[1] + sum(sqrt(x[i]) * (-1 + ((y[i] - m(i)) + (y[i] - m(i))^2) / exp(2m(i)))
+        for i in eachindex(y) if !ismissing(y[i]))
+    cell = prepare_cell_sampler(built, plan, :y, u; backend)
+    @test [first(cell_value_and_gradient!(cell, g, u, i)) for i in eachindex(y)] ≈ expected
+
+    # A vector per cell: no local column, so no storage to keep concrete.
+    model_vector = @rkppl begin
+        c ~ Normal(0, 1)
+        @plate for i in eachindex(y)
+            v = c .* sqrt.(q[i])
+            y[i] ~ Normal(sum(v), exp(sum(v) / 10))
+        end
+    end
+    q = [[0.2, 0.3], [-1.0, 0.4], [0.5, 0.1]]
+    y3 = y[1:3]
+    vector_plan = model_vector(; q) | (; y = y3)
+    @test !any(d -> occursin("_rkppl_", String(d.name)) && Base.isgensym(d.name) &&
+        occursin("local", String(d.name)), vector_plan.derived)
+    s(i) = u[1] * sum(sqrt.(q[i]))
+    vector_expected = [ismissing(y3[i]) ? 0.0 : normal_logpdf(y3[i], s(i), exp(s(i) / 10))
+        for i in eachindex(y3)]
+    vector_built = build_kernel(vector_plan)
+    @test Base.invokelatest(prepare_query(vector_built, vector_plan, :pointwise), u).y ≈
+        vector_expected
+    vector_sampler = prepare_sampler(vector_built, vector_plan, u; backend)
+    @test first(sampler_value_and_gradient!(vector_sampler, g, u)) ≈
+        normal_logpdf(u[1], 0.0, 1.0) + sum(vector_expected)
+end

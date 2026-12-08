@@ -67,6 +67,15 @@ assert inventories[50] < 2 * inventories[5], inventories
 print("Integer JAX: values, gradients, restoration, validation and shape rebinding passed;",
       "trace equation counts", inventories)
 
+# d(log-weights)/du of Stan's simplex, the log-weights taken relative to the
+# first: z[m] = -(sum(w[:m]) + m * w[m-1]) with w[j-1] = u[j-1] / sqrt(j(j+1)).
+def stan_simplex_basis(K):
+    V = np.zeros((K, K - 1))
+    for m in range(1, K):
+        for j in range(1, m + 1):
+            V[m, j - 1] = -(1 + m * (j == m)) / np.sqrt(j * (j + 1))
+    return V
+
 m = model("categorical")
 for count in (3, 5):
     alpha = np.linspace(1.5, 3.0, count)
@@ -76,11 +85,15 @@ for count in (3, 5):
     for k in range(1, count+1):
         theta = np.asarray(jax.jit(m.constrain)(u, {"k": k}, **data)["theta"])
         value, gradient = jax.jit(jax.value_and_grad(m.log_density))(u, {"k": k}, **data)
+        # Dirichlet prior, Stan's simplex log-Jacobian sum(log theta) +
+        # log(K)/2, the category's log-probability and the Normal response.
         expected = (gammaln(sum(alpha))-sum(gammaln(alpha)) + sum(alpha*np.log(theta))
+                    + 0.5*np.log(count)
                     + np.log(theta[k-1])-0.5*np.sum((y[:2]-k)**2+np.log(2*np.pi)))
-        reference_gradient = [alpha[i]+int(k==i+1)
-                              -(sum(alpha[i:])+int(k>=i+1))*theta[i]/sum(theta[i:])
-                              for i in range(count-1)]
+        # The value is sum(c * log(theta)) + const with c = alpha + e_k, and
+        # theta = softmax(V u), so its gradient is V' (c - theta * sum(c)).
+        c = alpha + (np.arange(1, count+1) == k)
+        reference_gradient = stan_simplex_basis(count).T @ (c - theta*np.sum(c))
         np.testing.assert_allclose(value, expected, rtol=1e-12)
         np.testing.assert_allclose(gradient, reference_gradient, atol=1e-12)
 print("Categorical JAX: sampled simplex, ordinary gradients, and category-count rebinding passed")

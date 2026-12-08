@@ -84,10 +84,12 @@ function _affine_sign_fixtures(n)
             q = b^2
         end
         push!(ast.args, definition, :(y .~ Normal.(mu, 1.0)))
-        simplex = u -> [1 / (1 + exp(-u[2])), 1 / (1 + exp(u[2]))]
+        # Stan's simplex for K = 2: the softmax of (u, -u) / sqrt(2), with
+        # log-Jacobian sum(log, simplex) + log(2) / 2.
+        simplex = u -> [1 / (1 + exp(-sqrt(2) * u[2])), 1 / (1 + exp(sqrt(2) * u[2]))]
         prior = u -> logpdf(Normal(1.2, 0.7), u[1]) +
             logpdf(Dirichlet([1.3, 2.4]), simplex(u))
-        oracle = u -> prior(u) + sum(log, simplex(u)) + sum(logpdf.(
+        oracle = u -> prior(u) + sum(log, simplex(u)) + log(2) / 2 + sum(logpdf.(
             Normal.(-u[1] .* [0.0; cumsum(simplex(u))][c], 1.0), y))
         push!(fixtures, (; label, ast, data = (; c, y),
             u = [0.4, log(0.3 / 0.7)], parameters = [:b, :s],

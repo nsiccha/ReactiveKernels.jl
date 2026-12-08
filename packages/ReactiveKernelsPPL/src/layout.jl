@@ -648,7 +648,7 @@ function assign_layout(plan::StructuralPlan)
             p.family === :simplex_dirichlet ? :simplex :
             p.family === :positive_exponential ? :exp : :identity
         # `size` is the PACKED (unconstrained) length: a simplex packs
-        # K−1 stick-breaking logits (a 1-simplex packs zero — Stan's
+        # K−1 coordinates, Stan's (a 1-simplex packs zero — Stan's
         # deterministic `[1.0]`); threshold and positive vectors pack
         # their size. Constrained length recovers as
         # `_vector_constrained_size`.
@@ -711,13 +711,10 @@ function assign_layout(plan::StructuralPlan)
         packed_total)
 end
 
-"""Constrained length of a `:vector` entry: simplex packs K−1 logits
+"""Constrained length of a `:vector` entry: simplex packs K−1 coordinates
 for K probabilities; threshold vectors pack their size."""
 _vector_constrained_size(e::LayoutEntry) =
     e.transform === :simplex ? e.size + 1 : e.size
-
-# Scalar logit, the host simplex inverse's break-fraction map.
-_simplex_logit(z::Real) = log(z) - log1p(-z)
 
 """
     ordered_constrain(u) -> Vector
@@ -760,9 +757,12 @@ end
 @inline _ordered_constrain_kernel(u::AbstractVector{Float64}, lo::Int, hi::Int) =
     _ordered_constrain_native(view(u, lo:hi))
 
-# Build the native simplex and its log-Jacobian in one pass. Only the result
-# buffer is written; the packed coordinates remain read-only. The loop count
-# is the runtime block length, including when that length came from bound data.
+# Build the native simplex and its log-Jacobian in one pass over the result
+# buffer. Only the result buffer is written; the packed coordinates remain
+# read-only. The loop count is the runtime block length, including when that
+# length came from bound data. The transform is `simplex_constrain`'s, Stan's:
+# the buffer first holds the log weights before normalization, then the
+# simplex.
 @inline _simplex_constrain_logjac_native(u::AbstractVector{Float64},
                                          lo::Int, hi::Int) =
     _simplex_constrain_logjac_native!(Vector{Float64}(undef, hi - lo + 2),
@@ -774,16 +774,20 @@ end
         u::AbstractVector{Float64}, lo::Int, hi::Int)
     n = hi - lo + 1
     K = n + 1
-    lr = 0.0
-    jac = 0.0
+    total = 0.0
+    p[1] = 0.0
     @inbounds for j in 1:n
-        z = 1.0 / (1.0 + exp(-(u[lo + j - 1] + log(K - j))))
-        l = log1p(-z)
-        p[j] = exp(lr) * z
-        jac += (lr + log(z)) + l
-        lr += l
+        w = u[lo + j - 1] / sqrt(j * (j + 1.0))
+        total += w
+        p[j + 1] = -(total + j * w)
     end
-    p[K] = exp(lr)
+    r = logsumexp(p)
+    jac = 0.5 * log(K)
+    @inbounds for j in 1:K
+        l = p[j] - r
+        jac += l
+        p[j] = exp(l)
+    end
     return p, jac
 end
 
@@ -815,56 +819,57 @@ end
 """
     simplex_constrain(u) -> Vector
 
-Host-side stick-breaking simplex transform (thin-layer-owned
-parameterization — NOT Stan's isometric-log-ratio `simplex_constrain`;
-the middle layer owns layout+transforms, the LKJ-factor precedent):
-break fractions `z[j] = σ(u[j] + log(K-j))`, stick remainders
-`r[j] = Π_{i<j} (1 - z[i])` (in closed form, `exp` of the running sum of
-`log1p(-z)`), `s[j] = r[j]*z[j]`, `s[K] = r[K]`. Empty input constrains
-to `[1.0]` (the deterministic 1-simplex, as in Stan). The in-graph
-transform fuses these vector operations into one result buffer and a scalar
-log-Jacobian.
+Host-side simplex transform, Stan's (`simplex_constrain`, Stan 2.37 and
+later): the softmax of the isometric sum-to-zero map of the K−1 coordinates
+`u`, so a Stan point maps onto these coordinates by name. With
+`w[j] = u[j] / sqrt(j (j + 1))`, Stan's sum-to-zero vector is, up to a
+constant that the softmax removes, `z[1] = 0` and
+`z[j + 1] = -(w[1] + … + w[j] + j w[j])`; the simplex is
+`exp.(z .- logsumexp(z))`. The origin `u = 0` is the uniform simplex. Empty
+input constrains to `[1.0]` (the deterministic 1-simplex, as in Stan). The
+in-graph transform computes the same values in one result buffer, with a
+scalar log-Jacobian.
+Like every host transform, it follows the input's number type and returns
+`Float64` values for plain reals.
 """
-function simplex_constrain(u::AbstractVector{<:Real})
-    length(u) == 0 && return [one(_host_eltype(u))]
-    z, _, lr = _simplex_breaks(u)
-    return exp.(lr) .* vcat(z, ones(1))
+simplex_constrain(u::AbstractVector{<:Real}) = exp.(_simplex_log(u))
+
+# The log simplex `z .- logsumexp(z)` of `simplex_constrain`, which its value
+# and its log-Jacobian both read.
+function _simplex_log(u::AbstractVector{<:Real})
+    T = _host_eltype(u)
+    z = Vector{T}(undef, length(u) + 1)
+    z[1] = zero(T)
+    total = zero(T)
+    for (j, x) in enumerate(u)
+        w = convert(T, x) / sqrt(convert(T, j * (j + 1)))
+        total += w
+        z[j + 1] = -(total + j * w)
+    end
+    return z .- logsumexp(z)
 end
 
-# Break fractions `z` (K−1), `l = log1p(-z)` (K−1), and log stick remainders
-# `lr` (K, `lr[1] = 0`) of the stick-breaking simplex.
-function _simplex_breaks(u::AbstractVector{<:Real})
-    K = length(u) + 1
-    z = 1.0 ./ (1.0 .+ exp.(-(_host_real.(u) .+ log.(K .- (1:(K - 1))))))
-    l = log1p.(-z)
-    lr = cumsum(vcat(0.0, l))
-    return z, l, lr
-end
-
-"""Inverse of [`simplex_constrain`](@ref) (stick-breaking, not Stan's ILR
-`simplex_free`)."""
+"""Inverse of [`simplex_constrain`](@ref), Stan's `simplex_free`: the
+coordinates whose simplex is `s`. Each `w[k]` follows from the log ratio
+`log(s[1]) - log(s[k + 1])` and the earlier ones."""
 function simplex_unconstrain(s::AbstractVector{<:Real})
-    K = length(s)
     T = _host_eltype(s)
-    u = Vector{T}(undef, max(K - 1, 0))
-    K <= 1 && return u
-    remaining = one(T)
-    for (j, v) in enumerate(s)
-        j >= K && break
-        z = convert(T, v) / remaining
-        u[j] = _simplex_logit(z) - log(K - j)
-        remaining -= convert(T, v)
+    u = Vector{T}(undef, max(length(s) - 1, 0))
+    isempty(u) && return u
+    log_first = log(convert(T, s[1]))
+    total = zero(T)
+    for k in eachindex(u)
+        w = (log_first - log(convert(T, s[k + 1])) - total) / (k + 1)
+        total += w
+        u[k] = w * sqrt(convert(T, k * (k + 1)))
     end
     return u
 end
 
-"""Log-Jacobian of [`simplex_constrain`](@ref):
-`Σ [log(r) + log(z) + log1p(-z)]` over the K−1 breaks."""
-function simplex_logjac(u::AbstractVector{<:Real})
-    length(u) == 0 && return zero(_host_eltype(u))
-    z, l, lr = _simplex_breaks(u)
-    return sum(view(lr, 1:length(u)) .+ log.(z) .+ l)
-end
+"""Log-Jacobian of [`simplex_constrain`](@ref) over the K−1 coordinates,
+Stan's: `Σ log(s) + log(K) / 2` for the simplex `s`."""
+simplex_logjac(u::AbstractVector{<:Real}) =
+    sum(_simplex_log(u)) + log(convert(_host_eltype(u), length(u) + 1)) / 2
 
 """
     _lkj_dim(packed) -> Int
@@ -1714,8 +1719,8 @@ function logjac(layout::LayoutTable, u::AbstractVector{<:Real}, discrete::NamedT
             continue
         end
         if e.kind === :vector
-            # Vector Jacobians couple coordinates (ordered sums, simplex
-            # stick-breaking) — entry-level, never per-coordinate.
+            # Vector Jacobians couple coordinates (ordered sums, the simplex
+            # softmax) — entry-level, never per-coordinate.
             total += _vector_logjac(e, seg)
             continue
         end
@@ -2686,7 +2691,7 @@ function _vector_transform_statements(e::LayoutEntry)
             :($tail::AbstractVector{Float64} = view(unconstrained, $tail_range)),
         ]
     end
-    # :simplex — stick-breaking (thin-layer-owned, not Stan's ILR).
+    # :simplex — Stan's transform (`simplex_constrain`).
     K = e.size + 1
     K == 1 && e.positions === nothing &&
         return Expr[:($(e.name)::AbstractVector{Float64} = ones(1))]
@@ -2831,8 +2836,8 @@ function jacobian_term(e::LayoutEntry)
             terms = Any[coordinate_read(e.offset + i - 1) for i in 1:e.size]
             return foldl((a, b) -> :($a + $b), terms)
         end
-        # :simplex — Σ [log(r) + log(z) + log1p(-z)] over the K−1 breaks,
-        # computed alongside the constrained vector.
+        # :simplex — Σ log(s) + log(K) / 2 for the simplex s, computed
+        # alongside the constrained vector.
         e.size < 1 && return nothing
         return _vector_simplex_logjac(e)
     end

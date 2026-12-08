@@ -156,9 +156,9 @@ end
     @test all(j -> sum(r.nt.P[:, j]) ≈ 1, 1:3)
 end
 
-@testset "simplex slice values and log-Jacobians agree with individual sticks" begin
-    # No groups, no breaks, an ordinary batch, and sticks whose final mass
-    # underflows. The last case still has a finite log-Jacobian.
+@testset "simplex slice values and log-Jacobians agree with individual simplexes" begin
+    # No groups, no coordinates, an ordinary batch, and long simplexes, whose
+    # log-Jacobian stays finite.
     for (n, groups) in ((3, 0), (0, 3), (4, 3), (220, 2))
         u = reshape([0.2 * sin(i) for i in 1:(n * groups)], n, groups)
         expected = zeros(n + 1, groups)

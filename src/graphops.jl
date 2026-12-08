@@ -372,9 +372,10 @@ end
 
 _graph_bound_preparation(g::Graph, @nospecialize(have), @nospecialize(want),
                          @nospecialize(passes), @nospecialize(bound), on_error = nothing;
-                         _data_cache = nothing, exemplars = nothing) =
+                         _data_cache = nothing, exemplars = nothing,
+                         _nonallocating = nothing) =
     _prepare_bound!(_graph_preparations(g), g, have, want, passes, bound, nothing;
-        on_error, _data_cache, exemplars)
+        on_error, _data_cache, exemplars, nonallocating = _nonallocating)
 
 # The exemplars' part of a bound key: their call signature, or `nothing`.
 # Exemplars type the residual's remaining HAVE ports, so a binding prepared on
@@ -419,7 +420,7 @@ const _BoundKey{G,P,O,E} = Tuple{Symbol,G,Int,Vector{ValueId},Vector{ValueId},
 function _prepare_bound!(cache::PreparationCache, g::Graph, @nospecialize(have),
                          @nospecialize(want), @nospecialize(passes), @nospecialize(bound),
                          graph_key; on_error = nothing, _data_cache = nothing,
-                         exemplars = nothing)
+                         exemplars = nothing, nonallocating = nothing)
     ports, data = _partial_bound_pairs(bound)
     isempty(ports) && return prepare!(cache, g; have = have, want = want,
                                      passes = passes, on_error = on_error)
@@ -445,7 +446,7 @@ function _prepare_bound!(cache::PreparationCache, g::Graph, @nospecialize(have),
     _with_partial_exemplars(exemplars) do
         _with_row_groups() do
             _prepare_bound_entry!(cache, g, have, want, passes, ports, data, key, on_error,
-                                  _data_cache, exemplars)
+                                  _data_cache, exemplars, nonallocating)
         end
     end
 end
@@ -454,7 +455,7 @@ function _prepare_bound_entry!(cache::PreparationCache, g::Graph, @nospecialize(
                                @nospecialize(want), @nospecialize(passes),
                                @nospecialize(ports), @nospecialize(data::Tuple),
                                @nospecialize(key), on_error, @nospecialize(_data_cache),
-                               @nospecialize(exemplars))
+                               @nospecialize(exemplars), @nospecialize(nonallocating))
     # Locked blocks, not `lock(...) do` closures: a closure's type holds the
     # types it captures (here the signatures in `key`, and below the hoisted
     # values), so it compiled once per program and width.
@@ -493,19 +494,29 @@ function _prepare_bound_entry!(cache::PreparationCache, g::Graph, @nospecialize(
     _, specialized, signature = _bound_residual(entry, cache, hoisted, classes)
     # Multi-arm partitions and whole-plate folds still prepare their own
     # residual. A single selected arm contributes its rewrite to the signature.
-    signature === nothing && return prepare(specialized; passes = passes, exemplars)
+    signature === nothing &&
+        return prepare(specialized; passes = passes, exemplars, _nonallocating = nonallocating)
     # Bindings with the same plate classes, finite loop schedules and plate
     # rewrites share a compiled residual. Extents, index patterns and cached
     # cell values stay runtime constants.
     run_classes = _bound_index_run_classes(entry.index_run_slots, entry.boundary.constants,
                                           specialized, hoisted)
     template_key = _ShapeKey((classes, run_classes, signature))
+    # A caller selecting the non-allocating program (`_NonallocatingSelection`)
+    # takes it where an earlier caller with its selector chose it for this key
+    # (`_NonallocatingChoice`), and the ordinary template wherever one is built.
+    choice = nonallocating === nothing ? nothing : (nonallocating.select, template_key)
     fresh = nothing
     template = @lock cache.lock begin
         current = get(entry.templates, template_key, _UnbuiltTemplate())
-        if current isa _UnbuiltTemplate
-            current, fresh = _bound_build(entry, specialized, hoisted, passes, exemplars)
-            entry.templates[template_key] = current
+        if current isa _UnbuiltTemplate && choice !== nothing && choice in entry.selected
+            current = _NonallocatingChoice(entry.vectorizations[template_key])
+        elseif current isa _UnbuiltTemplate
+            vectorizations = get!(_BoundVectorizations, entry.vectorizations, template_key)
+            current, fresh = _bound_build(entry, specialized, hoisted, passes, exemplars,
+                                          vectorizations, nonallocating)
+            current isa _NonallocatingChoice ? push!(entry.selected, choice) :
+                (entry.templates[template_key] = current)
         end
         current
     end
@@ -527,7 +538,7 @@ for graph_key in (Nothing, UInt64)
 end
 for on_error in (Nothing, Symbol)
     precompile(_prepare_bound_entry!, (PreparationCache, Graph, Any, Any, Any, Any, Tuple,
-                                       Any, on_error, Any, Any)) ||
+                                       Any, on_error, Any, Any, Any)) ||
         error("no _prepare_bound_entry! method for a $on_error error policy")
 end
 # A cache hit compares its key with the stored one. Signatures are vectors, so
@@ -559,7 +570,7 @@ for graph_key in (Nothing, UInt64)
 end
 precompile(_check_authored_bound, (Graph, Vector{Value}, Tuple, _AuthoredDeclarationIndex)) ||
     error("no _check_authored_bound method for an indexed binding")
-for template in (_BoundTemplate, PreparedKernel, Nothing)
+for template in (_BoundTemplate, PreparedKernel, Nothing, _NonallocatingChoice)
     precompile(_bound_rebind, (_BoundEntry, template, Any, Any, Any, Any)) ||
         error("no _bound_rebind method for a $template template")
 end
@@ -572,7 +583,7 @@ for (f, types) in ((_bound_entry, (Plan, Any)), (_bound_entry, (Plan, Any, Set{A
                    (_partial_speculative_failures, (Plan, _PartialBoundary, Tuple, Dict{Int,Any})),
                    (_bound_residual, (_BoundEntry, PreparationCache, Any, Tuple)),
                    (_bound_fused_residual, (_BoundEntry, PreparationCache, Tuple)),
-                   (_bound_build, (_BoundEntry, Any, Any, Any, Any)),
+                   (_bound_build, (_BoundEntry, Any, Any, Any, Any, _BoundVectorizations, Any)),
                    (_partial_residual, (Plan, _PartialBoundary, Any)),
                    (_partial_plate_classes, (_PartialBoundary, Any)),
                    (_partial_narrow_plate_inputs, (Plan, _PartialBoundary, Tuple)),

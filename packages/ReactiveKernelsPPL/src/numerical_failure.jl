@@ -79,11 +79,13 @@ finds nothing that could. `_numerical_failure_witness` names the first thing
 it found.
 """
 # The check only spares a handler: if reading a program fails, the query keeps
-# it, as before the check existed, and the failure is reported once.
-function _numerical_failure_possible(kernels...)
+# it, as before the check existed, and the failure is reported once. An
+# interrupt is the caller's, not a failure to read.
+function _numerical_failure_possible(@nospecialize(kernels...))
     witness = try
         _numerical_failure_witness(kernels...)
     catch err
+        err isa InterruptException && rethrow()
         @warn "ReactiveKernelsPPL could not read a prepared program to rule out a \
                `ReactiveKernels.NumericalFailure`; its query keeps the exception handler" exception = (err, catch_backtrace()) maxlog = 1
         return true
@@ -93,11 +95,17 @@ end
 
 # In the latest world: a build defines the closures and globals its program
 # reads just before it is prepared, often within the caller's own function.
-_numerical_failure_witness(kernels...) = Base.invokelatest(_latest_failure_witness, kernels...)
+_numerical_failure_witness(@nospecialize(kernels...)) =
+    Base.invokelatest(_latest_failure_witness, kernels...)
 
-function _latest_failure_witness(kernels...)
+# A program's values have types as large as the program, so the scan
+# specializes on none of them: it reads fields through builtins
+# (`_failure_free_fields`) and takes every value, kernels included, as
+# `@nospecialize`. Otherwise it compiles a method instance for nearly every
+# value it reads, which took minutes for a large program (todo `0yrjjhn`).
+function _latest_failure_witness(@nospecialize(kernels...))
     scan = _FailureScan(_numerical_failure_free_roots(), Base.IdSet{Any}(), Ref{Any}(nothing))
-    all(k -> _failure_free(scan, k), kernels) && return nothing
+    _failure_free_fields(scan, kernels) && return nothing
     return something(scan.witness[])
 end
 
@@ -147,7 +155,8 @@ function _failure_free_compiled_body(scan::_FailureScan, T::DataType)
     T in scan.seen && return true
     push!(scan.seen, T)
     argnames, cache_tag, context_tag, id, B = T.parameters
-    all(p -> _failure_free_parameter(scan, p), (argnames, id, B)) || return false
+    _failure_free_parameter(scan, argnames) && _failure_free_parameter(scan, id) &&
+        _failure_free_parameter(scan, B) || return false
     cache_tag isa DataType && context_tag isa DataType && argnames isa Tuple ||
         return _rejects(scan, T)
     body = ReactiveKernels.RuntimeGeneratedFunctions._lookup_body(cache_tag, id)
@@ -158,7 +167,7 @@ end
 
 # Values whose own type says everything about them.
 _failure_free(scan::_FailureScan, ::Union{Nothing,Missing,Char,String,LineNumberNode}) = true
-_failure_free(scan::_FailureScan, x::Number) =
+_failure_free(scan::_FailureScan, @nospecialize(x::Number)) =
     isbits(x) ? _failure_free_type(scan, typeof(x)) : _rejects(scan, x)
 _failure_free(scan::_FailureScan, x::Symbol) = !(x in _ODE_NAMES) || _rejects(scan, x)
 _failure_free(scan::_FailureScan, x::Module) = _failure_free_module(scan, x) || _rejects(scan, x)
@@ -181,14 +190,14 @@ end
 # A prepared kernel runs its compiled body over its constants and operation
 # table (and a non-allocating one over its buffers); its plan and lowering are
 # provenance.
-_failure_free(scan::_FailureScan, k::ReactiveKernels.PreparedKernel) =
+_failure_free(scan::_FailureScan, @nospecialize(k::ReactiveKernels.PreparedKernel)) =
     _failure_free_value(scan, k, (k.f, k.constants, k.callables))
-_failure_free(scan::_FailureScan, k::ReactiveKernels.NonAllocatingKernel) =
+_failure_free(scan::_FailureScan, @nospecialize(k::ReactiveKernels.NonAllocatingKernel)) =
     _failure_free_value(scan, k, (k.f, k.constants, k.callables, k.caches, k.cache_apply))
 
 # A compiled body keeps its expression in RuntimeGeneratedFunctions' cache, not
 # in a field: its type check reads it (`_failure_free_compiled_body`).
-_failure_free(scan::_FailureScan, f::_CompiledBody) =
+_failure_free(scan::_FailureScan, @nospecialize(f::_CompiledBody)) =
     _failure_free_type(scan, typeof(f))
 
 function _failure_free_body(scan::_FailureScan, context::Module, @nospecialize(x))
@@ -242,17 +251,25 @@ function _body_module(context::Module, @nospecialize(x))
     return value isa Module ? value : nothing
 end
 
-_failure_free(scan::_FailureScan, @nospecialize(x)) =
-    _failure_free_value(scan, x, ntuple(i -> isdefined(x, i) ? getfield(x, i) : nothing,
-                                        nfields(x)))
+_failure_free(scan::_FailureScan, @nospecialize(x)) = _failure_free_value(scan, x, x)
 
-function _failure_free_value(scan::_FailureScan, @nospecialize(x), @nospecialize(parts::Tuple))
+# `parts`: `x` itself (every field), or a tuple of the fields that run.
+function _failure_free_value(scan::_FailureScan, @nospecialize(x), @nospecialize(parts))
     _failure_free_type(scan, typeof(x)) || return false
     isbits(x) && !_reaches_body(typeof(x)) && return true
     x in scan.seen && return true
     push!(scan.seen, x)
     _stores_elements(x) && return _failure_free_elements(scan, x)
-    return all(p -> _failure_free(scan, p), parts)
+    return _failure_free_fields(scan, parts)
+end
+
+# Every defined field of `x`, through builtins: `all` over a tuple specializes
+# on the tuple's type.
+function _failure_free_fields(scan::_FailureScan, @nospecialize(x))
+    for i in 1:nfields(x)
+        isdefined(x, i) && !_failure_free(scan, getfield(x, i)) && return false
+    end
+    return true
 end
 
 # A bits value's type says everything about it, except a compiled body it
@@ -265,9 +282,21 @@ _reaches_body(@nospecialize(T)) =
 # An array's (or memory's) elements are not fields.
 @static if isdefined(Core, :GenericMemory)
     _stores_elements(@nospecialize(x)) = x isa Union{Array,Core.GenericMemory}
+    _element_store(@nospecialize(T)) = T <: Union{Array,Core.GenericMemory}
 else
     _stores_elements(@nospecialize(x)) = x isa Array
+    _element_store(@nospecialize(T)) = T <: Array
 end
+# Elements whose type says everything about them, so that none is read: bits
+# values that hold no compiled body, and arrays of such elements, such as a
+# non-allocating kernel's per-cell buffers (one `Vector{Float64}` per cell). A
+# concrete element type is every element's own type, which the array's type
+# check has already read. Reading 2048 such cells one by one made the check of
+# a non-allocating program about 3 ms dearer than that of its ordinary program,
+# which holds none.
+_plain_elements(@nospecialize(T)) =
+    isbitstype(T) ? !_reaches_body(T) :
+    isconcretetype(T) && _element_store(T) && _plain_elements(eltype(T))
 _failure_free_elements(scan::_FailureScan, @nospecialize(x)) =
-    isbitstype(eltype(x)) && !_reaches_body(eltype(x)) ||
+    _plain_elements(eltype(x)) ||
     all(i -> !isassigned(x, i) || _failure_free(scan, x[i]), eachindex(x))

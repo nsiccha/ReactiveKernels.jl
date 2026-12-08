@@ -1433,7 +1433,7 @@ end
 # `a, b = f(x)`: one value, a tuple of exactly as many fields as names, read
 # field by field, which is what destructuring a tuple reads. The value
 # decomposes as any other, so a helper whose tuple result has a registered
-# destination keeps its buffers (RKPPL's simplex-slice breaks). A name `_`
+# destination keeps its buffers. A name `_`
 # reads nothing. Any other value, such as one of an abstract type, is outside
 # the grammar.
 function _bind_traced_fields!(ctx::_FusedDecomposition, names, value)

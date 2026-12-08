@@ -1493,7 +1493,7 @@ import .._mvt_cholesky_slices_pointwise, .._mvt_slices_pointwise
 import .._dirichlet_slices_pointwise, .._ordered_normal_slices_pointwise
 import .._icar_slices_pointwise
 import .._simplex_slices_constrain, .._simplex_slices_logjac
-import .._simplex_slices_breaks, .._simplex_value_from_breaks, .._simplex_logjac_from_breaks
+import .._simplex_slices_log, .._simplex_value_from_log, .._simplex_logjac_from_log
 import .._ordered_slices_constrain, .._ordered_slices_logjac
 end
 

@@ -800,8 +800,8 @@ end
 end
 
 # One Enzyme-vs-findiff gradient check at a constrained probe (no oracle
-# needed — this leg also covers simplex weights, whose stick-breaking
-# Jacobian has no hand oracle here).
+# needed — this leg also covers simplex weights, whose Jacobian has no hand
+# oracle here).
 function _mix_enzyme_check(prog::Expr, cols::Dict{Symbol,AbstractVector},
         q::NamedTuple)
     bound, built, kern, lay = _mix_query(prog, cols)

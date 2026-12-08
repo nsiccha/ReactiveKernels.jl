@@ -370,6 +370,25 @@ end
           PPL._FallibleSampler
 end
 
+# A program's values have types as large as the program (a scan filter's
+# sampler kernel prints as megabytes). The check reads them without compiling
+# anything per type: `all` over each value's fields had specialized on its
+# tuple of field types, and preparing a sampler for a large program spent
+# minutes compiling (todo `0yrjjhn`).
+@testset "the program check compiles nothing per value type" begin
+    nest(tag, depth) = foldl((acc, i) -> (acc, Val((tag, i)), :leaf), 1:depth; init = ())
+    scan_functions = (all, any, ntuple, PPL._failure_free, PPL._failure_free_value,
+                      PPL._failure_free_fields, PPL._latest_failure_witness)
+    instances() = sum(f -> sum(m -> count(_ -> true, Base.specializations(m)), methods(f);
+                               init = 0), scan_functions)
+    @test PPL._numerical_failure_witness(nest(:first, 3)) === nothing
+    before = instances()
+    # Forty levels of values whose types the check has not read yet: the code
+    # that read the first ones reads these.
+    @test PPL._numerical_failure_witness(nest(:second, 40)) === nothing
+    @test instances() == before
+end
+
 # The check's premise: in ReactiveKernels, ReactiveKernelsPPL and
 # ReactiveKernelsDistributionKernels only the ODE entries in
 # `_ODE_FUNCTIONS` throw a `NumericalFailure`, and `ODESolveFailure` is the only

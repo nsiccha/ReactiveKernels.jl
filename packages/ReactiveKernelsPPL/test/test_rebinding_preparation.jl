@@ -140,6 +140,40 @@ _rp_bounded_plan(lo, hi, g) =
     @test g1 == g2
 end
 
+# Under `nonallocating = :auto` the sampler decides on the ordinary program's
+# lowering and prepares only the non-allocating program: no binding compiles
+# the ordinary residual, which nothing would run. An ordinary query of the
+# same build compiles it later, and its bindings share the non-allocating
+# program the samplers prepared.
+@testset "the default sampler compiles no ordinary residual" begin
+    PPL = ReactiveKernelsPPL
+    u = zeros(3)
+    sizes = (40, 100)
+    built = _rp_fresh_build(_rp_plan(first(sizes)))
+    entries() = collect(values(ReactiveKernels._graph_preparations(
+        PPL._sampler_build(built, _rp_plan(first(sizes))).spec.graph).bound))
+    ordinary() = count(t -> t isa ReactiveKernels._BoundTemplate,
+                       (t for e in entries() for t in values(e.templates)))
+    samplers = [prepare_sampler(built, _rp_plan(n), u; backend = _RP_BACKEND) for n in sizes]
+    @test all(s -> s.kernel isa ReactiveKernels.NonAllocatingKernel, samplers)
+    @test getfield(samplers[2].kernel, :f) === getfield(samplers[1].kernel, :f)
+    @test sum(e -> length(e.selected), entries()) == 1
+    @test ordinary() == 0
+    points = ([0.3, -0.2, 1.1], [-1.0, 0.4, 0.0])
+    for (s, n) in zip(samplers, sizes)
+        explicit = prepare_sampler(built, _rp_plan(n), u; backend = _RP_BACKEND,
+                                   nonallocating = true)
+        @test getfield(explicit.kernel, :f) === getfield(s.kernel, :f)
+        for x in points
+            v1, g1 = LogDensityProblems.logdensity_and_gradient(s, x)
+            v2, g2 = LogDensityProblems.logdensity_and_gradient(explicit, x)
+            @test v1 === v2
+            @test g1 == g2
+        end
+    end
+    @test ordinary() == 1
+end
+
 @testset "a retained regression build refreshes bound response scales" begin
     model = @rkppl begin
         a ~ Normal(0, 1)

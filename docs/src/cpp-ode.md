@@ -65,7 +65,7 @@ same loop written over the same stepper, with a status in place of each throw.
   can return the matrix through an [aggregate record](cpp-aggregate.md).
   The exception runtime still requires a scalar or vector WANT. Slices such
   as `values[:, j]` copy their elements, as for any matrix
-  ([C++ translations](cpp-translations.md#Slices-and-comprehensions)).
+  ([C++ arrays](cpp-arrays.md#Slices-and-comprehensions)).
 
 ## Failures
 

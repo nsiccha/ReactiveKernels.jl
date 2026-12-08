@@ -841,3 +841,106 @@ end
         end
     end
 end
+
+# Scalar priors of one family, `a ~ Normal(0, 1)` beside `b ~ Normal(0, 1)` or
+# `b ~ Normal(0, 2)`, share one prior whose settings are typed vector literals,
+# `Float64[0.0, 0.0]`; `cpp_source` translates them from ReactiveKernels
+# 0.1.573 and refused them before.
+const CPP_SAME_FAMILY_X = [0.5, -1.0, 1.5, 0.0, -0.5]
+const CPP_SAME_FAMILY_Y = [0.9, -1.2, 2.1, 0.3, -0.4]
+const CPP_SAME_FAMILY = (
+    (@rkppl begin
+        a ~ Normal(0, 1)
+        b ~ Normal(0, 1)
+        y .~ Normal.(a .+ b .* x, 1.0)
+    end) => 1.0,
+    (@rkppl begin
+        a ~ Normal(0, 1)
+        b ~ Normal(0, 2)
+        y .~ Normal.(a .+ b .* x, 1.0)
+    end) => 2.0)
+cpp_same_family(model) = model() | (; x = CPP_SAME_FAMILY_X, y = CPP_SAME_FAMILY_Y)
+function cpp_same_family_density(u, sd)
+    normal(x, m, s) = -log(sqrt(2pi)) - log(s) - ((x - m) / s)^2 / 2
+    a, b = u
+    normal(a, 0, 1) + normal(b, 0, sd) + sum(normal.(CPP_SAME_FAMILY_Y, a .+ b .* CPP_SAME_FAMILY_X, 1))
+end
+
+@testset "cpp_source of a built @rkppl program: scalar priors of one family" begin
+    points = ([0.0, 0.0], [0.3, -0.7], [-2.0, 1.5])
+    x, y = CPP_SAME_FAMILY_X, CPP_SAME_FAMILY_Y
+    sources = [cpp_source(build_kernel(cpp_same_family(m)), cpp_same_family(m); name = :same_lp)
+        for (m, _) in CPP_SAME_FAMILY]
+    gradient_sources = [cpp_source(build_kernel(cpp_same_family(m)), cpp_same_family(m); name = :same_lp,
+        gradient = :unconstrained) for (m, _) in CPP_SAME_FAMILY]
+    for source in [sources; gradient_sources]
+        @test occursin("int same_lp(const double* rk_unconstrained_data, int64_t rk_unconstrained_size, " *
+            "const double* rk_x_data, int64_t rk_x_size, const double* rk_y_data, int64_t rk_y_size, " *
+            "double* rk_result_data);", cpp_header(source))
+    end
+    compiler = Sys.which("c++")
+    if compiler === nothing
+        @test_skip "a C++17 compiler is needed to call the emitted entries"
+    else
+        for ((model, sd), source) in zip(CPP_SAME_FAMILY, sources)
+            b = cpp_same_family(model)
+            native = prepare_query(build_kernel(b), b, :sampler)
+            mktempdir() do dir
+                file, library = joinpath(dir, "same.cpp"), joinpath(dir, "same." * Libdl.dlext)
+                write(file, source)
+                run(`$compiler -std=c++17 -O1 -fPIC -shared -fno-exceptions $file -o $library`)
+                handle = Libdl.dlopen(library)
+                try
+                    same_lp, value = Libdl.dlsym(handle, :same_lp), Ref(NaN)
+                    for u in points
+                        @test ccall(same_lp, Cint, (Ptr{Cdouble}, Int64, Ptr{Cdouble}, Int64,
+                            Ptr{Cdouble}, Int64, Ref{Cdouble}), u, length(u), x, length(x), y,
+                            length(y), value) == 0
+                        @test value[] ≈ native(u) rtol = 1e-13
+                        @test value[] ≈ cpp_same_family_density(u, sd) rtol = 1e-13
+                    end
+                finally
+                    Libdl.dlclose(handle)
+                end
+            end
+        end
+    end
+
+    plugin = get(ENV, "RK_CPP_ENZYME_PLUGIN", "")
+    clang = Sys.which(get(ENV, "RK_CPP_ENZYME_CLANG", "clang++-21"))
+    opt = Sys.which(get(ENV, "RK_CPP_ENZYME_OPT", "opt-21"))
+    if isempty(plugin) || clang === nothing || opt === nothing
+        @test_skip "static Enzyme needs RK_CPP_ENZYME_PLUGIN and LLVM 21 tools"
+    else
+        for ((model, _), source) in zip(CPP_SAME_FAMILY, gradient_sources)
+            b = cpp_same_family(model)
+            bb = build_kernel(b)
+            mktempdir() do dir
+                file, library = joinpath(dir, "same.cpp"), joinpath(dir, "same." * Libdl.dlext)
+                primal, reverse, optimized = (joinpath(dir, f) for f in ("p.ll", "e.ll", "o.bc"))
+                write(file, source)
+                run(`$clang -std=c++17 -O2 -fPIC -fno-exceptions -S -emit-llvm $file -o $primal`)
+                log = joinpath(dir, "enzyme.log")
+                success(pipeline(`$opt -load-pass-plugin=$plugin -passes=preserve-nvvm,enzyme -S $primal -o $reverse`;
+                    stderr = log)) || error("static Enzyme failed:\n" * read(log, String))
+                run(`$opt -passes=default\<O2\> $reverse -o $optimized`)
+                run(`$clang -shared -fPIC $optimized -o $library`)
+                handle = Libdl.dlopen(library)
+                try
+                    lp_gradient = Libdl.dlsym(handle, :same_lp_gradient)
+                    for u in points
+                        value, du = Ref(NaN), fill(NaN, 2)
+                        @test ccall(lp_gradient, Cint, (Ptr{Cdouble}, Int64, Ptr{Cdouble}, Int64,
+                            Ptr{Cdouble}, Int64, Ref{Cdouble}, Ptr{Cdouble}), u, length(u), x,
+                            length(x), y, length(y), value, du) == 0
+                        native_value, native_du = cpp_native_gradient(bb, b, u)
+                        @test value[] ≈ native_value rtol = 1e-13
+                        @test du ≈ native_du rtol = 1e-12
+                    end
+                finally
+                    Libdl.dlclose(handle)
+                end
+            end
+        end
+    end
+end

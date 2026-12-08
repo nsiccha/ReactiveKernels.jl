@@ -883,6 +883,15 @@ function _reassigned_complement(order::Symbol)
         :(v = $plus(u, 1.0)), first, second, :(q = $minus(1, p)), :(return q)))
 end
 
+# `prepare_nonallocating` needs the optional MutatingFunctions extension,
+# which RK's runner never loads: test_nonallocating_core.jl, in the same
+# process, requires it absent. run_nonallocating_integration.jl runs this file
+# again with the extension loaded (test_stable_rewrites_nonallocating.jl,
+# which checks that it is), so the non-allocating program is tested there.
+const _STABLE_REWRITE_PREPARERS =
+    Base.get_extension(RK, :ReactiveKernelsMutatingFunctionsExt) === nothing ?
+    (prepare,) : (prepare, prepare_nonallocating)
+
 @testset "a complement reads its location: plate outputs and inline predictors" begin
     # Read through a definition only while its operand still holds the value
     # the definition read.
@@ -896,7 +905,7 @@ end
     for (kernel, eta_of) in ((stable_complement_plate_output, (u, x) -> u .+ x),
                              (stable_complement_inline, (u, x) -> u .+ 2.0 .* x))
         x = [0.0, 0.5, -0.25]
-        for prepared in (prepare(kernel), prepare_nonallocating(kernel))
+        for prepared in map(p -> p(kernel), _STABLE_REWRITE_PREPARERS)
             @test occursin("_rk_one_minus_of", _code(prepared))
             for u in (-700.0, 0.0, 40.0, 700.0)
                 eta = eta_of(u, x)

@@ -1,4 +1,5 @@
 using ReactiveKernels, Test
+using ReactiveKernelsDistributionKernels.DistributionKernelSources: lognormal
 
 @kernel _decl_unused(x::Float64, ignored::Float64) = begin
     y = x + 1
@@ -160,4 +161,20 @@ end
 @testset "typed locals preserve caller-owned conversion semantics" begin
     @test prepare(lowered)(Payload(4)) == native(Payload(4))
 end
+end
+
+# A caller port declared wider than an object endpoint's typed argument
+# (`s::Union{Float64,Missing}` read as `lognormal`'s `scale::Float64`) keeps
+# its declaration. The spliced call checks the value when it runs, as Julia's
+# call would; it used to be refused as a redeclaration of `s`.
+@kernel _decl_wide_endpoint(x::Float64, s::Union{Float64,Missing}) = begin
+    lp = lognormal(0.0, s).logpdf(x)
+    return lp
+end
+
+@testset "a declared port passed to a typed endpoint argument keeps its declaration" begin
+    @test ReactiveKernels.valtype(_decl_wide_endpoint[:s]) == Union{Float64,Missing}
+    kernel = prepare(_decl_wide_endpoint)
+    @test kernel(1.3, 0.5) ≈ -log(1.3) - log(0.5) - log(2π) / 2 - log(1.3)^2 / (2 * 0.5^2)
+    @test_throws MethodError kernel(1.3, missing)
 end

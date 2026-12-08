@@ -62,4 +62,24 @@ const Y = [0.3, -0.1, 0.5, 0.2]
     @test first(sampler_value_gradient_and_retained!(q, zeros(1), good)) == q(good)
 end
 
+# The check reads what a program holds (`numerical_failure.jl`). Elements
+# whose type says everything, such as a non-allocating kernel's per-cell
+# buffers, are judged by that type alone; an element type that can hold
+# anything is still read element by element.
+@testset "plain-data buffers are judged by their element type" begin
+    PPL = ReactiveKernelsPPL
+    scan() = PPL._FailureScan(PPL._numerical_failure_free_roots(), Base.IdSet{Any}(),
+                              Ref{Any}(nothing))
+    cells = [zeros(3) for _ in 1:2048]
+    s = scan()
+    @test PPL._failure_free(s, cells)
+    # The outer vector alone: no cell was read.
+    @test length(s.seen) == 1
+    @test !PPL._numerical_failure_possible(Any[cells, [Int[] for _ in 1:3], fill(1.0, 2, 2)])
+    for f in PPL._ODE_FUNCTIONS
+        @test PPL._numerical_failure_possible([Any[f]])
+        @test PPL._numerical_failure_possible(Any[cells, Any[f]])
+    end
+end
+
 end

@@ -72,14 +72,15 @@ positions, `b[rows]` or `z[1:n]`, read those positions when the entry runs; a
 position outside the array returns status 3, the bounds error (from
 ReactiveKernelsPPL 0.1.357 and ReactiveKernels 0.1.555).
 
-The transforms are Stan's for the scalar bounds: a lower bound `lo` gives
-`lo + exp(u)`, an upper bound `hi - exp(u)`, an interval
-`lo + (hi - lo) * logistic(u)`, and a positive law `exp(u)`, each with its log
-Jacobian in `:sampler` and `:log_jacobian`. A point a Stan program samples
-therefore maps onto `unconstrained` by its coordinate names. A simplex,
-`w ~ Dirichlet(alpha)`, is the exception (ReactiveKernelsPPL 0.1.357 and
-later): its transform is RKPPL's stick-breaking `simplex_constrain`, not
-Stan's, and its density calls `loggamma`, whose rules need the Boost headers
+The transforms are Stan's: a lower bound `lo` gives `lo + exp(u)`, an upper
+bound `hi - exp(u)`, an interval `lo + (hi - lo) * logistic(u)`, a positive
+law `exp(u)`, and a simplex, `w ~ Dirichlet(alpha)` (ReactiveKernelsPPL
+0.1.357 and later), the softmax of the isometric sum-to-zero map of its
+`length(alpha) - 1` coordinates, as Stan 2.37 and later samples it
+(`simplex_constrain`, ReactiveKernelsPPL 0.1.377 and later). Each comes with
+its log Jacobian in `:sampler` and `:log_jacobian`. A point a Stan program
+samples therefore maps onto `unconstrained` by its coordinate names. A
+simplex's density calls `loggamma`, whose rules need the Boost headers
 ([C++ source](cpp.md)).
 
 An ordered vector, `c ~ Ordered(Normal(0, 2), n)` (ReactiveKernelsPPL 0.1.371
@@ -89,6 +90,13 @@ length `n` is data the entry reads when it runs, so one source serves every
 `n`, 0 and 1 included: cutpoints of an ordinal response,
 `Ordered(Normal(0, 1), length(levels(y)) - 1)`, have one source for any number
 of levels.
+
+Scalar priors of one family, such as `a ~ Normal(0, 1)` and `b ~ Normal(0, 2)`,
+share one prior: a plate over the parameters packed in a tuple, `(a, b)`, with
+settings in typed vector literals, `Float64[0.0, 0.0]` and `Float64[1.0, 2.0]`.
+Such a program translates from ReactiveKernels 0.1.573 ([C++ arrays](cpp-arrays.md));
+before that, `cpp_source` refused it with a `CppEmissionError` naming the
+settings.
 
 ## The data entry
 

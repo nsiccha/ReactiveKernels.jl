@@ -16,7 +16,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.1.570
+## 0.1.575
 
 - A plate's checked loop calls a lazy branch whose arm holds a rebuilt branch
   on concrete types. With bound observations, preparation rebuilds a branch
@@ -244,6 +244,88 @@ are recorded in the git history only.
   its elementwise negation). The negation of a view, of a structured array
   and of an array whose negation has another element type (`Bool`) is
   Julia's call, as before.
+
+## 0.1.574
+
+`jax_source` translates `logsumexp(x; dims = d)` over a known axis of an
+unpadded array, keeping that axis of length one as LogExpFunctions does: a
+traced value through the module's `_rk_logsumexp(x, axis)`, which shifts each
+lane by its own maximum and keeps the derivative 0 where every entry of a lane
+is `-Inf`, as the whole-array form does; a host or static value through
+SciPy's. Before, the call was refused at emission ("keyword arguments to
+`logsumexp` have no JAX translation"). ReactiveKernelsPPL 0.1.377's simplex
+slices use it.
+
+## 0.1.573
+
+`cpp_source` translates Julia's typed vector literal `T[x, y, …]`, which it
+refused before with a `CppEmissionError` saying that "a compile-time value
+`Float64` reached a numerical operand". Each element is converted to `T` as
+Julia's `getindex(T, x, y, …)` converts it, by the same checked conversion as
+`T(x)`: an integer or `Bool` element of `Float64[…]` becomes a `Float64`, and
+an element `T` cannot hold exactly, such as `2.5` in `Int64[…]`, is an
+`InexactError`. `T[]` is an empty `Vector{T}`; the untyped `[]` and the typed
+concatenations `T[a; b]` and `T[a b]` still raise `CppEmissionError`. The
+untyped `[x, n]` now converts each element to the promoted type explicitly
+too: an `Int64` beside a `Float64` was an implicit narrowing in a C++ braced
+list, which clang refuses and GCC only warns about.
+
+A plate over a tuple runs over the tuple's elements in C++, as Julia's
+broadcast does. It passed the whole tuple to each cell before, which refused
+with "authored argument `x` requires Float64, but its C++ operand represents
+Tuple{Float64, Float64}". A tuple of numbers of one type now runs as a
+vector of its elements; one of numbers of different types still raises
+`CppEmissionError`.
+
+With both, an `@rkppl` program with scalar priors of one family, such as
+`a ~ Normal(0, 1); b ~ Normal(0, 2)`, emits C++. ReactiveKernelsPPL groups
+their settings in typed vector literals (`Float64[0.0, 0.0]`) and runs one
+prior plate over the parameters packed in a tuple, `(a, b)`.
+
+A new guide, C++ arrays (`docs/src/cpp-arrays.md`), documents both. Slices,
+comprehensions, views and static type queries move there from C++
+translations, which was at the guides' 1500-word limit.
+
+## 0.1.572
+
+`benchmark/cpp_export/export.py` takes `--enzyme-option=OPTION`, which may be
+repeated. Each one goes to the `opt` run that loads the Enzyme plugin, in the
+order given, and `manifest.json` records the list as `enzyme_options`.
+Without the option the export is unchanged. With libEnzyme `e1fb0f5d` or
+later, `--enzyme-option=-enzyme-pool-allocations` lets a gradient entry that
+is called many times take Enzyme's own caches and shadows from a per-thread
+pool instead of `malloc` and `free`. The exported C then builds on Linux only
+(C++ gradient entries guide).
+
+## 0.1.571
+
+A dependant can ask `prepare` for a plan's non-allocating program in place of
+its ordinary one, wherever the ordinary program runs no plate as matrix
+products. ReactiveKernelsPPL's sampler under `nonallocating = :auto` does so.
+Whether a plate would batch is decided before the ordinary program is lowered:
+its plates' batched forms are planned from the plan and the exemplars' types,
+as the lowering plans them. Only where one of those plates has a batched form,
+or a region (a statistics region, or a lazy branch over plate or scan
+children) lowers arms of its own, is the program lowered to decide. In
+neither case is the ordinary program compiled or checked, since
+nothing runs it. Bindings of one bound template share the non-allocating
+program, whether it was prepared this way or from their ordinary kernels
+(`prepare_nonallocating`). The request is an internal keyword, and `prepare`'s
+public behaviour is unchanged.
+
+## 0.1.570
+
+A port with its own declaration keeps it when an object endpoint's typed
+argument reads it. `s::Union{Float64,Missing}` passed as `lognormal(0.0, s)`'s
+`scale::Float64` used to fail at definition with `kernel port :s has type
+Union{Missing, Float64}; cannot redeclare it as Float64`. The spliced call now
+checks the value when it runs, as a composed kernel's typed formal does: a
+`Float64` passes and `missing` raises `MethodError`, as Julia's call would. An
+undeclared value still takes the argument's type, and an endpoint inlined under
+a branch arm or in a loop still requires the types to agree. ReactiveKernelsPPL
+declares a scalar data argument `Union{T,_AbsentNumber{T}}` (0.1.291), so a
+model passing a data number straight to a typed distribution argument
+(`y ~ Distributions.DirichletMultinomial(n, alpha)`) builds again.
 
 ## 0.1.569
 

@@ -320,8 +320,12 @@ end
     @test sum(s) ≈ 1.0
     @test all(>(0), s)
     @test simplex_unconstrain(s) ≈ u
-    # K=2 closed form: z = σ(u[1] + log(1)) = σ(u[1]).
+    # Stan's transform: K=2 closed form p[1] = σ(√2 u[1]), and the origin
+    # is the uniform simplex for every K (snag rkppl-simplex-co-e8d1963b).
     @test simplex_constrain([0.0]) ≈ [0.5, 0.5]
+    q = 1 / (1 + exp(-sqrt(2) * 0.3))
+    @test simplex_constrain([0.3]) ≈ [q, 1 - q]
+    @test simplex_constrain(zeros(6)) ≈ fill(1 / 7, 7)
     # Jacobian vs finite differences of the log-abs-det over the free
     # K−1 simplex coordinates.
     h = 1e-6
@@ -419,8 +423,8 @@ end
     @test transform_statements(ientry) == Expr[
         :(t::AbstractVector{Float64} = unconstrained[4:5])]
     @test jacobian_term(ientry) === nothing
-    # Simplex: one native stick-breaking kernel returns the simplex and its
-    # break Jacobian together (K=3 here).
+    # Simplex: one native kernel returns the simplex and its
+    # log-Jacobian together (K=3 here).
     sentry = LayoutEntry(:vector, nothing, :s, [:s_1, :s_2], 6, 2, :simplex)
     @test transform_statements(sentry) == Expr[
         :(_ppl_vector_block_s::AbstractVector{Float64} = view(unconstrained, 6:7)),

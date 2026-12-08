@@ -1009,6 +1009,15 @@ jax_test_squares(M) = sum(M .^ 2)
     return total
 end
 
+# `logsumexp` along each axis of a matrix, which keeps that axis of length
+# one (RKPPL's simplex slices normalize each column so).
+@kernel jax_lse_dims(a::Float64, M::Matrix{Float64}) = begin
+    columns = logsumexp(a .* M; dims = 1)
+    rows = logsumexp(M .- a; dims = 2)
+    total = sum(columns .^ 2) + sum(rows .* a) + sum(a .* M .- columns)
+    return total
+end
+
 # RK's tie-exact `logaddexp` (mixture densities) and integer `div` (a mode
 # index `div(b - 1, k) % m + 1`).
 @kernel jax_tie_div(x::Vector{Float64}, a::Float64, k::Int) = begin
@@ -1396,6 +1405,45 @@ end
         r = rk_jax_evaluate(src, "kernel", (0.5, M); grad = true)
         @test r.value ≈ native(0.5, M) rtol = 1e-12
         @test r.grad ≈ only(rk_fd_gradient(u -> native(only(u), M), [0.5])) rtol = 1e-6
+    end
+end
+
+@testset "jax_source: logsumexp over dims" begin
+    M = [1.0 -2.0 0.5; 3.0 4.0 -1.0]
+    src = jax_source(jax_lse_dims; have = (:a, :M), want = :total)
+    text = string(src)
+    @test occursin("def _rk_logsumexp(", text) && occursin(", 1 - 1)", text) &&
+          occursin(", 2 - 1)", text) && !occursin("jsp.logsumexp", text)
+    if !rk_jax_available()
+        @test_skip false
+    else
+        native = prepare(jax_lse_dims; have = (:a, :M), want = :total)
+        r = rk_jax_evaluate(src, "kernel", (0.7, M); grad = true)
+        @test r.value ≈ native(0.7, M) rtol = 1e-12
+        @test r.grad ≈ only(rk_fd_gradient(u -> native(only(u), M), [0.7])) rtol = 1e-6
+        # Along an axis, each lane takes its own maximum: the values of
+        # LogExpFunctions' `logsumexp(v; dims)`, and the derivative 0 in a
+        # lane whose entries are all -Inf.
+        v = [0.3 -Inf 2.0; -1.2 -Inf 2.0]
+        for (axis, d) in ((0, 1), (1, 2))
+            program = """
+                import jax, numpy as np
+                jax.config.update("jax_enable_x64", True)
+                import jax.numpy as jnp
+                $(ReactiveKernels._JAX_PRELUDE["_rk_logsumexp"])
+                v = np.asarray($(_rk_py(v)), dtype=np.float64)
+                f = lambda x: jnp.sum(jnp.where(jnp.isfinite(_rk_logsumexp(x, $axis)), _rk_logsumexp(x, $axis), 0.0))
+                g = jax.grad(f)(v)
+                print(*(repr(float(x)) for x in np.ravel(_rk_logsumexp(v, $axis), order="F")),
+                      *(repr(float(x)) for x in np.ravel(g, order="F")))
+                """
+            out = parse.(Float64, split(read(`$RK_JAX_PYTHON -c $program`, String)))
+            expected = logsumexp(v; dims = d)
+            value, g = out[1:length(expected)], reshape(out[(length(expected) + 1):end], size(v))
+            @test all(isapprox.(value, vec(expected); rtol = 1e-15))
+            @test all(isfinite, g)
+            d == 1 && @test all(iszero, g[:, 2])
+        end
     end
 end
 

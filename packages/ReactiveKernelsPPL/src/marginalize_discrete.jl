@@ -442,7 +442,8 @@ function _integer_array_marginal_program(plan, p, def)
         "different constrained points in different integer states"))
     :_ppl_latents in dependent && _integer_array_fail(x, "the observation latents " *
         "(a mixture or hidden Markov response) read `$x`, which is not supported yet")
-    elementwise = _gibbs_elementwise(statements, roots, dependent)
+    positions = _gibbs_position_names(statements, plan)
+    elementwise = _gibbs_elementwise(statements, roots, dependent, positions)
     plates = Dict(:prior => Symbol[], :likelihood => Symbol[])
     kept = Dict(:prior => Any[], :likelihood => Any[])
     for role in (:prior, :likelihood)
@@ -452,7 +453,8 @@ function _integer_array_marginal_program(plan, p, def)
                 push!(kept[role], term)
                 continue
             end
-            plate = _gibbs_elementwise_plate(statements, term, elementwise, dependent)
+            plate = _gibbs_elementwise_plate(statements, term, elementwise, dependent,
+                positions)
             plate === nothing && _integer_array_fail(x, _integer_array_term_label(role, term) *
                 " reads several of its elements together (as `sum($x)` or a recurrence " *
                 "over `$x` does), and summing those out jointly costs exponentially many " *

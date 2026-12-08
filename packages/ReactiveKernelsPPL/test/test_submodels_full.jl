@@ -19,8 +19,15 @@ function _smf_canon(plan)
     # Private selected-plate binders depend on the source spelling. Use the
     # corpus serializer's alpha equivalence, retaining authored lookalikes.
     source = plain.draw_source
-    return sprint(_corpus_canon, plain, source === nothing ? nothing : source.model)
+    return _smf_unlocated(sprint(_corpus_canon, plain,
+        source === nothing ? nothing : source.model))
 end
+
+# A cell's runtime check names its `@plate` line (RKPPL 0.1.340): a
+# submodel's is the line in its definition, a twin's the line it was built
+# with. Plans compare without the number, so a check that lost its location
+# (no "(line …)") still differs.
+_smf_unlocated(text) = replace(text, r" \(line \d+\)" => " (line …)")
 
 @testset "submodel plan comparisons retain diagnostic meaning" begin
     names = Dict(Symbol("t.theta") => :t_theta, Symbol("t.i") => :t_i,
@@ -32,6 +39,9 @@ end
     @test _test_scope_alpha(diagnostic, names) == QuoteNode(Symbol(message(inlined)))
     @test _test_scope_alpha(message(scoped), names) == message(inlined)
     @test _test_scope_alpha(scoped, names) == inlined
+    located(line) = "`@plate` (line $line) cell t_theta[t_i]: `x[t_i]` is not one"
+    @test _smf_unlocated(located(28)) == _smf_unlocated(located(1))
+    @test _smf_unlocated(located(28)) != _smf_unlocated("`@plate` cell t_theta[t_i]: `x[t_i]` is not one")
     @test diagnostic.value == Symbol(message(scoped))
     @test _test_scope_alpha(message(scoped) * "; different condition", names) !=
         message(inlined)

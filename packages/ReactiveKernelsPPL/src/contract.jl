@@ -820,7 +820,8 @@ thresholds, or a shared simplex), packed as one contiguous block:
   `c ~ Ordered(Flat(), n)` and `t[1:n] .~ Flat.()` thresholds.
 - `:simplex_dirichlet` — a simplex with a `Dirichlet(arg1)` prior
   (`arg1` a literal concentration vector — frozen data, the
-  coefficient-prior precedent) + the stick-breaking Jacobian.
+  coefficient-prior precedent) + the log-Jacobian of Stan's simplex
+  transform (`simplex_constrain`).
 - `:positive_exponential` — a positive K-vector with an elementwise
   `Exponential(arg1)` prior (the joint factor's scales; `arg1` a
   finite positive literal or a scalar parameter/assignment name —
@@ -8975,7 +8976,10 @@ function _preparation_data_names(plan, nodes, raw, onlydata, names;
     runtime = Set{Symbol}()
     for (nm, ex) in nodes
         nm ∈ onlydata && continue
-        _contains_module_call(ex) || continue
+        # Base's arithmetic over a parameter (`s_eff = sigma * k`) is no
+        # module call, as the bare operator it resolves was not: the data
+        # it reads still binds.
+        _contains_module_call(ex; arithmetic = false) || continue
         dependencies!(runtime, nm)
     end
     for factor in plan.factors

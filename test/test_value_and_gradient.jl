@@ -285,6 +285,22 @@ end
                 exported = joinpath(dir, "exported." * Libdl.dlext)
                 run(`$cc -O2 -fPIC -shared $(joinpath(out, "kernel.c")) -lm -o $exported`)
                 check_library(exported)
+                # --enzyme-option reaches the plugin: libEnzyme e1fb0f5d's pool
+                # of Enzyme's own memory, whose C calls glibc (cpp-gradient.md).
+                # `vgs` calls the gradient repeatedly, from the filled pool.
+                help = read(ignorestatus(`$opt -load-pass-plugin=$plugin --help-hidden`), String)
+                if !Sys.islinux() || !occursin("-enzyme-pool-allocations", help)
+                    @test_skip "the pooled export needs Linux and libEnzyme e1fb0f5d or later"
+                else
+                    pooled = joinpath(dir, "export-pool")
+                    run(`python3 $export_py $file $pooled --clang $clang --opt $opt --enzyme $plugin --cbe $cbe --enzyme-option=-enzyme-pool-allocations $(isempty(boost) ? String[] : ["--isystem", boost])`)
+                    @test occursin("\"enzyme_options\": [\n    \"-enzyme-pool-allocations\"\n  ]",
+                        read(joinpath(pooled, "manifest.json"), String))
+                    @test occursin("__enzyme_pool1_alloc(", read(joinpath(pooled, "kernel.c"), String))
+                    exported_pool = joinpath(dir, "exported_pool." * Libdl.dlext)
+                    run(`$cc -O2 -fPIC -shared $(joinpath(pooled, "kernel.c")) -lm -o $exported_pool`)
+                    check_library(exported_pool)
+                end
             end
         end
         # `vg_owned_steps`, in a translation unit of its own. At -O2 clang
@@ -292,14 +308,17 @@ end
         # call stays out of line and the loop writing the array vectorizes.
         # In a large sub-kernel, one with dozens of allocations, the call stays
         # out of line at clang's default inline threshold (225), which inlines
-        # it into this small one; -mllvm -inline-threshold=150 keeps it out of
-        # line here too. libEnzyme before cb5597b1 aborts on that freeze
-        # (`cannot find deal with ptr that isnt arg`); the backend-only
+        # it into this small one; -mllvm -inline-threshold=25 keeps it out of
+        # line here too. With clang 21.1.8 this unit has the freeze at
+        # thresholds up to 90 since 0.1.565 made `filled` one allocation (up
+        # to 150 before), so the freeze check below fails if a runtime change
+        # moves that edge below 25. libEnzyme before cb5597b1 aborts on that
+        # freeze (`cannot find deal with ptr that isnt arg`); the backend-only
         # reproducer is benchmark/repro_enzyme_frozen_owned_pair.ll.
         mktempdir() do dir
             file = joinpath(dir, "vgo.cpp")
             write(file, owned_source)
-            run(`$clang -std=c++17 -O2 -mllvm -inline-threshold=150 -fPIC -fno-exceptions -S -emit-llvm $file -o $(joinpath(dir, "p.ll"))`)
+            run(`$clang -std=c++17 -O2 -mllvm -inline-threshold=25 -fPIC -fno-exceptions -S -emit-llvm $file -o $(joinpath(dir, "p.ll"))`)
             @test occursin("freeze { ptr, i64 }", read(joinpath(dir, "p.ll"), String))
             ok = success(pipeline(`$opt -load-pass-plugin=$plugin -passes=preserve-nvvm,enzyme -S $(joinpath(dir, "p.ll")) -o $(joinpath(dir, "e.ll"))`;
                 stderr = joinpath(dir, "enzyme.log")))

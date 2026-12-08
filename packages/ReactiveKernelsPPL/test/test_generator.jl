@@ -2346,7 +2346,7 @@ end
 @testset "multinomial parity" begin
     plan = _gen_multinomial_plan()
     built = build_kernel(plan)
-    @test built.layout.total == 2 # K−1 stick-breaking logits
+    @test built.layout.total == 2 # K−1 simplex coordinates
     u = [0.4, -0.3]
     nt = constrain(built.layout, u)
     p = Vector(nt.s)

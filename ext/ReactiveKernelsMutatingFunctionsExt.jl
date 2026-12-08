@@ -662,8 +662,8 @@ end
     ReactiveKernels._native_vcat_copy!(cache, n, 0, args)
 end
 
-# A row-wise simplex supplies a transpose view of its column-wise breaks.
-# The block copy reads its entries in logical column order, as for a matrix.
+# An operand may be a transpose view of a matrix. The block copy reads its
+# entries in logical column order, as for a matrix.
 const _BufferedHcatOperand = Union{ReactiveKernels._NativeCatOperand,
     LinearAlgebra.Transpose{<:Any,<:ReactiveKernels._NativeMatrix}}
 
@@ -1026,6 +1026,20 @@ function ReactiveKernels.prepare_nonallocating(k::ReactiveKernels.PreparedKernel
         kernel
     end
     end
+end
+
+# The non-allocating kernel a selecting preparation takes in place of its
+# ordinary one (`prepare`'s internal `_nonallocating`), as the method above
+# prepares it from that ordinary kernel: from the same plan, shared with the
+# other bindings of its bound template through `vectorizations`.
+function ReactiveKernels._bound_prepare_nonallocating(vectorizations,
+                                                      p::ReactiveKernels.Plan,
+                                                      exemplars::Tuple; passes = ())
+    have_types = ReactiveKernels._nonalloc_exemplar_types(p, exemplars)
+    kernel = ReactiveKernels._prepare_nonallocating_shared(vectorizations, p, cache_apply!;
+        have_types, exact_signature = have_types !== nothing, passes)
+    ReactiveKernels._check_nonallocating(kernel, have_types)
+    kernel
 end
 
 end # module ReactiveKernelsMutatingFunctionsExt

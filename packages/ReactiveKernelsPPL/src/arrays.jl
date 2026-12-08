@@ -2096,7 +2096,7 @@ function _array_slices_logjac(e::LayoutEntry, seg)
 end
 
 _array_slices_packed_name(name::Symbol) = Symbol(:_ppl_arru_, name)
-_array_simplex_breaks(name::Symbol) = Symbol(:_ppl_simplex_breaks_, name)
+_array_simplex_log(name::Symbol) = Symbol(:_ppl_simplex_log_, name)
 
 # In-graph constrain edges of an elementwise array: the plate edges over
 # its flat packed block, then (two axes) the column-major reshape. A
@@ -2122,9 +2122,9 @@ function _array_transform_statements(e::LayoutEntry)
             :($flat = vec($U)),
         ]
         if e.transform in (:simplex_rows, :simplex_cols)
-            breaks = _array_simplex_breaks(e.name)
-            push!(stmts, :($breaks = _simplex_slices_breaks($o, $U)),
-                :($(e.name)::Matrix{Float64} = _simplex_value_from_breaks($o, $breaks)))
+            L = _array_simplex_log(e.name)
+            push!(stmts, :($L::Matrix{Float64} = _simplex_slices_log($o, $U)),
+                :($(e.name)::Matrix{Float64} = _simplex_value_from_log($o, $L)))
         else
             push!(stmts, :($(e.name)::Matrix{Float64} = $cfn($o, $U)))
         end
@@ -2160,7 +2160,7 @@ function _array_jacobian_term(e::LayoutEntry)
     _is_lkj_stack(e.transform) &&
         return _lkj_array_logjac(e.name)
     e.transform in (:simplex_rows, :simplex_cols) &&
-        return :(_simplex_logjac_from_breaks($(_array_simplex_breaks(e.name))))
+        return :(_simplex_logjac_from_log($(_array_simplex_log(e.name))))
     if _is_slice_transform(e.transform)
         _, jfn = _slice_function_names(e.transform)
         o = _orientation_expr(_slice_transform_orientation(e.transform))

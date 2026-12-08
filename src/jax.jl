@@ -4830,6 +4830,25 @@ function _jax_call_keywords(ctx::_JaxContext, ::typeof(cumsum), args::Vector{_Py
     _PyVal(np * "cumsum(" * x.code * ", axis=" * _py_infix("-", [d.code, "1"]) * ")", x.T)
 end
 
+# `logsumexp(x; dims = d)` over a known axis `d` of an unpadded array, kept of
+# length one as LogExpFunctions keeps it: a traced value takes the module's
+# `_rk_logsumexp` along that axis, a host or static one SciPy's, as the
+# positional call does (`_jax_function_call(::typeof(logsumexp))`).
+function _jax_call_keywords(ctx::_JaxContext, f::typeof(LogExpFunctions.logsumexp),
+                            args::Vector{_PyVal}, kw)
+    isempty(kw) && return _jax_call_positional(ctx, f, args)
+    first.(kw) == [:dims] || _jax_error("keyword arguments ", join(first.(kw), ", "),
+        " to `logsumexp` have no JAX translation", _jax_where(ctx))
+    x, d = only(args), last(only(kw))
+    _jax_is_array(x.T) && isempty(x.extent) && !_jax_ragged(x.T) && !_jax_adjoint_vector(x.T) &&
+        _jax_known(ctx, d) && d.T isa Type && d.T <: Integer ||
+        _jax_error("`logsumexp` over `dims` of a `", x.T, "`", _jax_where(ctx))
+    axis = _py_infix("-", [d.code, "1"])
+    !x.static && ctx.host === nothing && return _PyVal(_jax_helper!(ctx, "_rk_logsumexp",
+        _JAX_PRELUDE["_rk_logsumexp"]) * "(" * x.code * ", " * axis * ")", x.T)
+    _PyVal("jsp.logsumexp(" * x.code * ", axis=" * axis * ", keepdims=True)", x.T)
+end
+
 # `diff(x; dims = d)` along a literal axis `d`: a vector's differences
 # (`_jax_function_call(::typeof(diff))`, which Base's `diff(x)` calls), or an
 # unpadded array's along that axis.
@@ -5046,11 +5065,31 @@ def _rk_logaddexp(x, y):
     low = jnp.where(tie, 0.0, jnp.where(first, y, x))
     return jnp.where(tie, x, high + jnp.log1p(jnp.exp(low - high)))
 """,
-    # Keep one maximum outside the log and remove that occurrence from the
-    # remaining mass. A finite tie shares the softmax derivative. The first
-    # +Inf supplies its derivative, while all -Inf and NaN return constants.
+    # The value of `LogExpFunctions.logsumexp`. One maximum stays outside the
+    # log, and that occurrence leaves the remaining mass, so a finite tie
+    # shares the softmax derivative. The first +Inf supplies its derivative,
+    # while all -Inf and NaN return constants: every entry -inf (a hand-written
+    # forward pass over a state no move reaches) gives the derivative 0, as
+    # native Enzyme's of `logsumexp` is, where `jsp.logsumexp`'s is NaN.
+    # `counts` (`_plate_repeated_logsumexp`) holds each entry's multiplicity.
+    # Over an `axis`, each lane keeps its own first maximum outside the log,
+    # and the axis is kept, of length one, as `logsumexp(x; dims)` keeps it.
     "_rk_logsumexp" => """
-def _rk_logsumexp(x, counts=None):
+def _rk_logsumexp(x, axis=None, counts=None):
+    if axis is not None:
+        x = jnp.asarray(x)
+        axis = axis % x.ndim
+        if x.shape[axis] == 0:
+            return jnp.full(x.shape[:axis] + (1,) + x.shape[axis + 1:], -jnp.inf, dtype=x.dtype)
+        first = jnp.expand_dims(jnp.argmax(x, axis=axis), axis)
+        top = jnp.take_along_axis(x, first, axis=axis)
+        finite = jnp.isfinite(top)
+        shift = jnp.where(finite, top, 0.0)
+        lane = jnp.arange(x.shape[axis]).reshape((-1,) + (1,) * (x.ndim - axis - 1))
+        rest = finite & (lane != first)
+        tail = jnp.sum(jnp.exp(jnp.where(rest, x - shift, -jnp.inf)), axis=axis, keepdims=True)
+        edge = jnp.where(top > 0, top, jnp.where(top < 0, -jnp.inf, jnp.nan))
+        return jnp.where(finite, shift + jnp.log1p(tail), edge)
     flat = jnp.ravel(x, order="F")
     if flat.size == 0:
         return jnp.asarray(-jnp.inf, dtype=flat.dtype)
@@ -6784,7 +6823,7 @@ end
 function _jax_function_call(ctx::_JaxContext, ::typeof(_plate_repeated_logsumexp), args::Vector{_PyVal})
     x, counts = args
     name = _jax_helper!(ctx, "_rk_logsumexp", _JAX_PRELUDE["_rk_logsumexp"])
-    _PyVal(name * "(" * _jax_masked(x, "-jnp.inf") * ", " * _jax_masked(counts, "0") * ")",
+    _PyVal(name * "(" * _jax_masked(x, "-jnp.inf") * ", counts=" * _jax_masked(counts, "0") * ")",
            eltype(x.T))
 end
 function _jax_function_call(ctx::_JaxContext, ::typeof(length), args::Vector{_PyVal})
