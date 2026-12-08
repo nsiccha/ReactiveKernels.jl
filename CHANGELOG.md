@@ -23,9 +23,12 @@ entry, as it converts an array input. A caller may then pass NumPy arrays in
 the record, such as a model's data as one `record_input` record, and a module
 function reads them by a traced index (a loop's `control.w[i]`). Each numeric
 array field, nested records' fields included, is converted with
-`jnp.asarray`, and a `float_type = Float32` module casts the float ones to
-`float32`; scalar fields keep the value passed. Such a read used to raise
-`TracerArrayConversionError` unless the caller converted the field.
+`jnp.asarray`. Such a read used to raise `TracerArrayConversionError` unless
+the caller converted the field. A `float_type = Float32` module also casts the
+record's float fields, arrays and scalars, to `float32`, as it casts its float
+inputs: a float64 NumPy scalar in the record, with x64 on, used to make a
+loop's carry float64 and raise `TypeError`. Other scalar fields keep the value
+passed.
 
 ## 0.1.583
 

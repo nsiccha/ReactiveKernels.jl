@@ -12412,14 +12412,17 @@ function _jax_input_dtype(@nospecialize(T))
     E isa Type && E <: AbstractFloat ? ", dtype=" * _jax_dtype(E) : ""
 end
 # A tuple or named-tuple input crosses as a Python tuple in field order, and a
-# field read indexes it (`_jax_record_field`). The input rebuilt with each
-# numeric array leaf converted as a top-level array input is, at any depth: a
-# caller's NumPy array cannot be indexed by a traced index. Scalars, ragged
-# fields and arrays of tuples keep the value the caller passed. `nothing` when
-# the record has no such leaf.
+# field read indexes it (`_jax_record_field`). The input rebuilt with each leaf
+# converted as a top-level input of its type is, at any depth: a numeric array,
+# since a caller's NumPy array cannot be indexed by a traced index, and in a
+# `float_type = Float32` module a float, cast as a float input is. Other
+# scalars, ragged fields and arrays of tuples keep the value the caller passed.
+# `nothing` when the record has no such leaf.
 function _jax_record_entry(code::AbstractString, @nospecialize(T))
     _jax_is_array(T) && return eltype(T) <: Union{Number,Char} ?
         "jnp.asarray(" * code * _jax_input_dtype(T) * ")" : nothing
+    T isa Type && T <: AbstractFloat && return isempty(_jax_input_dtype(T)) ? nothing :
+        "jnp.asarray(" * code * _jax_input_dtype(T) * ")"
     _jax_is_tuple(T) || return nothing
     reads = [code * "[" * string(k - 1) * "]" for k in 1:fieldcount(T)]
     fields = [_jax_record_entry(r, F) for (r, F) in zip(reads, fieldtypes(T))]
@@ -12595,7 +12598,7 @@ function _jax_function!(mod::_JaxModule, fname, p::Plan, types, w; reserve::Bool
                                               "jnp.asarray(n) for n in " * extent * ")")
         elseif _jax_is_tuple(T) && (record = _jax_record_entry(param, T)) !== nothing
             # A tuple or named-tuple input: its array fields, nested records'
-            # included, are converted as a top-level array input is.
+            # included, are converted as a top-level input is.
             _jax_emit!(ctx, param * " = " * record)
         elseif T isa Type && T <: AbstractFloat && !isempty(_jax_input_dtype(T))
             _jax_emit!(ctx, param * " = jnp.asarray(" * param * _jax_input_dtype(T) * ")")

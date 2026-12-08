@@ -4,7 +4,8 @@ module JaxRecordInputTests
 # arrays in it, as it does for a top-level array input, and JAX indexes only
 # its own arrays by a traced index: the module converts each numeric array
 # leaf of the record on entry, nested records' leaves included, as it converts
-# a top-level array input (ReactiveKernels todo `06u353d`, found by snag
+# a top-level array input, and a float32 module casts its float leaves as it
+# casts a float input (ReactiveKernels todo `06u353d`, found by snag
 # `rkppl-public-cpp-a03c1520`). Without that conversion, the read
 # `control[1][i - 1]` under `jax.lax.fori_loop` raised
 # `TracerArrayConversionError`. The parity checks need `RK_JAX_PYTHON`
@@ -70,10 +71,31 @@ pair_value(q, p) = sum((p[2][i] * q[i] - p[1] * q[i]^2 for i in eachindex(q)); i
     # A record without array fields is passed as it is.
     scalars = string(jax_source(scalar_record_lp; have = (:q, :config), want = :lp))
     @test occursin("config[0]", scalars) && !occursin("config = ", scalars)
-    # A float32 module casts the record's float array as it casts a float input.
+    # A float32 module casts the record's floats, its float array among them,
+    # as it casts a float input.
     src32 = string(jax_source(record_lp; have = (:q, :control), want = :lp, name = :record_lp,
                               float_type = Float32))
-    @test occursin("jnp.asarray(control[1], dtype=jnp.float32)", src32)
+    @test occursin("control = (jnp.asarray(control[0], dtype=jnp.float32), " *
+                   "jnp.asarray(control[1], dtype=jnp.float32), control[2])", src32)
+end
+
+@testset "jax_source: a float32 module casts a record's float fields" begin
+    q, c = [0.3, -0.2, 0.5], (; scale = 0.7, w = [1.0, 2.0, -0.5], n = 3)
+    src32 = jax_source(record_lp; have = (:q, :control), want = :lp, name = :record_lp,
+                       float_type = Float32)
+    if rk_jax_available()
+        mktempdir() do dir
+            path = joinpath(dir, "record_float32.py")
+            write(path, src32)
+            driver = joinpath(@__DIR__, "jax_record_float32.py")
+            # float64 NumPy fields, with x64 off and on (beside a Float64
+            # consumer): the result and the loop's carry stay float32.
+            @test success(pipeline(`$RK_JAX_PYTHON $driver $path $(record_value(q, c))`;
+                                   stdout, stderr))
+        end
+    else
+        @test_skip "RK_JAX_PYTHON names no Python with jax"
+    end
 end
 
 @testset "jax_source: a record input's array fields read by a traced index" begin
