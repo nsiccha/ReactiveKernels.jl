@@ -16,6 +16,20 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.570
+
+A port with its own declaration keeps it when an object endpoint's typed
+argument reads it. `s::Union{Float64,Missing}` passed as `lognormal(0.0, s)`'s
+`scale::Float64` used to fail at definition with `kernel port :s has type
+Union{Missing, Float64}; cannot redeclare it as Float64`. The spliced call now
+checks the value when it runs, as a composed kernel's typed formal does: a
+`Float64` passes and `missing` raises `MethodError`, as Julia's call would. An
+undeclared value still takes the argument's type, and an endpoint inlined under
+a branch arm or in a loop still requires the types to agree. ReactiveKernelsPPL
+declares a scalar data argument `Union{T,_AbsentNumber{T}}` (0.1.291), so a
+model passing a data number straight to a typed distribution argument
+(`y ~ Distributions.DirichletMultinomial(n, alpha)`) builds again.
+
 ## 0.1.569
 
 A top-level lazy branch (`if`/`elseif`/`else`, `c ? a : b`) whose arm calls a
