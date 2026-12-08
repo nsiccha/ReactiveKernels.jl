@@ -464,8 +464,29 @@ end
 # key, while separately authored formulas have different tokens. A field, not a
 # type parameter: the token is unique per definition, so as a parameter each build
 # of one program compiled the recipes that hold it again.
+#
+# The token names the definition, not the values it closed over: a `@kernel`
+# inside a function is one definition however often the function builds it,
+# and each build captures that call's locals. `captures` holds them, so two
+# builds over other values are two computations (snag
+# `compose-merges-c-19d03261`: `lit(2)` and `lit(3)` composed into one caller
+# both read 2). The key compares as `===` does (the default `isequal` and
+# `hash` of an immutable struct): bits values by value, so two builds over
+# equal numbers still share one computation, and mutable objects by identity,
+# so two equal arrays stay two values, either of which may change before a call.
 struct _KernelProvenanceKey
     token::Symbol
+    captures::Any
+end
+
+# The values a source operation closed over: its source record's captures
+# (`_KernelSource`, or the record behind branch, split, reduction or gather
+# metadata, whose parts close over the same locals), else the callable itself,
+# which `===` then compares whole.
+Base.@nospecializeinfer function _kernel_provenance_captures(@nospecialize(op::_KernelSourceOp))
+    f = getfield(op, :f)
+    record = _source_record(f)
+    record === nothing ? f : _source_captures(record)
 end
 
 # Graph assembly reads `recipe.op` as an unknown subtype of `_KernelSourceOp`.
@@ -488,7 +509,8 @@ end
 # graph (nested-spec splice and merge/compose). An explicit `cse_key` always
 # wins and effectful recipes keep `nothing` (`add!` never CSE-merges those).
 # Otherwise the key names the computation: compiler-owned source operations
-# reuse their definition Token, except exact calls retained through lowering.
+# reuse their definition token with the values they captured
+# (`_KernelProvenanceKey`), except exact calls retained through lowering.
 # Those calls, like raw operations, key on callable identity, cost and output
 # types, and on the lowering mode (whether the recipe is pure).
 # Every other operation keys on
@@ -505,7 +527,8 @@ function _kernel_provenance_key(recipe::Recipe)
     if op isa _KernelSourceOp
         call_identity = getfield(op, :call_identity)
         call_identity === nothing &&
-            return _KernelProvenanceKey(_kernel_source_token(op))
+            return _KernelProvenanceKey(_kernel_source_token(op),
+                                        _kernel_provenance_captures(op))
         return (:kernel_lowered_call, call_identity, recipe.cost,
                 map(valtype, recipe.outputs))
     end

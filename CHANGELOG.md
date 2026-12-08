@@ -16,6 +16,17 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.586
+
+`compose`, `merge` and nested kernel calls keep two builds of one `@kernel`
+definition apart when they captured other values. A kernel built inside a
+function, such as `lit(v) = @kernel begin value = v end`, is one definition
+however often the function runs; composing `lit(2)` and `lit(3)` into one
+caller used to share one computation between them, so both read 2, natively
+and in `jax_source`, with no error. Builds over equal numbers, and one built
+kernel read twice, still share one computation. A captured array or other
+mutable value is compared by identity: two equal arrays stay two values.
+
 ## 0.1.585
 
 `cpp_source` translates a vector literal that is a value of its own in a
