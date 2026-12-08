@@ -164,7 +164,8 @@ element), so a call whose results are no larger evaluates the entry once. The
 first call, and a call whose result outgrows the remembered size, which the
 entry refuses with status 6 and no result, query the sizes first: the entry is
 evaluated once more. In R, a `Float64` result is written directly into the
-vector the binding returns while its size is unchanged.
+vector the binding returns while its size is unchanged. Each entry also keeps
+one [workspace](cpp-workspace.md#Bindings) for its arrays (0.1.579).
 
 ## Vendoring into a package
 

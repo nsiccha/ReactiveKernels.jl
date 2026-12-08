@@ -16,6 +16,32 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.579
+
+Portable entries can reuse their memory across calls through a caller-owned
+workspace. Each portable `cpp_source` or `cpp_entry` entry `name` is also
+`name_ws(rk_cpp_workspace* workspace, ...)`, a gradient entry also
+`name_gradient_ws`, and the header declares the opaque `rk_cpp_workspace`,
+`name_workspace_new` and `name_workspace_free`. A call given a workspace takes
+its arrays, its derivative rules' tapes and, in a gradient entry, Enzyme's
+shadows of the arrays from the workspace and gives them back there, so a
+repeated call whose inputs are no larger allocates nothing of its own. The
+existing entries are `name_ws(NULL, ...)` and keep `malloc` and `free`.
+Values, gradients and statuses are the same with and without a workspace, bit
+for bit. The R and JavaScript bindings call the `_ws` forms with one workspace
+per entry. With Enzyme's allocation pool as well, a repeated gradient of
+EpiNow2's frozen sampler and GP models makes no allocation; the sampler's
+gradient took about 0.97 times as long as with the pool alone, and 0.925 times
+as long without the pool. Guide: `docs/src/cpp-workspace.md`.
+
+`benchmark/cpp_export/export.py` now runs Enzyme as
+`preserve-nvvm,enzyme,preserve-nvvm-end`, and the guides name that pipeline.
+`preserve-nvvm` makes each function an Enzyme registration names external while
+Enzyme reads it, and only the end pass restores its linkage. Before, exported C
+defined a derivative rule's static adapter functions as strong symbols, and the
+workspace's functions, whose names every source shares, would have made two
+exported files fail to link into one library.
+
 ## 0.1.578
 
 Portable `cpp_source` and `cpp_entry` emit each called body once. A called

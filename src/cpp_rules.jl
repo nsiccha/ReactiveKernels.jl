@@ -30,7 +30,9 @@
 # builds stop `opt` (Enzyme snag `static-c-custom-1a9b45fd`; reproducers in
 # benchmark/cpp_export/enzyme_custom_rules). Any other set of residuals, a
 # vector or an integer among them, is copied into one heap block, which the
-# reverse reads and frees: a vector has no fixed size. A failed portable
+# reverse reads and frees: a vector has no fixed size. In the portable runtime
+# the block comes from the call's workspace and goes back to it, as the
+# call's arrays do (`rk_cpp::workspace_take`, `workspace_give`). A failed portable
 # augmented forward returns a null heap tape, or a zero value tape, and its
 # reverse returns at once: on the null tape, or on the caller's context
 # error, which the portable runtime never clears. The reverse takes the
@@ -320,7 +322,9 @@ function _cpp_rule_functions!(ctx, rule, types)
                     "$size += 8;")
             end
             buffer = _cpp_name!(augment, :tape_buffer)
-            push!(lines, "unsigned char* $buffer = static_cast<unsigned char*>(std::malloc($size > 0 ? $size : 1));")
+            # The portable runtime takes the tape from the call's workspace.
+            push!(lines, "unsigned char* $buffer = static_cast<unsigned char*>(" *
+                (portable ? "rk_cpp::workspace_take(rk_context.ws, " : "std::malloc(") * "$size > 0 ? $size : 1));")
             push!(lines, portable ? "if ($buffer == nullptr) { rk_context.error = 5; return nullptr; }" :
                          "if ($buffer == nullptr) throw std::bad_alloc();")
             cursor = _cpp_name!(augment, :tape_cursor)
@@ -354,7 +358,7 @@ function _cpp_rule_functions!(ctx, rule, types)
         elseif portable
             push!(lines, "if (rk_caller_context.error) return;")
         end
-        portable && push!(lines, "rk_cpp::context rk_context{0, nullptr};")
+        portable && push!(lines, "rk_cpp::context rk_context{0, nullptr, rk_caller_context.ws};")
         signature = back_spec[1]
         length(signature) == length(residuals) + 1 || _cpp_error(ctx, "derivative_rule `",
             Name, "`: the staged reverse reads ", length(signature) - 1, " residuals, the ",
@@ -417,7 +421,8 @@ function _cpp_rule_functions!(ctx, rule, types)
         push!(lines, "[&]() {")
         append!(lines, "  " .* back.lines)
         push!(lines, "}();")
-        tape_kind === :heap && push!(lines, "std::free($tape);")
+        tape_kind === :heap && push!(lines, portable ? "rk_cpp::workspace_give($tape, rk_caller_context.ws);" :
+                                                       "std::free($tape);")
         portable && push!(lines, "if (rk_caller_context.error == 0) rk_caller_context.error = rk_context.error;",
                           "rk_cpp::release(rk_context);")
         append!(reverse.lines, lines)

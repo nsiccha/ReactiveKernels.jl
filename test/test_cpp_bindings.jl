@@ -337,7 +337,7 @@ end
     @test occursin("{\"rk_r_cb_record\", (DL_FUNC) &rk_r_cb_record, 1},", cpp_r_registration(record; package = "rktest"))
     wasm = cpp_wasm_bindings([values[1], record])
     @test occursin("__attribute__((export_name(\"cb_record\"))) int rk_wasm_cb_record(const cb_record_inputs *inputs, " *
-        "cb_record_outputs *outputs) {\n  return cb_record(inputs, outputs);\n}", wasm.c)
+        "cb_record_outputs *outputs) {\n  return cb_record_ws(rk_wasm_cb_record_workspace(), inputs, outputs);\n}", wasm.c)
     @test occursin("_Static_assert(offsetof(cb_record_inputs, rk_t.item_2) == 8, ", wasm.c)
     # The table addresses wasm32 offsets: a 4-byte data pointer padded to 8.
     @test occursin("[\"cb_record\"]: { record: { inputs: { tuple: false, fields: [[\"t\", { tuple: true, fields: " *
@@ -352,12 +352,12 @@ end
     rb = cpp_r_bindings(gradients[3])
     @test occursin("SEXP rk_r_cb_basis_gradient(SEXP inputs) {\n    int protections = 0;\n    cb_basis_inputs a;\n" *
         "    memset(&a, 0, sizeof a);\n    rk_r_cb_basis_read(inputs, &a, &protections);", rb)
-    @test occursin("    rk_r_status(cb_basis_gradient(&a, &value, d0, &d1), \"cb_basis_gradient\");", rb)
+    @test occursin("    rk_r_status(cb_basis_gradient_ws(rk_r_cb_basis_workspace(), &a, &value, d0, &d1), \"cb_basis_gradient\");", rb)
     @test occursin("{\"rk_r_cb_basis_gradient\", (DL_FUNC) &rk_r_cb_basis_gradient, 1},",
         cpp_r_registration(gradients[3]; package = "rktest"))
     wb = cpp_wasm_bindings(gradients[3])
     @test occursin("__attribute__((export_name(\"cb_basis_gradient\"))) int rk_wasm_cb_basis_gradient(const cb_basis_inputs *inputs, " *
-        "double* value, double* rk_q_gradient, double* rk_s_gradient) {\n  return cb_basis_gradient(inputs, value, rk_q_gradient, rk_s_gradient);\n}", wb.c)
+        "double* value, double* rk_q_gradient, double* rk_s_gradient) {\n  return cb_basis_gradient_ws(rk_wasm_cb_basis_workspace(), inputs, value, rk_q_gradient, rk_s_gradient);\n}", wb.c)
     @test occursin("sizes: [48, 8] }, gradient: [\"q\", \"s\"] },", wb.js)
     @test_throws ArgumentError cpp_r_bindings([values[1], gradients[1]])
     # Generated symbols must remain distinct in C and the JS export table.
@@ -447,14 +447,15 @@ end
             write(joinpath(package, "NAMESPACE"), "useDynLib(rkbindvalue, .registration = TRUE)\n")
             write(joinpath(package, "src", "Makevars"), "CXX_STD = CXX17\nPKG_CXXFLAGS = -fno-exceptions\n")
             bound = [values; records]
-            # agg_matrix and cb_scan are renamed and called through counters.
+            # agg_matrix and cb_scan are renamed and called through counters: the
+            # bindings call their `_ws` forms, with the entry's workspace.
             counted = [bound[findfirst(e -> e.name === f, bound)] for f in (:agg_matrix, :cb_scan)]
-            write(joinpath(package, "src", "kernels.cpp"), "#define agg_matrix agg_matrix_impl\n#define cb_scan cb_scan_impl\n" *
+            write(joinpath(package, "src", "kernels.cpp"), "#define agg_matrix_ws agg_matrix_impl\n#define cb_scan_ws cb_scan_impl\n" *
                 join(getfield.(bound, :source), "\n"))
             write(joinpath(package, "src", "counting.c"), "#define _POSIX_C_SOURCE 200809L\n#include <stdio.h>\n#include <stdlib.h>\n" *
                 join(cpp_header.(counted)) * raw"""
-                int agg_matrix_impl(const agg_matrix_inputs *, agg_matrix_outputs *);
-                int cb_scan_impl(const double *, int64_t, double, double *, int64_t, int64_t *);
+                int agg_matrix_impl(rk_cpp_workspace *, const agg_matrix_inputs *, agg_matrix_outputs *);
+                int cb_scan_impl(rk_cpp_workspace *, const double *, int64_t, double, double *, int64_t, int64_t *);
                 static void count(const char *name) {
                     char key[64], value[32];
                     snprintf(key, sizeof key, "RK_CALLS_%s", name);
@@ -462,13 +463,13 @@ end
                     snprintf(value, sizeof value, "%d", (old ? atoi(old) : 0) + 1);
                     setenv(key, value, 1);
                 }
-                int agg_matrix(const agg_matrix_inputs *a, agg_matrix_outputs *b) {
+                int agg_matrix_ws(rk_cpp_workspace *w, const agg_matrix_inputs *a, agg_matrix_outputs *b) {
                     count("agg_matrix");
-                    return agg_matrix_impl(a, b);
+                    return agg_matrix_impl(w, a, b);
                 }
-                int cb_scan(const double *x, int64_t n, double a, double *y, int64_t c, int64_t *length) {
+                int cb_scan_ws(rk_cpp_workspace *w, const double *x, int64_t n, double a, double *y, int64_t c, int64_t *length) {
                     count("cb_scan");
-                    return cb_scan_impl(x, n, a, y, c, length);
+                    return cb_scan_impl(w, x, n, a, y, c, length);
                 }
                 """)
             write(joinpath(package, "src", "bindings.c"), cpp_r_bindings(bound))

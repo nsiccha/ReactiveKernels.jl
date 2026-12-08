@@ -209,8 +209,13 @@ def main():
     run([args.clang, *cxx_target_flags, *flags, "-S", "-emit-llvm",
          str(output / "translation-unit.ii"), "-o", str(output / "primal.ll")],
         "clang.log")
+    # `preserve-nvvm` makes the functions an Enzyme registration names
+    # external while Enzyme reads them; `preserve-nvvm-end` gives them back
+    # their own linkage. Without it, every exported file defines the runtime's
+    # registered functions (rk_cpp::workspace_take, workspace_give) as strong
+    # symbols, and two such files do not link together.
     run([args.opt, "-load-pass-plugin=" + str(enzyme), *args.enzyme_option,
-         "-passes=preserve-nvvm,enzyme", "-S",
+         "-passes=preserve-nvvm,enzyme,preserve-nvvm-end", "-S",
          str(output / "primal.ll"), "-o", str(output / "enzyme.ll")], "enzyme.log")
     if args.target:
         # A call through a declaration whose size_t is wider than the target's
