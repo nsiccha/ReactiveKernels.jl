@@ -16,6 +16,17 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.584
+
+`jax_source` converts the array fields of a tuple or named-tuple input on
+entry, as it converts an array input. A caller may then pass NumPy arrays in
+the record, such as a model's data as one `record_input` record, and a module
+function reads them by a traced index (a loop's `control.w[i]`). Each numeric
+array field, nested records' fields included, is converted with
+`jnp.asarray`, and a `float_type = Float32` module casts the float ones to
+`float32`; scalar fields keep the value passed. Such a read used to raise
+`TracerArrayConversionError` unless the caller converted the field.
+
 ## 0.1.583
 
 `cpp_source` translates dense linear algebra, the calls `jax_source` already

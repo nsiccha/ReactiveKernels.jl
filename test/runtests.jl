@@ -199,6 +199,7 @@ const _MATRIX_CORE_TESTS = (
     "test_jax_world_age.jl",
     "test_jax_static_guards.jl",
     "test_jax_static_fields.jl",
+    "test_jax_record_inputs.jl",
     "test_jax_prepared_scalar_types.jl",
     "test_jax_prepared_scalars.jl",
     "test_jax_char.jl",
