@@ -1719,6 +1719,21 @@ function _kernel_note_endpoint_port_type!(local_types, actual::Symbol, formal;
 end
 _kernel_endpoint_type(note) = first(note)
 
+# A declared port that an object endpoint's typed argument reads keeps its
+# declaration: the spliced call checks each value against the argument's type
+# when it runs (`_kernel_expand`). A declaration with no value of that type
+# (`location::String` read as `normal`'s `location::Float64`) could only fail
+# there, so the kernel is refused when it is defined, as it was before ports
+# kept their declarations (RK 0.1.570).
+function _kernel_check_endpoint_argument(ports::Dict{Symbol,Value}, name::Symbol,
+                                         @nospecialize(T))
+    declared = valtype(ports[name])
+    typeintersect(declared, T) === Union{} && throw(ArgumentError(
+        "kernel port :$name is declared $declared, but an object endpoint argument " *
+        "of type $T reads it, and no value has both types"))
+    nothing
+end
+
 # Expression heads that bind names or otherwise cannot be relocated into a
 # branch arm by substitution. A recipe source containing any of these (at any
 # depth) is rejected loudly rather than inlined with changed meaning.
@@ -5331,6 +5346,9 @@ function _kernel_expand(block, signature_inputs = Tuple{Symbol,Any}[],
     port_values_var = _kernel_gensym(:kernel_port_values)
     port_order = Symbol[]
     annotations = Dict{Symbol,Vector{Any}}()
+    # Declared ports read as an object endpoint's typed argument:
+    # `(name, argument type)`, checked once every port is declared.
+    endpoint_arguments = Tuple{Symbol,Any}[]
     have_names = Symbol[]
     want_names = Symbol[]
     entries = Any[]
@@ -5501,8 +5519,13 @@ function _kernel_expand(block, signature_inputs = Tuple{Symbol,Any}[],
                 # A declared port keeps its declaration (a HAVE port's is the
                 # kernel's boundary): a spliced endpoint call checks it
                 # against the formal's type when it runs, as Julia's call
-                # would, rather than redeclaring the port.
-                checked && haskey(authored_types, name) && continue
+                # would, rather than redeclaring the port. A declaration
+                # that no value of the argument's type satisfies is refused
+                # at definition (`_kernel_check_endpoint_argument`).
+                if checked && haskey(authored_types, name)
+                    push!(endpoint_arguments, (name, T))
+                    continue
+                end
                 push!(annotations[name], T)
             end
             # `inferred` types the whole RHS value; a destructured `(a,)` binds
@@ -5562,6 +5585,10 @@ function _kernel_expand(block, signature_inputs = Tuple{Symbol,Any}[],
     end
     for name in have_names
         push!(prelude, :($push_unique_ref($have_var, $(QuoteNode(name)))))
+    end
+    for (name, T) in endpoint_arguments
+        push!(prelude, :($(GlobalRef(@__MODULE__, :_kernel_check_endpoint_argument))(
+            $ports_var, $(QuoteNode(name)), $T)))
     end
 
     # Count authored recipe DEFINITIONS per output name — only a SINGLE-definition output may be
