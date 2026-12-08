@@ -6053,7 +6053,8 @@ function _desugar_selected_plate(cells, ivar, rkind, line, data, plate_defs; mod
                 isdisjoint(last(_cell_value_reads(ex, locals, ivar)), indexedlocals) ||
                     (key = nothing)
                 if key === nothing
-                    _cell_value!(out, values, nm, locals, ex; observation = !latent)
+                    _cell_value!(out, values, nm, locals, ex; observation = !latent,
+                        observes = latent ? nothing : lhs)
                 else
                     _keyed_cell_value!(out, values, nm, locals, ex, ivar,
                         indices, key, plate_defs)
@@ -6563,11 +6564,13 @@ _cell_statement!(values::_CellValues, st::Pair) = push!(values.statements, st)
 # binds as the local `name` (its next statement); `output` an indexed output
 # that later cells read as `name[i]`; `observation` an argument of an
 # observed statement, which binding guards with the observation's presence
-# (`_guard_missing_observation_argument`).
+# (`_guard_missing_observation_argument`); `observes` that observed
+# statement's left-hand side.
 function _cell_value!(out, values::_CellValues, name::Symbol, locals, rhs;
-        holds::Bool = false, output::Bool = false, observation::Bool = false)
+        holds::Bool = false, output::Bool = false, observation::Bool = false,
+        observes = nothing)
     push!(values.entries, (; name, locals = copy(locals), rhs, holds, output,
-        observation, position = length(values.statements)))
+        observation, observes, position = length(values.statements)))
     push!(out, Expr(:_rkppl_cell_value, length(values.entries)))
     return name
 end
@@ -6599,30 +6602,42 @@ function _emit_cell_values!(out, values::_CellValues, plate_defs)
     # column, computed once per row; a data-only local keeps its column, which
     # binding computes once.
     #
-    # A data-only local that only observation arguments read, directly or
-    # through other such locals, belongs to those observations: an
-    # observation's missing cell skips it too, as it skips the argument. Its
-    # column carries the selected-argument marker, so binding computes it
-    # under their presence (`_guard_missing_observation_argument`).
+    # A local that only observation arguments read, directly or through other
+    # such locals, belongs to those observations: an observation's missing
+    # cell skips it too, as it skips the argument. One that reads more than
+    # data and that only one observation's arguments read (its mean and its
+    # scale) is computed in each of them, under that observation's guard. A
+    # shared column would be computed at a missing row, and guarding it would
+    # need a skipped arm of the local's type in the per-evaluation program,
+    # which a vector-valued local does not have. One that several
+    # observations read keeps its column, computed once per row (a cell query
+    # of both computes it once), at every row. A data-only one keeps its
+    # column, which carries the selected-argument marker, so binding computes
+    # it under their presence (`_guard_missing_observation_argument`).
     readers = zeros(Int, length(statements))
     observed = trues(length(statements))
-    count_reads!(locals, rhs, observation) =
+    observations = [Set{Any}() for _ in statements]
+    count_reads!(locals, rhs, observation, observes) =
         foreach(_needed_cell_local_indices(aliases(locals), readcolumn(rhs))) do k
             readers[k] += 1
             observed[k] &= observation
+            union!(observations[k], observes)
         end
     for st in out
         Meta.isexpr(st, :_rkppl_cell_value, 1) || continue
         e = entries[st.args[1]]
-        count_reads!(e.locals, e.rhs, e.observation)
+        count_reads!(e.locals, e.rhs, e.observation,
+            e.observes === nothing ? () : (e.observes,))
     end
     for k in reverse(eachindex(statements))
         haskey(holding, k) && continue
-        readers[k] > 0 && count_reads!(statements[1:k-1], last(statements[k]), observed[k])
+        readers[k] > 0 && count_reads!(statements[1:k-1], last(statements[k]),
+            observed[k], observations[k])
     end
     dataonly = [issubset(first(_cell_value_reads(last(statements[k]), statements[1:k-1], ivar)), data)
         for k in eachindex(statements)]
-    inline = [!haskey(holding, k) && readers[k] == 1 && !dataonly[k]
+    inline = [!haskey(holding, k) && !dataonly[k] &&
+              (readers[k] == 1 || observed[k] && length(observations[k]) == 1)
         for k in eachindex(statements)]
     for k in eachindex(statements)
         !haskey(holding, k) && readers[k] > 0 && observed[k] && dataonly[k] &&

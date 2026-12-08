@@ -16,6 +16,29 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.1.374
+
+A `@plate` cell's local that reads a parameter and that several arguments
+of one observation read is skipped at that observation's missing row:
+
+```julia
+@plate for i in eachindex(y)
+    m = a * sqrt(x[i])
+    y[i] ~ Normal(m, exp(m))
+end
+```
+
+with `y[2] = missing` no longer evaluates `sqrt(x[2])`, so `x[2] = -1.0` no
+longer throws a `DomainError` when the model is evaluated. Each argument that
+reads the local computes it under the observation's missing-data guard, as a
+single reader already did. The local no longer has a column of its own, so it
+is computed once per reading argument at a present row, not once per row.
+
+A local that arguments of several observations read (`y1[i] ~ Normal(m, s)`
+and `y2[i] ~ Normal(2m, s)`) keeps its column, computed once per row, so a
+cell query of both observations still computes it once. It is still computed
+at a row where all of those observations are missing.
+
 ## 0.1.373
 
 An integer array declared by a `@plate` loop's cells, which each read it only
