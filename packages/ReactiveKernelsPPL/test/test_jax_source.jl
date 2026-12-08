@@ -1297,11 +1297,16 @@ end
 # so on a fresh binding it is unheld. It is an input of `prepare_data` there,
 # named in `UNTRANSLATED`, as it is after a query ran on the binding.
 # `jax_source` raised on the fresh binding (snag jax-source-raise-32cad379).
+# A helper builds the design, so the submodel's `X * beta` is `Base.:*`, such
+# a parameter-dependent call. A design written `hcat(...)` keeps the
+# product's bare `*` (bd83b5857): binding then needs the design whole and
+# holds `X` and everything it reads, `calibration` included.
 const jax_ppl_scale_calls = Ref(0)
 function jax_ppl_opaque_scale(x)
     jax_ppl_scale_calls[] += 1
     sum(abs2, x) + 0.5
 end
+jax_ppl_design(s) = hcat(ones(length(s)), s)
 @rkppl jax_ppl_hold_effects(X, ncoef) = begin
     beta[1:ncoef] .~ Normal.(0, 1)
     return X * beta
@@ -1310,7 +1315,7 @@ end
     model = @rkppl begin
         calibration = jax_ppl_opaque_scale(x_fit)
         scaled = x ./ calibration
-        X = hcat(ones(length(scaled)), scaled)
+        X = jax_ppl_design(scaled)
         mu ~ jax_ppl_hold_effects(X, 2)
         y .~ Normal.(mu, 1.0)
     end
