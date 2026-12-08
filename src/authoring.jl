@@ -2062,11 +2062,15 @@ function _kernel_unspliced_call_lowering(call::Expr, spec::KernelSpec,
     isempty(args) && _kernel_check_nested_call(spec, 0)
     inlinable = _kernel_inline_signature_supported(signature) &&
         length(args) == length(inputs(spec)) && length(outputs(spec)) == 1 &&
-        all(plan(spec).recipes) do r
-            !(r.op isa Union{_AuthoredPlateOp,_AuthoredScanOp}) &&
-                r.source !== _NO_KERNEL_SOURCE
-        end
+        !_kernel_child_holds_regions(spec)
     inlinable ? :inline : :prepared
+end
+
+# Whether a child's planned recipes hold an authored plate or scan, or a recipe
+# without authored source: a lazy arm or a closure then applies the child as a
+# kernel prepared on its own (`_KernelPreparedChild`), not as inlined source.
+_kernel_child_holds_regions(spec::KernelSpec) = any(plan(spec).recipes) do r
+    r.op isa Union{_AuthoredPlateOp,_AuthoredScanOp} || r.source === _NO_KERNEL_SOURCE
 end
 
 # A child kernel prepared once when its caller is defined and applied where
@@ -2931,13 +2935,19 @@ function _kernel_plate_branch_arms(scalar_body, formals::Vector{Symbol},
     isempty(table) ? nothing : table
 end
 
-function _kernel_plate_arm_entries(rhs, names, shared, mod, scope; endpoint_cache)
+# `bind_arguments` (a top-level branch, `_kernel_expand`) binds the computed
+# arguments of a call of a region-holding child first
+# (`_kernel_arm_bound_arguments`); a plate cell's arms keep their spelling.
+function _kernel_plate_arm_entries(rhs, names, shared, mod, scope; endpoint_cache,
+                                   bind_arguments::Bool = false)
     parts = _kernel_branch_parts(rhs)
     parts === nothing && return nothing
     _, then_side, else_side = parts
     entry(side) = _kernel_branch_parts(side) === nothing ?
-        _kernel_plate_arm_spec(side, names, shared, mod, scope; endpoint_cache) :
-        _kernel_plate_arm_entries(side, names, shared, mod, scope; endpoint_cache)
+        _kernel_plate_arm_spec(side, names, shared, mod, scope; endpoint_cache,
+                               bind_arguments) :
+        _kernel_plate_arm_entries(side, names, shared, mod, scope; endpoint_cache,
+                                  bind_arguments)
     then_entry, else_entry = entry(then_side), entry(else_side)
     then_entry === nothing && else_entry === nothing && return nothing
     (; then_arm = then_entry, else_arm = else_entry)
@@ -2949,9 +2959,11 @@ end
 # Sequential local bindings in an arm remain
 # separate recipes, so a plate can share a binding without evaluating the arm
 # on a lane that does not take it.
-function _kernel_plate_arm_spec(side, names, shared, mod, scope; endpoint_cache)
+function _kernel_plate_arm_spec(side, names, shared, mod, scope; endpoint_cache,
+                                bind_arguments::Bool = false)
     arm = _kernel_branch_unwrap(side)
     arm isa Symbol && return nothing
+    bind_arguments && (arm = _kernel_arm_bound_arguments(arm, mod))
     _kernel_plate_arm_value(arm, mod) || return nothing
     ports = _kernel_free_ports(arm, names)
     statements = arm isa Expr && arm.head === :block ? deepcopy(arm.args) : Any[deepcopy(arm)]
@@ -2999,6 +3011,54 @@ function _kernel_plate_arm_value(ex, mod)
         end
     end
     all(arg -> _kernel_plate_arm_value(arg, mod), ex.args)
+end
+
+# A top-level arm with each computed argument of a call of a region-holding
+# child (`_kernel_child_holds_regions`) bound to a local of its own first, as
+# an author writes `t = log.(x); child(t)`. The arm's graph can then splice the
+# call over names (`_kernel_plate_arm_value`), and a top-level branch is lowered
+# from that graph (branch_regions.jl) instead of applying the child as a kernel
+# prepared on its own. A straight-line body gives a child call's computed
+# argument its own recipe the same way (`_kernel_constructed_endpoint`). A call
+# in a lazy position of the arm (under `if`, `&&` or `||`) keeps its
+# arguments, so the arm evaluates nothing it would not evaluate when taken.
+function _kernel_arm_bound_arguments(arm, mod)
+    statements = arm isa Expr && arm.head === :block ? arm.args : Any[arm]
+    rewritten = Any[]
+    for statement in statements
+        bindings = Any[]
+        value = statement isa Expr && statement.head === :(=) ?
+            Expr(:(=), statement.args[1],
+                 _kernel_bind_child_arguments!(bindings, statement.args[2], mod)) :
+            _kernel_bind_child_arguments!(bindings, statement, mod)
+        append!(rewritten, bindings)
+        push!(rewritten, value)
+    end
+    length(rewritten) == length(statements) ? arm : Expr(:block, rewritten...)
+end
+
+_kernel_bind_child_arguments!(bindings, ex, mod) = ex
+function _kernel_bind_child_arguments!(bindings, ex::Expr, mod)
+    ex.head in (:if, :elseif, :&&, :||, :block, :let, :->, :function, :do,
+                :macrocall, :quote, :generator, :comprehension) && return ex
+    call = Expr(ex.head, Any[_kernel_bind_child_arguments!(bindings, arg, mod)
+                             for arg in ex.args]...)
+    child = _kernel_called_spec(call, mod, Set{Symbol}(), Dict{Symbol,Any}())
+    child === nothing && return call
+    arguments = call.args[2:end]
+    all(arg -> arg isa Symbol, arguments) && return call
+    any(arg -> arg isa Expr && arg.head in (:parameters, :kw, :(...)), arguments) &&
+        return call
+    _kernel_inline_signature_supported(child.call_signature) &&
+        length(arguments) == length(inputs(child)) && length(outputs(child)) == 1 &&
+        _kernel_child_holds_regions(child) || return call
+    for i in 2:length(call.args)
+        call.args[i] isa Symbol && continue
+        name = _kernel_gensym(:arm_argument)
+        push!(bindings, Expr(:(=), name, call.args[i]))
+        call.args[i] = name
+    end
+    call
 end
 
 Base.@nospecializeinfer function _kernel_authored_plate(
@@ -5417,7 +5477,7 @@ function _kernel_expand(block, signature_inputs = Tuple{Symbol,Any}[],
                 (branch_arm_specs === nothing ||
                  !_symbol_haskey(branch_arm_specs, outputs[1][1])) ?
                 _kernel_plate_arm_entries(authored_rhs, known, Set{Symbol}(),
-                    mod, known; endpoint_cache) : nothing
+                    mod, known; endpoint_cache, bind_arguments = true) : nothing
             local_types = Dict{Symbol,Any}()
             materialized = Tuple{Symbol,Any,Any}[]
             rewritten, inferred = _kernel_constructed_endpoint(

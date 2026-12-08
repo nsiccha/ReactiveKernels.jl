@@ -1,8 +1,8 @@
 # Changelog
 
-## 0.1.25
+## 0.1.26
 
-Requires ReactiveKernels 0.1.569.
+Requires ReactiveKernels 0.1.570.
 
 - More laws take a parameter in link space, each as a recipe from a named
   port that `ReactiveKernels.kernel_input_port` finds: `gamma` gains `log_mu`
@@ -58,6 +58,36 @@ Requires ReactiveKernels 0.1.569.
   as it does given `r` (0.1.19). It shifts the shape by one only where the
   shape is below the smallest normal number, so an ordinary shape costs the
   two log-gammas of a long count and no more.
+
+## 0.1.25
+
+- The hidden Markov probability laws (`hmm_logdensity`,
+  `normal_hmm_logdensity` and `exponential_hmm_logdensity`) weigh each
+  forward step in probability space when there are more than two states.
+  One- and two-state chains retain the log-space fold, which already uses
+  at most K exponential/logarithm pairs per step and needs no scaling or
+  second history column. Beside each log weight the probability-space forward
+  scan keeps its scaled weight `exp(alpha - c)`, with the step's shift `c`
+  fixed before the step (the previous step's largest log weight plus the
+  step's largest log emission), and gives state j the term
+  `c + log(sum_i transition[i, j] * scaled_i)`: K `exp` and K `log` per step,
+  where the log-space fold took K(K - 1) `exp`/`log1p` pairs, and no
+  transition weight is taken to the log scale. A destination whose shifted
+  sum falls below 2^-1000 (an underflowed term may be missing) or is not
+  finite, and every destination of a step whose shift is not finite, keeps
+  the exact log-space fold over the logarithms of its weights.
+  Values agree with the log-weights twins at the logarithms of the weights to
+  rounding (no longer to the bit), and gradients to rounding. Where the
+  probability-space sum is used, a zero transition weight can have a finite
+  gradient; the log-space form multiplies the infinite slope of `log(0)` by
+  a zero. A finite tie keeps
+  the softmax derivative `(1/2, 1/2)`. A negative transition weight throws a
+  `DomainError` as before. The log-weights twins and every state posterior
+  are unchanged.
+- The compat floor is ReactiveKernels 0.1.569. The probability laws choose
+  between the two passes with a lazy branch, and that release lowers the
+  branch's arms with the enclosing kernel's buffers. With an older
+  ReactiveKernels, every call of these laws allocates.
 
 ## 0.1.24
 

@@ -181,6 +181,82 @@ end
 end
 
 
+# With more than two states the probability laws weigh each step in
+# probability space, shifted before the step, and fall back to the log-space fold where the
+# shifted sum underflows. Against the log-weights law at the logarithms of the
+# weights (the same paths, summed in log space): values to 1e-12 relative and
+# Enzyme Reverse gradients to 1e-10, where that law's gradient is finite (at a
+# zero weight its log is -Inf, and the derivative of its logarithm is not).
+@testset "probability steps against the log-space fold" begin
+    law = prepare(hmm_logdensity)
+    twin = prepare(hmm_log_weights_logdensity)
+    backend = DI.AutoEnzyme(; mode = Enzyme.Reverse)
+    gradients(f, args) = map(((:log_emissions, 1), (:transition, 2), (:initial, 3))) do (active, position)
+        f === law || (active = (:log_emissions, :log_transition, :log_initial)[position])
+        ad_gradient(prepare_ad(f, backend, args...; active), args...)
+    end
+    function agrees(log_emissions, transition, initial)
+        expected = twin(log_emissions, log.(transition), log.(initial))
+        value = law(log_emissions, transition, initial)
+        isfinite(expected) || return isequal(value, expected)
+        isapprox(value, expected; rtol = 1e-12) || return false
+        ours = gradients(law, (log_emissions, transition, initial))
+        theirs = gradients(twin, (log_emissions, log.(transition), log.(initial)))
+        # d/dw of f(log w) is f'(log w) / w.
+        theirs = (theirs[1], theirs[2] ./ transition, theirs[3] ./ initial)
+        all(zip(ours, theirs)) do (a, b)
+            all(i -> !isfinite(b[i]) || isapprox(a[i], b[i]; rtol = 1e-10, atol = 1e-12),
+                eachindex(a, b))
+        end
+    end
+    for K in (1, 2, 3), T in (0, 1, 2, 7), seed in 1:2
+        log_emissions = [-3abs(sin(seed + 1.7t + 2.3k)) for t in 1:T, k in 1:K]
+        initial = [0.2 + abs(cos(seed + k)) for k in 1:K]
+        @test agrees(log_emissions, rand_stochastic(K, seed), initial)
+        @test agrees(log_emissions, fill(1 / K, K, K), ones(K))
+        T >= 2 || continue
+        @test agrees(log_emissions,
+            cat((rand_stochastic(K, seed + s) for s in 1:(T - 1))...; dims = 3), initial)
+        @test agrees(log_emissions,
+            reshape([abs(sin(seed + i + 2s)) + 0.01 for i in 1:K, s in 1:(T - 1)],
+                K, 1, T - 1), initial)
+        K >= 2 || continue
+        # Structural zeros, a state the second step rules out, and a zero
+        # initial weight.
+        zeroed = rand_stochastic(K, seed)
+        zeroed[1, 2] = zeroed[2, 1] = 0.0
+        @test agrees(log_emissions, zeroed, initial)
+        ruled_out = copy(log_emissions)
+        ruled_out[2, 1] = -Inf
+        @test agrees(ruled_out, zeroed, initial)
+        @test agrees(log_emissions, rand_stochastic(K, seed), [0.0; initial[2:end]])
+    end
+    # Finite ties keep the softmax derivative.
+    @test agrees(zeros(5, 3), fill(1 / 3, 3, 3), ones(3))
+
+    # Log weights more than 745 apart: exp of their difference underflows, and
+    # the leading state cannot move into the first destination, so that
+    # destination's shifted sum is zero and takes the log-space fold.
+    log_emissions = [0.0 -800.0 -5.0; -900.0 0.0 -3.0; 0.0 -1.0 -760.0; -2.0 -2.0 -2.0]
+    moves = [0.0 0.5 0.5; 0.3 0.0 0.7; 1.0 0.0 0.0]
+    for initial in ([1.0, 0.0, 0.0], [1.0, 1e-300, 1.0])
+        @test isfinite(law(log_emissions, moves, initial))
+        @test agrees(log_emissions, moves, initial)
+        @test law(log_emissions, moves, initial) ≈ hmm_path_reference(log_emissions,
+            (i, j, t) -> moves[i, j], initial) rtol=1e-13
+    end
+
+    # A weight whose logarithm would throw still throws.
+    @test_throws DomainError law(zeros(3, 2), [1.2 -0.2; 0.5 0.5], [0.5, 0.5])
+    @test_throws DomainError law(zeros(3, 2), [0.8 0.2; 0.5 0.5], [-0.5, 0.5])
+
+    # State and step counts select a pass at runtime; neither scan's body
+    # grows with the data, including across the small-state boundary.
+    bound = [prepare(hmm_logdensity; bound = (log_emissions = zeros(T, K),))
+             for T in (0, 3, 37), K in (1, 2, 3, 7)]
+    @test allequal(code_expr.(bound))
+end
+
 @testset "family emission laws" begin
     transition = [0.8 0.2; 0.3 0.7]
     initial = [0.4, 0.6]
@@ -277,8 +353,9 @@ end
 
 # The log-weights laws take the transition and initial weights on the log
 # scale: no probability is formed, so a weight below Float64's smallest
-# positive number keeps its value. Each probability law is its log-weights law
-# at the logarithms of its weights.
+# positive number keeps its value. Each probability law sums the same paths as
+# its log-weights law at the logarithms of its weights, in probability space,
+# so the two agree to rounding.
 @testset "log-weight laws" begin
     law = prepare(hmm_log_weights_logdensity)
     log_emissions = [-1.2 -0.4 -2.0; -0.3 -1.9 -0.8; -2.2 -0.6 -1.1;
@@ -287,8 +364,8 @@ end
     initial = [0.5, 0.3, 0.2]
     @test law(log_emissions, log.(transition), log.(initial)) ≈
         hmm_path_reference(log_emissions, (i, j, t) -> transition[i, j], initial) rtol=1e-13
-    @test law(log_emissions, log.(transition), log.(initial)) ==
-        prepare(hmm_logdensity)(log_emissions, transition, initial)
+    @test law(log_emissions, log.(transition), log.(initial)) ≈
+        prepare(hmm_logdensity)(log_emissions, transition, initial) rtol=1e-14
 
     # A per-step log-softmax over the previous state (states × 1 × (steps - 1)),
     # with unnormalized initial log weights, as an input-output model states it.
@@ -339,9 +416,9 @@ end
     @test normal_log_law(streams, locations, scales, log_moves, log_start) ≈
         hmm_log_path_reference(two_stream, (i, j, t) -> log_moves[i, 1, t - 1],
             log_start) rtol=1e-13
-    @test normal_log_law(streams, locations, scales, log_moves, log_start) ==
+    @test normal_log_law(streams, locations, scales, log_moves, log_start) ≈
         prepare(normal_hmm_logdensity)(streams, locations, scales, exp.(log_moves),
-            exp.(log_start))
+            exp.(log_start)) rtol=1e-14
     exponential_log_law = prepare(exponential_hmm_log_weights_logdensity)
     positive, rate_scales = abs.(streams), [2.0 0.5; 0.7 1.4]
     exponential_emissions = [sum(logpdf(Exponential(rate_scales[k, s]), positive[t, s])

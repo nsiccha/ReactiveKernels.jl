@@ -2540,7 +2540,10 @@ end
 # `log_transition` and `log_initial` on the log scale, as a model whose weights
 # are defined there (a per-step log-softmax, say) states them: no probability
 # is formed, so it is neither rounded nor taken back to the log scale. The
-# probability laws take the logarithms of their weights and call the twin.
+# probability laws with more than two states weigh each step in probability
+# space instead (below, `_hmm_forward`) and agree with their twins at the logarithms of their
+# weights to rounding; their state posteriors are the twins' at those
+# logarithms.
 #
 # The pass is one history scan over the (step, state) cells: a cell reads the
 # previous step's K cells from the scan's own output, so no step allocates a
@@ -2615,10 +2618,121 @@ end
     return T == 0 ? 0.0 : _hmm_total(forward, (T - 1) * K, K)
 end
 
+# The probability laws' forward pass weighs each step in probability space.
+# Beside each log weight α, the history keeps its scaled weight exp(α - c_t),
+# with c_t fixed at the step's first state, before its log weights: the
+# previous step's largest log weight (the largest initial log weight at step 1)
+# plus the step's largest log emission. A scaled weight is then at most the
+# transition's column sum (K for a row-stochastic matrix). State j of the next
+# step receives c_t + log(Σ_i transition[i, j] exp(α_i - c_t)), so a step
+# costs K `exp` and K `log` where the log-space fold costs K(K - 1)
+# `exp`/`log1p` pairs, and no transition weight is taken to the log scale.
+# The shift's derivative cancels between c_t and the scaled sum: a finite tie
+# keeps the softmax derivative (1/2, 1/2), to rounding. A sum below 2^-1000
+# may have lost terms to underflow, and an infinite one is not a weight: that
+# destination takes the exact fold of the log-space pass instead, over the
+# logarithms of its K weights, as does every destination of a step whose
+# shift is not finite (its scaled weights are zero).
+ReactiveKernels.@_record_source @inline function _hmm_largest(x, offset, K)
+    largest = x[offset + 1]
+    for k in 2:K
+        largest = max(largest, x[offset + k])
+    end
+    largest
+end
+ReactiveKernels.@_record_source @inline function _hmm_largest_emission(
+        log_emissions, t, K)
+    largest = log_emissions[t, 1]
+    for k in 2:K
+        largest = max(largest, log_emissions[t, k])
+    end
+    largest
+end
+ReactiveKernels.@_record_source @inline _hmm_step_shift(alpha, log_initial,
+        log_emissions, t, K) =
+    (t == 1 ? _hmm_largest(log_initial, 0, K) : _hmm_largest(alpha, (t - 2) * K, K)) +
+    _hmm_largest_emission(log_emissions, t, K)
+ReactiveKernels.@_record_source @inline _hmm_scaled(log_weight, shift) =
+    isfinite(shift) ? exp(log_weight - shift) : zero(shift)
+# Σ_i transition[i, j, step] times the scaled weight of state i, whose scaled
+# weights start after `offset`.
+ReactiveKernels.@_record_source @inline function _hmm_weighted(scaled, offset,
+        transition, j, step, K)
+    total = scaled[offset + 1] * _hmm_at(transition, 1, j, step)
+    for i in 2:K
+        total += scaled[offset + i] * _hmm_at(transition, i, j, step)
+    end
+    total
+end
+# `_hmm_incoming` at the logarithms of the transition weights.
+ReactiveKernels.@_record_source @inline function _hmm_exact_incoming(alpha,
+        previous, transition, j, step, K)
+    total = alpha[previous + 1] + log(_hmm_at(transition, 1, j, step))
+    for i in 2:K
+        total = ReactiveKernels._tie_exact_logaddexp(total,
+            alpha[previous + i] + log(_hmm_at(transition, i, j, step)))
+    end
+    total
+end
+# State j's incoming term from the step whose log weights and scaled weights
+# start after `previous`, with `shift` that step's c_t.
+ReactiveKernels.@_record_source @inline function _hmm_scaled_incoming(alpha,
+        scaled, previous, transition, j, step, K, shift)
+    total = _hmm_weighted(scaled, previous, transition, j, step, K)
+    0x1p-1000 <= total < Inf ? shift + log(total) :
+        _hmm_exact_incoming(alpha, previous, transition, j, step, K)
+end
+
+# Entry `(t - 1) * K + k` of `alpha` is the log weight of every path that is
+# in state k at step t, with the first t emissions, as in
+# `_hmm_log_weights_forward`; the same entry of `scaled` is its scaled weight.
+# The carry holds the previous step's shift and this step's, and with a
+# singleton destination axis it hands the step's shared incoming term from its
+# first state to the others.
+@kernel _hmm_forward(log_emissions, transition, log_initial) = begin
+    K = length(log_initial)
+    T = size(log_emissions, 1)
+    checked_emissions = _hmm_checked_emissions(log_emissions, K)
+    shaped_transition = _hmm_checked_transition(transition, K, T)
+    # The logarithm of a negative weight throws in the log-space pass; this
+    # pass takes none, so it checks the weights first.
+    checked_transition = isempty(shaped_transition) ||
+        !(minimum(shaped_transition) < 0) ? shaped_transition :
+        throw(DomainError(minimum(shaped_transition),
+            "transition weights must be nonnegative"))
+    shared_incoming = size(checked_transition, 2) == 1
+    forward = scan(1:(T * K); init = (previous = 0.0, shift = 0.0, incoming = 0.0),
+            history = (alpha = 0.0, scaled = 0.0)) do carry, cell, earlier
+        t = (cell - 1) ÷ K + 1
+        j = (cell - 1) % K + 1
+        previous = j == 1 ? carry.shift : carry.previous
+        shift = j == 1 ? _hmm_step_shift(earlier.alpha, log_initial,
+            checked_emissions, t, K) : carry.shift
+        incoming = t == 1 ? log_initial[j] :
+            shared_incoming && j > 1 ? carry.incoming :
+            _hmm_scaled_incoming(earlier.alpha, earlier.scaled, (t - 2) * K,
+                checked_transition, j, t - 1, K, previous)
+        alpha = incoming + checked_emissions[t, j]
+        ((previous = previous, shift = shift, incoming = incoming),
+         (alpha = alpha, scaled = _hmm_scaled(alpha, shift)))
+    end
+    return forward
+end
+
 @kernel hmm_logdensity(log_emissions, transition, initial) = begin
-    log_transition = log.(transition)
+    K = length(initial)
+    T = size(log_emissions, 1)
     log_initial = log.(initial)
-    return hmm_log_weights_logdensity(log_emissions, log_transition, log_initial)
+    # For K <= 2 the pairwise fold already uses at most K exp/log1p pairs
+    # per step. Scaling cannot reduce that work, and would add a second
+    # history column and the maximum reductions. Keep the smaller pass.
+    # K remains a runtime input, and only the selected scan executes.
+    return if K <= 2
+        hmm_log_weights_logdensity(log_emissions, log.(transition), log_initial)
+    else
+        forward = _hmm_forward(log_emissions, transition, log_initial)
+        T == 0 ? 0.0 : _hmm_total(forward.alpha, (T - 1) * K, K)
+    end
 end
 
 # The state path's posterior. Each law sums the weights of every state path;
@@ -2780,10 +2894,9 @@ end
 
 @kernel normal_hmm_logdensity(observed, locations, scales, transition,
         initial) = begin
-    log_transition = log.(transition)
-    log_initial = log.(initial)
-    return normal_hmm_log_weights_logdensity(observed, locations, scales,
-        log_transition, log_initial)
+    log_emissions = _normal_hmm_log_emissions(observed, locations, scales,
+        length(initial))
+    return hmm_logdensity(log_emissions, transition, initial)
 end
 
 @kernel normal_hmm_log_weights_state_posterior(observed, locations, scales,
@@ -2810,10 +2923,9 @@ end
 
 @kernel exponential_hmm_logdensity(observed, scales, transition,
         initial) = begin
-    log_transition = log.(transition)
-    log_initial = log.(initial)
-    return exponential_hmm_log_weights_logdensity(observed, scales, log_transition,
-        log_initial)
+    log_emissions = _exponential_hmm_log_emissions(observed, scales,
+        length(initial))
+    return hmm_logdensity(log_emissions, transition, initial)
 end
 
 @kernel exponential_hmm_log_weights_state_posterior(observed, scales,

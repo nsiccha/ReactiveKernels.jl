@@ -4781,8 +4781,12 @@ end
 
 # The recipes of an arm's graph over the branch recipe `r`: the arm's ports
 # read the branch inputs of the same name and its value is the branch output.
+# A plate cell's arm runs inside the cell loop, so it holds no plate, scan or
+# embedded kernel; a top-level region's arm (`regions`, branch_regions.jl) is
+# lowered as a plan of its own and may.
 Base.@nospecializeinfer function _plate_branch_arm_recipes!(
-        copied::Graph, @nospecialize(spec), r::Recipe, names, fresh)
+        copied::Graph, @nospecialize(spec), r::Recipe, names, fresh;
+        regions::Bool = false)
     arm = _plate_arm_plan(spec)
     ag = arm.graph
     inputs = Dict{Symbol,Value}()
@@ -4805,8 +4809,8 @@ Base.@nospecializeinfer function _plate_branch_arm_recipes!(
     recipes = Recipe[]
     for q in arm.recipes
         (q.effectful || length(q.outputs) != 1 ||
-         q.op isa Union{_AuthoredPlateOp,_AuthoredScanOp} ||
-         _embedded_kernel(q.op) !== nothing) && return nothing
+         (!regions && (q.op isa Union{_AuthoredPlateOp,_AuthoredScanOp} ||
+                       _embedded_kernel(q.op) !== nothing))) && return nothing
         args = Tuple(mapping[canon_id(ag, v.id)] for v in q.inputs)
         v = only(q.outputs)
         # Two branches in one cell can use the same arm graph. Each occurrence
@@ -7602,10 +7606,11 @@ function _plate_inferred_input_types(p::Plan; exemplar_types = nothing,
            (infer_ranks ||
             any(q -> _plate_branch_operation(q.op), r.op.kernel.plan.recipes))
         for v in r.inputs if infer_ranks || valtype(v) === Any)
-    # A statistics region's arms are lowered from its inputs
-    # (`_ls_region_exemplar_types`), which are no plate's operands here.
+    # A region's arms (a statistics region, `_ls_region_exemplar_types`, or a
+    # lazy branch's, branch_regions.jl) are lowered from its inputs, which are
+    # no plate's operands here.
     exemplar_types === nothing || union!(target, (canon_id(g, v.id) for r in p.recipes
-        if r.op isa _LSRegion for v in r.inputs))
+        if _region_arms(r.op) !== nothing for v in r.inputs))
     producer = Dict(canon_id(g, v.id) => r for r in p.recipes for v in r.outputs)
     needed = Set{Int}()
     while !isempty(target)
@@ -8423,6 +8428,30 @@ function _lower_with_ops_collecting(p::Plan;
             ast, constants, callables, recipes = _ls_region_program(
                 r.op.fast, r.op.literal, r.op.statistics;
                 exemplar_types = _ls_region_exemplar_types(g, r.op, inferred_exemplar_types),
+                contract_have_types = contract_value_types,
+                native_passes = false,
+                declare, recycle, pushdowns, outline, plate_element_types,
+                inline_sources, plate_programs, value_ids = region_ids)
+            offset = length(runtime_ops)
+            append!(runtime_ops, _table_ops(constants, callables, recipes))
+            append!(runtime_recipes, recipes)
+            append!(body.args, _embedded_statements(ast,
+                Any[callargs; last.(recycle)], lhs, offset;
+                source_ids = region_ids, value_ids))
+            continue
+        end
+        if inline_embedded && r.op isa _BranchRegion
+            # A lazy branch whose arms hold plates, scans or embedded kernels
+            # (branch_regions.jl): each arm's plan, lowered as this target
+            # lowers its own recipes, runs in its arm of an `if`.
+            region_ids = value_ids === nothing ? nothing : Dict{Symbol,ValueId}()
+            if exemplar_types !== nothing && inferred_exemplar_types === nothing
+                inferred_exemplar_types = _plate_inferred_input_types(p; exemplar_types)
+            end
+            contract_value_types === nothing && (contract_value_types =
+                _plate_contract_value_types(p; have_types = contract_have_types))
+            ast, constants, callables, recipes = _branch_region_program(
+                r.op, r, g, inferred_exemplar_types;
                 contract_have_types = contract_value_types,
                 native_passes = false,
                 declare, recycle, pushdowns, outline, plate_element_types,
@@ -11896,8 +11925,9 @@ end
 # tuple of results it returns to the enclosing plan.
 function _nonallocating_unsupported_recipe(p::Plan)
     for r in p.recipes
-        if r.op isa _LSRegion
-            for arm in (r.op.fast, r.op.literal)
+        arms = _region_arms(r.op)
+        if arms !== nothing
+            for arm in arms
                 unsupported = _nonallocating_unsupported_recipe(arm)
                 unsupported === nothing || return unsupported
             end
@@ -12142,7 +12172,7 @@ function _prepare_plan_body(p::Plan; passes = (), bound = (), on_error = nothing
             typeof(value)
         end
     end
-    lowered_plan = _lowering_plan(p)
+    lowered_plan = _branch_regions(_lowering_plan(p))
     record = _plan_exemplar_record(exemplars)
     native_ast, constants, callables, recipes = _sharing_cell_plans() do
         _with_plan_exemplars(record) do
