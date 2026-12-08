@@ -16,6 +16,28 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.578
+
+Portable `cpp_source` and `cpp_entry` emit each called body once. A called
+`@traceable` function, kernel, recipe body, scan step or plate cell becomes one
+`static` C++ function per argument signature, which every call of it calls.
+Before, every call was lowered in place as a forced-inline lambda, so a body
+called at k places appeared k times inside each copy of its caller, and the
+source grew with the product of the call depths. PreWarmupHMC's online
+warm-up step entry, which calls a density and its gradient from several places
+of a sampler step, was one C++ function of 139,456 lines; its source is now
+23,639 lines, its entry function 636, and its wasm32 `-O2` object builds in
+14 s instead of 755 s on one loaded CPU, with values matching native as before.
+An error check now follows only a statement that can set the status, where
+every statement had one (4,233 checks there instead of 69,374). The exception
+runtime is unchanged. Clang keeps some of these functions out of line, and a
+gradient entry then needs a static libEnzyme with the fixes for two Enzyme
+snags: `reverse-cache-si-a9d3a3c2` (`7d840bbb`; before it, a division by zero
+when such a function's inner loop runs fewer iterations than clang's unroll
+factor, or none) and `static-enzyme-se-cda84616` (before it, a segmentation
+fault when such a function takes a constant matrix and allocates an array). See
+`docs/src/cpp-gradient.md`.
+
 ## 0.1.577
 
 A port whose declaration no value of an object endpoint argument's type

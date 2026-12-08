@@ -91,6 +91,17 @@ the array's `{data, length}` pair. Earlier builds then abort in
 `-fno-vectorize`, which `export.py` passes for llvm-cbe's sake. A
 backend-only reproducer is `benchmark/repro_enzyme_frozen_owned_pair.ll`.
 
+The portable runtime emits each called body as a function of its own
+(ReactiveKernels 0.1.578 and later), which clang may keep out of line. Static
+Enzyme needs two more fixes for such functions. Without the fix for Enzyme snag
+`reverse-cache-si-a9d3a3c2` (libEnzyme `7d840bbb`), it computes the tape size
+of a nested loop before the inner loop's guard, and when the inner loop runs
+fewer iterations than clang's unroll factor, none included, the derivative
+stops with a division by zero (SIGFPE). Without the fix for Enzyme snag
+`static-enzyme-se-cda84616`, the derivative of a function that takes a constant
+matrix and allocates an array crashes with a segmentation fault, `7d840bbb`
+included. Each snag has a reproducer that needs no Julia.
+
 Enzyme's derivative of `lgamma` calls a `digamma` function (`digammaf` for
 `float`) that no C library provides. When the kernel translates `loggamma`,
 the source with a gradient entry defines them for Enzyme, computed as the

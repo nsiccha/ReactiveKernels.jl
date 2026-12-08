@@ -531,9 +531,11 @@ const REASSIGNED_CASES = (
         @test error isa CppEmissionError
         @test occursin("writing a borrowed input", sprint(showerror, error))
     end
-    # A rebound parameter has storage of its own; others still bind by reference.
+    # A rebound parameter has storage of its own: the called kernel's function
+    # takes the portable array handle by value, never a reference to the
+    # caller's local.
     source = cpp_source(rebinding_caller; want=:result, runtime=:portable)
-    @test occursin(r"auto rk_p\w* = ", source)
+    @test occursin(r"rk_cpp::array<double> rk_p\w*[,)]", source)
     @test !occursin(r"auto&& rk_p\w* = ", source)
     # Natively that writes the caller's vector.
     x = [3.0, 2.0]

@@ -91,6 +91,19 @@ const VG_OWNED = ad_value_and_gradient_kernel(vg_owned, AutoEnzyme(); active = :
     end
 end
 owned_steps_closed_form(q0, w, steps, eps) = q0 .* (1 .- 4eps .* w) .^ steps
+# The text of `root` and of every generated function it calls, transitively.
+function reached_functions(source, root)
+    text, seen = root, Set{String}()
+    while true
+        names = setdiff(Set(m.captures[1] for m in eachmatch(r"\b(rk_\w+)\(rk_context\b", text)), seen)
+        isempty(names) && return text
+        union!(seen, names)
+        for name in names
+            definition = match(Regex("static [^\\n(]+ " * name * "\\(rk_cpp::context& rk_context.*?\\n}\\n", "s"), source)
+            definition === nothing || (text *= definition.match)
+        end
+    end
+end
 # More inactive operands than cross one by one (`_AD_UNPACKED_OPERANDS`):
 # they cross as one packed constant, and the call stays inferred.
 const MANY = Tuple(Symbol(:a, i) for i in 1:(ReactiveKernels._AD_UNPACKED_OPERANDS + 4))
@@ -239,10 +252,11 @@ end
         # Enzyme's derivative of the sub-kernel's `lgamma` calls `digamma`.
         @test occursin("static double digamma(double x)", sources.value)
         @test sources.steps == cpp_source(vg_steps; want = :final, name = :vgs, runtime = :portable)
-        # The owned sub-kernel allocates its arrays itself.
+        # The owned sub-kernel allocates its arrays itself: in its own body or
+        # in the function of a body it calls (`_cpp_function_call`).
         owned_function = match(r"static int rk_vgo_lp_value_and_gradient\(.*?\n}\n"s, owned_source)
         @test owned_function !== nothing
-        @test occursin("rk_cpp::filled<double>(", owned_function.match)
+        @test occursin("rk_cpp::filled<double>(", reached_functions(owned_source, owned_function.match))
         @test_throws CppEmissionError cpp_source(vg_outer; want = :value, runtime = :exceptions)
         # Enzyme would differentiate a nested Enzyme call.
         @test_throws CppEmissionError cpp_source(vg_outer; want = :value, runtime = :portable, gradient = :q)

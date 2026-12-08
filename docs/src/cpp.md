@@ -4,9 +4,9 @@
 A C++ compiler builds the numerical function. The portable runtime also supports
 tuple and matrix inputs/results and multiple requested outputs.
 
-Recipe closures (for Enzyme) and the runtime's small accessors carry inlining
-hints only on GCC, Clang and compatible frontends. The ABI, runtime loops,
-bounds checks and errors are preserved.
+Each called body becomes one `static` function per argument signature. Other
+closures (for Enzyme) and small accessors carry GCC/Clang inlining hints. The
+ABI, runtime loops, bounds checks and errors are preserved.
 
 ## Emit a recurrence
 
