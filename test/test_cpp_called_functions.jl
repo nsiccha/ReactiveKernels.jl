@@ -76,6 +76,44 @@ end
     end
 end
 
+# Bodies and constant arguments are keyed by value and by type: `isequal`
+# holds for `0`, `false` and `0.0`, which lower to C++ values of different
+# types (snag `cpp-conditional-9ae31fcc`). The literal `0` passed to
+# `literal_smoothed` is a body of its own (its argument's recipe), and so is
+# the law's constant arm `0.0` inside the loop. When the function of the one
+# lowered first served the other too, emission refused the conditional's arms
+# ("Int64 and Float64") or the argument `k` ("requires Int64").
+@kernel literal_shifted(location::Float64, scale::Float64) = begin
+    standardized(x::Float64)::Float64 = (x - location) / scale
+    squared(x::Float64)::Float64 = begin
+        z::Float64 = scale == 0 ? 0.0 : standardized(x)
+        z * z
+    end
+end
+@kernel literal_smoothed(v::Float64, k::Int64) = begin
+    w = k == 0 ? v : v / k
+end
+@kernel literal_int_first(a::Float64, b::Float64, n::Int64) = begin
+    s = literal_smoothed(a, 0)
+    total = begin
+        acc = s
+        for t in 1:n
+            acc += literal_shifted(a, b).squared(log(1.0 * t))
+        end
+        acc
+    end
+end
+@kernel literal_float_first(a::Float64, b::Float64, n::Int64) = begin
+    head = begin
+        acc = 0.0
+        for t in 1:n
+            acc += literal_shifted(a, b).squared(log(1.0 * t))
+        end
+        acc
+    end
+    total = head + literal_smoothed(a, 0)
+end
+
 # The numbered names a body's lowering mints (`rk_d_3`) are unique per
 # emission; a function definition is found by its parameter list.
 definitions(src) = count(m -> true, eachmatch(r"^static [^\n(]+ rk_\w+\(rk_cpp::context& rk_context"m, src))
@@ -105,6 +143,27 @@ definitions(src) = count(m -> true, eachmatch(r"^static [^\n(]+ rk_\w+\(rk_cpp::
     @test !occursin("rk_context", exceptions)
 end
 
+@testset "bodies equal up to a literal's type are distinct functions" begin
+    E = ReactiveKernels._CppEqual
+    @test E(0) != E(0.0)
+    @test E(false) != E(0)
+    @test E(:(x + 0)) != E(:(x + 0.0))
+    @test E(QuoteNode(1)) != E(QuoteNode(1.0))
+    @test E((:k, :constant, 0)) != E((:k, :constant, 0.0))
+    @test E(Any[0, 1]) != E(Any[0.0, 1])
+    # Equal in value and in type, distinct objects still share one key.
+    for x in (:(x + 0), (:k, :constant, 0), [1.0, 2.0], (a = 1, b = Any[2.0]))
+        @test E(x) == E(deepcopy(x))
+        @test hash(E(x)) == hash(E(deepcopy(x)))
+    end
+    # The literal's function and the arm's are two functions, in either order.
+    for k in (literal_int_first, literal_float_first)
+        src = cpp_source(k; want = :total, name = :literal_bodies, runtime = :portable)
+        @test occursin(r"^static int64_t rk_\w+\(rk_cpp::context& rk_context\)"m, src)
+        @test occursin(r"^static double rk_\w+\(rk_cpp::context& rk_context\)"m, src)
+    end
+end
+
 @testset "called functions compute what native does" begin
     sources = [
         cpp_source(called_terms; want = :total, name = :called_terms, runtime = :portable),
@@ -112,6 +171,8 @@ end
         cpp_source(called_errors; want = :total, name = :called_errors, runtime = :portable),
         cpp_source(called_in_loop; want = :total, name = :called_in_loop, runtime = :portable),
         cpp_source(called_copies; want = :total, name = :called_copies, runtime = :portable),
+        cpp_source(literal_int_first; want = :total, name = :literal_int_first, runtime = :portable),
+        cpp_source(literal_float_first; want = :total, name = :literal_float_first, runtime = :portable),
     ]
     @test occursin("rk_cpp::release_to", sources[4])
     compiler = Sys.which("c++")
@@ -123,6 +184,8 @@ end
     child = prepare(calls_child; want = :total)
     in_loop = prepare(called_in_loop; want = :total)
     copies = prepare(called_copies; want = :total)
+    literals = [:literal_int_first => prepare(literal_int_first; want = :total),
+                :literal_float_first => prepare(literal_float_first; want = :total)]
     mktempdir() do dir
         file, library = joinpath(dir, "called.cpp"), joinpath(dir, "called." * Libdl.dlext)
         write(file, join(sources, "\n"))
@@ -154,6 +217,12 @@ end
             @test ccall(copied, Cint, (Ptr{Cdouble}, Int64, Ref{Cdouble}), x, length(x), output) == 0
             @test output[] ≈ copies(x)
             @test x == [1.0, 2.0, 3.0]
+            # `b = 0` takes the law's constant arm `0.0`.
+            for (name, native) in literals, a in (-1.5, 2.0), b in (0.0, 0.7), n in (0, 3)
+                @test ccall(Libdl.dlsym(handle, name), Cint, (Cdouble, Cdouble, Int64, Ref{Cdouble}),
+                            a, b, n, output) == 0
+                @test output[] ≈ native(a, b, n)
+            end
         finally
             Libdl.dlclose(handle)
         end
