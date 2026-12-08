@@ -200,9 +200,11 @@ _names_both_ways(edges...) = Set(Iterators.flatten((edge, reverse(edge)) for edg
         @test occursin(r"var\"lp_s\.log_scale\" = [A-Za-z_][\w.]*\(var\"lp_s\.scale\"\)", text)
         @test occursin(r"var\"lp_t\.log_scale\" = [A-Za-z_][\w.]*\(var\"lp_t\.scale\"\)", text)
         # The endpoint's typed formals check their arguments (3acce0958), so
-        # its result passes the call boundary: both are `lp_s`'s, by name.
-        @test occursin(r"var\"lp_s\.logpdf\" = let var\"#[^\"]+#op\d+\" = s, var\"#[^\"]+#op\d+\" = var\"lp_s\.log_scale\", var\"#[^\"]+#op\d+\" = var\"lp_s\.scale\"", text)
-        @test occursin("var\"lp_s.checked_call\" = Base.identity(var\"lp_s.logpdf\")\n", text)
+        # its result passes the call boundary: both are `lp_s`'s, by name. The
+        # law's `logpdf` returns its typed local `log_density`, declared under
+        # its endpoint-scoped name, so that is the value the boundary reads.
+        @test occursin(r"var\"lp_s\.logpdf__log_density\" = let var\"#[^\"]+#op\d+\" = s, var\"#[^\"]+#op\d+\" = var\"lp_s\.log_scale\", var\"#[^\"]+#op\d+\" = var\"lp_s\.scale\"", text)
+        @test occursin("var\"lp_s.checked_call\" = Base.identity(var\"lp_s.logpdf__log_density\")\n", text)
         @test occursin("lp_s = Base.identity(var\"lp_s.checked_call\")\n", text)
         @test occursin("var\"lp_t.x\" = ", text)
         # A bound child endpoint's scoped port reads its own value, not
