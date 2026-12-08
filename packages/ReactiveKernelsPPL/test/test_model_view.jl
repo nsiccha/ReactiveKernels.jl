@@ -60,8 +60,11 @@ _has_linenumber(x) = x isa LineNumberNode ||
         view = model_view(built)
         @test view isa RKPPLModelView
         @test view.coordinates == coordinate_names(built.layout)
-        # The data-only `xs` was computed once by `bind_data` and is a bound input.
-        @test view.inputs == [:unconstrained, :x, :x2, :xs, :y, :y2]
+        # The data-only `xs` was computed once by `bind_data` and is a bound
+        # input, and so are the indices of the loop over `y2`'s own indices,
+        # `_rkppl_range_y2_resp` (RKPPL 0.1.297): `inputs` lists the kernel's
+        # HAVE inputs as they are.
+        @test view.inputs == [:unconstrained, :_rkppl_range_y2_resp, :x, :x2, :xs, :y, :y2]
         @test view.outputs == [:posterior]
         @test view.graph === kernel_graph(built.spec)
         @test view.source === nothing
@@ -144,5 +147,12 @@ end
     built = build_kernel(bound)
     source = model_view(built; bound).source
     @test source == Base.remove_linenums!(deepcopy(kernel_expr(bound, built.layout)))
-    @test occursin("ReactiveKernelsPPL._ppl_range_values(scales,", string(source))
+    # A cell's distribution argument is one number (RKPPL 0.1.289): the source
+    # reads `scales` at each observed index into a bound column of the cells.
+    text = string(source)
+    @test occursin("_ppl_linear_scales = Base.vec(scales)", text)
+    @test occursin(r"_ppl_linear_scales\[[^]]+\]", text)
+    query = prepare_query(built, bound, :sampler)
+    @test Base.invokelatest(query, [0.3]) ≈ logpdf(Normal(0, 1), 0.3) +
+        logpdf(Normal(0.3, 0.5), 0.1) + logpdf(Normal(0.3, 1.0), 0.2)
 end

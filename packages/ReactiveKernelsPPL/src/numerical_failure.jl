@@ -70,6 +70,9 @@ const _ODE_TYPES = map(typeof, _ODE_FUNCTIONS)
 const _ODE_EXTENSIONS = (:ReactiveKernelsSciMLODEExt, :ReactiveKernelsBDFExt,
                          :ReactiveKernelsLowOrderRKExt)
 
+# The check only spares a handler: if reading a program fails, the query keeps
+# it, as before the check existed, and the failure is reported once. An
+# interrupt is the caller's, not a failure to read.
 """
     _numerical_failure_possible(kernels...) -> Bool
 
@@ -78,9 +81,6 @@ throw a `ReactiveKernels.NumericalFailure`: `false` only when the check above
 finds nothing that could. `_numerical_failure_witness` names the first thing
 it found.
 """
-# The check only spares a handler: if reading a program fails, the query keeps
-# it, as before the check existed, and the failure is reported once. An
-# interrupt is the caller's, not a failure to read.
 function _numerical_failure_possible(@nospecialize(kernels...))
     witness = try
         _numerical_failure_witness(kernels...)

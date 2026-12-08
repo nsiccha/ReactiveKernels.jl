@@ -614,3 +614,65 @@ function _resolve_scan(plan::StructuralPlan, s::ScanSpec)
         st.support) for st in s.step]
     return ScanSpec(s.states, s.loopvar, s.lo, s.hi, s.setup, step, s.maxlag, s.label)
 end
+
+# A top-level scan's call heads stay as written and run in the generated PPL
+# scope, whose vocabulary (`exp`, `sum`, `logistic`, `logaddexp`) its native,
+# JAX and C++ forms read by name. A name that scope does not bind at all
+# can only be a function of the model module, such as a caller's helper, and
+# the generated program would look it up where it is undefined. It resolves
+# here to the model module's binding, as a definition's call head does
+# (`_resolve_module_calls`); a model or scan name shadows it. `names` are
+# the model's names.
+function _scan_module_calls(s::ScanSpec, mod::Module, names::Set{Symbol})
+    scoped = union(names, Set{Symbol}(s.states), Set{Symbol}((s.loopvar,)),
+        Set{Symbol}(st.target for st in s.step))
+    value(ex) = _scan_module_value(ex, mod, scoped)
+    arguments(args) = args === nothing ? nothing : Any[value(a) for a in args]
+    setup = [ScanSetup(st.target, st.index, st.kind, st.family, arguments(st.args),
+        value(st.expr), st.support) for st in s.setup]
+    step = [ScanStep(st.kind, st.target, st.indexed, st.family, arguments(st.args),
+        value(st.expr), st.support) for st in s.step]
+    return ScanSpec(s.states, s.loopvar, s.lo, s.hi, setup, step, s.maxlag, s.label)
+end
+
+function _scan_module_value(ex, mod::Module, scoped::Set{Symbol})
+    ex isa Expr || return ex
+    ex.head === :quote && return ex
+    if ex.head === :generator
+        inner = union(scoped, Set{Symbol}(v for (v, _) in
+            first(_scan_generator_clauses(ex)) if v isa Symbol))
+        return Expr(ex.head, Any[_scan_module_value(a, mod, inner) for a in ex.args]...)
+    end
+    argument(a) = _scan_module_argument(a, mod, scoped)
+    if ex.head === :call && !isempty(ex.args)
+        return Expr(:call, _scan_module_function(ex.args[1], mod, scoped, true),
+            Any[argument(a) for a in ex.args[2:end]]...)
+    end
+    if _is_dotted_call(ex)
+        return Expr(:., _scan_module_function(ex.args[1], mod, scoped, true),
+            Expr(:tuple, Any[argument(a) for a in ex.args[2].args]...))
+    end
+    return Expr(ex.head, Any[_scan_module_value(a, mod, scoped) for a in ex.args]...)
+end
+
+# A call's argument: a bare name passed to it may be a function value
+# (`map(f, …)`); a keyword passes its value, and a bare name among the
+# keywords is Julia's shorthand for a keyword of that name.
+function _scan_module_argument(a, mod::Module, scoped::Set{Symbol})
+    a isa Symbol && return _scan_module_function(a, mod, scoped, false)
+    Meta.isexpr(a, :kw, 2) &&
+        return Expr(:kw, a.args[1], _scan_module_argument(a.args[2], mod, scoped))
+    Meta.isexpr(a, :parameters) && return Expr(:parameters, Any[p isa Symbol ? p :
+        _scan_module_argument(p, mod, scoped) for p in a.args]...)
+    return _scan_module_value(a, mod, scoped)
+end
+
+# `f` as the model module binds it, when the generated scope binds no `f`: any
+# callable as a call head, a function or kernel as a value.
+function _scan_module_function(f, mod::Module, scoped::Set{Symbol}, head::Bool)
+    f isa Symbol && !(f in scoped) && !isdefined(PPLGeneratedModels, f) &&
+        isdefined(mod, f) || return f
+    v = getfield(mod, f)
+    (head ? !(v isa Module) : v isa Union{Function,KernelSpec}) || return f
+    return GlobalRef(mod, f)
+end

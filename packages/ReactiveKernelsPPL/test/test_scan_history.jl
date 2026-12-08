@@ -11,10 +11,10 @@ using Test
 # other full-history recurrences are stated as written, and lower to RK scans
 # whose step reads the scan's own `history`.
 
-function _hist_sampler(program, data)
+function _hist_sampler(program, data; mod::Module = Main)
     snapshot = deepcopy(data)
     plan = bind_data(lower_rkppl(program, Tuple(keys(data));
-        conditioned = (:y,)), data)
+        conditioned = (:y,), mod), data)
     built = build_kernel(plan)
     q = prepare_sampler(built, plan, zeros(built.layout.total);
         backend = AutoEnzyme(; mode = Enzyme.Reverse))
@@ -763,6 +763,54 @@ end
 # retained inside the plate cell.
 _hist_window_columns(deaths, first_day, last_day) =
     [deaths[first_day[m]:last_day[m], m] for m in eachindex(first_day)]
+
+# A seed or step may call a function of the model module that the generated
+# PPL scope does not define, as a definition may: as a call head, inside a
+# generator fold with or without `init`, and passed by name. The name used to
+# reach the generated program bare, and a fold over it failed with
+# `UndefVarError: _hist_double not defined in PPLGeneratedModels`.
+module ScanHistoryHelpers
+_hist_double(x) = 2x
+end
+
+@testset "scan history: seeds and steps call a function of the model module" begin
+    T = 7
+    w = _HIST_SI
+    y = _HIST_Y[1:T]
+    data = Dict{Symbol,Any}(:y => y, :T => T, :w => w)
+    for (step, oracle_step) in (
+            (:(p[t] = r * sum(_hist_double(p[s]) * w[t - s] for s in 1:(t - 1))),
+                (p, r, t) -> r * sum(2 * p[s] * w[t - s] for s in 1:(t - 1))),
+            (:(p[t] = r * sum(_hist_double(p[s]) * w[t - s] for s in 1:(t - 1); init = 0.0)),
+                (p, r, t) -> r * sum(2 * p[s] * w[t - s] for s in 1:(t - 1))),
+            (:(p[t] = r * _hist_double(p[t - 1]) * w[1]),
+                (p, r, t) -> r * 2 * p[t - 1] * w[1]),
+            (:(p[t] = r * sum(_hist_double, p[(t - 2):(t - 1)]) / 4),
+                (p, r, t) -> r * (2 * p[t - 2] + 2 * p[t - 1]) / 4))
+        f = _hist_sampler(quote
+            r ~ LogNormal(0, 0.3)
+            i0 ~ Exponential(1)
+            @scan begin
+                p[1] = i0
+                p[2] = _hist_double(i0)
+                for t in 3:T
+                    $step
+                end
+            end
+            y .~ Normal.(p, 0.5)
+        end, data; mod = ScanHistoryHelpers)
+        _hist_check(f, function (u)
+            r, i0 = exp(u[1]), exp(u[2])
+            p = [i0, 2 * i0, zeros(T - 2)...]
+            for t in 3:T
+                p[t] = oracle_step(p, r, t)
+            end
+            logpdf(LogNormal(0, 0.3), r) + u[1] + logpdf(Exponential(1), i0) + u[2] +
+                sum(logpdf.(Normal.(p, 0.5), y))
+        end)
+        @test _hist_scans(f.built.spec) == 1
+    end
+end
 
 @testset "scan history: a recurrence per plate index" begin
     T, M = 10, 3

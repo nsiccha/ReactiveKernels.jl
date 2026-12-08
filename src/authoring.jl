@@ -594,6 +594,9 @@ Base.@nospecializeinfer function _kernel_check_nested_call(
     nothing
 end
 
+# Generated endpoint views give this structural splicer a new concrete
+# `KernelSpec` type repeatedly. The splice only inspects and clones that value;
+# avoiding inference per view leaves the cloned recipes unchanged.
 """
 Splice a direct stateless `KernelSpec` call into its caller's graph.
 
@@ -603,9 +606,6 @@ boundary to the assignment outputs. Consequently the outer planner sees every
 callee recipe and can prune, fuse, CSE, visualize, or prepare it normally; no
 runtime `KernelSpec` call remains.
 """
-# Generated endpoint views give this structural splicer a new concrete
-# `KernelSpec` type repeatedly. The splice only inspects and clones that value;
-# avoiding inference per view leaves the cloned recipes unchanged.
 Base.@nospecializeinfer function _kernel_add!(
         graph::Graph, @nospecialize(ins), @nospecialize(outs),
         @nospecialize(spec::KernelSpec), cost, cse_key, effectful,
