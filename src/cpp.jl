@@ -25,13 +25,24 @@ _cpp_tuple(values) = _CppValue("std::make_tuple(" * join((v.code for v in values
 
 # Namespace-scope definitions one emission shares across all its contexts: the
 # generated functions of derivative-rule adapters (`cpp_rules.jl`), emitted once
-# per rule and argument types, before the exported function.
+# per rule and argument types, and the function of each called source body,
+# emitted once per argument signature (`_cpp_function_call`), before the
+# exported function. A definition follows every definition it calls.
+# `functions` maps the index of a called body's definition to its C++ name, and
+# `allocating` holds the names of those whose calls may allocate call storage
+# (`_cpp_loop_mark!`). `bodies` numbers each distinct body: by the object
+# itself first, so a body called again costs no structural hash.
 mutable struct _CppHelpers
     definitions::Vector{String}
     cache::Dict{Any,Any}
     prefix::String
+    functions::Dict{Int,String}
+    allocating::Set{String}
+    bodies::IdDict{Any,Int}
+    shapes::Dict{Any,Int}
 end
-_CppHelpers() = _CppHelpers(String[], Dict{Any,Any}(), "kernel")
+_CppHelpers() = _CppHelpers(String[], Dict{Any,Any}(), "kernel", Dict{Int,String}(), Set{String}(),
+                            IdDict{Any,Int}(), Dict{Any,Int}())
 
 # A local's C++ storage keeps the ownership of the value that declared it, while
 # its `_CppValue.owned` says whether its current value may be written
@@ -84,12 +95,55 @@ _CppContext(mod::Module = Main) = _CppContext(Dict{Symbol,Any}(), mod, nothing,
 _cpp_error_text(ctx, parts...) = string(parts...) *
     (isempty(ctx.stack) ? "" : " (in " * join(reverse(ctx.stack), ", called from ") * ")")
 _cpp_error(ctx, parts...) = throw(CppEmissionError(_cpp_error_text(ctx, parts...)))
+# The portable runtime reports an error through `rk_context.error`. A statement
+# that may set it is followed by a check that leaves the function or lambda, so
+# nothing after it runs on an invalid value. Only a statement that reaches the
+# context can set it (`_cpp_may_set_error`): a copy, a literal or arithmetic
+# cannot, and a `return` leaves anyway. A block's header is checked inside the
+# block; a path that enters no block after a header that may set the error (an
+# `if` not taken, a loop not entered) is checked where the block closes.
 function _cpp_line!(ctx, s)
     push!(ctx.lines, s)
-    if _cpp_is_portable(ctx) && (endswith(strip(s), ";") || endswith(strip(s), "{") || strip(s) == "}")
-        push!(ctx.lines, "if (rk_context.error) return __RK_CPP_ERROR_RETURN__;")
+    _cpp_is_portable(ctx) || return nothing
+    statement = strip(s)
+    check = if startswith(statement, "return ")
+        false
+    elseif (endswith(statement, ";") || endswith(statement, "{")) && _cpp_may_set_error(statement)
+        true
+    else
+        startswith(statement, "}") && _cpp_closes_unchecked(ctx.lines, statement)
     end
+    check && push!(ctx.lines, "if (rk_context.error) return __RK_CPP_ERROR_RETURN__;")
     nothing
+end
+# Whether a path reaches `closing` (a line starting with `}`, the last of
+# `lines`) past a header that may set the error without a check since: the
+# headers of its `if`/`else if` chain or loop, back to the first. Every path
+# into an `else` block is checked at its start, so the end of a chain with an
+# `else` needs no check.
+function _cpp_closes_unchecked(lines, closing)
+    j, first = length(lines) - 1, true
+    while true
+        j = _cpp_block_opener(lines, j)
+        j == 0 && return false
+        header = strip(lines[j])
+        first && !endswith(closing, "{") && header == "} else {" && return false
+        first = false
+        _cpp_may_set_error(header) && return true
+        startswith(header, "}") || return false
+        j -= 1
+    end
+end
+# The line that opens the block a closing line after `lines[j]` closes.
+function _cpp_block_opener(lines, j)
+    depth = 1
+    while j > 0
+        line = strip(lines[j])
+        endswith(line, "{") && (depth -= 1) == 0 && return j
+        startswith(line, "}") && (depth += 1)
+        j -= 1
+    end
+    0
 end
 # A fresh C++ identifier for `name`. A generated name drops its process-wide
 # gensym counter (`_stable_generated_name`): one plan emits one source text in
@@ -230,6 +284,10 @@ end
 # (`_cpp_body!`).
 function _cpp_lambda(ctx, body; locals = nothing, mod = ctx.source_module,
                      captures = ctx.captures, arguments = Symbol[], completed = nothing)
+    if locals !== nothing && completed === nothing && _cpp_is_portable(ctx)
+        called = _cpp_function_call(ctx, body, locals, mod, captures, arguments)
+        called === nothing || return called
+    end
     body = _kernel_native_broadcasts(body)
     child = _cpp_subcontext(ctx; locals, mod, captures)
     # A new source body (its own locals) reads its names once or more; a block
@@ -284,6 +342,200 @@ function _cpp_lambda(ctx, body; locals = nothing, mod = ctx.source_module,
         push!(ctx.ownership.fresh, code)
     _CppValue(code, T, owned)
 end
+
+# A called source body (a source record's generated body, a recipe source or a
+# captured method body, which a call lowers with its arguments as its only
+# locals) becomes, in the portable runtime, one C++ function per argument
+# signature, which every call of the body calls. The emitted C++ then follows
+# the size of the source rather than the number of places that call it (snag
+# `cpp-inlines-ever-b479821e`), and a body called again is not lowered again.
+# The function takes the call's context and each numerical argument by value.
+# A portable array is a handle to the call's storage, so the function writes
+# the caller's elements as an inline lambda did, while its own rebinding of a
+# parameter stays its own, as in Julia. The signature is each argument's type
+# and ownership, and whether the call passes storage only it holds to a
+# parameter the body reads last (`_cpp_pass_storage!`); a compile-time
+# argument is part of it by value. A call with an argument the portable
+# runtime has no parameter for keeps its inline lambda (`_cpp_parameter_type`).
+function _cpp_function_call(ctx, body, locals, mod, captures, arguments)
+    length(locals) == length(arguments) && all(name -> haskey(locals, name), arguments) || return nothing
+    native = _kernel_native_broadcasts(body)
+    reads = _cpp_last_reads(native, arguments)
+    signature = Any[]
+    parameters = _CppValue[]
+    for name in arguments
+        operand = locals[name]
+        if !(operand isa _CppValue)
+            push!(signature, (name, :constant, operand))
+            continue
+        end
+        _cpp_parameter_type(ctx, operand) === nothing && return nothing
+        push!(signature, (name, operand.T, operand.owned, name in reads && _cpp_holds_alone(ctx, operand)))
+        push!(parameters, operand)
+    end
+    key = (:function, _cpp_body_id!(ctx, body), mod, _CppEqual(captures), _CppEqual(Tuple(signature)))
+    called = get(ctx.helpers.cache, key, nothing)
+    if called === nothing
+        called = _cpp_function!(ctx, native, reads, mod, captures, arguments, locals, signature)
+        ctx.helpers.cache[key] = called
+    end
+    _cpp_called(ctx, called, parameters)
+end
+function _cpp_function!(ctx, body, reads, mod, captures, arguments, locals, signature)
+    name = _cpp_name!(ctx, Symbol(ctx.helpers.prefix, :_, _cpp_function_hint(ctx)))
+    sub = _cpp_subcontext(ctx; locals = Dict{Symbol,Any}(), mod, captures)
+    sub.ownership = _CppOwnership()
+    params = String["rk_cpp::context& rk_context"]
+    for (argument, entry) in zip(arguments, signature)
+        operand = locals[argument]
+        if !(operand isa _CppValue)
+            sub.locals[argument] = operand
+            continue
+        end
+        binding = _cpp_name!(sub, argument)
+        push!(params, _cpp_parameter_type(ctx, operand) * " " * binding)
+        sub.locals[argument] = _CppValue(binding, operand.T, operand.owned)
+        entry[4] && push!(sub.ownership.expiring, binding)
+    end
+    sub.locals[_CPP_LAST_READS_KEY] = reads
+    value = _cpp_body!(sub, body; result = true)
+    types = Any[v.T for v in sub.returns if v.T !== Union{}]
+    value isa _CppValue && value.T !== Nothing && value.T !== Union{} && push!(types, value.T)
+    if isempty(types)
+        _cpp_is_bottom(value) || any(_cpp_is_bottom, sub.returns) ||
+            _cpp_error(ctx, "source body returns no numerical value")
+        return _cpp_define_function!(ctx, name, Union{}, true, params, sub.lines)
+    end
+    T = first(types)
+    all(==(T), types) || _cpp_error(ctx, "source body returns incompatible types ", types)
+    escaping = Any[sub.returns...; value]
+    owned = _cpp_common_owned(T, [v.owned for v in escaping if v isa _CppValue && v.T == T])
+    # Returning an allocation that no local holds returns new storage on every call.
+    fresh = isempty(sub.returns) && value isa _CppValue && value.code in sub.ownership.fresh
+    _cpp_define_function!(ctx, name, T, owned, params, sub.lines; fresh)
+end
+# A prepared plan called as a value (a prepared kernel, a kernel, a scan's step
+# or a plate's cell) becomes a function the same way, its HAVE inputs the
+# parameters.
+function _cpp_plan_function_call(ctx, p, args)
+    length(args) == length(p.have) || return nothing
+    reads = get!(() -> _cpp_plan_reads(p), ctx.helpers.cache, (:plan_reads, _CppSame(p)))
+    signature = Any[]
+    for (v, a) in zip(p.have, args)
+        a isa _CppValue && _cpp_parameter_type(ctx, a) !== nothing || return nothing
+        once = get(reads, canon_id(p.graph, v.id), 0) == 1
+        push!(signature, (a.T, a.owned, once && _cpp_holds_alone(ctx, a)))
+    end
+    key = (:plan, _CppSame(p), Tuple(signature))
+    called = get(ctx.helpers.cache, key, nothing)
+    if called === nothing
+        hint = join((v.name for v in p.want), "_")
+        name = _cpp_name!(ctx, Symbol(ctx.helpers.prefix, :_, isempty(hint) ? "kernel" : hint))
+        sub = _cpp_subcontext(ctx; locals = Dict{Symbol,Any}())
+        sub.ownership = _CppOwnership()
+        params = String["rk_cpp::context& rk_context"]
+        values = Dict{ValueId,Any}()
+        for (v, a, entry) in zip(p.have, args, signature)
+            binding = _cpp_name!(sub, v.name)
+            push!(params, _cpp_parameter_type(ctx, a) * " " * binding)
+            entry[3] && push!(sub.ownership.expiring, binding)
+            values[canon_id(p.graph, v.id)] = _CppValue(binding, a.T, a.owned)
+        end
+        outs = _cpp_plan_body!(sub, p, values)
+        called = if any(_cpp_is_bottom, outs)
+            _cpp_define_function!(ctx, name, Union{}, true, params, sub.lines)
+        else
+            result = length(outs) == 1 ? only(outs) : _cpp_tuple(outs)
+            _cpp_line!(sub, "return " * result.code * ";")
+            _cpp_define_function!(ctx, name, result.T, result.owned, params, sub.lines)
+        end
+        ctx.helpers.cache[key] = called
+    end
+    _cpp_called(ctx, called, _CppValue[args...])
+end
+# The function's definition among the helpers. Its error returns are its
+# result type's default value, as an inline lambda's are.
+function _cpp_define_function!(ctx, name, T, owned, params, lines; fresh = false)
+    type = _cpp_result_type(ctx, T, owned)
+    returned = type == "void" ? "" : type * "{}"
+    body = join("  " .* _cpp_with_rule_slots(["if (rk_context.error) return $returned;"; lines]), "\n")
+    body = replace(body, "__RK_CPP_ERROR_RETURN__" => returned)
+    helpers = ctx.helpers
+    push!(helpers.definitions, "static $type $name(" * join(params, ", ") * ") {\n" * body * "\n}\n")
+    helpers.functions[length(helpers.definitions)] = name
+    _cpp_may_allocate(ctx, lines) && push!(helpers.allocating, name)
+    (; name, T, owned, fresh)
+end
+# A call reads each argument once: a local holding storage alone stops
+# expiring there (`_cpp_pass_storage!`), and the function the signature chose
+# may take that storage. C++ leaves the order of a call's arguments open, and
+# Julia evaluates them in order: where two or more of them reach the context
+# (they may allocate, store or set the error), a lambda evaluates them in
+# order first. The call stays an expression, so it stays lazy in a
+# conditional's arm.
+function _cpp_called(ctx, called, parameters)
+    foreach(p -> delete!(ctx.ownership.expiring, p.code), parameters)
+    codes = String[p.code for p in parameters]
+    effects = findall(_cpp_may_set_error, codes)
+    child = nothing
+    if length(effects) > 1
+        child = _cpp_subcontext(ctx)
+        for i in effects
+            name = _cpp_name!(child, :argument)
+            _cpp_line!(child, "auto " * name * " = " * codes[i] * ";")
+            codes[i] = name
+        end
+    end
+    code = called.name * "(" * join(["rk_context"; codes], ", ") * ")"
+    if child !== nothing
+        _cpp_line!(child, called.T === Union{} ? code * ";" : "return " * code * ";")
+        code = _cpp_wrap(ctx, child.lines, called.T; owned = called.owned)
+    end
+    called.fresh && push!(ctx.ownership.fresh, code)
+    _CppValue(code, called.T, called.owned)
+end
+# Only storage passes, so a scalar's call is one signature however it is read.
+_cpp_holds_alone(ctx, v::_CppValue) = _cpp_has_array(v.T) && !(v.T <: AbstractUnitRange) &&
+    (v.code in ctx.ownership.fresh || v.code in ctx.ownership.expiring)
+# The C++ parameter of a numerical argument: its portable storage type. A
+# value whose C++ code is no ordinary value of that type (a scan's history
+# prefix, a view of a slice, an empty `nothing`) has none.
+function _cpp_parameter_type(ctx, v::_CppValue)
+    isempty(v.code) && return nothing
+    v.T === String && return "const char*"
+    _cpp_parameter_representable(v.T) || return nothing
+    _cpp_result_type(ctx, v.T, v.owned)
+end
+_cpp_parameter_representable(T) =
+    T in _CPP_SCALAR_TYPES || T === UnitRange{Int64} || _cpp_exception_info(T) !== nothing ||
+    ((T <: Vector || T <: Matrix) && isconcretetype(T) && eltype(T) in _CPP_SCALAR_TYPES) ||
+    (T <: Union{Tuple,NamedTuple} && isconcretetype(T) && all(_cpp_parameter_representable, fieldtypes(T)))
+# The function's name: the output or callee the call lowers, from the stack
+# that names where an error arose.
+function _cpp_function_hint(ctx)
+    isempty(ctx.stack) && return "call"
+    head = first(split(first(split(ctx.stack[end], ", ")), "("))
+    names = collect(eachmatch(r"[A-Za-z_][A-Za-z0-9_]*", head))
+    isempty(names) ? "call" : last(names).match
+end
+# One number per distinct body, found by the body object first; equal bodies
+# (`==` on the expression) share it.
+_cpp_body_id!(ctx, body) = get!(ctx.helpers.bodies, body) do
+    get!(ctx.helpers.shapes, body, length(ctx.helpers.shapes) + 1)
+end
+# A plan or kernel keyed by the object itself.
+struct _CppSame
+    x::Any
+end
+Base.:(==)(a::_CppSame, b::_CppSame) = a.x === b.x
+Base.hash(a::_CppSame, h::UInt) = hash(objectid(a.x), h)
+# Captures and constant arguments keyed by value, the same object found
+# without comparing its contents (bound data is compared once per new object).
+struct _CppEqual
+    x::Any
+end
+Base.:(==)(a::_CppEqual, b::_CppEqual) = a.x === b.x || isequal(a.x, b.x)
+Base.hash(a::_CppEqual, h::UInt) = hash(a.x, h)
 # Storage that only one name holds passes from name to name. Where `from` is
 # a fresh allocation, or an expiring local read for the last time, and `to` is
 # read once (`last`), `to` takes the storage; a later `copy` of it is then the
@@ -1595,7 +1847,8 @@ function _cpp_call(ctx, f, args)
         # `jax_source` refuses the call likewise.
         isempty(args) && _cpp_error(ctx, "the kernel `", f, "` called with no arguments is a ",
                                     "graph view, not a value")
-        return _cpp_plan_call(ctx, plan(f), args)
+        # One plan per kernel and emission, so every call of it calls one function.
+        return _cpp_plan_call(ctx, get!(() -> plan(f), ctx.helpers.cache, (:kernel_plan, _CppSame(f))), args)
     elseif f === rk_ode_rk45_tol
         return _cpp_ode_rk45(ctx, args)
     elseif f === rk_ode_bdf_tol
@@ -1918,10 +2171,7 @@ function _cpp_plan_body!(ctx, plan::Plan, values)
     # A value whose storage only it holds passes that storage on where one
     # recipe input, and no WANT, reads it (`_cpp_pass_storage!`). A check is
     # proved from types (`_cpp_authored_check`) and reads no runtime value.
-    reads = Dict{ValueId,Int}()
-    read!(v) = (id = canon_id(plan.graph, v.id); reads[id] = get(reads, id, 0) + 1)
-    foreach(r -> foreach(read!, r.inputs), plan.recipes)
-    foreach(read!, plan.want)
+    reads = _cpp_plan_reads(plan)
     for (id, value) in values
         get(reads, id, 0) == 1 || _cpp_end_expiry!(ctx, value)
     end
@@ -1964,7 +2214,19 @@ function _cpp_plan_body!(ctx, plan::Plan, values)
     isempty(pending) || _cpp_error(ctx, "an input check has unavailable inputs")
     Any[values[canon_id(plan.graph, v.id)] for v in plan.want]
 end
+# How many times the plan's recipes and WANTs read each value.
+function _cpp_plan_reads(plan)
+    reads = Dict{ValueId,Int}()
+    read!(v) = (id = canon_id(plan.graph, v.id); reads[id] = get(reads, id, 0) + 1)
+    foreach(r -> foreach(read!, r.inputs), plan.recipes)
+    foreach(read!, plan.want)
+    reads
+end
 function _cpp_plan_call(ctx, plan, args)
+    if _cpp_is_portable(ctx)
+        called = _cpp_plan_function_call(ctx, plan, args)
+        called === nothing || return called
+    end
     child = _cpp_subcontext(ctx; locals = Dict{Symbol,Any}())
     values = Dict(canon_id(plan.graph, v.id) => a for (v, a) in zip(plan.have, args))
     outs = _cpp_plan_body!(child, plan, values)

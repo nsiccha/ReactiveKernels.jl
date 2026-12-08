@@ -168,7 +168,8 @@ end
         end
         # The status-reading caller makes Enzyme differentiate the portable
         # export in split mode, which keeps the result slot on the heap until
-        # the reverse: once for the function, not once per call.
+        # the reverse: once for the function, not once per call. The export's
+        # body is `three_ws`, which `three` calls without a workspace.
         runtime === :portable || continue
         callthree = "double v=0; if (three(q,n,s,&v)) return 1e300; return v;"
         mktempdir() do dir
@@ -187,7 +188,7 @@ end
             run(pipeline(`$opt -load-pass-plugin=$plugin -passes=preserve-nvvm,enzyme -S $(joinpath(dir,"p.ll")) -o $(joinpath(dir,"e.ll"))`;
                 stderr=joinpath(dir,"enzyme.log")))
             ir=read(joinpath(dir,"e.ll"),String)
-            @test occursin("@augmented_three(", ir)
+            @test occursin("@augmented_three_ws(", ir)
             # A slot per call kept three.
             @test count(r"call [^\n]*@malloc\([^\n]*!enzyme_fromstack", ir) <= 1
             run(`$opt -passes=default\<O2\> $(joinpath(dir,"e.ll")) -o $(joinpath(dir,"o.bc"))`)

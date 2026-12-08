@@ -1522,6 +1522,12 @@ end
 
 # ── Exact draws of a marginalized recurrence ─────────────────────────────
 
+# A vector state's group (marginalize_vector.jl): its key, its window's
+# components `(array, j)`, structural transition and noise entries
+# `(i, k)`, and whether these fields hold one series per plate index.
+const _MarginalGroup = Tuple{Symbol,Vector{Tuple{Symbol,Int}},Vector{Tuple{Int,Int}},
+    Vector{Tuple{Int,Int}},Bool}
+
 """
     MarginalizedLatentQuery
 
@@ -1531,12 +1537,6 @@ filtered means and variances and the transition the filter used;
 [`marginalized_latent_draws`](@ref) draws the latents. Not thread-safe:
 prepare one per thread.
 """
-# A vector state's group (marginalize_vector.jl): its key, its window's
-# components `(array, j)`, structural transition and noise entries
-# `(i, k)`, and whether these fields hold one series per plate index.
-const _MarginalGroup = Tuple{Symbol,Vector{Tuple{Symbol,Int}},Vector{Tuple{Int,Int}},
-    Vector{Tuple{Int,Int}},Bool}
-
 struct MarginalizedLatentQuery{Q}
     names::Vector{Symbol}
     query::Q

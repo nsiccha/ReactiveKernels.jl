@@ -16,7 +16,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.1.575
+## 0.1.581
 
 - A plate's checked loop calls a lazy branch whose arm holds a rebuilt branch
   on concrete types. With bound observations, preparation rebuilds a branch
@@ -244,6 +244,112 @@ are recorded in the git history only.
   its elementwise negation). The negation of a view, of a structured array
   and of an array whose negation has another element type (`Bool`) is
   Julia's call, as before.
+
+## 0.1.580
+
+A composed call's generated code names every value under the caller's name.
+Where a declared local converts the child's result on assignment, or a child
+with typed formals (every object endpoint) checks its arguments, the child's
+result and the call's boundary are values of their own. They used to show as
+a bare child name numbered per call (`logpdf_11`, `total_9`), as `__return__`,
+and as a gensym (`var"#checked_call#160115"`). They are now named under the
+caller's value: `var"lp.logpdf"`, `var"z.__return__"` and
+`var"lp.checked_call"`. `code_expr`, `cpp_source` and `jax_source` show those
+names, and they no longer depend on what the process built before
+(`cpp_source` emits `rk_lp_checked_call`). Only names change: the conversion
+and the argument check run as before.
+
+## 0.1.579
+
+Portable entries can reuse their memory across calls through a caller-owned
+workspace. Each portable `cpp_source` or `cpp_entry` entry `name` is also
+`name_ws(rk_cpp_workspace* workspace, ...)`, a gradient entry also
+`name_gradient_ws`, and the header declares the opaque `rk_cpp_workspace`,
+`name_workspace_new` and `name_workspace_free`. A call given a workspace takes
+its arrays, its derivative rules' tapes and, in a gradient entry, Enzyme's
+shadows of the arrays from the workspace and gives them back there, so a
+repeated call whose inputs are no larger allocates nothing of its own. The
+existing entries are `name_ws(NULL, ...)` and keep `malloc` and `free`.
+Values, gradients and statuses are the same with and without a workspace, bit
+for bit. The R and JavaScript bindings call the `_ws` forms with one workspace
+per entry. With Enzyme's allocation pool as well, a repeated gradient of
+EpiNow2's frozen sampler and GP models makes no allocation; the sampler's
+gradient took about 0.97 times as long as with the pool alone, and 0.925 times
+as long without the pool. Guide: `docs/src/cpp-workspace.md`.
+
+`benchmark/cpp_export/export.py` now runs Enzyme as
+`preserve-nvvm,enzyme,preserve-nvvm-end`, and the guides name that pipeline.
+`preserve-nvvm` makes each function an Enzyme registration names external while
+Enzyme reads it, and only the end pass restores its linkage. Before, exported C
+defined a derivative rule's static adapter functions as strong symbols, and the
+workspace's functions, whose names every source shares, would have made two
+exported files fail to link into one library.
+
+## 0.1.578
+
+Portable `cpp_source` and `cpp_entry` emit each called body once. A called
+`@traceable` function, kernel, recipe body, scan step or plate cell becomes one
+`static` C++ function per argument signature, which every call of it calls.
+Before, every call was lowered in place as a forced-inline lambda, so a body
+called at k places appeared k times inside each copy of its caller, and the
+source grew with the product of the call depths. PreWarmupHMC's online
+warm-up step entry, which calls a density and its gradient from several places
+of a sampler step, was one C++ function of 139,456 lines; its source is now
+23,639 lines, its entry function 636, and its wasm32 `-O2` object builds in
+14 s instead of 755 s on one loaded CPU, with values matching native as before.
+An error check now follows only a statement that can set the status, where
+every statement had one (4,233 checks there instead of 69,374). The exception
+runtime is unchanged. Clang keeps some of these functions out of line, and a
+gradient entry then needs a static libEnzyme with the fixes for two Enzyme
+snags: `reverse-cache-si-a9d3a3c2` (`7d840bbb`; before it, a division by zero
+when such a function's inner loop runs fewer iterations than clang's unroll
+factor, or none) and `static-enzyme-se-cda84616` (before it, a segmentation
+fault when such a function takes a constant matrix and allocates an array). See
+`docs/src/cpp-gradient.md`.
+
+## 0.1.577
+
+A port whose declaration no value of an object endpoint argument's type
+satisfies is refused when the kernel is defined again, as before 0.1.570.
+`location::String` passed as `normal(location, scale)`'s `location::Float64`
+raises `ArgumentError: kernel port :location is declared String, but an
+object endpoint argument of type Float64 reads it, and no value has both
+types`. Since 0.1.570 the kernel was defined, and the call failed only when it
+ran. A declaration that overlaps the argument's type, such as
+`s::Union{Float64,Missing}` read as `scale::Float64`, keeps its declaration
+as in 0.1.570, and the call checks each value when it runs.
+
+## 0.1.576
+
+ReactiveKernelsPPL stays one of ReactiveKernels' own packages once it lives in
+its own repository, nsiccha/ReactiveKernelsPPL.jl, and ReactiveKernels' tree no
+longer has `packages/ReactiveKernelsPPL`. ReactiveKernels names it by its
+UUID, beside the packages it reads from `packages/`, and knows each
+package's extensions by Julia's identity of them (the extension's name and
+`uuid5` of its package's UUID), so an extension ReactiveKernelsPPL declares
+in its own repository counts too. `jax_source` keeps translating
+ReactiveKernelsPPL's helpers in place, so a model emits the module text it
+emits today, and `type_stability_level = :rk` keeps auditing their code.
+The packages under `packages/` and the extensions they declare count as
+before.
+
+## 0.1.575
+
+The maintained C++ exporter, `benchmark/cpp_export/export.py`, compiles its
+wasm32 target (`--target wasm32-wasip1`) with WebAssembly's fixed-width SIMD:
+its three Clang calls pass `-msimd128`, so the `default<O2>` after the Enzyme
+pass vectorises the code, the derivative included, while the Enzyme pass
+still receives scalar IR. The value entry of EpiNow2's London model at t = 761
+takes 0.70 to 0.74 times as long in Node as without SIMD, with the same
+accuracy. `--no-simd` compiles with `-mno-simd128` instead and writes the
+module the exporter wrote before, byte for byte in that model's case.
+`manifest.json` records `"simd128": true` or `false`. The C export (no
+`--target`) is unchanged.
+
+- **Breaking** for an engine without fixed-width SIMD, such as Safari before
+  16.4: it refuses a module built with the default at `WebAssembly.compile`.
+  Export with `--no-simd` for it. Chrome and Edge 91, Firefox 89, Safari 16.4
+  and Node 16.4 or later run the module.
 
 ## 0.1.574
 

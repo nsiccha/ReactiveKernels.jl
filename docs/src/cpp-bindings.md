@@ -107,6 +107,12 @@ module exports its memory as usual. Use `benchmark/cpp_export/export.py
 entries and link the shim’s object with `--link-input`. The exporter’s
 README describes the libraries and link flags.
 
+The exporter compiles the entries with WebAssembly’s fixed-width SIMD, which
+works on two doubles per instruction, unless it is given `--no-simd`. Such a
+module runs in Chrome and Edge 91 or later, Firefox 89, Safari 16.4 and
+Node 16.4; an older engine refuses it when it compiles the module. The shim’s
+own object needs no SIMD flag to be linked with it.
+
 `js` is an ES module:
 
 ```text
@@ -158,7 +164,8 @@ element), so a call whose results are no larger evaluates the entry once. The
 first call, and a call whose result outgrows the remembered size, which the
 entry refuses with status 6 and no result, query the sizes first: the entry is
 evaluated once more. In R, a `Float64` result is written directly into the
-vector the binding returns while its size is unchanged.
+vector the binding returns while its size is unchanged. Each entry also keeps
+one [workspace](cpp-workspace.md#Bindings) for its arrays (0.1.579).
 
 ## Vendoring into a package
 

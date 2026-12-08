@@ -81,6 +81,11 @@ gradients equal bit for bit. The exported C then calls glibc's
 only: leave the option out of C meant for other platforms, such as an R
 source package.
 
+The program's own arrays and Enzyme's shadows of them can come from a
+caller-owned workspace instead, through `name_gradient_ws` (ReactiveKernels
+0.1.579 and later). With it and the pool, a repeated gradient call allocates
+nothing; see [C++ workspaces](cpp-workspace.md).
+
 A kernel that allocates an array and then writes into it in a loop, such as
 `out = zeros(length(c))` filled from another array, needs libEnzyme `cb5597b1`
 or later when it is compiled at `-O2`. When clang keeps the allocation's call
@@ -90,6 +95,29 @@ the array's `{data, length}` pair. Earlier builds then abort in
 `Shadow of instruction is not phi`. Clang leaves no such freeze with
 `-fno-vectorize`, which `export.py` passes for llvm-cbe's sake. A
 backend-only reproducer is `benchmark/repro_enzyme_frozen_owned_pair.ll`.
+
+A kernel that allocates arrays of different element types, such as `Float64`
+values beside `Int64` indices, needs libEnzyme `8d0630fb` or later when clang
+keeps the allocation's call out of line, as it does in a large kernel such as
+EpiNow2's `@rkppl` sampler. The portable runtime keeps each array of a call as
+one block, a header that links it to the call's other blocks through a
+`void*` field, then the elements (ReactiveKernels 0.1.565 and later). Earlier
+builds merge the element types of every block reached through that list and
+stop with `Illegal updateAnalysis` in `rk_cpp::filled<long>`. libEnzyme
+`221d36ac` repairs only the layout of earlier ReactiveKernels versions, where
+the header and the elements were two allocations (Enzyme snag
+`static-enzyme-ty-c74d1b08`).
+
+The portable runtime emits each called body as a function of its own
+(ReactiveKernels 0.1.578 and later), which clang may keep out of line. Static
+Enzyme needs two more fixes for such functions. Without the fix for Enzyme snag
+`reverse-cache-si-a9d3a3c2` (libEnzyme `7d840bbb`), it computes the tape size
+of a nested loop before the inner loop's guard, and when the inner loop runs
+fewer iterations than clang's unroll factor, none included, the derivative
+stops with a division by zero (SIGFPE). Without the fix for Enzyme snag
+`static-enzyme-se-cda84616`, the derivative of a function that takes a constant
+matrix and allocates an array crashes with a segmentation fault, `7d840bbb`
+included. Each snag has a reproducer that needs no Julia.
 
 Enzyme's derivative of `lgamma` calls a `digamma` function (`digammaf` for
 `float`) that no C library provides. When the kernel translates `loggamma`,

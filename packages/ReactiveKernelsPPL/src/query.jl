@@ -291,7 +291,7 @@ value). Bind such values with `bind_data`. A value pinned in the model call
 """
 function prepare_query(built, plan::StructuralPlan, preset::Symbol;
         on_error = nothing, exemplars = nothing, inputs = ())
-    return _prepare_wants(built, plan, workflow_wants(preset);
+    return _prepare_wants(_query_build(built, inputs), plan, workflow_wants(preset);
         on_error, exemplars, inputs)
 end
 
@@ -319,7 +319,8 @@ function prepare_query(built, plan::StructuralPlan, values::Tuple{Vararg{Symbol}
             "[query] $name is a workflow preset, not an authored value; query it as " *
             "`prepare_query(built, plan, :$name)`"))
     end
-    return _prepare_wants(built, plan, values; on_error, exemplars, inputs)
+    return _prepare_wants(_query_build(built, inputs), plan, values;
+        on_error, exemplars, inputs)
 end
 
 # Prepare the built graph over the sampler boundary for one WANT node or a
@@ -1912,14 +1913,6 @@ end
 
 # ------------------------------------------------------------- partitions
 
-"""
-    PartitionQuery
-
-The summed log density of one partition of the observations named at
-preparation: all cells whose key equals a label, as one compiled pass
-(RK `plate_partition`). Construct with [`prepare_partition`](@ref); call as
-`q(u, label)`. Not thread-safe: prepare one per thread.
-"""
 # Each label's plan, by label: a dictionary of the labels' positions and a
 # vector of the plans. A plan is a named tuple of a few hundred bytes, and a
 # `Dict{Any,T}` keeps about two slots of it per label (snag
@@ -1962,6 +1955,14 @@ end
 _partition_plan_argument(ad, plans::_LabelPlans, label) =
     ReactiveKernels._ad_plan_argument(_partition_ad(ad, label), _label_plan_ref(plans, label))
 
+"""
+    PartitionQuery
+
+The summed log density of one partition of the observations named at
+preparation: all cells whose key equals a label, as one compiled pass
+(RK `plate_partition`). Construct with [`prepare_partition`](@ref); call as
+`q(u, label)`. Not thread-safe: prepare one per thread.
+"""
 mutable struct PartitionQuery{K,L,T,C,S}
     const kernel::K
     const layout::L

@@ -3055,28 +3055,6 @@ function _pr_arm_initializers!(initializers, node)
     foreach(a -> _pr_arm_initializers!(initializers, a), node.args)
 end
 
-"""
-    _pr_program_reverse(ast, active_params, mod, values) -> (expr, scalar, batched, joint, projections)
-
-The reverse of plate program `ast` (a `function (params...) body; result end`
-expression). `active_params` are the parameters that carry derivatives;
-`values` maps program-local callable parameters to their values. Returns the
-reverse function's expression `(params..., ȳ, want, shadows...) -> (value,
-cotangents of the scalar active parameters...)`, the scalar active parameters
-in order, the batched (per-cell) active parameters, and whether a cell uses a
-joint value/partial cut, and the argument positions for group gather dispatch.
-Shadows follow `want` in batched parameter order.
-One pass over the cells computes the cotangents for seed ȳ, adding each
-batched operand's cotangent into its shadow.
-
-Under `Val(true)` each shadow must be a zeroed buffer the caller owns: an
-`Array`, or a gathered operand's buffer, a view of owned storage through the
-operand's own index vector. The sweep may add unscaled partials into it and
-scale it in place after the loop, and the caller adds it into the operand's
-real shadow. Under `Val(:logical)` the sweep accumulates the cell values in
-their loop and writes cotangents to zeroed buffers indexed like the operands.
-Under `Val(false)` it only adds cotangents into the supplied shadows.
-"""
 # The summed-plate factoring pass (summed_plate_factors.jl) keeps the plate's
 # own loop in the fallback arm of the block it emits. That loop supplies the
 # derivative graph, while the primal keeps the factored sum. A factored sum
@@ -3105,6 +3083,28 @@ function _pr_factored_source(ast)
     end
 end
 
+"""
+    _pr_program_reverse(ast, active_params, mod, values) -> (expr, scalar, batched, joint, projections)
+
+The reverse of plate program `ast` (a `function (params...) body; result end`
+expression). `active_params` are the parameters that carry derivatives;
+`values` maps program-local callable parameters to their values. Returns the
+reverse function's expression `(params..., ȳ, want, shadows...) -> (value,
+cotangents of the scalar active parameters...)`, the scalar active parameters
+in order, the batched (per-cell) active parameters, and whether a cell uses a
+joint value/partial cut, and the argument positions for group gather dispatch.
+Shadows follow `want` in batched parameter order.
+One pass over the cells computes the cotangents for seed ȳ, adding each
+batched operand's cotangent into its shadow.
+
+Under `Val(true)` each shadow must be a zeroed buffer the caller owns: an
+`Array`, or a gathered operand's buffer, a view of owned storage through the
+operand's own index vector. The sweep may add unscaled partials into it and
+scale it in place after the loop, and the caller adds it into the operand's
+real shadow. Under `Val(:logical)` the sweep accumulates the cell values in
+their loop and writes cotangents to zeroed buffers indexed like the operands.
+Under `Val(false)` it only adds cotangents into the supplied shadows.
+"""
 function _pr_program_reverse(ast::Expr, active_params, mod::Module, values::Dict{Symbol,Any},
                              bound::Vector{Symbol} = Symbol[])
     Meta.isexpr(ast, :function, 2) && Meta.isexpr(ast.args[1], :tuple) ||

@@ -663,8 +663,13 @@ end
     built = build_kernel(bound)
     source = cpp_source(built, bound; name = :rec_lp, gradient = :unconstrained)
     header = cpp_header(source)
+    # Each entry also takes a caller's workspace (ReactiveKernels 0.1.579).
     @test occursin("int rec_lp(const rec_lp_inputs* rk_inputs, rec_lp_outputs* rk_outputs);\n" *
+        "int rec_lp_ws(rk_cpp_workspace* rk_workspace, const rec_lp_inputs* rk_inputs, rec_lp_outputs* rk_outputs);\n" *
+        "rk_cpp_workspace* rec_lp_workspace_new(void);\nvoid rec_lp_workspace_free(rk_cpp_workspace* rk_workspace);\n" *
         "int rec_lp_gradient(const rec_lp_inputs* rk_inputs, double* rk_result_data, " *
+        "double* rk_unconstrained_gradient);\n" *
+        "int rec_lp_gradient_ws(rk_cpp_workspace* rk_workspace, const rec_lp_inputs* rk_inputs, double* rk_result_data, " *
         "double* rk_unconstrained_gradient);", header)
     @test occursin("  rec_lp_inputs_rk_basis rk_basis;\n} rec_lp_inputs;", header)
     # The packed point is active; the basis and the other data are constant.

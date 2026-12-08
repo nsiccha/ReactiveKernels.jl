@@ -12111,9 +12111,10 @@ checks is `type_stability_level`:
   elements), such as a call to a function whose result is not inferable, is
   reported, naming the value and its recipe.
 - `:rk` also audits the code of the prepared program: the body ReactiveKernels
-  generates and the functions it calls from the packages of ReactiveKernels'
-  repository (ReactiveKernels, ReactiveKernelsPPL, the other packages under
-  `packages/`, and their extensions), identified by package UUID. A used value
+  generates and the functions it calls from ReactiveKernels' packages
+  (ReactiveKernels, the other packages of its repository, ReactiveKernelsPPL
+  wherever it is installed, and their extensions), identified by package
+  UUID. A used value
   Julia does not infer concretely, or a call dispatched at run time, is
   reported with its method. Every other function the code calls is a leaf,
   whatever its package's name: its call must be dispatched statically and

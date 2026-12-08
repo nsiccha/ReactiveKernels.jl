@@ -1876,6 +1876,7 @@ function _plan_rkppl(ast, nested_broadcasts::Set{Symbol}, input_data::Set{Symbol
     _check_plate_prior_reads(plate_specs, model_names)
     det = Pair{Symbol,Any}[nm => _resolve_module_calls(rhs, mod, model_names,
         "definition `$nm = $(repr(rhs))`") for (nm, rhs) in det]
+    map!(s -> _scan_module_calls(s, mod, model_names), scans, scans)
     # Prior expression arguments hoist to synthetic definitions, resolved
     # exactly like a definition holding the same expression.
     det = _hoist_prior_args!(sample, det, data, plate_specs;

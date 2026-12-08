@@ -51,16 +51,70 @@ _cpp_portable_runtime() = _cpp_inline_hint() * raw"""
 #include <tuple>
 #include <type_traits>
 #include <initializer_list>
+// A caller's workspace (`rk_cpp_workspace` in the C ABI): the blocks the calls
+// given it have freed, kept for its next calls in one list per power-of-two
+// size class, so a repeated call takes its arrays from these lists instead of
+// `malloc`. One workspace serves one call at a time.
+struct rk_cpp_workspace { void* blocks[64]; };
 namespace rk_cpp {
 // Small accessors are RK_CPP_ALWAYS_INLINE: an entry inlines its closures into
 // one large function, where GCC would otherwise leave each access a call.
 // Each array the call allocates is one block: this owner header, padded to the
 // strictest fundamental alignment, then the elements (`data`). One allocation
 // and one free per array; the owners link the call's blocks newest first.
+// `ws` is the caller's workspace the blocks come from, or null for `malloc`
+// and `free`.
+using workspace = ::rk_cpp_workspace;
 struct owner { void* data; owner* next; };
-struct context { int error; owner* first; };
+struct context { int error; owner* first; workspace* ws; };
 constexpr size_t owner_header = (sizeof(owner) + alignof(std::max_align_t) - 1)
                                 / alignof(std::max_align_t) * alignof(std::max_align_t);
+// A workspace block starts with two words, its size class and, while it is
+// listed, the next block of its list, padded as the owner header is. Static
+// Enzyme reads these functions' bodies: one word read both as an integer and
+// as a pointer would stop its type analysis. They are kept out of line, so
+// Enzyme sees the calls the registrations below describe, and are internal to
+// each translation unit, so a library exports none of them and two exported
+// files that both define them link together.
+constexpr size_t workspace_header = (sizeof(size_t) + sizeof(void*) + alignof(std::max_align_t) - 1)
+                                    / alignof(std::max_align_t) * alignof(std::max_align_t);
+RK_CPP_NOINLINE static inline void* workspace_take(workspace* ws, size_t bytes) {
+  if (!ws) return std::malloc(bytes);
+  if (bytes > (SIZE_MAX >> 1) - workspace_header) return nullptr;
+  size_t need = bytes + workspace_header;
+  unsigned c = 4;
+  while ((size_t(1) << c) < need) ++c;
+  unsigned char* block = static_cast<unsigned char*>(ws->blocks[c]);
+  if (block) ws->blocks[c] = *reinterpret_cast<void**>(block + sizeof(size_t));
+  else if (!(block = static_cast<unsigned char*>(std::malloc(size_t(1) << c)))) return nullptr;
+  *reinterpret_cast<size_t*>(block) = c;
+  return block + workspace_header;
+}
+RK_CPP_NOINLINE static inline void workspace_give(void* p, workspace* ws) {
+  if (!ws) { std::free(p); return; }
+  if (!p) return;
+  unsigned char* block = static_cast<unsigned char*>(p) - workspace_header;
+  size_t c = *reinterpret_cast<size_t*>(block);
+  *reinterpret_cast<void**>(block + sizeof(size_t)) = ws->blocks[c];
+  ws->blocks[c] = block;
+}
+// Frees every block a workspace keeps; it stays usable.
+static inline void workspace_clear(workspace* ws) {
+  if (!ws) return;
+  for (void*& head : ws->blocks) {
+    while (head) {
+      unsigned char* block = static_cast<unsigned char*>(head);
+      head = *reinterpret_cast<void**>(block + sizeof(size_t));
+      std::free(block);
+    }
+  }
+}
+static inline workspace* workspace_new() { return static_cast<workspace*>(std::calloc(1, sizeof(workspace))); }
+static inline void workspace_free(workspace* ws) {
+  if (!ws) return;
+  workspace_clear(ws);
+  std::free(ws);
+}
 RK_CPP_ALWAYS_INLINE int64_t checked_size_add(context& ctx, int64_t a, int64_t b) {
   if (ctx.error) return 0;
   if (a < 0 || b < 0 || a > INT64_MAX - b) { ctx.error = 8; return 0; }
@@ -70,7 +124,7 @@ inline void release(context& ctx) {
   owner* current = ctx.first;
   while (current) {
     owner* next = current->next;
-    std::free(current); current = next;
+    workspace_give(current, ctx.ws); current = next;
   }
   ctx.first = nullptr;
 }
@@ -96,7 +150,7 @@ template<class... R> void release_to(context& ctx, owner* mark, const R&... root
     owner* current = *link;
     if ((holds(roots, current->data) || ...)) { link = &current->next; continue; }
     *link = current->next;
-    std::free(current);
+    workspace_give(current, ctx.ws);
   }
 }
 template<class T> struct array;
@@ -168,7 +222,7 @@ template<class T> array<T> filled(context& ctx, int64_t n, T value) {
   if (n == 0) return {nullptr, 0};
   size_t bytes = static_cast<size_t>(n) * sizeof(T);
   if (bytes > SIZE_MAX - owner_header) { ctx.error = 2; return {nullptr, 0}; }
-  unsigned char* block = static_cast<unsigned char*>(std::malloc(owner_header + bytes));
+  unsigned char* block = static_cast<unsigned char*>(workspace_take(ctx.ws, owner_header + bytes));
   if (!block) { ctx.error = 5; return {nullptr, 0}; }
   owner* slot = reinterpret_cast<owner*>(block);
   T* data = reinterpret_cast<T*>(block + owner_header);
@@ -327,13 +381,27 @@ template<class T> RK_CPP_ALWAYS_INLINE auto loggamma(context& ctx, T x) {
   return std::lgamma(x);
 }
 }
+// What the workspace functions are, for static Enzyme, which then takes a
+// derivative's shadow of a block from the same workspace and gives it back
+// there, and defers or repeats the program's own frees as it does `free`'s:
+// `workspace_take` allocates its argument 1 bytes and `workspace_give(p, ws)`
+// frees `p` (as `free` does, the pointer first) with the call's argument 0.
+// Enzyme needs both: without the first it finds no derivative of the frees.
+#if defined(__clang__)
+static void* __enzyme_function_like_rk_cpp_workspace_give[2] __attribute__((used)) =
+    {(void*)&rk_cpp::workspace_give, (void*)"free"};
+static void* __enzyme_allocation_like_rk_cpp_workspace_take[4] __attribute__((used)) =
+    {(void*)&rk_cpp::workspace_take, (void*)1, (void*)"-1,0", (void*)&rk_cpp::workspace_give};
+#endif
 #endif
 """
 
+# A guard leaves with its own status; its condition is checked after it only
+# where evaluating the condition may set another.
 function _cpp_guard!(ctx, condition, status, exception)
     if _cpp_is_portable(ctx)
-        _cpp_line!(ctx, "if ($condition) { rk_context.error = $status; return __RK_CPP_ERROR_RETURN__; }")
-        push!(ctx.lines, "if (rk_context.error) return __RK_CPP_ERROR_RETURN__;")
+        push!(ctx.lines, "if ($condition) { rk_context.error = $status; return __RK_CPP_ERROR_RETURN__; }")
+        _cpp_may_set_error(condition) && push!(ctx.lines, "if (rk_context.error) return __RK_CPP_ERROR_RETURN__;")
     else
         _cpp_line!(ctx, "if ($condition) throw $exception;")
     end
@@ -352,10 +420,14 @@ end
 # that loop's storage until the call returns.
 const _CPP_ALLOCATING_CALLS = ("rk_cpp::filled", "rk_cpp::copy", "rk_cpp::array_values", "rk_cpp::ode_rk45",
                                 "rk_cpp::matrix_vector")
-_cpp_may_allocate(code::AbstractString) = any(f -> occursin(f, code), _CPP_ALLOCATING_CALLS)
-_cpp_may_allocate(code) = any(_cpp_may_allocate, code)
+# A call of a source body's function (`_cpp_function_call`) allocates where
+# that function's body may.
+_cpp_may_allocate(ctx, code::AbstractString) = any(f -> occursin(f, code), _CPP_ALLOCATING_CALLS) ||
+    (!isempty(ctx.helpers.allocating) &&
+     any(m -> m.match in ctx.helpers.allocating, eachmatch(r"\brk_\w+(?=\()", code)))
+_cpp_may_allocate(ctx, code) = any(c -> _cpp_may_allocate(ctx, c), code)
 function _cpp_loop_mark!(ctx, code...)
-    _cpp_is_portable(ctx) && _cpp_may_allocate(code) || return nothing
+    _cpp_is_portable(ctx) && _cpp_may_allocate(ctx, code) || return nothing
     mark = _cpp_name!(ctx, :loop_mark)
     push!(ctx.lines, _cpp_loop_mark_line(mark))
     mark
@@ -386,10 +458,11 @@ end
 
 # Helpers requiring an error channel receive the context. This is a source
 # lowering pass over emitter-owned names, before the source leaves RK.
+const _CPP_CONTEXT_HELPERS = ("at", "length", "filled", "copy", "prefix", "broadcast_length",
+    "log", "log1p", "sqrt", "power", "convert_integer", "sin", "cos", "tan", "loggamma", "checked_size_add",
+    "size", "filled_matrix", "ode_rk45")
 function _cpp_portable_body(body)
-    for name in ("at", "length", "filled", "copy", "prefix", "broadcast_length",
-                 "log", "log1p", "sqrt", "power", "convert_integer", "sin", "cos", "tan", "loggamma", "checked_size_add",
-                 "size", "filled_matrix", "ode_rk45")
+    for name in _CPP_CONTEXT_HELPERS
         replacement = name == "at" ? "get" : name
         pattern = Regex("rk_cpp::" * name * "(<[^\\n]*?>)?\\(")
         body = replace(body, pattern => function(m)
@@ -399,6 +472,13 @@ function _cpp_portable_body(body)
     end
     replace(body, "std::vector<" => "rk_cpp::array<")
 end
+# Whether C++ code may set `rk_context.error`: only code that reaches the
+# context can. It names the context (a store, a guard, a generated function's
+# call), runs a lambda that captures it, or calls a runtime helper that
+# `_cpp_portable_body` hands it to.
+const _CPP_CONTEXT_HELPER_CALL = Regex("rk_cpp::(?:" * join(_CPP_CONTEXT_HELPERS, "|") * ")(?:<[^\\n]*?>)?\\(")
+_cpp_may_set_error(code) = occursin("rk_context", code) || occursin("[&]", code) ||
+    occursin(_CPP_CONTEXT_HELPER_CALL, code)
 
 function _cpp_portable_export(ctx, inputs, result, name, want, ports = ())
     _cpp_line!(ctx, "return $(result.code);")
@@ -411,7 +491,7 @@ function _cpp_portable_export(ctx, inputs, result, name, want, ports = ())
     result_names = (output, capacity, count)
     lines = String[]
     push!(lines, scalar ? "if ($output == nullptr) return 1;" : "if ($count == nullptr) return 1;")
-    push!(lines, "rk_cpp::context rk_context{0, nullptr};")
+    push!(lines, "rk_cpp::context rk_context{0, nullptr, rk_workspace};")
     push!(lines, "auto rk_result_value = $value;")
     push!(lines, "if (!rk_context.error) {")
     if scalar
@@ -426,9 +506,13 @@ function _cpp_portable_export(ctx, inputs, result, name, want, ports = ())
     push!(lines, "}")
     push!(lines, "rk_cpp::release(rk_context);")
     push!(lines, "return rk_context.error;")
-    # The header's prototypes and the definitions are rendered from the one layout.
-    prototype = _cpp_entry_prototype(name, inputs, result.T, result_names)
-    prototypes = prototype
+    # The header's prototypes and the definitions are rendered from the one
+    # layout: the body is `name_ws`, which takes the caller's workspace
+    # (`cpp_entry.jl`), and `name` passes it none.
+    params = _cpp_entry_signature(inputs, result.T, result_names)
+    prototype = _cpp_ws_prototype(name, params)
+    prototypes = join([_cpp_entry_prototype(name, inputs, result.T, result_names); prototype;
+                       _cpp_workspace_prototypes(name)], ";\n")
     entry = ""
     derivatives = Pair{Symbol,String}[]
     if !isempty(ports)
@@ -439,8 +523,8 @@ function _cpp_portable_export(ctx, inputs, result, name, want, ports = ())
     end
     header = _cpp_c_header("", prototypes, name)
     source = "// Generated by ReactiveKernels.cpp_source(runtime=:portable).\n" * _cpp_header_source(header) * _cpp_portable_runtime() *
-        _cpp_feature_runtime(ctx) * _cpp_portable_body(_cpp_helper_text(ctx)) *
+        _cpp_feature_runtime(ctx) * _cpp_portable_body(_cpp_helper_text(ctx, lines..., entry)) *
         "\nextern \"C\" " * prototype * " {\n" * join("  " .* _cpp_with_rule_slots(lines), "\n") * "\n}\n" *
-        entry
+        _cpp_forward_definition(name, params) * _cpp_workspace_definitions(name) * entry
     CppEntry(Symbol(name), source, inputs, want, result.T, result_names, derivatives, nothing)
 end

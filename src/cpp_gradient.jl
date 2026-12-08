@@ -104,7 +104,10 @@ function _cpp_gradient_entry(ctx, name, inputs, ports, result_T, value;
                              linkage = "extern \"C\" ")
     arguments = map(_cpp_gradient_argument, inputs)
     params = _cpp_entry_params(inputs)
-    call(status) = ["*$status = $name(" * join([reduce(vcat, (a.pointer === nothing &&
+    # A cut's primal body is `name_ws`; a sub-kernel's function `name` takes
+    # the workspace itself.
+    callee = linkage == "static " ? name : "$(name)_ws"
+    call(status) = ["*$status = $callee(" * join(["rk_workspace"; reduce(vcat, (a.pointer === nothing &&
         !(a.T <: Vector) ? "*" .* a.helper : a.helper for a in arguments); init = String[]); value], ", ") * ");"]
     _cpp_gradient_definition(ctx, name, arguments, ports, result_T, value, params, call; linkage)
 end
@@ -126,7 +129,7 @@ function _cpp_record_gradient_entry(ctx, name, inputs::_CppABI, outputs::_CppABI
     # The helper takes a scalar by pointer, the body by value.
     arguments = _cpp_abi_body_arguments(a -> _cpp_abi_scalar(a.T) ? "*" .* a.helper : a.helper, leaves)
     call(status) = ["$(outputs.cname) $result{};";
-        "*$status = $(_cpp_abi_body_name(name))(" * join([arguments; "&$result"], ", ") * ");";
+        "*$status = $(_cpp_abi_body_name(name))(" * join(["rk_workspace"; arguments; "&$result"], ", ") * ");";
         "if (*$status == 0) *$value = $result.$want;"]
     _cpp_gradient_definition(ctx, name, leaves, ports, result_T, value,
         ["const $(inputs.cname)* rk_inputs"], call; guards = ["if (rk_inputs == nullptr) return 1;"])
@@ -195,10 +198,18 @@ function _cpp_gradient_definition(ctx, name, arguments, ports, result_T, value, 
     end
     # The derivatives follow the order `gradient` names the ports in.
     ordered = Pair{Symbol,String}[port => derivatives[port] for port in ports]
-    prototype = "int $(name)_gradient(" * join([params; "$value_type* $value";
-        ["$(_cpp_type(elements[port]))* $d" for (port, d) in ordered]], ", ") * ")"
-    linkage == "static " && (prototype = linkage * prototype)
-    helper = "static void $helper_name(" * join([helper_params; "$value_type* $value"; "int* $status"], ", ") *
+    gradient_params = [params; "$value_type* $value"; ["$(_cpp_type(elements[port]))* $d" for (port, d) in ordered]]
+    # The body is `name_gradient_ws`, which takes the caller's workspace, and
+    # `name_gradient` passes it none (`cpp_entry.jl`); a sub-kernel's entry
+    # takes its caller's.
+    prototype = linkage == "static " ? "static int $(name)_gradient(" * join([_CPP_WORKSPACE; gradient_params], ", ") * ")" :
+        _cpp_ws_prototype("$(name)_gradient", gradient_params)
+    # The helper takes the workspace first. Enzyme gets it as its own shadow:
+    # the primal keeps it in the call's context beside the owners of active
+    # arrays, where Enzyme refuses a constant pointer, and it holds no
+    # differentiable value; Enzyme passes it to the workspace functions as the
+    # primal's argument (snag `custom-allocator-946dc904`).
+    helper = "static void $helper_name(" * join([_CPP_WORKSPACE; helper_params; "$value_type* $value"; "int* $status"], ", ") *
         ") {\n" * join("  " .* call(status), "\n") * "\n}\n"
     lines = String[]
     append!(lines, guards)
@@ -208,13 +219,15 @@ function _cpp_gradient_definition(ctx, name, arguments, ports, result_T, value, 
     append!(lines, locals)
     push!(lines, "$value_type $seed = 1;", "int $status = 0;")
     push!(lines, "__enzyme_autodiff_rk_gradient((void*)$helper_name, " *
-        join([activity; "enzyme_dup, $value, &$seed"; "enzyme_const, &$status"], ", ") * ");")
+        join(["enzyme_dup, rk_workspace, rk_workspace"; activity; "enzyme_dup, $value, &$seed"; "enzyme_const, &$status"], ", ") * ");")
     push!(lines, "if ($status != 0) {")
     append!(lines, "  " .* zero)
     push!(lines, "}", "return $status;")
     definition = _cpp_enzyme_declarations() * helper *
         (linkage == "static " ? "" : linkage) * "$prototype {\n" * join("  " .* lines, "\n") * "\n}\n"
-    ordered, prototype, definition
+    linkage == "static " && return ordered, prototype, definition
+    definition *= _cpp_forward_definition("$(name)_gradient", gradient_params)
+    ordered, "int $(name)_gradient(" * join(gradient_params, ", ") * ");\n" * prototype, definition
 end
 
 _cpp_enzyme_declarations() = """

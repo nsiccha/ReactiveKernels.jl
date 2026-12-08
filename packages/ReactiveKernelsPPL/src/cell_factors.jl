@@ -231,10 +231,10 @@ function prepare_cell_factor_query(f::CellFactors, factor)
                     Dict{DataType,Any}(), f.on_error)
 end
 
-"Scalar outer or summand query; construct with [`prepare_cell_factor_query`](@ref)."
 # Mutable, so a call crosses the `invokelatest` barrier as a reference: an
 # immutable query holding its prepared kernels inline was copied to the heap on
 # every call (`SamplerQuery`, query.jl).
+"Scalar outer or summand query; construct with [`prepare_cell_factor_query`](@ref)."
 mutable struct CellFactorQuery{K,R,S,A,E}
     const kernel::K
     const residual::R
