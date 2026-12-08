@@ -16,6 +16,15 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.1.376
+
+`prepare_sampler` under `nonallocating = :auto` no longer lowers and compiles
+the ordinary density it then discards. Where the non-allocating sampler
+applies, ReactiveKernels decides whether the ordinary program would run a
+plate as matrix products without preparing it. The sampler, its values and its
+gradient are unchanged, and so is which requests keep the ordinary sampler.
+Requires ReactiveKernels 0.1.571.
+
 ## 0.1.375
 
 An index written as integer arithmetic over `end` or `begin` inside a
