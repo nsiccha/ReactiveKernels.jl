@@ -16,6 +16,19 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.588
+
+`jax_source` translates Julia's integer shifts `x << n`, `x >> n` and
+`x >>> n` of 8- to 64-bit signed and unsigned integers, scalar or broadcast
+(`x .<< n`), with Julia's semantics as `cpp_source` gives them: a count at or
+beyond the width of `x` shifts every bit out (`<<` and `>>>` give 0, `>>`
+the sign), a negative count shifts the other way, and `>>>` shifts in zeros
+whatever the sign. When both operands are known while tracing (a literal, a
+size), the result is a Python integer, so it can size an array, as
+`zeros((1 << depth) - 1)` of `depth = length(x)` does. Such a shift used to
+fail with `JAXEmissionError: the function unwrap_unionall has loops or
+branches`, from lowering Base's method.
+
 ## 0.1.587
 
 A kernel that calls a callable object by its bare name, such as
