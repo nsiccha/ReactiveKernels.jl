@@ -138,6 +138,10 @@ ReactiveKernels.jax_source(built::NamedTuple, plan::StructuralPlan; values = (),
             _jax_module_of(built, plan; values, doc, float_type, plate_layout, cells, structure)
         end
     end
+# A binding is the plan `bind_data` lowers it to (`_bound_plan`), here and for
+# the partitioned form in `jax_partition.jl`.
+ReactiveKernels.jax_source(built::NamedTuple, m::_PlanSource, args...; kwargs...) =
+    ReactiveKernels.jax_source(built, _bound_plan(m), args...; kwargs...)
 function _jax_module_of(built, plan; values, doc, float_type, plate_layout = nothing, events = (;),
                         cells = nothing, structure::Bool = false)
     built = _binding_build(built, plan)
