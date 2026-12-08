@@ -317,6 +317,7 @@ const _MATRIX_CORE_TESTS = (
     "test_cpp_ifelse.jl",
     "test_cpp_log1mexp.jl",
     "test_cpp_library_calls.jl",
+    "test_cpp_linear_algebra.jl",
     "test_cpp_slices_unsigned.jl",
     "test_cpp_type_constants.jl",
     "test_cpp_declarations.jl",

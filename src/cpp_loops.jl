@@ -142,8 +142,8 @@ function _cpp_scan!(ctx, op::_AuthoredScanOp{K,A,I,H}, args) where {K,A,I,H}
     _CppValue(_cpp_wrap(ctx, child.lines, Vector{T}), Vector{T}, true)
 end
 
-_cpp_has_array(T) = T <: AbstractArray ||
-    (T <: Union{Tuple,NamedTuple} && any(_cpp_has_array, fieldtypes(T)))
+_cpp_has_array(T) = T <: AbstractArray || _cpp_is_qr_q(T) ||
+    (_cpp_is_record(T) && any(_cpp_has_array, _cpp_record_types(T)))
 
 # The elements of a tuple a plate runs over, as a vector. Its elements are
 # numbers of one type, such as the coordinates of scalar parameters packed

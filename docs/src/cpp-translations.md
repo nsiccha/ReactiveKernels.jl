@@ -24,9 +24,10 @@ order from zero, as LinearAlgebra's generic methods do; native Julia calls
 BLAS, so values agree to rounding. Base arithmetic with vector operands
 follows Julia too: negation, scaling by a number (`a * x`, `x * a`, `x / a`),
 and sums and differences of vectors. Mismatched lengths are a
-`DimensionMismatch`. Other arithmetic with an array operand, such as a matrix
-product or a transposed matrix, raises `CppEmissionError`; write elementwise
-work with dotted operators. Matrix inputs need the portable runtime.
+`DimensionMismatch`. Matrix products, transposed matrices, factorizations and
+solves are in [C++ linear algebra](cpp-linear-algebra.md). Other arithmetic
+with an array operand raises `CppEmissionError`; write elementwise work with
+dotted operators. Matrix inputs need the portable runtime.
 
 ## Slices and comprehensions
 

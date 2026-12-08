@@ -127,6 +127,7 @@ function _cpp_source_portable(ctx, p, input_types, name, ports = ())
     # A unit range of integers crosses as the vector of its elements, as the
     # one-output ABI above publishes it.
     outs = Any[out.T <: AbstractUnitRange{<:Integer} ? _cpp_range_vector(ctx, out) : out for out in outs]
+    outs = Any[_cpp_abi_published(out) for out in outs]
     outputs = _cpp_abi_record(ctx, getproperty.(p.want, :name), [v.T for v in outs], "$(name)_outputs")
     have = Symbol[v.name for v in p.have]
     record = (inputs = inputs, outputs = outputs, have = have, want = Symbol[v.name for v in p.want])

@@ -26,6 +26,15 @@ python3 benchmark/cpp_export/export.py model.cpp /scratch/new-export \
 `--define NAME[=VALUE]` and `--isystem DIRECTORY` may be repeated. A unit that
 includes an emitted ODE solve needs the Boost headers:
 `--isystem /path/to/boost/include`.
+A unit with an emitted Cholesky factor, triangular solve, QR or symmetric
+eigendecomposition needs Eigen's headers: `--isystem /path/to/eigen3`. Only
+`--target wasm32-wasip1` exports it so far: llvm-cbe cannot write Eigen's x86
+SIMD intrinsics, and with `--define EIGEN_DONT_VECTORIZE` it writes C that
+does not compile (RK `docs/src/cpp-linear-algebra.md`). A module that links
+it also needs the C++ ABI library, which defines the `operator new` that
+Eigen's allocation-failure path calls:
+`--link-input /path/to/wasi-sysroot-34.0/lib/wasm32-wasip1/noeh/libc++abi.a`
+before libc.
 The emitted solver carries its Boost copyright and license notice. The driver
 retains `RK_CPP_THIRD_PARTY_NOTICE` comments through preprocessing and copies
 them into `kernel.c`, so a source package keeps the notice with its code.
