@@ -405,6 +405,38 @@ end
     @test graph.value === nothing
 end
 
+# A query of a preset or of authored values reads a build only through its
+# ports' names, as a sampler does. The builds of one KernelBuildCache prepare it
+# on the cache's private build, as their samplers do: each binding rebinds the
+# preparation the first one made there, and no public graph holds one. A query
+# of an edited build prepares on that build's own graph.
+@testset "queries on builds of one KernelBuildCache share a private build" begin
+    cache = KernelBuildCache()
+    binding(m, n) = (d = _rp_data(n); m(; P=3, s0=2.0, X=d.X) | (; y=d.y))
+    models = (deepcopy(_RP_MODEL), deepcopy(_RP_MODEL))
+    plans = [binding(models[1], 27), binding(models[2], 41), binding(models[1], 7)]
+    builds = [build_kernel(p; cache) for p in plans]
+    # Preparations made on a graph (an RK bound template per query).
+    made(graph) = length(ReactiveKernels._graph_preparations(graph).bound)
+    points = ([0.3, -0.2, 1.1], [-1.0, 0.4, 0.0])
+    for (k, want) in enumerate((:sampler, :pointwise, (:beta,)))
+        queries = [prepare_query(b, p, want) for (b, p) in zip(builds, plans)]
+        @test made(cache.shared.spec.graph) == k
+        @test all(b -> made(b.spec.graph) == 0, builds)
+        for (q, p) in zip(queries, plans)
+            own = prepare_query(_rp_fresh_build(p), p, want)
+            @test all(x -> isequal(Base.invokelatest(q, x), Base.invokelatest(own, x)), points)
+        end
+    end
+
+    ReactiveKernels.input_check!(builds[2].spec, :unconstrained, _rp_extra_check, :unconstrained)
+    edited = prepare_query(builds[2], plans[2], :sampler)
+    @test made(builds[2].spec.graph) == 1
+    @test_throws "this build requires one coordinate" Base.invokelatest(edited, first(points))
+    prepare_query(builds[3], plans[3], :sampler)
+    @test made(builds[3].spec.graph) == 0
+end
+
 @testset "a cached build calling other functions prepares on another private build" begin
     PPL = ReactiveKernelsPPL
     cache = KernelBuildCache()

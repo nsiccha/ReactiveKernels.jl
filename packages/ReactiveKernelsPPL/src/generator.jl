@@ -524,9 +524,22 @@ end
 # (e.g. input_check!) must always prepare the caller's own graph. A build
 # replayed from a `KernelBuildCache` shares the cache's private build instead.
 function _sampler_build(built, plan)
-    built isa NamedTuple && haskey(built, :spec) && built.spec isa KernelSpec || return built
+    _has_spec(built) || return built
     shared = _owner_sampler_spec(_structural_cache(plan).model_builds.value, built.spec)
     shared === nothing && (shared = _replayed_sampler_spec(built.spec))
+    shared === nothing ? built : merge(built, (; spec = shared))
+end
+_has_spec(built) = built isa NamedTuple && haskey(built, :spec) && built.spec isa KernelSpec
+
+# A query of a preset or of authored values reaches a build only through its
+# ports' names and returns values, as the sampler does. On an unedited build
+# replayed from a `KernelBuildCache` it prepares on the cache's private build
+# too, so each binding rebinds the preparation an earlier one made there. A
+# query with runtime `inputs` keeps the caller's build: it derives ports of its
+# own from it.
+function _query_build(built, inputs)
+    _has_spec(built) && inputs isa Tuple && isempty(inputs) || return built
+    shared = _replayed_sampler_spec(built.spec)
     shared === nothing ? built : merge(built, (; spec = shared))
 end
 
