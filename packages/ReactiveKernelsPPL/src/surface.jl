@@ -4035,9 +4035,14 @@ function _resolve_module_calls(ex, mod::Module, names::Set{Symbol}, where;
     return Expr(ex.head, Any[recur(a) for a in ex.args]...)
 end
 
-_contains_module_call(ex) =
-    ex isa GlobalRef ||
-    (ex isa Expr && any(_contains_module_call, ex.args))
+# `arithmetic = false` does not count Base's arithmetic operators as
+# `_whole_arithmetic_calls` resolves them (`sigma * k` holds `Base.:*`):
+# that is the authored operator, not a call into a module function.
+_contains_module_call(ex; arithmetic::Bool = true) =
+    ex isa GlobalRef && (arithmetic || !_is_whole_arithmetic_ref(ex)) ||
+    (ex isa Expr && any(a -> _contains_module_call(a; arithmetic), ex.args))
+_is_whole_arithmetic_ref(f) = f isa GlobalRef && f.mod === Base &&
+    _symbol_in(f.name, _WHOLE_ARITHMETIC_OPERATORS)
 
 # ── Module calls inside sampling arguments ────────────────────────────
 # A built-in sampling RHS spells a distribution — families, wrappers,
@@ -11086,6 +11091,9 @@ struct _RowGatherOperands
     detmap::Dict{Symbol,Any}
 end
 
+# The operators `_whole_arithmetic_calls` resolves to Base's.
+const _WHOLE_ARITHMETIC_OPERATORS = (:+, :-, :*, :/, :^, :%, :abs2)
+
 # `matrices`: the names whose product `M * v` keeps the bare `*`
 # (`_matrix_product_operand`); `nothing` resolves every product.
 # `rows`: the rows gathered per observation whose product keeps it too
@@ -11093,9 +11101,15 @@ end
 function _whole_arithmetic_calls(ex; matrices::Union{Nothing,AbstractSet{Symbol}} = nothing,
         rows::Union{Nothing,_RowGatherOperands} = nothing)
     ex isa Expr || return ex
+    # An index is a position, read by the position rules as written
+    # (`_is_endpoint_position`, `_is_value_position`), which evaluate its
+    # integer arithmetic with Base's operators: `Z[end - 2, end]` stays
+    # `end - 2`. Only the indexed value is arithmetic.
+    ex.head === :ref && !isempty(ex.args) && return Expr(:ref,
+        _whole_arithmetic_calls(ex.args[1]; matrices, rows), ex.args[2:end]...)
     args = Any[_whole_arithmetic_calls(a; matrices, rows) for a in ex.args]
     if ex.head === :call && !isempty(args) &&
-            _symbol_in(args[1], (:+, :-, :*, :/, :^, :%, :abs2)) &&
+            _symbol_in(args[1], _WHOLE_ARITHMETIC_OPERATORS) &&
             !(args[1] === :* && length(args) == 3 &&
                 (matrices !== nothing && _matrix_product_operand(ex.args[2], matrices) ||
                     rows !== nothing && _is_row_gather_operand(ex.args[2], rows)))

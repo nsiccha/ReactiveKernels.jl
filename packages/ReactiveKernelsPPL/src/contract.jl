@@ -8958,7 +8958,10 @@ function _preparation_data_names(plan, nodes, raw, onlydata, names;
     runtime = Set{Symbol}()
     for (nm, ex) in nodes
         nm ∈ onlydata && continue
-        _contains_module_call(ex) || continue
+        # Base's arithmetic over a parameter (`s_eff = sigma * k`) is no
+        # module call, as the bare operator it resolves was not: the data
+        # it reads still binds.
+        _contains_module_call(ex; arithmetic = false) || continue
         dependencies!(runtime, nm)
     end
     for factor in plan.factors
