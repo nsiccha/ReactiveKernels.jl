@@ -16,6 +16,27 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.1.373
+
+An integer array declared by a `@plate` loop's cells, which each read it only
+at their own element, is elementwise again for `prepare_gibbs` and
+`marginalize`:
+
+```julia
+@plate for i in eachindex(y)
+    z[i] ~ Categorical(w)
+    y[i] ~ Normal(mu[z[i]], 1.0)
+end
+```
+
+`prepare_gibbs` draws all of `z` together and exactly again, as it does for
+the declared array `z[axes(y, 1)] .~ Categorical(w)`, instead of one element
+after another. `marginalize(model, :z)` sums it out element by element again
+instead of refusing with "the likelihood of `y` reads several of its
+elements together". Since 0.1.297 a loop over its response's own indices
+reads them from an input that binding fills, and the analysis did not
+recognise that input as holding every position.
+
 ## 0.1.372
 
 A declaration observing a whole array through a caller-owned law and
