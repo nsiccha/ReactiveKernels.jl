@@ -30,6 +30,13 @@ The emitted solver carries its Boost copyright and license notice. The driver
 retains `RK_CPP_THIRD_PARTY_NOTICE` comments through preprocessing and copies
 them into `kernel.c`, so a source package keeps the notice with its code.
 
+`--enzyme-option=OPTION` may be repeated too. Each one goes, in the order
+given, to the `opt` run that loads the Enzyme plugin, and `manifest.json`
+records the list as `enzyme_options`. Write it with `=`, because Enzyme's
+options start with `-`. A plugin without the option stops the export at that
+run. `--enzyme-option=-enzyme-pool-allocations` is the one to use for a
+gradient that a program calls many times (C++ gradient entries guide).
+
 The first experiments used Enzyme `8fc3136ca458fff85e35b261bbdbddd8d6924513`.
 The current static-activity check uses native dogfood libEnzyme
 `952fea4f5fd736bd1093cd3781d4f393fc1012b6` with LLVM 21.1.8. That build

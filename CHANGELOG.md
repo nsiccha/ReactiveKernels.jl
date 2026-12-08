@@ -16,6 +16,17 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.572
+
+`benchmark/cpp_export/export.py` takes `--enzyme-option=OPTION`, which may be
+repeated. Each one goes to the `opt` run that loads the Enzyme plugin, in the
+order given, and `manifest.json` records the list as `enzyme_options`.
+Without the option the export is unchanged. With libEnzyme `e1fb0f5d` or
+later, `--enzyme-option=-enzyme-pool-allocations` lets a gradient entry that
+is called many times take Enzyme's own caches and shadows from a per-thread
+pool instead of `malloc` and `free`. The exported C then builds on Linux only
+(C++ gradient entries guide).
+
 ## 0.1.571
 
 A dependant can ask `prepare` for a plan's non-allocating program in place of
