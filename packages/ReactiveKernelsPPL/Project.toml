@@ -89,7 +89,7 @@ PrecompileTools = "1.2"
 # The sampler asks `prepare` for the non-allocating program alone (0.1.571).
 # JAX translates the simplex slices' `logsumexp(z; dims = 1)` (0.1.574).
 # C++ translates a vector literal that is a graph value of its own (0.1.585).
-ReactiveKernels = "0.1.586"
+ReactiveKernels = "0.1.588"
 ReactiveKernelsDistributionKernels = "0.1.27"
 SpecialFunctions = "2"
 StaticArrays = "1"

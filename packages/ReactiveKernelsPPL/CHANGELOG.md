@@ -26,9 +26,11 @@ not), such as the sum of `-loggamma(y + 1)` over the counts, and the
 (LogNormal, 0.1.384). Now every entry takes it as an input instead, under its
 generated name such as `_ppl_lnorm_y_resp` (`_ppl_lchoose_y_resp` for the
 fused binomial-logit form), after what binding computes, in sorted order, and
-the data entry (`want = :data`) computes it once per data set. EpiNow2's
-exported gradient went from 1.19 to 1.09 times Stan's time per call (todo
-`1v26o95`).
+the data entry (`want = :data`) computes it once per data set. It needs
+ReactiveKernels 0.1.588, which translates the fused binomial-logit form's
+grouped sum that such an entry's planner may choose. EpiNow2's exported
+gradient went from 1.08 to 1.04 times Stan's time per call, with the same
+values and gradients (ReactiveKernels 0.1.588; todo `1v26o95`).
 
 [`entry_data`](@ref) returns the sums too, after what binding computed, at the
 values native preparation folds them to, and [`entry_kernel`](@ref) takes and,
