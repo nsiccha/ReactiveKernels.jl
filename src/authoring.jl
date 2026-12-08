@@ -672,19 +672,29 @@ Base.@nospecializeinfer function _kernel_add!(
     # The call owns a lexical namespace under the caller's name for its result:
     # the child's values are named `result.name`, as a bound child endpoint's
     # are `standard.name`, so an argument RK passes through a hygienic port
-    # reads as `result.formal`. The child's results keep their own names: they
-    # join the caller's result classes below and are shown by the caller's
-    # names. A generated result name (a lifted subexpression) or several
-    # results scope nothing.
+    # reads as `result.formal`. A result that joins the caller's result class
+    # below keeps its own name and is shown by the caller's. One the call keeps
+    # apart, behind an argument check or a conversion the child's own
+    # declarations do not prove (as `_kernel_assignment_identity` decides below
+    # for the clone), is a value of its own: it is scoped too, the returned
+    # `__return__` included (`lp.logpdf`, `z.__return__`), rather than shown
+    # by a bare child name that every call of the child shares. A generated
+    # result name (a lifted subexpression) or several results scope nothing.
     scope = length(outs) == 1 && !_generated_value_name(first(outs).name) ?
         first(outs).name : nothing
     results = Set{ValueId}(canon_id(child_graph, v.id) for v in child_outputs)
+    apart = Set{ValueId}(canon_id(child_graph, result.id)
+                         for (actual, result) in zip(outs, child_outputs)
+                         if guarded || !_kernel_assignment_identity(child_graph, actual, result))
     cloned = Dict{ValueId,Value}()
     for id in sort!(collect(keys(child_graph.values)))
         value = child_graph.values[id]
-        name = scope === nothing || canon_id(child_graph, id) in results ||
-               _generated_value_name(value.name) ? value.name :
-            _kernel_scoped_port(scope, value.name)
+        class = canon_id(child_graph, id)
+        name = scope === nothing ? value.name :
+            class in apart && (value.name === _KERNEL_RETURN_PORT ||
+                               !_generated_value_name(value.name)) ||
+            !(class in results) && !_generated_value_name(value.name) ?
+                _kernel_scoped_port(scope, value.name) : value.name
         # Formal contracts belong to this invocation, not to every parent
         # cut that happens to take the same actual as an input.
         declaration = canon_id(child_graph, id) in child_have ? nothing : value.declaration
@@ -719,7 +729,11 @@ Base.@nospecializeinfer function _kernel_add!(
             if guarded
                 # A private boundary identifies this invocation even when
                 # the caller's output has a different alternative producer.
-                boundary = value!(graph, gensym(:checked_call), valtype(result))
+                # Its identity is its own; its name is the caller's
+                # (`lp.checked_call`), so the program reads the same whatever
+                # the process built before it.
+                boundary = value!(graph, _kernel_scoped_port(actual.name, :checked_call),
+                                  valtype(result))
                 _add_recipe!(graph, (result,), (boundary,), identity, 0.0,
                              _call_boundary_key(:entry, boundary), false,
                              Expr(:call, GlobalRef(Base, :identity), result.name))

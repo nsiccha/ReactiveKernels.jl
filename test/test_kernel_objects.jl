@@ -246,13 +246,14 @@ end
         @test prepare(F.typed_data_owner)(data) == data
 
         # The endpoint's own values are named under the caller's result
-        # `logdensity`; its result keeps its name, and the caller's typed
-        # assignment retains a conversion from `logpdf` to `logdensity`.
+        # `logdensity`. The caller's typed assignment retains a conversion
+        # from the endpoint's `logpdf` to `logdensity`, so that result is a
+        # value of its own, named under `logdensity` too.
         named_plan = plan(F.named_constructed_logpdf)
         named_outputs = outputs_of(named_plan)
         @test named_outputs == [Symbol("logdensity.standardized"),
-                                Symbol("logdensity.standard.logpdf"), :logpdf,
-                                :logdensity]
+                                Symbol("logdensity.standard.logpdf"),
+                                Symbol("logdensity.logpdf"), :logdensity]
         # Supplying the endpoint result directly must still perform the
         # caller's Float64 assignment; graph type metadata is not a declaration.
         endpoint_result = only(last(named_plan.recipes).inputs)
