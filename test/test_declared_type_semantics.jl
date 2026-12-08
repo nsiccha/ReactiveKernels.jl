@@ -178,3 +178,21 @@ end
     @test kernel(1.3, 0.5) ≈ -log(1.3) - log(0.5) - log(2π) / 2 - log(1.3)^2 / (2 * 0.5^2)
     @test_throws MethodError kernel(1.3, missing)
 end
+
+# A declaration no value of the argument's type satisfies could only fail when
+# the call runs, so it is refused when the kernel is defined, naming the port
+# and both types (`test_kernel_objects.jl` "constructed endpoint diagnostics").
+@testset "a declared port disjoint from a typed endpoint argument is refused" begin
+    refused = try
+        @eval @kernel _decl_disjoint_endpoint(x::Float64, s::String) = begin
+            lp = lognormal(0.0, s).logpdf(x)
+            return lp
+        end
+        nothing
+    catch error
+        error
+    end
+    @test refused isa ArgumentError
+    @test occursin("kernel port :s is declared String", sprint(showerror, refused))
+    @test occursin("of type Float64", sprint(showerror, refused))
+end

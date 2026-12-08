@@ -16,6 +16,18 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.577
+
+A port whose declaration no value of an object endpoint argument's type
+satisfies is refused when the kernel is defined again, as before 0.1.570.
+`location::String` passed as `normal(location, scale)`'s `location::Float64`
+raises `ArgumentError: kernel port :location is declared String, but an
+object endpoint argument of type Float64 reads it, and no value has both
+types`. Since 0.1.570 the kernel was defined, and the call failed only when it
+ran. A declaration that overlaps the argument's type, such as
+`s::Union{Float64,Missing}` read as `scale::Float64`, keeps its declaration
+as in 0.1.570, and the call checks each value when it runs.
+
 ## 0.1.576
 
 ReactiveKernelsPPL stays one of ReactiveKernels' own packages once it lives in
