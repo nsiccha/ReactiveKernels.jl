@@ -3576,6 +3576,7 @@ function _mixture_plate_stmts(r::LikelihoodSpec, plan::StructuralPlan,
         logw_comp = [:($weights[$k] == 0 ? -Inf : log($weights[$k])) for k in 1:K]
     end
     terms = Expr[]
+    densities = Any[]
     distributions = Any[]
     logweights = Any[]
     parameter_guards = Any[]
@@ -3616,35 +3617,53 @@ function _mixture_plate_stmts(r::LikelihoodSpec, plan::StructuralPlan,
             lpdf = density
         end
         push!(terms, :($logw_k + $lpdf))
+        push!(densities, lpdf)
         push!(logweights, logw_k)
     end
     cell = _logsumexp_terms(terms)
+    # Component k's probability below (`upper = false`) or above `b`.
+    function component_tail(k, b, upper)
+        dist = distributions[k]
+        if f === BernoulliLogitFam
+            upper ? :($b < 0 ? 1.0 : ($b >= 1 ? 0.0 : $dist.cdf(true) - $dist.cdf(false))) :
+                :($b < 0 ? 0.0 : ($b >= 1 ? 1.0 : $dist.cdf(false)))
+        else
+            upper ? :($dist.ccdf($b)) : :($dist.cdf($b))
+        end
+    end
     function tail(b, upper, logspace=false)
         pieces = map(eachindex(distributions)) do k
-            dist = distributions[k]
-            t = if f === BernoulliLogitFam
-                upper ? :($b < 0 ? 1.0 : ($b >= 1 ? 0.0 : $dist.cdf(true) - $dist.cdf(false))) :
-                    :($b < 0 ? 0.0 : ($b >= 1 ? 1.0 : $dist.cdf(false)))
-            else
-                upper ? :($dist.ccdf($b)) : :($dist.cdf($b))
-            end
+            t = component_tail(k, b, upper)
             logspace ? :($(logweights[k]) + $(_evidence_logtail(t))) :
                 :(exp($(logweights[k])) * $t)
         end
         logspace ? _logsumexp_terms(pieces) :
             foldl((a, b) -> :($a + $b), pieces)
     end
+    threaded = r.evidence.kind === :none ? nothing : _evidence_inputs!(r, inputs)
     cell = _wrap_evidence!(r, plan, pre, inputs, cell;
         cdf=b -> tail(b, false), ccdf=b -> tail(b, true),
-        logcdf=b -> tail(b, false, true), logccdf=b -> tail(b, true, true))
-    # Each observation's posterior over its component, from the same weighted
-    # component terms (`prepare_discrete_latents`). Only for a plain response:
-    # evidence, weights, presence masks, packed rows, ranges and arrays per
-    # index have no membership plate, and the query refuses them by name.
-    memberships = _mixture_memberships(r, plan) ? Expr(:block,
-        component_statements...,
-        :($(GlobalRef(@__MODULE__, :_ppl_membership_probabilities))(($(terms...),)))) :
-        nothing
+        logcdf=b -> tail(b, false, true), logccdf=b -> tail(b, true, true), threaded)
+    # Each observation's posterior over its component, from the weighted
+    # component terms of its own evidence (`prepare_discrete_latents`): the
+    # terms the likelihood sums. A censored or interval-censored observation
+    # weighs each component by its own probability of the observed event. A
+    # truncation's normalizer is the mixture's, common to every component, so
+    # inside the window the terms are the plain densities. A weight scales the
+    # observation's whole log density and leaves its terms unchanged. Presence
+    # masks, packed rows, ranges and arrays per index have no membership
+    # plate, and the query refuses them by name.
+    memberships = if _mixture_memberships(r, plan)
+        member_terms = threaded === nothing ? terms : map(1:K) do k
+            kind = r.evidence.kind === :truncated ? :truncation_window : r.evidence.kind
+            evidence = _wrap_evidence!(r, plan, pre, inputs, densities[k];
+                cdf=b -> component_tail(k, b, false),
+                ccdf=b -> component_tail(k, b, true), threaded, kind)
+            :($(logweights[k]) + $evidence)
+        end
+        Expr(:block, component_statements...,
+            :($(GlobalRef(@__MODULE__, :_ppl_membership_probabilities))(($(member_terms...),))))
+    end
     if !isempty(component_statements)
         cell = Expr(:block, component_statements...,
             (cell isa Vector ? cell : Expr[cell])...)

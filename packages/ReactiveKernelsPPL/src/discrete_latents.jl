@@ -20,10 +20,11 @@ _membership_name(label::Symbol) = Symbol(:_ppl_membership_, label)
 _hidden_state_name(name::Symbol) = Symbol(:_ppl_hidden_states_, name)
 
 # A mixture response whose observations each have one component posterior:
-# every observation is one plain draw from the mixture.
+# every observation is one draw from the mixture, which censoring, truncation
+# or a weight may wrap (`_mixture_plate_stmts`).
 _mixture_memberships(r::LikelihoodSpec, plan::StructuralPlan) =
-    r.evidence.kind === :none && r.weights === nothing && r.mi_jobs === nothing &&
-    r.range === nothing && !haskey(plan.columns, _observed_mask_name(r.response)) &&
+    r.mi_jobs === nothing && r.range === nothing &&
+    !haskey(plan.columns, _observed_mask_name(r.response)) &&
     !_cell_broadcast_response(plan, r)
 
 function _membership_entry!(latents, uncovered, r::LikelihoodSpec, rs::Vector{Expr})
@@ -80,15 +81,15 @@ end
 _ppl_latents_unsupported(names::Tuple) = throw(ContractValidationError(
     "[query] discrete-latent posteriors cover whole-event hidden Markov " *
     "observations (`y ~ LogDensity(normal_hmm_logdensity, …)` and the other RK " *
-    "hidden Markov laws) and plain finite-mixture responses (`y .~ " *
-    "MixtureModel(…)`). This program sums out a latent it cannot recover for " *
-    join(names, ", ") * ". Not covered yet: hidden Markov observations " *
-    "inside `@plate` cells or dotted, and mixture responses with evidence " *
-    "(censoring, truncation), weights, missing entries, ranges, packed rows " *
+    "hidden Markov laws) and finite-mixture responses (`y .~ MixtureModel(…)`, " *
+    "also censored, truncated, interval-censored or weighted). This program " *
+    "sums out a latent it cannot recover for " * join(names, ", ") *
+    ". Not covered yet: hidden Markov observations inside `@plate` cells or " *
+    "dotted, and mixture responses with missing entries, ranges, packed rows " *
     "or one array per `@plate` index."))
 
 # One observation's posterior over the mixture's components, from its
-# weighted component log densities `log(w_k) + logpdf_k(y)`.
+# weighted component terms `log(w_k) + log P_k(observed event)`.
 function _ppl_membership_probabilities(scores::NTuple{K,Real}) where {K}
     top = maximum(scores)
     isfinite(top) || return _ppl_membership_nan(Val(K))
@@ -145,9 +146,18 @@ a `NamedTuple`:
   posterior: `probabilities[t, k]`, the probability of state `k` at step `t`
   given every observation; `log_filtered[t, k]`, its log probability given
   the first `t` steps; and the `log_transition` weights the law reads;
-- for a plain finite-mixture response (`y .~ MixtureModel(…)`),
+- for a finite-mixture response (`y .~ MixtureModel(…)`),
   `probabilities[i, k]`, the probability that observation `i` (in the
-  response's column-major order) came from component `k`.
+  response's column-major order) came from component `k`. It is proportional
+  to `w_k` times component `k`'s probability of what was observed: its
+  density at `y[i]`; for `censored`, its CDF at the lower bound for an
+  observation at or below it and its probability of reaching the upper bound
+  for one at or above it; for `interval_censored`, its mass over the
+  observation's interval. A `truncated` window's normalizer, the mixture's
+  own, is common to every component, so the terms are the densities (binding
+  refuses an observation outside the window).
+  A `weighted` observation's weight scales its whole log density and leaves
+  its membership unchanged.
 
 When integer parameters are eliminated beside observation latents, those
 latents' conditional records are under `_conditional`, stacked on a trailing
@@ -166,8 +176,8 @@ to [`discrete_latent_draws`](@ref) for a sampled state path.
 
 A program with no summed-out latent has none to prepare, and one whose
 latents are not covered (hidden Markov observations in `@plate` cells or
-dotted; mixtures with evidence, weights, missing entries, ranges, packed rows
-or arrays per index) is refused, naming them.
+dotted; mixtures with missing entries, ranges, packed rows or arrays per
+index) is refused, naming them.
 """
 function prepare_discrete_latents(built, plan::StructuralPlan; on_error = nothing)
     kernel = _prepare_wants(built, plan, discrete_latents_node(built); on_error)

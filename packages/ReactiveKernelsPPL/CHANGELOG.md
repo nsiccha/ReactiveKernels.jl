@@ -16,6 +16,23 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.1.385
+
+`prepare_discrete_latents` and `discrete_latents_node` recover the component
+memberships of a mixture response that `censored`, `truncated`,
+`interval_censored` or `weighted` wraps, which they refused before. Each
+observation's membership is proportional to `w_k` times component `k`'s
+probability of what was observed, the terms the likelihood sums: its density
+at an exact observation, its CDF at the lower bound for a censored observation
+at or below it, its probability of reaching the upper bound for one at or
+above it (for a discrete law, the CCDF at `upper - 1`), and its mass over an
+interval-censored observation's interval. A truncation's normalizer is the
+mixture's own, common to every component, so the terms are the densities
+(binding refuses an observation outside the window). A weight scales the
+observation's whole log density and leaves its membership unchanged. The
+sampler's density and gradient are unchanged. Mixtures with missing entries,
+ranges, packed rows or one array per `@plate` index are still refused.
+
 ## 0.1.384
 
 Requires ReactiveKernels 0.1.586 and ReactiveKernelsDistributionKernels
