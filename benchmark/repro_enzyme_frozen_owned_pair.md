@@ -16,8 +16,10 @@ then freezes the whole returned pair (`freeze { ptr, i64 }`), and the loop's
 stores reach the data through that freeze. With `-fno-vectorize` clang leaves
 no such freeze. `test/test_value_and_gradient.jl` compiles an
 `ad_value_and_gradient_kernel` sub-kernel of this shape at `-O2`, with
-`-mllvm -inline-threshold=150` so that its small kernel keeps the call out of
-line too, and checks that the freeze is there.
+`-mllvm -inline-threshold=25` so that its small kernel keeps the call out of
+line too, and checks that the freeze is there. With clang 21.1.8 that kernel
+keeps the call out of line, and freezes the pair, at thresholds up to 90 since
+RK 0.1.565 made `rk_cpp::filled` a single allocation, and up to 150 before.
 
 On 2026-12-06, `opt-21` (Ubuntu LLVM 21.1.8) with a Release LLVM 21 plugin
 built from native Enzyme dogfood `d446e66557f6cdb37fce2f3e4f5267a171b77884`

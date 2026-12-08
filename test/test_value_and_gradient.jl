@@ -308,14 +308,17 @@ end
         # call stays out of line and the loop writing the array vectorizes.
         # In a large sub-kernel, one with dozens of allocations, the call stays
         # out of line at clang's default inline threshold (225), which inlines
-        # it into this small one; -mllvm -inline-threshold=150 keeps it out of
-        # line here too. libEnzyme before cb5597b1 aborts on that freeze
-        # (`cannot find deal with ptr that isnt arg`); the backend-only
+        # it into this small one; -mllvm -inline-threshold=25 keeps it out of
+        # line here too. With clang 21.1.8 this unit has the freeze at
+        # thresholds up to 90 since 0.1.565 made `filled` one allocation (up
+        # to 150 before), so the freeze check below fails if a runtime change
+        # moves that edge below 25. libEnzyme before cb5597b1 aborts on that
+        # freeze (`cannot find deal with ptr that isnt arg`); the backend-only
         # reproducer is benchmark/repro_enzyme_frozen_owned_pair.ll.
         mktempdir() do dir
             file = joinpath(dir, "vgo.cpp")
             write(file, owned_source)
-            run(`$clang -std=c++17 -O2 -mllvm -inline-threshold=150 -fPIC -fno-exceptions -S -emit-llvm $file -o $(joinpath(dir, "p.ll"))`)
+            run(`$clang -std=c++17 -O2 -mllvm -inline-threshold=25 -fPIC -fno-exceptions -S -emit-llvm $file -o $(joinpath(dir, "p.ll"))`)
             @test occursin("freeze { ptr, i64 }", read(joinpath(dir, "p.ll"), String))
             ok = success(pipeline(`$opt -load-pass-plugin=$plugin -passes=preserve-nvvm,enzyme -S $(joinpath(dir, "p.ll")) -o $(joinpath(dir, "e.ll"))`;
                 stderr = joinpath(dir, "enzyme.log")))
