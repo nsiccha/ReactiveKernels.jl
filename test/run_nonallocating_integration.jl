@@ -32,9 +32,12 @@ testfiles = [joinpath(@__DIR__, "test_nonallocating.jl"),
              joinpath(@__DIR__, "test_nonallocating_plate_reverse.jl"),
              joinpath(@__DIR__, "test_scan_plate_nonallocating.jl"),
              joinpath(@__DIR__, "test_reactive_nonallocating.jl"),
-             joinpath(@__DIR__, "test_stable_rewrites_nonallocating.jl"),
              joinpath(root, "packages", "ReactiveKernelsBatchingExamples",
-                      "test", "test_batched_nonallocating.jl")]
+                      "test", "test_batched_nonallocating.jl"),
+             # Last: it reruns all of test_stable_rewrites.jl, whose literal
+             # negative controls fail on registered Enzyme (todo 0f0a3be),
+             # and a failing file ends this loop.
+             joinpath(@__DIR__, "test_stable_rewrites_nonallocating.jl")]
 
 mktempdir() do env
     Pkg.activate(env)
