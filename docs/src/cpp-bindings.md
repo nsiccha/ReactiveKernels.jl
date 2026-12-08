@@ -107,6 +107,12 @@ module exports its memory as usual. Use `benchmark/cpp_export/export.py
 entries and link the shim’s object with `--link-input`. The exporter’s
 README describes the libraries and link flags.
 
+The exporter compiles the entries with WebAssembly’s fixed-width SIMD, which
+works on two doubles per instruction, unless it is given `--no-simd`. Such a
+module runs in Chrome and Edge 91 or later, Firefox 89, Safari 16.4 and
+Node 16.4; an older engine refuses it when it compiles the module. The shim’s
+own object needs no SIMD flag to be linked with it.
+
 `js` is an ES module:
 
 ```text

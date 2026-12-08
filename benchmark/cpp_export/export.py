@@ -123,6 +123,9 @@ def main():
                         help="target triple; needs --sysroot")
     target.add_argument("--sysroot", type=Path,
                         help="the target's wasi-sdk sysroot (layout of wasi-sdk 34)")
+    target.add_argument("--no-simd", action="store_true",
+                        help="compile without WebAssembly's fixed-width SIMD (-msimd128), for an "
+                             "engine without it, such as Safari before 16.4")
     target.add_argument("--link", metavar="NAME",
                         help="also link kernel.o and the --link-input files into the module "
                              "NAME in the output directory, without an entry point")
@@ -148,14 +151,19 @@ def main():
     else:
         if args.cbe is None:
             parser.error("--cbe is required without --target")
-        if (args.sysroot or args.link or args.link_input or args.export or args.link_flag
-                or args.wasm_ld != "wasm-ld"):
-            parser.error("--sysroot and the link options need --target")
+        if (args.sysroot or args.no_simd or args.link or args.link_input or args.export
+                or args.link_flag or args.wasm_ld != "wasm-ld"):
+            parser.error("--sysroot, --no-simd and the link options need --target")
     source = args.input.resolve(strict=True)
     enzyme = args.enzyme.resolve(strict=True)
     # The target's C++ library: wasi-sdk 34 keeps one libc++ per exception
     # model below include/<triple>, where clang 21 does not find either.
     # Kernels throw nothing, so they take the build without exceptions.
+    # -msimd128 gives every function the simd128 target feature, so that the
+    # default<O2> after the Enzyme pass vectorises the code, the derivative
+    # included. The first two calls still pass -fno-vectorize and
+    # -fno-slp-vectorize, so the Enzyme pass receives scalar IR. --no-simd
+    # says -mno-simd128 rather than relying on Clang's default CPU.
     target_flags, cxx_target_flags = [], []
     if args.target:
         sysroot = args.sysroot.resolve(strict=True)
@@ -163,7 +171,8 @@ def main():
         if not libcxx.is_dir():
             raise SystemExit(f"--sysroot {sysroot} has no {libcxx.relative_to(sysroot)}: "
                              "expected a wasi-sdk 34 sysroot for " + args.target)
-        target_flags = ["--target=" + args.target, "--sysroot=" + str(sysroot)]
+        target_flags = ["--target=" + args.target, "--sysroot=" + str(sysroot),
+                        "-mno-simd128" if args.no_simd else "-msimd128"]
         cxx_target_flags = [*target_flags, "-nostdinc++", "-isystem", str(libcxx), "-fno-exceptions"]
     link_inputs = [path.resolve(strict=True) for path in args.link_input]
     output = args.output.resolve()
@@ -285,7 +294,8 @@ def main():
         "enzyme_options": args.enzyme_option,
     }
     if args.target:
-        manifest |= {"target": args.target, "sysroot": str(sysroot)}
+        manifest |= {"target": args.target, "sysroot": str(sysroot),
+                     "simd128": not args.no_simd}
         if args.link:
             manifest["link"] = link
     manifest |= {
