@@ -204,17 +204,24 @@ end
         # density's selection on it once).
         # The two helper calls take `log_scale`, an owner value without a
         # declaration in `logpdf`'s own graph, so each keeps the private
-        # identity boundary of a guarded call (a generated `checked_call`
-        # value); the plan proves the argument and runs no call check. The
-        # typed locals `representable`, `reciprocal` and `linked` keep their
-        # conversions from the calls' results, as `z` does above.
+        # identity boundary of a guarded call; the plan proves the argument
+        # and runs no call check. A guarded call's result and its boundary
+        # are named under the caller's typed local (RK 0.1.580):
+        # `logpdf__representable.value` and `logpdf__representable.checked_call`,
+        # so no generated name remains. The typed locals `representable`,
+        # `reciprocal` and `linked` keep their conversions from the calls'
+        # results, as `z` does above.
         generated(recipe) = ReactiveKernels._generated_value_name(only(recipe.outputs).name)
-        @test [only(recipe.outputs).name for recipe in logscale_plan.recipes
-               if !generated(recipe)][1:end-1] ==
-              [:value, :logpdf__representable, :value, :logpdf__reciprocal,
+        boundary(recipe) = endswith(String(only(recipe.outputs).name), ".checked_call")
+        @test [only(recipe.outputs).name for recipe in logscale_plan.recipes][1:end-1] ==
+              [Symbol("logpdf__representable.value"),
+               Symbol("logpdf__representable.checked_call"), :logpdf__representable,
+               Symbol("logpdf__reciprocal.value"),
+               Symbol("logpdf__reciprocal.checked_call"), :logpdf__reciprocal,
                :logpdf__product, Symbol("standard.logpdf"), :logpdf__linked]
-        @test count(generated, logscale_plan.recipes) == 2
-        @test all(recipe -> recipe.op === identity, filter(generated, logscale_plan.recipes))
+        @test !any(generated, logscale_plan.recipes)
+        @test count(boundary, logscale_plan.recipes) == 2
+        @test all(recipe -> recipe.op === identity, filter(boundary, logscale_plan.recipes))
         @test !any(check -> ReactiveKernels._call_check_types(check) !== nothing,
                    logscale_plan.checks)
         @test logscale_plan.recipes[1].op === DistributionKernelSources._representable_log_scale
