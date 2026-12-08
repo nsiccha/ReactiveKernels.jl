@@ -10036,6 +10036,10 @@ _jax_call_positional(ctx::_JaxContext, op::_TypeOperation, inputs::Vector{_PyVal
 _jax_recipe(ctx::_JaxContext, p::Plan, recipe::Recipe, op::_TypeOperation, inputs) =
     _jax_split_outputs(ctx, recipe, _jax_call_positional(ctx, op, inputs))
 
+# A port `record_input` reads from a record: the field read `record.Name`.
+_jax_recipe(ctx::_JaxContext, p::Plan, recipe::Recipe, ::_RecordField{Name}, inputs) where {Name} =
+    [_jax_property(ctx, only(inputs), Name)]
+
 # A bare function identity (`+`, `sum`, `log`): its call on the inputs.
 function _jax_recipe(ctx::_JaxContext, p::Plan, recipe::Recipe, op::Function, inputs)
     # A call whose operands' definitions compose with it (`log(v)` of
