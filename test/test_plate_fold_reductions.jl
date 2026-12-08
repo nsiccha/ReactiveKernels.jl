@@ -217,7 +217,9 @@ end
         @test actual.grad == [[14.0, 2.0], [4.0, -6.0]]
     end
     for spec in (plain_sum, identity_sum, seeded, plus_reduce, mapped_plus, average, weighted)
-        source = jax_source(spec)
+        # Each spec has one output, `folded`; naming it makes `kernel` return
+        # that value, not the one-element tuple of the declared outputs.
+        source = jax_source(spec; want = :folded)
         if spec === mapped_plus || spec === plus_reduce
             @test occursin("jnp.sum(", source.text)
         end
@@ -310,7 +312,7 @@ end
             Enzyme.Const(slopes), 0.0)), g)
     end
     if rk_jax_available()
-        source = jax_source(log_scores)
+        source = jax_source(log_scores; want = only(outputs(log_scores)).name)
         for (offsets, expected) in ((fill(1e20, 3), fill(1/3, 3)),
                                     ([Inf, Inf], [1.0, 0.0]), ([NaN, 1.0], zeros(2)))
             args = (offsets, zeros(length(offsets)), 0.0)
