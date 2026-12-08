@@ -123,6 +123,16 @@ end
                   nested_value(qn, outer) rtol = 1e-12
             @test rk_jax_evaluate(pair, :pair_lp, (q, p); jit).value ≈ pair_value(q, p) rtol = 1e-12
         end
+        # The record as prepared data: `prepare_data` returns its fields as
+        # NumPy arrays, which the function converts on entry, whether the
+        # prepared data are closed over, traced arguments or not jitted.
+        prepared = jax_source(record_lp; have = (:q, :control), want = :lp, name = :record_lp,
+                              data = (; control = c))
+        for (mode, jit) in ((true, true), (:arguments, true), (true, false))
+            r = rk_jax_evaluate(prepared, :record_lp, (q, c); prepare = mode, grad = true, jit)
+            @test r.value ≈ record_value(q, c) rtol = 1e-12
+            @test r.grad ≈ record_gradient(q, c) rtol = 1e-12
+        end
     else
         @test_skip "RK_JAX_PYTHON names no Python with jax"
     end
