@@ -16,6 +16,21 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.1.381
+
+`cpp_source` and `cpp_entry` translate programs with a vector literal of their
+own, `v = [a, b]`, `v = Float64[a, b]`, or a literal passed to a kernel,
+`f([a, b], [K], [2])`, and three checks such programs reach. These are the
+number of observation rows a location is read over, the location over those
+rows, and an undotted constructor's argument that a kernel computes. A row
+count beside an observation is the broadcast of the lengths there, read when
+the entry runs, and two other lengths are the dimension error (status 1). A
+location is filled from a number or read from a vector of the row count or of
+length 1. An undotted constructor's argument that is not a number is refused
+with lowering's `ContractValidationError`, as `jax_source` refuses it.
+`cpp_source` refused each before; EpiNow2's model reaches all of them.
+Requires ReactiveKernels 0.1.583.
+
 ## 0.1.380
 
 [`entry_data`](@ref) and [`entry_kernel`](@ref) give a Julia caller the
