@@ -451,9 +451,16 @@ build_kernel(m::_PlanSource; kwargs...) = build_kernel(_bound_plan(m); kwargs...
 kernel_expr(m::_PlanSource, layout::LayoutTable; kwargs...) =
     kernel_expr(_bound_plan(m), layout; kwargs...)
 assign_layout(m::_PlanSource) = assign_layout(_bound_plan(m))
+# Every function whose second argument is the bound plan, including those an
+# extension implements (`prepare_smc`, `adaptive_centering_problem`,
+# `prepare_filter`). `test_bound_model_entry_points.jl` fails on a new one
+# missing here.
 for prepare in (:prepare_query, :prepare_sampler, :prepare_cell_query,
                 :prepare_cell_sampler, :prepare_compact_cell_sampler, :prepare_cell_factors, :prepare_predictive,
-                :predictive_targets)
+                :predictive_targets, :density_factors, :prepare_discrete_latents,
+                :prepare_marginalized_latents, :prepare_partition, :prepare_partition_sampler,
+                :prepare_slices, :prepare_gibbs, :prepare_coordinate_conditional,
+                :prepare_smc, :prepare_smc_window, :adaptive_centering_problem, :prepare_filter)
     @eval $prepare(built, m::_PlanSource, args...; kwargs...) =
         $prepare(built, _bound_plan(m), args...; kwargs...)
 end

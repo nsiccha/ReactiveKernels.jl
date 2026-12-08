@@ -16,6 +16,19 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.1.381
+
+A binding (`RKPPLBoundModel`), or a captured model with no inputs, is now
+accepted by every function that takes a bound plan second, as `build_kernel`
+and [`prepare_query`](@ref) already accepted it. Each reads the plan
+`bind_data(binding)` lowers it to. The new forms are `density_factors`,
+`prepare_discrete_latents`, `prepare_partition`, `prepare_partition_sampler`,
+`prepare_slices`, `prepare_gibbs`, `prepare_coordinate_conditional`,
+`jax_source` (both forms), `adaptive_centering_problem`, `prepare_smc`,
+`prepare_smc_window` and `prepare_filter(model, binding)`. So
+`density_factors(built, binding)` on a build of that binding no longer raises
+a `MethodError`. Values are unchanged.
+
 ## 0.1.380
 
 [`entry_data`](@ref) and [`entry_kernel`](@ref) give a Julia caller the

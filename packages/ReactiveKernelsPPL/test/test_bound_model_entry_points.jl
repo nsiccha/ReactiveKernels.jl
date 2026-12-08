@@ -132,3 +132,57 @@ end
     @test Base.invokelatest(prepare_query(observed_built, observed, :likelihood), v) ≈
         sum(logpdf.(Normal(0.2, 1), _BME_V)) rtol = 1e-12
 end
+
+# `density_factors` reads a binding as its bound plan, so a caller that builds
+# from the binding catalogues it too (snag rkppl-density-fa-c78cc92f).
+@testset "a binding reads as its bound plan in the density-factor catalogue" begin
+    m = @rkppl begin
+        a ~ Normal(0, 1)
+        s ~ Exponential(1)
+        ys = hcat(u, v)
+        ys ~ LogDensity(_bme_whole, a, s)
+    end
+    b = m(; u = copy(_BME_U), v = copy(_BME_V))
+    @test b isa RKPPLBoundModel
+    plan = bind_data(b)
+    built = build_kernel(b)
+    c = density_factors(built, b)
+    @test collect(c) == collect(density_factors(built, plan))
+    @test Set((f.kind, f.site, f.entry) for f in c) ==
+        Set([(:prior, :a, 1), (:prior, :s, 1), (:log_jacobian, :s, 1)])
+    u = unconstrain(built.layout, (; a = 0.3, s = 0.8))
+    prior = Base.invokelatest(prepare_query, built, b, select_factors(c; kind = :prior); u0 = u)
+    @test Base.invokelatest(prior, u) ≈
+        logpdf(Normal(0, 1), 0.3) + logpdf(Exponential(1), 0.8) rtol = 1e-12
+    jacobian = Base.invokelatest(prepare_query, built, plan,
+        select_factors(c; kind = :log_jacobian); u0 = u)
+    @test Base.invokelatest(jacobian, u) ≈ log(0.8) rtol = 1e-12
+end
+
+# Every function whose second argument is a bound plan has the binding form:
+# the list in `surface.jl` (and `jax_source` in `jax.jl`) must name each one.
+@testset "every function of a bound plan takes a binding" begin
+    PPL = ReactiveKernelsPPL
+    second(m) = (p = Base.unwrap_unionall(m.sig).parameters; length(p) >= 3 ? p[3] : nothing)
+    takes(T) = m -> (t = second(m); t isa Type && t !== Union{} && T <: t)
+    plan_only(m) = (t = second(m); t isa Type && t !== Union{} && t <: PPL.StructuralPlan)
+    owned(m) = startswith(String(nameof(m.module)), "ReactiveKernelsPPL")
+    checked, lacking = Set{Symbol}(), String[]
+    for mod in (PPL, ReactiveKernels), name in names(mod; all = mod === PPL)
+        first(String(name)) in ('_', '#', '@') && continue
+        isdefined(mod, name) || continue
+        f = getfield(mod, name)
+        f isa Function || continue
+        any(m -> owned(m) && plan_only(m), methods(f)) || continue
+        push!(checked, name)
+        for T in (RKPPLBoundModel, RKPPLModel)
+            any(takes(T), methods(f)) || push!(lacking, "$name(_, ::$T)")
+        end
+    end
+    # A positive control: the scan reaches the package's own functions of a
+    # bound plan. An extension's (`prepare_smc`) count once it is loaded.
+    @test issubset([:density_factors, :prepare_query, :prepare_sampler, :prepare_slices,
+        :prepare_gibbs, :prepare_discrete_latents, :prepare_partition, :jax_source,
+        :cpp_source], checked)
+    @test isempty(lacking)
+end
