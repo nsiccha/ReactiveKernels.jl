@@ -28,9 +28,11 @@ includes an emitted ODE solve needs the Boost headers:
 `--isystem /path/to/boost/include`.
 A unit with an emitted Cholesky factor, triangular solve, QR or symmetric
 eigendecomposition needs Eigen's headers: `--isystem /path/to/eigen3`. Only
-`--target wasm32-wasip1` exports it so far: llvm-cbe cannot write Eigen's x86
-SIMD intrinsics, and with `--define EIGEN_DONT_VECTORIZE` it writes C that
-does not compile (RK `docs/src/cpp-linear-algebra.md`). A module that links
+`--target wasm32-wasip1` exports it so far: llvm-cbe writes calls of an
+undefined `LLVM_PREFETCH` for Eigen's cache prefetches, so `kernel.c` does not
+compile, and it stops at the x86 SIMD intrinsics of a QR or eigendecomposition
+without `--define EIGEN_DONT_VECTORIZE` (RK `docs/src/cpp-linear-algebra.md`).
+A module that links
 it also needs the C++ ABI library, which defines the `operator new` that
 Eigen's allocation-failure path calls:
 `--link-input /path/to/wasi-sysroot-34.0/lib/wasm32-wasip1/noeh/libc++abi.a`

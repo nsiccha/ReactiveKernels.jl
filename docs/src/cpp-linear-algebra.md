@@ -76,13 +76,13 @@ distributing the source.
 The [exporter's](cpp-bindings.md) WebAssembly object
 (`export.py --target wasm32-wasip1 --isystem /path/to/eigen3`) builds with
 Eigen, which has no WebAssembly SIMD code, so the module uses scalar
-arithmetic there. Its C output does not build yet: llvm-cbe cannot write
-Eigen's x86 SIMD intrinsics, and with them turned off
-(`--define EIGEN_DONT_VECTORIZE`) it writes C that does not compile, using a
-floating-point constant it never declares and an undefined `LLVM_PREFETCH`.
-Code that compiles the emitted C++ itself, such as an R package with the
-[R bindings](cpp-bindings.md), needs only Eigen's headers on its include
-path.
+arithmetic there. Its C output does not build yet: for the cache prefetches
+in Eigen's matrix kernels llvm-cbe writes calls of an `LLVM_PREFETCH` it never
+defines, so `kernel.c` does not compile, and it stops at the x86 SIMD
+intrinsics of a QR or eigendecomposition unless they are turned off with
+`--define EIGEN_DONT_VECTORIZE`. Code that compiles the emitted C++ itself,
+such as an R package with the [R bindings](cpp-bindings.md), needs only
+Eigen's headers on its include path.
 
 Eigen allocates its own working storage. When such an allocation fails, Eigen
 calls C++'s `operator new` for an impossible size, which ends the process: the
