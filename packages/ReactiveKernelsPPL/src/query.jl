@@ -888,11 +888,23 @@ sampler_value_and_gradient!(q::SamplerQuery, g::AbstractVector, u::AbstractVecto
 # uninferred AD value is already Float64, while preserving conversion of other
 # real values just as assignment to `query.value` does on the latest path.
 function _sampler_gradient!(q::Union{SamplerQuery,_SamplerCell}, g, u)::Float64
-    result = ad_value_and_gradient!(q.ad, g, u, _discrete_args(q.discrete)...)
-    # An uninferred pair also makes `first` a dynamic call, which boxes its
-    # Float64 result. Narrow the ordinary pair before reading its value; other
-    # result/value types retain the conversion above.
-    result isa Tuple{Float64,typeof(g)} && return first(result)
+    args = _discrete_args(q.discrete)
+    result = ad_value_and_gradient!(q.ad, g, u, args...)
+    # Read the value without boxing it. A pair inferred as a tuple gives its
+    # value field directly; testing the whole pair's type would put the pair on
+    # the heap when inference cannot see its value (48 bytes per call). An
+    # uninferred pair is the opposite: a field of a pair of unknown layout comes
+    # out boxed, and so would a dynamic `first`, so narrow it to the ordinary
+    # pair first. Both reads give the same value; inference only picks the one
+    # that allocates nothing. Other result and value types keep the conversion
+    # above.
+    if Base.promote_op(ad_value_and_gradient!, typeof(q.ad), typeof(g), typeof(u),
+                       map(typeof, args)...) <: Tuple
+        value = getfield(result, 1)
+        value isa Float64 && return value
+    else
+        result isa Tuple{Float64,typeof(g)} && return getfield(result, 1)
+    end
     return first(result)
 end
 
