@@ -9,12 +9,12 @@
     
     <link rel="preload stylesheet" href="/ReactiveKernels.jl/dev/assets/style.rdc96kqR.css" as="style">
     <link rel="preload stylesheet" href="/ReactiveKernels.jl/dev/assets/vp-icons.139f4833.css" as="style">
-    <script type="module" src="/ReactiveKernels.jl/dev/assets/chunks/metadata.5c1b3a3c.js"></script>
-    <script type="module" src="/ReactiveKernels.jl/dev/assets/app.PbDZCzHl.js"></script>
+    <script type="module" src="/ReactiveKernels.jl/dev/assets/chunks/metadata.634c8746.js"></script>
+    <script type="module" src="/ReactiveKernels.jl/dev/assets/app.CX9t05Ev.js"></script>
     <link rel="preload" href="/ReactiveKernels.jl/dev/assets/inter-roman-latin.BGqfVNJZ.woff2" as="font" type="font/woff2" crossorigin="">
     <link rel="modulepreload" href="/ReactiveKernels.jl/dev/assets/chunks/framework.Dcnsl_Bc.js">
-    <link rel="modulepreload" href="/ReactiveKernels.jl/dev/assets/chunks/theme.DsGAbKHR.js">
-    <link rel="modulepreload" href="/ReactiveKernels.jl/dev/assets/jax-helpers.md.DbuwJ4cb.lean.js">
+    <link rel="modulepreload" href="/ReactiveKernels.jl/dev/assets/chunks/theme.u1dnu6on.js">
+    <link rel="modulepreload" href="/ReactiveKernels.jl/dev/assets/jax-helpers.md.B_glkn2t.lean.js">
     <script src="/ReactiveKernels.jl/versions.js"></script>
     <script src="/ReactiveKernels.jl/dev/siteinfo.js"></script>
     <meta name="robots" content="noindex, nofollow">
@@ -127,18 +127,18 @@
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">            plate_value = mean_2 + spread_2 * z_2</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">            return plate_value</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        value = (jnp.zeros(z.shape[:1], dtype=jnp.float64) if 0 in z.shape[:1] else jax.vmap(value_cell, in_axes=(None, None, 0))(mean, spread, z))</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">    if any(name in outputs for name in (&quot;ppl_prior_mean&quot;, &quot;checked_call&quot;)):</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">    if any(name in outputs for name in (&quot;ppl_prior_mean&quot;, &quot;ppl_prior_mean_checked_call&quot;)):</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        ppl_prior_mean_logpdf_z = (mean - ppl_prior_mean_location) / jnp.where(jnp.logical_and(ppl_prior_mean_scale == 0, mean == ppl_prior_mean_location), 1.0, ppl_prior_mean_scale)</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        ppl_prior_mean_standard_logpdf = -0.5 * np.log(2 * np.pi) - 0.5 * (ppl_prior_mean_logpdf_z * ppl_prior_mean_logpdf_z)</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        logpdf = ppl_prior_mean_standard_logpdf - jnp.where(jnp.logical_and(ppl_prior_mean_scale == 0, mean != ppl_prior_mean_location), 0.0, ppl_prior_mean_log_scale)</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        checked_call_2 = logpdf</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        ppl_prior_mean_logpdf = ppl_prior_mean_standard_logpdf - jnp.where(jnp.logical_and(ppl_prior_mean_scale == 0, mean != ppl_prior_mean_location), 0.0, ppl_prior_mean_log_scale)</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        ppl_prior_mean_checked_call = ppl_prior_mean_logpdf</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">    if any(name in outputs for name in (&quot;ppl_prior_mean&quot;,)):</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        ppl_prior_mean = checked_call_2</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">    if any(name in outputs for name in (&quot;ppl_prior_spread&quot;, &quot;checked_call_2&quot;)):</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        logpdf_2 = jax.lax.cond(spread &lt; 0, lambda: -jnp.inf, lambda: -ppl_prior_spread_log_scale - spread / ppl_prior_spread_scale)</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        checked_call_3 = logpdf_2</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        ppl_prior_mean = ppl_prior_mean_checked_call</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">    if any(name in outputs for name in (&quot;ppl_prior_spread&quot;, &quot;ppl_prior_spread_checked_call&quot;)):</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        ppl_prior_spread_logpdf = jax.lax.cond(spread &lt; 0, lambda: -jnp.inf, lambda: -ppl_prior_spread_log_scale - spread / ppl_prior_spread_scale)</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        ppl_prior_spread_checked_call = ppl_prior_spread_logpdf</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">    if any(name in outputs for name in (&quot;ppl_prior_spread&quot;,)):</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        ppl_prior_spread = checked_call_3</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        ppl_prior_spread = ppl_prior_spread_checked_call</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">    if any(name in outputs for name in (&quot;ppl_prior_z&quot;, &quot;ppl_pw_prior_z&quot;)):</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        def ppl_pw_prior_z_cell(z_2):</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">            if not (jnp.asarray(0.0).ndim == 0 and (jnp.asarray(0.0).dtype == jnp.float64)):</span></span>
@@ -150,9 +150,9 @@
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">            log_scale = np.log(1.0)</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">            standardized = (z_2 - 0.0) / jnp.where((z_2 == 0.0 if 1.0 == 0 else False), 1.0, 1.0)</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">            standard_logpdf = -0.5 * np.log(2 * np.pi) - 0.5 * (standardized * standardized)</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">            logpdf_3 = standard_logpdf - jnp.where((z_2 != 0.0 if 1.0 == 0 else False), 0.0, log_scale)</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">            checked_call_4 = logpdf_3</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">            endpoint_value = checked_call_4</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">            logpdf = standard_logpdf - jnp.where((z_2 != 0.0 if 1.0 == 0 else False), 0.0, log_scale)</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">            endpoint_value_checked_call = logpdf</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">            endpoint_value = endpoint_value_checked_call</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">            return endpoint_value</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        ppl_pw_prior_z = (jnp.zeros(z.shape[:1], dtype=jnp.float64) if 0 in z.shape[:1] else jax.vmap(ppl_pw_prior_z_cell, in_axes=(0,))(z))</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">    if any(name in outputs for name in (&quot;ppl_prior_z&quot;,)):</span></span>
@@ -165,10 +165,10 @@
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        results[&quot;ppl_prior_z&quot;] = ppl_prior_z</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">    if &quot;ppl_pw_prior_z&quot; in outputs:</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        results[&quot;ppl_pw_prior_z&quot;] = ppl_pw_prior_z</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">    if &quot;checked_call&quot; in outputs:</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        results[&quot;checked_call&quot;] = checked_call_2</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">    if &quot;checked_call_2&quot; in outputs:</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        results[&quot;checked_call_2&quot;] = checked_call_3</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">    if &quot;ppl_prior_mean_checked_call&quot; in outputs:</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        results[&quot;ppl_prior_mean_checked_call&quot;] = ppl_prior_mean_checked_call</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">    if &quot;ppl_prior_spread_checked_call&quot; in outputs:</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        results[&quot;ppl_prior_spread_checked_call&quot;] = ppl_prior_spread_checked_call</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">    if &quot;value&quot; in outputs:</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        results[&quot;value&quot;] = value</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">    return results</span></span>
@@ -412,16 +412,16 @@
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        u_argument = unconstrained[1]</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        if not (jnp.asarray(u_argument).ndim == 0 and (jnp.asarray(u_argument).dtype == jnp.float64)):</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">            raise ValueError(&quot;authored argument requires Float64&quot;)</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        constrain_2 = jnp.exp(u_argument)</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        checked_call = constrain_2</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        a_spread = checked_call</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        a_spread_constrain = jnp.exp(u_argument)</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        a_spread_checked_call = a_spread_constrain</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        a_spread = a_spread_checked_call</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        b_mean = unconstrained[2]</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        u_argument_2 = unconstrained[3]</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        if not (jnp.asarray(u_argument_2).ndim == 0 and (jnp.asarray(u_argument_2).dtype == jnp.float64)):</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">            raise ValueError(&quot;authored argument requires Float64&quot;)</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        constrain_3 = jnp.exp(u_argument_2)</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        checked_call_2 = constrain_3</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        b_spread = checked_call_2</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        b_spread_constrain = jnp.exp(u_argument_2)</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        b_spread_checked_call = b_spread_constrain</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        b_spread = b_spread_checked_call</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        a_z = unconstrained[4:ppl_last_a_z]</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">    if _entry in (&quot;log_density&quot;, &quot;log_prior&quot;, &quot;log_likelihood&quot;):</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        a = effect(</span></span>
@@ -439,8 +439,8 @@
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">                    (&quot;ppl_prior_spread&quot;, (&quot;log_density&quot;, &quot;log_prior&quot;)),</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">                    (&quot;ppl_prior_z&quot;, (&quot;log_density&quot;, &quot;log_prior&quot;)),</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">                    (&quot;ppl_pw_prior_z&quot;, (&quot;log_density&quot;, &quot;log_prior&quot;)),</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">                    (&quot;checked_call&quot;, (&quot;log_density&quot;, &quot;log_prior&quot;)),</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">                    (&quot;checked_call_2&quot;, (&quot;log_density&quot;, &quot;log_prior&quot;)),</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">                    (&quot;ppl_prior_mean_checked_call&quot;, (&quot;log_density&quot;, &quot;log_prior&quot;)),</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">                    (&quot;ppl_prior_spread_checked_call&quot;, (&quot;log_density&quot;, &quot;log_prior&quot;)),</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">                    (&quot;value&quot;, (&quot;log_density&quot;, &quot;log_likelihood&quot;)),</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">                )</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">                if _entry in needed</span></span>
@@ -464,8 +464,8 @@
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">                    (&quot;ppl_prior_spread&quot;, (&quot;log_density&quot;, &quot;log_prior&quot;)),</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">                    (&quot;ppl_prior_z&quot;, (&quot;log_density&quot;, &quot;log_prior&quot;)),</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">                    (&quot;ppl_pw_prior_z&quot;, (&quot;log_density&quot;, &quot;log_prior&quot;)),</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">                    (&quot;checked_call&quot;, (&quot;log_density&quot;, &quot;log_prior&quot;)),</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">                    (&quot;checked_call_2&quot;, (&quot;log_density&quot;, &quot;log_prior&quot;)),</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">                    (&quot;ppl_prior_mean_checked_call&quot;, (&quot;log_density&quot;, &quot;log_prior&quot;)),</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">                    (&quot;ppl_prior_spread_checked_call&quot;, (&quot;log_density&quot;, &quot;log_prior&quot;)),</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">                    (&quot;value&quot;, (&quot;log_density&quot;, &quot;log_likelihood&quot;)),</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">                )</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">                if _entry in needed</span></span>
@@ -512,13 +512,13 @@
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        u_argument_3 = unconstrained[1]</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        if not (jnp.asarray(u_argument_3).ndim == 0 and (jnp.asarray(u_argument_3).dtype == jnp.float64)):</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">            raise ValueError(&quot;authored argument requires Float64&quot;)</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        checked_call_3 = u_argument_3</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        a_spread_logjac = checked_call_3</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        a_spread_logjac_checked_call = u_argument_3</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        a_spread_logjac = a_spread_logjac_checked_call</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        u_argument_4 = unconstrained[3]</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        if not (jnp.asarray(u_argument_4).ndim == 0 and (jnp.asarray(u_argument_4).dtype == jnp.float64)):</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">            raise ValueError(&quot;authored argument requires Float64&quot;)</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        checked_call_4 = u_argument_4</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        b_spread_logjac = checked_call_4</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        b_spread_logjac_checked_call = u_argument_4</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        b_spread_logjac = b_spread_logjac_checked_call</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        log_jacobian_2 = a_spread_logjac + b_spread_logjac</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">    if _entry in (&quot;log_density&quot;,):</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        posterior = prior + ppl_lik_y_resp + log_jacobian_2</span></span>
