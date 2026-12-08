@@ -17,9 +17,15 @@ end
 _CppValue(code, T, owned = false) = _CppValue(code, T, owned, nothing)
 _cpp_field_owned(owned::Bool, i) = owned
 _cpp_field_owned(owned::Tuple, i) = owned[i]
-_cpp_common_owned(T, values) = T <: Union{Tuple,NamedTuple} ?
-    ntuple(i -> _cpp_common_owned(fieldtype(T, i), [_cpp_field_owned(v, i) for v in values]), fieldcount(T)) :
+_cpp_common_owned(T, values) = _cpp_is_record(T) ?
+    ntuple(i -> _cpp_common_owned(_cpp_record_type(T, i), [_cpp_field_owned(v, i) for v in values]),
+           length(_cpp_record_types(T))) :
     all(values)
+# A value held as a `std::tuple`: a tuple or named tuple, its own fields, or a
+# factorization, its factors (`_cpp_factor_types`, cpp_linalg.jl).
+_cpp_is_record(T) = T <: Union{Tuple,NamedTuple} || _cpp_factor_types(T) !== nothing
+_cpp_record_types(T) = T <: Union{Tuple,NamedTuple} ? fieldtypes(T) : _cpp_factor_types(T)
+_cpp_record_type(T, i) = _cpp_record_types(T)[i]
 _cpp_tuple(values) = _CppValue("std::make_tuple(" * join((v.code for v in values), ", ") * ")",
     Tuple{(v.T for v in values)...}, Tuple(v.owned for v in values))
 
@@ -183,10 +189,11 @@ function _cpp_type(T)
     T === Bool && return "bool"
     T === Nothing && return "void"
     T <: AbstractUnitRange && return "rk_cpp::range"
-    T <: AbstractMatrix && return "rk_cpp::matrix<" * _cpp_type(eltype(T)) * ">"
+    (T <: AbstractMatrix || _cpp_is_qr_q(T)) && return "rk_cpp::matrix<" * _cpp_type(eltype(T)) * ">"
     T <: AbstractVector && return "std::vector<" * _cpp_type(eltype(T)) * ">"
     T <: Tuple && return "std::tuple<" * join(_cpp_type.(fieldtypes(T)), ", ") * ">"
     T <: NamedTuple && return "std::tuple<" * join(_cpp_type.(fieldtypes(T)), ", ") * ">"
+    _cpp_is_record(T) && return "std::tuple<" * join(_cpp_type.(_cpp_record_types(T)), ", ") * ">"
     throw(CppEmissionError("no C++ representation of `$T` yet"))
 end
 function _cpp_literal(ctx, x)
@@ -648,8 +655,9 @@ function _cpp_rebinds(body, name)
 end
 # Whether ownerships `a` and `b` of a `T` differ for an array it holds; a scalar's
 # ownership means nothing.
-_cpp_owned_differs(T, a, b) = T <: Union{Tuple,NamedTuple} ?
-    any(i -> _cpp_owned_differs(fieldtype(T, i), _cpp_field_owned(a, i), _cpp_field_owned(b, i)), 1:fieldcount(T)) :
+_cpp_owned_differs(T, a, b) = _cpp_is_record(T) ?
+    any(i -> _cpp_owned_differs(_cpp_record_type(T, i), _cpp_field_owned(a, i), _cpp_field_owned(b, i)),
+        eachindex(_cpp_record_types(T))) :
     _cpp_has_array(T) && !(T <: AbstractUnitRange) && a != b
 _cpp_borrowed(T) = _cpp_common_owned(T, [false])
 _cpp_storage_owned(ctx, v::_CppValue) = get(ctx.ownership.storage, v.code, v.owned)
@@ -667,12 +675,12 @@ end
 # exception runtime, a view, cannot keep an owned array alive.
 function _cpp_stored(ctx, name, storage, value)
     _cpp_owned_differs(value.T, storage, value.owned) || return value.code
-    if value.T <: Union{Tuple,NamedTuple}
+    if _cpp_is_record(value.T)
         held = _cpp_name!(ctx, :stored)
         _cpp_line!(ctx, "auto " * held * " = " * value.code * ";")
         fields = (_cpp_stored(ctx, name, _cpp_field_owned(storage, i),
-                              _CppValue("std::get<$(i-1)>($held)", fieldtype(value.T, i), _cpp_field_owned(value.owned, i)))
-                  for i in 1:fieldcount(value.T))
+                              _CppValue("std::get<$(i-1)>($held)", _cpp_record_type(value.T, i), _cpp_field_owned(value.owned, i)))
+                  for i in eachindex(_cpp_record_types(value.T)))
         return "std::make_tuple(" * join(fields, ", ") * ")"
     end
     if storage !== true
@@ -680,7 +688,7 @@ function _cpp_stored(ctx, name, storage, value)
         _cpp_error(ctx, "local `$name` holds a borrowed array and is assigned an owned one; ",
                    "the exception runtime has no C++ local for both yet")
     end
-    value.T <: AbstractMatrix && push!(ctx.features, :matrix)
+    (value.T <: AbstractMatrix || _cpp_is_qr_q(value.T)) && push!(ctx.features, :matrix)
     "rk_cpp::copy(" * value.code * ")"
 end
 # Paths not merged one by one (a lambda's body, a let, a loop's iterations) may
@@ -763,6 +771,7 @@ function _cpp_assign!(ctx, lhs, value)
     if lhs isa Expr && lhs.head === :ref
         array = _cpp_value(ctx, _cpp_expr(ctx, lhs.args[1]))
         array.owned || _cpp_error(ctx, "writing a borrowed input is not permitted; allocate an owned result")
+        _cpp_wrapper_write!(ctx, array)
         if array.T <: AbstractMatrix
             array, indices = _cpp_matrix_indices(ctx, array, lhs.args[2:end])
             value.T <: eltype(array.T) || (value = _cpp_call(ctx, eltype(array.T), Any[value]))
@@ -780,8 +789,10 @@ function _cpp_assign!(ctx, lhs, value)
     elseif lhs isa Expr && lhs.head === :tuple
         name = _cpp_name!(ctx, :unpack)
         _cpp_line!(ctx, "auto " * name * " = " * value.code * ";")
+        _cpp_is_record(value.T) && length(lhs.args) <= length(_cpp_record_types(value.T)) ||
+            _cpp_error(ctx, "destructuring ", length(lhs.args), " values from a ", value.T, " is not translated")
         for (i, target) in enumerate(lhs.args)
-            _cpp_assign!(ctx, target, _CppValue("std::get<$(i-1)>($name)", fieldtype(value.T, i), _cpp_field_owned(value.owned, i)))
+            _cpp_assign!(ctx, target, _CppValue("std::get<$(i-1)>($name)", _cpp_record_type(value.T, i), _cpp_field_owned(value.owned, i)))
         end
         return value
     end
@@ -1521,6 +1532,11 @@ function _cpp_expr(ctx, ex)
         field = ex.args[2] isa QuoteNode ? ex.args[2].value : ex.args[2]
         object isa Module && return _cpp_lookup(_cpp_subcontext(ctx; mod = object, locals = Dict{Symbol,Any}()), field)
         return _cpp_field(ctx, _cpp_value(ctx, object), field)
+    elseif ex.head === Symbol("'") && length(ex.args) == 1
+        # Postfix `x'` is `adjoint(x)`.
+        value = _cpp_expr(ctx, ex.args[1])
+        _cpp_is_bottom(value) && return _cpp_bottom!(ctx, value)
+        return _cpp_call(ctx, adjoint, Any[value])
     elseif ex.head === :comprehension
         return _cpp_comprehension(ctx, only(ex.args), nothing)
     elseif ex.head === :typed_comprehension
@@ -1604,14 +1620,15 @@ function _cpp_alias_equal(ctx, a::_CppValue, b::_CppValue)
 end
 
 # The field `field` of a record, the named tuple a kernel body reads as
-# `record.field` and `record_input` reads for a port: the element at its
-# position.
+# `record.field` and `record_input` reads for a port, or a factorization's
+# factor (`_cpp_factor_field`, cpp_linalg.jl): the element at its position.
 function _cpp_field(ctx, value::_CppValue, field::Symbol)
     _cpp_is_bottom(value) && return _cpp_bottom!(ctx, value)
-    value.T <: NamedTuple || _cpp_error(ctx, "field access on ", value.T)
-    i = findfirst(==(field), fieldnames(value.T))
+    i = value.T <: NamedTuple ? findfirst(==(field), fieldnames(value.T)) :
+        _cpp_factor_types(value.T) !== nothing ? _cpp_factor_field(ctx, value.T, field) :
+        _cpp_error(ctx, "field access on ", value.T)
     i === nothing && _cpp_error(ctx, "no field `$field` in ", value.T)
-    _CppValue("std::get<$(i-1)>(" * value.code * ")", fieldtype(value.T, i),
+    _CppValue("std::get<$(i-1)>(" * value.code * ")", _cpp_record_type(value.T, i),
               _cpp_field_owned(value.owned, i))
 end
 _cpp_call(ctx, ::_RecordField{Name}, args) where {Name} =
@@ -2231,7 +2248,7 @@ function _cpp_plan_body!(ctx, plan::Plan, values)
         for (i, output) in enumerate(recipe.outputs)
             values[canon_id(plan.graph, output.id)] = length(recipe.outputs) == 1 ?
                 _CppValue(name, value.T, value.owned) :
-                _CppValue("std::get<$(i-1)>($name)", fieldtype(value.T, i), _cpp_field_owned(value.owned, i))
+                _CppValue("std::get<$(i-1)>($name)", _cpp_record_type(value.T, i), _cpp_field_owned(value.owned, i))
         end
         pop!(ctx.stack)
         check_ready!()
@@ -2577,6 +2594,7 @@ include("cpp_math.jl")
 include("cpp_ode.jl")
 include("cpp_rules.jl")
 include("cpp_calls.jl")
+include("cpp_linalg.jl")
 include("cpp_random.jl")
 include("cpp_gradient.jl")
 include("cpp_entry.jl")

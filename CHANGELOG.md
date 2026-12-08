@@ -16,6 +16,28 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.583
+
+`cpp_source` translates dense linear algebra, the calls `jax_source` already
+translates. Products of real matrices and vectors (`M * N`,
+`transpose(M) * v`, `M' * N`, `M * transpose(N)`, and products with a
+`LowerTriangular` or `UpperTriangular` operand) and `Matrix(transpose(M))`
+emit loops, and postfix `x'` is `adjoint(x)`; a matrix product used to raise
+`CppEmissionError`. The portable runtime also translates `rk_cholesky_lower`
+and PPL's covariance factor, `LowerTriangular` and `UpperTriangular` with
+their solves `L \ b` and `L \ B` (transposed factors too), `Symmetric`,
+`qr` read as `F.R` and `Matrix(F.Q)`, and `eigen` and `eigvals` of a
+`Symmetric` matrix. These calls use Eigen, a header-only C++ library under
+the Mozilla Public License 2.0: compiling such a source needs Eigen's headers,
+and a WebAssembly module also links wasi's `noeh/libc++abi.a`. Values agree
+with native Julia to rounding and failures return the status of Julia's
+exception; eigenvector signs are Eigen's. An allocation failure inside Eigen
+ends the process instead of returning status 5. Static Enzyme differentiates
+the products and solves but not yet Eigen's Cholesky factorization (Enzyme
+snag `static-enzyme-ei-246a6a7a`, reproduced by `benchmark/cpp_eigen_enzyme/`),
+and the C exporter cannot yet export a source that includes Eigen. Guide:
+`docs/src/cpp-linear-algebra.md`.
+
 ## 0.1.582
 
 A portable `cpp_source` or `cpp_entry` translates a program in which two

@@ -18,6 +18,7 @@ const SITE_PAGES = [
         "C++ source" => "cpp.md",
         "C++ translations" => "cpp-translations.md",
         "C++ arrays" => "cpp-arrays.md",
+        "C++ linear algebra" => "cpp-linear-algebra.md",
         "C++ gradient entries" => "cpp-gradient.md",
         "R and WebAssembly bindings" => "cpp-bindings.md",
         "C++ workspaces" => "cpp-workspace.md",
