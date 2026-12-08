@@ -308,7 +308,11 @@ end
             y .~ Normal.(mu, sigma)
         end, (:y, :x), (a = 0.4, lam = 0.9, tau = 0.3, z = -1.2,
             sigma = 1.3), hs_want)
-        @test only(plan.derived).expr == :((z * lam * tau) .* x)
+        # Arithmetic over model values calls Base's operators by reference
+        # since 7baf3a59d (RKPPL 0.1.289), so `*` is `Base.:*`, which prints as
+        # the authored `*`.
+        @test only(plan.derived).expr ==
+              Expr(:call, :.*, Expr(:call, GlobalRef(Base, :*), :z, :lam, :tau), :x)
         @test only(only(plan.predictors[1].terms).columns) ===
               only(plan.derived).name
     end
@@ -329,8 +333,16 @@ end
             q.sigma) + logpdf(Normal(0, 5), q.a) +
             logpdf(Normal(0, 1 / sqrt(sum(abs2, x .- sum(x) / length(x)) /
                 (length(x) - 1))), q.b) + logpdf(Exponential(1), q.sigma))
-        @test only(p for p in plan.parameters if p.name === :b).args.arg2 === :b_scale
-        @test only(plan.assignments).expr == :(1 / sqrt(var(x)))
+        # The hoisted scale keeps its name (`/` calls `Base.:/`, 7baf3a59d).
+        # `var(x)` is not provably a number, so the value `Normal` receives
+        # is the scale through the one-distribution check of RKPPL 0.1.289
+        # (e0a3bd496: an undotted constructor's arguments are numbers).
+        defs = Dict(a.name => a.expr for a in plan.assignments)
+        @test length(defs) == 2
+        @test defs[:b_scale] == Expr(:call, GlobalRef(Base, :/), 1, :(sqrt(var(x))))
+        checked = defs[only(p for p in plan.parameters if p.name === :b).args.arg2]
+        @test Meta.isexpr(checked, :call, 3) && checked.args[2] === :b_scale &&
+              checked.args[1] === GlobalRef(ReactiveKernelsPPL, :_one_distribution_argument)
         # Literal arithmetic folds to a literal.
         lit = lower_rkppl(quote
             a ~ Normal(0, 1 / 2); sigma ~ Exponential(1)
