@@ -104,7 +104,8 @@ import{at as e,it as t,n,yt as r}from"./chunks/framework.Dcnsl_Bc.js";var i=JSON
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">            return plate_value</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        value = (jnp.zeros(z.shape[:1], dtype=jnp.float64) if 0 in z.shape[:1] else jax.vmap(value_cell, in_axes=(None, None, 0))(mean, spread, z))</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">    if any(name in outputs for name in (&quot;ppl_prior_mean&quot;, &quot;ppl_prior_mean_checked_call&quot;)):</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        ppl_prior_mean_logpdf_z = (mean - ppl_prior_mean_location) / jnp.where(jnp.logical_and(ppl_prior_mean_scale == 0, mean == ppl_prior_mean_location), 1.0, ppl_prior_mean_scale)</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        ppl_prior_mean_standardized = (mean - ppl_prior_mean_location) / jnp.where(jnp.logical_and(ppl_prior_mean_scale == 0, mean == ppl_prior_mean_location), 1.0, ppl_prior_mean_scale)</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        ppl_prior_mean_logpdf_z = ppl_prior_mean_standardized</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        ppl_prior_mean_standard_logpdf = -0.5 * np.log(2 * np.pi) - 0.5 * (ppl_prior_mean_logpdf_z * ppl_prior_mean_logpdf_z)</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        ppl_prior_mean_logpdf = ppl_prior_mean_standard_logpdf - jnp.where(jnp.logical_and(ppl_prior_mean_scale == 0, mean != ppl_prior_mean_location), 0.0, ppl_prior_mean_log_scale)</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        ppl_prior_mean_checked_call = ppl_prior_mean_logpdf</span></span>
@@ -124,10 +125,11 @@ import{at as e,it as t,n,yt as r}from"./chunks/framework.Dcnsl_Bc.js";var i=JSON
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">            if not (jnp.asarray(z_2).ndim == 0 and (jnp.asarray(z_2).dtype == jnp.float64)):</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">                raise ValueError(&quot;authored argument requires Float64&quot;)</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">            log_scale = np.log(1.0)</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">            standardized = (z_2 - 0.0) / jnp.where((z_2 == 0.0 if 1.0 == 0 else False), 1.0, 1.0)</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">            standard_logpdf = -0.5 * np.log(2 * np.pi) - 0.5 * (standardized * standardized)</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">            logpdf = standard_logpdf - jnp.where((z_2 != 0.0 if 1.0 == 0 else False), 0.0, log_scale)</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">            endpoint_value_checked_call = logpdf</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">            standardized_z = (z_2 - 0.0) / jnp.where((z_2 == 0.0 if 1.0 == 0 else False), 1.0, 1.0)</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">            logpdf_z = standardized_z</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">            standard_logpdf = -0.5 * np.log(2 * np.pi) - 0.5 * (logpdf_z * logpdf_z)</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">            logpdf_log_density = standard_logpdf - jnp.where((z_2 != 0.0 if 1.0 == 0 else False), 0.0, log_scale)</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">            endpoint_value_checked_call = logpdf_log_density</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">            endpoint_value = endpoint_value_checked_call</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">            return endpoint_value</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        ppl_pw_prior_z = (jnp.zeros(z.shape[:1], dtype=jnp.float64) if 0 in z.shape[:1] else jax.vmap(ppl_pw_prior_z_cell, in_axes=(0,))(z))</span></span>
@@ -466,10 +468,11 @@ import{at as e,it as t,n,yt as r}from"./chunks/framework.Dcnsl_Bc.js";var i=JSON
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">            if not (jnp.asarray(x).ndim == 0 and (jnp.asarray(x).dtype == jnp.float64)):</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">                raise ValueError(&quot;authored argument requires Float64&quot;)</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">            log_scale = jnp.log(scale)</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">            standardized = (x - location) / jnp.where(jnp.logical_and(scale == 0, x == location), 1.0, scale)</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">            standard_logpdf = -0.5 * np.log(2 * np.pi) - 0.5 * (standardized * standardized)</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">            logpdf = standard_logpdf - jnp.where(jnp.logical_and(scale == 0, x != location), 0.0, log_scale)</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">            ppl_density = logpdf</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">            standardized_z = (x - location) / jnp.where(jnp.logical_and(scale == 0, x == location), 1.0, scale)</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">            logpdf_z = standardized_z</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">            standard_logpdf = -0.5 * np.log(2 * np.pi) - 0.5 * (logpdf_z * logpdf_z)</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">            logpdf_log_density = standard_logpdf - jnp.where(jnp.logical_and(scale == 0, x != location), 0.0, log_scale)</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">            ppl_density = logpdf_log_density</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">            return ppl_density</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        cell_shape_2 = jnp.broadcast_shapes(lane_entries.shape[:1], lane_entries_2.shape[:1])</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        plate_part = (jnp.zeros(cell_shape_2, dtype=jnp.float64) if 0 in cell_shape_2 else jax.vmap(ppl_pw_y_resp_cell, in_axes=(0, 0, None))(_rk_broadcast_cell_axis(lane_entries, cell_shape_2), _rk_broadcast_cell_axis(lane_entries_2, cell_shape_2), noise))</span></span>
