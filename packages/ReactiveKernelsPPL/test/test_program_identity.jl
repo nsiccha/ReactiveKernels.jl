@@ -299,3 +299,97 @@ end
     @test first(sampler_value_and_gradient!(vector_sampler, g, u)) ≈
         normal_logpdf(u[1], 0.0, 1.0) + sum(vector_expected)
 end
+
+# Todo 074ga1m. A local that reads a parameter and that arguments of several
+# observations read keeps one column, computed once per row (a cell query of
+# both observations computes it once). A row where every one of those
+# observations is missing computes it at a row where one is present instead,
+# so it reads none of its own data: x[2] = -1.0 has no square root.
+@testset "a row where every observation reading a shared local is missing computes it at a present row" begin
+    backend = AutoEnzyme(; mode = Enzyme.Reverse)
+    normal_logpdf(y, mu) = -log(2pi) / 2 - (y - mu)^2 / 2
+    model = @rkppl begin
+        a ~ Normal(0, 1)
+        @plate for i in eachindex(y1)
+            m = a * sqrt(x[i])
+            y1[i] ~ Normal(m, 1)
+            y2[i] ~ Normal(2m, 1)
+        end
+    end
+    # Row 2 misses both observations, rows 3 and 4 one each.
+    x = [1.0, -1.0, 4.0, 0.25]
+    y1 = Union{Missing,Float64}[0.3, missing, 1.1, missing]
+    y2 = Union{Missing,Float64}[0.5, missing, missing, 0.2]
+    u = [0.4]
+    m(i) = u[1] * sqrt(x[i])
+    e1 = [ismissing(y1[i]) ? 0.0 : normal_logpdf(y1[i], m(i)) for i in eachindex(x)]
+    e2 = [ismissing(y2[i]) ? 0.0 : normal_logpdf(y2[i], 2m(i)) for i in eachindex(x)]
+    plan = model(; x) | (; y1, y2)
+    built = build_kernel(plan)
+    pointwise = Base.invokelatest(prepare_query(built, plan, :pointwise), u)
+    @test pointwise.y1 ≈ e1
+    @test pointwise.y2 ≈ e2
+    sampler = prepare_sampler(built, plan, u; backend)
+    g = similar(u)
+    value, _ = sampler_value_and_gradient!(sampler, g, u)
+    @test value ≈ normal_logpdf(u[1], 0.0) + sum(e1) + sum(e2)
+    @test g[1] ≈ -u[1] +
+        sum((y1[i] - m(i)) * sqrt(x[i]) for i in eachindex(x) if !ismissing(y1[i])) +
+        sum((y2[i] - 2m(i)) * 2sqrt(x[i]) for i in eachindex(x) if !ismissing(y2[i]))
+    for (name, expected) in ((:y1, e1), (:y2, e2))
+        cell = prepare_cell_sampler(built, plan, name, u; backend)
+        @test [first(cell_value_and_gradient!(cell, g, u, i)) for i in eachindex(x)] ≈ expected
+    end
+
+    # A vector per row: a value computed at another row has the local's type,
+    # so the column stays a concrete vector of vectors.
+    model_vector = @rkppl begin
+        c ~ Normal(0, 1)
+        @plate for i in eachindex(y1)
+            v = c .* sqrt.(q[i])
+            y1[i] ~ Normal(sum(v), 1)
+            y2[i] ~ Normal(2sum(v), 1)
+        end
+    end
+    q = [[0.2, 0.3], [-1.0, 0.4], [0.5, 0.1], [0.3, 0.3]]
+    s(i) = u[1] * sum(sqrt.(q[i]))
+    vector_plan = model_vector(; q) | (; y1, y2)
+    vector_built = build_kernel(vector_plan)
+    vector_pointwise = Base.invokelatest(prepare_query(vector_built, vector_plan, :pointwise), u)
+    @test vector_pointwise.y1 ≈
+        [ismissing(y1[i]) ? 0.0 : normal_logpdf(y1[i], s(i)) for i in eachindex(q)]
+    @test vector_pointwise.y2 ≈
+        [ismissing(y2[i]) ? 0.0 : normal_logpdf(y2[i], 2s(i)) for i in eachindex(q)]
+
+    # A shared local that reads another local's column reads it at the same
+    # row. Pairing row 1's x with row 2's w would take the square root of
+    # a^2 + 0.0 - 5.0.
+    model_nested = @rkppl begin
+        a ~ Normal(0, 1)
+        @plate for i in eachindex(y1)
+            w = a * a + x[i]
+            r = sqrt(w - x[i])
+            y1[i] ~ Normal(r, 1)
+            y2[i] ~ Normal(2r, 1)
+            y3[i] ~ Normal(w, 1)
+        end
+    end
+    xn = [5.0, 0.0, 1.0]
+    y1n = Union{Missing,Float64}[0.3, missing, 0.2]
+    y2n = Union{Missing,Float64}[0.5, missing, missing]
+    y3n = [0.1, 0.2, 0.3]
+    nested_plan = model_nested(; x = xn) | (; y1 = y1n, y2 = y2n, y3 = y3n)
+    nested_built = build_kernel(nested_plan)
+    r = abs(u[1])
+    n1 = [ismissing(y1n[i]) ? 0.0 : normal_logpdf(y1n[i], r) for i in eachindex(xn)]
+    n2 = [ismissing(y2n[i]) ? 0.0 : normal_logpdf(y2n[i], 2r) for i in eachindex(xn)]
+    n3 = [normal_logpdf(y3n[i], u[1]^2 + xn[i]) for i in eachindex(xn)]
+    nested_pointwise = Base.invokelatest(prepare_query(nested_built, nested_plan, :pointwise), u)
+    @test nested_pointwise.y1 ≈ n1
+    @test nested_pointwise.y2 ≈ n2
+    @test nested_pointwise.y3 ≈ n3
+    for (name, expected) in ((:y1, n1), (:y2, n2), (:y3, n3))
+        cell = prepare_cell_sampler(nested_built, nested_plan, name, u; backend)
+        @test [first(cell_value_and_gradient!(cell, g, u, i)) for i in eachindex(xn)] ≈ expected
+    end
+end

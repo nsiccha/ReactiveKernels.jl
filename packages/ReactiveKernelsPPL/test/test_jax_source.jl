@@ -1762,6 +1762,42 @@ end
     end
 end
 
+# Todo 074ga1m: a parameter-dependent local that arguments of two observations
+# read keeps one column; a row where both are missing computes it at a present
+# row, so x[2] = -1.0 takes no square root, and JAX takes none either (its NaN
+# would reach the gradient through the guards). `prepare_data` computes the
+# substituted rows from the presence masks it builds.
+@testset "jax_source(built, plan): a shared local skips a row where all its observations are missing" begin
+    model = @rkppl begin
+        a ~ Normal(0, 1)
+        @plate for i in eachindex(y1)
+            m = a * sqrt(x[i])
+            y1[i] ~ Normal(m, 1)
+            y2[i] ~ Normal(2m, 1)
+        end
+    end
+    x = [1.0, -1.0, 4.0, 0.25]
+    y1 = Union{Missing,Float64}[0.3, missing, 1.1, missing]
+    y2 = Union{Missing,Float64}[0.5, missing, missing, 0.2]
+    plan = model(; x) | (; y1, y2)
+    built = build_kernel(plan)
+    src = jax_source(built, plan)
+    @test occursin("UNTRANSLATED = {}", string(src))
+    inputs = first.(only(f for f in src.functions if f.name == "prepare_data").inputs)
+    @test sort(inputs) == ["x", "y1", "y2"]
+    if rk_jax_available()
+        query = prepare_query(built, plan, :sampler)
+        raw = Dict("x" => x, "y1" => y1, "y2" => y2)
+        for u in ([0.4], [-0.7])
+            r = rk_jax_evaluate(src, "log_density", (u, (raw[n] for n in inputs)...);
+                                grad = true, prepare = true)
+            @test r.value ≈ query(u) rtol = 1e-12
+            @test all(isfinite, r.grad)
+            @test r.grad ≈ rk_fd_gradient(query, u) rtol = 1e-6
+        end
+    end
+end
+
 # A dotted cell latent's derived field assembled with `reduce(hcat, ·)` (snag
 # jax-tuple-valued-1ead4c4c): the cell returns the latent block beside the
 # derived column, and the column's helper is sized by `size(e, 1)`, as a

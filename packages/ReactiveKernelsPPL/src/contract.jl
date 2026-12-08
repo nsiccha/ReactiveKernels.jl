@@ -3154,15 +3154,16 @@ function _guard_missing_observation_argument(name, ex, plan, columns)
     indices = _selected_plate_indices(ex)
     indices === nothing && return ex
     private(n) = Base.isgensym(n) && occursin("_rkppl_selected", String(n))
+    shared = _is_shared_observed_local(name)
     # Location extraction can retain the private argument as an OffsetTerm
     # reading a synthetic column, instead of keeping its plate in the term.
-    private(name) || any(p -> private(p.name) &&
+    shared || private(name) || any(p -> private(p.name) &&
         any(t -> name in t.columns, p.terms), plan.predictors) || return ex
     # A cell local that only observation arguments read is skipped where all
     # of their observations are: an argument's plate reads the local whole,
     # so the observations are those of the arguments it feeds.
     targets = Set{Symbol}([name])
-    if _is_observed_cell_local(name)
+    if shared || _is_observed_cell_local(name)
         targets = _observed_local_arguments(plan, name, columns)
         (targets === nothing || isempty(targets)) && return ex
     end
@@ -3192,6 +3193,7 @@ function _guard_missing_observation_argument(name, ex, plan, columns)
         present = present === nothing ? selected :
             Expr(:call, GlobalRef(Base, :broadcast), GlobalRef(Base, :|), present, selected)
     end
+    shared && return _present_rows_plate(ex, indices, present)
     # The skipped arm's value is never read: the density is guarded by the
     # same presence. A live argument is computed from the Float64 packed
     # parameters, so its skipped arm is a Float64 zero and the cell stays
@@ -3216,6 +3218,44 @@ end
 _is_observed_cell_local(name::Symbol) =
     Base.isgensym(name) && occursin("_rkppl_selected_local", String(name))
 
+# A cell local that reads more than data and that only arguments of several
+# observations read keeps one column, which a cell query of those
+# observations computes once (`_emit_cell_values!`).
+_is_shared_observed_local(name::Symbol) =
+    Base.isgensym(name) && occursin("_rkppl_shared_local", String(name))
+
+# A shared observed local's column computes its own row where one of its
+# observations is present, and a present row elsewhere. A row where all of
+# them are missing then reads none of its own data, and no reader reads its
+# value: each argument is guarded by its own observation's presence. The
+# substituted positions are data, so they are computed once. Unlike a skipped
+# arm, a value computed at another row has the local's type, whatever it is,
+# so the column stays concretely typed (CONTRIBUTING "Concrete programs"); and
+# it raises only what that present row raises anyway. The other cell columns
+# the local reads, by position, are read at the same positions, so a
+# substituted row never pairs one row's data with another row's values.
+function _present_rows_plate(ex, indices, present)
+    substituted = deepcopy(ex)
+    inputs = substituted.args[1].args
+    positions = Expr(:call, GlobalRef(@__MODULE__, :_present_positions), present)
+    at(column) = Expr(:call, GlobalRef(Base, :getindex), column, positions)
+    inputs[2] = Expr(:call, GlobalRef(Base, :collect),
+        at(Expr(:call, GlobalRef(Base, :collect), indices)))
+    for k in 3:length(inputs)
+        inputs[k] = at(inputs[k])
+    end
+    return substituted
+end
+
+# Each position where `present` holds, and the first such position where it
+# does not. With no present position, every position is its own: no
+# observation reads the column then. Straight-line, so `jax_source`
+# translates it as it is.
+function _present_positions(present)
+    own = Base.broadcast(|, present, !any(present))
+    return Base.broadcast(ifelse, own, eachindex(present), argmax(present))
+end
+
 # The observation arguments an observed cell local feeds, through other such
 # locals, or `nothing` when a definition that reads it is not guarded: that
 # definition would read the local's skipped arm.
@@ -3226,7 +3266,7 @@ function _observed_local_arguments(plan, name::Symbol, columns)
         (reader === name || !_expr_has_sym(def, name)) && continue
         _guard_missing_observation_argument(reader, def, plan, columns) === def &&
             return nothing
-        if _is_observed_cell_local(reader)
+        if _is_observed_cell_local(reader) || _is_shared_observed_local(reader)
             inner = _observed_local_arguments(plan, reader, columns)
             inner === nothing && return nothing
             union!(arguments, inner)
