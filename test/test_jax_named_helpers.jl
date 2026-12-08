@@ -175,27 +175,60 @@ end
 end
 
 # ReactiveKernels' own modules, whose functions are translated in place, are
-# the packages of its repository (its root and each package of `packages/`)
-# and their extensions, by UUID: the same whether a package is developed under
-# ReactiveKernels' root or installed in a tree of its own (snag
-# jax-source-layou-340a531c; the layouts themselves are compared in
-# ReactiveKernelsPPL's test_jax_named_helpers.jl).
-@testset "the repository's packages and extensions are ReactiveKernels' own, by UUID" begin
+# its packages and their extensions, by UUID: the packages of its repository
+# (its root and each package of `packages/`) and ReactiveKernelsPPL, which has
+# a repository of its own. The same whether a package is developed under
+# ReactiveKernels' root or installed in a tree of its own (snags
+# jax-source-layou-340a531c, rkppl-split-repo-7fedbaff; the layouts
+# themselves are compared in ReactiveKernelsPPL's test_jax_named_helpers.jl).
+@testset "ReactiveKernels' packages and their extensions are its own, by UUID" begin
     root = pkgdir(ReactiveKernels)
     uuids = ReactiveKernels._rk_repository_package_uuids()
+    own = ReactiveKernels._rk_repository_package
     packages = [joinpath(root, "packages", d, "Project.toml") for d in readdir(joinpath(root, "packages"))]
     projects = [TOML.parsefile(file) for file in [joinpath(root, "Project.toml"); filter(isfile, packages)]]
-    @test any(p -> p["name"] == "ReactiveKernelsPPL", projects)
     @test any(p -> p["name"] == "ReactiveKernelsDistributionKernels", projects)
+    elsewhere = ReactiveKernels._RK_PACKAGES_ELSEWHERE
+    @test any(id -> id.name == "ReactiveKernelsPPL", elsewhere)
+    @test uuids == union(Set(Base.UUID(p["uuid"]) for p in projects), Set(id.uuid for id in elsewhere))
     for project in projects
         uuid = Base.UUID(project["uuid"])
-        @test uuid in uuids
-        # Julia's identity of a package's extension.
+        @test own(Base.PkgId(uuid, project["name"]))
+        # Julia's identity of a package's extension: its name and
+        # `uuid5(<package's UUID>, <name>)`.
         for ext in keys(get(project, "extensions", Dict()))
-            @test Base.uuid5(uuid, ext) in uuids
+            @test own(Base.PkgId(Base.uuid5(uuid, ext), ext))
+            @test !own(Base.PkgId(Base.uuid5(uuid, ext), ext * "Other"))
         end
     end
-    @test length(uuids) == sum(p -> 1 + length(get(p, "extensions", Dict())), projects)
+    # A package kept in a repository of its own is ReactiveKernels' without
+    # `packages/` holding it, as ReactiveKernels' tree has it once
+    # ReactiveKernelsPPL is split out; so are its extensions, which only its
+    # own Project.toml lists.
+    for id in elsewhere
+        trimmed = mktempdir() do dir
+            cp(joinpath(root, "Project.toml"), joinpath(dir, "Project.toml"))
+            for d in readdir(joinpath(root, "packages"))
+                file = joinpath(root, "packages", d, "Project.toml")
+                (d == id.name || !isfile(file)) && continue
+                mkpath(joinpath(dir, "packages", d))
+                cp(file, joinpath(dir, "packages", d, "Project.toml"))
+            end
+            @test !isdir(joinpath(dir, "packages", id.name))
+            ReactiveKernels._rk_repository_package_uuids(dir)
+        end
+        @test trimmed == uuids
+        @test own(id)
+        # An extension only its own repository declares.
+        ext = "$(id.name)NewExt"
+        @test own(Base.PkgId(Base.uuid5(id.uuid, ext), ext))
+        # While `packages/` still holds it, its Project.toml there names
+        # the same package.
+        file = joinpath(root, "packages", id.name, "Project.toml")
+        isfile(file) && @test Base.UUID(TOML.parsefile(file)["uuid"]) == id.uuid
+    end
+    @test !own(Base.PkgId(Base.UUID("5f3a6a52-6b3e-4d1c-9a51-7f6e0c2b9d41"), "ReactiveKernelsLookalike"))
+    @test !own(Base.PkgId("Main"))
     @test ReactiveKernels._jax_internal_module(ReactiveKernels)
     for ext in keys(projects[1]["extensions"])
         m = Base.get_extension(ReactiveKernels, Symbol(ext))

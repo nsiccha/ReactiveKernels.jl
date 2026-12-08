@@ -335,7 +335,7 @@ end
 #   "everything", in levels "either everything rk, or everything everything").
 #   `:values` infers the type of every value of the program. `:rk` also audits
 #   the code RK prepares, its generated body and the functions it calls from
-#   the packages of RK's repository (`_rk_repository_module`); every other
+#   RK's packages (`_rk_repository_module`); every other
 #   function is a leaf, whose
 #   call must be dispatched statically and return a concrete type. `:all` also
 #   audits every function that code calls, except Julia's own (Base, Core and
@@ -441,49 +441,60 @@ function _julia_own_module(m::Module)
     path !== nothing && startswith(path, Sys.STDLIB)
 end
 
-# The UUIDs of the packages of ReactiveKernels' repository (its root and each
-# package of `packages/`) and of their extensions, which Julia identifies as
-# `uuid5(<package's UUID>, <extension's name>)`. A package is the
-# repository's by this identity wherever it is installed: a developed
-# checkout has ReactiveKernelsPPL under ReactiveKernels' root, a consumer that
-# adds it by URL (`repo-subdir`) in a package tree of its own, and one model
-# emits one module text in both.
+# ReactiveKernels' packages that live in a repository of their own, by Julia's
+# identity of each: ReactiveKernelsPPL, split out of `packages/` into
+# nsiccha/ReactiveKernelsPPL.jl (decision `1uhlp4d`, snag
+# `rkppl-split-repo-7fedbaff`). Each stays ReactiveKernels' own whether
+# `packages/` holds it or not.
+const _RK_PACKAGES_ELSEWHERE = (
+    Base.PkgId(Base.UUID("e266ea2a-6817-46cd-8bec-6238f0035f44"), "ReactiveKernelsPPL"),
+)
+
+# The UUIDs of ReactiveKernels' packages: its repository's (its root and each
+# package of `packages/`) and `_RK_PACKAGES_ELSEWHERE`. A package is
+# ReactiveKernels' by this identity wherever it is installed: a developed
+# checkout has ReactiveKernelsPPL under ReactiveKernels' root, a consumer
+# that adds it by URL in a package tree of its own, and one model emits one
+# module text in both.
 function _rk_repository_package_uuids(root::AbstractString = pkgdir(@__MODULE__))
     packages = joinpath(root, "packages")
     files = [joinpath(root, "Project.toml");
              isdir(packages) ? [joinpath(packages, d, "Project.toml") for d in readdir(packages)] :
                                String[]]
-    uuids = Set{Base.UUID}()
+    uuids = Set{Base.UUID}(id.uuid for id in _RK_PACKAGES_ELSEWHERE)
     for file in files
         isfile(file) || continue
         project = Base.parsed_toml(file)
-        haskey(project, "uuid") || continue
-        uuid = Base.UUID(project["uuid"])
-        push!(uuids, uuid)
-        for extension in keys(get(project, "extensions", Dict{String,Any}()))
-            push!(uuids, Base.uuid5(uuid, extension))
-        end
+        haskey(project, "uuid") && push!(uuids, Base.UUID(project["uuid"]))
     end
     uuids
 end
 
 # Read on first use in a process (`__init__` clears a value an image kept).
 const _RK_REPOSITORY_PACKAGE_UUIDS = Ref{Union{Nothing,Set{Base.UUID}}}(nothing)
-function _rk_repository_module(m::Module)
-    uuid = Base.PkgId(Base.moduleroot(m)).uuid
+
+# Whether `id` is one of ReactiveKernels' packages or an extension of one.
+# Julia identifies a package's extension by its name and
+# `uuid5(<package's UUID>, <extension's name>)`, so an extension is known by
+# its own identity, without its package's Project.toml: an extension
+# ReactiveKernelsPPL declares in its own repository is ReactiveKernels' as
+# one under `packages/` is.
+function _rk_repository_package(id::Base.PkgId)
+    uuid = id.uuid
     uuid === nothing && return false
     uuids = _RK_REPOSITORY_PACKAGE_UUIDS[]
     if uuids === nothing
         uuids = _rk_repository_package_uuids()
         _RK_REPOSITORY_PACKAGE_UUIDS[] = uuids
     end
-    uuid in uuids
+    uuid in uuids || any(package -> Base.uuid5(package, id.name) == uuid, uuids)
 end
+_rk_repository_module(m::Module) = _rk_repository_package(Base.PkgId(Base.moduleroot(m)))
 
 # `_rk_repository_module` is RK's one test of "RK's own": the `:rk` audit
 # recurses into exactly these packages, and `jax_source` names their helpers
-# as internal. A package outside the repository is a consumer, whatever its
-# name (ReactiveKernelMethods' `ReactiveKernels*` packages among them).
+# as internal. Any other package is a consumer, whatever its name
+# (ReactiveKernelMethods' `ReactiveKernels*` packages among them).
 
 # The callees the code audit of a level recurses into.
 _code_recursion(::Val{:rk}) = m::Method ->
