@@ -1,0 +1,80 @@
+diff --git a/lib/Target/CBackend/CBackend.cpp b/lib/Target/CBackend/CBackend.cpp
+index 5defc90..d0e9067 100644
+--- a/lib/Target/CBackend/CBackend.cpp
++++ b/lib/Target/CBackend/CBackend.cpp
+@@ -2521,6 +2521,16 @@ void CWriter::generateHeader(Module &M) {
+       if (getGlobalVariableClass(&*I))
+         continue;
+ 
++      // A thread-local variable without an initializer is no tentative
++      // definition for GCC in C23, its default dialect from GCC 15: the
++      // declaration defines it, and the definition below then redefines it.
++      // So a local one is only defined below. Nothing before that refers to
++      // it: the address of a thread-local variable is not a constant, so no
++      // static initializer can hold it. A visible one is declared extern.
++      bool ThreadLocalDefinition = I->isThreadLocal() && !I->isDeclaration();
++      if (ThreadLocalDefinition && I->hasLocalLinkage())
++        continue;
++
+       if (I->isConstant())
+         Out << "const ";
+ 
+@@ -2530,7 +2540,7 @@ void CWriter::generateHeader(Module &M) {
+         Out << "__declspec(dllexport) ";
+ 
+       if (I->hasExternalLinkage() || I->hasExternalWeakLinkage() ||
+-          I->hasCommonLinkage())
++          I->hasCommonLinkage() || ThreadLocalDefinition)
+         Out << "extern ";
+       else if (I->hasLocalLinkage())
+         Out << "static ";
+@@ -3467,9 +3477,18 @@ void CWriter::declareOneGlobalVariable(GlobalVariable *I) {
+     Out << " __POSTFIXALIGN__(" << Alignment << ")";
+   }
+ 
+-  if (I->hasLinkOnceLinkage())
++  // Every translation unit may define a linkonce variable, and the linker
++  // keeps one. A C compiler merges a common symbol only if it has no
++  // initializer and no thread-local storage: GCC and Clang ignore `common` on
++  // an initialized definition, Clang also on a thread-local one, and two
++  // exported files then define the variable twice. Those are weak instead.
++  bool LinkOnceCommon = I->hasLinkOnceLinkage() && !I->isThreadLocal() &&
++                        I->getInitializer()->isNullValue();
++  bool WeakDefinition =
++      I->hasWeakLinkage() || (I->hasLinkOnceLinkage() && !LinkOnceCommon);
++  if (LinkOnceCommon)
+     Out << " __attribute__((common))";
+-  else if (I->hasWeakLinkage()) {
++  else if (WeakDefinition) {
+     headerUseAttributeWeak();
+     Out << " __ATTRIBUTE_WEAK__";
+   } else if (I->hasCommonLinkage()) {
+@@ -3491,7 +3510,7 @@ void CWriter::declareOneGlobalVariable(GlobalVariable *I) {
+   if (!I->getInitializer()->isNullValue()) {
+     Out << " = ";
+     writeOperand(I->getInitializer(), ContextStatic);
+-  } else if (I->hasWeakLinkage()) {
++  } else if (WeakDefinition) {
+     // We have to specify an initializer, but it doesn't have to be
+     // complete.  If the value is an aggregate, print out { 0 }, and let
+     // the compiler figure out the rest of the zeros.
+@@ -4934,6 +4953,7 @@ bool CWriter::lowerIntrinsics(Function &F) {
+           case Intrinsic::trunc:
+           case Intrinsic::trap:
+           case Intrinsic::stackprotector:
++          case Intrinsic::threadlocal_address:
+           case Intrinsic::dbg_value:
+           case Intrinsic::dbg_declare:
+           case Intrinsic::dbg_assign:
+@@ -5241,6 +5261,11 @@ bool CWriter::visitBuiltinCall(CallInst &I, Intrinsic::ID ID) {
+     Out << " = ";
+     writeOperand(I.getArgOperand(0), ContextCasted);
+     return true;
++  case Intrinsic::threadlocal_address:
++    // The operand is a thread-local global variable. In C its address,
++    // taken where the call is, is the calling thread's instance.
++    writeOperand(I.getArgOperand(0), ContextCasted);
++    return true;
+   case Intrinsic::trap:
+     headerUseTrap();
+     Out << "__builtin_trap()";

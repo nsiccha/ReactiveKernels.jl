@@ -113,18 +113,36 @@ after an intrinsic LLVM erases, such as `llvm.lifetime.start`, which every C
 compiler rejects. `llvm-cbe-lowered-prototypes.patch` prints prototypes only
 for the calls an intrinsic is lowered to.
 
+Clang writes every access to a C or C++ thread-local variable as a call of
+`llvm.threadlocal.address`, on which upstream llvm-cbe aborts. Enzyme's
+allocation pool (`--enzyme-option=-enzyme-pool-allocations`) keeps its
+per-thread state in a `linkonce_odr` thread-local variable, which every
+module may define and the linker keeps once. Upstream writes each
+thread-local definition twice, a declaration without an initializer and then
+the definition. GCC 15 compiles C23 by default, and in C23 it takes that
+declaration as a definition too, so it rejects the C (`redefinition of
+'__enzyme_pool1_state'`). Upstream also marks a `linkonce_odr` variable
+`common`, which C compilers ignore on an initialized definition and Clang
+also on a thread-local one, so two exported files that define the same such
+variable, two pooled gradients for example, did not link.
+`llvm-cbe-thread-locals.patch` writes the intrinsic as the variable's
+address, defines each thread-local variable once, and defines a linkonce
+variable weak, except one that is zero-initialized and not thread-local,
+which stays common.
+
 For Clang C compilation or C23, apply the accompanying
 `llvm-cbe-compat.patch` to that CBE revision, then `llvm-cbe-freeze.patch`,
 `llvm-cbe-bit-counts.patch`, `llvm-cbe-int-widths.patch`,
 `llvm-cbe-bool-vectors.patch`, `llvm-cbe-aggregate-chains.patch`,
-`llvm-cbe-fpclass.patch` and `llvm-cbe-lowered-prototypes.patch` in any
-order, and rebuild. The reduced regression `check_cbe_compat.sh` checks
-allocation attributes, local inline linkage, integer-to-boolean truncation,
-`freeze`, the bit counts, vectors of `i1`, `insertvalue` chains,
-floating-point class tests, calls after lowered intrinsics, structs passed
-through pointers and whole-vector selects against LLVM's own code, and the
-stack frame of a chain. Details, limits and tested
-compilers are recorded in `llvm-cbe-compat.txt`.
+`llvm-cbe-fpclass.patch`, `llvm-cbe-lowered-prototypes.patch` and
+`llvm-cbe-thread-locals.patch` in any order, and rebuild. The reduced
+regression `check_cbe_compat.sh` checks allocation attributes, local inline
+linkage, integer-to-boolean truncation, `freeze`, the bit counts, vectors of
+`i1`, `insertvalue` chains, floating-point class tests, calls after lowered
+intrinsics, structs passed through pointers, whole-vector selects, and
+thread-local and linkonce variables in two linked files and five threads
+against LLVM's own code, and the stack frame of a chain. Details, limits and
+tested compilers are recorded in `llvm-cbe-compat.txt`.
 
 Generated C must be compiled and numerically tested independently. CBE erases
 pointer types and signedness in exported declarations; a small C adapter can
