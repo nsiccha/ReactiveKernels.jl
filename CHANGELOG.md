@@ -16,6 +16,36 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.573
+
+`cpp_source` translates Julia's typed vector literal `T[x, y, …]`, which it
+refused before with a `CppEmissionError` saying that "a compile-time value
+`Float64` reached a numerical operand". Each element is converted to `T` as
+Julia's `getindex(T, x, y, …)` converts it, by the same checked conversion as
+`T(x)`: an integer or `Bool` element of `Float64[…]` becomes a `Float64`, and
+an element `T` cannot hold exactly, such as `2.5` in `Int64[…]`, is an
+`InexactError`. `T[]` is an empty `Vector{T}`; the untyped `[]` and the typed
+concatenations `T[a; b]` and `T[a b]` still raise `CppEmissionError`. The
+untyped `[x, n]` now converts each element to the promoted type explicitly
+too: an `Int64` beside a `Float64` was an implicit narrowing in a C++ braced
+list, which clang refuses and GCC only warns about.
+
+A plate over a tuple runs over the tuple's elements in C++, as Julia's
+broadcast does. It passed the whole tuple to each cell before, which refused
+with "authored argument `x` requires Float64, but its C++ operand represents
+Tuple{Float64, Float64}". A tuple of numbers of one type now runs as a
+vector of its elements; one of numbers of different types still raises
+`CppEmissionError`.
+
+With both, an `@rkppl` program with scalar priors of one family, such as
+`a ~ Normal(0, 1); b ~ Normal(0, 2)`, emits C++. ReactiveKernelsPPL groups
+their settings in typed vector literals (`Float64[0.0, 0.0]`) and runs one
+prior plate over the parameters packed in a tuple, `(a, b)`.
+
+A new guide, C++ arrays (`docs/src/cpp-arrays.md`), documents both. Slices,
+comprehensions, views and static type queries move there from C++
+translations, which was at the guides' 1500-word limit.
+
 ## 0.1.572
 
 `benchmark/cpp_export/export.py` takes `--enzyme-option=OPTION`, which may be

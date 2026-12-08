@@ -17,6 +17,7 @@ const SITE_PAGES = [
         "Graph inspection" => "visualization.md",
         "C++ source" => "cpp.md",
         "C++ translations" => "cpp-translations.md",
+        "C++ arrays" => "cpp-arrays.md",
         "C++ gradient entries" => "cpp-gradient.md",
         "R and WebAssembly bindings" => "cpp-bindings.md",
         "Aggregate C records" => "cpp-aggregate.md",

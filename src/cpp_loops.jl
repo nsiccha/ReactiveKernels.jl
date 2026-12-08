@@ -145,10 +145,29 @@ end
 _cpp_has_array(T) = T <: AbstractArray ||
     (T <: Union{Tuple,NamedTuple} && any(_cpp_has_array, fieldtypes(T)))
 
+# The elements of a tuple a plate runs over, as a vector. Its elements are
+# numbers of one type, such as the coordinates of scalar parameters packed
+# for one prior; other tuples would need a cell type per element.
+function _cpp_plate_tuple(ctx, a)
+    Ts = fieldtypes(a.T)
+    !isempty(Ts) && allequal(Ts) && first(Ts) <: Number || _cpp_error(ctx, "a plate over a ", a.T,
+        " is not translated yet; one over a nonempty tuple of numbers of one type is")
+    name, elements = _cpp_name!(ctx, :plate_tuple), _cpp_name!(ctx, :plate_elements)
+    _cpp_line!(ctx, "const auto& $name = $(a.code);")
+    vector = _cpp_vector_of(ctx, Any[_CppValue("std::get<$(i - 1)>($name)", T) for (i, T) in enumerate(Ts)],
+                            first(Ts))
+    _cpp_line!(ctx, "auto $elements = $(vector.code);")
+    _CppValue(elements, vector.T, true)
+end
+
 function _cpp_plate!(ctx, op::_AuthoredPlateOp{K,A}, args) where {K,A}
     isempty(op.axis_checks) || _cpp_error(ctx, "absorbed plate axis checks are not translated yet")
     any(a -> a isa _CppValue && a.T <: AbstractMatrix, args) && _cpp_error(ctx,
         "a matrix operand of a plate is not translated yet")
+    # A tuple is an axis of the plate, as in Julia's broadcast: its cells
+    # read its elements in order, and the output is a fresh vector.
+    args = Any[!(j in A) && a isa _CppValue && a.T <: Tuple ? _cpp_plate_tuple(ctx, a) : a
+               for (j, a) in enumerate(args)]
     iterated = Int[j for j in eachindex(args) if !(j in A) && args[j].T <: AbstractVector]
     isempty(iterated) && return _cpp_plan_call(ctx, op.kernel.plan, args)
     child = _cpp_subcontext(ctx)
