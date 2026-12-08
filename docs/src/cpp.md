@@ -172,8 +172,8 @@ Special values and pole signs follow SpecialFunctions; negative infinity
 is a math domain error.
 
 Owned scalar-result rules emit graph-derived reverse registrations in both
-runtimes. LLVM `opt` must run `preserve-nvvm,enzyme`; `enzyme` alone ignores
-them. Without Enzyme, compilation evaluates the primal. See the
+runtimes. LLVM `opt` must run `preserve-nvvm,enzyme,preserve-nvvm-end`;
+`enzyme` alone ignores them. Without Enzyme, compilation evaluates the primal. See the
 [derivative-rule guide](manual-derivative-rules.md) for supported types.
 
 External AD can introduce math-library symbols: ordinary Enzyme reverse of
@@ -194,9 +194,8 @@ array-valued tuple fields or scan carries, and Boolean scan history.
 ## Portable status interface
 
 Select `runtime=:portable` to return an integer status and write successful
-results through output pointers. This mode still emits C++17 source. Its
-runtime uses explicit error propagation and call-owned storage; the numerical
-function does not throw C++ exceptions.
+results through output pointers. Its runtime uses explicit error propagation
+and call-owned storage; the numerical function does not throw C++ exceptions.
 
 | WANT | Additional arguments | Return value |
 | --- | --- | --- |
@@ -284,16 +283,17 @@ end
 ```
 
 Portable local owned arrays preserve aliases; `copy` returns independent
-storage. Their allocations are released when the call returns, including an
-error return. A loop also frees, as each iteration begins, what it allocated
-that no local assigned in it still holds (0.1.536 and later), so peak storage
-does not grow with the iteration count ([details](cpp-translations.md)).
+storage. Their allocations are released when the call returns, also on
+error, or kept for the next call in a [workspace](cpp-workspace.md). A loop
+also frees, as each iteration begins, what it allocated that no local
+assigned in it still holds (0.1.536 and later), so peak storage does not grow
+with the iteration count ([details](cpp-translations.md)).
 Scalar-element array scan carries are supported;
 owned buffers of tuples or nested arrays are rejected because their object
 lifetimes need additional lowering. Borrowed arrays remain read-only.
 
-The status contract describes the emitted primal. It does not establish how
-an external AD tool handles failure of its own shadow or tape allocations.
+The status contract covers the emitted primal, not an external AD tool's
+failure to allocate its own shadows or tapes.
 
 See [C++ ODE solves](cpp-ode.md) for `rk_ode_rk45_tol`.
 

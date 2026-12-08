@@ -20,6 +20,7 @@ const SITE_PAGES = [
         "C++ arrays" => "cpp-arrays.md",
         "C++ gradient entries" => "cpp-gradient.md",
         "R and WebAssembly bindings" => "cpp-bindings.md",
+        "C++ workspaces" => "cpp-workspace.md",
         "Aggregate C records" => "cpp-aggregate.md",
         "C++ ODE solves" => "cpp-ode.md",
         "C++ of a probabilistic program" => "cpp-rkppl.md",

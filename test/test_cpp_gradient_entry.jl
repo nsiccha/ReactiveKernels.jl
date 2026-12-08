@@ -131,9 +131,12 @@ ge_dq(q, w, n, on) = [w * digamma(q[i] + 3) - (on && i == 1 ? 2n * q[1] : 0.0) f
     @test occursin("__attribute__((used)) static double digamma(double x) { return rk_cpp::digamma(x); }", model)
     @test !occursin("digammaf", model)
     @test model == cpp_source(ge_model; want = :lp, name = :ge, runtime = :portable, gradient = :q)
-    # Without `gradient` the source is the primal alone.
+    # Without `gradient` the source is the primal alone. Its runtime still
+    # tells static Enzyme what the workspace functions are, for a caller who
+    # differentiates the primal itself (test_cpp_scalar_rule_adapters.jl).
     primal = cpp_source(ge_model; want = :lp, name = :ge, runtime = :portable)
-    @test !occursin("_gradient", primal) && !occursin("enzyme", primal)
+    @test !occursin("_gradient", primal) && !occursin("__enzyme_autodiff", primal)
+    @test count("enzyme", primal) == 2
     @test !occursin("digamma", primal)
     # Derivatives follow the order `gradient` names the ports in.
     ordered = cpp_source(ge_model; want = :lp, name = :gw, runtime = :portable, gradient = (:w, :q))
@@ -157,27 +160,34 @@ ge_dq(q, w, n, on) = [w * digamma(q[i] + 3) - (on && i == 1 ? 2n * q[1] : 0.0) f
     # argument, the matrix constant.
     basis = cpp_source(ge_basis; want = :lp, name = :geb, runtime = :portable, gradient = (:q, :s))
     gradient_line = "int geb_gradient(const geb_inputs* rk_inputs, double* rk_result_data, double* rk_q_gradient, double* rk_s_gradient);"
-    @test occursin("int geb(const geb_inputs* rk_inputs, geb_outputs* rk_outputs);\n" * gradient_line, cpp_header(basis))
+    gradient_ws_line = "int geb_gradient_ws(rk_cpp_workspace* rk_workspace, const geb_inputs* rk_inputs, " *
+        "double* rk_result_data, double* rk_q_gradient, double* rk_s_gradient);"
+    @test occursin("int geb(const geb_inputs* rk_inputs, geb_outputs* rk_outputs);\n" *
+        "int geb_ws(rk_cpp_workspace* rk_workspace, const geb_inputs* rk_inputs, geb_outputs* rk_outputs);\n" *
+        "rk_cpp_workspace* geb_workspace_new(void);\nvoid geb_workspace_free(rk_cpp_workspace* rk_workspace);\n" *
+        gradient_line * "\n" * gradient_ws_line, cpp_header(basis))
     @test occursin("enzyme_dup, rk_inputs->rk_q.data, rk_q_gradient, enzyme_const, rk_inputs->rk_q.length, " *
         "enzyme_const, rk_inputs->rk_basis.data, enzyme_const, rk_inputs->rk_basis.rows, " *
         "enzyme_const, rk_inputs->rk_basis.cols, enzyme_dup, &rk_s_input, rk_s_gradient, ", basis)
     @test occursin("if (rk_inputs == nullptr) return 1;", basis)
-    # The primal's body takes each leaf of the record as a parameter of its
-    # own. The public entry passes it the caller's record fields and the
-    # helper Enzyme differentiates its own arguments, so the differentiated
-    # code builds no input record.
-    @test occursin("static int rk_geb_body(const double* rk_q_data, int64_t rk_q_length, const double* rk_basis_data, " *
-        "int64_t rk_basis_rows, int64_t rk_basis_cols, double rk_s_value, geb_outputs* rk_outputs) {", basis)
-    @test occursin("extern \"C\" int geb(const geb_inputs* rk_inputs, geb_outputs* rk_outputs) {\n" *
+    # The primal's body takes the caller's workspace and each leaf of the
+    # record as a parameter of its own. The public entry passes it the
+    # caller's record fields and the helper Enzyme differentiates its own
+    # arguments, so the differentiated code builds no input record.
+    @test occursin("static int rk_geb_body(rk_cpp_workspace* rk_workspace, const double* rk_q_data, int64_t rk_q_length, " *
+        "const double* rk_basis_data, int64_t rk_basis_rows, int64_t rk_basis_cols, double rk_s_value, geb_outputs* rk_outputs) {", basis)
+    @test occursin("extern \"C\" int geb_ws(rk_cpp_workspace* rk_workspace, const geb_inputs* rk_inputs, geb_outputs* rk_outputs) {\n" *
         "  if (rk_inputs == nullptr || rk_outputs == nullptr) return 1;\n" *
-        "  return rk_geb_body(rk_inputs->rk_q.data, rk_inputs->rk_q.length, rk_inputs->rk_basis.data, " *
+        "  return rk_geb_body(rk_workspace, rk_inputs->rk_q.data, rk_inputs->rk_q.length, rk_inputs->rk_basis.data, " *
         "rk_inputs->rk_basis.rows, rk_inputs->rk_basis.cols, rk_inputs->rk_s, rk_outputs);\n}\n", basis)
-    @test occursin(" = rk_geb_body(rk_q_data, rk_q_length, rk_basis_data, rk_basis_rows, rk_basis_cols, *rk_s_value, &", basis)
+    @test occursin("extern \"C\" int geb(const geb_inputs* rk_inputs, geb_outputs* rk_outputs) {\n" *
+        "  return geb_ws(nullptr, rk_inputs, rk_outputs);\n}\n", basis)
+    @test occursin(" = rk_geb_body(rk_workspace, rk_q_data, rk_q_length, rk_basis_data, rk_basis_rows, rk_basis_cols, *rk_s_value, &", basis)
     @test !occursin("geb_inputs rk_", basis)
     # The primal is the value-only source's, unchanged.
     primal = cpp_source(ge_basis; want = :lp, name = :geb, runtime = :portable)
     k = findfirst("#ifndef RK_CPP_ENZYME_GRADIENT_DECLARATIONS", basis)
-    @test replace(basis[1:(first(k) - 1)], gradient_line * "\n" => "") == primal
+    @test replace(basis[1:(first(k) - 1)], gradient_line * "\n" => "", gradient_ws_line * "\n" => "") == primal
     @test basis == cpp_source(ge_basis; want = :lp, name = :geb, runtime = :portable, gradient = (:q, :s))
     e = cpp_entry(ge_basis; want = :lp, name = :geb, gradient = (:q, :s))
     @test e.source == basis && sprint(show, e) == "CppEntry(:geb, record ABI, gradient = (q, s))"
@@ -186,7 +196,7 @@ ge_dq(q, w, n, on) = [w * digamma(q[i] + 3) - (on && i == 1 ? 2n * q[1] : 0.0) f
     @test occursin("int gpair_gradient(const gpair_inputs* rk_inputs, double* rk_result_data, double* rk_q_gradient);", cpp_header(pair))
     @test occursin("enzyme_const, &rk_pair_item_1_input, enzyme_const, rk_inputs->rk_pair.item_2.data, " *
         "enzyme_const, rk_inputs->rk_pair.item_2.length, enzyme_dup, rk_inputs->rk_q.data, rk_q_gradient, ", pair)
-    @test occursin("return rk_gpair_body(rk_inputs->rk_pair.item_1, rk_inputs->rk_pair.item_2.data, " *
+    @test occursin("return rk_gpair_body(rk_workspace, rk_inputs->rk_pair.item_1, rk_inputs->rk_pair.item_2.data, " *
         "rk_inputs->rk_pair.item_2.length, rk_inputs->rk_q.data, rk_inputs->rk_q.length, rk_inputs->rk_on, rk_outputs);", pair)
     wide = cpp_source(ge_wide; want = :lp, name = :gwide, runtime = :portable, gradient = :q)
     @test !occursin("gwide_inputs rk_", wide)
@@ -210,7 +220,7 @@ ge_dq(q, w, n, on) = [w * digamma(q[i] + 3) - (on && i == 1 ? 2n * q[1] : 0.0) f
         # The sources are one translation unit, as a consumer includes them.
         write(file, model * ordered * model32 * plain * basis * pair * wide)
         run(`$clang -std=c++17 -O2 -fPIC -fno-exceptions $flags -S -emit-llvm $file -o $(joinpath(dir, "p.ll"))`)
-        ok = success(pipeline(`$opt -load-pass-plugin=$plugin -passes=preserve-nvvm,enzyme -S $(joinpath(dir, "p.ll")) -o $(joinpath(dir, "e.ll"))`;
+        ok = success(pipeline(`$opt -load-pass-plugin=$plugin -passes=preserve-nvvm,enzyme,preserve-nvvm-end -S $(joinpath(dir, "p.ll")) -o $(joinpath(dir, "e.ll"))`;
             stderr = joinpath(dir, "enzyme.log")))
         ok || error("static Enzyme failed:\n" * read(joinpath(dir, "enzyme.log"), String))
         ir = read(joinpath(dir, "e.ll"), String)
@@ -221,11 +231,13 @@ ge_dq(q, w, n, on) = [w * digamma(q[i] + 3) - (on && i == 1 ? 2n * q[1] : 0.0) f
         run(`$opt -passes=default\<O2\> $(joinpath(dir, "e.ll")) -o $(joinpath(dir, "o.bc"))`)
         library = joinpath(dir, "entries." * Libdl.dlext)
         run(`$clang -shared -fPIC $(joinpath(dir, "o.bc")) -o $library`)
-        # Nothing but the entries is exported: the `digamma`s stay internal.
+        # Nothing but the entries is exported: the `digamma`s and the
+        # workspace functions stay internal (Enzyme's `preserve-nvvm-end`
+        # gives the registered workspace functions back their linkage).
         exported = filter(l -> occursin(r" T ", l), readlines(`nm -D --defined-only $library`))
         @test sort!([split(l)[end] for l in exported]) ==
-            ["ge", "ge32", "ge32_gradient", "ge_gradient", "geb", "geb_gradient", "gp", "gp_gradient",
-             "gpair", "gpair_gradient", "gw", "gw_gradient", "gwide", "gwide_gradient"]
+            sort!(vec([n * suffix for n in ("ge", "ge32", "geb", "gp", "gpair", "gw", "gwide"),
+                       suffix in ("", "_ws", "_workspace_new", "_workspace_free", "_gradient", "_gradient_ws")]))
         handle = Libdl.dlopen(library)
         try
             ge, ge_gradient = Libdl.dlsym(handle, :ge), Libdl.dlsym(handle, :ge_gradient)

@@ -81,6 +81,11 @@ gradients equal bit for bit. The exported C then calls glibc's
 only: leave the option out of C meant for other platforms, such as an R
 source package.
 
+The program's own arrays and Enzyme's shadows of them can come from a
+caller-owned workspace instead, through `name_gradient_ws` (ReactiveKernels
+0.1.579 and later). With it and the pool, a repeated gradient call allocates
+nothing; see [C++ workspaces](cpp-workspace.md).
+
 A kernel that allocates an array and then writes into it in a loop, such as
 `out = zeros(length(c))` filled from another array, needs libEnzyme `cb5597b1`
 or later when it is compiled at `-O2`. When clang keeps the allocation's call

@@ -137,7 +137,7 @@ record too (ReactiveKernels 0.1.564 and later).
 ReactiveKernels writes no derivative here: static Enzyme differentiates the
 entry's own code, so the source compiles only with the Enzyme plugin
 (`clang++ -S -emit-llvm`, then `opt` with the plugin and
-`-passes=preserve-nvvm,enzyme`), libEnzyme `d446e665` or later. An entry
+`-passes=preserve-nvvm,enzyme,preserve-nvvm-end`), libEnzyme `d446e665` or later. An entry
 that allocates an array and fills it in a loop, as `eta` above, can need
 `cb5597b1` or later at `-O2`. Since ReactiveKernels 0.1.578, which emits
 each called body as a function, an entry needs two more Enzyme fixes;

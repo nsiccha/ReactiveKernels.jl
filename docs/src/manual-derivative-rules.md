@@ -82,8 +82,8 @@ All operations in the selected cuts must have a C++ translation. Vector
 results and rules without a reverse branch are refused. Forward AD uses
 ordinary differentiation of the primal; it has no generated registration yet.
 
-With an explicit LLVM `opt` pipeline, run `preserve-nvvm,enzyme` to consume
-the registrations. Without Enzyme, the emitted function runs its primal.
+With an explicit LLVM `opt` pipeline, run `preserve-nvvm,enzyme,preserve-nvvm-end`
+to consume the registrations and keep the registered functions internal. Without Enzyme, the emitted function runs its primal.
 See [C++ source](cpp.md) for compilation dependencies and the portable ABI.
 
 For adapter and stage APIs, see the [core reference](api.md). The [bound-regression example](bound-regression.md) illustrates the same graph-selection principle for primal outputs.

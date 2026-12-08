@@ -62,6 +62,17 @@ _cpp_entry_value_name(e::CppEntry) = first(e.result_names)
 
 _cpp_c_literal(x) = _cpp_string_literal(string(x))
 
+# A binding keeps one workspace per entry for the process's lifetime
+# (`cpp_entry.jl`), made at its first call and shared by the entry's value
+# and gradient bindings, so a repeated call reuses the blocks the previous one
+# freed. Where it cannot be made, the entry allocates with `malloc`.
+# `prefix` is the binding family's (`rk_r`, `rk_wasm`).
+_cpp_binding_workspace(prefix, name) = String[
+    "static rk_cpp_workspace *$(prefix)_$(name)_workspace(void) {",
+    "    static rk_cpp_workspace *workspace = NULL;",
+    "    if (workspace == NULL) workspace = $(name)_workspace_new();",
+    "    return workspace;", "}"]
+
 # ---------------------------------------------------------------------------
 # R
 
@@ -384,12 +395,13 @@ function _cpp_r_entry_bindings(e::CppEntry)
         end
     end
     isempty(fields) && push!(fields, "    char rk_none;")
+    append!(lines, _cpp_binding_workspace("rk_r", name))
     push!(lines, "typedef struct {", fields..., "} rk_r_$(name)_inputs;")
     push!(lines, "static void rk_r_$(name)_read(SEXP inputs, rk_r_$(name)_inputs *a, int *protections) {")
     isempty(reads) && push!(lines, "    (void)inputs; (void)a; (void)protections;")
     append!(lines, reads)
     push!(lines, "}")
-    call(f, extra) = "$f(" * join([args; extra], ", ") * ")"
+    call(f, extra) = "$(f)_ws(" * join(["rk_r_$(f)_workspace()"; args; extra], ", ") * ")"
     # The value entry.
     T = e.result
     push!(lines, "SEXP rk_r_$name(SEXP inputs) {",
@@ -534,7 +546,7 @@ function _cpp_r_record_bindings(e::CppEntry)
     name = string(e.name)
     entry = _cpp_c_literal(name)
     (; inputs, outputs, have, want) = e.record
-    lines = String[]
+    lines = _cpp_binding_workspace("rk_r", name)
     # The inputs.
     push!(lines, "static void rk_r_$(name)_read(SEXP inputs, $(inputs.cname) *a, int *protections) {")
     isempty(inputs.fields) && push!(lines, "    (void)inputs; (void)a; (void)protections;")
@@ -579,13 +591,13 @@ function _cpp_r_record_bindings(e::CppEntry)
         "    $out rk_r_record_out;", "    SEXP rk_keep[$(max(k, 1))];", "    int status = 6;",
         "    if (rk_r_$(name)_sized) {",
         "        rk_r_$(name)_buffers(&rk_r_record_out, rk_r_$(name)_sizes, rk_keep, &protections);",
-        "        status = $name(&rk_r_record_in, &rk_r_record_out);", "    }",
+        "        status = $(name)_ws(rk_r_$(name)_workspace(), &rk_r_record_in, &rk_r_record_out);", "    }",
         "    if (status == 6) {", "        int64_t sizes[$(max(k, 1))];",
         "        memset(&rk_r_record_out, 0, sizeof rk_r_record_out);",
-        "        rk_r_status($name(&rk_r_record_in, &rk_r_record_out), $entry);",
+        "        rk_r_status($(name)_ws(rk_r_$(name)_workspace(), &rk_r_record_in, &rk_r_record_out), $entry);",
         "        rk_r_$(name)_measure(&rk_r_record_out, sizes);",
         "        rk_r_$(name)_buffers(&rk_r_record_out, sizes, rk_keep, &protections);",
-        "        status = $name(&rk_r_record_in, &rk_r_record_out);", "    }",
+        "        status = $(name)_ws(rk_r_$(name)_workspace(), &rk_r_record_in, &rk_r_record_out);", "    }",
         "    rk_r_status(status, $entry);",
         "    rk_r_$(name)_measure(&rk_r_record_out, rk_r_$(name)_sizes);", "    rk_r_$(name)_sized = 1;")
     k == 0 && push!(lines, "    (void)rk_keep;")
@@ -651,7 +663,7 @@ function _cpp_r_gradient_binding(e::CppEntry, read, args, active)
             push!(after, "    SET_VECTOR_ELT(gradient, $(j - 1), $(_cpp_r_scalar(element, d, gname)));")
         end
     end
-    push!(lines, "    rk_r_status($(name)_gradient(" * join([args; "&value"; pointers], ", ") * "), $gname);")
+    push!(lines, "    rk_r_status($(name)_gradient_ws(" * join(["rk_r_$(name)_workspace()"; args; "&value"; pointers], ", ") * "), $gname);")
     append!(lines, after)
     push!(lines, "    static const char *const labels[] = {\"value\", \"gradient\"};",
         "    SEXP result = rk_r_named_list(2, labels, &protections);",
@@ -799,6 +811,7 @@ function _cpp_wasm_shim(list)
     for e in list
         push!(parts, cpp_header(e))
         name = string(e.name)
+        push!(parts, join(_cpp_binding_workspace("rk_wasm", name), "\n") * "\n")
         if e.record !== nothing
             (; inputs, outputs) = e.record
             # The JavaScript table addresses the records' fields by these offsets.
@@ -813,26 +826,27 @@ function _cpp_wasm_shim(list)
             end
             push!(parts, join(checks, "\n") * "\n",
                 "__attribute__((export_name(\"$name\"))) int rk_wasm_$name(const $(inputs.cname) *inputs, " *
-                "$(outputs.cname) *outputs) {\n  return $name(inputs, outputs);\n}\n")
+                "$(outputs.cname) *outputs) {\n  return $(name)_ws(rk_wasm_$(name)_workspace(), inputs, outputs);\n}\n")
             if !isempty(e.gradient)
                 types = Dict(zip(e.record.have, getfield.(last.(inputs.fields), :T)))
                 params = ["const $(inputs.cname) *inputs"; "$(_cpp_type(e.result))* value";
                           ["$(_cpp_type(_cpp_entry_element(types[port])))* $d" for (port, d) in e.gradient]]
                 push!(parts, "__attribute__((export_name(\"$(name)_gradient\"))) int rk_wasm_$(name)_gradient(" *
-                    join(params, ", ") * ") {\n  return $(name)_gradient(" *
-                    join(["inputs"; "value"; last.(e.gradient)], ", ") * ");\n}\n")
+                    join(params, ", ") * ") {\n  return $(name)_gradient_ws(" *
+                    join(["rk_wasm_$(name)_workspace()"; "inputs"; "value"; last.(e.gradient)], ", ") * ");\n}\n")
             end
             continue
         end
         primal = _cpp_entry_prototype("rk_wasm_$name", e.inputs, e.result, e.result_names)
         args = [_cpp_entry_arg_names(e.inputs); _cpp_entry_result_arg_names(e)]
-        push!(parts, "__attribute__((export_name(\"$name\"))) $primal {\n  return $name(" * join(args, ", ") * ");\n}\n")
+        push!(parts, "__attribute__((export_name(\"$name\"))) $primal {\n  return $(name)_ws(" *
+            join(["rk_wasm_$(name)_workspace()"; args], ", ") * ");\n}\n")
         if !isempty(e.gradient)
             value = _cpp_entry_value_name(e)
             gradient = _cpp_entry_gradient_prototype("rk_wasm_$name", e.inputs, e.result, value, e.gradient)
             gargs = [_cpp_entry_arg_names(e.inputs); value; last.(e.gradient)]
-            push!(parts, "__attribute__((export_name(\"$(name)_gradient\"))) $gradient {\n  return $(name)_gradient(" *
-                join(gargs, ", ") * ");\n}\n")
+            push!(parts, "__attribute__((export_name(\"$(name)_gradient\"))) $gradient {\n  return $(name)_gradient_ws(" *
+                join(["rk_wasm_$(name)_workspace()"; gargs], ", ") * ");\n}\n")
         end
     end
     join(parts)

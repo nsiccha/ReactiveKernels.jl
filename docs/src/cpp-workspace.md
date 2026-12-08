@@ -1,0 +1,117 @@
+# C++ workspaces
+
+This guide continues [C++ source](cpp.md) and
+[C++ gradient entries](cpp-gradient.md). A portable entry allocates its
+arrays with `malloc` and frees them before it returns. A program that calls
+it many times, such as a sampler, can hand it a workspace instead, which keeps
+the freed memory for the next call (ReactiveKernels 0.1.579 and later).
+
+## Entries
+
+Each portable entry `name` is also `name_ws`, which takes a caller-owned
+workspace as its first argument, and `name_workspace_new` and
+`name_workspace_free` make and free one. `cpp_header` declares them beside
+the entry, with the opaque type `rk_cpp_workspace`:
+
+```@example cppworkspace
+using ReactiveKernels
+
+@kernel pair_products(q::Vector{Float64}, s::Float64) = begin
+    lp = begin
+        v = 0.0
+        for i in 1:length(q)
+            c = [q[i] * s, q[i]]
+            v += c[1] * c[2]
+        end
+        v
+    end
+end
+source = cpp_source(pair_products; want = :lp, name = :pair_products, runtime = :portable)
+print(cpp_header(source))
+```
+
+A call given a workspace takes the arrays it allocates, and the tapes of its
+derivative rules, from the workspace, and gives them back there when it frees
+them. The workspace keeps the blocks given back, one list per power-of-two
+size, so a repeated call whose inputs are no larger allocates nothing; a call
+with larger inputs allocates what it lacks once. `name(...)` is
+`name_ws(NULL, ...)`, which allocates with `malloc` and frees with `free`.
+Values and statuses are the same with and without a workspace, bit for bit.
+A failed call also gives its blocks back.
+
+A workspace serves one call at a time, so give each thread its own. It keeps
+the blocks of its largest call until `name_workspace_free` frees them with the
+workspace; freeing a null workspace does nothing, and `name_workspace_new`
+returns null if it cannot allocate. The workspace is plain C++ over `malloc`
+and `free`, so it builds wherever the entry does.
+
+This host calls the entry a thousand times through one workspace and checks
+each value against a call without one:
+
+```@example cppworkspace
+host = raw"""
+#include "pair_products.h"
+int main() {
+    const double q[] = {0.5, -1.0, 2.0};
+    double plain = 0.0, reused = 0.0;
+    if (pair_products(q, 3, 1.5, &plain) != 0) return 1;
+    rk_cpp_workspace* workspace = pair_products_workspace_new();
+    if (workspace == nullptr) return 2;
+    for (int call = 0; call < 1000; ++call)
+        if (pair_products_ws(workspace, q, 3, 1.5, &reused) != 0 || reused != plain) return 3;
+    pair_products_workspace_free(workspace);
+    return plain == 1.5 * (0.25 + 1.0 + 4.0) ? 0 : 4;
+}
+"""
+compiler = Sys.which("c++")
+compiler === nothing && error("this example requires a C++17 compiler")
+mktempdir() do directory
+    write(joinpath(directory, "pair_products.cpp"), source)
+    write(joinpath(directory, "pair_products.h"), cpp_header(source))
+    write(joinpath(directory, "host.cpp"), host)
+    executable = joinpath(directory, "host")
+    run(`$compiler -std=c++17 -fno-exceptions $(joinpath(directory, "pair_products.cpp")) $(joinpath(directory, "host.cpp")) -o $executable`)
+    run(`$executable`)
+end
+(; same_values = true)
+```
+
+## Gradients
+
+A gradient entry is also `name_gradient_ws(workspace, ...)`. It takes the
+primal's arrays, its derivative rules' tapes and Enzyme's shadows of the
+arrays from the workspace and gives them back there; `name_gradient(...)`
+passes it none. The runtime tells static Enzyme what the workspace's two
+functions are (`__enzyme_allocation_like` and `__enzyme_function_like`), so
+Enzyme allocates and frees each shadow where the primal does its array. The
+gradients are the same with and without a workspace, bit for bit.
+
+Run Enzyme as `-passes=preserve-nvvm,enzyme,preserve-nvvm-end`, as
+`benchmark/cpp_export/export.py` does. `preserve-nvvm` makes the registered
+functions external while Enzyme reads them, and `preserve-nvvm-end` makes them
+internal again. Without it, each file defines them as strong symbols, so two
+exported files do not link into one library.
+
+Enzyme's own caches are not the program's arrays: they come from `malloc`,
+or from Enzyme's pool (`-enzyme-pool-allocations`, see
+[C++ gradient entries](cpp-gradient.md)). With both the workspace and the
+pool, a repeated gradient call allocates nothing. On EpiNow2's frozen models,
+with libEnzyme `e1fb0f5d`:
+
+| Gradient | Pool | Allocations per call, before → with a workspace | Time with a workspace |
+| --- | --- | --- | --- |
+| `@rkppl` sampler, 42 cases | on | 31–189 → 0 | about 0.97 of the pool alone |
+| `@rkppl` sampler, 42 cases | off | 219–829 → 171–628 | 0.925 |
+| product-form GP | on | 10–14 → 0 | unchanged |
+
+The pool builds on Linux only, so elsewhere the workspace removes the
+program's allocations and Enzyme's caches keep `malloc`.
+
+## Bindings
+
+The [R and JavaScript bindings](cpp-bindings.md) call each entry through its
+`_ws` forms. Each entry has one workspace, made at its first call, shared by
+its value and gradient bindings and kept while the library or module is
+loaded. R calls `.Call` functions one at a time, and a WebAssembly module runs
+one call at a time, so no workspace serves two calls at once. Where a
+workspace cannot be made, the entry allocates with `malloc`.

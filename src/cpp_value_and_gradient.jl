@@ -8,7 +8,8 @@
 # reverse derivative, the active port `enzyme_dup` and every other argument
 # `enzyme_const`. The caller calls that entry, so Enzyme differentiates the
 # sub-kernel alone, also where the call sits in the caller's loops, and a
-# nonzero status of the sub-kernel is the caller's.
+# nonzero status of the sub-kernel is the caller's. Both take the caller's
+# workspace first (`rk_context.ws`).
 #
 # The sub-kernel's function takes the active port as the cut entry does (a
 # vector as data and length, a scalar by value) and every other argument as a
@@ -60,7 +61,7 @@ function _cpp_value_and_gradient(ctx, g::ADValueAndGradientKernel, args)
         push!(arguments, "&" * value, "&" * gradient)
     end
     status = _cpp_name!(ctx, :value_and_gradient_status)
-    _cpp_line!(ctx, "int $status = $(function_name)_gradient(" * join(arguments, ", ") * ");")
+    _cpp_line!(ctx, "int $status = $(function_name)_gradient(" * join(["rk_context.ws"; arguments], ", ") * ");")
     _cpp_guard!(ctx, "$status != 0", status, "")
     gradient_T = T <: AbstractVector ? Vector{element} : element
     _CppValue("std::make_tuple($value, $gradient)", Tuple{result_T,gradient_T},
@@ -124,12 +125,14 @@ function _cpp_value_and_gradient_function!(ctx, p, values, index, want)
     body = _cpp_wrap(sub, sub.lines, result.T; owned = result.owned)
     value = _cpp_name!(sub, :value)
     result_value = _cpp_name!(sub, :result_value)
-    lines = ["rk_cpp::context rk_context{0, nullptr};",
+    # The sub-kernel's arrays, and Enzyme's shadows of them, come from its
+    # caller's workspace.
+    lines = ["rk_cpp::context rk_context{0, nullptr, rk_workspace};",
              "auto $result_value = $body;",
              "if (!rk_context.error) *$value = $result_value;",
              "rk_cpp::release(rk_context);",
              "return rk_context.error;"]
-    definition = "static int $name(" * join([params; "$(_cpp_type(result.T))* $value"], ", ") *
+    definition = "static int $name(" * join([_CPP_WORKSPACE; params; "$(_cpp_type(result.T))* $value"], ", ") *
         ") {\n" * join("  " .* _cpp_with_rule_slots(lines), "\n") * "\n}\n"
     _, _, entry = _cpp_gradient_entry(sub, name, inputs, (p.have[index].name,), result.T, value;
                                       linkage = "static ")
