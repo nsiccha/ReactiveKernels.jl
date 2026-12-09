@@ -333,6 +333,17 @@ end
     @test occursin("SEXP rk_r_cb_density_gradient(SEXP inputs) {", r)
     @test occursin(cpp_header(e), r)
     @test count("#ifndef RK_R_BINDINGS_RUNTIME_H", r) == 1
+    # The source defines only the static functions its bindings call, directly
+    # or through another: an unused one draws -Wunused-function under -Wall,
+    # which R CMD check reports. Each runtime helper has a guard of its own.
+    for bindings in (r, cpp_r_bindings(values), cpp_r_bindings(records))
+        helpers = [m[1] for m in eachmatch(r"^static [^(]*?\b(rk_r_\w+)\("m, bindings)]
+        @test !isempty(helpers)
+        @test all(h -> count(Regex("\\b$h\\("), bindings) >= 2, helpers)
+    end
+    @test !occursin("rk_r_from_int32(", cpp_r_bindings(values[1]))
+    @test occursin("#ifndef RK_R_DOUBLE_ELEMENT_DEFINED\n#define RK_R_DOUBLE_ELEMENT_DEFINED\n" *
+        "static double rk_r_double_element(", r)
     @test cpp_r_bindings(cb_scan; want = :ys, name = :cb_scan) == cpp_r_bindings(values[2])
     # The reader looks up every input in one pass over a named list: its key
     # table in strcmp (byte) order, uppercase first and '1' < 'B' < '_' < 'b'.
@@ -493,6 +504,23 @@ end
         # libraries when selecting the scratch installation.
         r_libraries = split(read(`Rscript --vanilla -e "cat(.libPaths(), sep='\n')"`, String), '\n'; keepempty = false)
         r_library_path(library) = join([library; r_libraries], Sys.iswindows() ? ';' : ':')
+        # Under CRAN's -Wall -pedantic, R's own compiler compiles the bindings
+        # without a warning (R's headers are system headers here), also two
+        # sources whose runtimes differ in one translation unit.
+        r_cc = split(strip(read(`R CMD config CC`, String)))
+        r_include = read(`Rscript --vanilla -e "cat(R.home('include'))"`, String)
+        mktempdir() do dir
+            sources = (cpp_r_bindings(values), cpp_r_bindings(records), cpp_r_bindings(gradients),
+                cpp_r_bindings(values[1]) * cpp_r_bindings(records))
+            for (k, source) in enumerate(sources)
+                file, log = joinpath(dir, "bindings$k.c"), joinpath(dir, "bindings$k.log")
+                write(file, source)
+                compiled = success(pipeline(`$r_cc -isystem $r_include -O2 -Wall -pedantic -Werror -c $file -o $file.o`;
+                    stdout = log, stderr = log))
+                compiled || print(read(log, String))
+                @test compiled
+            end
+        end
         mktempdir() do dir
             package, library = joinpath(dir, "rkbindvalue"), joinpath(dir, "library")
             mkpath(joinpath(package, "src")); mkpath(library)

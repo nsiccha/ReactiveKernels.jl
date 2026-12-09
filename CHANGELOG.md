@@ -16,6 +16,24 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.598
+
+`cpp_r_bindings` defines only the runtime functions its bindings call, each
+under a guard of its own, so GCC and Clang compile the source without a
+warning under `-Wall -pedantic`, the flags CRAN checks a package's C with.
+It used to define the whole runtime, and each function a source did not call
+drew `-Wunused-function` ("defined but not used"), which `R CMD check`
+reports as a significant warning. Binding sources that share a translation
+unit still find every function one of them calls.
+
+`benchmark/cpp_export/llvm-cbe-warnings.patch` makes the C that `export.py`
+writes compile without a warning under the same flags. On the EpiNow2
+export GCC had warned 1,274 times, 262 of them "set but not used", and Clang
+418,327 times, 414,597 of them "is used uninitialized"; both now give none,
+with bit-identical values and machine code within 1% of its size.
+`check_cbe_compat.sh` checks it with `cbe_warnings.ll`. Re-export with an
+`llvm-cbe` that carries the patch to get such C.
+
 ## 0.1.597
 
 A `PlanningError`'s missing frontier names the inputs a cut really lacks. A

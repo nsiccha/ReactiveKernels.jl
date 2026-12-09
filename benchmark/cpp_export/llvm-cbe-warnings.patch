@@ -1,0 +1,470 @@
+diff --git a/lib/Target/CBackend/CBackend.cpp b/lib/Target/CBackend/CBackend.cpp
+index 683b6fa..664d1aa 100644
+--- a/lib/Target/CBackend/CBackend.cpp
++++ b/lib/Target/CBackend/CBackend.cpp
+@@ -224,6 +224,29 @@ bool CWriter::isInlinableInst(Instruction &I) const {
+   return I.getParent() == cast<Instruction>(I.user_back())->getParent();
+ }
+ 
++// isDeclaredByStringHeader - A C library function of <string.h> that the
++// module declares: CBE includes the header for it instead of printing a
++// prototype from LLVM's signature.
++static bool isDeclaredByStringHeader(const Function &F) {
++  return F.isDeclaration() && !F.isIntrinsic() &&
++         (F.getName() == "memset" || F.getName() == "memcpy" ||
++          F.getName() == "memmove");
++}
++
++// isUnusedCallResult - A call whose result nothing uses, such as memset's or
++// that of a math function kept for errno: its variable is set and never read.
++bool CWriter::isUnusedCallResult(const Instruction &I) const {
++  const CallInst *CI = dyn_cast<CallInst>(&I);
++  return CI && CI->use_empty() && !CI->getType()->isVoidTy();
++}
++
++bool CWriter::phiHasUndefinedIncoming(const PHINode &PN) const {
++  for (const Value *V : PN.incoming_values())
++    if (isa<UndefValue>(V))
++      return true;
++  return false;
++}
++
+ // isDirectAlloca - Define fixed sized allocas in the entry block as direct
+ // variables which are accessed with the & operator.  This causes GCC to
+ // generate significantly better code than to emit alloca calls directly.
+@@ -1415,12 +1438,10 @@ void CWriter::printConstant(Constant *CPV, enum OperandContext Context) {
+     if (I != FPConstantMap.end()) {
+       // Because of FP precision problems we must load from a stack allocated
+       // value that holds the value in hex.
+-      Out << "(*("
+-          << (FPC->getType() == Type::getFloatTy(CPV->getContext()) ? "float"
+-              : FPC->getType() == Type::getDoubleTy(CPV->getContext())
+-                  ? "double"
+-                  : "long double")
+-          << "*)&FPConstant" << I->second << ')';
++      if (FPC->getType()->isFloatTy() || FPC->getType()->isDoubleTy())
++        Out << "FPConstant" << I->second << ".Value";
++      else
++        Out << "(*(long double*)&FPConstant" << I->second << ')';
+     } else {
+       double V;
+       if (FPC->getType() == Type::getFloatTy(CPV->getContext()))
+@@ -2003,12 +2024,14 @@ void CWriter::writeOperandWithCast(Value *Operand, ICmpInst &Cmp) {
+   Out << ")";
+ }
+ 
++// A floating-point constant is stored by its bits and read through a union
++// member, which C defines, rather than through a pointer of another type.
+ static void defineConstantDoubleTy(raw_ostream &Out) {
+-  Out << "typedef uint64_t ConstantDoubleTy;\n";
++  Out << "typedef union { uint64_t Bits; double Value; } ConstantDoubleTy;\n";
+ }
+ 
+ static void defineConstantFloatTy(raw_ostream &Out) {
+-  Out << "typedef uint32_t ConstantFloatTy;\n";
++  Out << "typedef union { uint32_t Bits; float Value; } ConstantFloatTy;\n";
+ }
+ 
+ static void defineConstantFP80Ty(raw_ostream &Out) {
+@@ -2111,6 +2134,25 @@ static void defineUnalignedLoad(raw_ostream &Out) {
+   Out << "#endif\n\n";
+ }
+ 
++// An access below its type's alignment, or to an address-exposed local of
++// another type, copies the bytes. Unlike a packed struct, which GCC warns
++// about for a type of larger declared alignment, or a pointer cast, which
++// breaks C's aliasing rules, a copy is defined C at any address and of any
++// object, and compilers lower it to one load or store.
++static void defineByteAccess(raw_ostream &Out) {
++  Out << "#ifdef _MSC_VER\n";
++  Out << "#define __LOAD_BYTES__(type, op) (*((type __unaligned*)(op)))\n";
++  Out << "#define __STORE_BYTES__(type, op, value) "
++         "(*((type __unaligned*)(op)) = (value))\n";
++  Out << "#else\n";
++  Out << "#define __LOAD_BYTES__(type, op) "
++         "(*(type*)__builtin_memcpy(&(type){0}, (op), sizeof(type)))\n";
++  Out << "#define __STORE_BYTES__(type, op, value) do { type "
++         "llvm_cbe_stored_bytes = (value); __builtin_memcpy((op), "
++         "&llvm_cbe_stored_bytes, sizeof(type)); } while (0)\n";
++  Out << "#endif\n\n";
++}
++
+ static void defineAligns(raw_ostream &Out) {
+   Out << "#ifdef _MSC_VER\n";
+   Out << "#define __PREFIXALIGN__(X) __declspec(align(X))\n";
+@@ -2144,9 +2186,12 @@ static void defineNoReturn(raw_ostream &Out) {
+   Out << "#endif\n";
+ }
+ 
++// Only CBE's own helpers are __forceinline. A header of them is printed
++// whole, so some go unused: 'unused' says so, as Clang warns about an unused
++// static inline function in a .c file.
+ static void defineForceInline(raw_ostream &Out) {
+   Out << "#ifndef _MSC_VER\n";
+-  Out << "#define __forceinline __attribute__((always_inline)) inline\n";
++  Out << "#define __forceinline __attribute__((always_inline, unused)) inline\n";
+   Out << "#endif\n\n";
+ }
+ 
+@@ -2432,6 +2477,8 @@ void CWriter::generateCompilerSpecificCode(raw_ostream &Out,
+     defineAttributeList(Out);
+   if (headerIncUnalignedLoad())
+     defineUnalignedLoad(Out);
++  if (headerIncByteAccess())
++    defineByteAccess(Out);
+   if (headerIncAligns())
+     defineAligns(Out);
+   if (headerIncFunctionAlign())
+@@ -2526,6 +2573,19 @@ void CWriter::generateHeader(Module &M) {
+     }
+   }
+ 
++  // The functions llvm.used and llvm.compiler.used name, directly or through
++  // an alias.
++  SmallPtrSet<const Function *, 8> UsedFunctions;
++  for (bool CompilerUsed : {false, true}) {
++    SmallVector<GlobalValue *, 8> Used;
++    collectUsedGlobalVariables(M, Used, CompilerUsed);
++    for (GlobalValue *GV : Used) {
++      const GlobalObject *Object = GV->getAliaseeObject();
++      if (const Function *F = dyn_cast_or_null<Function>(Object))
++        UsedFunctions.insert(F);
++    }
++  }
++
+   // Include required standard headers
+   OutHeaders << "/* Provide Declarations */\n";
+   if (headerIncStdarg())
+@@ -2539,6 +2599,11 @@ void CWriter::generateHeader(Module &M) {
+   OutHeaders << "#include <stdint.h>\n"; // Sized integer support
+   if (headerIncMath())
+     OutHeaders << "#include <math.h>\n";
++  // The C library declares these: LLVM's own signatures, such as memset's
++  // i32 value, differ from them in type, which Clang reports as an
++  // incompatible redeclaration of a library function.
++  if (llvm::any_of(M, isDeclaredByStringHeader))
++    OutHeaders << "#include <string.h>\n";
+   // Keep i1's byte representation: casts are masked to one bit afterwards.
+   // A language bool would normalize before that mask (e.g. truncating 2 to i1).
+   OutHeaders << "typedef unsigned char llvm_cbe_bool;\n";
+@@ -2720,7 +2785,7 @@ void CWriter::generateHeader(Module &M) {
+           I->getName() == "ceil" || I->getName() == "ceilf")) ||
+         I->getName() == "alloca" || I->getName() == "_alloca" ||
+         I->getName() == "_chkstk" || I->getName() == "__chkstk" ||
+-        I->getName() == "___chkstk_ms")
++        I->getName() == "___chkstk_ms" || isDeclaredByStringHeader(*I))
+       continue;
+ 
+     if (I->hasDLLImportStorageClass())
+@@ -2742,6 +2807,13 @@ void CWriter::generateHeader(Module &M) {
+ 
+     printFunctionProto(Out, &*I, GetValueName(&*I));
+     printFunctionAttributes(Out, I->getAttributes());
++    // llvm.used and llvm.compiler.used keep a definition that nothing may
++    // call, such as a function kept for a compiler pass. C's 'used' keeps it
++    // the same way, and says that it is not unused.
++    if (!I->isDeclaration() && UsedFunctions.count(&*I)) {
++      headerUseAttributeList();
++      Out << " __ATTRIBUTELIST__((used))";
++    }
+     if (I->hasWeakLinkage() || I->hasLinkOnceLinkage()) {
+       headerUseAttributeWeak();
+       Out << " __ATTRIBUTE_WEAK__";
+@@ -3684,14 +3756,14 @@ void CWriter::printFloatingPointConstants(const Constant *C) {
+     double Val = FPC->getValueAPF().convertToDouble();
+     uint64_t i = FPC->getValueAPF().bitcastToAPInt().getZExtValue();
+     headerUseConstantDoubleTy();
+-    Out << "static const ConstantDoubleTy FPConstant" << Counter << " = 0x"
+-        << utohexstr(i) << "ULL;    /* " << Val << " */\n";
++    Out << "static const ConstantDoubleTy FPConstant" << Counter << " = { 0x"
++        << utohexstr(i) << "ULL };    /* " << Val << " */\n";
+   } else if (FPC->getType() == Type::getFloatTy(FPC->getContext())) {
+     float Val = FPC->getValueAPF().convertToFloat();
+     uint32_t i = (uint32_t)FPC->getValueAPF().bitcastToAPInt().getZExtValue();
+     headerUseConstantFloatTy();
+-    Out << "static const ConstantFloatTy FPConstant" << Counter << " = 0x"
+-        << utohexstr(i) << "U;    /* " << Val << " */\n";
++    Out << "static const ConstantFloatTy FPConstant" << Counter << " = { 0x"
++        << utohexstr(i) << "U };    /* " << Val << " */\n";
+   } else if (FPC->getType() == Type::getX86_FP80Ty(FPC->getContext())) {
+     // api needed to prevent premature destruction
+     const APInt api = FPC->getValueAPF().bitcastToAPInt();
+@@ -3763,6 +3835,8 @@ void CWriter::printModuleTypes(raw_ostream &Out) {
+   // We may have collected some intrinsic prototypes to emit.
+   // Emit them now, before the function that uses them is emitted
+   for (auto &F : prototypesToGen) {
++    if (isDeclaredByStringHeader(*F))
++      continue;
+     Out << '\n';
+     printFunctionProto(Out, F, GetValueName(F));
+     Out << ";\n";
+@@ -3953,6 +4027,10 @@ void CWriter::printFunction(Function &F) {
+     }
+   }
+ 
++  // Temporaries whose value is undefined on some path, by name: their
++  // address is taken after the declarations.
++  SmallVector<std::string, 8> IndeterminateLocals;
++
+   // If this is a struct return function, handle the result with magic.
+   if (isStructReturn) {
+     Type *StructTy = F.getParamStructRetType(0);
+@@ -3994,6 +4072,13 @@ void CWriter::printFunction(Function &F) {
+       if (!canDeclareLocalLate(*I)) {
+         Out << "  ";
+         printTypeName(Out, I->getType(), false) << ' ' << GetValueName(&*I);
++        // The result of a call that nothing reads is still assigned to its
++        // variable (printBasicBlock): C compilers warn about a variable that
++        // is set but never read, unless it is declared possibly unused.
++        if (isUnusedCallResult(*I)) {
++          headerUseAttributeList();
++          Out << " __ATTRIBUTELIST__((unused))";
++        }
+         Out << ";\n";
+       }
+ 
+@@ -4001,6 +4086,19 @@ void CWriter::printFunction(Function &F) {
+         Out << "  ";
+         printTypeName(Out, I->getType(), false)
+             << ' ' << (GetValueName(&*I) + "__PHI_TEMPORARY");
++        // An undefined incoming value (undef or poison) assigns nothing on
++        // its edge (printPHICopiesForSuccessor), so the temporary is read
++        // before it is set on that path. Initializing it with itself is the
++        // idiom GCC and Clang take for a value left indeterminate on
++        // purpose: they do not warn, and they keep the freedom LLVM's
++        // undefined value gives, which zero would take away. Its address,
++        // taken below, makes reading it indeterminate, not undefined, in ISO
++        // C (C11 6.3.2.1p2).
++        if (phiHasUndefinedIncoming(cast<PHINode>(*I))) {
++          std::string Temporary = GetValueName(&*I) + "__PHI_TEMPORARY";
++          Out << " = " << Temporary;
++          IndeterminateLocals.push_back(Temporary);
++        }
+         Out << ";\n";
+       }
+       PrintedVar = true;
+@@ -4016,6 +4114,9 @@ void CWriter::printFunction(Function &F) {
+     }
+   }
+ 
++  for (const std::string &Name : IndeterminateLocals)
++    Out << "  (void)&" << Name << ";\n";
++
+   if (PrintedVar)
+     Out << '\n';
+ 
+@@ -4259,6 +4360,20 @@ void CWriter::printPHICopiesForSuccessor(BasicBlock *CurBlock,
+   }
+ }
+ 
++// writeBranchCondition - The condition of an if statement. An inlined
++// comparison already prints inside the if's own parentheses: a second pair,
++// as writeOperand adds, reads to Clang as an assignment's guard
++// (-Wparentheses-equality).
++void CWriter::writeBranchCondition(Value *Condition) {
++  Instruction *I = dyn_cast<Instruction>(Condition);
++  if (I && isa<CmpInst>(I) && isInlinableInst(*I) && !isDirectAlloca(I) &&
++      !tryGetTypeOfAddressExposedValue(I).has_value()) {
++    writeInstComputationInline(*I);
++    return;
++  }
++  writeOperand(Condition, ContextCasted);
++}
++
+ void CWriter::printBranchToBlock(BasicBlock *CurBB, BasicBlock *Succ,
+                                  unsigned Indent) {
+   if (isGotoCodeNecessary(CurBB, Succ)) {
+@@ -4276,7 +4391,7 @@ void CWriter::visitBranchInst(BranchInst &I) {
+   if (I.isConditional()) {
+     if (isGotoCodeNecessary(I.getParent(), I.getSuccessor(0))) {
+       Out << "  if (";
+-      writeOperand(I.getCondition(), ContextCasted);
++      writeBranchCondition(I.getCondition());
+       Out << ") {\n";
+ 
+       printPHICopiesForSuccessor(I.getParent(), I.getSuccessor(0), 2);
+@@ -4444,9 +4559,20 @@ void CWriter::visitBinaryOperator(BinaryOperator &I) {
+     // if necessary.
+     bool NeedsClosingParens = writeInstructionCast(I);
+ 
++    // An i1 'and' or 'or' evaluates both operands, as C's & and | do. Clang
++    // asks whether && or || was meant when both operands are booleans that
++    // call a function (-Wbitwise-instead-of-logical); operands cast to int
++    // say that the bitwise operator is intended.
++    const char *BoolOperandCast =
++        (I.getType()->isIntegerTy(1) && (I.getOpcode() == Instruction::And ||
++                                          I.getOpcode() == Instruction::Or))
++            ? "(int)"
++            : "";
++
+     // Certain instructions require the operand to be forced to a specific type
+     // so we use writeOperandWithCast here instead of writeOperand. Similarly
+     // below for operand 1
++    Out << BoolOperandCast;
+     writeOperandWithCast(I.getOperand(0), I.getOpcode());
+ 
+     switch (I.getOpcode()) {
+@@ -4493,6 +4619,7 @@ void CWriter::visitBinaryOperator(BinaryOperator &I) {
+       errorWithMessage("invalid operator type");
+     }
+ 
++    Out << BoolOperandCast;
+     writeOperandWithCast(I.getOperand(1), I.getOpcode());
+     if (NeedsClosingParens)
+       Out << "))";
+@@ -5467,13 +5594,16 @@ void CWriter::visitCallInst(CallInst &I) {
+   // parameter instead of passing it to the call.
+   const AttributeList &PAL = I.getAttributes();
+   bool isStructRet = I.hasStructRetAttr();
++  bool StructRetByteStore = false;
+   if (isStructRet) {
+     // The call names the type of the struct; the pointer has none, so its C
+     // expression may be a void pointer, a byte pointer or a variable of
+     // another type, such as the array or struct the result is an element of.
+-    writeMemoryAccess(I.getArgOperand(0), I.getParamStructRetType(0),
+-                      /*IsVolatile=*/false, statedParamAlignment(I, 0));
+-    Out << " = ";
++    StructRetByteStore = writeMemoryAccess(
++        I.getArgOperand(0), I.getParamStructRetType(0),
++        /*IsVolatile=*/false, statedParamAlignment(I, 0), /*IsStore=*/true);
++    if (!StructRetByteStore)
++      Out << " = ";
+   }
+ 
+   if (I.isTailCall())
+@@ -5564,6 +5694,8 @@ void CWriter::visitCallInst(CallInst &I) {
+     PrintedArg = true;
+   }
+   Out << ')';
++  if (StructRetByteStore)
++    Out << ')';
+ }
+ 
+ /// visitBuiltinCall - Handle the call to the specified builtin.  Returns true
+@@ -6088,25 +6220,45 @@ void CWriter::printGEPExpression(Value *Ptr, unsigned NumOperands,
+   Out << ')';
+ }
+ 
+-void CWriter::writeMemoryAccess(Value *Operand, Type *OperandType,
+-                                bool IsVolatile, unsigned Alignment /*bytes*/) {
++bool CWriter::writeMemoryAccess(Value *Operand, Type *OperandType,
++                                bool IsVolatile, unsigned Alignment /*bytes*/,
++                                bool IsStore) {
++  // A non-volatile access that C cannot write as a dereference of its own
++  // type, either below its alignment or to a local of another type, copies
++  // its bytes (defineByteAccess).
++  auto writeByteAccess = [&](bool AddressOf) {
++    headerUseByteAccess();
++    Out << (IsStore ? "__STORE_BYTES__(" : "__LOAD_BYTES__(");
++    printTypeName(Out, OperandType, false);
++    Out << ", ";
++    if (AddressOf) {
++      Out << "&";
++      writeOperandInternal(Operand);
++    } else {
++      writeOperand(Operand);
++    }
++    if (IsStore) {
++      Out << ", ";
++      return true;
++    }
++    Out << ")";
++    return false;
++  };
++
+   auto ActualType = tryGetTypeOfAddressExposedValue(Operand);
+   if (ActualType.has_value() && !IsVolatile) {
+-    if (ActualType.value() != OperandType) {
+-      Out << "*((";
+-      printTypeName(Out, OperandType, false);
+-      Out << "*)&";
+-    }
++    if (ActualType.value() != OperandType)
++      return writeByteAccess(/*AddressOf=*/true);
+     writeOperandInternal(Operand);
+-    if (ActualType.value() != OperandType) {
+-      Out << ")";
+-    }
+-    return;
++    return false;
+   }
+ 
+   bool IsUnaligned =
+       Alignment && Alignment < TD->getABITypeAlign(OperandType).value();
+ 
++  if (IsUnaligned && !IsVolatile)
++    return writeByteAccess(/*AddressOf=*/false);
++
+   if (IsUnaligned) {
+     headerUseUnalignedLoad();
+     Out << "__UNALIGNED_LOAD__(";
+@@ -6128,6 +6280,7 @@ void CWriter::writeMemoryAccess(Value *Operand, Type *OperandType,
+   if (IsUnaligned) {
+     Out << ")";
+   }
++  return false;
+ }
+ 
+ void CWriter::visitLoadInst(LoadInst &I) {
+@@ -6140,9 +6293,11 @@ void CWriter::visitLoadInst(LoadInst &I) {
+ void CWriter::visitStoreInst(StoreInst &I) {
+   CurInstr = &I;
+ 
+-  writeMemoryAccess(I.getPointerOperand(), I.getOperand(0)->getType(),
+-                    I.isVolatile(), I.getAlign().value());
+-  Out << " = ";
++  bool ByteStore =
++      writeMemoryAccess(I.getPointerOperand(), I.getOperand(0)->getType(),
++                        I.isVolatile(), I.getAlign().value(), /*IsStore=*/true);
++  if (!ByteStore)
++    Out << " = ";
+   Value *Operand = I.getOperand(0);
+   unsigned BitMask = 0;
+   if (IntegerType *ITy = dyn_cast<IntegerType>(Operand->getType()))
+@@ -6155,6 +6310,8 @@ void CWriter::visitStoreInst(StoreInst &I) {
+   writeOperand(Operand, BitMask ? ContextNormal : ContextCasted);
+   if (BitMask)
+     Out << ") & " << BitMask << ")";
++  if (ByteStore)
++    Out << ")";
+ }
+ 
+ void CWriter::visitFenceInst(FenceInst &I) {
+diff --git a/lib/Target/CBackend/CBackend.h b/lib/Target/CBackend/CBackend.h
+index bc951c0..52fb623 100644
+--- a/lib/Target/CBackend/CBackend.h
++++ b/lib/Target/CBackend/CBackend.h
+@@ -121,6 +121,7 @@ class CWriter : public FunctionPass, public InstVisitor<CWriter> {
+     bool Hidden : 1;
+     bool AttributeList : 1;
+     bool UnalignedLoad : 1;
++    bool ByteAccess : 1;
+     bool Aligns : 1;
+     bool FunctionAlign : 1;
+     bool NanInf : 1;
+@@ -158,6 +159,7 @@ class CWriter : public FunctionPass, public InstVisitor<CWriter> {
+   USED_HEADERS_FLAG(Hidden)
+   USED_HEADERS_FLAG(AttributeList)
+   USED_HEADERS_FLAG(UnalignedLoad)
++  USED_HEADERS_FLAG(ByteAccess)
+   USED_HEADERS_FLAG(Aligns)
+   USED_HEADERS_FLAG(FunctionAlign)
+   USED_HEADERS_FLAG(NanInf)
+@@ -253,8 +255,15 @@ private:
+ 
+   void writeOperandWithCast(Value *Operand, ICmpInst &I);
+   bool writeInstructionCast(Instruction &I);
+-  void writeMemoryAccess(Value *Operand, Type *OperandType, bool IsVolatile,
+-                         unsigned Alignment);
++  // A load prints an expression. A store prints either an lvalue, for the
++  // caller to follow with " = " and the value, or, when it returns true, the
++  // start of a __STORE_BYTES__ statement, for the caller to follow with the
++  // value and ")".
++  bool writeMemoryAccess(Value *Operand, Type *OperandType, bool IsVolatile,
++                         unsigned Alignment, bool IsStore = false);
++  void writeBranchCondition(Value *Condition);
++  bool isUnusedCallResult(const Instruction &I) const;
++  bool phiHasUndefinedIncoming(const PHINode &PN) const;
+ 
+   std::string InterpretASMConstraint(InlineAsm::ConstraintInfo &c);
+ 
