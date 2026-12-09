@@ -3963,6 +3963,14 @@ function _resolve_value_name(ex::Symbol, mod::Module, names::Set{Symbol})
     return GlobalRef(mod, ex)
 end
 
+# The type a free name denotes in the model module (`Float64`), or the name.
+function _resolve_type_name(ex::Symbol, mod::Module, names::Set{Symbol})
+    ex in names && return ex
+    isdefined(mod, ex) && isconst(mod, ex) && getfield(mod, ex) isa Type ||
+        return ex
+    return GlobalRef(mod, ex)
+end
+
 # The module a value path names (`LinearAlgebra` in `LinearAlgebra.I`), or
 # `nothing` when the path starts at a model name or names no module.
 function _value_path_module(ex, mod::Module, names::Set{Symbol})
@@ -3984,13 +3992,19 @@ end
 const _BINDING_VALUE_HEADS = (:comprehension, :generator, :->, :do, :let)
 
 function _resolve_module_calls(ex, mod::Module, names::Set{Symbol}, where;
-        values::Bool = true)
+        values::Bool = true, types::Bool = values)
     # Names only: an interpolated `missing` value compares as `missing`.
     if ex isa Symbol
         number = _base_number(ex, mod, names)
         number === nothing || return number
         _symbol_in(ex, (:nothing, :missing)) && !_symbol_in(ex, names) && return GlobalRef(Base, ex)
-        return values ? _resolve_value_name(ex, mod, names) : ex
+        values && return _resolve_value_name(ex, mod, names)
+        # A type is its type inside a lambda or generator too (`Float64[a, b]`
+        # in a cell `@scan` step), where names stay unresolved values only so
+        # that a local's property read (`carry.s_lag1`) is not a module path.
+        # Their locals shadow it. A submodel body resolves no free name
+        # (`types = false`): those refer to the calling program.
+        return types ? _resolve_type_name(ex, mod, names) : ex
     end
     ex isa Expr || return ex
     ex.head === :quote && return ex
@@ -4005,8 +4019,11 @@ function _resolve_module_calls(ex, mod::Module, names::Set{Symbol}, where;
     # `a <: b` and `a >: b` are the calls Julia lowers them to.
     _symbol_in(ex.head, (:<:, :>:)) && length(ex.args) == 2 &&
         (ex = Expr(:call, ex.head, ex.args...))
-    recur(a) = _resolve_module_calls(a, mod, names, where;
-        values = values && !(_symbol_in(ex.head, _BINDING_VALUE_HEADS)))
+    # A `let`'s bindings shadow a module type inside it, as a lambda's locals do.
+    scope = types && ex.head === :let ?
+        union(names, _lambda_assigned!(Set{Symbol}(), ex)) : names
+    recur(a) = _resolve_module_calls(a, mod, scope, where;
+        values = values && !(_symbol_in(ex.head, _BINDING_VALUE_HEADS)), types)
     # A keyword's name, and the shorthand `f(x; s)` for `s = s`, stay names.
     ex.head === :kw && length(ex.args) == 2 &&
         return Expr(:kw, ex.args[1], recur(ex.args[2]))
@@ -4048,11 +4065,11 @@ function _resolve_module_calls(ex, mod::Module, names::Set{Symbol}, where;
     if ex.head === :-> && length(ex.args) == 2
         inner = union(names, _lambda_locals(ex))
         return Expr(:->, Any[_resolve_module_calls(a, mod, inner, where;
-            values = false) for a in ex.args]...)
+            values = false, types) for a in ex.args]...)
     end
     if ex.head === :generator && length(ex.args) >= 2
         inner = union(names, _generator_binders(ex))
-        scoped(a, n) = _resolve_module_calls(a, mod, n, where; values = false)
+        scoped(a, n) = _resolve_module_calls(a, mod, n, where; values = false, types)
         # An iteration range is evaluated outside the generator's names.
         clause(c) = Meta.isexpr(c, :(=), 2) ?
             Expr(:(=), c.args[1], scoped(c.args[2], names)) : scoped(c, names)
@@ -13567,6 +13584,11 @@ _reads_module_value(ex, ctx) = _contains_module_call(ex) ||
         _def_reads_module(s, ctx),
         _value_symbols(ex)) ||
     _indexes_module_value(ex, ctx)
+# A tuple literal, named or not, is one Julia value of no proven shape, as a
+# vector literal (`Base.vect`, a module call) is: `sum((a, b))` reads it whole
+# (`_extract_summand`). A dotted call's argument list is no tuple value.
+_reads_tuple_literal(ex) = ex isa Expr && (ex.head === :tuple ||
+    any(_reads_tuple_literal, _is_dotted_call(ex) ? ex.args[2].args : ex.args))
 # `bt = f(x, a); bt[1]` indexes the call's result exactly as the inline
 # `f(x, a)[1]` does. The element has the function's own shape (a tuple
 # element may be a vector), so it is never a proven scalar offset.
@@ -13943,7 +13965,8 @@ function _extract_summand(pname, core, sign::Int, ctx)
         e = sign < 0 ? Expr(:call, :-, core) : core
         nm = _composed_scalar_leaf!(pname, e, ctx, Symbol[])
         if shape === :array || _reads_retained_cells(core, ctx) ||
-                (_reads_module_value(core, ctx) && !_is_bound_value_call(core))
+                ((_reads_module_value(core, ctx) || _reads_tuple_literal(core)) &&
+                    !_is_bound_value_call(core))
             return TermSpec(ComposedTerm, ColumnRef[],
                 (tree = nm, subs = Symbol[], scalars = [nm]), nm, nm), nothing
         end

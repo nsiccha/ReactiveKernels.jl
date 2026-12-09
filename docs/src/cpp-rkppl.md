@@ -94,9 +94,8 @@ of levels.
 Scalar priors of one family, such as `a ~ Normal(0, 1)` and `b ~ Normal(0, 2)`,
 share one prior: a plate over the parameters packed in a tuple, `(a, b)`, with
 settings in typed vector literals, `Float64[0.0, 0.0]` and `Float64[1.0, 2.0]`.
-Such a program translates from ReactiveKernels 0.1.573 ([C++ arrays](cpp-arrays.md));
-before that, `cpp_source` refused it with a `CppEmissionError` naming the
-settings.
+Such a program translates from ReactiveKernels 0.1.573
+([C++ arrays](cpp-arrays.md)).
 
 A vector literal the program defines, `v = [a, b]` or `v = Float64[a, b]`, or
 passes to a kernel, `f([a, b], [K])`, translates from ReactiveKernels 0.1.585
@@ -109,10 +108,11 @@ as in Julia.
 ## The data entry
 
 What binding computes from the data alone, the model's data-only definitions
-such as `lnrm`, every other entry takes as an input. The entry
-`want = :data` computes them in C++ from the data: call it once per data set,
-and pass what it returns to the entries that read the parameters. A model with
-no such definition has no data entry, and `want = :data` is refused.
+such as `lnrm`, and each likelihood's data-only normalizer, such as
+`_ppl_lnorm_y_resp` (ReactiveKernelsPPL 0.1.385 and later), every other entry
+takes as input. The entry `want = :data` computes them in C++: call it once
+per data set, and pass its results to the entries that read the parameters.
+A model with neither has no data entry, and `want = :data` is refused.
 Positions the model computes from the data, such as `1:n` in `z[1:n]`, are
 among these values: the data entry returns each as the vector of its
 positions, as binding holds it, and the other entries take it so. A data
@@ -193,7 +193,7 @@ native evaluation.
 
 `entry_data(plan)` is a binding's data as the entries take them, one named
 tuple in the order `cpp_header` declares them after `unconstrained`, with what
-binding computed last; `derived = false` leaves that out
+binding computed and the normalizers last; `derived = false` leaves those out
 (ReactiveKernelsPPL 0.1.380 and later). `entry_kernel(built, plan; want)` is
 the cut `cpp_entry` translates, as a kernel of `unconstrained` and that
 record:
@@ -210,7 +210,7 @@ every data set of the program. Differentiate it with respect to
 from another kernel: that kernel's `cpp_source` translates the call, the data
 crossing as one record ([Aggregate C records](cpp-aggregate.md)).
 `want = :data` takes `entry_data(plan; derived = false)` and returns what
-binding computes. A program value named `data` is refused; pass another
+the data entry computes. A program value named `data` is refused; pass another
 `record` name. The kernel is built with
 `ReactiveKernels.record_input(spec, name => fields)`, which takes any
 kernel's inputs as the fields of one record.

@@ -42,6 +42,10 @@ end
 _cpp_portable_runtime() = _cpp_inline_hint() * raw"""
 #ifndef REACTIVEKERNELS_CPP_PORTABLE_RUNTIME_HPP
 #define REACTIVEKERNELS_CPP_PORTABLE_RUNTIME_HPP
+// The header of every standard facility the runtime or emitted code names:
+// libc++ declares each in its own header only, where libstdc++ also brings
+// `std::max` in through `<cmath>`.
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>

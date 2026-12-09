@@ -5485,6 +5485,82 @@ function _jax_elementwise_call(ctx::_JaxContext, ::typeof(fma), args::Vector{_Py
     _jax_result(fma, args, name * "(" * _jax_args(args) * ")")
 end
 
+# Julia's integer shifts `x << n`, `x >> n` and `x >>> n`, as `_cpp_shift`
+# translates them for C++: a count at or beyond the width of `x` shifts every
+# bit out (`<<` and `>>>` give 0, `>>` the sign, which is 0 for an unsigned
+# integer), and a negative count shifts the other way. `>>>` shifts in zeros
+# whatever the sign. Operands known while tracing (a literal, a size) are
+# shifted as Python integers, so the value stays static and can size an array
+# (`zeros((1 << depth) - 1)`); others elementwise in JAX (NumPy in host
+# preparation), so a broadcast `x .<< n` translates too.
+const _JAX_SHIFT_TYPES = (Int8, Int16, Int32, Int64, UInt8, UInt16, UInt32, UInt64)
+const _JAX_SHIFT_STATIC = raw"""
+def _rk_shift_int(x, n, kind, bits, signed):
+    # Julia's `x << n`, `x >> n` or `x >>> n` (`kind`) of integers known while
+    # tracing, `x` of `bits` bits: Python integers, so the value stays static.
+    x, n = int(x), int(n)
+    if n < 0:
+        kind, n = (">>" if kind == "<<" else "<<"), -n
+    if kind == ">>" and signed:
+        return x >> n
+    mask = (1 << bits) - 1
+    if n >= bits:
+        r = 0
+    elif kind == "<<":
+        r = (x << n) & mask
+    else:
+        r = (x & mask) >> n
+    return r - (1 << bits) if signed and r >> (bits - 1) else r
+"""
+const _JAX_SHIFT = raw"""
+def _rk_shift(x, n, kind, dtype):
+    # Julia's `x << n`, `x >> n` or `x >>> n` (`kind`) of integers, `x` of
+    # dtype `dtype`, elementwise. Every count is clipped below the width
+    # before it is shifted by, so no shift is out of range.
+    x = jnp.asarray(x, dtype=dtype)
+    n = jnp.asarray(n)
+    bits = jnp.iinfo(x.dtype).bits
+    if jnp.issubdtype(n.dtype, jnp.signedinteger):
+        negative = n < 0
+        # |n|, less one where n is negative: `~n` is `-n - 1`, which never overflows.
+        m = jnp.where(negative, ~n, n)
+        out = jnp.where(negative, m >= bits - 1, m >= bits)
+        k = jnp.minimum(m, bits) + negative
+    else:
+        negative = jnp.zeros(jnp.shape(n), dtype=bool)
+        out = n >= bits
+        k = jnp.minimum(n, bits)
+    k = jnp.where(out, 0, k).astype(x.dtype)
+    left = ~negative if kind == "<<" else negative
+    shifted_left = jnp.where(out, 0, jnp.left_shift(x, k))
+    if kind != ">>>" and jnp.issubdtype(x.dtype, jnp.signedinteger):
+        shifted_right = jnp.right_shift(x, jnp.where(out, bits - 1, k))
+    else:
+        # Unsigned bits shift in zeros.
+        u = jnp.dtype("uint%d" % bits)
+        shifted_right = jnp.where(out, 0, jnp.right_shift(x.astype(u), k.astype(u)).astype(x.dtype))
+    return jnp.where(left, shifted_left, shifted_right)
+"""
+function _jax_shift(ctx::_JaxContext, f, args::Vector{_PyVal})
+    length(args) == 2 || return nothing
+    x, n = args
+    X = x.T
+    X in _JAX_SHIFT_TYPES && n.T in _JAX_SHIFT_TYPES || return nothing
+    kind = repr(string(f))
+    if x.static && n.static
+        name = _jax_helper!(ctx, "_rk_shift_int", _JAX_SHIFT_STATIC)
+        return _jax_result(f, args, name * "(" * x.code * ", " * n.code * ", " * kind * ", " *
+            string(8 * sizeof(X)) * ", " * (X <: Signed ? "True" : "False") * ")")
+    end
+    name = _jax_helper!(ctx, "_rk_shift", _JAX_SHIFT)
+    dtype = ctx.host === nothing ? _jax_dtype(X) : _host_dtype(X)
+    _jax_result(f, args, name * "(" * x.code * ", " * n.code * ", " * kind * ", " * dtype * ")")
+end
+for f in (<<, >>, >>>)
+    @eval _jax_elementwise_call(ctx::_JaxContext, ::typeof($f), args::Vector{_PyVal}) =
+        _jax_shift(ctx, $f, args)
+end
+
 function _jax_elementwise_name(ctx::_JaxContext, f, args::Vector{_PyVal})
     length(args) == 2 && haskey(_JAX_BINARY_NAMES, f) && return _JAX_BINARY_NAMES[f]
     translation = _jax_elementwise(f)

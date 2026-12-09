@@ -1657,6 +1657,14 @@ function _cpp_call(ctx, f, args)
     f === _native_exp && return _cpp_call(ctx, exp, args)
     f === Base.add_sum && return _cpp_call(ctx, +, args)
     f === Base.mul_prod && return _cpp_call(ctx, *, args)
+    # The optional sum producer of a port that also has a direct formula
+    # (`_grouped_sum`): without bound data the planner may choose it for an
+    # entry, as for the fused Binomial form whose coefficient the entry takes
+    # as an input. It is the sum of its rows, plus its offset.
+    if f === _grouped_sum
+        total = _cpp_call(ctx, sum, Any[first(args)])
+        return length(args) == 1 ? total : _cpp_call(ctx, +, Any[total, args[2]])
+    end
     f in (_native_broadcasted, Base.Broadcast.broadcasted) &&
         return _CppBroadcast(first(args), args[2:end])
     f in (_native_broadcast_materialize, Base.materialize) &&
