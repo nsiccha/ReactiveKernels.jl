@@ -16,6 +16,19 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.593
+
+`cpp_r_bindings` reads a named input list in one pass. Each binding now finds
+the entry's inputs, and the fields of a nested tuple or named tuple, by binary
+search in a sorted table of their names, once per name in the list. Bindings
+from earlier versions scanned the list's names once per port. That cost grew
+with the square of the input count: 40–45 µs per call for EpiNow2's 95-input
+density, more than its gradient, against 3.5–8.3 µs now. The unnamed form in
+the entry's order takes 2.5–6.7 µs. Results are unchanged. A list that lacks an
+input is now refused before any input is converted, with the same message.
+The runtime's `rk_r_inputs` replaces `rk_r_input`, `rk_r_member` and
+`rk_r_list`. Regenerate the bindings to get it. Test: `test/test_cpp_bindings.jl`.
+
 ## 0.1.592
 
 On Julia 1.12 and later, `cpp_source` translates a kernel's `for` loop again,
