@@ -16,7 +16,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.1.607
+## 0.1.611
 
 `jax_source` translates anonymous functions (`i -> ...`, `(i,) -> ...`,
 `(i::T) -> ...`, multi-argument, zero-argument, `function (args...) ... end`,
@@ -41,6 +41,108 @@ or plain helper — as well as inline or local-variable lambda broadcasts and
   the construct without leaking `<lambda>` into emitted Python.
   (`test/test_jax_lambdas.jl`, `test/test_jax_host_constructs.jl`,
   `packages/ReactiveKernelsPPL/test/test_lambda_arguments.jl`.)
+
+## 0.1.610
+
+A `@kernel` object, such as the distribution law `lognormal` or `normal`,
+called with values outside a kernel body is a value: `lognormal(1.0, 0.5)`, or
+`gamma(; shape = 2.5, scale = 1.5)` for a named binding, returns the object's
+`KernelObjectValue` of the parameters it was called with.
+A function takes it as any value. The value holds its parameters alone, so it
+is a plain record (`isbits` for numbers), and the object is its type:
+`d.location` reads a parameter, `d.object` is the object `@kernel` defined,
+and `KernelObjectValue{typeof(lognormal)}` selects a method. `d.cdf(x)` runs the
+endpoint at the value's parameters: the endpoint's planned recipes, compiled
+for the value's type as a `@traceable` method compiles `lognormal(a,
+b).cdf(x)`, so the call is concretely typed, looks up no kernel at run time and
+differentiates as ordinary code. Each `@kernel` object, method-bearing or a
+specialization (`@kernel normal = location_scale(standard_normal)`), defines
+that compiled call and its type's object where it is defined; a
+specialization's values bind its parameters, not its bound kernel ports. Two
+`@kernel` objects of one type that differ are refused where the second is
+defined. A value of an object bound without `@kernel` refuses a native
+endpoint call. A kernel recipe may construct a value and pass it to a
+`@traceable` method or a method whose source a provider supplies:
+`jax_source` and `cpp_source` translate the value as the
+record of its parameters, read its parameters as fields, and translate an
+endpoint call as a call of that endpoint's kernel. Before, such a call raised
+`ArgumentError: kernel object :lognormal has 0 unbound kernel port(s), but
+received 2`. Calling an object with kernels still binds its kernel-valued
+ports, and `object(; have, want)` is still its graph view; a call mixing
+kernels and values is refused. Julia compiles that call when the call is
+first made, where it forbids reading compiled code, so the kernels it prepares
+are checked at the `:values` level of `type_stability_level`; the `:rk` and
+`:all` levels cannot apply there.
+
+`cpp_source` gives a message a C++ type, so a conditional can select an
+exception's message (`throw(DomainError(x, c ? "a" : "b"))`): `rk_cpp::message`
+in the portable runtime and `std::string` with exceptions. Before, emission
+raised `CppEmissionError: no C++ representation of String yet`.
+## 0.1.609
+
+`cpp_source` and `jax_source` translate AbstractFFTs' one-dimensional
+transforms of a vector, with the new `ReactiveKernelsAbstractFFTsExt`:
+`rfft(x)`, `irfft(X, d)`, `brfft(X, d)`, `fft(z)`, `ifft(z)` and `bfft(z)` of
+Float64 or Float32 (complex for the inverses). C++ computes them in both
+runtimes with pocketfft (BSD-3-Clause), whose header-only C++ branch
+`src/pocketfft/` vendors unchanged at `2b80f5e8`. A source that transforms
+carries the header inline after its license notice, so it compiles with no
+include path; a source without a transform is unchanged. A WebAssembly module
+of one links wasi-sdk's `libc++.a`, `libc++abi.a` and compiler-rt builtins. Every length costs
+O(n log n), primes included, so a convolution written as
+`irfft(rfft(a) .* rfft(b), N)` no longer needs the O(n^2) direct sum in C++.
+JAX calls `jnp.fft`. The checks are native Julia's with FFTA: an empty
+vector, or `d < 1`, is status 1 (DimensionMismatch), and an `X` whose length
+is not `d >> 1 + 1` is status 10 (AssertionError).
+
+`ComplexF64` and `ComplexF32` values are `std::complex` in C++, as scalars and
+vector elements in both runtimes: `+`, `-`, `*`, division by a real number,
+`==`, `!=`, `real`, `imag`, `conj`, `abs2`, `abs`, `Complex(re, im)`,
+`complex`, conversions, `zero` and `one` follow Julia's formulas. Division by
+a complex number and complex elementary functions raise `CppEmissionError`.
+`jax_source` translates `real`, `imag`, `conj`, `abs2` and `Complex(re, im)`
+of complex arrays; `abs2` of a complex number was `jnp.square` before.
+
+A C++ gradient through a transform waits on static Enzyme, which stops in
+pocketfft today (`benchmark/cpp_fft_enzyme/`). Guide:
+`docs/src/cpp-fourier.md`; tests: `test/test_cpp_fft.jl`.
+
+## 0.1.608
+
+A native program reads rows of a table at an index in place when it multiplies
+them by a matrix and sums each row: `vec(sum(A .* table[k, :]; dims=2))`, also
+`sum(table[k, :] .* A; dims=2)`, `dropdims(…; dims=2)` or the product on a line
+of its own, when nothing else reads the gathered rows or their product.
+`prepare`, `prepare_nonallocating` and the kernels they call compute it as one
+loop over the rows with the same values, bit for bit, and a non-allocating
+program fills it into a buffer it reuses. Ordinary reverse mode differentiates
+that loop, adding each row's cotangent into the table row it read. Before, the
+program copied the gathered rows and their product on every call, and reverse
+mode kept both: BayesianRegressionModels' grouped HSGP term (`hsgp(t; by = g)`)
+is this shape. On 5,000 rows of 40 columns in 40 groups, Enzyme Reverse
+through a non-allocating kernel went from 3.3 ms and 3.2 MB per gradient to
+0.12 ms and 32 bytes, and its value from 0.27 ms and 1.6 MB to 0.07 ms and
+16 bytes (snag `native-gradient-d1cad062`,
+`test/test_nonallocating_gathered_row_sums.jl`).
+The position residual's loop (`prepare_batched`) is the same, now row by row.
+A value a plate cell reads at its own rows, other element or index types,
+offset axes, a one-row matrix and mismatched sizes keep the literal operations;
+source emitters (`jax_source`, `cpp_source`, `js_source`) are unchanged.
+
+## 0.1.607
+
+A non-allocating program types a lazy branch's value by Julia's inference of
+the whole branch, narrowed by what its arms compute, instead of joining its two
+arms. When the argument types decide the condition
+(`typeof(past) <: AbstractMatrix ? f(past) : g(past)`), the arm they rule out
+need not type for those arguments: its `Any` no longer widens the branch's
+value, so the values read from it stay concretely typed and a plate over them
+keeps a typed lane slot. Before, such a program warned that
+`ReactiveKernels._lane_acquire` is not type stable, and
+`type_stability = :error` refused it, although the kernel itself was type
+stable. BayesianRegressionModels' multi-patch renewal models hit this through
+the `renewal` operator, whose entry branches on the type of `past`
+(`test/test_branch_regions_nonallocating.jl`).
 
 ## 0.1.606
 

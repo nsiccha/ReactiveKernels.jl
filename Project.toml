@@ -1,7 +1,7 @@
 name = "ReactiveKernels"
 uuid = "78e9f072-d36b-4c73-b7a3-751b0eb26cf9"
 authors = ["Nikolas Siccha <nikolassiccha@gmail.com>"]
-version = "0.1.607"
+version = "0.1.611"
 
 [deps]
 DiffRules = "b552c78f-8df3-52c6-915a-8e097449b14b"
@@ -21,6 +21,7 @@ RuntimeGeneratedFunctions = "7e49a35a-f44a-4d26-94aa-eba1b4ca6b47"
 SLEEFPirates = "476501e8-09a2-5ece-8869-fb82de89a1fa"
 
 [weakdeps]
+AbstractFFTs = "621f4979-c628-5d54-868e-fcf4e3e8185c"
 ChainRulesCore = "d360d2e6-b24c-11e9-a2a3-2a2ae2dbcce4"
 Enzyme = "7da242da-08ed-463a-9acd-ee780be4f1d9"
 Enzyme_jll = "7cc45869-7501-5eee-bdea-0790c847d4ef"
@@ -34,6 +35,7 @@ SpecialFunctions = "276daf66-3868-5448-9aa4-cd146d93841b"
 Statistics = "10745b16-79ce-11e8-11f9-7d13ad32a3b2"
 
 [extensions]
+ReactiveKernelsAbstractFFTsExt = "AbstractFFTs"
 ReactiveKernelsBDFExt = ["OrdinaryDiffEqBDF", "SciMLBase", "SciMLSensitivity"]
 ReactiveKernelsChainRulesCoreExt = "ChainRulesCore"
 ReactiveKernelsEnzymeExt = "Enzyme"
@@ -52,6 +54,7 @@ LMDB = {url = "https://github.com/nsiccha/LMDB.jl.git", rev = "029c338dab880bae3
 OutputSignatures = {url = "https://github.com/nsiccha/OutputSignatures.jl.git", rev = "3bfb4c247fb349e0c209cad5e9af61da9d68a72d"}
 
 [compat]
+AbstractFFTs = "1"
 ChainRulesCore = "1"
 DiffRules = "1.15"
 DifferentiationInterface = "0.7"
@@ -60,6 +63,7 @@ Eigen_jll = "5.0.1"
 Enzyme = "0.13"
 EnzymeCore = "0.8.1"
 Enzyme_jll = "0.0.0 - 0.0.301, 0.0.303 - 0.0"
+FFTA = "0.3"
 InverseFunctions = "0.1"
 LambertW = "1"
 LMDB = "3"
@@ -83,11 +87,13 @@ StatsFuns = "2.3"
 julia = "1.10"
 
 [extras]
+AbstractFFTs = "621f4979-c628-5d54-868e-fcf4e3e8185c"
 BenchmarkTools = "6e4b80f9-dd63-53aa-95a3-0cdb28fa8baf"
 ChainRulesCore = "d360d2e6-b24c-11e9-a2a3-2a2ae2dbcce4"
 Distributions = "31c24e10-a181-5473-b8eb-7969acd0382f"
 Eigen_jll = "bc6bbf8a-a594-5541-9c57-10b0d0312c70"
 Enzyme = "7da242da-08ed-463a-9acd-ee780be4f1d9"
+FFTA = "b86e33f2-c0db-4aa1-a6e0-ab43e668529e"
 InteractiveUtils = "b77e0a4c-d291-57a0-90e8-8db25a27a240"
 LambertW = "984bce1d-4616-540c-a9ee-88d1112d94c9"
 LMDB = "11f193de-5e89-5f17-923a-7d207d56daf9"
@@ -105,4 +111,4 @@ TOML = "fa267f1f-6049-4f14-aa54-33bafae1ed76"
 Test = "8dfed614-e22c-5e08-85e1-65c5234f0b40"
 
 [targets]
-test = ["BenchmarkTools", "ChainRulesCore", "Distributions", "Eigen_jll", "Enzyme", "InteractiveUtils", "LambertW", "Libdl", "LinearAlgebra", "Pkg", "SHA", "SparseArrays", "SpecialFunctions", "StableRNGs", "StaticArrays", "Statistics", "TOML", "Test"]
+test = ["AbstractFFTs", "BenchmarkTools", "ChainRulesCore", "Distributions", "Eigen_jll", "Enzyme", "FFTA", "InteractiveUtils", "LambertW", "Libdl", "LinearAlgebra", "Pkg", "SHA", "SparseArrays", "SpecialFunctions", "StableRNGs", "StaticArrays", "Statistics", "TOML", "Test"]

@@ -93,6 +93,35 @@ end
     total = k > 0 ? lane_inner(u, rows) : 0.0
 end
 
+# One entry over two argument forms, the branch decided by the argument
+# types: for a matrix `x` the else arm is ruled out, and it cannot be typed
+# there (a matrix has no `x(i)`). The plate over the branch's result reads it
+# concretely all the same.
+@kernel column_weights(x, w) = begin
+    out = plate(1:size(x, 2)) do j
+        sum(w[i] * x[i, j] for i in 1:size(x, 1); init = 0.0)
+    end
+    return out
+end
+@kernel called_weights(x, w) = begin
+    out = plate(eachindex(w)) do i
+        w[i] * x(i)
+    end
+    return out
+end
+@kernel decided(x, w) = begin
+    v = typeof(x) <: AbstractMatrix ? column_weights(x, w) : called_weights(x, w)
+    return v
+end
+@kernel decided_steps(x, w) = begin
+    v = decided(x, w)
+    steps = plate(eachindex(v)) do j
+        j == 1 ? v[1] : v[j] - v[j - 1]
+    end
+    total = sum(steps .* steps)
+    return total
+end
+
 weights(n) = collect(n:-1:1)
 reference(xs, k) = k <= 2 ? sum(weights(length(xs)) .* log.(xs .+ 1)) :
     2 * sum(weights(length(xs)) .* (xs .+ 1) .^ 2)
@@ -179,6 +208,26 @@ end
         @test value == 0.0
         @test g == zeros(3)
     end
+end
+
+@testset "a branch decided by the argument types keeps its result typed" begin
+    # Its value takes the type inference gives the whole branch, not the join
+    # with the arm it rules out, which was `Any` here: every value read from
+    # the branch lost its type, and the plate over it kept an untyped lane
+    # slot, which a strict preparation refused (snag built-and-evalua-01aba0ef).
+    x = [0.5 -1.0 2.0 0.25; 1.5 0.75 -0.5 1.0; -0.25 2.0 1.0 0.5]
+    w = [0.3, -0.7, 1.1]
+    D = [i == j ? 1.0 : i == j + 1 ? -1.0 : 0.0 for i in 1:4, j in 1:4]
+    total(w) = sum(abs2, D * (x' * w))
+    @test regions(prepare(decided)) == 1
+    run = prepare_nonallocating(decided_steps, x, w; type_stability = :error)
+    @test run(x, w) ≈ total(w)
+    @test bytes(run, x, w) == 0
+    prep = prepare_ad(run, BACKEND, x, w; active = :w)
+    g = zero(w)
+    value, _ = ad_value_and_gradient!(prep, g, x, w)
+    @test value ≈ total(w)
+    @test g ≈ 2 .* (x * (D' * (D * (x' * w))))
 end
 
 @testset "an arm's inner plates keep their plate lanes" begin

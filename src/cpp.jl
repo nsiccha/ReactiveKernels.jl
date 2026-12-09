@@ -21,10 +21,13 @@ _cpp_common_owned(T, values) = _cpp_is_record(T) ?
     ntuple(i -> _cpp_common_owned(_cpp_record_type(T, i), [_cpp_field_owned(v, i) for v in values]),
            length(_cpp_record_types(T))) :
     all(values)
-# A value held as a `std::tuple`: a tuple or named tuple, its own fields, or a
+# A value held as a `std::tuple`: a tuple or named tuple, its own fields; a
+# kernel object's value, its parameters (`_cpp_kernel_object_value`); or a
 # factorization, its factors (`_cpp_factor_types`, cpp_linalg.jl).
-_cpp_is_record(T) = T <: Union{Tuple,NamedTuple} || _cpp_factor_types(T) !== nothing
-_cpp_record_types(T) = T <: Union{Tuple,NamedTuple} ? fieldtypes(T) : _cpp_factor_types(T)
+_cpp_is_record(T) = T <: Union{Tuple,NamedTuple} || T <: KernelObjectValue ||
+    _cpp_factor_types(T) !== nothing
+_cpp_record_types(T) = T <: Union{Tuple,NamedTuple} ? fieldtypes(T) :
+    T <: KernelObjectValue ? fieldtypes(T.parameters[2]) : _cpp_factor_types(T)
 _cpp_record_type(T, i) = _cpp_record_types(T)[i]
 _cpp_tuple(values) = _CppValue("std::make_tuple(" * join((v.code for v in values), ", ") * ")",
     Tuple{(v.T for v in values)...}, Tuple(v.owned for v in values))
@@ -187,7 +190,12 @@ function _cpp_type(T)
     T === UInt64 && return "uint64_t"
     T === UInt32 && return "uint32_t"
     T === Bool && return "bool"
+    T === ComplexF64 && return "std::complex<double>"
+    T === ComplexF32 && return "std::complex<float>"
     T === Nothing && return "void"
+    # A message (`_cpp_literal`), such as one a conditional selects for an
+    # exception; the portable runtime holds its literal (`rk_cpp::message`).
+    T === String && return "std::string"
     T <: AbstractUnitRange && return "rk_cpp::range"
     (T <: AbstractMatrix || _cpp_is_qr_q(T)) && return "rk_cpp::matrix<" * _cpp_type(eltype(T)) * ">"
     T <: AbstractVector && return "std::vector<" * _cpp_type(eltype(T)) * ">"
@@ -211,6 +219,7 @@ function _cpp_literal(ctx, x)
         x isa Float32 && (code = "static_cast<float>(" * code * ")")
         return _CppValue(code, typeof(x))
     end
+    x isa Complex && return _cpp_complex_literal(ctx, x)
     x === nothing && return _CppValue("", Nothing)
     if x isa String
         literal = _cpp_string_literal(x)
@@ -1357,6 +1366,8 @@ function _cpp_expr(ctx, ex)
     ex isa Expr || return _cpp_literal(ctx, ex)
     if ex.head === :call
         f = _cpp_expr(ctx, ex.args[1])
+        f isa Union{_KernelObjectSkeleton,KernelObjectSpec} &&
+            return _cpp_kernel_object_call(ctx, f, ex.args[2:end])
         if f === Val && length(ex.args) == 2 && ex.args[2] isa Integer
             return Val(ex.args[2])
         end
@@ -1708,6 +1719,7 @@ end
 # factor (`_cpp_factor_field`, cpp_linalg.jl): the element at its position.
 function _cpp_field(ctx, value::_CppValue, field::Symbol)
     _cpp_is_bottom(value) && return _cpp_bottom!(ctx, value)
+    value.T <: KernelObjectValue && return _cpp_kernel_object_field(ctx, value, field)
     i = value.T <: NamedTuple ? findfirst(==(field), fieldnames(value.T)) :
         _cpp_factor_types(value.T) !== nothing ? _cpp_factor_field(ctx, value.T, field) :
         _cpp_error(ctx, "field access on ", value.T)
@@ -1717,6 +1729,78 @@ function _cpp_field(ctx, value::_CppValue, field::Symbol)
 end
 _cpp_call(ctx, ::_RecordField{Name}, args) where {Name} =
     _cpp_field(ctx, _cpp_value(ctx, only(args)), Name)
+
+# A kernel object called with values (`lognormal(mu, s)`,
+# `gamma(; shape, scale)`): its `KernelObjectValue`, the `std::tuple` of its
+# parameters. The emission keeps the object under the value's type, so a
+# function the value is passed to reads `d.location` as the tuple's element
+# and `d.cdf(x)` as a call of the endpoint's kernel over the parameters.
+struct _CppKernelObjectEndpoint
+    spec::KernelSpec
+    parameters::Vector{_CppValue}
+end
+function _cpp_kernel_object_call(ctx, f, arguments)
+    positional, names, named = Any[], Symbol[], Any[]
+    for a in arguments
+        for p in (a isa Expr && a.head === :parameters ? a.args : (a,))
+            p isa Symbol && a isa Expr && a.head === :parameters && (p = Expr(:kw, p, p))
+            if p isa Expr && p.head === :kw && p.args[1] isa Symbol
+                push!(names, p.args[1])
+                push!(named, p.args[2])
+            else
+                a isa Expr && a.head === :parameters && _cpp_error(ctx,
+                    "the kernel object `", f, "` takes named parameters as `name = value`")
+                push!(positional, p)
+            end
+        end
+    end
+    isempty(named) || isempty(positional) || _cpp_error(ctx, "the kernel object `", f,
+        "` called with both positional and named parameters")
+    any(n -> n === :have || n === :want, names) && _cpp_error(ctx,
+        "the graph view of the kernel object `", f, "` is not a value")
+    values = Any[]
+    for x in (isempty(named) ? positional : named)
+        v = _cpp_expr(ctx, x)
+        _cpp_is_bottom(v) && return _cpp_bottom!(ctx, v)
+        push!(values, v)
+    end
+    _cpp_kernel_object_value(ctx, f,
+        isempty(named) ? _kernel_object_parameter_names(f) : Tuple(names), values)
+end
+function _cpp_kernel_object_value(ctx, f, names, args)
+    values = _CppValue[]
+    for a in args
+        a isa _CppValue || _cpp_error(ctx, "the kernel object `", f, "` called with `", a,
+            "`: a kernel-valued port is not translated")
+        push!(values, a)
+    end
+    names isa Tuple{Vararg{Symbol}} && length(names) == length(values) ||
+        _cpp_error(ctx, "the kernel object `", f, "` called with ", length(values),
+                   " value(s); its parameters are ",
+                   names === nothing ? "named only" : join(names, ", "))
+    O = typeof(f)
+    known = get!(ctx.helpers.cache, (:kernel_object, O), f)
+    known === f || _cpp_error(ctx, "two different kernel objects of type `", O, "` in one emission")
+    tuple = _cpp_tuple(values)
+    _CppValue(tuple.code, KernelObjectValue{O,NamedTuple{names,tuple.T}}, tuple.owned)
+end
+function _cpp_kernel_object_field(ctx, value::_CppValue, field::Symbol)
+    O, P = value.T.parameters
+    names = fieldnames(P)
+    i = findfirst(==(field), names)
+    i === nothing || return _CppValue("std::get<$(i-1)>(" * value.code * ")", fieldtype(P, i),
+                                      _cpp_field_owned(value.owned, i))
+    object = get(ctx.helpers.cache, (:kernel_object, O), nothing)
+    object === nothing && _cpp_error(ctx, "the kernel object of a `", value.T,
+                                     "` value constructed outside this emission")
+    spec = try
+        _kernel_object_value_endpoint(object, names, field)
+    catch err
+        err isa ArgumentError || rethrow()
+        _cpp_error(ctx, err.msg)
+    end
+    _CppKernelObjectEndpoint(spec, _CppValue[_cpp_kernel_object_field(ctx, value, n) for n in names])
+end
 
 function _cpp_call(ctx, ::_AliasInputs{Names}, args) where {Names}
     values = _cpp_value.(Ref(ctx), args)
@@ -1755,6 +1839,9 @@ end
 
 function _cpp_call(ctx, f, args)
     f isa _CppValue && _cpp_error(ctx, "runtime callable arguments are not translated yet")
+    f isa Union{_KernelObjectSkeleton,KernelObjectSpec} &&
+        return _cpp_kernel_object_value(ctx, f, _kernel_object_parameter_names(f), args)
+    f isa _CppKernelObjectEndpoint && return _cpp_call(ctx, f.spec, Any[f.parameters; args])
     f isa _TypeOperation && return _cpp_call(ctx, _type_operation_type(f), args)
     f === _native_mul && return _cpp_call(ctx, *, args)
     f === _native_exp && return _cpp_call(ctx, exp, args)
@@ -2860,6 +2947,8 @@ end
 
 include("cpp_loops.jl")
 include("cpp_portable.jl")
+include("cpp_complex.jl")
+include("cpp_fft.jl")
 include("cpp_errors.jl")
 include("cpp_arrays.jl")
 include("cpp_abi.jl")

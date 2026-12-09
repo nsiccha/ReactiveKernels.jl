@@ -163,13 +163,20 @@ and Clang compile without a warning under those flags, which computes the
 same values in machine code within 1% of the size:
 
 - The variable of a call result that nothing reads, memset's for example, is
-  declared possibly unused. memset, memcpy and memmove come from
-  `<string.h>` instead of a declaration with LLVM's types, which Clang calls
-  an incompatible redeclaration of a library function.
-- An instruction that nothing uses and that has no effect is not written.
-  llvm-cbe leaves such instructions when it erases an `llvm.assume`: the
-  comparison assumed, and the values only that comparison read, such as an
-  index an Enzyme gradient loads from its cache and assumes is not zero.
+  declared possibly unused. `memset`, `memcpy`, `memmove` and `memcmp` come
+  from `<string.h>`, and `malloc`, `calloc`, `realloc`, `aligned_alloc`,
+  `free`, `abort`, `exit` and `_Exit` come from `<stdlib.h>`, instead of
+  declarations with LLVM's types, which Clang calls an incompatible
+  redeclaration of a library function (including on Darwin, where `uint64_t`
+  is `unsigned long long` while `size_t` is `unsigned long`, and where a
+  bare `free` or `abort` would also clash with Windows `dllimport`).
+  `defineTrap` omits its bare `extern void abort(void);` under `__GNUC__`
+  and includes `<stdlib.h>` on other compilers.
+- An instruction that nothing live uses and that has no effect is not
+  written, including cyclic phi webs left without a live reader after
+  llvm-cbe erases an `llvm.assume`: the comparison assumed, the values only
+  that comparison read (such as an index an Enzyme gradient loads from its
+  cache and assumes is not zero), and any dead phi cycle carrying them.
 - A phi that takes `undef` or `poison` on one edge leaves its temporary unset
   on that path. The temporary is initialized with itself, the idiom GCC and
   Clang take for a value left indeterminate on purpose, and its address is
@@ -201,33 +208,67 @@ can:
   the start of its block.
 - A phi shares one variable with its incoming instructions when no two of
   them, nor of the values already sharing with any of them, are live at once
-  (Boissinot et al., CGO 2009). On an edge where the phi takes a constant or
-  an argument, the edge sets that variable.
+  (Boissinot et al., CGO 2009), keeping a two-statement `insertelement` or
+  `insertvalue` separate from any value read only in its element/field
+  update from a different base operand. When an `insertelement`,
+  `insertvalue`, or zero-index `getelementptr` shares its variable with its
+  base operand, the redundant whole-value self-assignment is omitted. On an
+  edge where the phi takes a constant or an argument, the edge sets that
+  variable.
 
 The export's C then takes 30.8 MB (gzip -9 1.98 MB instead of 3.73 MB). GCC
 compiles it in the same time with 15% less memory, to the same machine code
 size, and it computes the same bits at every point checked.
+
+llvm-cbe holds a vector of integers in a struct of unsigned C integers, and
+upstream's helpers computed the signed vector operations on those: in
+`<2 x i64>`, `sdiv` of -7 by 2 gave 9223372036854775804 where LLVM gives -3,
+`srem` and `ashr` were as wrong, and so were the signed comparisons. A vector
+`sext` zero-extended its elements, `sitofp` made a negative element a large
+positive number, and `fptosi` converted a negative value to an unsigned
+integer, which C leaves undefined. `llvm-cbe-signed-vectors.patch` reads each
+element of these as the signed C integer of its width, as the scalar forms
+do, and compares a vector of pointers as integers, as the scalar comparison
+does. Vectors of `i1` are left as the scalar `i1` is: those signed operations
+are a separate defect of both.
+
+Upstream llvm-cbe printed a `double` or `float` constant without a fraction as
+an integer. `-0.0` became `-0`, which C reads as the integer zero, so a
+negative zero was returned, added, stored and selected as +0.0, and a
+`double` such as `1.0` passed to a variadic function was an `int`. It printed
+a `float` constant as the shortest decimal that reads back as that float but
+without a suffix, so C read a double, and a `float` compared with it, which
+the C compares in `double`, was compared with another value: `x == 0.1f` was
+false for the float nearest 0.1. `llvm-cbe-fp-constants.patch` writes every
+finite constant as a floating constant of its own type (`-0.0`, `1.0`,
+`0.100000001f`). In EpiNow2's export it changes nothing but this text, and
+the results are the same bits.
 
 For Clang C compilation or C23, apply the accompanying
 `llvm-cbe-compat.patch` to that CBE revision, then `llvm-cbe-freeze.patch`,
 `llvm-cbe-bit-counts.patch`, `llvm-cbe-int-widths.patch`,
 `llvm-cbe-bool-vectors.patch`, `llvm-cbe-aggregate-chains.patch`,
 `llvm-cbe-fpclass.patch`, `llvm-cbe-lowered-prototypes.patch`,
-`llvm-cbe-thread-locals.patch`, `llvm-cbe-int128.patch` and
-`llvm-cbe-warnings.patch` in any order, then `llvm-cbe-phi-coalescing.patch`,
-which needs the compat, freeze, aggregate-chain and warnings patches, and
-rebuild. The reduced
+`llvm-cbe-thread-locals.patch`, `llvm-cbe-int128.patch`,
+`llvm-cbe-warnings.patch`, `llvm-cbe-signed-vectors.patch` and
+`llvm-cbe-fp-constants.patch` in any order, then
+`llvm-cbe-phi-coalescing.patch`, which needs the compat, freeze,
+aggregate-chain and warnings patches, and rebuild. The reduced
 regression `check_cbe_compat.sh` checks allocation attributes, local inline
 linkage, integer-to-boolean truncation, `freeze`, the bit counts, vectors of
 `i1`, `insertvalue` chains, floating-point class tests, calls after lowered
 intrinsics, structs passed through pointers, whole-vector selects,
-thread-local and linkonce variables in two linked files and five threads, and
-128-bit integers, also with `__LP64__` undefined,
+thread-local and linkonce variables in two linked files and five threads,
+128-bit integers, also with `__LP64__` undefined, the signed operations on
+vectors of `i8` to `i64`, also under an undefined-behaviour sanitizer, and
+the floating-point constants, negative zero included, bit for bit,
 against LLVM's own code, and the stack frame of a chain. It compiles the
 128-bit integers for 64-bit Windows too, with MinGW's and MSVC's conventions.
 It also checks that C holding each form `llvm-cbe-warnings.patch` changes
-compiles without a warning under `-Wall -pedantic`, and that phis read their
-value or share a variable where they can and compute what LLVM computes,
+compiles without a warning under `-Wall -pedantic` on the host compilers and
+for Clang's `arm64-apple-darwin`, `x86_64-apple-darwin`,
+`x86_64-w64-windows-gnu` and `aarch64-linux-gnu` targets, and that phis read
+their value or share a variable where they can and compute what LLVM computes,
 also where sharing would be wrong.
 Details, limits and
 tested compilers are recorded in `llvm-cbe-compat.txt`.

@@ -6088,8 +6088,11 @@ function _kernel_macro(ex, __module__)
         if target isa Union{_KernelObjectSkeleton,KernelObjectSpec}
             # Construction-time specialization sugar.  The call returns a
             # transparent object specification; the new binding remains a
-            # stable top-level definition just like a method-bearing @kernel.
-            return esc(Expr(:const, ex))
+            # stable top-level definition just like a method-bearing @kernel,
+            # whose values' endpoints compile for its type
+            # (`_kernel_object_value_definitions`).
+            return Expr(:block, _documentable(Expr(:const, Expr(:(=), esc(ex.args[1]), esc(ex.args[2])))),
+                        esc(_kernel_object_value_definitions(ex.args[1])), esc(ex.args[1]))
         end
     end
     definition === nothing &&

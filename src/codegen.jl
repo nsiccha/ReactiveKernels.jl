@@ -2984,6 +2984,15 @@ end
 # belongs inside its plate's nonempty-domain guard, not in the enclosing plan.
 _lowering_plan(p::Plan) = _fuse_authored_plate_chains(p)
 
+# The plan a native program is compiled from (`prepare`, `prepare_nonallocating`
+# and a kernel they embed): a single-use gather `rows = W[index, :]` whose rows
+# are multiplied by another matrix and summed over the second dimension is one
+# loop that reads `W` in place (`_lane_fuse_gathered_sums`, lane_sources.jl),
+# except where a plate cell reads the sum at its rows. Plans that source
+# emitters translate keep the authored statements: a bound-statistics region's
+# arms (`_LSRegion`), which `js_source` emits, are `_lowering_plan`'s.
+_native_lowering_plan(p::Plan) = _lane_fuse_gathered_sums(_lowering_plan(p); cells = true)
+
 # Shared recipes of a cell that contains another plate. The native lowering
 # emits them once inside the outer plate's nonempty guard; their frontier is
 # passed to the residual cell without crossing the plate's evaluation boundary.
@@ -11195,7 +11204,7 @@ function _embedded_lane_statements(kernel::PreparedKernel, callargs, argument_ty
                                    lhs, offset::Int, lanes::_PlateLanes;
                                    plate_programs::Bool = false)
     lhs isa Symbol && _owns_array_regions(kernel.plan) || return nothing
-    p = _lowering_plan(kernel.plan)
+    p = _native_lowering_plan(kernel.plan)
     length(p.have) == length(argument_types) || return nothing
     _plate_lane_source(kernel, p) || return nothing
     types, laned = _plate_lane_types(p, argument_types)
@@ -12272,7 +12281,7 @@ function _prepare_plan_body(p::Plan; passes = (), bound = (), on_error = nothing
             typeof(value)
         end
     end
-    lowered_plan = _branch_regions(_lowering_plan(p))
+    lowered_plan = _branch_regions(_native_lowering_plan(p))
     record = _plan_exemplar_record(exemplars)
     # A caller selecting the non-allocating program takes it where the ordinary
     # program runs no plate as matrix products, which is decided before that

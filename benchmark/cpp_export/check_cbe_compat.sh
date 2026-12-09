@@ -448,6 +448,11 @@ printf '%s: refused with the 128-bit message\n' "$name"
 # form upstream wrote warned-about C for must compile without a warning, and
 # print what LLVM's own code for the module prints.
 "$cbe" "$source_root/cbe_warnings.ll" -o "$output/warnings.c"
+for dead in cs0 cb0; do
+  if grep -q "llvm_cbe_${dead}\b" "$output/warnings.c"; then
+    echo "warnings: dead phi cycle variable llvm_cbe_${dead} was emitted" >&2; exit 1
+  fi
+done
 "$reference_clang" -O2 -c "$source_root/cbe_warnings.ll" \
   -o "$output/warnings-reference.o" > "$output/warnings-reference-build.log" 2>&1
 "$reference_clang" -std=c17 -O2 "$source_root/cbe_warnings_driver.c" \
@@ -469,6 +474,170 @@ for cc in "${compilers[@]}"; do
     printf '%s: PASS, no warning, output equals the LLVM reference\n' "$name"
   done
 done
+# Cross-target warnings: Darwin (where uint64_t is unsigned long long while
+# size_t is unsigned long), 64-bit Windows MinGW (where <stdlib.h> marks
+# library functions dllimport and UCRT omits aligned_alloc), and Linux aarch64.
+# Minimal standard headers derive every typedef from Clang's target macros so
+# Clang's own library-builtin checks run against that target's real ABI types.
+mkdir -p "$output/target-headers"
+cat > "$output/target-headers/stddef.h" <<'EOF'
+typedef __SIZE_TYPE__ size_t;
+typedef __PTRDIFF_TYPE__ ptrdiff_t;
+#define NULL ((void *)0)
+EOF
+cat > "$output/target-headers/stdint.h" <<'EOF'
+typedef __INT8_TYPE__ int8_t;
+typedef __UINT8_TYPE__ uint8_t;
+typedef __INT16_TYPE__ int16_t;
+typedef __UINT16_TYPE__ uint16_t;
+typedef __INT32_TYPE__ int32_t;
+typedef __UINT32_TYPE__ uint32_t;
+typedef __INT64_TYPE__ int64_t;
+typedef __UINT64_TYPE__ uint64_t;
+typedef __INTPTR_TYPE__ intptr_t;
+typedef __UINTPTR_TYPE__ uintptr_t;
+#define __CBE_JOIN2(a, b) a##b
+#define __CBE_JOIN(a, b) __CBE_JOIN2(a, b)
+#define INT8_C(x) __CBE_JOIN(x, __INT8_C_SUFFIX__)
+#define UINT8_C(x) __CBE_JOIN(x, __UINT8_C_SUFFIX__)
+#define INT16_C(x) __CBE_JOIN(x, __INT16_C_SUFFIX__)
+#define UINT16_C(x) __CBE_JOIN(x, __UINT16_C_SUFFIX__)
+#define INT32_C(x) __CBE_JOIN(x, __INT32_C_SUFFIX__)
+#define UINT32_C(x) __CBE_JOIN(x, __UINT32_C_SUFFIX__)
+#define INT64_C(x) __CBE_JOIN(x, __INT64_C_SUFFIX__)
+#define UINT64_C(x) __CBE_JOIN(x, __UINT64_C_SUFFIX__)
+EOF
+cat > "$output/target-headers/stdlib.h" <<'EOF'
+#include <stddef.h>
+#ifdef _WIN32
+#define __CBE_CRTIMP __declspec(dllimport)
+#else
+#define __CBE_CRTIMP
+#endif
+#ifdef __APPLE__
+#define __CBE_WUR __attribute__((__warn_unused_result__))
+#else
+#define __CBE_WUR
+#endif
+__CBE_CRTIMP void *malloc(size_t) __CBE_WUR;
+__CBE_CRTIMP void *calloc(size_t, size_t) __CBE_WUR;
+__CBE_CRTIMP void *realloc(void *, size_t) __CBE_WUR;
+#ifndef _WIN32
+__CBE_CRTIMP void *aligned_alloc(size_t, size_t) __CBE_WUR;
+#endif
+__CBE_CRTIMP void free(void *);
+__CBE_CRTIMP void abort(void);
+__CBE_CRTIMP void exit(int);
+__CBE_CRTIMP void _Exit(int);
+EOF
+cat > "$output/target-headers/string.h" <<'EOF'
+#include <stddef.h>
+void *memcpy(void *restrict, const void *restrict, size_t);
+void *memmove(void *, const void *, size_t);
+void *memset(void *, int, size_t);
+int memcmp(const void *, const void *, size_t);
+EOF
+for target in arm64-apple-darwin x86_64-apple-darwin x86_64-w64-windows-gnu aarch64-linux-gnu; do
+  for standard in c17 c23; do
+    name="$(basename -- "$reference_clang")-$standard-warnings-$target"
+    "$reference_clang" "--target=$target" "-std=$standard" -O2 -Wall -pedantic -Werror \
+      -nostdinc -isystem "$output/target-headers" -c "$output/warnings.c" \
+      -o "$output/$name.o" > "$output/$name-build.log" 2>&1 || {
+      cat "$output/$name-build.log" >&2; echo "$name: the generated C warns on $target" >&2; exit 1; }
+    printf '%s: PASS, no warning\n' "$name"
+  done
+done
+
+# Signed vector operations. sdiv, srem and ashr, the signed comparisons, and
+# sext, sitofp and fptosi between vectors must read or write their integer
+# elements as signed, as the scalar forms do, although the vector struct holds
+# the unsigned C integer of their width. The C must compile without a
+# warning and print what LLVM's own code for the module prints; the driver
+# also checks every result against the language reference. Built with an
+# undefined-behaviour sanitizer, it must print the same: upstream's fptosi
+# helper converted a negative floating-point value to an unsigned integer,
+# which C leaves undefined, and gave the right bits on x86-64 only by chance.
+"$cbe" "$source_root/cbe_signed_vectors.ll" -o "$output/signed-vectors.c"
+"$reference_clang" -O2 -c "$source_root/cbe_signed_vectors.ll" \
+  -o "$output/signed-vectors-reference.o" > "$output/signed-vectors-reference-build.log" 2>&1
+"$reference_clang" -std=c17 -O2 "$source_root/cbe_signed_vectors_driver.c" \
+  "$output/signed-vectors-reference.o" -o "$output/signed-vectors-reference" \
+  >> "$output/signed-vectors-reference-build.log" 2>&1
+"$output/signed-vectors-reference" > "$output/signed-vectors-reference.out"
+for cc in "${compilers[@]}"; do
+  for standard in c17 c23; do
+    name="$(basename -- "$cc")-$standard-signed-vectors"
+    "$cc" "-std=$standard" -O2 -Wall -pedantic -Werror -c "$output/signed-vectors.c" \
+      -o "$output/$name.o" > "$output/$name-build.log" 2>&1 || {
+      cat "$output/$name-build.log" >&2; echo "$name: the generated C warns under -Wall -pedantic" >&2; exit 1; }
+    "$cc" "-std=$standard" -O2 "$output/$name.o" "$source_root/cbe_signed_vectors_driver.c" \
+      -o "$output/$name" >> "$output/$name-build.log" 2>&1 || {
+      cat "$output/$name-build.log" >&2; echo "$name: the generated C does not link" >&2; exit 1; }
+    "$output/$name" > "$output/$name.out" 2> "$output/$name.err" || {
+      head -n 20 "$output/$name.err" >&2; echo "$name: wrong results" >&2; exit 1; }
+    cmp "$output/signed-vectors-reference.out" "$output/$name.out" || {
+      echo "$name: output differs from the LLVM reference" >&2; exit 1; }
+    printf '%s: PASS, no warning, output equals the LLVM reference\n' "$name"
+  done
+done
+sanitized=0
+for cc in "${compilers[@]}"; do
+  sanitize=(-fsanitize=undefined,float-cast-overflow -fno-sanitize-recover=all)
+  name="$(basename -- "$cc")-c17-signed-vectors-sanitized"
+  # A compiler whose installation lacks the sanitizer's runtime library is
+  # skipped; at least one must have it.
+  printf 'int main(void) { return 0; }\n' > "$output/$name-probe.c"
+  if ! "$cc" "${sanitize[@]}" "$output/$name-probe.c" -o "$output/$name-probe" \
+      > "$output/$name-probe.log" 2>&1; then
+    printf '%s: skipped, this compiler cannot link a sanitized program\n' "$name"
+    continue
+  fi
+  "$cc" -std=c17 -O1 "${sanitize[@]}" "$output/signed-vectors.c" \
+    "$source_root/cbe_signed_vectors_driver.c" -o "$output/$name" > "$output/$name-build.log" 2>&1 || {
+    cat "$output/$name-build.log" >&2; echo "$name: the generated C does not build" >&2; exit 1; }
+  "$output/$name" > "$output/$name.out" 2> "$output/$name.err" || {
+    head -n 20 "$output/$name.err" >&2; echo "$name: undefined behaviour or wrong results" >&2; exit 1; }
+  cmp "$output/signed-vectors-reference.out" "$output/$name.out" || {
+    echo "$name: output differs from the LLVM reference" >&2; exit 1; }
+  sanitized=$((sanitized + 1))
+  printf '%s: PASS, no undefined behaviour, output equals the LLVM reference\n' "$name"
+done
+(( sanitized > 0 )) || {
+  echo 'no tested compiler links a program with -fsanitize=undefined; include one that does (GCC with libubsan)' >&2
+  exit 1; }
+
+# Floating-point constants. The text of a float or double constant must be a
+# C floating constant of its type that C reads as exactly the constant: -0.0
+# must stay negative where it is returned, added, multiplied, selected,
+# stored, a global's initializer and an element of a vector constant; a
+# double passed to a variadic function must be a double, also when it has no
+# fraction; and a float compared with a float constant must be compared with
+# that float, not with the double nearest to its shortest decimal. The C must
+# compile without a warning and print what LLVM's own code for the module
+# prints, as bits.
+"$cbe" "$source_root/cbe_fp_constants.ll" -o "$output/fp-constants.c"
+"$reference_clang" -O2 -c "$source_root/cbe_fp_constants.ll" \
+  -o "$output/fp-constants-reference.o" > "$output/fp-constants-reference-build.log" 2>&1
+"$reference_clang" -std=c17 -O2 "$source_root/cbe_fp_constants_driver.c" \
+  "$output/fp-constants-reference.o" -o "$output/fp-constants-reference" \
+  >> "$output/fp-constants-reference-build.log" 2>&1
+"$output/fp-constants-reference" > "$output/fp-constants-reference.out"
+for cc in "${compilers[@]}"; do
+  for standard in c17 c23; do
+    name="$(basename -- "$cc")-$standard-fp-constants"
+    "$cc" "-std=$standard" -O2 -Wall -pedantic -Werror -c "$output/fp-constants.c" \
+      -o "$output/$name.o" > "$output/$name-build.log" 2>&1 || {
+      cat "$output/$name-build.log" >&2; echo "$name: the generated C warns under -Wall -pedantic" >&2; exit 1; }
+    "$cc" "-std=$standard" -O2 "$output/$name.o" "$source_root/cbe_fp_constants_driver.c" \
+      -o "$output/$name" >> "$output/$name-build.log" 2>&1 || {
+      cat "$output/$name-build.log" >&2; echo "$name: the generated C does not link" >&2; exit 1; }
+    "$output/$name" > "$output/$name.out" 2> "$output/$name.err" || {
+      head -n 20 "$output/$name.err" >&2; echo "$name: wrong results" >&2; exit 1; }
+    cmp "$output/fp-constants-reference.out" "$output/$name.out" || {
+      echo "$name: output differs from the LLVM reference" >&2; exit 1; }
+    printf '%s: PASS, no warning, output equals the LLVM reference\n' "$name"
+  done
+done
 
 # Phis. A phi whose defined incoming values are all one value reads it at the
 # start of its block, and a phi shares one variable with its incoming
@@ -480,14 +649,19 @@ done
 # a variable must have no temporary, and the ones that cannot must keep one.
 "$cbe" "$source_root/cbe_phi_coalescing.ll" -o "$output/phi.c"
 "$cbe" -cbe-declare-locals-late "$source_root/cbe_phi_coalescing.ll" -o "$output/phi-late.c"
-for phi in pc1 pc2 pv2 pn pk st r q acc prev last ps pv k len; do
+for phi in pc1 pc2 pv2 pn pk st r q acc prev last ps pv k len vu su eu pu; do
   if grep -q "llvm_cbe_${phi}__PHI_TEMPORARY" "$output/phi.c"; then
     echo "phi $phi: printed with a temporary" >&2; exit 1
   fi
 done
-for phi in z psq pa; do
+for phi in z psq pa cv cs; do
   grep -q "llvm_cbe_${phi}__PHI_TEMPORARY" "$output/phi.c" || {
     echo "phi $phi: printed without its temporary" >&2; exit 1; }
+done
+for var in vu su eu pu; do
+  if grep -q "llvm_cbe_${var} = llvm_cbe_${var};" "$output/phi.c"; then
+    echo "phi $var: printed a self-assignment" >&2; exit 1
+  fi
 done
 printf 'phi: no temporary for the phis read or sharing a variable\n'
 "$reference_clang" -O2 -c "$source_root/cbe_phi_coalescing.ll" \

@@ -683,11 +683,12 @@ end
 _lane_source_eligible(r::Recipe) = _lane_source_expr(
     r, Any[gensym(:argument) for _ in r.inputs], :recycled; nested = Symbol[]) !== nothing
 
-# A position residual's single-use rows = W[index, :], multiplied elementwise
-# by one other array and summed over the second dimension. `Flatten` is what
-# the source applies to the n-by-1 sum: `identity`, `vec` or
-# `dropdims(…; dims=2)`. Keep the operand order for types with their own
-# multiplication or broadcasting methods.
+# A single-use rows = W[index, :], multiplied elementwise by one other array
+# and summed over the second dimension, in a position residual and in the plan
+# of a native program (`_native_lowering_plan`). `Flatten` is what the source
+# applies to the n-by-1 sum: `identity`, `vec` or `dropdims(…; dims=2)`. Keep
+# the operand order for types with their own multiplication or broadcasting
+# methods.
 struct _GatheredRowSum{GatherFirst,Flatten} end
 
 _drop_second_dim(result) = dropdims(result; dims=2)
@@ -709,6 +710,19 @@ const _LaneRowMatrix{T} = Union{Matrix{T},SubArray{T,2,<:Array{T},<:Any,true}}
 # is a mask and other integer types convert element by element; both keep the
 # literal operations. `vec` and `dropdims(…; dims=2)` of the n-by-1 sum are
 # the same vector, which the loop fills directly.
+#
+# Each row is one pass over the columns, its index read once and its sum held
+# in a register, then stored: the terms `zero(R) + x₁w₁ + x₂w₂ + …` in column
+# order, as Base's `sum(P; dims=2)` adds a row's entries of `P`, so the values
+# are the literal operations' bit for bit. Ordinary reverse mode adds each
+# row's cotangent into the row of `W` it read. A column-outer loop, storing
+# into the result once per column, made Enzyme cache index and operand loads
+# against those stores: for 5,000 rows of 40 columns over a 40-row `W`, the
+# loop alone took 536 µs to differentiate against 92 µs to run (Reverse,
+# gordito, one thread), and row by row 140 against 74 µs (snag
+# `native-gradient-d1cad062`). The buffer comes from `_lane_acquire`, which
+# reads a differentiated non-allocating program's lane slot without storing
+# into it, so that gradient allocates neither the result nor its shadow.
 function _lane_gathered_sum(recycled, op::_GatheredRowSum{First,Flatten},
         X::_LaneRowMatrix{T}, W::_LaneRowMatrix{S}, index::AbstractVector{<:Base.BitInteger}) where
         {First,Flatten,T<:Union{Float32,Float64},S<:Union{Float32,Float64}}
@@ -720,12 +734,17 @@ function _lane_gathered_sum(recycled, op::_GatheredRowSum{First,Flatten},
         return _literal_gathered_sum(op, X, W, index)
     checkbounds(W, index, :)
     R = promote_type(T, S)
-    out = Flatten === identity ? _lane_zeros(recycled, R, n, 1) : _lane_zeros(recycled, R, n)
-    for j in axes(X, 2)
-        @inbounds for i in eachindex(index)
-            a, b = X[i, j], W[index[i], j]
-            out[i] += First ? b * a : a * b
+    out = Flatten === identity ?
+        _lane_acquire(recycled, R, (Base.OneTo(n), Base.OneTo(1)), Array{R}, undef, n, 1) :
+        _lane_acquire(recycled, R, (Base.OneTo(n),), Array{R}, undef, n)
+    @inbounds for i in eachindex(index)
+        row = index[i]
+        total = zero(R)
+        for j in axes(X, 2)
+            a, b = X[i, j], W[row, j]
+            total += First ? b * a : a * b
         end
+        out[i] = total
     end
     out
 end
@@ -795,12 +814,20 @@ end
 # that reads `W` row by row. The product may stand inside the sum or on a line
 # of its own: what is asked is that each intermediate has this one reader and
 # can go with its producer.
-function _lane_fuse_gathered_sums(p::Plan)
+#
+# With `cells`, a sum that a plate cell reads, directly or through other
+# values, keeps its statements (`_cell_read_values`): a cell computes such a
+# value at its own rows from the authored statements' row forms
+# (`_cell_pushdowns`, cell_windows.jl), which the fused recipe does not have,
+# so it would compute the whole sum instead, and a strict cell would refuse
+# it. A native program's plan (`_native_lowering_plan`) fuses with `cells`.
+function _lane_fuse_gathered_sums(p::Plan; cells::Bool = false)
     recipes = p.recipes
     # Most plans gather no rows: they are returned before any recipe's source
     # is read.
     any(r -> Meta.isexpr(r.source, :ref, 3), recipes) || return p
     cid(v) = canon_id(p.graph, v.id)
+    held = cells ? _cell_read_values(p) : Set{ValueId}()
     readers = nothing
     # The index of the recipe that produces `v`, if `v` can go with it:
     # removing it must not remove a declared conversion, a requested value,
@@ -822,6 +849,7 @@ function _lane_fuse_gathered_sums(p::Plan)
         reader.effectful && continue
         read = _lane_row_sum_reader(reader)
         read === nothing && continue
+        cid(only(reader.outputs)) in held && continue
         between = Int[]
         operands = if read.value == 0
             (reader.inputs[read.a], reader.inputs[read.b])
@@ -864,4 +892,23 @@ function _lane_fuse_gathered_sums(p::Plan)
     isempty(replacements) && return p
     fused = Recipe[get(replacements, i, r) for (i, r) in enumerate(recipes) if !(i in dropped)]
     _partial_subplan(p, p.have, p.want, fused)
+end
+
+# The values a plate cell of `p` reads, and every value they are computed
+# from; empty for a plan without a cell.
+function _cell_read_values(p::Plan)
+    held = Set{ValueId}()
+    stack = ValueId[canon_id(p.graph, v.id) for r in p.recipes
+                    if r.op isa _AuthoredPlateCellLike for v in r.inputs]
+    while !isempty(stack)
+        id = pop!(stack)
+        id in held && continue
+        push!(held, id)
+        producer = get(p.producer, id, nothing)
+        producer === nothing && continue
+        for v in producer.inputs
+            push!(stack, canon_id(p.graph, v.id))
+        end
+    end
+    held
 end

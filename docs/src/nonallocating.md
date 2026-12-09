@@ -31,7 +31,7 @@ For a dense intermediate held in a kernel-owned buffer, a rank-changing `reshape
 
 The interface selects the same mathematical recipes as ordinary preparation. It routes supported operations through reusable buffers. Operations without an in-place form can still allocate, so the name alone does not establish an allocation count for an arbitrary graph. An authored `scan`'s step fills buffers of its own as the scan advances. After the first call, the arrays a step builds, such as a carry computed by a dotted call or a column `logsumexp(x; dims = 1)`, allocate nothing at any step, and a `vec` of such an array reuses its header. The carry alternates between two buffers, because a step reads the previous carry while it writes the next one. A step whose value outlives its iteration allocates afresh at every step instead: an array output that the scan collects, or a carry that holds its previous value beside the new one, such as a named tuple whose fields shift. So does every array of a step that contains another loop or a plate. A scan's `history =` buffer, including one with named columns (`history = (alpha = 0.0, scaled = 0.0)`), is refilled on each call rather than allocated.
 
-A top-level lazy branch (`if`/`elseif`/`else` or `c ? a : b`) whose arm calls a kernel holding a scan or a plate runs that arm's own recipes inside the branch, including when the arm passes the kernel computed arguments (`child(log.(x))`). The taken arm's scan, plates and dotted calls take the same buffers they would take outside a branch, and the other arm is not evaluated. A gradient prepared from such a kernel allocates a fixed amount per call, independent of the input's length.
+A top-level lazy branch (`if`/`elseif`/`else` or `c ? a : b`) whose arm calls a kernel holding a scan or a plate runs that arm's own recipes inside the branch, including when the arm passes the kernel computed arguments (`child(log.(x))`). The taken arm's scan, plates and dotted calls take the same buffers they would take outside a branch, and the other arm is not evaluated. The branch's value has the type Julia infers for the whole branch, so when the argument types decide the condition (`typeof(x) <: AbstractMatrix ? f(x) : g(x)`), only the arm Julia runs needs to type for them. A gradient prepared from such a kernel allocates a fixed amount per call, independent of the input's length.
 
 A dotted expression over dense floating storage that later statements read entry by entry stays lazy: its reader computes each entry where it reads it. When two or more statements read such a value, the non-allocating program computes it once per call into a buffer they share instead, so an entry that gathers or sums several operands is not recomputed by each reader.
 
@@ -96,6 +96,23 @@ ForwardDiff can differentiate the pointwise writer. On Julia 1.10.12,
 Enzyme 0.13.221 raises `EnzymeNoDerivativeError` in the storage-overlap
 check when differentiating the same writer in reverse mode. A standalone
 reproducer is in `benchmark/enzyme_prepare_into_overlap.jl`.
+
+## Rows read at an index
+
+A row-wise product of a matrix with rows of a table read at an index,
+`vec(sum(A .* table[k, :]; dims=2))` or `sum(table[k, :] .* A; dims=2)`, the
+product on a line of its own or not, is one loop in the programs `prepare` and
+`prepare_nonallocating` compile when nothing else reads the gathered rows or
+their product (RK 0.1.608). Each row reads its table row in place and adds its
+products in column order, so the values equal the literal operations bit for
+bit, and a `prepare_nonallocating` program fills them into a buffer it reuses.
+Ordinary reverse mode differentiates that loop: it adds each row's cotangent
+into the table row it read and keeps neither the gathered rows nor their
+product. A `Float32` or
+`Float64` `Matrix`, or a contiguous view of one, with an index vector of
+machine integers takes the loop. Other types, offset axes, a one-row matrix and
+mismatched sizes keep the literal operations and their errors, and so does a
+value a plate cell reads at its own rows.
 
 ## Generated program
 

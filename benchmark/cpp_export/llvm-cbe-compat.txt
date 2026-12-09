@@ -5,7 +5,8 @@ Apply llvm-cbe-compat.patch, then llvm-cbe-freeze.patch,
 llvm-cbe-bit-counts.patch, llvm-cbe-bool-vectors.patch,
 llvm-cbe-aggregate-chains.patch, llvm-cbe-fpclass.patch,
 llvm-cbe-lowered-prototypes.patch, llvm-cbe-thread-locals.patch,
-llvm-cbe-int128.patch and llvm-cbe-warnings.patch, then
+llvm-cbe-int128.patch, llvm-cbe-warnings.patch,
+llvm-cbe-signed-vectors.patch and llvm-cbe-fp-constants.patch, then
 llvm-cbe-phi-coalescing.patch, to a separate upstream checkout, rebuild its
 llvm-cbe executable, then run:
   bash check_cbe_compat.sh /path/to/llvm-cbe NEW_OUTPUT_DIR gcc clang-21 clang-22
@@ -18,14 +19,17 @@ The script regenerates C from cbe_compat.ll, cbe_freeze.ll, cbe_bit_counts.ll,
 cbe_bool_vectors.ll, cbe_aggregate_chains.ll, cbe_fpclass.ll,
 cbe_lowered_prototypes.ll, cbe_struct_pointers.ll, cbe_vector_select.ll,
 cbe_thread_locals.ll, cbe_thread_locals_other.ll, cbe_int128.ll,
-cbe_warnings.ll and cbe_phi_coalescing.ll; it never rewrites emitted C.
+cbe_warnings.ll, cbe_signed_vectors.ll, cbe_fp_constants.ll and
+cbe_phi_coalescing.ll; it never rewrites emitted C.
 It compares the freeze results, the bit counts, the vectors of i1, the
 insertvalue chains, the floating-point class tests, the calls after lowered
 intrinsics, the structs passed through pointers, the whole-vector selects,
 the thread-local and linkonce variables, the 128-bit integers (also with
-__LP64__ undefined), the forms that drew warnings and the phis with LLVM's
+__LP64__ undefined), the forms that drew warnings, the signed vector
+operations (also built with an undefined-behaviour sanitizer), the
+floating-point constants and the phis with LLVM's
 own code for the same module, built by clang-22 (LLVM_REFERENCE_CLANG names
-another Clang), and compiles the C of the last two with -Wall -pedantic
+another Clang), and compiles the C of the last four with -Wall -pedantic
 -Werror. It
 compiles the 128-bit integers with that Clang for x86_64-w64-windows-gnu,
 x86_64-pc-windows-msvc and aarch64-linux-gnu, and checks that a compiler
@@ -765,6 +769,120 @@ other nine, 2727015a...f8e5 as above):
   1,153,879 and 1,379,610 bytes). The patch applies before and after every
   subset of the nine patches after the compat patch and gives the same
   tree both ways (512 subsets).
+- C library declarations (snag vendored-c-mallo-d93639b9): Clang on macOS
+  arm64 warned by default on EpiNow2's vendored rk_kernel.c for malloc,
+  calloc and realloc (-Wincompatible-library-redeclaration): llvm-cbe
+  printed LLVM's i64 sizes as uint64_t (unsigned long long on Darwin),
+  while size_t on Darwin is unsigned long. Earlier exports warned the same
+  way for memset and memcpy before <string.h> was added; memcmp, exit and
+  _Exit also mismatched signedness on every target, and once <stdlib.h> is
+  included, a bare free or defineTrap's extern void abort(void) clashes
+  with Windows dllimport (-Winconsistent-dllimport). The patch now includes
+  <stdlib.h> for malloc, calloc, realloc, aligned_alloc, free, abort, exit
+  and _Exit, adds memcmp to <string.h>, omits their LLVM-derived
+  prototypes, and moves defineTrap's abort declaration to #include
+  <stdlib.h> under #else (omitting it under __GNUC__, where __builtin_trap
+  is used). memchr is not moved to <string.h> because C23's _Generic memchr
+  discards const when called on a const global array; str* and qsort are
+  not moved because llvm-cbe passes local/global array pointers as typed
+  pointers rather than char* or function pointers. cbe_warnings.ll's
+  allocated_copy exercises malloc, calloc, realloc, free, memmove, memcmp
+  (including against a const global), abort, exit, _Exit and llvm.trap, and
+  declares aligned_alloc (uncalled so warnings.c stays portable to Windows
+  UCRT). check_cbe_compat.sh now also compiles warnings.c with Clang 22 in
+  C17 and C23 under -Wall -pedantic -Werror against minimal target-macro
+  standard headers for arm64-apple-darwin, x86_64-apple-darwin,
+  x86_64-w64-windows-gnu (with dllimport on <stdlib.h> and no
+  aligned_alloc) and aarch64-linux-gnu. Negative control: the c4900cd5
+  twelve-patch exporter (03248cce...bcbc) fails on the new cbe_warnings.ll
+  with 7 errors on arm64-apple-darwin (memcmp, malloc, calloc, realloc,
+  aligned_alloc, exit, _Exit) and 3 on host Linux and Windows (memcmp,
+  exit, _Exit). With the change, check_cbe_compat.sh prints 119 PASS lines
+  for the twelve-patch exporter (c979d14c...7db9) and without
+  llvm-cbe-int-widths.patch (497d049a...0fd6), and 107 PASS lines without
+  llvm-cbe-phi-coalescing.patch (51720daf...f8d7) before failing only in
+  the phi section; warnings-reference.out has 37 lines and equals every
+  host build; check_cbe_int_widths.sh passes (1,817 functions, 0 sanitizer
+  reports). On EpiNow2's optimized.ll (9887c93e...198e) with the eleven
+  patches, the normalized C differs from c4900cd5 only by #include
+  <stdlib.h>, defineTrap, and removing the free, malloc, calloc and realloc
+  prototypes: 0 warnings on arm64-apple-darwin, x86_64-apple-darwin,
+  x86_64-w64-windows-gnu and aarch64-linux-gnu (Clang 21 and 22, -std=gnu17
+  -Wall -pedantic; old11 draws the 3 Darwin warnings), arm64-apple-darwin
+  and x86_64-w64-windows-gnu -g -O0 -Wall -pedantic -Werror objects build
+  cleanly, and host GCC 15.2 and Clang 21 (-std=gnu11 -fPIC -O2 -Wall
+  -pedantic -Werror, plus -O0 in gnu11 and gnu23) report 0 warnings and
+  disassemble byte-identically to c4900cd5 (text 1,153,879 and 1,379,610
+  bytes). The patch applies before and after every subset of the nine
+  patches after the compat patch and gives the same tree both ways (512
+  subsets), and llvm-cbe-phi-coalescing.patch applies cleanly on top. Not
+  run: Apple clang on macOS itself, MSVC cl.exe, and R CMD check.
+- Dead phi cycles and coalesced in-place updates (snag
+  llvm-cbe-phi-coa-f3a632dc): EpiNow2's two-program export with dogfood
+  9423ee9f (rkppl 0131568fe, optimized.ll SHA-256 bfde7474...41aa) through
+  the twelve-patch exporter at RK c4900cd5c (which carried both
+  9e7c7c715's extended warnings patch and the phi-coalescing patch; C
+  SHA-256 aa787d86...3c6f, 17,207,600 bytes) cleared all six warnings of
+  vendored-c-unuse-959f4960 but left two new classes under -std=gnu11 -fPIC
+  -Wall -pedantic (at -O2 and -O0):
+  1. Four -Wunused-but-set-variable warnings (GCC 15.2 and Clang 21), on
+     llvm_cbe__21_manual_lcssa4539_cache_start_2e_0 and
+     llvm_cbe__21_manual_lcssa4539_cache_buffer_2e_0 in both reverse passes.
+     Their cyclic multi-use phi webs fed only a GEP and load read by an
+     erased llvm.assume; acyclic RecursivelyDeleteTriviallyDeadInstructions
+     stopped at the cycle, and phi coalescing merged each web into one
+     variable set by its incoming loads and read nowhere.
+     llvm-cbe-warnings.patch now replaces that acyclic deletion in
+     lowerIntrinsics with mark-and-sweep over wouldInstructionBeTriviallyDead
+     (marking every side-effecting instruction and terminator, tracing
+     operands backward, then dropping references and erasing unmarked
+     instructions), erasing dead phi cycles and the loads feeding only them.
+  2. Two Clang -Wself-assign warnings (_40510 = _40510; and _52037 =
+     _52037;), each emitted by visitInsertElementInst when phi coalescing
+     mapped an insertelement and its vector operand to the same C variable.
+     llvm-cbe-phi-coalescing.patch now omits the initial whole-value copy
+     when insertelement or insertvalue shares its C variable with its base
+     operand, skips no-op coalesced zero-index getelementptr and empty-field
+     insertvalue statements, and adds two-statement insert interference in
+     coalescePHIs so a value read in the element/field/index operand of an
+     insertelement or insertvalue with a different base operand cannot share
+     the insert's variable (which previously overwrote the variable with the
+     base operand before the element/field update read it).
+  Controls on the baseline twelve-patch exporter (built from RK c4900cd5c,
+  reproducing reported kernel.c byte-for-byte after the 30-line notice,
+  body SHA-256 e2b6b712...34d5): cbe_warnings.ll's assumed_phi_cycle draws
+  2 -Wunused-but-set-variable warnings on GCC 15.2 and Clang 21;
+  cbe_phi_coalescing.ll's vector_update and struct_update draw 4
+  -Wself-assign warnings on Clang 21; and insert_clobber returns wrong
+  values (301 instead of 112/210/211/212).
+  With both updated patches on top of RK 661fc7394 (twelve-patch exporter
+  SHA-256 742b2c7b...d4cb; without int-widths 4a23488b...ce09; without
+  phi-coalescing 6878c670...6ec1):
+  - check_cbe_compat.sh passes with 119 PASS lines on both twelve-patch and
+    no-int-widths builds, verifying that assumed_phi_cycle emits neither
+    dead phi variable, that all cross-target Darwin/Windows/aarch64 checks
+    still pass, and that vector_update/struct_update/insert_clobber compile
+    warning-free and match LLVM's reference (also with
+    -cbe-declare-locals-late). Without llvm-cbe-phi-coalescing.patch it
+    passes every earlier section (107 PASS lines, assumed_phi_cycle and
+    cross-target warnings included) and fails only the phi section.
+  - check_cbe_int_widths.sh passes (1,817 functions equal LLVM's reference,
+    no sanitizer report).
+  - Patch commutation: llvm-cbe-warnings.patch applies before and after
+    every subset of the 9 other post-compat patches giving the same tree
+    (512 subsets); llvm-cbe-phi-coalescing.patch applies before and after
+    every subset of the 7 other post-(compat+freeze+aggregate+warnings)
+    patches giving the same tree (128 subsets).
+  - EpiNow2 optimized.ll (bfde7474...41aa): fixed kernel.c (17,198,842 B,
+    SHA-256 2ebb24cc...3f3b; body 17,197,342 B, ab2843e8...7a24) removes the
+    166 dead-phi-web and self-assignment lines (83 per reverse pass) plus
+    4967abd58's <stdlib.h> header change, with 0 warnings under -std=gnu11
+    -fPIC -Wall -pedantic at both -O2 and -O0 on GCC 15.2, Clang 21 and
+    Clang 22 (GCC prints only its pre-existing ABI note on llvm_fmul_f64x4;
+    on the pre-4967abd58 baseline, -Wall -Wextra -pedantic also reported
+    only the 30 pre-existing -Wunused-parameter warnings). The -O2 .text
+    sections are byte-for-byte identical to reported kernel.c for both
+    GCC 15.2 (1,124,983 B) and Clang 21 (1,388,282 B).
 
 phis (llvm-cbe-phi-coalescing.patch; it calls functions of the freeze,
 aggregate-chain and warnings patches, so it applies after them and the compat
@@ -873,6 +991,163 @@ c174b2b6...da89; with the eleven others 01dc62c8...ae0b as above):
   C with this patch, and with its first step alone, gives the same bits.
 - Not run: MSVC, other targets than x86_64 Linux, and the gradient's
   timing; the machine code is within 0.1% of its size.
+
+signed vectors (llvm-cbe-signed-vectors.patch; it applies to upstream alone
+and before or after every other patch):
+- llvm-cbe writes an LLVM vector as a struct of the unsigned C integer of its
+  element's width (getVectorName), and its per-element helpers read and write
+  those. The scalar forms make the operand signed where LLVM's operation is:
+  opcodeNeedsCast for sdiv, srem and ashr, writeOperandWithCast for a signed
+  comparison (and a pointer as intptr_t's integer), printCast for sext,
+  sitofp and fptosi. The vector helpers did not:
+  - sdiv, srem and ashr (InlineOpDeclTypes) computed on unsigned elements.
+    The reported reproduction, <2 x i64> (-7, 7) by (2, -2) and by 1, gave
+    sdiv 9223372036854775804 and 0, srem 1 and 7, ashr 9223372036854775804
+    and 3, where LLVM gives -3 and -3, -1 and 1, -4 and 3.
+  - icmp slt, sle, sgt and sge (CmpDeclTypes) compared unsigned elements, and
+    the relational comparisons of a vector of pointers compared pointers,
+    where the scalar comparison compares integers.
+  - sext (CastOpDeclTypes) converted an unsigned element to a wider unsigned
+    integer, zero-extending it; sitofp converted it to a large positive
+    number; and fptosi converted a negative floating-point value to the
+    unsigned element, which C leaves undefined (C17 6.3.1.4p1: GCC's
+    -fsanitize=float-cast-overflow reports "-128 is outside the range of
+    representable values of type 'unsigned char'"). On x86-64 GCC and Clang
+    happened to produce the right bits for fptosi.
+- The patch casts each element to the signed C integer of its width in those
+  helpers, and a pointer element to the integer of intptr_t's width in a
+  relational comparison, as the scalar forms do. The unsigned and equality
+  helpers, and every other helper, are unchanged.
+- Not changed: vectors of i1 (and scalar i1). llvm_cbe_bool is unsigned, and
+  printSimpleType gives it for a signed i1 too, so icmp slt of true and
+  false, sitofp of true and fptosi to i1 are computed as unsigned in scalar
+  and vector code alike: LLVM gives slt(1, 0) = 1 and sitofp(1) = -1.0, the
+  C 0 and 1.0, and fptosi -1.0 to i1 is undefined in the C. That is a
+  separate defect, todo 2026-12-09T20-38-45-019-1byfpxo.
+
+2026-12-09 signed-vector evidence on x86_64 Linux, GCC 15.2, Clang 21.1.8
+and Clang 22.1.2, the exporter built with all fourteen patches (SHA-256
+644899c1...5e58):
+- check_cbe_compat.sh: cbe_signed_vectors.ll has, for <16 x i8>,
+  <8 x i16>, <4 x i32> and <2 x i64>, sdiv, srem, udiv and urem of two
+  vectors, ashr and lshr by a vector and ashr by a constant vector, and the
+  ten integer comparisons; sext of <4 x i8>, <4 x i16> and <4 x i32> to
+  every wider width; sitofp and fptosi between each width and float and
+  double; and slt and ult between two vectors of pointers. Its driver runs
+  each function on 400 batches, edge values first (0, 1, -1, the minimum,
+  the maximum, ...), then pseudo-random ones, without an operand LLVM leaves
+  undefined or poison: no division by zero or of the minimum by -1, no shift
+  by the width or more, no conversion out of range. It checks all 239,396
+  results against C's own scalar operations and prints a hash of each
+  function's results and the reported reproduction (38 lines). All six
+  compiler/standard builds compile the C with -Wall -pedantic -Werror and
+  print exactly what LLVM's own code prints, and so do GCC's and Clang 21's
+  builds with -fsanitize=undefined,float-cast-overflow
+  -fno-sanitize-recover=all, which report nothing (Clang 22 here has no
+  sanitizer runtime, so the script skips it and requires one compiler that
+  links). With every other check the script prints 133 PASS lines, also
+  with the exporter built without llvm-cbe-int-widths.patch (SHA-256
+  ebebcb2d...5123); without the phi patch (SHA-256 acf916d3...0665) it
+  passes every earlier section, these included (121 PASS lines), and fails
+  the phi section, as before. check_cbe_int_widths.sh passes with the
+  fourteen patches (1,817 functions equal LLVM's own code in every build,
+  no sanitizer report).
+- Controls: the exporter with the twelve earlier patches (SHA-256
+  c99405ea...7f46, the one EpiNow2's vendored kernel was exported with)
+  passes every earlier section (107 PASS lines) and fails this one: GCC's
+  build gives 57,396 wrong results, every signed function among them, and
+  the reported reproduction as above. Its fptosi happened to give the right
+  bits, and GCC's sanitizer reported it: "-128 is outside the range of
+  representable values of type 'unsigned char'".
+- The patch applies to upstream alone, and before and after every subset of
+  the thirteen other patches, and gives the same tree both ways (2,304
+  subsets; the 1,792 in which the phi patch lacks one it needs are not
+  formed).
+- The C of the patched exporter differs from the twelve-patch exporter's
+  only in the signed helpers and the relational helpers of the pointer
+  vector; the unsigned, equality and other helpers are unchanged. EpiNow2's
+  export (optimized.ll SHA-256 28b4390b...a23a, RK 0131568fe, behind EpiNow2
+  fd703d5c's src/rk_kernel.c) gives the same C byte for byte with and
+  without the patch: none of its vector operations is signed.
+
+floating-point constants (llvm-cbe-fp-constants.patch; it applies to upstream
+alone and before or after every other patch):
+- ftostr prints a float or double constant with APFloat::toString: the
+  shortest decimal that reads back as the value, without a point where the
+  value has no fraction, and without a suffix. isFPCSafeToPrint accepted the
+  text when atof read it back as the value, as a double. Three ways the C
+  then differed from LLVM:
+  - -0.0 was printed -0, the integer 0, which C converts to +0.0 wherever it
+    is used: returned, an operand of fadd, fsub or fmul, a select's arm, a
+    store, a global's initializer, an element of a vector constant. x + -0.0
+    is x in LLVM, but x + 0 gave +0.0 for x = -0.0, and x * -0.0 gave +0.0
+    for x = 1.
+  - A double constant without a fraction (1.0 as 1) passed to a variadic
+    function was an int, read with va_arg as a double: undefined, and on
+    x86-64 every following double argument was read from the wrong
+    register (0.5 too).
+  - A float constant was the shortest decimal of the float, 0.100000001 for
+    0x3DCCCCCD, read by C as a double, which is not the float's value. The C
+    compares a float in double (llvm_fcmp_oeq(double, double)), so x == the
+    float nearest 0.1 was false for x = that float, and x > it true.
+- The patch writes every finite float or double constant as a C floating
+  constant of its type: with a point or an exponent (-0.0, 1.0, 1.0E+4 as
+  APFloat writes it) and, for a float, the suffix f (0.100000001f, -0.0f).
+  The shortest decimal of a float names that float when C reads it as a
+  float, so isFPCSafeToPrint now reads it back with strtof, a double with
+  strtod, and compares bits. An infinity or a NaN still takes the union of
+  bits and value the warnings patch writes.
+- Unchanged: the exporter built with HAVE_PRINTF_A and ENABLE_CBE_PRINTF_A,
+  which this build never defines (CMake does not), prints hexadecimal
+  constants (-0x0p+0, 0x1.99999ap-4) through %a and was already right; the
+  patch only moves that branch's conversion to double inside it.
+- Not changed: a long double constant. A vector constant in a static
+  initializer is written without the braces of its struct's array, which
+  GCC -Wall reports (-Wmissing-braces), with and without this patch: todo
+  2026-12-09T20-38-53-121-1igcw9q.
+
+2026-12-09 floating-point constant evidence on x86_64 Linux, same compilers
+and standards and the same fourteen-patch exporter:
+- check_cbe_compat.sh: cbe_fp_constants.ll returns -0.0 as a double and a
+  float, adds, subtracts and multiplies by it, selects it, stores it, reads
+  it from a double, a float, an array of floats and a struct of both, adds a
+  vector of it and selects from a vector constant holding it. It passes
+  1.0, -0.0, 2.0, 100.0, 2^53 and 0.5 to a variadic function, and compares
+  a float with nine float constants that are not doubles' shortest
+  decimals (0.1f, 1/3f, 0.7f, 1e-7f, FLT_MAX, FLT_MIN, the least
+  subnormal, -2.5f, 2^24) and a double with two, each at the constant and
+  one ulp either side. The driver prints every result as bits (746 lines).
+  All six builds compile the C with -Wall -pedantic -Werror and print
+  exactly what LLVM's own code prints; the PASS counts are those above.
+- Controls: the exporter with the twelve earlier patches and the
+  signed-vector patch (SHA-256 9ca85587...81de) passes every earlier section
+  (115 PASS lines) and fails this one with 39 wrong results in GCC's build:
+  all 19 results that involve -0.0 (x - -0.0 is +0.0 for x = -0.0, but
+  x - 0 is -0.0; x * -0.0 is +0.0 for x = -1.0, but x * 0 is -0.0), all six
+  variadic arguments (the first read as 0.5, the only double passed, the
+  others garbage), and 14 of the float comparisons (x == 0.1f false and
+  x > 0.1f true for x = 0.1f, and so on).
+- The patch applies to upstream alone, and before and after every subset of
+  the thirteen other patches, and gives the same tree both ways (2,304
+  subsets, as above).
+- The exporter built with -DHAVE_PRINTF_A=1 -DENABLE_CBE_PRINTF_A=1 gives
+  the same executable with and without the patch, and its C (hexadecimal
+  constants) prints LLVM's results in all six builds.
+- EpiNow2: the twelve-patch exporter run on the export behind its vendored
+  kernel (optimized.ll SHA-256 28b4390b...a23a) gives that kernel byte for
+  byte after the third-party notice export.py prepends. With this patch
+  9,611 of its 366,679 lines change, each only by a .0 appended to a
+  constant without a fraction; 52 of the constants are -0.0, 48 in select
+  arms taken when a value is exactly zero and 4 in phi assignments. GCC
+  15.2 at R's flags (-g -O2 ... -fpic) compiles both without a warning. The
+  machine code differs (text 1,060,879 and 1,062,351 bytes) only through
+  those 52 constants: the patched C with -0.0 written back as -0 compiles
+  to a disassembly identical to the old C's. Shared objects built with
+  EpiNow2's R bindings give the same bits for the log density, its gradient
+  and the seven trajectories at the 354 developer points of its 118 groups,
+  and for the secondary program's log density, gradient and trajectory at
+  the 60 points of its 20 stages; the old C's reproduce EpiNow2's accepted
+  developer bits.
 
 All generated model C is exporter output without textual postprocessing.
 The isolated build did not replace the parent's existing cbe-build22.
