@@ -36,11 +36,32 @@ same way (0.1.585 and later). An `@rkppl` program holds one where it binds a
 literal to a name, `v = [a, b]`, or passes one to a kernel,
 `f([a, b], [K])`; `cpp_source` refused such a call before.
 
+`vcat(a, b, …)` and `[a; b]` of numerical scalars and vectors, unit ranges
+included (0.1.602 and later), give a fresh vector of the operands' summed
+length holding each operand's elements in order, converted to their promoted
+element type as Julia's `vcat` converts them: `vcat(1:n, x)` of a `Float64`
+vector holds `Float64`s, and a negative `Int64` beside a `UInt64` vector is an
+`InexactError` (status 7). This is also the call a kernel body's `vcat` makes
+(`_native_vcat`). `vcat` of matrices, Julia's row-wise concatenation, raises
+`CppEmissionError`.
+
 `eltype(x)` and `typeof(x)` read only the static type of `x`, for example in
 `zeros(eltype(v), length(v))`. `zero(a)` of a numerical vector or matrix is a
 fresh array of zeros of its shape. `size(v)` of a vector is `(length(v),)`,
 and `size(v, d)` is its length for `d == 1`, 1 for a later dimension, and an
 error for `d < 1` (status 3, as for a matrix).
+
+A type test of types known while translating is a constant, as Julia's
+compiler folds it for concrete argument types (0.1.602 and later):
+`typeof(x) <: Number`, `T >: eltype(v)`, `x isa AbstractVector`,
+`eltype(v) === Float64`, and `!`, `&&` or `||` around such a test. A
+conditional whose condition is one runs only its selected arm, so the other
+arm need not translate: `typeof(x) <: Number ? 2.0 * x : sum(x)` emits
+`2.0 * x` for a scalar `x` and `sum(x)` for a vector, as `jax_source` does.
+The taken arm's locals are defined after the conditional. Only the test
+written in the condition is decided; a local holding its result is a runtime
+`Bool`, and an `isa` whose answer depends on the value raises
+`CppEmissionError`.
 
 `v[idx]` at a vector of integer positions copies `v[idx[k]]` in order, and
 `all(v)` and `any(v)` of a Boolean vector are Julia's (0.1.555 and later).
