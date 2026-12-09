@@ -4,23 +4,23 @@ This guide continues [Probabilistic graphs](rkppl.md): a distribution passed
 to a function in a definition.
 
 A distribution constructor written as a value in a definition or a plate cell,
-such as `LogNormal(mu, sigma)` in `pmf = day_masses(LogNormal(mu, sigma), 15)`
+such as `LogNormal(mu, sigma)` in `pmf = day_masses(LogNormal(mu, sigma); D = 15)`
 or `d = LogNormal(mu, sigma)`, is RK's own law at those parameters, the law
 `x ~ LogNormal(mu, sigma)` scores with, and never a Distributions.jl struct
-(RKPPL 0.1.392). The function
+(RKPPL 0.1.393). The function
 receives a law value ([Laws as values](distribution-api.md#Laws-as-values)).
 It reads the law through its endpoints, such as `d.cdf(x)`, and its parameters
 by name, such as `d.location` and `d.scale`. A method can select the law by
 its type, `KernelObjectValue{typeof(lognormal)}`. The function needs source
-the emitters can read, such as a `@traceable` definition. `jax_source` then
-translates the model, including a keyword call of the function, and
-`cpp_source` translates its positional call.
+the emitters can read, such as a `@traceable` definition. `jax_source` and
+`cpp_source` then translate the model, a keyword call of the function
+included.
 
 ```@example lawvalues
 using ReactiveKernels, ReactiveKernelsPPL
 using Distributions: LogNormal, cdf
 
-@traceable function day_masses(d, D::Int)
+@traceable function day_masses(d; D::Int)
     p = fill(0.0, D)
     for k in 1:D
         p[k] = d.cdf(k + 0.5) - d.cdf(k - 0.5)
@@ -31,7 +31,7 @@ end
 delays = @rkppl begin
     mu ~ Normal(1.5, 0.5)
     sigma ~ LogNormal(-0.9, 0.3)
-    pmf = day_masses(LogNormal(mu, sigma), 15)
+    pmf = day_masses(LogNormal(mu, sigma); D = 15)
     y .~ Normal.(pmf, 0.01)
 end
 bound = delays() | (; y = fill(0.05, 15))

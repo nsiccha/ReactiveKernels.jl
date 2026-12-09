@@ -11,8 +11,9 @@ include(joinpath(pkgdir(ReactiveKernels), "test", "jax_python.jl"))
 # hand in `@rkppl`. Natively, in `jax_source` and in `cpp_source` the function
 # receives the law's value and reads it through its endpoints.
 
-# A stand-in for the delay masses: day k's share of the first D days.
-@traceable function law_value_pmf(d, D::Int)
+# A stand-in for the delay masses: day k's share of the first D days, called
+# with a keyword as BRM's `censored_pmf` is.
+@traceable function law_value_pmf(d; D::Int)
     p = fill(0.0, D)
     total = d.cdf(D + 0.5) - d.cdf(0.5)
     for k in 1:D
@@ -24,19 +25,19 @@ end
 const LAW_VALUE_LOGNORMAL = @rkppl begin
     mu ~ Normal(1.5, 0.5)
     sigma ~ LogNormal(-0.9, 0.3)
-    pmf = law_value_pmf(LogNormal(mu, sigma), 15)
+    pmf = law_value_pmf(LogNormal(mu, sigma); D = 15)
     y .~ Normal.(pmf, 0.01)
 end
 const LAW_VALUE_GAMMA = @rkppl begin
     k ~ LogNormal(0.5, 0.3)
     theta ~ LogNormal(0.7, 0.3)
-    pmf = law_value_pmf(Gamma(k, theta), 15)
+    pmf = law_value_pmf(Gamma(k, theta); D = 15)
     y .~ Normal.(pmf, 0.01)
 end
 const LAW_VALUE_WEIBULL = @rkppl begin
     k ~ LogNormal(0.5, 0.3)
     lambda ~ LogNormal(1.5, 0.3)
-    pmf = law_value_pmf(Weibull(k, lambda), 15)
+    pmf = law_value_pmf(Weibull(k, lambda); D = 15)
     y .~ Normal.(pmf, 0.01)
 end
 # A function of a law that is the law's endpoint: `normal(mu, 1.0).logpdf(x)`.
@@ -50,7 +51,7 @@ end
 const LAW_VALUE_DEFINED = @rkppl begin
     mu ~ Normal(1.5, 0.5)
     d = LogNormal(mu, 0.5)
-    pmf = law_value_pmf(d, 15)
+    pmf = law_value_pmf(d; D = 15)
     lp = logpdf(d, 2.0) + cdf(d, 1.5)
     y .~ Normal.(pmf, 0.01)
 end
@@ -65,7 +66,7 @@ const LAW_VALUE_PLATE = @rkppl begin
     mu ~ Normal(1.5, 0.5)
     @plate for i in eachindex(y)
         d = LogNormal(mu + x[i], 0.5)
-        m[i] = law_value_pmf(d, 4)[1] + law_value_pmf(Gamma(2.0, exp(mu)), 4)[2] + logpdf(d, 2.0)
+        m[i] = law_value_pmf(d; D = 4)[1] + law_value_pmf(Gamma(2.0, exp(mu)); D = 4)[2] + logpdf(d, 2.0)
         y[i] ~ Normal(m[i], 1)
     end
 end
