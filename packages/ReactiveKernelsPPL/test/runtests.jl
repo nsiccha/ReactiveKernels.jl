@@ -349,6 +349,7 @@ const _PPL_TEST_FILES = (
     "test_sweep_replicate.jl",
     "test_sweep_failclosed.jl",
     "test_functions_as_values.jl",
+    "test_lambda_arguments.jl",
     "test_kernel_composition.jl",
     "test_destructuring.jl",
     "test_completed_covariate_kernel.jl",

@@ -148,7 +148,7 @@ entry's own code, so the source compiles only with the Enzyme plugin
 `-passes=preserve-nvvm,enzyme,preserve-nvvm-end`), libEnzyme `d446e665` or later. An entry
 that allocates an array and fills it in a loop, as `eta` above, can need
 `cb5597b1` or later at `-O2`. Since ReactiveKernels 0.1.578, which emits
-each called body as a function, an entry needs two more Enzyme fixes;
+each called body as a function, an entry needs three more Enzyme fixes;
 [C++ gradient entries](cpp-gradient.md) names them and says when.
 ReactiveKernelsPPL's `test_cpp_source.jl` compiles this model's entry, and a
 law chosen by a condition, and checks both against native Enzyme gradients.

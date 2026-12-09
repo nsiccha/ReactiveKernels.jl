@@ -149,6 +149,55 @@ register_source_provider!(provided_source)
     total = provided_tail(x[1], s) + provided_clamped(x, cap) + provided_and_traced(s)
 end
 
+# Keyword formals, as a generated helper called `hsgp_basis(x; k = M,
+# domain = (-L, L))[1]` has them (co-report `ad7852e2` on the same snag). The
+# provider declares them; Julia selects a keyword call's method by its
+# positional argument types alone.
+const KEYWORD_BODY = quote
+    total = 0.0
+    for j in 1:k
+        v = x * j
+        total += v < lo ? lo : (v > hi ? hi : v)
+    end
+    total
+end
+@eval provided_keywords(x; k::Int, lo = -1.0, hi = lo + 2.0) = $KEYWORD_BODY
+PROVIDED_SOURCES[provided_keywords] = TraceableSource((:x,), KEYWORD_BODY, @__MODULE__;
+    keywords = (:(k::Int), :(lo = -1.0), :(hi = lo + 2.0)))
+provided_pair(x; scale = 1.0) = (x * scale, x / scale)
+PROVIDED_SOURCES[provided_pair] = TraceableSource((:x,), :((x * scale, x / scale)), @__MODULE__;
+    keywords = (Expr(:kw, :scale, 1.0),))
+provided_domain(x; domain) = (x - domain[1]) / (domain[2] - domain[1])
+PROVIDED_SOURCES[provided_domain] = TraceableSource((:x,),
+    :((x - domain[1]) / (domain[2] - domain[1])), @__MODULE__; keywords = (:domain,))
+# `@traceable` keyword methods, one called with an optional positional omitted.
+@traceable traced_keywords(x; k::Int = 2, offset = 0.5) = x * k + offset
+@traceable traced_defaults(x, y = 3.0; scale = 2.0) = (x + y) * scale
+
+@kernel keyword_calls(x::Vector{Float64}, s::Float64, lo::Float64, k::Int64) = begin
+    total = provided_keywords(s; k = k, lo = lo) + provided_keywords(s; k) +
+            provided_pair(s; scale = 2.0)[1] + provided_domain(x[1]; domain = (lo, lo + 4.0)) +
+            traced_keywords(s) + traced_keywords(s; offset = lo) +
+            traced_defaults(s) + traced_defaults(s; scale = lo)
+end
+keyword_expected(x, s, lo, k) =
+    provided_keywords(s; k, lo) + provided_keywords(s; k) + provided_pair(s; scale = 2.0)[1] +
+    provided_domain(x[1]; domain = (lo, lo + 4.0)) + traced_keywords(s) +
+    traced_keywords(s; offset = lo) + traced_defaults(s) + traced_defaults(s; scale = lo)
+# Calls Julia itself refuses.
+@kernel keyword_missing(s::Float64) = begin
+    y = provided_keywords(s; lo = s)
+end
+@kernel keyword_mistyped(s::Float64) = begin
+    y = provided_keywords(s; k = s)
+end
+@kernel keyword_unknown(s::Float64, k::Int64) = begin
+    y = provided_keywords(s; k, width = s)
+end
+@kernel keyword_undeclared(s::Float64) = begin
+    y = provided_tail(s, s; z = s)
+end
+
 # The numbered names a body's lowering mints (`rk_d_3`) are unique per
 # emission; a function definition is found by its parameter list.
 definitions(src) = count(m -> true, eachmatch(r"^static [^\n(]+ rk_\w+\(rk_cpp::context& rk_context"m, src))
@@ -307,6 +356,58 @@ end
                             x, length(x), s, cap) ≈ expected
                 @test ccall(status, Cint, (Ptr{Cdouble}, Int64, Cdouble, Cdouble, Ref{Cdouble}),
                             x, length(x), s, cap, output) == 0
+                @test output[] ≈ expected
+            end
+        finally
+            foreach(Libdl.dlclose, handles)
+        end
+    end
+end
+
+@testset "cpp_source binds keyword arguments as Julia's keyword sorter does" begin
+    # Required keywords, declared types and unknown keywords, as Julia checks them.
+    @test_throws "required keyword `k` is missing" cpp_source(keyword_missing; want = :y)
+    @test_throws "keyword `k` of `provided_keywords` must have type Int" cpp_source(
+        keyword_mistyped; want = :y)
+    @test_throws "has no keyword width" cpp_source(keyword_unknown; want = :y)
+    # A source without keyword formals cannot take the call's keywords.
+    @test_throws "declares no keywords; the call passes z" cpp_source(keyword_undeclared; want = :y)
+    # Keyword formals are written as after the `;`, and named once.
+    @test TraceableSource((:x,), :x, @__MODULE__; keywords = (:(k = 1),)).keywords == (Expr(:kw, :k, 1),)
+    @test_throws "keyword formals as Julia writes them" TraceableSource(
+        (:x,), :x, @__MODULE__; keywords = (:(f(k)),))
+    @test_throws "keyword name `x` twice, or as an argument name too" TraceableSource(
+        (:x,), :x, @__MODULE__; keywords = (:x,))
+
+    exceptions = cpp_source(keyword_calls; want = :total, name = :keyword_calls)
+    portable = cpp_source(keyword_calls; want = :total, name = :keyword_calls, runtime = :portable)
+    compiler = Sys.which("c++")
+    if compiler === nothing
+        @test_skip "a C++17 compiler is needed for keyword-call checks"
+        return
+    end
+    native = prepare(keyword_calls; want = :total)
+    mktempdir() do dir
+        libraries = map((("exceptions", exceptions, String[]),
+                         ("portable", portable, ["-fno-exceptions"]))) do (stem, src, flags)
+            file, library = joinpath(dir, stem * ".cpp"), joinpath(dir, stem * "." * Libdl.dlext)
+            write(file, src)
+            run(`$compiler -std=c++17 -O1 -fPIC -shared $flags $file -o $library`)
+            library
+        end
+        handles = Libdl.dlopen.(libraries)
+        try
+            thrown, status = Libdl.dlsym.(handles, :keyword_calls)
+            output = Ref(-99.0)
+            # Both clamps of the loop, a default that reads an earlier keyword,
+            # and loops of each length.
+            for x in ([0.5, 2.0], [-1.5]), s in (-0.7, 0.4), lo in (-0.5, 0.25), k in (1, 3)
+                expected = native(x, s, lo, k)
+                @test expected ≈ keyword_expected(x, s, lo, k)
+                @test ccall(thrown, Cdouble, (Ptr{Cdouble}, Int64, Cdouble, Cdouble, Int64),
+                            x, length(x), s, lo, k) ≈ expected
+                @test ccall(status, Cint, (Ptr{Cdouble}, Int64, Cdouble, Cdouble, Int64, Ref{Cdouble}),
+                            x, length(x), s, lo, k, output) == 0
                 @test output[] ≈ expected
             end
         finally

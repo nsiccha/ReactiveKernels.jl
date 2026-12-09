@@ -127,6 +127,41 @@ end
     return total
 end
 
+# A range value is the vector of its elements, as a generator over it reads
+# it: a loop over one runs over its positions. `prepare_data` computes a range
+# the data alone size (`1:prod(d.modes)`, RKPPL's plate argument of an HSGP),
+# which a helper loops over with the position (snag jax-source-data-fec7a3b9);
+# a range the functions build is iterated the same way.
+@traceable function range_squares(x, r)
+    s = 0.0
+    for i in r
+        s += x[i]^2
+    end
+    s
+end
+@kernel range_data(x, d) = begin
+    modes = d.modes
+    r = 1:prod(modes)
+    lp = range_squares(x, r)
+end
+@kernel range_count(x, d) = begin
+    modes = d.modes
+    m = prod(modes)
+    r = 1:m
+    lp = range_squares(x, r)
+end
+@traceable function weighted_positions(x)
+    r = 1:length(x)
+    s = 0.0
+    for i in r
+        s += i * x[i]
+    end
+    s
+end
+@kernel range_local(x::Vector{Float64}) = begin
+    lp = weighted_positions(x)
+end
+
 reverse_derivative(f, a, values) =
     Enzyme.autodiff(Enzyme.Reverse, f, Enzyme.Active, Enzyme.Active(a),
                     Enzyme.Const(values))[1][1]
@@ -173,6 +208,40 @@ reverse_derivative(f, a, values) =
             got = rk_jax_evaluate(loops, name, (0.7, values); grad = true)
             @test isequal(got.value, value) || got.value ≈ value
             @test isequal(got.grad, derivative) || got.grad ≈ derivative
+        end
+    else
+        @test_skip "RK_JAX_PYTHON not set"
+    end
+end
+
+@testset "jax_source: a loop over a range value" begin
+    T = (; x = Vector{Float64}, d = typeof((modes = [2, 3], y = [1.0, 2.0])))
+    sources = [jax_source(k; have = (:x, :d), want = :lp, types = T, data = (:d,))
+               for k in (range_data, range_count)]
+    for src in sources
+        # `prepare_data` computes the range; one loop runs over it.
+        @test occursin("np.arange(1, ", string(src))
+        @test count("jax.lax.fori_loop(", string(src)) == 1
+    end
+    local_src = jax_source(range_local; have = (:x,), want = :lp)
+    @test count("jax.lax.fori_loop(", string(local_src)) == 1
+    if rk_jax_available()
+        for (k, src) in zip((range_data, range_count), sources)
+            f = prepare(k; have = (:x, :d), want = :lp)
+            # Lengths 6, 20 and 0 (an empty range) of one module.
+            for modes in ([2, 3], [4, 5], [0, 3])
+                n = prod(modes)
+                x = collect(range(0.1, 2.0; length = n + 2))
+                d = (; modes, y = [1.0, 2.0])
+                got = rk_jax_evaluate(src, :kernel, (x, d); prepare = true, grad = true)
+                @test got.value ≈ f(x, d) rtol = 1e-12
+                @test got.grad ≈ [i <= n ? 2x[i] : 0.0 for i in eachindex(x)] rtol = 1e-12
+            end
+        end
+        for x in ([0.5, -1.0, 2.0], Float64[])
+            got = rk_jax_evaluate(local_src, :kernel, (x,); grad = true)
+            @test got.value ≈ weighted_positions(x) atol = 1e-14
+            @test got.grad == collect(1.0:length(x))
         end
     else
         @test_skip "RK_JAX_PYTHON not set"

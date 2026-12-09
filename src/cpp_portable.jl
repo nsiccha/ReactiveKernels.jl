@@ -23,7 +23,10 @@ function _cpp_portable_type(T, owned)
 end
 _cpp_result_type(ctx, T, owned) = _cpp_is_portable(ctx) && T !== Union{} ?
     _cpp_portable_type(T, owned) : _cpp_backend_type(ctx, T)
+# A complex element is two floating-point numbers that need no construction
+# or destruction, so call storage holds it as it holds a real one.
 function _cpp_array_element(ctx, T)
+    _cpp_is_complex(T) && return _cpp_type(_cpp_complex_type!(ctx, T))
     _cpp_is_portable(ctx) && !(T <: Union{AbstractFloat,Integer,Bool}) &&
         _cpp_error(ctx, "portable owned arrays currently require scalar numerical elements; ",
                    T, " needs explicit object construction and destruction")

@@ -82,7 +82,7 @@ reference = logpdf(Gamma(2.5, 1 / 1.5), 1.2)
 
 A law called with values outside a kernel body, such as `lognormal(0.1, 0.4)`,
 `normal(0.0, 2.0)` or `gamma(; shape = 2.5, scale = 1.5)`, is a
-[`KernelObjectValue`](@ref) (RK 0.1.605): the record of the parameters it was
+[`KernelObjectValue`](@ref) (RK 0.1.610): the record of the parameters it was
 called with, under the names of its call signature or named binding, whose
 type is the law's. A function takes it like any value.
 `d.location` reads a parameter; `d.cdf(x)` runs the endpoint at the value's

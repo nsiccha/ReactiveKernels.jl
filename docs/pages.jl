@@ -20,6 +20,7 @@ const SITE_PAGES = [
         "C++ translations" => "cpp-translations.md",
         "C++ arrays" => "cpp-arrays.md",
         "C++ linear algebra" => "cpp-linear-algebra.md",
+        "Fourier transforms" => "cpp-fourier.md",
         "C++ gradient entries" => "cpp-gradient.md",
         "R and WebAssembly bindings" => "cpp-bindings.md",
         "C++ workspaces" => "cpp-workspace.md",

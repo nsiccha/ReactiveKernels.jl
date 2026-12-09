@@ -25,7 +25,8 @@ BLAS, so values agree to rounding. Base arithmetic with vector operands
 follows Julia too: negation, scaling by a number (`a * x`, `x * a`, `x / a`),
 and sums and differences of vectors. Mismatched lengths are a
 `DimensionMismatch`. Matrix products, transposed matrices, factorizations and
-solves are in [C++ linear algebra](cpp-linear-algebra.md). Other arithmetic
+solves are in [C++ linear algebra](cpp-linear-algebra.md), Fourier transforms and
+complex numbers in [Fourier transforms](cpp-fourier.md). Other arithmetic
 with an array operand raises `CppEmissionError`; write elementwise work with
 dotted operators. Matrix inputs need the portable runtime.
 
@@ -53,6 +54,22 @@ asks the providers for a call that has no C++ translation of its own and no
 comes first. A package whose core does not load ReactiveKernels can supply
 its helpers' sources this way from its ReactiveKernels extension. Native
 execution still runs the original method.
+
+## Keyword arguments
+
+A call with keyword arguments, such as `basis(x; k = M, domain = (-L, L))`,
+binds the keyword formals of the method its positional argument types select,
+as Julia's keyword sorter does. Those formals come from an `@traceable`
+method's signature, or from the `keywords` of a provider's `TraceableSource`,
+for example `TraceableSource((:x,), body, mod; keywords = (:(k::Int),
+:(domain = (-1.0, 1.0))))`. A passed keyword is an argument of the translated
+body. An omitted one runs its default in the method's scope, left to right, so
+a default may read the arguments and earlier keywords. A call that omits an
+optional positional argument of an `@traceable` keyword method fills it in and
+translates the call it forwards to. A missing required keyword, an unknown
+keyword, a value of another declared type, or keywords passed to a source
+that declares none raise `CppEmissionError`, as Julia refuses those calls.
+Splatted keyword arguments (`f(x; kw...)`) are not translated.
 
 ## Integers and conversions
 

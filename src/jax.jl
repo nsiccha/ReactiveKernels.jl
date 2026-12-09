@@ -3048,7 +3048,10 @@ function _jax_loop_element(ctx::_JaxContext, binding, iter, position::Symbol,
         name
     end
     xs = ctx.locals[collection]
-    _jax_is_array(xs.T) && _jax_rank(xs.T) == 1 && !(xs.T <: AbstractRange) ||
+    # A range value (`r = 1:n`, or one `prepare_data` computed, such as
+    # `1:prod(d.modes)`) is the vector of its elements, as a generator over it
+    # reads it: the loop runs over its positions, to its stored length.
+    _jax_is_array(xs.T) && _jax_rank(xs.T) == 1 ||
         _jax_error("the loop binding `", binding, "` iterates a `", xs.T, "`: a JAX loop ",
                    "iterates a range, or the elements of a vector", _jax_where(ctx))
     _jax_function_call(ctx, length, [xs]), Expr(:ref, collection, position)
@@ -8790,12 +8793,14 @@ function _jax_traceable_body(ctx::_JaxContext, f, args::Vector{_PyVal}, kw = Pai
         called = try which(calltypes) catch; nothing end
         (called === nothing || called.sig != expected) && (source = nothing)
     end
-    if source === nothing
-        isempty(kw) || return nothing
-        source = _traceable_source(typeof(f), types...)
-    end
+    source === nothing && isempty(kw) && (source = _traceable_source(typeof(f), types...))
     # A method a package generates: its source from a registered provider.
+    # Julia selects the method of a keyword call by its positional argument
+    # types alone, so a keyword call asks the same question; only a source
+    # that declares keyword formals binds the call's keywords. Without them
+    # the call keeps its translation from lowered code.
     source === nothing && (source = _provided_source(f, types))
+    source === nothing || isempty(kw) || length(source) >= 7 || (source = nothing)
     source === nothing && return nothing
     names, body, mod = source
     length(source) >= 5 && (body = _jax_static_parameters(body, source[5]))
@@ -12313,7 +12318,8 @@ function _jax_prepared_functions!(mod::_JaxModule, bodies, functions, plans, typ
             types isa Tuple && k <= length(types) ? types[k] : valtype(v)
     end
     split = _jax_prepare_split(plans, ports, excluded; have_types, keep, cells, host_constants,
-                               layout = mod.layout, cell_reasons = mod.cell_reasons)
+                               layout = mod.layout, cell_reasons = mod.cell_reasons,
+                               helper_names = mod.helper_names)
     # A host prefix can replace a group of rows with their concatenation.
     # Remember which public results read that nested port before splitting it.
     if any(_jax_nested_rows, Base.values(have_types))

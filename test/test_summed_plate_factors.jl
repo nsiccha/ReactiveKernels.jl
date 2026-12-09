@@ -82,6 +82,26 @@ end
     total::Float64 = sum(lp)
     return total
 end
+# A cell's own condition that selects a shared value (todo 16pdtt1): off its
+# support the cell is -Inf, its density computed at a placeholder there, as
+# the LogNormal law selects. In `arm_log` the arm itself takes the logarithm,
+# which a cell off the support never evaluates.
+@kernel authored_support(y::Vector{Float64}, mu::Vector{Float64}, sigma::Float64) = begin
+    lp = plate(y, mu) do yi, mi
+        log_y = yi <= 0 ? 0.0 : log(yi)
+        density = -0.5 * ((log_y - mi) / sigma)^2 - log(sigma) - log_y
+        yi <= 0 ? -Inf : density
+    end
+    total::Float64 = sum(lp)
+    return total
+end
+@kernel arm_log(y::Vector{Float64}, mu::Vector{Float64}, sigma::Float64) = begin
+    lp = plate(y, mu) do yi, mi
+        yi <= 0 ? -Inf : -0.5 * ((log(yi) - mi) / sigma)^2 - log(sigma)
+    end
+    total::Float64 = sum(lp)
+    return total
+end
 # One guard on a shared scale, written four ways: as a statement of its own,
 # inside the density, with `||`, and as an eager selection.
 @kernel statement_guard(y::Vector{Float64}, mu::Float64, sigma::Float64) = begin
@@ -336,6 +356,39 @@ end
 # The ordinary reverse gradient in a scalar `mu` and `sigma`.
 _scalar_gradient(k, y, mu, sigma) = Enzyme.autodiff(Enzyme.Reverse, Enzyme.Const(k),
     Enzyme.Active, Enzyme.Const(y), Enzyme.Active(mu), Enzyme.Active(sigma))[1][2:3]
+
+@testset "a cell that selects a shared value by its own condition keeps the factored loop" begin
+    # The factored cell reads the density a cell selects on the support, and
+    # each cell checks its own condition: the plate's own loop runs when one
+    # cell is off the support. LogNormal's scale enters once again, its factor
+    # computed once by name (todo 16pdtt1).
+    for kernel in (shared_lognormal, authored_support)
+        k = prepare(kernel)
+        literal = prepare(kernel; simplify = false)
+        code = _code(k)
+        @test occursin("#factored_held\" = ", code)
+        @test occursin("#factored_factor_1\" = ", code)
+        y = exp.(Y)
+        # On the support, at the location, one cell at zero, one negative, all negative.
+        for obs in (y, exp.(MU), [y[1:end-1]; 0.0], [-1.0; y[2:end]], -y)
+            for sigma in (0.7, 2.0, 1e-3)
+                v, vl = k(obs, MU, sigma), literal(obs, MU, sigma)
+                @test _agrees(v, vl; rtol = 1e-14)
+                g, gl = _gradient(k, obs, MU, sigma), _gradient(literal, obs, MU, sigma)
+                @test all(_agrees.(g[1], gl[1]; rtol = 1e-13))
+                @test _agrees(g[2], gl[2]; rtol = 1e-13)
+            end
+        end
+        @test k(Float64[], Float64[], 0.7) == literal(Float64[], Float64[], 0.7) == 0.0
+    end
+    # A value the arm computes itself stays in the arm: no cell off the
+    # support takes its logarithm.
+    k, literal = prepare(arm_log), prepare(arm_log; simplify = false)
+    @test !occursin("#factored_held", _code(k))
+    for obs in (exp.(Y), [-1.0; exp.(Y[2:end])])
+        @test _agrees(k(obs, MU, 0.7), literal(obs, MU, 0.7); rtol = 1e-14)
+    end
+end
 
 @testset "a shared guard is decided once wherever it is written" begin
     for kernel in (statement_guard, inline_guard, or_guard, eager_guard)

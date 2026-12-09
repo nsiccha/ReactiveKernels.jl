@@ -78,8 +78,8 @@ literal gather, and `prepare_data` passes no extra arrays for them, so
 their functions compile the same program as before. Values agree with the literal product up to the order
 of each sum's terms; an index outside the table reads what the literal gather reads.
 An `A` that broadcasts against the gathered rows, and an index the
-functions compute, keep the literal translation. Native preparation is
-unchanged.
+functions compute, keep the literal translation. Native programs read
+rows in place ([reusable buffers](nonallocating.md#Rows-read-at-an-index)).
 
 ## Package translations
 

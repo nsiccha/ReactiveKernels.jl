@@ -4216,12 +4216,21 @@ function _traceable_no_return(ex, signature, owner = "@traceable")
 end
 
 """
-    TraceableSource(argument_names, body, mod::Module)
+    TraceableSource(argument_names, body, mod::Module; keywords = ())
 
 The Julia source of one method, as a package that generates the method hands
 it to `jax_source` and `cpp_source` through [`register_source_provider!`](@ref):
 the method's formal names in order, its body, and the module whose globals the
-body reads. `jax_source` translates a call of the method from this body as it
+body reads.
+
+`keywords` declares the method's keyword formals in order, as Julia writes
+them after the `;`: `k`, `k::T`, `k = default` or `k::T = default`, for
+example `(:k, :(domain = (-1.0, 1.0)))`. A call binds each keyword it passes
+and runs the defaults of the others in the method's scope, left to right, as
+Julia's keyword sorter does, so a default reads the arguments and the
+keywords before it; a missing required keyword, an unknown keyword or a
+value of another declared type is refused. A method with keyword formals
+must declare them, whether its calls pass keywords or not. `jax_source` translates a call of the method from this body as it
 translates an [`@traceable`](@ref) body: a `for` loop becomes
 `jax.lax.fori_loop`, an `if` becomes `jax.lax.cond`, `A[i] = v` becomes
 `A.at[i].set(v)`, and `prepare_data` runs the body as host Python with Python
@@ -4244,7 +4253,8 @@ struct TraceableSource
     argument_names::Tuple{Vararg{Symbol}}
     body::Any
     mod::Module
-    function TraceableSource(argument_names, body, mod::Module)
+    keywords::Tuple
+    function TraceableSource(argument_names, body, mod::Module; keywords = ())
         names = Tuple(argument_names)
         for name in names
             name isa Symbol || throw(ArgumentError(
@@ -4252,9 +4262,28 @@ struct TraceableSource
         end
         allunique(names) || throw(ArgumentError(
             "TraceableSource got the argument name `$(first(n for n in names if count(==(n), names) > 1))` twice."))
-        new(names, _traceable_tail_body(body, Expr(:tuple, names...), "TraceableSource"), mod)
+        declarations = Tuple(_source_keyword_declaration(k) for k in keywords)
+        all_names = (names..., (_source_keyword_name(k) for k in declarations)...)
+        allunique(all_names) || throw(ArgumentError(
+            "TraceableSource got the keyword name `$(first(n for n in all_names if count(==(n), all_names) > 1))` " *
+            "twice, or as an argument name too."))
+        new(names, _traceable_tail_body(body, Expr(:tuple, names...), "TraceableSource"), mod, declarations)
     end
 end
+
+# A keyword formal as `@traceable` records one: `k`, `k::T`, or `Expr(:kw, …)`
+# with its default (a quoted `k = default` is an assignment).
+function _source_keyword_declaration(k)
+    defaulted = k isa Expr && k.head in (:kw, :(=)) && length(k.args) == 2
+    formal = defaulted ? k.args[1] : k
+    formal isa Symbol || formal isa Expr && formal.head === :(::) && length(formal.args) == 2 &&
+        formal.args[1] isa Symbol || throw(ArgumentError(
+            "TraceableSource takes keyword formals as Julia writes them after the `;` (`k`, `k::T`, " *
+            "`k = default` or `k::T = default`); got `$(repr(k))`."))
+    defaulted ? Expr(:kw, formal, k.args[2]) : formal
+end
+_source_keyword_name(k) = (k isa Expr && k.head === :kw ? _source_keyword_name(k.args[1]) :
+                           k isa Expr ? k.args[1] : k)::Symbol
 
 const _SOURCE_PROVIDERS = Any[]
 const _SOURCE_PROVIDERS_LOCK = ReentrantLock()
@@ -4277,6 +4306,11 @@ call's argument types, in the JAX functions and in `prepare_data` alike.
 provider returns `nothing` when it has no source for that call, or the
 [`TraceableSource`](@ref) of the method that arguments of those types call
 natively, so the translation computes what native execution computes.
+A call with keyword arguments asks the same question, since Julia selects
+the method of a keyword call by its positional argument types alone; the
+source then declares the method's keyword formals (`keywords`), which bind the
+call's keywords and defaults. `jax_source` translates a keyword call whose
+source declares no keyword formals from lowered code; `cpp_source` refuses it.
 Providers are asked in the order they were registered, and the first source
 wins. A call that no provider answers is translated by `jax_source` from its
 lowered code, which must be straight-line; `cpp_source` refuses it with a
@@ -4297,7 +4331,10 @@ end
 
 # The source a registered provider supplies for a call of `f` with arguments of
 # `types`, as `(names, body, module)` (the first entries of what
-# `_traceable_source` returns), or `nothing` when no provider has one.
+# `_traceable_source` returns), or `nothing` when no provider has one. A source
+# with keyword formals takes the layout `@traceable` records a keyword method
+# with: no recorded signature, static parameters or vararg, then the keyword
+# declarations, which `jax_source` and `cpp_source` bind.
 function _provided_source(f, types)
     providers = Base.@lock _SOURCE_PROVIDERS_LOCK copy(_SOURCE_PROVIDERS)
     isempty(providers) && return nothing
@@ -4312,7 +4349,9 @@ function _provided_source(f, types)
             "the source provider `$(provider)` returned a source over " *
             "$(length(source.argument_names)) arguments $(source.argument_names) for a call of " *
             "`$(f)` with $(length(types)), argument types $(argument_types)."))
-        return (source.argument_names, source.body, source.mod)
+        isempty(source.keywords) && return (source.argument_names, source.body, source.mod)
+        return (source.argument_names, source.body, source.mod, nothing, NamedTuple(), false,
+                source.keywords)
     end
     nothing
 end

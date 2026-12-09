@@ -3,7 +3,7 @@ module CppGradientEntryTests
 # static Enzyme for the ordinary reverse derivative (src/cpp_gradient.jl).
 # Gradients are checked against their closed forms, an independent reference.
 # The compiled checks run only when `RK_CPP_ENZYME_PLUGIN` names an LLVM 21
-# Enzyme plugin, of libEnzyme `8d0630fb` or later; `RK_CPP_BOOST_INCLUDE`
+# Enzyme plugin, of libEnzyme `2011d7dd` or later; `RK_CPP_BOOST_INCLUDE`
 # names Boost's headers if the compiler does not find them (the internal
 # `digamma` uses Boost.Math).
 using ReactiveKernels, SpecialFunctions, Test, Libdl
@@ -99,6 +99,38 @@ end
         s
     end
 end
+# A called kernel that allocates an array, fills it in a loop and reads the
+# previous element only past the first iteration, as EpiNow2's secondary
+# reports helper does (snag `static-enzyme-ca-6f6f1ba1`). The source emits the
+# called body as a function of its own (ReactiveKernels 0.1.578 and later).
+# Compiled in a translation unit of its own, clang inlines
+# `rk_cpp::filled<double>`, so the elements sit at a constant offset behind
+# their block's header. Static Enzyme's type analysis typed the guarded read
+# at the loop's first index, the header's `next` pointer, and stopped with
+# `Illegal updateAnalysis` before libEnzyme `2011d7dd` (Enzyme snag
+# `static-enzyme-ty-b199f209`).
+@kernel ge_running(x::AbstractVector{Float64}, cumulative::Bool) = begin
+    running = begin
+        out = zeros(length(x))
+        for i in eachindex(out)
+            if cumulative && i > 1
+                out[i] = out[i - 1]
+            end
+            out[i] = out[i] + x[i]
+        end
+        out
+    end
+end
+@kernel ge_guarded(q::Vector{Float64}, cumulative::Bool) = begin
+    lp = begin
+        a = ge_running(q, cumulative)
+        s = 0.0
+        for i in eachindex(a)
+            s += a[i] * a[i]
+        end
+        s
+    end
+end
 
 # The C layouts of the record entries' inputs and outputs (cpp_header).
 struct GeVector
@@ -144,6 +176,10 @@ function ge_index_dq(q, idx, w)
     end
     return dq
 end
+# lp = Σᵢ aᵢ² with a = cumsum(q) when cumulative, else a = q, so
+# ∂lp/∂qⱼ = 2 Σ_{i ≥ j} aᵢ, or 2qⱼ.
+ge_guarded_value(q, cumulative) = sum(abs2, cumulative ? cumsum(q) : q; init = 0.0)
+ge_guarded_dq(q, cumulative) = cumulative ? 2 .* reverse(cumsum(reverse(cumsum(q)))) : 2 .* q
 
 @testset "cpp_source gradient entries" begin
     model = cpp_source(ge_model; want = :lp, name = :ge, runtime = :portable, gradient = :q)
@@ -246,6 +282,9 @@ end
     # `double` and one of `int64_t`.
     index = cpp_source(ge_index; want = :lp, name = :gi, runtime = :portable, gradient = :q)
     @test occursin("rk_cpp::filled<double>(", index) && occursin("rk_cpp::filled<int64_t>(", index)
+    # `ge_running`'s body is a function of its own, which `ge_guarded` calls.
+    guarded = cpp_source(ge_guarded; want = :lp, name = :gg, runtime = :portable, gradient = :q)
+    @test occursin(r"^static rk_cpp::array<double> rk_gg_\w+\(rk_cpp::context& rk_context, rk_cpp::view<double> rk_x, bool rk_\w+\) \{"m, guarded)
     # An active matrix or tuple, several WANTs and a matrix WANT are refused.
     @test_throws CppEmissionError cpp_source(ge_basis; want = :lp, runtime = :portable, gradient = :basis)
     @test_throws CppEmissionError cpp_source(ge_pair; want = :lp, runtime = :portable, gradient = :pair)
@@ -261,25 +300,33 @@ end
     end
     boost = get(ENV, "RK_CPP_BOOST_INCLUDE", "")
     flags = isempty(boost) ? String[] : ["-isystem", boost]
+    # Compiles `source` as one translation unit, runs static Enzyme on it and
+    # links the result into a library `name` in `dir`. The unit's IR before
+    # and after Enzyme stays at `name.ll` and `name.e.ll`.
+    function compile_entries(dir, name, source)
+        file, ll, ell = (joinpath(dir, name * ext) for ext in (".cpp", ".ll", ".e.ll"))
+        write(file, source)
+        run(`$clang -std=c++17 -O2 -fPIC -fno-exceptions $flags -S -emit-llvm $file -o $ll`)
+        log = joinpath(dir, name * ".enzyme.log")
+        ok = success(pipeline(`$opt -load-pass-plugin=$plugin -passes=preserve-nvvm,enzyme,preserve-nvvm-end -S $ll -o $ell`;
+            stderr = log))
+        ok || error("static Enzyme failed:\n" * read(log, String))
+        run(`$opt -passes=default\<O2\> $ell -o $(joinpath(dir, name * ".bc"))`)
+        library = joinpath(dir, name * "." * Libdl.dlext)
+        run(`$clang -shared -fPIC $(joinpath(dir, name * ".bc")) -o $library`)
+        return library
+    end
     mktempdir() do dir
-        file = joinpath(dir, "entries.cpp")
         # The sources are one translation unit, as a consumer includes them.
         # Clang keeps `rk_cpp::filled<long>` out of line in it, as in a large
         # generated kernel: the layout `ge_index` checks.
-        write(file, model * ordered * model32 * plain * basis * pair * wide * index)
-        run(`$clang -std=c++17 -O2 -fPIC -fno-exceptions $flags -S -emit-llvm $file -o $(joinpath(dir, "p.ll"))`)
-        ok = success(pipeline(`$opt -load-pass-plugin=$plugin -passes=preserve-nvvm,enzyme,preserve-nvvm-end -S $(joinpath(dir, "p.ll")) -o $(joinpath(dir, "e.ll"))`;
-            stderr = joinpath(dir, "enzyme.log")))
-        ok || error("static Enzyme failed:\n" * read(joinpath(dir, "enzyme.log"), String))
-        ir = read(joinpath(dir, "e.ll"), String)
+        library = compile_entries(dir, "entries", model * ordered * model32 * plain * basis * pair * wide * index)
+        ir = read(joinpath(dir, "entries.e.ll"), String)
         # Enzyme resolved its derivative's `digamma` to the internal definitions.
         @test !occursin(r"declare [^\n]*@digamma\(", ir)
         @test !occursin(r"declare [^\n]*@digammaf\(", ir)
         @test !occursin(r"call [^\n]*@__enzyme_autodiff", ir)
-        @test occursin(r"define [^\n]*@_ZN6rk_cpp6filledIlEE", read(joinpath(dir, "p.ll"), String))
-        run(`$opt -passes=default\<O2\> $(joinpath(dir, "e.ll")) -o $(joinpath(dir, "o.bc"))`)
-        library = joinpath(dir, "entries." * Libdl.dlext)
-        run(`$clang -shared -fPIC $(joinpath(dir, "o.bc")) -o $library`)
+        @test occursin(r"define [^\n]*@_ZN6rk_cpp6filledIlEE", read(joinpath(dir, "entries.ll"), String))
         # Nothing but the entries is exported: the `digamma`s and the
         # workspace functions stay internal (Enzyme's `preserve-nvvm-end`
         # gives the registered workspace functions back their linkage).
@@ -445,6 +492,36 @@ end
                 [1.0, 2.0], 2, [0, 1], 2, 1.0, value, dq) == 3
             @test value[] == -1.0 && dq == zeros(2)
             ccall(Libdl.dlsym(handle, :gi_workspace_free), Cvoid, (Ptr{Cvoid},), workspace)
+        finally
+            Libdl.dlclose(handle)
+        end
+
+        # The guarded previous-element read, in a translation unit of its own,
+        # where clang inlines `rk_cpp::filled<double>`: against the closed
+        # form, without and with a workspace.
+        handle = Libdl.dlopen(compile_entries(dir, "guarded", guarded))
+        try
+            gg, gg_gradient = Libdl.dlsym(handle, :gg), Libdl.dlsym(handle, :gg_gradient)
+            gg_gradient_ws = Libdl.dlsym(handle, :gg_gradient_ws)
+            workspace = ccall(Libdl.dlsym(handle, :gg_workspace_new), Ptr{Cvoid}, ())
+            for q in (Float64[], [1.5], [0.5, -1.0, 2.0, 0.25], collect(range(-1.5, 2.0; length = 11))),
+                cumulative in (true, false)
+                value, dq, primal = Ref(NaN), fill(NaN, length(q)), Ref(NaN)
+                @test ccall(gg_gradient, Cint, (Ptr{Float64}, Int64, Bool, Ref{Float64}, Ptr{Float64}),
+                    q, length(q), cumulative, value, dq) == 0
+                @test ccall(gg, Cint, (Ptr{Float64}, Int64, Bool, Ref{Float64}), q, length(q), cumulative, primal) == 0
+                @test value[] === primal[]
+                @test value[] ≈ native(ge_guarded, q, cumulative) rtol = 1e-15
+                @test value[] ≈ ge_guarded_value(q, cumulative) rtol = 1e-14
+                @test dq ≈ ge_guarded_dq(q, cumulative) rtol = 1e-14
+                for _ in 1:2
+                    value_ws, dq_ws = Ref(NaN), fill(NaN, length(q))
+                    @test ccall(gg_gradient_ws, Cint, (Ptr{Cvoid}, Ptr{Float64}, Int64, Bool, Ref{Float64}, Ptr{Float64}),
+                        workspace, q, length(q), cumulative, value_ws, dq_ws) == 0
+                    @test value_ws[] === value[] && dq_ws == dq
+                end
+            end
+            ccall(Libdl.dlsym(handle, :gg_workspace_free), Cvoid, (Ptr{Cvoid},), workspace)
         finally
             Libdl.dlclose(handle)
         end
