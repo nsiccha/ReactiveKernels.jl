@@ -16,6 +16,20 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.592
+
+On Julia 1.12 and later, `cpp_source` translates a kernel's `for` loop again,
+authored in the kernel or in a kernel it embeds. From 1.12 on, macro hygiene
+returns the iteration of every `for` loop as a block, a single iteration
+included (`for begin i = 1:n end`), where 1.10 and 1.11 return the assignment
+`i = 1:n`. The C++ emitter translates a loop of one iteration and refused every
+such loop with `unsupported loop iterator`. `compile` now gives each loop of one
+iteration in a compiled program its assignment, so the C++ and JAX emitters and
+the analyses that read a compiled body see the same loop on every Julia
+version. A loop over several iterations (`for i in a, j in b`) keeps its block.
+Test: `test/test_loop_iterations.jl`, which builds the block form by hand so it
+runs on every Julia version.
+
 ## 0.1.591
 
 The portable runtime that `cpp_source(...; runtime = :portable)` and
