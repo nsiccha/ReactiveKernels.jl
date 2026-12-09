@@ -58,8 +58,12 @@ _cpp_portable_runtime() = _cpp_inline_hint() * raw"""
 // A caller's workspace (`rk_cpp_workspace` in the C ABI): the blocks the calls
 // given it have freed, kept for its next calls in one list per power-of-two
 // size class, so a repeated call takes its arrays from these lists instead of
-// `malloc`. One workspace serves one call at a time.
-struct rk_cpp_workspace { void* blocks[64]; };
+// `malloc`. One workspace serves one call at a time. A gradient entry also
+// keeps Enzyme's pool for its derivative's own memory here (`derivative_pool`),
+// made at its first call and destroyed with the workspace through
+// `derivative_pool_destroy`; a source without a gradient entry leaves both
+// null, so it needs no Enzyme symbol.
+struct rk_cpp_workspace { void* blocks[64]; void* derivative_pool; void (*derivative_pool_destroy)(void*); };
 namespace rk_cpp {
 // Small accessors are RK_CPP_ALWAYS_INLINE: an entry inlines its closures into
 // one large function, where GCC would otherwise leave each access a call.
@@ -102,9 +106,12 @@ RK_CPP_NOINLINE static inline void workspace_give(void* p, workspace* ws) {
   *reinterpret_cast<void**>(block + sizeof(size_t)) = ws->blocks[c];
   ws->blocks[c] = block;
 }
-// Frees every block a workspace keeps; it stays usable.
+// Frees every block a workspace keeps, Enzyme's pool included; it stays usable.
 static inline void workspace_clear(workspace* ws) {
   if (!ws) return;
+  if (ws->derivative_pool_destroy) ws->derivative_pool_destroy(ws->derivative_pool);
+  ws->derivative_pool = nullptr;
+  ws->derivative_pool_destroy = nullptr;
   for (void*& head : ws->blocks) {
     while (head) {
       unsigned char* block = static_cast<unsigned char*>(head);

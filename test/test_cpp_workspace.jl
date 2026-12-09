@@ -8,8 +8,11 @@ module CppWorkspaceTests
 # (Linux). The gradient checks run where `RK_CPP_ENZYME_PLUGIN` names an LLVM
 # 21 Enzyme plugin, as in test_cpp_gradient_entry.jl, which for the record
 # entry (a constant matrix, an allocated array) is one with the fix for Enzyme
-# snag `static-enzyme-se-cda84616`; with a plugin that has Enzyme's
-# `-enzyme-pool-allocations`, a repeated gradient allocates nothing.
+# snag `static-enzyme-se-cda84616`. With Enzyme's pool, a repeated gradient
+# allocates nothing: the per-thread pool of `-enzyme-pool-allocations`, or the
+# workspace's own of `-enzyme-pool-allocations=caller` (libEnzyme `58f5a678`
+# or later), which the exported C checks also cover where `RK_CPP_CBE` names
+# llvm-cbe.
 using ReactiveKernels, Test, Libdl
 
 # Arrays made by the call, one pair per loop iteration (freed by the loop's
@@ -59,6 +62,9 @@ mutable struct WsRecordOutputs
     lp::Float64
 end
 
+# The library's malloc-family calls and frees, counted through `--wrap`. A
+# `realloc` of a live block releases it, so it counts as a free as well:
+# without a pool, Enzyme grows a loop's caches with `realloc`.
 const COUNTER = raw"""
 #include <cstddef>
 #include <cstdint>
@@ -68,7 +74,7 @@ void __real_free(void*);
 int64_t rk_ws_allocations = 0, rk_ws_frees = 0;
 __attribute__((visibility("hidden"))) void* __wrap_malloc(size_t n) { ++rk_ws_allocations; return __real_malloc(n); }
 __attribute__((visibility("hidden"))) void* __wrap_calloc(size_t k, size_t n) { ++rk_ws_allocations; return __real_calloc(k, n); }
-__attribute__((visibility("hidden"))) void* __wrap_realloc(void* p, size_t n) { ++rk_ws_allocations; return __real_realloc(p, n); }
+__attribute__((visibility("hidden"))) void* __wrap_realloc(void* p, size_t n) { ++rk_ws_allocations; if (p) ++rk_ws_frees; return __real_realloc(p, n); }
 __attribute__((visibility("hidden"))) void __wrap_free(void* p) { if (p) ++rk_ws_frees; __real_free(p); }
 }
 """
@@ -92,6 +98,15 @@ function record_ws(f, w, q, B, s)
     status = GC.@preserve q B ccall(f, Cint, (Ptr{Cvoid}, Ref{WsRecordInputs}, Ref{WsRecordOutputs}), w, inputs, outputs)
     status, outputs[].lp
 end
+
+# The same status, value and derivatives of a gradient call, bit for bit.
+same_bits(a, b) = a[1] == b[1] && a[2] === b[2] && reinterpret(UInt64, a[3]) == reinterpret(UInt64, b[3]) && a[4] === b[4]
+# What exported C may leave to the platform: the C allocator and memory
+# functions, and thread-local storage of a shared object. The C compiler adds
+# the linker's `_GLOBAL_OFFSET_TABLE_` and, where its stack protector is on by
+# default (Ubuntu's gcc), `__stack_chk_fail`; neither comes from the source.
+const EXPORTED_C_SYMBOLS = Set(["malloc", "calloc", "realloc", "free", "memcpy", "memmove", "memset", "__tls_get_addr",
+    "_GLOBAL_OFFSET_TABLE_", "__stack_chk_fail"])
 
 const SIZES = (7, 3, 0, 7, 50, 1)
 # `n` points from -1.5 to 2.0; one point is 0.75.
@@ -187,7 +202,14 @@ points(n) = n == 1 ? [0.75] : collect(range(-1.5, 2.0; length = n))
     @test occursin("int wsg_gradient_ws(rk_cpp_workspace* rk_workspace, const double* rk_q_data, int64_t rk_q_size, " *
         "double rk_s, double* rk_result_data, double* rk_q_gradient, double* rk_s_gradient);", cpp_header(gradients))
     # The helper Enzyme differentiates takes the workspace, as its own shadow.
-    @test occursin("__enzyme_autodiff_rk_gradient((void*)rk_wsg_gradient_call, enzyme_dup, rk_workspace, rk_workspace, ", gradients)
+    @test occursin("__enzyme_autodiff_rk_gradient((void*)rk_wsg_gradient_call, RK_CPP_ENZYME_POOL_ARGUMENTS(rk_workspace) " *
+        "enzyme_dup, rk_workspace, rk_workspace, ", gradients)
+    # Under RK_CPP_ENZYME_POOL the workspace keeps Enzyme's pool from its
+    # first gradient call on.
+    @test occursin("#define RK_CPP_ENZYME_POOL_ARGUMENTS(ws) enzyme_pool, rk_cpp_enzyme_pool(ws),", gradients)
+    @test occursin("ws->derivative_pool = __enzyme_pool_create();", gradients)
+    # A source without a gradient entry names no pool function of Enzyme's.
+    @test !occursin("__enzyme_pool", cpp_source(ws_arrays; want = :lp, name = :wsv, runtime = :portable))
     # Static Enzyme learns what the workspace functions are from the runtime.
     @test occursin("__enzyme_allocation_like_rk_cpp_workspace_take[4]", gradients)
     @test occursin("{(void*)&rk_cpp::workspace_give, (void*)\"free\"}", gradients)
@@ -200,7 +222,11 @@ points(n) = n == 1 ? [0.75] : collect(range(-1.5, 2.0; length = n))
         write(file, gradients * record_gradient * COUNTER)
         ll = joinpath(dir, "p.ll")
         run(`$clang -std=c++17 -O2 -fPIC -fno-exceptions -S -emit-llvm $file -o $ll`)
-        function build(option)
+        libraries = Pair{String,String}[]
+        # The caller's pool is the workspace's under RK_CPP_ENZYME_POOL.
+        pool_ll = joinpath(dir, "pool.ll")
+        run(`$clang -std=c++17 -O2 -fPIC -fno-exceptions -DRK_CPP_ENZYME_POOL -S -emit-llvm $file -o $pool_ll`)
+        function build(option, ll = ll)
             e, o = joinpath(dir, "e$option.ll"), joinpath(dir, "o$option.bc")
             ok = success(pipeline(`$opt -load-pass-plugin=$plugin $(isempty(option) ? String[] : [option]) -passes=preserve-nvvm,enzyme,preserve-nvvm-end -S $ll -o $e`;
                 stderr = joinpath(dir, "enzyme$option.log")))
@@ -216,10 +242,52 @@ points(n) = n == 1 ? [0.75] : collect(range(-1.5, 2.0; length = n))
         # reads them; `preserve-nvvm-end` makes them internal again, so two
         # such libraries or exported files do not both define them.
         @test !any(l -> occursin(r"workspace_(take|give)", l), readlines(`nm -D --defined-only $library`))
+        push!(libraries, "off" => library)
         pooled = build("-enzyme-pool-allocations")
-        pooled === nothing && @test_skip "the plugin has no -enzyme-pool-allocations (libEnzyme e1fb0f5d or later)"
-        for lib in (library, pooled)
-            lib === nothing && continue
+        pooled === nothing ? @test_skip("the plugin has no -enzyme-pool-allocations (libEnzyme e1fb0f5d or later)") :
+            push!(libraries, "thread" => pooled)
+        caller = build("-enzyme-pool-allocations=caller", pool_ll)
+        caller === nothing ? @test_skip("the plugin has no -enzyme-pool-allocations=caller (libEnzyme 58f5a678 or later)") :
+            push!(libraries, "caller" => caller)
+        # The exported C, without a pool and with the caller's: plain C that
+        # gcc and clang compile at gnu17, calling no allocator but malloc's
+        # family and no glibc extension (`malloc_usable_size`,
+        # `__cxa_thread_atexit_impl`). Each file defines Enzyme's pool
+        # functions weak, so two of them link into one library.
+        cbe, python, gcc = get(ENV, "RK_CPP_CBE", ""), Sys.which("python3"), Sys.which("gcc")
+        if caller === nothing || isempty(cbe) || python === nothing || gcc === nothing
+            @test_skip "the exported C needs the caller's pool, RK_CPP_CBE, python3 and gcc"
+        else
+            unit, counter = joinpath(dir, "unit.cpp"), joinpath(dir, "counter.o")
+            write(unit, gradients * record_gradient)
+            write(joinpath(dir, "counter.cpp"), COUNTER)
+            run(`$clang -O2 -fPIC -c $(joinpath(dir, "counter.cpp")) -o $counter`)
+            cc = something(Sys.which("clang-21"), Sys.which("clang"), Some(nothing))
+            for (pool, option) in (("off", String[]), ("caller", ["--enzyme-option=-enzyme-pool-allocations=caller"]))
+                export_dir = joinpath(dir, "export-$pool")
+                run(pipeline(`$python $(joinpath(pkgdir(ReactiveKernels), "benchmark", "cpp_export", "export.py")) $unit $export_dir
+                    --clang $clang --opt $opt --enzyme $plugin $option --cbe $cbe`;
+                    stdout = joinpath(dir, "export-$pool.log"), stderr = joinpath(dir, "export-$pool.err")))
+                kernel = joinpath(export_dir, "kernel.c")
+                objects = Dict{String,String}()
+                for (name, compiler) in (("gcc", gcc), ("clang", cc))
+                    compiler === nothing && continue
+                    objects[name] = joinpath(dir, "kernel-$pool-$name.o")
+                    run(`$compiler -std=gnu17 -O2 -fPIC -c $kernel -o $(objects[name])`)
+                end
+                @test haskey(objects, "gcc") && haskey(objects, "clang")
+                for (name, o) in objects
+                    undefined = Set(split(read(`nm -u --format=just-symbols $o`, String)))
+                    @test setdiff(undefined, EXPORTED_C_SYMBOLS) == Set()
+                    pool == "caller" && @test any(l -> occursin(r"\sW\s+__enzyme_pool_create$", l), readlines(`nm $o`))
+                end
+                exported = joinpath(dir, "exported-$pool." * Libdl.dlext)
+                run(`$gcc -shared -fPIC $(objects["gcc"]) $counter $WRAP -o $exported`)
+                push!(libraries, "exported $pool" => exported)
+            end
+        end
+        references = Dict{String,Any}()
+        @testset "$kind" for (kind, lib) in libraries
             handle = Libdl.dlopen(lib)
             try
                 g, g_ws = Libdl.dlsym(handle, :wsg_gradient), Libdl.dlsym(handle, :wsg_gradient_ws)
@@ -232,14 +300,13 @@ points(n) = n == 1 ? [0.75] : collect(range(-1.5, 2.0; length = n))
                               w, q, length(q), s, v, dq, ds)
                     (status, v[], dq, ds[])
                 end
-                same(a, b) = a[1] == b[1] && a[2] === b[2] && reinterpret(UInt64, a[3]) == reinterpret(UInt64, b[3]) && a[4] === b[4]
                 # The same value and derivatives, bit for bit, with and without a
                 # workspace, and against a finite difference of the value.
                 for n in SIZES
                     q = points(n)
                     reference = gradient(nothing, q, 1.25)
                     @test reference[1] == 0
-                    @test same(gradient(w, q, 1.25), reference) && same(gradient(C_NULL, q, 1.25), reference)
+                    @test same_bits(gradient(w, q, 1.25), reference) && same_bits(gradient(C_NULL, q, 1.25), reference)
                     n == 0 && continue
                     h = 1e-6
                     f(s) = gradient(nothing, q, s)[2]
@@ -248,9 +315,12 @@ points(n) = n == 1 ? [0.75] : collect(range(-1.5, 2.0; length = n))
                 q = points(50)
                 plain = counted(() -> foreach(_ -> gradient(nothing, q, 1.25), 1:10), handle)
                 reused = counted(() -> foreach(_ -> gradient(w, q, 1.25), 1:10), handle)
-                @test reused[1] == reused[2] && plain[1] == plain[2] && reused[1] < plain[1]
+                @test reused[1] == reused[2]
+                @test plain[1] == plain[2]
+                @test reused[1] < plain[1]
                 # With Enzyme's pool, nothing at all.
-                lib === pooled && @test reused == (0, 0)
+                endswith(kind, "off") || @test reused == (0, 0)
+                references[kind] = Any[gradient(w, q, 1.25)]
                 ccall(Libdl.dlsym(handle, :wsg_workspace_free), Cvoid, (Ptr{Cvoid},), w)
                 # The record entry's gradient, against the closed form.
                 rg, rg_ws = Libdl.dlsym(handle, :wsrg_gradient), Libdl.dlsym(handle, :wsrg_gradient_ws)
@@ -271,15 +341,25 @@ points(n) = n == 1 ? [0.75] : collect(range(-1.5, 2.0; length = n))
                 @test reference[2] ≈ -0.75 * sum(abs2, B * q3) rtol = 1e-14
                 @test reference[3] ≈ -s .* (B' * (B * q3)) rtol = 1e-13
                 @test reference[4] ≈ -0.5 * sum(abs2, B * q3) rtol = 1e-14
-                @test same(record_gradient_call(wr), reference) && same(record_gradient_call(C_NULL), reference)
+                @test same_bits(record_gradient_call(wr), reference) && same_bits(record_gradient_call(C_NULL), reference)
                 plain = counted(() -> foreach(_ -> record_gradient_call(nothing), 1:10), handle)
                 reused = counted(() -> foreach(_ -> record_gradient_call(wr), 1:10), handle)
-                @test reused[1] == reused[2] && plain[1] == plain[2] && reused[1] < plain[1]
-                lib === pooled && @test reused == (0, 0)
+                @test reused[1] == reused[2]
+                @test plain[1] == plain[2]
+                @test reused[1] < plain[1]
+                endswith(kind, "off") || @test reused == (0, 0)
+                push!(references[kind], record_gradient_call(wr))
                 ccall(Libdl.dlsym(handle, :wsrg_workspace_free), Cvoid, (Ptr{Cvoid},), wr)
             finally
                 Libdl.dlclose(handle)
             end
+        end
+        # Every pool gives the values and derivatives of the same pipeline
+        # without one, bit for bit: an IR build those of `off`, the exported C
+        # those of `exported off` (export.py's own clang flags change the IR
+        # Enzyme differentiates, and with it the order adjoints are summed in).
+        for (kind, r) in references
+            @test all(map(same_bits, r, references[startswith(kind, "exported") ? "exported off" : "off"]))
         end
     end
 end

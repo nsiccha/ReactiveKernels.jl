@@ -16,6 +16,23 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.599
+
+A gradient entry's workspace can hold Enzyme's pool for the derivative's own
+memory. Under the new `RK_CPP_ENZYME_POOL` macro, which
+`benchmark/cpp_export/export.py` defines for
+`--enzyme-option=-enzyme-pool-allocations=caller` (libEnzyme `58f5a678` or
+later), `name_gradient_ws` passes Enzyme `enzyme_pool, pool`. The workspace
+makes the pool at its first gradient call, and `name_workspace_free` or a
+clear destroys it; a call without a workspace passes none, and Enzyme uses
+`malloc`. The exported C then needs only the C allocator, memory functions
+and thread-local storage, not glibc's `malloc_usable_size` and
+`__cxa_thread_atexit_impl` as the per-thread pool of the bare
+`-enzyme-pool-allocations` does, so it builds with gcc and clang outside
+Linux too. Without the macro the emitted source is the same call as before,
+and gradients are bit-identical with either pool or none. A source without a
+gradient entry needs no Enzyme symbol to link. Test: `test/test_cpp_workspace.jl`.
+
 ## 0.1.598
 
 `cpp_r_bindings` defines only the runtime functions its bindings call, each

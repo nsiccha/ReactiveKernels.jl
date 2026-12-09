@@ -227,7 +227,9 @@ function _cpp_gradient_definition(ctx, name, arguments, ports, result_T, value, 
     append!(lines, zero)
     append!(lines, locals)
     push!(lines, "$value_type $value_copy = 0;", "$value_type $seed = 1;", "int $status = 0;")
-    push!(lines, "__enzyme_autodiff_rk_gradient((void*)$helper_name, " *
+    # `RK_CPP_ENZYME_POOL_ARGUMENTS` is empty unless the build asks for the
+    # workspace's own Enzyme pool (`_cpp_enzyme_declarations`).
+    push!(lines, "__enzyme_autodiff_rk_gradient((void*)$helper_name, RK_CPP_ENZYME_POOL_ARGUMENTS(rk_workspace) " *
         join(["enzyme_dup, rk_workspace, rk_workspace"; activity; "enzyme_dup, &$value_copy, &$seed"; "enzyme_const, &$status"], ", ") * ");")
     push!(lines, "if ($status == 0) *$value = $value_copy;")
     push!(lines, "if ($status != 0) {")
@@ -247,6 +249,31 @@ extern "C" {
 extern int enzyme_dup, enzyme_const;
 void __enzyme_autodiff_rk_gradient(void*, ...);
 }
+// With RK_CPP_ENZYME_POOL, which export.py defines for the plugin's
+// -enzyme-pool-allocations=caller (libEnzyme 58f5a678 or later), a gradient
+// call hands Enzyme its workspace's own pool for the derivative's memory: made
+// at the workspace's first gradient call, destroyed with the workspace. A call
+// without a workspace passes none, and Enzyme uses malloc. Without the macro the
+// source names no pool, and Enzyme's memory comes from malloc or, under the
+// bare -enzyme-pool-allocations, from its per-thread pool.
+#ifdef RK_CPP_ENZYME_POOL
+extern "C" {
+extern int enzyme_pool;
+void* __enzyme_pool_create(void);
+void __enzyme_pool_destroy(void*);
+}
+static inline void* rk_cpp_enzyme_pool(rk_cpp_workspace* ws) {
+  if (!ws) return nullptr;
+  if (!ws->derivative_pool) {
+    ws->derivative_pool = __enzyme_pool_create();
+    ws->derivative_pool_destroy = __enzyme_pool_destroy;
+  }
+  return ws->derivative_pool;
+}
+#define RK_CPP_ENZYME_POOL_ARGUMENTS(ws) enzyme_pool, rk_cpp_enzyme_pool(ws),
+#else
+#define RK_CPP_ENZYME_POOL_ARGUMENTS(ws)
+#endif
 #endif
 """
 
