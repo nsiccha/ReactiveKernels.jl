@@ -182,9 +182,15 @@ function _SelectionReads(g::Graph, recipes, want = ())
     wanted = Set{ValueId}(canon_id(g, v.id) for v in want)
     read = Set{ValueId}()
     written = Set{ValueId}()
+    # Plain loops: `foreach` over a recipe's port tuple compiles once for
+    # every port count (`test_wide_prepared_call.jl`).
     for r in recipes
-        foreach(v -> push!(read, canon_id(g, v.id)), r.inputs)
-        foreach(v -> push!(written, canon_id(g, v.id)), r.outputs)
+        for v in r.inputs
+            push!(read, canon_id(g, v.id))
+        end
+        for v in r.outputs
+            push!(written, canon_id(g, v.id))
+        end
     end
     _SelectionReads(wanted, read, written)
 end
@@ -827,8 +833,12 @@ function _forced_split_selection(g::Graph, have_ids::Set{ValueId},
         push!(chosen, rid)
         push!(forced, rid)
         r = g.recipes[rid]
-        foreach(o -> push!(made, canon_id(g, o.id)), r.outputs)
-        foreach(i -> push!(pending, canon_id(g, i.id)), r.inputs)
+        for o in r.outputs
+            push!(made, canon_id(g, o.id))
+        end
+        for i in r.inputs
+            push!(pending, canon_id(g, i.id))
+        end
     end
     isempty(forced) && return nothing
     filter!(v -> !(v in made), needs)

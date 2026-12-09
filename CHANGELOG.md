@@ -16,6 +16,15 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.602
+
+Planning compiles nothing again for a recipe's number of ports. The 0.1.599
+planner collected a recipe's inputs and outputs with `foreach`, which compiles
+once for every length of the tuple it walks, so preparing a kernel with many
+bound ports compiled planner code for their count
+(`test/test_wide_prepared_call.jl` "preparation compiles once for every port
+count"). The planner walks them in loops, as the rest of it does.
+
 ## 0.1.601
 
 `cpp_source` asks the source providers registered with
