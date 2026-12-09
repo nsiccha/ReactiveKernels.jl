@@ -256,3 +256,63 @@ end
     @test k3 !== k1
     @test k3(1.0) == 4.0
 end
+
+# A `@kernel` inside a function is one definition however often the function
+# builds it, and each build captures that call's values. Composition keeps two
+# builds over other values apart (snag `compose-merges-c-19d03261`: `a` and `b`
+# below were both 2, natively and in `jax_source`).
+composition_literal(v) = @kernel begin
+    value = v
+end
+composition_vector_total(w::Vector{Float64}) = @kernel begin
+    total = sum(w)
+end
+@kernel composition_literal_reader(a, b) = begin
+    s = a + 10b
+end
+@kernel composition_literal_shift(s, x) = begin
+    t = s + x
+end
+
+@testset "composition keeps builds of one definition over other captures apart" begin
+    isdefined(@__MODULE__, :rk_jax_available) || include(joinpath(@__DIR__, "jax_python.jl"))
+    rename = ReactiveKernels.rename
+    literals(x, y) = compose(rename(x, :value => :a), rename(y, :value => :b),
+                             composition_literal_reader)
+    two, three = composition_literal(2), composition_literal(3)
+    spec = literals(two, three)
+    g = kernel_graph(spec)
+    @test canon_id(g, spec[:a].id) != canon_id(g, spec[:b].id)
+    @test prepare(spec; have = Symbol[], want = :s)() == 32
+    @test prepare(literals(three, two); have = Symbol[], want = :s)() == 23
+    src = string(jax_source(spec; have = Symbol[], want = :s))
+    @test occursin(r"\bb = 3\b", src) && occursin(r"\b10 \* b\b", src)
+    # The same composition read with an input, evaluated in Python.
+    shifted = compose(spec, composition_literal_shift)
+    src = jax_source(shifted; have = (:x,), want = :t, types = (; x = Float64))
+    @test prepare(shifted; have = (:x,), want = :t)(0.5) == 32.5
+    if !rk_jax_available()
+        @test_skip false
+    else
+        @test rk_jax_evaluate(src, "kernel", (0.5,)).value == 32.5
+    end
+
+    # Equal captures still share one computation: one build read twice, and
+    # two builds over the same number.
+    for spec in (literals(two, two), literals(two, composition_literal(2)))
+        g = kernel_graph(spec)
+        @test canon_id(g, spec[:a].id) == canon_id(g, spec[:b].id)
+        @test prepare(spec; have = Symbol[], want = :s)() == 22
+    end
+
+    # A mutable capture compares by identity: equal arrays are two values,
+    # either of which may change before a call.
+    w1, w2 = [1.0], [1.0]
+    totals = compose(rename(composition_vector_total(w1), :total => :a),
+                     rename(composition_vector_total(w2), :total => :b),
+                     composition_literal_reader)
+    g = kernel_graph(totals)
+    @test canon_id(g, totals[:a].id) != canon_id(g, totals[:b].id)
+    w2[1] = 2.0
+    @test prepare(totals; have = Symbol[], want = :s)() == 21.0
+end

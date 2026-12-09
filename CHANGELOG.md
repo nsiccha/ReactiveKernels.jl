@@ -16,7 +16,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.1.589
+## 0.1.592
 
 A portable C++ record entry's output record, and the value pointer of every
 gradient entry's Enzyme helper, are now declared `__restrict`: the two output
@@ -37,6 +37,40 @@ Enzyme's own: four such derivatives called `malloc` 8 times before and none
 after. EpiNow2's exported gradient gives the same values and gradients bit for
 bit. Its copy of the GP basis remains until Enzyme's in-function rule also
 covers arrays from the caller's workspace.
+
+## 0.1.591
+
+The portable runtime that `cpp_source(...; runtime = :portable)` and
+`cpp_entry` emit now includes `<algorithm>`, so emitted code calling
+`std::max` compiles against libc++, LLVM's C++ standard library (macOS's, and
+the one in wasi-sdk's wasm32 sysroot). ReactiveKernelsPPL's simplex transform
+(`w ~ Dirichlet(alpha)`) calls it. GCC's libstdc++ also declares `std::max`
+through `<cmath>`, so only builds against libstdc++ compiled such a source;
+against libc++ it failed with "no member named 'max' in namespace 'std'".
+
+## 0.1.590
+
+`jax_source` translates Julia's integer shifts `x << n`, `x >> n` and
+`x >>> n` of 8- to 64-bit signed and unsigned integers, scalar or broadcast
+(`x .<< n`), with Julia's semantics as `cpp_source` gives them: a count at or
+beyond the width of `x` shifts every bit out (`<<` and `>>>` give 0, `>>`
+the sign), a negative count shifts the other way, and `>>>` shifts in zeros
+whatever the sign. When both operands are known while tracing (a literal, a
+size), the result is a Python integer, so it can size an array, as
+`zeros((1 << depth) - 1)` of `depth = length(x)` does. Such a shift used to
+fail with `JAXEmissionError: the function unwrap_unionall has loops or
+branches`, from lowering Base's method.
+
+## 0.1.589
+
+`compose`, `merge` and nested kernel calls keep two builds of one `@kernel`
+definition apart when they captured other values. A kernel built inside a
+function, such as `lit(v) = @kernel begin value = v end`, is one definition
+however often the function runs; composing `lit(2)` and `lit(3)` into one
+caller used to share one computation between them, so both read 2, natively
+and in `jax_source`, with no error. Builds over equal numbers, and one built
+kernel read twice, still share one computation. A captured array or other
+mutable value is compared by identity: two equal arrays stay two values.
 
 ## 0.1.588
 

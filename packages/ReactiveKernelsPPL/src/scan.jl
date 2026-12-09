@@ -47,15 +47,23 @@ _scan_fail(msg) = _sfail("@scan: " * msg)
 # A keyword argument's name is not a value its expression reads: in
 # `sum(xs; init = z)` and `sum(xs, init = z)` only `z` is read, as in Julia.
 # The shorthand `f(x; init)` reads the value named `init` and passes it under
-# that name. Every walk over a seed or step expression takes an expression's
-# arguments through one of these two, so a keyword means the same to the
-# front-end checks here and to the generator's translators.
+# that name. A named tuple's field label is no value either: `(a = x, b = y)`
+# reads `x` and `y`, whatever `a` and `b` name in the model. Every walk over a
+# seed or step expression takes an expression's arguments through one of these
+# two, so a keyword and a field mean the same to the front-end checks here and
+# to the generator's translators.
 
-# The values among `args`: a keyword argument gives its value, never its name.
+# A named tuple field `name = value` (`_tuple_field_value`). The only other
+# `=` a value can hold, an assignment in a block, writes its name and does
+# not read it either.
+_scan_field(a) = Meta.isexpr(a, :(=), 2) && a.args[1] isa Symbol
+
+# The values among `args`: a keyword argument or a field gives its value,
+# never its name.
 function _scan_value_args(args)
     values = Any[]
     for a in args
-        if Meta.isexpr(a, :kw, 2)
+        if Meta.isexpr(a, :kw, 2) || _scan_field(a)
             push!(values, a.args[2])
         elseif Meta.isexpr(a, :parameters)
             append!(values, _scan_value_args(a.args))
@@ -66,10 +74,12 @@ function _scan_value_args(args)
     return values
 end
 
-# `args` with `f` applied to each value; keyword names stay as written.
+# `args` with `f` applied to each value; keyword and field names stay as
+# written.
 _scan_map_values(f, args) = Any[_scan_map_value(f, a) for a in args]
 function _scan_map_value(f, a)
     Meta.isexpr(a, :kw, 2) && return Expr(:kw, a.args[1], f(a.args[2]))
+    _scan_field(a) && return Expr(:(=), a.args[1], f(a.args[2]))
     Meta.isexpr(a, :parameters) || return f(a)
     return Expr(:parameters, Any[_scan_map_keyword(f, p) for p in a.args]...)
 end
