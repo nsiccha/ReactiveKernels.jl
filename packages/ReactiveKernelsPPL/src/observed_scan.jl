@@ -76,39 +76,60 @@ end
 Base.print(io::IO, n::_ObservedScanCellName) = print(io, n.name, "[", n.index, "]")
 
 # Cell check of one index's observed array; returns the scan's upper bound.
-function _observed_scan_cell_bound(name::Symbol, index, value, hi)
+# `margins`: every seed and step observing the array is dotted, so an entry
+# may be a vector of reals, one per margin (`_observed_scan_margin_arrays`).
+function _observed_scan_cell_bound(name::Symbol, index, value, hi, margins::Bool = false)
     label = _ObservedScanCellName(name, index)
-    _check_observed_scan_entries(label, value)
+    _check_observed_scan_entries(label, value, margins)
     hi isa Integer || throw(ArgumentError(
         "the `@scan` upper bound for `$label` must be an integer; got $(repr(hi))"))
     length(value) == hi || _observed_scan_length_error(label, length(value), hi)
     return hi
 end
 # An absent observed array (a prediction design) has no entries to check.
-_observed_scan_cell_bound(::Symbol, index, ::_Absent, hi) = hi
+_observed_scan_cell_bound(::Symbol, index, ::_Absent, hi, margins::Bool = false) = hi
 
 _observed_scan_length_error(name, n, len) = throw(DimensionMismatch(
     "observed `@scan` array `$name` has $n entries, but the scan writes $len; " *
     "an observed carried array holds one entry per scan index"))
 
-function _check_observed_scan_entries(name, value)
+# Every entry is a real number or, when only dotted statements observe the
+# array (`margins`), every entry is a vector of real numbers: one value per
+# margin, each margin observed under its own law (`_observed_scan_margins`).
+function _check_observed_scan_entries(name, value, margins::Bool = false)
     value isa AbstractVector || throw(ArgumentError(
         "observed `@scan` array `$name` must be a vector, one entry per scan index; " *
         "got $(typeof(value))"))
     any(ismissing, value) && throw(ArgumentError(
         "observed `@scan` array `$name` holds missing entries; each entry is " *
         "conditioned on the earlier ones, so missing entries are not built yet"))
-    all(x -> x isa Real, value) || throw(ArgumentError(
-        "observed `@scan` array `$name` must hold real numbers; got eltype $(eltype(value))"))
+    all(x -> x isa Real, value) && return nothing
+    margins || throw(ArgumentError(
+        "observed `@scan` array `$name` must hold real numbers; got eltype " *
+        "$(eltype(value)). Entries holding one value per margin are observed " *
+        "by a scan in a `@plate` cell whose seeds and steps of the array are all " *
+        "dotted, `$(_observed_scan_array_name(name))[i][t] .~ D.(…)`, one law per margin"))
+    all(_observed_scan_margin_entry, value) || throw(ArgumentError(
+        "observed `@scan` array `$name` must hold real numbers, or vectors of real " *
+        "numbers (one per margin); got eltype $(eltype(value))"))
+    any(x -> any(ismissing, x), value) && throw(ArgumentError(
+        "observed `@scan` array `$name` holds missing margins; each entry is " *
+        "conditioned on the earlier ones, so missing entries are not built yet"))
     return nothing
 end
+
+_observed_scan_margin_entry(x) = x isa AbstractVector && all(m -> m isa Real || ismissing(m), x)
+_observed_scan_array_name(name::_ObservedScanCellName) = name.name
+_observed_scan_array_name(name) = name
 
 # The observed density of a seed or step `~ Dist(args…)` at the observed
 # value `x`: the stated density with its support normalizer, `-Inf` outside
 # the stated support. A seed is one expression, so the normalizer's
 # intermediates are written inline.
-function _observed_scan_density(call, x, what, translate)
-    family, args, support = _scan_parse_dist(call, what)
+_observed_scan_density(call, x, what, translate) =
+    _observed_scan_law_density(_scan_parse_dist(call, what)..., x, translate)
+
+function _observed_scan_law_density(family, args, support, x, translate)
     args = Any[translate(a) for a in args]
     support = support isa Tuple ? (support[1], map(translate, support[2:end])...) : support
     pre = Expr[]
@@ -126,6 +147,121 @@ function _observed_scan_density(call, x, what, translate)
     else
         $(-Inf)
     end)
+end
+
+# A dotted seed or step, `y[t] .~ D.(args…)`, observes its entry as Julia's
+# broadcast does (rkppl-use §5, "Margins"). An entry that is a
+# number has one density, the scalar statement's; an entry that is a vector
+# of reals has one density per margin, under the law its broadcast arguments
+# give that margin. The stated scalar density, a closure over one margin and
+# its law's arguments, is broadcast over the entry and those arguments
+# (`_observed_scan_margins`). A dotted constructor's arguments, a wrapper's
+# included, are broadcast operands; an undotted constructor is one law every
+# margin shares, so each of its arguments is one number (`Ref`). `nothing`
+# when the law is not a constructor call or passes a keyword argument other
+# than a `truncated` bound: the scalar statement reads it, or refuses it.
+function _observed_scan_margin_density(call, x, what, translate)
+    operands = Any[]
+    law = _observed_scan_margin_law!(operands, call, what)
+    law === nothing && return nothing
+    family, args, support = _scan_parse_law(law, what)
+    margin = :_rkppl_scan_margin
+    density = _observed_scan_law_density(family, args, support, margin, identity)
+    params = Any[_observed_scan_margin_param(k) for k in eachindex(operands)]
+    closure = Expr(:->, Expr(:tuple, margin, params...), Expr(:block, density))
+    return Expr(:call, GlobalRef(@__MODULE__, :_observed_scan_margins), closure,
+        QuoteNode(Symbol(what)), x, Any[translate(o) for o in operands]...)
+end
+
+_observed_scan_margin_param(k) = Symbol(:_rkppl_scan_margin_, k)
+
+# `call` with each value argument replaced by a closure parameter, whose
+# broadcast operand `operands` receives.
+function _observed_scan_margin_law!(operands, call, what)
+    parts = _constructor_parts(_observed_scan_positional_bounds(call))
+    parts === nothing && return nothing
+    out = Any[parts.head]
+    for (i, a) in enumerate(parts.args)
+        (Meta.isexpr(a, :parameters) || Meta.isexpr(a, :kw)) && return nothing
+        if i == 1 && _symbol_in(parts.head, _DISTRIBUTION_WRAPPERS)
+            inner = _observed_scan_margin_law!(operands, a, what)
+            inner === nothing && return nothing
+            push!(out, inner)
+            continue
+        end
+        push!(operands, parts.dotted ? a : Expr(:call, GlobalRef(Base, :Ref),
+            Expr(:call, GlobalRef(@__MODULE__, :_one_distribution_argument), a,
+                QuoteNode(Symbol("@scan: $what: the undotted `$call` is one law every " *
+                    "margin of the entry shares, so its arguments must be numbers; " *
+                    "`$a` is not one. Broadcast it to read one element per margin: " *
+                    "`$(_dotted_spelling(call))`")))))
+        push!(out, _observed_scan_margin_param(length(operands)))
+    end
+    return Expr(:call, out...)
+end
+
+# `truncated(D; lower, upper)`, dotted or not, with its bounds positional.
+function _observed_scan_positional_bounds(call)
+    _is_dotted_call(call) || return _positional_bound_keywords(call)
+    plain = _positional_bound_keywords(Expr(:call, call.args[1], call.args[2].args...))
+    return Expr(:., plain.args[1], Expr(:tuple, plain.args[2:end]...))
+end
+
+# The densities of one observed entry `x` under a dotted law: `f(margin,
+# args…)` broadcast over `x` and the law's arguments, as `x .~ D.(args…)`
+# broadcasts. A number has one density and a vector of reals one per
+# margin. The broadcast must not extend the entry: a law with more margins
+# than the entry holds would score values that were never observed. So an
+# argument is one number (or `Ref`), or, for an entry holding margins, a
+# vector with one element per margin (or one element every margin reads).
+@inline function _observed_scan_margins(f::F, what::Symbol, x, args::Vararg{Any,N}) where {F,N}
+    _observed_scan_margin_args(what, x, args...)
+    return broadcast(f, x, args...)
+end
+@inline _observed_scan_margin_args(what::Symbol, x) = nothing
+@inline function _observed_scan_margin_args(what::Symbol, x, a, rest...)
+    _observed_scan_margin_fits(x, a) || _observed_scan_margin_error(what, x, a)
+    return _observed_scan_margin_args(what, x, rest...)
+end
+_observed_scan_margin_fits(x, a) = true
+_observed_scan_margin_fits(x, a::AbstractArray) = false
+_observed_scan_margin_fits(x::AbstractVector, a::AbstractVector) =
+    axes(a) == axes(x) || length(a) == 1
+_observed_scan_margin_count(v) = v isa Real ? "one value" :
+    v isa AbstractVector ? "$(length(v)) margins" : "an array of size $(size(v))"
+@noinline _observed_scan_margin_error(what, x, a) = throw(DimensionMismatch(
+    "@scan: $what observes an entry holding $(_observed_scan_margin_count(x)), but " *
+    "an argument of its law holds $(_observed_scan_margin_count(a)); each observed " *
+    "margin has one law"))
+
+# The density of an observed seed or step `s` at its entry `x`. In a
+# `@plate` cell's scan (`margins`) a dotted statement observes each margin
+# its entry holds; otherwise the statement's density is the scalar one. A
+# top-level carried array holds numbers (`_observed_scan_values`).
+function _observed_scan_entry_density(s, x, what, translate, margins::Bool)
+    if margins && _is_broadcast_sample(s)
+        density = _observed_scan_margin_density(s.args[3], x, what, translate)
+        density === nothing || return density
+    end
+    return _observed_scan_density(s.args[3], x, what, translate)
+end
+
+# The observed carried arrays whose every seed and step is dotted: their
+# entries may hold one value per margin. An undotted `~` observes one
+# number, so an array it observes holds numbers.
+function _observed_scan_margin_arrays(block, observed)
+    dotted, undotted = Set{Symbol}(), Set{Symbol}()
+    walk(s) = if Meta.isexpr(s, :for)
+        foreach(walk, s.args[2].args)
+    elseif s isa Expr && (_is_sample(s) || _is_broadcast_sample(s))
+        lhs = _observed_scan_lhs(s)
+        Meta.isexpr(lhs, :ref, 2) || return
+        a = _observed_scan_target(lhs)
+        a !== nothing && _symbol_in(a, observed) &&
+            push!(_is_broadcast_sample(s) ? dotted : undotted, a)
+    end
+    foreach(walk, block.args)
+    return setdiff(dotted, undotted)
 end
 
 _replace_symbol(ex, name::Symbol, value) = ex === name ? value :
@@ -177,7 +313,8 @@ end
 # Rewrite one scan block's statements: a `~` writing an observed array at
 # index `idx` becomes the density of that entry in the array's density
 # trajectory; every other statement is kept, with `translate` applied.
-function _observed_scan_rewrite(block, observed, lps, value, translate, hi)
+function _observed_scan_rewrite(block, observed, lps, value, translate, hi,
+        margins::Bool = false, shown = identity)
     rewrite(s) = begin
         lhs = _observed_scan_lhs(s)
         if _observed_scan_sample(s) && Meta.isexpr(lhs, :ref, 2)
@@ -186,8 +323,8 @@ function _observed_scan_rewrite(block, observed, lps, value, translate, hi)
                 idx = lhs.args[2]
                 x = value(a, idx)
                 return Expr(:(=), Expr(:ref, lps[a::Symbol], idx),
-                    _observed_scan_density(s.args[3], x,
-                        "observation `$(repr(lhs))`", translate))
+                    _observed_scan_entry_density(s, x, "observation `$(repr(shown(lhs)))`",
+                        translate, margins))
             end
         end
         return translate(s)
@@ -285,7 +422,7 @@ _observed_scan_plateable(spec::ScanSpec, observed) =
     all(st -> st.kind === :sample ? st.indexed : !st.indexed, spec.step)
 
 function _observed_scan_plates(block, spec::ScanSpec, observed, source, hi, fresh, hoist,
-        define)
+        define, margins::Bool = false, shown = identity)
     _observed_scan_plateable(spec, observed) || return nothing
     items = Any[x for x in block.args if !(x isa LineNumberNode)]
     seeds = items[1:end-1]
@@ -305,8 +442,8 @@ function _observed_scan_plates(block, spec::ScanSpec, observed, source, hi, fres
                 get!(() -> fresh(Symbol(:_rkppl_scan_entry_, a)), entries, idx) : nothing
             seedreads = ex -> _observed_scan_plate_reads(ex, observed, source, seedpos,
                 steplocal, hoist)
-            density = _observed_scan_density(s.args[3], Expr(:ref, source(a), entries[k]),
-                "observation `$(repr(lhs))`", seedreads)
+            density = _observed_scan_entry_density(s, Expr(:ref, source(a), entries[k]),
+                "observation `$(repr(shown(lhs)))`", seedreads, margins)
             # The seed's own entry first: its sequence labels the plate's row.
             order = sort!(collect(keys(entries)); by = j -> (j != k, j))
             push!(parts, define(Symbol(:_rkppl_scan_seed_, k, :_), a,
@@ -325,8 +462,8 @@ function _observed_scan_plates(block, spec::ScanSpec, observed, source, hi, fres
             if st.kind === :assign
                 push!(body, Expr(:(=), s.args[1], stepreads(s.args[2])))
             elseif st.target === a
-                push!(body, _observed_scan_density(s.args[3], Expr(:ref, source(a), t),
-                    "observation `$(repr(s.args[2]))`", stepreads))
+                push!(body, _observed_scan_entry_density(s, Expr(:ref, source(a), t),
+                    "observation `$(repr(shown(s.args[2])))`", stepreads, margins))
                 break
             end
         end
@@ -398,7 +535,7 @@ end
 # written as the loop index's array, `y[ivar][k]`. Observed data (`y` bound)
 # becomes the cell's observation of `y[ivar]`; otherwise `y[ivar]` is the
 # cell's per-index output of a latent trajectory.
-function _observed_cell_scan(c, ivar, data, taken)
+function _observed_cell_scan(c, ivar, data, taken, nested = Set{Symbol}())
     block = c.args[end]
     names = Symbol[]
     for s in _observed_scan_setups(block)
@@ -416,6 +553,13 @@ function _observed_cell_scan(c, ivar, data, taken)
             Expr(:ref, placeholders[ex.args[1].args[1]], (respell(a) for a in ex.args[2:end])...) :
             Expr(ex.head, (respell(a) for a in ex.args)...)) : ex
     spelled = respell(block)
+    # A statement as written, for messages: `y[ivar][k]` again.
+    written = Dict(p => y for (y, p) in placeholders)
+    unspell(ex) = ex isa Expr ?
+        (Meta.isexpr(ex, :ref) && length(ex.args) >= 2 && ex.args[1] isa Symbol &&
+            haskey(written, ex.args[1]) ?
+            Expr(:ref, Expr(:ref, written[ex.args[1]], ivar), (unspell(a) for a in ex.args[2:end])...) :
+            Expr(ex.head, (unspell(a) for a in ex.args)...)) : ex
     observed = [y for y in names if y in data]
     latent = [y for y in names if !(y in data)]
     # Latent per-index trajectories: cell-local carried arrays returned as
@@ -437,14 +581,20 @@ function _observed_cell_scan(c, ivar, data, taken)
     obs = Set(placeholders[y] for y in observed)
     shown = Dict(placeholders[y] => Expr(:ref, y, ivar) for y in names)
     _check_observed_scan_writes(spec, obs, p -> shown[p])
+    # Arrays only dotted seeds and steps observe may hold one value per
+    # margin at each entry; the cell observes their margins as a nested
+    # dotted cell (`_expand_nested_plates`), one density per margin.
+    margins = _observed_scan_margin_arrays(spelled, obs)
     out = Any[]
     # The scan's bound, checked against each observed array's length.
     bound = hi
     for y in observed
         checked = fresh(Symbol(:_rkppl_scan_bound_, y))
+        permargin = placeholders[y] in margins
         push!(out, Expr(:(=), checked, Expr(:call,
             GlobalRef(@__MODULE__, :_observed_scan_cell_bound), QuoteNode(y), ivar,
-            Expr(:ref, y, ivar), bound)))
+            Expr(:ref, y, ivar), bound, (permargin ? (true,) : ())...)))
+        permargin && push!(nested, y)
         bound = checked
     end
     # A fully observed scan states its entries' densities as plates: each cell
@@ -462,7 +612,7 @@ function _observed_cell_scan(c, ivar, data, taken)
         define(stem, p, ex) = (name = fresh(Symbol(stem, shown[p]));
             push!(out, Expr(:(=), name, ex)); name)
         plates = _observed_scan_plates(spelled, spec, obs, p -> hoist(cellvalues[p]),
-            bound, fresh, hoist, define)
+            bound, fresh, hoist, define, true, unspell)
         if plates !== nothing
             for y in observed
                 output = fresh(Symbol(:_rkppl_scan_density_, y))
@@ -477,7 +627,7 @@ function _observed_cell_scan(c, ivar, data, taken)
     sources = Dict(placeholders[y] => Expr(:ref, y, ivar) for y in observed)
     translate(ex) = _observed_scan_reads(ex, sources)
     rewritten = _observed_scan_rewrite(spelled, obs, lps,
-        (a, idx) -> Expr(:ref, sources[a], idx), translate, bound)
+        (a, idx) -> Expr(:ref, sources[a], idx), translate, bound, true, unspell)
     push!(out, Expr(:macrocall, c.args[1:end-1]..., rewritten))
     for y in latent
         push!(out, Expr(:(=), Expr(:ref, y, ivar), placeholders[y]))
@@ -493,7 +643,7 @@ end
 
 # Observed (and per-index) carried arrays of every `@scan` in the program:
 # top-level blocks and blocks in `@plate` cells.
-function _expand_observed_scans(args, data::Set{Symbol})
+function _expand_observed_scans(args, data::Set{Symbol}; nested::Set{Symbol} = Set{Symbol}())
     taken = union(data, _expr_names(Expr(:block, args...)))
     defined = Set{Symbol}(a.args[1] for a in args
         if Meta.isexpr(a, :(=), 2) && a.args[1] isa Symbol)
@@ -514,7 +664,7 @@ function _expand_observed_scans(args, data::Set{Symbol})
             changed = false
             for c in loop.args[2].args
                 expanded = _is_cell_scan_block(c) && c.args[end] isa Expr ?
-                    _observed_cell_scan(c, ivar, data, taken) : nothing
+                    _observed_cell_scan(c, ivar, data, taken, nested) : nothing
                 expanded === nothing ? push!(cells, c) :
                     (append!(cells, expanded); changed = true)
             end

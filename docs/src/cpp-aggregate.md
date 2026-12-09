@@ -50,7 +50,10 @@ buffers is safe. An array result the call allocated is published from that
 storage without another copy (0.1.543 and later). Output buffers
 must not overlap each other or the output record; conflicting destinations
 cannot represent independent results and return status 1. This restriction does
-not prohibit input aliases. Invalid capacities return status 6.
+not prohibit input aliases. Invalid capacities return status 6. The output
+record itself must not overlap an input array: the call writes the record
+through a `__restrict` pointer, and an input that holds it returns status 1
+(0.1.595 and later).
 
 ```@example cppaggregate
 pair_host = raw"""

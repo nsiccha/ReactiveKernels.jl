@@ -1818,8 +1818,10 @@ function _lower_rkppl_once(ast, data::Set{Symbol}, mod::Module; kwargs...)
     ast = _fold_literal_positions(ast)
     ast, nested_broadcasts, observation_names = _expand_nested_plates(ast, data)
     # A `@scan` carried array that is observed data observes its entries
-    # (`observed_scan.jl`); the rewrite is an ordinary program.
-    ast = Expr(:block, _expand_observed_scans(ast.args, data)...)
+    # (`observed_scan.jl`); the rewrite is an ordinary program. A cell's
+    # array observed per margin is a nested dotted observation.
+    ast = Expr(:block, _expand_observed_scans(ast.args, data;
+        nested = nested_broadcasts)...)
     ast = _observation_call_definitions(ast, data, mod;
         conditioned=get(kwargs, :conditioned, Set{Symbol}()))
     gathered_owners = Dict{Symbol,Set{Symbol}}()

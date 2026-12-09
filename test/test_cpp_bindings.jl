@@ -64,6 +64,14 @@ end
 @kernel cb_uint32(x::Vector{UInt32}, offset::UInt32) = begin
     y = x .+ offset
 end
+# Inputs whose byte (strcmp) order differs from their argument order, through
+# case, shared prefixes, digits and underscores: the R binding finds a named
+# list's elements by binary search in that order. Each input is one decimal
+# digit of the result, so any mismatch changes it.
+@kernel cb_wide(zeta::Float64, Zeta::Float64, a::Float64, ab::Float64, aB::Float64, a_b::Float64,
+                a1::Float64, A::Float64, b::Float64, ba::Float64, x::Float64, X2::Float64) = begin
+    digits = ((((((((((zeta * 10 + Zeta) * 10 + a) * 10 + ab) * 10 + aB) * 10 + a_b) * 10 + a1) * 10 + A) * 10 + b) * 10 + ba) * 10 + x) * 10 + X2
+end
 @kernel cb_record(t::Tuple{Float64,Float64}) = begin
     y = t[1] * t[2]
 end
@@ -172,6 +180,15 @@ out("count_large_exact", call("rk_r_cb_count", list(v = c(2^53, 2))))
 fails("uint64_negative", call("rk_r_cb_uint64", list(x = -1, offset = 0)))
 fails("uint64_rounded", call("rk_r_cb_uint64", list(x = 2^53, offset = 1)))
 fails("uint32_range", call("rk_r_cb_uint32", list(x = 2^32, offset = 0)))
+out("density_duplicate", call("rk_r_cb_density", list(q = c(0.5, 1.5, 2.5), w = 2, n = 4L, on = TRUE, q = "ignored", w = "ignored")))
+na <- list(1, q = c(0.5, 1.5, 2.5), w = 2, n = 4L, on = TRUE); names(na)[1] <- NA
+out("density_na_name", call("rk_r_cb_density", na))
+wide <- list(zeta = 1, Zeta = 2, a = 3, ab = 4, aB = 5, a_b = 6, a1 = 7, A = 8, b = 9, ba = 1, x = 2, X2 = 3)
+out("wide", call("rk_r_cb_wide", wide))
+out("wide_reversed", call("rk_r_cb_wide", rev(wide)))
+out("wide_positional", call("rk_r_cb_wide", unname(wide)))
+out("wide_extras", call("rk_r_cb_wide", c(list(a0 = 0, B = 0, "a b" = 0, zz = 0, `_` = 0), rev(wide))))
+fails("wide_missing", call("rk_r_cb_wide", wide[names(wide) != "aB"]))
 q <- c(0.5, 1.5, 2.5); before <- serialize(q, NULL)
 call("rk_r_cb_density", list(q = q, w = 2, n = 4L, on = TRUE))
 cat("inputs_unchanged|", identical(serialize(q, NULL), before), "\n", sep = "")
@@ -316,7 +333,27 @@ end
     @test occursin("SEXP rk_r_cb_density_gradient(SEXP inputs) {", r)
     @test occursin(cpp_header(e), r)
     @test count("#ifndef RK_R_BINDINGS_RUNTIME_H", r) == 1
+    # The source defines only the static functions its bindings call, directly
+    # or through another: an unused one draws -Wunused-function under -Wall,
+    # which R CMD check reports. Each runtime helper has a guard of its own.
+    for bindings in (r, cpp_r_bindings(values), cpp_r_bindings(records))
+        helpers = [m[1] for m in eachmatch(r"^static [^(]*?\b(rk_r_\w+)\("m, bindings)]
+        @test !isempty(helpers)
+        @test all(h -> count(Regex("\\b$h\\("), bindings) >= 2, helpers)
+    end
+    @test !occursin("rk_r_from_int32(", cpp_r_bindings(values[1]))
+    @test occursin("#ifndef RK_R_DOUBLE_ELEMENT_DEFINED\n#define RK_R_DOUBLE_ELEMENT_DEFINED\n" *
+        "static double rk_r_double_element(", r)
     @test cpp_r_bindings(cb_scan; want = :ys, name = :cb_scan) == cpp_r_bindings(values[2])
+    # The reader looks up every input in one pass over a named list: its key
+    # table in strcmp (byte) order, uppercase first and '1' < 'B' < '_' < 'b'.
+    wide = cpp_r_bindings(cpp_entry(cb_wide; want = :digits, name = :cb_wide))
+    @test occursin("    static const int rk_in_order[] = {7, 11, 1, 2, 6, 4, 5, 3, 8, 9, 10, 0};\n    SEXP rk_in[12];\n" *
+        "    rk_r_inputs(inputs, 12, rk_in_keys, rk_in_order, rk_in, NULL, \"cb_wide\");\n" *
+        "    a->rk_0 = rk_r_double(rk_in[0], \"zeta\", \"cb_wide\");", wide)
+    # A nested record's fields, the same way, inside its port's lookup.
+    @test occursin("        rk_r_inputs(rk_in[0], 2, rk_f4_keys, rk_f4_order, rk_f4, \"pair\", \"agg_transition\");",
+        cpp_r_bindings(records[1]))
     registration = cpp_r_registration(gradients; package = "rk.test")
     @test occursin("void R_init_rk_test(DllInfo *dll) {", registration)
     @test occursin("{\"rk_r_cb_single_gradient\", (DL_FUNC) &rk_r_cb_single_gradient, 1},", registration)
@@ -370,29 +407,57 @@ end
     python = Sys.which("python3")
     if python !== nothing
         mktempdir() do dir
+            dir = realpath(dir)  # as vendor.py resolves EXPORT_DIR
             export_dir, package = joinpath(dir, "export"), joinpath(dir, "pkg")
             mkpath(export_dir); mkpath(package)
             write(joinpath(package, "DESCRIPTION"), "Package: rkvendortest\nVersion: 0.0.1\n")
             write(joinpath(export_dir, "kernel.c"), "/* RK_CPP_THIRD_PARTY_NOTICE x */\nint f(void) { return 0; }\n")
             write(joinpath(export_dir, "kernel.h"), "int f(void);\n")
             digest(path) = bytes2hex(open(sha256, path))
-            manifest(artifacts) = write(joinpath(export_dir, "manifest.json"), """{"input_sha256": "i",
-                "enzyme_plugin_sha256": "e", "versions": {}, "tool_binaries": {}, "artifacts": {$artifacts}}""")
+            # The host paths an `export.py` manifest records, below this directory.
+            manifest(artifacts) = write(joinpath(export_dir, "manifest.json"), """{"input": "$dir/model/m.cpp",
+                "input_sha256": "i", "enzyme_plugin": "$dir/plugin/LLVMEnzyme-21.so", "enzyme_plugin_sha256": "e",
+                "versions": {"clang": "clang version 21\\nInstalledDir: $dir/llvm/bin\\n"},
+                "tool_binaries": {"clang": {"program": "$dir/bin/clang++-21", "path": "$dir/llvm/bin/clang", "sha256": "c"}},
+                "commands": [["$dir/bin/clang++-21", "-isystem", "$dir/BH/include", "$dir/model/m.cpp",
+                    "-o", "$export_dir/kernel.c"], ["$dir/llvm/bin/opt", "-load-pass-plugin=$dir/plugin/LLVMEnzyme-21.so"]],
+                "artifacts": {$artifacts}}""")
             manifest("\"kernel.c\": \"$(digest(joinpath(export_dir, "kernel.c")))\", \"kernel.h\": \"0\"")
             vendor = `$python $(joinpath(EXPORT, "vendor.py")) $export_dir $package --package rkvendortest`
             log = joinpath(dir, "vendor.log")
             @test !success(pipeline(vendor; stdout = log, stderr = log))
             @test occursin("kernel.h differs from the export manifest", read(log, String))
             manifest(join(("\"$f\": \"$(digest(joinpath(export_dir, f)))\"" for f in ("kernel.c", "kernel.h")), ", "))
+            # A host path no root covers (an `export.py --isystem` directory) is
+            # not shipped: the refusal names it, and `--root` names its root.
+            @test !success(pipeline(vendor; stdout = log, stderr = log))
+            @test occursin("no root covers", read(log, String))
+            @test occursin("$dir/BH/include", read(log, String))
+            @test !success(pipeline(`$vendor --root 1BH=$dir/BH`; stdout = log, stderr = log))
+            @test occursin("--root takes a new NAME=ABSOLUTE_PATH", read(log, String))
+            vendor = `$vendor --root BH=$dir/BH`
             run_logged(vendor, log)
             @test read(joinpath(package, "src", "rk_kernel.c")) == read(joinpath(export_dir, "kernel.c"))
             @test read(joinpath(package, "inst", "rk", "NOTICE"), String) == "/* RK_CPP_THIRD_PARTY_NOTICE x */\n"
             @test isfile(joinpath(package, "inst", "rk", "licences", "ReactiveKernels-LICENSE.txt"))
+            shipped = read(joinpath(package, "inst", "rk", "manifest.json"), String)
+            provenance = read(joinpath(package, "inst", "rk", "provenance.json"), String)
+            @test !occursin(dir, shipped) && !occursin(dir, provenance)
+            # A tool's program (here a link) and its binary have roots of their own.
+            for written in ("\"\${clang_dir}/clang++-21\"", "\"\${clang_binary_dir}/clang\"", "\"\${BH}/include\"",
+                    "\"\${input_dir}/m.cpp\"", "\"\${export}/kernel.c\"",
+                    "\"-load-pass-plugin=\${enzyme_plugin_dir}/LLVMEnzyme-21.so\"",
+                    "\"\${clang_binary_dir}/opt\"", "InstalledDir: \${clang_binary_dir}\\n")
+                @test occursin(written, shipped)
+            end
+            @test occursin("InstalledDir: \${clang_binary_dir}\\n", provenance)
+            # The provenance keeps the digest of the export's own manifest.
+            @test occursin(digest(joinpath(export_dir, "manifest.json")), provenance)
             run_logged(`$vendor --verify-against $(joinpath(package, "inst", "rk", "provenance.json"))`, log)
             @test occursin("VENDOR_VERIFY_PASS", read(log, String))
-            # Producer tool paths may move; the tool bytes and vendored C may not.
+            # Producer tools may move; the tool bytes and vendored C may not.
             m = joinpath(export_dir, "manifest.json")
-            write(m, replace(read(m, String), "\"versions\": {}" => "\"tool_path\": \"/relocated/clang\", \"versions\": {}"))
+            write(m, replace(read(m, String), "$dir/llvm/bin" => "$dir/relocated/llvm-21/bin"))
             run_logged(`$vendor --verify-against $(joinpath(package, "inst", "rk", "provenance.json"))`, log)
             @test occursin("VENDOR_VERIFY_PASS", read(log, String))
             write(joinpath(export_dir, "kernel.h"), "int f(void); /* changed */\n")
@@ -419,7 +484,7 @@ end
                 inventory_cmd = `$python $(joinpath(scripts, "tool_inventory.py")) $root $inventory`
                 run_logged(inventory_cmd, log)
                 mv(joinpath(root, ".git"), joinpath(dir, "git-metadata"))
-                inventoried = `$python $(joinpath(scripts, "vendor.py")) $export_dir $package --package rkvendortest --tool-inventory $inventory`
+                inventoried = `$python $(joinpath(scripts, "vendor.py")) $export_dir $package --package rkvendortest --root BH=$dir/BH --tool-inventory $inventory`
                 run_logged(inventoried, log)
                 open(io -> write(io, "\n# changed tool\n"), joinpath(scripts, "export.py"), "a")
                 @test !success(pipeline(inventoried; stdout = log, stderr = log))
@@ -439,6 +504,23 @@ end
         # libraries when selecting the scratch installation.
         r_libraries = split(read(`Rscript --vanilla -e "cat(.libPaths(), sep='\n')"`, String), '\n'; keepempty = false)
         r_library_path(library) = join([library; r_libraries], Sys.iswindows() ? ';' : ':')
+        # Under CRAN's -Wall -pedantic, R's own compiler compiles the bindings
+        # without a warning (R's headers are system headers here), also two
+        # sources whose runtimes differ in one translation unit.
+        r_cc = split(strip(read(`R CMD config CC`, String)))
+        r_include = read(`Rscript --vanilla -e "cat(R.home('include'))"`, String)
+        mktempdir() do dir
+            sources = (cpp_r_bindings(values), cpp_r_bindings(records), cpp_r_bindings(gradients),
+                cpp_r_bindings(values[1]) * cpp_r_bindings(records))
+            for (k, source) in enumerate(sources)
+                file, log = joinpath(dir, "bindings$k.c"), joinpath(dir, "bindings$k.log")
+                write(file, source)
+                compiled = success(pipeline(`$r_cc -isystem $r_include -O2 -Wall -pedantic -Werror -c $file -o $file.o`;
+                    stdout = log, stderr = log))
+                compiled || print(read(log, String))
+                @test compiled
+            end
+        end
         mktempdir() do dir
             package, library = joinpath(dir, "rkbindvalue"), joinpath(dir, "library")
             mkpath(joinpath(package, "src")); mkpath(library)
@@ -446,7 +528,7 @@ end
                 "Package: rkbindvalue\nVersion: 0.0.1\nTitle: Test\nDescription: Test.\nLicense: MIT\nAuthor: RK\nMaintainer: RK <rk@example.invalid>\n")
             write(joinpath(package, "NAMESPACE"), "useDynLib(rkbindvalue, .registration = TRUE)\n")
             write(joinpath(package, "src", "Makevars"), "CXX_STD = CXX17\nPKG_CXXFLAGS = -fno-exceptions\n")
-            bound = [values; records]
+            bound = [values; records; cpp_entry(cb_wide; want = :digits, name = :cb_wide)]
             # agg_matrix and cb_scan are renamed and called through counters: the
             # bindings call their `_ws` forms, with the entry's workspace.
             counted = [bound[findfirst(e -> e.name === f, bound)] for f in (:agg_matrix, :cb_scan)]
@@ -493,6 +575,11 @@ end
             @test number(t, "density") ≈ expected rtol = 1e-14
             @test t["density"][2] == "numeric"
             @test number(t, "density_named") == number(t, "density") == number(t, "density_positional")
+            # A named list's first element of each name is read; NA names are skipped.
+            @test number(t, "density_duplicate") == number(t, "density_na_name") == number(t, "density")
+            @test number(t, "wide") == native(cb_wide, :digits, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 1.0, 2.0, 3.0) == 123456789123
+            @test number(t, "wide_reversed") == number(t, "wide_positional") == number(t, "wide_extras") == number(t, "wide")
+            @test t["wide_missing"][1] == "cb_wide: missing input 'aB'"
             @test number(t, "density_integer_q") ≈ native(cb_density, :lp, [1.0, 2.0], 0.5, 3, false) rtol = 1e-14
             @test number(t, "density_off") ≈ native(cb_density, :lp, q, 2.0, 4, false) rtol = 1e-14
             @test t["density_domain"][1] == "RK entry 'cb_density' failed with status 4 (domain)"
@@ -566,6 +653,8 @@ end
                 run_logged(`$python $(joinpath(EXPORT, "vendor.py")) $(joinpath(dir, "export")) $package --package rkbindgrad --source $(joinpath(dir, "rk_bindings.c")) --source $(joinpath(dir, "rk_registration.cpp"))`, log)
                 provenance = joinpath(package, "inst", "rk", "provenance.json")
                 @test occursin("\"src/rk_kernel.c\"", read(provenance, String))
+                # The export ran below `dir`; no path below it ships.
+                @test !occursin(realpath(dir), read(joinpath(package, "inst", "rk", "manifest.json"), String))
                 run_logged(`$python $(joinpath(EXPORT, "vendor.py")) $(joinpath(dir, "export")) $package --package rkbindgrad --source $(joinpath(dir, "rk_bindings.c")) --source $(joinpath(dir, "rk_registration.cpp")) --verify-against $provenance`, log)
                 @test occursin("VENDOR_VERIFY_PASS", read(log, String))
                 run_logged(`Rscript --vanilla -e "Rcpp::compileAttributes('$package')"`, log)

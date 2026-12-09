@@ -52,7 +52,8 @@ ReactiveKernels 0.1.551; see [Records](#Records) below.
 `inputs` is one R list: named by HAVE port, in any order and with other
 elements ignored, or unnamed with exactly the entry's inputs in order. One
 list argument keeps any number of inputs within `.Call`'s limit of 65
-arguments.
+arguments. From 0.1.596, a named list costs about as much as an unnamed one:
+one binary-search pass matches its names.
 
 | Port type | Accepted R value |
 | --- | --- |
@@ -182,6 +183,14 @@ digests, and the digest of every vendored file. With `--verify-against
 inst/rk/provenance.json` it compares a regeneration with that recorded
 provenance and writes nothing. Tool paths may move; the payload and tool
 digests must match.
+
+Neither file ships a host path (0.1.594). A path below the export
+directory, or the directory of the export's input, plugin, a tool or a
+tool's resolved binary, is written `${export}/…`, `${input_dir}/…`,
+`${enzyme_plugin_dir}/…`, `${clang_dir}/…` or `${clang_binary_dir}/…`.
+`--root NAME=PATH` names another root, such as an `export.py --isystem`
+directory: `--root BH=…` for Boost headers. Any other absolute path is
+refused, with the paths listed.
 
 `tool_inventory.py RK_ROOT OUTPUT` records a clean checkout's commit and file
 digests, for a generation step on a host without Git; `vendor.py

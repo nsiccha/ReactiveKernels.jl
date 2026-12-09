@@ -292,7 +292,9 @@ def main():
         versions[name] = subprocess.check_output([tool, "--version"], text=True,
                                                   stderr=subprocess.STDOUT)
         binary = Path(shutil.which(tool)).resolve(strict=True)
-        tool_binaries[name] = {"path": str(binary), "sha256": digest(binary)}
+        # `program` is the tool as the commands name it, which can be a link
+        # (`/usr/bin/clang++-21`) to the binary whose bytes `path` digests.
+        tool_binaries[name] = {"program": tool, "path": str(binary), "sha256": digest(binary)}
     manifest = {
         "input": str(source), "input_sha256": input_digest,
         "enzyme_plugin": str(enzyme), "enzyme_plugin_sha256": digest(enzyme),

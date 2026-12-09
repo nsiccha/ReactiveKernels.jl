@@ -61,6 +61,9 @@ with `Mismatched activity` where the entry rebuilt the record. The
 call uses Enzyme's entry name `__enzyme_autodiff_rk_gradient`, so a caller's own `__enzyme_autodiff` declaration in the same translation
 unit does not conflict with it.
 
+Since 0.1.595 the stored value and output record are `__restrict`, so Enzyme
+need not copy a constant input it read.
+
 A source with a gradient entry therefore compiles only with the Enzyme
 plugin: a plain compiler stops at the undefined Enzyme call. The maintained
 exporter (`benchmark/cpp_export/export.py`) runs that pass, and the C it
@@ -154,12 +157,12 @@ that compiles without one. A source with its own `gradient` entry cannot call
 the callable: Enzyme would differentiate a nested Enzyme call. The active port
 and the WANT are `Float64` or `Float32` scalars or vectors, as for the entry.
 
-Until libEnzyme repairs Enzyme snag `static-reverse-s-ca12c41c`, a constant
-record holding a matrix that the sub-kernel multiplies by the active vector is
-not safe: the reverse pass adds the derivative with respect to the matrix into
-the caller's matrix, without a diagnostic, and later calls read the changed
-matrix. `benchmark/repro_enzyme_const_record_matrix_view.md` reproduces it
-without Julia.
+A constant record holding a matrix that the sub-kernel multiplies by the
+active vector needs libEnzyme `8a4cb8fc` or later. Earlier builds add the
+derivative with respect to the matrix into the caller's matrix, without a
+diagnostic, and later calls read the changed matrix (Enzyme snag
+`static-reverse-s-ca12c41c`). `benchmark/repro_enzyme_const_record_matrix_view.md`
+reproduces it without Julia.
 
 ## Limits
 

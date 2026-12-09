@@ -4,8 +4,9 @@ Upstream base: a13fcf3b27079f4989902594b7c72f81f75c5357
 Apply llvm-cbe-compat.patch, then llvm-cbe-freeze.patch,
 llvm-cbe-bit-counts.patch, llvm-cbe-bool-vectors.patch,
 llvm-cbe-aggregate-chains.patch, llvm-cbe-fpclass.patch,
-llvm-cbe-lowered-prototypes.patch and llvm-cbe-thread-locals.patch to a
-separate upstream checkout, rebuild its
+llvm-cbe-lowered-prototypes.patch, llvm-cbe-thread-locals.patch,
+llvm-cbe-int128.patch and llvm-cbe-warnings.patch to a separate upstream
+checkout, rebuild its
 llvm-cbe executable, then run:
   bash check_cbe_compat.sh /path/to/llvm-cbe NEW_OUTPUT_DIR gcc clang-21 clang-22
 llvm-cbe-int-widths.patch (see llvm-cbe-int-widths.txt) may be applied as
@@ -14,13 +15,18 @@ the same source, and the script passes with and without it.
 The script regenerates C from cbe_compat.ll, cbe_freeze.ll, cbe_bit_counts.ll,
 cbe_bool_vectors.ll, cbe_aggregate_chains.ll, cbe_fpclass.ll,
 cbe_lowered_prototypes.ll, cbe_struct_pointers.ll, cbe_vector_select.ll,
-cbe_thread_locals.ll and cbe_thread_locals_other.ll; it never rewrites
-emitted C.
+cbe_thread_locals.ll, cbe_thread_locals_other.ll, cbe_int128.ll and
+cbe_warnings.ll; it never rewrites emitted C.
 It compares the freeze results, the bit counts, the vectors of i1, the
 insertvalue chains, the floating-point class tests, the calls after lowered
-intrinsics, the structs passed through pointers, the whole-vector selects and
-the thread-local and linkonce variables with LLVM's own code for the same module, built by clang-22 (LLVM_REFERENCE_CLANG names another
-Clang). It also checks that a freeze, a
+intrinsics, the structs passed through pointers, the whole-vector selects,
+the thread-local and linkonce variables, the 128-bit integers (also with
+__LP64__ undefined) and the forms that drew warnings with LLVM's own code
+for the same module, built by clang-22 (LLVM_REFERENCE_CLANG names another
+Clang), and compiles the C of the last with -Wall -pedantic -Werror. It
+compiles the 128-bit integers with that Clang for x86_64-w64-windows-gnu,
+x86_64-pc-windows-msvc and aarch64-linux-gnu, and checks that a compiler
+without them refuses the C with its #error. It also checks that a freeze, a
 llvm.experimental.cttz.elts, a bitcast of a vector of i1 or a llvm.is.fpclass
 that the exporter cannot lower reports its function and instruction in release
 builds, with a nonzero exit rather than a signal.
@@ -537,10 +543,200 @@ standards, the exporter built with all nine patches (SHA-256
   after the compat patch and gives the same tree both ways (128 subsets),
   so all orders of the eight give one source tree.
 
+128-bit integers (llvm-cbe-int128.patch; it changes only the 128-bit block
+of the header, which only llvm-cbe-compat.patch also changes, so it applies
+after that patch in any order with the others):
+- LLVM's loop optimisations compute trip counts in i128 (umin and smax of
+  sign- and zero-extended i64 values), so static Enzyme gradients use them:
+  EpiNow2's vendored kernel has 14 calls of llvm.umin.i128 and 6 of
+  llvm.smax.i128, with i128 add, sub, sext, zext, trunc, freeze and
+  comparisons. Upstream CBE's header uses the native types,
+  int __attribute__((mode(TI))), only under
+  defined(__GNUC__) && defined(__LP64__). 64-bit Windows is LLP64, so
+  __LP64__ is undefined there and MinGW-w64 GCC (Rtools, which R uses on
+  Windows) and Clang take the "manual 128-bit types" fallback: a struct of
+  two words. Its cast and arithmetic helpers call LLVMTrunc, LLVMZExt,
+  LLVMSExt, LLVMAdd and LLVMSub, which nothing defines, the umin and smax
+  helpers apply < and > to the struct, and of its comparisons five compare
+  a word with itself (l.lo <= l.lo) and three with the other word
+  (l.lo < l.hi). EpiNow2's R CMD check on windows-latest
+  stopped with 7 errors in rk_kernel.c. The struct would also be 8-byte
+  aligned where LLVM's x86_64 data layout gives i128 16 bytes, so a field
+  after an i8 that LLVM reads at byte offset 16 would sit at offset 8.
+- The patch selects the native types with defined(__SIZEOF_INT128__), which
+  GCC and Clang define on every target where they provide __int128, and
+  spells them __extension__ typedef __int128 (unsigned __int128). mode(TI)
+  would not do under _MSC_VER: the header then defines __attribute__ away,
+  and Clang in MSVC mode (x86_64-pc-windows-msvc) defines both _MSC_VER and
+  __SIZEOF_INT128__, so the same selection with mode(TI) makes uint128_t an
+  unsigned int (checked on EpiNow2's kernel header: "static assertion failed
+  due to requirement 'sizeof(unsigned int) == 16'"). __extension__ keeps GCC
+  and Clang quiet under -pedantic. Every other compiler stops at
+  #error "This C uses 128-bit integers: ...", which names the requirement,
+  in place of the struct. The block is written only for a module that uses
+  an integer wider than 64 bits. Not changed: the cast and arithmetic
+  helpers keep their #ifndef __emulate_i128 branches, which nothing defines
+  now, because llvm-cbe-int-widths.patch edits the same lines.
+- Not built: 128-bit arithmetic for compilers without __int128 (MSVC's own
+  cl.exe; 32-bit targets cannot use this C anyway, whose data layout is
+  x86_64's). Every i128 operation would need a C helper on two words: the
+  casts, including the floating-point ones, add, sub, mul, the four
+  divisions, the three shifts, the bit counts and min and max, switches on
+  i128 and 16-byte alignment of the struct. No compiler R or the tested
+  toolchains use lacks __int128.
+
+2026-12-09 128-bit evidence on x86_64 Linux, GCC 15.2, Clang 21.1.8 and
+Clang 22.1.2, the exporter built with all ten patches (SHA-256
+5ed0064f...8ff3):
+- check_cbe_compat.sh: cbe_int128.ll has the trip-count form above, the ten
+  comparisons, umin, umax, smin and smax, the zero- and sign-extended
+  products, the three shifts, the four divisions, a 128-bit global
+  initializer and an i128 field read at byte offset 16. All six
+  compiler/standard builds print what LLVM's own code prints (1532 lines),
+  and so do the six builds with __LP64__ undefined (-U__LP64__), the
+  selection 64-bit Windows makes. Clang 22 compiles the C for
+  x86_64-w64-windows-gnu, x86_64-pc-windows-msvc and aarch64-linux-gnu with
+  -ffreestanding -Werror and static assertions that uint128_t and int128_t
+  have 16 bytes and 16-byte alignment and the right signedness. Each
+  compiler with -U__SIZEOF_INT128__, and Clang for i686-linux-gnu, refuses
+  it with the #error. Every other check passes unchanged (93 PASS lines).
+- Control: with the exporter without this patch (all nine earlier patches,
+  SHA-256 2727015a...f8e5) every earlier check still passes and the 128-bit
+  check stops at its first build with __LP64__ undefined: GCC reports 16
+  errors, 12 implicit declarations (LLVMTrunc, LLVMZExt, LLVMSExt, LLVMAdd,
+  LLVMSub, LLVMMul, ...) and 4 invalid operands of < or > in the umin, umax,
+  smin and smax helpers.
+- The patch applies before and after every subset of the eight patches after
+  the compat patch and gives the same tree both ways (256 subsets). It does
+  not apply to upstream alone: the compat patch edits the same block.
+- Without llvm-cbe-int-widths.patch (exporter SHA-256 c0fd4c6d...13d0) the
+  script passes the same way (93 PASS lines), and check_cbe_int_widths.sh
+  passes with all ten patches (1817 functions equal LLVM's own code in every
+  build, no sanitizer report).
+- EpiNow2's vendored kernel (src/rk_kernel.c at EpiNow2 636d4b43, SHA-256
+  36d34cc4...80b0): CBE run again on the export's retained optimized.ll
+  (SHA-256 fcdfa903...b20b) with the vendoring exporter (SHA-256
+  7066cb08...4b92) gives the vendored file byte for byte after the 30-line
+  third-party notice export.py prepends, and the exporter with all nine
+  earlier patches gives the same C. The exporter with this patch changes
+  only the 128-bit block (the typedefs and the fallback). That C passes the
+  report's command, clang-21 --target=x86_64-w64-windows-gnu -fsyntax-only
+  -Werror=implicit-function-declaration, where the vendored C fails with
+  the 7 errors, compiles to an x86-64 COFF object at -O0 for that target,
+  and GCC 15.2 -Wall -pedantic -fsyntax-only reports the same 652 warnings
+  as for the vendored C, none of them about 128-bit integers.
+- No MinGW cross compiler or Windows host was available: the Windows
+  evidence is Clang's targets, not an R build on Windows.
+
+2026-12-09 warnings evidence on x86_64 Linux, same compilers and standards,
+the exporter built with all ten patches (SHA-256 312eacaf...a94e; with the
+other nine, 2727015a...f8e5 as above):
+- CRAN compiles a package's C with -Wall -pedantic under GCC and Clang, and
+  R CMD check reports a compiler line matching its patterns as significant,
+  among them ": warning: .* set but not used", ": warning: .* is used
+  uninitialized" and ": warning: unused" (tools:::.check_packages, R 4.5.2).
+  EpiNow2 vendors kernel.c as the exporter writes it (snag
+  vendored-c-wall-28a54bc0). On it GCC 15.2 (-std=gnu17 -g -O2 -Wall
+  -pedantic) warned 1,274 times: 593 strict-aliasing, 390
+  packed-not-aligned, 262 unused-but-set-variable, 28 maybe-uninitialized,
+  1 unused-function. Clang 21 (-std=gnu17 -O2 -Wall -pedantic) warned
+  418,327 times: 414,597 sometimes-uninitialized ("is used uninitialized
+  whenever ..."), 3,442 parentheses-equality, 262 unused-but-set-variable,
+  13 bitwise-instead-of-logical, 11 unused-function, 2
+  incompatible-library-redeclaration.
+- Causes and changes, each a form of cbe_warnings.ll:
+  - A call result nothing reads was assigned to a variable nothing reads.
+    The variable is declared __ATTRIBUTELIST__((unused)); the assignment
+    stays, so printBasicBlock is unchanged.
+  - memset, memcpy and memmove were declared with LLVM's types (an unsigned
+    fill value, a uint64_t size), which Clang calls an incompatible
+    redeclaration. The C includes <string.h> instead.
+  - A phi assigns nothing on an edge whose incoming value is undef or
+    poison, so its temporary was read before it was set on that path. It is
+    initialized with itself, which GCC (see -Winit-self) and Clang take as
+    a value left indeterminate on purpose, and its address is taken after
+    the declarations, so the read is of an indeterminate value, not
+    undefined in ISO C (C11 6.3.2.1p2).
+  - A float or double constant C cannot write as a number was a uint64_t or
+    uint32_t read through a pointer of the floating type. It is a union of
+    its bits and its value, read as .Value.
+  - A non-volatile access below its type's alignment went through a packed
+    struct, which GCC warns about for a vector struct aligned to 16 bytes,
+    and an access to an address-exposed local through another type through
+    a pointer of that type, against C's aliasing rules. Both copy bytes with
+    __builtin_memcpy (__LOAD_BYTES__, __STORE_BYTES__; MSVC keeps
+    __unaligned).
+  - An i1 and or or of two operands that call a function was a C & or |
+    between booleans; both operands are cast to int. A branch on a
+    comparison doubled its parentheses; it has one pair.
+  - A function only llvm.used or llvm.compiler.used names, as the digamma
+    RK keeps for Enzyme, was a static function nothing calls. It is declared
+    __ATTRIBUTELIST__((used)). Clang also warns about a static inline helper
+    nothing calls, as the 128-bit comparisons; __forceinline includes
+    unused.
+- check_cbe_compat.sh: cbe_warnings.ll holds each form, also a phi of undef
+  alone, and its driver defines the external functions it calls. All six
+  builds compile its C with -Wall -pedantic -Werror and print exactly what
+  LLVM's own code prints (34 lines). The script also passes with the
+  exporter built without llvm-cbe-int-widths.patch, and
+  check_cbe_int_widths.sh still passes.
+- Control: the exporter with the other nine patches passes every earlier
+  section and fails this one. On its C GCC warns 11 times in C17 and C23
+  (2 packed-not-aligned, 4 strict-aliasing, 1 uninitialized, 3
+  unused-but-set-variable, 1 unused-function) and Clang 21 and 22 warn 21
+  times (1 bitwise-instead-of-logical, 2 incompatible-library-redeclaration,
+  1 parentheses-equality, 2 sometimes-uninitialized, 1 uninitialized, 3
+  unused-but-set-variable, 11 unused-function).
+- The unchanged EpiNow2 export behind that kernel.c (optimized.ll, SHA-256
+  fcdfa903...b20b): the exporter with the other nine patches reproduces
+  that kernel.c byte for byte, apart from the licence notice export.py
+  puts first. With this patch GCC 15.2 -O2 -Wall -pedantic, in gnu23 and
+  gnu17, and Clang 21 (gnu17) and 22 (gnu17, gnu23) give no warning. GCC
+  prints one note, that the ABI for passing 128-byte aligned parameters
+  changed in GCC 4.6 (llvm_icmp_sgt_i64x16), which no R pattern matches.
+- Values: shared objects built by GCC -O2 -fPIC from the old and the new C,
+  each with the entries' R bindings, evaluated the data entry and the six
+  other R entries at the 354 points of the 118 reference groups of
+  EpiNow2's points.jl. All 51,360 numbers are bit-identical.
+- Cost: machine code (text, -O2 -fPIC) GCC 1,091,251 bytes before and
+  1,099,314 after, Clang 22 1,146,754 and 1,144,634. Source 33,008,854 and
+  33,630,821 bytes (gzip -9 2,167,746 and 2,209,489; xz -9 826,324 and
+  841,352). One gradient of the largest reference group (80 cases), best of
+  five rounds of 3,000 calls, two alternations: 62.0 and 63.7 us before,
+  63.3 and 64.0 us after, within the noise of a host at a load of 47 on 32
+  CPUs.
+- Rejected: initializing such a temporary with zero also removed every
+  warning, but GCC's text grew to 2,589,500 bytes and Clang's to 2,649,378
+  (2.4 and 2.3 times): a compiler then has to keep that zero where LLVM
+  leaves the value open. Without those 5,654 initializers GCC's text was
+  1,099,442 bytes again; with the self-initialization alone 1,099,314 and
+  1,144,634, as with the address alone, which still left GCC's 28
+  maybe-uninitialized.
+- Not changed: a long double constant is still read through a pointer of
+  another type (no exported model holds one); a volatile access below its
+  alignment keeps the packed struct, since a byte copy is not volatile.
+  Not run: MSVC, which may warn about the self-initialized temporaries, and
+  other targets.
+- The patch applies before and after every subset of the eight patches
+  after the compat patch and gives the same tree both ways (256 subsets).
+- With llvm-cbe-int128.patch, which landed first: the exporter with all
+  eleven patches (SHA-256 01dc62c8...ae0b) passes check_cbe_compat.sh with
+  99 PASS lines, the 93 of the 128-bit evidence above and these six, and
+  so does the one without llvm-cbe-int-widths.patch (SHA-256
+  e5f6f814...b904); check_cbe_int_widths.sh passes. This patch applies
+  before and after every subset of the nine patches after the compat
+  patch, llvm-cbe-int128.patch included, and gives the same tree both ways
+  (512 subsets). EpiNow2's C from that exporter differs from the C above
+  only in the 128-bit block, whose typedefs name the same native types with
+  GCC and Clang here, and GCC 15.2 (gnu17, gnu23), Clang 21 (gnu17) and
+  Clang 22 (gnu17, gnu23) compile it at -O2 -Wall -pedantic without a
+  warning.
+
 All generated model C is exporter output without textual postprocessing.
 The isolated build did not replace the parent's existing cbe-build22.
 This is not macOS/Windows evidence or proof of general CBE target independence.
-Other Clang warnings (memset unsigned-int redeclaration and redundant equality
-parentheses) remain visible; they are outside this patch's demonstrated faults.
+The Clang warnings that the 2026-11-30 notes left visible (memset's
+redeclaration with LLVM's types and redundant equality parentheses) are
+among those llvm-cbe-warnings.patch removes; see its evidence above.
 The R smoke package retains USE_C17 pending broader platform validation.
 No upstream issue/message or publication was sent.

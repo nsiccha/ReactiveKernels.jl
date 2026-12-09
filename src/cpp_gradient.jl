@@ -209,17 +209,27 @@ function _cpp_gradient_definition(ctx, name, arguments, ports, result_T, value, 
     # arrays, where Enzyme refuses a constant pointer, and it holds no
     # differentiable value; Enzyme passes it to the workspace functions as the
     # primal's argument (snag `custom-allocator-946dc904`).
-    helper = "static void $helper_name(" * join([_CPP_WORKSPACE; helper_params; "$value_type* $value"; "int* $status"], ", ") *
+    #
+    # The helper's value pointer is `__restrict`, which is true of its one
+    # caller: the entry passes a local of its own and copies it out on
+    # success, so the caller's pointer may point anywhere, into an input
+    # included. Enzyme cannot tell from the code that a store through an
+    # output pointer misses a constant input, so without the qualifier it
+    # keeps a copy of a constant matrix the primal read before the store
+    # (EpiNow2's GP basis; todo `0hj4rgk`, Enzyme decision `1ylh5yi`).
+    helper = "static void $helper_name(" * join([_CPP_WORKSPACE; helper_params; "$value_type* __restrict $value"; "int* $status"], ", ") *
         ") {\n" * join("  " .* call(status), "\n") * "\n}\n"
+    value_copy = _cpp_name!(ctx, :gradient_value)
     lines = String[]
     append!(lines, guards)
     push!(lines, "if ($value == nullptr) return 1;")
     append!(lines, checks)
     append!(lines, zero)
     append!(lines, locals)
-    push!(lines, "$value_type $seed = 1;", "int $status = 0;")
+    push!(lines, "$value_type $value_copy = 0;", "$value_type $seed = 1;", "int $status = 0;")
     push!(lines, "__enzyme_autodiff_rk_gradient((void*)$helper_name, " *
-        join(["enzyme_dup, rk_workspace, rk_workspace"; activity; "enzyme_dup, $value, &$seed"; "enzyme_const, &$status"], ", ") * ");")
+        join(["enzyme_dup, rk_workspace, rk_workspace"; activity; "enzyme_dup, &$value_copy, &$seed"; "enzyme_const, &$status"], ", ") * ");")
+    push!(lines, "if ($status == 0) *$value = $value_copy;")
     push!(lines, "if ($status != 0) {")
     append!(lines, "  " .* zero)
     push!(lines, "}", "return $status;")

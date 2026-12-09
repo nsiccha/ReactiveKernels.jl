@@ -1,0 +1,83 @@
+diff --git a/lib/Target/CBackend/CBackend.cpp b/lib/Target/CBackend/CBackend.cpp
+index 683b6fa..b8a0547 100644
+--- a/lib/Target/CBackend/CBackend.cpp
++++ b/lib/Target/CBackend/CBackend.cpp
+@@ -2211,11 +2211,14 @@ static void defineStackSaveRestore(raw_ostream &Out) {
+ }
+ 
+ static void defineInt128(raw_ostream &Out) {
+-  // Output typedefs for 128-bit integers
+-  Out << "#if defined(__GNUC__) && defined(__LP64__) /* 128-bit integer types "
+-         "*/\n"
+-      << "typedef int __attribute__((mode(TI))) int128_t;\n"
+-      << "typedef unsigned __attribute__((mode(TI))) uint128_t;\n"
++  // Output typedefs for 128-bit integers. GCC and Clang define
++  // __SIZEOF_INT128__ wherever they provide __int128, including LLP64 Windows,
++  // where __LP64__ is undefined. __int128 rather than mode(TI): the header
++  // defines __attribute__ away under _MSC_VER, which Clang in MSVC mode sets.
++  // __extension__ keeps -pedantic quiet.
++  Out << "#if defined(__SIZEOF_INT128__) /* 128-bit integer types */\n"
++      << "__extension__ typedef __int128 int128_t;\n"
++      << "__extension__ typedef unsigned __int128 uint128_t;\n"
+       << "#define UINT128_C(hi, lo) (((uint128_t)(hi) << 64) | "
+          "(uint128_t)(lo))\n"
+       << "static __forceinline uint128_t llvm_ctor_u128(uint64_t hi, uint64_t "
+@@ -2252,50 +2255,14 @@ static void defineInt128(raw_ostream &Out) {
+          "{"
+       << " return l > r; }\n"
+ 
+-      << "#else /* manual 128-bit types */\n"
+-      // TODO: field order should be reversed for big-endian
+-      << "typedef struct { uint64_t lo; uint64_t hi; } uint128_t;\n"
+-      << "typedef uint128_t int128_t;\n"
+-      << "#define UINT128_C(hi, lo) {(lo), (hi)}\n" // only use in Static
+-                                                    // context
+-      << "static __forceinline uint128_t llvm_ctor_u128(uint64_t hi, uint64_t "
+-         "lo) {"
+-      << " uint128_t r; r.lo = lo; r.hi = hi; return r; }\n"
+-      << "static __forceinline llvm_cbe_bool llvm_icmp_eq_u128(uint128_t l, uint128_t "
+-         "r) {"
+-      << " return l.hi == r.hi && l.lo == r.lo; }\n"
+-      << "static __forceinline llvm_cbe_bool llvm_icmp_ne_u128(uint128_t l, uint128_t "
+-         "r) {"
+-      << " return l.hi != r.hi || l.lo != r.lo; }\n"
+-      << "static __forceinline llvm_cbe_bool llvm_icmp_ule_u128(uint128_t l, uint128_t "
+-         "r) {"
+-      << " return l.hi < r.hi ? 1 : (l.hi == r.hi ? l.lo <= l.lo : 0); }\n"
+-      << "static __forceinline llvm_cbe_bool llvm_icmp_sle_i128(int128_t l, int128_t r) "
+-         "{"
+-      << " return (int64_t)l.hi < (int64_t)r.hi ? 1 : (l.hi == r.hi ? "
+-         "(int64_t)l.lo <= (int64_t)l.lo : 0); }\n"
+-      << "static __forceinline llvm_cbe_bool llvm_icmp_uge_u128(uint128_t l, uint128_t "
+-         "r) {"
+-      << " return l.hi > r.hi ? 1 : (l.hi == r.hi ? l.lo >= l.hi : 0); }\n"
+-      << "static __forceinline llvm_cbe_bool llvm_icmp_sge_i128(int128_t l, int128_t r) "
+-         "{"
+-      << " return (int64_t)l.hi > (int64_t)r.hi ? 1 : (l.hi == r.hi ? "
+-         "(int64_t)l.lo >= (int64_t)l.lo : 0); }\n"
+-      << "static __forceinline llvm_cbe_bool llvm_icmp_ult_u128(uint128_t l, uint128_t "
+-         "r) {"
+-      << " return l.hi < r.hi ? 1 : (l.hi == r.hi ? l.lo < l.hi : 0); }\n"
+-      << "static __forceinline llvm_cbe_bool llvm_icmp_slt_i128(int128_t l, int128_t r) "
+-         "{"
+-      << " return (int64_t)l.hi < (int64_t)r.hi ? 1 : (l.hi == r.hi ? "
+-         "(int64_t)l.lo < (int64_t)l.lo : 0); }\n"
+-      << "static __forceinline llvm_cbe_bool llvm_icmp_ugt_u128(uint128_t l, uint128_t "
+-         "r) {"
+-      << " return l.hi > r.hi ? 1 : (l.hi == r.hi ? l.lo > l.hi : 0); }\n"
+-      << "static __forceinline llvm_cbe_bool llvm_icmp_sgt_i128(int128_t l, int128_t r) "
+-         "{"
+-      << " return (int64_t)l.hi > (int64_t)r.hi ? 1 : (l.hi == r.hi ? "
+-         "(int64_t)l.lo > (int64_t)l.lo : 0); }\n"
+-      << "#define __emulate_i128\n"
++      // Without a native type the operations on i128 have no C helpers, and
++      // a struct of two words is 8-byte aligned where LLVM's i128 is 16, so
++      // refuse instead of writing C that cannot compile or lays out
++      // differently.
++      << "#else\n"
++      << "#error \"This C uses 128-bit integers: compile it with a C compiler "
++         "that provides __int128 (__SIZEOF_INT128__), such as GCC or Clang "
++         "for a 64-bit target\"\n"
+       << "#endif\n\n";
+ }
+ 

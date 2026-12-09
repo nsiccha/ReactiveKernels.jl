@@ -16,7 +16,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.1.593
+## 0.1.599
 
 Planning one want over many guarded calls takes time linear in the calls
 again. Since 0.1.586 a distribution's density takes more than one route, its
@@ -44,6 +44,113 @@ through a private boundary between the child's result and the caller's value.
 
 The reporter's gradient kernel now plans in 0.5 s and emits the same C++
 source. Tests: `test/test_inverse_edges.jl`, `test/test_planning_scaling.jl`.
+
+## 0.1.598
+
+`cpp_r_bindings` defines only the runtime functions its bindings call, each
+under a guard of its own, so GCC and Clang compile the source without a
+warning under `-Wall -pedantic`, the flags CRAN checks a package's C with.
+It used to define the whole runtime, and each function a source did not call
+drew `-Wunused-function` ("defined but not used"), which `R CMD check`
+reports as a significant warning. Binding sources that share a translation
+unit still find every function one of them calls.
+
+`benchmark/cpp_export/llvm-cbe-warnings.patch` makes the C that `export.py`
+writes compile without a warning under the same flags. On the EpiNow2
+export GCC had warned 1,274 times, 262 of them "set but not used", and Clang
+418,327 times, 414,597 of them "is used uninitialized"; both now give none,
+with bit-identical values and machine code within 1% of its size.
+`check_cbe_compat.sh` checks it with `cbe_warnings.ll`. Re-export with an
+`llvm-cbe` that carries the patch to get such C.
+
+## 0.1.597
+
+A `PlanningError`'s missing frontier names the inputs a cut really lacks. A
+spliced `@kernel` call's argument port (`weekly.day_of_week` for
+`weekly = day_of_week_effect(…, day_of_week)`) is an alias of the caller's
+argument, so it is available whenever that argument is in HAVE. The
+diagnostic tested the port's own identity against HAVE, not its value's, and
+listed every such port as `has no producer and is not in HAVE`, even with its
+data given and bound; recipes reading it were reported unavailable as well.
+The frontier is now computed over values as planning selects them, so its
+`has no producer` lines are the inputs to add, such as `unconstrained` behind
+a parameter a call's argument reads. Planning itself is unchanged.
+Test: `test/test_planning_frontier.jl`.
+
+## 0.1.596
+
+`cpp_r_bindings` reads a named input list in one pass. Each binding now finds
+the entry's inputs, and the fields of a nested tuple or named tuple, by binary
+search in a sorted table of their names, once per name in the list. Bindings
+from earlier versions scanned the list's names once per port. That cost grew
+with the square of the input count: 40–45 µs per call for EpiNow2's 95-input
+density, more than its gradient, against 3.5–8.3 µs now. The unnamed form in
+the entry's order takes 2.5–6.7 µs. Results are unchanged. A list that lacks an
+input is now refused before any input is converted, with the same message.
+The runtime's `rk_r_inputs` replaces `rk_r_input`, `rk_r_member` and
+`rk_r_list`. Regenerate the bindings to get it. Test: `test/test_cpp_bindings.jl`.
+
+## 0.1.595
+
+A portable C++ record entry's output record, and the value pointer of every
+gradient entry's Enzyme helper, are now declared `__restrict`: the two output
+pointers the differentiated code stores through. This states what Enzyme
+cannot prove from the code, that storing the result overwrites no constant
+input, so static Enzyme need not keep a copy of a constant matrix the program
+read before. Clang optimizes the forward code on it too. The statement holds
+for every caller. The gradient entry passes its helper a local of its own and
+copies the value out on success, so the caller's value pointer may point
+anywhere, as before. The record entry passes the caller's output record, so
+it now refuses an input array that overlaps that record with status 1,
+leaving the record unchanged; an output buffer that overlaps it was already
+refused. ABI, values and gradients are otherwise unchanged.
+
+With libEnzyme `8d0630fb`, an `ad_value_and_gradient_kernel` sub-kernel's
+derivative in `test/test_value_and_gradient.jl` now allocates nothing of
+Enzyme's own: four such derivatives called `malloc` 8 times before and none
+after. EpiNow2's exported gradient gives the same values and gradients bit for
+bit. Its copy of the GP basis remains until Enzyme's in-function rule also
+covers arrays from the caller's workspace.
+
+## 0.1.594
+
+- `benchmark/cpp_export/vendor.py` no longer ships host paths. The manifest it
+  vendors into `inst/<name>/` and the tool versions in `provenance.json`
+  carried the export's absolute paths: its input, plugin and tool binaries,
+  its include directories and its output, and clang's `InstalledDir`. Each
+  path below a named root is now written `${NAME}/rest`. The roots are:
+  - the export directory, `${export}`;
+  - the directories of the manifest's input and plugin, `${input_dir}` and
+    `${enzyme_plugin_dir}`;
+  - each tool's directory as the commands name it, such as `${clang_dir}`,
+    and its resolved binary's, such as `${clang_binary_dir}`;
+  - one for each new `--root NAME=PATH`.
+
+  Any other absolute path is refused, with the paths listed. `export.py`
+  records each tool's `program` beside its `path` for this purpose. The vendored manifest is JSON written by `vendor.py`,
+  not the export's bytes; the provenance still records that manifest's digest.
+  With `--verify-against`, relocated tools still pass, since their versions
+  are compared in this form.
+- **Breaking:** an export run with `export.py --isystem DIR` needs
+  `--root NAME=DIR` (or a parent of `DIR`) to vendor, for example
+  `--root BH=<BH's installed directory>` for Boost headers. A provenance
+  written by an earlier `vendor.py` records the raw tool versions, so verifying
+  a regeneration against it reports `export.versions`: vendor again.
+
+## 0.1.593
+
+A nested plate cell whose value is a tuple or named tuple holding a number
+beside an array, such as a scan's carried value with a vector of densities,
+is now copied field by field with concrete types. Before, the copy went
+through `deepcopy`, and the prepared program dispatched at run time on every
+evaluation, with a type-stability warning naming `_replicated_snapshot` and
+`runtime_generic_augfwd` calls in native Enzyme's reverse pass.
+
+`jax_source` lets an integration translate a model call that takes an
+anonymous function itself (`ReactiveKernels._jax_lambda_call`), for example
+by translating the function's body in line on its translated arguments
+(`ReactiveKernels._jax_inline_lambda`). Without such a translation, an
+anonymous function in model code remains an emission error.
 
 ## 0.1.592
 

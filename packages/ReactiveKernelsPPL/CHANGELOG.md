@@ -16,6 +16,30 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.1.389
+
+Requires ReactiveKernels 0.1.593 and ReactiveKernelsDistributionKernels
+0.1.27.
+
+- An observed `@scan` in a `@plate` cell observes entries holding one value
+  per margin. With `y[i][t]::Vector{Float64}` and every seed and step of `y`
+  dotted, such as `y[i][1] .~ Normal.(mu .+ cell_shift[i], 1)` and
+  `y[i][t] .~ Normal.(mu .+ 0.2 .* y[i][t - 1], 1)`, each margin scores
+  under its own law as Julia's broadcast does, an undotted constructor being
+  one law every margin shares. Families keep their support and wrapper
+  normalizers per margin, `:pointwise.y` nests cell, time and margin, the
+  program adds no coordinates, and its structure does not grow with the
+  number of cells, times or margins. A binding without `y` is a prediction
+  design, as for number entries. Before, evaluation failed with
+  `observed @scan array y[1] must hold real numbers; got eltype
+  Vector{Float64}`.
+- That refusal now names the spelling that observes margins. An array an
+  undotted `~` observes, and a top-level observed array, still hold
+  numbers; a law with more margins than its entry is a `DimensionMismatch`
+  naming the statement.
+- `jax_source` translates a dotted observed-scan statement over number
+  entries as before, and refuses entries holding margins with an emission
+  error naming the statement.
 ## 0.1.388
 
 Requires ReactiveKernels 0.1.591.
