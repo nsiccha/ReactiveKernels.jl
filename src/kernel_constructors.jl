@@ -629,7 +629,11 @@ end
 
 function _current_build_operation(mod, rhs, @nospecialize(f))
     f isa KernelSpec && return f
-    deps = Symbol[rhs.args[2:end]...]
+    # The staged call has one port per argument, a number included. Read
+    # each through its port, so the operation stays the bare callable.
+    deps = Symbol[a isa Symbol ? a : Symbol("##operand#", i)
+                  for (i, a) in enumerate(rhs.args[2:end])]
+    rhs = Expr(:call, rhs.args[1], deps...)
     op = _kernel_operation(rhs, deps, Set(deps); mod)
     args = Any[]
     form = _constructor_form(op, args, Set{Symbol}(), mod, true)

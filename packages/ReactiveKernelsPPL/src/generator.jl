@@ -164,6 +164,13 @@ _build_source!(globals, x::Symbol) = _build_binding(globals, GlobalRef(PPLGenera
 _build_source!(globals, x::QuoteNode) = _build_source!(globals, x.value)
 _build_source!(globals, x::Expr) = all(a -> _build_source!(globals, a), x.args)
 
+# A native call's operand is a named port or a number the template retains, as
+# BRM's `x_loc = constant(...)` helpers receive their fitted value. The
+# template compares the number on every hit.
+_build_native_operand(x::Symbol) = true
+_build_native_operand(x::Number) = _stage_literal(x)
+_build_native_operand(x) = false
+
 # Slot complete direct calls over named ports before checking the template.
 # More involved calls need their current operands during expansion.
 function _build_call(rhs, index; nested=false)
@@ -179,7 +186,8 @@ function _build_call(rhs, index; nested=false)
         ins, outs = Tuple(ReactiveKernels.valtype(v) for v in inputs(f)), Tuple(ReactiveKernels.valtype(v) for v in outputs(f))
         length(ins) == length(args) && all(_build_type, ins) && all(_build_type, outs) ||
             return nothing
-    elseif !nested && all(x -> x isa Symbol, args) && allunique(args) &&
+    elseif !nested && all(_build_native_operand, args) &&
+            allunique(Iterators.filter(x -> x isa Symbol, args)) &&
             f isa Function && isconst(ref.mod, ref.name) &&
             (Base.issingletontype(typeof(f)) ||
              ReactiveKernels._native_generated_function(f) isa ReactiveKernels.RuntimeGeneratedFunction)

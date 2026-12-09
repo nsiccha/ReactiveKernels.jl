@@ -16,6 +16,15 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.610
+
+A staged build (ReactiveKernelsPPL's `KernelBuildCache`) replays a native
+call whose arguments include a number, such as `c = f(45.9)` or
+`d = g(a, 2.0)`: the number reaches the callable through its own port, so the
+operation is still the callable itself. Before, the replay had only named
+arguments to read and failed with `Cannot convert an object of type Float64 to
+an object of type Symbol`.
+
 ## 0.1.609
 
 `cpp_source` and `jax_source` translate AbstractFFTs' one-dimensional

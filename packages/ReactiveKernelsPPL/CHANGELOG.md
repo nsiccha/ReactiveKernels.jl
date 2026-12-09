@@ -16,6 +16,19 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.1.393
+
+Requires ReactiveKernels 0.1.610.
+
+A program that applies a function of a generated namespace to numbers, such
+as BRM's fitted `x_loc = constant(...)` emitted as
+`x_loc = brm_value_function(45.9)`, keeps its staged construction in a
+`KernelBuildCache`: a repeat `build_kernel(plan; cache)` replays it instead of
+expanding `@kernel` and compiling the program's helpers again. The number is
+part of the program, so a build over another number stages its own. Before,
+such a call was not a slot of the staged construction, so every build of the
+program went through its full expansion.
+
 ## 0.1.392
 
 Requires ReactiveKernels 0.1.593 and ReactiveKernelsDistributionKernels

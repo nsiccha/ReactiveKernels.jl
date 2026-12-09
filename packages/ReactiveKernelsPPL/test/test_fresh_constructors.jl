@@ -226,6 +226,41 @@ end
     end
 end
 
+# BRM emits a fitted `x_loc = constant(...)` as a helper of its emitted
+# namespace applied to the fitted number, `x_loc = brm_value_function(45.9)`
+# (snag rkppl-build-kern-3290708d). The number is part of the program: a
+# repeat replays, another number stages its own instructions.
+@testset "a native call over numbers stages and replays" begin
+    cache = KernelBuildCache()
+    source(loc) = quote
+        a ~ Normal(0, 1)
+        c = value_function($loc)
+        d = scaled(a, 2.0, 2.0)
+        y ~ Normal(c + d, 1)
+    end
+    backend = AutoEnzyme(; mode = Enzyme.Reverse)
+    entry = nothing
+    for (loc, shift, replayed) in ((45.9, 1., false), (45.9, 4., true), (2.5, 1., false))
+        mod = Module(gensym(:EmittedConstant))
+        Core.eval(mod, :(value_function(x) = x + $shift))
+        Core.eval(mod, :(scaled(x, y, z) = x * y - z))
+        data = (; y=0.)
+        plan = bind_data(lower_rkppl(source(loc), data; mod, conditioned=(:y,)), data)
+        built = build_kernel(plan; cache)
+        @test haskey(cache.entry, :definition)
+        @test (cache.entry === entry) == replayed
+        entry = cache.entry
+        @test built.program == build_kernel(plan).program
+        query = prepare_sampler(built, plan, [0.0]; backend)
+        for u in (0.0, 0.7)
+            mu = loc + shift + 2u - 2
+            v, g = sampler_value_and_gradient!(query, zeros(1), [u])
+            @test v ≈ -log(2pi) - (u^2 + mu^2) / 2
+            @test only(g) ≈ -u - 2mu
+        end
+    end
+end
+
 @testset "a unit-interval parameter reuses its graph constructor" begin
     model = @rkppl begin
         p ~ Beta(2, 3)

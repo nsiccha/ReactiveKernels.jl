@@ -1,7 +1,7 @@
 name = "ReactiveKernelsPPL"
 uuid = "e266ea2a-6817-46cd-8bec-6238f0035f44"
 authors = ["Nikolas Siccha <nikolassiccha@gmail.com>"]
-version = "0.1.392"
+version = "0.1.393"
 
 [deps]
 Compat = "34da2185-b29b-5c13-b0c7-acf172513d20"
@@ -91,7 +91,7 @@ PrecompileTools = "1.2"
 # C++ translates a vector literal that is a graph value of its own (0.1.585).
 # A nested plate cell holding a number beside an array copies with concrete
 # types, and JAX lets a callee translate its anonymous function (0.1.593).
-ReactiveKernels = "0.1.593"
+ReactiveKernels = "0.1.610"
 ReactiveKernelsDistributionKernels = "0.1.27"
 SpecialFunctions = "2"
 StaticArrays = "1"
