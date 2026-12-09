@@ -6,8 +6,8 @@ module CppLinearAlgebraTests
 # Each emitted kernel is compiled and compared with the native `prepare` of
 # the same kernel. Eigen's headers come from Eigen_jll, or from
 # `RK_CPP_EIGEN_INCLUDE`. Static Enzyme gradients run when
-# `RK_CPP_ENZYME_PLUGIN` names an LLVM 21 Enzyme plugin (with clang++-21 and
-# opt-21), and a WebAssembly build when `RK_WASI_SYSROOT` names a
+# `RK_CPP_ENZYME_PLUGIN` names an LLVM 21 Enzyme plugin of libEnzyme
+# `a3d684b9` or later (with clang++-21 and opt-21), and a WebAssembly build when `RK_WASI_SYSROOT` names a
 # wasi-sysroot and clang-21, clang++-21, wasm-ld and Node are installed.
 
 using ReactiveKernels, Test, Libdl, LinearAlgebra, Enzyme
@@ -432,17 +432,37 @@ const SIZES = (0, 1, 3, 8, 24)
                         @test close(dM, expected_M) && close(dN, expected_N)
                     end
                 end
-                # Static Enzyme cannot yet differentiate Eigen's Cholesky
-                # factorization, even for a gradient entry whose factored
-                # matrix is constant: Enzyme snag `static-enzyme-ei-246a6a7a`,
-                # reproduced by benchmark/cpp_eigen_enzyme/llt_inplace.cpp.
-                # When it is fixed this build succeeds; then compare both
-                # gradients with `reverse(la_cholesky_loss, ...)` here.
+                # Eigen's Cholesky factorization needs libEnzyme `a3d684b9` or
+                # later: earlier builds stop the Enzyme pass in
+                # `llt_inplace::unblocked`, even for a gradient entry whose
+                # factored matrix is constant (Enzyme snag
+                # `static-enzyme-ei-246a6a7a`; benchmark/cpp_eigen_enzyme/).
+                # `symmetric(n)` is well conditioned at every n (`spd(40)`'s
+                # condition number is about 1e6); its strict upper triangle
+                # is NaN, which neither reads, and n = 40 takes Eigen's
+                # blocked factorization.
                 c = build("cholesky", [cpp_source(la_cholesky_loss; want = :result, name = :la_cholesky_loss, runtime = :portable),
                                        cpp_source(la_cholesky_loss; want = :result, name = :la_cholesky_grad,
                                                   runtime = :portable, gradient = :b)],
                           "RK_SOLVE_DRIVER(la_cholesky_loss)\n")
-                @test_broken c !== nothing
+                @test c !== nothing
+                if c !== nothing
+                    for n in (1, 3, 8, 40)
+                        A = tril(symmetric(n)) + triu(fill(NaN, n, n), 1)
+                        b, w = vector(n), collect(range(0.3; step = 0.21, length = n))
+                        dA, db = zero(A), zero(b)
+                        ccall(Libdl.dlsym(c, :la_cholesky_loss_reverse), Cvoid,
+                              (Ptr{Float64}, Ptr{Float64}, Int64, Ptr{Float64}, Ptr{Float64}, Ptr{Float64}),
+                              A, dA, n, b, db, w)
+                        expected_A, expected_b = reverse(la_cholesky_loss, (A, b), (w,))
+                        @test close(dA, expected_A) && close(db, expected_b)
+                        value, db = Ref(NaN), zero(b)
+                        inputs = Ref((port(A), port(b), port(w)))
+                        s = GC.@preserve A b w ccall(Libdl.dlsym(c, :la_cholesky_grad_gradient), Cint,
+                                                     (Ptr{Cvoid}, Ptr{Float64}, Ptr{Float64}), inputs, value, db)
+                        @test s == 0 && value[] ≈ native(la_cholesky_loss, :result, A, b, w) && close(db, expected_b)
+                    end
+                end
             end
         end
     end
