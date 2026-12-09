@@ -2,7 +2,7 @@ module DiscreteLatentTests
 using Test, Random, ReactiveKernels, ReactiveKernelsPPL
 using ReactiveKernelsDistributionKernels.DistributionKernelSources:
     normal_hmm_logdensity, normal_hmm_log_weights_logdensity, draw_hmm_states
-using Distributions: Normal, logpdf
+using Distributions: Normal, Poisson, logpdf, logcdf, logccdf, cdf
 
 # Independent reference: forward-backward in 512-bit arithmetic, written out
 # from the definition (the path posterior's per-step marginals). `emission(t,
@@ -166,6 +166,89 @@ end
     @test P3 ≈ reference3 ./ sum(reference3; dims = 2) rtol=1e-12
 end
 
+# Snag discrete-latents-65a2747e: BRM wraps the whole mixture in its evidence
+# or weight. Each observation's membership weighs component k by its own
+# probability of what was observed, the terms the likelihood sums.
+@testset "mixture memberships under evidence and weights" begin
+    softmax_rows(S) = (E = exp.(S .- maximum(S; dims = 2)); E ./ sum(E; dims = 2))
+    w, mu, s = 0.3, [-1.0, 2.0], 0.8
+    comps = [Normal(mu[1], s), Normal(mu[2], s)]
+    logw = log.([1 - w, w])
+    params = quote
+        w ~ Beta(2, 5)
+        mu ~ Ordered(Normal(0, 5), 2)
+        s ~ Exponential(1.0)
+    end
+    memberships(src, data) = begin
+        bound, built = bound_model(src, data; conditioned = (:y,))
+        latents = prepare_discrete_latents(built, bound)
+        u = unconstrain(built.layout, (; w, mu, s))
+        z = discrete_latent_draws(latents, u, Xoshiro(1)).y
+        @test z isa Vector{Int} && length(z) == length(data.y)
+        latents(u).y.probabilities
+    end
+
+    # Per-row bounds: at or below the lower bound, inside, at or above the
+    # upper bound, and a row whose bounds coincide (no information: the
+    # component weights).
+    yc = [-2.0, -1.7, 0.3, 2.2, 3.0, 3.4, 0.5]
+    lo, hi = [fill(-2.0, 6); 0.5], [fill(3.0, 6); 0.5]
+    P = memberships(quote
+        $(params.args...)
+        y .~ censored.(MixtureModel.(vcat.(Normal.(mu[1], s), Normal.(mu[2], s)),
+            Ref([1 - w, w])), lo, hi)
+    end, (; y = min.(yc, hi), lo, hi))
+    S = [logw[k] + (lo[i] == hi[i] ? 0.0 : x <= lo[i] ? logcdf(comps[k], lo[i]) :
+        x >= hi[i] ? logccdf(comps[k], hi[i]) : logpdf(comps[k], x))
+        for (i, x) in enumerate(min.(yc, hi)), k in 1:2]
+    @test P ≈ softmax_rows(S) rtol = 1e-12
+    @test P[end, :] ≈ [1 - w, w] rtol = 1e-14
+
+    # Truncation: the mixture's normalizer is common to every component.
+    P = memberships(quote
+        $(params.args...)
+        y .~ truncated.(MixtureModel.(vcat.(Normal.(mu[1], s), Normal.(mu[2], s)),
+            Ref([1 - w, w])), -3.0, 4.0)
+    end, (; y = yc))
+    @test P ≈ softmax_rows([logw[k] + logpdf(comps[k], x) for x in yc, k in 1:2]) rtol = 1e-12
+
+    # The interval (y, hi], right-censored where hi is infinite.
+    yi, hii = [-2.0, -1.0, 0.0, 1.5, 2.5], [-1.5, -0.5, 1.0, 2.0, Inf]
+    P = memberships(quote
+        $(params.args...)
+        y .~ interval_censored.(MixtureModel.(vcat.(Normal.(mu[1], s),
+            Normal.(mu[2], s)), Ref([1 - w, w])), hi)
+    end, (; y = yi, hi = hii))
+    S = [logw[k] + log(cdf(comps[k], hii[i]) - cdf(comps[k], x))
+        for (i, x) in enumerate(yi), k in 1:2]
+    @test P ≈ softmax_rows(S) rtol = 1e-10
+
+    # A weight scales the whole log density: the membership is unchanged.
+    P = memberships(quote
+        $(params.args...)
+        y .~ weighted.(MixtureModel.(vcat.(Normal.(mu[1], s), Normal.(mu[2], s)),
+            Ref([1 - w, w])), n)
+    end, (; y = yc, n = [1.0, 2, 1, 3, 1, 2, 1]))
+    @test P ≈ softmax_rows([logw[k] + logpdf(comps[k], x) for x in yc, k in 1:2]) rtol = 1e-12
+
+    # A discrete law: at or above the upper bound is P(Y >= upper), the CCDF
+    # at upper - 1.
+    yp = [0, 1, 4, 9, 12, 15, 3]
+    src = quote
+        lam1 ~ LogNormal(0.0, 1.0)
+        y .~ censored.(MixtureModel.(vcat.(Poisson.(lam1), Poisson.(9.0)),
+            Ref([0.4, 0.6])), 1, 12)
+    end
+    bound, built = bound_model(src, (; y = clamp.(yp, 1, 12)); conditioned = (:y,))
+    u = unconstrain(built.layout, (; lam1 = 2.0))
+    P = prepare_discrete_latents(built, bound)(u).y.probabilities
+    pc = [Poisson(2.0), Poisson(9.0)]
+    S = [log([0.4, 0.6][k]) + (x <= 1 ? logcdf(pc[k], 1) :
+        x >= 12 ? logccdf(pc[k], 11) : logpdf(pc[k], x))
+        for x in clamp.(yp, 1, 12), k in 1:2]
+    @test P ≈ softmax_rows(S) rtol = 1e-10
+end
+
 @testset "the latents node in a caller's vectorized cut" begin
     bound, built = bound_model(hmm_source, (; y); conditioned = (:y,))
     latents = prepare_discrete_latents(built, bound)
@@ -194,13 +277,14 @@ end
     bound, built = bound_model(plain, (; y); conditioned = (:y,))
     @test_throws ContractValidationError prepare_discrete_latents(built, bound)
 
-    # A weighted mixture has no single membership per observation yet.
-    weighted = quote
+    # A mixture with missing entries has no membership plate yet.
+    partial = quote
         mu ~ Ordered(Normal(0, 5), 2)
-        y .~ weighted.(MixtureModel.(vcat.(Normal.(mu[1], 1.0), Normal.(mu[2], 1.0)),
-            Ref([0.5, 0.5])), wt)
+        y .~ MixtureModel.(vcat.(Normal.(mu[1], 1.0), Normal.(mu[2], 1.0)),
+            Ref([0.5, 0.5]))
     end
-    bound, built = bound_model(weighted, (; y, wt = fill(2.0, length(y))); conditioned = (:y,))
+    bound, built = bound_model(partial, (; y = Union{Missing,Float64}[y[1:3]; missing]);
+        conditioned = (:y,))
     err = try
         Base.invokelatest(prepare_discrete_latents(built, bound),
             unconstrain(built.layout, (; mu = [0.0, 3.0])))

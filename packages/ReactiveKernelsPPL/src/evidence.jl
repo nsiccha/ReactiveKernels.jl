@@ -99,11 +99,9 @@ end
 
 _evidence_cell(::Val{:none}, base, y, lo, hi, cdf, ccdf, discrete) = base
 
-function _evidence_cell(::Val{:truncated}, base, y, lo, hi, cdf, ccdf, discrete;
-        logcdf=b -> _evidence_logtail(cdf(b)), logccdf=b -> _evidence_logtail(ccdf(b)))
-    below = lo === nothing ? nothing : _evidence_below(lo, discrete)
-    at = hi === nothing ? nothing : _evidence_at(hi, discrete)
-    result = :($base - $(_evidence_open_logmass(logcdf, logccdf, lo, below, hi, at)))
+# A truncation's window: the observation must lie inside it, and the window
+# must not be empty.
+function _evidence_window(result, y, lo, hi)
     hi === nothing || (result = :($y > $hi ? -Inf : $result))
     lo === nothing || (result = :($y < $lo ? -Inf : $result))
     if lo !== nothing && hi !== nothing
@@ -111,6 +109,20 @@ function _evidence_cell(::Val{:truncated}, base, y, lo, hi, cdf, ccdf, discrete;
     end
     return result
 end
+
+function _evidence_cell(::Val{:truncated}, base, y, lo, hi, cdf, ccdf, discrete;
+        logcdf=b -> _evidence_logtail(cdf(b)), logccdf=b -> _evidence_logtail(ccdf(b)))
+    below = lo === nothing ? nothing : _evidence_below(lo, discrete)
+    at = hi === nothing ? nothing : _evidence_at(hi, discrete)
+    result = :($base - $(_evidence_open_logmass(logcdf, logccdf, lo, below, hi, at)))
+    return _evidence_window(result, y, lo, hi)
+end
+
+# A truncated observation's window without the law's normalizer: the terms of
+# a mixture observation's membership, which share the mixture's normalizer
+# (`_mixture_plate_stmts`).
+_evidence_cell(::Val{:truncation_window}, base, y, lo, hi, cdf, ccdf, discrete;
+    logcdf = nothing, logccdf = nothing) = _evidence_window(base, y, lo, hi)
 
 function _evidence_cell(::Val{:censored}, base, y, lo, hi, cdf, ccdf, discrete;
         logcdf=b -> _evidence_logtail(cdf(b)), logccdf=b -> _evidence_logtail(ccdf(b)))
@@ -170,22 +182,41 @@ function _evidence_integer_observation(ex, y)
     return Expr(ex.head, (_evidence_integer_observation(a, y) for a in ex.args)...)
 end
 
+_evidence_family(r) = r.family === MixtureFam ?
+    something(r.mixture_family, GaussianFam) : r.family
+
+# The plate inputs an evidence cell reads beyond the observation: the authored
+# observation for a Bernoulli law, then each bound. Threading them once lets
+# several cells over the same plate share them (`_mixture_plate_stmts`).
+function _evidence_inputs!(r, inputs)
+    y = _is_bernoulli_family(_evidence_family(r)) ?
+        _thread_ref!(inputs, r.response) : _dovar(1)
+    bounds = map((r.evidence.lower, r.evidence.upper)) do b
+        b === nothing && return nothing
+        # Response selection gathers every row-shaped plate input, including
+        # bounds, after this shared cell has been emitted.
+        _thread_ref!(inputs, b)
+    end
+    return (; y, bounds)
+end
+
 # `levels` is a leveled family's class count: the bound `n_levels`, or an
 # expression the cell evaluates when the count is a run-time length
-# (categorical logit slices).
+# (categorical logit slices). `threaded` reuses `_evidence_inputs!` already
+# threaded for this plate; `kind` replaces the response's evidence kind.
 function _wrap_evidence!(r, plan, pre, inputs, base;
         cdf=nothing, ccdf=nothing, logcdf=nothing, logccdf=nothing,
-        levels=r.n_levels)
-    r.evidence.kind === :none && return base
+        levels=r.n_levels, threaded=nothing, kind=r.evidence.kind)
+    kind === :none && return base
     # Parameter support remains outside the evidence computation. Its inactive
     # density, normalizer, tails and derivative work must stay unevaluated.
     if _evidence_density_guard(base) &&
             !(_dovar(1) in _expr_value_symbols(base.args[1]))
-        guarded = _wrap_evidence!(r, plan, pre, inputs, base.args[2]; cdf, ccdf, logcdf, logccdf, levels)
+        guarded = _wrap_evidence!(r, plan, pre, inputs, base.args[2];
+            cdf, ccdf, logcdf, logccdf, levels, threaded, kind)
         return Expr(:if, base.args[1], guarded, base.args[3])
     end
-    family = r.family === MixtureFam ? something(r.mixture_family, GaussianFam) :
-        r.family
+    family = _evidence_family(r)
     discrete = _evidence_discrete(family)
     # An emitter that supplies both log-space endpoints needs no
     # probability-space ones; the cells read only the log endpoints.
@@ -200,11 +231,10 @@ function _wrap_evidence!(r, plan, pre, inputs, base;
     end
     logcdf === nothing && (logcdf = b -> _evidence_logtail(cdf(b)))
     logccdf === nothing && (logccdf = b -> _evidence_logtail(ccdf(b)))
-    y = _dovar(1)
+    (; y, bounds) = threaded === nothing ? _evidence_inputs!(r, inputs) : threaded
     if _is_bernoulli_family(family)
         # The logpdf's folded Bool input is independent of the real clamp
         # endpoints. Preserve the authored observation for comparisons/CDFs.
-        y = _thread_ref!(inputs, r.response)
         base = :(($y == 0 || $y == 1) ? $base : -Inf)
     elseif discrete
         # Clamp observations may be real even when the base law is discrete.
@@ -215,12 +245,6 @@ function _wrap_evidence!(r, plan, pre, inputs, base;
             base = :(1 <= $y && $y <= $levels ? $base : -Inf)
         end
     end
-    bounds = map((r.evidence.lower, r.evidence.upper)) do b
-        b === nothing && return nothing
-        # Response selection gathers every row-shaped plate input, including
-        # bounds, after this shared cell has been emitted.
-        _thread_ref!(inputs, b)
-    end
-    return _evidence_cell(Val(r.evidence.kind), base, y, bounds...,
+    return _evidence_cell(Val(kind), base, y, bounds...,
         cdf, ccdf, discrete; logcdf, logccdf)
 end
