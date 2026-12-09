@@ -11,7 +11,10 @@ module CppWarningTests
 #   a mistyped assignment;
 # - the real transforms name pocketfft's FORWARD and BACKWARD: a source that
 #   carries the header inline and reads neither draws Clang's
-#   -Wunused-const-variable, also when only `fft` is called.
+#   -Wunused-const-variable, also when only `fft` is called;
+# - a loop, generator or comprehension element that the Julia code never
+#   reads, as in `for _ in 1:n`, is [[maybe_unused]]: -Wunused-variable
+#   reports it otherwise.
 
 using ReactiveKernels, Test
 using ReactiveKernels: cpp_source
@@ -61,7 +64,30 @@ end
     y = real.(fft(x))
 end
 
+# `_`, and a named element left unread; the last generator's outer element
+# is read only by the inner sequence.
+@kernel unread_loop(n::Int64) = begin
+    y = begin
+        total = 0.0
+        for _ in 1:n
+            total += 1.0
+        end
+        for j in 1:n
+            total += 2.0
+        end
+        total
+    end
+end
+@kernel unread_generator(n::Int64) = begin
+    y = sum(1.0 for _ in 1:n) + sum(Float64(i) for i in 1:n, j in 1:2) +
+        sum(Float64(j) for i in 1:n, j in 1:i)
+end
+@kernel unread_comprehension(n::Int64) = begin
+    y = [1.0 for j in 1:n]
+end
+
 const CONDITIONED = ((equal_branch, :y), (equal_while, :steps))
+const UNREAD = ((unread_loop, :y, 2), (unread_generator, :y, 2), (unread_comprehension, :y, 1))
 const TRANSFORMS = ((real_transforms, :y), (complex_transform, :y))
 
 # Each distinct C++ compiler of the host among these names.
@@ -96,6 +122,16 @@ end
         end
     end
 
+    @testset "an element the Julia code never reads is [[maybe_unused]]" begin
+        for runtime in (:exceptions, :portable)
+            for (spec, want, unread) in UNREAD
+                @test count("[[maybe_unused]]", cpp_source(spec; want, runtime)) == unread
+            end
+            # `equal_branch` reads its loop's element.
+            @test !occursin("[[maybe_unused]]", cpp_source(equal_branch; want = :y, runtime))
+        end
+    end
+
     @testset "the real transforms read FORWARD and BACKWARD" begin
         for runtime in (:exceptions, :portable)
             source = cpp_source(real_transforms; want = :y, runtime)
@@ -115,7 +151,8 @@ end
             # A source with a transform carries pocketfft; the one with `fft`
             # alone calls neither real transform.
             units = ("conditions" => CONDITIONED, "real_transforms" => TRANSFORMS[1:1],
-                     "complex_transform" => TRANSFORMS[2:2])
+                     "complex_transform" => TRANSFORMS[2:2],
+                     "unread_elements" => [(spec, want) for (spec, want, _) in UNREAD])
             for (unit, entries) in units
                 file = joinpath(dir, "$(unit)_$runtime.cpp")
                 write(file, join((cpp_source(spec; want, name = Symbol(unit, :_, k), runtime)

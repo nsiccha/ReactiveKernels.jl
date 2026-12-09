@@ -18,14 +18,17 @@ are recorded in the git history only.
 
 ## 0.1.611
 
-Emitted C++ no longer draws two Clang warnings under `-Wall -pedantic`, the
-flags CRAN checks an R package's `src/` with; GCC reported neither. An `if`
-or `while` statement on a parenthesized condition, such as an `==`
-comparison, is written `if (a == b)` rather than `if ((a == b))`, which
-Clang's `-Wparentheses-equality` reads as a mistyped assignment. A source with
-a Fourier transform reads the inline pocketfft header's `FORWARD` and
-`BACKWARD` constants, which Clang's `-Wunused-const-variable` reported as
-unused. The emitted code computes what it did before.
+Emitted C++ no longer draws three warnings under `-Wall -pedantic`, the
+flags CRAN checks an R package's `src/` with. An `if` or `while` statement on
+a parenthesized condition, such as an `==` comparison, is written
+`if (a == b)` rather than `if ((a == b))`, which Clang's
+`-Wparentheses-equality` reads as a mistyped assignment. A source with a
+Fourier transform reads the inline pocketfft header's `FORWARD` and `BACKWARD`
+constants, which Clang's `-Wunused-const-variable` reported as unused. The
+element of a `for` loop, generator or comprehension that the Julia code never
+reads, as in `for _ in 1:n`, is declared `[[maybe_unused]]`; GCC and Clang
+both reported it under `-Wunused-variable`. The emitted code computes what it
+did before.
 
 ## 0.1.610
 

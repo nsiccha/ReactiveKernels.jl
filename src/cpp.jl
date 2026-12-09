@@ -1295,7 +1295,8 @@ function _cpp_statement!(ctx, ex)
             head = length(ctx.lines)
             element = eltype(iterable.T)
             iterator_type = element <: Union{AbstractFloat,Integer,Bool} ? _cpp_type(element) : "auto&"
-            _cpp_line!(ctx, "for (const " * iterator_type * " " * name * " : " * sequence * ") {")
+            _cpp_line!(ctx, "for (" * _cpp_range_element(iterator_type, name, iterator.args[1], ex.args[2]) *
+                       " : " * sequence * ") {")
             child = _cpp_loop!(ctx, ex) do
                 local child = _cpp_subcontext(ctx)
                 _cpp_shadow_locals!(child, ex.args[2]; keep = Set([iterator.args[1]]))
@@ -1722,6 +1723,16 @@ function _cpp_enclosed(code::AbstractString)
         previous = c
     end
     false
+end
+
+# The declaration `const <type> <name>` of a range-`for` element that Julia
+# binds to `symbol`, marked [[maybe_unused]] when none of `reads`, the Julia
+# code that can read it, names `symbol`. -Wall's -Wunused-variable reports an
+# element that is never read, and Julia's own spelling of such a loop,
+# `for _ in 1:n`, still binds one.
+function _cpp_range_element(type, name, symbol::Symbol, reads...)
+    read = any(ex -> _kernel_mentions_any(ex, Set([symbol])), reads)
+    "const " * type * " " * name * (read ? "" : " [[maybe_unused]]")
 end
 
 function _cpp_index(ctx, value)
