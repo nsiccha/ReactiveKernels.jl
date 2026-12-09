@@ -41,6 +41,19 @@ An `input_check!` callback runs in C++ when its package translates it
 point returns status 2 on a wrong length. Any other callback raises
 `CppEmissionError` naming it, so no plan is emitted without its check.
 
+## Generated methods
+
+A method that a package generates, such as one its macro writes into the
+caller's module, cannot carry `@traceable`. The package hands its source over
+as a `TraceableSource` through a provider it registers with
+`register_source_provider!` ([JAX helpers](jax-helpers.md) shows one), and
+`cpp_source` translates that source as it translates an `@traceable` body. It
+asks the providers for a call that has no C++ translation of its own and no
+`@traceable` source, as `jax_source` does, so a recorded `@traceable` source
+comes first. A package whose core does not load ReactiveKernels can supply
+its helpers' sources this way from its ReactiveKernels extension. Native
+execution still runs the original method.
+
 ## Integers and conversions
 
 `UInt64` and `UInt32` are scalar types of both runtimes and both ABIs

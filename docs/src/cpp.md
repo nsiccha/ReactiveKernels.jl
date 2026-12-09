@@ -131,7 +131,7 @@ own lazy choice between `log1p(-exp(x))` below `x = log(1/2)` and
 `x = 0` and far below it. Differentiating the emitted code differentiates only
 the selected form.
 
-[C++ translations](cpp-translations.md) covers `logaddexp`, `dot`, integer calls and locals.
+[C++ translations](cpp-translations.md) covers `logaddexp`, `dot`, integer calls, locals and generated methods.
 
 Scalar `ifelse` evaluates its condition and both value operands in source order
 before selecting a result. Its value operands must have the same supported

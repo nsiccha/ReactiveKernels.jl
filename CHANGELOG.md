@@ -16,6 +16,20 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.601
+
+`cpp_source` asks the source providers registered with
+`register_source_provider!` for a call that has no C++ translation of its own
+and no `@traceable` source, as `jax_source` does, and translates the
+`TraceableSource` a provider returns as it translates an `@traceable` body. A
+package that generates a method, or whose core does not load
+ReactiveKernels, can so have its helpers emitted to C++ as it already could
+to JAX. Before, such a call raised `CppEmissionError` ("has no C++
+translation or captured source yet"). A recorded `@traceable` source still
+comes first, and a provider's error, or an answer that is neither `nothing`
+nor a `TraceableSource`, propagates out of `cpp_source` as it does out of
+`jax_source`.
+
 ## 0.1.600
 
 A gradient entry's workspace can hold Enzyme's pool for the derivative's own
