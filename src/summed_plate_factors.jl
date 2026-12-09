@@ -29,6 +29,13 @@
 # value that selects its shared operand; the cell still computes the operand
 # it does not use, because `ifelse` evaluates both.
 #
+# A cell's own condition can select a shared value in place of one the cell
+# has computed: a law that is `-Inf` off its support computes its density at
+# a placeholder there and selects (`x <= 0 ? -Inf : density`). The factored
+# cell reads the value it selects otherwise, each cell evaluates the
+# condition, and the plate's own loop runs whenever one cell selects the
+# shared value (`_spf_cell_selection`).
+#
 # A shared condition is assumed only where every cell evaluates it: not in
 # the arm of a branch, nor behind the first operand of another `&&` or `||`.
 #
@@ -143,6 +150,7 @@ mutable struct _SPFCtx
     guarded::Int                   # depth inside conditionally evaluated code
     parts::Vector{Pair{Any,Symbol}}  # a shared part's call => its local
     factors::Vector{Pair{Any,Symbol}}  # a factor an addition folds into the cell => its local
+    held::Vector{Any}              # a cell's own condition under which it selects a shared value
 end
 
 _spf_ref(name::Symbol) = GlobalRef(Base, name)
@@ -263,6 +271,8 @@ function _spf_term(e, env::Dict{Symbol,_SPFTerm}, ctx::_SPFCtx)
         yes = _spf_guarded(e.args[2], env, ctx)
         no = _spf_guarded(e.args[3], env, ctx)
         orig = Expr(:if, condition.orig, yes.orig, no.orig)
+        selected = _spf_cell_selection(e, condition, yes, no, env, ctx)
+        selected === nothing || return _SPFTerm(selected.a, selected.c, selected.t, orig)
         return _spf_isshared(condition) && _spf_isshared(yes) && _spf_isshared(no) ?
             _spf_shared(orig) : _spf_cell(orig)
     elseif head === :call
@@ -273,6 +283,30 @@ function _spf_term(e, env::Dict{Symbol,_SPFTerm}, ctx::_SPFCtx)
         return all(_spf_isshared, terms) ? _spf_shared(orig) : _spf_cell(orig)
     end
     throw(_SPFAbort())
+end
+
+# A cell's own condition that selects a shared value or a value the cell has
+# already computed (`x <= 0 ? -Inf : density`, a law's value off its
+# support): the term of that value. The factored cell assumes the condition
+# under which the cell selects it (`ctx.held` keeps the other one), each cell
+# evaluates the condition as it does where written, and the plate's own loop
+# runs whenever one cell selects the shared value. The selected value is a name
+# the cell binds before the condition, so every cell computes it whichever
+# value it selects: the factored loop evaluates nothing that a cell evaluates
+# only under its condition. `nothing` for a statement a cell evaluates only
+# under another condition, and for any other selection.
+function _spf_cell_selection(e::Expr, condition::_SPFTerm, yes::_SPFTerm, no::_SPFTerm, env, ctx::_SPFCtx)
+    ctx.guarded == 0 && !_spf_isshared(condition) || return nothing
+    for (arm, term, other, held) in ((e.args[3], no, yes, condition.orig),
+                                     (e.args[2], yes, no, _spf_call(:!, condition.orig)))
+        # A name for a name: a binding of the branch's source stands for the
+        # value its argument names, never for a computation of its own.
+        arm isa Symbol && haskey(env, arm) && term.orig isa Symbol && !_spf_isshared(term) &&
+            _spf_isshared(other) || continue
+        push!(ctx.held, held)
+        return term
+    end
+    nothing
 end
 
 # The term of code that a cell evaluates only under a condition (a branch
@@ -337,13 +371,14 @@ Base.@nospecializeinfer function _spf_branch_args!(
                 return false
             continue
         end
-        # An arm the lane lowering spliced into the cell as a block of its
-        # statements (`_native_plate_inline_arm`) names no arguments here. The
-        # condition identifies the statement and the factored loop reads the
-        # recipe's source, so the arguments come from the other parts; one read
-        # only inside such an arm leaves its position unassigned, and the
-        # statement is then read as written.
-        field !== :condition && Meta.isexpr(x, :block) && continue
+        # An arm the lane lowering spliced into the cell names no arguments
+        # here: a block of its statements (`_native_plate_inline_arm`), or an
+        # expression written in place of the arm's call (a literal `-Inf`, a
+        # bare call such as `log(x)`). The condition identifies the statement
+        # and the factored loop reads the recipe's source, so the arguments
+        # come from the other parts; one read only inside such an arm leaves
+        # its position unassigned, and the statement is then read as written.
+        field !== :condition && !(Meta.isexpr(x, :call) && x.args[1] == callee) && continue
         Meta.isexpr(x, :call) && length(x.args) == length(indices) + 1 &&
             x.args[1] == callee || return false
         for (i, a) in zip(indices, @view x.args[2:end])
@@ -360,20 +395,22 @@ end
 
 # The term of a cell's lazy-branch statement read through its source, or
 # `nothing` to read the statement as written. The source is taken only when
-# it decides a shared condition: otherwise the cell keeps the branch's call,
-# and so does the plate's own loop either way.
+# it decides a shared condition, or selects by a cell's own condition what the
+# cell has already computed (`_spf_cell_selection`): otherwise the cell keeps
+# the branch's call, and so does the plate's own loop either way.
 function _spf_branch_term(e::Expr, env, ctx::_SPFCtx)
     form = _spf_branch_form(e, ctx)
     form === nothing && return nothing
-    atoms, reads, effects, guarded, parts, factors = length(ctx.atoms), length(ctx.reads),
-        length(ctx.effects), ctx.guarded, length(ctx.parts), length(ctx.factors)
+    atoms, reads, effects, guarded, parts, factors, held = length(ctx.atoms), length(ctx.reads),
+        length(ctx.effects), ctx.guarded, length(ctx.parts), length(ctx.factors), length(ctx.held)
     term = try
         _spf_term(form, env, ctx)
     catch err
         err isa _SPFAbort || rethrow()
         nothing
     end
-    term !== nothing && length(ctx.atoms) > atoms && return term
+    term !== nothing && (length(ctx.atoms) > atoms || length(ctx.held) > held) && return term
+    resize!(ctx.held, held)
     resize!(ctx.atoms, atoms)
     resize!(ctx.reads, reads)
     resize!(ctx.effects, effects)
@@ -553,7 +590,7 @@ function _spf_factor(cellbody::Expr, index::Symbol, ops, recipes = nothing)
     push!(percell, index)
     ctx = _SPFCtx(index, percell, Pair{Any,Bool}[], Pair{Any,Symbol}[],
                   Symbol(accumulator, _spf_mark()), ops, recipes, Any[], 0, Pair{Any,Symbol}[],
-                  Pair{Any,Symbol}[])
+                  Pair{Any,Symbol}[], Any[])
     env = Dict{Symbol,_SPFTerm}()
     kept = Pair{Symbol,Any}[]
     # Operands a decided `ifelse` does not use: every cell still computes them.
@@ -589,8 +626,11 @@ function _spf_factor(cellbody::Expr, index::Symbol, ops, recipes = nothing)
     _spf_isshared(result) && return nothing
     a, c, t = result.a, result.c, result.t
     isempty(ctx.atoms) && !_spf_reads_value(a) && !_spf_reads_value(c) && return nothing
-    # The statements the per-cell part reads, in their order.
+    # The statements the per-cell part and the cells' own conditions read, in
+    # their order.
+    held = unique(ctx.held)
     needed = union!(_spf_names!(Set{Symbol}(), t), unused)
+    foreach(condition -> _spf_names!(needed, condition), held)
     keep = Pair{Symbol,Any}[]
     for (name, rhs) in reverse(kept)
         name in needed || continue
@@ -602,7 +642,7 @@ function _spf_factor(cellbody::Expr, index::Symbol, ops, recipes = nothing)
                      Expr(:local, Expr(:(=), Symbol(name, :_value), call)),
                      Expr(:inbounds, :pop), Symbol(name, :_value)))
                 for (call, name) in ctx.reads if name in needed]
-    (; accumulator, a, c, t, atoms = unique(ctx.atoms), prefix = ctx.prefix,
+    (; accumulator, a, c, t, atoms = unique(ctx.atoms), held, prefix = ctx.prefix,
        parts = Any[Expr(:(=), name, call) for (call, name) in ctx.parts],
        # The folded factors the per-cell part still reads.
        factors = Pair{Symbol,Any}[name => value for (value, name) in ctx.factors if name in needed],
@@ -661,9 +701,9 @@ function _spf_plate(ex::Expr, ops, recipes = nothing)
     axes, index, cellbody = plate
     factored = _spf_factor(cellbody, index, ops, recipes)
     factored === nothing && return nothing
-    (; accumulator, a, c, t, atoms, prefix, parts, factors) = factored
-    fast, partial, count, term, total, factor, precise = (Symbol(prefix, s) for s in
-        ("", "_partial", "_count", "_term", "_total", "_factor", "_precise"))
+    (; accumulator, a, c, t, atoms, held, prefix, parts, factors) = factored
+    fast, partial, count, term, total, factor, precise, selected = (Symbol(prefix, s) for s in
+        ("", "_partial", "_count", "_term", "_total", "_factor", "_precise", "_held"))
     runtime = _spf_reads_value(c)
     # A nontrivial literal coefficient can change the range of the reduction
     # when moved after it, so it stays in the sum: each cell's term keeps the
@@ -678,7 +718,11 @@ function _spf_plate(ex::Expr, ops, recipes = nothing)
     square = Meta.isexpr(t, :call, 3) &&
         _rw_resolve(t.args[1], @__MODULE__) === Base.:^ && t.args[3] === 2
     checks = runtime && !square ? unique(_spf_power_checks!(Any[], t, factor)) : Any[]
+    # Whether a cell selected a shared value by its own condition
+    # (`_spf_cell_selection`): each cell evaluates the condition, and the
+    # factored total is kept only when none did.
     loop = _spf_with_cell(ex, index, Any[factored.statements;
+        Any[:($selected = $(_spf_ref(:|))($selected, $h)) for h in held];
         Expr(:(=), term, t);
         Any[:($precise = $(_spf_ref(:min))($precise, $check)) for check in checks];
         Expr(:(=), partial, Expr(:call, GlobalRef(@__MODULE__, :_plate_total_add), partial, term))])
@@ -726,9 +770,18 @@ function _spf_plate(ex::Expr, ops, recipes = nothing)
         $total = $combined
         $add
     end
+    # Checked first: a total discarded for a cell that selected a shared
+    # value is then never formed.
+    isempty(held) || (keep = quote
+        $fast = !$selected
+        if $fast
+            $keep
+        end
+    end)
     factored_loop = quote
         if $fast
             $partial = $(GlobalRef(@__MODULE__, :_plate_run_seed))($accumulator)
+            $((isempty(held) ? () : (:($selected = false),))...)
             $loop
             $keep
         end

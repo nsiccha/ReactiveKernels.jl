@@ -54,6 +54,22 @@ comes first. A package whose core does not load ReactiveKernels can supply
 its helpers' sources this way from its ReactiveKernels extension. Native
 execution still runs the original method.
 
+## Keyword arguments
+
+A call with keyword arguments, such as `basis(x; k = M, domain = (-L, L))`,
+binds the keyword formals of the method its positional argument types select,
+as Julia's keyword sorter does. Those formals come from an `@traceable`
+method's signature, or from the `keywords` of a provider's `TraceableSource`,
+for example `TraceableSource((:x,), body, mod; keywords = (:(k::Int),
+:(domain = (-1.0, 1.0))))`. A passed keyword is an argument of the translated
+body. An omitted one runs its default in the method's scope, left to right, so
+a default may read the arguments and earlier keywords. A call that omits an
+optional positional argument of an `@traceable` keyword method fills it in and
+translates the call it forwards to. A missing required keyword, an unknown
+keyword, a value of another declared type, or keywords passed to a source
+that declares none raise `CppEmissionError`, as Julia refuses those calls.
+Splatted keyword arguments (`f(x; kw...)`) are not translated.
+
 ## Integers and conversions
 
 `UInt64` and `UInt32` are scalar types of both runtimes and both ABIs
