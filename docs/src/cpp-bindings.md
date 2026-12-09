@@ -180,9 +180,9 @@ export manifest, the third-party notices kept in `kernel.c`, the licence
 texts and `provenance.json` to `inst/rk/`. The provenance records the
 ReactiveKernels version and commit, the export's input, plugin and tool
 digests, and the digest of every vendored file. With `--verify-against
-inst/rk/provenance.json` it compares a regeneration with that recorded
-provenance and writes nothing. Tool paths may move; the payload and tool
-digests must match.
+inst/rk/provenance.json` it compares a regeneration with that provenance
+and writes nothing. The payload and tool digests must match; tool, input,
+export and `--isystem` directories may move (0.1.611).
 
 Neither file ships a host path (0.1.594). A path below the export
 directory, or the directory of the export's input, plugin, a tool or a

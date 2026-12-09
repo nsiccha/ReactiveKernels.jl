@@ -38,7 +38,9 @@ digest of the export's own manifest.
 `--verify-against` compares a regeneration with an installed provenance and
 writes nothing: payload digests, the export's input, plugin, tool and artifact
 digests, tool versions and ReactiveKernels' identity must match. The vendored
-manifest is compared by those fields, so relocated tools are allowed.
+manifest is compared by those fields, so relocated tools are allowed. The
+artifacts name no directory `export.py` is given, so the regeneration may also
+put the input, the export and an `--isystem` directory elsewhere.
 """
 import argparse
 import hashlib

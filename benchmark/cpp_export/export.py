@@ -4,10 +4,22 @@
 The input translation unit contains its __enzyme_autodiff entry point:
 cpp_source(...; gradient=...) emits one, or the unit supplies its own.
 No derivative, model, or runtime-error policy is added by this driver.
+
+The artifacts name no directory this driver is given, so an export of the
+same input with the same tools has the same digests wherever the input, the
+output, an --isystem directory or the --sysroot is. Preprocessing runs in the
+input's directory and names the input by its file name; every later command
+runs in the output directory and names its files there. The include
+directories are reached through a clang overlay (include-overlay.json) as
+rk-isystem-1, rk-isystem-2, ... and rk-sysroot. The manifest records each
+command's working directory and each directory's own path. The toolchain's
+own headers (the C and C++ libraries', clang's resource directory) are part
+of its installation, and translation-unit.ii names their paths.
 """
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -101,6 +113,17 @@ def _describe_size_mismatches(mismatches):
                      for name, kinds in mismatches.items() for kind, owners in kinds.items())
 
 
+OVERLAY = "include-overlay.json"
+
+
+def program(tool):
+    """A tool as given, absolute when it names a path, so that it runs from any directory.
+
+    A link keeps its own name: `tool_binaries` records it as `program`."""
+    separators = {os.sep, os.altsep} - {None}
+    return os.path.abspath(tool) if any(s in tool for s in separators) else tool
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("input", type=Path)
@@ -146,7 +169,7 @@ def main():
             parser.error("--link-input, --export and --link-flag need --link")
         if args.link is not None and (Path(args.link).name != args.link or args.link in (
                 "translation-unit.ii", "primal.ll", "enzyme.ll", "optimized.ll", "kernel.o",
-                "kernel.h", "commands.json", "manifest.json") or args.link.endswith(".log")):
+                "kernel.h", "commands.json", "manifest.json", OVERLAY) or args.link.endswith(".log")):
             parser.error(f"--link names a new file in the output directory, not {args.link!r}")
     else:
         if args.cbe is None:
@@ -154,8 +177,14 @@ def main():
         if (args.sysroot or args.no_simd or args.link or args.link_input or args.export
                 or args.link_flag or args.wasm_ld != "wasm-ld"):
             parser.error("--sysroot, --no-simd and the link options need --target")
+    # The commands run in other directories than this one.
+    args.clang, args.opt, args.wasm_ld = map(program, (args.clang, args.opt, args.wasm_ld))
+    if args.cbe is not None:
+        args.cbe = program(args.cbe)
     source = args.input.resolve(strict=True)
     enzyme = args.enzyme.resolve(strict=True)
+    # Each include directory by its name in the overlay, in the order given.
+    overlay = {}
     # The target's C++ library: wasi-sdk 34 keeps one libc++ per exception
     # model below include/<triple>, where clang 21 does not find either.
     # Kernels throw nothing, so they take the build without exceptions.
@@ -171,19 +200,23 @@ def main():
         if not libcxx.is_dir():
             raise SystemExit(f"--sysroot {sysroot} has no {libcxx.relative_to(sysroot)}: "
                              "expected a wasi-sdk 34 sysroot for " + args.target)
-        target_flags = ["--target=" + args.target, "--sysroot=" + str(sysroot),
+        overlay["rk-sysroot"] = sysroot
+        target_flags = ["--target=" + args.target, "--sysroot=rk-sysroot",
                         "-mno-simd128" if args.no_simd else "-msimd128"]
-        cxx_target_flags = [*target_flags, "-nostdinc++", "-isystem", str(libcxx), "-fno-exceptions"]
+        cxx_target_flags = [*target_flags, "-nostdinc++", "-isystem",
+                            str(Path("rk-sysroot", libcxx.relative_to(sysroot))), "-fno-exceptions"]
     link_inputs = [path.resolve(strict=True) for path in args.link_input]
     output = args.output.resolve()
     output.mkdir(parents=True, exist_ok=False)
-    commands = []
+    commands, directories = [], []
 
-    def run(command, log):
+    def run(command, log, directory=output):
         commands.append(command)
+        directories.append(str(directory))
         (output / "commands.json").write_text(json.dumps(commands, indent=2) + "\n")
         with (output / log).open("w") as stream:
-            subprocess.run(command, stdout=stream, stderr=subprocess.STDOUT, check=True)
+            subprocess.run(command, stdout=stream, stderr=subprocess.STDOUT, check=True,
+                           cwd=directory)
 
     def digest(path):
         state = hashlib.sha256()
@@ -202,18 +235,31 @@ def main():
              "-fno-unroll-loops", "-fno-builtin-fmax", "-fno-builtin-fmin"]
     # Retain the actual translation unit, including generated-source includes.
     # Compile that snapshot so later edits cannot change this run's input.
-    includes = [flag for directory in args.isystem
-                for flag in ("-isystem", str(directory.resolve(strict=True)))]
+    isystem = [directory.resolve(strict=True) for directory in args.isystem]
+    includes = []
+    for index, directory in enumerate(isystem, 1):
+        overlay[f"rk-isystem-{index}"] = directory
+        includes += ["-isystem", f"rk-isystem-{index}"]
+    # Clang names a header by the path it was found at: in line markers, in
+    # __FILE__ and, for the input, in the IR's module name. A relative name in
+    # the overlay is one below the working directory, and with
+    # use-external-names off, clang names the header by it.
+    overlay_flags = []
+    if overlay:
+        (output / OVERLAY).write_text(json.dumps({
+            "version": 0, "case-sensitive": True, "use-external-names": False,
+            "roots": [{"name": name, "type": "directory-remap", "external-contents": str(path)}
+                      for name, path in overlay.items()]}, indent=2) + "\n")
+        overlay_flags = ["-ivfsoverlay", str(output / OVERLAY)]
     run([args.clang, *cxx_target_flags, *flags, *["-D" + define for define in defines],
-         *includes, "-E", "-C", str(source), "-o", str(output / "translation-unit.ii")],
-        "preprocess.log")
+         *overlay_flags, *includes, "-E", "-C", source.name,
+         "-o", str(output / "translation-unit.ii")], "preprocess.log", source.parent)
     if digest(source) != input_digest:
         raise RuntimeError("input source changed during preprocessing; retained translation-unit.ii records the actual compiler input")
     # Current llvm-cbe cannot lower llvm.{min,max}num. The flags above preserve
     # standard library calls with their NaN/signed-zero semantics.
     run([args.clang, *cxx_target_flags, *flags, "-S", "-emit-llvm",
-         str(output / "translation-unit.ii"), "-o", str(output / "primal.ll")],
-        "clang.log")
+         "translation-unit.ii", "-o", "primal.ll"], "clang.log")
     # `preserve-nvvm` makes the functions an Enzyme registration names
     # external while Enzyme reads them; `preserve-nvvm-end` gives them back
     # their own linkage. Without it, every exported file defines the runtime's
@@ -221,7 +267,7 @@ def main():
     # symbols, and two such files do not link together.
     run([args.opt, "-load-pass-plugin=" + str(enzyme), *args.enzyme_option,
          "-passes=preserve-nvvm,enzyme,preserve-nvvm-end", "-S",
-         str(output / "primal.ll"), "-o", str(output / "enzyme.ll")], "enzyme.log")
+         "primal.ll", "-o", "enzyme.ll"], "enzyme.log")
     if args.target:
         # A call through a declaration whose size_t is wider than the target's
         # passes a value the library function does not take; wasm-ld turns
@@ -235,12 +281,12 @@ def main():
                     f"i{pointer_bits(ir)}, but {culprit} uses C allocation functions with "
                     "another size type, and a link turns those calls into traps:\n" +
                     _describe_size_mismatches(mismatches))
-    run([args.opt, "-passes=default<O2>", "-S", str(output / "enzyme.ll"),
-         "-o", str(output / "optimized.ll")], "optimize.log")
+    run([args.opt, "-passes=default<O2>", "-S", "enzyme.ll", "-o", "optimized.ll"],
+        "optimize.log")
     if args.target:
         # The target's own code generator, in place of the C backend.
-        run([args.clang, *target_flags, "-O2", "-c", str(output / "optimized.ll"),
-             "-o", str(output / "kernel.o")], "codegen.log")
+        run([args.clang, *target_flags, "-O2", "-c", "optimized.ll", "-o", "kernel.o"],
+            "codegen.log")
         product = "kernel.o"
     else:
         uses = long_double_uses((output / "optimized.ll").read_text())
@@ -249,8 +295,7 @@ def main():
                 "refusing to export optimized.ll: it uses long double types, whose C "
                 "representation differs between platforms (compute in double or float):\n" +
                 "\n".join(f"  {kind}: {', '.join(owners)}" for kind, owners in uses.items()))
-        run([args.cbe, str(output / "optimized.ll"), "-o", str(output / "kernel.c")],
-            "cbe.log")
+        run([args.cbe, "optimized.ll", "-o", "kernel.c"], "cbe.log")
         # LLVM IR does not carry source comments. Preserve the emitter's complete
         # third-party notices in the C source too, once per distinct notice even
         # when the translation unit includes several emitted kernels.
@@ -279,8 +324,7 @@ def main():
                 "inputs": [{"path": str(path), "sha256": digest(path)} for path in link_inputs],
                 "exports": args.export, "flags": args.link_flag}
         run([args.wasm_ld, "--no-entry", *["--export=" + name for name in args.export],
-             *args.link_flag, "-o", str(output / args.link), str(output / "kernel.o"),
-             *map(str, link_inputs)], "link.log")
+             *args.link_flag, "-o", args.link, "kernel.o", *map(str, link_inputs)], "link.log")
         if [{"path": str(path), "sha256": digest(path)} for path in link_inputs] != link["inputs"]:
             raise RuntimeError("a --link-input file changed during the link")
         # wasm-ld prints nothing on a clean link; show what it warned about.
@@ -304,6 +348,7 @@ def main():
         "input": str(source), "input_sha256": input_digest,
         "enzyme_plugin": str(enzyme), "enzyme_plugin_sha256": digest(enzyme),
         "enzyme_options": args.enzyme_option,
+        "isystem": [str(directory) for directory in isystem],
     }
     if args.target:
         manifest |= {"target": args.target, "sysroot": str(sysroot),
@@ -312,6 +357,7 @@ def main():
             manifest["link"] = link
     manifest |= {
         "versions": versions, "tool_binaries": tool_binaries, "commands": commands,
+        "working_directories": directories,
         "artifacts": {name: digest(output / name)
                       for name in artifacts},
         "acceptance": ("Object and module export only; numerical, error and ABI checks are "
