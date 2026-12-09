@@ -445,15 +445,13 @@ end
         end
         # The record-matrix sub-kernel, called twice from one entry (snag
         # `ad-vg-record-mat-eb39ffd0`). Its entry passes the record as one
-        # `enzyme_const` pointer. libEnzyme holds clang's copy of the record's
-        # matrix view active and fills the copy's shadow from the record itself,
-        # so the reverse pass adds the derivative with respect to the matrix
-        # into the caller's matrix, and the second call reads the changed one.
-        # Measured with libEnzyme dogfood 71aa0424 and with ee46b407; the dogfood
-        # commits since, through 3935fd78, leave activity analysis unchanged
-        # (Enzyme snag `static-reverse-s-ca12c41c`; backend-only reproducer
-        # benchmark/repro_enzyme_const_record_matrix_view.md). Turn the
-        # `@test_broken`s into `@test`s with the libEnzyme build that repairs it.
+        # `enzyme_const` pointer. libEnzyme before 8a4cb8fc holds clang's copy
+        # of the record's matrix view active and fills the copy's shadow from
+        # the record itself, so the reverse pass adds the derivative with
+        # respect to the matrix into the caller's matrix, and the second call
+        # reads the changed one (Enzyme snag `static-reverse-s-ca12c41c`;
+        # backend-only reproducer
+        # benchmark/repro_enzyme_const_record_matrix_view.md).
         mktempdir() do dir
             file = joinpath(dir, "vgm.cpp")
             write(file, record_matrix_source * RECORD_MATRIX_DRIVER)
@@ -469,8 +467,8 @@ end
                 M, vals = copy(RECORD_MATRIX), fill(NaN, 2)
                 @test ccall(Libdl.dlsym(handle, :vgm_check), Cint, (Ptr{Float64}, Ptr{Float64}), M, vals) == 0
                 @test vals[1] ≈ record_value rtol = 1e-14
-                @test_broken M == RECORD_MATRIX
-                @test_broken vals[2] == vals[1]
+                @test M == RECORD_MATRIX
+                @test vals[2] == vals[1]
             finally
                 Libdl.dlclose(handle)
             end

@@ -1,4 +1,4 @@
-# Enzyme reverse writes into a constant matrix of a sub-kernel's record
+# Enzyme reverse wrote into a constant matrix of a sub-kernel's record (before libEnzyme 8a4cb8fc)
 
 `repro_enzyme_const_record_matrix_view.cpp` is a backend-only reproduction:
 it needs neither Julia nor ReactiveKernels. It is the portable C++ that
@@ -16,13 +16,14 @@ pointer, `const std::tuple<…, rk_cpp::matrix_view<double>>*`, beside the
 activity and no derivative written by RK. At `-O1` or `-O2`, clang copies the
 matrix view out of the record with `llvm.memcpy` into a stack slot and passes
 the slot as `const matrix_view&` to the out-of-line
-`rk_cpp::matrix_vector(context&, const M&, const V&)`. Enzyme's activity
-analysis cannot separate that slot from the context's list of blocks that
-`release` returns to the active workspace, so it holds the slot active. The
-reverse pass then gives the slot a shadow and fills it with
-`memcpy(shadow, <the enzyme_const record pointer>, 24)`: the shadow view's
-data pointer is the caller's matrix, and the product's reverse adds
-`∂L/∂M` into it. `opt` prints no `Mismatched activity` diagnostic.
+`rk_cpp::matrix_vector(context&, const M&, const V&)`. Before libEnzyme
+`8a4cb8fc`, Enzyme's activity analysis could not separate that slot from the
+context's list of blocks that `release` returns to the active workspace, so
+it held the slot active. The reverse pass then gave the slot a shadow and
+filled it with `memcpy(shadow, <the enzyme_const record pointer>, 24)`: the
+shadow view's data pointer was the caller's matrix, and the product's
+reverse added `∂L/∂M` into it. `opt` printed no `Mismatched activity`
+diagnostic.
 
 On 2026-12-08, clang/opt 21.1.8 (Ubuntu) with LLVM 21 plugins built from
 native Enzyme dogfood `71aa0424a5d613ca6910ad115e634f34b69de673` (SHA256
@@ -36,12 +37,26 @@ WRONG
 ```
 
 The dogfood commits after `8d0630fb` (`71aa0424`, `04014321`, `3935fd78`)
-do not change activity analysis of constant data. The same happens in
-EpiNow2's `@rkppl` model called through PreWarmupHMC's four-chain start: the
-first chain's gradient is right and changes the model's basis matrix, and
-the next chains return `-Inf` and `NaN`. In that larger program the corrupting
-copy sits inside a `.constplaces` retry, so libEnzyme's constant-places proof
-ran and still did not cover the copied slot.
+do not change activity analysis of constant data. libEnzyme `8a4cb8fc`
+(`2433105d` plus the repair) proves the copied slot constant and gives its
+shadow a null pointer; where that proof does not reach, `opt` stops with
+`Mismatched activity … This pointer leads to data of an enzyme_const
+argument`. On 2026-12-09 a plugin built from it (SHA256
+`567891552f0a2e2f255f5952eb04a8b4ad3ee540ec7bb239bd06259eec75cd12`) printed,
+at `-O2` and at `-O1`,
+
+```
+rc=0 v1=1.7922079491738281 v2=1.7922079491738281 (native value 1.792207949173828) max|M_after-M_orig|=0
+ok
+```
+
+and the `ee46b407` plugin still printed `WRONG` as above. Before the repair,
+the same happened in EpiNow2's `@rkppl` model called through PreWarmupHMC's
+four-chain start: the first chain's gradient was right and changed the
+model's basis matrix, and the next chains returned `-Inf` and `NaN`. In that
+larger program the corrupting copy sat inside a `.constplaces` retry, so
+libEnzyme's constant-places proof ran and still did not cover the copied
+slot.
 Tracking: Enzyme snag `static-reverse-s-ca12c41c`; RK snag
 `ad-vg-record-mat-eb39ffd0`.
 
