@@ -52,6 +52,9 @@ struct LogDensity{F,A,K}
 end
 LogDensity(f, args...; kwargs...) = LogDensity(f, args, (;kwargs...), Val(:packed))
 sampling_logdensity(d::LogDensity, value) = d.f(value, d.args...; d.kwargs...)
+# RK's own law as a value (`d = Normal(mu, s); y ~ d`, `_law_value_definitions`):
+# the density of its `logpdf` endpoint.
+sampling_logdensity(d::KernelObjectValue, value) = d.logpdf(value)
 
 # A reference-coded categorical over one observation's K−1 non-reference
 # logits (class 1 the zero reference), observed from a plate cell:

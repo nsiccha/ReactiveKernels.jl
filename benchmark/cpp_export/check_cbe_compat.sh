@@ -548,6 +548,97 @@ for target in arm64-apple-darwin x86_64-apple-darwin x86_64-w64-windows-gnu aarc
   done
 done
 
+# Signed vector operations. sdiv, srem and ashr, the signed comparisons, and
+# sext, sitofp and fptosi between vectors must read or write their integer
+# elements as signed, as the scalar forms do, although the vector struct holds
+# the unsigned C integer of their width. The C must compile without a
+# warning and print what LLVM's own code for the module prints; the driver
+# also checks every result against the language reference. Built with an
+# undefined-behaviour sanitizer, it must print the same: upstream's fptosi
+# helper converted a negative floating-point value to an unsigned integer,
+# which C leaves undefined, and gave the right bits on x86-64 only by chance.
+"$cbe" "$source_root/cbe_signed_vectors.ll" -o "$output/signed-vectors.c"
+"$reference_clang" -O2 -c "$source_root/cbe_signed_vectors.ll" \
+  -o "$output/signed-vectors-reference.o" > "$output/signed-vectors-reference-build.log" 2>&1
+"$reference_clang" -std=c17 -O2 "$source_root/cbe_signed_vectors_driver.c" \
+  "$output/signed-vectors-reference.o" -o "$output/signed-vectors-reference" \
+  >> "$output/signed-vectors-reference-build.log" 2>&1
+"$output/signed-vectors-reference" > "$output/signed-vectors-reference.out"
+for cc in "${compilers[@]}"; do
+  for standard in c17 c23; do
+    name="$(basename -- "$cc")-$standard-signed-vectors"
+    "$cc" "-std=$standard" -O2 -Wall -pedantic -Werror -c "$output/signed-vectors.c" \
+      -o "$output/$name.o" > "$output/$name-build.log" 2>&1 || {
+      cat "$output/$name-build.log" >&2; echo "$name: the generated C warns under -Wall -pedantic" >&2; exit 1; }
+    "$cc" "-std=$standard" -O2 "$output/$name.o" "$source_root/cbe_signed_vectors_driver.c" \
+      -o "$output/$name" >> "$output/$name-build.log" 2>&1 || {
+      cat "$output/$name-build.log" >&2; echo "$name: the generated C does not link" >&2; exit 1; }
+    "$output/$name" > "$output/$name.out" 2> "$output/$name.err" || {
+      head -n 20 "$output/$name.err" >&2; echo "$name: wrong results" >&2; exit 1; }
+    cmp "$output/signed-vectors-reference.out" "$output/$name.out" || {
+      echo "$name: output differs from the LLVM reference" >&2; exit 1; }
+    printf '%s: PASS, no warning, output equals the LLVM reference\n' "$name"
+  done
+done
+sanitized=0
+for cc in "${compilers[@]}"; do
+  sanitize=(-fsanitize=undefined,float-cast-overflow -fno-sanitize-recover=all)
+  name="$(basename -- "$cc")-c17-signed-vectors-sanitized"
+  # A compiler whose installation lacks the sanitizer's runtime library is
+  # skipped; at least one must have it.
+  printf 'int main(void) { return 0; }\n' > "$output/$name-probe.c"
+  if ! "$cc" "${sanitize[@]}" "$output/$name-probe.c" -o "$output/$name-probe" \
+      > "$output/$name-probe.log" 2>&1; then
+    printf '%s: skipped, this compiler cannot link a sanitized program\n' "$name"
+    continue
+  fi
+  "$cc" -std=c17 -O1 "${sanitize[@]}" "$output/signed-vectors.c" \
+    "$source_root/cbe_signed_vectors_driver.c" -o "$output/$name" > "$output/$name-build.log" 2>&1 || {
+    cat "$output/$name-build.log" >&2; echo "$name: the generated C does not build" >&2; exit 1; }
+  "$output/$name" > "$output/$name.out" 2> "$output/$name.err" || {
+    head -n 20 "$output/$name.err" >&2; echo "$name: undefined behaviour or wrong results" >&2; exit 1; }
+  cmp "$output/signed-vectors-reference.out" "$output/$name.out" || {
+    echo "$name: output differs from the LLVM reference" >&2; exit 1; }
+  sanitized=$((sanitized + 1))
+  printf '%s: PASS, no undefined behaviour, output equals the LLVM reference\n' "$name"
+done
+(( sanitized > 0 )) || {
+  echo 'no tested compiler links a program with -fsanitize=undefined; include one that does (GCC with libubsan)' >&2
+  exit 1; }
+
+# Floating-point constants. The text of a float or double constant must be a
+# C floating constant of its type that C reads as exactly the constant: -0.0
+# must stay negative where it is returned, added, multiplied, selected,
+# stored, a global's initializer and an element of a vector constant; a
+# double passed to a variadic function must be a double, also when it has no
+# fraction; and a float compared with a float constant must be compared with
+# that float, not with the double nearest to its shortest decimal. The C must
+# compile without a warning and print what LLVM's own code for the module
+# prints, as bits.
+"$cbe" "$source_root/cbe_fp_constants.ll" -o "$output/fp-constants.c"
+"$reference_clang" -O2 -c "$source_root/cbe_fp_constants.ll" \
+  -o "$output/fp-constants-reference.o" > "$output/fp-constants-reference-build.log" 2>&1
+"$reference_clang" -std=c17 -O2 "$source_root/cbe_fp_constants_driver.c" \
+  "$output/fp-constants-reference.o" -o "$output/fp-constants-reference" \
+  >> "$output/fp-constants-reference-build.log" 2>&1
+"$output/fp-constants-reference" > "$output/fp-constants-reference.out"
+for cc in "${compilers[@]}"; do
+  for standard in c17 c23; do
+    name="$(basename -- "$cc")-$standard-fp-constants"
+    "$cc" "-std=$standard" -O2 -Wall -pedantic -Werror -c "$output/fp-constants.c" \
+      -o "$output/$name.o" > "$output/$name-build.log" 2>&1 || {
+      cat "$output/$name-build.log" >&2; echo "$name: the generated C warns under -Wall -pedantic" >&2; exit 1; }
+    "$cc" "-std=$standard" -O2 "$output/$name.o" "$source_root/cbe_fp_constants_driver.c" \
+      -o "$output/$name" >> "$output/$name-build.log" 2>&1 || {
+      cat "$output/$name-build.log" >&2; echo "$name: the generated C does not link" >&2; exit 1; }
+    "$output/$name" > "$output/$name.out" 2> "$output/$name.err" || {
+      head -n 20 "$output/$name.err" >&2; echo "$name: wrong results" >&2; exit 1; }
+    cmp "$output/fp-constants-reference.out" "$output/$name.out" || {
+      echo "$name: output differs from the LLVM reference" >&2; exit 1; }
+    printf '%s: PASS, no warning, output equals the LLVM reference\n' "$name"
+  done
+done
+
 # Phis. A phi whose defined incoming values are all one value reads it at the
 # start of its block, and a phi shares one variable with its incoming
 # instructions when none of their values is needed while another is set, so

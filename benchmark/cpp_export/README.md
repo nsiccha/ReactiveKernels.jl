@@ -220,21 +220,48 @@ The export's C then takes 30.8 MB (gzip -9 1.98 MB instead of 3.73 MB). GCC
 compiles it in the same time with 15% less memory, to the same machine code
 size, and it computes the same bits at every point checked.
 
+llvm-cbe holds a vector of integers in a struct of unsigned C integers, and
+upstream's helpers computed the signed vector operations on those: in
+`<2 x i64>`, `sdiv` of -7 by 2 gave 9223372036854775804 where LLVM gives -3,
+`srem` and `ashr` were as wrong, and so were the signed comparisons. A vector
+`sext` zero-extended its elements, `sitofp` made a negative element a large
+positive number, and `fptosi` converted a negative value to an unsigned
+integer, which C leaves undefined. `llvm-cbe-signed-vectors.patch` reads each
+element of these as the signed C integer of its width, as the scalar forms
+do, and compares a vector of pointers as integers, as the scalar comparison
+does. Vectors of `i1` are left as the scalar `i1` is: those signed operations
+are a separate defect of both.
+
+Upstream llvm-cbe printed a `double` or `float` constant without a fraction as
+an integer. `-0.0` became `-0`, which C reads as the integer zero, so a
+negative zero was returned, added, stored and selected as +0.0, and a
+`double` such as `1.0` passed to a variadic function was an `int`. It printed
+a `float` constant as the shortest decimal that reads back as that float but
+without a suffix, so C read a double, and a `float` compared with it, which
+the C compares in `double`, was compared with another value: `x == 0.1f` was
+false for the float nearest 0.1. `llvm-cbe-fp-constants.patch` writes every
+finite constant as a floating constant of its own type (`-0.0`, `1.0`,
+`0.100000001f`). In EpiNow2's export it changes nothing but this text, and
+the results are the same bits.
+
 For Clang C compilation or C23, apply the accompanying
 `llvm-cbe-compat.patch` to that CBE revision, then `llvm-cbe-freeze.patch`,
 `llvm-cbe-bit-counts.patch`, `llvm-cbe-int-widths.patch`,
 `llvm-cbe-bool-vectors.patch`, `llvm-cbe-aggregate-chains.patch`,
 `llvm-cbe-fpclass.patch`, `llvm-cbe-lowered-prototypes.patch`,
-`llvm-cbe-thread-locals.patch`, `llvm-cbe-int128.patch` and
-`llvm-cbe-warnings.patch` in any order, then `llvm-cbe-phi-coalescing.patch`,
-which needs the compat, freeze, aggregate-chain and warnings patches, and
-rebuild. The reduced
+`llvm-cbe-thread-locals.patch`, `llvm-cbe-int128.patch`,
+`llvm-cbe-warnings.patch`, `llvm-cbe-signed-vectors.patch` and
+`llvm-cbe-fp-constants.patch` in any order, then
+`llvm-cbe-phi-coalescing.patch`, which needs the compat, freeze,
+aggregate-chain and warnings patches, and rebuild. The reduced
 regression `check_cbe_compat.sh` checks allocation attributes, local inline
 linkage, integer-to-boolean truncation, `freeze`, the bit counts, vectors of
 `i1`, `insertvalue` chains, floating-point class tests, calls after lowered
 intrinsics, structs passed through pointers, whole-vector selects,
-thread-local and linkonce variables in two linked files and five threads, and
-128-bit integers, also with `__LP64__` undefined,
+thread-local and linkonce variables in two linked files and five threads,
+128-bit integers, also with `__LP64__` undefined, the signed operations on
+vectors of `i8` to `i64`, also under an undefined-behaviour sanitizer, and
+the floating-point constants, negative zero included, bit for bit,
 against LLVM's own code, and the stack frame of a chain. It compiles the
 128-bit integers for 64-bit Windows too, with MinGW's and MSVC's conventions.
 It also checks that C holding each form `llvm-cbe-warnings.patch` changes

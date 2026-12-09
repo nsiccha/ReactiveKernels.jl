@@ -16,7 +16,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.1.610
+## 0.1.611
 
 One recognizer for a row sum of gathered table rows,
 `vec(sum(A .* table[k, :]; dims=2))`, `sum(table[k, :] .* A; dims=2)` or
@@ -37,6 +37,43 @@ sum reads no longer returns them. Rows with a declared type
 (`rows::Matrix{Float64} = table[k, :]`) now keep the literal gather in JAX,
 since their conversion can change what the sum reads; before, they were read
 in blocks without it. `js_source` is unchanged.
+
+## 0.1.610
+
+A `@kernel` object, such as the distribution law `lognormal` or `normal`,
+called with values outside a kernel body is a value: `lognormal(1.0, 0.5)`, or
+`gamma(; shape = 2.5, scale = 1.5)` for a named binding, returns the object's
+`KernelObjectValue` of the parameters it was called with.
+A function takes it as any value. The value holds its parameters alone, so it
+is a plain record (`isbits` for numbers), and the object is its type:
+`d.location` reads a parameter, `d.object` is the object `@kernel` defined,
+and `KernelObjectValue{typeof(lognormal)}` selects a method. `d.cdf(x)` runs the
+endpoint at the value's parameters: the endpoint's planned recipes, compiled
+for the value's type as a `@traceable` method compiles `lognormal(a,
+b).cdf(x)`, so the call is concretely typed, looks up no kernel at run time and
+differentiates as ordinary code. Each `@kernel` object, method-bearing or a
+specialization (`@kernel normal = location_scale(standard_normal)`), defines
+that compiled call and its type's object where it is defined; a
+specialization's values bind its parameters, not its bound kernel ports. Two
+`@kernel` objects of one type that differ are refused where the second is
+defined. A value of an object bound without `@kernel` refuses a native
+endpoint call. A kernel recipe may construct a value and pass it to a
+`@traceable` method or a method whose source a provider supplies:
+`jax_source` and `cpp_source` translate the value as the
+record of its parameters, read its parameters as fields, and translate an
+endpoint call as a call of that endpoint's kernel. Before, such a call raised
+`ArgumentError: kernel object :lognormal has 0 unbound kernel port(s), but
+received 2`. Calling an object with kernels still binds its kernel-valued
+ports, and `object(; have, want)` is still its graph view; a call mixing
+kernels and values is refused. Julia compiles that call when the call is
+first made, where it forbids reading compiled code, so the kernels it prepares
+are checked at the `:values` level of `type_stability_level`; the `:rk` and
+`:all` levels cannot apply there.
+
+`cpp_source` gives a message a C++ type, so a conditional can select an
+exception's message (`throw(DomainError(x, c ? "a" : "b"))`): `rk_cpp::message`
+in the portable runtime and `std::string` with exceptions. Before, emission
+raised `CppEmissionError: no C++ representation of String yet`.
 
 ## 0.1.609
 
