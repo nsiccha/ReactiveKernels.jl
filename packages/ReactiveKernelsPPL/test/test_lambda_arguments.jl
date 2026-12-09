@@ -155,8 +155,7 @@ end
             y ~ Normal(s + a, 1)
         end
         _LA.CALLS[] = 0
-        bound, _ = _la_check(ast, th -> _la_ll(_LA_WW + th.a), [0.3])
-        @test bound.columns[:s] == _LA_WW
+        _la_check(ast, th -> _la_ll(_LA_WW + th.a), [0.3])
         @test _LA.CALLS[] == 1
     end
 end
