@@ -202,6 +202,7 @@ function _partial_constants(p::Plan, prefix_owned::Set{ValueId},
     # A check of an input the residual reads runs there (`InputCheck`): its
     # arguments cross the boundary as the residual's own reads do.
     have_ids = Set(canon_id(g, v.id) for v in p.have)
+    reads = _SelectionReads(g, residual, p.want)
     for c in p.checks
         # Explicit boundary types are checked by the prefix (or by the
         # binding API), and remaining HAVE values are checked by the residual
@@ -209,7 +210,7 @@ function _partial_constants(p::Plan, prefix_owned::Set{ValueId},
         # type, especially on a staged reverse tape. Invocation guards and
         # shape checks may still need values across this boundary.
         c.f isa _AuthoredInputCheck && continue
-        _check_reads(g, c, have_ids, residual, p.want) || continue
+        _check_reads(g, c, have_ids, reads) || continue
         for a in c.args
             a isa Value && consider(a)
         end

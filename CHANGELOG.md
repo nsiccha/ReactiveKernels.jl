@@ -16,6 +16,35 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.599
+
+Planning one want over many guarded calls takes time linear in the calls
+again. Since 0.1.586 a distribution's density takes more than one route, its
+helpers called through typed formals. Such a guarded call checks its arguments
+through a private boundary between the child's result and the caller's value.
+`cpp_entry` of a gradient kernel over nine scalar priors then spent 220 s in
+`plan`, and a kernel summing twelve `normal(...).logpdf` calls took 4 s where
+0.1.585 took 0.02 s. Three changes, each keeping every plan's cost:
+
+- The two identities around a call's boundary gain no automatic inverse edge.
+  The reverses only closed cycles of cost 0 through the boundary, which the
+  planner's greedy first selection failed on and its cost bound cannot cut. No
+  plan could use them, because the check reads the call's arguments: planning
+  a value inside a guarded call from the call's value was refused as cyclic
+  and is now refused because nothing produces it.
+- A needed value that one reachable recipe alone produces is produced by that
+  recipe in every selection. `plan` selects such recipes first and searches
+  what they need in independent parts, so one sum over many priors no longer
+  tries every combination of their routes. When a part has no selection, or
+  the parts' selections cannot run in one order, `plan` searches the whole
+  query as before. Where selections tie in cost and length, a part may pick
+  another of them than the whole search did.
+- Selecting a plan's checks indexes the selection once instead of scanning it
+  for every check, which was quadratic in the guarded calls.
+
+The reporter's gradient kernel now plans in 0.5 s and emits the same C++
+source. Tests: `test/test_inverse_edges.jl`, `test/test_planning_scaling.jl`.
+
 ## 0.1.598
 
 `cpp_r_bindings` defines only the runtime functions its bindings call, each

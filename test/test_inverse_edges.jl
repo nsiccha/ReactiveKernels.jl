@@ -101,6 +101,16 @@ build_cube_spec() = @kernel begin
     return y
 end
 
+# A guarded call: the child's formal is typed and the caller's argument is
+# computed, so the call checks its argument through a private boundary.
+@kernel guarded_exp(x::Float64) = begin
+    y = exp(x)
+end
+@kernel guarded_caller(a) = begin
+    c = a + 1.0
+    b = guarded_exp(c)
+end
+
 end # module InverseEdgesFixture
 
 using InverseFunctions
@@ -171,6 +181,26 @@ using InverseFunctions
         @test inverse(typeof(F.helper)) isa NoInverse
         @test_throws PlanningError plan(F.no_inverse; have = (:y,), want = :x)
         @test length(F.no_inverse.graph.recipes) == 1
+    end
+
+    @testset "a guarded call's boundary gains no reverse edge" begin
+        # The call's two boundary identities keep its result apart from the
+        # caller's value so that its argument check stays live. Their reverses
+        # only closed a cycle of cost 0 through the boundary, and one want over
+        # several such calls then searched exponentially many selections
+        # (snag cpp-entry-emit-t-818b3d71).
+        g = kernel_graph(F.guarded_caller)
+        boundary = only(id for (id, v) in g.values if v.name === Symbol("b.checked_call"))
+        touching = [r for r in g.recipes
+                    if any(v -> canon_id(g, v.id) == canon_id(g, boundary), (r.inputs..., r.outputs...))]
+        @test length(touching) == 2
+        @test all(ReactiveKernels._kernel_call_boundary, touching)
+        # The child's own call keeps its inverse.
+        @test count(r -> r.op === log, g.recipes) == 1
+        @test prepare(F.guarded_caller; have = (:a,), want = :b)(1.0) ≈ exp(2.0)
+        # The check reads the call's argument, so the call's result cannot
+        # produce it: with the reverse edges the plan was refused as cyclic.
+        @test_throws PlanningError plan(F.guarded_caller; have = (:b,), want = :c)
     end
 
     @testset "qualified calls use their retained inverse identity" begin

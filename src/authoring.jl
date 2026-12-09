@@ -548,6 +548,10 @@ end
 # argument check. The output type rides along as in the plain key.
 _call_boundary_key(role::Symbol, output::Value) =
     (:authored_call_boundary, role, (valtype(output),))
+# Whether `recipe` is one of those two identities, in the graph that spliced
+# the call or in any graph a later splice cloned it into (a clone keeps its key).
+_kernel_call_boundary(recipe::Recipe) = (key = recipe.cse_key;
+    key isa Tuple && !isempty(key) && first(key) === :authored_call_boundary)
 
 # Endpoint signature types are unique per generated endpoint view; these
 # checks need only the signature's kind.

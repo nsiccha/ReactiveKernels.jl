@@ -268,12 +268,13 @@ _names_both_ways(edges...) = Set(Iterators.flatten((edge, reverse(edge)) for edg
         # declared type, and the child's formals read them in place. Neither
         # is declared, so each call checks its arguments (3acce0958): its
         # boundary is the only identity, `r.names_typed_child.checked_call`
-        # between the child's `total` and the caller's value.
+        # between the child's `total` and the caller's value. A boundary's
+        # identities gain no reverse edge (`_kernel_synthesize_recipe_edges!`).
         boundary(call) = (Symbol(call, ".total") => Symbol(call, ".checked_call"),
                           Symbol(call, ".checked_call") => call)
-        @test _names_identity_edges(names_typed_parent) == _names_both_ways(
+        @test _names_identity_edges(names_typed_parent) == Set((
             boundary(Symbol("r.names_typed_child"))...,
-            boundary(Symbol("r.names_typed_child_2"))...)
+            boundary(Symbol("r.names_typed_child_2"))...))
         @test ReactiveKernels.valtype(names_typed_parent.ports[:w]) ===
               AbstractVector{Float64}
         text = _names_text(names_typed_parent)
