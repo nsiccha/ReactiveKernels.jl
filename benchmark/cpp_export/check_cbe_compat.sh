@@ -442,3 +442,30 @@ fi
 grep -q 'This C uses 128-bit integers' "$output/$name.log" || {
   cat "$output/$name.log" >&2; echo "$name: refused without the 128-bit message" >&2; exit 1; }
 printf '%s: refused with the 128-bit message\n' "$name"
+
+# Warnings. CRAN compiles a package's C with -Wall -pedantic, and R CMD check
+# reports some of the warnings as significant. The C of a module holding each
+# form upstream wrote warned-about C for must compile without a warning, and
+# print what LLVM's own code for the module prints.
+"$cbe" "$source_root/cbe_warnings.ll" -o "$output/warnings.c"
+"$reference_clang" -O2 -c "$source_root/cbe_warnings.ll" \
+  -o "$output/warnings-reference.o" > "$output/warnings-reference-build.log" 2>&1
+"$reference_clang" -std=c17 -O2 "$source_root/cbe_warnings_driver.c" \
+  "$output/warnings-reference.o" -o "$output/warnings-reference" \
+  >> "$output/warnings-reference-build.log" 2>&1
+"$output/warnings-reference" > "$output/warnings-reference.out"
+for cc in "${compilers[@]}"; do
+  for standard in c17 c23; do
+    name="$(basename -- "$cc")-$standard-warnings"
+    "$cc" "-std=$standard" -O2 -Wall -pedantic -Werror -c "$output/warnings.c" \
+      -o "$output/$name.o" > "$output/$name-build.log" 2>&1 || {
+      cat "$output/$name-build.log" >&2; echo "$name: the generated C warns under -Wall -pedantic" >&2; exit 1; }
+    "$cc" "-std=$standard" -O2 "$output/$name.o" "$source_root/cbe_warnings_driver.c" \
+      -o "$output/$name" >> "$output/$name-build.log" 2>&1 || {
+      cat "$output/$name-build.log" >&2; echo "$name: the generated C does not link" >&2; exit 1; }
+    "$output/$name" > "$output/$name.out" 2> "$output/$name.err"
+    cmp "$output/warnings-reference.out" "$output/$name.out" || {
+      echo "$name: output differs from the LLVM reference" >&2; exit 1; }
+    printf '%s: PASS, no warning, output equals the LLVM reference\n' "$name"
+  done
+done

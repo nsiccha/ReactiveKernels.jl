@@ -154,13 +154,44 @@ included). It spells them `__int128`, not `mode(TI)`, because the header
 defines `__attribute__` away under `_MSC_VER`, which Clang in MSVC mode also
 sets. Any other compiler stops at an `#error` that names the requirement.
 
+CRAN compiles a package's C with `-Wall -pedantic`, and `R CMD check` reports
+some of the warnings as significant ("set but not used", "is used
+uninitialized", "unused"). On the C of the EpiNow2 entries GCC warned 1,274
+times, 262 of them "set but not used", and Clang 418,327 times, 414,597 of
+them "is used uninitialized". `llvm-cbe-warnings.patch` writes C that GCC
+and Clang compile without a warning under those flags, which computes the
+same values in machine code within 1% of the size:
+
+- The variable of a call result that nothing reads, memset's for example, is
+  declared possibly unused. memset, memcpy and memmove come from
+  `<string.h>` instead of a declaration with LLVM's types, which Clang calls
+  an incompatible redeclaration of a library function.
+- A phi that takes `undef` or `poison` on one edge leaves its temporary unset
+  on that path. The temporary is initialized with itself, the idiom GCC and
+  Clang take for a value left indeterminate on purpose, and its address is
+  taken, so reading it is indeterminate rather than undefined in ISO C.
+  Initializing it with zero instead silenced the warnings too, but doubled
+  the machine code of the EpiNow2 gradient under both compilers: they could
+  no longer choose the undefined value.
+- A floating-point constant C cannot write as a number (an infinity, a NaN)
+  is a union of its bits and its value, instead of bits read through a
+  pointer of another type.
+- An unaligned access, and an access to a local variable through another
+  type, copies its bytes with `__builtin_memcpy`, instead of a packed struct
+  or a pointer of the other type.
+- A boolean `and` or `or` casts its operands to `int`, and a branch on a
+  comparison does not double its parentheses.
+- A function that `llvm.used` or `llvm.compiler.used` keeps, as RK keeps
+  digamma for Enzyme, is declared used, and a forced-inline helper that
+  nothing calls is declared possibly unused.
+
 For Clang C compilation or C23, apply the accompanying
 `llvm-cbe-compat.patch` to that CBE revision, then `llvm-cbe-freeze.patch`,
 `llvm-cbe-bit-counts.patch`, `llvm-cbe-int-widths.patch`,
 `llvm-cbe-bool-vectors.patch`, `llvm-cbe-aggregate-chains.patch`,
 `llvm-cbe-fpclass.patch`, `llvm-cbe-lowered-prototypes.patch`,
-`llvm-cbe-thread-locals.patch` and `llvm-cbe-int128.patch` in any order, and
-rebuild. The reduced
+`llvm-cbe-thread-locals.patch`, `llvm-cbe-int128.patch` and
+`llvm-cbe-warnings.patch` in any order, and rebuild. The reduced
 regression `check_cbe_compat.sh` checks allocation attributes, local inline
 linkage, integer-to-boolean truncation, `freeze`, the bit counts, vectors of
 `i1`, `insertvalue` chains, floating-point class tests, calls after lowered
@@ -169,6 +200,8 @@ thread-local and linkonce variables in two linked files and five threads, and
 128-bit integers, also with `__LP64__` undefined,
 against LLVM's own code, and the stack frame of a chain. It compiles the
 128-bit integers for 64-bit Windows too, with MinGW's and MSVC's conventions.
+It also checks that C holding each form `llvm-cbe-warnings.patch` changes
+compiles without a warning under `-Wall -pedantic`.
 Details, limits and
 tested compilers are recorded in `llvm-cbe-compat.txt`.
 
