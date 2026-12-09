@@ -1987,8 +1987,9 @@ function _nonalloc_lanes(p::Plan, types::AbstractDict)
         get(p.producer, cid, nothing) === r || continue
         any(pair -> first(pair) == cid, recycle) && continue
         # Fused sources take the step rule instead: their decomposition also
-        # reuses the buffers of the calls inside a dotted expression.
-        r.op isa Union{_AuthoredPlateOp,_AuthoredScanOp} || continue
+        # reuses the buffers of the calls inside a dotted expression. A
+        # gathered row sum (`_GatheredRowSum`) fills its lane's buffer.
+        r.op isa Union{_AuthoredPlateOp,_AuthoredScanOp,_GatheredRowSum} || continue
         push!(recycle, cid => gensym(Symbol(only(r.outputs).name, :_lane)))
     end
     recycle
@@ -2952,14 +2953,14 @@ end
     _nonallocating_program(p::Plan; have_types, cache_apply, passes) -> (ast, constants, callables, caches, recipes)
 
 The non-allocating step program of `p`. It is the native program ordinary
-`prepare` compiles (`_lower_with_ops` over `_lowering_plan(p)`): plate chains
-compose, summed plates fold their totals, scans stream into the plates they
-feed, and plate cells compute the rows they read. Its remaining allocation
-sites are routed to kernel-owned storage:
+`prepare` compiles (`_lower_with_ops` over `_native_lowering_plan(p)`): plate
+chains compose, summed plates fold their totals, scans stream into the plates
+they feed, plate cells compute the rows they read, and a gathered row sum is
+one loop. Its remaining allocation sites are routed to kernel-owned storage:
 
-- each materialized authored plate or scan output, top-level dotted call or
-  array slice fills a lane slot that keeps its buffer across calls
-  (`_nonalloc_lanes`);
+- each materialized authored plate or scan output, top-level dotted call,
+  array slice or gathered row sum (`_GatheredRowSum`) fills a lane slot that
+  keeps its buffer across calls (`_nonalloc_lanes`);
 - each other top-level operation call takes the step rule
   (`_nonalloc_step!`);
 - a plate whose cells return arrays stays one cache step
@@ -2971,7 +2972,7 @@ slots are appended to the callables and caches, which share one index.
 """
 function _nonallocating_program(p::Plan; have_types = nothing,
                                 cache_apply = nothing, passes = ())
-    lowered = _branch_regions(_lowering_plan(p))
+    lowered = _branch_regions(_native_lowering_plan(p))
     argument_types = have_types === nothing ?
         map(valtype, Tuple(lowered.have)) : have_types
     values = _nonalloc_value_types(lowered, argument_types)
