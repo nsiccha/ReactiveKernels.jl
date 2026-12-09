@@ -3,8 +3,10 @@
 # is translated over the sampler boundary (`_query_have`) and the data stay
 # inputs, so one source serves every binding of the program. An entry takes the
 # model's own data names. What the binding derives from them, the data-only
-# definitions it evaluates, is computed in the graph by the `want = :data`
-# entry, once per data set, and every other entry takes it as an input.
+# definitions it evaluates, and the likelihoods' data-only normalizer sums,
+# which native preparation folds, are computed in the graph by the
+# `want = :data` entry, once per data set, and every other entry takes them as
+# inputs.
 
 """
     cpp_source(built, plan; want = :sampler, name = :kernel, runtime = :portable,
@@ -36,10 +38,15 @@ entry returns status 2, the length error, as native evaluation throws.
 
 What binding computes from the data, the model's data-only definitions such as
 `lnrm = log(sum(cases) / length(cases))`, every entry takes as inputs too,
-after the data. The data entry, `want = :data`, computes them in the graph
-from the data alone: call it once per data set and pass what it returns to the
-other entries, which then compute only what reads the parameters. A model with
-no such definition has no data entry.
+after the data. So does the data-only part of a likelihood's log density that
+native preparation folds to one constant: a count law's (Poisson, binomial,
+negative binomial: the sum of `-loggamma(y + 1)` and the like) or the
+`lognormalizer` sum of a law whose `observation_logdensity_split` holds, such
+as LogNormal. It comes after those, under its generated name such as
+`_ppl_lnorm_y_resp`. The data entry, `want = :data`,
+computes them all in the graph from the data alone: call it once per data set
+and pass what it returns to the other entries, which then compute only what
+reads the parameters. A model with neither has no data entry.
 
 `runtime = :portable` (the default) returns an integer status and writes its
 result through caller-owned pointers; `runtime = :exceptions` returns the
@@ -118,32 +125,78 @@ ReactiveKernels.cpp_wasm_bindings(built::NamedTuple, plan::Union{StructuralPlan,
 
 """
     entry_data(plan; derived = true) -> NamedTuple
+    entry_data(built, plan; derived = true) -> NamedTuple
 
 The data of the binding `plan` as one record, as the entries of
 [`cpp_source`](@ref) and [`entry_kernel`](@ref) take them: a `NamedTuple` of
 the model's data under the names the model reads them, in sorted order, then
 what binding computed from them (data-only definitions, presence masks, plate
-extents and response ranges), in sorted order. These are the inputs
+extents and response ranges), in sorted order, then the data-only normalizer
+sums of the model's likelihoods, in sorted order. These are the inputs
 `cpp_header` declares after `unconstrained`, in its order. `derived = false`
-leaves out what binding computed: the record the data entry (`want = :data`)
-takes.
+leaves out what binding computed and the normalizer sums: the record the data
+entry (`want = :data`) takes.
 
 `plan` is a bound plan, a model bound to its data, or a model with nothing to
-bind, as for `cpp_source`. The values are the binding's. Values from another
-binding of the same program form that binding's record, so one kernel or C++
-entry serves both. Integer parameters are refused, as `cpp_source` refuses
-them.
+bind, as for `cpp_source`. The values are the binding's. A normalizer sum is a
+value of the program, not of the binding: its value is the one native
+preparation folds (`prepare_query`), on `built`, the `build_kernel` output of
+the program. Without `built`, a model whose program has a normalizer sum is
+built (a retained `@rkppl` model reuses its last build); pass the build you
+already have to skip that. Values from another binding of the same program
+form that binding's record, so one kernel or C++ entry serves both. Integer
+parameters are refused, as `cpp_source` refuses them.
 """
 entry_data(m::_PlanSource; kwargs...) = entry_data(_bound_plan(m); kwargs...)
+entry_data(built::NamedTuple, m::_PlanSource; kwargs...) =
+    entry_data(built, _bound_plan(m); kwargs...)
 function entry_data(plan::StructuralPlan; derived::Bool = true)
     isbound(plan) || throw(ContractValidationError(
         "[cpp] entry_data requires a bound plan (bind_data first)"))
+    derived && _emits_normalizer(plan) &&
+        return entry_data(build_kernel(plan), plan)
     inputs, computed = _cpp_boundary(plan, _query_have(plan))
+    _entry_record(nothing, plan, inputs, computed, derived)
+end
+function entry_data(built::NamedTuple, plan::StructuralPlan; derived::Bool = true)
+    built, _, inputs, computed = _entry_boundary(built, plan, "entry_data")
+    _entry_record(built, plan, inputs, computed, derived)
+end
+
+# The record of `inputs` and, with `derived`, the `computed` ports: the
+# binding's values, and native preparation's of a normalizer sum, which the
+# binding does not hold, on `built`.
+function _entry_record(built, plan, inputs, computed, derived)
     raw = [p for p in inputs if first(p) !== :unconstrained]
     ports = Symbol[first.(raw); derived ? computed : Symbol[]]
     names = Symbol[last.(raw); derived ? computed : Symbol[]]
     bound = _query_bound(plan)
-    NamedTuple{Tuple(names)}(Tuple(bound[p] for p in ports))
+    sums = Symbol[p for p in ports if !haskey(bound, p)]
+    folded = Dict{Symbol,Any}(zip(sums, _folded_values(built, plan, sums)))
+    NamedTuple{Tuple(names)}(Tuple(haskey(bound, p) ? bound[p] : folded[p] for p in ports))
+end
+
+# The values preparation folds the data-only `names` to, at the binding's
+# data. They read no parameter, so any point of the layout's length gives them.
+_folded_values(built, plan, names) = isempty(names) ? () : let
+    q = prepare_query(built, plan, Tuple(names))
+    value = Base.invokelatest(q, zeros(built.layout.total))
+    length(names) == 1 ? (value,) : value
+end
+
+# Whether the program `plan` generates sums a likelihood's normalizer
+# (`_normalizer_names`), so that its record needs the program's build.
+function _emits_normalizer(plan::StructuralPlan)
+    names = Set{Symbol}(n for r in plan.responses for n in _normalizer_names(r.label))
+    !isempty(names) && _assigns_any(kernel_expr(plan, assign_layout(plan)), names)
+end
+_assigns_any(x, names) = false
+function _assigns_any(ex::Expr, names)
+    if ex.head === :(=)
+        lhs = Meta.isexpr(ex.args[1], :(::)) ? ex.args[1].args[1] : ex.args[1]
+        lhs in names && return true
+    end
+    any(a -> _assigns_any(a, names), ex.args)
 end
 
 """
@@ -158,7 +211,8 @@ a value of the program by name, or a tuple or named tuple of those. The
 outputs are their ports, in that order (`workflow_wants(:sampler)` for
 `:sampler`). `want = :data` is the data entry: its only input is the record of
 the data alone (`entry_data(plan; derived = false)`), and it returns what
-binding computes from them, in `entry_data`'s order.
+binding computes from them and the likelihoods' normalizer sums, in
+`entry_data`'s order.
 
 The kernel reads each datum from the record by its name, and the record is a
 run-time input, so one kernel serves every data set of the program, as one
@@ -199,7 +253,7 @@ end
 # declaration `y` as `_rkppl_conditioned_y`. `derived` are the ports binding
 # computes from the data: data-only definitions, presence masks, plate extents
 # and response ranges. Frozen values stay inputs by their own names: they come
-# from another binding.
+# from another binding. `_entry_boundary` adds the normalizer sums.
 function _cpp_boundary(plan::StructuralPlan, base)
     exprs, _ = _definition_exprs(plan)
     frozen = Set{Symbol}(_frozen_graph_names(plan))
@@ -272,7 +326,8 @@ function _cpp_entry_plan(built, plan, want, gradient)
     types = merge((; unconstrained = Vector{Float64}),
                   NamedTuple{keys(data)}(map(typeof, Tuple(data))))
     have, wants, p = _entry_selection(plan, spec, inputs, derived, want)
-    input_types = Any[types[v.name] for v in p.have]
+    # A normalizer sum has no binding value: its port declares its type.
+    input_types = Any[haskey(types, v.name) ? types[v.name] : _declared_type(v) for v in p.have]
     # The entry's C names are the caller's: the model's data names, and the
     # selection's names for the output record.
     labels = Dict{Symbol,Symbol}(inputs)
@@ -292,7 +347,20 @@ function _entry_boundary(built, plan, what)
         "[cpp] $what requires a bound plan (bind_data first)"))
     _check_built_program(built, plan)
     inputs, derived = _cpp_boundary(plan, _query_have(plan))
-    built, built.spec, inputs, derived
+    built, built.spec, inputs, [derived; _entry_normalizers(built.spec, plan)]
+end
+
+_declared_type(::ReactiveKernels.Value{T}) where {T} = T
+
+# The likelihoods' data-only normalizer sums the program computes
+# (`_normalizer_names`), sorted: native preparation folds them to constants,
+# so the entries take them as inputs, after what binding computes, and the
+# data entry computes them once per data set. Each reads the response and its
+# trials and weights, which are data (`weighted` refuses a weight that is not).
+function _entry_normalizers(spec, plan::StructuralPlan)
+    ports = getfield(spec, :ports)
+    sort!(Symbol[n for r in plan.responses for n in _normalizer_names(r.label)
+                 if haskey(ports, n)])
 end
 
 # An entry's HAVE ports, its WANT (port => name in an output record) and RK's

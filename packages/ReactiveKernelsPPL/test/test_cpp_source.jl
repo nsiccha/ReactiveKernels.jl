@@ -460,6 +460,260 @@ end
     @test_throws ContractValidationError entry_data(CPP_TOY())
 end
 
+# Count likelihoods (todo `1v26o95`, decision `1s9rmz1`): native preparation
+# folds each one's data-only normalizer sum, such as the sum of
+# `-loggamma(y + 1)`, to one constant, so the entries take the sum as an input
+# after what binding computes, and the data entry computes it once per data
+# set. A Poisson, a weighted negative binomial, a Binomial plate over a sampled
+# probability, and the fused Binomial-logit form (`_ppl_lchoose_`).
+const CPP_COUNTS = @rkppl begin
+    a ~ Normal(0, 1)
+    b ~ Normal(0, 1)
+    phi ~ LogNormal(0, 1)
+    p ~ Uniform(0, 1)
+    eta = a .+ b .* x
+    y .~ Poisson.(exp.(eta))
+    z .~ weighted.(NegativeBinomial2.(exp.(eta), phi), w)
+    m .~ Binomial.(n, p)
+    k .~ Binomial.(n, logistic.(eta))
+end
+
+cpp_counts(; N = 5) = CPP_COUNTS(; x = collect(range(-1.0, 1.0; length = N)),
+    w = collect(range(0.5, 1.5; length = N)), n = fill(6, N)) |
+    (; y = [mod(3i, 7) for i in 1:N], z = [mod(5i, 9) for i in 1:N],
+       m = [mod(i, 7) for i in 1:N], k = [mod(2i, 7) for i in 1:N])
+
+const CPP_COUNT_SUMS = (:_ppl_lchoose_k_resp, :_ppl_lnorm_m_resp, :_ppl_lnorm_y_resp,
+                        :_ppl_lnorm_z_resp)
+
+const CPP_POISSON = @rkppl begin
+    a ~ Normal(0, 1)
+    y .~ Poisson.(exp.(a .+ x))
+end
+
+const COUNTS_K = entry_kernel(build_kernel(cpp_counts()), cpp_counts())
+const COUNTS_VG = ReactiveKernels.ad_value_and_gradient_kernel(
+    COUNTS_K, AutoEnzyme(); active = :unconstrained, want = workflow_wants(:sampler))
+
+@kernel counts_outer(u::Vector{Float64}, data) = begin
+    vg = COUNTS_VG(u, data)
+    value = vg[1]
+    gradient = vg[2]
+end
+
+# The data entry's records, as `cpp_header(...; want = :data)` declares them.
+struct CountsArray{T}
+    data::Ptr{T}
+    length::Int64
+end
+struct CountsDataInputs
+    k::CountsArray{Int64}
+    m::CountsArray{Int64}
+    n::CountsArray{Int64}
+    w::CountsArray{Cdouble}
+    x::CountsArray{Cdouble}
+    y::CountsArray{Int64}
+    z::CountsArray{Int64}
+end
+struct CountsDataOutputs
+    lchoose_k::Cdouble
+    lnorm_m::Cdouble
+    lnorm_y::Cdouble
+    lnorm_z::Cdouble
+end
+
+cpp_logfactorial(k) = sum(log, 1:k; init = 0.0)
+cpp_logchoose(n, k) = cpp_logfactorial(n) - cpp_logfactorial(k) - cpp_logfactorial(n - k)
+
+@testset "count likelihoods: the data entry computes the normalizer sums" begin
+    bound = cpp_counts()
+    built = build_kernel(bound)
+    # Every entry takes the sums after the data, in sorted order, and the
+    # data entry returns them.
+    header = cpp_header(built, bound; name = :counts_lp)
+    @test occursin("const int64_t* rk_z_data, int64_t rk_z_size, double rk__ppl_lchoose_k_resp, " *
+        "double rk__ppl_lnorm_m_resp, double rk__ppl_lnorm_y_resp, double rk__ppl_lnorm_z_resp, " *
+        "double* rk_result_data);", header)
+    @test occursin("typedef struct counts_data_outputs {\n  double rk__ppl_lchoose_k_resp;\n" *
+        "  double rk__ppl_lnorm_m_resp;\n  double rk__ppl_lnorm_y_resp;\n" *
+        "  double rk__ppl_lnorm_z_resp;\n} counts_data_outputs;",
+        cpp_header(built, bound; want = :data, name = :counts_data))
+    source = cpp_source(built, bound; name = :counts_lp)
+    @test !occursin("_ppl_pwn_", source)
+    # No `loggamma` of the data runs per call: a Poisson entry calls none, and
+    # its data entry, which computes the sum, does.
+    poisson = CPP_POISSON(; x = [0.1, 0.5, -0.2]) | (; y = [1, 4, 0])
+    pbuilt = build_kernel(poisson)
+    loggammas(s) = count(r"loggamma\(rk_context,", s)
+    @test loggammas(cpp_source(pbuilt, poisson; name = :poisson_lp)) == 0
+    @test loggammas(cpp_source(pbuilt, poisson; want = :data, name = :poisson_data)) > 0
+    # One source serves every data set of the program: it does not grow with
+    # the data.
+    other = cpp_counts(; N = 8)
+    @test cpp_source(build_kernel(other), other; name = :counts_lp) == source
+
+    # The record: the data, then the sums, at the values native preparation
+    # folds them to.
+    data = entry_data(bound)
+    record = (:k, :m, :n, :w, :x, :y, :z, CPP_COUNT_SUMS...)
+    @test keys(data) == record
+    @test keys(entry_data(bound; derived = false)) == (:k, :m, :n, :w, :x, :y, :z)
+    @test entry_data(built, bound) == data
+    @test Tuple(data[s] for s in CPP_COUNT_SUMS) ==
+        prepare_query(built, bound, CPP_COUNT_SUMS)(zeros(4))
+    c = bound.columns
+    @test data._ppl_lnorm_y_resp ≈ -sum(cpp_logfactorial, c[:y]) rtol = 1e-13
+    @test data._ppl_lnorm_z_resp ≈ -sum(c[:w] .* cpp_logfactorial.(c[:z])) rtol = 1e-13
+    @test data._ppl_lnorm_m_resp ≈ sum(cpp_logchoose.(c[:n], c[:m])) rtol = 1e-13
+    @test data._ppl_lchoose_k_resp ≈ sum(cpp_logchoose.(c[:n], c[:k])) rtol = 1e-13
+
+    # Values and gradients equal native evaluation's for several data sets,
+    # one with empty responses, whose sums are zero.
+    entry = prepare(COUNTS_K)
+    data_entry = prepare(entry_kernel(built, bound; want = :data))
+    outer = prepare(counts_outer; have = (:u, :data), want = (:value, :gradient))
+    u = [0.3, -0.2, 0.4, -0.1]
+    for N in (5, 8, 0)
+        b = cpp_counts(; N)
+        bb = build_kernel(b)
+        d = entry_data(bb, b)
+        # The data entry's sums are preparation's folded ones, to rounding.
+        @test collect(data_entry(entry_data(b; derived = false))) ≈
+            [d[s] for s in CPP_COUNT_SUMS] rtol = 1e-13
+        N == 0 && @test all(iszero, (d[s] for s in CPP_COUNT_SUMS))
+        @test entry(u, d) ≈ prepare_query(bb, b, :sampler)(u) rtol = 1e-13
+        value, gradient = outer(u, d)
+        reference, g = cpp_native_gradient(bb, b, u)
+        @test value ≈ reference rtol = 1e-13
+        @test gradient ≈ g rtol = 1e-12
+    end
+
+    compiler = Sys.which("c++")
+    if compiler === nothing
+        @test_skip "a C++17 compiler is needed to call the emitted entries"
+    else
+        # The negative binomial's `loggamma` brings Boost.Math's digamma, whose
+        # headers `RK_CPP_BOOST_INCLUDE` names when the compiler lacks them.
+        boost = get(ENV, "RK_CPP_BOOST_INCLUDE", "")
+        flags = isempty(boost) ? String[] : ["-isystem", boost]
+        unit = join((source, cpp_source(built, bound; want = :data, name = :counts_data)), "\n")
+        mktempdir() do dir
+            probe = joinpath(dir, "boost.cpp")
+            write(probe, "#include <boost/math/special_functions/digamma.hpp>\n")
+            if !success(pipeline(`$compiler -std=c++17 -fsyntax-only $flags $probe`; stderr = devnull))
+                @test_skip "Boost.Math headers are needed to compile a negative binomial entry"
+                return
+            end
+            file, library = joinpath(dir, "counts.cpp"), joinpath(dir, "counts." * Libdl.dlext)
+            write(file, unit)
+            run(`$compiler -std=c++17 -O1 -fPIC -shared -fno-exceptions $flags $file -o $library`)
+            handle = Libdl.dlopen(library)
+            try
+                lp, data_fn = Libdl.dlsym(handle, :counts_lp), Libdl.dlsym(handle, :counts_data)
+                for N in (5, 8, 0)
+                    b = cpp_counts(; N)
+                    bb = build_kernel(b)
+                    d = entry_data(bb, b)
+                    arr(v) = CountsArray(pointer(v), Int64(length(v)))
+                    sums = Ref(CountsDataOutputs(NaN, NaN, NaN, NaN))
+                    status = GC.@preserve d ccall(data_fn, Cint,
+                        (Ref{CountsDataInputs}, Ref{CountsDataOutputs}),
+                        CountsDataInputs(arr(d.k), arr(d.m), arr(d.n), arr(d.w), arr(d.x),
+                                         arr(d.y), arr(d.z)), sums)
+                    @test status == 0
+                    lchoose_k, lnorm_m, lnorm_y, lnorm_z = sums[].lchoose_k, sums[].lnorm_m,
+                        sums[].lnorm_y, sums[].lnorm_z
+                    @test all(isapprox.((lchoose_k, lnorm_m, lnorm_y, lnorm_z),
+                        Tuple(d[s] for s in CPP_COUNT_SUMS); rtol = 1e-13, atol = 1e-12))
+                    value = Ref(NaN)
+                    @test ccall(lp, Cint, (Ptr{Cdouble}, Int64, Ptr{Int64}, Int64, Ptr{Int64},
+                        Int64, Ptr{Int64}, Int64, Ptr{Cdouble}, Int64, Ptr{Cdouble}, Int64,
+                        Ptr{Int64}, Int64, Ptr{Int64}, Int64, Cdouble, Cdouble, Cdouble, Cdouble,
+                        Ref{Cdouble}), u, length(u), d.k, N, d.m, N, d.n, N, d.w, N, d.x, N,
+                        d.y, N, d.z, N, lchoose_k, lnorm_m, lnorm_y, lnorm_z, value) == 0
+                    @test value[] ≈ prepare_query(bb, b, :sampler)(u) rtol = 1e-13
+                end
+            finally
+                Libdl.dlclose(handle)
+            end
+        end
+    end
+end
+
+# A law whose `observation_logdensity_split` holds splits its observations'
+# `lognormalizer` off as the count laws do (`_additive_plate_stmts!`), so the
+# entries take that sum too, whatever its value: the owned LogNormal's is zero,
+# its `-log(v)` staying in the kernel.
+const CPP_LOGNORMAL = @rkppl begin
+    a ~ Normal(0, 1)
+    s ~ LogNormal(0, 1)
+    v .~ LogNormal.(a .+ x, s)
+end
+
+cpp_lognormal(; N = 4) = CPP_LOGNORMAL(; x = collect(range(-1.0, 1.0; length = N))) |
+    (; v = [exp(0.3i - 0.5) for i in 1:N])
+cpp_lognormal_logpdf(m, s, v) = -log(v) - log(s) - log(2pi) / 2 - (log(v) - m)^2 / (2s^2)
+
+@testset "a LogNormal likelihood: the entries take its normalizer sum" begin
+    bound = cpp_lognormal()
+    built = build_kernel(bound)
+    @test occursin("const double* rk_x_data, int64_t rk_x_size, double rk__ppl_lnorm_v_resp, " *
+        "double* rk_result_data);", cpp_header(built, bound; name = :lognormal_lp))
+    source = cpp_source(built, bound; name = :lognormal_lp)
+    @test !occursin("_ppl_pwn_", source)
+    data = entry_data(bound)
+    @test keys(data) == (:v, :x, :_ppl_lnorm_v_resp)
+    @test entry_data(built, bound) == data
+    @test data._ppl_lnorm_v_resp ==
+        only(prepare_query(built, bound, (:_ppl_lnorm_v_resp,))(zeros(2)))
+
+    entry = prepare(entry_kernel(built, bound))
+    data_entry = prepare(entry_kernel(built, bound; want = :data))
+    u = [0.2, -0.3]
+    posterior(b) = let a = u[1], s = exp(u[2])
+        -log(2pi) / 2 - a^2 / 2 + cpp_lognormal_logpdf(0.0, 1.0, s) + u[2] +
+            sum(cpp_lognormal_logpdf.(a .+ b.columns[:x], s, b.columns[:v]); init = 0.0)
+    end
+    for N in (4, 7, 0)
+        b = cpp_lognormal(; N)
+        bb = build_kernel(b)
+        d = entry_data(bb, b)
+        @test only(data_entry(entry_data(b; derived = false))) ≈ d._ppl_lnorm_v_resp atol = 1e-13
+        @test entry(u, d) ≈ prepare_query(bb, b, :sampler)(u) rtol = 1e-13
+        @test entry(u, d) ≈ posterior(b) rtol = 1e-12
+    end
+
+    compiler = Sys.which("c++")
+    if compiler === nothing
+        @test_skip "a C++17 compiler is needed to call the emitted entries"
+    else
+        unit = join((source, cpp_source(built, bound; want = :data, name = :lognormal_data)), "\n")
+        mktempdir() do dir
+            file, library = joinpath(dir, "lognormal.cpp"), joinpath(dir, "lognormal." * Libdl.dlext)
+            write(file, unit)
+            run(`$compiler -std=c++17 -O1 -fPIC -shared -fno-exceptions $file -o $library`)
+            handle = Libdl.dlopen(library)
+            try
+                lp, data_fn = Libdl.dlsym(handle, :lognormal_lp), Libdl.dlsym(handle, :lognormal_data)
+                for N in (4, 7, 0)
+                    b = cpp_lognormal(; N)
+                    d = entry_data(build_kernel(b), b)
+                    lnorm, value = Ref(NaN), Ref(NaN)
+                    @test ccall(data_fn, Cint, (Ptr{Cdouble}, Int64, Ptr{Cdouble}, Int64,
+                        Ref{Cdouble}), d.v, N, d.x, N, lnorm) == 0
+                    @test lnorm[] ≈ d._ppl_lnorm_v_resp atol = 1e-13
+                    @test ccall(lp, Cint, (Ptr{Cdouble}, Int64, Ptr{Cdouble}, Int64, Ptr{Cdouble},
+                        Int64, Cdouble, Ref{Cdouble}), u, length(u), d.v, N, d.x, N, lnorm[],
+                        value) == 0
+                    @test value[] ≈ posterior(b) rtol = 1e-12
+                end
+            finally
+                Libdl.dlclose(handle)
+            end
+        end
+    end
+end
+
 # The entry of a built program as a `CppEntry`, from which ReactiveKernels
 # writes the R and WebAssembly bindings (snag `rkppl-cpp-entry-0fcd19c2`): the
 # cut `cpp_source` translates, translated once.

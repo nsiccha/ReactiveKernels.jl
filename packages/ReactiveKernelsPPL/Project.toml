@@ -1,7 +1,7 @@
 name = "ReactiveKernelsPPL"
 uuid = "e266ea2a-6817-46cd-8bec-6238f0035f44"
 authors = ["Nikolas Siccha <nikolassiccha@gmail.com>"]
-version = "0.1.384"
+version = "0.1.385"
 
 [deps]
 Compat = "34da2185-b29b-5c13-b0c7-acf172513d20"
@@ -89,7 +89,7 @@ PrecompileTools = "1.2"
 # The sampler asks `prepare` for the non-allocating program alone (0.1.571).
 # JAX translates the simplex slices' `logsumexp(z; dims = 1)` (0.1.574).
 # C++ translates a vector literal that is a graph value of its own (0.1.585).
-ReactiveKernels = "0.1.586"
+ReactiveKernels = "0.1.588"
 ReactiveKernelsDistributionKernels = "0.1.27"
 SpecialFunctions = "2"
 StaticArrays = "1"

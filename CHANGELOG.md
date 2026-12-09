@@ -16,6 +16,15 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.588
+
+- `cpp_source` translates the optional grouped sum (`_grouped_sum`), the
+  second producer a port with a direct formula may have, as the sum of its
+  rows plus its offset. Without bound data the planner may choose it for an
+  entry: the fused Binomial form does once its C++ entry takes the binomial
+  coefficient as an input (ReactiveKernelsPPL 0.1.385). It was refused with a
+  `CppEmissionError` before.
+
 ## 0.1.587
 
 A kernel that calls a callable object by its bare name, such as
