@@ -27,6 +27,56 @@ vg_value(q, scale, weights, n) = sum(weights[i] * loggamma(q[i] + 3) - scale * n
 vg_gradient(q, scale, weights, n) = [weights[i] * digamma(q[i] + 3) - 2scale * n * q[i] for i in eachindex(q)]
 const VG = ad_value_and_gradient_kernel(vg_model, AutoEnzyme(); active = :q, want = :lp)
 
+# Sub-kernels whose recipes that read the data record alone size a range: a
+# helper's loop over it, and a plate over it (RKPPL's plate argument of an
+# HSGP, `1:prod(modes)`). With `d` prepared data, `jax_source` computes those
+# recipes in `prepare_data` and differentiates the rest (snag
+# jax-source-data-fec7a3b9).
+@traceable function vg_range_squares(x, r)
+    s = 0.0
+    for i in r
+        s += x[i]^2
+    end
+    s
+end
+@kernel vg_range_model(x, d) = begin
+    modes = d.modes
+    r = 1:prod(modes)
+    lp = vg_range_squares(x, r)
+end
+@kernel vg_count_model(x, d) = begin
+    modes = d.modes
+    m = prod(modes)
+    r = 1:m
+    lp = vg_range_squares(x, r) * d.y[1]
+end
+@kernel vg_plate_model(x, d) = begin
+    modes = d.modes
+    r = 1:prod(modes)
+    cells = plate(r) do i
+        x[i]^2 * d.y[2]
+    end
+    lp = sum(cells)
+end
+const VG_RANGE = ad_value_and_gradient_kernel(vg_range_model, AutoEnzyme(); active = :x, want = :lp)
+const VG_COUNT = ad_value_and_gradient_kernel(vg_count_model, AutoEnzyme(); active = :x, want = :lp)
+const VG_PLATE = ad_value_and_gradient_kernel(vg_plate_model, AutoEnzyme(); active = :x, want = :lp)
+@kernel vg_range(x, d) = begin
+    res = VG_RANGE(x, d)
+    lp = res[1]
+    gx = res[2]
+end
+@kernel vg_count(x, d) = begin
+    res = VG_COUNT(x, d)
+    lp = res[1]
+    gx = res[2]
+end
+@kernel vg_plate(x, d) = begin
+    res = VG_PLATE(x, d)
+    lp = res[1]
+    gx = res[2]
+end
+
 # One call, its value and gradient as two WANTs.
 @kernel vg_outer(q::Vector{Float64}, scale::Float64, weights::Vector{Float64}, n::Int64) = begin
     control = (scale = scale, weights = weights)
@@ -526,6 +576,71 @@ end
             @test occursin("jax.value_and_grad(", string(src))
             @test rk_jax_evaluate(src, :kernel, (q, scale, weights, n, true)).value ≈ reference[2] rtol = 1e-12
             @test all(iszero, rk_jax_evaluate(src, :kernel, (q, scale, weights, n, false)).value)
+        end
+    else
+        @test_skip "JAX parity needs RK_JAX_PYTHON"
+    end
+end
+
+@testset "ad_value_and_gradient_kernel: jax_source computes the sub-kernel's data-only recipes in prepare_data" begin
+    T = (; x = Vector{Float64}, d = typeof((modes = [2, 3], y = [1.0, 2.0])))
+    have, want = (:x, :d), (:lp, :gx)
+    kernels = (vg_range, vg_count, vg_plate)
+    sources = [jax_source(k; have, want, types = T, data = (:d,)) for k in kernels]
+    for src in sources
+        text = string(src)
+        @test occursin("jax.value_and_grad(", text)
+        # `prepare_data` computes the range, from a function of the
+        # sub-kernel's data-only recipes; the functions take it prepared.
+        @test occursin("np.arange(1, ", text)
+        @test !occursin("jnp.arange(", text)
+    end
+    # Without `data` the range stays in the sub-kernel, where it has no
+    # translation.
+    @test_throws JAXEmissionError jax_source(vg_range; have, want, types = T)
+    if rk_jax_available()
+        for (k, src) in zip(kernels, sources)
+            f = prepare(k; have, want)
+            # Lengths 6, 20 and 0 (an empty range) of one module.
+            for modes in ([2, 3], [4, 5], [0, 3])
+                n = prod(modes)
+                x = collect(range(0.1, 2.0; length = n + 2))
+                d = (; modes, y = [1.5, 2.5])
+                lp, gx = rk_jax_evaluate(src, :kernel, (x, d); prepare = true).value
+                expected = f(x, d)
+                @test lp ≈ expected[1] rtol = 1e-12
+                @test gx ≈ expected[2] rtol = 1e-12
+                @test count(!iszero, gx) == n
+            end
+        end
+        # The traced program does not grow with the range's length.
+        mktempdir() do dir
+            write(joinpath(dir, "vg_range_module.py"), first(sources))
+            write(joinpath(dir, "check.py"), raw"""
+import jax
+import numpy as np
+import vg_range_module as m
+def primitives(jaxpr):
+    jaxpr = getattr(jaxpr, 'jaxpr', jaxpr)
+    names = []
+    for eqn in jaxpr.eqns:
+        names.append(eqn.primitive.name)
+        for child in eqn.params.values():
+            for part in child if isinstance(child, (tuple, list)) else (child,):
+                if hasattr(part, 'jaxpr') or hasattr(part, 'eqns'):
+                    names += primitives(part)
+    return names
+counts = []
+for modes in ([2, 3], [8, 9]):
+    n = int(np.prod(modes))
+    prepared = m.prepare_data(d={"modes": np.array(modes), "y": np.array([1.5, 2.5])})
+    x = np.linspace(0.1, 2.0, n + 2)
+    counts.append(len(primitives(jax.make_jaxpr(lambda u: m.kernel(u, **prepared))(x))))
+assert counts[0] == counts[1], counts
+print("TRACE_SIZE_OK")
+""")
+            output = read(Cmd(`$RK_JAX_PYTHON $(joinpath(dir, "check.py"))`; dir), String)
+            @test occursin("TRACE_SIZE_OK", output)
         end
     else
         @test_skip "JAX parity needs RK_JAX_PYTHON"

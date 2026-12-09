@@ -16,6 +16,26 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.605
+
+`jax_source` with prepared data computes the data-only recipes of an
+`ad_value_and_gradient_kernel` call's sub-kernel in `prepare_data`, as it
+computes the program's own. A call `g(x, d)` whose constant argument `d` is
+data runs the sub-kernel's recipes that read `d` alone (a range a data record
+sizes, `r = 1:prod(d.modes)`) once per dataset; `jax.value_and_grad`
+differentiates the rest of the sub-kernel, which reads their values as
+constants. Before, the call translated its whole sub-kernel inside
+`jax.value_and_grad`, where such a range raised `JAXEmissionError` ("a range
+whose length depends on data has no JAX translation"). A call in a plate's
+cell, a scan step, a branch arm or authored source is still translated whole.
+
+A loop over a range value (`for i in r` where `r = 1:n`, or a range
+`prepare_data` computed) runs over the range's elements, as a generator over
+it does: one `jax.lax.fori_loop` over its positions, to its stored length.
+Before, it raised `JAXEmissionError` ("the loop binding `i = r` iterates a
+`UnitRange{Int64}`"). (`test/test_jax_collection_loops.jl`,
+`test/test_value_and_gradient.jl`; snag `jax-source-data-fec7a3b9`.)
+
 ## 0.1.604
 
 `jax_source` translates a broadcast over numbers alone as the scalar call
