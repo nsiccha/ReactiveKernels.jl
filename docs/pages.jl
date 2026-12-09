@@ -25,6 +25,7 @@ const SITE_PAGES = [
         "Aggregate C records" => "cpp-aggregate.md",
         "C++ ODE solves" => "cpp-ode.md",
         "C++ of a probabilistic program" => "cpp-rkppl.md",
+        "Cuts of a probabilistic program" => "cpp-rkppl-cuts.md",
         "Random draws" => "random.md",
         "JAX source" => "jax.md",
         "JAX helpers and submodels" => "jax-helpers.md",
