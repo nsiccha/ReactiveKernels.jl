@@ -24,6 +24,9 @@ Base.@nospecializeinfer function _pr_source_cut(@nospecialize(f::Function), ref,
         end
     end
     source === nothing && (source = _provided_source(f, types))
+    # A provided method with keyword formals has defaults this cut does not
+    # bind: it keeps ordinary AD.
+    source !== nothing && length(source) >= 7 && (source = nothing)
     if source === nothing && !isempty(stack)
         source = _pr_forward_source(f, types)
     end

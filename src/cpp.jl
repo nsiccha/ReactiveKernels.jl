@@ -1384,23 +1384,36 @@ function _cpp_expr(ctx, ex)
             return _cpp_call(ctx, f, Any[_cpp_expr(ctx, x) for x in ex.args[2:end]])
         end
         args = Any[]
+        # Keyword arguments, `f(x; k = v)` or `f(x, k = v)`, are evaluated
+        # after the positional ones and bound to the callee's keyword formals.
+        keywords = Pair{Symbol,Any}[]
         # An argument whose storage only it holds passes that storage to a
         # callee that binds it once and runs once (`_cpp_takes_storage`).
         takes = _cpp_takes_storage(f)
         for x in ex.args[2:end]
-            value = _cpp_expr(ctx, x)
-            _cpp_is_bottom(value) && return _cpp_bottom!(ctx, value)
-            if value isa _CppValue && value.T !== Nothing
-                name = _cpp_name!(ctx, :argument)
-                kind = value.T <: AbstractArray ? "auto&& " : "auto "
-                _cpp_line!(ctx, kind * name * " = " * value.code * ";")
-                _cpp_pass_storage!(ctx, value.code, name, takes)
-                value = _CppValue(name, value.T, value.owned, value.literal)
-                ctx.locals[gensym(:cpp_argument)] = value
+            if x isa Expr && x.head === :parameters
+                foreach(k -> push!(keywords, _cpp_keyword_argument(ctx, k)), x.args)
+                continue
+            elseif x isa Expr && x.head === :kw
+                push!(keywords, _cpp_keyword_argument(ctx, x))
+                continue
             end
+            value = _cpp_argument!(ctx, _cpp_expr(ctx, x), takes)
+            _cpp_is_bottom(value) && return _cpp_bottom!(ctx, value)
             push!(args, value)
         end
-        return _cpp_call(ctx, f, args)
+        isempty(keywords) && return _cpp_call(ctx, f, args)
+        kw = Pair{Symbol,Any}[]
+        for (key, x) in keywords
+            value = _cpp_argument!(ctx, _cpp_expr(ctx, x), takes)
+            _cpp_is_bottom(value) && return _cpp_bottom!(ctx, value)
+            push!(kw, key => value)
+        end
+        result = _cpp_source_call(ctx, f, args, kw)
+        result === nothing || return result
+        return _cpp_error(ctx, "keyword call to `$f` with types ", _cpp_argtypes(args),
+                          " and keywords ", join(first.(kw), ", "),
+                          " has no C++ translation or captured source yet")
     elseif ex.head === :block || ex.head === :let
         if ex.head === :let
             bindings = ex.args[1] isa Expr && ex.args[1].head === :block ?
@@ -2017,29 +2030,165 @@ function _cpp_call(ctx, f, args)
     end
     external = _cpp_external_call(ctx, f, args)
     external === nothing || return external
-    argtypes = Any[a isa _CppValue ? a.T : Core.Typeof(a) for a in args]
-    source = _traceable_source(typeof(f), argtypes...)
-    if source !== nothing
-        selected_method = which(f, Tuple{argtypes...})
-        length(source) < 4 || selected_method.sig == source[4] || _cpp_error(ctx,
-            "the selected method of `$f` differs from its recorded source")
-    elseif all(T -> T isa Type, argtypes)
-        # A method a package generates: its source from a registered provider
-        # (`register_source_provider!`), asked as `jax_source` asks it. The
-        # provider answers for the method these argument types call natively.
-        source = _provided_source(f, argtypes)
-    end
-    if source !== nothing
-        names, body, mod = source[1:3]
-        length(names) == length(args) || _cpp_error(ctx, "vararg source is not translated yet")
-        push!(ctx.stack, string(f))
-        result = _cpp_lambda(ctx, body; locals = Dict{Symbol,Any}(zip(names, args)), mod,
-                             captures = nothing, arguments = collect(Symbol, names))
-        pop!(ctx.stack)
-        return result
-    end
-    _cpp_error(ctx, "call to `$f` with types ", argtypes,
+    result = _cpp_source_call(ctx, f, args, Pair{Symbol,Any}[])
+    result === nothing || return result
+    _cpp_error(ctx, "call to `$f` with types ", _cpp_argtypes(args),
                " has no C++ translation or captured source yet")
+end
+
+_cpp_argtypes(args) = Any[a isa _CppValue ? a.T : Core.Typeof(a) for a in args]
+
+# A call argument, held in a local of its own. An argument whose storage only
+# it holds passes that storage to a callee that `takes` it.
+function _cpp_argument!(ctx, value, takes)
+    value isa _CppValue && value.T !== Nothing && !_cpp_is_bottom(value) || return value
+    name = _cpp_name!(ctx, :argument)
+    kind = value.T <: AbstractArray ? "auto&& " : "auto "
+    _cpp_line!(ctx, kind * name * " = " * value.code * ";")
+    _cpp_pass_storage!(ctx, value.code, name, takes)
+    value = _CppValue(name, value.T, value.owned, value.literal)
+    ctx.locals[gensym(:cpp_argument)] = value
+    value
+end
+
+# One keyword argument of a call as `name => expression`: `k = v`, or `k`
+# for `k = k`.
+function _cpp_keyword_argument(ctx, x)
+    x isa Symbol && return x => x
+    x isa Expr && x.head in (:kw, :(=)) && x.args[1] isa Symbol && return x.args[1] => x.args[2]
+    x isa Expr && x.head === :... && _cpp_error(ctx, "splatted keyword arguments are not translated yet: ", x)
+    _cpp_error(ctx, "keyword argument `", x, "` is not translated yet")
+end
+
+# A call of `f` translated from Julia source: the recorded source of an
+# `@traceable` method, or the source a provider registered with
+# `register_source_provider!` supplies, asked as `jax_source` asks it.
+# `kw` holds the call's keyword arguments, which bind the method's keyword
+# formals. `nothing` when no source answers.
+function _cpp_source_call(ctx, f, args, kw::Vector{Pair{Symbol,Any}})
+    argtypes = _cpp_argtypes(args)
+    source = nothing
+    if isempty(kw)
+        source = _traceable_source(typeof(f), argtypes...)
+        if source !== nothing
+            selected_method = which(f, Tuple{argtypes...})
+            length(source) < 4 || selected_method.sig == source[4] || _cpp_error(ctx,
+                "the selected method of `$f` differs from its recorded source")
+        end
+    end
+    if source === nothing && all(T -> T isa Type, argtypes)
+        source = _cpp_keyword_source(f, argtypes, kw)
+        # A method a package generates: the provider answers for the method
+        # these argument types call natively. Julia selects the method of a
+        # keyword call by its positional argument types alone.
+        source === nothing && (source = _provided_source(f, argtypes))
+    end
+    source === nothing && return nothing
+    names, body, mod = source[1:3]
+    length(names) == length(args) || _cpp_error(ctx, "vararg source is not translated yet")
+    length(source) >= 9 && !isempty(source[9]) && return _cpp_default_forward(ctx, f, source, args, kw)
+    locals = Dict{Symbol,Any}(zip(names, args))
+    arguments = collect(Symbol, names)
+    if length(source) >= 7
+        body = _cpp_bind_keywords!(ctx, f, source, locals, arguments, kw)
+    elseif !isempty(kw)
+        _cpp_error(ctx, "the source of `$f` declares no keywords; the call passes ",
+                   join(first.(kw), ", "))
+    end
+    push!(ctx.stack, string(f))
+    result = _cpp_lambda(ctx, body; locals, mod, captures = nothing, arguments)
+    pop!(ctx.stack)
+    result
+end
+
+# The recorded source of an `@traceable` method with keyword formals that
+# this call selects, or `nothing`. A more specific unrecorded method keeps its
+# own body: Julia's keyword sorter may select another method than a
+# positional call.
+function _cpp_keyword_source(f, argtypes, kw)
+    source = _traceable_keyword_source(typeof(f), argtypes...)
+    source === nothing && return nothing
+    calltypes, expected = if isempty(kw)
+        (Tuple{typeof(f),argtypes...}, source[4])
+    else
+        kwtypes = _cpp_argtypes(last.(kw))
+        all(T -> T isa Type, kwtypes) || return nothing
+        (Tuple{typeof(Core.kwcall),NamedTuple{Tuple(first.(kw)),Tuple{kwtypes...}},typeof(f),argtypes...},
+         source[8])
+    end
+    called = try which(calltypes) catch; nothing end
+    called !== nothing && called.sig == expected ? source : nothing
+end
+
+# Bind a keyword method's formals as Julia's keyword sorter does. A passed
+# value becomes an argument of the translated body; an omitted formal runs its
+# default in the method's scope, left to right, so a default reads the
+# arguments and the keywords before it. A declared keyword type must hold.
+# Returns the body that starts with the defaults.
+function _cpp_bind_keywords!(ctx, f, source, locals, arguments, kw)
+    statics = source[5]
+    remaining = Dict{Symbol,Any}(kw)
+    prologue = Any[]
+    for declaration in source[7]
+        defaulted = declaration isa Expr && declaration.head === :kw
+        formal = defaulted ? declaration.args[1] : declaration
+        typed = formal isa Expr && formal.head === :(::)
+        name = typed ? formal.args[1] : formal
+        name isa Symbol || _cpp_error(ctx, "the keyword declaration `", declaration,
+                                      "` of `", f, "` is not translated yet")
+        annotation = typed ? _jax_static_parameters(formal.args[2], statics) : nothing
+        if haskey(remaining, name)
+            value = pop!(remaining, name)
+            if typed
+                T = _cpp_expr(_cpp_subcontext(ctx; mod = source[3], locals = Dict{Symbol,Any}()), annotation)
+                S = value isa _CppValue ? value.T : Core.Typeof(value)
+                T isa Type && S isa Type && S <: T || _cpp_error(ctx, "keyword `", name, "` of `", f,
+                                                                 "` must have type ", annotation, "; got ", S)
+            end
+            locals[name] = value
+            push!(arguments, name)
+        elseif defaulted
+            expression = _jax_static_parameters(declaration.args[2], statics)
+            typed && (expression = Expr(:(::), expression, annotation))
+            push!(prologue, Expr(:(=), name, expression))
+        else
+            _cpp_error(ctx, "required keyword `", name, "` is missing from the call of `", f, "`")
+        end
+    end
+    isempty(remaining) || _cpp_error(ctx, "`", f, "` has no keyword ", join(keys(remaining), ", "))
+    body = _jax_static_parameters(source[2], statics)
+    isempty(prologue) ? body : Expr(:block, prologue..., body)
+end
+
+# Julia's optional-positional wrapper fills the omitted arguments and calls
+# `f` again: the filled-in types can select a more specific method, with its
+# own body and defaults, so translate that call.
+function _cpp_default_forward(ctx, f, source, args, kw)
+    names = collect(Symbol, source[1])
+    locals = Dict{Symbol,Any}(zip(names, args))
+    positional = Any[names...]
+    body = Expr(:block)
+    for declaration in source[9]
+        formal = declaration.args[1]
+        name = formal isa Symbol ? formal : formal.args[1]
+        push!(body.args, Expr(:(=), name, _jax_static_parameters(declaration.args[2], source[5])))
+        push!(positional, name)
+    end
+    parameters = Expr(:parameters)
+    for (key, value) in kw
+        name = Symbol("_kw_", key)
+        while name in names || name in positional
+            name = Symbol(name, "_")
+        end
+        locals[name] = value
+        push!(names, name)
+        push!(parameters.args, Expr(:kw, key, name))
+    end
+    push!(body.args, isempty(kw) ? Expr(:call, f, positional...) : Expr(:call, f, parameters, positional...))
+    push!(ctx.stack, string(f))
+    result = _cpp_lambda(ctx, body; locals, mod = source[3], captures = nothing, arguments = names)
+    pop!(ctx.stack)
+    result
 end
 
 # Package extensions register primitive source spellings here. Derivative
