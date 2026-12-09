@@ -16,6 +16,53 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.1.386
+
+`prepare_discrete_latents` and `discrete_latents_node` recover the component
+memberships of a mixture response that `censored`, `truncated`,
+`interval_censored` or `weighted` wraps, which they refused before. Each
+observation's membership is proportional to `w_k` times component `k`'s
+probability of what was observed, the terms the likelihood sums: its density
+at an exact observation, its CDF at the lower bound for a censored observation
+at or below it, its probability of reaching the upper bound for one at or
+above it (for a discrete law, the CCDF at `upper - 1`), and its mass over an
+interval-censored observation's interval. A truncation's normalizer is the
+mixture's own, common to every component, so the terms are the densities
+(binding refuses an observation outside the window). A weight scales the
+observation's whole log density and leaves its membership unchanged. The
+sampler's density and gradient are unchanged. Mixtures with missing entries,
+ranges, packed rows or one array per `@plate` index are still refused.
+
+## 0.1.385
+
+The C++ entries of a model whose likelihood has a data-only normalizer no
+longer compute it on every call. Native preparation folds that sum to one
+constant: a count law's (Poisson, binomial, negative binomial, weighted or
+not), such as the sum of `-loggamma(y + 1)` over the counts, and the
+`lognormalizer` sum of a law whose `observation_logdensity_split` holds
+(LogNormal, 0.1.384). Now every entry takes it as an input instead, under its
+generated name such as `_ppl_lnorm_y_resp` (`_ppl_lchoose_y_resp` for the
+fused binomial-logit form), after what binding computes, in sorted order, and
+the data entry (`want = :data`) computes it once per data set. It needs
+ReactiveKernels 0.1.588, which translates the fused binomial-logit form's
+grouped sum that such an entry's planner may choose. EpiNow2's exported
+gradient went from 1.08 to 1.04 times Stan's time per call, with the same
+values and gradients (ReactiveKernels 0.1.588; todo `1v26o95`).
+
+[`entry_data`](@ref) returns the sums too, after what binding computed, at the
+values native preparation folds them to, and [`entry_kernel`](@ref) takes and,
+with `want = :data`, returns them. The new method `entry_data(built, plan)`
+computes them on a build you already have; `entry_data(plan)` builds the
+program when it has a sum (a retained `@rkppl` model reuses its last build).
+
+**Breaking:** the C declarations of such a model's entries (`cpp_header`) gain
+one `double` input per such likelihood, an unweighted LogNormal response
+included, and its data entry returns them; a model whose only data-only value
+is such a sum now has a data entry. A caller that passes the data entry's
+results on, as the R and WebAssembly bindings and `entry_data` records do,
+needs no change. A caller that wrote C against an earlier header passes the
+new inputs from the data entry.
+
 ## 0.1.384
 
 Requires ReactiveKernels 0.1.586 and ReactiveKernelsDistributionKernels

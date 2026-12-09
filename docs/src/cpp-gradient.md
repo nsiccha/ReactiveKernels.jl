@@ -61,7 +61,7 @@ with `Mismatched activity` where the entry rebuilt the record. The
 call uses Enzyme's entry name `__enzyme_autodiff_rk_gradient`, so a caller's own `__enzyme_autodiff` declaration in the same translation
 unit does not conflict with it.
 
-Since 0.1.588 the stored value and output record are `__restrict`, so Enzyme
+Since 0.1.589 the stored value and output record are `__restrict`, so Enzyme
 need not copy a constant input it read.
 
 A source with a gradient entry therefore compiles only with the Enzyme

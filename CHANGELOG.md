@@ -16,7 +16,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.1.588
+## 0.1.589
 
 A portable C++ record entry's output record, and the value pointer of every
 gradient entry's Enzyme helper, are now declared `__restrict`: the two output
@@ -37,6 +37,15 @@ Enzyme's own: four such derivatives called `malloc` 8 times before and none
 after. EpiNow2's exported gradient gives the same values and gradients bit for
 bit. Its copy of the GP basis remains until Enzyme's in-function rule also
 covers arrays from the caller's workspace.
+
+## 0.1.588
+
+- `cpp_source` translates the optional grouped sum (`_grouped_sum`), the
+  second producer a port with a direct formula may have, as the sum of its
+  rows plus its offset. Without bound data the planner may choose it for an
+  entry: the fused Binomial form does once its C++ entry takes the binomial
+  coefficient as an input (ReactiveKernelsPPL 0.1.385). It was refused with a
+  `CppEmissionError` before.
 
 ## 0.1.587
 

@@ -432,7 +432,7 @@ end
                 # of Enzyme's own memory, whose C calls glibc (cpp-gradient.md).
                 # `vgr`'s reverse pass keeps its recurrence's iterates there.
                 # The other sub-kernels give Enzyme nothing to allocate since
-                # their stored value is `__restrict` (0.1.588).
+                # their stored value is `__restrict` (0.1.589).
                 help = read(ignorestatus(`$opt -load-pass-plugin=$plugin --help-hidden`), String)
                 if !Sys.islinux() || !occursin("-enzyme-pool-allocations", help)
                     @test_skip "the pooled export needs Linux and libEnzyme e1fb0f5d or later"

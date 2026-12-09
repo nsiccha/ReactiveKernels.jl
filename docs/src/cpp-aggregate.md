@@ -53,7 +53,7 @@ cannot represent independent results and return status 1. This restriction does
 not prohibit input aliases. Invalid capacities return status 6. The output
 record itself must not overlap an input array: the call writes the record
 through a `__restrict` pointer, and an input that holds it returns status 1
-(0.1.588 and later).
+(0.1.589 and later).
 
 ```@example cppaggregate
 pair_host = raw"""
