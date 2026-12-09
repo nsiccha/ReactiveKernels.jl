@@ -1714,6 +1714,45 @@ function _ls_roots(body::Expr)
     roots
 end
 
+# Each name bound as another name's `Base.broadcastable` (`true`) or
+# `Broadcast.preprocess` (`false`), to that name: one step of `_ls_roots`.
+function _ls_wraps(body::Expr)
+    wraps = Dict{Symbol,Tuple{Symbol,Bool}}()
+    _index_run_visit(body) do ex
+        ex.head === :(=) && length(ex.args) == 2 && ex.args[1] isa Symbol || return
+        lhs, rhs = ex.args
+        if _index_run_call(rhs, GlobalRef(Base, :broadcastable), 1) && rhs.args[2] isa Symbol
+            wraps[lhs] = (rhs.args[2], true)
+        elseif _index_run_call(rhs, GlobalRef(Base.Broadcast, :preprocess), 2) &&
+                rhs.args[3] isa Symbol
+            wraps[lhs] = (rhs.args[3], false)
+        end
+    end
+    wraps
+end
+
+# The name the statistics read `location` by: the plate's own argument, the
+# `Base.broadcastable(location)` the replaced loop read through, where it
+# reads through one. A location is an `AbstractVector`, so that argument is
+# the location itself. The plate's program (`_extract_plate_programs`,
+# codegen.jl) then receives the location once, as the argument its fallback
+# loop reads, rather than a second time under the location's own name: a
+# location holds its statistics by value, and the caller copies each operand.
+function _ls_location_operand(cellbody::Expr, index::Symbol, location::Symbol, wraps)
+    for s in cellbody.args
+        Meta.isexpr(s, :(=), 2) || continue
+        x = _ls_read_arg(s.args[2], index)
+        seen = Set{Symbol}()
+        while x isa Symbol && haskey(wraps, x) && !(x in seen)
+            push!(seen, x)
+            source, broadcastable = wraps[x]
+            source === location && broadcastable && return x
+            x = source
+        end
+    end
+    location
+end
+
 # `(partial, index, cellbody, block, at)` of each factored block of `ex`: the
 # summed plate factors' `if fast; partial = seed; <loop>; ... end`, whose loop
 # is statement `at` of `block`; `nothing` for anything else.
@@ -1750,6 +1789,7 @@ function _lower_bound_statistics_native(body::Expr, ops)
     isempty(responses) && return body
     roots = _ls_roots(body)
     root(x) = get(roots, x, x)
+    wraps = _ls_wraps(body)
     _index_run_replace(body) do ex
         found = _ls_factored_block(ex)
         found === nothing && return ex
@@ -1763,12 +1803,13 @@ function _lower_bound_statistics_native(body::Expr, ops)
             response isa Symbol && root(response) === y && (location = loc; break)
         end
         location === nothing && return ex
+        operand = _ls_location_operand(cellbody, index, location, wraps)
         args = copy(block.args)
         # The factoring guard also reads the cell term's type. Keep that
         # binding when the statistics replace its loop.
         term = Any[s for s in cellbody.args if !(s isa LineNumberNode)][end-1].args[1]
         args[at] = Expr(:block,
-            Expr(:(=), term, Expr(:call, GlobalRef(@__MODULE__, :_ls_rss), location)),
+            Expr(:(=), term, Expr(:call, GlobalRef(@__MODULE__, :_ls_rss), operand)),
             Expr(:(=), partial, Expr(:call, GlobalRef(@__MODULE__, :_plate_total_add), partial, term)))
         Expr(:if, ex.args[1], Expr(:block, args...))
     end

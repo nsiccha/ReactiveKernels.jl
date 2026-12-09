@@ -1123,4 +1123,88 @@ end
     end
 end
 
+# A bound least-squares plate reads its location (`_LSLocation`, which holds
+# its statistics by value, about 300 bytes) as the plate argument its replaced
+# fallback loop reads. The plate's program must receive that location once:
+# passing it a second time under its own name for `_ls_rss` copied it twice
+# per call and cost the C-group Normal rows 8-9 % of their density time
+# (todo 1ddkh82, `_ls_location_operand`).
+@kernel ls_once_dense(X::Matrix{Float64}, y::Vector{Float64}, beta::Vector{Float64}, sigma::Float64) = begin
+    mu = X * beta
+    lp = plate(y, mu) do yi, mi
+        normal(mi, sigma).logpdf(yi)
+    end
+    total::Float64 = sum(lp)
+    return total
+end
+@kernel ls_once_grouped(g::Vector{Int}, x::Vector{Float64}, y::Vector{Float64},
+                        alpha::Vector{Float64}, b::Float64, sigma::Float64) = begin
+    mu = alpha[g] .+ b .* x
+    lp = plate(y, mu) do yi, mi
+        normal(mi, sigma).logpdf(yi)
+    end
+    total::Float64 = sum(lp)
+    return total
+end
+
+# Each name a body binds as `Base.broadcastable(name)` or
+# `Broadcast.preprocess(nothing, name)`, to that name.
+function ls_once_wraps(ast)
+    wraps = Dict{Symbol,Symbol}()
+    visit(x) = x isa Expr && (if Meta.isexpr(x, :(=), 2) && x.args[1] isa Symbol &&
+                                  Meta.isexpr(x.args[2], :call)
+                                  f, args = x.args[2].args[1], x.args[2].args[2:end]
+                                  if f == GlobalRef(Base, :broadcastable) && length(args) == 1 && args[1] isa Symbol
+                                      wraps[x.args[1]] = args[1]
+                                  elseif f == GlobalRef(Base.Broadcast, :preprocess) && length(args) == 2 &&
+                                          args[2] isa Symbol
+                                      wraps[x.args[1]] = args[2]
+                                  end
+                              end; foreach(visit, x.args))
+    visit(ast)
+    wraps
+end
+function ls_once_root(wraps, x)
+    seen = Set{Symbol}()
+    while haskey(wraps, x) && !(x in seen)
+        push!(seen, x)
+        x = wraps[x]
+    end
+    x
+end
+ls_once_reads_rss(x) = x isa Expr && (x.head === :call && x.args[1] == GlobalRef(RK, :_ls_rss) ||
+                                      any(ls_once_reads_rss, x.args))
+# The operands of each plate program that reads bound statistics, each named
+# by what it wraps.
+function ls_once_operands(k)
+    ast = code_expr(k)
+    wraps = ls_once_wraps(ast)
+    found = Vector{Vector{Symbol}}()
+    visit(x) = x isa Expr && (if x.head === :call && first(x.args) isa RK._PlateProgram &&
+                                  ls_once_reads_rss(first(x.args).ast)
+                                  push!(found, [ls_once_root(wraps, a) for a in x.args[2:end] if a isa Symbol])
+                              end; foreach(visit, x.args))
+    visit(ast)
+    found
+end
+
+@testset "a least-squares plate program receives its location once" begin
+    n = 200
+    X = hcat(ones(n), collect(1.0:n) ./ n)
+    y = 0.3 .+ 0.7 .* X[:, 2] .+ 0.1 .* sin.(1:n)
+    g = repeat(1:5, inner = n ÷ 5)
+    x = X[:, 2]
+    lpdf(m, s, v) = -0.5 * ((v - m) / s)^2 - log(s) - 0.5 * log(2pi)
+    for (k, args, reference) in (
+            (prepare(ls_once_dense; bound = (; X, y)), ([0.2, 0.5], 0.8),
+             (beta, s) -> sum(lpdf(m, s, v) for (m, v) in zip(X * beta, y))),
+            (prepare(ls_once_grouped; bound = (; g, x, y)), ([0.1, 0.2, 0.3, 0.4, 0.5], 0.6, 0.8),
+             (a, b, s) -> sum(lpdf(a[gi] + b * xi, s, v) for (gi, xi, v) in zip(g, x, y))))
+        operands = ls_once_operands(k)
+        @test !isempty(operands)
+        @test all(allunique, operands)
+        @test k(args...) ≈ reference(args...) rtol = 1e-12
+    end
+end
+
 end
