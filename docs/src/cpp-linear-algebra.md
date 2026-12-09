@@ -93,12 +93,13 @@ libc: `--link-input .../lib/wasm32-wasip1/noeh/libc++abi.a` with the
 
 ## Gradients
 
-Static Enzyme differentiates the products and the triangular solves, matrices
-included: a [C++ gradient entry](cpp-gradient.md) of a kernel that calls them
-builds, and its gradient agrees with native Julia's to rounding. It cannot yet
-differentiate Eigen's Cholesky factorization (Enzyme snag
-`static-enzyme-ei-246a6a7a`; `benchmark/cpp_eigen_enzyme/` reproduces it), so
-a gradient entry through `rk_cholesky_lower` does not build, even when the
-factored matrix is constant. QR and eigendecompositions have no native
-ordinary derivative to check a C++ gradient against; use them in code that is
-not differentiated.
+Static Enzyme differentiates the products, the triangular solves and the
+Cholesky factorization, matrices included: a [C++ gradient entry](cpp-gradient.md)
+of a kernel that calls them builds, and its gradient agrees with native
+Julia's to rounding. The Cholesky factorization needs libEnzyme `a3d684b9` or
+later. Earlier builds stop the Enzyme pass in Eigen's
+`llt_inplace<double, Lower>::unblocked` with `Cannot deduce type of integer`,
+even when the factored matrix is constant (Enzyme snag
+`static-enzyme-ei-246a6a7a`); `benchmark/cpp_eigen_enzyme/` reproduces it
+without Julia. QR and eigendecompositions have no native ordinary derivative
+to check a C++ gradient against; use them in code that is not differentiated.

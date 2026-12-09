@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <Eigen/Cholesky>
+#include <Eigen/LU>
 extern int enzyme_dup, enzyme_const;
 template <class R, class... A> R __enzyme_autodiff(void*, A...);
 // log det(A) / 2 through the factor, A read from its lower triangle.
