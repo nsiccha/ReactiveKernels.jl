@@ -93,10 +93,13 @@ internal again. Without it, each file defines them as strong symbols, so two
 exported files do not link into one library.
 
 Enzyme's own caches are not the program's arrays: they come from `malloc`,
-or from Enzyme's pool (`-enzyme-pool-allocations`, see
-[C++ gradient entries](cpp-gradient.md)). With both the workspace and the
-pool, a repeated gradient call allocates nothing. On EpiNow2's frozen models,
-with libEnzyme `e1fb0f5d`:
+or from Enzyme's pool (see [C++ gradient entries](cpp-gradient.md)). With
+`-enzyme-pool-allocations=caller`, the pool is the workspace's own: the first
+gradient call makes it, and freeing or clearing the workspace destroys it.
+With both, a repeated gradient call allocates nothing. Enzyme's per-thread
+pool alone made the `@rkppl` sampler's gradient take 0.85 to 0.96 times as
+long at 100, 230 and 761 days, equal bit for bit. On EpiNow2's frozen
+models, with that pool (libEnzyme `e1fb0f5d`):
 
 | Gradient | Pool | Allocations per call, before → with a workspace | Time with a workspace |
 | --- | --- | --- | --- |
@@ -104,8 +107,24 @@ with libEnzyme `e1fb0f5d`:
 | `@rkppl` sampler, 42 cases | off | 219–829 → 171–628 | 0.925 |
 | product-form GP | on | 10–14 → 0 | unchanged |
 
-The pool builds on Linux only, so elsewhere the workspace removes the
-program's allocations and Enzyme's caches keep `malloc`.
+The workspace's own pool, on the `@rkppl` sampler at 100 days (16 points,
+libEnzyme `a7114796`, GCC at `-O2`, on a loaded host, so read the ratios):
+
+| Pool | Allocations per call, without → with a workspace | Time with a workspace, to no pool |
+| --- | --- | --- |
+| none | 864 → 714 | 1 |
+| per thread | 150 → 0 | 0.88 |
+| the workspace's own | 864 → 0 | 0.87 |
+
+The three give the same values and gradients, bit for bit. A call without a
+workspace has no pool of its own, so it allocates as without one.
+
+The per-thread pool builds on Linux only; the workspace's own pool builds
+wherever the exported C does. Each exported file defines Enzyme's
+`__enzyme_pool_create` and `__enzyme_pool_destroy` as weak symbols, so two
+such files link into one library. On macOS the C backend prints no weak
+attribute, so there two files collide on them: link one exported file per
+library.
 
 ## Bindings
 

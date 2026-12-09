@@ -193,13 +193,18 @@ def main():
         return state.hexdigest()
 
     input_digest = digest(source)
+    # RK's gradient entries hand Enzyme their workspace's pool where the plugin
+    # takes the caller's (src/cpp_gradient.jl, `RK_CPP_ENZYME_POOL`).
+    defines = list(args.define)
+    if "-enzyme-pool-allocations=caller" in args.enzyme_option and "RK_CPP_ENZYME_POOL" not in defines:
+        defines.append("RK_CPP_ENZYME_POOL")
     flags = ["-std=c++17", "-O2", "-fno-vectorize", "-fno-slp-vectorize",
              "-fno-unroll-loops", "-fno-builtin-fmax", "-fno-builtin-fmin"]
     # Retain the actual translation unit, including generated-source includes.
     # Compile that snapshot so later edits cannot change this run's input.
     includes = [flag for directory in args.isystem
                 for flag in ("-isystem", str(directory.resolve(strict=True)))]
-    run([args.clang, *cxx_target_flags, *flags, *["-D" + define for define in args.define],
+    run([args.clang, *cxx_target_flags, *flags, *["-D" + define for define in defines],
          *includes, "-E", "-C", str(source), "-o", str(output / "translation-unit.ii")],
         "preprocess.log")
     if digest(source) != input_digest:

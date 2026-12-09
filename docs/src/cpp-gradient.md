@@ -71,18 +71,20 @@ writes needs no plugin. Static libEnzyme `d446e665` or later is required, as
 for the derivative-rule adapters.
 
 A program that calls the gradient entry many times, such as a sampler, can
-let Enzyme reuse the memory it allocates for a call, from ReactiveKernels
-0.1.572 and libEnzyme `e1fb0f5d` on. `export.py
---enzyme-option=-enzyme-pool-allocations` passes the plugin that option.
-Enzyme then takes its own caches and shadows from a per-thread pool that
-keeps freed blocks for the thread's next call, instead of calling `malloc`
-and `free` for each. The program's own arrays keep `malloc`, and the
-gradients are unchanged. For EpiNow2's `@rkppl` sampler at 100, 230 and 761
-days, the gradient took 0.85 to 0.96 times as long, with values and
-gradients equal bit for bit. The exported C then calls glibc's
-`malloc_usable_size` and `__cxa_thread_atexit_impl`, so it builds on Linux
-only: leave the option out of C meant for other platforms, such as an R
-source package.
+let Enzyme reuse its memory. `export.py
+--enzyme-option=-enzyme-pool-allocations=caller` (ReactiveKernels 0.1.600,
+libEnzyme `58f5a678` or later) also defines `RK_CPP_ENZYME_POOL`, so each
+workspace holds an Enzyme pool: made at its first gradient call, passed as
+`enzyme_pool, pool` and destroyed by `name_workspace_free`. Enzyme takes its
+caches and shadows from the pool, which keeps freed blocks for the next call;
+a call without a workspace uses `malloc`. Gradients are unchanged, and the C
+needs only the C allocator, memory functions and thread-local storage, so it
+builds wherever the C does. A build running the plugin itself defines the
+macro beside the option.
+
+The bare `-enzyme-pool-allocations` (libEnzyme `e1fb0f5d` or later) keeps one
+pool per thread instead; its C calls glibc's `malloc_usable_size` and
+`__cxa_thread_atexit_impl`, so it builds on Linux only.
 
 The program's own arrays and Enzyme's shadows of them can come from a
 caller-owned workspace instead, through `name_gradient_ws` (ReactiveKernels
