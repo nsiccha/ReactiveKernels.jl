@@ -76,7 +76,7 @@ reads nothing. Matrix views and Boolean masks raise `CppEmissionError`.
 A row-wise product of a matrix with rows of a table read at an index,
 `vec(sum(A .* table[k, :]; dims=2))`, `sum(table[k, :] .* A; dims=2)` or
 `dropdims(…; dims=2)`, the product on a line of its own or not, is one runtime
-loop over the rows (0.1.611 and later), the operation the plan rewrite makes of
+loop over the rows (0.1.615 and later), the operation the plan rewrite makes of
 it for every target ([native programs](nonallocating.md#Rows-read-at-an-index)).
 Each row reads its table row in place and adds its products in column order
 from zero, as the native loop does, so nothing rows × columns is allocated and

@@ -271,7 +271,7 @@ function _host_sort_by(ctx::_JaxContext, f, ex, by::_PyVal)
         _jax_error("`", f, "` needs a vector in host preparation", _jax_where(ctx))
     callable = _jax_function_of(by)
     projected = callable === identity ? eltype(x.T) :
-        callable isa Union{_HostLambda,_HostLocalFunction} && length(callable.params) == 1 ?
+        callable isa Union{_JaxLambda,_HostLocalFunction} && length(callable.params) == 1 ?
             _host_sort_projection(callable.body, only(callable.params), eltype(x.T)) : nothing
     projected isa Type || _jax_error("host `by` sorting currently needs a total tuple-field ",
         "projection; caching an effectful or throwing key would change Julia's calls", _jax_where(ctx))
@@ -331,6 +331,9 @@ end
 nameof_or(f::_HostLocalFunction) = f.name
 
 function _jax_expr(ctx::_JaxContext, ::Val{:function}, ex)
+    if length(ex.args) == 2 && !(Meta.isexpr(ex.args[1], :call) || Meta.isexpr(ex.args[1], :where))
+        return _jax_lambda_expr(ctx, ex)
+    end
     ctx.host === nothing && _jax_error("a local function has no device translation", _jax_where(ctx))
     _host_local_function!(ctx, ex.args[1], ex.args[2])
 end

@@ -417,6 +417,7 @@ static void* __enzyme_allocation_like_rk_cpp_workspace_take[4] __attribute__((us
 # A guard leaves with its own status; its condition is checked after it only
 # where evaluating the condition may set another.
 function _cpp_guard!(ctx, condition, status, exception)
+    condition = _cpp_statement_condition(condition)
     if _cpp_is_portable(ctx)
         push!(ctx.lines, "if ($condition) { rk_context.error = $status; return __RK_CPP_ERROR_RETURN__; }")
         _cpp_may_set_error(condition) && push!(ctx.lines, "if (rk_context.error) return __RK_CPP_ERROR_RETURN__;")
